@@ -1,0 +1,9 @@
+[package]
+name = "native_surface_abi"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"
+
+[policy]
+max_trust_per_file = 0
+max_extern_per_file = 0

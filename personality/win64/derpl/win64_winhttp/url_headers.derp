@@ -1,0 +1,423 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.storage.{ replace };
+import std.core.text.{ trim_unicode, slice_eq_ascii_ci, slice_starts_with, slice_find_byte, slice_rfind_byte, parse_u64 };
+
+pub const WINHTTP_FLAG_SECURE: u32 = 0x00800000u32;
+pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1u32;
+pub const INTERNET_SCHEME_HTTP: i32 = 1i32;
+pub const INTERNET_SCHEME_HTTPS: i32 = 2i32;
+pub const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1u32;
+pub const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5u32;
+pub const WINHTTP_QUERY_ALLOW: u32 = 7u32;
+pub const WINHTTP_QUERY_DATE: u32 = 9u32;
+pub const WINHTTP_QUERY_EXPIRES: u32 = 10u32;
+pub const WINHTTP_QUERY_LAST_MODIFIED: u32 = 11u32;
+pub const WINHTTP_QUERY_PRAGMA: u32 = 17u32;
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19u32;
+pub const WINHTTP_QUERY_STATUS_TEXT: u32 = 20u32;
+pub const WINHTTP_QUERY_RAW_HEADERS: u32 = 21u32;
+pub const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22u32;
+pub const WINHTTP_QUERY_CONTENT_ENCODING: u32 = 29u32;
+pub const WINHTTP_QUERY_LOCATION: u32 = 33u32;
+pub const WINHTTP_QUERY_RETRY_AFTER: u32 = 36u32;
+pub const WINHTTP_QUERY_SERVER: u32 = 37u32;
+pub const WINHTTP_QUERY_WWW_AUTHENTICATE: u32 = 40u32;
+pub const WINHTTP_QUERY_SET_COOKIE: u32 = 43u32;
+pub const WINHTTP_QUERY_CACHE_CONTROL: u32 = 49u32;
+pub const WINHTTP_QUERY_ETAG: u32 = 54u32;
+pub const WINHTTP_QUERY_CUSTOM: u32 = 65535u32;
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000u32;
+pub const WINHTTP_QUERY_FLAG_REQUEST_HEADERS: u32 = 0x80000000u32;
+pub const WINHTTP_OPTION_RESOLVE_TIMEOUT: u32 = 2u32;
+pub const WINHTTP_OPTION_CONNECT_TIMEOUT: u32 = 3u32;
+pub const WINHTTP_OPTION_SEND_TIMEOUT: u32 = 5u32;
+pub const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6u32;
+pub const ERROR_INVALID_HANDLE: u32 = 6u32;
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32;
+pub const ERROR_WINHTTP_OUT_OF_HANDLES: u32 = 12001u32;
+pub const ERROR_WINHTTP_TIMEOUT: u32 = 12002u32;
+pub const ERROR_WINHTTP_INTERNAL_ERROR: u32 = 12004u32;
+pub const ERROR_WINHTTP_INVALID_URL: u32 = 12005u32;
+pub const ERROR_WINHTTP_UNRECOGNIZED_SCHEME: u32 = 12006u32;
+pub const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007u32;
+pub const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018u32;
+pub const ERROR_WINHTTP_INCORRECT_HANDLE_STATE: u32 = 12019u32;
+pub const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029u32;
+pub const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030u32;
+pub const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150u32;
+pub const ERROR_WINHTTP_INVALID_SERVER_RESPONSE: u32 = 12152u32;
+pub const ERROR_WINHTTP_SECURE_FAILURE: u32 = 12175u32;
+pub const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180u32;
+pub const DEFAULT_TIMEOUT_MS: u32 = 30000u32;
+pub const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x20000000u32;
+pub const WINHTTP_ADDREQ_FLAG_ADD_IF_NEW: u32 = 0x10000000u32;
+pub const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x80000000u32;
+pub const WINHTTP_ADDREQ_FLAG_COALESCE: u32 = 0x40000000u32;
+pub const WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA: u32 = WINHTTP_ADDREQ_FLAG_COALESCE;
+pub const WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON: u32 = 0x01000000u32;
+pub const ERROR_WINHTTP_HEADER_ALREADY_EXISTS: u32 = 12155u32;
+pub const ERROR_WINHTTP_REDIRECT_FAILED: u32 = 12156u32;
+
+pub fn status_reason(status: u16) -> Slice[u8] {
+    return match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "OK",
+    };
+}
+fn query_name(id: u32) -> Slice[u8] {
+    if id == WINHTTP_QUERY_CONTENT_TYPE { return "content-type"; }
+    if id == WINHTTP_QUERY_CONTENT_LENGTH { return "content-length"; }
+    if id == WINHTTP_QUERY_ALLOW { return "allow"; }
+    if id == WINHTTP_QUERY_DATE { return "date"; }
+    if id == WINHTTP_QUERY_EXPIRES { return "expires"; }
+    if id == WINHTTP_QUERY_LAST_MODIFIED { return "last-modified"; }
+    if id == WINHTTP_QUERY_PRAGMA { return "pragma"; }
+    if id == WINHTTP_QUERY_CONTENT_ENCODING { return "content-encoding"; }
+    if id == WINHTTP_QUERY_LOCATION { return "location"; }
+    if id == WINHTTP_QUERY_RETRY_AFTER { return "retry-after"; }
+    if id == WINHTTP_QUERY_SERVER { return "server"; }
+    if id == WINHTTP_QUERY_WWW_AUTHENTICATE { return "www-authenticate"; }
+    if id == WINHTTP_QUERY_SET_COOKIE { return "set-cookie"; }
+    if id == WINHTTP_QUERY_CACHE_CONTROL { return "cache-control"; }
+    if id == WINHTTP_QUERY_ETAG { return "etag"; }
+    return "";
+}
+
+pub fn normalize_service(service: u16, secure: bool) -> u16 {
+    if service != 0 { return service; }
+    return if secure { 443u16 } else { 80u16 };
+}
+pub fn normalize_authority(host: Slice[u8], service: u16, secure: bool) -> Result[StrBuf, u32] can(Alloc) {
+    var out = try StrBuf.from_slice(host) else |e| return Err(8u32);
+    errdefer (move out).dispose();
+    if service != normalize_service(0, secure) {
+        out.write_byte(':');
+        out.write_u64(service as u64);
+    }
+    ensure(!out.failed(), 8u32);
+    return Ok(move out);
+}
+pub fn before(s: Slice[u8], b: u8) -> Slice[u8] {
+    return s[..slice_find_byte(s, b) ?? s.len()];
+}
+pub fn normalize_object_path(object_name: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    var path = before(trim_unicode(object_name), '#');
+    var start = 0usize;
+    if slice_starts_with(path, "https://") { start = 8; }
+    else if slice_starts_with(path, "http://") { start = 7; }
+    if start != 0 {
+        let rest = path[start..];
+        path = rest[slice_find_byte(rest, '/') ?? rest.len()..];
+    }
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    let hex: Slice[u8] = "0123456789ABCDEF";
+    if !slice_starts_with(path, "/") { out.write_byte('/'); }
+    for i in 0usize..path.len() {
+        let b = path[i];
+        if b >= 33 && b <= 126 && b != '#' { out.write_byte(b); }
+        else {
+            out.write_byte('%');
+            out.write_byte(hex[(b >> 4) as usize]);
+            out.write_byte(hex[(b & 15) as usize]);
+        }
+    }
+    ensure(!out.failed(), 8u32);
+    return Ok(move out);
+}
+pub linear struct CrackedUrl {
+    pub scheme: StrBuf, pub scheme_id: i32, pub host: StrBuf,
+    pub service: u16, pub url_path: StrBuf, pub extra_info: StrBuf, pub secure: bool,
+}
+impl CrackedUrl {
+    pub fn dispose(own self) can(Alloc) {
+        let CrackedUrl { scheme, scheme_id: _, host, service: _, url_path, extra_info, secure: _ } = move self;
+        (move scheme).dispose();
+        (move host).dispose();
+        (move url_path).dispose();
+        (move extra_info).dispose();
+    }
+}
+pub fn bytes(s: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    let v = try StrBuf.from_slice(s) else |e| return Err(8u32);
+    return Ok(move v);
+}
+fn decimal(s: Slice[u8]) -> Option[u32] {
+    let digits = if slice_starts_with(s, "+") { s[1..] } else { s };
+    let Some(n) = parse_u64(digits) else { return None; };
+    if n > 0xffffffff { return None; }
+    return Some(n as u32);
+}
+pub fn crack_url(raw: Slice[u8]) -> Result[CrackedUrl, u32] can(Alloc) {
+    let url = trim_unicode(raw);
+    let secure = url.len() >= 8 && slice_eq_ascii_ci(url[..8], "https://");
+    ensure(secure || (url.len() >= 7 && slice_eq_ascii_ci(url[..7], "http://")), ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
+    let rest = if secure { url[8..] } else { url[7..] };
+    var end = 0usize;
+    while end < rest.len() && rest[end] != '/' && rest[end] != '?' && rest[end] != '#' { end += 1; }
+    var host = rest[..end];
+    var service = normalize_service(0, secure);
+    if let Some(pos) = slice_rfind_byte(host, ':') {
+        let n = decimal(host[pos + 1..]) ?? 0u32;
+        ensure(n > 0 && n <= 65535, ERROR_WINHTTP_INVALID_URL);
+        service = n as u16;
+        host = host[..pos];
+    }
+    ensure(host.len() > 0, ERROR_WINHTTP_INVALID_URL);
+    let tail = rest[end..];
+    let path = before(before(tail, '?'), '#');
+    let scheme = try bytes(if secure { "https" } else { "http" });
+    errdefer (move scheme).dispose();
+    let server = try bytes(host);
+    errdefer (move server).dispose();
+    let object = try bytes(if path.len() == 0 { "/" } else { path });
+    errdefer (move object).dispose();
+    let extra = try bytes(tail[path.len()..]);
+    return Ok(CrackedUrl {
+            scheme: move scheme, scheme_id: if secure { INTERNET_SCHEME_HTTPS } else { INTERNET_SCHEME_HTTP },
+            host: move server, service: service, secure: secure, url_path: move object, extra_info: move extra,
+        });
+}
+
+pub fn is_managed_http_header(name: Slice[u8]) -> bool {
+    return slice_eq_ascii_ci(name, "host") || slice_eq_ascii_ci(name, "connection")
+    || slice_eq_ascii_ci(name, "content-length") || slice_eq_ascii_ci(name, "transfer-encoding")
+    || slice_eq_ascii_ci(name, "upgrade") || slice_eq_ascii_ci(name, "trailer")
+    || slice_eq_ascii_ci(name, "te") || slice_eq_ascii_ci(name, "accept-encoding");
+}
+fn valid_token(name: Slice[u8]) -> bool {
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { continue; }
+        let Some(_) = slice_find_byte("!#$%&'*+-.^_`|~", b) else { return false; };
+    }
+    return name.len() != 0;
+}
+pub linear struct Header { pub name: StrBuf, pub value: StrBuf }
+impl Header {
+    pub fn dispose(own self) can(Alloc) {
+        let Header { name, value } = move self;
+        (move name).dispose();
+        (move value).dispose();
+    }
+}
+pub linear struct Headers { pub fields: LinearVec[Header] }
+impl Headers {
+    pub fn new() -> Headers { return Headers { fields: LinearVec::[Header].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Headers { fields } = move self;
+        (move fields).dispose();
+    }
+    pub fn add(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let key = try StrBuf.from_slice(name) else |e| return Err(8u32);
+        let val = try StrBuf.from_slice(value) else |e| { (move key).dispose(); return Err(8u32); };
+        try self.fields.push_or_dispose(Header { name: move key, value: move val }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    pub fn find(self, name: Slice[u8], index: u32) -> Option[usize] {
+        var left = index;
+        for i in 0usize..self.fields.len() {
+            if slice_eq_ascii_ci(self.fields.at[i].name.as_slice(), name) {
+                if left == 0 { return Some(i); }
+                left -= 1;
+            }
+        }
+        return None;
+    }
+    pub fn copy(self, public_only: bool) -> Result[Headers, u32] can(Alloc) {
+        var out = Headers.new();
+        errdefer (move out).dispose();
+        for i in 0usize..self.fields.len() {
+            if public_only && !shareable(self.fields.at[i].name.as_slice()) { continue; }
+            try out.add(self.fields.at[i].name.as_slice(), self.fields.at[i].value.as_slice());
+        }
+        return Ok(move out);
+    }
+    fn apply(inout self, name: Slice[u8], value: Slice[u8], flags: u32) -> Result[(), u32] can(Alloc) {
+        if !valid_token(name) || is_managed_http_header(name) { return Ok(()); }
+        var clean = StrBuf.new();
+        defer (move clean).dispose();
+        for i in 0usize..value.len() {
+            let b = value[i];
+            if b == 9 || (b >= 32 && b <= 126) { clean.write_byte(b); }
+        }
+        ensure(!clean.failed(), 8u32);
+        let overwrite = (flags & WINHTTP_ADDREQ_FLAG_REPLACE) != 0;
+        let add = (flags & WINHTTP_ADDREQ_FLAG_ADD) != 0;
+        let semi = (flags & WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON) != 0;
+        let combine = semi || (flags & WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA) != 0;
+        if let Some(i) = self.find(name, 0) {
+            ensure((flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW) == 0, ERROR_WINHTTP_HEADER_ALREADY_EXISTS);
+            if overwrite && value.len() == 0 {
+                if let Some(field) = self.fields.remove(i) { (move field).dispose(); }
+            } else if combine && !overwrite {
+                var joined = try self.fields.at[i].value.clone() else |e| return Err(8u32);
+                errdefer (move joined).dispose();
+                joined.append(if semi { "; " } else { ", " });
+                joined.append(clean.as_slice());
+                ensure(!joined.failed(), 8u32);
+                let prior = replace(inout self.fields.at[i].value, move joined);
+                (move prior).dispose();
+            } else if add && !overwrite {
+                return self.add(name, clean.as_slice());
+            } else {
+                let next = replace(inout clean, StrBuf.new());
+                let prior = replace(inout self.fields.at[i].value, move next);
+                (move prior).dispose();
+            }
+            return Ok(());
+        }
+        ensure(!overwrite || add, ERROR_WINHTTP_HEADER_NOT_FOUND);
+        if overwrite && value.len() == 0 { return Ok(()); }
+        return self.add(name, clean.as_slice());
+    }
+    pub fn with_agent(self, agent: Slice[u8]) -> Result[Headers, u32] can(Alloc) {
+        var out = try self.copy(false);
+        errdefer (move out).dispose();
+        let ua = trim_unicode(agent);
+        if ua.len() != 0 && self.find("user-agent", 0) == None { try out.apply("User-Agent", ua, 0); }
+        return Ok(move out);
+    }
+}
+pub fn parse_header_block(raw: Slice[u8]) -> Result[Headers, u32] can(Alloc) {
+    var out = Headers.new();
+    errdefer (move out).dispose();
+    var start = 0usize;
+    while start < raw.len() {
+        let line = before(raw[start..], 10);
+        start += line.len() + 1;
+        if let Some(pos) = slice_find_byte(line, ':') {
+            let name = trim_unicode(line[..pos]);
+            if name.len() != 0 { try out.add(name, trim_unicode(line[pos + 1..])); }
+        }
+    }
+    return Ok(move out);
+}
+pub fn merge_request_headers(inout existing: Headers, raw: Slice[u8], modifiers: u32) -> Result[(), u32] can(Alloc) {
+    if raw.len() == 0 { return Ok(()); }
+    let parsed = try parse_header_block(raw);
+    defer (move parsed).dispose();
+    var next = try existing.copy(false);
+    errdefer (move next).dispose();
+    for i in 0usize..parsed.fields.len() {
+        try next.apply(parsed.fields.at[i].name.as_slice(), parsed.fields.at[i].value.as_slice(), modifiers);
+    }
+    let prior = replace(inout existing, move next);
+    (move prior).dispose();
+    return Ok(());
+}
+
+fn shareable(k: Slice[u8]) -> bool {
+    return slice_eq_ascii_ci(k, "accept") || slice_eq_ascii_ci(k, "user-agent")
+    || slice_eq_ascii_ci(k, "range") || slice_eq_ascii_ci(k, "if-range");
+}
+pub fn format_raw_headers(status: u16, headers: Headers, crlf: bool) -> Result[StrBuf, u32] can(Alloc) {
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    let sep: Slice[u8] = if crlf { "\r\n" } else { "\0" };
+    out.append("HTTP/1.1 ");
+    out.write_u64(status as u64);
+    out.write_byte(' ');
+    out.append(status_reason(status));
+    out.append(sep);
+    for i in 0usize..headers.fields.len() {
+        out.append(headers.fields.at[i].name.as_slice());
+        out.append(": ");
+        out.append(headers.fields.at[i].value.as_slice());
+        out.append(sep);
+    }
+    out.append(sep);
+    ensure(!out.failed(), 8u32);
+    return Ok(move out);
+}
+
+pub linear struct HeaderQueryResult { pub number: Option[u32], pub text: StrBuf }
+impl HeaderQueryResult {
+    pub fn dispose(own self) can(Alloc) {
+        let HeaderQueryResult { number: _, text } = move self;
+        (move text).dispose();
+    }
+}
+pub fn validate_query(level: u32, custom: Slice[u8], index: u32) -> Result[(), u32] {
+    let id = level & 0xffff;
+    if id == WINHTTP_QUERY_CUSTOM { ensure(trim_unicode(custom).len() != 0, ERROR_INVALID_PARAMETER); }
+    else if index != 0 && query_name(id).len() == 0 { return Err(ERROR_WINHTTP_HEADER_NOT_FOUND); }
+    return Ok(());
+}
+// A missing index joins matching fields. A supplied index selects a single field.
+pub fn query_response_header(status: u16, headers: Headers, body_len: usize, level: u32, custom: Slice[u8], index: Option[u32]) -> Result[HeaderQueryResult, u32] can(Alloc) {
+    try validate_query(level, custom, index ?? 0u32);
+    let id = level & 0xffff;
+    let numeric = (level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    var number: Option[u32] = None;
+    if id == WINHTTP_QUERY_STATUS_CODE {
+        if numeric { number = Some(status as u32); }
+        else { out.write_u64(status as u64); }
+    } else if id == WINHTTP_QUERY_STATUS_TEXT {
+        out.append(status_reason(status));
+    } else if id == WINHTTP_QUERY_RAW_HEADERS || id == WINHTTP_QUERY_RAW_HEADERS_CRLF {
+        let raw = try format_raw_headers(status, headers, id == WINHTTP_QUERY_RAW_HEADERS_CRLF);
+        let empty = replace(inout out, move raw);
+        (move empty).dispose();
+    } else {
+        let name = if id == WINHTTP_QUERY_CUSTOM { trim_unicode(custom) } else { query_name(id) };
+        ensure(name.len() != 0, ERROR_WINHTTP_HEADER_NOT_FOUND);
+        var found = false;
+        if let Some(n) = index {
+            if let Some(i) = headers.find(name, n) {
+                out.append(headers.fields.at[i].value.as_slice());
+                found = true;
+            }
+        } else {
+            for i in 0usize..headers.fields.len() {
+                if slice_eq_ascii_ci(headers.fields.at[i].name.as_slice(), name) {
+                    if !out.is_empty() { out.append(", "); }
+                    out.append(headers.fields.at[i].value.as_slice());
+                }
+            }
+            found = !out.is_empty();
+        }
+        ensure(!out.failed(), 8u32);
+        if !found {
+            ensure(id == WINHTTP_QUERY_CONTENT_LENGTH && (index ?? 0u32) == 0, ERROR_WINHTTP_HEADER_NOT_FOUND);
+            out.write_u64(body_len as u64);
+        }
+        if numeric {
+            number = decimal(trim_unicode(out.as_slice()));
+            if number == None && id == WINHTTP_QUERY_CONTENT_LENGTH && (!found || index == None) {
+                number = Some(body_len as u32);
+            }
+            ensure(number != None, ERROR_INVALID_PARAMETER);
+        }
+    }
+    ensure(!out.failed(), 8u32);
+    return Ok(HeaderQueryResult { number: number, text: move out });
+}

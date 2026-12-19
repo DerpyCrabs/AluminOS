@@ -1,0 +1,66 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_find_byte };
+import tree.{ Store, NIL };
+import paths.{ lookup };
+import codec.{ Value, encode };
+
+pub fn set(inout s: Store, node: usize, name: Slice[u8], kind: u32, data: Slice[u8], wide: bool, now: u64) -> Result[(), u32] can(Alloc) {
+    let v = try Value.new(name, kind, data, wide);
+    let tx = try s.begin(node, 4, NIL) else |e| { (move v).dispose(); return Err(e); };
+    try s.nodes.at[node].put(move v) else |e| { (move tx).cancel(); return Err(e); };
+    s.nodes.at[node].time = now;
+    s.commit(move tx);
+    return Ok(());
+}
+pub fn delete_value(inout s: Store, node: usize, name: Slice[u8], now: u64) -> Result[(), u32] can(Alloc) {
+    let i = s.nodes.at[node].find(name);
+    ensure(i != NIL, 2u32);
+    let tx = try s.begin(node, 4, NIL);
+    if let Some(v) = s.nodes.at[node].values.remove(i) { (move v).dispose(); }
+    s.nodes.at[node].time = now;
+    s.commit(move tx);
+    return Ok(());
+}
+fn substitute(s: Store, name: Slice[u8], inout buf: StrBuf) -> bool can(Alloc) {
+    if name.len() == 0 { return false; }
+    for i in 1usize..3usize {
+        let path: Slice[u8] = if i == 1 { "Environment" } else { "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment" };
+        let node = lookup(s, i, path);
+        if node == NIL { continue; }
+        let j = s.nodes.at[node].find(name);
+        if j == NIL { continue; }
+        let v = s.nodes.at[node].values.at[j];
+        if v.tag == 1 || v.tag == 2 { buf.append(v.data.as_slice()); return true; }
+    }
+    return false;
+}
+pub fn expand(s: Store, text: Slice[u8], inout buf: StrBuf) can(Alloc) {
+    var i = 0usize;
+    while i < text.len() {
+        if text[i] == '%' {
+            if let Some(off) = slice_find_byte(text[i + 1..], '%') {
+                let j = i + 1 + off;
+                if !substitute(s, text[i + 1..j], inout buf) { buf.append(text[i..j + 1]); }
+                i = j + 1;
+                continue;
+            }
+        }
+        buf.write_byte(text[i]);
+        i += 1;
+    }
+}
+pub fn render(s: Store, v: Value, wide: bool, flags: u32, get: bool, inout buf: StrBuf) -> Result[u32, u32] can(Alloc) {
+    if get && (try v.filter(flags)) {
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        expand(s, v.data.as_slice(), inout text);
+        ensure(!text.failed(), 8u32);
+        encode(inout buf, text.as_slice(), wide);
+        ensure(!buf.failed(), 8u32);
+        return Ok(1u32);
+    }
+    if v.text() { encode(inout buf, v.data.as_slice(), wide); }
+    else { buf.append(v.data.as_slice()); }
+    ensure(!buf.failed(), 8u32);
+    return Ok(v.kind);
+}

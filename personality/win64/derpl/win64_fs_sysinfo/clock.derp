@@ -1,0 +1,101 @@
+import std.alloc.str.{ StrBuf };
+import wire.{ done, put, zeros };
+@repr(C)
+pub struct WfsTime {
+    pub year: u16, pub month: u16, pub weekday: u16, pub day: u16, pub hour: u16, pub minute: u16, pub second: u16, pub millis: u16
+}
+pub fn unix_ticks(seconds: i64, nanos: u32) -> u64 {
+    if nanos >= 1000000000 || seconds < -11644473600i64 || seconds > 1833029933770i64 { return 0; }
+    let base = (seconds + 11644473600i64) as u64;
+    let fraction = (nanos / 100) as u64;
+    if base > (u64.MAX - fraction) / 10000000 { return 0; }
+    return base * 10000000 + fraction;
+}
+pub fn calendar(ticks: u64) -> Result[WfsTime, u32] {
+    ensure(ticks <= 0x7fffffffffffffff, 87u32);
+    let ms = ticks / 10000;
+    let days = ms / 86400000;
+    let z = days + 584694;
+    let era = z / 146097; let doe = z % 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + (if month <= 2 { 1u64 } else { 0u64 });
+    return Ok(WfsTime {
+            year: year as u16,
+            month: month as u16,
+            weekday: ((days + 1) % 7) as u16,
+            day: day as u16,
+            hour: ((ms / 3600000) % 24) as u16,
+            minute: ((ms / 60000) % 60) as u16,
+            second: ((ms / 1000) % 60) as u16,
+            millis: (ms % 1000) as u16
+        });
+}
+pub fn ticks(t: WfsTime) -> Result[u64, u32] {
+    ensure(t.year >= 1601 && t.month >= 1 && t.month <= 12 && t.day >= 1 && t.day <= 31 && t.hour < 24 && t.minute < 60 && t.second < 60 && t.millis < 1000, 87u32);
+    let y = (t.year as u64) - (if t.month <= 2 { 1u64 } else { 0u64 });
+    let mp = ((t.month as u64) + 9) % 12;
+    let yo = y % 400;
+    let days = y / 400 * 146097 + yo * 365 + yo / 4 - yo / 100 + (153 * mp + 2) / 5 + (t.day as u64) - 584695;
+    let ms = (((days * 24 + (t.hour as u64)) * 60 + (t.minute as u64)) * 60 + (t.second as u64)) * 1000 + (t.millis as u64);
+    ensure(ms <= 922337203685477, 87u32);
+    let v = ms * 10000;
+    let date = try calendar(v);
+    ensure(date.day == t.day, 87u32);
+    return Ok(v);
+}
+pub fn zone(dynamic: bool) -> Result[StrBuf, u32] can(Alloc) {
+    var b = try zeros(if dynamic { 432usize } else { 172usize });
+    put(inout b, 4, 6, 0x4300540055);
+    put(inout b, 88, 6, 0x4300540055);
+    if dynamic { put(inout b, 172, 6, 0x4300540055); }
+    return Ok(move b);
+}
+pub fn deadline(now: u64, ft: u64, interval: i64) -> u64 {
+    let v = interval as u64;
+    let delta = if interval < 0 { 0u64 -% v } else if v > ft { v - ft } else { 0u64 };
+    if delta > (u64.MAX - now) / 100 { return u64.MAX; }
+    return now + delta * 100;
+}
+fn number(inout b: StrBuf, value: u16, width: usize) can(Alloc) {
+    var n = value; var digits = 1usize;
+    while n >= 10 { n /= 10; digits += 1; }
+    while digits < width { b.write_byte('0'); digits += 1; }
+    b.write_u64(value as u64);
+}
+pub fn format_time(t: WfsTime, pattern: Slice[u8], clock: bool) -> Result[StrBuf, u32] can(Alloc) {
+    ensure(t.month >= 1 && t.month <= 12 && t.weekday < 7 && t.hour < 24 && t.minute < 60 && t.second < 60, 87u32);
+    let months: [Slice[u8]; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let days: [Slice[u8]; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    var s = pattern;
+    if s.len() == 0 { s = if clock { "h:mm:ss tt" } else { "M/d/yyyy" }; }
+    var quoted = false; var i = 0usize; var b = StrBuf.new();
+    while i < s.len() {
+        let c = s[i]; let start = i; i += 1;
+        if c == 39 {
+            if i < s.len() && s[i] == 39 { b.write_byte(c); i += 1; } else { quoted = !quoted; }
+            continue;
+        }
+        if quoted { b.write_byte(c); continue; }
+        while i < s.len() && s[i] == c { i += 1; }
+        let w = i - start;
+        if (c == 'M' || c == 'd') && w >= 3 {
+            let name = if c == 'M' { months[(t.month - 1) as usize] } else { days[t.weekday as usize] };
+            b.append(if w == 3 { name[..3] } else { name });
+        } else if c == 't' {
+            b.write_byte(if t.hour < 12 { 65u8 } else { 80u8 });
+            if w > 1 { b.write_byte('M'); }
+        } else if c == 'M' { number(inout b, t.month, w); }
+        else if c == 'd' { number(inout b, t.day, w); }
+        else if c == 'y' { number(inout b, if w <= 2 { t.year % 100 } else { t.year }, w); }
+        else if c == 'H' { number(inout b, t.hour, w); }
+        else if c == 'h' { number(inout b, (t.hour + 11) % 12 + 1, w); }
+        else if c == 'm' { number(inout b, t.minute, w); }
+        else if c == 's' { number(inout b, t.second, w); }
+        else { b.append(s[start..i]); }
+    }
+    return done(move b);
+}

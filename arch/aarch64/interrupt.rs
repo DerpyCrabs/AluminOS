@@ -93,14 +93,16 @@ global_asm!(
 .balign 2048
 .global aluminos_irq_vectors
 aluminos_irq_vectors:
-    b aluminos_irq_fatal
+    b aluminos_arm_sync
     .balign 128
     b aluminos_arm_irq
     .balign 128
-.rept 3
+.rept 2
     b aluminos_irq_fatal
     .balign 128
 .endr
+    b aluminos_arm_sync
+    .balign 128
     b aluminos_arm_irq
     .balign 128
 .rept 10
@@ -117,6 +119,29 @@ aluminos_prepare_irq_stack:
     mov sp,x0
     msr SPSel,#0
 8:  ret
+.global aluminos_arm_sync
+aluminos_arm_sync:
+    stp x0,x1,[sp,#-16]!
+    mrs x0,esr_el1
+    ubfx x1,x0,#26,#6
+    cmp x1,#0x15
+    b.ne 1f
+    tst x0,#0xffff
+    b.ne 2f
+    adrp x0,{syscall}
+    add x0,x0,:lo12:{syscall}
+    ldar x0,[x0]
+    cbz x0,2f
+    b aluminos_linux_svc_entry
+1:  cmp x1,#0x25
+    b.ne 2f
+    adrp x0,{page_fault}
+    add x0,x0,:lo12:{page_fault}
+    ldar x0,[x0]
+    cbz x0,2f
+    b aluminos_linux_pf_entry
+2:  ldp x0,x1,[sp],#16
+.global aluminos_irq_fatal
 aluminos_irq_fatal:
     msr daifset,#15
     adrp x16,{fault_claimed}
@@ -235,6 +260,8 @@ aluminos_arm_irq:
     add sp,sp,#64
     eret
 "#,
+    syscall = sym super::linux_syscall::ALUMINOS_LINUX_SYSCALL_HANDLER,
+    page_fault = sym super::linux_syscall::ALUMINOS_LINUX_PF_HANDLER,
     fault_claimed = sym ARM_FAULT_CLAIMED,
     fault_esr = sym ARM_FAULT_ESR,
     fault_elr = sym ARM_FAULT_ELR,
@@ -340,6 +367,7 @@ impl<D, R> Controller<D, R> {
             let mut ctl: u64;
             asm!("mrs {},icc_ctlr_el1",out(reg) ctl,options(nostack,preserves_flags));
             ctl &= !2;
+            asm!("msr tpidrro_el0,{}", in(reg) super::smp::irq_record(0), options(nostack,preserves_flags));
             asm!("msr icc_ctlr_el1,{ctl}","msr icc_pmr_el1,{pmr}","msr icc_bpr1_el1,xzr","msr vbar_el1,{vbar}","isb","msr icc_igrpen1_el1,{one}","isb",ctl=in(reg) ctl,pmr=in(reg) 255u64,vbar=in(reg) core::ptr::addr_of!(aluminos_irq_vectors),one=in(reg) 1u64,options(nostack,preserves_flags));
             s.dist.write32(0, ds | (1 << 4) | 2);
             s.wait_dist()?;

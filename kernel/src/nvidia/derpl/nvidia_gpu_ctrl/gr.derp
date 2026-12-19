@@ -1,0 +1,266 @@
+import memory.{ Resident, resident };
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import wire.{ BOUNDS, BUSY, FAULT, Timer, timer, sample, SEQUENCE, ADDRESS };
+import fifo.{ Engines, Push, GRAPHICS, COMPUTE, COPY, engine, nvctrl_fifo, nvctrl_tail, nvctrl_capacity, nvctrl_passed };
+
+// The disposable probe and the retained VM have independent epochs and receipts.
+const READY: u32 = 1;
+const WRITING: u32 = 2;
+const DOORBELL: u32 = 3;
+const EXTERNAL: u32 = 4;
+const QUARANTINE: u32 = 5;
+const MUTATING: u32 = 6;
+@repr(C)
+pub struct Receipt {
+    pub error: u32 = 0, pub phase: u32 = 0, pub id: u64 = 0, pub issued: u32 = 0, pub engine: u32 = 0, pub retired: u32 = 0,
+    pub put: u32 = 0, pub next: u32 = 0, pub slot: u32 = 0, pub words: u32 = 0, pub token: u32 = 0,
+}
+struct Channel {
+    state: Receipt, epoch: u64 = 0, class_id: u32 = 0, engines: Engines,
+    produced: u64 = 0, consumed: u64 = 0,
+}
+pub linear struct Submission { serial: u32, end: u64, time: Timer, fenced: bool }
+enum Pending { Empty, Staged(Submission), Live(Submission) }
+struct Device { generation: u64, channels: [Channel; 2], pending: [Pending; 64] }
+fn dispose_item(own p: Submission) {
+    let Submission { serial: _, end: _, time: _, fenced: _ } = move p;
+}
+fn discard(own p: Pending) {
+    match move p { Pending.Empty => {}, Pending.Staged(s) => { dispose_item(move s); }, Pending.Live(s) => { dispose_item(move s); }, }
+}
+impl Device {
+    pub fn dispose(own self) {
+        let Device { generation: _, channels: _, pending } = move self;
+        for p in move pending { discard(move p); }
+    }
+}
+static GR: IrqLinearOrderedMutex[Device, 3] = IrqLinearOrderedMutex::[Device, 3].new(Device {
+        generation: 0, channels: [Channel { state: Receipt { ..default }, engines: Engines { ..default }, ..default }; 2], pending: [Pending.Empty; 64],
+    });
+
+fn snapshot(c: Channel, error: u32) -> Receipt
+ensures(result.error == error && result.engine >= result.retired && result.id == c.state.id && result.issued == c.state.issued) {
+    var state = c.state; state.error = error;
+    if state.engine < state.retired { state.engine = state.retired; }
+    return state;
+}
+fn fail(inout c: Channel, error: u32) -> Receipt
+ensures(c.state.phase == QUARANTINE && result.error == error) {
+    c.state.phase = QUARANTINE;
+    return snapshot(c, error);
+}
+fn idle(c: Channel) -> bool
+ensures(result == (c.state.phase == READY && c.state.issued == c.state.retired)) {
+    return c.state.phase == READY && c.state.issued == c.state.retired;
+}
+fn reset(inout slot: Pending) { discard(move slot); slot = Pending.Empty; }
+fn empty(p: Pending) -> bool { match p { Pending.Empty => { return true; }, _ => { return false; } } }
+
+// Class IDs are C797 and C7C0. Epoch zero denotes the disposable probe.
+@export("C")
+pub fn nvctrl_open(epoch: u64, class_id: u32, instance: u64, method_bytes: u64) -> Receipt can(LockLevel <= 3) {
+    return GR.with::[Receipt](|inout d| {
+            if method_bytes == 0 || method_bytes > 1048576 || instance == 0 || (instance & 65535) != 0 || instance > 0x1fffffe000 ||
+            (class_id != GRAPHICS && class_id != COMPUTE) || d.generation == u64.MAX { return Receipt { error: BOUNDS, ..default }; }
+            let i = if epoch == 0 { 0usize } else { 1usize };
+            if d.channels[i].state.phase != 0 { return Receipt { error: BUSY, ..default }; }
+            d.generation += 1;
+            let state = Receipt { phase: READY, id: d.generation, ..default };
+            d.channels[i] = Channel { engines: Engines { ..default }, state: state, epoch: epoch, class_id: class_id, ..default };
+            return state;
+        });
+}
+fn index(d: Device, id: u64) -> usize
+ensures(result <= 2 && (result == 2 || id != 0)) {
+    if id != 0 && d.channels[0].state.id == id { return 0; }
+    if id != 0 && d.channels[1].state.id == id { return 1; }
+    return 2;
+}
+
+fn capacity(c: Channel, n: usize) -> u32
+ensures(result != 0 || (n <= 510 && c.state.phase == READY && c.state.issued < u32.MAX && c.state.retired <= c.state.issued && c.state.issued - c.state.retired < 32)) {
+    if c.state.phase == QUARANTINE { return FAULT; }
+    if n > 510 || c.state.issued == u32.MAX || c.state.retired > c.state.issued { return BOUNDS; }
+    let live = c.state.issued - c.state.retired;
+    if c.state.phase != READY || live >= 32 || (live != 0 && (c.class_id != GRAPHICS || !c.engines.wake)) { return BUSY; }
+    return nvctrl_capacity(c.produced, c.consumed, (n as u32) + 1);
+}
+
+fn activate(inout c: Channel, event: u32, value: u32, token: u32) -> u32
+ensures(result != 0 || (event >= 1 && event <= 4)) {
+    if c.state.phase != READY { return BUSY; }
+    if event == 4 {
+        if c.class_id != GRAPHICS || c.state.issued != 0 || c.engines.wake { return BOUNDS; }
+        c.engines.wake = true; return 0;
+    }
+    if c.engines.main != 0 { return BOUNDS; }
+    if event == 3 {
+        if !engine(value, c.class_id) { return BOUNDS; }
+        c.engines.main = value; c.state.token = token; return 0;
+    }
+    if c.class_id != GRAPHICS || c.state.retired != 0 { return BOUNDS; }
+    if event == 1 && value == COMPUTE && c.engines.compute == 0 { c.engines.compute = value; return 0; }
+    if event == 2 && engine(value, COPY) && c.engines.copy == 0 { c.engines.copy = value; return 0; }
+    return BOUNDS;
+}
+fn commit(inout c: Channel, inout p: Pending, now: u64) -> Receipt
+ensures(result.error != 0 || c.state.phase == READY) {
+    match move p {
+        Pending.Staged(item) => {
+            var s = move item; s.time = timer(now, 10000000);
+            c.produced = s.end; c.state.issued = s.serial; c.state.put = c.state.next;
+            p = Pending.Live(move s); c.state.phase = READY; return snapshot(c, 0);
+        },
+        other => { p = move other; return fail(inout c, FAULT); },
+    }
+}
+
+// 0 snapshot, 1 compute, 2 copy, 3 main + token, 4 wake, 5 capacity, 6 idle.
+// 7 validates committed USERD PUT readback. Only phase 3 permits the doorbell.
+// 8 confirms the doorbell, 9 records failure, 10 reclaims after reset and DMA stop.
+// 12 releases external work after drain. 13/14 surround VM edits and invalidation.
+@export("C")
+pub fn nvctrl_gr(id: u64, event: u32, value: u32, token: u32, now: u64) -> Receipt can(LockLevel <= 3) {
+    return GR.with::[Receipt](|inout d| {
+            let i = index(d, id);
+            if i >= 2 { return Receipt { error: SEQUENCE, ..default }; }
+            if event == 0 { return snapshot(d.channels[i], 0); }
+            if event == 10 && value == 1 {
+                for j in 0usize..32usize { reset(inout d.pending[i * 32 + j]); }
+                d.channels[i] = Channel { state: Receipt { ..default }, engines: Engines { ..default }, ..default }; return Receipt { ..default };
+            }
+            if event == 9 || d.channels[i].state.phase == QUARANTINE { return fail(inout d.channels[i], FAULT); }
+            if event <= 4 {
+                let error = activate(inout d.channels[i], event, value, token);
+                return snapshot(d.channels[i], error);
+            }
+            if event == 5 { return snapshot(d.channels[i], capacity(d.channels[i], value as usize)); }
+            if event == 6 || event == 13 {
+                if !idle(d.channels[i]) { return snapshot(d.channels[i], BUSY); }
+                if event == 13 { d.channels[i].state.phase = MUTATING; }
+                return snapshot(d.channels[i], 0);
+            }
+            let phase = d.channels[i].state.phase;
+            if (event == 12 && phase == EXTERNAL) || (event == 14 && phase == MUTATING) {
+                d.channels[i].state.phase = READY; return snapshot(d.channels[i], 0);
+            }
+            if event == 7 && phase == WRITING {
+                if value != d.channels[i].state.next { return fail(inout d.channels[i], FAULT); }
+                d.channels[i].state.phase = DOORBELL; return snapshot(d.channels[i], 0);
+            }
+            if event == 8 && phase == DOORBELL {
+                let j = i * 32 + ((d.channels[i].state.issued % 32) as usize);
+                return commit(inout d.channels[i], inout d.pending[j], now);
+            }
+            return snapshot(d.channels[i], SEQUENCE);
+        });
+}
+
+fn stage(inout p: Pending, serial: u32, end: u64) {
+    discard(move p);
+    p = Pending.Staged(Submission { serial: serial, end: end, time: timer(0, 0), fenced: false });
+}
+fn build(inout c: Channel, inout p: Pending, epoch: u64, get: u32, pushes: Slice[Push], ranges: Slice[Resident], entries: MutSlice[u64], words: MutSlice[u32]) -> Receipt
+ensures(result.error != 0 || (c.state.phase == WRITING && pushes.len() <= 510 && entries.len() == pushes.len() + 1 && c.state.next < 512 && c.state.slot < 32 && c.state.words > 0 && c.state.words <= 40)) {
+    let error = capacity(c, pushes.len());
+    if error != 0 { return snapshot(c, error); }
+    let serial = c.state.issued;
+    if epoch != c.epoch || c.engines.main == 0 || serial == u32.MAX || pushes.len() > 510 || (pushes.len() != 0 && c.state.retired == 0) { return snapshot(c, BOUNDS); }
+    let count = (pushes.len() as u64) + 1;
+    if entries.len() != (count as usize) || c.produced > u64.MAX - count || !empty(p) { return snapshot(c, BOUNDS); }
+    if epoch != 0 {
+        for i in 0usize..pushes.len() { if !resident(pushes[i], ranges) { return snapshot(c, ADDRESS); } }
+    }
+    let slot = serial % 32;
+    let fence = 0x223000u64 + (slot as u64) * 16;
+    let length = nvctrl_tail(c.engines, serial == 0, 0, fence, serial + 1, words);
+    if length == 0 || length > 40 { return snapshot(c, BOUNDS); }
+    let tail = Push { address: 0x221000u64 + (slot as u64) * 256, bytes: (length as u32) * 4, flags: 0 };
+    let next = nvctrl_fifo(c.state.put, pushes, tail, entries);
+    if next >= 512 { return snapshot(c, BOUNDS); }
+    if nvctrl_passed(c.produced, c.consumed, c.consumed, get) != 0 { return fail(inout c, BOUNDS); }
+    stage(inout p, serial + 1, c.produced + count);
+    c.state.phase = WRITING; c.state.next = next; c.state.slot = slot; c.state.words = length as u32;
+    return snapshot(c, 0);
+}
+
+// Outputs are scratch. Publish only after success, with the VM pinned and the ledger reserved.
+// The command base is slot * 256, the FIFO base is 8192, fence storage starts at 12288.
+@export("C")
+pub fn nvctrl_submit(id: u64, epoch: u64, get: u32, pushes: Slice[Push], ranges: Slice[Resident], entries: MutSlice[u64], words: MutSlice[u32]) -> Receipt can(LockLevel <= 3) {
+    return GR.with::[Receipt](|inout d| {
+            let i = index(d, id);
+            if i >= 2 { return Receipt { error: SEQUENCE, ..default }; }
+            let j = i * 32 + ((d.channels[i].state.issued % 32) as usize);
+            return build(inout d.channels[i], inout d.pending[j], epoch, get, pushes, ranges, entries, words);
+        });
+}
+
+fn observe(inout s: Submission, e: Engines, gr: u32, compute: u32, copy: u32, now: u64) -> u32
+ensures(result != 0 || s.fenced) {
+    if s.fenced { return 0; }
+    let ok = gr == s.serial && (e.compute == 0 || compute == s.serial) && (e.copy == 0 || copy == s.serial);
+    let error = sample(inout s.time, now, ok, 2000000000);
+    if error != 0 { return error; }
+    s.fenced = true; s.time = timer(now, 10000000);
+    return 0;
+}
+fn check(inout c: Channel, inout slot: Pending, serial: u32, engine_only: bool, gr: u32, compute: u32, copy: u32, get: u32, now: u64) -> Receipt
+ensures(result.error != 0 || (engine_only && c.state.engine == serial) || (!engine_only && c.state.retired == serial)) {
+    match move slot {
+        Pending.Live(item) => {
+            var s = move item;
+            if s.serial != serial { slot = Pending.Live(move s); return fail(inout c, FAULT); }
+            var error = observe(inout s, c.engines, gr, compute, copy, now);
+            if error == 0 {
+                if engine_only { c.state.engine = serial; }
+                else {
+                    let passed = nvctrl_passed(c.produced, c.consumed, s.end, get);
+                    if passed == BOUNDS { error = BOUNDS; } else { error = sample(inout s.time, now, passed == 0, 2000000000); }
+                    if error == 0 {
+                        c.consumed = s.end; c.state.retired = serial; dispose_item(move s); slot = Pending.Empty;
+                        return snapshot(c, 0);
+                    }
+                }
+            }
+            slot = Pending.Live(move s);
+            if error != 0 && error != BUSY { return fail(inout c, error); }
+            return snapshot(c, error);
+        },
+        other => { slot = move other; return fail(inout c, FAULT); },
+    }
+}
+
+// Feed one sample for the next serial in the requested prefix. Repeat until
+// the returned prefix reaches the target. Stale completed queries need no sample.
+@export("C")
+pub fn nvctrl_poll(id: u64, target: u32, engine_only: bool, gr: u32, compute: u32, copy: u32, get: u32, now: u64) -> Receipt can(LockLevel <= 3) {
+    return GR.with::[Receipt](|inout d| {
+            let i = index(d, id);
+            if i >= 2 { return Receipt { error: SEQUENCE, ..default }; }
+            let state = snapshot(d.channels[i], 0);
+            if state.phase == QUARANTINE { return snapshot(d.channels[i], FAULT); }
+            if target == 0 || target > state.issued { return snapshot(d.channels[i], BOUNDS); }
+            let prior = if engine_only { state.engine } else { state.retired };
+            if target <= prior { return state; }
+            if state.phase != READY { return snapshot(d.channels[i], BUSY); }
+            let j = i * 32 + ((prior % 32) as usize);
+            var result = check(inout d.channels[i], inout d.pending[j], prior + 1, engine_only, gr, compute, copy, get, now);
+            if result.error == 0 && prior + 1 < target { result.error = BUSY; }
+            return result;
+        });
+}
+
+// External engines share the GR VM. Hold it until both fence and FIFO drain.
+@export("C")
+pub fn nvctrl_external(id: u64, epoch: u64, pushes: Slice[Push], ranges: Slice[Resident]) -> Receipt can(LockLevel <= 3) {
+    return GR.with::[Receipt](|inout d| {
+            let i = index(d, id);
+            if i >= 2 || d.channels[i].epoch != epoch { return Receipt { error: SEQUENCE, ..default }; }
+            if d.channels[i].state.phase == QUARANTINE { return snapshot(d.channels[i], FAULT); }
+            if !idle(d.channels[i]) { return snapshot(d.channels[i], BUSY); }
+            if pushes.len() > 510 { return snapshot(d.channels[i], BOUNDS); }
+            for j in 0usize..pushes.len() { if !resident(pushes[j], ranges) { return snapshot(d.channels[i], ADDRESS); } }
+            d.channels[i].state.phase = EXTERNAL; return snapshot(d.channels[i], 0);
+        });
+}

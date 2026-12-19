@@ -1,0 +1,507 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import clean.{ Clean, Plan };
+import io.{ BcHost, BcStats, BcIo, BcLimits, BcBuffer, empty, message, error, valid, overlap, overlay, bytes,
+    BOUNDS, BUSY, READ_ONLY, DEVICE, UNAVAILABLE, RESOURCES, INVALID,
+    READ, WRITE, FLUSH, DIRECT, FUA, POLL, WAIT, ACTIVATE, CLASS, BEGIN, COMMIT, DMA_ALLOC,
+    MAX_DIRTY_BYTES, MAX_CLEAN_BYTES, MAX_DIRTY_RANGES, MAX_READ_REQUESTS, MAX_COVERAGE_SECTORS };
+
+fn end(q: BcIo) -> u64 { return q.sector + (q.sectors as u64); }
+fn intersects(a: BcIo, b: BcIo) -> bool { return overlap(a.sector, end(a), b.sector, end(b)); }
+fn receipt(q: BcIo) -> BcIo {
+    return BcIo { op: WRITE, sector: q.sector, sectors: q.sectors, buf: empty(), ..default };
+}
+fn direct(q: BcIo) -> bool { return q.buf.pages && q.buf.len >= 65536; }
+
+pub linear struct DirtyBatch { host: BcHost, request: BcIo }
+impl DirtyBatch {
+    pub fn dispose(own self) can(Alloc) {
+        let DirtyBatch { host, request } = move self;
+        host.release(request.buf);
+    }
+}
+fn conflicts(queue: LinearVec[DirtyBatch], q: BcIo) -> bool {
+    for i in 0usize..queue.len() { if intersects(queue.at[i].request, q) { return true; } }
+    return false;
+}
+
+pub linear struct FlushBarrier { priority: u32 }
+enum Fence { Idle, Pending(FlushBarrier), InFlight(FlushBarrier) }
+impl Fence {
+    fn begin(inout self) -> Result[(), u32] {
+        match move self {
+            Fence.Idle => { self = Fence.Pending(FlushBarrier { priority: 1 }); return Ok(()); },
+            other => { self = move other; return Err(BUSY); },
+        }
+    }
+    fn issue(inout self, host: BcHost) -> Result[(), u32] can(Alloc) {
+        match move self {
+            Fence.Pending(b) => {
+                let _ = host.send(BcIo { op: CLASS, class: b.priority, buf: empty(), ..default });
+                let code = host.send(BcIo { op: FLUSH, class: b.priority, buf: empty(), ..default }).status;
+                if code == 0 { self = Fence.InFlight(move b); }
+                else { self = Fence.Pending(move b); }
+                ensure(code == 0 || code == BUSY, code);
+                return Ok(());
+            },
+            other => { self = move other; return Err(DEVICE); },
+        }
+    }
+    fn complete(inout self) -> bool {
+        match move self {
+            Fence.InFlight(b) => {
+                let FlushBarrier { priority: _ } = move b;
+                self = Fence.Idle;
+                return true;
+            },
+            other => { self = move other; return false; },
+        }
+    }
+    fn discard(own self) {
+        match move self {
+            Fence.Idle => {},
+            Fence.Pending(b) => { let FlushBarrier { priority: _ } = move b; },
+            Fence.InFlight(b) => { let FlushBarrier { priority: _ } = move b; },
+        }
+    }
+}
+struct Read {
+    req: BcIo, plan: Plan, waiting: bool = false, submitted: bool = false, dma: usize = 0,
+}
+impl Read {
+    fn ready(self) -> bool { return self.plan.count == 0; }
+}
+pub linear struct CacheOwner {
+    host: BcHost, limit: usize, class: u32 = 0, stats: BcStats, clean: Clean,
+    pending: LinearVec[DirtyBatch], dirty: LinearVec[DirtyBatch], flight: LinearVec[DirtyBatch],
+    fua: BcIo, fua_sent: bool = false, barrier: Fence, reads: Vec[Read],
+}
+impl CacheOwner {
+    pub fn new(host: BcHost, limit: usize, clean: usize) -> Result[CacheOwner, u32] can(Alloc) {
+        let cfg = host.config();
+        ensure(cfg.transfer != 0 && bytes(cfg.transfer) <= limit && limit <= MAX_DIRTY_BYTES
+            && clean != 0 && clean <= MAX_CLEAN_BYTES && cfg.flush && cfg.depth != 0, BOUNDS);
+        let dirty = try LinearVec::[DirtyBatch].with_capacity(MAX_DIRTY_RANGES) else |e| return Err(RESOURCES);
+        return Ok(CacheOwner { host: host, limit: limit, stats: BcStats { ..default }, clean: Clean.new(clean),
+                pending: LinearVec::[DirtyBatch].new(), dirty: move dirty, flight: LinearVec::[DirtyBatch].new(),
+                fua: message(0), barrier: Fence.Idle, reads: Vec::[Read].new(), ..default });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let CacheOwner { host, limit: _, class: _, stats: _, clean, pending, dirty, flight, fua, fua_sent: _, barrier, reads } = move self;
+        for i in 0usize..reads.len() {
+            host.release(reads.at[i].plan.buf);
+            host.drop_dma(reads.at[i].dma);
+        }
+        (move reads).dispose();
+        (move clean).destroy(host);
+        (move pending).dispose();
+        (move dirty).dispose();
+        (move flight).dispose();
+        host.release(fua.buf);
+        (move barrier).discard();
+    }
+    pub fn stats(self) -> BcStats { return self.stats; }
+    fn flushing(self) -> bool { return match self.barrier { Fence.Idle => false, _ => true }; }
+    fn sent(self) -> bool { return match self.barrier { Fence.InFlight(_) => true, _ => false }; }
+    fn writing(self) -> bool { return !self.pending.is_empty() || self.fua.op != 0 || self.flushing(); }
+    pub fn idle(self) -> bool {
+        return !self.writing() && self.dirty.is_empty() && self.flight.is_empty() && self.reads.is_empty();
+    }
+    fn pending_overlap(self, q: BcIo) -> bool {
+        return conflicts(self.pending, q) || (self.fua.op != 0 && intersects(self.fua, q));
+    }
+    fn buffered(self, q: BcIo) -> bool { return conflicts(self.dirty, q) || conflicts(self.flight, q); }
+    fn writing_range(self, q: BcIo) -> bool { return self.pending_overlap(q) || self.buffered(q); }
+    fn reading(self, q: BcIo) -> bool {
+        for i in 0usize..self.reads.len() {
+            let r = self.reads.at[i];
+            if !r.waiting && !r.ready() && intersects(r.req, q) { return true; }
+        }
+        return false;
+    }
+    fn batch(self, i: usize) -> BcIo {
+        if i < self.flight.len() { return self.flight.at[i].request; }
+        return self.dirty.at[i - self.flight.len()].request;
+    }
+
+    // Pending writes and FUA already excluded by admission. In-flight ranges
+    // are disjoint and older than all dirty ranges. Stop at the first shadow.
+    fn raw(inout self, q: BcIo) -> Result[Option[BcBuffer], u32] can(Alloc) {
+        let total = self.flight.len() + self.dirty.len();
+        var i = total;
+        while i > 0 {
+            i -= 1;
+            let w = self.batch(i);
+            if !intersects(w, q) { continue; }
+            if w.sector <= q.sector && end(w) >= end(q) {
+                let b = try self.host.share(w.buf, q.sector - w.sector, q.sectors);
+                self.stats.cache_shared_bytes = saturating_add(self.stats.cache_shared_bytes, b.len as u64);
+                return Ok(Some(b));
+            }
+            break;
+        }
+        if (q.sectors as usize) > MAX_COVERAGE_SECTORS { return Ok(None); }
+        var covered = [0u64; 32];
+        for j in 0usize..total {
+            let w = self.batch(j);
+            if !intersects(w, q) { continue; }
+            let a = (max(q.sector, w.sector) - q.sector) as usize;
+            let b = (min(end(q), end(w)) - q.sector) as usize;
+            for k in a..b { covered[k / 64] |= 1u64 << (k % 64); }
+        }
+        let count = q.sectors as usize;
+        for k in 0usize..(count / 64) { if covered[k] != u64.MAX { return Ok(None); } }
+        if count % 64 != 0 && covered[count / 64] != (1u64 << (count % 64)) - 1 { return Ok(None); }
+        let out = try self.host.allocate(q.sectors);
+        for j in 0usize..total {
+            let w = self.batch(j);
+            overlay(out, q.sector, w.buf, w.sector);
+        }
+        return Ok(Some(out));
+    }
+    fn plan(inout self, inout r: Read) -> Result[(), u32] can(Alloc) {
+        let p = try self.clean.plan(self.host, inout self.stats, r.req.sector, r.req.sectors);
+        r.waiting = false;
+        r.plan = p;
+        return Ok(());
+    }
+    fn read(inout self, q: BcIo, cfg: BcLimits) -> Result[(), u32] can(Alloc) {
+        ensure(self.reads.len() < max(1usize, min(cfg.read_depth, MAX_READ_REQUESTS)), BUSY);
+        for i in 0usize..self.reads.len() { ensure(!intersects(self.reads.at[i].req, q), BUSY); }
+        ensure(!self.pending_overlap(q), BUSY);
+        try self.reads.reserve(1) else |e| return Err(RESOURCES);
+        var r = Read { req: q, plan: Plan { start: q.sector, count: q.sectors, buf: empty() }, ..default };
+        r.req.buf = empty();
+        if self.buffered(q) {
+            if let Some(hit) = try self.raw(q) { r.plan.buf = hit; r.plan.count = 0; }
+            else { r.waiting = true; }
+        } else { try self.plan(inout r); }
+        if r.ready() {
+            self.stats.read_hits = saturating_add(self.stats.read_hits, 1u64);
+            self.stats.cache_hit_bytes = saturating_add(self.stats.cache_hit_bytes, r.plan.buf.len as u64);
+        }
+        if q.op == DIRECT {
+            if r.plan.buf.token != 0 { self.host.drop_dma(q.buf.token); }
+            else { r.dma = q.buf.token; }
+        }
+        try self.reads.push(r) else |e| { self.host.release(r.plan.buf); return Err(RESOURCES); };
+        return Ok(());
+    }
+    fn write(inout self, q: BcIo, cfg: BcLimits) -> Result[(), u32] can(Alloc) {
+        ensure(!cfg.read_only, READ_ONLY);
+        if q.op == FUA { ensure(!self.writing(), BUSY); }
+        else {
+            ensure(self.fua.op == 0 && !self.flushing() && self.pending.len() < min(128usize, max(cfg.depth, 1usize)), BUSY);
+            ensure(!conflicts(self.pending, q), BUSY);
+        }
+        ensure(!self.reading(q), BUSY);
+        if q.op == WRITE { try self.pending.reserve(1) else |e| return Err(RESOURCES); }
+        var w = q;
+        if q.buf.token == 0 {
+            ensure(q.buf.data != 0 && q.buf.len <= usize.MAX - q.buf.data, BOUNDS);
+            w.buf = try self.host.allocate(q.sectors);
+            overlay(w.buf, q.sector, q.buf, q.sector);
+        } else { ensure(q.op == WRITE && valid(q.buf, q.sectors), INVALID); }
+        if q.op == FUA { self.fua = w; }
+        else {
+            try self.pending.push_or_dispose(DirtyBatch { host: self.host, request: w }) else |e| return Err(RESOURCES);
+        }
+        self.clean.invalidate(self.host, inout self.stats, q.sector, end(q));
+        return Ok(());
+    }
+    pub fn submit(inout self, input: BcIo) -> Result[(), u32] can(Alloc) {
+        if input.op == CLASS || input.op == BEGIN {
+            if input.op == CLASS { ensure(input.class <= 3, INVALID); self.class = input.class; }
+            let _ = self.host.send(input);
+            return Ok(());
+        }
+        let malformed = input.buf.len == 0 || input.buf.len % 512 != 0 || input.buf.len / 512 > (u32.MAX as usize);
+        if input.op == WRITE && malformed { return Err(BOUNDS); }
+        ensure(self.stats.failure == 0, self.stats.failure);
+        if input.op == COMMIT || input.op == ACTIVATE {
+            ensure(input.op != ACTIVATE || self.idle(), BUSY);
+            let code = self.host.send(input).status;
+            if input.op == COMMIT { self.stats.failure = code; }
+            ensure(code == 0, code);
+            return Ok(());
+        }
+        if input.op == FLUSH {
+            ensure(!self.writing(), BUSY);
+            return self.barrier.begin();
+        }
+        let cfg = self.host.config();
+        var q = input;
+        q.class = self.class;
+        if q.op == DIRECT { ensure(cfg.direct, UNAVAILABLE); ensure(q.buf.token != 0, INVALID); }
+        if q.op == FUA { ensure(cfg.fua, UNAVAILABLE); }
+        if q.op == WRITE || q.op == FUA {
+            ensure(!malformed, BOUNDS);
+            q.sectors = (q.buf.len / 512) as u32;
+        }
+        ensure(q.sectors != 0 && q.sectors <= cfg.transfer && q.sector <= cfg.sectors
+            && (q.sectors as u64) <= cfg.sectors - q.sector, BOUNDS);
+        if q.op == READ || q.op == DIRECT { return self.read(q, cfg); }
+        ensure(q.op == WRITE || q.op == FUA, INVALID);
+        return self.write(q, cfg);
+    }
+    fn coalesces(self) -> bool {
+        if self.pending.is_empty() || self.dirty.is_empty() { return false; }
+        let a = self.dirty.at[self.dirty.len() - 1].request;
+        let b = self.pending.at[0].request;
+        return a.sector == b.sector && a.sectors == b.sectors && a.class == b.class;
+    }
+    fn can_accept(self) -> bool {
+        return !self.pending.is_empty() && (self.coalesces() || (self.dirty.len() < MAX_DIRTY_RANGES
+            && self.pending.at[0].request.buf.len <= self.limit - self.stats.dirty_bytes));
+    }
+    fn accept(inout self) -> BcIo can(Alloc) {
+        if !self.can_accept() { return message(0); }
+        let same = self.coalesces();
+        let w = self.pending.remove(0) ?? return error(DEVICE);
+        let done = receipt(w.request);
+        if same {
+            if let Some(old) = self.dirty.pop() { (move old).dispose(); }
+            self.stats.coalesced = saturating_add(self.stats.coalesced, 1u64);
+        } else {
+            self.stats.dirty_bytes += w.request.buf.len;
+            self.stats.peak_dirty_bytes = max(self.stats.peak_dirty_bytes, self.stats.dirty_bytes);
+        }
+        // Dirty storage is reserved in full before opening the cache.
+        try self.dirty.push_or_dispose(move w) else |e| return error(DEVICE);
+        return done;
+    }
+    fn needs_drain(self) -> bool {
+        if self.dirty.is_empty() { return false; }
+        if self.flushing() || (!self.pending.is_empty() && !self.can_accept())
+        || self.stats.dirty_bytes >= 1048576 || (self.fua.op != 0 && !self.fua_sent) { return true; }
+        for i in 0usize..self.reads.len() { if self.reads.at[i].waiting { return true; } }
+        return false;
+    }
+    fn blocked(self, q: BcIo) -> bool { return conflicts(self.flight, q) || self.reading(q); }
+    fn can_drain(self, cfg: BcLimits) -> bool {
+        return !self.sent() && !self.dirty.is_empty() && self.flight.len() < min(cfg.depth, MAX_DIRTY_RANGES)
+        && !self.blocked(self.dirty.at[0].request);
+    }
+    fn can_fua(self) -> bool {
+        return self.fua.op != 0 && !self.fua_sent && !self.sent() && !self.buffered(self.fua) && !self.reading(self.fua);
+    }
+    fn can_flush(self) -> bool {
+        return self.flushing() && !self.sent() && self.dirty.is_empty() && self.flight.is_empty() && self.fua.op == 0;
+    }
+    fn count_write(inout self, q: BcIo) {
+        self.stats.device_writes = saturating_add(self.stats.device_writes, 1u64);
+        self.stats.device_write_bytes = saturating_add(self.stats.device_write_bytes, q.buf.len as u64);
+    }
+    // Until the device accepts this command, the FIFO owns the complete run.
+    fn merge(self, cfg: BcLimits) -> (BcIo, usize) can(Alloc) {
+        let first = self.dirty.at[0].request;
+        if direct(first) { return (first, 1usize); }
+        var q = first;
+        var count = 1usize;
+        while count < self.dirty.len() {
+            let w = self.dirty.at[count].request;
+            if w.class != first.class || w.sector != end(q) || direct(w) || self.blocked(w)
+            || (q.sectors as u64) + (w.sectors as u64) > (cfg.transfer as u64) { break; }
+            q.sectors += w.sectors;
+            count += 1;
+        }
+        if count > 1 {
+            let out = try self.host.allocate(q.sectors) else |e| return (first, 1usize);
+            for j in 0usize..count {
+                let w = self.dirty.at[j].request;
+                overlay(out, q.sector, w.buf, w.sector);
+            }
+            q.buf = out;
+        }
+        return (q, count);
+    }
+    fn set_class(self, value: u32) can(Alloc) {
+        let _ = self.host.send(BcIo { op: CLASS, class: value, buf: empty(), ..default });
+    }
+    fn drain(inout self, cfg: BcLimits) -> Result[(), u32] can(Alloc) {
+        while self.can_drain(cfg) {
+            try self.flight.reserve(1) else |e| return Err(RESOURCES);
+            let (q, count) = self.merge(cfg);
+            self.set_class(q.class);
+            let code = self.host.send(q).status;
+            if code != 0 {
+                if count > 1 { self.host.release(q.buf); }
+                if code == BUSY { break; }
+                return Err(code);
+            }
+            if q.buf.pages { self.stats.direct_dma_writes = saturating_add(self.stats.direct_dma_writes, 1u64); }
+            if count == 1 {
+                let w = self.dirty.remove(0) ?? return Err(DEVICE);
+                try self.flight.push_or_dispose(move w) else |e| return Err(DEVICE);
+            } else {
+                for j in 0usize..count {
+                    if let Some(w) = self.dirty.remove(0) { (move w).dispose(); }
+                }
+                try self.flight.push_or_dispose(DirtyBatch { host: self.host, request: q }) else |e| return Err(DEVICE);
+            }
+            self.count_write(q);
+            self.stats.merged_writes = saturating_add(self.stats.merged_writes, (count - 1) as u64);
+            self.stats.peak_device_writes = max(self.stats.peak_device_writes, self.flight.len());
+        }
+        return Ok(());
+    }
+    fn barriers(inout self) -> Result[(), u32] can(Alloc) {
+        if self.can_fua() {
+            self.set_class(self.fua.class);
+            let code = self.host.send(self.fua).status;
+            if code == 0 {
+                self.fua_sent = true;
+                let w = self.fua;
+                self.count_write(w);
+            } else if code != BUSY { return Err(code); }
+        }
+        if self.can_flush() { try self.barrier.issue(self.host); }
+        return Ok(());
+    }
+    fn submit_reads(inout self, cfg: BcLimits) -> Result[(), u32] can(Alloc) {
+        var live = 0usize;
+        for i in 0usize..self.reads.len() { if self.reads.at[i].submitted { live += 1; } }
+        for i in 0usize..self.reads.len() {
+            var r = self.reads.at[i];
+            if r.submitted || r.ready() { continue; }
+            if r.waiting {
+                if self.writing_range(r.req) { continue; }
+                try self.plan(inout r);
+                if r.plan.buf.token != 0 && !r.ready() { self.host.drop_dma(r.dma); r.dma = 0; }
+                self.reads.at[i] = r;
+                if r.ready() { continue; }
+            }
+            if live >= max(cfg.read_depth, 1usize) { break; }
+            self.set_class(r.req.class);
+            let q = BcIo { op: READ, class: r.req.class, sector: r.plan.start, sectors: r.plan.count, buf: empty(), ..default };
+            if r.dma == 0 && r.plan.buf.token == 0 && q.sectors % 8 == 0 && cfg.direct {
+                r.dma = self.host.send(BcIo { op: DMA_ALLOC, sectors: q.sectors, buf: empty(), ..default }).buf.token;
+            }
+            let size = bytes(q.sectors) as u64;
+            var submitted = false;
+            if r.dma != 0 {
+                self.reads.at[i].dma = 0;
+                var dma = q;
+                dma.op = DIRECT;
+                dma.buf.token = r.dma;
+                let code = self.host.send(dma).status;
+                if code == BUSY { break; }
+                if code == 0 {
+                    self.stats.direct_dma_reads = saturating_add(self.stats.direct_dma_reads, 1u64);
+                    self.stats.direct_dma_read_bytes = saturating_add(self.stats.direct_dma_read_bytes, size);
+                    submitted = true;
+                } else if code != UNAVAILABLE { return Err(code); }
+            }
+            if !submitted {
+                let code = self.host.send(q).status;
+                if code == BUSY { break; }
+                ensure(code == 0, code);
+            }
+            self.reads.at[i].submitted = true;
+            self.stats.device_reads = saturating_add(self.stats.device_reads, 1u64);
+            self.stats.device_read_bytes = saturating_add(self.stats.device_read_bytes, size);
+            live += 1;
+        }
+        self.stats.peak_device_reads = max(self.stats.peak_device_reads, live);
+        return Ok(());
+    }
+    fn live(self) -> bool {
+        if self.sent() || !self.flight.is_empty() || self.fua_sent { return true; }
+        for i in 0usize..self.reads.len() { if self.reads.at[i].submitted { return true; } }
+        return false;
+    }
+    pub fn wait(self) -> BcIo can(Alloc) {
+        if self.stats.failure != 0 { return error(self.stats.failure); }
+        let ready = BcIo { op: WAIT, sectors: 1, buf: empty(), ..default };
+        if !self.live() || self.can_accept() || self.can_fua() || self.can_flush() { return ready; }
+        for i in 0usize..self.reads.len() {
+            let r = self.reads.at[i];
+            if r.ready() || (!r.submitted && (!r.waiting || !self.writing_range(r.req))) { return ready; }
+        }
+        if self.needs_drain() && self.can_drain(self.host.config()) { return ready; }
+        return self.host.send(message(WAIT));
+    }
+    fn finish_read(inout self, i: usize, b: BcBuffer) -> BcIo can(Alloc) {
+        let r = self.reads.remove(i) ?? return error(DEVICE);
+        self.host.drop_dma(r.dma);
+        return BcIo { op: READ, sector: r.req.sector, sectors: r.req.sectors, buf: b, ..default };
+    }
+    fn read_done(inout self, done: BcIo) -> BcIo can(Alloc) {
+        for i in 0usize..self.reads.len() {
+            let r = self.reads.at[i];
+            if !r.submitted || r.plan.start != done.sector { continue; }
+            if !valid(done.buf, r.plan.count) { break; }
+            if r.req.class == 3 || done.buf.len <= 131072 {
+                let io = BcIo { op: READ, sector: done.sector, sectors: r.plan.count, buf: empty(), ..default };
+                if !self.writing_range(io) {
+                    let adopted = self.clean.insert(self.host, inout self.stats, done.sector, done.buf);
+                    self.stats.cache_adopted_bytes = saturating_add(self.stats.cache_adopted_bytes, adopted);
+                }
+            }
+            if r.plan.buf.token == 0 { return self.finish_read(i, done.buf); }
+            overlay(r.plan.buf, r.req.sector, done.buf, done.sector);
+            self.host.release(done.buf);
+            self.stats.cache_assembly_bytes = saturating_add(self.stats.cache_assembly_bytes, r.plan.buf.len as u64);
+            return self.finish_read(i, r.plan.buf);
+        }
+        self.host.release(done.buf);
+        return error(DEVICE);
+    }
+    fn write_done(inout self, done: BcIo) -> BcIo can(Alloc) {
+        if self.fua_sent && self.fua.sector == done.sector && self.fua.sectors == done.sectors {
+            self.host.release(self.fua.buf);
+            self.fua = message(0);
+            self.fua_sent = false;
+            return receipt(done);
+        }
+        for i in 0usize..self.flight.len() {
+            let q = self.flight.at[i].request;
+            if q.sector != done.sector || q.sectors != done.sectors { continue; }
+            let w = self.flight.swap_remove(i) ?? return error(DEVICE);
+            self.stats.dirty_bytes -= q.buf.len;
+            if q.buf.len <= 65536 && !self.writing_range(q) {
+                let _ = self.clean.insert(self.host, inout self.stats, q.sector, q.buf);
+            }
+            (move w).dispose();
+            return self.drive(true);
+        }
+        return error(DEVICE);
+    }
+    // A write completion unlocks dependent work in the same turn, but never
+    // permits a second device poll or a second visible completion.
+    fn drive(inout self, after_write: bool) -> BcIo can(Alloc) {
+        let accepted = self.accept();
+        if accepted.status != 0 { return accepted; }
+        let cfg = self.host.config();
+        try self.submit_reads(cfg) else |e| return error(e);
+        if self.needs_drain() { try self.drain(cfg) else |e| return error(e); }
+        if after_write || accepted.op == 0 { try self.barriers() else |e| return error(e); }
+        return accepted;
+    }
+    fn step(inout self) -> BcIo can(Alloc) {
+        let accepted = self.drive(false);
+        if accepted.op != 0 || accepted.status != 0 { return accepted; }
+        for i in 0usize..self.reads.len() {
+            if self.reads.at[i].ready() {
+                let b = self.reads.at[i].plan.buf;
+                return self.finish_read(i, b);
+            }
+        }
+        if !self.live() { return message(0); }
+        let done = self.host.send(message(POLL));
+        if done.status != 0 { return error(done.status); }
+        if done.op == 0 { return message(0); }
+        if done.op == READ { return self.read_done(done); }
+        if done.op == WRITE { return self.write_done(done); }
+        if done.op == FLUSH && self.barrier.complete() {
+            self.stats.flushes = saturating_add(self.stats.flushes, 1u64);
+            return message(FLUSH);
+        }
+        return error(DEVICE);
+    }
+    pub fn poll(inout self) -> BcIo can(Alloc) {
+        if self.stats.failure != 0 { return error(self.stats.failure); }
+        let result = self.step();
+        if result.status != RESOURCES { self.stats.failure = result.status; }
+        return result;
+    }
+}

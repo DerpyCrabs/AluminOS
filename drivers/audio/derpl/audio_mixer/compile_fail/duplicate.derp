@@ -1,0 +1,7 @@
+import bus.{ PeriodReceipt };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own receipt: PeriodReceipt) -> (PeriodReceipt, PeriodReceipt) {
+    return (move receipt, move receipt);
+}

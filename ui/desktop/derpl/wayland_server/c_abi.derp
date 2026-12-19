@@ -1,0 +1,432 @@
+import registry.{ locked, server, client, pair, issue, count, collect };
+import wire.{ Kind };
+import state.{ Client, Screen };
+import server.{ Server, notify };
+import dispatch.{ feed, announce };
+import dmabuf.{ read_planes };
+import surface.{ finish };
+import shell.{ configure, dismiss, reactive };
+import seat.{ pointer, focus, keyboard, output };
+
+// A server borrows a sealed XKB text keymap for its lifetime. Descriptors
+// use nonzero host handles. The host owns listen, accept, recvmsg and sendmsg
+// on /run/user/0/wayland-0 and serializes each connection.
+@export("C")
+pub fn wls_create(width: u32, height: u32, scale: u32, keymap: u64, size: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    if scale == 0 || width < scale || height < scale || width > 2147483647 || height > 2147483647 || keymap == 0 || size == 0 { return 0; }
+    return locked::[u64](0, |inout list| {
+            let id = issue();
+            if id == 0 { return 0u64; }
+            let screen = Screen { width: width, height: height, scale: scale, keymap: keymap, size: size, ..default };
+            try list.push_or_dispose(Server.new(id, screen)) else |e| return 0u64;
+            return id;
+        });
+}
+
+@export("C")
+pub fn wls_connect(id: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return server::[u64](id, 0, |inout srv| {
+            let h = issue();
+            if h == 0 { return 0u64; }
+            var c = Client.new(h, srv.screen);
+            if let Some(i) = c.add(1, Kind.Display, 1, 0) {
+                try srv.clients.push_or_dispose(move c) else |e| return 0u64;
+                return h;
+            }
+            (move c).dispose();
+            return 0u64;
+        });
+}
+
+// Input rights are pairs of handle and validated file length. A return of
+// one accepts the batch, two accepts it and requests disconnect after flush.
+// Zero rejects the entire batch, leaving descriptor ownership unchanged.
+@export("C")
+pub fn wls_feed(h: u64, bytes: Slice[u8], rights: Slice[u64]) -> u32 can(Alloc, LockLevel <= 1) {
+    return pair::[u32](h, 0, |inout srv, inout c| { return feed(inout srv, inout c, bytes, rights); });
+}
+
+// Read one event. Both slices must fit or the event stays queued. The
+// second rights word is one when the host must close after sending.
+@export("C")
+pub fn wls_read(h: u64, bytes: MutSlice[u8], rights: MutSlice[u64]) -> usize can(Alloc, LockLevel <= 1) {
+    return client::[usize](h, usize.MAX, |inout c| { return c.output.read(bytes, rights); });
+}
+
+@export("C")
+pub fn wls_failed(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return client::[bool](h, true, |inout c| { return c.dead || c.output.failed; });
+}
+
+// Refresh the pinned extent before forwarding a pool resize.
+@export("C")
+pub fn wls_extent(h: u64, fd: u64, size: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return client::[bool](h, false, |inout c| {
+            for j in 0usize..c.rights.len() {
+                var f = c.rights.as_slice()[j];
+                if f.fd == fd && size >= f.extent { f.extent = size; c.rights.set(j, f); return true; }
+            }
+            return false;
+        });
+}
+
+@export("C")
+pub fn wls_reclaim(h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return client::[u64](h, 0, |inout c| {
+            for j in 0usize..c.rights.len() {
+                let f = c.rights.as_slice()[j];
+                if c.unused(f.owner) { let _ = c.rights.remove(j); return f.fd; }
+            }
+            return 0u64;
+        });
+}
+
+// Stop scene reads before teardown. A short slice returns the required
+// number of handles without changing state. Close each returned handle.
+@export("C")
+pub fn wls_disconnect(h: u64, out: MutSlice[u64]) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](usize.MAX, |inout list| {
+            for i in 0usize..list.len() {
+                let found = list.at[i].find(h);
+                if let Some(j) = found {
+                    let n = count(list.at[i].clients.at[j]);
+                    if out.len() < n { return n; }
+                    let c = list.at[i].clients.swap_remove(j) ?? return usize.MAX;
+                    let _ = collect(c, out, 0);
+                    (move c).dispose();
+                    if list.at[i].owner == h { list.at[i].clear(); }
+                    return n;
+                }
+            }
+            return usize.MAX;
+        });
+}
+
+@export("C")
+pub fn wls_destroy(id: u64, out: MutSlice[u64]) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](usize.MAX, |inout list| {
+            for i in 0usize..list.len() {
+                if list.at[i].id != id { continue; }
+                var n = 0usize;
+                let len = list.at[i].clients.len();
+                for j in 0usize..len { n += count(list.at[i].clients.at[j]); }
+                if n > out.len() { return n; }
+                let srv = list.swap_remove(i) ?? return usize.MAX;
+                var at = 0usize;
+                for j in 0usize..len { at = collect(srv.clients.at[j], out, at); }
+                (move srv).dispose();
+                return n;
+            }
+            return usize.MAX;
+        });
+}
+
+// The desktop consumes ready records in order. A common group means one
+// atomic scene update. Surface and image keys are scoped to this client.
+// Actions are commit, unmap, destroy, cursor, menu, move, resize, grab,
+// minimize and child placement, numbered from zero. A commit argument of
+// zero retains existing content. One installs the lease or detaches it.
+// Words 0..5 hold ticket, group, surface key, wire ID, action and argument.
+// Words 6..11 hold role, parent key, x, y, sibling key and above.
+// Roles are plain, toplevel, popup, child and cursor, numbered from zero.
+// Words 12..18 hold image key, file handle, offset, width, height, stride and format.
+// Words 19..26 hold scale, transform, attach x/y and window geometry x/y/w/h.
+// Words 27..33 hold minimum w/h, maximum w/h, decoration, flags and acknowledged serial.
+// Words 34..39 hold mapped, infinite input, rectangle count, title length,
+// app ID length and pool key. A zero ticket means no ready record.
+// Coordinates are sign extended. Stride and offset are bytes. Format zero
+// is premultiplied BGRA, one is opaque BGRX.
+@export("C")
+pub fn wls_next(h: u64, index: usize, out: MutSlice[u64]) -> u64 can(Alloc, LockLevel <= 1) {
+    if out.len() < 40 { return 0; }
+    return client::[u64](h, 0, |inout c| { return read_next(c, index, out); });
+}
+
+fn read_next(c: Client, index: usize, out: MutSlice[u64]) -> u64 {
+    var n = 0usize;
+    for i in 0usize..c.commits.len() {
+        if c.commits.at[i].wait != 0 || c.commits.at[i].drawn { continue; }
+        if n != index { n += 1; continue; }
+        let v = c.commits.at[i].view;
+        let img = c.commits.at[i].lease.read();
+        out[0] = c.commits.at[i].number;
+        out[1] = c.commits.at[i].group;
+        out[2] = c.commits.at[i].surface;
+        out[3] = c.commits.at[i].id as u64;
+        out[4] = c.commits.at[i].action as u64;
+        out[5] = c.commits.at[i].arg as u64;
+        out[6] = 0;
+        if v.role == Kind.Top { out[6] = 1; }
+        if v.role == Kind.Popup { out[6] = 2; }
+        if v.role == Kind.Subsurface { out[6] = 3; }
+        if v.role == Kind.Cursor { out[6] = 4; }
+        out[7] = v.parent;
+        out[8] = v.x as i64 as u64;
+        out[9] = v.y as i64 as u64;
+        out[10] = v.sibling;
+        out[11] = if v.above { 1u64 } else { 0u64 };
+        out[12] = img.token;
+        out[13] = img.fd;
+        out[14] = img.offset as u64;
+        out[15] = img.width as u64;
+        out[16] = img.height as u64;
+        out[17] = img.stride as u64;
+        out[18] = img.format as u64;
+        out[19] = v.scale as u64;
+        out[20] = v.transform as u64;
+        out[21] = v.dx as i64 as u64;
+        out[22] = v.dy as i64 as u64;
+        out[23] = v.geometry.x as i64 as u64;
+        out[24] = v.geometry.y as i64 as u64;
+        out[25] = v.geometry.w as u64;
+        out[26] = v.geometry.h as u64;
+        out[27] = v.minw as u64;
+        out[28] = v.minh as u64;
+        out[29] = v.maxw as u64;
+        out[30] = v.maxh as u64;
+        out[31] = v.decoration as u64;
+        out[32] = v.flags as u64;
+        out[33] = v.ack as u64;
+        out[34] = if v.mapped { 1u64 } else { 0u64 };
+        out[35] = if v.infinite { 1u64 } else { 0u64 };
+        out[36] = c.commits.at[i].rects.len() as u64;
+        out[37] = c.commits.at[i].title.len() as u64;
+        out[38] = c.commits.at[i].app.len() as u64;
+        out[39] = img.pool;
+        return c.commits.at[i].number;
+    }
+    return 0u64;
+}
+
+fn ready(c: Client, ticket: u64) -> Option[usize] {
+    for i in 0usize..c.commits.len() {
+        if c.commits.at[i].number == ticket && c.commits.at[i].wait == 0 { return Some(i); }
+    }
+    return None;
+}
+
+// Plane handles remain borrowed until the host retires this ticket.
+@export("C")
+pub fn wls_dmabuf(h: u64, ticket: u64, out: MutSlice[u64]) -> bool can(Alloc, LockLevel <= 1) {
+    if out.len() < 18 { return false; }
+    return client::[bool](h, false, |inout c| {
+            let i = ready(c, ticket) ?? return false;
+            return read_planes(c, c.commits.at[i].lease.read(), out);
+        });
+}
+
+// Source coordinates are 24.8 fixed. Destination dimensions are integers.
+@export("C")
+pub fn wls_viewport(h: u64, ticket: u64, out: MutSlice[i32]) -> bool can(Alloc, LockLevel <= 1) {
+    if out.len() < 8 { return false; }
+    return client::[bool](h, false, |inout c| { return read_crop(c, ticket, out); });
+}
+
+fn read_crop(c: Client, ticket: u64, out: MutSlice[i32]) -> bool {
+    let i = ready(c, ticket) ?? return false;
+    let a = c.commits.at[i].view.crop;
+    out[0] = if a.w != 0 { 1i32 } else { 0i32 };
+    out[1] = a.x;
+    out[2] = a.y;
+    out[3] = a.w;
+    out[4] = a.h;
+    out[5] = if a.dw != 0 { 1i32 } else { 0i32 };
+    out[6] = a.dw;
+    out[7] = a.dh;
+    return true;
+}
+
+// Apply rectangles in order. Kinds zero and one are surface and image
+// damage, two and three are opaque and input region operations.
+@export("C")
+pub fn wls_rect(h: u64, ticket: u64, index: usize, out: MutSlice[u64]) -> bool can(Alloc, LockLevel <= 1) {
+    if out.len() < 6 { return false; }
+    return client::[bool](h, false, |inout c| { return read_rect(c, ticket, index, out); });
+}
+
+fn read_rect(c: Client, ticket: u64, index: usize, out: MutSlice[u64]) -> bool {
+    for i in 0usize..c.commits.len() {
+        if c.commits.at[i].number != ticket || c.commits.at[i].wait != 0 { continue; }
+        let a = c.commits.at[i].rects.get(index) ?? return false;
+        out[0] = a.kind as u64;
+        out[1] = if a.subtract { 1u64 } else { 0u64 };
+        out[2] = a.x as i64 as u64;
+        out[3] = a.y as i64 as u64;
+        out[4] = a.w as u64;
+        out[5] = a.h as u64;
+        return true;
+    }
+    return false;
+}
+
+fn copy_text(s: Slice[u8], out: MutSlice[u8]) -> usize {
+    if out.len() >= s.len() { for j in 0usize..s.len() { out[j] = s[j]; } } return s.len();
+}
+
+@export("C")
+pub fn wls_label(h: u64, ticket: u64, app: bool, out: MutSlice[u8]) -> usize can(Alloc, LockLevel <= 1) {
+    return client::[usize](h, usize.MAX, |inout c| {
+            for i in 0usize..c.commits.len() {
+                if c.commits.at[i].number != ticket || c.commits.at[i].wait != 0 { continue; }
+                if app { return copy_text(c.commits.at[i].app.as_slice(), out); }
+                return copy_text(c.commits.at[i].title.as_slice(), out);
+            }
+            return usize.MAX;
+        });
+}
+
+// For direct scanout, signal callbacks and advance the queue while the
+// image stays pinned. Pass the same ticket to wls_present after retirement.
+@export("C")
+pub fn wls_drawn(h: u64, ticket: u64, time: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return client::[bool](h, false, |inout c| { return finish(inout c, ticket, time, true); });
+}
+
+// Retire after the last scene reader has finished with the mapping.
+// If the frame was consumed immediately this also signals its callbacks.
+@export("C")
+pub fn wls_present(h: u64, ticket: u64, time: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return client::[bool](h, false, |inout c| { return finish(inout c, ticket, time, false); });
+}
+
+// Fixed coordinates and axis values are signed 24.8 bit patterns.
+// Opcodes follow wl_pointer. The last two words carry coordinates,
+// button and state, or axis and distance.
+@export("C")
+pub fn wls_pointer(h: u64, op: u32, surface: u32, time: u32, a: u32, b: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return pair::[u32](h, 0, |inout srv, inout c| {
+            let serial = pointer(inout c, op, surface, time, a, b);
+            if op == 0 && serial != 0 {
+                for i in 0usize..srv.clients.len() {
+                    let old = srv.clients.at[i].pointer;
+                    if old != 0 { let _ = pointer(inout srv.clients.at[i], 1, old, time, 0, 0); }
+                }
+            }
+            return serial;
+        });
+}
+
+@export("C")
+pub fn wls_focus(h: u64, surface: u32, keys: Slice[u64]) -> u32 can(Alloc, LockLevel <= 1) {
+    return pair::[u32](h, 0, |inout srv, inout c| {
+            let serial = focus(inout c, surface, keys);
+            if serial == 0 || !notify(inout c, srv.owner, srv.generation, srv.mime.as_slice()) { return 0u32; }
+            if surface != 0 {
+                for i in 0usize..srv.clients.len() {
+                    let old = srv.clients.at[i].keyboard;
+                    if old != 0 { let _ = focus(inout srv.clients.at[i], 0, keys[..0]); }
+                }
+            }
+            return serial;
+        });
+}
+
+@export("C")
+pub fn wls_key(h: u64, time: u32, key: u32, state: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return client::[u32](h, 0, |inout c| { return keyboard(inout c, 3, time, key, state, 0); });
+}
+
+@export("C")
+pub fn wls_modifiers(h: u64, depressed: u32, latched: u32, held: u32, group: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return client::[u32](h, 0, |inout c| { return keyboard(inout c, 4, depressed, latched, held, group); });
+}
+
+// State bits select maximized, fullscreen, resizing and activated.
+@export("C")
+pub fn wls_configure(h: u64, surface: u32, w: u32, height: u32, flags: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    if w > 2147483647 || height > 2147483647 || flags > 15 { return 0; }
+    return client::[u32](h, 0, |inout c| {
+            let i = c.lookup(surface, Kind.Surface) ?? return 0u32;
+            let m = c.objects.at[i].m;
+            if m.view.role != Kind.Top || !m.initial || !configure(inout c, i, w, height, flags) { return 0u32; }
+            let serial = c.sequence;
+            if !reactive(inout c, m.key) { return 0u32; }
+            return serial;
+        });
+}
+
+@export("C")
+pub fn wls_close(h: u64, surface: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return client::[bool](h, false, |inout c| {
+            let i = c.lookup(surface, Kind.Surface) ?? return false;
+            let j = c.index(c.objects.at[i].m.role) ?? return false;
+            let role = c.objects.at[j].m;
+            if role.kind == Kind.Popup { return dismiss(inout c, j); }
+            if role.kind != Kind.Top { return false; }
+            c.output.empty(role.id, 1);
+            return !c.output.failed;
+        });
+}
+
+@export("C")
+pub fn wls_ping(h: u64, base: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return client::[u32](h, 0, |inout c| {
+            let i = c.lookup(base, Kind.Shell) ?? return 0u32;
+            let pending = c.objects.at[i].m.serial;
+            if pending != 0 { return pending; }
+            let serial = c.serial();
+            c.objects.at[i].m.serial = serial;
+            c.output.one(base, 0, serial);
+            return serial;
+        });
+}
+
+// The host lends the sealed table for the lifetime of this server.
+// Each 16-byte entry has a 16-bit index in the feedback array.
+@export("C")
+pub fn wls_dmabuf_enable(server_id: u64, dev_id: u64, table_fd: u64, table_size: u32, format_count: u32) -> bool can(Alloc, LockLevel <= 1) {
+    if dev_id == 0 || table_fd == 0 || format_count == 0 || format_count > 65536 || format_count > table_size / 16 { return false; }
+    return server::[bool](server_id, false, |inout srv| {
+            let old = srv.screen;
+            if old.table != 0 && (old.device != dev_id || old.table != table_fd || old.table_size != table_size || old.formats != format_count) { return false; }
+            srv.screen.device = dev_id;
+            srv.screen.table = table_fd;
+            srv.screen.table_size = table_size;
+            srv.screen.formats = format_count;
+            return set_global(inout srv, 10, true);
+        });
+}
+
+@export("C")
+pub fn wls_global(id: u64, name: u32, enabled: bool) -> bool can(Alloc, LockLevel <= 1) {
+    if name == 0 || name > 10 { return false; }
+    return server::[bool](id, false, |inout srv| { return set_global(inout srv, name, enabled); });
+}
+
+fn set_global(inout srv: Server, name: u32, enabled: bool) -> bool can(Alloc) {
+    if name == 10 && enabled && srv.screen.table == 0 { return false; }
+    let mask = 1u32 << (name - 1);
+    if ((srv.screen.globals & mask) != 0) == enabled { return true; }
+    srv.screen.globals = srv.screen.globals ^ mask;
+    for i in 0usize..srv.clients.len() {
+        srv.clients.at[i].screen = srv.screen;
+        let n = srv.clients.at[i].objects.len();
+        for j in 0usize..n {
+            let m = srv.clients.at[i].objects.at[j].m;
+            if m.kind == Kind.Registry {
+                if enabled { announce(inout srv.clients.at[i], m.id, name); } else { srv.clients.at[i].output.one(m.id, 1, name); }
+            }
+        }
+    }
+    return true;
+}
+
+@export("C")
+pub fn wls_output(id: u64, width: u32, height: u32, scale: u32) -> bool can(Alloc, LockLevel <= 1) {
+    if scale == 0 || width < scale || height < scale || width > 2147483647 || height > 2147483647 { return false; }
+    return server::[bool](id, false, |inout srv| {
+            srv.screen.width = width;
+            srv.screen.height = height;
+            srv.screen.scale = scale;
+            for i in 0usize..srv.clients.len() {
+                srv.clients.at[i].screen = srv.screen;
+                let n = srv.clients.at[i].objects.len();
+                for j in 0usize..n {
+                    let m = srv.clients.at[i].objects.at[j].m;
+                    if m.kind == Kind.Output { output(inout srv.clients.at[i], m.id, m.version); }
+                }
+                if !reactive(inout srv.clients.at[i], 0) { return false; }
+            }
+            return true;
+        });
+}

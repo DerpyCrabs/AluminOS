@@ -1,0 +1,71 @@
+// SVG numbers can run together at a sign or a second decimal point.
+// Arc flags, unlike coordinates, always consume exactly one digit.
+pub fn space(c: u8) -> bool {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+fn digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
+
+pub struct Reader { pub pos: usize, pub ok: bool }
+
+impl Reader {
+    pub fn new() -> Reader { return Reader { pos: 0usize, ok: true }; }
+
+    pub fn skip(inout self, s: Slice[u8]) {
+        while self.pos < s.len() && (space(s[self.pos]) || s[self.pos] == ',') { self.pos += 1usize; }
+    }
+
+    pub fn flag(inout self, s: Slice[u8]) -> bool {
+        self.skip(s);
+        if self.pos == s.len() || (s[self.pos] != '0' && s[self.pos] != '1') {
+            self.ok = false;
+            return false;
+        }
+        self.pos += 1usize;
+        return s[self.pos - 1usize] == '1';
+    }
+
+    fn sign(inout self, s: Slice[u8]) -> bool {
+        if self.pos < s.len() && (s[self.pos] == '-' || s[self.pos] == '+') {
+            self.pos += 1usize;
+            return s[self.pos - 1usize] == '-';
+        }
+        return false;
+    }
+
+    pub fn number(inout self, s: Slice[u8]) -> f64 {
+        self.skip(s);
+        let neg = self.sign(s);
+        var value = 0.0;
+        var seen = false;
+        while self.pos < s.len() && digit(s[self.pos]) {
+            value = value * 10.0 + ((s[self.pos] - '0') as f64);
+            self.pos += 1usize;
+            seen = true;
+        }
+        if self.pos < s.len() && s[self.pos] == '.' {
+            self.pos += 1usize;
+            var place = 0.1;
+            while self.pos < s.len() && digit(s[self.pos]) {
+                value += place * ((s[self.pos] - '0') as f64);
+                place *= 0.1;
+                self.pos += 1usize;
+                seen = true;
+            }
+        }
+        if self.pos < s.len() && (s[self.pos] == 'e' || s[self.pos] == 'E') {
+            self.pos += 1usize;
+            let down = self.sign(s);
+            let start = self.pos;
+            var exp = 0usize;
+            while self.pos < s.len() && digit(s[self.pos]) {
+                if exp < 309usize { exp = exp * 10usize + ((s[self.pos] - '0') as usize); }
+                self.pos += 1usize;
+            }
+            if self.pos == start || exp > 308usize { self.ok = false; return 0.0; }
+            for i in 0usize..exp { value *= if down { 0.1 } else { 10.0 }; }
+        }
+        if !seen || !(value <= 1.0e12) { self.ok = false; return 0.0; }
+        return if neg { -value } else { value };
+    }
+}

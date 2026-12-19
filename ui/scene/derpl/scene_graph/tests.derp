@@ -1,0 +1,456 @@
+import c_abi.{
+    sg_create, sg_clone, sg_destroy, sg_insert, sg_update, sg_get, sg_has_gpu, sg_style, sg_set_root_opacity, sg_clone_image, sg_plan_image, sg_raise, sg_remove, sg_hold_frame,
+    sg_rounded_contains, sg_band, sg_capture, sg_plan, sg_info, sg_scanout, sg_drop_plan,
+    sg_pool_create, sg_pool_destroy, sg_surface_create, sg_surface_release, sg_write, sg_finish, sg_read, sg_adopt_writer,
+    sg_copy_rows, sg_validate, sg_gpu_publish, sg_retired, sg_recover, sg_region, sg_prepare, sg_item, sg_drop_image,
+    sg_render, sg_render_surface, sg_frame_proof, sg_image_damage, sg_rows_clip, sg_rows_include, sg_rows_range, sg_damage_clip,
+    sg_damage_add, sg_damage_include, sg_damage_rows, sg_damage_bounds, sg_damage_disjoint
+};
+import geometry.{ Rect, Area, area };
+import damage.{ clean, Rows };
+import surface.{ Geometry, Writer, Placement, NONE, OK, BAD_PIXEL, INVALID_HANDLE, INVALID_NODE, INVALID_FRAME, INVALID_PHASE, READERS, CAPACITY, GPU_REQUIRED };
+import tree.{ group, Node };
+
+fn view(w: u32, h: u32) -> Rect { return Rect { width: w, height: h, ..default }; }
+fn solid(w: u32, h: u32, color: u32) -> Node {
+    return Node { clip: view(w, h), kind: 1, width: w, height: h, color: color, ..default };
+}
+fn image(id: u64, kind: u32) -> Node { return Node { clip: view(0, 0), kind: kind, image: id, ..default }; }
+fn target(bytes: MutSlice[u8], g: Geometry) -> Writer {
+    return Writer { geometry: g, data: trust(RawPtr) { raw_mut(inout bytes[0]) }, length: bytes.len(), ..default };
+}
+@test
+fn ordered_tree_clone_and_destroy() can(Alloc, Panic, LockLevel <= 1) {
+    let a = sg_create().id;
+    let b = sg_create().id;
+    assert(a != 0 && b != a);
+    let root = sg_insert(a, NONE, group()).id;
+    assert_eq(root, 0u64);
+    let child = sg_insert(a, root, group()).id;
+    let other = sg_insert(a, root, group()).id;
+    assert_eq(sg_set_root_opacity(a, child, 255), INVALID_NODE);
+    assert_eq(sg_raise(a, child), OK);
+    assert_eq(sg_get(a, root).first, other);
+    assert_eq(sg_get(a, other).next, child);
+    assert_eq(sg_insert(b, root, group()).status, INVALID_NODE);
+    let copy = sg_clone(a).id;
+    assert_eq(sg_remove(a, root), OK);
+    assert_eq(sg_get(a, child).id, NONE);
+    assert_eq(sg_get(copy, child).parent, root);
+    assert(sg_insert(a, NONE, group()).id > other);
+    assert_eq(sg_destroy(a), OK);
+    assert_eq(sg_destroy(b), OK);
+    assert_eq(sg_destroy(copy), OK);
+    assert_eq(sg_destroy(a), INVALID_HANDLE);
+    let fresh = sg_create().id;
+    assert(fresh != a);
+    assert_eq(sg_destroy(fresh), OK);
+}
+@test
+fn held_snapshot_ignores_live_mutation() can(Alloc, Panic, LockLevel <= 1) {
+    let s = sg_create().id;
+    let root = sg_insert(s, NONE, group()).id;
+    let leaf = sg_insert(s, root, solid(1, 1, 0xff0000ff)).id;
+    assert_eq(sg_hold_frame(s, root, root), OK);
+    assert_eq(sg_update(s, leaf, solid(1, 1, 0xffff0000)), OK);
+    assert_eq(sg_hold_frame(s, root, root), OK);
+    let p = sg_capture(s, view(1, 1), true).id;
+    let plan = sg_plan(p);
+    assert_eq(plan.count, 1usize);
+    assert_eq(trust(RawPtr) { (*plan.draws).color }, 0xff0000ffu32);
+    assert_eq(sg_hold_frame(s, root, NONE), OK);
+    assert_eq(sg_get(s, root).last, leaf);
+    assert_eq(sg_drop_plan(p), OK);
+    assert_eq(sg_destroy(s), OK);
+}
+@test
+fn deep_tree_and_growth() can(Alloc, Panic, LockLevel <= 1) {
+    let s = sg_create().id;
+    var parent = NONE;
+    for i in 0u64..4096u64 {
+        let n = sg_insert(s, parent, group());
+        assert_eq(n.id, i);
+        parent = n.id;
+    }
+    assert_eq(sg_insert(s, parent, solid(1, 1, 0xffffffff)).status, OK);
+    let p = sg_capture(s, view(1, 1), true).id;
+    assert_eq(sg_plan(p).count, 1usize);
+    assert_eq(sg_drop_plan(p), OK);
+    assert_eq(sg_remove(s, 0), OK);
+    assert_eq(sg_get(s, parent).id, NONE);
+    assert_eq(sg_destroy(s), OK);
+}
+@test
+fn alternating_repair_slots() can(Panic) {
+    let screen = Rect { x: 100, y: 200, width: 10, height: 10 };
+    var slots = [Rows { kind: 2, ..default }; 2];
+    let x = [98i32, 103i32, 109i32, 103i32];
+    let y = [198i32, 202i32, 207i32, 205i32];
+    let first = [0u32, 0u32, 2u32, 5u32];
+    for i in 0usize..4usize {
+        let d = sg_rows_clip(screen, Rect { x: x[i], y: y[i], width: 4, height: 4 });
+        for k in 0usize..2usize { slots[k] = sg_rows_include(slots[k], d); }
+        let copy = sg_rows_range(slots[i % 2], 10);
+        assert_eq(copy.first, first[i]);
+        assert_eq(copy.end, 10u32);
+        slots[i % 2] = Rows { ..default };
+    }
+    assert_eq(sg_damage_clip(screen, screen).full, 1u32);
+    assert_eq(sg_rows_clip(screen, screen).kind, 1u32);
+}
+@test
+fn disjoint_sweep_and_queue_overflow() can(Alloc, Panic) {
+    let a = sg_damage_add(clean(), area(0, 0, 100, 100));
+    let b = sg_damage_add(clean(), area(50, 50, 100, 100));
+    let r = sg_damage_include(a, b);
+    assert_eq(sg_damage_bounds(r, 120, 120).width, 120u32);
+    assert_eq(sg_damage_rows(r, 140).end, 140u32);
+    var out = [Area { ..default }; 64];
+    let n = sg_damage_disjoint(r, 300, 300, trust(RawPtr) { raw_mut(inout out[0]) }, 64);
+    assert_eq(n, 3usize);
+    var pixels = 0u64;
+    for i in 0usize..n {
+        pixels += out[i].pixels();
+        for j in 0usize..i { assert(out[i].intersect(out[j]).empty()); }
+    }
+    assert_eq(pixels, 17500u64);
+    var sparse = clean();
+    for i in 0u32..17u32 { sparse = sg_damage_add(sparse, area(i % 9 * 32, i / 9 * 32, 16, 16)); }
+    assert_eq(sparse.len, 16u32);
+    var total = 0u64;
+    for j in 0usize..16usize { total += sparse.rects[j].pixels(); }
+    assert_eq(total, 4608u64);
+}
+@test
+fn rounded_bands_match_pixel_centers() can(Panic) {
+    let rect = view(22, 22);
+    var y = 0u32;
+    while y < 22 {
+        let b = sg_band(22, 22, 11, y);
+        assert(b.height > 0);
+        for row in y..b.bottom() {
+            for x in 0u32..22u32 { assert_eq(sg_rounded_contains(rect, 11, x as i32, row as i32), x >= b.x && x < b.right()); }
+        }
+        y += b.height;
+    }
+    assert_eq(sg_band(16, u32.MAX, 0, 0).height, u32.MAX);
+}
+@test
+fn isolated_cpu_and_overlapping_damage() can(Alloc, Panic, LockLevel <= 1) {
+    let s = sg_create().id;
+    let _ = sg_insert(s, NONE, solid(3, 1, 0xffff0000));
+    let root = sg_insert(s, NONE, solid(3, 1, 0xff0000ff)).id;
+    assert_eq(sg_set_root_opacity(s, root, 128), OK);
+    let _ = sg_insert(s, root, solid(1, 1, 0xff00ff00));
+    let g = Geometry { width: 3, height: 1, stride: 15, format: 1 };
+    var pixels = [177u8; 15];
+    let frame = target(pixels.as_mut_slice(), g);
+    let changes = [view(2, 1), view(1, 1)];
+    assert_eq(sg_render(s, frame, 1, trust(RawPtr) { raw_ptr(changes[0]) }, 2), OK);
+    assert_eq(pixels[0], 127u8);
+    assert_eq(pixels[1], 128u8);
+    assert_eq(pixels[6], 128u8);
+    assert_eq(pixels[8], 177u8);
+    assert_eq(pixels[14], 177u8);
+    assert_eq(sg_render(s, frame, 0, null_ptr::[Rect](), 0), OK);
+    assert_eq(pixels[8], 128u8);
+    assert_eq(pixels[10], 127u8);
+    assert_eq(pixels[14], 0u8);
+    assert_eq(sg_destroy(s), OK);
+}
+@test
+fn write_validation_retry_and_weak_views() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(1).id;
+    let g = Geometry { width: 4, height: 3, stride: 20, format: 1 };
+    let id = sg_surface_create(pool, g, false).id;
+    assert_eq(sg_surface_create(pool, g, false).status, CAPACITY);
+    let w = sg_write(pool, id, true);
+    assert_eq(sg_write(pool, id, true).status, INVALID_PHASE);
+    let buf = trust(RawPtr) { mut_slice_from_raw(w.data, w.length) };
+    buf[0] = 100;
+    buf[16] = 255;
+    assert_eq(sg_finish(pool, id, false), BAD_PIXEL);
+    assert_eq(sg_read(pool, id).status, INVALID_PHASE);
+    buf[3] = 255;
+    assert_eq(sg_finish(pool, id, false), OK);
+    let im = sg_read(pool, id).id;
+    let crop = sg_region(im, 0, area(1, 1, 3, 2), false).id;
+    let nested = sg_region(crop, 0, area(2, 1, 1, 1), false).id;
+    assert_eq(sg_item(crop, 0).image.length, 32usize);
+    let saved = sg_item(nested, 0).image;
+    assert_eq(saved.region.x, 3u32);
+    assert_eq(saved.region.y, 2u32);
+    assert_eq(sg_region(crop, 0, area(u32.MAX, 0, 1, 1), false).status, INVALID_FRAME);
+    assert_eq(sg_drop_image(nested), OK);
+    let recovered = sg_recover(saved.publication, saved.region).id;
+    assert(sg_item(recovered, 0).image.data == saved.data);
+    assert_eq(sg_drop_image(crop), OK);
+    assert_eq(sg_drop_image(im), OK);
+    assert_eq(sg_write(pool, id, true).status, READERS);
+    assert_eq(sg_drop_image(recovered), OK);
+    assert(sg_write(pool, id, true).data == w.data);
+    assert(sg_retired(saved.publication));
+    assert_eq(sg_finish(pool, id, false), OK);
+    assert_eq(sg_recover(saved.publication, saved.region).status, INVALID_HANDLE);
+    assert_eq(sg_surface_release(pool, id), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn gpu_crop_culling_and_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(0).id;
+    let whole = sg_gpu_publish(pool, 16, 8, 0, true).id;
+    let crop = sg_region(whole, 0, area(2, 1, 9, 7), false).id;
+    let key = sg_item(crop, 0).image.publication;
+    let s = sg_create().id;
+    let back = sg_insert(s, NONE, image(crop, 3)).id;
+    let front = sg_insert(s, NONE, solid(4, 7, 0xffffffff)).id;
+    let p = sg_capture(s, view(9, 7), true).id;
+    let plan = sg_plan(p);
+    assert_eq(plan.count, 2usize);
+    let draws = trust(RawPtr) { slice_from_raw(plan.draws, plan.count) };
+    assert_eq(draws[0].node, back);
+    assert_eq(draws[0].sx, 4u32);
+    assert_eq(draws[0].image.region.x, 2u32);
+    assert_eq(draws[0].destination.width, 5u32);
+    assert_eq(draws[1].node, front);
+    assert_eq(sg_info(p, back, 0).width, 9u32);
+    assert(!sg_scanout(p, back));
+    let independent = sg_plan_image(p, 0).id;
+    assert_eq(sg_item(independent, 0).image.publication, key);
+    assert_eq(sg_drop_image(whole), OK);
+    assert_eq(sg_drop_image(crop), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+    assert_eq(sg_destroy(s), OK);
+    assert(!sg_retired(key));
+    assert_eq(sg_drop_plan(p), OK);
+    assert(!sg_retired(key));
+    assert_eq(sg_drop_image(independent), OK);
+    assert(sg_retired(key));
+}
+@test
+fn direct_scanout_and_gpu_rejection_before_clear() can(Alloc, Panic, LockLevel <= 1) {
+    let s = sg_create().id;
+    let pool = sg_pool_create(1).id;
+    let im = sg_gpu_publish(pool, 4, 1, 1, true).id;
+    let n = sg_insert(s, NONE, image(im, 3)).id;
+    assert(sg_has_gpu(s));
+    let p = sg_capture(s, view(4, 1), true).id;
+    assert(sg_scanout(p, n));
+    let g = Geometry { width: 8, height: 1, stride: 32, format: 1 };
+    var bytes = [99u8; 32];
+    let frame = target(bytes.as_mut_slice(), g);
+    let changes = [Rect { x: 4, y: 0, width: 4, height: 1 }, view(1, 1)];
+    let ptr = trust(RawPtr) { raw_ptr(changes[0]) };
+    assert_eq(sg_render(s, frame, 1, ptr, 2), GPU_REQUIRED);
+    assert_eq(bytes[31], 99u8);
+    assert_eq(sg_render(s, frame, 1, ptr, 1), OK);
+    assert_eq(bytes[15], 99u8);
+    assert_eq(bytes[31], 0u8);
+    assert_eq(sg_drop_plan(p), OK);
+    assert_eq(sg_drop_image(im), OK);
+    assert_eq(sg_destroy(s), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn prepared_batch_and_hidden_metadata() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(1).id;
+    let id = sg_surface_create(pool, Geometry { width: 1, height: 1, stride: 4, format: 1 }, true).id;
+    assert_eq(sg_finish(pool, id, true), OK);
+    let im = sg_read(pool, id).id;
+    let items = [Placement { image: im, x: -1, ..default }, Placement { image: im, x: 2, ..default }];
+    let batch = sg_prepare(4, trust(RawPtr) { raw_ptr(items[0]) }, 2).id;
+    let s = sg_create().id;
+    let n = sg_insert(s, NONE, group()).id;
+    assert_eq(sg_update(s, n, image(batch, 4)), OK);
+    assert_eq(sg_drop_image(im), OK);
+    assert_eq(sg_drop_image(batch), OK);
+    let p = sg_capture(s, view(1, 1), true).id;
+    assert_eq(sg_plan(p).count, 0usize);
+    assert_eq(sg_info(p, n, 1).width, 1u32);
+    assert_eq(sg_write(pool, id, true).status, READERS);
+    assert_eq(sg_update(s, n, group()), OK);
+    assert_eq(sg_write(pool, id, true).status, OK);
+    assert_eq(sg_render_surface(s, pool, id, 0, null_ptr::[Rect](), 0), OK);
+    assert_eq(sg_write(pool, id, false).geometry.format, 0u32);
+    assert_eq(sg_drop_plan(p), OK);
+    assert_eq(sg_destroy(s), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn copy_rows_and_thaw_reuse_storage() can(Alloc, Panic, LockLevel <= 1) {
+    let g = Geometry { width: 1, height: 2, stride: 8, format: 1 };
+    let bytes = [3u8, 2u8, 1u8, 4u8, 255u8, 255u8, 255u8, 0u8, 7u8, 6u8, 5u8, 8u8, 0u8, 0u8, 0u8, 0u8];
+    let ptr = trust(RawPtr) { raw_ptr(bytes[0]) };
+    assert_eq(sg_validate(g, ptr, 16), OK);
+    assert_eq(sg_copy_rows(g, ptr, 15, false).status, INVALID_FRAME);
+    let im = sg_copy_rows(g, ptr, 16, false).id;
+    let info = sg_item(im, 0).image;
+    assert_eq(info.stride, 4usize);
+    assert_eq(info.length, 8usize);
+    let pool = sg_pool_create(1).id;
+    let crop = sg_region(im, 0, area(0, 1, 1, 1), false).id;
+    assert_eq(sg_adopt_writer(pool, crop).status, READERS);
+    assert_eq(sg_adopt_writer(pool, im).status, READERS);
+    assert_eq(sg_drop_image(crop), OK);
+    let id = sg_adopt_writer(pool, im).id;
+    assert(sg_retired(info.publication));
+    assert(sg_write(pool, id, false).data as *u8 == info.data);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn tile_damage_merges_only_adjacent_runs() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(2).id;
+    let g = Geometry { width: 65, height: 33, stride: 264, format: 0 };
+    let a = sg_surface_create(pool, g, false).id;
+    let b = sg_surface_create(pool, g, true).id;
+    let w = sg_write(pool, b, false);
+    let buf = trust(RawPtr) { mut_slice_from_raw(w.data, w.length) };
+    buf[3] = 1;
+    buf[32 * 264 + 3] = 2;
+    buf[259] = 3;
+    buf[260] = 99;
+    assert_eq(sg_finish(pool, b, false), OK);
+    let old = sg_read(pool, a).id;
+    let next = sg_read(pool, b).id;
+    var out = [Area { ..default }; 2];
+    let ptr = trust(RawPtr) { raw_mut(inout out[0]) };
+    assert_eq(sg_image_damage(old, next, ptr, 2), 2usize);
+    assert_eq(out[0].height, 33u32);
+    assert_eq(out[1].width, 1u32);
+    assert_eq(sg_image_damage(old, old, ptr, 2), 0usize);
+    assert_eq(sg_drop_image(old), OK);
+    assert_eq(sg_drop_image(next), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn motion_keeps_borrowed_image_and_lease() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(1).id;
+    let s = sg_create().id;
+    let im = sg_gpu_publish(pool, 2, 1, 0, true).id;
+    let key = sg_item(im, 0).image.publication;
+    let id = sg_insert(s, NONE, image(im, 3)).id;
+    assert_eq(sg_drop_image(im), OK);
+    var n = sg_get(s, id).node;
+    n.x = 1;
+    assert_eq(sg_update(s, id, n), OK);
+    assert_eq(sg_item(n.image, 0).image.publication, key);
+    assert_eq(sg_drop_image(im), INVALID_HANDLE);
+    let cloned = sg_clone_image(n.image).id;
+    assert_eq(sg_item(cloned, 0).image.publication, key);
+    assert_eq(sg_drop_image(cloned), OK);
+    assert_eq(sg_remove(s, id), OK);
+    assert(sg_retired(key));
+    assert_eq(sg_insert(s, NONE, n).status, INVALID_HANDLE);
+    assert_eq(sg_destroy(s), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn frame_proofs_follow_coverage_and_mutation() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(1).id;
+    let s = sg_create().id;
+    let g = Geometry { width: 4, height: 2, stride: 19, format: 1 };
+    let id = sg_surface_create(pool, g, true).id;
+    assert_eq(sg_frame_proof(pool, id), 1u32);
+    let bg = sg_insert(s, NONE, solid(4, 2, 0xff4080ff)).id;
+    assert_eq(sg_render_surface(s, pool, id, 0, null_ptr::[Rect](), 0), OK);
+    assert_eq(sg_frame_proof(pool, id), 3u32);
+    let rects = [view(1, 1)];
+    let ptr = trust(RawPtr) { raw_ptr(rects[0]) };
+    assert_eq(sg_remove(s, bg), OK);
+    assert_eq(sg_render_surface(s, pool, id, 2, ptr, 1), OK);
+    assert_eq(sg_frame_proof(pool, id), 3u32);
+    assert_eq(sg_render_surface(s, pool, id, 1, ptr, 1), OK);
+    assert_eq(sg_frame_proof(pool, id), 1u32);
+    let w = sg_write(pool, id, false);
+    trust(RawPtr) { *w.data = 255; }
+    assert_eq(sg_frame_proof(pool, id), 0u32);
+    assert_eq(sg_finish(pool, id, false), BAD_PIXEL);
+    assert_eq(sg_destroy(s), OK);
+    assert_eq(sg_pool_destroy(pool), OK);
+}
+@test
+fn rounded_parent_shadow_and_seam() can(Alloc, Panic, LockLevel <= 1) {
+    let s = sg_create().id;
+    var n = group();
+    n.clipped = 1;
+    n.clip = view(22, 22);
+    let root = sg_insert(s, NONE, n).id;
+    assert_eq(sg_style(s, root, 11, true), OK);
+    let leaf = sg_insert(s, root, solid(22, 22, 0xffffffff)).id;
+    var count = 0u64;
+    for x in 0i32..2i32 {
+        let v = Rect { x: 11 * x, y: 0, width: 11, height: 22 };
+        let p = sg_capture(s, v, false).id;
+        let plan = sg_plan(p);
+        assert(plan.count > 1);
+        let draws = trust(RawPtr) { slice_from_raw(plan.draws, plan.count) };
+        assert_eq(draws[0].node, root);
+        assert_eq(draws[0].color, 0x06000000u32);
+        for i in 0usize..draws.len() {
+            if draws[i].node == leaf { count += draws[i].destination.pixels(); }
+        }
+        assert_eq(sg_drop_plan(p), OK);
+    }
+    var expected = 0u64;
+    for y in 0i32..22i32 {
+        for x in 0i32..22i32 {
+            let dx = x * 2 - 21;
+            let dy = y * 2 - 21;
+            if dx * dx + dy * dy <= 484 { expected += 1; }
+        }
+    }
+    assert_eq(count, expected);
+    assert_eq(sg_destroy(s), OK);
+}
+@test
+fn invalid_geometry_and_memory_backed_pool() can(Alloc, Panic, LockLevel <= 1) {
+    let pool = sg_pool_create(usize.MAX).id;
+    let bad = Geometry { width: 1, height: u32.MAX, stride: usize.MAX, format: 0 };
+    assert_eq(sg_surface_create(pool, bad, false).status, INVALID_FRAME);
+    assert_eq(sg_surface_create(pool, Geometry { width: 2, height: 1, stride: 7, ..default }, false).status, INVALID_FRAME);
+    let g = Geometry { width: 1, height: 1, stride: 4, format: 0 };
+    var images = [0u64; 130];
+    for i in 0usize..130usize {
+        let id = sg_surface_create(pool, g, false);
+        assert_eq(id.id, i as u64);
+        images[i] = sg_read(pool, id.id).id;
+        assert_eq(sg_write(pool, id.id, true).status, READERS);
+    }
+    assert_eq(sg_pool_destroy(pool), OK);
+    for i in 0usize..130usize {
+        assert_eq(sg_item(images[i], 0).image.length, 4usize);
+        assert_eq(sg_drop_image(images[i]), OK);
+    }
+}
+@test
+fn gpu_batches_preserve_domain_slots_and_last_reader() can(Alloc, Panic, LockLevel <= 1) {
+    let a = sg_pool_create(0).id;
+    let b = sg_pool_create(0).id;
+    let s = sg_create().id;
+    let im = sg_gpu_publish(a, 16, 16, 0, false).id;
+    let other = sg_gpu_publish(b, 16, 16, 0, false).id;
+    let first = sg_item(im, 0).image;
+    let second = sg_item(other, 0).image;
+    assert_eq(first.serial, second.serial);
+    assert(first.domain != second.domain && first.publication != second.publication);
+    let items = [Placement { image: im, x: -4, ..default }, Placement { image: im, x: 24, y: 8 }];
+    let batch = sg_prepare(5, trust(RawPtr) { raw_ptr(items[0]) }, 2).id;
+    let n = sg_insert(s, NONE, image(batch, 5)).id;
+    let p = sg_capture(s, view(32, 24), true).id;
+    let plan = sg_plan(p);
+    assert_eq(plan.count, 2usize);
+    let draws = trust(RawPtr) { slice_from_raw(plan.draws, plan.count) };
+    assert_eq(draws[0].destination.width, 12u32);
+    assert_eq(draws[1].destination.width, 8u32);
+    assert_eq(draws[1].slot, 1usize);
+    assert_eq(sg_info(p, n, 1).kind, 3u32);
+    assert_eq(sg_drop_image(batch), OK);
+    assert_eq(sg_drop_image(im), OK);
+    assert_eq(sg_drop_image(other), OK);
+    assert_eq(sg_destroy(s), OK);
+    assert(!sg_retired(first.publication) && sg_retired(second.publication));
+    assert_eq(sg_drop_plan(p), OK);
+    assert(sg_retired(first.publication));
+    assert_eq(sg_pool_destroy(a), OK);
+    assert_eq(sg_pool_destroy(b), OK);
+}

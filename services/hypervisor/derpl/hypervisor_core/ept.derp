@@ -1,0 +1,175 @@
+import common.{ HvResult, ok, fail, OK, ADDRESS, PERMISSIONS, CONFLICT, NO_FRAMES, DUPLICATE, get, put };
+
+const MASK: u64 = 0xffffffffff000u64;
+const LIMIT: u64 = 0x10000000000000u64;
+const TOP: u64 = 0x800000000000u64;
+
+fn aligned(a: u64, large: bool) -> bool
+ensures(result == (a < LIMIT && (a & 4095u64) == 0u64 && (!large || (a & 2097151u64) == 0u64))) {
+    return (a & ~MASK) == 0u64 && (!large || (a & 2097151u64) == 0u64);
+}
+
+// kind 0 and 1 select a root pointer and table link, 2 and 3 select
+// 4 KiB and 2 MiB leaves. Rights are R/W/X bits, cache is UC or WB.
+pub fn entry(a: u64, kind: u32, rights: u64, cache: u64) -> HvResult
+ensures(result.status != OK || ((result.value & MASK) == a && a < LIMIT &&
+    (kind != 0u32 || result.value == (a | 30u64)) &&
+    (kind < 2u32 || ((result.value & 7u64) == rights && (rights == 4u64 || (rights & 1u64) != 0u64))))) {
+    if kind >= 2u32 && (kind > 3u32 || rights > 7u64 || ((rights & 1u64) == 0u64 && rights != 4u64) ||
+        (cache != 0u64 && cache != 6u64)) { return fail(PERMISSIONS); }
+    if !aligned(a, kind == 3u32) { return fail(ADDRESS); }
+    if kind == 0u32 { return ok(a | 30u64); }
+    if kind == 1u32 { return ok(a | 7u64); }
+    let flag = if kind == 3u32 { 128u64 } else { 0u64 };
+    return ok(a | rights | (cache << 3u64) | flag);
+}
+
+pub fn index(a: u64, depth: usize) -> usize
+ensures(result < 512usize) {
+    return ((a >> (39u64 - ((depth as u64) & 3u64) * 9u64)) & 511u64) as usize;
+}
+
+fn locate(frames: Slice[u64], count: usize, hpa: u64) -> usize
+ensures(result <= count) {
+    if count <= frames.len() {
+        for i in 0usize..count { if frames[i] == hpa { return i; } }
+    }
+    return count;
+}
+
+// One 512-word table for each address, in allocation order. Advance the
+// cursor even on duplicate or invalid frame returns, just like the allocator.
+fn allocate(frames: Slice[u64], words: MutSlice[u64], inout cursor: usize) -> u32
+ensures(result != OK || (cursor > 0usize && cursor <= frames.len() && cursor <= words.len() / 512usize)) {
+    let n = cursor;
+    if n >= frames.len() || n >= words.len() / 512usize { return NO_FRAMES; }
+    cursor = n + 1usize;
+    let a = frames[n];
+    if !aligned(a, false) { return ADDRESS; }
+    if locate(frames, n, a) != n { return DUPLICATE; }
+    for i in 0usize..512usize { words[n * 512usize + i] = 0u64; }
+    return OK;
+}
+
+pub fn root(frames: Slice[u64], words: MutSlice[u64], inout cursor: usize) -> HvResult
+ensures(result.status != OK || (frames.len() > 0usize && (result.value & 4095u64) == 30u64)) {
+    cursor = 0usize;
+    let code = allocate(frames, words, inout cursor);
+    if code != OK || frames.len() == 0usize { return fail(code); }
+    return entry(frames[0], 0u32, 0u64, 0u64);
+}
+
+pub fn map(frames: Slice[u64], words: MutSlice[u64], inout cursor: usize, gpa: u64, hpa: u64, large: bool, rights: u64, cache: u64) -> u32
+ensures(result != OK || (gpa < 0x1000000000000u64 && (gpa & 4095u64) == 0u64)) {
+    if gpa >= 0x1000000000000u64 || !aligned(gpa, large) { return ADDRESS; }
+    let depth = if large { 2usize } else { 3usize };
+    let leaf = entry(hpa, if large { 3u32 } else { 2u32 }, rights, cache);
+    if leaf.status != OK { return leaf.status; }
+    var table = 0usize;
+    for d in 0usize..4usize {
+        if table >= cursor || cursor > frames.len() || table >= words.len() / 512usize { return NO_FRAMES; }
+        let pos = table * 512usize + index(gpa, d);
+        let link = words[pos];
+        if d == depth {
+            if link != 0u64 { return CONFLICT; }
+            words[pos] = leaf.value;
+            return OK;
+        }
+        if (link & 128u64) != 0u64 { return CONFLICT; }
+        if link == 0u64 {
+            table = cursor;
+            let code = allocate(frames, words, inout cursor);
+            if code != OK || table >= frames.len() { return code; }
+            words[pos] = frames[table] | 7u64;
+        } else {
+            table = locate(frames, cursor, link & MASK);
+        }
+    }
+    return CONFLICT;
+}
+
+@repr(C)
+pub struct HvSpace {
+    pub status: u32 = OK, pub pages: u64 = 0u64, pub cr3: u64 = 0u64,
+    pub guest_end: u64 = 0u64, pub ept: u64 = 0u64,
+}
+
+fn tables(first: u64, last: u64) -> u64
+ensures(result >= 4u64 && result <= 0x100000000000u64) {
+    if last < first { return 4u64; }
+    return 4u64 + ((last >> 39u64) - (first >> 39u64)) +
+    ((last >> 30u64) - (first >> 30u64)) + ((last >> 21u64) - (first >> 21u64));
+}
+
+pub fn plan(va: u64, count: u64) -> HvSpace
+ensures(result.status != OK || (va >= 65536u64 && va < TOP && count > 0u64 && result.cr3 == count * 4096u64 &&
+    result.guest_end > count && result.pages > result.guest_end && result.pages < 0x10000000000000u64)) {
+    if va < 65536u64 || va >= TOP || (va & 4095u64) != 0u64 || count == 0u64 || count > (TOP - va) / 4096u64 {
+        return HvSpace { status: ADDRESS, ..default };
+    }
+    let size = count * 4096u64;
+    let end = count + tables(va, va + size - 1u64);
+    let total = end + tables(0u64, end * 4096u64 - 1u64);
+    return HvSpace { pages: total, cr3: size, guest_end: end, ..default };
+}
+
+struct Writer { start: usize, end: usize, base: u64, flags: u64, used: usize = 4096usize }
+
+fn insert(b: MutSlice[u8], inout w: Writer, addr: u64, leaf: u64) -> u32
+ensures(result == OK || result == NO_FRAMES || result == CONFLICT) {
+    var offset = 0usize;
+    for d in 0usize..4usize {
+        if w.end > b.len() || w.start > w.end || offset > w.end - w.start || w.end - w.start - offset < 4096usize { return NO_FRAMES; }
+        let pos = w.start + offset + index(addr, d) * 8usize;
+        let link = get(b.as_slice(), pos, 8usize);
+        if d == 3usize {
+            if link != 0u64 { return CONFLICT; }
+            put(b, pos, 8usize, leaf);
+        } else if link == 0u64 {
+            if w.used > usize.MAX - 4096usize || w.used as u64 > u64.MAX - w.base { return NO_FRAMES; }
+            offset = w.used;
+            w.used += 4096usize;
+            put(b, pos, 8usize, (w.base + (offset as u64)) | w.flags);
+        } else {
+            if (link & MASK) < w.base { return CONFLICT; }
+            offset = ((link & MASK) - w.base) as usize;
+        }
+    }
+    return OK;
+}
+
+fn cpu_leaf(gpa: u64, mode: u8) -> u64
+ensures((result & 0x25u64) == 0x25u64 && ((result & 2u64) == 0u64 || (result >> 63u64) != 0u64)) {
+    if mode == 3u8 { return (gpa & MASK) | 0x25u64; }
+    return (gpa & MASK) | 0x8000000000000025u64 | (if mode == 2u8 { 0x42u64 } else { 0u64 });
+}
+
+// Modes 0..3 are absent, read, data and code. Table pages are read-only.
+pub fn install(va: u64, hpa: u64, lease: MutSlice[u8], access: Slice[u8]) -> HvSpace
+ensures(result.status != OK || ((result.ept & 4095u64) == 30u64 && result.cr3 == (access.len() as u64) * 4096u64)) {
+    let count = access.len() as u64;
+    var p = plan(va, count);
+    let bad = HvSpace { status: ADDRESS, ..default };
+    if p.status != OK || p.pages * 4096u64 != lease.len() as u64 || !aligned(hpa, false) ||
+    lease.len() as u64 > LIMIT - hpa || p.guest_end > LIMIT / 4096u64 { return bad; }
+    for i in 0usize..access.len() { if access[i] > 3u8 { return bad; } }
+    let split = p.guest_end * 4096u64;
+    let base = hpa + split;
+    p.ept = base | 30u64;
+    for i in (p.cr3 as usize)..lease.len() { lease[i] = 0u8; }
+    var cpu = Writer { start: p.cr3 as usize, end: split as usize, base: p.cr3, flags: 39u64, ..default };
+    var nested = Writer { start: split as usize, end: lease.len(), base: base, flags: 7u64, ..default };
+    for n in 0usize..(p.guest_end as usize) {
+        let mode = if n < access.len() { access[n] } else { 1u8 };
+        if mode == 0u8 { continue; }
+        let gpa = (n as u64) * 4096u64;
+        if n < access.len() {
+            let code = insert(lease, inout cpu, va + gpa, cpu_leaf(gpa, mode));
+            if code != OK { return HvSpace { status: code, ..default }; }
+        }
+        let rights = if mode == 2u8 { 3u64 } else { if mode == 3u8 { 5u64 } else { 1u64 } };
+        let code = insert(lease, inout nested, gpa, (hpa + gpa) | 48u64 | rights);
+        if code != OK { return HvSpace { status: code, ..default }; }
+    }
+    return p;
+}

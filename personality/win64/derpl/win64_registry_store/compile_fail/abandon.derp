@@ -1,0 +1,3 @@
+import tree.{ Mutation };
+// DL3101
+fn abandon(own tx: Mutation) {}

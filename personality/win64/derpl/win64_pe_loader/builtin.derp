@@ -1,0 +1,97 @@
+import bytes.{ eq, clear, put, copy };
+import catalog.{ canonical, identity, starts, suffix, leaf };
+import std.core.text.{ slice_eq_ascii_ci };
+
+pub fn synthesize(b: MutSlice[u8], base: u64) {
+    clear(b);
+    put(b, 0, 2, 0x5a4d);
+    put(b, 60, 4, 128);
+    put(b, 128, 4, 0x4550);
+    put(b, 0x84, 2, 0x8664);
+    put(b, 0x86, 2, 2);
+    put(b, 0x94, 2, 240);
+    put(b, 0x96, 2, 0x2022);
+    put(b, 0x98, 2, 0x20b);
+    put(b, 0xdc, 2, 3);
+    put(b, 0xb0, 8, base);
+    put(b, 0x9c, 4, 0x7000);
+    put(b, 0xa0, 4, 0x8000);
+    put(b, 0xac, 4, 4096);
+    put(b, 0xb8, 4, 4096);
+    put(b, 0xbc, 4, 512);
+    put(b, 0xd0, 4, 65536);
+    put(b, 0xd4, 4, 512);
+    put(b, 0x104, 4, 16);
+    for i in 0usize..2usize {
+        let p = 0x188 + 40 * i;
+        let start = if i == 0 { 4096u64 } else { 32768u64 };
+        let size = if i == 0 { 28672u64 } else { 32768u64 };
+        copy(b, p, if i == 0 { ".text" } else { ".data" });
+        put(b, p + 8, 4, size);
+        put(b, p + 12, 4, start);
+        put(b, p + 16, 4, size);
+        put(b, p + 20, 4, start);
+        put(b, p + 36, 4, if i == 0 { 0x60000020u64 } else { 0xc0000040u64 });
+    }
+    for i in 0usize..3584usize { put(b, 4096 + 8 * i, 8, 0xcccc00006ffa25ff); }
+}
+
+pub fn translated(addr: u64, from: u64, to: u64) -> u64 {
+    if from != 0 && to != 0 && addr >= from && addr - from < 0x420000 && to <= u64.MAX - (addr - from) { return to + (addr - from); }
+    return addr;
+}
+
+pub fn forwarded(dll: Slice[u8], s: Slice[u8]) -> Slice[u8] {
+    if !slice_eq_ascii_ci(canonical(dll), "ntdll") { return ""; }
+    if eq(s, "memcmp") || eq(s, "memcpy") || eq(s, "memmove") || eq(s, "memset") { return "ucrtbase.dll"; }
+    if eq(s, "RtlAddFunctionTable") || eq(s, "RtlDeleteFunctionTable") || eq(s, "RtlCaptureStackBackTrace") || eq(s, "RtlLookupFunctionEntry") || eq(s, "RtlUnwindEx") || eq(s, "RtlVirtualUnwind") || eq(s, "RtlPcToFileHeader") { return "kernel32.dll"; }
+    return "";
+}
+
+pub fn alias(k: Slice[u8], s: Slice[u8]) -> Slice[u8] {
+    if slice_eq_ascii_ci(k, "kernel32") {
+        if eq(s, "GetTempPath2W") { return "GetTempPathW"; }
+        if eq(s, "GetFileInformationByHandleExW") { return "GetFileInformationByHandleEx"; }
+        if eq(s, "SetFileInformationByHandleW") { return "SetFileInformationByHandle"; }
+    }
+    return s;
+}
+
+pub fn api(dll: Slice[u8], name: Slice[u8], inout kind: usize) -> Slice[u8] {
+    let k = canonical(dll);
+    let s = alias(k, name);
+    kind = 1;
+    if suffix(dll) {
+        if slice_eq_ascii_ci(dll, "kernelbase.dll") || slice_eq_ascii_ci(dll, "api-ms-win-core-path-l1-1-0.dll") {
+            let path = identity(1, "api-ms-win-core-path-l1-1-0", s);
+            if path.len() != 0 { return path; }
+        }
+        let direct = if starts(dll, "api-ms-win-core-") || slice_eq_ascii_ci(dll, "kernelbase.dll") { "kernel32" } else { dll[..dll.len() - 4] };
+        let core = identity(1, direct, s);
+        if core.len() != 0 { return core; }
+    }
+    if eq(k, "kernel32") || eq(k, "advapi32") || eq(k, "user32") || eq(k, "gdi32") || eq(k, "ntdll") || eq(k, "version") || eq(k, "bcrypt") || eq(k, "winmm") || eq(k, "setupapi") || eq(k, "ole32") || eq(k, "shlwapi") {
+        let core = identity(1, k, s);
+        if core.len() != 0 { return core; }
+    }
+    for i in 2usize..4usize {
+        kind = i;
+        let v = identity(i, k, s);
+        if v.len() != 0 { return v; }
+        if slice_eq_ascii_ci(k, "cfgmgr32") {
+            let alt = identity(i, "setupapi", s);
+            if alt.len() != 0 { return alt; }
+        }
+    }
+    kind = 0;
+    return "";
+}
+
+pub fn contract(dll: Slice[u8]) -> bool {
+    let s = leaf(dll);
+    return slice_eq_ascii_ci(s, "ucrtbase.dll") || (starts(s, "api-ms-win-crt-") && suffix(s));
+}
+
+pub fn native(dll: Slice[u8]) -> bool {
+    return slice_eq_ascii_ci(dll, "vulkan-1.dll") || slice_eq_ascii_ci(dll, "msvcrt.dll") || (leaf(dll).len() == dll.len() && contract(dll));
+}

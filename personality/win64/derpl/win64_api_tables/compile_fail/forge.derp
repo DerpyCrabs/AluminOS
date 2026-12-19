@@ -1,0 +1,3 @@
+import state.{ Ticket };
+// DL2001
+fn forge() -> Ticket { return Ticket { pos: 1, id: 2 }; }

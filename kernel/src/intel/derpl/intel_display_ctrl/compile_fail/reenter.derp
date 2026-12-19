@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ idc_inspect };
+import ownership.{ Lease };
+
+static HELD: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005
+fn reenter(key: u64) -> Lease can(LockLevel <= 2) {
+    return HELD.with::[Lease](|inout n| idc_inspect(key));
+}

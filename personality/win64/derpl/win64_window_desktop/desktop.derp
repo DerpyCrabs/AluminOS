@@ -1,0 +1,523 @@
+import controls.{ LocalBlock, Images };
+import objects.{ Objects };
+import std.alloc.vec.{ Vec, LinearVec };
+import windows.{ Windows, Info, Create, VISIBLE, MESSAGE, DESKTOP };
+import names.{ Names, ClassInfo };
+import queue.{ Queue, Msg, Filter, message };
+import geometry.{ Point, Rect, Size, Bounds, point, size, rect, mode, scaled, awareness };
+import raw.{ RawBuffer, Packet, Registration };
+import keys.{ Keyboard, hid, lparam, character };
+
+pub struct Process { pub pid: u32, pub context: i32 = 0, pub mouse: Registration, pub keyboard: Registration }
+struct ClipboardItem { pid: u32, format: u32, handle: u64 }
+
+pub struct Hotkey { pub pid: u32, pub hwnd: u64, pub id: i32, pub mods: u32, pub vk: u32 }
+struct Menu { pid: u32, h: u64 }
+
+@repr(C)
+pub struct Event {
+    pub kind: u32 = 0, pub code: u32 = 0, pub flags: u32 = 0, pub x: i32 = 0, pub y: i32 = 0, pub time: u32 = 0
+}
+
+@repr(C)
+pub struct Cursor {
+    pub pos: Point,
+    pub clip: Rect,
+    pub relative: bool = false,
+    pub pointer: bool = false,
+    pub frame: u32 = 1,
+    pub handle: u64 = 0x1001,
+    pub count: i32 = 0
+}
+
+pub fn cursor() -> Cursor { return Cursor { pos: point(0, 0), clip: rect(0, 0, 1920, 1080), ..default }; }
+
+@repr(C)
+pub struct Launch {
+    pub start: u64 = 0, pub read: u64 = 0, pub dll: u64 = 0, pub map: u64 = 0,
+    pub enter: u64 = 0, pub publish: u64 = 0, pub display: u64 = 0,
+    pub width: u32 = 0, pub height: u32 = 0
+}
+
+pub linear struct Desktop {
+    pub launch: Launch,
+    pub local: Vec[LocalBlock], pub images: Vec[Images], pub sequence: u64,
+    pub objects: Objects,
+    pub windows: Windows,
+    pub queues: LinearVec[Queue],
+    pub processes: Vec[Process],
+    pub raw: RawBuffer,
+    pub keys: Keyboard,
+    pub cursor: Cursor,
+    pub messages: Names,
+    pub formats: Names,
+    clipboard: Vec[ClipboardItem],
+    pub opened: u32,
+    menus: Vec[Menu],
+    pub next_menu: u64,
+    pub next_icon: u64,
+    pub hotkeys: Vec[Hotkey],
+    pub native: Size,
+    pub active: Size,
+    pub dpi: u32,
+    pub next_timer: u64
+}
+
+impl Desktop {
+    pub fn new() -> Desktop {
+        return Desktop {
+            launch: Launch { ..default },
+            local: Vec::[LocalBlock].new(), images: Vec::[Images].new(), sequence: 0x58000002,
+            objects: Objects.new(),
+            windows: Windows.new(),
+            queues: LinearVec::[Queue].new(),
+            processes: Vec::[Process].new(),
+            raw: RawBuffer.new(),
+            keys: Keyboard { states: [0u8; 256] },
+            cursor: cursor(),
+            messages: Names.new(false),
+            formats: Names.new(true),
+            clipboard: Vec::[ClipboardItem].new(),
+            opened: 0,
+            menus: Vec::[Menu].new(),
+            next_menu: 0x55000001,
+            next_icon: 0x52000001,
+            hotkeys: Vec::[Hotkey].new(),
+            native: size(1920, 1080),
+            active: size(0, 0),
+            dpi: 96,
+            next_timer: 0x1000
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Desktop {
+            launch: _,
+            local, images, sequence: _,
+            objects,
+            windows,
+            queues,
+            processes,
+            raw,
+            keys: _,
+            cursor: _,
+            messages,
+            formats,
+            clipboard,
+            opened: _,
+            menus,
+            next_menu: _,
+            next_icon: _,
+            hotkeys,
+            native: _,
+            active: _,
+            dpi: _,
+            next_timer: _
+        } = move self;
+        (move objects).dispose();
+        (move local).dispose(); (move images).dispose();
+        (move windows).dispose();
+        (move queues).dispose();
+        (move processes).dispose();
+        (move raw).dispose();
+        (move messages).dispose();
+        (move formats).dispose();
+        (move clipboard).dispose();
+        (move menus).dispose();
+        (move hotkeys).dispose();
+    }
+
+    pub fn process(self, pid: u32) -> Option[usize] {
+        for i in 0usize..self.processes.len() {
+            if self.processes.as_slice()[i].pid == pid { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn admit(inout self, pid: u32) -> Option[usize] can(Alloc) {
+        if pid == 0 { return None; }
+        if let Some(i) = self.process(pid) { return Some(i); }
+        try self.processes.push(Process {
+                pid: pid, mouse: Registration { ..default }, keyboard: Registration { ..default }, ..default
+            }) else |e| return None;
+        return Some(self.processes.len() - 1);
+    }
+
+    pub fn queue(self, tid: u64) -> Option[usize] {
+        for i in 0usize..self.queues.len() {
+            if self.queues.at[i].tid == tid { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn register(inout self, pid: u32, tid: u64, text: Slice[u8], info: ClassInfo, inout error: u32) -> u16 can(Alloc) {
+        error = 87;
+        if text.len() == 0 { return 0; }
+        error = 8;
+        if !self.ensure_queue(pid, tid) { return 0; }
+        if let Some(i) = self.windows.class_index(pid, 0, text) {
+            error = 1410;
+            return 0;
+        }
+        let atom = self.windows.register(pid, text, info);
+        if atom != 0 { error = 0; }
+        return atom;
+    }
+
+    pub fn ensure_queue(inout self, pid: u32, tid: u64) -> bool can(Alloc) {
+        if !self.admit_thread(pid, tid) { return false; }
+        let i = self.queue(tid) ?? return false;
+        self.queues.at[i].gui = true;
+        return true;
+    }
+
+    pub fn admit_thread(inout self, pid: u32, tid: u64) -> bool can(Alloc) {
+        if tid == 0 || pid == 0 { return false; }
+        if let Some(i) = self.queue(tid) { return self.queues.at[i].pid == pid; }
+        let _ = self.admit(pid) ?? return false;
+        try self.queues.push_or_dispose(Queue.new(pid, tid)) else |e| return false;
+        return true;
+    }
+
+    pub fn context(self, pid: u32, tid: u64) -> i32 {
+        if let Some(q) = self.queue(tid) {
+            if self.queues.at[q].pid == pid && self.queues.at[q].context != 0 { return self.queues.at[q].context; }
+        }
+        if let Some(i) = self.process(pid) {
+            let ctx = self.processes.as_slice()[i].context;
+            if ctx != 0 { return ctx; }
+        }
+        return -1;
+    }
+
+    pub fn scale(self, tid: u64) -> u32 {
+        let i = self.queue(tid) ?? return 96;
+        if awareness(self.context(self.queues.at[i].pid, tid)) == 0 { return max(96u32, self.dpi); }
+        return 96;
+    }
+
+    pub fn current(self) -> Size {
+        if self.active.width == 0 { return self.native; }
+        return self.active;
+    }
+
+    pub fn output(self, tid: u64) -> Size {
+        let dpi = self.scale(tid) as u64;
+        let s = self.current();
+        return size(max(1u32, ((s.width as u64) * 96 / dpi) as u32), max(1u32, ((s.height as u64) * 96 / dpi) as u32));
+    }
+
+    fn release_orphans(inout self) {
+        for q in 0usize..self.queues.len() {
+            let owner = self.queues.at[q].pid;
+            for k in 0usize..self.queues.at[q].posts.len() {
+                let m = self.queues.at[q].posts.as_slice()[k];
+                if m.code == 255 && m.hwnd != 0 && self.windows.get(m.hwnd).hwnd == 0 {
+                    let _ = self.raw.release(owner, m.lparam);
+                }
+            }
+        }
+    }
+
+    pub fn retire(inout self, h: u64, pid: u32, tid: u64) -> usize can(Alloc) {
+        let n = self.windows.retire(h, pid, tid);
+        if n != 0 { self.release_orphans(); }
+        var i = self.queues.len();
+        while i > 0 {
+            i -= 1;
+            if self.queues.at[i].pid == pid || self.queues.at[i].tid == tid {
+                if let Some(q) = self.queues.swap_remove(i) { (move q).dispose(); }
+            } else { self.queues.at[i].prune(self.windows); }
+        }
+        if pid != 0 {
+            self.raw.retire(pid);
+            self.local.retain(|v| { return v.pid != pid; }); self.images.retain(|v| { return v.pid != pid; });
+            self.processes.retain(|p| { return p.pid != pid; });
+            self.clipboard.retain(|f| { return f.pid != pid; });
+            if self.opened == pid { self.opened = 0; }
+            self.menus.retain(|m| { return m.pid != pid; });
+        }
+        var k = self.hotkeys.len();
+        while k > 0 {
+            k -= 1;
+            let key = self.hotkeys.as_slice()[k];
+            if key.pid == pid || (key.hwnd != 0 && self.windows.get(key.hwnd).hwnd == 0) { let _ = self.hotkeys.remove(k); }
+        }
+        for j in 0usize..self.processes.len() {
+            let p = self.processes.as_slice()[j];
+            if p.keyboard.target != 0 && self.windows.get(p.keyboard.target).hwnd == 0 {
+                self.processes.as_mut_slice()[j].keyboard = Registration { ..default };
+            }
+            if p.mouse.target != 0 && self.windows.get(p.mouse.target).hwnd == 0 {
+                self.processes.as_mut_slice()[j].mouse = Registration { ..default };
+            }
+        }
+        return n;
+    }
+
+    pub fn hotkey(inout self, key: Hotkey, add: bool) -> u32 can(Alloc) {
+        if add && key.vk == 0 { return 87; }
+        for i in 0usize..self.hotkeys.len() {
+            let k = self.hotkeys.as_slice()[i];
+            let same = k.hwnd == key.hwnd && k.id == key.id;
+            if add && (same || (k.vk == key.vk && k.mods == key.mods)) { return 1409; }
+            if !add && same && k.pid == key.pid {
+                let _ = self.hotkeys.remove(i);
+                return 0;
+            }
+        }
+        if !add { return 1419; }
+        try self.hotkeys.push(key) else |e| return 8;
+        return 0;
+    }
+
+    pub fn menu(inout self, pid: u32, h: u64) -> u64 can(Alloc) {
+        if h != 0 {
+            self.menus.retain(|m| { return m.pid != pid || m.h != h; });
+            return 1;
+        }
+        let id = self.next_menu;
+        if id == u64.MAX || pid == 0 { return 0; }
+        try self.menus.push(Menu { pid: pid, h: id }) else |e| return 0;
+        self.next_menu += 1;
+        return id;
+    }
+
+    pub fn clipboard_data(inout self, pid: u32, format: u32, handle: u64, write: bool) -> u64 can(Alloc) {
+        if write && (self.opened != pid || pid == 0 || handle == 0) { return 0; }
+        for i in 0usize..self.clipboard.len() {
+            let item = self.clipboard.as_slice()[i];
+            if item.format == format {
+                if !write { return item.handle; }
+                self.clipboard.as_mut_slice()[i] = ClipboardItem { pid: pid, format: format, handle: handle };
+                return handle;
+            }
+        }
+        if !write { return 0; }
+        try self.clipboard.push(ClipboardItem { pid: pid, format: format, handle: handle }) else |e| return 0;
+        return handle;
+    }
+
+    pub fn empty_clipboard(inout self, pid: u32) -> u32 {
+        if pid == 0 || self.opened != pid { return 1418; }
+        self.clipboard.clear();
+        return 0;
+    }
+
+    pub fn post(inout self, caller: u64, m: Msg, coalesce: bool) -> u32 can(Alloc) {
+        let tid = if m.hwnd == 0 { caller } else { self.windows.get(m.hwnd).tid };
+        if m.hwnd != 0 && tid == 0 { return 1400; }
+        let q = self.queue(tid) ?? return 1444;
+        if !self.queues.at[q].gui { return 1444; }
+        return self.queues.at[q].post(m, coalesce);
+    }
+
+    pub fn peek(inout self, tid: u64, f: Filter, now: u64, inout out: Msg) -> bool {
+        let q = self.queue(tid) ?? return false;
+        return self.queues.at[q].peek(inout self.windows, f, now, self.cursor.pos, inout out);
+    }
+
+    pub fn send(inout self, h: u64, code: u32, wp: u64, lp: u64, time: u32, pt: Point) -> bool can(Alloc) {
+        var m = message(h, code, wp, lp);
+        m.time = time;
+        m.pt = pt;
+        return self.post(0, m, true) == 0;
+    }
+
+    pub fn notify(inout self, h: u64, active: bool, time: u32) -> bool can(Alloc) {
+        let focus = self.keyboard_target(h);
+        if active {
+            let _ = self.windows.set_input(h, 0);
+            let _ = self.windows.set_input(focus, 1);
+        }
+        else if self.windows.input.foreground == h {
+            self.windows.input.foreground = 0;
+            self.windows.input.focus = 0;
+        }
+        let wp = if active { 1u64 } else { 0u64 };
+        let p = point(0, 0);
+        let a = self.send(h, 28, wp, 0, time, p);
+        let b = self.send(h, 6, wp, 0, time, p);
+        let c = self.send(focus, if active { 7u32 } else { 8u32 }, 0, 0, time, p);
+        return a || b || c;
+    }
+
+    pub fn show(inout self, h: u64, cmd: i32) -> bool can(Alloc) {
+        let i = self.windows.index(h) ?? return false;
+        let w = self.windows.items.at[i].info;
+        if cmd == 0 {
+            self.windows.items.at[i].info.style &= ~VISIBLE;
+            self.windows.clear_hidden();
+        }
+        else {
+            self.windows.items.at[i].info.style |= VISIBLE;
+            if w.native != 0 && w.parent == 0 && cmd != 4 && cmd != 7 && cmd != 8 {
+                let _ = self.windows.set_input(h, 0);
+                let _ = self.windows.set_input(h, 1);
+                if !w.shown() { let _ = self.notify(h, true, 0); }
+            }
+        }
+        return w.shown();
+    }
+
+    pub fn keyboard_target(self, root: u64) -> u64 {
+        let focus = self.windows.input.focus;
+        if self.windows.child(root, focus) { return focus; }
+        return root;
+    }
+
+    pub fn default_target(self) -> u64 {
+        let h = self.windows.input.foreground;
+        if h != 0 { return h; }
+        return self.windows.find(0, 0, 0, "", "", false);
+    }
+
+    pub fn register_raw(inout self, pid: u32, page: u16, usage: u16, flags: u32, h: u64) -> bool can(Alloc) {
+        if page != 1 || (usage != 2 && usage != 6) { return true; }
+        let i = self.admit(pid) ?? return false;
+        let enable = flags & 1 == 0;
+        let r = Registration { enabled: enable, target: if enable { h } else { 0u64 }, flags: flags };
+        if usage == 2 { self.processes.as_mut_slice()[i].mouse = r; } else { self.processes.as_mut_slice()[i].keyboard = r; }
+        if enable && flags & 0x2000 != 0 {
+            let target = if h != 0 { h } else { self.default_target() };
+            if target != 0 {
+                let _ = self.send(target, 254, 1, if usage == 2 { 0x1001u64 } else { 0x1002u64 }, 0, point(0, 0));
+            }
+        }
+        return true;
+    }
+
+    fn emit_raw(inout self, reg: Registration, target: u64, p: Packet, time: u32) -> bool can(Alloc) {
+        if !reg.enabled { return false; }
+        let h = if reg.target == 0 { target } else { reg.target };
+        let pid = self.windows.get(h).pid;
+        let id = self.raw.push(pid, p);
+        if id == 0 { return false; }
+        let cursor = self.cursor.pos;
+        if self.send(h, 255, 0, id, time, cursor) { return true; }
+        let _ = self.raw.release(pid, id);
+        return false;
+    }
+
+    pub fn translate(inout self, m: Msg) -> bool can(Alloc) {
+        if m.code != 256 { return false; }
+        let ch = character(m.wparam as u8, self.keys.down(16), self.keys.states[20] & 1 != 0);
+        if ch == 0 { return false; }
+        return self.send(m.hwnd, 258, ch as u64, m.lparam, m.time, m.pt);
+    }
+
+    fn wheel(inout self, h: u64, amount: i32, horizontal: bool, time: u32, enabled: bool) -> bool can(Alloc) {
+        if amount == 0 { return false; }
+        let d = max(-32768i32, min(32767i32, amount)) as u16;
+        let pt = self.cursor.pos;
+        let posted = self.send(h, if horizontal { 526u32 } else { 522u32 }, ((d as u64) << 16) | self.keys.modifiers(), pt.pack(), time, pt);
+        let packet = Packet { flags: if horizontal { 2048u16 } else { 1024u16 }, data: d, ..default };
+        return self.emit_raw(Registration { enabled: enabled, ..default }, h, packet, time) || posted;
+    }
+
+    pub fn event(inout self, root: u64, e: Event) -> bool can(Alloc) {
+        let w = self.windows.get(root);
+        let i = self.process(w.pid) ?? return false;
+        let p = self.processes.as_slice()[i];
+        let down = e.flags != 0;
+        let old = self.cursor.pos;
+        if e.kind == 1 {
+            let key = hid(e.code);
+            if key.vk == 0 { return false; }
+            let target = self.keyboard_target(root);
+            let lp = lparam(key.scan, key.extended, down, self.keys.down(key.vk));
+            self.keys.set(key.vk, down);
+            let code = if down { 256u32 } else { 257u32 };
+            let posted = self.send(target, code, key.vk as u64, lp, e.time, old);
+            var flags = 0u16;
+            if !down { flags |= 1; }
+            if key.extended { flags |= 2; }
+            return self.emit_raw(p.keyboard, target, Packet {
+                    keyboard: true, flags: flags, make: key.scan as u16, vk: key.vk as u16, code: code, ..default
+                }, e.time) || posted;
+        }
+        let xy = point(e.x, e.y);
+        if e.kind == 2 && down {
+            self.raw.delta = self.raw.delta.plus(xy);
+            let raw = self.emit_raw(p.mouse, root, Packet { dx: e.x, dy: e.y, ..default }, e.time);
+            let pt = old.plus(xy);
+            self.cursor.pos = pt;
+            return self.send(root, 512, self.keys.modifiers(), pt.pack(), e.time, pt) || raw;
+        }
+        if e.kind == 2 || e.kind == 3 {
+            var code = 512u32;
+            var ptr = 581u32;
+            var extra = 0u64;
+            var packet = Packet { ..default };
+            if e.kind == 3 {
+                if e.code < 1 || e.code > 5 { return false; }
+                let j = (e.code - 1) as usize;
+                let codes = [513u32, 519u32, 516u32, 523u32, 523u32];
+                let keys = [1u8, 4u8, 2u8, 5u8, 6u8];
+                let masks = [1u16, 16u16, 4u16, 64u16, 256u16];
+                code = codes[j];
+                packet.flags = masks[j];
+                ptr = 582;
+                if !down {
+                    code += 1;
+                    ptr += 1;
+                    packet.flags = packet.flags << 1;
+                }
+                if e.code >= 4 { extra = ((e.code - 3) as u64) << 16; }
+                self.keys.set(keys[j], down);
+            }
+            let origin = self.windows.origin(root) ?? point(0, 0);
+            let pt = origin.plus(xy);
+            self.cursor.pos = pt;
+            let capture = self.windows.input.capture;
+            let h = if capture != 0 { capture } else { self.windows.hit(root, pt) };
+            let local = pt.minus(self.windows.origin(h) ?? point(0, 0));
+            var posted = false;
+            if self.cursor.pointer { posted = self.send(h, ptr, self.keys.pointer(), pt.pack(), e.time, pt); }
+            posted = self.send(h, code, self.keys.modifiers() | extra, local.pack(), e.time, pt) || posted;
+            if e.kind == 2 {
+                let delta = pt.minus(old);
+                packet.dx = delta.x;
+                packet.dy = delta.y;
+                if delta.x == 0 && delta.y == 0 { return posted; }
+            }
+            return self.emit_raw(p.mouse, h, packet, e.time) || posted;
+        }
+        if e.kind == 4 {
+            let vertical = self.wheel(root, e.y, false, e.time, p.mouse.enabled);
+            return self.wheel(root, e.x, true, e.time, p.mouse.enabled) || vertical;
+        }
+        if e.kind == 5 { return self.notify(root, down, e.time); }
+        if e.kind == 6 { return self.send(root, 16, 0, 0, e.time, point(0, 0)); }
+        if e.kind == 7 && e.x >= 0 && e.y >= 0 {
+            let j = self.windows.index(root) ?? return false;
+            self.windows.items.at[j].info.bounds.width = e.x;
+            self.windows.items.at[j].info.bounds.height = e.y;
+            return self.send(root, 5, 0, xy.pack(), e.time, point(0, 0));
+        }
+        return false;
+    }
+}
+
+impl Desktop {
+    pub fn accelerator(inout self, pid: u32, h: u64, destroy: bool) -> u64 can(Alloc) {
+        if pid == 0 { return 0; }
+        if !destroy {
+            let serial = self.next_menu - 0x55000000;
+            if serial >= 0x1000000 { return 0; }
+            let handle = 0x4a000000 + serial;
+            try self.menus.push(Menu { pid: pid, h: handle }) else |e| return 0;
+            self.next_menu += 1;
+            return handle;
+        }
+        if h < 0x4a000000 || h >= 0x4b000000 { return 0; }
+        for i in 0usize..self.menus.len() {
+            let item = self.menus.as_slice()[i];
+            if item.pid == pid && item.h == h {
+                let _ = self.menus.swap_remove(i);
+                return 1;
+            }
+        }
+        return 0;
+    }
+}

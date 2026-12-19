@@ -1,0 +1,112 @@
+import std.alloc.ordered.{ OrderedMap };
+import std.alloc.vec.{ LinearVec, Vec };
+import model.{ RO, IMMUTABLE, NOMEM, INVALID, BUSY, RANGE, MISSING, EXISTS, TOP, PAGE, aligned, LvmBounds };
+import space.{ Space };
+
+@repr(C)
+pub struct LvmKey {
+    pub ino: u64 = 0, pub file_len: u64 = 0, pub sec: i64 = 0, pub nsec: u32 = 0,
+    pub kind: u32 = 0, pub offset: u64 = 0, pub len: u64 = 0,
+}
+@repr(C)
+pub struct LvmEntry {
+    pub id: u64 = 0, pub base: u64 = 0, pub image: u64 = 0, pub patched: bool = false,
+}
+fn before(a: LvmKey, b: LvmKey) -> bool {
+    if a.ino != b.ino { return a.ino < b.ino; }
+    if a.kind != b.kind { return a.kind < b.kind; }
+    if a.file_len != b.file_len { return a.file_len < b.file_len; }
+    if a.sec != b.sec { return a.sec < b.sec; }
+    if a.nsec != b.nsec { return a.nsec < b.nsec; }
+    if a.offset != b.offset { return a.offset < b.offset; }
+    return a.len < b.len;
+}
+struct StackSlot { id: u64, base: u64, mask: u64 }
+pub linear struct Registry {
+    pub spaces: LinearVec[Space], stacks: Vec[StackSlot], cache: OrderedMap[LvmKey, LvmEntry],
+}
+impl Registry {
+    pub fn new() -> Registry {
+        return Registry { spaces: LinearVec::[Space].new(), stacks: Vec::[StackSlot].new(), cache: OrderedMap::[LvmKey, LvmEntry].new(before) };
+    }
+    pub fn empty(self) -> bool { return self.spaces.is_empty() && self.stacks.is_empty() && self.cache.len() == 0; }
+    pub fn dispose(own self) can(Alloc) {
+        let Registry { spaces, stacks, cache } = move self;
+        (move spaces).dispose(); (move stacks).dispose(); (move cache).dispose();
+    }
+    pub fn index(self, pid: u64) -> Option[usize] {
+        for i in 0usize..self.spaces.len() { if self.spaces.at[i].pid == pid { return Some(i); } }
+        return None;
+    }
+    pub fn create(inout self, pid: u64, b: LvmBounds, cpus: u64) -> i64 can(Alloc) {
+        if let Some(i) = self.index(pid) { return EXISTS; }
+        let s = try Space.new(pid, b, cpus) else |e| return e;
+        try self.spaces.push_or_dispose(move s) else |e| return NOMEM;
+        return 0;
+    }
+    // Reserve room for every ID. A failed pool allocation sends the stack back to the caller.
+    pub fn destroy(inout self, pid: u64, limit: usize, ids: MutSlice[u64]) -> i64 can(Alloc) {
+        let i = match self.index(pid) { Some(j) => j, None => return -3 };
+        if self.spaces.at[i].pending { return BUSY; }
+        if ids.len() < self.spaces.at[i].count() { return RANGE; }
+        let s = match self.spaces.swap_remove(i) { Some(v) => move v, None => return -3 };
+        var pooled = 0usize;
+        for j in 0usize..self.stacks.len() { if self.stacks.at[j].mask == s.cpus { pooled += 1; } }
+        var n = 0usize;
+        for j in 0usize..s.count() {
+            let id = s.reservation(j);
+            if pooled < limit {
+                if let Some(base) = s.recyclable(id) {
+                    if let Ok(ok) = self.stacks.push(StackSlot { id: id, base: base, mask: s.cpus }) {
+                        pooled += 1; continue;
+                    }
+                }
+            }
+            ids[n] = id; n += 1;
+        }
+        (move s).dispose();
+        return n as i64;
+    }
+    // Mask zero drains any CPU. A successful take transfers ownership to the caller.
+    pub fn take(inout self, mask: u64, inout out: LvmEntry) -> i64 {
+        var i = self.stacks.len();
+        while i != 0 {
+            i -= 1;
+            if mask == 0 || self.stacks.at[i].mask == mask {
+                if let Some(v) = self.stacks.remove(i) {
+                    out = LvmEntry { id: v.id, base: v.base, ..default };
+                    return 0;
+                }
+            }
+        }
+        return MISSING;
+    }
+    pub fn publish(inout self, k: LvmKey, v: LvmEntry) -> i64 can(Alloc) {
+        if k.ino == 0 || v.id == 0 || k.nsec >= 1000000000 { return INVALID; }
+        if k.kind == RO {
+            if k.len == 0 || !aligned(k.len) || !aligned(k.offset) || k.offset > u64.MAX - k.len ||
+            !aligned(v.base) || v.base < PAGE || v.base >= TOP || k.len > TOP - v.base { return INVALID; }
+        } else if k.kind != IMMUTABLE || k.offset != 0 || k.len != 0 { return INVALID; }
+        if let Some(old) = self.cache.get(k) { return EXISTS; }
+        let _ = try self.cache.insert(k, v) else |e| return NOMEM;
+        return 0;
+    }
+    pub fn lookup(self, k: LvmKey, inout out: LvmEntry) -> i64 {
+        out = match self.cache.get(k) { Some(v) => v, None => return MISSING };
+        return 0;
+    }
+    // Each evicted ID releases one cache reference. Active VM references are independent.
+    pub fn evict(inout self, ino: u64, ids: MutSlice[u64]) -> i64 {
+        let first = self.cache.lower_bound(LvmKey { ino: ino, ..default });
+        var n = 0usize;
+        while let Some((k, v)) = self.cache.at_index(first + n) {
+            if ino != 0 && k.ino != ino { break; }
+            if n == ids.len() { return RANGE; }
+            ids[n] = v.id; n += 1;
+        }
+        for j in 0usize..n {
+            if let Some((k, v)) = self.cache.at_index(first) { let _ = self.cache.remove(k); }
+        }
+        return n as i64;
+    }
+}

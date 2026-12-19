@@ -1,0 +1,7 @@
+import c_abi.{ laud_mmap };
+
+// DL3002
+fn alias(id: u32, buf: MutSlice[u8]) -> i32 can(LockLevel <= 1) {
+    var page = buf[..];
+    return laud_mmap(id, page, buf, 0);
+}

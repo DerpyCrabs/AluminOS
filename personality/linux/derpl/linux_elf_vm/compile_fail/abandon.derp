@@ -1,0 +1,4 @@
+import vm.{ Space };
+
+// DL3101
+fn abandon(own space: Space) {}

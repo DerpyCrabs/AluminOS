@@ -1,0 +1,629 @@
+import c_abi.{ http_manager_feed, http_manager_io, http_manager_stream, http_manager_recycle, http_manager_checkout, http_manager_wake, http_manager_active, http_ws_wake };
+import std.core.text.{ slice_eq, slice_contains };
+import std.alloc.str.{ StrBuf };
+import common.{ Reply, Field };
+import session.{ Admission };
+import worker.{ Record, record };
+import c_abi.{ http_reset, http_close, http_origin, http_request, http_redirect, http_ws_key, http_ws_url, http_ws_request, http_ws_upgrade, http_ws_frame, http_needs_dns, http_stream_new, http_stream_feed, http_stream_info, http_stream_eof, http_stream_field, http_stream_event, http_stream_drain, http_ws_new, http_ws_begin, http_ws_decide, http_ws_command, http_ws_next, http_ws_payload, http_ws_output, http_ws_poll, http_manager_new, http_manager_info, http_manager_start, http_manager_update, http_manager_resolve, http_manager_proxy, http_manager_tick, http_manager_promote, http_manager_finish, http_manager_shutdown, http_manager_take, http_worker_new, http_worker_info, http_worker_submit, http_worker_take, http_worker_pause, http_worker_allow, http_worker_control, http_worker_publish, http_worker_finish, http_worker_close, http_worker_deliver, http_worker_ack, http_engine_new, http_engine_inspect, http_engine_ready, http_engine_accept, http_engine_enqueue, http_engine_cancel, http_engine_flush };
+
+fn value(r: Reply) -> usize can(Panic) { assert_eq(r.error, 0u32); return r.value; }
+fn empty() -> [Field; 1] { return [Field { name: 0, value: 0 }]; }
+
+@test
+fn origins_and_authority_binding() can(Alloc, Panic) {
+    var buf = [0u8; 256];
+    let r = http_origin("HTTPS://ExAmple.TEST:00443/", false, buf.as_mut_slice());
+    assert_eq(r.kind, 443u32);
+    assert(slice_eq(buf[..value(r)], "https://example.test"));
+    assert_eq(http_origin("http://x", false, buf.as_mut_slice()).error, 2u32);
+    assert_eq(http_origin("0x7f.1", true, buf.as_mut_slice()).error, 1u32);
+    assert_eq(http_origin("a..b", true, buf.as_mut_slice()).error, 1u32);
+    assert_eq(http_origin("a:65536", true, buf.as_mut_slice()).error, 1u32);
+    assert_eq(http_origin("a:0", true, buf.as_mut_slice()).error, 1u32);
+    assert(!http_needs_dns("10.0.2.2.", true));
+    assert(http_needs_dns("10.0.2.2", false));
+}
+@test
+fn serialization_and_injection() can(Alloc, Panic) {
+    var dst = [0u8; 256];
+    let items = [Field { name: 1, value: 2 }];
+    let n = value(http_request("POST", "/a", "host", items[..], "Xok", "hello", 0, dst.as_mut_slice()));
+    assert(slice_eq(dst[..n], "POST /a HTTP/1.1\r\nHost: host\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: 5\r\nX: ok\r\n\r\nhello"));
+    assert_eq(http_request("POST", "/", "host", items[..], "X\r\n", "", 0, dst.as_mut_slice()).error, 1u32);
+    let managed = [Field { name: 4, value: 0 }];
+    assert_eq(http_request("GET", "/", "host", managed[..], "HoSt", "", 0, dst.as_mut_slice()).error, 2u32);
+    let range = [Field { name: 5, value: 1 }];
+    let k = value(http_request("GET", "/", "host", range[..], "Range1", "", 3, dst.as_mut_slice()));
+    assert(slice_contains(dst[..k], "Connection: keep-alive\r\nAccept-Encoding: identity"));
+}
+@test
+fn redirect_policy_and_hop_limit() can(Alloc, Panic) {
+    var dst = [0u8; 128];
+    let base: Slice[u8] = "https://a/b/c?q";
+    let r = http_redirect(base, "POST", 302, "../x?abc#z", 9, 1, dst.as_mut_slice());
+    assert_eq(r.kind, 11u32);
+    assert(slice_eq(dst[..value(r)], "https://a/x?abc"));
+    assert_eq(http_redirect(base, "HEAD", 303, "//b/a", 1, 1, dst.as_mut_slice()).kind, 13u32);
+    assert_eq(http_redirect(base, "GET", 307, "/x", 10, 1, dst.as_mut_slice()).error, 3u32);
+    assert_eq(http_redirect(base, "GET", 308, "http://b/z", 2, 1, dst.as_mut_slice()).error, 1u32);
+    assert_eq(http_redirect(base, "GET", 308, "http://b/z", 2, 2, dst.as_mut_slice()).kind, 5u32);
+    assert_eq(http_redirect(base, "GET", 301, "/x", 0, 0, dst.as_mut_slice()).kind, 0u32);
+}
+@test
+fn interim_and_fixed_every_split() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let wire: Slice[u8] = "HTTP/1.1 103 Early\r\nLink: x\r\n\r\nHTTP/1.0 200 OK\r\nContent-Length: 3\r\nX:  y\t\r\n\r\nabc";
+    var buf = [0u8; 10];
+    for i in 0usize..wire.len() + 1 {
+        let h = value(http_stream_new(3, 0));
+        let _ = value(http_stream_feed(h, wire[..i], 0));
+        let r = http_stream_feed(h, wire[i..], 0);
+        assert_eq(r.kind, 1u32);
+        assert_eq(r.detail, 2usize);
+        assert_eq(value(http_stream_field(h, 1, true, buf.as_mut_slice())), 1usize);
+        assert_eq(buf[0], 'y');
+        assert_eq(value(http_stream_eof(h)), 0usize);
+        assert_eq(value(http_close(h)), 1usize);
+        assert_eq(value(http_close(h)), 0usize);
+    }
+}
+@test
+fn chunk_extensions_trailers_and_exact_events() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    var buf = [0u8; 16];
+    let h = value(http_stream_new(5, 0));
+    let wire: Slice[u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n3;x=\"a;b\"\r\nabc\r\n2\r\nde\r\n0\r\nX-Trace: yes\r\n\r\n";
+    assert_eq(value(http_stream_feed(h, wire, 0)), 4usize);
+    assert_eq(http_stream_event(h, 0, buf.as_mut_slice()).detail, 200usize);
+    assert_eq(value(http_stream_event(h, 1, buf.as_mut_slice())), 3usize);
+    assert(slice_eq(buf[..3], "abc"));
+    assert_eq(value(http_stream_event(h, 2, buf.as_mut_slice())), 2usize);
+    assert(slice_eq(buf[..2], "de"));
+    assert_eq(http_stream_event(h, 3, buf.as_mut_slice()).kind, 3u32);
+    for i in 0usize..wire.len() {
+        let id = value(http_stream_new(5, 0));
+        let _ = value(http_stream_feed(id, wire[..i], 0));
+        assert_eq(http_stream_eof(id).error, 4u32);
+        assert_eq(value(http_close(id)), 1usize);
+    }
+}
+@test
+fn ambiguous_framing_is_terminal() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = value(http_stream_new(4, 0));
+    assert_eq(http_stream_feed(h, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n", 0).error, 1u32);
+    assert_eq(http_stream_feed(h, "", 0).error, 5u32);
+    let q = value(http_stream_new(1, 0));
+    assert_eq(http_stream_feed(q, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nCookie: x\r\n\r\n", 0).error, 2u32);
+    let u = value(http_stream_new(usize.MAX, 0));
+    assert_eq(http_stream_feed(u, "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n", 0).error, 3u32);
+}
+@test
+fn persistent_requires_complete_authenticated_framing() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = value(http_stream_new(8, 4));
+    assert_eq(http_stream_feed(h, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na", 0).kind, 0u32);
+    assert_eq(http_stream_feed(h, "b", 0).kind, 3u32);
+    assert_eq(http_stream_feed(h, "x", 0).error, 1u32);
+    let p = value(http_stream_new(0, 4));
+    assert_eq(http_stream_feed(p, "HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n", 0).kind, 1u32);
+    let q = value(http_stream_new(0, 4));
+    assert_eq(http_stream_feed(q, "HTTP/1.0 204 OK\r\nConnection: Keep-Alive\r\n\r\n", 2).kind, 9u32);
+    let f = value(http_stream_new(8, 0));
+    assert_eq(http_stream_feed(f, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na", 2).error, 8u32);
+}
+@test
+fn gzip_drain_credit_and_bodyless_rules() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = value(http_stream_new(3, 2));
+    assert_eq(http_stream_feed(h, "HTTP/1.1 200 OK\r\nContent-Encoding: x-gzip\r\nContent-Length: 1\r\n\r\nx", 0).kind, 21u32);
+    assert_eq(value(http_stream_drain(h, 0, 0, 0, false)), 1usize);
+    assert_eq(value(http_stream_drain(h, 1, 3, 3, false)), 1usize);
+    assert_eq(http_stream_drain(h, 0, 1, 3, false).error, 3u32);
+    let head = value(http_stream_new(0, 3));
+    assert_eq(http_stream_feed(head, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Encoding: gzip\r\n\r\n", 0).kind, 1u32);
+    let partial = value(http_stream_new(100, 2));
+    assert_eq(http_stream_feed(partial, "HTTP/1.1 206 OK\r\nContent-Length: 5\r\nContent-Encoding: gzip\r\n\r\n", 0).error, 2u32);
+}
+@test
+fn metadata_has_no_small_ceiling() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = value(http_stream_new(usize.MAX, 0));
+    var data = StrBuf.new();
+    defer (move data).dispose();
+    data.append("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n");
+    for i in 0usize..141 {
+        data.append("X-Large: ");
+        for j in 0usize..1700 { data.append("0123456789"); }
+        data.append("\r\n");
+    }
+    data.append("\r\n");
+    let r = http_stream_feed(h, data.as_slice(), 0);
+    assert_eq(r.detail, 142usize);
+    assert_eq(r.kind, 1u32);
+}
+
+fn key() -> Slice[u8] { return "dGhlIHNhbXBsZSBub25jZQ=="; }
+fn head() -> Slice[u8] { return "HTTP/1.1 101 ok\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"; }
+@test
+fn handshake_and_url_binding() can(Alloc, Panic) {
+    var buf = [0u8; 512];
+    let none = empty();
+    let lengths = [4usize, 2usize];
+    assert_eq(value(http_ws_key("the sample nonce", false, buf.as_mut_slice())), 24usize);
+    assert(slice_eq(buf[..24], key()));
+    assert_eq(value(http_ws_key(key(), true, buf.as_mut_slice())), 28usize);
+    assert(slice_eq(buf[..28], "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    let n = value(http_ws_request("/room?q=x%20y", "[::1]:8080", "https://example.org", true, key(), lengths[..], "chatv2", none[..0], "", buf.as_mut_slice()));
+    assert(slice_eq(buf[..n], "GET /room?q=x%20y HTTP/1.1\r\nHost: [::1]:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://example.org\r\nSec-WebSocket-Protocol: chat, v2\r\n\r\n"));
+    assert(http_ws_url("wss://Host?x", "host", "host", "host:443", "/?x", 443, true));
+    assert(!http_ws_url("wss://other/", "host", "host", "host", "/", 443, true));
+    assert_eq(http_ws_request("/%xx", "host", "", false, key(), lengths[..], "chatv2", none[..0], "", buf.as_mut_slice()).error, 1u32);
+    let dup = [1usize, 1usize];
+    assert_eq(http_ws_request("/", "host", "", false, key(), dup[..], "xx", none[..0], "", buf.as_mut_slice()).error, 1u32);
+}
+@test
+fn upgrade_prefix_and_protocol_selection() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let lengths = [4usize];
+    let masks = [1u32];
+    var buf = [0u8; 16];
+    let wire: Slice[u8] = "HTTP/1.1 101 ok\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n!";
+    for i in 0usize..wire.len() - 1 {
+        let h = value(http_ws_new(1, key(), lengths[..], "chat"));
+        assert_eq(http_ws_next(h, wire[..i], masks[..0], 0).kind, 0u32);
+        let r = http_ws_next(h, wire[i..], masks[..0], 0);
+        assert_eq(r.kind, 101u32);
+        assert_eq(value(r), wire.len() - 1 - i);
+        assert_eq(value(http_ws_payload(h, buf.as_mut_slice())), 4usize);
+        assert(slice_eq(buf[..4], "chat"));
+        let _ = http_close(h);
+    }
+    let ext: Slice[u8] = "HTTP/1.1 101 ok\r\nSec-WebSocket-Extensions: unknown\r\n\r\n";
+    assert_eq(http_ws_upgrade(ext, "a", lengths[..0], "", buf.as_mut_slice()).error, 6u32);
+}
+fn raw(limit: usize) -> usize can(Alloc, Panic, LockLevel <= 1) {
+    let none = [0usize];
+    return value(http_ws_new(limit, "", none[..0], ""));
+}
+@test
+fn masked_client_frame_and_lengths() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    var buf = [0u8; 16];
+    let sample = [129u8, 133u8, 55u8, 250u8, 33u8, 61u8, 127u8, 159u8, 77u8, 81u8, 88u8];
+    assert_eq(value(http_ws_frame(1, true, "Hello", 0x37fa213d, buf.as_mut_slice())), sample.len());
+    assert(slice_eq(buf[..sample.len()], sample[..]));
+    var bytes = StrBuf.new();
+    defer (move bytes).dispose();
+    let sizes = [0usize, 1usize, 125usize, 126usize, 65535usize, 65536usize];
+    for i in 0usize..sizes.len() {
+        let n = sizes[i];
+        while bytes.len() < n { bytes.write_byte(173); }
+        let r = http_ws_frame(2, true, bytes.as_slice(), 0x01020304, buf.as_mut_slice());
+        assert_eq(r.value, n + (if n < 126 { 6usize } else if n < 65536 { 8usize } else { 14usize }));
+    }
+}
+@test
+fn fragmentation_with_interleaved_controls_and_close() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = raw(3);
+    let masks = [1u32];
+    let wire = [1u8, 1u8, 226u8, 137u8, 1u8, 1u8, 0u8, 1u8, 130u8, 138u8, 0u8, 128u8, 1u8, 172u8, 2u8, 2u8, 5u8, 6u8, 128u8, 0u8, 136u8, 4u8, 3u8, 232u8, 111u8, 107u8];
+    let kinds = [9u32, 10u32, 1u32, 2u32, 8u32];
+    var buf = [0u8; 4];
+    var count = 0usize;
+    for i in 0usize..wire.len() {
+        let r = http_ws_next(h, wire[i..i + 1], masks[..0], 0);
+        assert_eq(value(r), 1usize);
+        if r.kind != 0 {
+            assert_eq(r.kind, kinds[count]);
+            let p = http_ws_payload(h, buf.as_mut_slice());
+            if r.kind == 1 { assert(slice_eq(buf[..value(p)], "€")); }
+            if r.kind == 8 { assert_eq(p.detail, 1000usize); assert(slice_eq(buf[2..4], "ok")); }
+            count += 1;
+        }
+    }
+    assert_eq(count, 5usize);
+    assert_eq(http_ws_next(h, "", masks[..0], 0).error, 5u32);
+}
+@test
+fn malformed_frames_and_utf8_are_permanent() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let masks = [0u32];
+    let bad = [[129u8, 128u8, 0u8, 0u8], [193u8, 0u8, 0u8, 0u8], [128u8, 0u8, 0u8, 0u8], [9u8, 0u8, 0u8, 0u8], [130u8, 126u8, 0u8, 125u8], [136u8, 2u8, 3u8, 237u8]];
+    for i in 0usize..bad.len() {
+        let h = raw(1);
+        assert_eq(http_ws_next(h, bad[i][..], masks[..], 0).error, 2u32);
+        assert_eq(http_ws_next(h, "", masks[..], 0).error, 2u32);
+    }
+    let text = [136u8, 3u8, 3u8, 232u8, 255u8];
+    assert_eq(http_ws_next(raw(1), text[..], masks[..], 0).error, 3u32);
+    let large = [2u8, 1u8, 1u8, 128u8, 1u8];
+    assert_eq(http_ws_next(raw(1), large[..], masks[..], 0).error, 4u32);
+    var buf = [0u8; 32];
+    assert_eq(http_ws_frame(8, true, text[2..], 1, buf.as_mut_slice()).error, 3u32);
+}
+fn live() -> usize can(Alloc, Panic, LockLevel <= 1) {
+    let none = [0usize];
+    let h = value(http_ws_new(32, key(), none[..0], ""));
+    let fields = empty();
+    assert_eq(http_ws_begin(h, "/bad path", "example.org", "", false, fields[..0], "", false, 19, 30, 1).error, 1u32);
+    assert_eq(value(http_ws_begin(h, "/", "example.org", "", false, fields[..0], "", false, 19, 30, 1)), 31usize);
+    return h;
+}
+@test
+fn policy_denial_and_setup_timeout_emit_error_then_close() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    for i in 0usize..2 {
+        let h = live();
+        if i == 0 { let _ = value(http_ws_decide(h, false)); }
+        let r = http_ws_poll(h, 31, 0, 0);
+        assert_eq(r.kind, 3u32);
+        assert_eq(value(r), 10usize + i);
+        assert_eq(value(http_ws_poll(h, 32, 0, 0)), 1006usize);
+        assert_eq(http_ws_poll(h, 33, 0, 0).error, 5u32);
+    }
+}
+@test
+fn pong_coalescing_partial_write_and_clean_close() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = live();
+    let masks = [0u32, 0x01020304u32];
+    var dst = [0u8; 32];
+    let _ = value(http_ws_decide(h, true));
+    var wire = [0u8; 512];
+    let size = value(http_ws_output(h, 0, wire.as_mut_slice()));
+    assert_eq(slice_eq(wire[..size], "GET / HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"), true);
+    assert_eq(value(http_ws_output(h, size, dst.as_mut_slice())), 0usize);
+    assert_eq(http_ws_next(h, head(), masks[..], 3).kind, 101u32);
+    assert_eq(value(http_ws_command(h, 1, "hello", masks[..], 4)), 11usize);
+    assert_eq(value(http_ws_command(h, 2, "xy", masks[..], 4)), 8usize);
+    assert_eq(http_ws_command(h, 2, "", masks[..], 4).error, 4u32);
+    assert_eq(value(http_ws_output(h, 0, dst.as_mut_slice())), 11usize);
+    let ping = [137u8, 1u8, 7u8];
+    for i in 0usize..2 {
+        assert_eq(http_ws_next(h, ping[..], masks[..], 5).kind, 9u32);
+        assert_eq(value(http_ws_output(h, 0, dst.as_mut_slice())), 7usize);
+        assert_eq(dst[0], 138u8);
+    }
+    assert_eq(value(http_ws_output(h, 7, dst.as_mut_slice())), 11usize);
+    assert_eq(dst[0], 129u8);
+    assert_eq(value(http_ws_output(h, 3, dst.as_mut_slice())), 8usize);
+    let close = [136u8, 5u8, 3u8, 232u8, 98u8, 121u8, 101u8];
+    assert_eq(http_ws_next(h, close[..], masks[..], 6).kind, 8u32);
+    assert_eq(value(http_ws_output(h, 8, dst.as_mut_slice())), 11usize);
+    assert_eq(dst[0], 136u8);
+    assert_eq(value(http_ws_output(h, 11, dst.as_mut_slice())), 0usize);
+    assert_eq(http_ws_poll(h, 7, 0, 0).kind, 2u32);
+    assert_eq(http_ws_poll(h, 8, 2, 0).kind, 0u32);
+    assert_eq(value(http_ws_poll(h, 9, 3, 0)), 1000usize);
+}
+
+fn admit(flags: u32) -> Admission {
+    return Admission { now: 0, timeout: 0, polls: 0, flags: flags, address: 0x0a000202, dns_server: 0x0a000202, service: 443, proxy_service: 8443, start_error: 0 };
+}
+fn start(m: usize, a: Admission) -> Reply can(Alloc, LockLevel <= 1) {
+    return http_manager_start(m, a, "localhost", "localhost", "GET", "", "/", empty()[..0], "", "");
+}
+@test
+fn bounded_queue_deadlines_and_stalled_clock() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(true));
+    for i in 0usize..32 { assert_eq(value(start(m, admit(12))), i + 1); }
+    assert_eq(start(m, admit(12)).error, 1u32);
+    var a = admit(5);
+    a.timeout = 20;
+    assert_eq(start(m, a).error, 4u32);
+    a.polls = 1;
+    let q = value(start(m, a));
+    assert_eq(q, 33usize);
+    assert_eq(value(http_manager_update(m, q, 1, 0)), 1usize);
+    assert_eq(value(http_manager_tick(m, 0, 0)), 33usize);
+    assert_eq(value(http_manager_tick(m, 0, 0)), 32usize);
+    let expired = http_manager_take(m);
+    assert_eq(expired.value, q);
+    assert_eq(expired.error, 6u32);
+    assert_eq(http_manager_finish(m, q, 7).value, 0usize);
+    for i in 0usize..224 { assert_eq(start(m, admit(13)).kind, 1u32); }
+    assert_eq(start(m, admit(13)).error, 1u32);
+    assert_eq(value(http_manager_shutdown(m, 7)), 256usize);
+    assert_eq(http_manager_take(m).value, 34usize);
+    for i in 0usize..255 { assert_eq(http_manager_take(m).error, 7u32); }
+    assert_eq(value(http_manager_take(m)), 0usize);
+    assert_eq(value(start(m, admit(12))), 258usize);
+}
+@test
+fn promotion_fifo_and_backward_clock() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(false));
+    var a = admit(13);
+    a.start_error = 11;
+    assert_eq(start(m, a).kind, 1u32);
+    assert_eq(start(m, admit(5)).kind, 1u32);
+    assert_eq(value(http_manager_promote(m, false, 11)), 0usize);
+    assert_eq(value(http_manager_promote(m, true, 0)), 1usize);
+    assert_eq(value(http_manager_promote(m, false, 0)), 1usize);
+    assert_eq(value(http_manager_promote(m, false, 0)), 2usize);
+    for i in 0usize..300 { assert_eq(value(start(m, admit(12))), 3 + i); }
+    assert_eq(value(http_manager_tick(m, 4294967300usize, 0)), 302usize);
+    assert_eq(value(http_manager_tick(m, 1, 0)), 302usize);
+    assert_eq(http_manager_take(m).error, 5u32);
+    assert_eq(value(http_manager_info(m)), 0usize);
+}
+@test
+fn destination_gate_and_proxy_connect() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(true));
+    var buf = [0u8; 128];
+    let a = admit(23);
+    let id = value(http_manager_start(m, a, "localhost", "localhost", "GET", "10.0.2.2", "/", empty()[..0], "", ""));
+    let ips = [0x0a000207u32, 0x0a000208u32];
+    assert_eq(http_manager_resolve(m, id, ips[..], 1).kind, 4u32);
+    assert_eq(value(http_manager_update(m, id, 3, 1)), 1usize);
+    assert_eq(value(http_manager_update(m, id, 3, 1)), 0usize);
+    assert_eq(http_manager_update(m, id, 4, 2).kind, 6u32);
+    let n = value(http_manager_proxy(m, id, false, "", buf.as_mut_slice()));
+    assert(slice_eq(buf[..n], "CONNECT 10.0.2.7:443 HTTP/1.1\r\nHost: 10.0.2.7:443\r\n\r\n"));
+    assert_eq(value(http_manager_proxy(m, id, true, "HTTP/1.0 200 ", buf.as_mut_slice())), 0usize);
+    assert_eq(value(http_manager_proxy(m, id, true, "ok\r\n\r\n", buf.as_mut_slice())), 1usize);
+    assert_eq(http_manager_start(m, a, "localhost", "other", "GET", "10.0.2.2", "/", empty()[..0], "", "").error, 3u32);
+}
+@test
+fn retries_preserve_acceptance_budgets_and_authenticated_prefix() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(false));
+    var a = admit(5);
+    a.timeout = 4000;
+    a.polls = 3;
+    let id = value(start(m, a));
+    let ips = [0x0a000263u32, 0x0a000202u32];
+    assert_eq(http_manager_resolve(m, id, ips[..], 1).kind, 6u32);
+    assert_eq(value(http_manager_update(m, id, 11, 1)), 3001usize);
+    let _ = http_manager_tick(m, 3001, 0);
+    let r = http_manager_take(m);
+    assert_eq(r.kind, 2u32);
+    assert_eq(r.detail, 0x0a000202usize);
+    let _ = http_manager_tick(m, 4000, 0);
+    assert_eq(http_manager_take(m).error, 6u32);
+    a.now = 4001;
+    a.flags = 13;
+    let p = value(http_manager_start(m, a, "x", "x:80", "POST", "", "/", empty()[..0], "", ""));
+    let _ = http_manager_update(m, p, 5, 4001);
+    assert_eq(value(http_manager_finish(m, p, 12)), 1usize);
+    assert_eq(http_manager_take(m).kind, 1u32);
+    let g = value(start(m, a));
+    let _ = http_manager_update(m, g, 5, 4001);
+    assert_eq(value(http_manager_finish(m, g, 12)), 2usize);
+    assert_eq(http_manager_take(m).kind, 2u32);
+    let _ = http_manager_update(m, g, 5, 4001);
+    let _ = http_manager_update(m, g, 6, 4001);
+    assert_eq(value(http_manager_finish(m, g, 14)), 1usize);
+    assert_eq(http_manager_take(m).kind, 1u32);
+}
+fn submit(w: usize) -> usize can(Panic, Alloc, LockLevel <= 1) {
+    return value(http_worker_submit(w, 0, 7, 32));
+}
+fn ack(w: usize, r: Reply) can(Panic, Alloc, LockLevel <= 1) {
+    assert_eq(value(http_worker_ack(w, r.detail, r.value)), 1usize);
+}
+@test
+fn worker_cancellation_needs_both_acknowledgments() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let w = value(http_worker_new(1, 1, 16, true));
+    var dst = [record(0, 0, 0, 0)];
+    let k = submit(w);
+    assert_eq(http_worker_publish(w, record(k, 1, 1, 3)).error, 6u32);
+    assert_eq(value(http_worker_take(w, false)), k);
+    assert_eq(value(http_worker_finish(w, k, 5, 0, false)), 1usize);
+    assert_eq(value(http_worker_finish(w, k, 5, 0, false)), 0usize);
+    let r = http_worker_deliver(w, dst.as_mut_slice());
+    assert_eq(dst[0].kind, 5u32);
+    ack(w, r);
+    assert_eq(value(http_worker_control(w, 0)), k);
+    assert_eq(http_worker_submit(w, 0, 1, 1).error, 2u32);
+    assert_eq(value(http_worker_finish(w, k, 4, 0, true)), 0usize);
+    assert_eq(http_worker_info(w).kind, 4u32);
+    assert(submit(w) > k);
+}
+@test
+fn streamed_flow_held_and_foreign_leases() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let w = value(http_worker_new(1, 3, 16, false));
+    let other = value(http_worker_new(1, 3, 16, false));
+    let k = value(http_worker_submit(w, 2, 1, 32));
+    let _ = http_worker_pause(w, k, false);
+    assert_eq(http_worker_take(w, false).kind, 2u32);
+    let _ = value(http_worker_publish(w, record(k, 1, 1, 1)));
+    assert_eq(value(http_worker_allow(w, k)), 1usize);
+    assert_eq(value(http_worker_control(w, 1)), k);
+    let _ = value(http_worker_publish(w, record(k, 2, 2, 3)));
+    let _ = value(http_worker_publish(w, record(k, 3, 2, 3)));
+    assert_eq(http_worker_control(w, 2).detail, 1usize);
+    var dst = [record(0, 0, 0, 0)];
+    ack(w, http_worker_deliver(w, dst.as_mut_slice()));
+    let a = http_worker_deliver(w, dst.as_mut_slice());
+    let b = http_worker_deliver(w, dst.as_mut_slice());
+    assert_eq(value(http_worker_ack(other, a.detail, a.value)), 0usize);
+    ack(w, b);
+    assert_eq(http_worker_control(w, 2).detail, 1usize);
+    ack(w, a);
+    assert_eq(http_worker_control(w, 2).detail, 0usize);
+    assert_eq(value(http_worker_ack(w, a.detail, a.value)), 0usize);
+}
+@test
+fn supervisor_growth_shutdown_and_retained_credit() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    assert_eq(http_worker_new(usize.MAX, 1, 1, true).error, 2u32);
+    let w = value(http_worker_new(1, 1, 1, false));
+    let k = value(http_worker_submit(w, 0, 1, 16777217));
+    let _ = http_worker_take(w, false);
+    let _ = value(http_worker_publish(w, record(k, 11, 17, 3)));
+    assert_eq(http_worker_publish(w, record(k, 12, 1, 3)).error, 7u32);
+    for i in 0usize..259 { let _ = submit(w); }
+    let none = [0usize];
+    assert_eq(value(http_worker_close(w, 0, none[..0])), 260usize);
+    assert_eq(value(http_worker_close(w, 1, none[..0])), 0usize);
+    var dst = [record(0, 0, 0, 0)];
+    let held = http_worker_deliver(w, dst.as_mut_slice());
+    for i in 0usize..260 {
+        let r = http_worker_deliver(w, dst.as_mut_slice());
+        assert_eq(dst[0].key, k + i);
+        assert_eq(dst[0].kind, 6u32);
+        ack(w, r);
+    }
+    assert_eq(http_worker_info(w).kind, 1u32);
+    ack(w, held);
+    assert_eq(http_worker_info(w).kind, 5u32);
+    let b = value(http_worker_new(1, 1, 1, true));
+    assert_eq(http_worker_submit(b, 0, 1, 16777217).error, 8u32);
+}
+@test
+fn engine_preserves_blocked_batch_and_cancellation() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let w = value(http_worker_new(1, 1, 64, false));
+    let e = value(http_engine_new());
+    let k = submit(w);
+    let _ = http_worker_take(w, false);
+    let _ = value(http_engine_accept(e, k, 10, false, 0));
+    for i in 0usize..512 { let _ = value(http_engine_enqueue(e, record(10, i, 1, 3))); }
+    let f = http_engine_flush(e, w, 64);
+    assert_eq(value(f), 1usize);
+    assert_eq(f.kind, 1u32);
+    assert_eq(http_engine_inspect(e, 0, 0).detail, 511usize);
+    assert_eq(value(http_engine_ready(e, 10, false)), 0usize);
+    let _ = http_worker_finish(w, k, 5, 0, false);
+    assert_eq(value(http_engine_cancel(e, k)), 10usize);
+    assert_eq(value(http_worker_finish(w, k, 5, 0, true)), 0usize);
+    assert_eq(http_engine_inspect(e, 0, 0).kind, 1u32);
+}
+@test
+fn engine_flush_limit_and_foreign_owner_failure() can(Panic, Alloc, LockLevel <= 1) {
+    defer http_reset();
+    let w = value(http_worker_new(1, 1, 64, false));
+    let e = value(http_engine_new());
+    for i in 1usize..130 {
+        let k = submit(w);
+        let _ = http_worker_take(w, false);
+        let _ = value(http_engine_accept(e, k, i, false, 0));
+    }
+    for i in 1usize..130 { let _ = value(http_engine_enqueue(e, record(i, 0, 0, 4))); }
+    assert_eq(value(http_engine_flush(e, w, 100)), 64usize);
+    assert_eq(value(http_engine_flush(e, w, 100)), 64usize);
+    let other = value(http_worker_new(1, 1, 64, false));
+    assert_eq(http_engine_flush(e, other, 1).error, 4u32);
+    assert_eq(http_engine_ready(e, 0, false).error, 7u32);
+}
+
+@test
+fn idle_checkout_requires_partition_authority_and_complete_stream() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(false));
+    let a = admit(44);
+    let id = value(start(m, a));
+    let s = value(http_manager_stream(m, id, 100));
+    let _ = http_manager_update(m, id, 5, 0);
+    let _ = http_manager_update(m, id, 6, 0);
+    let _ = value(http_stream_feed(s, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n", 0));
+    assert_eq(value(http_manager_recycle(m, id, s, 1, 77)), 0usize);
+    let _ = value(http_stream_feed(s, "x", 0));
+    assert_eq(value(http_manager_recycle(m, id, s, 1, 77)), 1usize);
+    assert_eq(value(http_manager_take(m)), id);
+    let other = value(http_manager_start(m, a, "other", "other", "GET", "", "/", empty()[..0], "", ""));
+    assert_eq(value(http_manager_checkout(m, other, 1)), 0usize);
+    let next = value(start(m, a));
+    assert_eq(value(http_manager_checkout(m, next, 2)), 0usize);
+    assert_eq(value(http_manager_checkout(m, next, 1)), 77usize);
+    assert_eq(value(http_manager_checkout(m, next, 1)), 0usize);
+    let ready = [8u32, 0u32];
+    assert_eq(value(http_manager_wake(m, 3, 200, ready[..])), 3usize);
+    let _ = http_manager_update(m, other, 1, 3);
+    assert_eq(value(http_manager_wake(m, 3, 200, ready[..])), 200usize);
+}
+@test
+fn wake_credit_and_early_data() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let h = live();
+    let keys = [0u32];
+    assert_eq(value(http_ws_wake(h, 2, 8)), 31usize);
+    let _ = value(http_ws_decide(h, true));
+    assert_eq(value(http_ws_wake(h, 2, 8)), 2usize);
+    assert_eq(value(http_ws_wake(h, 2, 136)), 31usize);
+    assert_eq(http_ws_next(h, head(), keys[..], 3).error, 1u32);
+    assert_eq(http_ws_poll(h, 3, 0, 0).kind, 3u32);
+    assert_eq(http_ws_poll(h, 3, 0, 0).kind, 4u32);
+    assert_eq(http_ws_wake(h, 3, 8).kind, 0u32);
+    let raw_socket = raw(32);
+    let f = empty();
+    assert_eq(http_ws_begin(raw_socket, "/", "host", "", false, f[..0], "", false, 19, 30, 1).error, 1u32);
+}
+@test
+fn retry_rebind_and_idle_shutdown() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(false));
+    let id = value(start(m, admit(44)));
+    assert_eq(value(http_manager_active(m, 0)), id);
+    let old = value(http_manager_stream(m, id, 100));
+    assert_eq(value(http_manager_finish(m, id, 12)), 2usize);
+    assert_eq(http_manager_take(m).kind, 2u32);
+    let s = value(http_manager_stream(m, id, 100));
+    let _ = http_manager_update(m, id, 5, 0);
+    let _ = http_manager_update(m, id, 6, 0);
+    let _ = value(http_stream_feed(old, "HTTP/1.1 204 ok\r\n\r\n", 0));
+    assert_eq(value(http_manager_recycle(m, id, old, 1, 77)), 0usize);
+    let _ = value(http_stream_feed(s, "HTTP/1.1 204 ok\r\n\r\n", 0));
+    assert_eq(value(http_manager_recycle(m, id, s, 1, 77)), 1usize);
+    assert_eq(value(http_manager_take(m)), id);
+    assert_eq(value(http_manager_shutdown(m, 7)), 0usize);
+    let release = http_manager_take(m);
+    assert_eq(release.kind, 3u32);
+    assert_eq(value(release), 77usize);
+    assert_eq(value(http_manager_take(m)), 0usize);
+}
+@test
+fn session_write_credit_and_replay() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(false));
+    let a = admit(8);
+    let fields = empty();
+    assert_eq(http_manager_start(m, a, "host", "host", "GET", "", "/a\r", fields[..0], "", "").error, 8u32);
+    let id = value(start(m, a));
+    assert_eq(id, 1usize);
+    var buf = [0u8; 256];
+    let first = http_manager_io(m, id, 0, 0, buf.as_mut_slice()[..5]);
+    assert_eq(first.kind, 1u32);
+    assert(slice_eq(buf[..value(first)], "GET /"));
+    assert_eq(http_manager_io(m, id, 6, 0, buf.as_mut_slice()).error, 8u32);
+    let n = value(http_manager_io(m, id, 2, 0, buf.as_mut_slice()));
+    assert(slice_eq(buf[..n], "T / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept-Encoding: gzip\r\nContent-Length: 0\r\n\r\n"));
+    let _ = http_manager_update(m, id, 1, 1);
+    assert_eq(http_manager_io(m, id, n, 4, buf.as_mut_slice()).kind, 5u32);
+    assert_eq(http_manager_io(m, id, 0, 8, buf.as_mut_slice()).kind, 0u32);
+    let _ = http_manager_update(m, id, 2, 2);
+    assert_eq(http_manager_io(m, id, 0, 0, buf.as_mut_slice()).kind, 2u32);
+    assert_eq(value(http_manager_finish(m, id, 12)), 2usize);
+    assert_eq(value(http_manager_io(m, id, 0, 0, buf.as_mut_slice())), n + 2);
+    assert(slice_eq(buf[..5], "GET /"));
+}
+@test
+fn linked_session_never_replays_authenticated_bytes() can(Alloc, Panic, LockLevel <= 1) {
+    defer http_reset();
+    let m = value(http_manager_new(false));
+    let fields = empty();
+    let id = value(http_manager_start(m, admit(44), "host", "host", "HEAD", "", "/", fields[..0], "", ""));
+    let stream = value(http_manager_stream(m, id, 1));
+    let other = value(http_stream_new(0, 0));
+    let wire: Slice[u8] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+    assert_eq(http_manager_feed(m, id, other, wire, 0, 1).error, 7u32);
+    let _ = http_manager_update(m, id, 5, 1);
+    let _ = http_manager_update(m, id, 1, 1);
+    assert_eq(http_manager_feed(m, id, stream, wire, 0, 1).error, 7u32);
+    let _ = http_manager_update(m, id, 2, 1);
+    assert_eq(http_manager_feed(m, id, stream, wire, 2, 1).kind, 9u32);
+    assert_eq(value(http_manager_recycle(m, id, stream, 1, 12)), 0usize);
+    assert_eq(value(http_manager_finish(m, id, 13)), 1usize);
+    assert_eq(http_manager_take(m).kind, 1u32);
+    let bad = value(start(m, admit(12)));
+    let parser = value(http_manager_stream(m, bad, 10));
+    assert_eq(http_manager_feed(m, bad, parser, "H", 0, 2).error, 1u32);
+    assert_eq(value(http_manager_finish(m, bad, 12)), 1usize);
+}

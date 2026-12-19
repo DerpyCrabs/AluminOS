@@ -1,0 +1,5 @@
+import c_abi.{ WindowLease };
+
+// DL3101: a registered window must be consumed.
+@max_stack(4096)
+fn abandon(own window: WindowLease) {}

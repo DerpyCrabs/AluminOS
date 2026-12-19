@@ -1,0 +1,147 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import io.{ BUSY };
+import spans.{ Mapping };
+import tree.{ Tree, TreeCmd, TreeResult, UpdateIo, create, release, operate, failed };
+import ring.{ Queue, RcsCmd, RcsIo, RcsResult, queue, destroy, dispatch };
+
+// Each key owns one client tree and one queue. A shared physical queue
+// keeps its original key while clients exchange their retained roots.
+// Only the slot transfer holds the IRQ lock. A nested call sees Busy.
+linear struct Owner { tree: Tree, ring: Queue, busy: bool }
+enum Slot { Free, Ready(Owner) }
+linear struct Registry { last: u64, keys: [u64; 8], slots: [Slot; 8] }
+const EMPTY: u64 = 0;
+static BANK: StaticIrqLinearOrderedMutex[Registry, 2] = StaticIrqLinearOrderedMutex::[Registry, 2].new(
+    Registry { last: 0, keys: [EMPTY; 8], slots: [Slot.Free; 8] });
+
+fn open(inout bank: Registry) -> u64 {
+    if bank.last >= u64.MAX / 8u64 { return 0u64; }
+    for i in 0usize..8usize {
+        if bank.keys[i] == 0u64 {
+            let slot = inout bank.slots[i];
+            match move slot {
+                Slot.Free => {
+                    bank.last = bank.last +% 1u64;
+                    let key = bank.last *% 8u64 +% (i as u64);
+                    bank.keys[i] = key;
+                    slot = Slot.Ready(Owner { tree: create(), ring: queue(), busy: false });
+                    return key;
+                },
+                other => { slot = move other; },
+            }
+        }
+    }
+    return 0u64;
+}
+
+fn exchange[linear T](inout x: T, inout y: T) {
+    let tmp = move x;
+    x = move y;
+    y = move tmp;
+}
+
+fn swap_tree(key: u64, inout t: Tree, entering: bool) -> bool can(LockLevel <= 2) {
+    return BANK.with::[bool](|inout bank| {
+            let i = (key & 7u64) as usize;
+            if key == 0u64 || bank.keys[i] != key { return false; }
+            if let Slot.Ready(owner) = inout bank.slots[i] {
+                if owner.busy == entering { return false; }
+                exchange::[Tree](inout owner.tree, inout t);
+                owner.busy = entering;
+                return true;
+            }
+            return false;
+        });
+}
+
+fn swap_queue(key: u64, inout q: Queue, entering: bool) -> bool can(LockLevel <= 2) {
+    return BANK.with::[bool](|inout bank| {
+            let i = (key & 7u64) as usize;
+            if key == 0u64 || bank.keys[i] != key { return false; }
+            if let Slot.Ready(owner) = inout bank.slots[i] {
+                if owner.busy == entering { return false; }
+                exchange::[Queue](inout owner.ring, inout q);
+                owner.busy = entering;
+                return true;
+            }
+            return false;
+        });
+}
+
+fn close(inout bank: Registry, key: u64) -> bool {
+    let i = (key & 7u64) as usize;
+    if key == 0u64 || bank.keys[i] != key { return false; }
+    let slot = inout bank.slots[i];
+    if let Slot.Ready(owner) = slot {
+        if owner.busy { return false; }
+    }
+    match move slot {
+        Slot.Ready(owner) => {
+            let Owner { tree: t, ring: q, busy: _ } = move owner;
+            release(move t);
+            destroy(move q);
+            slot = Slot.Free;
+            bank.keys[i] = 0u64;
+            return true;
+        },
+        Slot.Free => { slot = Slot.Free; return false; },
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn igpu_open() -> u64 can(LockLevel <= 2) {
+    return BANK.with::[u64](|inout bank| open(inout bank));
+}
+
+// The owner must have stopped device access before teardown, including
+// after an unconfirmed submission or failed TLB invalidation.
+@export("C")
+@max_stack(4096)
+pub fn igpu_close(key: u64, stopped: bool) -> bool can(LockLevel <= 2)
+ensures(!result || (key != 0u64 && stopped)) {
+    if !stopped || key == 0u64 { return false; }
+    return BANK.with::[bool](|inout bank| close(inout bank, key));
+}
+
+// Staging consists of little-endian 64-bit words. For N pages retain
+// 512 + N + min(N, 4096) workspace words per client and provide N dirty
+// indices. BUILD and REPLACE need neither buffer. Only publish on success.
+// MAP requires a fresh non-overlapping lease, UNMAP a previously bound span.
+@export("C")
+@max_stack(4096)
+pub fn igpu_tree(key: u64, cmd: TreeCmd, arena: MutSlice[u64], maps: Slice[Mapping], work: MutSlice[u64], dirty: MutSlice[usize], io: UpdateIo) -> TreeResult can(LockLevel <= 2) {
+    var t = create();
+    var r = failed(BUSY);
+    if swap_tree(key, inout t, true) {
+        r = operate(inout t, cmd, arena, maps, work, dirty, io);
+        if !swap_tree(key, inout t, false) { r = failed(BUSY); }
+    }
+    release(move t);
+    return r;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn igpu_rcs(key: u64, cmd: RcsCmd, io: RcsIo) -> RcsResult can(LockLevel <= 2) {
+    var q = queue();
+    var r = RcsResult { code: BUSY, ..default };
+    if swap_queue(key, inout q, true) {
+        r = dispatch(inout q, io, cmd);
+        if !swap_queue(key, inout q, false) { r.code = BUSY; }
+    }
+    destroy(move q);
+    return r;
+}
+
+// Invalid, active and parked waits return 0, 1 and 2. A parked wait
+// completes at its own drained sequence without reading the HWSP.
+@export("C")
+@max_stack(4096)
+pub fn igpu_wait(target: u64, active: u64, parked: bool, drained: u64) -> u32
+ensures((result == 2u32) == (parked && target != 0u64 && target <= drained))
+ensures((result == 1u32) == (!parked && target != 0u64 && target <= active)) {
+    if target == 0u64 { return 0u32; }
+    if parked { return if target <= drained { 2u32 } else { 0u32 }; }
+    return if target <= active { 1u32 } else { 0u32 };
+}

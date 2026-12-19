@@ -1,0 +1,46 @@
+pub const INVALID: u32 = 7u32;
+pub const DENIED: u32 = 20u32;
+pub const MAPPING: u32 = 1u32;
+pub const UNKNOWN: u32 = 8u32;
+pub const TIMEOUT: u32 = 18u32;
+pub const INTERNAL: u32 = 10u32;
+
+@repr(C)
+pub struct PciReply { pub value: u64 = 0u64, pub status: u32 = 0u32 }
+
+// Width 0 reads nanoseconds. Bit 3 selects a write. Status is HostError.status().
+@repr(C)
+pub struct PciIo { pub ctx: u64, pub access: fn(u64, u32, u32, u32) -> PciReply }
+
+@max_stack(4096)
+pub fn read(io: PciIo, offset: u32, width: u32) -> Result[u32, u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let access = io.access;
+    let r = access(io.ctx, offset, width, 0);
+    if r.status != 0u32 { return Err(r.status); }
+    return Ok(r.value as u32);
+}
+
+@max_stack(4096)
+pub fn write(io: PciIo, offset: u32, width: u32, value: u32) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let access = io.access;
+    let r = access(io.ctx, offset, width | 8u32, value);
+    if r.status != 0u32 { return Err(r.status); }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn checked(io: PciIo, offset: u32, width: u32, value: u32) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    try write(io, offset, width, value);
+    let observed = try read(io, offset, width);
+    if observed != value { return Err(MAPPING); }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn status(r: Result[(), u32]) -> u32
+ensures(match r { Ok(_) => result == 0u32, Err(e) => result == e, }) {
+    return match r { Ok(_) => 0u32, Err(e) => e, };
+}

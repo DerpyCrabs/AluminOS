@@ -1,0 +1,112 @@
+import common.{ OK, INVALID, FAIL, NOT_IMPL, SHORT, finite };
+import bitmap.{ Matrix, Origin, Sample, Rect, rounded };
+import std.alloc.vec.{ Vec };
+
+const LIMIT: usize = 16777216;
+struct Placed { rect: Rect, phase: i32, offset: usize, stride: usize }
+fn min(a: i32, b: i32) -> i32 { return if a < b { a } else { b }; }
+fn max(a: i32, b: i32) -> i32 { return if a > b { a } else { b }; }
+fn pixel(x: f32) -> Option[i32] {
+    if !(x >= -16777216.0 && x <= 16777216.0) { return None; }
+    return Some(rounded(x));
+}
+fn sample(mask: Slice[u8], offset: usize, stride: usize, x: i32) -> u32 {
+    if x < 0 || (x as usize) >= stride { return 0; }
+    return mask[offset + (x as usize)] as u32;
+}
+fn lcd_sample(mask: Slice[u8], offset: usize, stride: usize, column: usize, phase: i32) -> u32 {
+    let c = (column as i32) - 3 - phase;
+    return (sample(mask, offset, stride, c - 1) + sample(mask, offset, stride, c) + sample(mask, offset, stride, c + 1) + 1) / 3;
+}
+pub linear struct Analysis {
+    placed: Vec[Placed], coverage: Vec[u8], pub bounds: Rect, pub kind: u32, mono: bool,
+}
+impl Analysis {
+    pub fn new() -> Analysis {
+        return Analysis { placed: Vec::[Placed].new(), coverage: Vec::[u8].new(), bounds: Rect { ..default }, kind: 0, mono: false };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Analysis { placed, coverage, bounds: _, kind: _, mono: _ } = move self;
+        (move placed).dispose(); (move coverage).dispose();
+    }
+    pub fn init(inout self, run: Origin, ppd: f32, xf: Matrix, mode: u32, aa: u32, glyphs: Slice[Sample], mask: Slice[u8]) -> i32 can(Alloc) {
+        if !(ppd > 0.0) || mode > 7 || aa > 1 || glyphs.len() == 0 || glyphs.len() > 4096 { return INVALID; }
+        if run.sideways != 0 || xf.b != 0.0 || xf.c != 0.0 || xf.a != xf.d || xf.a <= 0.0 { return NOT_IMPL; }
+        let scale = xf.a * ppd;
+        let px = run.em * scale;
+        if !(px > 0.0 && px <= 1024.0) { return INVALID; }
+        let lcd = mode != 1 && aa == 0;
+        self.kind = if lcd { 1u32 } else { 0u32 };
+        self.mono = mode == 1;
+        let channels = if lcd { 3usize } else { 1usize };
+        let pad = self.kind as i32;
+        var budget = LIMIT;
+        let rtl = (run.bidi & 1) != 0;
+        var pen = run.x * scale + xf.dx * ppd;
+        let baseline = run.y * scale + xf.dy * ppd;
+        for i in 0usize..glyphs.len() {
+            let g = glyphs[i];
+            let m = g.shape;
+            let advance = if run.explicit_advances == 0 { m.advance } else { g.advance * scale };
+            if !finite(advance) { return INVALID; }
+            if rtl { pen -= advance; }
+            let ox = if rtl { -g.ox } else { g.ox };
+            let pos = pen + ox * scale;
+            let origin = pixel(pos) ?? return INVALID;
+            let phase = if lcd { rounded((pos - (origin as f32)) * 3.0) } else { 0i32 };
+            let y = pixel(baseline - g.oy * scale) ?? return INVALID;
+            if !rtl { pen += advance; }
+            if m.width == 0 || m.height == 0 { continue; }
+            let area = (m.width as usize) * (m.height as usize);
+            if area > 1048576 || area > budget { return INVALID; }
+            budget -= area;
+            let bytes = area * channels;
+            if g.offset > mask.len() || bytes > mask.len() - g.offset { return INVALID; }
+            let left = checked_add(origin - pad, m.left) ?? return INVALID;
+            let top = checked_add(y, m.top) ?? return INVALID;
+            let right = checked_add(left, (m.width as i32) + 2 * pad) ?? return INVALID;
+            let bottom = checked_add(top, m.height as i32) ?? return INVALID;
+            let rect = Rect { left: left, top: top, right: right, bottom: bottom };
+            if self.placed.len() == 0 { self.bounds = rect; }
+            else {
+                self.bounds.left = min(left, self.bounds.left); self.bounds.top = min(top, self.bounds.top);
+                self.bounds.right = max(right, self.bounds.right); self.bounds.bottom = max(bottom, self.bounds.bottom);
+            }
+            let item = Placed { rect: rect, phase: phase, offset: self.coverage.len(), stride: (m.width as usize) * channels };
+            try self.coverage.extend_from_slice(mask[g.offset..g.offset + bytes]) else |e| return FAIL;
+            try self.placed.push(item) else |e| return FAIL;
+        }
+        return OK;
+    }
+    pub fn texture(self, kind: u32, rect: Rect, out: MutSlice[u8], present: bool) -> i32 {
+        if self.kind != kind { return 0x8898500bu32 as i32; }
+        let width = checked_sub(rect.right, rect.left) ?? return INVALID;
+        let height = checked_sub(rect.bottom, rect.top) ?? return INVALID;
+        if width < 0 || height < 0 { return INVALID; }
+        let channels = if kind == 1 { 3usize } else { 1usize };
+        let bytes = (width as usize) * (height as usize) * channels;
+        if bytes > out.len() { return SHORT; }
+        if bytes > LIMIT || !present { return INVALID; }
+        for i in 0usize..bytes { out[i] = 0; }
+        for i in 0usize..self.placed.len() {
+            let g = self.placed.at[i];
+            let first = max(g.rect.left, rect.left);
+            let last = min(g.rect.right, rect.right);
+            let top = max(g.rect.top, rect.top);
+            let bottom = min(g.rect.bottom, rect.bottom);
+            if first >= last || top >= bottom { continue; }
+            let n = ((last - first) as usize) * channels;
+            let x = ((first - g.rect.left) as usize) * channels;
+            for y in top..bottom {
+                let src = g.offset + ((y - g.rect.top) as usize) * g.stride;
+                let dst = (((y - rect.top) as usize) * (width as usize) + ((first - rect.left) as usize)) * channels;
+                for j in 0usize..n {
+                    var a = if kind == 1 { lcd_sample(self.coverage.as_slice(), src, g.stride, x + j, g.phase) } else { self.coverage.at[src + x + j] as u32 };
+                    if self.mono { a = if a >= 128 { 255u32 } else { 0u32 }; }
+                    out[dst + j] = (a + ((out[dst + j] as u32) * (255 - a) + 127) / 255) as u8;
+                }
+            }
+        }
+        return OK;
+    }
+}

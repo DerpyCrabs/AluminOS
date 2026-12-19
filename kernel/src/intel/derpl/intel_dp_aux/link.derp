@@ -1,0 +1,111 @@
+import common.{ CR, EQ, CONFIG, INTERVAL, low, high };
+import wire.{ Packet };
+
+@repr(C)
+pub struct Link { pub rate: u32 = 0u32, pub lanes: u32 = 0u32 }
+@repr(C)
+pub struct Ratios { pub data_m: u32 = 0u32, pub data_n: u32 = 0u32, pub link_m: u32 = 0u32, pub link_n: u32 = 0u32 }
+
+fn lanes_ok(n: u32) -> bool ensures(result == (n == 1u32 || n == 2u32 || n == 4u32)) {
+    return n == 1u32 || n == 2u32 || n == 4u32;
+}
+
+pub fn link(rate: u32, advertised: u32, maximum: u32) -> Link
+ensures(result.rate == 0u32 || (result.rate == rate && result.lanes <= 4u32 && result.lanes <= maximum)) {
+    let n = advertised & 31u32;
+    let count = low(n, maximum);
+    if !lanes_ok(n) || !lanes_ok(count) || (rate != 6u32 && rate != 10u32 && rate != 20u32 && rate != 30u32) { return Link { ..default }; }
+    return Link { rate: rate, lanes: count };
+}
+
+pub fn stream_m_n(l: Link, hz: u32, bpc: u32) -> Ratios
+ensures(result.data_m == 0u32 || (result.data_n == 8388608u32 && result.link_n == 524288u32 && result.link_m > 0u32 && result.link_m <= 16777215u32)) {
+    let empty = Ratios { ..default };
+    if l.rate == 0u32 || l.rate > 30u32 || l.lanes == 0u32 || l.lanes > 4u32 || link(l.rate, l.lanes, 4).rate == 0u32 || hz == 0u32 { return empty; }
+    if bpc != 6u32 && bpc != 8u32 && bpc != 10u32 && bpc != 12u32 && bpc != 16u32 { return empty; }
+    let symbol = (l.rate as u64) * 27000u64;
+    let capacity = symbol * (l.lanes as u64);
+    if (hz as u64) * 3u64 * (bpc as u64) > capacity * 8000u64 { return empty; }
+    let pixels = ((hz as u64) + 999u64) / 1000u64;
+    let bytes = (pixels * 3u64 * (bpc as u64) + 7u64) / 8u64;
+    let data = bytes * 8388608u64 / capacity;
+    let clock = pixels * 524288u64 / symbol;
+    if data == 0u64 || data > 16777215u64 || clock == 0u64 || clock > 16777215u64 { return empty; }
+    return Ratios { data_m: 0x7e000000u32 | (data as u32), data_n: 8388608u32, link_m: clock as u32, link_n: 524288u32 };
+}
+
+@repr(C)
+pub struct TrainingPlan {
+    pub error: u32 = 0u32, pub recovery_us: u32 = 0u32, pub equalization_us: u32 = 0u32,
+    pub pattern: u32 = 0u32, pub enhanced: bool = false, pub rate_index: u32 = 8u32,
+}
+
+pub fn plan(caps: Packet, rates: Packet, edp: bool) -> TrainingPlan
+ensures(result.error != 0u32 || (result.recovery_us <= 16000u32 && result.equalization_us <= 16000u32 && (result.pattern == 2u32 || result.pattern == 3u32 || result.pattern == 7u32))) {
+    let interval = (caps.bytes[14] as u32) & 127u32;
+    if interval > 4u32 { return TrainingPlan { error: INTERVAL, ..default }; }
+    let us = interval * 4000u32;
+    var index = 8u32;
+    if edp {
+        let target = saturating_mul(caps.bytes[1] as u16, 1350u16);
+        for i in 0usize..8usize {
+            let code = (rates.bytes[i * 2usize] as u16) | ((rates.bytes[i * 2usize + 1usize] as u16) << 8u16);
+            if code == target { index = i as u32; break; }
+        }
+    }
+    return TrainingPlan { recovery_us: if caps.bytes[0] >= 20u8 || us == 0u32 { 100u32 } else { us },
+        equalization_us: if us == 0u32 { 400u32 } else { us },
+        pattern: if (caps.bytes[3] & 128u8) != 0u8 { 7u32 } else if (caps.bytes[2] & 64u8) != 0u8 { 3u32 } else { 2u32 },
+        enhanced: (caps.bytes[2] & 128u8) != 0u8, rate_index: index, ..default };
+}
+
+// Attempt is the number of completed unsuccessful reads in this phase.
+// A zero pattern is terminal. A failed link must be stopped before a new try.
+@repr(C)
+pub struct Training {
+    pub pattern: u32 = 1u32, pub attempt: u32 = 0u32, pub repeated: u32 = 0u32,
+    pub swing: u32 = 0u32, pub emphasis: u32 = 0u32, pub error: u32 = 0u32,
+}
+
+pub fn setting(swing: u32, emphasis: u32) -> u32
+ensures(result <= 63u32) {
+    if swing > 3u32 || emphasis > 3u32 || swing + emphasis > 3u32 { return 0u32; }
+    return swing | (emphasis << 3u32) | (if swing + emphasis == 3u32 { 4u32 } else { 0u32 }) | (if emphasis == 3u32 { 32u32 } else { 0u32 });
+}
+
+fn terminal(code: u32) -> Training ensures(result.pattern == 0u32 && result.error == code) {
+    return Training { pattern: 0u32, error: code, ..default };
+}
+
+pub fn advance(state: Training, eq_pattern: u32, lanes: u32, status: Packet) -> Training
+ensures(result.pattern == 0u32 || (result.swing <= 3u32 && result.emphasis <= 3u32 && result.swing + result.emphasis <= 3u32 && result.attempt < 20u32 && result.repeated < 5u32)) {
+    let cr = state.pattern == 1u32;
+    if !lanes_ok(lanes) || (eq_pattern != 2u32 && eq_pattern != 3u32 && eq_pattern != 7u32) ||
+    (!cr && state.pattern != eq_pattern) || state.error != 0u32 || state.swing > 3u32 || state.emphasis > 3u32 ||
+    state.swing + state.emphasis > 3u32 || state.repeated >= 5u32 || state.attempt >= 20u32 || (!cr && state.attempt >= 5u32) { return terminal(CONFIG); }
+    var recovered = true;
+    var aligned = (status.bytes[2] & 1u8) != 0u8;
+    var swing = 0u32;
+    var emphasis = 0u32;
+    for i in 0usize..4usize {
+        if i >= (lanes as usize) { break; }
+        let shift = 4u32 * ((i as u32) & 1u32);
+        let flags = (status.bytes[i / 2usize] as u32) >> shift;
+        let demand = (status.bytes[4usize + i / 2usize] as u32) >> shift;
+        recovered = recovered && (flags & 1u32) != 0u32;
+        aligned = aligned && (flags & 7u32) == 7u32;
+        swing = high(swing, demand & 3u32);
+        emphasis = high(emphasis, (demand >> 2u32) & 3u32);
+    }
+    if cr && recovered { return Training { pattern: eq_pattern, swing: state.swing, emphasis: state.emphasis, ..default }; }
+    if !cr {
+        if !recovered { return terminal(CR); }
+        if aligned { return terminal(0); }
+        if state.attempt >= 4u32 { return terminal(EQ); }
+    }
+    if emphasis > 3u32 { return terminal(CONFIG); }
+    let next = low(swing, 3u32 - emphasis);
+    let repeated = if cr && state.swing == next { state.repeated + 1u32 } else { 0u32 };
+    if cr && (state.swing == 3u32 || repeated >= 5u32 || state.attempt >= 19u32) { return terminal(CR); }
+    return Training { pattern: state.pattern, swing: next, emphasis: emphasis, attempt: state.attempt + 1u32, repeated: repeated, ..default };
+}

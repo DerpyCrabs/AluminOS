@@ -1,63 +1,52 @@
-//! Permanently retained, one-shot table storage with dynamic extent growth.
-//! Unsafe-keyword ceiling: 16 (one-shot static acquisition, volatile table reads/writes, retained manifest).
+//! Permanent page-table backing and volatile descriptor access.
 extern crate alloc;
-use aluminos_memory::{
-    PhysAddr,
-    tables::{GrowableTableStore, TableError, TableExtent, TableId, TableStore},
-};
-use core::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicBool, Ordering},
-};
 
-// Bootstrap static page-table arena (16 MiB). Covers multi-TiB boot RAM with
-// 2 MiB HHDM blocks; runtime mappings grow dynamically from Frames above this.
-pub const TABLE_PAGES: usize = 4096;
+use crate::{boot_memory::BootManifest, derpl_bridge::boot_tables as bt};
+use alloc::vec::Vec;
+use aluminos_memory::{
+    Mapping, MemoryKind, Permissions, PhysAddr,
+    tables::{ExtensionWrite, GrowableTableStore, TableError, TableExtent, TableId, TableStore},
+};
+use core::cell::UnsafeCell;
+use spin::Mutex;
+
+pub const TABLE_PAGES: usize = bt::TABLE_PAGES;
+pub(crate) const EXTENSION_WRITES: usize = bt::EXTENSION_WRITES;
+pub(crate) const OWNED_EXTENSION_WRITES: usize = crate::arch::paging::OWNED_JOURNAL_WRITES;
+const _: () = assert!(OWNED_EXTENSION_WRITES == bt::OWNED_WRITES);
+const _: () = assert!(crate::boot_memory::MAP_CAPACITY == bt::MAP_CAPACITY);
+
 #[repr(C, align(4096))]
 struct Pages<const P: usize>(UnsafeCell<[[u64; 512]; P]>);
+
 struct Storage<const P: usize> {
-    acquired: AtomicBool,
     pages: Pages<P>,
-    retained: Retained,
+    manifest: UnsafeCell<BootManifest>,
 }
-struct Retained {
-    initialized: AtomicBool,
-    manifest: UnsafeCell<crate::boot_memory::BootManifest>,
-}
-impl Retained {
+
+impl<const P: usize> Storage<P> {
     const fn new() -> Self {
         Self {
-            initialized: AtomicBool::new(false),
-            manifest: UnsafeCell::new(crate::boot_memory::BootManifest::new()),
+            pages: Pages(UnsafeCell::new([[0; 512]; P])),
+            manifest: UnsafeCell::new(BootManifest::new()),
         }
     }
 }
-// SAFETY: only the successful AcqRel acquisition constructs a Store. All table
-// access is through that non-cloneable token, which the builder consumes before
-// activation. A private Publication token may then write invalid entries only
-// under the architecture's exclusive unsafe transition. No references into the
-// UnsafeCell table contents are ever formed. Retained metadata is initialized
-// once behind its own atomic gate, then only shared immutably.
+
+// SAFETY: take and retain_manifest each grant exclusive initialization once.
+// Only volatile accesses through the owner touch the table pages.
 unsafe impl<const P: usize> Sync for Storage<P> {}
-static STORAGE: Storage<TABLE_PAGES> = Storage {
-    acquired: AtomicBool::new(false),
-    pages: Pages(UnsafeCell::new([[0; 512]; TABLE_PAGES])),
-    retained: Retained::new(),
-};
+static STORAGE: Storage<TABLE_PAGES> = Storage::new();
+static TRANSITION: Storage<{ bt::TRANSITION_PAGES }> = Storage::new();
 
-static TRANSITION: Storage<8> = Storage {
-    acquired: AtomicBool::new(false),
-    pages: Pages(UnsafeCell::new([[0; 512]; 8])),
-    retained: Retained::new(),
-};
+pub type Extent = bt::BtRecord;
 
-#[derive(Clone, Copy)]
-pub struct Extent {
-    id_start: usize,
-    pages: usize,
-    physical_start: u64,
-    pointer: *mut u64,
-}
+// Growth and owned remaps require the committed directories of both arenas.
+static DIRECTORIES: Mutex<[Vec<Extent>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+// Host slices may have only word alignment. Keep the actual backing addresses.
+#[cfg(test)]
+static HOST_BASES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Detached `Pages` backing lease for a `PreparedTableChunk`, kept outside
 /// `TableStore::attach_extent` so an early error never drops `Pages` under a
@@ -97,22 +86,30 @@ pub(crate) struct PublicationExtent {
 
 /// Pre-allocated extent-tracking buffers prepared outside mapping locks.
 pub(crate) struct PreparedExtentBuffers {
-    pub(crate) owned_extents: alloc::vec::Vec<TableExtent>,
-    pub(crate) owned_by_phys: alloc::vec::Vec<TableExtent>,
-    pub(crate) store: alloc::vec::Vec<Extent>,
-    pub(crate) publication: alloc::vec::Vec<Extent>,
+    pub(crate) owned_extents: Vec<TableExtent>,
+    pub(crate) owned_by_phys: Vec<TableExtent>,
+    pub(crate) store: Vec<Extent>,
+    pub(crate) publication: Vec<Extent>,
 }
 impl PreparedExtentBuffers {
     #[allow(dead_code)]
     pub(crate) fn allocate(capacity: usize) -> Result<Self, TableError> {
-        let mut owned_extents = alloc::vec::Vec::new();
-        owned_extents.try_reserve_exact(capacity).map_err(|_| TableError::Capacity)?;
-        let mut owned_by_phys = alloc::vec::Vec::new();
-        owned_by_phys.try_reserve_exact(capacity).map_err(|_| TableError::Capacity)?;
-        let mut store = alloc::vec::Vec::new();
-        store.try_reserve_exact(capacity).map_err(|_| TableError::Capacity)?;
-        let mut publication = alloc::vec::Vec::new();
-        publication.try_reserve_exact(capacity).map_err(|_| TableError::Capacity)?;
+        let mut owned_extents = Vec::new();
+        owned_extents
+            .try_reserve_exact(capacity)
+            .map_err(|_| TableError::Capacity)?;
+        let mut owned_by_phys = Vec::new();
+        owned_by_phys
+            .try_reserve_exact(capacity)
+            .map_err(|_| TableError::Capacity)?;
+        let mut store = Vec::new();
+        store
+            .try_reserve_exact(capacity)
+            .map_err(|_| TableError::Capacity)?;
+        let mut publication = Vec::new();
+        publication
+            .try_reserve_exact(capacity)
+            .map_err(|_| TableError::Capacity)?;
         Ok(Self {
             owned_extents,
             owned_by_phys,
@@ -122,41 +119,32 @@ impl PreparedExtentBuffers {
     }
     #[allow(dead_code)]
     pub(crate) fn capacity(&self) -> usize {
-        self.owned_extents
-            .capacity()
-            .min(self.owned_by_phys.capacity())
-            .min(self.store.capacity())
-            .min(self.publication.capacity())
+        bt::buffer_capacity(
+            self.owned_extents.capacity(),
+            self.owned_by_phys.capacity(),
+            self.store.capacity(),
+            self.publication.capacity(),
+        )
     }
 }
 
 #[allow(dead_code)]
-pub(crate) fn empty_extents() -> alloc::vec::Vec<Extent> {
-    alloc::vec::Vec::new()
+pub(crate) fn empty_extents() -> Vec<Extent> {
+    Vec::new()
 }
 
 #[cfg(not(test))]
 impl PreparedTableChunk {
-    pub(crate) fn from_pages(pages: crate::frame_owner::Pages<'static>) -> Result<Self, TableError> {
+    pub(crate) fn from_pages(
+        pages: crate::frame_owner::Pages<'static>,
+    ) -> Result<Self, TableError> {
         let range = pages.range();
         let page_count = usize::try_from(range.page_count()).map_err(|_| TableError::Allocation)?;
-        if page_count == 0 {
-            return Err(TableError::Allocation);
-        }
         let physical_start = range.start().get();
-        let address = pages.address();
-        if physical_start % 4096 != 0 || address == 0 || address % 4096 != 0 {
+        let pointer = core::ptr::with_exposed_provenance_mut::<u64>(pages.address());
+        if !bt::valid_extent(extent(0, physical_start, pointer, page_count)) {
             return Err(TableError::Allocation);
         }
-        let bytes = (page_count as u64)
-            .checked_mul(4096)
-            .ok_or(TableError::Allocation)?;
-        physical_start.checked_add(bytes).ok_or(TableError::Allocation)?;
-        let byte_len = page_count.checked_mul(4096).ok_or(TableError::Allocation)?;
-        if byte_len > isize::MAX as usize || address.checked_add(byte_len).is_none() {
-            return Err(TableError::Allocation);
-        }
-        let pointer = core::ptr::with_exposed_provenance_mut::<u64>(address);
         Ok(Self {
             pages: Some(pages),
             physical_start,
@@ -174,16 +162,16 @@ impl PreparedTableChunk {
         physical_start: u64,
     ) -> Result<Self, TableError> {
         let page_count = pages.len();
-        if page_count == 0 || physical_start % 4096 != 0 {
+        let pointer = pages.as_mut_ptr().cast::<u64>();
+        if !bt::valid_extent(extent(0, physical_start, pointer, page_count)) {
             return Err(TableError::Allocation);
         }
-        let bytes = (page_count as u64)
-            .checked_mul(4096)
-            .ok_or(TableError::Allocation)?;
-        physical_start.checked_add(bytes).ok_or(TableError::Allocation)?;
+        if pointer.addr() % 4096 != 0 {
+            HOST_BASES.lock().push(pointer.expose_provenance());
+        }
         Ok(Self {
             physical_start,
-            pointer: pages.as_mut_ptr().cast::<u64>(),
+            pointer,
             page_count,
         })
     }
@@ -192,7 +180,10 @@ impl PreparedTableChunk {
 impl PreparedTableChunk {
     #[allow(dead_code)]
     pub(crate) fn physical_range(&self) -> (u64, u64) {
-        (self.physical_start, self.physical_start + (self.page_count as u64) * 4096)
+        (
+            self.physical_start,
+            self.physical_start + (self.page_count as u64) * 4096,
+        )
     }
     #[allow(dead_code)]
     pub(crate) fn page_count(&self) -> usize {
@@ -245,112 +236,75 @@ impl PreparedTableChunk {
             page_count: extent.page_count,
         }
     }
-    #[allow(unused_mut)]
-    fn into_permanent(mut self) -> (u64, *mut u64, usize) {
-        #[cfg(not(test))]
-        if let Some(pages) = self.pages.take() {
-            // Permanent page-table retention: never return backing to Frames.
-            core::mem::forget(pages);
-        }
-        (self.physical_start, self.pointer, self.page_count)
-    }
 }
 
 #[allow(dead_code)]
-pub(crate) const TABLE_LOW_WATERMARK: usize = 64;
+pub(crate) const TABLE_LOW_WATERMARK: usize = bt::LOW_WATERMARK;
 
-/// Table-growth errors raised before mutating live page tables or consuming
-/// caller-owned backing; callers may return OOM without poisoning HostAdmission.
 #[allow(dead_code)]
 pub(crate) fn is_recoverable_table_growth_msg(msg: &str) -> bool {
-    matches!(
-        msg,
-        "table chunk frame allocation"
-            | "table extent buffer allocation"
-            | "table capacity growth exhausted"
-            | "table capacity retries exhausted"
-    )
+    bt::recoverable(msg)
 }
 
-/// Conservative upper bound on new page-table pages required to map a
-/// contiguous virtual span of `page_count` 4 KiB pages across 4 levels.
 #[allow(dead_code)]
 pub(crate) fn worst_case_tables(page_count: u64) -> usize {
-    worst_case_tables_for_mapping(page_count, false)
+    bt::worst_case_tables(page_count)
 }
 
-/// Conservative upper bound on new page-table pages for a contiguous mapping
-/// of `page_count` 4 KiB pages. When `huge_aligned` is true (and `page_count`
-/// is a non-zero multiple of 512 pages / 2 MiB), leaves are placed at L2 so
-/// no L3 tables are allocated.
 #[allow(dead_code)]
 pub(crate) fn worst_case_tables_for_mapping(page_count: u64, huge_aligned: bool) -> usize {
-    if huge_aligned && page_count >= 512 && page_count % 512 == 0 {
-        let blocks = page_count / 512;
-        let l2 = blocks.div_ceil(512).saturating_add(1);
-        let l1 = l2.div_ceil(512).saturating_add(1);
-        return usize::try_from(l2.saturating_add(l1).saturating_add(1)).unwrap_or(usize::MAX);
-    }
-    let l3 = page_count.div_ceil(512).saturating_add(1);
-    let l2 = l3.div_ceil(512).saturating_add(1);
-    let l1 = l2.div_ceil(512).saturating_add(1);
-    usize::try_from(l3.saturating_add(l2).saturating_add(l1)).unwrap_or(usize::MAX)
+    bt::worst_case_tables_for_mapping(page_count, huge_aligned)
 }
 
-/// Allocate a contiguous page-table chunk from `Frames` outside mapping locks,
-/// falling back to smaller chunks under physical fragmentation.
 #[cfg(not(test))]
 pub(crate) fn allocate_table_chunk(
     frames: &'static crate::frame_owner::Frames,
 ) -> Result<PreparedTableChunk, TableError> {
-    for pages in [256u64, 64, 16, 4, 1] {
-        if let Ok(lease) = frames.allocate(pages, 1) {
+    for attempt in 0.. {
+        let pages = bt::chunk_pages(attempt);
+        if pages == 0 {
+            break;
+        }
+        if let Ok(lease) = frames.allocate(pages as u64, 1) {
             return PreparedTableChunk::from_pages(lease);
         }
     }
     Err(TableError::Capacity)
 }
 
-fn resolve_extent<'a>(
-    bootstrap: &'a Extent,
-    dynamic: &'a [Extent],
-    total_pages: usize,
-    id: TableId,
-) -> Result<(&'a Extent, usize), TableError> {
-    if id.0 < bootstrap.pages {
-        return Ok((bootstrap, id.0));
+fn check(status: u32) -> Result<(), TableError> {
+    match status {
+        bt::OK => Ok(()),
+        bt::CAPACITY => Err(TableError::Capacity),
+        bt::ALLOCATION => Err(TableError::Allocation),
+        bt::MISMATCH => Err(TableError::Mismatch),
+        bt::DESCRIPTOR => Err(TableError::Descriptor),
+        bt::GEOMETRY => Err(TableError::Geometry),
+        _ => Err(TableError::Storage),
     }
-    if id.0 >= total_pages {
-        return Err(TableError::Storage);
-    }
-    let pos = dynamic.partition_point(|e| e.id_start <= id.0);
-    let extent = pos
-        .checked_sub(1)
-        .and_then(|i| dynamic.get(i))
-        .ok_or(TableError::Storage)?;
-    let local = id.0.checked_sub(extent.id_start).ok_or(TableError::Storage)?;
-    if local >= extent.pages {
-        return Err(TableError::Storage);
-    }
-    Ok((extent, local))
 }
 
-fn resolve_slot(
-    bootstrap: &Extent,
-    dynamic: &[Extent],
-    total_pages: usize,
-    id: TableId,
-    slot: usize,
-) -> Result<*mut u64, TableError> {
-    if slot >= 512 {
-        return Err(TableError::Storage);
+fn extent(id_start: usize, physical_start: u64, pointer: *mut u64, pages: usize) -> bt::BtExtent {
+    let virtual_start = pointer.expose_provenance() as u64;
+    #[cfg(test)]
+    let virtual_start = virtual_start & !4095;
+    bt::BtExtent {
+        id_start,
+        pages,
+        physical_start,
+        virtual_start,
     }
-    let (extent, local) = resolve_extent(bootstrap, dynamic, total_pages, id)?;
-    let word_offset = local
-        .checked_mul(512)
-        .and_then(|n| n.checked_add(slot))
-        .ok_or(TableError::Storage)?;
-    Ok(extent.pointer.wrapping_add(word_offset))
+}
+
+fn swap_buffer(current: &mut Vec<Extent>, mut buffer: Vec<Extent>) -> Vec<Extent> {
+    if buffer.capacity() < current.len() {
+        return buffer;
+    }
+    buffer.resize(current.len(), Extent::default());
+    if !bt::swap_buffer(current, &mut buffer) {
+        return buffer;
+    }
+    core::mem::replace(current, buffer)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -358,547 +312,571 @@ pub enum AcquireError {
     AlreadyTaken,
     ImageRange,
 }
-pub struct Store {
-    retained: &'static Retained,
-    bootstrap: Extent,
-    dynamic: alloc::vec::Vec<Extent>,
-    total_pages: usize,
+
+#[derive(Clone, Copy)]
+struct Arena {
+    transition: bool,
+    #[cfg(test)]
+    physical_delta: u64,
 }
 
-/// Numeric extent for image coverage validation. No reference or mutable pointer.
+pub struct Store {
+    arena: Arena,
+    manifest: &'static UnsafeCell<BootManifest>,
+}
+
 pub fn arena_virtual_extent() -> (u64, u64) {
     let start = STORAGE.pages.0.get() as u64;
     (start, start + (TABLE_PAGES as u64) * 4096)
 }
 
-/// Acquire the arena once; failed validation also consumes acquisition.
+/// Acquire the arena once, consuming acquisition even on failure.
 ///
 /// # Safety
-/// The image's [image_virtual,image_end) mapping must be live, normal WB RAM,
-/// permanently retained and linearly backed starting at image_physical. These
-/// arguments must come from validated boot/image evidence, not an arbitrary
-/// physical-base assertion. Only this bootstrap CPU may access the arena until
-/// verified activation; afterward only the architecture's exclusive additive
-/// transition may initialize unreachable slots and publish invalid descriptors.
-/// No alias may expose the arena as Rust references. Hardware may update its
-/// architecture-defined accessed/dirty bits; reads below are volatile and aligned.
+/// The authenticated image mapping must be live, permanent, linearly backed
+/// normal WB RAM. Only the bootstrap CPU may access the arena until activation.
+/// Afterward only exclusive architecture transactions may write descriptors.
+/// No Rust references may alias pages subject to hardware A/D updates.
 pub unsafe fn take(
     image_physical: u64,
     image_virtual: u64,
     image_end: u64,
 ) -> Result<Store, AcquireError> {
-    acquire(&STORAGE, image_physical, image_virtual, image_end)
+    acquire(&STORAGE, false, image_physical, image_virtual, image_end)
 }
 
 pub fn transition_virtual_extent() -> (u64, u64) {
     let start = TRANSITION.pages.0.get() as u64;
-    (start, start + 8 * 4096)
+    (start, start + bt::TRANSITION_PAGES as u64 * 4096)
 }
+
 /// Acquire the disjoint permanent transition arena.
 /// # Safety
-/// Same image identity, lifetime and inactive-access requirements as `take`.
-/// Transition tables must never be edited while reachable by hardware.
-#[allow(dead_code)] // Not every backend needs a temporary address-space owner.
+/// Same image and ownership requirements as `take`. Transition tables must
+/// never be edited while reachable by hardware.
+#[allow(dead_code)]
 pub unsafe fn take_transition(
     image_physical: u64,
     image_virtual: u64,
     image_end: u64,
 ) -> Result<Store, AcquireError> {
-    acquire(&TRANSITION, image_physical, image_virtual, image_end)
+    acquire(&TRANSITION, true, image_physical, image_virtual, image_end)
 }
+
 fn acquire<const P: usize>(
     storage: &'static Storage<P>,
-    image_physical: u64,
-    image_virtual: u64,
-    image_end: u64,
+    transition: bool,
+    physical: u64,
+    virtual_start: u64,
+    virtual_end: u64,
 ) -> Result<Store, AcquireError> {
-    if storage.acquired.swap(true, Ordering::AcqRel) {
-        return Err(AcquireError::AlreadyTaken);
+    let start = storage.pages.0.get().expose_provenance() as u64;
+    let image = bt::BtImage {
+        physical,
+        virtual_start,
+        virtual_end,
+    };
+    #[cfg(test)]
+    let (image, physical_delta) = {
+        let main = arena_virtual_extent();
+        let temp = transition_virtual_extent();
+        let bounds = if transition { temp } else { main };
+        let span = bt::BtSpan {
+            start,
+            end: virtual_end,
+        };
+        // Host encoders can assign overlapping physical ranges to distinct arenas.
+        if (transition || physical == start)
+            && (virtual_start, virtual_end) == bounds
+            && bt::physical_range(image, span).end != 0
+        {
+            let base = main.0.min(temp.0);
+            let host = bt::BtImage {
+                physical: base,
+                virtual_start: base,
+                virtual_end: main.1.max(temp.1),
+            };
+            (host, physical.wrapping_sub(start))
+        } else {
+            (image, 0)
+        }
+    };
+    match bt::take(transition, image, start) {
+        bt::OK => Ok(Store {
+            arena: Arena {
+                transition,
+                #[cfg(test)]
+                physical_delta,
+            },
+            manifest: &storage.manifest,
+        }),
+        bt::TAKEN => Err(AcquireError::AlreadyTaken),
+        _ => Err(AcquireError::ImageRange),
     }
-    let pointer = storage.pages.0.get().cast::<u64>();
-    let start = pointer as u64;
-    let end = start
-        .checked_add((P as u64) * 4096)
-        .ok_or(AcquireError::ImageRange)?;
-    if image_virtual % 4096 != 0
-        || image_physical % 4096 != 0
-        || image_end <= image_virtual
-        || start < image_virtual
-        || end > image_end
-    {
-        return Err(AcquireError::ImageRange);
+}
+
+impl Arena {
+    fn lookup(
+        self,
+        records: &[Extent],
+        id: TableId,
+        slot: usize,
+    ) -> Result<bt::BtLookup, TableError> {
+        let target = bt::lookup(self.transition, records, id.0, slot);
+        check(target.status)?;
+        Ok(target)
     }
-    let physical_start = start
-        .checked_sub(image_virtual)
-        .and_then(|offset| image_physical.checked_add(offset))
-        .ok_or(AcquireError::ImageRange)?;
-    physical_start
-        .checked_add(end - start)
-        .ok_or(AcquireError::ImageRange)?;
-    Ok(Store {
-        retained: &storage.retained,
-        bootstrap: Extent {
-            id_start: 0,
-            pages: P,
-            physical_start,
-            pointer,
-        },
-        dynamic: alloc::vec::Vec::new(),
-        total_pages: P,
-    })
+
+    fn lookup_store(self, id: TableId, slot: usize) -> Result<bt::BtLookup, TableError> {
+        self.lookup(&DIRECTORIES.lock()[self.transition as usize], id, slot)
+    }
+}
+
+fn slot_ptr(target: bt::BtLookup) -> *mut u64 {
+    #[cfg(test)]
+    if target.extent_idx != 0 {
+        let address = target.slot_address as usize;
+        let base = (address & !4095) - target.virtual_offset;
+        if let Some(&actual) = HOST_BASES.lock().iter().find(|&&p| p & !4095 == base) {
+            return core::ptr::with_exposed_provenance_mut(actual + (address - base));
+        }
+    }
+    core::ptr::with_exposed_provenance_mut(target.slot_address as usize)
 }
 
 impl TableStore for Store {
     fn capacity(&self) -> usize {
-        self.total_pages
+        bt::stats(self.arena.transition).pages
     }
+
     fn physical_address(&self, id: TableId) -> Result<PhysAddr, TableError> {
-        let (extent, local) = resolve_extent(&self.bootstrap, &self.dynamic, self.total_pages, id)?;
-        extent
-            .physical_start
-            .checked_add((local as u64).checked_mul(4096).ok_or(TableError::Storage)?)
-            .map(PhysAddr::new)
-            .ok_or(TableError::Storage)
+        let target = self.arena.lookup_store(id, 0)?;
+        #[cfg(test)]
+        if target.extent_idx == 0 {
+            return Ok(PhysAddr::new(
+                target.physical_addr.wrapping_add(self.arena.physical_delta),
+            ));
+        }
+        Ok(PhysAddr::new(target.physical_addr))
     }
+
     fn read(&self, id: TableId, slot: usize) -> Result<u64, TableError> {
-        let ptr = resolve_slot(&self.bootstrap, &self.dynamic, self.total_pages, id, slot)?;
-        // SAFETY: checked index in permanent aligned backing, no Rust reference
-        // aliases; volatile permits observing the hardware's A/D updates.
+        let ptr = slot_ptr(self.arena.lookup_store(id, slot)?);
+        // SAFETY: lookup bounds the aligned word in permanent table backing.
         Ok(unsafe { ptr.read_volatile() })
     }
+
     fn write(&mut self, id: TableId, slot: usize, raw: u64) -> Result<(), TableError> {
-        let ptr = resolve_slot(&self.bootstrap, &self.dynamic, self.total_pages, id, slot)?;
-        // SAFETY: unique mutable token is used by inactive build or by the
-        // verified extension planner to initialize unreachable new arena pages.
-        // The wrapper never exposes this Store for arbitrary live-table writes.
-        unsafe {
-            ptr.write_volatile(raw);
+        let ptr = slot_ptr(self.arena.lookup_store(id, slot)?);
+        // Builders initialize the slots of each new table in order.
+        if slot == 0 && id.0 == bt::stats(self.arena.transition).allocated {
+            let allocation = bt::allocate_table_id(self.arena.transition);
+            check(allocation.status)?;
+            if allocation.value != id.0 {
+                return Err(TableError::Allocation);
+            }
         }
+        // SAFETY: the unique builder initializes only inactive or unreachable pages.
+        unsafe { ptr.write_volatile(raw) };
         Ok(())
     }
 }
 
 impl GrowableTableStore for Store {
     type Extent = PreparedTableChunk;
-    type Buffer = alloc::vec::Vec<Extent>;
+    type Buffer = Vec<Extent>;
+
     fn extent_count(&self) -> usize {
-        self.dynamic.len()
+        bt::stats(self.arena.transition).extents
     }
+
     fn extent_capacity(&self) -> usize {
-        self.dynamic.capacity()
+        DIRECTORIES.lock()[self.arena.transition as usize].capacity()
     }
-    fn swap_extent_buffer(&mut self, mut buffer: Self::Buffer) -> Self::Buffer {
-        if buffer.capacity() < self.dynamic.len() {
-            return buffer;
-        }
-        buffer.clear();
-        buffer.extend_from_slice(&self.dynamic);
-        core::mem::replace(&mut self.dynamic, buffer)
+
+    fn swap_extent_buffer(&mut self, buffer: Self::Buffer) -> Self::Buffer {
+        swap_buffer(
+            &mut DIRECTORIES.lock()[self.arena.transition as usize],
+            buffer,
+        )
     }
-    fn attach_extent(&mut self, chunk: Self::Extent) -> Result<(PhysAddr, usize), TableError> {
-        if self.dynamic.len() >= self.dynamic.capacity() {
-            return Err(TableError::Capacity);
+
+    fn attach_extent(&mut self, mut chunk: Self::Extent) -> Result<(PhysAddr, usize), TableError> {
+        let transition = self.arena.transition;
+        let mut dirs = DIRECTORIES.lock();
+        let [main, temporary] = &mut *dirs;
+        let (records, peer) = if transition {
+            (temporary, main)
+        } else {
+            (main, temporary)
+        };
+        let e = extent(
+            self.capacity(),
+            chunk.physical_start,
+            chunk.pointer,
+            chunk.page_count,
+        );
+        let len = records.len();
+        if len < records.capacity() {
+            records.push(Extent::default());
         }
-        let new_total = self
-            .total_pages
-            .checked_add(chunk.page_count)
-            .ok_or(TableError::Allocation)?;
-        let (physical_start, pointer, pages) = chunk.into_permanent();
-        self.dynamic.push(Extent {
-            id_start: self.total_pages,
-            pages,
-            physical_start,
-            pointer,
-        });
-        self.total_pages = new_total;
-        Ok((PhysAddr::new(physical_start), pages))
+        let reply = bt::attach_extent(transition, records, peer, e);
+        if let Err(error) = check(reply.status) {
+            records.truncate(len);
+            return Err(error);
+        }
+        chunk.detach_lease().commit_permanent();
+        Ok((PhysAddr::new(e.physical_start), e.pages))
     }
 }
-// Dropping the token intentionally never clears acquisition or releases storage.
 
-/// Maximum non-initialization writes per extension, including new ancestors.
-/// Kept small because both the plan and recoverable owner are stack values.
-pub(crate) const EXTENSION_WRITES: usize = 64;
-/// Larger bounded plans for native owned views; legacy callers remain at 64.
-pub(crate) const OWNED_EXTENSION_WRITES: usize = crate::arch::paging::OWNED_JOURNAL_WRITES;
+fn mapping(m: Mapping) -> bt::BtMapping {
+    bt::BtMapping {
+        virtual_start: m.virtual_range().start().get(),
+        physical_start: m.physical_range().start().get(),
+        pages: m.virtual_range().page_count(),
+        permissions: match m.permissions() {
+            Permissions::ReadOnly => bt::RO,
+            Permissions::ReadWrite => bt::RW,
+            Permissions::ReadExecute => bt::RX,
+        },
+        kind: match m.kind() {
+            MemoryKind::Normal => bt::NORMAL,
+            MemoryKind::Device => bt::DEVICE,
+            MemoryKind::DeviceWriteCombining => bt::DEVICE_WC,
+            MemoryKind::DmaWriteCombining => bt::DMA_WC,
+            MemoryKind::BootFramebuffer => bt::BOOT_FB,
+        },
+    }
+}
 
-/// Numeric admission only. Authentication of Pages / all-RAM exclusion remains
-/// an explicit unsafe architecture caller obligation, not a manifest inference.
+// Bootstrap runs before heap admission. Keep the conversion buffer off the stack.
+fn with_manifest(source: &BootManifest, f: impl FnOnce(&[bt::BtManifestRegion]) -> u32) -> u32 {
+    const EMPTY: bt::BtManifestRegion = bt::BtManifestRegion {
+        mapping: bt::BtMapping {
+            virtual_start: 0,
+            physical_start: 0,
+            pages: 0,
+            permissions: bt::RO,
+            kind: bt::NORMAL,
+        },
+        excluded: false,
+    };
+    static BUFFER: Mutex<[bt::BtManifestRegion; bt::MAP_CAPACITY]> =
+        Mutex::new([EMPTY; bt::MAP_CAPACITY]);
+    let mut buffer = BUFFER.lock();
+    let Some(entries) = buffer.get_mut(..source.len()) else {
+        return bt::CAPACITY;
+    };
+    for (entry, &m) in entries.iter_mut().zip(source.iter()) {
+        entry.mapping = mapping(m);
+    }
+    f(entries)
+}
+
+fn retained_arena(retained: &BootManifest) -> Option<bool> {
+    if core::ptr::eq(retained, STORAGE.manifest.get()) {
+        Some(false)
+    } else if core::ptr::eq(retained, TRANSITION.manifest.get()) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn admission(status: u32) -> Result<(), &'static str> {
+    match status {
+        bt::OK => Ok(()),
+        bt::BOUND => Err("extension requires bounded RW/NX pages"),
+        bt::COVERAGE => Err("new Normal backing lacks retained RW/NX coverage"),
+        bt::DEVICE_ALIAS => Err("device overlaps retained RAM or framebuffer"),
+        bt::WC_ALIAS => Err("WC device overlaps retained resource"),
+        bt::DMA_BOOT_ONLY => Err("DMA cache type established at boot only"),
+        bt::FRAMEBUFFER => Err("framebuffer extension unsupported"),
+        bt::KIND => Err("owned remap requires normal RAM"),
+        bt::GEOMETRY => Err("owned remap geometry"),
+        bt::EXCLUDED => Err("owned remap overlaps retained resource"),
+        _ => Err("invalid retained mapping manifest"),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn extension_allowed(
-    retained: &crate::boot_memory::BootManifest,
-    mapping: aluminos_memory::Mapping,
+    retained: &BootManifest,
+    request: Mapping,
 ) -> Result<(), &'static str> {
-    extension_allowed_bounded::<EXTENSION_WRITES>(retained, mapping)
+    admission(with_manifest(retained, |entries| {
+        bt::extension_allowed(entries, &[], mapping(request))
+    }))
 }
+
 pub(crate) fn extension_allowed_bounded<const W: usize>(
-    retained: &crate::boot_memory::BootManifest,
-    mapping: aluminos_memory::Mapping,
+    retained: &BootManifest,
+    request: Mapping,
 ) -> Result<(), &'static str> {
-    use aluminos_memory::{MemoryKind, Permissions};
-    let pages = mapping.virtual_range().page_count();
-    let is_single_2m_block = mapping.kind() == MemoryKind::Normal
-        && pages == 512
-        && mapping.virtual_range().start().get() % (512 * aluminos_memory::PAGE_SIZE) == 0
-        && mapping.physical_range().start().get() % (512 * aluminos_memory::PAGE_SIZE) == 0;
-    if W == 0 || W > OWNED_EXTENSION_WRITES
-        || mapping.permissions() != Permissions::ReadWrite
-        || (pages > W as u64 && !(is_single_2m_block && W >= 4))
-    {
-        return Err("extension requires bounded RW/NX pages");
-    }
-    let range = mapping.physical_range();
-    match mapping.kind() {
-        MemoryKind::Normal => {
-            let mut cursor = range.start().get();
-            while cursor < range.end().get() {
-                let end = retained
-                    .iter()
-                    .filter(|m| {
-                        m.kind() == MemoryKind::Normal
-                            && m.permissions() == Permissions::ReadWrite
-                            && m.physical_range().contains(PhysAddr::new(cursor))
-                    })
-                    .map(|m| m.physical_range().end().get())
-                    .max()
-                    .ok_or("new Normal backing lacks retained RW/NX coverage")?;
-                cursor = end.min(range.end().get());
-            }
-        }
-        MemoryKind::Device => {
-            if retained
-                .iter()
-                .any(|m| m.kind() != MemoryKind::Device && m.physical_range().overlaps(range))
-            {
-                return Err("device overlaps retained RAM or framebuffer");
-            }
-        }
-        MemoryKind::DeviceWriteCombining => {
-            // Numeric alias check only. The unsafe architecture caller must prove
-            // PCI MMIO ownership and exclude all RAM, including unmapped RAM.
-            if retained.iter().any(|m| m.physical_range().overlaps(range)) {
-                return Err("WC device overlaps retained resource");
-            }
-        }
-        MemoryKind::DmaWriteCombining => return Err("DMA cache type established at boot only"),
-        MemoryKind::BootFramebuffer => return Err("framebuffer extension unsupported"),
-    }
-    Ok(())
+    let m = mapping(request);
+    admission(match retained_arena(retained) {
+        Some(transition) => bt::retained_extension(transition, &[], m, W),
+        None => with_manifest(retained, |entries| {
+            bt::extension_allowed_bounded(entries, &[], m, W)
+        }),
+    })
 }
 
 #[allow(dead_code)]
-pub(crate) fn owned_remap_allowed_bounded<const W: usize>(retained: &crate::boot_memory::BootManifest, mapping: aluminos_memory::Mapping) -> Result<(), &'static str> {
-    if mapping.kind() != aluminos_memory::MemoryKind::Normal { return Err("owned remap requires normal RAM"); }
-    let backing = aluminos_memory::Mapping::new(mapping.virtual_range(), mapping.physical_range(),
-        aluminos_memory::Permissions::ReadWrite, mapping.kind()).map_err(|_| "owned remap geometry")?;
-    extension_allowed_bounded::<W>(retained, backing)
+pub(crate) fn owned_remap_allowed_bounded<const W: usize>(
+    retained: &BootManifest,
+    request: Mapping,
+) -> Result<(), &'static str> {
+    let transition = retained_arena(retained).ok_or("invalid retained mapping manifest")?;
+    let dirs = DIRECTORIES.lock();
+    admission(bt::owned_remap_allowed_bounded(
+        transition,
+        &dirs[transition as usize],
+        &dirs[!transition as usize],
+        &[],
+        mapping(request),
+        W,
+    ))
 }
 
-/// Pure arithmetic guard shared with host tests. This is not access authority.
+fn descriptor(write: &ExtensionWrite, observed: u64) -> bt::BtWrite {
+    bt::BtWrite {
+        table: write.table.0,
+        table_address: write.table_address.get(),
+        slot: write.slot,
+        expected: write.expected,
+        value: write.value,
+        observed,
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn publication_offset(
     physical_start: u64,
     pages: usize,
     allocated: usize,
-    write: &aluminos_memory::tables::ExtensionWrite,
+    write: &ExtensionWrite,
     observed: u64,
 ) -> Result<usize, TableError> {
-    if allocated > pages
-        || write.table.0 >= allocated
-        || write.slot >= 512
-        || physical_start & 4095 != 0
-        || physical_start.checked_add(
-            (write.table.0 as u64)
-                .checked_mul(4096)
-                .ok_or(TableError::Allocation)?,
-        ) != Some(write.table_address.get())
-    {
-        return Err(TableError::Allocation);
-    }
-    // Both supported encoders strictly represent invalid descriptors as zero.
-    if write.expected != 0 || observed != write.expected || write.value & 1 == 0 {
-        return Err(TableError::Mismatch);
-    }
-    write
-        .table
-        .0
-        .checked_mul(512)
-        .and_then(|n| n.checked_add(write.slot))
-        .ok_or(TableError::Allocation)
+    let result = bt::publication_offset(
+        physical_start,
+        pages,
+        allocated,
+        descriptor(write, observed),
+    );
+    check(result.status)?;
+    Ok(result.value)
 }
 
-/// Private permanent-arena publication authority. No cloning or safe writes.
-/// The only constructor is on the acquired Store before it is consumed by build.
 pub(crate) struct Publication {
-    bootstrap: Extent,
-    dynamic: alloc::vec::Vec<Extent>,
-    total_pages: usize,
+    arena: Arena,
+    dynamic: Vec<Extent>,
 }
+
 impl Store {
-    /// Store immutable admission evidence in permanent static metadata, avoiding
-    /// another 20 KiB value in Active and its bootstrap caller's stack frames.
-    /// Exactly one initialization, even if filling fails; no reference escapes
-    /// before completion and no later writer can acquire this metadata.
     pub(crate) fn retain_manifest(
         &mut self,
-        source: &crate::boot_memory::BootManifest,
-    ) -> Result<&'static crate::boot_memory::BootManifest, TableError> {
-        if self.retained.initialized.swap(true, Ordering::AcqRel) {
-            return Err(TableError::Storage);
-        }
-        // SAFETY: one-shot atomic gate on permanent static metadata; no references
-        // have yet escaped and all future calls reject before accessing contents.
-        let retained = unsafe { &mut *self.retained.manifest.get() };
-        for mapping in source.iter() {
-            retained.insert(*mapping).map_err(TableError::Manifest)?;
+        source: &BootManifest,
+    ) -> Result<&'static BootManifest, TableError> {
+        check(with_manifest(source, |entries| {
+            bt::retain_manifest(self.arena.transition, entries)
+        }))?;
+        // SAFETY: successful retention grants the only write to this static manifest.
+        let retained = unsafe { &mut *self.manifest.get() };
+        for &m in source.iter() {
+            retained.insert(m).map_err(TableError::Manifest)?;
         }
         Ok(retained)
     }
+
     pub(crate) fn publication(&self) -> Publication {
+        assert!(
+            bt::handoff(self.arena.transition),
+            "table owner already handed off"
+        );
         Publication {
-            bootstrap: self.bootstrap,
-            dynamic: alloc::vec::Vec::new(),
-            total_pages: self.bootstrap.pages,
+            arena: self.arena,
+            dynamic: Vec::new(),
         }
     }
 }
+
 impl Publication {
     #[allow(dead_code)]
     pub(crate) fn extent_capacity(&self) -> usize {
         self.dynamic.capacity()
     }
+
     #[allow(dead_code)]
-    pub(crate) fn swap_extent_buffer(
-        &mut self,
-        mut buffer: alloc::vec::Vec<Extent>,
-    ) -> alloc::vec::Vec<Extent> {
-        if buffer.capacity() < self.dynamic.len() {
-            return buffer;
-        }
-        buffer.clear();
-        buffer.extend_from_slice(&self.dynamic);
-        core::mem::replace(&mut self.dynamic, buffer)
+    pub(crate) fn swap_extent_buffer(&mut self, buffer: Vec<Extent>) -> Vec<Extent> {
+        swap_buffer(&mut self.dynamic, buffer)
     }
+
     #[allow(dead_code)]
-    pub(crate) fn attach_extent(&mut self, extent: PublicationExtent) -> Result<(), TableError> {
-        if self.dynamic.len() >= self.dynamic.capacity() {
+    pub(crate) fn attach_extent(&mut self, token: PublicationExtent) -> Result<(), TableError> {
+        if self.dynamic.len() == self.dynamic.capacity() {
             return Err(TableError::Capacity);
         }
-        let new_total = self
-            .total_pages
-            .checked_add(extent.page_count)
-            .ok_or(TableError::Allocation)?;
-        self.dynamic.push(Extent {
-            id_start: self.total_pages,
-            pages: extent.page_count,
-            physical_start: extent.physical_start,
-            pointer: extent.pointer,
-        });
-        self.total_pages = new_total;
+        let record = *DIRECTORIES.lock()[self.arena.transition as usize]
+            .get(self.dynamic.len())
+            .ok_or(TableError::Storage)?;
+        if record.extent
+            != extent(
+                record.extent.id_start,
+                token.physical_start,
+                token.pointer,
+                token.page_count,
+            )
+        {
+            return Err(TableError::Allocation);
+        }
+        self.dynamic.push(record);
         Ok(())
     }
-    fn publication_ptr(
-        &self,
-        allocated: usize,
-        write: &aluminos_memory::tables::ExtensionWrite,
-        observed: u64,
-    ) -> Result<*mut u64, TableError> {
-        if allocated > self.total_pages || write.table.0 >= allocated {
-            return Err(TableError::Allocation);
-        }
-        let (extent, local) =
-            resolve_extent(&self.bootstrap, &self.dynamic, self.total_pages, write.table)
-                .map_err(|_| TableError::Allocation)?;
-        let local_write = aluminos_memory::tables::ExtensionWrite {
-            table: TableId(local),
-            ..*write
-        };
-        let offset = publication_offset(
-            extent.physical_start,
-            extent.pages,
-            extent.pages,
-            &local_write,
-            observed,
-        )?;
-        Ok(extent.pointer.wrapping_add(offset))
-    }
-    fn replacement_ptr(
-        &self,
-        allocated: usize,
-        write: &aluminos_memory::tables::ExtensionWrite,
-    ) -> Result<*mut u64, TableError> {
-        if allocated > self.total_pages || write.table.0 >= allocated {
-            return Err(TableError::Allocation);
-        }
-        let (extent, local) =
-            resolve_extent(&self.bootstrap, &self.dynamic, self.total_pages, write.table)
-                .map_err(|_| TableError::Allocation)?;
-        let local_write = aluminos_memory::tables::ExtensionWrite {
-            table: TableId(local),
-            ..*write
-        };
-        let offset = replacement_offset(
-            extent.physical_start,
-            extent.pages,
-            extent.pages,
-            &local_write,
-        )?;
-        Ok(extent.pointer.wrapping_add(offset))
-    }
+
     /// # Safety
-    /// This token and writes must belong to the same retained verified owner.
-    /// Exclusive table-owner transaction, local interrupts masked, no Rust aliases into
-    /// table storage. Caller orders completed new-page initialization before this
-    /// call and performs architecture maintenance afterward even on error.
-    /// All entries must be previously invalid and the plan must have passed
-    /// production encoder inspection; this boundary checks identity, not encoding.
+    /// Same owner and exclusive access as `publish_bounded`.
     #[cfg(test)]
     pub(crate) unsafe fn publish(
         &mut self,
-        writes: &[aluminos_memory::tables::ExtensionWrite],
+        writes: &[ExtensionWrite],
         allocated: usize,
     ) -> Result<(), TableError> {
-        // SAFETY: forwards the identical owner contract with the legacy bound.
+        // SAFETY: identical owner contract and fixed journal bound.
         unsafe { self.publish_bounded::<EXTENSION_WRITES>(writes, allocated) }
     }
-    /// Same safety contract as `publish`; the caller also accounts for the larger
-    /// planner stack. No validation or publication ordering is bypassed.
+
+    /// # Safety
+    /// The caller holds the exclusive table transaction with interrupts masked.
+    /// All writes belong to this owner's inspected additive plan. New pages are
+    /// initialized and ordered before publication. Maintenance follows on error too.
     pub(crate) unsafe fn publish_bounded<const W: usize>(
         &mut self,
-        writes: &[aluminos_memory::tables::ExtensionWrite],
+        writes: &[ExtensionWrite],
         allocated: usize,
     ) -> Result<(), TableError> {
-        if W == 0 || W > OWNED_EXTENSION_WRITES || writes.len() > W {
-            return Err(TableError::Capacity);
+        // SAFETY: caller provides exclusive publication of invalid entries.
+        unsafe { self.commit::<W>(writes, allocated, None) }
+    }
+
+    /// # Safety
+    /// Same owner and exclusive access as `replace_bounded`.
+    #[cfg(test)]
+    pub(crate) unsafe fn replace(
+        &mut self,
+        writes: &[ExtensionWrite],
+        allocated: usize,
+        hardware_bits: u64,
+    ) -> Result<(), TableError> {
+        // SAFETY: identical owner contract and fixed journal bound.
+        unsafe { self.replace_bounded::<EXTENSION_WRITES>(writes, allocated, hardware_bits) }
+    }
+
+    /// # Safety
+    /// The caller holds the exclusive table transaction with interrupts masked
+    /// and excludes access on all CPUs. The plan and hardware bits are authenticated.
+    /// Invalidate even on error and verify the root before releasing any backing.
+    pub(crate) unsafe fn replace_bounded<const W: usize>(
+        &mut self,
+        writes: &[ExtensionWrite],
+        allocated: usize,
+        hardware_bits: u64,
+    ) -> Result<(), TableError> {
+        // SAFETY: caller provides exclusive change authority for these leaves.
+        unsafe { self.commit::<W>(writes, allocated, Some(hardware_bits)) }
+    }
+
+    /// # Safety
+    /// Requires the exclusive additive or change transaction selected by `hardware`.
+    unsafe fn commit<const W: usize>(
+        &mut self,
+        writes: &[ExtensionWrite],
+        allocated: usize,
+        hardware: Option<u64>,
+    ) -> Result<(), TableError> {
+        const EMPTY: bt::BtWrite = bt::BtWrite {
+            table: 0,
+            table_address: 0,
+            slot: 0,
+            expected: 0,
+            value: 0,
+            observed: 0,
+        };
+        struct Journal {
+            writes: [bt::BtWrite; bt::OWNED_WRITES],
+            addresses: [usize; bt::OWNED_WRITES],
         }
-        // Validate the ENTIRE list before the first publication write.
-        // OwnedPlan emits writes strictly sorted by (table, slot); check O(1)
-        // strict monotonicity on the common sorted path, falling back to a full
-        // duplicate scan only for unsorted inputs.
-        let mut sorted = true;
-        for (index, w) in writes.iter().enumerate() {
-            let ptr = self.publication_ptr(allocated, w, 0)?;
-            if index > 0 {
-                let prev = &writes[index - 1];
-                let prev_key = (prev.table.0, prev.slot);
-                let cur_key = (w.table.0, w.slot);
-                if cur_key == prev_key {
-                    return Err(TableError::Descriptor);
+        static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
+            writes: [EMPTY; bt::OWNED_WRITES],
+            addresses: [0; bt::OWNED_WRITES],
+        });
+        let mut buffer = JOURNAL.lock();
+        let Journal {
+            writes: entries,
+            addresses,
+        } = &mut *buffer;
+        let journal = entries
+            .get_mut(..W)
+            .and_then(|bounded| bounded.get_mut(..writes.len()))
+            .ok_or(TableError::Capacity)?;
+        let addresses = &mut addresses[..journal.len()];
+        let transition = self.arena.transition;
+        // SAFETY: lookup bounds every volatile access. The complete journal is
+        // checked before any write, and the caller excludes competing writers.
+        unsafe {
+            for ((entry, addr), w) in journal.iter_mut().zip(&mut *addresses).zip(writes) {
+                let target = self
+                    .arena
+                    .lookup(&self.dynamic, w.table, w.slot)
+                    .map_err(|_| TableError::Allocation)?;
+                let ptr = slot_ptr(target);
+                *addr = ptr.expose_provenance();
+                *entry = descriptor(w, 0);
+                #[cfg(test)]
+                if target.extent_idx == 0 {
+                    entry.table_address =
+                        entry.table_address.wrapping_sub(self.arena.physical_delta);
                 }
-                if sorted && cur_key < prev_key {
-                    sorted = false;
-                }
-                if !sorted
-                    && writes[..index]
-                        .iter()
-                        .any(|prior| prior.table == w.table && prior.slot == w.slot)
-                {
-                    return Err(TableError::Descriptor);
+                if entry.table < allocated && entry.table_address == target.physical_addr {
+                    entry.observed = ptr.read_volatile();
                 }
             }
-            // SAFETY: arithmetic guard bounds an aligned u64 in this owned arena.
-            let observed = unsafe { ptr.read_volatile() };
-            self.publication_ptr(allocated, w, observed)?;
-        }
-        for w in writes {
-            let ptr = self.publication_ptr(allocated, w, 0)?;
-            // SAFETY: all destinations were checked invalid, identity matched and
-            // the caller excludes other writers. Never touches a valid descriptor.
-            unsafe {
-                ptr.write_volatile(w.value);
+            check(match hardware {
+                Some(mask) => {
+                    bt::change_bounded(transition, &self.dynamic, allocated, journal, W, mask)
+                }
+                None => bt::publish_bounded(transition, &self.dynamic, allocated, journal, W),
+            })?;
+            for (w, &address) in journal.iter().zip(addresses.iter()) {
+                let ptr = core::ptr::with_exposed_provenance_mut::<u64>(address);
+                let value = match hardware {
+                    Some(mask) => bt::change_value(w.value, ptr.read_volatile(), mask),
+                    None => w.value,
+                };
+                ptr.write_volatile(value);
             }
         }
         Ok(())
     }
 }
 
-impl Publication {
-    /// Replace inspected descriptors, preserving caller-specified hardware bits.
-    /// # Safety
-    /// Same permanent owner, exclusive table transaction, local interrupts masked
-    /// and stable controls on every admitted CPU. `writes` must
-    /// come from its exact change planner. No access to affected memory during
-    /// this call; caller must invalidate even on error and verify actual root
-    /// before releasing any backing. The architecture authenticates descriptor
-    /// format and hardware-updated bits; this storage boundary proves neither.
-    #[cfg(test)]
-    pub(crate) unsafe fn replace(
-        &mut self,
-        writes: &[aluminos_memory::tables::ExtensionWrite],
-        allocated: usize,
-        hardware_bits: u64,
-    ) -> Result<(), TableError> {
-        // SAFETY: forwards the identical owner contract with the legacy bound.
-        unsafe { self.replace_bounded::<EXTENSION_WRITES>(writes, allocated, hardware_bits) }
-    }
-    /// Same safety contract as `replace`; the caller also accounts for the larger
-    /// planner stack. No validation or publication ordering is bypassed.
-    pub(crate) unsafe fn replace_bounded<const W: usize>(
-        &mut self,
-        writes: &[aluminos_memory::tables::ExtensionWrite],
-        allocated: usize,
-        hardware_bits: u64,
-    ) -> Result<(), TableError> {
-        if W == 0 || W > OWNED_EXTENSION_WRITES || writes.len() > W {
-            return Err(TableError::Capacity);
-        }
-        let mut sorted = true;
-        for (i, w) in writes.iter().enumerate() {
-            let ptr = self.replacement_ptr(allocated, w)?;
-            if i > 0 {
-                let prev = &writes[i - 1];
-                let prev_key = (prev.table.0, prev.slot);
-                let cur_key = (w.table.0, w.slot);
-                if cur_key == prev_key {
-                    return Err(TableError::Descriptor);
-                }
-                if sorted && cur_key < prev_key {
-                    sorted = false;
-                }
-                if !sorted
-                    && writes[..i]
-                        .iter()
-                        .any(|p| p.table == w.table && p.slot == w.slot)
-                {
-                    return Err(TableError::Descriptor);
-                }
-            }
-            // SAFETY: arithmetic and identity checked in the exclusively owned arena.
-            let observed = unsafe { ptr.read_volatile() };
-            if (observed ^ w.expected) & !hardware_bits != 0 {
-                return Err(TableError::Mismatch);
-            }
-        }
-        for w in writes {
-            let ptr = self.replacement_ptr(allocated, w)?;
-            // SAFETY: entire plan checked before publication. Caller excludes
-            // access to these owned virtual leaves on every CPU during change.
-            unsafe {
-                let ad = ptr.read_volatile() & hardware_bits;
-                ptr.write_volatile(if w.value == 0 {
-                    0
-                } else {
-                    w.value | ad
-                });
-            }
-        }
-        Ok(())
-    }
-}
-fn replacement_offset(
-    physical_start: u64,
-    pages: usize,
-    allocated: usize,
-    w: &aluminos_memory::tables::ExtensionWrite,
-) -> Result<usize, TableError> {
-    // Reuse same-arena index validation independently of additive value policy.
-    let numeric = aluminos_memory::tables::ExtensionWrite {
-        expected: 0,
-        value: 1,
-        ..*w
-    };
-    let offset = publication_offset(physical_start, pages, allocated, &numeric, 0)?;
-    if w.expected == 0 {
-        return Err(TableError::Descriptor);
-    }
-    Ok(offset)
+#[test]
+fn bounded_extension_allows_aligned_block_only_with_ancestor_budget() {
+    use aluminos_memory::{PhysRange, VirtAddr, VirtRange};
+    let block = Mapping::new(
+        VirtRange::new(VirtAddr::new(0x400000), 0x200000).unwrap(),
+        PhysRange::new(PhysAddr::new(0x200000), 0x200000).unwrap(),
+        Permissions::ReadWrite,
+        MemoryKind::Normal,
+    )
+    .unwrap();
+    let mut retained = BootManifest::new();
+    retained.insert(block).unwrap();
+    assert_eq!(
+        extension_allowed_bounded::<3>(&retained, block),
+        Err("extension requires bounded RW/NX pages")
+    );
+    assert_eq!(extension_allowed_bounded::<4>(&retained, block), Ok(()));
+    assert!(extension_allowed_bounded::<{ OWNED_EXTENSION_WRITES + 1 }>(&retained, block).is_err());
 }

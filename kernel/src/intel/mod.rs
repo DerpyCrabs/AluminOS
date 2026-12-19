@@ -9,6 +9,7 @@ pub(crate) mod intel_display_timing;
 pub(crate) mod intel_display_power;
 pub(crate) mod intel_dmc;
 pub(crate) mod intel_c10_bus;
+#[allow(dead_code)]
 pub(crate) mod intel_c20;
 pub(crate) mod intel_irq;
 pub(crate) mod intel_ggtt;

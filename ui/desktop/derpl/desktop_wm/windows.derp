@@ -1,0 +1,309 @@
+import geometry.{ Rect, high, nearest, point, rect, zero };
+import popup.{ dismiss, sync };
+import state.{ Desktop, Opening, Place, Space };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+
+pub fn active_output(d: Desktop) -> usize {
+    if let Some(i) = d.index(d.p.focus) { return d.output(d.windows.at[i].w.bounds); }
+    let p = d.pointer();
+    if p.x < 0 { return 0; }
+    return nearest(d.outputs, p).output;
+}
+
+pub fn reset(inout d: Desktop) can(Alloc) {
+    let p = d.pointer();
+    if p.x >= 0 && !d.p.plane { d.invalidate(rect(p.x, p.y, 16, 24)); }
+    d.p.axes = point(-1, -1);
+    d.p.primary = false;
+    d.release();
+}
+
+pub fn configure(inout d: Desktop, list: Slice[Rect], horizontal: bool, resize: bool) -> bool can(Alloc) {
+    if list.len() == 0 { return false; }
+    var width = 0u32;
+    var height = 0u32;
+    var same = list.len() == d.outputs.len();
+    var next = try Vec::[Rect].with_capacity(list.len()) else |e| return false;
+    for i in 0usize..list.len() {
+        var b = list[i];
+        if horizontal { b.x = width as i32; b.y = 0; }
+        if b.empty() || b.x < 0 || b.y < 0 || b.right() > 2147483647 || b.bottom() > 2147483647 {
+            (move next).dispose();
+            return false;
+        }
+        if !horizontal {
+            for j in 0usize..i {
+                if !b.clip(list[j]).empty() {
+                    (move next).dispose();
+                    return false;
+                }
+            }
+        }
+        width = high(width, b.right() as u32);
+        height = high(height, b.bottom() as u32);
+        if same && !d.outputs.at[i].same(b) { same = false; }
+        let _ = next.push(b);
+    }
+    let screen = rect(0, 0, width, height);
+    let changed = !screen.same(d.p.screen);
+    if (changed || resize) && height < d.title() {
+        (move next).dispose();
+        return false;
+    }
+    if same || (resize && !changed) {
+        (move next).dispose();
+        return true;
+    }
+    if changed && !d.p.presented {
+        for i in 0usize..d.windows.len() {
+            let w = d.windows.at[i].w;
+            let b = if w.full() { screen } else { screen.constrain(w.bounds) };
+            if !w.bounds.same(b) { d.edit(i, b); }
+        }
+    }
+    if changed { d.p.dirty = false; } reset(inout d);
+    d.p.screen = screen;
+    let old = replace(inout d.outputs, move next);
+    (move old).dispose();
+    d.damage.clear();
+    d.invalidate(screen);
+    sync(inout d);
+    return true;
+}
+
+pub fn scale(inout d: Desktop, percent: u32) -> bool can(Alloc) {
+    if percent < 100 || percent > 300 { return false; }
+    if percent == d.p.scale { return true; }
+    let t = (32 * percent + 50) / 100;
+    for i in 0usize..d.windows.len() {
+        let w = d.windows.at[i].w;
+        if w.framed() && w.bounds.height <= t { return false; }
+    }
+    d.p.scale = percent;
+    for i in 0usize..d.windows.len() {
+        let w = d.windows.at[i].w;
+        if w.framed() {
+            let fitted = d.outputs.at[d.output(w.bounds)].fit(w.bounds, t);
+            if !fitted.empty() { d.edit(i, fitted); }
+        }
+        let shown = d.visible(i);
+        d.windows.at[i].w.shown = shown;
+        d.windows.at[i].retire();
+    }
+    let screen = d.p.screen;
+    d.invalidate(screen);
+    sync(inout d);
+    return true;
+}
+
+pub fn set_bounds(inout d: Desktop, id: u64, b: Rect) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    if w.full() || b.empty() || (!w.client && b.height < d.title()) || !d.p.screen.covers(b) { return false; }
+    if !w.bounds.same(b) {
+        d.p.dirty = false;
+        d.group_damage(w.bounds);
+        d.group_damage(b);
+        d.edit(i, b);
+        sync(inout d);
+    }
+    return true;
+}
+
+pub fn resizable(inout d: Desktop, id: u64, enabled: bool) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let b = w.bounds;
+    if enabled && !w.resize && (b.width < 12 || b.height < 48 || !d.p.screen.covers(b)) { return false; }
+    d.windows.at[i].w.resize = enabled;
+    let g = d.grab.get();
+    if !enabled && g.id == id && g.resize { d.release(); }
+    d.invalidate(b);
+    return true;
+}
+
+pub fn client(inout d: Desktop, id: u64, enabled: bool) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    if w.client == enabled { return true; }
+    if !enabled && !w.full() && w.bounds.height < d.title() { return false; }
+    let shown = d.visible(i);
+    d.windows.at[i].w.shown = shown;
+    d.windows.at[i].w.client = enabled;
+    if enabled {
+        d.windows.at[i].w.chrome = false;
+        d.windows.at[i].w.view = 0;
+        d.windows.at[i].retire();
+    }
+    d.p.dirty = true;
+    d.invalidate(w.bounds.shadow());
+    return true;
+}
+
+fn damage_popups(inout d: Desktop) can(Alloc) {
+    for j in 0usize..d.popups.len() {
+        let a = d.popups.at[j];
+        if a.visible { d.group_damage(a.bounds); }
+    }
+}
+
+pub fn focus(inout d: Desktop, id: u64) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    if !d.visible(i) { return false; }
+    var clean = d.p.focus == id && d.order.at[d.order.len() - 1] == i && d.grab.get().id == 0 && !d.p.dirty;
+    if clean {
+        for j in 0usize..d.popups.len() {
+            if d.popups.at[j].visible {
+                clean = false;
+                break;
+            }
+        }
+    }
+    if clean { return true; }
+    let b = d.windows.at[i].w.bounds;
+    d.group_damage(b);
+    damage_popups(inout d);
+    d.raise(i);
+    d.release();
+    d.p.dirty = false;
+    return dismiss(inout d, 0);
+}
+
+pub fn full_bounds(d: Desktop, i: usize, enabled: bool) -> Rect {
+    let w = d.windows.at[i].w;
+    if enabled == w.full() { return w.bounds; }
+    if enabled { return d.outputs.at[d.output(w.bounds)]; }
+    return d.p.screen.constrain(w.restore);
+}
+
+pub fn fullscreen(inout d: Desktop, id: u64, enabled: bool) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    if !d.visible(i) { return false; }
+    if w.full() == enabled { return true; }
+    let b = full_bounds(d, i, enabled);
+    d.p.dirty = false;
+    d.group_damage(w.bounds);
+    d.group_damage(b);
+    damage_popups(inout d);
+    d.edit(i, b);
+    d.windows.at[i].w.restore = if enabled { w.bounds } else { zero() };
+    d.raise(i);
+    d.release();
+    sync(inout d);
+    return true;
+}
+
+pub fn can_max(d: Desktop, i: usize) -> bool {
+    let w = d.windows.at[i].w;
+    return w.resize && !w.full() && d.visible(i) && d.mode(Place { output: d.output(w.bounds), slot: w.space }) != 2;
+}
+
+pub fn max_bounds(d: Desktop, i: usize, enabled: bool) -> Rect {
+    if !can_max(d, i) { return zero(); }
+    let w = d.windows.at[i].w;
+    let old = d.groups.at[w.group].restore;
+    if enabled == (old.width != 0) { return w.bounds; }
+    let output = d.outputs.at[d.output(w.bounds)];
+    if enabled { return output.area(d.title()); }
+    return output.fit(old, d.title());
+}
+
+pub fn maximize(inout d: Desktop, id: u64, enabled: bool) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let b = max_bounds(d, i, enabled);
+    if b.empty() { return false; }
+    if enabled == (d.groups.at[w.group].restore.width != 0) { return true; }
+    if !set_bounds(inout d, id, b) { return false; }
+    d.groups.at[w.group].restore = if enabled { w.bounds } else { zero() };
+    return true;
+}
+
+pub fn opening(inout d: Desktop, a: Place, mode: u32) -> bool can(Alloc) {
+    if !d.valid(a) || mode > 2 { return false; }
+    for i in 0usize..d.openings.len() {
+        if d.openings.at[i].place.same(a) {
+            if mode == 0 {
+                let _ = d.openings.swap_remove(i); } else { d.openings.at[i].mode = mode;
+            }
+            return true;
+        }
+    }
+    if mode != 0 {
+        try d.openings.push(Opening { place: a, mode: mode }) else |e| return false;
+    }
+    return true;
+}
+
+pub fn workspace(inout d: Desktop, a: Place) -> bool can(Alloc) {
+    let o = a.output;
+    if o >= d.outputs.len() || a.slot == 0 { return false; }
+    let prev = d.space(o);
+    if a.slot == prev.active { return true; }
+    if o >= d.spaces.len() {
+        let n = o + 1 - d.spaces.len();
+        try d.spaces.reserve(n) else |e| return false;
+        while d.spaces.len() <= o {
+            let _ = d.spaces.push(Space { ..default });
+        }
+    }
+    for j in 0usize..d.order.len() {
+        let i = d.order.at[j];
+        let w = d.windows.at[i].w;
+        let g = d.groups.at[w.group];
+        let shown = g.active == d.windows.at[i].key() && !g.hidden && w.space == a.slot;
+        if d.output(w.bounds) == o && w.shown != shown {
+            d.windows.at[i].w.shown = shown;
+            d.group_damage(w.bounds);
+        }
+    }
+    d.spaces.at[o].active = a.slot;
+    if prev.count < a.slot { d.spaces.at[o].count = a.slot; }
+    d.p.dirty = false;
+    d.release();
+    d.p.focus = d.top(o);
+    return dismiss(inout d, 0);
+}
+
+pub fn minimize(inout d: Desktop, id: u64) -> bool can(Alloc) {
+    let member = d.index(id) ?? return false;
+    let g = d.windows.at[member].w.group;
+    let active = d.groups.at[g].active;
+    let i = d.index(active) ?? return false;
+    if !d.visible(i) { return false; }
+    let b = d.windows.at[i].w.bounds;
+    d.groups.at[g].hidden = true;
+    d.windows.at[i].w.shown = false;
+    d.invalidate(b.shadow());
+    if d.p.focus == active { d.p.focus = d.top(usize.MAX); }
+    if d.grab.get().id == active { d.release(); }
+    return dismiss(inout d, 0);
+}
+
+pub fn show(inout d: Desktop, o: usize) -> bool can(Alloc) {
+    let b = d.outputs.get(o) ?? return false;
+    let hide = d.top(o) != 0;
+    var changed = false;
+    for i in 0usize..d.windows.len() {
+        let w = d.windows.at[i].w;
+        let g = d.groups.at[w.group];
+        if g.active != d.windows.at[i].key() || d.output(w.bounds) != o || w.space != d.space(o).active { continue; }
+        let hidden = hide || (g.hidden && !g.desktop);
+        if hidden != g.hidden {
+            changed = true;
+            d.windows.at[i].w.shown = !hidden;
+        }
+        d.groups.at[w.group].desktop = hide && !g.hidden;
+        d.groups.at[w.group].hidden = hidden;
+    }
+    if changed {
+        d.group_damage(b);
+        d.p.focus = d.top(o);
+        if d.p.focus == 0 { d.p.focus = d.top(usize.MAX); }
+        d.release();
+        let _ = dismiss(inout d, 0);
+    }
+    return true;
+}

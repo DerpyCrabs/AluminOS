@@ -1,15 +1,8 @@
-use xtask::{Arch,ImageCase,x86_wall_clock::*};
+use xtask::x86_wall_clock::*;
 use std::time::Duration;
 #[path="fixtures/kvm_clock_args.rs"] mod fixed;
 use fixed::argv;
 
-#[test]fn selection_is_exact_build_only_and_never_changes_legacy(){
- assert_eq!(select("build",Arch::X86_64,Some(ImageCase::BrowserGpu),Some(SELECTOR),true,true,false).unwrap(),Some(FEATURE));
- assert_eq!(select("run",Arch::Aarch64,None,None,false,false,true).unwrap(),None);
- for(action,arch,case,value,shell,input,local)in[("run",Arch::X86_64,ImageCase::BrowserGpu,SELECTOR,true,true,false),("build",Arch::Aarch64,ImageCase::BrowserGpu,SELECTOR,true,true,false),("build",Arch::X86_64,ImageCase::BrowserGpu,"1",true,true,false),("build",Arch::X86_64,ImageCase::BrowserGpu,SELECTOR,false,true,false),("build",Arch::X86_64,ImageCase::BrowserGpu,SELECTOR,true,false,false),("build",Arch::X86_64,ImageCase::BrowserGpu,SELECTOR,true,true,true),("build",Arch::X86_64,ImageCase::BrowserGpuSmp,SELECTOR,true,true,false)]{assert!(select(action,arch,Some(case),Some(value),shell,input,local).is_err());}
- assert_eq!(xtask::network::BROWSER_CLOCK_BUDGET_SECONDS,450);
- let dates=[[900,3000];2];assert!(xtask::network::validate_browser_clock_window(Duration::from_secs(1000),Duration::from_secs(1451),Duration::from_secs(451),&dates).is_err());
-}
 #[test]fn complete_topology_rejects_changed_or_extra_options(){
  let a=argv();validate_topology(&a,BUNDLE).unwrap();assert!(validate_topology(&a,"wrong").is_err());
  for(key,value)in[("-smp","2"),("-cpu","max"),("-accel","tcg"),("-m","16384M")]{let mut b=a.clone();let i=b.iter().position(|x|x==key).unwrap();b[i+1]=value.into();assert!(validate_topology(&b,BUNDLE).is_err());}

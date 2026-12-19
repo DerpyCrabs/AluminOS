@@ -1,0 +1,28 @@
+import model.{ EcoStatus, EcoWindowInfo, MENU_AUDIO, MENU_NETWORK, MENU_SYSTEM, MENU_CLOCK, MENU_KEYBOARD, MENU_TOAST };
+import shell.lucide.{ Glyph };
+pub enum PanelApplet { Resources, Keyboard, Network, Sound, Battery, Notifications, Power, Calendar }
+pub fn battery_icon(s: EcoStatus) -> Glyph {
+    if s.charging != 0 { return Glyph.BatteryCharging; }
+    if s.battery_pct >= 80 { return Glyph.BatteryFull; }
+    if s.battery_pct <= 20 { return Glyph.BatteryLow; }
+    return Glyph.BatteryMedium;
+}
+pub fn network_icon(s: EcoStatus) -> Glyph {
+    return if s.wifi_connected != 0 { Glyph.Wifi } else if s.network_online != 0 { Glyph.Ethernet } else { Glyph.Offline };
+}
+pub fn applet_state(item: PanelApplet, s: EcoStatus) -> (Slice[u8], Glyph, u32) {
+    return match item {
+        PanelApplet.Resources => ("Resources", Glyph.Cpu, MENU_SYSTEM),
+        PanelApplet.Keyboard => ("Keyboard layout", Glyph.Grid, MENU_KEYBOARD),
+        PanelApplet.Network => ("Network", network_icon(s), MENU_NETWORK),
+        PanelApplet.Sound => ("Sound", if s.muted != 0 || s.volume == 0 { Glyph.VolumeOff } else { Glyph.Volume }, MENU_AUDIO),
+        PanelApplet.Battery => ("Battery", battery_icon(s), MENU_SYSTEM),
+        PanelApplet.Notifications => ("Notifications", Glyph.Bell, MENU_TOAST),
+        PanelApplet.Power => ("Power", Glyph.Power, MENU_SYSTEM),
+        PanelApplet.Calendar => ("Calendar", Glyph.Grid, MENU_CLOCK),
+    };
+}
+pub fn level(n: u32) -> Option[i64] { return if n <= 100 { Some(n as i64) } else { None }; }
+pub fn task(w: EcoWindowInfo, output: u32) -> bool {
+    return w.output == output && w.closing == 0 && (w.group == 0 || w.active == w.id || (w.active == 0 && w.tab_index == 0));
+}

@@ -1,0 +1,6 @@
+import ring.{ QueueOwner };
+
+// DL2001
+fn forge(id: u64) -> QueueOwner {
+    return QueueOwner { id: id };
+}

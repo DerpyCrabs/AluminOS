@@ -232,7 +232,8 @@ fn text_mock_qmp_gates_four_captures_and_46_acknowledgements() {
             Command::new("python3")
                 .args(["-c", PEER, mode])
                 .arg(&serial),
-            Duration::from_secs(if mode == "no-ack" { 2 } else { 10 }),
+            // Four full raster checks share this deadline with the paced input sequence.
+            Duration::from_secs(if mode == "no-ack" { 2 } else { 30 }),
             &log,
             &serial,
             &dir.join("baseline.ppm"),

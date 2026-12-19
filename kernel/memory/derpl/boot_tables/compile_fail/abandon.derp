@@ -1,0 +1,4 @@
+import store.{ ArenaLease };
+
+// DL3101
+fn abandon(own lease: ArenaLease) {}

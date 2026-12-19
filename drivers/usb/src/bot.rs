@@ -43,18 +43,15 @@ pub enum Status {Passed,Failed}
 pub struct Completion {pub status:Status,pub processed:u32}
 
 pub fn command_wrapper(tag:u32,lun:u8,cdb:&[u8],length:u32,incoming:bool)->Result<[u8;31]> {
-    if lun>15 || cdb.is_empty() || cdb.len()>16 {return Err(Error::Bounds);}
-    let mut bytes=[0;31];bytes[..4].copy_from_slice(b"USBC");
-    bytes[4..8].copy_from_slice(&tag.to_le_bytes());bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    bytes[12]=if incoming{0x80}else{0};bytes[13]=lun;bytes[14]=cdb.len() as u8;
-    bytes[15..15+cdb.len()].copy_from_slice(cdb);Ok(bytes)
+    let mut bytes = [0; 31];
+    let count = crate::usbp_ffi::usbp_command(false, tag, lun, cdb, length, incoming, &mut bytes);
+    (count == bytes.len()).then_some(bytes).ok_or(Error::Bounds)
 }
 pub fn status_wrapper(bytes:&[u8],tag:u32,length:u32,transferred:usize)->Result<Completion> {
-    if bytes.len()!=13 || &bytes[..4]!=b"USBS" || bytes[4..8]!=tag.to_le_bytes() {return Err(Error::Completion);}
-    let residue=u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let status=match bytes[12] {0=>Status::Passed,1=>Status::Failed,_=>return Err(Error::Completion)};
-    if residue>length || transferred>length as usize || (length-residue) as usize>transferred {return Err(Error::Completion);}
-    Ok(Completion{status,processed:length-residue})
+    let receipt = crate::usbp_ffi::usbp_csw(bytes, tag, length, transferred as u64);
+    crate::usbp_ffi::check(receipt.error)?;
+    let status = if receipt.status == 0 { Status::Passed } else { Status::Failed };
+    Ok(Completion { status, processed: receipt.processed })
 }
 
 pub struct Device {interface:Interface,max_lun:u8,next_tag:u32,recovery:bool}

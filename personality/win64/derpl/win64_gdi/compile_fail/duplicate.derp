@@ -1,0 +1,6 @@
+import state.{ WindowSurface };
+// DL3102
+fn duplicate(own surface: WindowSurface, consume: fn(own WindowSurface)) {
+    consume(move surface);
+    consume(move surface);
+}

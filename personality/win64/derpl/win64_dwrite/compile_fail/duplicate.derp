@@ -1,0 +1,6 @@
+import layout.{ Cache };
+// DL3102
+fn duplicate(own cache: Cache, consume: fn(own Cache)) {
+    consume(move cache);
+    consume(move cache);
+}

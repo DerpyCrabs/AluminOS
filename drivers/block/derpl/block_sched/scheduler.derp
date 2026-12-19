@@ -1,0 +1,537 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import policy.{ BsPolicy, BsRequest, MAX_QUEUED, DEMAND, OK, BUSY, DEVICE, RESOURCES, INVALID, UNAVAILABLE,
+    READ, WRITE, FLUSH, DIRECT, FUA, Range, validate, increment, elapsed, blocks, priority, credit };
+import latency.{ Window, Bin, BsLimits, record, reset };
+
+@repr(C)
+pub struct BsStats {
+    pub status: u32 = OK, pub failure: u32 = OK, pub queued: usize = 0usize, pub live: usize = 0usize,
+    pub submitted: [u64; 4], pub completed: [u64; 4], pub aging_promotions: u64 = 0u64,
+    pub peak_in_flight: usize = 0usize, pub limits: BsLimits,
+}
+
+@repr(C)
+pub struct BsAdmission { pub status: u32, pub slot: usize = MAX_QUEUED }
+
+@repr(C)
+pub struct BsAction {
+    pub status: u32 = OK, pub ticket: u64 = 0u64, pub slot: usize = MAX_QUEUED,
+    pub reuse_class: bool = false, pub live: bool = false,
+    pub effective: usize = DEMAND, pub op: u32 = READ, pub sector: u64 = 0u64, pub sectors: u32 = 0u32,
+}
+
+pub linear struct SchedulerOwner { id: u64 }
+enum Owner { Empty, Held(SchedulerOwner) }
+
+struct Entry { span: Range, base: usize, queued_at: u64, op: u32 }
+pub linear struct RequestSlot { entry: Entry }
+pub linear struct Dispatch { request: RequestSlot, ticket: u64, effective: usize }
+pub linear struct Flight { request: RequestSlot, effective: usize, submitted: u64 }
+pub linear struct Barrier { flight: Flight }
+enum Slot { Free, Waiting(RequestSlot), Offering(Dispatch), Running(Flight), Fencing(Barrier) }
+
+struct Index { slot: usize = 0usize }
+struct Class { live: usize = 0usize, queued: usize = 0usize }
+struct Pass {
+    now: u64 = 0u64, current: usize = MAX_QUEUED, skipped: [Index; 8], count: usize = 0usize,
+}
+
+// The four FIFO queues share one acceptance order. Entries retain their stable
+// payload index through arbitrary completion order and retries.
+linear struct Scheduler {
+    owner: Owner, serial: u64 = 0u64, policy: BsPolicy, stats: BsStats, class: usize = DEMAND,
+    seq: u64 = 0u64, ticket: u64 = 0u64, pass: Pass, classes: [Class; 4],
+    slots: [Slot; MAX_QUEUED], order: [Index; MAX_QUEUED], pending: usize = 0usize, window: Window,
+}
+
+const ZERO: u64 = 0u64;
+
+fn fresh_stats(status: u32, p: BsPolicy) -> BsStats {
+    return BsStats { status: status, submitted: [ZERO; 4], completed: [ZERO; 4],
+        limits: BsLimits { async_cap: p.async_max, spec_cap: p.spec_max, ..default }, ..default };
+}
+
+fn fresh() -> Scheduler {
+    return Scheduler { owner: Owner.Empty, policy: BsPolicy { ..default },
+        stats: BsStats { submitted: [ZERO; 4], completed: [ZERO; 4], limits: BsLimits { ..default }, ..default },
+        pass: Pass { skipped: [Index { ..default }; 8], ..default }, classes: [Class { ..default }; 4],
+        slots: [Slot.Free; 256], order: [Index { ..default }; 256], window: Window { bins: [Bin { ..default }; 256], ..default }, ..default };
+}
+
+static POOL: [StaticIrqLinearOrderedMutex[Scheduler, 2]; 16] = [
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Scheduler, 2].new(fresh()),
+];
+
+fn index(id: u64) -> usize
+ensures(result < 16usize && result == ((id & 15u64) as usize)) {
+    return (id & 15u64) as usize;
+}
+
+fn held(s: Scheduler, id: u64) -> bool
+ensures(result == (match s.owner { Owner.Empty => false, Owner.Held(h) => h.id == id })) {
+    return match s.owner { Owner.Empty => false, Owner.Held(h) => h.id == id };
+}
+
+fn claim(inout s: Scheduler, i: usize, p: BsPolicy, now: u64) -> u64
+ensures(result == 0u64 || (index(result) == i && s.seq == 1u64 && s.pending == 0usize)) {
+    if i >= 16usize || index(s.serial) != 0usize || s.serial > u64.MAX - 31u64 { return 0u64; }
+    let id = s.serial + 16u64 + (i as u64);
+    let owner = inout s.owner;
+    match move owner {
+        Owner.Held(h) => { owner = Owner.Held(move h); return 0u64; },
+        Owner.Empty => { owner = Owner.Held(SchedulerOwner { id: id }); },
+    }
+    s.serial += 16u64;
+    s.policy = p;
+    s.stats = fresh_stats(OK, p);
+    s.class = DEMAND;
+    s.seq = 1u64;
+    s.ticket = 0u64;
+    s.pass.current = MAX_QUEUED;
+    s.pending = 0usize;
+    for k in 0usize..4usize { s.classes[k] = Class { ..default }; }
+    reset(inout s.window, now);
+    return id;
+}
+
+pub fn open(p: BsPolicy, now: u64) -> u64 can(LockLevel <= 2) {
+    for i in 0usize..16usize {
+        let id = POOL[i].with::[u64](|inout s| claim(inout s, i, p, now));
+        if id != 0u64 { return id; }
+    }
+    return 0u64;
+}
+
+fn retire(own f: Flight) {
+    let Flight { request, effective: _, submitted: _ } = move f;
+    let RequestSlot { entry: _ } = move request;
+}
+
+fn release(inout slot: Slot)
+ensures(match slot { Slot.Free => true, _ => false }) {
+    match move slot {
+        Slot.Free => {},
+        Slot.Waiting(q) => { let RequestSlot { entry: _ } = move q; },
+        Slot.Offering(d) => {
+            let Dispatch { request, ticket: _, effective: _ } = move d;
+            let RequestSlot { entry: _ } = move request;
+        },
+        Slot.Running(f) => { retire(move f); },
+        Slot.Fencing(b) => { let Barrier { flight } = move b; retire(move flight); },
+    }
+    slot = Slot.Free;
+}
+
+fn close(inout s: Scheduler, id: u64, discard: bool) -> u32
+ensures(result != OK || discard || (s.pending == 0usize && s.stats.failure == OK)) {
+    if !held(s, id) { return INVALID; }
+    if !discard && (s.pending != 0usize || s.stats.failure != OK) { return BUSY; }
+    for i in 0usize..MAX_QUEUED { release(inout s.slots[i]); }
+    let owner = inout s.owner;
+    match move owner {
+        Owner.Empty => { owner = Owner.Empty; return INVALID; },
+        Owner.Held(h) => {
+            let SchedulerOwner { id: _ } = move h;
+            owner = Owner.Empty;
+            return OK;
+        },
+    }
+}
+
+pub fn destroy(id: u64, discard: bool) -> u32 can(LockLevel <= 2) {
+    return POOL[index(id)].with::[u32](|inout s| close(inout s, id, discard));
+}
+
+pub fn stats(id: u64) -> BsStats can(LockLevel <= 2) {
+    return POOL[index(id)].with::[BsStats](|inout s| {
+            if !held(s, id) { return fresh_stats(INVALID, BsPolicy { ..default }); }
+            return s.stats;
+        });
+}
+
+pub fn policy_for(id: u64) -> BsPolicy can(LockLevel <= 2) {
+    return POOL[index(id)].with::[BsPolicy](|inout s| {
+            if !held(s, id) { return BsPolicy { ..default }; }
+            return s.policy;
+        });
+}
+
+pub fn set_class(id: u64, base: usize) -> u32 can(LockLevel <= 2) {
+    return POOL[index(id)].with::[u32](|inout s| {
+            if !held(s, id) || base >= 4usize { return INVALID; }
+            if s.pass.current != MAX_QUEUED { return BUSY; }
+            s.class = base;
+            return OK;
+        });
+}
+
+fn ready(s: Scheduler, id: u64) -> u32
+ensures(result != DEVICE || s.stats.failure == DEVICE)
+ensures(result != OK || (s.pass.current == MAX_QUEUED && s.stats.failure == OK)) {
+    if !held(s, id) { return INVALID; }
+    if s.pass.current != MAX_QUEUED { return BUSY; }
+    return s.stats.failure;
+}
+
+pub fn fail(id: u64, code: u32) -> u32 can(LockLevel <= 2) {
+    return POOL[index(id)].with::[u32](|inout s| {
+            let status = ready(s, id);
+            if status != OK { return status; }
+            if code > RESOURCES { return INVALID; }
+            s.stats.failure = code;
+            return code;
+        });
+}
+
+pub fn activate(id: u64) -> u32 can(LockLevel <= 2) {
+    return POOL[index(id)].with::[u32](|inout s| {
+            let status = ready(s, id);
+            if status != OK { return status; }
+            if s.pending != 0usize { return BUSY; }
+            return OK;
+        });
+}
+
+fn check_request(s: Scheduler, id: u64, r: BsRequest) -> u32
+ensures(result != OK || (s.pending < MAX_QUEUED && s.seq < u64.MAX && s.stats.failure == OK)) {
+    let status = ready(s, id);
+    if status != OK { return status; }
+    let valid = validate(r);
+    if valid != OK { return valid; }
+    if s.pending >= MAX_QUEUED { return BUSY; }
+    if s.seq == u64.MAX { return RESOURCES; }
+    return OK;
+}
+
+pub fn check(id: u64, r: BsRequest) -> u32 can(LockLevel <= 2) {
+    return POOL[index(id)].with::[u32](|inout s| check_request(s, id, r));
+}
+
+fn kind(op: u32) -> u32
+ensures(result == (if op == DIRECT { READ } else { if op == FUA { WRITE } else { op } })) {
+    if op == DIRECT { return READ; }
+    if op == FUA { return WRITE; }
+    return op;
+}
+
+fn insert(inout s: Scheduler, id: u64, r: BsRequest, now: u64) -> BsAdmission
+ensures(result.status != OK || (result.slot < MAX_QUEUED && s.pending > 0usize && s.pending <= MAX_QUEUED)) {
+    let status = check_request(s, id, r);
+    if status != OK { return BsAdmission { status: status, ..default }; }
+    let base = s.class;
+    if base >= 4usize || s.classes[base].queued >= MAX_QUEUED || s.stats.queued >= MAX_QUEUED { return BsAdmission { status: DEVICE, ..default }; }
+    let first = if r.op == FLUSH { 0u64 } else { r.sector };
+    let count = if r.op == FLUSH { 0u64 } else { r.bytes / 512u64 };
+    if count > u64.MAX - first { return BsAdmission { status: DEVICE, ..default }; }
+    let span = Range { seq: s.seq, first: first, end: first + count, kind: kind(r.op) };
+    for i in 0usize..MAX_QUEUED {
+        let slot = inout s.slots[i];
+        match move slot {
+            Slot.Free => {
+                slot = Slot.Waiting(RequestSlot { entry: Entry { span: span, base: base, queued_at: now, op: r.op } });
+                s.order[s.pending].slot = i;
+                s.pending += 1usize;
+                s.seq += 1u64;
+                s.classes[base].queued += 1usize;
+                s.stats.queued += 1usize;
+                return BsAdmission { status: OK, slot: i };
+            },
+            other => { slot = move other; },
+        }
+    }
+    return BsAdmission { status: DEVICE, ..default };
+}
+
+pub fn enqueue(id: u64, r: BsRequest, now: u64) -> BsAdmission can(LockLevel <= 2) {
+    return POOL[index(id)].with::[BsAdmission](|inout s| insert(inout s, id, r, now));
+}
+
+fn clear(s: Scheduler, span: Range) -> bool
+ensures(result || s.pending > 0usize) {
+    for k in 0usize..MAX_QUEUED {
+        if k >= s.pending { break; }
+        let i = s.order[k].slot;
+        if i >= MAX_QUEUED { return false; }
+        match s.slots[i] {
+            Slot.Waiting(q) => { if blocks(q.entry.span, span, false) { return false; } },
+            Slot.Running(f) => { if blocks(f.request.entry.span, span, true) { return false; } },
+            Slot.Fencing(b) => { if blocks(b.flight.request.entry.span, span, true) { return false; } },
+            _ => { return false; },
+        }
+    }
+    return true;
+}
+
+fn skipped(pass: Pass, i: usize) -> bool
+ensures(!result || pass.count > 0usize) {
+    for k in 0usize..8usize {
+        if k >= pass.count { break; }
+        if pass.skipped[k].slot == i { return true; }
+    }
+    return false;
+}
+
+struct Pick { slot: usize = MAX_QUEUED, effective: usize = 4usize, seq: u64 = 0u64 }
+
+fn candidate(s: Scheduler, base: usize) -> Pick
+requires(base < 4usize)
+ensures(result.slot == MAX_QUEUED || (result.slot < MAX_QUEUED && result.effective <= base)) {
+    let none = Pick { ..default };
+    if s.classes[base].queued == 0usize { return none; }
+    var seen = 0usize;
+    for k in 0usize..MAX_QUEUED {
+        if k >= s.pending || seen >= 16usize { break; }
+        let i = s.order[k].slot;
+        if i >= MAX_QUEUED { break; }
+        if let Slot.Waiting(q) = s.slots[i] {
+            let e = q.entry;
+            if e.base != base { continue; }
+            seen += 1usize;
+            if skipped(s.pass, i) { continue; }
+            let eff = priority(base, elapsed(s.pass.now, e.queued_at));
+            if !credit(s.policy, s.stats.live, eff, s.classes[eff].live, s.classes[DEMAND].queued,
+                s.stats.limits.async_cap, s.stats.limits.spec_cap) { break; }
+            if clear(s, e.span) { return Pick { slot: i, effective: eff, seq: e.span.seq }; }
+        }
+    }
+    return none;
+}
+
+fn better(a: Pick, b: Pick) -> bool
+ensures(result == (a.effective < b.effective || (a.effective == b.effective && a.seq < b.seq))) {
+    return a.effective < b.effective || (a.effective == b.effective && a.seq < b.seq);
+}
+
+fn action(e: Entry, i: usize, eff: usize, ticket: u64) -> BsAction
+requires(e.span.first <= e.span.end && e.span.end - e.span.first <= 4294967295u64)
+ensures(result.status == OK && result.ticket == ticket && result.slot == i && result.effective == eff && result.op == e.op &&
+    result.sector == e.span.first && (result.sectors as u64) == e.span.end - e.span.first) {
+    return BsAction { ticket: ticket, slot: i, effective: eff, op: e.op, sector: e.span.first,
+        sectors: (e.span.end - e.span.first) as u32, ..default };
+}
+
+fn exhausted(live: usize) -> BsAction
+ensures(result.status == OK && result.ticket == 0u64 && !result.reuse_class && result.live == (live > 0usize)) {
+    return BsAction { live: live > 0usize, ..default };
+}
+
+fn offer(inout s: Scheduler) -> BsAction
+ensures(result.status != OK || result.ticket != 0u64 || result.live == (s.stats.live > 0usize))
+ensures(result.ticket == 0u64 || (result.slot < MAX_QUEUED && result.slot == s.pass.current &&
+    result.ticket == s.ticket && result.effective < 4usize && result.status == OK)) {
+    var best = Pick { ..default };
+    for base in 0usize..4usize {
+        let c = candidate(s, base);
+        if better(c, best) { best = c; }
+    }
+    let i = best.slot;
+    if i >= MAX_QUEUED || best.effective >= 4usize { return exhausted(s.stats.live); }
+    if s.ticket == u64.MAX { return BsAction { status: RESOURCES, ..default }; }
+    let slot = inout s.slots[i];
+    match move slot {
+        Slot.Waiting(q) => {
+            let e = q.entry;
+            if e.span.first > e.span.end || e.span.end - e.span.first > 4294967295u64 {
+                slot = Slot.Waiting(move q);
+                return BsAction { status: DEVICE, ..default };
+            }
+            s.ticket += 1u64;
+            s.pass.current = i;
+            slot = Slot.Offering(Dispatch { request: move q, ticket: s.ticket, effective: best.effective });
+            return action(e, i, best.effective, s.ticket);
+        },
+        other => { slot = move other; return BsAction { status: DEVICE, ..default }; },
+    }
+}
+
+pub fn dispatch(id: u64, now: u64) -> BsAction can(LockLevel <= 2) {
+    return POOL[index(id)].with::[BsAction](|inout s| {
+            let status = ready(s, id);
+            if status != OK { return BsAction { status: status, ..default }; }
+            s.pass.now = now;
+            s.pass.count = 0usize;
+            return offer(inout s);
+        });
+}
+
+fn account(inout s: Scheduler, base: usize, eff: usize)
+requires(base < 4usize && eff < 4usize && s.stats.queued > 0usize && s.classes[base].queued > 0usize &&
+    s.stats.live < MAX_QUEUED && s.classes[eff].live < MAX_QUEUED)
+ensures(s.stats.live <= MAX_QUEUED && s.stats.peak_in_flight >= s.stats.live) {
+    s.classes[base].queued -= 1usize;
+    s.stats.queued -= 1usize;
+    s.classes[eff].live += 1usize;
+    s.stats.live += 1usize;
+    s.stats.submitted[base] = increment(s.stats.submitted[base]);
+    if base != eff { s.stats.aging_promotions = increment(s.stats.aging_promotions); }
+    if s.stats.peak_in_flight < s.stats.live { s.stats.peak_in_flight = s.stats.live; }
+}
+
+fn accept(own d: Dispatch, now: u64) -> Flight
+requires(d.effective < 4usize)
+ensures(result.submitted == now && result.effective < 4usize) {
+    let Dispatch { request, effective, ticket: _ } = move d;
+    return Flight { request: move request, effective: effective, submitted: now };
+}
+
+fn fence(own f: Flight) -> Barrier
+requires(f.request.entry.op == FLUSH)
+ensures(result.flight.request.entry.op == FLUSH) {
+    return Barrier { flight: move f };
+}
+
+// A direct destination is consumed on the first attempt, including Busy.
+fn retry(own d: Dispatch) -> RequestSlot
+ensures(result.entry.op != DIRECT) {
+    let Dispatch { request, effective: _, ticket: _ } = move d;
+    let RequestSlot { entry } = move request;
+    var e = entry;
+    if e.op == DIRECT { e.op = READ; }
+    return RequestSlot { entry: e };
+}
+
+fn resolve(inout s: Scheduler, ticket: u64, code: u32) -> BsAction
+ensures(result.ticket == 0u64 || (result.ticket == s.ticket && result.effective < 4usize && result.slot == s.pass.current))
+ensures(result.status != OK || result.ticket != 0u64 || result.live == (s.stats.live > 0usize))
+ensures(!result.reuse_class || code == UNAVAILABLE) {
+    let i = s.pass.current;
+    let invalid = BsAction { status: INVALID, ..default };
+    if i >= MAX_QUEUED || ticket == 0u64 || code > RESOURCES { return invalid; }
+    var original = 0usize;
+    var charged = 0usize;
+    {
+        let slot = inout s.slots[i];
+        match move slot {
+            Slot.Offering(d) => {
+                let e = d.request.entry;
+                let base = e.base;
+                let eff = d.effective;
+                if ticket != d.ticket || eff >= 4usize || base >= 4usize || s.stats.queued == 0usize ||
+                s.classes[base].queued == 0usize || s.stats.live >= MAX_QUEUED || s.classes[eff].live >= MAX_QUEUED {
+                    slot = Slot.Offering(move d);
+                    return invalid;
+                }
+                s.pass.current = MAX_QUEUED;
+                if code == OK {
+                    let f = accept(move d, s.pass.now);
+                    if f.request.entry.op == FLUSH { slot = Slot.Fencing(fence(move f)); }
+                    else { slot = Slot.Running(move f); }
+                    original = base;
+                    charged = eff;
+                } else {
+                    slot = Slot.Waiting(retry(move d));
+                    if code == BUSY {
+                        if s.pass.count >= 8usize { return exhausted(s.stats.live); }
+                        s.pass.skipped[s.pass.count].slot = i;
+                        s.pass.count += 1usize;
+                    } else if code != UNAVAILABLE || e.op != DIRECT {
+                        if code != RESOURCES { s.stats.failure = code; }
+                        return BsAction { status: code, ..default };
+                    }
+                }
+            },
+            other => { slot = move other; return invalid; },
+        }
+    }
+    if code == OK { account(inout s, original, charged); }
+    var next = offer(inout s);
+    next.reuse_class = code == UNAVAILABLE && next.ticket != 0u64;
+    return next;
+}
+
+pub fn submitted(id: u64, ticket: u64, code: u32) -> BsAction can(LockLevel <= 2) {
+    return POOL[index(id)].with::[BsAction](|inout s| {
+            if !held(s, id) { return BsAction { status: INVALID, ..default }; }
+            return resolve(inout s, ticket, code);
+        });
+}
+
+@repr(C)
+pub struct BsCompletion { pub kind: u32, pub sector: u64 = 0u64, pub bytes: u64 = 0u64 }
+
+struct Match {
+    pos: usize = MAX_QUEUED, slot: usize = MAX_QUEUED, base: usize = DEMAND,
+    effective: usize = DEMAND, submitted: u64 = 0u64, timed: bool = false,
+}
+
+fn matches(span: Range, done: BsCompletion) -> bool
+ensures(result == (span.kind == done.kind && (done.kind == FLUSH || (span.first == done.sector &&
+    span.end >= span.first && done.bytes % 512u64 == 0u64 && done.bytes / 512u64 == span.end - span.first)))) {
+    if span.kind != done.kind { return false; }
+    if done.kind == FLUSH { return true; }
+    return span.first == done.sector && span.end >= span.first && done.bytes % 512u64 == 0u64 &&
+    done.bytes / 512u64 == span.end - span.first;
+}
+
+fn finished(f: Flight, pos: usize, i: usize, done: BsCompletion) -> Match
+ensures(result.pos == pos && result.slot == i && result.submitted == f.submitted && result.effective == f.effective)
+ensures(result.timed == (f.request.entry.base == DEMAND && (done.kind == FLUSH || done.bytes <= 65536u64))) {
+    let base = f.request.entry.base;
+    return Match { pos: pos, slot: i, base: base, effective: f.effective, submitted: f.submitted,
+        timed: base == DEMAND && (done.kind == FLUSH || done.bytes <= 65536u64) };
+}
+
+fn locate(s: Scheduler, done: BsCompletion) -> Match
+ensures(result.slot == MAX_QUEUED || (result.slot < MAX_QUEUED && result.pos < s.pending && result.pos < MAX_QUEUED)) {
+    for k in 0usize..MAX_QUEUED {
+        if k >= s.pending { break; }
+        let i = s.order[k].slot;
+        if i >= MAX_QUEUED { break; }
+        match s.slots[i] {
+            Slot.Running(f) => {
+                if matches(f.request.entry.span, done) { return finished(f, k, i, done); }
+            },
+            Slot.Fencing(b) => {
+                if done.kind == FLUSH { return finished(b.flight, k, i, done); }
+            },
+            _ => {},
+        }
+    }
+    return Match { ..default };
+}
+
+pub fn timed(id: u64, done: BsCompletion) -> bool can(LockLevel <= 2) {
+    return POOL[index(id)].with::[bool](|inout s| ready(s, id) == OK && locate(s, done).timed);
+}
+
+fn complete_one(inout s: Scheduler, id: u64, done: BsCompletion, now: u64) -> u32
+ensures(result != OK || (s.stats.failure == OK && s.pending < MAX_QUEUED))
+ensures(result != DEVICE || s.stats.failure == DEVICE) {
+    let status = ready(s, id);
+    if status != OK { return status; }
+    let m = locate(s, done);
+    if m.slot >= MAX_QUEUED || m.pos >= s.pending || s.pending > MAX_QUEUED ||
+    m.effective >= 4usize || m.base >= 4usize || s.stats.live == 0usize || s.classes[m.effective].live == 0usize {
+        s.stats.failure = DEVICE;
+        return DEVICE;
+    }
+    release(inout s.slots[m.slot]);
+    s.pending -= 1usize;
+    for k in m.pos..s.pending { s.order[k] = s.order[k + 1usize]; }
+    s.classes[m.effective].live -= 1usize;
+    s.stats.live -= 1usize;
+    s.stats.completed[m.base] = increment(s.stats.completed[m.base]);
+    if m.timed {
+        s.stats.limits = record(inout s.window, s.stats.limits, s.policy, now, m.submitted, s.classes[DEMAND].queued == 0usize);
+    }
+    return OK;
+}
+
+pub fn complete(id: u64, done: BsCompletion, now: u64) -> u32 can(LockLevel <= 2) {
+    return POOL[index(id)].with::[u32](|inout s| complete_one(inout s, id, done, now));
+}

@@ -1,0 +1,439 @@
+import wire.{ OK, ADDRESS, VERB, SIZE, BUSY, POINTER, POISON, RESPONSE, IO, DMA, JUMP, TIMEOUT, FAILED, UNSUP, STREAM_STATE, HdaRings };
+import graph.{ HdaScan, HdaList, HdaWidget };
+import route.{ HdaRoute, HdaProgram, HdaPath };
+import pcm.{ HdaLayout, HdaDescriptor, HdaClock, HdaRefill };
+import controller.{ HdaRequest, HdaIo, START, EXEC, D0, STREAM, PRIME, POSITION, CLOCK, COPY, STOP, READ, WRITE, COMMAND, REPLY, NOW, WAIT, BDL, PERIOD, PUBLISH, ACQUIRE };
+import c_abi.{ hda_command, hda_verb8, hda_verb16, hda_parameter, hda_reset, hda_submit, hda_next, hda_fail, hda_response,
+    hda_kind, hda_digital, hda_connected, hda_discover, hda_connections, hda_route, hda_program, hda_stereo,
+    hda_bytes, hda_validate, hda_descriptor, hda_clock_reset, hda_observe, hda_refill, hda_available, hda_publish, hda_check,
+    hda_claim, hda_quarantine, hda_codecs, hda_begin, hda_step };
+
+@test
+fn fields_and_reserved_values() can(Panic) {
+    assert_eq(hda_parameter(2u8, 4u8, 9u8).value, 0x204f0009u32);
+    assert_eq(hda_verb16(0u8, 3u8, 2u8, 17u16).value, 0x00320011u32);
+    assert_eq(hda_verb8(14u8, 255u8, 0x707u16, 64u8).value, 0xeff70740u32);
+    assert_eq(hda_parameter(15u8, 0u8, 0u8).status, ADDRESS);
+    assert_eq(hda_command(0u8, 0u8, 0x100000u32).status, VERB);
+    assert_eq(hda_verb8(15u8, 0u8, 4096u16, 0u8).status, VERB);
+    assert_eq(hda_verb16(0u8, 0u8, 16u8, 0u16).status, VERB);
+}
+
+@test
+fn cursor_wrap_events_and_poison() can(Panic) {
+    var r = HdaRings { ..default };
+    let sizes = [2u16, 16u16, 256u16];
+    assert_eq(hda_reset(inout r, 128u16, 16u16), SIZE);
+    for i in 0usize..3usize {
+        let n = sizes[i];
+        assert_eq(hda_reset(inout r, n, n), OK);
+        var rp = 0u16;
+        for j in 0u32..1024u32 {
+            let wp = (rp + 1u16) % n;
+            assert_eq(hda_submit(inout r, wp, 0u32).status, BUSY);
+            assert_eq(hda_submit(inout r, rp, 0x200f0000u32).value, wp as u32);
+            assert(hda_response(inout r, 123u32, 19u32).unsolicited);
+            assert_eq(hda_submit(inout r, wp, 0u32).status, BUSY);
+            assert_eq(hda_next(inout r, wp, false).value, wp as u32);
+            assert_eq(hda_next(inout r, wp, false).value, 256u32);
+            assert_eq(hda_response(inout r, j, 2u32).value, j);
+            rp = wp;
+        }
+        assert_eq(hda_next(inout r, rp, true).status, RESPONSE);
+        assert_eq(hda_next(inout r, rp, false).status, POISON);
+        assert_eq(hda_submit(inout r, n, 0u32).status, POINTER);
+        assert_eq(hda_submit(inout r, 0u16, 0u32).status, POISON);
+    }
+    assert_eq(hda_reset(inout r, 2u16, 256u16), OK);
+    assert_eq(hda_submit(inout r, 0u16, 0u32).status, OK);
+    assert_eq(hda_response(inout r, 0u32, 1u32).status, RESPONSE);
+    assert_eq(hda_response(inout r, 0u32, 0u32).status, POISON);
+    assert_eq(hda_reset(inout r, 16u16, 16u16), OK);
+    hda_fail(inout r);
+    assert_eq(hda_submit(inout r, 0u16, 0u32).status, POISON);
+}
+
+@test
+fn audio_groups_inherit_formats_and_reject_overlap() can(Panic) {
+    var s = HdaScan { occupied: [0u8; 256], widget: HdaWidget { ..default }, ..default };
+    let replies = [0u32, 0x10001u32, 1u32, 0x20040u32, 1u32, 0x20002u32, 0x201u32, 0u32, 0x400300u32, 0x94u32, 0x18560010u32, 0u32];
+    let expected = [0x200f0004u32, 0x201f0005u32, 0x201f000au32, 0x201f000bu32, 0x201f0004u32, 0x202f0009u32, 0u32,
+        0x203f0009u32, 0x203f000cu32, 0x203f1c00u32, 0u32, 0u32];
+    for i in 0usize..12usize {
+        let q = hda_discover(inout s, 2u8, replies[i]);
+        assert_eq(q.status, OK);
+        assert_eq(q.word, expected[i]);
+        if i == 6usize {
+            assert_eq(q.action, 2u32);
+            assert_eq(s.widget.pcm, 0x20040u32);
+            assert_eq(s.widget.formats, 1u32);
+            assert(hda_digital(s.widget));
+        }
+        if i == 10usize {
+            assert_eq(q.action, 2u32);
+            assert_eq(hda_kind(s.widget), 4u8);
+            assert(hda_connected(s.widget));
+            assert_eq(s.widget.configuration, 0x18560010u32);
+        }
+    }
+    assert_eq(s.count, 2u16);
+    s.phase = 5u8;
+    assert_eq(hda_discover(inout s, 2u8, 0x10001u32).status, RESPONSE);
+    assert_eq(hda_discover(inout s, 2u8, 0xff0002u32).status, RESPONSE);
+}
+
+fn blank() -> HdaList { return HdaList { nodes: [0u8; 256], ..default }; }
+
+@test
+fn short_long_and_malformed_ranges() can(Panic) {
+    let w = HdaWidget { codec: 2u8, node: 8u8, capabilities: 256u32, ..default };
+    var l = blank();
+    assert_eq(hda_connections(inout l, w, 0u32).word, 0x208f000eu32);
+    assert_eq(hda_connections(inout l, w, 5u32).word, 0x208f0200u32);
+    assert_eq(hda_connections(inout l, w, 0x09860201u32).word, 0x208f0204u32);
+    assert_eq(hda_connections(inout l, w, 12u32).action, 0u32);
+    assert_eq(l.len, 8usize);
+    assert_eq(l.nodes[5], 6u8);
+    assert_eq(l.nodes[7], 12u8);
+    l = blank();
+    assert_eq(hda_connections(inout l, w, 0u32).status, OK);
+    assert_eq(hda_connections(inout l, w, 0x83u32).status, OK);
+    assert_eq(hda_connections(inout l, w, 0x80060002u32).word, 0x208f0202u32);
+    assert_eq(hda_connections(inout l, w, 9u32).action, 0u32);
+    assert_eq(l.len, 6usize);
+    let bad = [0x83u32, 0x8202u32, 0x8102u32, 0u32, 256u32];
+    for i in 0usize..5usize {
+        l = blank();
+        assert_eq(hda_connections(inout l, w, 0u32).status, OK);
+        assert_eq(hda_connections(inout l, w, if i == 4usize { 129u32 } else { 2u32 }).status, OK);
+        assert_eq(hda_connections(inout l, w, bad[i]).status, RESPONSE);
+    }
+}
+
+fn path() -> HdaPath {
+    return HdaPath { pin: HdaWidget { group: 1u8, node: 4u8, capabilities: 0x400100u32, pin_caps: 0x10018u32, configuration: 0x200000u32, ..default },
+        via: HdaWidget { group: 1u8, node: 8u8, capabilities: 0x300106u32, ..default },
+        dac: HdaWidget { group: 1u8, node: 9u8, capabilities: 1u32, pcm: 0x20040u32, formats: 1u32, ..default },
+        list: blank(), route: HdaRoute { ..default }, ..default };
+}
+
+@test
+fn selector_and_analog_gains() can(Panic) {
+    var p = path();
+    p.has_via = true;
+    let replies = [0u32, 2u32, 0x908u32, 2u32, 0x908u32, 0x81u32, 0x7fu32];
+    let words = [0x4f000eu32, 0x4f0200u32, 0x8f000eu32, 0x8f0200u32, 0x1f000du32, 0x1f0012u32, 0u32];
+    for i in 0usize..7usize {
+        let q = hda_route(inout p, replies[i]);
+        assert_eq(q.status, OK);
+        assert_eq(q.word, words[i]);
+    }
+    var s = HdaProgram { tag: 2u8, packet: hda_stereo(), ..default };
+    let writes = [0x470700u32, 0x970600u32, 0x470100u32, 0x870101u32, 0x837101u32, 0x83b07fu32, 0x920011u32,
+        0x970620u32, 0x4f0c00u32, 0x470c03u32, 0x4707c0u32, 0u32];
+    for i in 0usize..12usize {
+        let q = hda_program(inout s, p.route, 1u32);
+        assert_eq(q.status, OK);
+        assert_eq(q.word, writes[i]);
+    }
+    p = path();
+    p.dac.pcm = 0u32;
+    assert_eq(hda_route(inout p, 0u32).status, UNSUP);
+}
+
+@test
+fn display_readback_before_enable() can(Panic) {
+    var p = path();
+    p.pin.capabilities = 0x400300u32;
+    p.dac.capabilities = 0x201u32;
+    assert_eq(hda_route(inout p, 0u32).action, 1u32);
+    assert_eq(hda_route(inout p, 2u32).action, 1u32);
+    assert_eq(hda_route(inout p, 0x908u32).action, 0u32);
+    assert_eq(p.route.selector, 1u8);
+    let packet = hda_stereo();
+    var sum = 0u32;
+    for i in 0usize..14usize { sum += packet.data[i] as u32; }
+    assert_eq(sum, 256u32);
+    var s = HdaProgram { tag: 3u8, packet: packet, ..default };
+    var reply = 0u32;
+    var count = 0usize;
+    for i in 0usize..120usize {
+        let q = hda_program(inout s, p.route, reply);
+        assert_eq(q.status, OK);
+        if q.action == 0u32 { break; }
+        reply = 0u32;
+        let v = q.word & 0xfffffu32;
+        if v == 0xf0900u32 { reply = 0xc0000000u32; }
+        if v == 0xf2e00u32 { reply = 31u32; }
+        if v == 0xf3100u32 {
+            var corrupt = s;
+            assert_eq(hda_program(inout corrupt, p.route, 256u32).status, IO);
+            reply = packet.data[count] as u32;
+            count += 1usize;
+        }
+        if v == 0x70d01u32 { assert_eq(count, 32usize); }
+        if v == 0xf0100u32 || v == 0xf2d00u32 || v == 0xf0d00u32 { reply = 1u32; }
+        if v == 0xf0600u32 { reply = 48u32; }
+        if v == 0xf0700u32 { reply = 64u32; }
+        if v == 0xf3200u32 { reply = 192u32; }
+        if v == 0xa0000u32 { reply = 17u32; }
+    }
+    assert_eq(s.phase, 28u8);
+    assert_eq(count, 32usize);
+}
+
+fn layout() -> HdaLayout { return HdaLayout { bdl: 0x3000u64, samples: 0x4000u64, period_bytes: 4096u32, periods: 4u16 }; }
+
+@test
+fn descriptor_geometry() can(Panic) {
+    var l = layout();
+    assert_eq(hda_validate(l, false).value, 16384u32);
+    var d = HdaDescriptor { ..default };
+    assert_eq(hda_descriptor(l, 3u16, inout d), OK);
+    assert_eq(d.address, 0x7000u64);
+    assert_eq(d.length, 4096u32);
+    assert_eq(d.ioc, 1u32);
+    assert_eq(hda_descriptor(l, 4u16, inout d), DMA);
+    l.samples = 0x100000000u64;
+    assert_eq(hda_validate(l, false).status, DMA);
+    assert_eq(hda_validate(l, true).status, OK);
+    l.samples = l.bdl;
+    assert_eq(hda_validate(l, true).status, DMA);
+    l.period_bytes = 0xffffff80u32;
+    assert_eq(hda_bytes(l).status, DMA);
+}
+
+@test
+fn wrap_burst_and_lost_lap() can(Panic) {
+    var c = HdaClock { ..default };
+    assert_eq(hda_clock_reset(inout c, 19200u32, 256u32, 0u64, 0u32), OK);
+    for ms in 1u64..1001u64 {
+        let pos = if ms % 200u64 == 100u64 { 19200u32 } else { ((ms * 192u64) % 19200u64) as u32 };
+        assert_eq(hda_observe(inout c, pos, ms * 1000000u64).frames, ms * 48u64);
+    }
+    assert_eq(hda_observe(inout c, 0u32, u64.MAX).status, TIMEOUT);
+    assert_eq(hda_observe(inout c, 0u32, u64.MAX).status, FAILED);
+    assert_eq(hda_clock_reset(inout c, 16384u32, 256u32, 0u64, 8192u32), OK);
+    assert_eq(hda_observe(inout c, 8192u32, 0u64).frames, 2048u64);
+    assert_eq(hda_observe(inout c, 8384u32, 1000000u64).frames, 2096u64);
+    assert_eq(hda_observe(inout c, 9000u32, 1000000u64).status, JUMP);
+}
+
+@test
+fn release_and_publication_deadlines() can(Panic) {
+    var r = HdaRefill { ..default };
+    assert_eq(hda_refill(inout r, 1920u32, 2u16, 256u32), DMA);
+    assert_eq(hda_refill(inout r, 1920u32, 4u16, 256u32), OK);
+    for i in 0u64..100u64 {
+        let end = (i + 1u64) * 480u64;
+        assert_eq(hda_available(r, end - 1u64).value, 65536u32);
+        assert_eq(hda_available(r, end).value, (i % 4u64) as u32);
+        assert_eq(hda_publish(inout r, end + 1u64), OK);
+    }
+    assert_eq(hda_publish(inout r, r.next - 520u64), IO);
+    assert_eq(hda_check(r, r.next - 64u64), IO);
+    assert_eq(hda_check(r, u64.MAX), IO);
+}
+
+struct Model {
+    regs: [u32; 1024], power: u32 = 0u32, now: u64 = 0u64, sent: u32 = 0u32, published: bool = false,
+    acquired: bool = false, silent: bool = false, stuck: bool = false, late: bool = false,
+    copies: u32 = 0u32, descriptors: u32 = 0u32, auto_clear: bool = false,
+}
+
+fn model() -> Model {
+    var m = Model { regs: [0u32; 1024], ..default };
+    m.regs[0] = 0x1201u32;
+    m.regs[3] = 1u32;
+    m.regs[14] = 0x8005u32;
+    m.regs[0x4e] = 16u32;
+    m.regs[0x5e] = 112u32;
+    m.regs[0xd0] = 256u32;
+    return m;
+}
+
+fn drive(id: u64, op: u8, inout m: Model) -> HdaIo can(Panic, LockLevel <= 2) {
+    let req = HdaRequest { op: op, layout: layout(), samples: 2048usize, word: 0x200f0000u32, tag: 3u8, ..default };
+    var p = hda_begin(id, req);
+    for i in 0usize..2048usize {
+        if p.action == 0u8 { return p; }
+        if i == 0usize {
+            assert_eq(hda_begin(id, req).status, BUSY);
+            assert_eq(hda_step(id, HdaIo { ..default }).status, FAILED);
+        }
+        let reg = p.reg as usize;
+        var a = HdaIo { seq: p.seq, ..default };
+        if p.action == READ { a.value = m.regs[reg]; }
+        if p.action == WRITE {
+            if reg == 0x4dusize || reg == 0x5dusize || reg == 0xc3usize || reg == 0x58usize || (reg == 0x4ausize && m.auto_clear) {
+                m.regs[reg] = 0u32;
+            } else {
+                if !m.stuck || reg != 0xc0usize { m.regs[reg] = p.value; }
+            }
+            if reg == 0x48usize && m.regs[0x4c] == 2u32 {
+                assert(m.published && m.now >= 621000u64 && m.regs[0x5c] == 3u32);
+                m.regs[0x4a] = p.value;
+                if !m.silent { m.regs[0x58] = (m.regs[0x58] + 1u32) % 256u32; }
+            }
+            if reg == 0xc0usize && p.value == 2u32 { assert(m.published && m.descriptors == 4u32); }
+        }
+        if p.action == COMMAND { m.sent = p.value; m.published = false; }
+        if p.action == PUBLISH { m.published = true; }
+        if p.action == ACQUIRE { m.acquired = true; }
+        if p.action == REPLY {
+            assert(m.acquired);
+            m.acquired = false;
+            a.value = if m.sent == 0xf0500u32 { m.power } else { 0x10de009fu32 };
+            a.extra = m.sent >> 28u32;
+        }
+        if p.action == NOW { a.time = m.now; }
+        if p.action == WAIT { m.now += 1000000u64; }
+        if p.action == BDL {
+            assert_eq(p.address, 0x4000u64 + (p.index as u64) * 4096u64);
+            assert_eq(p.value, 4096u32);
+            assert_eq(p.extra, 1u32);
+            m.descriptors += 1u32;
+            m.published = false;
+        }
+        if p.action == PERIOD {
+            assert(p.index < 4u16);
+            m.copies += 1u32;
+            if m.late { m.now += 56000000u64; m.regs[0xc4] = 15000u32; }
+        }
+        p = hda_step(id, a);
+    }
+    assert(false);
+    return p;
+}
+
+@test
+fn stream_clock_copy_and_reset_before_release() can(Panic, LockLevel <= 2) {
+    var m = model();
+    let id = hda_claim(4096u64, 8192u64, false);
+    assert_eq(drive(id, START, inout m).value, 5u32);
+    assert_eq(drive(id, PRIME, inout m).status, OK);
+    assert_eq(m.copies, 4u32);
+    assert_eq(drive(id, STREAM, inout m).status, OK);
+    assert_eq(m.regs[0xc2], 48u32);
+    assert_eq(m.regs[0xc8], 16384u32);
+    assert_eq(m.regs[0xcc], 3u32);
+    assert_eq(m.regs[0xd2], 17u32);
+    assert_eq(drive(id, STREAM, inout m).status, BUSY);
+    assert_eq(drive(id, PRIME, inout m).status, FAILED);
+    assert_eq(drive(id, COPY, inout m).value, 0u32);
+    assert_eq(m.copies, 4u32);
+    m.now += 22000000u64;
+    m.regs[0xc4] = 4096u32;
+    assert_eq(drive(id, CLOCK, inout m).value, 1u32);
+    assert_eq(drive(id, COPY, inout m).value, 1u32);
+    assert_eq(drive(id, CLOCK, inout m).next, 5120u64);
+    m.stuck = true;
+    let fault = drive(id, STOP, inout m);
+    assert_eq(fault.status, TIMEOUT);
+    assert_eq(fault.reg, 192u16);
+    assert_eq(m.regs[0x4c], 2u32);
+    m.stuck = false;
+    assert_eq(drive(id, STOP, inout m).status, OK);
+    assert_eq(m.regs[0xc0], 0u32);
+    assert_eq(m.regs[0x4c], 0u32);
+    assert_eq(drive(id, EXEC, inout m).status, FAILED);
+}
+
+@test
+fn late_copy_and_underrun_preserve_commands() can(Panic, LockLevel <= 2) {
+    for k in 0usize..3usize {
+        var m = model();
+        m.auto_clear = true;
+        let id = hda_claim(4096u64, 8192u64, true);
+        assert_eq(drive(id, START, inout m).status, OK);
+        assert_eq(drive(id, STREAM, inout m).status, OK);
+        if k == 0usize {
+            m.late = true;
+            m.now += 22000000u64;
+            m.regs[0xc4] = 4096u32;
+            assert_eq(drive(id, COPY, inout m).status, IO);
+        }
+        if k == 1usize {
+            m.regs[0xc3] = 24u32;
+            assert_eq(drive(id, POSITION, inout m).status, STREAM_STATE);
+        }
+        if k == 2usize {
+            m.regs[0xc4] = 14000u32;
+            m.now += 73000000u64;
+            assert_eq(drive(id, CLOCK, inout m).status, IO);
+            assert_eq(drive(id, POSITION, inout m).frames, 3500u64);
+            m.regs[0xc4] = 64u32;
+            m.now += 13000000u64;
+            assert_eq(drive(id, POSITION, inout m).status, IO);
+        }
+        assert_eq(drive(id, POSITION, inout m).status, FAILED);
+        assert_eq(drive(id, EXEC, inout m).value, 0x10de009fu32);
+        assert_eq(drive(id, STOP, inout m).status, OK);
+    }
+}
+
+@test
+fn timeout_quarantines_pending_verb_until_stop() can(Panic, LockLevel <= 2) {
+    var m = model();
+    let id = hda_claim(4096u64, 8192u64, false);
+    assert_eq(drive(id, START, inout m).status, OK);
+    m.silent = true;
+    let fault = drive(id, EXEC, inout m);
+    assert_eq(fault.reg, 88u16);
+    assert_eq(fault.status, TIMEOUT);
+    m.silent = false;
+    assert_eq(drive(id, EXEC, inout m).status, FAILED);
+    assert_eq(drive(id, STOP, inout m).status, OK);
+}
+
+@test
+fn d0_poll_failure_is_separate_from_ring_failure() can(Panic, LockLevel <= 2) {
+    var m = model();
+    let id = hda_claim(4096u64, 8192u64, false);
+    assert_eq(drive(id, START, inout m).status, OK);
+    assert_eq(hda_codecs(id), 5u16);
+    m.power = 256u32;
+    assert_eq(drive(id, D0, inout m).status, IO);
+    m.power = 1u32;
+    let fault = drive(id, D0, inout m);
+    assert_eq(fault.status, TIMEOUT);
+    assert_eq(fault.reg, 0xf05u16);
+    m.power = 0u32;
+    assert_eq(drive(id, D0, inout m).status, OK);
+    assert_eq(drive(id, STOP, inout m).status, OK);
+    assert_eq(hda_codecs(id), 0u16);
+}
+
+@test
+fn failed_initialization_retains_enumeration_and_owner() can(Panic, LockLevel <= 2) {
+    var m = model();
+    m.regs[0x5e] = 0u32;
+    let id = hda_claim(4096u64, 8192u64, false);
+    assert_eq(drive(id, START, inout m).status, UNSUP);
+    assert_eq(hda_codecs(id), 5u16);
+    assert_eq(drive(id, START, inout m).status, FAILED);
+    assert_eq(drive(id, EXEC, inout m).status, FAILED);
+    assert_eq(drive(id, STOP, inout m).status, OK);
+}
+
+@test
+fn quarantine_discards_stuck_stream_and_pending_command() can(Panic, LockLevel <= 2) {
+    var stale = 0u64;
+    for i in 0usize..16usize {
+        var m = model();
+        let id = hda_claim(4096u64, 8192u64, false);
+        assert(id != 0u64 && id != stale);
+        assert(!hda_quarantine(stale));
+        assert_eq(drive(id, START, inout m).status, OK);
+        assert_eq(drive(id, STREAM, inout m).status, OK);
+        m.silent = true;
+        assert_eq(drive(id, EXEC, inout m).status, TIMEOUT);
+        m.stuck = true;
+        assert_eq(drive(id, STOP, inout m).status, TIMEOUT);
+        assert(hda_quarantine(id));
+        assert_eq(m.regs[0xc0], 2u32);
+        assert_eq(m.regs[0x4c], 2u32);
+        assert_eq(drive(id, STOP, inout m).status, FAILED);
+        stale = id;
+    }
+}

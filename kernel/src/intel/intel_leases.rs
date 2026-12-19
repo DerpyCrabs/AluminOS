@@ -132,6 +132,33 @@ impl Ledger {
             core_gpu::im_va_stop(vm, self.epoch, false);
         }
     }
+    // Called on the device home after unmap and TLB retirement. Each call
+    // removes one range in address order. A stopped bank also returns zero,
+    // so only accept exhaustion while the epoch is still running. On loss
+    // the reset path above owns the remaining leases, including owner zero.
+    pub fn drain_owner(&self, vm: usize, owner: u64) -> bool {
+        if owner == 0 || vm > 2 || !self.running() {
+            return false;
+        }
+        let mut end = ggtt::PAGE;
+        loop {
+            let lease = core_gpu::im_va_drain_owner(vm, self.epoch, owner, true);
+            if lease.id == 0 {
+                return self.running();
+            }
+            if lease.vm != vm
+                || lease.epoch != self.epoch
+                || lease.owner != owner
+                || lease.base < end
+                || lease.bytes == 0
+                || lease.base > u64::MAX - lease.bytes
+            {
+                self.poison();
+                return false;
+            }
+            end = lease.base + lease.bytes;
+        }
+    }
     pub fn claim(&self, vm: usize, owner: u64, base: u64, bytes: u64) -> Option<core_gpu::ImVa> {
         let lease = core_gpu::im_va_claim(
             vm,
@@ -341,7 +368,7 @@ impl Drop for Ledger {
 }
 
 // Run serially against the two generated host archives. The ABI has one
-// device registry, so reset, exhaustion and stale events share one test.
+// device registry, so reset, growth and stale events share one test.
 #[cfg(test)]
 #[test]
 fn leases_survive_display_and_cancel_only_after_fenced_reset() {
@@ -351,6 +378,23 @@ fn leases_survive_display_and_cancel_only_after_fenced_reset() {
     assert!(ledger.claim(2, 2, ggtt::PAGE, ggtt::PAGE).is_some());
     assert!(!core_gpu::im_va_release(page, false));
     assert!(core_gpu::im_va_release(page, true));
+    // A split binding and a scanout can share a token. Draining one bank
+    // must preserve other owners and the other client's address space.
+    let first = ledger.claim(1, 7, ggtt::PAGE, ggtt::PAGE).unwrap();
+    let other = ledger.claim(1, 8, 2 * ggtt::PAGE, ggtt::PAGE).unwrap();
+    let last = ledger.claim(1, 7, 3 * ggtt::PAGE, ggtt::PAGE).unwrap();
+    let parked = ledger.claim(2, 7, 3 * ggtt::PAGE, ggtt::PAGE).unwrap();
+    let surface = ledger.scanout(7, ggtt::PAGE).unwrap();
+    assert!(!ledger.drain_owner(0, 0));
+    assert!(ledger.drain_owner(1, 7));
+    assert!(!core_gpu::im_va_release(first, true));
+    assert!(!core_gpu::im_va_release(last, true));
+    assert!(core_gpu::im_va_release(other, true));
+    assert!(core_gpu::im_va_release(parked, true));
+    assert!(ledger.claim(0, 8, surface.base, ggtt::PAGE).is_none());
+    assert!(ledger.drain_owner(0, 7));
+    assert!(!core_gpu::im_va_release(surface, true));
+    assert!(ledger.drain_owner(0, 7));
     let tag = ledger.register().unwrap();
     let scan = ledger.scanout(tag, ggtt::PAGE).unwrap();
     let base = scan.base as u32;
@@ -368,7 +412,7 @@ fn leases_survive_display_and_cancel_only_after_fenced_reset() {
     let next_frame = ledger.submit(RCS, [tag]).unwrap();
     assert!(ledger.present(0, base).is_none());
     assert_eq!(
-        core_gpu::gf_fence_fast_poll(ledger.epoch, RCS, seq, seq + 1),
+        core_gpu::gf_fence_fast_poll(ledger.epoch, RCS, seq, next_frame + 1),
         0
     );
     ledger.advance(RCS, seq).unwrap();
@@ -385,10 +429,12 @@ fn leases_survive_display_and_cancel_only_after_fenced_reset() {
     assert!(ledger.untrack(base, tag));
     assert!(core_gpu::im_va_release(scan, true));
     assert!(ledger.reclaim(tag));
-    for _ in 0..240 {
+    // Grow the BO registry past its initial 256 slots before reset.
+    for _ in 0..256 {
         assert!(ledger.register().is_some());
     }
-    assert!(ledger.register().is_none());
+    ledger.poison();
+    assert!(!ledger.drain_owner(2, 2));
     drop(ledger);
     assert!(Ledger::open(1 << 32, || (false, true)).is_err());
     assert!(Ledger::open(1 << 32, || (true, false)).is_err());

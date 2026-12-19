@@ -1,0 +1,443 @@
+import common.{ OK, INVALID, DEVICE, INDEX, ORDER, CHAIN, power, get, put };
+import virtqueue.{ HvDesc, writable, decode, visit };
+
+// Actions 1/2 check guest read/write access, 3/4 read/write guest bytes,
+// 5/6 read/write one sector, 7/8 receive/transmit console bytes.
+// Complete each action before resuming the vCPU. No host call holds a VM lock.
+@repr(C)
+pub struct HvEvent {
+    pub status: u32 = OK, pub action: u32 = 0u32, pub address: u64 = 0u64, pub length: u64 = 0u64,
+}
+
+struct Queue {
+    size: u64 = 0u64, desc: u64 = 0u64, avail: u64 = 0u64, used: u64 = 0u64,
+    ready: bool = false, next: u16 = 0u16, published: u16 = 0u16,
+}
+
+struct Registers {
+    queues: [Queue; 2], selected: u32 = 0u32, dev: u32 = 0u32, drv: u32 = 0u32,
+    features: [u32; 2], status: u32 = 0u32, irq: u32 = 0u32,
+}
+
+const DESC: u32 = 1u32;
+const AVAIL: u32 = 2u32;
+const USED: u32 = 3u32;
+const END: u32 = 4u32;
+const TABLE: u32 = 5u32;
+const HEAD: u32 = 6u32;
+const CHECK: u32 = 7u32;
+const HEADER: u32 = 8u32;
+const GATHER: u32 = 9u32;
+const SCATTER: u32 = 10u32;
+const DISK_READ: u32 = 11u32;
+const DISK_WRITE: u32 = 12u32;
+const RECEIVE: u32 = 13u32;
+const SEND: u32 = 14u32;
+const STATUS: u32 = 15u32;
+const IDENT: u32 = 16u32;
+const LENGTH: u32 = 17u32;
+const PUBLISH: u32 = 18u32;
+const FLAGS: u32 = 19u32;
+
+struct Stream {
+    index: usize = 0usize, offset: u64 = 0u64, remaining: u64 = 0u64,
+}
+struct Request {
+    head: u16 = 0u16, current: usize = 0usize, count: usize = 0usize,
+    input: Stream, output: Stream, seen: [u64; 4],
+    status_addr: u64 = 0u64, sector: u64 = 0u64, write: bool = false,
+    written: u64 = 0u64, target: usize = 0usize, done: usize = 0usize,
+}
+pub struct Drain {
+    phase: u32 = 0u32, length: u64 = 0u64, index: usize = 0usize, end: u16 = 0u16, loaded: usize = 0usize,
+    table: [HvDesc; 256], order: [usize; 256], req: Request, data: [u8; 512],
+}
+pub linear struct Device {
+    id: u32, sectors: u64, regs: Registers,
+}
+
+fn registers() -> Registers
+ensures(result.irq == 0u32 && result.status == 0u32 && result.selected == 0u32) {
+    return Registers { queues: [Queue { ..default }; 2], features: [0u32; 2], ..default };
+}
+
+fn request(head: u16) -> Request
+ensures(result.head == head && result.count == 0usize && result.current == (head as usize)) {
+    return Request { head: head, current: head as usize, input: Stream { ..default }, output: Stream { ..default },
+        seen: [0u64; 4], ..default };
+}
+
+pub fn device(id: u32, sectors: u64) -> Device
+ensures(result.id == id && result.sectors == sectors && result.regs.status == 0u32) {
+    return Device { id: id, sectors: sectors, regs: registers() };
+}
+
+// Keep the large descriptor snapshots in their VM slot across ownership
+// transitions. Only the current queue size and chain prefix are readable.
+pub fn scratch() -> Drain
+ensures(result.phase == 0u32 && result.loaded == 0usize) {
+    return Drain { table: [HvDesc { ..default }; 256], order: [0usize; 256], req: request(0u16), data: [0u8; 512], ..default };
+}
+
+pub fn detach(own d: Device, inout work: Drain)
+ensures(work.phase == 0u32 && work.loaded == 0usize) {
+    let Device { id: _, sectors: _, regs: _ } = move d;
+    work.phase = 0u32;
+    work.loaded = 0usize;
+    work.req = request(0u16);
+    for i in 0usize..256usize { work.table[i] = HvDesc { ..default }; work.order[i] = 0usize; }
+    for i in 0usize..512usize { work.data[i] = 0u8; }
+}
+
+fn valid(id: u32, i: u32) -> bool
+ensures(result == (i == 0u32 || (i == 1u32 && id == 3u32))) {
+    return i == 0u32 || (i == 1u32 && id == 3u32);
+}
+
+pub fn read_reg(d: Device, a: u32) -> u32
+ensures((a != 8u32 || result == d.id) && (a != 0x60u32 || result == d.regs.irq) && (a != 0x70u32 || result == d.regs.status)) {
+    if a == 0u32 { return 0x74726976u32; }
+    if a == 4u32 { return 2u32; }
+    if a == 8u32 { return d.id; }
+    if a == 12u32 { return 0x414c554du32; }
+    if a == 16u32 && d.regs.dev == 1u32 { return 1u32; }
+    let i = d.regs.selected;
+    if valid(d.id, i) {
+        if a == 0x34u32 { return 256u32; }
+        if a == 0x44u32 && d.regs.queues[i as usize].ready { return 1u32; }
+    }
+    if a == 0x60u32 { return d.regs.irq; }
+    if a == 0x70u32 { return d.regs.status; }
+    if d.id == 2u32 && a == 256u32 { return (d.sectors & 0xffffffffu64) as u32; }
+    if d.id == 2u32 && a == 260u32 { return (d.sectors >> 32u64) as u32; }
+    return 0u32;
+}
+
+fn half(addr: u64, a: u32, v: u32) -> u64
+ensures(((a & 4u32) != 0u32 && (result >> 32u64) == (v as u64)) ||
+    ((a & 4u32) == 0u32 && (result & 0xffffffffu64) == (v as u64))) {
+    let shift = ((a & 4u32) as u64) * 8u64;
+    return (addr & ~(0xffffffffu64 << shift)) | ((v as u64) << shift);
+}
+
+fn configure(inout q: Queue, a: u32, v: u32)
+ensures(a != 0x44u32 || !q.ready || (v == 1u32 && q.size > 0u64 && (q.desc & 15u64) == 0u64 &&
+    (q.avail & 1u64) == 0u64 && (q.used & 3u64) == 0u64)) {
+    if a == 0x44u32 {
+        q.ready = v == 1u32 && q.size != 0u64 && (q.desc & 15u64) == 0u64 && (q.avail & 1u64) == 0u64 && (q.used & 3u64) == 0u64;
+    } else if !q.ready {
+        if a == 0x38u32 { q.size = if v <= 256u32 && power(v as u64) { v as u64 } else { 0u64 }; }
+        if a == 0x80u32 || a == 0x84u32 { q.desc = half(q.desc, a, v); }
+        if a == 0x90u32 || a == 0x94u32 { q.avail = half(q.avail, a, v); }
+        if a == 0xa0u32 || a == 0xa4u32 { q.used = half(q.used, a, v); }
+    }
+}
+
+fn negotiate(inout r: Registers, v: u32)
+ensures(((r.status & 4u32) == 0u32 || (r.status & 11u32) == 11u32) &&
+    ((r.status & 8u32) == 0u32 || (r.features[0] == 0u32 && r.features[1] == 1u32))) {
+    r.status |= v & 0x8fu32;
+    if r.features[0] != 0u32 || r.features[1] != 1u32 || (r.status & 3u32) != 3u32 { r.status &= ~8u32; }
+    if (r.status & 8u32) == 0u32 { r.status &= ~4u32; }
+}
+
+pub fn bad(code: u32) -> HvEvent
+ensures(result.status == code && result.action == 0u32) { return HvEvent { status: code, ..default }; }
+
+// Every data-bearing action fits the shared 512-byte exchange buffer.
+// Access checks may cover an entire ring or an arbitrary descriptor.
+fn issue(inout w: Drain, phase: u32, op: u32, addr: u64, n: u64) -> HvEvent
+requires(op >= 1u32 && op <= 8u32 && (op <= 2u32 || n <= 512u64))
+ensures(result.status == OK && result.address == addr && result.action == op && w.phase == phase && result.length == n && w.length == n) {
+    w.phase = phase; w.length = n;
+    return HvEvent { action: op, address: addr, length: n, ..default };
+}
+
+pub fn write_reg(inout d: Device, inout work: Drain, a: u32, v: u32) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && a == 0x50u32 && result.action == 1u32 && result.length <= 4096u64)) {
+    if work.phase != 0u32 { return bad(INVALID); }
+    let r = inout d.regs;
+    if a == 0x14u32 { r.dev = v; }
+    else if a == 0x24u32 { r.drv = v; }
+    else if a == 0x20u32 {
+        if (r.status & 8u32) == 0u32 && r.drv < 2u32 { r.features[r.drv as usize] = v; }
+    } else if a == 0x30u32 { r.selected = v; }
+    else if a == 0x64u32 { r.irq &= ~v; }
+    else if a == 0x70u32 {
+        if v == 0u32 { r = registers(); } else { negotiate(inout r, v); }
+    } else if a == 0x50u32 {
+        if (r.status & 0xcfu32) == 15u32 && valid(d.id, v) {
+            let q = r.queues[v as usize];
+            if q.ready && q.size > 0u64 && q.size <= 256u64 {
+                work.index = v as usize;
+                return issue(inout work, DESC, 1u32, q.desc, q.size * 16u64);
+            }
+        }
+    } else if valid(d.id, r.selected) { configure(inout r.queues[r.selected as usize], a, v); }
+    return bad(OK);
+}
+
+fn head(inout w: Drain, q: Queue) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action == 3u32 && result.length == 2u64)) {
+    if q.next == w.end { return bad(OK); }
+    if q.size == 0u64 || q.size > 256u64 || q.avail > u64.MAX - (4u64 + q.size * 2u64) { return bad(DEVICE); }
+    return issue(inout w, HEAD, 3u32, q.avail + 4u64 + ((q.next as u64) % q.size) * 2u64, 2u64);
+}
+
+fn check_desc(inout w: Drain, q: Queue) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action <= 2u32 && result.length <= 0xffffffffu64)) {
+    let i = w.req.current;
+    if i >= 256usize || i >= (q.size as usize) { return bad(INDEX); }
+    let d = w.table[i];
+    let code = visit(w.req.seen.as_mut_slice(), i, q.size as usize, d);
+    if code != OK { return bad(code); }
+    return issue(inout w, CHECK, if writable(d) { 2u32 } else { 1u32 }, d.addr, d.length as u64);
+}
+
+// Each piece is a separate guest access, even if a sector crosses descriptors.
+fn piece(inout w: Drain, phase: u32, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && (result.action == 3u32 || result.action == 4u32) && result.length <= 512u64)) {
+    let output = phase == SCATTER;
+    var s = if output { w.req.output } else { w.req.input };
+    let done = w.req.done;
+    if done >= w.req.target || w.req.target > 512usize || buf.len() < 512usize { return bad(DEVICE); }
+    for i in s.index..256usize {
+        if i >= w.req.count { return bad(DEVICE); }
+        let j = w.order[i];
+        if j >= 256usize { return bad(DEVICE); }
+        let d = w.table[j];
+        if writable(d) != output { return bad(DEVICE); }
+        if s.offset == (d.length as u64) { s.offset = 0u64; continue; }
+        if s.offset > (d.length as u64) || s.offset > u64.MAX - d.addr { return bad(DEVICE); }
+        let available = (d.length as u64) - s.offset;
+        let need = (w.req.target - done) as u64;
+        let n = if available < need { available } else { need };
+        if n > s.remaining { return bad(DEVICE); }
+        let addr = d.addr + s.offset;
+        s.index = i;
+        s.offset += n;
+        s.remaining -= n;
+        if output {
+            w.req.output = s;
+            for k in 0usize..(n as usize) { buf[k] = w.data[done + k]; }
+        } else { w.req.input = s; }
+        return issue(inout w, phase, if output { 4u32 } else { 3u32 }, addr, n);
+    }
+    return bad(DEVICE);
+}
+
+fn transfer(inout w: Drain, phase: u32, n: usize, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && (result.action == 3u32 || result.action == 4u32) && result.length <= 512u64)) {
+    w.req.target = n; w.req.done = 0usize;
+    return piece(inout w, phase, buf);
+}
+
+fn publish(inout w: Drain, q: Queue, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action == 4u32 && result.length == 4u64)) {
+    if q.size == 0u64 || q.size > 256u64 || q.used > u64.MAX - (4u64 + q.size * 8u64) { return bad(DEVICE); }
+    let pos = q.used + 4u64 + ((q.published as u64) % q.size) * 8u64;
+    put(buf, 0usize, 4usize, w.req.head as u64);
+    return issue(inout w, IDENT, 4u32, pos, 4u64);
+}
+
+fn status(inout w: Drain, v: u64, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action == 4u32 && result.length == 1u64)) {
+    put(buf, 0usize, 1usize, v);
+    return issue(inout w, STATUS, 4u32, w.req.status_addr, 1u64);
+}
+
+fn sector(inout w: Drain, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action >= 3u32 && result.action <= 5u32 && result.length <= 512u64)) {
+    if w.req.write {
+        if w.req.input.remaining == 0u64 { return status(inout w, 0u64, buf); }
+        return transfer(inout w, GATHER, 512usize, buf);
+    }
+    if w.req.output.remaining == 1u64 { return status(inout w, 0u64, buf); }
+    return issue(inout w, DISK_READ, 5u32, w.req.sector, 512u64);
+}
+
+fn block(inout w: Drain, sectors: u64, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action >= 3u32 && result.action <= 5u32 && result.length <= 512u64)) {
+    let op = get(w.data[..], 0usize, 4usize);
+    let start = get(w.data[..], 8usize, 8usize);
+    w.req.written = 1u64;
+    if op > 1u64 { return status(inout w, 2u64, buf); }
+    let input = w.req.input.remaining;
+    let output = w.req.output.remaining;
+    if output == 0u64 { return bad(DEVICE); }
+    let n = if op == 0u64 { output - 1u64 } else { input };
+    if (n & 511u64) != 0u64 || n >= 0xffffffffu64 || (op == 0u64 && input != 0u64) ||
+    (op == 1u64 && output != 1u64) || start > sectors || n / 512u64 > sectors - start {
+        return status(inout w, 1u64, buf);
+    }
+    w.req.write = op == 1u64; w.req.sector = start;
+    return sector(inout w, buf);
+}
+
+fn transmit(inout w: Drain, q: Queue, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && (result.action == 3u32 || result.action == 4u32) && result.length <= 512u64)) {
+    let n = w.req.input.remaining;
+    if n == 0u64 { return publish(inout w, q, buf); }
+    return transfer(inout w, GATHER, if n > 512u64 { 512usize } else { n as usize }, buf);
+}
+
+fn append(inout w: Drain, q: Queue, disk: bool, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action <= 8u32 && (result.action <= 2u32 || result.length <= 512u64))) {
+    let i = w.req.current;
+    let pos = w.req.count;
+    if i >= 256usize || pos >= 256usize { return bad(DEVICE); }
+    let d = w.table[i];
+    let n = d.length as u64;
+    w.order[pos] = i;
+    w.req.count = pos + 1usize;
+    // Before streaming, output.index is the readable prefix length.
+    if writable(d) {
+        if n > u64.MAX - w.req.output.remaining { return bad(DEVICE); }
+        w.req.output.remaining += n;
+    } else {
+        if pos != w.req.output.index { return bad(ORDER); }
+        if n > u64.MAX - w.req.input.remaining { return bad(DEVICE); }
+        w.req.input.remaining += n;
+        w.req.output.index = pos + 1usize;
+    }
+    if (d.flags & 1u16) != 0u16 {
+        w.req.current = d.next as usize;
+        return check_desc(inout w, q);
+    }
+    if disk {
+        // Find the last nonempty writable descriptor after validating the chain.
+        for j in w.req.output.index..(pos + 1usize) {
+            let k = w.order[j];
+            if k >= 256usize { return bad(DEVICE); }
+            let tail = w.table[k];
+            if tail.length > 0u32 {
+                w.req.current = k;
+            }
+        }
+        let k = w.req.current;
+        if k >= 256usize || w.req.output.remaining == 0u64 { return bad(DEVICE); }
+        let last = w.table[k];
+        if last.length == 0u32 { return bad(DEVICE); }
+        let offset = (last.length as u64) - 1u64;
+        if offset > u64.MAX - last.addr { return bad(DEVICE); }
+        w.req.status_addr = last.addr + offset;
+        return transfer(inout w, HEADER, 16usize, buf);
+    }
+    if w.index == 1usize && w.req.output.index == w.req.count { return transmit(inout w, q, buf); }
+    if w.index != 0usize || w.req.output.index != 0usize { return bad(DEVICE); }
+    let cap = w.req.output.remaining;
+    return issue(inout w, RECEIVE, 7u32, 0u64, if cap < 512u64 { cap } else { 512u64 });
+}
+
+fn complete_piece(inout w: Drain, q: Queue, disk: bool, sectors: u64, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action >= 3u32 && result.action <= 8u32 && result.length <= 512u64)) {
+    let n = w.length as usize;
+    let done = w.req.done;
+    let phase = w.phase;
+    if buf.len() < 512usize || done > 512usize || n > 512usize - done { return bad(DEVICE); }
+    if phase != SCATTER {
+        for i in 0usize..n { w.data[done + i] = buf[i]; }
+    }
+    w.req.done = done + n;
+    if done + n < w.req.target { return piece(inout w, phase, buf); }
+    if phase == HEADER { return block(inout w, sectors, buf); }
+    if phase == SCATTER {
+        if !disk { return publish(inout w, q, buf); }
+        if w.req.written > u64.MAX - 512u64 || w.req.sector == u64.MAX { return bad(DEVICE); }
+        w.req.written += 512u64;
+        w.req.sector += 1u64;
+        return sector(inout w, buf);
+    }
+    if w.req.target > 512usize { return bad(DEVICE); }
+    for i in 0usize..w.req.target { buf[i] = w.data[i]; }
+    if disk { return issue(inout w, DISK_WRITE, 6u32, w.req.sector, 512u64); }
+    return issue(inout w, SEND, 8u32, 0u64, w.req.target as u64);
+}
+
+fn progress(inout w: Drain, inout q: Queue, inout irq: u32, disk: bool, sectors: u64, code: u32, amount: u64, buf: MutSlice[u8]) -> HvEvent
+ensures(result.action == 0u32 || (result.status == OK && result.action <= 8u32 && (result.action <= 2u32 || result.length <= 512u64))) {
+    let phase = w.phase;
+    if code != OK {
+        if phase == DISK_READ || phase == DISK_WRITE { return status(inout w, 1u64, buf); }
+        if phase == CHECK { return bad(CHAIN +% code); }
+        return bad(code);
+    }
+    if buf.len() < 512usize || q.size == 0u64 || q.size > 256u64 { return bad(DEVICE); }
+    if phase == DESC { return issue(inout w, AVAIL, 1u32, q.avail, 4u64 + q.size * 2u64); }
+    if phase == AVAIL { return issue(inout w, USED, 2u32, q.used, 4u64 + q.size * 8u64); }
+    if phase == USED {
+        if q.avail > u64.MAX - 2u64 { return bad(DEVICE); }
+        return issue(inout w, END, 3u32, q.avail + 2u64, 2u64);
+    }
+    let word = (get(buf.as_slice(), 0usize, 2usize) & 65535u64) as u16;
+    if phase == END {
+        if ((word -% q.next) as u64) > q.size { return bad(DEVICE); }
+        if word == q.next { return bad(OK); }
+        w.end = word;
+        w.loaded = 0usize;
+        return issue(inout w, TABLE, 3u32, q.desc, 16u64);
+    }
+    if phase == TABLE {
+        let i = w.loaded;
+        if i >= 256usize { return bad(DEVICE); }
+        w.table[i] = decode(buf.as_slice());
+        w.loaded = i + 1usize;
+        if (w.loaded as u64) == q.size { return head(inout w, q); }
+        let offset = ((i as u64) + 1u64) * 16u64;
+        if q.desc > u64.MAX - offset { return bad(DEVICE); }
+        return issue(inout w, TABLE, 3u32, q.desc + offset, 16u64);
+    }
+    if phase == HEAD { w.req = request(word); return check_desc(inout w, q); }
+    if phase == CHECK { return append(inout w, q, disk, buf); }
+    if phase == HEADER || phase == GATHER || phase == SCATTER {
+        return complete_piece(inout w, q, disk, sectors, buf);
+    }
+    if phase == DISK_READ || phase == RECEIVE {
+        let n = if phase == RECEIVE { amount } else { 512u64 };
+        if n > w.length || n > 512u64 { return bad(DEVICE); }
+        if n == 0u64 { return bad(OK); }
+        if phase == RECEIVE { w.req.written = n; }
+        for i in 0usize..(n as usize) { w.data[i] = buf[i]; }
+        return transfer(inout w, SCATTER, n as usize, buf);
+    }
+    if phase == SEND { return transmit(inout w, q, buf); }
+    if phase == DISK_WRITE {
+        if w.req.sector == u64.MAX { return bad(DEVICE); }
+        w.req.sector += 1u64;
+        return sector(inout w, buf);
+    }
+    if phase == STATUS { return publish(inout w, q, buf); }
+    if q.used > u64.MAX - (4u64 + q.size * 8u64) { return bad(DEVICE); }
+    if phase == IDENT {
+        let pos = q.used + 8u64 + ((q.published as u64) % q.size) * 8u64;
+        put(buf, 0usize, 4usize, w.req.written);
+        return issue(inout w, LENGTH, 4u32, pos, 4u64);
+    }
+    if phase == LENGTH {
+        put(buf, 0usize, 2usize, (q.published as u64) + 1u64);
+        return issue(inout w, PUBLISH, 4u32, q.used + 2u64, 2u64);
+    }
+    if phase == PUBLISH {
+        q.published = q.published +% 1u16;
+        q.next = q.next +% 1u16;
+        return issue(inout w, FLAGS, 3u32, q.avail, 2u64);
+    }
+    if phase == FLAGS {
+        if (word & 1u16) == 0u16 { irq |= 1u32; }
+        return head(inout w, q);
+    }
+    return bad(DEVICE);
+}
+
+// A guest access failure carries its MemoryError code. Any nonzero sector
+// result is an I/O failure. Only RECEIVE uses amount.
+pub fn resume(inout d: Device, inout work: Drain, code: u32, amount: u64, buf: MutSlice[u8]) -> HvEvent
+ensures((result.action == 0u32 || (result.status == OK && result.action <= 8u32 && (result.action <= 2u32 || result.length <= 512u64))) &&
+    (result.status == INVALID || result.status == OK || ((d.regs.status & 64u32) != 0u32 && (d.regs.irq & 2u32) != 0u32))) {
+    let i = work.index;
+    if work.phase == 0u32 || i > 1usize || buf.len() < 512usize || code > 5u32 { return bad(INVALID); }
+    let e = progress(inout work, inout d.regs.queues[i], inout d.regs.irq, d.id == 2u32, d.sectors, code, amount, buf);
+    if e.action == 0u32 { work.phase = 0u32; }
+    if e.status != OK { d.regs.status |= 64u32; d.regs.irq |= 2u32; }
+    return e;
+}

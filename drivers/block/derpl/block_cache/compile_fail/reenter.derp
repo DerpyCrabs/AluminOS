@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ bc_close };
+static HELD: OrderedMutex[usize, 1] = OrderedMutex::[usize, 1].new(1usize);
+// DL4005
+fn reenter() -> u32 can(Alloc, LockLevel <= 1) {
+    return HELD.with::[u32](|inout id| bc_close(id, false));
+}

@@ -1,0 +1,3 @@
+import state.{ BufferLease, Image };
+// DL2001
+fn forge() -> BufferLease { return BufferLease { image: Image { ..default } }; }

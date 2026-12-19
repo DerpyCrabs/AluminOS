@@ -1,0 +1,4 @@
+import elf.{ LoadPlan };
+
+// DL3102
+fn duplicate(own plan: LoadPlan) -> (LoadPlan, LoadPlan) { return (move plan, move plan); }

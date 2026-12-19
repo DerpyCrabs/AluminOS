@@ -1,0 +1,726 @@
+import std.core.math.{ floor_f64 };
+import std.core.storage.{ replace };
+import std.alloc.str.{ StrBuf };
+import unicode.{ graphemes, next_scalar, BidiParagraph, Direction, paragraph_direction, needs_bidi };
+import std.core.text.{ Utf8, slice_eq };
+import std.core.float.{ f32_to_bits };
+import fonts.{ Fonts, FontError, GlyphBitmap, FT_LOAD_COLOR };
+import scene.{ TextWidth, TextRequest, MeasuredText, TextRun, Point, Size, GlyphPlacement, ClusterRange, LineMetrics, FontWeight, ColorRgba };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ is_valid_utf8 };
+
+// Shared by glyph damage, CPU composition and Vulkan atlas lookup.
+// Floor before extracting the fraction so left overhangs work at negative x.
+pub struct GlyphOrigin { pub x: i32, pub phase: u8 }
+pub fn glyph_origin(x: f32) -> GlyphOrigin {
+    let q = floor_f64(x as f64 * 4.0 + 0.5);
+    let whole = floor_f64(q * 0.25);
+    return GlyphOrigin { x: whole as i32, phase: (q - whole * 4.0) as u8 };
+}
+
+@repr(C)
+struct Info { id: u32, mask: u32, cluster: u32, a: u32, b: u32 }
+@repr(C)
+struct Pos { x: i32, y: i32, dx: i32, dy: i32, extra: u32 }
+@extern("C") fn hb_ft_font_create_referenced(face: *mut u8) -> *mut u8;
+@extern("C") fn hb_ft_font_set_load_flags(font: *mut u8, flags: i32);
+@extern("C") fn hb_buffer_set_content_type(buf: *mut u8, kind: i32);
+@extern("C") fn hb_buffer_add(buf: *mut u8, cp: u32, cluster: u32);
+@extern("C") fn hb_font_destroy(font: *mut u8);
+@extern("C") fn hb_buffer_create() -> *mut u8;
+@extern("C") fn hb_buffer_reset(buf: *mut u8);
+@extern("C") fn hb_buffer_destroy(buf: *mut u8);
+@extern("C") fn hb_buffer_add_utf8(buf: *mut u8, text: *u8, n: i32, start: u32, len: i32);
+@extern("C") fn hb_buffer_guess_segment_properties(buf: *mut u8);
+@extern("C") fn hb_buffer_set_direction(buf: *mut u8, direction: i32);
+@extern("C") fn hb_buffer_reverse_clusters(buf: *mut u8);
+@extern("C") fn hb_shape(font: *mut u8, buf: *mut u8, features: *u8, n: u32);
+@extern("C") fn hb_buffer_get_glyph_infos(buf: *mut u8, n: *mut u32) -> *Info;
+@extern("C") fn hb_buffer_get_glyph_positions(buf: *mut u8, n: *mut u32) -> *Pos;
+
+struct Run { g: usize, c: usize, l: usize, ng: usize, nc: usize, nl: usize }
+struct Pen { x: f32, y: f32, width: f32, start: usize, line: usize, limit: f32, height: f32, base: f32 }
+
+const MAX_CACHE_ENTRIES: usize = 256usize;
+const SHAPE_INDEX_CAP: usize = 512usize;
+const SHAPE_INDEX_MASK: usize = 511usize;
+const MAX_CACHE_GLYPHS: usize = 32768usize;
+const MAX_CACHE_TEXT_BYTES: usize = 4096usize;
+
+struct ShapeKey {
+    hash: u64,
+    weight: FontWeight,
+    size_bits: u32,
+    line_height_bits: u32,
+    tracking_bits: u32,
+    scale_bits: u32,
+    width_tag: u8,
+    width_bits: u32,
+    ellipsis_bits: u32,
+    italic: bool,
+    tabular_nums: bool,
+    wrap: bool,
+    ellipsis: bool,
+}
+
+struct CacheEntry {
+    key: ShapeKey,
+    text_start: usize,
+    text_end: usize,
+    g0: usize,
+    ng: usize,
+    c0: usize,
+    nc: usize,
+    l0: usize,
+    nl: usize,
+    size: Size,
+    first_baseline: f32,
+    last_baseline: f32,
+    last_used: u64,
+}
+
+fn fnv_u64(h: u64, v: u64) -> u64 {
+    return (h ^ v) *% 1099511628211u64;
+}
+
+fn shape_key_ext(q: TextRequest, ellipsis: bool, ellipsis_width: f32) -> ShapeKey {
+    let w_tag: u8 = match q.width {
+        TextWidth.MinContent => 0u8,
+        TextWidth.MaxContent => 1u8,
+        TextWidth.Definite(_) => 2u8,
+    };
+    let w_bits: u32 = match q.width {
+        TextWidth.Definite(w) => f32_to_bits(w),
+        _ => 0u32,
+    };
+    let e_bits: u32 = if ellipsis { f32_to_bits(ellipsis_width) } else { 0u32 };
+    let weight_code: u64 = match q.style.weight {
+        FontWeight.Regular => 0u64,
+        FontWeight.Medium => 1u64,
+        FontWeight.SemiBold => 2u64,
+        FontWeight.Bold => 3u64,
+    };
+    let size_bits = f32_to_bits(q.style.size);
+    let lh_bits = f32_to_bits(q.style.line_height);
+    let tr_bits = f32_to_bits(q.style.tracking);
+    let sc_bits = f32_to_bits(q.scale);
+    var h = 14695981039346656037u64;
+    h = fnv_u64(h, weight_code);
+    h = fnv_u64(h, size_bits as u64);
+    h = fnv_u64(h, lh_bits as u64);
+    h = fnv_u64(h, tr_bits as u64);
+    h = fnv_u64(h, sc_bits as u64);
+    h = fnv_u64(h, w_tag as u64);
+    h = fnv_u64(h, w_bits as u64);
+    h = fnv_u64(h, e_bits as u64);
+    h = fnv_u64(h, if q.style.tabular_nums { 1u64 } else { 0u64 });
+    h = fnv_u64(h, if q.style.italic { 1u64 } else { 0u64 });
+    h = fnv_u64(h, if q.wrap { 1u64 } else { 0u64 });
+    h = fnv_u64(h, if ellipsis { 1u64 } else { 0u64 });
+    for b in q.text {
+        h = fnv_u64(h, b as u64);
+    }
+    return ShapeKey {
+        hash: h,
+        weight: q.style.weight,
+        size_bits: size_bits,
+        line_height_bits: lh_bits,
+        tracking_bits: tr_bits,
+        scale_bits: sc_bits,
+        width_tag: w_tag,
+        width_bits: w_bits,
+        ellipsis_bits: e_bits,
+        italic: q.style.italic,
+        tabular_nums: q.style.tabular_nums,
+        wrap: q.wrap,
+        ellipsis: ellipsis,
+    };
+}
+
+fn shape_key(q: TextRequest) -> ShapeKey {
+    return shape_key_ext(q, false, 0.0);
+}
+
+pub linear struct TextEngine {
+    fonts: Fonts, hb_buf: *mut u8, runs: Vec[Run], glyphs: Vec[GlyphPlacement], clusters: Vec[ClusterRange], lines: Vec[LineMetrics], generation: u64,
+    cache_entries: Vec[CacheEntry], cache_idx: Vec[u16], cache_bytes: Vec[u8], cache_glyphs: Vec[GlyphPlacement], cache_clusters: Vec[ClusterRange], cache_lines: Vec[LineMetrics],
+    cache_clock: u64, hits: u64, misses: u64,
+    pub scratch: Vec[ColorRgba],
+    pub shadow_a: Vec[f32],
+    pub shadow_tmp: Vec[f32],
+}
+impl TextEngine {
+    pub fn new() -> Result[TextEngine, FontError] can(Alloc, Ffi) {
+        let f = try Fonts.new();
+        errdefer (move f).dispose();
+        let hb_buf = hb_buffer_create();
+        ensure(!ptr_is_null(hb_buf), FontError.Shape);
+        errdefer hb_buffer_destroy(hb_buf);
+        let cidx = try Vec::[u16].filled(SHAPE_INDEX_CAP, 0u16) else |e| return Err(FontError.Allocation);
+        return Ok(TextEngine {
+                fonts: move f, hb_buf: hb_buf, runs: Vec::[Run].new(), glyphs: Vec::[GlyphPlacement].new(),
+                clusters: Vec::[ClusterRange].new(), lines: Vec::[LineMetrics].new(), generation: 1u64,
+                cache_entries: Vec::[CacheEntry].new(), cache_idx: move cidx, cache_bytes: Vec::[u8].new(),
+                cache_glyphs: Vec::[GlyphPlacement].new(), cache_clusters: Vec::[ClusterRange].new(),
+                cache_lines: Vec::[LineMetrics].new(), cache_clock: 0u64, hits: 0u64, misses: 0u64,
+                scratch: Vec::[ColorRgba].new(), shadow_a: Vec::[f32].new(), shadow_tmp: Vec::[f32].new(),
+            });
+    }
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let TextEngine { fonts, hb_buf, runs, glyphs, clusters, lines, generation: _,
+            cache_entries, cache_idx, cache_bytes, cache_glyphs, cache_clusters, cache_lines,
+            cache_clock: _, hits: _, misses: _, scratch, shadow_a, shadow_tmp } = move self;
+        if !ptr_is_null(hb_buf) { hb_buffer_destroy(hb_buf); }
+        (move fonts).dispose();
+        (move runs).dispose();
+        (move glyphs).dispose();
+        (move clusters).dispose();
+        (move lines).dispose();
+        (move cache_entries).dispose();
+        (move cache_idx).dispose();
+        (move cache_bytes).dispose();
+        (move cache_glyphs).dispose();
+        (move cache_clusters).dispose();
+        (move cache_lines).dispose();
+        (move scratch).dispose();
+        (move shadow_a).dispose();
+        (move shadow_tmp).dispose();
+    }
+    // Call only after all frame submissions referencing these runs retire.
+    // Preserves the persistent bounded shaping cache across frames.
+    pub fn reset(inout self) {
+        self.runs.clear(); self.clusters.clear(); self.glyphs.clear(); self.lines.clear(); self.generation += 1u64;
+    }
+    pub fn clear_cache(inout self) {
+        self.cache_entries.clear();
+        let tbl = self.cache_idx.as_mut_slice();
+        for s in 0usize..SHAPE_INDEX_CAP { tbl[s] = 0u16; }
+        self.cache_bytes.clear();
+        self.cache_glyphs.clear();
+        self.cache_clusters.clear();
+        self.cache_lines.clear();
+        self.cache_clock = 0u64;
+    }
+    fn rebuild_shape_index(inout self) {
+        let tbl = self.cache_idx.as_mut_slice();
+        for s in 0usize..SHAPE_INDEX_CAP { tbl[s] = 0u16; }
+        let entries = self.cache_entries.as_slice();
+        for i in 0usize..entries.len() {
+            var slot = (entries[i].key.hash as usize) & SHAPE_INDEX_MASK;
+            while tbl[slot] != 0u16 { slot = (slot + 1usize) & SHAPE_INDEX_MASK; }
+            tbl[slot] = (i + 1usize) as u16;
+        }
+    }
+    pub fn cache_hits(self) -> u64 { return self.hits; }
+    pub fn cache_misses(self) -> u64 { return self.misses; }
+    pub fn cache_len(self) -> usize { return self.cache_entries.len(); }
+    fn find_cached(self, key: ShapeKey, text: Slice[u8]) -> Option[usize] {
+        var slot = (key.hash as usize) & SHAPE_INDEX_MASK;
+        let tbl = self.cache_idx.as_slice();
+        let entries = self.cache_entries.as_slice();
+        while tbl[slot] != 0u16 {
+            let i = (tbl[slot] - 1u16) as usize;
+            let e = entries[i];
+            if e.key == key && (e.text_end - e.text_start) == text.len() &&
+            slice_eq(self.cache_bytes.as_slice()[e.text_start..e.text_end], text) {
+                return Some(i);
+            }
+            slot = (slot + 1usize) & SHAPE_INDEX_MASK;
+        }
+        return None;
+    }
+    fn evict_cache(inout self) can(Alloc) {
+        // Generation/LRU eviction: keep the most recently used half of entries and compact storage.
+        let count = self.cache_entries.len();
+        if count == 0usize { return; }
+        var min_used = self.cache_entries.as_slice()[0].last_used;
+        var max_used = min_used;
+        for e in self.cache_entries.as_slice() {
+            if e.last_used < min_used { min_used = e.last_used; }
+            if e.last_used > max_used { max_used = e.last_used; }
+        }
+        let cutoff = min_used + (max_used - min_used) / 2u64;
+        var next_entries = Vec::[CacheEntry].new();
+        var next_bytes = Vec::[u8].new();
+        var next_glyphs = Vec::[GlyphPlacement].new();
+        var next_clusters = Vec::[ClusterRange].new();
+        var next_lines = Vec::[LineMetrics].new();
+        var ok = true;
+        for e in self.cache_entries.as_slice() {
+            if e.last_used <= cutoff { continue; }
+            let ts = next_bytes.len();
+            if next_bytes.extend_from_slice(self.cache_bytes.as_slice()[e.text_start..e.text_end]) != Ok(()) { ok = false; break; }
+            let te = next_bytes.len();
+            let g0 = next_glyphs.len();
+            if next_glyphs.extend_from_slice(self.cache_glyphs.as_slice()[e.g0..e.ng]) != Ok(()) { ok = false; break; }
+            let ng = next_glyphs.len();
+            let c0 = next_clusters.len();
+            if next_clusters.extend_from_slice(self.cache_clusters.as_slice()[e.c0..e.nc]) != Ok(()) { ok = false; break; }
+            let nc = next_clusters.len();
+            let l0 = next_lines.len();
+            if next_lines.extend_from_slice(self.cache_lines.as_slice()[e.l0..e.nl]) != Ok(()) { ok = false; break; }
+            let nl = next_lines.len();
+            if next_entries.push(CacheEntry {
+                    key: e.key, text_start: ts, text_end: te,
+                    g0: g0, ng: ng, c0: c0, nc: nc, l0: l0, nl: nl,
+                    size: e.size, first_baseline: e.first_baseline, last_baseline: e.last_baseline,
+                    last_used: e.last_used,
+                }) != Ok(()) { ok = false; break; }
+        }
+        if !ok {
+            (move next_entries).dispose();
+            (move next_bytes).dispose();
+            (move next_glyphs).dispose();
+            (move next_clusters).dispose();
+            (move next_lines).dispose();
+            self.clear_cache();
+            return;
+        }
+        let old_entries = replace::[Vec[CacheEntry]](inout self.cache_entries, move next_entries);
+        let old_bytes = replace::[Vec[u8]](inout self.cache_bytes, move next_bytes);
+        let old_glyphs = replace::[Vec[GlyphPlacement]](inout self.cache_glyphs, move next_glyphs);
+        let old_clusters = replace::[Vec[ClusterRange]](inout self.cache_clusters, move next_clusters);
+        let old_lines = replace::[Vec[LineMetrics]](inout self.cache_lines, move next_lines);
+        (move old_entries).dispose();
+        (move old_bytes).dispose();
+        (move old_glyphs).dispose();
+        (move old_clusters).dispose();
+        (move old_lines).dispose();
+        self.rebuild_shape_index();
+    }
+    pub fn lookup(self, id: u64) -> Option[TextRun] {
+        if id >> 32u64 != self.generation { return None; }
+        let r = match self.runs.get((id & 0xffffffffu64) as usize) { Some(v) => v, None => return None };
+        return Some(TextRun { glyphs: self.glyphs.as_slice()[r.g..r.ng], clusters: self.clusters.as_slice()[r.c..r.nc], lines: self.lines.as_slice()[r.l..r.nl] });
+    }
+    pub fn raster(inout self, face: u64, glyph: u32, size: f32) -> Result[GlyphBitmap, FontError] can(Alloc, Ffi) {
+        return self.fonts.raster(face, glyph, size);
+    }
+    pub fn raster_phase(inout self, face: u64, glyph: u32, size: f32, phase: u8) -> Result[GlyphBitmap, FontError] can(Alloc, Ffi) {
+        return self.fonts.raster_phase(face, glyph, size, phase);
+    }
+    fn newline(inout self, inout p: Pen, end: usize) -> Result[(), FontError] can(Alloc) {
+        try self.lines.push(LineMetrics { start_byte: p.start,
+                end_byte: end,
+                baseline: p.y + p.base,
+                ascent: p.base,
+                descent: p.height - p.base,
+                width: p.x, ..default }) else |e| return Err(FontError.Allocation);
+        if p.x > p.width { p.width = p.x; }
+        p.x = 0.0; p.y += p.height; p.line += 1usize; p.start = end;
+        return Ok(());
+    }
+    fn shape(inout self, q: TextRequest, id: u64, start: usize, end: usize, rtl: bool, g0: usize, c0: usize, inout p: Pen) -> Result[(), FontError] can(Alloc, Ffi) {
+        let face = try self.fonts.sized(id, q.style.size * q.scale);
+        let font = face.hb;
+        let buf = self.hb_buf;
+        hb_buffer_reset(buf);
+        if q.text[start] == 9u8 {
+            hb_buffer_set_content_type(buf, 1i32);
+            hb_buffer_add(buf, 32u32, start as u32);
+        } else {
+            trust(RawPtr) { hb_buffer_add_utf8(buf, raw_ptr(q.text[0]), q.text.len() as i32, start as u32, (end - start) as i32); }
+        }
+        hb_buffer_set_direction(buf, if rtl { 5i32 } else { 4i32 });
+        hb_buffer_guess_segment_properties(buf);
+        // hb_feature_t for OpenType 'tnum' on the entire logical run.
+        if q.style.tabular_nums {
+            let feature = [0x746e756du32, 1u32, 0u32, 0xffffffffu32];
+            trust(RawPtr) { hb_shape(font, buf, raw_ptr(feature[0usize]) as *u8, 1u32); }
+        } else { hb_shape(font, buf, null_ptr::[u8](), 0u32); }
+        // Wrap in logical order, keeping the glyphs inside a cluster intact.
+        if rtl { hb_buffer_reverse_clusters(buf); }
+        var n = 0u32;
+        let records = trust(RawPtr) { hb_buffer_get_glyph_infos(buf, raw_mut(inout n)) };
+        ensure(n > 0u32 && !ptr_is_null(records), FontError.Shape);
+        let info = trust(RawPtr) { slice_from_raw(records, n as usize) };
+        let positions = trust(RawPtr) { hb_buffer_get_glyph_positions(buf, raw_mut(inout n)) };
+        ensure(!ptr_is_null(positions), FontError.Shape);
+        let pos = trust(RawPtr) { slice_from_raw(positions, n as usize) };
+        ensure(info.len() == pos.len() && info.len() > 0usize, FontError.Shape);
+        let unit = face.scale / (64.0 * q.scale);
+        var i = 0usize;
+        while i < info.len() {
+            let at = info[i].cluster as usize;
+            var j = i;
+            var advance = q.style.tracking;
+            while j < info.len() && info[j].cluster == info[i].cluster { advance += (pos[j].x as f32) * unit; j += 1usize; }
+            let stop = if j < info.len() { info[j].cluster as usize } else { end };
+            // Look ahead at word starts. If an entire word exceeds a definite
+            // width, fall back to HarfBuzz cluster boundaries within that word.
+            let min_content = q.wrap && q.width == TextWidth.MinContent;
+            let word_start = at > 0usize && (q.text[at - 1usize] == 32u8 || q.text[at - 1usize] == 45u8);
+            var needed = advance;
+            if word_start && p.x > 0.0 && q.wrap {
+                var next = j;
+                while next < info.len() {
+                    let byte = q.text[info[next].cluster];
+                    if byte == 32u8 { break; }
+                    if info[next].cluster != info[next - 1usize].cluster { needed += q.style.tracking; }
+                    needed += (pos[next].x as f32) * unit;
+                    next += 1usize;
+                    // A hyphen belongs to the preceding word. Include its
+                    // full cluster when checking whether that word fits.
+                    if byte == 45u8 && (next == info.len() || info[next].cluster != info[next - 1usize].cluster) { break; }
+                }
+            }
+            let cjk = q.text[at] >= 227u8 && q.text[at] <= 233u8;
+            if p.x > 0.0 && ((min_content && (word_start || cjk)) || (!min_content && p.x + needed > p.limit)) {
+                try self.newline(inout p, at);
+            }
+            let x = p.x;
+            let first = self.glyphs.len() - g0;
+            for k in i..j {
+                let a = (pos[k].x as f32) * unit;
+                try self.glyphs.push(GlyphPlacement { face_id: id, glyph_id: info[k].id, cluster: self.clusters.len() - c0,
+                        position: Point { x: p.x + (pos[k].dx as f32) * unit, y: p.y + p.base - (pos[k].dy as f32) * unit },
+                        advance: Point { x: a, y: 0.0 }, size: q.style.size }) else |e| return Err(FontError.Allocation);
+                p.x += a;
+            }
+            p.x += q.style.tracking;
+            try self.clusters.push(ClusterRange { start_byte: at, end_byte: stop, first_glyph: first, glyph_count: j - i, line: p.line,
+                    leading_x: if rtl { p.x } else { x }, trailing_x: if rtl { x } else { p.x }, rtl: rtl, caret_x: x }) else |e| return Err(FontError.Allocation);
+            i = j;
+        }
+        return Ok(());
+    }
+    fn paragraph(inout self, q: TextRequest, text: Utf8, begin: usize, end: usize, levels: Slice[i8],
+        g: usize, c: usize, inout p: Pen) -> Result[(), FontError] can(Alloc, Ffi) {
+        var at = begin;
+        var start = begin;
+        var face = 0u64;
+        var level = 0i8;
+        var index = 0usize;
+        while at < end {
+            let prev = at;
+            let cp = match next_scalar(text, inout at) { Some(v) => v, None => return Err(FontError.Invalid) };
+            let control = cp == 0x61cu32 || (cp >= 0x200bu32 && cp <= 0x200fu32) || (cp >= 0x202au32 && cp <= 0x202eu32)
+            || (cp >= 0x2060u32 && cp <= 0x2069u32) || (cp >= 0xfe00u32 && cp <= 0xfe0fu32);
+            let variation = if at + 2usize < end && q.text[at] == 0xefu8 && q.text[at + 1usize] == 0xb8u8 { q.text[at + 2usize] } else { 0u8 };
+            let emoji = variation == 0x8fu8 || (variation != 0x8eu8 && cp >= 0x1f000u32 && cp <= 0x1faffu32);
+            let id = if control { face } else {
+                try self.fonts.resolve(q.style.weight, q.style.italic, if cp == 9u32 { 32u32 } else { cp }, emoji)
+            };
+            let next = if levels.is_empty() { 0i8 } else { levels[index] };
+            if prev > start && (id != face || next != level || cp == 9u32 || q.text[start] == 9u8) {
+                try self.shape(q, face, start, prev, (level & 1i8) != 0i8, g, c, inout p);
+                start = prev;
+            }
+            face = id;
+            level = next;
+            index += 1usize;
+        }
+        if end > start { try self.shape(q, face, start, end, (level & 1i8) != 0i8, g, c, inout p); }
+        return self.newline(inout p, end);
+    }
+
+    // Keep clusters and their byte ranges in logical order. Only coordinates
+    // change. Each HarfBuzz cluster occupies one slot even for a ligature.
+    fn arrange_bidi(inout self, q: TextRequest, inout para: BidiParagraph, rtl: bool,
+        g: usize, first: usize, lines: usize) -> Result[(), FontError] can(Alloc, Ffi) {
+        var owners = Vec::[usize].new();
+        defer (move owners).dispose();
+        try owners.reserve(para.levels().len()) else |e| return Err(FontError.Allocation);
+        var ci = first;
+        for li in lines..self.lines.len() {
+            var line = self.lines.as_slice()[li];
+            let width = match q.width { Definite(w) => w, _ => line.width };
+            line.rtl = rtl;
+            line.bidi = true;
+            if rtl && width > line.width { line.left = width - line.width; }
+            let _ = self.lines.set(li, line);
+            let from = owners.len();
+            let begin = ci;
+            while ci < self.clusters.len() {
+                let c = self.clusters.as_slice()[ci];
+                if c.start_byte >= line.end_byte { break; }
+                for b in q.text[c.start_byte..c.end_byte] {
+                    if (b & 192u8) != 128u8 { try owners.push(ci) else |e| return Err(FontError.Allocation); }
+                }
+                ci += 1usize;
+            }
+            try para.reorder_line(owners.len()) else |e| return Err(FontError.Shape);
+            var x = line.left;
+            var last = ci;
+            for k in from..owners.len() {
+                let logical = para.logical_at(k);
+                let idx = owners.as_slice()[logical];
+                if idx == last { continue; }
+                last = idx;
+                var c = self.clusters.as_slice()[idx];
+                let left = if c.rtl { c.trailing_x } else { c.leading_x };
+                let right = if c.rtl { c.leading_x } else { c.trailing_x };
+                for j in 0usize..c.glyph_count {
+                    let gi = g + c.first_glyph + j;
+                    var glyph = self.glyphs.as_slice()[gi];
+                    glyph.position.x += x - left;
+                    let _ = self.glyphs.set(gi, glyph);
+                }
+                c.rtl = (para.level(logical) & 1u8) != 0u8;
+                let next = x + (right - left);
+                c.leading_x = if c.rtl { next } else { x };
+                c.trailing_x = if c.rtl { x } else { next };
+                let _ = self.clusters.set(idx, c);
+                x = next;
+            }
+            // At a direction change the primary caret belongs to the enclosing run.
+            for j in begin..ci {
+                var c = self.clusters.as_slice()[j];
+                if j == begin { c.caret_x = if rtl { line.left + line.width } else { line.left }; }
+                else {
+                    let prev = self.clusters.as_slice()[j - 1usize];
+                    let enclosing_rtl = prev.leading_x > c.leading_x;
+                    c.caret_x = if prev.rtl == c.rtl || prev.rtl == enclosing_rtl { prev.trailing_x } else { c.leading_x };
+                }
+                let _ = self.clusters.set(j, c);
+            }
+        }
+        return Ok(());
+    }
+
+    fn materialize_cached(inout self, idx: usize) -> Result[MeasuredText, FontError] can(Alloc) {
+        let g = self.glyphs.len(); let c = self.clusters.len(); let l = self.lines.len();
+        errdefer { self.glyphs.truncate(g); self.clusters.truncate(c); self.lines.truncate(l); }
+        self.cache_clock += 1u64;
+        self.hits += 1u64;
+        var entry = self.cache_entries.as_slice()[idx];
+        entry.last_used = self.cache_clock;
+        let _ = self.cache_entries.set(idx, entry);
+        try self.glyphs.extend_from_slice(self.cache_glyphs.as_slice()[entry.g0..entry.ng]) else |e| return Err(FontError.Allocation);
+        try self.clusters.extend_from_slice(self.cache_clusters.as_slice()[entry.c0..entry.nc]) else |e| return Err(FontError.Allocation);
+        try self.lines.extend_from_slice(self.cache_lines.as_slice()[entry.l0..entry.nl]) else |e| return Err(FontError.Allocation);
+        let id = (self.generation << 32u64) | (self.runs.len() as u64);
+        try self.runs.push(Run { g: g, c: c, l: l, ng: self.glyphs.len(), nc: self.clusters.len(), nl: self.lines.len() }) else |e| return Err(FontError.Allocation);
+        return Ok(MeasuredText { size: entry.size, first_baseline: entry.first_baseline, last_baseline: entry.last_baseline, run_id: id });
+    }
+
+    fn store_cached_run(inout self, key: ShapeKey, text: Slice[u8], measured: MeasuredText) can(Alloc) {
+        if text.len() > MAX_CACHE_TEXT_BYTES { return; }
+        let run_idx = (measured.run_id & 0xffffffffu64) as usize;
+        if run_idx >= self.runs.len() { return; }
+        let r = self.runs.as_slice()[run_idx];
+        if self.cache_entries.len() >= MAX_CACHE_ENTRIES || self.cache_glyphs.len() + (r.ng - r.g) > MAX_CACHE_GLYPHS {
+            self.evict_cache();
+        }
+        let ts = self.cache_bytes.len();
+        let cg0 = self.cache_glyphs.len();
+        let cc0 = self.cache_clusters.len();
+        let cl0 = self.cache_lines.len();
+        if self.cache_bytes.extend_from_slice(text) == Ok(()) &&
+        self.cache_glyphs.extend_from_slice(self.glyphs.as_slice()[r.g..r.ng]) == Ok(()) &&
+        self.cache_clusters.extend_from_slice(self.clusters.as_slice()[r.c..r.nc]) == Ok(()) &&
+        self.cache_lines.extend_from_slice(self.lines.as_slice()[r.l..r.nl]) == Ok(()) {
+            self.cache_clock += 1u64;
+            let new_idx = self.cache_entries.len();
+            if self.cache_entries.push(CacheEntry {
+                    key: key, text_start: ts, text_end: self.cache_bytes.len(),
+                    g0: cg0, ng: self.cache_glyphs.len(),
+                    c0: cc0, nc: self.cache_clusters.len(),
+                    l0: cl0, nl: self.cache_lines.len(),
+                    size: measured.size, first_baseline: measured.first_baseline, last_baseline: measured.last_baseline,
+                    last_used: self.cache_clock,
+                }) == Ok(()) {
+                var slot = (key.hash as usize) & SHAPE_INDEX_MASK;
+                let tbl = self.cache_idx.as_mut_slice();
+                while tbl[slot] != 0u16 { slot = (slot + 1usize) & SHAPE_INDEX_MASK; }
+                tbl[slot] = (new_idx + 1usize) as u16;
+            } else {
+                self.cache_bytes.truncate(ts);
+                self.cache_glyphs.truncate(cg0);
+                self.cache_clusters.truncate(cc0);
+                self.cache_lines.truncate(cl0);
+            }
+        } else {
+            self.cache_bytes.truncate(ts);
+            self.cache_glyphs.truncate(cg0);
+            self.cache_clusters.truncate(cc0);
+            self.cache_lines.truncate(cl0);
+        }
+    }
+
+    // Keep the original label in the element tree for accessibility. Only
+    // the shaped run changes, including kerning at the new last character.
+    pub fn ellipsize(inout self, q: TextRequest, width: f32) -> Result[MeasuredText, FontError] can(Alloc, Ffi) {
+        var line = q;
+        line.wrap = false;
+        line.width = TextWidth.MaxContent;
+        let ekey = shape_key_ext(line, true, width);
+        if q.text.len() <= MAX_CACHE_TEXT_BYTES {
+            if let Some(idx) = self.find_cached(ekey, q.text) {
+                return self.materialize_cached(idx);
+            }
+        }
+        for i in 0usize..q.text.len() {
+            if q.text[i] == 10u8 || q.text[i] == 13u8 { line.text = q.text[..i]; break; }
+        }
+        let full = try self.measure(line);
+        if full.size.width <= width && line.text.len() == q.text.len() {
+            self.store_cached_run(ekey, q.text, full);
+            return Ok(full);
+        }
+        var dots = line;
+        dots.text = "…";
+        let mark = try self.measure(dots);
+        if mark.size.width > width {
+            dots.text = "";
+            let empty = try self.measure(dots);
+            self.store_cached_run(ekey, q.text, empty);
+            return Ok(empty);
+        }
+        let bytes = match Utf8.checked(line.text) { Some(v) => v, None => return Err(FontError.Invalid) };
+        var cut = 0usize;
+        if let Some(run) = self.lookup(full.run_id) {
+            var room = width - mark.size.width;
+            for c in run.clusters {
+                let advance = c.trailing_x - c.leading_x;
+                room -= if advance < 0.0 { -advance } else { advance };
+                if room < 0.0 { break; }
+                cut = c.end_byte;
+            }
+        }
+        var end = 0usize;
+        var previous = 0usize;
+        try graphemes(bytes, |a, b| { if b <= cut { end = b; previous = a; } }) else |e| return Err(FontError.Shape);
+        var label = StrBuf.new();
+        defer (move label).dispose();
+        for attempt in 0usize..2usize {
+            if end == 0usize { break; }
+            label.clear();
+            try label.push_slice(line.text[..end]) else |e| return Err(FontError.Allocation);
+            try label.push_slice("…") else |e| return Err(FontError.Allocation);
+            var clipped = line;
+            clipped.text = label.as_slice();
+            let fit = try self.measure(clipped);
+            if fit.size.width <= width {
+                self.store_cached_run(ekey, q.text, fit);
+                return Ok(fit);
+            }
+            end = previous;
+        }
+        self.store_cached_run(ekey, q.text, mark);
+        return Ok(mark);
+    }
+
+    // Zero-copy size probes for layout passes: return cached Size without copying
+    // glyphs/clusters/lines into frame arenas, and truncate temporary arenas on miss.
+    pub fn measure_size(inout self, q: TextRequest) -> Result[Size, FontError] can(Alloc, Ffi) {
+        ensure(q.text.len() <= 2147483647usize && q.scale > 0.0 && q.style.size > 0.0, FontError.Invalid);
+        let key = shape_key(q);
+        if q.text.len() <= MAX_CACHE_TEXT_BYTES {
+            if let Some(idx) = self.find_cached(key, q.text) {
+                self.cache_clock += 1u64;
+                self.hits += 1u64;
+                var entry = self.cache_entries.as_slice()[idx];
+                entry.last_used = self.cache_clock;
+                let _ = self.cache_entries.set(idx, entry);
+                return Ok(entry.size);
+            }
+        }
+        let g = self.glyphs.len(); let c = self.clusters.len(); let l = self.lines.len(); let r = self.runs.len();
+        let m = try self.measure(q);
+        self.glyphs.truncate(g); self.clusters.truncate(c); self.lines.truncate(l); self.runs.truncate(r);
+        return Ok(m.size);
+    }
+
+    pub fn ellipsize_size(inout self, q: TextRequest, width: f32) -> Result[Size, FontError] can(Alloc, Ffi) {
+        var line = q;
+        line.wrap = false;
+        line.width = TextWidth.MaxContent;
+        let ekey = shape_key_ext(line, true, width);
+        if q.text.len() <= MAX_CACHE_TEXT_BYTES {
+            if let Some(idx) = self.find_cached(ekey, q.text) {
+                self.cache_clock += 1u64;
+                self.hits += 1u64;
+                var entry = self.cache_entries.as_slice()[idx];
+                entry.last_used = self.cache_clock;
+                let _ = self.cache_entries.set(idx, entry);
+                return Ok(entry.size);
+            }
+        }
+        let g = self.glyphs.len(); let c = self.clusters.len(); let l = self.lines.len(); let r = self.runs.len();
+        let m = try self.ellipsize(q, width);
+        self.glyphs.truncate(g); self.clusters.truncate(c); self.lines.truncate(l); self.runs.truncate(r);
+        return Ok(m.size);
+    }
+
+    pub fn measure(inout self, q: TextRequest) -> Result[MeasuredText, FontError] can(Alloc, Ffi) {
+        ensure(q.text.len() <= 2147483647usize && q.scale > 0.0 && q.style.size > 0.0, FontError.Invalid);
+        let key = shape_key(q);
+        if q.text.len() <= MAX_CACHE_TEXT_BYTES {
+            if let Some(idx) = self.find_cached(key, q.text) {
+                return self.materialize_cached(idx);
+            }
+        }
+        let validated = match Utf8.checked(q.text) { Some(v) => v, None => return Err(FontError.Invalid) };
+        let g = self.glyphs.len(); let c = self.clusters.len(); let l = self.lines.len();
+        errdefer { self.glyphs.truncate(g); self.clusters.truncate(c); self.lines.truncate(l); }
+        self.misses += 1u64;
+        let h = if q.style.line_height > 0.0 { q.style.line_height } else { q.style.size * 1.2 };
+        let limit = if q.wrap { match q.width { Definite(w) => w, TextWidth.MinContent => 0.0, TextWidth.MaxContent => 1e30 } } else { 1e30 };
+        var p = Pen { x: 0.0, y: 0.0, width: 0.0, start: 0usize, line: 0usize, limit: limit, height: h, base: h * 0.5 + q.style.size * 0.36 };
+        var at = 0usize;
+        var bidi = false;
+        while at < q.text.len() {
+            if q.text[at] < 0xd6u8 { at += 1usize; continue; }
+            let cp = match next_scalar(validated, inout at) { Some(v) => v, None => return Err(FontError.Invalid) };
+            if needs_bidi(cp) { bidi = true; break; }
+        }
+        let rtl = bidi && base_rtl(q.text);
+        var start = 0usize;
+        loop {
+            var end = start;
+            while end < q.text.len() && q.text[end] != 10u8 { end += 1usize; }
+            p.start = start;
+            if bidi {
+                let part = match Utf8.checked(q.text[start..end]) { Some(v) => v, None => return Err(FontError.Invalid) };
+                var para = try BidiParagraph.new(part, if rtl { Direction.Rtl } else { Direction.Ltr }) else |e| return Err(FontError.Shape);
+                defer (move para).dispose();
+                let first = self.clusters.len();
+                let lines = self.lines.len();
+                try self.paragraph(q, validated, start, end, para.levels(), g, c, inout p);
+                try self.arrange_bidi(q, inout para, rtl, g, first, lines);
+            } else {
+                let empty = [0i8; 0];
+                try self.paragraph(q, validated, start, end, empty[..], g, c, inout p);
+            }
+            if end == q.text.len() { break; }
+            start = end + 1usize;
+        }
+        let ng = self.glyphs.len();
+        let nc = self.clusters.len();
+        let nl = self.lines.len();
+        let id = (self.generation << 32u64) | (self.runs.len() as u64);
+        try self.runs.push(Run { g: g, c: c, l: l, ng: ng, nc: nc, nl: nl }) else |e| return Err(FontError.Allocation);
+        let measured = MeasuredText { size: Size { width: p.width, height: p.y }, first_baseline: p.base, last_baseline: p.y - h + p.base, run_id: id };
+        self.store_cached_run(key, q.text, measured);
+        return Ok(measured);
+    }
+}
+
+fn base_rtl(text: Slice[u8]) -> bool can(Ffi) {
+    var start = 0usize;
+    for end in 0usize..text.len() + 1usize {
+        if end < text.len() && text[end] != 10u8 { continue; }
+        let part = match Utf8.checked(text[start..end]) { Some(v) => v, None => return false };
+        let dir = paragraph_direction(part);
+        if dir != Direction.Neutral { return dir == Direction.Rtl; }
+        start = end + 1usize;
+    }
+    return false;
+}
+
+pub fn line_end_x(l: LineMetrics) -> f32 { return if l.rtl { l.left } else { l.left + l.width }; }
+
+pub fn hit_test(run: TextRun, line: usize, x: f32) -> usize {
+    if line >= run.lines.len() { return if run.lines.len() == 0usize { 0usize } else { run.lines[run.lines.len() - 1usize].end_byte }; }
+    let l = run.lines[line];
+    var at = l.end_byte;
+    let dx = x - line_end_x(l);
+    var distance = if dx < 0.0 { -dx } else { dx };
+    for c in run.clusters {
+        if c.line != line { continue; }
+        let d = if x > c.caret_x { x - c.caret_x } else { c.caret_x - x };
+        if d < distance || (d == distance && c.start_byte > at) { distance = d; at = c.start_byte; }
+    }
+    return at;
+}

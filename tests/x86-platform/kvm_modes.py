@@ -64,7 +64,7 @@ def verify_image(image):
         raise ValueError('image file set differs')
     fat_files = {p.relative_to(image/'fat').as_posix() for p in (image/'fat').rglob('*') if p.is_file()}
     if fat_files != {'kernel', 'limine.conf', 'launch-contract', 'EFI/BOOT/BOOTX64.EFI',
-                     'boot-time', 'https-root.der', 'https-nonce', 'browser-resources.tar'}:
+                     'boot-time', 'https-root.der', 'https-nonce'}:
         raise ValueError('closed browser FAT file set required')
     clock_policy.select(image)
     if (image/'fat/https-root.der').read_bytes() != (image/'https/https-root.der').read_bytes():

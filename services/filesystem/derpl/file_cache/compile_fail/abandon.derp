@@ -1,0 +1,3 @@
+import writeback.{ WritebackBatch };
+// DL3101
+fn abandon(own batch: WritebackBatch) {}

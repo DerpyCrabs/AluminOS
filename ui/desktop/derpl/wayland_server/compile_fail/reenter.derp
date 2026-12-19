@@ -1,0 +1,5 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wls_failed };
+static PEER: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+// DL4005
+fn reenter() -> bool can(Alloc, LockLevel <= 1) { return PEER.with::[bool](|inout h| { return wls_failed(h); }); }

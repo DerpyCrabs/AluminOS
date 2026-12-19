@@ -1,0 +1,197 @@
+import rune.{ Surface, Frame, Event, UiError, UiStyle };
+import scene.{ Size, Point, MouseButton, KeyMod, PlatformEvent, DrawKind, DrawCmd, SceneFrame, DamageRect, ColorRgba, ByteRange };
+import fonts.{ rune_register_font };
+import text.{ TextEngine };
+import render_pixman.{ render };
+import slider.{ Slider };
+import taffy.{ rect };
+import std.core.registration.{ Target };
+import std.core.time.{ Instant };
+import std.core.text.{ slice_eq };
+import std.alloc.vec.{ Vec };
+
+struct Controls { button: Target, slider: Target, input: Target, clicked: bool = false, value: f32 = 0.25, edited: bool = false }
+fn dispatch(inout s: Controls, f: Frame, event: Event) -> Result[(), UiError] can(Alloc, Ffi) {
+    match event {
+        Event.Start => {},
+        Event.Press(id) => { s.clicked = id == s.button.id(); return Ok(()); },
+        Event.Slide(c) => { s.value = c.value; return Ok(()); },
+        Event.Input(v) => { s.edited = v.id == s.input.id() && slice_eq(v.value, "Rune!"); return Ok(()); },
+        _ => return Ok(()),
+    }
+    try f.begin_styled(UiStyle { width: 240.0, height: 160.0, gap: 6.0, pad_x: 8.0, pad_y: 8.0, ..default });
+    let st = UiStyle { width: 200.0, height: 36.0, font_size: 17.0, pad_x: 6.0, ..default };
+    try f.button_styled(s.button, "Open Привет אבג", st);
+    try f.slider(s.slider, "Volume", Slider { value: s.value, ..default }, st);
+    try f.input_styled(s.input, "Rune", "Search", st);
+    return f.end();
+}
+
+fn exercise() -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    var s = Controls { button: Target.fresh(0usize) ?? return Err(UiError.Application),
+        slider: Target.fresh(1usize) ?? return Err(UiError.Application),
+        input: Target.fresh(2usize) ?? return Err(UiError.Application), ..default };
+    let size = Size { width: 240.0, height: 160.0 };
+    var pane = try Surface::[Controls].new(size, 1.0, dispatch);
+    defer (move pane).dispose();
+    let idle: [PlatformEvent; 0] = [];
+    ensure(try pane.update(inout s, idle[..], "", Instant.at_ns(0u64)), UiError.Application);
+    let button = pane.target_bounds(s.button) ?? return Err(UiError.Tree);
+    let slider = pane.target_bounds(s.slider) ?? return Err(UiError.Tree);
+    let input = pane.target_bounds(s.input) ?? return Err(UiError.Tree);
+    ensure(button.width == 200.0 && slider.y == button.y + 42.0 && input.y == slider.y + 42.0, UiError.Tree);
+    let snapshot = try pane.snapshot("Controls");
+    defer (move snapshot).dispose();
+    let pixels = try pane.pixels();
+    defer (move pixels).dispose();
+    ensure(pixels.bgra().len() == 240usize * 160usize * 4usize, UiError.Native);
+    var ink = 0usize;
+    for y in (button.y as usize)..((button.y + button.height) as usize) {
+        for x in (button.x as usize)..((button.x + button.width) as usize) {
+            if pixels.argb.as_slice()[y * 240usize + x] != 0u32 { ink += 1usize; }
+        }
+    }
+    ensure(ink > 100usize && ink < 2000usize, UiError.Native);
+    pane.presented();
+    let p = Point { x: button.x + 6.0, y: button.y + 10.0 };
+    let mods = KeyMod { ..default };
+    let events = [PlatformEvent.PointerButton(p, MouseButton.Left, true, mods), PlatformEvent.PointerButton(p, MouseButton.Left, false, mods),
+        PlatformEvent.SetRange(s.slider.id(), 0.75), PlatformEvent.FocusNode(s.input.id()),
+        PlatformEvent.ReplaceText(s.input.id(), ByteRange { start: 4usize, end: 4usize }, ByteRange { start: 0usize, end: 1usize })];
+    let _ = try pane.update(inout s, events[..], "!", Instant.at_ns(10000000u64));
+    ensure(s.clicked && s.value == 0.75 && s.edited, UiError.Application);
+    ensure(pane.focused_id() == Some(s.input.id()), UiError.Tree);
+    pane.presented();
+    return Ok(());
+}
+
+fn compositing() can(Alloc, Ffi, Panic) {
+    var engine = match TextEngine.new() { Ok(v) => move v, Err(_) => panic("engine") };
+    defer (move engine).dispose();
+    var red = DrawCmd.new(DrawKind.Rect, rect(0.0, 0.0, 2.0, 1.0));
+    red.color = ColorRgba.from_srgb(0xff000080u32);
+    var blue = DrawCmd.new(DrawKind.Rect, rect(1.0, 0.0, 1.0, 1.0));
+    blue.color = ColorRgba.from_srgb(0x0000ff80u32);
+    let commands = [red, blue];
+    let damage: [DamageRect; 0] = [];
+    let frame = SceneFrame { viewport: Size { width: 2.0, height: 1.0 }, scale: 1.0,
+        commands: commands[..], damage: damage[..], full_damage: true };
+    let pixels = match render(frame, inout engine, "") { Ok(v) => move v, Err(_) => panic("render") };
+    defer (move pixels).dispose();
+    assert(slice_eq(pixels.bgra(), "\x00\x00\x80\x80\x80\x00\x40\xc0"));
+}
+
+// Test runner only. The kernel supplies immutable font bytes directly.
+@extern("C") fn fopen(path: *u8, mode: *u8) -> *mut u8;
+@extern("C") fn fread(dst: *mut u8, size: usize, count: usize, file: *mut u8) -> usize;
+@extern("C") fn fclose(file: *mut u8) -> i32;
+
+@test
+fn embedded_surface() can(Alloc, Ffi, Block, Panic) {
+    let file = fopen(c_literal("../../../../resources/fonts/DejaVuSans.ttf"), c_literal("rb"));
+    assert(!ptr_is_null(file));
+    defer { let _ = fclose(file); }
+    var font = match Vec::[u8].filled(1048576usize, 0u8) { Ok(v) => move v, Err(_) => panic("font") };
+    defer (move font).dispose();
+    let len = fread(font.as_mut_ptr(), 1usize, font.len(), file);
+    assert(len > 0usize && len < font.len() && rune_register_font(0u32, font.as_ptr(), len));
+    compositing();
+    assert(exercise() == Ok(()));
+}
+import signals.{ SignalStore, Signal, Memo, DirtyFlags, DIRTY_NONE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_STYLE, DIRTY_ALL, set_i32, set_u64, set_bool, set_f32 };
+import path.{ PathBuilder };
+@test
+fn reactive_signals_and_memo() can(Alloc, Panic) {
+    var store = SignalStore.new();
+    defer (move store).dispose();
+    assert(store.generation() == 1u64 && store.dirty().is_empty());
+
+    var count = match Signal::[i32].create(inout store, 10i32, DIRTY_LAYOUT) { Ok(v) => v, Err(_) => panic("sig1") };
+    var active = match Signal::[bool].create(inout store, false, DIRTY_PAINT) { Ok(v) => v, Err(_) => panic("sig2") };
+    var opacity = match Signal::[f32].create(inout store, 1.0, DIRTY_STYLE) { Ok(v) => v, Err(_) => panic("sig3") };
+    assert(store.len() == 3usize);
+
+    // Setting same value must not bump generation or dirty flags.
+    assert(!set_i32(inout count, inout store, 10i32));
+    assert(store.generation() == 1u64 && store.dirty().is_empty());
+
+    // Changing paint-only signal marks DIRTY_PAINT without DIRTY_LAYOUT.
+    assert(set_bool(inout active, inout store, true));
+    assert(store.generation() == 2u64);
+    assert(store.is_dirty(DIRTY_PAINT) && !store.is_dirty(DIRTY_LAYOUT) && !store.dirty().needs_layout());
+    assert(store.dirty().needs_paint());
+    store.clear_dirty();
+    assert(store.dirty().is_empty());
+
+    // Changing layout signal marks DIRTY_LAYOUT.
+    assert(set_i32(inout count, inout store, 42i32));
+    assert(store.is_dirty(DIRTY_LAYOUT) && store.dirty().needs_layout());
+    assert(count.version() == store.generation());
+
+    // Style signal marks DIRTY_STYLE.
+    store.clear_dirty();
+    assert(set_f32(inout opacity, inout store, 0.5));
+    assert(store.is_dirty(DIRTY_STYLE) && store.dirty().needs_layout());
+
+    // Memo caches result until dependency version changes.
+    var doubled = Memo::[i32].new(0i32);
+    let r1 = doubled.eval(count.version(), || { return count.get() * 2i32; });
+    let r2 = doubled.eval(count.version(), || { return count.get() * 2i32; });
+    assert(r1 == 84i32 && r2 == 84i32 && doubled.recomputes == 1u64);
+
+    assert(set_i32(inout count, inout store, 50i32));
+    let r3 = doubled.eval(count.version(), || { return count.get() * 2i32; });
+    assert(r3 == 100i32 && doubled.recomputes == 2u64);
+
+    // Exercise DirtyFlags.from_bits, SignalStore.mark_dirty/notify, set_force, set_u64, Memo.eval_store/invalidate.
+    let df = DirtyFlags.from_bits(DIRTY_LAYOUT | DIRTY_PAINT);
+    assert(df.needs_layout() && df.needs_paint());
+    store.clear_dirty();
+    store.mark_dirty(DIRTY_PAINT);
+    assert(store.is_dirty(DIRTY_PAINT));
+    let g_before = store.generation();
+    let _ = store.notify(0usize);
+    assert(store.generation() == g_before + 1u64 && store.is_dirty(DIRTY_LAYOUT));
+    var big = match Signal::[u64].create(inout store, 1u64, DIRTY_PAINT) { Ok(v) => v, Err(_) => panic("sig4") };
+    assert(set_u64(inout big, inout store, 2u64));
+    big.set_force(inout store, 2u64);
+    assert(big.get() == 2u64);
+    doubled.invalidate();
+    let r4 = doubled.eval_store(store, || { return count.get() * 3i32; });
+    assert(r4 == 150i32);
+}
+
+@test
+fn vector_path_builder_and_rasterizer() can(Alloc, Panic) {
+    var pb = PathBuilder.new();
+    defer (move pb).dispose();
+    // Draw a 10x10 square with a curved right edge using quad_to and cubic_to.
+    assert(pb.move_to(4.0, 4.0) == Ok(()));
+    assert(pb.line_to(14.0, 4.0) == Ok(()));
+    assert(pb.quad_to(16.0, 9.0, 14.0, 14.0) == Ok(()));
+    assert(pb.cubic_to(11.0, 15.0, 7.0, 15.0, 4.0, 14.0) == Ok(()));
+    assert(pb.close() == Ok(()));
+    assert(pb.len() == 5usize);
+
+    var pts = Vec::[Point].new();
+    defer (move pts).dispose();
+    var contours = Vec::[usize].new();
+    defer (move contours).dispose();
+    assert(pb.flatten(0.25, inout pts, inout contours) == Ok(()));
+    assert(contours.len() == 1usize && pts.len() >= 8usize);
+
+    var rgba = Vec::[u8].new();
+    defer (move rgba).dispose();
+    let red = ColorRgba.from_srgb(0xff0000ffu32);
+    assert(pb.rasterize_rgba(20u32, 20u32, red, 0.25, inout rgba) == Ok(()));
+    assert(rgba.len() == 20usize * 20usize * 4usize);
+
+    let px = rgba.as_slice();
+    // Exterior pixel (0, 0) must remain transparent.
+    assert(px[3] == 0u8);
+    // Interior pixel (9, 9) must be opaque red.
+    let center = (9usize * 20usize + 9usize) * 4usize;
+    assert(px[center] == 255u8 && px[center + 1usize] == 0u8 && px[center + 2usize] == 0u8 && px[center + 3usize] == 255u8);
+    pb.clear();
+    assert(pb.len() == 0usize);
+}

@@ -1,0 +1,359 @@
+import sfnt.{ FontInfo, Table, read, FILE_FORMAT };
+import std.alloc.vec.{ LinearVec, Vec };
+import common.{ OK, FAIL, INVALID, Count, same, write_string, error, scalar, finite };
+
+// Each physical file supplies the parser's sorted cmap and metrics at one em.
+// Aliases share these arrays. The guest key and TTF addresses are opaque.
+@repr(C)
+pub struct Mapping { pub code: u32, pub glyph: u16 }
+@repr(C)
+pub struct Shape { pub left: i32 = 0, pub top: i32 = 0, pub width: u32 = 0, pub height: u32 = 0, pub advance: f32 = 0.0 }
+@repr(C)
+pub struct Fragment { pub status: i32 = 0, pub address: u64 = 0, pub length: u64 = 0 }
+@repr(C)
+pub struct Design { pub left: i32, pub advance: i32, pub right: i32, pub top: i32, pub height: i32, pub bottom: i32, pub origin: i32 }
+pub linear struct File {
+    pub info: FontInfo, pub path: Vec[u16], pub resource: Vec[u16], cmap: Vec[Mapping], glyphs: Vec[Shape], tables: Vec[Table], bytes: Vec[u8],
+}
+impl File {
+    pub fn dispose(own self) can(Alloc) {
+        let File { info: _, path, resource, cmap, glyphs, tables, bytes } = move self;
+        (move path).dispose(); (move resource).dispose(); (move cmap).dispose(); (move glyphs).dispose(); (move tables).dispose(); (move bytes).dispose();
+    }
+    pub fn index(self, cp: u32) -> u16 {
+        if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { return 0; }
+        var lo = 0usize;
+        var hi = self.cmap.len();
+        while lo < hi {
+            let i = (lo + hi) / 2;
+            let m = self.cmap.at[i];
+            if m.code == cp { return m.glyph; }
+            if m.code < cp { lo = i + 1; } else { hi = i; }
+        }
+        return 0;
+    }
+    pub fn advance(self, id: u16, size: f32) -> f32 {
+        return (size / (self.info.words[0] as f32)) * self.glyphs.at[id as usize].advance;
+    }
+    pub fn design(self, ids: Slice[u16], out: MutSlice[Design]) -> i32 {
+        if ids.len() > out.len() || ids.len() > 65536 { return INVALID; }
+        let em = self.info.words[0] as i32;
+        let origin = self.info.words[1] as i32;
+        for i in 0usize..ids.len() {
+            let m = self.glyphs.get(ids[i] as usize) ?? return INVALID;
+            let a = (m.advance + 0.5) as i32;
+            let t = origin +% m.top;
+            out[i] = Design { left: m.left, advance: a, right: a -% m.left -% (m.width as i32), top: t, height: em, bottom: em -% t -% (m.height as i32), origin: origin };
+        }
+        return OK;
+    }
+    pub fn fragment(self, offset: u64, length: u64) -> Fragment {
+        let base = self.info.data;
+        if base == 0 || offset > self.info.bytes || length > self.info.bytes - offset || offset > u64.MAX - base { return Fragment { status: FAIL, ..default }; }
+        return Fragment { address: base + offset, length: length, ..default };
+    }
+    pub fn table(self, tag: u32) -> Fragment {
+        for i in 0usize..self.tables.len() {
+            let t = self.tables.at[i];
+            if t.tag == tag && self.info.data != 0 { return self.fragment(t.offset as u64, t.length as u64); }
+        }
+        return Fragment { ..default };
+    }
+}
+pub linear struct Face { pub file: usize, pub name: Vec[u16], pub guest: u64 }
+impl Face {
+    pub fn dispose(own self) can(Alloc) { let Face { file: _, name, guest: _ } = move self; (move name).dispose(); }
+}
+linear struct Collection { handle: u64, members: Vec[usize] }
+impl Collection {
+    pub fn dispose(own self) can(Alloc) { let Collection { handle: _, members } = move self; (move members).dispose(); }
+}
+pub linear struct Catalog {
+    pub files: LinearVec[File], pub faces: LinearVec[Face], collections: LinearVec[Collection], sources: Vec[Source], pub revision: u64,
+}
+fn style_name(info: FontInfo) -> Slice[u8] {
+    if info.weight >= 600 { if info.style != 0 { return "Bold Italic"; } return "Bold"; }
+    if info.style != 0 { return "Italic"; }
+    return "Regular";
+}
+fn rank(m: FontInfo, weight: u32, style: u32, named: bool) -> u64 {
+    let diff = if m.weight >= weight { m.weight - weight } else { weight - m.weight };
+    var key = diff as u64;
+    if (m.style != 0) != (style != 0) { key += 0x100000000; }
+    if !named { key += 0x200000000; }
+    return key;
+}
+@repr(C)
+pub struct Selection { pub status: i32 = 0, pub face: usize = 0, pub count: usize = 0, pub index: u32 = 0xffffffff }
+impl Catalog {
+    pub fn new() -> Catalog { return Catalog { files: LinearVec::[File].new(), faces: LinearVec::[Face].new(), collections: LinearVec::[Collection].new(), sources: Vec::[Source].new(), revision: 1 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Catalog { files, faces, collections, sources, revision: _ } = move self;
+        (move files).dispose(); (move faces).dispose(); (move collections).dispose(); (move sources).dispose();
+    }
+    pub fn add_file(inout self, data: Slice[u8], guest: u64, key: u64, path: Slice[u16], resource: Slice[u16], map: Slice[Mapping], glyphs: Slice[Shape]) -> Count can(Alloc) {
+        var tables = Vec::[Table].new();
+        defer (move tables).dispose();
+        var m = try read(data, inout tables) else |e| return error(e);
+        if path.len() >= 0x80000000 { return error(INVALID); }
+        m.data = guest; m.key = key; m.key_bytes = ((path.len() + 1) * 2) as u32;
+        let mono = "LiberationMono";
+        for i in 0usize..path.len() {
+            if path.len() - i < mono.len() { break; }
+            var j = 0usize;
+            while j < mono.len() && path[i + j] == (mono[j] as u16) { j += 1; }
+            if j == mono.len() { m.mono = 1; break; }
+        }
+        if m.words[0] == 0 || glyphs.len() == 0 || glyphs.len() != (m.glyph_count as usize) || m.glyph_count > 65536 { return error(INVALID); }
+        for i in 0usize..map.len() {
+            if (map[i].glyph as usize) >= glyphs.len() || (i > 0 && map[i - 1].code >= map[i].code) { return error(INVALID); }
+        }
+        for i in 0usize..glyphs.len() {
+            let a = glyphs[i].advance;
+            if !finite(a) || a < 0.0 || a >= 2147483648.0 { return error(INVALID); }
+        }
+        var f = File { info: m, path: Vec::[u16].new(), resource: Vec::[u16].new(), cmap: Vec::[Mapping].new(), glyphs: Vec::[Shape].new(), tables: Vec::[Table].new(), bytes: Vec::[u8].new() };
+        try f.path.extend_from_slice(path) else |e| { (move f).dispose(); return error(FAIL); };
+        try f.resource.extend_from_slice(resource) else |e| { (move f).dispose(); return error(FAIL); };
+        try f.cmap.extend_from_slice(map) else |e| { (move f).dispose(); return error(FAIL); };
+        try f.glyphs.extend_from_slice(glyphs) else |e| { (move f).dispose(); return error(FAIL); };
+        try f.bytes.extend_from_slice(data) else |e| { (move f).dispose(); return error(FAIL); };
+        try f.tables.extend_from_slice(tables.as_slice()) else |e| { (move f).dispose(); return error(FAIL); };
+        let idx = self.files.len();
+        try self.files.push_or_dispose(move f) else |e| return error(FAIL);
+        return Count { count: idx, ..default };
+    }
+    pub fn alias(inout self, file: usize, name: Slice[u16]) -> Count can(Alloc) {
+        if file >= self.files.len() { return error(INVALID); }
+        var s = Vec::[u16].new();
+        try s.extend_from_slice(name) else |e| { (move s).dispose(); return error(FAIL); };
+        let idx = self.faces.len();
+        try self.faces.push_or_dispose(Face { file: file, name: move s, guest: 0 }) else |e| return error(FAIL);
+        self.revision = self.revision +% 1;
+        return Count { count: idx, ..default };
+    }
+    pub fn subset(inout self, handle: u64, ids: Slice[usize]) -> i32 can(Alloc) {
+        if handle == 0 || self.collection(handle) != None { return INVALID; }
+        var c = Collection { handle: handle, members: Vec::[usize].new() };
+        for i in 0usize..ids.len() {
+            if ids[i] >= self.faces.len() { (move c).dispose(); return INVALID; }
+            try c.members.push(ids[i]) else |e| { (move c).dispose(); return FAIL; };
+        }
+        try self.collections.push_or_dispose(move c) else |e| return FAIL;
+        self.revision = self.revision +% 1;
+        return OK;
+    }
+    pub fn collection(self, handle: u64) -> Option[usize] {
+        for i in 0usize..self.collections.len() { if self.collections.at[i].handle == handle { return Some(i); } }
+        return None;
+    }
+    fn has(self, c: Option[usize], index: usize) -> bool {
+        let k = c ?? return true;
+        for i in 0usize..self.collections.at[k].members.len() { if self.collections.at[k].members.at[i] == index { return true; } }
+        return false;
+    }
+    pub fn info(self, i: usize) -> FontInfo { return self.files.at[self.faces.at[i].file].info; }
+    fn family(self, a: usize, b: usize) -> bool { return same(self.faces.at[a].name.as_slice(), self.faces.at[b].name.as_slice(), false); }
+    pub fn families(self, handle: u64, wanted: Slice[u16], nth: usize, first: usize) -> Selection {
+        let c = self.collection(handle);
+        var result = Selection { face: usize.MAX, ..default };
+        if first != usize.MAX {
+            if first >= self.faces.len() || !self.has(c, first) { return Selection { status: INVALID, ..default }; }
+            result.count = 1;
+            if nth == 0 { result.face = first; }
+        }
+        for i in 0usize..self.faces.len() {
+            if !self.has(c, i) { continue; }
+            if first == usize.MAX {
+                var duplicate = false;
+                for j in 0usize..i { if self.has(c, j) && self.family(i, j) { duplicate = true; break; } }
+                if duplicate { continue; }
+            } else if i == first || !self.family(i, first) { continue; }
+            if result.index == u32.MAX && same(self.faces.at[i].name.as_slice(), wanted, true) { result.index = result.count as u32; }
+            if nth == result.count { result.face = i; }
+            result.count += 1;
+        }
+        if nth != usize.MAX && result.face == usize.MAX { result.status = INVALID; }
+        return result;
+    }
+    pub fn best(self, handle: u64, name: Slice[u16], weight: u32, style: u32, first: usize, cp: Option[u32]) -> Option[usize] {
+        let c = self.collection(handle);
+        var best = u64.MAX;
+        var result: Option[usize] = None;
+        for i in 0usize..self.faces.len() {
+            if !self.has(c, i) || (first != usize.MAX && (first >= self.faces.len() || !self.family(i, first))) { continue; }
+            if let Some(ch) = cp { if self.files.at[self.faces.at[i].file].index(ch) == 0 { continue; } }
+            let key = rank(self.info(i), weight, style, same(name, self.faces.at[i].name.as_slice(), true));
+            if key < best { best = key; result = Some(i); }
+        }
+        return result;
+    }
+    pub fn fallback(self, text: Slice[u16], name: Slice[u16], weight: u32, style: u32) -> Selection {
+        var i = 0usize;
+        var chosen: Option[usize] = None;
+        var n = 0usize;
+        while i < text.len() {
+            let start = i;
+            var cp = scalar(text, inout i);
+            if i == start + 1 { cp = text[start] as u32; }
+            if let Some(face) = chosen {
+                if self.files.at[self.faces.at[face].file].index(cp) == 0 { break; }
+            } else {
+                let found = self.best(0, name, weight, style, usize.MAX, Some(cp));
+                if start > 0 && found != None { break; }
+                chosen = found;
+            }
+            n = i;
+        }
+        return Selection { face: chosen ?? usize.MAX, count: n, ..default };
+    }
+    pub fn path_index(self, path: Slice[u16], fallback: usize, resource: bool, last: bool) -> usize {
+        var result = fallback;
+        for i in 0usize..self.faces.len() {
+            let k = self.faces.at[i].file;
+            let n = self.files.at[k].resource.len();
+            if same(self.files.at[k].path.as_slice(), path, true) || (resource && n != 0 && n <= path.len() && same(self.files.at[k].resource.as_slice(), path[path.len() - n..], false)) {
+                result = i; if !last { break; }
+            }
+        }
+        return result;
+    }
+    pub fn label(self, face: usize, id: u32, out: MutSlice[u16]) -> Count can(Alloc) {
+        if face >= self.faces.len() { return error(INVALID); }
+        if id == 0 { return write_string(self.files.at[self.faces.at[face].file].path.as_slice(), out); }
+        if id == 11 || id == 13 || id == 19 { return write_string(self.faces.at[face].name.as_slice(), out); }
+        if id != 12 && id != 14 && id != 16 && id != 17 && id != 1 { return Count { count: usize.MAX, ..default }; }
+        var s = Vec::[u16].new();
+        defer (move s).dispose();
+        let style = style_name(self.info(face));
+        if id == 16 || id == 17 {
+            for j in 0usize..self.faces.at[face].name.len() {
+                let ch = self.faces.at[face].name.at[j];
+                if id != 17 || ch != 32 { try s.push(ch) else |e| return error(FAIL); }
+            }
+            if style[0] == 'R' { return write_string(s.as_slice(), out); }
+            try s.push(if id == 17 { 45u16 } else { 32u16 }) else |e| return error(FAIL);
+        }
+        let word: Slice[u8] = if id == 1 { "en-US" } else { style };
+        for j in 0usize..word.len() {
+            if id != 17 || word[j] != 32 { try s.push(word[j] as u16) else |e| return error(FAIL); }
+        }
+        return write_string(s.as_slice(), out);
+    }
+}
+
+fn number(s: Slice[u16]) -> Option[u32] {
+    var i = 0usize;
+    if s.len() > 0 && s[0] == 43 { i = 1; }
+    if i == s.len() { return None; }
+    var n = 0u32;
+    while i < s.len() {
+        let c = s[i];
+        if c < 48 || c > 57 { return None; }
+        let x = checked_mul(n, 10u32) ?? return None;
+        n = checked_add(x, (c as u32) - 48) ?? return None;
+        i += 1;
+    }
+    return Some(n);
+}
+impl Catalog {
+    pub fn contains(self, handle: u64, face: usize) -> bool {
+        return face < self.faces.len() && self.has(self.collection(handle), face);
+    }
+    // A font set uses the last alias of each file, even for a filtered collection.
+    pub fn make_set(inout self, id: u64, source: u64) -> i32 can(Alloc) {
+        var ids = Vec::[usize].new();
+        defer (move ids).dispose();
+        for i in 0usize..self.faces.len() {
+            if !self.contains(source, i) { continue; }
+            var last = true;
+            for j in (i + 1)..self.faces.len() {
+                if self.faces.at[j].file == self.faces.at[i].file { last = false; break; }
+            }
+            if last { try ids.push(i) else |e| return FAIL; }
+        }
+        return self.subset(id, ids.as_slice());
+    }
+    pub fn set_info(self, id: u64, nth: usize, face: usize) -> Selection {
+        let c = self.collection(id) ?? return Selection { status: INVALID, ..default };
+        if face != usize.MAX && face >= self.faces.len() { return Selection { status: INVALID, ..default }; }
+        var result = Selection { face: usize.MAX, ..default };
+        for i in 0usize..self.faces.len() {
+            if !self.has(Some(c), i) { continue; }
+            if nth == result.count { result.face = i; }
+            if face != usize.MAX && self.faces.at[face].file == self.faces.at[i].file && result.index == u32.MAX { result.index = result.count as u32; }
+            result.count += 1;
+        }
+        if nth != usize.MAX && result.face == usize.MAX { result.status = INVALID; }
+        return result;
+    }
+    pub fn match_set(inout self, id: u64, source: u64, family: Slice[u16], weight: u32, style: u32) -> i32 can(Alloc) {
+        let c = self.collection(source) ?? return INVALID;
+        var chosen = usize.MAX;
+        var best = u64.MAX;
+        for i in 0usize..self.faces.len() {
+            if !self.has(Some(c), i) { continue; }
+            for j in 0usize..self.faces.len() {
+                if self.faces.at[j].file == self.faces.at[i].file && same(self.faces.at[j].name.as_slice(), family, true) {
+                    let key = rank(self.info(i), weight, style, true);
+                    if key < best { chosen = i; best = key; }
+                    break;
+                }
+            }
+        }
+        let item = [chosen];
+        if chosen == usize.MAX { return self.subset(id, item[..0]); }
+        return self.subset(id, item[..]);
+    }
+    pub fn matches(self, i: usize, property: u32, text: Slice[u16]) -> Result[bool, i32] can(Alloc) {
+        if i >= self.faces.len() { return Err(INVALID); }
+        if property == 1 || property == 2 || property == 5 { return Ok(same(self.faces.at[i].name.as_slice(), text, true)); }
+        if property == 10 { return Ok(number(text) == Some(self.info(i).weight)); }
+        if property == 11 { return Ok(text.len() == 1 && text[0] == 53); }
+        if property == 12 { return Ok(number(text) == Some(self.info(i).style)); }
+        if property != 4 && property != 6 && property != 3 && property != 13 { return Ok(false); }
+        let kind = if property == 4 { 16u32 } else if property == 6 { 17u32 } else { 12u32 };
+        var s = try Vec::[u16].filled(self.faces.at[i].name.len() + 13, 0) else |e| return Err(FAIL);
+        defer (move s).dispose();
+        let result = self.label(i, kind, s.as_mut_slice());
+        ensure(result.status == OK, FAIL);
+        return Ok(same(s.as_slice()[..result.count], text, true));
+    }
+}
+struct Source { family: u64, collection: u64 }
+impl Catalog {
+    pub fn source(self, id: u64) -> u64 {
+        for i in 0usize..self.sources.len() {
+            if self.sources.at[i].family == id { return self.sources.at[i].collection; }
+        }
+        return 0;
+    }
+    pub fn bind(inout self, id: u64, collection: u64) -> i32 can(Alloc) {
+        if id == 0 || self.collection(collection) == None || self.source(id) != 0 { return INVALID; }
+        try self.sources.push(Source { family: id, collection: collection }) else |e| return FAIL;
+        return OK;
+    }
+}
+impl Catalog {
+    pub fn stream_size(self, size: usize) -> Count {
+        if size < 4 { return error(FILE_FORMAT); }
+        for i in 0usize..self.files.len() {
+            if self.files.at[i].bytes.len() == size { return Count { count: size, ..default }; }
+        }
+        return Count { count: 4, ..default };
+    }
+    // A loader may only select an installed file. Its bytes never reach the parser.
+    pub fn stream(self, data: Slice[u8]) -> Count {
+        var i = self.faces.len();
+        while i > 0 {
+            i -= 1;
+            let file = self.faces.at[i].file;
+            let length = self.files.at[file].bytes.len();
+            if length != data.len() { continue; }
+            var n = 0usize;
+            while n < length && self.files.at[file].bytes.at[n] == data[n] { n += 1; }
+            if n == length { return Count { count: i, ..default }; }
+        }
+        return error(FILE_FORMAT);
+    }
+}

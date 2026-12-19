@@ -1,0 +1,303 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import wire.{ r, q, blank, BOUNDS, ADDRESS, HEADER, COUNTER, PACKET, SEQUENCE, TIMEOUT, CLOCK, BUSY, FAULT, LIMIT };
+import rpc.{ nvctrl_reply, nvctrl_transfer, nvctrl_checksum };
+
+@repr(C)
+pub struct Queue { pub error: u32 = 0, pub head: u32 = 0, pub used: u32 = 0, pub offset: usize = 0 }
+@export("C")
+pub fn nvctrl_queue(observed: u32, cached: u32, tail: u32, resuming: bool, tx: bool) -> Queue
+ensures(result.error != 0 || (result.used <= 63 && result.used == (result.head -% tail) &&
+    (result.head == observed || (resuming && observed == 0 && result.head == cached)) &&
+    result.offset >= 8192 && result.offset <= 524288)) {
+    if (cached -% tail) > 63 { return Queue { error: COUNTER, ..default }; }
+    var head = observed;
+    if (head -% tail) > 63 {
+        if !resuming || observed != 0 { return Queue { error: COUNTER, ..default }; }
+        head = cached;
+    }
+    let at = if tx { 8192usize + ((head % 63) as usize) * 4096 } else { 270336usize + ((tail % 63) as usize) * 4096 };
+    return Queue { head: head, used: head -% tail, offset: at, ..default };
+}
+
+pub fn header(b: Slice[u8]) -> u32
+ensures(result != 0 || b.len() >= 32) {
+    if b.len() < 32 { return BOUNDS; }
+    if (r(b, 0) & 65535) != 2 || r(b, 4) != 262144 || r(b, 8) != 4096 || r(b, 12) != 63 || r(b, 16) != 4096 { return HEADER; }
+    return 0;
+}
+
+@export("C")
+pub fn nvctrl_header(b: Slice[u8]) -> u32
+ensures(result != 0 || b.len() >= 32) {
+    return header(b);
+}
+
+@export("C")
+pub fn nvctrl_status_poll(b: Slice[u8], start: u64, previous: u64, now: u64, reads: u32, timeout: u64) -> u32
+ensures(result == 0 || result == BUSY || result == CLOCK || result == TIMEOUT) {
+    if header(b) == 0 { return 0; }
+    if now < previous || now < start { return CLOCK; }
+    if reads <= 1 || now - start >= timeout { return TIMEOUT; }
+    return BUSY;
+}
+fn segment(base: u64, delta: u32, local: u32, n: u32, limit: u64) -> bool
+ensures(!result || (base > 0 && (base & 255) == 0 && n > 0 && (local as u64) + (n as u64) <= 65536 && base + (delta as u64) + (n as u64) <= limit)) {
+    return base != 0 && (base & 255) == 0 && (local & 255) == 0 && n != 0 && (n & 255) == 0 &&
+    (local as u64) + (n as u64) <= 65536 && base <= limit && (delta as u64) + (n as u64) <= limit - base;
+}
+
+@export("C")
+pub fn nvctrl_hs(b: Slice[u8], limit: u64) -> u32
+ensures(result != 0 || (b.len() >= 144 && limit > 0 && limit <= LIMIT)) {
+    if b.len() < 144 { return BOUNDS; }
+    if r(b, 0) != 0x4d435450 || r(b, 4) != 144 || r(b, 8) != 0xc0000001 || r(b, 12) != 0x2610de7e ||
+    r(b, 16) != 120 || r(b, 20) != 0 || r(b, 24) != 0x10003 || r(b, 28) != 80 { return PACKET; }
+    if r(b, 36) < 0x80000000 { return SEQUENCE; }
+    if !blank(b[40..64]) || !blank(b[80..96]) || !blank(b[132..144]) || r(b, 108) != u32.MAX || r(b, 124) != 1024 { return PACKET; }
+    let delta = r(b, 96);
+    let data = r(b, 112);
+    let n = r(b, 116);
+    if limit == 0 || limit > LIMIT || r(b, 128) == 0 || r(b, 128) > 16 || (delta & 255) != 0 || delta > 0xffff00 ||
+    !segment(q(b, 64), delta, r(b, 100), r(b, 104), limit) || !segment(q(b, 72), 0, data, n, limit) { return ADDRESS; }
+    let sig = r(b, 120);
+    if (sig & 3) != 0 || sig < data || (sig as u64) + 384 > (data as u64) + (n as u64) { return BOUNDS; }
+    return 0;
+}
+@export("C")
+pub fn nvctrl_mmu_event(b: Slice[u8]) -> u32
+ensures(result == BOUNDS || result == PACKET || result == 0 || result == 0x40001) {
+    if b.len() < 64 { return BOUNDS; }
+    if r(b, 12) != 0x2610de7e { return 0; }
+    if r(b, 0) != 0x4d435450 || r(b, 4) != 64 || r(b, 8) != 0xc0000001 || r(b, 16) != 40 || r(b, 20) != 0 ||
+    r(b, 24) != 0x40001 || r(b, 28) != 0 || r(b, 36) < 0x80000000 || !blank(b[40..64]) { return PACKET; }
+    return 0x40001;
+}
+
+@repr(C)
+pub struct Root { pub error: u32 = 0, pub address: u64 = 0 }
+@export("C")
+pub fn nvctrl_root(b: Slice[u8], fb: u64) -> Root
+ensures(result.error != 0 || (b.len() & 7) == 0) {
+    if (b.len() & 7) != 0 { return Root { error: BOUNDS, ..default }; }
+    var at = 0usize;
+    var root = 0u64;
+    while at < b.len() {
+        if b.len() - at < 8 { return Root { error: BOUNDS, ..default }; }
+        let instruction = q(b, at); at += 8;
+        let op = (instruction >> 28) & 15;
+        let key = (instruction & 65535) as usize;
+        let count = (instruction >> 32) as usize;
+        if op > 5 || (op != 0 && count == 0) { return Root { error: PACKET, ..default }; }
+        let width = if op == 0 { 0usize } else if op == 3 { 1usize } else if op == 1 || op == 4 { 4usize } else { 8usize };
+        let n = (count * width + 7) & ~7usize;
+        if n > b.len() - at { return Root { error: BOUNDS, ..default }; }
+        let keys = if op == 1 || op == 2 { count } else { 1usize };
+        if key + keys > 65536 { return Root { error: PACKET, ..default }; }
+        if key <= 0x1020 && key + keys > 0x1020 {
+            if op != 2 || (instruction & 0xfff0000) != 0 || root != 0 { return Root { error: PACKET, ..default }; }
+            let delta = (0x1020usize - key) * 8;
+            if delta + 8 > n { return Root { error: BOUNDS, ..default }; }
+            root = q(b, at + delta);
+            if root == 0 || (root & 4095) != 0 || root > fb || fb - root < 4096 { return Root { error: BOUNDS, ..default }; }
+        }
+        at += n;
+    }
+    return Root { address: root, ..default };
+}
+
+const START: u32 = 1;
+const LINK: u32 = 2;
+const WAIT: u32 = 3;
+const READ: u32 = 4;
+const CALLBACK: u32 = 5;
+const RUN: u32 = 6;
+const SUSPEND: u32 = 7;
+const DONE: u32 = 8;
+const FAILED: u32 = 9;
+@repr(C)
+pub struct BootState {
+    pub ticket: u64 = 0, pub phase: u32 = 0, pub error: u32 = 0, pub head: u32 = 0, pub tail: u32 = 0,
+    pub tx: u32 = 0, pub sequence: u32 = 0, pub outstanding: u32 = 0, pub faults: u32 = 0,
+    pub offset: usize = 0, pub bar1: u64 = 0, pub status: u32 = 0,
+}
+pub linear struct BootSession { state: BootState, fb: u64, limit: u64, start: u64, previous: u64, reads: u32, resuming: bool, command: u32, sending: u32, unsent: usize, allow_fault: bool }
+enum Session { Idle, Active(BootSession) }
+struct Owner { id: u64, session: Session }
+fn finish(own boot: BootSession) {
+    let BootSession { state: _, fb: _, limit: _, start: _, previous: _, reads: _, resuming: _, command: _, sending: _, unsent: _, allow_fault: _ } = move boot;
+}
+impl Owner {
+    pub fn dispose(own self) {
+        let Owner { id: _, session } = move self;
+        match move session { Session.Idle => {}, Session.Active(s) => { finish(move s); }, }
+    }
+}
+static GSP: IrqLinearOrderedMutex[Owner, 3] = IrqLinearOrderedMutex::[Owner, 3].new(Owner { id: 0, session: Session.Idle });
+
+fn begin_wait(inout s: BootSession, phase: u32, now: u64)
+ensures(s.start == now && s.previous == now && s.reads == 10000000) {
+    s.state.phase = phase; s.start = now; s.previous = now; s.reads = 10000000;
+}
+fn retry(inout s: BootSession, now: u64, timeout: u64) -> u32
+ensures(result == BUSY || result == CLOCK || result == TIMEOUT) {
+    if now < s.previous || now < s.start { return CLOCK; }
+    if s.reads <= 1 || now - s.start >= timeout { return TIMEOUT; }
+    s.reads -= 1; s.previous = now; return BUSY;
+}
+
+// Running events use a CPU snapshot. 12 grants a TX slot (value is consumer,
+// aux permits one MMU event). Submit every continuation before receiving.
+// 13 consumes a reply (value is producer). A nonempty snapshot is immutable
+// through the TAIL write. If supplied, bit 32 of aux marks a host CRC in 31:0.
+// Never put a checksum on the wire. Device access failure requires event 10.
+fn send(inout s: BootSession, now: u64, consumer: u32, allow: u64, b: Slice[u8]) -> u32
+ensures(result != 0 || (b.len() == 4096 && s.state.outstanding > 0 && s.state.outstanding <= 5)) {
+    if s.sending == 0 && s.state.outstanding != 0 { return BUSY; }
+    if b.len() != 4096 || allow > 1 { return BOUNDS; }
+    let f = r(b, 36);
+    let seq = s.state.sequence;
+    let reply = nvctrl_reply(b, false, f, seq as u64);
+    if reply.error != 0 { return reply.error; }
+    let transfer = nvctrl_transfer(s.state.tx, consumer, true, r(b, 4));
+    if transfer.error != 0 { return transfer.error; }
+    if s.sending == 0 {
+        if f == 71 || reply.status != u32.MAX || r(b, 44) != u32.MAX { return PACKET; }
+        var records = 1u32; s.unsent = 0;
+        if f == 76 {
+            let n = r(b, 72);
+            if n > 16384 || reply.bytes < 40 { return BOUNDS; }
+            records = (n + 4079) / 4040;
+            let expected = if n > 4000 { 4040u32 } else { n + 40 };
+            if reply.bytes != (expected as usize) { return BOUNDS; }
+            s.unsent = (n as usize) + 40 - reply.bytes;
+        }
+        if seq == 0 || seq > u32.MAX - records { return SEQUENCE; }
+        s.command = f; s.sending = records; s.allow_fault = allow == 1; s.state.faults = 0;
+    } else {
+        if f != 71 || reply.status != 0 || r(b, 44) != 0 { return PACKET; }
+        let length = if s.unsent > 4040 { 4040usize } else { s.unsent };
+        if length == 0 || reply.bytes != length { return BOUNDS; }
+        s.unsent -= length;
+    }
+    if s.sending == 0 || s.sending > 5 || s.state.outstanding >= 5 || seq == u32.MAX { return BOUNDS; }
+    s.sending -= 1; s.state.outstanding += 1; s.state.sequence = seq + 1;
+    s.state.tx = transfer.next; s.state.offset = transfer.offset;
+    if s.sending == 0 { s.start = now; s.previous = now; s.reads = 10000000; }
+    return 0;
+}
+fn receive(inout s: BootSession, now: u64, producer: u32, crc: u64, b: Slice[u8]) -> u32
+ensures(result != 0 || (b.len() >= 56 && (producer -% s.state.tail) < 63)) {
+    if s.sending != 0 || s.state.outstanding == 0 || s.state.outstanding > s.state.sequence { return SEQUENCE; }
+    if now < s.previous || now < s.start { return CLOCK; }
+    if now - s.start >= 5000000000 || s.reads == 0 { return TIMEOUT; }
+    s.previous = now; s.reads -= 1;
+    if producer == s.state.tail { return if s.reads == 0 { TIMEOUT } else { BUSY }; }
+    if b.len() < 56 { return BOUNDS; }
+    let transfer = nvctrl_transfer(producer, s.state.tail, false, r(b, 4));
+    if transfer.error != 0 { return transfer.error; }
+    if transfer.count > b.len() || transfer.count < 56 || (producer -% s.state.tail) > 63 { return BOUNDS; }
+    if (crc >> 32) != 0 && ((crc >> 32) != 1 || nvctrl_checksum(b[..transfer.count]) != (crc as u32)) { return PACKET; }
+    s.state.head = producer; s.state.tail = transfer.next; s.state.offset = transfer.offset;
+    if r(b, 12) == 0x2610de7e {
+        let event = nvctrl_mmu_event(b);
+        if event != 0x40001 { return event; }
+        if !s.allow_fault || s.state.faults != 0 { return FAULT; }
+        s.state.faults = 1; return BUSY;
+    }
+    let reply = nvctrl_reply(b, false, s.command, (s.state.sequence - s.state.outstanding) as u64);
+    if reply.error != 0 { return reply.error; }
+    s.state.status = reply.status;
+    if reply.status == 0 && s.command == 76 && reply.bytes >= 40 && b.len() >= 96 { s.state.status = r(b, 68); }
+    s.state.outstanding -= 1; s.command = 71;
+    if s.state.status != 0 { s.state.outstanding = 0; }
+    s.previous = s.start; s.reads = 10000000;
+    return 0;
+}
+
+// Events follow the current phase. 10 records a failed hardware operation.
+// A callback consumes its slot before execution. A resume can clear only the observed HEAD.
+fn step(inout s: BootSession, event: u32, now: u64, value: u64, aux: u64, b: Slice[u8]) -> u32
+ensures(result != 0 || (event >= START && event <= SUSPEND) || event == 12 || event == 13) {
+    if s.state.phase == FAILED || event == 10 { return FAULT; }
+    if s.state.phase == RUN && (event == 12 || event == 13) {
+        if value > 0xffffffff { return COUNTER; }
+        if event == 12 { return send(inout s, now, value as u32, aux, b); }
+        return receive(inout s, now, value as u32, aux, b);
+    }
+    if event != s.state.phase { return SEQUENCE; }
+    if event == START {
+        if value != 0 || (aux & 128) == 0 { return FAULT; }
+        begin_wait(inout s, LINK, now); return 0;
+    }
+    if event == LINK {
+        if header(b) != 0 { return retry(inout s, now, 4000000000); }
+        begin_wait(inout s, WAIT, now); return 0;
+    }
+    if event == WAIT {
+        if value > 0xffffffff { return COUNTER; }
+        let queue = nvctrl_queue(value as u32, s.state.head, s.state.tail, s.resuming, false);
+        if queue.error != 0 { return COUNTER; }
+        s.state.head = queue.head;
+        if value != 0 { s.resuming = false; }
+        if queue.used == 0 { return retry(inout s, now, 5000000000); }
+        s.state.offset = queue.offset; s.state.phase = READ; return 0;
+    }
+    if event == READ {
+        if b.len() < 64 { return BOUNDS; }
+        if r(b, 24) == 0x10003 {
+            let valid = nvctrl_hs(b, s.limit);
+            if valid != 0 { return valid; }
+            s.state.tail = s.state.tail +% 1; s.state.phase = CALLBACK; return 0;
+        }
+        let reply = nvctrl_reply(b, true, 0x10001, 1);
+        if reply.error != 0 { return reply.error; }
+        s.state.status = reply.status;
+        if reply.status != 0 || reply.bytes == 0 || reply.bytes > b.len() - 64 { return PACKET; }
+        let root = nvctrl_root(b[64..64usize + reply.bytes], s.fb);
+        if root.error != 0 { return root.error; }
+        s.state.bar1 = root.address; s.state.tail = s.state.tail +% 1; s.state.phase = RUN; s.state.tx = 1; s.state.sequence = 2; return 0;
+    }
+    if event == CALLBACK {
+        if s.state.tail >= 16 { return TIMEOUT; }
+        s.resuming = true; begin_wait(inout s, WAIT, now); return 0;
+    }
+    if event == RUN {
+        if s.state.outstanding != 0 || value != (s.state.sequence as u64) || value == 0 { return SEQUENCE; }
+        begin_wait(inout s, SUSPEND, now); return 0;
+    }
+    if event == SUSPEND {
+        if value >= 0xffffffff || (value & 0xffff0000) == 0xbadf0000 { return FAULT; }
+        if (value & 0x80000000) == 0 { return retry(inout s, now, 5000000000); }
+        s.state.phase = DONE; return 0;
+    }
+    return SEQUENCE;
+}
+
+fn transition(inout session: Session, inout id: u64, ticket: u64, event: u32, now: u64, value: u64, aux: u64, b: Slice[u8]) -> BootState {
+    match move session {
+        Session.Idle => {
+            if event != 0 || id == u64.MAX || value == 0 || value > LIMIT || aux == 0 || aux > value {
+                session = Session.Idle; return BootState { error: SEQUENCE, ..default };
+            }
+            id += 1;
+            let state = BootState { ticket: id, phase: START, ..default };
+            session = Session.Active(BootSession { state: state, fb: value, limit: aux, start: now, previous: now, reads: 0, resuming: false, command: 0, sending: 0, unsent: 0, allow_fault: false });
+            return state;
+        },
+        Session.Active(item) => {
+            if ticket != item.state.ticket { session = Session.Active(move item); return BootState { error: SEQUENCE, ..default }; }
+            if event == 11 && value == 1 { finish(move item); session = Session.Idle; return BootState { ..default }; }
+            var s = move item;
+            let error = step(inout s, event, now, value, aux, b);
+            s.state.error = error;
+            if error != 0 && error != BUSY && (error != SEQUENCE || (event == READ && s.state.phase == READ) || (event == 13 && s.state.phase == RUN && s.state.outstanding != 0)) { s.state.phase = FAILED; }
+            let state = s.state; session = Session.Active(move s); return state;
+        },
+    }
+}
+
+// Open with event 0 and framebuffer/non-WPR limits. Event 11 requires confirmed reset.
+@export("C")
+pub fn nvctrl_boot(ticket: u64, event: u32, now: u64, value: u64, aux: u64, b: Slice[u8]) -> BootState can(LockLevel <= 3) {
+    return GSP.with::[BootState](|inout owner| { return transition(inout owner.session, inout owner.id, ticket, event, now, value, aux, b); });
+}

@@ -1,0 +1,89 @@
+// Signed desktop coordinates, unsigned output coordinates and wide intermediate edges.
+@repr(C)
+pub struct Rect { pub x: i32 = 0, pub y: i32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
+@repr(C)
+pub struct Area { pub x: u32 = 0, pub y: u32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
+pub struct Bounds { pub l: i64, pub t: i64, pub r: i64, pub b: i64 }
+pub fn area(x: u32, y: u32, w: u32, h: u32) -> Area {
+    return Area { x: x, y: y, width: w, height: h };
+}
+pub fn bounds(x: i64, y: i64, w: u32, h: u32) -> Bounds {
+    return Bounds { l: x, t: y, r: saturating_add(x, w as i64), b: saturating_add(y, h as i64) };
+}
+impl Rect {
+    pub fn at(self, x: i64, y: i64) -> Bounds {
+        return bounds(saturating_add(x, self.x as i64), saturating_add(y, self.y as i64), self.width, self.height);
+    }
+}
+impl Bounds {
+    pub fn empty(self) -> bool { return self.l >= self.r || self.t >= self.b; }
+    pub fn intersect(self, a: Bounds) -> Bounds {
+        return Bounds { l: max(self.l, a.l), t: max(self.t, a.t), r: min(self.r, a.r), b: min(self.b, a.b) };
+    }
+    pub fn local(self, x: i64, y: i64) -> Area {
+        if self.empty() { return Area { ..default }; }
+        return area((self.l - x) as u32, (self.t - y) as u32, (self.r - self.l) as u32, (self.b - self.t) as u32);
+    }
+}
+impl Area {
+    pub fn right(self) -> u32 { return saturating_add(self.x, self.width); }
+    pub fn bottom(self) -> u32 { return saturating_add(self.y, self.height); }
+    pub fn empty(self) -> bool { return self.width == 0 || self.height == 0; }
+    pub fn valid(self, w: u32, h: u32) -> bool {
+        return !self.empty() && self.x <= w && self.y <= h && self.width <= w - self.x && self.height <= h - self.y;
+    }
+    pub fn contains(self, a: Area) -> bool {
+        return self.x <= a.x && self.y <= a.y && self.right() >= a.right() && self.bottom() >= a.bottom();
+    }
+    pub fn union_box(self, a: Area) -> Area {
+        let x = min(self.x, a.x);
+        let y = min(self.y, a.y);
+        return area(x, y, max(self.right(), a.right()) - x, max(self.bottom(), a.bottom()) - y);
+    }
+    pub fn intersect(self, a: Area) -> Area {
+        let x = max(self.x, a.x);
+        let y = max(self.y, a.y);
+        return area(x, y, saturating_sub(min(self.right(), a.right()), x), saturating_sub(min(self.bottom(), a.bottom()), y));
+    }
+    pub fn merge(self, a: Area) -> Option[Area] {
+        if self.x == a.x && self.width == a.width && self.y <= a.bottom() && a.y <= self.bottom() {
+            let y = min(self.y, a.y);
+            return Some(area(self.x, y, self.width, max(self.bottom(), a.bottom()) - y));
+        }
+        if self.y == a.y && self.height == a.height && self.x <= a.right() && a.x <= self.right() {
+            let x = min(self.x, a.x);
+            return Some(area(x, self.y, max(self.right(), a.right()) - x, self.height));
+        }
+        return None;
+    }
+    pub fn pixels(self) -> u64 { return (self.width as u64) * (self.height as u64); }
+}
+fn corner(r: u32, x: u32, y: u32) -> bool {
+    if x >= r || y >= r { return true; }
+    let dx = 2u32 * (r - x) - 1;
+    let dy = 2u32 * (r - y) - 1;
+    return dx * dx + dy * dy <= 4u32 * r * r;
+}
+pub fn contains_pixel(rect: Rect, radius: u8, px: i32, py: i32) -> bool {
+    let x = (px as i64) - (rect.x as i64);
+    let y = (py as i64) - (rect.y as i64);
+    if x < 0 || y < 0 || x >= (rect.width as i64) || y >= (rect.height as i64) { return false; }
+    let r = min(radius as u32, min(rect.width, rect.height) / 2);
+    return corner(r, min(x as u32, rect.width - 1 - (x as u32)), min(y as u32, rect.height - 1 - (y as u32)));
+}
+fn inset(r: u32, h: u32, y: u32) -> u32 {
+    let edge = min(y, h - 1 - y);
+    var x = 0u32;
+    while !corner(r, x, edge) { x += 1; }
+    return x;
+}
+pub fn band(w: u32, h: u32, radius: u8, y: u32) -> Area {
+    if y >= h || w == 0 { return Area { ..default }; }
+    let r = min(radius as u32, min(w, h) / 2);
+    let x = inset(r, h, y);
+    var end = y + 1;
+    while end < h && inset(r, h, end) == x {
+        if end >= r && end < h - r { end = h - r; } else { end += 1; }
+    }
+    return area(x, y, w - 2u32 * x, end - y);
+}

@@ -1,5 +1,5 @@
 //! Host-facing mapping ownership; see ADR0116.
-use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation, SharedPhysExtent}};
+use super::{Active, owned::{Access, Backing, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation, SharedPhysExtent}};
 use alloc::sync::Arc;
 use crate::{arch::runtime::{Runtime, Error}, frame_owner::{Frames, Pages}};
 use aluminos_memory::{Mapping, tables::InspectionReport};
@@ -8,11 +8,11 @@ impl HostMappings {
     pub(crate) fn reserve(&self, bytes: u64, alignment: u64) -> Result<OwnedReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.reserve(bytes, alignment).map_err(Error::OwnedMemory)
     }
-    pub(crate) fn reserve_at(&self, _address: u64, _bytes: u64) -> Result<OwnedReservation, Error> {
-        Err(Error::OwnedMemory("exact reservation unsupported".into()))
+    pub(crate) fn reserve_at(&self, address: u64, bytes: u64) -> Result<OwnedReservation, Error> {
+        self.0.admit_current().map_err(Error::OwnedMemory)?.reserve_at(address, bytes).map_err(Error::OwnedMemory)
     }
     pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
-        self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, pages).map_err(Error::OwnedMemory)
+        self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, Backing::Private(pages), ReservationAccess::ReadWrite).map_err(Error::OwnedMemory)
     }
     pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.commit(owner, offset, pages)
@@ -33,30 +33,33 @@ impl HostMappings {
     }
     pub(crate) fn commit_shared(
         &self,
-        _owner: &mut OwnedReservation,
-        _offset: u64,
-        _extent: Arc<SharedPhysExtent>,
-        _phys_offset: u64,
-        _bytes: u64,
-        _access: ReservationAccess,
+        owner: &mut OwnedReservation,
+        offset: u64,
+        extent: Arc<SharedPhysExtent>,
+        phys_offset: u64,
+        bytes: u64,
+        access: ReservationAccess,
         _huge: bool,
     ) -> Result<(), Error> {
-        Err(Error::OwnedMemory("shared commit unsupported".into()))
+        let backing = Backing::Shared { extent, start: phys_offset, bytes };
+        self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, backing, access).map_err(Error::OwnedMemory)
     }
     pub(crate) fn commit_shared_batch(
         &self,
-        _owner: &mut OwnedReservation,
-        _specs: alloc::vec::Vec<(u64, Arc<SharedPhysExtent>, u64, u64, ReservationAccess, bool)>,
+        owner: &mut OwnedReservation,
+        specs: alloc::vec::Vec<(u64, Arc<SharedPhysExtent>, u64, u64, ReservationAccess, bool)>,
     ) -> Result<(), Error> {
-        Err(Error::OwnedMemory("shared commit unsupported".into()))
+        for (offset, extent, start, bytes, access, huge) in specs {
+            self.commit_shared(owner, offset, extent, start, bytes, access, huge)?;
+        }
+        Ok(())
     }
+    // Inner-shareable invalidation covers all CPUs for either mask source.
     pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: u64) -> Result<(), Error> {
-        let _ = (owner, offset, bytes, access);
-        Err(Error::OwnedMemory("unsupported".into()))
+        self.0.admit_current().map_err(Error::OwnedMemory)?.protect_reservation(owner, offset, bytes, access).map_err(Error::OwnedMemory)
     }
     pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: &core::sync::atomic::AtomicU64) -> Result<(), Error> {
-        let _ = (owner, offset, bytes, access);
-        Err(Error::OwnedMemory("unsupported".into()))
+        self.protect_reservation_masked(owner, offset, bytes, access, u64::MAX)
     }
     #[allow(dead_code)]
     pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {

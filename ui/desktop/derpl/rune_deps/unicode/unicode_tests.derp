@@ -1,0 +1,186 @@
+import unicode.{ normalize, Normalization, graphemes, codepoints, display_width, to_lowercase, to_uppercase };
+import std.core.text.{ Utf8, slice_eq };
+
+fn checked(value: Slice[u8]) -> Utf8 can(Panic) {
+    return match Utf8.checked(value) { Some(v) => v, None => panic("invalid UTF-8") };
+}
+
+@test
+fn boundaries() can(Ffi, Panic) {
+    let input = checked("字é👩‍💻🇯🇵");
+    let expected = ["字", "é", "👩‍💻", "🇯🇵"];
+    var count = 0usize;
+    let rc = graphemes(input, |start, end| {
+            assert(slice_eq(input.bytes()[start..end], expected[count]));
+            count += 1usize;
+        });
+    assert(rc == Ok(()) && count == 4usize);
+    assert(graphemes(checked(""), |start, end| { panic("empty"); }) == Ok(()));
+}
+
+@test
+fn normalize_counted_text() can(Alloc, Ffi, Panic) {
+    let input = checked("Straße\0é");
+    let a = match normalize(input, Normalization.Nfc) { Ok(v) => move v, Err(_) => panic("nfc") };
+    defer (move a).dispose();
+    let b = match normalize(input, Normalization.FoldedNfc) { Ok(v) => move v, Err(_) => panic("fold") };
+    defer (move b).dispose();
+    assert(a.eq_slice("Straße\0é") && b.eq_slice("strasse\0é"));
+
+    let c = match normalize(checked("é"), Normalization.Nfd) { Ok(v) => move v, Err(_) => panic("nfd") };
+    defer (move c).dispose();
+    assert(c.len() == 3usize);
+
+    let d = match normalize(checked("ﬁ"), Normalization.Nfkc) { Ok(v) => move v, Err(_) => panic("nfkc") };
+    defer (move d).dispose();
+    assert(d.eq_slice("fi"));
+
+    let e = match normalize(checked("ﬁ"), Normalization.Nfkd) { Ok(v) => move v, Err(_) => panic("nfkd") };
+    defer (move e).dispose();
+    assert(e.eq_slice("fi"));
+}
+
+@test
+fn width_and_case() can(Alloc, Ffi, Panic) {
+    assert(display_width(checked("hi字")) == Ok(4usize));
+    var cp_count = 0usize;
+    assert(codepoints(checked("a字"), |cp, s, e| { let _ = cp; let _ = s; let _ = e; cp_count += 1usize; }) == Ok(()));
+    assert_eq(cp_count, 2usize);
+
+    let lo = match to_lowercase(checked("ПрИвЕт")) { Ok(v) => move v, Err(_) => panic("lo") };
+    defer (move lo).dispose();
+    assert(lo.eq_slice("привет"));
+
+    let up = match to_uppercase(checked("привет")) { Ok(v) => move v, Err(_) => panic("up") };
+    defer (move up).dispose();
+    assert(up.eq_slice("ПРИВЕТ"));
+}
+
+import unicode.{
+    LineBreaks,
+    WordBreaks,
+    SentenceBreaks,
+    Direction,
+    BidiVisual, BidiParagraph, needs_bidi,
+    bidi_reorder_utf8,
+    word_boundaries,
+    sentence_boundaries,
+    paragraph_direction,
+    next_scalar,
+};
+@test
+fn breaks_and_direction() can(Alloc, Ffi, Panic) {
+    var lines = match LineBreaks.new(checked("a b\r\n字")) { Ok(v) => move v, Err(_) => panic("breaks") };
+    defer (move lines).dispose();
+    assert(lines.next_line_break() == Some(2usize));
+    assert(lines.next_line_break() == Some(5usize));
+    assert(lines.next_line_break() == Some(8usize));
+    assert(lines.next_line_break() == None);
+    assert(paragraph_direction(checked("123 אב")) == Direction.Rtl);
+    assert(paragraph_direction(checked("! abc")) == Direction.Ltr);
+    assert(paragraph_direction(checked("123")) == Direction.Neutral);
+    var at = 0usize;
+    assert(next_scalar(checked("字"), inout at) == Some(23383u32) && at == 3usize);
+}
+
+@test
+fn bidi_wrapped_lines() can(Alloc, Ffi, Panic) {
+    assert(!needs_bidi(0x410u32) && needs_bidi(0x5d0u32) && needs_bidi(0x2067u32));
+    var p = match BidiParagraph.new(checked("A אב גד 12"), Direction.Ltr) { Ok(v) => move v, Err(_) => panic("resolve") };
+    defer (move p).dispose();
+    assert(p.level(4usize) == 1u8 && p.level(8usize) == 2u8);
+    assert(p.reorder_line(5usize) == Ok(()) && p.level(4usize) == 0u8);
+    assert(p.reorder_line(4usize) != Ok(()) && p.reorder_line(11usize) != Ok(()));
+    assert(p.reorder_line(10usize) == Ok(()));
+    let order = [0usize, 1usize, 3usize, 2usize, 4usize, 8usize, 9usize, 7usize, 6usize, 5usize];
+    for i in 0usize..order.len() { assert(p.logical_at(i) == order[i]); }
+}
+
+@test
+fn bidi_visual_reordering() can(Alloc, Ffi, Panic) {
+    // Pure LTR
+    let ltr = match bidi_reorder_utf8(checked("hello"), Direction.Neutral) { Ok(v) => move v, Err(_) => panic("ltr") };
+    defer (move ltr).dispose();
+    assert(ltr.visual.eq_slice("hello"));
+    assert(ltr.base_direction == Direction.Ltr);
+    assert_eq(ltr.levels.len(), 5usize);
+    assert_eq(ltr.levels.as_slice()[0], 0u8);
+
+    // Pure RTL Hebrew ("אבג" -> visually "גבא")
+    let rtl = match bidi_reorder_utf8(checked("אבג"), Direction.Neutral) { Ok(v) => move v, Err(_) => panic("rtl") };
+    defer (move rtl).dispose();
+    assert(rtl.visual.eq_slice("גבא"));
+    assert(rtl.base_direction == Direction.Rtl);
+    assert_eq(rtl.levels.len(), 3usize);
+    assert_eq(rtl.levels.as_slice()[0], 1u8);
+    assert_eq(rtl.levels.as_slice()[1], 1u8);
+    assert_eq(rtl.levels.as_slice()[2], 1u8);
+    assert_eq(rtl.logical_map.as_slice()[0], 2usize);
+    assert_eq(rtl.logical_map.as_slice()[1], 1usize);
+    assert_eq(rtl.logical_map.as_slice()[2], 0usize);
+
+    // Mixed LTR + RTL + LTR
+    let mixed = match bidi_reorder_utf8(checked("abc אבג def"), Direction.Ltr) { Ok(v) => move v, Err(_) => panic("mixed") };
+    defer (move mixed).dispose();
+    assert(mixed.visual.eq_slice("abc גבא def"));
+    assert(mixed.base_direction == Direction.Ltr);
+    assert_eq(mixed.levels.as_slice()[0], 0u8);
+    assert_eq(mixed.levels.as_slice()[4], 1u8);
+    assert_eq(mixed.levels.as_slice()[5], 1u8);
+    assert_eq(mixed.levels.as_slice()[6], 1u8);
+    assert_eq(mixed.levels.as_slice()[8], 0u8);
+
+    // Mixed LTR + RTL + EN numbers (UAX #9 raises EN after R to level 2)
+    let mixed_num = match bidi_reorder_utf8(checked("abc אבג 123"), Direction.Ltr) { Ok(v) => move v, Err(_) => panic("mixed_num") };
+    defer (move mixed_num).dispose();
+    assert(mixed_num.visual.eq_slice("abc 123 גבא"));
+    assert_eq(mixed_num.levels.as_slice()[8], 2u8);
+
+    // Empty input
+    let empty = match bidi_reorder_utf8(checked(""), Direction.Neutral) { Ok(v) => move v, Err(_) => panic("empty") };
+    defer (move empty).dispose();
+    assert(empty.visual.is_empty() && empty.levels.len() == 0usize);
+}
+
+@test
+fn uax29_word_and_sentence_breaks() can(Alloc, Ffi, Panic) {
+    let wtext = checked("Hello, world! don't 3.14");
+    let wexpected = ["Hello", ",", " ", "world", "!", " ", "don't", " ", "3.14"];
+    var widx = 0usize;
+    let wrc = word_boundaries(wtext, |start, end| {
+            assert(widx < wexpected.len());
+            assert(slice_eq(wtext.bytes()[start..end], wexpected[widx]));
+            widx += 1usize;
+        });
+    assert(wrc == Ok(()) && widx == wexpected.len());
+
+    var wb_empty = match WordBreaks.new(checked("")) { Ok(v) => move v, Err(_) => panic("wb empty") };
+    defer (move wb_empty).dispose();
+    assert(wb_empty.next_word_break() == None);
+
+    // Sentence boundaries (decimal 3.14 must not split, CRLF splits, punctuation + space splits)
+    let stext = checked("Hello, world! Value is 3.14. Next?\r\nLine two.");
+    let sexpected = ["Hello, world! ", "Value is 3.14. ", "Next?\r\n", "Line two."];
+    var sidx = 0usize;
+    let src = sentence_boundaries(stext, |start, end| {
+            assert(sidx < sexpected.len());
+            assert(slice_eq(stext.bytes()[start..end], sexpected[sidx]));
+            sidx += 1usize;
+        });
+    assert(src == Ok(()) && sidx == sexpected.len());
+
+    // CJK sentence terminators
+    let cjk = checked("こんにちは。元気ですか？");
+    let cjk_exp = ["こんにちは。", "元気ですか？"];
+    var cidx = 0usize;
+    let crc = sentence_boundaries(cjk, |start, end| {
+            assert(slice_eq(cjk.bytes()[start..end], cjk_exp[cidx]));
+            cidx += 1usize;
+        });
+    assert(crc == Ok(()) && cidx == 2usize);
+
+    var sb_empty = match SentenceBreaks.new(checked("")) { Ok(v) => move v, Err(_) => panic("sb empty") };
+    defer (move sb_empty).dispose();
+    assert(sb_empty.next_sentence_break() == None);
+}
+

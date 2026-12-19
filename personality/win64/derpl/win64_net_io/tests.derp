@@ -5,7 +5,7 @@ import c_abi.{ wnio_open_socket, wnio_set_modes, wnio_bind_port, wnio_change, wn
 import bounds.{ Spans, MAX_IO, BOUND, LISTENING, CONNECTING, CONNECTED, CLOSED, CAP, gather_capacity };
 import overlapped.{ Request, Progress, WakeList, StatusWrite, ACCEPT, CONNECT, SEND, RECEIVE, ADDRESS_CHANGE,
     INVALID_ARG, PENDING, MISSING };
-import ports.{ Packet, FULL, EMPTY };
+import ports.{ Packet, FULL, EMPTY, INVALID };
 import transport.{ CLOSE_TCP, POLL_TCP, RELEASE_TCP, CLOSE_UDP };
 import std.linux.thread.{ ThreadGroup };
 
@@ -204,7 +204,6 @@ fn accept_attachment_preserves_target_and_owns_native_backlog() can(LockLevel <=
     read.socket = 21u64;
     let t2 = start(read);
     assert_eq(wnio_close_socket(PID, 21u64), 0u32);
-    assert_eq(wnio_destroy(PORT), 170u32);
     let _ = finish(t2, 995u32, 10u64, 88u64);
     let _ = packet(995u32, 44u64);
     assert_eq(wnio_destroy(PORT), 0u32);
@@ -260,6 +259,77 @@ fn connect_send_fifo_partial_and_address_change() can(LockLevel <= 4, Panic) {
     assert_eq(wnio_change(PID, SOCKET, CLOSED), 0u32);
     assert_eq(wnio_change(PID, SOCKET, CONNECTED), INVALID_ARG);
     end();
+}
+
+@test
+fn destroy_before_socket_close_reclaims_slots() can(LockLevel <= 4, Panic) {
+    for i in 0u64..96u64 {
+        let id = PORT + i;
+        assert_eq(wnio_create(id, 88u64), 0u32);
+        open(SOCKET, 0u32);
+        assert_eq(wnio_bind_port(PID, SOCKET, id, 99u64), 0u32);
+        assert_eq(wnio_destroy(id), 0u32);
+        assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    }
+}
+
+@test
+fn destroy_discards_full_queue() can(LockLevel <= 2, Panic) {
+    var wake = 0u64;
+    var pkt = Packet { ..default };
+    assert_eq(wnio_create(PORT, 88u64), 0u32);
+    for i in 0usize..CAP {
+        pkt.key = i as u64;
+        assert_eq(wnio_post(PORT, pkt, inout wake), 0u32);
+    }
+    assert_eq(wnio_post(PORT, pkt, inout wake), FULL);
+    assert_eq(wnio_destroy(PORT), 0u32);
+    assert_eq(wnio_create(PORT, 77u64), 0u32);
+    assert_eq(wnio_dequeue(PORT, inout pkt, inout wake), EMPTY);
+    assert_eq(wnio_post(PORT, pkt, inout wake), 0u32);
+    assert_eq(wake, 77u64);
+    assert_eq(wnio_destroy(PORT), 0u32);
+}
+
+@test
+fn closing_rejects_producers_until_last_detach() can(LockLevel <= 4, Panic) {
+    setup(CONNECTED);
+    open(21u64, CONNECTED);
+    open(22u64, CONNECTED);
+    assert_eq(wnio_bind_port(PID, 21u64, PORT, 44u64), 0u32);
+    var wake = 0u64;
+    var pkt = Packet { ..default };
+    assert_eq(wnio_post(PORT, pkt, inout wake), 0u32);
+    assert_eq(wnio_destroy(PORT), 0u32);
+    assert_eq(wnio_destroy(PORT), INVALID);
+    assert_eq(wnio_bind_port(PID, 22u64, PORT, 55u64), INVALID);
+    assert_eq(wnio_post(PORT, pkt, inout wake), INVALID);
+    assert_eq(wake, 0u64);
+    assert_eq(wnio_dequeue(PORT, inout pkt, inout wake), INVALID);
+    var ticket = 0u64;
+    assert_eq(wnio_begin(request(RECEIVE), inout ticket), INVALID);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    assert_eq(wnio_create(PORT, 77u64), INVALID);
+    assert_eq(wnio_retire_process(PID), 0u32);
+    assert_eq(wnio_create(PORT, 77u64), 0u32);
+    assert_eq(wnio_destroy(PORT), 0u32);
+}
+
+@test
+fn late_flush_cannot_spend_reused_slot_reservation() can(LockLevel <= 4, Panic) {
+    setup(CONNECTED);
+    let old = start(request(RECEIVE));
+    assert_eq(wnio_destroy(PORT), 0u32);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    setup(CONNECTED);
+    var r = request(RECEIVE);
+    r.over += 32u64;
+    let fresh = start(r);
+    let _ = finish(old, 995u32, 10u64, 0u64);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    let _ = finish(fresh, 995u32, 10u64, 88u64);
+    assert_eq(packet(995u32, 99u64).over, r.over);
+    assert_eq(wnio_destroy(PORT), 0u32);
 }
 
 @test

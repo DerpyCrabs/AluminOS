@@ -1,5 +1,5 @@
 import std.kernel.sync.{ IrqLinearOrderedMutex };
-import chunked_slab.lib.{ ChunkedSlab };
+import chunked_slab.lib.{ LinearChunkedSlab };
 import transitions.{ CPUS, TIMERS, WakeState, Key, generation, issue, may_park, publish, kick, deadline, minimum, withdraw, drained };
 
 pub const OK: u32 = 0u32;
@@ -23,19 +23,27 @@ pub struct HomeResult {
 }
 
 pub linear struct HomeLease { generation: u64 }
+pub linear struct TaskLease { ticket: u64 }
+
+impl TaskLease {
+    pub fn dispose(own self) {
+        let TaskLease { ticket: _ } = move self;
+    }
+}
+
 pub linear struct TimerLease { generation: u64, ticket: u64 }
 enum Owner { Offline, Online(HomeLease) }
 enum Slot { Free, Owned(TimerLease) }
 
 // The key is the ordered index. Its ticket becomes zero at selection,
 // while the lease remains live through callback/destructor return.
-struct Home {
+linear struct Home {
     owner: Owner,
     last: u64,
     closing: bool,
     wake: WakeState,
     serial: u64,
-    tasks: ChunkedSlab[u8],
+    tasks: LinearChunkedSlab[TaskLease],
     floor: u64,
     keys: [Key; TIMERS],
     timers: [Slot; TIMERS],
@@ -45,8 +53,7 @@ impl Home {
     // Required by the generic mutex. Static homes are never moved out.
     pub fn dispose(own self) requires(self.last == 0u64) {
         let Home { owner, last: _, closing: _, wake: _, serial: _, tasks, floor: _, keys: _, timers } = move self;
-        var t_slab = tasks;
-        t_slab.clear_and_free();
+        (move tasks).dispose();
         if let Owner.Online(h) = move owner { let HomeLease { generation: _ } = move h; }
         for item in move timers {
             if let Slot.Owned(t) = move item { let TimerLease { generation: _, ticket: _ } = move t; }
@@ -60,7 +67,7 @@ impl Bank {
     fn new() -> Bank {
         return Bank { lock: IrqLinearOrderedMutex::[Home, 1].new(Home {
                     owner: Owner.Offline, last: 0u64, closing: false, wake: WakeState { ..default },
-                    serial: 0u64, tasks: ChunkedSlab::[u8].new(), floor: 0u64, keys: [Key { ..default }; TIMERS], timers: [Slot.Free; TIMERS]
+                    serial: 0u64, tasks: LinearChunkedSlab::[TaskLease].new(), floor: 0u64, keys: [Key { ..default }; TIMERS], timers: [Slot.Free; TIMERS]
                 }) };
     }
 }
@@ -141,7 +148,7 @@ fn retire(inout h: Home) -> u32 {
 fn reserve(inout h: Home, inout r: HomeResult, timer: bool, now: u64, delay: u64) -> u32 {
     if h.closing { return CLOSED; }
     if !timer {
-        let tag = h.tasks.insert(1u8);
+        let tag = h.tasks.insert_with(|ticket| TaskLease { ticket: ticket });
         if tag == 0u64 { return FULL; }
         r.ticket = tag;
         return OK;
@@ -199,7 +206,10 @@ fn select_timer(inout h: Home, inout r: HomeResult, cancel: bool, peek: bool, ti
 @max_stack(4096)
 fn finish(inout h: Home, id: u64) -> u32 {
     if id == 0u64 { return STALE; }
-    if let Some(_) = h.tasks.remove(id) { return OK; }
+    if let Some(task) = h.tasks.remove(id) {
+        let TaskLease { ticket } = move task;
+        return if ticket == id { OK } else { STALE };
+    }
     for i in 0usize..TIMERS {
         if h.keys[i].ticket != 0u64 { continue; }
         let slot = inout h.timers[i];

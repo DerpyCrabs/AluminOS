@@ -1,0 +1,178 @@
+import geometry.{ KhLayout, SLABS, CLASS, NONE, UNIT, LIMIT, PAGE, small, rounded };
+import bitmap.{ Chunk, CACHE, FIXED, FREE, LIVE, CACHED, DEMAND, RETIRED, matches_run, change, find };
+import pool.{ HeapOwner, KhState, bootstrap, extent };
+
+pub linear struct Block { address: usize, bytes: usize, chunk: Chunk, source: usize }
+
+fn contains(r: Chunk, addr: usize) -> bool
+ensures(result == (r.base != 0usize && addr >= r.base && addr - r.base < r.bytes && r.mode != RETIRED)) {
+    return r.base != 0usize && addr >= r.base && addr - r.base < r.bytes && r.mode != RETIRED;
+}
+
+fn locate(s: KhState, m: Slice[usize], address: usize) -> Chunk
+ensures(result.base == 0usize || (address >= result.base && address - result.base < result.bytes)) {
+    let a = bootstrap(s, m);
+    if contains(a, address) { return a; }
+    var cursor = s.words;
+    while cursor > FIXED decreases(cursor) {
+        let r = extent(s, m, cursor);
+        if r.base == 0usize || contains(r, address) { return r; }
+        cursor = r.at;
+    }
+    return Chunk { ..default };
+}
+
+// The tag FREE grants a specific found run. For an existing reservation
+// the caller supplies the address and the bitmap must confirm ownership.
+fn select_run(s: KhState, m: Slice[usize], bytes: usize, alignment: usize) -> Option[Block]
+requires(bytes > 0usize && alignment >= UNIT) {
+    let a = bootstrap(s, m);
+    if a.base == 0usize { return None; }
+    let addr = find(m, a, bytes, alignment);
+    if addr != 0usize { return Some(Block { address: addr, bytes: bytes, chunk: a, source: FREE }); }
+    var cursor = s.words;
+    while cursor > FIXED decreases(cursor) {
+        let r = extent(s, m, cursor);
+        if r.base == 0usize { return None; }
+        let p = find(m, r, bytes, alignment);
+        if p != 0usize { return Some(Block { address: p, bytes: bytes, chunk: r, source: FREE }); }
+        cursor = r.at;
+    }
+    return None;
+}
+
+fn transition(inout h: HeapOwner, m: MutSlice[usize], own token: Block, dest: usize) -> usize
+ensures(result == 0usize || dest <= CACHED) {
+    let Block { address, bytes, chunk, source } = move token;
+    let s = h.state;
+    if bytes == 0usize || bytes > LIMIT || source == dest || source > CACHED || dest > CACHED { return 0usize; }
+    if (source == LIVE && s.used < bytes) || (source == CACHED && s.cached < bytes) { return 0usize; }
+    if source == FREE && (s.used > s.capacity || s.cached > s.capacity - s.used || bytes > s.capacity - s.used - s.cached) { return 0usize; }
+    if dest == LIVE && (s.used > s.capacity || bytes > s.capacity - s.used) { return 0usize; }
+    if dest == CACHED && (s.cached > s.capacity || bytes > s.capacity - s.cached) { return 0usize; }
+    let detach = dest == FREE && chunk.mode == DEMAND && chunk.used == bytes;
+    if detach && (chunk.at >= m.len() || m.len() - chunk.at < 4usize || s.capacity < chunk.bytes ||
+        s.regions == 0usize || s.pending >= m.len()) { return 0usize; }
+    if !change(m, chunk, address, bytes, source, dest) { return 0usize; }
+    if source == LIVE { h.state.used = s.used - bytes; }
+    if dest == LIVE { h.state.used = s.used + bytes; }
+    if source == CACHED { h.state.cached = s.cached - bytes; }
+    if dest == CACHED { h.state.cached = s.cached + bytes; }
+    if detach {
+        m[chunk.at + 3usize] = RETIRED;
+        h.state.capacity = s.capacity - chunk.bytes;
+        h.state.regions = s.regions - 1usize;
+        h.state.pending = s.pending + 1usize;
+    }
+    return address;
+}
+
+pub fn transfer(inout h: HeapOwner, m: MutSlice[usize], addr: usize, bytes: usize, source: usize, dest: usize) -> bool
+ensures(!result || (addr != 0usize && source != FREE && dest <= CACHED)) {
+    if addr == 0usize || source == FREE { return false; }
+    let r = locate(h.state, m[..], addr);
+    if r.base == 0usize { return false; }
+    return transition(inout h, m, Block { address: addr, bytes: bytes, chunk: r, source: source }, dest) == addr;
+}
+
+pub fn reserve(inout h: HeapOwner, m: MutSlice[usize], bytes: usize, alignment: usize, dest: usize) -> usize
+ensures(result == 0usize || dest <= CACHED) {
+    if bytes == 0usize || alignment < UNIT { return 0usize; }
+    let Some(token) = select_run(h.state, m[..], bytes, alignment) else { return 0usize; };
+    return transition(inout h, m, move token, dest);
+}
+
+pub fn can_fit(s: KhState, m: Slice[usize], bytes: usize, alignment: usize) -> bool
+ensures(!result || (bytes > 0usize && bytes % UNIT == 0usize)) {
+    if bytes == 0usize || bytes % UNIT != 0usize || alignment < UNIT { return false; }
+    let Some(token) = select_run(s, m, bytes, alignment) else { return false; };
+    let Block { address, bytes: length, chunk, source } = move token;
+    return matches_run(m, chunk, address, length, source);
+}
+
+struct Slot { index: usize = 0, bit: usize = 0, address: usize = 0, size: usize = 0 }
+
+fn vacancy(s: KhState, m: Slice[usize], l: KhLayout) -> Slot
+ensures(result.address == 0usize || (result.index < m.len() && result.index < CACHE && result.size <= PAGE &&
+    result.size >= l.bytes && result.size >= l.alignment && result.address >= s.slabs && result.address - s.slabs < SLABS)) {
+    let empty = Slot { ..default };
+    let c = small(l, s.online);
+    if c == NONE || s.slabs > usize.MAX - SLABS || m.len() < CACHE { return empty; }
+    let size = UNIT << c;
+    let region = l.cpu * 9usize + c;
+    let slots = CLASS / size;
+    for w in 0usize..16usize {
+        if w * 64usize >= slots { break; }
+        let i = region * 16usize + w;
+        let free = ~m[i];
+        if free != 0usize {
+            let b = trailing_zeros(free) as usize;
+            let pos = w * 64usize + b;
+            if b >= 64usize || pos >= slots { break; }
+            let offset = pos * size;
+            if offset >= CLASS { break; }
+            return Slot { index: i, bit: 1usize << b, address: s.slabs + region * CLASS + offset, size: size };
+        }
+    }
+    return empty;
+}
+
+pub fn has_small(s: KhState, m: Slice[usize], l: KhLayout) -> bool
+ensures(!result || m.len() > 0usize) {
+    return vacancy(s, m, l).address != 0usize;
+}
+
+pub fn slab(inout h: HeapOwner, m: MutSlice[usize], l: KhLayout) -> usize
+ensures(result == 0usize || (m.len() > 0usize && h.state.used <= h.state.capacity && h.state.used >= l.bytes)) {
+    let slot = vacancy(h.state, m[..], l);
+    if slot.address == 0usize || h.state.used > h.state.capacity || h.state.cached > h.state.capacity - h.state.used ||
+    slot.size > h.state.capacity - h.state.used - h.state.cached { return 0usize; }
+    m[slot.index] |= slot.bit;
+    h.state.used += slot.size;
+    return slot.address;
+}
+
+// Decode the home from the pointer. The freeing CPU may be different
+// or may lack a CPU identity altogether.
+fn occupied(s: KhState, m: Slice[usize], p: usize, l: KhLayout) -> Slot
+ensures(result.address == 0usize || (result.address == p && result.index < m.len() && result.size <= s.used)) {
+    let bad = Slot { ..default };
+    if p == 0usize || p < s.slabs || p - s.slabs >= SLABS { return bad; }
+    let offset = p - s.slabs;
+    let region = offset / CLASS;
+    let c = region % 9usize;
+    let home = region / 9usize;
+    let original = KhLayout { bytes: l.bytes, alignment: l.alignment, cpu: home };
+    if small(original, s.online) != c { return bad; }
+    let size = UNIT << c;
+    if offset % size != 0usize || s.used < size { return bad; }
+    let pos = offset % CLASS / size;
+    let i = region * 16usize + pos / 64usize;
+    let bit = 1usize << (pos % 64usize);
+    if i >= CACHE || i >= m.len() || (m[i] & bit) == 0usize { return bad; }
+    return Slot { address: p, index: i, bit: bit, size: size };
+}
+
+pub fn free_small(inout h: HeapOwner, m: MutSlice[usize], addr: usize, l: KhLayout) -> bool
+ensures(!result || addr != 0usize) {
+    let slot = occupied(h.state, m[..], addr, l);
+    if slot.address == 0usize { return false; }
+    m[slot.index] &= ~slot.bit;
+    h.state.used -= slot.size;
+    return true;
+}
+
+pub fn cached(s: KhState, m: Slice[usize], p: usize, bytes: usize) -> bool
+ensures(!result || (p != 0usize && p % PAGE == 0usize && bytes <= s.cached)) {
+    if p == 0usize || p % PAGE != 0usize || bytes > s.cached { return false; }
+    let r = locate(s, m, p);
+    return r.base != 0usize && matches_run(m, r, p, bytes, CACHED);
+}
+
+pub fn is_live(s: KhState, m: Slice[usize], p: usize, l: KhLayout) -> bool
+ensures(!result || (p != 0usize && l.alignment != 0usize && p % l.alignment == 0usize)) {
+    if l.alignment == 0usize || p % l.alignment != 0usize || p == 0usize { return false; }
+    if p >= s.slabs && p - s.slabs < SLABS { return occupied(s, m, p, l).address != 0usize; }
+    let r = locate(s, m, p);
+    return r.base != 0usize && matches_run(m, r, p, rounded(l.bytes), LIVE);
+}

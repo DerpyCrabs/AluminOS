@@ -1,0 +1,10 @@
+import ring.{ SubmissionTicket };
+import packets.{ RingReservation };
+// DL3102
+fn duplicate(own r: RingReservation) -> (RingReservation, RingReservation) {
+    return (move r, move r);
+}
+
+fn twice(own t: SubmissionTicket) -> (SubmissionTicket, SubmissionTicket) {
+    return (move t, move t);
+}

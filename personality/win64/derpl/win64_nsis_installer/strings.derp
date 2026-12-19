@@ -1,0 +1,284 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_contains_ascii_ci };
+import storage.{ starts, ends, dword, word, put, add, Span, store, OOM, PATH };
+import zip.{ safe };
+
+pub fn utf8(inout out: Vec[u8], c: usize) -> Result[(), u32] can(Alloc) {
+    if c < 128 { return put(inout out, c as u8); }
+    if c < 2048 { try put(inout out, (192 | (c >> 6)) as u8); }
+    else {
+        if c < 65536 { try put(inout out, (224 | (c >> 12)) as u8); }
+        else {
+            try put(inout out, (240 | (c >> 18)) as u8);
+            try put(inout out, (128 | ((c >> 12) & 63)) as u8);
+        }
+        try put(inout out, (128 | ((c >> 6) & 63)) as u8);
+    }
+    return put(inout out, (128 | (c & 63)) as u8);
+}
+pub fn basename(s: Slice[u8]) -> Slice[u8] {
+    var p = s.len();
+    while p != 0 && s[p - 1] != 47 { p -= 1; }
+    return s[p..];
+}
+pub fn steam_name(s: Slice[u8]) -> u32 {
+    let name = basename(s);
+    if slice_eq_ascii_ci(name, "steam.exe") { return 1; }
+    if starts(name, "steambootstrapper_") && ends(name, ".txt") { return 2; }
+    return 0;
+}
+fn escape(c: usize, w: usize) -> bool {
+    return (c >= 1 && c <= 4) || (w == 1 && c >= 252 && c <= 255) || (w == 2 && c >= 0xe000 && c <= 0xe003);
+}
+fn unit(s: Slice[u8], p: usize, w: usize) -> usize {
+    if w == 1 { return s[p] as usize; }
+    return word(s, p);
+}
+fn scalar(s: Slice[u8], inout p: usize, w: usize) -> usize {
+    let c = unit(s, p, w);
+    p += w;
+    if c < 0xd800 || c > 0xdfff { return c; }
+    if c < 0xdc00 && p + 2 <= s.len() {
+        let d = word(s, p);
+        if d >= 0xdc00 && d <= 0xdfff {
+            p += 2;
+            return 65536 + (c - 0xd800) * 1024 + (d - 0xdc00);
+        }
+    }
+    return 0xfffd;
+}
+fn width(s: Slice[u8]) -> usize { return if s.len() >= 2 && word(s, 0) == 0 { 2usize } else { 1usize }; }
+
+// Extraction drops leading drive and variable components. An encoded
+// prefix is accepted only for the two bootstrap file classes.
+pub fn filename(s: Slice[u8], idx: usize, inout out: Vec[u8]) -> Result[bool, u32] can(Alloc) {
+    out.clear();
+    let w = width(s);
+    var p = idx * w;
+    if idx == 0 || idx >= 0x80000000 || p + w > s.len() { return Ok(false); }
+    let escaped = escape(unit(s, p, w), w);
+    var part = Vec::[u8].new();
+    defer (move part).dispose();
+    while p + w <= s.len() {
+        part.clear();
+        var coded = false;
+        var control = false;
+        var drive = false;
+        var stop = true;
+        while p + w <= s.len() {
+            let c = scalar(s, inout p, w);
+            if c == 0 { break; }
+            if c == 47 || c == 92 { stop = false; break; }
+            if escape(c, w) { coded = true; }
+            if c == 58 { drive = true; }
+            if c < 32 || (c >= 127 && c < 160) { control = true; }
+            try utf8(inout part, c);
+        }
+        let text = part.as_slice();
+        if slice_contains_ascii_ci(text, "$pluginsdir") { return Ok(false); }
+        if text.len() != 0 && !(out.len() == 0 && (coded || drive || text[0] == 36)) {
+            if coded || control || drive || slice_eq(text, ".") || slice_eq(text, "..") { return Ok(false); }
+            if out.len() != 0 { try put(inout out, 47); }
+            try add(inout out, text);
+        }
+        if stop { break; }
+    }
+    return Ok(out.len() != 0 && (!escaped || steam_name(out.as_slice()) != 0));
+}
+
+struct Binding { id: usize, text: Span }
+pub linear struct Variables { language: Vec[usize], names: Vec[Binding], bytes: Vec[u8] }
+impl Variables {
+    pub fn new() -> Variables { return Variables { language: Vec::[usize].new(), names: Vec::[Binding].new(), bytes: Vec::[u8].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Variables { names, bytes, language } = move self;
+        (move names).dispose();
+        (move language).dispose();
+        (move bytes).dispose();
+    }
+    // Use the first language table when the caller has no UI language.
+    pub fn load(inout self, h: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let start = dword(h, 36);
+        if dword(h, 40) == 0 || h.len() < 104 || start < 104 { return Ok(()); }
+        let size = dword(h, 100);
+        if size < 10 || start + size > h.len() { return Ok(()); }
+        for i in 0usize..(size - 10) / 4 {
+            try self.language.push(dword(h, start + 10 + 4 * i)) else |e| return Err(OOM);
+        }
+        return Ok(());
+    }
+    pub fn set(inout self, id: usize, s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let value = try store(inout self.bytes, s);
+        for i in 0usize..self.names.len() {
+            if self.names.at[i].id == id { self.names.at[i].text = value; return Ok(()); }
+        }
+        try self.names.push(Binding { id: id, text: value }) else |e| return Err(OOM);
+        return Ok(());
+    }
+    pub fn get(self, id: usize) -> Slice[u8] {
+        for i in 0usize..self.names.len() {
+            let b = self.names.at[i];
+            if b.id == id { return b.text.read(self.bytes); }
+        }
+        return match id {
+            22usize => self.install(),
+            23usize => "ExeDir", 25usize => "Temp", 26usize => "$PLUGINSDIR",
+            27usize => "ExeDir/setup.exe", 28usize => "setup.exe",
+            0x401ausize => "AppData", 0x401cusize => "LocalAppData", 0x4026usize => "Program Files",
+            0x4007usize => "Start Menu/Programs/Startup", 0x4010usize => "Desktop", 0x4002usize => "Start Menu/Programs", 0x400busize => "Start Menu",
+            0x4024usize => "Windows", 0x4025usize => "Windows/System32", 0x4005usize => "Documents",
+            0x4023usize => "ProgramData", 0x402busize => "Program Files/Common Files",
+            _ => "",
+        };
+    }
+    fn install(self) -> Slice[u8] {
+        for i in 0usize..self.names.len() {
+            let b = self.names.at[i];
+            if b.id == 21 { return b.text.read(self.bytes); }
+        }
+        return "";
+    }
+}
+fn variable(name: Slice[u8]) -> Option[usize] {
+    if name.len() == 1 && name[0] >= 48 && name[0] <= 57 { return Some((name[0] - 48) as usize); }
+    if name.len() == 2 && (name[0] == 82 || name[0] == 114) && name[1] >= 48 && name[1] <= 57 { return Some((name[1] - 38) as usize); }
+    if slice_eq_ascii_ci(name, "CMDLINE") { return Some(20); }
+    if slice_eq_ascii_ci(name, "INSTDIR") { return Some(21); }
+    if slice_eq_ascii_ci(name, "OUTDIR") { return Some(22); }
+    if slice_eq_ascii_ci(name, "EXEDIR") { return Some(23); }
+    if slice_eq_ascii_ci(name, "LANGUAGE") { return Some(24); }
+    if slice_eq_ascii_ci(name, "TEMP") { return Some(25); }
+    if slice_eq_ascii_ci(name, "PLUGINSDIR") { return Some(26); }
+    if slice_eq_ascii_ci(name, "EXEPATH") { return Some(27); }
+    if slice_eq_ascii_ci(name, "EXEFILE") { return Some(28); }
+    if slice_eq_ascii_ci(name, "HWNDPARENT") { return Some(29); }
+    if slice_eq_ascii_ci(name, "APPDATA") { return Some(0x401a); }
+    if slice_eq_ascii_ci(name, "LOCALAPPDATA") { return Some(0x401c); }
+    if slice_eq_ascii_ci(name, "PROGRAMFILES") { return Some(0x4026); }
+    if slice_eq_ascii_ci(name, "PROGRAMFILES32") { return Some(0x4026); }
+    if slice_eq_ascii_ci(name, "PROGRAMFILES64") { return Some(0x4026); }
+    if slice_eq_ascii_ci(name, "COMMONFILES") { return Some(0x402b); }
+    if slice_eq_ascii_ci(name, "DESKTOP") { return Some(0x4010); }
+    if slice_eq_ascii_ci(name, "SMPROGRAMS") { return Some(0x4002); }
+    if slice_eq_ascii_ci(name, "SMSTARTUP") { return Some(0x4007); }
+    if slice_eq_ascii_ci(name, "STARTMENU") { return Some(0x400b); }
+    if slice_eq_ascii_ci(name, "WINDIR") { return Some(0x4024); }
+    if slice_eq_ascii_ci(name, "SYSDIR") { return Some(0x4025); }
+    if slice_eq_ascii_ci(name, "DOCUMENTS") { return Some(0x4005); }
+    return None;
+}
+pub fn expand(text: Slice[u8], vars: Variables, inout out: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    var i = 0usize;
+    while i < text.len() {
+        let c = text[i];
+        i += 1;
+        if c == 36 {
+            if i < text.len() && text[i] == 36 { i += 1; try put(inout out, 36); continue; }
+            var j = i;
+            while j < text.len() {
+                let b = text[j];
+                if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { break; }
+                j += 1;
+            }
+            if let Some(id) = variable(text[i..j]) {
+                try add(inout out, vars.get(id));
+                i = j; continue;
+            }
+        }
+        try put(inout out, if c == 92 { 47u8 } else { c });
+    }
+    return Ok(());
+}
+pub fn decode(s: Slice[u8], idx: usize, vars: Variables, inout out: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    out.clear();
+    let start = if idx >= 0x80000000 { vars.language.get_or(0xffffffffusize - idx, 0) } else { idx };
+    var resume = Vec::[usize].new();
+    defer (move resume).dispose();
+    let w = width(s);
+    var p = start * w;
+    var plain = Vec::[u8].new();
+    defer (move plain).dispose();
+    while p + w <= s.len() {
+        var c = scalar(s, inout p, w);
+        if c == 0 {
+            if let Some(back) = resume.pop() { p = back; continue; }
+            break;
+        }
+        if escape(c, w) {
+            try expand(plain.as_slice(), vars, inout out);
+            plain.clear();
+            if c >= 252 { c = if w == 1 { 256 - c } else { 0xe004 - c }; }
+            if c == 4 {
+                if p + w > s.len() { return Err(PATH); }
+                try utf8(inout out, scalar(s, inout p, w));
+                continue;
+            }
+            if p + 2 > s.len() { return Err(PATH); }
+            let raw = word(s, p);
+            p += 2;
+            let id = (raw & 127) | ((raw >> 1) & 0x3f80);
+            if c == 1 {
+                let target = vars.language.get_or(id, 0);
+                if target != 0 {
+                    if resume.len() >= vars.language.len() || target * w >= s.len() { return Err(PATH); }
+                    try resume.push(p) else |e| return Err(OOM);
+                    p = target * w;
+                }
+            } else if c == 3 { try add(inout out, vars.get(id)); }
+            else if c == 2 {
+                let folder = if (raw & 128) == 0 { raw & 255 } else if (raw & 63) == 17 { 0x2busize } else { 0x26usize };
+                try add(inout out, vars.get(0x4000 + folder));
+            }
+        } else { try utf8(inout plain, c); }
+    }
+    return expand(plain.as_slice(), vars, inout out);
+}
+pub fn relative(path: Slice[u8]) -> Result[Slice[u8], u32] {
+    var i = 0usize;
+    while i < path.len() && path[i] == 47 { i += 1; }
+    let s = path[i..];
+    if !safe(s) || slice_contains_ascii_ci(s, "$pluginsdir") { return Err(PATH); }
+    for j in 0usize..s.len() { if s[j] < 32 || s[j] == 127 { return Err(PATH); } }
+    return Ok(s);
+}
+
+fn integer(text: Slice[u8]) -> i64 {
+    let negative = text.len() != 0 && text[0] == 45;
+    let start = if negative { 1usize } else { 0usize };
+    var n = 0i64;
+    for i in start..text.len() {
+        let c = text[i];
+        if c < 48 || c > 57 { break; }
+        n = n * 10 + ((c - 48) as i64);
+        if n > 2147483647 { break; }
+    }
+    return if negative { -n } else { n };
+}
+fn boundary(text: Slice[u8], count: usize) -> usize {
+    var n = 0usize;
+    for i in 0usize..text.len() {
+        if (text[i] & 192) != 128 {
+            if n == count { return i; }
+            n += 1;
+        }
+    }
+    return text.len();
+}
+pub fn assign(inout vars: Variables, dest: usize, text: Slice[u8], s: Slice[u8], length: usize, start: usize) -> Result[(), u32] can(Alloc) {
+    if length == 0 && start == 0 { return vars.set(dest, text); }
+    var tmp = Vec::[u8].new();
+    defer (move tmp).dispose();
+    try decode(s, start, vars, inout tmp);
+    var first = integer(tmp.as_slice());
+    var count = 0i64;
+    for i in 0usize..text.len() { if (text[i] & 192) != 128 { count += 1; } }
+    if first < 0 { first += count; }
+    if first < 0 || first >= count { return vars.set(dest, ""); }
+    try decode(s, length, vars, inout tmp);
+    var take = if tmp.len() == 0 { count - first } else { integer(tmp.as_slice()) };
+    if take < 0 { take += count - first; }
+    if take <= 0 { return vars.set(dest, ""); }
+    let lo = boundary(text, first as usize);
+    let hi = boundary(text, (first + take) as usize);
+    return vars.set(dest, text[lo..hi]);
+}

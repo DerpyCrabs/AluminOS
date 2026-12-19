@@ -1,0 +1,201 @@
+import common.{ Action, ON, ACTIVE, CLOCK, STABLE, ADDRESS, TIMEOUT, end, skip, error, read, write, update, check, wait, CHECK, END, ERROR, READ, UPDATE, WAIT, WRITE };
+
+const REQUEST: u32 = 0x45404u32;
+const DC: u32 = 0x45504u32;
+const FUSES: u32 = 0x42000u32;
+const BOTH: u32 = 0xc0000000u32;
+const NS: u32 = 10000000u32;
+const PLL: u32 = 0x46070u32;
+const CONTROL: u32 = 0x46000u32;
+const SQUASH: u32 = 0x46008u32;
+const FULL: u32 = 0x8f00ffffu32;
+const MDCLK: u32 = 0x2000000u32;
+
+// A stable DC state needs seven consecutive samples within 100 reads.
+// Zero resets the streak and requests a rewrite. Check all ones first.
+pub fn stable(streak: u32, target: u32, observed: u32, aux: bool) -> u32
+ensures(result <= 7u32) {
+    if (if aux { (observed & 0x4000000bu32) != 0u32 } else { observed != target }) { return 0u32; }
+    return if streak >= 6u32 { 7u32 } else { streak + 1u32 };
+}
+pub fn snapshot_reg(i: u32) -> Action {
+    let regs = [DC, REQUEST, FUSES, 0x46000u32, 0x46070u32, 0x641e0u32, 0x64100u32, 0x70008u32, 0x64104u32, 0x51004u32, 0x46008u32];
+    return if i < 11u32 { read(regs[i as usize]) } else { end() };
+}
+pub fn added(original: u32) -> u32
+ensures((result & original) == 0u32 && (result & ~0x802u32) == 0u32) { return ~original & 0x802u32; }
+
+// The base path always holds PG1 and PG6. Type C and pipe B have
+// independent child wells. AUX power is bit 19 of its own control word.
+pub fn wells(pipe: u32, type_c: bool) -> u32
+ensures(result == 0u32 || (result & 0x802u32) == 0x802u32) {
+    if pipe > 1u32 { return 0u32; }
+    return 0x802u32 | (if type_c { 8u32 } else { 0u32 }) | (pipe << 13u32);
+}
+fn request(mask: u32, fuse: u32, i: u32) -> Action
+ensures((i != 0u32 || (result.reg == REQUEST && result.value == mask)) && (i < 2u32 || (result.reg == FUSES && result.mask == fuse))) {
+    if i == 0u32 { return update(REQUEST, 0, mask); }
+    if i == 1u32 { return wait(REQUEST, mask >> 1u32, mask >> 1u32, NS); }
+    return wait(FUSES, fuse, fuse, NS);
+}
+pub fn acquire(i: u32, dc: u32) -> Action
+ensures((i != 5u32 || (result.reg == FUSES && result.mask == 0x8000000u32)) && (i != 6u32 || result.value == 2u32) && (i != 10u32 || result.value == 2048u32) && (i < 13u32 || result.op == END)) {
+    if i == 0u32 { return read(REQUEST); }
+    if i == 1u32 { return read(DC); }
+    if i == 2u32 { return write(DC, dc & ~0x4000000bu32); }
+    if i == 3u32 { return Action { op: STABLE, reg: DC, mask: u32.MAX, value: dc & ~0x4000000bu32, extra: 100u32 }; }
+    if i == 4u32 { return update(0x46408, 0, 0x50); }
+    if i == 5u32 { return wait(FUSES, 0x8000000, 0x8000000, NS); }
+    if i < 9u32 { return request(2, 0x4000000, i - 6u32); }
+    if i == 9u32 { return update(DC, 0x300000, 0); }
+    if i < 13u32 { return request(2048, 0x200000, i - 10u32); }
+    return end();
+}
+pub fn child(i: u32, mask: u32, inherited: u32) -> Action {
+    if mask != 8u32 && mask != 8192u32 { return error(ADDRESS); }
+    if i == 0u32 { return read(REQUEST); }
+    if i == 1u32 && (mask & inherited) != 0u32 { return skip(); }
+    if i > 3u32 { return end(); }
+    return request(mask, if mask == 8u32 { 0x2000000u32 } else { 0x100000u32 }, i - 1u32);
+}
+pub fn release(i: u32, owned: u32) -> Action
+ensures((result.op != UPDATE || (result.reg == REQUEST && (result.mask & owned) == result.mask && result.value == 0u32)) && (i >= 3u32 || result.op == CHECK)) {
+    if i == 0u32 { return check(0x70008, BOTH, 0, ACTIVE); }
+    if i == 1u32 { return check(0x64100, ON, 0, ACTIVE); }
+    if i == 2u32 { return check(0x641e0, 0xff000000, 0, ACTIVE); }
+    if i >= 11u32 { return end(); }
+    let order = [8192u32, 8u32, 2048u32, 2u32];
+    let mask = order[((i - 3u32) / 2u32) as usize];
+    if (owned & mask) == 0u32 { return skip(); }
+    return if i % 2u32 == 1u32 { update(REQUEST, mask, 0) } else { wait(REQUEST, mask, 0, NS) };
+}
+fn idle(i: u32) -> Action
+ensures(result.op == CHECK && result.reg >= 0x70008u32 && result.mask == BOTH && result.value == 0u32) {
+    return check(0x70008u32 + (i & 3u32) * 4096u32, BOTH, 0, ACTIVE);
+}
+fn demand(i: u32, bits: u32) -> Action
+ensures(result.op == UPDATE || result.op == WAIT) {
+    if i == 0u32 || i == 3u32 { return wait(0x45234, ON, 0, NS); }
+    if i == 1u32 { return update(0x45230, 48, bits & 48u32); }
+    return update(0x45234, 0, ON);
+}
+fn slice_reg(i: usize) -> u32
+ensures(result == 0x45008u32 || result == 0x44fe8u32 || result == 0x44300u32 || result == 0x44304u32) {
+    return if i == 0usize { 0x45008u32 } else if i == 1usize { 0x44fe8u32 } else if i == 2usize { 0x44300u32 } else { 0x44304u32 };
+}
+@repr(C)
+pub struct Dbuf { pub demand: u32, pub mbus: u32, pub allocation: u32, pub slices: [u32; 4], pub dual: bool, pub modern: bool }
+// Save reads 4..10 in field order. Reject a transitioning slice before
+// any writes. Display 30 uses the PMDEMAND field for active pipes.
+pub fn dbuf(s: Dbuf, i: u32, retire: bool) -> Action
+ensures((!s.modern || (result.reg != 0x45230u32 && result.reg != 0x45234u32) || result.op == READ) && (retire || i >= 4u32 || result.op == CHECK)) {
+    if retire {
+        if i == 0u32 { return idle(0); }
+        if i == 1u32 { return check(0x70180, ON, 0, ACTIVE); }
+        if i == 2u32 { return write(0x7027c, s.allocation); }
+        if i == 3u32 { return write(0x4438c, s.mbus); }
+        if i < 12u32 {
+            let k = (3u32 - (i - 4u32) / 2u32) as usize;
+            return if i % 2u32 == 0u32 { write(slice_reg(k), s.slices[k]) } else { wait(slice_reg(k), BOTH, s.slices[k] & BOTH, NS) };
+        }
+        if i < 16u32 && !s.modern { return demand(i - 12u32, s.demand); }
+        return end();
+    }
+    if i < 4u32 { return idle(i); }
+    if i == 4u32 { return read(0x45230); }
+    if i == 5u32 { return read(0x4438c); }
+    if i == 6u32 { return read(0x7027c); }
+    if i >= 8u32 && i <= 11u32 {
+        let v = s.slices[(i - 8u32) as usize] & BOTH;
+        if v != 0u32 && v != BOTH { return error(ACTIVE); }
+    }
+    if i < 11u32 { return read(slice_reg((i - 7u32) as usize)); }
+    if i < 15u32 { return if s.modern { skip() } else { demand(i - 11u32, 48) }; }
+    if i < 23u32 {
+        let reg = slice_reg(((i - 15u32) / 2u32) as usize);
+        return if i % 2u32 == 1u32 { update(reg, 0xf80000, 0x80400000) } else { wait(reg, BOTH, BOTH, NS) };
+    }
+    let plane = (if s.dual { 2002u32 } else { 4050u32 }) << 16u32;
+    if i == 23u32 { return update(0x4438c, 0xdc000000, if s.dual { 0x1c000000u32 } else { 0xdc000000u32 }); }
+    if i == 24u32 { return write(0x7027c, plane); }
+    if i == 25u32 { return wait(0x7027c, 0x0fff0fff, plane, NS); }
+    return end();
+}
+
+@repr(C)
+pub struct Point { pub ratio: u32, pub khz: u32, pub wave: u32 }
+pub fn point(hz: u32, modern: bool) -> Point
+ensures(result.khz == 0u32 || (hz <= result.khz * 2000u32 && result.ratio >= 16u32 && result.ratio <= 36u32)) {
+    if hz <= 345600000u32 { return Point { ratio: 16u32, khz: 172800u32, wave: 0x8f00ad5au32 }; }
+    if hz <= 384000000u32 { return Point { ratio: 16u32, khz: 192000u32, wave: 0x8f00b6b6u32 }; }
+    if hz <= 614400000u32 { return Point { ratio: 16u32, khz: 307200u32, wave: if modern { FULL } else { 0u32 } }; }
+    if modern && hz <= 729600000u32 { return Point { ratio: 19u32, khz: 364800u32, wave: FULL }; }
+    if modern && hz <= 960000000u32 { return Point { ratio: 25u32, khz: 480000u32, wave: FULL }; }
+    if modern && hz <= 1382400000u32 { return Point { ratio: 36u32, khz: 691200u32, wave: FULL }; }
+    return Point { ratio: 0u32, khz: 0u32, wave: 0u32 };
+}
+@repr(C)
+pub struct Clock { pub original: u32, pub control: u32, pub squash: u32, pub modern: bool }
+// Save reads 0..2. On error from step 9 onward restore before returning.
+pub fn clock_start(s: Clock, i: u32) -> Action
+ensures((i >= 9u32 || result.op != WRITE) && (i != 12u32 || result.op == ERROR || result.value == 0xc0000010u32)) {
+    if i == 0u32 { return read(PLL); }
+    if i == 1u32 { return read(CONTROL); }
+    if i == 2u32 { return read(SQUASH); }
+    if i == 3u32 { return check(0x51004, 0xe0000000, 0x40000000, CLOCK); }
+    if s.original > 255u32 { return error(CLOCK); }
+    if i < 8u32 { return idle(i - 4u32); }
+    if i == 8u32 { return check(0x641e0, 0xff000000, 0, ACTIVE); }
+    if i == 9u32 { return write(SQUASH, 0); }
+    if i == 10u32 { return write(PLL, 16); }
+    if i == 11u32 { return write(PLL, 0x80000010); }
+    if i == 12u32 { return wait(PLL, 0xc00000ff, 0xc0000010, NS); }
+    if i == 13u32 { return write(SQUASH, 0x8f00ad5a); }
+    let value = if s.modern { MDCLK } else { 0x380158u32 };
+    if i == 14u32 { return write(CONTROL, value); }
+    if i == 15u32 { return wait(CONTROL, if s.modern { MDCLK } else { u32.MAX }, value, NS); }
+    if i == 16u32 { return wait(SQUASH, u32.MAX, 0x8f00ad5a, NS); }
+    return end();
+}
+pub fn clock_restore(s: Clock, i: u32) -> Action
+ensures((i != 1u32 || !s.modern || (result.reg == CONTROL && result.value == 0u32)) && (i != 6u32 || result.value == s.original)) {
+    if i == 0u32 { return check(0x641e0, 0xff000000, 0, ACTIVE); }
+    if i < 3u32 && !s.modern { return skip(); }
+    if i == 1u32 { return write(CONTROL, 0); }
+    if i == 2u32 { return wait(CONTROL, MDCLK, 0, NS); }
+    if i == 3u32 { return write(SQUASH, 0); }
+    if i == 4u32 { return update(PLL, ON, 0); }
+    if i == 5u32 { return wait(PLL, BOTH, 0, NS); }
+    if i >= 12u32 { return end(); }
+    let regs = [PLL, SQUASH, CONTROL];
+    let vals = [s.original, s.squash, s.control];
+    let k = (i % 3u32) as usize;
+    return if i < 9u32 { write(regs[k], vals[k]) } else { wait(regs[k], u32.MAX, vals[k], NS) };
+}
+pub fn configure(hz: u32, modern: bool, current: u32, i: u32) -> Action
+ensures((i >= 4u32 || result.op == CHECK) && (modern || result.reg != PLL)) {
+    if i < 4u32 { return idle(i); }
+    let p = point(hz, modern);
+    if p.khz == 0u32 { return error(CLOCK); }
+    if !modern {
+        let decimal = saturating_sub(p.khz, 750u32) / 500u32;
+        if i == 4u32 { return write(SQUASH, p.wave); }
+        if i == 5u32 { return update(CONTROL, 2047, decimal); }
+        if i == 6u32 { return wait(SQUASH, u32.MAX, p.wave, NS); }
+        if i == 7u32 { return wait(CONTROL, 2047, decimal, NS); }
+        return end();
+    }
+    if i == 4u32 { return read(PLL); }
+    if i < 12u32 && (current & 255u32) == p.ratio { return skip(); }
+    if i == 5u32 { return write(SQUASH, FULL); }
+    if i == 6u32 { return wait(SQUASH, u32.MAX, FULL, NS); }
+    if i == 7u32 || i == 10u32 { return write(PLL, ON | p.ratio); }
+    if i == 8u32 { return write(PLL, 0x80800000u32 | p.ratio); }
+    if i == 9u32 { return wait(PLL, 0x40400000, 0x40400000, NS); }
+    if i == 11u32 { return wait(PLL, 0xc00000ff, BOTH | p.ratio, NS); }
+    if i == 12u32 { return write(SQUASH, p.wave); }
+    if i == 13u32 { return write(CONTROL, MDCLK); }
+    if i == 14u32 { return wait(SQUASH, u32.MAX, p.wave, NS); }
+    if i == 15u32 { return wait(CONTROL, MDCLK, MDCLK, NS); }
+    return end();
+}

@@ -1,0 +1,8 @@
+import c_abi.{ ReceiptLease };
+
+// DL3102: one publication cannot complete twice.
+@max_stack(4096)
+fn duplicate(own receipt: ReceiptLease, finish: fn(own ReceiptLease)) {
+    finish(move receipt);
+    finish(move receipt);
+}

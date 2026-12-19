@@ -1,0 +1,123 @@
+import types.{ BtSpan, BtImage, BtRegion, BtWindow, BtExtent, BtWrite, BtReply, BtLookup, BtMapping, BtManifestRegion, LOW_WATERMARK, physical_range };
+import growth.{ worst_case_tables, worst_case_tables_for_mapping, chunk_pages, buffer_capacity, recoverable, valid_extent };
+import store.{ BtRecord, BtStats, empty_record, take, publish_owner, retain_manifest, swap_buffer, grow, allocate_id, adopt_prefix, state, resolve_slot, check_journal, admit_mapping };
+import manifest.{ hhdm_ram_mapping, prepare, validate_manifest };
+import policy.{ publication_offset, change_value, extension_allowed, extension_allowed_bounded };
+
+@export("C")
+pub fn bt_physical_range(image: BtImage, va: BtSpan) -> BtSpan { return physical_range(image, va); }
+
+@export("C")
+pub fn bt_hhdm_ram_mapping(range: BtSpan, offset: u64) -> BtMapping { return hhdm_ram_mapping(range, offset); }
+
+@export("C")
+pub fn bt_prepare(image: BtImage, sections: Slice[u64], hhdm: u64, inputs: Slice[BtRegion], shared: BtSpan, output: MutSlice[BtManifestRegion]) -> BtReply {
+    return prepare(image, sections, hhdm, inputs, shared, output);
+}
+
+@export("C")
+pub fn bt_take(transition: bool, image: BtImage, start: u64) -> u32 can(LockLevel <= 2) {
+    return take(transition, image, start);
+}
+
+@export("C")
+pub fn bt_handoff(transition: bool) -> bool can(LockLevel <= 2) { return publish_owner(transition); }
+
+@export("C")
+pub fn bt_retain_manifest(transition: bool, entries: Slice[BtManifestRegion]) -> u32 can(LockLevel <= 2) {
+    return retain_manifest(transition, entries);
+}
+
+@export("C")
+pub fn bt_stats(transition: bool) -> BtStats can(LockLevel <= 2) { return state(transition); }
+
+@export("C")
+pub fn bt_worst_case_tables(pages: u64) -> usize { return worst_case_tables(pages); }
+
+@export("C")
+pub fn bt_worst_case_tables_for_mapping(pages: u64, huge_aligned: bool) -> usize {
+    return worst_case_tables_for_mapping(pages, huge_aligned);
+}
+
+@export("C")
+pub fn bt_low_watermark() -> usize { return LOW_WATERMARK; }
+
+@export("C")
+pub fn bt_chunk_pages(attempt: usize) -> usize { return chunk_pages(attempt); }
+
+@export("C")
+pub fn bt_recoverable(msg: Slice[u8]) -> bool { return recoverable(msg); }
+
+@export("C")
+pub fn bt_buffer_capacity(owned: usize, by_phys: usize, tables: usize, publication: usize) -> usize {
+    return buffer_capacity(owned, by_phys, tables, publication);
+}
+
+@export("C")
+pub fn bt_swap_buffer(src: Slice[BtRecord], dst: MutSlice[BtRecord]) -> bool { return swap_buffer(src, dst); }
+
+@export("C")
+pub fn bt_valid_extent(e: BtExtent) -> bool { return valid_extent(e); }
+
+// Supply the exclusive directory including spare slots and the peer's committed prefix.
+// Success permanently consumes the backing. All other calls borrow committed prefixes only.
+@export("C")
+pub fn bt_attach_extent(transition: bool, records: MutSlice[BtRecord], peer: Slice[BtRecord], e: BtExtent) -> BtReply can(LockLevel <= 2) {
+    return grow(transition, records, peer, e);
+}
+
+@export("C")
+pub fn bt_allocate_table_id(transition: bool) -> BtReply can(LockLevel <= 2) { return allocate_id(transition); }
+
+@export("C")
+pub fn bt_adopt_prefix(transition: bool, count: usize) -> bool can(LockLevel <= 2) { return adopt_prefix(transition, count); }
+
+@export("C")
+pub fn bt_lookup(transition: bool, records: Slice[BtRecord], id: usize, slot: usize) -> BtLookup can(LockLevel <= 2) {
+    return resolve_slot(transition, records, id, slot);
+}
+
+// Numeric checks for an external manifest. Empty windows impose no extra restriction.
+@export("C")
+pub fn bt_extension_allowed(entries: Slice[BtManifestRegion], windows: Slice[BtWindow], m: BtMapping) -> u32 {
+    let code = validate_manifest(entries);
+    if code != 0u32 { return code; }
+    return extension_allowed(entries, windows, m);
+}
+
+@export("C")
+pub fn bt_extension_allowed_bounded(entries: Slice[BtManifestRegion], windows: Slice[BtWindow], m: BtMapping, bound: usize) -> u32 {
+    let code = validate_manifest(entries);
+    if code != 0u32 { return code; }
+    return extension_allowed_bounded(entries, windows, m, bound);
+}
+
+@export("C")
+pub fn bt_retained_extension(transition: bool, windows: Slice[BtWindow], m: BtMapping, bound: usize) -> u32 can(LockLevel <= 2) {
+    let empty = [empty_record(); 1];
+    return admit_mapping(transition, empty[..0], empty[..0], windows, m, bound, false);
+}
+
+@export("C")
+pub fn bt_owned_remap_allowed_bounded(transition: bool, records: Slice[BtRecord], peer: Slice[BtRecord], windows: Slice[BtWindow],
+    m: BtMapping, bound: usize) -> u32 can(LockLevel <= 2) {
+    return admit_mapping(transition, records, peer, windows, m, bound, true);
+}
+
+@export("C")
+pub fn bt_publication_offset(base: u64, pages: usize, allocated: usize, w: BtWrite) -> BtReply {
+    return publication_offset(base, pages, allocated, w);
+}
+
+@export("C")
+pub fn bt_publish_bounded(transition: bool, records: Slice[BtRecord], allocated: usize, writes: Slice[BtWrite], bound: usize) -> u32 can(LockLevel <= 2) {
+    return check_journal(transition, records, allocated, writes, bound, false, 0u64);
+}
+
+@export("C")
+pub fn bt_change_bounded(transition: bool, records: Slice[BtRecord], allocated: usize, writes: Slice[BtWrite], bound: usize, hardware: u64) -> u32 can(LockLevel <= 2) {
+    return check_journal(transition, records, allocated, writes, bound, true, hardware);
+}
+
+@export("C")
+pub fn bt_change_value(value: u64, latest: u64, hardware: u64) -> u64 { return change_value(value, latest, hardware); }

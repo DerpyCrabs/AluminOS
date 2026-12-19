@@ -1,0 +1,254 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+import std.core.text.{ is_valid_utf8 };
+import state.{ GdiState, Props };
+import region.{ Rect, Region, Point, rect, point, hi };
+import pixels.{ Draw, blend, INVALID, colorref_to_bgra32 };
+import dib.{ Surface };
+import raster.{ fill_clipped };
+import font.{ scalar, clear, put32 };
+
+@repr(C)
+pub struct Metrics { pub height: i32, pub baseline: i32, pub px: i32 }
+// One entry per scalar or explicit glyph index. Coverage is row-major.
+@repr(C)
+pub struct Glyph {
+    pub code: u32 = 0, pub id: u32 = 0, pub advance: i32 = 0, pub left: i32 = 0, pub top: i32 = 0,
+    pub width: i32 = 0, pub height: i32 = 0, pub offset: usize = 0, pub a: i32 = 0, pub b: i32 = 0, pub c: i32 = 0,
+}
+@repr(C)
+pub struct TextResult { pub height: i32 = 0, pub area: Rect }
+pub fn failed() -> TextResult { return TextResult { area: Rect { ..default }, ..default }; }
+pub fn text_anchor(align: u32, inout pos: Point, xy: Point, width: i32) -> Point {
+    if (align & 1) == 0 { return xy; }
+    let current = pos;
+    if (align & 6) == 2 { pos.x = saturating_sub(pos.x, width); }
+    else if (align & 6) != 6 { pos.x = saturating_add(pos.x, width); }
+    return current;
+}
+fn whitespace(c: u32) -> bool {
+    return (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+pub fn decode(units: Slice[u16], indexed: bool, out: MutSlice[u32]) -> usize {
+    var i = 0usize;
+    var n = 0usize;
+    while i < units.len() {
+        var c = units[i] as u32;
+        if indexed { i += 1; } else { c = scalar(units, inout i); }
+        if n < out.len() { out[n] = c; }
+        n += 1;
+    }
+    return n;
+}
+struct Item { index: usize, x: i32, underline: bool }
+struct Line { first: usize, end: usize, width: i32 }
+linear struct Layout { items: Vec[Item], lines: Vec[Line], start: usize, width: i32 }
+impl Layout {
+    fn new() -> Layout { return Layout { items: Vec::[Item].new(), lines: Vec::[Line].new(), start: 0, width: 0 }; }
+    fn dispose(own self) can(Alloc) {
+        let Layout { items, lines, start: _, width: _ } = move self;
+        (move items).dispose(); (move lines).dispose();
+    }
+    fn finish(inout self) -> Result[(), MemErr] can(Alloc) {
+        try self.lines.push(Line { first: self.start, end: self.items.len(), width: self.width });
+        self.start = self.items.len(); self.width = 0;
+        return Ok(());
+    }
+    fn build(inout self, glyphs: Slice[Glyph], dx: Slice[i32], width: i32, flags: u32, formatted: bool) -> Result[(), MemErr] can(Alloc) {
+        let single = formatted && (flags & 32) != 0;
+        let wrap = formatted && !single && (flags & 16) != 0;
+        let prefix = formatted && (flags & 2048) == 0;
+        var underline = false;
+        var space = 0i32;
+        var i = 0usize;
+        var unit = 0usize;
+        while i < glyphs.len() {
+            let index = i;
+            let glyph = glyphs[i];
+            i += 1;
+            var c = glyph.code;
+            if formatted && (c == 13 || c == 10) {
+                if c == 13 && i < glyphs.len() && glyphs[i].code == 10 { i += 1; }
+                if !single { try self.finish(); space = 0; underline = false; continue; }
+                c = 32;
+            }
+            if prefix && c == 38 {
+                if i < glyphs.len() && glyphs[i].code == 38 { i += 1; } else { underline = true; continue; }
+            }
+            var advance = glyph.advance;
+            if !formatted && dx.len() != 0 {
+                let n = if (flags & 16) == 0 && c > 65535 { 2usize } else { 1usize };
+                ensure(unit + n <= dx.len(), MemErr.Overflow);
+                advance = dx[unit];
+                if n == 2 { advance = checked_add(advance, dx[unit + 1]) ?? return Err(MemErr.Overflow); }
+                unit += n;
+            }
+            if wrap && whitespace(c) { space = checked_add(space, advance) ?? return Err(MemErr.Overflow); continue; }
+            if wrap && space > 0 && self.start != self.items.len() {
+                var word = advance as i64;
+                var j = i;
+                while j < glyphs.len() && !whitespace(glyphs[j].code) {
+                    if !prefix || glyphs[j].code != 38 { word += glyphs[j].advance as i64; }
+                    j += 1;
+                }
+                if (self.width as i64) + (space as i64) + word > (width as i64) { try self.finish(); space = 0; }
+            }
+            self.width = checked_add(self.width, space) ?? return Err(MemErr.Overflow);
+            space = 0;
+            try self.items.push(Item { index: index, x: self.width, underline: underline });
+            self.width = checked_add(self.width, advance) ?? return Err(MemErr.Overflow);
+            underline = false;
+        }
+        if self.items.len() != self.start || self.lines.is_empty() { try self.finish(); }
+        return Ok(());
+    }
+}
+pub fn extent_of(glyphs: Slice[Glyph], m: Metrics) -> Point {
+    var width = 0i32;
+    for i in 0usize..glyphs.len() { width = checked_add(width, glyphs[i].advance) ?? return point(0, 0); }
+    return point(width, m.height);
+}
+fn paint_line(inout dst: Surface, draw: Draw, clip: Region, props: Props, visible: Rect, origin: Point, m: Metrics, layout: Layout, line: Line, glyphs: Slice[Glyph], mask: Slice[u8]) {
+    let left = origin.x;
+    let top = origin.y;
+    let ink = colorref_to_bgra32(props.text);
+    if props.mode == 2 && line.width > 0 {
+        let bg = rect(left, top, saturating_add(left, line.width), saturating_add(top, m.height));
+        fill_clipped(inout dst, draw, clip, bg.intersect(visible), props.bg);
+    }
+    for i in line.first..line.end {
+        let item = layout.items.at[i];
+        let glyph = glyphs[item.index];
+        let at = saturating_add(left, item.x);
+        if item.underline {
+            let end = if i + 1 < line.end { layout.items.at[i + 1].x } else { line.width };
+            let y = saturating_add(saturating_add(top, m.baseline), 1);
+            let area = rect(at, y, saturating_add(left, end), saturating_add(y, 1));
+            fill_clipped(inout dst, draw, clip, area.intersect(visible), props.text);
+        }
+        let gx = saturating_add(at, glyph.left);
+        let gy = saturating_add(top, saturating_add(m.baseline, glyph.top));
+        let area = rect(gx, gy, saturating_add(gx, glyph.width), saturating_add(gy, glyph.height)).intersect(visible);
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                if !draw.allows(clip, x, y) { continue; }
+                let pos = glyph.offset + ((y - gy) as usize) * (glyph.width as usize) + ((x - gx) as usize);
+                let a = mask[pos] as u32;
+                if a != 0 {
+                    let j = dst.index(x, y);
+                    dst.data.at[j] = blend(dst.data.at[j], ink, a, a);
+                }
+            }
+        }
+    }
+}
+pub fn draw_text(inout g: GdiState, dc: u64, m: Metrics, glyphs: Slice[Glyph], mask: Slice[u8], dx: Slice[i32], xy: Point, area: Rect, flags: u32, formatted: bool) -> TextResult can(Alloc) {
+    let i = g.dc(dc) ?? return failed();
+    let k = g.target(i) ?? return failed();
+    if m.height <= 0 || (!formatted && (flags & 0x2000) != 0) { return failed(); }
+    let width = saturating_sub(area.right, area.left);
+    var layout = Layout.new();
+    defer (move layout).dispose();
+    try layout.build(glyphs, dx, width, flags, formatted) else |e| return failed();
+    if layout.lines.len() > ((i32.MAX / m.height) as usize) { return failed(); }
+    let total = m.height * (layout.lines.len() as i32);
+    if formatted && (flags & 0x400) != 0 {
+        var max_width = 0i32;
+        for j in 0usize..layout.lines.len() { max_width = hi(max_width, layout.lines.at[j].width); }
+        return TextResult { height: total, area: rect(area.left, area.top, saturating_add(area.left, max_width), saturating_add(area.top, total)) };
+    }
+    if !formatted && glyphs.len() == 0 && (flags & 2) == 0 { return TextResult { height: total, area: area }; }
+    for j in 0usize..glyphs.len() {
+        let glyph = glyphs[j];
+        if glyph.width < 0 || glyph.height < 0 || glyph.offset > mask.len() || (glyph.width as usize) * (glyph.height as usize) > mask.len() - glyph.offset { return failed(); }
+    }
+    let draw = g.draw(i);
+    let props = g.dcs.at[i].props;
+    let device = area.offset(draw.origin) ?? return failed();
+    var visible = g.surfaces.at[k].surface.bounds();
+    if (formatted && (flags & 0x100) == 0) || (!formatted && (flags & 4) != 0) { visible = visible.intersect(device); }
+    if !formatted && (flags & 2) != 0 { fill_clipped(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, device, props.bg); }
+    var pos = props.pos;
+    var y = area.top;
+    if formatted && (flags & 32) != 0 {
+        let free = saturating_sub(saturating_sub(area.bottom, area.top), total);
+        if (flags & 12) == 4 { y = saturating_add(y, free / 2); }
+        if (flags & 12) == 8 { y = saturating_add(y, free); }
+    }
+    for j in 0usize..layout.lines.len() {
+        let line = layout.lines.at[j];
+        var left = 0i32;
+        var top = 0i32;
+        if formatted {
+            let spare = saturating_sub(width, line.width);
+            let shift = if (flags & 3) == 1 { spare / 2 } else if (flags & 3) == 2 { spare } else { 0i32 };
+            left = saturating_add(saturating_add(area.left, shift), draw.origin.x);
+            top = saturating_add(y, draw.origin.y);
+            y = saturating_add(y, m.height);
+        } else {
+            let anchor = text_anchor(props.align, inout pos, xy, line.width);
+            let xoff = if (props.align & 6) == 6 { line.width / 2 } else if (props.align & 6) == 2 { line.width } else { 0i32 };
+            let yoff = if (props.align & 24) == 24 { m.baseline } else if (props.align & 24) == 8 { m.height } else { 0i32 };
+            left = saturating_sub(saturating_add(anchor.x, draw.origin.x), xoff);
+            top = saturating_sub(saturating_add(anchor.y, draw.origin.y), yoff);
+        }
+        paint_line(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, props, visible, point(left, top), m, layout, line, glyphs, mask);
+    }
+    g.dcs.at[i].props.pos = pos;
+    g.surfaces.at[k].touch();
+    return TextResult { height: total, area: area };
+}
+pub fn outline(g: Glyph, fmt: u32, mask: Slice[u8], out: MutSlice[u8]) -> u32 {
+    let mode = fmt & 0xfffffe7f;
+    if mode == 0 { return 0; }
+    if g.width < 0 || g.height < 0 || (mode != 1 && mode != 4 && mode != 5 && mode != 6) { return INVALID; }
+    let w = g.width as usize;
+    let h = g.height as usize;
+    let stride = if mode == 1 { ((w + 31) / 32) * 4 } else { ((w + 3) / 4) * 4 };
+    let n = h * stride;
+    if n > (u32.MAX as usize) { return INVALID; }
+    if out.len() == 0 || n == 0 { return n as u32; }
+    if out.len() < n || g.offset > mask.len() || w * h > mask.len() - g.offset { return INVALID; }
+    clear(out, n);
+    let levels = if mode == 4 { 4u32 } else if mode == 5 { 16u32 } else { 64u32 };
+    for y in 0usize..h {
+        for x in 0usize..w {
+            let c = mask[g.offset + y * w + x] as u32;
+            if mode == 1 {
+                if c >= 128 { out[y * stride + x / 8] |= 128u8 >> ((x % 8) as u32); }
+            } else { out[y * stride + x] = ((c * levels + 127) / 255) as u8; }
+        }
+    }
+    return n as u32;
+}
+pub fn metrics(m: Metrics, wide: bool, charset: u8, out: MutSlice[u8]) -> bool {
+    let n = if wide { 60usize } else { 56usize };
+    if out.len() < n || m.px <= 0 || m.px > 65535 || m.height <= 0 { return false; }
+    clear(out, n);
+    let values = [m.height, m.baseline, saturating_sub(m.height, m.baseline), hi(0, m.height - m.px), 0i32, (m.px * 6 + 5) / 10, m.px * 2, 400i32, 0i32, 96i32, 96i32];
+    for i in 0usize..11usize { put32(out, i * 4, values[i] as u32); }
+    if wide { put32(out, 44, 0xffff0020); put32(out, 48, 0x0020003f); out[55] = 0x27; out[56] = charset; }
+    else { put32(out, 44, 0x203fff20); out[51] = 0x27; out[52] = charset; }
+    return true;
+}
+fn name(out: MutSlice[u8], at: usize, s: Slice[u8]) { for i in 0usize..s.len() { out[at + i] = s[i]; } }
+pub fn enumerate(m: Metrics, filter: Slice[u8], index: u32, out: MutSlice[u8]) -> bool {
+    if filter.len() < 60 || out.len() < 288 { return false; }
+    var end = 28usize;
+    while end < 60 && filter[end] != 0 {
+        if filter[end] < 32 || filter[end] == 127 { return false; }
+        if filter[end] == 0xc2 && end < 59 && filter[end + 1] < 0xa0 { return false; }
+        end += 1;
+    }
+    if end == 60 || !is_valid_utf8(filter[28..end]) { return false; }
+    if (end > 28 && index != 0) || index > 3 { return false; }
+    let family = if end > 28 { filter[28..end] } else if index == 0 { "Arial" } else if index == 1 { "Tahoma" } else if index == 2 { "Segoe UI" } else { "DejaVu Sans" };
+    let charset = if filter[23] == 1 { 0u8 } else { filter[23] };
+    clear(out, 288);
+    if !metrics(m, false, charset, out[188..]) { return false; }
+    put32(out, 0, (-m.px) as u32); put32(out, 16, 400); out[23] = charset; out[27] = 0x22;
+    name(out, 28, family); name(out, 60, family); name(out, 124, "Regular");
+    name(out, 156, if charset == 204 { "Cyrillic" } else { "Western" });
+    put32(out, 244, 64); put32(out, 248, m.px as u32); put32(out, 252, m.height as u32); put32(out, 256, ((m.px * 6 + 5) / 10) as u32);
+    return true;
+}

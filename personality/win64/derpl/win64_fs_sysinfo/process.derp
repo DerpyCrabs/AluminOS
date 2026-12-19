@@ -1,0 +1,298 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+import std.core.text.{ is_valid_utf8, slice_eq, slice_eq_ascii_ci, slice_contains, slice_find_byte, slice_trim };
+import wire.{ dupe, done, decode, encode, ok, fail, WfsResult, WfsOutput };
+import paths.{ windows, normalize };
+linear struct Variable { key: StrBuf, value: StrBuf }
+impl Variable {
+    pub fn dispose(own self) can(Alloc) {
+        let Variable { key, value } = move self;
+        (move key).dispose(); (move value).dispose();
+    }
+}
+fn less(a: Slice[u8], b: Slice[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return false; }
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len() < b.len();
+}
+pub linear struct Environment { entries: LinearVec[Variable] }
+impl Environment {
+    pub fn new() -> Environment { return Environment { entries: LinearVec::[Variable].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Environment { entries } = move self;
+        (move entries).dispose();
+    }
+    fn find(self, key: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.entries.len() { if slice_eq_ascii_ci(self.entries.at[i].key.as_slice(), key) { return Some(i); } }
+        return None;
+    }
+    pub fn set(inout self, key: Slice[u8], value: Slice[u8], remove: bool) -> Result[(), u32] can(Alloc) {
+        ensure(key.len() != 0 && !slice_contains(key[1..], "=") && !slice_contains(key, "\0") && !slice_contains(value, "\0"), 87u32);
+        if !remove {
+            try self.entries.reserve(1) else |e| return Err(8u32);
+            let name = try dupe(key);
+            let val = try dupe(value) else |e| { (move name).dispose(); return Err(e); };
+            let old = self.find(key);
+            try self.entries.push_or_dispose(Variable { key: move name, value: move val }) else |e| return Err(8u32);
+            if let Some(i) = old { if let Some(v) = self.entries.swap_remove(i) { (move v).dispose(); } }
+        } else if let Some(i) = self.find(key) { if let Some(v) = self.entries.swap_remove(i) { (move v).dispose(); } }
+        return Ok(());
+    }
+    pub fn get(self, key: Slice[u8], wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+        if let Some(i) = self.find(key) { return out.text(self.entries.at[i].value.as_slice(), wide, false); }
+        return fail(203);
+    }
+    pub fn expand(self, s: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+        var i = 0usize; var b = StrBuf.new();
+        while i < s.len() {
+            if s[i] != '%' { b.write_byte(s[i]); i += 1; continue; }
+            let start = i; i += 1;
+            while i < s.len() && s[i] != '%' { i += 1; }
+            if i == s.len() { b.append(s[start..]); break; }
+            if let Some(pos) = self.find(s[start + 1..i]) { b.append(self.entries.at[pos].value.as_slice()); }
+            else { b.append(s[start..i + 1]); }
+            i += 1;
+        }
+        return done(move b);
+    }
+    pub fn block(self, wide: bool) -> Result[StrBuf, u32] can(Alloc) {
+        var order = Vec::[usize].new();
+        defer (move order).dispose();
+        for i in 0usize..self.entries.len() { try order.push(i) else |e| return Err(8u32); }
+        order.sort_by(|a, b| { return less(self.entries.at[a].key.as_slice(), self.entries.at[b].key.as_slice()); });
+        var b = StrBuf.new();
+        for j in 0usize..order.len() {
+            let i = order.at[j];
+            encode(inout b, self.entries.at[i].key.as_slice(), wide);
+            encode(inout b, "=", wide);
+            encode(inout b, self.entries.at[i].value.as_slice(), wide);
+            encode(inout b, "\0", wide);
+        }
+        if b.is_empty() { encode(inout b, "\0", wide); }
+        encode(inout b, "\0", wide);
+        return done(move b);
+    }
+    pub fn load(inout self, s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        ensure(is_valid_utf8(s), 87u32);
+        var pos = 0usize;
+        while pos < s.len() && s[pos] != 0 {
+            let start = pos;
+            while pos < s.len() && s[pos] != 0 { pos += 1; }
+            let entry = s[start..pos]; pos += 1;
+            if entry.len() > 1 {
+                if let Some(k) = slice_find_byte(entry[1..], '=') { try self.set(entry[..k + 1], entry[k + 2..], false); }
+            }
+        }
+        return Ok(());
+    }
+    pub fn defaults(inout self, extra: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        try self.load("DXVK_LOG_LEVEL=error\0DXVK_LOG_PATH=none\0DXVK_STATE_CACHE=0\0VKD3D_DEBUG=err\0VKD3D_FEATURE_LEVEL=12_1\0");
+        try self.load(extra);
+        return self.load("USERPROFILE=C:\\home\\browser\\win64\0LOCALAPPDATA=C:\\home\\browser\\win64\\AppData\\Local\0APPDATA=C:\\home\\browser\\win64\\AppData\\Roaming\0TEMP=C:\\tmp\0TMP=C:\\tmp\0");
+    }
+}
+pub fn command(args: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    var b = StrBuf.new(); var i = 0usize;
+    while i < args.len() {
+        let start = i;
+        while i < args.len() && args[i] != 0 { i += 1; }
+        let arg = args[start..i]; i += 1;
+        if !b.is_empty() { b.write_byte(' '); }
+        if !slice_contains(arg, " ") && !slice_contains(arg, "\t") && !slice_contains(arg, "\"") { b.append(arg); continue; }
+        b.write_byte('"');
+        var n = 0usize;
+        for j in 0usize..arg.len() {
+            if arg[j] == '\\' { n += 1; continue; }
+            if arg[j] == '"' { n = 2 * n + 1; }
+            while n != 0 { b.write_byte('\\'); n -= 1; }
+            b.write_byte(arg[j]);
+        }
+        while n != 0 { b.append("\\\\"); n -= 1; }
+        b.write_byte('"');
+    }
+    return done(move b);
+}
+linear struct Dll { cookie: u64, dir: StrBuf }
+impl Dll {
+    pub fn dispose(own self) can(Alloc) { let Dll { cookie: _, dir } = move self;
+        (move dir).dispose(); }
+}
+struct Affinity { tid: u64, bits: u64 }
+pub linear struct Process {
+    pub pid: u32, pub cwd: StrBuf, pub cmd: StrBuf, pub env: Environment, pub handles: [u64; 3],
+    pub error_mode: u32, pub execution: u32, pub start: u64,
+    affinity: Vec[Affinity], dirs: LinearVec[Dll], line: StrBuf, batch: StrBuf, since: u64,
+}
+impl Process {
+    pub fn new(pid: u32, cwd: Slice[u8], cmd: Slice[u8], env: Slice[u8], defaults: bool) -> Result[Process, u32] can(Alloc) {
+        var vars = Environment.new();
+        errdefer (move vars).dispose();
+        if defaults { try vars.defaults(env); } else { try vars.load(env); }
+        let dir = try windows(cwd);
+        errdefer (move dir).dispose();
+        let line = try dupe(cmd);
+        return Ok(Process {
+                pid: pid,
+                cwd: move dir,
+                cmd: move line,
+                env: move vars,
+                handles: [4096, 4097, 4098],
+                error_mode: 0,
+                execution: 0x80000000,
+                start: 0,
+                affinity: Vec::[Affinity].new(),
+                dirs: LinearVec::[Dll].new(),
+                line: StrBuf.new(),
+                batch: StrBuf.new(),
+                since: 0
+            });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Process {
+            pid: _, cwd, cmd, env,
+            handles: _,
+            error_mode: _,
+            execution: _,
+            start: _, affinity, dirs, line, batch,
+            since: _
+        } = move self;
+        (move cwd).dispose();
+        (move cmd).dispose();
+        (move env).dispose();
+        (move affinity).dispose();
+        (move dirs).dispose();
+        (move line).dispose();
+        (move batch).dispose();
+    }
+    pub fn set_cwd(inout self, s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        ensure(s.len() != 0, 87u32);
+        let b = try windows(s);
+        let old = replace(inout self.cwd, move b); (move old).dispose();
+        return Ok(());
+    }
+    pub fn set_env_block(inout self, s: Slice[u8], wide: bool) -> Result[(), u32] can(Alloc) {
+        let bytes = if wide { try decode(s, false) } else { try dupe(s) };
+        defer (move bytes).dispose();
+        var vars = Environment.new();
+        try vars.load(bytes.as_slice()) else |e| { (move vars).dispose(); return Err(e); };
+        let old = replace(inout self.env, move vars); (move old).dispose();
+        return Ok(());
+    }
+    pub fn thread_exit(inout self, tid: u64) {
+        for j in 0usize..self.affinity.len() {
+            if self.affinity.at[j].tid == tid {
+                let _ = self.affinity.swap_remove(j);
+                return;
+            }
+        }
+    }
+    pub fn affinity(inout self, tid: u64, bits: u64, active: u64, set: bool) -> Result[u64, u32] can(Alloc) {
+        let effective = bits & active;
+        ensure(!set || effective != 0, 87u32);
+        for i in 0usize..self.affinity.len() {
+            if self.affinity.at[i].tid == tid {
+                let old = self.affinity.at[i].bits;
+                if set { self.affinity.at[i].bits = effective; }
+                return Ok(old);
+            }
+        }
+        if set { try self.affinity.push(Affinity { tid: tid, bits: effective }) else |e| return Err(8u32); }
+        return Ok(active);
+    }
+    pub fn dll(inout self, cookie: u64, path: Slice[u8], remove: bool) -> Result[(), u32] can(Alloc) {
+        let s = slice_trim(path);
+        ensure(remove || cookie == 0 || s.len() != 0, 87u32);
+        if !remove {
+            let dir = if s.len() == 0 { StrBuf.new() } else { try normalize(s, self.cwd.as_slice()) };
+            try self.dirs.push_or_dispose(Dll { cookie: cookie, dir: move dir }) else |e| return Err(8u32);
+        }
+        let n = if remove { self.dirs.len() } else { self.dirs.len() - 1 };
+        for i in 0usize..n {
+            if self.dirs.at[i].cookie == cookie {
+                if let Some(entry) = self.dirs.remove(i) { (move entry).dispose(); }
+                return Ok(());
+            }
+        }
+        ensure(!remove || cookie == 0, 87u32);
+        return Ok(());
+    }
+    pub fn dll_dirs(self) -> Result[StrBuf, u32] can(Alloc) {
+        var b = StrBuf.new();
+        errdefer (move b).dispose();
+        for pass in 0usize..2usize {
+            var n = self.dirs.len();
+            while n != 0 {
+                n -= 1;
+                if (self.dirs.at[n].cookie == 0) == (pass == 0) { add_dir(inout b, self.dirs.at[n].dir.as_slice()); }
+            }
+        }
+        if let Some(i) = self.env.find("PATH") {
+            try path_dirs(inout b, self.env.entries.at[i].value.as_slice(), self.cwd.as_slice());
+        }
+        ensure(!b.failed(), 8u32);
+        return Ok(move b);
+    }
+    fn finish_line(inout self, now: u64, profile: Slice[u8]) -> bool can(Alloc) {
+        var line = self.line.as_slice();
+        if !is_valid_utf8(line) { line = "<non-utf8>"; }
+        while line.len() != 0 && line[line.len() - 1] == 13 { line = line[..line.len() - 1]; }
+        if self.batch.is_empty() { self.since = now; } else { self.batch.write_byte(10); }
+        let immediate = profile.len() != 0 && (slice_contains(line, "Running ") || slice_contains(line, "Single-Core") || slice_contains(line, "Multi-Core"));
+        if immediate {
+            self.batch.append("AluminOS: win64-prof t_ms=");
+            self.batch.write_u64(now / 1000000);
+            self.batch.write_byte(' ');
+            self.batch.append(profile);
+            self.batch.write_byte(' ');
+            self.batch.append(line);
+            self.batch.write_byte(10);
+        }
+        self.batch.append("AluminOS: win64-stdout "); self.batch.append(line);
+        self.line.clear();
+        return immediate;
+    }
+    pub fn stdout(inout self, s: Slice[u8], now: u64, profile: Slice[u8]) -> WfsResult can(Alloc) {
+        var immediate = false;
+        for i in 0usize..s.len() {
+            if s[i] == 10 { if self.finish_line(now, profile) { immediate = true; } }
+            else { self.line.write_byte(s[i]); if self.line.failed() { return fail(8); } }
+        }
+        if self.batch.failed() { return fail(8); }
+        var r = ok(s.len() as u64);
+        r.aux = self.batch.len() as u64;
+        if immediate || self.batch.len() >= 1024 || (self.since != 0 && now >= self.since && now - self.since >= 20000000) { r.flags = 1; }
+        return r;
+    }
+    pub fn flush(inout self, partial: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+        if partial && !self.line.is_empty() { let _ = self.finish_line(0, ""); }
+        if self.batch.failed() { return fail(8); }
+        let r = out.send(self.batch.as_slice());
+        if r.error == 0 { self.batch.clear(); self.since = 0; }
+        return r;
+    }
+}
+fn add_dir(inout b: StrBuf, dir: Slice[u8]) can(Alloc) {
+    if dir.len() == 0 { return; }
+    var start = 0usize;
+    for i in 0usize..b.len() {
+        if b.as_slice()[i] == 0 { if slice_eq(b.as_slice()[start..i], dir) { return; } start = i + 1; }
+    }
+    b.append(dir); b.write_byte(0);
+}
+fn path_dirs(inout b: StrBuf, s: Slice[u8], cwd: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var start = 0usize;
+    for k in 0usize..s.len() + 1 {
+        if k < s.len() && s[k] != ';' { continue; }
+        var item = slice_trim(s[start..k]); start = k + 1;
+        while item.len() != 0 && item[0] == '"' { item = item[1..]; }
+        while item.len() != 0 && item[item.len() - 1] == '"' { item = item[..item.len() - 1]; }
+        if item.len() == 0 { continue; }
+        let dir = try normalize(item, cwd);
+        defer (move dir).dispose();
+        if !dir.eq_slice("/") { add_dir(inout b, dir.as_slice()); }
+    }
+    return Ok(());
+}

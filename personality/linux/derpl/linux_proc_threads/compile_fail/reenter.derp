@@ -1,0 +1,9 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ lpt_exit_group };
+
+static PEER: OrderedMutex[i32, 1] = OrderedMutex::[i32, 1].new(2i32);
+
+// DL4005
+fn reenter() -> i64 can(Alloc, LockLevel <= 1) {
+    return PEER.with::[i64](|inout pid| { return lpt_exit_group(pid, 0); });
+}

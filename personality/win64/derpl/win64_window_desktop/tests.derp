@@ -1,0 +1,736 @@
+import c_abi.{
+    wwd_launch_begin, wwd_launch_publish, wwd_launch_checkpoint,
+    wwd_control, wwd_take_children, wwd_manager_pending,
+    wwd_mm_period, wwd_reset_mm, wwd_mm_schedule, wwd_mm_cancel, wwd_mm_poll,
+    wwd_load_accelerators, wwd_destroy_accelerator_table, wwd_timer_status, wwd_peek_timer, wwd_retire_timers,
+    Text,
+    Buffer,
+    wwd_ancestor,
+    wwd_apartment,
+    wwd_apply_nc_calcsize,
+    wwd_atom_prop,
+    wwd_bind_native,
+    wwd_change_display_settings,
+    wwd_class_info,
+    wwd_class_record,
+    wwd_clip_cursor,
+    wwd_clipboard_available,
+    wwd_clipboard_listener,
+    wwd_close_clipboard,
+    wwd_create_callback,
+    wwd_create_popup_menu,
+    wwd_create_reply,
+    wwd_create_window,
+    wwd_cursor,
+    wwd_decode_text,
+    wwd_destroy_menu,
+    wwd_destroy_window,
+    wwd_dialog_box_param_a,
+    wwd_dispatch,
+    wwd_display_mode,
+    wwd_effective_dpi,
+    wwd_empty_clipboard,
+    wwd_enable_window,
+    wwd_encode_text,
+    wwd_ensure_queue,
+    wwd_enum_display_monitors,
+    wwd_enum_display_settings_w,
+    wwd_find_window,
+    wwd_finish_change,
+    wwd_get_clipboard_data,
+    wwd_get_cursor_pos,
+    wwd_get_message,
+    wwd_get_monitor_info,
+    wwd_get_prop,
+    wwd_get_raw_input_buffer,
+    wwd_get_raw_input_data,
+    wwd_has_queue,
+    wwd_has_timers,
+    wwd_hid,
+    wwd_hit_probe,
+    wwd_hotkey,
+    wwd_info,
+    wwd_input,
+    wwd_input_event,
+    wwd_invalidate_rect,
+    wwd_is_child,
+    wwd_is_window,
+    wwd_is_window_enabled,
+    wwd_key_state,
+    wwd_keyboard_byte,
+    wwd_keyboard_target,
+    wwd_kill_timer,
+    wwd_known_folder_path,
+    wwd_object_commit,
+    wwd_object_forget,
+    wwd_object_name_hash,
+    wwd_object_security,
+    wwd_open_clipboard,
+    wwd_peek_message,
+    wwd_pop_release,
+    wwd_post_message,
+    wwd_post_quit,
+    wwd_post_thread_message,
+    wwd_presentation_id,
+    wwd_push_raw,
+    wwd_queue_empty,
+    wwd_queue_status,
+    wwd_raw_registration,
+    wwd_register_class,
+    wwd_register_class_record,
+    wwd_register_clipboard_format,
+    wwd_register_message,
+    wwd_register_raw_input,
+    wwd_register_raw_input_devices,
+    wwd_release_raw,
+    wwd_remove_prop,
+    wwd_reset,
+    wwd_resume_dispatch,
+    wwd_retire_process,
+    wwd_retire_thread,
+    wwd_send_message,
+    wwd_service_station_name,
+    wwd_set_capture,
+    wwd_set_clipboard_data,
+    wwd_set_cursor_pos,
+    wwd_set_focus,
+    wwd_set_foreground,
+    wwd_set_key,
+    wwd_set_object_security,
+    wwd_set_output,
+    wwd_set_parent,
+    wwd_set_process_dpi,
+    wwd_set_prop,
+    wwd_set_thread_dpi,
+    wwd_set_timer,
+    wwd_set_window_pos,
+    wwd_set_z_order,
+    wwd_sh_get_known_folder_item,
+    wwd_show_window,
+    wwd_take_delta,
+    wwd_thread_output,
+    wwd_translate_message,
+    wwd_unregister_class,
+    wwd_update_rect,
+    wwd_validate_rect,
+    wwd_window_from_point,
+    wwd_window_text
+};
+import geometry.{ point, rect, size, Bounds, Rect };
+import windows.{ Create, MESSAGE, DESKTOP };
+import names.{ ClassInfo };
+import queue.{ Filter, message };
+import raw.{ Packet };
+import desktop.{ Event };
+import callbacks.{ Change };
+
+fn text(b: Slice[u8]) -> Text {
+    if b.len() == 0 { return Text { ptr: null_ptr::[u8](), len: 0 }; }
+    return Text { ptr: trust(RawPtr) { raw_ptr(b[0]) }, len: b.len() };
+}
+
+fn buf(b: MutSlice[u8]) -> Buffer { return Buffer { ptr: trust(RawPtr) { raw_mut(inout b[0]) }, len: b.len() }; }
+
+fn query() -> Buffer { return Buffer { ptr: null_mut::[u8](), len: 0 }; }
+
+fn register(pid: u32, tid: u64, proc: u64) -> u16 can(Alloc, Panic, LockLevel <= 1) {
+    var err = 0u32;
+    let atom = wwd_register_class(pid, tid, text("Pump"), ClassInfo { wnd_proc: proc, instance: 8, style: 3, ..default }, inout err);
+    assert_eq(err, 0u32);
+    assert(atom != 0);
+    return atom;
+}
+
+fn create(pid: u32, tid: u64, atom: u16, parent: u64, style: u32, native: u64) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    let c = Create {
+        pid: pid,
+        tid: tid,
+        atom: atom,
+        parent: parent,
+        style: style,
+        native: native,
+        bounds: Bounds { width: 80, height: 40, ..default },
+        ..default
+    };
+    let h = wwd_create_window(c, text("EDIT"), text("Title"));
+    assert(h != 0);
+    return h;
+}
+
+fn start() -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset();
+    return create(1, 7, register(1, 7, 110), 0, 0x10000000, 33);
+}
+
+@test
+fn class_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    assert_eq(h, 65536u64);
+    let cls = wwd_class_info(1, 0, text("PuMp"));
+    assert_eq(cls.instance, 8u64);
+    assert_eq(cls.style, 3u32);
+    var err = 0u32;
+    assert_eq(wwd_register_class(1, 7, text("PUMP"), cls, inout err), 0u16);
+    assert_eq(err, 1410u32);
+    assert_eq(wwd_unregister_class(1, cls.atom, text("")), 1412u32);
+    assert(wwd_destroy_window(h));
+    assert_eq(wwd_unregister_class(1, 0, text("Pump")), 0u32);
+    assert_eq(wwd_unregister_class(1, cls.atom, text("")), 1411u32);
+    assert(register(1, 7, 55) != cls.atom);
+    let dialog = create(1, 7, 0x8002, 0, 0, 0);
+    var name = [0u8; 8];
+    assert_eq(wwd_window_text(dialog, true, buf(name.as_mut_slice())), 6usize);
+    assert_eq(name[0], 35u8);
+    assert_eq(name[5], 48u8);
+}
+
+@test
+fn process_isolation() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    let atom = register(2, 0x100000007, 220);
+    assert(!wwd_ensure_queue(2, 7));
+    assert_eq(wwd_class_info(1, atom, text("")).atom, 0u16);
+    let b = create(2, 0x100000007, atom, MESSAGE, 0, 0);
+    assert_eq(wwd_info(b).wnd_proc, 220u64);
+    assert_eq(wwd_find_window(MESSAGE, 0, 0, text("pump"), text("TITLE"), true), b);
+    assert_eq(wwd_post_message(7, message(b, 44, 3, 5)), 0u32);
+    assert_eq(wwd_retire_process(1), 1usize);
+    assert(!wwd_is_window(h));
+    assert(wwd_is_window(b));
+    assert_eq(wwd_post_thread_message(7, 77, 0, 0), 1444u32);
+    var m = message(0, 0, 0, 0);
+    assert(wwd_peek_message(0x100000007, Filter { flags: 1, ..default }, 0, inout m));
+    assert_eq(m.code, 44u32);
+    assert_eq(wwd_retire_thread(0x100000007), 1usize);
+    assert(!wwd_has_queue(2, 0x100000007));
+    assert_eq(wwd_retire_process(2), 0usize);
+    assert_eq(wwd_class_info(2, atom, text("")).atom, 0u16);
+}
+
+@test
+fn filters_and_quit() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    let child = create(1, 7, 0, h, 0x50000000, 0);
+    assert_eq(wwd_post_message(7, message(h, 50, 0, 0)), 0u32);
+    assert_eq(wwd_post_message(7, message(child, 60, 8, 2)), 0u32);
+    assert_eq(wwd_post_thread_message(7, 70, 0, 0), 0u32);
+    assert_eq(wwd_queue_status(7, 8, 0), 0x80008u32);
+    assert_eq(wwd_queue_status(7, 256, 0), 0x1000100u32);
+    var m = message(0, 0, 0, 0);
+    for i in 0u32..2u32 {
+        assert(wwd_peek_message(7, Filter { hwnd: h, low: 60, high: 60, flags: i }, 0, inout m));
+        assert_eq(m.hwnd, child);
+    }
+    assert(wwd_post_quit(7, -3));
+    assert(wwd_peek_message(7, Filter { hwnd: u64.MAX, flags: 1, ..default }, 0, inout m));
+    assert_eq(m.code, 70u32);
+    assert(wwd_peek_message(7, Filter { hwnd: child, low: 500, high: 600, flags: 1 }, 0, inout m));
+    assert_eq(m.code, 18u32);
+    assert_eq(m.wparam, u64.MAX - 2);
+    assert(wwd_peek_message(7, Filter { flags: 1, ..default }, 0, inout m));
+    assert_eq(m.code, 50u32);
+    assert(wwd_queue_empty());
+}
+
+@test
+fn paint_is_synthetic() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    assert(wwd_invalidate_rect(h, rect(-5, 3, 90, 17), false, true));
+    assert_eq(wwd_queue_status(7, 8, 0), 0u32);
+    assert_eq(wwd_queue_status(7, 32, 0), 0x200020u32);
+    assert_eq(wwd_queue_status(7, 32, 0), 0x200000u32);
+    var m = message(0, 0, 0, 0);
+    for i in 0usize..2usize {
+        assert(wwd_peek_message(7, Filter { flags: 1, ..default }, 0, inout m));
+        assert_eq(m.code, 15u32);
+    }
+    assert(wwd_validate_rect(h, rect(10, 3, 60, 17), false));
+    assert(wwd_validate_rect(h, rect(-5, 3, 20, 17), false));
+    let damage = wwd_update_rect(h, true);
+    assert_eq(damage.area.left, 60i32);
+    assert_eq(damage.area.right, 80i32);
+    assert(damage.erase);
+    assert(wwd_queue_empty());
+}
+
+@test
+fn hierarchy_capture_and_release() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    let child = create(2, 8, 0, h, 0x50000000, 0);
+    let popup = create(1, 7, 0, h, 0x90000000, 44);
+    assert_eq(wwd_ancestor(popup, 2), popup);
+    assert_eq(wwd_ancestor(popup, 3), h);
+    assert_eq(wwd_ancestor(h, 1), DESKTOP);
+    assert(wwd_is_child(h, child));
+    assert_eq(wwd_presentation_id(child), 33u64);
+    assert(wwd_set_z_order(popup, 1));
+    assert_eq(wwd_window_from_point(point(1, 1)), child);
+    assert_eq(wwd_set_focus(child), 0u64);
+    assert_eq(wwd_keyboard_target(h), child);
+    assert_eq(wwd_set_capture(child), 0u64);
+    assert(wwd_show_window(h, 0));
+    assert_eq(wwd_input().capture, 0u64);
+    assert_eq(wwd_input().focus, 0u64);
+    var old = 0u64;
+    assert(!wwd_set_parent(h, child, inout old));
+    assert(wwd_bind_native(child, 55));
+    assert(!wwd_bind_native(child, 56));
+    assert(wwd_destroy_window(h));
+    assert(!wwd_is_window(child));
+    assert_eq(wwd_info(popup).owner, 0u64);
+    assert(wwd_has_queue(2, 8));
+    assert_eq(wwd_pop_release().native, 55u64);
+    assert_eq(wwd_pop_release().native, 33u64);
+}
+
+@test
+fn keyboard_raw_and_char() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    assert_eq(wwd_hid(26).scan, 17u8);
+    assert(wwd_hid(82).extended);
+    assert(wwd_register_raw_input(1, 1, 6, 0x2000, h));
+    assert(wwd_input_event(33, Event { kind: 1, code: 4, flags: 1, ..default }));
+    var m = message(0, 0, 0, 0);
+    let f = Filter { flags: 1, ..default };
+    assert(wwd_peek_message(7, f, 0, inout m));
+    assert_eq(m.code, 254u32);
+    assert(wwd_peek_message(7, f, 0, inout m));
+    assert_eq(m.code, 256u32);
+    assert_eq(m.wparam, 65u64);
+    assert(wwd_translate_message(m));
+    assert(wwd_peek_message(7, f, 0, inout m));
+    assert_eq(m.code, 255u32);
+    var bytes = [0u8; 48];
+    var n = 0u32;
+    assert_eq(wwd_get_raw_input_data(1, m.lparam, 0x10000005, 24, query(), inout n), 0u32);
+    assert_eq(n, 24u32);
+    assert_eq(wwd_get_raw_input_data(1, m.lparam, 0x10000003, 24, buf(bytes.as_mut_slice()), inout n), 40u32);
+    assert_eq(bytes[24], 30u8);
+    assert_eq(bytes[30], 65u8);
+    assert(wwd_release_raw(1, m.lparam));
+    assert(wwd_peek_message(7, f, 0, inout m));
+    assert_eq(m.wparam, 97u64);
+    assert(wwd_set_key(160, true));
+    assert_eq(wwd_key_state(16), i16.MIN);
+    assert(wwd_set_key(20, true));
+    assert_eq(wwd_keyboard_byte(20), 129u8);
+}
+
+@test
+fn mouse_coalescing_and_buffer() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    for i in 1i32..6i32 {
+        assert(wwd_input_event(33, Event { kind: 2, x: i, y: 2, ..default }));
+    }
+    var m = message(0, 0, 0, 0);
+    assert(wwd_peek_message(7, Filter { flags: 1, ..default }, 0, inout m));
+    assert_eq(m.pt.x, 5i32);
+    assert(wwd_queue_empty());
+    assert(wwd_register_raw_input(1, 1, 2, 0, h));
+    assert(wwd_input_event(33, Event { kind: 2, flags: 1, x: -12, y: 34, ..default }));
+    assert_eq(wwd_take_delta().x, -12i32);
+    assert_eq(wwd_take_delta().x, 0i32);
+    var bytes = [0u8; 48];
+    var n = 0u32;
+    var err = 0u32;
+    assert_eq(wwd_get_raw_input_buffer(7, 24, buf(bytes.as_mut_slice()[..24]), inout n, inout err), u32.MAX);
+    assert_eq(err, 122u32);
+    assert_eq(n, 48u32);
+    assert_eq(wwd_get_raw_input_buffer(7, 24, buf(bytes.as_mut_slice()), inout n, inout err), 1u32);
+    assert_eq(bytes[36], 244u8);
+    assert_eq(bytes[40], 34u8);
+}
+
+@test
+fn properties_clipboard_and_menu() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    assert(wwd_set_prop(h, text("Tag"), 42));
+    assert_eq(wwd_get_prop(h, text("TAG")), 42u64);
+    assert_eq(wwd_atom_prop(h, 23, 1, 77), 1u64);
+    assert_eq(wwd_remove_prop(h, text("#23")), 77u64);
+    let msg = wwd_register_message(text("Wake"));
+    assert_eq(msg, 0xc000u32);
+    assert(wwd_register_message(text("wake")) != msg);
+    let fmt = wwd_register_clipboard_format(text("Data"));
+    assert_eq(wwd_register_clipboard_format(text("DATA")), fmt);
+    var err = 0u32;
+    assert_eq(wwd_set_clipboard_data(1, fmt, 61, inout err), 0u64);
+    assert_eq(err, 1418u32);
+    assert(wwd_open_clipboard(1));
+    assert_eq(wwd_empty_clipboard(2), 1418u32);
+    assert_eq(wwd_empty_clipboard(1), 0u32);
+    assert_eq(wwd_set_clipboard_data(1, fmt, 61, inout err), 61u64);
+    assert(wwd_close_clipboard());
+    assert_eq(wwd_get_clipboard_data(fmt), 61u64);
+    assert(wwd_clipboard_available(13, true));
+    assert(wwd_clipboard_listener(h, true));
+    assert(!wwd_clipboard_listener(h, true));
+    assert_eq(wwd_hotkey(1, h, 55, 1, 82, true), 0u32);
+    assert_eq(wwd_hotkey(2, 0, 66, 1, 82, true), 1409u32);
+    let menu = wwd_create_popup_menu(1);
+    assert(menu != 0);
+    assert(wwd_destroy_menu(1, menu));
+    assert_eq(wwd_dialog_box_param_a(), -1i64);
+    assert_eq(wwd_retire_process(1), 1usize);
+    assert_eq(wwd_get_clipboard_data(fmt), 0u64);
+    assert_eq(wwd_get_prop(h, text("Tag")), 0u64);
+    assert_eq(wwd_hotkey(2, 0, 66, 1, 82, true), 0u32);
+}
+
+@test
+fn timer_order_and_reschedule() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    var id = 0u64;
+    assert_eq(wwd_set_timer(1, 7, h, 4, 0, 901, 0, 0, inout id), 0u32);
+    assert_eq(id, 4u64);
+    assert_eq(wwd_queue_status(7, 16, 9999999), 0u32);
+    assert_eq(wwd_queue_status(7, 16, 10000000), 0x100010u32);
+    assert(wwd_invalidate_rect(h, Rect { ..default }, true, false));
+    var m = message(0, 0, 0, 0);
+    assert(wwd_peek_message(7, Filter { ..default }, 10000000, inout m));
+    assert_eq(m.code, 15u32);
+    assert(wwd_validate_rect(h, Rect { ..default }, true));
+    for i in 0u32..2u32 {
+        assert(wwd_peek_message(7, Filter { flags: i, ..default }, 10000000, inout m));
+        assert_eq(m.code, 275u32);
+    }
+    assert_eq(wwd_dispatch(m, 12000000).proc, 901u64);
+    assert_eq(wwd_dispatch(m, 12000000).msg.lparam, 12u64);
+    assert(!wwd_peek_message(7, Filter { ..default }, 19000000, inout m));
+    assert(wwd_kill_timer(7, h, id));
+    assert(!wwd_has_timers());
+    assert_eq(wwd_set_timer(1, 7, 0, 0, 10, 0, u32.MAX, 0, inout id), 0u32);
+    assert(id != 0);
+    assert(wwd_has_timers());
+    assert_eq(wwd_retire_thread(7), 1usize);
+    assert(!wwd_has_timers());
+}
+
+@test
+fn output_override_and_dpi() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    assert(wwd_set_output(size(1920, 1080), 144));
+    assert_eq(wwd_display_mode(1).width, 1600u32);
+    assert_eq(wwd_thread_output(7).width, 1280u32);
+    assert_eq(wwd_effective_dpi(1, h), 96u32);
+    assert_eq(wwd_set_process_dpi(1, -4), 0u32);
+    assert_eq(wwd_set_process_dpi(1, -2), 5u32);
+    assert_eq(wwd_set_thread_dpi(1, 7, -2), -4i32);
+    assert_eq(wwd_change_display_settings(false, 0x180000, size(800, 600), 2), 0i32);
+    assert_eq(wwd_display_mode(u32.MAX).width, 1920u32);
+    assert_eq(wwd_change_display_settings(false, 0x180000, size(800, 600), 0), 0i32);
+    assert_eq(wwd_display_mode(u32.MAX).width, 800u32);
+    var area = Rect { ..default };
+    assert_eq(wwd_enum_display_monitors(7, inout area), 1u64);
+    assert_eq(area.bottom, 600i32);
+    var bytes = [0u8; 220];
+    assert(wwd_enum_display_settings_w(u32.MAX, buf(bytes.as_mut_slice()), false));
+    assert_eq(bytes[172], 32u8);
+    assert_eq(bytes[173], 3u8);
+    assert_eq(wwd_get_monitor_info(7, 1, true, buf(bytes.as_mut_slice()[..104])), 0u32);
+    assert_eq(bytes[40], 92u8);
+    assert_eq(wwd_change_display_settings(true, 0, size(0, 0), 0), 0i32);
+    assert_eq(wwd_display_mode(u32.MAX).width, 1920u32);
+    assert(wwd_set_cursor_pos(7, point(-10, 80)));
+    assert_eq(wwd_get_cursor_pos(7).y, 80i32);
+    assert_eq(wwd_clip_cursor(true, rect(1, 1, 2, 2)), 33u64);
+    assert(wwd_cursor().relative);
+}
+
+@test
+fn wndproc_reentry() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    assert(wwd_create_reply(h, true, 1));
+    var change = Change { ..default };
+    assert(wwd_set_window_pos(7, h, 0, Bounds { x: 7, y: 8, width: 100, height: 200 }, 0, inout change));
+    assert(change.probe && change.moved && change.resized);
+    assert(wwd_apply_nc_calcsize(h, rect(7, 8, 107, 208), rect(7, 8, 107, 208)));
+    let m = message(h, 513, 0, 0);
+    let probe = wwd_hit_probe(m);
+    assert_eq(probe.msg.code, 132u32);
+    let initial = wwd_dispatch(m, 0);
+    assert_eq(wwd_resume_dispatch(initial, probe, 2).native_move, 33u64);
+    assert(wwd_destroy_window(h));
+    assert_eq(wwd_resume_dispatch(initial, probe, 2).proc, 0u64);
+    assert(!wwd_create_reply(h, false, 1));
+    let b = create(1, 7, 1, 0, 0, 0);
+    assert(!wwd_create_reply(b, true, 0));
+    assert(!wwd_is_window(b));
+}
+
+@test
+fn shell_and_apartment() can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset();
+    defer wwd_reset();
+    var path = [0u8; 128];
+    let n = wwd_known_folder_path(0xfdd39ad0, query());
+    assert_eq(wwd_known_folder_path(0xfdd39ad0, buf(path.as_mut_slice())), n);
+    assert_eq(path[n - 4], 115u8);
+    assert_eq(path[n - 2], 0u8);
+    assert_eq(wwd_apartment(1, 7, true, true), 0u32);
+    assert_eq(wwd_apartment(1, 7, true, true), 1u32);
+    assert_eq(wwd_apartment(1, 7, true, false), 0x80010106u32);
+    var obj = 19u64;
+    assert_eq(wwd_sh_get_known_folder_item(inout obj), 0x80004001u32);
+    assert_eq(obj, 0u64);
+}
+
+@test
+fn dynamic_storage() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    let first = wwd_push_raw(1, Packet { dx: 1, ..default });
+    var n = 0u32;
+    for i in 1u32..601u32 {
+        let _ = create(1, 7, 1, 0, 0, 0);
+        assert(wwd_push_raw(1, Packet { dx: i as i32, ..default }) != 0);
+        assert_eq(wwd_atom_prop(h, i as u16, 1, i as u64), 1u64);
+        assert_eq(wwd_post_thread_message(7, 88, i as u64, 0), 0u32);
+        var id = 0u64;
+        assert_eq(wwd_set_timer(1, 7, h, i as u64, 100, 0, 0, 0, inout id), 0u32);
+    }
+    assert_eq(wwd_get_raw_input_data(2, first, 0x10000003, 24, query(), inout n), u32.MAX);
+    assert_eq(wwd_get_raw_input_data(1, first, 0x10000003, 24, query(), inout n), 0u32);
+    assert_eq(n, 48u32);
+    assert_eq(wwd_retire_process(1), 601usize);
+    assert(wwd_queue_empty());
+    assert(!wwd_has_timers());
+    assert_eq(wwd_get_raw_input_data(1, first, 0x10000003, 24, query(), inout n), u32.MAX);
+}
+
+@test
+fn station_metadata() can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset();
+    defer wwd_reset();
+    var hash = 0u64;
+    var other = 0u64;
+    assert_eq(wwd_object_name_hash(text("Default"), true, 16, inout hash), 5u32);
+    assert_eq(wwd_object_name_hash(text("Desk"), true, 16, inout hash), 0u32);
+    assert_eq(wwd_object_name_hash(text("DESK"), true, 16, inout other), 0u32);
+    assert_eq(hash, other);
+    var bytes = [0u8; 128];
+    assert_eq(wwd_service_station_name(31, 17, buf(bytes.as_mut_slice())), 13usize);
+    let acl = [2u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    assert_eq(wwd_object_commit(77, text("Desk"), text(acl[..])), 0u32);
+    var n = 0usize;
+    assert_eq(wwd_object_security(77, 0, 7, query(), inout n), 5u32);
+    assert_eq(wwd_object_security(77, 0x20000, 7, query(), inout n), 122u32);
+    assert_eq(n, 52usize);
+    assert_eq(wwd_object_security(77, 0x20000, 7, buf(bytes.as_mut_slice()), inout n), 0u32);
+    assert_eq(bytes[44], 2u8);
+    assert_eq(wwd_set_object_security(78, 77, 0x80000, text("x"), text(""), false), 1307u32);
+    assert_eq(wwd_set_object_security(78, 77, 0x40000, text(""), text(acl[..]), true), 0u32);
+    assert(wwd_object_forget(77));
+    assert_eq(wwd_object_security(77, 0x20000, 7, query(), inout n), 6u32);
+}
+
+@test
+fn class_records_and_utf16() can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset();
+    defer wwd_reset();
+    var bytes = [0u8; 80];
+    var name = [0u8; 24];
+    var result = [0u8; 24];
+    var err = 0u32;
+    let info = ClassInfo { style: 13, atom: 1, wnd_proc: 57, instance: 67 };
+    assert_eq(wwd_class_record(info, 999, true, buf(bytes.as_mut_slice())), 0u32);
+    let s = text("A😀ß");
+    let n = wwd_encode_text(s, true, buf(name.as_mut_slice()));
+    assert_eq(n, 10usize);
+    assert_eq(wwd_decode_text(text(name[..]), true, buf(result.as_mut_slice())), 8usize);
+    for i in 0usize..7usize { assert_eq(result[i], "A😀ß"[i]); }
+    let atom = wwd_register_class_record(1, 7, text(bytes[..]), true, text(name[..]), true, inout err);
+    assert_eq(atom, 1u16);
+    assert_eq(wwd_class_info(1, 0, s).style, 13u32);
+    assert_eq(wwd_register_class_record(1, 7, text(bytes[..]), true, s, false, inout err), 0u16);
+    assert_eq(err, 1410u32);
+    let h = create(1, 7, atom, 0, 0, 11);
+    assert_eq(wwd_create_callback(h, true, 44).msg.code, 129u32);
+    assert_eq(wwd_create_callback(h, false, 44).proc, 57u64);
+}
+
+@test
+fn thread_conversion_and_wait() can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset();
+    defer wwd_reset();
+    assert_eq(wwd_apartment(1, 7, true, true), 0u32);
+    assert_eq(wwd_set_thread_dpi(1, 7, -4), -1i32);
+    assert(!wwd_has_queue(1, 7));
+    assert_eq(wwd_post_thread_message(7, 22, 0, 0), 1444u32);
+    assert(wwd_ensure_queue(1, 7));
+    var m = message(0, 0, 0, 0);
+    let f = Filter { ..default };
+    assert_eq(wwd_get_message(7, f, 0, inout m), 2i32);
+    assert_eq(wwd_post_thread_message(7, 22, 0, 0), 0u32);
+    assert(wwd_post_quit(7, 2));
+    assert_eq(wwd_get_message(7, f, 0, inout m), 1i32);
+    assert_eq(wwd_get_message(7, f, 0, inout m), 0i32);
+    assert_eq(m.wparam, 2u64);
+}
+
+@test
+fn raw_device_array_and_input_routing() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    var regs = [0u8; 32];
+    regs[0] = 1;
+    regs[2] = 6;
+    regs[16] = 1;
+    regs[18] = 2;
+    assert(!wwd_register_raw_input_devices(1, text(regs[..]), 2, 15));
+    assert(wwd_register_raw_input_devices(1, text(regs[..]), 2, 16));
+    assert(wwd_raw_registration(1, false).enabled);
+    assert(wwd_raw_registration(1, true).enabled);
+    assert(wwd_input_event(33, Event { kind: 4, x: 120, y: -120, ..default }));
+    var m = message(0, 0, 0, 0);
+    var n = 0u32;
+    var err = 0u32;
+    var data = [0u8; 96];
+    assert_eq(wwd_get_raw_input_buffer(7, 24, buf(data.as_mut_slice()), inout n, inout err), 2u32);
+    assert_eq(n, 96u32);
+    assert_eq(data[29], 4u8);
+    assert_eq(data[77], 8u8);
+    assert(wwd_peek_message(7, Filter { flags: 1, ..default }, 0, inout m));
+    assert_eq(m.code, 522u32);
+    assert(wwd_peek_message(7, Filter { flags: 1, ..default }, 0, inout m));
+    assert_eq(m.code, 526u32);
+    assert(wwd_set_foreground(h));
+    assert_eq(wwd_input().focus, h);
+    assert(!wwd_enable_window(h, false));
+    assert(!wwd_is_window_enabled(h));
+    assert(wwd_finish_change(h, true));
+    assert(wwd_info(h).dirty);
+    assert_eq(wwd_send_message(message(h, 275, 2, 99)).proc, 110u64);
+}
+
+@test
+fn raw_wrap_and_sparse_release() can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset();
+    defer wwd_reset();
+    var n = 0u32;
+    var ids = [0u64; 32];
+    for i in 0usize..8usize { ids[i] = wwd_push_raw(1, Packet { dx: i as i32, ..default }); }
+    for i in 0usize..5usize { assert(wwd_release_raw(1, ids[i])); }
+    for i in 8usize..13usize { ids[i] = wwd_push_raw(2, Packet { dx: i as i32, ..default }); }
+    assert(wwd_release_raw(2, ids[9]));
+    for i in 13usize..32usize { ids[i] = wwd_push_raw(2, Packet { dx: i as i32, ..default }); }
+    let _ = wwd_retire_process(1);
+    var bytes = [0u8; 48];
+    for i in 0usize..32usize {
+        let res = wwd_get_raw_input_data(2, ids[i], 0x10000003, 24, buf(bytes.as_mut_slice()), inout n);
+        if i < 8 || i == 9 { assert_eq(res, u32.MAX); }
+        else {
+            assert_eq(res, 48u32);
+            assert_eq(bytes[36], i as u8);
+        }
+    }
+}
+
+@test
+fn multimedia_deadlines_and_periods() can(Alloc, Panic, LockLevel <= 1) {
+    wwd_reset_mm();
+    defer wwd_reset_mm();
+    assert_eq(wwd_mm_period(2, true), 0u32);
+    assert_eq(wwd_mm_period(2, true), 0u32);
+    assert_eq(wwd_mm_period(2, false), 0u32);
+    assert_eq(wwd_mm_period(2, false), 0u32);
+    assert_eq(wwd_mm_period(2, false), 97u32);
+    let periodic = wwd_mm_schedule(3, 10, 999, 17, 0);
+    let once = wwd_mm_schedule(4, 5, 888, 32, 5000000);
+    assert(periodic != 0 && once != 0 && once != periodic);
+    assert_eq(wwd_mm_poll(9999999).next, 10000000u64);
+    let first = wwd_mm_poll(10000000);
+    assert(first.fired && first.pid == 3 && first.handle == 999);
+    let second = wwd_mm_poll(10000000);
+    assert(second.fired && second.pid == 4 && second.handle == 888);
+    assert_eq(wwd_mm_poll(10000000).next, 20000000u64);
+    assert_eq(wwd_mm_cancel(once), 97u32);
+    assert_eq(wwd_mm_cancel(periodic), 0u32);
+    assert_eq(wwd_mm_poll(30000000).next, 0u64);
+}
+
+@test
+fn timer_filter_and_accelerator_ownership() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wwd_reset();
+    let accelerator = wwd_load_accelerators(1);
+    assert(accelerator != 0);
+    assert(!wwd_destroy_accelerator_table(2, accelerator));
+    assert(wwd_destroy_accelerator_table(1, accelerator));
+    assert(!wwd_destroy_accelerator_table(1, accelerator));
+    var id = 0u64;
+    assert_eq(wwd_set_timer(1, 7, h, 11, 10, 55, 0, 0, inout id), 0u32);
+    assert_eq(wwd_timer_status(7, 10000000, true), 0x100010u32);
+    assert_eq(wwd_timer_status(7, 10000000, false), 0x100000u32);
+    var m = message(0, 0, 0, 0);
+    assert(!wwd_peek_timer(7, u64.MAX, 10000000, true, inout m));
+    assert(wwd_peek_timer(7, h, 10000000, false, inout m));
+    assert(wwd_peek_timer(7, h, 10000000, true, inout m));
+    assert(m.wparam == 11 && m.lparam == 55 && m.hwnd == h);
+    assert(!wwd_peek_timer(7, h, 10000000, false, inout m));
+    assert(wwd_retire_timers(h, 0));
+    assert_eq(wwd_timer_status(7, 20000000, true), 0u32);
+}
+
+@test
+fn child_paint_batch_and_owner() can(Alloc, Panic, LockLevel <= 1) {
+    let root = start();
+    defer wwd_reset();
+    let edit = create(1, 7, 0, root, 0x50000000, 0);
+    var dst = [0u16; 8];
+    let src = [65u16, 13u16, 10u16, 66u16, 0u16, 67u16];
+    let area = Rect { ..default };
+    let initial = wwd_control(0, edit, 0xbc, 42, 0, area, src.as_slice(), dst.as_mut_slice());
+    assert(initial.wake && !initial.immediate);
+    assert_eq(initial.length, 4usize);
+    assert(!wwd_control(0, edit, 0x30, 2, 1, area, src.as_slice(), dst.as_mut_slice()).wake);
+    assert(!wwd_queue_empty());
+    assert_eq(wwd_take_children(0, 0, 8, 0), 0u64);
+    assert_eq(wwd_take_children(0, root, 7, 0), root);
+    assert_eq(wwd_take_children(0, 0, 7, 0), 0u64);
+    let typed = wwd_control(0, edit, 0x102, 65, 0, area, src.as_slice()[..1], dst.as_mut_slice());
+    assert(typed.wake && typed.immediate);
+    assert_eq(wwd_take_children(0, edit, 7, 0), root);
+    for remove in 0u32..2u32 {
+        assert(wwd_control(0, edit, 12, 0, 0, area, src.as_slice(), dst.as_mut_slice()).wake);
+        assert(wwd_manager_pending(0, 7));
+        assert_eq(wwd_take_children(0, 0, 7, 0), root);
+        var m = message(0, 0, 0, 0);
+        let _ = wwd_peek_message(7, Filter { flags: remove, ..default }, 0, inout m);
+        assert_eq(wwd_take_children(0, 0, 7, 0), 0u64);
+    }
+    assert(wwd_show_window(root, 0));
+    assert(!wwd_control(0, edit, 12, 0, 0, area, src.as_slice(), dst.as_mut_slice()).wake);
+    assert_eq(wwd_take_children(0, 0, 7, 0), 0u64);
+    assert(!wwd_show_window(root, 1));
+    assert_eq(wwd_take_children(0, edit, 7, 0), root);
+    assert_eq(wwd_take_children(0, root, 7, 0), 0u64);
+}
+
+@test
+fn launch_keeps_first_publication_and_display() can(Alloc, Panic, LockLevel <= 1) {
+    let root = start();
+    defer wwd_reset();
+    wwd_launch_begin(100, 8);
+    wwd_launch_publish(44, 115);
+    wwd_launch_publish(33, 120);
+    wwd_launch_publish(33, 121);
+    assert_eq(wwd_launch_checkpoint(33, 125, 64, 32, 0, 0).display, 0u64);
+    let result = wwd_launch_checkpoint(0, 130, 0, 0, 10, 4);
+    assert_eq(result.publish, 120u64);
+    assert_eq(result.display, 125u64);
+    assert_eq(result.enter, 130u64);
+    assert_eq(result.dll, 10u64);
+    assert_eq(wwd_launch_checkpoint(33, 135, 64, 32, 0, 0).display, 0u64);
+}

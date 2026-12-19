@@ -1,0 +1,6 @@
+import store.{ PublicationLease };
+
+// DL2001
+fn forge() -> PublicationLease {
+    return PublicationLease { base: 4096u64, transition: false };
+}

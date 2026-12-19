@@ -1,0 +1,8 @@
+import search.{ Lookup, crt };
+
+// DL2001
+fn forge() -> Lookup {
+    var request = crt();
+    request.limit = 65535;
+    return move request;
+}

@@ -2,226 +2,258 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_user_gdi_ext::{user_object_info, user_object_station};
+use crate::derpl_bridge::win64_crt_locale::{self as crt, Slot};
+use crate::win64_extended::{WSASetLastError, copy, fail, get, kernel, put, read_bytes, recvfrom, sendto};
 use crate::win64_runtime::cp2077 as rt;
-use crate::win64_extended::kernel;
-use crate::win64_extended::{
-    GetLocaleInfoW, WSASetLastError, copy, fail, get, put, read_bytes, recvfrom, sendto, wide,
-    write_ansi, write_text,
-};
-use alloc::{format, string::String, vec, vec::Vec};
-use core::net::Ipv4Addr;
+use crate::win64_user_gdi_ext::{user_object_info, user_object_station};
+use alloc::{vec, vec::Vec};
 
-fn ansi_bytes(src: u64, len: i32) -> Option<Vec<u8>> {
+fn guest_bytes(src: u64, len: i32, wide: bool) -> Option<Vec<u8>> {
+    if src == 0 {
+        return None;
+    }
     if len >= 0 {
-        let mut bytes = vec![0; len as usize];
+        let mut bytes = vec![0; len as usize * if wide { 2 } else { 1 }];
         return read_bytes(src, &mut bytes).then_some(bytes);
     }
     let mut bytes = Vec::new();
     loop {
-        let byte = get::<u8>(src.checked_add(bytes.len() as u64)?)?;
-        bytes.push(byte);
-        if byte == 0 {
+        let p = src.checked_add(bytes.len() as u64)?;
+        let c = if wide { get::<u16>(p)? } else { u16::from(get::<u8>(p)?) };
+        bytes.push(c as u8);
+        if wide {
+            bytes.push((c >> 8) as u8);
+        }
+        if c == 0 {
             return Some(bytes);
         }
     }
 }
 
-fn character_type(byte: u8, kind: u32) -> u16 {
-    let space = byte.is_ascii_whitespace() || byte == 0x0b;
-    match kind {
-        1 => {
-            u16::from(byte.is_ascii_uppercase())
-                | (u16::from(byte.is_ascii_lowercase()) << 1)
-                | (u16::from(byte.is_ascii_digit()) << 2)
-                | (u16::from(space) << 3)
-                | (u16::from(byte.is_ascii_punctuation()) << 4)
-                | (u16::from(byte.is_ascii_control()) << 5)
-                | (u16::from(matches!(byte, b' ' | b'\t')) << 6)
-                | (u16::from(byte.is_ascii_hexdigit()) << 7)
-                | (u16::from(byte.is_ascii_alphabetic()) << 8)
-        }
-        2 if byte.is_ascii_alphabetic() => 1,
-        2 if byte.is_ascii_digit() => 2,
-        2 if space => 7,
-        _ => 0,
+fn publish(dst: u64, size: i32, stride: usize, call: impl Fn(&mut [u8]) -> crt::Reply) -> i32 {
+    if size < 0 {
+        return fail(87) as i32;
     }
-}
-
-fn text_result(written: u32) -> i32 {
-    if written == 0 {
-        fail(122) as i32
-    } else {
-        written as i32
+    let r = call(&mut []);
+    if r.error != 0 {
+        return fail(r.error) as i32;
     }
+    if size == 0 || r.value == 0 {
+        return r.value as i32;
+    }
+    if dst == 0 || r.value > size as u64 {
+        return fail(122) as i32;
+    }
+    let mut bytes = vec![0; stride * r.value as usize];
+    let r = call(&mut bytes);
+    if r.error != 0 {
+        return fail(r.error) as i32;
+    }
+    if !copy(dst, &bytes) {
+        return fail(122) as i32;
+    }
+    r.value as i32
 }
 
 fn format_value(value: u64, currency: bool, out: u64, len: i32) -> i32 {
-    let Some(input) = wide(value) else {
-        return fail(87) as i32;
-    };
-    if len < 0 {
-        return fail(87) as i32;
-    }
-    let unsigned = input.strip_prefix(['-', '+']).unwrap_or(&input);
-    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if (integer.is_empty() && fraction.is_empty())
-        || !integer
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return fail(87) as i32;
-    }
-    let mut result = String::new();
-    if unsigned.len() != input.len() {
-        result.push(char::from(input.as_bytes()[0]));
-    }
-    if currency {
-        result.push('$');
-    }
-    if integer.is_empty() {
-        result.push('0');
-    }
-    for (i, digit) in integer.bytes().enumerate() {
-        if i > 0 && (integer.len() - i).is_multiple_of(3) {
-            result.push(',');
+    kernel(|_| {
+        let Some(s) = guest_bytes(value, -1, true) else { return fail(87) as i32 };
+        publish(out, len, 2, |dst| crt::locale(if currency { 4 } else { 3 }, 0, 0, &s, dst))
+    })
+}
+
+fn user_object(obj: u64, index: i32, info: u64, len: u32, needed: u64, wide: bool) -> u32 {
+    kernel(|_| {
+        let (desktop, name) = match user_object_info(rt::pid(), obj) {
+            Ok(pair) => pair,
+            Err(code) => return fail(code),
+        };
+        let station = if index == 1 { obj == aluminos_win64::window::WINDOW_STATION } else { !desktop };
+        let flags = u32::from(station) | (u32::from(wide) << 1);
+        let mut bytes = vec![0; (len as usize).min(2 * name.len() + 32)];
+        let r = crt::locale(11, index as u32, flags, name.as_bytes(), &mut bytes);
+        if r.extra != 0 {
+            put(needed, r.extra);
         }
-        result.push(char::from(digit));
+        if r.error != 0 {
+            return fail(r.error);
+        }
+        if !copy(info, &bytes[..r.extra as usize]) {
+            return fail(122);
+        }
+        r.value as u32
+    })
+}
+
+fn string_types(kind: u32, src: u64, len: i32, out: u64, wide: bool) -> u32 {
+    if out == 0 || !matches!(kind, 1 | 2 | 4) || (wide && len == 0) {
+        return fail(87);
     }
-    result.push('.');
-    result.push_str(fraction);
-    for _ in fraction.len()..2 {
-        result.push('0');
-    }
-    text_result(write_text(&result, out, len as u32))
+    kernel(|_| {
+        let Some(bytes) = guest_bytes(src, len, wide) else { return fail(87) };
+        let mut masks = vec![0; if wide { bytes.len() } else { bytes.len() * 2 }];
+        if wide {
+            // The W entry has distinct C1_DEFINED, bidi and alphabetic flags.
+            let low: Vec<_> = bytes.chunks_exact(2).map(|p| p[0]).collect();
+            let r = crt::locale(2, 1, 0, &low, &mut masks);
+            if r.error != 0 {
+                return fail(r.error);
+            }
+            for (unit, mask) in bytes.chunks_exact(2).zip(masks.chunks_exact_mut(2)) {
+                let c = u16::from_le_bytes([unit[0], unit[1]]);
+                let bits = u16::from_le_bytes([mask[0], mask[1]]);
+                let value: u16 = match kind {
+                    1 if c == 0xffff => 0,
+                    1 if c > 127 => 0x200,
+                    1 => bits | 0x200,
+                    2 if c > 127 || bits & 0x100 != 0 => 1,
+                    2 if bits & 4 != 0 => 2,
+                    2 if bits & 8 != 0 && c != 11 => 8,
+                    2 => 11,
+                    4 if c <= 127 && bits & 0x100 != 0 => 0x8000,
+                    _ => 0,
+                };
+                mask.copy_from_slice(&value.to_le_bytes());
+            }
+        } else {
+            let r = crt::locale(2, kind, 0, &bytes, &mut masks);
+            if r.error != 0 {
+                return fail(r.error);
+            }
+        }
+        u32::from(copy(out, &masks))
+    })
 }
 
 win64_fn! {
-    pub(crate) fn GetLocaleInfoA(locale: u32, kind: u32, buf: u64, size: i32) -> i32 {
-        if size < 0 { return fail(87) as i32; }
-        if kind & 0x2000_0000 != 0 {
-            if size == 0 { return 4; }
-            if size < 4 || buf == 0 { return fail(122) as i32; }
-            let mut num = 0u32;
-            if GetLocaleInfoW(locale, kind, &raw mut num as u64, 2) != 2 { return 0; }
-            put(buf, num);
-            return 4;
-        }
-        let count = GetLocaleInfoW(locale, kind, 0, 0);
-        if count == 0 { return 0; }
-        let mut units = vec![0u16; count as usize];
-        if GetLocaleInfoW(locale, kind, units.as_mut_ptr() as u64, count) != count { return 0; }
-        let text = String::from_utf16_lossy(&units[..units.len() - 1]);
-        text_result(write_ansi(&text, buf, size as u32))
+
+    pub(crate) fn MultiByteToWideChar(
+        cp: u32,
+        flags: u32,
+        src: *const u8,
+        len: i32,
+        dst: *mut u16,
+        size: i32,
+    ) -> i32 {
+        kernel(|_| {
+            let Some(s) = guest_bytes(src as u64, len, false) else { return fail(87) as i32 };
+            publish(dst as u64, size, 2, |out| crt::convert(0, cp, flags, 0, &s, out))
+        })
     }
-    pub(crate) fn LCMapStringA(_locale: u32, flags: u32, src: u64, src_len: i32, dst: u64, dst_len: i32) -> i32 {
-        if src == 0 || dst_len < 0 { return fail(87) as i32; }
-        let Some(mut out) = ansi_bytes(src, src_len) else { return fail(87) as i32 };
-        if flags & 0x400 != 0 {
-            out.retain(|&b| b != 0);
-            if flags & 1 != 0 { out.make_ascii_lowercase(); }
-            out.push(0);
-        } else if flags & 0x100 != 0 {
-            out.make_ascii_lowercase();
-        } else if flags & 0x200 != 0 {
-            out.make_ascii_uppercase();
-        }
-        if dst_len != 0 && ((dst_len as usize) < out.len() || !copy(dst, &out)) {
-            return fail(122) as i32;
-        }
-        out.len() as i32
+    pub(crate) fn WideCharToMultiByte(
+        cp: u32,
+        flags: u32,
+        src: *const u16,
+        len: i32,
+        dst: *mut u8,
+        size: i32,
+        default_char: u64,
+        used: u64,
+    ) -> i32 {
+        kernel(|_| {
+            let Some(s) = guest_bytes(src as u64, len, true) else { return fail(87) as i32 };
+            let subst = get::<u8>(default_char).unwrap_or(0) as u32;
+            publish(dst as u64, size, 1, |out| {
+                let r = crt::convert(1, cp, flags, subst, &s, out);
+                if r.error == 0 {
+                    put(used, r.extra);
+                }
+                r
+            })
+        })
+    }
+    pub(crate) fn CompareStringW(
+        _locale: u32,
+        flags: u32,
+        s1: *const u16,
+        c1: i32,
+        s2: *const u16,
+        c2: i32,
+    ) -> i32 {
+        kernel(|_| {
+            let Some(mut a) = guest_bytes(s1 as u64, c1, true) else { return fail(87) as i32 };
+            let Some(mut b) = guest_bytes(s2 as u64, c2, true) else { return fail(87) as i32 };
+            if c1 < 0 {
+                a.truncate(a.len() - 2);
+            }
+            if c2 < 0 {
+                b.truncate(b.len() - 2);
+            }
+            let r = crt::compare(flags, &a, &b);
+            if r.error == 0 { r.value as i32 } else { fail(r.error) as i32 }
+        })
+    }
+    pub(crate) fn GetLocaleInfoA(locale: u32, kind: u32, buf: u64, size: i32) -> i32 {
+        kernel(|_| publish(buf, size, 1, |out| crt::locale(0, kind, locale, &[], out)))
+    }
+    pub(crate) fn LCMapStringA(
+        _locale: u32,
+        flags: u32,
+        src: u64,
+        src_len: i32,
+        dst: u64,
+        dst_len: i32,
+    ) -> i32 {
+        kernel(|_| {
+            let Some(s) = guest_bytes(src, src_len, false) else { return fail(87) as i32 };
+            publish(dst, dst_len, 1, |out| crt::map(if src_len < 0 { 2 } else { 0 }, flags, &s, out))
+        })
     }
     pub(crate) fn GetStringTypeA(_locale: u32, info_type: u32, src: u64, src_len: i32, char_type: u64) -> u32 {
-        if src == 0 || char_type == 0 || !matches!(info_type, 1 | 2 | 4) { return fail(87); }
-        let Some(bytes) = ansi_bytes(src, src_len) else { return fail(87) };
-        for (i, byte) in bytes.into_iter().enumerate() {
-            put(char_type + 2 * i as u64, character_type(byte, info_type));
-        }
-        1
+        string_types(info_type, src, src_len, char_type, false)
     }
     pub(crate) fn GetStringTypeExA(locale: u32, info_type: u32, src: u64, src_len: i32, char_type: u64) -> u32 {
         GetStringTypeA(locale, info_type, src, src_len, char_type)
     }
-    pub(crate) fn GetNumberFormatEx(_locale: u64, _flags: u32, value: u64, _fmt: u64, out: u64, out_len: i32) -> i32 {
+    pub(crate) fn GetStringTypeW(info: u32, src: *const u16, count: i32, out: *mut u16) -> i32 {
+        string_types(info, src as u64, count, out as u64, true) as i32
+    }
+    pub(crate) fn GetNumberFormatEx(
+        _locale: u64,
+        _flags: u32,
+        value: u64,
+        _fmt: u64,
+        out: u64,
+        out_len: i32,
+    ) -> i32 {
         format_value(value, false, out, out_len)
     }
-    pub(crate) fn GetCurrencyFormatEx(_locale: u64, _flags: u32, value: u64, _fmt: u64, out: u64, out_len: i32) -> i32 {
+    pub(crate) fn GetCurrencyFormatEx(
+        _locale: u64,
+        _flags: u32,
+        value: u64,
+        _fmt: u64,
+        out: u64,
+        out_len: i32,
+    ) -> i32 {
         format_value(value, true, out, out_len)
     }
-    pub(crate) fn GetUserGeoID(_geo_class: u32) -> i32 { 244 }
+    pub(crate) fn GetUserGeoID(_geo_class: u32) -> i32 { crt::locale(6, 0, 0, &[], &mut []).value as i32 }
     pub(crate) fn GetGeoInfoW(location: i32, geo_type: u32, data: u64, count: i32, _lang: u16) -> i32 {
-        if count < 0 { return fail(87) as i32; }
-        let nation;
-        let text = match geo_type {
-            1 => { nation = format!("{location}"); &nation }
-            5 => "USA",
-            6 => "en-US",
-            8 => "United States",
-            9 => "United States of America",
-            _ => "US",
-        };
-        text_result(write_text(text, data, count as u32))
+        kernel(|_| publish(data, count, 2, |out| crt::locale(5, geo_type, location as u32, &[], out)))
     }
     pub(crate) fn EnumDisplayDevicesA(dev: u64, index: u32, out: u64, _flags: u32) -> u32 {
-        if index != 0 || get::<u32>(out).unwrap_or(0) < 424 { return 0; }
-        let (name, description) = if dev == 0 {
-            (r"\\.\DISPLAY1", "Intel(R) Arc(TM) Graphics")
-        } else {
-            (r"\\.\DISPLAY1\Monitor0", "Generic PnP Monitor")
-        };
-        copy(out + 4, &[0u8; 420]);
-        copy(out + 4, name.as_bytes());
-        copy(out + 36, description.as_bytes());
-        put(out + 164, 5u32);
-        1
-    }
-    pub(crate) fn GetProcessWindowStation() -> u64 {
-        kernel(|_| user_object_station(rt::pid()))
-    }
-    pub(crate) fn GetUserObjectInformationW(obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
-        let (desktop, object_name) = match kernel(|_| user_object_info(rt::pid(), obj)) {
-            Ok(info) => info, Err(code) => return fail(code),
-        };
-        let visible = u32::from(obj == aluminos_win64::window::WINDOW_STATION);
-        if index == 1 {
-            put(needed, 12u32);
-            if len < 12 || !copy(info, &[0u32, 0, visible]) { return fail(122); }
-        } else {
-            let name = match (index, desktop) {
-                (2, _) => object_name.as_str(),
-                (3, false) => "WindowStation", (3, true) => "Desktop",
-                _ => return fail(87),
-            };
-            let bytes = 2 * write_text(name, 0, 0);
-            put(needed, bytes);
-            if len < bytes || write_text(name, info, len / 2) == 0 { return fail(122); }
+        let Some(size) = get::<u32>(out) else { return 0 };
+        let mut bytes = [0; 424];
+        bytes[..4].copy_from_slice(&size.to_le_bytes());
+        let r = crt::locale(10, index, u32::from(dev != 0), &[], &mut bytes);
+        if r.value != 0 {
+            copy(out, &bytes);
         }
-        1
+        r.value as u32
+    }
+    pub(crate) fn GetProcessWindowStation() -> u64 { kernel(|_| user_object_station(rt::pid())) }
+    pub(crate) fn GetUserObjectInformationW(obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
+        user_object(obj, index, info, len, needed, true)
     }
     pub(crate) fn GetUserObjectInformationA(obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
-        let (desktop, object_name) = match kernel(|_| user_object_info(rt::pid(), obj)) {
-            Ok(info) => info, Err(code) => return fail(code),
-        };
-        let visible = u32::from(obj == aluminos_win64::window::WINDOW_STATION);
-        if index == 1 {
-            put(needed, 12u32);
-            if len < 12 || !copy(info, &[0u32, 0, visible]) { return fail(122); }
-        } else {
-            let name = match (index, desktop) {
-                (2, _) => object_name.as_str(),
-                (3, false) => "WindowStation", (3, true) => "Desktop",
-                _ => return fail(87),
-            };
-            let bytes = write_ansi(name, 0, 0);
-            put(needed, bytes);
-            if len < bytes || write_ansi(name, info, len) == 0 { return fail(122); }
-        }
-        1
+        user_object(obj, index, info, len, needed, false)
     }
     pub(crate) fn InternetGetConnectedState(flags_out: u64, _reserved: u32) -> u32 {
-        put(flags_out, 2u32);
-        1
+        let mut bytes = [0; 4];
+        let r = crt::locale(12, 0, 0, &[], &mut bytes);
+        copy(flags_out, &bytes);
+        r.value as u32
     }
 }
 
@@ -230,18 +262,12 @@ fn socket_error(code: i32) -> i32 {
     -1
 }
 
-fn ipv4_address(addr: u64, len: u32) -> Result<(Ipv4Addr, u16), i32> {
-    if addr == 0 || len < 16 {
-        return Err(10014);
+fn address_bytes(addr: u64, len: u32) -> Option<[u8; 16]> {
+    if len < 16 {
+        return None;
     }
-    if get::<u16>(addr) != Some(2) {
-        return Err(10047);
-    }
-    let port = u16::from_be(get::<u16>(addr + 2).ok_or(10014)?);
-    let ip = Ipv4Addr::from(get::<[u8; 4]>(addr + 4).ok_or(10014)?);
-    Ok((ip, port))
+    get(addr)
 }
-
 fn socket_buffer(bufs: u64, index: u32) -> Result<(u64, usize), i32> {
     if bufs == 0 {
         return Err(10014);
@@ -255,112 +281,199 @@ fn socket_buffer(bufs: u64, index: u32) -> Result<(u64, usize), i32> {
     Ok((ptr, len))
 }
 
-win64_fn! {
-    pub(crate) fn WSAAddressToStringW(addr: u64, addr_len: u32, _proto: u64, out: u64, out_len: u64) -> i32 {
-        let Some(cap) = get::<u32>(out_len) else { return socket_error(10014) };
-        let (ip, port) = match ipv4_address(addr, addr_len) {
-            Ok(pair) => pair,
-            Err(code) => return socket_error(code),
-        };
-        let text = if port == 0 { format!("{ip}") } else { format!("{ip}:{port}") };
-        let req = write_text(&text, 0, 0);
-        put(out_len, req);
-        if out == 0 || cap < req { return socket_error(10014); }
-        write_text(&text, out, cap);
+fn transfer(receive: bool, bufs: u64, count: u32, done: u64, mut io: impl FnMut(&mut [u8]) -> i32) -> i32 {
+    kernel(|_| {
+        let mut spans = Vec::new();
+        let mut space = 65536usize;
+        for i in 0..count {
+            let (addr, len) = match socket_buffer(bufs, i) {
+                Ok(pair) => pair,
+                Err(code) => return socket_error(code),
+            };
+            if !receive && len > space {
+                return socket_error(10040);
+            }
+            let n = len.min(space);
+            if n == 0 {
+                continue;
+            }
+            let mut data = vec![0; n];
+            if !receive && !read_bytes(addr, &mut data) {
+                return socket_error(10014);
+            }
+            spans.push((addr, data));
+            space -= n;
+            if receive && space == 0 {
+                break;
+            }
+        }
+        let mut slots: Vec<_> = spans.iter_mut().map(|(addr, b)| Slot::buffer(*addr, b)).collect();
+        let r = crt::buffers(u32::from(receive), &mut slots, &mut io);
+        if r.error != 0 {
+            return socket_error(r.error as i32);
+        }
+        if r.value == u64::MAX {
+            return -1;
+        }
+        if receive {
+            let mut remaining = r.extra as usize;
+            for (addr, bytes) in spans {
+                if remaining == 0 {
+                    break;
+                }
+                let n = remaining.min(bytes.len());
+                if !copy(addr, &bytes[..n]) {
+                    return socket_error(10014);
+                }
+                remaining -= n;
+            }
+        }
+        put(done, r.extra);
         0
+    })
+}
+
+win64_fn! {
+
+    pub(crate) fn WSAAddressToStringW(addr: u64, addr_len: u32, _proto: u64, out: u64, out_len: u64) -> i32 {
+        kernel(|_| {
+            let Some(cap) = get::<u32>(out_len) else { return socket_error(10014) };
+            let Some(sa) = address_bytes(addr, addr_len) else { return socket_error(10014) };
+            let mut text = [0; 44];
+            let n = if out == 0 { 0 } else { text.len().min(2 * cap as usize) };
+            let r = crt::address(1, 0, &sa, &mut text[..n]);
+            if r.extra != 0 {
+                put(out_len, r.extra);
+            }
+            if r.error != 0 {
+                return socket_error(r.error as i32);
+            }
+            copy(out, &text[..2 * r.extra as usize]);
+            0
+        })
     }
     pub(crate) fn WSAStringToAddressW(str_ptr: u64, af: i32, _proto: u64, addr: u64, addr_len: u64) -> i32 {
-        if af != 2 { return socket_error(10047); }
-        let Some(text) = wide(str_ptr) else { return socket_error(10014) };
-        let (host, port) = match text.split_once(':') {
-            Some((host, digits)) => match digits.parse::<u16>() {
-                Ok(port) => (host, port),
-                Err(_) => return socket_error(10022),
-            },
-            None => (text.as_str(), 0),
-        };
-        let Ok(ip) = host.parse::<Ipv4Addr>() else { return socket_error(10022) };
-        if addr == 0 || get::<i32>(addr_len).unwrap_or(0) < 16 {
-            put(addr_len, 16i32);
-            return socket_error(10014);
-        }
-        put(addr, 2u16);
-        put(addr + 2, port.to_be());
-        copy(addr + 4, &ip.octets());
-        put(addr + 8, 0u64);
-        put(addr_len, 16i32);
-        0
+        kernel(|_| {
+            if af != 2 {
+                return socket_error(10047);
+            }
+            let Some(s) = guest_bytes(str_ptr, -1, true) else { return socket_error(10014) };
+            let mut sa = [0; 16];
+            let n = if addr != 0 && get::<i32>(addr_len).unwrap_or(0) >= 16 { 16 } else { 0 };
+            let r = crt::address(0, af as u32, &s, &mut sa[..n]);
+            if r.extra != 0 {
+                put(addr_len, r.extra);
+            }
+            if r.error != 0 {
+                return socket_error(r.error as i32);
+            }
+            copy(addr, &sa);
+            0
+        })
     }
-    pub(crate) fn getnameinfo(sa: u64, salen: i32, host: u64, hostlen: u32, serv: u64, servlen: u32, _flags: i32) -> i32 {
-        let (ip, port) = match ipv4_address(sa, salen.max(0) as u32) {
-            Ok(pair) => pair,
-            Err(code) => return code,
-        };
-        if host != 0 && (hostlen == 0 || write_ansi(&format!("{ip}"), host, hostlen) == 0) { return 10014; }
-        if serv != 0 && (servlen == 0 || write_ansi(&format!("{port}"), serv, servlen) == 0) { return 10014; }
-        0
+    pub(crate) fn getnameinfo(
+        sa: u64,
+        salen: i32,
+        host: u64,
+        hostlen: u32,
+        serv: u64,
+        servlen: u32,
+        _flags: i32,
+    ) -> i32 {
+        kernel(|_| {
+            let Some(sa) = address_bytes(sa, salen.max(0) as u32) else { return 10014 };
+            for (op, addr, cap) in [(2, host, hostlen), (3, serv, servlen)] {
+                let mut bytes = [0; 16];
+                let n = if addr == 0 { bytes.len() } else { bytes.len().min(cap as usize) };
+                let r = crt::address(op, 0, &sa, &mut bytes[..n]);
+                if r.error != 0 {
+                    return r.error as i32;
+                }
+                if addr != 0 {
+                    copy(addr, &bytes[..r.extra as usize]);
+                }
+            }
+            0
+        })
     }
-    pub(crate) fn WSASend(sock: u64, bufs: u64, count: u32, sent_out: u64, flags: u32, _overlapped: u64, _completion: u64) -> i32 {
+    pub(crate) fn WSASend(
+        sock: u64,
+        bufs: u64,
+        count: u32,
+        sent_out: u64,
+        flags: u32,
+        _overlapped: u64,
+        _completion: u64,
+    ) -> i32 {
         WSASendTo(sock, bufs, count, sent_out, flags, 0, 0, 0, 0)
     }
-    pub(crate) fn WSASendTo(sock: u64, bufs: u64, count: u32, sent_out: u64, flags: u32, to: u64, tolen: i32, _overlapped: u64, _completion: u64) -> i32 {
-        let mut flat = Vec::new();
-        for index in 0..count {
-            let (ptr, len) = match socket_buffer(bufs, index) {
-                Ok(buf) => buf,
-                Err(code) => return socket_error(code),
-            };
-            let start = flat.len();
-            if len > 65536 - start { return socket_error(10040); }
-            flat.resize(start + len, 0);
-            if !read_bytes(ptr, &mut flat[start..]) { return socket_error(10014); }
-        }
-        let n = sendto(sock, flat.as_ptr() as u64, flat.len() as i32, flags as i32, to, tolen);
-        if n < 0 { return -1; }
-        put(sent_out, n as u32);
-        0
+    pub(crate) fn WSASendTo(
+        sock: u64,
+        bufs: u64,
+        count: u32,
+        sent_out: u64,
+        flags: u32,
+        to: u64,
+        tolen: i32,
+        _overlapped: u64,
+        _completion: u64,
+    ) -> i32 {
+        transfer(false, bufs, count, sent_out, |b| {
+            sendto(sock, b.as_ptr() as u64, b.len() as i32, flags as i32, to, tolen)
+        })
     }
-    pub(crate) fn WSARecv(sock: u64, bufs: u64, count: u32, recvd_out: u64, flags_ptr: u64, _overlapped: u64, _completion: u64) -> i32 {
+    pub(crate) fn WSARecv(
+        sock: u64,
+        bufs: u64,
+        count: u32,
+        recvd_out: u64,
+        flags_ptr: u64,
+        _overlapped: u64,
+        _completion: u64,
+    ) -> i32 {
         WSARecvFrom(sock, bufs, count, recvd_out, flags_ptr, 0, 0, 0, 0)
     }
-    pub(crate) fn WSARecvFrom(sock: u64, bufs: u64, count: u32, recvd_out: u64, flags_ptr: u64, from: u64, fromlen: u64, _overlapped: u64, _completion: u64) -> i32 {
-        let mut destinations = Vec::new();
-        let mut total = 0;
-        for index in 0..count {
-            let (ptr, len) = match socket_buffer(bufs, index) {
-                Ok(buf) => buf,
-                Err(code) => return socket_error(code),
-            };
-            let capacity = len.min(65536 - total);
-            if capacity > 0 { destinations.push((ptr, capacity)); }
-            total += capacity;
-            if total == 65536 { break; }
-        }
-        let mut tmp = vec![0u8; total];
+    pub(crate) fn WSARecvFrom(
+        sock: u64,
+        bufs: u64,
+        count: u32,
+        recvd_out: u64,
+        flags_ptr: u64,
+        from: u64,
+        fromlen: u64,
+        _overlapped: u64,
+        _completion: u64,
+    ) -> i32 {
         let flags = get::<u32>(flags_ptr).unwrap_or(0);
-        let n = recvfrom(sock, tmp.as_mut_ptr() as u64, total as i32, flags as i32, from, fromlen);
-        if n < 0 { return -1; }
-        let mut remaining = &tmp[..n as usize];
-        for (ptr, capacity) in destinations {
-            if remaining.is_empty() { break; }
-            let (chunk, tail) = remaining.split_at(capacity.min(remaining.len()));
-            copy(ptr, chunk);
-            remaining = tail;
-        }
-        put(recvd_out, n as u32);
-        0
+        transfer(true, bufs, count, recvd_out, |b| {
+            recvfrom(sock, b.as_mut_ptr() as u64, b.len() as i32, flags as i32, from, fromlen)
+        })
     }
     pub(crate) fn WSASendDisconnect(sock: u64, _out_buf: u64) -> i32 {
-        if sock == u64::MAX { socket_error(10038) } else { 0 }
+        let r = crt::address(4, u32::from(sock != u64::MAX), &[], &mut []);
+        if r.error == 0 { 0 } else { socket_error(r.error as i32) }
     }
-    pub(crate) fn WSAIoctl(_sock: u64, code: u32, _in_buf: u64, _in_len: u32, out_buf: u64, out_len: u32, bytes_out: u64, _overlapped: u64, _completion: u64) -> i32 {
-        let written = match code {
-            0x9800_000c | 0x8004_667e => 0,
-            0x4004_667f if out_len >= 4 && put(out_buf, 0u32) => 4,
-            0x4004_667f => return socket_error(10014),
-            _ => return socket_error(10045),
-        };
-        put(bytes_out, written);
+    pub(crate) fn WSAIoctl(
+        _sock: u64,
+        code: u32,
+        _in_buf: u64,
+        _in_len: u32,
+        out_buf: u64,
+        out_len: u32,
+        bytes_out: u64,
+        _overlapped: u64,
+        _completion: u64,
+    ) -> i32 {
+        let mut bytes = [0; 4];
+        let n = if out_buf == 0 { 0 } else { bytes.len().min(out_len as usize) };
+        let r = crt::address(5, code, &[], &mut bytes[..n]);
+        if r.error != 0 {
+            return socket_error(r.error as i32);
+        }
+        if r.extra != 0 {
+            copy(out_buf, &bytes[..r.extra as usize]);
+        }
+        put(bytes_out, r.extra);
         0
     }
 }
@@ -430,38 +543,66 @@ mod tests {
         let mut sa = [0xffu8; 16];
         let addr = sa.as_mut_ptr() as u64;
         let mut len = 16i32;
-        assert_eq!(
-            WSAStringToAddressW(input.as_ptr() as u64, 2, 0, addr, &raw mut len as u64),
-            0
-        );
+        assert_eq!(WSAStringToAddressW(input.as_ptr() as u64, 2, 0, addr, &raw mut len as u64), 0);
         assert_eq!(&sa[2..8], &[0x1f, 0x90, 192, 0, 2, 7]);
         assert_eq!(&sa[8..], &[0; 8]);
         let mut buf = [0u16; 32];
         let mut units = buf.len() as u32;
-        assert_eq!(
-            WSAAddressToStringW(addr, 16, 0, buf.as_mut_ptr() as u64, &raw mut units as u64),
-            0
-        );
+        assert_eq!(WSAAddressToStringW(addr, 16, 0, buf.as_mut_ptr() as u64, &raw mut units as u64), 0);
         assert_eq!(&buf[..units as usize], input.as_slice());
         let mut host = [0xffu8; 10];
         let mut service = [0xffu8; 5];
         assert_eq!(
-            getnameinfo(
-                addr,
-                16,
-                host.as_mut_ptr() as u64,
-                10,
-                service.as_mut_ptr() as u64,
-                5,
-                0
-            ),
+            getnameinfo(addr, 16, host.as_mut_ptr() as u64, 10, service.as_mut_ptr() as u64, 5, 0),
             0
         );
         assert_eq!(host, *b"192.0.2.7\0");
         assert_eq!(service, *b"8080\0");
+        assert_eq!(getnameinfo(addr, 16, 0, 0, service.as_mut_ptr() as u64, 4, 0), 10014);
+    }
+
+    #[test]
+    fn code_page_round_trip_and_wide_types() {
+        let src = [0x80u8, b'A', 0];
+        let mut w = [0xffffu16; 3];
+        assert_eq!(MultiByteToWideChar(1252, 0, src.as_ptr(), -1, w.as_mut_ptr(), 3), 3);
+        assert_eq!(w, [0x20ac, 65, 0]);
+        let mut b = [0u8; 3];
+        let mut used = 1u32;
         assert_eq!(
-            getnameinfo(addr, 16, 0, 0, service.as_mut_ptr() as u64, 4, 0),
-            10014
+            WideCharToMultiByte(1252, 0, w.as_ptr(), -1, b.as_mut_ptr(), 3, 0, &raw mut used as u64),
+            3
         );
+        assert_eq!((b, used), (src, 0));
+        assert_eq!(CompareStringW(0, 1, w.as_ptr(), -1, [0x20ac, 97].as_ptr(), 2), 2);
+        let mut types = [0u16; 3];
+        assert_eq!(GetStringTypeW(1, w.as_ptr(), -1, types.as_mut_ptr()), 1);
+        assert_eq!(types, [0x200, 0x381, 0x220]);
+    }
+
+    #[test]
+    fn currency_and_number_count_units() {
+        let input: Vec<u16> = "-1234.5\0".encode_utf16().collect();
+        let p = input.as_ptr() as u64;
+        let mut b = [0xffffu16; 12];
+        assert_eq!(GetCurrencyFormatEx(0, 0, p, 0, 0, 0), 11);
+        assert_eq!(GetCurrencyFormatEx(0, 0, p, 0, b.as_mut_ptr() as u64, 11), 11);
+        assert_eq!(&b[..11], "-\u{24}1,234.50\0".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(GetNumberFormatEx(0, 0, p, 0, b.as_mut_ptr() as u64, 10), 10);
+        assert_eq!(&b[..10], "-1,234.50\0".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(b[11], 0xffff);
+        let mut num = 0u32;
+        assert_eq!(GetLocaleInfoA(0, 0x20000001, &raw mut num as u64, 4), 4);
+        assert_eq!(num, 0x409);
+    }
+
+    #[test]
+    fn ioctl_respects_output_size() {
+        let mut n = 99u32;
+        let mut value = 42u32;
+        assert_eq!(WSAIoctl(1, 0x9800000c, 0, 0, 0, 0, &raw mut n as u64, 0, 0), 0);
+        assert_eq!(n, 0);
+        assert_eq!(WSAIoctl(1, 0x4004667f, 0, 0, &raw mut value as u64, 4, &raw mut n as u64, 0, 0), 0);
+        assert_eq!((n, value), (4, 0));
     }
 }

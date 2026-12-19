@@ -163,6 +163,14 @@ class ImageTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):create(self.fat,self.root,self.output)
         self.assertEqual(self.root.read_bytes(),before)
 
+    def test_desktop_assets_remain_on_ext4(self):
+        for path in ("licenses/Inter.LICENSE", "res/fonts/Inter.ttf"):
+            asset = self.fat / path
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_bytes(b"desktop")
+        self.assertEqual(set(boot_files(self.fat, "BOOTX64.EFI")),
+                         {"kernel", "launch-contract", "limine.conf", "BOOTX64.EFI"})
+
     def test_external_config_missing_inputs_and_foreign_efi_are_rejected(self):
         (self.fat/'limine.conf').write_text('path: boot():/missing\n')
         with self.assertRaises(ValueError):boot_files(self.fat,'BOOTX64.EFI')

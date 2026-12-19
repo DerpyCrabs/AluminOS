@@ -1,0 +1,102 @@
+pub const ARENA: u32 = 1;
+pub const ADDRESS: u32 = 2;
+pub const CACHE: u32 = 3;
+pub const OVERLAP: u32 = 4;
+pub const CAPACITY: u32 = 5;
+pub const PAGE: u64 = 4096;
+pub const LARGE: u64 = 2097152;
+pub const VA: u64 = 0x1000000000000;
+pub const DMA: u64 = 0x10000000000;
+
+@repr(C)
+pub struct Mapping {
+    pub gpu: u64 = 0, pub dma: u64 = 0, pub bytes: u64 = 0, pub writable: bool = false, pub pat: u8 = 0,
+}
+@repr(C)
+pub struct ZeroRange { pub enabled: bool = false, pub gpu: u64 = 0, pub bytes: u64 = 0, pub page_dma: u64 = 0 }
+@repr(C)
+pub struct Scratch {
+    pub enabled: bool = false, pub page: u64 = 0, pub pt: u64 = 0, pub pd: u64 = 0, pub pdp: u64 = 0,
+}
+
+pub fn valid(base: u64, bytes: u64, limit: u64) -> bool
+ensures(!result || (base < limit && bytes <= limit - base && bytes > 0u64 && base + bytes <= limit && (base | bytes) % PAGE == 0u64)) {
+    return bytes != 0u64 && (base | bytes) % PAGE == 0u64 && base < limit && bytes <= limit - base;
+}
+
+fn intersects(a: u64, n: u64, b: u64, m: u64) -> bool
+ensures(result == (a < b +% m && b < a +% n)) {
+    return a < b +% m && b < a +% n;
+}
+
+pub fn touches(z: ZeroRange, gpu: u64, bytes: u64) -> bool
+ensures(!result || (z.enabled && bytes <= u64.MAX - gpu)) {
+    return z.enabled && bytes <= u64.MAX - gpu && intersects(gpu, bytes, z.gpu, z.bytes);
+}
+
+pub fn fill(s: Scratch, level: u32) -> u64
+ensures((s.enabled && (result & 3u64) == 3u64) || (!s.enabled && result == 0u64)) {
+    if !s.enabled { return 0u64; }
+    if level == 3u32 { return s.pdp | 3u64; }
+    if level == 2u32 { return s.pd | 3u64; }
+    if level == 1u32 { return s.pt | 3u64; }
+    return s.page | 3u64;
+}
+
+fn aliases(s: Scratch, base: u64, bytes: u64) -> bool
+ensures(s.enabled || !result) {
+    return s.enabled && (intersects(base, bytes, s.page, PAGE) || intersects(base, bytes, s.pt, PAGE)
+        || intersects(base, bytes, s.pd, PAGE) || intersects(base, bytes, s.pdp, PAGE));
+}
+
+fn physical(addr: u64, bytes: u64) -> bool
+ensures(!result || (addr != 0u64 && addr < DMA && bytes <= DMA - addr)) {
+    return addr != 0u64 && valid(addr, bytes, DMA);
+}
+
+pub fn mapping_error(dma: u64, bytes: u64, s: Scratch, z: ZeroRange, m: Mapping) -> u32
+ensures(result != 0u32 || (m.dma != 0u64 && m.pat <= 4u8 && m.gpu < VA && m.dma < DMA && m.bytes > 0u64 && m.bytes <= DMA - m.dma)) {
+    if !valid(m.gpu, m.bytes, VA) || !physical(m.dma, m.bytes) { return ADDRESS; }
+    if m.pat > 4u8 { return CACHE; }
+    if intersects(m.dma, m.bytes, dma, bytes) || aliases(s, m.dma, m.bytes) ||
+    (z.enabled && intersects(m.dma, m.bytes, z.page_dma, PAGE)) { return OVERLAP; }
+    return 0u32;
+}
+
+pub fn validate(dma: u64, bytes: u64, s: Scratch, z: ZeroRange, maps: Slice[Mapping]) -> u32
+ensures(result != 0u32 || (dma < DMA && bytes > 0u64 && bytes <= DMA - dma)) {
+    if !valid(dma, bytes, DMA) { return ADDRESS; }
+    if s.enabled {
+        if !physical(s.page, PAGE) || !physical(s.pt, PAGE) || !physical(s.pd, PAGE) || !physical(s.pdp, PAGE) { return ADDRESS; }
+        if aliases(s, dma, bytes) { return OVERLAP; }
+    }
+    if z.enabled {
+        if !valid(z.gpu, z.bytes, VA) || !physical(z.page_dma, PAGE) { return ADDRESS; }
+        if intersects(z.page_dma, PAGE, dma, bytes) || aliases(s, z.page_dma, PAGE) { return OVERLAP; }
+    }
+    // Preserve error precedence. All individual spans must pass before
+    // checking pairs. Distinct virtual ranges may alias payload RAM.
+    for i in 0usize..maps.len() {
+        let code = mapping_error(dma, bytes, s, z, maps[i]);
+        if code != 0u32 { return code; }
+    }
+    for i in 0usize..maps.len() {
+        let m = maps[i];
+        for j in 0usize..i {
+            if intersects(m.gpu, m.bytes, maps[j].gpu, maps[j].bytes) { return OVERLAP; }
+        }
+    }
+    return 0u32;
+}
+
+pub fn flags(m: Mapping, large: bool) -> u64
+ensures((result & 1u64) == 1u64 && ((result & 2u64) != 0u64) == m.writable)
+ensures((result & 24u64) == (((m.pat as u64) & 3u64) << 3u64))
+ensures(!large || ((result & 128u64) != 0u64 && (result & 4096u64) == (((m.pat as u64) & 4u64) << 10u64)))
+ensures(large || (result & 128u64) == (((m.pat as u64) & 4u64) << 5u64)) {
+    let pat = m.pat as u64;
+    let rw = if m.writable { 3u64 } else { 1u64 };
+    let base = ((pat & 3u64) << 3u64) | rw;
+    if large { return base | 128u64 | ((pat & 4u64) << 10u64); }
+    return base | ((pat & 4u64) << 5u64);
+}

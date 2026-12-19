@@ -1,0 +1,3 @@
+import state.{ Process };
+// DL3101
+fn abandon(own state: Process) {}

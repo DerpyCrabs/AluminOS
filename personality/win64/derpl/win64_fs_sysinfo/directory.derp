@@ -1,0 +1,250 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.text.{ slice_eq, slice_trim, slice_contains, slice_starts_with };
+import wire.{ WfsOutput, WfsResult, fail, dupe, zeros, done, encode, put };
+import files.{ WfsMeta, file_info };
+import paths.{ matches, lock_key };
+linear struct Item { name: StrBuf, meta: WfsMeta }
+impl Item {
+    pub fn dispose(own self) can(Alloc) { let Item { name, meta: _ } = move self;
+        (move name).dispose(); }
+}
+pub linear struct Iteration { pid: u32, scan: u64, owner: u64, dir: StrBuf, pattern: StrBuf, items: LinearVec[Item] }
+impl Iteration {
+    pub fn dispose(own self) can(Alloc) {
+        let Iteration { pid: _, scan: _, owner: _, dir, pattern, items } = move self;
+        (move dir).dispose(); (move pattern).dispose(); (move items).dispose();
+    }
+    fn next(self, index: usize, wide: bool, first: bool, class: u32, single: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+        let pat = self.pattern.as_slice();
+        let filtered = pat.len() != 0 && !slice_eq(pat, "*") && !slice_eq(pat, "*.*");
+        if self.owner != 0 {
+            let hdr = header(class);
+            if hdr == 0 { return fail(0xc0000003); }
+            if out.len < hdr || ptr_is_null(out.ptr) { return fail(0xc0000004); }
+        }
+        var batch = StrBuf.new();
+        defer (move batch).dispose();
+        var next = index;
+        var last = 0usize;
+        var entries = 0u32;
+        for j in index..self.items.len() {
+            if filtered && !matches(pat, self.items.at[j].name.as_slice()) { next = j + 1; continue; }
+            if self.owner == 0 {
+                var r = out.buffer(find_data(self.items.at[j].name.as_slice(), self.items.at[j].meta, wide));
+                r.aux = if r.error == 0 { (j + 1) as u64 } else { index as u64 };
+                return r;
+            }
+            let item = try nt_entry(self.items.at[j].name.as_slice(), self.items.at[j].meta, class) else |e| return fail(e);
+            defer (move item).dispose();
+            let at = (batch.len() + 7) & ~7usize;
+            if at > out.len || item.len() > out.len - at {
+                if entries == 0 { var r = fail(0x80000005); r.aux = index as u64; return r; }
+                break;
+            }
+            if entries != 0 { put(inout batch, last, 4, (at - last) as u64); }
+            for pad in batch.len()..at { batch.write_byte(0); }
+            batch.append(item.as_slice());
+            if batch.failed() { return fail(8); }
+            entries += 1;
+            last = at;
+            next = j + 1;
+            if single { break; }
+        }
+        var r = if entries != 0 { out.send(batch.as_slice()) } else {
+            fail(if self.owner == 0 { 18u32 } else if first && filtered { 0xc000000fu32 } else { 0x80000006u32 })
+        };
+        r.aux = next as u64;
+        r.flags = entries;
+        return r;
+    }
+}
+pub fn find_data(name: Slice[u8], m: WfsMeta, wide: bool) -> Result[StrBuf, u32] can(Alloc) {
+    var b = try file_info("", m, 101);
+    errdefer (move b).dispose();
+    for i in 0usize..8usize { b.write_byte(0); }
+    encode(inout b, name, wide);
+    ensure(!b.failed(), 8u32);
+    ensure(b.len() < if wide { 564usize } else { 304usize }, 18u32);
+    let len = if wide { 592usize } else { 320usize };
+    for i in b.len()..len { b.write_byte(0); }
+    ensure(!b.failed(), 8u32);
+    return Ok(move b);
+}
+fn header(class: u32) -> usize {
+    return match class { 1 => 64usize, 2 => 68usize, 3 => 94usize, 12 => 12usize, 37 => 104usize, 38 => 80usize, _ => 0usize };
+}
+pub fn nt_entry(name: Slice[u8], m: WfsMeta, class: u32) -> Result[StrBuf, u32] can(Alloc) {
+    let hdr = header(class);
+    ensure(hdr != 0, 0xc0000003u32);
+    var b = try zeros(hdr);
+    encode(inout b, name, true);
+    let n = b.len() - hdr;
+    if class == 12 {
+        put(inout b, 8, 4, n as u64);
+    } else {
+        put(inout b, 8, 8, m.created);
+        put(inout b, 16, 8, m.accessed);
+        put(inout b, 24, 8, m.modified);
+        put(inout b, 32, 8, m.modified);
+        put(inout b, 40, 8, m.size);
+        let allocated = if m.size > u64.MAX - 4095 { u64.MAX } else { (m.size + 4095) & ~4095u64 };
+        put(inout b, 48, 8, allocated);
+        put(inout b, 56, 4, m.attrs as u64);
+        put(inout b, 60, 4, n as u64);
+        if class == 37 || class == 38 { put(inout b, hdr - 8, 8, m.inode & 0xffffffff); }
+    }
+    return done(move b);
+}
+pub fn valid_filter(filter: u32) -> bool { return filter != 0 && (filter & ~0x17fu32) == 0; }
+pub fn valid_buffer(address: u64, len: u32) -> bool {
+    return address >= 65536 && (address & 3) == 0 && len != 0 && (len as u64) <= u64.MAX - address;
+}
+pub fn change(action: u32, name: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    var b = try zeros(12);
+    encode(inout b, name, true);
+    let n = b.len();
+    for i in 6usize..n / 2 {
+        if b.as_slice()[2 * i] == 47 && b.as_slice()[2 * i + 1] == 0 { let _ = b.set_byte(2 * i, 92); }
+    }
+    put(inout b, 4, 4, action as u64); put(inout b, 8, 4, (n - 12) as u64);
+    if n % 4 != 0 { b.write_byte(0); b.write_byte(0); }
+    return done(move b);
+}
+fn relative(dir: Slice[u8], key: Slice[u8], subtree: bool) -> usize {
+    let n = if slice_eq(dir, "/") { 0usize } else { dir.len() };
+    if key.len() <= n + 1 || !slice_starts_with(key, dir[..n]) || key[n] != '/' { return 0; }
+    if !subtree && slice_contains(key[n + 1..], "/") { return 0; }
+    return key.len() - n - 1;
+}
+@repr(C)
+pub struct WfsWatch {
+    pub handle: u64, pub over: u64, pub routine: u64, pub buffer: u64, pub len: u32, pub tid: u32, pub filter: u32, pub subtree: bool
+}
+linear struct Watch { pid: u32, request: WfsWatch, key: StrBuf, ready: bool, error: u32, result: StrBuf }
+impl Watch {
+    pub fn dispose(own self) can(Alloc) {
+        let Watch { pid: _, request: _, key, ready: _, error: _, result } = move self;
+        (move key).dispose(); (move result).dispose();
+    }
+}
+pub linear struct Directories { scans: LinearVec[Iteration], watches: LinearVec[Watch] }
+impl Directories {
+    pub fn new() -> Directories {
+        return Directories { scans: LinearVec::[Iteration].new(), watches: LinearVec::[Watch].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Directories { scans, watches } = move self;
+        (move scans).dispose(); (move watches).dispose();
+    }
+    fn scan(self, pid: u32, id: u64) -> Result[usize, u32] {
+        for i in 0usize..self.scans.len() { if self.scans.at[i].pid == pid && self.scans.at[i].scan == id { return Ok(i); } }
+        return Err(6u32);
+    }
+    pub fn open(inout self, pid: u32, id: u64, owner: u64, dir: Slice[u8], pattern: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        ensure(id != 0, 87u32);
+        let path = try dupe(dir);
+        errdefer (move path).dispose();
+        let pat = try dupe(if owner == 0 { pattern } else { slice_trim(pattern) });
+        let entry = Iteration { pid: pid, scan: id, owner: owner, dir: move path, pattern: move pat, items: LinearVec::[Item].new() };
+        if let Ok(i) = self.scan(pid, id) {
+            let prev = try self.scans.replace(i, move entry) else |v| { (move v).dispose();
+                return Err(6u32); };
+            (move prev).dispose();
+        } else { try self.scans.push_or_dispose(move entry) else |e| return Err(8u32); }
+        return Ok(());
+    }
+    pub fn add(inout self, pid: u32, id: u64, name: Slice[u8], meta: WfsMeta) -> Result[u64, u32] can(Alloc) {
+        let i = try self.scan(pid, id);
+        let label = try dupe(name);
+        try self.scans.at[i].items.push_or_dispose(Item { name: move label, meta: meta }) else |e| return Err(8u32);
+        return Ok(self.scans.at[i].items.len() as u64);
+    }
+    pub fn next(self, pid: u32, id: u64, index: usize, wide: bool, first: bool, class: u32, single: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+        let i = try self.scan(pid, id) else |e| return fail(e);
+        return self.scans.at[i].next(index, wide, first, class, single, out);
+    }
+    pub fn close(inout self, pid: u32, id: u64) -> Result[(), u32] can(Alloc) {
+        let i = try self.scan(pid, id);
+        if let Some(item) = self.scans.swap_remove(i) { (move item).dispose(); }
+        return Ok(());
+    }
+    pub fn watch(inout self, pid: u32, req: WfsWatch, path: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        ensure(path.len() != 0 && req.handle != 0 && valid_filter(req.filter), 87u32);
+        if req.over != 0 {
+            ensure(valid_buffer(req.buffer, req.len), 87u32);
+            ensure(req.routine == 0 || (req.routine >= 65536 && req.over >= 65536 && req.over <= u64.MAX - 32), 87u32);
+        } else { ensure(req.routine == 0, 87u32); }
+        let key = try lock_key(path);
+        try self.watches.push_or_dispose(Watch {
+                pid: pid,
+                request: req,
+                key: move key,
+                ready: false,
+                error: 0,
+                result: StrBuf.new()
+            }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    pub fn notify(inout self, path: Slice[u8], action: u32, filter: u32) -> Result[u64, u32] can(Alloc) {
+        let key = try lock_key(path);
+        defer (move key).dispose();
+        var end = path.len();
+        while end != 0 && (path[end - 1] == 47 || path[end - 1] == 92) { end -= 1; }
+        var count = 0u64;
+        for i in 0usize..self.watches.len() {
+            let req = self.watches.at[i].request;
+            if self.watches.at[i].ready || (req.filter & filter) == 0 { continue; }
+            let n = relative(self.watches.at[i].key.as_slice(), key.as_slice(), req.subtree);
+            if n == 0 || n > end { continue; }
+            if req.over != 0 {
+                let b = try change(action, path[end - n..end]);
+                defer (move b).dispose();
+                if b.len() <= req.len as usize { try self.watches.at[i].result.push_slice(b.as_slice()) else |e| return Err(8u32); }
+            }
+            self.watches.at[i].ready = true; count += 1;
+        }
+        return Ok(count);
+    }
+    pub fn cancel(inout self, pid: u32, h: u64, over: u64, tid: u32) -> u64 {
+        var count = 0u64;
+        for i in 0usize..self.watches.len() {
+            let req = self.watches.at[i].request;
+            if self.watches.at[i].pid != pid || req.handle != h || req.over == 0 || self.watches.at[i].ready { continue; }
+            if (over != 0 && req.over != over) || (tid != 0 && req.tid != tid) { continue; }
+            self.watches.at[i].ready = true; self.watches.at[i].error = 995; count += 1;
+        }
+        return count;
+    }
+    pub fn poll(inout self, pid: u32, h: u64, over: u64, out: WfsOutput) -> WfsResult can(Alloc) {
+        for i in 0usize..self.watches.len() {
+            let req = self.watches.at[i].request;
+            if self.watches.at[i].pid != pid || req.handle != h || req.over != over { continue; }
+            if !self.watches.at[i].ready { return fail(996); }
+            var r = out.send(self.watches.at[i].result.as_slice());
+            if r.error != 0 { return r; }
+            r.aux = req.routine; r.flags = req.tid; r.error = self.watches.at[i].error;
+            if over == 0 { self.watches.at[i].ready = false; }
+            else if let Some(w) = self.watches.swap_remove(i) { (move w).dispose(); }
+            return r;
+        }
+        return fail(6);
+    }
+    pub fn retire(inout self, pid: u32, h: u64, tid: u32) can(Alloc) {
+        var n = self.scans.len();
+        while n != 0 && tid == 0 {
+            n -= 1;
+            if self.scans.at[n].pid == pid && (h == 0 || self.scans.at[n].owner == h) {
+                if let Some(item) = self.scans.swap_remove(n) { (move item).dispose(); }
+            }
+        }
+        var i = self.watches.len();
+        while i != 0 {
+            i -= 1;
+            let req = self.watches.at[i].request;
+            if self.watches.at[i].pid != pid || (h != 0 && (req.handle != h || req.over != 0)) || (tid != 0 && (req.tid != tid || req.routine == 0)) { continue; }
+            if let Some(w) = self.watches.swap_remove(i) { (move w).dispose(); }
+        }
+        if h != 0 { let _ = self.cancel(pid, h, 0, 0); }
+    }
+}

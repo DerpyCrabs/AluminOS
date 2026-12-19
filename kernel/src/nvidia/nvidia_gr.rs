@@ -1,6 +1,7 @@
 //! Original GR packet encoders from NVIDIA MIT R615 class definitions.
 //! Memory ownership, channel initialization and completion waits belong to the caller.
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Class { Graphics, Compute }

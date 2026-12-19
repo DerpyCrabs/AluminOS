@@ -1,0 +1,177 @@
+import common.{ ON, ACTIVE, ADDRESS, SURFACE, CLOCK, Action, end, skip, error, check, wait, update, write, read, raw, verify_word, low, high, CHECK, ERROR, WRITE };
+import timing.{ Mode, timing };
+
+@repr(C)
+pub struct Rect { pub x: u32 = 0u32, pub y: u32 = 0u32, pub width: u32 = 0u32, pub height: u32 = 0u32, pub valid: bool = false }
+@repr(C)
+pub struct Surface {
+    pub width: u32, pub height: u32, pub pitch: u32, pub tiled: bool, pub rgbx: bool,
+}
+@repr(C)
+pub struct Flip {
+    pub current: Surface, pub next: Surface, pub width: u32, pub height: u32, pub address: u32,
+    pub normal: u32, pub armed: bool, pub scaled: bool, pub minimal: bool, pub immediate: bool,
+}
+@repr(C)
+pub struct Layout { pub control: u32 = 0u32, pub stride: u32 = 0u32, pub wm: u32 = 0u32, pub minimum: u32 = 0u32 }
+pub fn layout(pitch: u32, width: u32, tiled: bool, immediate: bool, rgbx: bool) -> Layout
+ensures(result.stride <= 4095u32 && (result.control == 0u32 || (result.control & 0x80000000u32) != 0u32)) {
+    let unit = if tiled { 128u32 } else { 64u32 };
+    let stride = pitch / unit;
+    let valid = pitch % unit == 0u32 && stride > 0u32 && stride <= 4095u32;
+    let ctl = 0x84000000u32 | (if rgbx { 0x100000u32 } else { 0u32 }) | (if tiled { 5120u32 } else { 0u32 }) | (if immediate { 512u32 } else { 0u32 });
+    let count = width *% (if tiled { 16u32 } else { 4u32 });
+    let group = (((count as u64) + 511u64) / 512u64) as u32 + 1u32;
+    let wm = if tiled { 0x80010000u32 | (group + 1u32) } else { 0x80004000u32 | group };
+    let last = if tiled { 2u32 * group } else { group + (group + 9u32) / 10u32 };
+    return Layout { control: if valid { ctl } else { 0u32 }, stride: if valid { stride } else { 0u32 }, wm: wm, minimum: last << 16u32 };
+}
+// A valid zero-sized rectangle means native scanout.
+pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> Rect {
+    if sw == 0u32 || sh == 0u32 || dw == 0u32 || dh == 0u32 { return Rect { ..default }; }
+    if sw == dw && sh == dh { return Rect { valid: true, ..default }; }
+    if sw < 8u32 || sh < 8u32 || sw > dw || sh > dh || sw > 4096u32 || sh > 4096u32 || dw > 5120u32 { return Rect { ..default }; }
+    let lhs = (sw as u64) * (dh as u64);
+    let rhs = (dw as u64) * (sh as u64);
+    var w = dw;
+    var h = dh;
+    if lhs >= rhs { h = low(h, high(sh, ((rhs + (sw as u64) / 2u64) / (sw as u64)) as u32)); }
+    else { w = low(w, high(sw, ((lhs + (sh as u64) / 2u64) / (sh as u64)) as u32)); }
+    return Rect { x: (dw -% w) / 2u32, y: (dh -% h) / 2u32, width: w, height: h, valid: true };
+}
+pub fn phase(src: u32, dst: u32) -> u32
+ensures(result <= 65535u32) {
+    if src == 0u32 || dst == 0u32 { return 0u32; }
+    let scale = (((src as u64) << 16u64) / (dst as u64)) as i32;
+    let p = scale / 2i32 - 32768i32;
+    let adjusted = if p < 0i32 { p + 65536i32 } else { p };
+    return (((adjusted as u32) >> 2u32) & 65534u32) | (if p < 0i32 { 0u32 } else { 1u32 });
+}
+pub fn scaler(pipe: u32, sw: u32, sh: u32, r: Rect, i: u32) -> Action
+ensures((pipe <= 1u32 || result.op == ERROR) && (i != 1u32 || pipe > 1u32 || r.width != 0u32 || result.value == 0u32)) {
+    if pipe > 1u32 { return error(ADDRESS); }
+    let b = pipe * 2048u32;
+    let active = r.width != 0u32;
+    if i == 0u32 { return update(0x7002cu32 + pipe * 4096u32, 0xff000000, if active { 0x50000000u32 } else { 0x14000000u32 }); }
+    if i == 1u32 { return write(0x68180u32 + b, if active { 0x82000000u32 } else { 0u32 }); }
+    if i < 4u32 && !active { return skip(); }
+    if i == 2u32 { return write(0x68188u32 + b, phase(sh, r.height)); }
+    if i == 3u32 { return write(0x68194u32 + b, phase(sw, r.width)); }
+    if i == 4u32 { return write(0x68170u32 + b, (r.x << 16u32) | r.y); }
+    if i == 5u32 { return write(0x68174u32 + b, (r.width << 16u32) | r.height); }
+    return end();
+}
+pub fn stage(m: Mode, mbus: u32, i: u32) -> Action
+ensures(i >= 2u32 || result.op == CHECK) {
+    if i == 0u32 { return check(0x70008, 0xc0000000, 0, ACTIVE); }
+    if i == 1u32 { return check(0x70180, ON, 0, ACTIVE); }
+    let t = timing(m, 9830400);
+    if t.pitch == 0u32 { return error(SURFACE); }
+    if t.ticks == 0u32 { return error(CLOCK); }
+    if i == 2u32 { return write(0x45270, t.ticks); }
+    if i == 3u32 { return write(0x70240, 0x80004010); }
+    if i == 4u32 { return read(0x4438c); }
+    if i == 5u32 { return update(0x7003c, 0x01ffdfef, if (mbus & ON) != 0u32 { 0x0103ca4cu32 } else { 0x0103ca48u32 }); }
+    if i == 6u32 { return update(0x7026c, 0, 0x80000); }
+    if i == 7u32 { return wait(0x7026c, 0x80000, 0x80000, 10000000); }
+    if i == 8u32 { return write(0x701cc, 8192); }
+    if i == 9u32 { return verify_word(0x70188, 4095, t.pitch / 64u32); }
+    if i == 10u32 { return verify_word(0x7018c, u32.MAX, 0); }
+    if i == 11u32 { return verify_word(0x70190, u32.MAX, t.size); }
+    if i == 12u32 { return verify_word(0x701a4, u32.MAX, 0); }
+    if i == 13u32 { return verify_word(0x7019c, u32.MAX, 0x08000000); }
+    return end();
+}
+// Commit source geometry, order and allocation on SURF success. Only
+// commit pitch and tiling after observing the live address.
+pub fn flip(f: Flip, i: u32) -> Action
+ensures((result.op == ERROR || (f.armed && f.address != 0u32 && (f.address & 4095u32) == 0u32 && f.next.width <= f.next.pitch / 4u32)) && (i != 12u32 || result.op == ERROR || result.value == f.address)) {
+    if !f.armed { return error(ACTIVE); }
+    let s = f.next;
+    let r = fit(s.width, s.height, f.width, f.height);
+    if !r.valid || f.address == 0u32 || (f.address & 4095u32) != 0u32 || s.width > s.pitch / 4u32 { return error(ADDRESS); }
+    let scaled = r.width != 0u32;
+    let immediate = f.immediate && !scaled;
+    let geometry = f.current.width != s.width || f.current.height != s.height || f.scaled != scaled;
+    let change = geometry || f.current.tiled != s.tiled || f.current.pitch != s.pitch || f.current.rgbx != s.rgbx;
+    let realloc = change || f.minimal != immediate;
+    let l = layout(s.pitch, f.width, s.tiled, immediate && !realloc, s.rgbx);
+    if l.stride == 0u32 { return error(ADDRESS); }
+    if i < 2u32 && !realloc { return skip(); }
+    if i == 0u32 { return write(0x70240, l.wm); }
+    if i == 1u32 { return write(0x7027c, if immediate { l.minimum } else { f.normal }); }
+    if i == 2u32 { return if change { write(0x70188, l.stride) } else { skip() }; }
+    if i < 11u32 && !geometry { return skip(); }
+    if i == 3u32 { return write(0x7018c, 0); }
+    if i == 4u32 { return write(0x70190, ((s.height -% 1u32) << 16u32) | (s.width -% 1u32)); }
+    if i < 11u32 { return if scaled || f.scaled { scaler(0, s.width, s.height, r, i - 5u32) } else { skip() }; }
+    if i == 11u32 { return write(0x70180, l.control); }
+    if i == 12u32 { return write(0x7019c, f.address); }
+    return Action { value: if immediate { 1u32 } else { 0u32 }, extra: if scaled { 1u32 } else { 0u32 }, ..default };
+}
+pub fn latched(address: u32, live: u32) -> bool
+ensures(result == (live != u32.MAX && (live & 0xfffff000u32) == address)) { return live != u32.MAX && (live & 0xfffff000u32) == address; }
+
+fn inside(x: u32, y: u32) -> bool {
+    if x >= 24u32 || y >= 32u32 || x * 32u32 > y * 22u32 { return false; }
+    if y < 22u32 { return true; }
+    let offset = (y - 22u32) / 2u32;
+    return (x <= 31u32 - y && y <= 30u32) || (x >= 6u32 + offset && x <= 12u32 + offset);
+}
+pub fn cursor(x: u32, y: u32) -> u32
+ensures(result == 0u32 || result == 0xff101010u32 || result == u32.MAX) {
+    if !inside(x, y) { return 0u32; }
+    if !inside(x -% 1u32, y) || !inside(x +% 1u32, y) || !inside(x, y -% 1u32) || !inside(x, y +% 1u32) { return 0xff101010u32; }
+    return u32.MAX;
+}
+fn coordinate(x: i32) -> u32
+ensures((result & ~0x9fffu32) == 0u32) {
+    if x < 0i32 { return ((0u32 -% (x as u32)) & 8191u32) | 32768u32; }
+    return (x as u32) & 8191u32;
+}
+pub fn position(x: i32, y: i32) -> u32
+ensures((result & 0x60006000u32) == 0u32) { return (coordinate(y) << 16u32) | coordinate(x); }
+pub fn cursor_ddb(pipe: u32, joined: bool) -> u32
+ensures(result == 0u32 || ((result >> 16u32) == (result & 4095u32) + 31u32 && (result >> 16u32) < 4096u32)) {
+    if pipe > 1u32 { return 0u32; }
+    let start = if joined { 3986u32 } else { pipe * 2048u32 + 2003u32 };
+    return ((start + 31u32) << 16u32) | start;
+}
+// Qualification image. For expansion, reg is the source pixel index
+// and value converts the supplied little-endian RGBA word to XRGB.
+pub fn pixel(x: u32, y: u32, horizontal: bool, rgba: u32) -> Action {
+    if x >= 1920u32 || y >= 1280u32 { return error(ADDRESS); }
+    let band = if horizontal { y / 320u32 } else { x / 480u32 };
+    let colors = [0xcc0000u32, 0xcc00u32, 0xccu32, 0x303030u32];
+    let border = x == 0u32 || x == 1919u32 || y == 0u32 || y == 1279u32;
+    return Action { reg: (y / 20u32) * 96u32 + x / 20u32, value: bswap(rgba) >> 8u32, extra: if border { 0xffffffu32 } else { colors[band as usize] }, ..default };
+}
+
+// Caller suppresses identical cursor requests while the stream runs.
+// Read MBUS only when showing a previously hidden cursor.
+@repr(C)
+pub struct Cursor {
+    pub pipe: u32, pub x: i32, pub y: i32, pub base: u32, pub visible: bool,
+    pub showing: bool, pub joined: bool, pub modern: bool,
+}
+pub fn cursor_step(c: Cursor, i: u32) -> Action
+ensures((i != 14u32 || result.op != WRITE || (result.value == c.base && c.visible && c.base != 0u32))) {
+    if c.pipe > 1u32 { return error(ADDRESS); }
+    let o = c.pipe * 4096u32;
+    if !c.visible || c.base == 0u32 {
+        if i == 0u32 { return write(0x70080u32 + o, 0); }
+        if i == 1u32 { return write(0x70084u32 + o, 0); }
+        return end();
+    }
+    if i < 12u32 && c.showing { return skip(); }
+    if i == 0u32 { return raw(0x4438c); }
+    if i == 1u32 { return write(0x7017cu32 + o, cursor_ddb(c.pipe, c.joined)); }
+    if i < 9u32 { return write(0x70140u32 + o + 4u32 * (i - 2u32), 0x80008008); }
+    if i == 9u32 { return write(0x70168u32 + o, 0x80000008); }
+    if i == 10u32 { return if c.modern { write(0x70174u32 + o, 0x80080008) } else { skip() }; }
+    if i == 11u32 { return write(0x700a0u32 + o, 0); }
+    if i == 12u32 { return write(0x70088u32 + o, position(c.x, c.y)); }
+    if i == 13u32 { return if c.showing { skip() } else { write(0x70080u32 + o, 0x27) }; }
+    if i == 14u32 { return write(0x70084u32 + o, c.base); }
+    return end();
+}

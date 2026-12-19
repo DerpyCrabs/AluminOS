@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ dma_lease_retire };
+
+static HELD: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005
+@max_stack(4096)
+fn reenter() -> bool can(LockLevel <= 2) {
+    return HELD.with::[bool](|inout n| dma_lease_retire(1u64, 1u64));
+}

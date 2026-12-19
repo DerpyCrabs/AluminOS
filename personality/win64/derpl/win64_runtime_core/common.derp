@@ -1,0 +1,96 @@
+import std.core.storage.{ MemErr };
+import std.alloc.vec.{ Vec };
+
+@repr(C)
+pub struct WrcResult {
+    pub value: u64 = 0, pub extra: u64 = 0, pub error: u32 = 0, pub flags: u32 = 0
+}
+
+pub fn ok(v: u64) -> WrcResult { return WrcResult { value: v, ..default }; }
+pub fn pair(v: u64, x: u64) -> WrcResult { return WrcResult { value: v, extra: x, ..default }; }
+pub fn fail(e: u32) -> WrcResult { return WrcResult { error: e, ..default }; }
+
+pub fn bounded(base: u64, size: u64) -> bool {
+    return base != 0 && size != 0 && base <= u64.MAX - size;
+}
+
+pub fn overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
+    return if a <= b { b - a < n } else { a - b < m };
+}
+
+pub fn copy_out(data: Slice[u8], dst: MutSlice[u8]) -> WrcResult {
+    if dst.len() < data.len() { return WrcResult { error: 122, extra: data.len() as u64, ..default }; }
+    for i in 0usize..data.len() { dst[i] = data[i]; }
+    return ok(data.len() as u64);
+}
+
+pub fn bytes(data: Slice[u8]) -> Option[Vec[u8]] can(Alloc) {
+    var v = Vec::[u8].new();
+    try v.extend_from_slice(data) else |e| { (move v).dispose(); return None; };
+    return Some(move v);
+}
+
+fn fold(c: u8) -> u8 { return if c >= 65 && c <= 90 { c + 32 } else { c }; }
+
+// Windows paths and environment keys arrive normalized for non-ASCII case.
+pub fn compare(a: Slice[u8], b: Slice[u8], insensitive: bool) -> i32 {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return 1; }
+        let x = if insensitive { fold(a[i]) } else { a[i] };
+        let y = if insensitive { fold(b[i]) } else { b[i] };
+        if x != y { return (x as i32) - (y as i32); }
+    }
+    return if a.len() == b.len() { 0i32 } else { -1i32 };
+}
+
+// Sorted keys for process, API and address lookups. Callers admit each key once.
+struct Pair { k: u64, v: u64 }
+pub linear struct Index { entries: Vec[Pair] }
+impl Index {
+    pub fn new() -> Index { return Index { entries: Vec::[Pair].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Index { entries } = move self;
+        (move entries).dispose();
+    }
+    fn position(self, k: u64) -> usize {
+        var lo = 0usize;
+        var hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entries.as_slice()[mid].k < k { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn get(self, k: u64) -> Option[u64] {
+        let p = self.entries.get(self.position(k)) ?? return None;
+        if p.k != k { return None; }
+        return Some(p.v);
+    }
+    pub fn insert(inout self, k: u64, v: u64) -> Result[(), MemErr] can(Alloc) {
+        let pos = self.position(k);
+        let p = Pair { k: k, v: v };
+        var j = self.entries.len();
+        try self.entries.push(p);
+        while j > pos { let prev = self.entries.as_slice()[j - 1]; self.entries.as_mut_slice()[j] = prev; j -= 1; }
+        self.entries.as_mut_slice()[pos] = p;
+        return Ok(());
+    }
+    pub fn update(inout self, k: u64, v: u64) {
+        let i = self.position(k);
+        if i < self.entries.len() && self.entries.as_slice()[i].k == k {
+            self.entries.as_mut_slice()[i] = Pair { k: k, v: v };
+        }
+    }
+    pub fn redirect(inout self, old: u64, target: u64) {
+        for i in 0usize..self.entries.len() {
+            let edge = inout self.entries.as_mut_slice()[i];
+            if edge.v == old { edge.v = target; }
+        }
+    }
+    pub fn remove(inout self, k: u64) -> bool {
+        if self.get(k) == None { return false; }
+        let i = self.position(k);
+        let _ = self.entries.remove(i);
+        return true;
+    }
+}

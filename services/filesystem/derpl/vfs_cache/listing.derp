@@ -1,0 +1,97 @@
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+import types.{ Entry, CompactName, Bytes, INLINE, fits, valid_kind, empty };
+
+// The published vector never moves. Retaining a listing pins all borrowed
+// names, including inline bytes, across edits, eviction and cache teardown.
+struct Item { inode: u32, kind: u32, name: CompactName }
+linear struct Listing { refs: AtomicU64, bytes: usize, items: Vec[Item] }
+fn ptr(id: usize) -> *mut Listing { return trust(RawPtr) { id as *mut Listing }; }
+pub fn make(n: usize) -> usize can(Alloc) {
+    let v = try Vec::[Item].with_capacity(n) else |e| return 0;
+    let p = alloc_typed::[Listing](1);
+    if p as usize == 0 { (move v).dispose(); return 0; }
+    trust(RawPtr) { *p = Listing { refs: AtomicU64.new(1), bytes: 64, items: move v }; }
+    return p as usize;
+}
+pub fn retain(id: usize) -> usize {
+    if id == 0 { return 0; }
+    let p = ptr(id);
+    trust(RawPtr) {
+        var old = (*p).refs.load(Ordering.Acquire);
+        loop {
+            if old == u64.MAX { return 0; }
+            match (*p).refs.compare_exchange(old, old + 1, Ordering.AcqRel, Ordering.Acquire) {
+                Ok(_) => return id, Err(actual) => old = actual
+            }
+        }
+    }
+}
+pub fn release(id: usize) can(Alloc) {
+    if id == 0 { return; }
+    let p = ptr(id);
+    if trust(RawPtr) { (*p).refs.fetch_sub(1, Ordering.AcqRel) } != 1 { return; }
+    let Listing { refs: _, bytes: _, items } = trust(RawPtr) { move *p };
+    for i in 0usize..items.len() { items.at[i].name.release(); }
+    (move items).dispose();
+    free_typed::[Listing](p);
+}
+pub fn length(id: usize) -> usize {
+    if id == 0 { return 0; }
+    return trust(RawPtr) { (*ptr(id)).items.len() };
+}
+pub fn cost(id: usize) -> usize {
+    if id == 0 { return 0; }
+    return trust(RawPtr) { (*ptr(id)).bytes };
+}
+pub fn read(id: usize, i: usize) -> Entry {
+    if i >= length(id) { return Entry { name: empty(), ..default }; }
+    let p = ptr(id);
+    trust(RawPtr) {
+        let item = ptr_add((*p).items.as_ptr(), i);
+        return Entry { inode: (*item).inode, kind: (*item).kind, name: (*item).name.view() };
+    }
+}
+pub fn append(id: usize, e: Entry) -> bool can(Alloc) {
+    if id == 0 || !valid_kind(e.kind) { return false; }
+    let name = CompactName.make(e.name) ?? return false;
+    let p = ptr(id);
+    trust(RawPtr) {
+        try (*p).items.push(Item { inode: e.inode, kind: e.kind, name: name }) else |err| { name.release(); return false; };
+        // CachedDirEntry occupies 40 bytes, plus long-name storage.
+        (*p).bytes = saturating_add((*p).bytes, 40usize);
+        if e.name.len > INLINE { (*p).bytes = saturating_add((*p).bytes, e.name.len); }
+    }
+    return true;
+}
+pub fn build(data: *Entry, n: usize) -> usize can(Alloc) {
+    if !fits::[Entry](data as usize, n) { return 0; }
+    let id = make(n);
+    if id == 0 { return 0; }
+    let entries = trust(RawPtr) { slice_from_raw(data, n) };
+    for e in entries { if !append(id, e) { release(id); return 0; } }
+    return id;
+}
+pub fn contains(id: usize, name: Bytes) -> bool {
+    for i in 0usize..length(id) { if read(id, i).name.compare(name) == 0 { return true; } }
+    return false;
+}
+pub fn edit(id: usize, entry: Entry, remove: bool) -> usize can(Alloc) {
+    let n = length(id);
+    if !remove && n >= 512 { return 0; }
+    if remove && !contains(id, entry.name) { return retain(id); }
+    let next = make(if remove { n - 1 } else { n + 1 });
+    if next == 0 { return 0; }
+    var found = false;
+    for i in 0usize..n {
+        var e = read(id, i);
+        if e.name.compare(entry.name) == 0 {
+            found = true;
+            if remove { continue; }
+            e = entry;
+        }
+        if !append(next, e) { release(next); return 0; }
+    }
+    if !found && !remove && !append(next, entry) { release(next); return 0; }
+    return next;
+}

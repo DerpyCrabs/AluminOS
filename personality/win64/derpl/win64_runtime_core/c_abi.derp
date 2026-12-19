@@ -1,0 +1,792 @@
+import std.core.storage.{ replace };
+import std.core.sync.{ LinearOrderedMutex };
+import std.alloc.vec.{ LinearVec };
+import common.{ Index, WrcResult, fail };
+import thunk.{ Dispatch, WrcThunk };
+import thread.{ Threads, WrcThread, WrcFiber };
+import heap.{ Memory, Sections, WrcBlock, WrcHeap, WrcSection, WrcView };
+import gui_state.{ Gui, Atoms, WrcWindow, WrcCaret, WrcPump, WrcGraphics };
+import module_seh.{ Loader, WrcModule };
+import proc_env.{ Process, Routes, WrcHandle, WrcLaunch, WrcConsole };
+
+pub linear struct Runtime {
+    pid: u32, dispatch: Dispatch, threads: Threads, memory: Memory, gui: Gui, loader: Loader, process: Process
+}
+impl Runtime {
+    fn new(pid: u32, parent: u32) -> Runtime {
+        return Runtime { pid: pid, dispatch: Dispatch.new(), threads: Threads.new(), memory: Memory.new(),
+            gui: Gui.new(), loader: Loader.new(), process: Process.new(pid, parent) };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Runtime { pid: _, dispatch, threads, memory, gui, loader, process } = move self;
+        (move dispatch).dispose(); (move threads).dispose(); (move memory).dispose();
+        (move gui).dispose(); (move loader).dispose(); (move process).dispose();
+    }
+}
+
+linear struct Pool { by_pid: Index, processes: LinearVec[Runtime], routes: Routes, sections: Sections, atoms: Atoms }
+impl Pool {
+    fn new() -> Pool {
+        return Pool { by_pid: Index.new(), processes: LinearVec::[Runtime].new(), routes: Routes.new(), sections: Sections.new(), atoms: Atoms.new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Pool { by_pid, processes, routes, sections, atoms } = move self;
+        (move by_pid).dispose(); (move processes).dispose(); (move routes).dispose(); (move sections).dispose(); (move atoms).dispose();
+    }
+    fn index(self, pid: u32) -> Option[usize] {
+        let i = self.by_pid.get(pid as u64) ?? return None;
+        return Some(i as usize);
+    }
+    fn running(self, pid: u32) -> bool {
+        let i = self.index(pid) ?? return false;
+        return !self.processes.at[i].process.launch_info().exited;
+    }
+}
+
+// Never enter the scheduler, VM, desktop or guest while holding the table lock.
+static STATE: LinearOrderedMutex[Pool, 1] = LinearOrderedMutex::[Pool, 1].new(Pool.new());
+
+fn access[T](pid: u32, missing: T, f: inout scoped fn(inout Runtime) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return STATE.with::[T](|inout s| {
+            let i = s.index(pid) ?? return missing;
+            return f(inout s.processes.at[i]);
+        });
+}
+
+@export("C")
+pub fn wrc_create(pid: u32, parent: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            if pid == 0 || pid == parent || s.index(pid) != None { return false; }
+            if s.routes.has_owner(pid) { return false; }
+            let index = s.processes.len() as u64;
+            try s.by_pid.insert(pid as u64, index) else |e| return false;
+            try s.processes.push_or_dispose(Runtime.new(pid, parent)) else |e| {
+                let _ = s.by_pid.remove(pid as u64);
+                return false;
+            };
+            return true;
+        });
+}
+
+@export("C")
+pub fn wrc_retire(pid: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            let i = s.index(pid) ?? return false;
+            if s.routes.handle_first(pid).kind != 0 || s.sections.has_owner(pid) { return false; }
+            if let Some(p) = s.processes.swap_remove(i) { (move p).dispose(); }
+            let _ = s.by_pid.remove(pid as u64);
+            if i < s.processes.len() {
+                let moved = s.processes.at[i].pid;
+                s.by_pid.update(moved as u64, i as u64);
+            }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wrc_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            let old = replace(inout s, Pool.new());
+            (move old).dispose();
+        });
+}
+
+@export("C")
+pub fn wrc_launch_exit(pid: u32, code: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            let i = s.index(pid) ?? return false;
+            if !s.processes.at[i].process.launch_exit(code) { return false; }
+            let _ = s.routes.handle_signal(pid, 5, pid as u64, code);
+            return true;
+        });
+}
+
+@export("C")
+pub fn wrc_thread_exit(pid: u32, tid: u64, code: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| {
+            let i = s.index(pid) ?? return fail(6);
+            let r = s.processes.at[i].threads.thread_exit(tid, code);
+            if r.error == 0 {
+                let _ = s.routes.handle_signal(pid, 4, tid, code);
+                let _ = s.processes.at[i].gui.gui_retire(tid);
+                if r.value != 0 { let _ = s.processes.at[i].loader.seh_pop(r.value, true); }
+            }
+            return r;
+        });
+}
+
+// Dispatch access
+
+@export("C")
+pub fn wrc_thunk_init(pid: u32, base: u64, stride: u64, limit: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.dispatch.thunk_init(base, stride, limit); });
+}
+
+@export("C")
+pub fn wrc_thunk_forward(pid: u32, dll: u32, host: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.dispatch.thunk_forward(dll, host); });
+}
+
+@export("C")
+pub fn wrc_thunk_name(pid: u32, dll: u32, name: Slice[u8]) -> WrcThunk can(Alloc, LockLevel <= 1) {
+    return access::[WrcThunk](pid, WrcThunk { ..default }, |inout s| { return s.dispatch.thunk_name(dll, name); });
+}
+
+@export("C")
+pub fn wrc_thunk_slot(pid: u32, slot: u32) -> WrcThunk can(Alloc, LockLevel <= 1) {
+    return access::[WrcThunk](pid, WrcThunk { ..default }, |inout s| { return s.dispatch.thunk_slot(slot); });
+}
+
+@export("C")
+pub fn wrc_thunk_address(pid: u32, address: u64) -> WrcThunk can(Alloc, LockLevel <= 1) {
+    return access::[WrcThunk](pid, WrcThunk { ..default }, |inout s| { return s.dispatch.thunk_address(address); });
+}
+
+@export("C")
+pub fn wrc_thunk_id(pid: u32, dll: u32, n: u32, ordinal: bool) -> WrcThunk can(Alloc, LockLevel <= 1) {
+    return access::[WrcThunk](pid, WrcThunk { ..default }, |inout s| { return s.dispatch.thunk_id(dll, n, ordinal); });
+}
+
+@export("C")
+pub fn wrc_thunk_bind(pid: u32, dll: u32, api: u32, ordinal: u32, target: u64, name: Slice[u8]) -> WrcThunk can(Alloc, LockLevel <= 1) {
+    return access::[WrcThunk](pid, WrcThunk { ..default }, |inout s| { return s.dispatch.thunk_bind(dll, api, ordinal, target, name); });
+}
+
+@export("C")
+pub fn wrc_thunk_target(pid: u32, target: u64) -> WrcThunk can(Alloc, LockLevel <= 1) {
+    return access::[WrcThunk](pid, WrcThunk { ..default }, |inout s| { return s.dispatch.thunk_target(target); });
+}
+
+// Threads access
+
+@export("C")
+pub fn wrc_context_save(pid: u32, tid: u64, data: Slice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.context_save(tid, data); });
+}
+
+@export("C")
+pub fn wrc_context_read(pid: u32, tid: u64, out: MutSlice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.context_read(tid, out); });
+}
+
+@export("C")
+pub fn wrc_thread_create(pid: u32, tid: u64, start: u64, suspended: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.thread_create(tid, start, suspended); });
+}
+
+@export("C")
+pub fn wrc_thread_bind(pid: u32, tid: u64, teb: u64, expansion: u64, low: u64, high: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.threads.thread_bind(tid, teb, expansion, low, high); });
+}
+
+@export("C")
+pub fn wrc_thread_info(pid: u32, tid: u64) -> WrcThread can(Alloc, LockLevel <= 1) {
+    return access::[WrcThread](pid, WrcThread { ..default }, |inout s| { return s.threads.thread_info(tid); });
+}
+
+@export("C")
+pub fn wrc_thread_by_teb(pid: u32, teb: u64) -> WrcThread can(Alloc, LockLevel <= 1) {
+    return access::[WrcThread](pid, WrcThread { ..default }, |inout s| { return s.threads.thread_by_teb(teb); });
+}
+
+@export("C")
+pub fn wrc_thread_errors(pid: u32, tid: u64, error: u32, status: u32, socket: i32, mask: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.threads.thread_errors(tid, error, status, socket, mask); });
+}
+
+@export("C")
+pub fn wrc_thread_policy(pid: u32, tid: u64, priority: i32, mask: u64, available: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.thread_policy(tid, priority, mask, available); });
+}
+
+@export("C")
+pub fn wrc_thread_suspend(pid: u32, tid: u64, resume: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.thread_suspend(tid, resume); });
+}
+
+@export("C")
+pub fn wrc_apc_queue(pid: u32, tid: u64, callback: u64, value: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.apc_queue(tid, callback, value); });
+}
+
+@export("C")
+pub fn wrc_apc_wait(pid: u32, tid: u64, alertable: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.apc_wait(tid, alertable); });
+}
+
+@export("C")
+pub fn wrc_fiber_info(pid: u32, id: u64) -> WrcFiber can(Alloc, LockLevel <= 1) {
+    return access::[WrcFiber](pid, WrcFiber { ..default }, |inout s| { return s.threads.fiber_info(id); });
+}
+
+@export("C")
+pub fn wrc_fiber_convert(pid: u32, tid: u64, id: u64, param: u64, context: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fiber_convert(tid, id, param, context); });
+}
+
+@export("C")
+pub fn wrc_fiber_create(pid: u32, id: u64, start: u64, param: u64, context: u64, low: u64, high: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fiber_create(id, start, param, context, low, high); });
+}
+
+@export("C")
+pub fn wrc_fiber_switch(pid: u32, tid: u64, id: u64, saved: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fiber_switch(tid, id, saved); });
+}
+
+@export("C")
+pub fn wrc_slot_alloc(pid: u32, fls: bool, callback: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.slot_alloc(fls, callback); });
+}
+
+@export("C")
+pub fn wrc_slot_get(pid: u32, tid: u64, slot: u32, fls: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.slot_get(tid, slot, fls); });
+}
+
+@export("C")
+pub fn wrc_slot_set(pid: u32, tid: u64, slot: u32, fls: bool, value: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.slot_set(tid, slot, fls, value); });
+}
+
+@export("C")
+pub fn wrc_slot_free(pid: u32, slot: u32, fls: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.slot_free(slot, fls); });
+}
+
+@export("C")
+pub fn wrc_fls_take(pid: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fls_take(); });
+}
+
+@export("C")
+pub fn wrc_fiber_delete(pid: u32, id: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fiber_delete(id); });
+}
+
+@export("C")
+pub fn wrc_thread_reap(pid: u32, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.threads.thread_reap(tid); });
+}
+
+// Memory access
+
+@export("C")
+pub fn wrc_heap_create(pid: u32, base: u64, span: u64, process: bool, lfh: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.heap_create(base, span, process, lfh); });
+}
+
+@export("C")
+pub fn wrc_process_heap(pid: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0u64, |inout s| { return s.memory.process_heap(); });
+}
+
+@export("C")
+pub fn wrc_heap_info(pid: u32, h: u64) -> WrcHeap can(Alloc, LockLevel <= 1) {
+    return access::[WrcHeap](pid, WrcHeap { ..default }, |inout s| { return s.memory.heap_info(h); });
+}
+
+@export("C")
+pub fn wrc_heap_destroy(pid: u32, h: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.heap_destroy(h); });
+}
+
+@export("C")
+pub fn wrc_heap_alloc(pid: u32, h: u64, size: u64, flags: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.heap_alloc(h, size, flags); });
+}
+
+@export("C")
+pub fn wrc_heap_block(pid: u32, h: u64, address: u64) -> WrcBlock can(Alloc, LockLevel <= 1) {
+    return access::[WrcBlock](pid, WrcBlock { ..default }, |inout s| { return s.memory.heap_block(h, address); });
+}
+
+@export("C")
+pub fn wrc_heap_size(pid: u32, h: u64, address: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, u64.MAX, |inout s| { return s.memory.heap_size(h, address); });
+}
+
+@export("C")
+pub fn wrc_heap_validate(pid: u32, h: u64, address: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.memory.heap_validate(h, address); });
+}
+
+@export("C")
+pub fn wrc_heap_compact(pid: u32, h: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.heap_compact(h); });
+}
+
+@export("C")
+pub fn wrc_heap_free(pid: u32, h: u64, address: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.heap_free(h, address); });
+}
+
+@export("C")
+pub fn wrc_heap_realloc(pid: u32, h: u64, address: u64, size: u64, flags: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.heap_realloc(h, address, size, flags); });
+}
+
+@export("C")
+pub fn wrc_heap_finish(pid: u32, h: u64, address: u64, fresh: u64, commit: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.memory.heap_finish(h, address, fresh, commit); });
+}
+
+@export("C")
+pub fn wrc_mem_alloc(pid: u32, local: bool, size: u64, flags: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.mem_alloc(local, size, flags); });
+}
+
+@export("C")
+pub fn wrc_mem_info(pid: u32, local: bool, h: u64) -> WrcBlock can(Alloc, LockLevel <= 1) {
+    return access::[WrcBlock](pid, WrcBlock { ..default }, |inout s| { return s.memory.mem_info(local, h); });
+}
+
+@export("C")
+pub fn wrc_mem_lock(pid: u32, local: bool, h: u64, unlock: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.mem_lock(local, h, unlock); });
+}
+
+@export("C")
+pub fn wrc_mem_free(pid: u32, local: bool, h: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.memory.mem_free(local, h); });
+}
+
+// Sections access
+
+@export("C")
+pub fn wrc_section_create(pid: u32, h: u64, id: u64, backing: u64, size: u64, protect: u32, rights: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { if !s.running(pid) { return fail(6); } return s.sections.section_create(pid, h, id, backing, size, protect, rights); });
+}
+
+@export("C")
+pub fn wrc_section_open(pid: u32, h: u64, id: u64, rights: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { if !s.running(pid) { return fail(6); } return s.sections.section_open(pid, h, id, rights); });
+}
+
+@export("C")
+pub fn wrc_section_info(pid: u32, h: u64) -> WrcSection can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcSection](|inout s| { return s.sections.section_info(pid, h); });
+}
+
+@export("C")
+pub fn wrc_section_close(pid: u32, h: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.sections.section_close(pid, h); });
+}
+
+@export("C")
+pub fn wrc_view_map(pid: u32, h: u64, address: u64, offset: u64, length: u64, access: u32, lease: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.sections.view_map(pid, h, address, offset, length, access, lease); });
+}
+
+@export("C")
+pub fn wrc_view_query(pid: u32, address: u64) -> WrcView can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcView](|inout s| { return s.sections.view_query(pid, address); });
+}
+
+@export("C")
+pub fn wrc_view_unmap(pid: u32, address: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.sections.view_unmap(pid, address); });
+}
+
+@export("C")
+pub fn wrc_section_drain(pid: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.sections.section_drain(pid); });
+}
+
+// Loader access
+
+@export("C")
+pub fn wrc_module_at(pid: u32, index: usize) -> WrcModule can(Alloc, LockLevel <= 1) {
+    return access::[WrcModule](pid, WrcModule { ..default }, |inout s| { return s.loader.module_at(index); });
+}
+
+@export("C")
+pub fn wrc_module_pc(pid: u32, pc: u64) -> WrcModule can(Alloc, LockLevel <= 1) {
+    return access::[WrcModule](pid, WrcModule { ..default }, |inout s| { return s.loader.module_pc(pc); });
+}
+
+@export("C")
+pub fn wrc_module_name(pid: u32, name: Slice[u8]) -> WrcModule can(Alloc, LockLevel <= 1) {
+    return access::[WrcModule](pid, WrcModule { ..default }, |inout s| { return s.loader.module_name(name); });
+}
+
+@export("C")
+pub fn wrc_module_path(pid: u32, base: u64, full: bool, out: MutSlice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.module_path(base, full, out); });
+}
+
+@export("C")
+pub fn wrc_module_add(pid: u32, info: WrcModule, name: Slice[u8], path: Slice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.module_add(info, name, path); });
+}
+
+@export("C")
+pub fn wrc_module_attach(pid: u32, base: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.loader.module_attach(base); });
+}
+
+@export("C")
+pub fn wrc_module_retain(pid: u32, base: u64, pin: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.module_retain(base, pin); });
+}
+
+@export("C")
+pub fn wrc_module_release(pid: u32, base: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.module_release(base); });
+}
+
+@export("C")
+pub fn wrc_function_add(pid: u32, address: u64, base: u64, data: Slice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.function_add(address, base, data); });
+}
+
+@export("C")
+pub fn wrc_function_delete(pid: u32, address: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.loader.function_delete(address); });
+}
+
+@export("C")
+pub fn wrc_function_lookup(pid: u32, pc: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.function_lookup(pc); });
+}
+
+@export("C")
+pub fn wrc_handler_add(pid: u32, continuation: bool, first: bool, callback: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0u64, |inout s| { return s.loader.handler_add(continuation, first, callback); });
+}
+
+@export("C")
+pub fn wrc_handler_remove(pid: u32, continuation: bool, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.loader.handler_remove(continuation, id); });
+}
+
+@export("C")
+pub fn wrc_handler_snapshot(pid: u32, continuation: bool, out: MutSlice[u64]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.handler_snapshot(continuation, out); });
+}
+
+@export("C")
+pub fn wrc_seh_filter(pid: u32, callback: u64, set: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0u64, |inout s| { return s.loader.seh_filter(callback, set); });
+}
+
+@export("C")
+pub fn wrc_seh_push(pid: u32, teb: u64, ctx: Slice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.seh_push(teb, ctx); });
+}
+
+@export("C")
+pub fn wrc_seh_parent(pid: u32, teb: u64, rsp: u64, low: u64, high: u64, consume: bool, out: MutSlice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.loader.seh_parent(teb, rsp, low, high, consume, out); });
+}
+
+@export("C")
+pub fn wrc_seh_pop(pid: u32, teb: u64, all: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0u64, |inout s| { return s.loader.seh_pop(teb, all); });
+}
+
+// Atoms access
+
+@export("C")
+pub fn wrc_atom_lookup(name: Slice[u8], add: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[u32](|inout s| { return s.atoms.atom_lookup(name, add); });
+}
+
+@export("C")
+pub fn wrc_atom_name(id: u32, out: MutSlice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.atoms.atom_name(id, out); });
+}
+
+@export("C")
+pub fn wrc_atom_delete(id: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| { return s.atoms.atom_delete(id); });
+}
+
+// Gui access
+
+@export("C")
+pub fn wrc_window_bind(pid: u32, hwnd: u64, tid: u64, native: u64, proc: u64, dialog: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.gui.window_bind(hwnd, tid, native, proc, dialog); });
+}
+
+@export("C")
+pub fn wrc_window_info(pid: u32, hwnd: u64) -> WrcWindow can(Alloc, LockLevel <= 1) {
+    return access::[WrcWindow](pid, WrcWindow { ..default }, |inout s| { return s.gui.window_info(hwnd); });
+}
+
+@export("C")
+pub fn wrc_window_proc(pid: u32, hwnd: u64, proc: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.gui.window_proc(hwnd, proc); });
+}
+
+@export("C")
+pub fn wrc_window_resume(pid: u32, hwnd: u64, generation: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.window_resume(hwnd, generation); });
+}
+
+@export("C")
+pub fn wrc_dialog_end(pid: u32, hwnd: u64, result: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.dialog_end(hwnd, result); });
+}
+
+@export("C")
+pub fn wrc_window_release(pid: u32, hwnd: u64) -> WrcWindow can(Alloc, LockLevel <= 1) {
+    return access::[WrcWindow](pid, WrcWindow { ..default }, |inout s| { return s.gui.window_release(hwnd); });
+}
+
+@export("C")
+pub fn wrc_dc_bind(pid: u32, hwnd: u64, tid: u64, dc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.dc_bind(hwnd, tid, dc); });
+}
+
+@export("C")
+pub fn wrc_dc_release(pid: u32, hwnd: u64, tid: u64, dc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.dc_release(hwnd, tid, dc); });
+}
+
+@export("C")
+pub fn wrc_caret_create(pid: u32, tid: u64, hwnd: u64, bitmap: u64, width: u32, height: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.caret_create(tid, hwnd, bitmap, width, height); });
+}
+
+@export("C")
+pub fn wrc_caret_update(pid: u32, tid: u64, hwnd: u64, move_to: bool, x: i32, y: i32, delta: i32) -> WrcCaret can(Alloc, LockLevel <= 1) {
+    return access::[WrcCaret](pid, WrcCaret { ..default }, |inout s| { return s.gui.caret_update(tid, hwnd, move_to, x, y, delta); });
+}
+
+@export("C")
+pub fn wrc_caret_destroy(pid: u32, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.caret_destroy(tid); });
+}
+
+@export("C")
+pub fn wrc_hook_add(pid: u32, tid: u64, kind: i32, callback: u64, low: u32, high: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0u64, |inout s| { return s.gui.hook_add(tid, kind, callback, low, high); });
+}
+
+@export("C")
+pub fn wrc_hook_next(pid: u32, tid: u64, kind: i32, event: u32, before: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.gui.hook_next(tid, kind, event, before); });
+}
+
+@export("C")
+pub fn wrc_hook_remove(pid: u32, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.hook_remove(id); });
+}
+
+@export("C")
+pub fn wrc_gui_retire(pid: u32, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.gui_retire(tid); });
+}
+
+@export("C")
+pub fn wrc_pump_record(pid: u32, generation: u64, tid: u64, action: u32, hwnd: u64, code: u32, callback: u64) -> WrcPump can(Alloc, LockLevel <= 1) {
+    return access::[WrcPump](pid, WrcPump { ..default }, |inout s| { return s.gui.pump_record(generation, tid, action, hwnd, code, callback); });
+}
+
+@export("C")
+pub fn wrc_graphics_info(pid: u32, kind: u32, id: u64) -> WrcGraphics can(Alloc, LockLevel <= 1) {
+    return access::[WrcGraphics](pid, WrcGraphics { ..default }, |inout s| { return s.gui.graphics_info(kind, id); });
+}
+
+@export("C")
+pub fn wrc_graphics_add(pid: u32, kind: u32, id: u64, parent: u64, native: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.graphics_add(kind, id, parent, native); });
+}
+
+@export("C")
+pub fn wrc_graphics_surface(pid: u32, native: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.gui.graphics_surface(native); });
+}
+
+@export("C")
+pub fn wrc_graphics_drop(pid: u32, kind: u32, id: u64, drain: bool) -> WrcGraphics can(Alloc, LockLevel <= 1) {
+    return access::[WrcGraphics](pid, WrcGraphics { ..default }, |inout s| { return s.gui.graphics_drop(kind, id, drain); });
+}
+
+// Process access
+
+@export("C")
+pub fn wrc_launch_bind(pid: u32, tid: u64, peb: u64, image: u64, source: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.process.launch_bind(tid, peb, image, source); });
+}
+
+@export("C")
+pub fn wrc_launch_info(pid: u32) -> WrcLaunch can(Alloc, LockLevel <= 1) {
+    return access::[WrcLaunch](pid, WrcLaunch { ..default }, |inout s| { return s.process.launch_info(); });
+}
+
+@export("C")
+pub fn wrc_std_handle(pid: u32, which: i32, set: bool, value: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.std_handle(which, set, value); });
+}
+
+@export("C")
+pub fn wrc_launch_store(pid: u32, kind: u32, va: u64, data: Slice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.launch_store(kind, va, data); });
+}
+
+@export("C")
+pub fn wrc_env_address(pid: u32, value: Slice[u8]) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0u64, |inout s| { return s.process.env_address(value); });
+}
+
+@export("C")
+pub fn wrc_launch_read(pid: u32, kind: u32, out: MutSlice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.launch_read(kind, out); });
+}
+
+@export("C")
+pub fn wrc_console_info(pid: u32) -> WrcConsole can(Alloc, LockLevel <= 1) {
+    return access::[WrcConsole](pid, WrcConsole { ..default }, |inout s| { return s.process.console_info(); });
+}
+
+@export("C")
+pub fn wrc_console_resize(pid: u32, width: u32, height: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.console_resize(width, height); });
+}
+
+@export("C")
+pub fn wrc_console_mode(pid: u32, h: u64, set: bool, mode: u32, cp: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.console_mode(h, set, mode, cp); });
+}
+
+@export("C")
+pub fn wrc_console_cursor(pid: u32, x: u32, y: u32, attr: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](pid, false, |inout s| { return s.process.console_cursor(x, y, attr); });
+}
+
+@export("C")
+pub fn wrc_console_write(pid: u32, utf16: Slice[u8]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.console_write(utf16); });
+}
+
+@export("C")
+pub fn wrc_console_read(pid: u32, start: usize, out: MutSlice[u64]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.console_read(start, out); });
+}
+
+@export("C")
+pub fn wrc_console_post(pid: u32, event: Slice[u64]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.console_post(event); });
+}
+
+@export("C")
+pub fn wrc_console_take(pid: u32, peek: bool, out: MutSlice[u64]) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.process.console_take(peek, out); });
+}
+
+// Routes access
+
+@export("C")
+pub fn wrc_handle_info(pid: u32, h: u64) -> WrcHandle can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcHandle](|inout s| { return s.routes.handle_info(pid, h); });
+}
+
+@export("C")
+pub fn wrc_handle_bind(pid: u32, h: u64, owner: u32, kind: u32, key: u64, access: u32, flags: u32) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { if !s.running(pid) { return fail(6); } return s.routes.handle_bind(pid, h, owner, kind, key, access, flags); });
+}
+
+@export("C")
+pub fn wrc_handle_duplicate(pid: u32, h: u64, dst: u32, alias: u64, access: u32, inherit: bool, close: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { if !s.running(dst) { return fail(6); } return s.routes.handle_duplicate(pid, h, dst, alias, access, inherit, close); });
+}
+
+@export("C")
+pub fn wrc_handle_flags(pid: u32, h: u64, mask: u32, flags: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| { return s.routes.handle_flags(pid, h, mask, flags); });
+}
+
+@export("C")
+pub fn wrc_handle_signal(owner: u32, kind: u32, key: u64, code: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| { return s.routes.handle_signal(owner, kind, key, code); });
+}
+
+@export("C")
+pub fn wrc_handle_wait(pid: u32, h: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.routes.handle_wait(pid, h); });
+}
+
+@export("C")
+pub fn wrc_timer_target(owner: u32, event: u64) -> WrcHandle can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcHandle](|inout s| { return s.routes.timer_target(owner, event); });
+}
+
+@export("C")
+pub fn wrc_handle_close(pid: u32, h: u64, force: bool) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.routes.handle_close(pid, h, force); });
+}
+
+@export("C")
+pub fn wrc_handle_first(pid: u32) -> WrcHandle can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcHandle](|inout s| { return s.routes.handle_first(pid); });
+}
+
+@export("C")
+pub fn wrc_handles(pid: u32, out: MutSlice[u64]) -> u64 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| { return s.routes.handles(pid, out); });
+}
+
+@export("C")
+pub fn wrc_launch_address(pid: u32, kind: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0, |inout s| { return s.process.launch_address(kind); });
+}
+
+@export("C")
+pub fn wrc_thread_owner(tid: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[u32](|inout s| {
+            for i in 0usize..s.processes.len() {
+                let t = s.processes.at[i].threads.thread_info(tid);
+                if t.tid != 0 && !t.exited { return s.processes.at[i].pid; }
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wrc_fls_next(pid: u32, tid: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fls_next(tid); });
+}
+
+@export("C")
+pub fn wrc_seh_trim(pid: u32, teb: u64, depth: u64, rsp: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return access::[u64](pid, 0, |inout s| { return s.loader.seh_trim(teb, depth, rsp); });
+}
+
+@export("C")
+pub fn wrc_section_handles(pid: u32, out: MutSlice[u64]) -> u64 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| { return s.sections.section_handles(pid, out); });
+}
+
+@export("C")
+pub fn wrc_view_buffer(pid: u32, h: u64, address: u64, offset: u64, length: u64, access: u32, lease: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WrcResult](|inout s| { return s.sections.bind_view(pid, h, address, offset, length, access, lease, true); });
+}
+
+@export("C")
+pub fn wrc_fiber_revert(pid: u32, tid: u64) -> WrcResult can(Alloc, LockLevel <= 1) {
+    return access::[WrcResult](pid, fail(6), |inout s| { return s.threads.fiber_revert(tid); });
+}
+
+// The executable images are shared by all processes until the host unmaps them.
+static GATES: LinearOrderedMutex[LinearVec[Dispatch], 1] = LinearOrderedMutex::[LinearVec[Dispatch], 1].new(LinearVec::[Dispatch].new());
+
+@export("C")
+pub fn wrc_thunk_gate(dll: u32, base: u64, target: u64, ordinal: u32, name: Slice[u8]) -> u64 can(Alloc, LockLevel <= 1) {
+    if dll == 0 || dll > 66 || base == 0 || base % 65536 != 0 { return 0; }
+    return GATES.with::[u64](|inout gates| {
+            while gates.len() < dll as usize {
+                try gates.push_or_dispose(Dispatch.new()) else |e| return 0;
+            }
+            return gates.at[(dll as usize) - 1].gate(dll, base, target, ordinal, name);
+        });
+}
+
+@export("C")
+pub fn wrc_thunk_clear() can(Alloc, LockLevel <= 1) {
+    GATES.with::[()](|inout gates| {
+            let old = replace(inout gates, LinearVec::[Dispatch].new());
+            (move old).dispose();
+        });
+}

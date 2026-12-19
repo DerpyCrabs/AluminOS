@@ -1,6 +1,15 @@
 extern crate alloc;
+
+pub mod derpl_bridge {
+    pub mod input_router {
+        include!(concat!(env!("OUT_DIR"), "/router.rs"));
+    }
+}
+
+const _: () = assert!(aluminos_desktop::shell::TITLE_HEIGHT == 32);
+
 #[cfg(test)]
-#[path="../../../kernel/src/browser_input.rs"]
+#[path="../../../kernel/src/desktop_input.rs"]
 mod routing;
 #[cfg(test)]
 mod tests {
@@ -15,6 +24,79 @@ mod tests {
     fn point(x:u16,y:u16)->[Event;2] {[
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
+    #[test]
+    fn default_seat_waits_for_focus_while_new_starts_focused() {
+        let (mut d, w) = desktop();
+        let mut q = VecDeque::new();
+        let event = Event::Key { key: Key::Us('w'), state: KeyState::Pressed };
+        let mut seat = Seat::default();
+        seat.batch(&mut d, w, &[event], &mut q).unwrap();
+        assert!(q.is_empty());
+        seat.enable_shell();
+        seat.focus_view(None, w, &mut q);
+        assert_eq!(q.pop_front(), Some(Command::ViewFocus { window: None, active: true }));
+        let mut seat = Seat::new();
+        seat.batch(&mut d, w, &[event], &mut q).unwrap();
+        assert_eq!(q.pop_front(), Some(Command::Key { key: Key::Us('w'), state: KeyState::Pressed, modifiers: 0 }));
+    }
+
+    #[test]
+    fn usb_chords_require_both_modifiers_and_a_fresh_press() {
+        let checks: [fn(Command) -> bool; 5] = [
+            requests_usb_diagnostic, requests_usb_watch, requests_usb_reconnect,
+            requests_usb_write_watch, requests_usb_timeout_probe,
+        ];
+        for n in 7..=13 {
+            let key = Key::Function(n);
+            for state in [KeyState::Pressed, KeyState::Released, KeyState::Repeat] {
+                for modifiers in [0, 4, 8, 12, 13] {
+                    for command in [
+                        Command::Key { key, state, modifiers },
+                        Command::ViewKey { window: None, key, state, modifiers },
+                        Command::SurfaceKey { view: 9, key, state, modifiers },
+                    ] {
+                        for (index, check) in checks.iter().enumerate() {
+                            let expected = n == 8 + index as u8 && state == KeyState::Pressed && matches!(modifiers, 12 | 13);
+                            assert_eq!(check(command), expected, "{command:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_payloads_survive_routing_and_suspension() {
+        use aluminos_input::MediaKey;
+        let (mut d, w) = desktop();
+        let mut seat = Seat::new();
+        let mut q = VecDeque::new();
+        for key in [Key::Media(MediaKey::BrightnessDown), Key::Media(MediaKey::VolumeUp),
+                    Key::Us('ß'), Key::Function(255), Key::Sleep, Key::Wake, Key::Power] {
+            for state in [KeyState::Pressed, KeyState::Repeat, KeyState::Released] {
+                seat.batch(&mut d, w, &[Event::Key { key, state }], &mut q).unwrap();
+                assert_eq!(q.pop_front(), Some(Command::Key { key, state, modifiers: 0 }));
+            }
+        }
+        seat.batch(&mut d, w, &[Event::Key { key: Key::RightControl, state: KeyState::Pressed }], &mut q).unwrap();
+        seat.suspend_output(&mut q);
+        assert_eq!(q, [Command::Key { key: Key::RightControl, state: KeyState::Released, modifiers: 0 }]);
+    }
+
+    #[test]
+    fn timed_motion_uses_the_oldest_nonempty_observation() {
+        use aluminos_input::InputSink;
+        let mut pending = Batches::default();
+        pending.batch_at(&[], 1);
+        assert_eq!(pending.oldest_observation(), None);
+        pending.batch_at(&point(16, 20), 90);
+        pending.batch_at(&point(30, 40), 20);
+        pending.device_boundary();
+        pending.batch_at(&point(32, 44), 40);
+        assert_eq!(pending.oldest_observation(), Some(20));
+        assert_eq!(pending.0.iter().map(Vec::len).collect::<Vec<_>>(), [0, 4, 2]);
+    }
+
     #[test]
     fn fullscreen_pointer_and_wheel_use_content_origin_without_chrome() {
         for shell in [false,true] {
@@ -242,6 +324,20 @@ mod tests {
 mod delivery_timing {
     use super::routing::{Delivery,Dispatch};
     #[test]
+    fn callbacks_stop_at_busy_or_the_eighth_command() {
+        let mut delivery = Delivery::default();
+        assert!(delivery.reserve(true));
+        assert!(delivery.observe(Dispatch::Busy));
+        assert!(!delivery.observe(Dispatch::Completed));
+        assert_eq!(delivery.retry_delay_ms(), 1);
+        assert!(delivery.retire());
+        assert!(delivery.reserve(true));
+        for _ in 0..8 { assert!(delivery.observe(Dispatch::Completed)); }
+        assert!(!delivery.observe(Dispatch::Busy));
+        assert_eq!(delivery.retry_delay_ms(), 0);
+        assert!(delivery.retire());
+    }
+    #[test]
     fn fresh_delivery_is_ready_but_busy_retry_stays_delayed() {
         let mut delivery=Delivery::default();
         assert!(!delivery.observe(Dispatch::Busy));
@@ -360,7 +456,9 @@ fn ui_view_key_modifiers_are_engine_encoded_and_text_preserves_shift_caps() {
 
 #[test]
 fn shell_bounds_admit_only_supported_nonempty_browser_viewports() {
- use routing::view_content_size;
+ use routing::{view_content_size, view_content_size_with_title};
+ assert_eq!(view_content_size_with_title(640, 50, 50), None);
+ assert_eq!(view_content_size_with_title(640, 50, 49), Some((640, 1)));
  for (width,height) in [(0,100),(100,0),(100,31),(100,32),(u32::MAX,100),(100,u32::MAX)] {
   assert_eq!(view_content_size(width,height),None,"unsupported bounds {width}x{height}");
  }
@@ -518,7 +616,7 @@ fn stale_resize_pointer_is_rejected_but_held_input_can_drain() {
     let command=Command::ViewPointer{window:None,configure:7,kind:0,x:1,y:2,button:1,buttons:1,modifiers:0,dx:0,dy:0};
     assert!(pointer_matches_configure(command,7));
     assert!(!pointer_matches_configure(command,8));
-    for kind in [0,2,4,5] {
+    for kind in [0,2,4,5,6] {
         let mut stale=command;
         if let Command::ViewPointer{kind:field,..}=&mut stale {*field=kind;}
         assert!(!pointer_matches_configure(stale,8));
@@ -540,6 +638,28 @@ mod surface_tests {
     fn point(x:u32,y:u32)->[Event;2] {[
         Event::Absolute{axis:Axis::X,position:((x*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((y*65535+383)/767)as u16}]}
+    #[test]
+    fn removing_a_captured_surface_releases_buttons_before_blur() {
+        let mut d = Desktop::new(1024, 768).unwrap();
+        let w = d.add_window(Rect { x: 100, y: 100, width: 400, height: 300 }, Color::rgba(0,0,0,255)).unwrap();
+        d.set_decoration(w, 9, 17, Frame::new(400,300,1600).unwrap().freeze().unwrap(),
+            vec![(104, Rect { x: 40, y: 0, width: 300, height: 36 })]).unwrap();
+        let mut seat = Seat::new();
+        seat.enable_shell();
+        let mut q = VecDeque::new();
+        seat.batch(&mut d, w, &point(160,115), &mut q).unwrap();
+        seat.batch(&mut d, w, &[Event::Button { button: Button::Primary, pressed: true }], &mut q).unwrap();
+        q.clear();
+        seat.retain_surfaces(&[9], &mut q);
+        assert!(q.is_empty());
+        seat.retain_surfaces(&[], &mut q);
+        assert!(matches!(q.pop_front(), Some(Command::SurfacePointer { view: 9, kind: 1, buttons: 0, .. })));
+        assert!(matches!(q.pop_front(), Some(Command::SurfacePointer { view: 9, kind: 3, .. })));
+        assert_eq!(q.pop_front(), Some(Command::SurfaceFocus { view: 9, active: false }));
+        assert_eq!(seat.active_surface(), None);
+        seat.retain_surfaces(&[], &mut q);
+        assert!(q.is_empty());
+    }
     #[test]
     fn decoration_input_is_local_generation_bound_and_balanced_on_output_loss() {
         let mut d=Desktop::new(1024,768).unwrap();
@@ -606,10 +726,3 @@ mod surface_tests {
         assert!(q.is_empty(),"native movement must not depend on dispatching JS");
     }
 }
-
-#[cfg(test)]
-mod preedit_scene;
-
-#[cfg(test)]
-#[path="../../../kernel/src/derpbird_frames.rs"]
-mod derpbird_frames;

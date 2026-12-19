@@ -1,0 +1,28 @@
+import image.{ ImageView, ImageErr, resize_rgba, png_decode_rgba, webp_decode_rgba };
+import std.core.text.{ slice_eq };
+
+@test
+fn decode_straight_rgba() -> Result[(), ImageErr] can(Alloc, Ffi, Panic) {
+    let png = try png_decode_rgba("\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDAT\x08\xd7\x63\x10\x32\x09\x6b\0\0\x02\x15\x01\x1d\x82\x88\x2f\xcd\0\0\0\0IEND\xae\x42\x60\x82");
+    defer (move png).dispose();
+    let webp = try webp_decode_rgba("RIFF\x1e\0\0\0WEBPVP8L\x11\0\0\0\x2f\0\0\0\x10\x07\x50\x9a\x4a\xd4\xaa\x80\x81\x88\xe8\x7f\0\0");
+    defer (move webp).dispose();
+    assert(slice_eq(png.pixels.as_slice(), "\x12\x34\x56\x80"));
+    assert(slice_eq(webp.pixels.as_slice(), png.pixels.as_slice()));
+    return Ok(());
+}
+@test
+fn lanczos_edges_and_invalid_stride() -> Result[(), ImageErr] can(Alloc, Ffi, Panic) {
+    let bytes = [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 0u8];
+    let view = ImageView { width: 2u32, height: 1u32, stride: 8usize, pixels: bytes[..] };
+    let wide = try resize_rgba(view, 8u32, 3u32);
+    defer (move wide).dispose();
+    for i in 0usize..24usize {
+        let p = i * 4usize;
+        assert(wide.pixels.as_slice()[p + 2usize] == 0u8);
+        if wide.pixels.as_slice()[p + 3usize] > 0u8 { assert(wide.pixels.as_slice()[p] == 255u8); }
+    }
+    let short = ImageView { width: 2u32, height: 1u32, stride: 4usize, pixels: bytes[..] };
+    assert(short.validate() == Err(ImageErr.ShortBuffer));
+    return Ok(());
+}

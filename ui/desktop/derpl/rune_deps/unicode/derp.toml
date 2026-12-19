@@ -1,0 +1,5 @@
+[package]
+name = "unicode"
+version = "0.1.0"
+entry = "unicode.derp"
+test = "unicode_tests.derp"

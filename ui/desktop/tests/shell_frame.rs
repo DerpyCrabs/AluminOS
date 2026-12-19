@@ -438,7 +438,7 @@ fn resize_preserves_only_a_live_header_request_for_the_target_extent() {
 }
 
 #[test]
-fn launcher_pointer_anchor_uses_presented_start_button() {
+fn panel_click_does_not_duplicate_the_keyboard_launcher_request() {
     use aluminos_input::{Axis, Button, Event, InputSink};
     let mut desktop = Desktop::new(200, 140).unwrap();
     let panel = Rect { x: 0, y: 100, width: 200, height: 40 };
@@ -454,7 +454,10 @@ fn launcher_pointer_anchor_uses_presented_start_button() {
         Event::Button { button: Button::Primary, pressed: true },
         Event::Button { button: Button::Primary, pressed: false },
     ]);
-    assert_eq!(desktop.take_launcher_anchor(), Some(Point { x: 4, y: 102 }));
+    assert_eq!(desktop.take_launcher_anchor(), None);
+    desktop.request_launcher();
+    assert_eq!(desktop.take_launcher_anchor(), Some(Point { x: 0, y: 139 }));
+    assert_eq!(desktop.take_launcher_anchor(), None);
     let no_start = desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(no_start, background).unwrap();
     desktop.batch(&[Event::Button { button: Button::Primary, pressed: true }]);

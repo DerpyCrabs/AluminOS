@@ -1,0 +1,79 @@
+import std.alloc.vec.{ Vec };
+import geometry.{ Rect, rect };
+
+@repr(C)
+pub struct Damage { pub area: Rect, pub erase: bool = false }
+
+pub fn clean() -> Damage { return Damage { area: Rect { ..default }, ..default }; }
+
+pub linear struct PaintRegion { pieces: Vec[Rect], erase: bool, pub fresh: bool }
+
+impl PaintRegion {
+    pub fn new() -> PaintRegion { return PaintRegion { pieces: Vec::[Rect].new(), erase: false, fresh: false }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let PaintRegion { pieces, erase: _, fresh: _ } = move self;
+        (move pieces).dispose();
+    }
+
+    pub fn dirty(self) -> bool { return !self.pieces.is_empty(); }
+
+    pub fn damage(self) -> Damage {
+        var area = Rect { ..default };
+        for i in 0usize..self.pieces.len() { area = area.union(self.pieces.as_slice()[i]); }
+        return Damage { area: area, erase: self.erase };
+    }
+
+    pub fn clear(inout self) {
+        self.pieces.clear();
+        self.erase = false;
+        self.fresh = false;
+    }
+
+    pub fn change(inout self, full: Rect, area: Rect, whole: bool, add: bool, erase: bool) -> bool can(Alloc) {
+        if whole && !add {
+            self.clear();
+            return true;
+        }
+        var cut = area;
+        if add {
+            cut = if whole { full } else { area.cut(full) };
+            if cut.empty() { return true; }
+        }
+        var next = Vec::[Rect].new();
+        if !whole {
+            for i in 0usize..self.pieces.len() {
+                let r = self.pieces.as_slice()[i];
+                let c = r.cut(cut);
+                if c.empty() {
+                    try next.push(r) else |e| {
+                        (move next).dispose();
+                        return false;
+                    };
+                    continue;
+                }
+                let bands = [rect(r.left, r.top, r.right, c.top), rect(r.left, c.bottom, r.right, r.bottom), rect(r.left, c.top, c.left, c.bottom), rect(c.right, c.top, r.right, c.bottom)];
+                for j in 0usize..4usize {
+                    if !bands[j].empty() {
+                        try next.push(bands[j]) else |e| {
+                            (move next).dispose();
+                            return false;
+                        };
+                    }
+                }
+            }
+        }
+        if add {
+            try next.push(cut) else |e| {
+                (move next).dispose();
+                return false;
+            };
+            self.erase = self.erase || erase;
+            self.fresh = true;
+        }
+        let old = replace(inout self.pieces, move next);
+        (move old).dispose();
+        if !self.dirty() { self.clear(); }
+        return true;
+    }
+}

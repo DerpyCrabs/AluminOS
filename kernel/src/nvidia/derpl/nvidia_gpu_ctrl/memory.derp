@@ -1,0 +1,79 @@
+import wire.{ ADDRESS, BOUNDS, BUSY };
+import rpc.{ kind_ok };
+import fifo.{ Push };
+
+// Ordered VA segments from the pinned ledger. View zero identifies direct
+// allocations. Other values identify one linear or typed view. displayed
+// includes both BO ownership and the matching physical pitch mapping.
+@repr(C)
+pub struct Resident {
+    pub base: u64, pub bytes: u64, pub displayed: bool, pub kind: u32, pub view: u64 = 0,
+}
+pub fn resident(p: Push, ranges: Slice[Resident]) -> bool
+ensures(!result || (p.bytes > 0 && ((p.address | (p.bytes as u64)) & 3) == 0 && ranges.len() > 0)) {
+    let n = p.bytes as u64;
+    if n == 0 || ((p.address | n) & 3) != 0 || p.address > u64.MAX - n { return false; }
+    let end = p.address + n;
+    var cursor = p.address;
+    var view = 0u64;
+    for i in 0usize..ranges.len() {
+        let m = ranges[i];
+        if m.bytes == 0 || m.base > u64.MAX - m.bytes { return false; }
+        let limit = m.base + m.bytes;
+        if limit <= cursor || m.base >= end { continue; }
+        if m.displayed || (m.view != 0 && m.kind != 0) { return false; }
+        if cursor == p.address {
+            if p.address < m.base { return false; }
+            if m.view == 0 { return end <= limit; }
+            view = m.view;
+        } else if view != m.view || m.base != cursor { return false; }
+        if limit >= end { return true; }
+        cursor = limit;
+    }
+    return false;
+}
+
+@repr(C)
+pub struct Mapping {
+    pub physical: u64 = 0, pub bytes: u64 = 0, pub alignment: u64 = 0, pub handle: u32 = 0, pub big: bool = false,
+    pub kind: u32 = 0, pub next_kind: u32 = 0, pub referenced: bool = false,
+    pub offset: u64 = 0, pub backing: u64 = 0, pub backing_offset: u64 = 0, pub backing_size: u64 = 0, pub length: u64 = 0,
+}
+@repr(C)
+pub struct Edit { pub error: u32 = 0, pub bytes: u64 = 0, pub alignment: u64 = 0, pub invalidations: u32 = 0 }
+
+// Preflight before starting a serialized edit. 0 attach, 1 retag, 2 detach,
+// 3 retain scanout, 4 allocate view, 5 change binding, 6 release empty view.
+// The owner unpins before removal and retains backing through the final flush.
+@export("C")
+pub fn nvctrl_mapping(op: u32, m: Mapping) -> Edit
+ensures(result.error != 0 || (op <= 6 && result.invalidations <= 2 && (op != 1 || (result.invalidations == 2 && m.big && m.kind != m.next_kind)) &&
+    (op != 0 || (result.bytes >= m.bytes && result.alignment >= m.alignment && (!m.big || ((result.bytes & 0x1fffff) == 0 && result.alignment >= 2097152)))))) {
+    if m.bytes == 0 || (m.bytes & 4095) != 0 || op > 6 { return Edit { error: BOUNDS, ..default }; }
+    if op == 0 || op == 4 {
+        let leaf = if op == 0 && m.big { 65536u64 } else { 4096u64 };
+        if m.alignment < leaf || (m.alignment & (m.alignment - 1)) != 0 { return Edit { error: ADDRESS, ..default }; }
+        if op == 4 {
+            if m.kind > 6 { return Edit { error: BOUNDS, ..default }; }
+            return Edit { bytes: m.bytes, alignment: m.alignment, ..default };
+        }
+        if m.handle == 0 || ((m.bytes | m.physical) & (leaf - 1)) != 0 { return Edit { error: ADDRESS, ..default }; }
+        if m.big {
+            if m.bytes > u64.MAX - 0x1fffff { return Edit { error: BOUNDS, ..default }; }
+            let alignment = if m.alignment < 2097152 { 2097152u64 } else { m.alignment };
+            return Edit { bytes: (m.bytes + 0x1fffff) & ~0x1fffffu64, alignment: alignment, invalidations: 1, ..default };
+        }
+        return Edit { bytes: m.bytes, alignment: m.alignment, invalidations: 1, ..default };
+    }
+    if op == 5 {
+        if m.kind > 6 || m.length == 0 || ((m.offset | m.length) & 4095) != 0 || m.offset > m.bytes || m.length > m.bytes - m.offset { return Edit { error: BOUNDS, ..default }; }
+        if m.backing != 0 && (m.big || (m.backing_offset & 4095) != 0 || m.backing_offset > m.backing_size || m.length > m.backing_size - m.backing_offset) { return Edit { error: ADDRESS, ..default }; }
+        return Edit { invalidations: 1, ..default };
+    }
+    if m.referenced { return Edit { error: BUSY, ..default }; }
+    if op == 1 {
+        if !m.big || !kind_ok(m.next_kind) || m.kind == m.next_kind { return Edit { error: BOUNDS, ..default }; }
+        return Edit { invalidations: 2, ..default };
+    }
+    return Edit { invalidations: if op == 2 { 1u32 } else { 0u32 }, ..default };
+}

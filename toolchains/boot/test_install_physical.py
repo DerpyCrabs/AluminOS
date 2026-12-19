@@ -33,12 +33,10 @@ class PhysicalInstall(unittest.TestCase):
         self.fat.mkdir(parents=True)
         for name in ['kernel', *installer.MODULES]:
             (self.fat/name).write_bytes(name.encode())
-        self.resource = 'res/ladybird/desktop/group.html'
-        with tarfile.open(self.fat/'browser-resources.tar', 'w') as archive:
-            for name in [self.resource, 'licenses/LICENSE']:
-                item = tarfile.TarInfo(name)
-                item.size = len(name)
-                archive.addfile(item, io.BytesIO(name.encode()))
+        self.resource = 'res/fonts/Inter-Regular.ttf'
+        for name in [self.resource, 'licenses/LICENSE']:
+            (self.fat/name).parent.mkdir(parents=True,exist_ok=True)
+            (self.fat/name).write_bytes(name.encode())
 
     def invoke(self, *args, ok=True):
         output = io.StringIO()
@@ -53,7 +51,7 @@ class PhysicalInstall(unittest.TestCase):
     def test_ext4_deployment_and_drift(self):
         seed = self.root/'seed'
         preserved = ['home/browser/profiles/test.txt', 'native/quake/id1/pak0.pak']
-        stale = 'res/ladybird/old.html'
+        stale = 'res/fonts/old.ttf'
         for name in [*preserved, stale]:
             path = seed/name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,7 +74,7 @@ class PhysicalInstall(unittest.TestCase):
 
     @unittest.skipUnless(all(shutil.which(x) for x in ('mke2fs', 'debugfs', 'e2fsck')), 'requires ext4 tools')
     def test_journal_upgrade(self):
-        bundle = self.fat/'browser-resources.tar'
+        bundle = self.fat
         files = installer.resources(bundle)
         for before, after in ((0, 17), (18, 19)):
             with self.subTest(features=before):

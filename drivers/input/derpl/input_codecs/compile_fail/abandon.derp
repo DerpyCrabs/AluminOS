@@ -1,0 +1,4 @@
+import ps2.{ Decoder };
+
+// DL3101
+fn abandon(own decoder: Decoder) {}

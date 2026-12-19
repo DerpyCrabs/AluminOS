@@ -1,0 +1,381 @@
+import c_abi.{ lvm_create, lvm_destroy, lvm_note_cpus, lvm_reservations, lvm_count, lvm_find, lvm_run, lvm_effect, lvm_finish, lvm_mmap, lvm_munmap, lvm_mprotect, lvm_mremap, lvm_msync, lvm_madvise, lvm_brk, lvm_break_value, lvm_fault, lvm_stack, lvm_stack_take, lvm_cache_publish, lvm_cache_lookup, lvm_cache_evict, lvm_attach_ro, lvm_munmap_budget, lvm_drain, lvm_reclaim, lvm_stack_bounds, lvm_fill, lvm_flush_memfd };
+import model.{ LvmMap, LvmBounds, LvmEffect, LvmRun, PAGE, HUGE, TOP, STACK, INITIAL, FIXED, NOREPLACE, PRIVATE, SHARED, ANON, MAP_STACK, MEMFD, REGULAR, IMMUTABLE, RO, EMPTY_TMPFS, INVALID, EXISTS, FAULT, NOMEM, MISSING, DENIED, BUSY, RANGE, OVERFLOW, UNMAP, RELEASE, FLUSH, COPY, ZERO, COW, SHARE, COMMIT, DISCARDABLE, LAZY, PRESENT, ALIAS, PARK };
+import fault.{ LvmFault, FILE, COPY_FILE, BASE, LARGE, DECLINE, READY };
+import registry.{ LvmKey, LvmEntry };
+
+const A: u64 = 0x400000;
+fn create(pid: u64) can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(lvm_create(pid, LvmBounds { low: PAGE, high: TOP, ..default }, 4), 0i64);
+}
+fn done(pid: u64, rc: i64) can(Alloc, Panic, LockLevel <= 1) {
+    assert(rc >= 0);
+    assert_eq(lvm_finish(pid, true), 0i64);
+}
+fn close(pid: u64, n: i64) can(Alloc, Panic, LockLevel <= 1) {
+    var ids = [0u64; 16];
+    assert_eq(lvm_reservations(pid), n);
+    assert_eq(lvm_destroy(pid, 0, ids.as_mut_slice()), n);
+    assert_eq(lvm_count(pid), -3i64);
+}
+fn mapping(id: u64, addr: u64, n: u64) -> LvmMap {
+    return LvmMap { addr: addr, len: n, id: id, flags: PRIVATE | ANON | FIXED, prot: 3, ..default };
+}
+fn at(pid: u64, x: u64) -> LvmRun can(Alloc, Panic, LockLevel <= 1) {
+    var r = LvmRun { ..default };
+    assert_eq(lvm_find(pid, x, inout r), 0i64);
+    return r;
+}
+fn action(pid: u64, i: usize) -> LvmEffect can(Alloc, Panic, LockLevel <= 1) {
+    var e = LvmEffect { ..default };
+    assert_eq(lvm_effect(pid, i, inout e), 0i64);
+    return e;
+}
+fn touch(pid: u64, x: u64, pages: u64) -> LvmFault can(Alloc, Panic, LockLevel <= 1) {
+    var f = LvmFault { ..default };
+    let empty = [0u64; 1];
+    let rc = lvm_fault(pid, x, empty[0..0], pages, inout f);
+    assert_eq(rc, f.kind as i64);
+    done(pid, rc);
+    return f;
+}
+@test
+fn fixed_overlays_and_partial_detach() can(Alloc, Panic, LockLevel <= 1) {
+    create(1);
+    var m = LvmMap { addr: A, len: 9 * PAGE, id: 15, object: 2, offset: PAGE, kind: REGULAR, flags: PRIVATE | FIXED, prot: 1, ..default };
+    done(1, lvm_mmap(1, m));
+    m.flags |= NOREPLACE;
+    assert_eq(lvm_mmap(1, m), EXISTS);
+    done(1, lvm_mmap(1, mapping(16, A + PAGE, 3 * PAGE)));
+    assert_eq(lvm_count(1), 3i64);
+    assert_eq(at(1, A + 4 * PAGE).offset, 5 * PAGE);
+    done(1, lvm_munmap(1, A + 5 * PAGE, 1));
+    assert_eq(lvm_count(1), 4i64);
+    assert_eq(at(1, A + 6 * PAGE).offset, 7 * PAGE);
+    var r = LvmRun { ..default };
+    assert_eq(lvm_find(1, A + 5 * PAGE, inout r), MISSING);
+    done(1, lvm_mmap(1, mapping(17, A, 7 * PAGE)));
+    assert_eq(lvm_count(1), 2i64);
+    assert_eq(lvm_run(1, 1, inout r), 0i64);
+    assert_eq(r.offset, 8 * PAGE);
+    close(1, 2);
+}
+@test
+fn canonical_and_overflow() can(Alloc, Panic, LockLevel <= 1) {
+    create(2);
+    assert_eq(lvm_mmap(2, mapping(1, 0, PAGE)), NOMEM);
+    assert_eq(lvm_mmap(2, mapping(1, TOP - PAGE, PAGE + 1)), NOMEM);
+    assert_eq(lvm_mmap(2, mapping(1, A + 1, PAGE)), INVALID);
+    assert_eq(lvm_mmap(2, mapping(1, A, u64.MAX)), NOMEM);
+    assert_eq(lvm_mmap(2, LvmMap { len: PAGE, kind: REGULAR, object: 1, id: 1, flags: PRIVATE, offset: u64.MAX - 4095, ..default }), OVERFLOW);
+    done(2, lvm_mmap(2, mapping(1, TOP - PAGE, PAGE)));
+    assert_eq(lvm_munmap(2, TOP, 0), INVALID);
+    close(2, 1);
+}
+@test
+fn protect_coalesces_and_blocks_holes() can(Alloc, Panic, LockLevel <= 1) {
+    create(3);
+    done(3, lvm_mmap(3, mapping(1, A, 5 * PAGE)));
+    done(3, lvm_mprotect(3, A + PAGE + 7, PAGE, 0));
+    assert_eq(lvm_count(3), 3i64);
+    assert_eq(touch(3, A + PAGE, 1).kind, DECLINE);
+    assert_eq(lvm_mprotect(3, A, 6 * PAGE, 1), NOMEM);
+    assert_eq(at(3, A).prot, 3u32);
+    assert_eq(lvm_mprotect(3, A + PAGE, 2 * PAGE, 5), 0i64);
+    assert_eq(action(3, 0).access, 5u32);
+    done(3, 0);
+    assert_eq(lvm_mprotect(3, A + PAGE, 2 * PAGE, 7), 0i64);
+    assert_eq(action(3, 0).access, 3u32);
+    done(3, 0);
+    done(3, lvm_mprotect(3, A, 5 * PAGE, 3));
+    assert_eq(lvm_count(3), 1i64);
+    close(3, 1);
+}
+@test
+fn remap_growth_move_and_shrink() can(Alloc, Panic, LockLevel <= 1) {
+    create(4);
+    done(4, lvm_mmap(4, mapping(1, A, 2 * PAGE)));
+    assert_eq(lvm_mremap(4, A, 2 * PAGE, 3 * PAGE, 0, 0, 0), A as i64);
+    done(4, 0);
+    done(4, lvm_mmap(4, mapping(2, A + 3 * PAGE, PAGE)));
+    assert_eq(lvm_mremap(4, A, 3 * PAGE, 4 * PAGE, 0, 0, 0), NOMEM);
+    assert_eq(lvm_mremap(4, A, 3 * PAGE, 4 * PAGE, 2, 2 * A, 3), INVALID);
+    assert_eq(lvm_mremap(4, A, 3 * PAGE, 4 * PAGE, 3, A + PAGE, 3), INVALID);
+    assert_eq(lvm_mremap(4, A, 3 * PAGE, 4 * PAGE, 3, 2 * A, 3), (2 * A) as i64);
+    assert_eq(action(4, 1).op, COPY);
+    assert_eq(action(4, 1).source, A);
+    done(4, 0);
+    done(4, lvm_mremap(4, 2 * A, 4 * PAGE, PAGE, 0, 0, 0));
+    assert_eq(at(4, 2 * A).end, 2 * A + PAGE);
+    assert_eq(lvm_mremap(4, A, PAGE, PAGE, 0, 0, 0), FAULT);
+    close(4, 2);
+}
+@test
+fn maymove_preserves_lazy_gaps() can(Alloc, Panic, LockLevel <= 1) {
+    create(5);
+    done(5, lvm_mmap(5, mapping(1, A, 2 * HUGE)));
+    done(5, lvm_mmap(5, mapping(2, A + 2 * HUGE, PAGE)));
+    assert_eq(touch(5, A, 512).kind, LARGE);
+    let dst = lvm_mremap(5, A, 2 * HUGE, 3 * HUGE, 1, 0, 3);
+    done(5, dst);
+    assert_eq(at(5, dst as u64).state, PRESENT);
+    assert_eq(at(5, (dst as u64) + HUGE).state, LAZY);
+    close(5, 2);
+}
+@test
+fn heap_growth_and_shrink() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(lvm_create(6, LvmBounds { low: PAGE, high: TOP, heap: A, limit: A + 3 * HUGE, heap_id: 17 }, 1), 0i64);
+    assert_eq(lvm_brk(6, A + 1), (A + 1) as i64);
+    assert_eq(action(6, 0).len, HUGE);
+    done(6, 0);
+    done(6, lvm_brk(6, A + HUGE + 1));
+    done(6, lvm_brk(6, A + 2));
+    assert_eq(at(6, A).end, A + 2 * HUGE);
+    done(6, lvm_brk(6, TOP));
+    assert_eq(lvm_break_value(6), (A + 2) as i64);
+    close(6, 1);
+}
+@test
+fn huge_and_base_faults() can(Alloc, Panic, LockLevel <= 1) {
+    create(7);
+    done(7, lvm_mmap(7, mapping(9, A, 3 * HUGE)));
+    let f = touch(7, A + 123, 512);
+    assert(f.huge && f.addr == A && f.len == HUGE);
+    assert_eq(touch(7, A, 1).kind, READY);
+    let b = touch(7, A + HUGE + 17 * PAGE + 3, 1);
+    assert(b.kind == BASE && b.addr == A + HUGE + 17 * PAGE && b.len == PAGE);
+    done(7, lvm_madvise(7, A + 2 * HUGE, HUGE, 15));
+    assert_eq(touch(7, A + 2 * HUGE, 512).len, 64 * PAGE);
+    close(7, 1);
+}
+@test
+fn private_file_alias_and_eof() can(Alloc, Panic, LockLevel <= 1) {
+    create(8);
+    let m = LvmMap { addr: A, len: 4 * HUGE, id: 1, kind: IMMUTABLE, object: 555, flags: PRIVATE, prot: 5, file_len: 2 * HUGE + 37, ..default };
+    done(8, lvm_mmap(8, m));
+    let chunks = [0u64, HUGE, 2 * HUGE, u64.MAX, HUGE, HUGE, 5 * HUGE, u64.MAX];
+    var f = LvmFault { ..default };
+    assert_eq(lvm_fault(8, A + HUGE, chunks[..], 0, inout f), FILE as i64);
+    assert(f.huge && f.len == 2 * HUGE && f.addr == A);
+    done(8, 0);
+    assert_eq(at(8, A).state, ALIAS);
+    assert_eq(lvm_mprotect(8, A + PAGE, PAGE, 3), 0i64);
+    assert_eq(action(8, 0).op, COW);
+    assert_eq(action(8, 0).offset, PAGE);
+    done(8, 0);
+    done(8, lvm_mprotect(8, A + 2 * HUGE, 2 * HUGE, 3));
+    let p = touch(8, A + 2 * HUGE, 128);
+    assert(p.kind == COPY_FILE && p.bytes == 37 && p.len == 128 * PAGE);
+    let eof = touch(8, A + 3 * HUGE, 1);
+    assert(eof.bytes == 0 && eof.len == PAGE);
+    close(8, 1);
+}
+@test
+fn shared_memfd_flush_is_clipped() can(Alloc, Panic, LockLevel <= 1) {
+    create(9);
+    let m = LvmMap { addr: A, len: PAGE + 91, id: 2, kind: MEMFD, object: 77, offset: 3 * PAGE, flags: SHARED, prot: 3, file_len: 5 * PAGE };
+    assert_eq(lvm_mmap(9, m), A as i64);
+    assert_eq(action(9, 1).op, SHARE);
+    done(9, 0);
+    assert_eq(lvm_msync(9, A + PAGE, 1), 0i64);
+    let e = action(9, 0);
+    assert(e.op == FLUSH && e.object == 77 && e.offset == 4 * PAGE && e.len == 91);
+    done(9, 0);
+    assert_eq(lvm_munmap(9, A, 2 * PAGE), 0i64);
+    assert_eq(action(9, 0).len, PAGE + 91);
+    assert_eq(action(9, 1).op, UNMAP);
+    assert_eq(action(9, 2).op, RELEASE);
+    done(9, 0);
+    close(9, 0);
+}
+@test
+fn discard_and_rearm() can(Alloc, Panic, LockLevel <= 1) {
+    create(10);
+    done(10, lvm_mmap(10, mapping(1, A, 3 * HUGE)));
+    for i in 0u64..3u64 { let _ = touch(10, A + i * HUGE, 512); }
+    assert_eq(lvm_madvise(10, A, PAGE, 4), 0i64);
+    assert_eq(action(10, 0).op, ZERO);
+    done(10, 0);
+    done(10, lvm_madvise(10, A, 3 * HUGE, 8));
+    assert_eq(at(10, A).state, DISCARDABLE);
+    assert_eq(lvm_madvise(10, A, 3 * HUGE, 4), 0i64);
+    assert_eq(action(10, 0).op, UNMAP);
+    done(10, 0);
+    done(10, lvm_madvise(10, A, 3 * HUGE, 14));
+    assert_eq(touch(10, A, 512).kind, LARGE);
+    close(10, 1);
+}
+@test
+fn failed_allocation_keeps_live_state() can(Alloc, Panic, LockLevel <= 1) {
+    create(11);
+    done(11, lvm_mmap(11, mapping(1, A, HUGE)));
+    let empty = [0u64; 1];
+    var f = LvmFault { ..default };
+    assert_eq(lvm_fault(11, A, empty[0..0], 0, inout f), NOMEM);
+    assert_eq(lvm_mmap(11, mapping(2, A, PAGE)), A as i64);
+    assert_eq(lvm_munmap(11, A, HUGE), BUSY);
+    assert_eq(lvm_finish(11, false), 0i64);
+    assert_eq(lvm_count(11), 1i64);
+    assert_eq(at(11, A).state, LAZY);
+    assert_eq(touch(11, A, 512).kind, LARGE);
+    close(11, 1);
+}
+@test
+fn cache_lifetime_across_processes() can(Alloc, Panic, LockLevel <= 1) {
+    create(12); create(13);
+    var k = LvmKey { ino: 8, file_len: 5 * PAGE, kind: RO, len: 3 * PAGE, sec: -1, ..default };
+    var v = LvmEntry { id: 89, base: A, ..default };
+    assert_eq(lvm_cache_publish(k, v), 0i64);
+    assert_eq(lvm_cache_publish(k, v), EXISTS);
+    done(12, lvm_attach_ro(12, k)); done(13, lvm_attach_ro(13, k));
+    assert_eq(lvm_attach_ro(13, k), EXISTS);
+    assert_eq(lvm_mprotect(12, A, PAGE, 3), DENIED);
+    done(12, lvm_munmap(12, A + PAGE, PAGE));
+    assert_eq(lvm_count(12), 2i64);
+    k.kind = IMMUTABLE; k.len = 0;
+    v.id = 90; v.patched = true;
+    assert_eq(lvm_cache_publish(k, v), 0i64);
+    assert_eq(lvm_cache_lookup(k, inout v), 0i64);
+    assert(v.patched);
+    var short = [0u64; 1];
+    assert_eq(lvm_cache_evict(8, short.as_mut_slice()), RANGE);
+    var ids = [0u64; 2];
+    assert_eq(lvm_cache_evict(8, ids.as_mut_slice()), 2i64);
+    assert_eq(lvm_cache_lookup(k, inout v), MISSING);
+    assert_eq(at(13, A + PAGE).id, 89u64);
+    close(12, 1); close(13, 1);
+}
+@test
+fn stack_pool_checks_cpu_and_dirty_depth() can(Alloc, Panic, LockLevel <= 1) {
+    create(14);
+    done(14, lvm_stack(14, A, 54, false));
+    var ids = [0u64; 2];
+    assert_eq(lvm_destroy(14, 8, ids.as_mut_slice()), 0i64);
+    var v = LvmEntry { ..default };
+    assert_eq(lvm_stack_take(1, inout v), MISSING);
+    assert_eq(lvm_stack_take(4, inout v), 0i64);
+    create(15);
+    assert_eq(lvm_stack(15, v.base, v.id, true), A as i64);
+    let e = action(15, 0);
+    assert(e.op == ZERO && e.addr == A + STACK - INITIAL && e.len == INITIAL);
+    done(15, 0);
+    assert_eq(touch(15, A, 512).kind, BASE);
+    assert_eq(lvm_destroy(15, 8, ids.as_mut_slice()), 1i64);
+    assert_eq(ids[0], 54u64);
+    create(16);
+    done(16, lvm_stack(16, A, 55, false));
+    assert_eq(lvm_note_cpus(16, 2), 0i64);
+    assert_eq(lvm_destroy(16, 8, ids.as_mut_slice()), 1i64);
+    assert_eq(lvm_stack_take(0, inout v), MISSING);
+}
+@test
+fn empty_tmpfs_demand_and_short_exit() can(Alloc, Panic, LockLevel <= 1) {
+    create(17);
+    done(17, lvm_mmap(17, LvmMap { addr: A, id: 1, object: 4, len: HUGE, flags: SHARED, kind: EMPTY_TMPFS, prot: 3, ..default }));
+    assert_eq(touch(17, A, 512).kind, LARGE);
+    done(17, lvm_mmap(17, mapping(2, A + HUGE, PAGE)));
+    var ids = [0u64; 1];
+    assert_eq(lvm_destroy(17, 0, ids.as_mut_slice()), RANGE);
+    close(17, 2);
+}
+@test
+fn cached_anon_zero_and_pressure() can(Alloc, Panic, LockLevel <= 1) {
+    create(18);
+    done(18, lvm_mmap(18, mapping(1, A, 2 * HUGE)));
+    let _ = touch(18, A, 512);
+    assert_eq(lvm_munmap_budget(18, A, 2 * HUGE, 100 * HUGE, 30 * HUGE), 0i64);
+    assert_eq(action(18, 0).op, PARK);
+    done(18, 0);
+    assert_eq(lvm_count(18), 0i64);
+    assert_eq(lvm_reservations(18), 1i64);
+    var m = mapping(2, 0, 2 * HUGE);
+    m.flags = ANON | PRIVATE;
+    assert_eq(lvm_mmap(18, m), A as i64);
+    let z = action(18, 0);
+    assert(z.op == ZERO && z.id == 1 && z.len == HUGE);
+    done(18, 0);
+    assert_eq(at(18, A + HUGE).state, LAZY);
+    done(18, lvm_munmap_budget(18, A, 2 * HUGE, 100 * HUGE, 30 * HUGE));
+    assert_eq(lvm_drain(18), 0i64);
+    assert_eq(action(18, 0).id, 1u64);
+    assert_eq(lvm_finish(18, false), 0i64);
+    assert_eq(lvm_reservations(18), 1i64);
+    done(18, lvm_drain(18));
+    done(18, lvm_mmap(18, mapping(3, A, PAGE)));
+    done(18, lvm_munmap_budget(18, A, PAGE, 100 * HUGE, 25 * HUGE));
+    close(18, 0);
+}
+@test
+fn partial_cluster_and_empty_sync() can(Alloc, Panic, LockLevel <= 1) {
+    create(19);
+    done(19, lvm_mmap(19, mapping(1, A, 5 * HUGE + 37 * PAGE)));
+    let f = touch(19, A + 5 * HUGE + 16 * PAGE, 8);
+    assert(f.addr == A + 5 * HUGE + 16 * PAGE && f.len == 4 * PAGE);
+    done(19, lvm_mmap(19, LvmMap { addr: 8 * A, id: 2, len: 4 * PAGE, object: 2, flags: SHARED, kind: MEMFD, prot: 3, ..default }));
+    assert_eq(lvm_msync(19, 8 * A + PAGE, 0), 0i64);
+    var e = LvmEffect { ..default };
+    assert_eq(lvm_effect(19, 0, inout e), MISSING);
+    done(19, 0);
+    close(19, 2);
+}
+@test
+fn clean_alias_overlay_and_private_write() can(Alloc, Panic, LockLevel <= 1) {
+    create(20);
+    var m = LvmMap { addr: A, len: 2 * HUGE, id: 77, kind: IMMUTABLE, object: 33, flags: PRIVATE, prot: 1, file_len: 2 * HUGE, ..default };
+    done(20, lvm_mmap(20, m));
+    let chunks = [0u64, 2 * HUGE, 4 * HUGE, u64.MAX];
+    var f = LvmFault { ..default };
+    done(20, lvm_fault(20, A, chunks[..], 0, inout f));
+    m.addr = A + PAGE; m.len = PAGE; m.offset = PAGE; m.flags |= FIXED; m.prot = 5;
+    assert_eq(lvm_mmap(20, m), m.addr as i64);
+    assert_eq(action(20, 0).access, 5u32);
+    done(20, 0);
+    assert_eq(at(20, m.addr).state, ALIAS);
+    m.prot = 3;
+    assert_eq(lvm_mmap(20, m), m.addr as i64);
+    assert_eq(action(20, 0).op, COW);
+    done(20, 0);
+    assert_eq(at(20, m.addr).state, PRESENT);
+    close(20, 1);
+}
+@test
+fn memfd_bytes_and_zero_tail() can(Panic) {
+    var file = [1u8, 2u8, 3u8, 4u8];
+    var view = [99u8; 6];
+    assert_eq(lvm_fill(file[..], 2, view.as_mut_slice()), 2usize);
+    assert(view[0] == 3 && view[1] == 4 && view[2] == 0 && view[5] == 0);
+    view[0] = 45; view[1] = 56;
+    let e = LvmEffect { op: FLUSH, kind: MEMFD, offset: 2, len: PAGE, ..default };
+    assert_eq(lvm_flush_memfd(e, view[..], file.as_mut_slice()), 2i64);
+    assert(file[1] == 2 && file[2] == 45 && file[3] == 56);
+    assert_eq(lvm_fill(file[..], u64.MAX, view.as_mut_slice()), 0usize);
+    assert(view[0] == 0 && view[1] == 0);
+}
+@test
+fn dirty_free_and_stack_bounds() can(Alloc, Panic, LockLevel <= 1) {
+    create(21);
+    done(21, lvm_mmap(21, mapping(1, A, 2 * PAGE)));
+    done(21, lvm_madvise(21, A, 2 * PAGE, 8));
+    done(21, lvm_reclaim(21, A, PAGE, true));
+    done(21, lvm_reclaim(21, A + PAGE, PAGE, false));
+    assert_eq(touch(21, A, 1).kind, READY);
+    assert_eq(touch(21, A + PAGE, 1).kind, BASE);
+    done(21, lvm_stack(21, 2 * A, 2, false));
+    var bounds = [0u64; 2];
+    assert_eq(lvm_stack_bounds(21, 2 * A + STACK, 4096, bounds.as_mut_slice()), 0i64);
+    assert(bounds[0] == 2 * A && bounds[1] == 2 * A + STACK);
+    close(21, 2);
+}
+
+@test
+fn executable_heap_requires_separate_write_phase() can(Alloc, Panic, LockLevel <= 1) {
+    create(45);
+    var m = mapping(1, A, 65536);
+    m.prot = 7;
+    assert_eq(lvm_mmap(45, m), DENIED);
+    assert_eq(lvm_count(45), 0i64);
+    m.prot = 3;
+    done(45, lvm_mmap(45, m));
+    done(45, lvm_mprotect(45, A, 65536, 5));
+    assert_eq(at(45, A).prot, 5u32);
+    close(45, 1);
+}

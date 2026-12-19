@@ -1,0 +1,5 @@
+import files.{ RangeLock };
+fn duplicate(own l: RangeLock) {
+    (move l).dispose();
+    (move l).dispose();
+}

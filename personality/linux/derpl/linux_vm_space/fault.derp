@@ -1,0 +1,134 @@
+import model.{ LvmRun, HUGE, PAGE, LAZY, IMMUTABLE, access, aligned, down, rounded, INVALID, NOMEM, bytes_left };
+
+pub const DECLINE: u32 = 0;
+pub const READY: u32 = 1;
+pub const LARGE: u32 = 2;
+pub const BASE: u32 = 3;
+pub const FILE: u32 = 4;
+pub const COPY_FILE: u32 = 5;
+
+@repr(C)
+pub struct LvmFault {
+    pub kind: u32 = 0, pub access: u32 = 0, pub page: u64 = 0, pub lo: u64 = 0, pub hi: u64 = 0,
+    pub addr: u64 = 0, pub len: u64 = 0, pub id: u64 = 0, pub object: u64 = 0,
+    pub offset: u64 = 0, pub bytes: u64 = 0, pub huge: bool = false, pub small: bool = false,
+}
+pub linear struct LazyFaultPlan { value: LvmFault }
+impl LazyFaultPlan {
+    pub fn take(own self) -> LvmFault {
+        let LazyFaultPlan { value } = move self;
+        return value;
+    }
+}
+
+struct Chunk { lo: u64, hi: u64, phys: u64, delta: u64 }
+fn chunk(s: Slice[u64], i: usize) -> Chunk {
+    return Chunk { lo: s[i], hi: s[i] + s[i + 1], phys: s[i + 2], delta: s[i + 3] };
+}
+// Each row holds file offset, length, physical start and VA delta modulo 2 MiB.
+// The ordinary file layout uses u64.MAX. Shifted segments override it.
+fn validate(s: Slice[u64]) -> Result[(), i64] {
+    ensure(s.len() % 4 == 0, INVALID);
+    var i = 0usize;
+    while i < s.len() {
+        let n = s[i + 1];
+        ensure(n > 0 && aligned(n) && aligned(s[i]) && aligned(s[i + 2]), INVALID);
+        ensure(s[i] <= u64.MAX - n && s[i + 2] <= u64.MAX - n, INVALID);
+        ensure(s[i + 3] == u64.MAX || s[i + 3] < HUGE, INVALID);
+        i += 4;
+    }
+    return Ok(());
+}
+fn locate(s: Slice[u64], off: u64, delta: u64) -> Option[Chunk] {
+    var ordinary: Option[Chunk] = None;
+    var limit = u64.MAX;
+    var i = 0usize;
+    while i < s.len() {
+        let c = chunk(s, i);
+        if c.delta == delta && c.lo > off { limit = min(limit, c.lo); }
+        if c.lo <= off && off < c.hi {
+            if c.delta == delta { return Some(c); }
+            if c.delta == u64.MAX { ordinary = Some(c); }
+        }
+        i += 4;
+    }
+    var c = try ordinary;
+    c.hi = min(c.hi, limit);
+    return Some(c);
+}
+fn can_alias(s: Slice[u64], va: u64, off: u64, delta: u64, layout: u64) -> bool {
+    let c = match locate(s, off, delta) { Some(v) => v, None => return false };
+    return c.delta == layout && va % HUGE == 0 && c.hi - off >= HUGE && (c.phys + (off - c.lo)) % HUGE == 0;
+}
+fn cluster(a: LvmRun, page: u64, step: u64) -> u64 { return a.base + ((page - a.base) & (~(step - 1))); }
+fn file_plan(a: LvmRun, inout f: LvmFault, s: Slice[u64], budget: u64) -> Result[(), i64] {
+    try validate(s);
+    let off = a.offset + (f.page - a.start);
+    let eof = try rounded(a.file_len, INVALID);
+    let delta = (f.page % HUGE + HUGE - off % HUGE) % HUGE;
+    if f.access != 3 && off < eof {
+        if let Some(c) = locate(s, off, delta) {
+            let last = min(eof, a.offset + (a.end - a.start));
+            let hi = a.start + (last - a.offset);
+            let low = a.start + (max(c.lo, a.offset) - a.offset);
+            let high = a.start + (min(c.hi, last) - a.offset);
+            let h = cluster(a, f.page, HUGE);
+            f.kind = FILE;
+            if a.huge && h >= low && h + HUGE <= high && can_alias(s, h, a.offset + (h - a.start), delta, c.delta) {
+                var left = h;
+                var right = h + HUGE;
+                while right + HUGE <= hi && right - left < 32 * HUGE && can_alias(s, right, a.offset + (right - a.start), delta, c.delta) {
+                    right += HUGE;
+                }
+                while left >= a.start + HUGE && right - left < 32 * HUGE && can_alias(s, left - HUGE, a.offset + (left - HUGE - a.start), delta, c.delta) {
+                    left -= HUGE;
+                }
+                f.addr = left; f.len = right - left; f.huge = true;
+            } else {
+                f.addr = max(low, cluster(a, f.page, 256 * PAGE));
+                f.len = min(high - f.addr, 256 * PAGE);
+            }
+            return Ok(());
+        }
+    }
+    ensure(budget > 0, NOMEM);
+    f.kind = COPY_FILE;
+    f.addr = max(a.start, cluster(a, f.page, 128 * PAGE));
+    f.len = min(a.end - f.addr, 128 * PAGE);
+    if f.len / PAGE > budget { f.addr = f.page; f.len = PAGE; }
+    return Ok(());
+}
+
+pub fn plan(a: LvmRun, addr: u64, chunks: Slice[u64], pages: u64) -> Result[LazyFaultPlan, i64] {
+    var f = LvmFault { page: down(addr, PAGE), id: a.id, access: access(a.prot), object: a.object, ..default };
+    if addr < a.start || addr >= a.end || a.prot == 0 { return Ok(LazyFaultPlan { value: f }); }
+    if a.state != LAZY { f.kind = READY; return Ok(LazyFaultPlan { value: f }); }
+    f.lo = a.start; f.hi = a.end;
+    if a.kind == IMMUTABLE {
+        try file_plan(a, inout f, chunks, pages);
+        f.offset = a.offset + (f.addr - a.start);
+        f.bytes = min(f.len, bytes_left(a.file_len, f.offset));
+    } else {
+        ensure(pages != 0, NOMEM);
+        let h = cluster(a, f.page, HUGE);
+        let eligible = a.huge && h >= a.start && h + HUGE <= a.end && h % HUGE == 0;
+        if eligible { f.lo = h; f.hi = h + HUGE; }
+        if eligible && pages >= HUGE / PAGE {
+            f.kind = LARGE; f.addr = h; f.len = HUGE; f.huge = true;
+        } else {
+            f.kind = BASE;
+            f.small = !a.huge || eligible;
+            let step = if f.small { 64 * PAGE } else { 256 * PAGE };
+            f.addr = max(f.lo, cluster(a, f.page, step));
+            f.len = min(step, f.hi - f.addr);
+            while f.len / PAGE > pages {
+                f.len = (f.len / PAGE / 2) * PAGE;
+                if f.page >= f.addr + f.len {
+                    f.addr = max(f.lo, cluster(a, f.page, f.len));
+                    if f.addr + f.len > f.hi { f.addr = f.page; f.len = PAGE; }
+                }
+            }
+        }
+    }
+    return Ok(LazyFaultPlan { value: f });
+}

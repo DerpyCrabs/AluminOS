@@ -1,0 +1,465 @@
+import std.alloc.str.{ StrBuf };
+import c_abi.{ TmpfsPath, TmpfsBytes, ltmpfs_reset, ltmpfs_shutdown, ltmpfs_strip_tmpfs_prefix, ltmpfs_open, ltmpfs_close_handle, ltmpfs_lookup, ltmpfs_access, ltmpfs_stat, ltmpfs_fstat, ltmpfs_mkdir, ltmpfs_rmdir, ltmpfs_unlink, ltmpfs_link, ltmpfs_symlink, ltmpfs_readlink, ltmpfs_rename, ltmpfs_readdir, ltmpfs_chmod, ltmpfs_chown, ltmpfs_utimens, ltmpfs_fchmod, ltmpfs_fchown, ltmpfs_futimens, ltmpfs_set_size, ltmpfs_total_bytes, ltmpfs_content_gen };
+import inodes.{ TmpfsTime, TmpfsStat, TMPFS_ROOT_INO, S_IFREG, S_IFDIR, S_IFLNK, ENOENT, EBADF, EBUSY, EINVAL, EXDEV, ELOOP, EEXIST, ENOTDIR, EISDIR, ENOTEMPTY, ERANGE };
+import ops.{ TmpfsOpenResult, TmpfsDirEntry, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_DIRECTORY, O_TRUNC, RENAME_EXCHANGE, RENAME_NOREPLACE };
+
+fn path(s: Slice[u8]) -> TmpfsPath {
+    return TmpfsPath { data: if s.len() == 0 { null_mut::[u8]() as *u8 } else { trust(RawPtr) { raw_ptr(s[0]) } }, len: s.len() };
+}
+fn empty() -> TmpfsBytes {
+    return TmpfsBytes { data: null_mut::[u8](), capacity: 0, len: 0, external: false };
+}
+fn time(n: i64) -> TmpfsTime { return TmpfsTime { sec: n, nsec: n + 1 }; }
+fn blank() -> TmpfsStat {
+    return TmpfsStat { dev: 0, ino: 0, nlink: 0, mode: 0, uid: 0, gid: 0, size: 0, blksize: 0, blocks: 0, atime: time(0), mtime: time(0), ctime: time(0) };
+}
+fn info(s: Slice[u8]) -> TmpfsStat can(Alloc, Panic, LockLevel <= 1) {
+    var st = blank();
+    var b = empty();
+    assert_eq(ltmpfs_stat(path(s), true, inout st, inout b), 0i64);
+    return st;
+}
+fn open(s: Slice[u8], flags: u32) -> TmpfsOpenResult can(Alloc, LockLevel <= 1) {
+    var b = empty();
+    return ltmpfs_open(path(s), flags, 0xffff, 31, 42, time(1), inout b);
+}
+fn file(s: Slice[u8]) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    let r = open(s, O_CREAT | O_EXCL);
+    assert_eq(r.error, 0i64);
+    assert(r.created && !r.truncated);
+    assert_eq(ltmpfs_close_handle(r.handle_id).error, 0i64);
+    return r.ino;
+}
+fn dir(s: Slice[u8]) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    var b = empty();
+    assert_eq(ltmpfs_mkdir(path(s), 493, 5, 6, time(2), inout b).error, 0i64);
+    return info(s).ino;
+}
+fn sym(target: Slice[u8], s: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+    var b = empty();
+    assert_eq(ltmpfs_symlink(path(target), path(s), 11, 12, time(3), inout b).error, 0i64);
+}
+fn rename(src: Slice[u8], dst: Slice[u8], flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    var b = empty();
+    return ltmpfs_rename(path(src), path(dst), flags, time(8), inout b).error;
+}
+fn check_bytes(b: TmpfsBytes, s: Slice[u8]) can(Panic) {
+    assert_eq(b.len, s.len());
+    let data = trust(RawPtr) { slice_from_raw(b.data as *u8, b.len) };
+    for i in 0usize..s.len() { assert_eq(data[i], s[i]); }
+}
+
+@test
+fn aliases_and_normalization() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var offset = 0usize;
+    var n = 0usize;
+    assert_eq(ltmpfs_strip_tmpfs_prefix(path("/tmp"), inout offset, inout n), 0i64);
+    assert_eq(n, 0usize);
+    assert_eq(ltmpfs_strip_tmpfs_prefix(path("/native/linux/tmp/obj///"), inout offset, inout n), 0i64);
+    assert_eq(offset, 18usize);
+    assert_eq(n, 3usize);
+    assert_eq(ltmpfs_strip_tmpfs_prefix(path("/tmpx/obj"), inout offset, inout n), EXDEV);
+    assert_eq(ltmpfs_strip_tmpfs_prefix(path("/var/tmp2"), inout offset, inout n), EXDEV);
+    let st = info("/tmp");
+    assert_eq(st.ino, TMPFS_ROOT_INO);
+    assert_eq(st.mode, S_IFDIR | 0x3ff);
+    assert_eq(st.dev, 32u64);
+    assert_eq(st.nlink, 2u64);
+    assert_eq(st.size, 4096u64);
+    assert_eq(st.blocks, 8u64);
+    assert_eq(st.uid, 1000u32);
+    let a = dir("/usr/tmp/a");
+    assert_eq(a, TMPFS_ROOT_INO + 1);
+    let x = file("/tmp/a/f");
+    assert_eq(info("/native/linux/tmp///a/.././a//f/").ino, x);
+    assert_eq(info("/var/tmp/../../a").ino, a);
+    assert_eq(info("a/f").ino, x);
+    assert_eq(info("//var//./tmp/a/f").ino, x);
+    sym("/native//linux/./tmp/a/f", "slashes");
+    assert_eq(info("slashes").ino, x);
+    assert_eq(open("a/f/..", 0).error, ENOTDIR);
+    assert_eq(open("missing/../a", 0).error, ENOENT);
+}
+
+@test
+fn creation_modes_and_truncation() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    assert_eq(open("f", O_RDONLY).error, ENOENT);
+    assert_eq(open("f", O_CREAT | O_DIRECTORY).error, ENOTDIR);
+    let f = file("f");
+    assert_eq(open("f", O_CREAT | O_EXCL).error, EEXIST);
+    assert_eq(open("f", O_DIRECTORY).error, ENOTDIR);
+    assert_eq(open("", O_CREAT | O_EXCL).error, EEXIST);
+    assert_eq(open("", O_WRONLY).error, EISDIR);
+    let _ = dir("d");
+    assert_eq(open("d", O_RDWR).error, EISDIR);
+    assert_eq(open("d", O_TRUNC).error, EISDIR);
+    assert_eq(ltmpfs_set_size(f, 513, time(4)), 0i64);
+    let st = info("f");
+    assert_eq(st.mode, S_IFREG | 4095);
+    assert_eq(st.uid, 31u32);
+    assert_eq(st.gid, 42u32);
+    assert_eq(st.blksize, 4096u64);
+    assert_eq(st.blocks, 2u64);
+    assert_eq(st.mtime.sec, 4i64);
+    assert_eq(st.atime.sec, 1i64);
+    assert_eq(ltmpfs_total_bytes(), 513u64);
+    let reader = open("f", O_TRUNC | O_RDONLY);
+    assert(!reader.truncated && !reader.created);
+    assert_eq(info("f").size, 513u64);
+    let writer = open("f", O_TRUNC | O_RDWR);
+    assert(writer.truncated && !writer.created);
+    assert_eq(writer.ino, f);
+    assert_eq(info("f").size, 0u64);
+    assert_eq(ltmpfs_total_bytes(), 0u64);
+    var gen = 0u64;
+    assert_eq(ltmpfs_content_gen(f, inout gen), 0i64);
+    assert_eq(gen, 3u64);
+}
+
+@test
+fn hardlinks_and_last_close() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    var st = blank();
+    let a = open("a", O_RDWR | O_CREAT);
+    assert_eq(ltmpfs_link(path("a"), path("b"), time(5), inout b).error, 0i64);
+    assert_eq(ltmpfs_link(path("a"), path("b"), time(5), inout b).error, EEXIST);
+    assert_eq(ltmpfs_link(path(""), path("c"), time(5), inout b).error, EISDIR);
+    let second = open("b", O_RDONLY);
+    assert_eq(second.ino, a.ino);
+    assert(second.handle_id != a.handle_id);
+    assert_eq(info("a").nlink, 2u64);
+    assert_eq(info("b").ctime.sec, 5i64);
+    assert_eq(ltmpfs_set_size(a.ino, 900, time(5)), 0i64);
+    assert_eq(ltmpfs_unlink(path("a"), time(6), inout b).reclaim_ino, 0u64);
+    assert_eq(info("b").nlink, 1u64);
+    assert_eq(ltmpfs_total_bytes(), 900u64);
+    assert_eq(ltmpfs_unlink(path("b"), time(7), inout b).reclaim_ino, 0u64);
+    assert_eq(ltmpfs_total_bytes(), 0u64);
+    assert_eq(ltmpfs_set_size(a.ino, 950, time(8)), 0i64);
+    assert_eq(ltmpfs_total_bytes(), 0u64);
+    assert_eq(ltmpfs_fstat(a.ino, inout st), 0i64);
+    assert_eq(st.nlink, 0u64);
+    assert_eq(st.size, 950u64);
+    let fresh = file("a");
+    assert(fresh > a.ino);
+    assert_eq(ltmpfs_close_handle(a.handle_id).reclaim_ino, 0u64);
+    assert_eq(ltmpfs_close_handle(a.handle_id).error, EBADF);
+    assert_eq(ltmpfs_close_handle(second.handle_id).reclaim_ino, a.ino);
+    assert_eq(ltmpfs_fstat(a.ino, inout st), ENOENT);
+    assert_eq(ltmpfs_unlink(path("a"), time(9), inout b).reclaim_ino, fresh);
+    assert_eq(ltmpfs_unlink(path("a"), time(9), inout b).error, ENOENT);
+}
+
+@test
+fn directory_lifecycle() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    let d = dir("d");
+    assert_eq(info("").nlink, 3u64);
+    assert_eq(info("").mtime.sec, 2i64);
+    assert_eq(info("").ctime.nsec, 3i64);
+    assert_eq(ltmpfs_mkdir(path("d"), 0, 0, 0, time(3), inout b).error, EEXIST);
+    assert_eq(ltmpfs_rmdir(path("/tmp"), time(4), inout b).error, EBUSY);
+    assert_eq(ltmpfs_rmdir(path("d/."), time(4), inout b).error, EINVAL);
+    assert_eq(ltmpfs_rmdir(path("d/.."), time(4), inout b).error, EINVAL);
+    assert_eq(ltmpfs_unlink(path("d"), time(4), inout b).error, EISDIR);
+    let f = file("d/f");
+    assert_eq(ltmpfs_rmdir(path("d/f"), time(4), inout b).error, ENOTDIR);
+    assert_eq(ltmpfs_rmdir(path("d"), time(4), inout b).error, ENOTEMPTY);
+    assert_eq(ltmpfs_unlink(path("d/f"), time(4), inout b).reclaim_ino, f);
+    let opened = open("d", O_DIRECTORY);
+    assert_eq(opened.ino, d);
+    assert_eq(ltmpfs_rmdir(path("d"), time(5), inout b).reclaim_ino, 0u64);
+    assert_eq(info("").nlink, 2u64);
+    var st = blank();
+    assert_eq(ltmpfs_fstat(d, inout st), 0i64);
+    assert_eq(st.nlink, 0u64);
+    assert_eq(ltmpfs_close_handle(opened.handle_id).reclaim_ino, d);
+    let e = dir("e");
+    assert_eq(ltmpfs_rmdir(path("e"), time(6), inout b).reclaim_ino, e);
+    assert_eq(ltmpfs_rmdir(path("e"), time(7), inout b).error, ENOENT);
+}
+
+@test
+fn symlink_resolution_and_creation() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var raw = [0u8; 128];
+    var b = empty();
+    b.data = trust(RawPtr) { raw_mut(inout raw[0]) };
+    b.capacity = raw.len();
+    let _ = dir("a");
+    let _ = dir("a/sub");
+    sym("a/sub", "via");
+    sym("../f", "a/sub/r");
+    sym("/usr/tmp/via/r", "abs");
+    assert_eq(open("abs", O_RDONLY).error, ENOENT);
+    assert_eq(open("abs", O_NOFOLLOW).error, ELOOP);
+    assert_eq(open("abs", O_NOFOLLOW | O_CREAT | O_EXCL).error, EEXIST);
+    let f = open("abs", O_CREAT | O_WRONLY);
+    assert(f.created && f.ino != 0);
+    assert_eq(info("a/f").ino, f.ino);
+    assert_eq(info("via/../f").ino, f.ino);
+    assert_eq(info("via/r").ino, f.ino);
+    var st = blank();
+    assert_eq(ltmpfs_stat(path("via/r"), false, inout st, inout b), 0i64);
+    assert_eq(st.mode, S_IFLNK | 511);
+    assert_eq(st.size, 4u64);
+    assert_eq(st.blocks, 0u64);
+    assert_eq(ltmpfs_readlink(path("via/r"), inout b), 0i64);
+    check_bytes(b, "../f");
+    assert_eq(ltmpfs_link(path("abs"), path("hard"), time(4), inout b).error, EISDIR);
+    assert_eq(ltmpfs_readlink(path("a/f"), inout b), EINVAL);
+    assert_eq(ltmpfs_unlink(path("via/r"), time(4), inout b).reclaim_ino, st.ino);
+    assert_eq(ltmpfs_access(path("abs"), inout b), ENOENT);
+    assert_eq(ltmpfs_access(path("a/f"), inout b), 0i64);
+}
+
+@test
+fn cross_mount_targets_and_short_buffers() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var raw = [0u8; 128];
+    var b = empty();
+    sym("/etc/dir", "external");
+    sym("external/child", "chain");
+    assert_eq(ltmpfs_access(path("chain/f"), inout b), ERANGE);
+    assert(b.external && b.len == 16);
+    b.data = trust(RawPtr) { raw_mut(inout raw[0]) };
+    b.capacity = raw.len();
+    let r = ltmpfs_open(path("chain/f"), O_CREAT, 0, 0, 0, time(2), inout b);
+    assert_eq(r.error, EXDEV);
+    assert(b.external && r.handle_id == 0);
+    check_bytes(b, "/etc/dir/child/f");
+    sym("../lib/./a", "relative");
+    assert_eq(ltmpfs_access(path("/var/tmp/relative/b"), inout b), EXDEV);
+    check_bytes(b, "/var/lib/a/b");
+    assert_eq(ltmpfs_access(path("/native/linux/tmp/relative"), inout b), EXDEV);
+    check_bytes(b, "/native/linux/lib/a");
+    let _ = dir("d");
+    sym("../../etc/conf", "d/e");
+    assert_eq(ltmpfs_access(path("d/e"), inout b), EXDEV);
+    check_bytes(b, "/etc/conf");
+    assert_eq(ltmpfs_readlink(path("external"), inout b), 0i64);
+    assert(!b.external);
+    check_bytes(b, "/etc/dir");
+    assert_eq(ltmpfs_rename(path("d"), path("/opt/d"), 0, time(4), inout b).error, EXDEV);
+    check_bytes(b, "/opt/d");
+    assert_eq(ltmpfs_access(path("d"), inout b), 0i64);
+}
+
+@test
+fn bounded_symlinks() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    sym("loop", "loop");
+    sym("two", "one");
+    sym("one", "two");
+    assert_eq(open("loop", O_CREAT).error, ELOOP);
+    assert_eq(open("one/f", 0).error, ELOOP);
+    assert_eq(open("two", O_CREAT | O_EXCL).error, EEXIST);
+    let x = file("0");
+    var a = StrBuf.new();
+    var b = StrBuf.new();
+    defer (move a).dispose();
+    defer (move b).dispose();
+    for i in 0u64..33u64 {
+        a.clear();
+        b.clear();
+        a.write_u64(i);
+        b.write_u64(i + 1);
+        sym(a.as_slice(), b.as_slice());
+    }
+    assert_eq(info("32").ino, x);
+    assert_eq(open("33", 0).error, ELOOP);
+    assert_eq(open("33", O_CREAT).error, ELOOP);
+}
+
+@test
+fn permissions_ownership_and_times() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    let f = file("file");
+    sym("file", "s");
+    assert_eq(ltmpfs_chmod(path("s"), 0xfabc, time(3), inout b), 0i64);
+    assert_eq(info("file").mode, S_IFREG | 0xabc);
+    assert_eq(ltmpfs_chown(path("s"), true, 90, 91, time(4), inout b), 0i64);
+    assert_eq(ltmpfs_chown(path("s"), false, 5, 6, time(5), inout b), 0i64);
+    var st = blank();
+    assert_eq(ltmpfs_stat(path("s"), false, inout st, inout b), 0i64);
+    assert_eq(st.uid, 5u32);
+    assert_eq(st.gid, 6u32);
+    assert_eq(ltmpfs_set_size(st.ino, 5, time(6)), EINVAL);
+    assert_eq(ltmpfs_set_size(TMPFS_ROOT_INO, 5, time(6)), EISDIR);
+    assert_eq(ltmpfs_utimens(path("file"), true, time(1), time(2), time(7), inout b), 0i64);
+    st = info("file");
+    assert_eq(st.uid, 90u32);
+    assert_eq(st.gid, 91u32);
+    assert_eq(st.atime.nsec, 2i64);
+    assert_eq(st.mtime.nsec, 3i64);
+    assert_eq(st.ctime.sec, 7i64);
+    assert_eq(ltmpfs_fchmod(f, 420, time(8)), 0i64);
+    assert_eq(ltmpfs_fchown(f, u32.MAX, 8, time(9)), 0i64);
+    assert_eq(ltmpfs_futimens(f, time(3), time(4), time(10)), 0i64);
+    assert_eq(ltmpfs_futimens(f, time(3), time(999999999), time(11)), EINVAL);
+    st = info("s");
+    assert_eq(st.uid, 90u32);
+    assert_eq(st.gid, 8u32);
+    assert_eq(st.mode, S_IFREG | 420);
+    assert_eq(st.mtime.sec, 4i64);
+    assert_eq(st.ctime.sec, 10i64);
+}
+
+@test
+fn rename_files_and_orphans() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    let a = file("a");
+    assert_eq(ltmpfs_link(path("a"), path("hard"), time(4), inout b).error, 0i64);
+    assert_eq(rename("a", "hard", 0), 0i64);
+    assert_eq(info("a").nlink, 2u64);
+    assert_eq(info("hard").ino, a);
+    assert_eq(rename("missing", "missing", 0), ENOENT);
+    assert_eq(rename("a", "a", 0), 0i64);
+    assert_eq(rename("a", "hard", RENAME_NOREPLACE), EEXIST);
+    assert_eq(rename("a", "other", RENAME_EXCHANGE), ENOENT);
+    assert_eq(rename("a", "other", 3), EINVAL);
+    let victim = file("other");
+    assert_eq(ltmpfs_set_size(victim, 500, time(6)), 0i64);
+    assert_eq(rename("a", "other", RENAME_NOREPLACE), EEXIST);
+    assert_eq(ltmpfs_rename(path("a"), path("other"), 0, time(7), inout b).reclaim_ino, victim);
+    assert_eq(ltmpfs_total_bytes(), 0u64);
+    assert_eq(info("other").ino, a);
+    assert_eq(open("a", 0).error, ENOENT);
+    let held = open("held", O_CREAT);
+    assert_eq(ltmpfs_rename(path("other"), path("held"), 0, time(8), inout b).reclaim_ino, 0u64);
+    var st = blank();
+    assert_eq(ltmpfs_fstat(held.ino, inout st), 0i64);
+    assert_eq(st.nlink, 0u64);
+    assert_eq(ltmpfs_close_handle(held.handle_id).reclaim_ino, held.ino);
+    assert_eq(info("held").ino, a);
+    let new = file("new");
+    assert_eq(ltmpfs_rename(path("new"), path("held"), 0, time(9), inout b).reclaim_ino, 0u64);
+    assert_eq(info("held").ino, new);
+    assert_eq(info("hard").nlink, 1u64);
+}
+
+@test
+fn rename_tree_and_exchange() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    let a = dir("a");
+    let child = dir("a/child");
+    let _ = dir("b");
+    let _ = dir("b/busy");
+    let f = file("b/busy/f");
+    sym("a/child", "via");
+    assert_eq(rename("a", "via/new", 0), EINVAL);
+    assert_eq(rename("a/child", "a", RENAME_EXCHANGE), EINVAL);
+    assert_eq(rename("a", "a/child", RENAME_EXCHANGE), EINVAL);
+    assert_eq(rename("a/child", "b/busy", 0), ENOTEMPTY);
+    assert_eq(rename("a/child", "b/busy/f", 0), ENOTDIR);
+    assert_eq(rename("b/busy/f", "a/child", 0), EISDIR);
+    assert_eq(rename("", "b", 0), EBUSY);
+    assert_eq(rename("a", "/tmp", 0), EBUSY);
+    assert_eq(info("a/child").ino, child);
+    assert_eq(info("b/busy/f").ino, f);
+    let empty_dir = dir("b/x");
+    assert_eq(ltmpfs_rename(path("a/child"), path("b/x"), 0, time(8), inout b).reclaim_ino, empty_dir);
+    assert_eq(info("b/x").ino, child);
+    assert_eq(info("a").nlink, 2u64);
+    assert_eq(info("b").nlink, 4u64);
+    assert_eq(info("b/x/..").ino, info("b").ino);
+    assert_eq(rename("b/x", "a/moved", RENAME_NOREPLACE), 0i64);
+    assert_eq(info("a/moved/..").ino, a);
+    assert_eq(info("a").nlink, 3u64);
+    assert_eq(info("b").nlink, 3u64);
+    assert_eq(rename("a/moved", "b/busy/f", RENAME_EXCHANGE), 0i64);
+    assert_eq(info("a/moved").ino, f);
+    assert_eq(info("a").nlink, 2u64);
+    assert_eq(info("b/busy/f").ino, child);
+    assert_eq(info("b/busy").nlink, 3u64);
+    assert_eq(info("b/busy/f/..").ino, info("b/busy").ino);
+    let _ = dir("b/busy/second");
+    assert_eq(rename("b/busy/second", "b/busy/f", 0), 0i64);
+    assert_eq(info("b/busy").nlink, 3u64);
+}
+
+@test
+fn directory_cursor_and_types() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var raw = [0u8; 32];
+    var b = empty();
+    let d = dir("d");
+    let f = file("d/file");
+    let sub = dir("d/sub");
+    sym("file", "d/sym");
+    var ent = TmpfsDirEntry { ino: 0, d_type: 0, next: 0 };
+    assert_eq(ltmpfs_readdir(d, 0, inout ent, inout b), ERANGE);
+    assert_eq(b.len, 1usize);
+    b.data = trust(RawPtr) { raw_mut(inout raw[0]) };
+    b.capacity = raw.len();
+    assert_eq(ltmpfs_readdir(f, 0, inout ent, inout b), ENOTDIR);
+    for i in 0usize..6usize {
+        assert_eq(ltmpfs_readdir(d, i, inout ent, inout b), 0i64);
+        if i == 0 { check_bytes(b, "."); assert_eq(ent.ino, d); }
+        if i == 1 { check_bytes(b, ".."); assert_eq(ent.ino, TMPFS_ROOT_INO); }
+        if i == 2 { check_bytes(b, "file"); assert_eq(ent.ino, f); assert_eq(ent.d_type, 8u8); }
+        if i == 3 { check_bytes(b, "sub"); assert_eq(ent.ino, sub); assert_eq(ent.d_type, 4u8); }
+        if i == 4 { check_bytes(b, "sym"); assert_eq(ent.d_type, 10u8); }
+        if i == 5 { assert_eq(ent.ino, 0u64); assert_eq(b.len, 0usize); }
+        else { assert_eq(ent.next, i + 1); }
+    }
+}
+
+@test
+fn reset_releases_live_and_unlinked_nodes() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    let a = open("keep", O_CREAT);
+    let _ = open("gone", O_CREAT);
+    assert_eq(ltmpfs_unlink(path("gone"), time(1), inout b).reclaim_ino, 0u64);
+    assert_eq(ltmpfs_set_size(a.ino, 4097, time(2)), 0i64);
+    ltmpfs_reset();
+    assert_eq(ltmpfs_total_bytes(), 0u64);
+    assert_eq(ltmpfs_access(path("keep"), inout b), ENOENT);
+    assert_eq(ltmpfs_close_handle(a.handle_id).error, EBADF);
+    assert_eq(info("").nlink, 2u64);
+    ltmpfs_shutdown();
+}
+
+@test
+fn scratch_files_and_handle_churn() can(Alloc, Panic, LockLevel <= 1) {
+    defer ltmpfs_shutdown();
+    var b = empty();
+    var name = StrBuf.new();
+    defer (move name).dispose();
+    let _ = dir("obj");
+    let n = 4096u64;
+    for i in 0u64..n {
+        name.clear();
+        name.append("obj/unit.");
+        name.write_u64(i);
+        let r = open(name.as_slice(), O_CREAT | O_EXCL | O_RDWR);
+        assert_eq(r.error, 0i64);
+        assert_eq(r.ino, TMPFS_ROOT_INO + 2 + i);
+        assert_eq(r.handle_id, i + 1);
+        assert_eq(ltmpfs_set_size(r.ino, 1, time(2)), 0i64);
+    }
+    assert_eq(ltmpfs_total_bytes(), n);
+    for j in 0u64..n {
+        let i = (j * 2377) % n;
+        name.clear();
+        name.append("obj/unit.");
+        name.write_u64(i);
+        var ino = 0u64;
+        assert_eq(ltmpfs_lookup(path(name.as_slice()), false, inout ino, inout b), 0i64);
+        assert_eq(ino, TMPFS_ROOT_INO + 2 + i);
+        assert_eq(ltmpfs_unlink(path(name.as_slice()), time(3), inout b).reclaim_ino, 0u64);
+        assert_eq(ltmpfs_close_handle(i + 1).reclaim_ino, ino);
+        assert_eq(ltmpfs_access(path(name.as_slice()), inout b), ENOENT);
+    }
+    assert_eq(ltmpfs_total_bytes(), 0u64);
+    assert_eq(ltmpfs_rmdir(path("obj"), time(4), inout b).error, 0i64);
+    assert_eq(file("new"), TMPFS_ROOT_INO + 2 + n);
+}

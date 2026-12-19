@@ -8,57 +8,23 @@
 use crate::arch::win64::win64_fn;
 use crate::win64_extended::{get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
-use alloc::collections::BTreeMap;
+use aluminos_win64::derpl_ffi::window_desktop::{self as wd, safe};
 use aluminos_win64::extended_abi::ExtendedWin32Api;
-use core::sync::atomic::{AtomicUsize, Ordering};
-use spin::Mutex;
-
-const TIME_PERIODIC: u32 = 0x0001;
-const TIME_CALLBACK_EVENT_SET: u32 = 0x0010;
-const TIME_CALLBACK_EVENT_PULSE: u32 = 0x0020;
-const TIME_CALLBACK_TYPEMASK: u32 = 0x0030;
-
-static MM_TIMER_OWNERS: Mutex<BTreeMap<u32, (u32, u32)>> = Mutex::new(BTreeMap::new());
-static MM_TIMER_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 pub(crate) fn reset_mm_timers() {
-    MM_TIMER_OWNERS.lock().clear();
-    MM_TIMER_COUNT.store(0, Ordering::Release);
-    crate::derpl_bridge::wmm_reset();
+    wd::wwd_reset_mm();
 }
 
 pub(crate) fn poll_due_mm_timers(now_ns: u64) -> Option<u64> {
-    if MM_TIMER_COUNT.load(Ordering::Acquire) == 0 {
-        return None;
-    }
     for _ in 0..32 {
-        let ev = crate::derpl_bridge::wmm_poll_due(now_ns);
-        if !ev.fired {
-            break;
+        let event = wd::wwd_mm_poll(now_ns);
+        if !event.fired {
+            return (event.next != 0).then_some(event.next);
         }
-        let owner_pid = {
-            let mut owners = MM_TIMER_OWNERS.lock();
-            let entry = if (ev.flags & TIME_PERIODIC) == 0 {
-                let removed = owners.remove(&ev.id);
-                MM_TIMER_COUNT.store(owners.len(), Ordering::Release);
-                removed
-            } else {
-                owners.get(&ev.id).copied()
-            };
-            entry.map_or_else(rt::pid, |(pid, _)| pid)
-        };
-        let cb_kind = ev.flags & TIME_CALLBACK_TYPEMASK;
-        if (cb_kind == TIME_CALLBACK_EVENT_SET || cb_kind == TIME_CALLBACK_EVENT_PULSE)
-            && ev.cb != 0
-        {
-            let _ = rt::set_event_for_pid(owner_pid, ev.cb);
+        if event.handle != 0 {
+            rt::set_event_for_pid(event.pid, event.handle);
         }
     }
-    let min_delay_ms = {
-        let owners = MM_TIMER_OWNERS.lock();
-        owners.values().map(|&(_, delay)| delay).min()
-    };
-    min_delay_ms.map(|ms| now_ns.saturating_add(u64::from(ms.max(1)) * 1_000_000))
+    Some(now_ns)
 }
 
 fn guest_array<T: Copy>(ptr: u64, count: u32) -> Option<alloc::vec::Vec<T>> {
@@ -89,7 +55,7 @@ fn QueryDepthSList(header: u64) -> u16 {
 }
 
 // --- user32 ---
-fn CopyIcon(hicon: u64) -> u64 { hicon }
+fn CopyIcon(hicon: u64) -> u64 { wd::wwd_copy_icon(hicon) }
 fn CopyImage(h: u64, ty: u32, cx: i32, cy: i32, _flags: u32) -> u64 {
     if ty != 0 { return h; }
     kernel(|_| crate::win64_gdi::copy_bitmap(h, cx, cy))
@@ -97,25 +63,29 @@ fn CopyImage(h: u64, ty: u32, cx: i32, cy: i32, _flags: u32) -> u64 {
 fn DrawIconEx(
     _hdc: u64, _x: i32, _y: i32, _hicon: u64, _cx: i32, _cy: i32,
     _step: u32, _flicker: u64, _flags: u32,
-) -> i32 { 1 }
-fn FindWindowA(class:u64,name:u64)->u64 { kernel(|_|rt::find_window(0,0,class,name,false)) }
-fn FlashWindow(_hwnd: u64, _invert: i32) -> i32 { 0 }
-fn GetCursor() -> u64 { 0x1001 }
+) -> i32 { wd::wwd_draw_icon_ex() }
+fn FindWindowA(class:u64,name:u64)->u64 { kernel(|_| crate::win64_user_gdi_ext::find_window(0, 0, class, name, false)) }
+fn FlashWindow(_hwnd: u64, _invert: i32) -> i32 { wd::wwd_flash_window() }
+fn GetCursor() -> u64 { kernel(|_| wd::wwd_cursor().handle) }
 fn GetPointerInfo(id: u32, info: u64) -> i32 {
-    crate::win64_runtime::cp2077::pointer_info(id, info)
+    kernel(|_| {
+        if info == 0 { return crate::win64_extended::fail(87) as i32; }
+        let mut record = [0; 96];
+        let error = safe::wwd_pointer_info(rt::full_tid(), id, &mut record);
+        if error != 0 { return crate::win64_extended::fail(error) as i32; }
+        i32::from(put(info, record))
+    })
 }
-fn LoadImageA(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
-fn RegisterDeviceNotificationA(_recipient: u64, _filter: u64, _flags: u32) -> u64 { 0x4600_0001 }
+fn LoadImageA(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { wd::wwd_load_image_a() }
+fn RegisterDeviceNotificationA(_recipient: u64, _filter: u64, _flags: u32) -> u64 { wd::wwd_register_device_notification_a() }
 fn SetCoalescableTimer(hwnd: u64, id: u64, elapse: u32, proc: u64, tol: u32) -> u64 {
     kernel(|_| crate::win64_user_gdi_ext::set_timer(hwnd, id, elapse, proc, tol))
 }
 fn SetWindowLongA(hwnd: u64, index: i32, new_val: i32) -> i32 {
     rt::set_window_long_ptr(hwnd, index, i64::from(new_val)) as i32
 }
-fn ShutdownBlockReasonCreate(_hwnd: u64, _reason: u64) -> i32 { 1 }
-fn VkKeyScanExW(ch: u16, _hkl: u64) -> i16 {
-    if ch < 128 { (ch as u8).to_ascii_uppercase() as i16 } else { -1 }
-}
+fn ShutdownBlockReasonCreate(_hwnd: u64, _reason: u64) -> i32 { wd::wwd_shutdown_block_reason_create() }
+fn VkKeyScanExW(ch: u16, _hkl: u64) -> i16 { wd::wwd_vk_key_scan_w(ch) }
 fn WindowFromDC(hdc: u64) -> u64 { kernel(|_| crate::win64_gdi::window_from_dc(hdc)) }
 
 // --- gdi32 ---
@@ -203,54 +173,35 @@ fn GradientFill(hdc: u64, vert: u64, nvert: u32, mesh: u64, nmesh: u32, mode: u3
 }
 
 // --- imm32 ---
-fn ImmCreateContext() -> u64 { 0x4700_0001 }
-fn ImmDestroyContext(_himc: u64) -> i32 { 1 }
+fn ImmCreateContext() -> u64 { wd::wwd_imm_create_context() }
+fn ImmDestroyContext(_himc: u64) -> i32 { wd::wwd_imm_destroy_context() }
 fn ImmGetCandidateListCountW(_himc: u64, count_out: u64) -> u32 {
-    if count_out != 0 {
-        put(count_out, 0u32);
-    }
-    0
+    let mut count = 0;
+    let result = wd::wwd_imm_candidate_count(&mut count);
+    put(count_out, count);
+    result
 }
 fn ImmGetConversionStatus(_himc: u64, conv: u64, sent: u64) -> i32 {
-    if conv != 0 { put(conv, 0u32); }
-    if sent != 0 { put(sent, 0u32); }
-    1
+    let (mut conversion, mut sentence) = (0, 0);
+    let result = wd::wwd_imm_get_conversion_status(&mut conversion, &mut sentence);
+    put(conv, conversion);
+    put(sent, sentence);
+    result
 }
-fn ImmSetConversionStatus(_himc: u64, _conv: u32, _sent: u32) -> i32 { 1 }
+fn ImmSetConversionStatus(_himc: u64, _conv: u32, _sent: u32) -> i32 { wd::wwd_imm_set_conversion_status() }
 
 // --- shell32 / comdlg32 / winmm / cfgmgr32 / usp10 / msdmo ---
-fn DragQueryFileA(_hdrop: u64, _idx: u32, _buf: u64, _cch: u32) -> u32 { 0 }
-fn SHAppBarMessage(_msg: u32, _data: u64) -> u64 { 0 }
-fn SHOpenWithDialog(_hwnd: u64, _info: u64) -> i32 { 0x8000_4001u32 as i32 }
-fn CommDlgExtendedError() -> u32 { 0 }
-fn GetOpenFileNameW(_ofn: u64) -> i32 { 0 }
-fn GetSaveFileNameW(_ofn: u64) -> i32 { 0 }
+fn DragQueryFileA(_hdrop: u64, _idx: u32, _buf: u64, _cch: u32) -> u32 { wd::wwd_drag_query_file_a() }
+fn SHAppBarMessage(_msg: u32, _data: u64) -> u64 { wd::wwd_sh_app_bar_message() }
+fn SHOpenWithDialog(_hwnd: u64, _info: u64) -> i32 { wd::wwd_sh_open_with_dialog() }
+fn CommDlgExtendedError() -> u32 { wd::wwd_comm_dlg_extended_error() }
+fn GetOpenFileNameW(_ofn: u64) -> i32 { wd::wwd_get_open_file_name_w() }
+fn GetSaveFileNameW(_ofn: u64) -> i32 { wd::wwd_get_save_file_name_w() }
 fn PlaySoundW(_sound: u64, _hmod: u64, _flags: u32) -> i32 { 1 }
-pub(crate) fn TimeBeginPeriod(period: u32) -> u32 {
-    crate::derpl_bridge::wmm_begin_period(period)
-}
-pub(crate) fn TimeEndPeriod(period: u32) -> u32 {
-    crate::derpl_bridge::wmm_end_period(period)
-}
-fn timeSetEvent(delay: u32, res: u32, cb: u64, user: u64, ev: u32) -> u32 {
-    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
-    let id = crate::derpl_bridge::wmm_set_event(delay, res, cb, user, ev, now_ns);
-    if id != 0 {
-        let mut owners = MM_TIMER_OWNERS.lock();
-        owners.insert(id, (rt::pid(), delay));
-        MM_TIMER_COUNT.store(owners.len(), Ordering::Release);
-    }
-    id
-}
-fn timeKillEvent(id: u32) -> u32 {
-    let rc = crate::derpl_bridge::wmm_kill_event(id);
-    if rc == 0 {
-        let mut owners = MM_TIMER_OWNERS.lock();
-        owners.remove(&id);
-        MM_TIMER_COUNT.store(owners.len(), Ordering::Release);
-    }
-    rc
-}
+pub(crate) fn TimeBeginPeriod(period: u32) -> u32 { kernel(|_| wd::wwd_mm_period(period, true)) }
+pub(crate) fn TimeEndPeriod(period: u32) -> u32 { kernel(|_| wd::wwd_mm_period(period, false)) }
+fn timeSetEvent(delay: u32, _res: u32, cb: u64, _user: u64, ev: u32) -> u32 { kernel(|_| wd::wwd_mm_schedule(rt::pid(), delay, cb, ev, rt::now_ns())) }
+fn timeKillEvent(id: u32) -> u32 { kernel(|_| wd::wwd_mm_cancel(id)) }
 fn CM_Get_Device_IDA(_dn: u32, buf: u64, len: u32, _flags: u32) -> u32 {
     if buf != 0 && len > 0 { put(buf, 0u8); }
     0

@@ -1,0 +1,153 @@
+import state.{ World, Meta, LISTEN, FRESH, CONNECTED };
+import wire.{ WwsResult, err, ok, need, word, get, ptr, read, address, LOCAL };
+import events.{ available };
+import tables.{ interfaces };
+
+fn bool_value(x: bool) -> u32 { return if x { 1u32 } else { 0u32 }; }
+fn ip_field(level: u32, key: u32) -> usize {
+    if level == 0 && key == 4 { return 0; }
+    if level == 41 && key == 4 { return 1; }
+    if level == 0 && key == 3 { return 2; }
+    if level == 41 && key == 39 { return 3; }
+    if level == 0 && key == 14 { return 4; }
+    if level == 41 && key == 14 { return 5; }
+    if level == 6 && key == 3 { return 6; }
+    if level == 6 && key == 16 { return 7; }
+    if level == 6 && key == 17 { return 8; }
+    return 9;
+}
+fn option(inout m: Meta, level: u32, key: u32, set: bool, raw: Slice[u8]) -> Result[u32, u32] {
+    ensure(!(level == 41 && m.af != 23) && !(level == 0 && m.af == 23 && m.options.only) && !(level == 6 && m.udp), 10042u32);
+    let len = raw.len();
+    var value = if len >= 4 { get(raw, 0) } else if len == 1 { raw[0] as u32 } else { 0u32 };
+    let o = inout m.options;
+    if level == 65535 && key == 4 {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.reuse = value != 0; if value != 0 { o.exclusive = false; } }
+        return Ok(bool_value(o.reuse));
+    }
+    if level == 65535 && key == 0xfffffffb {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.exclusive = value != 0; if value != 0 { o.reuse = false; } }
+        return Ok(bool_value(o.exclusive));
+    }
+    if level == 65535 && key == 8 {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.keep = value != 0; }
+        return Ok(bool_value(o.keep));
+    }
+    if level == 65535 && key == 32 {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.broadcast = value != 0; }
+        return Ok(bool_value(o.broadcast));
+    }
+    if level == 65535 && key == 16 {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.direct = value != 0; }
+        return Ok(bool_value(o.direct));
+    }
+    if level == 65535 && key == 256 {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.inline_oob = value != 0; }
+        return Ok(bool_value(o.inline_oob));
+    }
+    if level == 6 && key == 1 {
+        if set { ensure(len == 1 || len >= 4, 10022u32); o.fast = value != 0; }
+        return Ok(bool_value(o.fast));
+    }
+    if level == 41 && key == 27 {
+        if set { ensure(m.phase == FRESH, 10022u32); ensure(len == 1 || len >= 4, 10022u32); o.only = value != 0; }
+        return Ok(bool_value(o.only));
+    }
+    if level == 65535 {
+        if !set {
+            if key == 2 { return Ok(bool_value(m.phase == LISTEN)); }
+            if key == 4103 { let e = o.failure; o.failure = 0; return Ok(e); }
+            if key == 4104 { return Ok(if m.udp { 2u32 } else { 1u32 }); }
+        }
+        if set && (key == 4097 || key == 4098) {
+            ensure(value <= 0x7fffffff, 10022u32);
+            if value < 4096 { value = 4096; }
+            if value > 1048576 { value = 1048576; }
+        }
+        if key == 4097 { if set { ensure(len >= 4, 10022u32); o.snd = value; } return Ok(o.snd); }
+        if key == 4098 { if set { ensure(len >= 4, 10022u32); o.rcv = value; } return Ok(o.rcv); }
+        if key == 4101 { if set { ensure(len >= 4, 10022u32); o.send_ms = value; } return Ok(o.send_ms); }
+        if key == 4102 { if set { ensure(len >= 4, 10022u32); o.recv_ms = value; } return Ok(o.recv_ms); }
+        if key == 128 { if set { ensure(len >= 4, 10022u32); o.linger = value; } return Ok(o.linger); }
+    }
+    let i = ip_field(level, key);
+    ensure(i < 9, 10042u32);
+    if set {
+        ensure(len >= 4, 10014u32);
+        let valid = match i {
+            0 | 7 => value >= 1 && value <= 255,
+            1 | 3 => value == u32.MAX || value <= 255,
+            2 => value <= 255,
+            4 | 5 => value <= 1,
+            _ => value >= 1 && value <= 0x7fffffff,
+        };
+        ensure(valid, 10022u32); o.ip[i] = value;
+    }
+    return Ok(o.ip[i]);
+}
+pub fn set_option(inout w: World, pid: u32, h: u64, level: u32, key: u32, b: Slice[u8]) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if level == 65535 && key == 0x700b {
+        if b.len() != 8 || m.listener == 0 || read(b, 0, 8) != m.listener { return err(10022); }
+        let Some(j) = w.find(pid, m.listener) else { return err(10038); };
+        if w.sockets.at[j].m.phase != LISTEN { return err(10022); }
+        let opts = w.sockets.at[j].m.options;
+        w.sockets.at[i].m.options = opts;
+        return ok(0);
+    }
+    if level == 65535 && key == 0x7010 { return if m.phase == CONNECTED { ok(0) } else { err(10057) }; }
+    let v = try option(inout w.sockets.at[i].m, level, key, true, b) else |e| return err(e);
+    return ok(0);
+}
+pub fn get_option(inout w: World, pid: u32, h: u64, level: u32, key: u32, b: MutSlice[u8]) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let v = try option(inout w.sockets.at[i].m, level, key, false, "") else |e| return err(e);
+    if b.len() < 4 { return need(4, 10014); }
+    word(b, 0, v); return ok(4);
+}
+// Extension slots are RecvMsg, SendMsg, ConnectEx, AcceptEx, DisconnectEx and GetAcceptExSockaddrs.
+fn extension(b: Slice[u8]) -> usize {
+    let a = read(b, 0, 8); let z = read(b, 8, 8);
+    if a == 0x436b6f1ff689d7c8u64 && z == 0x22c351e34fe5538au64 { return 0; }
+    if a == 0x43ca754fa441e712u64 && z == 0x6d60cf44ee0da784u64 { return 1; }
+    if a == 0x4660ddf325a207b9u64 && z == 0x3e06748ce576e98eu64 { return 2; }
+    if a == 0x11cfcbacb5367df1u64 && z == 0x92a1485f8000ca95u64 { return 3; }
+    if a == 0x436f86307fda2e11u64 && z == 0x57c1eea636f531a0u64 { return 4; }
+    if a == 0x11cfcbacb5367df2u64 && z == 0x92a1485f8000ca95u64 { return 5; }
+    return 6;
+}
+pub fn ioctl(inout w: World, pid: u32, h: u64, code: u32, b: Slice[u8], base: u64, out: MutSlice[u8], functions: Slice[u64], simple: bool) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if code == 0x8004667e {
+        if b.len() < 4 { return err(10014); }
+        let enabled = get(b, 0) != 0;
+        if !enabled && m.selection.mask != 0 { return err(10022); }
+        w.sockets.at[i].m.options.nonblock = enabled; return ok(0);
+    }
+    if code == 0x4004667f {
+        if out.len() < 4 { return err(10014); }
+        word(out, 0, available(w, m) as u32); return ok(4);
+    }
+    if simple { return err(10022); }
+    if code == 0x98000004 {
+        if m.udp { return err(10045); }
+        if b.len() < 12 { return err(10014); }
+        w.sockets.at[i].m.options.keep = get(b, 0) != 0; return ok(0);
+    }
+    if code == 0x9800000c || code == 0x9800000f || code == 0x98000010 { return ok(0); }
+    if code == 0xc8000006 {
+        if b.len() < 16 || out.len() < 8 { return err(10014); }
+        let slot = extension(b);
+        if slot >= 6 || slot >= functions.len() { return err(10045); }
+        ptr(out, 0, functions[slot]); return ok(8);
+    }
+    if code == 0x4004747f || code == 0x48000016 { return interfaces(w.config, code == 0x48000016, base, out); }
+    if code == 0xc8000014 {
+        if out.len() < 16 { return err(10014); }
+        let ip = if (b.len() >= 8 && b[4] == 127) || w.config.ip == 0 { LOCAL } else { w.config.ip };
+        address(out, 2, ip, 0); return ok(16);
+    }
+    return err(10045);
+}

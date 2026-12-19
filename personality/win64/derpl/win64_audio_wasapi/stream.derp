@@ -1,0 +1,291 @@
+import std.alloc.vec.{ Vec };
+import formats.{ Format, Reply, value, error, ARG, UNINIT, ORDER, PENDING, POINTER, OOM, geometry };
+import samples.{ ONE, mul, frame, level };
+import wave.{ Notice, Queue, BUSY };
+
+pub linear struct RenderLease { ticket: u64, owner: u64, reserved: u32 }
+enum Grant { Free, Held(RenderLease) }
+impl Grant {
+    pub fn dispose(own self) {
+        if let Grant.Held(l) = move self { let RenderLease { ticket: _, owner: _, reserved: _ } = move l; }
+    }
+}
+@repr(C)
+pub struct Snapshot {
+    pub status: u32 = 0, pub phase: u32 = 0, pub capacity: u32 = 0, pub period: u32 = 0, pub padding: u32 = 0,
+    pub rate: u32 = 0, pub channels: u32 = 0, pub stride: u32 = 0, pub master: u32 = ONE, pub mute: u32 = 0,
+    pub position: u64 = 0, pub qpc: u64 = 0, pub pending: u64 = 0, pub underruns: u64 = 0,
+    pub event: u64 = 0, pub latency: u64 = 100000, pub characteristics: u32 = 1, pub flags: u32 = 0,
+}
+pub struct Rate { pub phase: u64 = 0, pub valid: bool = false, pub previous: [i16; 2] = [0i16; 2] }
+impl Rate {
+    pub fn demand(self, n: usize, rate: u32) -> usize { return ((self.phase + n as u64 * rate as u64) / 48000) as usize; }
+    pub fn mix(self, rate: u32, src: Slice[[i16; 2]], dst: MutSlice[[i64; 2]]) -> Rate {
+        var phase = self.phase;
+        for i in 0usize..dst.len() {
+            let at = phase + min(48000u64, rate as u64);
+            phase += rate as u64;
+            let index = (at / 48000) as usize;
+            var a = self.previous;
+            if index > 0 {
+                if index > src.len() { continue; }
+                a = src[index - 1];
+            } else if !self.valid {
+                if src.len() == 0 { continue; }
+                a = src[0];
+            }
+            let b = if index < src.len() { src[index] } else { a };
+            let weight = (at % 48000) as i32;
+            for ch in 0usize..2usize {
+                let v = (a[ch] as i32 * (48000 - weight) + b[ch] as i32 * weight) / 48000;
+                dst[i][ch] += v as i64;
+            }
+        }
+        var result_rate = Rate { phase: phase % 48000, ..default };
+        if src.len() != 0 && src.len() == (phase / 48000) as usize {
+            result_rate.previous = src[src.len() - 1]; result_rate.valid = true;
+        }
+        return result_rate;
+    }
+}
+struct Receipt { end: u64, frames: u64 }
+struct Timing {
+    last: u64 = 0, remainder: u64 = 0, next: u64 = 0, rate: Rate,
+    staged: bool = false, demand: usize = 0, offered: usize = 0, candidate: Rate,
+}
+pub linear struct Stream {
+    pub id: u64, pub pid: u32, pub refs: u32, pub wave: bool, pub queue: Queue, pub format: Format,
+    pub info: Snapshot, pub guest: u64, pub channels: [u32; 8], pub fenced: bool, pub closing: bool,
+    pcm: Vec[u8], head: usize, grant: Grant, serial: u64, time: Timing, receipts: Vec[Receipt],
+    signaling: Vec[u64],
+}
+impl Stream {
+    pub fn new(pid: u32, id: u64, wave: bool, f: Format, target: Notice) -> Stream {
+        return Stream { id: id, pid: pid, refs: 0, wave: wave, queue: Queue.new(target), format: f, info: Snapshot { ..default },
+            guest: 0, channels: [ONE; 8], fenced: false, closing: false, pcm: Vec::[u8].new(), head: 0, grant: Grant.Free,
+            serial: 0, time: Timing { rate: Rate { ..default }, candidate: Rate { ..default }, ..default }, receipts: Vec::[Receipt].new(), signaling: Vec::[u64].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Stream { id: _, pid: _, refs: _, wave: _, queue, format: _, info: _, guest: _, channels: _, fenced: _, closing: _,
+            pcm, head: _, grant, serial: _, time: _, receipts, signaling } = move self;
+        (move pcm).dispose(); (move queue).dispose(); (move grant).dispose();
+        (move receipts).dispose(); (move signaling).dispose();
+    }
+    pub fn initialize(inout self, f: Format, mode: u32, flags: u32, duration: i64, interval: i64, guest: u64) -> u32 can(Alloc) {
+        if f.status != 0 { return f.status; }
+        if self.info.phase != 0 { return 0x88890002; }
+        if mode > 1 { return ARG; }
+        let g = geometry(f, duration, interval);
+        if g.status != 0 { return g.status; }
+        if guest == 0 { return OOM; }
+        let storage = try Vec::[u8].filled(g.bytes as usize, 0u8) else |e| return OOM;
+        let buf = inout self.pcm;
+        let old = move buf;
+        buf = move storage;
+        (move old).dispose();
+        self.guest = guest;
+        self.format = f;
+        self.info = Snapshot { phase: 1, capacity: g.capacity, period: g.period, rate: f.rate, channels: f.channels, stride: f.stride, flags: flags, ..default };
+        return 0;
+    }
+    pub fn snapshot(self, now: u64) -> Snapshot {
+        var out = self.info;
+        if out.phase == 0 { out.status = UNINIT; }
+        out.qpc = now / 100;
+        return out;
+    }
+    pub fn reserve(inout self, owner: u64, n: u32) -> Reply {
+        if self.info.phase == 0 { return error(UNINIT); }
+        if let Grant.Held(_) = self.grant { return error(ORDER); }
+        if n > self.info.capacity - self.info.padding { return error(0x88890006); }
+        if self.serial == u64.MAX { return error(0x88890004); }
+        self.serial += 1;
+        let grant = inout self.grant;
+        (move grant).dispose();
+        grant = Grant.Held(RenderLease { ticket: self.serial, owner: owner, reserved: n });
+        return Reply { value: self.guest, extra: self.serial, kind: n * self.format.stride, ..default };
+    }
+    pub fn request(self, owner: u64, n: u32, flags: u32) -> Reply {
+        if self.info.phase == 0 { return error(UNINIT); }
+        if let Grant.Held(l) = self.grant {
+            if l.owner != owner { return error(ORDER); }
+            if n > l.reserved { return error(0x88890009); }
+            let bytes = if (flags & 2) != 0 || self.info.mute != 0 { 0u32 } else { n * self.format.stride };
+            return Reply { kind: bytes, value: self.guest, extra: l.ticket, ..default };
+        }
+        return error(ORDER);
+    }
+    pub fn publish(inout self, owner: u64, ticket: u64, n: u32, flags: u32, data: Slice[u8]) -> u32 {
+        if self.info.phase == 0 { return UNINIT; }
+        if let Grant.Held(l) = self.grant {
+            if l.owner != owner || l.ticket != ticket { return ORDER; }
+            if n > l.reserved { return 0x88890009; }
+        } else { return ORDER; }
+        let silent = (flags & 2) != 0 || self.info.mute != 0;
+        let bytes = (n * self.format.stride) as usize;
+        if !silent && data.len() < bytes { return POINTER; }
+        let zero = if self.format.width == 1 { 128u8 } else { 0u8 };
+        let tail = (self.head + self.info.padding as usize) % self.info.capacity as usize * self.format.stride as usize;
+        let dst = self.pcm.as_mut_slice();
+        for i in 0usize..bytes {
+            let index = if i >= dst.len() - tail { i - (dst.len() - tail) } else { tail + i };
+            dst[index] = if silent { zero } else { data[i] };
+        }
+        let grant = inout self.grant;
+        (move grant).dispose(); grant = Grant.Free;
+        self.info.padding += n;
+        return 0;
+    }
+    pub fn set_volume(inout self, index: u32, v: u32) -> u32 {
+        if !level(v) { return ARG; }
+        if index == u32.MAX { self.info.master = v; }
+        else if index < self.format.channels { self.channels[index as usize] = v; }
+        else { return ARG; }
+        return 0;
+    }
+    pub fn event(inout self, handle: u64) -> u32 {
+        if self.info.phase == 0 { return UNINIT; }
+        if (self.info.flags & 0x40000) == 0 { return 0x88890011; }
+        if handle == 0 { return ARG; }
+        self.info.event = handle; return 0;
+    }
+    fn period_ns(self) -> u64 { return self.info.period as u64 * 1000000000 / self.format.rate as u64; }
+    pub fn start(inout self, now: u64, worker: bool) -> Notice can(Alloc) {
+        if self.info.phase == 0 { return Notice { status: UNINIT, ..default }; }
+        if (self.info.flags & 0x40000) != 0 && self.info.event == 0 { return Notice { status: 0x88890014, ..default }; }
+        if !worker { return Notice { status: OOM, ..default }; }
+        let n = self.signal();
+        if n.status == 0 && self.info.phase != 2 {
+            self.info.phase = 2; self.time.last = now; self.time.next = saturating_add(now, self.period_ns());
+        }
+        return n;
+    }
+    fn signal(inout self) -> Notice can(Alloc) {
+        if self.info.event == 0 { return Notice { ..default }; }
+        if self.serial == u64.MAX { return Notice { status: OOM, ..default }; }
+        self.serial += 1;
+        try self.signaling.push(self.serial) else |e| return Notice { status: OOM, ..default };
+        return Notice { pid: self.pid, handle: self.id, token: self.serial, callback: self.info.event, mode: 0x50000, ..default };
+    }
+    pub fn due(inout self, now: u64) -> Notice can(Alloc) {
+        if self.wave || self.fenced || self.info.phase != 2 || self.info.event == 0 || now < self.time.next ||
+        self.info.padding >= self.info.capacity - self.info.period / 2 { return Notice { ..default }; }
+        let n = self.signal();
+        let period = self.period_ns();
+        if n.status == 0 { self.time.next = saturating_add(now, period - (now - self.time.next) % period); }
+        return n;
+    }
+    pub fn signaled(inout self, token: u64) -> u32 {
+        for i in 0usize..self.signaling.len() {
+            if self.signaling.at[i] == token { let _ = self.signaling.swap_remove(i); return 0; }
+        }
+        return ORDER;
+    }
+    pub fn delivering(self) -> bool { return !self.signaling.is_empty() || self.queue.delivery.message != 0 || self.queue.writing != 0; }
+    pub fn fence(inout self) -> bool {
+        self.fenced = !self.receipts.is_empty() || !self.signaling.is_empty();
+        return self.fenced;
+    }
+    pub fn stop(inout self) -> u32 {
+        if self.info.phase == 0 { return UNINIT; }
+        if self.fence() { return PENDING; }
+        if self.info.phase == 2 { self.info.phase = 3; }
+        return 0;
+    }
+    pub fn reset(inout self) -> u32 can(Alloc) {
+        if self.wave {
+            if self.fence() { return BUSY; }
+            let _ = self.queue.retire(u64.MAX, self.format.stride as usize);
+            self.info.phase = 2;
+        } else {
+            if self.info.phase == 0 { return UNINIT; }
+            if self.info.phase == 2 { return 0x88890005; }
+            if let Grant.Held(_) = self.grant { return PENDING; }
+            self.info.phase = 3;
+        }
+        self.head = 0; self.info.padding = 0; self.info.position = 0; self.time = Timing { rate: Rate { ..default }, candidate: Rate { ..default }, ..default };
+        return 0;
+    }
+    pub fn resume(inout self, now: u64, fresh: bool) {
+        if fresh { self.time = Timing { rate: Rate { ..default }, candidate: Rate { ..default }, ..default }; }
+        self.time.last = now;
+    }
+    pub fn active(self) -> bool { return self.info.phase == 2 && (!self.wave || self.queue.active()); }
+    pub fn short(self, frames: usize) -> bool {
+        return !self.wave && self.active() && self.info.padding < self.info.capacity &&
+        self.info.padding as usize < self.time.rate.demand(frames, self.format.rate);
+    }
+    pub fn stage(inout self, inout decoded: Vec[[i16; 2]], accum: MutSlice[[i64; 2]]) -> u32 can(Alloc) {
+        self.time.staged = false;
+        if self.fenced || !self.active() { return 1; }
+        let f = self.format;
+        let demand = self.time.rate.demand(accum.len(), f.rate);
+        decoded.clear();
+        if self.wave {
+            if !self.queue.decode(f, self.info.pending as usize, demand, inout decoded) { return 2; }
+            if decoded.is_empty() { return 1; }
+        } else {
+            let right = if f.channels == 1 { 0usize } else { 1usize };
+            let gain = [mul(self.info.master, self.channels[0]), mul(self.info.master, self.channels[right])];
+            for i in 0usize..min(demand, self.info.padding as usize) {
+                let at = (self.head + i) % self.info.capacity as usize * f.stride as usize;
+                try decoded.push(frame(f, self.pcm.as_slice(), at, gain)) else |e| return 2;
+            }
+        }
+        try self.receipts.reserve(1) else |e| return 2;
+        self.time.candidate = self.time.rate.mix(f.rate, decoded.as_slice(), accum);
+        self.time.offered = decoded.len(); self.time.demand = demand; self.time.staged = true;
+        return 0;
+    }
+    fn consume(inout self, demand: usize) -> u64 {
+        let n = min(self.info.padding as usize, demand);
+        self.head = (self.head + n) % self.info.capacity as usize;
+        self.info.padding -= n as u32;
+        if n < demand { self.info.underruns = saturating_add(self.info.underruns, 1); }
+        return n as u64;
+    }
+    pub fn commit(inout self, end: u64) can(Alloc) {
+        if !self.time.staged { return; }
+        self.time.staged = false;
+        let count = self.time.offered as u64;
+        if count != 0 {
+            try self.receipts.push(Receipt { end: end, frames: count }) else |e| return;
+            self.info.pending += count;
+        }
+        self.time.rate = self.time.candidate;
+        if !self.wave { let _ = self.consume(self.time.demand); }
+    }
+    fn credit(inout self, count: u64) can(Alloc) {
+        var used = count;
+        if self.wave { used = self.queue.retire(count, self.format.stride as usize); }
+        self.info.position = saturating_add(self.info.position, used);
+    }
+    pub fn complete(inout self, played: u64) can(Alloc) {
+        var n = 0u64;
+        while !self.receipts.is_empty() && self.receipts.at[0].end <= played {
+            n += self.receipts.at[0].frames;
+            let _ = self.receipts.remove(0);
+        }
+        self.info.pending -= n;
+        if !self.wave || self.info.phase == 2 { self.credit(n); }
+    }
+    pub fn pace(inout self, now: u64) can(Alloc) {
+        if !self.active() || self.fenced || self.info.pending != 0 { return; }
+        let delta = saturating_sub(now, self.time.last);
+        self.time.last = now;
+        let rate = self.format.rate as u64;
+        let ticks = delta % 1000000000 * rate + self.time.remainder;
+        self.time.remainder = ticks % 1000000000;
+        let n = min(0xffffffffu64, delta / 1000000000 * rate + ticks / 1000000000);
+        if self.wave { self.credit(n); }
+        else if n != 0 { let used = self.consume(n as usize); self.credit(used); }
+    }
+    pub fn all(inout self, set: bool, bits: MutSlice[u32]) -> u32 {
+        if bits.len() != self.format.channels as usize { return ARG; }
+        for k in 0usize..bits.len() {
+            if set { let rc = self.set_volume(k as u32, bits[k]); if rc != 0 { return rc; } }
+            else { bits[k] = self.channels[k]; }
+        }
+        return 0u32;
+    }
+}

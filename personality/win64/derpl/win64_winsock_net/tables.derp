@@ -1,0 +1,180 @@
+import wire.{ WwsResult, ok, err, need, zero, copy, write, word, ptr, swap16, ip4, ip6, address, format4, LOCAL };
+import std.alloc.vec.{ Vec };
+
+// IP values use the high byte for the first octet.
+@repr(C)
+pub struct WwsAdapter {
+    pub ip: u32 = 0, pub prefix: u32 = 0, pub gateway: u32 = 0, pub dns: u32 = 0,
+    pub present: bool = false, pub has_gateway: bool = false, pub has_dns: bool = false
+}
+pub fn loopback() -> WwsAdapter { return WwsAdapter { ip: LOCAL, prefix: 8, present: true, ..default }; }
+pub fn mask(bits: u32) -> u32 {
+    if bits == 0 { return 0; }
+    if bits >= 32 { return u32.MAX; }
+    return u32.MAX << (32 - bits);
+}
+fn link(b: MutSlice[u8], base: u64, field: usize, at: usize, n: usize, ip: u32) {
+    ptr(b, field, base + at as u64);
+    word(b, at, n as u32);
+    ptr(b, at + 16, base + (at + n) as u64); word(b, at + 24, 16);
+    address(b[at + n..], 2, ip, 0);
+}
+fn adapter(b: MutSlice[u8], a: WwsAdapter, base: u64, f: u32) {
+    let local = a.ip == LOCAL;
+    let index = if local { 1u32 } else { 2u32 };
+    let kind = if local { 24u32 } else { 6u32 };
+    word(b, 0, 448); word(b, 4, index);
+    if !local { ptr(b, 8, base + 768); }
+    ptr(b, 16, base + 680);
+    if local { copy(b, 680, "lo"); write(b, 696, "Loopback", true); }
+    else { copy(b, 680, "eth0"); write(b, 696, "AluminOS Ethernet", true); }
+    if (f & 1) == 0 {
+        link(b, base, 24, 448, 64, a.ip); word(b, 488, 4);
+        for i in 492usize..504usize { b[i] = 255; }
+        b[504] = a.prefix as u8;
+    }
+    if (f & 8) == 0 && a.has_dns { link(b, base, 48, 584, 32, a.dns); }
+    ptr(b, 56, base + 760); ptr(b, 64, base + 696);
+    if (f & 32) == 0 { ptr(b, 72, base + 696); }
+    word(b, 92, 128); word(b, 96, if local { 65536u32 } else { 1500u32 });
+    word(b, 100, kind); word(b, 104, 1);
+    if (f & 16) != 0 { link(b, base, 176, 528, 40, a.ip & mask(a.prefix)); word(b, 560, a.prefix); }
+    if (f & 128) != 0 && a.has_gateway { link(b, base, 208, 632, 32, a.gateway); }
+    ptr(b, 224, ((kind as u64) << 48) | ((index as u64) << 24)); word(b, 268, 1);
+}
+pub fn adapters(a: WwsAdapter, af: u32, flags: u32, reserved: u64, base: u64, b: MutSlice[u8]) -> WwsResult {
+    if reserved != 0 || (af != 0 && af != 2 && af != 23) { return err(87); }
+    if af == 23 && (flags & 256) == 0 { return err(232); }
+    let n = if a.present { 1536usize } else { 768usize };
+    if b.len() < n || base == 0 { return need(n, 111); }
+    if base > u64.MAX - n as u64 || (a.present && a.prefix > 32 && (flags & 16) != 0) { return err(87); }
+    zero(b, n);
+    if a.present { adapter(b, a, base, flags); }
+    adapter(b[n - 768..], loopback(), base + (n - 768) as u64, flags);
+    return ok(n as u64);
+}
+pub fn info(a: WwsAdapter, b: MutSlice[u8]) -> WwsResult {
+    if !a.present { return err(232); }
+    if b.len() < 704 { return need(704, 111); }
+    zero(b, 704);
+    copy(b, 12, "eth0");
+    copy(b, 272, "AluminOS Ethernet");
+    word(b, 416, 2);
+    word(b, 420, 6);
+    let _ = format4(b[448..], a.ip);
+    let _ = format4(b[464..], mask(a.prefix));
+    let _ = format4(b[496..], if a.has_gateway { a.gateway } else { 0u32 });
+    return ok(704);
+}
+pub fn params(a: WwsAdapter, base: u64, b: MutSlice[u8]) -> WwsResult {
+    if base > u64.MAX - 600 { return err(87); }
+    if base == 0 || b.len() < 600 { return need(600, 111); }
+    zero(b, 600); copy(b, 0, "AluminOS"); word(b, 320, 1);
+    if a.present && a.has_dns { ptr(b, 264, base + 272); let _ = format4(b[280..], a.dns); word(b, 592, 1); }
+    return ok(600);
+}
+pub fn interfaces(a: WwsAdapter, list: bool, base: u64, b: MutSlice[u8]) -> WwsResult {
+    let count = if a.present && (!list || (a.ip != 0 && a.ip != LOCAL)) { 2usize } else { 1usize };
+    let n = if list { 8 + 32 * count } else { 76 * count };
+    if b.len() < n || base > u64.MAX - n as u64 { return need(n, 10014); }
+    zero(b, n);
+    if list { word(b, 0, count as u32); }
+    for i in 0usize..count {
+        let local = i + 1 == count;
+        let x = if local { loopback() } else { a };
+        if list {
+            let at = 8 + 16 * (count + i);
+            ptr(b, 8 + 16 * i, base + at as u64); word(b, 16 + 16 * i, 16);
+            address(b[at..], 2, x.ip, 0);
+        } else {
+            let at = i * 76;
+            let m = mask(x.prefix);
+            word(b, at, if local { 21u32 } else { 19u32 });
+            address(b[at + 4..], 2, x.ip, 0);
+            address(b[at + 28..], 2, x.ip | (~m), 0);
+            address(b[at + 52..], 2, m, 0);
+        }
+    }
+    return ok(n as u64);
+}
+pub fn ip_rows(a: WwsAdapter, order: bool, b: MutSlice[u8]) -> WwsResult {
+    let count = if a.present { 2usize } else { 1usize };
+    let n = 4 + count * 24;
+    if b.len() < n { return need(n, 122); }
+    zero(b, n); word(b, 0, count as u32);
+    for i in 0usize..count {
+        let local = !a.present || (i == 0) == (order && a.ip > LOCAL);
+        let x = if local { loopback() } else { a };
+        let at = 4 + 24 * i;
+        ip4(b, at, x.ip); word(b, at + 4, if local { 1u32 } else { 2u32 });
+        ip4(b, at + 8, mask(x.prefix));
+        word(b, at + 12, 1);
+        word(b, at + 16, 65535);
+        b[at + 22] = 1;
+    }
+    return ok(n as u64);
+}
+pub fn route(a: WwsAdapter, dest: u32, src: u32, b: MutSlice[u8]) -> WwsResult {
+    if b.len() < 56 { return need(56, 87); }
+    let local = (dest >> 24) == 127;
+    let x = if local { loopback() } else { a };
+    if !x.present || (src != 0 && src != x.ip) { return err(1168); }
+    let m = mask(x.prefix);
+    let direct = (dest & m) == (x.ip & m);
+    if !direct && !x.has_gateway { return err(1168); }
+    zero(b, 56);
+    if direct { ip4(b, 0, x.ip & m); ip4(b, 4, m); }
+    else { ip4(b, 12, x.gateway); }
+    word(b, 16, if local { 1u32 } else { 2u32 });
+    word(b, 20, if direct { 3u32 } else { 4u32 }); word(b, 24, 2); word(b, 36, 1);
+    for i in 40usize..56usize { b[i] = 255; }
+    return ok(56);
+}
+@repr(C)
+pub struct WwsRow {
+    pub state: u32, pub local: u32, pub remote: u32, pub pid: u32, pub source: u16, pub dest: u16
+}
+fn key(x: u32, v6: bool) -> u64 {
+    if !v6 || x == 0 { return x as u64; }
+    if x == LOCAL { return 1; }
+    return 0xffff00000000u64 | (x as u64);
+}
+fn before(a: WwsRow, b: WwsRow, v6: bool) -> bool {
+    if a.local != b.local { return key(a.local, v6) < key(b.local, v6); }
+    if a.source != b.source { return a.source < b.source; }
+    if a.remote != b.remote { return key(a.remote, v6) < key(b.remote, v6); }
+    return a.dest < b.dest;
+}
+fn endpoint(b: MutSlice[u8], v6: bool, ip: u32, s: u16) {
+    if v6 { ip6(b, ip); word(b, 20, swap16(s) as u32); }
+    else { ip4(b, 0, ip); word(b, 4, swap16(s) as u32); }
+}
+pub fn tcp(af: u32, cls: u32, ordered: bool, second: bool, input: Slice[WwsRow], b: MutSlice[u8]) -> WwsResult can(Alloc) {
+    let v6 = af == 23;
+    if cls > 8 { return err(87); }
+    if cls >= 6 || (v6 && cls < 3) || (!v6 && af != 2) || (second && (v6 || cls != 5)) { return err(50); }
+    var rows = Vec::[WwsRow].new();
+    defer (move rows).dispose();
+    for i in 0usize..input.len() {
+        let r = input[i];
+        if (cls % 3 == 0 && r.state != 2) || (cls % 3 == 1 && r.state == 2) { continue; }
+        try rows.push(r) else |e| return err(8);
+    }
+    let stride = if v6 { 56usize } else if second { 28usize } else if cls >= 3 { 24usize } else { 20usize };
+    if rows.len() > (0xffffffffusize - 4) / stride { return err(87); }
+    let n = 4 + stride * rows.len();
+    if b.len() < n { return need(n, 122); }
+    if ordered { rows.sort_by(|x, y| { return before(x, y, v6); }); }
+    zero(b, n); word(b, 0, rows.len() as u32);
+    for i in 0usize..rows.len() {
+        let r = rows.as_slice()[i]; let at = 4 + i * stride;
+        let offset = if v6 { 48usize } else { 0usize };
+        word(b, at + offset, r.state);
+        let start = if v6 { at } else { at + 4 };
+        let next = if v6 { at + 24 } else { at + 12 };
+        endpoint(b[start..], v6, r.local, r.source);
+        endpoint(b[next..], v6, r.remote, r.dest);
+        if cls >= 3 { word(b, at + stride - (if second { 8usize } else { 4usize }), r.pid); }
+    }
+    return ok(n as u64);
+}

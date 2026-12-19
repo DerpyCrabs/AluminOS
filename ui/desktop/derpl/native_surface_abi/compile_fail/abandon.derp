@@ -1,0 +1,3 @@
+import state.{ NativeWindow };
+// DL3101
+fn abandon(own w: NativeWindow) {}

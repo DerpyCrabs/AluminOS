@@ -166,6 +166,9 @@ def boot_files(fat, arch):
         if path.is_dir():
             continue
         relative = path.relative_to(fat).as_posix()
+        # Desktop assets are verified and installed on the ext4 partition.
+        if relative.startswith(('res/', 'licenses/')):
+            continue
         # Every output is a single file in our private EFI directory. Reject
         # unexpected trees instead of copying another OS's EFI files.
         if '/' in relative:

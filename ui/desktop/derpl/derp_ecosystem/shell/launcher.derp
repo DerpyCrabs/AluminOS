@@ -1,0 +1,107 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Edges };
+import shell.lucide.{ Glyph };
+import shell.window_icon.{ tinted_symbol, palette_symbol, window_icon };
+import shell.launcher_search.{ SearchFields, fold };
+import ui.theme.{ TEXT, MUTED, ACCENT, ERROR, ERROR_SOFT, HOVER };
+import ui.command_palette.{ HEADER, FOOTER, search_begin, search_end, list_begin, section, option_begin, hints };
+import model.{ Model, EcoAction, act, workspace, count, OPEN_APP, SWITCH_WORKSPACE, REBOOT, SHUTDOWN };
+pub const CLEAR_SEARCH: u32 = 23;
+pub struct Choice { pub action: EcoAction, score: i64 }
+fn label(a: EcoAction, inout out: StrBuf) can(Alloc) {
+    out.clear();
+    if a.kind == SWITCH_WORKSPACE { out.append("Workspace "); out.write_u64(a.arg1); }
+    else if a.kind == REBOOT { out.append("Reboot"); }
+    else if a.kind == SHUTDOWN { out.append("Shutdown"); }
+    else { out.append(if a.arg0 == 1 { "DerpBird" } else { "Camera" }); }
+}
+fn category(a: EcoAction) -> Slice[u8] {
+    return if a.kind == OPEN_APP { "Applications" } else if a.kind == SWITCH_WORKSPACE { "Workspaces" } else { "System" };
+}
+pub fn search(m: Model, inout hits: Vec[Choice]) -> Result[(), UiError] can(Alloc, Ffi) {
+    var needle = StrBuf.new();
+    defer (move needle).dispose();
+    ensure(fold(m.query.as_slice(), inout needle), UiError.Native);
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    let n = count(m.out);
+    for i in 0u32..(n + 4u32) {
+        let a = if i < 2 { act(OPEN_APP, [1u64, 4u64][i as usize]) }
+        else if i < n + 2u32 { workspace(m.out.output, i - 1u32) }
+        else { act(if i == n + 2u32 { REBOOT } else { SHUTDOWN }, 0) };
+        var score = 0i64;
+        if needle.len() != 0 {
+            var fields = SearchFields.new();
+            defer (move fields).dispose();
+            label(a, inout text);
+            ensure(fold(text.as_slice(), inout fields.name), UiError.Native);
+            fields.add(category(a));
+            score = fields.score(needle.as_slice()) ?? continue;
+        }
+        let item = Choice { action: a, score: score };
+        var pos = hits.len();
+        try hits.push(item) else |e| return Err(UiError.Native);
+        while pos > 0 && hits.as_slice()[pos - 1usize].score > score {
+            let _ = hits.set(pos, hits.as_slice()[pos - 1usize]);
+            pos -= 1usize;
+        }
+        let _ = hits.set(pos, item);
+    }
+    return Ok(());
+}
+fn option(f: Frame, inout m: Model, a: EcoAction, j: usize, width: f32, text: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let target = try m.row(a, j);
+    let interaction = m.interaction;
+    let selected = j == m.input.selected;
+    let keyboard = m.input.keyboard;
+    let hot = a.kind == SHUTDOWN && (interaction.hover == target.id() || (selected && keyboard));
+    let ink = if hot { ERROR } else { TEXT };
+    let fill = if hot { ERROR_SOFT } else if selected && keyboard { 0x68b9ff29u32 } else if selected { HOVER } else { interaction.background(target) };
+    try option_begin(f, target, text, width, 34.0, fill, false, false);
+    if a.kind == OPEN_APP {
+        try window_icon(inout m.icons, f, a.arg0 as u32, m.scale);
+    } else if a.kind != SWITCH_WORKSPACE {
+        try tinted_symbol(f, if a.kind == REBOOT { Glyph.Rotate } else { Glyph.Power }, 16.0, m.scale, ink);
+    }
+    let label_width = width - (if a.kind == SWITCH_WORKSPACE { 20.0 } else { 46.0 });
+    try f.label_styled(text, UiStyle { width: label_width, ellipsis: true, padding: Some(Edges { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0 }), font_size: 14.0, line_height: 20.0, fg_rgba: ink, ..default });
+    try f.end();
+    if selected && keyboard { f.reveal(target); }
+    return Ok(());
+}
+pub fn launcher(f: Frame, inout m: Model, width: f32, height: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    var hits = Vec::[Choice].new();
+    defer (move hits).dispose();
+    try search(m, inout hits);
+    let entry = try m.target();
+    let list = try m.target();
+    m.scroll = Some(list);
+    try search_begin(f, width, 12.0);
+    try palette_symbol(f, Glyph.Search, m.scale, ACCENT);
+    try search_end(f, width, width - 48.0, entry, "Launcher search", m.query.as_slice(), "Search apps, files or actions…", m.input.keyboard);
+    f.focus(entry);
+    let rows = !hits.is_empty();
+    if !rows {
+        let extra = try m.bind(act(CLEAR_SEARCH, 0));
+        try f.begin_styled(UiStyle { width: width, dir: 1u8, align: 1u8, height: 44.0, pad_x: 12.0, ..default });
+        try f.status_styled("No matches", UiStyle { width: width - 118.0, font_size: 13.0, fg_rgba: MUTED, ..default });
+        try f.button_styled(extra, "Clear search", UiStyle { width: 94.0, height: 28.0, radius: 8.0, fg_rgba: ACCENT, bg_rgba: m.interaction.background(extra), ..default });
+        try f.end();
+    }
+    let available = height - HEADER - FOOTER - if rows { 0.0 } else { 44.0 };
+    try list_begin(f, list, width, if available > 1.0 { available } else { 1.0 });
+    let inner = width - 12.0;
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    for j in 0usize..hits.len() {
+        let a = hits.as_slice()[j].action;
+        if m.query.len() == 0 && (j == 0 || j == 3 || a.kind == REBOOT) { try section(f, category(a), j == 0, inner); }
+        label(a, inout text);
+        try option(f, inout m, a, j, inner, text.as_slice());
+    }
+    try f.end();
+    try f.scroll_end();
+    return hints(f, width, rows, false);
+}

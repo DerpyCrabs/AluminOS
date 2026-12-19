@@ -1,0 +1,424 @@
+import common.{ Bytes, empty, OK, BUSY, BOUNDS, READ_ONLY, STATE, CORRUPT, UNAVAILABLE, RESOURCES, READY, PENDING, COOPERATIVE, UNIT };
+import c_abi.{ inline_ready, e4m_path_step, MOUNT, RESOLVE, FILE, TERMINAL, e4m_path, e4m_after_step, e4m_inline_budget, CONTINUE, WAIT, YIELD };
+import mux.{ e4m_advance, Device, Request, Client, idle, e4m_mux_new, e4m_mux_destroy, e4m_close, e4m_open, e4m_ahead, e4m_cancel, e4m_lane, e4m_mux_state, e4m_overlay, e4m_enqueue, e4m_next, e4m_commit, e4m_complete, e4m_poll, e4m_release, e4m_progress, e4m_wait, e4m_channel, e4m_channel_ready, e4m_fail, FOREGROUND, LANE, READ, WRITE, FLUSH, SPECULATIVE };
+import readahead.{ Range, Stream, Window, e4m_sequential, e4m_maximum, e4m_tail, e4m_history_new, e4m_history_destroy, e4m_history, e4m_history_admit, e4m_remember, e4m_stats, ISSUE, DEMAND, CANCEL, REOPEN, CLEAR, CONSUME };
+import lookup.{ e4m_cache_new, e4m_cache_destroy, e4m_cache_clear, e4m_authority, e4m_insert, e4m_lookup, e4m_invalidate, e4m_remember_inode, e4m_inode };
+import mailbox.{ Key, Message, blank, e4m_mail_new, e4m_mail_destroy, e4m_mail, e4m_mail_state, e4m_lane_hint, SUBMIT, DISPATCH, PUBLISH, PROBE, TAKE, FAIL_NEXT, MAX_PAYLOAD_BYTES, e4m_worker_new, e4m_worker_destroy, e4m_worker, e4m_worker_state, ACCEPT, POLL, COMPLETE, INTERNAL, TAKE_INTERNAL };
+import ledger.{ Claim, e4m_ledger_new, e4m_ledger_destroy, e4m_validate_claim, e4m_reserve, e4m_reserved, e4m_defer, e4m_replay, e4m_rollback, e4m_account, e4m_transaction, e4m_leaf, e4m_runs, BEGIN, BODY, COMMIT, CHECKPOINT, ABORT };
+
+fn bytes(s: Slice[u8]) -> Bytes {
+    if s.len() == 0 { return empty(); }
+    return Bytes { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+fn device(depth: usize) -> Device {
+    return Device { sectors: 65536, max_transfer: 2048, depth: depth, read_depth: depth, flush: true, fua: true, ..default };
+}
+fn client(n: u64) -> Client { return Client { token: n, session: 11, file: n, inode: n as u32 }; }
+fn read(id: u64, sector: u64) -> Request { return Request { lane: id, kind: READ, sector: sector, sectors: 1, data: empty(), ..default }; }
+fn end_batch(h: *mut u8) can(Alloc, Panic) {
+    let r = e4m_next(h, OK); assert(r.kind == 0 && r.error == OK); assert(e4m_commit(h, OK) == OK);
+}
+fn complete(h: *mut u8, sector: u64, id: u64) can(Alloc, Panic) {
+    let buf = [17u8; 512];
+    var done = read(0, sector); done.data = bytes(buf);
+    let route = e4m_complete(h, done);
+    assert(route.lane == id && route.source == LANE && route.error == OK);
+    let r = e4m_poll(h, id);
+    assert(r.kind == READ && r.data.slice()[0] == 17);
+    e4m_release(r.data);
+}
+@test
+fn round_robin_and_reverse_completion() can(Alloc, Panic) {
+    let h = e4m_mux_new(device(2)); defer e4m_mux_destroy(h);
+    let a = e4m_open(h, client(1), false); let b = e4m_open(h, client(2), false); let c = e4m_open(h, client(3), false);
+    assert(a.id != 0 && a.depth == 2);
+    assert(e4m_enqueue(h, read(a.id, 1)) == OK && e4m_enqueue(h, read(a.id, 4)) == OK);
+    assert(e4m_enqueue(h, read(b.id, 2)) == OK && e4m_enqueue(h, read(c.id, 3)) == OK);
+    assert(e4m_next(h, OK).sector == 1); assert(e4m_next(h, OK).sector == 2); end_batch(h);
+    complete(h, 2, b.id); complete(h, 1, a.id);
+    assert(e4m_next(h, OK).sector == 3); assert(e4m_next(h, OK).sector == 4); end_batch(h);
+    complete(h, 4, a.id); complete(h, 3, c.id);
+    assert(e4m_close(h, c.id) == OK && e4m_close(h, b.id) == OK && e4m_close(h, a.id) == OK);
+    assert(e4m_mux_state(h, client(2)).release);
+}
+@test
+fn admission_limits_and_instance_isolation() can(Alloc, Panic) {
+    let h = e4m_mux_new(device(128)); defer e4m_mux_destroy(h);
+    let b = e4m_mux_new(device(1)); defer e4m_mux_destroy(b);
+    let fg = e4m_open(h, client(0), true); assert(fg.depth == 64);
+    assert(e4m_open(h, client(0), true).error == STATE);
+    assert(e4m_open(h, client(0), false).error == STATE);
+    for i in 1u64..9u64 { assert(e4m_open(h, client(i), false).depth == 16); }
+    assert(e4m_open(h, client(9), false).error == BUSY);
+    assert(e4m_mux_state(h, client(5)).file && e4m_mux_state(h, client(5)).inode);
+    assert(e4m_mux_state(b, client(5)).release);
+    let x = e4m_open(b, client(1), false);
+    assert(e4m_enqueue(b, read(x.id, u64.MAX)) == BOUNDS);
+    assert(e4m_enqueue(b, read(x.id, 65535)) == OK && e4m_enqueue(b, read(x.id, 1)) == BUSY);
+    assert(e4m_channel_ready(b, x.id) == OK);
+    assert(e4m_close(b, x.id) == OK && e4m_close(b, x.id) == STATE);
+}
+@test
+fn blocked_demand_and_cancelled_dma() can(Alloc, Panic) {
+    for depth in [4usize, 16usize] {
+        let h = e4m_mux_new(device(depth));
+        let a = e4m_open(h, client(2), false);
+        let b = e4m_open(h, client(3), false);
+        let spec = e4m_ahead(h, a.id, Range { start: 4096, len: UNIT });
+        assert(spec.lane.length == UNIT - 4096 && spec.remaining.len == 4096);
+        assert(e4m_ahead(h, a.id, Range { start: 8192, len: 4096 }).retained);
+        assert(e4m_enqueue(h, read(a.id, 1)) == OK && e4m_enqueue(h, read(b.id, 1)) == OK);
+        assert(e4m_enqueue(h, read(spec.lane.id, 5)) == OK);
+        assert(e4m_next(h, OK).lane == a.id);
+        if depth == 16 { assert(e4m_next(h, OK).class == SPECULATIVE); }
+        end_batch(h);
+        assert(e4m_progress(h).arm);
+        assert(e4m_cancel(h, 2, false) == OK);
+        if depth == 16 {
+            assert(e4m_lane(h, 2).cancelled);
+            let buf = [7u8; 512]; var done = read(0, 5); done.data = bytes(buf);
+            assert(e4m_complete(h, done).retired);
+        }
+        assert(!e4m_mux_state(h, client(2)).background);
+        complete(h, 1, a.id);
+        assert(e4m_next(h, OK).lane == b.id); end_batch(h);
+        e4m_mux_destroy(h);
+    }
+}
+@test
+fn foreground_flush_conflicts_and_copy() can(Alloc, Panic) {
+    let h = e4m_mux_new(device(4)); defer e4m_mux_destroy(h);
+    let fg = e4m_open(h, client(0), true);
+    var buf = [31u8; 512];
+    let write = Request { kind: WRITE, lane: fg.id, sector: 3, data: bytes(buf), fua: true, ..default };
+    let flush = Request { kind: FLUSH, lane: fg.id, data: empty(), ..default };
+    assert(e4m_channel(h, fg.id, 1, false) == OK);
+    assert(e4m_enqueue(h, write) == OK && e4m_enqueue(h, flush) == OK && e4m_enqueue(h, write) == OK);
+    buf[0] = 100;
+    let r = e4m_next(h, OK); assert(r.class == 1 && r.fua && r.data.slice()[0] == 31); end_batch(h);
+    var done = write; done.data = empty(); done.sectors = 1;
+    assert(e4m_complete(h, done).source == FOREGROUND);
+    assert(e4m_poll(h, fg.id).kind == WRITE);
+    assert(e4m_next(h, OK).kind == FLUSH); end_batch(h);
+    let a = e4m_open(h, client(1), false); assert(e4m_enqueue(h, read(a.id, 1)) == OK);
+    assert(e4m_next(h, OK).kind == READ); end_batch(h);
+    assert(e4m_complete(h, flush).source == FOREGROUND);
+    assert(e4m_next(h, OK).kind == WRITE); end_batch(h);
+    assert(e4m_close(h, fg.id) == STATE && e4m_mux_state(h, client(0)).error == STATE);
+}
+@test
+fn metadata_fifo_busy_and_failure_rules() can(Alloc, Panic) {
+    let h = e4m_mux_new(device(4)); defer e4m_mux_destroy(h);
+    for s in 1u64..10u64 { assert(e4m_enqueue(h, read(0, s)) == OK); }
+    assert(e4m_enqueue(h, read(0, 4)) == BUSY);
+    assert(e4m_next(h, OK).sector == 2);
+    assert(e4m_next(h, BUSY).kind == 0 && e4m_commit(h, OK) == OK);
+    assert(e4m_next(h, OK).sector == 2);
+    assert(e4m_next(h, 99).kind == 0 && e4m_commit(h, OK) == OK);
+    let a = e4m_open(h, client(1), false); assert(e4m_enqueue(h, read(a.id, 7)) == OK);
+    assert(e4m_next(h, OK).lane == a.id);
+    assert(e4m_next(h, BUSY).kind == 0 && e4m_commit(h, OK) == OK);
+    assert(e4m_next(h, OK).sector == 7 && e4m_next(h, OK).sector == 3); assert(e4m_next(h, OK).sector == 4); end_batch(h);
+    assert(e4m_cancel(h, 0, true) == OK && e4m_mux_state(h, client(1)).background);
+    let buf = [0u8; 512]; var done = read(0, 3); done.data = bytes(buf);
+    assert(e4m_complete(h, done).source == LANE);
+    done.sector = 4; assert(e4m_complete(h, done).source == LANE);
+    assert(!e4m_mux_state(h, client(1)).background);
+    assert(e4m_complete(h, done).error == CORRUPT);
+    e4m_fail(h, 99); assert(e4m_next(h, OK).error == CORRUPT);
+}
+@test
+fn overlay_fast_read_and_cross_block_patch() can(Alloc, Panic) {
+    let h = e4m_mux_new(device(4)); defer e4m_mux_destroy(h);
+    let a = e4m_open(h, client(1), false);
+    let first = [17u8; 4096]; let last = [31u8; 4096];
+    assert(e4m_overlay(h, 1, bytes(last)) == OK && e4m_overlay(h, 0, bytes(first)) == OK);
+    assert(e4m_enqueue(h, read(0, 0)) == BUSY);
+    assert(e4m_enqueue(h, read(a.id, 8)) == OK); end_batch(h);
+    let r = e4m_poll(h, a.id); assert(r.data.slice()[511] == 31); e4m_release(r.data);
+    var q = read(a.id, 7); q.sectors = 2;
+    assert(e4m_enqueue(h, q) == OK && e4m_next(h, OK).sector == 7); end_batch(h);
+    let disk = [0u8; 1024]; q.data = bytes(disk);
+    assert(e4m_complete(h, q).lane == a.id);
+    let result = e4m_poll(h, a.id);
+    assert(result.data.slice()[511] == 17 && result.data.slice()[512] == 31); e4m_release(result.data);
+    assert(e4m_overlay(h, 0, empty()) == OK);
+}
+@test
+fn ticket_fifo_and_single_use() can(Alloc, Panic, LockLevel <= 1) {
+    let a = e4m_mail_new(); let b = e4m_mail_new();
+    var msg = blank(); msg.payload = 123;
+    let first = e4m_mail(a, SUBMIT, msg, 64).msg;
+    let second = e4m_mail(a, SUBMIT, msg, 128).msg;
+    assert(e4m_lane_hint(first.ticket) == 1 && !e4m_mail(a, PROBE, first, 0).present);
+    assert(e4m_mail(a, PUBLISH, first, 0).status == STATE);
+    let req = e4m_mail(a, DISPATCH, blank(), 0).msg;
+    assert(req.payload == 123 && req.ticket.sequence == first.ticket.sequence);
+    var reply = first; reply.meta = 9; reply.payload = 777;
+    assert(e4m_mail(b, PUBLISH, reply, 0).msg.payload == 777 && e4m_mail(b, TAKE, reply, 0).status == STATE);
+    assert(e4m_mail(a, PUBLISH, reply, 0).present && e4m_mail(a, PUBLISH, reply, 0).status == STATE);
+    assert(e4m_mail(a, PROBE, first, 0).present && e4m_mail_state(a, 0).reserved == 192);
+    let taken = e4m_mail(a, TAKE, first, 0);
+    assert(taken.msg.payload == 777 && taken.msg.meta == 9 && e4m_mail(a, TAKE, first, 0).status == STATE);
+    let third = e4m_mail(a, SUBMIT, msg, 2).msg;
+    assert(e4m_mail(a, DISPATCH, blank(), 0).msg.ticket.sequence == second.ticket.sequence);
+    assert(!e4m_mail_destroy(a));
+    var failure = blank(); failure.error = 55;
+    assert(e4m_mail(a, FAIL_NEXT, failure, 0).msg.payload == 123);
+    assert(e4m_mail(a, FAIL_NEXT, failure, 0).msg.payload == 0);
+    assert(!e4m_mail(a, FAIL_NEXT, failure, 0).present);
+    assert(e4m_mail(a, TAKE, third, 0).msg.error == 55 && e4m_mail(a, TAKE, second, 0).msg.error == 55);
+    assert(e4m_mail_state(a, 0).reserved == 0 && e4m_mail_destroy(a) && e4m_mail_destroy(b));
+}
+@test
+fn capacity_and_worker_handoff() can(Alloc, Panic, LockLevel <= 1) {
+    let a = e4m_mail_new(); let w = e4m_worker_new(0);
+    assert(e4m_worker_new(1) as usize == 0);
+    let first = e4m_mail(a, SUBMIT, blank(), MAX_PAYLOAD_BYTES);
+    assert(first.present && e4m_mail_state(a, 1).temporary && !e4m_mail_state(a, MAX_PAYLOAD_BYTES + 1).temporary);
+    for i in 1usize..32usize { assert(e4m_mail(a, SUBMIT, blank(), 0).present); }
+    assert(e4m_mail(a, SUBMIT, blank(), 0).status == RESOURCES && e4m_mail_state(a, 0).temporary);
+    for i in 1u64..33u64 {
+        let req = e4m_mail(a, DISPATCH, blank(), 0).msg;
+        assert(req.ticket.sequence == i);
+        assert(e4m_worker(w, ACCEPT, Key { owner: 111, sequence: i }, req).status == OK);
+    }
+    assert(!e4m_worker_destroy(w));
+    for i in 0u64..32u64 {
+        let reply = e4m_worker(w, COMPLETE, Key { owner: 111, sequence: 32 - i }, blank());
+        assert(reply.present && reply.msg.ticket.sequence == 32 - i);
+        assert(e4m_mail(a, PUBLISH, reply.msg, 0).present);
+    }
+    assert(e4m_worker_state(w, false, 0, false, READY).progress == COOPERATIVE);
+    assert(e4m_mail_state(a, 0).temporary);
+    for i in 1u64..33u64 {
+        var msg = first.msg; msg.ticket.sequence = i;
+        assert(e4m_mail(a, TAKE, msg, 0).present);
+    }
+    assert(e4m_mail_destroy(a) && e4m_worker_destroy(w));
+}
+@test
+fn internal_work_and_admission_errors() can(Alloc, Panic) {
+    let w = e4m_worker_new(0);
+    let k = Key { owner: 2, sequence: 7 };
+    assert(e4m_worker(w, INTERNAL, k, blank()).status == OK);
+    assert(e4m_worker(w, INTERNAL, k, blank()).status == STATE);
+    var error = blank(); error.ticket = k; error.error = 77;
+    assert(e4m_worker(w, ACCEPT, blank().ticket, error).status == OK);
+    assert(e4m_worker_state(w, false, 1, false, PENDING).progress == READY);
+    assert(e4m_worker(w, POLL, k, blank()).msg.error == 77);
+    assert(!e4m_worker(w, COMPLETE, k, error).present);
+    assert(e4m_worker_state(w, false, 0, false, PENDING).internal);
+    assert(e4m_worker(w, TAKE_INTERNAL, k, blank()).msg.error == 77);
+    assert(e4m_worker_state(w, false, 0, false, PENDING).quiescent && e4m_worker_destroy(w));
+}
+@test
+fn canonical_absolute_and_relative_names() can(Panic) {
+    let p = e4m_path(bytes("/a/xyz"), false); assert(p.error == OK && p.basename == 3 && p.components == 2);
+    assert(e4m_path(bytes("/"), false).error == UNAVAILABLE && e4m_path(empty(), true).error == UNAVAILABLE);
+    assert(e4m_path(bytes("a//b"), true).error == UNAVAILABLE && e4m_path(bytes("/x/"), false).error == UNAVAILABLE);
+    assert(e4m_path(bytes("/./x"), false).error == UNAVAILABLE && e4m_path(bytes("/x/.."), false).error == UNAVAILABLE);
+    assert(e4m_path(bytes("a/.././b"), true).components == 4);
+    assert(e4m_path(bytes("abc"), false).error == UNAVAILABLE && e4m_path(bytes("/a"), true).error == UNAVAILABLE);
+    let bad = [47u8, 237u8, 160u8, 128u8]; let nul = [47u8, 97u8, 0u8];
+    assert(e4m_path(bytes(bad), false).error != OK && e4m_path(bytes(nul), false).error != OK);
+    var path = [97u8; 4097];
+    for i in 0usize..16usize { path[i * 256] = 47; }
+    assert(e4m_path(bytes(path).part(0, 4096), false).components == 16);
+    assert(e4m_path(bytes(path), false).error == UNAVAILABLE);
+    assert(e4m_path(bytes(path).part(1, 255), true).error == OK);
+    let long = [120u8; 256]; assert(e4m_path(bytes(long), true).error != OK);
+}
+@test
+fn authority_and_targeted_invalidation() can(Alloc, Panic) {
+    let c = e4m_cache_new(); defer e4m_cache_destroy(c);
+    e4m_remember_inode(c, 2, bytes("dir")); e4m_remember_inode(c, 7, bytes("file"));
+    assert(e4m_inode(c, 7, true).inode.len == 0);
+    assert(e4m_authority(c, bytes("old"), false) == OK && e4m_authority(c, bytes("new"), false) == CORRUPT);
+    assert(e4m_inode(c, 7, true).authority.equal(bytes("old")));
+    assert(e4m_authority(c, bytes("new"), true) == OK);
+    e4m_insert(c, 2, bytes("foo"), 7, true); e4m_insert(c, 2, bytes("bar"), 0, false);
+    e4m_insert(c, 2, bytes("bar"), 7, true);
+    assert(!e4m_lookup(c, 2, bytes("Foo")).found && !e4m_lookup(c, 2, bytes("bar")).positive);
+    e4m_invalidate(c, 2, bytes("foo"), false);
+    assert(e4m_inode(c, 2, false).inode.len == 0 && e4m_inode(c, 7, false).inode.len == 0);
+    assert(!e4m_lookup(c, 2, bytes("foo")).found && e4m_lookup(c, 2, bytes("bar")).found);
+    e4m_invalidate(c, 2, empty(), true); assert(!e4m_lookup(c, 2, bytes("bar")).found);
+}
+@test
+fn independent_fifo_and_reused_keys() can(Alloc, Panic) {
+    let c = e4m_cache_new(); defer e4m_cache_destroy(c);
+    e4m_insert(c, 3, bytes("key"), 0, false); e4m_invalidate(c, 3, bytes("key"), false);
+    for i in 0u32..4097u32 {
+        e4m_insert(c, i, bytes("key"), i, true); e4m_remember_inode(c, i, bytes("meta"));
+    }
+    assert(!e4m_lookup(c, 3, bytes("key")).found && e4m_lookup(c, 0, bytes("key")).found);
+    assert(e4m_inode(c, 0, false).inode.len == 0 && e4m_inode(c, 3, false).inode.len == 4);
+    e4m_cache_clear(c); assert(!e4m_lookup(c, 0, bytes("key")).found);
+}
+@test
+fn deferred_groups_and_rollback_prefix() can(Alloc, Panic) {
+    let h = e4m_ledger_new(); defer e4m_ledger_destroy(h);
+    assert(e4m_validate_claim(Claim { group: 17, len: 32768, ..default }) == OK);
+    assert(e4m_validate_claim(Claim { first: 32767, len: 2, ..default }) == CORRUPT);
+    assert(e4m_validate_claim(Claim { first: 32768, inode: true, ..default }) == CORRUPT);
+    assert(e4m_validate_claim(Claim { ..default }) == CORRUPT);
+    assert(!e4m_account(h, 99, 99).flush);
+    for g in 0u32..12u32 {
+        assert(e4m_reserve(h, Claim { group: g * 3, first: 32767, inode: true, ..default }) == OK);
+        assert(e4m_defer(h) == STATE && e4m_reserved(h, OK) == OK);
+    }
+    assert(e4m_defer(h) == OK);
+    let account = e4m_account(h, 52, 4);
+    assert(account.groups == 12 && !account.flush && e4m_account(h, 53, 4).flush && e4m_account(h, 4, 5).flush);
+    assert(e4m_reserve(h, Claim { group: 99, len: 7, ..default }) == OK && e4m_reserved(h, 77) == 77);
+    assert(e4m_account(h, 0, 0).count == 12);
+    assert(e4m_reserve(h, Claim { group: 100, len: 8, ..default }) == OK && e4m_reserved(h, OK) == OK);
+    assert(e4m_rollback(h, 88) == 88 && e4m_account(h, 0, 0).count == 13);
+    assert(e4m_rollback(h, OK) == OK && e4m_account(h, 0, 0).count == 12);
+    assert(e4m_replay(h, 11).group == 33 && e4m_replay(h, 11).inode);
+}
+@test
+fn durable_transaction_order_and_abort() can(Alloc, Panic) {
+    let h = e4m_ledger_new(); defer e4m_ledger_destroy(h);
+    let id = 1u64 << 40;
+    assert(e4m_transaction(h, BEGIN, id) == OK && e4m_transaction(h, COMMIT, id) == STATE);
+    assert(e4m_transaction(h, BODY, id + 1) == STATE && e4m_transaction(h, BODY, id) == OK);
+    assert(e4m_transaction(h, COMMIT, id) == OK && e4m_transaction(h, CHECKPOINT, id) == OK);
+    assert(e4m_transaction(h, CHECKPOINT, id) == STATE && e4m_transaction(h, BEGIN, id + 1) == OK);
+    assert(e4m_transaction(h, ABORT, 0) == OK && e4m_transaction(h, BODY, id + 1) == STATE);
+}
+@test
+fn bounded_complete_leaf_decoder() can(Alloc, Panic) {
+    let h = e4m_ledger_new(); defer e4m_ledger_destroy(h);
+    var leaf = [0u8; 4096]; leaf[2] = 16; leaf[17] = 128; leaf[18] = 3; leaf[20] = 7; leaf[25] = 128; leaf[28] = 255; leaf[29] = 255;
+    assert(e4m_leaf(h, bytes(leaf), true) == OK);
+    let view = e4m_runs(h); assert(view.count == 16);
+    let a = trust(RawPtr) { *view.ptr }; let b = trust(RawPtr) { *ptr_add(view.ptr, 1) };
+    assert(a.len == 32768 && !a.unwritten && a.physical == (3u64 << 32) + 7);
+    assert(b.len == 32767 && b.unwritten && b.logical == 32768);
+    leaf[2] = 1;
+    assert(e4m_leaf(h, bytes(leaf), false) == OK && e4m_runs(h).ptr as usize == 0);
+    assert(e4m_leaf(h, bytes(leaf).part(0, 20), true) == CORRUPT);
+}
+@test
+fn horizons_eof_and_random_access() can(Panic) {
+    assert(e4m_maximum(128, 4, 0) == 262144 && e4m_maximum(512, 8, 2 * UNIT) == 524288);
+    assert(e4m_maximum(256, 16, 2 * UNIT - 1) == 4 * UNIT && e4m_maximum(2048, 64, 2 * UNIT) == 16 * UNIT);
+    let s = Stream { ..default };
+    let a = e4m_sequential(s, 0, 4096, 5000, 4 * UNIT);
+    assert(!a.miss && a.window.total == 65536 && e4m_tail(a.window, 0, 4096, 5000).len == 904);
+    assert(e4m_tail(a.window, 4096, 904, 5000).len == 0);
+    let jump = e4m_sequential(a.stream, UNIT, 4096, 2 * UNIT, 4 * UNIT);
+    assert(jump.miss && jump.stream.consumed == 0 && jump.window.total == 0);
+    let next = e4m_sequential(jump.stream, UNIT + 4096, 4096, 2 * UNIT, 4 * UNIT);
+    assert(!next.miss && next.window.total == 65536);
+    assert(e4m_sequential(s, 0, u64.MAX, u64.MAX, 4 * UNIT).window.total == 0);
+}
+@test
+fn markers_survive_reopen_and_throttle_waste() can(Alloc, Panic) {
+    let h = e4m_history_new(); defer e4m_history_destroy(h);
+    let w = Window { start: 0, total: 65536, marker: 4096 };
+    for i in 0u32..100u32 { e4m_remember(h, i, w); }
+    assert(!e4m_stats(h, 0).marked && e4m_stats(h, 99).marked);
+    assert(e4m_history_admit(h, 99, 8192, 4096, UNIT, 4 * UNIT).total == 0);
+    assert(e4m_history_admit(h, 99, 4100, 1, UNIT, 4 * UNIT).total == 131072);
+    for i in 0u64..5u64 {
+        e4m_history(h, ISSUE, 99, i * 65536, 65536);
+        e4m_history(h, ISSUE, 77, i * 65536, 65536);
+        e4m_history(h, DEMAND, 77, i * 65536, 6 * 4096);
+    }
+    assert(e4m_stats(h, 99).disabled && e4m_stats(h, 77).shift == 1);
+    e4m_history(h, REOPEN, 99, 0, 0); assert(!e4m_stats(h, 99).disabled && e4m_stats(h, 99).marked);
+    e4m_history(h, CANCEL, 99, 0, 0); assert(!e4m_stats(h, 99).marked);
+    e4m_history(h, CLEAR, 0, 0, 0); assert(e4m_stats(h, 77).issued == 160 && e4m_stats(h, 77).consumed == 30);
+}
+@test
+fn pipelined_sequential_streams() can(Alloc, Panic) {
+    for step in [8192u64, 65536u64, UNIT] {
+        let h = e4m_history_new();
+        var stream = Stream { ..default }; let size = 128 * UNIT;
+        for i in 0u64..size / step {
+            let off = i * step;
+            e4m_history(h, DEMAND, 99, off, step);
+            let cap = e4m_maximum(2048, 64, stream.consumed);
+            let a = e4m_sequential(stream, off, step, size, cap); stream = a.stream;
+            assert(!a.miss);
+            var w = e4m_history_admit(h, 99, off, step, size, cap);
+            let stats = e4m_stats(h, 99);
+            assert(!stats.disabled && stats.shift == 0);
+            if w.total == 0 && !stats.marked { w = a.window; }
+            let tail = e4m_tail(w, off, step, size);
+            if tail.len != 0 {
+                e4m_history(h, CONSUME, 99, off, step); e4m_remember(h, 99, w);
+                e4m_history(h, ISSUE, 99, tail.start, tail.len);
+            }
+        }
+        let s = e4m_stats(h, 99); assert(s.issued >= 30000 && s.consumed * 10 >= s.issued * 9);
+        e4m_history_destroy(h);
+    }
+}
+@test
+fn bounded_ready_turn_and_wait_mapping() can(Panic) {
+    assert(e4m_inline_budget(false) == 0 && e4m_inline_budget(true) == 256);
+    for i in 0u32..255u32 { let a = e4m_after_step(i, READY, false); assert(a.action == CONTINUE && a.steps == i + 1); }
+    assert(e4m_after_step(255, READY, false).action == YIELD && e4m_after_step(255, READY, false).steps == 0);
+    for state in [READY, PENDING, COOPERATIVE] { assert(e4m_after_step(0, state, true).action == YIELD); }
+    assert(e4m_after_step(1, PENDING, false).action == WAIT && e4m_after_step(1, COOPERATIVE, false).action == YIELD);
+    assert(e4m_wait(false, OK).state == PENDING && e4m_wait(true, OK).state == READY);
+    assert(e4m_wait(false, UNAVAILABLE).state == COOPERATIVE && e4m_wait(false, 91).error == 91);
+}
+@test
+fn owner_turn_and_path_terminal_state() can(Panic) {
+    var count = 0u32;
+    assert(!inline_ready(false, || { count += 1; return true; }, || { return true; }));
+    assert(count == 0);
+    assert(!inline_ready(true, || { return false; }, || { count += 1; return false; }));
+    assert(count == 1);
+    count = 0;
+    assert(!inline_ready(true, || { return false; }, || { count += 1; return true; }));
+    assert(count == 256);
+    assert(e4m_path_step(MOUNT, false, false, OK).stage == MOUNT);
+    assert(e4m_path_step(MOUNT, true, false, OK).stage == RESOLVE);
+    assert(e4m_path_step(RESOLVE, true, false, OK).stage == FILE);
+    assert(e4m_path_step(FILE, true, false, OK).publish);
+    assert(e4m_path_step(FILE, true, true, OK).stage == TERMINAL);
+    assert(e4m_path_step(TERMINAL, true, false, OK).error == STATE);
+    assert(e4m_path_step(RESOLVE, false, false, CORRUPT).stage == TERMINAL);
+}
+@test
+fn advance_order_and_shared_backing() can(Alloc, Panic) {
+    let h = e4m_mux_new(device(64)); defer e4m_mux_destroy(h);
+    let a = e4m_open(h, client(2), false);
+    let bg = e4m_ahead(h, a.id, Range { start: 0, len: UNIT });
+    let b = e4m_open(h, client(3), false);
+    var next = e4m_advance(h, usize.MAX, false); assert(next.lane.id == b.id);
+    assert(e4m_close(h, b.id) == OK);
+    next = e4m_advance(h, next.cursor, next.background); assert(next.lane.id == a.id);
+    next = e4m_advance(h, next.cursor, next.background); assert(next.lane.id == bg.lane.id && next.background);
+    assert(e4m_advance(h, next.cursor, next.background).lane.id == 0);
+    let block = [8u8; 512];
+    assert(e4m_enqueue(h, read(a.id, 0)) == OK && e4m_next(h, OK).lane == a.id); end_batch(h);
+    var done = read(0, 0); done.data = bytes(block); done.buffer = 25;
+    assert(e4m_complete(h, done).retained);
+    let result = e4m_poll(h, a.id); assert(result.buffer == 25 && result.data.len == 0);
+    let fg = e4m_open(h, client(0), true);
+    let write = Request { lane: fg.id, kind: WRITE, sector: 1, data: bytes(block), buffer: 42, ..default };
+    assert(e4m_enqueue(h, write) == OK && e4m_next(h, OK).buffer == 42);
+    assert(e4m_next(h, BUSY).kind == 0 && e4m_commit(h, OK) == OK);
+    assert(e4m_next(h, OK).data.ptr as usize == write.data.ptr as usize); end_batch(h);
+}
+@test
+fn device_capabilities_and_poisoning() can(Alloc, Panic) {
+    var d = device(0); d.flush = false; d.fua = false; d.read_only = true;
+    let h = e4m_mux_new(d); defer e4m_mux_destroy(h);
+    let fg = e4m_open(h, client(0), true); assert(fg.depth == 1);
+    let block = [0u8; 512];
+    var req = Request { lane: fg.id, kind: WRITE, data: bytes(block), ..default };
+    assert(e4m_enqueue(h, req) == READ_ONLY);
+    req.fua = true; assert(e4m_enqueue(h, req) == UNAVAILABLE);
+    req.fua = false; req.kind = FLUSH; assert(e4m_enqueue(h, req) == UNAVAILABLE);
+    assert(e4m_enqueue(h, read(fg.id, 1)) == OK);
+    assert(e4m_next(h, OK).kind == READ && e4m_next(h, 81).error == 81);
+    assert(e4m_commit(h, 91) == 81 && e4m_poll(h, fg.id).error == 81 && e4m_progress(h).error == STATE);
+}

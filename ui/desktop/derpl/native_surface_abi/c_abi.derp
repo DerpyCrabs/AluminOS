@@ -1,0 +1,594 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import state.{ State, NsaRuntime, NsaRect, NsaWindow, NsaOutput, NsaFrame, NsaShell, NsaHit, NsaCommand, NsaInput };
+import runtime.{
+    runtime, services, console_enter, console_leave, foreground, wait_end, dispatch_ms, display, output,
+    launch, launch_cancel, install, gpu_acquire, gpu_release, retain, release, connect, disconnect,
+    disconnected, scanout_request, scanout_resolve, scanout_release, restored, flip, stop_ticket, stop,
+    can_detach, uninstall, teardown, refresh_choices, refresh_option, refresh_select, refresh_finish,
+    scanout_timeout, surface_probe, present_modes, flip_deadline, console_bytes
+};
+import windows.{
+    initial_output, window_create, window, window_at, geometry, fullscreen, style, configure, ack_configure,
+    visible, project, subsurface, destroy, pending_ids, retire_window
+};
+import frames.{
+    chain_open, status, signal, clip, publish, frame, take, commit, complete, pending_release, retire_frame,
+    chain_retire, chain_finish, slot_create, slot_writer, slot_destroy
+};
+import shell.{
+    shell, settings, dpi, launch_source, applet, remove_applet, decoration, regions, hit, command,
+    next_command, edit, apply_edit, read_edit, menu, sync_menu, sample, battery_minutes, link_id,
+    refresh_due, menu_bounds, network, wifi_link, wifi_scan, wifi_results, wifi_connect, autoconnect,
+    wifi_take, begin_close, close_ready, close_result, anchor, take_anchor
+};
+import seat.{ focus, workspace, relative, begin_move, end_move, pointer_target, input, poll, drained, cursor };
+
+// No client code runs under the lock. Tokens survive the unlocked device calls.
+static ROOT: StaticIrqLinearOrderedMutex[State, 2] = StaticIrqLinearOrderedMutex::[State, 2].new(State.new(0));
+
+@export("C")
+pub fn nsa_runtime() -> NsaRuntime can(LockLevel <= 2) {
+    return ROOT.with::[NsaRuntime](|inout s| { return runtime(s); });
+}
+
+@export("C")
+pub fn nsa_services(key: u64, clock_ready: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return services(inout s, key, clock_ready); });
+}
+
+@export("C")
+pub fn nsa_console_enter() -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return console_enter(inout s); });
+}
+
+@export("C")
+pub fn nsa_console_leave(token: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return console_leave(inout s, token); });
+}
+
+@export("C")
+pub fn nsa_foreground(stage: u32, stamp: u64) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return foreground(inout s, stage, stamp); });
+}
+
+@export("C")
+pub fn nsa_wait_end(previous: u64, elapsed: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return wait_end(inout s, previous, elapsed); });
+}
+
+@export("C")
+pub fn nsa_dispatch_ms(now_ms: u64) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return dispatch_ms(s, now_ms); });
+}
+
+@export("C")
+pub fn nsa_display(index: usize, mode: NsaOutput) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return display(inout s, index, mode); });
+}
+
+@export("C")
+pub fn nsa_output(index: usize) -> NsaOutput can(LockLevel <= 2) {
+    return ROOT.with::[NsaOutput](|inout s| { return output(s, index); });
+}
+
+@export("C")
+pub fn nsa_launch(ticket: u64, application: u32, source: u64, software: bool) -> u32 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u32](|inout s| { return launch(inout s, ticket, application, source, software); });
+}
+
+@export("C")
+pub fn nsa_launch_cancel(ticket: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return launch_cancel(inout s, ticket); });
+}
+
+@export("C")
+pub fn nsa_install(owner: u64, backend: u32, desktop: bool) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return install(inout s, owner, backend, desktop); });
+}
+
+@export("C")
+pub fn nsa_gpu_acquire(key: u64) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return gpu_acquire(inout s, key); });
+}
+
+@export("C")
+pub fn nsa_gpu_release(key: u64, lease: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return gpu_release(inout s, key, lease); });
+}
+
+@export("C")
+pub fn nsa_retain(key: u64, id: u64, surface: u64) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return retain(inout s, key, id, surface); });
+}
+
+@export("C")
+pub fn nsa_release(key: u64, token: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return release(inout s, key, token); });
+}
+
+@export("C")
+pub fn nsa_connect(key: u64, id: u64, surface: u64, device: u64, aspect_fit: bool) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return connect(inout s, key, id, surface, device, aspect_fit); });
+}
+
+@export("C")
+pub fn nsa_disconnect(key: u64, token: u64, ok: bool) -> u32 can(LockLevel <= 2) {
+    return ROOT.with::[u32](|inout s| { return disconnect(inout s, key, token, ok); });
+}
+
+@export("C")
+pub fn nsa_disconnected(key: u64, token: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return disconnected(inout s, key, token); });
+}
+
+@export("C")
+pub fn nsa_scanout_request(key: u64, now: u64) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return scanout_request(inout s, key, now); });
+}
+
+@export("C")
+pub fn nsa_scanout_resolve(generation: u64, grant: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return scanout_resolve(inout s, generation, grant); });
+}
+
+@export("C")
+pub fn nsa_scanout_release(generation: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return scanout_release(inout s, generation); });
+}
+
+@export("C")
+pub fn nsa_restored(generation: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return restored(inout s, generation); });
+}
+
+@export("C")
+pub fn nsa_flip(key: u64, accepted: bool) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return flip(inout s, key, accepted); });
+}
+
+@export("C")
+pub fn nsa_stop_ticket(key: u64) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return stop_ticket(inout s, key); });
+}
+
+@export("C")
+pub fn nsa_stop(key: u64, terminal: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return stop(inout s, key, terminal); });
+}
+
+@export("C")
+pub fn nsa_can_detach(key: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return can_detach(s, key); });
+}
+
+@export("C")
+pub fn nsa_uninstall(key: u64, joined: bool, reclaimed: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return uninstall(inout s, key, joined, reclaimed); });
+}
+
+@export("C")
+pub fn nsa_teardown() -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return teardown(inout s); });
+}
+
+@export("C")
+pub fn nsa_refresh_choices(screen: usize, values: Slice[u64]) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return refresh_choices(inout s, screen, values); });
+}
+
+@export("C")
+pub fn nsa_refresh_option(screen: usize, index: usize) -> u32 can(LockLevel <= 2) {
+    return ROOT.with::[u32](|inout s| { return refresh_option(s, screen, index); });
+}
+
+@export("C")
+pub fn nsa_refresh_select(screen: usize, rate: u32) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return refresh_select(inout s, screen, rate); });
+}
+
+@export("C")
+pub fn nsa_refresh_finish(request: u64, applied: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return refresh_finish(inout s, request, applied); });
+}
+
+@export("C")
+pub fn nsa_scanout_timeout(generation: u64, now: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return scanout_timeout(inout s, generation, now); });
+}
+
+@export("C")
+pub fn nsa_surface_probe(key: u64, id: u64, surface: u64) -> i32 can(LockLevel <= 2) {
+    return ROOT.with::[i32](|inout s| { return surface_probe(s, key, id, surface); });
+}
+
+@export("C")
+pub fn nsa_present_modes(key: u64, id: u64, aspect_fit: bool) -> u32 can(LockLevel <= 2) {
+    return ROOT.with::[u32](|inout s| { return present_modes(s, key, id, aspect_fit); });
+}
+
+@export("C")
+pub fn nsa_flip_deadline(began: u64, now: u64, immediate: bool) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return flip_deadline(s, began, now, immediate); });
+}
+
+@export("C")
+pub fn nsa_console_bytes(token: u64, bytes: Slice[u8], out: MutSlice[u8]) -> usize can(LockLevel <= 2) {
+    return ROOT.with::[usize](|inout s| { return console_bytes(s, token, bytes, out); });
+}
+
+@export("C")
+pub fn nsa_initial_output(b: NsaRect) -> usize can(LockLevel <= 2) {
+    return ROOT.with::[usize](|inout s| { return initial_output(s, b); });
+}
+
+@export("C")
+pub fn nsa_window_create(key: u64, owner: u64, b: NsaRect) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return window_create(inout s, key, owner, b); });
+}
+
+@export("C")
+pub fn nsa_window(key: u64, id: u64) -> NsaWindow can(LockLevel <= 2) {
+    return ROOT.with::[NsaWindow](|inout s| { return window(s, key, id); });
+}
+
+@export("C")
+pub fn nsa_window_at(key: u64, index: usize) -> NsaWindow can(LockLevel <= 2) {
+    return ROOT.with::[NsaWindow](|inout s| { return window_at(s, key, index); });
+}
+
+@export("C")
+pub fn nsa_geometry(key: u64, id: u64, b: NsaRect) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return geometry(inout s, key, id, b); });
+}
+
+@export("C")
+pub fn nsa_fullscreen(key: u64, id: u64, index: usize, on: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return fullscreen(inout s, key, id, index, on); });
+}
+
+@export("C")
+pub fn nsa_style(key: u64, id: u64, scaled: bool, decorated: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return style(inout s, key, id, scaled, decorated); });
+}
+
+@export("C")
+pub fn nsa_configure(key: u64, id: u64, b: NsaRect) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return configure(inout s, key, id, b); });
+}
+
+@export("C")
+pub fn nsa_ack_configure(key: u64, id: u64, token: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return ack_configure(inout s, key, id, token); });
+}
+
+@export("C")
+pub fn nsa_visible(key: u64, id: u64, show: bool, direct: bool) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return visible(inout s, key, id, show, direct); });
+}
+
+@export("C")
+pub fn nsa_project(key: u64, id: u64, space: u64, minimized: bool) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return project(inout s, key, id, space, minimized); });
+}
+
+@export("C")
+pub fn nsa_subsurface(key: u64, id: u64, parent: u64, rect: NsaRect, show: bool) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return subsurface(inout s, key, id, parent, rect, show); });
+}
+
+@export("C")
+pub fn nsa_destroy(key: u64, owner: u64, id: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return destroy(inout s, key, owner, id); });
+}
+
+@export("C")
+pub fn nsa_pending_ids(key: u64, out: MutSlice[u64]) -> usize can(LockLevel <= 2) {
+    return ROOT.with::[usize](|inout s| { return pending_ids(s, key, out); });
+}
+
+@export("C")
+pub fn nsa_retire_window(key: u64, id: u64, surface: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return retire_window(inout s, key, id, surface); });
+}
+
+@export("C")
+pub fn nsa_chain_open(key: u64, id: u64, surface: u64) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return chain_open(inout s, key, id, surface); });
+}
+
+@export("C")
+pub fn nsa_status(chain: u64, receipt: u64) -> i32 can(LockLevel <= 2) {
+    return ROOT.with::[i32](|inout s| { return status(s, chain, receipt); });
+}
+
+@export("C")
+pub fn nsa_signal(key: u64, chain: u64, value: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return signal(inout s, key, chain, value); });
+}
+
+@export("C")
+pub fn nsa_clip(b: NsaRect, width: u32, height: u32) -> NsaRect can(LockLevel <= 2) {
+    return ROOT.with::[NsaRect](|inout s| { return clip(s, b, width, height); });
+}
+
+@export("C")
+pub fn nsa_publish(
+    key: u64, id: u64, surface: u64, chain: u64, receipt: u64, slot: u64, wait_value: u64,
+    mailbox: bool, configure: u64, image: NsaRect, regions: Slice[u64]
+) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return publish(inout s, key, id, surface, chain, receipt, slot, wait_value, mailbox, configure, image, regions); });
+}
+
+@export("C")
+pub fn nsa_frame(token: u64) -> NsaFrame can(LockLevel <= 2) {
+    return ROOT.with::[NsaFrame](|inout s| { return frame(s, token); });
+}
+
+@export("C")
+pub fn nsa_take(key: u64, now: u64, blocked_outputs: Slice[u64]) -> NsaFrame can(LockLevel <= 2) {
+    return ROOT.with::[NsaFrame](|inout s| { return take(inout s, key, now, blocked_outputs); });
+}
+
+@export("C")
+pub fn nsa_commit(key: u64, token: u64, result: i32) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return commit(inout s, key, token, result); });
+}
+
+@export("C")
+pub fn nsa_complete(key: u64, chain: u64, receipt: u64, displayed: bool, now: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return complete(inout s, key, chain, receipt, displayed, now); });
+}
+
+@export("C")
+pub fn nsa_pending_release(key: u64, after: u64) -> NsaFrame can(LockLevel <= 2) {
+    return ROOT.with::[NsaFrame](|inout s| { return pending_release(s, key, after); });
+}
+
+@export("C")
+pub fn nsa_retire_frame(key: u64, token: u64, release: bool, fence: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return retire_frame(inout s, key, token, release, fence); });
+}
+
+@export("C")
+pub fn nsa_chain_retire(key: u64, id: u64, chain: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return chain_retire(inout s, key, id, chain); });
+}
+
+@export("C")
+pub fn nsa_chain_finish(key: u64, id: u64, chain: u64, snapshot_ok: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return chain_finish(inout s, key, id, chain, snapshot_ok); });
+}
+
+@export("C")
+pub fn nsa_slot_create(
+    key: u64, id: u64, surface: u64, chain: u64, producer: u64, writer: u64
+) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return slot_create(inout s, key, id, surface, chain, producer, writer); });
+}
+
+@export("C")
+pub fn nsa_slot_writer(key: u64, handle: u64, writer: u64, begin: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return slot_writer(inout s, key, handle, writer, begin); });
+}
+
+@export("C")
+pub fn nsa_slot_destroy(key: u64, id: u64, handle: u64) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return slot_destroy(inout s, key, id, handle); });
+}
+
+@export("C")
+pub fn nsa_shell() -> NsaShell can(LockLevel <= 2) {
+    return ROOT.with::[NsaShell](|inout s| { return shell(s); });
+}
+
+@export("C")
+pub fn nsa_settings(expected: u64, theme: u64, percent: u32) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return settings(inout s, expected, theme, percent); });
+}
+
+@export("C")
+pub fn nsa_dpi() -> u32 can(LockLevel <= 2) {
+    return ROOT.with::[u32](|inout s| { return dpi(s); });
+}
+
+@export("C")
+pub fn nsa_launch_source(index: usize) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return launch_source(s, index); });
+}
+
+@export("C")
+pub fn nsa_applet(view: u64, kind: u32) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return applet(inout s, view, kind); });
+}
+
+@export("C")
+pub fn nsa_remove_applet(id: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return remove_applet(inout s, id); });
+}
+
+@export("C")
+pub fn nsa_decoration(key: u64, id: u64, view: u64, revision: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return decoration(inout s, key, id, view, revision); });
+}
+
+@export("C")
+pub fn nsa_regions(view: u64, revision: u64, epoch: u64, words: Slice[u64]) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return regions(inout s, view, revision, epoch, words); });
+}
+
+@export("C")
+pub fn nsa_hit(view: u64, x: i32, y: i32) -> NsaHit can(LockLevel <= 2) {
+    return ROOT.with::[NsaHit](|inout s| { return hit(s, view, x, y); });
+}
+
+@export("C")
+pub fn nsa_command(c: NsaCommand) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return command(inout s, c); });
+}
+
+@export("C")
+pub fn nsa_next_command() -> NsaCommand can(LockLevel <= 2) {
+    return ROOT.with::[NsaCommand](|inout s| { return next_command(inout s); });
+}
+
+@export("C")
+pub fn nsa_edit(key: u64, id: u64, icon: bool, bytes: Slice[u8]) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return edit(inout s, key, id, icon, bytes); });
+}
+
+@export("C")
+pub fn nsa_apply_edit(key: u64) -> u64 can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return apply_edit(inout s, key); });
+}
+
+@export("C")
+pub fn nsa_read_edit(key: u64, id: u64, icon: bool, header: bool, out: MutSlice[u8]) -> usize can(LockLevel <= 2) {
+    return ROOT.with::[usize](|inout s| { return read_edit(s, key, id, icon, header, out); });
+}
+
+@export("C")
+pub fn nsa_menu(view: u64, kind: u32, now: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return menu(inout s, view, kind, now); });
+}
+
+@export("C")
+pub fn nsa_sync_menu(now: u64, alive: bool, volume: u32, toast: u64) -> u32 can(LockLevel <= 2) {
+    return ROOT.with::[u32](|inout s| { return sync_menu(inout s, now, alive, volume, toast); });
+}
+
+@export("C")
+pub fn nsa_sample(now: u64, observed: u64, idle: u64, ram: u64, free: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return sample(inout s, now, observed, idle, ram, free); });
+}
+
+@export("C")
+pub fn nsa_battery_minutes(flags: u32, rate: u32, remaining: u32, full: u32) -> i32 can(LockLevel <= 2) {
+    return ROOT.with::[i32](|inout s| { return battery_minutes(s, flags, rate, remaining, full); });
+}
+
+@export("C")
+pub fn nsa_link_id(bssid: Slice[u8]) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return link_id(s, bssid); });
+}
+
+@export("C")
+pub fn nsa_refresh_due(screen: usize, revision: u64, now: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return refresh_due(inout s, screen, revision, now); });
+}
+
+@export("C")
+pub fn nsa_menu_bounds(screen: usize, kind: u32, width: u32, height: u32) -> NsaRect can(LockLevel <= 2) {
+    return ROOT.with::[NsaRect](|inout s| { return menu_bounds(s, screen, kind, width, height); });
+}
+
+@export("C")
+pub fn nsa_network(present: bool, ipv4: u32, wifi: bool) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return network(inout s, present, ipv4, wifi); });
+}
+
+@export("C")
+pub fn nsa_wifi_link(bssid: Slice[u8]) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return wifi_link(inout s, bssid); });
+}
+
+@export("C")
+pub fn nsa_wifi_scan(take: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return wifi_scan(inout s, take); });
+}
+
+@export("C")
+pub fn nsa_wifi_results() -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return wifi_results(inout s); });
+}
+
+@export("C")
+pub fn nsa_wifi_connect(
+    generation: u64, bssid: Slice[u8], personal: bool, valid_profile: bool
+) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return wifi_connect(inout s, generation, bssid, personal, valid_profile); });
+}
+
+@export("C")
+pub fn nsa_autoconnect(start: bool, matching: Slice[u8]) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return autoconnect(inout s, start, matching); });
+}
+
+@export("C")
+pub fn nsa_wifi_take() -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return wifi_take(inout s); });
+}
+
+@export("C")
+pub fn nsa_begin_close(view: u64, token: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return begin_close(inout s, view, token); });
+}
+
+@export("C")
+pub fn nsa_close_ready(view: u64, proof: u32, retiring: usize) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return close_ready(inout s, view, proof, retiring); });
+}
+
+@export("C")
+pub fn nsa_close_result(view: u64, token: u64, done: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return close_result(inout s, view, token, done); });
+}
+
+@export("C")
+pub fn nsa_anchor(kind: u32, x: i32, y: i32) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return anchor(inout s, kind, x, y); });
+}
+
+@export("C")
+pub fn nsa_take_anchor(kind: u32) -> NsaHit can(LockLevel <= 2) {
+    return ROOT.with::[NsaHit](|inout s| { return take_anchor(inout s, kind); });
+}
+
+@export("C")
+pub fn nsa_focus(key: u64, id: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return focus(inout s, key, id); });
+}
+
+@export("C")
+pub fn nsa_workspace(key: u64, space: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return workspace(inout s, key, space); });
+}
+
+@export("C")
+pub fn nsa_relative(key: u64, id: u64, on: bool) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return relative(inout s, key, id, on); });
+}
+
+@export("C")
+pub fn nsa_begin_move(key: u64, id: u64) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return begin_move(inout s, key, id); });
+}
+
+@export("C")
+pub fn nsa_end_move(key: u64, id: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return end_move(inout s, key, id); });
+}
+
+@export("C")
+pub fn nsa_pointer_target(x: i32, y: i32) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return pointer_target(s, x, y); });
+}
+
+@export("C")
+pub fn nsa_input(key: u64, e: NsaInput) -> bool can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return input(inout s, key, e); });
+}
+
+@export("C")
+pub fn nsa_poll(key: u64) -> NsaInput can(Alloc, LockLevel <= 2) {
+    return ROOT.with::[NsaInput](|inout s| { return poll(inout s, key); });
+}
+
+@export("C")
+pub fn nsa_drained(epoch: u64) -> bool can(LockLevel <= 2) {
+    return ROOT.with::[bool](|inout s| { return drained(inout s, epoch); });
+}
+
+@export("C")
+pub fn nsa_cursor(key: u64, x: i32, y: i32, visible: bool) -> u64 can(LockLevel <= 2) {
+    return ROOT.with::[u64](|inout s| { return cursor(inout s, key, x, y, visible); });
+}

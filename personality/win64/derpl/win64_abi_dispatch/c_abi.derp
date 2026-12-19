@@ -1,0 +1,153 @@
+import routing.{ WabiApi, lookup, canonical, host_id, exact_core, is_crt, is_vk, is_extended, is_system, forwarded };
+import search.{ resolve, extended, system, unavailable, crt, graphics, special, arity, feature, device };
+import ordinals.{ ordinal };
+import extensions.{ FEATURE_COUNT, DEVICE_COUNT, feature_name, feature_type, device_name };
+import wsi.{ merge, WIN32_INFO, SURFACE, WIN32 };
+
+// Byte outputs return the required size. A short buffer stays untouched.
+fn copy_name(name: Slice[u8], dst: MutSlice[u8]) -> usize {
+    if dst.len() >= name.len() {
+        for i in 0usize..name.len() { dst[i] = name[i]; }
+    }
+    return name.len();
+}
+
+@export("C")
+pub fn wabi_canonical_dll(dll: Slice[u8], dst: MutSlice[u8]) -> usize {
+    return copy_name(canonical(dll), dst);
+}
+@export("C")
+pub fn wabi_dll_id(dll: Slice[u8]) -> i32 { return host_id(dll); }
+@export("C")
+pub fn wabi_is_crt_dll(dll: Slice[u8]) -> bool { return is_crt(dll); }
+@export("C")
+pub fn wabi_is_vulkan_dll(dll: Slice[u8]) -> bool { return is_vk(dll); }
+@export("C")
+pub fn wabi_is_cp2077_builtin_dll(dll: Slice[u8]) -> bool { return is_extended(dll); }
+@export("C")
+pub fn wabi_is_geekbench_builtin_dll(dll: Slice[u8]) -> bool { return is_system(dll); }
+
+// Each family returns its zero-based enum identity or -1 on a miss.
+@export("C")
+pub fn wabi_win32(dll: Slice[u8], name: Slice[u8]) -> i32 { return exact_core(dll, name); }
+@export("C")
+pub fn wabi_ucrt(name: Slice[u8]) -> i32 { if name.len() > 3 && name[0] == 95 && name[1] == 111 && name[2] == 95 {
+        return resolve(crt(), name[3..], false);
+    }
+    return resolve(crt(), name, false); }
+@export("C")
+pub fn wabi_extended(dll: Slice[u8], name: Slice[u8]) -> i32 {
+    return resolve(extended(host_id(dll)), name, false);
+}
+@export("C")
+pub fn wabi_system(dll: Slice[u8], name: Slice[u8]) -> i32 {
+    return resolve(system(host_id(dll)), name, false);
+}
+@export("C")
+pub fn wabi_unavailable(dll: Slice[u8], name: Slice[u8]) -> i32 {
+    return resolve(unavailable(host_id(dll)), name, false);
+}
+@export("C")
+pub fn wabi_ordinal(dll: Slice[u8], value: u16) -> i32 { return ordinal(host_id(dll), value); }
+@export("C")
+pub fn wabi_lookup(dll: Slice[u8], name: Slice[u8]) -> WabiApi { return lookup(dll, name); }
+@export("C")
+pub fn wabi_forwarded_library(dll: Slice[u8], name: Slice[u8], dst: MutSlice[u8]) -> usize {
+    return copy_name(forwarded(dll, name), dst);
+}
+// Software display handlers in order: factory, factory2, device, swap chain.
+@export("C")
+pub fn wabi_software_graphics(dll: Slice[u8], name: Slice[u8]) -> i32 {
+    return resolve(graphics(host_id(dll)), name, false);
+}
+@export("C")
+pub fn wabi_vk_special(name: Slice[u8]) -> i32 { return resolve(special(), name, false); }
+@export("C")
+pub fn wabi_vk_int_arity(name: Slice[u8]) -> u8 {
+    let count = resolve(arity(), name, false);
+    return if count < 0 { 8u8 } else { count as u8 };
+}
+@export("C")
+pub fn wabi_vk_device_count() -> usize { return DEVICE_COUNT; }
+@export("C")
+pub fn wabi_vk_device_name(rank: usize, dst: MutSlice[u8]) -> usize {
+    return copy_name(device_name(rank), dst);
+}
+@export("C")
+pub fn wabi_vk_device_rank(name: Slice[u8]) -> i32 { return resolve(device(), name, false); }
+@export("C")
+pub fn wabi_vk_feature_count() -> usize { return FEATURE_COUNT; }
+@export("C")
+pub fn wabi_vk_feature_name(index: usize, dst: MutSlice[u8]) -> usize {
+    return copy_name(feature_name(index), dst);
+}
+@export("C")
+pub fn wabi_vk_feature_type(name: Slice[u8]) -> u32 {
+    return feature_type(resolve(feature(), name, false) as usize);
+}
+@export("C")
+pub fn wabi_vk_surface_name(win32: bool, dst: MutSlice[u8]) -> usize {
+    return copy_name(if win32 { WIN32 } else { SURFACE }, dst);
+}
+
+// Concatenate requested then advertised bytes. Ends are cumulative, exclusive.
+// Output holds input indices. Index ends.len() denotes the added KHR surface.
+// Return the full count even for a short prefix, or SIZE_MAX for invalid spans.
+@export("C")
+pub fn wabi_vk_rewrite_instance(bytes: Slice[u8], ends: Slice[usize], dst: MutSlice[usize]) -> usize {
+    return merge(bytes, ends, ends.len(), dst, false);
+}
+@export("C")
+pub fn wabi_vk_merge_instance(bytes: Slice[u8], ends: Slice[usize], requested: usize, dst: MutSlice[usize]) -> usize {
+    return merge(bytes, ends, requested, dst, false);
+}
+@export("C")
+pub fn wabi_vk_merge_device(bytes: Slice[u8], ends: Slice[usize], requested: usize, dst: MutSlice[usize]) -> usize {
+    return merge(bytes, ends, requested, dst, true);
+}
+
+@repr(C)
+pub struct WabiProperties { pub name: [u8; 256], pub spec_version: u32 }
+@repr(C)
+pub struct WabiCreateInfo {
+    pub s_type: u32, pub pad: u32, pub next: u64, pub flags: u32, pub pad2: u32,
+    pub hinstance: u64, pub hwnd: u64,
+}
+@repr(C)
+pub struct WabiWindow { pub hwnd: u64, pub native_id: u64 }
+@repr(C)
+pub struct WabiSurface { pub instance: u64, pub surface: u64, pub native_id: u64 }
+
+@export("C")
+pub fn wabi_vk_properties(name: Slice[u8], version: u32, inout dst: WabiProperties) {
+    dst = WabiProperties { name: [0u8; 256], spec_version: version };
+    for i in 0usize..255usize {
+        if i >= name.len() { break; }
+        dst.name[i] = name[i];
+    }
+}
+@export("C")
+pub fn wabi_vk_create_info(next: u64, flags: u32, hinstance: u64, hwnd: u64, inout dst: WabiCreateInfo) {
+    dst = WabiCreateInfo { s_type: WIN32_INFO, pad: 0, next, flags, pad2: 0, hinstance, hwnd };
+}
+
+// The window owner supplies resolved presentation IDs, including child windows.
+@export("C")
+pub fn wabi_vk_native_id(info: WabiCreateInfo, windows: Slice[WabiWindow]) -> u64 {
+    for i in 0usize..windows.len() {
+        if windows[i].hwnd == info.hwnd { return windows[i].native_id; }
+    }
+    return 0;
+}
+@export("C")
+pub fn wabi_vk_surface_instance(instance: u64, surface: u64, last: u64, bindings: Slice[WabiSurface]) -> u64 {
+    if surface == 0 { return 0; }
+    if instance != 0 { return instance; }
+    for i in 0usize..bindings.len() {
+        if bindings[i].surface == surface {
+            let owner = bindings[i].instance;
+            return if owner == 0 { last } else { owner };
+        }
+    }
+    return last;
+}

@@ -1,5 +1,5 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![feature(allocator_ext)]
 //! Single-owner native sector I/O. No filesystem, descriptors or raw DMA API.
 extern crate alloc;
@@ -140,6 +140,8 @@ forward_block_device!(alloc::boxed::Box<D>);
 forward_block_device!(&mut D);
 
 pub mod cache;
+mod cache_ffi;
 pub mod partition;
 pub mod gpt;
 pub mod sched;
+mod sched_ffi;

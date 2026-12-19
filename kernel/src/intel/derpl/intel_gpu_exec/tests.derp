@@ -1,0 +1,393 @@
+import c_abi.{ igpu_open, igpu_close, igpu_tree, igpu_rcs, igpu_wait };
+import tree.{ TreeCmd, TreeResult, UpdateIo, BUILD, REBUILD, REPLACE, SET_POOL, SET_SCRATCH, MAP, UNMAP, ACTIVATE, SAVE };
+import spans.{ Mapping, ZeroRange, Scratch, ADDRESS, CACHE, OVERLAP, CAPACITY, ARENA };
+import packets.{ Packet, SUBMIT, EXECUTE, PREFIX, SEAL, STREAM, FLUSH, COMMAND };
+import ring.{ RcsCmd, RcsIo, RcsResult, POLL, RETIRE, REAP, POLL_STREAM, RETIRE_STREAM, KICK, FENCE, FENCE_SLOT, NOW, WAIT, IRQ, ACK, TRY_ACK, SEQUENCE, PENDING, IDENTITY, TIMEOUT, CLOCK, IRQ_COUNT };
+import io.{ Sample, IO, LOST };
+
+@test
+fn lifetime() can(Panic, LockLevel <= 2) {
+    let k = igpu_open();
+    assert(k != 0u64);
+    assert(!igpu_close(k, false));
+    assert(igpu_close(k, true));
+    assert(!igpu_close(k, true));
+}
+
+fn update(ctx: u64, op: u32, bytes: u64) -> Sample {
+    if ctx == (op as u64) { return Sample { fault: 7, ..default }; }
+    if op == 2u32 && bytes != 16384u64 { return Sample { fault: 8, ..default }; }
+    return Sample { value: 10u64 + (op as u64), ..default };
+}
+
+fn cmd(op: u32) -> TreeCmd {
+    return TreeCmd { op: op, dma: 0x10000000, scratch: Scratch { ..default }, zero: ZeroRange { ..default }, span: Mapping { ..default }, ..default };
+}
+
+fn page(gpu: u64) -> Mapping {
+    return Mapping { gpu: gpu, dma: 0x20000000, bytes: 4096, writable: true, pat: 4 };
+}
+
+fn change(k: u64, c: TreeCmd, a: MutSlice[u64], w: MutSlice[u64], d: MutSlice[usize]) -> TreeResult can(LockLevel <= 2) {
+    let empty = [page(0)];
+    return igpu_tree(k, c, a, empty[..0], w, d, UpdateIo { ctx: 0, step: update });
+}
+
+@test
+fn offline_boundaries_and_preflight() can(Panic, LockLevel <= 2) {
+    let k = igpu_open();
+    var a = [0xaaaaaaaau64; 4096];
+    var w = [0u64; 1];
+    var d = [0usize; 1];
+    let io = UpdateIo { ctx: 0, step: update };
+    var maps = [page(0x1ff000), page(0x1ff000)];
+    let c = cmd(BUILD);
+    assert_eq(igpu_tree(k, c, a.as_mut_slice(), maps[..], w.as_mut_slice(), d.as_mut_slice(), io).code, OVERLAP);
+    maps[0].pat = 5u8;
+    assert_eq(igpu_tree(k, c, a.as_mut_slice(), maps[..], w.as_mut_slice(), d.as_mut_slice(), io).code, CACHE);
+    maps[0].gpu = 0x1000000000000u64;
+    assert_eq(igpu_tree(k, c, a.as_mut_slice(), maps[..], w.as_mut_slice(), d.as_mut_slice(), io).code, ADDRESS);
+    assert_eq(a[0], 0xaaaaaaaau64);
+    maps[0] = page(0x1ff000);
+    maps[0].dma = 0xffffffd000u64;
+    maps[0].bytes = 12288u64;
+    let r = igpu_tree(k, c, a.as_mut_slice(), maps[..1], w.as_mut_slice(), d.as_mut_slice(), io);
+    assert_eq(r.code, 0u32);
+    assert_eq(r.used, 5usize);
+    assert_eq(a[2047], 0xffffffd083u64);
+    assert_eq(a[2048], 0xffffffe083u64);
+    assert_eq(a[2049], 0xfffffff083u64);
+    assert_eq(a[4095], 0u64);
+    assert(igpu_close(k, true));
+}
+
+@test
+fn update_quarantine_and_retry() can(Panic, LockLevel <= 2) {
+    for fail in 0u64..4u64 {
+        let k = igpu_open();
+        var a = [0xaau64; 2560];
+        var w = [0u64; 1];
+        var d = [0usize; 1];
+        let maps = [page(0)];
+        let c = cmd(REPLACE);
+        let io = UpdateIo { ctx: fail, step: update };
+        assert_eq(igpu_tree(k, c, a.as_mut_slice()[..512], maps[..], w.as_mut_slice(), d.as_mut_slice(), io).code, CAPACITY);
+        let r = igpu_tree(k, c, a.as_mut_slice(), maps[..], w.as_mut_slice(), d.as_mut_slice(), io);
+        assert_eq(a[2048], 0xaau64);
+        if fail == 0u64 {
+            assert_eq(r.code, 0u32);
+            assert_eq(r.disabled, 11u64);
+            assert_eq(r.invalidated, 13u64);
+        } else {
+            assert(r.code == IO && r.lost && r.fault == 7u32);
+            assert_eq(igpu_tree(k, c, a.as_mut_slice(), maps[..], w.as_mut_slice(), d.as_mut_slice(), io).code, LOST);
+        }
+        assert(igpu_close(k, true));
+    }
+}
+
+@test
+fn scratch_recycle_and_root_swap() can(Panic, LockLevel <= 2) {
+    let k = igpu_open();
+    let other = igpu_open();
+    var a = [0u64; 8192];
+    var w = [0u64; 544];
+    var w2 = [0u64; 544];
+    var d = [0usize; 16];
+    var c = cmd(SET_POOL);
+    c.end = 10usize;
+    assert_eq(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).code, 0u32);
+    c.op = SET_SCRATCH;
+    c.scratch = Scratch { enabled: true, page: 0x5000000, pt: 0x5001000, pd: 0x5002000, pdp: 0x5003000 };
+    assert_eq(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).code, 0u32);
+    c.op = REBUILD;
+    c.zero = ZeroRange { enabled: true, gpu: 0x8000000000, bytes: 0x400000, page_dma: 0x6000000 };
+    assert(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).initialized);
+    assert_eq(a[0], 0x5003003u64);
+    assert_eq(a[513], 0x5002003u64);
+    assert_eq(a[1026], 0x5001003u64);
+    assert_eq(a[1024], a[1025]);
+    assert_eq(a[1536], 0x6000019u64);
+    c.op = MAP;
+    c.span = page(0x8000000000);
+    assert(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).touched);
+    assert_eq(a[2048], 0x20000083u64);
+    assert_eq(a[2049], 0x6000019u64);
+    c.op = UNMAP;
+    let collapsed = change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice());
+    assert_eq(collapsed.ends[3], 1usize);
+    assert_eq(d[0], 2usize);
+    assert_eq(a[1024], a[1025]);
+    c.op = MAP;
+    c.span = page(0x10000001000);
+    let r = change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice());
+    assert(!r.touched && r.initialized && r.small == 1u64);
+    for i in 0usize..4usize { assert_eq(r.ends[i], i + 1usize); }
+    assert(d[0] == 6usize && d[1] == 5usize && d[2] == 4usize && d[3] == 0usize);
+    assert_eq(a[3072], 0x5000003u64);
+    assert_eq(a[3073], 0x20000083u64);
+    assert_eq(change(k, cmd(SAVE), a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).code, 0u32);
+    c = cmd(SET_POOL);
+    c.first = 10usize;
+    c.end = 16usize;
+    assert_eq(change(other, c, a.as_mut_slice(), w2.as_mut_slice(), d.as_mut_slice()).code, 0u32);
+    assert(change(other, cmd(REBUILD), a.as_mut_slice(), w2.as_mut_slice(), d.as_mut_slice()).initialized);
+    assert_eq(a[2], 0u64);
+    assert(change(k, cmd(ACTIVATE), a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).activated);
+    assert_eq(a[2], 0x10004003u64);
+    assert(igpu_close(k, true) && igpu_close(other, true));
+}
+
+@test
+fn huge_split_collapse_and_failed_map() can(Panic, LockLevel <= 2) {
+    let k = igpu_open();
+    var a = [0u64; 2048];
+    var w = [0u64; 520];
+    var d = [0usize; 4];
+    assert(change(k, cmd(REBUILD), a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).initialized);
+    var c = cmd(MAP);
+    c.span = page(0);
+    c.span.bytes = 0x200000u64;
+    let large = change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice());
+    assert_eq(large.large, 1u64);
+    assert_eq(large.ends[0], 0usize);
+    assert_eq(a[1024], 0x20001083u64);
+    c.op = UNMAP;
+    c.span = page(4096);
+    let small = change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice());
+    assert(small.small == 511u64 && small.large == 0u64);
+    assert_eq(a[1536], 0x20000083u64);
+    assert_eq(a[1537], 0u64);
+    assert_eq(a[1538], 0x20002083u64);
+    c.span = page(0);
+    c.span.bytes = 0x200000u64;
+    assert_eq(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).small, 0u64);
+    assert_eq(a[1024], 0u64);
+    c.op = MAP;
+    c.span = page(0x1ff000);
+    c.span.bytes = 8192u64;
+    let failed = change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice());
+    assert(failed.code == CAPACITY && !failed.initialized && failed.ends[3] == 0usize);
+    assert_eq(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).code, ARENA);
+    assert(change(k, cmd(REBUILD), a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).initialized);
+    assert_eq(a[0], 0u64);
+    assert(igpu_close(k, true));
+}
+
+static SEQ: AtomicU64 = AtomicU64.new(0u64);
+static DONE: AtomicU64 = AtomicU64.new(0u64);
+static COUNT: AtomicU64 = AtomicU64.new(0u64);
+static CLOCK_NS: AtomicU64 = AtomicU64.new(0u64);
+static TAIL: AtomicU32 = AtomicU32.new(0u32);
+static WRAPS: AtomicU32 = AtomicU32.new(0u32);
+static BATCH: AtomicU32 = AtomicU32.new(0u32);
+static IRQ_WORD: AtomicU32 = AtomicU32.new(0u32);
+static DRAIN: AtomicU32 = AtomicU32.new(0u32);
+static WAITS: AtomicU32 = AtomicU32.new(0u32);
+static ACKS: AtomicU32 = AtomicU32.new(0u32);
+
+fn init() -> u64 can(LockLevel <= 2) {
+    SEQ.store(0, Ordering.Release);
+    DONE.store(0, Ordering.Release);
+    COUNT.store(0, Ordering.Release);
+    CLOCK_NS.store(0, Ordering.Release);
+    TAIL.store(0, Ordering.Release);
+    WRAPS.store(0, Ordering.Release);
+    WAITS.store(0, Ordering.Release);
+    ACKS.store(0, Ordering.Release);
+    return igpu_open();
+}
+
+fn publish(ctx: u64, p: Packet) -> u32 {
+    let tail = TAIL.load(Ordering.Acquire);
+    if tail == 4000u32 {
+        if p.pad_start != tail || p.pad_end != 4096u32 || p.start != 0u32 { return 1u32; }
+        let n = WRAPS.fetch_add(1, Ordering.AcqRel);
+    } else if p.start != tail || p.pad_start != 0u32 || p.pad_end != 0u32 { return 2u32; }
+    if p.tail != p.start +% 160u32 || p.words[30] != 0x7a000004u32 || p.words[31] != 0x1104080u32 ||
+    p.words[37] != 0x4000001u32 || p.words[38] != 0x2800000u32 || p.words[39] != 0u32 { return 3u32; }
+    if p.words[0] != 0u32 && (p.words[0] != 0x10600003u32 || p.words[1] != 0x7400080u32 ||
+        p.words[3] != p.words[34] || p.words[4] != p.words[35] || p.words[11] != 0x18800101u32 ||
+        p.words[15] != 0x700e800u32) { return 4u32; }
+    SEQ.store((p.words[34] as u64) | ((p.words[35] as u64) << 32u64), Ordering.Release);
+    TAIL.store(p.tail, Ordering.Release);
+    IRQ_WORD.store(p.words[36], Ordering.Release);
+    BATCH.store(p.words[11], Ordering.Release);
+    DRAIN.store(p.words[25], Ordering.Release);
+    if ctx == 1u64 { return 7u32; }
+    return 0u32;
+}
+
+fn action(ctx: u64, op: u32, a: u64, b: u64, c: u64, d: u64) -> Sample {
+    var s = Sample { ..default };
+    if op == KICK {
+        if ctx == 2u64 { s.fault = 7u32; }
+        s.value = TAIL.load(Ordering.Acquire) as u64;
+        if ctx == 3u64 {
+            DONE.store(SEQ.load(Ordering.Acquire), Ordering.Release);
+            let n = COUNT.fetch_add(1, Ordering.AcqRel);
+        }
+    } else if op == IRQ {
+        s.value = COUNT.load(Ordering.Acquire);
+        if ctx == 6u64 { DONE.store(SEQ.load(Ordering.Acquire), Ordering.Release); }
+    } else if op == FENCE { s.value = DONE.load(Ordering.Acquire); }
+    else if op == FENCE_SLOT && a == 64u64 { s.value = SEQ.load(Ordering.Acquire); }
+    else if op == ACK { s.value = if ctx == 4u64 { 0x80000002u64 } else { 0x80000001u64 }; }
+    else if op == TRY_ACK {
+        if ctx == 6u64 && ACKS.fetch_add(1, Ordering.AcqRel) == 0u32 { s.value = 1u64; }
+    } else if op == NOW { s.value = CLOCK_NS.load(Ordering.Acquire); }
+    else if op == WAIT {
+        let n = WAITS.fetch_add(1, Ordering.AcqRel);
+        CLOCK_NS.store(b, Ordering.Release);
+        if ctx != 5u64 {
+            DONE.store(SEQ.load(Ordering.Acquire), Ordering.Release);
+            let count = COUNT.fetch_add(1, Ordering.AcqRel);
+        }
+    }
+    return s;
+}
+
+fn run(k: u64, op: u32, seq: u64, ctx: u64) -> RcsResult can(LockLevel <= 2) {
+    let addr = if op == PREFIX || op == FLUSH { 0x7400040u64 } else { 0x7400000u64 };
+    return igpu_rcs(k, RcsCmd { op: op, batch: 0x101080, status: addr, sequence: seq, offset: 64 },
+        RcsIo { ctx: ctx, publish: publish, step: action });
+}
+
+@test
+fn ring_wrap_and_sequence() can(Panic, LockLevel <= 2) {
+    let k = init();
+    for i in 1u64..1001u64 {
+        let seq = 0x100000000u64 + i;
+        let r = run(k, EXECUTE, seq, 3);
+        assert(r.completed && r.idle && r.retired == seq && r.code == 0u32);
+        assert_eq(r.scheduled, r.tail as u64);
+        assert_eq(r.identity, 0x80000001u32);
+    }
+    assert_eq(WRAPS.load(Ordering.Acquire), 39u32);
+    assert_eq(run(k, SUBMIT, 1, 0).code, SEQUENCE);
+    assert_eq(run(k, EXECUTE, u64.MAX, 3).retired, u64.MAX);
+    assert_eq(run(k, SUBMIT, 1, 0).code, SEQUENCE);
+    assert(igpu_close(k, true));
+    assert_eq(igpu_wait(7, 3, true, 7), 2u32);
+    assert_eq(igpu_wait(9, 12, true, 7), 0u32);
+    assert_eq(igpu_wait(7, 7, false, 0), 1u32);
+    assert_eq(igpu_wait(0, 7, false, 0), 0u32);
+}
+
+@test
+fn group_baseline_and_delayed_irq() can(Panic, LockLevel <= 2) {
+    let k = init();
+    assert_eq(run(k, SUBMIT, 1, 0).pending, 1u64);
+    assert_eq(run(k, SUBMIT, 2, 0).code, PENDING);
+    assert_eq(run(k, PREFIX, 2, 0).prefix, 2u64);
+    assert_eq(IRQ_WORD.load(Ordering.Acquire), 0u32);
+    assert_eq(run(k, SEAL, 0, 0).code, PENDING);
+    COUNT.store(1, Ordering.Release);
+    assert(!run(k, POLL, 0, 0).completed);
+    DONE.store(1, Ordering.Release);
+    assert_eq(run(k, RETIRE, 0, 0).retired, 1u64);
+    assert_eq(run(k, SEAL, 0, 0).pending, 2u64);
+    assert_eq(BATCH.load(Ordering.Acquire), 0u32);
+    assert_eq(DRAIN.load(Ordering.Acquire), 0u32);
+    assert_eq(IRQ_WORD.load(Ordering.Acquire), 0x1000000u32);
+    DONE.store(2, Ordering.Release);
+    assert(!run(k, POLL, 0, 0).completed);
+    assert_eq(run(k, RETIRE, 0, 0).retired, 2u64);
+    assert_eq(WAITS.load(Ordering.Acquire), 1u32);
+    assert(igpu_close(k, true));
+}
+
+@test
+fn streaming_flush_and_racing_ack() can(Panic, LockLevel <= 2) {
+    let k = init();
+    for i in 1u64..17u64 { assert_eq(run(k, STREAM, i, 0).depth, i as usize); }
+    assert_eq(DRAIN.load(Ordering.Acquire), 0u32);
+    assert_eq(run(k, STREAM, 17, 0).code, PENDING);
+    DONE.store(10, Ordering.Release);
+    assert_eq(run(k, REAP, 0, 0).depth, 6usize);
+    assert_eq(run(k, STREAM, 17, 0).depth, 7usize);
+    let r = run(k, FLUSH, 0, 0);
+    assert(r.idle && !r.needs_flush && r.retired == 17u64);
+    assert_eq(DRAIN.load(Ordering.Acquire), 0x101010a1u32);
+    assert_eq(run(k, RETIRE_STREAM, 18, 0).code, SEQUENCE);
+    assert_eq(run(k, STREAM, 20, 0).depth, 1usize);
+    assert_eq(run(k, POLL_STREAM, 0, 6).retired, 20u64);
+    assert_eq(ACKS.load(Ordering.Acquire), 2u32);
+    assert_eq(run(k, STREAM, 23, 0).last_stream, 23u64);
+    DONE.store(22, Ordering.Release);
+    let bad = run(k, REAP, 0, 0);
+    assert(bad.lost && bad.depth == 1usize && bad.code == SEQUENCE);
+    assert_eq(run(k, STREAM, 24, 0).code, LOST);
+    assert(igpu_close(k, true));
+}
+
+@test
+fn quarantine() can(Panic, LockLevel <= 2) {
+    let codes = [IO, IO, IRQ_COUNT, IDENTITY, TIMEOUT, CLOCK];
+    for i in 0usize..6usize {
+        let k = init();
+        CLOCK_NS.store(10, Ordering.Release);
+        let mode = (i as u64) + 1u64;
+        var r = run(k, SUBMIT, 1, mode);
+        if i >= 2usize {
+            if i == 2usize { COUNT.store(2, Ordering.Release); }
+            if i == 3usize { COUNT.store(1, Ordering.Release); DONE.store(1, Ordering.Release); }
+            if i == 5usize { CLOCK_NS.store(9, Ordering.Release); }
+            r = run(k, RETIRE, 0, mode);
+        }
+        assert_eq(r.code, codes[i]);
+        assert(r.lost && !r.idle && !r.completed);
+        assert_eq(run(k, SUBMIT, 2, 0).code, LOST);
+        assert(igpu_close(k, true));
+    }
+}
+
+@test
+fn preflight_preserves_admission() can(Panic, LockLevel <= 2) {
+    let k = init();
+    let io = RcsIo { ctx: 0, publish: publish, step: action };
+    var c = RcsCmd { op: SUBMIT, batch: 0x100004, sequence: 1, status: 0x7400000, ..default };
+    assert_eq(igpu_rcs(k, c, io).code, COMMAND);
+    c.batch = 0x1000000000000u64;
+    assert_eq(igpu_rcs(k, c, io).code, COMMAND);
+    c.batch = 0x101000u64;
+    c.status = 0x100000000u64;
+    assert_eq(igpu_rcs(k, c, io).code, COMMAND);
+    assert_eq(TAIL.load(Ordering.Acquire), 0u32);
+    assert_eq(run(k, PREFIX, 1, 0).prefix, 1u64);
+    c.status = 0x7400040u64;
+    c.sequence = 2u64;
+    assert_eq(igpu_rcs(k, c, io).code, SEQUENCE);
+    assert_eq(run(k, STREAM, 2, 0).code, PENDING);
+    assert_eq(run(k, EXECUTE, 2, 3).retired, 2u64);
+    assert(igpu_close(k, true));
+    let fresh = init();
+    assert(fresh != k && !igpu_close(k, true));
+    assert(igpu_close(fresh, true));
+}
+
+@test
+fn sparse_zero_and_highest_page() can(Panic, LockLevel <= 2) {
+    let k = igpu_open();
+    var a = [0u64; 6144];
+    var w = [0u64; 536];
+    var d = [0usize; 12];
+    var c = cmd(BUILD);
+    c.zero = ZeroRange { enabled: true, gpu: 0, bytes: 0x200000000, page_dma: 0x800000 };
+    let maps = [page(0x200000)];
+    let io = UpdateIo { ctx: 0, step: update };
+    let r = igpu_tree(k, c, a.as_mut_slice(), maps[..], w.as_mut_slice(), d.as_mut_slice(), io);
+    assert_eq(r.used, 12usize);
+    assert_eq(a[1024], 0x10003003u64);
+    assert_eq(a[1025], 0x1000b003u64);
+    assert_eq(a[1536], 0x800019u64);
+    assert_eq(a[5632], 0x20000083u64);
+    assert_eq(a[5633], 0x800019u64);
+    c.zero = ZeroRange { enabled: true, gpu: 0xfffffffff000, bytes: 4096, page_dma: 0xfffffff000 };
+    assert_eq(change(k, c, a.as_mut_slice(), w.as_mut_slice(), d.as_mut_slice()).used, 4usize);
+    assert_eq(a[511], 0x10001003u64);
+    assert_eq(a[1023], 0x10002003u64);
+    assert_eq(a[1535], 0x10003003u64);
+    assert_eq(a[2047], 0xfffffff019u64);
+    assert(igpu_close(k, true));
+}

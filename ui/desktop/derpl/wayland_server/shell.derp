@@ -1,0 +1,350 @@
+import state.{ Client, Configuration, Image, Position, Rect };
+import wire.{ Kind, Request };
+
+fn side(value: u32, vertical: bool) -> i64 {
+    if vertical {
+        if value == 1 || value == 5 || value == 7 { return -1; }
+        if value == 2 || value == 6 || value == 8 { return 1; }
+    } else {
+        if value == 3 || value == 5 || value == 6 { return -1; }
+        if value == 4 || value == 7 || value == 8 { return 1; }
+    }
+    return 0;
+}
+
+fn origin(start: i64, span: i64, extent: i64, anchor: i64, gravity: i64, delta: i64) -> i64 {
+    return start + (anchor + 1) * span / 2 - (1 - gravity) * extent / 2 + delta;
+}
+
+fn fit(start: i64, span: i64, inout extent: i32, bound: i64, p: Position, vertical: bool) -> i32 {
+    let a = side(p.anchor, vertical);
+    let g = side(p.gravity, vertical);
+    let offset = if vertical { p.dy as i64 } else { p.dx as i64 };
+    let size = extent as i64;
+    var x = origin(start, span, size, a, g, offset);
+    let bits = if vertical { p.adjust >> 1 } else { p.adjust };
+    if (x < 0 || x + size > bound) && (bits & 4) != 0 {
+        let other = origin(start, span, size, -a, -g, offset);
+        if other >= 0 && other + size <= bound { x = other; }
+    }
+    if (bits & 1) != 0 { if x + size > bound { x = bound - size; } if x < 0 { x = 0; } }
+    if (bits & 16) != 0 {
+        var end = x + size;
+        if x < 0 { x = 0; }
+        if end > bound { end = bound; }
+        if end > x { extent = (end - x) as i32; }
+    }
+    if x > 2147483647 { return i32.MAX; }
+    if x < -2147483648 { return i32.MIN; }
+    return x as i32;
+}
+
+pub fn placement(p: Position, w: u32, h: u32) -> Rect {
+    var r = Rect { w: p.width, h: p.height, ..default };
+    r.x = fit(p.area.x as i64, p.area.w as i64, inout r.w, w as i64, p, false);
+    r.y = fit(p.area.y as i64, p.area.h as i64, inout r.h, h as i64, p, true);
+    return r;
+}
+
+fn position(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    if r.op == 0 { return c.remove(i); }
+    let a = r.a as i32;
+    let b = r.b as i32;
+    var p = c.objects.at[i].m.pos;
+    if ((r.op == 1 || r.op == 8) && (a <= 0 || b <= 0)) || (r.op == 2 && (r.c as i32 <= 0 || r.d as i32 <= 0)) || ((r.op == 3 || r.op == 4) && r.a > 8) || (r.op == 5 && r.a > 63) {
+        let id = c.objects.at[i].m.id;
+        return c.fail(id, 0, "invalid position");
+    }
+    if r.op == 1 { p.width = a; p.height = b; }
+    if r.op == 2 { p.area = Rect { x: a, y: b, w: r.c as i32, h: r.d as i32, ..default }; }
+    if r.op == 3 { p.anchor = r.a; }
+    if r.op == 4 { p.gravity = r.a; }
+    if r.op == 5 { p.adjust = r.a; }
+    if r.op == 6 { p.dx = a; p.dy = b; }
+    if r.op == 7 { p.reactive = true; }
+    if r.op == 8 { p.pw = a; p.ph = b; }
+    if r.op == 9 { p.serial = r.a; }
+    c.objects.at[i].m.pos = p;
+    return true;
+}
+
+pub fn configure(inout c: Client, s: usize, w: u32, h: u32, flags: u32) -> bool can(Alloc) {
+    let m = c.objects.at[s].m;
+    let x = c.index(m.xdg) ?? return false;
+    let j = c.index(m.role) ?? return false;
+    let role = c.objects.at[j].m;
+    if role.dismissed { return false; }
+    let serial = c.serial();
+    var next = Configuration { serial: serial, flags: flags, decoration: role.view.decoration, x: m.view.x, y: m.view.y };
+    var popup = Rect { ..default };
+    if role.kind == Kind.Popup {
+        popup = placement(role.pos, c.screen.width / c.screen.scale, c.screen.height / c.screen.scale);
+        next.x = popup.x;
+        next.y = popup.y;
+    }
+    try c.objects.at[x].serials.push(next) else |e| return c.oom();
+    if let Some(d) = c.index(m.deco) { c.output.one(c.objects.at[d].m.id, 0, next.decoration); }
+    c.output.begin(role.id, 0);
+    if role.kind == Kind.Popup {
+        let r = popup;
+
+        c.output.uint(r.x as u32);
+        c.output.uint(r.y as u32);
+        c.output.uint(r.w as u32);
+        c.output.uint(r.h as u32);
+    } else {
+        c.output.uint(w);
+        c.output.uint(h);
+        var count = 0u32;
+        for n in 0u32..4u32 { if (flags & (1u32 << n)) != 0 { count += 4; } }
+        c.output.uint(count);
+        for n in 0u32..4u32 { if (flags & (1u32 << n)) != 0 { c.output.uint(n + 1); } }
+    }
+    c.output.end();
+    c.output.one(c.objects.at[x].m.id, 0, serial);
+    c.objects.at[s].m.initial = true;
+    c.objects.at[j].m.view.flags = flags;
+    return true;
+}
+
+pub fn suggest(inout c: Client, s: usize) -> bool can(Alloc) {
+    let j = c.index(c.objects.at[s].m.role) ?? return false;
+    let flags = c.objects.at[j].m.view.flags;
+    if (flags & 3) != 0 { return configure(inout c, s, c.screen.width / c.screen.scale, c.screen.height / c.screen.scale, flags); }
+    return configure(inout c, s, 0, 0, flags);
+}
+
+pub fn cycle(c: Client, child: u64, parent: u64) -> bool {
+    var p = parent;
+    while p != 0 {
+        if p == child { return true; }
+        let i = c.index(p) ?? return false;
+        p = c.objects.at[i].m.view.parent;
+    }
+    return false;
+}
+
+fn base(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if r.op == 0 {
+        for j in 0usize..c.objects.len() {
+            let v = c.objects.at[j].m;
+            if v.kind == Kind.Xdg && v.base == m.key { return c.fail(m.id, 1, "live xdg surface"); }
+        }
+        return c.remove(i);
+    }
+    if r.op == 1 { let _ = c.add(r.a, Kind.Positioner, m.version, m.key) ?? return false; return true; }
+    if r.op == 3 { if r.a == m.serial { c.objects.at[i].m.serial = 0; } return true; }
+    let s = c.lookup(r.b, Kind.Surface) ?? return c.bad();
+    let v = c.objects.at[s].m;
+    if v.xdg != 0 || v.role != 0 || v.view.role == Kind.Cursor { return c.fail(m.id, 0, "role conflict"); }
+    if v.current.token != 0 || v.image.token != 0 { return c.fail(m.id, 4, "buffer before role"); }
+    let x = c.add(r.a, Kind.Xdg, m.version, v.key) ?? return false;
+    c.objects.at[x].m.base = m.key;
+    c.objects.at[s].m.xdg = c.objects.at[x].m.key;
+    return true;
+}
+
+fn position_for(c: Client, id: u32) -> Option[Position] {
+    let i = c.lookup(id, Kind.Positioner) ?? return None;
+    let p = c.objects.at[i].m.pos;
+    if p.width <= 0 || p.area.w <= 0 { return None; }
+    return Some(p);
+}
+
+fn xdg(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    let s = c.index(m.link) ?? return c.bad();
+    let v = c.objects.at[s].m;
+    if r.op == 0 {
+        if v.role != 0 { return c.fail(m.id, 6, "role still live"); }
+        c.objects.at[s].m.xdg = 0;
+        return c.remove(i);
+    }
+    if r.op == 1 || r.op == 2 {
+        let kind = if r.op == 1 { Kind.Top } else { Kind.Popup };
+        if v.role != 0 || (v.view.role != Kind.Surface && v.view.role != kind) { return c.fail(m.id, 2, "role conflict"); }
+        let j = c.add(r.a, kind, m.version, v.key) ?? return false;
+        if kind == Kind.Popup {
+            let b = c.index(m.base) ?? return c.bad();
+            let shell = c.objects.at[b].m.id;
+            let p = position_for(c, r.c) ?? return c.fail(shell, 5, "incomplete position");
+            let parent = c.lookup(r.b, Kind.Xdg) ?? return c.fail(shell, 3, "missing parent");
+            let ps = c.index(c.objects.at[parent].m.link) ?? return c.bad();
+            let pv = c.objects.at[ps].m;
+            if pv.role == 0 || !pv.view.mapped || cycle(c, v.key, pv.key) { return c.fail(shell, 3, "invalid parent"); }
+            c.objects.at[s].m.view.parent = pv.key;
+            c.objects.at[j].m.pos = p;
+        }
+        c.objects.at[s].m.view.role = kind;
+        c.objects.at[s].m.role = c.objects.at[j].m.key;
+        return true;
+    }
+    if v.role == 0 { return c.fail(m.id, 1, "missing role"); }
+    if r.op == 3 {
+        if r.c as i32 <= 0 || r.d as i32 <= 0 { return c.fail(m.id, 5, "invalid geometry"); }
+        c.objects.at[s].m.view.geometry = Rect { x: r.a as i32, y: r.b as i32, w: r.c as i32, h: r.d as i32, ..default };
+        return true;
+    }
+    let count = c.objects.at[i].serials.len();
+    for j in 0usize..count {
+        let test = c.objects.at[i].serials.as_slice()[j];
+        if test.serial == r.a {
+            let n = c.objects.at[i].serials.len() - j - 1;
+            for k in 0usize..n { let serial = c.objects.at[i].serials.as_slice()[k + j + 1]; c.objects.at[i].serials.set(k, serial); }
+            c.objects.at[i].serials.truncate(n);
+            c.objects.at[s].m.view.ack = r.a;
+            c.objects.at[s].m.view.flags = test.flags;
+            c.objects.at[s].m.view.decoration = test.decoration;
+            c.objects.at[s].m.view.x = test.x;
+            c.objects.at[s].m.view.y = test.y;
+            return true;
+        }
+    }
+    return c.fail(m.id, 4, "unknown configure");
+}
+
+fn decorate(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if m.kind == Kind.Decorations {
+        if r.op == 0 { return c.remove(i); }
+        let top = c.lookup(r.b, Kind.Top) ?? return c.bad();
+        let s = c.index(c.objects.at[top].m.link) ?? return c.bad();
+        let v = c.objects.at[s].m;
+        if v.deco != 0 { return c.fail(m.id, 1, "duplicate decoration"); }
+        if v.current.token != 0 || v.image.token != 0 { return c.fail(m.id, 0, "late decoration"); }
+        let d = c.add(r.a, Kind.Decoration, 1, v.key) ?? return false;
+        c.objects.at[s].m.deco = c.objects.at[d].m.key;
+        c.objects.at[top].m.view.decoration = 2;
+        return !v.initial || suggest(inout c, s);
+    }
+    let s = c.index(m.link) ?? return c.bad();
+    let top = c.index(c.objects.at[s].m.role) ?? return c.bad();
+    if r.op == 0 { c.objects.at[s].m.deco = 0; c.objects.at[top].m.view.decoration = 0; c.objects.at[s].m.view.decoration = 0; return c.remove(i); }
+    if r.op == 1 && r.a != 1 && r.a != 2 { return c.fail(1, 1, "invalid mode"); }
+    c.objects.at[top].m.view.decoration = if r.op == 1 { r.a } else { 2u32 };
+    let sent = c.objects.at[s].m.initial;
+    return !sent || suggest(inout c, s);
+}
+
+fn top_root(c: Client, surface: u64) -> u64 {
+    var key = surface;
+    while key != 0 {
+        let i = c.index(key) ?? return 0u64;
+        let v = c.objects.at[i].m.view;
+        if v.role != Kind.Popup { return key; }
+        key = v.parent;
+    }
+    return 0;
+}
+
+fn newest(c: Client, root: u64) -> u64 {
+    var last = 0u64;
+    for i in 0usize..c.objects.len() {
+        let m = c.objects.at[i].m;
+        if m.kind == Kind.Popup && !m.dismissed && m.key > last && top_root(c, m.link) == root { last = m.key; }
+    }
+    return last;
+}
+
+pub fn dismiss(inout c: Client, role: usize) -> bool can(Alloc) {
+    let m = c.objects.at[role].m;
+    if m.dismissed { return false; }
+    let root = top_root(c, m.link);
+    while true {
+        let key = newest(c, root);
+        if key < m.key { return false; }
+        let j = c.index(key) ?? return false;
+        let popup = c.objects.at[j].m;
+        let s = c.index(popup.link) ?? return false;
+        c.objects.at[j].m.dismissed = true;
+        c.objects.at[s].m.view.mapped = false;
+        c.output.empty(popup.id, 1);
+        if !c.enqueue(s, 1, 0, 0) { return false; }
+        if key == m.key { return true; }
+    }
+}
+
+pub fn reactive(inout c: Client, parent: u64) -> bool can(Alloc) {
+    for j in 0usize..c.objects.len() {
+        let m = c.objects.at[j].m;
+        if m.kind != Kind.Popup || m.dismissed || !m.pos.reactive { continue; }
+        let s = c.index(m.link) ?? continue;
+        let v = c.objects.at[s].m;
+        if v.initial && (parent == 0 || v.view.parent == parent) && !suggest(inout c, s) { return false; }
+    }
+    return true;
+}
+
+pub fn shell(inout c: Client, i: usize, r: Request, text: Slice[u8]) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if m.kind == Kind.Shell { return base(inout c, i, r); }
+    if m.kind == Kind.Positioner { return position(inout c, i, r); }
+    if m.kind == Kind.Xdg { return xdg(inout c, i, r); }
+    if m.kind == Kind.Decorations || m.kind == Kind.Decoration { return decorate(inout c, i, r); }
+    let s = c.index(m.link) ?? return c.bad();
+    let v = c.objects.at[s].m;
+    if r.op == 0 {
+        if let Some(d) = c.index(v.deco) { let id = c.objects.at[d].m.id; return c.fail(id, 2, "decoration still live"); }
+        let x = c.index(v.xdg) ?? return c.bad();
+        if m.kind == Kind.Popup && !m.dismissed && newest(c, top_root(c, v.key)) != m.key {
+            let b = c.index(c.objects.at[x].m.base) ?? return c.bad();
+            let id = c.objects.at[b].m.id;
+            return c.fail(id, 2, "popup is not topmost");
+        }
+        c.objects.at[x].serials.clear();
+        c.objects.at[s].m.view.mapped = false;
+        c.objects.at[s].m.role = 0;
+        c.objects.at[s].m.initial = false;
+        c.objects.at[s].m.view.ack = 0;
+        c.objects.at[s].m.current = Image { ..default };
+        return (m.dismissed || c.enqueue(s, 1, 0, 0)) && c.remove(i);
+    }
+    if m.kind == Kind.Popup {
+        if m.dismissed { return true; }
+        if r.op == 1 {
+            if !c.has(r.a, Kind.Seat) { return c.bad(); }
+            if v.view.mapped || m.used { return c.fail(m.id, 0, "late grab"); }
+            let parent = c.index(v.view.parent) ?? return c.bad();
+            let parent_role = c.index(c.objects.at[parent].m.role) ?? return c.bad();
+            let pv = c.objects.at[parent_role].m;
+            if pv.kind == Kind.Popup && !pv.used { return c.fail(m.id, 0, "parent has no grab"); }
+            if pv.dismissed || r.b == 0 || (r.b != c.press && r.b != c.key_press) { return dismiss(inout c, i); }
+            c.objects.at[i].m.used = true;
+            return c.enqueue(s, 7, r.b, 0);
+        }
+        let p = position_for(c, r.a) ?? return c.fail(1, 1, "invalid position");
+        c.objects.at[i].m.pos = p;
+        c.output.one(m.id, 2, r.b);
+        return suggest(inout c, s);
+    }
+    if r.op == 1 {
+        var parent = 0u64;
+        if r.a != 0 { let j = c.lookup(r.a, Kind.Top) ?? return c.bad(); parent = c.objects.at[j].m.link; }
+        if cycle(c, v.key, parent) { return c.fail(m.id, 1, "parent cycle"); }
+        c.objects.at[s].m.view.parent = parent;
+    } else if r.op == 2 {
+        c.objects.at[s].title.clear();
+        try c.objects.at[s].title.extend_from_slice(text) else |e| return c.oom();
+    } else if r.op == 3 {
+        c.objects.at[s].app.clear();
+        try c.objects.at[s].app.extend_from_slice(text) else |e| return c.oom();
+    } else if r.op <= 6 {
+        if !c.has(r.a, Kind.Seat) { return c.bad(); }
+        if r.op == 6 && (r.c > 10 || r.c == 3 || r.c == 7) { return c.fail(m.id, 0, "invalid edge"); }
+        if r.b == 0 || r.b != c.press { return true; }
+        if r.op == 4 { c.objects.at[s].m.view.x = r.c as i32; c.objects.at[s].m.view.y = r.d as i32; }
+        return c.enqueue(s, r.op, r.c, 0);
+    } else if r.op <= 8 {
+        if r.a as i32 < 0 || r.b as i32 < 0 { return c.fail(m.id, 2, "negative size"); }
+        if r.op == 7 { c.objects.at[s].m.view.maxw = r.a; c.objects.at[s].m.view.maxh = r.b; }
+        else { c.objects.at[s].m.view.minw = r.a; c.objects.at[s].m.view.minh = r.b; }
+    } else if r.op <= 12 {
+        if r.op == 11 && r.a != 0 && !c.has(r.a, Kind.Output) { return c.bad(); }
+        let bit = if r.op <= 10 { 1u32 } else { 2u32 };
+        c.objects.at[i].m.view.flags = if r.op % 2 == 1 { m.view.flags | bit } else { m.view.flags & ~bit };
+        return !v.initial || suggest(inout c, s);
+    } else { return c.enqueue(s, 8, 0, 0);
+    }
+    return true;
+}

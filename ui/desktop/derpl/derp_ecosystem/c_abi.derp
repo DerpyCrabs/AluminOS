@@ -1,0 +1,364 @@
+// Owner-thread API. Rune retains each immutable font slot for the lifetime
+// of the process. Wallpaper and snapshot bytes are copied. Output spans
+// remain valid until the next render of that surface or shell shutdown.
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+import std.core.text.{ utf8_error_offset };
+import rune.{ Surface };
+import rune.fonts.{ rune_register_font };
+import rune.scene.{ Size };
+import model.{ Model, EcoStatus, EcoWindowInfo, EcoOutputInfo, EcoPixels, EcoRegion, EcoRegions, EcoAction, Input, Entry, Details, MENU_TOAST, MENU_AUDIO_OSD, MENU_KEYBOARD, CLOSE_MENU, NO_REGION, act, px, scale };
+import wallpaper.{ Wallpaper };
+import shell.window_icon.{ clear_icons, set_app_icon };
+import render.{ Canvas, dispatch, bottom, paint, popup_size };
+import events.{ pointer, key };
+
+linear struct Shell {
+    m: Model, pane: Surface[Model], wallpaper: Wallpaper, width: u32, height: u32,
+    pending: Vec[EcoWindowInfo], outputs: Vec[EcoOutputInfo], syncing: bool,
+    panel: Canvas, decor: Canvas, popup: Canvas,
+}
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn with_shell[R, cap E](f: inout scoped fn(inout Shell) -> R can(E)) -> Option[R] can(E) {
+    return STATE.with::[Option[R]](|inout addr| {
+            if addr == 0 { return None; }
+            let ptr = trust(RawPtr) { addr as *mut Shell };
+            return trust(RawPtr) { Some(f(inout *ptr)) };
+        });
+}
+fn install(next: usize) can(Alloc, Ffi, Block) {
+    let old = STATE.with::[usize](|inout addr| { return replace(inout addr, next); });
+    if old != 0 {
+        let ptr = trust(RawPtr) { old as *mut Shell };
+        let prev = trust(RawPtr) { move *ptr };
+        free_typed::[Shell](ptr);
+        (move prev).dispose();
+    }
+}
+impl Shell {
+
+    fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Shell { m, pane, wallpaper, width: _, height: _, pending, outputs, syncing: _, panel, decor, popup } = move self;
+        (move pane).dispose();
+        (move m).dispose();
+        (move wallpaper).dispose();
+        (move pending).dispose();
+        (move outputs).dispose();
+        (move panel).dispose();
+        (move decor).dispose();
+        (move popup).dispose();
+    }
+}
+
+// A Rune slot is immutable even after the owning shell shuts down. Validate
+// the face before publishing it so a failed load can be retried.
+@extern("C") fn FT_Init_FreeType(lib: *mut*mut u8) -> i32;
+@extern("C") fn FT_New_Memory_Face(lib: *mut u8, data: *u8, n: i64, index: i64, out: *mut*mut u8) -> i32;
+@extern("C") fn FT_Done_Face(face: *mut u8) -> i32;
+@extern("C") fn FT_Done_FreeType(lib: *mut u8) -> i32;
+@export("C")
+pub fn eco_shell_set_font(slot: u32, font_ptr: *u8, font_len: usize) -> bool can(Ffi) {
+    if slot >= 16 || ptr_is_null(font_ptr) || font_len == 0 || font_len > i64.MAX as usize { return false; }
+    var lib = null_mut::[u8]();
+    if trust(RawPtr) { FT_Init_FreeType(raw_mut(inout lib)) } != 0 { return false; }
+    defer { let _ = FT_Done_FreeType(lib); }
+    var face = null_mut::[u8]();
+    if trust(RawPtr) { FT_New_Memory_Face(lib, font_ptr, font_len as i64, 0, raw_mut(inout face)) } != 0 { return false; }
+    let _ = FT_Done_Face(face);
+    return rune_register_font(slot, font_ptr, font_len);
+}
+@export("C")
+pub fn eco_shell_init(font_ptr: *u8, font_len: usize) -> bool can(Alloc, Ffi, Block) {
+    if !eco_shell_set_font(0, font_ptr, font_len) { return false; }
+    let pane = match Surface::[Model].new(Size { width: 1.0, height: 1.0 }, 1.0, dispatch) { Ok(v) => move v, Err(_) => return false };
+    let next = Shell { m: Model.new(), pane: move pane, wallpaper: Wallpaper.new(), width: 0, height: 0,
+        pending: Vec::[EcoWindowInfo].new(), outputs: Vec::[EcoOutputInfo].new(), syncing: false,
+        panel: Canvas.new(), decor: Canvas.new(), popup: Canvas.new() };
+    let ptr = alloc_typed::[Shell](1usize);
+    if ptr_is_null(ptr as *mut u8) { (move next).dispose(); return false; }
+    trust(RawPtr) { *ptr = move next; }
+    install(ptr as usize);
+    return true;
+}
+@export("C")
+pub fn eco_shell_shutdown() can(Alloc, Ffi, Block) {
+    install(0);
+
+    clear_icons();
+}
+// A null pointer with zero length clears the application's icon.
+@export("C")
+pub fn eco_shell_set_app_icon(app_id: u32, ptr: *u8, len: usize) -> bool can(Alloc) {
+    if ptr_is_null(ptr) != (len == 0) || len > 1048576 { return false; }
+    return with_shell::[bool](|inout s| {
+            if len == 0 { return set_app_icon(inout s.m.icons, app_id, ""); }
+            let bytes = trust(RawPtr) { slice_from_raw(ptr, len) };
+            return set_app_icon(inout s.m.icons, app_id, bytes);
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_set_wallpaper(ptr: *u8, len: usize) -> bool can(Alloc, Ffi) {
+    if ptr_is_null(ptr) || len == 0 { return false; }
+    return with_shell::[bool](|inout s| {
+            let bytes = trust(RawPtr) { slice_from_raw(ptr, len) };
+            return s.wallpaper.set(bytes);
+        }) ?? false;
+}
+fn clean(window: EcoWindowInfo) -> EcoWindowInfo {
+    var w = window;
+    let n = if w.title_len > 96 { 96usize } else { w.title_len as usize };
+    w.title_len = (utf8_error_offset(w.title[..n]) ?? n) as u32;
+    if w.title_len == 0 {
+        let name = if w.application == 4 { "Camera" } else if w.application == 1 || w.application == 0 { "DerpBird" } else { "Window" };
+        for i in 0usize..name.len() { w.title[i] = name[i]; }
+        w.title_len = name.len() as u32;
+    }
+    return w;
+}
+// Entries arrive in index order. Index zero starts a fresh list.
+// A null pointer at index zero clears the list.
+fn entry(inout items: Vec[Entry], index: u32, id: u64, ptr: *u8, len: usize) -> bool can(Alloc) {
+    if index == 0 { items.clear(); }
+    if ptr_is_null(ptr) { return index == 0 && len == 0; }
+    if index as usize != items.len() || index >= 256 { return false; }
+    let n = if len > 96 { 96usize } else { len };
+    let bytes = trust(RawPtr) { slice_from_raw(ptr, n) };
+    var item = Entry { id: id, len: utf8_error_offset(bytes) ?? n, ..default };
+    for i in 0usize..n { item.bytes[i] = bytes[i]; }
+    return match items.push(item) { Ok(_) => true, Err(_) => false };
+}
+fn blank() -> EcoPixels { return EcoPixels { ptr: null_ptr::[u8](), width: 0, height: 0, stride: 0 }; }
+fn pixels(f: Canvas) -> EcoPixels {
+    if f.failed { return blank(); }
+    return EcoPixels { ptr: f.bytes.as_ptr(), width: f.w as u32, height: f.h as u32, stride: f.w as u32 * 4u32 };
+}
+fn none() -> EcoRegions { return EcoRegions { ptr: null_ptr::[EcoRegion](), count: 0 }; }
+fn regions(f: Canvas) -> EcoRegions {
+    if f.failed { return none(); }
+    return EcoRegions { ptr: f.regions.as_ptr(), count: f.regions.len() };
+}
+@export("C")
+pub fn eco_shell_set_viewport(width: u32, height: u32) {
+    let _ = with_shell::[()](|inout s| {
+            s.width = width;
+            s.height = height;
+            s.outputs.clear();
+        });
+}
+// Optional multi-output layouts follow set_viewport. Coordinates are relative
+// to the full canvas. Without these calls status describes the only output.
+@export("C")
+pub fn eco_shell_push_output(output: EcoOutputInfo) -> bool can(Alloc) {
+    return with_shell::[bool](|inout s| {
+            if output.x < 0 || output.y < 0 || output.width == 0 || output.height == 0 || output.width > 32768 || output.height > 32768 ||
+            output.x as u64 + output.width as u64 > s.width as u64 || output.y as u64 + output.height as u64 > s.height as u64 { return false; }
+            return match s.outputs.push(output) { Ok(_) => true, Err(_) => false };
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_set_status(status: EcoStatus) {
+    let _ = with_shell::[()](|inout s| {
+            s.m.status = status;
+        });
+}
+// Local civil time as epoch seconds. Unknown CPU, memory or battery
+// percentages use a sentinel above 100.
+@export("C")
+pub fn eco_shell_set_details(local_secs: i64, cpu: u32, memory: u32) {
+    let _ = with_shell::[()](|inout s| {
+            s.m.details = Details { local_secs: local_secs, cpu: cpu, memory: memory, has_date: local_secs >= 0 && local_secs < 253402300800i64 };
+        });
+}
+@export("C")
+pub fn eco_shell_begin_windows() {
+    let _ = with_shell::[()](|inout s| {
+            s.pending.clear(); s.syncing = true;
+        });
+}
+@export("C")
+pub fn eco_shell_push_window(window: EcoWindowInfo) -> bool can(Alloc) {
+    return with_shell::[bool](|inout s| {
+            if !s.syncing || window.id == 0 || window.tab_index >= 128 || s.pending.len() >= 128 { s.syncing = false; return false; }
+            if let Err(_) = s.pending.push(clean(window)) { s.syncing = false; return false; }
+            return true;
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_end_windows() -> bool can(Alloc) {
+    return with_shell::[bool](|inout s| {
+            if !s.syncing { return false; }
+            s.syncing = false;
+            let next = replace(inout s.pending, Vec::[EcoWindowInfo].new());
+            let prev = replace(inout s.m.windows, move next);
+            let empty = replace(inout s.pending, move prev);
+            (move empty).dispose();
+            let windows = s.m.windows.as_slice();
+            s.decor.hits.retain(|h| {
+                for w in windows {
+                    if w.id == h.owner { return true; }
+                }
+                return false;
+            });
+            return true;
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_set_wifi_entry(index: u32, generation: u64, ptr: *u8, len: usize) -> bool can(Alloc) {
+    return with_shell::[bool](|inout s| {
+            return entry(inout s.m.wifi, index, generation, ptr, len);
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_set_clipboard_entry(index: u32, id: u64, ptr: *u8, len: usize) -> bool can(Alloc) {
+    return with_shell::[bool](|inout s| {
+            return entry(inout s.m.clips, index, id, ptr, len);
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_open_menu(kind: u32, view: u64, task: u64) -> bool {
+    return with_shell::[bool](|inout s| {
+            if kind == 0 || kind > MENU_TOAST || view == 0 || view == 2 { return false; }
+            // Keep the launcher associated with its opener, including when a
+            // subsequent panel repaint iterates across the remaining outputs.
+            s.m.out = EcoOutputInfo { width: s.width, height: s.height, workspace_count: s.m.status.workspace_count, workspace_slot: s.m.status.workspace_slot, ..default };
+            if !s.outputs.is_empty() {
+                s.m.out = s.outputs.as_slice()[0];
+                for out in s.outputs.as_slice() {
+                    let i = s.m.input;
+                    if i.view == 2 && i.x >= out.x && i.y >= out.y && i.x < out.x + out.width as i32 && i.y < out.y + out.height as i32 { s.m.out = out; break; }
+                }
+            }
+            s.m.query.clear(); s.m.input = Input { selected: if kind == MENU_KEYBOARD && s.m.status.input_method == 1 { 1usize } else { 0usize }, menu: kind, popup: view, task: task, ..default };
+            s.popup.hits.clear();
+            return true;
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_close_menu() {
+    let _ = with_shell::[()](|inout s| {
+            s.m.query.clear(); s.m.input = Input { ..default }; s.popup.hits.clear();
+        });
+}
+@export("C")
+pub fn eco_shell_active_menu() -> u32 {
+    return with_shell::[u32](|inout s| {
+            return s.m.input.menu;
+        }) ?? 0u32;
+}
+
+@export("C")
+pub fn eco_shell_popup_size(kind: u32, scale_pct: u32) -> u64 can(Alloc, Ffi, Block) {
+    return with_shell::[u64](|inout s| { return popup_size(inout s.pane, inout s.m, kind, scale_pct); }) ?? 0u64;
+}
+@export("C")
+pub fn eco_shell_render_panel() -> bool can(Alloc, Ffi, Block) {
+    return with_shell::[bool](|inout s| {
+            if let Err(_) = s.panel.start(s.width, s.height, !s.outputs.is_empty() || !s.wallpaper.loaded()) { return false; }
+            s.panel.hits.clear();
+            let saved = s.m.out;
+            defer { s.m.out = saved; }
+            if s.outputs.is_empty() {
+                let out = EcoOutputInfo { width: s.width, height: s.height, workspace_slot: s.m.status.workspace_slot, workspace_count: s.m.status.workspace_count, ..default };
+                if let Err(_) = bottom(inout s.pane, inout s.m, inout s.panel, inout s.wallpaper, out) { return false; }
+            } else {
+                for out in s.outputs.as_slice() {
+                    if let Err(_) = bottom(inout s.pane, inout s.m, inout s.panel, inout s.wallpaper, out) { return false; }
+                }
+            }
+            s.panel.failed = false;
+            return true;
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_render_decoration(view: u64, id: u64) -> bool can(Alloc, Ffi, Block) {
+    return with_shell::[bool](|inout s| {
+            if view == 0 || view == 2 { return false; }
+            let w = s.m.window(id) ?? return false;
+            let h = px(32.0, scale(s.m.status.ui_scale_pct));
+            if h > w.header_h { return false; }
+            let previous = if s.decor.regions.is_empty() { 0u32 } else { s.decor.regions.as_slice()[0].height };
+            if let Err(_) = s.decor.start(w.header_w, w.header_h, false) { return false; }
+            if previous > h {
+                let buf = s.decor.bytes.as_mut_slice();
+                let end = if previous > w.header_h { w.header_h } else { previous };
+                for i in (w.header_w * h * 4u32) as usize..(w.header_w * end * 4u32) as usize { buf[i] = 0; }
+            }
+            let area = EcoRegion { x: 0, y: 0, width: w.header_w, height: h, target: 100 };
+            s.decor.hits.retain(|hit| { return hit.view != view && hit.owner != id; });
+            if let Err(_) = paint(inout s.pane, inout s.m, inout s.decor, area, view, id) { return false; }
+            s.decor.failed = false;
+            return true;
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_render_popup(width: u32, height: u32) -> bool can(Alloc, Ffi, Block) {
+    return with_shell::[bool](|inout s| {
+            if s.m.input.menu == 0 { return false; }
+            if let Err(_) = s.popup.start(width, height, false) { return false; }
+            let area = EcoRegion { x: 0, y: 0, width: width, height: height, target: NO_REGION };
+            let view = s.m.input.popup;
+            s.popup.hits.clear();
+            if let Err(_) = paint(inout s.pane, inout s.m, inout s.popup, area, view, 0) { return false; }
+            s.popup.failed = false;
+            return true;
+        }) ?? false;
+}
+@export("C")
+pub fn eco_shell_panel_pixels() -> EcoPixels {
+    return with_shell::[EcoPixels](|inout s| {
+            return pixels(s.panel);
+        }) ?? blank();
+}
+@export("C")
+pub fn eco_shell_decor_pixels() -> EcoPixels {
+    return with_shell::[EcoPixels](|inout s| {
+            return pixels(s.decor);
+        }) ?? blank();
+}
+@export("C")
+pub fn eco_shell_popup_pixels() -> EcoPixels {
+    return with_shell::[EcoPixels](|inout s| {
+            return pixels(s.popup);
+        }) ?? blank();
+}
+@export("C")
+pub fn eco_shell_panel_regions() -> EcoRegions {
+    return with_shell::[EcoRegions](|inout s| {
+            return regions(s.panel);
+        }) ?? none();
+}
+@export("C")
+pub fn eco_shell_decor_regions() -> EcoRegions {
+    return with_shell::[EcoRegions](|inout s| {
+            return regions(s.decor);
+        }) ?? none();
+}
+// Pointer kinds 0/1/2/3 are down/up/motion/leave. Button bits are
+// primary=1, secondary=2 and middle=4. Coordinates are view-local.
+@export("C")
+pub fn eco_shell_pointer(view: u64, kind: u32, x: i32, y: i32, button: u32) -> EcoAction {
+    return with_shell::[EcoAction](|inout s| {
+            if view == 2 { return pointer(inout s.m, s.panel, view, kind, x, y, button); }
+            if view == s.m.input.popup { return pointer(inout s.m, s.popup, view, kind, x, y, button); }
+            return pointer(inout s.m, s.decor, view, kind, x, y, button);
+        }) ?? EcoAction { ..default };
+}
+@export("C")
+pub fn eco_shell_key(view: u64, code: u32, pressed: bool, modifiers: u32, scalar: u32) -> EcoAction can(Alloc, Ffi) {
+    return with_shell::[EcoAction](|inout s| {
+            return key(inout s.m, view, code, pressed, modifiers, scalar);
+        }) ?? EcoAction { ..default };
+}
+@export("C")
+pub fn eco_shell_focus(view: u64, active: bool) -> EcoAction {
+    return with_shell::[EcoAction](|inout s| {
+            if !active {
+                if s.m.input.view == view { s.m.input.pressed = None; s.m.input.button = 0; s.m.input.view = 0; }
+                if view == s.m.input.popup && s.m.input.menu != 0 && s.m.input.menu != MENU_TOAST && s.m.input.menu != MENU_AUDIO_OSD { return act(CLOSE_MENU, 0); }
+            }
+            return EcoAction { ..default };
+        }) ?? EcoAction { ..default };
+}
+

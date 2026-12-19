@@ -1,0 +1,371 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import types.{ BtSpan, BtMapping, BtWindow, BtExtent, BtWrite, BtReply, BtManifestRegion, BtImage, BtLookup,
+    OK, TAKEN, IMAGE_RANGE, STORAGE, CAPACITY, ALLOCATION, DESCRIPTOR, MISMATCH, OWNED_WRITES,
+    MAP_CAPACITY, TABLE_PAGES, TRANSITION_PAGES, span, physical_range, fail, success };
+import growth.{ valid_extent, arena, conflicts, next_total, attach_extent, allocate_table_id, locate };
+import policy.{ hits, duplicate, descriptor, extension_allowed_bounded, owned_remap_allowed_bounded };
+import manifest.{ validate_manifest };
+
+// The owner keeps initialized directory entries in a growable buffer. Index zero denotes the arena.
+@repr(C)
+pub struct BtRecord { extent: BtExtent, transition: bool }
+
+pub fn empty_record() -> BtRecord {
+    return BtRecord { extent: BtExtent { ..default }, transition: false };
+}
+
+pub fn swap_buffer(src: Slice[BtRecord], dst: MutSlice[BtRecord]) -> bool
+ensures(result == (src.len() <= dst.len())) {
+    if dst.len() < src.len() { return false; }
+    for i in 0usize..src.len() { dst[i] = src[i]; }
+    return true;
+}
+
+fn directory_valid(records: Slice[BtRecord], transition: bool, base: usize, total: usize) -> bool
+ensures(!result || (total >= base && ((total == base) == (records.len() == 0usize)))) {
+    var next = base;
+    let n = records.len();
+    var i = 0usize;
+    while i < n
+    invariant(i <= n && next >= base && ((i == 0usize) == (next == base)))
+    decreases(n - i) {
+        let r = records[i];
+        let end = next_total(r.extent, next);
+        if r.transition != transition || end.status != OK { return false; }
+        next = end.value;
+        i += 1usize;
+    }
+    return next == total;
+}
+
+fn disjoint(records: Slice[BtRecord], e: BtExtent) -> bool
+ensures(result || (records.len() > 0usize && e.pages > 0usize)) {
+    for i in 0usize..records.len() {
+        if conflicts(records[i].extent, e) { return false; }
+    }
+    return true;
+}
+
+fn append_record(bootstrap: BtExtent, transition: bool, total: usize, records: MutSlice[BtRecord], count: usize, e: BtExtent) -> BtReply
+ensures(result.status != 0u32 || (count < records.len() && e.id_start == total && result.value > total && result.value - total == e.pages)) {
+    let end = attach_extent(bootstrap, total, count, records.len(), e);
+    if end.status != OK { return end; }
+    if !directory_valid(records[..count], transition, bootstrap.pages, total) { return fail(STORAGE); }
+    if !disjoint(records[..count], e) { return fail(ALLOCATION); }
+    let Some(token) = prepare_chunk(e) else { return fail(ALLOCATION); };
+    records[count] = commit_permanent(move token, transition);
+    return end;
+}
+
+fn partition(records: Slice[BtRecord], id: usize) -> usize
+ensures(result <= records.len()) {
+    var lo = 0usize;
+    var hi = records.len();
+    while lo < hi
+    invariant(lo <= hi && hi <= records.len())
+    decreases(hi - lo) {
+        let mid = lo + (hi - lo) / 2usize;
+        if records[mid].extent.id_start <= id { lo = mid + 1usize; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn lookup(bootstrap: BtExtent, transition: bool, records: Slice[BtRecord], total: usize, id: usize, slot: usize) -> BtLookup
+ensures(result.status != 0u32 || (id < total && slot < 512usize && result.extent_idx <= records.len())) {
+    let bad = BtLookup { status: STORAGE, ..default };
+    if id >= total { return bad; }
+    if id < bootstrap.pages { return locate(bootstrap, 0usize, id, slot); }
+    let pos = partition(records, id);
+    if pos == 0usize { return bad; }
+    let r = records[pos - 1usize];
+    if r.transition != transition || r.extent.id_start < bootstrap.pages { return bad; }
+    if r.extent.id_start >= total || r.extent.pages > total - r.extent.id_start { return bad; }
+    return locate(r.extent, pos, id, slot);
+}
+fn hits_tables(records: Slice[BtRecord], m: BtMapping) -> bool
+ensures(!result || records.len() > 0usize) {
+    for i in 0usize..records.len() {
+        if hits(records[i].extent, span(m.physical_start, m.pages), span(m.virtual_start, m.pages)) { return true; }
+    }
+    return false;
+}
+
+// The exclusive caller samples volatile slots, validates the entire journal, then issues stores.
+fn validate_journal(bootstrap: BtExtent, transition: bool, records: Slice[BtRecord], total: usize, allocated: usize,
+    writes: Slice[BtWrite], bound: usize, change: bool, hardware: u64) -> u32
+ensures(result != OK || (bound > 0usize && bound <= OWNED_WRITES && writes.len() <= bound && (writes.len() == 0usize || allocated <= total))) {
+    if bound == 0usize || bound > OWNED_WRITES || writes.len() > bound { return CAPACITY; }
+    if writes.len() > 0usize && allocated > total { return ALLOCATION; }
+    var sorted = true;
+    for i in 0usize..writes.len() {
+        let w = writes[i];
+        if w.table >= allocated { return ALLOCATION; }
+        let target = lookup(bootstrap, transition, records, total, w.table, w.slot);
+        if target.status != OK || target.physical_addr != w.table_address { return ALLOCATION; }
+        if change && w.expected == 0u64 { return DESCRIPTOR; }
+        if !change && (w.expected != 0u64 || (w.value & 1u64) == 0u64) { return MISMATCH; }
+        if duplicate(writes, i, inout sorted) { return DESCRIPTOR; }
+        let code = descriptor(w, change, hardware);
+        if code != OK { return code; }
+    }
+    return OK;
+}
+
+pub linear struct ArenaLease { base: u64 }
+pub linear struct TransitionLease { base: u64 }
+pub linear struct PublicationLease { base: u64, transition: bool }
+pub linear struct ExtentToken { extent: BtExtent }
+pub linear struct DetachedLease { extent: BtExtent }
+
+enum Owner { Fresh, Burned, Main(ArenaLease), Temporary(TransitionLease), Live(PublicationLease) }
+enum Retention { Empty, Failed, Ready }
+
+linear struct Store {
+    owner: Owner,
+    image: BtExtent,
+    bootstrap: BtExtent,
+    allocated: usize,
+    total: usize,
+    count: usize,
+    retention: Retention,
+    length: usize,
+    retained: [BtManifestRegion; MAP_CAPACITY],
+}
+
+linear struct Pair { main: Store, temporary: Store }
+
+static TABLES: StaticIrqLinearOrderedMutex[Pair, 2] = StaticIrqLinearOrderedMutex::[Pair, 2].new(Pair {
+        main: Store { owner: Owner.Fresh, image: BtExtent { ..default }, bootstrap: BtExtent { ..default },
+            allocated: 0usize, total: 0usize, count: 0usize, retention: Retention.Empty, length: 0usize,
+            retained: [BtManifestRegion { mapping: BtMapping { ..default }, ..default }; 8192] },
+        temporary: Store { owner: Owner.Fresh, image: BtExtent { ..default }, bootstrap: BtExtent { ..default },
+            allocated: 0usize, total: 0usize, count: 0usize, retention: Retention.Empty, length: 0usize,
+            retained: [BtManifestRegion { mapping: BtMapping { ..default }, ..default }; 8192] },
+    });
+
+fn held(owner: Owner) -> bool
+ensures(result == (match owner { Owner.Fresh => false, Owner.Burned => false, _ => true })) {
+    return match owner { Owner.Fresh => false, Owner.Burned => false, _ => true };
+}
+
+fn live(owner: Owner, transition: bool, base: u64) -> bool
+ensures(result == (match owner { Owner.Live(p) => p.transition == transition && p.base == base, _ => false })) {
+    return match owner { Owner.Live(p) => p.transition == transition && p.base == base, _ => false };
+}
+
+fn reserve(inout owner: Owner) -> bool
+ensures(!result || (match owner { Owner.Burned => true, _ => false })) {
+    match move owner {
+        Owner.Fresh => { owner = Owner.Burned; return match owner { Owner.Burned => true, _ => false }; },
+        other => { owner = move other; return false; },
+    }
+}
+
+fn acquire(inout s: Store, other: Store, transition: bool, image: BtImage, start: u64) -> u32
+ensures(result != OK || (s.total == (if transition { TRANSITION_PAGES } else { TABLE_PAGES }) &&
+    s.bootstrap.pages == s.total && s.bootstrap.virtual_start == start)) {
+    if !reserve(inout s.owner) { return TAKEN; }
+    let pages = if transition { TRANSITION_PAGES } else { TABLE_PAGES };
+    let e = arena(image, start, pages);
+    let p = physical_range(image, BtSpan { start: image.virtual_start, end: image.virtual_end });
+    if e.pages == 0usize || p.end <= p.start { return IMAGE_RANGE; }
+    if other.count != 0usize && (other.image.virtual_start != image.virtual_start || other.image.physical_start != p.start ||
+        other.image.pages != ((p.end - p.start) / 4096u64) as usize) { return IMAGE_RANGE; }
+    if held(other.owner) && conflicts(e, other.bootstrap) { return IMAGE_RANGE; }
+    s.image = BtExtent { virtual_start: image.virtual_start, physical_start: p.start, pages: ((p.end - p.start) / 4096u64) as usize, ..default };
+    s.bootstrap = e;
+    s.total = pages;
+    let owner = inout s.owner;
+    match move owner {
+        Owner.Burned => {
+            if transition { owner = Owner.Temporary(TransitionLease { base: start }); }
+            else { owner = Owner.Main(ArenaLease { base: start }); }
+            return OK;
+        },
+        other_owner => { owner = move other_owner; return TAKEN; },
+    }
+}
+
+pub fn take(transition: bool, image: BtImage, start: u64) -> u32 can(LockLevel <= 2) {
+    return TABLES.with::[u32](|inout pair| {
+            if transition { return acquire(inout pair.temporary, pair.main, true, image, start); }
+            return acquire(inout pair.main, pair.temporary, false, image, start);
+        });
+}
+
+fn handoff(inout owner: Owner) -> bool
+ensures(!result || (match owner { Owner.Live(_) => true, _ => false })) {
+    match move owner {
+        Owner.Main(lease) => {
+            let ArenaLease { base } = move lease;
+            owner = Owner.Live(PublicationLease { base: base, transition: false });
+            return match owner { Owner.Live(_) => true, _ => false };
+        },
+        Owner.Temporary(lease) => {
+            let TransitionLease { base } = move lease;
+            owner = Owner.Live(PublicationLease { base: base, transition: true });
+            return match owner { Owner.Live(_) => true, _ => false };
+        },
+        other => { owner = move other; return false; },
+    }
+}
+
+pub fn publish_owner(transition: bool) -> bool can(LockLevel <= 2) {
+    return TABLES.with::[bool](|inout pair| {
+            if transition { return handoff(inout pair.temporary.owner); }
+            return handoff(inout pair.main.owner);
+        });
+}
+
+fn retain(inout s: Store, source: Slice[BtManifestRegion]) -> u32
+ensures(result != OK || (s.length == source.len() && s.length <= MAP_CAPACITY && s.retention == Retention.Ready)) {
+    if !held(s.owner) || s.retention != Retention.Empty { return STORAGE; }
+    s.retention = Retention.Failed;
+    let code = validate_manifest(source);
+    if code != OK { return code; }
+    for i in 0usize..source.len() { s.retained[i] = source[i]; }
+    s.length = source.len();
+    s.retention = Retention.Ready;
+    return OK;
+}
+
+pub fn retain_manifest(transition: bool, source: Slice[BtManifestRegion]) -> u32 can(LockLevel <= 2) {
+    return TABLES.with::[u32](|inout pair| {
+            if transition { return retain(inout pair.temporary, source); }
+            return retain(inout pair.main, source);
+        });
+}
+
+pub fn prepare_chunk(e: BtExtent) -> Option[ExtentToken] {
+    if !valid_extent(e) { return None; }
+    return Some(ExtentToken { extent: e });
+}
+
+pub fn detach(own token: ExtentToken) -> DetachedLease {
+    let ExtentToken { extent } = move token;
+    return DetachedLease { extent: extent };
+}
+
+pub fn reattach(own lease: DetachedLease) -> ExtentToken {
+    let DetachedLease { extent } = move lease;
+    return ExtentToken { extent: extent };
+}
+
+pub fn cancel_chunk(own token: ExtentToken) -> BtExtent {
+    let ExtentToken { extent } = move token;
+    return extent;
+}
+
+fn commit_permanent(own token: ExtentToken, transition: bool) -> BtRecord {
+    let ExtentToken { extent } = move token;
+    return BtRecord { extent: extent, transition: transition };
+}
+
+fn attach(inout s: Store, other: Store, transition: bool, records: MutSlice[BtRecord], peer: Slice[BtRecord], e: BtExtent) -> BtReply
+ensures(result.status != OK || (s.count <= records.len() && s.total == result.value && s.total > e.id_start && s.total - e.id_start == e.pages)) {
+    if !held(s.owner) || peer.len() != other.count || !directory_valid(peer, !transition, other.bootstrap.pages, other.total) { return fail(STORAGE); }
+    if s.count >= records.len() { return fail(CAPACITY); }
+    if conflicts(e, s.image) || (held(other.owner) && conflicts(e, other.image)) || !disjoint(peer, e) { return fail(ALLOCATION); }
+    let end = append_record(s.bootstrap, transition, s.total, records, s.count, e);
+    if end.status != OK { return end; }
+    s.count += 1usize;
+    s.total = end.value;
+    return end;
+}
+
+pub fn grow(transition: bool, records: MutSlice[BtRecord], peer: Slice[BtRecord], e: BtExtent) -> BtReply can(LockLevel <= 2) {
+    return TABLES.with::[BtReply](|inout pair| {
+            if transition { return attach(inout pair.temporary, pair.main, true, records, peer, e); }
+            return attach(inout pair.main, pair.temporary, false, records, peer, e);
+        });
+}
+
+fn allocate(inout s: Store) -> BtReply
+ensures(result.status != OK || (s.allocated <= s.total && result.value < s.total)) {
+    if !held(s.owner) { return fail(STORAGE); }
+    return allocate_table_id(inout s.allocated, s.total);
+}
+
+pub fn allocate_id(transition: bool) -> BtReply can(LockLevel <= 2) {
+    return TABLES.with::[BtReply](|inout pair| {
+            if transition { return allocate(inout pair.temporary); }
+            return allocate(inout pair.main);
+        });
+}
+
+@repr(C)
+pub struct BtStats { pub pages: usize, pub allocated: usize, pub extents: usize, pub ready: bool, pub retained: bool }
+
+fn stats(s: Store, transition: bool) -> BtStats {
+    return BtStats { pages: s.total, allocated: s.allocated, extents: s.count, ready: live(s.owner, transition, s.bootstrap.virtual_start), retained: s.retention == Retention.Ready };
+}
+
+pub fn state(transition: bool) -> BtStats can(LockLevel <= 2) {
+    return TABLES.with::[BtStats](|inout pair| {
+            if transition { return stats(pair.temporary, true); }
+            return stats(pair.main, false);
+        });
+}
+
+fn resolve(s: Store, transition: bool, records: Slice[BtRecord], id: usize, slot: usize) -> BtLookup
+ensures(result.status != OK || (id < s.total && records.len() == s.count && slot < 512usize)) {
+    if !held(s.owner) || records.len() != s.count { return BtLookup { status: STORAGE, ..default }; }
+    return lookup(s.bootstrap, transition, records, s.total, id, slot);
+}
+
+pub fn resolve_slot(transition: bool, records: Slice[BtRecord], id: usize, slot: usize) -> BtLookup can(LockLevel <= 2) {
+    return TABLES.with::[BtLookup](|inout pair| {
+            if transition { return resolve(pair.temporary, true, records, id, slot); }
+            return resolve(pair.main, false, records, id, slot);
+        });
+}
+
+fn journal(s: Store, transition: bool, records: Slice[BtRecord], allocated: usize, writes: Slice[BtWrite], bound: usize, change: bool, hardware: u64) -> u32
+ensures(result != OK || (records.len() == s.count && bound > 0usize && bound <= OWNED_WRITES && writes.len() <= bound)) {
+    if !live(s.owner, transition, s.bootstrap.virtual_start) || records.len() != s.count { return STORAGE; }
+    if !directory_valid(records, transition, s.bootstrap.pages, s.total) { return STORAGE; }
+    if writes.len() != 0usize && allocated > s.allocated { return ALLOCATION; }
+    return validate_journal(s.bootstrap, transition, records, s.total, allocated, writes, bound, change, hardware);
+}
+
+pub fn check_journal(transition: bool, records: Slice[BtRecord], allocated: usize, writes: Slice[BtWrite], bound: usize, change: bool, hardware: u64) -> u32 can(LockLevel <= 2) {
+    return TABLES.with::[u32](|inout pair| {
+            if transition { return journal(pair.temporary, true, records, allocated, writes, bound, change, hardware); }
+            return journal(pair.main, false, records, allocated, writes, bound, change, hardware);
+        });
+}
+
+fn admit(s: Store, other: Store, transition: bool, records: Slice[BtRecord], peer: Slice[BtRecord], windows: Slice[BtWindow],
+    m: BtMapping, bound: usize, owned: bool) -> u32
+ensures(result != OK || (s.retention == Retention.Ready && (!owned || m.kind == 0u32))) {
+    if s.retention != Retention.Ready || s.length > MAP_CAPACITY { return STORAGE; }
+    if !owned { return extension_allowed_bounded(s.retained[..s.length], windows, m, bound); }
+    if s.count != records.len() || other.count != peer.len() ||
+    !directory_valid(records, transition, s.bootstrap.pages, s.total) || !directory_valid(peer, !transition, other.bootstrap.pages, other.total) { return STORAGE; }
+    let conflict = hits_tables(records, m) || hits_tables(peer, m) ||
+    (held(other.owner) && hits(other.image, span(m.physical_start, m.pages), span(m.virtual_start, m.pages)));
+    return owned_remap_allowed_bounded(s.retained[..s.length], windows, m, bound, s.image, conflict);
+}
+
+pub fn admit_mapping(transition: bool, records: Slice[BtRecord], peer: Slice[BtRecord], windows: Slice[BtWindow],
+    m: BtMapping, bound: usize, owned: bool) -> u32 can(LockLevel <= 2) {
+    return TABLES.with::[u32](|inout pair| {
+            if transition { return admit(pair.temporary, pair.main, true, records, peer, windows, m, bound, owned); }
+            return admit(pair.main, pair.temporary, false, records, peer, windows, m, bound, owned);
+        });
+}
+
+// The verified builder can commit a batch of newly initialized table IDs.
+fn adopt(inout s: Store, count: usize) -> bool
+ensures(!result || (s.allocated == count && count <= s.total)) {
+    if !held(s.owner) || count < s.allocated || count > s.total { return false; }
+    s.allocated = count;
+    return true;
+}
+
+pub fn adopt_prefix(transition: bool, count: usize) -> bool can(LockLevel <= 2) {
+    return TABLES.with::[bool](|inout pair| {
+            if transition { return adopt(inout pair.temporary, count); }
+            return adopt(inout pair.main, count);
+        });
+}

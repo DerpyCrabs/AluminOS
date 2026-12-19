@@ -1,0 +1,71 @@
+// Status ranges group memory (1..5), EPT (6..10), boot (11..17),
+// chains (18..22, 32 + memory), device layout (23) and ABI errors.
+pub const OK: u32 = 0u32;
+pub const EMPTY: u32 = 1u32;
+pub const OVERFLOW: u32 = 2u32;
+pub const OVERLAP: u32 = 3u32;
+pub const UNMAPPED: u32 = 4u32;
+pub const READ_ONLY: u32 = 5u32;
+pub const ADDRESS: u32 = 6u32;
+pub const PERMISSIONS: u32 = 7u32;
+pub const CONFLICT: u32 = 8u32;
+pub const NO_FRAMES: u32 = 9u32;
+pub const DUPLICATE: u32 = 10u32;
+pub const TRUNCATED: u32 = 11u32;
+pub const MAGIC: u32 = 12u32;
+pub const PROTOCOL: u32 = 13u32;
+pub const PAYLOAD: u32 = 14u32;
+pub const E820: u32 = 15u32;
+pub const LAYOUT: u32 = 16u32;
+pub const COMMAND: u32 = 17u32;
+pub const SIZE: u32 = 18u32;
+pub const INDEX: u32 = 19u32;
+pub const CYCLE: u32 = 20u32;
+pub const INDIRECT: u32 = 21u32;
+pub const ORDER: u32 = 22u32;
+pub const DEVICE: u32 = 23u32;
+pub const INVALID: u32 = 24u32;
+pub const FULL: u32 = 25u32;
+pub const CHAIN: u32 = 32u32;
+
+@repr(C)
+pub struct HvResult { pub status: u32 = OK, pub value: u64 = 0u64 }
+
+pub fn fail(code: u32) -> HvResult
+ensures(result.status == code) { return HvResult { status: code, ..default }; }
+
+pub fn ok(v: u64) -> HvResult
+ensures(result.status == OK && result.value == v) { return HvResult { value: v, ..default }; }
+
+pub fn power(n: u64) -> bool
+ensures(result == (n > 0u64 && (n & (n - 1u64)) == 0u64)) {
+    return n > 0u64 && (n & (n - 1u64)) == 0u64;
+}
+
+pub fn bounds(limit: u64, at: u64, n: u64) -> u32
+ensures((result == OK) == (at <= limit && n <= limit - at)) {
+    if n > u64.MAX - at { return OVERFLOW; }
+    if at + n > limit { return UNMAPPED; }
+    return OK;
+}
+
+// Little endian fields. Callers validate the enclosing record first.
+pub fn get(b: Slice[u8], pos: usize, n: usize) -> u64
+ensures(result == 0u64 || (n <= 8usize && pos <= b.len() && n <= b.len() - pos)) {
+    var v = 0u64;
+    if n > 8usize || pos > b.len() || n > b.len() - pos { return v; }
+    for i in 0usize..n { v |= (b[pos + i] as u64) << ((i as u64) * 8u64); }
+    return v;
+}
+
+pub fn put(b: MutSlice[u8], pos: usize, n: usize, v: u64) {
+    if n > 8usize || pos > b.len() || n > b.len() - pos { return; }
+    for i in 0usize..n { b[pos + i] = ((v >> ((i as u64) * 8u64)) & 255u64) as u8; }
+}
+
+pub fn copy(dst: MutSlice[u8], pos: usize, src: Slice[u8]) -> bool
+ensures(result == (pos <= dst.len() && src.len() <= dst.len() - pos)) {
+    if pos > dst.len() || src.len() > dst.len() - pos { return false; }
+    for i in 0usize..src.len() { dst[pos + i] = src[i]; }
+    return true;
+}

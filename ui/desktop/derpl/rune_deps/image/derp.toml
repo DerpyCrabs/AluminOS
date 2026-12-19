@@ -1,0 +1,8 @@
+[package]
+name = "image"
+version = "0.1.0"
+entry = "image.derp"
+test = "image_tests.derp"
+
+[build]
+libs = ["png16", "webp", "m"]

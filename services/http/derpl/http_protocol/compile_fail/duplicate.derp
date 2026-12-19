@@ -1,0 +1,6 @@
+import worker.{ Request };
+// DL3102
+fn duplicate(own request: Request, consume: fn(own Request)) {
+    consume(move request);
+    consume(move request);
+}

@@ -1,3 +1,19 @@
+use crate::derpl_ffi::pe_loader::{
+    safe::{wpe_peb, wpe_teb},
+    wpe_apartment_state, wpe_dpi,
+};
+
+macro_rules! field {
+    ($bytes:ident, $name:ident, $ty:ty) => {{
+        let at = core::mem::offset_of!(Self, $name);
+        <$ty>::from_le_bytes(
+            $bytes[at..at + core::mem::size_of::<$ty>()]
+                .try_into()
+                .unwrap(),
+        )
+    }};
+}
+
 pub const TEB_TLS_EXPANSION_OFFSET: u64 = 0x1780;
 pub const TEB_HOME_CPU_OFFSET: u64 = 0x1880;
 pub const TEB_HEAP_CACHE_OFFSET: u64 = 0x1888;
@@ -89,28 +105,41 @@ impl Teb {
         pid: u64,
         tid: u64,
     ) -> Self {
+        let mut bytes = [0; core::mem::size_of::<Self>()];
+        assert_eq!(
+            wpe_teb(
+                &mut bytes,
+                self_va,
+                peb_va,
+                stack_base,
+                stack_limit,
+                pid,
+                tid
+            ),
+            0
+        );
         Self {
-            exception_list: u64::MAX,
-            stack_base: stack_base,
-            stack_limit: stack_limit,
+            exception_list: field!(bytes, exception_list, u64),
+            stack_base: field!(bytes, stack_base, u64),
+            stack_limit: field!(bytes, stack_limit, u64),
             sub_system_tib: 0,
             fiber_data: 0,
             arbitrary_user_pointer: 0,
-            self_ptr: self_va,
+            self_ptr: field!(bytes, self_ptr, u64),
             _reserved_38: [0; 8],
-            client_id_process: pid,
-            client_id_thread: tid,
+            client_id_process: field!(bytes, client_id_process, u64),
+            client_id_thread: field!(bytes, client_id_thread, u64),
             _reserved_50: [0; 8],
             tls_pointer: 0,
-            peb: peb_va,
+            peb: field!(bytes, peb, u64),
             last_error: 0,
             _reserved_6c: [0; 5132],
-            deallocation_stack: stack_limit,
+            deallocation_stack: field!(bytes, deallocation_stack, u64),
             tls_slots: [0; 64],
             _reserved_1680: [0; 256],
             tls_expansion_slots: 0,
             _reserved_1788: [0; 248],
-            home_cpu: u32::MAX,
+            home_cpu: field!(bytes, home_cpu, u32),
             dpi_context: 0,
             heap_cache: TebHeapCache::zeroed(),
             apartment: Apartment::default(),
@@ -158,32 +187,28 @@ const _: () = {
 };
 impl Peb {
     pub fn init(image_base: u64, num_cpus: u32) -> Self {
-        let mut params = [0u8; 0x400];
-        params[0..4].copy_from_slice(&0x400u32.to_le_bytes()); // MaximumLength
-        params[4..8].copy_from_slice(&0x400u32.to_le_bytes()); // Length
-        params[8..12].copy_from_slice(&1u32.to_le_bytes()); // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
-        params[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes()); // StandardInput
-        params[0x28..0x30].copy_from_slice(&0x1001u64.to_le_bytes()); // StandardOutput
-        params[0x30..0x38].copy_from_slice(&0x1002u64.to_le_bytes()); // StandardError
+        let mut bytes = [0; core::mem::size_of::<Self>()];
+        assert_eq!(wpe_peb(&mut bytes, image_base, num_cpus), 0);
+        let at = core::mem::offset_of!(Self, process_params_storage);
         Self {
             _reserved_0: [0; 2],
             being_debugged: 0,
             _reserved_3: [0; 13],
-            image_base_address: image_base,
+            image_base_address: field!(bytes, image_base_address, u64),
             ldr: 0,
             process_parameters: 0,
             _reserved_28: [0; 8],
             process_heap: 0,
             _reserved_38: [0; 128],
-            number_of_processors: num_cpus,
+            number_of_processors: field!(bytes, number_of_processors, u32),
             _reserved_bc: [0; 92],
-            os_major_version: 10,
-            os_minor_version: 0,
-            os_build_number: 19045,
+            os_major_version: field!(bytes, os_major_version, u32),
+            os_minor_version: field!(bytes, os_minor_version, u32),
+            os_build_number: field!(bytes, os_build_number, u16),
             _reserved_122: [0; 2],
-            os_platform_id: 2,
+            os_platform_id: field!(bytes, os_platform_id, u32),
             _reserved_128: [0; 0x400 - 0x128],
-            process_params_storage: params,
+            process_params_storage: bytes[at..at + 0x400].try_into().unwrap(),
         }
     }
 }
@@ -240,16 +265,13 @@ const _: () = {
 pub const TEB_DPI_CONTEXT: u64 = core::mem::offset_of!(Teb, dpi_context) as u64;
 
 pub fn dpi_awareness(context: i32) -> Option<u32> {
-    match context {
-        -1 | -5 => Some(0),
-        -2 => Some(1),
-        -3 | -4 => Some(2),
-        _ => None,
-    }
+    u32::try_from(wpe_dpi(context, 0, &mut 0)).ok()
 }
 
 pub fn effective_dpi_context(thread: i32, process: i32) -> i32 {
-    if dpi_awareness(thread).is_some() { thread } else { process }
+    let mut effective = 0;
+    wpe_dpi(thread, process, &mut effective);
+    effective
 }
 
 #[test]
@@ -269,29 +291,24 @@ pub const TEB_APARTMENT: u64 = core::mem::offset_of!(Teb, apartment) as u64;
 // COM, OLE and WinRT share the calling thread's apartment. Keep its
 // refcount inline so thread retirement requires no global registry.
 #[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
+#[repr(C, align(4))]
 pub struct Apartment {
-    kind: u32,
-    count: u32,
+    state: [u8; 8],
 }
 
 impl Apartment {
     pub fn initialize(&mut self, multi: bool) -> i32 {
-        if self.count != 0 && self.kind != u32::from(multi) {
-            return 0x80010106u32 as i32; // RPC_E_CHANGED_MODE
-        }
-        let Some(count) = self.count.checked_add(1) else { return 0x8007000eu32 as i32 };
-        self.kind = u32::from(multi);
-        self.count = count;
-        i32::from(count > 1)
+        wpe_apartment_state(&mut self.state, u32::from(multi)) as i32
     }
 
     pub fn uninitialize(&mut self) {
-        self.count = self.count.saturating_sub(1);
+        wpe_apartment_state(&mut self.state, 2);
     }
 
     pub fn kind(&self) -> Option<u32> {
-        (self.count != 0).then_some(self.kind)
+        let mut state = self.state;
+        let kind = wpe_apartment_state(&mut state, 3);
+        (kind != u32::MAX).then_some(kind)
     }
 }
 

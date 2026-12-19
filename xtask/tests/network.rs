@@ -1,19 +1,4 @@
-use xtask::{network, ImageCase};
-#[test]
-#[ignore = "explicit retained x86 SMP Browser evidence; no guest execution"]
-fn retained_x86_smp_browser_revalidation() {
-    let directory=std::path::PathBuf::from(std::env::var_os("ALUMINOS_RETAINED_X86_BROWSER").expect("retained guest path"));
-    let read=|name:&str|std::fs::read_to_string(directory.join(name)).unwrap();
-    let serial=read("serial.log");
-    xtask::smp::validate_x86_browser(&serial).unwrap();
-    xtask::browser::verify_qmp_clock(&read("qmp.jsonl")).unwrap();
-    xtask::browser::verify_https(&serial,&read("https/requests.log"),read("https/https-nonce").trim()).unwrap();
-    let result=read("result.txt");
-    for evidence in ["exit=Some(0)\ntimeout=false\n","shutdowns: [\"host-qmp-quit\"], rejected_event: false",
-        "commands_acknowledged: 108, final_checked: true","preedit_checked: true, pinyin_checked: true","result=Ok(Pass)"] {
-        assert!(result.contains(evidence),"{evidence}");
-    }
-}
+use xtask::network;
 #[test]
 #[ignore = "explicit retained Spark guest evidence; no guest execution"]
 fn retained_stress_guest_revalidation() {
@@ -29,16 +14,6 @@ fn retained_stress_guest_revalidation() {
 }
 #[test]
 fn network_identity_and_nonce_evidence() {
-    assert_eq!(ImageCase::ALL.len(), 16);
-    assert!(ImageCase::Network.uses_display());
-    assert!(ImageCase::Cxx.uses_display());
-    assert!(ImageCase::Cxx.uses_network());
-    let path = std::path::Path::new("/fixture");
-    let mut expected = xtask::qemu_args_for_case(xtask::Arch::X86_64, path, path, path, ImageCase::Network);
-    let memory = expected.iter().position(|arg| arg == "-m").unwrap() + 1;
-    assert_eq!(expected[memory], "512M");
-    expected[memory] = "1024M".into(); // The C++ runtime reserves larger thread stacks.
-    assert_eq!(xtask::qemu_args_for_case(xtask::Arch::X86_64, path, path, path, ImageCase::Cxx), expected);
     let nonce = "0123456789abcdef0123456789abcdef";
     let serial = format!("AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce={nonce}\nAluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n");
     let server = format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\n");
@@ -202,33 +177,4 @@ fn stress_requires_actual_complete_and_cancelled_fixture_exchanges() {
     for invalid in [baseline.clone(),baseline+&complete.repeat(8971)+&cancel.repeat(996),valid.clone()+&cancel,valid.replace(nonce,"wrong-nonce")] {
         assert!(xtask::network::verify_stress_https(&serial,&invalid,nonce).is_err());
     }
-}
-
-#[test]
-fn audio_fixture_uses_selected_source_and_ignores_unrelated_proxy() {
-    use std::{fs,process::Command,time::{SystemTime,UNIX_EPOCH}};
-    let directory=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/audio-fixture-admission")
-        .join(format!("{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    fs::create_dir_all(directory.parent().unwrap()).unwrap();
-    network::prepare(&directory).unwrap();
-    let codec=std::env::var("ALUMINOS_AUDIO_CODEC").unwrap_or_else(|_|"wav".into());
-    if !matches!(codec.as_str(),"wav"|"flac") {
-        assert!(network::Fixture::start_audio(&directory).is_err());
-        assert!(!directory.join("ready").exists());return;
-    }
-    let _fixture=network::Fixture::start_audio(&directory).unwrap();
-    assert_eq!(fs::read_to_string(directory.join("audio-codec")).unwrap(),format!("{codec}\n"));
-    assert_eq!(fs::read(directory.join("native-tone.flac")).unwrap(),include_bytes!("../fixtures/native-tone.flac"));
-    let client=r#"
-import http.client,socket,ssl,sys
-from pathlib import Path
-root=Path(sys.argv[1]);codec=sys.argv[2]
-trust=ssl.create_default_context(cafile=str(root/'ca.pem'))
-with socket.create_connection(('127.0.0.1',18443),timeout=3) as raw:
- with trust.wrap_socket(raw,server_hostname='aluminos.test') as tls:
-  tls.sendall(b'GET /native-audio HTTP/1.1\r\nHost: aluminos.test\r\nConnection: close\r\n\r\n')
-  response=http.client.HTTPResponse(tls);response.begin()
-  assert response.status==200 and f'/native-tone.{codec}'.encode() in response.read()
-"#;
-    assert!(Command::new("python3").args(["-c",client]).arg(&directory).arg(codec).status().unwrap().success());
 }

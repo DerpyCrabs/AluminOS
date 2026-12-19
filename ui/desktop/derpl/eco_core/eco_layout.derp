@@ -1,0 +1,647 @@
+// Covers monitor work-area computation, cascade/column/master/thirds/snap-zone tiling,
+// workspace rect clamping, and Wayland color-management v1 parameter validation.
+
+import eco_geometry.{
+    Point,
+    Rect,
+    STRIP_HEIGHT,
+    point_new,
+    rect_new,
+};
+
+// =========================================================================
+// Monitor Work Area & Cross-Output Origin Translation (layout.rs)
+// =========================================================================
+
+@repr(C)
+pub struct MonitorGeometry {
+    pub output_x: i32,
+    pub output_y: i32,
+    pub non_exclusive: Rect,
+    pub has_panel_bottom: bool,
+    pub panel_bottom: i32,
+}
+
+// Mirrors layout.rs:699-706.
+pub fn monitor_work_area(m: MonitorGeometry) -> Rect {
+    var area: Rect = m.non_exclusive;
+    if m.has_panel_bottom {
+        let limit_h: i32 = max(saturating_sub(m.panel_bottom, area.y), 1i32);
+        if limit_h < area.h {
+            area.h = limit_h;
+        }
+    }
+    area.x = saturating_add(area.x, m.output_x);
+    area.y = saturating_add(area.y, m.output_y);
+    return area;
+}
+
+// Mirrors layout.rs:75-78 (cascade placement inside work area).
+pub fn initial_window_origin(work_area: Rect, client_count: u32) -> Point {
+    let slot: i32 = (client_count % 10u32) as i32;
+    let offset: i32 = 24i32 + slot * 32i32;
+    return point_new(
+        saturating_add(work_area.x, offset),
+        saturating_add(work_area.y, offset),
+    );
+}
+
+// All divisors here are positive. Round halfway cases away from zero.
+fn rounded_ratio(n: i64, d: i64) -> i32 {
+    let half = d / 2i64;
+    let biased = if n < 0i64 { saturating_sub(n, half) } else { saturating_add(n, half) };
+    return clamp(biased / d, i32.MIN as i64, i32.MAX as i64) as i32;
+}
+
+// Mirrors layout.rs:325-334 (proportional translation across monitors).
+pub fn translate_origin(origin: Point, src: Rect, dst: Rect) -> Point {
+    let src_w: i32 = max(src.w, 1i32);
+    let src_h: i32 = max(src.h, 1i32);
+    let tx: i32 = saturating_add(
+        dst.x,
+        rounded_ratio(((origin.x as i64) - (src.x as i64)) * (dst.w as i64), src_w as i64),
+    );
+    let ty: i32 = saturating_add(
+        dst.y,
+        rounded_ratio(((origin.y as i64) - (src.y as i64)) * (dst.h as i64), src_h as i64),
+    );
+    return point_new(tx, ty);
+}
+
+pub fn clamp_to_workspace(win: Rect, bounds: Rect) -> Rect {
+    return win.clamp_to(bounds);
+}
+
+pub fn apply_strip_inset(r: Rect, has_strip: bool, fullscreen: bool) -> Rect {
+    if !has_strip || fullscreen {
+        return r;
+    }
+    return r.inset_top(STRIP_HEIGHT);
+}
+
+// =========================================================================
+// Opening Modes, Tiling Layouts, and Snap Zones (layout.rs + tiling.rs)
+// =========================================================================
+
+pub const OPENING_FULL: u8 = 0u8;
+pub const OPENING_THIRDS: u8 = 1u8;
+pub const OPENING_CASCADE: u8 = 2u8;
+
+pub const LAYOUT_FLOATING: u8 = 0u8;
+pub const LAYOUT_COLUMNS: u8 = 1u8;
+pub const LAYOUT_MASTER: u8 = 2u8;
+pub const LAYOUT_FOCUS: u8 = 3u8;
+
+pub const ZONE_NONE: u8 = 0u8;
+pub const ZONE_LEFT: u8 = 1u8;
+pub const ZONE_RIGHT: u8 = 2u8;
+pub const ZONE_MAX: u8 = 3u8;
+
+pub enum Opening {
+    Full,
+    Thirds,
+    Cascade,
+}
+
+pub fn opening_from_code(code: u8) -> Opening {
+    match code {
+        0u8 => return Opening.Full,
+        1u8 => return Opening.Thirds,
+        _ => return Opening.Cascade,
+    }
+}
+
+pub enum TilingLayout {
+    Floating,
+    Columns,
+    Master,
+    Focus,
+}
+
+pub fn tiling_layout_from_code(code: u8) -> TilingLayout {
+    match code {
+        1u8 => return TilingLayout.Columns,
+        2u8 => return TilingLayout.Master,
+        3u8 => return TilingLayout.Focus,
+        _ => return TilingLayout.Floating,
+    }
+}
+
+pub enum Zone {
+    None,
+    Left,
+    Right,
+    Max,
+}
+
+pub fn zone_from_code(code: u8) -> Zone {
+    match code {
+        1u8 => return Zone.Left,
+        2u8 => return Zone.Right,
+        3u8 => return Zone.Max,
+        _ => return Zone.None,
+    }
+}
+
+// Mirrors layout.rs:716-736.
+pub fn group_rect_with_gap(
+    bounds: Rect,
+    opening: Opening,
+    has_third: bool,
+    third_slot: u8,
+    gap: i32,
+) -> Option[Rect] {
+    match opening {
+        Opening.Full => return Some(bounds),
+        Opening.Thirds => {
+            if !has_third || third_slot >= 3u8 {
+                return None;
+            }
+            let g: i32 = max(gap, 0i32);
+            let inner: i64 = max(saturating_sub(bounds.h, g), 0i32) as i64;
+            let slot: i64 = third_slot as i64;
+            let base_y: i32 = saturating_add(bounds.y, g);
+            let y: i32 = saturating_add(base_y, ((inner * slot) / 3i64) as i32);
+            let next: i32 = saturating_add(base_y, ((inner * (slot + 1i64)) / 3i64) as i32);
+            let two_g: i32 = saturating_add(g, g);
+            return Some(rect_new(
+                saturating_add(bounds.x, g),
+                y,
+                max(saturating_sub(bounds.w, two_g), 1i32),
+                max(saturating_sub(saturating_sub(next, y), g), 1i32),
+            ));
+        },
+        Opening.Cascade => return None,
+    }
+}
+
+fn tile_span(size: i32, gap: i32, i: i32, n: i32) -> i32 {
+    let usable: i32 = max(saturating_sub(size, gap), 0i32);
+    return rounded_ratio((usable as i64) * (i as i64), n as i64);
+}
+
+// Mirrors tiling.rs:203-232.
+pub fn tile_rect_with_gap(
+    layout: TilingLayout,
+    area: Rect,
+    index: i32,
+    count: i32,
+    gap: i32,
+    gap_single_master: bool,
+) -> Option[Rect] {
+    if count <= 0i32 || index < 0i32 || index >= count {
+        return None;
+    }
+    match layout {
+        TilingLayout.Focus => return Some(area),
+        TilingLayout.Floating => return None,
+        TilingLayout.Master => {
+            if count == 1i32 && !gap_single_master {
+                return Some(area);
+            }
+            let g: i32 = max(gap, 0i32);
+            var x1: i32 = 0i32;
+            var x2: i32 = 1i32;
+            var nw: i32 = 1i32;
+            var y1: i32 = 0i32;
+            var y2: i32 = 1i32;
+            var nh: i32 = 1i32;
+            if count == 1i32 {
+                x1 = 0i32;
+                x2 = 1i32;
+                nw = 1i32;
+                y1 = 0i32;
+                y2 = 1i32;
+                nh = 1i32;
+            } else if index == 0i32 {
+                x1 = 0i32;
+                x2 = 62i32;
+                nw = 100i32;
+                y1 = 0i32;
+                y2 = 1i32;
+                nh = 1i32;
+            } else {
+                x1 = 62i32;
+                x2 = 100i32;
+                nw = 100i32;
+                y1 = index - 1i32;
+                y2 = index;
+                nh = count - 1i32;
+            }
+            let left: i32 = tile_span(area.w, g, x1, nw);
+            let right: i32 = tile_span(area.w, g, x2, nw);
+            let top: i32 = tile_span(area.h, g, y1, nh);
+            let bottom: i32 = tile_span(area.h, g, y2, nh);
+            return Some(rect_new(
+                area.x + g + left,
+                area.y + g + top,
+                max(right - left - g, 1i32),
+                max(bottom - top - g, 1i32),
+            ));
+        },
+        TilingLayout.Columns => {
+            let g: i32 = max(gap, 0i32);
+            let left: i32 = tile_span(area.w, g, index, count);
+            let right: i32 = tile_span(area.w, g, index + 1i32, count);
+            let top: i32 = tile_span(area.h, g, 0i32, 1i32);
+            let bottom: i32 = tile_span(area.h, g, 1i32, 1i32);
+            return Some(rect_new(
+                area.x + g + left,
+                area.y + g + top,
+                max(right - left - g, 1i32),
+                max(bottom - top - g, 1i32),
+            ));
+        },
+    }
+}
+
+// Percentages use the same millionths as geometry. Full span is 100_000_000.
+@repr(C)
+pub struct SnapZone {
+    pub tabs: bool,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub fn snap_zone_new(x: i64, y: i64, width: i64, height: i64, tabs: bool) -> SnapZone {
+    return SnapZone {
+        tabs: tabs,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+    };
+}
+
+fn snap_edge(percent: i64, span: i32) -> i32 {
+    return rounded_ratio(saturating_mul(percent, span as i64), 100_000_000i64);
+}
+
+fn snap_span_gap(size: i32, gap: i32, percent: i64) -> i32 {
+    let usable: i32 = max(saturating_sub(size, gap), 0i32);
+    return snap_edge(percent, usable);
+}
+
+impl SnapZone {
+    pub fn valid(self) -> bool {
+        return self.x >= 0i64
+        && self.y >= 0i64
+        && self.width > 0i64
+        && self.height > 0i64
+        && saturating_add(self.x, self.width) <= 100_000_000i64
+        && saturating_add(self.y, self.height) <= 100_000_000i64;
+    }
+
+    pub fn rect(self, area: Rect) -> Rect {
+        let x: i32 = snap_edge(self.x, area.w);
+        let y: i32 = snap_edge(self.y, area.h);
+        let w: i32 = max(snap_edge(saturating_add(self.x, self.width), area.w) - x, 1i32);
+        let h: i32 = max(snap_edge(saturating_add(self.y, self.height), area.h) - y, 1i32);
+        return rect_new(area.x + x, area.y + y, w, h);
+    }
+
+    pub fn rect_with_gap(self, area: Rect, gap: i32) -> Rect {
+        let g: i32 = max(gap, 0i32);
+        if g == 0i32 {
+            return self.rect(area);
+        }
+        let left: i32 = snap_span_gap(area.w, g, self.x);
+        let right: i32 = snap_span_gap(area.w, g, saturating_add(self.x, self.width));
+        let top: i32 = snap_span_gap(area.h, g, self.y);
+        let bottom: i32 = snap_span_gap(area.h, g, saturating_add(self.y, self.height));
+        return rect_new(
+            area.x + g + left,
+            area.y + g + top,
+            max(right - left - g, 1i32),
+            max(bottom - top - g, 1i32),
+        );
+    }
+}
+
+pub fn zone_rect_with_gap(zone: Zone, area: Rect, gap: i32) -> Option[Rect] {
+    match zone {
+        Zone.None => return None,
+        Zone.Max => return Some(area),
+        Zone.Left => return Some(snap_zone_new(0i64, 0i64, 50_000_000i64, 100_000_000i64, false).rect_with_gap(area, gap)),
+        Zone.Right => return Some(snap_zone_new(50_000_000i64, 0i64, 50_000_000i64, 100_000_000i64, false).rect_with_gap(area, gap)),
+    }
+}
+
+// =========================================================================
+// Color Management Parameters Validation (color_management/params.rs)
+// =========================================================================
+
+pub const PRIMARIES_NONE: u8 = 0u8;
+pub const PRIMARIES_SRGB: u8 = 1u8;
+pub const PRIMARIES_BT2020: u8 = 2u8;
+
+pub const TF_NONE: u8 = 0u8;
+pub const TF_SRGB: u8 = 1u8;
+pub const TF_EXT_LINEAR: u8 = 2u8;
+pub const TF_ST2084_PQ: u8 = 3u8;
+
+pub const COLOR_OK: u8 = 0u8;
+pub const COLOR_ERR_ALREADY_SET: u8 = 1u8;
+pub const COLOR_ERR_INVALID_PRIMARIES_NAMED: u8 = 2u8;
+pub const COLOR_ERR_INVALID_TF: u8 = 3u8;
+pub const COLOR_ERR_INVALID_LUMINANCE: u8 = 4u8;
+pub const COLOR_ERR_INCOMPLETE_SET: u8 = 5u8;
+pub const COLOR_ERR_UNSUPPORTED_FEATURE: u8 = 6u8;
+pub const COLOR_ERR_UNSUPPORTED_PRIMARIES: u8 = 7u8;
+pub const COLOR_ERR_UNSUPPORTED_LUMINANCE: u8 = 8u8;
+pub const COLOR_ERR_UNSUPPORTED_COMBINATION: u8 = 9u8;
+pub const COLOR_ERR_UNSUPPORTED_CONTENT_LIGHT: u8 = 10u8;
+
+pub const DESC_NONE: u8 = 0u8;
+pub const DESC_CLIENT_CREATED: u8 = 1u8;
+pub const DESC_WINDOWS_SCRGB: u8 = 2u8;
+pub const DESC_PQ_CONTENT: u8 = 3u8;
+
+@repr(C)
+pub struct ColorParams {
+    pub hdr: bool,
+    pub version: u32,
+    pub primaries: u8,
+    pub transfer: u8,
+    pub has_coordinates: bool,
+    pub coordinates: [i32; 8],
+    pub has_mastering_coordinates: bool,
+    pub mastering_coordinates: [i32; 8],
+    pub has_luminances: bool,
+    pub min_lum: u32,
+    pub max_lum: u32,
+    pub reference_lum: u32,
+    pub has_mastering_luminances: bool,
+    pub mastering_min_lum: u32,
+    pub mastering_max_lum: u32,
+    pub has_max_cll: bool,
+    pub max_cll: u32,
+    pub has_max_fall: bool,
+    pub max_fall: u32,
+}
+
+@repr(C)
+pub struct ColorValidationResult {
+    pub error_code: u8,
+    pub description_kind: u8,
+}
+
+pub fn color_params_new(hdr: bool, version: u32) -> ColorParams {
+    return ColorParams {
+        hdr: hdr,
+        version: version,
+        primaries: PRIMARIES_NONE,
+        transfer: TF_NONE,
+        has_coordinates: false,
+        coordinates: [0i32; 8],
+        has_mastering_coordinates: false,
+        mastering_coordinates: [0i32; 8],
+        has_luminances: false,
+        min_lum: 0u32,
+        max_lum: 0u32,
+        reference_lum: 0u32,
+        has_mastering_luminances: false,
+        mastering_min_lum: 0u32,
+        mastering_max_lum: 0u32,
+        has_max_cll: false,
+        max_cll: 0u32,
+        has_max_fall: false,
+        max_fall: 0u32,
+    };
+}
+
+// Match exact CIE 1931 chromaticity coordinates (scaled by 1,000,000) from params.rs:66-73.
+pub fn classify_primaries_coords(c: [i32; 8]) -> u8 {
+    if c[0usize] == 708000i32
+    && c[1usize] == 292000i32
+    && c[2usize] == 170000i32
+    && c[3usize] == 797000i32
+    && c[4usize] == 131000i32
+    && c[5usize] == 46000i32
+    && c[6usize] == 312700i32
+    && c[7usize] == 329000i32
+    {
+        return PRIMARIES_BT2020;
+    }
+    if c[0usize] == 640000i32
+    && c[1usize] == 330000i32
+    && c[2usize] == 300000i32
+    && c[3usize] == 600000i32
+    && c[4usize] == 150000i32
+    && c[5usize] == 60000i32
+    && c[6usize] == 312700i32
+    && c[7usize] == 329000i32
+    {
+        return PRIMARIES_SRGB;
+    }
+    return PRIMARIES_NONE;
+}
+
+fn invalid_luminance_range(min_lum: u32, max_lum: u32) -> bool {
+    return (min_lum as u64) >= (max_lum as u64) * 10000u64;
+}
+
+impl ColorParams {
+    pub fn set_primaries_named(inout self, primaries: u8) -> u8 {
+        if primaries != PRIMARIES_SRGB && !(self.hdr && primaries == PRIMARIES_BT2020) {
+            return COLOR_ERR_INVALID_PRIMARIES_NAMED;
+        }
+        if self.has_coordinates || self.primaries != PRIMARIES_NONE {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.primaries = primaries;
+        return COLOR_OK;
+    }
+
+    pub fn set_tf_named(inout self, tf: u8) -> u8 {
+        let allowed: bool = tf == TF_SRGB
+        || (self.hdr && (tf == TF_EXT_LINEAR || tf == TF_ST2084_PQ));
+        if !allowed {
+            return COLOR_ERR_INVALID_TF;
+        }
+        if self.transfer != TF_NONE {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.transfer = tf;
+        return COLOR_OK;
+    }
+
+    pub fn set_primaries_coords(inout self, coords: [i32; 8]) -> u8 {
+        if !self.hdr {
+            return COLOR_ERR_UNSUPPORTED_FEATURE;
+        }
+        if self.primaries != PRIMARIES_NONE || self.has_coordinates {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.has_coordinates = true;
+        self.coordinates = coords;
+        return COLOR_OK;
+    }
+
+    pub fn set_mastering_primaries(inout self, coords: [i32; 8]) -> u8 {
+        if !self.hdr {
+            return COLOR_ERR_UNSUPPORTED_FEATURE;
+        }
+        if self.has_mastering_coordinates {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.has_mastering_coordinates = true;
+        self.mastering_coordinates = coords;
+        return COLOR_OK;
+    }
+
+    pub fn set_luminances(inout self, min_lum: u32, max_lum: u32, reference_lum: u32) -> u8 {
+        if !self.hdr {
+            return COLOR_ERR_UNSUPPORTED_FEATURE;
+        }
+        if self.has_luminances {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.has_luminances = true;
+        self.min_lum = min_lum;
+        self.max_lum = max_lum;
+        self.reference_lum = reference_lum;
+        return COLOR_OK;
+    }
+
+    pub fn set_mastering_luminance(inout self, min_lum: u32, max_lum: u32) -> u8 {
+        if !self.hdr {
+            return COLOR_ERR_UNSUPPORTED_FEATURE;
+        }
+        if self.has_mastering_luminances {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.has_mastering_luminances = true;
+        self.mastering_min_lum = min_lum;
+        self.mastering_max_lum = max_lum;
+        return COLOR_OK;
+    }
+
+    pub fn set_max_cll(inout self, max_cll: u32) -> u8 {
+        if self.has_max_cll {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.has_max_cll = true;
+        self.max_cll = max_cll;
+        return COLOR_OK;
+    }
+
+    pub fn set_max_fall(inout self, max_fall: u32) -> u8 {
+        if self.has_max_fall {
+            return COLOR_ERR_ALREADY_SET;
+        }
+        self.has_max_fall = true;
+        self.max_fall = max_fall;
+        return COLOR_OK;
+    }
+
+    // Mirrors color_management/params.rs:63-120.
+    pub fn validate_create(self) -> ColorValidationResult {
+        let pq: bool = self.transfer == TF_ST2084_PQ;
+        var resolved_primaries: u8 = self.primaries;
+        if self.has_coordinates {
+            resolved_primaries = classify_primaries_coords(self.coordinates);
+            if resolved_primaries == PRIMARIES_NONE {
+                return ColorValidationResult {
+                    error_code: COLOR_ERR_UNSUPPORTED_PRIMARIES,
+                    description_kind: DESC_NONE,
+                };
+            }
+        }
+
+        if self.has_luminances {
+            if (!pq && invalid_luminance_range(self.min_lum, self.max_lum))
+            || invalid_luminance_range(self.min_lum, self.reference_lum)
+            {
+                return ColorValidationResult {
+                    error_code: COLOR_ERR_INVALID_LUMINANCE,
+                    description_kind: DESC_NONE,
+                };
+            }
+        }
+        if self.has_mastering_luminances
+        && invalid_luminance_range(self.mastering_min_lum, self.mastering_max_lum)
+        {
+            return ColorValidationResult {
+                error_code: COLOR_ERR_INVALID_LUMINANCE,
+                description_kind: DESC_NONE,
+            };
+        }
+
+        if self.has_luminances {
+            let bad_lum: bool = if pq {
+                self.min_lum != 0u32
+            } else {
+                self.min_lum != 2000u32 || self.max_lum != 80u32 || self.reference_lum != 80u32
+            };
+            if bad_lum {
+                return ColorValidationResult {
+                    error_code: COLOR_ERR_UNSUPPORTED_LUMINANCE,
+                    description_kind: DESC_NONE,
+                };
+            }
+        }
+        if !pq && (self.has_mastering_luminances || self.has_mastering_coordinates) {
+            return ColorValidationResult {
+                error_code: COLOR_ERR_UNSUPPORTED_LUMINANCE,
+                description_kind: DESC_NONE,
+            };
+        }
+
+        if resolved_primaries == PRIMARIES_NONE || self.transfer == TF_NONE {
+            return ColorValidationResult {
+                error_code: COLOR_ERR_INCOMPLETE_SET,
+                description_kind: DESC_NONE,
+            };
+        }
+
+        if self.has_max_fall && self.has_max_cll && self.max_fall > self.max_cll {
+            return ColorValidationResult {
+                error_code: COLOR_ERR_INVALID_LUMINANCE,
+                description_kind: DESC_NONE,
+            };
+        }
+        if self.version == 1u32 && !pq {
+            if (self.has_max_fall && (self.max_fall < 1u32 || self.max_fall > 80u32))
+            || (self.has_max_cll && (self.max_cll < 1u32 || self.max_cll > 80u32))
+            {
+                return ColorValidationResult {
+                    error_code: COLOR_ERR_INVALID_LUMINANCE,
+                    description_kind: DESC_NONE,
+                };
+            }
+        }
+
+        if pq != (resolved_primaries == PRIMARIES_BT2020) {
+            return ColorValidationResult {
+                error_code: COLOR_ERR_UNSUPPORTED_COMBINATION,
+                description_kind: DESC_NONE,
+            };
+        }
+
+        if self.transfer == TF_EXT_LINEAR {
+            return ColorValidationResult {
+                error_code: COLOR_OK,
+                description_kind: DESC_WINDOWS_SCRGB,
+            };
+        }
+        if pq {
+            return ColorValidationResult {
+                error_code: COLOR_OK,
+                description_kind: DESC_PQ_CONTENT,
+            };
+        }
+        if self.has_max_fall || self.has_max_cll {
+            return ColorValidationResult {
+                error_code: COLOR_ERR_UNSUPPORTED_CONTENT_LIGHT,
+                description_kind: DESC_NONE,
+            };
+        }
+        return ColorValidationResult {
+            error_code: COLOR_OK,
+            description_kind: DESC_CLIENT_CREATED,
+        };
+    }
+}

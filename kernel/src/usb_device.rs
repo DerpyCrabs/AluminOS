@@ -1,6 +1,7 @@
 //! xHCI uses the shared native PCI owner, DMA domain and MSI-X routing.
 //! DeviceBuffer remains permanently retained, including all failed candidates.
 mod cameras;
+pub(crate) use cameras::camera_frame;
 mod xhci;
 use alloc::boxed::Box;
 use core::mem::ManuallyDrop;

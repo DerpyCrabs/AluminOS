@@ -1,0 +1,6 @@
+import c_abi.{ EntityLease };
+
+// DL2001
+fn forge() -> EntityLease {
+    return EntityLease { tid: 1u64 };
+}

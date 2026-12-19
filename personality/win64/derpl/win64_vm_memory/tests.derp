@@ -1,0 +1,328 @@
+import metadata.{ FileStat };
+import c_abi.{ wvm_path_bind, wvm_path_component, wvm_put_dir, wvm_dir_entry, wvm_lookup_stat, wvm_put_stat, wvm_invalidate, wvm_flush_view };
+import abi.{ Host, MemoryInfo, PAGE, HUGE, RESERVE_VA, MAP_ZERO, PROTECT, FRAMES, SHARE, SNAPSHOT, UNPINNED };
+import cache.{ CacheMeta };
+import sections.{ SectionSpec };
+import c_abi.{ wvm_charge, wvm_refund, wvm_create, wvm_retire, wvm_shutdown, wvm_usage, wvm_block, wvm_budget, wvm_reclaim, wvm_scrub, wvm_virtual_alloc, wvm_virtual_free, wvm_virtual_protect, wvm_virtual_query, wvm_prefault, wvm_fault, wvm_heap_alloc, wvm_heap_size, wvm_heap_realloc, wvm_heap_free, wvm_create_file_mapping, wvm_close, wvm_duplicate, wvm_inherit, wvm_section_query, wvm_map_view_of_file, wvm_unmap_view_of_file, wvm_cache_write, wvm_cache_read, wvm_cache_rename, wvm_cache_info, wvm_cache_stats, wvm_cache_generation, wvm_cache_begin, wvm_cache_next, wvm_cache_finish, wvm_cache_truncate, wvm_cache_put };
+
+fn effect(ctx: u64, op: u32, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    if ctx == (op as u64) { return 0; }
+    if op == RESERVE_VA {
+        if a != 0 { return a; }
+        if ctx >= HUGE { return ctx; }
+        return 0x2000000;
+    }
+    if op == FRAMES { return 0x4000000; }
+    if op == 16 {
+        if a == 0x8000000 { return 0xa105484541501616; }
+        if a == 0x8000008 { return 33; }
+        return 0;
+    }
+    if op == 17 { return 0x8000000; }
+    return 1;
+}
+fn host(ctx: u64) -> Host { return Host { ctx: ctx, invoke: effect }; }
+fn end(epoch: u64) can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(wvm_retire(epoch, host(0)).value, 1u64);
+    assert_eq(wvm_shutdown().value, 1u64);
+}
+@test
+fn split_overlap_coalesce() can(Alloc, Panic, LockLevel <= 1) {
+    let h = host(0);
+    let s = wvm_create(1, 65536).value;
+    let a = wvm_virtual_alloc(s, h, 0x10123, 64000, 8192, 4, 0).value;
+    assert_eq(a, 65536u64);
+    var q = MemoryInfo { ..default };
+    assert_eq(wvm_virtual_query(s, a, 48, inout q).extra, 1u64);
+    assert_eq(q.size, 65536u64);
+    assert_eq(wvm_virtual_alloc(s, h, a + PAGE + 3, 4096, 4096, 4, 0).value, a + PAGE);
+    assert_eq(wvm_virtual_query(s, a + PAGE, 48, inout q).extra, 3u64);
+    assert_eq(q.size, 8192u64);
+    assert_eq(wvm_virtual_alloc(s, h, a + 8192, 8192, 4096, 4, 0).value, a + 8192);
+    assert_eq(wvm_usage(s).value, 12288u64);
+    assert_eq(wvm_virtual_protect(s, h, a, 8192, 2).error, 487u32);
+    assert_eq(wvm_virtual_free(s, h, a + 8192, 1, 16384).value, 1u64);
+    assert_eq(wvm_virtual_query(s, a, 48, inout q).extra, 5u64);
+    assert_eq(wvm_virtual_alloc(s, h, a, 65536, 4096, 4, 0).value, a);
+    assert_eq(wvm_virtual_query(s, a, 48, inout q).extra, 1u64);
+    assert_eq(wvm_virtual_alloc(s, h, a + 3, 100, 0x80000, 1, 0).value, a);
+    assert_eq(wvm_virtual_free(s, h, a + 1, 0, 32768).value, 0u64);
+    assert_eq(wvm_virtual_free(s, h, a, 0, 32768).value, 1u64);
+    assert_eq(wvm_usage(s).value, 0u64);
+    assert_eq(wvm_usage(s).extra, 65536u64);
+    end(s);
+}
+@test
+fn guard_dynamic_code_and_denial() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(2, 8192).value;
+    let h = host(0);
+    let a = wvm_virtual_alloc(s, h, 65536, 8192, 12288, 260, 0).value;
+    assert_eq(wvm_fault(s, h, a, 2, true).value, 0x80000001u64);
+    assert_eq(wvm_fault(s, h, a, 2, true).value, 0u64);
+    assert_eq(wvm_virtual_protect(s, h, a, 1, 64).extra, 4u64);
+    assert_eq(wvm_fault(s, h, a, 16, false).value, 0u64);
+    assert_eq(wvm_fault(s, h, a, 16, true).value, 1u64);
+    assert_eq(wvm_fault(s, h, a, 2, true).value, 1u64);
+    assert_eq(wvm_virtual_protect(s, h, a, 1, 1).extra, 64u64);
+    assert_eq(wvm_virtual_protect(s, h, a, 1, 16).extra, 1u64);
+    assert_eq(wvm_virtual_protect(s, h, a, 1, 2).extra, 32u64);
+    end(s);
+}
+@test
+fn lazy_fault_retry_scrub() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(3, 33554432).value;
+    let h = host(MAP_ZERO as u64);
+    let a = wvm_virtual_alloc(s, h, 0, 16777217, 12288, 4, 0).value;
+    assert(a != 0);
+    assert_eq(wvm_fault(s, h, a, 0, true).value, 0u64);
+    assert_eq(wvm_fault(s, host(0), a, 0, true).value, 1u64);
+    assert_eq(wvm_fault(s, h, a, 0, true).value, 1u64);
+    assert_eq(wvm_fault(s, h, a, 16, true).value, 0u64);
+    assert_eq(wvm_prefault(s, host(0), a + HUGE - 1, 2).value, 1u64);
+    assert_eq(wvm_prefault(s, h, a + HUGE, 1).value, 1u64);
+    assert_eq(wvm_fault(s, host(0), a + 16777216, 2, true).value, 1u64);
+    let _ = wvm_budget(s, 1000000000, 800000000);
+    assert_eq(wvm_virtual_free(s, h, a, 0, 32768).value, 1u64);
+    assert_eq(wvm_scrub(s, h).value, 1u64);
+    assert_eq(wvm_virtual_alloc(s, h, 0, 16777217, 12288, 4, 0).value, a);
+    end(s);
+}
+@test
+fn denied_commit_and_failed_backing() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(4, PAGE).value;
+    assert_eq(wvm_virtual_alloc(s, host(MAP_ZERO as u64), 65536, PAGE, 12288, 4, 0).value, 0u64);
+    assert_eq(wvm_usage(s).extra, 0u64);
+    assert_eq(wvm_virtual_alloc(s, host(0), 65536, PAGE * 2, 8192, 4, 0).value, 65536u64);
+    assert_eq(wvm_virtual_alloc(s, host(0), 65536, PAGE * 2, 4096, 4, 0).error, 8u32);
+    assert_eq(wvm_virtual_alloc(s, host(0), 65536, PAGE, 4096, 4, 0).value, 65536u64);
+    assert_eq(wvm_virtual_protect(s, host(PROTECT as u64), 65536, PAGE, 1).error, 8u32);
+    assert_eq(wvm_virtual_free(s, host(UNPINNED as u64), 65536, 0, 32768).error, 170u32);
+    assert_eq(wvm_usage(s).value, PAGE);
+    assert_eq(wvm_virtual_protect(s, host(0), 65536, PAGE, 2).extra, 4u64);
+    end(s);
+}
+@test
+fn pid_isolation_and_stale_generation() can(Alloc, Panic, LockLevel <= 1) {
+    let a = wvm_create(10, PAGE).value;
+    let b = wvm_create(11, PAGE).value;
+    assert_eq(wvm_block(a, 2, 10, PAGE, true).value, 1u64);
+    assert_eq(wvm_block(a, 2, 10, PAGE, true).value, 0u64);
+    assert_eq(wvm_usage(b).value, 0u64);
+    assert_eq(wvm_virtual_alloc(b, host(0), 65536, PAGE, 12288, 4, 0).value, 65536u64);
+    assert_eq(wvm_virtual_free(a, host(0), 65536, 0, 32768).value, 0u64);
+    let _ = wvm_retire(a, host(0));
+    let c = wvm_create(10, PAGE).value;
+    assert(c != a);
+    assert_eq(wvm_usage(a).error, 6u32);
+    assert_eq(wvm_usage(c).value, 0u64);
+    let _ = wvm_retire(c, host(0));
+    end(b);
+}
+@test
+fn named_views_survive_handles() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(12, PAGE).value;
+    let t = wvm_create(13, PAGE).value;
+    let spec = SectionSpec { maximum: 65537, inherit: true, ..default };
+    let h = host(0);
+    let id = wvm_create_file_mapping(s, h, spec, "Alpha", false).value;
+    assert(id != 0);
+    assert_eq(wvm_create_file_mapping(t, h, spec, "ALPHA", false).error, 183u32);
+    let ids = [id];
+    assert_eq(wvm_inherit(s, t, ids[..], false).value, 1u64);
+    assert_eq(wvm_section_query(t, id).extra, 3u64);
+    let read = wvm_duplicate(t, s, id, 4, false, false).value;
+    assert_eq(wvm_map_view_of_file(s, h, read, 2, 0, 0).error, 5u32);
+    assert_eq(wvm_map_view_of_file(s, h, id, 4, 1, 1).error, 1132u32);
+    let a = wvm_map_view_of_file(s, h, id, 1, 65536, 0).value;
+    assert(a != 0);
+    assert_eq(wvm_usage(s).value, PAGE);
+    let b = wvm_map_view_of_file(t, h, id, 2, 0, 0).value;
+    assert(b != 0);
+    assert_eq(wvm_close(t, h, id).value, 1u64);
+    let _ = wvm_retire(t, h);
+    let _ = wvm_close(s, h, id);
+    let _ = wvm_close(s, h, read);
+    assert_eq(wvm_unmap_view_of_file(s, h, a).value, 1u64);
+    assert_eq(wvm_unmap_view_of_file(s, h, a).error, 487u32);
+    assert_eq(wvm_usage(s).value, 0u64);
+    end(s);
+}
+@test
+fn view_failure_rollback() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(14, PAGE).value;
+    let spec = SectionSpec { maximum: PAGE, ..default };
+    assert_eq(wvm_create_file_mapping(s, host(FRAMES as u64), spec, "", false).error, 8u32);
+    let id = wvm_create_file_mapping(s, host(0), spec, "", false).value;
+    assert_eq(wvm_map_view_of_file(s, host(SHARE as u64), id, 1, 0, 0).error, 8u32);
+    assert_eq(wvm_map_view_of_file(s, host(SNAPSHOT as u64), id, 1, 0, 0).error, 998u32);
+    assert_eq(wvm_usage(s).extra, 0u64);
+    assert_eq(wvm_map_view_of_file(s, host(0), id, 1, 0, 0).extra, PAGE);
+    end(s);
+}
+@test
+fn heap_recycling_and_slab_separation() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(15, 32000000).value;
+    let h = host(0);
+    let _ = wvm_budget(s, 128000000, 90000000);
+    let a = wvm_heap_alloc(s, h, 600000, 0, 3, 0).value;
+    assert_eq(wvm_heap_size(s, h, a, 0).value, 600000u64);
+    assert_eq(wvm_heap_size(s, h, a + 600000, 1).value, 0u64);
+    assert_eq(wvm_heap_free(s, h, a, 3).value, 1u64);
+    assert_eq(wvm_heap_free(s, h, a, 3).value, 0u64);
+    assert_eq(wvm_heap_alloc(s, host(1), 700000, 8, 3, 0).value, a);
+    let b = wvm_heap_realloc(s, host(0x6000000), a, 300000, 8, 3, 0).value;
+    assert(b != 0 && b != a);
+    assert_eq(wvm_virtual_free(s, h, b, 0, 32768).value, 0u64);
+    assert_eq(wvm_heap_free(s, h, b, 3).value, 1u64);
+    assert_eq(wvm_usage(s).value, 0u64);
+    assert_eq(wvm_reclaim(s, h).value, 2 * HUGE);
+    end(s);
+}
+@test
+fn flush_retry_newer_writes_win() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = wvm_cache_write(1, 0, "old-data", 0);
+    let t = wvm_cache_begin(1, false).value;
+    assert(t != 0);
+    let _ = wvm_cache_truncate(1, 3);
+    let _ = wvm_cache_write(1, 1, "XY", 3);
+    assert_eq(wvm_cache_begin(1, false).error, 170u32);
+    assert_eq(wvm_cache_finish(1, t, false).value, 1u64);
+    let next = wvm_cache_begin(1, false).value;
+    var m = CacheMeta { ..default };
+    let _ = wvm_cache_info(1, true, inout m);
+    assert(m.truncated && m.cut == 3 && m.eof == 3);
+    var buf = [0u8; 8];
+    assert_eq(wvm_cache_next(1, next, 0, buf.as_mut_slice()).value, 3u64);
+    assert(buf[0] == 111 && buf[1] == 88 && buf[2] == 89);
+    assert_eq(wvm_cache_finish(1, t, true).value, 0u64);
+    assert_eq(wvm_cache_finish(1, next, true).value, 1u64);
+    assert_eq(wvm_cache_read(1, 0, buf.as_mut_slice(), 2).value, 3u64);
+    assert_eq(wvm_shutdown().value, 1u64);
+}
+@test
+fn sparse_overlay_clean_generation() can(Alloc, Panic, LockLevel <= 1) {
+    let gen = wvm_cache_generation().value;
+    assert_eq(wvm_cache_put(4, "abcdef", gen).value, 1u64);
+    let _ = wvm_cache_write(4, 1, "12", 6);
+    let _ = wvm_cache_write(4, 2, "34", 6);
+    assert_eq(wvm_cache_stats().value, 3u64);
+    assert_eq(wvm_cache_put(4, "stale", gen).value, 0u64);
+    var buf = [0u8; 6];
+    assert_eq(wvm_cache_read(4, 0, buf.as_mut_slice(), 0).value, 0u64);
+    assert_eq(wvm_cache_read(4, 0, buf.as_mut_slice(), 3).value, 6u64);
+    assert(buf[0] == 97 && buf[1] == 49 && buf[2] == 51 && buf[3] == 52 && buf[4] == 101);
+    let _ = wvm_cache_rename(4, 5);
+    assert_eq(wvm_cache_read(5, 1, buf.as_mut_slice()[..3], 0).value, 3u64);
+    assert_eq(wvm_shutdown().error, 170u32);
+    let _ = wvm_cache_rename(5, 0);
+    assert_eq(wvm_shutdown().value, 1u64);
+}
+@test
+fn aliases_negative_entries_and_moves() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = wvm_path_bind(1, 0, "root");
+    let _ = wvm_path_bind(2, 1, "Game");
+    let _ = wvm_path_bind(3, 1, "GAME");
+    let _ = wvm_path_bind(4, 1, "missing");
+    assert_eq(wvm_path_bind(1, 2, "loop").error, 87u32);
+    let st = FileStat { key: 2, size: 5, kind: 1, inode: 42, ..default };
+    let entries = [st];
+    var out = FileStat { ..default };
+    let gen = wvm_cache_generation().extra;
+    assert_eq(wvm_put_dir(1, entries[..], gen).value, 1u64);
+    assert_eq(wvm_dir_entry(1, 0, inout out).extra, 1u64);
+    assert_eq(wvm_lookup_stat(3, false, inout out).value, 1u64);
+    assert_eq(out.inode, 42u32);
+    assert_eq(wvm_lookup_stat(4, false, inout out).value, 1u64);
+    assert_eq(out.kind, 0u32);
+    let _ = wvm_path_bind(2, 1, "renamed");
+    assert_eq(wvm_put_stat(2, st, gen).error, 170u32);
+    var buf = [0u8; 8];
+    assert_eq(wvm_path_component(2, buf.as_mut_slice()).extra, 1u64);
+    assert_eq(buf[0], 114u8);
+    assert_eq(wvm_lookup_stat(3, false, inout out).error, 2u32);
+    let _ = wvm_cache_write(2, 8, "xy", 5);
+    let _ = wvm_put_stat(2, st, wvm_cache_generation().extra);
+    assert_eq(wvm_lookup_stat(2, true, inout out).value, 1u64);
+    assert_eq(out.size, 10u64);
+    let _ = wvm_invalidate(1, true);
+    assert_eq(wvm_lookup_stat(2, true, inout out).value, 0u64);
+    assert_eq(wvm_cache_stats().value, 2u64);
+    let _ = wvm_cache_rename(2, 0);
+    let token = wvm_cache_generation().value;
+    assert_eq(wvm_shutdown().value, 1u64);
+    assert_eq(wvm_cache_put(2, "old", token).value, 0u64);
+}
+@test
+fn retained_pages_and_slab_recommit() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(16, 16777216).value;
+    let a = wvm_virtual_alloc(s, host(0), 0, 1000000, 12288, 4, 0).value;
+    let h = host(MAP_ZERO as u64);
+    assert_eq(wvm_virtual_alloc(s, h, a + 1048576, PAGE, 4096, 4, 0).value, a + 1048576);
+    assert_eq(wvm_virtual_free(s, h, a, PAGE, 16384).value, 1u64);
+    let cost = wvm_usage(s).value;
+    assert_eq(wvm_virtual_alloc(s, host(6), a, PAGE, 4096, 4, 0).error, 8u32);
+    assert_eq(wvm_usage(s).value, cost);
+    assert_eq(wvm_virtual_alloc(s, h, a, PAGE, 4096, 4, 0).value, a);
+    let b = wvm_virtual_alloc(s, host(0x6000000), 0, 65536, 12288, 4, 1).value;
+    let c = wvm_virtual_alloc(s, h, 0, 65536, 12288, 4, 2).value;
+    assert_eq(c, b + 65536);
+    assert_eq(wvm_virtual_free(s, h, b, PAGE, 16384).value, 1u64);
+    assert_eq(wvm_virtual_alloc(s, h, b, PAGE, 4096, 4, 0).value, b);
+    assert_eq(wvm_virtual_free(s, h, b, 0, 32768).value, 1u64);
+    assert_eq(wvm_virtual_alloc(s, h, 0, 65536, 12288, 4, 1).value, b);
+    end(s);
+}
+@test
+fn file_window_dirty_overlay_and_failed_copy() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(17, 0).value;
+    let spec = SectionSpec { key: 7, file_size: 16777216, rights: 3, ..default };
+    let id = wvm_create_file_mapping(s, host(0), spec, "", false).value;
+    assert(id != 0);
+    assert_eq(wvm_map_view_of_file(s, host(12), id, 2, 65536, 4).value, 0u64);
+    let bytes = [65u8; 4096];
+    let _ = wvm_cache_write(7, 65536, bytes[..], 16777216);
+    let a = wvm_map_view_of_file(s, host(12), id, 2, 65536, 4).value;
+    assert(a != 0);
+    assert_eq(wvm_flush_view(s, host(14), a, 1).error, 998u32);
+    assert_eq(wvm_unmap_view_of_file(s, host(14), a).error, 998u32);
+    assert_eq(wvm_unmap_view_of_file(s, host(0), a).value, 1u64);
+    let b = wvm_map_view_of_file(s, host(0), id, 4, 0, PAGE).value;
+    assert_eq(wvm_virtual_protect(s, host(0), b, PAGE, 4).error, 5u32);
+    assert_eq(wvm_unmap_view_of_file(s, host(0), b).value, 1u64);
+    let _ = wvm_cache_rename(7, 0);
+    end(s);
+}
+@test
+fn lazy_reuse_with_tail_and_separate_refunds() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(18, 32 * HUGE).value;
+    let h = host(0);
+    let a = wvm_virtual_alloc(s, h, 0, 10 * HUGE, 12288, 4, 0).value;
+    assert_eq(wvm_fault(s, h, a + 9 * HUGE, 2, true).value, 1u64);
+    let _ = wvm_budget(s, 1 << 30, 1 << 29);
+    assert_eq(wvm_virtual_free(s, h, a, 0, 32768).value, 1u64);
+    let reject = host(MAP_ZERO as u64);
+    assert_eq(wvm_virtual_alloc(s, reject, 0, 8 * HUGE, 12288, 4, 0).value, a);
+    let tail = a + 9 * HUGE;
+    assert_eq(wvm_fault(s, reject, tail, 0, true).value, 0u64);
+    assert_eq(wvm_virtual_alloc(s, reject, tail, PAGE, 4096, 4, 0).value, tail);
+    assert_eq(wvm_charge(s, PAGE).value, 1u64);
+    assert_eq(wvm_charge(s, 24 * HUGE).error, 8u32);
+    assert_eq(wvm_refund(s, 4 * PAGE).extra, PAGE);
+    assert_eq(wvm_usage(s).value, 8 * HUGE + PAGE);
+    end(s);
+}
+@test
+fn small_header_and_failed_reallocation() can(Alloc, Panic, LockLevel <= 1) {
+    let s = wvm_create(19, 8000000).value;
+    let h = host(0);
+    assert_eq(wvm_heap_alloc(s, host(15), 33, 8, 2, 0).error, 8u32);
+    let addr = wvm_heap_alloc(s, h, 33, 0, 2, 0).value;
+    assert_eq(addr, 0x8000010u64);
+    assert_eq(wvm_heap_size(s, h, addr, 0).value, 33u64);
+    assert_eq(wvm_heap_free(s, host(16), addr, 2).error, 487u32);
+    assert_eq(wvm_heap_realloc(s, host(7), addr, 700000, 8, 2, 0).error, 8u32);
+    assert_eq(wvm_usage(s).value, 48u64);
+    assert_eq(wvm_heap_free(s, h, addr, 2).value, 1u64);
+    assert_eq(wvm_usage(s).value, 0u64);
+    end(s);
+}

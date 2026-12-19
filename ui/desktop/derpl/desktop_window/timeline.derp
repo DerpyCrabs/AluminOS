@@ -1,0 +1,75 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import chunked_slab.hash.{ ChunkedHashTable };
+
+// Swapchains are independent of the surface limit. A rejected chain stays
+// out of date until retirement, even if an older flip arrives afterwards.
+struct Timeline { done: u64, rejected: bool }
+linear struct Registry {
+    chains: ChunkedHashTable[Timeline],
+    next: usize,
+    published: u64,
+}
+
+static GPU: StaticIrqLinearOrderedMutex[Registry, 1] = StaticIrqLinearOrderedMutex::[Registry, 1].new(
+    Registry { chains: ChunkedHashTable::[Timeline].new(64usize), next: 1usize, published: 0u64 });
+
+@max_stack(4096)
+pub fn open() -> usize can(LockLevel <= 1) {
+    return GPU.with::[usize](|inout r| {
+            let id = r.next;
+            if id == usize.MAX { return 0usize; }
+            r.next = id + 1usize;
+            return id;
+        });
+}
+
+@max_stack(4096)
+pub fn publish(chain: usize) -> u64 can(LockLevel <= 1) {
+    return GPU.with::[u64](|inout r| {
+            if chain == 0usize || chain >= r.next { return 0u64; }
+            if let None = r.chains.get(chain as u64) {
+                if !r.chains.insert(chain as u64, Timeline { done: 0u64, rejected: false }) { return 0u64; }
+            }
+            r.published = if r.published == u64.MAX { 1u64 } else { r.published + 1u64 };
+            return r.published;
+        });
+}
+
+@max_stack(4096)
+pub fn retire(chain: usize) can(LockLevel <= 1) {
+    GPU.with::[()](|inout r| { let _ = r.chains.remove(chain as u64); });
+}
+
+@max_stack(4096)
+pub fn reject(chain: usize) can(LockLevel <= 1) {
+    GPU.with::[()](|inout r| {
+            let _ = r.chains.with_mut(chain as u64, |inout t| { t.rejected = true; });
+        });
+}
+
+@max_stack(4096)
+pub fn status(chain: usize, receipt: u64) -> i32 can(LockLevel <= 1) {
+    return GPU.with::[i32](|inout r| {
+            if let Some(t) = r.chains.get(chain as u64) {
+                if !t.rejected { return if t.done < receipt { 1i32 } else { 0i32 }; }
+            }
+            return -1000001004i32;
+        });
+}
+
+@max_stack(4096)
+fn advance(done: u64, receipt: u64) -> u64
+ensures(result >= done && result >= receipt)
+ensures(result == done || result == receipt) {
+    if done < receipt { return receipt; }
+    return done;
+}
+
+@max_stack(4096)
+pub fn acknowledge(chain: usize, receipt: u64) can(LockLevel <= 1) {
+    GPU.with::[()](|inout r| {
+            let _ = r.chains.with_mut(chain as u64, |inout t| {
+                if !t.rejected { t.done = advance(t.done, receipt); }
+            });
+        });
+}

@@ -1,0 +1,186 @@
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_find_byte };
+import der.{ Span, span, bytes, parse };
+
+fn dns(s: Slice[u8], wildcard: bool, constraint: bool) -> bool {
+    if s.len() == 0 { return constraint; }
+    if s.len() > 253 { return false; }
+    let star = wildcard && s[0] == '*';
+    var start = 0usize;
+    if star {
+        if s.len() < 3 || s[1] != '.' { return false; }
+        start = 2;
+    } else if constraint && s[0] == '.' { start = 1; }
+    var n = 0usize; var numeric = true; var dot = false;
+    for i in start..s.len() {
+        let c = s[i];
+        if c == '.' {
+            if n == 0 || s[i - 1] == '-' { return false; }
+            n = 0; numeric = true; dot = true; continue;
+        }
+        if c == '-' && n == 0 { return false; }
+        if c < '0' || c > '9' {
+            if c != '-' && c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') { return false; }
+            numeric = false;
+        }
+        n += 1;
+        if n > 63 { return false; }
+    }
+    return n != 0 && !numeric && s[s.len() - 1] != '-' && (!star || dot);
+}
+fn match_dns(name: Slice[u8], host: Slice[u8]) -> bool {
+    if !dns(name, true, false) { return false; }
+    if name[0] != '*' { return slice_eq_ascii_ci(name, host); }
+    if let Some(i) = slice_find_byte(host, '.') { return slice_eq_ascii_ci(name[1..], host[i..]); }
+    return false;
+}
+fn ipv4(s: Slice[u8], dst: MutSlice[u8]) -> bool {
+    var p = 0usize;
+    for i in 0usize..4usize {
+        if i != 0 {
+            if p == s.len() || s[p] != '.' { return false; }
+            p += 1;
+        }
+        let start = p; var value = 0usize;
+        while p < s.len() && s[p] >= 48 && s[p] <= 57 {
+            value = value * 10 + s[p] as usize - 48; p += 1;
+            if value > 255 || (p > start + 1 && s[start] == 48) { return false; }
+        }
+        if start == p { return false; }
+        dst[i] = value as u8;
+    }
+    return p == s.len();
+}
+fn ipv6(s: Slice[u8], dst: MutSlice[u8]) -> bool {
+    var gap = 17usize; var n = 0usize; var p = 0usize;
+    if s.len() >= 2 && s[0] == ':' && s[1] == ':' { gap = 0; p = 2; }
+    while p < s.len() {
+        if n >= 16 { return false; }
+        let start = p; var v = 0usize;
+        while p < s.len() && s[p] != ':' {
+            let b = s[p];
+            if b == '.' {
+                if n > 12 || !ipv4(s[start..], dst[n..]) { return false; }
+                n += 4; p = s.len(); break;
+            }
+            if p - start >= 4 { return false; }
+            if b >= 48 && b <= 57 { v = v * 16 + b as usize - 48; }
+            else if b >= 65 && b <= 70 { v = v * 16 + b as usize - 55; }
+            else if b >= 97 && b <= 102 { v = v * 16 + b as usize - 87; }
+            else { return false; }
+            p += 1;
+        }
+        if p == start { return false; }
+        if p == s.len() && slice_find_byte(s[start..], '.') != None { break; }
+        dst[n] = (v >> 8) as u8; dst[n + 1] = (v & 255) as u8; n += 2;
+        if p == s.len() { break; }
+        p += 1;
+        if p == s.len() { return false; }
+        if s[p] == ':' {
+            if gap != 17 { return false; }
+            gap = n; p += 1;
+        }
+    }
+    if gap == 17 { return n == 16; }
+    if n == 16 { return false; }
+    var k = n;
+    while k > gap { k -= 1; dst[k + 16 - n] = dst[k]; }
+    for i in gap..(gap + 16 - n) { dst[i] = 0; }
+    return true;
+}
+fn known(tag: u8) -> bool {
+    return tag == 160 || tag == 129 || tag == 130 || tag == 163 || tag == 164 || tag == 165 || tag == 134 || tag == 135 || tag == 136;
+}
+fn matches(data: Slice[u8], san: Span, host: Slice[u8]) -> bool {
+    var addr = [0u8; 16]; var n = 0usize;
+    var end = host.len();
+    if slice_find_byte(host, ':') != None {
+        if !ipv6(host, addr.as_mut_slice()) { return false; }
+        n = 16;
+    } else if ipv4(host, addr.as_mut_slice()) { n = 4; }
+    else {
+        if end > 253 { return false; }
+        if end != 0 && host[end - 1] == '.' { end -= 1; }
+        if !dns(host[..end], false, false) { return false; }
+    }
+    var list = san;
+    while !list.done() {
+        let tag = list.peek(data);
+        if !known(tag) { return false; }
+        let item = try list.take(data, tag) else |e| return false;
+        if n != 0 && tag == 135 && slice_eq(bytes(data, item), addr[..n]) { return true; }
+        if n == 0 && tag == 130 && match_dns(bytes(data, item), host[..end]) { return true; }
+    }
+    return false;
+}
+pub fn policy(status: u32, leaf: Slice[u8], present: bool, host: Slice[u8]) -> u32 {
+    if (status & 1) != 0 { return 0x800b0101; }
+    if (status & 16) != 0 { return 0x800b0110; }
+    if (status & 32) != 0 { return 0x800b0109; }
+    if status != 0 { return 0x80096004; }
+    if !present { return 0; }
+    let cert = try parse(leaf, span(leaf), false) else |e| return 0x80096004;
+    if !matches(leaf, cert.san, host) { return 0x800b010f; }
+    return 0;
+}
+fn ip_range(name: Slice[u8], base: Slice[u8]) -> Result[bool, u32] {
+    ensure((name.len() == 4 || name.len() == 16) && (base.len() == 8 || base.len() == 32), 180u32);
+    if name.len() * 2 != base.len() { return Ok(false); }
+    var zeros = false; var diff = 0u8;
+    for i in 0usize..name.len() {
+        let mask = base[name.len() + i];
+        for j in 0u8..8u8 {
+            if (mask & (128u8 >> j)) == 0 { zeros = true; } else { ensure(!zeros, 180u32); }
+        }
+        diff |= (name[i] ^ base[i]) & mask;
+    }
+    return Ok(diff == 0);
+}
+fn domain_range(name: Slice[u8], base: Slice[u8], excluded: bool) -> Result[bool, u32] {
+    ensure(dns(name, true, false), 60u32);
+    ensure(dns(base, false, true), 50u32);
+    if base.len() == 0 { return Ok(true); }
+    if name.len() > base.len() {
+        let start = name.len() - base.len();
+        if base[0] != '.' && name[start - 1] != '.' { return Ok(false); }
+        return Ok(slice_eq_ascii_ci(name[start..], base));
+    }
+    if excluded && name[0] == '*' { return Ok(match_dns(name, base)); }
+    return Ok(slice_eq_ascii_ci(name, base));
+}
+fn check_name(tag: u8, name: Slice[u8], data: Slice[u8], constraints: Span, inout budget: usize) -> Result[(), u32] {
+    var sets = constraints;
+    for kind in 160u8..162u8 {
+        if sets.peek(data) != kind { continue; }
+        let excluded = kind == 161;
+        var list = try sets.take(data, kind);
+        var found = false; var applies = false;
+        while !list.done() {
+            ensure(budget != 0, 1000u32); budget -= 1;
+            let subtree = try list.take(data, 48);
+            let ty = subtree.peek(data);
+            ensure(known(ty), 10u32);
+            let base = try subtree.single(data, ty);
+            if ty != tag { continue; }
+            applies = true;
+            var hit = excluded;
+            if tag == 130 { hit = try domain_range(name, bytes(data, base), excluded); }
+            else if tag == 135 { hit = try ip_range(name, bytes(data, base)); }
+            ensure(!excluded || !hit, 230u32);
+            found = found || hit;
+        }
+        ensure(excluded || !applies || found, 230u32);
+    }
+    ensure(sets.done(), 10u32);
+    return Ok(());
+}
+pub fn check_names(child: Slice[u8], san: Span, issuer: Slice[u8], constraints: Span, inout budget: usize) -> Result[(), u32] {
+    if constraints.start == 0 { return Ok(()); }
+    var list = san;
+    while !list.done() {
+        let tag = list.peek(child);
+        ensure(known(tag), 10u32);
+        let item = try list.take(child, tag);
+        try check_name(tag, bytes(child, item), issuer, constraints, inout budget);
+    }
+    return check_name(164, "", issuer, constraints, inout budget);
+}

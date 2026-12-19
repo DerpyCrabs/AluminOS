@@ -1,0 +1,207 @@
+import model.{
+    RouterCommand, RouterCommandBatch, RouterSeatSnapshot, RouterDesktop, WindowSwitch, append,
+    begin, SURFACE_POINTER, VIEW_POINTER, POINTER, SURFACE_FOCUS, VIEW_FOCUS, RELEASE, PRESS,
+};
+import keys.{ browser_modifiers, modifiers, switch_modifiers };
+
+@max_stack(4096)
+pub fn reset_switch(inout w: WindowSwitch)
+ensures(!w.captured && !w.cycling && !w.cancelled && w.physical == 0u16) {
+    w.muted = w.muted | w.physical;
+    w.physical = 0u16;
+    w.captured = false;
+    w.reset_pending = w.reset_pending || w.cycling;
+    w.cycling = false;
+    w.cancelled = false;
+}
+
+@max_stack(4096)
+pub fn pointer_command(tag: u32, target: u64, kind: u32, buttons: u32, mods: u32) -> RouterCommand {
+    return RouterCommand { tag: tag, target: target, kind: kind, buttons: buttons, modifiers: mods, ..default };
+}
+
+@max_stack(4096)
+fn release_buttons(inout out: RouterCommandBatch, base: usize, tag: u32, target: u64, buttons: u32, mods: u32)
+requires(base == out.count && base <= 20usize)
+ensures(out.count >= base && out.count <= base + 5usize) {
+    var held = buttons;
+    var i = 0usize;
+    while i < 5usize
+    invariant(i <= 5usize && out.count >= base && out.count <= base + i)
+    decreases(5usize - i) {
+        let bit = 1u32 << (i as u32);
+        if (held & bit) != 0u32 {
+            held = held & ~bit;
+            var c = pointer_command(tag, target, 1u32, held, mods);
+            c.button = bit;
+            let n = out.count;
+            append(inout out, c, n);
+        }
+        i += 1usize;
+    }
+}
+
+@max_stack(4096)
+pub fn release_pointer(inout s: RouterSeatSnapshot, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 18usize)
+ensures(out.count >= base && out.count <= base + 7usize)
+ensures(s.buttons == 0u32 && s.surface_capture == 0u64 && !s.view_capture && s.captured_window == 0u64)
+ensures(s.surface_inside == 0u64 && !s.view_inside && s.inside_window == 0u64 && !s.inside && !s.system_primary) {
+    let mods = browser_modifiers(modifiers(s));
+    if s.shell_mode {
+        if s.surface_capture != 0u64 { release_buttons(inout out, base, SURFACE_POINTER, s.surface_capture, s.buttons, mods); }
+        if s.surface_inside != 0u64 {
+            let n = out.count;
+            append(inout out, pointer_command(SURFACE_POINTER, s.surface_inside, 3u32, 0u32, mods), n);
+        }
+        if s.surface_capture == 0u64 {
+            let target = if s.view_capture { s.captured_window } else if s.view_inside { s.inside_window } else { 0u64 };
+            let n = out.count;
+            release_buttons(inout out, n, VIEW_POINTER, target, s.buttons, mods);
+        }
+        if s.view_inside {
+            let n = out.count;
+            append(inout out, pointer_command(VIEW_POINTER, s.inside_window, 3u32, 0u32, mods), n);
+        }
+    } else {
+        release_buttons(inout out, base, POINTER, 0u64, s.buttons, mods);
+        if s.inside {
+            let n = out.count;
+            append(inout out, pointer_command(POINTER, 0u64, 3u32, 0u32, mods), n);
+        }
+    }
+    s.buttons = 0u32;
+    s.surface_capture = 0u64;
+    s.view_capture = false;
+    s.captured_window = 0u64;
+    s.surface_inside = 0u64;
+    s.view_inside = false;
+    s.inside_window = 0u64;
+    s.inside = false;
+    s.system_primary = false;
+}
+
+@max_stack(4096)
+pub fn output_changed(inout s: RouterSeatSnapshot, inout out: RouterCommandBatch)
+requires(out.count == 0usize)
+ensures(out.count <= 7usize && s.buttons == 0u32) {
+    if s.switching.captured || s.switching.cycling { reset_switch(inout s.switching); }
+    release_pointer(inout s, inout out, 0usize);
+}
+
+@max_stack(4096)
+pub fn suspend_output(inout s: RouterSeatSnapshot, inout out: RouterCommandBatch)
+ensures(s.held == 0u16 && s.buttons == 0u32 && s.navigation_keys == 0u32 && s.output_suspended)
+ensures(out.count <= 15usize) {
+    begin(inout out);
+    if !s.output_suspended {
+        out.filter = 1u32;
+        output_changed(inout s, inout out);
+        reset_switch(inout s.switching);
+        let n = out.count;
+        switch_modifiers(inout s, 255u16, RELEASE, inout out, n);
+    }
+    s.held = 0u16;
+    s.buttons = 0u32;
+    s.navigation_keys = 0u32;
+    s.output_suspended = true;
+}
+
+@max_stack(4096)
+pub fn replace_output_commands(inout s: RouterSeatSnapshot, inout out: RouterCommandBatch)
+ensures(out.count <= 7usize && !s.output_suspended) {
+    begin(inout out);
+    out.filter = if s.output_suspended { 3u32 } else { 2u32 };
+    output_changed(inout s, inout out);
+    s.output_suspended = false;
+}
+
+@max_stack(4096)
+fn focus(tag: u32, target: u64, active: bool) -> RouterCommand {
+    return RouterCommand { tag: tag, target: target, active: active, ..default };
+}
+
+@max_stack(4096)
+pub fn focus_view(inout s: RouterSeatSnapshot, window: u64, primary: u64, external: bool, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 23usize)
+ensures(out.count >= base && out.count <= base + 2usize)
+ensures(s.view_focus_known && s.view_focus == window && s.surface_focus == 0u64) {
+    if s.surface_focus != 0u64 {
+        append(inout out, focus(SURFACE_FOCUS, s.surface_focus, false), base);
+        s.surface_focus = 0u64;
+        s.view_focus_known = false;
+    } else if s.view_focus_known {
+        if s.view_focus == window { return; }
+        append(inout out, focus(VIEW_FOCUS, s.view_focus, false), base);
+    }
+    if external && (s.switching.cycling || s.switching.reset_pending) { s.switching.external_pending = true; }
+    let n = out.count;
+    append(inout out, focus(VIEW_FOCUS, window, true), n);
+    s.view_focus_known = true;
+    s.view_focus = window;
+    s.focused = window == primary;
+}
+
+@max_stack(4096)
+pub fn focus_surface(inout s: RouterSeatSnapshot, view: u64, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 23usize)
+ensures(out.count >= base && out.count <= base + 2usize && s.surface_focus == view) {
+    if s.surface_focus == view { return; }
+    if s.surface_focus != 0u64 { append(inout out, focus(SURFACE_FOCUS, s.surface_focus, false), base); }
+    else if s.view_focus_known { append(inout out, focus(VIEW_FOCUS, s.view_focus, false), base); }
+    let n = out.count;
+    append(inout out, focus(SURFACE_FOCUS, view, true), n);
+    s.surface_focus = view;
+}
+
+@max_stack(4096)
+pub fn retain_surfaces(inout s: RouterSeatSnapshot, capture_live: bool, inside_live: bool, focus_live: bool, inout out: RouterCommandBatch)
+ensures(out.count <= 8usize) {
+    begin(inout out);
+    if s.surface_capture != 0u64 && !capture_live { release_pointer(inout s, inout out, 0usize); }
+    if !inside_live { s.surface_inside = 0u64; }
+    if s.surface_focus != 0u64 && !focus_live {
+        let n = out.count;
+        append(inout out, focus(SURFACE_FOCUS, s.surface_focus, false), n);
+        s.surface_focus = 0u64;
+        s.view_focus_known = false;
+    }
+}
+
+@max_stack(4096)
+pub fn reconcile_popup(inout s: RouterSeatSnapshot, d: RouterDesktop, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 23usize)
+ensures(out.count >= base && out.count <= base + 2usize) {
+    if d.popup != 0u64 {
+        if !s.popup_restore {
+            s.popup_restore = true;
+            s.restore_surface = s.surface_focus;
+            s.restore_window = s.view_focus;
+        }
+        focus_surface(inout s, d.popup, inout out, base);
+    } else if s.popup_restore {
+        s.popup_restore = false;
+        if s.restore_surface != 0u64 && d.restore_surface_live { focus_surface(inout s, s.restore_surface, inout out, base); }
+        else {
+            let window = if s.restore_window != 0u64 && d.restore_window_live { s.restore_window } else { d.focused };
+            focus_view(inout s, window, d.primary, false, inout out, base);
+        }
+        s.restore_surface = 0u64;
+        s.restore_window = 0u64;
+    }
+}
+
+@max_stack(4096)
+pub fn navigation_changed(inout s: RouterSeatSnapshot, window: u64, primary: u64, inout out: RouterCommandBatch)
+ensures(out.count <= 25usize) {
+    begin(inout out);
+    let mask = s.held;
+    release_pointer(inout s, inout out, 0usize);
+    let a = out.count;
+    switch_modifiers(inout s, mask, RELEASE, inout out, a);
+    let b = out.count;
+    focus_view(inout s, window, primary, true, inout out, b);
+    let c = out.count;
+    switch_modifiers(inout s, mask, PRESS, inout out, c);
+    out.changed = true;
+}

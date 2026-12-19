@@ -1,0 +1,3 @@
+import state.{ Grab, idle };
+// DL2001
+fn forge() -> Grab { return Grab { value: idle() }; }

@@ -1,0 +1,900 @@
+import c_abi.{
+    Bytes, Buffer, Palette, Paint, TextRun, wgdi_alpha_blend, wgdi_apply_damage, wgdi_begin_paint,
+    wgdi_bit_blt, wgdi_bitmap_info, wgdi_char_widths, wgdi_combine_rgn, wgdi_copy_bitmap,
+    wgdi_create_bitmap, wgdi_create_brush_indirect, wgdi_create_compatible_bitmap,
+    wgdi_create_compatible_dc, wgdi_create_dib_section, wgdi_create_dibitmap, wgdi_create_font,
+    wgdi_create_font_info, wgdi_create_font_indirect, wgdi_create_pen, wgdi_create_pen_indirect, wgdi_create_rect_rgn,
+    wgdi_create_solid_brush, wgdi_dc_dib_meta, wgdi_decode_ansi, wgdi_decode_units, wgdi_delete_dc, wgdi_delete_object,
+    wgdi_dib_meta, wgdi_draw_text, wgdi_ellipse, wgdi_end_paint, wgdi_ensure_window_surface, wgdi_enum_font,
+    wgdi_equal_rgn, wgdi_exclude_clip_rect, wgdi_ext_create_region, wgdi_fill_rect, wgdi_font_size,
+    wgdi_forget_window, wgdi_frame_rect, wgdi_get_bk_color, wgdi_get_bk_mode, wgdi_get_clip_box,
+    wgdi_get_clip_rgn, wgdi_get_current_object, wgdi_get_current_position, wgdi_get_dc,
+    wgdi_get_dc_brush_color, wgdi_get_dc_pen_color, wgdi_get_device_caps, wgdi_get_dibits,
+    wgdi_get_map_mode, wgdi_get_object, wgdi_get_object_type, wgdi_get_pixel, wgdi_get_region_data,
+    wgdi_get_rgn_box, wgdi_get_rop2, wgdi_get_stock_object, wgdi_get_stretch_blt_mode, wgdi_get_text_align,
+    wgdi_get_text_color, wgdi_get_view_org_ex, wgdi_get_window_dc, wgdi_get_window_org_ex,
+    wgdi_glyph_indices, wgdi_glyph_outline, wgdi_gradient_fill, wgdi_intersect_clip_rect, wgdi_invert_rect,
+    wgdi_line_to, wgdi_move_to, wgdi_offset_rgn, wgdi_paint_message, wgdi_pat_blt, wgdi_polygon,
+    wgdi_polyline, wgdi_present_target, wgdi_pt_in_region, wgdi_query_bitmap_header, wgdi_query_dibits,
+    wgdi_rect_in_region, wgdi_rectangle, wgdi_region_from_data, wgdi_release_dc, wgdi_reset,
+    wgdi_reset_and_drain_dib_pointers, wgdi_restore_dc, wgdi_round_rect, wgdi_save_dc, wgdi_select_clip_rgn,
+    wgdi_select_object, wgdi_set_bk_color, wgdi_set_bk_mode, wgdi_set_dc_brush_color, wgdi_set_dc_pen_color,
+    wgdi_set_dibits, wgdi_set_map_mode, wgdi_set_pixel, wgdi_set_rect_rgn, wgdi_set_rop2,
+    wgdi_set_stretch_blt_mode, wgdi_set_text_align, wgdi_set_text_color, wgdi_set_view_org_ex,
+    wgdi_set_window_org_ex, wgdi_shutdown, wgdi_snapshot_window_surface, wgdi_stretch_blt,
+    wgdi_stretch_dibits, wgdi_sync_from_dib, wgdi_sync_to_dib, wgdi_text_anchor, wgdi_text_extent,
+    wgdi_text_metrics, wgdi_transparent_blt, wgdi_validate_surface_dims, wgdi_window_from_dc,
+    wgdi_window_size, wgdi_window_surface_drawn, wgdi_drawn_bytes
+};
+import region.{ Rect, point, rect };
+import pixels.{
+    extent, BLACK, INVALID, SRCCOPY, PATCOPY, DSTINVERT, bgra32_to_colorref, colorref_to_bgra32, apply_rop
+};
+import dib.{ DibFormat, dib_row_stride, convert_bgra32_row_to_dib, convert_dib_row_to_bgra32 };
+import font.{ get32, put32 };
+import state.{ DESKTOP, DEFAULT_BITMAP, stock };
+import raster.{ TriVertex };
+import text.{ Glyph, Metrics };
+import std.alloc.vec.{ Vec };
+
+fn bytes(b: Slice[u8]) -> Bytes {
+    if b.len() == 0 { return Bytes { ptr: null_ptr::[u8](), len: 0 }; }
+    return Bytes { ptr: trust(RawPtr) { raw_ptr(b[0]) }, len: b.len() };
+}
+fn output(b: MutSlice[u8]) -> Buffer {
+    if b.len() == 0 { return Buffer { ptr: null_mut::[u8](), len: 0 }; }
+    return Buffer { ptr: trust(RawPtr) { raw_mut(inout b[0]) }, len: b.len() };
+}
+fn query() -> Buffer { return Buffer { ptr: null_mut::[u8](), len: 0 }; }
+fn none() -> Palette { return Palette { ptr: null_ptr::[u32](), len: 0 }; }
+fn fmt(w: i32, h: i32, n: u32) -> DibFormat { return DibFormat { width: w, height: h, bpp: n, ..default }; }
+fn start(w: i32, h: i32) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    wgdi_reset();
+    let dc = wgdi_get_dc(1, w, h);
+    assert(dc != 0);
+    return dc;
+}
+@test
+fn stock_dc_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(8, 8);
+    defer wgdi_shutdown();
+    let mem = wgdi_create_compatible_dc(dc);
+    let bitmap = wgdi_create_compatible_bitmap(dc, 8, 8);
+    assert_eq(wgdi_get_object_type(dc), 3u32);
+    assert_eq(wgdi_get_object_type(mem), 10u32);
+    assert_eq(wgdi_get_object_type(bitmap), 7u32);
+    assert_eq(wgdi_select_object(dc, bitmap), 0u64);
+    assert_eq(wgdi_select_object(mem, bitmap), DEFAULT_BITMAP);
+    assert_eq(wgdi_get_current_object(mem, 7), bitmap);
+    let red = wgdi_create_solid_brush(255);
+    assert(wgdi_fill_rect(mem, rect(1, 1, 5, 5), red));
+    assert(!wgdi_window_surface_drawn(1));
+    assert_eq(wgdi_drawn_bytes(1), 0usize);
+    assert(wgdi_bit_blt(dc, extent(2, 2, 4, 4), mem, 1, 1, SRCCOPY));
+    assert(wgdi_window_surface_drawn(1));
+    var image = [0u8; 256];
+    let snap = wgdi_snapshot_window_surface(1, output(image.as_mut_slice()));
+    assert_eq(wgdi_drawn_bytes(1), snap.bytes);
+    assert_eq(snap.bytes, 256usize);
+    assert_eq(snap.width, 8i32);
+    assert_eq(snap.height, 8i32);
+    assert_eq(snap.copied, 1u32);
+    assert_eq(get32(image[..], 72), 0xffff0000u32);
+    assert_eq(get32(image[..], 180), 0xffff0000u32);
+    assert_eq(get32(image[..], 0), BLACK);
+    var packed = [0u8; 257];
+    assert_eq(wgdi_snapshot_window_surface(1, output(packed.as_mut_slice()[1..])).copied, 1u32);
+    for i in 0usize..256usize { assert_eq(image[i], packed[i + 1]); }
+    assert_eq(wgdi_delete_object(red).status, 2u32);
+    assert_eq(wgdi_delete_object(bitmap).status, 3u32);
+    assert(wgdi_delete_dc(mem));
+    assert_eq(wgdi_delete_object(bitmap).status, 2u32);
+    assert_eq(wgdi_delete_object(bitmap).status, 0u32);
+    assert(wgdi_release_dc(1, dc));
+    assert_eq(wgdi_get_object_type(dc), 0u32);
+}
+@test
+fn canonical_bands() can(Alloc, Panic, LockLevel <= 1) {
+    defer wgdi_shutdown();
+    let boxes = [rect(0, 0, 2, 4), rect(1, 0, 4, 2), rect(2, 2, 4, 4)];
+    let a = wgdi_ext_create_region(trust(RawPtr) { raw_ptr(boxes[0]) }, 3);
+    let b = wgdi_create_rect_rgn(rect(1, -1, 3, 3));
+    let d = wgdi_create_rect_rgn(rect(4, 4, 0, 0));
+    assert(wgdi_equal_rgn(a, d));
+    for mode in 1i32..6i32 {
+        assert(wgdi_combine_rgn(d, a, b, mode) != 0);
+        for x in -2i32..6i32 {
+            for y in -2i32..6i32 {
+                let p = x >= 0 && x < 4 && y >= 0 && y < 4;
+                let q = x >= 1 && x < 3 && y >= -1 && y < 3;
+                let expected = match mode { 1 => p && q, 2 => p || q, 3 => p != q, 4 => p && !q, _ => p };
+                assert_eq(wgdi_pt_in_region(d, x, y), expected);
+            }
+        }
+    }
+    assert_eq(wgdi_combine_rgn(d, a, b, 4), 3i32);
+    var data = [0u8; 80];
+    assert_eq(wgdi_get_region_data(d, query()), 80usize);
+    assert_eq(wgdi_get_region_data(d, output(data.as_mut_slice())), 80usize);
+    assert_eq(get32(data[..], 8), 3u32);
+    assert_eq(get32(data[..], 40), 1u32);
+    assert_eq(get32(data[..], 48), 3u32);
+    assert_eq(get32(data[..], 68), 3u32);
+    assert_eq(wgdi_offset_rgn(d, i32.MAX, 0), 0i32);
+    assert(wgdi_get_rgn_box(d).area.same(rect(0, 0, 4, 4)));
+    assert_eq(wgdi_combine_rgn(a, a, a, 3), 1i32);
+}
+@test
+fn abi_and_color_layout() can(Panic) {
+    assert_eq(size_of::[Rect](), 16usize);
+    assert_eq(size_of::[Paint](), 72usize);
+    assert_eq(size_of::[TriVertex](), 16usize);
+    assert_eq(colorref_to_bgra32(255), 0xffff0000u32);
+    assert_eq(colorref_to_bgra32(0xff00), 0xff00ff00u32);
+    assert_eq(colorref_to_bgra32(0xff0000), 0xff0000ffu32);
+    assert_eq(colorref_to_bgra32(0x563412), 0xff123456u32);
+    assert_eq(bgra32_to_colorref(0x11123456), 0x563412u32);
+    assert_eq(wgdi_validate_surface_dims(0, 5), 0usize);
+    assert_eq(wgdi_validate_surface_dims(i32.MAX, i32.MAX), 0usize);
+    assert_eq(wgdi_validate_surface_dims(100000, 1000), 100000000usize);
+}
+@test
+fn paint_desktop_and_release() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(4, 4);
+    defer wgdi_shutdown();
+    let desktop = wgdi_get_window_dc(DESKTOP, 64, 32);
+    let mem = wgdi_create_compatible_dc(dc);
+    assert_eq(wgdi_window_from_dc(desktop), DESKTOP);
+    assert_eq(wgdi_window_from_dc(mem), 0u64);
+    assert_eq(wgdi_window_from_dc(dc), 1u64);
+    assert(!wgdi_release_dc(2, dc));
+    assert(wgdi_release_dc(0, desktop));
+    assert_eq(wgdi_window_from_dc(desktop), 0u64);
+    let ps = wgdi_begin_paint(1, 16, 12);
+    assert(ps.hdc != 0);
+    assert(ps.area.same(rect(0, 0, 0, 0)));
+    assert_eq(wgdi_present_target(ps.hdc, false), 0u64);
+    assert_eq(wgdi_present_target(ps.hdc, true), 1u64);
+    assert(wgdi_end_paint(1, ps.hdc));
+    assert_eq(wgdi_get_object_type(ps.hdc), 0u32);
+    assert_eq(wgdi_snapshot_window_surface(1, query()).generation, 1u64);
+    wgdi_forget_window(1);
+    assert_eq(wgdi_window_from_dc(dc), 0u64);
+    assert_eq(wgdi_snapshot_window_surface(1, query()).bytes, 0usize);
+    assert(wgdi_delete_dc(mem));
+}
+@test
+fn resize_preserves_pixels_and_generation() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(2, 2);
+    defer wgdi_shutdown();
+    assert_eq(wgdi_set_pixel(dc, 1, 1, 0x563412), 0x563412u32);
+    assert(wgdi_ensure_window_surface(1, 20000, 2));
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0x563412u32);
+    assert_eq(wgdi_get_pixel(dc, 19999, 1), 0u32);
+    assert(wgdi_ensure_window_surface(1, 3, 3));
+    var data = [0u8; 36];
+    let short = wgdi_snapshot_window_surface(1, output(data.as_mut_slice()[..35]));
+    assert_eq(short.copied, 0u32);
+    let snap = wgdi_snapshot_window_surface(1, output(data.as_mut_slice()));
+    assert_eq(snap.generation, 1u64);
+    assert_eq(get32(data[..], 16), 0xff123456u32);
+    assert_eq(get32(data[..], 32), BLACK);
+}
+@test
+fn saved_properties_and_selection() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(8, 8);
+    defer wgdi_shutdown();
+    let pen = wgdi_create_pen(0, 3, 0xaabbcc);
+    let brush = wgdi_create_solid_brush(0xaabbcc);
+    assert_eq(wgdi_select_object(dc, pen), stock(7));
+    assert_eq(wgdi_select_object(dc, brush), stock(0));
+    assert_eq(wgdi_set_bk_color(dc, 0xff123456), 0xffffffu32);
+    assert_eq(wgdi_set_text_color(dc, 0xff563412), 0u32);
+    assert_eq(wgdi_set_text_align(dc, 25), 0u32);
+    assert_eq(wgdi_set_bk_mode(dc, 1), 2i32);
+    assert_eq(wgdi_set_bk_mode(dc, 3), 0i32);
+    assert_eq(wgdi_set_map_mode(dc, 8), 1i32);
+    assert_eq(wgdi_set_rop2(dc, 7), 13i32);
+    assert_eq(wgdi_set_stretch_blt_mode(dc, 4), 3i32);
+    assert_eq(wgdi_set_dc_brush_color(dc, 22), 0xffffffu32);
+    assert_eq(wgdi_set_dc_pen_color(dc, 44), 0u32);
+    assert_eq(wgdi_set_view_org_ex(dc, 4, 5).value.x, 0i32);
+    assert_eq(wgdi_set_window_org_ex(dc, 1, 2).value.y, 0i32);
+    assert_eq(wgdi_save_dc(dc), 1i32);
+    assert_eq(wgdi_select_object(dc, stock(7)), pen);
+    assert_eq(wgdi_select_object(dc, stock(0)), brush);
+    assert_eq(wgdi_delete_object(pen).status, 3u32);
+    assert_eq(wgdi_delete_object(brush).status, 3u32);
+    assert_eq(wgdi_set_text_color(dc, 1), 0x563412u32);
+    assert_eq(wgdi_save_dc(dc), 2i32);
+    assert(!wgdi_restore_dc(dc, 0));
+    assert(!wgdi_restore_dc(dc, -3));
+    assert(wgdi_restore_dc(dc, 1));
+    assert(!wgdi_restore_dc(dc, -1));
+    assert_eq(wgdi_get_bk_color(dc), 0x123456u32);
+    assert_eq(wgdi_get_text_color(dc), 0x563412u32);
+    assert_eq(wgdi_get_text_align(dc), 25u32);
+    assert_eq(wgdi_get_bk_mode(dc), 1i32);
+    assert_eq(wgdi_get_map_mode(dc), 8i32);
+    assert_eq(wgdi_get_rop2(dc), 7i32);
+    assert_eq(wgdi_get_stretch_blt_mode(dc), 4i32);
+    assert_eq(wgdi_get_dc_brush_color(dc), 22u32);
+    assert_eq(wgdi_get_dc_pen_color(dc), 44u32);
+    assert_eq(wgdi_get_view_org_ex(dc).value.x, 4i32);
+    assert_eq(wgdi_get_window_org_ex(dc).value.y, 2i32);
+    assert_eq(wgdi_set_pixel(dc, -3, -3, 3), 3u32);
+    assert_eq(wgdi_get_pixel(dc, -4, -3), INVALID);
+    assert_eq(wgdi_get_text_color(0), INVALID);
+    assert_eq(wgdi_get_current_object(dc, 1), pen);
+    assert_eq(wgdi_get_current_object(dc, 2), brush);
+}
+@test
+fn deep_history_and_many_handles() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(1, 1);
+    defer wgdi_shutdown();
+    for i in 1i32..1101i32 { assert_eq(wgdi_save_dc(dc), i); }
+    assert(wgdi_restore_dc(dc, -1100));
+    var last = 0u64;
+    for i in 0u32..4097u32 {
+        let h = wgdi_create_solid_brush(i);
+        assert(h > last);
+        last = h;
+    }
+    assert_eq(wgdi_get_object_type(last), 2u32);
+}
+@test
+fn stock_and_indirect_objects() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(3, 3);
+    defer wgdi_shutdown();
+    var info = [0u8; 104];
+    for i in 0i32..20i32 {
+        let h = wgdi_get_stock_object(i);
+        if i == 9 { assert_eq(h, 0u64); continue; }
+        assert_eq(wgdi_delete_object(h).status, 1u32);
+        if wgdi_get_object_type(h) == 6 {
+            assert_eq(wgdi_get_object(h, true, output(info.as_mut_slice())), 92usize);
+            assert_eq(get32(info[..], 0) as i32, -13i32);
+            assert_eq(get32(info[..], 16), 400u32);
+            let name = if i == 10 || i == 11 || i == 16 { "Courier New" } else { "Arial" };
+            for j in 0usize..name.len() { assert_eq(info[28 + 2 * j], name[j]); assert_eq(info[29 + 2 * j], 0u8); }
+            assert_eq(info[28 + 2 * name.len()], 0u8);
+        }
+    }
+    let b = wgdi_create_compatible_bitmap(dc, 10, 20);
+    assert_eq(wgdi_get_object(b, true, output(info.as_mut_slice())), 32usize);
+    assert_eq(get32(info[..], 4), 10u32);
+    assert_eq(get32(info[..], 8), 20u32);
+    assert_eq(get32(info[..], 12), 40u32);
+    assert_eq(get32(info[..], 16), 0x200001u32);
+    let br = wgdi_create_brush_indirect(2, 0x123456, 0x12345678);
+    assert_eq(wgdi_get_object(br, false, output(info.as_mut_slice())), 16usize);
+    assert_eq(get32(info[..], 4), 0x123456u32);
+    assert_eq(get32(info[..], 8), 0x12345678u32);
+    let pen = wgdi_create_pen_indirect(0, point(3, 0), 0xaabbcc);
+    assert_eq(wgdi_get_object(pen, true, output(info.as_mut_slice())), 16usize);
+    assert_eq(get32(info[..], 4), 3u32);
+    assert_eq(get32(info[..], 12), 0xaabbccu32);
+}
+@test
+fn logical_fonts_and_unicode() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(8, 8);
+    defer wgdi_shutdown();
+    let other = wgdi_get_dc(2, 8, 8);
+    var lf = [0u8; 92];
+    put32(lf.as_mut_slice(), 0, (-19i32) as u32);
+    put32(lf.as_mut_slice(), 16, 700);
+    put32(lf.as_mut_slice(), 20, 0xcc010101);
+    let name = "Arial";
+    for i in 0usize..5usize { lf[28 + i] = name[i]; }
+    lf[33] = 0xd0; lf[34] = 0x90; lf[35] = 0xf0; lf[36] = 0x9f; lf[37] = 0x98; lf[38] = 0x80;
+    let h = wgdi_create_font_indirect(bytes(lf[..60]), false);
+    assert_eq(wgdi_select_object(dc, h), stock(13));
+    assert_eq(wgdi_font_size(dc), 19i32);
+    assert_eq(wgdi_font_size(other), 13i32);
+    assert_eq(wgdi_delete_object(h).status, 3u32);
+    assert_eq(wgdi_get_object(h, true, query()), 92usize);
+    assert_eq(wgdi_get_object(h, false, query()), 60usize);
+    var wide = [0u8; 92];
+    assert_eq(wgdi_get_object(h, true, output(wide.as_mut_slice())), 92usize);
+    assert_eq(get32(wide[..], 38) & 65535, 0x410u32);
+    assert_eq(get32(wide[..], 40), 0xde00d83du32);
+    let h2 = wgdi_create_font_indirect(bytes(wide[..]), true);
+    var ansi = [0u8; 60];
+    assert_eq(wgdi_get_object(h2, false, output(ansi.as_mut_slice())), 60usize);
+    for i in 0usize..60usize { assert_eq(ansi[i], lf[i]); }
+    assert_eq(wgdi_select_object(dc, stock(13)), h);
+    assert_eq(wgdi_delete_object(h).status, 2u32);
+    assert_eq(wgdi_get_object_type(h), 0u32);
+    assert_eq(wgdi_create_font(i32.MIN), 0u64);
+    assert_eq(wgdi_font_size(dc), 13i32);
+}
+@test
+fn clip_ownership_and_visible_box() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(6, 6);
+    defer wgdi_shutdown();
+    let h = wgdi_create_rect_rgn(rect(-1, 0, 5, 7));
+    assert_eq(wgdi_get_clip_rgn(dc, h), 0i32);
+    assert_eq(wgdi_get_clip_rgn(dc, 0), -1i32);
+    assert_eq(wgdi_select_object(dc, h), 2u64);
+    assert_eq(wgdi_save_dc(dc), 1i32);
+    assert(wgdi_set_rect_rgn(h, rect(5, 5, 6, 6)));
+    assert_eq(wgdi_exclude_clip_rect(dc, rect(2, 1, 4, 5)), 3i32);
+    assert_eq(wgdi_intersect_clip_rect(dc, rect(0, 0, 6, 6)), 3i32);
+    assert_eq(wgdi_get_clip_rgn(dc, h), 1i32);
+    assert(!wgdi_rect_in_region(h, rect(2, 1, 4, 5)));
+    assert(wgdi_rect_in_region(h, rect(1, 0, 3, 2)));
+    assert_eq(wgdi_set_pixel(dc, 2, 2, 255), INVALID);
+    assert(wgdi_restore_dc(dc, -1));
+    assert_eq(wgdi_set_pixel(dc, 2, 2, 255), 255u32);
+    assert_eq(wgdi_get_clip_rgn(dc, h), 1i32);
+    assert(wgdi_get_rgn_box(h).area.same(rect(-1, 0, 5, 7)));
+    assert_eq(wgdi_delete_object(h).status, 2u32);
+    let _ = wgdi_set_view_org_ex(dc, 1, 2);
+    assert(wgdi_get_clip_box(dc).area.same(rect(-1, -2, 4, 4)));
+    assert_eq(wgdi_select_clip_rgn(dc, 0), 2i32);
+    assert_eq(wgdi_intersect_clip_rect(dc, rect(4, 4, 2, 2)), 1i32);
+}
+@test
+fn caps_follow_selected_bitmap() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(8, 9);
+    defer wgdi_shutdown();
+    let mem = wgdi_create_compatible_dc(0);
+    let _ = wgdi_select_object(mem, wgdi_create_compatible_bitmap(0, 27, 19));
+    assert_eq(wgdi_get_device_caps(dc, 8, 0, 0, 120), 1280i32);
+    assert_eq(wgdi_get_device_caps(dc, 117, 1920, 1080, 120), 1080i32);
+    assert_eq(wgdi_get_device_caps(mem, 8, 0, 0, 120), 27i32);
+    assert_eq(wgdi_get_device_caps(mem, 10, 0, 0, 120), 19i32);
+    assert_eq(wgdi_get_device_caps(dc, 90, 0, 0, 120), 120i32);
+    assert_eq(wgdi_get_device_caps(dc, 38, 0, 0, 120), 0x7e99i32);
+}
+@test
+fn dib_masked_channels_and_truncation() can(Panic) {
+    let empty = [0u32; 1];
+    let row = [0u8, 124u8, 224u8, 3u8, 31u8, 0u8];
+    let rgb565 = [0u8, 248u8, 224u8, 7u8, 31u8, 0u8];
+    let primary = [0xffff0000u32, 0xff00ff00u32, 0xff0000ffu32];
+    var pixels = [0u32; 3];
+    assert(convert_dib_row_to_bgra32(row[..], pixels.as_mut_slice(), fmt(3, 1, 16), empty[..0], false, false));
+    for i in 0usize..3usize { assert_eq(pixels[i], primary[i]); }
+    let f = DibFormat { bpp: 16, compression: 3, red: 0xf800, green: 0x7e0, blue: 31, ..default };
+    assert(convert_dib_row_to_bgra32(rgb565[..], pixels.as_mut_slice(), f, empty[..0], false, false));
+    for i in 0usize..3usize { assert_eq(pixels[i], primary[i]); }
+    var encoded = [0u8; 6];
+    assert(convert_bgra32_row_to_dib(pixels[..], encoded.as_mut_slice(), f, empty[..0]));
+    for i in 0usize..6usize { assert_eq(encoded[i], rgb565[i]); }
+    let bgrx = [17u8, 34u8, 51u8, 0u8, 255u8, 0u8, 128u8, 0u8];
+    assert(convert_dib_row_to_bgra32(bgrx[..], pixels.as_mut_slice(), fmt(3, 1, 32), empty[..0], false, false));
+    assert_eq(pixels[0], 0xff332211u32);
+    assert_eq(pixels[1], 0xff8000ffu32);
+    assert_eq(pixels[2], BLACK);
+    assert(!convert_dib_row_to_bgra32(row[..], pixels.as_mut_slice(), fmt(3, 1, 12), empty[..0], false, false));
+}
+@test
+fn indexed_rows_and_nibbles() can(Panic) {
+    let palette = [0x302010u32, 0xccbbaau32, 0xff0000u32];
+    let indices = [0u8, 1u8, 99u8];
+    var pixels = [0u32; 3];
+    assert(convert_dib_row_to_bgra32(indices[..], pixels.as_mut_slice(), fmt(3, 1, 8), palette[..], false, false));
+    assert_eq(pixels[0], 0xff302010u32);
+    assert_eq(pixels[1], 0xffccbbaau32);
+    assert_eq(pixels[2], BLACK);
+    let nibbles = [0x12u8, 0u8];
+    assert(convert_dib_row_to_bgra32(nibbles[..], pixels.as_mut_slice(), fmt(3, 1, 4), palette[..], false, false));
+    assert_eq(pixels[0], 0xffccbbaau32);
+    assert_eq(pixels[1], 0xffff0000u32);
+    var out = [255u8; 4];
+    assert(convert_bgra32_row_to_dib(pixels[..], out.as_mut_slice(), fmt(3, 1, 4), palette[..]));
+    assert_eq(out[0], 0x12u8);
+    assert_eq(out[1], 0u8);
+    assert(convert_bgra32_row_to_dib(pixels[..], out.as_mut_slice(), fmt(3, 1, 1), palette[..0]));
+    assert_eq(out[0], 0x80u8);
+    assert_eq(out[3], 0u8);
+}
+@test
+fn stretch_bottom_up_and_mirror() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(4, 4);
+    defer wgdi_shutdown();
+    let f = fmt(2, 2, 24);
+    assert_eq(dib_row_stride(2, 24), 8usize);
+    let data = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8];
+    let s = extent(0, 0, 2, 2);
+    assert_eq(wgdi_stretch_dibits(dc, extent(0, 0, 4, 4), s, SRCCOPY, bytes(data[..]), f, none()), 4i32);
+    for y in 0i32..4i32 {
+        for x in 0i32..4i32 {
+            let expected = if y < 2 { if x < 2 { 255u32 } else { 0xffffffu32 } } else if x < 2 { 0xff0000u32 } else { 0xff00u32 };
+            assert_eq(wgdi_get_pixel(dc, x, y), expected);
+        }
+    }
+    assert_eq(wgdi_stretch_dibits(dc, extent(3, 3, -4, -4), s, SRCCOPY, bytes(data[..]), f, none()), 4i32);
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0xff00u32);
+    assert_eq(wgdi_get_pixel(dc, 3, 3), 255u32);
+    let h = wgdi_create_dibitmap(2, 2, 4, 0, f, bytes(data[..]), none());
+    let copy = wgdi_copy_bitmap(h, 4, 4);
+    assert(copy != 0);
+    let mem = wgdi_create_compatible_dc(dc);
+    let _ = wgdi_select_object(mem, copy);
+    assert_eq(wgdi_get_pixel(mem, 1, 1), 255u32);
+    assert_eq(wgdi_query_dibits(copy, true, 0).format.height, -4i32);
+}
+@test
+fn dib_section_sync_and_object_info() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(3, 2);
+    defer wgdi_shutdown();
+    let h = wgdi_create_dib_section(fmt(3, 2, 24), 0xdeadbeef, none());
+    let mem = wgdi_create_compatible_dc(dc);
+    let _ = wgdi_select_object(mem, h);
+    var info = [0u8; 104];
+    assert_eq(wgdi_get_object(h, true, output(info.as_mut_slice())), 104usize);
+    assert_eq(get32(info[..], 12), 12u32);
+    assert_eq(get32(info[..], 24), 0xdeadbeefu32);
+    assert_eq(get32(info[..], 32), 40u32);
+    assert_eq(get32(info[..], 40), 2u32);
+    assert_eq(get32(info[..], 52), 24u32);
+    var raw = [0u8; 24];
+    raw[1] = 255; raw[14] = 255;
+    assert(wgdi_sync_from_dib(h, bytes(raw[..]), false));
+    assert_eq(wgdi_get_pixel(mem, 0, 0), 255u32);
+    assert_eq(wgdi_get_pixel(mem, 0, 1), 0xff00u32);
+    assert_eq(wgdi_set_pixel(mem, 2, 0, 0x563412), 0x563412u32);
+    assert(wgdi_sync_to_dib(h, output(raw.as_mut_slice())));
+    assert_eq(get32(raw[..], 18), 0x123456u32);
+    assert_eq(wgdi_delete_object(h).status, 3u32);
+    assert(wgdi_delete_dc(mem));
+    assert_eq(wgdi_delete_object(h).bits_ptr, 0xdeadbeefu64);
+}
+@test
+fn reset_drains_all_live_sections() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = start(1, 1);
+    defer wgdi_shutdown();
+    let f = fmt(1, -1, 32);
+    let a = wgdi_create_dib_section(f, 101, none());
+    let b = wgdi_create_dib_section(f, 102, none());
+    let c = wgdi_create_dib_section(f, 103, none());
+    assert_eq(wgdi_delete_object(b).bits_ptr, 102u64);
+    assert_eq(wgdi_reset_and_drain_dib_pointers(null_mut::[u64](), 0), 2usize);
+    assert_eq(wgdi_dib_meta(a).bits_ptr, 101u64);
+    assert_eq(wgdi_dib_meta(c).bits_ptr, 103u64);
+    var out = [0u64; 2];
+    let p = trust(RawPtr) { raw_mut(inout out[0]) };
+    assert_eq(wgdi_reset_and_drain_dib_pointers(p, 1), 2usize);
+    assert_eq(out[0], 0u64);
+    assert_eq(wgdi_reset_and_drain_dib_pointers(p, 2), 2usize);
+    assert_eq(out[0] + out[1], 204u64);
+    assert_eq(wgdi_get_object_type(a), 0u32);
+    assert_eq(wgdi_get_object_type(c), 0u32);
+    wgdi_reset();
+    wgdi_reset();
+}
+@test
+fn banded_dib_scanlines() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = start(1, 1);
+    defer wgdi_shutdown();
+    let src = wgdi_create_compatible_bitmap(0, 3, 4);
+    let dst = wgdi_create_compatible_bitmap(0, 3, 4);
+    let mem = wgdi_create_compatible_dc(0);
+    let _ = wgdi_select_object(mem, src);
+    for y in 0i32..4i32 {
+        for x in 0i32..3i32 { let _ = wgdi_set_pixel(mem, x, y, (0x400000 + x * 80 + y * 60 * 256) as u32); }
+    }
+    var band = [0u8; 24];
+    let f = fmt(3, 4, 24);
+    assert_eq(wgdi_get_dibits(src, 1, 2, output(band.as_mut_slice()), f, none()), 2i32);
+    assert_eq(wgdi_set_dibits(dst, 1, 2, bytes(band[..]), f, none()), 2i32);
+    let _ = wgdi_select_object(mem, dst);
+    for y in 0i32..4i32 {
+        for x in 0i32..3i32 {
+            let expected = if y == 0 || y == 3 { 0u32 } else { (0x400000 + x * 80 + y * 60 * 256) as u32 };
+            assert_eq(wgdi_get_pixel(mem, x, y), expected);
+        }
+    }
+}
+fn check_ddb(dc: u64, mem: u64, depth: u32, raw: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+    let h = wgdi_create_bitmap(2, 2, 1, depth, bytes(raw));
+    assert(h != 0);
+    let _ = wgdi_select_object(mem, h);
+    assert(wgdi_bit_blt(dc, extent(0, 0, 2, 2), mem, 0, 0, SRCCOPY));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0xffffffu32);
+    assert_eq(wgdi_get_pixel(dc, 0, 1), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0xffffffu32);
+}
+@test
+fn device_bitmaps_word_alignment() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(3, 2);
+    defer wgdi_shutdown();
+    let mem = wgdi_create_compatible_dc(0);
+    let a = [128u8, 0u8, 64u8, 0u8];
+    let b = [255u8, 0u8, 0u8, 255u8];
+    let c = [255u8, 127u8, 0u8, 0u8, 0u8, 0u8, 255u8, 127u8];
+    var d = [0u8; 12];
+    var e = [0u8; 16];
+    for i in 0usize..3usize { d[i] = 255; d[i + 9] = 255; e[i] = 255; e[i + 12] = 255; }
+    check_ddb(dc, mem, 1, a[..]); check_ddb(dc, mem, 8, b[..]); check_ddb(dc, mem, 16, c[..]);
+    check_ddb(dc, mem, 24, d[..]); check_ddb(dc, mem, 32, e[..]);
+    assert_eq(wgdi_create_bitmap(2, 2, 1, 1, bytes(a[..1])), 0u64);
+    assert(wgdi_create_bitmap(2, 2, 1, 1, bytes("")) != 0);
+    assert_eq(wgdi_create_bitmap(2, 2, 2, 1, bytes("")), 0u64);
+}
+@test
+fn alpha_section_and_opaque_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(1, 2);
+    defer wgdi_shutdown();
+    let h = wgdi_create_dib_section(fmt(1, 2, 32), 1, none());
+    let mem = wgdi_create_compatible_dc(0);
+    let _ = wgdi_select_object(mem, h);
+    let raw = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8];
+    assert(wgdi_sync_from_dib(h, bytes(raw[..]), false));
+    var data = [0u8; 8];
+    assert(wgdi_sync_to_dib(h, output(data.as_mut_slice())));
+    for i in 0usize..8usize { assert_eq(data[i], raw[i]); }
+    assert(wgdi_bit_blt(dc, extent(0, 0, 1, 2), mem, 0, 0, SRCCOPY));
+    let _ = wgdi_snapshot_window_surface(1, output(data.as_mut_slice()));
+    assert_eq(get32(data[..], 0), 0xff070605u32);
+    assert_eq(get32(data[..], 4), 0xff030201u32);
+}
+@test
+fn premultiplied_blends_and_color_key() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(1, 1);
+    defer wgdi_shutdown();
+    let raw = [0u8, 0u8, 128u8, 128u8];
+    let h = wgdi_create_bitmap(1, 1, 1, 32, bytes(raw[..]));
+    let mem = wgdi_create_compatible_dc(0);
+    let _ = wgdi_select_object(mem, h);
+    let a = extent(0, 0, 1, 1);
+    let _ = wgdi_set_pixel(dc, 0, 0, 0xff0000);
+    assert(wgdi_alpha_blend(dc, a, mem, a, 0x01ff0000));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0x7f0080u32);
+    let _ = wgdi_set_pixel(dc, 0, 0, 0xff0000);
+    let _ = wgdi_set_pixel(mem, 0, 0, 255);
+    assert(wgdi_transparent_blt(dc, a, mem, a, 255));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0xff0000u32);
+    assert(wgdi_alpha_blend(dc, a, mem, a, 0x00800000));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0x7f0080u32);
+    assert(!wgdi_alpha_blend(dc, a, mem, a, 1));
+    assert(!wgdi_alpha_blend(dc, a, mem, extent(-1, 0, 1, 1), 0x01ff0000));
+    let section = wgdi_create_dib_section(fmt(1, 1, 24), 42, none());
+    let _ = wgdi_select_object(mem, section);
+    assert(!wgdi_alpha_blend(dc, a, mem, a, 0x01ff0000));
+}
+@test
+fn rop3_truth_tables() can(Panic) {
+    for op in 0u32..256u32 {
+        for bit in 0u32..8u32 {
+            let value = apply_rop(op << 16, bit & 1, (bit >> 1) & 1, (bit >> 2) & 1);
+            assert_eq(value & 1, (op >> bit) & 1);
+        }
+    }
+    let p = 0xff112233u32;
+    let d = 0xff987654u32;
+    let s = 0xffabcdefu32;
+    assert_eq(apply_rop(0xc000ca, d, s, p), s & p);
+    assert_eq(apply_rop(0xbb0226, d, s, p), (~s) | d);
+    assert_eq(apply_rop(0xfb0a09, d, s, p), p | (~s) | d);
+    assert_eq(apply_rop(0x660046, d, s, p), (d ^ s) | BLACK);
+}
+@test
+fn fill_clip_and_blit_edges() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(5, 5);
+    defer wgdi_shutdown();
+    let br = wgdi_create_solid_brush(0x112233);
+    assert(wgdi_fill_rect(dc, rect(-2, 1, 3, 4), br));
+    assert(wgdi_fill_rect(dc, rect(0, 0, 5, 5), stock(5)));
+    assert(!wgdi_fill_rect(dc, rect(0, 0, 5, 5), 99));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 0, 1), 0x112233u32);
+    assert_eq(wgdi_get_pixel(dc, 2, 3), 0x112233u32);
+    assert_eq(wgdi_get_pixel(dc, 3, 1), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 2, 4), 0u32);
+    let src = wgdi_get_dc(2, 4, 4);
+    for y in 0i32..4i32 {
+        for x in 0i32..4i32 { let _ = wgdi_set_pixel(src, x, y, (y * 256 + x) as u32); }
+    }
+    assert(wgdi_bit_blt(dc, extent(-2, -1, 4, 4), src, 0, 0, SRCCOPY));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 258u32);
+    assert_eq(wgdi_get_pixel(dc, 1, 2), 771u32);
+    assert(wgdi_bit_blt(dc, extent(1, 1, 10, 10), src, -1, -1, SRCCOPY));
+    assert_eq(wgdi_get_pixel(dc, 2, 2), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 3, 3), 257u32);
+    assert(wgdi_pat_blt(dc, extent(0, 0, 2, 2), 0xff0062));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0xffffffu32);
+    assert(wgdi_pat_blt(dc, extent(0, 0, 1, 1), 0x42));
+    assert_eq(wgdi_get_pixel(dc, 0, 0), 0u32);
+    let _ = wgdi_select_object(dc, stock(18));
+    let _ = wgdi_set_dc_brush_color(dc, 0xabcd12);
+    assert(wgdi_pat_blt(dc, extent(1, 0, 2, 2), PATCOPY));
+    assert_eq(wgdi_get_pixel(dc, 2, 1), 0xabcd12u32);
+    assert(wgdi_pat_blt(dc, extent(1, 0, 2, 2), DSTINVERT));
+    assert_eq(wgdi_get_pixel(dc, 2, 1), 0x5432edu32);
+}
+@test
+fn overlap_all_directions() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(6, 6);
+    defer wgdi_shutdown();
+    let dest = [point(1, 1), point(0, 0), point(2, 2), point(0, 2)];
+    let src = [point(0, 0), point(1, 1), point(0, 2), point(2, 2)];
+    for j in 0usize..4usize {
+        for y in 0i32..6i32 {
+            for x in 0i32..6i32 { let _ = wgdi_set_pixel(dc, x, y, (y * 256 + x) as u32); }
+        }
+        let d = dest[j];
+        let s = src[j];
+        assert(wgdi_bit_blt(dc, extent(d.x, d.y, 4, 4), dc, s.x, s.y, SRCCOPY));
+        for y in 0i32..4i32 {
+            for x in 0i32..4i32 { assert_eq(wgdi_get_pixel(dc, d.x + x, d.y + y), ((s.y + y) * 256 + s.x + x) as u32); }
+        }
+    }
+}
+@test
+fn mirrored_self_copy_and_clip() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(6, 2);
+    defer wgdi_shutdown();
+    for x in 0i32..6i32 { let _ = wgdi_set_pixel(dc, x, 0, (x + 1) as u32); }
+    assert_eq(wgdi_exclude_clip_rect(dc, rect(1, 0, 2, 2)), 3i32);
+    assert(wgdi_stretch_blt(dc, extent(5, 0, -6, 2), dc, extent(0, 0, 6, 1), SRCCOPY));
+    let _ = wgdi_select_clip_rgn(dc, 0);
+    for x in 0i32..6i32 {
+        let expected = if x == 1 { 2u32 } else { (6 - x) as u32 };
+        assert_eq(wgdi_get_pixel(dc, x, 0), expected);
+    }
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 5, 1), 1u32);
+}
+@test
+fn gradient_axes_triangles_and_clip() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(6, 6);
+    defer wgdi_shutdown();
+    let verts = [TriVertex { ..default }, TriVertex { x: 4, y: 4, red: 0xff00, ..default }, TriVertex { y: 4, green: 0xff00, ..default }];
+    let ids = [0u32, 1u32, 2u32];
+    let v = trust(RawPtr) { raw_ptr(verts[0]) };
+    let p = trust(RawPtr) { raw_ptr(ids[0]) };
+    let _ = wgdi_set_view_org_ex(dc, 1, 1);
+    let _ = wgdi_select_clip_rgn(dc, wgdi_create_rect_rgn(rect(2, 1, 5, 5)));
+    assert(wgdi_gradient_fill(dc, v, 3, p, 2, 0));
+    assert_eq(wgdi_get_pixel(dc, 2, 1), 127u32);
+    assert(wgdi_gradient_fill(dc, v, 3, p, 2, 1));
+    assert_eq(wgdi_get_pixel(dc, 2, 1), 63u32);
+    assert(wgdi_gradient_fill(dc, v, 3, p, 3, 2));
+    assert_eq(wgdi_get_pixel(dc, 1, 2), 0x3f3fu32);
+    assert_eq(wgdi_get_pixel(dc, 3, 1), 63u32);
+    assert(!wgdi_gradient_fill(dc, v, 2, p, 3, 2));
+    let _ = wgdi_select_clip_rgn(dc, 0);
+    assert_eq(wgdi_get_pixel(dc, 0, 2), 0u32);
+}
+@test
+fn pen_position_clip_and_saved_dc() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(6, 6);
+    defer wgdi_shutdown();
+    let _ = wgdi_select_object(dc, stock(19));
+    assert_eq(wgdi_move_to(dc, -2, 1).value.x, 0i32);
+    let _ = wgdi_set_view_org_ex(dc, 1, 1);
+    let _ = wgdi_set_dc_pen_color(dc, 255);
+    let _ = wgdi_select_clip_rgn(dc, wgdi_create_rect_rgn(rect(2, 1, 6, 6)));
+    assert_eq(wgdi_save_dc(dc), 1i32);
+    assert(wgdi_line_to(dc, 3, 1));
+    assert_eq(wgdi_get_pixel(dc, 2, 1), 255u32);
+    assert_eq(wgdi_get_pixel(dc, 3, 1), 0u32);
+    let points = [point(3, 1), point(3, 3), point(1, 3)];
+    assert(wgdi_polyline(dc, trust(RawPtr) { raw_ptr(points[0]) }, 3));
+    assert_eq(wgdi_get_pixel(dc, 3, 2), 255u32);
+    assert_eq(wgdi_get_pixel(dc, 2, 3), 255u32);
+    assert_eq(wgdi_get_current_position(dc).value.x, 3i32);
+    assert(wgdi_restore_dc(dc, -1));
+    assert_eq(wgdi_get_current_position(dc).value.x, -2i32);
+    let _ = wgdi_select_object(dc, stock(8));
+    assert(wgdi_line_to(dc, 4, 4));
+    assert_eq(wgdi_get_pixel(dc, 1, 2), 0u32);
+    let _ = wgdi_select_object(dc, wgdi_create_pen(0, 3, 0xff00));
+    let _ = wgdi_move_to(dc, i32.MIN, 2);
+    assert(wgdi_line_to(dc, i32.MAX, 2));
+    assert_eq(wgdi_get_pixel(dc, 2, 3), 0xff00u32);
+}
+@test
+fn outlined_and_filled_shapes() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(10, 10);
+    defer wgdi_shutdown();
+    let red = wgdi_create_solid_brush(255);
+    let _ = wgdi_select_object(dc, red);
+    let _ = wgdi_select_object(dc, stock(6));
+    let r = rect(1, 1, 9, 9);
+    assert(wgdi_rectangle(dc, r));
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0xffffffu32);
+    assert_eq(wgdi_get_pixel(dc, 2, 2), 255u32);
+    assert(wgdi_frame_rect(dc, r, stock(4)));
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0u32);
+    assert(wgdi_ellipse(dc, r));
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 4, 1), 0xffffffu32);
+    assert(wgdi_round_rect(dc, r, point(4, 4)));
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 2, 1), 0xffffffu32);
+    assert(wgdi_invert_rect(dc, rect(3, 3, 4, 4)));
+    assert_eq(wgdi_get_pixel(dc, 3, 3), 0xffff00u32);
+    let points = [point(1, 1), point(8, 1), point(1, 8)];
+    assert(wgdi_polygon(dc, trust(RawPtr) { raw_ptr(points[0]) }, 3));
+    assert_eq(wgdi_get_pixel(dc, 3, 3), 255u32);
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 0xffffffu32);
+}
+@test
+fn logical_anchor_and_updatecp() can(Panic) {
+    let flags = [0u32, 2u32, 6u32];
+    let expected = [47i32, 33i32, 40i32];
+    for i in 0usize..3usize {
+        var pos = point(40, 5);
+        assert_eq(wgdi_text_anchor(flags[i], inout pos, point(3, 9), 7).x, 3i32);
+        assert_eq(pos.x, 40i32);
+        assert_eq(wgdi_text_anchor(flags[i] | 25, inout pos, point(3, 9), 7).x, 40i32);
+        assert_eq(pos.x, expected[i]);
+        assert_eq(pos.y, 5i32);
+    }
+}
+fn glyph(c: u32) -> Glyph { return Glyph { code: c, advance: 3, width: 1, height: 1, top: -2, ..default }; }
+@test
+fn word_wrap_prefix_and_coverage() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(12, 12);
+    defer wgdi_shutdown();
+    let m = Metrics { height: 5, baseline: 2, px: 4 };
+    let chars = [glyph(38), glyph(65), glyph(32), glyph(66)];
+    let mask = [128u8];
+    let run = TextRun { glyphs: trust(RawPtr) { raw_ptr(chars[0]) }, count: 4, mask: bytes(mask[..]), dx: null_ptr::[i32](), units: 0 };
+    let r = rect(1, 1, 6, 12);
+    let p = point(0, 0);
+    let calc = wgdi_draw_text(dc, m, run, p, r, 0x410, true);
+    assert_eq(calc.height, 10i32);
+    assert(calc.area.same(rect(1, 1, 4, 11)));
+    assert(!wgdi_window_surface_drawn(1));
+    let _ = wgdi_set_text_color(dc, 255);
+    let _ = wgdi_set_bk_color(dc, 0);
+    assert_eq(wgdi_draw_text(dc, m, run, p, r, 16, true).height, 10i32);
+    assert_eq(wgdi_get_pixel(dc, 1, 1), 128u32);
+    assert_eq(wgdi_get_pixel(dc, 2, 4), 255u32);
+    assert_eq(wgdi_get_pixel(dc, 1, 6), 128u32);
+    let _ = wgdi_move_to(dc, 2, 2);
+    let _ = wgdi_set_text_align(dc, 1);
+    assert_eq(wgdi_draw_text(dc, m, run, p, r, 4, false).height, 5i32);
+    assert_eq(wgdi_get_current_position(dc).value.x, 14i32);
+    assert_eq(wgdi_get_pixel(dc, 2, 2), 128u32);
+    assert_eq(wgdi_get_pixel(dc, 8, 2), 0u32);
+}
+@test
+fn glyph_packing_and_metrics() can(Panic) {
+    let g = Glyph { width: 3, height: 1, ..default };
+    let coverage = [255u8, 127u8, 128u8];
+    var data = [0u8; 288];
+    assert_eq(wgdi_glyph_outline(g, 1, bytes(coverage[..]), query()), 4u32);
+    assert_eq(wgdi_glyph_outline(g, 1, bytes(coverage[..]), output(data.as_mut_slice())), 4u32);
+    assert_eq(data[0], 160u8);
+    assert_eq(wgdi_glyph_outline(g, 6, bytes(coverage[..]), output(data.as_mut_slice())), 4u32);
+    assert_eq(data[0], 64u8);
+    assert_eq(data[1], 32u8);
+    assert_eq(data[2], 32u8);
+    assert_eq(data[3], 0u8);
+    let m = Metrics { height: 15, baseline: 11, px: 13 };
+    let blank = [0u8; 60];
+    assert(wgdi_enum_font(m, bytes(blank[..]), 0, output(data.as_mut_slice())));
+    assert_eq(data[28], 65u8);
+    assert_eq(get32(data[..], 188), 15u32);
+    assert(wgdi_text_metrics(m, true, output(data.as_mut_slice())));
+    assert_eq(get32(data[..], 4), 11u32);
+    assert_eq(get32(data[..], 8), 4u32);
+}
+@test
+fn bitmap_headers_and_owned_palette() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(2, 1);
+    defer wgdi_shutdown();
+    var header = [0u8; 52];
+    put32(header.as_mut_slice(), 0, 40);
+    put32(header.as_mut_slice(), 4, 2);
+    put32(header.as_mut_slice(), 8, 0xffffffff);
+    put32(header.as_mut_slice(), 12, 0x40001);
+    put32(header.as_mut_slice(), 32, 99);
+    let meta = wgdi_bitmap_info(bytes(header[..]));
+    assert_eq(meta.colors, 16usize);
+    assert_eq(meta.stride, 4usize);
+    assert_eq(meta.byte_len, 4usize);
+    var colors = [0xff0000u32, 0xff00u32];
+    let pal = Palette { ptr: trust(RawPtr) { raw_ptr(colors[0]) }, len: 2 };
+    let bmp = wgdi_create_dib_section(meta.format, 101, pal);
+    colors[0] = 255;
+    let mem = wgdi_create_compatible_dc(dc);
+    let _ = wgdi_select_object(mem, bmp);
+    assert_eq(wgdi_dc_dib_meta(mem).bitmap, bmp);
+    assert_eq(wgdi_dc_dib_meta(dc).bitmap, 0u64);
+    let bits = [1u8, 0u8, 0u8, 0u8];
+    assert(wgdi_sync_from_dib(bmp, bytes(bits[..]), false));
+    assert_eq(wgdi_get_pixel(mem, 0, 0), 255u32);
+    assert_eq(wgdi_get_pixel(mem, 1, 0), 0xff00u32);
+    put32(header.as_mut_slice(), 12, 0);
+    assert(wgdi_query_bitmap_header(bmp, output(header.as_mut_slice())));
+    assert_eq(get32(header[..], 12), 0x40001u32);
+    assert_eq(get32(header[..], 20), 4u32);
+    put32(header.as_mut_slice(), 12, 0x100001);
+    put32(header.as_mut_slice(), 16, 3);
+    put32(header.as_mut_slice(), 40, 0xf800);
+    put32(header.as_mut_slice(), 44, 0x7e0);
+    put32(header.as_mut_slice(), 48, 31);
+    assert_eq(wgdi_bitmap_info(bytes(header[..])).format.green, 0x7e0u32);
+}
+@test
+fn region_data_roundtrip_and_large_bands() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = start(1, 1);
+    defer wgdi_shutdown();
+    var boxes = Vec::[Rect].new();
+    defer (move boxes).dispose();
+    for i in 0i32..65537i32 { try boxes.push(rect(i * 2, 0, i * 2 + 1, 1)) else |e| panic("boxes"); }
+    let h = wgdi_ext_create_region(boxes.as_ptr(), boxes.len());
+    assert_eq(wgdi_get_region_data(h, query()), 1048624usize);
+    assert(wgdi_pt_in_region(h, 131072, 0));
+    assert(!wgdi_pt_in_region(h, 131071, 0));
+    assert(wgdi_set_rect_rgn(h, rect(5, 6, 9, 10)));
+    var data = [0u8; 48];
+    assert_eq(wgdi_get_region_data(h, output(data.as_mut_slice())), 48usize);
+    let copy = wgdi_region_from_data(0, bytes(data[..]));
+    assert(wgdi_equal_rgn(h, copy));
+    assert_eq(wgdi_region_from_data(1, bytes(data[..])), 0u64);
+    assert_eq(wgdi_region_from_data(0, bytes(data[..47])), 0u64);
+}
+@test
+fn paint_damage_and_dispatch() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = start(1, 1);
+    defer wgdi_shutdown();
+    let r = rect(1, 1, 4, 5);
+    assert_eq(wgdi_window_size(r, point(0, 0)).y, 4i32);
+    assert_eq(wgdi_window_size(rect(0, 0, 0, 0), point(0, 0)).x, 1280i32);
+    let ps = wgdi_begin_paint(1, 10, 10);
+    assert_eq(wgdi_paint_message(1, 2, 3, 4, true, true, false), 0u32);
+    assert_eq(wgdi_paint_message(1, 1, 3, 4, true, true, false), 15u32);
+    assert_eq(wgdi_paint_message(1, 1, 3, 4, false, true, true), 20u32);
+    let damage = wgdi_apply_damage(ps, r, true, false);
+    assert(damage.area.same(r));
+    assert_eq(damage.erase, 1i32);
+    assert_eq(wgdi_apply_damage(ps, r, true, true).erase, 0i32);
+    assert(wgdi_end_paint(1, ps.hdc));
+}
+@test
+fn text_units_advances_and_clipping() can(Alloc, Panic, LockLevel <= 1) {
+    let dc = start(12, 6);
+    defer wgdi_shutdown();
+    let units = [0xd83du16, 0xde00u16, 65u16];
+    var codes = [0u32; 3];
+    assert_eq(wgdi_decode_units(trust(RawPtr) { raw_ptr(units[0]) }, 3, false, trust(RawPtr) { raw_mut(inout codes[0]) }, 3), 2usize);
+    assert_eq(codes[0], 0x1f600u32);
+    let chars = [glyph(codes[0]), glyph(65)];
+    let ptr = trust(RawPtr) { raw_ptr(chars[0]) };
+    var ids = [0u16; 2];
+    assert_eq(wgdi_glyph_indices(ptr, 2, 1, trust(RawPtr) { raw_mut(inout ids[0]) }), 2u32);
+    assert_eq(ids[0], 65535u16);
+    var widths = [0i32; 2];
+    assert(wgdi_char_widths(ptr, 2, false, trust(RawPtr) { raw_mut(inout widths[0]) }, 2));
+    assert_eq(widths[0], 3i32);
+    let m = Metrics { height: 5, baseline: 2, px: 4 };
+    assert_eq(wgdi_text_extent(m, ptr, 2).x, 6i32);
+    let mask = [255u8];
+    let dx = [2i32, 3i32, 2i32];
+    let run = TextRun { glyphs: ptr, count: 2, mask: bytes(mask[..]), dx: trust(RawPtr) { raw_ptr(dx[0]) }, units: 3 };
+    let _ = wgdi_set_text_align(dc, 26);
+    let _ = wgdi_set_text_color(dc, 255);
+    let _ = wgdi_set_bk_mode(dc, 1);
+    let _ = wgdi_exclude_clip_rect(dc, rect(3, 0, 4, 6));
+    assert_eq(wgdi_draw_text(dc, m, run, point(10, 3), rect(0, 0, 12, 6), 4, false).height, 5i32);
+    let _ = wgdi_select_clip_rgn(dc, 0);
+    assert_eq(wgdi_get_pixel(dc, 3, 1), 0u32);
+    assert_eq(wgdi_get_pixel(dc, 8, 1), 255u32);
+}
+@test
+fn ansi_names_and_control_codes() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = start(1, 1);
+    defer wgdi_shutdown();
+    let h = wgdi_create_font_info(-17, 700, true, true, false, 204, bytes("Tahoma"));
+    var data = [0u8; 288];
+    assert_eq(wgdi_get_object(h, false, output(data.as_mut_slice())), 60usize);
+    assert_eq(get32(data[..], 16), 700u32);
+    assert_eq(get32(data[..], 20), 0xcc000101u32);
+    assert_eq(data[28], 84u8);
+    var chars = [0u32; 2];
+    let codes = [0x41u8, 0xffu8];
+    assert_eq(wgdi_decode_ansi(bytes(codes[..]), trust(RawPtr) { raw_mut(inout chars[0]) }, 2), 2usize);
+    assert_eq(chars[1], 255u32);
+    var filter = [0u8; 60];
+    filter[28] = 0xc2;
+    filter[29] = 0x9f;
+    assert(!wgdi_enum_font(Metrics { height: 15, baseline: 11, px: 13 }, bytes(filter[..]), 0, output(data.as_mut_slice())));
+}

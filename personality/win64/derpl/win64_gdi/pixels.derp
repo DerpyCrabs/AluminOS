@@ -1,0 +1,71 @@
+import region.{ Rect, Point, rect, clamp, lo, hi, Region };
+
+pub const BLACK: u32 = 0xff000000;
+pub const INVALID: u32 = 0xffffffff;
+pub const SRCCOPY: u32 = 0xcc0020;
+pub const PATCOPY: u32 = 0xf00021;
+pub const DSTINVERT: u32 = 0x550009;
+
+pub fn bgra32_to_colorref(p: u32) -> u32 { return ((p & 255) << 16) | (p & 0xff00) | ((p >> 16) & 255); }
+pub fn colorref_to_bgra32(c: u32) -> u32 { return BLACK | bgra32_to_colorref(c); }
+pub fn needs_source(rop: u32) -> bool {
+    let v = rop >> 16;
+    return ((v ^ (v >> 2)) & 0x33) != 0;
+}
+// ROP3 indexes the truth table by pattern, source and destination.
+fn pair(bits: u32, d: u32) -> u32 {
+    let z = 0u32 -% (bits & 1);
+    let o = 0u32 -% ((bits >> 1) & 1);
+    return (d & o) | ((~d) & z);
+}
+pub fn apply_rop(rop: u32, d: u32, s: u32, p: u32) -> u32 {
+    let bits = (rop >> 16) & 255;
+    if bits == 0xcc { return s; }
+    if bits == 0xf0 { return p | BLACK; }
+    if bits == 0x55 { return (~d) | BLACK; }
+    if bits == 0 { return BLACK; }
+    if bits == 255 { return INVALID; }
+    let a = (pair(bits, d) & (~s)) | (pair(bits >> 2, d) & s);
+    let b = (pair(bits >> 4, d) & (~s)) | (pair(bits >> 6, d) & s);
+    return BLACK | (a & (~p)) | (b & p);
+}
+pub fn blend(d: u32, s: u32, opacity: u32, alpha: u32) -> u32 {
+    var pixel = BLACK;
+    for i in 0u32..3u32 {
+        let shift = i * 8;
+        let v = (((s >> shift) & 255) * opacity + ((d >> shift) & 255) * (255 - alpha) + 127) / 255;
+        pixel |= (if v > 255 { 255u32 } else { v }) << shift;
+    }
+    return pixel;
+}
+@repr(C)
+pub struct Extent { pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0 }
+pub fn extent(x: i32, y: i32, w: i32, h: i32) -> Extent { return Extent { x: x, y: y, w: w, h: h }; }
+pub fn magnitude(n: i64) -> i64 { return if n < 0 { -n } else { n }; }
+pub struct Axis { pub start: i64, pub len: i64, pub rev: bool }
+pub fn axis(x: i32, w: i32) -> Axis {
+    let n = w as i64;
+    let start = if n < 0 { (x as i64) + n + 1 } else { x as i64 };
+    return Axis { start: start, len: magnitude(n), rev: n < 0 };
+}
+impl Axis {
+    pub fn map(self, x: i32, src: Axis, flip: bool) -> i64 {
+        let v = ((x as i64) - self.start) * src.len / self.len;
+        if (self.rev != src.rev) != flip { return src.start + src.len - 1 - v; }
+        return src.start + v;
+    }
+}
+pub fn pixels(x: Axis, y: Axis, w: i32, h: i32) -> Rect {
+    return rect(hi(0, clamp(x.start)), hi(0, clamp(y.start)), lo(w, clamp(x.start + x.len)), lo(h, clamp(y.start + y.len)));
+}
+pub struct Draw {
+    pub origin: Point, pub clipped: bool = false, pub pat: u32 = 0xffffff,
+    pub ink: u32 = 0, pub width: i32 = 1, pub rop2: i32 = 13,
+}
+impl Draw {
+    pub fn allows(self, clip: Region, x: i32, y: i32) -> bool { return !self.clipped || clip.contains(x, y); }
+    pub fn shift(self, d: Extent) -> Extent {
+        return extent(saturating_add(d.x, self.origin.x), saturating_add(d.y, self.origin.y), d.w, d.h);
+    }
+    pub fn pattern(self) -> u32 { return colorref_to_bgra32(self.pat); }
+}

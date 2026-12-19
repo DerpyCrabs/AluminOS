@@ -1,9 +1,11 @@
 //! Exclusive native PCI ownership. Numeric BAR descriptions are never authority.
 //! Claims and mapping backing are permanently retained by BootstrapHost (ADR0030).
+use crate::derpl_bridge::pci_bus;
 use aluminos_acpi::{
     host::{HostError, Result},
     pci::{ResourceKind, Window},
 };
+pub(crate) use pci_bus::PciSizedBar as SizedBar;
 
 /// Last claim operation attempted; diagnostics confer no device authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,835 +17,344 @@ pub enum ClaimStage {
     BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SizedBar {
-    pub bus: u64,
-    pub bytes: u64,
-}
-/// Internal transaction seam; production accesses only the admitted Host ECAM lease.
+/// Access to the mapped ECAM or controller registers for one transaction.
 pub(crate) trait Configuration {
+    fn owner(&self) -> Option<u32> {
+        None
+    }
     fn read(&mut self, offset: usize, short: bool) -> Result<u32>;
-    fn read8(&mut self, _offset: usize) -> Result<u8> { Err(HostError::Unsupported) }
-    fn write8(&mut self, _offset: usize, _value: u8) -> Result<()> { Err(HostError::Unsupported) }
+    fn read8(&mut self, _offset: usize) -> Result<u8> {
+        Err(HostError::Unsupported)
+    }
+    fn write8(&mut self, _offset: usize, _value: u8) -> Result<()> {
+        Err(HostError::Unsupported)
+    }
     fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()>;
 }
-fn checked_write(c: &mut impl Configuration, offset: usize, short: bool, value: u32) -> Result<()> {
-    c.write(offset, short, value)?;
-    if c.read(offset, short)? != value {
-        return Err(HostError::Mapping);
+
+// Numeric codes follow aluminos_acpi::host::HostError::status.
+fn error_code(error: HostError) -> u32 {
+    match error {
+        HostError::Mapping => 1,
+        HostError::NoMemory => 2,
+        HostError::NotFound => 6,
+        HostError::Invalid => 7,
+        HostError::Unsupported => 8,
+        HostError::Internal => 10,
+        HostError::Unavailable => 14,
+        HostError::Timeout => 18,
+        HostError::Denied => 20,
     }
-    Ok(())
 }
-/// Validated offsets, not MMIO/configuration authority. Access still requires
-/// the original Device and its exclusively borrowed BAR under CPU0 admission.
+
+fn status(code: u32) -> Result<()> {
+    Err(match code {
+        0 => return Ok(()),
+        1 => HostError::Mapping,
+        2 => HostError::NoMemory,
+        6 => HostError::NotFound,
+        7 => HostError::Invalid,
+        8 => HostError::Unsupported,
+        14 => HostError::Unavailable,
+        18 => HostError::Timeout,
+        20 => HostError::Denied,
+        _ => HostError::Internal,
+    })
+}
+
+fn reply(r: pci_bus::PciReply) -> Result<u64> {
+    status(r.status)?;
+    Ok(r.value)
+}
+
+fn timed_io(
+    c: &mut impl Configuration,
+    mut now: impl FnMut() -> Result<u64>,
+) -> impl FnMut(u32, u32, u32) -> pci_bus::PciReply {
+    move |offset, width, value| {
+        let offset = offset as usize;
+        let result = match width {
+            0 => now(),
+            1 => c.read8(offset).map(u64::from),
+            2 | 4 => c.read(offset, width == 2).map(u64::from),
+            9 => c.write8(offset, value as u8).map(|()| 0),
+            10 | 12 => c.write(offset, width == 10, value).map(|()| 0),
+            _ => Err(HostError::Invalid),
+        };
+        match result {
+            Ok(value) => pci_bus::PciReply { value, status: 0 },
+            Err(e) => pci_bus::PciReply {
+                value: 0,
+                status: error_code(e),
+            },
+        }
+    }
+}
+
+fn io(c: &mut impl Configuration) -> impl FnMut(u32, u32, u32) -> pci_bus::PciReply {
+    timed_io(c, || Err(HostError::Internal))
+}
+
+pub(crate) fn claim_config(
+    address: aluminos_pci::Address,
+    ecam: u64,
+    excluded: &[pci_bus::PciSpan],
+    stage: &mut ClaimStage,
+) -> Result<u32> {
+    let bdf = reply(pci_bus::address(
+        address.segment,
+        address.bus,
+        address.device(),
+        address.function(),
+    ))?;
+    let claim = pci_bus::claim(bdf as u32, ecam, excluded);
+    if claim.owner_start < claim.owner_end {
+        *stage = ClaimStage::ConfigConflict {
+            start: claim.start,
+            owner_start: claim.owner_start,
+            owner_end: claim.owner_end,
+            device: claim.device,
+        };
+    }
+    status(claim.status)?;
+    Ok(claim.owner)
+}
+
+pub(crate) fn reserve_bar(
+    owner: u32,
+    index: usize,
+    start: u64,
+    bytes: u64,
+    prefetch: bool,
+    excluded: &[pci_bus::PciSpan],
+) -> Result<()> {
+    let index = u32::try_from(index).map_err(|_| HostError::Invalid)?;
+    status(pci_bus::reserve_bar(owner, index, start, bytes, prefetch, excluded).status)
+}
+
+pub(crate) fn quarantine_decode(c: &mut impl Configuration, command: u32, poisoned: &mut bool) {
+    let owner = c.owner().unwrap_or(0);
+    let code = pci_bus::quarantine_decode(owner, &mut io(c), command);
+    *poisoned |= code != 0 || pci_bus::poisoned();
+}
+
 #[derive(Debug)]
 pub(crate) struct MsixLayout {
-    capability: usize,
-    control: u32,
+    raw: pci_bus::PciMsixLayout,
     pub(crate) table_bar: u8,
     pub(crate) table_offset: u64,
     pub(crate) entries: u16,
 }
-fn master_interrupts_contained(c: &mut impl Configuration, command: u32) -> Result<bool> {
-    Ok(command & 7 == 6 && (command & 0x400 != 0 || c.read8(0x3d)? == 0))
+
+pub(crate) fn prepare_msix(
+    c: &mut impl Configuration,
+    bars: [Option<u64>; 6],
+) -> Result<MsixLayout> {
+    let lengths = pci_bus::PciBarLengths {
+        bytes: bars.map(Option::unwrap_or_default),
+    };
+    let raw = pci_bus::prepare_msix(&mut io(c), lengths);
+    status(raw.status)?;
+    Ok(MsixLayout {
+        table_bar: raw.table_bar as u8,
+        table_offset: raw.table_offset,
+        entries: raw.entries as u16,
+        raw,
+    })
 }
-pub(crate) fn prepare_msix(c: &mut impl Configuration, bars: [Option<u64>; 6]) -> Result<MsixLayout> {
-    let command = c.read(4, true)?;
-    if !master_interrupts_contained(c, command)? || c.read(6, true)? & 0x10 == 0 {
-        return Err(HostError::Denied);
-    }
-    let mut next = c.read8(0x34)? as usize;
-    let mut seen = [false; 256];
-    let mut selected = None;
-    let mut regions = [None; 64];
-    let mut count = 0;
-    while next != 0 {
-        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
-            return Err(HostError::Invalid);
-        }
-        seen[next] = true;
-        let kind = c.read8(next)?;
-        if kind == 5 && c.read(next + 2, true)? & 1 != 0 { return Err(HostError::Denied); }
-        if kind == 0x11 {
-            if next > 0xf4 || selected.replace(next).is_some() { return Err(HostError::Invalid); }
-        }
-        if kind == 9 {
-            let length = c.read8(next + 2)? as usize;
-            let kind = c.read8(next + 3)?;
-            if (1..=4).contains(&kind) {
-                if length < 16 || next + length > 256 { return Err(HostError::Invalid); }
-                let bar = c.read8(next + 4)?;
-                let start = u64::from(c.read(next + 8, false)?);
-                let length = u64::from(c.read(next + 12, false)?);
-                regions[count] = Some((bar, start, length));
-                count += 1;
-            }
-        }
-        next = c.read8(next + 1)? as usize;
-    }
-    let capability = selected.ok_or(HostError::Unsupported)?;
-    let control = c.read(capability + 2, true)?;
-    if control & 0x8000 != 0 { return Err(HostError::Denied); }
-    let entries = ((control & 0x7ff) + 1) as u16;
-    let table = c.read(capability + 4, false)?;
-    let pending = c.read(capability + 8, false)?;
-    let ranges = [(table, u64::from(entries) * 16), (pending, u64::from(entries).div_ceil(64) * 8)];
-    for (field, length) in ranges {
-        let bar = (field & 7) as u8;
-        let start = u64::from(field & !7);
-        let end = start.checked_add(length).ok_or(HostError::Invalid)?;
-        let limit = bars.get(bar as usize).copied().flatten().ok_or(HostError::Invalid)?;
-        if end > limit { return Err(HostError::Invalid); }
-        for &(other_bar, other_start, other_length) in regions[..count].iter().flatten() {
-            let other_end = other_start.checked_add(other_length).ok_or(HostError::Invalid)?;
-            if bar == other_bar && start < other_end && other_start < end { return Err(HostError::Denied); }
-        }
-        // Also exclude PBA/table overlap. Neither span may alias driver MMIO.
-        regions[count] = Some((bar, start, length));
-        count += 1;
-    }
-    let layout = MsixLayout { capability, control, table_bar: (table & 7) as u8,
-        table_offset: u64::from(table & !7), entries };
-    checked_write(c, capability + 2, true, control | 0xc000)?;
-    Ok(layout)
-}
-/// Only after table/event readbacks and permanent destination acceptance.
+
 pub(crate) fn activate_msix(c: &mut impl Configuration, layout: &MsixLayout) -> Result<()> {
-    if c.read8(layout.capability)? != 0x11
-        || c.read(layout.capability + 2, true)? != layout.control | 0xc000 {
-        return Err(HostError::Denied);
-    }
-    checked_write(c, layout.capability + 2, true, (layout.control | 0x8000) & !0x4000)
+    status(pci_bus::activate_msix(&mut io(c), layout.raw))
 }
-/// Single-message MSI configuration, validated before any register mutation.
-/// This value is only a layout; the exclusive Device remains the authority.
+
 #[derive(Debug)]
-pub(crate) struct MsiLayout { capability: usize, control: u32 }
+pub(crate) struct MsiLayout(pci_bus::PciMsiLayout);
+
 pub(crate) fn prepare_msi(c: &mut impl Configuration) -> Result<MsiLayout> {
-    let command = c.read(4, true)?;
-    if !master_interrupts_contained(c, command)? || c.read(6,true)? & 0x10 == 0 {
-        return Err(HostError::Denied);
-    }
-    let mut next=c.read8(0x34)? as usize;
-    let mut seen=[false;256]; let mut selected=None;
-    while next!=0 {
-        if !(0x40..=0xfc).contains(&next) || next%4!=0 || seen[next] {return Err(HostError::Invalid);}
-        seen[next]=true;
-        let kind=c.read8(next)?;
-        if kind==0x11 && c.read(next+2,true)?&0x8000!=0 {return Err(HostError::Denied);}
-        if kind==5 {
-            if selected.replace(next).is_some() {return Err(HostError::Invalid);}
-        }
-        next=c.read8(next+1)? as usize;
-    }
-    let capability=selected.ok_or(HostError::Unsupported)?;
-    let control=c.read(capability+2,true)?;
-    // Enabled MSI or multiple-message mode must not be silently redirected.
-    if control&0x71!=0 {return Err(HostError::Denied);}
-    let size=if control&0x100!=0 {if control&0x80!=0 {24}else{20}}
-        else if control&0x80!=0 {14}else{10};
-    if capability+size>256 || seen[capability+1..capability+size].iter().any(|v|*v) {
-        return Err(HostError::Invalid);
-    }
-    Ok(MsiLayout {capability,control})
+    let raw = pci_bus::prepare_msi(&mut io(c));
+    status(raw.status)?;
+    Ok(MsiLayout(raw))
 }
-pub(crate) fn activate_msi(c:&mut impl Configuration,l:&MsiLayout,address:u64,data:u32)->Result<()> {
-    let wide=l.control&0x80!=0;
-    if address&3!=0 || (!wide && address>>32!=0) || data>u16::MAX as u32 {
-        return Err(HostError::Invalid);
-    }
-    if c.read8(l.capability)?!=5 || c.read(l.capability+2,true)?!=l.control {
-        return Err(HostError::Denied);
-    }
-    checked_write(c,l.capability+4,false,address as u32)?;
-    if wide {checked_write(c,l.capability+8,false,(address>>32) as u32)?;}
-    checked_write(c,l.capability+if wide {12}else{8},true,data)?;
-    if l.control&0x100!=0 {
-        // Only vector zero is enabled; preserve masks for unowned vectors.
-        let offset=l.capability+if wide {16}else{12};
-        let mask=c.read(offset,false)?;
-        checked_write(c,offset,false,mask&!1)?;
-    }
-    checked_write(c,l.capability+2,true,l.control|1)
+
+pub(crate) fn activate_msi(
+    c: &mut impl Configuration,
+    layout: &MsiLayout,
+    address: u64,
+    data: u32,
+) -> Result<()> {
+    status(pci_bus::activate_msi(&mut io(c), layout.0, address, data))
 }
-/// Release inherited message routing after exclusive FLR and DMA shutdown.
-pub(crate) fn clear_reset_interrupts(c: &mut impl Configuration) -> Result<()> {
-    if c.read(4, true)? & 4 != 0 { return Err(HostError::Denied); }
-    if c.read(6, true)? & 0x10 == 0 { return Ok(()); }
-    let mut next = usize::from(c.read8(0x34)?);
-    let mut seen = [false; 256];
-    while next != 0 {
-        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
-            return Err(HostError::Invalid);
-        }
-        seen[next] = true;
-        let enable = match c.read8(next)? {
-            5 => 1,
-            0x11 => 0x8000,
-            _ => 0,
-        };
-        if enable != 0 {
-            let control = c.read(next + 2, true)?;
-            if control & enable != 0 {
-                checked_write(c, next + 2, true, control & !enable)?;
-            }
-        }
-        next = usize::from(c.read8(next + 1)?);
-    }
-    Ok(())
+
+pub(crate) fn disable_msi(c: &mut impl Configuration, layout: &MsiLayout) -> Result<()> {
+    status(pci_bus::disable_msi(&mut io(c), layout.0))
 }
-pub(crate) fn disable_msi(c:&mut impl Configuration,l:&MsiLayout)->Result<()> {
-    if c.read8(l.capability)?!=5 || c.read(l.capability+2,true)?!=l.control|1 {
-        return Err(HostError::Denied);
-    }
-    checked_write(c,l.capability+2,true,l.control)
-}
+
 #[cfg(not(test))]
 pub(crate) struct MsiRoute {
-    pub(crate) source:usize,
-    pub(crate) layout:MsiLayout,
-    pub(crate) binding:aluminos_platform::Binding,
+    pub(crate) source: usize,
+    pub(crate) layout: MsiLayout,
+    pub(crate) binding: aluminos_platform::Binding,
 }
-/// Only a caller holding a device reset receipt may invoke this resource step.
-/// A command readback is containment, not a substitute for device reset.
+
+pub(crate) fn clear_reset_interrupts(c: &mut impl Configuration) -> Result<()> {
+    status(pci_bus::clear_reset_interrupts(&mut io(c), true).status)
+}
+
 pub(crate) fn clear_bus_master(c: &mut impl Configuration) -> Result<()> {
-    let command = c.read(4, true)?;
-    checked_write(c, 4, true, command & !4)
+    status(pci_bus::clear_bus_master(&mut io(c)))
 }
-/// Final failed-claim/enable cleanup; resources remain retained in all cases.
-pub(crate) fn quarantine_decode(c: &mut impl Configuration, command: u32, poisoned: &mut bool) {
-    // A failed/ignored write or failed/mismatched readback leaves B's decoded
-    // extent uncertain. Root-window exclusion alone cannot revoke live A handles:
-    // poison the shared Host admission, retaining every claim and mapping.
-    if checked_write(c, 4, true, command & !7).is_err() {
-        *poisoned = true;
-    }
+
+pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
+    status(pci_bus::admit_bus_master(&mut io(c)))
 }
-/// Snapshot first, disable I/O+memory decode and bus mastering, size pairs, restore.
-/// Every mutation failure stays quarantined by the caller even if cleanup succeeds.
-/// Error cleanup never re-enables decode. No BAR restoration if disabling cannot
-/// be verified: touching addresses with live decode would compound the failure.
+
+fn sized_bars(bars: pci_bus::PciBars) -> Result<[Option<SizedBar>; 6]> {
+    status(bars.status)?;
+    Ok(bars.slots.map(|bar| (bar.bytes != 0).then_some(bar)))
+}
+
 pub(crate) fn size_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>; 6]> {
-    size_bars_inner(c, false)
+    sized_bars(pci_bus::size_bars(&mut io(c)))
 }
-/// Memory-only physical drivers retain exclusive configuration ownership and
-/// permanently leave I/O decoding disabled. I/O BARs are never probed or mapped.
+
 pub(crate) fn size_memory_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>; 6]> {
-    size_bars_inner(c, true)
-}
-fn size_bars_inner(c: &mut impl Configuration, memory_only: bool) -> Result<[Option<SizedBar>; 6]> {
-    let command = c.read(4, true)?;
-    if command & 4 != 0 {
-        return Err(HostError::Denied);
-    }
-    let disabled = command & !7;
-    let mut saved = [0; 6];
-    for (i, v) in saved.iter_mut().enumerate() {
-        *v = c.read(16 + i * 4, false)?;
-    }
-    if let Err(e) = checked_write(c, 4, true, disabled) {
-        let _ = checked_write(c, 4, true, disabled);
-        return Err(e);
-    }
-    let mut io_slots = [false; 6];
-    let mut slot = 0;
-    while slot < 6 {
-        io_slots[slot] = saved[slot] & 1 != 0;
-        slot += if !io_slots[slot] && saved[slot] & 6 == 4 { 2 } else { 1 };
-    }
-    let probe = (|| {
-        let mut result = [None; 6];
-        let mut i = 0;
-        while i < 6 {
-            let low = saved[i];
-            if memory_only && low & 1 != 0 { i += 1; continue; }
-            if low & 1 != 0 || low & 6 == 2 || low & 6 == 6 {
-                return Err(HostError::Unsupported);
-            }
-            let wide = low & 6 == 4;
-            if wide && i == 5 {
-                return Err(HostError::Unsupported);
-            }
-            c.write(16 + i * 4, false, u32::MAX)?;
-            if wide {
-                c.write(20 + i * 4, false, u32::MAX)?;
-            }
-            let mask_low = c.read(16 + i * 4, false)?;
-            let mask_high = if wide { c.read(20 + i * 4, false)? } else { 0 };
-            // Restore this BAR before continuing; paired halves with decode off.
-            checked_write(c, 16 + i * 4, false, low)?;
-            if wide {
-                checked_write(c, 20 + i * 4, false, saved[i + 1])?;
-            }
-            if mask_low == 0 && !wide {
-                if low != 0 {
-                    return Err(HostError::Invalid);
-                }
-                i += 1;
-                continue;
-            }
-            if mask_low & 15 != low & 15 {
-                return Err(HostError::Invalid);
-            }
-            let mask = (mask_low & !15) as u64 | ((mask_high as u64) << 32);
-            let bus = (low & !15) as u64 | if wide { (saved[i + 1] as u64) << 32 } else { 0 };
-            let bytes = if wide {
-                (!mask).checked_add(1)
-            } else {
-                Some((!mask as u32 as u64) + 1)
-            }
-            .filter(|n| *n >= 16 && n.is_power_of_two())
-            .ok_or(HostError::Invalid)?;
-            if bus == 0 || bus & (bytes - 1) != 0 || bus.checked_add(bytes).is_none() {
-                return Err(HostError::Denied);
-            }
-            result[i] = Some(SizedBar { bus, bytes });
-            i += if wide { 2 } else { 1 };
-        }
-        Ok(result)
-    })();
-    if probe.is_err() {
-        // Continue all cleanup attempts, including a half-written 64-bit pair.
-        for (i, v) in saved.iter().enumerate() {
-            if memory_only && io_slots[i] { continue; }
-            let _ = checked_write(c, 16 + i * 4, false, *v);
-        }
-        let _ = checked_write(c, 4, true, disabled);
-        return probe;
-    }
-    if let Err(e) = checked_write(c, 4, true, if memory_only { command & !1 } else { command }) {
-        let _ = checked_write(c, 4, true, disabled);
-        return Err(e);
-    }
-    probe
+    sized_bars(pci_bus::size_memory_bars(&mut io(c)))
 }
 
-/// xHCI halt followed by host-controller reset before BAR sizing.
-/// The exclusive caller retains all unresolved root windows until this returns.
-pub(crate) fn reset_xhci(mmio:&mut impl Configuration, vendor:u16, mut now:impl FnMut()->Result<u64>)->Result<()> {
-    let cap=mmio.read(0,false)?;
-    let op=(cap&255) as usize;
-    if !(0x20..=0x100).contains(&op) || op%4!=0 || cap>>16<0x100 {return Err(HostError::Unsupported);}
-    // Firmware may return while its controller reset is still completing.
-    // USBCMD must remain untouched until USBSTS.CNR clears.
-    let start = now()?;
-    let mut ready = false;
-    for _ in 0..1_000_000 {
-        if mmio.read(op + 4, false)? & (1 << 11) == 0 {
-            ready = true;
-            break;
-        }
-        if now()?.saturating_sub(start) >= 1_000_000_000 { break; }
-        core::hint::spin_loop();
-    }
-    if !ready { return Err(HostError::Timeout); }
-    for (register,value,check,mask,expected) in [(op,0,op+4,1,1),(op,2,op,2,0)] {
-        mmio.write(register,false,value)?;
-        if value == 2 && vendor == 0x8086 {
-            // Intel xHCI may hang the host on any register access immediately
-            // after HCRST. Use the independent host clock during this interval.
-            let start = now()?;
-            let mut elapsed = false;
-            for _ in 0..1_000_000 {
-                if now()?.saturating_sub(start) >= 1_000_000 { elapsed = true; break; }
-                core::hint::spin_loop();
-            }
-            if !elapsed { return Err(HostError::Timeout); }
-        }
-        let start=now()?;let mut complete=false;
-        for _ in 0..1_000_000 {
-            if mmio.read(check,false)?&mask==expected {complete=true;break;}
-            if now()?.saturating_sub(start)>1_000_000_000 {break;}
-            core::hint::spin_loop();
-        }
-        if !complete{return Err(HostError::Timeout);}
-    }
-    let start=now()?;
-    for _ in 0..1_000_000 {
-        if mmio.read(op+4,false)?&((1<<11)|1)==1 {return Ok(());}
-        if now()?.saturating_sub(start)>1_000_000_000 {break;}
-    }
-    Err(HostError::Denied)
+pub(crate) fn restore_reset_bars(c: &mut impl Configuration, bars: &[u32; 6]) -> Result<()> {
+    let spec = pci_bus::PciBarSpec {
+        saved: *bars,
+        masks: [0; 6],
+    };
+    status(pci_bus::restore_reset_bars(&mut io(c), spec))
 }
 
-/// NVMe controller disable before BAR sizing or new DMA publication. Masking
-/// interrupts/BME is not a DMA fence; both accepted EN=0 and RDY=0 are required.
-pub(crate) fn reset_nvme(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
-    let cap=u64::from(mmio.read(0,false)?) | (u64::from(mmio.read(4,false)?)<<32);
-    if cap==u64::MAX || cap & (1<<37)==0 {return Err(HostError::Unsupported);}
-    let timeout=(((cap>>24)&255)+1)*500_000_000;
-    mmio.write(0x0c,false,u32::MAX)?;
-    mmio.write(0x14,false,0)?;
-    if mmio.read(0x14,false)?&1!=0 {return Err(HostError::Denied);}
-    let start=now()?;let mut previous=start;
-    for _ in 0..1_000_000 {
-        // A fatal controller still must be stopped. CFS does not invalidate a
-        // successful reset, and must not bypass the RDY check either.
-        if mmio.read(0x1c,false)?&1==0 {return Ok(());}
-        let current=now()?;
-        if current<previous {return Err(HostError::Internal);}
-        if current-start>=timeout {return Err(HostError::Timeout);}
-        previous=current;core::hint::spin_loop();
-    }
-    Err(HostError::Timeout)
-}
-
-/// HDA 1.0a global reset, retaining the unresolved resource reservation.
-pub(crate) fn reset_hda(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
-    if mmio.read8(3)? != 1 {return Err(HostError::Unsupported);}
-    let control=mmio.read(8,false)?;
-    mmio.write(8,false,control&!0x101)?;
-    let start=now()?;
-    let mut previous=start;
-    for _ in 0..20_000_000 {
-        let current=now()?;
-        if current<previous{return Err(HostError::Internal);}
-        previous=current;
-        if mmio.read(8,false)?&1==0 && current-start>=100_000 {return Ok(());}
-        if current-start>=100_000_000{return Err(HostError::Timeout);}
-        core::hint::spin_loop();
-    }
-    Err(HostError::Timeout)
-}
-
-/// Wake a PCI function from D3hot into D0 via its Power Management capability.
-pub(crate) fn wake_pm_d0(c: &mut impl Configuration, mut now: impl FnMut() -> Result<u64>) -> Result<()> {
-    if c.read(6, true)? & 0x10 == 0 {
-        return Ok(());
-    }
-    let mut next = usize::from(c.read8(0x34)?);
-    let mut seen = [false; 256];
-    while next != 0 {
-        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
-            return Err(HostError::Invalid);
-        }
-        seen[next] = true;
-        let header = c.read(next, false)?;
-        if header & 0xff == 0x01 {
-            let pmcsr = c.read(next + 4, true)?;
-            if pmcsr & 3 != 0 {
-                c.write(next + 4, true, pmcsr & !3)?;
-                let _ = c.read(next + 4, true)?;
-                let start = now()?;
-                while now()?.saturating_sub(start) < 10_000_000 {
-                    if c.read(next + 4, true)? & 3 == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-            }
-            return Ok(());
-        }
-        next = ((header >> 8) & 0xff) as usize;
-    }
-    Ok(())
-}
-
-/// Put an unclaimed PCI function into D3hot via its Power Management capability
-/// after disabling Bus Master / Memory / IO decode. Returns `Ok(true)` if
-/// transitioned to D3hot, `Ok(false)` if no PM capability is present.
-pub(crate) fn suspend_pm_d3hot(c: &mut impl Configuration) -> Result<bool> {
-    if c.read(6, true)? & 0x10 == 0 {
-        return Ok(false);
-    }
-    let mut next = usize::from(c.read8(0x34)?);
-    let mut seen = [false; 256];
-    while next != 0 {
-        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
-            return Err(HostError::Invalid);
-        }
-        seen[next] = true;
-        let header = c.read(next, false)?;
-        if header & 0xff == 0x01 {
-            let cmd = c.read(4, true)?;
-            if cmd & 7 != 0 {
-                c.write(4, true, (cmd & !7) | 0x400)?;
-            }
-            let pmcsr = c.read(next + 4, true)?;
-            if pmcsr & 3 != 3 {
-                c.write(next + 4, true, (pmcsr & !3) | 3)?;
-                let _ = c.read(next + 4, true)?;
-            }
-            return Ok(true);
-        }
-        next = ((header >> 8) & 0xff) as usize;
-    }
-    Ok(false)
-}
-
-/// Intel LPSS DesignWare I2C controller reset & DMA/interrupt quiesce in BAR0.
-pub(crate) fn reset_lpss_i2c(
-    mmio: &mut impl Configuration,
-    mut now: impl FnMut() -> Result<u64>,
-) -> Result<()> {
-    // Release LPSS host controller & IDMA resets (`LPSS_RESETS` = BAR0 + 0x204).
-    mmio.write(0x204, false, 0)?;
-    let _ = mmio.read(0x204, false)?;
-    let start = now()?;
-    while now()?.saturating_sub(start) < 200_000 {
-        core::hint::spin_loop();
-    }
-    mmio.write(0x204, false, 0x7)?;
-    let resets = mmio.read(0x204, false)?;
-    if resets == u32::MAX || resets & 0x7 != 0x7 {
-        return Err(HostError::Unsupported);
-    }
-    if mmio.read(0xfc, false)? != 0x4457_0140 {
-        return Err(HostError::Unsupported);
-    }
-    // Disable DesignWare I2C core and mask all interrupts before sizing/claim completes.
-    mmio.write(0x6c, false, 0)?;
-    mmio.write(0x30, false, 0)?;
-    let _ = mmio.read(0x40, false)?;
-    Ok(())
-}
-
-/// Select an aligned, collision-free 64-bit MMIO BAR base inside a root
-/// bridge's `_CRS` memory windows for a firmware-unassigned LPSS controller.
-pub(crate) fn select_unassigned_mmio_bar(
-    windows: &[Window],
-    occupied_bases: &[u64],
-    bytes: u64,
-    mut conflicts: impl FnMut(u64, u64) -> bool,
-) -> Option<u64> {
-    if bytes < 4096 || !bytes.is_power_of_two() {
-        return None;
-    }
-    const HEADROOM: u64 = 0x4000_0000; // 1 GiB clear of firmware-assigned BAR bases
-    const ALIGN_BASE: u64 = 0x0010_0000; // 1 MiB start alignment
-    const HAW_CAP: u64 = 1u64 << 42;
-    for w in windows {
-        if w.kind != ResourceKind::Memory
-            || w.translation != 0
-            || w.bus_start < 0x1_0000_0000
-            || w.length < bytes
-        {
-            continue;
-        }
-        let win_end = w.bus_start.checked_add(w.length)?;
-        let cap_end = if w.bus_start < HAW_CAP {
-            win_end.min(HAW_CAP)
-        } else {
-            win_end
-        };
-        if cap_end.saturating_sub(w.bus_start) < bytes {
-            continue;
-        }
-        let highest = occupied_bases
-            .iter()
-            .copied()
-            .filter(|&b| b >= w.bus_start && b < cap_end)
-            .max();
-        let preferred = match highest {
-            Some(max_base) => {
-                let raw = max_base.saturating_add(HEADROOM);
-                let aligned = raw.saturating_add(ALIGN_BASE - 1) & !(ALIGN_BASE - 1);
-                if aligned.checked_add(bytes).is_some_and(|e| e <= cap_end) {
-                    aligned
-                } else {
-                    (w.bus_start.saturating_add(bytes - 1)) & !(bytes - 1)
-                }
-            }
-            None => (w.bus_start.saturating_add(bytes - 1)) & !(bytes - 1),
-        };
-        for step in 0..256u64 {
-            let Some(candidate) = preferred.checked_add(step * bytes) else {
-                break;
-            };
-            let Some(end) = candidate.checked_add(bytes) else {
-                break;
-            };
-            if end > cap_end {
-                break;
-            }
-            if occupied_bases.iter().any(|&b| b >= candidate && b < end) {
-                continue;
-            }
-            if !conflicts(candidate, bytes) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Program an unassigned 64-bit non-prefetchable MMIO BAR0 while PCI decode is
-/// off, after verifying the hardware BAR mask matches `expected_bytes`.
 pub(crate) fn assign_unassigned_bar0(
     c: &mut impl Configuration,
     bus: u64,
     expected_bytes: u64,
 ) -> Result<()> {
-    if bus == 0
-        || expected_bytes < 4096
-        || !expected_bytes.is_power_of_two()
-        || bus & (expected_bytes - 1) != 0
-        || bus.checked_add(expected_bytes).is_none()
-    {
-        return Err(HostError::Invalid);
-    }
-    if c.read(4, true)? & 7 != 0 {
-        return Err(HostError::Denied);
-    }
-    let orig_low = c.read(16, false)?;
-    let orig_high = c.read(20, false)?;
-    if orig_low & 15 != 4 || (orig_low & !15) != 0 || orig_high != 0 {
-        return Err(HostError::Denied);
-    }
-    c.write(16, false, u32::MAX)?;
-    c.write(20, false, u32::MAX)?;
-    let mask_low = c.read(16, false)?;
-    let mask_high = c.read(20, false)?;
-    if mask_low & 15 != 4 {
-        let _ = checked_write(c, 16, false, orig_low);
-        let _ = checked_write(c, 20, false, orig_high);
-        return Err(HostError::Invalid);
-    }
-    let mask = u64::from(mask_low & !15) | (u64::from(mask_high) << 32);
-    let bytes = (!mask).checked_add(1).ok_or(HostError::Invalid)?;
-    if bytes != expected_bytes {
-        let _ = checked_write(c, 16, false, orig_low);
-        let _ = checked_write(c, 20, false, orig_high);
-        return Err(HostError::Denied);
-    }
-    checked_write(c, 16, false, (bus as u32 & !15) | 4)?;
-    checked_write(c, 20, false, (bus >> 32) as u32)?;
-    Ok(())
+    status(pci_bus::assign_unassigned_bar0(
+        &mut io(c),
+        bus,
+        expected_bytes,
+    ))
 }
 
-/// Firmware-idle endpoint admission for devices whose functional reset is MMIO.
-/// Never clears BME to manufacture an idle proof. Reset engines before enabling DMA.
-pub(crate) fn idle_pcie_function(c: &mut impl Configuration) -> Result<()> {
-    if c.read(4,true)? & 4 != 0 || c.read(6,true)? & 0x10 == 0 { return Err(HostError::Denied); }
-    let mut next = usize::from(c.read8(0x34)?);
-    let mut seen = [false;256];
-    let mut endpoint = false;
-    while next != 0 {
-        if !(0x40..=0xfc).contains(&next) || next%4 != 0 || seen[next] { return Err(HostError::Invalid); }
-        seen[next] = true;
-        let header = c.read(next,false)?;
-        if header & 255 == 0x10 {
-            if endpoint || next > 0xf4 || (header>>20)&15 > 1 { return Err(HostError::Unsupported); }
-            if c.read(next+10,true)? & 0x20 != 0 { return Err(HostError::Denied); }
-            endpoint = true;
-        }
-        next = ((header>>8)&255) as usize;
-    }
-    if !endpoint { return Err(HostError::Unsupported); }
-    Ok(())
+pub(crate) fn bridge_covers(
+    c: &mut impl Configuration,
+    bar: SizedBar,
+    prefetch: bool,
+) -> Result<()> {
+    status(pci_bus::bridge_covers(&mut io(c), bar, prefetch))
 }
 
-/// PCIe Base Specification 2.1, section 6.6.2. Native implementation, not a
-/// Linux reset helper port. Requires an exclusively owned function and clock.
-/// Success proves function reset, not readiness of GPU firmware or engines.
-pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut() -> Result<u64>) -> Result<()> {
-    if c.read(6, true)? & 0x10 == 0 { return Err(HostError::Unsupported); }
-    let mut next = usize::from(c.read8(0x34)?);
-    let mut seen = [false; 256];
-    let mut pcie = None;
-    while next != 0 {
-        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] { return Err(HostError::Invalid); }
-        seen[next] = true;
-        let header = c.read(next, false)?;
-        if header & 255 == 0x10 {
-            // Endpoint, legacy endpoint or root-complex integrated endpoint
-            // (the qualified Intel iGPU). Bridges and event collectors are not
-            // function-reset endpoints for this owner.
-            if next > 0xf4 || !matches!((header >> 20) & 15,0|1|9) || pcie.replace(next).is_some() {
-                return Err(HostError::Unsupported);
-            }
-        }
-        next = ((header >> 8) & 255) as usize;
+fn window(w: Window) -> pci_bus::PciWindow {
+    pci_bus::PciWindow {
+        bus_start: w.bus_start,
+        length: w.length,
+        translation: w.translation,
+        kind: u32::from(w.kind != ResourceKind::Memory),
     }
-    let cap = pcie.ok_or(HostError::Unsupported)?;
-    if c.read(cap + 4, false)? & (1 << 28) == 0 { return Err(HostError::Unsupported); }
-    let identity = c.read(0, false)?;
-    let pcie_ver = c.read(cap + 2, true)? & 0xf;
-    let control = c.read(cap + 8, true)?;
-    let link_control = if ((c.read(cap, false)? >> 20) & 0xf) <= 1 && cap + 0x10 <= 0xfc {
-        Some(c.read(cap + 0x10, true)?)
-    } else {
-        None
-    };
-    let control2 = if pcie_ver >= 2 && cap + 0x28 <= 0xfc { Some(c.read(cap + 0x28, true)?) } else { None };
-    // Preserve PCIe Extended Capability 0x1e (L1 PM Substates: L1SubCtl1/2)
-    // across FLR so endpoints such as NVMe retain ASPM L1.1/L1.2 for PC10.
-    let l1ss = find_pcie_ext_cap(c, 0x001e)?.and_then(|off| {
-        if off <= 0xff0 {
-            let ctl1 = c.read(off + 0x08, false).ok()?;
-            let ctl2 = c.read(off + 0x0c, false).ok()?;
-            Some((off, ctl1, ctl2))
-        } else {
-            None
-        }
-    });
-    if identity & 0xffff == 0xffff || control & 0x8000 != 0 { return Err(HostError::Denied); }
-    // Containment first: clearing BME alone is deliberately NOT completion.
-    let command = c.read(4, true)?;
-    checked_write(c, 4, true, command & !7)?;
-    let start = now_ns()?;
-    let mut previous = start;
-    let mut drained = false;
-    for _ in 0..20_000_000 {
-        if c.read(cap + 10, true)? & 0x20 == 0 { drained = true; break; }
-        let now = now_ns()?;
-        if now < previous { return Err(HostError::Internal); }
-        previous = now;
-        if now - start >= 100_000_000 { break; }
-        core::hint::spin_loop();
-    }
-    if !drained { return Err(HostError::Timeout); }
-    c.write(cap + 8, true, control | 0x8000)?;
-    // No configuration reads during the mandatory 100 ms FLR interval.
-    let start = now_ns()?;
-    previous = start;
-    let mut elapsed = false;
-    for _ in 0..20_000_000 {
-        let now = now_ns()?;
-        if now < previous { return Err(HostError::Internal); }
-        previous = now;
-        if now - start >= 100_000_000 { elapsed = true; break; }
-        core::hint::spin_loop();
-    }
-    if !elapsed { return Err(HostError::Timeout); }
-    if c.read(0, false)? != identity || c.read(4, true)? & 7 != 0
-        || c.read(cap + 8, true)? & 0x8000 != 0 || c.read(cap + 10, true)? & 0x20 != 0 {
-        return Err(HostError::Denied);
-    }
-    // Restore non-zero PCIe DevCtl, LnkCtl (ASPM L0s/L1, Clock PM), DevCtl2 (LTR, CTO, ExtTag),
-    // and L1 PM Substates (L1SubCtl1/L1SubCtl2) preserved across FLR.
-    if (control & !0x8000) != 0 {
-        c.write(cap + 8, true, control & !0x8000)?;
-    }
-    if let Some(lnk) = link_control.filter(|&v| (v & !(1 << 5)) != 0) {
-        // Mask out write-only Retrain Link bit (bit 5).
-        c.write(cap + 0x10, true, lnk & !(1 << 5))?;
-    }
-    if let Some(ctl2) = control2.filter(|&v| v != 0) {
-        c.write(cap + 0x28, true, ctl2)?;
-    }
-    if let Some((off, ctl1, ctl2)) = l1ss.filter(|&(_, c1, c2)| c1 != 0 || c2 != 0) {
-        // Program L1SubCtl2 (T_POWER_ON) before enabling L1.1/L1.2 in L1SubCtl1.
-        c.write(off + 0x0c, false, ctl2)?;
-        c.write(off + 0x08, false, ctl1)?;
-    }
-    Ok(())
 }
 
-/// Walk the bounded PCIe extended capability list (0x100..=0xffc) for `cap_id`.
-pub(crate) fn find_pcie_ext_cap(c: &mut impl Configuration, cap_id: u16) -> Result<Option<usize>> {
-    let mut offset = 0x100usize;
-    let mut seen = [false; 1024];
-    for _ in 0..960 {
-        if !(0x100..=0xffc).contains(&offset) || offset % 4 != 0 || seen[offset / 4] {
-            return Ok(None);
-        }
-        seen[offset / 4] = true;
-        let header = match c.read(offset, false) {
-            Ok(h) => h,
-            Err(_) => return Ok(None),
-        };
-        if header == 0 || header == u32::MAX {
-            return Ok(None);
-        }
-        if (header & 0xffff) as u16 == cap_id {
-            return Ok(Some(offset));
-        }
-        offset = (header >> 20) as usize;
-        if offset == 0 {
-            return Ok(None);
-        }
-    }
-    Ok(None)
-}
-
-/// Restore the exact BAR assignment captured under exclusive config ownership.
-pub(crate) fn restore_reset_bars(c:&mut impl Configuration, bars:&[u32;6]) -> Result<()> {
-    if c.read(4,true)? & 7 != 0 { return Err(HostError::Denied); }
-    for (index, &saved) in bars.iter().enumerate() {
-        let offset=0x10 + index*4;
-        if c.read(offset,false)? != saved { checked_write(c,offset,false,saved)?; }
-    }
-    Ok(())
-}
-
-/// The parent is exclusively configuration-owned before these windows are read.
-pub(crate) fn bridge_covers(c: &mut impl Configuration, bar: SizedBar, prefetch: bool) -> Result<()> {
-    if c.read(4, true)? & 2 == 0 { return Err(HostError::Denied); }
-    let field = c.read(if prefetch { 0x24 } else { 0x20 }, false)?;
-    let mut base = u64::from(field & 0xfff0) << 16;
-    let mut limit = u64::from(field & 0xfff0_0000) | 0xfffff;
-    if prefetch {
-        if field & 15 != (field >> 16) & 15 || field & 15 > 1 { return Err(HostError::Invalid); }
-        if field & 15 == 1 {
-            base |= u64::from(c.read(0x28, false)?) << 32;
-            limit |= u64::from(c.read(0x2c, false)?) << 32;
-        }
-    } else if field & 0x000f_000f != 0 { return Err(HostError::Invalid); }
-    let end = bar.bus.checked_add(bar.bytes).filter(|_| bar.bytes != 0).ok_or(HostError::Invalid)?;
-    if base > limit || bar.bus < base || end - 1 > limit { return Err(HostError::Denied); }
-    Ok(())
-}
 pub(crate) fn translate(bar: SizedBar, windows: impl Iterator<Item = Window>) -> Result<u64> {
-    let mut found = None;
-    for w in windows.filter(|w| w.kind == ResourceKind::Memory) {
-        let end = bar.bus.checked_add(bar.bytes).ok_or(HostError::Invalid)?;
-        let window_end = w
-            .bus_start
-            .checked_add(w.length)
-            .ok_or(HostError::Invalid)?;
-        if bar.bus < window_end && w.bus_start < end {
-            let cpu = w
-                .translate(bar.bus, bar.bytes)
-                .map_err(|_| HostError::Denied)?;
-            if found.replace(cpu).is_some() {
-                return Err(HostError::Denied);
-            }
-        }
-    }
-    found.ok_or(HostError::Denied)
-}
-pub(crate) fn bounds(length: u64, offset: usize, bytes: usize) -> Result<()> {
-    if !matches!(bytes, 1 | 2 | 4 | 8)
-        || offset % bytes != 0
-        || (offset as u64)
-            .checked_add(bytes as u64)
-            .is_none_or(|end| end > length)
-    {
-        return Err(HostError::Invalid);
-    }
-    Ok(())
+    let windows: alloc::vec::Vec<_> = windows.map(window).collect();
+    reply(pci_bus::translate(bar, &windows))
 }
 
-/// Polling-only enable transaction. Caller authenticates Domain and claim,
-/// checks DMA translation state, and quarantines on every mutation failure.
-pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
-    let command = c.read(4, true)?;
-    if command & 7 != 2 { return Err(HostError::Denied); }
-    if c.read(6, true)? & 0x10 != 0 {
-        let mut next = (c.read(0x34, false)? & 255) as usize;
-        let mut seen = [false; 256];
-        while next != 0 {
-            if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
-                return Err(HostError::Invalid);
-            }
-            seen[next] = true;
-            let header = c.read(next, false)?;
-            let kind = header & 255;
-            let control = header >> 16;
-            if (kind == 5 && control & 1 != 0)
-                || (kind == 0x11 && control & 0x8000 != 0) { return Err(HostError::Denied); }
-            next = ((header >> 8) & 255) as usize;
-        }
-    }
-    // BME and INTx Disable, retaining memory decode. No numeric config API.
-    let requested = command | 0x404;
-    c.write(4, true, requested)?;
-    let observed = c.read(4, true)?;
-    if (observed ^ requested) & !0x400 != 0 || !master_interrupts_contained(c, observed)? {
-        return Err(HostError::Mapping);
-    }
-    Ok(())
+pub(crate) fn select_unassigned_mmio_bar(
+    windows: &[Window],
+    occupied_bases: &[u64],
+    bytes: u64,
+    conflicts: impl FnMut(u64, u64) -> bool,
+) -> Option<u64> {
+    let windows: alloc::vec::Vec<_> = windows.iter().copied().map(window).collect();
+    pci_bus::select_unassigned_mmio_bar(&windows, occupied_bases, bytes, conflicts)
+}
+
+pub(crate) fn bounds(length: u64, offset: usize, bytes: usize) -> Result<()> {
+    pci_bus::bounds(length, offset as u64, bytes as u64)
+        .then_some(())
+        .ok_or(HostError::Invalid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn find_pcie_ext_cap(c: &mut impl Configuration, cap_id: u16) -> Result<Option<usize>> {
+    let offset = pci_bus::find_pcie_ext_cap(&mut io(c), cap_id);
+    Ok((offset != 0).then_some(offset as usize))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveTranslation {
+    pub offset: usize,
+    pub capability: u16,
+    pub control: u32,
+}
+
+pub(crate) fn active_translation(c: &mut impl Configuration) -> Result<Option<ActiveTranslation>> {
+    let active = pci_bus::active_translation(&mut io(c));
+    status(active.status)?;
+    Ok((active.offset != 0).then_some(ActiveTranslation {
+        offset: active.offset as usize,
+        capability: active.capability as u16,
+        control: active.control,
+    }))
+}
+
+pub(crate) fn translation_off(c: &mut impl Configuration) -> Result<()> {
+    status(pci_bus::translation_off(&mut io(c)))
+}
+
+pub(crate) fn idle_pcie_function(c: &mut impl Configuration) -> Result<()> {
+    status(pci_bus::idle_pcie_function(&mut io(c)))
+}
+
+pub(crate) fn suspend_pm_d3hot(c: &mut impl Configuration) -> Result<bool> {
+    reply(pci_bus::suspend_pm_d3hot(&mut io(c))).map(|value| value != 0)
+}
+
+pub(crate) fn wake_pm_d0(
+    c: &mut impl Configuration,
+    now: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    status(pci_bus::wake_pm_d0(&mut timed_io(c, now)))
+}
+
+pub(crate) fn function_reset(
+    c: &mut impl Configuration,
+    now_ns: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    status(pci_bus::function_reset(&mut timed_io(c, now_ns)))
+}
+
+pub(crate) fn reset_xhci(
+    mmio: &mut impl Configuration,
+    vendor: u16,
+    now: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    status(pci_bus::reset_xhci(&mut timed_io(mmio, now), vendor))
+}
+
+pub(crate) fn reset_nvme(
+    mmio: &mut impl Configuration,
+    now: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    status(pci_bus::reset_nvme(&mut timed_io(mmio, now)))
+}
+
+pub(crate) fn reset_hda(
+    mmio: &mut impl Configuration,
+    now: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    status(pci_bus::reset_hda(&mut timed_io(mmio, now)))
+}
+
+pub(crate) fn reset_lpss_i2c(
+    mmio: &mut impl Configuration,
+    now: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    status(pci_bus::reset_lpss_i2c(&mut timed_io(mmio, now)))
 }
 
 #[cfg(not(test))]
@@ -1054,8 +565,8 @@ mod native {
     }
     impl WcBar<'_> {
         pub(crate) fn address(&self,offset:u64,bytes:u64)->Result<usize> {
-            if bytes==0 || offset.checked_add(bytes).is_none_or(|end|end>self.length) {return Err(HostError::Invalid);}
-            self.pointer.checked_add(usize::try_from(offset).map_err(|_|HostError::Invalid)?).ok_or(HostError::Invalid)
+            let address = reply(pci_bus::subregion(self.pointer as u64, self.length, offset, bytes))?;
+            usize::try_from(address).map_err(|_| HostError::Invalid)
         }
     }
     impl Drop for WcBar<'_> {
@@ -1096,10 +607,10 @@ mod native {
     impl RetainedBar<'_> {
         pub(crate) fn access(&mut self, offset:usize, w:MemoryWidth, value:Option<u64>)->Result<u64> {
             let bytes=match w {MemoryWidth::U8=>1,MemoryWidth::U16=>2,MemoryWidth::U32=>4,MemoryWidth::U64=>8};
-            bounds(self.lease.length,offset,bytes)?;
-            let address=self.base.checked_add(offset).ok_or(HostError::Invalid)?;
-            if address%bytes!=0 {return Err(HostError::Invalid);}
-            let pointer=address as *mut u8;
+            let address = reply(pci_bus::retained_address(
+                self.base as u64, self.lease.length, offset as u64, bytes,
+            ))?;
+            let pointer = address as *mut u8;
             // SAFETY: the retained exclusive mapping contains the aligned access.
             unsafe {match value {
                 Some(v)=>{crate::acpi_host::write_mmio(pointer,w,v);Ok(0)}
@@ -1112,18 +623,12 @@ mod native {
             self.length
         }
         pub fn subregion(&mut self, offset: u64, length: u64) -> Result<Bar<'_>> {
-            if length == 0
-                || offset
-                    .checked_add(length)
-                    .is_none_or(|end| end > self.length)
-            {
-                return Err(HostError::Invalid);
-            }
+            let offset = reply(pci_bus::subregion(self.offset, self.length, offset, length))?;
             Ok(Bar {
                 host: self.host,
                 id: self.id,
                 index: self.index,
-                offset: self.offset.checked_add(offset).ok_or(HostError::Invalid)?,
+                offset,
                 length,
                 release: false,
                 _borrow: PhantomData,
@@ -1171,42 +676,63 @@ mod native {
     }
 }
 
-/// Walk the bounded extended list by links, not by address order. Real devices
-/// may link backwards; visited offsets distinguish that from a malformed cycle.
-pub(crate) fn translation_off(c: &mut impl Configuration) -> Result<()> {
-    if active_translation(c)?.is_some() { Err(HostError::Denied) } else { Ok(()) }
-}
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) struct ActiveTranslation { pub offset:usize, pub capability:u16, pub control:u32 }
-
-/// Return the exact enabled control for diagnostics; never disable translation
-/// or treat an unparseable capability chain as proof of DMA isolation.
-pub(crate) fn active_translation(c: &mut impl Configuration) -> Result<Option<ActiveTranslation>> {
-    let mut offset=0x100;
-    let mut seen=[false;1024];
-    for _ in 0..960 {
-        if !(0x100..=0xffc).contains(&offset) || offset % 4 != 0 || seen[offset/4] {
-            return Err(HostError::Invalid);
+    #[test]
+    fn bus_master_requires_real_command_readback_with_other_bits_set() {
+        struct Command {
+            initial: u32,
+            observed: u32,
+            request: Option<u32>,
         }
-        seen[offset/4]=true;
-        let h=c.read(offset,false)?;
-        if h==0 || h==u32::MAX {return Ok(None);}
-        let mask=match h & 0xffff {
-            0x0f=>1<<31,
-            0x13=>1,
-            0x1b=>1<<16,
-            _=>0,
-        };
-        if mask!=0 {
-            if offset>0xff8 {return Err(HostError::Invalid);}
-            let control=c.read(offset+4,false)?;
-            if control&mask!=0 {return Ok(Some(ActiveTranslation {offset,capability:h as u16,control}));}
+        impl Configuration for Command {
+            fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+                match (offset, short) {
+                    (4, true) if self.request.is_none() => Ok(self.initial),
+                    (4, true) => Ok(self.observed),
+                    (6, true) => Ok(0),
+                    _ => Err(HostError::Invalid),
+                }
+            }
+            fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+                if (offset, short) != (4, true) || self.request.is_some() {
+                    return Err(HostError::Invalid);
+                }
+                self.request = Some(value);
+                Ok(())
+            }
         }
-        offset=(h>>20) as usize;
-        if offset==0 {return Ok(None);}
+        let command = 0x142;
+        for (observed, expected) in [
+            (command | 0x404, Ok(())),
+            (command | 0x400, Err(HostError::Mapping)),
+            (0x406, Err(HostError::Mapping)),
+        ] {
+            let mut c = Command { initial: command, observed, request: None };
+            assert_eq!(admit_bus_master(&mut c), expected);
+            assert_eq!(c.request, Some(0x546));
+        }
     }
-    Err(HostError::Unsupported)
+
+    #[test]
+    fn configuration_errors_survive_the_bus_callback() {
+        struct Fault(HostError);
+        impl Configuration for Fault {
+            fn read(&mut self, _: usize, _: bool) -> Result<u32> { Err(self.0) }
+            fn write(&mut self, _: usize, _: bool, _: u32) -> Result<()> { Ok(()) }
+        }
+        for e in [
+            HostError::Unavailable, HostError::Unsupported, HostError::NoMemory,
+            HostError::Mapping, HostError::NotFound, HostError::Invalid,
+            HostError::Timeout, HostError::Denied, HostError::Internal,
+        ] {
+            let mut c = Fault(e);
+            assert_eq!(active_translation(&mut c), Err(e));
+            assert_eq!(find_pcie_ext_cap(&mut c, 0x1e), Ok(None));
+        }
+    }
 }
 
 #[cfg(test)]

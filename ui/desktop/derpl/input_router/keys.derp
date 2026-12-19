@@ -1,0 +1,272 @@
+import model.{
+    RouterSeatSnapshot, RouterCommand, RouterCommandBatch, append, PRESS, RELEASE, REPEAT, KEY,
+    VIEW_KEY, SURFACE_KEY,
+};
+
+@export("C")
+pub const US: u32 = 0;
+@export("C")
+pub const ESCAPE: u32 = 1;
+@export("C")
+pub const BACKSPACE: u32 = 2;
+@export("C")
+pub const TAB: u32 = 3;
+@export("C")
+pub const ENTER: u32 = 4;
+@export("C")
+pub const LEFT_SHIFT: u32 = 5;
+@export("C")
+pub const RIGHT_SHIFT: u32 = 6;
+@export("C")
+pub const LEFT_CONTROL: u32 = 7;
+@export("C")
+pub const RIGHT_CONTROL: u32 = 8;
+@export("C")
+pub const LEFT_ALT: u32 = 9;
+@export("C")
+pub const RIGHT_ALT: u32 = 10;
+@export("C")
+pub const LEFT_META: u32 = 11;
+@export("C")
+pub const RIGHT_META: u32 = 12;
+@export("C")
+pub const CAPS_LOCK: u32 = 13;
+@export("C")
+pub const NUM_LOCK: u32 = 14;
+@export("C")
+pub const SCROLL_LOCK: u32 = 15;
+@export("C")
+pub const UP: u32 = 16;
+@export("C")
+pub const DOWN: u32 = 17;
+@export("C")
+pub const LEFT: u32 = 18;
+@export("C")
+pub const RIGHT: u32 = 19;
+@export("C")
+pub const HOME: u32 = 20;
+@export("C")
+pub const END: u32 = 21;
+@export("C")
+pub const PAGE_UP: u32 = 22;
+@export("C")
+pub const PAGE_DOWN: u32 = 23;
+@export("C")
+pub const INSERT: u32 = 24;
+@export("C")
+pub const DELETE: u32 = 25;
+@export("C")
+pub const FUNCTION: u32 = 26;
+@export("C")
+pub const MEDIA: u32 = 27;
+@export("C")
+pub const POWER: u32 = 28;
+@export("C")
+pub const SLEEP: u32 = 29;
+@export("C")
+pub const WAKE: u32 = 30;
+
+@repr(C)
+pub struct RouterKeyInfo {
+    pub down: u32 = 0,
+    pub code: u32 = 0,
+    pub modifiers: u32 = 0,
+    pub scalar: u32 = 0,
+    pub repeat: u32 = 0,
+    pub system: u32 = 0,
+    pub label: u32 = 0,
+}
+
+@max_stack(4096)
+fn flag(b: bool) -> u32 { return if b { 1u32 } else { 0u32 }; }
+
+@max_stack(4096)
+pub fn browser_modifiers(system: u32) -> u32
+ensures(result <= 15u32) {
+    return ((system >> 3u32) & 1u32) | ((system >> 1u32) & 2u32) | ((system & 1u32) << 2u32) | ((system >> 1u32) & 8u32);
+}
+
+@max_stack(4096)
+pub fn modifiers(s: RouterSeatSnapshot) -> u32 {
+    return flag((s.held & 3u16) != 0u16) | (flag(s.caps) << 1u32) | (flag((s.held & 12u16) != 0u16) << 2u32) | (flag((s.held & 48u16) != 0u16) << 3u32) | (flag((s.held & 192u16) != 0u16) << 4u32);
+}
+
+@max_stack(4096)
+pub fn lock_leds(s: RouterSeatSnapshot) -> u8 {
+    return (flag(s.num) | (flag(s.caps) << 1u32) | (flag(s.scroll) << 2u32)) as u8;
+}
+
+@max_stack(4096)
+pub fn modifier_bit(key: u32) -> u16 {
+    if key < LEFT_SHIFT || key > RIGHT_META { return 0u16; }
+    return 1u16 << ((key - LEFT_SHIFT) as u16);
+}
+
+@max_stack(4096)
+pub fn update_key(inout s: RouterSeatSnapshot, key: u32, state: u32) {
+    if key >= LEFT_SHIFT && key <= RIGHT_META {
+        let i = (key - LEFT_SHIFT) as usize;
+        let bit = modifier_bit(key);
+        if state == RELEASE {
+            s.held = s.held & ~bit;
+            s.modifier_known = s.modifier_known & ~bit;
+            s.modifier_views[i] = 0u64;
+            s.modifier_surfaces[i] = 0u64;
+        } else {
+            if (s.held & bit) == 0u16 {
+                s.modifier_views[i] = s.view_focus;
+                s.modifier_surfaces[i] = s.surface_focus;
+                s.modifier_known = s.modifier_known | bit;
+            }
+            s.held = s.held | bit;
+        }
+    }
+    if state == PRESS {
+        if key == CAPS_LOCK { s.caps = !s.caps; }
+        if key == NUM_LOCK { s.num = !s.num; }
+        if key == SCROLL_LOCK { s.scroll = !s.scroll; }
+    }
+}
+
+@max_stack(4096)
+pub fn key_command(shell: bool, surface: u64, window: u64, key: u32, label: u32, state: u32, mods: u32) -> RouterCommand {
+    let tag = if surface != 0u64 { SURFACE_KEY } else if shell { VIEW_KEY } else { KEY };
+    return RouterCommand { tag: tag, target: if surface != 0u64 { surface } else if shell { window } else { 0u64 }, key: key, label: label, state: state, modifiers: mods, ..default };
+}
+
+@max_stack(4096)
+pub fn switch_modifiers(inout s: RouterSeatSnapshot, mask: u16, state: u32, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 17usize)
+ensures(out.count >= base && out.count <= base + 8usize) {
+    var i = 0usize;
+    while i < 8usize invariant(i <= 8usize && out.count >= base && out.count <= base + i) decreases(8usize - i) {
+        let bit = 1u16 << (i as u16);
+        if (mask & bit) == 0u16 || ((state == RELEASE) != ((s.held & bit) != 0u16)) {
+            i += 1usize;
+            continue;
+        }
+        let window = if state == RELEASE && (s.modifier_known & bit) != 0u16 { s.modifier_views[i] } else { s.view_focus };
+        let surface = if state == RELEASE { s.modifier_surfaces[i] } else { s.surface_focus };
+        let key = LEFT_SHIFT + (i as u32);
+        update_key(inout s, key, state);
+        let n = out.count;
+        append(inout out, key_command(s.shell_mode, surface, window, key, 0u32, state, modifiers(s)), n);
+        i += 1usize;
+    }
+}
+
+@max_stack(4096)
+pub fn system_key(key: u32) -> u32 {
+    if key == US {
+        return 1u32;
+    }
+    if key == BACKSPACE {
+        return 3u32;
+    }
+    if key == ESCAPE {
+        return 4u32;
+    }
+    if key == ENTER {
+        return 5u32;
+    }
+    if key == TAB {
+        return 6u32;
+    }
+    return 7u32;
+}
+
+@max_stack(4096)
+pub fn browser_key(key: u32, label: u32) -> u32 {
+    if key == US {
+        if label >= 97u32 && label <= 122u32 { return label - 32u32; }
+        if (label >= 48u32 && label <= 57u32) || label == 32u32 { return label; }
+        if label == 39u32 { return 125u32; }
+        return 0u32;
+    }
+    if key == FUNCTION && label >= 1u32 && label <= 12u32 { return 111u32 + label; }
+
+    if key == ESCAPE { return 27u32; }
+    if key == BACKSPACE { return 8u32; }
+    if key == TAB { return 9u32; }
+    if key == ENTER { return 13u32; }
+    if key == LEFT_SHIFT { return 16u32; }
+    if key == RIGHT_SHIFT { return 176u32; }
+    if key == LEFT_CONTROL { return 17u32; }
+    if key == RIGHT_CONTROL { return 177u32; }
+    if key == LEFT_ALT { return 18u32; }
+    if key == RIGHT_ALT { return 178u32; }
+
+    if key == CAPS_LOCK { return 20u32; }
+    if key == NUM_LOCK { return 144u32; }
+    if key == SCROLL_LOCK { return 145u32; }
+    if key == UP { return 38u32; }
+    if key == DOWN { return 40u32; }
+    if key == LEFT { return 37u32; }
+    if key == RIGHT { return 39u32; }
+    if key == HOME { return 36u32; }
+    if key == END { return 35u32; }
+    if key == PAGE_UP { return 33u32; }
+    if key == PAGE_DOWN { return 34u32; }
+    if key == INSERT { return 126u32; }
+    if key == DELETE { return 46u32; }
+
+    return 0u32;
+}
+
+@max_stack(4096)
+fn text_scalar(c: u32, system: u32) -> u32 {
+    if (system & 28u32) != 0u32 { return 0u32; }
+    let shift = (system & 1u32) != 0u32;
+    if c >= 97u32 && c <= 122u32 { return if shift != ((system & 2u32) != 0u32) { c - 32u32 } else { c }; }
+    if !shift { return c; }
+    if c == 96u32 { return 126u32; }
+    if c == 49u32 { return 33u32; }
+    if c == 50u32 { return 64u32; }
+    if c == 51u32 { return 35u32; }
+    if c == 52u32 { return 36u32; }
+    if c == 53u32 { return 37u32; }
+    if c == 54u32 { return 94u32; }
+    if c == 55u32 { return 38u32; }
+    if c == 56u32 { return 42u32; }
+    if c == 57u32 { return 40u32; }
+    if c == 48u32 { return 41u32; }
+    if c == 45u32 { return 95u32; }
+    if c == 61u32 { return 43u32; }
+    if c == 91u32 { return 123u32; }
+    if c == 93u32 { return 125u32; }
+    if c == 92u32 { return 124u32; }
+    if c == 59u32 { return 58u32; }
+    if c == 39u32 { return 34u32; }
+    if c == 44u32 { return 60u32; }
+    if c == 46u32 { return 62u32; }
+    if c == 47u32 { return 63u32; }
+    return c;
+}
+
+@max_stack(4096)
+pub fn view_key_event(key: u32, label: u32, state: u32, system: u32) -> RouterKeyInfo {
+    return RouterKeyInfo { down: flag(state != RELEASE), code: browser_key(key, label), modifiers: browser_modifiers(system), scalar: if key == US { text_scalar(label, system) } else { 0u32 }, repeat: flag(state == REPEAT), system: system_key(key), label: if key == US { label } else { 0u32 } };
+}
+
+@max_stack(4096)
+fn chord(c: RouterCommand) -> bool {
+    return (c.tag == KEY || c.tag == VIEW_KEY || c.tag == SURFACE_KEY) && c.state == PRESS && (c.modifiers & 12u32) == 12u32;
+}
+
+@max_stack(4096)
+pub fn requests_shutdown(c: RouterCommand) -> bool { return chord(c) && c.key == DELETE; }
+
+@max_stack(4096)
+pub fn requests_usb_diagnostic(c: RouterCommand) -> bool { return chord(c) && c.key == FUNCTION && c.label == 8u32; }
+
+@max_stack(4096)
+pub fn requests_usb_watch(c: RouterCommand) -> bool { return chord(c) && c.key == FUNCTION && c.label == 9u32; }
+
+@max_stack(4096)
+pub fn requests_usb_reconnect(c: RouterCommand) -> bool { return chord(c) && c.key == FUNCTION && c.label == 10u32; }
+
+@max_stack(4096)
+pub fn requests_usb_write_watch(c: RouterCommand) -> bool { return chord(c) && c.key == FUNCTION && c.label == 11u32; }
+
+@max_stack(4096)
+pub fn requests_usb_timeout_probe(c: RouterCommand) -> bool { return chord(c) && c.key == FUNCTION && c.label == 12u32; }

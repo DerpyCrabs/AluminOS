@@ -1,0 +1,142 @@
+import common.{ Bus, Fault, ON, done, read, write, wait_bits, now, relax };
+import wire.{ packet, native, send };
+import connection.{ Connection, Mode };
+
+const CFG: u32 = 0x8f1b0u32;
+const LOCK: u32 = 0x8f140u32;
+const DC: u32 = 0x45504u32;
+
+fn enabled(io: Bus) -> Result[bool, Fault] {
+    let v = try read(io, CFG);
+    return Ok(v != u32.MAX && (v & ON) != 0u32);
+}
+fn toggle(io: Bus, held: bool) -> Result[(), Fault] {
+    try write(io, LOCK, if held { ON } else { 0u32 });
+    let start = now(io);
+    for i in 0usize..50000usize {
+        let v = try read(io, LOCK);
+        if (v != u32.MAX && (v & 32768u32) != 0u32) == held || now(io) -% start >= 5000000u64 { break; }
+        relax(io);
+    }
+    return Ok(());
+}
+pub fn wake(io: Bus, modern: bool, suspend: bool) -> Result[(), Fault] {
+    if !modern { return Ok(()); }
+    let active = try enabled(io);
+    if !active { return Ok(()); }
+    let ctl = try read(io, LOCK);
+    if ctl != u32.MAX && (ctl & ON) == 0u32 { try toggle(io, true); }
+    if suspend {
+        let dc = try read(io, DC);
+        if dc == u32.MAX { return Ok(()); }
+        let target = dc & ~0x4000000bu32;
+        try write(io, DC, target);
+        var stable = 0u32;
+        for i in 0usize..100usize {
+            let v = try read(io, DC);
+            if v == target {
+                stable = saturating_add(stable, 1u32);
+                if stable == 7u32 { break; }
+            } else { stable = 0u32; try write(io, DC, target); }
+        }
+    }
+    return Ok(());
+}
+pub fn sleep(io: Bus, modern: bool) -> Result[(), Fault] {
+    if !modern { return Ok(()); }
+    let active = try enabled(io);
+    if active {
+        let dc = try read(io, DC);
+        if dc != u32.MAX && (dc & 3u32) != 0u32 { try toggle(io, false); }
+    }
+    return Ok(());
+}
+fn allow(io: Bus) {
+    if let Ok(active) = enabled(io) { if active { let status = done(write(io, DC, 2)); } }
+}
+pub fn push(c: Connection) -> u32 { return if c.vrr { ON } else { 0u32 }; }
+
+// Hardware replay always fetches the whole frame. The independent SU calculation
+// describes damage and does not narrow these writes.
+pub fn fetch(io: Bus, o: u32, m: Mode, flip: bool) -> Result[(), Fault] {
+    let w = m.width -% 1u32;
+    let h = m.height -% 1u32;
+    try write(io, 0x70890u32 +% o, ON);
+    try write(io, 0x70894u32 +% o, 0);
+    try write(io, 0x70898u32 +% o, (h << 16u32) | w);
+    try write(io, 0x7089cu32 +% o, 0);
+    if flip { try write(io, 0x60910u32 +% o, ON | (h & 8191u32)); }
+    try write(io, 0x70074u32 +% o, (w << 16u32) | h);
+    if !flip { try write(io, 0x60910u32 +% o, ON | (h & 8191u32)); }
+    return Ok(());
+}
+fn enable(io: Bus, c: Connection, m: Mode) -> Result[(), Fault] {
+    let o = c.offset;
+    if !c.paused {
+        try write(io, 0x60320u32 +% o, 0x13070700);
+        for i in 1u32..8u32 { try write(io, 0x60320u32 +% o +% (i * 4u32), 0); }
+        try write(io, 0x60200u32 +% o, 0x04100010);
+        try write(io, c.route.base +% 44u32, 0x80f00069);
+        try write(io, c.route.base +% 48u32, 0x03131313);
+        try write(io, 0x60948u32 +% o, 17);
+        try write(io, 0x60950u32 +% o, 0xc0040011);
+        try write(io, 0x60954u32 +% o, 3);
+        try write(io, 0x60800u32 +% o, 1);
+        try write(io, 0x60860u32 +% o, 0x04000000);
+    }
+    try write(io, 0x60a70u32 +% o, push(c) | 65536u32);
+    if !c.paused { try write(io, 0x60900u32 +% o, 0x08000000); }
+    try fetch(io, o, m, false);
+    return write(io, 0x600a0u32 +% o, 0x40000000);
+}
+fn clear_sink(io: Bus, ctl: u32) {
+    let replay = done(send(io, ctl, 0x1b0, 2, 0, false));
+    let alpm = done(send(io, ctl, 0x116, 1, 0, false));
+}
+pub fn resume(io: Bus, inout c: Connection, m: Mode) {
+    if c.replay || !c.route.display30 || !c.route.edp || c.offset != 0u32 { return; }
+    let ctl = c.route.aux;
+    if !c.paused {
+        let p = match native(io, ctl, 0xb0, packet(2, 0), false) { Ok(v) => v, Err(_) => { return; }, };
+        if (p.bytes[0] & 7u8) != 7u8 { return; }
+        if done(send(io, ctl, 0x116, 1, 7, false)).code != 0u32 { return; }
+        if done(send(io, ctl, 0x1b0, 2, 0x2fb, false)).code != 0u32 {
+            let undo = done(send(io, ctl, 0x116, 1, 0, false));
+            return;
+        }
+        let aux = done(send(io, ctl, 0x1b2, 1, 0, false));
+    }
+    if done(enable(io, c, m)).code == 0u32 {
+        c.replay = true;
+        c.paused = false;
+        allow(io);
+    } else if !c.paused {
+        let off = done(write(io, 0x600a0, 0));
+        let clear = done(write(io, 0x70890, 0));
+        let restore = done(write(io, 0x60a70, push(c)));
+        clear_sink(io, ctl);
+    }
+}
+
+pub fn disable(io: Bus, inout c: Connection, temporary: bool) {
+    if temporary && !c.replay { return; }
+    let held = done(wake(io, c.route.display30, true));
+    if !c.replay && !c.paused { return; }
+    let o = c.offset;
+    let off = done(write(io, 0x600a0u32 +% o, 0));
+    let idle = done(wait_bits(io, 0x60940u32 +% o, 0xf0000000, 0, 50000000));
+    let clear = done(write(io, 0x70890u32 +% o, 0));
+    if !temporary {
+        let src = done(write(io, 0x70074u32 +% o, 0));
+        let trk = done(write(io, 0x60910u32 +% o, 0));
+        let psr = done(write(io, 0x60800u32 +% o, 0));
+    }
+    let restore = done(write(io, 0x60a70u32 +% o, push(c)));
+    if !temporary {
+        let regs = [0x60900u32 +% o, 0x60954u32 +% o, 0x60950u32 +% o, 0x60948u32 +% o, c.route.base +% 44u32, 0x60200u32 +% o];
+        for i in 0usize..6usize { let status = done(write(io, regs[i], 0)); }
+        clear_sink(io, c.route.aux);
+    }
+    c.replay = false;
+    c.paused = temporary;
+}

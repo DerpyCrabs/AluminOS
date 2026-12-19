@@ -1,0 +1,48 @@
+import std.core.float.{ f32_to_bits, f32_from_bits };
+import std.core.math.{ exp_f64, ln_f64, round_f64, trunc_f64 };
+
+fn power(x: u32, y: u32) -> u32 {
+    let a = x & 0x7fffffff; let b = y & 0x7fffffff;
+    if b == 0 || x == 0x3f800000 { return 0x3f800000; }
+    if a > 0x7f800000 {
+        // Raising a negative NaN to an odd integral power toggles its sign.
+        if x != a && b < 0x4b800000 {
+            let exponent = f32_from_bits(y) as f64;
+            if trunc_f64(exponent) == exponent && ((exponent as i64) & 1) != 0 { return a | 0x400000; }
+        }
+        return x | 0x400000;
+    }
+    if b > 0x7f800000 { return y | 0x400000; }
+    if b == 0x7f800000 {
+        if a == 0x3f800000 { return 0x3f800000; }
+        return if (a > 0x3f800000) == (y == b) { 0x7f800000u32 } else { 0u32 };
+    }
+    let e = f32_from_bits(y) as f64;
+    let whole = trunc_f64(e) == e;
+    let odd = whole && b < 0x4b800000 && ((e as i64) & 1) != 0;
+    let sign = if odd && x != a { 0x80000000u32 } else { 0u32 };
+    if a == 0 || a == 0x7f800000 {
+        return if (a == 0) == (e > 0.0) { sign } else { sign | 0x7f800000 };
+    }
+    if x != a && !whole { return 0xffc00000; }
+    let v = f32_from_bits(a) as f64;
+    let z = e * ln_f64(v);
+    if z > 89.0 { return sign | 0x7f800000; }
+    if z < -105.0 { return sign; }
+    return sign | f32_to_bits(exp_f64(z) as f32);
+}
+pub fn math(op: u32, x: u32, y: u32) -> u32 {
+    if op == 2 { return power(x, y); }
+    let a = f32_from_bits(x); let b = f32_from_bits(y);
+    if op == 0 || op == 1 {
+        if (x & 0x7fffffff) > 0x7f800000 { return y; }
+        if (y & 0x7fffffff) > 0x7f800000 { return x; }
+        return if (op == 0 && a >= b) || (op == 1 && a <= b) { x } else { y };
+    }
+    if op == 3 {
+        if (x & 0x7fffffff) >= 0x4b000000 { return x; }
+        return (x & 0x80000000) | f32_to_bits(round_f64(a as f64) as f32);
+    }
+    if (x & 0x7fffffff) >= 0x5f000000 { return 0; }
+    return ((round_f64(a as f64) as i64) & 0xffffffff) as u32;
+}

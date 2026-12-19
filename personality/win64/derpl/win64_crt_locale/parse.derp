@@ -1,0 +1,219 @@
+import buffer.{ Reply, fail, unit, space, digit, length, store };
+import std.core.float.{ parse_f64, parse_f32, f64_to_bits, f32_to_bits };
+import std.core.text.{ slice_eq_ascii_ci };
+import printf.{ Slot, modifier };
+
+fn parsed(bits: u64, n: usize, code: u32) -> Reply {
+    return Reply { value: bits, extra: n as u32, error: code };
+}
+fn integer(s: Slice[u8], radix: u32, wide: bool, signed: bool) -> Reply {
+    if radix == 1 || radix > 36 { return fail(22); }
+    var i = 0usize;
+    while space(unit(s, i, wide)) { i += 1; }
+    let sign = unit(s, i, wide); let neg = sign == 45;
+    if neg || sign == 43 { i += 1; }
+    var base = radix;
+    if unit(s, i, wide) == 48 {
+        if (base == 0 || base == 16) && (unit(s, i + 1, wide) | 32) == 120 && digit(unit(s, i + 2, wide)) < 16 {
+            i += 2; base = 16;
+        } else if base == 0 { base = 8; }
+    }
+    if base == 0 { base = 10; }
+    let limit = if !signed { u64.MAX } else if neg { 0x8000000000000000u64 } else { 0x7fffffffffffffffu64 };
+    let start = i; var v = 0u64; var error = 0u32;
+    loop {
+        let d = digit(unit(s, i, wide));
+        if d >= base { break; }
+        if v > (limit - (d as u64)) / (base as u64) { v = limit; error = 34; }
+        else { v = v * (base as u64) + (d as u64); }
+        i += 1;
+    }
+    if start == i { return fail(0); }
+    if neg && v != 0 && (signed || error == 0) { v = u64.MAX - v + 1; }
+    return parsed(v, i, error);
+}
+fn matches(s: Slice[u8], at: usize, word: Slice[u8]) -> bool {
+    return s.len() - at >= word.len() && slice_eq_ascii_ci(s[at..at + word.len()], word);
+}
+fn byte(s: Slice[u8], i: usize) -> u8 { return if i >= s.len() { 0u8 } else { s[i] }; }
+
+// Keep the top 64 significand bits and a sticky bit for hexadecimal input.
+// Rounding once at the destination precision also handles subnormals.
+fn binary(sig: u64, sticky: bool, exponent: i64, single: bool) -> u64 {
+    let fraction = if single { 23i64 } else { 52i64 };
+    let bias = if single { 127i64 } else { 1023i64 };
+    if sig == 0 || exponent < -bias - fraction { return 0; }
+    if exponent > bias { return ((2 * bias + 1) as u64) << fraction; }
+    let shift = 63 - fraction + max(0i64, 1 - bias - exponent);
+    if shift == 64 { return if sticky || sig > 0x8000000000000000 { 1u64 } else { 0u64 }; }
+    var val = sig >> shift;
+    let rest = sig & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rest > half || (rest == half && (sticky || (val & 1) != 0)) { val += 1; }
+    return val + ((max(0i64, exponent + bias - 1) as u64) << fraction);
+}
+fn real(s: Slice[u8], single: bool) -> Reply {
+    var i = 0usize;
+    while space(byte(s, i) as u32) { i += 1; }
+    let start = i; let neg = byte(s, i) == '-';
+    if neg || byte(s, i) == '+' { i += 1; }
+    let sign = if !neg { 0u64 } else if single { 0x80000000u64 } else { 0x8000000000000000u64 };
+    let inf = if single { 0x7f800000u64 } else { 0x7ff0000000000000u64 };
+    if matches(s, i, "inf") { return parsed(sign | inf, i + (if matches(s, i, "infinity") { 8usize } else { 3usize }), 0); }
+    if matches(s, i, "nan") {
+        i += 3;
+        if byte(s, i) == '(' {
+            var j = i + 1;
+            while digit(byte(s, j) as u32) < 36 || byte(s, j) == '_' { j += 1; }
+            if byte(s, j) == ')' { i = j + 1; }
+        }
+        return parsed(sign | inf | (if single { 0x400000u64 } else { 0x8000000000000u64 }), i, 0);
+    }
+    let hex = matches(s, i, "0x");
+    if hex { i += 2; }
+    var dot = false; var any = false; var nonzero = false;
+    var sig = 0u64; var bits = 0i64; var scale = 0i64; var sticky = false;
+    loop {
+        let c = byte(s, i);
+        if !dot && c == '.' { dot = true; i += 1; continue; }
+        let d = digit(c as u32);
+        if d >= (if hex { 16u32 } else { 10u32 }) { break; }
+        any = true; nonzero = nonzero || d != 0;
+        if hex {
+            if dot { scale -= 4; }
+            for j in 0u32..4u32 {
+                let v = ((d >> (3 - j)) & 1) as u64;
+                if v == 0 && bits == 0 { continue; }
+                if bits < 64 { sig = sig | (v << (63 - bits)); }
+                else if v != 0 { sticky = true; }
+                bits += 1;
+            }
+        }
+        i += 1;
+    }
+    if !any { return if hex { parsed(sign, i - (if dot { 2usize } else { 1usize }), 0) } else { fail(0) }; }
+    if (byte(s, i) | 32) == (if hex { 112u8 } else { 101u8 }) {
+        var j = i + 1; let minus = byte(s, j) == '-';
+        if minus || byte(s, j) == '+' { j += 1; }
+        let before = j; var e = 0i64;
+        while digit(byte(s, j) as u32) < 10 {
+            if e < 10000000000000000 { e = e * 10 + (s[j] as i64) - 48; }
+            j += 1;
+        }
+        if j != before { i = j; scale += if minus { -e } else { e }; }
+    }
+    var result = 0u64;
+    if hex { result = sign | binary(sig, sticky, scale + bits - 1, single); }
+    else if single { result = f32_to_bits(parse_f32(s[start..i]) ?? return fail(22)) as u64; }
+    else { result = f64_to_bits(parse_f64(s[start..i]) ?? return fail(22)); }
+    let magnitude = result & 0x7fffffffffffffff;
+    let low = if single { 0x800000u64 } else { 0x10000000000000u64 };
+    let range = nonzero && ((result == (inf | sign)) || (magnitude & (inf | (low - 1))) < low);
+    return parsed(result, i, if range { 34u32 } else { 0u32 });
+}
+// 0 signed, 1 unsigned, 2 double, 3 float. Add 4 for wide integer input.
+// The Win64 long functions narrow the 64-bit result after parsing.
+pub fn parse(kind: u32, base: u32, s: Slice[u8]) -> Reply {
+    if kind == 2 || kind == 3 { return real(s, kind == 3); }
+    if kind == 6 { return integer(s, 10, false, true); }
+    if kind > 5 || (kind >= 4 && s.len() % 2 != 0) { return fail(22); }
+    return integer(s, base, kind >= 4, (kind & 1) == 0);
+}
+fn accepts(pattern: Slice[u8], c: u8) -> bool {
+    var i = 0usize;
+    while i < pattern.len() {
+        if i + 2 < pattern.len() && pattern[i + 1] == '-' {
+            if c >= pattern[i] && c <= pattern[i + 2] { return true; }
+            i += 3;
+        } else { if c == pattern[i] { return true; } i += 1; }
+    }
+    return false;
+}
+fn target(args: Slice[Slot], k: usize, n: usize) -> Option[*mut u8] {
+    if k >= args.len() || args[k].len < n || ptr_is_null(args[k].data) { return None; }
+    return Some(args[k].data);
+}
+fn scanned(count: usize, used: usize, eof: bool) -> Reply {
+    return parsed(if eof && count == 0 { u64.MAX } else { count as u64 }, used, 0);
+}
+pub fn scan(input: Slice[u8], fmt: Slice[u8], args: Slice[Slot]) -> Reply {
+    let s = input[..length(input, false)];
+    var pos = 0usize; var i = 0usize; var count = 0usize; var k = 0usize;
+    while i < fmt.len() && fmt[i] != 0 {
+        let f = fmt[i]; i += 1;
+        if space(f as u32) { while space(byte(s, pos) as u32) { pos += 1; } continue; }
+        if f != '%' || byte(fmt, i) == '%' {
+            if f == '%' { i += 1; }
+            if byte(s, pos) != f { return scanned(count, pos, pos == s.len()); }
+            pos += 1; continue;
+        }
+        let skip = byte(fmt, i) == '*'; if skip { i += 1; }
+        var width = 0usize;
+        while digit(byte(fmt, i) as u32) < 10 {
+            width = min(s.len() + 1, checked_mul(width, 10usize) ?? s.len()) + (fmt[i] - 48) as usize; i += 1;
+        }
+        var size = 0u8;
+        if matches(fmt, i, "I32") { i += 3; }
+        else if byte(fmt, i) == 'j' || byte(fmt, i) == 't' || byte(fmt, i) == 'L' {
+            size = 64; i += 1;
+        } else { size = modifier(fmt, inout i); }
+        let c = byte(fmt, i); if c == 0 { break; } i += 1;
+        let lower = c | 32;
+        var bytes = if size == 8 { 1usize } else if size == 16 { 2usize } else if size == 64 { 8usize } else { 4usize };
+        if c != 'c' && c != 'C' && c != '[' && c != 'n' { while space(byte(s, pos) as u32) { pos += 1; } }
+        if c != 'n' && pos == s.len() { return scanned(count, pos, true); }
+        if width == 0 { width = if lower == 'c' { 1usize } else { s.len() }; }
+        let part = s[pos..pos + min(width, s.len() - pos)];
+        if lower == 'c' || lower == 's' || c == '[' {
+            let invert = c == '[' && byte(fmt, i) == '^'; if invert { i += 1; }
+            let start = i;
+            if c == '[' {
+                if byte(fmt, i) == ']' { i += 1; }
+                while i < fmt.len() && fmt[i] != ']' { i += 1; }
+                if i == fmt.len() { return fail(22); }
+            }
+            var n = 0usize;
+            while n < part.len() {
+                if lower == 's' && space(part[n] as u32) { break; }
+                if c == '[' && accepts(fmt[start..i], part[n]) == invert { break; }
+                n += 1;
+            }
+            if c == '[' { i += 1; }
+            if n == 0 { break; }
+            if !skip {
+                let step = if size == 32 || c == 'S' || c == 'C' { 2usize } else { 1usize };
+                let need = (n + (if lower == 'c' { 0usize } else { 1usize })) * step;
+                let ptr = target(args, k, need) ?? return parsed(count as u64, pos, 34);
+                var dst = trust(RawPtr) { mut_slice_from_raw(ptr, need) };
+                for j in 0usize..n { store(dst, j * step, part[j] as u64, step); }
+                if lower != 'c' { store(dst, n * step, 0, step); }
+            }
+            pos += n;
+        } else {
+            var v = pos as u64;
+            if c != 'n' {
+                var result = fail(0);
+                if lower == 'f' || lower == 'g' || lower == 'e' || lower == 'a' {
+                    bytes = if size == 32 || size == 64 { 8usize } else { 4usize };
+                    result = real(part, bytes == 4);
+                } else {
+                    if c == 'p' { bytes = 8; }
+                    var base = 10u32;
+                    if c == 'i' { base = 0; } else if c == 'o' { base = 8; }
+                    else if lower == 'x' || c == 'p' { base = 16; }
+                    else if c != 'd' && c != 'u' { break; }
+                    result = integer(part, base, false, c == 'i' || c == 'd');
+                }
+                if result.extra == 0 { break; }
+                v = result.value; pos += result.extra as usize;
+            }
+            if !skip {
+                let ptr = target(args, k, bytes) ?? return parsed(count as u64, pos, 34);
+                var dst = trust(RawPtr) { mut_slice_from_raw(ptr, bytes) };
+                store(dst, 0, v, bytes);
+            }
+        }
+        if !skip { k += 1; if c != 'n' { count += 1; } }
+    }
+    return scanned(count, pos, false);
+}

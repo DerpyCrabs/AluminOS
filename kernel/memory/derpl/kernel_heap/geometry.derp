@@ -1,0 +1,111 @@
+pub const PAGE: usize = 4096usize;
+pub const ARENA: usize = 8388608usize;
+pub const SLABS: usize = 9437184usize;
+pub const LIMIT: usize = 4294967296usize;
+pub const UNIT: usize = 16usize;
+pub const CLASS: usize = 16384usize;
+pub const HOMES: usize = 64usize;
+pub const NONE: usize = 64usize;
+pub const OK: u32 = 0;
+pub const TAKEN: u32 = 1;
+pub const IMAGE: u32 = 2;
+pub const NOT_READY: u32 = 3;
+pub const INVALID: u32 = 4;
+pub const OVERLAP: u32 = 5;
+pub const CAPACITY: u32 = 6;
+pub const METADATA: u32 = 7;
+
+@repr(C)
+pub struct KhLayout { pub bytes: usize, pub alignment: usize, pub cpu: usize }
+
+@repr(C)
+pub struct KhImage {
+    pub start: usize,
+    pub bytes: usize,
+    pub arena: usize,
+    pub slabs: usize,
+    pub low: usize,
+    pub high: usize,
+}
+
+pub fn end_of(base: usize, bytes: usize) -> usize
+ensures(result == 0usize || (base != 0usize && result > base && result - base == bytes)) {
+    if base == 0usize || bytes == 0usize || base > usize.MAX - bytes { return 0usize; }
+    return base + bytes;
+}
+
+pub fn overlaps(a: usize, high: usize, b: usize, end: usize) -> bool
+ensures(result == (a < end && b < high)) {
+    return a < end && b < high;
+}
+
+pub fn region_ok(base: usize, bytes: usize) -> bool
+ensures(!result || (base != 0usize && base % PAGE == 0usize && bytes > 0usize && bytes % PAGE == 0usize &&
+    bytes <= 0x7fffffffffffffffusize && base <= usize.MAX - bytes)) {
+    return base % PAGE == 0usize && bytes % PAGE == 0usize && bytes <= 0x7fffffffffffffffusize && end_of(base, bytes) != 0usize;
+}
+
+pub fn covered(i: KhImage) -> bool
+ensures(!result || (i.low <= i.start && i.start < i.high && i.start <= usize.MAX - i.bytes && i.arena >= i.start && i.slabs >= i.start)) {
+    let end = end_of(i.start, i.bytes);
+    if end == 0usize || i.low > i.start || i.high < end || i.arena < i.start || i.slabs < i.start { return false; }
+    if !region_ok(i.arena, ARENA) || !region_ok(i.slabs, SLABS) { return false; }
+    let a = i.arena + ARENA;
+    let s = i.slabs + SLABS;
+    return a <= end && s <= end && !overlaps(i.arena, a, i.slabs, s);
+}
+
+pub fn growth(bytes: usize) -> usize
+ensures((result == 0usize) == (bytes == 0usize || bytes > 0x7ffffffffffff000usize))
+ensures(result == 0usize || (result >= bytes && result - bytes < PAGE && result % PAGE == 0usize)) {
+    if bytes == 0usize || bytes > 0x7ffffffffffff000usize { return 0usize; }
+    return (bytes + 4095usize) / PAGE * PAGE;
+}
+
+pub fn fits(current: usize, bytes: usize) -> bool
+ensures(result == (current <= LIMIT && bytes <= LIMIT - current)) {
+    return current <= LIMIT && bytes <= LIMIT - current;
+}
+
+pub fn rounded(bytes: usize) -> usize
+ensures((result == 0usize) == (bytes > LIMIT))
+ensures(result == 0usize || (result % UNIT == 0usize && result >= bytes && result <= LIMIT && result > 0usize &&
+    (bytes == 0usize || result - bytes < UNIT))) {
+    if bytes > LIMIT { return 0usize; }
+    if bytes == 0usize { return UNIT; }
+    return (bytes + 15usize) / UNIT * UNIT;
+}
+
+pub fn valid_layout(l: KhLayout) -> bool
+ensures(!result || (l.bytes <= LIMIT && l.alignment != 0usize && (l.alignment & (l.alignment - 1usize)) == 0usize)) {
+    let a = l.alignment;
+    return a != 0usize && (a & (a - 1usize)) == 0usize && l.bytes <= LIMIT && l.bytes <= 0x8000000000000000usize - a;
+}
+
+pub fn align_up(address: usize, alignment: usize) -> usize
+ensures(result == 0usize || (result >= address && result - address < alignment && (result & (alignment - 1usize)) == 0usize)) {
+    if alignment == 0usize { return 0usize; }
+    let mask = alignment - 1usize;
+    if (alignment & mask) != 0usize || address > usize.MAX - mask { return 0usize; }
+    return (address + mask) & ~mask;
+}
+
+pub fn small(l: KhLayout, online: usize) -> usize
+ensures(result == NONE || (result < 9usize && l.cpu < online && online <= HOMES && l.bytes <= (UNIT << result) && l.alignment <= (UNIT << result))) {
+    if online > HOMES || l.cpu >= online || l.bytes > PAGE || l.alignment > PAGE { return NONE; }
+    for c in 0usize..9usize {
+        let n = UNIT << c;
+        if n >= l.bytes && n >= l.alignment { return c; }
+    }
+    return NONE;
+}
+
+pub fn medium(l: KhLayout, online: usize) -> usize
+ensures(result == NONE || (result < 4usize && l.cpu < online && online <= HOMES && l.alignment <= PAGE &&
+    l.bytes == (8192usize << result))) {
+    if online > HOMES || l.cpu >= online || l.alignment > PAGE { return NONE; }
+    for c in 0usize..4usize {
+        if l.bytes == (8192usize << c) { return c; }
+    }
+    return NONE;
+}

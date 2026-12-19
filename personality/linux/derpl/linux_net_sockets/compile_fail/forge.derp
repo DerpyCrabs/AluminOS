@@ -1,0 +1,4 @@
+import queue.{ Rights };
+import std.alloc.vec.{ Vec };
+// DL2001
+fn forge() -> Rights { return Rights { files: Vec::[u64].new() }; }

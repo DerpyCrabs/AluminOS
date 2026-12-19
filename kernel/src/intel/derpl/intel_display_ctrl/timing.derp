@@ -1,0 +1,128 @@
+import common.{ Action, ACTIVE, ADDRESS, end, error, check, verify_word, CHECK, END, ERROR };
+import watermarks.{ ceil };
+
+@repr(C)
+pub struct Mode {
+    pub hz: u32, pub width: u32, pub height: u32, pub htotal: u32, pub vtotal: u32,
+    pub hs: u32, pub he: u32, pub vs: u32, pub ve: u32, pub hpos: bool, pub vpos: bool,
+}
+@repr(C)
+pub struct Timing {
+    pub error: u32 = 0u32, pub ht: u32 = 0u32, pub hs: u32 = 0u32, pub vt: u32 = 0u32,
+    pub vb: u32 = 0u32, pub vs: u32 = 0u32, pub source: u32 = 0u32, pub function: u32 = 0u32,
+    pub ticks: u32 = 0u32, pub pitch: u32 = 0u32, pub size: u32 = 0u32, pub bytes: u64 = 0u64,
+    pub fits: bool = false, pub hdmi: bool = false,
+}
+pub fn pipes(dfsm: u32) -> u32 ensures(result <= 3u32) {
+    return (if (dfsm & 0x40000000u32) == 0u32 { 1u32 } else { 0u32 }) | (if (dfsm & 0x200000u32) == 0u32 { 2u32 } else { 0u32 });
+}
+fn axis(a: u32, s: u32, e: u32, t: u32) -> bool
+ensures(result == (a > 0u32 && a < s && s < e && e <= t && t <= 65536u32)) {
+    return a > 0u32 && a < s && s < e && e <= t && t <= 65536u32;
+}
+fn pair(a: u32, b: u32) -> u32
+requires(a > 0u32 && b > 0u32 && a <= 65536u32 && b <= 65536u32)
+ensures((result & 65535u32) == a - 1u32 && (result >> 16u32) == b - 1u32) {
+    return (a - 1u32) | ((b - 1u32) << 16u32);
+}
+pub fn hdmi_clock(hz: u32) -> bool {
+    return hz == 74250000u32 || hz == 148500000u32 || hz == 164820000u32;
+}
+
+// Errors 1, 2 and 3 denote clock, horizontal and vertical rejection.
+// Zero ticks or pitch rejects only the corresponding consumer. Select
+// the first hdmi candidate in EDID order with the full retained capacity.
+pub fn timing(m: Mode, capacity: u64) -> Timing
+ensures(result.ticks <= 511u32 && result.pitch <= 262080u32 && (result.pitch & 63u32) == 0u32 && result.bytes <= capacity && (!result.hdmi || (result.fits && result.ticks > 0u32))) {
+    if m.hz == 0u32 { return Timing { error: 1u32, ..default }; }
+    if !axis(m.width, m.hs, m.he, m.htotal) { return Timing { error: 2u32, ..default }; }
+    if !axis(m.height, m.vs, m.ve, m.vtotal) { return Timing { error: 3u32, ..default }; }
+    let ticks = ceil((m.htotal as u64) * 8000000u64, m.hz as u64);
+    let pitch = ((m.width + 15u32) / 16u32) * 64u32;
+    let bytes = (pitch as u64) * (m.height as u64);
+    let plane = pitch <= 262080u32 && bytes <= capacity;
+    let fits = m.width == 1920u32 && m.height == 1280u32;
+    return Timing { ht: pair(m.width, m.htotal), hs: pair(m.hs, m.he), vt: pair(m.height, m.vtotal),
+        vb: pair(1, m.vtotal), vs: pair(m.vs, m.ve), source: pair(m.height, m.width),
+        function: 0x90000006u32 | (if m.hpos { 65536u32 } else { 0u32 }) | (if m.vpos { 131072u32 } else { 0u32 }),
+        ticks: if ticks <= 511u64 { ticks as u32 } else { 0u32 },
+        pitch: if plane { pitch } else { 0u32 }, size: if plane { pair(m.width, m.height) } else { 0u32 },
+        bytes: if plane { bytes } else { 0u64 }, fits: fits, hdmi: fits && ticks > 0u64 && ticks <= 511u64 && hdmi_clock(m.hz), ..default };
+}
+pub fn pipe_step(m: Mode, pipe: u32, i: u32) -> Action
+ensures(result.op == ERROR || (pipe < 2u32 && (i != 0u32 || result.op == CHECK) && (i <= 9u32 || result.op == END))) {
+    if pipe > 1u32 { return error(ADDRESS); }
+    let t = timing(m, u64.MAX);
+    if t.error != 0u32 { return error(ADDRESS); }
+    let o = pipe * 4096u32;
+    if i == 0u32 { return check(0x70008u32 + o, 0xc0000000, 0, ACTIVE); }
+    if i > 9u32 { return end(); }
+    let regs = [0x6007cu32, 0x60028u32, 0x60000u32, 0x60004u32, 0x60008u32, 0x6000cu32, 0x60010u32, 0x60014u32, 0x6001cu32];
+    let values = [0u32, 0u32, t.ht, t.ht, t.hs, t.vt, t.vb, t.vs, t.source];
+    let k = (i - 1u32) as usize;
+    return verify_word(regs[k] +% o, u32.MAX, values[k]);
+}
+@repr(C)
+pub struct Link { pub rate: u32 = 0u32, pub lanes: u32 = 0u32 }
+@repr(C)
+pub struct Ratios { pub data_m: u32 = 0u32, pub data_n: u32 = 0u32, pub link_m: u32 = 0u32, pub link_n: u32 = 0u32 }
+
+fn lanes_ok(n: u32) -> bool ensures(result == (n == 1u32 || n == 2u32 || n == 4u32)) {
+    return n == 1u32 || n == 2u32 || n == 4u32;
+}
+
+pub fn link(rate: u32, advertised: u32, maximum: u32) -> Link
+ensures(result.rate == 0u32 || (result.rate == rate && result.lanes <= 4u32 && result.lanes <= maximum)) {
+    let n = advertised & 31u32;
+    let count = if n < maximum { n } else { maximum };
+    if !lanes_ok(n) || !lanes_ok(count) || (rate != 6u32 && rate != 10u32 && rate != 20u32 && rate != 30u32) { return Link { ..default }; }
+    return Link { rate: rate, lanes: count };
+}
+
+pub fn stream_m_n(l: Link, hz: u32, bpc: u32) -> Ratios
+ensures(result.data_m == 0u32 || (result.data_n == 8388608u32 && result.link_n == 524288u32 && result.link_m > 0u32 && result.link_m <= 16777215u32)) {
+    let empty = Ratios { ..default };
+    if l.rate == 0u32 || l.rate > 30u32 || l.lanes == 0u32 || l.lanes > 4u32 || link(l.rate, l.lanes, 4).rate == 0u32 || hz == 0u32 { return empty; }
+    if bpc != 6u32 && bpc != 8u32 && bpc != 10u32 && bpc != 12u32 && bpc != 16u32 { return empty; }
+    let symbol = (l.rate as u64) * 27000u64;
+    let capacity = symbol * (l.lanes as u64);
+    if (hz as u64) * 3u64 * (bpc as u64) > capacity * 8000u64 { return empty; }
+    let pixels = ((hz as u64) + 999u64) / 1000u64;
+    let bytes = (pixels * 3u64 * (bpc as u64) + 7u64) / 8u64;
+    let data = bytes * 8388608u64 / capacity;
+    let clock = pixels * 524288u64 / symbol;
+    if data == 0u64 || data > 16777215u64 || clock == 0u64 || clock > 16777215u64 { return empty; }
+    return Ratios { data_m: 0x7e000000u32 | (data as u32), data_n: 8388608u32, link_m: clock as u32, link_n: 524288u32 };
+}
+
+@repr(C)
+pub struct DpPlan { pub hz: u32, pub timing: Timing, pub ratios: Ratios, pub area: u64, pub refresh: u32, pub preferred: bool }
+
+pub fn dp_mode(m: Mode, l: Link, preferred_w: u32, preferred_h: u32) -> DpPlan
+ensures(result.area == 0u64 || (result.timing.pitch > 0u32 && result.timing.ticks > 0u32 && result.ratios.data_n > 0u32)) {
+    let t = timing(m, u64.MAX);
+    let r = stream_m_n(l, m.hz, 8);
+    let period = (m.htotal as u64) * (m.vtotal as u64);
+    if t.ticks == 0u32 || t.pitch == 0u32 || r.data_n == 0u32 || period == 0u64 {
+        return DpPlan { hz: m.hz, timing: t, ratios: Ratios { ..default }, area: 0u64, refresh: 0u32, preferred: false };
+    }
+    let hz = (m.hz as u64) * 1000u64 / period;
+    return DpPlan { hz: m.hz, timing: t, ratios: r, area: (m.width as u64) * (m.height as u64),
+        refresh: if hz > 4294967295u64 { 0u32 } else { hz as u32 }, preferred: preferred_w == m.width && preferred_h == m.height };
+}
+fn distance(a: u32, b: u32) -> u32 { return if a >= b { a - b } else { b - a }; }
+// Stable insertion into caller storage. 0 rejects, 1 precedes, 2 follows,
+// 3 is an exact duplicate. A zero area identifies an inadmissible entry.
+pub fn rank(a: DpPlan, b: DpPlan, target: u32, requested: bool) -> u32
+ensures(result <= 3u32 && (result != 0u32 || a.area == 0u64)) {
+    if a.area == 0u64 { return 0u32; }
+    if b.area == 0u64 { return 1u32; }
+    if a.preferred != b.preferred { return if a.preferred { 1u32 } else { 2u32 }; }
+    if a.area != b.area { return if a.area > b.area { 1u32 } else { 2u32 }; }
+    let x = distance(a.refresh, target);
+    let y = distance(b.refresh, target);
+    if requested && x != y { return if x < y { 1u32 } else { 2u32 }; }
+    if a.refresh > b.refresh { return 1u32; }
+    if a.hz == b.hz && a.timing.ht == b.timing.ht && a.timing.hs == b.timing.hs && a.timing.vt == b.timing.vt && a.timing.vs == b.timing.vs && a.timing.function == b.timing.function { return 3u32; }
+    return 2u32;
+}

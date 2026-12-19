@@ -1,6 +1,7 @@
 """Shared pixel/input oracle, independent of CPU ABI and scanout transport."""
 import json
 import time
+import re
 
 COLORS = ((41, 91, 137), (47, 151, 89), (131, 61, 157))
 
@@ -23,21 +24,39 @@ def button_center(image, color):
     return (left+right)//2, (top+bottom)//2
 
 
-def exercise(qmp, capture, directory, nonce, deadline, progress=lambda: None):
-    def wait_color(index):
-        while time.monotonic() < deadline:
-            progress()
-            image = capture()
-            try: center = button_center(image, COLORS[index])
-            except ValueError:
-                time.sleep(.05)
-                continue
-            width, height, pixels = image
-            (directory/f'interaction-{index}.ppm').write_bytes(f'P6\n{width} {height}\n255\n'.encode()+pixels)
-            return center, (width, height)
-        raise TimeoutError(f'rendered interaction state {index} never appeared')
-    (x, y), (width, height) = wait_color(0)
+def exercise(qmp, capture, directory, deadline, progress):
+    """Open Start with a pointer, then dismiss the rendered launcher with Escape."""
     import usb_input
+
+    def observe(stage, popups, after, baseline=None):
+        stage_deadline = min(deadline, time.monotonic() + 20) if after else deadline
+        while time.monotonic() < stage_deadline:
+            text = progress()
+            reports = re.findall(r'desktop-presented frame=(\d+) width=(\d+) height=(\d+) popups=(\d+)', text)
+            launchers = re.findall(r'desktop-launcher x=(\d+) y=(\d+)', text)
+            if reports and launchers:
+                frame, width, height, count = map(int, reports[-1])
+                x, y = map(int, launchers[-1])
+                if frame > after and count == popups and 0 <= x < width and 0 <= y < height:
+                    # Passthrough GPUs expose completed layouts here. Their
+                    # immutable scanouts are read back through QMP after retirement.
+                    if capture is None:
+                        return frame, None, (x, y, width, height)
+                    w, h, pixels = capture()
+                    if (w, h) == (width, height) and len(pixels) == w*h*3:
+                        sample = pixels[::48]
+                        if baseline is None:
+                            ready = len(set(sample)) > 16
+                        else:
+                            changed = sum(a != b for a,b in zip(sample, baseline))
+                            ready = changed > 2000 if popups else changed < 1000
+                        if ready:
+                            (directory/f'interaction-{stage}.ppm').write_bytes(f'P6\n{w} {h}\n255\n'.encode()+pixels)
+                            return frame, sample, (x, y, w, h)
+            time.sleep(.04)
+        raise TimeoutError(f'desktop scanout did not reach {stage}')
+
+    frame, baseline, (x,y,width,height) = observe('desktop', 0, 0)
     if usb_input.enabled():
         usb_input.move(qmp, x, y, width, height)
     else:
@@ -45,109 +64,17 @@ def exercise(qmp, capture, directory, nonce, deadline, progress=lambda: None):
             {'type':'abs','data':{'axis':'x','value':round(x*32767/(width-1))}},
             {'type':'abs','data':{'axis':'y','value':round(y*32767/(height-1))}},
         ]})
-    # Each QMP packet produces its own device SYN. Press and release in one
-    # packet can collapse into a single final state before the guest sees it.
     for down in (True, False):
-        if usb_input.enabled(): usb_input.pointer_button(qmp,'left',down,deadline,progress)
-        else: qmp.call('input-send-event', {'events': [
-            {'type':'btn','data':{'down':down,'button':'left'}}]})
-    wait_color(1)
+        if usb_input.enabled():
+            usb_input.pointer_button(qmp,'left',down,deadline,progress)
+        else:
+            qmp.call('input-send-event', {'events': [
+                {'type':'btn','data':{'down':down,'button':'left'}}]})
+    frame, _, _ = observe('launcher', 1, frame, baseline)
     for down in (True, False):
         qmp.call('input-send-event', {'events': [
-            {'type':'key','data':{'down':down,'key':{'type':'qcode','data':'spc'}}}]})
-    wait_color(2)
-    result = directory/'https/system-runner-result.json'
-    while time.monotonic() < deadline:
-        progress()
-        if result.exists() and json.loads(result.read_text()) == {'nonce':nonce, 'clicks':2}:
-            receipt = dict(verified=True, pointer=True, keyboard=True, javascript=True,
-                           https=True, rendered_states=3)
-            (directory/'interaction.json').write_text(json.dumps(receipt, indent=2)+'\n')
-            return receipt
-        time.sleep(.02)
-    raise TimeoutError('input did not produce the authenticated HTTPS result')
-
-
-def exercise_derpbird_split(qmp, capture, directory, deadline, progress):
-    qmp.call('send-key', {'keys': [{'type':'qcode','data':key} for key in ('ctrl','l')]})
-    left = bytes.fromhex('187d77') * 48
-    right = bytes.fromhex('9c5341') * 48
-    while time.monotonic() < deadline:
-        progress()
-        width, height, pixels = capture()
-        matching = 0
-        for y in range(height):
-            row = pixels[y*width*3:(y+1)*width*3]
-            a, b = row.find(left), row.find(right)
-            if 0 <= a < b and a % 3 == b % 3 == 0:
-                matching += 1
-        if matching >= 64:
-            try:
-                x, y = button_center((width, height, pixels), (174, 151, 83))
-            except ValueError:
-                time.sleep(.05)
-                continue
-            (directory/'derpbird-split.ppm').write_bytes(f'P6\n{width} {height}\n255\n'.encode() + pixels)
-            import usb_input
-            if usb_input.enabled():
-                usb_input.move(qmp,x,y,width,height)
-            else:
-                qmp.call('input-send-event', {'events': [
-                    {'type':'abs','data':{'axis':'x','value':round(x*32767/(width-1))}},
-                    {'type':'abs','data':{'axis':'y','value':round(y*32767/(height-1))}},
-                ]})
-            for down in (True,False):
-                if usb_input.enabled():
-                    usb_input.pointer_button(qmp,'left',down,deadline,progress)
-                else:
-                    qmp.call('input-send-event', {'events':[{'type':'btn','data':{'down':down,'button':'left'}}]})
-            return {'matching_rows': matching, 'scanout': 'derpbird-split.ppm'}
-        time.sleep(.05)
-    raise TimeoutError('DerpBird did not render both HTTPS panes side by side')
-
-def capture_derpbird_inspector(capture, directory, deadline, progress):
-    # Compare against this boot's split frame so pre-existing chrome cannot satisfy the oracle.
-    from oracle import parse_ppm
-    _, _, before = parse_ppm((directory/'derpbird-split.ppm').read_bytes())
-    background = bytes.fromhex('1c1c1f')
-    underline = bytes.fromhex('68b9ff') * 24
-    selected_tab = bytes.fromhex('252529') * 24
-    baseline = before.count(background)
-    while time.monotonic() < deadline:
-        progress()
-        width, height, pixels = capture()
-        stride = width * 3
-        offset = pixels.find(underline, stride)
-        while offset >= stride:
-            if (offset % 3 == 0 and offset % stride + len(underline) <= stride
-                    and pixels[offset-stride:offset-stride+len(selected_tab)] == selected_tab):
-                break
-            offset = pixels.find(underline, offset + 3)
-        if offset >= stride and pixels.count(background) > baseline + 1024:
-            path = directory/'derpbird-inspector.ppm'
-            path.write_bytes(f'P6\n{width} {height}\n255\n'.encode() + pixels)
-            return {'scanout': path.name}
-        time.sleep(.05)
-    raise TimeoutError('DevTools panel and active tab underline did not appear')
-
-
-def verify_movie_audio(left, right):
-    """Match the four-second 440 Hz, opposite-polarity AAC track at the PCM sink."""
-    if len(left) != len(right):
-        raise ValueError('H.264 fixture audio channel lengths differ')
-    # Ignore backend silence before and after the stream. Count complete
-    # 100 ms tone windows so a short click or the half-second WAV cannot pass.
-    windows = 0
-    size = 4800
-    for start in range(0, len(left) - size + 1, size):
-        channel = left[start:start + size]
-        energy = sum(sample * sample for sample in channel)
-        if energy < size * 100**2:
-            continue
-        crossings = sum(a <= 0 < b for a, b in zip(channel, channel[1:]))
-        residual = sum((a + b)**2 for a, b in zip(channel, right[start:start + size]))
-        if 43 <= crossings <= 45 and residual < energy * 0.01:
-            windows += 1
-    if not 37 <= windows <= 41:
-        raise ValueError(f'Incomplete or incorrect H.264 fixture audio: {windows} matching tone windows')
-    return {'rate': 48000, 'channels': 2, 'tone_hz': 440, 'matching_100ms_windows': windows}
+            {'type':'key','data':{'down':down,'key':{'type':'qcode','data':'esc'}}}]})
+    observe('dismissed', 0, frame, baseline)
+    receipt = dict(verified=True, pointer=True, keyboard=True, rendered_states=3)
+    (directory/'interaction.json').write_text(json.dumps(receipt, indent=2)+'\n')
+    return receipt

@@ -1,0 +1,191 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+import std.core.math.{ PI, TAU, abs_f64, min_f64, max_f64, ceil_f64, sqrt_f64, sin_f64, cos_f64, atan2_f64 };
+import numbers.{ Reader };
+
+pub struct Point { pub x: f64, pub y: f64 }
+impl Point {
+    pub fn new(x: f64, y: f64) -> Point { return Point { x: x, y: y }; }
+    pub fn add(self, b: Point) -> Point { return Point.new(self.x + b.x, self.y + b.y); }
+    pub fn sub(self, b: Point) -> Point { return Point.new(self.x - b.x, self.y - b.y); }
+    pub fn mul(self, k: f64) -> Point { return Point.new(self.x * k, self.y * k); }
+    pub fn dot(self, b: Point) -> f64 { return self.x * b.x + self.y * b.y; }
+    pub fn cross(self, b: Point) -> f64 { return self.x * b.y - self.y * b.x; }
+    pub fn length(self) -> f64 { return sqrt_f64(self.dot(self)); }
+}
+
+pub enum Kind { Start, Line, Close }
+pub struct Vertex { pub p: Point, pub kind: Kind }
+
+pub fn vertex(inout out: Vec[Vertex], p: Point, kind: Kind) -> Result[(), MemErr] can(Alloc) {
+    return out.push(Vertex { p: p, kind: kind });
+}
+
+// Bound the chord error in device pixels using the maximum second
+// derivative. Limit subdivision even for very large off-screen curves.
+fn steps(n: f64) -> usize { return ceil_f64(min_f64(4096.0, max_f64(1.0, n))) as usize; }
+
+fn cubic(inout out: Vec[Vertex], a: Point, b: Point, c: Point, d: Point, scale: f64) -> Result[(), MemErr] can(Alloc) {
+    let curvature = max_f64(a.sub(b.mul(2.0)).add(c).length(), b.sub(c.mul(2.0)).add(d).length());
+    let count = steps(sqrt_f64(24.0 * curvature * scale));
+    for i in 1usize..count {
+        let t = (i as f64) / (count as f64);
+        let u = 1.0 - t;
+        let p = a.mul(u * u * u).add(b.mul(3.0 * u * u * t)).add(c.mul(3.0 * u * t * t)).add(d.mul(t * t * t));
+        try vertex(inout out, p, Kind.Line);
+    }
+    return vertex(inout out, d, Kind.Line);
+}
+
+fn arc(inout out: Vec[Vertex], a: Point, b: Point, radii: Point, rotation: f64, large: bool, sweep: bool, scale: f64) -> Result[(), MemErr] can(Alloc) {
+    if a.x == b.x && a.y == b.y { return Ok(()); }
+    var rx = abs_f64(radii.x);
+    var ry = abs_f64(radii.y);
+    if rx < 1.0e-12 || ry < 1.0e-12 { return vertex(inout out, b, Kind.Line); }
+    // Transform to a unit circle about the endpoints' midpoint. If
+    // the chord is too long, enlarge both radii by the same factor.
+    let phi = rotation * (PI / 180.0);
+    let ex = Point.new(cos_f64(phi), sin_f64(phi));
+    let ey = Point.new(-ex.y, ex.x);
+    let half = a.sub(b).mul(0.5);
+    var q = Point.new(half.dot(ex) / rx, half.dot(ey) / ry);
+    let distance = q.length();
+    if distance < 1.0e-15 { return vertex(inout out, b, Kind.Line); }
+    if distance > 1.0 {
+        rx *= distance;
+        ry *= distance;
+        q = q.mul(1.0 / distance);
+    }
+    let h = if distance >= 1.0 { 0.0 } else { sqrt_f64(1.0 - distance * distance) / distance };
+    let center = Point.new(q.y, -q.x).mul(if large == sweep { -h } else { h });
+    let start = q.sub(center);
+    let end = q.mul(-1.0).sub(center);
+    let angle = atan2_f64(start.y, start.x);
+    var span = atan2_f64(start.cross(end), start.dot(end));
+    if sweep && span < 0.0 { span += TAU; }
+    if !sweep && span > 0.0 { span -= TAU; }
+    let count = steps(abs_f64(span) * sqrt_f64(4.0 * max_f64(rx, ry) * scale));
+    let mid = a.add(b).mul(0.5);
+    for i in 1usize..count {
+        let t = angle + span * ((i as f64) / (count as f64));
+        let p = mid.add(ex.mul(rx * (center.x + cos_f64(t)))).add(ey.mul(ry * (center.y + sin_f64(t))));
+        try vertex(inout out, p, Kind.Line);
+    }
+    return vertex(inout out, b, Kind.Line);
+}
+
+// Ellipses are rounded rectangles with both straight runs reduced to zero.
+pub fn rectangle(inout out: Vec[Vertex], p: Point, w: f64, h: f64, rx: f64, ry: f64, scale: f64) -> Result[(), MemErr] can(Alloc) {
+    if w <= 0.0 || h <= 0.0 { return Ok(()); }
+    let rounded = rx > 0.0 && ry > 0.0;
+    let x = if rounded { min_f64(rx, w * 0.5) } else { 0.0 };
+    let y = if rounded { min_f64(ry, h * 0.5) } else { 0.0 };
+    let r = Point.new(x, y);
+    let first = p.add(Point.new(x, 0.0));
+    try vertex(inout out, first, Kind.Start);
+    let a = p.add(Point.new(w - x, 0.0));
+    let b = p.add(Point.new(w, h - y));
+    let c = p.add(Point.new(x, h));
+    let d = p.add(Point.new(0.0, y));
+    try vertex(inout out, a, Kind.Line);
+    try arc(inout out, a, p.add(Point.new(w, y)), r, 0.0, false, true, scale);
+    try vertex(inout out, b, Kind.Line);
+    try arc(inout out, b, p.add(Point.new(w - x, h)), r, 0.0, false, true, scale);
+    try vertex(inout out, c, Kind.Line);
+    try arc(inout out, c, p.add(Point.new(0.0, h - y)), r, 0.0, false, true, scale);
+    if rounded {
+        try vertex(inout out, d, Kind.Line);
+        try arc(inout out, d, first, r, 0.0, false, true, scale);
+    }
+    return vertex(inout out, first, Kind.Close);
+}
+
+fn pair(inout reader: Reader, s: Slice[u8]) -> Point {
+    let x = reader.number(s);
+    return Point.new(x, reader.number(s));
+}
+
+pub fn points(inout out: Vec[Vertex], s: Slice[u8], close: bool) -> Result[bool, MemErr] can(Alloc) {
+    var reader = Reader.new();
+    reader.skip(s);
+    var first = Point.new(0.0, 0.0);
+    while reader.pos < s.len() {
+        let p = pair(inout reader, s);
+        if !reader.ok { return Ok(false); }
+        if out.is_empty() { first = p; }
+        let kind = if out.is_empty() { Kind.Start } else { Kind.Line };
+        try vertex(inout out, p, kind);
+        reader.skip(s);
+    }
+    if close && !out.is_empty() { try vertex(inout out, first, Kind.Close); }
+    return Ok(true);
+}
+
+pub fn path(inout out: Vec[Vertex], s: Slice[u8], scale: f64) -> Result[bool, MemErr] can(Alloc) {
+    var reader = Reader.new();
+    let zero = Point.new(0.0, 0.0);
+    var p = zero;
+    var start = zero;
+    var control = zero;
+    var previous = 0u8;
+    var cmd = 0u8;
+    var relative = false;
+    while reader.ok {
+        reader.skip(s);
+        if reader.pos == s.len() { return Ok(true); }
+        let c = s[reader.pos];
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            relative = c >= 'a';
+            cmd = if relative { c - 32u8 } else { c };
+            reader.pos += 1usize;
+        }
+        if cmd == 0u8 || (previous == 0u8 && cmd != 'M') { return Ok(false); }
+        if cmd == 'Z' {
+            try vertex(inout out, start, Kind.Close);
+            p = start;
+            previous = cmd;
+            cmd = 0u8;
+            continue;
+        }
+        if previous == 'Z' && cmd != 'M' { try vertex(inout out, p, Kind.Start); }
+        let base = if relative { p } else { zero };
+        let reflected = p.mul(2.0).sub(control);
+        var end = p;
+        if cmd == 'M' {
+            end = base.add(pair(inout reader, s));
+            start = end;
+            try vertex(inout out, end, Kind.Start);
+            cmd = 'L';
+        } else if cmd == 'L' || cmd == 'H' || cmd == 'V' {
+            if cmd == 'H' { end.x = base.x + reader.number(s); }
+            else if cmd == 'V' { end.y = base.y + reader.number(s); }
+            else { end = base.add(pair(inout reader, s)); }
+            try vertex(inout out, end, Kind.Line);
+        } else if cmd == 'C' || cmd == 'S' {
+            var c1 = p;
+            if cmd == 'C' { c1 = base.add(pair(inout reader, s)); }
+            else if previous == 'C' || previous == 'S' { c1 = reflected; }
+            control = base.add(pair(inout reader, s));
+            end = base.add(pair(inout reader, s));
+            try cubic(inout out, p, c1, control, end, scale);
+        } else if cmd == 'Q' || cmd == 'T' {
+            if cmd == 'Q' { control = base.add(pair(inout reader, s)); }
+            else if previous == 'Q' || previous == 'T' { control = reflected; }
+            else { control = p; }
+            end = base.add(pair(inout reader, s));
+            let c1 = p.add(control.sub(p).mul(2.0 / 3.0));
+            let c2 = end.add(control.sub(end).mul(2.0 / 3.0));
+            try cubic(inout out, p, c1, c2, end, scale);
+        } else if cmd == 'A' {
+            let r = pair(inout reader, s);
+            let rotation = reader.number(s);
+            let large = reader.flag(s);
+            let sweep = reader.flag(s);
+            end = base.add(pair(inout reader, s));
+            try arc(inout out, p, end, r, rotation, large, sweep, scale);
+        } else { return Ok(false); }
+        previous = cmd;
+        p = end;
+    }
+    return Ok(false);
+}

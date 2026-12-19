@@ -1,0 +1,206 @@
+import wire.{ BOUNDS, DESC, le };
+import classes.{ UsbCount };
+
+// kind 1 key (canonical keyboard usage, 0x10000 + Consumer usage,
+// 0x20000 + system usage for sleep and wake, 102 for power), 2 button (1..5), 3 absolute, 4 relative,
+// 5 wheel, 6 precise, 7 pen (eraser in code), 8 reset, 9 raw Consumer.
+// Axes X/Y are 0/1. A group change starts a new batch.
+@repr(C)
+pub struct UsbEvent { pub kind: u32 = 0u32, pub code: u32 = 0u32, pub value: i32 = 0i32, pub group: usize = 0usize }
+
+pub fn event(kind: u32, code: u32, value: i32) -> UsbEvent
+ensures(result.kind == kind && result.code == code && result.value == value) {
+    return UsbEvent { kind: kind, code: code, value: value, ..default };
+}
+
+pub fn edge(kind: u32, code: u32, pressed: bool) -> UsbEvent
+ensures(result.kind == kind && result.code == code && result.value >= 0i32 && result.value <= 1i32) {
+    return event(kind, code, if pressed { 1i32 } else { 0i32 });
+}
+
+pub fn media(v: u16) -> u32
+ensures(result == 0u32 || result == 65536u32 + v as u32) {
+    if v == 233 || v == 234 || v == 226 || v == 181 || v == 182 || v == 179 || v == 205 || v == 183 { return 65536 + (v as u32); }
+    return 0;
+}
+
+fn key(u: u8) -> u32
+ensures(result <= 231u32 || (result >= 65536u32 && result <= 131071u32)) {
+    if (u >= 4 && u <= 69) || u == 71 || (u >= 73 && u <= 83) || u == 85 || u == 87 || u == 102 || (u >= 104 && u <= 115) || (u >= 224 && u <= 231) { return u as u32; }
+    if u == 84 { return 56; }
+    if u == 86 { return 45; }
+    if u == 88 { return 40; }
+    if u >= 89 && u <= 98 { return (u as u32) - 59; }
+    if u == 99 { return 55; }
+    if u == 100 { return 49; }
+    if u == 103 || u == 134 { return 46; }
+    if u == 127 { return media(226); }
+    if u == 128 { return media(233); }
+    if u == 129 { return media(234); }
+    if u == 133 { return 54; }
+    return 0;
+}
+
+// Eight held bytes, initially zero. Feed eight zero bytes to disconnect.
+pub fn usb_keyboard(held: MutSlice[u8], b: Slice[u8], out: MutSlice[UsbEvent]) -> UsbCount
+ensures(result.count <= 20usize && result.count <= out.len()) {
+    if b.len() != 8 || b[1] != 0 { return UsbCount { error: DESC, ..default }; }
+    if held.len() < 8 || out.len() < 20 { return UsbCount { error: BOUNDS, ..default }; }
+    for i in 2usize..8usize { if b[i] >= 1 && b[i] <= 3 { return UsbCount { ..default }; } }
+    var n = 0usize;
+    for i in 0usize..8usize invariant(n <= i) {
+        let mask = 1u8 << (i as u8);
+        if ((held[0] ^ b[0]) & mask) != 0 {
+            out[n] = edge(1, 224 + i as u32, (b[0] & mask) != 0);
+            n += 1;
+        }
+    }
+    for k in 0usize..12usize invariant(n <= 8usize + k) {
+        let down = k >= 6;
+        let i = k % 6 + 2;
+        let code = key(if down { b[i] } else { held[i] });
+        if code == 0 { continue; }
+        var duplicate = false;
+        for j in 2usize..8usize {
+            if ((down || j < i) && key(held[j]) == code) || ((!down || j < i) && key(b[j]) == code) { duplicate = true; }
+        }
+        if !duplicate { out[n] = edge(1, code, down); n += 1; }
+    }
+    for i in 0usize..8usize { held[i] = b[i]; }
+    return UsbCount { count: n, ..default };
+}
+
+pub fn usb_pen_device(b: Slice[u8]) -> bool
+ensures(!result || b.len() == 18usize) {
+    return b.len() == 18 && le(b, 8) == 0x056a && le(b, 10) == 0 && le(b, 12) == 0x4210;
+}
+
+@repr(C)
+pub struct UsbPen { pub error: u32 = 0u32, pub count: usize = 0usize, pub x: u16 = 0u16, pub y: u16 = 0u16, pub pressure: u16 = 0u16, pub eraser: bool = false, pub barrel: bool = false }
+
+pub fn usb_pen(last: UsbPen, b: Slice[u8], disconnect: bool, out: MutSlice[UsbEvent]) -> UsbPen
+ensures(result.count <= 5usize && result.count <= out.len())
+ensures(result.error != 0u32 || result.pressure == 0u16 || result.pressure == 32767u16) {
+    var bad = last;
+    bad.error = BOUNDS; bad.count = 0;
+    if out.len() < 5 { return bad; }
+    var s = UsbPen { ..default };
+    var n = 0usize;
+    if !disconnect {
+        bad.error = DESC;
+        if b.len() != 7 || b[0] != 2 || (b[5] & 159) != 0 || (b[6] != 0 && b[6] != 129) { return bad; }
+        let x = le(b, 1) as u32;
+        let y = le(b, 3) as u32;
+        if x > 5040 || y > 3780 { return bad; }
+        s.x = (x * 65535 / 5040) as u16;
+        s.y = (y * 65535 / 3780) as u16;
+        if b[6] == 0 { s.pressure = 32767; }
+        s.eraser = (b[5] & 32) != 0; s.barrel = (b[5] & 64) != 0;
+        out[0] = event(3, 0, s.x as i32);
+        out[1] = event(3, 1, s.y as i32);
+        n = 2;
+    }
+    out[n] = event(7, if s.eraser { 1u32 } else { 0u32 }, s.pressure as i32);
+    n += 1;
+    if (last.pressure != 0) != (s.pressure != 0) { out[n] = edge(2, 1, s.pressure != 0); n += 1; }
+    if last.barrel != s.barrel { out[n] = edge(2, 2, s.barrel); n += 1; }
+    s.count = n;
+    return s;
+}
+
+@repr(C)
+pub struct UsbBatch { pub count: usize = 0usize, pub timed: bool = false, pub ns: u64 = 0u64 }
+@repr(C)
+pub struct UsbQueue {
+    pub error: u32 = 0u32, pub head: usize = 0usize, pub first: usize = 0usize,
+    pub batches: usize = 0usize, pub events: usize = 0usize,
+    pub lost: bool = false, pub closed: bool = false, pub delivered: bool = false, pub batch: UsbBatch
+}
+
+fn valid(q: UsbQueue) -> bool
+ensures(result == (q.head < 64usize && q.first < 256usize && q.batches <= 64usize && q.events <= 256usize)) {
+    return q.head < 64 && q.first < 256 && q.batches <= 64 && q.events <= 256;
+}
+
+fn add_axis(e: UsbEvent, inout axes: [i32; 2]) -> bool
+ensures(!result || (e.kind == 4u32 && e.code <= 1u32)) {
+    if e.kind != 4 || e.code > 1 { return false; }
+    let i = e.code as usize;
+    let v = axes[i];
+    let sum = (v as i64) + (e.value as i64);
+    if (v > 0 && e.value < 0) || (v < 0 && e.value > 0) || sum > 2147483647 || sum < -2147483648i64 { return false; }
+    axes[i] = sum as i32;
+    return true;
+}
+
+fn merge(q: UsbQueue, batches: MutSlice[UsbBatch], events: MutSlice[UsbEvent], b: Slice[UsbEvent], stamp: UsbBatch) -> UsbQueue
+requires(q.head < 64usize && q.first < 256usize && q.batches > 0usize && q.batches <= 64usize && q.events <= 256usize && batches.len() >= 64usize && events.len() >= 256usize)
+ensures(result.error != 0u32 || (result.batches == q.batches && result.events <= 256usize && result.first == q.first && result.head == q.head)) {
+    var failed = q; failed.error = BOUNDS;
+    let idx = (q.head + q.batches - 1) % 64;
+    var last = batches[idx];
+    if last.count > q.events { return failed; }
+    let retained = q.events - last.count;
+    var axes = [0i32; 2];
+    for i in 0usize..last.count {
+        if !add_axis(events[(q.first + retained + i) % 256], inout axes) { return failed; }
+    }
+    for i in 0usize..b.len() { if !add_axis(b[i], inout axes) { return failed; } }
+    let n = (if axes[0] != 0 { 1usize } else { 0usize }) + (if axes[1] != 0 { 1usize } else { 0usize });
+    if retained + n > 256 { return failed; }
+    if stamp.timed && (!last.timed || stamp.ns < last.ns) { last.timed = true; last.ns = stamp.ns; }
+    last.count = n;
+    batches[idx] = last;
+    if axes[0] != 0 { events[(q.first + retained) % 256] = event(4, 0, axes[0]); }
+    if axes[1] != 0 && n != 0 { events[(q.first + retained + n - 1) % 256] = event(4, 1, axes[1]); }
+    var r = q; r.events = retained + n;
+    return r;
+}
+
+// Zero-initialize the cursor. Keep 64 batch slots and 256 event slots.
+pub fn usb_push(q: UsbQueue, batches: MutSlice[UsbBatch], events: MutSlice[UsbEvent], b: Slice[UsbEvent], stamp: UsbBatch) -> UsbQueue
+ensures(result.error != 0u32 || (result.events <= 256usize && result.batches <= 64usize && result.head < 64usize && result.first < 256usize)) {
+    var r = q; r.error = 0; r.delivered = false;
+    if !valid(q) || batches.len() < 64 || events.len() < 256 { r.error = BOUNDS; return r; }
+    if q.closed || b.len() == 0 { return r; }
+    if q.batches != 0 {
+        let m = merge(r, batches, events, b, stamp);
+        if m.error == 0 { return m; }
+    }
+    if q.batches == 64 || b.len() > 256 - q.events {
+        r.batches = 0; r.events = 0; r.lost = true;
+    }
+    if b.len() > 256 { return r; }
+    for i in 0usize..b.len() { events[(r.first + r.events + i) % 256] = b[i]; }
+    batches[(r.head + r.batches) % 64] = UsbBatch { count: b.len(), timed: stamp.timed, ns: stamp.ns };
+    r.batches += 1; r.events += b.len();
+    return r;
+}
+
+// Drain one complete batch per budget unit while lost or batches != 0.
+// An empty motion batch is distinguishable from an empty queue by delivered.
+pub fn usb_pop(q: UsbQueue, batches: Slice[UsbBatch], events: Slice[UsbEvent], out: MutSlice[UsbEvent]) -> UsbQueue
+ensures(result.error != 0u32 || (result.events <= q.events && result.batches <= q.batches && (!result.delivered || result.batch.count <= out.len()))) {
+    var r = q; r.error = BOUNDS; r.delivered = false;
+    if !valid(q) || batches.len() < 64 || events.len() < 256 { return r; }
+    if q.lost {
+        if out.len() == 0 { return r; }
+        out[0] = event(8, 0, 0);
+        r.batch = UsbBatch { count: 1, ..default };
+        r.lost = false; r.delivered = true;
+    } else if q.batches != 0 {
+        let b = batches[q.head];
+        if b.count > q.events || b.count > out.len() { return r; }
+        for i in 0usize..b.count { out[i] = events[(q.first + i) % 256]; }
+        r.head = (q.head + 1) % 64; r.first = (q.first + b.count) % 256;
+        r.events -= b.count; r.batches -= 1; r.batch = b; r.delivered = true;
+    }
+    r.error = 0;
+    return r;
+}
+
+pub fn usb_close(q: UsbQueue) -> UsbQueue
+ensures(result.closed && (q.closed || (result.lost && result.events == 0usize && result.batches == 0usize))) {
+    if q.closed { return q; }
+    return UsbQueue { batch: UsbBatch { ..default }, closed: true, lost: true, ..default };
+}

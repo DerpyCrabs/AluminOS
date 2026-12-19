@@ -1,0 +1,7 @@
+import ownership.{ DeviceClaim };
+
+// DL2001
+@max_stack(4096)
+fn forge() -> DeviceClaim {
+    return DeviceClaim { bdf: 0u32, ecam: 4096u64 };
+}

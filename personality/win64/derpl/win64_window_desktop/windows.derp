@@ -1,0 +1,678 @@
+import controls.{ Control };
+import std.alloc.vec.{ Vec, LinearVec };
+import geometry.{ Rect, Point, Bounds, Size, point, rect, frame, adjust, fits };
+import names.{ Class, ClassInfo, Names, equal, builtin, assign, atom_name };
+import paint.{ PaintRegion };
+pub const DESKTOP: u64 = 0x7fff00000001;
+pub const MESSAGE: u64 = 0xfffffffffffffffd;
+pub const VISIBLE: u32 = 0x10000000;
+
+@repr(C)
+pub struct Input { pub foreground: u64 = 0, pub focus: u64 = 0, pub capture: u64 = 0 }
+
+@repr(C)
+pub struct Create {
+    pub pid: u32 = 0,
+    pub tid: u64 = 0,
+    pub atom: u16 = 0,
+    pub parent: u64 = 0,
+    pub menu: u64 = 0,
+    pub native: u64 = 0,
+    pub style: u32 = 0,
+    pub ex: u32 = 0,
+    pub bounds: Bounds
+}
+
+@repr(C)
+pub struct Info {
+    pub hwnd: u64 = 0,
+    pub pid: u32 = 0,
+    pub tid: u64 = 0,
+    pub atom: u16 = 0,
+    pub parent: u64 = 0,
+    pub owner: u64 = 0,
+    pub menu: u64 = 0,
+    pub native: u64 = 0,
+    pub wnd_proc: u64 = 0,
+    pub user_data: u64 = 0,
+    pub style: u32 = 0,
+    pub ex: u32 = 0,
+    pub dpi: i32 = -1,
+    pub bounds: Bounds,
+    pub decorated: bool = false,
+    pub extended: bool = false,
+    pub probed: bool = false,
+    pub inset: Rect,
+    pub visible: bool = false,
+    pub dirty: bool = false,
+    pub affinity: u32 = 0,
+    pub listener: bool = false
+}
+
+pub fn empty_info() -> Info { return Info { bounds: Bounds { ..default }, inset: Rect { ..default }, ..default }; }
+
+impl Info {
+    pub fn link(self) -> u64 {
+        if self.parent != 0 { return self.parent; }
+        return self.owner;
+    }
+
+    pub fn shown(self) -> bool { return self.style & VISIBLE != 0; }
+
+    pub fn accepts(self) -> bool { return self.style & 0x8000000 == 0 && self.ex & 32 == 0; }
+
+    pub fn csd(self) -> bool {
+        return self.style & 0x40000000 == 0 && (self.decorated || (!self.probed && (self.extended || self.style & 0xc00000 != 0xc00000)));
+    }
+
+    pub fn border(self) -> Rect {
+        if self.probed { return self.inset; }
+        if self.csd() { return Rect { ..default }; }
+        return frame(self.style, self.menu != 0, self.ex, 96);
+    }
+
+    pub fn client(self) -> Rect {
+        let f = self.border();
+        return rect(0, 0, max(0, saturating_add(saturating_sub(self.bounds.width, f.right), f.left)), max(0, saturating_add(saturating_sub(self.bounds.height, f.bottom), f.top)));
+    }
+
+    pub fn value(self, index: i32) -> u64 {
+        if index == -4 { return self.wnd_proc; }
+        if index == -8 { return self.link(); }
+        if index == -16 { return self.style as u64; }
+        if index == -20 { return self.ex as u64; }
+        if index == -21 { return self.user_data; }
+        return 0;
+    }
+}
+
+@repr(C)
+pub struct Layout {
+    pub root: u64 = 0, pub area: Rect, pub width: i32 = 0, pub height: i32 = 0, pub visible: bool = false
+}
+
+pub fn empty_layout() -> Layout { return Layout { area: Rect { ..default }, ..default }; }
+struct Long { index: i32, value: u64 }
+
+pub linear struct Window {
+    pub children_dirty: bool,
+    pub control: Control,
+    pub info: Info,
+    pub name: Vec[u8],
+    pub title: Vec[u8],
+    pub paint: PaintRegion,
+    pub props: Names,
+    longs: Vec[Long],
+    retiring: bool
+}
+
+impl Window {
+    pub fn dispose(own self) can(Alloc) {
+        let Window { children_dirty: _, control, info: _, name, title, paint, props, longs, retiring: _ } = move self;
+        (move control).dispose();
+        (move name).dispose();
+        (move title).dispose();
+        (move paint).dispose();
+        (move props).dispose();
+        (move longs).dispose();
+    }
+
+    pub fn class_long(inout self, index: i32, write: bool, value: u64) -> u64 can(Alloc) {
+        for i in 0usize..self.longs.len() {
+            let item = self.longs.as_slice()[i];
+            if item.index == index {
+                if write { self.longs.as_mut_slice()[i].value = value; }
+                return item.value;
+            }
+        }
+        if write {
+            try self.longs.push(Long { index: index, value: value }) else |e| return 0;
+        }
+        return 0;
+    }
+}
+
+@repr(C)
+pub struct Release { pub hwnd: u64 = 0, pub native: u64 = 0 }
+
+pub linear struct Windows {
+    pub items: LinearVec[Window],
+    pub classes: LinearVec[Class],
+    pub z: Vec[u64],
+    pub input: Input,
+    next_atom: u32,
+    next_hwnd: u64,
+    pub released: Vec[Release]
+}
+
+impl Windows {
+    pub fn new() -> Windows {
+        return Windows {
+            items: LinearVec::[Window].new(),
+            classes: LinearVec::[Class].new(),
+            z: Vec::[u64].new(),
+            input: Input { ..default },
+            next_atom: 1,
+            next_hwnd: 0x10000,
+            released: Vec::[Release].new()
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Windows { items, classes, z, input: _, next_atom: _, next_hwnd: _, released } = move self;
+        (move items).dispose();
+        (move classes).dispose();
+        (move z).dispose();
+        (move released).dispose();
+    }
+
+    pub fn class_index(self, pid: u32, atom: u16, name: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.classes.len() {
+            if self.classes.at[i].owner() != pid { continue; }
+            if atom != 0 {
+                if self.classes.at[i].info.atom == atom { return Some(i); }
+            }
+            else if equal(self.classes.at[i].name.as_slice(), name, true) { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn register(inout self, pid: u32, name: Slice[u8], info: ClassInfo) -> u16 can(Alloc) {
+        if pid == 0 || name.len() == 0 || self.next_atom > 65535 { return 0; }
+        let atom = self.next_atom as u16;
+        var c = Class.new(pid, info);
+        c.info.atom = atom;
+        try c.name.extend_from_slice(name) else |e| {
+            (move c).dispose();
+            return 0;
+        };
+        try self.classes.push_or_dispose(move c) else |e| return 0;
+        self.next_atom += 1;
+        return atom;
+    }
+
+    pub fn unregister(inout self, pid: u32, atom: u16, name: Slice[u8]) -> u32 can(Alloc) {
+        let i = self.class_index(pid, atom, name) ?? return 1411;
+        for j in 0usize..self.items.len() {
+            if self.items.at[j].info.pid == pid && equal(self.items.at[j].name.as_slice(), self.classes.at[i].name.as_slice(), true) { return 1412; }
+        }
+        if let Some(c) = self.classes.swap_remove(i) { (move c).dispose(); }
+        return 0;
+    }
+
+    pub fn index(self, h: u64) -> Option[usize] {
+        var lo = 0usize;
+        var hi = self.items.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let id = self.items.at[mid].info.hwnd;
+            if id == h { return Some(mid); }
+            if id < h { lo = mid + 1; } else { hi = mid; }
+        }
+        return None;
+    }
+
+    pub fn get(self, h: u64) -> Info {
+        let i = self.index(h) ?? return empty_info();
+        return self.items.at[i].info;
+    }
+
+    pub fn reverse(self, native: u64) -> u64 {
+        if native == 0 { return 0; }
+        for i in 0usize..self.items.len() {
+            let w = self.items.at[i].info;
+            if w.native == native { return w.hwnd; }
+        }
+        return 0;
+    }
+
+    pub fn available(self, native: u64) -> bool {
+        if native == 0 || self.reverse(native) != 0 { return false; }
+        for i in 0usize..self.released.len() {
+            if self.released.as_slice()[i].native == native { return false; }
+        }
+        return true;
+    }
+
+    pub fn valid(self, h: u64, next: u64, owners: bool, native: bool) -> bool {
+        var p = next;
+        for i in 0usize..self.items.len() + 1 {
+            if p == 0 || p == DESKTOP { return true; }
+            if p == MESSAGE { return !native; }
+            if p == h { return false; }
+            let w = self.get(p);
+            if w.hwnd == 0 { return false; }
+            p = if owners { w.link() } else { w.parent };
+        }
+        return false;
+    }
+
+    pub fn create(inout self, c: Create, name: Slice[u8], title: Slice[u8], dpi: i32) -> u64 can(Alloc) {
+        let h = self.next_hwnd;
+        if h > u64.MAX - 16 || c.pid == 0 || c.tid == 0 || c.bounds.width < 0 || c.bounds.height < 0 { return 0; }
+        if c.native != 0 && !self.available(c.native) { return 0; }
+        let child = c.style & 0x40000000 != 0 || c.parent == MESSAGE;
+        let link = if c.parent == DESKTOP { 0u64 } else { c.parent };
+        if !self.valid(h, link, true, false) || (child && !self.valid(h, link, false, c.native != 0)) { return 0; }
+        var info = empty_info();
+        info.hwnd = h;
+        info.pid = c.pid;
+        info.tid = c.tid;
+        info.style = c.style;
+        info.ex = c.ex;
+        info.native = c.native;
+        info.bounds = c.bounds;
+        info.dpi = dpi;
+        if child { info.parent = link; } else {
+            info.owner = link;
+            info.menu = c.menu;
+        }
+        info.decorated = c.style & 0x40000000 == 0 && c.style & 0xc00000 != 0xc00000;
+        var w = Window {
+            children_dirty: false,
+            control: Control.new(name, c.menu, c.bounds),
+            info: info,
+            name: Vec::[u8].new(),
+            title: Vec::[u8].new(),
+            paint: PaintRegion.new(),
+            props: Names.new(true),
+            longs: Vec::[Long].new(),
+            retiring: false
+        };
+        if let Some(k) = self.class_index(c.pid, c.atom, name) {
+            let cls = self.classes.at[k].info;
+            if !child && w.info.menu == 0 { w.info.menu = self.classes.at[k].menu; }
+            w.info.atom = cls.atom;
+            w.info.wnd_proc = cls.wnd_proc;
+            if !assign(inout w.name, self.classes.at[k].name.as_slice()) {
+                (move w).dispose();
+                return 0;
+            }
+        } else if c.atom >= 0x8000 && c.atom <= 0x8004 {
+            if !atom_name(c.atom, inout w.name) {
+                (move w).dispose();
+                return 0;
+            }
+        } else if c.atom != 0 || !builtin(name) || !assign(inout w.name, name) {
+            (move w).dispose();
+            return 0;
+        }
+        if !assign(inout w.title, title) {
+            (move w).dispose();
+            return 0;
+        }
+        // Every live HWND reserves one release record so teardown cannot require growth.
+        try self.released.reserve(self.items.len() + 1) else |e| {
+            (move w).dispose();
+            return 0;
+        };
+        try self.z.reserve(1) else |e| {
+            (move w).dispose();
+            return 0;
+        };
+        try self.items.push_or_dispose(move w) else |e| return 0;
+        try self.z.push(h) else |e| {
+            if let Some(last) = self.items.pop() { (move last).dispose(); }
+            return 0;
+        };
+        self.next_hwnd += 16;
+        let _ = self.reorder(h, 0);
+        return h;
+    }
+
+    pub fn child(self, parent: u64, h: u64) -> bool {
+        if parent == 0 || parent == h { return false; }
+        var p = h;
+        while p != 0 && p != MESSAGE {
+            p = self.get(p).parent;
+            if p == parent { return true; }
+        }
+        return false;
+    }
+
+    pub fn ancestor(self, h: u64, flags: u32) -> u64 {
+        if flags < 1 || flags > 3 { return 0; }
+        var cur = h;
+        while cur != 0 {
+            let w = self.get(cur);
+            if w.hwnd == 0 { return 0; }
+            if flags == 1 { return if w.parent == 0 { DESKTOP } else { w.parent }; }
+            let p = if flags == 3 { w.link() } else { w.parent };
+            if p == 0 || p == MESSAGE { return cur; }
+            cur = p;
+        }
+        return 0;
+    }
+
+    pub fn visible(self, h: u64) -> bool {
+        var cur = h;
+        while cur != 0 && cur != MESSAGE {
+            let w = self.get(cur);
+            if !w.shown() { return false; }
+            if w.parent == 0 { return true; }
+            cur = w.parent;
+        }
+        return false;
+    }
+
+    pub fn clear_hidden(inout self) {
+        if !self.visible(self.input.foreground) || self.get(self.input.foreground).parent != 0 { self.input.foreground = 0; }
+        if !self.visible(self.input.focus) { self.input.focus = 0; }
+        if !self.visible(self.input.capture) { self.input.capture = 0; }
+    }
+
+    pub fn parent(inout self, h: u64, p: u64) -> bool {
+        let i = self.index(h) ?? return false;
+        let next = if p == DESKTOP { 0u64 } else { p };
+        if !self.valid(h, next, true, false) { return false; }
+        if !self.valid(h, next, false, true) {
+            for j in 0usize..self.items.len() {
+                let w = self.items.at[j].info;
+                if w.native != 0 && (w.hwnd == h || self.child(h, w.hwnd)) { return false; }
+            }
+        }
+        self.items.at[i].info.owner = 0;
+        self.items.at[i].info.parent = next;
+        self.clear_hidden();
+        return true;
+    }
+
+    pub fn set_long(inout self, h: u64, index: i32, v: u64) -> u64 {
+        let i = self.index(h) ?? return 0;
+        let w = self.items.at[i].info;
+        let old = w.value(index);
+        if index == -8 {
+            if w.parent != 0 || v == DESKTOP || v == MESSAGE || !self.valid(h, v, true, false) { return 0; }
+            self.items.at[i].info.owner = v;
+        }
+        if index == -4 { self.items.at[i].info.wnd_proc = v; }
+        if index == -16 {
+            self.items.at[i].info.style = v as u32;
+            self.clear_hidden();
+        }
+        if index == -20 { self.items.at[i].info.ex = v as u32; }
+        if index == -21 { self.items.at[i].info.user_data = v; }
+        return old;
+    }
+
+    pub fn reorder(inout self, h: u64, after: u64) -> bool {
+        let w = self.get(h);
+        if w.hwnd == 0 { return false; }
+        if h == after { return true; }
+        var src = 0usize;
+        var dst = 0usize;
+        if after == 1 { dst = self.z.len(); } else if after != 0 && after < u64.MAX - 1 {
+            let a = self.get(after);
+            if a.hwnd == 0 || a.parent != w.parent { return false; }
+        }
+        for i in 0usize..self.z.len() {
+            let item = self.z.as_slice()[i];
+            if item == h { src = i; }
+            if item == after { dst = i + 1; }
+        }
+        if src < dst { dst -= 1; }
+        let z = self.z.as_mut_slice();
+        while src > dst {
+            z[src] = z[src - 1];
+            src -= 1;
+        }
+        while src < dst {
+            z[src] = z[src + 1];
+            src += 1;
+        }
+        z[dst] = h;
+        return true;
+    }
+
+    pub fn find(self, parent: u64, after: u64, atom: u16, name: Slice[u8], title: Slice[u8], match_title: bool) -> u64 {
+        let p = if parent == DESKTOP { 0u64 } else { parent };
+        var ready = after == 0;
+        for j in 0usize..self.z.len() {
+            let h = self.z.as_slice()[j];
+            let i = self.index(h) ?? return 0;
+            let w = self.items.at[i].info;
+            if w.parent != p { continue; }
+            if !ready {
+                ready = h == after;
+                continue;
+            }
+            if atom != 0 && w.atom != atom { continue; }
+            if name.len() != 0 && !equal(name, self.items.at[i].name.as_slice(), true) { continue; }
+            if match_title && !equal(title, self.items.at[i].title.as_slice(), true) { continue; }
+            return h;
+        }
+        return 0;
+    }
+
+    pub fn related(self, h: u64, cmd: u32) -> u64 {
+        let w = self.get(h);
+        if h == DESKTOP && cmd == 5 { return self.find(0, 0, 0, "", "", false); }
+        if w.hwnd == 0 { return 0; }
+        if cmd == 4 { return w.owner; }
+        if cmd == 5 { return self.find(h, 0, 0, "", "", false); }
+        if cmd == 0 { return self.find(w.parent, 0, 0, "", "", false); }
+        if cmd == 2 { return self.find(w.parent, h, 0, "", "", false); }
+        if cmd != 1 && cmd != 3 { return 0; }
+        var last = 0u64;
+        for i in 0usize..self.z.len() {
+            let id = self.z.as_slice()[i];
+            if cmd == 3 && id == h { break; }
+            if self.get(id).parent == w.parent { last = id; }
+        }
+        return last;
+    }
+
+    pub fn set_input(inout self, h: u64, kind: u32) -> bool {
+        if h != 0 && !self.visible(h) { return false; }
+        if kind == 0 {
+            if h != 0 && (self.get(h).parent != 0 || !self.reorder(h, 0)) { return false; }
+            self.input.foreground = h;
+        }
+        else if kind == 1 { self.input.focus = h; } else if kind == 2 { self.input.capture = h; } else { return false; }
+        return true;
+    }
+}
+
+impl Windows {
+    pub fn screen(self, h: u64) -> Option[Rect] {
+        let w = self.get(h);
+        if w.hwnd == 0 { return None; }
+        var x = w.bounds.x as i64;
+        var y = w.bounds.y as i64;
+        var p = w.parent;
+        while p != 0 && p != MESSAGE {
+            let a = self.get(p);
+            let f = a.border();
+            x += a.bounds.x as i64;
+            y += a.bounds.y as i64;
+            if !fits(x) || !fits(y) { return None; }
+            x -= f.left as i64;
+            y -= f.top as i64;
+            if !fits(x) || !fits(y) { return None; }
+            p = a.parent;
+        }
+        return adjust(rect(x as i32, y as i32, x as i32, y as i32), rect(0, 0, w.bounds.width, w.bounds.height));
+    }
+
+    pub fn origin(self, h: u64) -> Option[Point] {
+        if h == 0 || h == DESKTOP { return Some(point(0, 0)); }
+        let r = self.screen(h) ?? return None;
+        let f = self.get(h).border();
+        let x = (r.left as i64) - (f.left as i64);
+        let y = (r.top as i64) - (f.top as i64);
+        if !fits(x) || !fits(y) { return None; }
+        return Some(point(x as i32, y as i32));
+    }
+
+    pub fn translation(self, a: u64, b: u64) -> Option[Point] {
+        let src = self.origin(a) ?? return None;
+        let dst = self.origin(b) ?? return None;
+        if !fits((src.x as i64) - (dst.x as i64)) || !fits((src.y as i64) - (dst.y as i64)) { return None; }
+        return Some(src.minus(dst));
+    }
+
+    pub fn hit(self, root: u64, pt: Point) -> u64 {
+        var h = root;
+        if h == 0 {
+            for j in 0usize..self.z.len() {
+                let w = self.get(self.z.as_slice()[j]);
+                if w.parent == 0 && w.native != 0 && w.shown() && w.accepts() {
+                    if let Some(r) = self.screen(w.hwnd) {
+                        if r.contains(pt) {
+                            h = w.hwnd;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        while h != 0 {
+            let origin = self.origin(h) ?? return h;
+            let local = pt.minus(origin);
+            if !self.get(h).client().contains(local) { break; }
+            var next = 0u64;
+            for i in 0usize..self.z.len() {
+                let w = self.get(self.z.as_slice()[i]);
+                let b = w.bounds;
+                if w.parent == h && w.shown() && w.accepts() && rect(b.x, b.y, saturating_add(b.x, b.width), saturating_add(b.y, b.height)).contains(local) {
+                    next = w.hwnd;
+                    break;
+                }
+            }
+            if next == 0 { break; }
+            h = next;
+        }
+        return h;
+    }
+
+    pub fn presenter(self, h: u64) -> u64 {
+        var cur = h;
+        while cur != 0 {
+            let w = self.get(cur);
+            if w.native != 0 { return w.native; }
+            let b = w.bounds;
+            if b.x != 0 || b.y != 0 { return 0; }
+            let p = self.get(w.parent);
+            if p.hwnd == 0 { return 0; }
+            let c = p.client();
+            if (b.width != p.bounds.width || b.height != p.bounds.height) && (b.width != c.right || b.height != c.bottom) { return 0; }
+            cur = p.hwnd;
+        }
+        return 0;
+    }
+
+    pub fn layout(self, h: u64) -> Layout {
+        let leaf = self.get(h);
+        if leaf.parent == 0 { return empty_layout(); }
+        var r = rect(0, 0, leaf.bounds.width, leaf.bounds.height);
+        var cur = h;
+        while cur != 0 {
+            let w = self.get(cur);
+            if w.parent == 0 && w.native != 0 {
+                return Layout {
+                    root: w.native,
+                    area: r,
+                    width: leaf.bounds.width,
+                    height: leaf.bounds.height,
+                    visible: self.visible(h)
+                };
+            }
+            r = r.offset(w.bounds.x, w.bounds.y).cut(self.get(w.parent).client());
+            cur = w.parent;
+        }
+        return empty_layout();
+    }
+
+    pub fn retire(inout self, h: u64, pid: u32, tid: u64) -> usize can(Alloc) {
+        let start = self.released.len();
+        for i in 0usize..self.items.len() {
+            let w = self.items.at[i].info;
+            self.items.at[i].retiring = w.hwnd == h || w.pid == pid || w.tid == tid;
+        }
+        // Propagate to structural children before detaching any owner links.
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.items.len() {
+                if self.items.at[i].retiring { continue; }
+                let parent = self.items.at[i].info.parent;
+                if let Some(p) = self.index(parent) {
+                    if self.items.at[p].retiring {
+                        self.items.at[i].retiring = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        var pending = true;
+        while pending {
+            pending = false;
+            var i = self.items.len();
+            while i > 0 {
+                i -= 1;
+                if !self.items.at[i].retiring { continue; }
+                let w = self.items.at[i].info;
+                var leaf = true;
+                for j in 0usize..self.items.len() {
+                    if self.items.at[j].info.parent == w.hwnd {
+                        leaf = false;
+                        break;
+                    }
+                }
+                if !leaf {
+                    pending = true;
+                    continue;
+                }
+                try self.released.push(Release { hwnd: w.hwnd, native: w.native }) else |e| return self.released.len() - start;
+                if let Some(dead) = self.items.remove(i) { (move dead).dispose(); }
+                self.z.retain(|v| { return v != w.hwnd; });
+            }
+        }
+        for i in 0usize..self.items.len() {
+            let owner = self.items.at[i].info.owner;
+            if owner != 0 && self.get(owner).hwnd == 0 { self.items.at[i].info.owner = 0; }
+        }
+        if pid != 0 {
+            var i = self.classes.len();
+            while i > 0 {
+                i -= 1;
+                if self.classes.at[i].owner() == pid {
+                    if let Some(c) = self.classes.swap_remove(i) { (move c).dispose(); }
+                }
+            }
+        }
+        self.clear_hidden();
+        return self.released.len() - start;
+    }
+}
+
+impl Windows {
+    pub fn reserve_hwnd(inout self, h: u64) -> bool {
+        if h < self.next_hwnd || h > u64.MAX - 16 || h == DESKTOP { return false; }
+        self.next_hwnd = h;
+        return true;
+    }
+
+    pub fn create_at(inout self, h: u64, c: Create, name: Slice[u8], title: Slice[u8], dpi: i32) -> u64 can(Alloc) {
+        if h == 0 { return self.create(c, name, title, dpi); }
+        if h == DESKTOP || h > u64.MAX - 16 || self.index(h) != None { return 0; }
+        let next = self.next_hwnd;
+        self.next_hwnd = h;
+        let result = self.create(c, name, title, dpi);
+        self.next_hwnd = max(next, self.next_hwnd);
+        if result == 0 {
+            self.next_hwnd = next;
+            return 0;
+        }
+        var i = self.items.len() - 1;
+        while i > 0 && self.items.at[i - 1].info.hwnd > h { i -= 1; }
+        let count = self.items.len() - i - 1;
+        for j in 0usize..count {
+            if let Some(item) = self.items.swap_remove(i + j) {
+                try self.items.push_or_dispose(move item) else |e| return 0;
+            }
+        }
+        if count != 0 { let _ = self.reorder(h, 0); }
+        return result;
+    }
+}

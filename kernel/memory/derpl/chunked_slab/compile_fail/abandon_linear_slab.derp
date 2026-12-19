@@ -1,0 +1,5 @@
+import lib.{ LinearChunkedSlab };
+
+// DL3101
+@max_stack(4096)
+fn abandon(own owner: LinearChunkedSlab[u64]) {}

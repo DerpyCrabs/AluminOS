@@ -1,0 +1,415 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import wire.{ Address, decode, encode, parse, BADFD, INVALID, AGAIN, INET, UNIX, STREAM, ipv4 };
+import socket.{ Cred };
+import queue.{ Received, result };
+import table.{ Table };
+
+static NET: IrqLinearOrderedMutex[Table, 1] = IrqLinearOrderedMutex::[Table, 1].new(Table.new());
+
+@export("C")
+pub fn lns_decode(src: Slice[u8], inout addr: Address) -> i64 {
+    addr = try decode(src) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn lns_encode(addr: Address, dst: MutSlice[u8]) -> i64 {
+    return encode(addr, dst);
+}
+
+@export("C")
+pub fn lns_rights(control: Slice[u8], fds: MutSlice[u64]) -> i64 {
+    return parse(control, fds);
+}
+
+@export("C")
+pub fn lns_socket(family: u32, ty: u32, protocol: u32, who: Cred) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            if family == UNIX && protocol > 1 { return -93; }
+            return t.open(family, ty, who);
+        });
+}
+
+@export("C")
+pub fn lns_socketpair(family: u32, ty: u32, who: Cred, pair: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            return t.pair(family, ty, who, pair);
+        });
+}
+
+@export("C")
+pub fn lns_bind(id: u64, addr: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.bind(i, addr);
+        });
+}
+
+@export("C")
+pub fn lns_unlink(addr: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            return t.unlink(addr);
+        });
+}
+
+@export("C")
+pub fn lns_listen(id: u64, backlog: i32, who: Cred) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.listen(i, backlog, who);
+        });
+}
+
+// EINPROGRESS starts one worker request. For blocking descriptors use
+// lns_connect_status after each wake without submitting another request.
+@export("C")
+pub fn lns_connect(id: u64, addr: Slice[u8], who: Cred) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.connect(i, addr, who);
+        });
+}
+
+@export("C")
+pub fn lns_connect_status(id: u64, elapsed_ns: u64, exiting: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            let status = s.tcp.status();
+            if status != AGAIN { return status; }
+            if (s.flags & 0x800) != 0 { return -115; }
+            if exiting { return -4; }
+            if elapsed_ns >= 15000000000 { return -110; }
+            return AGAIN;
+        });
+}
+
+@export("C")
+pub fn lns_should_wait(id: u64, msg_flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            if (t.sockets.at[i].flags & 0x800) != 0 || (msg_flags & 0x40) != 0 { return 0; }
+            return 1;
+        });
+}
+
+@export("C")
+pub fn lns_accept4(id: u64, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.accept(i, flags);
+        });
+}
+
+@export("C")
+pub fn lns_accept(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.accept(i, 0);
+        });
+}
+
+@export("C")
+pub fn lns_getsockname(id: u64, dst: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.name(i, false, dst);
+        });
+}
+
+@export("C")
+pub fn lns_getpeername(id: u64, dst: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.name(i, true, dst);
+        });
+}
+
+@export("C")
+pub fn lns_setsockopt(id: u64, level: u32, key: u32, src: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.sockets.at[i].set(level, key, src);
+        });
+}
+
+@export("C")
+pub fn lns_getsockopt(id: u64, level: u32, key: u32, dst: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.sockets.at[i].get(level, key, dst);
+        });
+}
+
+@export("C")
+pub fn lns_flags(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.sockets.at[i].flags as i64;
+        });
+}
+
+@export("C")
+pub fn lns_nonblock(id: u64, on: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            s.flags &= ~0x800u32;
+            if on { s.flags |= 0x800; }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn lns_poll(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.poll(i);
+        });
+}
+
+@export("C")
+pub fn lns_available(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = t.sockets.at[i];
+            return s.rx.available(s.kind != STREAM) as i64;
+        });
+}
+
+@export("C")
+pub fn lns_next(after: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            var best = 0u64;
+            for i in 0usize..t.sockets.len() {
+                let s = t.sockets.at[i];
+                if !s.pending && s.id > after && (best == 0 || s.id < best) { best = s.id; }
+            }
+            return best as i64;
+        });
+}
+
+// Calls never sleep under NET. The caller waits on AGAIN unless O_NONBLOCK
+// or MSG_DONTWAIT applies. sendmsg takes one retained ID per parsed FD on
+// success. A zero-byte packet counts as success. Stream rights require data.
+@export("C")
+pub fn lns_sendmsg(id: u64, data: Slice[u8], addr: Slice[u8], control: Slice[u8], ids: Slice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.write(i, data, addr, control, ids);
+        });
+}
+
+@export("C")
+pub fn lns_sendto(id: u64, data: Slice[u8], addr: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let none = [0u64; 0];
+            return t.write(i, data, addr, "", none[..]);
+        });
+}
+
+@export("C")
+pub fn lns_send(id: u64, data: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let none = [0u64; 0];
+            return t.write(i, data, "", "", none[..]);
+        });
+}
+
+// Supply reserved receiver FD numbers in fds. Install exactly files entries
+// from ids with the returned close-on-exec flag. PEEK borrows IDs, so take
+// another reference under the descriptor gate before allowing any closes.
+@export("C")
+pub fn lns_recvmsg(id: u64, flags: u32, dst: MutSlice[u8], addr: MutSlice[u8], control: MutSlice[u8], fds: Slice[u64], ids: MutSlice[u64]) -> Received can(Alloc, LockLevel <= 1) {
+    return NET.with::[Received](|inout t| {
+            let i = t.lookup(id) ?? return result(BADFD);
+            return t.sockets.at[i].receive(flags, dst, addr, control, fds, ids, inout t.book);
+        });
+}
+
+@export("C")
+pub fn lns_recvfrom(id: u64, flags: u32, dst: MutSlice[u8], addr: MutSlice[u8]) -> Received can(Alloc, LockLevel <= 1) {
+    return NET.with::[Received](|inout t| {
+            let i = t.lookup(id) ?? return result(BADFD);
+            var c = [0u8; 0];
+            let f = [0u64; 0];
+            var files = [0u64; 0];
+            return t.sockets.at[i].receive(flags, dst, addr, c.as_mut_slice(), f[..], files.as_mut_slice(), inout t.book);
+        });
+}
+
+@export("C")
+pub fn lns_recv(id: u64, flags: u32, dst: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            var c = [0u8; 0];
+            var a = [0u8; 0];
+            let f = [0u64; 0];
+            var files = [0u64; 0];
+            return t.sockets.at[i].receive(flags, dst, a.as_mut_slice(), c.as_mut_slice(), f[..], files.as_mut_slice(), inout t.book).result;
+        });
+}
+
+@export("C")
+pub fn lns_shutdown(id: u64, how: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            return t.shutdown(i, how);
+        });
+}
+
+@export("C")
+pub fn lns_close(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            return t.close(id);
+        });
+}
+
+// Count all held references, including unread messages. Drain only the
+// releases after receive or close. Teardown returns both sets together,
+// leaving the table untouched on ENOSPC. IDs can occur more than once.
+@export("C")
+pub fn lns_rights_count() -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            return t.book.count() as i64;
+        });
+}
+
+@export("C")
+pub fn lns_drain(ids: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            return t.book.drain(ids) as i64;
+        });
+}
+
+@export("C")
+pub fn lns_teardown(ids: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            return t.teardown(ids);
+        });
+}
+
+@export("C")
+pub fn lns_ipv4(address: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            t.ip = address;
+            return 0;
+        });
+}
+
+@export("C")
+pub fn lns_tcp_status(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            return s.tcp.status();
+        });
+}
+
+@export("C")
+pub fn lns_tcp_event(id: u64, state: u32, writable: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            if state == 2 && s.family == INET && s.addr.bytes[0] == 0 && s.addr.bytes[1] == 0 && s.addr.bytes[2] == 0 && s.addr.bytes[3] == 0 {
+                s.addr = ipv4(t.ip, s.addr.service);
+            }
+            return s.tcp.event(state, writable, inout s.error);
+        });
+}
+
+@export("C")
+pub fn lns_tcp_output(id: u64, ack: usize, dst: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            return s.tcp.output(ack, dst);
+        });
+}
+
+@export("C")
+pub fn lns_tcp_finish(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            if s.tcp.finish && s.tcp.queued() == 0 { s.tcp.finish = false; return 1; }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn lns_tcp_room(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            if s.tcp.eof { return 0; }
+            return (s.opts.rcv - min(s.opts.rcv, s.rx.size)) as i64;
+        });
+}
+
+@export("C")
+pub fn lns_tcp_input(id: u64, data: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            if s.family == UNIX || s.kind != STREAM { return -95; }
+            if s.tcp.eof { return 0; }
+            let room = s.opts.rcv - min(s.opts.rcv, s.rx.size);
+            let n = min(room, data.len());
+            let files = [0u64; 0];
+            return s.rx.push(data[..n], Address { ..default }, files[..], false, inout t.book);
+        });
+}
+
+// Enumerate requests per socket in increasing ID order. Keep the worker
+// token keyed by (id, query) until completion or socket close. An empty
+// address list encodes a negative answer. Retry allocation failures.
+@export("C")
+pub fn lns_dns_next(id: u64, after: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = t.sockets.at[i];
+            for j in 0usize..s.queries.len() {
+                let key = s.queries.at[j].id;
+                if key > after { return key as i64; }
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn lns_dns_name(id: u64, query: u64, dst: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = t.sockets.at[i];
+            for j in 0usize..s.queries.len() {
+                if s.queries.at[j].id == query { return s.queries.at[j].hostname(dst); }
+            }
+            return -2;
+        });
+}
+
+@export("C")
+pub fn lns_dns_answer(id: u64, query: u64, ips: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return NET.with::[i64](|inout t| {
+            let i = t.lookup(id) ?? return BADFD;
+            let s = inout t.sockets.at[i];
+            for j in 0usize..s.queries.len() {
+                if s.queries.at[j].id == query {
+                    let status = s.queries.at[j].finish(ips, s.dest, inout s.rx, inout t.book);
+                    if status == 0 { if let Some(q) = s.queries.remove(j) { (move q).dispose(); } }
+                    return status;
+                }
+            }
+            return -2;
+        });
+}
+

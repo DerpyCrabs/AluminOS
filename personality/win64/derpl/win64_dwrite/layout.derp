@@ -1,0 +1,273 @@
+import std.alloc.vec.{ Vec };
+import common.{ OK, INVALID, FAIL, SHORT, Count, count, finite, high, low, scalar };
+import style.{ Text, Style, Settings };
+import fonts.{ Catalog };
+import std.core.float.{ f32_from_bits };
+
+struct Resolved { face: usize, file: usize, ascent: f32, below: f32 }
+fn resolve(t: Text, fonts: Catalog, s: Style) -> Option[Resolved] {
+    let i = fonts.best(s.collection, t.name(s.family), s.weight, s.style, usize.MAX, None) ?? return None;
+    let m = fonts.info(i);
+    let scale = s.size / (m.words[0] as f32);
+    let below = (m.words[2] as f32) + ((m.words[3] as i16) as f32);
+    return Some(Resolved { face: i, file: fonts.faces.at[i].file, ascent: (m.words[1] as f32) * scale, below: below * scale });
+}
+struct Glyph {
+    pos: u32, length: u32, id: u16, advance: f32, x: f32, space: bool, newline: bool, tab: bool,
+    span: usize, face: Resolved,
+}
+struct Row {
+    begin: usize, end: usize, start: u32, limit: u32, tail: u32, newline: u32,
+    width: f32, full: f32, x: f32, y: f32, height: f32, baseline: f32,
+}
+@repr(C)
+pub struct Metrics {
+    pub left: f32 = 0.0, pub top: f32 = 0.0, pub width: f32 = 0.0, pub full: f32 = 0.0,
+    pub height: f32 = 0.0, pub max_width: f32 = 0.0, pub max_height: f32 = 0.0,
+    pub depth: u32 = 1, pub lines: u32 = 0,
+}
+@repr(C)
+pub struct LineMetrics { pub length: u32, pub tail: u32, pub newline: u32, pub height: f32, pub baseline: f32, pub trimmed: u32 }
+@repr(C)
+pub struct Cluster { pub advance: f32, pub packed: u32 }
+@repr(C)
+pub struct Hit {
+    pub pos: u32 = 0, pub length: u32 = 0, pub left: f32 = 0.0, pub top: f32 = 0.0, pub width: f32 = 0.0,
+    pub height: f32 = 0.0, pub bidi: u32 = 0, pub text: u32 = 1, pub trimmed: u32 = 0,
+}
+@repr(C)
+pub struct Location {
+    pub status: i32 = 0, pub hit: Hit, pub x: f32 = 0.0, pub y: f32 = 0.0, pub trailing: u32 = 0, pub inside: u32 = 0,
+}
+@repr(C)
+pub struct Run {
+    pub face: usize, pub x: f32, pub y: f32, pub size: f32, pub mode: u32, pub effect: u64,
+    pub pos: u32, pub length: u32, pub first: usize, pub count: usize, pub locale: usize, pub locale_len: usize,
+}
+@repr(C)
+pub struct DrawSize {
+    pub status: i32 = 0, pub runs: usize = 0, pub glyphs: usize = 0, pub units: usize = 0, pub strings: usize = 0,
+}
+fn whitespace(c: u32) -> bool {
+    return (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+    c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+fn aligned(align: u32, available: f32, used: f32) -> f32 {
+    if finite(available) {
+        if align == 1 { return available - used; }
+        if align == 2 { return (available - used) * 0.5; }
+    }
+    return 0.0;
+}
+// Binary long division keeps the exact remainder for fractional tab intervals.
+fn tab_width(x: f32, tab: f32) -> f32 {
+    if !finite(x) { return f32_from_bits(0x7fc00000); }
+    var r = x;
+    var step = tab;
+    while step + step <= r { step += step; }
+    while step >= tab {
+        if r >= step { r -= step; }
+        step *= 0.5;
+    }
+    return tab - r;
+}
+fn rounded_advance(value: f32, scale: f32) -> f32 {
+    let v = value * scale + 0.5;
+    if v >= 4294967296.0 { return 4294967296.0 / scale; }
+    return ((v as u32) as f32) / scale;
+}
+fn hit(l: Row, pos: u32, len: u32, x: f32, width: f32, ox: f32, oy: f32) -> Hit {
+    return Hit { pos: pos, length: len, left: ox + l.x + x, top: oy + l.y, width: width, height: l.height, ..default };
+}
+pub linear struct Cache { glyphs: Vec[Glyph], rows: Vec[Row], pub metrics: Metrics, pub minimum: f32, revision: u64 }
+impl Cache {
+    pub fn new() -> Cache { return Cache { glyphs: Vec::[Glyph].new(), rows: Vec::[Row].new(), metrics: Metrics { ..default }, minimum: 0.0, revision: 0 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Cache { glyphs, rows, metrics: _, minimum: _, revision: _ } = move self;
+        (move glyphs).dispose(); (move rows).dispose();
+    }
+    pub fn invalidate(inout self) { self.revision = 0; }
+    pub fn measure(inout self, t: Text, fonts: Catalog) -> i32 can(Alloc) {
+        if self.revision == fonts.revision && self.revision != 0 { return OK; }
+        self.glyphs.clear(); self.rows.clear();
+        self.minimum = 0.0;
+        let base = resolve(t, fonts, t.base) ?? return INVALID;
+        var face = base;
+        var span = 0usize;
+        var word: f32 = 0.0;
+        var i = 0usize;
+        let cfg = t.settings;
+        while i < t.units.len() {
+            let pos = i as u32;
+            let cp = scalar(t.units.as_slice(), inout i);
+            if cp == 13 && i < t.units.len() && t.units.at[i] == 10 { i += 1; }
+            let newline = cp == 13 || cp == 10 || cp == 0x2028 || cp == 0x2029;
+            let space = whitespace(cp);
+            let current = t.span(pos);
+            let s = t.at(current);
+            if current != span { face = resolve(t, fonts, s) ?? return INVALID; span = current; }
+            let id = fonts.files.at[face.file].index(if cp == 9 { 32u32 } else { cp });
+            var advance: f32 = if newline { 0.0 } else { fonts.files.at[face.file].advance(id, s.size) };
+            if cfg.mode == 1 { advance = rounded_advance(advance, cfg.scale); }
+            if space { word = 0.0; } else { word += advance; self.minimum = high(self.minimum, word); }
+            let g = Glyph { pos: pos, length: (i as u32) - pos, id: id, advance: advance, x: 0.0, space: space, newline: newline, tab: cp == 9, span: span, face: face };
+            try self.glyphs.push(g) else |e| return FAIL;
+        }
+        let status = self.break_lines(cfg, base, i as u32);
+        if status == OK { self.revision = fonts.revision; }
+        return status;
+    }
+    fn break_lines(inout self, cfg: Settings, base: Resolved, length: u32) -> i32 can(Alloc) {
+        var metrics = Metrics { left: f32_from_bits(0x7f7fffff), max_width: cfg.width, max_height: cfg.height, ..default };
+        var begin = 0usize;
+        var align = cfg.align;
+        if cfg.reading == 1 && align < 2 { align = 1 - align; }
+        loop {
+            var end = begin;
+            var boundary = begin;
+            var x: f32 = 0.0;
+            while end < self.glyphs.len() {
+                var g = self.glyphs.at[end];
+                if g.newline { self.glyphs.at[end].x = x; end += 1; break; }
+                if g.tab { g.advance = tab_width(x, cfg.tab); }
+                if cfg.wrap != 1 && cfg.width > 0.0 && finite(cfg.width) && end > begin && x + g.advance > cfg.width && !g.space {
+                    if cfg.wrap != 4 && boundary > begin { end = boundary; break; }
+                    if cfg.wrap != 3 { break; }
+                }
+                g.x = x; self.glyphs.at[end] = g;
+                x += g.advance;
+                end += 1;
+                if g.space { boundary = end; }
+            }
+            var start = length;
+            var limit = length;
+            var newline = 0u32;
+            var full: f32 = 0.0;
+            if begin < end {
+                start = self.glyphs.at[begin].pos;
+                let last = self.glyphs.at[end - 1];
+                limit = last.pos + last.length;
+                if last.newline { newline = last.length; }
+                full = last.x + last.advance;
+            }
+            var tail = limit - start;
+            var width: f32 = 0.0;
+            var baseline: f32 = 0.0;
+            var below: f32 = 0.0;
+            for k in begin..end {
+                let g = self.glyphs.at[k];
+                if !g.space { width = g.x + g.advance; tail = limit - g.pos - g.length; }
+                baseline = high(baseline, g.face.ascent); below = high(below, g.face.below);
+            }
+            if begin == end { baseline = base.ascent; below = base.below; }
+            var height = baseline + below;
+            if cfg.spacing == 1 { height = cfg.line_height; baseline = cfg.baseline; }
+            let left = aligned(align, cfg.width, width);
+            let row = Row { begin: begin, end: end, start: start, limit: limit, tail: tail, newline: newline, width: width, full: full, x: left, y: metrics.height, height: height, baseline: baseline };
+            try self.rows.push(row) else |e| return FAIL;
+            metrics.height += height;
+            metrics.left = low(metrics.left, left); metrics.width = high(metrics.width, width); metrics.full = high(metrics.full, full);
+            begin = end;
+            if begin == self.glyphs.len() && newline == 0 { break; }
+        }
+        metrics.lines = self.rows.len() as u32;
+        metrics.top = aligned(cfg.paragraph, cfg.height, metrics.height);
+        for i in 0usize..self.rows.len() { self.rows.at[i].y += metrics.top; }
+        self.metrics = metrics;
+        return OK;
+    }
+    pub fn lines(self, out: MutSlice[LineMetrics]) -> Count {
+        for i in 0usize..self.rows.len() {
+            if i >= out.len() { break; }
+            let l = self.rows.at[i];
+            out[i] = LineMetrics { length: l.limit - l.start, tail: l.tail, newline: l.newline, height: l.height, baseline: l.baseline, trimmed: 0 };
+        }
+        return count(self.rows.len(), out.len());
+    }
+    pub fn clusters(self, out: MutSlice[Cluster]) -> Count {
+        for i in 0usize..self.glyphs.len() {
+            if i >= out.len() { break; }
+            let g = self.glyphs.at[i];
+            var flags = 0u32;
+            if g.space || i + 1 == self.glyphs.len() { flags = 1; }
+            if g.space && !g.newline { flags |= 2; }
+            if g.newline { flags |= 4; }
+            out[i] = Cluster { advance: g.advance, packed: g.length | (flags << 16) };
+        }
+        return count(self.glyphs.len(), out.len());
+    }
+    pub fn locate(self, point: bool, x: f32, y: f32, pos: u32, trailing: bool) -> Location {
+        var r = 0usize;
+        while r + 1 < self.rows.len() {
+            let row = self.rows.at[r];
+            if (point && y < row.y + row.height) || (!point && pos < row.limit) { break; }
+            r += 1;
+        }
+        let l = self.rows.at[r];
+        var result = Location { hit: hit(l, l.limit, 0, l.full, 0.0, 0.0, 0.0), x: l.x + l.full, y: l.y, ..default };
+        if y >= l.y && y < l.y + l.height && x >= l.x && x < l.x + l.full { result.inside = 1; }
+        for i in l.begin..l.end {
+            let g = self.glyphs.at[i];
+            if point {
+                if !(x < l.x + g.x + g.advance) && i + 1 < l.end { continue; }
+                if x >= l.x + g.x + g.advance * 0.5 { result.trailing = 1; }
+            } else if pos >= g.pos + g.length { continue; }
+            result.hit = hit(l, g.pos, g.length, g.x, g.advance, 0.0, 0.0);
+            let offset = if trailing { g.x + g.advance } else { g.x };
+            result.x = l.x + offset;
+            break;
+        }
+        return result;
+    }
+    pub fn range(self, pos: u32, len: u32, ox: f32, oy: f32, out: MutSlice[Hit]) -> Count {
+        let end = saturating_add(pos, len);
+        var n = 0usize;
+        for i in 0usize..self.rows.len() {
+            let l = self.rows.at[i];
+            if len == 0 || pos >= l.limit || end <= l.start { continue; }
+            var a = l.begin;
+            var b = l.end;
+            while a < b && self.glyphs.at[a].pos + self.glyphs.at[a].length <= pos { a += 1; }
+            while b > a && self.glyphs.at[b - 1].pos >= end { b -= 1; }
+            if a == b { continue; }
+            let first = self.glyphs.at[a];
+            let last = self.glyphs.at[b - 1];
+            if n < out.len() { out[n] = hit(l, first.pos, last.pos + last.length - first.pos, first.x, last.x + last.advance - first.x, ox, oy); }
+            n += 1;
+        }
+        return count(n, out.len());
+    }
+    // A single call copies every run and its backing data before any renderer callback.
+    pub fn draw(self, t: Text, ox: f32, oy: f32, runs: MutSlice[Run], ids: MutSlice[u16], advances: MutSlice[f32], map: MutSlice[u16], strings: MutSlice[u16]) -> DrawSize {
+        var n = DrawSize { units: t.units.len(), strings: t.units.len(), ..default };
+        if map.len() < n.units || strings.len() < n.units { n.status = SHORT; }
+        if n.status == OK { for i in 0usize..n.units { strings[i] = t.units.at[i]; map[i] = 0; } }
+        for i in 0usize..self.rows.len() {
+            let l = self.rows.at[i];
+            var j = l.begin;
+            while j < l.end {
+                let first = self.glyphs.at[j];
+                if first.newline { break; }
+                let s = t.at(first.span);
+                let locale = t.name(s.locale);
+                let begin = j;
+                while j < l.end && j - begin < 4096 && self.glyphs.at[j].span == first.span && !self.glyphs.at[j].newline { j += 1; }
+                let last = self.glyphs.at[j - 1];
+                let size = j - begin;
+                if n.runs >= runs.len() || n.glyphs + size > ids.len() || n.glyphs + size > advances.len() || n.strings + locale.len() > strings.len() { n.status = SHORT; }
+                if n.status == OK {
+                    runs[n.runs] = Run { face: first.face.face, x: ox + l.x + first.x, y: oy + l.y + l.baseline, size: s.size, mode: t.settings.mode, effect: s.effect,
+                        pos: first.pos, length: last.pos + last.length - first.pos, first: n.glyphs, count: size, locale: n.strings, locale_len: locale.len() };
+                    for k in 0usize..locale.len() { strings[n.strings + k] = locale[k]; }
+                    for k in 0usize..size {
+                        let g = self.glyphs.at[begin + k];
+                        ids[n.glyphs + k] = g.id; advances[n.glyphs + k] = g.advance;
+                        for u in 0usize..(g.length as usize) { map[(g.pos as usize) + u] = k as u16; }
+                    }
+                }
+                n.glyphs += size; n.runs += 1; n.strings += locale.len();
+            }
+        }
+        return n;
+    }
+}

@@ -1,8 +1,5 @@
 //! Native TLS fixture evidence, composed with the existing display classifier.
 use std::{fs, io, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-pub const CPU: &str = "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce";
-pub const SMP_CPU:&str="Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce";
-pub const DEVICE: &str = "virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=";
 pub const MODULES: [(&str, &str); 3] = [("boot-time", "aluminos-time-v1"), ("https-root.der", "aluminos-https-root-v1"), ("https-nonce", "aluminos-https-nonce-v1")];
 pub fn valid_nonce(nonce: &str) -> bool {
     nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -52,124 +49,59 @@ pub fn write_modules(directory: &Path, fat: &Path) -> io::Result<()> {
     fs::write(fat.join("https-root.der"), root)?;
     fs::write(fat.join("https-nonce"), nonce)
 }
-pub const SPEEDOMETER_ROOT: &str = "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0";
-pub const SPEEDOMETER_REVISION: &str = "67c14ad5dc159daa71b48d3a5a6d354edd87d7b2";
-pub const SPEEDOMETER_MANIFEST: &str = "72aaeb45e871aacc65a3cc062254be8f6c23a4cb5f8e201f86292d18b8415c2f";
-pub const SPEEDOMETER_SHARED_MANIFEST: &str = "2e4bafb8ad4ff50289f08294c0ac8c70cc197c8fd38a20da9613fe151d5ac2dd";
-pub const SPEEDOMETER_URL: &str = "https://aluminos.test/speedometer/";
-pub fn speedometer_ready(value:&serde_json::Value,pid:u32)->bool {
-    value["pid"].as_u64()==Some(pid.into()) && value["root"]==SPEEDOMETER_ROOT
-        && value["revision"]==SPEEDOMETER_REVISION && value["manifest_sha256"]==SPEEDOMETER_MANIFEST
-        && value["files"]==563 && value["bind"]=="127.0.0.1:8443"
-        && value["max_clients"]==4 && value["timeout_seconds"]==10
-        && value["shared_files"]==1 && value["shared_manifest_sha256"]==SPEEDOMETER_SHARED_MANIFEST
+pub struct Fixture {
+    child: Child,
+    directory: PathBuf,
 }
-pub struct Fixture { child: Child, directory: PathBuf }
 impl Fixture {
-    pub fn start(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve") }
-    /// Browser may execute a long cooperative engine turn during TLS. Keep the
-    /// real peer handshake bounded by the existing30s guest connection budget;
-    /// the independent450s whole-browser clock/lifecycle gate remains unchanged.
-    pub fn start_browser(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_browser") }
-    pub fn start_audio(directory:&Path)->io::Result<Self>{
-        let codec=match std::env::var("ALUMINOS_AUDIO_CODEC") {
-            Ok(value)=>value,Err(std::env::VarError::NotPresent)=>"wav".into(),
-            Err(error)=>return Err(io::Error::other(error)),
-        };
-        if !matches!(codec.as_str(),"wav"|"flac") {return Err(io::Error::other("audio codec must be wav or flac"));}
-        fs::write(directory.join("audio-codec"),format!("{codec}\n"))?;
-        fs::write(directory.join("native-tone.flac"),include_bytes!("../fixtures/native-tone.flac"))?;
-        Self::start_mode(directory,"serve_audio")
-    }
-    pub fn start_video(directory:&Path)->io::Result<Self>{
-        fs::write(directory.join("native-motion.mp4"),include_bytes!("../fixtures/native-motion.mp4"))?;
-        Self::start_mode(directory,"serve_video")
-    }
-    pub fn start_desktop_media(directory:&Path,origin:&str)->io::Result<Self>{
-        crate::desktop_media::validate_origin(origin).map_err(io::Error::other)?;
-        Self::start_mode_origin(directory,"serve_desktop_media",Some(crate::desktop_media::ORIGIN))
-    }
-    pub fn start_stress(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_stress") }
-    pub fn start_worker(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_worker") }
-    fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {Self::start_mode_origin(directory,mode,None)}
-    fn start_mode_origin(directory:&Path,mode:&str,origin:Option<&str>)->io::Result<Self>{
+    pub fn start(directory: &Path) -> io::Result<Self> {
         let ready = directory.join("ready");
-        if ready.exists() { return Err(io::Error::other("fixture directory already used")); }
-        let mut command=Command::new("python3");
-        command.args(["-c", include_str!("../https_fixture.py"), mode]).arg(directory);
-        if directory.join("ext4-profile-phase").exists(){
-            fs::write(directory.join("ext4_profile.py"),include_bytes!("../ext4_profile.py"))?;
-            command.env("PYTHONPATH",directory);
+        if ready.exists() {
+            return Err(io::Error::other("fixture directory already used"));
         }
-        if matches!(mode,"serve_audio"|"serve_video") {command.env_remove("ALUMINOS_DERP_ORIGIN");}
-        if let Some(origin)=origin {command.env_remove("ALUMINOS_DERP_ORIGIN").env("ALUMINOS_DERP_ORIGIN",origin);}
-        let child = command.stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
-            .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
-        let mut fixture = Self { child, directory: directory.to_owned() };
-        let started = Instant::now();
-        loop {
-            if fixture.child.try_wait()?.is_some() { return Err(io::Error::other("HTTPS fixture exited before readiness; see server.stderr.log")); }
-            if fs::read_to_string(&ready).ok().as_deref() == Some(&format!("{}\n", fixture.child.id())) { return Ok(fixture); }
-            if started.elapsed() > Duration::from_secs(5) { return Err(io::Error::other("HTTPS fixture readiness timeout")); }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    /// Owned official static server; authenticates all upstream bytes before bind.
-    pub fn start_speedometer(server: &Path, directory: &Path) -> io::Result<Self> {
-        if fs::read(server)? != include_bytes!("../../toolchains/speedometer-2.0/server.py") {
-            return Err(io::Error::other("Speedometer server source changed since harness build"));
-        }
-        let root = Path::new(SPEEDOMETER_ROOT);
-        let ready = directory.join("ready.json");
-        if ready.exists() { return Err(io::Error::other("Speedometer log directory already used")); }
-        fs::copy(server,directory.join("speedometer-server.py"))?;
-        for name in ["prepared.json","files.sha256","shared-files.sha256"] {
-            fs::copy(root.parent().unwrap().join(name),directory.join(name))?;
-        }
-        let page_load = std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1");
-        let deadline_trace = std::env::var("ALUMINOS_DEADLINE_TRACE").ok().as_deref() == Some("1");
-        fs::write(directory.join("speedometer-config.json"),serde_json::to_vec_pretty(&serde_json::json!({
-            "url":SPEEDOMETER_URL,"root":SPEEDOMETER_ROOT,"revision":SPEEDOMETER_REVISION,
-            "version":"2.0","enabled_suites":16,"total_steps":480,"start":"physical Start Test button",
-            "iterations":10,"iterations_source":"unmodified upstream default",
-            "default_timeout_seconds":120,"outcome":"unverified","server":server,"blank_page":page_load,
-            "diagnostic_deadline_trace":deadline_trace,"official_score_eligible":!deadline_trace,
-            "argv":[root,directory,directory]}))?)?;
-        let pin = Command::new("sha256sum").arg(server).output()?;
-        if !pin.status.success() { return Err(io::Error::other("server source hashing failed")); }
-        fs::write(directory.join("speedometer-server.sha256"),pin.stdout)?;
         let mut command = Command::new("python3");
-        command.arg(server).arg(root).arg(directory).arg(directory);
-        if page_load { command.arg("--blank-page"); }
-        if deadline_trace { command.arg("--deadline-trace"); }
+        command
+            .args(["-c", include_str!("../https_fixture.py"), "serve"])
+            .arg(directory);
         let child = command
-            .stdin(Stdio::null()).stdout(fs::File::create(directory.join("server.stdout.log"))?)
-            .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
-        let mut fixture = Self { child,directory:directory.to_owned() };
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(directory.join("requests.log"))?)
+            .stderr(fs::File::create(directory.join("server.stderr.log"))?)
+            .spawn()?;
+        let mut fixture = Self {
+            child,
+            directory: directory.to_owned(),
+        };
         let started = Instant::now();
         loop {
-            if fixture.child.try_wait()?.is_some() { return Err(io::Error::other("Speedometer server exited before authentication/readiness; see server.stderr.log")); }
-            if let Ok(bytes) = fs::read(&ready) {
-                if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if !speedometer_ready(&record,fixture.child.id())
-                        || record["diagnostic_deadline_trace"].as_bool()!=Some(deadline_trace) {
-                        return Err(io::Error::other("Speedometer readiness identity mismatch"));
-                    }
-                    fs::write(directory.join("speedometer-verification.json"),bytes)?;
-                    return Ok(fixture);
-                }
+            if fixture.child.try_wait()?.is_some() {
+                return Err(io::Error::other(
+                    "HTTPS fixture exited before readiness; see server.stderr.log",
+                ));
             }
-            if started.elapsed() > Duration::from_secs(5) { return Err(io::Error::other("Speedometer authentication/readiness timeout")); }
+            if fs::read_to_string(&ready).ok().as_deref()
+                == Some(&format!("{}\n", fixture.child.id()))
+            {
+                return Ok(fixture);
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                return Err(io::Error::other("HTTPS fixture readiness timeout"));
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
     pub fn evidence(&mut self) -> io::Result<String> {
-        if self.child.try_wait()?.is_some() { return Err(io::Error::other("HTTPS fixture exited during guest")); }
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("HTTPS fixture exited during guest"));
+        }
         fs::read_to_string(self.directory.join("requests.log"))
     }
 }
 impl Drop for Fixture {
-    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 pub const CLOCK_BUDGET_SECONDS: u64 = 300;

@@ -61,24 +61,50 @@ impl<const N:usize> Arena<N> {
             let hole=self.free[i].ok_or("owned free metadata")?;
             let Some(start)=aligned(hole.start) else {continue;};
             let Some(end)=start.checked_add(bytes).filter(|end|*end<=hole.end) else {continue;};
-            let prefix=start!=hole.start;
-            let suffix=end!=hole.end;
-            if prefix && suffix && !self.prepare_slot() {continue;}
-            match (prefix,suffix) {
-                (false,false)=>self.remove(i),
-                (true,false)=>self.free[i]=Some(Span{start:hole.start,end:start}),
-                (false,true)=>self.free[i]=Some(Span{start:end,end:hole.end}),
-                (true,true)=>{
-                    for at in (i+1..self.count).rev(){self.free[at+1]=self.free[at];}
-                    self.free[i]=Some(Span{start:hole.start,end:start});
-                    self.free[i+1]=Some(Span{start:end,end:hole.end});
-                    self.count+=1;
-                }
-            }
-            return Ok(Span{start,end});
+            if self.carve(i, hole, start, end) { return Ok(Span { start, end }); }
         }
         let start=aligned(self.next).ok_or("owned window exhausted")?;
         let end=start.checked_add(bytes).filter(|end|*end<=self.end).ok_or("owned window exhausted")?;
+        self.advance(start, end)
+    }
+    pub(super) fn reserve_exact(&mut self, address: u64, bytes: u64) -> Result<Span, &'static str> {
+        if bytes == 0 || (address | bytes | self.start | self.end) & 4095 != 0
+            || self.start >= self.end || address < self.start {
+            return Err("owned exact reservation geometry");
+        }
+        let end = address.checked_add(bytes).filter(|&end| end <= self.end)
+            .ok_or("owned window exhausted")?;
+        if address >= self.next {
+            return self.advance(address, end);
+        }
+        for i in 0..self.count {
+            let hole = self.free[i].ok_or("owned free metadata")?;
+            if hole.start > address { break; }
+            if end <= hole.end {
+                if !self.carve(i, hole, address, end) {
+                    return Err("owned exact metadata allocation");
+                }
+                return Ok(Span { start: address, end });
+            }
+        }
+        Err("owned exact range unavailable")
+    }
+    fn carve(&mut self, i: usize, hole: Span, start: u64, end: u64) -> bool {
+        match (start != hole.start, end != hole.end) {
+            (false, false) => self.remove(i),
+            (true, false) => self.free[i] = Some(Span { start: hole.start, end: start }),
+            (false, true) => self.free[i] = Some(Span { start: end, end: hole.end }),
+            (true, true) => {
+                if !self.prepare_slot() { return false; }
+                self.free.copy_within(i + 1..self.count, i + 2);
+                self.free[i] = Some(Span { start: hole.start, end: start });
+                self.free[i + 1] = Some(Span { start: end, end: hole.end });
+                self.count += 1;
+            }
+        }
+        true
+    }
+    fn advance(&mut self, start: u64, end: u64) -> Result<Span, &'static str> {
         if start!=self.next {
             if !self.prepare_slot() {return Err("owned alignment metadata allocation");}
             self.free[self.count]=Some(Span{start:self.next,end:start});
@@ -128,5 +154,50 @@ impl<const N:usize> Arena<N> {
     fn remove(&mut self,at:usize) {
         for i in at+1..self.count {self.free[i-1]=self.free[i];}
         self.count-=1;self.free[self.count]=None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PAGE: u64 = 4096;
+
+    #[test]
+    fn exact_tail_hole_split_and_coalescing() {
+        let mut arena = Arena::<2>::new(PAGE, 10 * PAGE);
+        let tail = arena.reserve_exact(8 * PAGE, 2 * PAGE).unwrap();
+        let mid = arena.reserve_exact(3 * PAGE, 2 * PAGE).unwrap();
+        assert_eq!((mid.start(), mid.end()), (3 * PAGE, 5 * PAGE));
+        let right = arena.reserve_exact(5 * PAGE, 3 * PAGE).unwrap();
+        let left = arena.reserve(2 * PAGE).unwrap();
+        assert_eq!(left.start(), PAGE);
+        for span in [left, right, mid] { assert!(arena.release(span).unwrap()); }
+        let whole = arena.reserve_exact(PAGE, 7 * PAGE).unwrap();
+        assert!(arena.release(whole).unwrap());
+        assert!(arena.release(tail).unwrap());
+        assert_eq!(arena.next, PAGE);
+        assert_eq!(arena.count, 0);
+    }
+
+    #[test]
+    fn exact_errors_preserve_holes_and_tail() {
+        let mut arena = Arena::<1>::new(PAGE, 10 * PAGE);
+        let live = arena.reserve_exact(5 * PAGE, 2 * PAGE).unwrap();
+        for (start, bytes) in [
+            (0, PAGE), (PAGE + 1, PAGE), (PAGE, 0), (PAGE, PAGE + 1),
+            (10 * PAGE, PAGE), (u64::MAX - PAGE + 1, PAGE),
+            (5 * PAGE, PAGE), (4 * PAGE, 2 * PAGE), (6 * PAGE, 3 * PAGE),
+            (2 * PAGE, PAGE), (8 * PAGE, PAGE),
+        ] {
+            assert!(arena.reserve_exact(start, bytes).is_err());
+            assert_eq!(arena.next, live.end());
+            assert_eq!(&arena.free[..], &[Some(Span { start: PAGE, end: live.start() })]);
+        }
+        let first = arena.reserve_exact(PAGE, PAGE).unwrap();
+        let last = arena.reserve_exact(4 * PAGE, PAGE).unwrap();
+        assert!(arena.release(first).unwrap());
+        assert!(arena.release(last).unwrap());
+        assert!(arena.release(live).unwrap());
+        assert_eq!(arena.reserve_exact(PAGE, 9 * PAGE).unwrap().end(), 10 * PAGE);
     }
 }

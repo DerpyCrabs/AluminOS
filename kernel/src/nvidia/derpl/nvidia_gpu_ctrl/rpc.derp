@@ -1,0 +1,264 @@
+import wire.{ r, q, w, put, copy, blank, zero, dma, BOUNDS, ADDRESS, PACKET, SEQUENCE, BUSY, LIMIT };
+
+// A bounded host-side checksum for comparing two copies of a slot. R615 has no
+// checksum word. Neither the wire bytes nor firmware acceptance depend on this.
+@export("C")
+pub fn nvctrl_checksum(b: Slice[u8]) -> u32
+ensures(b.len() != 0 || result == 0) {
+    if b.len() == 0 { return 0; }
+    var crc = u32.MAX;
+    for i in 0usize..b.len() {
+        crc ^= b[i] as u32;
+        for j in 0usize..8usize { crc = (crc >> 1) ^ (0xedb88320u32 & (0u32 -% (crc & 1))); }
+    }
+    return ~crc;
+}
+
+@export("C")
+pub fn nvctrl_slot(length: u32) -> usize
+ensures((result != 0) == (length >= 56 && length <= 4096))
+ensures(result == 0 || (result <= 4096 && (result & 1) == 0 && (result == (length as usize) || result == (length as usize) + 1))) {
+    if length < 56 || length > 4096 { return 0; }
+    return ((length as usize) + 1) & ~1usize;
+}
+
+fn envelope(out: MutSlice[u8], total: u32, vendor: u32)
+requires(out.len() == 4096 && total >= 56 && total <= 4096) {
+    zero(out);
+    w(out, 0, 0x4d435450); w(out, 4, total); w(out, 8, 0xc0000001); w(out, 12, vendor); w(out, 16, total - 24);
+}
+@export("C")
+pub fn nvctrl_init(pci: u32, subsystem: u32, rev: u32, bdf: u64, out: MutSlice[u8]) -> u32
+ensures((result == 0) == (out.len() == 4096)) {
+    if out.len() != 4096 { return BOUNDS; }
+    envelope(out, 288, 0x2610de7e);
+    w(out, 24, 0x10001); w(out, 28, 224); put(out, 32, 1); w(out, 40, 49152);
+    w(out, 64, 1); w(out, 68, pci); w(out, 72, 2); w(out, 76, subsystem); w(out, 80, 3); w(out, 84, rev);
+    w(out, 88, 16); w(out, 92, 0x88000); w(out, 96, 17); w(out, 100, 4096); w(out, 104, 0x70); w(out, 108, 1);
+    w(out, 112, 0x71); w(out, 120, 0x78); w(out, 124, 4096);
+    put(out, 128, 0x120001020); put(out, 136, bdf); put(out, 144, 0x120001000); put(out, 152, 2);
+    put(out, 160, 0x120001001); put(out, 168, 2); put(out, 176, 0x120001032); put(out, 184, 0x7fffffffffff);
+    put(out, 192, 0x300000040);
+    put(out, 200, 0x1430003070); copy(out, 208, "RMSecBusResetEnable"); put(out, 232, 0x100003071);
+    put(out, 240, 0x1630003070); copy(out, 248, "RMForcePcieConfigSave"); put(out, 272, 0x100003071);
+    put(out, 280, 0x100001110); return 0;
+}
+@export("C")
+pub fn nvctrl_suspend(seq: u64, out: MutSlice[u8]) -> u32
+ensures((result == 0) == (seq != 0 && (seq >> 63) == 0 && out.len() == 4096)) {
+    if seq == 0 || (seq >> 63) != 0 { return SEQUENCE; }
+    if out.len() != 4096 { return BOUNDS; }
+    envelope(out, 72, 0x2610de7e); w(out, 24, 0x10004); w(out, 28, 8); put(out, 32, seq); return 0;
+}
+
+fn header(out: MutSlice[u8], function: u32, seq: u32, n: usize, continuation: bool)
+requires(out.len() == 4096 && n <= 4040) {
+    envelope(out, 56u32 + (n as u32), 0x2510de7e);
+    w(out, 24, 0x03000000); w(out, 28, 0x43505256); w(out, 32, 32u32 + (n as u32)); w(out, 36, function);
+    if !continuation { w(out, 40, u32.MAX); w(out, 44, u32.MAX); }
+    w(out, 48, seq);
+}
+@repr(C)
+pub struct Object { pub seq: u32, pub client: u32, pub parent: u32, pub handle: u32, pub class_id: u32 }
+fn identity(out: MutSlice[u8], obj: Object)
+requires(out.len() == 4096) {
+    w(out, 56, obj.client); w(out, 60, obj.parent); w(out, 64, obj.handle);
+}
+fn alloc_header(out: MutSlice[u8], obj: Object, class_id: u32, n: usize)
+requires(out.len() == 4096 && n <= 4008) {
+    header(out, 103, obj.seq, 32usize + n, false); identity(out, obj); w(out, 68, class_id); w(out, 76, n as u32);
+}
+
+// For 76, parent identifies the object and handle carries the control command.
+// Use nvctrl_record for continuation framing with checked sequence advance.
+@export("C")
+pub fn nvctrl_raw(function: u32, seq: u32, data: Slice[u8], out: MutSlice[u8]) -> u32
+ensures(result != 0 || (seq > 0 && out.len() == 4096 && data.len() <= 4040)) {
+    if out.len() != 4096 || seq == 0 || data.len() > 4040 { return BOUNDS; }
+    header(out, function, seq, data.len(), false);
+    copy(out, 56, data);
+    return 0;
+}
+
+@export("C")
+pub fn nvctrl_request(function: u32, obj: Object, data: Slice[u8], out: MutSlice[u8]) -> u32
+ensures(result != 0 || (obj.seq > 0 && out.len() == 4096 && data.len() <= 4040 && (function != 76 || data.len() <= 4000) && (function != 103 || data.len() <= 4008) && (function != 10 || data.len() == 0))) {
+    if out.len() != 4096 || obj.seq == 0 || data.len() > 4040 { return BOUNDS; }
+    if function == 103 {
+        if data.len() > 4008 { return BOUNDS; }
+        alloc_header(out, obj, obj.class_id, data.len()); copy(out, 88, data);
+    } else if function == 10 {
+        if data.len() != 0 { return BOUNDS; }
+        header(out, 10, obj.seq, 16, false); identity(out, obj);
+    } else if function == 76 {
+        if data.len() > 4000 { return BOUNDS; }
+        header(out, 76, obj.seq, 40usize + data.len(), false); identity(out, obj); w(out, 72, data.len() as u32); copy(out, 96, data);
+    } else {
+        header(out, function, obj.seq, data.len(), false); copy(out, 56, data);
+    }
+    return 0;
+}
+
+pub fn kind_ok(kind: u32) -> bool
+ensures(result == (kind == 0 || kind == 8 || (kind >= 10 && kind <= 14))) { return kind == 0 || kind == 8 || (kind >= 10 && kind <= 14); }
+@export("C")
+pub fn nvctrl_memory(obj: Object, ram: bool, base: u64, bytes: u64, kind: u32, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (obj.seq > 0 && out.len() == 4096 && bytes > 0 && base <= LIMIT && bytes <= LIMIT - base && ((base | bytes) & 4095) == 0)) {
+    if ram {
+        if !dma(base, bytes) { return ADDRESS; }
+        if kind != 0 || bytes > 65536 || (bytes & 4095) != 0 { return BOUNDS; }
+    } else if !kind_ok(kind) || ((base | bytes) & 65535) != 0 || bytes == 0 || base > LIMIT || bytes > LIMIT - base { return BOUNDS; }
+    if out.len() != 4096 || obj.seq == 0 { return BOUNDS; }
+    header(out, 4, obj.seq, 64, false); identity(out, obj);
+    if ram { w(out, 68, 0x81); w(out, 72, 0x101000); } else { w(out, 68, 0x82); w(out, 72, 0x10200); }
+    w(out, 80, kind); put(out, 88, bytes); w(out, 96, 1); w(out, 104, 65536); put(out, 112, base >> 12); return 0;
+}
+
+@repr(C)
+pub struct ChannelAllocation {
+    pub context: u32, pub engine: u32, pub instance: u64, pub userd: u64, pub methods: u64, pub bytes: u64, pub fifo: u64,
+}
+fn descriptor(out: MutSlice[u8], at: usize, base: u64, size: u64, space: u32, cache: u32)
+requires(out.len() == 4096 && at <= 4072) {
+    put(out, at, base); put(out, at + 8, size); w(out, at + 16, space); w(out, at + 20, cache);
+}
+@export("C")
+pub fn nvctrl_channel(obj: Object, a: ChannelAllocation, owned_copy: bool, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (obj.seq > 0 && out.len() == 4096 && a.instance != a.userd && a.bytes > 0 && a.bytes <= 1048576 && (!owned_copy || a.engine == 11))) {
+    if !dma(a.instance, 4096) || !dma(a.userd, 4096) || !dma(a.methods, a.bytes) || !dma(a.fifo, 4096) { return ADDRESS; }
+    if a.engine != 1 && a.engine != 11 && (a.engine < 19 || a.engine >= 27) { return PACKET; }
+    if owned_copy && (a.engine != 11 || a.fifo != 0x220000) { return PACKET; }
+    if a.instance > 0x1ffffff000 || a.userd > 0x1ffffff000 || a.instance == a.userd || a.bytes > 1048576 { return ADDRESS; }
+    if obj.seq == 0 || out.len() != 4096 { return BOUNDS; }
+    alloc_header(out, obj, 0xc56f, 376);
+    put(out, 96, a.fifo); w(out, 104, 512); w(out, 108, if owned_copy { 0x200120u32 } else { 0x2001a0u32 });
+    w(out, 112, a.context); w(out, 224, a.engine); w(out, 232, 1); w(out, 340, 0x16);
+    descriptor(out, 240, a.instance, 4096, 2, 1); descriptor(out, 288, a.instance, 512, 2, 1);
+    descriptor(out, 264, a.userd, 512, 2, 1); descriptor(out, 312, a.methods, a.bytes, 1, 0); return 0;
+}
+
+@repr(C)
+pub struct Reply { pub error: u32 = 0, pub status: u32 = 0, pub bytes: usize = 0 }
+fn err(code: u32) -> Reply
+ensures(result.error == code && result.status == 0 && result.bytes == 0) { return Reply { error: code, ..default }; }
+
+@export("C")
+pub fn nvctrl_reply(b: Slice[u8], gmc: bool, command: u32, seq: u64) -> Reply
+ensures(result.error != 0 || (result.bytes <= b.len() && b.len() - result.bytes >= 56)) {
+    let start = if gmc { 64usize } else { 56usize };
+    if b.len() < start { return err(BOUNDS); }
+    let n = r(b, 4) as usize;
+    if n < start || n > b.len() { return err(BOUNDS); }
+    if r(b, 0) != 0x4d435450 || r(b, 8) != 0xc0000001 || (r(b, 16) as usize) != n - 24 || r(b, 20) != 0 { return err(PACKET); }
+    if gmc {
+        if r(b, 12) != 0x2610de7e || (r(b, 28) as usize) != n - 64 || !blank(b[44..64]) || command > 0xffffff || r(b, 24) != (command | 0x1000000) { return err(PACKET); }
+        if q(b, 32) != seq { return err(SEQUENCE); }
+    } else {
+        if r(b, 12) != 0x2510de7e || r(b, 24) != 0x03000000 || r(b, 28) != 0x43505256 || r(b, 32) != r(b, 16) || r(b, 36) != command || r(b, 52) != 0 { return err(PACKET); }
+        if (r(b, 48) as u64) != seq { return err(SEQUENCE); }
+    }
+    return Reply { status: r(b, 40), bytes: n - start, ..default };
+}
+
+@export("C")
+pub fn nvctrl_object(b: Slice[u8], request: Slice[u8]) -> Reply
+ensures(result.error != 0 || (request.len() == 4096 && result.bytes <= b.len() && b.len() - result.bytes >= 56)) {
+    if request.len() != 4096 { return err(BOUNDS); }
+    let f = r(request, 36);
+    var reply = nvctrl_reply(b, false, f, r(request, 48) as u64);
+    if reply.error != 0 || (reply.status != 0 && reply.bytes == 0) { return reply; }
+    if f == 4 { if reply.bytes != 0 { return err(PACKET); } return reply; }
+    if f != 103 && f != 10 && f != 76 { return err(PACKET); }
+    let id = if f == 103 { 16usize } else { 12usize };
+    if reply.bytes < id + 4 { return err(PACKET); }
+    for i in 56usize..(56usize + id) { if b[i] != request[i] { return err(PACKET); } }
+    if f == 103 && (reply.bytes < 32 || r(b, 76) != r(request, 76) || reply.bytes != 32usize + (r(request, 76) as usize)) { return err(BOUNDS); }
+    if f == 76 && (reply.bytes < 40 || r(b, 72) != r(request, 72) || reply.bytes != 40usize + (r(request, 72) as usize)) { return err(BOUNDS); }
+    if reply.status == 0 { reply.status = r(b, 56usize + id); }
+    return reply;
+}
+
+fn count(n: usize) -> u32
+requires(n <= 16384)
+ensures(result > 0 && result <= 5 && ((result - 1) as usize) * 4040 < n + 40 && (result as usize) * 4040 >= n + 40) {
+    return ((n + 4079) / 4040) as u32;
+}
+
+@export("C")
+pub fn nvctrl_count(n: usize) -> u32
+ensures((result == 0) == (n > 16384)) {
+    if n > 16384 { return 0; }
+    return count(n);
+}
+
+@export("C")
+pub fn nvctrl_record(obj: Object, data: Slice[u8], index: u32, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (data.len() <= 16384 && index < 5 && out.len() == 4096 && obj.seq > 0 && obj.seq < u32.MAX - index)) {
+    if data.len() > 16384 || out.len() != 4096 { return BOUNDS; }
+    let records = count(data.len());
+    if obj.seq == 0 || obj.seq > u32.MAX - records || index >= records { return SEQUENCE; }
+    let offset = (index as usize) * 4040;
+    let remaining = data.len() + 40 - offset;
+    let n = if remaining > 4040 { 4040usize } else { remaining };
+    if index == 0 {
+        header(out, 76, obj.seq, n, false); identity(out, obj); w(out, 72, data.len() as u32); copy(out, 96, data[..n - 40]);
+    } else {
+        header(out, 71, obj.seq + index, n, true); copy(out, 56, data[offset - 40..offset - 40 + n]);
+    }
+    return 0;
+}
+
+@repr(C)
+pub struct Control {
+    pub seq: u32 = 0, pub client: u32 = 0, pub object: u32 = 0, pub command: u32 = 0,
+    pub parameters: usize = 0, pub index: u32 = 0, pub received: usize = 0, pub terminal: bool = false,
+}
+
+// error BUSY requests another record. A remote rejection is terminal even with zero payload.
+@export("C")
+pub fn nvctrl_accept(inout c: Control, b: Slice[u8], out: MutSlice[u8]) -> Reply
+ensures(result.error != 0 || result.status != 0 || result.bytes <= out.len()) {
+    if c.terminal { return err(SEQUENCE); }
+    c.terminal = true;
+    if c.parameters > 16384 || out.len() != c.parameters || c.received > c.parameters { return err(BOUNDS); }
+    let records = count(c.parameters);
+    if c.seq == 0 || c.seq > u32.MAX - records || c.index >= records { return err(SEQUENCE); }
+    let first = c.index == 0;
+    if (first && c.received != 0) || (!first && c.received + 40 != (c.index as usize) * 4040) { return err(SEQUENCE); }
+    let reply = nvctrl_reply(b, false, if first { 76u32 } else { 71u32 }, (c.seq + c.index) as u64);
+    if reply.error != 0 || reply.status != 0 { return reply; }
+    var at = 56usize;
+    var capacity = 4040usize;
+    if first {
+        if reply.bytes < 40 { return err(BOUNDS); }
+        if r(b, 56) != c.client || r(b, 60) != c.object || r(b, 64) != c.command { return err(PACKET); }
+        if (r(b, 72) as usize) != c.parameters { return err(BOUNDS); }
+        if r(b, 68) != 0 { return Reply { status: r(b, 68), ..default }; }
+        at = 96; capacity = 4000;
+    }
+    let left = c.parameters - c.received;
+    let expected = if left < capacity { left } else { capacity };
+    if reply.bytes != expected + at - 56 { return err(BOUNDS); }
+    copy(out, c.received, b[at..at + expected]);
+    c.received += expected; c.index += 1;
+    c.terminal = c.received == c.parameters;
+    return Reply { error: if c.terminal { 0u32 } else { BUSY }, bytes: c.received, ..default };
+}
+
+// The queue grant covers exactly one record and the rounded u16 transfer.
+// A zero count means no grant. Caller keeps HEAD/TAIL unchanged until the copy completes.
+@repr(C)
+pub struct Transfer { pub error: u32 = 0, pub offset: usize = 0, pub count: usize = 0, pub next: u32 = 0 }
+@export("C")
+pub fn nvctrl_transfer(head: u32, tail: u32, tx: bool, length: u32) -> Transfer
+ensures(result.error != 0 || (result.count >= 56 && result.count <= 4096 && (result.count & 1) == 0 &&
+    result.offset >= 8192 && result.offset + result.count <= 528384 && (head -% tail) <= 63 &&
+    ((tx && (head -% tail) < 63 && result.next == head +% 1) || (!tx && head != tail && result.next == tail +% 1)))) {
+    let used = head -% tail;
+    if used > 63 { return Transfer { error: 4, ..default }; }
+    if (tx && used == 63) || (!tx && used == 0) { return Transfer { error: BUSY, ..default }; }
+    let n = nvctrl_slot(length);
+    if n == 0 { return Transfer { error: BOUNDS, ..default }; }
+    if tx { return Transfer { offset: 8192usize + ((head % 63) as usize) * 4096, count: n, next: head +% 1, ..default }; }
+    return Transfer { offset: 270336usize + ((tail % 63) as usize) * 4096, count: n, next: tail +% 1, ..default };
+}

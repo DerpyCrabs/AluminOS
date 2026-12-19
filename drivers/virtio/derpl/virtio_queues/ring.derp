@@ -1,0 +1,479 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import layout.{ VqLayout, layout, capacity, offset, advance, distance, index, LIMIT, OK, BUSY, BOUNDS, BACKEND, INVALID, QUEUE };
+
+pub const INIT: u32 = 1u32;
+pub const DIRECT: u32 = 2u32;
+pub const CHAIN: u32 = 3u32;
+pub const POP: u32 = 4u32;
+pub const ARM: u32 = 5u32;
+pub const SUPPRESS: u32 = 6u32;
+const BODY: u32 = 7u32;
+const DEAD: u32 = 8u32;
+
+@repr(C)
+pub struct VqRequest {
+    pub op: u32, pub head: u32 = 0u32, pub len: u32 = 0u32, pub writable: bool = false,
+    pub tail: u32 = 0u32, pub response: u32 = 0u32,
+}
+
+@repr(C)
+pub struct VqDescriptor {
+    pub at: u32 = 0u32, pub low: u32 = 0u32, pub high: u32 = 0u32, pub len: u32 = 0u32,
+    pub flags: u16 = 0u16, pub next: u16 = 0u16,
+}
+
+@repr(C)
+pub struct VqPlan {
+    pub status: u32 = OK, pub op: u32 = 0u32, pub seq: u64 = 0u64,
+    pub head: VqDescriptor, pub tail: VqDescriptor,
+    pub slot: u32 = 0u32, pub value: u32 = 0u32, pub addr: u32 = 0u32, pub next: u32 = 0u32,
+}
+
+@repr(C)
+pub struct VqResult {
+    pub status: u32 = OK, pub pending: bool = false, pub at: u32 = 0u32, pub ticket: u64 = 0u64,
+}
+
+@repr(C)
+pub struct VqState {
+    pub seq: u64 = 0u64, pub completed: u64 = 0u64, pub head: u32 = 0u32, pub len: u32 = 0u32,
+    pub status: u32 = OK, pub available: u32 = 0u32, pub used: u32 = 0u32,
+    pub outstanding: u32 = 0u32, pub free: u32 = u32.MAX, pub size: u32 = 0u32, pub base: u64 = 0u64,
+    pub avail_addr: u64 = 0u64, pub used_addr: u64 = 0u64,
+}
+
+pub linear struct QueueOwner { id: u64 }
+pub linear struct ChainLease { head: u32, tail: u32, limit: u32 }
+pub linear struct Ticket { lease: ChainLease, seq: u64 }
+enum Owner { Vacant, Active(QueueOwner) }
+enum Slot { Free, Tail(u32), Prepared(ChainLease), Inflight(Ticket) }
+
+linear struct Ring {
+    awaiting: bool = false, tracked: bool = false, reservation: VqRequest, completed: u64 = 0u64, returned: u32 = 0u32, len: u32 = 0u32,
+    owner: Owner, serial: u64 = 0u64, device: u64 = 0u64, l: VqLayout, base: u64 = 0u64,
+    available: u32 = 0u32, used: u32 = 0u32, outstanding: u32 = 0u32,
+    phase: u32 = 0u32, seq: u64 = 0u64, head: u32 = 0u32, slots: [Slot; LIMIT],
+}
+
+fn empty() -> Ring {
+    return Ring { reservation: VqRequest { op: 0u32, ..default }, owner: Owner.Vacant, l: VqLayout { ..default }, slots: [Slot.Free; 1024], ..default };
+}
+
+static RINGS: [StaticIrqLinearOrderedMutex[Ring, 2]; 64] = [
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Ring, 2].new(empty()),
+];
+
+fn held(q: Ring, id: u64) -> bool
+ensures(result == (match q.owner { Owner.Vacant => false, Owner.Active(h) => h.id == id })) {
+    return match q.owner { Owner.Vacant => false, Owner.Active(h) => h.id == id };
+}
+
+fn claim(inout q: Ring, i: usize, l: VqLayout, base: u64) -> u64
+ensures(result == 0u64 || (index(result) == i && q.outstanding == 0u32 && q.phase == INIT)) {
+    if i >= 64usize || index(q.serial) != 0usize || q.serial > u64.MAX - 191u64 { return 0u64; }
+    let id = q.serial + 64u64 + (i as u64);
+    let owner = inout q.owner;
+    match move owner {
+        Owner.Active(h) => { owner = Owner.Active(move h); return 0u64; },
+        Owner.Vacant => { owner = Owner.Active(QueueOwner { id: id }); },
+    }
+    q.serial += 128u64;
+    q.l = l;
+    q.base = base;
+    q.device = 0u64;
+    q.available = 0u32;
+    q.used = 0u32;
+    q.outstanding = 0u32;
+    q.seq = 0u64;
+    q.completed = 0u64;
+    q.awaiting = false;
+    q.tracked = false;
+    q.reservation.op = 0u32;
+    q.phase = INIT;
+    return id;
+}
+
+pub fn open(l: VqLayout, base: u64, bytes: u64) -> u64 can(LockLevel <= 2) {
+    let v = layout(l.size, l.large, l.stride as u64, l.small as u64);
+    if l.status != OK || v.status != OK || l.size > 1024u32 || v.available != l.available ||
+    v.used != l.used || v.buffers != l.buffers || v.bytes != l.bytes || bytes < v.bytes ||
+    base % 16u64 != 0u64 || base > u64.MAX - v.bytes { return 0u64; }
+    for i in 0usize..64usize {
+        let id = RINGS[i].with::[u64](|inout q| claim(inout q, i, v, base));
+        if id != 0u64 { return id; }
+    }
+    return 0u64;
+}
+
+fn release(inout s: Slot)
+ensures(match s { Slot.Free => true, _ => false }) {
+    match move s {
+        Slot.Free => {},
+        Slot.Tail(_) => {},
+        Slot.Prepared(c) => { let ChainLease { head: _, tail: _, limit: _ } = move c; },
+        Slot.Inflight(t) => {
+            let Ticket { lease, seq: _ } = move t;
+            let ChainLease { head: _, tail: _, limit: _ } = move lease;
+        },
+    }
+    s = Slot.Free;
+}
+
+fn destroy(inout q: Ring, id: u64, device: u64) -> u32
+ensures(result != OK || q.device == device) {
+    if !held(q, id) { return INVALID; }
+    if q.device != device { return BUSY; }
+    for i in 0usize..LIMIT { release(inout q.slots[i]); }
+    return retire(inout q.owner);
+}
+
+fn retire(inout owner: Owner) -> u32
+ensures(match owner { Owner.Vacant => true, _ => false }) {
+    match move owner {
+        Owner.Vacant => { owner = Owner.Vacant; return INVALID; },
+        Owner.Active(h) => { let QueueOwner { id: _ } = move h; owner = Owner.Vacant; return OK; },
+    }
+}
+
+pub fn close(id: u64, device: u64) -> u32 can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[u32](|inout q| destroy(inout q, id, device));
+}
+
+fn free(q: Ring, i: usize) -> bool
+requires(i < LIMIT)
+ensures(result == (match q.slots[i] { Slot.Free => true, _ => false })) {
+    return match q.slots[i] { Slot.Free => true, _ => false };
+}
+
+fn inspect(inout q: Ring, id: u64, bind: u64) -> VqState
+ensures(result.status != OK || (result.size == q.l.size && result.outstanding == q.outstanding)) {
+    if !held(q, id) { return VqState { status: INVALID, ..default }; }
+    if bind != 0u64 {
+        if q.device != 0u64 || q.phase != 0u32 { return VqState { status: BUSY, ..default }; }
+        q.device = bind;
+    }
+    if q.base > u64.MAX - (q.l.available as u64) ||
+    q.base > u64.MAX - (q.l.used as u64) { return VqState { status: BOUNDS, ..default }; }
+    var s = VqState { size: q.l.size, available: q.available, used: q.used, outstanding: q.outstanding,
+        seq: q.seq, completed: q.completed, head: q.returned, len: q.len,
+        base: q.base, avail_addr: q.base + (q.l.available as u64), used_addr: q.base + (q.l.used as u64), ..default };
+    if q.phase == DEAD { s.status = QUEUE; }
+    for i in 0usize..LIMIT {
+        if i >= (q.l.size as usize) { break; }
+        if free(q, i) { s.free = i as u32; break; }
+    }
+    return s;
+}
+
+pub fn state(id: u64, bind: u64) -> VqState can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[VqState](|inout q| inspect(inout q, id, bind));
+}
+
+fn access(q: Ring, id: u64, slot: u32, off: u64, len: u64, width: u32) -> u64
+ensures(result == u64.MAX || (q.phase == 0u32 && slot < q.l.size && result <= q.l.bytes)) {
+    if !held(q, id) || q.phase != 0u32 || slot >= q.l.size || slot >= 1024u32 || !free(q, slot as usize) { return u64.MAX; }
+    if width == 0u32 {
+        if off % 4u64 != 0u64 || len % 4u64 != 0u64 { return u64.MAX; }
+    } else {
+        if (width != 1u32 && width != 2u32 && width != 4u32) || len != (width as u64) || off % (width as u64) != 0u64 { return u64.MAX; }
+    }
+    let cap = capacity(q.l, slot) as u64;
+    if off > cap || len > cap - off { return u64.MAX; }
+    let at = offset(q.l, slot);
+    if at > q.l.bytes || off > q.l.bytes - at { return u64.MAX; }
+    return at + off;
+}
+
+pub fn buffer(id: u64, slot: u32, off: u64, len: u64, width: u32) -> u64 can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[u64](|inout q| access(q, id, slot, off, len, width));
+}
+
+fn plan_error(code: u32) -> VqPlan
+ensures(result.status == code && result.seq == 0u64) {
+    return VqPlan { status: code, head: VqDescriptor { ..default }, tail: VqDescriptor { ..default }, ..default };
+}
+
+fn descriptor(id: u32, addr: u64, len: u32, flags: u16, next: u16) -> VqDescriptor
+requires(id < 1024u32)
+ensures(result.at == id * 16u32 && result.len == len && result.flags == flags && result.next == next)
+ensures(result.low == ((addr & 0xffffffffu64) as u32) && result.high == ((addr >> 32u64) as u32)) {
+    return VqDescriptor { at: id * 16u32, low: (addr & 0xffffffffu64) as u32, high: (addr >> 32u64) as u32,
+        len: len, flags: flags, next: next };
+}
+
+fn prepare(inout slot: Slot, h: u32, t: u32, limit: u32) -> bool {
+    match move slot {
+        Slot.Free => { slot = Slot.Prepared(lease(h, t, limit)); return true; },
+        other => { slot = move other; return false; },
+    }
+}
+
+fn reserve_tail(inout slot: Slot, h: u32) -> bool {
+    match move slot {
+        Slot.Free => { slot = Slot.Tail(h); return true; },
+        other => { slot = move other; return false; },
+    }
+}
+
+fn submission(inout q: Ring, r: VqRequest) -> VqPlan
+ensures(result.status != OK || (result.value == r.head && result.head.len == r.len && result.next <= 65535u32))
+ensures(result.status != OK || r.op != CHAIN || (result.head.flags == 1u16 && result.tail.flags == 2u16 && result.tail.len == r.response)) {
+    let n = q.l.size;
+    let h = r.head;
+    if n == 0u32 || n > 1024u32 || h >= n || q.outstanding >= n || r.len == 0u32 || r.len > capacity(q.l, h) ||
+    !free(q, h as usize) || q.available > 65535u32 || q.l.available > 16384u32 { return plan_error(QUEUE); }
+    let at = offset(q.l, h);
+    if at > u64.MAX - q.base { return plan_error(BOUNDS); }
+    var p = plan_error(OK);
+    let t = if r.op == CHAIN { r.tail } else { h };
+    var limit = if r.writable { r.len } else { 0u32 };
+    if r.op == CHAIN {
+        if t >= n || t == h || r.response == 0u32 || r.response > capacity(q.l, t) || !free(q, t as usize) { return plan_error(QUEUE); }
+        let tail = offset(q.l, t);
+        if tail > u64.MAX - q.base { return plan_error(BOUNDS); }
+        p.head = descriptor(h, q.base + at, r.len, 1u16, t as u16);
+        p.tail = descriptor(t, q.base + tail, r.response, 2u16, 0u16);
+        limit = r.response;
+        if !reserve_tail(inout q.slots[t as usize], h) { return plan_error(QUEUE); }
+    } else {
+        p.head = descriptor(h, q.base + at, r.len, if r.writable { 2u16 } else { 0u16 }, 0u16);
+    }
+    if !prepare(inout q.slots[h as usize], h, t, limit) { q.phase = DEAD; return plan_error(QUEUE); }
+    q.head = h;
+    p.slot = q.l.available + 4u32 + (q.available % n) * 2u32;
+    p.value = h;
+    p.addr = q.l.available + 2u32;
+    p.next = advance(q.available);
+    return p;
+}
+
+fn start(inout q: Ring, id: u64, r: VqRequest) -> VqPlan
+ensures(result.status != OK || (q.phase == r.op && result.seq == q.seq && result.seq != 0u64)) {
+    if !held(q, id) { return plan_error(INVALID); }
+    if q.seq == u64.MAX || q.l.used > 18440u32 { return plan_error(QUEUE); }
+    if q.awaiting { return plan_error(BUSY); }
+    let held_request = q.reservation;
+    if held_request.op != 0u32 && (r.op != held_request.op || r.head != held_request.head || r.len != held_request.len ||
+        r.writable != held_request.writable || r.tail != held_request.tail || r.response != held_request.response) {
+        return plan_error(BUSY);
+    }
+    let seq = q.seq + 1u64;
+    if r.op == INIT {
+        if q.phase != INIT || q.seq != 0u64 { return plan_error(QUEUE); }
+    } else {
+        if q.phase != 0u32 || r.op < DIRECT || r.op > SUPPRESS { return plan_error(QUEUE); }
+    }
+    var p = plan_error(OK);
+    if r.op == DIRECT || r.op == CHAIN {
+        p = submission(inout q, r);
+        if p.status != OK { return p; }
+    } else {
+        p.slot = q.l.available;
+        p.value = if r.op == ARM { 0u32 } else { 1u32 };
+        p.addr = q.l.used + 2u32;
+    }
+    q.reservation.op = 0u32;
+    q.seq = seq;
+    q.phase = r.op;
+    p.seq = q.seq;
+    p.op = r.op;
+    return p;
+}
+
+pub fn begin(id: u64, r: VqRequest) -> VqPlan can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[VqPlan](|inout q| start(inout q, id, r));
+}
+
+fn publish(inout slot: Slot, seq: u64) -> bool {
+    match move slot {
+        Slot.Prepared(c) => { slot = Slot.Inflight(issue(move c, seq)); return true; },
+        other => { slot = move other; return false; },
+    }
+}
+
+fn fault(inout q: Ring, code: u32) -> VqResult
+ensures(q.phase == DEAD && result.status == code) {
+    q.phase = DEAD;
+    return VqResult { status: code, ..default };
+}
+
+fn commit(inout q: Ring, id: u64, seq: u64, ok: bool, idx: u32) -> VqResult
+ensures(result.status != OK || (q.phase == 0u32 || (q.phase == BODY && result.pending)))
+ensures(result.status != OK || result.ticket == 0u64 || (result.ticket == seq && q.outstanding > 0u32 &&
+    q.outstanding <= q.l.size && q.available <= 65535u32))
+ensures(result.status != OK || !result.pending || (idx != q.used && q.outstanding > 0u32))
+ensures(result.status != QUEUE || q.phase == DEAD) {
+    if !held(q, id) || seq == 0u64 || q.seq != seq || q.phase == 0u32 || q.phase > SUPPRESS {
+        return VqResult { status: INVALID, ..default };
+    }
+    if !ok { return fault(inout q, BACKEND); }
+    let n = q.l.size;
+    if n == 0u32 || n > 1024u32 || q.used > 65535u32 || q.available > 65535u32 { return fault(inout q, QUEUE); }
+    var result_io = VqResult { ..default };
+    if q.phase == DIRECT || q.phase == CHAIN {
+        let h = q.head;
+        if h >= n || q.outstanding >= n || !publish(inout q.slots[h as usize], seq) { return fault(inout q, QUEUE); }
+        q.available = advance(q.available);
+        q.outstanding += 1u32;
+        result_io.ticket = seq;
+    }
+    if q.phase == ARM || q.phase == POP {
+        if idx > 65535u32 || q.l.used > 18440u32 { return fault(inout q, QUEUE); }
+        let pending = distance(idx, q.used);
+        if pending > q.outstanding { return fault(inout q, QUEUE); }
+        result_io.pending = pending != 0u32;
+        if q.phase == POP && pending != 0u32 {
+            q.phase = BODY;
+            result_io.at = q.l.used + 4u32 + (q.used % n) * 8u32;
+            return result_io;
+        }
+    }
+    q.phase = 0u32;
+    return result_io;
+}
+
+pub fn applied(id: u64, seq: u64, ok: bool, idx: u32) -> VqResult can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[VqResult](|inout q| commit(inout q, id, seq, ok, idx));
+}
+
+fn accepted(slot: Slot, h: u32, len: u32) -> u64
+ensures(result != 0u64 || (match slot { Slot.Inflight(t) => t.seq == 0u64 || t.lease.head != h || len > t.lease.limit, _ => true }))
+ensures(result == 0u64 || (match slot { Slot.Inflight(t) => t.seq == result && t.lease.head == h && len <= t.lease.limit, _ => false })) {
+    match slot {
+        Slot.Inflight(t) => { if t.lease.head == h && len <= t.lease.limit { return t.seq; } },
+        _ => {},
+    }
+    return 0u64;
+}
+
+fn consume(inout q: Ring, id: u64, seq: u64, ok: bool, h: u32, len: u32) -> VqResult
+ensures(result.status != OK || (q.phase == 0u32 && result.ticket != 0u64 && q.used <= 65535u32))
+ensures(result.status != OK || (result.ticket == q.completed && q.returned == h && q.len == len && h < q.l.size))
+ensures(result.status != QUEUE || q.phase == DEAD) {
+    if !held(q, id) || q.seq != seq || q.phase != BODY { return VqResult { status: INVALID, ..default }; }
+    if !ok { return fault(inout q, BACKEND); }
+    if h >= q.l.size || h >= 1024u32 || q.outstanding == 0u32 || q.used > 65535u32 { return fault(inout q, QUEUE); }
+    let ticket = accepted(q.slots[h as usize], h, len);
+    if ticket == 0u64 { return fault(inout q, QUEUE); }
+    let t = match q.slots[h as usize] { Slot.Inflight(f) => f.lease.tail, _ => u32.MAX };
+    if t != h {
+        if t >= q.l.size || t >= 1024u32 { return fault(inout q, QUEUE); }
+        let paired = match q.slots[t as usize] { Slot.Tail(x) => x == h, _ => false };
+        if !paired { return fault(inout q, QUEUE); }
+        release(inout q.slots[t as usize]);
+    }
+    release(inout q.slots[h as usize]);
+    q.used = advance(q.used);
+    q.outstanding -= 1u32;
+    q.awaiting = q.tracked;
+    q.completed = ticket;
+    q.returned = h;
+    q.len = len;
+    q.phase = 0u32;
+    return VqResult { ticket: ticket, ..default };
+}
+
+pub fn complete(id: u64, seq: u64, ok: bool, h: u32, len: u32) -> VqResult can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[VqResult](|inout q| consume(inout q, id, seq, ok, h, len));
+}
+
+fn lease(h: u32, t: u32, limit: u32) -> ChainLease
+ensures(result.head == h && result.tail == t && result.limit == limit) {
+    return ChainLease { head: h, tail: t, limit: limit };
+}
+
+fn issue(own c: ChainLease, seq: u64) -> Ticket
+ensures(result.seq == seq) {
+    return Ticket { lease: move c, seq: seq };
+}
+
+pub fn quarantine(id: u64, device: u64) -> bool can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[bool](|inout q| {
+            if !held(q, id) || q.device != device { return false; }
+            q.phase = DEAD;
+            return true;
+        });
+}
+
+pub fn reserve(id: u64, device: u64, seq: u64, r: VqRequest) -> bool can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[bool](|inout q| {
+            if !held(q, id) || q.device != device || q.phase != 0u32 || q.seq != seq || q.awaiting || q.reservation.op != 0u32 { return false; }
+            q.tracked = true;
+            q.reservation = r;
+            return true;
+        });
+}
+
+pub fn receipt(id: u64, device: u64, ticket: u64) -> VqState can(LockLevel <= 2) {
+    return RINGS[index(id)].with::[VqState](|inout q| {
+            if !held(q, id) || q.device != device || q.phase != 0u32 || ticket == 0u64 || q.completed != ticket {
+                return VqState { status: INVALID, ..default };
+            }
+            q.awaiting = false;
+            q.completed = 0u64;
+            return VqState { completed: ticket, head: q.returned, len: q.len, ..default };
+        });
+}

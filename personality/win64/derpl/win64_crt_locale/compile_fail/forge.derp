@@ -1,0 +1,4 @@
+import codec.{ Converter };
+import buffer.{ Writer };
+// DL2001
+fn forge() -> Converter { return Converter { cp: 437, bytes: Writer.new(), used: false }; }

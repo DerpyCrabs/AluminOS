@@ -1,0 +1,939 @@
+// Comprehensive test suite for DerpEcosystem core subsystems port.
+
+import eco_clock.{
+    CommitTiming,
+    FrameClock,
+    NS_PER_MS,
+    Ns,
+    OutputTiming,
+    commit_timing_new,
+    compute_timer_wakeup,
+    frame_clock_new,
+    ns_from_ms,
+    ns_new,
+    ns_raw,
+    period_ns_for_refresh,
+};
+import eco_geometry.{
+    CORNER_RADIUS,
+    Corners,
+    MotionTiming,
+    Point,
+    PointF,
+    Rect,
+    STRIP_HEIGHT,
+    STRIP_HIT_CLOSE,
+    STRIP_HIT_DRAG,
+    STRIP_HIT_NONE,
+    STRIP_HIT_TAB,
+    Shape,
+    SpringState,
+    StripLayout,
+    TIMING_EASE,
+    scaled,
+    corners_for_window,
+    distance,
+    hypot,
+    point_new,
+    pointf_new,
+    rect_eq,
+    rect_new,
+    shape_new,
+    spring_step,
+    ceil_sqrt,
+    strip_hit_test,
+    strip_rect_for_group,
+    strip_stay_on_header,
+    strip_tab_rect,
+    strip_validate_select,
+};
+import eco_layout.{
+    COLOR_ERR_ALREADY_SET,
+    COLOR_ERR_INCOMPLETE_SET,
+    COLOR_ERR_INVALID_LUMINANCE,
+    COLOR_ERR_UNSUPPORTED_COMBINATION,
+    COLOR_ERR_UNSUPPORTED_CONTENT_LIGHT,
+    COLOR_ERR_UNSUPPORTED_FEATURE,
+    COLOR_ERR_UNSUPPORTED_LUMINANCE,
+    COLOR_ERR_UNSUPPORTED_PRIMARIES,
+    COLOR_OK,
+    ColorParams,
+    DESC_CLIENT_CREATED,
+    DESC_PQ_CONTENT,
+    DESC_WINDOWS_SCRGB,
+    LAYOUT_COLUMNS,
+    MonitorGeometry,
+    OPENING_THIRDS,
+    Opening,
+    PRIMARIES_BT2020,
+    PRIMARIES_SRGB,
+    SnapZone,
+    TF_EXT_LINEAR,
+    TF_SRGB,
+    TF_ST2084_PQ,
+    TilingLayout,
+    ZONE_LEFT,
+    Zone,
+    apply_strip_inset,
+    clamp_to_workspace,
+    color_params_new,
+    group_rect_with_gap,
+    initial_window_origin,
+    monitor_work_area,
+    snap_zone_new,
+    tile_rect_with_gap,
+    translate_origin,
+    zone_rect_with_gap,
+};
+import eco_hotkey.{
+    BIND_ERR_ALREADY_BOUND,
+    BIND_ERR_NOT_PERMITTED,
+    BIND_OK,
+    Hotkey,
+    HotkeyError,
+    HotkeyTable,
+    KEY_F12,
+    KEY_RETURN,
+    KEY_TAB,
+    Modifiers,
+    hotkey_button,
+    hotkey_conflicts,
+    hotkey_is_permitted,
+    hotkey_new,
+    hotkey_normalize,
+    hotkey_parse,
+    hotkey_table_new,
+    wire_mask_to_internal,
+};
+import eco_c_abi.{
+    ECO_SCALE,
+    eco_commit_timing_advance_fifos,
+    eco_commit_timing_advance_timers,
+    eco_commit_timing_apply_fifo,
+    eco_commit_timing_watch_timer,
+    eco_color_params_init,
+    eco_color_params_sizeof,
+    eco_color_params_validate,
+    eco_commit_timing_sizeof,
+    eco_frame_clock_init,
+    eco_frame_clock_period_ns,
+    eco_frame_clock_sizeof,
+    eco_hotkey_parse,
+    eco_hotkey_table_bind,
+    eco_hotkey_table_init,
+    eco_hotkey_table_match,
+    eco_hotkey_table_sizeof,
+    eco_motion_timing_at,
+    eco_rounded_rect_distance,
+    eco_tile_rect_with_gap,
+};
+
+// =========================================================================
+// 1. FrameClock: independent 60Hz and 120Hz flips
+// =========================================================================
+
+@test
+fn test_frame_clock_60_and_120_hz() can(Panic) {
+    var slow: FrameClock = frame_clock_new(60_000i32);
+    var fast: FrameClock = frame_clock_new(120_000i32);
+    slow.next_ns = ns_raw(slow.next_slot(ns_new(0u64)));
+    slow.waiting = true;
+    fast.next_ns = ns_raw(fast.next_slot(ns_new(0u64)));
+    fast.waiting = true;
+
+    let now: Ns = ns_from_ms(8u64);
+    slow.begin(now, false, false);
+    fast.begin(now, true, true);
+    assert(fast.available);
+    assert(!fast.waiting);
+
+    let slow_no_render = slow.timeout(now, false, false);
+    assert(match slow_no_render { None => true, Some(_) => false });
+
+    let slow_can_render = slow.timeout(now, true, false);
+    let wait_ns: u64 = match slow_can_render {
+        Some(w) => ns_raw(w),
+        None => 0u64,
+    };
+    assert_eq(wait_ns, 8_666_666u64);
+
+    slow.begin(ns_from_ms(16u64), true, true);
+    assert(slow.available);
+}
+
+// =========================================================================
+// 2. FrameClock: virtual vs physical output timeout, sleep, primary callback
+// =========================================================================
+
+@test
+fn test_frame_clock_virtual_timeout_sleep_and_primary() can(Panic) {
+    var clk: FrameClock = frame_clock_new(60_000i32);
+    clk.next_ns = 20_000_000u64;
+    clk.available = false;
+
+    // Requesting callback while unavailable marks waiting = true
+    assert(!clk.primary_request_callback(false, ns_from_ms(5u64)));
+    assert(!clk.waiting);
+    assert(!clk.primary_request_callback(true, ns_from_ms(5u64)));
+    assert(clk.waiting);
+
+    // Physical output cannot wake when can_render == false, but virtual output can!
+    assert(match clk.timeout(ns_from_ms(5u64), false, false) { None => true, Some(_) => false });
+    let virt_wait = match clk.timeout(ns_from_ms(5u64), false, true) {
+        Some(w) => ns_raw(w),
+        None => 0u64,
+    };
+    assert_eq(virt_wait, 15_000_000u64);
+
+    // Sleep clears waiting and render_deferred
+    clk.render_deferred = true;
+    clk.sleep();
+    assert(!clk.waiting);
+    assert(!clk.has_deferred());
+
+    // Once available, primary_request_callback advances next_ns to next slot
+    clk.begin(ns_from_ms(25u64), true, false);
+    assert(clk.available);
+    assert(clk.primary_request_callback(true, ns_from_ms(25u64)));
+    assert(clk.next_ns > 25_000_000u64);
+}
+
+// =========================================================================
+// 3. FrameClock: render_due, lead capture, and 8-sample phase advance
+// =========================================================================
+
+@test
+fn test_frame_clock_render_lead_and_phase_advance() can(Panic) {
+    var clk: FrameClock = frame_clock_new(100_000i32); // 10ms period = 10_000_000 ns
+    assert_eq(ns_raw(clk.period_ns()), 10_000_000u64);
+
+    // First damage at t=0 is immediately due (next_render_ns == 0)
+    assert(clk.render_due(ns_new(0u64), true));
+    clk.submitted(ns_new(0u64));
+    assert_eq(clk.next_render_ns, 10_000_000u64);
+    assert_eq(clk.phase.advance_left_ns, 10_000_000u64);
+
+    // Simulate 8 sustained frames where damage arrives 5ms early (lead = 5ms > period/4 = 2.5ms)
+    var frame: u64 = 1u64;
+    while frame <= 8u64 {
+        let due_t: u64 = clk.next_render_ns;
+        let early_t: u64 = due_t - 5_000_000u64;
+        // Not due yet; records lead=5ms and marks deferred
+        assert(!clk.render_due(ns_new(early_t), true));
+        assert(clk.has_deferred());
+        // At deadline, becomes due and clears deferred
+        assert(clk.render_due(ns_new(due_t), false));
+        assert(!clk.has_deferred());
+        clk.submitted(ns_new(due_t));
+        frame = frame + 1u64;
+    }
+
+    // After 8 samples, phase should have advanced by (5ms - 2.5ms) = 2.5ms!
+    assert_eq(clk.phase.samples, 0u8);
+    assert_eq(clk.phase.advance_left_ns, 7_500_000u64);
+    assert_eq(clk.next_render_ns, 87_500_000u64);
+}
+
+// =========================================================================
+// 4. FrameClock: 250ms late reset, take_deferred, and retime
+// =========================================================================
+
+@test
+fn test_frame_clock_late_reset_and_retime() can(Panic) {
+    var clk: FrameClock = frame_clock_new(60_000i32);
+    clk.submitted(ns_from_ms(10u64));
+    let period: u64 = ns_raw(period_ns_for_refresh(60_000i32));
+    assert_eq(clk.next_render_ns, 10_000_000u64 + period);
+
+    // A submission 300ms late resets cadence to now + period
+    clk.submitted(ns_from_ms(400u64));
+    assert_eq(clk.next_render_ns, 400_000_000u64 + period);
+    assert_eq(clk.phase.advance_left_ns, period);
+
+    // take_deferred consumes flag
+    clk.render_deferred = true;
+    assert(clk.take_deferred());
+    assert(!clk.take_deferred());
+
+    // retime resets deadlines and switches refresh rate
+    clk.retime(144_000i32);
+    assert_eq(clk.refresh_millihz, 144_000i32);
+    assert_eq(clk.next_ns, 0u64);
+    assert_eq(clk.next_render_ns, 0u64);
+    assert_eq(clk.phase.advance_left_ns, 0u64);
+}
+
+// =========================================================================
+// 5. CommitTiming: timer prepare/retry wakeup and advance_timers
+// =========================================================================
+
+@test
+fn test_commit_timing_timers_and_wakeup() can(Panic) {
+    // At 100Hz (period=10ms), half-refresh lead = 5ms, retry lead = 2.5ms
+    let deadline: Ns = ns_from_ms(100u64);
+    assert_eq(ns_raw(compute_timer_wakeup(deadline, ns_from_ms(90u64), 100_000i32)), 95_000_000u64);
+    assert_eq(ns_raw(compute_timer_wakeup(deadline, ns_from_ms(96u64), 100_000i32)), 97_500_000u64);
+    assert_eq(ns_raw(compute_timer_wakeup(deadline, ns_from_ms(98u64), 100_000i32)), 100_000_000u64);
+
+    var ct: CommitTiming = commit_timing_new();
+    assert(ct.watch_timer(1u64, 10u64, ns_from_ms(50u64), 1u32));
+    assert(ct.watch_timer(2u64, 11u64, ns_from_ms(80u64), 1u32));
+
+    var outs: [OutputTiming; 1] = [OutputTiming {
+            output_id: 1u32,
+            refresh_millihz: 100_000i32,
+            awake: true,
+            shows_surface: true,
+            timing_generation: 0u64,
+            presentation_floor_ns: 60_000_000u64,
+            next_latch_ns: 70_000_000u64,
+        }];
+
+    // Surface 1 (50ms <= floor 60ms) fires; surface 2 (80ms) schedules prepare at 75ms
+    let resumed: u32 = ct.advance_timers(ns_from_ms(55u64), outs[..]);
+    assert_eq(resumed, 1u32);
+    assert(ct.has_next_timer);
+    assert_eq(ct.next_timer_ns, 75_000_000u64);
+
+    let wait = match ct.timeout(ns_from_ms(55u64)) {
+        Some(w) => ns_raw(w),
+        None => 0u64,
+    };
+    assert_eq(wait, 20_000_000u64);
+}
+
+// =========================================================================
+// 6. CommitTiming: FIFO barrier latching, generation ordering, destroy
+// =========================================================================
+
+@test
+fn test_commit_timing_fifo_and_destroy() can(Panic) {
+    var ct: CommitTiming = commit_timing_new();
+    assert(ct.apply_fifo(42u64, 7u64, ns_from_ms(10u64)));
+    assert_eq(ct.generation, 1u64);
+
+    // Output still at generation 0 -> outstanding, stays latched
+    var outs: [OutputTiming; 1] = [OutputTiming {
+            output_id: 1u32,
+            refresh_millihz: 60_000i32,
+            awake: true,
+            shows_surface: true,
+            timing_generation: 0u64,
+            presentation_floor_ns: 10_000_000u64,
+            next_latch_ns: 26_000_000u64,
+        }];
+    assert_eq(ct.advance_fifos(ns_from_ms(15u64), outs[..]), 0u32);
+
+    // Output advances to generation 1 -> release set to 26ms, still waiting at t=20ms
+    outs[0usize].timing_generation = 1u64;
+    assert_eq(ct.advance_fifos(ns_from_ms(20u64), outs[..]), 0u32);
+    let wait = match ct.timeout(ns_from_ms(20u64)) {
+        Some(w) => ns_raw(w),
+        None => 0u64,
+    };
+    assert_eq(wait, 6_000_000u64);
+
+    // At t=26ms -> barrier signaled!
+    assert_eq(ct.advance_fifos(ns_from_ms(26u64), outs[..]), 1u32);
+
+    // Destroy releases both timer and fifo for a surface
+    assert(ct.watch_timer(99u64, 5u64, ns_from_ms(500u64), 0u32));
+    assert(ct.apply_fifo(99u64, 5u64, ns_from_ms(30u64)));
+    assert_eq(ct.destroy_surface(99u64), 2u32);
+}
+
+// =========================================================================
+// 7. Geometry: integer sqrt/hypot and Rect operations
+// =========================================================================
+
+@test
+fn test_geometry_math_and_rect_ops() can(Panic) {
+    assert_eq(ceil_sqrt(0u64), 0u64);
+    assert_eq(ceil_sqrt(2_000_000_000_000u64), 1_414_214u64);
+    assert_eq(ceil_sqrt(144u64), 12u64);
+    assert_eq(ceil_sqrt(u64.MAX), 4_294_967_296u64);
+    assert_eq(hypot(scaled(3), scaled(4)), scaled(5));
+    assert_eq(hypot(scaled(-5), scaled(12)), scaled(13));
+    assert_eq(hypot(scaled(30_000), scaled(40_000)), scaled(50_000));
+
+    let bounds: Rect = rect_new(100i32, 50i32, 800i32, 600i32);
+    let offscreen: Rect = rect_new(1000i32, -20i32, 300i32, 200i32);
+    let clamped: Rect = offscreen.clamp_to(bounds);
+    assert(rect_eq(clamped, rect_new(600i32, 50i32, 300i32, 200i32)));
+    assert(bounds.contains_rect(clamped));
+    assert(bounds.contains_point(point_new(100i32, 50i32)));
+    assert(!bounds.contains_point(point_new(900i32, 50i32)));
+}
+
+// =========================================================================
+// 8. Geometry: rounded-rect SDF & corners
+// =========================================================================
+
+@test
+fn test_geometry_rounded_rect_sdf_and_corners() can(Panic) {
+    let shape: Shape = shape_new(rect_new(0i32, 0i32, 200i32, 120i32), Corners.TopRounded, true);
+    assert(!shape.hit_test(pointf_new(ECO_SCALE, ECO_SCALE)));
+    assert(!shape.hit_test(pointf_new(scaled(199), ECO_SCALE)));
+    assert(shape.hit_test(pointf_new(scaled(12), ECO_SCALE)));
+    assert(shape.hit_test(pointf_new(ECO_SCALE, scaled(119))));
+    assert(shape.hit_test(pointf_new(scaled(199), scaled(119))));
+
+    // Center of rect has negative SDF equal to -half_h
+    assert_eq(distance(scaled(100), scaled(60), scaled(200), scaled(120), CORNER_RADIUS, CORNER_RADIUS), scaled(-60));
+
+    // Corners.for_window and radii tuple
+    let r_norm = corners_for_window(false, false).radii(scaled(11));
+    assert_eq(r_norm.0, scaled(11));
+    assert_eq(r_norm.1, scaled(11));
+    let r_max_round = corners_for_window(true, true).radii(scaled(11));
+    assert_eq(r_max_round.0, scaled(11));
+    assert_eq(r_max_round.1, 0i64);
+    let r_max_sq = corners_for_window(true, false).radii(scaled(11));
+    assert_eq(r_max_sq.0, 0i64);
+    assert_eq(r_max_sq.1, 0i64);
+}
+
+// =========================================================================
+// 9. Geometry: CSS cubic-bezier motion curves & spring convergence
+// =========================================================================
+
+@test
+fn test_geometry_motion_curves_and_spring() can(Panic) {
+    assert_eq(MotionTiming.Ease.at(-500_000i64), 0i64);
+    assert_eq(MotionTiming.Ease.at(0i64), 0i64);
+    assert_eq(MotionTiming.Ease.at(ECO_SCALE), ECO_SCALE);
+    assert_eq(MotionTiming.Ease.at(1_500_000i64), ECO_SCALE);
+
+    // At t=0.1, EaseIn < Ease < EaseOut, and all curves are strictly increasing
+    let e_in: i64 = MotionTiming.EaseIn.at(100_000i64);
+    let e_mid: i64 = MotionTiming.Ease.at(100_000i64);
+    let e_out: i64 = MotionTiming.EaseOut.at(100_000i64);
+    assert(e_in < e_mid);
+    assert(e_mid < e_out);
+    assert(e_in > 0i64 && e_out < ECO_SCALE);
+    assert(MotionTiming.Ease.at(250_000i64) < MotionTiming.Ease.at(500_000i64));
+    assert(MotionTiming.Ease.at(500_000i64) < MotionTiming.Ease.at(750_000i64));
+
+    // Spring converges toward target=100.0
+    var st: SpringState = SpringState { position: 0i64, velocity: 0i64 };
+    var step: i32 = 0i32;
+    while step < 200i32 {
+        st = spring_step(st, scaled(100), scaled(180), scaled(26), 16_000i64);
+        step = step + 1i32;
+    }
+    assert(st.position >= 99_500_000i64 && st.position <= 100_500_000i64);
+}
+
+// =========================================================================
+// 10. Geometry: group tab strip layout, hit-testing, and revision checks
+// =========================================================================
+
+@test
+fn test_geometry_group_strip_layout_and_hit_test() can(Panic) {
+    let win: Rect = rect_new(100i32, 200i32, 600i32, 400i32);
+    let strip_r: Rect = strip_rect_for_group(win, true);
+    assert(rect_eq(strip_r, rect_new(100i32, 200i32, 600i32, STRIP_HEIGHT)));
+
+    let layout: StripLayout = StripLayout {
+        bounds: strip_r,
+        tab_count: 3u32,
+        active_tab: 1u32,
+        revision: 7u64,
+        focused: true,
+        has_close_buttons: true,
+    };
+
+    let tab1 = match strip_tab_rect(layout, 1u32) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    assert(rect_eq(tab1, rect_new(300i32, 200i32, 200i32, STRIP_HEIGHT)));
+
+    // Hit outside strip
+    let h_out = strip_hit_test(layout, pointf_new(scaled(50), scaled(210)));
+    assert_eq(h_out.kind, STRIP_HIT_NONE);
+
+    // Hit middle of tab 1
+    let h_tab = strip_hit_test(layout, pointf_new(scaled(350), scaled(210)));
+    assert_eq(h_tab.kind, STRIP_HIT_TAB);
+    assert_eq(h_tab.tab_index, 1i32);
+
+    // Hit close button on right edge of tab 1 (x in [476, 500))
+    let h_close = strip_hit_test(layout, pointf_new(scaled(490), scaled(210)));
+    assert_eq(h_close.kind, STRIP_HIT_CLOSE);
+    assert_eq(h_close.tab_index, 1i32);
+
+    // Empty tab strip is drag area
+    var empty_layout: StripLayout = layout;
+    empty_layout.tab_count = 0u32;
+    assert_eq(strip_hit_test(empty_layout, pointf_new(scaled(200), scaled(210))).kind, STRIP_HIT_DRAG);
+
+    // Validation & stay-on-header rules
+    assert(strip_validate_select(layout, true, 7u64, false));
+    assert(!strip_validate_select(layout, true, 6u64, false));
+    assert(strip_validate_select(layout, false, 0u64, true));
+    assert(!strip_validate_select(layout, true, 7u64, true));
+    assert(strip_stay_on_header(3u32, false, false));
+    assert(!strip_stay_on_header(3u32, false, true));
+    assert(!strip_stay_on_header(1u32, false, false));
+}
+
+// =========================================================================
+// 11. Layout: monitor work area, panel reserve, cascade, cross-output translate
+// =========================================================================
+
+@test
+fn test_layout_monitor_work_area_and_cascade() can(Panic) {
+    let mon: MonitorGeometry = MonitorGeometry {
+        output_x: 1920i32,
+        output_y: 0i32,
+        non_exclusive: rect_new(0i32, 32i32, 2560i32, 1408i32),
+        has_panel_bottom: true,
+        panel_bottom: 1400i32,
+    };
+    let area: Rect = monitor_work_area(mon);
+    assert(rect_eq(area, rect_new(1920i32, 32i32, 2560i32, 1368i32)));
+
+    // Cascade origin wraps every 10 windows
+    let o0: Point = initial_window_origin(area, 0u32);
+    let o1: Point = initial_window_origin(area, 1u32);
+    let o10: Point = initial_window_origin(area, 10u32);
+    assert_eq(o0.x, 1944i32);
+    assert_eq(o0.y, 56i32);
+    assert_eq(o1.x, 1976i32);
+    assert_eq(o10.x, o0.x);
+
+    // Proportional translation between two monitors
+    let src: Rect = rect_new(0i32, 0i32, 1000i32, 500i32);
+    let dst: Rect = rect_new(2000i32, 100i32, 2000i32, 1000i32);
+    let moved: Point = translate_origin(point_new(250i32, 125i32), src, dst);
+    assert_eq(moved.x, 2500i32);
+    assert_eq(moved.y, 350i32);
+
+    // Strip inset reduces height unless fullscreen
+    let normal_in: Rect = apply_strip_inset(rect_new(0i32, 0i32, 800i32, 600i32), true, false);
+    assert(rect_eq(normal_in, rect_new(0i32, 32i32, 800i32, 568i32)));
+    let fs_in: Rect = apply_strip_inset(rect_new(0i32, 0i32, 800i32, 600i32), true, true);
+    assert(rect_eq(fs_in, rect_new(0i32, 0i32, 800i32, 600i32)));
+}
+
+// =========================================================================
+// 12. Layout: tiling Columns, Master, Focus, and Thirds opening
+// =========================================================================
+
+@test
+fn test_layout_tiling_columns_master_and_thirds() can(Panic) {
+    let area: Rect = rect_new(0i32, 0i32, 2400i32, 1318i32);
+
+    // Columns with gap=11 (mirrors tiling.rs test)
+    let col0 = match tile_rect_with_gap(TilingLayout.Columns, area, 0i32, 2i32, 11i32, true) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    let col1 = match tile_rect_with_gap(TilingLayout.Columns, area, 1i32, 2i32, 11i32, true) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    assert_eq(col0.x, 11i32);
+    assert_eq(col1.x - col0.right(), 11i32);
+    assert_eq(area.w - col1.right(), 11i32);
+
+    // Master layout: single window without gap_single_master fills full area
+    let single = match tile_rect_with_gap(TilingLayout.Master, area, 0i32, 1i32, 11i32, false) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    assert(rect_eq(single, area));
+
+    // Master with 3 windows: master is 62% width, stack splits vertically
+    let m0 = match tile_rect_with_gap(TilingLayout.Master, area, 0i32, 3i32, 10i32, true) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    let s1 = match tile_rect_with_gap(TilingLayout.Master, area, 1i32, 3i32, 10i32, true) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    let s2 = match tile_rect_with_gap(TilingLayout.Master, area, 2i32, 3i32, 10i32, true) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    assert_eq(s1.x - m0.right(), 10i32);
+    assert_eq(s2.y - s1.bottom(), 10i32);
+
+    // Thirds opening mode (layout.rs:716-736)
+    let t0 = match group_rect_with_gap(area, Opening.Thirds, true, 0u8, 8i32) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    let t1 = match group_rect_with_gap(area, Opening.Thirds, true, 1u8, 8i32) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    assert_eq(t0.x, 8i32);
+    assert_eq(t0.w, 2384i32);
+    assert_eq(t1.y - t0.bottom(), 8i32);
+}
+
+// =========================================================================
+// 13. Layout: SnapZone shared edges on odd-sized outputs & Zone gaps
+// =========================================================================
+
+@test
+fn test_layout_snap_zones_and_gaps() can(Panic) {
+    let left_z: SnapZone = snap_zone_new(0i64, 0i64, scaled(60), scaled(100), false);
+    let right_z: SnapZone = snap_zone_new(scaled(60), 0i64, scaled(40), scaled(100), false);
+    assert(left_z.valid());
+    assert(right_z.valid());
+    assert(!snap_zone_new(scaled(60), 0i64, scaled(45), scaled(100), false).valid());
+
+    // Landscape and portrait odd-sized work areas share exact boundary
+    let land: Rect = rect_new(-700i32, 38i32, 1919i32, 1053i32);
+    let a: Rect = left_z.rect(land);
+    let b: Rect = right_z.rect(land);
+    assert_eq(a.x, land.x);
+    assert_eq(a.right(), b.x);
+    assert_eq(b.right(), land.right());
+    assert_eq(b.h, land.h);
+
+    // Zone Left / Right / Max with gap=11 (mirrors tiling.rs:85-94)
+    let area: Rect = rect_new(0i32, 0i32, 2400i32, 1318i32);
+    let zl = match zone_rect_with_gap(Zone.Left, area, 11i32) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    let zr = match zone_rect_with_gap(Zone.Right, area, 11i32) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    let zm = match zone_rect_with_gap(Zone.Max, area, 11i32) {
+        Some(r) => r,
+        None => rect_new(0i32, 0i32, 0i32, 0i32),
+    };
+    assert_eq(zl.x, 11i32);
+    assert_eq(zl.y, 11i32);
+    assert_eq(zr.x - zl.right(), 11i32);
+    assert_eq(area.w - zr.right(), 11i32);
+    assert(rect_eq(zm, area));
+}
+
+// =========================================================================
+// 14. Color Management: valid sRGB, Windows scRGB, and HDR BT.2020 PQ
+// =========================================================================
+
+@test
+fn test_color_params_valid_profiles() can(Panic) {
+    // 1) Standard SDR sRGB
+    var sdr: ColorParams = color_params_new(false, 1u32);
+    assert_eq(sdr.set_primaries_named(PRIMARIES_SRGB), COLOR_OK);
+    assert_eq(sdr.set_tf_named(TF_SRGB), COLOR_OK);
+    let r_sdr = sdr.validate_create();
+    assert_eq(r_sdr.error_code, COLOR_OK);
+    assert_eq(r_sdr.description_kind, DESC_CLIENT_CREATED);
+
+    // 2) HDR scRGB (sRGB primaries via coordinates + ExtLinear)
+    var scrgb: ColorParams = color_params_new(true, 1u32);
+    let srgb_coords: [i32; 8] = [640000i32, 330000i32, 300000i32, 600000i32, 150000i32, 60000i32, 312700i32, 329000i32];
+    assert_eq(scrgb.set_primaries_coords(srgb_coords), COLOR_OK);
+    assert_eq(scrgb.set_tf_named(TF_EXT_LINEAR), COLOR_OK);
+    let r_scrgb = scrgb.validate_create();
+    assert_eq(r_scrgb.error_code, COLOR_OK);
+    assert_eq(r_scrgb.description_kind, DESC_WINDOWS_SCRGB);
+
+    // 3) HDR BT.2020 + ST2084 PQ with mastering & CLL/FALL metadata
+    var pq: ColorParams = color_params_new(true, 1u32);
+    let bt2020_coords: [i32; 8] = [708000i32, 292000i32, 170000i32, 797000i32, 131000i32, 46000i32, 312700i32, 329000i32];
+    assert_eq(pq.set_primaries_coords(bt2020_coords), COLOR_OK);
+    assert_eq(pq.set_tf_named(TF_ST2084_PQ), COLOR_OK);
+    assert_eq(pq.set_luminances(0u32, 1000u32, 203u32), COLOR_OK);
+    assert_eq(pq.set_mastering_luminance(50u32, 1000u32), COLOR_OK);
+    assert_eq(pq.set_max_cll(1000u32), COLOR_OK);
+    assert_eq(pq.set_max_fall(400u32), COLOR_OK);
+    let r_pq = pq.validate_create();
+    assert_eq(r_pq.error_code, COLOR_OK);
+    assert_eq(r_pq.description_kind, DESC_PQ_CONTENT);
+}
+
+// =========================================================================
+// 15. Color Management: error validation cases
+// =========================================================================
+
+@test
+fn test_color_params_error_cases() can(Panic) {
+    // SDR rejects HDR-only luminance/coords
+    var sdr: ColorParams = color_params_new(false, 1u32);
+    assert_eq(sdr.set_luminances(2000u32, 80u32, 80u32), COLOR_ERR_UNSUPPORTED_FEATURE);
+    assert_eq(sdr.set_primaries_named(PRIMARIES_SRGB), COLOR_OK);
+    assert_eq(sdr.set_primaries_named(PRIMARIES_SRGB), COLOR_ERR_ALREADY_SET);
+    // Missing transfer function -> IncompleteSet
+    assert_eq(sdr.validate_create().error_code, COLOR_ERR_INCOMPLETE_SET);
+
+    // Unsupported custom primaries coordinates
+    var bad_coords: ColorParams = color_params_new(true, 1u32);
+    let bogus: [i32; 8] = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32];
+    assert_eq(bad_coords.set_primaries_coords(bogus), COLOR_OK);
+    assert_eq(bad_coords.set_tf_named(TF_ST2084_PQ), COLOR_OK);
+    assert_eq(bad_coords.validate_create().error_code, COLOR_ERR_UNSUPPORTED_PRIMARIES);
+
+    // PQ with sRGB primaries -> UnsupportedCombination
+    var mismatch: ColorParams = color_params_new(true, 1u32);
+    assert_eq(mismatch.set_primaries_named(PRIMARIES_SRGB), COLOR_OK);
+    assert_eq(mismatch.set_tf_named(TF_ST2084_PQ), COLOR_OK);
+    assert_eq(mismatch.validate_create().error_code, COLOR_ERR_UNSUPPORTED_COMBINATION);
+
+    // max_fall > max_cll -> InvalidLuminance
+    var bad_cll: ColorParams = color_params_new(true, 1u32);
+    assert_eq(bad_cll.set_primaries_named(PRIMARIES_BT2020), COLOR_OK);
+    assert_eq(bad_cll.set_tf_named(TF_ST2084_PQ), COLOR_OK);
+    assert_eq(bad_cll.set_max_cll(300u32), COLOR_OK);
+    assert_eq(bad_cll.set_max_fall(500u32), COLOR_OK);
+    assert_eq(bad_cll.validate_create().error_code, COLOR_ERR_INVALID_LUMINANCE);
+
+    // PQ with non-zero min_lum -> UnsupportedLuminance
+    var bad_pq_min: ColorParams = color_params_new(true, 1u32);
+    assert_eq(bad_pq_min.set_primaries_named(PRIMARIES_BT2020), COLOR_OK);
+    assert_eq(bad_pq_min.set_tf_named(TF_ST2084_PQ), COLOR_OK);
+    assert_eq(bad_pq_min.set_luminances(100u32, 1000u32, 203u32), COLOR_OK);
+    assert_eq(bad_pq_min.validate_create().error_code, COLOR_ERR_UNSUPPORTED_LUMINANCE);
+
+    // SDR with valid 1..=80 max_cll -> UnsupportedContentLight
+    var sdr_cll: ColorParams = color_params_new(false, 1u32);
+    assert_eq(sdr_cll.set_primaries_named(PRIMARIES_SRGB), COLOR_OK);
+    assert_eq(sdr_cll.set_tf_named(TF_SRGB), COLOR_OK);
+    assert_eq(sdr_cll.set_max_cll(50u32), COLOR_OK);
+    assert_eq(sdr_cll.validate_create().error_code, COLOR_ERR_UNSUPPORTED_CONTENT_LIGHT);
+}
+
+// =========================================================================
+// 16. Hotkey: parser, normalization, Modifiers bitfield, wire mask
+// =========================================================================
+
+@test
+fn test_hotkey_parser_and_normalization() can(Panic) {
+    let h1 = match hotkey_parse("Super+Shift+Return") {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert_eq(h1.keysym, KEY_RETURN);
+    let m1: Modifiers = Modifiers.from_raw(h1.mods_raw);
+    assert_eq(m1.super_key(), 1u16);
+    assert_eq(m1.shift(), 1u16);
+    assert_eq(m1.ctrl(), 0u16);
+    assert_eq(m1.alt(), 0u16);
+
+    let h2 = match hotkey_parse("  ctrl + ALT + tab ") {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert_eq(h2.keysym, KEY_TAB);
+    let m2: Modifiers = Modifiers.from_raw(h2.mods_raw);
+    assert_eq(m2.ctrl(), 1u16);
+    assert_eq(m2.alt(), 1u16);
+
+    // Meta+A normalizes to Super+Shift+a
+    let h3 = match hotkey_parse("Meta+A") {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert_eq(h3.keysym, 97u32); // 'a'
+    let m3: Modifiers = Modifiers.from_raw(h3.mods_raw);
+    assert_eq(m3.super_key(), 1u16);
+    assert_eq(m3.shift(), 1u16);
+    assert_eq(m3.meta(), 0u16);
+
+    // Function key F12
+    let h4 = match hotkey_parse("Shift+F12") {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert_eq(h4.keysym, KEY_F12);
+
+    // Wire mask conversion (wire bit0=Shift -> internal bit2; wire bit1=Ctrl -> internal bit0)
+    assert_eq(match wire_mask_to_internal(1u32) { Some(v) => v, None => 0u8 }, 4u8);
+    assert_eq(match wire_mask_to_internal(2u32) { Some(v) => v, None => 0u8 }, 1u8);
+    assert(match wire_mask_to_internal(16u32) { None => true, Some(_) => false });
+
+    // Parse error cases
+    assert(match hotkey_parse("") { Err(HotkeyError.Empty) => true, _ => false });
+    assert(match hotkey_parse("Ctrl+") { Err(HotkeyError.EmptyToken) => true, _ => false });
+    assert(match hotkey_parse("Ctrl+Shift") { Err(HotkeyError.MissingKey) => true, _ => false });
+    assert(match hotkey_parse("Ctrl+a+b") { Err(HotkeyError.MultipleKeys) => true, _ => false });
+    assert(match hotkey_parse("Ctrl+NotAKey") { Err(HotkeyError.UnknownToken) => true, _ => false });
+}
+
+// =========================================================================
+// 17. Hotkey: permissions, conflict detection, and HotkeyTable matching
+// =========================================================================
+
+@test
+fn test_hotkey_permissions_conflicts_and_table() can(Panic) {
+    // Plain unmodified 'a' is NOT permitted; F12 IS permitted; Super+a IS permitted
+    let plain_a: Hotkey = hotkey_new(97u32, Modifiers.from_raw(0u16));
+    assert(!hotkey_is_permitted(plain_a, true));
+
+    let f12: Hotkey = hotkey_new(KEY_F12, Modifiers.from_raw(0u16));
+    assert(hotkey_is_permitted(f12, false));
+
+    let super_a: Hotkey = match hotkey_parse("Super+a") {
+        Ok(h) => h,
+        Err(_) => plain_a,
+    };
+    let meta_a: Hotkey = match hotkey_parse("Meta+a") {
+        Ok(h) => h,
+        Err(_) => plain_a,
+    };
+    assert(hotkey_conflicts(super_a, meta_a));
+
+    // Button permission check: 0x110 (BTN_LEFT) with Ctrl is permitted, without modifier is denied
+    let btn_ok: Hotkey = hotkey_button(0x110u32, Modifiers.from_raw(0u16).with_ctrl(1u16));
+    let btn_bad: Hotkey = hotkey_button(0x110u32, Modifiers.from_raw(0u16));
+    assert(hotkey_is_permitted(btn_ok, false));
+    assert(!hotkey_is_permitted(btn_bad, false));
+
+    var table: HotkeyTable = hotkey_table_new();
+    assert_eq(table.bind(101u64, 1u64, plain_a, true), BIND_ERR_NOT_PERMITTED);
+    assert_eq(table.bind(101u64, 1u64, super_a, true), BIND_OK);
+    // Idempotent re-bind for same handle
+    assert_eq(table.bind(101u64, 1u64, meta_a, true), BIND_OK);
+    assert_eq(table.count, 1usize);
+    // Different handle collides -> ALREADY_BOUND
+    assert_eq(table.bind(202u64, 2u64, meta_a, true), BIND_ERR_ALREADY_BOUND);
+    assert(table.conflicts_with(meta_a));
+
+    // Table lookup matches handle 101
+    let found = match table.match_hotkey(meta_a) {
+        Some(id) => id,
+        None => 0u64,
+    };
+    assert_eq(found, 101u64);
+
+    // Unbind removes entry
+    assert(table.unbind_handle(101u64));
+    assert_eq(table.count, 0usize);
+    assert(match table.match_hotkey(super_a) { None => true, Some(_) => false });
+}
+
+// =========================================================================
+// 18. C ABI roundtrip across all 4 subsystems
+// =========================================================================
+
+@test
+fn test_c_abi_roundtrip_all_subsystems() can(Panic) {
+    assert(eco_frame_clock_sizeof() > 0usize);
+    assert(eco_commit_timing_sizeof() > 0usize);
+    assert(eco_color_params_sizeof() > 0usize);
+    assert(eco_hotkey_table_sizeof() > 0usize);
+
+    var clk: FrameClock = frame_clock_new(60_000i32);
+    eco_frame_clock_init(120_000i32, inout clk);
+    assert_eq(eco_frame_clock_period_ns(clk), 8_333_333u64);
+
+    // Geometry C ABI
+    let d: i64 = eco_rounded_rect_distance(scaled(50), scaled(50), scaled(100), scaled(100), scaled(10), scaled(10));
+    assert_eq(d, scaled(-50));
+    assert_eq(eco_motion_timing_at(TIMING_EASE, ECO_SCALE), ECO_SCALE);
+
+    // Layout C ABI
+    var tile_out: Rect = rect_new(0i32, 0i32, 0i32, 0i32);
+    assert(eco_tile_rect_with_gap(
+        LAYOUT_COLUMNS,
+        rect_new(0i32, 0i32, 1000i32, 500i32),
+        0i32,
+        2i32,
+        10i32,
+        true,
+        inout tile_out,
+    ));
+    assert_eq(tile_out.x, 10i32);
+
+    // Color C ABI
+    var cp: ColorParams = color_params_new(false, 1u32);
+    eco_color_params_init(false, 1u32, inout cp);
+    assert_eq(cp.set_primaries_named(PRIMARIES_SRGB), COLOR_OK);
+    assert_eq(cp.set_tf_named(TF_SRGB), COLOR_OK);
+    assert_eq(eco_color_params_validate(cp).description_kind, DESC_CLIENT_CREATED);
+
+    // Hotkey C ABI
+    let s: Slice[u8] = "Ctrl+Alt+Tab";
+    var hk: Hotkey = hotkey_new(0u32, Modifiers.from_raw(0u16));
+    let rc: i32 = eco_hotkey_parse(s, inout hk);
+    assert_eq(rc, 0i32);
+    assert_eq(hk.keysym, KEY_TAB);
+
+    var tbl: HotkeyTable = hotkey_table_new();
+    eco_hotkey_table_init(inout tbl);
+    assert_eq(eco_hotkey_table_bind(inout tbl, 777u64, 1u64, hk, true), BIND_OK);
+    var matched_id: u64 = 0u64;
+    assert(eco_hotkey_table_match(tbl, hk, inout matched_id));
+    assert_eq(matched_id, 777u64);
+}
+
+@test
+fn virtual_outputs_have_independent_deadlines() can(Panic) {
+    var slow = frame_clock_new(60000i32);
+    var fast = frame_clock_new(120000i32);
+    assert(!slow.virtual_slot(ns_new(0u64), 60000i32, true, true));
+    assert(!fast.virtual_slot(ns_new(0u64), 120000i32, true, false));
+    assert(fast.virtual_slot(ns_from_ms(9u64), 120000i32, true, false));
+    assert(!slow.virtual_slot(ns_from_ms(9u64), 60000i32, true, true));
+    assert(slow.virtual_slot(ns_from_ms(17u64), 60000i32, true, true));
+    assert(!fast.virtual_slot(ns_from_ms(17u64), 120000i32, false, false));
+    assert(fast.timeout(ns_from_ms(20u64), true, true) == None);
+    assert(!fast.virtual_slot(ns_from_ms(20u64), 60000i32, true, false));
+    assert(!fast.virtual_slot(ns_from_ms(30u64), 60000i32, true, false));
+    assert(fast.virtual_slot(ns_from_ms(37u64), 60000i32, true, false));
+    assert(slow.next_ns == 33333332u64);
+}
+
+@test
+fn fixed_point_edges_and_rounding() can(Panic) {
+    // At a radius of 11, the right triangle with sides 6.6 and 8.8 is on the arc.
+    let shape = shape_new(rect_new(-100, 0, 200, 80), Corners.Rounded, true);
+    assert(shape.hit_test(pointf_new(-95_600_000i64, 2_200_000i64)));
+    assert(!shape.hit_test(pointf_new(-95_600_001i64, 2_200_000i64)));
+    assert(!shape.hit_test(pointf_new(scaled(100), scaled(40))));
+    let moved = translate_origin(point_new(-1, 1), rect_new(0, 0, 2, 2), rect_new(0, 0, 3, 3));
+    assert_eq(moved.x, -2i32);
+    assert_eq(moved.y, 2i32);
+    let zone = snap_zone_new(12_500_000i64, 0i64, 37_500_000i64, scaled(100), false);
+    assert(rect_eq(zone.rect(rect_new(0, 0, 100, 100)), rect_new(13, 0, 37, 100)));
+    let start = SpringState { position: scaled(100_000), velocity: 0i64 };
+    let step = spring_step(start, 0i64, scaled(200), scaled(20), 100_000i64);
+    assert_eq(step.velocity, scaled(-1_000_000));
+    assert_eq(step.position, scaled(50_000));
+}
+
+@test
+fn c_abi_borrowed_inputs() can(Panic) {
+    var hk = hotkey_new(KEY_TAB, Modifiers.zero());
+    assert_eq(eco_hotkey_parse("", inout hk), 1i32);
+    assert_eq(hk.keysym, KEY_TAB);
+    var timing = commit_timing_new();
+    assert(eco_commit_timing_watch_timer(inout timing, 1u64, 1u64, 12u64, 1u32));
+    assert(eco_commit_timing_apply_fifo(inout timing, 1u64, 1u64, 0u64));
+    let outputs = [OutputTiming {
+            output_id: 1u32,
+            refresh_millihz: 60_000i32,
+            awake: true,
+            shows_surface: true,
+            timing_generation: 1u64,
+            presentation_floor_ns: 12u64,
+            next_latch_ns: 20u64,
+        }];
+    assert_eq(eco_commit_timing_advance_timers(inout timing, 10u64, outputs[0usize..0usize]), 0u32);
+    assert_eq(eco_commit_timing_advance_timers(inout timing, 10u64, outputs[..]), 1u32);
+    assert_eq(eco_commit_timing_advance_fifos(inout timing, 10u64, outputs[..]), 0u32);
+    assert_eq(eco_commit_timing_advance_fifos(inout timing, 20u64, outputs[..]), 1u32);
+}

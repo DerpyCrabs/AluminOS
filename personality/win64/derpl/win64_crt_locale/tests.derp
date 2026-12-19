@@ -1,0 +1,421 @@
+import c_abi.{ wcrt_callbacks };
+import c_abi.{ wcrt_address, wcrt_buffers, wcrt_math, wcrt_open, wcrt_io, wcrt_flush, wcrt_retire, wcrt_state, wcrt_text, wcrt_class, wcrt_string, wcrt_locale, wcrt_order, wcrt_memory, wcrt_parse, wcrt_scan };
+import std.alloc.vec.{ Vec };
+import buffer.{ Reply, unit };
+import c_abi.{ wcrt_convert, wcrt_map, wcrt_compare, wcrt_format };
+import printf.{ Slot };
+import std.core.text.{ slice_eq };
+
+fn slot(v: u64) -> Slot { return Slot { value: v, data: null_mut::[u8](), len: 0 }; }
+@test
+fn integer_flags() can(Alloc, Panic) {
+    var b = [0u8; 100];
+    let a = [slot(255), slot(0), slot(15), slot(42), slot(0)];
+    let r = wcrt_format(0, "%+06hhd %#.0o %#06X %-5d %p %%", a[..], b.as_mut_slice());
+    let expected = "-00001 0 0X000F 42    0000000000000000 %";
+    assert_eq(r.value, expected.len() as u64);
+    assert(slice_eq(b[..expected.len()], expected));
+}
+@test
+fn float_rounding() can(Alloc, Panic) {
+    var b = [0u8; 100];
+    let a = [slot(0x4004000000000000), slot(0x400c000000000000), slot(0x8000000000000000), slot(0x7ff0000000000000)];
+    let r = wcrt_format(0, "%.0f %.0e %#g %+06G", a[..], b.as_mut_slice());
+    let expected = "2 4e+00 -0.00000   +INF";
+    assert_eq(r.value, expected.len() as u64);
+    assert(slice_eq(b[..expected.len()], expected));
+}
+@test
+fn utf8_scalar() can(Alloc, Panic) {
+    var b = [0u8; 8];
+    let r = wcrt_convert(0, 65001, 8, 0, "🚀", b.as_mut_slice());
+    assert_eq(r.value, 2u64); assert_eq(b[0], 61u8); assert_eq(b[3], 222u8);
+}
+fn span(s: MutSlice[u8]) -> Slot {
+    return Slot { value: 0, data: trust(RawPtr) { raw_mut(inout s[0]) }, len: s.len() };
+}
+@test
+fn wide_and_short() can(Alloc, Panic) {
+    var b = [0xccu8; 16]; let f: [u8; 6] = [37u8, 0, 83, 0, 0, 0];
+    var text: [u8; 4] = [0xacu8, 32, 0, 0]; let a = [span(text.as_mut_slice())];
+    assert_eq(wcrt_format(1, f[..], a[..], b.as_mut_slice()[..2]).value, 3u64);
+    assert_eq(b[0], 226u8); assert_eq(b[1], 0u8); assert_eq(b[2], 204u8);
+    assert_eq(wcrt_format(3, f[..], a[..], b.as_mut_slice()).value, 1u64);
+    assert_eq(unit(b[..], 0, true), 8364u32); assert_eq(unit(b[..], 1, true), 0u32);
+    assert_eq(wcrt_format(7, f[..], a[..], b.as_mut_slice()).value, 2u64);
+    assert(slice_eq(b[..6], f[..]));
+}
+@test
+fn precision_and_slot_consumption() can(Alloc, Panic) {
+    let a = [slot(0xfffffffa), slot(3), slot(0), slot(99), slot(42)]; var b = [0u8; 32];
+    let r = wcrt_format(0, "%*.*s%Q%u%", a[..], b.as_mut_slice());
+    assert_eq(r.value, 11u64); assert(slice_eq(b[..11], "(nu   %Q42%"));
+    assert_eq(wcrt_format(0, "%12345678d", a[..], b.as_mut_slice()[..0]).value, 1048576u64);
+}
+@test
+fn decimal_subnormal_and_ties() can(Alloc, Panic) {
+    var b = [0u8; 80]; let a = [slot(1), slot(0x7ff8000000000000), slot(0x4023ffffffffffff)];
+    let r = wcrt_format(0, "%.16e %.2f %.1g", a[..], b.as_mut_slice());
+    assert(slice_eq(b[..r.value as usize], "4.9406564584124654e-324 nan 1e+01"));
+}
+@test
+fn integers() can(Panic) {
+    let r = wcrt_parse(0, 0, " -0xFFtail"); assert_eq(r.value, u64.MAX - 254); assert_eq(r.extra, 6u32);
+    assert_eq(wcrt_parse(1, 10, "18446744073709551616").error, 34u32);
+    assert_eq(wcrt_parse(0, 10, "-9223372036854775809").value, 0x8000000000000000u64);
+    assert_eq(wcrt_parse(1, 0, "-010").value, u64.MAX - 7);
+    assert_eq(wcrt_parse(0, 1, "8").error, 22u32);
+    assert_eq(wcrt_parse(0, 16, "0x").extra, 1u32);
+    assert_eq(wcrt_parse(0, 0, "  -").extra, 0u32);
+    let s: [u8; 8] = [43u8, 0, 90, 0, 48, 0, 33, 0];
+    assert_eq(wcrt_parse(4, 36, s[..]).value, 1260u64);
+}
+@test
+fn decimal_and_hex_input() can(Panic) {
+    assert_eq(wcrt_parse(2, 0, " -12.5e+1!").value, 0xc05f400000000000u64);
+    assert_eq(wcrt_parse(2, 0, "0x1.fffffffffffffp1023").value, 0x7fefffffffffffffu64);
+    assert_eq(wcrt_parse(2, 0, "0x1p-1074").value, 1u64);
+    assert_eq(wcrt_parse(2, 0, "0x1p-1075").value, 0u64);
+    assert_eq(wcrt_parse(2, 0, "0x1.0000000000001p-1075").value, 1u64);
+    assert_eq(wcrt_parse(2, 0, "1e+").extra, 1u32);
+    assert_eq(wcrt_parse(2, 0, "INFiniTY").value, 0x7ff0000000000000u64);
+    assert_eq(wcrt_parse(2, 0, "-NaN(foo)").value, 0xfff8000000000000u64);
+    assert_eq(wcrt_parse(2, 0, "-0.0").value, 0x8000000000000000u64);
+    assert_eq(wcrt_parse(3, 0, "1.25").value, 0x3fa00000u64);
+    assert_eq(wcrt_parse(2, 0, "1e400").error, 34u32);
+}
+@test
+fn assignments() can(Panic) {
+    var i = [0u8; 4]; var d = [0u8; 8]; var s = [255u8; 5]; var n = [0u8; 4];
+    let a = [span(i.as_mut_slice()), span(d.as_mut_slice()), span(s.as_mut_slice()), span(n.as_mut_slice())];
+    let r = wcrt_scan(" 0xf 1.5 77 word!", "%i %lf %*u %4[a-z]%n", a[..]);
+    assert_eq(r.value, 3u64); assert_eq(i[0], 15u8); assert_eq(d[6], 248u8); assert_eq(d[7], 63u8);
+    assert(slice_eq(s[..4], "word")); assert_eq(s[4], 0u8); assert_eq(n[0], 16u8);
+    assert_eq(wcrt_scan("", "%d", a[..]).value, u64.MAX);
+    assert_eq(wcrt_scan("abcdef", "%s", a[..]).error, 34u32);
+}
+@test
+fn scan_lengths() can(Panic) {
+    var i = [0u8; 8]; var j = [0u8; 2]; var s = [0u8; 4];
+    let a = [span(i.as_mut_slice()), span(j.as_mut_slice()), span(s.as_mut_slice())];
+    let r = wcrt_scan("-1,34,xy", "%I64d,%hu,%2lc", a[..]);
+    assert_eq(r.value, 3u64); assert_eq(i[7], 255u8); assert_eq(j[0], 34u8);
+    assert_eq(s[0], 120u8); assert_eq(s[2], 121u8);
+}
+@test
+fn classifications_and_strings() can(Panic) {
+    var b = [255u8; 12];
+    assert_eq(wcrt_class(0, 0, "xdigit"), 5u32); assert_eq(wcrt_class(261, 0x141, ""), 0u32);
+    assert_eq(wcrt_class(4, 11, ""), 1u32);
+    assert_eq(wcrt_string(2, usize.MAX, 0, "abc", "aBc", b.as_mut_slice()).value, 0u64);
+    assert_eq(wcrt_string(13, 3, 0, "hello", "", b.as_mut_slice()).value, 5u64);
+    assert_eq(b[2], 0u8);
+    assert_eq(wcrt_string(12, 2, 0, "llo", "", b.as_mut_slice()).value, 2u64);
+    assert(slice_eq(b[..4], "hell"));
+    assert_eq(wcrt_string(14, 16, 0xffffffff, "", "", b.as_mut_slice()).value, 8u64); assert(slice_eq(b[..8], "ffffffff"));
+    assert_eq(wcrt_string(17, 4, 0, "abc", "", b.as_mut_slice()).extra, 1u32); assert_eq(b[6], 0u8);
+}
+@test
+fn heap_and_alignment() can(Alloc, Panic) {
+    let nil = null_mut::[u8](); let empty = null_ptr::[u8]();
+    let p = wcrt_memory(4, nil, empty, 19, 33); assert(!ptr_is_null(p)); assert_eq((p as usize) % 64, 0usize);
+    let _ = wcrt_memory(3, p, empty, 0, 0);
+    let q = wcrt_memory(1, nil, empty, 8, 2);
+    assert(!ptr_is_null(q)); assert_eq(trust(RawPtr) { *ptr_add(q, 15) }, 0u8);
+    let _ = wcrt_memory(6, q, empty, 8, 42);
+    let _ = wcrt_memory(5, trust(RawPtr) { ptr_add(q, 1) }, q as *u8, 8, 0);
+    assert_eq(trust(RawPtr) { *ptr_add(q, 8) }, 42u8);
+    let _ = wcrt_memory(3, q, empty, 0, 0);
+}
+fn cmp(ctx: usize, a: usize, b: usize) -> i32 {
+    let p = trust(RawPtr) { ctx as *u8 };
+    let x = if a == usize.MAX { 5u8 } else { trust(RawPtr) { *ptr_add(p, a) } };
+    let y = trust(RawPtr) { *ptr_add(p, b) };
+    return (x as i32) - (y as i32);
+}
+@test
+fn heap_order_and_search() can(Panic) {
+    var a: [u8; 7] = [6u8, 2, 5, 4, 1, 1, 7]; let ctx = span(a.as_mut_slice()).data as usize;
+    assert_eq(wcrt_order(0, a.as_mut_slice(), 1, ctx, cmp), 0usize);
+    for i in 1usize..7usize { assert(a[i - 1] <= a[i]); }
+    assert_eq(wcrt_order(1, a.as_mut_slice(), 1, ctx, cmp), 4usize);
+}
+@test
+fn byte_pages() can(Alloc, Panic) {
+    let pages: [u32; 5] = [0u32, 1, 437, 1252, 28591]; var src = [0u8; 256];
+    for i in 0usize..256usize { src[i] = i as u8; }
+    var buf = [0u8; 512]; var result = [0u8; 256];
+    for i in 0usize..5usize {
+        assert_eq(wcrt_convert(0, pages[i], 0, 0, src[..], buf.as_mut_slice()).value, 256u64);
+        let c = unit(buf[..], 128, true);
+        if i == 0 || i == 3 { assert_eq(c, 8364u32); } else if i == 4 { assert_eq(c, 128u32); } else { assert_eq(c, 199u32); }
+        let r = wcrt_convert(1, pages[i], 0, 0, buf[..], result.as_mut_slice());
+        assert_eq(r.extra, 0u32); assert(slice_eq(src[..], result[..]));
+    }
+}
+@test
+fn strict_and_lossy() can(Alloc, Panic) {
+    var dst = [77u8; 12]; let bad: [u8; 4] = [0xe2u8, 130, 33, 255]; let unpaired: [u8; 2] = [0u8, 216];
+    assert_eq(wcrt_convert(0, 65001, 8, 0, bad[..], dst.as_mut_slice()).error, 1113u32);
+    assert_eq(dst[0], 77u8);
+    assert_eq(wcrt_convert(0, 65001, 0, 0, bad[..], dst.as_mut_slice()).value, 3u64);
+    assert_eq(unit(dst[..], 0, true), 65533u32); assert_eq(unit(dst[..], 1, true), 33u32);
+    assert_eq(wcrt_convert(1, 65001, 128, 0, unpaired[..], dst.as_mut_slice()).error, 1113u32);
+    assert_eq(wcrt_convert(1, 1252, 0, 42, unpaired[..], dst.as_mut_slice()).extra, 1u32);
+    assert_eq(dst[0], 42u8);
+    assert_eq(wcrt_convert(0, 65001, 1, 0, "x", dst.as_mut_slice()).error, 1004u32);
+    assert_eq(wcrt_convert(0, 65001, 0, 0, "abc", dst.as_mut_slice()[..2]).error, 122u32);
+    assert_eq(wcrt_convert(0, 999, 0, 0, "x", dst.as_mut_slice()).error, 87u32);
+    assert_eq(wcrt_convert(2, 999, 1, 0, "abc", dst.as_mut_slice()[..2]).value, 1u64);
+}
+@test
+fn case_and_weights() can(Alloc, Panic) {
+    var b = [0u8; 24]; let s: [u8; 4] = [0xdfu8, 0, 0, 0]; let pair: [u8; 6] = [83u8, 0, 83, 0, 0, 0];
+    assert_eq(wcrt_map(3, 512, s[..], b.as_mut_slice()).value, 3u64); assert(slice_eq(b[..6], pair[..]));
+    let sigma: [u8; 4] = [0x9fu8, 3, 0xa3, 3];
+    assert_eq(wcrt_map(1, 256, sigma[..], b.as_mut_slice()).value, 2u64); assert_eq(unit(b[..], 1, true), 0x3c2u32);
+    assert_eq(wcrt_compare(1, sigma[..], b[..4]).value, 2u64);
+    assert_eq(wcrt_map(1, 1024, sigma[..], b.as_mut_slice()).value, 7u64);
+    assert_eq(b[6], 0u8);
+    let a: [u8; 4] = [65u8, 0, 66, 255]; assert_eq(wcrt_map(0, 1025, a[..], b.as_mut_slice()).value, 4u64);
+    assert_eq(b[1], 98u8); assert_eq(b[3], 0u8);
+}
+@test
+fn locale_fields() can(Alloc, Panic) {
+    var b = [0u8; 48];
+    assert_eq(wcrt_locale(0, 0x5c, 0, "", b.as_mut_slice()).value, 6u64); assert(slice_eq(b[..5], "en-US"));
+    assert_eq(wcrt_locale(1, 0x20000001, 0, "", b.as_mut_slice()).value, 2u64); assert_eq(unit(b[..], 0, true), 1033u32);
+    assert_eq(wcrt_locale(8, 0, 0, "EN-us", b.as_mut_slice()).value, 1033u64);
+    assert_eq(wcrt_locale(0, 65535, 0, "", b.as_mut_slice()).error, 1004u32);
+    assert_eq(wcrt_locale(2, 1, 0, "Az9 ", b.as_mut_slice()).value, 1u64); assert_eq(unit(b[..], 0, true), 0x181u32);
+    let n: [u8; 14] = [45u8, 0, 49, 0, 50, 0, 51, 0, 52, 0, 46, 0, 53, 0];
+    assert_eq(wcrt_locale(4, 0, 0, n[..], b.as_mut_slice()).value, 11u64);
+    assert_eq(b[2], 36u8); assert_eq(b[6], 44u8); assert_eq(b[18], 48u8);
+}
+
+fn save(ctx: usize, path: *u8, n: usize, data: *u8, count: usize) -> i32 can(Block, LockLevel <= 5) {
+    if n != 1 || trust(RawPtr) { *path } != 97 { return 0; }
+    if ctx == 0 { return 1; }
+    if count != 5 { return 0; }
+    let bytes = trust(RawPtr) { slice_from_raw(data, count) };
+    return if bytes[0] == 65 && bytes[1] == 0 && bytes[4] == 66 { 1i32 } else { 0i32 };
+}
+fn state(pid: u32, op: u32, key: u64, v: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    var b = [0u8; 1];
+    return wcrt_state(pid, op, key, v, b.as_mut_slice()[..0]).value;
+}
+@test
+fn isolated_errno_rand_exit() can(Alloc, Block, Panic, LockLevel <= 5) {
+    let a = state(1, 0, 0, 0); assert(a != 0 && a != state(2, 0, 0, 0));
+    assert_eq(state(1, 2, 0, 34), 0u64); assert_eq(state(1, 1, 0, 0), 34u64); assert_eq(state(2, 1, 0, 0), 0u64);
+    assert_eq(state(1, 4, 0, 0), 41u64); assert_eq(state(1, 4, 0, 0), 18467u64); assert_eq(state(2, 4, 0, 0), 41u64);
+    assert_eq(state(1, 3, 0, 1), 0u64); assert_eq(state(1, 4, 0, 0), 41u64);
+    assert_eq(state(1, 10, 0, 129), 0u64); assert_eq(state(1, 11, 0, 0), 129u64);
+    assert_eq(state(1, 13, 0, 0), 3u64); assert_eq(state(2, 15, 0, 0), 0u64);
+    assert_eq(wcrt_retire(1, 0, save), 0u32); assert_eq(state(1, 1, 0, 0), 0u64);
+    assert_eq(state(1, 11, 0, 0), 0u64); assert_eq(state(1, 15, 0, 0), 0u64);
+    assert_eq(wcrt_retire(1, 0, save), 0u32); assert_eq(wcrt_retire(2, 0, save), 0u32);
+}
+@test
+fn onexit_growth_and_lifo() can(Alloc, Block, Panic, LockLevel <= 5) {
+    var b = [255u8; 32];
+    assert_eq(wcrt_state(3, 6, 9, 0, b.as_mut_slice()).value, 0u64);
+    assert_eq(b[23], 0u8); assert_eq(b[24], 255u8);
+    assert_eq(state(3, 8, 7, 88), 88u64);
+    for i in 1u64..4098u64 { assert_eq(state(3, 7, 9, i), 0u64); }
+    for i in 1u64..4098u64 { assert_eq(state(3, 9, 9, 0), 4098u64 - i); }
+    assert_eq(state(3, 9, 9, 0), 0u64); assert_eq(state(3, 9, 7, 0), 88u64);
+    assert_eq(wcrt_retire(3, 0, save), 0u32);
+}
+@test
+fn stream_holes_and_retirement() can(Alloc, Block, Panic, LockLevel <= 5) {
+    var b = [0u8; 56];
+    assert_eq(wcrt_open(4, "a", "r", 0, 0, "").error, 2u32); assert_eq(state(4, 1, 0, 0), 2u64);
+    assert_eq(wcrt_open(4, "a", "w+", 0, 0, "").value, 512u64);
+    assert_eq(wcrt_open(5, "a", "a+", 0, 1, "line\n").value, 512u64);
+    assert_eq(wcrt_io(4, 512, 1, 0, 0, "A", b.as_mut_slice()).value, 1u64);
+    assert_eq(wcrt_io(4, 512, 2, 3, 1, "", b.as_mut_slice()).value, 0u64);
+    assert_eq(wcrt_io(4, 512, 11, 66, 0, "", b.as_mut_slice()).value, 66u64);
+    assert_eq(wcrt_io(4, 512, 7, 0, 0, "", b.as_mut_slice()).value, 0u64); assert_eq(b[24], 5u8);
+    assert_eq(wcrt_io(4, 512, 2, 0, 0, "", b.as_mut_slice()).value, 0u64);
+    assert_eq(wcrt_io(4, 512, 16, 2, 0, "", b.as_mut_slice()).value, 2u64);
+    assert_eq(b[1], 0u8); assert_eq(b[4], 66u8);
+    assert_eq(wcrt_io(4, 512, 5, 97, 0, "", b.as_mut_slice()).value, 97u64);
+    assert_eq(wcrt_io(4, 512, 8, 0, 0, "", b.as_mut_slice()).value, 97u64);
+    assert_eq(wcrt_io(4, 512, 8, 0, 0, "", b.as_mut_slice()).value, u64.MAX);
+    assert_eq(wcrt_retire(4, 1, save), 0u32);
+    assert_eq(wcrt_io(5, 512, 3, 0, 0, "", b.as_mut_slice()).value, 5u64);
+    assert_eq(wcrt_io(5, 512, 2, -5, 2, "", b.as_mut_slice()).value, 0u64);
+    assert_eq(wcrt_io(5, 512, 6, 0, 0, "", b.as_mut_slice()).value, 5u64); assert(slice_eq(b[..5], "line\n"));
+    assert_eq(wcrt_retire(5, 0, save), 0u32);
+}
+@test
+fn flush_error_and_close() can(Alloc, Block, Panic, LockLevel <= 5) {
+    var b = [0u8; 1];
+    assert_eq(wcrt_open(6, "a", "", 1, 0, "").error, 2u32);
+    assert_eq(wcrt_open(6, "a", "", 513, 0, "").value, 512u64);
+    assert_eq(wcrt_flush(6, 512, 0, 1, save), 5u32); assert_eq(state(6, 1, 0, 0), 5u64);
+    assert_eq(wcrt_flush(6, 512, 1, 1, save), 0u32);
+    assert_eq(wcrt_io(6, 512, 3, 0, 0, "", b.as_mut_slice()).value, u64.MAX);
+    assert_eq(wcrt_io(6, 2, 14, 0, 0, "ok", b.as_mut_slice()).extra, 1u32);
+    assert_eq(wcrt_retire(6, 0, save), 0u32);
+}
+@test
+fn registry_growth() can(Alloc, Block, Panic, LockLevel <= 5) {
+    let addr = state(100, 0, 0, 0);
+    for i in 100u32..400u32 { assert_eq(state(i, 2, 0, i as u64), 0u64); }
+    for i in 101u32..400u32 {
+        assert_eq(state(i, 1, 0, 0), i as u64);
+        assert_eq(wcrt_retire(i, 0, save), 0u32);
+    }
+    assert_eq(state(100, 0, 0, 0), addr); assert_eq(wcrt_retire(100, 0, save), 0u32);
+}
+@test
+fn environment_and_tokens() can(Alloc, Block, Panic, LockLevel <= 5) {
+    var b = [0u8; 64];
+    assert_eq(wcrt_text(7, 1, 0, "Path", "abc", b.as_mut_slice()).error, 0u32);
+    let ptr = wcrt_text(7, 0, 0, "Path", "", b.as_mut_slice()).value; assert(ptr != 0);
+    assert_eq(trust(RawPtr) { *(ptr as *u8) }, 97u8);
+    assert_eq(wcrt_text(7, 0, 0, "PATH", "", b.as_mut_slice()).value, 0u64);
+    let line = "app \"two words\" \"\" a\\\"b";
+    let args = wcrt_text(7, 3, 0, line, "", b.as_mut_slice());
+    assert_eq(args.extra, 4u32); assert(slice_eq(b[4..13], "two words")); assert_eq(b[14], 0u8);
+    assert(slice_eq(b[15..18], "a\"b"));
+    assert_eq(wcrt_text(7, 4, 12, " ", "", b.as_mut_slice()[4..]).value, 0u64);
+    assert_eq(wcrt_text(7, 5, 12, " ", "", b.as_mut_slice()[4..]).value, 4u64);
+    assert_eq(wcrt_text(7, 5, 12, " ", "", b.as_mut_slice()[4..]).value, u64.MAX);
+    assert_eq(wcrt_retire(7, 0, save), 0u32);
+}
+@test
+fn argv_and_file_growth() can(Alloc, Block, Panic, LockLevel <= 5) {
+    var bulk = try Vec::[u8].filled(131073, 65) else |e| panic("allocation");
+    defer (move bulk).dispose();
+    var empty = [0u8; 1];
+    assert_eq(wcrt_text(8, 3, 0, bulk.as_slice(), "", empty.as_mut_slice()[..0]).value, 131074u64);
+    assert_eq(wcrt_open(8, "a", "w", 0, 0, "").value, 512u64);
+    var b = [0u8; 1];
+    assert_eq(wcrt_io(8, 512, 1, 0, 0, bulk.as_slice(), b.as_mut_slice()).value, 131073u64);
+    assert_eq(wcrt_retire(8, 0, save), 0u32);
+}
+fn exchange(ctx: usize, ptr: *mut u8, n: usize) -> i32 can(Block) {
+    if n != 5 { return -1; }
+    if ctx == 0 { trust(RawPtr) { for i in 0usize..4usize { *ptr_add(ptr, i) = (i + 65) as u8; } } return 4; }
+    return if trust(RawPtr) { *ptr_add(ptr, 3) } == 68 { 5i32 } else { -1i32 };
+}
+@test
+fn scatter_gather() can(Alloc, Block, Panic) {
+    var a = [0u8; 2]; var b = [0u8; 3];
+    let parts = [span(a.as_mut_slice()), span(b.as_mut_slice())];
+    assert_eq(wcrt_buffers(1, parts[..], 0, exchange).extra, 4u32);
+    assert(slice_eq(a[..], "AB")); assert(slice_eq(b[..2], "CD")); assert_eq(b[2], 0u8);
+    assert_eq(wcrt_buffers(0, parts[..], 1, exchange).extra, 5u32);
+}
+@test
+fn ipv4_address() can(Alloc, Panic) {
+    var input = [0u8; 48]; var sa = [0u8; 16]; var result = [0u8; 48];
+    let s = "192.0.2.7:8080";
+    for i in 0usize..s.len() { input[i * 2] = s[i]; }
+    assert_eq(wcrt_address(0, 2, input[..], sa.as_mut_slice()).extra, 16u32);
+    assert_eq(sa[2], 31u8); assert_eq(sa[3], 144u8); assert_eq(sa[7], 7u8);
+    assert_eq(wcrt_address(1, 0, sa[..], result.as_mut_slice()).extra, 15u32);
+    assert(slice_eq(result[..], input[..]));
+    assert_eq(wcrt_address(3, 0, sa[..], result.as_mut_slice()).extra, 5u32); assert(slice_eq(result[..4], "8080"));
+    var empty_in = [0u8; 0]; var empty_out = [0u8; 0];
+    let r_nop1 = wcrt_address(5, 0x9800000c, empty_in[..], empty_out.as_mut_slice());
+    assert_eq(r_nop1.error, 0u32); assert_eq(r_nop1.extra, 0u32);
+    let r_nop2 = wcrt_address(5, 0x8004667e, empty_in[..], empty_out.as_mut_slice());
+    assert_eq(r_nop2.error, 0u32); assert_eq(r_nop2.extra, 0u32);
+    assert_eq(wcrt_address(5, 0x4004667f, empty_in[..], empty_out.as_mut_slice()).error, 10014u32);
+    var four = [9u8; 4];
+    let r_avail = wcrt_address(5, 0x4004667f, empty_in[..], four.as_mut_slice());
+    assert_eq(r_avail.error, 0u32); assert_eq(r_avail.extra, 4u32);
+    assert_eq(four[0], 0u8); assert_eq(four[3], 0u8);
+    assert_eq(wcrt_address(5, 0xdeadbeef, empty_in[..], four.as_mut_slice()).error, 10045u32);
+}
+@test
+fn arithmetic() can(Panic) {
+    assert_eq(wcrt_math(0, 0x7fc00000, 0x3f800000), 0x3f800000u32);
+    assert_eq(wcrt_math(2, 0xc0000000, 0x40400000), 0xc1000000u32);
+    assert_eq(wcrt_math(3, 0xbf000000, 0), 0xbf800000u32);
+    assert_eq(wcrt_math(4, 0xbfc00000, 0), 0xfffffffeu32);
+}
+fn invoke(ctx: usize, id: u64) -> i32 can(Alloc, Block, LockLevel <= 5) {
+    let pid = ctx as u32;
+    if id == 91 { return 7; }
+    if id == 92 { let _ = state(pid, 7, 10, 96); }
+    let _ = state(pid, 2, 0, id);
+    return 0;
+}
+@test
+fn initializer_and_hook_reentry() can(Alloc, Block, Panic, LockLevel <= 5) {
+    let a: [u64; 4] = [0, 90, 91, 93];
+    assert_eq(wcrt_callbacks(9, 1, 0, a[..], 9, invoke).value, 7u64);
+    assert_eq(state(9, 11, 0, 0), 91u64); assert_eq(state(9, 1, 0, 0), 90u64);
+    assert_eq(wcrt_callbacks(9, 0, 0, a[..], 9, invoke).value, 0u64);
+    assert_eq(state(9, 11, 0, 0), 0u64); assert_eq(state(9, 1, 0, 0), 93u64);
+    let _ = state(9, 7, 10, 92);
+    assert_eq(wcrt_callbacks(9, 2, 10, a[..0], 9, invoke).value, 0u64);
+    assert_eq(state(9, 1, 0, 0), 96u64);
+    assert_eq(wcrt_retire(9, 0, save), 0u32);
+}
+@test
+fn numeric_boundaries() can(Panic) {
+    assert_eq(wcrt_math(0, 0x80000000, 0), 0x80000000u32);
+    assert_eq(wcrt_math(1, 0, 0x80000000), 0u32);
+    assert_eq(wcrt_math(2, 0xffc00042, 0x3f800000), 0x7fc00042u32);
+    assert_eq(wcrt_parse(6, 0, "010").value, 10u64);
+    var a = [0u8; 4]; let args = [span(a.as_mut_slice())];
+    assert_eq(wcrt_scan("15", "%I32d", args[..]).value, 1u64);
+    assert_eq(a[0], 15u8);
+}
+@test
+fn long_string_span() can(Alloc, Panic) {
+    var text = try Vec::[u8].filled(8193, 65) else |e| panic("allocation");
+    defer (move text).dispose();
+    let args = [span(text.as_mut_slice())]; var out = [0u8; 3];
+    assert_eq(wcrt_format(0, "%s", args[..], out.as_mut_slice()).value, 8193u64);
+    assert_eq(out[1], 65u8); assert_eq(out[2], 0u8);
+}
+@test
+fn composition_flags() can(Alloc, Panic) {
+    var text = [0u8; 4]; var a = [0u8; 2]; let acute = [233u8; 1];
+    assert_eq(wcrt_convert(0, 1252, 2, 0, acute[..], text.as_mut_slice()).value, 2u64);
+    assert_eq(unit(text[..], 0, true), 101u32); assert_eq(unit(text[..], 1, true), 769u32);
+    assert_eq(wcrt_convert(1, 1252, 512, 0, text[..], a.as_mut_slice()).value, 1u64);
+    assert_eq(a[0], 233u8);
+    text[0] = 120;
+    assert_eq(wcrt_convert(1, 1252, 528, 0, text[..], a.as_mut_slice()).value, 1u64);
+    assert_eq(a[0], 120u8);
+    assert_eq(wcrt_convert(1, 1252, 576, 0, text[..], a.as_mut_slice()).extra, 1u32);
+    assert_eq(a[0], 63u8);
+    let face = [1u8; 1];
+    assert_eq(wcrt_convert(0, 437, 4, 0, face[..], text.as_mut_slice()).value, 1u64);
+    assert_eq(unit(text[..], 0, true), 9786u32);
+}
+@test
+fn format_argument_plan() can(Alloc, Panic) {
+    var b = [0xffu8; 32];
+    let a = [slot(10), slot(13), slot(0), slot(77), slot(1), slot(0)];
+    let fmt = "%% %*.*ls %d %.0s %s";
+    assert_eq(wcrt_format(4, fmt, a[..0], b.as_mut_slice()[..0]).value, 24u64);
+    assert_eq(wcrt_format(4, fmt, a[..], b.as_mut_slice()).value, 24u64);
+    for i in 0usize..24usize {
+        if i == 8 { assert_eq(b[i], 13u8); }
+        else if i == 11 { assert_eq(b[i], 128u8); }
+        else if i == 22 { assert_eq(b[i], 16u8); }
+        else { assert_eq(b[i], 0u8); }
+    }
+    assert_eq(b[24], 255u8);
+}
+
+@test
+fn wide_string_plan_and_result() can(Alloc, Panic) {
+    var b = [0u8; 20];
+    let f: [u8; 6] = [37u8, 0, 115, 0, 0, 0];
+    var text: [u8; 12] = [85u8, 0, 84, 0, 70, 0, 45, 0, 56, 0, 0, 0];
+    let a = [span(text.as_mut_slice())];
+    assert_eq(wcrt_format(13, f[..], a[..], b.as_mut_slice()).value, 4u64);
+    assert(b[3] >= 128);
+    assert_eq(wcrt_format(11, f[..], a[..], b.as_mut_slice()).value, 5u64);
+    assert(slice_eq(b[..12], text[..]));
+}

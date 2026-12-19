@@ -1,0 +1,649 @@
+import selection.{ PciCandidate, PciInventory, GENERAL, INTEL_GPU, NVIDIA_GPU, NVIDIA_AUDIO, XHCI, LPSS,
+    HDA, NVME };
+import c_abi.{ pci_bus_select_device, pci_bus_bridge_register, pci_bus_default_limits,
+    pci_bus_config_read, pci_bus_bar_bytes, pci_bus_suspend, pci_bus_retained_address,
+    pci_bus_clear_bus_master, pci_bus_bounds, pci_bus_subregion, pci_bus_describe, pci_bus_size_bars,
+    pci_bus_size_memory_bars, pci_bus_restore_reset_bars, pci_bus_assign_unassigned_bar0,
+    pci_bus_bridge_covers, pci_bus_translate, pci_bus_select_unassigned_mmio_bar,
+    pci_bus_active_translation, pci_bus_translation_off, pci_bus_find_pcie_ext_cap,
+    pci_bus_master_interrupts_contained, pci_bus_admit_bus_master, pci_bus_clear_reset_interrupts,
+    pci_bus_prepare_msix, pci_bus_activate_msix, pci_bus_prepare_msi, pci_bus_activate_msi,
+    pci_bus_disable_msi, pci_bus_claim, pci_bus_reserve_bar, pci_bus_bar_window, pci_bus_bar_access,
+    pci_bus_release_bar, pci_bus_poisoned, pci_bus_quarantine_decode, pci_bus_enable,
+    pci_bus_runtime_transfer, pci_bus_prepare_route, pci_bus_activate_route, pci_bus_release_msi,
+    pci_bus_reset_xhci, pci_bus_reset_nvme, pci_bus_reset_hda, pci_bus_reset_lpss_i2c,
+    pci_bus_suspend_pm_d3hot, pci_bus_wake_pm_d0, pci_bus_idle_pcie_function, pci_bus_function_reset,
+    pci_bus_enumerate, pci_bus_address, pci_bus_bus_window, pci_bus_valid_root,
+    pci_bus_directly_connects, pci_bus_modern_virtio };
+import registers.{ PciReply, PciIo, INVALID, DENIED, MAPPING, UNKNOWN, TIMEOUT, INTERNAL };
+import ownership.{ PciExclusions, PciSpan, PciBorrow, PciIrqContext };
+import bars.{ PciBarSpec, PciSizedBar, PciAperture, PciWindow };
+import capabilities.{ PciBarLengths };
+import inventory.{ PciFunction, PciRoot, PciScan };
+
+static REGS: [AtomicU32; 1024] = [AtomicU32.new(0u32); 1024];
+static CLOCK: AtomicU64 = AtomicU64.new(0u64);
+static WRITES: AtomicU32 = AtomicU32.new(0u32);
+static QUIET: AtomicU64 = AtomicU64.new(0u64);
+
+fn put(p: u32, v: u32) {
+    REGS[((p >> 2u32) & 1023u32) as usize].store(v, Ordering.Release);
+}
+fn get(p: u32) -> u32 {
+    return REGS[((p >> 2u32) & 1023u32) as usize].load(Ordering.Acquire);
+}
+
+fn access(mode: u64, p: u32, op: u32, v: u32) -> PciReply {
+    if op == 0u32 {
+        let t = CLOCK.fetch_add(60000000u64, Ordering.AcqRel);
+        return PciReply { value: if mode == 7u64 { u64.MAX - t } else { t + 60000000u64 }, ..default };
+    }
+    if p > 4095u32 || CLOCK.load(Ordering.Acquire) < QUIET.load(Ordering.Acquire) { return PciReply { status: INTERNAL, ..default }; }
+    let width = op & 7u32;
+    let shift = (p & 3u32) * 8u32;
+    let mask = if width == 4u32 { u32.MAX } else if width == 2u32 { 65535u32 } else { 255u32 };
+    if (op & 8u32) == 0u32 {
+        if mode == 6u64 && p == 256u32 { return PciReply { status: 14u32, ..default }; }
+        return PciReply { value: ((get(p) >> shift) & mask) as u64, ..default };
+    }
+    let count = WRITES.fetch_add(1u32, Ordering.AcqRel);
+    if mode == 2u64 { return PciReply { ..default }; }
+    if mode == 3u64 && count == 2u32 { return PciReply { status: 14u32, ..default }; }
+    var value = v;
+    if (mode == 1u64 || mode == 3u64) && p >= 16u32 && p < 40u32 {
+        if p == 16u32 { value = (v & 0xfffff000u32) | 4u32; }
+        else if p != 20u32 && v == u32.MAX { value = 0u32; }
+    }
+    if mode == 4u64 && p == 120u32 && (v & 32768u32) != 0u32 {
+        value = 0u32;
+        put(128, 0); put(152, 0); put(520, 0); put(524, 0);
+        QUIET.store(CLOCK.load(Ordering.Acquire) + 160000000u64, Ordering.Release);
+    }
+    if mode == 4u64 && p == 520u32 && get(524) != 40u32 { return PciReply { status: INTERNAL, ..default }; }
+    if mode == 5u64 && p == 32u32 && v == 2u32 {
+        value = 0u32;
+        QUIET.store(CLOCK.load(Ordering.Acquire) + 120000000u64, Ordering.Release);
+    }
+    if mode == 8u64 && p == 4u32 { value = v & ~1024u32; }
+    put(p, (get(p) & ~(mask << shift)) | ((value & mask) << shift));
+    return PciReply { ..default };
+}
+
+fn fresh(mode: u64) -> PciIo {
+    for i in 0usize..1024usize { REGS[i].store(0u32, Ordering.Release); }
+    CLOCK.store(0u64, Ordering.Release);
+    QUIET.store(0u64, Ordering.Release);
+    WRITES.store(0u32, Ordering.Release);
+    return PciIo { ctx: mode, access: access };
+}
+
+fn window(ctx: u64, i: u32) -> PciWindow {
+    if ctx == 2u64 { return PciWindow { bus_start: 4096u64, length: 8192u64, translation: 4096u64, kind: 0u32 }; }
+    if ctx == 3u64 { return PciWindow { bus_start: u64.MAX, length: 8192u64, translation: 0u64, kind: 0u32 }; }
+    if i == 0u32 { return PciWindow { bus_start: 0x80800000u64, length: 0x5f800000u64, translation: 0u64, kind: 0u32 }; }
+    return PciWindow { bus_start: 0x8000000000u64, length: 0x38000000000u64, translation: 0u64, kind: 0u32 };
+}
+fn occupied(ctx: u64, i: u32) -> u64 {
+    if i == 0u32 { return 0x8000000000u64; }
+    if i == 1u32 { return 0x8070000000u64; }
+    return 0x8071377000u64;
+}
+fn conflicts(ctx: u64, base: u64, bytes: u64) -> bool { return ctx == base; }
+fn aperture(ctx: u64, n: u32) -> PciAperture {
+    return PciAperture { ctx: ctx, windows: n, bases: 3u32, window: window, occupied: occupied, conflicts: conflicts };
+}
+
+@test
+fn select_unassigned_mmio_bar_avoids_firmware_bars_and_conflicts() can(Panic) {
+    let first = pci_bus_select_unassigned_mmio_bar(aperture(0, 2), 4096);
+    assert(first >= 0x80b1000000u64 && first < 0x40000000000u64);
+    assert_eq(first & 4095u64, 0u64);
+    assert_eq(pci_bus_select_unassigned_mmio_bar(aperture(first, 2), 4096), first + 4096u64);
+    assert_eq(pci_bus_select_unassigned_mmio_bar(aperture(0, 1), 4096), 0u64);
+    assert_eq(pci_bus_select_unassigned_mmio_bar(aperture(0, 2), 6144), 0u64);
+}
+
+@test
+fn assign_unassigned_bar0_programs_64bit_4k_bar_only_when_idle() can(Panic) {
+    let io = fresh(1);
+    put(16, 4);
+    assert_eq(pci_bus_assign_unassigned_bar0(io, 0x80b2003000, 4096), 0u32);
+    assert_eq(get(16), 0xb2003004u32);
+    assert_eq(get(20), 128u32);
+    put(4, 2);
+    assert_eq(pci_bus_assign_unassigned_bar0(io, 0x80b2004000, 4096), DENIED);
+    put(4, 0);
+    assert_eq(pci_bus_assign_unassigned_bar0(io, 0x80b2004000, 4096), DENIED);
+    put(16, 4); put(20, 0);
+    assert_eq(pci_bus_assign_unassigned_bar0(io, 0x80b2004000, 8192), DENIED);
+    assert_eq(get(16), 4u32); assert_eq(get(20), 0u32);
+    assert_eq(pci_bus_assign_unassigned_bar0(io, 1, 4096), INVALID);
+}
+
+@test
+fn suspend_pm_d3hot_disables_decode_and_sets_d3hot_in_pmcsr() can(Panic) {
+    let io = fresh(0);
+    assert_eq(pci_bus_suspend_pm_d3hot(io).value, 0u64);
+    put(4, 0x100007); put(52, 80); put(80, 0x8009); put(128, 0x30001); put(132, 8);
+    let r = pci_bus_suspend_pm_d3hot(io);
+    assert_eq(r.status, 0u32); assert_eq(r.value, 1u64);
+    assert_eq(get(4), 0x100400u32); assert_eq(get(132), 11u32);
+    assert_eq(pci_bus_wake_pm_d0(io), 0u32);
+    assert_eq(get(132), 8u32);
+    put(80, 0x5009);
+    assert_eq(pci_bus_suspend_pm_d3hot(io).status, INVALID);
+}
+
+@test
+fn function_reset_preserves_pcie_l1_pm_substates() can(Panic) {
+    let io = fresh(4);
+    put(0, 0x54281344); put(4, 0x100007); put(52, 112);
+    put(112, 0x20010); put(116, 0x10000000); put(120, 16);
+    put(128, 0x142); put(152, 0x400);
+    put(256, 0x20000001); put(512, 0x1001e); put(520, 15); put(524, 40);
+    assert_eq(pci_bus_function_reset(io), 0u32);
+    assert_eq(get(4), 0x100000u32); assert_eq(get(120), 16u32);
+    assert_eq(get(128), 0x142u32); assert_eq(get(152), 1024u32);
+    assert_eq(get(520), 15u32); assert_eq(get(524), 40u32);
+    assert_eq(pci_bus_idle_pcie_function(io), 0u32);
+    put(120, 0x200000);
+    assert_eq(pci_bus_idle_pcie_function(io), DENIED);
+    assert_eq(pci_bus_function_reset(io), TIMEOUT);
+}
+
+@test
+fn memory_bar_masks_and_paired_slots() can(Panic) {
+    var spec = PciBarSpec { saved: [0u32; 6], masks: [0u32; 6] };
+    spec.saved[0] = 0x1000u32; spec.masks[0] = 0xfffff000u32;
+    spec.saved[1] = 0x200cu32; spec.saved[2] = 1u32;
+    spec.masks[1] = 0xffffe00cu32; spec.masks[2] = u32.MAX;
+    let r = pci_bus_describe(spec, false);
+    assert_eq(r.status, 0u32);
+    assert_eq(r.slots[0].bytes, 4096u64);
+    assert_eq(r.slots[1].bytes, 8192u64);
+    assert_eq(r.slots[1].bus, 0x100002000u64);
+    assert_eq(r.slots[2].bytes, 0u64);
+    spec.saved[3] = 1u32;
+    assert_eq(pci_bus_describe(spec, false).status, UNKNOWN);
+    assert_eq(pci_bus_describe(spec, true).status, 0u32);
+    spec.saved[5] = 4u32;
+    assert_eq(pci_bus_describe(spec, true).status, UNKNOWN);
+    spec.saved[5] = 0u32;
+    spec.masks[0] = 0xffffd000u32;
+    assert_eq(pci_bus_describe(spec, true).status, INVALID);
+    spec.masks[0] = 0xffffe000u32;
+    assert_eq(pci_bus_describe(spec, true).status, DENIED);
+    spec.masks[0] = 0u32;
+    assert_eq(pci_bus_describe(spec, true).status, INVALID);
+}
+
+@test
+fn failed_probe_restores_halves_with_decode_off() can(Panic) {
+    let io = fresh(3);
+    put(4, 3); put(16, 0x1004); put(20, 1); put(24, 0x81);
+    assert_eq(pci_bus_size_memory_bars(io).status, 14u32);
+    assert_eq(get(4), 0u32); assert_eq(get(16), 0x1004u32);
+    assert_eq(get(20), 1u32); assert_eq(get(24), 129u32);
+    assert_eq(WRITES.load(Ordering.Acquire), 9u32);
+    let ok = fresh(1);
+    put(4, 3); put(16, 0x1004); put(20, 1); put(24, 0x81);
+    let r = pci_bus_size_memory_bars(ok);
+    assert_eq(r.status, 0u32);
+    assert_eq(r.slots[0].bus, 0x100001000u64);
+    assert_eq(get(4), 2u32);
+    put(4, 4);
+    assert_eq(pci_bus_size_bars(ok).status, DENIED);
+    let ignored = fresh(2);
+    put(4, 3);
+    assert_eq(pci_bus_size_bars(ignored).status, MAPPING);
+    assert_eq(WRITES.load(Ordering.Acquire), 2u32);
+}
+
+@test
+fn restore_bars_requires_idle_decode() can(Panic) {
+    let io = fresh(0);
+    let spec = PciBarSpec { saved: [0x1000u32; 6], masks: [0u32; 6] };
+    put(4, 1);
+    assert_eq(pci_bus_restore_reset_bars(io, spec), DENIED);
+    put(4, 0); put(16, 0x1000);
+    assert_eq(pci_bus_restore_reset_bars(io, spec), 0u32);
+    assert_eq(WRITES.load(Ordering.Acquire), 5u32);
+    assert_eq(get(36), 4096u32);
+}
+
+@test
+fn bridge_prefetch_and_translation() can(Panic) {
+    let io = fresh(0);
+    put(4, 2); put(36, 0x10011001); put(40, 1); put(44, 1);
+    let b = PciSizedBar { bus: 0x110000000u64, bytes: 0x100000u64 };
+    assert_eq(pci_bus_bridge_covers(io, b, true), 0u32);
+    assert_eq(pci_bus_bridge_covers(io, b, false), DENIED);
+    put(36, 0x10001001);
+    assert_eq(pci_bus_bridge_covers(io, b, true), INVALID);
+    put(32, 0x10001000);
+    assert_eq(pci_bus_bridge_covers(io, PciSizedBar { bus: 0x10000000u64, bytes: 0x100001u64 }, false), DENIED);
+    let bar = PciSizedBar { bus: 4096u64, bytes: 8192u64 };
+    assert_eq(pci_bus_translate(bar, aperture(2, 1)).value, 8192u64);
+    assert_eq(pci_bus_translate(bar, aperture(2, 2)).status, DENIED);
+    assert_eq(pci_bus_translate(bar, aperture(3, 1)).status, INVALID);
+    assert_eq(pci_bus_translate(PciSizedBar { bus: 8192u64, bytes: 8192u64 }, aperture(2, 1)).status, DENIED);
+}
+
+@test
+fn bounded_mmio_and_pointer_math() can(Panic) {
+    assert(pci_bus_bounds(8, 0, 8));
+    assert_eq(pci_bus_retained_address(2, 8, 0, 4).status, INVALID);
+    assert_eq(pci_bus_retained_address(4096, 8, 4, 4).value, 4100u64);
+    assert(!pci_bus_bounds(8, 4, 8));
+    assert(!pci_bus_bounds(8, 0, 3));
+    assert(!pci_bus_bounds(8, 1, 2));
+    assert(!pci_bus_bounds(u64.MAX, u64.MAX, 1));
+    assert_eq(pci_bus_subregion(u64.MAX, 8, 1, 1).status, INVALID);
+    assert_eq(pci_bus_subregion(8, 8, 4, 4).value, 12u64);
+    assert_eq(pci_bus_subregion(0, 8, 8, 0).status, INVALID);
+}
+
+fn caps(mode: u64, header: u32) -> PciIo {
+    let io = fresh(mode);
+    put(4, 0x100406); put(52, 64); put(64, header);
+    return io;
+}
+
+@test
+fn master_and_interrupt_containment() can(Panic) {
+    let io = caps(8, 5);
+    put(4, 0x100002);
+    assert_eq(pci_bus_admit_bus_master(io), 0u32);
+    assert_eq(get(4), 0x100006u32);
+    assert_eq(pci_bus_clear_bus_master(io), 0u32);
+    put(60, 256);
+    assert_eq(pci_bus_admit_bus_master(io), MAPPING);
+    assert_eq(pci_bus_prepare_msi(io).status, DENIED);
+    put(4, 0x100002); put(64, 0x10005);
+    assert_eq(pci_bus_admit_bus_master(io), DENIED);
+    put(64, 0x4005);
+    assert_eq(pci_bus_admit_bus_master(io), INVALID);
+    assert(pci_bus_master_interrupts_contained(6, 0));
+    assert(!pci_bus_master_interrupts_contained(7, 0));
+    assert(pci_bus_master_interrupts_contained(0x406, 1));
+}
+
+@test
+fn msi_wide_mask_and_disable() can(Panic) {
+    let io = caps(0, 0x1800005);
+    put(80, 0xdeadbeef);
+    let layout = pci_bus_prepare_msi(io);
+    assert_eq(layout.status, 0u32);
+    assert_eq(pci_bus_activate_msi(io, layout, 3, 5), INVALID);
+    assert_eq(pci_bus_activate_msi(io, layout, 4, 65536), INVALID);
+    assert_eq(pci_bus_activate_msi(io, layout, 0x12345678fee00000, 65535), 0u32);
+    assert_eq(get(68), 0xfee00000u32); assert_eq(get(72), 0x12345678u32);
+    assert_eq(get(76), 65535u32); assert_eq(get(80), 0xdeadbeeeu32);
+    assert_eq(pci_bus_activate_msi(io, layout, 0, 3), DENIED);
+    assert_eq(pci_bus_disable_msi(io, layout), 0u32);
+    assert_eq(pci_bus_disable_msi(io, layout), DENIED);
+    assert_eq(get(64), 0x1800005u32);
+}
+
+@test
+fn msi_sizes_and_conflicts() can(Panic) {
+    let io = caps(0, 5);
+    let l = pci_bus_prepare_msi(io);
+    assert_eq(pci_bus_activate_msi(io, l, 0x100000000, 0), INVALID);
+    put(64, 0x4805);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+    put(64, 0x4c05);
+    assert_eq(pci_bus_prepare_msi(io).status, 0u32);
+    put(64, 0x804c05);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+    put(64, 0x1005005);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+    put(64, 0x1805405);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+    put(64, 0x6005); put(96, 5);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+    put(96, 0x80000011);
+    assert_eq(pci_bus_prepare_msi(io).status, DENIED);
+    put(64, 0x100005);
+    assert_eq(pci_bus_prepare_msi(io).status, DENIED);
+    put(52, 248); put(248, 5);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+    put(52, 65);
+    assert_eq(pci_bus_prepare_msi(io).status, INVALID);
+}
+
+@test
+fn msix_table_and_pending_exclusions() can(Panic) {
+    let io = caps(0, 0x406011);
+    let bars = PciBarLengths { bytes: [4096u64; 6] };
+    put(68, 0); put(72, 1040);
+    put(96, 0x1100009); put(104, 1024); put(108, 16);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, DENIED);
+    put(104, 1048);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, DENIED);
+    put(104, 1056);
+    put(72, 1032);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, DENIED);
+    put(72, 4088);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, INVALID);
+    put(72, 1040); put(68, 6);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, INVALID);
+    put(68, 0); put(96, 0x10f0009);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, INVALID);
+    put(96, 0x10005);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, DENIED);
+    put(96, 17);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, INVALID);
+    put(96, 0x1100009);
+    let l = pci_bus_prepare_msix(io, bars);
+    assert_eq(l.status, 0u32); assert_eq(l.entries, 65u32);
+    assert_eq(get(64), 0xc0406011u32);
+    assert_eq(pci_bus_activate_msix(io, l), 0u32);
+    assert_eq(get(64), 0x80406011u32);
+    assert_eq(pci_bus_activate_msix(io, l), DENIED);
+    assert_eq(pci_bus_prepare_msix(io, bars).status, DENIED);
+}
+
+@test
+fn clear_plan_preserves_other_bits() can(Panic) {
+    let io = caps(0, 0x816005); put(96, 0xc0010011);
+    assert_eq(pci_bus_clear_reset_interrupts(io, true).status, DENIED);
+    put(4, 0x100002);
+    let p = pci_bus_clear_reset_interrupts(io, false);
+    assert_eq(p.count, 2u32); assert_eq(p.offsets[0], 64u32);
+    assert_eq(p.controls[0], 128u32); assert_eq(p.controls[1], 0x4001u32);
+    assert_eq(WRITES.load(Ordering.Acquire), 0u32);
+    assert_eq(pci_bus_clear_reset_interrupts(io, true).status, 0u32);
+    assert_eq(get(64), 0x806005u32); assert_eq(get(96), 0x40010011u32);
+    assert_eq(pci_bus_clear_reset_interrupts(io, true).count, 0u32);
+}
+
+@test
+fn extended_backlinks_cycles_and_masks() can(Panic) {
+    let io = fresh(0);
+    put(256, 0x30000001); put(768, 0x20000010); put(512, 15); put(516, 0x80000001);
+    let t = pci_bus_active_translation(io);
+    assert_eq(t.offset, 512u32); assert_eq(t.capability, 15u32); assert_eq(t.control, 0x80000001u32);
+    assert_eq(pci_bus_find_pcie_ext_cap(io, 15), 512u32);
+    assert_eq(pci_bus_translation_off(io), DENIED);
+    put(512, 19); put(516, 1);
+    assert_eq(pci_bus_translation_off(io), DENIED);
+    put(512, 27); put(516, 65536);
+    assert_eq(pci_bus_translation_off(io), DENIED);
+    put(512, 16);
+    assert_eq(pci_bus_translation_off(io), 0u32);
+    put(512, 0x30000010);
+    assert_eq(pci_bus_translation_off(io), INVALID);
+    assert_eq(pci_bus_find_pcie_ext_cap(io, 30), 0u32);
+    put(256, 0xffc00001); put(4092, 15);
+    assert_eq(pci_bus_translation_off(io), INVALID);
+    put(256, 0x10100001);
+    assert_eq(pci_bus_translation_off(io), INVALID);
+    let fault = fresh(6);
+    assert_eq(pci_bus_translation_off(fault), 14u32);
+    assert_eq(pci_bus_find_pcie_ext_cap(fault, 1), 0u32);
+}
+
+@test
+fn controller_quiescence_and_timeouts() can(Panic) {
+    let usb = fresh(5);
+    put(0, 0x1000020); put(36, 1);
+    assert_eq(pci_bus_reset_xhci(usb, 0x8086), 0u32);
+    put(36, 2049);
+    assert_eq(pci_bus_reset_xhci(usb, 0x8086), TIMEOUT);
+    let nvme = fresh(0);
+    put(4, 32); put(28, 2);
+    assert_eq(pci_bus_reset_nvme(nvme), 0u32);
+    assert_eq(get(12), u32.MAX);
+    put(28, 3); assert_eq(pci_bus_reset_nvme(nvme), TIMEOUT);
+    let reverse = fresh(7); put(4, 32); put(28, 1);
+    assert_eq(pci_bus_reset_nvme(reverse), INTERNAL);
+    let hda = fresh(0); put(0, 0x1000000); put(8, 0x103);
+    assert_eq(pci_bus_reset_hda(hda), 0u32); assert_eq(get(8), 2u32);
+    put(252, 0x44570140); put(48, 255); put(108, 1);
+    assert_eq(pci_bus_reset_lpss_i2c(hda), 0u32);
+    assert_eq(get(516), 7u32); assert_eq(get(48), 0u32); assert_eq(get(108), 0u32);
+}
+
+fn exclusion(ctx: u64, i: u32) -> PciSpan {
+    return PciSpan { start: 0x100800u64, end: 0x101800u64, device: false };
+}
+
+@test
+fn permanent_claims_borrows_routes_and_poison() can(Panic, LockLevel <= 2) {
+    let ex = PciExclusions { ctx: 0u64, count: 1u32, get: exclusion };
+    let conflict = pci_bus_claim(0, 0x100000, ex);
+    assert_eq(conflict.status, DENIED);
+    assert_eq(conflict.start, 0x100000u64); assert_eq(conflict.owner_start, 0x100800u64);
+    assert_eq(conflict.owner_end, 0x101800u64); assert(!conflict.device);
+    let a = pci_bus_claim(0, 4096, ex);
+    assert_eq(a.status, 0u32); assert_eq(a.owner, 1u32);
+    assert_eq(pci_bus_claim(0, 8192, ex).status, DENIED);
+    assert_eq(pci_bus_claim(1, 4096, ex).status, DENIED);
+    assert_eq(pci_bus_reserve_bar(1, 0, 4096, 4096, false, ex).status, DENIED);
+    assert_eq(pci_bus_reserve_bar(1, 0, 0x200000, 8192, true, ex).status, 0u32);
+    let other = pci_bus_claim(1, 0x201000, ex);
+    assert(other.device); assert_eq(other.owner_start, 0x200000u64); assert_eq(other.owner_end, 0x202000u64);
+    assert_eq(pci_bus_claim(1, 8192, ex).owner, 2u32);
+    assert_eq(pci_bus_reserve_bar(2, 1, 0x201000, 4096, false, ex).status, DENIED);
+    assert_eq(pci_bus_reserve_bar(2, 1, 0x202000, 4096, false, ex).status, 0u32);
+    var b = PciBorrow { owner: 1u32, index: 0u32, offset: 0u64, bytes: 8192u64, max_pages: 1u64, wc: false };
+    assert_eq(pci_bus_bar_window(b).status, UNKNOWN);
+    b.max_pages = 2u64;
+    let lease = pci_bus_bar_window(b);
+    assert_eq(lease.status, 0u32);
+    assert_eq(pci_bus_bar_window(b).status, DENIED);
+    assert_eq(pci_bus_bar_access(1, 0, lease.value, 0, 4).status, DENIED);
+    let io = caps(0, 5);
+    put(4, 0x100000);
+    assert_eq(pci_bus_enable(1, io, false, false), 0u32);
+    assert_eq(pci_bus_bar_access(1, 0, lease.value, 8188, 4).value, 8188u64);
+    assert_eq(pci_bus_bar_access(1, 0, lease.value, 8192, 4).status, INVALID);
+    assert_eq(pci_bus_enable(1, io, true, false), DENIED);
+    assert_eq(pci_bus_enable(1, io, true, true), 0u32);
+    let c = PciIrqContext { owner: 1u32, cpu_zero: true, masked: true, idle: true, domain_matches: true, direct: true, service: false };
+    let irq = pci_bus_prepare_route(io, c, false);
+    assert_eq(irq.status, 0u32);
+    assert_eq(pci_bus_prepare_route(io, c, true).status, DENIED);
+    assert_eq(pci_bus_activate_route(io, c, irq.tag, 0xfee00000, 33), 0u32);
+    assert_eq(pci_bus_activate_route(io, c, irq.tag, 0, 0), DENIED);
+    assert_eq(pci_bus_release_msi(io, c, irq.tag, true), DENIED);
+    assert_eq(pci_bus_release_msi(io, c, irq.tag, false), 0u32);
+    assert_eq(pci_bus_release_msi(io, c, irq.tag, false), DENIED);
+    put(64, 17); put(68, 0); put(72, 16);
+    let table = pci_bus_prepare_route(io, c, true);
+    assert_eq(table.status, 0u32);
+    assert_eq(table.table.entries, 1u32);
+    assert_eq(pci_bus_activate_route(io, c, table.tag, 0, 0), 0u32);
+    assert(!pci_bus_release_bar(2, 0, lease.value));
+    assert(pci_bus_release_bar(1, 0, lease.value));
+    b.wc = true;
+    let wc = pci_bus_bar_window(b);
+    assert_eq(wc.status, 0u32);
+    assert(!pci_bus_release_bar(1, 0, lease.value));
+    assert_eq(pci_bus_bar_access(1, 0, wc.value, 41, 23).status, 0u32);
+    assert(!pci_bus_runtime_transfer(1, true));
+    assert(pci_bus_release_bar(1, 0, wc.value));
+    b.wc = false;
+    let pinned = pci_bus_bar_window(b);
+    assert_eq(pci_bus_bar_bytes(1, 0).value, 8192u64);
+    assert_eq(pci_bus_config_read(1, io, 64, 1).value, 17u64);
+    assert_eq(pci_bus_config_read(1, io, 4096, 1).status, INVALID);
+    assert(!pci_bus_runtime_transfer(1, false));
+    assert(pci_bus_runtime_transfer(1, true));
+    assert(!pci_bus_release_bar(1, 0, pinned.value));
+    assert_eq(pci_bus_config_read(1, io, 0, 4).status, DENIED);
+    assert_eq(pci_bus_enable(2, io, false, false), DENIED);
+    put(4, 0x100002); put(64, 1);
+    assert_eq(pci_bus_enable(2, io, false, false), 0u32);
+    assert_eq(pci_bus_suspend(2, io).value, 1u64);
+    for n in 2u32..256u32 {
+        assert_eq(pci_bus_claim(n, 0x400000u64 + (n as u64) * 4096u64, ex).owner, n + 1u32);
+    }
+    assert_eq(pci_bus_claim(256, 0x600000, ex).status, 2u32);
+    assert_eq(pci_bus_quarantine_decode(2, io, 7), 0u32);
+    assert(!pci_bus_poisoned());
+    let ignore = fresh(2); put(4, 7);
+    assert_eq(pci_bus_quarantine_decode(3, ignore, 7), MAPPING);
+    assert(pci_bus_poisoned());
+    assert_eq(pci_bus_claim(257, 0x601000, ex).status, DENIED);
+    assert_eq(pci_bus_quarantine_decode(4, io, 7), 0u32);
+    assert(pci_bus_poisoned());
+}
+
+fn root(ctx: u64, i: u64) -> PciRoot {
+    var r = PciRoot { segment: 7u16, base_bus: 16u8, count: 1u32, starts: [16u8; 256], ends: [31u8; 256] };
+    if ctx == 6u64 { r.count = 2u32; r.ends[0] = 20u8; r.starts[1] = 22u8; }
+    return r;
+}
+
+fn inventory_read(ctx: u64, bdf: u32, p: u32, width: u32) -> PciReply {
+    let bus = (bdf >> 8u32) & 255u32;
+    let dev = bdf & 255u32;
+    if ctx == 0u64 {
+        if dev != 0u32 { return PciReply { value: 65535u64, ..default }; }
+        return access(0, p, width, 0);
+    }
+    if ctx == 1u64 || ctx == 2u64 {
+        if p == 0u32 { return PciReply { value: 0x10411af4u64, ..default }; }
+        if p == 14u32 && (dev & 7u32) == 0u32 { return PciReply { value: 128u64, ..default }; }
+        return PciReply { ..default };
+    }
+    if ctx == 4u64 && bus == 20u32 { return PciReply { status: 14u32, ..default }; }
+    let bridge = (bus == 16u32 && (dev == 0u32 || (ctx == 5u64 && dev == 8u32))) || (bus == 20u32 && dev == 0u32);
+    let endpoint = bus == 21u32 && (dev == 16u32 || dev == 19u32);
+    if !bridge && !endpoint { return PciReply { value: 65535u64, ..default }; }
+    if p == 0u32 { return PciReply { value: 0x10411af4u64, ..default }; }
+    if bridge {
+        if p == 14u32 { return PciReply { value: 1u64, ..default }; }
+        if p == 8u32 { return PciReply { value: 0x6040000u64, ..default }; }
+        if p == 24u32 {
+            if ctx == 7u64 { return PciReply { value: 16u64, ..default }; }
+            if dev == 8u32 { return PciReply { value: 0x1b1810u64, ..default }; }
+            if bus == 20u32 { return PciReply { value: 0x161514u64, ..default }; }
+            return PciReply { value: 0x191410u64, ..default };
+        }
+    }
+    if p == 14u32 && dev == 16u32 { return PciReply { value: 128u64, ..default }; }
+    return PciReply { ..default };
+}
+
+fn visit(ctx: u64, f: PciFunction) -> PciReply {
+    if ctx == 2u64 && (f.bdf & 255u32) == 136u32 { return PciReply { status: 4u32, ..default }; }
+    if ctx == 0u64 {
+        put(512, f.count);
+        put(516, f.caps[0].multiplier);
+        put(520, f.caps[0].kind as u32);
+        put(524, f.caps[1].entries as u32);
+        put(528, f.caps[1].pending_offset);
+        if f.caps[1].enabled && f.caps[1].masked { put(532, 1); }
+    }
+    return PciReply { ..default };
+}
+
+fn scan(ctx: u64) -> PciScan {
+    return PciScan { ctx: ctx, roots: 1u64, limits: pci_bus_default_limits(), root: root, read: inventory_read, visit: visit };
+}
+
+@test
+fn address_windows_and_bridge_topology() can(Panic) {
+    assert_eq(pci_bus_address(7, 16, 31, 7).value, 0x710ffu64);
+    assert_eq(pci_bus_address(0, 0, 32, 0).status, 1u32);
+    assert_eq(pci_bus_address(0, 0, 0, 8).status, 1u32);
+    assert_eq(pci_bus_bus_window(8, 7, 8).status, 2u32);
+    assert_eq(pci_bus_modern_virtio(0x1af4, 0x1041).value, 1u64);
+    var r = root(0, 0);
+    r.base_bus = 15u8;
+    assert(!pci_bus_valid_root(r));
+    r.base_bus = 16u8; r.count = 2u32;
+    assert(!pci_bus_valid_root(r));
+    assert_eq(pci_bus_bridge_register(4, 7, 12), 0x0c0704u32);
+    assert(pci_bus_directly_connects(0x0c0704, 4, 7));
+    assert(!pci_bus_directly_connects(0x0c0704, 4, 9));
+    assert(!pci_bus_directly_connects(0x060704, 4, 7));
+    let good = pci_bus_enumerate(scan(3));
+    assert_eq(good.error, 0u32); assert_eq(good.buses, 3u64); assert_eq(good.functions, 4u64);
+    let failure = pci_bus_enumerate(scan(4));
+    assert_eq(failure.error, 1u32); assert_eq(failure.detail, 14u64);
+    assert_eq(failure.functions, 1u64); assert_eq(failure.bdf, 0x71400u32);
+    assert_eq(pci_bus_enumerate(scan(5)).error, 6u32);
+    assert_eq(pci_bus_enumerate(scan(6)).error, 6u32);
+    assert_eq(pci_bus_enumerate(scan(7)).unconfigured, 1u64);
+}
+
+@test
+fn dense_inventory_budgets_and_partial_delivery() can(Panic) {
+    let full = pci_bus_enumerate(scan(1));
+    assert_eq(full.functions, 256u64); assert_eq(full.error, 0u32);
+    let partial = pci_bus_enumerate(scan(2));
+    assert_eq(partial.functions, 136u64); assert_eq(partial.error, 4u32);
+    var s = scan(1); s.roots = 2u64;
+    let overlap = pci_bus_enumerate(s);
+    assert_eq(overlap.reads, 0u64); assert_eq(overlap.error, 2u32);
+    s.roots = 1u64; s.limits.functions = 1u64;
+    assert_eq(pci_bus_enumerate(s).functions, 1u64);
+    s.limits.reads = 2u64;
+    let limited = pci_bus_enumerate(s);
+    assert_eq(limited.reads, 2u64); assert_eq(limited.error, 3u32); assert_eq(limited.functions, 0u64);
+}
+
+@test
+fn inventory_descriptors_cycles_and_overlaps() can(Panic) {
+    let io = caps(0, 0x2145409);
+    put(0, 0x10411af4); put(72, 256); put(76, 64); put(80, 4);
+    put(84, 0xc0030011); put(88, 8192); put(92, 12288);
+    var s = scan(0);
+    let r = pci_bus_enumerate(s);
+    assert_eq(r.error, 0u32); assert_eq(r.functions, 1u64);
+    assert_eq(get(512), 2u32); assert_eq(get(516), 4u32); assert_eq(get(520), 1u32);
+    assert_eq(get(524), 4u32); assert_eq(get(528), 12288u32); assert_eq(get(532), 1u32);
+    put(64, 0x1104409);
+    assert_eq(pci_bus_enumerate(s).error, 9u32);
+    put(64, 0x1100009); put(68, 7);
+    assert_eq(pci_bus_enumerate(s).error, 0u32); assert_eq(get(520), 0u32);
+    put(64, 0x4001); assert_eq(pci_bus_enumerate(s).error, 8u32);
+    put(64, 0x4101); assert_eq(pci_bus_enumerate(s).error, 7u32);
+    put(64, 0x10f0009); assert_eq(pci_bus_enumerate(s).error, 10u32);
+    put(52, 248); put(248, 17); assert_eq(pci_bus_enumerate(s).error, 10u32);
+    put(52, 64);
+    for j in 16u32..64u32 { put(j * 4u32, 1u32 | (((j + 1u32) & 63u32) << 10u32)); }
+    assert_eq(pci_bus_enumerate(s).error, 0u32); assert_eq(get(512), 48u32);
+    s.limits.capabilities = 0u64; assert_eq(pci_bus_enumerate(s).error, 3u32);
+    put(12, 0x20000); assert_eq(pci_bus_enumerate(s).error, 5u32);
+    put(0, 1); assert_eq(pci_bus_enumerate(s).error, 11u32);
+}
+
+fn candidate(ctx: u64, i: u64) -> PciCandidate {
+    var f = PciCandidate { bdf: 16u32, vendor: 0x8086u16, device: 0x7d51u16, class: 3u8, subclass: 0u8,
+        interface_code: 0u8, header: 0u8, multifunction: false, bar_count: 6u8, bridge: 0u32 };
+    if i == 0u64 { f.header = 1u8; f.class = 6u8; f.subclass = 4u8; f.bridge = 0x10100u32; f.device = 1u16; f.bar_count = 2u8; }
+    if i == 1u64 { f.bdf = 256u32; f.vendor = 0x10deu16; f.device = 0x2531u16; }
+    if i == 2u64 { f.bdf = 257u32; f.vendor = 0x10deu16; f.device = 0x228eu16; f.class = 4u8; f.subclass = 3u8; }
+    if i == 3u64 { f.bdf = 24u32; f.device = 0xb080u16; }
+    if i == 4u64 { f.bdf = 264u32; f.class = 1u8; f.subclass = 8u8; f.interface_code = 2u8; f.device = 0u16; }
+    if i == 5u64 { f.bdf = 32u32; f.class = 12u8; f.subclass = 3u8; f.interface_code = 48u8; f.device = 0u16; }
+    if i == 6u64 { f.bdf = 40u32; f.class = 12u8; f.subclass = 128u8; f.device = 0xe479u16; }
+    if i == 7u64 { f.bdf = 48u32; f.class = 4u8; f.subclass = 3u8; f.device = 0u16; }
+    return f;
+}
+
+@test
+fn authenticated_inventory_and_parent_selection() can(Panic) {
+    var inv = PciInventory { ctx: 0u64, count: 8u64, belongs: true, segment: 0u16, base_bus: 0u8, get: candidate };
+    let gpu = pci_bus_select_device(inv, NVIDIA_GPU, 0, u64.MAX, 0);
+    assert_eq(gpu.status, 0u32); assert_eq(gpu.bdf, 256u32); assert_eq(gpu.parent, 16u32);
+    assert_eq(pci_bus_select_device(inv, NVIDIA_AUDIO, 0, u64.MAX, 0).status, DENIED);
+    assert_eq(pci_bus_select_device(inv, NVIDIA_AUDIO, 0, u64.MAX, gpu.bdf).index, 2u64);
+    assert_eq(pci_bus_select_device(inv, INTEL_GPU, 0, u64.MAX, 0).index, 3u64);
+    assert_eq(pci_bus_select_device(inv, NVME, 4, 0, 0).parent, 16u32);
+    assert_eq(pci_bus_select_device(inv, NVME, 4, 2, 0).status, DENIED);
+    assert_eq(pci_bus_select_device(inv, XHCI, 5, u64.MAX, 0).status, 0u32);
+    assert_eq(pci_bus_select_device(inv, LPSS, 6, u64.MAX, 0).status, 0u32);
+    assert_eq(pci_bus_select_device(inv, HDA, 7, u64.MAX, 0).status, 0u32);
+    assert_eq(pci_bus_select_device(inv, HDA, 5, u64.MAX, 0).status, UNKNOWN);
+    assert_eq(pci_bus_select_device(inv, GENERAL, 8, u64.MAX, 0).status, INVALID);
+    inv.count = 9u64;
+    assert_eq(pci_bus_select_device(inv, INTEL_GPU, 0, u64.MAX, 0).status, DENIED);
+    inv.belongs = false;
+    assert_eq(pci_bus_select_device(inv, GENERAL, 7, u64.MAX, 0).status, DENIED);
+}

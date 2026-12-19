@@ -1,0 +1,7 @@
+import eco_hotkey.{ HotkeyTable, HotkeyBinding };
+
+// DL2001: clients must pass permission and conflict checks before publishing a binding.
+@max_stack(4096)
+fn forge(inout table: HotkeyTable, binding: HotkeyBinding) {
+    table.entries[0usize] = binding;
+}

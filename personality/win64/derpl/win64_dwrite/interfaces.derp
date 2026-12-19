@@ -1,0 +1,36 @@
+// The two words are little-endian reads at offsets zero and eight of the guest IID.
+// Zero denotes IUnknown. Versions sharing a vtable resolve to the same class.
+pub fn kind(low: u64, high: u64) -> u32 {
+    if low == 0x0000000000000000 && high == 0x46000000000000c0 { return 0; } // IUNKNOWN
+    if low == 0x4fd331d79c906818 && high == 0x5ab55d225e7c51a1 { return 1; } // FORMAT
+    if low == 0x410b6d1453737037 && high == 0x6109b72b180bfe9b { return 2; } // LAYOUT
+    if low == 0x47738dff5e5a32a3 && high == 0x6772b7ea9606f69f { return 3; } // BITMAP
+    if low == 0x47cd2add2f0da53a && high == 0x758e6834ecd9ee82 { return 4; } // RENDERING_PARAMS
+    if low == 0x4b3c1dc255f1112b && high == 0xb685ed9468f44195 { return 5; } // TYPOGRAPHY
+    if low == 0x4b34099a08256209 && high == 0x71770e112bc26db8 { return 6; } // LOCALIZED_STRINGS
+    if low == 0x47dccef5739d886a && high == 0xb0bbbe418b1a6987 { return 7; } // FONT_FILE
+    if low == 0x42d4e0857d97dbf7 && high == 0x18d1de3b886ae381 { return 8; } // GLYPH_RUN_ANALYSIS
+    if low == 0x4b5bd838b859ee5a && high == 0x48db937ddc1ae8a2 { return 9; } // FACTORY
+    if low == 0x41dbdac630572f99 && high == 0x6a607e3086046ea1 { return 9; } // FACTORY1
+    if low == 0x4994ca440439fc60 && high == 0xec32b7f79a3aee8d { return 9; } // FACTORY2
+    if low == 0x466ad3bb9a1b41c3 && high == 0x653b6a5567fefc87 { return 9; } // FACTORY3
+    if low == 0x4eee3eeaa84cee02 && high == 0xcc0f2aa0c18727a8 { return 10; } // FONT_COLLECTION
+    if low == 0x4095d9f853585141 && high == 0x6c11bdf63cd72183 { return 10; } // FONT_COLLECTION1
+    if low == 0x4c43812ada20d8ef && high == 0xdd7abd4aec620298 { return 11; } // FONT_FAMILY
+    if low == 0x4c43812ada20d8ef && high == 0xdf7abd4aec620298 { return 11; } // FONT_FAMILY1
+    if low == 0x4ec11d971a0d8438 && high == 0xcb6aed86fba2f9ae { return 11; } // FONT_LIST
+    if low == 0x4f5d8c14acd16696 && high == 0x3727d3c13ffe7e87 { return 12; } // FONT
+    if low == 0x4d4370245f49804d && high == 0x4938f58459d2a9bf { return 13; } // FONT_FACE
+    if low == 0x48389fdba71efdb4 && high == 0xaf3d8cbec3cf90ad { return 13; } // FONT_FACE1
+    if low == 0x4e6664bcd8b768ff && high == 0xf793f6878eec2b98 { return 13; } // FONT_FACE2
+    if low == 0x422209bed37d7598 && high == 0xf2c11c34812036a2 { return 13; } // FONT_FACE3
+    if low == 0x4c9ed6af727cad4e && high == 0x49aa1cb195d6088a { return 14; } // FONT_FILE_LOADER
+    if low == 0x4a11c9feb2d9f3ec && high == 0xa2c0f70862d8eca2 { return 14; } // LOCAL_FONT_FILE_LOADER
+    if low == 0x4d910ab86d4865fe && high == 0xe0a334bed65d628f { return 15; } // FONT_FILE_STREAM
+    if low == 0x429998531edd9491 && high == 0x3a6f3b9832648f89 { return 16; } // GDI_INTEROP
+    if low == 0x4095d9f853585141 && high == 0x6b11bdf63cd72183 { return 17; } // FONT_SET
+    if low == 0x424cdde35e7fa7ca && high == 0xcd58ed6fcd9ff089 { return 18; } // FONT_FACE_REFERENCE
+    if low == 0x48bff7a1efa008f9 && high == 0xffc03c7124f25cb0 { return 19; } // FALLBACK
+    if low == 0x4f90bab014885cc9 && high == 0x3dd02c6a365cedb6 { return 20; } // NUMBER
+    return u32.MAX;
+}

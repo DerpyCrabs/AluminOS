@@ -1,0 +1,49 @@
+import leases.{ Action, Drain, acquire, transition, retire, drain };
+
+// Inputs describe admitted, exclusively owned whole pages. Zero means denied.
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_acquire(owner: u64, base: u64, bytes: u64, line: u64, direction: u32) -> u64 can(LockLevel <= 2) {
+    return acquire(owner, base, bytes, line, direction);
+}
+
+// Notify after native cache maintenance. Handoff authorizes publication.
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_clean(owner: u64, tag: u64) -> bool can(LockLevel <= 2) {
+    return transition(owner, tag, Action.Clean);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_handoff(owner: u64, tag: u64) -> bool can(LockLevel <= 2) {
+    return transition(owner, tag, Action.Handoff);
+}
+
+// Only after protocol-confirmed exclusive return. IRQ epochs are hints.
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_complete(owner: u64, tag: u64) -> bool can(LockLevel <= 2) {
+    return transition(owner, tag, Action.Complete);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_invalidate(owner: u64, tag: u64) -> bool can(LockLevel <= 2) {
+    return transition(owner, tag, Action.Invalidate);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_retire(owner: u64, tag: u64) -> bool can(LockLevel <= 2) {
+    return retire(owner, tag);
+}
+
+// Exclude new submissions through reset and drain. Repeat until tag zero.
+// If needs_invalidate, invalidate [base,end), acknowledge it and retry.
+// Otherwise this receipt retires the indicated mapping exactly once.
+@export("C")
+@max_stack(4096)
+pub fn dma_lease_drain(owner: u64, quiesced: bool) -> Drain can(LockLevel <= 2) {
+    return drain(owner, quiesced);
+}

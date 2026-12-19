@@ -1,0 +1,148 @@
+pub const ABSENT: u32 = 1u32;
+pub const UNAVAILABLE: u32 = 2u32;
+pub const BUSY: u32 = 3u32;
+pub const SIZE: u32 = 4u32;
+pub const TIMEOUT: u32 = 5u32;
+pub const STATUS: u32 = 6u32;
+pub const NACK: u32 = 7u32;
+pub const DEFER: u32 = 8u32;
+pub const INVALID: u32 = 9u32;
+pub const BOUNDS: u32 = 10u32;
+pub const CONFIG: u32 = 11u32;
+pub const CR: u32 = 12u32;
+pub const EQ: u32 = 13u32;
+pub const INTERVAL: u32 = 14u32;
+pub const CLOCK: u32 = 15u32;
+pub const ADDRESS: u32 = 16u32;
+pub const ACTIVE: u32 = 17u32;
+pub const RESPONSE: u32 = 18u32;
+pub const IO: u32 = 19u32;
+pub const ON: u32 = 0x80000000u32;
+pub const POWER: u32 = 0x80000u32;
+
+// MMIO operations are read (0), write (1), nanoseconds (2), and relax (3).
+@repr(C)
+pub struct Sample { pub value: u64 = 0u64, pub fault: u32 = 0u32 }
+@repr(C)
+pub struct Bus { pub ctx: u64, pub access: fn(u64, u32, u32, u32) -> Sample }
+
+@repr(C)
+pub struct Fault { pub code: u32 = 0u32, pub detail: u32 = 0u32, pub reg: u32 = 0u32, pub mask: u32 = 0u32, pub expected: u32 = 0u32 }
+
+pub fn fail(code: u32) -> Fault
+ensures(result.code == code) { return Fault { code: code, ..default }; }
+pub fn detail(code: u32, value: u32) -> Fault
+ensures(result.code == code && result.detail == value) { return Fault { code: code, detail: value, ..default }; }
+pub fn done(r: Result[(), Fault]) -> Fault
+ensures(match r { Ok(_) => result.code == 0u32, Err(e) => result.code == e.code, }) { return match r { Ok(_) => fail(0), Err(e) => e, }; }
+pub fn read(io: Bus, reg: u32) -> Result[u32, Fault]
+ensures(match result { Ok(_) => true, Err(e) => e.code == IO, }) {
+    let access = io.access;
+    let r = access(io.ctx, 0, reg, 0);
+    if r.fault != 0u32 { return Err(detail(IO, r.fault)); }
+    return Ok(r.value as u32);
+}
+pub fn checked(io: Bus, reg: u32) -> Result[u32, Fault]
+ensures(match result { Ok(v) => v != u32.MAX, Err(e) => e.code != 0u32, }) {
+    let v = try read(io, reg);
+    if v == u32.MAX { return Err(detail(UNAVAILABLE, reg)); }
+    return Ok(v);
+}
+pub fn write(io: Bus, reg: u32, v: u32) -> Result[(), Fault]
+ensures(match result { Ok(_) => true, Err(e) => e.code == IO, }) {
+    let access = io.access;
+    let r = access(io.ctx, 1, reg, v);
+    if r.fault != 0u32 { return Err(detail(IO, r.fault)); }
+    return Ok(());
+}
+pub fn update(io: Bus, reg: u32, mask: u32, bits: u32) -> Result[(), Fault] {
+    let v = try checked(io, reg);
+    return write(io, reg, (v & ~mask) | bits);
+}
+pub fn now(io: Bus) -> u64 { let access = io.access; return access(io.ctx, 2, 0, 0).value; }
+pub fn relax(io: Bus) { let access = io.access; let sample = access(io.ctx, 3, 0, 0); }
+
+pub fn poll(io: Bus, reg: u32, mask: u32, expected: u32, ns: u64) -> Result[u32, Fault]
+ensures(match result { Ok(v) => (v & mask) == expected, Err(e) => e.code != 0u32, }) {
+    let start = now(io);
+    var last = start;
+    var v = 0u32;
+    for i in 0usize..100000usize {
+        let t = now(io);
+        if t < last { return Err(fail(CLOCK)); }
+        last = t;
+        v = try checked(io, reg);
+        if (v & mask) == expected { return Ok(v); }
+        if t -% start >= ns { break; }
+        relax(io);
+    }
+    return Err(Fault { code: TIMEOUT, detail: v, reg: reg, mask: mask, expected: expected });
+}
+pub fn wait_bits(io: Bus, reg: u32, mask: u32, expected: u32, ns: u64) -> Result[(), Fault] {
+    let observed = try poll(io, reg, mask, expected, ns);
+    return Ok(());
+}
+
+// Panel delays tolerate a slow counter but reject a stalled one.
+pub fn delay(io: Bus, ns: u64) -> Result[(), Fault]
+ensures(match result { Ok(_) => true, Err(e) => e.code == TIMEOUT, }) {
+    let start = now(io);
+    var last = start;
+    var stalled = 0u32;
+    while now(io) -% start < ns {
+        relax(io);
+        let t = now(io);
+        if t == last {
+            stalled = saturating_add(stalled, 1u32);
+            if stalled >= 1000000u32 { return Err(fail(TIMEOUT)); }
+        } else { last = t; stalled = 0u32; }
+    }
+    return Ok(());
+}
+
+pub fn pause(io: Bus, ns: u64, training: bool) -> Result[(), Fault]
+ensures(match result { Ok(_) => true, Err(e) => e.code == TIMEOUT, }) {
+    let start = now(io);
+    let deadline = if training { saturating_add(ns, 1000000u64) } else { 2000000u64 };
+    let begin = now(io);
+    for i in 0usize..1000000usize {
+        let t = now(io);
+        let elapsed = if training { saturating_sub(t, start) } else { t -% start };
+        if elapsed >= ns { return Ok(()); }
+        if now(io) -% begin >= deadline { break; }
+        relax(io);
+    }
+    return Err(fail(TIMEOUT));
+}
+
+pub fn low(a: u32, b: u32) -> u32 ensures(result <= a && result <= b) { return if a < b { a } else { b }; }
+pub fn high(a: u32, b: u32) -> u32 ensures(result >= a && result >= b) { return if a > b { a } else { b }; }
+
+@repr(C)
+pub struct Route {
+    pub base: u32 = 0u32, pub aux: u32 = 0u32, pub ddi: u32 = 0u32, pub d2d: u32 = 0u32,
+    pub index: u32 = 0u32, pub channel: u32 = 0u32, pub legacy: bool = false,
+    pub edp: bool = false, pub display30: bool = false, pub reversed: bool = false,
+    pub clk_sel: u32 = 0u32, pub ddi_sel: u32 = 0u32, pub clk_mask: u32 = 0u32,
+    pub reversal: u32 = 0u32, pub ref_req: u32 = 0u32, pub pll_req: u32 = 0u32,
+}
+
+pub fn route(dvo: u32, aux: u32, legacy: bool, modern: bool, rev: bool) -> Route
+ensures(result.base == 0u32 || (result.index <= 4u32 && result.channel <= 4u32 && result.display30 == modern && result.reversed == rev)) {
+    let edp = modern && dvo == 10u32 && aux == 0x40u32;
+    if !edp && (dvo < 13u32 || dvo > 19u32 || (dvo & 1u32) == 0u32 || aux < 0x60u32 || aux > 0x90u32 || (aux & 15u32) != 0u32) {
+        return Route { ..default };
+    }
+    let i = if edp { 4u32 } else { (dvo - 13u32) / 2u32 };
+    let ch = if edp { 4u32 } else { (aux - 0x60u32) / 16u32 };
+    let base = 0x16f200u32 + i * 512u32;
+    let ddi = if edp { 0x64000u32 } else { 0x64300u32 + i * 256u32 };
+    return Route { base: base, aux: 0x16f210u32 + ch * 512u32, ddi: ddi, d2d: if modern { ddi } else { base },
+        index: i, channel: ch, legacy: legacy && !edp, edp: edp, display30: modern, reversed: rev,
+        clk_sel: if edp { 1u32 << 28u32 } else { (6u32 + i) << 28u32 },
+        ddi_sel: if edp { 1u32 << 27u32 } else { (4u32 + i) << 27u32 },
+        clk_mask: if modern { 0x1f503u32 } else { 0xf503u32 },
+        reversal: if rev { 65536u32 } else { 0u32 },
+        ref_req: if rev { 1u32 << 25u32 } else { 1u32 << 29u32 },
+        pll_req: if rev { 1u32 << 27u32 } else { ON } };
+}

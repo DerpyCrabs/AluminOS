@@ -1,0 +1,120 @@
+import std.core.sync.{ OrderedMutex };
+import std.core.text.{ slice_eq };
+import mixer.{ Book, Stream, N, PCM, CAPTURE, CTL, TIMER, CLIENT, PULSE, RUNNING, XRUN, state, change, stride, push,
+    laud_mix_frames, laud_mix_f32, laud_pending };
+import alsa.{ ioctl, poll, pages, transfer, timer_read };
+import pulse.{ laud_pulse_size, packet, event };
+
+static TABLE: OrderedMutex[Book, 1] = OrderedMutex::[Book, 1].new(Book { slots: [Stream { ..default }; N], serial: 0 });
+
+@export("C")
+pub fn laud_open(path: Slice[u8], uid: u32) -> i32 can(LockLevel <= 1) {
+    var kind = PCM;
+    if slice_eq(path, "/dev/snd/controlC0") { kind = CTL; }
+    else if slice_eq(path, "/dev/snd/timer") { kind = TIMER; }
+    else if slice_eq(path, "/dev/snd/pcmC0D0c") { kind = CAPTURE; }
+    else if slice_eq(path, "/run/user/0/pulse/native") {
+        if uid != 0 { return -13; }
+        kind = CLIENT;
+    } else if !slice_eq(path, "/dev/snd/pcmC0D0p") { return -2; }
+    return TABLE.with::[i32](|inout book| {
+            let i = book.add(kind, 0);
+            if i == N { return -24; }
+            return book.slots[i].id as i32;
+        });
+}
+@export("C")
+pub fn laud_close(id: u32) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N || book.slots[i].kind == PULSE { return -9; }
+            for j in 0usize..N { if book.slots[j].owner == id { book.remove(j); } }
+            book.remove(i); return 0;
+        });
+}
+@repr(C)
+pub struct LaudPcm {
+    pub format: u32 = 0, pub channels: u32 = 0, pub rate: u32 = 0, pub frame_bytes: u32 = 0,
+    pub capacity: u32 = 0, pub state: u32 = 0, pub clock: u32 = 0,
+}
+@export("C")
+pub fn laud_pcm(id: u32) -> LaudPcm can(LockLevel <= 1) {
+    return TABLE.with::[LaudPcm](|inout book| {
+            let i = book.index(id);
+            if i == N || (book.slots[i].kind != PCM && book.slots[i].kind != CAPTURE) { return LaudPcm { ..default }; }
+            let s = book.slots[i];
+            return LaudPcm { format: s.fmt, channels: s.channels, rate: s.rate, frame_bytes: stride(s),
+                capacity: s.capacity, state: state(i), clock: s.timestamp };
+        });
+}
+@export("C")
+pub fn laud_ioctl(id: u32, op: u32, scalar: u64, arg: MutSlice[u8], data: MutSlice[u8], now_ns: u64) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N || book.slots[i].kind == CLIENT || book.slots[i].kind == PULSE { return -9; }
+            var b = arg[..];
+            var d = data[..];
+            return ioctl(i, inout book.slots[i], op, scalar, inout b, inout d, now_ns);
+        });
+}
+@export("C")
+pub fn laud_poll(id: u32, now_ns: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout book| {
+            let i = book.index(id);
+            if i == N || book.slots[i].kind == PULSE || book.slots[i].kind == CLIENT { return 32; }
+            return poll(i, book.slots[i], now_ns);
+        });
+}
+@export("C")
+pub fn laud_mmap(id: u32, status: MutSlice[u8], control: MutSlice[u8], now_ns: u64) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N || (book.slots[i].kind != PCM && book.slots[i].kind != CAPTURE) { return -9; }
+            var b = status[..];
+            var c = control[..];
+            return pages(i, book.slots[i], now_ns, inout b, inout c);
+        });
+}
+@export("C")
+pub fn laud_io(id: u32, read_side: bool, data: MutSlice[u8], now_ns: u64) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N { return -9; }
+            let s = book.slots[i];
+            var d = data[..];
+            if s.kind == TIMER && read_side { return timer_read(inout book.slots[i], now_ns, inout d); }
+            if s.kind != PCM && s.kind != CAPTURE { return -9; }
+            let frames = d.len() / stride(s) as usize;
+            let n = transfer(i, inout book.slots[i], read_side, frames as u64, inout d, now_ns);
+            return if n < 0 { n } else { n * stride(s) as i32 };
+        });
+}
+@export("C")
+pub fn laud_capture(id: u32, src: Slice[u8]) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N || book.slots[i].kind != CAPTURE { return -9; }
+            if state(i) != RUNNING { return -77; }
+            let s = book.slots[i];
+            let frames = src.len() / stride(s) as usize;
+            let n = push(i, s, src, min(frames, s.capacity as usize) as u32);
+            if n as usize < frames { change(i, XRUN); }
+            return n as i32;
+        });
+}
+@export("C")
+pub fn laud_pulse_packet(id: u32, input: Slice[u8], out: MutSlice[u8], now_us: u64) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N || book.slots[i].kind != CLIENT { return -9; }
+            return packet(inout book, i, input, out, now_us);
+        });
+}
+@export("C")
+pub fn laud_pulse_event(id: u32, out: MutSlice[u8]) -> i32 can(LockLevel <= 1) {
+    return TABLE.with::[i32](|inout book| {
+            let i = book.index(id);
+            if i == N || book.slots[i].kind != CLIENT { return -9; }
+            return event(inout book, id, out);
+        });
+}

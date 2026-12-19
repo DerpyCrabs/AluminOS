@@ -1,0 +1,578 @@
+import clean.{ Clean };
+import std.alloc.mem.{ alloc_bytes, free_bytes };
+import io.{ BcHost, BcIo, BcBuffer, BcLimits, BcStats, bytes, empty, message, error,
+    BOUNDS, BUSY, READ_ONLY, DEVICE, UNAVAILABLE, RESOURCES, INVALID,
+    READ, WRITE, FLUSH, DIRECT, FUA, POLL, WAIT, ACTIVATE, CLASS, BEGIN, COMMIT,
+    ALLOCATE, SHARE, RELEASE, DMA_ALLOC, DMA_DROP, MAX_DIRTY_BYTES, MAX_CLEAN_BYTES, DEFAULT_CLEAN_BYTES };
+import c_abi.{ bc_open, bc_close, bc_submit, bc_poll, bc_prepare_wait, bc_stats };
+
+// Each sector of the test disk has one repeated byte. The queue retains only
+// command metadata. Payloads and subviews share a counted heap allocation.
+struct Disk {
+    cfg: BcLimits, ram: [u8; 4096], stable: [u8; 4096], queue: [BcIo; 256], count: usize = 0,
+    delay: bool = false, reverse: bool = false, corrupt: bool = false, reject: u32 = 0, code: u32 = 0,
+    writes: usize = 0, barriers: usize = 0, polls: usize = 0, waits: usize = 0, tokens: usize = 0,
+    last: BcIo, capacity: usize = 0, dma: usize = 0, priority: u32 = 0,
+}
+fn disk() -> Disk {
+    return Disk { cfg: BcLimits { sectors: 4096, depth: 4, read_depth: 4, transfer: 8, ..default },
+        ram: [0u8; 4096], stable: [0u8; 4096], queue: [message(0); 256], last: message(0), ..default };
+}
+fn at(b: BcBuffer, i: usize) -> u8 { return trust(RawPtr) { *((b.data + i) as *u8) }; }
+fn fill(b: BcBuffer, offset: usize, n: usize, v: u8) {
+    let dst = trust(RawPtr) { mut_slice_from_raw((b.data + offset) as *mut u8, n) };
+    for i in 0usize..n { dst[i] = v; }
+}
+fn storage(inout d: Disk, n: u32, capacity: usize) -> BcBuffer can(Alloc) {
+    let cap = max(bytes(n), capacity);
+    let p = alloc_bytes(cap + 8);
+    if ptr_is_null(p) { return empty(); }
+    trust(RawPtr) { *(p as *mut usize) = 1usize; }
+    d.tokens += 1;
+    return BcBuffer { token: p as usize, data: (p as usize) + 8, len: bytes(n), capacity: cap, ..default };
+}
+fn drop_view(inout d: Disk, b: BcBuffer) can(Alloc) {
+    trust(RawPtr) {
+        let p = b.token as *mut usize;
+        *p -= 1;
+        if *p == 0 { free_bytes(p as *mut u8); }
+    }
+    d.tokens -= 1;
+}
+fn config(ctx: usize) -> BcLimits { return trust(RawPtr) { (*(ctx as *Disk)).cfg }; }
+fn call(ctx: usize, q: BcIo) -> BcIo can(Alloc) {
+    return trust(RawPtr) { handle(inout *(ctx as *mut Disk), q) };
+}
+fn handle(inout d: Disk, q: BcIo) -> BcIo can(Alloc) {
+    if q.op == DIRECT || q.op == DMA_DROP { d.dma -= 1; }
+    if q.op == d.reject { return error(d.code); }
+    var out = message(0);
+    if q.op == ALLOCATE { out.buf = storage(inout d, q.sectors, 0); }
+    else if q.op == SHARE {
+        out.buf = q.buf;
+        out.buf.data += (q.sector as usize) * 512;
+        out.buf.len = bytes(q.sectors);
+        trust(RawPtr) { *(q.buf.token as *mut usize) += 1; }
+        d.tokens += 1;
+    } else if q.op == RELEASE { drop_view(inout d, q.buf); }
+    else if q.op == CLASS { d.priority = q.class; }
+    else if q.op == DMA_ALLOC { d.dma += 1; out.buf.token = d.dma; }
+    else if q.op == WAIT {
+        d.waits += 1;
+        if !d.delay && d.count > 0 { out.sectors = 1; }
+    } else if q.op == POLL {
+        d.polls += 1;
+        if d.delay || d.count == 0 { return out; }
+        if d.corrupt { return message(FLUSH); }
+        d.count -= 1;
+        if d.reverse { out = d.queue[d.count]; }
+        else {
+            out = d.queue[0];
+            for i in 0usize..d.count { d.queue[i] = d.queue[i + 1]; }
+        }
+        if out.op == READ || out.op == DIRECT {
+            let cap = d.capacity;
+            out.buf = storage(inout d, out.sectors, cap);
+            out.buf.pages = out.op == DIRECT;
+            out.op = READ;
+            for k in 0usize..(out.sectors as usize) { fill(out.buf, k * 512, 512, d.ram[(out.sector as usize) + k]); }
+        }
+    } else if q.op >= READ && q.op <= FUA {
+        if d.count >= min(d.cfg.depth, 256usize) { return error(BUSY); }
+        var cmd = q;
+        cmd.buf = empty();
+        if q.op == WRITE || q.op == FUA {
+            d.writes += 1;
+            cmd.op = WRITE;
+            for k in 0usize..(q.sectors as usize) {
+                let s = (q.sector as usize) + k;
+                d.ram[s] = at(q.buf, k * 512);
+                if q.op == FUA { d.stable[s] = d.ram[s]; }
+            }
+        } else if q.op == FLUSH {
+            for i in 0usize..d.count { if d.queue[i].op == WRITE { return error(DEVICE); } }
+            d.barriers += 1;
+            d.stable = d.ram;
+        }
+        d.last = cmd;
+        d.queue[d.count] = cmd;
+        d.count += 1;
+    }
+    return out;
+}
+fn open(inout d: Disk, dirty: usize, clean: usize) -> usize can(Alloc, LockLevel <= 1) {
+    let ctx = trust(RawPtr) { raw_mut(inout d) as usize };
+    return bc_open(BcHost { ctx: ctx, limits: config, call: call }, dirty, clean);
+}
+fn close(id: usize, d: Disk, discard: bool) can(Alloc, Panic, LockLevel <= 1) {
+    assert(bc_close(id, discard) == 0);
+    assert(d.tokens == 0 && d.dma == 0);
+}
+fn read(id: usize, s: u64, n: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return bc_submit(id, BcIo { op: READ, sector: s, sectors: n, buf: empty(), ..default });
+}
+fn write(id: usize, s: u64, v: u8, op: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    let data = [v; 512];
+    let b = BcBuffer { data: trust(RawPtr) { raw_ptr(data[0]) as usize }, len: 512, ..default };
+    return bc_submit(id, BcIo { op: op, sector: s, buf: b, ..default });
+}
+fn complete(id: usize, op: u32) -> BcIo can(Alloc, Panic, LockLevel <= 1) {
+    for k in 0usize..1024usize {
+        let done = bc_poll(id);
+        assert(done.status == 0);
+        if done.op != 0 { assert(done.op == op); return done; }
+    }
+    assert(false);
+    return message(0);
+}
+fn put(id: usize, s: u64, v: u8) can(Alloc, Panic, LockLevel <= 1) {
+    assert(write(id, s, v, WRITE) == 0);
+    let done = complete(id, WRITE);
+    assert(done.sector == s && done.sectors == 1);
+}
+fn fetch(id: usize, s: u64, n: u32) -> BcBuffer can(Alloc, Panic, LockLevel <= 1) {
+    assert(read(id, s, n) == 0);
+    let r = complete(id, READ);
+    assert(r.sector == s && r.buf.len == bytes(n));
+    return r.buf;
+}
+fn check(id: usize, inout d: Disk, s: u64, n: u32, v: u8) can(Alloc, Panic, LockLevel <= 1) {
+    let b = fetch(id, s, n);
+    assert(at(b, 0) == v && at(b, b.len - 1) == v);
+    drop_view(inout d, b);
+}
+fn flush(id: usize) can(Alloc, Panic, LockLevel <= 1) {
+    assert(bc_submit(id, message(FLUSH)) == 0);
+    let _ = complete(id, FLUSH);
+}
+
+@test
+fn instances_and_stale_handles() can(Alloc, Panic, LockLevel <= 1) {
+    var a = disk();
+    var b = disk();
+    let x = open(inout a, 4096, DEFAULT_CLEAN_BYTES);
+    let y = open(inout b, MAX_DIRTY_BYTES, MAX_CLEAN_BYTES);
+    assert(x != 0 && y != 0 && x != y);
+    put(x, 2, 55);
+    put(y, 2, 99);
+    check(x, inout a, 2, 1, 55);
+    check(y, inout b, 2, 1, 99);
+    assert(bc_close(x, false) == BUSY);
+    close(x, a, true);
+    let z = open(inout a, 4096, 4096);
+    assert(z != x && bc_poll(x).status == INVALID && bc_close(x, true) == INVALID);
+    flush(y);
+    assert(b.stable[2] == 99);
+    close(y, b, false);
+    close(z, a, false);
+}
+
+@test
+fn limits_bounds_and_read_only() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    assert(open(inout d, 4095, 1) == 0 && open(inout d, MAX_DIRTY_BYTES + 1, 1) == 0);
+    assert(open(inout d, 4096, 0) == 0 && open(inout d, 4096, MAX_CLEAN_BYTES + 1) == 0);
+    d.cfg.depth = 0;
+    assert(open(inout d, 4096, 1) == 0);
+    d.cfg.depth = 1;
+    d.cfg.flush = false;
+    assert(open(inout d, 4096, 1) == 0);
+    d.cfg.flush = true;
+    let id = open(inout d, 4096, 1);
+    assert(read(id, u64.MAX, 1) == BOUNDS && read(id, 4095, 2) == BOUNDS);
+    assert(read(id, 0, 0) == BOUNDS && read(id, 0, 9) == BOUNDS);
+    assert(bc_submit(id, message(WRITE)) == BOUNDS);
+    assert(bc_submit(id, message(DIRECT)) == UNAVAILABLE && bc_submit(id, message(FUA)) == UNAVAILABLE);
+    d.cfg.read_only = true;
+    assert(write(id, 0, 1, WRITE) == READ_ONLY);
+    check(id, inout d, 4095, 1, 0);
+    assert(bc_stats(id).clean_bytes == 0);
+    close(id, d, false);
+}
+@test
+fn dirty_snapshots_and_newer_overlays() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    let id = open(inout d, 4096, 4096);
+    let b = storage(inout d, 3, 0);
+    fill(b, 0, 1536, 7);
+    assert(bc_submit(id, BcIo { op: WRITE, sector: 4, buf: b, ..default }) == 0);
+    assert(read(id, 4, 1) == BUSY);
+    let _ = complete(id, WRITE);
+    let retained = fetch(id, 5, 1);
+    assert(retained.data == b.data + 512 && retained.capacity == 1536);
+    put(id, 5, 8);
+    put(id, 5, 9);
+    let mix = fetch(id, 4, 3);
+    assert(at(mix, 0) == 7 && at(mix, 512) == 9 && at(mix, 1535) == 7);
+    assert(d.writes == 0 && d.polls == 0 && bc_stats(id).coalesced == 1);
+    assert(bc_stats(id).dirty_bytes == 2048 && bc_stats(id).cache_assembly_bytes == 0);
+    flush(id);
+    assert(at(retained, 0) == 7 && d.stable[5] == 9);
+    drop_view(inout d, retained);
+    drop_view(inout d, mix);
+    close(id, d, false);
+}
+@test
+fn pending_depth_class_and_merge_limit() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.transfer = 2;
+    let id = open(inout d, 4096, 4096);
+    assert(write(id, 0, 2, WRITE) == 0 && write(id, 0, 3, WRITE) == BUSY);
+    for s in 1u64..4u64 { assert(write(id, s, 4, WRITE) == 0); }
+    assert(write(id, 5, 4, WRITE) == BUSY && bc_submit(id, message(FLUSH)) == BUSY);
+    for s in 0u64..4u64 { assert(complete(id, WRITE).sector == s); }
+    assert(bc_submit(id, BcIo { op: CLASS, class: 2, buf: empty(), ..default }) == 0);
+    put(id, 4, 7);
+    assert(d.writes == 0);
+    flush(id);
+    assert(d.writes == 3 && bc_stats(id).merged_writes == 2 && bc_stats(id).peak_device_writes == 3);
+    assert(d.stable[0] == 2 && d.stable[3] == 4 && d.stable[4] == 7);
+    check(id, inout d, 4, 1, 7);
+    assert(bc_stats(id).device_reads == 0 && bc_stats(id).cache_adopted_bytes == 0);
+    close(id, d, false);
+}
+@test
+fn flush_power_cut_at_each_turn() can(Alloc, Panic, LockLevel <= 1) {
+    for cut in 0usize..12usize {
+        var d = disk();
+        d.reverse = true;
+        let id = open(inout d, 4096, 4096);
+        put(id, 0, 1);
+        flush(id);
+        put(id, 0, 2);
+        put(id, 2, 3);
+        put(id, 0, 4);
+        assert(bc_submit(id, message(FLUSH)) == 0);
+        assert(write(id, 9, 8, WRITE) == BUSY);
+        var ack = false;
+        for i in 0usize..cut {
+            let r = bc_poll(id);
+            assert(r.status == 0);
+            if r.op == FLUSH { ack = true; break; }
+            assert(r.op == 0 && bc_stats(id).flushes == 1);
+        }
+        close(id, d, true);
+        if ack || d.barriers == 2 { assert(d.stable[0] == 4 && d.stable[2] == 3); }
+        else { assert(d.stable[0] == 1 && d.stable[2] == 0); }
+    }
+}
+@test
+fn irq_handoffs_and_reverse_completion() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.delay = true;
+    d.reverse = true;
+    let id = open(inout d, 4096, 4096);
+    for i in 0u64..4u64 { put(id, i * 2, 8); }
+    assert(bc_submit(id, message(ACTIVATE)) == BUSY && bc_submit(id, message(FLUSH)) == 0);
+    assert(bc_prepare_wait(id).sectors == 1 && d.waits == 0);
+    assert(bc_poll(id).op == 0 && d.writes == 4 && d.polls == 1);
+    assert(bc_prepare_wait(id).sectors == 0 && d.waits == 1);
+    check(id, inout d, 6, 1, 8);
+    d.delay = false;
+    for i in 0usize..4usize { assert(d.barriers == 0 && bc_poll(id).op == 0); }
+    assert(d.barriers == 1 && bc_stats(id).dirty_bytes == 0);
+    d.delay = true;
+    assert(bc_prepare_wait(id).sectors == 0);
+    d.delay = false;
+    assert(bc_prepare_wait(id).sectors == 1 && bc_poll(id).op == FLUSH);
+    assert(bc_submit(id, message(ACTIVATE)) == 0);
+    close(id, d, false);
+}
+@test
+fn independent_misses_and_ready_hits() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    let id = open(inout d, 4096, 4096);
+    put(id, 8, 7);
+    d.reverse = true;
+    assert(read(id, 0, 2) == 0 && read(id, 1, 2) == BUSY);
+    assert(write(id, 1, 4, WRITE) == BUSY);
+    assert(read(id, 8, 1) == 0 && read(id, 4, 1) == 0);
+    let hit = complete(id, READ);
+    assert(hit.sector == 8 && d.polls == 0 && d.writes == 0);
+    drop_view(inout d, hit.buf);
+    let a = complete(id, READ);
+    let b = complete(id, READ);
+    assert(a.sector == 4 && b.sector == 0 && bc_stats(id).peak_device_reads == 2);
+    drop_view(inout d, a.buf);
+    drop_view(inout d, b.buf);
+    close(id, d, true);
+}
+@test
+fn boundary_assembly_survives_eviction() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    for i in 0usize..12usize { d.ram[i] = i as u8; }
+    let id = open(inout d, 4096, 1536);
+    check(id, inout d, 2, 1, 2);
+    check(id, inout d, 5, 1, 5);
+    assert(read(id, 8, 3) == 0 && read(id, 2, 4) == 0);
+    let other = complete(id, READ);
+    assert(d.last.sector == 3 && d.last.sectors == 2);
+    drop_view(inout d, other.buf);
+    let joined = complete(id, READ);
+    for i in 0usize..4usize { assert(at(joined.buf, i * 512) == (i + 2) as u8); }
+    assert(bc_stats(id).cache_assembly_bytes == 2048 && bc_stats(id).device_read_bytes == 3584);
+    drop_view(inout d, joined.buf);
+    close(id, d, false);
+}
+@test
+fn wait_dirty_resolves_without_empty_io() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    let id = open(inout d, 4096, 4096);
+    check(id, inout d, 1, 1, 0);
+    put(id, 0, 2);
+    let b = fetch(id, 0, 2);
+    assert(at(b, 0) == 2 && at(b, 512) == 0 && bc_stats(id).device_reads == 1);
+    assert(bc_stats(id).cache_assembly_bytes == 1024 && bc_stats(id).read_hits == 0);
+    drop_view(inout d, b);
+    close(id, d, false);
+}
+@test
+fn recency_and_backing_capacity() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    let id = open(inout d, 4096, 2048);
+    d.capacity = 1024;
+    let retained = fetch(id, 0, 1);
+    check(id, inout d, 4, 1, 0);
+    let shared = fetch(id, 0, 1);
+    assert(shared.data == retained.data && bc_stats(id).clean_bytes == 2048);
+    check(id, inout d, 8, 1, 0);
+    check(id, inout d, 0, 1, 0);
+    assert(bc_stats(id).device_reads == 3);
+    d.capacity = 4096;
+    check(id, inout d, 4, 1, 0);
+    check(id, inout d, 4, 1, 0);
+    assert(bc_stats(id).device_reads == 5 && bc_stats(id).clean_bytes == 2048);
+    put(id, 0, 5);
+    assert(at(shared, 0) == 0 && bc_stats(id).clean_bytes == 1024);
+    drop_view(inout d, retained);
+    drop_view(inout d, shared);
+    close(id, d, true);
+}
+@test
+fn streaming_bypass_and_metadata_tier() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.transfer = 512;
+    let id = open(inout d, 262144, 270336);
+    check(id, inout d, 0, 8, 0);
+    check(id, inout d, 512, 512, 0);
+    assert(bc_stats(id).clean_bytes == 4096);
+    assert(bc_submit(id, BcIo { op: CLASS, class: 3, buf: empty(), ..default }) == 0);
+    check(id, inout d, 1024, 512, 0);
+    check(id, inout d, 1536, 512, 0);
+    assert(bc_submit(id, message(CLASS)) == 0);
+    check(id, inout d, 0, 8, 0);
+    check(id, inout d, 1536, 512, 0);
+    assert(bc_stats(id).device_reads == 4 && bc_stats(id).clean_bytes == 266240);
+    close(id, d, false);
+}
+@test
+fn fua_orders_only_conflicts_and_waits_for_device() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.fua = true;
+    let id = open(inout d, 4096, 4096);
+    put(id, 1, 2);
+    assert(write(id, 1, 4, FUA) == 0 && read(id, 1, 1) == BUSY);
+    assert(bc_submit(id, message(FLUSH)) == BUSY);
+    d.delay = true;
+    assert(bc_poll(id).op == 0 && d.writes == 1 && d.stable[1] == 0);
+    d.delay = false;
+    assert(bc_poll(id).op == 0 && d.writes == 2 && d.stable[1] == 4);
+    assert(bc_poll(id).op == WRITE && d.barriers == 0 && bc_stats(id).clean_bytes == 0);
+    put(id, 4, 7);
+    assert(write(id, 6, 9, FUA) == 0);
+    d.reverse = true;
+    assert(complete(id, WRITE).sector == 6 && bc_stats(id).dirty_bytes == 512);
+    flush(id);
+    assert(d.stable[4] == 7 && d.stable[6] == 9);
+    close(id, d, false);
+}
+@test
+fn direct_reads_retry_and_release_unused_targets() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.direct = true;
+    let id = open(inout d, 4096, 4096);
+    let b = fetch(id, 0, 8);
+    assert(b.pages && bc_stats(id).direct_dma_read_bytes == 4096);
+    d.dma = 1;
+    let q = BcIo { op: DIRECT, sector: 2, sectors: 2, buf: BcBuffer { token: 1, ..default }, ..default };
+    assert(bc_submit(id, q) == 0 && d.dma == 0);
+    let hit = complete(id, READ);
+    assert(hit.buf.data == b.data + 1024 && hit.buf.pages);
+    drop_view(inout d, hit.buf);
+    drop_view(inout d, b);
+    d.reject = DIRECT;
+    d.code = UNAVAILABLE;
+    check(id, inout d, 8, 8, 0);
+    assert(bc_stats(id).direct_dma_reads == 1 && d.last.op == READ);
+    d.code = BUSY;
+    assert(read(id, 16, 8) == 0 && bc_poll(id).op == 0 && d.dma == 0);
+    d.reject = 0;
+    let retried = complete(id, READ);
+    assert(retried.buf.pages && bc_stats(id).direct_dma_reads == 2);
+    drop_view(inout d, retried.buf);
+    close(id, d, false);
+}
+@test
+fn page_writes_and_early_drain() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.transfer = 2048;
+    let id = open(inout d, 8388608, 1048576);
+    put(id, 0, 1);
+    var b = storage(inout d, 2048, 0);
+    b.pages = true;
+    fill(b, 0, b.len, 5);
+    assert(bc_submit(id, BcIo { op: WRITE, sector: 1, buf: b, ..default }) == 0);
+    assert(complete(id, WRITE).sectors == 2048 && d.writes == 2);
+    assert(bc_stats(id).direct_dma_writes == 1 && d.barriers == 0);
+    flush(id);
+    assert(bc_stats(id).clean_bytes == 512 && d.stable[2048] == 5);
+    close(id, d, false);
+}
+@test
+fn busy_and_allocation_failures_preserve_ownership() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    let id = open(inout d, 4096, 4096);
+    put(id, 0, 1);
+    put(id, 1, 2);
+    d.reject = WRITE;
+    d.code = BUSY;
+    assert(bc_submit(id, message(FLUSH)) == 0 && bc_poll(id).op == 0);
+    assert(d.tokens == 2 && d.writes == 0);
+    d.reject = ALLOCATE;
+    d.code = RESOURCES;
+    let _ = complete(id, FLUSH);
+    assert(d.writes == 2 && d.stable[0] == 1 && d.stable[1] == 2);
+    assert(write(id, 0, 7, WRITE) == RESOURCES && read(id, 0, 2) == RESOURCES);
+    assert(bc_stats(id).clean_bytes == 1024);
+    d.reject = SHARE;
+    assert(read(id, 0, 1) == RESOURCES);
+    check(id, inout d, 4, 1, 0);
+    assert(bc_stats(id).clean_bytes == 1024 && bc_stats(id).cache_adopted_bytes == 0);
+    d.reject = POLL;
+    assert(read(id, 7, 1) == 0 && bc_poll(id).status == RESOURCES && bc_stats(id).failure == 0);
+    d.reject = 0;
+    let r = complete(id, READ);
+    drop_view(inout d, r.buf);
+    close(id, d, false);
+}
+@test
+fn terminal_errors_hold_dirty_data() can(Alloc, Panic, LockLevel <= 1) {
+    for mode in 0usize..4usize {
+        var d = disk();
+        let id = open(inout d, 4096, 4096);
+        put(id, 0, 3);
+        assert(bc_submit(id, message(FLUSH)) == 0);
+        d.code = DEVICE;
+        if mode == 0 { d.corrupt = true; }
+        if mode == 1 { d.reject = WRITE; }
+        if mode == 2 { d.reject = POLL; d.code = 5; }
+        if mode == 3 {
+            d.reject = COMMIT;
+            d.code = RESOURCES;
+            assert(bc_submit(id, message(COMMIT)) == RESOURCES);
+        }
+        let failure = d.code;
+        assert(bc_poll(id).status == failure);
+        let polls = d.polls;
+        assert(bc_poll(id).status == failure && d.polls == polls);
+        assert(bc_prepare_wait(id).status == failure && read(id, 4, 1) == failure);
+        assert(bc_stats(id).dirty_bytes == 512 && bc_stats(id).flushes == 0 && d.barriers == 0);
+        assert(bc_close(id, false) == failure);
+        close(id, d, true);
+    }
+}
+@test
+fn maximum_queues_and_dirty_pressure() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.depth = 300;
+    d.cfg.read_depth = 300;
+    let id = open(inout d, MAX_DIRTY_BYTES, 4096);
+    for i in 0u64..64u64 { assert(read(id, i, 1) == 0); }
+    assert(read(id, 64, 1) == BUSY);
+    for i in 0usize..64usize {
+        let r = complete(id, READ);
+        drop_view(inout d, r.buf);
+    }
+    assert(bc_stats(id).peak_device_reads == 64);
+    for i in 0u64..128u64 { assert(write(id, i * 2, 1, WRITE) == 0); }
+    assert(write(id, 256, 1, WRITE) == BUSY);
+    for i in 0usize..128usize { let _ = complete(id, WRITE); }
+    for i in 128u64..256u64 { put(id, i * 2, 1); }
+    assert(d.writes == 0);
+    put(id, 600, 4);
+    assert(bc_stats(id).peak_device_writes == 256);
+    flush(id);
+    assert(d.stable[600] == 4 && d.stable[510] == 1);
+    close(id, d, false);
+}
+@test
+fn clean_index_splits_removals_and_assembly() can(Alloc, Panic, LockLevel <= 1) {
+    var d = disk();
+    d.cfg.transfer = 128;
+    let id = open(inout d, 65536, 1048576);
+    for i in 0u64..2048u64 { check(id, inout d, (i * 43) % 2048, 1, 0); }
+    for i in 0u64..16u64 { check(id, inout d, i * 128, 128, 0); }
+    assert(bc_stats(id).device_reads == 2048 && bc_stats(id).cache_assembly_bytes == 1048576);
+    for i in 0u64..512u64 { check(id, inout d, 2048 + i, 1, 0); }
+    assert(bc_stats(id).clean_bytes == 1048576);
+    check(id, inout d, 512, 128, 0);
+    assert(bc_stats(id).device_reads == 2560);
+    close(id, d, false);
+}
+@test
+fn full_clean_range_budget_keeps_recent_entries() can(Alloc, Panic) {
+    var d = disk();
+    let host = BcHost { ctx: trust(RawPtr) { raw_mut(inout d) as usize }, limits: config, call: call };
+    var stats = BcStats { ..default };
+    var clean = Clean.new(MAX_CLEAN_BYTES);
+    let b = storage(inout d, 1, 0);
+    for s in 0u64..16384u64 { assert(clean.insert(host, inout stats, s, b) == 512); }
+    assert(stats.clean_bytes == 8388608);
+    let first = try clean.plan(host, inout stats, 0, 1) else |e| { (move clean).destroy(host); assert(false); return; };
+    assert(first.buf.data == b.data);
+    host.release(first.buf);
+    assert(clean.insert(host, inout stats, 16384, b) == 512);
+    assert(stats.clean_bytes == 8388608);
+    let miss = try clean.plan(host, inout stats, 1, 1) else |e| { (move clean).destroy(host); assert(false); return; };
+    assert(miss.count == 1 && miss.buf.token == 0);
+    clean.invalidate(host, inout stats, 0, 16385);
+    assert(stats.clean_bytes == 0);
+    (move clean).destroy(host);
+    host.release(b);
+    assert(d.tokens == 0);
+}
+@test
+fn coverage_limit_only_applies_to_multiple_buffers() can(Alloc, Panic, LockLevel <= 1) {
+    for n in 2048u32..2050u32 {
+        var d = disk();
+        d.cfg.transfer = 4096;
+        d.delay = true;
+        let id = open(inout d, MAX_DIRTY_BYTES, 4096);
+        for k in 0u32..2u32 {
+            let count = if k == 0 { 1024u32 } else { n - 1024 };
+            var b = storage(inout d, count, 0);
+            b.pages = true;
+            fill(b, 0, b.len, (k + 1) as u8);
+            assert(bc_submit(id, BcIo { op: WRITE, sector: (k as u64) * 1024, buf: b, ..default }) == 0);
+            let _ = complete(id, WRITE);
+        }
+        assert(d.writes == 2 && read(id, 0, n) == 0);
+        let done = bc_poll(id);
+        if n == 2048 {
+            assert(done.op == READ && at(done.buf, 0) == 1 && at(done.buf, done.buf.len - 1) == 2);
+            drop_view(inout d, done.buf);
+        } else { assert(done.op == 0 && bc_stats(id).read_hits == 0); }
+        close(id, d, true);
+    }
+    var d = disk();
+    d.cfg.transfer = 4096;
+    let id = open(inout d, MAX_DIRTY_BYTES, 4096);
+    let b = storage(inout d, 2050, 0);
+    fill(b, 0, b.len, 5);
+    assert(bc_submit(id, BcIo { op: WRITE, buf: b, ..default }) == 0);
+    let _ = complete(id, WRITE);
+    let view = fetch(id, 1, 2049);
+    assert(view.data == b.data + 512);
+    drop_view(inout d, view);
+    close(id, d, true);
+}

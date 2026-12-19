@@ -1,0 +1,326 @@
+import bytes.{ BOUNDS, INVALID, MISSING, UNSUP, OOM, d, w, q, put, fits, copy };
+import std.alloc.vec.{ Vec };
+
+@repr(C)
+pub struct WpeFunction { pub begin: u32, pub end: u32, pub info: u32 }
+
+fn function(b: Slice[u8], p: usize) -> WpeFunction {
+    return WpeFunction { begin: d(b, p) as u32, end: d(b, p + 4) as u32, info: d(b, p + 8) as u32 };
+}
+
+pub fn lookup(b: Slice[u8], rva: u32, inout f: WpeFunction) -> Result[usize, u32] {
+    var lo = 0usize;
+    var hi = b.len() / 12;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let row = function(b, mid * 12);
+        if rva < row.begin { hi = mid; } else if rva >= row.end { lo = mid + 1; } else {
+            f = row;
+            return Ok(mid);
+        }
+    }
+    return Err(MISSING);
+}
+
+@repr(C)
+pub struct WpeUnwind {
+    pub version: usize,
+    pub flags: usize,
+    pub prolog: usize,
+    pub slots: usize,
+    pub reg: usize,
+    pub offset: usize,
+    pub handler: usize,
+    pub data: usize,
+    pub scopes: usize,
+    pub tail: usize,
+    pub codes: usize
+}
+
+@repr(C)
+pub struct WpeCode { pub offset: usize, pub op: usize, pub info: usize, pub value: usize }
+
+pub fn code(b: Slice[u8], inout p: usize, end: usize) -> Result[WpeCode, u32] {
+    ensure(end <= b.len() && fits(p, 2, end), BOUNDS);
+    let off = b[p] as usize;
+    let op = (b[p + 1] & 15) as usize;
+    let info = (b[p + 1] >> 4) as usize;
+    p += 2;
+    var n = 0usize;
+    if (op == 1 && info == 0) || op == 4 || op == 8 { n = 2; }
+    else if (op == 1 && info == 1) || op == 5 || op == 7 || op == 9 { n = 4; }
+    else {
+        ensure(op == 0 || op == 2 || op == 3 || op == 6 || op == 10, UNSUP);
+    }
+    ensure(fits(p, n, end), BOUNDS);
+    let value = if n == 4 { d(b, p) } else if n == 2 { w(b, p) } else { 0usize };
+    p += n;
+    return Ok(WpeCode { offset: off, op: op, info: info, value: value });
+}
+
+pub fn unwind_info(b: Slice[u8], at: usize) -> Result[WpeUnwind, u32] {
+    ensure(fits(at, 4, b.len()), BOUNDS);
+    let v = (b[at] & 7) as usize;
+    let flags = (b[at] >> 3) as usize;
+    ensure((v == 1 || v == 2) && flags <= 4, UNSUP);
+    let n = b[at + 2] as usize;
+    var p = at + 4;
+    let end = p + 2 * n;
+    ensure(end <= b.len(), BOUNDS);
+    var count = 0usize;
+    while p < end {
+        let c = try code(b, inout p, end);
+        count += 1;
+    }
+    let tail = end + 2 * (n % 2);
+    var handler = 0usize;
+    var data = 0usize;
+    var scopes = 0usize;
+    if flags == 4 {
+        ensure(fits(tail, 12, b.len()), BOUNDS);
+    } else if flags != 0 {
+        ensure(fits(tail, 4, b.len()), BOUNDS);
+        handler = d(b, tail);
+        if tail + 4 <= 0xffffffff { data = tail + 4; }
+
+        // A C++ FuncInfo RVA can occupy the same position as a C scope count.
+        if fits(tail + 4, 4, b.len()) {
+            let total = d(b, tail + 4);
+            if total <= 256 && fits(tail + 8, total * 16, b.len()) { scopes = total; }
+        }
+    }
+    return Ok(WpeUnwind { version: v, flags: flags, prolog: b[at + 1] as usize, slots: n, reg: (b[at + 3] & 15) as usize, offset: (b[at + 3] >> 4) as usize, handler: handler, data: data, scopes: scopes, tail: tail, codes: count });
+}
+
+fn add(a: u64, b: u64) -> Result[u64, u32] {
+    ensure(a <= u64.MAX - b, BOUNDS);
+    return Ok(a + b);
+}
+
+fn read(stack: Slice[u8], low: u64, va: u64) -> Result[u64, u32] {
+    ensure(va >= low && fits((va - low) as usize, 8, stack.len()), BOUNDS);
+    return Ok(q(stack, (va - low) as usize));
+}
+
+// Sparse readers supply only the words requested by the current frame.
+// A short input returns the next virtual address without committing registers.
+pub struct Reads { pub sparse: bool, pub cursor: usize, pub address: u64 }
+
+impl Reads {
+    fn word(inout self, stack: Slice[u8], low: u64, va: u64) -> Result[u64, u32] {
+        if !self.sparse { return read(stack, low, va); }
+        self.address = va;
+        ensure(fits(self.cursor, 8, stack.len()), 6u32);
+        let value = q(stack, self.cursor);
+        self.cursor += 8;
+        return Ok(value);
+    }
+}
+
+fn frame(ctx: Slice[u8], u: WpeUnwind) -> Result[u64, u32] {
+    let fp = q(ctx, 120 + 8 * u.reg);
+    let off = (u.offset * 16) as u64;
+    ensure(fp >= off, BOUNDS);
+    return Ok(fp - off);
+}
+
+@repr(C)
+pub struct WpeStep {
+    pub ip: u64,
+    pub frame: u64,
+    pub flags: usize,
+    pub prolog: usize,
+    pub handler: usize,
+    pub data: usize
+}
+
+pub linear struct Session { seen: Vec[usize] }
+
+impl Session {
+    pub fn new() -> Session {
+        return Session { seen: Vec::[usize].new() };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Session { seen } = move self;
+        (move seen).dispose();
+    }
+
+    fn step(inout self, inout reads: Reads, b: Slice[u8], base: u64, f: WpeFunction, ctx: MutSlice[u8], low: u64, stack: Slice[u8], saved: MutSlice[u8]) -> Result[WpeStep, u32] can(Alloc) {
+        let start = try add(base, f.begin as u64);
+        let pc = q(ctx[..], 248);
+        ensure(pc >= start, BOUNDS);
+        var off = pc - start;
+        var at = f.info as usize;
+        var prolog = 0usize;
+        var mach = false;
+        loop {
+            for i in 0usize..self.seen.len() {
+                ensure(self.seen.as_slice()[i] != at, INVALID);
+            }
+            try self.seen.push(at) else |e| return Err(OOM);
+            let u = try unwind_info(b, at);
+            if self.seen.len() == 1 && off < u.prolog as u64 { prolog = 1; }
+            var p = at + 4;
+            let end = p + u.slots * 2;
+            var established = off >= u.prolog as u64;
+            while p < end {
+                let c = try code(b, inout p, end);
+                if c.op == 3 && (c.offset as u64) <= off { established = true; }
+            }
+            var estab = q(ctx[..], 152);
+            if established && u.reg != 0 { estab = try frame(ctx[..], u); }
+            p = at + 4;
+            while p < end {
+                let c = try code(b, inout p, end);
+                let op = c.op;
+                if op == 6 || op == 7 || c.offset as u64 > off { continue; }
+                let sp = q(ctx[..], 152);
+                let value = c.value as u64;
+                if op == 1 || op == 2 {
+                    let amount = if op == 2 { (8 + 8 * c.info) as u64 } else if c.info == 0 { value * 8 } else { value };
+                    put(ctx, 152, 8, try add(sp, amount));
+                } else if op == 3 { put(ctx, 152, 8, try frame(ctx[..], u)); }
+                else if op == 10 {
+                    let addr = try add(sp, if c.info != 0 { 8u64 } else { 0u64 });
+                    put(ctx, 248, 8, try reads.word(stack, low, addr));
+                    put(ctx, 152, 8, try reads.word(stack, low, try add(addr, 24)));
+                    mach = true;
+                } else {
+                    let xmm = op == 8 || op == 9;
+                    let scale = if op == 4 { 8u64 } else if op == 8 { 16u64 } else { 1u64 };
+                    let addr = try add(sp, value * scale);
+                    let reg = if xmm { 416usize + 16 * c.info } else { 120usize + 8 * c.info };
+                    put(ctx, reg, 8, try reads.word(stack, low, addr));
+                    if xmm { put(ctx, reg + 8, 8, try reads.word(stack, low, try add(addr, 8)));
+                    }
+                    let slot = (if xmm { 0usize } else { 128usize }) + 8 * c.info;
+                    if q(saved[..], slot) == 0 { put(saved, slot, 8, addr); }
+                    if op == 0 { put(ctx, 152, 8, try add(q(ctx[..], 152), 8)); }
+                }
+            }
+            if u.flags == 4 {
+                at = d(b, u.tail + 8);
+                off = u64.MAX;
+                continue;
+            }
+            if !mach {
+                let sp = q(ctx[..], 152);
+                put(ctx, 248, 8, try reads.word(stack, low, sp));
+                put(ctx, 152, 8, try add(sp, 8));
+            }
+            return Ok(WpeStep { ip: q(ctx[..], 248), frame: estab, flags: u.flags, prolog: prolog, handler: u.handler, data: u.data });
+        }
+    }
+}
+
+pub fn unwind(b: Slice[u8], base: u64, f: WpeFunction, ctx: MutSlice[u8], low: u64, stack: Slice[u8], saved: MutSlice[u8]) -> Result[WpeStep, u32] can(Alloc) {
+    var reads = Reads { sparse: false, cursor: 0, address: 0 };
+    return unwind_with(inout reads, b, base, f, ctx, low, stack, saved);
+}
+
+pub fn unwind_with(inout reads: Reads, b: Slice[u8], base: u64, f: WpeFunction, ctx: MutSlice[u8], low: u64, stack: Slice[u8], saved: MutSlice[u8]) -> Result[WpeStep, u32] can(Alloc) {
+    ensure(ctx.len() >= 1232 && saved.len() >= 256, BOUNDS);
+    var next = [0u8; 1232];
+    var slots = [0u8; 256];
+    copy(next.as_mut_slice(), 0, ctx[..1232]);
+    var s = Session.new();
+    defer (move s).dispose();
+    let result = try s.step(inout reads, b, base, f, next.as_mut_slice(), low, stack, slots.as_mut_slice());
+    copy(ctx, 0, next[..]);
+    copy(saved, 0, slots[..]);
+    return Ok(result);
+}
+
+pub fn walk(b: Slice[u8], base: u64, pdata: Slice[u8], ctx: MutSlice[u8], low: u64, stack: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var reads = Reads { sparse: false, cursor: 0, address: 0 };
+    return walk_with(inout reads, b, base, pdata, ctx, low, stack);
+}
+
+pub fn walk_with(inout reads: Reads, b: Slice[u8], base: u64, pdata: Slice[u8], ctx: MutSlice[u8], low: u64, stack: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    ensure(ctx.len() >= 1232, BOUNDS);
+    let pc = q(ctx[..], 248);
+    let sp = q(ctx[..], 152);
+    ensure(pc >= base && pc - base <= 0xffffffff && pc - base < b.len() as u64, BOUNDS);
+    var f = WpeFunction { begin: 0, end: 0, info: 0 };
+    if let Ok(i) = lookup(pdata, (pc - base) as u32, inout f) {
+        var slots = [0u8; 256];
+        let step = try unwind_with(inout reads, b, base, f, ctx, low, stack, slots.as_mut_slice());
+    } else {
+        let next = try add(sp, 8);
+        let ip = try reads.word(stack, low, sp);
+        put(ctx, 248, 8, ip);
+        put(ctx, 152, 8, next);
+    }
+    ensure(q(ctx[..], 152) > sp && q(ctx[..], 248) != 0, MISSING);
+    return Ok(());
+}
+
+@repr(C)
+pub struct WpeDispatch {
+    pub pc: u64,
+    pub base: u64,
+    pub function_entry: u64,
+    pub frame: u64,
+    pub target: u64,
+    pub context: u64,
+    pub handler: u64,
+    pub data: u64,
+    pub history: u64,
+    pub scope: u32,
+    pub fill: u32
+}
+
+pub fn dispatch(inout dc: WpeDispatch, step: WpeStep, want: usize) -> Result[(), u32] {
+    var h = 0u64;
+    var data = 0u64;
+    if step.prolog == 0 && (step.flags & want & 3) != 0 {
+        h = try add(dc.base, step.handler as u64);
+        if step.data != 0 { data = try add(dc.base, step.data as u64); }
+    }
+    dc.handler = h;
+    dc.data = data;
+    dc.frame = step.frame;
+    dc.scope = 0;
+    dc.fill = 0;
+    return Ok(());
+}
+
+@repr(C)
+pub struct WpeScope { pub begin: usize, pub end: usize, pub handler: usize, pub jump: usize }
+
+pub fn next_scope(b: Slice[u8], at: usize, pc: usize, target: usize, cleanup: bool, inout cursor: usize) -> Result[WpeScope, u32] {
+    let u = try unwind_info(b, at);
+    // Explicit C-handler dispatch knows the data format. General metadata
+    // inspection keeps the small-count heuristic for ambiguous C++ records.
+    ensure(u.flags != 0 && u.flags != 4, MISSING);
+    ensure(fits(u.tail + 4, 4, b.len()), BOUNDS);
+    let count = d(b, u.tail + 4);
+    ensure(fits(u.tail + 8, count * 16, b.len()), BOUNDS);
+    while cursor < count {
+        let p = u.tail + 8 + cursor * 16;
+        cursor += 1;
+        let begin = d(b, p);
+        let end = d(b, p + 4);
+        let handler = d(b, p + 8);
+        let jump = d(b, p + 12);
+        if pc < begin || pc >= end || (jump == 0) != cleanup { continue; }
+        if cleanup && target >= begin && target < end { continue; }
+        return Ok(WpeScope { begin: begin, end: end, handler: handler, jump: jump });
+    }
+    return Err(MISSING);
+}
+
+pub fn records(b: Slice[u8], at: usize, codes: MutSlice[WpeCode], scopes: MutSlice[WpeScope], inout chain: WpeFunction) -> Result[(), u32] {
+    let u = try unwind_info(b, at);
+    ensure(scopes.len() >= u.scopes && codes.len() >= u.codes, BOUNDS);
+    var cursor = at + 4;
+    let end = cursor + u.slots * 2;
+    for i in 0usize..u.codes { codes[i] = try code(b, inout cursor, end); }
+    if u.flags == 4 { chain = function(b, u.tail); }
+    for i in 0usize..u.scopes {
+        let p = u.tail + 8 + 16 * i;
+        scopes[i] = WpeScope { begin: d(b, p), end: d(b, p + 4), handler: d(b, p + 8), jump: d(b, p + 12) };
+    }
+    return Ok(());
+}

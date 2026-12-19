@@ -1,0 +1,225 @@
+import common.{ Bus, Fault, ON, ACTIVE, ADDRESS, CLOCK, fail, done, read, write, update, poll, wait_bits, now, low, high };
+import connection.{ Connection, Mode, Surface, Cursor };
+import watermarks.{ MemoryTiming, Rect, compute_lp_watermarks, pkg_c_latency, ceil, ddb };
+import replay.{ wake, sleep, fetch, resume, disable, push };
+
+fn coordinate(x: i32) -> u32
+ensures((result & ~0x9fffu32) == 0u32) {
+    if x < 0i32 { return ((0u32 -% (x as u32)) & 8191u32) | 32768u32; }
+    return (x as u32) & 8191u32;
+}
+
+pub fn cursor(io: Bus, inout c: Connection, base: u32, next: Cursor) -> Result[(), Fault] {
+    if !c.bound || !c.running { return Ok(()); }
+    if c.cursor_set && c.cursor.x == next.x && c.cursor.y == next.y && c.cursor.visible == next.visible { return Ok(()); }
+    let o = c.offset;
+    if !next.visible || base == 0u32 {
+        try write(io, 0x70080u32 +% o, 0);
+        try write(io, 0x70084u32 +% o, 0);
+    } else {
+        let visible = c.cursor_set && c.cursor.visible;
+        if !visible {
+            let mbus = try read(io, 0x4438c);
+            let start = if (mbus & ON) != 0u32 { 3986u32 } else { o / 2u32 + 2003u32 };
+            try write(io, 0x7017cu32 +% o, ((start + 31u32) << 16u32) | start);
+            for i in 0u32..7u32 { try write(io, 0x70140u32 +% o +% (i * 4u32), 0x80008008); }
+            try write(io, 0x70168u32 +% o, 0x80000008);
+            if c.route.display30 { try write(io, 0x70174u32 +% o, 0x80080008); }
+            try write(io, 0x700a0u32 +% o, 0);
+        }
+        try write(io, 0x70088u32 +% o, (coordinate(next.y) << 16u32) | coordinate(next.x));
+        if !visible { try write(io, 0x70080u32 +% o, 0x27); }
+        try write(io, 0x70084u32 +% o, base);
+    }
+    c.cursor_set = true;
+    c.cursor = next;
+    return Ok(());
+}
+
+fn fit(s: Surface, m: Mode) -> Result[Rect, Fault] {
+    if s.width == 0u32 || s.height == 0u32 || m.width == 0u32 || m.height == 0u32 { return Err(fail(ADDRESS)); }
+    if s.width == m.width && s.height == m.height { return Ok(Rect { ..default }); }
+    if s.width < 8u32 || s.height < 8u32 || s.width > m.width || s.height > m.height || s.width > 4096u32 || s.height > 4096u32 || m.width > 5120u32 { return Err(fail(ADDRESS)); }
+    let lhs = (s.width as u64) * (m.height as u64);
+    let rhs = (m.width as u64) * (s.height as u64);
+    var w = m.width;
+    var h = m.height;
+    if lhs >= rhs { h = low(h, high(s.height, ((rhs + (s.width as u64) / 2u64) / (s.width as u64)) as u32)); }
+    else { w = low(w, high(s.width, ((lhs + (s.height as u64) / 2u64) / (s.height as u64)) as u32)); }
+    return Ok(Rect { x: (m.width -% w) / 2u32, y: (m.height -% h) / 2u32, width: w, height: h });
+}
+
+fn phase(src: u32, dst: u32) -> u32
+ensures(result <= 65535u32) {
+    if src == 0u32 || dst == 0u32 { return 0u32; }
+    let half = (((src as u64) << 16u64) / (dst as u64) / 2u64) as u32;
+    if half < 32768u32 { return ((half + 32768u32) >> 2u32) & 65534u32; }
+    return (((half - 32768u32) >> 2u32) & 65534u32) | 1u32;
+}
+
+fn scaler(io: Bus, o: u32, s: Surface, rect: Rect) -> Result[(), Fault] {
+    let b = o / 2u32;
+    let active = rect.width != 0u32;
+    try update(io, 0x7002cu32 +% o, 0xff000000, if active { 0x50000000u32 } else { 0x14000000u32 });
+    try write(io, 0x68180u32 + b, if active { 0x82000000u32 } else { 0u32 });
+    if active {
+        try write(io, 0x68188u32 + b, phase(s.height, rect.height));
+        try write(io, 0x68194u32 + b, phase(s.width, rect.width));
+    }
+    try write(io, 0x68170u32 + b, (rect.x << 16u32) | rect.y);
+    return write(io, 0x68174u32 + b, (rect.width << 16u32) | rect.height);
+}
+
+fn optional(io: Bus, reg: u32) -> u32 {
+    return match read(io, reg) { Ok(v) => if v == u32.MAX { 0u32 } else { v }, Err(_) => 0u32, };
+}
+
+fn layout(io: Bus, inout c: Connection, m: Mode, s: Surface, stride: u32, joined: bool, rect: Rect) -> Result[(), Fault] {
+    let o = c.offset;
+    let a = try read(io, 0x45780);
+    let b = optional(io, 0x45784);
+    let d = optional(io, 0x45788);
+    let block = try read(io, 0x4578c);
+    let allocation = if joined { 3986u32 } else { 2003u32 };
+    let wm = compute_lp_watermarks(MemoryTiming { lp01: a, lp23: b, lp45: d, block: block & 8191u32, width: m.width, htotal: m.htotal, hz: m.hz, tiled: s.tiled, allocation: allocation });
+    if wm.levels[0] == 0u32 { return Err(fail(ADDRESS)); }
+    try update(io, 0x7003cu32 +% o, 0x01ffdfef, if joined { 0x0103ca4cu32 } else { 0x0103ca48u32 });
+    if !c.route.display30 { try update(io, 0x7026cu32 +% o, 0, 0x80000); }
+    let start = if joined { 0u32 } else { o / 2u32 };
+    let ticks = ceil((m.htotal as u64) * 8000000u64, m.hz as u64);
+    if ticks > 511u64 { return Err(fail(ADDRESS)); }
+    try write(io, 0x45270u32 + o / 1024u32, ticks as u32);
+    try write(io, 0x7027cu32 +% o, ((start + allocation - 1u32) << 16u32) | start);
+    for i in 1usize..6usize { try write(io, 0x70240u32 +% o +% (4u32 * (i as u32)), wm.levels[i]); }
+    try write(io, 0x70258u32 +% o, wm.sagv);
+    try write(io, 0x7025cu32 +% o, wm.sagv_trans);
+    try write(io, 0x70268u32 +% o, wm.trans);
+    try write(io, 0x70240u32 +% o, wm.levels[0]);
+    try write(io, 0x701ccu32 +% o, 8192);
+    try write(io, 0x70188u32 +% o, stride);
+    try write(io, 0x7018cu32 +% o, 0);
+    try write(io, 0x70190u32 +% o, ((s.height -% 1u32) << 16u32) | (s.width -% 1u32));
+    try write(io, 0x701a4u32 +% o, 0);
+    if c.route.display30 {
+        try write(io, 0x46460, pkg_c_latency(a, b, d));
+        try write(io, 0x70274u32 +% o, ddb(wm, allocation));
+    }
+    if rect.width != 0u32 || c.scaled {
+        try scaler(io, o, s, rect);
+        c.scaled = rect.width != 0u32;
+    }
+    return Ok(());
+}
+
+fn flip(io: Bus, inout c: Connection, m: Mode, s: Surface, address: u32, rect: Rect) -> Result[(), Fault] {
+    let o = c.offset;
+    let mbus = try read(io, 0x4438c);
+    let joined = (mbus & ON) != 0u32;
+    if joined && o != 0u32 { return Err(fail(ACTIVE)); }
+    if !c.armed { try wait_bits(io, 0x70180u32 +% o, ON, 0, 0); }
+    if c.route.display30 && s.tiled && c.replay { disable(io, inout c, true); }
+    let prev = c.surface;
+    let same = c.format_set && prev.tiled == s.tiled && prev.width == s.width && prev.height == s.height && prev.rgbx == s.rgbx && prev.pitch == s.pitch;
+    let immediate = s.immediate && same && rect.width == 0u32 && !c.replay && !c.route.display30;
+    let unit = if s.tiled { 128u32 } else { 64u32 };
+    var stride = s.pitch / unit;
+    if s.pitch % unit != 0u32 || stride == 0u32 || stride > 4095u32 { return Err(fail(ADDRESS)); }
+    if c.route.display30 && s.tiled {
+        var next = 8u32;
+        for i in 0usize..9usize { if next < stride { next = next << 1u32; } }
+        stride = next;
+    }
+    if !same { try layout(io, inout c, m, s, stride, joined, rect); }
+    if immediate || !same || immediate != prev.immediate {
+        let ctl = 0x84000000u32 | (if s.rgbx { 0x100000u32 } else { 0u32 }) | (if s.tiled { 0x1400u32 } else { 0u32 }) | (if immediate { 512u32 } else { 0u32 });
+        try write(io, 0x70180u32 +% o, ctl);
+    }
+    if c.replay { try fetch(io, o, m, true); }
+    c.armed = true;
+    try write(io, 0x7019cu32 +% o, address);
+    c.surface = s;
+    c.surface.immediate = immediate;
+    c.format_set = true;
+    if !s.tiled {
+        let hidden = done(cursor(io, inout c, 0, Cursor { ..default }));
+        if !c.replay { resume(io, inout c, m); }
+    }
+    if c.replay || c.vrr {
+        try write(io, 0x60a70u32 +% o, push(c) | 0x40000000u32 | (if c.replay { 65536u32 } else { 0u32 }));
+    }
+    return Ok(());
+}
+
+pub fn arm(io: Bus, inout c: Connection, m: Mode, s: Surface, address: u32) -> Result[(), Fault] {
+    if !c.bound || !c.running { return Err(fail(ACTIVE)); }
+    if address == 0u32 || (address & 4095u32) != 0u32 || s.width > s.pitch / 4u32 { return Err(fail(ADDRESS)); }
+    let rect = try fit(s, m);
+    try wake(io, c.route.display30, false);
+    let r = flip(io, inout c, m, s, address, rect);
+    if let Err(e) = r { let ignored = done(sleep(io, c.route.display30)); return Err(e); }
+    return Ok(());
+}
+
+pub fn retire(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => !c.armed, Err(_) => true, }) {
+    disable(io, inout c, false);
+    let o = c.offset;
+    if c.armed {
+        if c.scaled {
+            try scaler(io, o, c.surface, Rect { ..default });
+            c.scaled = false;
+        }
+        try write(io, 0x70180u32 +% o, 0);
+        try write(io, 0x7019cu32 +% o, 0);
+        let frame = try poll(io, 0x70040u32 +% o, 0, 0, 0);
+        try wait_bits(io, 0x70040u32 +% o, 1, (frame ^ 1u32) & 1u32, 75000000);
+        try wait_bits(io, 0x70040u32 +% o, 1, frame & 1u32, 75000000);
+        c.armed = false;
+        c.format_set = false;
+    }
+    return Ok(());
+}
+
+fn timestamp(io: Bus, o: u32) -> Result[u64, Fault] {
+    for i in 0usize..8usize {
+        let frame = try read(io, 0x70048u32 +% o);
+        let counter = try read(io, 0x44070);
+        let t = now(io);
+        let again = try read(io, 0x70048u32 +% o);
+        if frame == again {
+            let age = ((counter -% frame) as u64) * 1000u64;
+            if age > t { return Err(fail(CLOCK)); }
+            return Ok(t - age);
+        }
+    }
+    return Err(fail(CLOCK));
+}
+
+pub fn latch(io: Bus, o: u32, address: u32, modern: bool, wait: bool) -> Result[u64, Fault] {
+    if wait {
+        if let Err(e) = wait_bits(io, 0x701acu32 +% o, 0xfffff000, address, 200000000) {
+            let released = done(sleep(io, modern));
+            return Err(e);
+        }
+    } else {
+        try wake(io, modern, false);
+        let live = try poll(io, 0x701acu32 +% o, 0, 0, 0);
+        if (live & 0xfffff000u32) != address { return Err(fail(ACTIVE)); }
+    }
+    let result = timestamp(io, o);
+    let released = done(sleep(io, modern));
+    return result;
+}
+
+@repr(C)
+pub struct FrameStamp { pub error: Fault, pub ready: bool = false, pub ns: u64 = 0u64 }
+
+// A pending flip keeps the wakelock. Only a matching live surface releases it.
+pub fn poll_linear(io: Bus, pipe: u32, address: u32, modern: bool) -> FrameStamp
+ensures(!result.ready || (pipe < 2u32 && result.error.code == 0u32)) {
+    if pipe >= 2u32 { return FrameStamp { error: fail(ACTIVE), ..default }; }
+    return match latch(io, pipe * 4096u32, address, modern, false) {
+        Ok(ns) => FrameStamp { error: fail(0), ready: true, ns: ns },
+        Err(e) => FrameStamp { error: if e.code == ACTIVE { fail(0) } else { e }, ..default },
+    };
+}

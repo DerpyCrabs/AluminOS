@@ -1,7 +1,7 @@
 //! Cross-CPU condition arbitration; execution contexts remain home-CPU owned.
 #![forbid(unsafe_code)]
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use crate::{Error, ThreadId, TransferLease, WaitResult, WaitToken};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Bounded native CPU notification, invoked after the domain lock is released.
@@ -9,321 +9,380 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub trait Notify: Send + Sync {
     fn notify(&self, cpu: usize);
     /// A native publisher can supply its own epoch, advanced by notify before the IPI.
-    fn wake_epoch(&self) -> Option<fn(usize) -> u64> { None }
-    fn runqueue(&self) -> Option<&'static dyn crate::eevdf::RunQueueOps> { None }
-    fn begin_transfer(&self, _cpu: usize) -> Result<Option<TransferLease>, Error> { Ok(None) }
-}
-
-enum WaitTokens {
-    Empty,
-    One(u64),
-    Many(Vec<u64>),
-}
-
-impl WaitTokens {
-    #[inline]
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+    fn wake_epoch(&self) -> Option<fn(usize) -> u64> {
+        None
     }
-    #[inline]
-    fn insert(&mut self, key: u64) -> bool {
-        match self {
-            Self::Empty => {
-                *self = Self::One(key);
-                true
-            }
-            Self::One(existing) => {
-                if *existing == key {
-                    return false;
-                }
-                let mut v = Vec::with_capacity(4);
-                v.push(*existing);
-                v.push(key);
-                *self = Self::Many(v);
-                true
-            }
-            Self::Many(v) => {
-                if v.contains(&key) {
-                    return false;
-                }
-                v.push(key);
-                true
-            }
-        }
+    fn runqueue(&self) -> Option<&'static dyn crate::eevdf::RunQueueOps> {
+        None
+    }
+    fn begin_transfer(&self, _cpu: usize) -> Result<Option<TransferLease>, Error> {
+        Ok(None)
     }
 }
 
-enum WaiterBucket {
-    One(u64),
-    Many(Vec<u64>),
+use crate::{entity::SchedEntity, sc_ffi as sc, topology::Topology};
+
+// The two system slots are shared by independent parallel test fixtures.
+#[cfg(test)]
+mod pool {
+    extern crate std;
+    use std::sync::{Condvar, Mutex};
+    pub static LOCK: Mutex<()> = Mutex::new(());
+    pub static AVAILABLE: Condvar = Condvar::new();
 }
 
-impl WaiterBucket {
-    #[inline]
-    fn push(&mut self, tid: u64) {
-        match self {
-            Self::One(first) => {
-                let mut v = Vec::with_capacity(4);
-                v.push(*first);
-                v.push(tid);
-                *self = Self::Many(v);
-            }
-            Self::Many(v) => v.push(tid),
-        }
-    }
-    #[inline]
-    fn remove_tid(&mut self, tid: u64) -> bool {
-        match self {
-            Self::One(first) => *first == tid,
-            Self::Many(v) => {
-                v.retain(|&key| key != tid);
-                v.is_empty()
-            }
-        }
-    }
-}
-
-struct Entry {
-    id: ThreadId,
+#[derive(Default)]
+struct Registration {
+    home: usize,
     cpu: usize,
     generation: u64,
-    waiting_tokens: WaitTokens,
-    deadline: Option<u64>,
-    outcome: Option<WaitResult>,
-    fork_reset: bool,
-}
-struct State {
-    capacity: usize,
-    entries: BTreeMap<u64, Entry>,
-    waiters: BTreeMap<u64, WaiterBucket>,
+    ticket: u64,
 }
 
-fn detach_single_token(waiters: &mut BTreeMap<u64, WaiterBucket>, tok: u64, thread_key: u64) {
-    if let Some(bucket) = waiters.get_mut(&tok) {
-        if bucket.remove_tid(thread_key) {
-            waiters.remove(&tok);
-        }
-    }
-}
-
-fn detach_waiter(waiters: &mut BTreeMap<u64, WaiterBucket>, thread_key: u64, tokens: &mut WaitTokens) {
-    match core::mem::replace(tokens, WaitTokens::Empty) {
-        WaitTokens::Empty => {}
-        WaitTokens::One(tok) => detach_single_token(waiters, tok, thread_key),
-        WaitTokens::Many(mut list) => {
-            for tok in list.drain(..) {
-                detach_single_token(waiters, tok, thread_key);
+impl Registration {
+    fn release(&self, domain: u64, tid: u64) {
+        let task = sc::sc_task(domain, tid, 0);
+        match task.state {
+            sc::RUNNING => {
+                let a = sc::sc_finish(
+                    domain,
+                    task.cpu,
+                    self.ticket,
+                    sc::ScTime::default(),
+                    sc::SLEEP,
+                    0,
+                );
+                assert_eq!(a.status, 0);
             }
+            sc::READY => assert_eq!(sc::sc_remove(domain, tid, 0).status, 0),
+            _ => {}
         }
+        if self.generation != 0 {
+            sc::sc_poll(domain, tid, self.cpu, self.generation, 0, false, true);
+        }
+        assert!(sc::sc_release(
+            domain,
+            tid,
+            self.home,
+            task.state == sc::ZOMBIE
+        ));
     }
-}
-
-enum Epochs {
-    Local(alloc::boxed::Box<[AtomicU64]>),
-    Native(fn(usize) -> u64),
 }
 
 pub struct WaitDomain {
-    state: spin::Mutex<State>,
+    capacity: usize,
     cpus: usize,
-    epochs: Epochs,
-    pending_wakes: [AtomicU64; 64],
+    id: AtomicU64,
+    tasks: spin::Mutex<BTreeMap<u64, Registration>>,
+    ranks: spin::Once<Vec<u16>>,
+    pub(crate) migration: core::sync::atomic::AtomicBool,
+    epochs: Vec<AtomicU64>,
+    native_epoch: Option<fn(usize) -> u64>,
     notify: Arc<dyn Notify>,
 }
+
+impl Drop for WaitDomain {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl WaitDomain {
     pub fn new(capacity: usize, cpus: usize, notify: Arc<dyn Notify>) -> Result<Arc<Self>, Error> {
-        if capacity == 0 || cpus == 0 || cpus > 64 { return Err(Error::Capacity); }
-        let state = State { capacity, entries: BTreeMap::new(), waiters: BTreeMap::new() };
+        if !(1..=sc::LIMIT).contains(&capacity) || !(1..=64).contains(&cpus) {
+            return Err(Error::Capacity);
+        }
         Ok(Arc::new(Self {
-            state: spin::Mutex::new(state),
+            capacity,
             cpus,
-            epochs: match notify.wake_epoch() {
-                Some(read) => Epochs::Native(read),
-                None => Epochs::Local((0..cpus).map(|_| AtomicU64::new(0)).collect()),
-            },
-            pending_wakes: [const { AtomicU64::new(0) }; 64],
+            id: AtomicU64::new(0),
+            tasks: spin::Mutex::new(BTreeMap::new()),
+            ranks: spin::Once::new(),
+            migration: core::sync::atomic::AtomicBool::new(false),
+            epochs: (0..cpus).map(|_| AtomicU64::new(0)).collect(),
+            native_epoch: notify.wake_epoch(),
             notify,
         }))
     }
-    pub fn cpu_count(&self) -> usize { self.cpus }
-    pub(crate) fn runqueue(&self) -> Option<&'static dyn crate::eevdf::RunQueueOps> {
-        self.notify.runqueue()
+    pub fn cpu_count(&self) -> usize {
+        self.cpus
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
     pub(crate) fn begin_transfer(&self, cpu: usize) -> Result<Option<TransferLease>, Error> {
         self.notify.begin_transfer(cpu)
     }
-    pub fn capacity(&self) -> usize { self.state.lock().capacity }
-    /// Snapshot before dispatch; recheck after masking IRQs before WFI. A changed
-    /// epoch forces another dispatch even if an early IPI was already serviced.
+    pub(crate) fn configure(&self, topo: &Topology) {
+        if topo.cpu_count() == self.cpus {
+            self.ranks
+                .call_once(|| (0..self.cpus).map(|c| topo.cpu(c).itmt_rank).collect());
+        }
+    }
+
+    pub(crate) fn active(&self) -> u64 {
+        self.id.load(Ordering::Acquire)
+    }
+
+    // Delay admission until first use so boot can supply the CPU ranks.
+    fn open(&self) -> Result<u64, Error> {
+        if self.active() != 0 {
+            return Ok(self.active());
+        }
+        let _tasks = self.tasks.lock();
+        if self.active() != 0 {
+            return Ok(self.active());
+        }
+        let cfg = sc::ScConfig {
+            cpus: self.cpus,
+            capacity: self.capacity,
+            per_home: self.capacity,
+            combined: self.notify.runqueue().is_some(),
+        };
+        let ranks = self.ranks.get().map_or(&[][..], Vec::as_slice);
+        #[cfg(test)]
+        let mut guard = pool::LOCK.lock().unwrap();
+        loop {
+            let id = sc::sc_open(cfg, ranks);
+            if id != 0 {
+                self.id.store(id, Ordering::Release);
+                sc::sc_migration(id, self.migration.load(Ordering::Acquire));
+                return Ok(id);
+            }
+            #[cfg(not(test))]
+            return Err(Error::Capacity);
+            #[cfg(test)]
+            {
+                guard = pool::AVAILABLE.wait(guard).unwrap();
+            }
+        }
+    }
+    pub(crate) fn core_id(&self) -> u64 {
+        self.open().expect("scheduler domain capacity")
+    }
+    pub(crate) fn close(&self) {
+        let mut tasks = self.tasks.lock();
+        let id = self.id.swap(0, Ordering::AcqRel);
+        if id == 0 {
+            return;
+        }
+        for (&tid, r) in tasks.iter() {
+            r.release(id, tid);
+        }
+        tasks.clear();
+        #[cfg(test)]
+        let _guard = pool::LOCK.lock().unwrap();
+        assert!(sc::sc_close(id));
+        #[cfg(test)]
+        pool::AVAILABLE.notify_one();
+    }
     pub fn epoch(&self, cpu: usize) -> u64 {
-        assert!(cpu < self.cpus, "unknown CPU");
-        match &self.epochs {
-            Epochs::Native(read) => read(cpu),
-            Epochs::Local(epochs) => epochs[cpu].load(Ordering::Acquire),
-        }
+        assert!(cpu < self.cpus);
+        self.native_epoch.map_or_else(
+            || self.epochs[cpu].load(Ordering::Acquire),
+            |read| read(cpu),
+        )
     }
-    pub(crate) fn register(&self, id: ThreadId, cpu: usize) -> Result<(), Error> {
-        if cpu >= self.cpus { return Err(Error::Capacity); }
-        let mut state = self.state.lock();
-        if state.entries.contains_key(&id.get()) { return Err(Error::Busy); }
-        if state.entries.len() >= state.capacity { return Err(Error::Capacity); }
-        state.entries.insert(id.get(), Entry {
-            id, cpu, generation: 0, waiting_tokens: WaitTokens::Empty, deadline: None, outcome: None, fork_reset: false,
-        });
-        Ok(())
-    }
-    pub(crate) fn unregister(&self, id: ThreadId) {
-        let mut state = self.state.lock();
-        let entry = state.entries.get(&id.get()).expect("registered thread");
-        assert!(entry.waiting_tokens.is_empty() && entry.outcome.is_none(), "join of waiting thread");
-        state.entries.remove(&id.get());
-    }
-    pub(crate) fn park(&self, id: ThreadId, cpu: usize, token: &WaitToken, deadline: Option<u64>, now: u64,
-        unchanged: &mut dyn FnMut() -> bool) -> Result<(), WaitResult> {
-        self.park_any(id, cpu, &[token], deadline, now, unchanged)
-    }
-    pub(crate) fn park_any(&self, id: ThreadId, cpu: usize, tokens: &[&WaitToken], deadline: Option<u64>, now: u64,
-        unchanged: &mut dyn FnMut() -> bool) -> Result<(), WaitResult> {
-        assert!(cpu < self.cpus, "unknown parking CPU");
-        if tokens.is_empty() { return Err(WaitResult::Changed); }
-        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
-        let State { entries, waiters, .. } = &mut *self.state.lock();
-        let entry = entries.get_mut(&id.get()).expect("registered thread");
-        assert!(entry.waiting_tokens.is_empty() && entry.outcome.is_none(), "duplicate wait registration");
-        if !unchanged() { return Err(WaitResult::Changed); }
-        if deadline.is_some_and(|d| d <= now) { return Err(WaitResult::TimedOut); }
-        // Record the actual parking CPU atomically under the domain lock so a
-        // migrated task's wakeup always targets the CPU holding its waiting slot.
-        entry.cpu = cpu;
-        entry.generation = entry.generation.checked_add(1).expect("wait generation exhausted");
-        entry.deadline = deadline;
-        let tid = entry.id.get();
-        for token in tokens {
-            let key = token.0.get();
-            if entry.waiting_tokens.insert(key) {
-                match waiters.get_mut(&key) {
-                    Some(bucket) => bucket.push(tid),
-                    None => { waiters.insert(key, WaiterBucket::One(tid)); }
-                }
-            }
-        }
-        Ok(())
-    }
-    pub fn wake(&self, token: &WaitToken, all: bool) -> usize {
-        self.wake_n_opts(token, if all { usize::MAX } else { 1 }, false)
-    }
-    /// Wake one pooled worker thread and reset its PELT utilization to
-    /// `FORK_INITIAL_UTIL` before hybrid placement so newly dispatched work
-    /// lands on P/E cores rather than decayed-util LP-E cores.
-    pub fn wake_fork(&self, token: &WaitToken) -> usize {
-        self.wake_n_opts(token, 1, true)
-    }
-    pub fn wake_n(&self, token: &WaitToken, max: usize) -> usize {
-        self.wake_n_opts(token, max, false)
-    }
-    fn wake_n_opts(&self, token: &WaitToken, max: usize, fork_reset: bool) -> usize {
-        if max == 0 { return 0; }
-        let mut cpus = 0u64;
-        let count;
-        {
-            let State { entries, waiters, .. } = &mut *self.state.lock();
-            let key = token.0.get();
-            // Own this queue while detaching winners from their other queues.
-            let Some(bucket) = waiters.remove(&key) else { return 0; };
-            match bucket {
-                WaiterBucket::One(thread_key) => {
-                    count = 1;
-                    let entry = entries.get_mut(&thread_key).expect("registered waiter");
-                    if !matches!(entry.waiting_tokens, WaitTokens::One(k) if k == key) {
-                        detach_waiter(waiters, thread_key, &mut entry.waiting_tokens);
-                    } else {
-                        entry.waiting_tokens = WaitTokens::Empty;
-                    }
-                    entry.deadline = None;
-                    entry.outcome = Some(WaitResult::Woken);
-                    entry.fork_reset = fork_reset;
-                    self.pending_wakes[entry.cpu].fetch_add(1, Ordering::Release);
-                    cpus |= 1u64 << entry.cpu;
-                }
-                WaiterBucket::Many(mut list) => {
-                    count = max.min(list.len());
-                    for thread_key in list.drain(..count) {
-                        let entry = entries.get_mut(&thread_key).expect("registered waiter");
-                        detach_waiter(waiters, thread_key, &mut entry.waiting_tokens);
-                        entry.deadline = None;
-                        entry.outcome = Some(WaitResult::Woken);
-                        entry.fork_reset = fork_reset;
-                        self.pending_wakes[entry.cpu].fetch_add(1, Ordering::Release);
-                        cpus |= 1u64 << entry.cpu;
-                    }
-                    if !list.is_empty() {
-                        if list.len() == 1 {
-                            waiters.insert(key, WaiterBucket::One(list[0]));
-                        } else {
-                            waiters.insert(key, WaiterBucket::Many(list));
-                        }
-                    }
-                }
-            }
-        }
-        while cpus != 0 {
-            let cpu = cpus.trailing_zeros() as usize;
-            cpus &= cpus - 1;
-            self.notify_cpu(cpu);
-        }
-        count
-    }
-    /// Publish runnable work after its owner/metadata lock is released. Idle
-    /// checks this epoch even when an early notification has already arrived.
-    pub fn notify_cpu(&self, cpu:usize) {
-        assert!(cpu < self.cpus, "unknown CPU");
-        if let Epochs::Local(epochs) = &self.epochs {
-            epochs[cpu].try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1)).expect("wake epoch exhausted");
+    pub fn notify_cpu(&self, cpu: usize) {
+        assert!(cpu < self.cpus);
+        if self.native_epoch.is_none() {
+            self.epochs[cpu].fetch_add(1, Ordering::Release);
         }
         self.notify.notify(cpu);
     }
-    /// Allocation/deallocation-free wake check for asynchronous preemption tails:
-    /// consumes an already-published `WaitResult` without detaching timed waiters.
-    pub(crate) fn take_woken(&self, id: ThreadId, cpu: usize) -> Option<WaitResult> {
-        self.take_woken_with_hint(id, cpu).map(|(r, _)| r)
+    pub(crate) fn deliver(&self, mut mask: u64) {
+        while mask != 0 {
+            let cpu = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.notify_cpu(cpu);
+        }
     }
-    pub(crate) fn take_woken_with_hint(&self, id: ThreadId, cpu: usize) -> Option<(WaitResult, bool)> {
-        if self.pending_wakes[cpu].load(Ordering::Acquire) == 0 {
+    #[cfg(test)]
+    pub(crate) fn register(&self, id: ThreadId, cpu: usize) -> Result<(), Error> {
+        if cpu >= self.cpus {
+            return Err(Error::Capacity);
+        }
+        self.register_entity(
+            id.get(),
+            SchedEntity::new(crate::entity::Affinity::Pinned(cpu), cpu, 0),
+        )
+    }
+    pub(crate) fn register_entity(&self, tid: u64, e: SchedEntity) -> Result<(), Error> {
+        let id = self.open()?;
+        let mut tasks = self.tasks.lock();
+        match sc::sc_register(id, tid, e.into()) {
+            0 => {
+                tasks.insert(
+                    tid,
+                    Registration {
+                        home: e.lifecycle_home as usize,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            }
+            sc::BUSY => Err(Error::Busy),
+            _ => Err(Error::Capacity),
+        }
+    }
+    // A caller can edit a detached entity before resubmitting its payload.
+    // Keep the reservation and its storage across this update.
+    pub(crate) fn refresh(&self, tid: u64, e: SchedEntity) {
+        let mut tasks = self.tasks.lock();
+        let r = tasks.get_mut(&tid).expect("registered task");
+        let id = self.active();
+        assert_eq!(r.generation, 0);
+        assert!(sc::sc_release(id, tid, r.home, false));
+        assert_eq!(sc::sc_register(id, tid, e.into()), 0);
+        r.home = e.lifecycle_home as usize;
+    }
+    pub(crate) fn set_ticket(&self, tid: u64, ticket: u64) {
+        self.tasks
+            .lock()
+            .get_mut(&tid)
+            .expect("registered task")
+            .ticket = ticket;
+    }
+    pub(crate) fn unregister(&self, id: ThreadId) {
+        self.release(id.get());
+    }
+    pub(crate) fn release(&self, tid: u64) {
+        let mut tasks = self.tasks.lock();
+        if let Some(r) = tasks.remove(&tid) {
+            r.release(self.active(), tid);
+        }
+    }
+    pub(crate) fn park(
+        &self,
+        id: ThreadId,
+        cpu: usize,
+        token: &WaitToken,
+        deadline: Option<u64>,
+        now: u64,
+        unchanged: &mut dyn FnMut() -> bool,
+    ) -> Result<(), WaitResult> {
+        self.park_any(id, cpu, &[token], deadline, now, unchanged)
+    }
+    pub(crate) fn park_any(
+        &self,
+        id: ThreadId,
+        cpu: usize,
+        tokens: &[&WaitToken],
+        deadline: Option<u64>,
+        now: u64,
+        unchanged: &mut dyn FnMut() -> bool,
+    ) -> Result<(), WaitResult> {
+        assert!(cpu < self.cpus);
+        if tokens.is_empty() {
+            return Err(WaitResult::Changed);
+        }
+        let mut keys = [0; 64];
+        let mut n = 0;
+        for token in tokens {
+            let key = token.0.get();
+            if !keys[..n].contains(&key) {
+                if n == keys.len() {
+                    return Err(WaitResult::Changed);
+                }
+                keys[n] = key;
+                n += 1;
+            }
+        }
+        let domain = self.core_id();
+        loop {
+            let p = sc::ScPark {
+                observed: sc::sc_observe(domain),
+                now,
+                deadline: deadline.unwrap_or(0),
+                timed: deadline.is_some(),
+                unchanged: unchanged(),
+            };
+            let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
+            let mut tasks = self.tasks.lock();
+            let r = tasks.get_mut(&id.get()).expect("registered waiter");
+            let w = sc::sc_park(domain, id.get(), cpu, &keys[..n], p);
+            match w.status {
+                0 => {
+                    r.cpu = cpu;
+                    r.generation = w.generation;
+                    return Ok(());
+                }
+                sc::RETRY => continue,
+                sc::TIMEOUT => return Err(WaitResult::TimedOut),
+                sc::CHANGED => return Err(WaitResult::Changed),
+                code => panic!("cannot park task ({code})"),
+            }
+        }
+    }
+    pub fn wake(&self, token: &WaitToken, all: bool) -> usize {
+        self.wake_n(token, if all { usize::MAX } else { 1 })
+    }
+    pub fn wake_n(&self, token: &WaitToken, max: usize) -> usize {
+        self.signal(token.0.get(), max, false)
+    }
+    pub fn wake_fork(&self, token: &WaitToken) -> usize {
+        self.signal(token.0.get(), 1, true)
+    }
+    pub(crate) fn signal(&self, key: u64, max: usize, fork_reset: bool) -> usize {
+        let id = self.active();
+        if id == 0 {
+            return 0;
+        }
+        let res = sc::sc_wake(id, key, max, fork_reset);
+        self.deliver(res.notify);
+        res.count
+    }
+    pub(crate) fn take_woken(&self, id: ThreadId, cpu: usize) -> Option<WaitResult> {
+        self.take_woken_with_hint(id, cpu).map(|r| r.0)
+    }
+    pub(crate) fn take_woken_with_hint(
+        &self,
+        id: ThreadId,
+        cpu: usize,
+    ) -> Option<(WaitResult, bool)> {
+        self.poll(id, cpu, 0, false)
+    }
+    pub(crate) fn result(&self, id: ThreadId, cpu: usize, now: u64) -> Option<WaitResult> {
+        self.result_with_hint(id, cpu, now).map(|r| r.0)
+    }
+    pub(crate) fn result_with_hint(
+        &self,
+        id: ThreadId,
+        cpu: usize,
+        now: u64,
+    ) -> Option<(WaitResult, bool)> {
+        self.poll(id, cpu, now, true)
+    }
+    pub(crate) fn poll(
+        &self,
+        id: ThreadId,
+        cpu: usize,
+        now: u64,
+        expire: bool,
+    ) -> Option<(WaitResult, bool)> {
+        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
+        let mut tasks = self.tasks.lock();
+        let r = tasks.get_mut(&id.get())?;
+        if r.generation == 0 {
             return None;
         }
-        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
-        let State { entries, .. } = &mut *self.state.lock();
-        let entry = entries.get_mut(&id.get()).expect("registered thread");
-        assert_eq!(entry.cpu, cpu, "wait result polled on non-parking CPU");
-        let outcome = entry.outcome.take();
-        let fork_reset = core::mem::replace(&mut entry.fork_reset, false);
-        if outcome == Some(WaitResult::Woken) {
-            self.pending_wakes[cpu].fetch_sub(1, Ordering::AcqRel);
-        }
-        outcome.map(|r| (r, fork_reset))
-    }
-    /// Called only by the CPU holding the parked task while its slot is Waiting.
-    /// Wake and timeout arbitrate against the same current registration.
-    pub(crate) fn result(&self, id: ThreadId, cpu: usize, now: u64) -> Option<WaitResult> {
-        self.result_with_hint(id, cpu, now).map(|(r, _)| r)
-    }
-    pub(crate) fn result_with_hint(&self, id: ThreadId, cpu: usize, now: u64) -> Option<(WaitResult, bool)> {
-        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
-        let State { entries, waiters, .. } = &mut *self.state.lock();
-        let entry = entries.get_mut(&id.get()).expect("registered thread");
-        assert_eq!(entry.cpu, cpu, "wait result polled on non-parking CPU");
-        if !entry.waiting_tokens.is_empty() && entry.deadline.is_some_and(|d| d <= now) {
-            detach_waiter(waiters, id.get(), &mut entry.waiting_tokens);
-            entry.deadline = None;
-            entry.outcome = Some(WaitResult::TimedOut);
-            entry.fork_reset = false;
-        }
-        let outcome = entry.outcome.take();
-        let fork_reset = core::mem::replace(&mut entry.fork_reset, false);
-        if outcome == Some(WaitResult::Woken) {
-            self.pending_wakes[cpu].fetch_sub(1, Ordering::AcqRel);
-        }
-        outcome.map(|r| (r, fork_reset))
+        assert_eq!(r.cpu, cpu, "wait result polled on non-parking CPU");
+        let w = sc::sc_poll(
+            self.active(),
+            id.get(),
+            cpu,
+            r.generation,
+            now,
+            expire,
+            false,
+        );
+        let result = match w.status {
+            sc::WOKEN => WaitResult::Woken,
+            sc::TIMEOUT => WaitResult::TimedOut,
+            _ => return None,
+        };
+        r.generation = 0;
+        Some((result, w.fork_reset))
     }
 }
 
@@ -335,6 +394,25 @@ mod tests {
     struct Signals(AtomicU64);
     impl Notify for Signals { fn notify(&self, cpu: usize) { self.0.fetch_or(1 << cpu, Ordering::Release); } }
     fn id() -> ThreadId { ThreadId(crate::identity().unwrap()) }
+    #[test]
+    fn drop_recycles_full_domain_including_pending_and_published_waits() {
+        for _ in 0..3 {
+            let domain = WaitDomain::new(sc::LIMIT, 1, Arc::new(Signals(AtomicU64::new(0)))).unwrap();
+            let token = WaitToken::new().unwrap();
+            for index in 0..sc::LIMIT {
+                let thread = id();
+                domain.register(thread, 0).unwrap();
+                if index < 2 {
+                    domain.park(thread, 0, &token, None, 0, &mut || true).unwrap();
+                }
+            }
+            assert_eq!(domain.register(id(), 0), Err(Error::Capacity));
+            assert_eq!(domain.wake(&token, false), 1);
+            let handle = domain.active();
+            drop(domain);
+            assert_eq!(sc::sc_snapshot(handle, 0).cap_cur, 0);
+        }
+    }
     #[test]
     fn wake_n_wakes_exact_count_in_fifo_order() {
         let domain = WaitDomain::new(3, 1, Arc::new(Signals(AtomicU64::new(0)))).unwrap();

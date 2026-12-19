@@ -23,16 +23,18 @@ struct Cpu {
     work_done:AtomicU64,
     service_lpi: [AtomicU64; SERVICE_SLOTS],
     service_delivered: [AtomicU64; SERVICE_SLOTS],
+    sync_stack: AtomicUsize,
 }
 impl Cpu {
     const fn new() -> Self { Self { timer: AtomicU64::new(0), sgi: AtomicU64::new(0),
         ready: AtomicU64::new(0), failed: AtomicU64::new(0), affinity: AtomicU64::new(0),
         stopped: AtomicU64::new(0), timer_id: AtomicU64::new(0), work_done:AtomicU64::new(0),
         service_lpi: [const {AtomicU64::new(u64::MAX)};SERVICE_SLOTS],
-        service_delivered: [const {AtomicU64::new(0)};SERVICE_SLOTS] } }
+        service_delivered: [const {AtomicU64::new(0)};SERVICE_SLOTS],
+        sync_stack: AtomicUsize::new(0) } }
 }
 const _: () = {
-    assert!(core::mem::size_of::<Cpu>() == 192);
+    assert!(core::mem::offset_of!(Cpu, sync_stack) == 192);
     assert!(core::mem::offset_of!(Cpu, timer) == 0);
     assert!(core::mem::offset_of!(Cpu, sgi) == 8);
     assert!(core::mem::offset_of!(Cpu, timer_id) == 48);
@@ -41,6 +43,11 @@ const _: () = {
     assert!(core::mem::size_of::<limine::mp::MpInfo>() == 40);
 };
 static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
+pub(super) fn irq_record(id: usize) -> *const () {
+    let cpu = &CPUS[id];
+    cpu.sync_stack.store(super::linux_syscall::entry_top(id), Ordering::Release);
+    core::ptr::from_ref(cpu).cast()
+}
 #[unsafe(no_mangle)]
 static SMP_BOOT_STACK_TOPS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static BOOT_STACK_BOTTOMS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
@@ -133,14 +140,16 @@ smp_ap_entry:
 .balign 2048
 .global smp_vectors
 smp_vectors:
-    b smp_fatal
+    b aluminos_arm_sync
     .balign 128
     b smp_irq
     .balign 128
-.rept 3
+.rept 2
     b smp_fatal
     .balign 128
 .endr
+    b aluminos_arm_sync
+    .balign 128
     b smp_irq
     .balign 128
 .rept 10
@@ -290,7 +299,7 @@ unsafe fn local_start(id: usize, boot: Boot) -> Result<(), &'static str> {
         asm!("msr tpidrro_el0,{record}","msr tpidr_el1,xzr",
             "msr icc_ctlr_el1,{ctl}","msr icc_pmr_el1,{pmr}","msr icc_bpr1_el1,xzr",
             "msr vbar_el1,{vectors}","isb","msr icc_igrpen1_el1,{one}","isb",
-            record=in(reg) &CPUS[id],ctl=in(reg) ctl,pmr=in(reg) 255u64,
+            record=in(reg) irq_record(id),ctl=in(reg) ctl,pmr=in(reg) 255u64,
             vectors=in(reg) core::ptr::addr_of!(smp_vectors),one=in(reg) 1u64,options(nostack));
         write32(redist,0x10100,(1<<SGI)|(1<<boot.timer_id));
         wait_register(redist,0,8,boot.frequency)?;

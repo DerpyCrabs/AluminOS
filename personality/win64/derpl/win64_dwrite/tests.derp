@@ -1,0 +1,498 @@
+import c_abi.{ wdw_iid, wdw_check_iid, wdw_number_substitution };
+import sfnt.{ FontInfo, FILE_FORMAT };
+import c_abi.{ wdw_read_font, wdw_stream_size, wdw_match_stream, wdw_layout_request, wdw_reference_from_file };
+import c_abi.{ wdw_plan_references, wdw_bind_family, wdw_family_source, wdw_has_character, wdw_glyph_count, wdw_reference_from_path };
+import c_abi.{ wdw_create_analysis, wdw_alpha_bounds, wdw_alpha_texture, wdw_create_font_set, wdw_font_set, wdw_match_set, wdw_filter_set, wdw_font_from_face, wdw_alias_indices, Filter };
+import common.{ OK, FAIL, INVALID, SHORT, NOT_IMPL, NO_INTERFACE };
+import std.alloc.vec.{ Vec };
+import std.core.float.{ f32_from_bits, f32_to_bits };
+import fonts.{ Mapping, Shape, Design };
+import style.{ Format, Settings, WEIGHT, STYLE, STRETCH, SIZE, FAMILY, LOCALE, COLLECTION, UNDERLINE, STRIKE, EFFECT, INLINE_OBJECT, TYPOGRAPHY };
+import layout.{ Metrics, LineMetrics, Cluster, Run, Hit };
+import state.{ Feature, Registration, CustomFile };
+import bitmap.{ Origin, Sample, Rect, Matrix, Bitmap, Params };
+import c_abi.{ Wide, DrawBuffers, wdw_retire, wdw_reset, wdw_life, wdw_query, wdw_addref, wdw_release, wdw_create_format, wdw_create_layout, wdw_get_settings, wdw_set_settings, wdw_set_range, wdw_get_range, wdw_references, wdw_text_metrics, wdw_min_width, wdw_line_metrics, wdw_clusters, wdw_hit_range, wdw_hit_point, wdw_hit_position, wdw_draw, wdw_create_bitmap, wdw_resize, wdw_get_bitmap, wdw_set_ppd, wdw_set_transform, wdw_sync_pixels, wdw_pixels, wdw_raster_size, wdw_draw_glyphs, wdw_create_params, wdw_params, wdw_recommended_mode, wdw_create_typography, wdw_add_feature, wdw_feature, wdw_overhang, wdw_add_file, wdw_add_alias, wdw_create_collection, wdw_families, wdw_match_font, wdw_map_characters, wdw_find_path, wdw_font_info, wdw_guest_face, wdw_font_name, wdw_table, wdw_fragment, wdw_glyph_indices, wdw_glyph_advances, wdw_design_metrics, wdw_registration, wdw_custom_file, wdw_get_custom_file, wdw_create_strings, wdw_localized };
+
+fn wide(s: Slice[u16]) -> Wide {
+    if s.len() == 0 { return none(); }
+    return Wide { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+fn none() -> Wide { return Wide { ptr: null_ptr::[u16](), len: 0 }; }
+
+fn put_word(inout data: [u8; 800], at: usize, n: u16) {
+    data[at] = (n >> 8) as u8; data[at + 1] = n as u8;
+}
+fn fixture(weight: u32, style: u32) -> [u8; 800] {
+    var data = [0u8; 800];
+    let tags = [0x64616568u32, 0x322f534fu32, 0x61656868u32, 0x74736f70u32, 0x7078616du32, 7u32];
+    data[5] = 6;
+    for i in 0usize..tags.len() {
+        let at = 12 + i * 16;
+        for j in 0usize..4usize { data[at + j] = (tags[i] >> ((j as u32) * 8)) as u8; }
+        put_word(inout data, at + 10, (200 + 80 * i) as u16);
+        data[at + 15] = if i == 1 { 90u8 } else { 60u8 };
+    }
+    put_word(inout data, 218, 1000);
+    put_word(inout data, 284, weight as u16);
+    if style != 0 { data[343] = 1; }
+    put_word(inout data, 354, 800); put_word(inout data, 356, 200);
+    put_word(inout data, 364, 830); put_word(inout data, 366, 0u16 -% 220);
+    put_word(inout data, 524, 3);
+    return data;
+}
+fn font(weight: u32, style: u32, name: Slice[u16]) -> usize can(Alloc, Panic, LockLevel <= 1) {
+    let data = fixture(weight, style);
+    let map = [Mapping { code: 32, glyph: 1 }, Mapping { code: 65, glyph: 2 }];
+    let shapes = [Shape { advance: 600.0, ..default }, Shape { advance: 250.0, ..default }, Shape { advance: 500.0, left: 10, top: -700, width: 480, height: 740 }];
+    let r = wdw_add_file(1, trust(RawPtr) { raw_ptr(data[0]) }, data.len(), 10000, 12000, wide(name), none(), trust(RawPtr) { raw_ptr(map[0]) }, 2, trust(RawPtr) { raw_ptr(shapes[0]) }, 3);
+    assert_eq(r.status, OK);
+    let alias = wdw_add_alias(1, r.count, wide(name));
+    assert_eq(alias.status, OK);
+    return alias.count;
+}
+fn start(s: Slice[u16], width: f32) can(Alloc, Panic, LockLevel <= 1) {
+    let a = [65u16];
+    assert_eq(font(400, 0, a[..]), 0usize);
+    assert_eq(wdw_create_format(1, 10, Format { size: 20.0, ..default }, wide(a[..]), none()), OK);
+    assert_eq(wdw_create_layout(1, 11, 10, wide(s), width, 200.0, 1.0, 1.0, 0), OK);
+}
+fn settings() -> Settings can(Alloc, Panic, LockLevel <= 1) {
+    var s = Settings { ..default };
+    assert_eq(wdw_get_settings(1, 11, trust(RawPtr) { raw_mut(inout s) }), OK);
+    return s;
+}
+fn metrics() -> Metrics can(Alloc, Panic, LockLevel <= 1) {
+    var m = Metrics { ..default };
+    assert_eq(wdw_text_metrics(1, 11, trust(RawPtr) { raw_mut(inout m) }), OK);
+    return m;
+}
+fn set(key: u32, v: u64, pos: u32, len: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return wdw_set_range(1, 11, 0, pos, len, key, v, none());
+}
+@test
+fn family_and_face_order() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; let lower = [97u16]; let b = [66u16];
+    assert_eq(font(400, 0, a[..]), 0usize);
+    assert_eq(font(700, 0, a[..]), 1usize);
+    assert_eq(font(400, 2, a[..]), 2usize);
+    assert_eq(font(700, 2, b[..]), 3usize);
+    let f = wdw_families(1, 0, wide(lower[..]), 1, usize.MAX);
+    assert_eq(f.count, 2usize); assert_eq(f.face, 3usize); assert_eq(f.index, 0u32);
+    assert_eq(wdw_families(1, 0, none(), 0, 2).face, 2usize);
+    assert_eq(wdw_families(1, 0, none(), 1, 2).face, 0usize);
+    assert_eq(wdw_families(1, 0, none(), 3, 2).status, INVALID);
+    assert_eq(wdw_match_font(1, 0, wide(lower[..]), 700, 1, 9, usize.MAX).count, 2usize);
+    assert_eq(wdw_match_font(1, 0, none(), 650, 0, 1, 0).count, 1usize);
+    let ids = [2usize, 3usize];
+    assert_eq(wdw_create_collection(1, 77, trust(RawPtr) { raw_ptr(ids[0]) }, 2), OK);
+    assert_eq(wdw_families(1, 77, none(), 0, usize.MAX).face, 2usize);
+    assert_eq(wdw_match_font(1, 77, wide(a[..]), 400, 0, 5, usize.MAX).count, 2usize);
+    assert_eq(wdw_create_collection(1, 78, null_ptr::[usize](), 0), OK);
+    assert_eq(wdw_match_font(1, 78, none(), 400, 0, 5, usize.MAX).status, FAIL);
+}
+@test
+fn glyph_indices_and_design() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    let cp = [65u32, 0x110000u32, 32u32, 0xd800u32];
+    var ids = [0u16; 4];
+    assert_eq(wdw_glyph_indices(1, 0, trust(RawPtr) { raw_ptr(cp[0]) }, trust(RawPtr) { raw_mut(inout ids[0]) }, 4), OK);
+    assert_eq(ids[0], 2u16); assert_eq(ids[1], 0u16); assert_eq(ids[2], 1u16); assert_eq(ids[3], 0u16);
+    var d = Design { left: 0, advance: 0, right: 0, top: 0, height: 0, bottom: 0, origin: 0 };
+    assert_eq(wdw_design_metrics(1, 0, trust(RawPtr) { raw_ptr(ids[0]) }, trust(RawPtr) { raw_mut(inout d) }, 1), OK);
+    assert_eq(d.advance, 500i32); assert_eq(d.right, 10i32); assert_eq(d.top, 100i32); assert_eq(d.bottom, 160i32);
+    var advances: [f32; 4] = [0.0; 4];
+    assert_eq(wdw_glyph_advances(1, 0, 20.0, trust(RawPtr) { raw_ptr(ids[0]) }, trust(RawPtr) { raw_mut(inout advances[0]) }, 4), OK);
+    assert_eq(advances[0], 10.0); assert_eq(advances[2], 5.0);
+    assert_eq(wdw_glyph_indices(1, 0, null_ptr::[u32](), null_mut::[u16](), 1), INVALID);
+    assert_eq(wdw_table(1, 0, 7).address, 10600u64);
+    assert_eq(wdw_fragment(1, 0, 800, 0).status, OK);
+    assert_eq(wdw_fragment(1, 0, u64.MAX, 2).status, FAIL);
+}
+@test
+fn names_and_fallback() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16, 32u16, 66u16]; let _ = font(700, 2, a[..]);
+    var buf = [0u16; 32];
+    let r = wdw_font_name(1, 0, 17, trust(RawPtr) { raw_mut(inout buf[0]) }, 32);
+    assert_eq(r.count, 13usize); assert_eq(buf[2], 45u16); assert_eq(buf[13], 0u16);
+    assert_eq(wdw_create_strings(1, 13, wide(a[..])), OK);
+    assert_eq(wdw_localized(1, 13, true, trust(RawPtr) { raw_mut(inout buf[0]) }, 6).count, 5usize);
+    assert_eq(buf[2], 45u16); assert_eq(buf[3], 85u16);
+    let units = [65u16, 32u16, 66u16, 65u16];
+    let choice = wdw_map_characters(1, wide(units[..]), none(), 400, 0);
+    assert_eq(choice.count, 2usize); assert_eq(choice.face, 0usize);
+    let missing = wdw_map_characters(1, wide(units[2..]), none(), 400, 0);
+    assert_eq(missing.count, 1usize); assert_eq(missing.face, usize.MAX);
+}
+@test
+fn wrap_crlf_and_trailing_line() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let u = [65u16, 65u16, 32u16, 65u16, 65u16, 13u16, 10u16]; start(u[..], 21.0);
+    let m = metrics(); assert_eq(m.lines, 3u32); assert_eq(m.width, 20.0); assert_eq(m.full, 25.0); assert_eq(m.height, 63.0);
+    let n = wdw_line_metrics(1, 11, null_mut::[LineMetrics](), 0); assert_eq(n.status, SHORT); assert_eq(n.count, 3usize);
+    let zero = LineMetrics { length: 0, tail: 0, newline: 0, height: 0.0, baseline: 0.0, trimmed: 0 };
+    var lines = [zero; 3];
+    assert_eq(wdw_line_metrics(1, 11, trust(RawPtr) { raw_mut(inout lines[0]) }, 3).status, OK);
+    assert_eq(lines[0].length, 3u32); assert_eq(lines[0].tail, 1u32); assert_eq(lines[1].newline, 2u32); assert_eq(lines[1].tail, 2u32);
+    assert_eq(lines[2].length, 0u32);
+    var s = settings(); s.wrap = 1; assert_eq(wdw_set_settings(1, 11, 0, s), OK);
+    assert_eq(metrics().lines, 2u32);
+}
+@test
+fn utf16_clusters_and_ranges() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let u = [65u16, 0xd83du16, 0xde00u16, 66u16, 10u16]; start(u[..], 200.0);
+    let z = Cluster { advance: 0.0, packed: 0 }; var c = [z; 4];
+    let n = wdw_clusters(1, 11, trust(RawPtr) { raw_mut(inout c[0]) }, 4);
+    assert_eq(n.count, 4usize); assert_eq(c[1].packed, 2u32); assert_eq(c[3].packed, 0x50001u32);
+    assert_eq(set(SIZE, f32_to_bits(24.0) as u64, 1, 2), OK); assert_eq(set(WEIGHT, 700, 2, 1), OK);
+    let prop = wdw_get_range(1, 11, 2, SIZE, false, null_mut::[u16](), 0);
+    assert_eq(prop.start, 1u32); assert_eq(prop.length, 2u32); assert_eq(prop.value, f32_to_bits(24.0) as u64);
+    assert_eq(set(WEIGHT, 400, 2, u32.MAX), OK);
+    assert_eq(wdw_get_range(1, 11, 1, WEIGHT, false, null_mut::[u16](), 0).length, u32.MAX);
+}
+@test
+fn hits_and_alignment() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let u = [65u16, 65u16, 10u16, 65u16]; start(u[..], 100.0);
+    var s = settings(); s.align = 2; s.paragraph = 1; s.spacing = 1; s.line_height = 30.0; s.baseline = 22.0;
+    assert_eq(wdw_set_settings(1, 11, 0, s), OK);
+    let m = metrics(); assert_eq(m.left, 40.0); assert_eq(m.top, 140.0);
+    let a = wdw_hit_point(1, 11, 45.0, 141.0); assert_eq(a.trailing, 1u32); assert_eq(a.inside, 1u32); assert_eq(a.hit.pos, 0u32);
+    let b = wdw_hit_point(1, 11, 60.0, 141.0); assert_eq(b.inside, 0u32); assert_eq(b.hit.pos, 2u32);
+    assert_eq(wdw_hit_position(1, 11, 3, true).x, 55.0);
+    assert_eq(wdw_hit_position(1, 11, u32.MAX, false).hit.length, 0u32);
+    var h = Hit { ..default };
+    let r = wdw_hit_range(1, 11, 1, u32.MAX, 3.0, 4.0, trust(RawPtr) { raw_mut(inout h) }, 1);
+    assert_eq(r.status, SHORT); assert_eq(r.count, 2usize); assert_eq(h.left, 53.0); assert_eq(h.top, 144.0);
+    assert_eq(wdw_hit_range(1, 11, 0, 0, 0.0, 0.0, null_mut::[Hit](), 0).status, OK);
+}
+
+@test
+fn format_validation_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    let nan = f32_from_bits(0x7fc00000);
+    assert_eq(wdw_create_format(1, 21, Format { size: nan, ..default }, wide(a[..]), none()), INVALID);
+    assert_eq(wdw_create_format(1, 21, Format { size: 20.0, weight: 1000, ..default }, wide(a[..]), none()), INVALID);
+    assert_eq(wdw_create_format(1, 21, Format { size: 20.0, ..default }, none(), none()), INVALID);
+    assert_eq(wdw_create_layout(1, 21, 10, none(), -1.0, 0.0, 1.0, 1.0, 0), INVALID);
+    assert_eq(wdw_create_layout(1, 21, 10, none(), 10.0, 0.0, 1.0, 0.0, 2), INVALID);
+    var s = settings(); assert_eq(s.tab, 80.0); s.align = 4;
+    assert_eq(wdw_set_settings(1, 11, 0, s), INVALID);
+    s.align = 2; s.tab = nan; assert_eq(wdw_set_settings(1, 11, 0, s), INVALID);
+    s.tab = 4.0; s.trim = 3; assert_eq(wdw_set_settings(1, 11, 0, s), INVALID);
+    s.trim = 2; s.delimiter = 47; s.occurrences = 1; s.sign = 70; s.optical = 1; s.flow = 3; s.reading = 1;
+    assert_eq(wdw_set_settings(1, 10, 0, s), OK);
+    assert_eq(settings().trim, 0u32);
+    assert_eq(wdw_create_layout(1, 21, 10, none(), 2.0, 10.0, 1.25, -2.0, 1), OK);
+    var copy = Settings { ..default };
+    assert_eq(wdw_get_settings(1, 21, trust(RawPtr) { raw_mut(inout copy) }), OK);
+    assert_eq(copy.scale, 2.5); assert_eq(copy.sign, 70u64); assert_eq(copy.trim, 2u32); assert_eq(copy.optical, 1u32); assert_eq(copy.flow, 3u32);
+    assert_eq(set(STYLE, 3, 0, 0), INVALID); assert_eq(set(STRETCH, 10, 0, 1), INVALID); assert_eq(set(SIZE, 0, 0, 4), INVALID);
+}
+@test
+fn strings_overrides_and_intervals() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 80.0);
+    let s = [0xd83du16, 0xde00u16, 97u16];
+    for key in [FAMILY, LOCALE] {
+        assert_eq(wdw_set_range(1, 11, 0, 0, 5, key, 0, wide(s[..])), OK);
+        assert_eq(wdw_set_range(1, 11, 0, 5, 2, key, 0, wide(s[..])), OK);
+        var buf = [99u16; 4];
+        let r = wdw_get_range(1, 11, 0, key, false, trust(RawPtr) { raw_mut(inout buf[0]) }, 3);
+        assert_eq(r.status, SHORT); assert_eq(r.value, 3u64); assert_eq(r.length, 7u32); assert_eq(buf[0], 99u16);
+        assert_eq(wdw_get_range(1, 11, 6, key, false, trust(RawPtr) { raw_mut(inout buf[0]) }, 4).status, OK);
+        assert_eq(buf[1], 0xde00u16); assert_eq(buf[3], 0u16);
+    }
+    assert_eq(wdw_get_range(1, 11, 1, FAMILY, true, null_mut::[u16](), 0).value, 1u64);
+    for key in [UNDERLINE, STRIKE, WEIGHT, STYLE, STRETCH, INLINE_OBJECT, EFFECT, TYPOGRAPHY, COLLECTION] {
+        assert_eq(set(key, 1, 1, 3), OK);
+        let r = wdw_get_range(1, 11, 3, key, false, null_mut::[u16](), 0);
+        assert_eq(r.value, 1u64); assert_eq(r.start, 1u32); assert_eq(r.length, 3u32);
+    }
+}
+@test
+fn references_and_stale_edits() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 80.0);
+    let v = wdw_life(1, 11).revision;
+    assert_eq(set(EFFECT, 90, 0, 1), OK); assert_eq(set(INLINE_OBJECT, 70, 0, 1), OK); assert_eq(set(TYPOGRAPHY, 90, 1, 1), OK);
+    assert_eq(wdw_set_range(1, 11, v, 0, 1, EFFECT, 0, none()), FAIL);
+    assert_eq(wdw_release(1, 11, v).status, FAIL);
+    var list = [0u64; 2];
+    let a1 = wdw_references(1, 11, 0, false, trust(RawPtr) { raw_mut(inout list[0]) }, 2);
+    assert_eq(a1.count, 2usize); assert_eq(list[0], 70u64); assert_eq(list[1], 90u64);
+    assert_eq(wdw_references(1, 11, 0, true, trust(RawPtr) { raw_mut(inout list[0]) }, 1).count, 1usize);
+    assert_eq(list[0], 90u64); assert_eq(set(EFFECT, 0, 0, 1), OK);
+    assert_eq(wdw_references(1, 11, 0, true, null_mut::[u64](), 0).status, OK);
+}
+@test
+fn pid_isolation_and_lifecycle() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    assert_eq(wdw_create_typography(2, 11), OK);
+    assert_eq(wdw_query(1, 11, 1), OK); assert_eq(wdw_query(1, 11, 3), NO_INTERFACE);
+    assert_eq(wdw_release(1, 11, 0).refs, 1u32); assert_eq(wdw_addref(1, 22), 0u32);
+    wdw_retire(1); assert_eq(wdw_life(1, 11).status, INVALID); assert_eq(wdw_life(2, 11).refs, 1u32);
+    assert_eq(wdw_add_feature(2, 11, Feature { tag: 42, parameter: 11 }), OK);
+    var f = Feature { tag: 0, parameter: 0 };
+    assert_eq(wdw_feature(2, 11, 0, trust(RawPtr) { raw_mut(inout f) }).count, 1usize);
+    assert_eq(f.parameter, 11u32);
+    assert_eq(wdw_feature(2, 11, 1, null_mut::[Feature]()).status, INVALID);
+    assert_eq(wdw_release(2, 11, 0).refs, 0u32); assert_eq(wdw_life(2, 11).status, INVALID);
+}
+@test
+fn bitmap_blend_and_resize() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    assert_eq(wdw_create_bitmap(1, 7, 42, 43, 0, 0), OK);
+    var b = Bitmap { xf: Matrix { ..default }, ..default };
+    assert_eq(wdw_get_bitmap(1, 7, trust(RawPtr) { raw_mut(inout b) }), OK);
+    assert_eq(b.width, 1u32); assert_eq(b.height, 1u32); assert_eq(b.ppd, 1.0);
+    assert_eq(wdw_resize(1, 7, 44, 4, 2), OK);
+    assert_eq(wdw_set_ppd(1, 7, 0.0), INVALID);
+    assert_eq(wdw_set_ppd(1, 7, 2.0), OK);
+    let xf = Matrix { dx: 0.5, ..default };
+    assert_eq(wdw_set_transform(1, 7, trust(RawPtr) { raw_ptr(xf) }), OK);
+    assert_eq(wdw_raster_size(1, 7, 20.0), 40.0);
+    let run = Origin { em: 20.0, color: 255, ..default };
+    let m = Sample { shape: Shape { width: 3, height: 1, ..default }, ..default };
+    let data = [255u8, 128u8, 0u8];
+    let r = wdw_draw_glyphs(1, 7, 0, run, trust(RawPtr) { raw_ptr(m) }, 1, trust(RawPtr) { raw_ptr(data[0]) }, 3);
+    assert_eq(r.status, OK); assert_eq(r.bounds.left, 1i32); assert_eq(r.bounds.right, 3i32);
+    var pixels = [0u32; 8];
+    assert_eq(wdw_pixels(1, 7, trust(RawPtr) { raw_mut(inout pixels[0]) }, 8).status, OK);
+    assert_eq(pixels[1], 0xffff0000u32); assert_eq(pixels[2], 0xff800000u32); assert_eq(pixels[3], 0xff000000u32);
+    assert_eq(wdw_set_transform(1, 7, null_ptr::[Matrix]()), OK);
+    assert_eq(wdw_get_bitmap(1, 7, trust(RawPtr) { raw_mut(inout b) }), OK);
+    assert_eq(b.dc, 42u64); assert_eq(b.dib, 44u64); assert_eq(b.xf.dx, 0.0);
+}
+@test
+fn lcd_and_failed_run_are_atomic() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    assert_eq(wdw_create_bitmap(1, 7, 42, 43, 1, 1), OK);
+    let bg = 0xff010203u32;
+    assert_eq(wdw_sync_pixels(1, 7, trust(RawPtr) { raw_ptr(bg) }, 1), OK);
+    let run = Origin { em: 20.0, color: 0xffffff, lcd: 1, ..default };
+    let m = Sample { shape: Shape { width: 1, height: 1, ..default }, ..default };
+    var samples = [m; 2]; samples[1].offset = 3;
+    let data = [255u8, 0u8, 0u8];
+    let bad = wdw_draw_glyphs(1, 7, 0, run, trust(RawPtr) { raw_ptr(samples[0]) }, 2, trust(RawPtr) { raw_ptr(data[0]) }, 3);
+    assert_eq(bad.status, INVALID);
+    var pixel = 0u32;
+    assert_eq(wdw_pixels(1, 7, trust(RawPtr) { raw_mut(inout pixel) }, 1).status, OK); assert_eq(pixel, bg);
+    let r = wdw_draw_glyphs(1, 7, 0, run, trust(RawPtr) { raw_ptr(samples[0]) }, 1, trust(RawPtr) { raw_ptr(data[0]) }, 3);
+    assert_eq(r.status, OK);
+    assert_eq(wdw_pixels(1, 7, trust(RawPtr) { raw_mut(inout pixel) }, 1).status, OK); assert_eq(pixel, 0xffff0203u32);
+}
+@test
+fn params_and_errors() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    assert_eq(wdw_create_params(1, 7, null_ptr::[Params]()), OK);
+    var p = Params { ..default }; assert_eq(wdw_params(1, 7, trust(RawPtr) { raw_mut(inout p) }), OK);
+    assert_eq(p.gamma, 1.8); assert_eq(wdw_recommended_mode(1, 7), 4u32);
+    p.mode = 6; p.level = 1.1; assert_eq(wdw_create_params(1, 8, trust(RawPtr) { raw_ptr(p) }), INVALID);
+    p.level = 0.0; assert_eq(wdw_create_params(1, 8, trust(RawPtr) { raw_ptr(p) }), OK);
+    assert_eq(wdw_recommended_mode(1, 8), 6u32);
+    assert_eq(wdw_text_metrics(1, 7, null_mut::[Metrics]()), INVALID);
+    assert_eq(wdw_query(1, 0, 0), INVALID);
+    assert_eq(wdw_create_bitmap(1, 9, 1, 2, u32.MAX, 1), FAIL);
+    assert_eq(wdw_create_bitmap(1, 9, 1, 2, 5, 5), OK);
+    let run = Origin { sideways: 1, ..default };
+    assert_eq(wdw_draw_glyphs(1, 9, 0, run, null_ptr::[Sample](), 0, null_ptr::[u8](), 0).status, NOT_IMPL);
+}
+@test
+fn dynamic_lines_objects_and_runs() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    var units = try Vec::[u16].filled(8193, 65) else |e| { assert(false); return; };
+    defer (move units).dispose();
+    start(units.as_slice(), 0.0);
+    let b = DrawBuffers { runs: null_mut::[Run](), run_count: 0, ids: null_mut::[u16](), advances: null_mut::[f32](), glyph_count: 0, map: null_mut::[u16](), units: 0, strings: null_mut::[u16](), string_count: 0 };
+    let n = wdw_draw(1, 11, 0, 0.0, 0.0, b);
+    assert_eq(n.status, SHORT); assert_eq(n.runs, 3usize); assert_eq(n.glyphs, 8193usize);
+    for j in 0usize..units.len() { units.at[j] = 10; }
+    assert_eq(wdw_create_layout(1, 12, 10, wide(units.as_slice()), 10.0, 0.0, 1.0, 1.0, 0), OK);
+    assert_eq(wdw_line_metrics(1, 12, null_mut::[LineMetrics](), 0).count, 8194usize);
+    for i in 100u64..1200u64 { assert_eq(wdw_create_typography(1, i), OK); }
+    assert_eq(wdw_life(1, 1199).refs, 1u32);
+}
+
+@test
+fn analysis_lcd_phase_and_clipping() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let run = Origin { em: 20.0, ..default };
+    let m = Sample { shape: Shape { width: 1, height: 1, ..default }, ..default };
+    var data = [255u8, 0u8, 0u8];
+    let hr = wdw_create_analysis(1, 7, run, 1.0, Matrix { ..default }, 0, 0, trust(RawPtr) { raw_ptr(m) }, 1, trust(RawPtr) { raw_ptr(data[0]) }, 3);
+    assert_eq(hr, OK);
+    data[0] = 0;
+    let r = wdw_alpha_bounds(1, 7, 1).bounds;
+    assert_eq(r.left, -1i32); assert_eq(r.right, 2i32);
+    assert_eq(wdw_alpha_bounds(1, 7, 0).bounds.right, 0i32);
+    var out = [0u8; 9];
+    assert_eq(wdw_alpha_texture(1, 7, 1, r, trust(RawPtr) { raw_mut(inout out[0]) }, 8), SHORT);
+    assert_eq(wdw_alpha_texture(1, 7, 1, r, trust(RawPtr) { raw_mut(inout out[0]) }, 9), OK);
+    for i in 0usize..9usize { assert_eq(out[i], if i >= 2 && i <= 4 { 85u8 } else { 0u8 }); }
+    assert_eq(wdw_alpha_texture(1, 7, 0, r, null_mut::[u8](), 0), 0x8898500bu32 as i32);
+    assert_eq(wdw_release(1, 7, 0).refs, 0u32);
+}
+@test
+fn analysis_mono_and_overlap() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let run = Origin { em: 20.0, ..default };
+    let m = Sample { shape: Shape { width: 2, height: 1, ..default }, ..default };
+    let samples = [m, m];
+    let data = [127u8, 128u8];
+    for mode in 1u32..3u32 {
+        let hr = wdw_create_analysis(1, 7, run, 1.0, Matrix { ..default }, mode, 1, trust(RawPtr) { raw_ptr(samples[0]) }, 2, trust(RawPtr) { raw_ptr(data[0]) }, 2);
+        assert_eq(hr, OK);
+        let r = wdw_alpha_bounds(1, 7, 0).bounds;
+        var out = [0u8; 2];
+        assert_eq(wdw_alpha_texture(1, 7, 0, r, trust(RawPtr) { raw_mut(inout out[0]) }, 2), OK);
+        assert_eq(out[0], if mode == 1 { 0u8 } else { 191u8 });
+        assert_eq(out[1], if mode == 1 { 255u8 } else { 192u8 });
+        assert_eq(wdw_release(1, 7, 0).refs, 0u32);
+    }
+}
+@test
+fn font_sets_alias_filter_and_loaders() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let name = [65u16]; let alias = [66u16];
+    let _ = font(400, 0, name[..]);
+    assert_eq(wdw_add_alias(1, 0, wide(alias[..])).count, 1usize);
+    let _ = font(700, 0, name[..]);
+    assert_eq(wdw_create_font_set(1, 70, 0), OK);
+    let r = wdw_font_set(1, 70, 0, 0);
+    assert_eq(r.count, 2usize); assert_eq(r.face, 1usize); assert_eq(r.index, 0u32);
+    assert_eq(wdw_match_set(1, 71, 70, wide(name[..]), 400, 0), OK);
+    assert_eq(wdw_font_set(1, 71, 0, usize.MAX).face, 1usize);
+    let digits = [55u16, 48u16, 48u16];
+    let f = Filter { property: 10, value: wide(digits[..]) };
+    assert_eq(wdw_filter_set(1, 72, 70, trust(RawPtr) { raw_ptr(f) }, 1), OK);
+    assert_eq(wdw_font_from_face(1, 72, 2), OK);
+    assert_eq(wdw_font_from_face(1, 72, 1), FAIL);
+    assert_eq(wdw_alias_indices(1, 0, null_mut::[usize](), 0).count, 2usize);
+    let key = Registration { factory: 12, loader: 34, collection: 0 };
+    assert_eq(wdw_registration(1, key, 1), OK);
+    assert_eq(wdw_registration(1, key, 1), 0x88985006u32 as i32);
+    assert_eq(wdw_registration(1, key, 0), OK);
+    let file = CustomFile { loader: 34, key: 10000, size: 12, face: 1 };
+    assert_eq(wdw_custom_file(1, 92, file), OK);
+    assert_eq(wdw_get_custom_file(1, 92).key, 10000u64);
+    assert_eq(wdw_release(1, 92, 0).refs, 0u32);
+    assert_eq(wdw_registration(1, key, -1), OK);
+    assert_eq(wdw_registration(1, key, -1), INVALID);
+}
+@test
+fn draw_run_data_and_map() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let u = [65u16, 0xd83du16, 0xde00u16, 65u16, 10u16, 65u16]; start(u[..], 200.0);
+    assert_eq(set(EFFECT, 77, 1, 2), OK);
+    let locale = [101u16, 110u16];
+    assert_eq(wdw_set_range(1, 11, 0, 1, 2, LOCALE, 0, wide(locale[..])), OK);
+    let r = Run { face: 0, x: 0.0, y: 0.0, size: 0.0, mode: 0, effect: 0, pos: 0, length: 0, first: 0, count: 0, locale: 0, locale_len: 0 };
+    var runs = [r; 4]; var map = [0u16; 6]; var ids = [0u16; 4]; var adv: [f32; 4] = [0.0; 4]; var strings = [0u16; 8];
+    let b = DrawBuffers {
+        runs: trust(RawPtr) { raw_mut(inout runs[0]) }, run_count: 4, ids: trust(RawPtr) { raw_mut(inout ids[0]) },
+        advances: trust(RawPtr) { raw_mut(inout adv[0]) }, glyph_count: 4, map: trust(RawPtr) { raw_mut(inout map[0]) },
+        units: 6, strings: trust(RawPtr) { raw_mut(inout strings[0]) }, string_count: 8,
+    };
+    let n = wdw_draw(1, 11, 0, 3.0, 4.0, b);
+    assert_eq(n.status, OK); assert_eq(n.runs, 4usize); assert_eq(n.strings, 8usize);
+    assert_eq(runs[1].effect, 77u64); assert_eq(runs[1].length, 2u32); assert_eq(runs[1].locale_len, 2usize);
+    assert_eq(strings[7], 110u16); assert_eq(runs[1].x, 13.0); assert_eq(runs[3].y, 41.0);
+    assert_eq(ids[0], 2u16); assert_eq(map[2], 0u16); assert_eq(adv[0], 10.0);
+}
+
+@test
+fn reference_delta_is_transactional() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    assert_eq(set(EFFECT, 50, 0, 1), OK);
+    assert_eq(set(EFFECT, 40, 1, 1), OK);
+    assert_eq(set(EFFECT, 60, 2, 1), OK);
+    assert_eq(set(TYPOGRAPHY, 60, 2, 1), OK);
+    let needed = wdw_plan_references(1, 11, EFFECT, 0, 3, 45, null_mut::[u64](), 0);
+    assert_eq(needed.status, SHORT); assert_eq(needed.releases, 2usize);
+    var removed = [0u64; 2];
+    let plan = wdw_plan_references(1, 11, EFFECT, 0, 3, 45, trust(RawPtr) { raw_mut(inout removed[0]) }, 2);
+    assert_eq(plan.status, OK); assert_eq(plan.retain, 45u64);
+    assert_eq(removed[0], 40u64); assert_eq(removed[1], 50u64);
+    assert_eq(wdw_get_range(1, 11, 0, EFFECT, false, null_mut::[u16](), 0).value, 50u64);
+    assert_eq(wdw_set_range(1, 11, plan.revision, 0, 3, EFFECT, 45, none()), OK);
+    assert_eq(wdw_set_range(1, 11, plan.revision, 0, 3, EFFECT, 90, none()), FAIL);
+    assert_eq(wdw_plan_references(1, 11, 9, 0, 0, 60, null_mut::[u64](), 0).retain, 0u64);
+}
+@test
+fn family_source_and_locality() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    let idx = 0usize;
+    assert_eq(wdw_create_collection(1, 83, trust(RawPtr) { raw_ptr(idx) }, 1), OK);
+    assert_eq(wdw_bind_family(1, 77, 83), OK);
+    assert_eq(wdw_family_source(1, 77), 83u64);
+    assert_eq(wdw_reference_from_path(1, wide(a[..]), 0, 0).count, 0usize);
+    assert(wdw_has_character(1, 0, 65)); assert(!wdw_has_character(1, 0, 66));
+    assert_eq(wdw_glyph_count(1, 0), 3u32); assert_eq(wdw_glyph_count(1, 9), 512u32);
+}
+
+@test
+fn stream_content_and_metric_tables() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    var data = fixture(400, 0);
+    let b = [66u16]; assert_eq(wdw_add_alias(1, 0, wide(b[..])).count, 1usize);
+    assert_eq(wdw_stream_size(1, 3).status, FILE_FORMAT);
+    assert_eq(wdw_stream_size(1, 800).count, 800usize);
+    assert_eq(wdw_stream_size(1, 801).count, 4usize);
+    assert_eq(wdw_match_stream(1, trust(RawPtr) { raw_ptr(data[0]) }, 800).count, 1usize);
+    data[799] = 1;
+    assert_eq(wdw_match_stream(1, trust(RawPtr) { raw_ptr(data[0]) }, 800).status, FILE_FORMAT);
+    data[343] = 129;
+    put_word(inout data, 348, 802); put_word(inout data, 350, 0u16 -% 198); put_word(inout data, 352, 19);
+    var words = [0u16; 24];
+    var info = FontInfo { words: words, style: 0, weight: 0, glyph_count: 0, ..default };
+    assert_eq(wdw_read_font(trust(RawPtr) { raw_ptr(data[0]) }, 800, trust(RawPtr) { raw_mut(inout info) }), OK);
+    assert_eq(info.words[1], 802u16); assert_eq(info.words[2], 198u16); assert_eq(info.words[3], 19u16);
+    assert_eq(info.style, 2u32); assert_eq(info.words[22], 1u16);
+    assert_eq(wdw_read_font(trust(RawPtr) { raw_ptr(data[0]) }, 320, trust(RawPtr) { raw_mut(inout info) }), FILE_FORMAT);
+    assert_eq(wdw_reference_from_file(1, 0, 0, 1).status, INVALID);
+    assert_eq(wdw_reference_from_file(1, 1, 0, 0).count, 1usize);
+}
+@test
+fn guest_layout_request() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    assert_eq(wdw_layout_request(0, 0), OK);
+    assert_eq(wdw_layout_request(0, 15), INVALID);
+    assert_eq(wdw_layout_request(1, 1048576), OK);
+    assert_eq(wdw_layout_request(1, 1048577), INVALID);
+}
+
+@test
+fn guest_interfaces() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..], 100.0);
+    let fmt = wdw_iid(0x4fd331d79c906818, 0x5ab55d225e7c51a1);
+    let layout = wdw_iid(0x410b6d1453737037, 0x6109b72b180bfe9b);
+    assert_eq(wdw_query(1, 11, fmt), OK);
+    assert_eq(wdw_query(1, 10, layout), NO_INTERFACE);
+    assert_eq(wdw_query(1, 11, wdw_iid(0, 0)), NO_INTERFACE);
+    assert_eq(wdw_life(1, 11).refs, 2u32);
+    assert_eq(wdw_check_iid(9, 0x466ad3bb9a1b41c3, 0x653b6a5567fefc87), OK);
+    assert_eq(wdw_check_iid(9, 0, 0x46000000000000c0), OK);
+    assert_eq(wdw_check_iid(10, 0x4095d9f853585141, 0x6b11bdf63cd72183), NO_INTERFACE);
+    assert_eq(wdw_check_iid(11, 0x4ec11d971a0d8438, 0xcb6aed86fba2f9ae), OK);
+    assert_eq(wdw_number_substitution(2), OK); assert_eq(wdw_number_substitution(0), NOT_IMPL);
+}
+@test
+fn empty_output_and_counts() can(Alloc, Panic, LockLevel <= 1) {
+    defer wdw_reset();
+    let a = [65u16]; start(a[..0], 100.0);
+    let r = wdw_line_metrics(1, 11, null_mut::[LineMetrics](), 1);
+    assert_eq(r.status, INVALID); assert_eq(r.count, 1usize);
+    assert_eq(wdw_clusters(1, 11, null_mut::[Cluster](), 1).status, OK);
+    assert_eq(wdw_hit_range(1, 11, 0, 1, 0.0, 0.0, null_mut::[Hit](), 1).status, OK);
+}
+

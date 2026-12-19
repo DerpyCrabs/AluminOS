@@ -1,4 +1,7 @@
 //! X86 owned-view batching: real encoder, arena publication and whole-tree checks.
+mod derpl_bridge {
+    include!(concat!(env!("OUT_DIR"), "/boot_tables_bridge.rs"));
+}
 #[path = "../../src/boot_memory.rs"] mod boot_memory;
 #[path = "../../src/boot_store.rs"] mod boot_store;
 #[path = "../../../arch/x86_64/paging.rs"] mod x86;
@@ -154,7 +157,7 @@ fn owned_window_admits_large_frames_and_rejects_only_invalid_geometry() {
     }
     let maximum=owned_bounds::MAX_PAGES*PAGE_SIZE;
     assert_eq!(maximum,owned_bounds::WINDOW_END-owned_bounds::WINDOW_START);
-    assert_eq!(maximum,16<<40);
+    assert_eq!(maximum,48<<40);
     assert_eq!((owned_bounds::WINDOW_START|owned_bounds::WINDOW_END)%PAGE_SIZE,0);
     for bytes in [maximum-PAGE_SIZE+1,maximum-1,maximum] {
         assert!(owned_bounds::allocation(pages(bytes),false).is_some());
@@ -174,6 +177,42 @@ fn owned_window_admits_large_frames_and_rejects_only_invalid_geometry() {
 mod arch { pub(crate) use crate::x86 as paging; }
 
 #[path = "../../../arch/x86_64/owned_ranges.rs"] mod owned_ranges;
+#[test]
+fn simultaneous_guarded_heaps_in_aligned_arena() {
+    use owned_bounds::{HUGE_WINDOW_START, WINDOW_END};
+    let mut arena = owned_ranges::Arena::<16>::new(HUGE_WINDOW_START, WINDOW_END);
+    let mut end = HUGE_WINDOW_START;
+    for _ in 0..8 {
+        let span = arena.reserve_aligned((4 << 40) + (32 << 30), 2 << 20).unwrap();
+        assert!(span.start() >= end && span.end() <= WINDOW_END);
+        end = span.end();
+    }
+}
+
+#[test]
+fn sparse_heaps_survive_repeated_launches_with_interleaved_small_mappings() {
+    use owned_bounds::{HUGE_WINDOW_START, WINDOW_END};
+    let mut huge = owned_ranges::Arena::<16>::new(HUGE_WINDOW_START, WINDOW_END);
+    let mut sparse = owned_ranges::Arena::<16>::new_holes_only(HUGE_WINDOW_START, WINDOW_END);
+    let heap = (4 << 40) + (32 << 30);
+    let alignment = 2 << 20;
+    let mut first = Vec::new();
+    for cycle in 0..4 {
+        let mut spans = Vec::new();
+        for _ in 0..7 {
+            let small = huge.reserve_large(&mut sparse, 64 << 30, alignment).unwrap();
+            let span = huge.reserve_large(&mut sparse, heap, alignment).unwrap();
+            assert!(small.end() <= span.start() || small.start() >= span.end());
+            spans.push(span);
+        }
+        if cycle == 0 { first = spans.clone(); }
+        assert_eq!(spans, first);
+        for span in spans.into_iter().rev() {
+            assert!(sparse.release(span).unwrap());
+        }
+    }
+}
+
 #[test]
 fn independent_multi_terabyte_cages_fit_with_alignment_guards_and_reuse() {
     const GIB:u64=1<<30;

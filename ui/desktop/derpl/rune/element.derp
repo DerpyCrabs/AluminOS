@@ -1,0 +1,990 @@
+import slider.{ Slider, Drag, Change, Phase, Track };
+import motion.{ Spring, SpringConfig, Easing, sample };
+import std.core.time.{ Instant };
+import scene.{ Rect, Size, Point, DamageRect, ByteRange, FontWeight, MeasuredText };
+import style.{ ResolvedStyle };
+import taffy.{ rect, min, max };
+import edit.{ TextEditor, valid_utf8 };
+import std.core.storage.{ replace, Unstored };
+import std.core.text.{ slice_eq };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.alloc.str.{ StrBuf };
+
+import rune.{ UiError };
+pub enum Kind { Group, Scroll, Button, Input, Label, Spacer, Overlay, Image, Slider }
+pub enum Picker { Ordinary, Open, Closed, List, Current, Item, Submenu, Context, Menu }
+pub enum Tab { Ordinary, List, Selected, Inactive }
+pub struct Element {
+    pub status: bool = false,
+    pub tab: Tab, pub picker: Picker, pub align_current: bool = false, pub picker_gap: f32 = 2.0, pub highlight: bool = false, travel: usize = 0usize,
+    pub range: Option[Slider] = None, pub checked: Option[bool] = None,
+    pub image_width: u32 = 0u32, pub image_height: u32 = 0u32, pub image_stride: usize = 0usize,
+    pub kind: Kind, pub style: ResolvedStyle, pub id: u64, pub parent: usize, pub depth: usize, pub ordinal: usize,
+    pub input_name: Option[ByteRange] = None, pub max_chars: Option[usize] = None,
+    pub label: ByteRange, pub value: ByteRange, pub weight: FontWeight, pub editor: usize,
+    pub bounds: Rect, pub clip: Rect, pub scroll: f32 = 0.0, pub max_scroll: f32 = 0.0,
+    pub virtual_height: Option[f32] = None,
+    pub scroll_x: f32 = 0.0, pub max_scroll_x: f32 = 0.0, pub scroll_horizontal: bool = false, pub multiline: bool = false,
+    pub text_x: f32 = 0.0, pub text_y: f32 = 0.0,
+    pub ink: Option[Rect] = None,
+    pub measured: Option[MeasuredText] = None, pub baseline: Option[f32] = None,
+    pub children: usize = 0usize, pub disabled: bool = false, pub inert: bool = false, pub secure: bool = false,
+    pub anchor: u64 = 0u64, restore: u64 = 0u64, pub hidden: bool = false, pub dirty: bool = true,
+}
+
+pub struct Scrollbar { pub track: Rect, pub thumb: Rect }
+
+impl Element {
+    pub fn scrolling_overlay(self) -> bool { return self.picker == Picker.List || self.picker == Picker.Submenu; }
+    // The viewport, hit testing and rendering share one logical track.
+    pub fn scrollbar(self) -> Option[Scrollbar] {
+        if self.kind != Kind.Scroll || self.style.scrollbar == None || self.max_scroll <= 0.0 { return None; }
+        let pad = self.style.padding;
+        let h = self.bounds.height - pad.top - pad.bottom;
+        if h <= 4.0 || self.bounds.width - pad.left - pad.right < 11.0 { return None; }
+        let track = rect(self.bounds.x + self.bounds.width - pad.right - 11.0, self.bounds.y + pad.top, 11.0, h);
+        let height = min(h - 4.0, max(18.0, (h - 4.0) * h / (h + self.max_scroll)));
+        let y = track.y + 2.0 + (h - 4.0 - height) * (self.scroll / self.max_scroll);
+        return Some(Scrollbar { track: track, thumb: rect(track.x + 2.0, y, 7.0, height) });
+    }
+
+    pub fn focusable(self) -> bool { return (self.kind == Kind.Button || self.kind == Kind.Input || self.kind == Kind.Slider) && !self.disabled && !self.inert && !self.hidden; }
+    pub fn painted(self, scale: f32) -> Rect {
+        // Layout-only groups have no pixels. Their children carry their own
+        // damage when position or ancestor clipping changes.
+        if (self.kind == Kind.Group || self.kind == Kind.Spacer) && self.style.shadow == None && self.style.fill.a <= 0.0 &&
+        self.style.gradient == None && self.style.border_width <= 0.0 {
+            return rect(0.0, 0.0, 0.0, 0.0);
+        }
+        var r = match self.ink { Some(v) => v, None => self.bounds };
+        // Include the thumb's focus ring and three passes of rounded blur.
+        if self.range != None {
+            let pad: f32 = 7.0 + (2.0 as f32) / scale;
+            r = rect(r.x - pad, r.y - pad, r.width + 2.0 * pad, r.height + 2.0 * pad);
+        }
+        if let Some(sh) = self.style.shadow {
+            if !sh.inset {
+                // Both the GPU Gaussian support and three rounded CPU box
+                // radii fit within 2*blur plus two physical pixels.
+                let extra = max(0.0, sh.spread) + 2.0 * sh.blur + 2.0 / scale;
+                let b = self.bounds;
+                let x = min(r.x, b.x + sh.offset.x - extra); let y = min(r.y, b.y + sh.offset.y - extra);
+                r = rect(x, y, max(r.x + r.width, b.x + b.width + sh.offset.x + extra) - x,
+                    max(r.y + r.height, b.y + b.height + sh.offset.y + extra) - y);
+            }
+        }
+        return intersect(r, self.clip);
+    }
+}
+
+pub fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = max(a.x, b.x);
+    let y = max(a.y, b.y);
+    return rect(x, y, max(0.0, min(a.x + a.width, b.x + b.width) - x), max(0.0, min(a.y + a.height, b.y + b.height) - y));
+}
+
+pub fn contains(r: Rect, p: Point) -> bool { return p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height; }
+// Only moving controls own springs. Keep their presentation coordinates
+// local to the control so that scrolling a pane never animates its contents.
+struct ControlMotion {
+    owner: usize, item: usize, primary: Spring, width: Spring,
+    extent: f32, ready: bool, direct: Option[f32],
+    // Hover enters immediately. On leave, advance only after the event frame.
+    fading: bool = false, fade_time: f64 = 0.0, hover: f32 = 0.0,
+}
+impl ControlMotion {
+    fn active(self) -> bool { return self.primary.active || self.width.active || self.fading; }
+}
+
+pub linear struct Tree {
+    pointer_pos: Option[Point], pointer_changed: bool, pub hovered: u64, pressed: bool,
+    tracks: Vec[ControlMotion], epoch: Option[Instant], pub last: Option[Instant],
+    pub elapsed: f64, pub animating: bool, pub reduced: bool,
+    pub nodes: Vec[Element], pub bytes: StrBuf, pub editors: LinearVec[TextEditor],
+    pub damage: Vec[DamageRect], pub full_damage: bool, pub viewport: Size, pub scale: f32,
+    pub window_focused: bool, pub reveal_id: u64, pub focus: u64, pub capture: u64, scroll_grab: f32 = 0.0, drag: Option[Drag], pub keyboard: bool, pub revision: u64,
+    depth: usize, open: usize,
+    id_table: Vec[u32], id_count: usize,
+}
+
+fn id_hash(id: u64, mask: usize) -> usize {
+    var h = id *% 0x9e3779b97f4a7c15u64;
+    h ^= h >> 30u64;
+    return (h as usize) & mask;
+}
+
+impl Tree {
+    pub fn new() -> Tree { return Tree { pointer_pos: None, pointer_changed: false, hovered: 0u64, pressed: false, tracks: Vec::[ControlMotion].new(), epoch: None, last: None,
+            elapsed: 0.0, animating: false, reduced: false, nodes: Vec::[Element].new(), bytes: StrBuf.new(), editors: LinearVec::[TextEditor].new(),
+            damage: Vec::[DamageRect].new(), full_damage: true, viewport: Size { width: 0.0, height: 0.0 }, scale: 1.0,
+            window_focused: true, reveal_id: 0u64, focus: 0u64, capture: 0u64, scroll_grab: 0.0, drag: None, keyboard: false, revision: 0u64, depth: 0usize, open: 0usize,
+            id_table: Vec::[u32].new(), id_count: 0usize }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Tree { pointer_pos: _, pointer_changed: _, hovered: _, pressed: _, tracks, epoch: _, last: _, elapsed: _, animating: _, reduced: _, nodes, bytes, editors, damage, full_damage: _, viewport: _, scale: _, window_focused: _, reveal_id: _, focus: _, capture: _, scroll_grab: _, drag: _, keyboard: _, revision: _, depth: _, open: _, id_table, id_count: _ } = move self;
+        (move tracks).dispose();
+        (move nodes).dispose();
+        (move bytes).dispose();
+        (move editors).dispose();
+        (move damage).dispose();
+        (move id_table).dispose();
+    }
+    pub fn reset_interaction(inout self) can(Alloc) {
+        self.pointer_pos = None;
+        self.pointer_changed = false;
+        self.hovered = 0u64;
+        self.pressed = false;
+        self.tracks.clear();
+        self.epoch = None;
+        self.last = None;
+        self.elapsed = 0.0;
+        self.animating = false;
+        self.nodes.clear();
+        self.bytes.clear();
+        (replace(inout self.editors, LinearVec::[TextEditor].new())).dispose();
+        self.damage.clear();
+        self.full_damage = true;
+        self.window_focused = true;
+        self.reveal_id = 0u64;
+        self.focus = 0u64;
+        self.capture = 0u64;
+        self.scroll_grab = 0.0;
+        self.drag = None;
+        self.keyboard = false;
+        self.depth = 0usize;
+        self.open = 0usize;
+        self.id_table.clear();
+        self.id_count = 0usize;
+    }
+    pub fn bind_motion(inout self, owner: usize, item: usize) -> Result[(), UiError] can(Alloc) {
+        let owner_tab = self.nodes.as_slice()[owner].tab;
+        let tint = owner_tab == Tab.Selected || owner_tab == Tab.Inactive;
+        let spring = Spring.new(if tint { SpringConfig.text_color() } else { SpringConfig.control() }, 0.0);
+        try self.tracks.push(ControlMotion { owner: owner, item: item, primary: spring, width: spring,
+                extent: 0.0, ready: false, direct: None, ..default }) else |e| return Err(UiError.Native);
+        var n = self.nodes.as_slice()[owner];
+        n.travel = self.tracks.len();
+        let _ = self.nodes.set(owner, n);
+        return Ok(());
+    }
+    pub fn slider_track(self, n: Element, range: Slider) -> Track {
+        var t = range.track(n.bounds);
+        if n.travel != 0usize {
+            let m = self.tracks.as_slice()[n.travel - 1usize];
+            if m.ready { t.center = min(t.x + t.travel, max(t.x, n.bounds.x + (m.primary.value as f32))); }
+        }
+        return t;
+    }
+    pub fn tab_tint(self, n: Element) -> Option[f32] {
+        if n.travel == 0usize || (n.tab != Tab.Selected && n.tab != Tab.Inactive) { return None; }
+        let m = self.tracks.as_slice()[n.travel - 1usize];
+        if !m.ready { return None; }
+        let base = min(1.0, max(0.0, m.primary.value as f32));
+        return Some(base);
+    }
+    pub fn highlight_amount(self, n: Element) -> f32 {
+        if n.tab == Tab.Inactive && n.travel != 0usize { return self.tracks.as_slice()[n.travel - 1usize].hover; }
+        return if n.id == self.hovered && n.id != 0u64 { 1.0 } else { 0.0 };
+    }
+    pub fn indicator(self, n: Element) -> Option[Rect] {
+        if n.travel == 0usize { return None; }
+        let m = self.tracks.as_slice()[n.travel - 1usize];
+        if !m.ready { return None; }
+        let b = self.nodes.as_slice()[m.item].bounds;
+        let width = min(n.bounds.width, max(0.0, m.width.value as f32));
+        let offset = min(max(0.0, m.primary.value as f32), n.bounds.width - width);
+        return Some(rect(n.bounds.x + offset, b.y, width, b.height));
+    }
+    pub fn point(inout self, position: Option[Point]) {
+        self.pointer_pos = position;
+        self.pointer_changed = true;
+    }
+    pub fn follow_pointer(inout self, change: Change) {
+        let i = match self.find(change.id) { Some(k) => k, None => return };
+        let n = self.nodes.as_slice()[i];
+        if n.travel != 0usize {
+            var m = self.tracks.as_slice()[n.travel - 1usize];
+            m.direct = Some(change.value);
+            let _ = self.tracks.set(n.travel - 1usize, m);
+        }
+    }
+    // Sample the old trajectory before retargeting. The event that changes
+    // the model consumes no time on the new trajectory.
+    pub fn advance(inout self, now: Instant, arranged: bool) can(Alloc) {
+        let dt = match self.last { Some(t) => match now.since(t) { Some(d) => d.as_secs_f64(), None => 0.0 }, None => 0.0 };
+        if self.epoch == None { self.epoch = Some(now); }
+        self.last = Some(now);
+        if let Some(d) = now.since(self.epoch ?? now) { self.elapsed = d.as_secs_f64(); }
+        // Re-evaluate the stationary pointer after a popup or scroll.
+        let previous = self.hovered;
+        if arranged || self.pointer_changed {
+            self.pointer_changed = false;
+            self.hovered = 0u64;
+            if let Some(p) = self.pointer_pos {
+                if let Some(i) = self.hit(p) {
+                    let item = self.nodes.as_slice()[i];
+                    if item.kind == Kind.Button && (self.capture == 0u64 || self.capture == item.id) &&
+                    (item.highlight || item.tab == Tab.Inactive || item.picker == Picker.Item || item.picker == Picker.Closed) {
+                        self.hovered = item.id;
+                    }
+                }
+            }
+        }
+        let pressed = self.hovered != 0u64 && self.capture == self.hovered;
+        let changed = self.hovered != previous || pressed != self.pressed;
+        self.pressed = pressed;
+        if changed {
+            for id in [previous, self.hovered] {
+                if let Some(i) = self.find(id) {
+                    if self.damage.push(DamageRect { rect: self.nodes.as_slice()[i].painted(self.scale) }) != Ok(()) { self.full_damage = true; }
+                }
+            }
+        }
+        self.animating = false;
+        for i in 0usize..self.tracks.len() {
+            var m = self.tracks.as_slice()[i];
+            if !arranged && !changed && !m.active() && m.direct == None { continue; }
+            let n = self.nodes.as_slice()[m.owner];
+            let was_active = m.active();
+            let _ = m.primary.step(dt, false);
+            let _ = m.width.step(dt, false);
+            let tint = n.tab == Tab.Selected || n.tab == Tab.Inactive;
+            if tint {
+                m.primary.retarget(if n.tab == Tab.Selected { 1.0 } else { 0.0 });
+                if n.tab == Tab.Selected || n.disabled || n.hidden || self.reduced || n.id == self.hovered {
+                    m.hover = if n.tab == Tab.Inactive && n.id == self.hovered { 1.0 } else { 0.0 };
+                    m.fading = false;
+                } else if m.hover > 0.0 {
+                    m.fade_time = if m.fading { m.fade_time + dt } else { 0.0 };
+                    m.hover = (1.0 - sample(Easing.CubicBezier(0.0, 0.0, 0.58, 1.0), m.fade_time / 0.1).value) as f32;
+                    m.fading = m.hover > 0.0;
+                }
+            } else if arranged {
+                if let Some(r) = n.range {
+                    m.primary.retarget((r.track(n.bounds).center - n.bounds.x) as f64);
+                } else {
+                    let child = self.nodes.as_slice()[m.item];
+                    m.primary.retarget((child.bounds.x - n.bounds.x) as f64);
+                    m.width.retarget(child.bounds.width as f64);
+                }
+            }
+            // A key press, release elsewhere or cancellation can replace the
+            // last drag preview before the host presents this batch.
+            let direct = match n.range { Some(r) => m.direct == Some(r.value), None => false };
+            if self.reduced || !m.ready || direct || n.disabled || n.hidden || m.extent != n.bounds.width {
+                let _ = m.primary.step(0.0, true);
+                let _ = m.width.step(0.0, true);
+            }
+            if m.active() && !tint {
+                m.primary.settle_pixels(self.scale);
+                m.width.settle_pixels(self.scale);
+            }
+            if (was_active && dt > 0.0) || direct || (was_active && !m.active()) || (m.active() && arranged) {
+                if self.damage.push(DamageRect { rect: n.painted(self.scale) }) != Ok(()) { self.full_damage = true; }
+            }
+            m.ready = true;
+            m.direct = None;
+            m.extent = n.bounds.width;
+            self.animating = self.animating || m.active();
+            let _ = self.tracks.set(i, m);
+        }
+    }
+    pub fn data(self, r: ByteRange) -> Slice[u8] { return self.bytes.as_slice()[r.start..r.end]; }
+    fn index_id(inout self, id: u64, idx: usize) -> Result[(), UiError] can(Alloc) {
+        if id == 0u64 { return Ok(()); }
+        let cap = self.id_table.len();
+        if cap == 0usize || (self.id_count + 1usize) * 2usize >= cap {
+            let new_cap = if cap == 0usize { 32usize } else { cap * 2usize };
+            var next_tbl = try Vec::[u32].filled(new_cap, 0u32) else |e| return Err(UiError.Native);
+            let mask = new_cap - 1usize;
+            let nsl = self.nodes.as_slice();
+            let mtbl = next_tbl.as_mut_slice();
+            for j in 0usize..nsl.len() {
+                let nid = nsl[j].id;
+                if nid == 0u64 { continue; }
+                var slot = id_hash(nid, mask);
+                while mtbl[slot] != 0u32 { slot = (slot + 1usize) & mask; }
+                mtbl[slot] = (j + 1usize) as u32;
+            }
+            let old = replace::[Vec[u32]](inout self.id_table, move next_tbl);
+            (move old).dispose();
+        }
+        let mask = self.id_table.len() - 1usize;
+        let mtbl = self.id_table.as_mut_slice();
+        var slot = id_hash(id, mask);
+        while mtbl[slot] != 0u32 { slot = (slot + 1usize) & mask; }
+        mtbl[slot] = (idx + 1usize) as u32;
+        self.id_count += 1usize;
+        return Ok(());
+    }
+    pub fn find(self, id: u64) -> Option[usize] {
+        if id == 0u64 { return None; }
+        let cap = self.id_table.len();
+        if cap > 0usize {
+            let mask = cap - 1usize;
+            let tbl = self.id_table.as_slice();
+            let nodes = self.nodes.as_slice();
+            var slot = id_hash(id, mask);
+            while tbl[slot] != 0u32 {
+                let idx = (tbl[slot] - 1u32) as usize;
+                if nodes[idx].id == id { return Some(idx); }
+                slot = (slot + 1usize) & mask;
+            }
+            return None;
+        }
+        for i in 0usize..self.nodes.len() { if self.nodes.as_slice()[i].id == id { return Some(i); } }
+        return None;
+    }
+    pub fn append_tab(inout self, id: u64, s: ResolvedStyle, name: Slice[u8], tab: Tab) -> Result[(), UiError] can(Alloc) {
+        let list = tab == Tab.List;
+        ensure(list || (self.open < self.nodes.len() && self.nodes.as_slice()[self.open].tab == Tab.List), UiError.Tree);
+        try self.append(if list { Kind.Group } else { Kind.Button }, id, s, name, "", FontWeight.Regular);
+        var item = self.nodes.as_slice()[self.open];
+        item.tab = tab;
+        let _ = self.nodes.set(self.open, item);
+        return Ok(());
+    }
+    pub fn named_input(inout self, id: u64, s: ResolvedStyle, name: Slice[u8], value: Slice[u8], placeholder: Slice[u8], limit: Option[usize]) -> Result[(), UiError] can(Alloc) {
+        ensure(valid_utf8(name), UiError.Invalid);
+        try self.append(Kind.Input, id, s, placeholder, value, FontWeight.Regular);
+        let i = self.nodes.len() - 1usize;
+        var field = self.nodes.as_slice()[i];
+        let start = self.bytes.len();
+        try self.bytes.reserve(name.len()) else |e| return Err(UiError.Native);
+        self.bytes.append(name);
+        field.input_name = Some(ByteRange { start: start, end: self.bytes.len() });
+        field.max_chars = limit;
+        let _ = self.nodes.set(i, field);
+        let _ = self.editors.with_mut::[()](field.editor, |inout ed| { ed.max_chars = limit; });
+        return Ok(());
+    }
+    pub fn append(inout self, kind: Kind, id: u64, s: ResolvedStyle, label: Slice[u8], value: Slice[u8], weight: FontWeight) -> Result[(), UiError] can(Alloc) {
+        ensure(valid_utf8(label) && (kind == Kind.Image || valid_utf8(value)), UiError.Invalid);
+        let container = kind == Kind.Group || kind == Kind.Scroll || kind == Kind.Button || kind == Kind.Slider || kind == Kind.Overlay;
+        ensure(id != 0u64 || (kind != Kind.Input && kind != Kind.Button && kind != Kind.Slider), UiError.Invalid);
+        ensure(self.find(id) == None, UiError.Duplicate);
+        ensure(self.depth > 0usize || (self.nodes.is_empty() && container), UiError.Tree);
+        ensure(!container || self.depth < 64usize, UiError.Tree);
+        try self.nodes.reserve(1usize) else |e| return Err(UiError.Native);
+        try self.bytes.reserve(label.len() + value.len()) else |e| return Err(UiError.Native);
+        let editor = self.editors.len();
+        if kind == Kind.Input {
+            var ed = TextEditor.new();
+            if !ed.controlled(value) { (move ed).dispose();
+                return Err(UiError.Native); }
+            if let Err(failure) = self.editors.push(move ed) {
+                let Unstored { item, reason: _ } = move failure;
+                (move item).dispose();
+                return Err(UiError.Native);
+            }
+        }
+        let pos = self.bytes.len();
+        self.bytes.append(label);
+        let mid = self.bytes.len();
+        self.bytes.append(value);
+        let i = self.nodes.len();
+        var ordinal = 0usize;
+        if self.depth > 0usize {
+            var p = self.nodes.as_slice()[self.open];
+            ordinal = p.children;
+            p.children += 1usize;
+            let _ = self.nodes.set(self.open, p);
+        }
+        let empty = rect(0.0, 0.0, 0.0, 0.0);
+        try self.nodes.push(Element { tab: Tab.Ordinary, picker: Picker.Ordinary, kind: kind, id: id, style: s, parent: self.open, depth: self.depth, ordinal: ordinal,
+                label: ByteRange { start: pos, end: mid }, value: ByteRange { start: mid, end: self.bytes.len() }, weight: weight,
+                editor: editor, bounds: empty, clip: empty, ..default }) else |e| return Err(UiError.Native);
+        try self.index_id(id, i);
+        if container { self.open = i;
+            self.depth += 1usize; }
+        return Ok(());
+    }
+    pub fn close(inout self, keyed: bool) -> Result[(), UiError] {
+        ensure(self.depth > 0usize, UiError.Tree);
+        let p = self.nodes.as_slice()[self.open];
+        ensure(keyed == (p.kind == Kind.Scroll && p.id != 0u64), UiError.Tree);
+        self.depth -= 1usize;
+        self.open = p.parent;
+        return Ok(());
+    }
+    fn previous(self, next: Tree, i: usize) -> Option[usize] {
+        let n = next.nodes.as_slice()[i];
+        if n.id != 0u64 {
+            // IDs are unique. Stable controls usually keep their position.
+            if i < self.nodes.len() && self.nodes.as_slice()[i].id == n.id {
+                return if self.nodes.as_slice()[i].kind == n.kind { Some(i) } else { None };
+            }
+            if let Some(k) = self.find(n.id) { if self.nodes.as_slice()[k].kind == n.kind { return Some(k); } }
+            return None;
+        }
+        for offset in 0usize..self.nodes.len() {
+            let k = (i + offset) % self.nodes.len();
+            var a = self.nodes.as_slice()[k];
+            var b = n;
+            while a.kind == b.kind && a.id == b.id && a.ordinal == b.ordinal && a.depth == b.depth {
+                if a.depth == 0usize || a.id != 0u64 { return Some(k); }
+                a = self.nodes.as_slice()[a.parent];
+                b = next.nodes.as_slice()[b.parent];
+            }
+        }
+        return None;
+    }
+    // One fresh staging tree per dispatch. Abort drops all staged resources.
+    pub fn transaction[cap E](inout self, start: bool, dispatch: inout scoped fn(inout Tree) -> Result[(), UiError] can(E)) -> Result[(), UiError] can(Alloc, E) {
+        var stage = Tree.new();
+        if let Err(e) = dispatch(inout stage) { (move stage).dispose();
+            return Err(e); }
+        return self.commit(move stage, start);
+    }
+    pub fn commit(inout self, own transaction: Tree, start: bool) -> Result[(), UiError] can(Alloc) {
+        var next = move transaction;
+        if next.depth != 0usize || next.nodes.is_empty() {
+            let ok = !start && next.nodes.is_empty();
+            if ok && next.focus != 0u64 { self.set_focus(next.focus, false); }
+            (move next).dispose();
+            if ok { return Ok(()); }
+            return Err(UiError.Tree);
+        }
+        if next.damage.reserve(self.nodes.len() + next.nodes.len()) != Ok(()) { (move next).dispose();
+            return Err(UiError.Native); }
+        next.full_damage = self.nodes.is_empty() || self.full_damage;
+        next.pointer_pos = self.pointer_pos;
+        next.pointer_changed = self.pointer_changed;
+        next.hovered = self.hovered;
+        next.pressed = self.pressed;
+        next.epoch = self.epoch;
+        next.last = self.last;
+        next.elapsed = self.elapsed;
+        next.animating = self.animating;
+        next.reduced = self.reduced;
+        next.viewport = self.viewport;
+        next.scale = self.scale;
+        next.revision = self.revision + 1u64;
+        next.capture = self.capture;
+        next.keyboard = self.keyboard;
+        next.window_focused = self.window_focused;
+        let previous_modal = self.modal();
+        let modal = next.modal();
+        let restore = if previous_modal > 0usize { self.nodes.as_slice()[previous_modal].restore } else { self.focus };
+        if next.focus == 0u64 { next.focus = if previous_modal != 0usize && modal == 0usize { restore } else { self.focus }; }
+        next.focus = next.focus_target(next.focus);
+        // Keep pending damage across event dispatches until presented().
+        if !next.full_damage && !self.damage.is_empty() {
+            if self.damage.len() > 256usize || next.damage.extend_from_slice(self.damage.as_slice()) != Ok(()) ||
+            next.damage.reserve(self.nodes.len() + next.nodes.len()) != Ok(()) { next.full_damage = true; }
+        }
+        // Fast positional matching in steady state; build parent->children adjacency
+        // lazily only if an unkeyed node misses at its same index.
+        let old_len = self.nodes.len();
+        let next_len = next.nodes.len();
+        var prev_first = Vec::[i32].new();
+        defer (move prev_first).dispose();
+        var prev_next = Vec::[i32].new();
+        defer (move prev_next).dispose();
+        var adj_built = false;
+        var mp_stack = [-1i32; 512];
+        var mp_heap = Vec::[i32].new();
+        defer (move mp_heap).dispose();
+        let use_mp_heap = next_len > 512usize;
+        if use_mp_heap {
+            let v = try Vec::[i32].filled(next_len, -1i32) else |e| { (move next).dispose(); return Err(UiError.Native); };
+            let old_h = replace::[Vec[i32]](inout mp_heap, move v);
+            (move old_h).dispose();
+        }
+        for i in 0usize..next_len {
+            var n = next.nodes.as_slice()[i];
+            if n.kind == Kind.Overlay { n.restore = if n.scrolling_overlay() { n.anchor } else { self.focus }; }
+            var found_prev: Option[usize] = None;
+            if n.id != 0u64 {
+                if i < old_len && self.nodes.as_slice()[i].id == n.id {
+                    if self.nodes.as_slice()[i].kind == n.kind { found_prev = Some(i); }
+                } else if let Some(k) = self.find(n.id) {
+                    if self.nodes.as_slice()[k].kind == n.kind { found_prev = Some(k); }
+                }
+            } else if old_len > 0usize {
+                if n.depth == 0usize {
+                    let a0 = self.nodes.as_slice()[0];
+                    if a0.kind == n.kind && a0.id == 0u64 && a0.ordinal == n.ordinal && a0.depth == 0usize {
+                        found_prev = Some(0usize);
+                    }
+                } else {
+                    let mp = if use_mp_heap { mp_heap.as_slice()[n.parent] } else { mp_stack[n.parent] };
+                    if mp >= 0i32 {
+                        let mpu = mp as usize;
+                        let pos_hit = i < old_len && self.nodes.as_slice()[i].parent == mpu && self.nodes.as_slice()[i].ordinal == n.ordinal && self.nodes.as_slice()[i].id == 0u64 && self.nodes.as_slice()[i].kind == n.kind && self.nodes.as_slice()[i].depth == n.depth;
+                        if pos_hit {
+                            found_prev = Some(i);
+                        } else {
+                            if !adj_built {
+                                let pf_v = try Vec::[i32].filled(old_len, -1i32) else |e| { (move next).dispose(); return Err(UiError.Native); };
+                                let pn_v = try Vec::[i32].filled(old_len, -1i32) else |e| { (move pf_v).dispose(); (move next).dispose(); return Err(UiError.Native); };
+                                var pl_v = try Vec::[i32].filled(old_len, -1i32) else |e| { (move pf_v).dispose(); (move pn_v).dispose(); (move next).dispose(); return Err(UiError.Native); };
+                                defer (move pl_v).dispose();
+                                let old_pf = replace::[Vec[i32]](inout prev_first, move pf_v); (move old_pf).dispose();
+                                let old_pn = replace::[Vec[i32]](inout prev_next, move pn_v); (move old_pn).dispose();
+                                let pf = prev_first.as_mut_slice();
+                                let pn = prev_next.as_mut_slice();
+                                let pl = pl_v.as_mut_slice();
+                                let old_nodes = self.nodes.as_slice();
+                                for j in 1usize..old_len {
+                                    let p = old_nodes[j].parent;
+                                    if p < old_len {
+                                        let last = pl[p];
+                                        if last < 0i32 { pf[p] = j as i32; } else { pn[last as usize] = j as i32; }
+                                        pl[p] = j as i32;
+                                    }
+                                }
+                                adj_built = true;
+                            }
+                            let old_nodes = self.nodes.as_slice();
+                            var cur = prev_first.as_slice()[mpu];
+                            while cur >= 0i32 {
+                                let cu = cur as usize;
+                                let cand = old_nodes[cu];
+                                if cand.ordinal == n.ordinal {
+                                    if cand.id == 0u64 && cand.kind == n.kind && cand.depth == n.depth {
+                                        found_prev = Some(cu);
+                                    }
+                                    break;
+                                }
+                                cur = prev_next.as_slice()[cu];
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(k) = found_prev {
+                if use_mp_heap { let _ = mp_heap.set(i, k as i32); } else { mp_stack[i] = k as i32; }
+                var old = self.nodes.as_slice()[k];
+                if n.kind == Kind.Overlay && !old.hidden && old.anchor == n.anchor && old.picker == n.picker { n.restore = old.restore; }
+                if n.virtual_height == None && old.virtual_height == None { n.scroll = old.scroll; }
+                n.scroll_x = old.scroll_x;
+                if old.travel != 0usize && n.travel != 0usize {
+                    var track = self.tracks.as_slice()[old.travel - 1usize];
+                    let fresh = next.tracks.as_slice()[n.travel - 1usize];
+                    track.owner = fresh.owner;
+                    track.item = fresh.item;
+                    let _ = next.tracks.set(n.travel - 1usize, track);
+                }
+                n.bounds = old.bounds;
+                n.clip = old.clip;
+                n.text_x = old.text_x;
+                n.text_y = old.text_y;
+                n.measured = if n.kind == Kind.Input && !slice_eq(self.data(old.value), next.data(n.value)) { None } else { old.measured };
+                n.ink = old.ink;
+                n.baseline = old.baseline;
+                n.max_scroll = old.max_scroll;
+                n.max_scroll_x = old.max_scroll_x;
+                n.dirty = i != k || old.parent != n.parent || old.ordinal != n.ordinal || old.anchor != n.anchor || old.range != n.range || old.checked != n.checked || old.tab != n.tab || old.highlight != n.highlight || old.picker != n.picker || old.align_current != n.align_current || old.picker_gap != n.picker_gap || old.image_width != n.image_width || old.image_height != n.image_height || old.image_stride != n.image_stride || old.hidden || old.dirty || old.style != n.style || old.weight != n.weight || old.secure != n.secure ||
+                old.scroll_horizontal != n.scroll_horizontal || old.multiline != n.multiline ||
+                old.scroll != n.scroll || old.virtual_height != n.virtual_height ||
+                old.disabled != n.disabled || old.inert != n.inert || !slice_eq(self.data(old.label), next.data(n.label)) ||
+                !slice_eq(self.data(old.value), next.data(n.value)) || (n.id != 0u64 && (self.focus == n.id) != (next.focus == n.id));
+                if n.kind == Kind.Input {
+                    var equal = false;
+                    if old.secure == n.secure {
+                        let _ = self.editors.with::[()](old.editor, |ed| {
+                                if n.secure {
+                                    equal = next.editors.with::[bool](n.editor, |fresh| { return slice_eq(ed.value(), fresh.value()); }) == Some(true);
+                                } else { equal = slice_eq(ed.value(), next.data(n.value)); }
+                            });
+                    }
+                    if n.secure && !equal { n.dirty = true; n.measured = None; }
+                    if equal && old.max_chars == n.max_chars {
+                        match self.editors.replace(old.editor, TextEditor.new()) { Ok(saved) => {
+                                var carried = move saved;
+                                carried.multiline = n.multiline;
+                                match next.editors.replace(n.editor, move carried) { Ok(v) => (move v).dispose(), Err(v) => (move v).dispose() }
+                            }, Err(unused) => (move unused).dispose() }
+                    } else {
+                        let _ = next.editors.with_mut::[()](n.editor, |inout ed| { ed.multiline = n.multiline; });
+                    }
+                }
+                if n.dirty { let _ = next.damage.push(DamageRect { rect: old.painted(self.scale) }); }
+                old.hidden = true;
+                let _ = self.nodes.set(k, old);
+            }
+            let _ = next.nodes.set(i, n);
+        }
+        for old in self.nodes.as_slice() { if !old.hidden { let _ = next.damage.push(DamageRect { rect: old.painted(self.scale) }); } }
+        if let Some(idx) = next.find(next.focus) {
+            if !next.nodes.as_slice()[idx].focusable() || !next.active(idx, modal) { next.focus = 0u64; }
+        } else { next.focus = 0u64; }
+        if modal > 0usize && next.focus == 0u64 && next.nodes.as_slice()[modal].picker == Picker.List {
+            var target = 0u64;
+            for k in modal + 1usize..next.nodes.len() {
+                let item = next.nodes.as_slice()[k];
+                if item.depth <= next.nodes.as_slice()[modal].depth { break; }
+                if item.picker == Picker.Current { target = item.id; break; }
+                if item.picker == Picker.Item && target == 0u64 { target = item.id; }
+            }
+            next.set_focus(target, self.keyboard);
+        }
+        if modal > 0usize && next.focus == 0u64 { next.tab(false); }
+        // Preserve an unconsumed request until layout. An explicit request
+        // on this frame wins over the automatic reveal on a focus change.
+        if next.reveal_id == 0u64 {
+            next.reveal_id = if next.focus != self.focus { next.focus } else { self.reveal_id };
+        }
+        if let Some(i) = next.find(next.capture) {
+            let node = next.nodes.as_slice()[i];
+            if node.scrollbar() != None && next.active(i, modal) && self.drag == None {
+                next.scroll_grab = self.scroll_grab;
+            } else if !node.focusable() || !next.active(i, modal) || (self.drag != None && node.range == None) {
+                next.capture = 0u64;
+            } else { next.drag = self.drag; }
+        } else { next.capture = 0u64; }
+        if self.focus != next.focus {
+            if let Some(idx) = next.find(self.focus) {
+                let n = next.nodes.as_slice()[idx];
+                if n.kind == Kind.Input { let _ = next.editors.with_mut::[()](n.editor, |inout ed| { ed.blur(); }); }
+            }
+        }
+        let old = replace::[Tree](inout self, move next);
+        (move old).dispose();
+        return Ok(());
+    }
+    pub fn update_editor[cap E](inout self, id: u64, edit: inout scoped fn(inout TextEditor) -> () can(E)) -> bool can(E) {
+        let i = match self.find(id) { Some(v) => v, None => return false };
+        var n = self.nodes.as_slice()[i];
+        if n.kind != Kind.Input || !self.active(i, self.modal()) { return false; }
+        n.dirty = true;
+        let _ = self.nodes.set(i, n);
+        return self.editors.with_mut::[()](n.editor, edit) == Some(());
+    }
+    pub fn presented(inout self) {
+        self.full_damage = false;
+        self.damage.clear();
+        for i in 0usize..self.nodes.len() { var n = self.nodes.as_slice()[i];
+            n.dirty = false;
+            let _ = self.nodes.set(i, n); }
+    }
+    pub fn place(inout self, i: usize, bounds: Rect, clip: Rect, scroll_limit: f32) can(Alloc) {
+        self.place_xy(i, bounds, clip, 0.0, scroll_limit, None);
+    }
+    pub fn place_xy(inout self, i: usize, bounds: Rect, clip: Rect, scroll_limit_x: f32, scroll_limit_y: f32, ink: Option[Rect]) can(Alloc) {
+        var n = self.nodes.as_slice()[i];
+        if n.style.scrollbar != None && n.max_scroll != max(0.0, scroll_limit_y) { n.dirty = true; }
+        if bounds != n.bounds || clip != n.clip || ink != n.ink {
+            if self.damage.push(DamageRect { rect: n.painted(self.scale) }) != Ok(()) { self.full_damage = true; }
+            n.dirty = true;
+        }
+        n.ink = ink;
+        n.bounds = bounds;
+        n.clip = clip;
+        n.max_scroll = max(0.0, scroll_limit_y);
+        n.scroll = min(n.scroll, n.max_scroll);
+        n.max_scroll_x = max(0.0, scroll_limit_x);
+        n.scroll_x = min(n.scroll_x, n.max_scroll_x);
+        if n.dirty && self.damage.push(DamageRect { rect: n.painted(self.scale) }) != Ok(()) { self.full_damage = true; }
+        let _ = self.nodes.set(i, n);
+    }
+    pub fn is_clean(self) -> bool {
+        if self.full_damage || !self.damage.is_empty() { return false; }
+        for n in self.nodes.as_slice() {
+            if n.dirty { return false; }
+        }
+        return true;
+    }
+    pub fn modal(self) -> usize {
+        var i = self.nodes.len();
+        while i > 0usize { i -= 1usize;
+            let n = self.nodes.as_slice()[i];
+            if n.kind == Kind.Overlay && !n.hidden { return i; } }
+        return 0usize;
+    }
+    pub fn active(self, i: usize, modal: usize) -> bool {
+        return self.active_target(i, modal, None) != None;
+    }
+    fn active_target(self, i: usize, modal: usize, point: Option[Point]) -> Option[usize] {
+        var target = i;
+        var k = i;
+        while true {
+            let n = self.nodes.as_slice()[k];
+            if n.inert || n.disabled || n.hidden { return None; }
+            // An overlay thumb is above its descendants but below later
+            // siblings and popovers. The outermost overlapping track wins.
+            if n.style.overlay_scrollbar {
+                if let Some(p) = point {
+                    if let Some(bar) = n.scrollbar() {
+                        if contains(bar.track, p) { target = k; }
+                    }
+                }
+            }
+            if k == modal { return Some(target); }
+            if k == 0usize { return None; } k = n.parent;
+        }
+        return None;
+    }
+    pub fn hit(self, point: Point) -> Option[usize] {
+        return self.hit_in(point, self.modal());
+    }
+    fn hit_in(self, point: Point, modal: usize) -> Option[usize] {
+        var i = self.nodes.len();
+        while i > modal {
+            i -= 1usize;
+            let n = self.nodes.as_slice()[i];
+            if (n.focusable() || n.kind == Kind.Scroll || n.scrolling_overlay()) && contains(n.bounds, point) && contains(n.clip, point) {
+                if let Some(target) = self.active_target(i, modal, Some(point)) { return Some(target); }
+            }
+        }
+        return None;
+    }
+    // A submenu admits pointer travel back to its parent's other rows.
+    // Crossing padding or leaving the surface doesn't close the branch.
+    pub fn pointer_target(self, point: Point, down: bool) -> (u64, Option[u64]) {
+        let modal = self.modal();
+        if let Some(anchor) = self.leave_submenu(point, down, modal) { return (0u64, Some(anchor)); }
+        let target = match self.hit_in(point, modal) { Some(i) => self.nodes.as_slice()[i].id, None => 0u64 };
+        return (target, None);
+    }
+    fn leave_submenu(self, point: Point, down: bool, modal: usize) -> Option[u64] {
+        if modal == 0usize { return None; }
+        let menu = self.nodes.as_slice()[modal];
+        if menu.picker != Picker.Submenu || contains(menu.bounds, point) { return None; }
+        var parent = menu.parent;
+        while parent != 0usize && self.nodes.as_slice()[parent].kind != Kind.Overlay { parent = self.nodes.as_slice()[parent].parent; }
+        if parent == 0usize { return None; }
+        if !contains(self.nodes.as_slice()[parent].bounds, point) { return if down { Some(menu.anchor) } else { None }; }
+        let i = self.hit_in(point, parent) ?? return None;
+        let row = self.nodes.as_slice()[i];
+        return if row.focusable() && row.id != menu.anchor { Some(menu.anchor) } else { None };
+    }
+    fn focus_target(self, id: u64) -> u64 {
+        let i = match self.find(id) { Some(k) => k, None => return id };
+        let list = self.nodes.as_slice()[i];
+        if list.tab != Tab.List { return id; }
+        for k in i + 1usize..self.nodes.len() {
+            let item = self.nodes.as_slice()[k];
+            if item.depth <= list.depth { break; }
+            if item.parent == i && item.tab == Tab.Selected { return item.id; }
+        }
+        return 0u64;
+    }
+    // Retain the logical focus and selection while another surface owns
+    // the keyboard. Only the active surface exposes a focused AT-SPI node.
+    pub fn window_focus(inout self, active: bool) {
+        if self.window_focused == active { return; }
+        self.window_focused = active;
+        self.revision += 1u64;
+        if let Some(i) = self.find(self.focus) {
+            var n = self.nodes.as_slice()[i];
+            if !active && n.kind == Kind.Input { let _ = self.editors.with_mut::[()](n.editor, |inout ed| { ed.blur(); }); }
+            n.dirty = true;
+            let _ = self.nodes.set(i, n);
+        }
+    }
+    pub fn set_focus(inout self, target: u64, keyboard: bool) {
+        let id = self.focus_target(target);
+        if id != 0u64 {
+            let i = match self.find(id) { Some(k) => k, None => return };
+            if !self.nodes.as_slice()[i].focusable() || !self.active(i, self.modal()) { return; }
+        }
+        if let Some(k) = self.find(self.focus) {
+            let n = self.nodes.as_slice()[k];
+            if n.kind == Kind.Input && self.focus != id { let _ = self.editors.with_mut::[()](n.editor, |inout ed| { ed.blur(); }); }
+        }
+        if self.focus == id && self.keyboard == keyboard { return; }
+        self.revision += 1u64;
+        self.reveal_id = id;
+        for target_id in [self.focus, id] {
+            if let Some(i) = self.find(target_id) {
+                var node = self.nodes.as_slice()[i];
+                node.dirty = true;
+                let _ = self.nodes.set(i, node);
+            }
+        }
+        self.focus = id;
+        self.keyboard = keyboard;
+    }
+    pub fn tab(inout self, back: bool) {
+        let count = self.nodes.len();
+        let modal = self.modal();
+        if count == 0usize { return; }
+        let focused = self.find(self.focus);
+        var i = focused ?? (if back { 0usize } else { count - 1usize });
+        for j in 0usize..count {
+            i = if back { (i + count - 1usize) % count } else { (i + 1usize) % count };
+            let n = self.nodes.as_slice()[i];
+            if n.tab == Tab.Inactive { continue; }
+            if n.tab == Tab.Selected && j + 1usize < count {
+                if let Some(from) = focused { if self.nodes.as_slice()[from].parent == n.parent { continue; } }
+            }
+            if n.focusable() && self.active(i, modal) { self.set_focus(n.id, true);
+                return; }
+        }
+    }
+    pub fn popup_anchor(self) -> Option[u64] {
+        let i = self.modal();
+        if i == 0usize { return None; }
+        return Some(self.nodes.as_slice()[i].anchor);
+    }
+    // Horizontal tabs activate on focus. Vertical option lists leave the
+    // selected item unchanged until the user confirms the focused choice.
+    pub fn group_key(self, sym: u32) -> Option[(u64, bool)] {
+        let from = try self.find(self.focus);
+        let current = self.nodes.as_slice()[from];
+        let tab = current.tab == Tab.Selected || current.tab == Tab.Inactive;
+        let owner = self.nodes.as_slice()[current.parent].picker;
+        let menu = current.kind == Kind.Button && (owner == Picker.Context || owner == Picker.Menu || owner == Picker.Submenu);
+        if !tab && !menu && current.picker != Picker.Current && current.picker != Picker.Item { return None; }
+        let back = sym == (if tab { 65361u32 } else { 65362u32 });
+        let home = sym == 65360u32;
+        let end = sym == 65367u32;
+        if !back && !home && !end && sym != (if tab { 65363u32 } else { 65364u32 }) { return None; }
+        let modal = self.modal();
+        var first = 0u64;
+        var last = 0u64;
+        var target = 0u64;
+        for i in current.parent + 1usize..self.nodes.len() {
+            let item = self.nodes.as_slice()[i];
+            if item.depth < current.depth { break; }
+            if item.parent != current.parent || (menu && item.kind != Kind.Button) || !item.focusable() || !self.active(i, modal) { continue; }
+            if first == 0u64 { first = item.id; }
+            last = item.id;
+            if (back && i < from) || (!back && i > from && target == 0u64) { target = item.id; }
+        }
+        if first == 0u64 { return None; }
+        if home { return Some((first, tab)); }
+        if end { return Some((last, tab)); }
+        let id = if target != 0u64 { target } else if back { last } else { first };
+        return Some((id, tab));
+    }
+    pub fn dismiss(inout self) -> bool {
+        let i = self.modal();
+        if i == 0usize { return false; }
+        let depth = self.nodes.as_slice()[i].depth;
+        for j in i..self.nodes.len() { var n = self.nodes.as_slice()[j];
+            if j > i && n.depth <= depth { break; } n.hidden = true;
+            let _ = self.nodes.set(j, n); }
+        let id = self.nodes.as_slice()[i].restore;
+        let keyboard = self.keyboard;
+        self.set_focus(0u64, keyboard);
+        self.set_focus(id, keyboard);
+        self.full_damage = true;
+        return true;
+    }
+    pub fn range_node(self, id: u64) -> Option[Element] {
+        let i = match self.find(id) { Some(k) => k, None => return None };
+        let n = self.nodes.as_slice()[i];
+        if n.range == None || !self.active(i, self.modal()) { return None; }
+        return Some(n);
+    }
+    pub fn start_slide(inout self, x: f32) -> Option[Change] {
+        let n = match self.range_node(self.capture) { Some(v) => v, None => return None };
+        let range = match n.range { Some(v) => v, None => return None };
+        let t = self.slider_track(n, range);
+        let offset = x - t.center;
+        let radius = t.diameter * 0.5 + 2.0;
+        let grabbed = offset >= -radius && offset <= radius;
+        self.drag = Some(Drag { initial: range.value, last: range.value, offset: if grabbed { offset } else { 0.0 } });
+        // A second press can catch a moving thumb. Preserve the offset
+        // from the visible center and stop its spring on direct contact.
+        if grabbed {
+            if t.center == range.track(n.bounds).center { return None; }
+            let change = try self.slide(x, Phase.Preview);
+            self.follow_pointer(change);
+            return Some(change);
+        }
+        return self.slide(x, Phase.Preview);
+    }
+    pub fn slide(inout self, x: f32, phase: Phase) -> Option[Change] {
+        var d = match self.drag { Some(v) => v, None => return None };
+        let id = self.capture;
+        if phase != Phase.Preview { self.capture = 0u64; self.drag = None; }
+        let n = match self.range_node(id) { Some(v) => v, None => return None };
+        let range = match n.range { Some(v) => v, None => return None };
+        let value = if phase == Phase.Cancel { d.initial } else { range.at(n.bounds, x - d.offset) };
+        if phase == Phase.Preview {
+            if d.last == value { return None; }
+            d.last = value;
+            self.drag = Some(d);
+        }
+        return Some(Change { id: id, value: value, phase: phase });
+    }
+    pub fn drag_scroll(inout self, p: Point) -> bool {
+        if self.capture == 0u64 { return false; }
+        let i = match self.find(self.capture) { Some(v) => v, None => return false };
+        var n = self.nodes.as_slice()[i];
+        let bar = match n.scrollbar() { Some(v) => v, None => return false };
+        let travel = bar.track.height - 4.0 - bar.thumb.height;
+        if travel > 0.0 {
+            let ratio = (p.y - self.scroll_grab - bar.track.y - 2.0) / travel;
+            let y = n.max_scroll * min(1.0, max(0.0, ratio));
+            if n.scroll != y {
+                n.scroll = y;
+                n.dirty = true;
+                let _ = self.nodes.set(i, n);
+            }
+        }
+        return true;
+    }
+    pub fn pointer(inout self, p: Point, down: bool) -> u64 {
+        self.drag = None;
+        let hit = self.hit(p);
+        if down {
+            self.capture = 0u64;
+            let m = self.modal();
+            if m != 0usize && !contains(self.nodes.as_slice()[m].bounds, p) {
+                let overlay = self.nodes.as_slice()[m];
+                // A hover may have already opened the submenu just before
+                // the user presses its trigger. Keep that branch open.
+                if overlay.picker == Picker.Submenu {
+                    if let Some(i) = self.find(overlay.anchor) {
+                        let row = self.nodes.as_slice()[i];
+                        if contains(row.bounds, p) && contains(row.clip, p) { return 0u64; }
+                    }
+                }
+                let _ = self.dismiss();
+                return 0u64;
+            }
+            if let Some(i) = hit { let n = self.nodes.as_slice()[i];
+                if let Some(bar) = n.scrollbar() {
+                    if contains(bar.track, p) {
+                        self.capture = n.id;
+                        self.scroll_grab = if contains(bar.thumb, p) { p.y - bar.thumb.y } else { bar.thumb.height / 2.0 };
+                        let _ = self.drag_scroll(p);
+                        return 0u64;
+                    }
+                }
+                if n.focusable() { self.capture = n.id;
+                    self.set_focus(n.id, false); } }
+        } else {
+            let id = self.capture;
+            self.capture = 0u64;
+            if let Some(i) = hit { let n = self.nodes.as_slice()[i];
+                if n.id == id && n.kind == Kind.Button { return id; } }
+        }
+        return 0u64;
+    }
+    pub fn wheel(inout self, p: Point, delta: f32) -> f32 {
+        return self.wheel_axis(p, 0.0, delta).y;
+    }
+    pub fn wheel_axis(inout self, p: Point, dx: f32, dy: f32) -> Point {
+        var k = match self.hit(p) { Some(v) => v, None => return Point { x: dx, y: dy } };
+        var left_x = dx;
+        var left_y = dy;
+        while true {
+            var n = self.nodes.as_slice()[k];
+            if n.kind == Kind.Scroll || n.scrolling_overlay() {
+                var changed = false;
+                if n.scroll_horizontal && left_x != 0.0 {
+                    let next_x = max(0.0, min(n.max_scroll_x, n.scroll_x + left_x));
+                    left_x -= next_x - n.scroll_x;
+                    if n.scroll_x != next_x { n.scroll_x = next_x; changed = true; }
+                }
+                if left_y != 0.0 {
+                    let next_y = max(0.0, min(n.max_scroll, n.scroll + left_y));
+                    left_y -= next_y - n.scroll;
+                    if n.scroll != next_y { n.scroll = next_y; changed = true; }
+                }
+                if changed {
+                    n.dirty = true;
+                    let _ = self.nodes.set(k, n);
+                }
+            }
+            if n.kind == Kind.Overlay || k == 0usize || (left_x == 0.0 && left_y == 0.0) { break; }
+            k = n.parent;
+        }
+        return Point { x: left_x, y: left_y };
+    }
+}

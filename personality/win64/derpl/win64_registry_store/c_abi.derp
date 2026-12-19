@@ -1,0 +1,404 @@
+import snapshot.{ save, restore };
+import std.core.sync.{ LinearOrderedMutex };
+import std.alloc.vec.{ LinearVec };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ is_valid_utf8 };
+import std.core.storage.{ replace };
+import tree.{ Store, BASE, NIL, TREE, skip };
+import paths.{ walk, at_key, native };
+import defaults.{ windows10, dns, system };
+import values.{ set, delete_value, render, expand };
+import codec.{ decode, encode, units };
+
+// Names borrow UTF-8 without a terminator. All capacities are bytes.
+// Output name and class lengths exclude the terminator and count ANSI bytes
+// or UTF-16 units. Value sizes include any terminators. A null data buffer
+// requests only the size. Buffers must be disjoint and live through the call.
+@repr(C)
+pub struct WrgBytes { pub ptr: *u8, pub len: usize }
+@repr(C)
+pub struct WrgOut { pub ptr: *mut u8, pub cap: usize }
+@repr(C)
+pub struct WrgKey { pub store: u64, pub pid: u32, pub hkey: u64 }
+@repr(C)
+pub struct WrgOpen { pub error: u32 = 0, pub hkey: u64 = 0, pub disposition: u32 = 0, pub access: u32 = 0 }
+@repr(C)
+pub struct WrgData { pub error: u32 = 0, pub kind: u32 = 0, pub size: usize = 0, pub name_len: usize = 0 }
+@repr(C)
+pub struct WrgInfo {
+    pub error: u32 = 0, pub name_len: usize = 0, pub class_len: usize = 0, pub last_write: u64 = 0,
+    pub subkeys: usize = 0, pub max_subkey: usize = 0, pub max_class: usize = 0, pub values: usize = 0,
+    pub max_value_name: usize = 0, pub max_value_len: usize = 0, pub security_size: u32 = 0,
+}
+fn fits(p: usize, n: usize) -> bool { return n == 0 || (p != 0 && n <= isize.MAX as usize && n <= usize.MAX - p); }
+impl WrgBytes {
+    fn bytes(self) -> Result[Slice[u8], u32] {
+        ensure(fits(self.ptr as usize, self.len), 87u32);
+        if self.len == 0 { return Ok(""); }
+        return trust(RawPtr) { Ok(slice_from_raw(self.ptr, self.len)) };
+    }
+    fn text(self) -> Result[Slice[u8], u32] {
+        let s = try self.bytes();
+        ensure(is_valid_utf8(s), 87u32);
+        return Ok(s);
+    }
+}
+impl WrgOut {
+    fn send(self, s: Slice[u8]) -> u32 {
+        if ptr_is_null(self.ptr) { return 0; }
+        if self.cap < s.len() { return 234; }
+        if !fits(self.ptr as usize, s.len()) { return 87; }
+        let dst = trust(RawPtr) { mut_slice_from_raw(self.ptr, s.len()) };
+        for i in 0usize..s.len() { dst[i] = s[i]; }
+        return 0;
+    }
+    fn zero(self) {
+        if !fits(self.ptr as usize, self.cap) || self.cap == 0 { return; }
+        let dst = trust(RawPtr) { mut_slice_from_raw(self.ptr, self.cap) };
+        for i in 0usize..self.cap { dst[i] = 0; }
+    }
+    fn name(self, s: Slice[u8], wide: bool) -> u32 can(Alloc) {
+        if ptr_is_null(self.ptr) { return 0; }
+        var buf = StrBuf.new();
+        defer (move buf).dispose();
+        encode(inout buf, s, wide);
+        if buf.failed() { return 8; }
+        return self.send(buf.as_slice());
+    }
+}
+
+linear struct Pool { stores: LinearVec[Store], last: u64, serial: u64 }
+impl Pool {
+    pub fn dispose(own self) can(Alloc) {
+        let Pool { stores, last: _, serial: _ } = move self;
+        (move stores).dispose();
+    }
+    fn find(self, id: u64) -> usize {
+        for i in 0usize..self.stores.len() { if self.stores.at[i].id == id { return i; } }
+        return NIL;
+    }
+}
+static POOL: LinearOrderedMutex[Pool, 1] = LinearOrderedMutex::[Pool, 1].new(Pool { stores: LinearVec::[Store].new(), last: 0, serial: BASE });
+fn locked[T](id: u64, bad: T, f: inout scoped fn(inout Store) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return POOL.with::[T](|inout pool| {
+            let i = pool.find(id);
+            if i == NIL { return bad; }
+            return f(inout pool.stores.at[i]);
+        });
+}
+fn status(r: Result[(), u32]) -> u32 { return match r { Ok(_) => 0u32, Err(e) => e }; }
+fn failed(e: u32) -> WrgOpen { return WrgOpen { error: e, ..default }; }
+fn error(e: u32) -> WrgData { return WrgData { error: e, ..default }; }
+
+// Profile 0 starts empty, 1 installs Windows 10, 2 adds device and application defaults.
+@export("C")
+pub fn wrg_new(profile: u32, split_views: bool, server: WrgBytes) -> u64 can(Alloc, LockLevel <= 1) {
+    if profile > 2 { return 0; }
+    let ip = try server.text() else |e| return 0u64;
+    return POOL.with::[u64](|inout pool| {
+            if pool.last == u64.MAX { return 0u64; }
+            let id = pool.last + 1;
+            var s = try Store.new(id, split_views) else |e| return 0u64;
+            if profile >= 1 && status(windows10(inout s)) != 0 || profile == 2 && status(system(inout s)) != 0 ||
+            ip.len() != 0 && status(dns(inout s, ip)) != 0 { (move s).dispose(); return 0u64; }
+            try pool.stores.push_or_dispose(move s) else |e| return 0u64;
+            pool.last = id;
+            return id;
+        });
+}
+// Explicit disposal discards the image. Retire callers and drain event pins first.
+@export("C")
+pub fn wrg_destroy(id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return POOL.with::[bool](|inout pool| {
+            let i = pool.find(id);
+            if i == NIL || !pool.stores.at[i].idle() { return false; }
+            if let Some(s) = pool.stores.swap_remove(i) { (move s).dispose(); }
+            if pool.stores.is_empty() {
+                let empty = replace(inout pool.stores, LinearVec::[Store].new());
+                (move empty).dispose();
+            }
+            return true;
+        });
+}
+fn acquire(inout pool: Pool, k: WrgKey, path: Slice[u8], cls: Slice[u8], access: u32, create: bool, now: u64) -> WrgOpen can(Alloc) {
+    let i = pool.find(k.store);
+    if i == NIL { return failed(6); }
+    if pool.serial == 0x574bffffffff { return failed(8); }
+    let h = pool.serial + 1;
+    let s = inout pool.stores.at[i];
+    try s.reserve_handle() else |e| return failed(e);
+    let b = try walk(inout s, k.pid, k.hkey, path, cls, now, create, access) else |e| return failed(e);
+    try s.grant(k.pid, h, b.node, b.access, b.view) else |e| return failed(e);
+    pool.serial = h;
+    return WrgOpen { hkey: h, access: b.access, disposition: if b.created { 1u32 } else { 2u32 }, ..default };
+}
+@export("C")
+pub fn wrg_open_key(k: WrgKey, path: WrgBytes, access: u32) -> WrgOpen can(Alloc, LockLevel <= 1) {
+    let sub = try path.text() else |e| return failed(e);
+    return POOL.with::[WrgOpen](|inout pool| { return acquire(inout pool, k, sub, "", access, false, 0); });
+}
+@export("C")
+pub fn wrg_create_key(k: WrgKey, path: WrgBytes, class_name: WrgBytes, access: u32, now: u64) -> WrgOpen can(Alloc, LockLevel <= 1) {
+    let sub = try path.text() else |e| return failed(e);
+    let cls = try class_name.text() else |e| return failed(e);
+    return POOL.with::[WrgOpen](|inout pool| { return acquire(inout pool, k, sub, cls, access, true, now); });
+}
+@export("C")
+pub fn wrg_close_key(k: WrgKey) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](k.store, 6, |inout s| { return status(s.close(k.pid, k.hkey)); });
+}
+@export("C")
+pub fn wrg_retire_process(id: u64, pid: u32) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](id, 0, |inout s| { return s.retire(pid); });
+}
+@export("C")
+pub fn wrg_native_key(k: WrgKey, path: WrgBytes, access: u32, create: bool, now: u64) -> WrgOpen can(Alloc, LockLevel <= 1) {
+    let sub = try path.text() else |e| return failed(e);
+    let p = try native(k.hkey, sub) else |e| return failed(e);
+    let parent = WrgKey { store: k.store, pid: k.pid, hkey: p.root };
+    return POOL.with::[WrgOpen](|inout pool| { return acquire(inout pool, parent, sub[p.offset..], "", access, create, now); });
+}
+@export("C")
+pub fn wrg_create_transacted() -> u32 { return 50; }
+@export("C")
+pub fn wrg_resolve(k: WrgKey, need: u32) -> WrgOpen can(Alloc, LockLevel <= 1) {
+    return locked::[WrgOpen](k.store, failed(6), |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, need) else |e| return failed(e);
+            return WrgOpen { hkey: b.hkey, access: b.access, ..default };
+        });
+}
+@export("C")
+pub fn wrg_is_registry_handle(h: u64) -> bool { return h > BASE && h <= 0x574bffffffff; }
+@export("C")
+pub fn wrg_duplicate(k: WrgKey, src: u32, dst: u32, access: u32, options: u32) -> WrgOpen can(Alloc, LockLevel <= 1) {
+    if k.pid != src || !wrg_is_registry_handle(k.hkey) { return failed(6); }
+    return POOL.with::[WrgOpen](|inout pool| {
+            let a = if (options & 2) != 0 { 0x02000000u32 } else { access };
+            let res = if src == dst { acquire(inout pool, k, "", "", a, false, 0) } else { failed(5) };
+            let i = pool.find(k.store);
+            if i != NIL && (options & 1) != 0 { let _ = pool.stores.at[i].close(src, k.hkey); }
+            return res;
+        });
+}
+@export("C")
+pub fn wrg_delete_open_key(k: WrgKey, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](k.store, 6, |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, 0x10000) else |e| return e;
+            return status(s.erase(b.node, false, now));
+        });
+}
+@export("C")
+pub fn wrg_delete_key(k: WrgKey, path: WrgBytes, view: u32, reserved: u32, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    if reserved != 0 || (view != 0 && view != 0x100 && view != 0x200) { return 87; }
+    let sub = try path.text() else |e| return e;
+    if skip(sub, 0) == sub.len() { return 87; }
+    return locked::[u32](k.store, 6, |inout s| {
+            let i = try at_key(inout s, k.pid, k.hkey, sub, 0x10000, view) else |e| return e;
+            return status(s.erase(i, false, now));
+        });
+}
+@export("C")
+pub fn wrg_delete_tree(k: WrgKey, path: WrgBytes, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    let sub = try path.text() else |e| return e;
+    let clear = ptr_is_null(path.ptr);
+    if !clear && skip(sub, 0) == sub.len() { return 87; }
+    return locked::[u32](k.store, 6, |inout s| {
+            let i = try at_key(inout s, k.pid, k.hkey, sub, TREE, 0) else |e| return e;
+            if clear { return status(s.clear(i, now)); }
+            return status(s.erase(i, true, now));
+        });
+}
+@export("C")
+pub fn wrg_rename_key(k: WrgKey, path: WrgBytes, new_name: WrgBytes, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    let sub = try path.text() else |e| return e;
+    let name = try new_name.text() else |e| return e;
+    return locked::[u32](k.store, 6, |inout s| {
+            let i = try at_key(inout s, k.pid, k.hkey, sub, 0x10000, 0) else |e| return e;
+            return status(s.rename(i, name, now));
+        });
+}
+// Each admitted event pin transfers back exactly once through wrg_pop_signal_event.
+@export("C")
+pub fn wrg_watch(k: WrgKey, subtree: bool, filter: u32, event: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](k.store, 6, |inout s| { return status(s.watch(k.pid, k.hkey, subtree, filter, event)); });
+}
+@export("C")
+pub fn wrg_pop_signal_event(id: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](id, 0, |inout s| { return s.pop(); });
+}
+@export("C")
+pub fn wrg_mutate(k: WrgKey, change: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    if change != 2 && change != 4 && change != 8 { return 87; }
+    return locked::[u32](k.store, 6, |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, if change == 8 { 0x40000u32 } else { 2u32 }) else |e| return e;
+            let tx = try s.begin(b.node, change, NIL) else |e| return e;
+            s.commit(move tx);
+            return 0u32;
+        });
+}
+@export("C")
+pub fn wrg_decode_name(raw: WrgBytes, wide: bool, out: WrgOut) -> WrgData can(Alloc) {
+    let src = try raw.bytes() else |e| return error(e);
+    var buf = StrBuf.new();
+    defer (move buf).dispose();
+    decode(inout buf, src, wide, false, true);
+    if buf.failed() { return error(8); }
+    return WrgData { error: out.send(buf.as_slice()), size: buf.len(), ..default };
+}
+@export("C")
+pub fn wrg_set_value(k: WrgKey, name: WrgBytes, kind: u32, data: WrgBytes, wide: bool, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    let key = try name.text() else |e| return e;
+    let bytes = try data.bytes() else |e| return e;
+    return locked::[u32](k.store, 6, |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, 2) else |e| return e;
+            return status(set(inout s, b.node, key, kind, bytes, wide, now));
+        });
+}
+@export("C")
+pub fn wrg_delete_value(k: WrgKey, name: WrgBytes, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    let key = try name.text() else |e| return e;
+    return locked::[u32](k.store, 6, |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, 2) else |e| return e;
+            return status(delete_value(inout s, b.node, key, now));
+        });
+}
+fn read_value(k: WrgKey, path: WrgBytes, name: WrgBytes, flags: u32, get: bool, wide: bool, out: WrgOut) -> WrgData can(Alloc, LockLevel <= 1) {
+    let sub = try path.text() else |e| return error(e);
+    let key = try name.text() else |e| return error(e);
+    return locked::[WrgData](k.store, error(6), |inout s| {
+            let view = if s.split { (flags >> 8) & 0x300 } else { 0u32 };
+            let i = try at_key(inout s, k.pid, k.hkey, sub, 1, view) else |e| return error(e);
+            let j = s.nodes.at[i].find(key);
+            if j == NIL { return error(2); }
+            var buf = StrBuf.new();
+            defer (move buf).dispose();
+            let kind = try render(s, s.nodes.at[i].values.at[j], wide, flags, get, inout buf) else |e| return error(e);
+            return WrgData { error: out.send(buf.as_slice()), kind: kind, size: buf.len(), ..default };
+        });
+}
+@export("C")
+pub fn wrg_query_value(k: WrgKey, name: WrgBytes, wide: bool, out: WrgOut) -> WrgData can(Alloc, LockLevel <= 1) {
+    return read_value(k, WrgBytes { ptr: null_ptr::[u8](), len: 0 }, name, 0, false, wide, out);
+}
+@export("C")
+pub fn wrg_get_value(k: WrgKey, path: WrgBytes, name: WrgBytes, flags: u32, wide: bool, out: WrgOut) -> WrgData can(Alloc, LockLevel <= 1) {
+    let r = read_value(k, path, name, flags, true, wide, out);
+    if r.error != 0 && (flags & 0x20000000) != 0 { out.zero(); }
+    return r;
+}
+@export("C")
+pub fn wrg_expand_env(id: u64, text: WrgBytes, out: WrgOut) -> WrgData can(Alloc, LockLevel <= 1) {
+    let src = try text.text() else |e| return error(e);
+    return locked::[WrgData](id, error(6), |inout s| {
+            var buf = StrBuf.new();
+            defer (move buf).dispose();
+            expand(s, src, inout buf);
+            if buf.failed() { return error(8); }
+            return WrgData { error: out.send(buf.as_slice()), size: buf.len(), ..default };
+        });
+}
+@export("C")
+pub fn wrg_enum_value(k: WrgKey, index: u32, wide: bool, name: WrgOut, data: WrgOut) -> WrgData can(Alloc, LockLevel <= 1) {
+    if ptr_is_null(name.ptr) { return error(87); }
+    return locked::[WrgData](k.store, error(6), |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, 1) else |e| return error(e);
+            let j = index as usize;
+            if j >= s.nodes.at[b.node].values.len() { return error(259); }
+            let v = s.nodes.at[b.node].values.at[j];
+            var buf = StrBuf.new();
+            defer (move buf).dispose();
+            let kind = try render(s, v, wide, 0, false, inout buf) else |e| return error(e);
+            let code = name.name(v.name.as_slice(), wide);
+            return WrgData { error: if code != 0 { code } else { data.send(buf.as_slice()) }, kind: kind, size: buf.len(), name_len: units(v.name.as_slice(), wide) };
+        });
+}
+fn info_error(e: u32) -> WrgInfo { return WrgInfo { error: e, ..default }; }
+@export("C")
+pub fn wrg_enum_key(k: WrgKey, index: u32, wide: bool, name: WrgOut, cls: WrgOut) -> WrgInfo can(Alloc, LockLevel <= 1) {
+    if ptr_is_null(name.ptr) { return info_error(87); }
+    return locked::[WrgInfo](k.store, info_error(6), |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, 8) else |e| return info_error(e);
+            let p = s.nodes.at[b.node];
+            if (index as usize) >= p.count { return info_error(259); }
+            var i = p.first;
+            for j in 0u32..index { i = s.nodes.at[i].next; }
+            let n = s.nodes.at[i];
+            let code = name.name(n.name.as_slice(), wide);
+            return WrgInfo { error: if code != 0 { code } else { cls.name(n.class_name.as_slice(), wide) },
+                name_len: units(n.name.as_slice(), wide), class_len: units(n.class_name.as_slice(), wide), last_write: n.time, ..default };
+        });
+}
+@export("C")
+pub fn wrg_query_info_key(k: WrgKey, wide: bool, cls: WrgOut) -> WrgInfo can(Alloc, LockLevel <= 1) {
+    return locked::[WrgInfo](k.store, info_error(6), |inout s| {
+            let b = try s.resolve(k.pid, k.hkey, 1) else |e| return info_error(e);
+            let n = s.nodes.at[b.node];
+            var res = WrgInfo { error: cls.name(n.class_name.as_slice(), wide), class_len: units(n.class_name.as_slice(), wide),
+                last_write: n.time, subkeys: n.count, values: n.values.len(), ..default };
+            var i = n.first;
+            while i != NIL {
+                let child = s.nodes.at[i];
+                res.max_subkey = max(res.max_subkey, units(child.name.as_slice(), wide));
+                res.max_class = max(res.max_class, units(child.class_name.as_slice(), wide));
+                i = child.next;
+            }
+            for j in 0usize..n.values.len() {
+                let v = n.values.at[j];
+                res.max_value_name = max(res.max_value_name, units(v.name.as_slice(), wide));
+                res.max_value_len = max(res.max_value_len, v.size(wide));
+            }
+            return res;
+        });
+}
+
+@repr(C)
+pub struct WrgSnapshot { pub error: u32 = 0, pub size: usize = 0, pub epoch: u64 = 0, pub dirty: bool = false }
+// Acknowledge the returned epoch only after durable publication.
+@export("C")
+pub fn wrg_snapshot(id: u64, out: WrgOut) -> WrgSnapshot can(Alloc, LockLevel <= 1) {
+    return locked::[WrgSnapshot](id, WrgSnapshot { error: 6, ..default }, |inout s| {
+            var buf = StrBuf.new();
+            defer (move buf).dispose();
+            try save(s, inout buf) else |e| return WrgSnapshot { error: e, ..default };
+            return WrgSnapshot { error: out.send(buf.as_slice()), size: buf.len(), epoch: s.epoch, dirty: s.epoch != s.saved };
+        });
+}
+@export("C")
+pub fn wrg_mark_persisted(id: u64, epoch: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](id, false, |inout s| {
+            if s.epoch != epoch { return false; }
+            s.saved = epoch;
+            return true;
+        });
+}
+@export("C")
+pub fn wrg_restore(id: u64, bytes: WrgBytes, server: WrgBytes) -> u32 can(Alloc, LockLevel <= 1) {
+    let data = try bytes.bytes() else |e| return e;
+    let ip = try server.text() else |e| return e;
+    return locked::[u32](id, 6, |inout s| { return status(restore(inout s, data, ip)); });
+}
+@export("C")
+pub fn wrg_ensure_dns(id: u64, server: WrgBytes) -> u32 can(Alloc, LockLevel <= 1) {
+    let ip = try server.text() else |e| return e;
+    return locked::[u32](id, 6, |inout s| { return status(dns(inout s, ip)); });
+}
+@export("C")
+pub fn wrg_dirty(id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](id, false, |inout s| { return s.epoch != s.saved; });
+}
+@export("C")
+pub fn wrg_epoch(id: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](id, 0, |inout s| { return s.epoch; });
+}
+@export("C")
+pub fn wrg_clear_session(id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](id, false, |inout s| {
+            if !s.idle() || s.epoch != s.saved || s.epoch == u64.MAX { return false; }
+            var fresh = try Store.new(id, s.split) else |e| return false;
+            fresh.epoch = s.epoch + 1;
+            fresh.saved = fresh.epoch;
+            let old = replace(inout s, move fresh);
+            (move old).dispose();
+            return true;
+        });
+}

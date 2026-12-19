@@ -1,0 +1,282 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ is_valid_utf8 };
+
+pub enum Kind { Display, Registry, Callback, Compositor, Surface, Region, Subcompositor, Subsurface, Shm, Pool, Buffer, Shell, Positioner, Xdg, Top, Popup, Decorations, Decoration, Seat, Pointer, Keyboard, Output, Manager, Device, Source, Offer, Cursor, CropManager, Crop, Dmabuf, Feedback, Params }
+pub fn word(b: Slice[u8], i: usize) -> u32 {
+    return (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24);
+}
+
+pub struct Request {
+    pub op: u32, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0, pub e: u32 = 0, pub f: u32 = 0,
+    pub start: usize = 0, pub end: usize = 0, pub fd: bool = false, pub null_string: bool = false,
+}
+
+pub fn decode(k: Kind, version: u32, frame: Slice[u8]) -> Option[Request] {
+    let op = word(frame, 4) & 65535;
+    let sig = signature(k, op, version);
+    if sig.len() == 0 { return None; }
+    var r = Request { op: op, ..default };
+    var p = 8usize;
+    var args = [0u32; 6];
+    for i in 1usize..sig.len() {
+        let t = sig[i];
+        if t == 104 { r.fd = true; continue; }
+        if p + 4 > frame.len() { return None; }
+        let v = word(frame, p);
+        p += 4;
+        args[i - 1] = v;
+        if t == 115 || t == 63 {
+            if v == 0 { if t != 63 { return None; } r.null_string = true; continue; }
+            let n = v as usize;
+            if n > frame.len() - p || frame[p + n - 1] != 0 { return None; }
+            r.start = p;
+            r.end = p + n - 1;
+            for j in p..r.end { if frame[j] == 0 { return None; } }
+            if !is_valid_utf8(frame[p..r.end]) { return None; }
+            p += (n + 3) & ~3usize;
+        }
+    }
+    if p != frame.len() { return None; }
+    r.a = args[0];
+    r.b = args[1];
+    r.c = args[2];
+    r.d = args[3];
+    r.e = args[4];
+    r.f = args[5];
+    return Some(r);
+}
+
+pub struct Packet { pub size: usize, pub fd: u64, pub give: bool }
+pub linear struct Queue {
+    pub bytes: Vec[u8], pub packets: Vec[Packet], pub head: usize, pub offset: usize, start: usize, pub failed: bool,
+}
+
+impl Queue {
+    pub fn new() -> Queue { return Queue { bytes: Vec::[u8].new(), packets: Vec::[Packet].new(), head: 0, offset: 0, start: 0, failed: false }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Queue { bytes, packets, head: _, offset: _, start: _, failed: _ } = move self;
+        (move bytes).dispose();
+        (move packets).dispose();
+    }
+    pub fn uint(inout self, v: u32) can(Alloc) {
+        let b = [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8];
+        try self.bytes.extend_from_slice(b[..]) else |e| { self.failed = true; return; }
+    }
+    pub fn begin(inout self, id: u32, op: u32) can(Alloc) {
+        self.start = self.bytes.len();
+        self.uint(id);
+        self.uint(op);
+    }
+    pub fn string(inout self, s: Slice[u8]) can(Alloc) {
+        self.uint((s.len() + 1) as u32);
+        try self.bytes.extend_from_slice(s) else |e| { self.failed = true; return; }
+        for i in 0usize..(4usize - s.len() % 4) { try self.bytes.push(0) else |e| { self.failed = true; return; } }
+    }
+    pub fn finish(inout self, fd: u64, give: bool) can(Alloc) {
+        let n = self.bytes.len() - self.start;
+        if self.failed || n > 65535 { self.failed = true; return; }
+        self.bytes.set(self.start + 6, n as u8);
+        self.bytes.set(self.start + 7, (n >> 8) as u8);
+        try self.packets.push(Packet { size: n, fd: fd, give: give }) else |e| { self.failed = true; return; }
+    }
+    pub fn end(inout self) can(Alloc) { self.finish(0, false); }
+    pub fn empty(inout self, id: u32, op: u32) can(Alloc) { self.begin(id, op); self.end(); }
+    pub fn one(inout self, id: u32, op: u32, a: u32) can(Alloc) { self.begin(id, op); self.uint(a); self.end(); }
+    pub fn two(inout self, id: u32, op: u32, a: u32, b: u32) can(Alloc) { self.begin(id, op); self.uint(a); self.uint(b); self.end(); }
+    pub fn text(inout self, id: u32, op: u32, s: Slice[u8]) can(Alloc) { self.begin(id, op); self.string(s); self.end(); }
+    pub fn read(inout self, bytes: MutSlice[u8], rights: MutSlice[u64]) -> usize {
+        let p = self.packets.get(self.head) ?? return 0usize;
+        if bytes.len() < p.size || rights.len() < 2 { return p.size; }
+        rights[0] = p.fd;
+        rights[1] = if p.give { 1u64 } else { 0u64 };
+        for i in 0usize..p.size { bytes[i] = self.bytes.as_slice()[self.offset + i]; }
+        self.head += 1;
+        self.offset += p.size;
+        if self.head == self.packets.len() { self.head = 0; self.offset = 0; self.packets.clear(); self.bytes.clear(); }
+        if self.head != 0 && self.offset >= self.bytes.len() - self.offset {
+            let left = self.bytes.len() - self.offset;
+            for i in 0usize..left {
+                let b = self.bytes.as_slice()[self.offset + i];
+                self.bytes.set(i, b);
+            }
+            let count = self.packets.len() - self.head;
+            for i in 0usize..count {
+                let packet = self.packets.as_slice()[self.head + i];
+                self.packets.set(i, packet);
+            }
+            self.bytes.truncate(left);
+            self.packets.truncate(count);
+            self.head = 0;
+            self.offset = 0;
+        }
+        return p.size;
+    }
+}
+
+// The first byte distinguishes a valid empty signature from an unknown request.
+fn signature(k: Kind, op: u32, v: u32) -> Slice[u8] {
+    if k == Kind.Display {
+        if op == 0 { return ".n"; }
+        if op == 1 { return ".n"; }
+    }
+    if k == Kind.Registry {
+        if op == 0 { return ".usun"; }
+    }
+    if k == Kind.Compositor {
+        if op == 0 { return ".n"; }
+        if op == 1 { return ".n"; }
+    }
+    if k == Kind.CropManager {
+        if op == 0 { return "."; }
+        if op == 1 { return ".no"; }
+    }
+    if k == Kind.Crop {
+        if op == 0 { return "."; }
+        if op == 1 { return ".ffff"; }
+        if op == 2 { return ".ii"; }
+    }
+    if k == Kind.Dmabuf {
+        if op == 0 { return "."; }
+        if op == 1 { return ".n"; }
+        if op == 2 && v >= 4 { return ".n"; }
+        if op == 3 && v >= 4 { return ".no"; }
+    }
+    if k == Kind.Feedback && op == 0 { return "."; }
+    if k == Kind.Params {
+        if op == 0 { return "."; }
+        if op == 1 { return ".huuuuu"; }
+        if op == 2 { return ".iiuu"; }
+        if op == 3 && v >= 2 { return ".niiuu"; }
+    }
+    if k == Kind.Pool {
+        if op == 0 { return ".niiiiu"; }
+        if op == 1 { return "."; }
+        if op == 2 { return ".i"; }
+    }
+    if k == Kind.Shm {
+        if op == 0 { return ".nhi"; }
+        if op == 1 && v >= 2 { return "."; }
+    }
+    if k == Kind.Buffer {
+        if op == 0 { return "."; }
+    }
+    if k == Kind.Offer {
+        if op == 0 { return ".u?"; }
+        if op == 1 { return ".sh"; }
+        if op == 2 { return "."; }
+    }
+    if k == Kind.Source {
+        if op == 0 { return ".s"; }
+        if op == 1 { return "."; }
+    }
+    if k == Kind.Device {
+        if op == 0 { return ".ooou"; }
+        if op == 1 { return ".ou"; }
+        if op == 2 && v >= 2 { return "."; }
+    }
+    if k == Kind.Manager {
+        if op == 0 { return ".n"; }
+        if op == 1 { return ".no"; }
+    }
+    if k == Kind.Surface {
+        if op == 0 { return "."; }
+        if op == 1 { return ".oii"; }
+        if op == 2 { return ".iiii"; }
+        if op == 3 { return ".n"; }
+        if op == 4 { return ".o"; }
+        if op == 5 { return ".o"; }
+        if op == 6 { return "."; }
+        if op == 7 && v >= 2 { return ".i"; }
+        if op == 8 && v >= 3 { return ".i"; }
+        if op == 9 && v >= 4 { return ".iiii"; }
+    }
+    if k == Kind.Seat {
+        if op == 0 { return ".n"; }
+        if op == 1 { return ".n"; }
+        if op == 2 { return ".n"; }
+        if op == 3 && v >= 5 { return "."; }
+    }
+    if k == Kind.Pointer {
+        if op == 0 { return ".uoii"; }
+        if op == 1 && v >= 3 { return "."; }
+    }
+    if k == Kind.Keyboard {
+        if op == 0 && v >= 3 { return "."; }
+    }
+    if k == Kind.Output {
+        if op == 0 && v >= 3 { return "."; }
+    }
+    if k == Kind.Region {
+        if op == 0 { return "."; }
+        if op == 1 { return ".iiii"; }
+        if op == 2 { return ".iiii"; }
+    }
+    if k == Kind.Subcompositor {
+        if op == 0 { return "."; }
+        if op == 1 { return ".noo"; }
+    }
+    if k == Kind.Subsurface {
+        if op == 0 { return "."; }
+        if op == 1 { return ".ii"; }
+        if op == 2 { return ".o"; }
+        if op == 3 { return ".o"; }
+        if op == 4 { return "."; }
+        if op == 5 { return "."; }
+    }
+    if k == Kind.Shell {
+        if op == 0 { return "."; }
+        if op == 1 { return ".n"; }
+        if op == 2 { return ".no"; }
+        if op == 3 { return ".u"; }
+    }
+    if k == Kind.Positioner {
+        if op == 0 { return "."; }
+        if op == 1 { return ".ii"; }
+        if op == 2 { return ".iiii"; }
+        if op == 3 { return ".u"; }
+        if op == 4 { return ".u"; }
+        if op == 5 { return ".u"; }
+        if op == 6 { return ".ii"; }
+        if op == 7 && v >= 3 { return "."; }
+        if op == 8 && v >= 3 { return ".ii"; }
+        if op == 9 && v >= 3 { return ".u"; }
+    }
+    if k == Kind.Xdg {
+        if op == 0 { return "."; }
+        if op == 1 { return ".n"; }
+        if op == 2 { return ".noo"; }
+        if op == 3 { return ".iiii"; }
+        if op == 4 { return ".u"; }
+    }
+    if k == Kind.Top {
+        if op == 0 { return "."; }
+        if op == 1 { return ".o"; }
+        if op == 2 { return ".s"; }
+        if op == 3 { return ".s"; }
+        if op == 4 { return ".ouii"; }
+        if op == 5 { return ".ou"; }
+        if op == 6 { return ".ouu"; }
+        if op == 7 { return ".ii"; }
+        if op == 8 { return ".ii"; }
+        if op == 9 { return "."; }
+        if op == 10 { return "."; }
+        if op == 11 { return ".o"; }
+        if op == 12 { return "."; }
+        if op == 13 { return "."; }
+    }
+    if k == Kind.Popup {
+        if op == 0 { return "."; }
+        if op == 1 { return ".ou"; }
+        if op == 2 && v >= 3 { return ".ou"; }
+    }
+    if k == Kind.Decorations {
+        if op == 0 { return "."; }
+        if op == 1 { return ".no"; }
+    }
+    if k == Kind.Decoration {
+        if op == 0 { return "."; }
+        if op == 1 { return ".u"; }
+        if op == 2 { return "."; }
+    }
+    return "";
+}

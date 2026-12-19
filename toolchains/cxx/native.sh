@@ -5,7 +5,7 @@ work=${CXX_WORK:-$(realpath "$here/../../target/current-sdk")}
 jobs=${CXX_JOBS:-8}
 [[ "$work" = /* && "$work" != *[[:space:]]* && "$jobs" =~ ^[1-8]$ ]] || exit 2
 port="$here/../../personality/libc"
-stage=${1:?headers|runtimes|deps}
+stage=${1:?headers|runtimes}
 arch=${2:?aarch64|x86_64}
 case "$arch" in aarch64|x86_64) ;; *) exit 2;; esac
 unset ALUMINOS_BUILD_RUNTIME CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_PREFIX_PATH
@@ -51,15 +51,6 @@ runtimes)
         -DLIBCXX_ENABLE_LOCALIZATION=ON -DLIBCXX_ENABLE_FILESYSTEM=OFF -DLIBCXX_ENABLE_RANDOM_DEVICE=OFF
     cmake --build "$work/build/$arch-runtimes" --target cxx cxxabi cxx_experimental --parallel "$jobs"
     DESTDIR="$ALUMINOS_SYSROOT" cmake --install "$work/build/$arch-runtimes"
-    ;;
-deps)
-    for dep in simdutf fastfloat; do
-        cmake -S "$work/native-source/$dep" -B "$work/build/$arch-$dep" "${common[@]}" \
-            -DSIMDUTF_TESTS=OFF -DSIMDUTF_TOOLS=OFF -DSIMDUTF_BENCHMARKS=OFF -DSIMDUTF_ICONV=OFF \
-            -DFASTFLOAT_TEST=OFF -DFASTFLOAT_BENCHMARKS=OFF
-        cmake --build "$work/build/$arch-$dep" --parallel "$jobs"
-        DESTDIR="$ALUMINOS_SYSROOT" cmake --install "$work/build/$arch-$dep"
-    done
     ;;
 *) exit 2;;
 esac

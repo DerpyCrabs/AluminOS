@@ -1,0 +1,3192 @@
+import controls.{ ControlReply, blank, LocalBlock, Images };
+import multimedia.{ Notification, reset_mm, period, schedule, cancel, poll };
+import managers.{ acquire, release, access, sync_info, pending, peek, retire_records };
+import records.{ read16, read32, read64, decode, encode, create_struct };
+import objects.{ validate_name, service_name };
+import callbacks.{
+    Change,
+    Call,
+    idle,
+    prepare,
+    position,
+    apply_nc,
+    dispatch,
+    hit_probe,
+    resume,
+    change_call,
+    default_proc
+};
+import compat.{ monitor_info, folder, ascii, device_info, descriptor, color, key_name };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+import desktop.{ Launch, Desktop, Event, Cursor, cursor, Hotkey };
+import windows.{
+    Create, Info, Input, Layout, Release, empty_layout, empty_info, MESSAGE, DESKTOP, VISIBLE
+};
+import names.{ ClassInfo, assign, copy_name, atom_name, equal };
+import geometry.{
+    Rect, Size, Bounds, Point, point, size, rect, metric, frame, adjust, mode, scaled, awareness
+};
+import paint.{ Damage, clean };
+import queue.{ Msg, Filter, message, scale_message };
+import keys.{ Key, hid, lparam, character, map_key };
+import raw.{ Packet, Registration, clear, put32, put64 };
+import std.alloc.vec.{ Vec };
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+
+fn locked[T](failure: T, f: inout scoped fn(inout Desktop) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return STATE.with::[T](|inout address| {
+            if address == 0 {
+                let p = alloc_typed::[Desktop](1);
+                if ptr_is_null(p as *mut u8) { return failure; }
+                trust(RawPtr) { *p = Desktop.new(); }
+                address = p as usize;
+            }
+            let p = trust(RawPtr) { address as *mut Desktop };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+// The caller lends validated host spans only for this call. Names are decoded UTF-8.
+@repr(C)
+pub struct Text { pub ptr: *u8, pub len: usize }
+
+@repr(C)
+pub struct Buffer { pub ptr: *mut u8, pub len: usize }
+
+fn span(p: usize, n: usize) -> bool { return n == 0 || (p != 0 && n <= isize.MAX as usize && n <= usize.MAX - p); }
+
+impl Text {
+    fn read(self) -> Option[Slice[u8]] {
+        if !span(self.ptr as usize, self.len) { return None; }
+        return trust(RawPtr) { Some(slice_from_raw(self.ptr, self.len)) };
+    }
+}
+
+fn output(ptr: *mut u8, len: usize) -> Option[MutSlice[u8]] {
+    if !span(ptr as usize, len) { return None; }
+    return trust(RawPtr) { Some(mut_slice_from_raw(ptr, len)) };
+}
+
+@export("C")
+pub fn wwd_launch_begin(start: u64, read: u64) can(Alloc, LockLevel <= 1) {
+    locked::[()] ((), |inout d| { d.launch = Launch { start: start, read: read, ..default }; });
+}
+
+@export("C")
+pub fn wwd_launch_publish(native: u64, now: u64) can(Alloc, LockLevel <= 1) {
+    locked::[()] ((), |inout d| {
+            if d.launch.start != 0 && d.launch.publish == 0 && d.windows.reverse(native) != 0 { d.launch.publish = now; }
+        });
+}
+
+// A DLL or TLS callback may display a window before the main entry point.
+@export("C")
+pub fn wwd_launch_checkpoint(native: u64, now: u64, width: u32, height: u32, dll: u64, map: u64) -> Launch can(Alloc, LockLevel <= 1) {
+    return locked::[Launch](Launch { ..default }, |inout d| {
+            if native == 0 {
+                d.launch.enter = now;
+                d.launch.dll = dll;
+                d.launch.map = map;
+            } else if d.launch.display == 0 && d.launch.publish != 0 && d.windows.reverse(native) != 0 {
+                d.launch.display = now;
+                d.launch.width = width;
+                d.launch.height = height;
+            }
+            if d.launch.enter == 0 || d.launch.display == 0 { return Launch { ..default }; }
+            let result = d.launch;
+            d.launch = Launch { ..default };
+            return result;
+        });
+}
+
+@export("C")
+pub fn wwd_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address != 0 {
+                let p = trust(RawPtr) { address as *mut Desktop };
+                let d = trust(RawPtr) { move *p };
+                address = 0;
+                free_typed::[Desktop](p);
+                (move d).dispose();
+            }
+        });
+}
+
+@export("C")
+pub fn wwd_ensure_queue(pid: u32, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.ensure_queue(pid, tid);
+        });
+}
+
+@export("C")
+pub fn wwd_has_queue(pid: u32, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.queue(tid) ?? return false;
+            return d.queues.at[i].pid == pid && d.queues.at[i].gui;
+        });
+}
+
+@export("C")
+pub fn wwd_retire_process(pid: u32) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout d| {
+            if pid == 0 {
+                return 0;
+            }
+            return d.retire(0, pid, 0);
+        });
+}
+
+@export("C")
+pub fn wwd_retire_thread(tid: u64) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout d| {
+            if tid == 0 {
+                return 0;
+            }
+            return d.retire(0, 0, tid);
+        });
+}
+
+@export("C")
+pub fn wwd_destroy_window(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return h != 0 && d.retire(h, 0, 0) > 0;
+        });
+}
+
+@export("C")
+pub fn wwd_pop_release() -> Release can(Alloc, LockLevel <= 1) {
+    return locked::[Release](Release {
+            ..default
+        }, |inout d| {
+            return d.windows.released.remove(0) ?? Release {
+                ..default
+            };
+        });
+}
+
+@export("C")
+pub fn wwd_register_class(pid: u32, tid: u64, name: Text, info: ClassInfo, inout error: u32) -> u16 can(Alloc, LockLevel <= 1) {
+    return locked::[u16](0, |inout d| {
+            error = 87;
+            let text = name.read() ?? return 0;
+            return d.register(pid, tid, text, info, inout error);
+        });
+}
+
+@export("C")
+pub fn wwd_class_info(pid: u32, atom: u16, name: Text) -> ClassInfo can(Alloc, LockLevel <= 1) {
+    return locked::[ClassInfo](ClassInfo {
+            ..default
+        }, |inout d| {
+            let text = name.read() ?? return ClassInfo {
+                ..default
+            };
+            let i = d.windows.class_index(pid, atom, text) ?? return ClassInfo {
+                ..default
+            };
+            return d.windows.classes.at[i].info;
+        });
+}
+
+@export("C")
+pub fn wwd_unregister_class(pid: u32, atom: u16, name: Text) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            let text = name.read() ?? return 87;
+            return d.windows.unregister(pid, atom, text);
+        });
+}
+
+@export("C")
+pub fn wwd_create_window(c: Create, name: Text, title: Text) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let text = name.read() ?? return 0;
+            let t = title.read() ?? return 0;
+            if !d.ensure_queue(c.pid, c.tid) {
+                return 0;
+            }
+            let dpi = d.context(c.pid, c.tid);
+            return d.windows.create(c, text, t, dpi);
+        });
+}
+
+@export("C")
+pub fn wwd_info(h: u64) -> Info can(Alloc, LockLevel <= 1) {
+    return locked::[Info](empty_info(), |inout d| {
+            var w = d.windows.get(h);
+            w.visible = d.windows.visible(h);
+            if let Some(i) = d.windows.index(h) {
+                w.dirty = w.wnd_proc != 0 && d.windows.items.at[i].paint.dirty();
+            }
+            return w;
+        });
+}
+
+@export("C")
+pub fn wwd_is_window(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return h == DESKTOP || d.windows.get(h).hwnd != 0;
+        });
+}
+
+@export("C")
+pub fn wwd_hwnd_for_native(id: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.reverse(id);
+        });
+}
+
+@export("C")
+pub fn wwd_bind_native(h: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.index(h) ?? return false;
+            if d.windows.get(h).native != 0 || !d.windows.available(id) || !d.windows.valid(0, h, false, true) {
+                return false;
+            }
+            d.windows.items.at[i].info.native = id;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_presentation_id(h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.presenter(h);
+        });
+}
+
+@export("C")
+pub fn wwd_subsurface_layout(h: u64) -> Layout can(Alloc, LockLevel <= 1) {
+    return locked::[Layout](empty_layout(), |inout d| {
+            return d.windows.layout(h);
+        });
+}
+
+@export("C")
+pub fn wwd_find_window(parent: u64, after: u64, atom: u16, name: Text, title: Text, match_title: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let n = name.read() ?? return 0;
+            let t = title.read() ?? return 0;
+            return d.windows.find(parent, after, atom, n, t, match_title);
+        });
+}
+
+@export("C")
+pub fn wwd_related_window(h: u64, cmd: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.related(h, cmd);
+        });
+}
+
+@export("C")
+pub fn wwd_is_child(parent: u64, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return parent != MESSAGE && d.windows.child(parent, h);
+        });
+}
+
+@export("C")
+pub fn wwd_ancestor(h: u64, flags: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.ancestor(h, flags);
+        });
+}
+
+@export("C")
+pub fn wwd_set_parent(h: u64, p: u64, inout previous: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let old = d.windows.get(h).link();
+            if !d.windows.parent(h, p) {
+                return false;
+            }
+            previous = old;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_set_z_order(h: u64, after: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.windows.reorder(h, after);
+        });
+}
+
+@export("C")
+pub fn wwd_window_long(h: u64, index: i32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.get(h).value(index);
+        });
+}
+
+@export("C")
+pub fn wwd_set_window_long(h: u64, index: i32, value: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.set_long(h, index, value);
+        });
+}
+
+@export("C")
+pub fn wwd_class_long(h: u64, index: i32, write: bool, value: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let i = d.windows.index(h) ?? return 0;
+            return d.windows.items.at[i].class_long(index, write, value);
+        });
+}
+
+@export("C")
+pub fn wwd_window_text(h: u64, class_name: bool, dst: Buffer) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout d| {
+            var ptr = dst.ptr;
+            let out = output(ptr, dst.len) ?? return 0;
+            let i = d.windows.index(h) ?? return 0;
+            if class_name {
+                return copy_name(d.windows.items.at[i].name.as_slice(), out);
+            }
+            return copy_name(d.windows.items.at[i].title.as_slice(), out);
+        });
+}
+
+@export("C")
+pub fn wwd_set_title(h: u64, title: Text) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let text = title.read() ?? return false;
+            let i = d.windows.index(h) ?? return false;
+            return assign(inout d.windows.items.at[i].title, text);
+        });
+}
+
+@export("C")
+pub fn wwd_show_window(h: u64, cmd: i32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.show(h, cmd);
+        });
+}
+
+@export("C")
+pub fn wwd_input() -> Input can(Alloc, LockLevel <= 1) {
+    return locked::[Input](Input { ..default }, |inout d| {
+            return d.windows.input;
+        });
+}
+
+@export("C")
+pub fn wwd_set_foreground(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.windows.set_input(h, 0) && d.windows.set_input(h, 1);
+        });
+}
+
+@export("C")
+pub fn wwd_set_focus(h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let old = d.windows.input.focus;
+            if !d.windows.set_input(h, 1) {
+                return 0;
+            }
+            return old;
+        });
+}
+
+@export("C")
+pub fn wwd_set_capture(h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let old = d.windows.input.capture;
+            if !d.windows.set_input(h, 2) {
+                return 0;
+            }
+            return old;
+        });
+}
+
+@export("C")
+pub fn wwd_keyboard_target(root: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.keyboard_target(root);
+        });
+}
+
+@export("C")
+pub fn wwd_pointer_target(root: u64, pt: Point, inout local: Point) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            var h = d.windows.input.capture;
+            if h == 0 {
+                h = d.windows.hit(root, pt);
+            }
+            local = pt.minus(d.windows.origin(h) ?? point(0, 0));
+            return h;
+        });
+}
+
+@export("C")
+pub fn wwd_window_from_point(pt: Point) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.windows.hit(0, pt);
+        });
+}
+
+@export("C")
+pub fn wwd_client_rect(h: u64) -> Rect can(Alloc, LockLevel <= 1) {
+    return locked::[Rect](Rect {
+            ..default
+        }, |inout d| {
+            if h == DESKTOP {
+                return rect(0, 0, d.native.width as i32, d.native.height as i32);
+            }
+            return d.windows.get(h).client();
+        });
+}
+
+@export("C")
+pub fn wwd_screen_rect(h: u64, inout area: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            if h == DESKTOP {
+                area = rect(0, 0, d.native.width as i32, d.native.height as i32);
+                return true;
+            }
+            area = d.windows.screen(h) ?? return false;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_translation(src: u64, dst: u64, inout delta: Point) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            delta = d.windows.translation(src, dst) ?? return false;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_metric(index: i32, dpi: u32, screen: Size) -> i32 { return metric(index, dpi, screen); }
+
+@export("C")
+pub fn wwd_adjust_rect(inout area: Rect, style: u32, menu: bool, ex: u32, dpi: u32) -> bool {
+    if dpi == 0 {
+        return false;
+    }
+    area = adjust(area, frame(style, menu, ex, dpi)) ?? return false;
+    return true;
+}
+
+@export("C")
+pub fn wwd_union_rect(a: Rect, b: Rect) -> Rect { return a.union(b); }
+
+@export("C")
+pub fn wwd_intersect_rect(a: Rect, b: Rect) -> Rect { return a.cut(b); }
+
+@export("C")
+pub fn wwd_invalidate_rect(h: u64, area: Rect, whole: bool, erase: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.index(h) ?? return false;
+            let full = d.windows.items.at[i].info.client();
+            return d.windows.items.at[i].paint.change(full, area, whole, true, erase);
+        });
+}
+
+@export("C")
+pub fn wwd_validate_rect(h: u64, area: Rect, whole: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.index(h) ?? return false;
+            let full = d.windows.items.at[i].info.client();
+            return d.windows.items.at[i].paint.change(full, area, whole, false, false);
+        });
+}
+
+@export("C")
+pub fn wwd_update_rect(h: u64, take: bool) -> Damage can(Alloc, LockLevel <= 1) {
+    return locked::[Damage](clean(), |inout d| {
+            let i = d.windows.index(h) ?? return clean();
+            let r = d.windows.items.at[i].paint.damage();
+            if take {
+                d.windows.items.at[i].paint.clear();
+            }
+            return r;
+        });
+}
+
+@export("C")
+pub fn wwd_register_message(name: Text) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout d| {
+            let text = name.read() ?? return 0;
+            return d.messages.register(text);
+        });
+}
+
+@export("C")
+pub fn wwd_post_thread_message(tid: u64, code: u32, wp: u64, lp: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            return d.post(tid, message(0, code, wp, lp), false);
+        });
+}
+
+@export("C")
+pub fn wwd_post_message(caller: u64, m: Msg) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            return d.post(caller, m, false);
+        });
+}
+
+@export("C")
+pub fn wwd_post_quit(tid: u64, code: i32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.queue(tid) ?? return false;
+            d.queues.at[i].post_quit(code);
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_peek_message(tid: u64, f: Filter, now: u64, inout out: Msg) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.peek(tid, f, now, inout out);
+        });
+}
+
+@export("C")
+pub fn wwd_queue_status(tid: u64, mask: u32, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout d| {
+            let i = d.queue(tid) ?? return 0;
+            return d.queues.at[i].status(inout d.windows, mask, now);
+        });
+}
+
+@export("C")
+pub fn wwd_set_timer(pid: u32, tid: u64, h: u64, id: u64, ms: u32, cb: u64, tolerance: u32, now: u64, inout result: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            result = 0;
+            if !d.ensure_queue(pid, tid) {
+                return 8;
+            }
+            if h != 0 && d.windows.get(h).tid != tid {
+                return 1400;
+            }
+            let i = d.queue(tid) ?? return 8;
+            return d.queues.at[i].set_timer(h, id, ms, cb, tolerance, now, inout d.next_timer, inout result);
+        });
+}
+
+@export("C")
+pub fn wwd_kill_timer(tid: u64, h: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.queue(tid) ?? return false;
+            return d.queues.at[i].kill(h, id);
+        });
+}
+
+@export("C")
+pub fn wwd_has_timers() -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            for i in 0usize..d.queues.len() {
+                if !d.queues.at[i].timers.is_empty() {
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@export("C")
+pub fn wwd_hid(code: u32) -> Key { return hid(code); }
+
+@export("C")
+pub fn wwd_key_lparam(scan: u8, extended: bool, down: bool, was: bool) -> u64 {
+    return lparam(scan, extended, down, was);
+}
+
+@export("C")
+pub fn wwd_vk_char(vk: u8, shift: bool, caps: bool) -> u16 { return character(vk, shift, caps); }
+
+@export("C")
+pub fn wwd_map_virtual_key_w(code: u32, kind: u32) -> u32 { return map_key(code, kind); }
+
+@export("C")
+pub fn wwd_map_virtual_key_a(code: u32, kind: u32) -> u32 {
+    if kind != 2 { return code & 255; }
+    if (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || code == 32 {
+        return code;
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wwd_set_key(vk: u8, down: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            d.keys.set(vk, down);
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_key_state(vk: i32) -> i16 can(Alloc, LockLevel <= 1) {
+    return locked::[i16](0, |inout d| {
+            if vk >= 0 && vk <= 255 && d.keys.down(vk as u8) {
+                return i16.MIN;
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_async_key_state(vk: i32) -> i16 can(Alloc, LockLevel <= 1) {
+    return locked::[i16](0, |inout d| {
+            if vk >= 0 && vk <= 255 && d.keys.down(vk as u8) {
+                return i16.MIN;
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_keyboard_byte(vk: u8) -> u8 can(Alloc, LockLevel <= 1) {
+    return locked::[u8](0, |inout d| {
+            return d.keys.states[vk as usize];
+        });
+}
+
+@export("C")
+pub fn wwd_mouse_modifiers() -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.keys.modifiers();
+        });
+}
+
+@export("C")
+pub fn wwd_input_event(native: u64, e: Event) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let h = d.windows.reverse(native);
+            return d.event(h, e);
+        });
+}
+
+@export("C")
+pub fn wwd_translate_message(m: Msg) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.translate(m);
+        });
+}
+
+@export("C")
+pub fn wwd_register_raw_input(pid: u32, page: u16, usage: u16, flags: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.register_raw(pid, page, usage, flags, h);
+        });
+}
+
+@export("C")
+pub fn wwd_raw_registration(pid: u32, keyboard: bool) -> Registration can(Alloc, LockLevel <= 1) {
+    return locked::[Registration](Registration {
+            ..default
+        }, |inout d| {
+            let i = d.process(pid) ?? return Registration {
+                ..default
+            };
+            let p = d.processes.as_slice()[i];
+            if keyboard {
+                return p.keyboard;
+            }
+            return p.mouse;
+        });
+}
+
+@export("C")
+pub fn wwd_push_raw(pid: u32, p: Packet) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.raw.push(pid, p);
+        });
+}
+
+@export("C")
+pub fn wwd_release_raw(pid: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.raw.release(pid, h);
+        });
+}
+
+@export("C")
+pub fn wwd_take_delta() -> Point can(Alloc, LockLevel <= 1) {
+    return locked::[Point](point(0, 0), |inout d| {
+            let delta = d.raw.delta;
+            d.raw.delta = point(0, 0);
+            return delta;
+        });
+}
+
+@export("C")
+pub fn wwd_get_raw_input_data(pid: u32, h: u64, cmd: u32, header: u32, buf: Buffer, inout needed: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](u32.MAX, |inout d| {
+            if header != 24 || (cmd != 0x10000003 && cmd != 0x10000005) {
+                return u32.MAX;
+            }
+            var ptr = buf.ptr;
+            let dst = output(ptr, buf.len) ?? return u32.MAX;
+            let p = d.raw.get(pid, h) ?? return u32.MAX;
+            let n = p.encode(cmd == 0x10000005, dst);
+            needed = n as u32;
+            if buf.ptr as usize == 0 {
+                return 0;
+            }
+            if dst.len() < n {
+                return u32.MAX;
+            }
+            return needed;
+        });
+}
+
+@export("C")
+pub fn wwd_get_raw_input_buffer(tid: u64, header: u32, buf: Buffer, inout bytes: u32, inout error: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](u32.MAX, |inout d| {
+            error = 87;
+            if header != 24 {
+                return u32.MAX;
+            }
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return u32.MAX;
+            let q = d.queue(tid) ?? return u32.MAX;
+            let pid = d.queues.at[q].pid;
+            error = 0;
+            var written = 0usize;
+            var count = 0u32;
+            let f = Filter {
+                low: 255, high: 255, ..default
+            };
+            var m = message(0, 0, 0, 0);
+            while d.peek(tid, f, 0, inout m) {
+                if m.code != 255 {
+                    break;
+                }
+                if m.lparam == 0 {
+                    break;
+                }
+                bytes = written as u32;
+                let p = d.raw.get(pid, m.lparam) ?? return count;
+                let n = p.len();
+                if buf.ptr as usize == 0 {
+                    bytes = n as u32;
+                    return 0;
+                }
+                if n > out.len() - written || written > (u32.MAX as usize) - n {
+                    if count == 0 {
+                        error = 122;
+                        bytes = n as u32;
+                        return u32.MAX;
+                    }
+                    break;
+                }
+                let _ = p.encode(false, out[written..written + n]);
+                let _ = d.peek(tid, Filter {
+                    low: 255, high: 255, flags: 1, ..default
+                }, 0, inout m);
+                let _ = d.raw.release(pid, m.lparam);
+                written += n;
+                count += 1;
+            }
+            bytes = written as u32;
+            return count;
+        });
+}
+
+@export("C")
+pub fn wwd_get_prop(h: u64, key: Text) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let text = key.read() ?? return 0;
+            let i = d.windows.index(h) ?? return 0;
+            return d.windows.items.at[i].props.query(text, 0, 0);
+        });
+}
+
+@export("C")
+pub fn wwd_set_prop(h: u64, key: Text, value: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let text = key.read() ?? return false;
+            let i = d.windows.index(h) ?? return false;
+            return d.windows.items.at[i].props.query(text, 1, value) != 0;
+        });
+}
+
+@export("C")
+pub fn wwd_remove_prop(h: u64, key: Text) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let text = key.read() ?? return 0;
+            let i = d.windows.index(h) ?? return 0;
+            return d.windows.items.at[i].props.query(text, 2, 0);
+        });
+}
+
+@export("C")
+pub fn wwd_atom_prop(h: u64, atom: u16, op: u32, value: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let i = d.windows.index(h) ?? return 0;
+            var key = Vec::[u8].new();
+            defer (move key).dispose();
+            if !atom_name(atom, inout key) {
+                return 0;
+            }
+            return d.windows.items.at[i].props.query(key.as_slice(), op, value);
+        });
+}
+
+@export("C")
+pub fn wwd_set_display_affinity(h: u64, affinity: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            if affinity != 0 && affinity != 1 && affinity != 17 {
+                return false;
+            }
+            let i = d.windows.index(h) ?? return false;
+            d.windows.items.at[i].info.affinity = affinity;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_clipboard_listener(h: u64, add: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.index(h) ?? return false;
+            if d.windows.items.at[i].info.listener == add {
+                return false;
+            }
+            d.windows.items.at[i].info.listener = add;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_hotkey(pid: u32, h: u64, id: i32, mods: u32, vk: u32, add: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            return d.hotkey(Hotkey {
+                pid: pid, hwnd: h, id: id, mods: mods, vk: vk
+            }, add);
+        });
+}
+
+@export("C")
+pub fn wwd_open_clipboard(pid: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            if pid == 0 {
+                return false;
+            }
+            d.opened = pid;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_close_clipboard() -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            d.opened = 0;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_empty_clipboard(pid: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            return d.empty_clipboard(pid);
+        });
+}
+
+@export("C")
+pub fn wwd_set_clipboard_data(pid: u32, format: u32, handle: u64, inout error: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            error = 1418;
+            if d.opened != pid || pid == 0 {
+                return 0;
+            }
+            error = 0;
+            let result = d.clipboard_data(pid, format, handle, true);
+            if result == 0 && handle != 0 {
+                error = 8;
+            }
+            return result;
+        });
+}
+
+@export("C")
+pub fn wwd_get_clipboard_data(format: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.clipboard_data(0, format, 0, false);
+        });
+}
+
+@export("C")
+pub fn wwd_clipboard_available(format: u32, system_text: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return (system_text && (format == 1 || format == 13)) || d.clipboard_data(0, format, 0, false) != 0;
+        });
+}
+
+@export("C")
+pub fn wwd_register_clipboard_format(name: Text) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout d| {
+            let text = name.read() ?? return 0;
+            return d.formats.register(text);
+        });
+}
+
+@export("C")
+pub fn wwd_create_popup_menu(pid: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            return d.menu(pid, 0);
+        });
+}
+
+@export("C")
+pub fn wwd_destroy_menu(pid: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            if h == 0 {
+                return true;
+            }
+            return d.menu(pid, h) != 0;
+        });
+}
+
+@export("C")
+pub fn wwd_create_icon_indirect() -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let h = d.next_icon;
+            d.next_icon = d.next_icon +% 1;
+            return h;
+        });
+}
+
+@export("C")
+pub fn wwd_apartment(pid: u32, tid: u64, init: bool, multi: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0x8007000e, |inout d| {
+            if !d.admit_thread(pid, tid) {
+                return 0x800401f0;
+            }
+            let q = d.queue(tid) ?? return 0x800401f0;
+            return d.queues.at[q].apartment(init, multi);
+        });
+}
+
+@export("C")
+pub fn wwd_set_output(native: Size, dpi: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            if native.width == 0 || native.height == 0 || dpi == 0 {
+                return false;
+            }
+            d.native = native;
+            d.dpi = dpi;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_display_mode(index: u32) -> Size can(Alloc, LockLevel <= 1) {
+    return locked::[Size](size(0, 0), |inout d| {
+            return mode(d.native, d.current(), index);
+        });
+}
+
+@export("C")
+pub fn wwd_change_display_settings(reset: bool, fields: u32, s: Size, flags: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](-2, |inout d| {
+            if reset {
+                if flags & 2 == 0 {
+                    d.active = size(0, 0);
+                }
+                return 0;
+            }
+            if fields & 0x180000 != 0 {
+                if s.width == 0 || s.height == 0 {
+                    return -2;
+                }
+                if flags & 2 == 0 {
+                    d.active = s;
+                }
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_enum_display_settings_w(index: u32, buf: Buffer, extended: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return false;
+            var s = d.native;
+            if !extended {
+                s = mode(d.native, d.current(), index);
+                if s.width == 0 || out.len() < 220 {
+                    return false;
+                }
+                clear(out, 220);
+                put32(out, 68, 220);
+                put32(out, 72, 0x005c0000);
+            }
+            if out.len() < 188 {
+                return false;
+            }
+            put32(out, 168, 32);
+            put32(out, 172, s.width);
+            put32(out, 176, s.height);
+            put32(out, 184, 60);
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_dpi_awareness(ctx: i32) -> i32 { return awareness(ctx); }
+
+@export("C")
+pub fn wwd_set_process_dpi(pid: u32, ctx: i32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            if awareness(ctx) < 0 {
+                return 87;
+            }
+            let i = d.admit(pid) ?? return 8;
+            if d.processes.as_slice()[i].context != 0 {
+                return 5;
+            }
+            d.processes.as_mut_slice()[i].context = ctx;
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_set_thread_dpi(pid: u32, tid: u64, ctx: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout d| {
+            if awareness(ctx) < 0 || !d.admit_thread(pid, tid) {
+                return 0;
+            }
+            let old = d.context(pid, tid);
+            let q = d.queue(tid) ?? return 0;
+            d.queues.at[q].context = ctx;
+            return old;
+        });
+}
+
+@export("C")
+pub fn wwd_dpi_context(pid: u32, tid: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](-1, |inout d| {
+            return d.context(pid, tid);
+        });
+}
+
+@export("C")
+pub fn wwd_effective_dpi(pid: u32, h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](96, |inout d| {
+            let w = d.windows.get(h);
+            let ctx = if w.hwnd == 0 {
+                d.context(pid, 0)
+            } else {
+                w.dpi
+            };
+            if awareness(ctx) <= 0 {
+                return 96;
+            }
+            return d.dpi;
+        });
+}
+
+@export("C")
+pub fn wwd_scale(tid: u64, v: i32, physical: bool) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout d| {
+            return scaled(v, d.scale(tid), physical);
+        });
+}
+
+@export("C")
+pub fn wwd_scale_message(tid: u64, m: Msg) -> Msg can(Alloc, LockLevel <= 1) {
+    return locked::[Msg](message(0, 0, 0, 0), |inout d| {
+            return scale_message(m, d.scale(tid));
+        });
+}
+
+@export("C")
+pub fn wwd_thread_output(tid: u64) -> Size can(Alloc, LockLevel <= 1) {
+    return locked::[Size](size(0, 0), |inout d| {
+            return d.output(tid);
+        });
+}
+
+@export("C")
+pub fn wwd_enum_display_monitors(tid: u64, inout area: Rect) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let s = d.output(tid);
+            area = rect(0, 0, s.width as i32, s.height as i32);
+            return 1;
+        });
+}
+
+@export("C")
+pub fn wwd_monitor_from_rect(tid: u64, r: Rect, flags: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let s = d.output(tid);
+            if flags == 1 || flags == 2 || !r.cut(rect(0, 0, s.width as i32, s.height as i32)).empty() {
+                return 1;
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_get_monitor_info(tid: u64, monitor: u64, wide: bool, buf: Buffer) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            if monitor != 1 {
+                return 1461;
+            }
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return 87;
+            let s = d.output(tid);
+            return monitor_info(out, wide, s);
+        });
+}
+
+@export("C")
+pub fn wwd_cursor() -> Cursor can(Alloc, LockLevel <= 1) {
+    return locked::[Cursor](cursor(), |inout d| {
+            return d.cursor;
+        });
+}
+
+@export("C")
+pub fn wwd_set_cursor_pos(tid: u64, p: Point) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let dpi = d.scale(tid);
+            d.cursor.pos = point(scaled(p.x, dpi, true), scaled(p.y, dpi, true));
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_get_cursor_pos(tid: u64) -> Point can(Alloc, LockLevel <= 1) {
+    return locked::[Point](point(0, 0), |inout d| {
+            let dpi = d.scale(tid);
+            return point(scaled(d.cursor.pos.x, dpi, false), scaled(d.cursor.pos.y, dpi, false));
+        });
+}
+
+@export("C")
+pub fn wwd_clip_cursor(enable: bool, r: Rect) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let x = (r.right as i64) - (r.left as i64);
+            let y = (r.bottom as i64) - (r.top as i64);
+            d.cursor.relative = enable && x >= -4 && x <= 4 && y >= -4 && y <= 4;
+            d.cursor.clip = if enable {
+                r
+            } else {
+                rect(0, 0, 1920, 1080)
+            };
+            var h = d.windows.input.foreground;
+            if h == 0 {
+                h = d.windows.input.focus;
+            }
+            let id = d.windows.presenter(h);
+            if id != 0 {
+                return id;
+            }
+            for i in 0usize..d.windows.z.len() {
+                let w = d.windows.get(d.windows.z.as_slice()[i]);
+                if w.parent == 0 && w.native != 0 {
+                    return w.native;
+                }
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_enable_mouse_in_pointer(enable: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            if enable {
+                d.cursor.pointer = true;
+            }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_pointer_info(tid: u64, id: u32, buf: Buffer) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return 87;
+            if id != 1 || out.len() < 96 {
+                return 87;
+            }
+            clear(out, 96);
+            put32(out, 0, 4);
+            put32(out, 4, 1);
+            put32(out, 8, d.cursor.frame);
+            d.cursor.frame = d.cursor.frame +% 1;
+            put32(out, 12, (d.keys.pointer() >> 15) as u32);
+            put64(out, 16, 0x1001);
+            put64(out, 24, d.default_target());
+            let dpi = d.scale(tid);
+            let p = d.cursor.pos;
+            for i in 0usize..2usize {
+                put32(out, 32 + i * 8, scaled(p.x, dpi, false) as u32);
+                put32(out, 36 + i * 8, scaled(p.y, dpi, false) as u32);
+                put32(out, 48 + i * 8, p.x as u32);
+                put32(out, 52 + i * 8, p.y as u32);
+            }
+            put32(out, 68, 1);
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_prepare_window(c: Create) -> Bounds can(Alloc, LockLevel <= 1) {
+    return locked::[Bounds](Bounds {
+            ..default
+        }, |inout d| {
+            return prepare(c, d.current());
+        });
+}
+
+@export("C")
+pub fn wwd_create_reply(h: u64, nc: bool, result: i64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let w = d.windows.get(h);
+            if w.hwnd == 0 {
+                return false;
+            }
+            if (nc && (result == 0 || w.wnd_proc == 0)) || (!nc && result == -1) {
+                let _ = d.retire(h, 0, 0);
+                return false;
+            }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_set_window_pos(tid: u64, h: u64, after: u64, b: Bounds, flags: u32, inout change: Change) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return position(inout d, tid, h, after, b, flags, inout change);
+        });
+}
+
+@export("C")
+pub fn wwd_apply_nc_calcsize(h: u64, proposed: Rect, returned: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return apply_nc(inout d.windows, h, proposed, returned);
+        });
+}
+
+@export("C")
+pub fn wwd_dwm_extended(h: u64, extended: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.index(h) ?? return false;
+            d.windows.items.at[i].info.extended = extended;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_client_decorated(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let w = d.windows.get(h);
+            return w.hwnd != 0 && w.csd();
+        });
+}
+
+@export("C")
+pub fn wwd_fullscreen(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let w = d.windows.get(h);
+            let s = d.current();
+            let b = w.bounds;
+            return w.shown() && w.style & 0xc0000000 == 0x80000000 && w.style & 0xc00000 != 0xc00000 && b.x == 0 && b.y == 0 && b.width as u32 == s.width && b.height as u32 == s.height;
+        });
+}
+
+@export("C")
+pub fn wwd_dispatch(m: Msg, now: u64) -> Call can(Alloc, LockLevel <= 1) {
+    return locked::[Call](idle(), |inout d| {
+            return dispatch(d.windows, m, now);
+        });
+}
+
+@export("C")
+pub fn wwd_hit_probe(m: Msg) -> Call can(Alloc, LockLevel <= 1) {
+    return locked::[Call](idle(), |inout d| {
+            return hit_probe(d.windows, m);
+        });
+}
+
+@export("C")
+pub fn wwd_resume_dispatch(initial: Call, probe: Call, hit: i64) -> Call can(Alloc, LockLevel <= 1) {
+    return locked::[Call](idle(), |inout d| {
+            return resume(d.windows, initial, probe, hit);
+        });
+}
+
+@export("C")
+pub fn wwd_change_notification(h: u64, tid: u64, show: bool) -> Call can(Alloc, LockLevel <= 1) {
+    return locked::[Call](idle(), |inout d| {
+            return change_call(inout d, h, tid, show);
+        });
+}
+
+@export("C")
+pub fn wwd_default_proc(m: Msg, inout r: Rect, inout native: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked::[i64](0, |inout d| {
+            return default_proc(inout d, m, inout r, inout native);
+        });
+}
+
+@export("C")
+pub fn wwd_gui_thread_info(tid: u64, inout out: Input) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            var v = d.windows.input;
+            let t = if tid == 0 {
+                d.windows.get(v.foreground).tid
+            } else {
+                tid
+            };
+            let q = d.queue(t) ?? return 1444;
+            if !d.queues.at[q].gui {
+                return 1444;
+            }
+            if d.windows.get(v.foreground).tid != t {
+                v.foreground = 0;
+            }
+            if d.windows.get(v.focus).tid != t {
+                v.focus = 0;
+            }
+            if d.windows.get(v.capture).tid != t {
+                v.capture = 0;
+            }
+            out = v;
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_enum_windows(parent: u64, tid: u64, buf: Buffer) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return 0;
+            var n = 0usize;
+            for i in 0usize..d.windows.z.len() {
+                let h = d.windows.z.as_slice()[i];
+                let w = d.windows.get(h);
+                if parent == 0 || parent == DESKTOP {
+                    if w.parent != 0 || (tid != 0 && tid != w.tid) {
+                        continue;
+                    }
+                } else if !d.windows.child(parent, h) {
+                    continue;
+                }
+                if n < out.len() / 8 {
+                    put64(out, n * 8, h);
+                }
+                n += 1;
+            }
+            return n;
+        });
+}
+
+@export("C")
+pub fn wwd_queue_empty() -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](true, |inout d| {
+            for i in 0usize..d.queues.len() {
+                if d.queues.at[i].pending() {
+                    return false;
+                }
+            }
+            for j in 0usize..d.windows.items.len() {
+                let w = d.windows.items.at[j].info;
+                if (d.windows.items.at[j].children_dirty || (w.wnd_proc != 0 && d.windows.items.at[j].paint.dirty())) && d.windows.visible(w.hwnd) {
+                    return false;
+                }
+            }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_wait_ready(status: u32, previous: bool, flags: u32) -> bool {
+    return status >> 16 != 0 && (previous || flags & 4 != 0 || status & 65535 != 0);
+}
+
+@export("C")
+pub fn wwd_known_folder_path(id: u32, buf: Buffer) -> usize {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    return folder(id, false, out, true);
+}
+
+@export("C")
+pub fn wwd_special_folder_path(id: u32, wide: bool, buf: Buffer) -> usize {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    return folder(id, true, out, wide);
+}
+
+@export("C")
+pub fn wwd_raw_device_info(dev: u64, cmd: u32, wide: bool, buf: Buffer, inout needed: u32) -> u32 {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return u32.MAX;
+    let n = device_info(dev, cmd, wide, out);
+    if n == u32.MAX {
+        return n;
+    }
+    needed = n;
+    if buf.ptr as usize == 0 {
+        return 0;
+    }
+    let stride = if cmd == 0x20000007 && wide {
+        2usize
+    } else {
+        1usize
+    };
+    if buf.len / stride < n as usize {
+        return u32.MAX;
+    }
+    return n;
+}
+
+@export("C")
+pub fn wwd_raw_device_list(cb: u32, buf: Buffer, inout count: u32) -> u32 {
+    if cb != 16 { return u32.MAX; }
+    count = 2;
+    if buf.ptr as usize == 0 {
+        return 0;
+    }
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return u32.MAX;
+    if out.len() < 32 {
+        return u32.MAX;
+    }
+    put64(out, 0, 0x1001);
+    put64(out, 8, 0);
+    put64(out, 16, 0x1002);
+    put64(out, 24, 1);
+    return 2;
+}
+
+@export("C")
+pub fn wwd_enum_display_devices_w(named: bool, index: u32, buf: Buffer) -> bool {
+    if named || index != 0 || buf.len < 840 {
+        return false;
+    }
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return false;
+    clear(out, 840);
+    put32(out, 0, 840);
+    let _ = ascii("\\\\.\\DISPLAY1", out, 4, true);
+    let _ = ascii("AluminOS Display", out, 68, true);
+    put32(out, 324, 5);
+    return true;
+}
+
+@export("C")
+pub fn wwd_key_name_w(lp: u32, buf: Buffer) -> usize {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    let n = key_name((lp >> 16) as u8, out);
+    if n > buf.len {
+        return 0;
+    }
+    return n / 2 - 1;
+}
+
+@export("C")
+pub fn wwd_vk_key_scan_w(ch: u16) -> i16 {
+    if ch >= 128 { return -1; }
+    if ch >= 97 && ch <= 122 {
+        return (ch - 32) as i16;
+    }
+    return ch as i16;
+}
+
+@export("C")
+pub fn wwd_vk_key_scan_a(ch: u8) -> i16 {
+    if ch >= 97 && ch <= 122 { return (ch - 32) as i16; }
+    if ch >= 65 && ch <= 90 {
+        return 256 | (ch as i16);
+    }
+    if ch == 32 || (ch >= 48 && ch <= 57) {
+        return ch as i16;
+    }
+    return -1;
+}
+
+@export("C")
+pub fn wwd_map_virtual_key_ex_w(code: u32) -> u32 { return code; }
+
+@export("C")
+pub fn wwd_to_unicode(vk: u32) -> u16 {
+    if vk >= 32 && vk <= 126 { return vk as u16; }
+    return 0;
+}
+
+@export("C")
+pub fn wwd_sys_color(i: i32) -> u32 { return color(i); }
+
+@export("C")
+pub fn wwd_sys_color_brush(i: i32) -> u64 { return 0x4b000000 | (((i as u32 as u64) & 255) << 4); }
+
+@export("C")
+pub fn wwd_user_object_descriptor(h: u64, fields: u32, buf: Buffer, inout needed: usize) -> u32 {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 87;
+    return descriptor(h, fields, out, inout needed);
+}
+
+@export("C")
+pub fn wwd_desktop_read_access(h: u64, valid: bool, desktop: bool, granted: u32) -> u32 {
+    if h == 0 || h == 0x51000001 || h == 0x550000e0 {
+        return 0;
+    }
+    if !valid || !desktop {
+        return 6;
+    }
+    if granted & 1 == 0 {
+        return 5;
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wwd_set_thread_desktop(h: u64, station: u64) -> u32 {
+    if h == 0x51000001 && station == 16 { return 0; }
+    return 50;
+}
+
+@export("C")
+pub fn wwd_open_input_desktop(flags: u32, inherit: u32, access: u32, station: u64) -> u64 {
+    if flags != 0 || inherit != 0 || access & ~0x020200c3u32 != 0 || station != 16 {
+        return 0;
+    }
+    return 0x51000001;
+}
+
+@export("C")
+pub fn wwd_variant_copy(src: Text, buf: Buffer, change: bool, vt: u16) -> u32 {
+    let s = src.read() ?? return 0x80070057;
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0x80070057;
+    if s.len() < 24 || out.len() < 24 {
+        return 0x80070057;
+    }
+    if change && ((s[0] as u16) | ((s[1] as u16) << 8)) != vt {
+        clear(out, 24);
+        put32(out, 0, vt as u32);
+    } else {
+        for i in 0usize..24usize {
+            out[i] = s[i];
+        }
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wwd_shell_execute_ex(wide: bool, inout error: u32) -> bool {
+    error = if wide { 2u32 } else { 50u32 };
+    return false;
+}
+
+@export("C")
+pub fn wwd_com_shell_create(inout object: u64) -> u32 {
+    object = 0;
+    return 0x80040111;
+}
+
+@export("C")
+pub fn wwd_sh_get_malloc(inout object: u64) -> u32 {
+    object = 0;
+    return 0x80004001;
+}
+
+@export("C")
+pub fn wwd_sh_create_item(inout object: u64) -> u32 {
+    object = 0;
+    return 0x80004001;
+}
+
+@export("C")
+pub fn wwd_sh_get_known_folder_item(inout object: u64) -> u32 {
+    object = 0;
+    return 0x80004001;
+}
+
+@export("C")
+pub fn wwd_sh_get_property_store_for_window(inout object: u64) -> u32 {
+    object = 0;
+    return 0x80004001;
+}
+
+@export("C")
+pub fn wwd_sh_parse_display_name(inout pidl: u64) -> u32 {
+    pidl = 0;
+    return 0x80004005;
+}
+
+@export("C")
+pub fn wwd_sh_get_special_folder_location(inout pidl: u64) -> u32 {
+    pidl = 0;
+    return 0x80004005;
+}
+
+@export("C")
+pub fn wwd_get_app_user_model_id(inout id: u64) -> u32 {
+    id = 0;
+    return 0x80004005;
+}
+
+@export("C")
+pub fn wwd_sh_query_user_notification_state(inout state: u32) -> u32 {
+    state = 5;
+    return 0;
+}
+
+@export("C")
+pub fn wwd_get_dlg_item_int(inout translated: i32) -> u32 {
+    translated = 0;
+    return 0;
+}
+
+@export("C")
+pub fn wwd_get_dlg_item_text(inout first: u16) -> u32 {
+    first = 0;
+    return 0;
+}
+
+@export("C")
+pub fn wwd_copy_icon(icon: u64) -> u64 { return icon; }
+
+@export("C")
+pub fn wwd_keyboard_layout() -> u64 { return 0x04090409; }
+
+@export("C")
+pub fn wwd_keyboard_layout_name(wide: bool, buf: Buffer) -> usize {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    return ascii("00000409", out, 0, wide);
+}
+
+@export("C")
+pub fn wwd_get_keyboard_state(buf: Buffer) -> bool {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return false;
+    if out.len() < 256 {
+        return false;
+    }
+    clear(out, 256);
+    return true;
+}
+
+@export("C")
+pub fn wwd_system_parameters_info(tid: u64, action: u32, buf: Buffer) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return false;
+            if action == 48 {
+                let s = d.output(tid);
+                if out.len() >= 16 {
+                    put64(out, 0, 0);
+                    put32(out, 8, s.width);
+                    put32(out, 12, s.height);
+                }
+                return true;
+            }
+            if action == 104 || action == 108 {
+                if out.len() >= 4 {
+                    put32(out, 0, 3);
+                }
+                return true;
+            }
+            return false;
+        });
+}
+
+@export("C")
+pub fn wwd_class_record(info: ClassInfo, name: u64, extended: bool, buf: Buffer) -> u32 {
+    if info.atom == 0 {
+        return 1411;
+    }
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 87;
+    let n = if extended {
+        80usize
+    } else {
+        72usize
+    };
+    if out.len() < n {
+        return 87;
+    }
+    clear(out, n);
+    if extended {
+        put32(out, 0, 80);
+        put32(out, 4, info.style);
+    } else {
+        put32(out, 0, info.style);
+    }
+    put64(out, 8, info.wnd_proc);
+    put64(out, 24, info.instance);
+    put64(out, 64, name);
+    return 0;
+}
+
+@export("C")
+pub fn wwd_get_window_info(tid: u64, h: u64, buf: Buffer) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return false;
+            if out.len() < 60 {
+                return false;
+            }
+            let w = d.windows.get(h);
+            let r = d.windows.screen(h) ?? return false;
+            let c = w.client();
+            let dpi = d.scale(tid);
+            clear(out, 60);
+            put32(out, 0, 60);
+            let coords = [r.left, r.top, r.right, r.bottom, c.left, c.top, c.right, c.bottom];
+            for i in 0usize..8usize {
+                put32(out, 4 + i * 4, scaled(coords[i], dpi, false) as u32);
+            }
+            put32(out, 36, w.style);
+            put32(out, 40, w.ex);
+            if d.windows.input.foreground == h {
+                put32(out, 44, 1);
+            }
+            out[58] = 1;
+            out[59] = 5;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_get_window_placement(buf: Buffer) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return false;
+            if out.len() < 44 {
+                return false;
+            }
+            put32(out, 0, 44);
+            put32(out, 4, 0);
+            put32(out, 8, 1);
+            put64(out, 28, 0);
+            put32(out, 36, d.native.width);
+            put32(out, 40, d.native.height);
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_get_clip_cursor() -> Rect { return rect(0, 0, 1920, 1080); }
+
+@export("C")
+pub fn wwd_get_cursor_info(buf: Buffer) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return false;
+            if out.len() < 24 {
+                return false;
+            }
+            put32(out, 4, 1);
+            put64(out, 8, 1);
+            put32(out, 16, d.cursor.pos.x as u32);
+            put32(out, 20, d.cursor.pos.y as u32);
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_get_pointer_type(id: u32, inout kind: u32) -> u32 {
+    if id != 1 { return 87; }
+    kind = 4;
+    return 0;
+}
+
+@export("C")
+pub fn wwd_message_time(now: u64) -> i32 { return (now / 1000000) as i32; }
+
+@export("C")
+pub fn wwd_create_dialog_param_w() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_is_dialog_message_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_insert_menu_item_w() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_load_cursor_from_file_w() -> u64 { return 0x5500_7F00; }
+
+@export("C")
+pub fn wwd_check_menu_item() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_create_dialog_indirect_param_a() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_create_icon_from_resource() -> u64 { return 0x5500_00F0; }
+
+@export("C")
+pub fn wwd_create_icon_from_resource_ex() -> u64 { return 0x5500_00F1; }
+
+@export("C")
+pub fn wwd_lookup_icon_id_from_directory_ex() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_delete_menu() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_destroy_cursor() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_dialog_box_indirect_param_a() -> i64 { return -1; }
+
+@export("C")
+pub fn wwd_dialog_box_indirect_param_w() -> i64 { return -1; }
+
+@export("C")
+pub fn wwd_dialog_box_param_a() -> i64 { return -1; }
+
+@export("C")
+pub fn wwd_enable_menu_item() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_end_dialog() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_enum_clipboard_formats() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_get_clipboard_format_name_a() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_get_menu_item_info_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_get_shell_window() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_insert_menu_w() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_is_window_unicode() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_is_zoomed() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_map_dialog_rect() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_set_dlg_item_int() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_set_dlg_item_text_a() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_get_double_click_time() -> u32 { return 500; }
+
+@export("C")
+pub fn wwd_get_caret_blink_time() -> u32 { return 530; }
+
+@export("C")
+pub fn wwd_get_message_extra_info() -> i64 { return 0; }
+
+@export("C")
+pub fn wwd_in_send_message() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_in_send_message_ex() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_reply_message() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_get_class_long_ptr_w() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_set_class_long_ptr_w() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_get_class_word() -> u16 { return 0; }
+
+@export("C")
+pub fn wwd_is_iconic() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_animate_window() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_close_gesture_info_handle() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_close_touch_input_handle() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_create_caret() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_destroy_caret() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_set_caret_pos() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_show_caret() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_destroy_icon() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_load_image_w() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_create_synthetic_pointer_device() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_inject_synthetic_pointer_input() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_flash_window_ex() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_get_clipboard_format_name_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_get_clipboard_sequence_number() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_get_open_clipboard_window() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_get_dlg_item() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_get_gesture_info() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_set_gesture_config() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_get_layered_window_attributes() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_update_layered_window() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_get_pointer_frame_touch_info() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_get_system_menu() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_set_menu_item_info_w() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_track_popup_menu() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_get_touch_input_info() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_register_touch_window() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_get_window_rgn() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_message_beep() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_print_window() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_register_power_setting_notification() -> u64 { return 0x5100_0002; }
+
+@export("C")
+pub fn wwd_unregister_power_setting_notification() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_send_input() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_set_win_event_hook() -> u64 { return 0x5100_0003; }
+
+@export("C")
+pub fn wwd_unhook_win_event() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_set_windows_hook_ex_w() -> u64 { return 0x5100_0004; }
+
+@export("C")
+pub fn wwd_unhook_windows_hook_ex() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_draw_icon_ex() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_flash_window() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_get_cursor() -> u64 { return 0x1001; }
+
+@export("C")
+pub fn wwd_load_image_a() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_register_device_notification_a() -> u64 { return 0x4600_0001; }
+
+@export("C")
+pub fn wwd_shutdown_block_reason_create() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_imm_create_context() -> u64 { return 0x4700_0001; }
+
+@export("C")
+pub fn wwd_imm_destroy_context() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_imm_set_conversion_status() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_drag_query_file_a() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_sh_app_bar_message() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_sh_open_with_dialog() -> i32 { return 0x80004001u32 as i32; }
+
+@export("C")
+pub fn wwd_comm_dlg_extended_error() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_get_open_file_name_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_get_save_file_name_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_is_user_an_admin() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_init_common_controls_ex() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_shell_execute_w() -> u64 { return 2; }
+
+@export("C")
+pub fn wwd_sh_get_stock_icon_info() -> i32 { return 0x80004001u32 as i32; }
+
+@export("C")
+pub fn wwd_sh_open_folder_and_select_items() -> i32 { return 0x80004001u32 as i32; }
+
+@export("C")
+pub fn wwd_shell_notify_icon_w() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_set_current_process_explicit_app_user_model_id() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_object_name_hash(name: Text, desktop: bool, station: u64, inout hash: u64) -> u32 {
+    let s = name.read() ?? return 123;
+    return validate_name(s, desktop, station, inout hash);
+}
+
+@export("C")
+pub fn wwd_service_station_name(pid: u32, h: u64, buf: Buffer) -> usize {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    return service_name(pid, h, out);
+}
+
+@export("C")
+pub fn wwd_object_commit(id: u64, name: Text, acl: Text) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            let s = name.read() ?? return 123;
+            let a = acl.read() ?? return 87;
+            return d.objects.create(id, s, a);
+        });
+}
+
+@export("C")
+pub fn wwd_object_forget(id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            return d.objects.forget(id);
+        });
+}
+
+@export("C")
+pub fn wwd_object_name(h: u64, id: u64, buf: Buffer) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return 0;
+            if h == 16 {
+                return copy_name("WinSta0", out);
+            }
+            if h == 0x51000001 {
+                return copy_name("Default", out);
+            }
+            return d.objects.name(id, out);
+        });
+}
+
+@export("C")
+pub fn wwd_object_security(id: u64, rights: u32, fields: u32, buf: Buffer, inout needed: usize) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            var ptr = buf.ptr;
+            let out = output(ptr, buf.len) ?? return 87;
+            return d.objects.read(id, rights, fields, out, inout needed);
+        });
+}
+
+@export("C")
+pub fn wwd_set_object_security(h: u64, id: u64, rights: u32, owner: Text, acl: Text, set_acl: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            if h == 16 || h == 0x51000001 {
+                return 5;
+            }
+            let sid = owner.read() ?? return 1307;
+            let a = acl.read() ?? return 87;
+            return d.objects.write(id, rights, sid, a, set_acl);
+        });
+}
+
+@export("C")
+pub fn wwd_get_thread_desktop() -> u64 { return 0x51000001; }
+
+@export("C")
+pub fn wwd_open_desktop_a() -> u64 { return 0x550000e0; }
+
+@export("C")
+pub fn wwd_desktop_window() -> u64 { return DESKTOP; }
+
+@export("C")
+pub fn wwd_set_active_window(h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let old = d.windows.input.foreground;
+            if !d.windows.set_input(h, 0) {
+                return 0;
+            }
+            return old;
+        });
+}
+
+@export("C")
+pub fn wwd_get_menu() -> u64 { return 0; }
+
+@export("C")
+pub fn wwd_set_cursor(h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            d.cursor.handle = h;
+            return h;
+        });
+}
+
+@export("C")
+pub fn wwd_show_cursor(show: bool) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](1, |inout d| {
+            if show {
+                d.cursor.count = saturating_add(d.cursor.count, 1);
+            } else {
+                d.cursor.count = saturating_sub(d.cursor.count, 1);
+            }
+            return 1;
+        });
+}
+
+@export("C")
+pub fn wwd_load_cursor() -> u64 { return 1; }
+
+@export("C")
+pub fn wwd_monitor_from_point(tid: u64, p: Point, flags: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            let s = d.output(tid);
+            if flags == 1 || flags == 2 || rect(0, 0, s.width as i32, s.height as i32).contains(p) {
+                return 1;
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_monitor_from_window(tid: u64, h: u64, flags: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| {
+            if flags == 1 || flags == 2 || h == DESKTOP {
+                return 1;
+            }
+            let s = d.output(tid);
+            let p = d.windows.origin(h) ?? return 0;
+            let r = d.windows.get(h).client().offset(p.x, p.y);
+            let dpi = d.scale(tid);
+            let area = rect(scaled(r.left, dpi, false), scaled(r.top, dpi, false), scaled(r.right, dpi, false), scaled(r.bottom, dpi, false));
+            if area.cut(rect(0, 0, s.width as i32, s.height as i32)).empty() {
+                return 0;
+            }
+            return 1;
+        });
+}
+// A result of 2 requests another event wait outside the lock.
+@export("C")
+pub fn wwd_get_message(tid: u64, f: Filter, now: u64, inout out: Msg) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](-1, |inout d| {
+            var filter = f;
+            filter.flags = 1;
+            let q = d.queue(tid) ?? return -1;
+            if !d.queues.at[q].gui {
+                return -1;
+            }
+            if !d.peek(tid, filter, now, inout out) {
+                return 2;
+            }
+            out = scale_message(out, d.scale(tid));
+            if out.code == 18 {
+                return 0;
+            }
+            return 1;
+        });
+}
+
+@export("C")
+pub fn wwd_get_last_input_info(now: u64, buf: Buffer) -> u32 {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 87;
+    if out.len() < 8 {
+        return 87;
+    }
+    put32(out, 4, (now / 1000000) as u32);
+    return 0;
+}
+
+@export("C")
+pub fn wwd_key_name_a(lp: u32, buf: Buffer) -> usize {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    if out.len() < 2 {
+        return 0;
+    }
+    let ch = map_key(lp >> 16, 1);
+    out[0] = 0;
+    if ch < 33 || ch > 126 {
+        return 0;
+    }
+    out[0] = ch as u8;
+    out[1] = 0;
+    return 1;
+}
+
+@export("C")
+pub fn wwd_decode_text(src: Text, wide: bool, buf: Buffer) -> usize can(Alloc) {
+    let s = src.read() ?? return 0;
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    var v = Vec::[u8].new();
+    defer (move v).dispose();
+    if !decode(s, wide, inout v) {
+        return 0;
+    }
+    return encode(v.as_slice(), false, out);
+}
+
+@export("C")
+pub fn wwd_encode_text(src: Text, wide: bool, buf: Buffer) -> usize {
+    let s = src.read() ?? return 0;
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return 0;
+    return encode(s, wide, out);
+}
+
+@export("C")
+pub fn wwd_register_class_record(pid: u32, tid: u64, record: Text, extended: bool, name: Text, wide: bool, inout error: u32) -> u16 can(Alloc, LockLevel <= 1) {
+    return locked::[u16](0, |inout d| {
+            error = 87;
+            let wc = record.read() ?? return 0;
+            if wc.len() < 72 || read64(wc, 64) == 0 {
+                return 0;
+            }
+            let s = name.read() ?? return 0;
+            var v = Vec::[u8].new();
+            defer (move v).dispose();
+            let limit = if wide {
+                512usize
+            } else {
+                256usize
+            };
+            if !decode(s[..min(s.len(), limit)], wide, inout v) {
+                return 0;
+            }
+            let offset = if extended {
+                4usize
+            } else {
+                0usize
+            };
+            let info = ClassInfo {
+                style: read32(wc, offset), wnd_proc: read64(wc, 8), instance: read64(wc, 24), ..default
+            };
+            return d.register(pid, tid, v.as_slice(), info, inout error);
+        });
+}
+
+@export("C")
+pub fn wwd_create_struct(c: Create, param: u64, instance: u64, title: u64, class_arg: u64, buf: Buffer) -> bool {
+    var ptr = buf.ptr;
+    let out = output(ptr, buf.len) ?? return false;
+    return create_struct(c, param, instance, title, class_arg, out);
+}
+
+@export("C")
+pub fn wwd_create_callback(h: u64, nc: bool, cs: u64) -> Call can(Alloc, LockLevel <= 1) {
+    return locked::[Call](idle(), |inout d| {
+            return dispatch(d.windows, message(h, if nc {
+                129u32
+            } else {
+                1u32
+            }, 0, cs), 0);
+        });
+}
+
+@export("C")
+pub fn wwd_register_raw_input_devices(pid: u32, records: Text, count: u32, stride: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let s = records.read() ?? return false;
+            if stride < 16 || records.ptr as usize == 0 || count as usize > s.len() / (stride as usize) {
+                return false;
+            }
+            for i in 0usize..count as usize {
+                let b = i * (stride as usize);
+                if !d.register_raw(pid, read16(s, b), read16(s, b + 2), read32(s, b + 4), read64(s, b + 8)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_enable_window(h: u64, enable: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let w = d.windows.get(h);
+            var style = w.style;
+            if enable {
+                style &= ~0x08000000;
+            } else {
+                style |= 0x08000000;
+            }
+            if style != w.style {
+                let _ = d.windows.set_long(h, -16, style as u64);
+            }
+            return w.style & 0x08000000 != 0;
+        });
+}
+
+@export("C")
+pub fn wwd_is_window_enabled(h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let w = d.windows.get(h);
+            return h == DESKTOP || (w.hwnd != 0 && w.style & 0x08000000 == 0);
+        });
+}
+
+@export("C")
+pub fn wwd_window_process(h: u64, inout pid: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout d| {
+            let w = d.windows.get(h);
+            if w.hwnd == 0 {
+                return 0;
+            }
+            pid = w.pid;
+            return w.tid as u32;
+        });
+}
+
+@export("C")
+pub fn wwd_send_message(m: Msg) -> Call can(Alloc, LockLevel <= 1) {
+    return locked::[Call](idle(), |inout d| {
+            let w = d.windows.get(m.hwnd);
+            return Call {
+                msg: m, proc: w.wnd_proc, dpi: w.dpi, ..default
+            };
+        });
+}
+
+@export("C")
+pub fn wwd_finish_change(h: u64, repaint: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.index(h) ?? return false;
+            if repaint && d.windows.visible(h) {
+                let r = d.windows.get(h).client();
+                return d.windows.items.at[i].paint.change(r, r, true, true, true);
+            }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_dpi_for_monitor() -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](96, |inout d| {
+            return d.dpi;
+        });
+}
+
+@export("C")
+pub fn wwd_get_process_dpi_awareness(pid: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](-1, |inout d| {
+            return awareness(d.context(pid, 0));
+        });
+}
+
+@export("C")
+pub fn wwd_set_process_dpi_awareness(pid: u32, value: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0x8007000e, |inout d| {
+            if value > 2 {
+                return 0x80070057;
+            }
+            let i = d.admit(pid) ?? return 0x8007000e;
+            if d.processes.as_slice()[i].context != 0 {
+                return 0x80070005;
+            }
+            d.processes.as_mut_slice()[i].context = -1 - (value as i32);
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wwd_get_message_pos() -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout d| {
+            return d.cursor.pos.pack() as u32;
+        });
+}
+
+@export("C")
+pub fn wwd_send_message_timeout(inout result: u64) -> bool {
+    result = 0;
+    return true;
+}
+
+@export("C")
+pub fn wwd_send_notify_message() -> bool { return true; }
+
+@export("C")
+pub fn wwd_register_pointer_device_notifications(h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](8, |inout d| {
+            if h != DESKTOP && d.windows.get(h).hwnd == 0 {
+                return 1400;
+            }
+            return 50;
+        });
+}
+
+@export("C")
+pub fn wwd_window_text_w(h: u64, class_name: bool, dst: Buffer, inout error: u32) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout d| {
+            error = 87;
+            var ptr = dst.ptr;
+            let out = output(ptr, dst.len) ?? return 0;
+            let capacity = dst.len / 2;
+            if capacity > 0 {
+                out[0] = 0;
+                out[1] = 0;
+            }
+            error = 1400;
+            let i = d.windows.index(h) ?? return 0;
+            error = 0;
+            let bytes = if class_name {
+                encode(d.windows.items.at[i].name.as_slice(), true, out)
+            } else {
+                encode(d.windows.items.at[i].title.as_slice(), true, out)
+            };
+            let units = bytes / 2 - 1;
+            if capacity == 0 { return units; }
+            let n = min(units, capacity - 1);
+            out[2 * n] = 0;
+            out[2 * n + 1] = 0;
+            return n;
+        });
+}
+
+fn manager[T](id: u64, failure: T, f: inout scoped fn(inout Desktop) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    if id == 0 { return locked::[T](failure, |inout d| { return f(inout d); }); }
+    return access::[T](id, failure, |inout d| { return f(inout d); });
+}
+
+@export("C")
+pub fn wwd_manager_new() -> u64 can(Alloc, LockLevel <= 1) { return acquire(); }
+@export("C")
+pub fn wwd_manager_drop(id: u64) can(Alloc, LockLevel <= 1) { release(id); }
+
+@export("C")
+pub fn wwd_sync_info(info: Info) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| { return sync_info(inout d, info); });
+}
+@export("C")
+pub fn wwd_reserve_hwnd(hwnd: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| { return d.windows.reserve_hwnd(hwnd); });
+}
+
+@export("C")
+pub fn wwd_manager_register(id: u64, pid: u32, name: Slice[u8], info: ClassInfo) -> u16 can(Alloc, LockLevel <= 1) {
+    return manager::[u16](id, 0, |inout d| { if d.windows.class_index(pid, 0, name) != None { return 0; } return d.windows.register(pid, name, info); });
+}
+
+@export("C")
+pub fn wwd_manager_class(id: u64, pid: u32, atom: u16, name: Slice[u8]) -> u16 can(Alloc, LockLevel <= 1) {
+    return manager::[u16](id, 0, |inout d| { let i = d.windows.class_index(pid, atom, name) ?? return 0; return d.windows.classes.at[i].info.atom; });
+}
+
+@export("C")
+pub fn wwd_manager_unregister(id: u64, pid: u32, atom: u16, name: Slice[u8]) -> u32 can(Alloc, LockLevel <= 1) {
+    return manager::[u32](id, 8, |inout d| { return d.windows.unregister(pid, atom, name); });
+}
+
+@export("C")
+pub fn wwd_manager_create(id: u64, h: u64, c: Create, name: Slice[u8], title: Slice[u8]) -> Info can(Alloc, LockLevel <= 1) {
+    return manager::[Info](id, empty_info(), |inout d| { if !d.ensure_queue(c.pid, c.tid) { return empty_info(); }
+            let dpi = d.context(c.pid, c.tid);
+            let handle = d.windows.create_at(h, c, name, title, dpi);
+            return d.windows.get(handle); });
+}
+
+@export("C")
+pub fn wwd_manager_name(id: u64, h: u64, dst: MutSlice[u8]) -> usize can(Alloc, LockLevel <= 1) {
+    return manager::[usize](id, 0, |inout d| { let i = d.windows.index(h) ?? return 0; return copy_name(d.windows.items.at[i].name.as_slice(), dst); });
+}
+
+@export("C")
+pub fn wwd_manager_sync(id: u64, w: Info, title: Slice[u8]) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { if id != 0 {
+                if let Some(q) = d.queue(w.tid) {
+                    if d.queues.at[q].pid == u32.MAX { d.queues.at[q].pid = w.pid; }
+                }
+            }
+            if !sync_info(inout d, w) { return false; }
+            let i = d.windows.index(w.hwnd) ?? return false;
+            if equal(d.windows.items.at[i].title.as_slice(), title, false) { return true; }
+            return assign(inout d.windows.items.at[i].title, title); });
+}
+
+@export("C")
+pub fn wwd_manager_find(id: u64, parent: u64, after: u64, atom: u16, name: Slice[u8], title: Slice[u8], match_title: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { return d.windows.find(parent, after, atom, name, title, match_title); });
+}
+
+@export("C")
+pub fn wwd_manager_reorder(id: u64, h: u64, after: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { return d.windows.reorder(h, after); });
+}
+
+@export("C")
+pub fn wwd_manager_reverse(id: u64, native: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { return d.windows.reverse(native); });
+}
+
+@export("C")
+pub fn wwd_manager_child(id: u64, parent: u64, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { return d.windows.child(parent, h); });
+}
+
+@export("C")
+pub fn wwd_manager_ancestor(id: u64, h: u64, flags: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { return d.windows.ancestor(h, flags); });
+}
+
+@export("C")
+pub fn wwd_manager_visible(id: u64, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { return d.windows.visible(h); });
+}
+
+@export("C")
+pub fn wwd_manager_presenter(id: u64, h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { return d.windows.presenter(h); });
+}
+
+@export("C")
+pub fn wwd_manager_layout(id: u64, h: u64) -> Layout can(Alloc, LockLevel <= 1) {
+    return manager::[Layout](id, empty_layout(), |inout d| { return d.windows.layout(h); });
+}
+
+@export("C")
+pub fn wwd_manager_screen(id: u64, h: u64, inout area: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { area = d.windows.screen(h) ?? return false; return true; });
+}
+
+@export("C")
+pub fn wwd_manager_translation(id: u64, src: u64, dst: u64, inout delta: Point) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { delta = d.windows.translation(src, dst) ?? return false; return true; });
+}
+
+@export("C")
+pub fn wwd_manager_keyboard_target(id: u64, root: u64, focus: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { d.windows.input.focus = focus; d.windows.clear_hidden(); return d.keyboard_target(root); });
+}
+
+@export("C")
+pub fn wwd_manager_pointer_target(id: u64, root: u64, capture: u64, pt: Point, inout local: Point) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { var h = capture;
+            if h != root && !d.windows.child(root, h) { h = d.windows.hit(root, pt); }
+            local = pt.minus(d.windows.origin(h) ?? point(0, 0));
+            return h; });
+}
+
+@export("C")
+pub fn wwd_manager_hit(id: u64, foreground: u64, pt: Point) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { d.windows.input.foreground = foreground; return d.windows.hit(0, pt); });
+}
+
+@export("C")
+pub fn wwd_manager_capture(id: u64, h: u64, inout input: Input) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { if h != 0 && d.windows.index(h) == None { return 0; }
+            let old = input.capture;
+            input.capture = h;
+            d.windows.input = input;
+            return old; });
+}
+
+@export("C")
+pub fn wwd_manager_clear_input(id: u64, h: u64, input: Input) -> Input can(Alloc, LockLevel <= 1) {
+    return manager::[Input](id, input, |inout d| { var v = input;
+            if h == v.foreground || d.windows.child(h, v.foreground) { v.foreground = 0; }
+            if h == v.focus || d.windows.child(h, v.focus) { v.focus = 0; }
+            if h == v.capture || d.windows.child(h, v.capture) { v.capture = 0; }
+            d.windows.input = v;
+            return v; });
+}
+
+@export("C")
+pub fn wwd_manager_retire(id: u64, h: u64, pid: u32, tid: u64) -> usize can(Alloc, LockLevel <= 1) {
+    return manager::[usize](id, 0, |inout d| { if h != 0 { return d.retire(h, 0, 0); }
+            retire_records(inout d, pid, tid);
+            return 0; });
+}
+
+@export("C")
+pub fn wwd_manager_release(id: u64) -> Release can(Alloc, LockLevel <= 1) {
+    return manager::[Release](id, Release { ..default }, |inout d| { return d.windows.released.remove(0) ?? Release { ..default }; });
+}
+
+@export("C")
+pub fn wwd_manager_queue(id: u64, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { return d.queue(tid) != None || d.ensure_queue(u32.MAX, tid); });
+}
+
+@export("C")
+pub fn wwd_manager_post(id: u64, tid: u64, m: Msg, require_queue: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return manager::[u32](id, 8, |inout d| { var t = tid;
+            if !require_queue {
+                if t == 0 { t = u64.MAX; }
+                if d.queue(t) == None && !d.ensure_queue(u32.MAX, t) { return 8; }
+            }
+            let i = d.queue(t) ?? return 1444;
+            if !d.queues.at[i].gui { return 1444; }
+            if m.code == 18 { d.queues.at[i].post_quit(m.wparam as i32); return 0; }
+            return d.queues.at[i].post(m, false); });
+}
+
+@export("C")
+pub fn wwd_manager_pending(id: u64, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { return pending(d, tid); });
+}
+
+@export("C")
+pub fn wwd_manager_peek(id: u64, tid: u64, filter: Filter, cursor: Point, inout out: Msg) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { return peek(inout d, tid, filter, cursor, inout out); });
+}
+
+@export("C")
+pub fn wwd_manager_paint(id: u64, h: u64, r: Rect, whole: bool, add: bool, erase: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { let i = d.windows.index(h) ?? return false;
+            let full = d.windows.get(h).client();
+            return d.windows.items.at[i].paint.change(full, r, whole, add, erase); });
+}
+
+@export("C")
+pub fn wwd_manager_damage(id: u64, h: u64, take: bool) -> Damage can(Alloc, LockLevel <= 1) {
+    return manager::[Damage](id, clean(), |inout d| { let i = d.windows.index(h) ?? return clean();
+            let result = d.windows.items.at[i].paint.damage();
+            if take { d.windows.items.at[i].paint.clear(); }
+            return result; });
+}
+
+@export("C")
+pub fn wwd_manager_paint_status(id: u64, tid: u64, mark: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return manager::[u32](id, 0, |inout d| { var bits = 0u32;
+            for i in 0usize..d.windows.items.len() {
+                let w = d.windows.items.at[i].info;
+                if tid != 0 && w.tid != tid { continue; }
+                if w.wnd_proc == 0 || !d.windows.items.at[i].paint.dirty() || !d.windows.visible(w.hwnd) { continue; }
+                bits |= 0x200000;
+                if d.windows.items.at[i].paint.fresh {
+                    bits |= 32;
+                    if mark { d.windows.items.at[i].paint.fresh = false; }
+                }
+            }
+            return bits; });
+}
+
+@repr(C)
+pub struct KeyBytes { pub values: [u8; 256] }
+
+@export("C")
+pub fn wwd_manager_set_key(id: u64, vk: u8, down: bool) -> KeyBytes can(Alloc, LockLevel <= 1) {
+    return manager::[KeyBytes](id, KeyBytes { values: [0u8; 256] }, |inout d| {
+            d.keys.set(vk, down);
+            return KeyBytes { values: d.keys.states };
+        });
+}
+
+@export("C")
+pub fn wwd_manager_key(id: u64, vk: u8) -> u8 can(Alloc, LockLevel <= 1) {
+    return manager::[u8](id, 0, |inout d| { return d.keys.states[vk as usize]; });
+}
+
+@export("C")
+pub fn wwd_manager_modifiers(id: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { return d.keys.modifiers(); });
+}
+
+@export("C")
+pub fn wwd_manager_push_raw(id: u64, p: Packet) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| { return d.raw.remember(p); });
+}
+
+@export("C")
+pub fn wwd_manager_raw(id: u64, h: u64, inout p: Packet) -> bool can(Alloc, LockLevel <= 1) {
+    return manager::[bool](id, false, |inout d| { p = d.raw.get(1, h) ?? return false; return true; });
+}
+
+@export("C")
+pub fn wwd_manager_delta(id: u64, by: Point, take: bool) -> Point can(Alloc, LockLevel <= 1) {
+    return manager::[Point](id, point(0, 0), |inout d| { let prev = d.raw.delta;
+            d.raw.delta = if take { point(0, 0) } else { point(saturating_add(prev.x, by.x), saturating_add(prev.y, by.y)) };
+            return prev; });
+}
+
+@export("C")
+pub fn wwd_encode_packet(p: Packet, header: bool, dst: MutSlice[u8]) -> usize {
+    return p.encode(header, dst);
+}
+
+@export("C")
+pub fn wwd_mode_for(native: Size, active: Size, index: u32) -> Size {
+    return mode(native, active, index);
+}
+
+@export("C")
+pub fn wwd_info_client(w: Info) -> Rect {
+    return w.client();
+}
+
+@export("C")
+pub fn wwd_info_csd(w: Info) -> bool {
+    return w.csd();
+}
+
+@export("C")
+pub fn wwd_info_fullscreen(w: Info, s: Size) -> bool {
+    let b = w.bounds;
+    return w.shown() && w.style & 0xc0000000 == 0x80000000 && w.style & 0xc00000 != 0xc00000 && b.x == 0 && b.y == 0 && b.width as u32 == s.width && b.height as u32 == s.height;
+}
+
+@export("C")
+pub fn wwd_nc_insets(p: Rect, r: Rect) -> Rect {
+    return rect(min(0, saturating_sub(p.left, r.left)), min(0, saturating_sub(p.top, r.top)), max(0, saturating_sub(p.right, r.right)), max(0, saturating_sub(p.bottom, r.bottom)));
+}
+
+@export("C")
+pub fn wwd_timer_status(tid: u64, now: u64, mark: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout d| { let i = d.queue(tid) ?? return 0; return d.queues.at[i].timer_status(now, mark); });
+}
+
+@export("C")
+pub fn wwd_peek_timer(tid: u64, h: u64, now: u64, remove: bool, inout out: Msg) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| { let i = d.queue(tid) ?? return false; return d.queues.at[i].due(h, now, remove, inout out); });
+}
+
+@export("C")
+pub fn wwd_retire_timers(h: u64, tid: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| { if h == 0 && tid == 0 { return false; }
+            for i in 0usize..d.queues.len() {
+                if h != 0 || d.queues.at[i].tid == tid { d.queues.at[i].retire_timers(h, h == 0); }
+            }
+            return true; });
+}
+
+@export("C")
+pub fn wwd_keyboard_snapshot(dst: MutSlice[u8]) -> bool can(Alloc, LockLevel <= 1) {
+    if dst.len() < 256 { return false; }
+    let snapshot = locked::[KeyBytes](KeyBytes { values: [0u8; 256] }, |inout d| {
+            return KeyBytes { values: d.keys.states };
+        });
+    for i in 0usize..256usize { dst[i] = snapshot.values[i]; }
+    return true;
+}
+
+@export("C")
+pub fn wwd_set_keyboard_state(src: Slice[u8]) -> bool can(Alloc, LockLevel <= 1) {
+    if src.len() < 256 { return false; }
+    return locked::[bool](false, |inout d| {
+            for i in 0usize..256usize { d.keys.states[i] = src[i]; }
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_reset_mm() can(Alloc, LockLevel <= 1) { reset_mm(); }
+
+@export("C")
+pub fn wwd_mm_period(ms: u32, begin: bool) -> u32 can(Alloc, LockLevel <= 1) { return period(ms, begin); }
+
+@export("C")
+pub fn wwd_mm_schedule(pid: u32, delay: u32, cb: u64, flags: u32, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return schedule(pid, delay, cb, flags, now);
+}
+
+@export("C")
+pub fn wwd_mm_cancel(id: u32) -> u32 can(Alloc, LockLevel <= 1) { return cancel(id); }
+
+@export("C")
+pub fn wwd_mm_poll(now: u64) -> Notification can(Alloc, LockLevel <= 1) { return poll(now); }
+
+@export("C")
+pub fn wwd_visible_style(style: u32) -> bool { return style & VISIBLE != 0; }
+
+@export("C")
+pub fn wwd_show_style(style: u32, show: bool) -> u32 {
+    if show { return style | VISIBLE; }
+    return style & ~VISIBLE;
+}
+
+@export("C")
+pub fn wwd_empty_rect(r: Rect) -> bool { return r.empty(); }
+
+@export("C")
+pub fn wwd_contains(r: Rect, p: Point) -> bool { return r.contains(p); }
+
+@export("C")
+pub fn wwd_equal_rect(a: Rect, b: Rect) -> bool {
+    return a.left == b.left && a.right == b.right && a.top == b.top && a.bottom == b.bottom;
+}
+
+@export("C")
+pub fn wwd_inflate_rect(r: Rect, x: i32, y: i32) -> Rect {
+    return rect(saturating_sub(r.left, x), saturating_sub(r.top, y), saturating_add(r.right, x), saturating_add(r.bottom, y));
+}
+
+@export("C")
+pub fn wwd_acl(rights: u32, dst: MutSlice[u8]) -> bool {
+    if dst.len() < 28 { return false; }
+    var buf = [0u8; 72];
+    var n = 0usize;
+    if descriptor(16, 4, buf.as_mut_slice(), inout n) != 0 { return false; }
+    for i in 0usize..28usize { dst[i] = buf[44 + i]; }
+    put32(dst, 12, rights);
+    return true;
+}
+
+@export("C")
+pub fn wwd_descriptor(acl: Slice[u8], fields: u32, dst: MutSlice[u8]) -> u32 {
+    if fields == 0 { return 87; }
+    if fields & ~0x17u32 != 0 { return 50; }
+    var n = 0usize;
+    let rc = descriptor(16, (fields & 3) | 16, dst, inout n);
+    if rc != 0 || fields & 4 == 0 { return rc; }
+    if dst.len() - n < acl.len() { return 122; }
+    dst[2] = 4;
+    dst[16] = 44;
+    for i in 0usize..acl.len() { dst[44 + i] = acl[i]; }
+    return 0;
+}
+
+@export("C")
+pub fn wwd_manager_list(id: u64, pid: u32, tid: u64, parent: u64, out: MutSlice[u8]) -> usize can(Alloc, LockLevel <= 1) {
+    return manager::[usize](id, 0, |inout d| {
+            var count = 0usize;
+            for i in 0usize..d.windows.items.len() {
+                let w = d.windows.items.at[i].info;
+                if (pid != 0 && w.pid == pid) || (tid != 0 && w.tid == tid) || (parent != 0 && d.windows.child(parent, w.hwnd)) {
+                    if count < out.len() / 8 { put64(out, count * 8, w.hwnd); }
+                    count += 1;
+                }
+            }
+            return count;
+        });
+}
+
+@export("C")
+pub fn wwd_pointer_device_count() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_pointer_error(device: bool) -> u32 { if device { return 6; } return 232; }
+
+@export("C")
+pub fn wwd_auto_rotation_state() -> u32 { return 64; }
+
+@export("C")
+pub fn wwd_keybd_event(vk: u8, flags: u32) can(Alloc, LockLevel <= 1) {
+    let _ = locked::[bool](false, |inout d| { d.keys.set(vk, flags & 2 == 0); return true; });
+}
+
+@export("C")
+pub fn wwd_load_accelerators(pid: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout d| { return d.accelerator(pid, 0, false); });
+}
+
+@export("C")
+pub fn wwd_destroy_accelerator_table(pid: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| { return d.accelerator(pid, h, true) != 0; });
+}
+
+@export("C")
+pub fn wwd_activate_keyboard_layout(hkl: u64) -> u64 { return hkl; }
+
+@export("C")
+pub fn wwd_imm_get_conversion_status(inout conv: u32, inout sent: u32) -> i32 {
+    conv = 0;
+    sent = 0;
+    return 1;
+}
+
+@export("C")
+pub fn wwd_imm_candidate_count(inout count: u32) -> u32 {
+    count = 0;
+    return 0;
+}
+
+@export("C")
+pub fn wwd_get_icon_info(dst: MutSlice[u8]) -> u32 {
+    if dst.len() >= 32 { clear(dst, 32); }
+    return 0;
+}
+
+@export("C")
+pub fn wwd_notify_win_event() {}
+
+@export("C")
+pub fn wwd_set_sys_colors() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_unload_keyboard_layout() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_set_window_placement() -> u32 { return 1; }
+
+@export("C")
+pub fn wwd_broadcast_system_message_w() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_call_next_hook_ex() -> i64 { return 0; }
+
+@export("C")
+pub fn wwd_allow_set_foreground_window() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_attach_thread_input() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_draw_state_w() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_exit_windows_ex() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_initialize_touch_injection() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_inject_touch_input() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_set_layered_window_attributes() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_set_window_rgn() -> i32 { return 1; }
+
+@export("C")
+pub fn wwd_imm_get_candidate_list_w() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_imm_set_composition_string_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_translate_accelerator_w() -> i32 { return 0; }
+
+@export("C")
+pub fn wwd_display_config_set_device_info() -> i32 { return 50; }
+
+@export("C")
+pub fn wwd_imm_get_ime_file_name_a() -> u32 { return 0; }
+
+@export("C")
+pub fn wwd_control(id: u64, h: u64, msg: u32, w: u64, l: u64, area: Rect, src: Slice[u16], dst: MutSlice[u16]) -> ControlReply can(Alloc, LockLevel <= 1) {
+    return manager::[ControlReply](id, blank(), |inout d| {
+            if let Some(i) = d.windows.index(h) {
+                var reply = d.windows.items.at[i].control.message(msg, w, l, area, src, dst);
+                if reply.redraw && d.windows.items.at[i].info.parent != 0 {
+                    let root = d.windows.ancestor(h, 2);
+                    if let Some(k) = d.windows.index(root) {
+                        reply.immediate = msg == 0x102 || msg == 15;
+                        reply.wake = !d.windows.items.at[k].children_dirty && d.windows.items.at[k].info.shown();
+                        d.windows.items.at[k].children_dirty = true;
+                    }
+                }
+                return reply;
+            }
+            return blank();
+        });
+}
+
+// Claim before drawing so changes made during a frame remain pending.
+@export("C")
+pub fn wwd_take_children(id: u64, h: u64, tid: u64, after: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return manager::[u64](id, 0, |inout d| {
+            let target = if h == 0 { 0u64 } else { d.windows.ancestor(h, 2) };
+            var next = 0u64;
+            for i in 0usize..d.windows.items.len() {
+                if !d.windows.items.at[i].children_dirty { continue; }
+                let w = d.windows.items.at[i].info;
+                if !w.shown() || w.hwnd <= after { continue; }
+                if h != 0 && w.hwnd != target { continue; }
+                if tid != 0 && w.tid != tid { continue; }
+                if next == 0 || w.hwnd < next { next = w.hwnd; }
+            }
+            if let Some(k) = d.windows.index(next) { d.windows.items.at[k].children_dirty = false; }
+            return next;
+        });
+}
+
+@repr(C)
+pub struct ControlInfo { pub kind: u32 = 0, pub id: u64 = 0, pub proc: u64 = 0, pub key: u64 = 0, pub data: u64 = 0, pub scroll: i32 = 0, pub checked: u32 = 0 }
+
+@export("C")
+pub fn wwd_control_info(h: u64, op: u32, proc: u64, key: u64, data: u64) -> ControlInfo can(Alloc, LockLevel <= 1) {
+    return locked::[ControlInfo](ControlInfo { ..default }, |inout d| {
+            if let Some(i) = d.windows.index(h) {
+                if op == 1 {
+                    d.windows.items.at[i].control.subclass = proc;
+                    d.windows.items.at[i].control.key = key;
+                    d.windows.items.at[i].control.data = data;
+                }
+                let c = ControlInfo { kind: d.windows.items.at[i].control.kind, id: d.windows.items.at[i].control.id,
+                    proc: d.windows.items.at[i].control.subclass, key: d.windows.items.at[i].control.key, data: d.windows.items.at[i].control.data,
+                    scroll: d.windows.items.at[i].control.scroll, checked: d.windows.items.at[i].control.checked };
+                if op == 2 { d.windows.items.at[i].control.scroll = proc as i32; }
+                if op == 3 { d.windows.items.at[i].control.checked = proc as u32; }
+                return c;
+            }
+            return ControlInfo { ..default };
+        });
+}
+
+// Allocate, query, lock, unlock, resize and release local memory.
+@export("C")
+pub fn wwd_local(pid: u32, op: u32, h: u64, p: u64, n: usize, flags: u32) -> LocalBlock can(Alloc, LockLevel <= 1) {
+    let bad = LocalBlock { ..default };
+    return locked::[LocalBlock](bad, |inout d| {
+            if op == 0 && p != 0 {
+                let movable = flags & 2 != 0;
+                let block = LocalBlock { pid: pid, handle: if movable { d.sequence } else { p }, address: p, bytes: n, movable: movable, ..default };
+                try d.local.push(block) else |e| return bad;
+                d.sequence += 4;
+                return block;
+            }
+            for i in 0usize..d.local.len() {
+                var block = d.local.as_slice()[i];
+                if block.pid != pid || block.handle != h { continue; }
+                if op == 2 && block.movable { block.locks = saturating_add(block.locks, 1u32); }
+                if op == 3 && block.movable {
+                    if block.locks == 0 { return bad; }
+                    block.locks -= 1;
+                }
+                if op == 4 && p != 0 {
+                    block.address = p;
+                    block.bytes = n;
+                    if !block.movable { block.handle = p; }
+                }
+                if op == 5 { let _ = d.local.swap_remove(i); } else { d.local.as_mut_slice()[i] = block; }
+                return block;
+            }
+            return bad;
+        });
+}
+
+@export("C")
+pub fn wwd_images(pid: u32, op: u32, h: u64, x: i32, y: i32) -> Images can(Alloc, LockLevel <= 1) {
+    let bad = Images { ..default };
+    return locked::[Images](bad, |inout d| {
+            if op == 0 && x > 0 && y > 0 {
+                let v = Images { pid: pid, handle: d.sequence, width: x, height: y, ..default };
+                try d.images.push(v) else |e| return bad;
+                d.sequence += 4;
+                return v;
+            }
+            for i in 0usize..d.images.len() {
+                var v = d.images.as_slice()[i];
+                if v.pid != pid || v.handle != h { continue; }
+                if op == 1 { let _ = d.images.swap_remove(i); return v; }
+                if op == 2 { d.images.as_mut_slice()[i].color = x as u32; }
+                if op == 3 {
+                    if x == -1 { v.value = v.count as i32; d.images.as_mut_slice()[i].count += 1; }
+                    else if x >= 0 && x as u32 < v.count { v.value = x; }
+                }
+                return v;
+            }
+            return bad;
+        });
+}
+
+@export("C")
+pub fn wwd_class_menu(pid: u32, atom: u16, menu: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout d| {
+            let i = d.windows.class_index(pid, atom, "") ?? return false;
+            d.windows.classes.at[i].menu = menu;
+            return true;
+        });
+}
+
+@export("C")
+pub fn wwd_menu_titles(s: Slice[u16], dst: MutSlice[u16]) -> usize {
+    if s.len() < 3 || s[0] != 0 { return 0; }
+    var i = 2usize + s[1] as usize / 2;
+    var n = 0usize;
+    var depth = 0usize;
+    var last = 0u64;
+    while i < s.len() && depth < 63 {
+        let flags = s[i];
+        let popup = flags & 16 != 0;
+        i += if popup { 1usize } else { 2usize };
+        if depth == 0 && n > 0 {
+            for j in 0usize..4usize { if n < dst.len() { dst[n] = 32; n += 1; } }
+        }
+        while i < s.len() && s[i] != 0 {
+            if depth == 0 && s[i] != 38 && n < dst.len() { dst[n] = s[i]; n += 1; }
+            i += 1;
+        }
+        i += 1;
+        if popup {
+            last = (last << 1) | ((flags >> 7) as u64 & 1);
+            depth += 1;
+        } else if flags & 128 != 0 {
+            while depth > 0 && last & 1 != 0 { last = last >> 1; depth -= 1; }
+            if depth == 0 { break; }
+            depth -= 1; last = last >> 1;
+        }
+    }
+    return n;
+}
+
+@repr(C)
+pub struct View {
+    pub edit: u64 = 0, pub status: u64 = 0, pub menu: u64 = 0, pub left: i32 = 0, pub top: i32 = 0,
+    pub bottom: i32 = 0, pub rows: usize = 0, pub step: i32 = 0, pub font: u64 = 0, pub line: usize = 0
+}
+
+@export("C")
+pub fn wwd_view(root: u64, height: i32, step: i32) -> View can(Alloc, LockLevel <= 1) {
+    return locked::[View](View { ..default }, |inout d| {
+            var v = View { menu: d.windows.get(root).menu, step: max(step, 1), bottom: height, ..default };
+            for i in 0usize..d.windows.items.len() {
+                let item = d.windows.items.at[i].info;
+                if item.parent != root || !item.shown() { continue; }
+                if d.windows.items.at[i].control.kind == 1 {
+                    v.edit = item.hwnd;
+                    v.left = max(item.bounds.x, 0) + 4;
+                    v.top = max(item.bounds.y, 0) + 2;
+                    v.font = d.windows.items.at[i].control.font;
+                    v.line = d.windows.items.at[i].control.first;
+                }
+                if d.windows.items.at[i].control.kind == 2 { v.status = item.hwnd; v.bottom = height - 23; }
+            }
+            if v.menu != 0 { v.top += 24; }
+            v.rows = (max(0, v.bottom - v.top) / v.step) as usize;
+            return v;
+        });
+}

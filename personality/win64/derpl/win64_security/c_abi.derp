@@ -1,0 +1,431 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import sid.{ Sid, SESSION_SID, valid, equal, parse, binary, numeric, well_known, integrity, integrity_rid, logon_sid, word };
+import acl.{ Change, ace, insert_aces, entries, merge_acl, inherit_dacl, validate_fields, short };
+import sddl.{ relative_descriptor, parse_descriptor };
+import tokens.{ Tokens, FIRST, END };
+import objects.{ Objects, file_key };
+
+// Inputs borrow kernel-owned storage for this call. Null denotes an absent part.
+@repr(C)
+pub struct WsecBytes { pub ptr: *u8, pub len: usize }
+@repr(C)
+pub struct WsecOutput { pub ptr: *mut u8, pub len: usize }
+// Value holds a handle, scalar, granted mask or required byte count.
+@repr(C)
+pub struct WsecResult { pub value: u64, pub error: u32 }
+@repr(C)
+pub struct WsecParts { pub owner: WsecBytes, pub group: WsecBytes, pub sacl: WsecBytes, pub dacl: WsecBytes }
+@repr(C)
+pub struct WsecChange {
+    pub mask: u32, pub mode: u32, pub flags: u32,
+    pub multiple: u64, pub operation: u32, pub form: u32, pub principal: WsecBytes,
+}
+@repr(C)
+pub struct WsecMapping { pub read: u32, pub write: u32, pub execute: u32, pub all: u32 }
+@repr(C)
+pub struct WsecObject { pub kind: u32, pub directory: u32, pub id: u64, pub name: WsecBytes }
+
+fn ok(value: u64) -> WsecResult { return WsecResult { value: value, error: 0 }; }
+fn fail(code: u32) -> WsecResult { return WsecResult { value: 0, error: code }; }
+fn handle(r: Result[u64, u32]) -> WsecResult {
+    return match r { Ok(v) => ok(v), Err(e) => fail(e) };
+}
+fn scalar(r: Result[u32, u32]) -> WsecResult {
+    return match r { Ok(v) => ok(v as u64), Err(e) => fail(e) };
+}
+fn status(r: Result[(), u32]) -> WsecResult {
+    return match r { Ok(_) => ok(0), Err(e) => fail(e) };
+}
+fn flag(b: bool) -> WsecResult { return ok(if b { 1u64 } else { 0u64 }); }
+fn fits(address: usize, n: usize, size: usize) -> bool {
+    return n == 0 || (address != 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - address) / size);
+}
+impl WsecBytes {
+    fn bytes(self) -> Result[Slice[u8], u32] {
+        ensure(fits(self.ptr as usize, self.len, 1), 87u32);
+        if self.len == 0 { return Ok(""); }
+        return trust(RawPtr) { Ok(slice_from_raw(self.ptr, self.len)) };
+    }
+    fn part(self) -> Result[Option[Slice[u8]], u32] {
+        let data = try self.bytes();
+        if ptr_is_null(self.ptr) { return Ok(None); }
+        return Ok(Some(data));
+    }
+}
+impl WsecOutput {
+    fn send(self, bytes: Slice[u8]) -> WsecResult {
+        let n = bytes.len();
+        if n == 0 { return ok(0); }
+        if ptr_is_null(self.ptr) || self.len < n { return WsecResult { value: n as u64, error: 122 }; }
+        if !fits(self.ptr as usize, n, 1) { return fail(87); }
+        let dst = trust(RawPtr) { mut_slice_from_raw(self.ptr, n) };
+        for i in 0usize..n { dst[i] = bytes[i]; }
+        return ok(n as u64);
+    }
+    fn sid(self, r: Result[Sid, u32]) -> WsecResult {
+        let id = try r else |e| return fail(e);
+        return self.send(id.bytes());
+    }
+    fn send_buf(self, own r: Result[StrBuf, u32]) -> WsecResult can(Alloc) {
+        let buf = try move r else |e| return fail(e);
+        defer (move buf).dispose();
+        return self.send(buf.as_slice());
+    }
+}
+@export("C")
+pub fn wsec_valid_sid(input: WsecBytes) -> bool {
+    let s = try input.bytes() else |e| return false;
+    return valid(s);
+}
+@export("C")
+pub fn wsec_equal_sid(left: WsecBytes, right: WsecBytes) -> WsecResult {
+    let a = try left.bytes() else |e| return fail(1337);
+    let b = try right.bytes() else |e| return fail(1337);
+    if !valid(a) || !valid(b) { return fail(1337); }
+    return flag(equal(a, b));
+}
+@export("C")
+pub fn wsec_parse_sid(text: WsecBytes, out: WsecOutput) -> WsecResult {
+    let s = try text.bytes() else |e| return fail(e);
+    return out.sid(parse(s));
+}
+@export("C")
+pub fn wsec_numeric_sid(input: WsecBytes, out: WsecOutput) -> WsecResult can(Alloc) {
+    let s = try input.bytes() else |e| return fail(1337);
+    return out.send_buf(numeric(s));
+}
+@export("C")
+pub fn wsec_well_known(kind: u32, out: WsecOutput) -> WsecResult { return out.sid(well_known(kind)); }
+@export("C")
+pub fn wsec_logon_sid(luid: u64, out: WsecOutput) -> WsecResult { return out.sid(Ok(logon_sid(luid))); }
+@export("C")
+pub fn wsec_session_sid(out: WsecOutput) -> WsecResult { return out.send(SESSION_SID[..]); }
+@export("C")
+pub fn wsec_integrity_sid(rid: u32, out: WsecOutput) -> WsecResult { return out.sid(Ok(integrity(rid))); }
+@export("C")
+pub fn wsec_integrity_rid(input: WsecBytes) -> WsecResult {
+    let s = try input.bytes() else |e| return fail(1337);
+    return scalar(integrity_rid(s));
+}
+@export("C")
+pub fn wsec_ace(kind: u32, flags: u32, mask: u32, principal: WsecBytes, out: WsecOutput) -> WsecResult can(Alloc) {
+    if flags > 255 { return fail(87); }
+    let id = try principal.bytes() else |e| return fail(1337);
+    var b = StrBuf.new();
+    defer (move b).dispose();
+    try ace(inout b, kind, flags, mask, id) else |e| return fail(e);
+    return out.send(b.as_slice());
+}
+@export("C")
+pub fn wsec_entries(acl: WsecBytes) -> WsecResult {
+    let a = try acl.bytes() else |e| return fail(1336);
+    let info = try entries(a) else |e| return fail(e);
+    return ok(info.count as u64);
+}
+@export("C")
+pub fn wsec_insert_aces(acl: WsecOutput, revision: u32, index: u32, extra: WsecBytes) -> WsecResult can(Alloc) {
+    if extra.len == 0 || extra.len > 65535 { return fail(87); }
+    let data = try extra.bytes() else |e| return fail(e);
+    if acl.len < 8 || acl.len > 65535 || !fits(acl.ptr as usize, acl.len, 1) { return fail(1336); }
+    let copy = try StrBuf.from_slice(data) else |e| return fail(8);
+    defer (move copy).dispose();
+    let dst = trust(RawPtr) { mut_slice_from_raw(acl.ptr, acl.len) };
+    return status(insert_aces(dst, revision, index, copy.as_slice()));
+}
+@export("C")
+pub fn wsec_merge_acl(prior: WsecBytes, changes: *WsecChange, count: usize, out: WsecOutput) -> WsecResult can(Alloc) {
+    if count != 0 && (changes as usize) % align_of::[WsecChange]() != 0 { return fail(87); }
+    if !fits(changes as usize, count, size_of::[WsecChange]()) { return fail(87); }
+    let acl = try prior.part() else |e| return fail(1336);
+    var list = Vec::[Change].new();
+    defer (move list).dispose();
+    for i in 0usize..count {
+        let c = trust(RawPtr) { *ptr_add(changes, i) };
+        if c.multiple != 0 || c.operation != 0 || c.form != 0 { return fail(50); }
+        let principal = try c.principal.bytes() else |e| return fail(1337);
+        let id = try binary(principal) else |e| return fail(e);
+        if c.flags > 255 { return fail(87); }
+        try list.push(Change { mode: c.mode, mask: c.mask, flags: c.flags, principal: id }) else |e| return fail(8);
+    }
+    return out.send_buf(merge_acl(acl, list.as_slice()));
+}
+@export("C")
+pub fn wsec_inherit_dacl(parent: WsecBytes, directory: bool, out: WsecOutput) -> WsecResult can(Alloc) {
+    let a = try parent.bytes() else |e| return fail(1336);
+    return out.send_buf(inherit_dacl(a, directory));
+}
+@export("C")
+pub fn wsec_relative_descriptor(parts: WsecParts, control: u8, out: WsecOutput) -> WsecResult can(Alloc) {
+    let owner = try parts.owner.part() else |e| return fail(e);
+    let group = try parts.group.part() else |e| return fail(e);
+    let sacl = try parts.sacl.part() else |e| return fail(e);
+    let dacl = try parts.dacl.part() else |e| return fail(e);
+    return out.send_buf(relative_descriptor(owner, group, sacl, dacl, control));
+}
+@export("C")
+pub fn wsec_parse_descriptor(text: WsecBytes, revision: u32, out: WsecOutput) -> WsecResult can(Alloc) {
+    if revision != 1 { return fail(1305); }
+    let s = try text.bytes() else |e| return fail(e);
+    return out.send_buf(parse_descriptor(s));
+}
+@export("C")
+pub fn wsec_validate_fields(ty: u32, fields: u32, setting: bool) -> u32 {
+    return status(validate_fields(ty, fields, setting)).error;
+}
+
+linear struct State { luid: u64, tokens: Tokens, objects: Objects }
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+
+fn locked(f: inout scoped fn(inout State) -> WsecResult can(Alloc)) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WsecResult](|inout address| {
+            if address == 0 { return fail(6); }
+            let p = trust(RawPtr) { address as *mut State };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+// The first caller supplies the session LUID. Later callers observe the winner.
+@export("C")
+pub fn wsec_session(luid: u64) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WsecResult](|inout address| {
+            if address != 0 {
+                let ptr = trust(RawPtr) { address as *mut State };
+                return trust(RawPtr) { ok((*ptr).luid) };
+            }
+            let tokens = try Tokens.new(luid) else |e| return fail(e);
+            let ptr = alloc_typed::[State](1usize);
+            if ptr_is_null(ptr as *mut u8) { (move tokens).dispose(); return fail(8); }
+            trust(RawPtr) { *ptr = State { luid: luid, tokens: move tokens, objects: Objects.new() }; }
+            address = ptr as usize;
+            return ok(luid);
+        });
+}
+@export("C")
+pub fn wsec_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return; }
+            let p = trust(RawPtr) { address as *mut State };
+            let State { luid: _, tokens, objects } = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[State](p);
+            (move tokens).dispose();
+            (move objects).dispose();
+        });
+}
+@export("C")
+pub fn wsec_shutdown() can(Alloc, LockLevel <= 1) { wsec_reset(); }
+@export("C")
+pub fn wsec_is_token(h: u64) -> bool { return h >= FIRST && h < END; }
+@export("C")
+pub fn wsec_object_id(pid: u32, h: u64) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return handle(s.tokens.object_id(pid, h)); });
+}
+@export("C")
+pub fn wsec_valid(pid: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return wsec_object_id(pid, h).error == 0;
+}
+@export("C")
+pub fn wsec_close(pid: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return flag(s.tokens.close(pid, h)); }).value != 0;
+}
+@export("C")
+pub fn wsec_retire(pid: u32) can(Alloc, LockLevel <= 1) {
+    let _ = locked(|inout s| { s.tokens.retire(pid); return ok(0); });
+}
+@export("C")
+pub fn wsec_open_process_token(caller: u32, target: u32, access: u32) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return handle(s.tokens.open_process_token(caller, target, access)); });
+}
+@export("C")
+pub fn wsec_open_thread_token(pid: u32, tid: u32, access: u32) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return handle(s.tokens.open_thread_token(pid, tid, access)); });
+}
+@export("C")
+pub fn wsec_set_thread_token(pid: u32, tid: u32, h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return status(s.tokens.set_thread_token(pid, tid, h)); }).error;
+}
+@export("C")
+pub fn wsec_duplicate(src: u32, h: u64, dst: u32, has_dst: bool, access: u32, options: u32) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let target: Option[u32] = if has_dst { Some(dst) } else { None };
+            return handle(s.tokens.duplicate(src, h, target, access, (options & 2) != 0, (options & 1) != 0));
+        });
+}
+@export("C")
+pub fn wsec_duplicate_token(pid: u32, h: u64, access: u32, attrs: u64, level: u32, kind: u32) -> WsecResult can(Alloc, LockLevel <= 1) {
+    if attrs != 0 { return fail(50); }
+    return locked(|inout s| { return handle(s.tokens.duplicate_token(pid, h, access, level, kind)); });
+}
+fn sid_list(ptr: *WsecBytes, count: usize) -> Result[Vec[Sid], u32] can(Alloc) {
+    ensure(count == 0 || (ptr as usize) % align_of::[WsecBytes]() == 0, 87u32);
+    ensure(fits(ptr as usize, count, size_of::[WsecBytes]()), 87u32);
+    var ids = Vec::[Sid].new();
+    errdefer (move ids).dispose();
+    for i in 0usize..count {
+        let span = trust(RawPtr) { *ptr_add(ptr, i) };
+        let data = try span.bytes() else |e| return Err(1337u32);
+        try ids.push(try binary(data)) else |e| return Err(8u32);
+    }
+    return Ok(move ids);
+}
+@export("C")
+pub fn wsec_restrict(pid: u32, h: u64, flags: u32, disable: *WsecBytes, disabled: usize, delete_count: u32, delete_ptr: u64, limits: *WsecBytes, count: usize) -> WsecResult can(Alloc, LockLevel <= 1) {
+    if delete_count != 0 && delete_ptr == 0 { return fail(87); }
+    let a = try sid_list(disable, disabled) else |e| return fail(e);
+    defer (move a).dispose();
+    let b = try sid_list(limits, count) else |e| return fail(e);
+    defer (move b).dispose();
+    return locked(|inout s| { return handle(s.tokens.restrict(pid, h, flags, a.as_slice(), b.as_slice())); });
+}
+@export("C")
+pub fn wsec_primary(pid: u32, h: u64) -> WsecResult can(Alloc, LockLevel <= 1) {
+    if h == 0 { return ok(0); }
+    return locked(|inout s| {
+            let restricted = try s.tokens.primary(pid, h) else |e| return fail(e);
+            return flag(restricted);
+        });
+}
+@export("C")
+pub fn wsec_install_primary(pid: u32, h: u64, child: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return status(s.tokens.install_primary(pid, h, child)); }).error;
+}
+@export("C")
+pub fn wsec_query_information(pid: u32, h: u64, class: u32, base: u64, out: WsecOutput) -> WsecResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            var buf = StrBuf.new();
+            defer (move buf).dispose();
+            try s.tokens.snapshot::[()](pid, h, |t| { return t.query_information(class, base, inout buf); }) else |e| return fail(e);
+            let size = buf.len() as u64;
+            if base == 0 || size > out.len as u64 || ptr_is_null(out.ptr) { return WsecResult { value: size, error: 122 }; }
+            if base > u64.MAX - size { return WsecResult { value: size, error: 87 }; }
+            return out.send(buf.as_slice());
+        });
+}
+// Data is the pointed-to ACL or SID. Length measures the Win64 wrapper.
+@export("C")
+pub fn wsec_set_information(pid: u32, h: u64, class: u32, len: u32, data: WsecBytes) -> u32 can(Alloc, LockLevel <= 1) {
+    let bytes = try data.bytes() else |e| return e;
+    return locked(|inout s| { return status(s.tokens.set_information(pid, h, class, len, bytes)); }).error;
+}
+@export("C")
+pub fn wsec_check_membership(pid: u32, h: u64, principal: WsecBytes) -> WsecResult can(Alloc, LockLevel <= 1) {
+    let id = try principal.bytes() else |e| return fail(1337);
+    if !valid(id) { return fail(1337); }
+    return locked(|inout s| {
+            if h == 0 { return flag(s.tokens.current.member(id)); }
+            let member = try s.tokens.snapshot::[bool](pid, h, |t| {
+                ensure(t.kind == 2, 1309u32);
+                return Ok(t.member(id));
+            }) else |e| return fail(e);
+            return flag(member);
+        });
+}
+fn mapping(m: WsecMapping) -> [u32; 4] { return [m.read, m.write, m.execute, m.all]; }
+@export("C")
+pub fn wsec_allowed(pid: u32, acl: WsecBytes, generic: WsecMapping) -> WsecResult can(Alloc, LockLevel <= 1) {
+    let a = try acl.bytes() else |e| return fail(1336);
+    return locked(|inout s| {
+            return s.tokens.with_identity::[WsecResult](pid, |t| { return scalar(t.allowed(a, mapping(generic))); });
+        });
+}
+// A discretionary-only decision has a Boolean result and a separate API error.
+@export("C")
+pub fn wsec_check_dacl(pid: u32, h: u64, acl: WsecBytes, desired: u32, generic: WsecMapping) -> WsecResult can(Alloc, LockLevel <= 1) {
+    let a = try acl.bytes() else |e| return fail(1336);
+    return locked(|inout s| {
+            let granted = try s.tokens.snapshot::[bool](pid, h, |t| { return t.check(a, desired, mapping(generic)); }) else |e| return fail(e);
+            return flag(granted);
+        });
+}
+// The kernel supplies the two lists for absolute or self-relative descriptors.
+@export("C")
+pub fn wsec_access_check(pid: u32, h: u64, dacl: WsecBytes, sacl: WsecBytes, desired: u32, generic: WsecMapping) -> WsecResult can(Alloc, LockLevel <= 1) {
+    if ptr_is_null(dacl.ptr) { return fail(50); }
+    let d = try dacl.bytes() else |e| return fail(1336);
+    let a = try sacl.bytes() else |e| return fail(1336);
+    if !ptr_is_null(sacl.ptr) && a.len() == 0 { return fail(1336); }
+    return locked(|inout s| {
+            return scalar(s.tokens.snapshot::[u32](pid, h, |t| { return t.access_check(d, a, desired, mapping(generic)); }));
+        });
+}
+
+fn descriptor_acl(sd: Slice[u8], slot: usize, bit: u8) -> Result[Slice[u8], u32] {
+    if (sd[2] & bit) == 0 { return Ok(sd[..0]); }
+    let at = word(sd, slot) as usize;
+    if at == 0 { return Ok(sd[..0]); }
+    ensure(at >= 20 && at % 4 == 0, 1338u32);
+    ensure(at <= sd.len() && sd.len() - at >= 8, 1336u32);
+    let len = short(sd, at + 2);
+    ensure(len >= 8 && len % 4 == 0 && len <= sd.len() - at, 1336u32);
+    return Ok(sd[at..at + len]);
+}
+@export("C")
+pub fn wsec_access_descriptor(pid: u32, h: u64, descriptor: WsecBytes, desired: u32, generic: WsecMapping, privileges: WsecOutput) -> WsecResult can(Alloc, LockLevel <= 1) {
+    if ptr_is_null(descriptor.ptr) { return fail(87); }
+    let empty = [0u8; 8];
+    let written = privileges.send(empty[..]);
+    if written.error != 0 { return written; }
+    let sd = try descriptor.bytes() else |e| return fail(1338);
+    if sd.len() < 20 || sd[0] != 1 || (sd[3] & 128) == 0 { return fail(1338); }
+    let d = try descriptor_acl(sd, 16, 4) else |e| return fail(e);
+    if d.len() == 0 { return fail(50); }
+    let a = try descriptor_acl(sd, 12, 16) else |e| return fail(e);
+    return locked(|inout s| {
+            return scalar(s.tokens.snapshot::[u32](pid, h, |t| { return t.access_check(d, a, desired, mapping(generic)); }));
+        });
+}
+@export("C")
+pub fn wsec_file_key(raw: WsecBytes, cwd: WsecBytes, out: WsecOutput) -> WsecResult can(Alloc) {
+    let path = try raw.bytes() else |e| return fail(e);
+    let dir = try cwd.bytes() else |e| return fail(e);
+    return out.send_buf(file_key(path, dir));
+}
+@export("C")
+pub const WSEC_FILE: u32 = 1u32;
+@export("C")
+pub const WSEC_NAMED: u32 = 2u32;
+@export("C")
+pub const WSEC_PROCESS: u32 = 3u32;
+@export("C")
+pub const WSEC_THREAD: u32 = 4u32;
+@export("C")
+pub const WSEC_TOKEN: u32 = 5u32;
+@export("C")
+pub const WSEC_HANDLE: u32 = 6u32;
+@export("C")
+pub const WSEC_SYNC: u32 = 7u32;
+impl WsecObject {
+    fn key(self, ty: u32) -> Result[Slice[u8], u32] {
+        ensure((ty == 1 && self.kind == WSEC_FILE) || (ty == 6 && self.kind >= WSEC_NAMED && self.kind <= WSEC_SYNC), 87u32);
+        ensure(self.kind > WSEC_NAMED || self.id == 0, 87u32);
+        ensure(self.kind != WSEC_NAMED || self.name.len != 0, 87u32);
+        ensure(self.kind <= WSEC_NAMED || self.name.len == 0, 87u32);
+        return self.name.bytes();
+    }
+}
+@export("C")
+pub fn wsec_get_security(key: WsecObject, ty: u32, fields: u32, out: WsecOutput) -> WsecResult can(Alloc, LockLevel <= 1) {
+    try validate_fields(ty, fields, false) else |e| return fail(e);
+    let name = try key.key(ty) else |e| return fail(e);
+    return locked(|inout s| {
+            return out.send_buf(s.objects.query(key.kind, key.id, name, key.directory != 0, ty, fields, s.tokens.current.dacl.as_slice()));
+        });
+}
+@export("C")
+pub fn wsec_set_security(pid: u32, key: WsecObject, ty: u32, fields: u32, parts: WsecParts) -> u32 can(Alloc, LockLevel <= 1) {
+    try validate_fields(ty, fields, true) else |e| return e;
+    let name = try key.key(ty) else |e| return e;
+    return locked(|inout s| {
+            let authorized = s.tokens.with_identity::[bool](pid, |t| {
+                return !t.restricted && t.integrity >= 8192 && t.member(SESSION_SID[..]);
+            });
+            if !authorized { return fail(5); }
+            let owner = try parts.owner.part() else |e| return fail(1337);
+            let group = try parts.group.part() else |e| return fail(1337);
+            let sacl = try parts.sacl.part() else |e| return fail(1336);
+            let dacl = try parts.dacl.part() else |e| return fail(1336);
+            return status(s.objects.set(key.kind, key.id, name, ty, fields, owner, group, sacl, dacl));
+        }).error;
+}

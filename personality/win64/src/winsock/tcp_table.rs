@@ -1,6 +1,7 @@
-//! IP Helper TCP tables. Addresses and ports are network-order fields,
-//! including the low two bytes of each four-byte port field.
+//! IP Helper TCP row marshalling.
+#[cfg(test)]
 use super::{AF_INET, AF_INET6};
+use crate::derpl_ffi::winsock_net::*;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
@@ -24,68 +25,24 @@ pub fn address6(ip: [u8; 4]) -> [u8; 16] {
     }
 }
 
-fn endpoint(out: &mut Vec<u8>, v6: bool, (ip, port): ([u8; 4], u16)) {
-    if v6 {
-        out.extend(address6(ip));
-        out.extend([0; 4]); // no scope for ::, ::1 or IPv4-mapped addresses
-    } else {
-        out.extend(ip);
+pub fn encode(family: i32, class: u32, order: bool, rows: Vec<Row>) -> Result<Vec<u8>, u32> {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|r| WwsRow {
+            state: r.state,
+            local: u32::from_be_bytes(r.local.0),
+            remote: u32::from_be_bytes(r.remote.0),
+            source: r.local.1,
+            dest: r.remote.1,
+            pid: r.pid,
+        })
+        .collect();
+    let mut out = alloc::vec![0;4+56*rows.len()];
+    let r = wws_encode_tcp(family as u32, class, order, &rows, &mut out);
+    if r.error != 0 {
+        return Err(r.error);
     }
-    out.extend(port.to_be_bytes());
-    out.extend([0; 2]);
-}
-
-pub fn encode(family: i32, class: u32, order: bool, mut rows: Vec<Row>) -> Result<Vec<u8>, u32> {
-    let v6 = family == AF_INET6;
-    if class > 8 {
-        return Err(87);
-    }
-    // The guest has no owning-module metadata. Never attribute a connection
-    // to the current caller or synthesize an owning module.
-    if class >= 6 || (v6 && class < 3) || (!v6 && family != AF_INET) {
-        return Err(50);
-    }
-    match class % 3 {
-        0 => rows.retain(|row| row.state == LISTEN),
-        1 => rows.retain(|row| row.state != LISTEN),
-        _ => {}
-    }
-    if order {
-        if v6 {
-            rows.sort_unstable_by_key(|r| {
-                (
-                    address6(r.local.0),
-                    r.local.1,
-                    address6(r.remote.0),
-                    r.remote.1,
-                )
-            });
-        } else {
-            rows.sort_unstable_by_key(|r| (r.local, r.remote));
-        }
-    }
-    let stride = if v6 {
-        56
-    } else if class >= 3 {
-        24
-    } else {
-        20
-    };
-    let mut out = Vec::with_capacity(4 + stride * rows.len());
-    out.extend((rows.len() as u32).to_le_bytes());
-    for r in rows {
-        if !v6 {
-            out.extend(r.state.to_le_bytes());
-        }
-        endpoint(&mut out, v6, r.local);
-        endpoint(&mut out, v6, r.remote);
-        if v6 {
-            out.extend(r.state.to_le_bytes());
-        }
-        if class >= 3 {
-            out.extend(r.pid.to_le_bytes());
-        }
-    }
+    out.truncate(r.value as usize);
     Ok(out)
 }
 

@@ -1,0 +1,451 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ is_valid_utf8 };
+import handles.{ HandleTable, PreparedRequest, WhttpOptions };
+import url_headers.{ Headers, HeaderQueryResult, crack_url, normalize_authority, normalize_object_path, normalize_service, WINHTTP_QUERY_RAW_HEADERS, ERROR_INSUFFICIENT_BUFFER };
+
+// Each field consumes name bytes then value bytes from the shared UTF-8 input.
+@repr(C)
+pub struct WhttpField { pub name: usize, pub value: usize }
+@repr(C)
+pub struct WhttpResult { pub value: u64, pub error: u32, pub index: u32 }
+
+fn ok(v: u64) -> WhttpResult { return WhttpResult { value: v, error: 0, index: 0 }; }
+fn fail(e: u32) -> WhttpResult { return WhttpResult { value: 0, error: e, index: 0 }; }
+fn status(r: Result[(), u32]) -> WhttpResult { return match r { Ok(_) => ok(0), Err(e) => fail(e) }; }
+fn id(r: Result[u64, u32]) -> WhttpResult { return match r { Ok(v) => ok(v), Err(e) => fail(e) }; }
+fn ready(r: Result[bool, u32]) -> WhttpResult { return match r { Ok(b) => ok(if b { 1u64 } else { 0u64 }), Err(e) => fail(e) }; }
+fn size(r: Result[usize, u32]) -> WhttpResult { return match r { Ok(n) => ok(n as u64), Err(e) => fail(e) }; }
+fn text(s: Slice[u8]) -> Result[Slice[u8], u32] {
+    ensure(is_valid_utf8(s), 87u32);
+    return Ok(s);
+}
+fn send(dst: MutSlice[u8], data: Slice[u8]) -> WhttpResult {
+    let n = data.len();
+    if dst.len() < n { return WhttpResult { value: n as u64, error: ERROR_INSUFFICIENT_BUFFER, index: 0 }; }
+    for i in 0usize..n { dst[i] = data[i]; }
+    return ok(n as u64);
+}
+fn send_buf(dst: MutSlice[u8], own r: Result[StrBuf, u32]) -> WhttpResult can(Alloc) {
+    let buf = try move r else |e| return fail(e);
+    defer (move buf).dispose();
+    return send(dst, buf.as_slice());
+}
+
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked[R](failure: R, f: inout scoped fn(inout HandleTable) -> R can(Alloc)) -> R can(Alloc, LockLevel <= 1) {
+    return STATE.with::[R](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[HandleTable](1usize);
+                if ptr_is_null(ptr as *mut u8) { return failure; }
+                trust(RawPtr) { *ptr = HandleTable.new(); }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut HandleTable };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+@export("C")
+pub fn whttp_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return; }
+            let p = trust(RawPtr) { address as *mut HandleTable };
+            let table = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[HandleTable](p);
+            (move table).dispose();
+        });
+}
+@export("C")
+pub fn whttp_shutdown() can(Alloc, LockLevel <= 1) { whttp_reset(); }
+
+@export("C")
+pub fn whttp_open_session(agent: Slice[u8]) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let ua = try text(agent) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return id(t.open_session(ua)); });
+}
+@export("C")
+pub fn whttp_open_connection(session: u64, host: Slice[u8], service: u16) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let name = try text(host) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return id(t.open_connection(session, name, service)); });
+}
+@export("C")
+pub fn whttp_open_request(connection: u64, verb: Slice[u8], object_name: Slice[u8], flags: u32) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let method = try text(verb) else |e| return fail(e);
+    let path = try text(object_name) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return id(t.open_request(connection, method, path, flags)); });
+}
+@export("C")
+pub fn whttp_close(h: u64) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return status(t.close(h)); });
+}
+@export("C")
+pub fn whttp_parent(h: u64) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return id(t.parent(h)); });
+}
+@export("C")
+pub fn whttp_set_option(h: u64, option: u32, value: u32) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return status(t.set_option(h, option, value)); });
+}
+@export("C")
+pub fn whttp_set_user_agent(h: u64, agent: Slice[u8]) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let ua = try text(agent) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return status(t.set_agent(h, ua)); });
+}
+@export("C")
+pub fn whttp_options(h: u64, inout out: WhttpOptions) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| {
+            let opts = try t.options(h) else |e| return fail(e);
+            out = opts;
+            return ok(0);
+        });
+}
+@export("C")
+pub fn whttp_add_request_headers(h: u64, raw: Slice[u8], modifiers: u32) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    if raw.len() == 0 { return fail(87); }
+    let fields = try text(raw) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return status(t.add_request_headers(h, fields, modifiers)); });
+}
+// A value of one means a request is ready for submission.
+@export("C")
+pub fn whttp_send_request(h: u64, extra: Slice[u8], body: Slice[u8], total: u32) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let fields = try text(extra) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return ready(t.send_request(h, fields, body, total)); });
+}
+@export("C")
+pub fn whttp_write_data(h: u64, chunk: Slice[u8]) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return size(t.write_data(h, chunk)); });
+}
+@export("C")
+pub fn whttp_prepare_pending_send(h: u64) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return ready(t.prepare_pending_send(h)); });
+}
+@export("C")
+pub fn whttp_follow_redirect(h: u64, code: u16, location: Slice[u8], hops: usize) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let s = try text(location) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return ready(t.redirect(h, code, s, hops, false)); });
+}
+fn fields_from(items: Slice[WhttpField], data: Slice[u8]) -> Result[Headers, u32] can(Alloc) {
+    var fields = Headers.new();
+    errdefer (move fields).dispose();
+    var at = 0usize;
+    for i in 0usize..items.len() {
+        let item = items[i];
+        ensure(item.name <= data.len() - at, 87u32);
+        let mid = at + item.name;
+        ensure(item.value <= data.len() - mid, 87u32);
+        let end = mid + item.value;
+        try fields.add(try text(data[at..mid]), try text(data[mid..end]));
+        at = end;
+    }
+    ensure(at == data.len(), 87u32);
+    return Ok(move fields);
+}
+@export("C")
+pub fn whttp_redirect_download(h: u64, code: u16, items: Slice[WhttpField], names_values: Slice[u8], hops: usize) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let fields = try fields_from(items, names_values) else |e| return fail(e);
+    defer (move fields).dispose();
+    return locked(fail(8), |inout t| { return ready(t.redirect_download(h, code, fields, hops)); });
+}
+@export("C")
+pub fn whttp_store_response(h: u64, code: u16, items: Slice[WhttpField], names_values: Slice[u8], body: Slice[u8]) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| {
+            let fields = try fields_from(items, names_values) else |e| return fail(e);
+            return status(t.store_response(h, code, move fields, body));
+        });
+}
+@export("C")
+pub fn whttp_mark_received(h: u64) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return status(t.mark_received(h)); });
+}
+@export("C")
+pub fn whttp_available_bytes(h: u64) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return size(t.available_bytes(h)); });
+}
+@export("C")
+pub fn whttp_read_data(h: u64, out: MutSlice[u8]) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return size(t.read_data(h, out)); });
+}
+
+// Output concatenates host, authority, method, path, CRLF fields and binary body.
+@repr(C)
+pub struct WhttpPrepared {
+    pub error: u32, pub secure: u32, pub service: u16, pub timeout_ms: u32, pub security_flags: u32,
+    pub required: usize, pub host: usize, pub authority: usize, pub method: usize, pub path: usize,
+    pub headers: usize, pub body: usize,
+}
+fn missing(error: u32) -> WhttpPrepared {
+    return WhttpPrepared { error: error, secure: 0, service: 0, timeout_ms: 0, security_flags: 0,
+        required: 0, host: 0, authority: 0, method: 0, path: 0, headers: 0, body: 0 };
+}
+fn append_to(dst: MutSlice[u8], inout at: usize, s: Slice[u8]) {
+    for i in 0usize..s.len() { dst[at + i] = s[i]; }
+    at += s.len();
+}
+fn pack(req: PreparedRequest, out: MutSlice[u8]) -> WhttpPrepared {
+    var meta = missing(0);
+    if req.secure { meta.secure = 1; }
+    meta.service = req.service;
+    meta.timeout_ms = req.options.timeout_ms;
+    meta.security_flags = req.options.security_flags;
+    meta.host = req.host.len();
+    meta.authority = req.authority.len();
+    meta.method = req.method.len();
+    meta.path = req.path.len();
+    meta.body = req.body.len();
+    for i in 0usize..req.headers.fields.len() {
+        meta.headers += req.headers.fields.at[i].name.len() + req.headers.fields.at[i].value.len() + 4;
+    }
+    meta.required = meta.host + meta.authority + meta.method + meta.path + meta.headers + meta.body;
+    if out.len() < meta.required { meta.error = ERROR_INSUFFICIENT_BUFFER; return meta; }
+    var at = 0usize;
+    append_to(out, inout at, req.host.as_slice());
+    append_to(out, inout at, req.authority.as_slice());
+    append_to(out, inout at, req.method.as_slice());
+    append_to(out, inout at, req.path.as_slice());
+    for i in 0usize..req.headers.fields.len() {
+        append_to(out, inout at, req.headers.fields.at[i].name.as_slice());
+        append_to(out, inout at, ": ");
+        append_to(out, inout at, req.headers.fields.at[i].value.as_slice());
+        append_to(out, inout at, "\r\n");
+    }
+    append_to(out, inout at, req.body.as_slice());
+    return meta;
+}
+@export("C")
+pub fn whttp_prepare_request(h: u64, out: MutSlice[u8]) -> WhttpPrepared can(Alloc, LockLevel <= 1) {
+    return locked(missing(8), |inout t| {
+            let r = try t.prepared::[WhttpPrepared](h, |req| { return pack(req, out); }) else |e| return missing(e);
+            return r;
+        });
+}
+@export("C")
+pub fn whttp_normalize_service(service: u16, secure: bool) -> u16 { return normalize_service(service, secure); }
+@export("C")
+pub fn whttp_normalize_authority(host: Slice[u8], service: u16, secure: bool, out: MutSlice[u8]) -> WhttpResult can(Alloc) {
+    let s = try text(host) else |e| return fail(e);
+    return send_buf(out, normalize_authority(s, service, secure));
+}
+@export("C")
+pub fn whttp_normalize_object_path(name: Slice[u8], out: MutSlice[u8]) -> WhttpResult can(Alloc) {
+    let s = try text(name) else |e| return fail(e);
+    return send_buf(out, normalize_object_path(s));
+}
+
+fn unit(inout out: StrBuf, n: u32) can(Alloc) {
+    out.write_byte(n as u8);
+    out.write_byte((n >> 8) as u8);
+}
+fn wide(s: Slice[u8], terminate: bool) -> Result[StrBuf, u32] can(Alloc) {
+    ensure(is_valid_utf8(s), 87u32);
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    var i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        i += 1;
+        var cp = b as u32;
+        if b >= 128 {
+            if b < 224 { cp &= 31; }
+            else if b < 240 { cp &= 15; }
+            else { cp &= 7; }
+            while i < s.len() && (s[i] & 192) == 128 {
+                cp = (cp << 6) | (s[i] & 63) as u32;
+                i += 1;
+            }
+        }
+        if cp >= 65536 {
+            cp -= 65536;
+            unit(inout out, 0xd800u32 + (cp >> 10));
+            cp = 0xdc00u32 + (cp & 1023);
+        }
+        unit(inout out, cp);
+    }
+    if terminate { unit(inout out, 0); }
+    ensure(!out.failed(), 8u32);
+    return Ok(move out);
+}
+fn query_value(value: HeaderQueryResult, level: u32, out: MutSlice[u8]) -> WhttpResult can(Alloc) {
+    if let Some(n) = value.number {
+        let data: [u8; 4] = [n as u8, (n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8];
+        return send(out, data[..]);
+    }
+    var r = send_buf(out, wide(value.text.as_slice(), (level & 0xffff) != WINHTTP_QUERY_RAW_HEADERS));
+    if r.error == 0 { r.value -= 2; }
+    return r;
+}
+// A short buffer returns the required bytes including termination and preserves the index.
+@export("C")
+pub fn whttp_query_headers(h: u64, level: u32, custom: Slice[u8], index: u32, out: MutSlice[u8]) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    var r = locked(fail(8), |inout t| {
+            let name = try text(custom) else |e| return fail(e);
+            let value = try t.query_headers(h, level, name, Some(index)) else |e| return fail(e);
+            defer (move value).dispose();
+            return query_value(value, level, out);
+        });
+    r.index = index;
+    if r.error == 0 { r.index = (index as u64 + 1) as u32; }
+    return r;
+}
+
+// Empty component buffers query lengths. Other buffers include a UTF-16 terminator.
+@repr(C)
+pub struct WhttpUrl {
+    pub error: u32, pub scheme_id: i32, pub service: u16, pub scheme: u32, pub host: u32,
+    pub username: u32, pub password: u32, pub path: u32, pub extra: u32,
+}
+fn url_error(error: u32) -> WhttpUrl {
+    return WhttpUrl { error: error, scheme_id: 0, service: 0, scheme: 0, host: 0, username: 0, password: 0, path: 0, extra: 0 };
+}
+fn component(units: MutSlice[u16], value: Slice[u8]) -> Result[u32, u32] can(Alloc) {
+    let buf = try wide(value, false);
+    defer (move buf).dispose();
+    var n = buf.len() / 2;
+    if units.len() == 0 { return Ok(n as u32); }
+    if n >= units.len() { n = units.len() - 1; }
+    let s = buf.as_slice();
+    for i in 0usize..n { units[i] = s[2 * i] as u16 | (s[2 * i + 1] as u16 << 8); }
+    units[n] = 0;
+    return Ok(n as u32);
+}
+@export("C")
+pub fn whttp_crack_url(raw: Slice[u8], size: u32, scheme: MutSlice[u16], host: MutSlice[u16], username: MutSlice[u16], password: MutSlice[u16], path: MutSlice[u16], extra: MutSlice[u16]) -> WhttpUrl can(Alloc) {
+    if size < 104 { return url_error(87); }
+    let s = try text(raw) else |e| return url_error(e);
+    let url = try crack_url(s) else |e| return url_error(e);
+    defer (move url).dispose();
+    var r = url_error(0);
+    r.scheme_id = url.scheme_id;
+    r.service = url.service;
+    r.scheme = try component(scheme, url.scheme.as_slice()) else |e| return url_error(e);
+    r.host = try component(host, url.host.as_slice()) else |e| return url_error(e);
+    r.username = try component(username, "") else |e| return url_error(e);
+    r.password = try component(password, "") else |e| return url_error(e);
+    r.path = try component(path, url.url_path.as_slice()) else |e| return url_error(e);
+    r.extra = try component(extra, url.extra_info.as_slice()) else |e| return url_error(e);
+    return r;
+}
+
+@export("C")
+pub fn whttp_fetch_https(host: Slice[u8], path: Slice[u8], timeout_ms: u32) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let name = try text(host) else |e| return fail(e);
+    let object = try text(path) else |e| return fail(e);
+    return locked(fail(8), |inout t| { return id(t.fetch_https(name, object, timeout_ms)); });
+}
+@export("C")
+pub fn whttp_submit_timeout(channel: bool, secure: bool, roots: bool, timeout_ms: u32) -> WhttpResult {
+    if !channel { return fail(12029); }
+    if secure && !roots { return fail(12175); }
+    return ok(if timeout_ms < 5000 { 5000u64 } else { timeout_ms as u64 });
+}
+@export("C")
+pub fn whttp_deadline(now_ns: u64, timeout_ms: u32, fetch: bool) -> u64 {
+    let minimum = if fetch { 10000u32 } else { 5000u32 };
+    let ms = if timeout_ms < minimum { minimum } else { timeout_ms };
+    let delta = ms as u64 * 1000000;
+    if now_ns > u64.MAX - delta { return u64.MAX; }
+    return now_ns + delta;
+}
+
+// Worker errors use declaration order starting at one. Zero indicates success.
+@export("C")
+pub fn whttp_worker_error(kind: u32) -> u32 {
+    return match kind {
+        0 => 0u32, 1 => 12029u32, 2 => 12007u32, 3 => 12002u32,
+        4 => 12175u32, 5 => 12005u32, 6 => 12152u32, _ => 12004u32,
+    };
+}
+@repr(C)
+pub struct WhttpPoll {
+    pub now_ns: u64, pub deadline_ns: u64, pub hops: usize, pub status: u16,
+    pub channel: bool, pub exiting: bool, pub finished: bool, pub complete: bool,
+    pub fetch: bool, pub worker_error: u32,
+}
+@repr(C)
+pub struct WhttpStep {
+    pub error: u32, pub abandon: bool, pub submit: bool, pub sleep_ms: u32, pub hops: usize,
+}
+// The caller owns the worker key and keeps the same deadline across submissions.
+@export("C")
+pub fn whttp_poll(h: u64, event: WhttpPoll, items: Slice[WhttpField], names_values: Slice[u8], body: Slice[u8]) -> WhttpStep can(Alloc, LockLevel <= 1) {
+    var step = WhttpStep { error: 0, abandon: false, submit: false, sleep_ms: 0, hops: event.hops };
+    if !event.channel { step.error = 12029; }
+    else if event.exiting && !event.fetch { step.error = 12017; step.abandon = true; }
+    else if event.complete {
+        step.error = whttp_worker_error(event.worker_error);
+        if step.error != 0 { return step; }
+        let code = event.status;
+        if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+            let r = whttp_redirect_download(h, code, items, names_values, event.hops);
+            if r.error != 0 { step.error = r.error; return step; }
+            if r.value != 0 {
+                if event.fetch && event.now_ns >= event.deadline_ns { step.error = 12002; return step; }
+                step.submit = true;
+                step.hops += 1;
+                return step;
+            }
+        }
+        if event.fetch && (code < 200 || code >= 300) { step.error = 12152; return step; }
+        step.error = whttp_store_response(h, code, items, names_values, body).error;
+    } else if event.finished { step.error = 12029; step.abandon = true; }
+    else if event.now_ns >= event.deadline_ns { step.error = 12002; step.abandon = true; }
+    else { step.sleep_ms = 2; }
+    return step;
+}
+
+@export("C")
+pub fn whttp_detect_auto_proxy(out: MutSlice[u8]) -> WhttpResult {
+    if out.len() != 0 {
+        let empty = [0u8; 8];
+        let r = send(out, empty[..]);
+        if r.error != 0 { return r; }
+    }
+    return fail(12180);
+}
+@export("C")
+pub fn whttp_proxy_config(out: MutSlice[u8], current_user: bool, for_url: bool) -> WhttpResult {
+    if out.len() == 0 { return fail(if for_url { 12180u32 } else { 87u32 }); }
+    var data = [0u8; 32];
+    if current_user { return send(out, data[..]); }
+    data[0] = 1;
+    return send(out, data[..24]);
+}
+
+fn encode_scalar(inout buf: StrBuf, cp: u32) can(Alloc) {
+    if cp < 128 { buf.write_byte(cp as u8); return; }
+    var shift = 6u32;
+    var prefix = 0xc0u32;
+    if cp >= 65536 { shift = 18; prefix = 0xf0; }
+    else if cp >= 2048 { shift = 12; prefix = 0xe0; }
+    buf.write_byte((prefix | (cp >> shift)) as u8);
+    while shift != 0 {
+        shift -= 6;
+        buf.write_byte((0x80u32 | ((cp >> shift) & 63)) as u8);
+    }
+}
+// The caller supplies the readable extent independently of the Win32 count.
+@export("C")
+pub fn whttp_read_wide_counted(units: Slice[u16], count: u32, out: MutSlice[u8]) -> WhttpResult can(Alloc) {
+    let available = units.len();
+    if count == 0 || available == 0 { return fail(87); }
+    var end = 0usize;
+    while end < available && (count == u32.MAX || end < count as usize) && units[end] != 0 { end += 1; }
+    if end == available && (count == u32.MAX || end < count as usize) { return fail(87); }
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    var i = 0usize;
+    while i < end {
+        var cp = units[i] as u32;
+        i += 1;
+        if cp >= 0xd800 && cp <= 0xdfff {
+            if cp < 0xdc00 && i < end && units[i] >= 0xdc00 && units[i] <= 0xdfff {
+                cp = 65536u32 + ((cp - 0xd800) << 10) + (units[i] as u32 - 0xdc00);
+                i += 1;
+            } else { cp = 0xfffd; }
+        }
+        encode_scalar(inout text, cp);
+    }
+    if text.failed() { return fail(8); }
+    return send(out, text.as_slice());
+}

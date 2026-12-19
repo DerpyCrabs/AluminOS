@@ -1,0 +1,223 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ LinearVec };
+import std.core.text.{ is_valid_utf8 };
+import common.{ Reply, ok, fail, CAPACITY, MISSING, INVALID, EXHAUSTED };
+import desktop.{ Notices };
+import session.{ Session, Transaction };
+import editor.{ Editor, Seat };
+
+linear struct Owner {
+    id: usize, system: Session, edits: Transaction, notices: Notices, seat: Seat, editors: LinearVec[Editor],
+}
+impl Owner {
+    fn new(id: usize) -> Owner {
+        return Owner { id: id, system: Session.new(), edits: Transaction.new(), notices: Notices.new(),
+            seat: Seat.new(), editors: LinearVec::[Editor].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Owner { id: _, system, edits, notices, seat: _, editors } = move self;
+        (move editors).dispose();
+        (move system).dispose();
+        (move edits).dispose();
+        (move notices).dispose();
+    }
+    fn index(self, id: usize) -> usize {
+        for i in 0usize..self.editors.len() { if self.editors.at[i].id == id { return i; } }
+        return self.editors.len();
+    }
+    fn focus(inout self, old: usize, new_id: usize) -> Reply can(Alloc) {
+        let a = self.index(old);
+        let b = self.index(new_id);
+        let n = self.editors.len();
+        if old != 0 && a == n || new_id != 0 && b == n { return fail(MISSING); }
+        let client = if b < n { self.editors.at[b].client } else { 0usize };
+        let r = self.system.focus(b < n, client, inout self.edits);
+        if r.error != 0 { return r; }
+        if a < n { self.editors.at[a].attach(0); }
+        if b < n { self.editors.at[b].attach(r.value); }
+        return r;
+    }
+}
+
+linear struct Pool { next: usize, owners: LinearVec[Owner] }
+impl Pool {
+    fn new() -> Pool { return Pool { next: 1, owners: LinearVec::[Owner].new() }; }
+    fn dispose(own self) can(Alloc) {
+        let Pool { next: _, owners } = move self;
+        (move owners).dispose();
+    }
+    fn index(self, id: usize) -> usize {
+        for i in 0usize..self.owners.len() { if self.owners.at[i].id == id { return i; } }
+        return self.owners.len();
+    }
+}
+
+// The only raw address is the pool, always borrowed within this mutex.
+// Handles share one monotonically increasing namespace until teardown.
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked(f: inout scoped fn(inout Pool) -> Reply can(Alloc)) -> Reply can(Alloc, LockLevel <= 1) {
+    return STATE.with::[Reply](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[Pool](1usize);
+                if ptr_is_null(ptr as *mut u8) { return fail(CAPACITY); }
+                trust(RawPtr) { *ptr = Pool.new(); }
+                address = ptr as usize;
+            }
+            let ptr = trust(RawPtr) { address as *mut Pool };
+            return trust(RawPtr) { f(inout *ptr) };
+        });
+}
+fn visit(id: usize, f: inout scoped fn(inout Owner) -> Reply can(Alloc)) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout p| {
+            let i = p.index(id);
+            if i == p.owners.len() { return fail(MISSING); }
+            return f(inout p.owners.at[i]);
+        });
+}
+
+// Whole-service teardown. All outstanding IDs must be surrendered first.
+@export("C")
+pub fn ime_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return; }
+            let ptr = trust(RawPtr) { address as *mut Pool };
+            let pool = trust(RawPtr) { move *ptr };
+            address = 0;
+            free_typed::[Pool](ptr);
+            (move pool).dispose();
+        });
+}
+@export("C")
+pub fn ime_open() -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout p| {
+            if p.next == usize.MAX { return fail(EXHAUSTED); }
+            let id = p.next;
+            try p.owners.push_or_dispose(Owner.new(id)) else |e| return fail(CAPACITY);
+            p.next += 1;
+            return ok(id);
+        });
+}
+@export("C")
+pub fn ime_close(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout p| {
+            let i = p.index(id);
+            if let Some(owner) = p.owners.remove(i) { (move owner).dispose(); return ok(1); }
+            return ok(0);
+        });
+}
+// Status returns current generation (zero when blurred), client, spelling
+// length and method. Focus returns the new identity and old cancel kind.
+@export("C")
+pub fn ime_status(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.system.status(); });
+}
+@export("C")
+pub fn ime_focus(id: usize, active: bool, client: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.system.focus(active, client, inout o.edits); });
+}
+@export("C")
+pub fn ime_idle_method(id: usize, method: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.system.idle(method); });
+}
+// op 0 key, 1 method, 2 cancel, 3 commit, 4 copy, 5 cut, 6 paste.
+// State 0 press, 1 release, 2 repeat. Modifier bits in order from low
+// to high are shift, control, alt, meta and caps lock.
+@export("C")
+pub fn ime_dispatch(id: usize, client: usize, generation: usize, op: u32, code: u32, state: u32, mods: u32, data: Slice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| {
+            return o.system.dispatch(client, generation, op, code, state, mods, data, inout o.edits);
+        });
+}
+// Copy each edit before the next dispatch or focus on this owner. Metadata
+// includes the original client and generation. Reads never replay input.
+@export("C")
+pub fn ime_edit(id: usize, index: usize, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.edits.read(index, dst); });
+}
+@export("C")
+pub fn ime_clipboard(id: usize, op: u32, arg: usize, data: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.system.clipboard.access(op, arg, data, dst); });
+}
+@export("C")
+pub fn ime_notices(id: usize, op: u32, arg: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.notices.access(op, arg); });
+}
+@export("C")
+pub fn ime_editor_new(id: usize, client: usize, text: Slice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    if !is_valid_utf8(text) { return fail(INVALID); }
+    return locked(|inout p| {
+            let i = p.index(id);
+            if i == p.owners.len() { return fail(MISSING); }
+            if p.next == usize.MAX { return fail(EXHAUSTED); }
+            let handle = p.next;
+            let editor = try Editor.new(handle, client, text) else |e| return fail(e);
+            try p.owners.at[i].editors.push_or_dispose(move editor) else |e| return fail(CAPACITY);
+            p.next += 1;
+            return ok(handle);
+        });
+}
+@export("C")
+pub fn ime_editor_destroy(id: usize, editor: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| {
+            let i = o.index(editor);
+            if let Some(item) = o.editors.remove(i) {
+                var old = move item;
+                if old.valid(o.system) { let _ = o.system.focus(false, 0, inout o.edits); }
+                (move old).dispose();
+                return ok(1);
+            }
+            return ok(0);
+        });
+}
+// Zero indicates no editor. Omitting a live old editor leaves its display
+// untouched until stale validation, as with external focus changes.
+@export("C")
+pub fn ime_editor_focus(id: usize, old: usize, next_id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| { return o.focus(old, next_id); });
+}
+// Field 3 with editor zero reads the seat modifiers even while blurred.
+@export("C")
+pub fn ime_display(id: usize, editor: usize, field: u32, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| {
+            let mods = o.seat.modifiers();
+            if editor == 0 && field == 3 { var r = ok(0); r.kind = mods; return r; }
+            let i = o.index(editor);
+            if i == o.editors.len() { return fail(MISSING); }
+            return o.editors.at[i].display(field, mods, dst);
+        });
+}
+// Select(anchor, caret), method, cancel, commit, word left/right(extend).
+@export("C")
+pub fn ime_editor_edit(id: usize, editor: usize, op: u32, a: usize, b: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| {
+            let i = o.index(editor);
+            if i == o.editors.len() { return fail(MISSING); }
+            return o.editors.at[i].edit(inout o.system, op, a, b);
+        });
+}
+@export("C")
+pub fn ime_handle(id: usize, editor: usize, key: u32, state: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| {
+            let i = o.index(editor);
+            if editor != 0 && i == o.editors.len() { return fail(MISSING); }
+            let fresh = o.seat.observe(key, state);
+            if editor == 0 { return ok(0); }
+            let mods = o.seat.modifiers();
+            return o.editors.at[i].handle(inout o.system, key, state, mods, fresh);
+        });
+}
+// Page and row are zero based. a gives total count, kind zero denotes
+// a missing row. With editor zero use the explicit client/generation and
+// read an accepted commit via ime_edit. An editor applies it directly.
+@export("C")
+pub fn ime_candidate(id: usize, editor: usize, client: usize, generation: usize, page: usize, size: usize, row: usize, accept: bool, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return visit(id, |inout o| {
+            if editor == 0 {
+                return o.system.choose(client, generation, page, size, row, accept, dst, inout o.edits);
+            }
+            let i = o.index(editor);
+            if i == o.editors.len() { return fail(MISSING); }
+            return o.editors.at[i].choose(inout o.system, page, size, row, accept, dst);
+        });
+}

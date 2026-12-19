@@ -1,0 +1,6 @@
+import engine.{ ThreadSlot };
+// DL3102
+fn duplicate(own slot: ThreadSlot, consume: fn(own ThreadSlot)) {
+    consume(move slot);
+    consume(move slot);
+}

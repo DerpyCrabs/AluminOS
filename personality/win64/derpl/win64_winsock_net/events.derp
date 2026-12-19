@@ -1,0 +1,193 @@
+import state.{ World, Meta, Event, Selection, LISTEN, CONNECTED, CONNECTING, CLOSED, FAILED };
+import wire.{ WwsResult, err, ok, need, le, word, ptr, read, get };
+
+pub fn depth(w: World, id: u64, tx: bool, udp: bool) -> usize {
+    var n = 0usize;
+    for i in 0usize..w.chunks.len() {
+        let c = w.chunks.at[i];
+        if c.id == id && c.transmit == tx { n += if udp { 1usize } else { c.data.len() - c.offset }; }
+    }
+    return n;
+}
+pub fn available(w: World, m: Meta) -> usize {
+    if !m.udp { return depth(w, m.id, false, false); }
+    for i in 0usize..w.chunks.len() {
+        let c = w.chunks.at[i];
+        if c.id == m.id && !c.transmit { return c.data.len(); }
+    }
+    return 0;
+}
+pub fn writing(w: World, id: u64, before: usize) -> bool {
+    for i in 0usize..before {
+        let op = w.ops.at[i];
+        if !op.done && op.r.socket == id && (op.r.kind == 2 || op.r.kind == 3) { return true; }
+    }
+    return false;
+}
+pub fn window(m: Meta) -> usize { return if m.options.snd < 65536 { 65536usize } else { m.options.snd as usize }; }
+fn writable(w: World, m: Meta) -> bool {
+    if m.options.stop_tx || writing(w, m.id, w.ops.len()) { return false; }
+    if m.udp { return m.phase != CONNECTING && m.phase != CLOSED && m.phase != FAILED && depth(w, m.id, true, true) < 64; }
+    if m.phase != CONNECTED { return false; }
+    if m.native { return m.writable && depth(w, m.id, true, false) < window(m); }
+    let Some(j) = w.index(m.peer) else { return false; };
+    return !w.sockets.at[j].m.options.stop_rx && depth(w, m.peer, false, false) < window(m);
+}
+fn input(w: World, m: Meta) -> bool {
+    if m.phase == LISTEN { return w.pending(m.id) > 0; }
+    return depth(w, m.id, false, m.udp) > 0;
+}
+fn readable(w: World, m: Meta) -> bool {
+    return input(w, m) || (!m.udp && (m.eof || m.phase == CLOSED || (m.native && m.phase == FAILED)));
+}
+fn latch(inout s: Selection, ready: u32, code: u32) {
+    let bits = ready & s.armed;
+    s.armed &= ~bits; s.bits |= bits;
+    for i in 0usize..10usize { if (bits & (1u32 << (i as u32))) != 0 { s.errors[i] = code; } }
+}
+pub fn refresh(inout w: World) {
+    for i in 0usize..w.sockets.len() {
+        let m = w.sockets.at[i].m;
+        if m.selection.armed == 0 { continue; }
+        var s = m.selection;
+        if input(w, m) { latch(inout s, if m.phase == LISTEN { 8u32 } else { 1u32 }, 0); }
+        if m.phase == CONNECTED && m.listener == 0 { latch(inout s, 16, 0); }
+        if writable(w, m) { latch(inout s, 2, 0); }
+        if m.phase == FAILED { latch(inout s, if m.refused { 16u32 } else { 32u32 }, m.reason); }
+        else if m.eof || m.phase == CLOSED { latch(inout s, 32, 0); }
+        w.sockets.at[i].m.selection = s;
+        if s.bits != m.selection.bits { let _ = w.signal(m.pid, s.event, true); }
+    }
+}
+pub fn arm(inout w: World, h: u64, bit: u32) {
+    if let Some(i) = w.index(h) { let s = inout w.sockets.at[i].m.selection; s.armed |= s.mask & bit; }
+}
+pub fn new_event(inout w: World, pid: u32, handle: u64) -> WwsResult can(Alloc) {
+    var id = handle;
+    while id == 0 {
+        if w.next_event > u64.MAX - 2 { return err(10055); }
+        id = w.next_event; w.next_event += 2;
+        if w.event_index(pid, id) != None { id = 0; }
+    }
+    if (id & 1) != 0 || w.event_index(pid, id) != None { return err(10022); }
+    try w.events.push_or_dispose(Event { pid: pid, id: id, signalled: false, closed: false, refs: 0, dirty: false }) else |e| return err(10055);
+    return ok(id);
+}
+pub fn event(inout w: World, pid: u32, id: u64, mode: u32) -> WwsResult can(Alloc) {
+    let Some(i) = w.event_index(pid, id) else { return err(10022); };
+    if w.events.at[i].closed { return err(10022); }
+    if mode == 3 {
+        w.events.at[i].closed = true;
+        if w.events.at[i].refs == 0 { if let Some(v) = w.events.remove(i) { (move v).dispose(); } }
+        return ok(1);
+    }
+    if mode == 1 || mode == 2 { let _ = w.signal(pid, id, mode == 1); return ok(1); }
+    return ok(if w.events.at[i].signalled { 1u64 } else { 0u64 });
+}
+pub fn wait_events(w: World, pid: u32, ids: Slice[u64], all: bool, expired: bool) -> WwsResult {
+    if ids.len() == 0 || ids.len() > 64 { return err(10022); }
+    var count = 0usize; var first = ids.len();
+    for i in 0usize..ids.len() {
+        let Some(j) = w.event_index(pid, ids[i]) else { return err(6); };
+        if w.events.at[j].closed { return err(6); }
+        if w.events.at[j].signalled { count += 1; if first == ids.len() { first = i; } }
+    }
+    if count == ids.len() || (!all && count > 0) { return ok(first as u64); }
+    if expired { return ok(258); }
+    return err(997);
+}
+pub fn select_event(inout w: World, pid: u32, h: u64, id: u64, mask: u32) -> WwsResult can(Alloc) {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let old = w.sockets.at[i].m.selection.event;
+    if mask != 0 {
+        if id == 0 { return err(10022); }
+        let Some(j) = w.event_index(pid, id) else { return err(6); };
+        if w.events.at[j].closed { return err(6); }
+        w.events.at[j].refs += 1; let _ = w.signal(pid, id, false);
+        w.sockets.at[i].m.options.nonblock = true;
+        w.sockets.at[i].m.selection = Selection { event: id, mask: mask, armed: mask, ..default };
+    } else { w.sockets.at[i].m.selection = Selection { ..default }; }
+    w.release(pid, old); refresh(inout w); return ok(0);
+}
+pub fn enumerate(inout w: World, pid: u32, h: u64, id: u64, b: MutSlice[u8]) -> WwsResult {
+    if b.len() < 44 { return need(44, 10014); }
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    if id != 0 {
+        let Some(j) = w.event_index(pid, id) else { return err(10022); };
+        if w.events.at[j].closed { return err(10022); }
+        let _ = w.signal(pid, id, false);
+    }
+    let s = inout w.sockets.at[i].m.selection;
+    word(b, 0, s.bits); s.bits = 0;
+    for j in 0usize..10usize { word(b, 4 + 4 * j, s.errors[j]); s.errors[j] = 0; }
+    return ok(0);
+}
+fn poll_bits(w: World, pid: u32, h: u64, mask: u32) -> u32 {
+    if h == u64.MAX { return 0; }
+    let Some(i) = w.find(pid, h) else { return 4; };
+    let m = w.sockets.at[i].m;
+    var bits = 0u32;
+    if (mask & 256) != 0 && readable(w, m) { bits |= 256; }
+    if (mask & 16) != 0 && writable(w, m) { bits |= 16; }
+    if m.phase == FAILED { bits |= 1; if m.refused { bits |= 2 | (mask & 16); } }
+    if m.eof || m.phase == CLOSED { bits |= 2; }
+    return bits;
+}
+pub fn poll(w: World, pid: u32, b: MutSlice[u8], expired: bool) -> WwsResult {
+    if b.len() == 0 { return ok(0); }
+    if b.len() % 16 != 0 || b.len() > 16384 { return err(10022); }
+    var count = 0u64;
+    for i in 0usize..(b.len() / 16) {
+        let at = i * 16;
+        let bits = poll_bits(w, pid, read(b, at, 8), read(b, at + 8, 2) as u32);
+        if bits != 0 { count += 1; }
+    }
+    if count == 0 && !expired { return err(997); }
+    for i in 0usize..(b.len() / 16) {
+        let at = i * 16;
+        let bits = poll_bits(w, pid, read(b, at, 8), read(b, at + 8, 2) as u32);
+        le(b, at + 10, bits as u64, 2);
+    }
+    return ok(count);
+}
+fn fd_count(b: Slice[u8]) -> Result[usize, u32] {
+    if b.len() == 0 { return Ok(0usize); }
+    ensure(b.len() >= 4, 10014u32);
+    let n = get(b, 0) as usize;
+    ensure(n <= 64, 10022u32);
+    ensure(n == 0 || b.len() >= 8 + 8 * n, 10014u32);
+    return Ok(n);
+}
+pub fn contains(b: Slice[u8], h: u64) -> bool {
+    let n = try fd_count(b) else |e| return false;
+    for i in 0usize..n { if read(b, 8 + 8 * i, 8) == h { return true; } }
+    return false;
+}
+fn filter(w: World, pid: u32, b: MutSlice[u8], kind: u32, commit: bool) -> Result[usize, u32] {
+    let n = try fd_count(b);
+    var count = 0usize;
+    for i in 0usize..n {
+        let h = read(b, 8 + i * 8, 8);
+        let Some(j) = w.find(pid, h) else { return Err(10038u32); };
+        let m = w.sockets.at[j].m;
+        let ready = if kind == 0 { readable(w, m) } else if kind == 1 { writable(w, m) } else { m.phase == FAILED };
+        if ready { if commit { ptr(b, 8 + count * 8, h); } count += 1; }
+    }
+    if commit && b.len() > 0 { word(b, 0, count as u32); }
+    return Ok(count);
+}
+pub fn select_sets(w: World, pid: u32, r: MutSlice[u8], s: MutSlice[u8], x: MutSlice[u8], expired: bool) -> WwsResult {
+    let a = try fd_count(r) else |e| return err(e);
+    let b = try fd_count(s) else |e| return err(e);
+    let c = try fd_count(x) else |e| return err(e);
+    if a + b + c == 0 { return err(10022); }
+    var total = 0usize;
+    for pass in 0usize..2usize {
+        let nr = try filter(w, pid, r, 0, pass == 1) else |e| return err(e);
+        let ns = try filter(w, pid, s, 1, pass == 1) else |e| return err(e);
+        let nx = try filter(w, pid, x, 2, pass == 1) else |e| return err(e);
+        total = nr + ns + nx;
+        if total == 0 && !expired { return err(997); }
+    }
+    return ok(total as u64);
+}

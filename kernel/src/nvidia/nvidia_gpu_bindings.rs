@@ -41,6 +41,7 @@ impl Bindings {
     /// Must be the plan prepared from this unchanged ledger while exclusively
     /// borrowed by its VM owner. No page-table operation may remain in flight.
     pub fn commit(&mut self,change:Change) {self.entries=change.next;}
+    #[allow(dead_code)]
     pub fn covers(&self,offset:u64,bytes:u64)->bool {
         let Some(end)=offset.checked_add(bytes).filter(|end|bytes!=0 && *end<=self.bytes) else{return false;};
         let mut at=offset;

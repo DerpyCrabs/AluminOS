@@ -1,0 +1,4 @@
+import ring.{ Reservation };
+
+// DL3101
+fn abandon(own slot: Reservation) {}

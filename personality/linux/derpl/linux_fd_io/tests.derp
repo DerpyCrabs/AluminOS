@@ -1,0 +1,896 @@
+import c_abi.{
+    lfd_receive_gpu, lfd_dmabuf_create, lfd_dmabuf_info, lfd_dmabuf_reclaim, lfd_sync_create, lfd_sync_info, lfd_sync_signal,
+    lfd_sync_reclaim, lfd_retain_right, lfd_install_right, lfd_release_right,
+    lfd_access, lfd_add_entry, lfd_bind, lfd_close, lfd_close_range, lfd_complete,
+    lfd_console, lfd_create, lfd_deadline, lfd_dirent64, lfd_dup, lfd_dup2,
+    lfd_dup3, lfd_epoch, lfd_epoll_create1, lfd_epoll_ctl, lfd_epoll_wait, lfd_eventfd,
+    lfd_exec, lfd_exit, lfd_fallocate, lfd_flock, lfd_fcntl, lfd_fork, lfd_fstat, lfd_ftruncate,
+    lfd_getdents64, lfd_info, lfd_list_fds, lfd_lseek, lfd_memfd_create, lfd_memfd_fill, lfd_memfd_flush,
+    lfd_memfd_map, lfd_memfd_unmap, lfd_native_stat, lfd_open_virtual, lfd_overlay, lfd_pipe2,
+    lfd_poll, lfd_ppoll, lfd_read, lfd_ready, lfd_select, lfd_socketpair,
+    lfd_stat, lfd_stat_virtual, lfd_statfs, lfd_statx, lfd_timerfd_create, lfd_timerfd_time, lfd_write
+};
+import wire.{ LfdStat, get, put, CLOEXEC, NONBLOCK };
+import virtual.{ LfdContext };
+import std.core.text.{ slice_eq };
+
+fn start() can(Alloc, Panic, LockLevel <= 1) { assert_eq(lfd_create(1, 65536, false), 0i64); }
+fn finish() can(Alloc, Panic, LockLevel <= 1) { assert_eq(lfd_exit(1), 0i64); }
+fn read(fd: i32, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) { return lfd_read(1, fd, -1, 0, "", out); }
+fn write(fd: i32, bytes: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) { return lfd_write(1, fd, -1, bytes); }
+fn add(fd: i32, value: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    var b = [0u8; 8]; put(b.as_mut_slice(), 0, value, 8); return write(fd, b[..]);
+}
+
+@test
+fn aliases_and_exec() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    assert_eq(lfd_memfd_create(1, 1), 0i64);
+    assert_eq(lfd_dup(1, 0), 1i64);
+    assert_eq(lfd_dup2(1, 0, 0), 0i64);
+    assert_eq(lfd_dup3(1, 0, 0, 0), -22i64);
+    assert_eq(lfd_dup3(1, 0, 5, 1), -22i64);
+    assert_eq(lfd_dup2(1, 0, 65536), -9i64);
+    assert_eq(lfd_fcntl(1, 0, 1, 0), 1i64);
+    assert_eq(lfd_fcntl(1, 1, 1, 0), 0i64);
+    assert_eq(lfd_fcntl(1, 0, 4, 0x800), 0i64);
+    assert_eq(lfd_fcntl(1, 1, 3, 0), 0x802i64);
+    assert_eq(lfd_fcntl(1, 0, 1030, 30000), 30000i64);
+    assert_eq(lfd_fcntl(1, 0, 0, 30000), 30001i64);
+    assert_eq(lfd_fcntl(1, 0, 0, 65536), -22i64);
+    assert_eq(lfd_dup3(1, 0, 44, CLOEXEC), 44i64);
+    assert_eq(lfd_exec(1), 0i64);
+    assert_eq(lfd_close(1, 44), -9i64);
+    assert_eq(lfd_close(1, 30000), -9i64);
+    assert_eq(lfd_close(1, 30001), 0i64);
+    assert_eq(lfd_dup(1, 1), 0i64);
+    assert_eq(lfd_close_range(1, 0, u32.MAX, 4), 0i64);
+    assert_eq(lfd_exec(1), 0i64);
+    assert_eq(lfd_dup(1, 1), -9i64);
+}
+
+@test
+fn fork_share_and_limits() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(lfd_create(1, 2, false), 0i64); defer finish();
+    assert_eq(lfd_create(1, 1, false), -17i64);
+    assert_eq(lfd_memfd_create(1, 1), 0i64);
+    var pair = [0u64; 2];
+    assert_eq(lfd_pipe2(1, 0, 0, pair.as_mut_slice()), -24i64);
+    assert_eq(lfd_dup(1, 0), 1i64);
+    assert_eq(lfd_dup(1, 0), -24i64);
+    assert_eq(lfd_fork(1, 2, true), 0i64);
+    assert_eq(lfd_fork(1, 3, false), 0i64);
+    assert_eq(lfd_close(2, 1), 0i64);
+    assert_eq(lfd_close(1, 1), -9i64);
+    assert_eq(lfd_exec(2), 0i64);
+    assert_eq(lfd_close(2, 0), -9i64);
+    assert_eq(lfd_exit(2), 0i64);
+    assert_eq(write(0, "data"), 4i64);
+    assert_eq(lfd_lseek(3, 1, 0, 1), 4i64);
+    assert_eq(lfd_exit(3), 0i64);
+    assert_eq(lfd_exit(3), -9i64);
+    assert_eq(lfd_create(3, 1, false), 0i64);
+    assert_eq(lfd_close(3, 0), -9i64);
+    assert_eq(lfd_exit(3), 0i64);
+}
+
+@test
+fn pipe_wrap_and_last_alias() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var p = [9u64; 2]; var b = [0u8; 3]; var a = [0u8; 5];
+    assert_eq(lfd_pipe2(1, NONBLOCK, 5, p.as_mut_slice()), 0i64);
+    assert_eq(p[0], 0u64); assert_eq(p[1], 1u64);
+    assert_eq(read(0, b.as_mut_slice()), -11i64);
+    assert_eq(write(1, "abcdef"), 5i64);
+    assert_eq(write(1, "x"), -11i64);
+    assert_eq(read(0, b.as_mut_slice()), 3i64);
+    assert(slice_eq(b[..], "abc"));
+    assert_eq(write(1, "fgh"), 3i64);
+    assert_eq(lfd_dup(1, 1), 2i64);
+    assert_eq(lfd_close(1, 1), 0i64);
+    assert_eq(read(0, a.as_mut_slice()), 5i64);
+    assert(slice_eq(a[..], "defgh"));
+    assert_eq(read(0, b.as_mut_slice()), -11i64);
+    assert_eq(lfd_close(1, 2), 0i64);
+    assert_eq(read(0, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_pipe2(1, 0, 0, p.as_mut_slice()), 0i64);
+    assert_eq(read(1, b.as_mut_slice()), -512i64);
+    assert_eq(lfd_dup2(1, 0, 1), 1i64);
+    assert_eq(write(2, "x"), -32i64);
+    assert_eq(lfd_lseek(1, 0, 0, 0), -29i64);
+}
+
+@test
+fn duplex_and_poll_errors() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var p = [0u64; 2]; var b = [0u8; 1]; var fds = [0u8; 8];
+    assert_eq(lfd_socketpair(1, NONBLOCK, 1, p.as_mut_slice()), 0i64);
+    assert_eq(write(0, "a"), 1i64); assert_eq(write(1, "b"), 1i64);
+    assert_eq(read(1, b.as_mut_slice()), 1i64); assert_eq(b[0], 97u8);
+    assert_eq(lfd_close(1, 1), 0i64);
+    fds[4] = 5; fds[5] = 32;
+    assert_eq(lfd_poll(1, 0, fds.as_mut_slice()), 1i64);
+    assert_eq(get(fds[..], 6, 2), 0x2019u64);
+    assert_eq(read(0, b.as_mut_slice()), 1i64); assert_eq(b[0], 98u8);
+    assert_eq(read(0, b.as_mut_slice()), 0i64);
+}
+
+@test
+fn counter_modes_and_overflow() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [0u8; 8];
+    assert_eq(lfd_eventfd(1, 2, NONBLOCK | 1), 0i64);
+    assert_eq(read(0, b.as_mut_slice()), 8i64); assert_eq(get(b[..], 0, 8), 1u64);
+    assert_eq(read(0, b.as_mut_slice()), 8i64); assert_eq(read(0, b.as_mut_slice()), -11i64);
+    assert_eq(lfd_eventfd(1, 0, NONBLOCK), 1i64);
+    assert_eq(write(1, "bad"), -22i64);
+    assert_eq(add(1, u64.MAX), -22i64);
+    assert_eq(add(1, u64.MAX - 1), 8i64); assert_eq(add(1, 1), -11i64);
+    assert_eq(read(1, b.as_mut_slice()), 8i64); assert_eq(get(b[..], 0, 8), u64.MAX - 1);
+    assert_eq(read(1, b.as_mut_slice()), -11i64);
+}
+
+@test
+fn timer_phase_and_wall_time() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [0u8; 8]; var old = [0u64; 2];
+    assert_eq(lfd_timerfd_create(1, 2, 0), -22i64);
+    assert_eq(lfd_timerfd_create(1, 0, NONBLOCK), 0i64);
+    assert_eq(lfd_timerfd_time(1, 0, true, 1, 105, 3, 20, 100, old.as_mut_slice()), 0i64);
+    assert_eq(lfd_deadline(20), 25u64);
+    assert_eq(lfd_read(1, 0, -1, 24, "", b.as_mut_slice()), -11i64);
+    assert_eq(lfd_timerfd_time(1, 0, false, 0, 0, 0, 35, 0, old.as_mut_slice()), 0i64);
+    assert_eq(old[0], 3u64); assert_eq(old[1], 2u64);
+    assert_eq(lfd_read(1, 0, -1, 35, "", b.as_mut_slice()), 8i64); assert_eq(get(b[..], 0, 8), 4u64);
+    assert_eq(lfd_deadline(35), 37u64);
+    assert_eq(lfd_timerfd_time(1, 0, true, 0, 2, 0, 35, 0, old.as_mut_slice()), 0i64);
+    assert_eq(lfd_read(1, 0, -1, 37, "", b.as_mut_slice()), 8i64);
+    assert_eq(lfd_deadline(37), 0u64);
+    assert_eq(lfd_timerfd_time(1, 0, true, 0, 2, 0, u64.MAX, 0, old.as_mut_slice()), -75i64);
+}
+
+@test
+fn memfd_holes_and_seals() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [0u8; 8];
+    assert_eq(lfd_memfd_create(1, 0), 0i64);
+    assert_eq(lfd_fcntl(1, 0, 1033, 2), -1i64);
+    assert_eq(lfd_memfd_create(1, 2), 1i64);
+    assert_eq(write(1, "abc"), 3i64); assert_eq(lfd_write(1, 1, 7, "z"), 1i64);
+    assert_eq(lfd_lseek(1, 1, 0, 1), 3i64);
+    assert_eq(lfd_read(1, 1, 0, 0, "", b.as_mut_slice()), 8i64);
+    assert_eq(get(b[..], 0, 8), 0x7a00000000636261u64);
+    assert_eq(lfd_ftruncate(1, 1, 2), 0i64);
+    assert_eq(lfd_ftruncate(1, 1, 8), 0i64);
+    assert_eq(lfd_read(1, 1, 0, 0, "", b.as_mut_slice()), 8i64);
+    assert_eq(get(b[..], 0, 8), 0x6261u64);
+    assert_eq(lfd_dup(1, 1), 2i64);
+    assert_eq(lfd_fcntl(1, 2, 1033, 6), 0i64);
+    assert_eq(lfd_ftruncate(1, 1, 1), -1i64); assert_eq(lfd_ftruncate(1, 1, 10), -1i64);
+    assert_eq(lfd_write(1, 1, 8, "z"), -1i64);
+    assert_eq(lfd_fcntl(1, 1, 1033, 9), 0i64);
+    assert_eq(lfd_fcntl(1, 2, 1034, 0), 15i64);
+    assert_eq(write(2, "a"), -1i64); assert_eq(lfd_fcntl(1, 2, 1033, 0), -1i64);
+}
+
+@test
+fn epoll_edges_aliases_and_rearm() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var b = [0u8; 12]; var a = [0u8; 16]; var value = [0u8; 8];
+    assert_eq(lfd_epoll_create1(1, 0), 0i64);
+    assert_eq(lfd_eventfd(1, 1, 0), 1i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 0, 1, 0), -22i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 1, 1, 33), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 1, 1, 33), -17i64);
+    for i in 0usize..2usize {
+        assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+        assert_eq(get(b[..], 4, 8), 33u64);
+    }
+    assert_eq(lfd_epoll_ctl(1, 0, 3, 1, 0x80000001, 44), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, true, a.as_mut_slice()), 1i64);
+    assert_eq(get(a[..], 8, 8), 44u64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 0i64);
+    assert_eq(read(1, value.as_mut_slice()), 8i64);
+    assert_eq(add(1, 5), 8i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 3, 1, 0x40000001, 55), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 3, 1, 0xc0000001, 66), 0i64);
+    assert_eq(lfd_dup(1, 1), 2i64); assert_eq(lfd_close(1, 1), 0i64);
+    assert_eq(lfd_eventfd(1, 1, 0), 1i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 2, 1, 0, 0), -2i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+    assert_eq(get(b[..], 4, 8), 66u64);
+    assert_eq(lfd_close(1, 2), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 1, 4, 11), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 2, 1, 0, 0), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 0i64);
+}
+
+@test
+fn epoll_hup_err_and_timer() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var p = [0u64; 2]; var b = [0u8; 12];
+    assert_eq(lfd_epoll_create1(1, 0), 0i64);
+    assert_eq(lfd_pipe2(1, 0, 4, p.as_mut_slice()), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 1, 0, 1), 0i64);
+    assert_eq(lfd_close(1, 2), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+    assert_eq(b[0], 16u8); assert_eq(lfd_close(1, 1), 0i64);
+    assert_eq(lfd_pipe2(1, 0, 4, p.as_mut_slice()), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 2, 4, 1), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+    assert_eq(b[0], 4u8); assert_eq(lfd_close(1, 1), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+    assert_eq(b[0], 8u8); assert_eq(lfd_close(1, 2), 0i64);
+    assert_eq(lfd_timerfd_create(1, 1, 0), 1i64);
+    assert_eq(lfd_timerfd_time(1, 1, true, 0, 10, 0, 0, 0, p.as_mut_slice()), 0i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 1, 1, 2), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 9, false, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_epoll_wait(1, 0, 10, false, b.as_mut_slice()), 1i64);
+    assert_eq(b[0], 1u8);
+}
+
+@test
+fn dynamic_watches_round_robin() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [0u8; 12];
+    assert_eq(lfd_epoll_create1(1, 0), 0i64);
+    for i in 1i32..601i32 {
+        assert_eq(lfd_eventfd(1, 1, 0), i as i64);
+        assert_eq(lfd_epoll_ctl(1, 0, 1, i, 1, i as u64), 0i64);
+    }
+    for i in 1u64..601u64 {
+        assert_eq(lfd_epoll_wait(1, 0, 0, false, b.as_mut_slice()), 1i64);
+        assert_eq(get(b[..], 4, 8), i);
+    }
+    for pid in 2i32..35i32 { assert_eq(lfd_create(pid, 1, false), 0i64); }
+    for pid in 2i32..35i32 { assert_eq(lfd_exit(pid), 0i64); }
+}
+
+@test
+fn poll_select_and_external_wakes() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [0u8; 24];
+    let st = LfdStat { ..default };
+    assert_eq(lfd_bind(1, 0, st, true, 4), 0i64);
+    b[4] = 65; b[5] = 1; b[8] = 2; put(b.as_mut_slice(), 16, 0xffffffff, 4);
+    assert_eq(lfd_ppoll(1, 0, b.as_mut_slice()), 2i64);
+    assert_eq(get(b[..], 6, 2), 256u64); assert_eq(b[14], 32u8); assert_eq(b[22], 0u8);
+    let epoch = lfd_epoch();
+    assert_eq(lfd_ready(1, 0, 3), 0i64); assert(lfd_epoch() != epoch);
+    assert_eq(lfd_poll(1, 0, b.as_mut_slice()), 2i64);
+    assert_eq(get(b[..], 6, 2), 65u64);
+    var r = [3u64]; var w = [1u64]; var x = [1u64];
+    assert_eq(lfd_select(1, 2, 0, r.as_mut_slice(), w.as_mut_slice(), x.as_mut_slice()), -9i64);
+    assert_eq(r[0], 3u64); assert_eq(w[0], 1u64);
+    r[0] = 1;
+    assert_eq(lfd_select(1, 1, 0, r.as_mut_slice(), w.as_mut_slice(), x.as_mut_slice()), 2i64);
+    assert_eq(w[0], 0u64); assert_eq(r[0], 1u64); assert_eq(x[0], 1u64);
+}
+
+@test
+fn stat_layouts() can(Panic) {
+    var b = [255u8; 256];
+    let st = LfdStat { ino: 1234, links: 7, mode: 0x81a4, uid: 13, gid: 17, size: 900, rdev: 29,
+        mtime: -8, mnsec: 61, ctime: 301, blocks: 2, ..default };
+    assert_eq(lfd_stat(st, false, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 16, 8), 7u64); assert_eq(get(b[..], 24, 4), 0x81a4u64);
+    assert_eq(get(b[..], 40, 8), 29u64); assert_eq(b[143], 0u8); assert_eq(b[144], 255u8);
+    b[128] = 255;
+    assert_eq(lfd_stat(st, true, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 16, 4), 0x81a4u64); assert_eq(get(b[..], 20, 4), 7u64);
+    assert_eq(get(b[..], 24, 4), 13u64); assert_eq(get(b[..], 32, 8), 29u64);
+    assert_eq(get(b[..], 88, 8), u64.MAX - 7); assert_eq(b[127], 0u8); assert_eq(b[128], 255u8);
+    assert_eq(lfd_statx(st, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 0, 4), 0x7ffu64); assert_eq(get(b[..], 28, 2), 0x81a4u64);
+    assert_eq(get(b[..], 32, 8), 1234u64); assert_eq(get(b[..], 80, 8), 301u64);
+    assert_eq(get(b[..], 120, 4), 61u64); assert_eq(get(b[..], 144, 8), 1u64); assert_eq(b[255], 0u8);
+    assert_eq(lfd_access(st, 2), -13i64);
+}
+
+@test
+fn dirent_padding_and_resume() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var small = [77u8; 24]; var b = [77u8; 32];
+    assert_eq(lfd_dirent64(37, 2, 8, "hello.rs", small.as_mut_slice()), -22i64);
+    assert_eq(small[0], 77u8);
+    assert_eq(lfd_bind(1, 0, LfdStat { mode: 0x41ed, ..default }, false, 0), 0i64);
+    assert_eq(lfd_add_entry(1, 0, 3, 4, "."), 0i64);
+    assert_eq(lfd_add_entry(1, 0, 37, 8, "hello.rs"), 0i64);
+    assert_eq(lfd_dup(1, 0), 1i64);
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 24i64);
+    assert_eq(lfd_getdents64(1, 1, small.as_mut_slice()), -22i64);
+    assert_eq(lfd_getdents64(1, 1, b.as_mut_slice()), 32i64);
+    assert_eq(get(b[..], 8, 8), 2u64); assert_eq(b[16], 32u8); assert_eq(b[18], 8u8);
+    assert(slice_eq(b[19..27], "hello.rs")); assert_eq(b[27], 0u8); assert_eq(b[31], 0u8);
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_lseek(1, 0, 0, 0), 0i64);
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 24i64);
+    assert_eq(read(0, b.as_mut_slice()), -21i64);
+}
+
+fn virtual_file(path: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    let maps = [4096u64, 8192u64, 0u64];
+    return lfd_open_virtual(1, path, 0, LfdContext { cpus: 4, ..default }, "/bin/app", "app", maps[..]);
+}
+@test
+fn tmpfile_linkability() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    let ctx = LfdContext { ..default }; let maps = [0u64; 0];
+    assert_eq(lfd_open_virtual(1, "/tmp", 0x490002, ctx, "", "", maps[..]), -95i64);
+    assert_eq(lfd_open_virtual(1, "/tmp", 0x410080, ctx, "", "", maps[..]), -22i64);
+    assert_eq(lfd_open_virtual(1, "/tmp", 0x490082, ctx, "", "", maps[..]), 0i64);
+    assert_eq(write(0, "ok"), 2i64);
+}
+@test
+fn virtual_snapshots() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [0u8; 256];
+    assert_eq(virtual_file("/proc/self/cmdline"), 0i64);
+    assert_eq(read(0, b.as_mut_slice()), 4i64); assert_eq(b[3], 0u8);
+    assert_eq(virtual_file("/proc/self/maps"), 1i64);
+    let n = read(1, b.as_mut_slice());
+    assert(slice_eq(b[..n as usize], "000000001000-000000002000 rw-p 00000000 00:00 0\n"));
+    assert_eq(virtual_file("/sys/devices/system/cpu/cpu4"), -2i64);
+    assert_eq(virtual_file("/sys/devices/system/cpu/online"), 2i64);
+    assert_eq(virtual_file("/proc/self/fd/2"), 3i64);
+    assert_eq(read(3, b.as_mut_slice()), 4i64); assert(slice_eq(b[..4], "0-3\n"));
+    assert_eq(read(2, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_getdents64(1, 2, b.as_mut_slice()), -20i64);
+    assert_eq(virtual_file("/sys/devices/system/cpu/cpu1/topology"), 4i64);
+    assert(lfd_getdents64(1, 4, b.as_mut_slice()) > 0);
+    assert_eq(lfd_fstat(1, 4, 1, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 16, 4), 0x416du64);
+    assert_eq(virtual_file("/dev/null"), 5i64);
+    assert_eq(read(5, b.as_mut_slice()), 0i64); assert_eq(write(5, "ok"), 2i64);
+    assert_eq(virtual_file("/dev/zero"), 6i64);
+    assert_eq(read(6, b.as_mut_slice()), 256i64); assert_eq(b[16], 0u8);
+    assert_eq(virtual_file("/dev/urandom"), 7i64);
+    assert_eq(lfd_read(1, 7, -1, 0, "xyz", b.as_mut_slice()), 3i64); assert(slice_eq(b[..3], "xyz"));
+    assert_eq(lfd_overlay("/etc/a", true, true, b.as_mut_slice()), -2i64);
+    assert_eq(lfd_overlay("/var/tmp/a", false, true, b.as_mut_slice()), 19i64);
+    assert(slice_eq(b[..19], "/native/linux/tmp/a"));
+}
+
+@test
+fn console_flush_and_tail() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(lfd_create(1, 10, true), 0i64); defer finish(); var b = [0u8; 2048];
+    assert_eq(write(1, "ab\r"), 3i64); assert_eq(write(1, "\ncd"), 3i64);
+    assert_eq(lfd_console(1, false, false, b.as_mut_slice()), 3i64); assert(slice_eq(b[..3], "ab\n"));
+    assert_eq(lfd_console(1, false, true, b.as_mut_slice()), 3i64); assert(slice_eq(b[..3], "cd\n"));
+    for i in 0usize..550usize { assert_eq(write(2, "x\n"), 2i64); }
+    let n = lfd_console(1, true, true, b.as_mut_slice());
+    assert(slice_eq(b[1024..(n as usize) - 64], "... (38 lines suppressed, 1100 total bytes)\n"));
+}
+
+@test
+fn mapped_memfd_lifetime_and_write_seals() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    assert_eq(lfd_memfd_create(1, 2), 0i64);
+    assert_eq(lfd_ftruncate(1, 0, 4), 0i64);
+    let id = lfd_memfd_map(1, 0, true);
+    assert(id > 0);
+    assert_eq(lfd_fcntl(1, 0, 1033, 8), -16i64);
+    assert_eq(lfd_fcntl(1, 0, 1033, 16), 0i64);
+    assert_eq(write(0, "test"), -1i64);
+    assert_eq(lfd_memfd_map(1, 0, true), -1i64);
+    assert_eq(lfd_fork(1, 2, false), 0i64);
+    assert_eq(lfd_memfd_unmap(1, id), 0i64);
+    assert_eq(lfd_memfd_unmap(1, id), -9i64);
+    assert_eq(lfd_fcntl(1, 0, 1033, 8), -16i64);
+    assert_eq(lfd_memfd_flush(2, id, 1, "abcdef"), 3i64);
+    assert_eq(lfd_exec(2), 0i64);
+    assert_eq(lfd_memfd_flush(2, id, 1, "x"), -9i64);
+    assert_eq(lfd_exit(2), 0i64);
+    assert_eq(lfd_fcntl(1, 0, 1033, 8), 0i64);
+    let ro = lfd_memfd_map(1, 0, false);
+    assert(ro > id);
+    assert_eq(lfd_close(1, 0), 0i64);
+    assert_eq(lfd_memfd_create(1, 2), 0i64);
+    assert_eq(lfd_memfd_flush(1, ro, 0, "xyz"), -1i64);
+    var b = [77u8; 8];
+    assert_eq(lfd_memfd_fill(1, ro, 0, b.as_mut_slice()), 4i64);
+    assert_eq(get(b[..], 0, 8), 0x63626100u64);
+    assert_eq(lfd_memfd_unmap(1, ro), 0i64);
+    assert_eq(read(0, b.as_mut_slice()), 0i64);
+}
+
+@test
+fn metadata_and_native_completion() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    let meta = lfd_native_stat(LfdStat { dev: 0, ino: 0, mode: 0x8006, size: 513, ..default }, false);
+    assert_eq(meta.mode, 0x81b6u32); assert_eq(meta.blocks, 2i64);
+    assert_eq(meta.dev, 1u64); assert_eq(meta.ino, 1u64);
+    let st = lfd_native_stat(LfdStat { uid: 0, gid: 47, mode: 0x81a4, blocks: 31, ..default }, true);
+    assert_eq(st.uid, 1000u32); assert_eq(st.gid, 47u32); assert_eq(st.blocks, 31i64);
+    var info = [0u64; 6];
+    assert_eq(lfd_bind(1, CLOEXEC, meta, false, 0), 0i64);
+    assert_eq(lfd_dup(1, 0), 1i64);
+    assert_eq(lfd_info(1, 0, info.as_mut_slice()), 0i64);
+    let token = info[0];
+    assert_eq(info[4], 2u64); assert_eq(info[5], 1u64);
+    assert_eq(lfd_close(1, 0), 0i64);
+    assert_eq(lfd_bind(1, 0, st, false, 0), 0i64);
+    assert_eq(lfd_complete(token, 512, meta), 0i64);
+    assert_eq(lfd_lseek(1, 1, 0, 1), 512i64);
+    assert_eq(lfd_lseek(1, 0, 0, 1), 0i64);
+    assert_eq(lfd_close(1, 1), 0i64);
+    assert_eq(lfd_complete(token, 13, st), -9i64);
+}
+
+@test
+fn virtual_stat_without_free_descriptor() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(lfd_create(1, 1, false), 0i64); defer finish();
+    assert_eq(lfd_memfd_create(1, 0), 0i64);
+    assert_eq(lfd_ftruncate(1, 0, 777), 0i64);
+    let ctx = LfdContext { ..default }; let maps = [0u64; 3]; var b = [0u8; 256];
+    assert_eq(lfd_stat_virtual(1, "/proc/self/fd/0", ctx, "", "", maps[..], 2, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 40, 8), 777u64);
+    assert_eq(lfd_stat_virtual(1, "/proc/self/exe", ctx, "/a", "", maps[..], 0, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 48, 8), 2u64);
+    assert_eq(lfd_stat_virtual(1, "/dev/tty", ctx, "", "", maps[..], 1, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 8, 8), 30u64);
+    assert_eq(lfd_stat_virtual(1, "/sys/devices/system/cpu/cpu1", ctx, "", "", maps[..], 1, b.as_mut_slice()), -2i64);
+}
+
+@test
+fn sealed_payload_boundaries() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var b = [0u8; 144];
+    for size in 65536i64..65538i64 {
+        assert_eq(lfd_memfd_create(1, 3), 0i64);
+        assert_eq(lfd_lseek(1, 0, 0, 3), -6i64);
+        assert_eq(lfd_lseek(1, 0, 0, 4), -6i64);
+        assert_eq(lfd_ftruncate(1, 0, size as u64), 0i64);
+        assert_eq(lfd_write(1, 0, size - 1, "z"), 1i64);
+        assert_eq(lfd_fcntl(1, 0, 1033, 15), 0i64);
+        assert_eq(lfd_fcntl(1, 0, 1034, 0), 15i64);
+        assert_eq(lfd_fstat(1, 0, 0, b.as_mut_slice()), 0i64);
+        assert_eq(get(b[..], 48, 8), size as u64);
+        assert_eq(lfd_statfs(1, 0, "/proc", b.as_mut_slice()), 0i64);
+        assert_eq(get(b[..], 0, 8), 0x01021994u64);
+        assert_eq(lfd_lseek(1, 0, 0, 4), size);
+        assert_eq(lfd_lseek(1, 0, 0, 1), size);
+        assert_eq(lfd_lseek(1, 0, 0, 3), 0i64);
+        assert_eq(lfd_lseek(1, 0, size - 1, 4), size);
+        assert_eq(lfd_lseek(1, 0, size - 1, 3), size - 1);
+        for w in 3u32..5u32 {
+            assert_eq(lfd_lseek(1, 0, -1, w), -6i64);
+            assert_eq(lfd_lseek(1, 0, size, w), -6i64);
+            assert_eq(lfd_lseek(1, 0, i64.MAX, w), -6i64);
+        }
+        assert_eq(lfd_lseek(1, 0, 0, 1), size - 1);
+        assert_eq(lfd_lseek(1, 0, -2, 2), size - 2);
+        let first = lfd_memfd_map(1, 0, false); let second = lfd_memfd_map(1, 0, false);
+        assert(first > 0 && second > first);
+        assert_eq(lfd_close(1, 0), 0i64);
+        assert_eq(lfd_memfd_fill(1, first, (size - 1) as usize, b.as_mut_slice()), 1i64);
+        assert_eq(b[0], 122u8); assert_eq(lfd_memfd_unmap(1, first), 0i64);
+        assert_eq(lfd_memfd_fill(1, second, (size - 2) as usize, b.as_mut_slice()), 2i64);
+        assert_eq(b[1], 122u8); assert_eq(lfd_memfd_unmap(1, second), 0i64);
+    }
+}
+
+@test
+fn allocation_ranges_and_seals() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish(); var b = [99u8; 10];
+    assert_eq(lfd_fallocate(1, 0, 0, 0, 8), -9i64);
+    assert_eq(lfd_memfd_create(1, 2), 0i64);
+    assert_eq(lfd_fallocate(1, 0, 0, -1, 2), -22i64);
+    assert_eq(lfd_fallocate(1, 0, 0, 1, 0), -22i64);
+    assert_eq(lfd_fallocate(1, 0, 0, 1, -1), -22i64);
+    assert_eq(lfd_fallocate(1, 0, 1, 2, i64.MAX), -27i64);
+    assert_eq(lfd_fallocate(1, 0, 3, i64.MAX, 1), -27i64);
+    assert_eq(lfd_fallocate(1, 0, 2, 0, 1), -95i64);
+    assert_eq(lfd_fallocate(1, 0, 16, 0, 1), -95i64);
+    assert_eq(write(0, "abcdef"), 6i64);
+    assert_eq(lfd_fallocate(1, 0, 1, 20, 7), 0i64);
+    assert_eq(lfd_lseek(1, 0, 0, 2), 6i64);
+    assert_eq(lfd_fallocate(1, 0, 0, 7, 3), 0i64);
+    assert_eq(lfd_fallocate(1, 0, 0, 1, 1), 0i64);
+    assert_eq(lfd_lseek(1, 0, 0, 1), 6i64);
+    assert_eq(lfd_read(1, 0, 0, 0, "", b.as_mut_slice()), 10i64);
+    assert(slice_eq(b[..], "abcdef\0\0\0\0"));
+    assert_eq(lfd_fcntl(1, 0, 1033, 4), 0i64);
+    assert_eq(lfd_fallocate(1, 0, 0, 9, 2), -1i64);
+    assert_eq(lfd_fallocate(1, 0, 3, 1, 2), 0i64);
+    assert_eq(lfd_fallocate(1, 0, 3, 5, 20), 0i64);
+    assert_eq(lfd_fallocate(1, 0, 3, 11, 1), 0i64);
+    assert_eq(lfd_lseek(1, 0, 0, 2), 10i64);
+    assert_eq(lfd_read(1, 0, 0, 0, "", b.as_mut_slice()), 10i64);
+    assert(slice_eq(b[..], "a\0\0de\0\0\0\0\0"));
+    assert_eq(lfd_fcntl(1, 0, 1033, 8), 0i64);
+    assert_eq(lfd_fallocate(1, 0, 3, 0, 1), -1i64);
+    assert_eq(lfd_fallocate(1, 0, 0, 0, 1), -1i64);
+    assert_eq(virtual_file("/proc/self/stat"), 1i64);
+    assert_eq(lfd_fallocate(1, 1, 0, 0, 1), -9i64);
+}
+
+@test
+fn advisory_lock_modes() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    let meta = LfdStat { mode: 0x8180, ino: 42, ..default };
+    assert_eq(lfd_bind(1, 2, meta, false, 0), 0i64);
+    assert_eq(lfd_bind(1, 2, meta, false, 0), 1i64);
+    assert_eq(lfd_flock(1, 2, 2, 42), -9i64);
+    assert_eq(lfd_flock(1, 0, 4, 42), -22i64);
+    assert_eq(lfd_flock(1, 0, 3, 42), -22i64);
+    assert_eq(lfd_flock(1, 0, 17, 42), -22i64);
+    assert_eq(lfd_flock(1, 0, 1, 42), 0i64);
+    assert_eq(lfd_flock(1, 1, 5, 42), 0i64);
+    assert_eq(lfd_flock(1, 0, 6, 42), -11i64);
+    assert_eq(lfd_flock(1, 1, 2, 42), -11i64);
+    assert_eq(lfd_flock(1, 1, 12, 42), 0i64);
+    assert_eq(lfd_flock(1, 0, 2, 42), 0i64);
+    assert_eq(lfd_flock(1, 1, 5, 42), -11i64);
+    assert_eq(lfd_flock(1, 0, 1, 42), 0i64);
+    assert_eq(lfd_flock(1, 1, 1, 42), 0i64);
+    assert_eq(lfd_close(1, 0), 0i64);
+    assert_eq(lfd_flock(1, 1, 2, 42), 0i64);
+    assert_eq(lfd_memfd_create(1, 0), 0i64);
+    assert_eq(lfd_flock(1, 0, 2, 0), 0i64);
+    assert_eq(lfd_dup(1, 0), 2i64);
+    assert_eq(lfd_flock(1, 2, 8, 0), 0i64);
+    assert_eq(lfd_flock(1, 0, 6, 42), -11i64);
+    assert_eq(lfd_dup2(1, 0, 1), 1i64);
+    assert_eq(lfd_flock(1, 0, 6, 42), 0i64);
+}
+
+@test
+fn lock_lifetime_across_processes() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    assert_eq(lfd_memfd_create(1, 1), 0i64);
+    assert_eq(lfd_flock(1, 0, 6, 77), 0i64);
+    assert_eq(lfd_dup(1, 0), 1i64);
+    assert_eq(lfd_fork(1, 2, false), 0i64);
+    assert_eq(lfd_memfd_create(1, 0), 2i64);
+    assert_eq(lfd_close_range(1, 0, 1, 0), 0i64);
+    assert_eq(lfd_flock(2, 1, 6, 77), 0i64);
+    assert_eq(lfd_flock(1, 2, 6, 77), -11i64);
+    assert_eq(lfd_close(2, 1), 0i64);
+    assert_eq(lfd_flock(1, 2, 6, 77), -11i64);
+    assert_eq(lfd_exec(2), 0i64);
+    assert_eq(lfd_flock(1, 2, 6, 77), 0i64);
+    assert_eq(lfd_memfd_create(2, 0), 0i64);
+    assert_eq(lfd_flock(2, 0, 2, 88), 0i64);
+    assert_eq(lfd_flock(1, 2, 8, 77), 0i64);
+    assert_eq(lfd_flock(1, 2, 6, 88), -11i64);
+    assert_eq(lfd_exit(2), 0i64);
+    assert_eq(lfd_flock(1, 2, 6, 88), 0i64);
+}
+
+fn check_fs(fd: i32, path: Slice[u8], magic: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var b = [255u8; 121];
+    assert_eq(lfd_statfs(1, fd, path, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 0, 8), magic);
+    assert_eq(get(b[..], 8, 8), 4096u64);
+    let blocks = get(b[..], 16, 8); let free = get(b[..], 24, 8);
+    let files = get(b[..], 40, 8); let unused = get(b[..], 48, 8);
+    assert(free <= blocks && get(b[..], 32, 8) <= free && unused <= files);
+    if magic != 0x9fa0 { assert(free > 0 && unused > 0); }
+    assert_eq(get(b[..], 64, 8), 255u64);
+    assert_eq(get(b[..], 72, 8), 4096u64);
+    assert((get(b[..], 80, 8) & 32) != 0);
+    for i in 88usize..120usize { assert_eq(b[i], 0u8); }
+    assert_eq(b[120], 255u8);
+}
+
+@test
+fn filesystem_paths_and_descriptions() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var b = [77u8; 119];
+    assert_eq(lfd_statfs(1, -1, "/tmp", b.as_mut_slice()), -14i64);
+    assert_eq(b[0], 77u8);
+    assert_eq(lfd_statfs(1, 0, "/tmp", b.as_mut_slice()), -9i64);
+    check_fs(-1, "/dev/shm", 0x01021994); check_fs(-1, "/run/user/0/socket", 0x01021994);
+    check_fs(-1, "/tmp/file", 0x01021994); check_fs(-1, "/native/linux/tmp", 0x01021994);
+    check_fs(-1, "/proc", 0x9fa0); check_fs(-1, "/proc/self/fd/5", 0x9fa0);
+    check_fs(-1, "/tmpfile", 0xef53); check_fs(-1, "/proc2", 0xef53);
+    check_fs(-1, "/dev/shm2", 0xef53); check_fs(-1, "/run/user/01", 0xef53);
+    assert_eq(virtual_file("/proc/self/status"), 0i64);
+    assert_eq(virtual_file("/etc/hosts"), 1i64);
+    assert_eq(lfd_bind(1, 0, LfdStat { mode: 0x81a4, ..default }, false, 0), 2i64);
+    assert_eq(lfd_bind(1, 0, LfdStat { dev: 0x20, mode: 0x81a4, ..default }, false, 0), 3i64);
+    check_fs(0, "/tmp", 0x9fa0); check_fs(1, "/proc", 0xef53);
+    check_fs(2, "/tmp", 0xef53); check_fs(3, "", 0x01021994);
+}
+
+fn check_directory(path: Slice[u8], mode: u64) can(Alloc, Panic, LockLevel <= 1) {
+    let ctx = LfdContext { ..default }; let maps = [0u64; 0];
+    var b = [0u8; 144];
+    assert_eq(lfd_stat_virtual(1, path, ctx, "", "", maps[..], 0, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 24, 4), mode);
+    assert_eq(get(b[..], 28, 4), 1000u64); assert_eq(get(b[..], 32, 4), 1000u64);
+    let ino = get(b[..], 8, 8);
+    assert_eq(lfd_open_virtual(1, path, 2, ctx, "", "", maps[..]), -21i64);
+    assert_eq(lfd_open_virtual(1, path, 0x10000, ctx, "", "", maps[..]), 0i64);
+    check_fs(0, "", 0x01021994);
+    assert_eq(lfd_fstat(1, 0, 1, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 16, 4), mode); assert_eq(get(b[..], 8, 8), ino);
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 48i64);
+    assert_eq(get(b[..], 0, 8), ino); assert_eq(b[18], 4u8);
+    assert(slice_eq(b[19..21], ".\0")); assert(slice_eq(b[43..46], "..\0"));
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_close(1, 0), 0i64);
+}
+
+@test
+fn runtime_directories() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    check_directory("/dev/shm", 0x43ff); check_directory("/run/user/0", 0x41c0);
+    var b = [0u8; 64];
+    let a = lfd_overlay("/dev/shm/buf", false, true, b.as_mut_slice());
+    assert(slice_eq(b[..a as usize], "/native/linux/tmp/dev/shm/buf"));
+    let n = lfd_overlay("/run/user/0/buf", false, false, b.as_mut_slice());
+    assert(slice_eq(b[..n as usize], "/native/linux/tmp/run/user/0/buf"));
+    assert_eq(lfd_overlay("/dev/shmx", false, true, b.as_mut_slice()), -2i64);
+    assert_eq(lfd_overlay("/run/user/01", false, false, b.as_mut_slice()), -2i64);
+    var small = [0u8; 8];
+    assert_eq(lfd_overlay("/dev/shm", false, false, small.as_mut_slice()), -34i64);
+}
+
+@test
+fn sorted_fd_directory() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var fds = [-1i32; 4]; var short = [0i32; 1]; var b = [0u8; 144];
+    assert_eq(lfd_list_fds(2, fds.as_mut_slice()), -9i64);
+    assert_eq(lfd_list_fds(1, fds.as_mut_slice()), 0i64);
+    assert_eq(virtual_file("/proc/self/fd"), 0i64);
+    check_fs(0, "", 0x9fa0);
+    assert_eq(lfd_dup2(1, 0, 60000), 60000i64);
+    assert_eq(lfd_memfd_create(1, 1), 1i64);
+    assert_eq(lfd_list_fds(1, short.as_mut_slice()), 3i64); assert_eq(short[0], 0i32);
+    assert_eq(lfd_list_fds(1, fds.as_mut_slice()), 3i64);
+    assert_eq(fds[0], 0i32); assert_eq(fds[1], 1i32);
+    assert_eq(fds[2], 60000i32); assert_eq(fds[3], -1i32);
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 128i64);
+    assert_eq(b[66], 10u8); assert(slice_eq(b[67..69], "0\0"));
+    assert(slice_eq(b[91..93], "1\0")); assert(slice_eq(b[115..121], "60000\0"));
+    assert_eq(lfd_getdents64(1, 60000, b.as_mut_slice()), 0i64);
+    assert_eq(lfd_fork(1, 2, false), 0i64);
+    assert_eq(lfd_exec(2), 0i64);
+    assert_eq(lfd_list_fds(2, fds.as_mut_slice()), 2i64); assert_eq(fds[1], 60000i32);
+    assert_eq(lfd_lseek(2, 0, 0, 0), 0i64);
+    assert_eq(lfd_getdents64(2, 0, b.as_mut_slice()), 104i64);
+    assert(slice_eq(b[91..97], "60000\0"));
+    assert_eq(lfd_exit(2), 0i64);
+    assert_eq(lfd_list_fds(1, fds.as_mut_slice()), 3i64);
+}
+
+@test
+fn eventfd_wakes_without_draining() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var event = [0u8; 12]; var value = [0u8; 8];
+    assert_eq(lfd_epoll_create1(1, 0), 0i64);
+    assert_eq(lfd_eventfd(1, 0, NONBLOCK), 1i64);
+    assert_eq(lfd_epoll_ctl(1, 0, 1, 1, 0x80000001, 42), 0i64);
+    for i in 0usize..2usize {
+        assert_eq(add(1, 1), 8i64);
+        assert_eq(lfd_epoll_wait(1, 0, 0, false, event.as_mut_slice()), 1i64);
+        assert_eq(lfd_epoll_wait(1, 0, 0, false, event.as_mut_slice()), 0i64);
+    }
+    assert_eq(read(1, value.as_mut_slice()), 8i64);
+    assert_eq(get(value[..], 0, 8), 2u64);
+}
+
+@test
+fn inherited_socket_type() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    var stat = [0u8; 144];
+    assert_eq(lfd_bind(1, 2, LfdStat { mode: 0xc180, ..default }, true, 4), 0i64);
+    assert_eq(lfd_fork(1, 2, false), 0i64);
+    assert_eq(lfd_exec(2), 0i64);
+    assert_eq(lfd_fstat(2, 0, 0, stat.as_mut_slice()), 0i64);
+    assert_eq(get(stat[..], 24, 4), 0xc180u64);
+    assert_eq(lfd_exit(2), 0i64);
+}
+
+@test
+fn dma_identity_and_position() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    let meta = [640u64, 480u64, 0x34325258u64, 2560u64, u64.MAX, 16u64, 1u64, 3u64];
+    var info = [99u64; 12]; var stat = [0u8; 256];
+    assert_eq(lfd_dmabuf_create(1, CLOEXEC | 2, 71, 1228800, meta[..]), 0i64);
+    assert_eq(lfd_info(1, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[1], 11u64); assert_eq(info[2], 2u64); assert_eq(info[5], 1u64);
+    assert_eq(lfd_dmabuf_info(1, 0, info.as_mut_slice()), 0i64);
+    let ino = info[2]; assert(ino != 0);
+    assert_eq(info[0], 71u64); assert_eq(info[1], 1228800u64);
+    for i in 0usize..8usize { assert_eq(info[i + 3], meta[i]); }
+    assert_eq(info[11], 99u64);
+    assert_eq(lfd_dup(1, 0), 1i64);
+    assert_eq(lfd_lseek(1, 1, 0, 2), 1228800i64);
+    assert_eq(lfd_lseek(1, 0, -16, 1), 1228784i64);
+    assert_eq(lfd_lseek(1, 1, 12, 0), 12i64);
+    assert_eq(lfd_lseek(1, 0, -13, 1), -22i64);
+    assert_eq(lfd_lseek(1, 1, 0, 1), 12i64);
+    for layout in 0u32..2u32 {
+        assert_eq(lfd_fstat(1, layout as i32, layout, stat.as_mut_slice()), 0i64);
+        assert_eq(get(stat[..], 0, 8), 0xe280u64); assert_eq(get(stat[..], 8, 8), ino);
+        assert_eq(get(stat[..], if layout == 0 { 24usize } else { 16usize }, 4), 0x8180u64);
+        assert_eq(get(stat[..], if layout == 0 { 16usize } else { 20usize }, 4), 1u64);
+        assert_eq(get(stat[..], 48, 8), 1228800u64); assert_eq(get(stat[..], 56, 4), 4096u64);
+    }
+    assert_eq(lfd_fstat(1, 1, 2, stat.as_mut_slice()), 0i64);
+    assert_eq(get(stat[..], 136, 4), 226u64); assert_eq(get(stat[..], 140, 4), 128u64);
+    assert_eq(lfd_exec(1), 0i64);
+    assert_eq(lfd_dmabuf_info(1, 0, info.as_mut_slice()), -9i64);
+    assert_eq(lfd_dmabuf_reclaim(), 0u64);
+    assert_eq(lfd_close(1, 1), 0i64);
+    assert_eq(lfd_dmabuf_reclaim(), 71u64);
+    assert_eq(lfd_dmabuf_create(1, CLOEXEC, 72, 9, meta[..1]), 0i64);
+    assert_eq(lfd_dmabuf_info(1, 0, info.as_mut_slice()), 0i64);
+    assert(info[2] > ino); assert_eq(info[3], 640u64);
+    for i in 4usize..11usize { assert_eq(info[i], 0u64); }
+    assert_eq(lfd_exec(1), 0i64);
+    assert_eq(lfd_dmabuf_reclaim(), 72u64); assert_eq(lfd_dmabuf_reclaim(), 0u64);
+}
+
+@test
+fn dma_rights_across_exit() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let meta = [800u64, 600u64]; var info = [0u64; 6]; var small = [0u64; 3];
+    assert_eq(lfd_dmabuf_create(1, 0, 81, 1920000, meta[..]), 0i64);
+    assert_eq(lfd_dmabuf_info(1, 0, small.as_mut_slice()), 0i64);
+    let ino = small[2];
+    assert_eq(lfd_dup2(1, 0, 9), 9i64);
+    assert_eq(lfd_dup3(1, 0, 4, CLOEXEC), 4i64);
+    assert_eq(lfd_fork(1, 2, false), 0i64);
+    let first = lfd_retain_right(1, 0); let second = lfd_retain_right(2, 9);
+    assert(first > 0 && second > first);
+    assert_eq(lfd_info(1, 0, info.as_mut_slice()), 0i64); assert_eq(info[4], 8u64);
+    assert_eq(lfd_close_range(1, 0, u32.MAX, 0), 0i64);
+    assert_eq(lfd_exec(2), 0i64); assert_eq(lfd_exit(2), 0i64);
+    finish();
+    assert_eq(lfd_dmabuf_reclaim(), 0u64);
+    assert_eq(lfd_create(3, 1, false), 0i64);
+    assert_eq(lfd_install_right(3, first as u64, true), 0i64);
+    assert_eq(lfd_install_right(3, first as u64, false), -9i64);
+    assert_eq(lfd_install_right(3, second as u64, false), -24i64);
+    assert_eq(lfd_info(3, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[4], 2u64); assert_eq(info[5], 1u64);
+    assert_eq(lfd_dmabuf_info(3, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[0], 81u64); assert_eq(info[2], ino); assert_eq(info[4], 600u64);
+    assert_eq(lfd_exit(3), 0i64);
+    assert_eq(lfd_dmabuf_reclaim(), 0u64);
+    assert_eq(lfd_release_right(second as u64), 0i64);
+    assert_eq(lfd_release_right(second as u64), -9i64);
+    assert_eq(lfd_dmabuf_reclaim(), 81u64); assert_eq(lfd_dmabuf_reclaim(), 0u64);
+}
+
+@test
+fn sync_readiness_and_rights() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    var info = [0u64; 6]; var fds = [0u8; 8]; var event = [0u8; 16];
+    assert_eq(lfd_sync_create(1, CLOEXEC, 91), 0i64);
+    assert_eq(lfd_info(1, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[1], 12u64); assert_eq(info[5], 1u64);
+    assert_eq(lfd_sync_info(1, 0, info.as_mut_slice()), 0i64);
+    let ino = info[1]; assert(ino != 0);
+    assert_eq(info[0], 91u64); assert_eq(info[2], 0u64);
+    assert_eq(lfd_lseek(1, 0, 0, 2), -29i64);
+    let id = lfd_retain_right(1, 0);
+    assert(id > 0);
+    assert_eq(lfd_exec(1), 0i64);
+    assert_eq(lfd_sync_reclaim(), 0u64);
+    assert_eq(lfd_create(2, 2, false), 0i64);
+    assert_eq(lfd_install_right(2, id as u64, false), 0i64);
+    assert_eq(lfd_epoll_create1(2, 0), 1i64);
+    assert_eq(lfd_epoll_ctl(2, 1, 1, 0, 0x80000001, 123), 0i64);
+    fds[4] = 1;
+    assert_eq(lfd_poll(2, 0, fds.as_mut_slice()), 0i64);
+    assert_eq(lfd_epoll_wait(2, 1, 0, true, event.as_mut_slice()), 0i64);
+    let epoch = lfd_epoch();
+    assert(!lfd_sync_signal(92, true)); assert(lfd_sync_signal(91, true));
+    assert(epoch != lfd_epoch());
+    assert_eq(lfd_sync_info(2, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[1], ino); assert_eq(info[2], 1u64);
+    assert_eq(lfd_poll(2, 0, fds.as_mut_slice()), 1i64); assert_eq(fds[6], 1u8);
+    assert_eq(lfd_epoll_wait(2, 1, 0, true, event.as_mut_slice()), 1i64);
+    assert_eq(get(event[..], 0, 4), 1u64); assert_eq(get(event[..], 8, 8), 123u64);
+    assert(lfd_sync_signal(91, true));
+    assert_eq(lfd_epoll_wait(2, 1, 0, false, event.as_mut_slice()), 0i64);
+    assert(lfd_sync_signal(91, false));
+    assert_eq(lfd_poll(2, 0, fds.as_mut_slice()), 0i64); assert_eq(fds[6], 0u8);
+    assert(lfd_sync_signal(91, true));
+    assert_eq(lfd_epoll_wait(2, 1, 0, false, event.as_mut_slice()), 1i64);
+    assert_eq(lfd_exit(2), 0i64);
+    assert(!lfd_sync_signal(91, true));
+    assert_eq(lfd_sync_reclaim(), 91u64); assert_eq(lfd_sync_reclaim(), 0u64);
+    finish();
+}
+
+@test
+fn gpu_close_order_and_errors() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let meta = [0u64; 9]; var small = [0u64; 2]; var info = [0u64; 6];
+    assert_eq(lfd_sync_create(1, 0, 0), -22i64);
+    assert_eq(lfd_dmabuf_create(1, 0, 0, 1, meta[..0]), -22i64);
+    assert_eq(lfd_dmabuf_create(1, 0, 1, u64.MAX, meta[..0]), -22i64);
+    assert_eq(lfd_dmabuf_create(1, 0, 1, 1, meta[..]), -22i64);
+    assert_eq(lfd_dmabuf_create(1, 0, 41, 1, meta[..0]), 0i64);
+    assert_eq(lfd_sync_create(1, 0, 51), 1i64);
+    assert_eq(lfd_dmabuf_create(1, 0, 42, 2, meta[..0]), 2i64);
+    assert_eq(lfd_sync_create(1, 0, 52), 3i64);
+    assert_eq(lfd_dmabuf_info(1, 0, small.as_mut_slice()), -22i64);
+    assert_eq(lfd_sync_info(1, 1, small.as_mut_slice()), -22i64);
+    assert_eq(lfd_dmabuf_info(1, 1, info.as_mut_slice()), -22i64);
+    assert_eq(lfd_sync_info(1, 0, info.as_mut_slice()), -22i64);
+    assert_eq(lfd_sync_info(1, 9, info.as_mut_slice()), -9i64);
+    assert_eq(lfd_dup2(1, 2, 0), 0i64);
+    assert_eq(lfd_dup3(1, 3, 1, CLOEXEC), 1i64);
+    assert_eq(lfd_close_range(1, 0, 3, 0), 0i64);
+    assert_eq(lfd_eventfd(1, 0, 0), 0i64);
+    assert_eq(lfd_sync_reclaim(), 51u64); assert_eq(lfd_dmabuf_reclaim(), 41u64);
+    assert_eq(lfd_dmabuf_reclaim(), 42u64); assert_eq(lfd_sync_reclaim(), 52u64);
+    assert_eq(lfd_sync_reclaim(), 0u64); assert_eq(lfd_dmabuf_reclaim(), 0u64);
+    assert_eq(lfd_sync_create(1, 0, 53), 1i64);
+    assert_eq(lfd_dmabuf_create(1, 0, 43, 3, meta[..0]), 2i64);
+    finish();
+    assert_eq(lfd_sync_reclaim(), 53u64); assert_eq(lfd_dmabuf_reclaim(), 43u64);
+}
+
+@test
+fn gpu_device_paths() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer finish();
+    let ctx = LfdContext { ..default }; let maps = [0u64; 0];
+    var b = [0u8; 256]; var info = [0u64; 6];
+    assert_eq(virtual_file("/dev/dri"), 0i64);
+    assert_eq(lfd_fstat(1, 0, 0, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 24, 4), 0x41edu64);
+    assert_eq(lfd_getdents64(1, 0, b.as_mut_slice()), 80i64);
+    assert_eq(b[66], 2u8); assert(slice_eq(b[67..78], "renderD128\0"));
+    let ino = get(b[..], 48, 8);
+    assert_eq(virtual_file("/proc/self/status"), 1i64);
+    assert_eq(lfd_info(1, 0, info.as_mut_slice()), 0i64); assert_eq(info[1], 11u64);
+    assert_eq(lfd_info(1, 1, info.as_mut_slice()), 0i64); assert_eq(info[1], 12u64);
+    assert_eq(lfd_dmabuf_info(1, 0, info.as_mut_slice()), -22i64);
+    assert_eq(lfd_sync_info(1, 1, info.as_mut_slice()), -22i64);
+    let path = "/dev/dri/renderD128";
+    assert_eq(lfd_stat_virtual(1, path, ctx, "", "", maps[..], 0, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 8, 8), ino); assert_eq(get(b[..], 24, 4), 0x21b6u64);
+    assert_eq(get(b[..], 40, 8), 0xe280u64);
+    assert_eq(lfd_open_virtual(1, path, 2, ctx, "", "", maps[..]), 2i64);
+    assert_eq(lfd_fstat(1, 2, 1, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 8, 8), ino); assert_eq(get(b[..], 32, 8), 0xe280u64);
+    assert_eq(lfd_fstat(1, 2, 2, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 128, 4), 226u64); assert_eq(get(b[..], 132, 4), 128u64);
+    assert_eq(virtual_file("/dev/aluminos-vulkan"), 3i64);
+    assert_eq(lfd_fstat(1, 3, 0, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 24, 4), 0x21b6u64);
+}
+
+@test
+fn dma_backlog_and_slot_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let meta = [0u64; 0];
+    for id in 1u64..301u64 {
+        assert_eq(lfd_dmabuf_create(1, 0, id, 4096, meta[..]), 0i64);
+        assert_eq(lfd_close(1, 0), 0i64);
+    }
+    finish();
+    for id in 1u64..31u64 { assert_eq(lfd_dmabuf_reclaim(), id); }
+    start(); defer finish();
+    for id in 301u64..341u64 {
+        assert_eq(lfd_dmabuf_create(1, 0, id, 4096, meta[..]), 0i64);
+        assert_eq(lfd_close(1, 0), 0i64);
+    }
+    for id in 31u64..341u64 { assert_eq(lfd_dmabuf_reclaim(), id); }
+    assert_eq(lfd_dmabuf_reclaim(), 0u64);
+}
+
+@test
+fn received_gpu_slots_keep_identity_and_events() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    var info = [0u64; 6]; var event = [0u8; 16];
+    let meta = [0u64; 0];
+    assert_eq(lfd_create(2, 1, false), 0i64);
+    assert_eq(lfd_dmabuf_create(2, 0, 900, 128, meta[..]), 0i64);
+    assert_eq(lfd_memfd_create(1, 1), 0i64);
+    assert_eq(lfd_receive_gpu(1, 0, 2), 0i64);
+    assert_eq(lfd_exit(2), 0i64);
+    assert_eq(lfd_dmabuf_reclaim(), 0u64);
+    assert_eq(lfd_info(1, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[5], 1u64);
+    assert_eq(lfd_dmabuf_info(1, 0, info.as_mut_slice()), 0i64);
+    assert_eq(info[0], 900u64);
+    assert_eq(lfd_epoll_create1(1, 0), 1i64);
+    assert_eq(lfd_epoll_ctl(1, 1, 1, 0, 5, 15), 0i64);
+    assert_eq(lfd_epoll_wait(1, 1, 0, true, event.as_mut_slice()), 1i64);
+    assert_eq(get(event[..], 0, 4), 5u64);
+    finish();
+    assert_eq(lfd_dmabuf_reclaim(), 900u64);
+}

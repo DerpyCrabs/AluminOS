@@ -1,0 +1,62 @@
+import std.alloc.vec.{ Vec };
+import std.core.float.{ f32_to_bits };
+
+pub const OK: i32 = 0;
+pub const FAIL: i32 = -2147467259;
+pub const INVALID: i32 = -2147024809;
+pub const SHORT: i32 = -2147024774;
+pub const NO_INTERFACE: i32 = -2147467262;
+pub const NOT_IMPL: i32 = -2147467263;
+pub const NO_FONT: i32 = -2003283966;
+
+pub fn finite(x: f32) -> bool { return (f32_to_bits(x) & 0x7f800000) != 0x7f800000; }
+pub fn high(a: f32, b: f32) -> f32 { return if a < b { b } else { a }; }
+pub fn low(a: f32, b: f32) -> f32 { return if a > b { b } else { a }; }
+pub fn scalar(s: Slice[u16], inout i: usize) -> u32 {
+    let c = s[i] as u32;
+    i += 1;
+    if c < 0xd800 || c > 0xdfff { return c; }
+    if c < 0xdc00 && i < s.len() {
+        let d = s[i] as u32;
+        if d >= 0xdc00 && d <= 0xdfff {
+            i += 1;
+            return 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+        }
+    }
+    return 0xfffd;
+}
+fn lower(c: u16) -> u16 { return if c >= 65 && c <= 90 { c + 32 } else { c }; }
+pub fn same(a: Slice[u16], b: Slice[u16], fold: bool) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] && (!fold || lower(a[i]) != lower(b[i])) { return false; }
+    }
+    return true;
+}
+@repr(C)
+pub struct Count { pub status: i32 = 0, pub count: usize = 0 }
+pub fn count(n: usize, cap: usize) -> Count {
+    return Count { count: n, status: if cap < n { SHORT } else { OK } };
+}
+pub fn error(hr: i32) -> Count { return Count { status: hr, ..default }; }
+pub fn write_string(s: Slice[u16], out: MutSlice[u16]) -> Count {
+    if out.len() <= s.len() { return Count { status: SHORT, count: s.len() }; }
+    for i in 0usize..s.len() { out[i] = s[i]; }
+    out[s.len()] = 0;
+    return Count { count: s.len(), ..default };
+}
+pub fn unique(inout items: Vec[u64], value: u64) -> bool can(Alloc) {
+    if value == 0 { return true; }
+    var lo = 0usize;
+    var hi = items.len();
+    while lo < hi {
+        let i = (lo + hi) / 2;
+        if items.at[i] == value { return true; }
+        if items.at[i] < value { lo = i + 1; } else { hi = i; }
+    }
+    var j = items.len();
+    try items.push(value) else |e| return false;
+    while j > lo { items.at[j] = items.at[j - 1]; j -= 1; }
+    items.at[lo] = value;
+    return true;
+}

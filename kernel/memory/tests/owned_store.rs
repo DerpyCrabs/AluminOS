@@ -1,3 +1,6 @@
+mod derpl_bridge {
+    include!(concat!(env!("OUT_DIR"), "/boot_tables_bridge.rs"));
+}
 #[path = "../../../arch/x86_64/paging.rs"] mod x86;
 #[path = "../../src/boot_memory.rs"]
 mod boot_memory;

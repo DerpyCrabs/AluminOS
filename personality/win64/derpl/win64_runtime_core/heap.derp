@@ -1,0 +1,413 @@
+import common.{ WrcResult, bounded, overlap, ok, pair, fail };
+import std.alloc.vec.{ Vec, LinearVec };
+
+const PROCESS_HEAP: u64 = 0x10000001u64;
+
+@repr(C)
+pub struct WrcBlock {
+    pub address: u64 = 0, pub size: u64 = 0, pub capacity: u64 = 0,
+    pub handle: u64 = 0, pub locks: u32 = 0, pub local: bool = false,
+    pub pending: u64 = 0, pub movable: bool = false, pub flags: u32 = 0
+}
+
+@repr(C)
+pub struct WrcHeap {
+    pub handle: u64 = 0, pub base: u64 = 0, pub span: u64 = 0, pub used: u64 = 0,
+    pub high: u64 = 0, pub count: u64 = 0, pub lfh: bool = false
+}
+
+linear struct Segment { info: WrcHeap, blocks: Vec[WrcBlock] }
+
+// Address order encodes the free list as gaps. Deletion merges adjacent gaps
+// without allocating metadata. The high end is the bump frontier.
+impl Segment {
+    pub fn dispose(own self) can(Alloc) {
+        let Segment { info: _, blocks } = move self;
+        (move blocks).dispose();
+    }
+    fn position(self, address: u64) -> usize {
+        var lo = 0usize;
+        var hi = self.blocks.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.blocks.as_slice()[mid].address < address { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    fn block(self, address: u64) -> Option[usize] {
+        let i = self.position(address);
+        let b = self.blocks.get(i) ?? return None;
+        if b.address != address { return None; }
+        return Some(i);
+    }
+    fn ceiling(self, i: usize) -> u64 {
+        if i >= self.blocks.len() { return self.info.base + self.info.span; }
+        return self.blocks.as_slice()[i].address;
+    }
+    fn width(self, size: u64) -> Option[u64] {
+        let n = if size == 0 { 1u64 } else { size };
+        let unit = if self.info.lfh && n > 1024 && n <= 16384 { 256u64 } else if self.info.lfh && n > 256 && n <= 1024 { 64u64 } else { 16u64 };
+        let padded = checked_add(n, unit - 1) ?? return None;
+        return Some(padded & ~(unit - 1));
+    }
+    fn allocate(inout self, size: u64, flags: u32) -> WrcResult can(Alloc) {
+        let width = self.width(size) ?? return fail(8);
+        if width > self.info.span - self.info.used { return fail(8); }
+        var pos = self.blocks.len();
+        var addr = self.info.high;
+        if self.info.high - self.info.base != self.info.used {
+            var gap = self.info.base;
+            for i in 0usize..self.blocks.len() {
+                let b = self.blocks.as_slice()[i];
+                if b.address - gap >= width { pos = i; addr = gap; break; }
+                gap = b.address + b.capacity;
+            }
+        }
+        if width > self.info.base + self.info.span - addr { return fail(8); }
+        let block = WrcBlock { address: addr, size: size, capacity: width, flags: flags, ..default };
+        var j = self.blocks.len();
+        try self.blocks.push(block) else |e| return fail(8);
+        while j > pos { let prior = self.blocks.as_slice()[j - 1]; self.blocks.as_mut_slice()[j] = prior; j -= 1; }
+        self.blocks.as_mut_slice()[pos] = block;
+        self.info.used += width; self.info.count += 1;
+        if addr + width > self.info.high { self.info.high = addr + width; }
+        return pair(addr, width);
+    }
+    fn erase(inout self, i: usize) -> WrcResult {
+        let b = self.blocks.remove(i) ?? return fail(6);
+        self.info.used -= b.capacity; self.info.count -= 1;
+        if i == self.blocks.len() {
+            self.info.high = self.info.base;
+            if i != 0 { let prev = self.blocks.as_slice()[i - 1]; self.info.high = prev.address + prev.capacity; }
+        }
+        return pair(1, b.size);
+    }
+    fn busy(self) -> bool {
+        for j in 0usize..self.blocks.len() {
+            if self.blocks.as_slice()[j].pending != 0 { return true; }
+        }
+        return false;
+    }
+    fn intact(self) -> bool {
+        var next = self.info.base;
+        var used = 0u64;
+        for i in 0usize..self.blocks.len() {
+            let b = self.blocks.as_slice()[i];
+            if b.address < next || b.size > b.capacity || b.capacity == 0 || (b.address | b.capacity) & 15 != 0 { return false; }
+            next = b.address + b.capacity;
+            if next > self.info.base + self.info.span { return false; }
+            used += b.capacity;
+        }
+        return used == self.info.used && next == self.info.high && self.info.count == (self.blocks.len() as u64);
+    }
+}
+
+pub linear struct Memory { segments: LinearVec[Segment], serial: u64, handles: u64 }
+impl Memory {
+    pub fn new() -> Memory {
+        return Memory { segments: LinearVec::[Segment].new(), serial: PROCESS_HEAP + 16, handles: 2 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Memory { segments, serial: _, handles: _ } = move self;
+        (move segments).dispose();
+    }
+    fn segment(self, h: u64) -> Option[usize] {
+        for i in 0usize..self.segments.len() { if self.segments.at[i].info.handle == h { return Some(i); } }
+        return None;
+    }
+    pub fn heap_create(inout self, base: u64, span: u64, process: bool, lfh: bool) -> WrcResult can(Alloc) {
+        if !bounded(base, span) || (base | span) & 15 != 0 || (process && self.segment(PROCESS_HEAP) != None) { return fail(87); }
+        for i in 0usize..self.segments.len() {
+            let s = self.segments.at[i].info;
+            if overlap(base, span, s.base, s.span) { return fail(487); }
+        }
+        if self.serial > u64.MAX - 16 { return fail(8); }
+        let h = if process { PROCESS_HEAP } else { self.serial };
+        let info = WrcHeap { handle: h, base: base, high: base, span: span, lfh: lfh, ..default };
+        try self.segments.push_or_dispose(Segment { info: info, blocks: Vec::[WrcBlock].new() }) else |e| return fail(8);
+        if !process { self.serial += 16; }
+        return ok(h);
+    }
+    pub fn process_heap(self) -> u64 { return self.heap_info(PROCESS_HEAP).handle; }
+    pub fn heap_info(self, h: u64) -> WrcHeap {
+        let i = self.segment(h) ?? return WrcHeap { ..default };
+        return self.segments.at[i].info;
+    }
+    pub fn heap_destroy(inout self, h: u64) -> WrcResult can(Alloc) {
+        let i = self.segment(h) ?? return fail(6);
+        if h == PROCESS_HEAP { return fail(5); }
+        if self.segments.at[i].busy() { return fail(170); }
+        let s = self.segments.at[i].info;
+        if let Some(entry) = self.segments.swap_remove(i) { (move entry).dispose(); }
+        return pair(s.base, s.span);
+    }
+    pub fn heap_alloc(inout self, h: u64, size: u64, flags: u32) -> WrcResult can(Alloc) {
+        let i = self.segment(h) ?? return fail(6);
+        return self.segments.at[i].allocate(size, flags);
+    }
+    pub fn heap_block(self, h: u64, address: u64) -> WrcBlock {
+        let i = self.segment(h) ?? return WrcBlock { ..default };
+        let j = self.segments.at[i].block(address) ?? return WrcBlock { ..default };
+        return self.segments.at[i].blocks.as_slice()[j];
+    }
+    pub fn heap_size(self, h: u64, address: u64) -> u64 {
+        let b = self.heap_block(h, address);
+        if b.address == 0 { return u64.MAX; }
+        return b.size;
+    }
+    pub fn heap_validate(self, h: u64, address: u64) -> bool {
+        let i = self.segment(h) ?? return false;
+        if address != 0 { return self.segments.at[i].block(address) != None; }
+        return self.segments.at[i].intact();
+    }
+    pub fn heap_compact(self, h: u64) -> WrcResult {
+        let i = self.segment(h) ?? return fail(6);
+        let s = self.segments.at[i].info;
+        var largest = s.base + s.span - s.high;
+        var next = s.base;
+        for j in 0usize..self.segments.at[i].blocks.len() {
+            let b = self.segments.at[i].blocks.as_slice()[j];
+            if b.address - next > largest { largest = b.address - next; }
+            next = b.address + b.capacity;
+        }
+        return pair(largest, s.high);
+    }
+    pub fn heap_free(inout self, h: u64, address: u64) -> WrcResult {
+        let i = self.segment(h) ?? return fail(6);
+        if address == 0 { return ok(1); }
+        let s = inout self.segments.at[i];
+        let j = s.block(address) ?? return fail(87);
+        let b = s.blocks.as_slice()[j];
+        if b.pending != 0 || b.handle != 0 { return fail(170); }
+        return s.erase(j);
+    }
+    // A move pins both blocks until the byte copy succeeds or is cancelled.
+    // extra is the old byte length. Bit zero requests a copy and finish.
+    pub fn heap_realloc(inout self, h: u64, address: u64, size: u64, flags: u32) -> WrcResult can(Alloc) {
+        if address == 0 { return self.heap_alloc(h, size, flags); }
+        let i = self.segment(h) ?? return fail(6);
+        let s = inout self.segments.at[i];
+        let j = s.block(address) ?? return fail(87);
+        let b = s.blocks.as_slice()[j];
+        if b.pending != 0 || b.locks != 0 { return fail(170); }
+        let width = s.width(size) ?? return fail(8);
+        if width <= s.ceiling(j + 1) - address {
+            s.info.used = s.info.used - b.capacity + width;
+            { let item = inout s.blocks.as_mut_slice()[j]; item.size = size; item.capacity = width; item.flags = flags; }
+            if j + 1 == s.blocks.len() { s.info.high = address + width; }
+            return pair(address, b.size);
+        }
+        if flags & 16 != 0 || (b.handle != 0 && !b.movable) { return fail(8); }
+        let r = s.allocate(size, flags);
+        if r.error != 0 { return r; }
+        let src = s.position(address);
+        let dst = s.position(r.value);
+        { let item = inout s.blocks.as_mut_slice()[src]; item.pending = r.value; }
+        { let item = inout s.blocks.as_mut_slice()[dst]; item.pending = address; }
+        return WrcResult { value: r.value, extra: b.size, flags: 1, ..default };
+    }
+    pub fn heap_finish(inout self, h: u64, address: u64, fresh: u64, commit: bool) -> bool {
+        let i = self.segment(h) ?? return false;
+        let s = inout self.segments.at[i];
+        let src = s.block(address) ?? return false;
+        let dst = s.block(fresh) ?? return false;
+        let b = s.blocks.as_slice()[src];
+        let n = s.blocks.as_slice()[dst];
+        if b.pending != fresh || n.pending != address || n.size <= b.size { return false; }
+        if commit {
+            { let item = inout s.blocks.as_mut_slice()[dst]; item.pending = 0; item.handle = b.handle; item.local = b.local; item.movable = b.movable; }
+            let _ = s.erase(src);
+        } else {
+            { let item = inout s.blocks.as_mut_slice()[src]; item.pending = 0; }
+            let _ = s.erase(dst);
+        }
+        return true;
+    }
+    pub fn mem_alloc(inout self, local: bool, size: u64, flags: u32) -> WrcResult can(Alloc) {
+        let i = self.segment(PROCESS_HEAP) ?? return fail(6);
+        let movable = flags & 2 != 0;
+        if movable && self.handles > u64.MAX - 16 { return fail(8); }
+        let s = inout self.segments.at[i];
+        let r = s.allocate(size, if flags & 64 != 0 { 8u32 } else { 0u32 });
+        if r.error != 0 { return r; }
+        let h = if movable { self.handles } else { r.value };
+        if movable { self.handles += 16; }
+        let j = s.position(r.value);
+        let b = inout s.blocks.as_mut_slice()[j];
+        b.handle = h; b.movable = movable; b.local = local;
+        return pair(h, r.value);
+    }
+    pub fn mem_info(self, local: bool, h: u64) -> WrcBlock {
+        let i = self.segment(PROCESS_HEAP) ?? return WrcBlock { ..default };
+        for j in 0usize..self.segments.at[i].blocks.len() {
+            let b = self.segments.at[i].blocks.as_slice()[j];
+            if h != 0 && b.handle == h && b.local == local { return b; }
+        }
+        return WrcBlock { ..default };
+    }
+    pub fn mem_lock(inout self, local: bool, h: u64, unlock: bool) -> WrcResult {
+        let b = self.mem_info(local, h);
+        let i = self.segment(PROCESS_HEAP) ?? return fail(6);
+        if b.address == 0 || b.pending != 0 { return fail(6); }
+        if !b.movable { return pair(b.address, 0); }
+        let j = self.segments.at[i].position(b.address);
+        let entry = inout self.segments.at[i].blocks.as_mut_slice()[j];
+        if unlock {
+            if b.locks == 0 { return fail(158); }
+            entry.locks -= 1;
+        } else {
+            if b.locks == 255 { return fail(212); }
+            entry.locks += 1;
+        }
+        return pair(b.address, entry.locks as u64);
+    }
+    pub fn mem_free(inout self, local: bool, h: u64) -> WrcResult {
+        let b = self.mem_info(local, h);
+        let i = self.segment(PROCESS_HEAP) ?? return fail(6);
+        if b.address == 0 { return fail(6); }
+        if b.locks != 0 || b.pending != 0 { return fail(170); }
+        let j = self.segments.at[i].position(b.address);
+        return self.segments.at[i].erase(j);
+    }
+}
+
+// Object IDs and granted rights come from the process handle namespace.
+// Views retain backing independently of the creating process.
+@repr(C)
+pub struct WrcSection {
+    pub id: u64 = 0, pub backing: u64 = 0, pub size: u64 = 0, pub protect: u32 = 0,
+    pub handles: u64 = 0, pub views: u64 = 0
+}
+
+@repr(C)
+pub struct WrcView {
+    pub pid: u32 = 0, pub id: u64 = 0, pub address: u64 = 0, pub offset: u64 = 0,
+    pub size: u64 = 0, pub span: u64 = 0, pub protect: u32 = 0, pub lease: u64 = 0
+}
+
+struct Alias { pid: u32, h: u64, id: u64, rights: u32 }
+pub linear struct Sections { objects: Vec[WrcSection], aliases: Vec[Alias], views: Vec[WrcView] }
+
+impl Sections {
+    pub fn new() -> Sections {
+        return Sections { objects: Vec::[WrcSection].new(), aliases: Vec::[Alias].new(), views: Vec::[WrcView].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Sections { objects, aliases, views } = move self;
+        (move objects).dispose(); (move aliases).dispose(); (move views).dispose();
+    }
+    fn object(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.objects.len() { if self.objects.as_slice()[i].id == id { return Some(i); } }
+        return None;
+    }
+    fn alias(self, pid: u32, h: u64) -> Option[usize] {
+        for i in 0usize..self.aliases.len() {
+            let a = self.aliases.as_slice()[i];
+            if a.pid == pid && a.h == h { return Some(i); }
+        }
+        return None;
+    }
+    pub fn section_create(inout self, pid: u32, h: u64, id: u64, backing: u64, size: u64, protect: u32, rights: u32) -> WrcResult can(Alloc) {
+        if id == 0 || self.object(id) != None || size == 0 || size > 1099511627776 || (protect != 2 && protect != 4) { return fail(87); }
+        try self.objects.push(WrcSection { id: id, backing: backing, size: size, protect: protect, ..default }) else |e| return fail(8);
+        let r = self.section_open(pid, h, id, rights);
+        if r.error != 0 { let _ = self.objects.pop(); }
+        return r;
+    }
+    pub fn section_open(inout self, pid: u32, h: u64, id: u64, rights: u32) -> WrcResult can(Alloc) {
+        let i = self.object(id) ?? return fail(6);
+        if h == 0 || pid == 0 || self.alias(pid, h) != None { return fail(87); }
+        if rights & 6 == 0 || (rights & 2 != 0 && self.objects.as_slice()[i].protect != 4) { return fail(5); }
+        try self.aliases.push(Alias { pid: pid, h: h, id: id, rights: rights }) else |e| return fail(8);
+        { let item = inout self.objects.as_mut_slice()[i]; item.handles += 1; }
+        return pair(h, id);
+    }
+    pub fn section_info(self, pid: u32, h: u64) -> WrcSection {
+        let j = self.alias(pid, h) ?? return WrcSection { ..default };
+        let i = self.object(self.aliases.as_slice()[j].id) ?? return WrcSection { ..default };
+        return self.objects.as_slice()[i];
+    }
+    fn collect(inout self, i: usize) -> u64 {
+        let s = self.objects.as_slice()[i];
+        if s.handles != 0 || s.views != 0 { return 0; }
+        let _ = self.objects.swap_remove(i);
+        return s.backing;
+    }
+    pub fn section_close(inout self, pid: u32, h: u64) -> WrcResult {
+        let j = self.alias(pid, h) ?? return fail(6);
+        let i = self.object(self.aliases.as_slice()[j].id) ?? return fail(6);
+        let _ = self.aliases.swap_remove(j);
+        { let item = inout self.objects.as_mut_slice()[i]; item.handles -= 1; }
+        return ok(self.collect(i));
+    }
+    pub fn section_handles(self, pid: u32, out: MutSlice[u64]) -> u64 {
+        var n = 0usize;
+        for i in 0usize..self.aliases.len() {
+            let item = self.aliases.as_slice()[i];
+            if item.pid != pid { continue; }
+            if n < out.len() { out[n] = item.h; }
+            n += 1;
+        }
+        return n as u64;
+    }
+    pub fn view_map(inout self, pid: u32, h: u64, address: u64, offset: u64, length: u64, access: u32, lease: u64) -> WrcResult can(Alloc) {
+        return self.bind_view(pid, h, address, offset, length, access, lease, false);
+    }
+    // A native file buffer may start inside a page and be shared by multiple views.
+    pub fn bind_view(inout self, pid: u32, h: u64, address: u64, offset: u64, length: u64, access: u32, lease: u64, buffer: bool) -> WrcResult can(Alloc) {
+        let j = self.alias(pid, h) ?? return fail(6);
+        let a = self.aliases.as_slice()[j];
+        let i = self.object(a.id) ?? return fail(6);
+        let s = self.objects.as_slice()[i];
+        if offset & 65535 != 0 { return fail(1132); }
+        if offset >= s.size || length > s.size - offset { return fail(87); }
+        let n = if length == 0 { s.size - offset } else { length };
+        if n > 1073741824 { return fail(87); }
+        let span = (n + 4095) & ~4095u64;
+        if !bounded(address, span) || (!buffer && address & 4095 != 0) { return fail(487); }
+        let write = access == 2 || access == 6 || access == 0xf001f;
+        if (write && a.rights & 2 == 0) || (!write && access != 1 && access != 4) { return fail(5); }
+        for k in 0usize..self.views.len() {
+            let v = self.views.as_slice()[k];
+            if !buffer && pid == v.pid && overlap(address, span, v.address, v.span) { return fail(487); }
+        }
+        let protect = if write { 4u32 } else if access == 1 { 8u32 } else { 2u32 };
+        try self.views.push(WrcView { pid: pid, id: a.id, address: address, size: n, offset: offset, span: span, protect: protect, lease: lease }) else |e| return fail(8);
+        { let item = inout self.objects.as_mut_slice()[i]; item.views += 1; }
+        return pair(n, span);
+    }
+    pub fn view_query(self, pid: u32, address: u64) -> WrcView {
+        for i in 0usize..self.views.len() {
+            let v = self.views.as_slice()[i];
+            if v.pid == pid && address >= v.address && address - v.address < v.span { return v; }
+        }
+        return WrcView { ..default };
+    }
+    pub fn view_unmap(inout self, pid: u32, address: u64) -> WrcResult {
+        for j in 0usize..self.views.len() {
+            let v = self.views.as_slice()[j];
+            if v.pid != pid || v.address != address { continue; }
+            let i = self.object(v.id) ?? return fail(6);
+            let _ = self.views.swap_remove(j);
+            { let item = inout self.objects.as_mut_slice()[i]; item.views -= 1; }
+            return pair(v.lease, self.collect(i));
+        }
+        return fail(487);
+    }
+    pub fn has_owner(self, pid: u32) -> bool {
+        for i in 0usize..self.views.len() { if self.views.as_slice()[i].pid == pid { return true; } }
+        for i in 0usize..self.aliases.len() { if self.aliases.as_slice()[i].pid == pid { return true; } }
+        return false;
+    }
+    pub fn section_drain(inout self, pid: u32) -> WrcResult {
+        for i in 0usize..self.views.len() {
+            let v = self.views.as_slice()[i];
+            if v.pid == pid { return self.view_unmap(pid, v.address); }
+        }
+        for j in 0usize..self.aliases.len() {
+            let a = self.aliases.as_slice()[j];
+            if a.pid == pid { let r = self.section_close(pid, a.h); return pair(0, r.value); }
+        }
+        return fail(259);
+    }
+}

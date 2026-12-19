@@ -1,26 +1,50 @@
 import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
-import chunked_slab.lib.{ ChunkedSlab };
+import chunked_slab.lib.{ LinearChunkedSlab };
 import chunked_slab.math.{ CHUNK_SIZE };
 import arithmetic.{ LIMIT };
 import machine.{ CLOSED, LISTEN, ESTABLISHED, CLOSE_WAIT, TIME_WAIT, FIN, ACTIVE };
-import control.{ Control, Report, Input, INVALID, OK, RETIRED, create, cleared, report, apply, tick };
+import control.{ Control, Report, Input, INVALID, OK, RETIRED, create, report, apply, tick };
 
-struct Table {
-    slab: ChunkedSlab[Control],
+pub linear struct Lease { tag: u64 }
+
+linear struct Connection {
+    lease: Lease,
+    control: Control,
+}
+
+impl Connection {
+    pub fn dispose(own self) {
+        let Connection { lease, control: _ } = move self;
+        let Lease { tag: _ } = move lease;
+    }
+}
+
+linear struct Table {
+    slab: LinearChunkedSlab[Connection],
 }
 
 static TCP: StaticIrqLinearOrderedMutex[Table, 1] = StaticIrqLinearOrderedMutex::[Table, 1].new(Table {
-        slab: ChunkedSlab::[Control].new(),
+        slab: LinearChunkedSlab::[Connection].new(),
     });
 
 @max_stack(4096)
 fn insert(inout t: Table, c: Control) -> u64 {
-    return t.slab.insert(c);
+    return t.slab.insert_with(|tag| Connection { lease: Lease { tag: tag }, control: c });
 }
 
 @max_stack(4096)
 fn release(inout t: Table, tag: u64) {
-    let _ = t.slab.remove(tag);
+    if let Some(conn) = t.slab.remove(tag) { (move conn).dispose(); }
+}
+
+@max_stack(4096)
+fn get(t: Table, tag: u64) -> Option[Control] {
+    return t.slab.with::[Control](tag, |conn| conn.control);
+}
+
+@max_stack(4096)
+fn set(inout t: Table, tag: u64, c: Control) -> bool {
+    return t.slab.with_mut(tag, |inout conn| { conn.control = c; });
 }
 
 @max_stack(4096)
@@ -35,14 +59,14 @@ pub fn open(iss: u32, capacity: u32, backlog: u32, keep: u32, now: u64) -> u64 c
 pub fn fork(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(LockLevel <= 1) {
     if wnd > LIMIT { return 0u64; }
     return TCP.with::[u64](|inout t| {
-            let Some(c0) = t.slab.get(listener) else { return 0u64; };
+            let Some(c0) = get(t, listener) else { return 0u64; };
             var c = c0;
             if c.state != LISTEN || now < c.now { return 0u64; }
             var pending = 0u32;
             let chunks = t.slab.chunk_count();
             for ci in 0usize..chunks {
                 for si in 0usize..CHUNK_SIZE {
-                    if let Some(child) = t.slab.slot_get(ci, si) {
+                    if let Some(child) = get(t, t.slab.slot_tag(ci, si)) {
                         if child.parent == listener {
                             if pending >= c.backlog { return 0u64; }
                             pending += 1u32;
@@ -55,7 +79,7 @@ pub fn fork(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(Lo
             let tag = insert(inout t, create(listener, iss, c.capacity, 0u32, c.keep, start));
             if tag != 0u64 {
                 c.now = now;
-                let _ = t.slab.set(listener, c);
+                let _ = set(inout t, listener, c);
             }
             return tag;
         });
@@ -64,20 +88,20 @@ pub fn fork(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(Lo
 @max_stack(4096)
 pub fn accept(listener: u64, child: u64) -> bool can(LockLevel <= 1) {
     return TCP.with::[bool](|inout t| {
-            let Some(l) = t.slab.get(listener) else { return false; };
-            let Some(c0) = t.slab.get(child) else { return false; };
+            let Some(l) = get(t, listener) else { return false; };
+            let Some(c0) = get(t, child) else { return false; };
             var c = c0;
             if l.state != LISTEN || c.parent != listener ||
             (c.state != ESTABLISHED && c.state != CLOSE_WAIT) { return false; }
             c.parent = 0u64;
-            return t.slab.set(child, c);
+            return set(inout t, child, c);
         });
 }
 
 @max_stack(4096)
 pub fn inspect(tag: u64) -> Report can(LockLevel <= 1) {
     return TCP.with::[Report](|inout t| {
-            let Some(c) = t.slab.get(tag) else { return Report { ..default }; };
+            let Some(c) = get(t, tag) else { return Report { ..default }; };
             if c.state == TIME_WAIT { return Report { ..default }; }
             return report(c, OK);
         });
@@ -88,7 +112,7 @@ pub fn inspect(tag: u64) -> Report can(LockLevel <= 1) {
 @max_stack(4096)
 pub fn update(tag: u64, e: Input, timer: bool) -> Report can(LockLevel <= 1) {
     return TCP.with::[Report](|inout t| {
-            let Some(c0) = t.slab.get(tag) else { return Report { ..default }; };
+            let Some(c0) = get(t, tag) else { return Report { ..default }; };
             var c = c0;
             let old = c.state;
             if old == TIME_WAIT && !timer && e.kind != FIN { return Report { ..default }; }
@@ -96,7 +120,7 @@ pub fn update(tag: u64, e: Input, timer: bool) -> Report can(LockLevel <= 1) {
                 let chunks = t.slab.chunk_count();
                 for ci in 0usize..chunks {
                     for si in 0usize..CHUNK_SIZE {
-                        if let Some(child) = t.slab.slot_get(ci, si) {
+                        if let Some(child) = get(t, t.slab.slot_tag(ci, si)) {
                             if child.parent == tag { return Report { ..default }; }
                         }
                     }
@@ -111,7 +135,7 @@ pub fn update(tag: u64, e: Input, timer: bool) -> Report can(LockLevel <= 1) {
                         for si in 0usize..CHUNK_SIZE {
                             let child_tag = t.slab.slot_tag(ci, si);
                             if child_tag != 0u64 {
-                                if let Some(child) = t.slab.slot_get(ci, si) {
+                                if let Some(child) = get(t, child_tag) {
                                     if child.parent == tag { release(inout t, child_tag); }
                                 }
                             }
@@ -122,7 +146,7 @@ pub fn update(tag: u64, e: Input, timer: bool) -> Report can(LockLevel <= 1) {
                 return Report { status: RETIRED, ..default };
             }
             c.now = e.now;
-            let _ = t.slab.set(tag, c);
+            let _ = set(inout t, tag, c);
             if c.state == TIME_WAIT { return Report { state: TIME_WAIT, status: status, due: c.due, ..default }; }
             return report(c, status);
         });

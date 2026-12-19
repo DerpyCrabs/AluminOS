@@ -1,0 +1,450 @@
+import io.{ Sample, IO, LOST, BUSY };
+import packets.{ Packet, SUBMIT, EXECUTE, PREFIX, SEAL, STREAM, FLUSH, reserve, consume };
+
+pub const POLL: u32 = 7;
+pub const RETIRE: u32 = 8;
+pub const REAP: u32 = 9;
+pub const POLL_STREAM: u32 = 10;
+pub const RETIRE_STREAM: u32 = 11;
+pub const INSPECT: u32 = 12;
+
+pub const PENDING: u32 = 9;
+pub const IDLE: u32 = 11;
+pub const SEQUENCE: u32 = 12;
+pub const CLOCK: u32 = 13;
+pub const TIMEOUT: u32 = 14;
+pub const IRQ_COUNT: u32 = 15;
+pub const IDENTITY: u32 = 16;
+
+pub const KICK: u32 = 1;
+pub const FENCE: u32 = 2;
+pub const IRQ: u32 = 3;
+pub const ACK: u32 = 4;
+pub const TRY_ACK: u32 = 5;
+pub const NOW: u32 = 6;
+pub const RELAX: u32 = 7;
+pub const WAIT: u32 = 8;
+pub const STALL: u32 = 9;
+pub const FENCE_SLOT: u32 = 10;
+const LIMIT: u64 = 10000000000;
+const SLICE: u64 = 2000000000;
+
+// Publish writes padding, all packet words and finally the LRC tail.
+// KICK performs GuC schedule or fast submit and returns an opaque receipt.
+// TRY_ACK returns a presence bit. WAIT takes baseline and absolute deadline.
+// STALL takes sequence, elapsed ns, fence and IRQ delta.
+@repr(C)
+pub struct RcsIo {
+    pub ctx: u64, pub publish: fn(u64, Packet) -> u32,
+    pub step: fn(u64, u32, u64, u64, u64, u64) -> Sample,
+}
+@repr(C)
+pub struct RcsCmd {
+    pub op: u32, pub batch: u64 = 0, pub status: u64 = 0, pub sequence: u64 = 0, pub offset: usize = 0,
+}
+@repr(C)
+pub struct RcsResult {
+    pub code: u32 = 0, pub fault: u32 = 0, pub fence: u64 = 0, pub irqs: u64 = 0, pub identity: u32 = 0,
+    pub scheduled: u64 = 0, pub completed: bool = false, pub tail: u32 = 0, pub retired: u64 = 0,
+    pub pending: u64 = 0, pub prefix: u64 = 0, pub depth: usize = 0, pub last_stream: u64 = 0,
+    pub needs_flush: bool = false, pub lost: bool = false, pub idle: bool = false,
+}
+
+struct Record {
+    seq: u64 = 0, tail: u32 = 0, status: u64 = 0, baseline: u64 = 0, start: u64 = 0, scheduled: u64 = 0,
+}
+pub linear struct SubmissionTicket { record: Record }
+enum Flight { Empty, Issued(SubmissionTicket) }
+
+pub linear struct Queue {
+    tail: u32, retired: u64, lost: bool, prefix: Flight, pending: Flight,
+    previous: u64, polls: u32, stage: u32, irqs: u64,
+    slots: [Flight; 16], head: usize, depth: usize, stream_stage: u32, flush: bool, tag: u64,
+}
+
+pub fn queue() -> Queue
+ensures(result.retired == 0u64 && !result.lost && result.depth == 0usize && !result.flush) {
+    return Queue { tail: 0, retired: 0, lost: false, prefix: Flight.Empty, pending: Flight.Empty,
+        previous: 0, polls: 0, stage: 0, irqs: 0, slots: [Flight.Empty; 16], head: 0, depth: 0, stream_stage: 0, flush: false, tag: 0 };
+}
+
+fn record(f: Flight) -> Record
+ensures(match f { Flight.Empty => result.seq == 0u64, Flight.Issued(t) => result.seq == t.record.seq && result.tail == t.record.tail, }) {
+    return match f { Flight.Empty => Record { ..default }, Flight.Issued(t) => t.record, };
+}
+
+fn clear(inout f: Flight)
+ensures(match f { Flight.Empty => true, Flight.Issued(_) => false, }) {
+    match move f {
+        Flight.Empty => {},
+        Flight.Issued(t) => { let SubmissionTicket { record: _ } = move t; },
+    }
+    f = Flight.Empty;
+}
+
+fn install(inout f: Flight, own ticket: SubmissionTicket)
+requires(match f { Flight.Empty => true, Flight.Issued(_) => false, }) {
+    drop_flight(move f);
+    f = Flight.Issued(move ticket);
+}
+
+fn rebase(inout f: Flight, baseline: u64)
+ensures(match f { Flight.Empty => true, Flight.Issued(t) => t.record.baseline == baseline, }) {
+    match move f {
+        Flight.Empty => { f = Flight.Empty; },
+        Flight.Issued(t) => {
+            var next = move t;
+            next.record.baseline = baseline;
+            f = Flight.Issued(move next);
+        },
+    }
+}
+
+fn last(q: Queue) -> Record
+ensures(q.depth != 0usize || result.seq == 0u64) {
+    if q.depth == 0usize { return Record { ..default }; }
+    return record(q.slots[(q.head +% q.depth -% 1usize) & 15usize]);
+}
+
+pub fn idle(q: Queue) -> bool
+ensures(!result || (!q.lost && q.depth == 0usize)) {
+    return !q.lost && record(q.pending).seq == 0u64 && record(q.prefix).seq == 0u64 && q.depth == 0usize;
+}
+
+fn drop_flight(own f: Flight) {
+    match move f {
+        Flight.Empty => {},
+        Flight.Issued(t) => { let SubmissionTicket { record: _ } = move t; },
+    }
+}
+
+// Only called at owner teardown after the device has stopped.
+pub fn destroy(own q: Queue) {
+    let Queue { tail: _, retired: _, lost: _, prefix: prefix, pending: pending, previous: _, polls: _, stage: _, irqs: _,
+        slots: slots, head: _, depth: _, stream_stage: _, flush: _, tag: _ } = move q;
+    drop_flight(move prefix);
+    drop_flight(move pending);
+    for f in move slots { drop_flight(move f); }
+}
+
+fn read(io: RcsIo, op: u32, arg: u64, inout r: RcsResult) -> Result[u64, u32]
+ensures(match result { Ok(_) => true, Err(e) => e == IO, }) {
+    let step = io.step;
+    let s = step(io.ctx, op, arg, 0, 0, 0);
+    if s.fault != 0u32 { r.fault = s.fault; return Err(IO); }
+    return Ok(s.value);
+}
+
+fn now(io: RcsIo) -> u64 {
+    let step = io.step;
+    return step(io.ctx, NOW, 0, 0, 0, 0).value;
+}
+
+fn plus(base: u64, delta: u64) -> u64
+ensures(result >= base && (result == u64.MAX || result - base == delta)) {
+    if delta > u64.MAX - base { return u64.MAX; }
+    return base + delta;
+}
+
+fn wait_irq(io: RcsIo, base: u64, start: u64, clock: u64) {
+    let deadline = plus(start, LIMIT);
+    let slice = plus(clock, SLICE);
+    let until = if slice < deadline { slice } else { deadline };
+    let step = io.step;
+    let ignored = step(io.ctx, WAIT, base, until, 0, 0);
+}
+
+fn elapsed(clock: u64, start: u64) -> u64
+ensures((clock < start && result == 0u64) || (clock >= start && result == clock - start)) {
+    if clock < start { return 0u64; }
+    return clock - start;
+}
+
+fn stalled(io: RcsIo, seq: u64, ns: u64, fence: u64, irqs: u64, polls: u32, inout stage: u32) -> bool
+ensures(result == (ns >= LIMIT || polls >= 10000000u32)) {
+    let expired = ns >= LIMIT || polls >= 10000000u32;
+    if expired || (stage == 0u32 && ns >= SLICE) || (stage == 1u32 && ns >= 6000000000u64) {
+        let step = io.step;
+        let ignored = step(io.ctx, STALL, seq, ns, fence, irqs);
+        if !expired { stage = stage +% 1u32; }
+    }
+    return expired;
+}
+
+fn issue(inout q: Queue, io: RcsIo, kind: u32, batch: u64, previous: u32, next: Record, inout r: RcsResult) -> Result[SubmissionTicket, u32]
+requires(kind >= 1u32 && kind <= 6u32)
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let reservation = try reserve(previous, kind, batch, next.status, next.seq);
+    let packet = consume(move reservation);
+    q.lost = true;
+    let publish = io.publish;
+    let fault = publish(io.ctx, packet);
+    if fault != 0u32 { r.fault = fault; return Err(IO); }
+    let scheduled = try read(io, KICK, 0, inout r);
+    var done = next;
+    done.tail = packet.tail;
+    done.scheduled = scheduled;
+    if kind != PREFIX { done.start = now(io); }
+    return Ok(SubmissionTicket { record: done });
+}
+
+fn submit(inout q: Queue, io: RcsIo, c: RcsCmd, inout r: RcsResult) -> Result[(), u32]
+requires(c.op >= 1u32 && c.op <= 6u32 && c.op != FLUSH)
+ensures(match result { Ok(_) => !q.lost, Err(e) => e != 0u32, }) {
+    let p = record(q.pending);
+    let prefix = record(q.prefix);
+    var seq = c.sequence;
+    var prior = Record { seq: q.retired, tail: q.tail, ..default };
+    if c.op == STREAM {
+        if q.lost { return Err(LOST); }
+        if p.seq != 0u64 || prefix.seq != 0u64 || q.depth >= 16usize { return Err(PENDING); }
+        if q.depth != 0usize { prior = last(q); }
+    } else if c.op == PREFIX {
+        if q.lost { return Err(LOST); }
+        if prefix.seq != 0u64 { return Err(PENDING); }
+        if p.seq != 0u64 {
+            if p.status == c.status { return Err(SEQUENCE); }
+            prior = p;
+        } else { prior.baseline = try read(io, IRQ, 0, inout r); }
+    } else {
+        if p.seq != 0u64 { return Err(PENDING); }
+        if c.op == SEAL && prefix.seq == 0u64 { return Err(IDLE); }
+        if q.lost { return Err(LOST); }
+        if prefix.seq != 0u64 {
+            if prefix.status == c.status { return Err(SEQUENCE); }
+            prior = prefix;
+            if c.op == SEAL { seq = prefix.seq; }
+        } else { prior.baseline = try read(io, IRQ, 0, inout r); }
+    }
+    if c.op != SEAL && seq <= prior.seq { return Err(SEQUENCE); }
+    let next = Record { seq: seq, status: c.status, baseline: prior.baseline, ..default };
+    let ticket = try issue(inout q, io, c.op, c.batch, prior.tail, next, inout r);
+    if c.op == STREAM {
+        let i = (q.head +% q.depth) & 15usize;
+        install(inout q.slots[i], move ticket);
+        q.depth = q.depth +% 1usize;
+        q.flush = true;
+    } else if c.op == PREFIX {
+        install(inout q.prefix, move ticket);
+    } else {
+        q.previous = ticket.record.start;
+        q.stage = 0u32;
+        q.polls = 0u32;
+        q.irqs = 0u64;
+        clear(inout q.prefix);
+        install(inout q.pending, move ticket);
+    }
+    q.lost = false;
+    return Ok(());
+}
+
+fn irq_delta(sample: u64, baseline: u64) -> u64
+ensures((result == 1u64) == (sample > baseline && sample - baseline == 1u64))
+ensures(sample >= baseline || result == u64.MAX) {
+    if sample < baseline { return u64.MAX; }
+    return sample - baseline;
+}
+
+fn confirmed(seq: u64, fence: u64, irqs: u64, identity: u32) -> bool
+ensures(result == (fence == seq && irqs == 1u64 && identity == 0x80000001u32)) {
+    return fence == seq && irqs == 1u64 && identity == 0x80000001u32;
+}
+
+fn sample(inout q: Queue, io: RcsIo, p: Record, inout r: RcsResult) -> Result[bool, u32]
+ensures(match result { Ok(done) => !done || (q.retired == p.seq && q.tail == p.tail && r.completed && r.identity == 0x80000001u32), Err(e) => e != 0u32, }) {
+    let clock = now(io);
+    if clock < q.previous { return Err(CLOCK); }
+    q.previous = clock;
+    let fence = try read(io, FENCE, 0, inout r);
+    let count = try read(io, IRQ, 0, inout r);
+    let irqs = irq_delta(count, p.baseline);
+    q.irqs = irqs;
+    if irqs > 1u64 { r.irqs = irqs; return Err(IRQ_COUNT); }
+    if fence == p.seq && irqs == 1u64 {
+        let id = (try read(io, ACK, 0, inout r)) as u32;
+        r.identity = id;
+        if !confirmed(p.seq, fence, irqs, id) { return Err(IDENTITY); }
+        rebase(inout q.prefix, count);
+        q.tail = p.tail;
+        q.retired = p.seq;
+        r.completed = true;
+        r.scheduled = p.scheduled;
+        return Ok(true);
+    }
+    q.polls = q.polls +% 1u32;
+    let n = q.polls;
+    if stalled(io, p.seq, clock -% p.start, fence, irqs, n, inout q.stage) {
+        r.fence = fence;
+        r.irqs = irqs;
+        return Err(TIMEOUT);
+    }
+    return Ok(false);
+}
+
+fn retire(inout q: Queue, io: RcsIo, once: bool, inout r: RcsResult) -> Result[(), u32]
+ensures(match result { Ok(_) => !q.lost, Err(e) => e != 0u32, }) {
+    if q.lost { return Err(LOST); }
+    let p = record(q.pending);
+    if p.seq == 0u64 { return Err(IDLE); }
+    loop {
+        q.lost = true;
+        match sample(inout q, io, p, inout r) {
+            Err(e) => { clear(inout q.pending); return Err(e); },
+            Ok(complete) => {
+                q.lost = false;
+                if complete { clear(inout q.pending); return Ok(()); }
+            },
+        }
+        if once { return Ok(()); }
+        if q.irqs == 0u64 { wait_irq(io, p.baseline, p.start, now(io)); }
+        else {
+            let step = io.step;
+            let ignored = step(io.ctx, RELAX, 0, 0, 0, 0);
+        }
+    }
+}
+
+fn advance(inout q: Queue, fence: u64) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => q.lost && e == SEQUENCE, }) {
+    if fence <= q.retired { return Ok(()); }
+    // A future value or a gap cannot become valid by a later enqueue.
+    var issued = false;
+    let depth = q.depth;
+    for i in 0usize..depth {
+        if record(q.slots[(q.head +% i) & 15usize]).seq == fence { issued = true; break; }
+    }
+    if !issued { q.lost = true; return Err(SEQUENCE); }
+    while q.depth > 0usize {
+        let i = q.head & 15usize;
+        let front = record(q.slots[i]);
+        if front.seq > fence { break; }
+        q.tail = front.tail;
+        q.retired = front.seq;
+        clear(inout q.slots[i]);
+        q.head = (i + 1usize) & 15usize;
+        q.depth -= 1usize;
+        q.stream_stage = 0u32;
+    }
+    return Ok(());
+}
+
+fn service(io: RcsIo, inout r: RcsResult) -> Result[bool, u32]
+ensures(match result { Ok(_) => true, Err(e) => e == IO, }) {
+    let count = try read(io, IRQ, 0, inout r);
+    var acked = false;
+    loop {
+        let present = try read(io, TRY_ACK, 0, inout r);
+        if present == 0u64 { return Ok(acked); }
+        acked = true;
+    }
+}
+
+fn poll_stream(inout q: Queue, io: RcsIo, reap: bool, inout r: RcsResult) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if q.lost { return Err(LOST); }
+    var fence = try read(io, FENCE, 0, inout r);
+    try advance(inout q, fence);
+    if reap { return Ok(()); }
+    let acked = try service(io, inout r);
+    if acked && q.depth != 0usize {
+        fence = try read(io, FENCE, 0, inout r);
+        try advance(inout q, fence);
+    }
+    if q.depth != 0usize {
+        let front = record(q.slots[q.head & 15usize]);
+        let ns = elapsed(now(io), front.start);
+        if stalled(io, front.seq, ns, fence, 0, 0, inout q.stream_stage) {
+            q.lost = true;
+            r.fence = fence;
+            return Err(TIMEOUT);
+        }
+    }
+    return Ok(());
+}
+
+fn drain(inout q: Queue, io: RcsIo, target: u64, inout r: RcsResult) -> Result[(), u32]
+ensures(match result { Ok(_) => q.retired >= target, Err(e) => e != 0u32, }) {
+    if q.lost { return Err(LOST); }
+    if q.retired >= target { return Ok(()); }
+    if last(q).seq < target { return Err(SEQUENCE); }
+    loop {
+        try poll_stream(inout q, io, false, inout r);
+        if q.retired >= target { return Ok(()); }
+        if q.depth == 0usize { return Err(SEQUENCE); }
+        let front = record(q.slots[q.head & 15usize]);
+        wait_irq(io, 0, front.start, now(io));
+    }
+}
+
+fn next_tag(tag: u64) -> u64
+ensures(result != 0u64 && (tag == u64.MAX || result == tag + 1u64)) {
+    if tag == u64.MAX { return 1u64; }
+    return tag + 1u64;
+}
+
+fn wait_flush(io: RcsIo, p: Record, offset: usize, seq: u64, inout r: RcsResult) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e == IO || e == TIMEOUT, }) {
+    var stage = 0u32;
+    loop {
+        let acked = try service(io, inout r);
+        let observed = try read(io, FENCE_SLOT, offset as u64, inout r);
+        if observed == p.seq { return Ok(()); }
+        let clock = now(io);
+        if stalled(io, seq, elapsed(clock, p.start), observed, 0, 0, inout stage) {
+            r.fence = observed;
+            return Err(TIMEOUT);
+        }
+        wait_irq(io, 0, p.start, clock);
+    }
+}
+
+fn flush(inout q: Queue, io: RcsIo, c: RcsCmd, inout r: RcsResult) -> Result[(), u32]
+ensures(match result { Ok(_) => !q.flush, Err(e) => e != 0u32, }) {
+    if q.depth > 0usize {
+        let target = last(q).seq;
+        try drain(inout q, io, target, inout r);
+    }
+    if !q.flush { return Ok(()); }
+    if q.lost { return Err(LOST); }
+    let previous = q.tail;
+    let next = Record { seq: next_tag(q.tag), status: c.status, ..default };
+    let ticket = try issue(inout q, io, FLUSH, 0, previous, next, inout r);
+    let outcome = wait_flush(io, ticket.record, c.offset, q.retired, inout r);
+    let SubmissionTicket { record: done } = move ticket;
+    try outcome;
+    q.tail = done.tail;
+    q.tag = done.seq;
+    q.flush = false;
+    q.lost = false;
+    return Ok(());
+}
+
+fn execute(inout q: Queue, io: RcsIo, c: RcsCmd, inout r: RcsResult) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if c.op == INSPECT { return Ok(()); }
+    if c.op == FLUSH { return flush(inout q, io, c, inout r); }
+    if c.op == STREAM || c.op == SUBMIT || c.op == PREFIX || c.op == EXECUTE || c.op == SEAL {
+        try submit(inout q, io, c, inout r);
+        if c.op != EXECUTE { return Ok(()); }
+    }
+    if c.op == RETIRE || c.op == POLL || c.op == EXECUTE { return retire(inout q, io, c.op == POLL, inout r); }
+    if c.op == REAP || c.op == POLL_STREAM { return poll_stream(inout q, io, c.op == REAP, inout r); }
+    if c.op == RETIRE_STREAM { return drain(inout q, io, c.sequence, inout r); }
+    return Err(BUSY);
+}
+
+pub fn dispatch(inout q: Queue, io: RcsIo, c: RcsCmd) -> RcsResult
+ensures(result.lost == q.lost && result.retired == q.retired && result.depth == q.depth && result.tail == q.tail && result.needs_flush == q.flush) {
+    var r = RcsResult { ..default };
+    if let Err(code) = execute(inout q, io, c, inout r) { r.code = code; }
+    r.retired = q.retired;
+    r.tail = q.tail;
+    r.prefix = record(q.prefix).seq;
+    r.pending = record(q.pending).seq;
+    r.depth = q.depth;
+    r.last_stream = last(q).seq;
+    r.needs_flush = q.flush;
+    r.lost = q.lost;
+    r.idle = idle(q);
+    return r;
+}

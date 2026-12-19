@@ -1,0 +1,229 @@
+import std.alloc.str.{ StrBuf };
+import wire.{ zeros, put, read, fail, WfsResult, WfsOutput };
+@repr(C)
+pub struct WfsMachine {
+    pub total: u64, pub free_bytes: u64, pub reserved: u64, pub now: u64, pub uptime_ns: u64, pub cpus: u32
+}
+pub fn mask(n: u32) -> u64 {
+    if n >= 64 { return u64.MAX; }
+    if n == 0 { return 1; }
+    return (1u64 << n) - 1;
+}
+pub fn count(n: u32) -> u32 { return if n == 0 { 1u32 } else { n }; }
+fn sub(a: u64, b: u64) -> u64 { return if a > b { a - b } else { 0u64 }; }
+fn clusters(bytes: u64) -> u64 { return if bytes / 4096 > 0xffffffff { 0xffffffffu64 } else { bytes / 4096 }; }
+pub fn disk(total: u64, free_bytes: u64, extended: bool) -> Result[StrBuf, u32] can(Alloc) {
+    var b = try zeros(if extended { 24usize } else { 16usize });
+    if extended {
+        put(inout b, 0, 8, free_bytes);
+        put(inout b, 8, 8, total);
+        put(inout b, 16, 8, free_bytes);
+    } else {
+        put(inout b, 0, 4, 8);
+        put(inout b, 4, 4, 512);
+        put(inout b, 8, 4, clusters(free_bytes));
+        put(inout b, 12, 4, clusters(total));
+    }
+    return Ok(move b);
+}
+pub fn info(m: WfsMachine) -> Result[StrBuf, u32] can(Alloc) {
+    var b = try zeros(48);
+    put(inout b, 0, 2, 9);
+    put(inout b, 4, 4, 4096);
+    put(inout b, 8, 8, 65536);
+    put(inout b, 16, 8, 0x7ffffffeffff);
+    put(inout b, 24, 8, mask(m.cpus)); put(inout b, 32, 4, count(m.cpus) as u64);
+    put(inout b, 36, 4, 8664); put(inout b, 40, 4, 65536);
+    return Ok(move b);
+}
+pub fn memory(m: WfsMachine, n: usize) -> Result[StrBuf, u32] can(Alloc) {
+    ensure(n == 56 || n == 64 || n == 72 || n == 104, 87u32);
+    var b = try zeros(n);
+    let used = sub(m.total, m.free_bytes);
+    put(inout b, 0, 4, n as u64);
+    if n == 72 {
+        put(inout b, 8, 8, used);
+        put(inout b, 16, 8, used);
+        put(inout b, 56, 8, m.reserved);
+        put(inout b, 64, 8, m.reserved);
+    } else if n == 104 {
+        put(inout b, 8, 8, m.reserved / 4096); put(inout b, 16, 8, m.total / 4096);
+        put(inout b, 24, 8, m.reserved / 4096); put(inout b, 32, 8, m.total / 4096);
+        put(inout b, 40, 8, m.free_bytes / 4096); put(inout b, 80, 8, 4096);
+        put(inout b, 88, 4, 64);
+        put(inout b, 92, 4, 1);
+        put(inout b, 96, 4, count(m.cpus) as u64);
+    } else {
+        let numerator = if used > u64.MAX / 100 { u64.MAX } else { used * 100 };
+        if m.total != 0 { put(inout b, 4, 4, numerator / m.total); }
+        put(inout b, 8, 8, m.total); put(inout b, 16, 8, m.free_bytes);
+        put(inout b, 24, 8, m.total); put(inout b, 32, 8, m.free_bytes);
+        put(inout b, 40, 8, 0x7ffffffe0000);
+        put(inout b, 48, 8, sub(0x7ffffffe0000, m.reserved));
+    }
+    return Ok(move b);
+}
+pub fn nt_info(m: WfsMachine, class: u32) -> Result[StrBuf, u32] can(Alloc) {
+    let n = if m.cpus >= 64 { 64u32 } else { count(m.cpus) };
+    let size = match class { 0 => 64usize, 1 => 12usize, 3 => 48usize, _ => 0usize };
+    ensure(size != 0, 0xc0000003u32);
+    var b = try zeros(size);
+    if class == 0 {
+        put(inout b, 4, 4, 156250); put(inout b, 8, 4, 4096);
+        put(inout b, 12, 4, clusters(m.total));
+        put(inout b, 16, 4, 1);
+        put(inout b, 20, 4, clusters(m.total));
+        put(inout b, 24, 4, 65536);
+        put(inout b, 32, 8, 65536);
+        put(inout b, 40, 8, 0x7ffffffeffff);
+        put(inout b, 48, 8, mask(n)); put(inout b, 56, 1, n as u64);
+    } else if class == 1 {
+        put(inout b, 0, 6, 0x550400060009); put(inout b, 6, 2, n as u64);
+    } else { put(inout b, 0, 8, sub(m.now, m.uptime_ns / 100)); put(inout b, 8, 8, m.now); }
+    return Ok(move b);
+}
+fn header(inout b: StrBuf, p: usize, rel: u64, length: usize) {
+    put(inout b, p, 4, rel); put(inout b, p + 4, 4, length as u64);
+}
+fn processor(inout b: StrBuf, p: usize, rel: u64, bits: u64, group: usize, eff: u8, ex: bool) {
+    if !ex { put(inout b, p, 8, bits); put(inout b, p + 8, 4, rel); return; }
+    header(inout b, p, rel, 48);
+    put(inout b, p + 9, 1, eff as u64);
+    put(inout b, p + 30, 2, 1);
+    put(inout b, p + 32, 8, bits);
+    put(inout b, p + 40, 2, group as u64);
+}
+fn cache(inout b: StrBuf, p: usize, k: usize, bits: u64, group: usize, ex: bool) {
+    let fields: [u64; 4] = [0x00400801, 0x00400801, 0x00401002, 0x00400c03];
+    let sizes: [u64; 4] = [32768, 32768, 2097152, 25165824];
+    let types: [u64; 4] = [2, 1, 0, 0];
+    let base = if ex { p + 8 } else { p + 16 };
+    if ex { header(inout b, p, 2, 56);
+        put(inout b, p + 38, 2, 1);
+        put(inout b, p + 40, 8, bits);
+        put(inout b, p + 48, 2, group as u64); }
+    else { processor(inout b, p, 2, bits, 0, 0, false); }
+    put(inout b, base, 4, fields[k]);
+    put(inout b, base + 4, 4, sizes[k]);
+    put(inout b, base + 8, 4, types[k]);
+}
+// Each CPU contributes its rank high byte and performance tier, in that order.
+pub fn topology(cpus: u32, relation: u32, ex: bool, ranks: Slice[u8], out: WfsOutput) -> WfsResult can(Alloc) {
+    if ex && relation > 4 && relation != 65535 { return fail(87); }
+    let n = if !ex && cpus > 64 { 64usize } else { count(cpus) as usize };
+    let ng = (n + 63) / 64;
+    let all = !ex || relation == 65535;
+    let record = if ex { 48usize } else { 32usize };
+    let line = if ex { 56usize } else { 32usize };
+    var size = 0usize;
+    if all || relation == 0 { size += record * n; }
+    if all || relation == 1 { size += record; }
+    if all || relation == 2 { size += line * (3 * n + 1); }
+    if all || relation == 3 { size += record; }
+    if ex && (all || relation == 4) { size += 32 + 48 * ng; }
+    if size > 0xffffffff { return fail(87); }
+    if out.len < size || ptr_is_null(out.ptr) { var r = fail(122);
+        r.value = size as u64;
+        return r; }
+    var b = try zeros(size) else |e| return fail(e);
+    defer (move b).dispose();
+    var p = 0usize; let bits = mask(cpus);
+    if all || relation == 0 {
+        for i in 0usize..n {
+            let rank = if 2 * i < ranks.len() { ranks[2 * i] } else { 0u8 };
+            let eff = if rank >= 3 { 2u8 } else if rank == 2 { 1u8 } else { 0u8 };
+            processor(inout b, p, 0, 1u64 << ((i % 64) as u32), i / 64, eff, ex);
+            p += record;
+        }
+    }
+    if all || relation == 1 { processor(inout b, p, 1, bits, 0, 0, ex); p += record; }
+    if all || relation == 2 {
+        var l3 = 0u64;
+        for i in 0usize..n {
+            let bit = 1u64 << ((i % 64) as u32);
+            if ex && i < 64 && 2 * i + 1 < ranks.len() && ranks[2 * i + 1] >= 2 { l3 |= bit; }
+            for k in 0usize..3usize { cache(inout b, p, k, bit, i / 64, ex); p += line; }
+        }
+        cache(inout b, p, 3, if l3 == 0 { bits } else { l3 }, 0, ex); p += line;
+    }
+    if all || relation == 3 { processor(inout b, p, 3, bits, 0, 0, ex); p += record; }
+    if ex && (all || relation == 4) {
+        header(inout b, p, 4, 32 + 48 * ng);
+        put(inout b, p + 8, 2, ng as u64);
+        put(inout b, p + 10, 2, ng as u64);
+        for i in 0usize..ng {
+            let c = if n - i * 64 > 64 { 64usize } else { n - i * 64 };
+            let q = p + 32 + 48 * i;
+            put(inout b, q, 2, (c * 257) as u64); put(inout b, q + 40, 8, mask(c as u32));
+        }
+    }
+    return out.send(b.as_slice());
+}
+pub fn cpu_set(cpus: u32, groups: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let n = count(cpus) as usize;
+    let size = if groups { 2 * ((n + 63) / 64) } else { 32 * n };
+    if size > 0xffffffff { return fail(87); }
+    if out.len < size || ptr_is_null(out.ptr) { var r = fail(122);
+        r.value = size as u64;
+        return r; }
+    var b = try zeros(size) else |e| return fail(e);
+    defer (move b).dispose();
+    if groups { for i in 0usize..size / 2 { put(inout b, i * 2, 2, i as u64); } }
+    else {
+        for i in 0usize..n {
+            put(inout b, 32 * i, 4, 32); put(inout b, 32 * i + 8, 4, i as u64);
+            put(inout b, 32 * i + 12, 2, (i / 64) as u64);
+            put(inout b, 32 * i + 14, 2, ((i % 64) * 257) as u64);
+        }
+    }
+    return out.send(b.as_slice());
+}
+pub fn folder(id: u32, guid: bool) -> Slice[u8] {
+    var key = id;
+    if !guid { key = match id & 255 { 5 => 0xfdd39ad0u32, 26 => 0x3eb685dbu32, 28 => 0xf1b32785u32, 40 => 0x5e6c858fu32, _ => 0u32 }; }
+    if key == 0xfdd39ad0 { return "C:\\home\\browser\\win64\\Documents"; }
+    if key == 0xf1b32785 { return "C:\\home\\browser\\win64\\AppData\\Local"; }
+    if key == 0xa520a1a4 { return "C:\\home\\browser\\win64\\AppData\\LocalLow"; }
+    if key == 0x3eb685db { return "C:\\home\\browser\\win64\\AppData\\Roaming"; }
+    if key == 0x5e6c858f { return "C:\\home\\browser\\win64"; }
+    return "C:\\home\\browser\\win64\\Saved Games";
+}
+pub fn version(wide: bool, size: usize) -> Result[StrBuf, u32] can(Alloc) {
+    let base = if wide { 276usize } else { 148usize };
+    ensure(size >= base, 87u32);
+    var b = try zeros(if size >= base + 8 { base + 8 } else { base });
+    put(inout b, 0, 4, size as u64);
+    put(inout b, 4, 4, 10);
+    put(inout b, 12, 4, 19045);
+    put(inout b, 16, 4, 2);
+    if size >= base + 8 { put(inout b, base + 6, 1, 1); }
+    return Ok(move b);
+}
+fn compare(a: u64, b: u64, op: u64) -> bool {
+    return match op { 1 => a == b, 2 => a > b, 3 => a >= b, 4 => a < b, 5 => a <= b, 6 => (a & b) == b, _ => b == 0 || (a & b) != 0 };
+}
+pub fn verify(s: Slice[u8], wide: bool, types: u32, conditions: u64) -> Result[(), u32] {
+    let base = if wide { 276usize } else { 148usize };
+    ensure(s.len() >= base + 8 && read(s, 0, 4) == (base + 8) as u64 && types != 0 && types <= 255, 87u32);
+    let actual: [u64; 8] = [0, 10, 19045, 2, 0, 0, 0, 1];
+    let offset: [usize; 8] = [8, 4, 12, 16, base + 2, base, base + 4, base + 6];
+    let order: [usize; 8] = [2, 3, 6, 7, 1, 0, 5, 4];
+    var cond = 1u64;
+    for i in 0u32..8u32 {
+        if (types & (1u32 << i)) == 0 { continue; }
+        let op = (conditions >> (3 * i)) & 7;
+        ensure(if i == 6 { op >= 6 } else { op >= 1 && op <= 5 }, 87u32);
+    }
+    for j in 0usize..8usize {
+        let i = order[j];
+        if (types & (1u32 << (i as u32))) == 0 { continue; }
+        let op = (conditions >> (3 * (i as u32))) & 7;
+        let wanted = read(s, offset[i], if i < 4 { 4usize } else if i == 7 { 1usize } else { 2usize });
+        if j < 4 { ensure(compare(actual[i], wanted, op), 1150u32); continue; }
+        if cond == 1 { cond = op; }
+        if actual[i] != wanted { ensure(compare(actual[i], wanted, cond), 1150u32);
+            return Ok(()); }
+    }
+    ensure(cond != 2 && cond != 4, 1150u32);
+    return Ok(());
+}

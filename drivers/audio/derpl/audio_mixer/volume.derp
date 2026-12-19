@@ -1,0 +1,103 @@
+static STATE: AtomicU8 = AtomicU8.new(100u8);
+static GENERATION: AtomicU32 = AtomicU32.new(0u32);
+
+@repr(C)
+pub struct AmVolume {
+    pub generation: u32,
+    pub level: u8,
+    pub muted: bool,
+    pub percent: u8,
+}
+
+@max_stack(4096)
+fn decode(word: u8, generation: u32) -> AmVolume
+ensures(result.level <= 100u8 && result.percent <= 100u8)
+ensures(result.muted || result.percent == result.level)
+ensures(!result.muted || result.percent == 0u8)
+ensures(result.muted == (word >= 128u8) && result.generation == generation) {
+    let muted = word >= 128u8;
+    var level = word & 127u8;
+    if level > 100u8 { level = 100u8; }
+    var percent = level;
+    if muted { percent = 0u8; }
+    return AmVolume { generation: generation, level: level, muted: muted, percent: percent };
+}
+
+@max_stack(4096)
+pub fn setting() -> AmVolume
+ensures(result.level <= 100u8 && result.percent <= 100u8)
+ensures(result.muted || result.percent == result.level)
+ensures(!result.muted || result.percent == 0u8) {
+    let generation = GENERATION.load(Ordering.Acquire);
+    return decode(STATE.load(Ordering.Relaxed), generation);
+}
+
+@max_stack(4096)
+pub fn reset() {
+    STATE.store(100u8, Ordering.Relaxed);
+    GENERATION.store(0u32, Ordering.Release);
+}
+
+pub const LOUDER: u8 = 0u8;
+pub const QUIETER: u8 = 1u8;
+pub const TOGGLE_MUTE: u8 = 2u8;
+const LEVEL: u8 = 3u8;
+const MUTE: u8 = 4u8;
+
+@max_stack(4096)
+fn change(level: u8, muted: bool, action: u8, value: u8) -> u8
+requires(level <= 100u8 && value <= 100u8)
+ensures(result <= 100u8 || (result >= 128u8 && result <= 228u8))
+ensures(action != LOUDER || (result <= 100u8 && (result == 100u8 || result == level + 5u8)))
+ensures(action != QUIETER || (result <= level && (result == 0u8 || result + 5u8 == level)))
+ensures(action != TOGGLE_MUTE || ((result >= 128u8) != muted))
+ensures(action != LEVEL || (((result >= 128u8) == muted) && (result & 127u8) == value))
+ensures(action != MUTE || ((result >= 128u8) == (value != 0u8)))
+ensures((action != TOGGLE_MUTE && action != MUTE) || (result & 127u8) == level)
+ensures(action != LOUDER || level > 95u8 || result == level + 5u8)
+ensures(action != QUIETER || level < 5u8 || result == level - 5u8) {
+    if action == LOUDER {
+        if level > 95u8 { return 100u8; }
+        return level + 5u8;
+    }
+    if action == QUIETER {
+        if level < 5u8 { return 0u8; }
+        return level - 5u8;
+    }
+    var next = level;
+    var silence = muted;
+    if action == LEVEL { next = value; }
+    if action == MUTE { silence = value != 0u8; }
+    if action == TOGGLE_MUTE { silence = !muted; }
+    if silence { return next + 128u8; }
+    return next;
+}
+
+@max_stack(4096)
+fn update(action: u8, value: u8) -> bool {
+    if value > 100u8 { return false; }
+    loop {
+        let word = STATE.load(Ordering.Relaxed);
+        let v = decode(word, 0u32);
+        let next = change(v.level, v.muted, action, value);
+        if let Ok(_) = STATE.compare_exchange(word, next, Ordering.Relaxed, Ordering.Relaxed) {
+            let previous = GENERATION.fetch_add(1u32, Ordering.AcqRel);
+            return true;
+        }
+    }
+}
+
+@max_stack(4096)
+pub fn set_level(level: u8) -> bool { return update(LEVEL, level); }
+
+@max_stack(4096)
+pub fn set_muted(muted: bool) -> bool {
+    if muted { return update(MUTE, 1u8); }
+    return update(MUTE, 0u8);
+}
+
+@max_stack(4096)
+pub fn adjust(action: u8) -> bool {
+    if action > TOGGLE_MUTE { return false; }
+    return update(action, 0u8);
+}

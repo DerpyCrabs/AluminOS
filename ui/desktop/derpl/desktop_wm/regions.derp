@@ -1,0 +1,302 @@
+import geometry.{ Point, Rect, coord, rect, subtract, zero };
+import launch.{ copy };
+import state.{ Control, Desktop, Surface };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+
+pub fn direct(d: Desktop, id: u64) -> Rect {
+    if d.windows.len() != 1 || d.p.shell.token != 0 { return zero(); }
+    let i = d.index(id) ?? return zero();
+    let w = d.windows.at[i].w;
+    if w.held != 0 || w.resize || !d.visible(i) { return zero(); }
+    let b = w.body(d.title());
+    if b.empty() || !d.p.screen.covers(b) { return zero(); }
+    let p = d.pointer();
+    if p.x >= 0 && !d.p.plane && !rect(p.x, p.y, 16, 24).clip(b).empty() { return zero(); }
+    return b;
+}
+
+pub fn active(d: Desktop) -> Slice[Rect] {
+    if d.p.presented { return d.active.as_slice(); }
+    return d.measured.as_slice();
+}
+
+fn identical(a: Slice[Rect], b: Slice[Rect]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if !a[i].same(b[i]) { return false; } }
+    return true;
+}
+
+pub fn damage(inout d: Desktop, parts: Vec[Rect]) can(Alloc) {
+    for i in 0usize..parts.len() { d.invalidate(parts.at[i]); }
+}
+
+fn add(inout parts: Vec[Rect], b: Rect) -> bool can(Alloc) {
+    try parts.push(b) else |e| return false;
+    return true;
+}
+
+fn exclude_full(d: Desktop, inout parts: Vec[Rect], opaque: bool) -> bool can(Alloc) {
+    for j in 0usize..d.order.len() {
+        let i = d.order.at[j];
+        let w = d.windows.at[i].w;
+        if w.full() && d.visible(i) && (!opaque || w.opaque()) && !subtract(inout parts, w.bounds) { return false; }
+    }
+    return true;
+}
+
+pub fn occlude(d: Desktop, after: usize, inout parts: Vec[Rect]) -> bool can(Alloc) {
+    var above = after == usize.MAX;
+    for j in 0usize..d.order.len() {
+        if parts.is_empty() { return true; }
+        let i = d.order.at[j];
+        if !above { above = i == after; continue; }
+        let w = d.windows.at[i].w;
+        if !d.visible(i) || !w.opaque() { continue; }
+        let b = w.bounds;
+        if w.styled() && !w.full() {
+            if b.height > 22 && !subtract(inout parts, rect(b.x, saturating_add(b.y, 11), b.width, b.height - 22)) { return false; }
+            if b.width > 22 && !subtract(inout parts, rect(saturating_add(b.x, 11), b.y, b.width - 22, b.height)) { return false; }
+        } else if !subtract(inout parts, b) { return false;
+        }
+    }
+    for i in 0usize..d.popups.len() {
+        let p = d.popups.at[i];
+        if p.blackout && p.visible && !subtract(inout parts, p.bounds) { return false; }
+    }
+    return true;
+}
+
+fn layers(d: Desktop, screen: Rect, areas: Slice[Rect], inout front: Vec[Rect], inout back: Vec[Rect]) -> bool can(Alloc) {
+    if !add(inout back, screen) || !add(inout front, screen) { return false; }
+    for i in 0usize..areas.len() { if !subtract(inout back, areas[i]) { return false; } }
+    for j in 0usize..back.len() { if !subtract(inout front, back.at[j]) { return false; } }
+    return exclude_full(d, inout front, false) && exclude_full(d, inout back, true);
+}
+
+fn existing(d: Desktop, inout front: Vec[Rect], inout back: Vec[Rect]) -> bool can(Alloc) {
+    let image = d.p.shell;
+    return image.token == 0 || layers(d, d.p.screen.clip(rect(0, 0, image.width, image.height)), active(d), inout front, inout back);
+}
+
+pub fn occluded(d: Desktop, id: u64) -> bool can(Alloc) {
+    var parts = Vec::[Rect].new();
+    defer (move parts).dispose();
+    if id == 0 {
+        var front = Vec::[Rect].new();
+        defer (move front).dispose();
+        return d.p.shell.token != 0 && existing(d, inout front, inout parts) && front.is_empty() && occlude(d, usize.MAX, inout parts) && parts.is_empty();
+    }
+    let i = d.index(id) ?? return true;
+    if !d.visible(i) { return true; }
+    let b = d.windows.at[i].w.bounds.clip(d.p.screen);
+    if b.empty() { return true; }
+    return add(inout parts, b) && occlude(d, i, inout parts) && parts.is_empty();
+}
+
+// With id zero sample the overlay. Body visibility excludes every upper
+// window, including translucent ones, unlike damage culling.
+pub fn visible(d: Desktop, id: u64, proof: bool, inout parts: Vec[Rect]) -> bool can(Alloc) {
+    try parts.extend_from_slice(active(d)) else |e| return false;
+    if !exclude_full(d, inout parts, false) { return false; }
+    if id != 0 {
+        let i = d.index(id) ?? return false;
+        if !d.visible(i) { parts.clear(); return true; }
+        var body = Vec::[Rect].new();
+        let b = d.windows.at[i].w.body(d.title());
+        if !add(inout body, b) { (move body).dispose(); return false; }
+        var above = false;
+        for j in 0usize..d.order.len() {
+            let k = d.order.at[j];
+            if above && d.visible(k) && !subtract(inout body, d.windows.at[k].w.bounds) {
+                (move body).dispose();
+                return false;
+            }
+            if k == i { above = true; }
+        }
+        for j in 0usize..parts.len() {
+            if !subtract(inout body, parts.at[j]) {
+                (move body).dispose();
+                return false;
+            }
+        }
+        let old = replace(inout parts, move body);
+        (move old).dispose();
+    }
+    if proof {
+        for i in 0usize..d.transient.len() { if !subtract(inout parts, d.transient.at[i]) { return false; } }
+    }
+    return true;
+}
+
+// Lists 0 damage, 1 visible, 2 sampled, 3 measured, 4 active,
+// 5 overlay union, 6 backdrop, 7 transient. A short buffer is untouched.
+pub fn write_rects(s: Slice[Rect], out: *mut Rect, n: usize) -> usize {
+    let a = out as usize;
+    if n >= s.len() && a != 0 && a % align_of::[Rect]() == 0 && s.len() <= (usize.MAX - a) / size_of::[Rect]() {
+        for i in 0usize..s.len() { trust(RawPtr) { *((a + i * size_of::[Rect]()) as *mut Rect) = s[i]; } }
+    }
+    return s.len();
+}
+
+pub fn regions(d: Desktop, id: u64, kind: u32, out: *mut Rect, n: usize) -> usize can(Alloc) {
+    if kind == 0 { return write_rects(d.damage.as_slice(), out, n); }
+    if kind == 3 { return write_rects(d.measured.as_slice(), out, n); }
+    if kind == 4 { return write_rects(active(d), out, n); }
+    if kind == 7 { return write_rects(d.transient.as_slice(), out, n); }
+    var front = Vec::[Rect].new();
+    defer (move front).dispose();
+    if kind == 5 || kind == 6 {
+        var back = Vec::[Rect].new();
+        defer (move back).dispose();
+        if !existing(d, inout front, inout back) { return usize.MAX; }
+        if kind == 6 { return write_rects(back.as_slice(), out, n); }
+    } else if kind > 2 || !visible(d, id, kind == 2, inout front) { return usize.MAX;
+    }
+    return write_rects(front.as_slice(), out, n);
+}
+
+pub fn measure(inout d: Desktop, list: Slice[Rect]) -> bool can(Alloc) {
+    for i in 0usize..list.len() { if list[i].empty() || !d.p.screen.covers(list[i]) { return false; } }
+    if identical(d.measured.as_slice(), list) { return true; }
+    let next = try copy::[Rect](list) else |e| return false;
+    let old = replace(inout d.measured, move next);
+    if !d.p.presented {
+        d.p.dirty = false;
+        damage(inout d, old);
+        for i in 0usize..list.len() { d.invalidate(list[i]); }
+    }
+    (move old).dispose();
+    return true;
+}
+
+fn gpu_damage(inout d: Desktop, areas: Slice[Rect], partial: bool, changes: Slice[Rect]) -> bool can(Alloc) {
+    var front = Vec::[Rect].new();
+    defer (move front).dispose();
+    var back = Vec::[Rect].new();
+    defer (move back).dispose();
+    var old = Vec::[Rect].new();
+    defer (move old).dispose();
+    var prior = Vec::[Rect].new();
+    defer (move prior).dispose();
+    if !existing(d, inout old, inout prior) || !layers(d, d.p.screen, areas, inout front, inout back) { return false; }
+    let same = partial && identical(old.as_slice(), front.as_slice()) && identical(prior.as_slice(), back.as_slice());
+    if !occlude(d, usize.MAX, inout back) { return false; }
+    if same {
+        for i in 0usize..changes.len() {
+            for j in 0usize..front.len() { d.invalidate(changes[i].clip(front.at[j])); }
+            for j in 0usize..back.len() { d.invalidate(changes[i].clip(back.at[j])); }
+        }
+    } else {
+        if !occlude(d, usize.MAX, inout prior) { return false; }
+        d.p.dirty = false;
+        damage(inout d, old);
+        damage(inout d, prior);
+        damage(inout d, front);
+        damage(inout d, back);
+    }
+    return true;
+}
+
+pub fn shell(inout d: Desktop,
+    frame: Rect,
+    surface: Surface,
+    areas: Slice[Rect],
+    controls: Slice[Control],
+    partial: bool,
+    changes: Slice[Rect]) -> bool can(Alloc) {
+    let screen = d.p.screen;
+    if surface.token == 0 {
+        d.p.presented = false;
+        d.active.clear();
+        d.controls.clear();
+        d.p.shell = Surface { ..default };
+        d.p.dirty = false;
+        d.invalidate(screen);
+        return true;
+    }
+    let captured = !frame.empty();
+    var image = surface;
+    if image.width < screen.width || image.height < screen.height || (captured && !frame.size(screen)) || (image.gpu && !captured) { return false; }
+    image.width = screen.width;
+    image.height = screen.height;
+    let next = try copy::[Rect](areas) else |e| return false;
+    let buttons = try copy::[Control](controls) else |e| {
+        (move next).dispose();
+        return false;
+    };
+    if image.gpu {
+        if !gpu_damage(inout d, areas, partial, changes) {
+            (move next).dispose();
+            (move buttons).dispose();
+            return false;
+        }
+    } else {
+        if !partial || d.p.shell.token == 0 || d.p.shell.gpu { d.invalidate(screen); }
+        else {
+            for i in 0usize..changes.len() { d.invalidate(changes[i]); }
+        }
+        if captured && !identical(active(d), areas) {
+            let n = active(d).len();
+            for i in 0usize..n {
+                let b = active(d)[i];
+                d.invalidate(b);
+            }
+            damage(inout d, next);
+        }
+    }
+    if captured {
+        let old = replace(inout d.active, move next);
+        (move old).dispose();
+        let prior = replace(inout d.controls, move buttons);
+        (move prior).dispose();
+        d.p.presented = true;
+    } else { (move next).dispose();
+        (move buttons).dispose();
+    }
+    d.p.shell = image;
+    d.p.dirty = false;
+    return true;
+}
+
+pub fn transient(inout d: Desktop, image: Surface, offset: Point, view: Rect, clips: Slice[Rect]) -> bool can(Alloc) {
+    var pieces = Vec::[Rect].new();
+    defer (move pieces).dispose();
+    var next = Vec::[Rect].new();
+    let x = (view.x as i64) + (offset.x as i64);
+    let y = (view.y as i64) + (offset.y as i64);
+    let extent = rect(coord(x), coord(y), image.width, image.height);
+    if image.token != 0 {
+        for i in 0usize..clips.len() {
+            let b = extent.clip(view).clip(clips[i]).clip(d.p.screen);
+            if b.empty() { continue; }
+            pieces.clear();
+            if !add(inout pieces, b) {
+                (move next).dispose();
+                return false;
+            }
+            for j in 0usize..next.len() {
+                if !subtract(inout pieces, next.at[j]) {
+                    (move next).dispose();
+                    return false;
+                }
+            }
+            try next.extend_from_slice(pieces.as_slice()) else |e| {
+                (move next).dispose();
+                return false;
+            };
+        }
+    }
+    let p = d.p.offset;
+    if d.p.transient.token == image.token && p.x == extent.x && p.y == extent.y && identical(next.as_slice(), d.transient.as_slice()) {
+        (move next).dispose();
+        return true;
+    }
+    for i in 0usize..d.transient.len() { let r = d.transient.at[i]; d.invalidate(r); }
+    damage(inout d, next);
+    let old = replace(inout d.transient, move next);
+    (move old).dispose();
+    d.p.transient = image;
+    d.p.offset = extent.origin();
+    return true;
+}

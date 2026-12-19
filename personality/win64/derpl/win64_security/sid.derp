@@ -1,0 +1,136 @@
+import std.core.text.{ slice_eq, slice_find_byte, slice_starts_with, parse_u64, parse_hex_u64 };
+import std.alloc.str.{ StrBuf };
+
+pub const SESSION_SID: [u8; 12] = [1u8, 1, 0, 0, 0, 0, 0, 5, 0xe9, 3, 0, 0];
+
+pub fn word(s: Slice[u8], i: usize) -> u32 {
+    return s[i] as u32 | ((s[i + 1] as u32) << 8) | ((s[i + 2] as u32) << 16) | ((s[i + 3] as u32) << 24);
+}
+pub fn put32(dst: MutSlice[u8], i: usize, n: u32) {
+    for j in 0usize..4usize { dst[i + j] = (n >> (j as u32 * 8)) as u8; }
+}
+pub fn valid(s: Slice[u8]) -> bool {
+    return s.len() >= 8 && s[0] == 1 && s[1] <= 15 && s.len() == 8usize + 4usize * s[1] as usize;
+}
+pub fn equal(a: Slice[u8], b: Slice[u8]) -> bool { return valid(a) && slice_eq(a, b); }
+
+// The binary header contains a six-byte authority and up to fifteen RIDs.
+pub struct Sid { data: [u8; 68] }
+impl Sid {
+    pub fn bytes(self) -> Slice[u8] { return self.data[..8usize + 4usize * self.data[1] as usize]; }
+    fn add(inout self, rid: u32) {
+        let start = self.bytes().len();
+        put32(self.data.as_mut_slice(), start, rid);
+        self.data[1] += 1;
+    }
+}
+pub fn binary(s: Slice[u8]) -> Result[Sid, u32] {
+    ensure(valid(s), 1337u32);
+    var id = Sid { data: [0u8; 68] };
+    for i in 0usize..s.len() { id.data[i] = s[i]; }
+    return Ok(id);
+}
+fn root(authority: u64) -> Sid {
+    var id = Sid { data: [0u8; 68] };
+    id.data[0] = 1;
+    for i in 0usize..6usize { id.data[7usize - i] = (authority >> (i as u64 * 8)) as u8; }
+    return id;
+}
+fn one(authority: u64, rid: u32) -> Sid {
+    var id = root(authority);
+    id.add(rid);
+    return id;
+}
+fn two(authority: u64, first: u32, second: u32) -> Sid {
+    var id = one(authority, first);
+    id.add(second);
+    return id;
+}
+pub fn logon_sid(luid: u64) -> Sid {
+    var id = two(5, 5, (luid >> 32) as u32);
+    id.add(luid as u32);
+    return id;
+}
+pub fn integrity(rid: u32) -> Sid { return one(16, rid); }
+pub fn integrity_rid(id: Slice[u8]) -> Result[u32, u32] {
+    ensure(id.len() == 12 && valid(id) && word(id, 4) == 0x10000000 && id[2] == 0 && id[3] == 0, 1337u32);
+    return Ok(word(id, 8));
+}
+pub fn well_known(k: u32) -> Result[Sid, u32] {
+    if k <= 2 { return Ok(one(k as u64, 0)); }
+    if k <= 6 { return Ok(one(3, k - 3)); }
+    if k == 7 { return Ok(root(5)); }
+    if k <= 12 { return Ok(one(5, k - 7)); }
+    if k <= 20 { return Ok(one(5, k - 6)); }
+    if k >= 22 && k <= 24 { return Ok(one(5, k - 4)); }
+    if k == 25 { return Ok(one(5, 32)); }
+    if k >= 26 && k <= 34 { return Ok(two(5, 32, 544u32 + k - 26)); }
+    if k >= 35 && k <= 37 { return Ok(two(5, 32, 554u32 + k - 35)); }
+    if k == 63 { return Ok(one(5, 17)); }
+    if k == 64 { return Ok(two(5, 32, 569)); }
+    if k >= 65 && k <= 69 { return Ok(integrity((k - 65) * 4096)); }
+    if k == 70 { return Ok(one(5, 33)); }
+    if k == 71 { return Ok(one(3, 4)); }
+    if k == 79 { return Ok(integrity(8448)); }
+    if k == 80 || k == 81 { return Ok(one(2, k - 80)); }
+    if k == 83 { return Ok(root(15)); }
+    if k == 84 { return Ok(two(15, 2, 1)); }
+    if k >= 85 && k <= 94 { return Ok(two(15, 3, k - 84)); }
+    return Err(87u32);
+}
+pub fn parse(s: Slice[u8]) -> Result[Sid, u32] {
+    if s.len() == 2 {
+        let names = "UNLWMEMPHISIACRCIUANCOCGOWWDSYLSNSAUBABU";
+        let kinds: [u32; 20] = [65u32, 66, 67, 79, 68, 69, 84, 18, 11, 13, 3, 4, 71, 1, 22, 23, 24, 17, 26, 27];
+        for i in 0usize..20usize {
+            if slice_eq(s, names[i * 2..i * 2 + 2]) { return well_known(kinds[i]); }
+        }
+    }
+    ensure(slice_starts_with(s, "S-1-"), 1337u32);
+    let tail = s[4..];
+    let end = slice_find_byte(tail, '-') ?? tail.len();
+    ensure(end < tail.len(), 1337u32);
+    let auth = tail[..end];
+    var n = 0u64;
+    if slice_starts_with(auth, "0x") {
+        ensure(end <= 14, 1337u32);
+        n = parse_hex_u64(auth) ?? u64.MAX;
+    } else { n = parse_u64(auth) ?? u64.MAX; }
+    ensure(n < 0x1000000000000u64, 1337u32);
+    var id = root(n);
+    var at = end + 1;
+    loop {
+        let part = tail[at..];
+        let size = slice_find_byte(part, '-') ?? part.len();
+        let rid = parse_u64(part[..size]) ?? u64.MAX;
+        ensure(rid <= 0xffffffffu64 && id.data[1] < 15, 1337u32);
+        id.add(rid as u32);
+        if size == part.len() { break; }
+        at += size + 1;
+    }
+    return Ok(id);
+}
+pub fn numeric(s: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    ensure(valid(s) && s[1] != 0, 1337u32);
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    out.append("S-1-");
+    if s[2] != 0 || s[3] != 0 {
+        out.append("0x");
+        let digits = "0123456789abcdef";
+        for i in 2usize..8usize {
+            out.write_byte(digits[(s[i] >> 4) as usize]);
+            out.write_byte(digits[(s[i] & 15) as usize]);
+        }
+    } else {
+        var n = 0u64;
+        for i in 4usize..8usize { n = n * 256 + s[i] as u64; }
+        out.write_u64(n);
+    }
+    for i in 0usize..s[1] as usize {
+        out.write_byte('-');
+        out.write_u64(word(s, 8usize + i * 4) as u64);
+    }
+    ensure(!out.failed(), 8u32);
+    return Ok(move out);
+}

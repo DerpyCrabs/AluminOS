@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Replay a frozen ARM browser GPU launch and verify output/viewport negotiation.
-Usage: test-gpu-mode.py BOOT_EVIDENCE NEW_IGNORED_OUTPUT
-Requires a completed cargo xtask run --target aarch64 --case gpu invocation.
-Uses private unix sockets, a fresh firmware VARS copy and <=512MiB ARM/KVM.
+Usage: test-browser-mode.py BOOT_EVIDENCE NEW_IGNORED_OUTPUT
+Requires archived ARM KVM evidence containing command.txt.
+Uses private unix sockets, a fresh firmware VARS copy and 8192 MiB ARM/KVM.
 """
 import json
 from pathlib import Path

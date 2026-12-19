@@ -1,0 +1,3 @@
+import tree.{ Tree };
+// DL3101
+fn abandon(own tree: Tree) {}

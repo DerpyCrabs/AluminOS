@@ -1,7 +1,8 @@
 //! Pure POSIX path normalization, AT_FDCWD resolution, /native/linux rootfs
 //! overlay mapping, and virtual /proc /dev /sys classification.
 
-use alloc::{string::String, vec::Vec};
+use crate::levm_ffi;
+use alloc::string::String;
 
 pub const LINUX_ROOTFS_PREFIX: &str = "/native/linux";
 
@@ -41,150 +42,58 @@ pub enum VirtualPath {
 
 /// Normalize a POSIX path (collapsing `//`, `.`, and `..` without escaping `/`).
 pub fn normalize_posix_path(base_dir: &str, raw: &str) -> String {
-    fn push_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    if !raw.starts_with('/') {
-        for seg in base_dir.split('/') {
-            push_segment(&mut parts, seg);
-        }
-    }
-    for seg in raw.split('/') {
-        push_segment(&mut parts, seg);
-    }
-    if parts.is_empty() {
-        return String::from("/");
-    }
-    let mut out = String::with_capacity(raw.len() + base_dir.len() + 2);
-    for seg in parts {
-        out.push('/');
-        out.push_str(seg);
-    }
-    out
+    levm_ffi::resolve(base_dir, raw)
 }
 
 /// Classify well-known Linux virtual filesystem paths (`/dev/*`, `/proc/*`, `/sys/*`).
 pub fn classify_virtual_path(norm: &str) -> Option<VirtualPath> {
-    match norm {
-        "/dev/null" => Some(VirtualPath::DevNull),
-        "/dev/zero" => Some(VirtualPath::DevZero),
-        "/dev/urandom" | "/dev/random" => Some(VirtualPath::DevUrandom),
-        "/dev/tty" | "/dev/console" => Some(VirtualPath::DevTty),
-        "/proc/self/exe" => Some(VirtualPath::ProcSelfExe),
-        "/proc/self/maps" => Some(VirtualPath::ProcSelfMaps),
-        "/proc/self/stat" => Some(VirtualPath::ProcSelfStat),
-        "/proc/self/status" => Some(VirtualPath::ProcSelfStatus),
-        "/proc/self/cmdline" => Some(VirtualPath::ProcSelfCmdline),
-        "/proc/self/limits" => Some(VirtualPath::ProcSelfLimits),
-        "/proc/cpuinfo" => Some(VirtualPath::ProcCpuinfo),
-        "/proc/meminfo" => Some(VirtualPath::ProcMeminfo),
-        "/proc/stat" => Some(VirtualPath::ProcStat),
-        "/proc/uptime" => Some(VirtualPath::ProcUptime),
-        "/proc/sys/vm/overcommit_memory" => Some(VirtualPath::ProcSysVmOvercommitMemory),
-        "/proc/sys/vm/max_map_count" => Some(VirtualPath::ProcSysVmMaxMapCount),
-        "/sys/devices/system/cpu" => Some(VirtualPath::SysCpuDir),
-        "/sys/devices/system/cpu/online" => Some(VirtualPath::SysCpuOnline),
-        "/sys/devices/system/cpu/possible" => Some(VirtualPath::SysCpuPossible),
-        "/sys/devices/system/cpu/present" => Some(VirtualPath::SysCpuPresent),
-        "/etc/resolv.conf" => Some(VirtualPath::EtcResolvConf),
-        "/etc/nsswitch.conf" => Some(VirtualPath::EtcNsswitchConf),
-        "/etc/hosts" => Some(VirtualPath::EtcHosts),
-        _ => {
-            if let Some(rest) = norm.strip_prefix("/sys/devices/system/cpu/cpu") {
-                let mut parts = rest.split('/');
-                if let Some(cpu_str) = parts.next() {
-                    if !cpu_str.is_empty() && cpu_str.bytes().all(|b| b.is_ascii_digit()) {
-                        if let Ok(cpu) = cpu_str.parse::<u32>() {
-                            match (parts.next(), parts.next(), parts.next()) {
-                                (None, _, _) => return Some(VirtualPath::SysCpuItemDir(cpu)),
-                                (Some("topology"), None, _) => {
-                                    return Some(VirtualPath::SysCpuTopologyDir(cpu));
-                                }
-                                (Some("topology"), Some("core_id"), None) => {
-                                    return Some(VirtualPath::SysCpuTopologyCoreId(cpu));
-                                }
-                                (Some("topology"), Some("physical_package_id"), None) => {
-                                    return Some(VirtualPath::SysCpuTopologyPackageId(cpu));
-                                }
-                                (Some("topology"), Some("thread_siblings_list"), None) => {
-                                    return Some(VirtualPath::SysCpuTopologyThreadSiblings(cpu));
-                                }
-                                (Some("topology"), Some("core_siblings_list"), None) => {
-                                    return Some(VirtualPath::SysCpuTopologyCoreSiblings(cpu));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(rest) = norm.strip_prefix("/proc/self/fd/") {
-                if let Ok(fd) = rest.parse::<i32>() {
-                    return Some(VirtualPath::ProcSelfFd(fd));
-                }
-            }
-            if let Some(rest) = norm.strip_prefix("/dev/fd/") {
-                if let Ok(fd) = rest.parse::<i32>() {
-                    return Some(VirtualPath::ProcSelfFd(fd));
-                }
-            }
-            None
-        }
-    }
+    let path = levm_ffi::classify(norm);
+    Some(match path.kind {
+        1 => VirtualPath::DevNull,
+        2 => VirtualPath::DevZero,
+        3 => VirtualPath::DevUrandom,
+        4 => VirtualPath::DevTty,
+        5 => VirtualPath::ProcSelfExe,
+        6 => VirtualPath::ProcSelfMaps,
+        7 => VirtualPath::ProcSelfStat,
+        8 => VirtualPath::ProcSelfStatus,
+        9 => VirtualPath::ProcSelfCmdline,
+        10 => VirtualPath::ProcSelfLimits,
+        11 => VirtualPath::ProcSelfFd(i32::try_from(path.value).ok()?),
+        12 => VirtualPath::ProcCpuinfo,
+        13 => VirtualPath::ProcMeminfo,
+        14 => VirtualPath::ProcStat,
+        15 => VirtualPath::ProcUptime,
+        16 => VirtualPath::ProcSysVmOvercommitMemory,
+        17 => VirtualPath::ProcSysVmMaxMapCount,
+        18 => VirtualPath::SysCpuDir,
+        19 => VirtualPath::SysCpuOnline,
+        20 => VirtualPath::SysCpuPossible,
+        21 => VirtualPath::SysCpuPresent,
+        22 => VirtualPath::SysCpuItemDir(u32::try_from(path.value).ok()?),
+        23 => VirtualPath::SysCpuTopologyDir(u32::try_from(path.value).ok()?),
+        24 => VirtualPath::SysCpuTopologyCoreId(u32::try_from(path.value).ok()?),
+        25 => VirtualPath::SysCpuTopologyPackageId(u32::try_from(path.value).ok()?),
+        26 => VirtualPath::SysCpuTopologyThreadSiblings(u32::try_from(path.value).ok()?),
+        27 => VirtualPath::SysCpuTopologyCoreSiblings(u32::try_from(path.value).ok()?),
+        28 => VirtualPath::EtcResolvConf,
+        29 => VirtualPath::EtcNsswitchConf,
+        30 => VirtualPath::EtcHosts,
+        _ => return None,
+    })
 }
 
 /// Redirect `/tmp`, `/var/tmp`, and `/usr/tmp` directly onto `/native/linux/tmp`
 /// so temporary file creation, stats, and unlinks always land in the writable
 /// Linux staging directory.
 pub fn redirect_tmp_path(norm: &str) -> Option<String> {
-    for prefix in ["/tmp", "/var/tmp", "/usr/tmp"] {
-        if norm == prefix {
-            return Some(String::from("/native/linux/tmp"));
-        }
-        if let Some(rest) = norm.strip_prefix(prefix) {
-            if rest.starts_with('/') {
-                let mut out = String::with_capacity("/native/linux/tmp".len() + rest.len());
-                out.push_str("/native/linux/tmp");
-                out.push_str(rest);
-                return Some(out);
-            }
-        }
-    }
-    None
+    levm_ffi::rewrite(norm, false)
 }
 
 /// Return an optional fallback path under `/native/linux` for standard Linux
 /// system library/config/binary prefixes (`/lib64`, `/lib`, `/usr/lib`, `/etc`, `/bin`, `/usr/bin`).
 pub fn overlay_fallback(norm: &str) -> Option<String> {
-    if norm.starts_with(LINUX_ROOTFS_PREFIX) {
-        return None;
-    }
-    const PREFIXES: &[&str] = &[
-        "/lib64",
-        "/lib",
-        "/usr/lib64",
-        "/usr/lib",
-        "/etc",
-        "/bin",
-        "/usr/bin",
-        "/usr/share",
-    ];
-    for p in PREFIXES {
-        if norm == *p || norm.starts_with(p) && norm.as_bytes().get(p.len()) == Some(&b'/') {
-            let mut out = String::with_capacity(LINUX_ROOTFS_PREFIX.len() + norm.len());
-            out.push_str(LINUX_ROOTFS_PREFIX);
-            out.push_str(norm);
-            return Some(out);
-        }
-    }
-    None
+    levm_ffi::rewrite(norm, true)
 }
 
 #[cfg(test)]
@@ -196,6 +105,20 @@ mod tests {
         assert_eq!(normalize_posix_path("/work/app", "src/../lib//a.rs"), "/work/app/lib/a.rs");
         assert_eq!(normalize_posix_path("/work", "/usr/lib/../lib64/ld.so"), "/usr/lib64/ld.so");
         assert_eq!(normalize_posix_path("/", "../../.."), "/");
+    }
+
+    #[test]
+    fn virtual_path_numeric_limits() {
+        assert_eq!(
+            classify_virtual_path("/proc/self/fd/-2147483648"),
+            Some(VirtualPath::ProcSelfFd(i32::MIN))
+        );
+        assert_eq!(classify_virtual_path("/dev/fd/2147483648"), None);
+        assert_eq!(
+            classify_virtual_path("/sys/devices/system/cpu/cpu4294967295/topology/core_siblings_list"),
+            Some(VirtualPath::SysCpuTopologyCoreSiblings(u32::MAX))
+        );
+        assert_eq!(classify_virtual_path("/sys/devices/system/cpu/cpu4294967296"), None);
     }
 
     #[test]

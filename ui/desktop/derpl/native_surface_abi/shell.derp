@@ -1,0 +1,397 @@
+import state.{ State, NsaShell, NsaHit, NsaRect, NsaCommand, Applet, Edit, Layer, Closing };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf, append_utf8_lossy };
+import std.core.text.{ trim_unicode, slice_eq };
+import seat.{ active };
+
+pub fn shell(s: State) -> NsaShell { return s.shell; }
+pub fn settings(inout s: State, expected: u64, theme: u64, percent: u32) -> bool {
+    if s.shell.revision != expected || expected == u64.MAX || s.shell.layout == u64.MAX {
+        return false;
+    }
+    let scale = min(300u32, max(100u32, percent));
+    if scale != s.shell.scale || theme != s.shell.theme {
+        s.shell.layout += 1;
+        s.shell.revision += 1;
+    }
+    s.shell.theme = theme;
+    s.shell.scale = scale;
+    return true;
+}
+
+pub fn dpi(s: State) -> u32 { return (96 * s.shell.scale + 50) / 100; }
+pub fn launch_source(s: State, index: usize) -> u64 {
+    if index >= s.screens.len() { return 0; }
+    return ((index as u64) << 8) | s.screens.at[index].mode.workspace as u64;
+}
+
+pub fn applet(inout s: State, view: u64, kind: u32) -> u64 can(Alloc) {
+    if view == 0 || kind == 0 || s.runtime.shutdown { return 0; }
+    for a in s.applets.as_slice() { if a.view == view && a.kind == kind { return a.id; } }
+    let id = s.mint();
+    if id == 0 { return 0; }
+    try s.applets.push(Applet { id: id, kind: kind, view: view }) else |e| return 0;
+    return id;
+}
+
+pub fn remove_applet(inout s: State, id: u64) -> bool {
+    for i in 0usize..s.applets.len() {
+        if s.applets.at[i].id == id { let _ = s.applets.remove(i); return true; }
+    }
+    return false;
+}
+
+fn registered(s: State, view: u64, id: u64) -> bool {
+    for a in s.applets.as_slice() { if a.view == view && a.id == id { return true; } }
+    return false;
+}
+
+fn layer(s: State, view: u64) -> Option[usize] {
+    for i in 0usize..s.layers.len() { if s.layers.at[i].view == view { return Some(i); } }
+    return None;
+}
+
+pub fn decoration(inout s: State, key: u64, id: u64, view: u64, revision: u64) -> bool can(Alloc) {
+    let i = s.live(key, id) ?? return false;
+    if view <= 2 || s.windows.at[i].w.decorated { return false; }
+    if let Some(j) = layer(s, view) {
+        if s.layers.at[j].window != id || s.layers.at[j].revision > revision { return false; }
+        if s.layers.at[j].revision != revision { s.layers.at[j].regions.clear(); }
+        s.layers.at[j].revision = revision;
+        return true;
+    }
+    for j in 0usize..s.layers.len() { if s.layers.at[j].window == id { return false; } }
+    try s.layers.push_or_dispose(Layer { view: view, window: id, revision: revision, epoch: 0, regions: Vec::[NsaHit].new() }) else |e| return false;
+    return true;
+}
+
+// Records carry kind, target, x, y, width, height. Kinds 1..4 select panel,
+// header, control and applet. Publish the entire map only after validation.
+pub fn regions(inout s: State, view: u64, revision: u64, epoch: u64, words: Slice[u64]) -> bool can(Alloc) {
+    if words.len() % 6 != 0 || epoch == 0 || s.runtime.shutdown { return false; }
+    var id = 0u64;
+    if view == 2 {
+        if revision != s.shell.layout || epoch <= s.shell.panel_epoch { return false; }
+    } else {
+        let j = layer(s, view) ?? return false;
+        id = s.layers.at[j].window;
+        if s.layers.at[j].revision != revision || s.layers.at[j].epoch >= epoch {
+            return false;
+        }
+        let i = s.index(id) ?? return false;
+        let w = s.windows.at[i].w;
+        if w.closed || w.decorated { return false; }
+    }
+    let n = words.len() / 6;
+    for j in 0usize..n {
+        let k = j * 6;
+        let kind = words[k];
+        let a = words[k + 1];
+        if kind < 1 || kind > 4 || ((kind == 1 || kind == 2) != (a == 0)) || (kind == 1 && view != 2) || (kind == 2 && view == 2) ||
+        (kind == 4 && !registered(s, view, a)) || words[k + 4] > u32.MAX as u64 || words[k + 5] > u32.MAX as u64 { return false; }
+    }
+    var list = try Vec::[NsaHit].with_capacity(n) else |err| return false;
+    for j in 0usize..n {
+        let k = j * 6;
+        let b = NsaRect { x: words[k + 2] as i32, y: words[k + 3] as i32, width: words[k + 4] as u32, height: words[k + 5] as u32 };
+        let _ = list.push(NsaHit { view: view, kind: words[k] as u32, target: words[k + 1], bounds: b });
+    }
+    let next = Layer { view: view, window: id, revision: revision, epoch: epoch, regions: move list };
+    if let Some(j) = layer(s, view) {
+        match s.layers.replace(j, move next) {
+            Ok(old) => { (move old).dispose(); },
+            Err(item) => { (move item).dispose(); return false; },
+        }
+    } else {
+        try s.layers.push_or_dispose(move next) else |err| return false;
+    }
+    if view == 2 { s.shell.panel_epoch = epoch; }
+    else if let Some(i) = s.index(id) { s.windows.at[i].w.overlay_epoch = epoch; }
+    return true;
+}
+
+fn miss() -> NsaHit { return NsaHit { bounds: NsaRect { ..default }, ..default }; }
+pub fn hit(s: State, view: u64, x: i32, y: i32) -> NsaHit {
+    let j = layer(s, view) ?? return miss();
+    if view == 2 {
+        for i in 0usize..s.windows.len() {
+            let w = s.windows.at[i].w;
+            if w.fullscreen && active(w, s.shell.workspace) && w.bounds.contains(x, y) {
+                return miss();
+            }
+        }
+    } else {
+        let i = s.index(s.layers.at[j].window) ?? return miss();
+        let w = s.windows.at[i].w;
+        if !active(w, s.shell.workspace) || w.decorated || w.fullscreen { return miss(); }
+    }
+    var n = s.layers.at[j].regions.len();
+    var background = miss();
+    while n > 0 {
+        n -= 1;
+        let r = s.layers.at[j].regions.at[n];
+        if !r.bounds.contains(x, y) { continue; }
+        if r.kind == 4 && !registered(s, view, r.target) { continue; }
+        if r.target != 0 { return r; }
+        background = r;
+    }
+    return background;
+}
+
+pub fn command(inout s: State, c: NsaCommand) -> bool can(Alloc) {
+    if c.kind == 0 || c.kind > 19 || s.runtime.shutdown || c.revision != s.shell.revision {
+        return false;
+    }
+    if c.view != 2 && c.view != s.shell.popup {
+        let j = layer(s, c.view) ?? return false;
+        if s.layers.at[j].window == 0 { return false; }
+    }
+    if c.view == 0 || (c.kind == 1 && (c.a == 0 || c.a > 10)) || (c.kind == 3 && c.a != 1 && c.a != 3 && c.a != 4) ||
+    (c.kind == 16 && c.a > 1) || (c.kind == 19 && c.a > 2) { return false; }
+    try s.commands.push(c) else |e| return false;
+    return true;
+}
+
+pub fn next_command(inout s: State) -> NsaCommand {
+    return s.commands.remove(0) ?? NsaCommand { ..default };
+}
+
+pub fn edit(inout s: State, key: u64, id: u64, icon: bool, bytes: Slice[u8]) -> u64 can(Alloc) {
+    if s.live(key, id) == None { return 0; }
+    if !s.runtime.desktop { return 0; }
+    let token = s.mint();
+    if token == 0 { return 0; }
+    var data = Vec::[u8].new();
+    if icon {
+        try data.extend_from_slice(bytes) else |e| { (move data).dispose(); return 0; }
+    } else {
+        var end = 0usize;
+        while end < bytes.len() && end < 256 && bytes[end] != 0 { end += 1; }
+        var buf = StrBuf.new();
+        defer (move buf).dispose();
+        append_utf8_lossy(bytes[..end], inout buf);
+        if buf.failed() { (move data).dispose(); return 0; }
+        try data.extend_from_slice(trim_unicode(buf.as_slice())) else |e| { (move data).dispose(); return 0; }
+    }
+    try s.edits.push_or_dispose(Edit { id: id, token: token, icon: icon, data: move data }) else |e| return 0;
+    return token;
+}
+
+pub fn apply_edit(inout s: State, key: u64) -> u64 can(Alloc) {
+    if !s.owns(key) { return 0; }
+    for j in 0usize..s.edits.len() {
+        let id = s.edits.at[j].id;
+        let token = s.edits.at[j].token;
+        var blocked = false;
+        for k in 0usize..s.frames.len() {
+            let f = s.frames.at[k].f;
+            if f.id == id && f.token < token && f.phase < 2 { blocked = true; }
+        }
+        if blocked { continue; }
+        let i = s.index(id) ?? return 0;
+        if let Some(e) = s.edits.remove(j) {
+            let changed = if e.icon { !slice_eq(s.windows.at[i].icon.as_slice(), e.data.as_slice()) } else { !slice_eq(s.windows.at[i].title.as_slice(), e.data.as_slice()) };
+            if changed && s.windows.at[i].w.mapped {
+                s.shell.revision = saturating_add(s.shell.revision, 1);
+            }
+            (move e).apply(inout s.windows.at[i]);
+            return token;
+        }
+    }
+    return 0;
+}
+
+fn copy_bytes(bytes: Slice[u8], out: MutSlice[u8]) -> usize {
+    if out.len() >= bytes.len() { for i in 0usize..bytes.len() { out[i] = bytes[i]; } }
+    return bytes.len();
+}
+
+pub fn read_edit(s: State, key: u64, id: u64, icon: bool, header: bool, out: MutSlice[u8]) -> usize {
+    let i = s.live(key, id) ?? return 0;
+    if icon { return copy_bytes(s.windows.at[i].icon.as_slice(), out); }
+    return copy_title(s.windows.at[i].title.as_slice(), header, out);
+}
+
+fn copy_title(bytes: Slice[u8], header: bool, out: MutSlice[u8]) -> usize {
+    var n = bytes.len();
+    if header && n > 96 { n = 96; while n > 0 && (bytes[n] & 192) == 128 { n -= 1; } }
+    return copy_bytes(bytes[..n], out);
+}
+
+pub fn menu(inout s: State, view: u64, kind: u32, now: u64) -> bool {
+    if kind > 10 || (kind == 0) != (view == 0) || (view != 0 && view <= 2) { return false; }
+    s.shell.popup = view;
+    s.shell.menu = kind;
+    s.shell.expires = saturating_add(now, 1500000000);
+    return true;
+}
+
+pub fn sync_menu(inout s: State, now: u64, alive: bool, volume: u32, toast: u64) -> u32 {
+    if !alive || (s.shell.menu == 9 && now >= s.shell.expires) || (s.shell.menu == 10 && toast == 0) {
+        s.shell.popup = 0;
+        s.shell.menu = 0;
+    }
+    let change = s.shell.volume != u64.MAX && s.shell.volume != volume as u64;
+    let fresh = toast != 0 && toast != s.shell.toast;
+    s.shell.volume = volume as u64;
+    s.shell.toast = toast;
+    if s.shell.menu != 0 && s.shell.menu != 9 && s.shell.menu != 10 { return 0; }
+    if change {
+        if s.shell.menu == 9 { s.shell.expires = saturating_add(now, 1500000000); return 0; }
+        return 9;
+    }
+    return if fresh { 10u32 } else { 0u32 };
+}
+
+fn utilization(total: u64, free: u64) -> u32 {
+    if total == 0 { return 101; }
+    return (saturating_mul(saturating_sub(total, free), 100) / total) as u32;
+}
+
+pub fn sample(inout s: State, now: u64, observed: u64, idle: u64, ram: u64, free: u64) -> bool {
+    if now < s.shell.resources_at { return false; }
+    s.shell.resources_at = saturating_add(now, 1000000000);
+    s.shell.cpu = utilization(saturating_sub(observed, s.observed), saturating_sub(idle, s.idle));
+    s.shell.memory = utilization(ram, free);
+    s.observed = observed;
+    s.idle = idle;
+    return true;
+}
+
+pub fn battery_minutes(s: State, flags: u32, rate: u32, remaining: u32, full: u32) -> i32 {
+    if rate == 0 { return 0; }
+    let energy = if (flags & 1) != 0 { remaining } else if (flags & 2) != 0 { saturating_sub(full, remaining) } else { 0u32 };
+    return min(i32.MAX as u64, (energy as u64 * 60 + rate as u64 / 2) / rate as u64) as i32;
+}
+
+pub fn link_id(s: State, bssid: Slice[u8]) -> u64 {
+    if bssid.len() != 6 { return 0; }
+    var id = 1u64;
+    for b in bssid { id = (id << 8) | b as u64; } return id;
+}
+
+pub fn refresh_due(inout s: State, screen: usize, revision: u64, now: u64) -> bool {
+    if screen >= s.screens.len() || (now < s.shell.next_poll && revision == s.shell.revision) {
+        return false;
+    }
+    let rate = s.screens.at[screen].mode.refresh;
+    s.shell.next_poll = saturating_add(now, 1000000000000u64 / (if rate == 0 { 60000u64 } else { rate as u64 }));
+    return true;
+}
+
+pub fn menu_bounds(s: State, screen: usize, kind: u32, width: u32, height: u32) -> NsaRect {
+    if screen >= s.screens.len() || (kind != 9 && kind != 10) { return NsaRect { ..default }; }
+    let b = s.screens.at[screen].mode.bounds;
+    let w = min(width, b.width);
+    let h = min(height, b.height);
+    let dx = if kind == 9 { (b.width - w) / 2 } else { saturating_sub(b.width - w, 12) };
+    let dy = saturating_sub(b.height - h, 48 * s.shell.scale / 100);
+    return NsaRect { x: saturating_add(b.x, dx as i32), y: saturating_add(b.y, dy as i32), width: w, height: h };
+}
+
+// Profile bytes stay with the network owner. Only a selected BSSID is queued.
+pub fn network(inout s: State, present: bool, ipv4: u32, wifi: bool) -> u64 {
+    let kind = if wifi { 2u64 } else { 1u64 };
+    s.shell.network = if present { (kind << 32) | ipv4 as u64 } else { 0u64 };
+    return s.shell.network;
+}
+
+pub fn wifi_link(inout s: State, bssid: Slice[u8]) -> bool {
+    if bssid.len() != 0 && bssid.len() != 6 { return false; }
+    let id = link_id(s, bssid);
+    s.shell.wifi_link = id;
+    if id != 0 { s.shell.auto_retries = 0; }
+    return true;
+}
+
+pub fn wifi_scan(inout s: State, take: bool) -> bool {
+    let pending = s.shell.scan_pending;
+    if take { s.shell.scan_pending = false; return pending; }
+    if pending || s.shell.wifi_link != 0 || s.shell.wifi_generation == 0 { return false; }
+    s.shell.scan_pending = true;
+    return true;
+}
+
+pub fn wifi_results(inout s: State) -> u64 {
+    if s.shell.wifi_generation == u64.MAX { return 0; }
+    s.shell.wifi_generation += 1;
+    return s.shell.wifi_generation;
+}
+
+pub fn wifi_connect(inout s: State, generation: u64, bssid: Slice[u8], personal: bool, valid_profile: bool) -> bool {
+    if generation == 0 || generation != s.shell.wifi_generation || !personal || !valid_profile || bssid.len() != 6 || s.shell.wifi_request != 0 {
+        return false;
+    }
+    let id = link_id(s, bssid);
+    s.shell.wifi_request = id;
+    s.shell.auto_retries = 0;
+    return true;
+}
+
+pub fn autoconnect(inout s: State, start: bool, matching: Slice[u8]) -> bool {
+    if s.shell.wifi_link != 0 { return false; }
+    if start { s.shell.auto_retries = 7; }
+    if s.shell.wifi_request != 0 || s.shell.auto_retries == 0 { return false; }
+    if matching.len() == 6 {
+        return wifi_connect(inout s, s.shell.wifi_generation, matching, true, true);
+    }
+    s.shell.auto_retries -= 1;
+    if s.shell.auto_retries > 0 { s.shell.scan_pending = true; }
+    return false;
+}
+
+pub fn wifi_take(inout s: State) -> u64 {
+    let id = s.shell.wifi_request;
+    s.shell.wifi_request = 0;
+    return id;
+}
+
+// The registry supplies a browser view and its close token. Keep it until the
+// owner finishes outside the lock, including retries after a failed callback.
+pub fn begin_close(inout s: State, view: u64, token: u64) -> bool can(Alloc) {
+    if view <= 2 || token == 0 || s.shell.revision == u64.MAX { return false; }
+    for entry in s.closes.as_slice() {
+        if entry.view == view || entry.token == token { return false; }
+    }
+    try s.closes.push(Closing { view: view, token: token, ..default }) else |e| return false;
+    s.shell.revision += 1;
+    return true;
+}
+
+pub fn close_ready(inout s: State, view: u64, proof: u32, retiring: usize) -> u64 {
+    if (proof != 1 && proof != 2) || retiring != 0 { return 0; }
+    for i in 0usize..s.closes.len() {
+        let c = inout s.closes.at[i];
+        if c.view == view && !c.finishing { c.finishing = true; return c.token; }
+    }
+    return 0;
+}
+
+pub fn close_result(inout s: State, view: u64, token: u64, done: bool) -> bool {
+    for i in 0usize..s.closes.len() {
+        let c = s.closes.at[i];
+        if c.view != view || c.token != token || !c.finishing { continue; }
+        if !done { s.closes.at[i].finishing = false; return true; }
+        let _ = s.closes.remove(i);
+        s.shell.revision = saturating_add(s.shell.revision, 1);
+        return true;
+    }
+    return false;
+}
+
+pub fn anchor(inout s: State, kind: u32, x: i32, y: i32) -> bool can(Alloc) {
+    if kind != 1 && kind != 6 { return false; }
+    let a = NsaHit { kind: kind, bounds: NsaRect { x: x, y: y, ..default }, ..default };
+    for i in 0usize..s.anchors.len() {
+        if s.anchors.at[i].kind == kind { s.anchors.at[i] = a; return true; }
+    }
+    try s.anchors.push(a) else |err| return false;
+    return true;
+}
+
+pub fn take_anchor(inout s: State, kind: u32) -> NsaHit {
+    for i in 0usize..s.anchors.len() {
+        if s.anchors.at[i].kind == kind { return s.anchors.remove(i) ?? miss(); }
+    }
+    return miss();
+}

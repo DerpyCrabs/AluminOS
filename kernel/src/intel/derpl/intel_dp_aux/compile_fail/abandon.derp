@@ -1,0 +1,3 @@
+import ownership.{ AuxLease };
+// DL3101
+fn abandon(own lease: AuxLease) {}

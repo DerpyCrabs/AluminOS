@@ -1,0 +1,495 @@
+import fixtures.certificates.{ nibble, unhex, root_fixture, ca_fixture, leaf_fixture, client_fixture, allowed_fixture, excluded_fixture, ip_excluded_fixture, wildcard_excluded_fixture };
+import c_abi.{ wcry_reset, wcry_open, wcry_close, wcry_get, wcry_set, wcry_create, wcry_update, wcry_finish, wcry_destroy,
+    wcry_acquire, wcry_release, wcry_legacy_create, wcry_param, wcry_generate, wcry_destroy_key, wcry_plan, wcry_crypt,
+    wcry_control, wcry_drain, wcry_system_store, wcry_root, wcry_event_register, wcry_event_status, wcry_sspi_table,
+    wcry_sspi_status, wcry_install, wcry_dpapi, wcry_chain, wcry_policy };
+import std.core.text.{ slice_eq };
+import handles.{ BAD, MISSING };
+import rsa.{ rsa_verify };
+import curves.{ ec_verify };
+import aes.{ Cipher, gcm, WcryResult, AUTH, INVALID, SMALL };
+import digest.{ Mac, size, MD5, SHA1, SHA256, SHA384, SHA512 };
+fn hex(data: Slice[u8], expected: Slice[u8]) can(Panic) {
+    assert_eq(data.len() * 2, expected.len());
+    for i in 0usize..data.len() { assert_eq(data[i], nibble(expected[i * 2]) * 16 + nibble(expected[i * 2 + 1])); }
+}
+
+fn vector(id: u32, keyed: bool, key: Slice[u8], empty: Slice[u8], abc: Slice[u8], first: Slice[u8], second: Slice[u8], final_hex: Slice[u8]) can(Panic) {
+    var m = Mac.new(id, keyed, key);
+    let n = size(id);
+    hex(m.finish()[..n], empty);
+    m.update("abc");
+    hex(m.finish()[..n], abc);
+    let a = [97u8; 53]; let b = [98u8; 56]; let c = [99u8; 149];
+    m.update(a[..]); hex(m.finish()[..n], first);
+    m.update(b[..]); hex(m.finish()[..n], second);
+    m.update(c[..]); hex(m.finish()[..n], final_hex);
+}
+@test
+fn md5_vectors() can(Panic) {
+    let long_key = [120u8; 131];
+    vector(MD5, false, "",
+        "d41d8cd98f00b204e9800998ecf8427e",
+        "900150983cd24fb0d6963f7d28e17f72",
+        "7d61c456fa7f1dadf3337409b71106e5",
+        "95797d71a6ffd4a16ffd0bdf1efedd78",
+        "22593b89541f1be38cb64e902a68447f");
+    vector(MD5, true, "",
+        "74e6f7298a9c2d168935f58c001bad88",
+        "dd2701993d29fdd0b032c233cec63403",
+        "dab9bfdd600536ec9b6f73d6f92c0ffa",
+        "dcdd97d714b576e99cf72c2a50a9debd",
+        "636e62ec0909540a41f959ad634ad4c0");
+    vector(MD5, true, "key",
+        "63530468a04e386459855da0063b6596",
+        "d2fe98063f876b03193afb49b4979591",
+        "975d3bdbbb84d0579cfa3ffc8038e6c6",
+        "79cfb334efcca551d89dad461222c96e",
+        "372dd4581b5913b0d6b83de4644fbc3f");
+    vector(MD5, true, long_key[..],
+        "e077f033056d63b358872863d21772ef",
+        "f8d5daa0d2c246c897a28dc6298787ec",
+        "9c7883c77db1f3c96f7fc1e1d27e9f2b",
+        "0a36027f25959c4a4fb770398d29d484",
+        "898851adc704375f017333bf5f39d6ed");
+}
+@test
+fn sha1_vectors() can(Panic) {
+    let long_key = [120u8; 131];
+    vector(SHA1, false, "",
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "a9993e364706816aba3e25717850c26c9cd0d89d",
+        "131f930cc9c2cfac084cafefe260afa02e3eeca4",
+        "cdb677685ee1a78a27ce76a4c2161b5035e4b1a1",
+        "216719e0cd36d672be640f59d478e4b63744c368");
+    vector(SHA1, true, "",
+        "fbdb1d1b18aa6c08324b7d64b71fb76370690e1d",
+        "9b4a918f398d74d3e367970aba3cbe54e4d2b5d9",
+        "36d606029906325d47d5161c2f519ac669e6bfd9",
+        "4b214b58b27c9c7c5ee3cb0cd0d75da9317dc05b",
+        "04e84ce465c8db23a5ce32029116fdeab1a1ddb6");
+    vector(SHA1, true, "key",
+        "f42bb0eeb018ebbd4597ae7213711ec60760843f",
+        "4fd0b215276ef12f2b3e4c8ecac2811498b656fc",
+        "eed5d2125c9588c4a9ebb6e61f624d02427879e4",
+        "34f5419751062496977b101d2de5d82266353069",
+        "37a064c634b847ab0ac7ea91fc1dd543f2216349");
+    vector(SHA1, true, long_key[..],
+        "a4ce8447691ab1e7e62c06cdc7326e7bbc3793cc",
+        "0a54e470981c96f4ed1d538095a52c221add8a94",
+        "f08d00f7e64f71376e387d8592d8c524ad7b7421",
+        "1c956cbbac6feb0bf612cf75e7264546f50e56be",
+        "be7914f4cbd49fd721c2f360ef9004850d62fa46");
+}
+@test
+fn sha256_vectors() can(Panic) {
+    let long_key = [120u8; 131];
+    vector(SHA256, false, "",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "7faaab48bc10abce90b004b478060e9eb429d0ffb0696eb48136f56a2aa61f4c",
+        "3e29d0cd6f652d186376db9ff34c11e419ef1553aea4bb803adb033ef6138a3c",
+        "8b2883fb40e8a87688173a54933fef8611e3b093c6c857318f9cfcee0f0ac225");
+    vector(SHA256, true, "",
+        "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad",
+        "fd7adb152c05ef80dccf50a1fa4c05d5a3ec6da95575fc312ae7c5d091836351",
+        "143eb729586cf5fe002bd24837b7bb64f6c209a725483d2a8bdee9c1cd846723",
+        "3117d6568b8cd5dd60d6fc8ec2db36e2a3818a45a4be05a03bd4e47043b107ec",
+        "b2a05e9da9bca5b5c34e73d5a69b6e2af8be2233ee4eb6668d094d687fdc61ac");
+    vector(SHA256, true, "key",
+        "5d5d139563c95b5967b9bd9a8c9b233a9dedb45072794cd232dc1b74832607d0",
+        "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab",
+        "97909a68df320d20169202866de51674997f5ddbc24d6671ddc364a910622b7a",
+        "0c8cf3e51f2cc23301cc689ac6f49ce1de3b59705a83c7b85ad25e6fb0ac6e7b",
+        "1b646b239c30a66c4ebed8337ba6102cea2d4216dff0fc44ab0a91c52a0043f5");
+    vector(SHA256, true, long_key[..],
+        "7ec667cf390a33c5336d37054db4ab166260c44928571af8bf8401d51dc93d4a",
+        "f77e4169d227a5c7edd6f5c30c5d6a25871d79d39c21744fad90c3b7a890b67a",
+        "06953e30e150971becab550b99151bed838d8fa2a8a6219267fa38a706a3eb97",
+        "fd946d97e18440b3303e355e73abbfbe1990d7985dec8ac021412f1fc0648a7c",
+        "3fa3d1f37c9c5bbde9236d5a458196ad9b04a9e1ac0470ca9ecf26abeebda86a");
+}
+@test
+fn sha384_vectors() can(Panic) {
+    let long_key = [120u8; 131];
+    vector(SHA384, false, "",
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+        "31013f74356647e8be3b488a630263551a82650afe4a24dd2ba2488d69a25a7d5c7b6954763bac9089a851b94cc688d9",
+        "92c4932326fbb45377e315de573e4b1aa6ecd6d672f8111576c0a63aedd91ff2d8d648bf9e8eafa6e06d1788821028ee",
+        "073019a32d36f088004f9e6cd23299fa1c75f567f48f07ec150618dc997c02a38c19ea7979410c16ab606d1c6cbacbf0");
+    vector(SHA384, true, "",
+        "6c1f2ee938fad2e24bd91298474382ca218c75db3d83e114b3d4367776d14d3551289e75e8209cd4b792302840234adc",
+        "948f7c5caa500c31d7d4a0f52f3e3da7e33c8a9fe6ef528b8a9ac3e4adc4e24d908e6f40b737510e82354759dc5e9f06",
+        "f80a3aa0fff3d1a1735ac13b627d9232d4cb17fd992a5e3dc975bcf5ee67cb473e688ceae259c852ca2880024a5ca7f8",
+        "ac347ad97c0b86a0d15b8e10c5583cacf0c368aa9e35b1795b7e6818e63ee9d9c3e61e729a5891ff5aa374eead18eb8d",
+        "5627c7245493185f1a77deff5075eb3999c467682d9dab1ac0d258a9c708da20f3ce1adb0007d7137bf729b8689df73f");
+    vector(SHA384, true, "key",
+        "99f44bb4e73c9d0ef26533596c8d8a32a5f8c10a9b997d30d89a7e35ba1ccf200b985f72431202b891fe350da410e43f",
+        "30ddb9c8f347cffbfb44e519d814f074cf4047a55d6f563324f1c6a33920e5edfb2a34bac60bdc96cd33a95623d7d638",
+        "060ca8dbba821c661dfa544d784158cec380379399d473e5527dea75fe17fb921da71b369e67583657e8da2614873160",
+        "08e1263116fe3304d186beb6f973be0701bcdd616ce7ecba600c2eea32157081919f1c9f3b9fbad0c4c4f573fbdb7c75",
+        "1e93f8a4aa21dd1fa8b90f18bb6c007935b314b2569df6b293778e71778fad1ac1cd57c2a6f4204817c6c9fe1aef34c0");
+    vector(SHA384, true, long_key[..],
+        "486cd842967b61970e3b7af543b4b408603801993bc122cb3d5b7aa5f3b8fd3d41a95507e85a96e2092a88eab1a7abe0",
+        "67b5b39a84101275942be6e57af241c391c531cf5a7a2e0873eb1586decc7bc368fcb62996394206894832d902d7af55",
+        "d673a3142357e0fd06c6498a58326514c40de18ee699d8adb54d612f973a23d7664dda52e725427aabc1e95662e1a6dc",
+        "3fc931ce93a06dc2267d89164463b16cb59cbc04427a33f87af95f4d2ec7edef46c8696b14cbf0f3e59eac9ff4032a26",
+        "a3a33f196128133d82e3cabbc087d8fd8d8e3ecb21284a4ceab6c64fb3aa1c9d1b685bb4d1a6e272c7ac701913f8cbf6");
+}
+@test
+fn sha512_vectors() can(Panic) {
+    let long_key = [120u8; 131];
+    vector(SHA512, false, "",
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        "bef0ed9d5eaaf8ec6dd8681b6c37af2ebf595812bcdb34de256536152a48ac44b597d9d7faf26663cef2173fc0f65ffb72dbb85b181df79e16a9974d1c267cc0",
+        "ae498f90c3102e5e54330f30dcaf8580f4684d17c3808fb8ed73a8ea56bf572e4e36dcc484c51429c1e60d0d55b9b840cba51d8a7c5762d3763417e4df5f8a96",
+        "1007557fba34a416927e6bd615696a3ac3b858e64b35765d625f87af05bdef85a490378cf003bd31672b1dec137e84cc119dad36666482637549b200dc9ddb69");
+    vector(SHA512, true, "",
+        "b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47",
+        "29689f6b79a8dd686068c2eeae97fd8769ad3ba65cb5381f838358a8045a358ee3ba1739c689c7805e31734fb6072f87261d1256995370d55725cba00d10bdd0",
+        "53bb1b515fae4db8e2e728280d2d1a11f897739cb63a53e96f578ce67e1e75c0841a200cc6cf763eae5036ad702549dae719c96997d8f55ebe00fb377a79b6f3",
+        "15a0a329e665c7bbc305bcaa85a2df4d0d56df7d03db99859069189469e0177ed8fb3148dcde30f4f9f43682ce124cd58c9d5c9779b64e7e7cbc358b0d5d225c",
+        "d9740824bc710ff1a980111e32a4be892f5772e64efebdd1559bf4980a5835555ceb2df23b33ba878a7f20a81652c365c1c27298f50d63f77d6558837f8d723b");
+    vector(SHA512, true, "key",
+        "84fa5aa0279bbc473267d05a53ea03310a987cecc4c1535ff29b6d76b8f1444a728df3aadb89d4a9a6709e1998f373566e8f824a8ca93b1821f0b69bc2a2f65e",
+        "3926a207c8c42b0c41792cbd3e1a1aaaf5f7a25704f62dfc939c4987dd7ce060009c5bb1c2447355b3216f10b537e9afa7b64a4e5391b0d631172d07939e087a",
+        "6a419f26ab19cb83582447e57484f5aa7516e18a5c1b88a6b3de7dcf25d312cc18ca2977a9805cd21128452476f048e1bd4d00f83e3733a75ddb8160f8211f87",
+        "506064e98eb9a82c20bf4bba2ed4fb54e7c3c6f8c36da517df6ec3317eeb4fa52e28e6b13191cc248fadfa5132cba1d0ff18dea7bb12ffeb73f670591690dbad",
+        "270eea27cebf390b3d5d7dff7fd03902052620154a30d807f010856829e55ea6df453eec139f27649518b34eb7fb6ed47c6e69053b9b8857cd889be23436841d");
+    vector(SHA512, true, long_key[..],
+        "ffc654372880131e80e6019e885f10f0fc60f674d6cf5c9b59a8d42b99101861f3991964e9300cde7c9b85aeae488d47be14a14e9ae3c8caa180fde7796f9f3d",
+        "28f7ab150cdb49c1b9add2a803f378091c5d52111d4872d93fa4e226d94161bc1d2dbfb6e8dadaeb5fd667cea2f064462125fa5ef998466b9b92ae678aa90c8a",
+        "cf8d879eb9f1391fe7c5feed9bbc807f8eb3f10003813fd645bd58e1a0c48f43cd6892b7a7ea48000baf65a342ed8ffddd9fd7581083893e8585b88cffbe3def",
+        "489addbbaae15977686d82f1277d1841cd16d59f02d030c8b486a370501d45894e4b13644a93c88aedbea3e4ad4dc86c71fe272e4443cf661df236c9a30253f7",
+        "b21261220be5e5a33047a35a4993a1649192795a19c94d3791f0714fd0f1d4fe26e7da88452684b91a986be6d693e363f3268b7b34f0f6613ba87662c252521e");
+}
+@test
+fn nist_gcm() can(Panic) {
+    let key = [0u8; 16];
+    let nonce = [0u8; 12];
+    var ct = [0u8; 16]; var tag = [0u8; 16];
+    let c = Cipher.new(key[..]);
+    assert_eq(gcm(c, false, key[..], nonce[..], "", tag.as_mut_slice(), ct.as_mut_slice()), 0u32);
+    hex(ct[..], "0388dace60b6a392f328c2b971b2fe78");
+    hex(tag[..], "ab6e47d42cec13bdf53a67b21257bddf");
+    let block = c.block(key, false);
+    hex(block[..], "66e94bd4ef8a2c3b884cfa59ca342b2e");
+    hex(c.block(block, true)[..], "00000000000000000000000000000000");
+}
+@test
+fn p256_verification() can(Panic) {
+    var sig = [0u8; 70];
+    unhex("304402200a17bb822976cbf3e4ad9fc9f6bbd7c84284b2a0520d4439b8ccf4ad19d7d78902203955a7bd8613c7b672e033bd97bd9894a478906bb348722f31727ab3ddaedbc4", sig.as_mut_slice());
+    var point = [0u8; 65];
+    unhex("048e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a373eb1dbde03318366d069f83a6f5900053c73633cb041b21c55e1a86c1f400b4", point.as_mut_slice());
+    if let Err(e) = ec_verify(point[..], sig[..], "abc", 32780) { assert_eq(e, 0u32); }
+    var compressed = [0u8; 33];
+    unhex("028e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a3", compressed.as_mut_slice());
+    if let Err(e) = ec_verify(compressed[..], sig[..], "abc", 32780) { assert_eq(e, 0u32); }
+    sig[10] ^= 1;
+    assert(ec_verify(point[..], sig[..], "abc", 32780) != Ok(()));
+}
+@test
+fn p384_verification() can(Panic) {
+    var sig = [0u8; 102];
+    unhex("306402306dd2c7a491877573c785e9af89f50b71b47fad5462302764ead50d96fa2fc711c174ddbdf07944971cbeeae065c5c86102304c51635bebbf4c45a5358203c07072c84015904b1fcfce16d625c9b3e89cc6a11a392ac1074c7424d5a09f44cb8bd218", sig.as_mut_slice());
+    var point = [0u8; 97];
+    unhex("04283c1d7365ce4788f29f8ebf234edffead6fe997fbea5ffa2d58cc9dfa7b1c508b05526f55b9ebb2040f05b48fb6d0e19475c99061e41b88ba52efdb8c1690471a61d867ed799729d9c92cd01dbd225630d84ede32a78f9e64664cdac512ef8c", point.as_mut_slice());
+    if let Err(e) = ec_verify(point[..], sig[..], "abc", 32781) { assert_eq(e, 0u32); }
+    var compressed = [0u8; 49];
+    unhex("02283c1d7365ce4788f29f8ebf234edffead6fe997fbea5ffa2d58cc9dfa7b1c508b05526f55b9ebb2040f05b48fb6d0e1", compressed.as_mut_slice());
+    if let Err(e) = ec_verify(compressed[..], sig[..], "abc", 32781) { assert_eq(e, 0u32); }
+    sig[10] ^= 1;
+    assert(ec_verify(point[..], sig[..], "abc", 32781) != Ok(()));
+}
+@test
+fn rsa_verification() can(Panic, Alloc) {
+    var key = [0u8; 270];
+    unhex("3082010a0282010100e5035bc2f03a017377e0c98f5d05bb06cac174c6d8db5dc99ab07587b931c49cb33501d0eb7e8ec51756c504a58b1e1fac0e44340cd81d728ba14a741fed3d2d411a269f97e193bf0d3dc32340ece8bcb2e3b2f3a69648d7950da1fefea24df108745c6ab520bf0ffd4a651d4d35e4ff614224db915338ad6f30ce2b534b6d167d5043b858f0732c78ae18e43b9c62621691cede4a41ea4eb516aa772f9b908d8b5cc8f625c09d18bf175c27a9003cb60c818992dc1ed1e6bc8b8504402db78c2c32d6ff4fd694d535393c1d1ccd1d7a074ba8ef0b5bcb22ec46543fce06d31f933c8312750d48d483b236649bb193acddc6ca7b72cbbd43c8a146fae5a854ab0203010001", key.as_mut_slice());
+    var msg = [0u8; 49];
+    unhex("416c756d696e4f53207075626c696320485454505320525341207369676e617475726520766572696669636174696f6e0a", msg.as_mut_slice());
+    var pss256 = [0u8; 256];
+    unhex("4056427700707cd1eb6908846025a080a5bb67564f77c38c24270ef0034cce7a881be51ccb64ec8c96489c9f96188415b6ce97b0d74f46f6e1783614edd971a83f36b2b50c903358edaf2bf49604c92826df263e69578ff144730ef3a5bde0c06bac544f60366c6e4074410f40c630698e5287b98c314becc3493374947f4c121ca25c1ebefa2ae7025f95cecd795cacc398dd476321430f78a6f9d5abd88b1b576a1f344a3520bfeadbfdd4857024153de0a3baeb6aa67ed8edbf0c9c2b0e23f2453e3d6caa33e7f7095a8e0136df0bb3d41cc18c186f09053a4c95fad337707eb21e9b45e47a3fdaa1e19e6b5add7135d86d98c81f94242f2a4dccbc60777b", pss256.as_mut_slice());
+    if let Err(e) = rsa_verify(key[..], pss256[..], msg[..], 32780, true) { assert_eq(e, 0u32); }
+    pss256[11] ^= 1;
+    assert(rsa_verify(key[..], pss256[..], msg[..], 32780, true) != Ok(()));
+    var pkcs1256 = [0u8; 256];
+    unhex("5b3c1fc302e87338544f376ffcbf4cea019276f8721ea9db7be4810ec397485948fbd9554472d1876f782a146856b395f52a0e3061384ed9310178b23237c11e9a7f22320970af89bf3a758b26011ea39212ef39a53693405b0dedf01d15a21d00b7123348bdec6bedd9aa1b89191de2c2d647771435fcee5489bfd8f7816a52d5efa95763544d7fecf055070cba26a394d9cebfb9950b564580b9baa0f60ae0e7880185650f3349b07d25b0b72fe221e51f637e44076e0c5caaea20d3f26d6b8264ecee9f9a72d3379d960c7cbda25dba5fc872dbadb1e623fb20c03117020094f52be5f2b2bff34dfc2d5ec203284082db3b1c214f8c5b2c8088ae81c3cf27", pkcs1256.as_mut_slice());
+    if let Err(e) = rsa_verify(key[..], pkcs1256[..], msg[..], 32780, false) { assert_eq(e, 0u32); }
+    pkcs1256[11] ^= 1;
+    assert(rsa_verify(key[..], pkcs1256[..], msg[..], 32780, false) != Ok(()));
+    var pss384 = [0u8; 256];
+    unhex("b88884749315187f726e8e3dae1685f992fa682d6405d0bb39496e2b4c008f377451ce840df48ba1f4a87a18b6d6bb45daa5d87981c78158f7e105db1e6dcbd194f5acea125137a10a3ab3ac56b9bc877f16eb09405a04c2494cee7b64083404e97252104f9755fd8d39712fd6ee7307a2e1008c040ba065f2a74ba8b1736325f498d17a06c82d4fa2db025eed2ec381f92b3ae18163dbc3ab7c364f1a20afb34bb6b2bc19c0387a2e4f1cda7eb61beefcb619354afb0681cc71f47a4820d2c43131f4dbcf5767a03c3dce687f3ff8bce9aedf09f413b37245c17b2986fb78de469e1b042797f20320a42f35eaae060caed2d5f405bb5ede880b0459e788d7fc", pss384.as_mut_slice());
+    if let Err(e) = rsa_verify(key[..], pss384[..], msg[..], 32781, true) { assert_eq(e, 0u32); }
+    pss384[11] ^= 1;
+    assert(rsa_verify(key[..], pss384[..], msg[..], 32781, true) != Ok(()));
+    var pkcs1384 = [0u8; 256];
+    unhex("1fcf6428b84837b5e97f47ecae01e8c7ea6f511bfaa63b13fff38499e69fa36774114fef0f708fc42d604848b87229734461fe48bb49c23fd1abfcae13ebec3fa7866978e44ce18e4a8f4a2b6b6812b657ebc2f411170ed43a0de6c9b079677bd2efec9359c9232205a60fb9224fc23f4271ac5b0adcaf0e429f94e3ba9dba659663e80a0e027fcfd053769d50d044b25c58f13ca8d2aa1f6cf3dedf715f7f0987806aaca075338a283ae3137034fe5f87343c7b66fab5628a33df0ac3bedbd9e3cf10153f9882f55aa62be7af3ff60deb3549e109ebb2b302c5ecbc8f784425189b5413179ac28deba8cde06b59b3311c1cfac95ce99bc0c2e24eaa1bb0ce2b", pkcs1384.as_mut_slice());
+    if let Err(e) = rsa_verify(key[..], pkcs1384[..], msg[..], 32781, false) { assert_eq(e, 0u32); }
+    pkcs1384[11] ^= 1;
+    assert(rsa_verify(key[..], pkcs1384[..], msg[..], 32781, false) != Ok(()));
+    var pss512 = [0u8; 256];
+    unhex("1093af14a9059afa71b5063cf65cfebc9ef0e44c06e6b3fdc2368f238753fcf951162dc8d4786abc22ebaef114d6854f8d90fbd1bc80502db6b84fca7c9741c52ae6596e4b02dd5c0cfdb54eeb29ae161cc1838ed3fde6b34fd41473b664e8daaaae217bc1fbea4f40996e817e4fb5150841cd375119f7feba5adbc3b4b5e53baf3f5157cf5fd73cca8da5c675c523654f742128043440da52b28f801aea92eed5d3356ee872cba291413fdb96e2d68458414b393bf21be7a75656c409808c640ad601451506d3ae516da1af2d8cb42b0659f76fc8fa886865b50ea7d250d78b72c10c58dcb815d4fedbfaa229b23651193b4ffe451d5f4f2406b79c7d43f21b", pss512.as_mut_slice());
+    if let Err(e) = rsa_verify(key[..], pss512[..], msg[..], 32782, true) { assert_eq(e, 0u32); }
+    pss512[11] ^= 1;
+    assert(rsa_verify(key[..], pss512[..], msg[..], 32782, true) != Ok(()));
+    var pkcs1512 = [0u8; 256];
+    unhex("930d74a7c339fd14d27cbcc825c2ad9174ff2abc535ce33c6f3d3639559e2ad0277b5f7dab5aa657f4d86bc3d9011c2222ed9f4816e87f18c5d3c71b3de3291a35cdae6df880d167327a5fec298df3d5f2dcf75d9ed23bc001cf624c56c1ac2c616e0e961d8d04e46185106e916e41b163e04381a5da9e762437c714c8c68cb771db685eee0dd6abd642aa567bdd29b4a65ba2d6ec28e4c6d04537e3c069b6c008650a59a7e779bd654202ca394276554f4888d4e0ef8f967aa7963c702bb01e7dad62838147c0b0a1b5c10aa911a4a8ded7a67793cdfd98d8e67eeee41c16eac2598294c5b4ce97bec73bc39051e63dd5d0ef6e8a314a7e4d9f1ff2e2e2351c", pkcs1512.as_mut_slice());
+    if let Err(e) = rsa_verify(key[..], pkcs1512[..], msg[..], 32782, false) { assert_eq(e, 0u32); }
+    pkcs1512[11] ^= 1;
+    assert(rsa_verify(key[..], pkcs1512[..], msg[..], 32782, false) != Ok(()));
+}
+
+fn value(r: WcryResult) -> u64 can(Panic) { assert_eq(r.error, 0u32); return r.value; }
+@test
+fn provider_and_hash_lifecycle() can(Alloc, Panic, LockLevel <= 1) {
+    wcry_reset(); defer wcry_reset();
+    assert_eq(wcry_open("SHA224", 0).error, MISSING);
+    let p = value(wcry_open("sHa256", 8));
+    assert_eq(p, 0x44000001u64);
+    let h = value(wcry_create(p, ""));
+    assert_eq(h, 0x45000001u64);
+    var out = [0u8; 64];
+    assert_eq(value(wcry_get(p, "HashDigestLength", 1, out.as_mut_slice()[..0])), 4u64);
+    assert_eq(wcry_get(h, "BlockLength", 0, out.as_mut_slice()[..3]).error, SMALL);
+    assert_eq(value(wcry_get(h, "HashDigestLength", 0, out.as_mut_slice())), 4u64);
+    hex(out[..4], "20000000");
+    assert_eq(wcry_get(h, "hashdigestlength", 0, out.as_mut_slice()).error, MISSING);
+    assert_eq(wcry_set(p, "ChainingMode", "ChainingModeCBC"), INVALID);
+    assert_eq(wcry_set(h, "ChainingMode", "ChainingModeECB"), BAD);
+    assert_eq(wcry_close(p), 0u32);
+    assert_eq(wcry_close(p), BAD);
+    assert_eq(wcry_update(h, 0, "a"), 0u32);
+    assert_eq(wcry_update(h, 0, "bc"), 0u32);
+    assert_eq(wcry_finish(h, out.as_mut_slice()[..31]).error, SMALL);
+    for i in 0usize..2usize {
+        assert_eq(value(wcry_finish(h, out.as_mut_slice())), 32u64);
+        hex(out[..32], "fd7adb152c05ef80dccf50a1fa4c05d5a3ec6da95575fc312ae7c5d091836351");
+    }
+    assert_eq(wcry_destroy(h, 0), 0u32); assert_eq(wcry_destroy(h, 0), BAD);
+    assert_eq(wcry_update(h, 0, ""), BAD);
+    let rng = value(wcry_open("rng", 0));
+    assert_eq(wcry_create(rng, "").error, INVALID);
+    assert_eq(value(wcry_get(rng, "ObjectLength", 0, out.as_mut_slice())), 4u64);
+    hex(out[..4], "40000000");
+}
+@test
+fn crypto_api_and_reset() can(Alloc, Panic, LockLevel <= 1) {
+    wcry_reset(); defer wcry_reset();
+    let p = value(wcry_acquire(24));
+    assert_eq(p, 0x46000001u64);
+    assert_eq(wcry_legacy_create(0, 0).error, 6u32);
+    assert_eq(wcry_legacy_create(p, 0).error, 0x80090008u32);
+    let h = value(wcry_legacy_create(p, SHA1));
+    assert_eq(h, 0x47000001u64);
+    assert_eq(wcry_release(p), 0u32); assert_eq(wcry_release(p), 6u32);
+    assert_eq(wcry_update(h, 1, "abc"), 0u32);
+    var b = [0u8; 20];
+    assert_eq(value(wcry_param(h, 1, 0, b.as_mut_slice())), 4u64); hex(b[..4], "04800000");
+    assert_eq(value(wcry_param(h, 4, 0, b.as_mut_slice())), 4u64); hex(b[..4], "14000000");
+    assert_eq(value(wcry_param(h, 2, 1, b.as_mut_slice()[..0])), 20u64);
+    assert_eq(wcry_param(h, 2, 0, b.as_mut_slice()[..19]).error, 234u32);
+    assert_eq(value(wcry_param(h, 2, 0, b.as_mut_slice())), 20u64);
+    hex(b[..], "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq(wcry_param(h, 3, 0, b.as_mut_slice()).error, 87u32);
+    let provider = value(wcry_open("AES", 0));
+    let key = value(wcry_generate(provider, b[..16]));
+    let digest = value(wcry_create(value(wcry_open("MD5", 0)), ""));
+    assert_eq(wcry_control(42, 1, 2, 65536, 5), 0u32);
+    wcry_reset();
+    assert_eq(wcry_close(provider), BAD); assert_eq(wcry_destroy_key(key), BAD);
+    assert_eq(wcry_destroy(digest, 0), BAD); assert_eq(wcry_destroy(h, 1), 6u32);
+    assert_eq(value(wcry_open("MD5", 0)), provider);
+    assert_eq(value(wcry_acquire(1)), p);
+    var events = [0u64; 1];
+    assert_eq(value(wcry_drain(42, 0, events.as_mut_slice())), 0u64);
+}
+@test
+fn dynamic_tables() can(Alloc, Panic, LockLevel <= 1) {
+    wcry_reset(); defer wcry_reset();
+    for i in 1u64..4098u64 {
+        let p = value(wcry_open("SHA1", 0));
+        assert_eq(p, 0x44000000u64 + i);
+        assert_eq(value(wcry_create(p, "")), 0x45000000u64 + i);
+        assert_eq(wcry_control(9, 1, 1, 65536, i), 0u32);
+    }
+    var empty = [0u64; 1];
+    let needed = wcry_drain(9, 0, empty.as_mut_slice());
+    assert_eq(needed.error, 234u32); assert_eq(needed.value, 4097u64);
+    assert_eq(wcry_destroy(0x45000001, 0), 0u32);
+    assert_eq(wcry_destroy(0x45001001, 0), 0u32);
+    assert_eq(wcry_update(0x45000800, 0, "abc"), 0u32);
+}
+@test
+fn block_modes_and_padding() can(Alloc, Panic, LockLevel <= 1) {
+    wcry_reset(); defer wcry_reset();
+    let p = value(wcry_open("AES", 0));
+    assert_eq(wcry_generate(p, "short").error, INVALID);
+    assert_eq(wcry_set(p, "ChainingMode", "ChainingModeCTR"), MISSING);
+    var k = [0u8; 32]; var plain = [0u8; 16];
+    unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", k.as_mut_slice());
+    unhex("6bc1bee22e409f96e93d7e117393172a", plain.as_mut_slice());
+    let h = value(wcry_generate(p, k[..]));
+    assert_eq(h, 0x45800001u64);
+    assert_eq(wcry_set(p, "ChainingMode", "ChainingModeECB"), 0u32);
+    assert_eq(wcry_plan(h, 0, 1, 67108864).length, 67108880u32);
+    assert_eq(wcry_plan(0, 0, 1, 67108865).error, INVALID);
+    assert_eq(wcry_plan(0, 0, 1, 16).error, BAD);
+    assert_eq(wcry_plan(h, 1, 0, 7).length, 7u32);
+    assert_eq(wcry_plan(h, 0, 0, 7).error, INVALID);
+    assert_eq(wcry_plan(h, 0, 0, 16).mode, 1u32);
+    let e = value(wcry_generate(p, k[..]));
+    assert_eq(wcry_close(p), 0u32);
+    var iv = [0u8; 16]; var tag = [0u8; 16]; var buf = [0u8; 32]; var pt = [0u8; 32];
+    assert_eq(value(wcry_get(h, "AuthTagLength", 0, buf.as_mut_slice())), 12u64);
+    hex(buf[..12], "100000001000000000000000");
+    for i in 0usize..16usize { iv[i] = i as u8; }
+    let initial = iv;
+    assert_eq(value(wcry_crypt(h, 0, 1, 1, plain[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice())), 32u64);
+    assert_eq(wcry_crypt(h, 0, 0, 0, "x", iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice()).error, INVALID);
+    assert_eq(wcry_crypt(h, 0, 1, 0, plain[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice()[..31]).error, SMALL);
+    assert_eq(value(wcry_crypt(h, 0, 1, 0, plain[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice())), 32u64);
+    hex(buf[..16], "f58c4c04d6e5f1ba779eabfb5f7bfbd6");
+    assert(slice_eq(iv[..], buf[16..]));
+    iv = initial;
+    assert_eq(wcry_crypt(h, 1, 1, 0, buf[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), pt.as_mut_slice()[..15]).error, SMALL);
+    assert(slice_eq(iv[..], buf[16..]));
+    iv = initial;
+    assert_eq(value(wcry_crypt(h, 1, 1, 0, buf[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), pt.as_mut_slice())), 16u64);
+    assert(slice_eq(pt[..16], plain[..]));
+    buf[15] ^= 16;
+    assert_eq(wcry_crypt(h, 1, 1, 0, buf[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), pt.as_mut_slice()).error, INVALID);
+    assert_eq(value(wcry_crypt(e, 0, 0, 0, plain[..], iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice())), 16u64);
+    hex(buf[..16], "f3eed1bdb5d2a03c064b5a7e3db181f8");
+    assert_eq(value(wcry_crypt(e, 1, 0, 0, buf[..16], iv.as_mut_slice(), "", "", tag.as_mut_slice(), pt.as_mut_slice())), 16u64);
+    assert(slice_eq(pt[..16], plain[..]));
+    assert_eq(wcry_destroy_key(e), 0u32); assert_eq(wcry_destroy_key(e), BAD);
+}
+@test
+fn authenticated_decrypt() can(Alloc, Panic, LockLevel <= 1) {
+    wcry_reset(); defer wcry_reset();
+    let h = value(wcry_generate(value(wcry_open("AES", 0)), "0123456789abcdef"));
+    assert_eq(wcry_set(h, "ChainingMode", "ChainingModeGCM"), 0u32);
+    var iv = [0u8; 1]; var tag = [0u8; 16]; var buf = [0u8; 7]; var pt = [42u8; 7];
+    assert_eq(value(wcry_crypt(h, 0, 1, 1, "payload", iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice())), 7u64);
+    assert_eq(wcry_crypt(h, 0, 1, 0, "payload", iv.as_mut_slice(), "", "", tag.as_mut_slice(), buf.as_mut_slice()).error, INVALID);
+    assert_eq(value(wcry_crypt(h, 0, 1, 0, "payload", iv.as_mut_slice(), "123456789012", "aad", tag.as_mut_slice(), buf.as_mut_slice())), 7u64);
+    assert_eq(wcry_crypt(h, 1, 0, 0, buf[..], iv.as_mut_slice(), "123456789012", "bad", tag.as_mut_slice(), pt.as_mut_slice()).error, AUTH);
+    assert_eq(pt[0], 42u8);
+    assert_eq(value(wcry_crypt(h, 1, 0, 0, buf[..], iv.as_mut_slice(), "123456789012", "aad", tag.as_mut_slice(), pt.as_mut_slice())), 7u64);
+    assert(slice_eq(pt[..], "payload"));
+}
+@test
+fn profile_blob() can(Alloc, Panic, LockLevel <= 1) {
+    var key = [0u8; 32]; let nonce = [4u8; 12];
+    var blob = [0u8; 36]; var pt = [0u8; 4];
+    assert_eq(wcry_install(key[..]), 0u32);
+    assert_eq(wcry_dpapi(0, nonce[..], "context", "data", blob.as_mut_slice()).error, 0x80090016u32);
+    key[0] = 3;
+    assert_eq(wcry_install(key[..]), 1u32); assert_eq(wcry_install(key[..]), 1u32);
+    key[0] = 5; assert_eq(wcry_install(key[..]), 0u32);
+    assert_eq(wcry_dpapi(0, "", "context", "data", blob.as_mut_slice()).error, 31u32);
+    assert_eq(value(wcry_dpapi(0, nonce[..], "context", "data", blob.as_mut_slice())), 36u64);
+    assert(slice_eq(blob[..4], "ADP2")); assert(slice_eq(blob[4..16], nonce[..]));
+    wcry_reset();
+    assert_eq(value(wcry_dpapi(1, "", "context", blob[..], pt.as_mut_slice())), 4u64);
+    assert(slice_eq(pt[..], "data"));
+    assert_eq(wcry_dpapi(1, "", "other", blob[..], pt.as_mut_slice()).error, 13u32);
+    for i in 0usize..36usize {
+        blob[i] ^= 1;
+        assert_eq(wcry_dpapi(1, "", "context", blob[..], pt.as_mut_slice()).error, 13u32);
+        blob[i] ^= 1;
+    }
+}
+@test
+fn store_watch_order_and_consumption() can(Alloc, Panic, LockLevel <= 1) {
+    wcry_reset(); defer wcry_reset();
+    for op in 1u32..5u32 { assert_eq(wcry_control(42, 1, op, 0, 0), 0u32); }
+    assert_eq(wcry_control(0, 1, 1, 0, 0), 6u32);
+    assert_eq(wcry_control(42, 0, 3, 0, 0), 6u32);
+    assert_eq(wcry_control(42, 1, 5, 0, 0), 87u32);
+    assert_eq(wcry_control(42, 1, 1, 65535, 3), 87u32);
+    assert_eq(wcry_control(42, 1, 1, u64.MAX, 3), 87u32);
+    assert_eq(wcry_control(42, 1, 1, 65536, u64.MAX), 87u32);
+    assert_eq(wcry_control(42, 1, 2, 65536, 0), 87u32);
+    assert_eq(wcry_control(42, 1, 1, 65536, 9), 0u32);
+    assert_eq(wcry_control(42, 1, 2, 65536, 9), 0u32);
+    assert_eq(wcry_control(43, 1, 2, 65536, 3), 0u32);
+    assert_eq(wcry_control(42, 1, 2, 65536, 7), 0u32);
+    var events = [0u64; 2];
+    assert_eq(wcry_drain(42, 0, events.as_mut_slice()[..1]).error, 234u32);
+    assert_eq(value(wcry_drain(42, 0, events.as_mut_slice())), 2u64);
+    assert_eq(events[0], 9u64); assert_eq(events[1], 7u64);
+    assert_eq(value(wcry_drain(42, 0, events.as_mut_slice())), 0u64);
+    assert_eq(value(wcry_drain(43, 1, events.as_mut_slice())), 0u64);
+    assert_eq(value(wcry_drain(43, 0, events.as_mut_slice())), 0u64);
+    assert_eq(value(wcry_system_store(9, 1, "rOoT", 1)), 1u64);
+    assert_eq(value(wcry_system_store(10, 1, "MY", 1)), 0u64);
+    assert_eq(value(wcry_system_store(2, 0, "", 0)), 0u64);
+    assert_eq(wcry_system_store(12, 0, "", 1).error, 87u32);
+    assert_eq(wcry_system_store(13, 1, "ROOT", 0).error, 13u32);
+}
+@test
+fn events_and_sspi() can(Alloc, Panic, LockLevel <= 1) {
+    let first = wcry_event_register(); wcry_reset();
+    assert_eq(wcry_event_register(), first + 1); assert_eq(wcry_event_status(), 0u32);
+    var table = [0u64; 29];
+    assert_eq(wcry_sspi_table(1, 2, table.as_mut_slice()), 0u32);
+    assert_eq(table[0], 0x10000u64);
+    for i in 1usize..29usize {
+        if i == 4 || i == 9 || i == 16 { assert_eq(table[i], 1u64); }
+        else if i == 5 || i == 18 || i == 19 || i == 23 { assert_eq(table[i], 0u64); }
+        else { assert_eq(table[i], 2u64); }
+    }
+    assert_eq(wcry_sspi_status(0), 0x80090302u32); assert_eq(wcry_sspi_status(1), 0u32);
+}
+@test
+fn server_authentication_path() can(Alloc, Panic) {
+    let root = root_fixture(); let ca = ca_fixture(); var leaf = leaf_fixture();
+    assert_eq(value(wcry_root(root[..], 0)), root.len() as u64 - 4);
+    assert_eq(wcry_root(root[..3], 0).error, 13u32);
+    assert_eq(wcry_root(root[..], usize.MAX).error, 13u32);
+    assert_eq(wcry_chain(leaf[..], ca[..], root[..], 1700000000), 0u32);
+    assert_eq(wcry_chain(leaf[..], ca[..], root[..], 1577836800), 0u32);
+    assert_eq(wcry_chain(leaf[..], ca[..], root[..], 1893456000), 0u32);
+    assert_eq(wcry_chain(leaf[..], ca[..], root[..], 1577836799), 1u32);
+    assert_eq(wcry_chain(leaf[..], ca[..], root[..], 1893456001), 1u32);
+    assert_eq(wcry_chain(leaf[..], "", root[..], 1700000000), 32u32);
+    assert_eq(wcry_chain(leaf[..], root[..], "", 1700000000), 32u32);
+    assert_eq(wcry_chain(ca[4..], "", root[..], 1700000000), 8u32);
+    assert_eq(wcry_chain("invalid", ca[..], root[..], 1700000000), 8u32);
+    leaf[400] ^= 1;
+    assert_eq(wcry_chain(leaf[..], ca[..], root[..], 1700000000), 8u32);
+    for i in 0usize..leaf.len() { assert_eq(wcry_policy(0, leaf[..i], 1, "www.example.org"), 0x80096004u32); }
+}
+@test
+fn ssl_policy_and_alternative_names() can(Panic) {
+    let leaf = leaf_fixture();
+    assert_eq(wcry_policy(0, "", 0, ""), 0u32);
+    assert_eq(wcry_policy(49, "", 1, ""), 0x800b0101u32);
+    assert_eq(wcry_policy(48, "", 1, ""), 0x800b0110u32);
+    assert_eq(wcry_policy(32, "", 1, ""), 0x800b0109u32);
+    assert_eq(wcry_policy(8, "", 1, ""), 0x80096004u32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "WWW.Example.org."), 0u32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "x.test.example.org"), 0u32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "x.y.test.example.org"), 0x800b010fu32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "ignored.org"), 0x800b010fu32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "*.test.example.org"), 0x800b010fu32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "192.0.2.1"), 0u32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "192.00.2.1"), 0x800b010fu32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "2001:DB8::1"), 0u32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "::ffff:192.0.2.1"), 0u32);
+    assert_eq(wcry_policy(0, leaf[..], 1, "2001::db8::1"), 0x800b010fu32);
+}
+
+@test
+fn purpose_and_subtrees() can(Alloc, Panic) {
+    let root = root_fixture(); let leaf = leaf_fixture(); let ca = ca_fixture();
+    assert_eq(wcry_chain(client_fixture()[..], ca[..], root[..], 1700000000), 16u32);
+    assert_eq(wcry_chain(leaf[..], allowed_fixture()[..], root[..], 1700000000), 0u32);
+    assert_eq(wcry_chain(leaf[..], excluded_fixture()[..], root[..], 1700000000), 8u32);
+    assert_eq(wcry_chain(leaf[..], ip_excluded_fixture()[..], root[..], 1700000000), 8u32);
+    assert_eq(wcry_chain(leaf[..], wildcard_excluded_fixture()[..], root[..], 1700000000), 8u32);
+}

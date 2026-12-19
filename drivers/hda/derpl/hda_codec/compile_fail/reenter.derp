@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ hda_claim };
+
+static HELD: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(4096u64);
+
+// DL4005
+fn reenter() -> u64 can(LockLevel <= 2) {
+    return HELD.with::[u64](|inout addr| hda_claim(addr, 8192u64, false));
+}

@@ -1,17 +1,25 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! System-owned retained geometry; direct calls, no display or window policy.
 extern crate alloc;
 
-pub mod surface;
-pub mod damage_rows;
+mod scene_ffi;
+use scene_ffi as ffi;
+pub use scene_ffi::{Area as DamageRect, Rect};
+
 pub mod composition;
+pub mod damage_rows;
 pub mod gpu;
+pub mod surface;
 pub use damage_rows::{DamageRegion, DamageRows};
 pub use gpu::{GpuImage, GpuImageDomain, GpuImageRetirement};
 pub use surface::{SurfaceError, SurfaceId, SurfacePool};
 
-use alloc::{collections::BTreeMap, sync::{Arc, Weak}, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -27,23 +35,25 @@ pub enum Error {
 
 /// Opaque identity scoped to its originating Scene. Never reused in that scene.
 /// Not a permission token: the future system facade must enforce app ownership
-/// and keep IDs from different scenes separate. Scene is deliberately not Clone.
+/// and keep IDs from different scenes separate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(u64);
+
+impl NodeId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub const fn from_raw(raw: u64) -> Self {
+        assert!(raw != 0);
+        Self(raw)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
     pub x: i32,
     pub y: i32,
-}
-
-/// Half-open local pixel bounds; zero extent is empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// Straight (unassociated), linear numeric RGBA8 channels. No color conversion.
@@ -69,10 +79,9 @@ pub enum Content {
     Image(Image),
     /// Immutable backend-owned image; no CPU pixel storage.
     GpuImage(GpuImage),
-    /// Prepared immutable leaf images in local draw order. Owning the vector
-    /// lets callers reserve fallibly, then publish with allocation-free update.
-    Images(Vec<(Point,Image)>),
-    GpuImages(Vec<(Point,GpuImage)>),
+    /// Immutable leaf images in local draw order.
+    Images(Vec<(Point, Image)>),
+    GpuImages(Vec<(Point, GpuImage)>),
     Solid {
         width: u32,
         height: u32,
@@ -99,216 +108,269 @@ impl Node {
     }
 }
 
+// Stable borrows for get(), roots() and children(). The registry owns the
+// tree, including sibling links, style and held subtree identities.
 #[derive(Clone)]
 struct Entry {
     node: Node,
-    parent: Option<NodeId>,
-    radius: u8,
-    shadow: bool,
-    opacity: u8,
-    held_frame: Option<NodeId>,
     children: Vec<NodeId>,
 }
 
 pub const SHADOW_SPREAD: u32 = 4;
 pub const SHADOW_OFFSET_Y: u32 = 2;
 
-const fn shadow_paint(alpha: u8) -> Content {
-    Content::Solid { width: u32::MAX, height: u32::MAX, color: Color::rgba(0, 0, 0, alpha) }
-}
-
-static SHADOW_PAINTS: [Content; SHADOW_SPREAD as usize] =
-    [shadow_paint(24), shadow_paint(16), shadow_paint(10), shadow_paint(6)];
-
-fn inside_corner(radius: u32, horizontal: u32, vertical: u32) -> bool {
-    if horizontal >= radius || vertical >= radius { return true; }
-    let dx = 2 * (radius - horizontal) - 1;
-    let dy = 2 * (radius - vertical) - 1;
-    dx * dx + dy * dy <= 4 * radius * radius
-}
-
-/// Hit testing uses the same pixel centers as the compositor's clipping bands.
 pub fn rounded_contains(bounds: Rect, radius: u8, point: Point) -> bool {
-    let x = i64::from(point.x) - i64::from(bounds.x);
-    let y = i64::from(point.y) - i64::from(bounds.y);
-    if x < 0 || y < 0 || x >= i64::from(bounds.width) || y >= i64::from(bounds.height) { return false; }
-    let (x, y) = (x as u32, y as u32);
-    let radius = u32::from(radius).min(bounds.width / 2).min(bounds.height / 2);
-    inside_corner(radius, x.min(bounds.width - 1 - x), y.min(bounds.height - 1 - y))
+    ffi::sg_rounded_contains(bounds, radius, point.x, point.y)
 }
 
-/// Disjoint pixel-center coverage bands of a rounded rectangle. Coordinates
-/// are local so the same mask can be applied on either side of an output seam.
 pub fn rounded_bands(width: u32, height: u32, radius: u8) -> impl Iterator<Item = Rect> {
-    let radius = u32::from(radius).min(width / 2).min(height / 2);
     let mut row = 0;
     core::iter::from_fn(move || {
-        if row >= height || width == 0 { return None; }
-        let inset_at = |row: u32| {
-            let edge = row.min(height - 1 - row);
-            let mut inset = 0;
-            while !inside_corner(radius, inset, edge) { inset += 1; }
-            inset
-        };
-        let inset = inset_at(row);
-        // Emit one sub-rect for adjacent scanlines with identical coverage.
-        // Jump over the rectangular middle even on very tall surfaces.
-        let mut end = row + 1;
-        while end < height && inset_at(end) == inset {
-            end = if end >= radius && end < height - radius {
-                height - radius
-            } else {
-                end + 1
-            };
+        let band = ffi::sg_band(width, height, radius, row);
+        if band.height == 0 {
+            return None;
         }
-        let rows = end - row;
-        let band = Rect { x: inset as i32, y: row as i32, width: width - 2 * inset, height: rows };
-        row += rows;
-        Some(band)
+        row += band.height;
+        Some(Rect {
+            x: band.x as i32,
+            y: band.y as i32,
+            width: band.width,
+            height: band.height,
+        })
     })
 }
 
-/// Owns every node. Insert appends to sibling order (later paints above earlier).
-/// Update preserves identity, parent and order; removal deletes the full subtree.
-/// No reparenting means cycles cannot be constructed. Allocations other than
-/// Frame storage follow the allocator's normal allocation-failure policy.
-#[derive(Clone, Default)]
+fn batch<T>(kind: u32, items: &[(Point, T)], handle: impl Fn(&T) -> u64) -> Result<ffi::Lease> {
+    let mut small = [ffi::Placement::default(); 32];
+    let mut large = Vec::new();
+    let placements = if items.len() <= small.len() {
+        &mut small[..items.len()]
+    } else {
+        large.try_reserve_exact(items.len()).map_err(|_| Error::NoSpace)?;
+        large.resize(items.len(), ffi::Placement::default());
+        &mut large[..]
+    };
+    for (out, (p, image)) in placements.iter_mut().zip(items) {
+        *out = ffi::Placement {
+            image: handle(image),
+            x: p.x,
+            y: p.y,
+        };
+    }
+    ffi::Lease::prepare(kind, placements)
+}
+
+impl Node {
+    fn submit<T>(&self, send: impl FnOnce(ffi::Node) -> Result<T>) -> Result<T> {
+        let mut n = ffi::Node {
+            x: self.position.x,
+            y: self.position.y,
+            clipped: self.clip.is_some().into(),
+            clip: self.clip.unwrap_or_default(),
+            ..ffi::Node::default()
+        };
+        let prepared;
+        match &self.content {
+            Content::Group => (),
+            Content::Solid { width, height, color } => {
+                n.kind = 1;
+                n.width = *width;
+                n.height = *height;
+                n.color = u32::from_le_bytes([color.r, color.g, color.b, color.a]);
+            }
+            Content::Image(im) => {
+                n.kind = 2;
+                n.image = im.handle();
+            }
+            Content::GpuImage(im) => {
+                n.kind = 3;
+                n.image = im.handle();
+            }
+            Content::Images(items) => {
+                n.kind = 4;
+                prepared = batch(n.kind, items, Image::handle)?;
+                n.image = prepared.id();
+            }
+            Content::GpuImages(items) => {
+                n.kind = 5;
+                prepared = batch(n.kind, items, GpuImage::handle)?;
+                n.image = prepared.id();
+            }
+        }
+        send(n)
+    }
+}
+
 pub struct Scene {
+    handle: u64,
     nodes: BTreeMap<NodeId, Entry>,
     roots: Vec<NodeId>,
-    next: u64,
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        ffi::sg_destroy(self.handle);
+    }
+}
+
+impl Clone for Scene {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            roots: self.roots.clone(),
+            handle: ffi::issued(ffi::sg_clone(self.handle)).expect("clone scene"),
+        }
+    }
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Scene {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            handle: ffi::issued(ffi::sg_create()).expect("create scene"),
+            nodes: BTreeMap::new(),
+            roots: Vec::new(),
+        }
+    }
+
+    fn entry(&self, id: NodeId) -> Result<ffi::Entry> {
+        let e = ffi::sg_get(self.handle, id.0);
+        if e.id == ffi::NONE || e.id != id.0 {
+            return Err(Error::InvalidNode);
+        }
+        Ok(e)
     }
 
     pub fn set_clip_radius(&mut self, id: NodeId, radius: u8) -> Result<()> {
-        self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.radius = radius;
-        Ok(())
+        ffi::status(ffi::sg_style(
+            self.handle,
+            id.0,
+            radius,
+            self.entry(id)?.shadow != 0,
+        ))
     }
 
     pub fn clip_radius(&self, id: NodeId) -> Option<u8> {
-        self.nodes.get(&id).map(|entry| entry.radius)
+        Some(self.entry(id).ok()?.radius)
     }
 
-    /// Root containers isolate their descendants before applying opacity.
     pub fn set_root_opacity(&mut self, id: NodeId, opacity: u8) -> Result<()> {
-        let entry = self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?;
-        if entry.parent.is_some() { return Err(Error::InvalidNode); }
-        entry.opacity = opacity;
-        Ok(())
+        ffi::status(ffi::sg_set_root_opacity(self.handle, id.0, opacity))
     }
 
     pub fn root_opacity(&self, id: NodeId) -> Option<u8> {
-        self.nodes.get(&id).map(|entry| entry.opacity)
+        Some(self.entry(id).ok()?.opacity)
     }
 
     pub fn set_shadow(&mut self, id: NodeId, enabled: bool) -> Result<()> {
-        self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.shadow = enabled;
-        Ok(())
+        ffi::status(ffi::sg_style(self.handle, id.0, self.entry(id)?.radius, enabled))
     }
 
     pub fn has_gpu_images(&self) -> bool {
-        self.nodes.values().any(|entry| matches!(entry.node.content, Content::GpuImage(_) | Content::GpuImages(_)))
+        ffi::sg_has_gpu(self.handle)
     }
 
     pub fn insert(&mut self, parent: Option<NodeId>, node: Node) -> Result<NodeId> {
-        if let Some(parent) = parent {
-            self.get(parent)?;
+        if let Some(p) = parent {
+            self.get(p)?;
         }
-        let next = self.next.checked_add(1).ok_or(Error::IdExhausted)?;
-        let id = NodeId(self.next);
+        let parent = parent.map_or(ffi::NONE, NodeId::raw);
+        let id = NodeId(node.submit(|n| ffi::issued(ffi::sg_insert(self.handle, parent, n)))?);
         self.nodes.insert(
             id,
             Entry {
                 node,
-                parent,
-                radius: 0,
-                shadow: false,
-                opacity: 255,
-                held_frame: None,
                 children: Vec::new(),
             },
         );
-        if let Some(parent) = parent {
-            self.nodes
-                .get_mut(&parent)
-                .expect("validated parent")
-                .children
-                .push(id);
-        } else {
-            self.roots.push(id);
-        }
-        self.next = next;
+        self.siblings(parent).push(id);
         Ok(id)
     }
 
     pub fn get(&self, id: NodeId) -> Result<&Node> {
-        self.nodes
-            .get(&id)
-            .map(|e| &e.node)
-            .ok_or(Error::InvalidNode)
+        self.nodes.get(&id).map(|e| &e.node).ok_or(Error::InvalidNode)
     }
 
     pub fn update(&mut self, id: NodeId, node: Node) -> Result<()> {
-        self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.node = node;
+        let entry = self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?;
+        node.submit(|n| ffi::status(ffi::sg_update(self.handle, id.0, n)))?;
+        entry.node = node;
         Ok(())
     }
 
     pub fn holds_frame(&self, root: NodeId) -> bool {
-        self.nodes.get(&root).is_some_and(|entry| entry.held_frame.is_some())
+        self.entry(root).is_ok_and(|e| e.held != ffi::NONE)
     }
 
-    /// Keep a group's last complete presentation while its live children
-    /// receive independent publications. Images remain immutable shared leases.
     pub fn hold_frame(&mut self, root: NodeId, source: NodeId) -> Result<()> {
-        self.get(root)?;
-        let source = self.nodes.get(&source).ok_or(Error::InvalidNode)?.held_frame.unwrap_or(source);
-        let mut pending = alloc::vec![(source, None)];
-        let mut copies = Vec::new();
-        while let Some((id, parent)) = pending.pop() {
-            let entry = &self.nodes[&id];
-            let index = copies.len();
-            let mut node = entry.node.clone();
-            if parent.is_none() { node.position = Point { x: 0, y: 0 }; }
-            copies.push((node, entry.radius, entry.shadow, parent));
-            pending.extend(entry.children.iter().rev().map(|child| (*child, Some(index))));
+        let old = self.entry(root)?.held;
+        let held = self.entry(source)?.held;
+        let base = if held == ffi::NONE { source } else { NodeId(held) };
+        ffi::status(ffi::sg_hold_frame(self.handle, root.0, source.0))?;
+        // Pair the new links with their borrowed sources before retiring the
+        // old views. The source may itself be the previous held subtree.
+        let first = NodeId(self.entry(root)?.held);
+        let mut pending = alloc::vec![(first, base)];
+        while let Some((id, from)) = pending.pop() {
+            let e = self.entry(id)?;
+            let mut node = self.nodes[&from].node.clone();
+            node.position = Point {
+                x: e.node.x,
+                y: e.node.y,
+            };
+            let mut children = Vec::new();
+            let mut child = e.first;
+            for &original in &self.nodes[&from].children {
+                children.push(NodeId(child));
+                pending.push((NodeId(child), original));
+                child = ffi::sg_get(self.handle, child).next;
+            }
+            self.nodes.insert(id, Entry { node, children });
         }
-        self.next.checked_add(copies.len() as u64).ok_or(Error::IdExhausted)?;
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(copies.len()).map_err(|_| Error::NoSpace)?;
-        self.release_frame(root)?;
-        for (node, radius, shadow, parent) in copies {
-            let id = self.insert(Some(parent.map_or(root, |index| ids[index])), node)?;
-            let entry = self.nodes.get_mut(&id).expect("inserted presentation node");
-            entry.radius = radius;
-            entry.shadow = shadow;
-            ids.push(id);
-        }
-        self.nodes.get_mut(&root).expect("live root").held_frame = Some(ids[0]);
+        self.discard(old);
+        self.refresh(root.0);
         Ok(())
     }
 
     pub fn release_frame(&mut self, root: NodeId) -> Result<()> {
-        let held = self.nodes.get_mut(&root).ok_or(Error::InvalidNode)?.held_frame.take();
-        if let Some(id) = held { self.remove(id)?; }
+        let old = self.entry(root)?.held;
+        ffi::status(ffi::sg_hold_frame(self.handle, root.0, ffi::NONE))?;
+        if old != ffi::NONE {
+            self.discard(old);
+            self.refresh(root.0);
+        }
         Ok(())
     }
 
-    /// Raise an entire subtree above its siblings without changing identity.
+    fn siblings(&mut self, parent: u64) -> &mut Vec<NodeId> {
+        if parent == ffi::NONE {
+            &mut self.roots
+        } else {
+            &mut self.nodes.get_mut(&NodeId(parent)).expect("live parent").children
+        }
+    }
+
+    fn refresh(&mut self, parent: u64) {
+        let handle = self.handle;
+        let e = ffi::sg_get(handle, parent);
+        let mut next = if parent == ffi::NONE { e.id } else { e.first };
+        let ids = self.siblings(parent);
+        ids.clear();
+        while next != ffi::NONE {
+            ids.push(NodeId(next));
+            next = ffi::sg_get(handle, next).next;
+        }
+    }
+
     pub fn raise(&mut self, id: NodeId) -> Result<()> {
-        let parent = self.nodes.get(&id).ok_or(Error::InvalidNode)?.parent;
-        let siblings = match parent {
-            Some(parent) => &mut self.nodes.get_mut(&parent).expect("live parent").children,
-            None => &mut self.roots,
-        };
-        let index = siblings
-            .iter()
-            .position(|&n| n == id)
-            .expect("live sibling");
-        siblings[index..].rotate_left(1);
+        let parent = self.entry(id)?.parent;
+        ffi::status(ffi::sg_raise(self.handle, id.0))?;
+        self.refresh(parent);
         Ok(())
     }
 
@@ -323,18 +385,21 @@ impl Scene {
             .ok_or(Error::InvalidNode)
     }
 
-    pub fn remove(&mut self, id: NodeId) -> Result<()> {
-        let parent = self.nodes.get(&id).ok_or(Error::InvalidNode)?.parent;
-        let siblings = match parent {
-            Some(parent) => &mut self.nodes.get_mut(&parent).expect("live parent").children,
-            None => &mut self.roots,
-        };
-        siblings.retain(|child| *child != id);
-        let mut pending = alloc::vec![id];
-        while let Some(id) = pending.pop() {
-            let entry = self.nodes.remove(&id).expect("live subtree");
-            pending.extend(entry.children);
+    fn discard(&mut self, id: u64) {
+        if id == ffi::NONE {
+            return;
         }
+        let mut pending = self.nodes.remove(&NodeId(id)).expect("retired node").children;
+        while let Some(child) = pending.pop() {
+            pending.extend(self.nodes.remove(&child).expect("retired child").children);
+        }
+    }
+
+    pub fn remove(&mut self, id: NodeId) -> Result<()> {
+        let parent = self.entry(id)?.parent;
+        ffi::status(ffi::sg_remove(self.handle, id.0))?;
+        self.discard(id.0);
+        self.refresh(parent);
         Ok(())
     }
 }
@@ -345,23 +410,45 @@ pub enum PixelFormat {
     Bgra8Premultiplied,
 }
 
-/// Reusable owned CPU storage. Stride is bytes per row, including padding.
-/// Explicit RGBA/BGRA byte order is independent of host endianness. Construction checks all
-/// size arithmetic and reports storage reservation failure. Zero sizes are legal.
+impl PixelFormat {
+    fn decode(value: u32) -> Self {
+        match value {
+            0 => Self::Rgba8Premultiplied,
+            1 => Self::Bgra8Premultiplied,
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn frame_error(error: SurfaceError) -> Error {
+    match error {
+        SurfaceError::Frame(e) => e,
+        SurfaceError::IdExhausted => Error::IdExhausted,
+        SurfaceError::Capacity => Error::NoSpace,
+        _ => panic!("unexpected frame state {error:?}"),
+    }
+}
+
+/// Exclusive CPU storage. Stride includes padding, in bytes.
 #[derive(Debug)]
 pub struct Frame {
     width: u32,
     height: u32,
     stride: usize,
-    bytes: Vec<u8>,
+    bytes: ffi::Surface,
+    original: Option<Vec<u8>>,
     format: PixelFormat,
     validated_pixels: bool,
     known_opaque: bool,
 }
+
 impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width && self.height == other.height && self.stride == other.stride
-            && self.format == other.format && self.bytes == other.bytes
+        self.width == other.width
+            && self.height == other.height
+            && self.stride == other.stride
+            && self.format == other.format
+            && self.bytes() == other.bytes()
     }
 }
 impl Eq for Frame {}
@@ -370,110 +457,94 @@ impl Frame {
     pub fn new(width: u32, height: u32, stride: usize) -> Result<Self> {
         Self::new_with_format(width, height, stride, PixelFormat::Rgba8Premultiplied)
     }
-    pub fn new_with_format(
+
+    pub fn new_with_format(width: u32, height: u32, stride: usize, format: PixelFormat) -> Result<Self> {
+        let g = ffi::Geometry::new(width, height, stride, format);
+        let bytes = ffi::Surface::create(Arc::new(ffi::Pool::new(1)?), g, true).map_err(frame_error)?;
+        Ok(Self::from_surface(g, bytes))
+    }
+
+    fn from_surface(g: ffi::Geometry, bytes: ffi::Surface) -> Self {
+        Self {
+            width: g.width,
+            height: g.height,
+            stride: g.stride,
+            format: PixelFormat::decode(g.format),
+            bytes,
+            original: None,
+            validated_pixels: true,
+            known_opaque: false,
+        }
+    }
+
+    /// Keep the caller's packed allocation accessible at its original address.
+    /// The registry accepts borrowed input only and owns its raster copy.
+    pub fn from_bgrx(width: u32, height: u32, mut bytes: Vec<u8>) -> Result<Image> {
+        let g = ffi::Geometry::new(width, height, width as usize * 4, PixelFormat::Bgra8Premultiplied);
+        let lease = ffi::Lease::bgrx(g, &bytes)?;
+        bytes.copy_from_slice(lease.bytes());
+        Ok(Image::new(lease, Some(bytes)))
+    }
+
+    /// Copy visible rows without producer padding. Defer validation until freeze.
+    pub fn copy_rows(
         width: u32,
         height: u32,
         stride: usize,
         format: PixelFormat,
+        source: &[u8],
     ) -> Result<Self> {
-        let row = usize::try_from(width)
-            .ok()
-            .and_then(|w| w.checked_mul(4))
-            .ok_or(Error::InvalidFrame)?;
-        let len = usize::try_from(height)
-            .ok()
-            .and_then(|h| stride.checked_mul(h))
-            .ok_or(Error::InvalidFrame)?;
-        if stride < row || len > isize::MAX as usize {
+        let row = width as usize * 4;
+        let size = stride.checked_mul(height as usize).ok_or(Error::InvalidFrame)?;
+        if width == 0 || height == 0 || stride < row || size > source.len() {
             return Err(Error::InvalidFrame);
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
-        bytes.resize(len, 0);
-        Ok(Self {
-            width,
-            height,
-            stride,
-            bytes,
-            format,
-            validated_pixels: true, // newly zeroed pixels are premultiplied
-            known_opaque: false,
-        })
-    }
-    /// Adopt tightly packed BGRX bytes. The reserved byte is unspecified by
-    /// GDI, so overwrite it once before publishing the immutable opaque image.
-    pub fn from_bgrx(width: u32, height: u32, mut bytes: Vec<u8>) -> Result<Image> {
-        let stride = (width as usize).checked_mul(4).ok_or(Error::InvalidFrame)?;
-        if width == 0 || height == 0 || stride.checked_mul(height as usize) != Some(bytes.len()) {
-            return Err(Error::InvalidFrame);
+        let mut frame = Self::new_with_format(width, height, row, format)?;
+        for (src, dst) in source[..size]
+            .chunks_exact(stride)
+            .zip(frame.bytes_mut().chunks_exact_mut(row))
+        {
+            dst.copy_from_slice(&src[..row]);
         }
-        for pixel in bytes.chunks_exact_mut(4) { pixel[3] = 255; }
-        Ok(Self {
-            width, height, stride, bytes, format: PixelFormat::Bgra8Premultiplied,
-            validated_pixels: true, known_opaque: true,
-        }.freeze_validated(true))
+        Ok(frame)
     }
 
-    /// Copy visible pixel rows into packed owned storage, without first clearing
-    /// that storage or copying producer padding. Pixel validation happens on freeze.
-    pub fn copy_rows(width: u32, height: u32, stride: usize, format: PixelFormat, source: &[u8]) -> Result<Self> {
-        let row = (width as usize).checked_mul(4).ok_or(Error::InvalidFrame)?;
-        let source_len = stride.checked_mul(height as usize).ok_or(Error::InvalidFrame)?;
-        let len = row.checked_mul(height as usize).ok_or(Error::InvalidFrame)?;
-        if width == 0 || height == 0 || stride < row || source_len > source.len() || len > isize::MAX as usize {
-            return Err(Error::InvalidFrame);
+    fn finish(&mut self) -> core::result::Result<(), SurfaceError> {
+        if let Some(original) = &self.original {
+            self.bytes.copy_from_slice(original);
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
-        if stride == row {
-            bytes.extend_from_slice(&source[..len]);
-        } else {
-            for source in source[..source_len].chunks_exact(stride) {
-                bytes.extend_from_slice(&source[..row]);
-            }
-        }
-        Ok(Self { width, height, stride: row, bytes, format, validated_pixels: false, known_opaque: false })
+        self.bytes.finish()
     }
-    /// Consume this frame into immutable retained storage without copying pixels.
-    /// Every visible RGB channel must be <= alpha (including zero RGB at zero
-    /// alpha). Invalid pixels are rejected, never normalized. Padding is opaque
-    /// and is not validated or rendered. Allocation of the Arc header follows
-    /// the allocator's normal allocation-failure policy.
-    pub fn freeze(self) -> Result<Image> {
-        let opaque = self.known_opaque || self.validate_opacity()?;
-        Ok(self.freeze_validated(opaque))
+
+    pub fn freeze(mut self) -> Result<Image> {
+        self.finish().map_err(frame_error)?;
+        Ok(Image::new(self.bytes.read().map_err(frame_error)?, self.original))
     }
-    // Only after validation or exclusive renderer proof, without intervening
-    // pixel mutation. Callers cannot assert opacity for unvalidated storage.
-    fn freeze_validated(mut self, opaque: bool) -> Image {
-        self.validated_pixels = true;
-        self.known_opaque = opaque;
-        Image { frame: Arc::new(self), opaque, region: None }
-    }
-    /// Validate visible pixels unless their exclusive construction already
-    /// proves the invariant. Mutable byte access always revokes this fact.
-    /// Immutable sharing cannot change it and grants no writer capability.
+
     pub fn validate_pixels(&self) -> Result<()> {
-        if self.validated_pixels { Ok(()) } else { self.validate_opacity().map(|_| ()) }
-    }
-    // Derive this fact only from visible, validated pixels. Padding is ignored.
-    fn validate_opacity(&self) -> Result<bool> {
-        let row_bytes = self.width as usize * 4;
-        let mut opaque = true;
-        if row_bytes != 0 {
-            for row in self.bytes.chunks_exact(self.stride) {
-                for p in row[..row_bytes].chunks_exact(4) {
-                    if p[3] != 255 {
-                        opaque = false;
-                        if p[0] > p[3] || p[1] > p[3] || p[2] > p[3] {
-                            return Err(Error::InvalidPremultipliedPixel);
-                        }
-                    }
-                }
-            }
+        if self.validated_pixels {
+            return Ok(());
         }
-        Ok(opaque)
+        ffi::validate(
+            ffi::Geometry::new(self.width, self.height, self.stride, self.format),
+            self.bytes(),
+        )
     }
+
+    #[cfg(test)]
+    fn validate_opacity(&self) -> Result<bool> {
+        ffi::validate(
+            ffi::Geometry::new(self.width, self.height, self.stride, self.format),
+            self.bytes(),
+        )?;
+        Ok(self.width == 0
+            || self.bytes().chunks_exact(self.stride).all(|row| {
+                row[..self.width as usize * 4]
+                    .chunks_exact(4)
+                    .all(|p| p[3] == 255)
+            }))
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -487,114 +558,184 @@ impl Frame {
         self.format
     }
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.original.as_deref().unwrap_or(&self.bytes)
     }
-    /// Backends must preserve premultiplied channel invariants in visible pixels.
+
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.validated_pixels = false;
         self.known_opaque = false;
-        &mut self.bytes
+        self.original.as_deref_mut().unwrap_or(&mut self.bytes)
     }
 }
 
-/// Immutable owned premultiplied pixels, created only by `Frame::freeze`.
-/// Clones share storage. Exclusive ownership can be recovered with try_into_frame.
-/// Storage is released after the last Image (including retained nodes) is dropped.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Image {
-    frame: Arc<Frame>,
-    // Immutable storage makes this validation-time fact stable across clones.
-    opaque: bool,
-    region: Option<ImageRegion>,
+#[derive(Debug)]
+struct Published {
+    lease: ffi::Lease,
+    original: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ImageRegion { offset: usize, width: u32, height: u32, length: usize }
+impl Published {
+    fn bytes(&self) -> &[u8] {
+        self.original.as_deref().unwrap_or_else(|| self.lease.bytes())
+    }
+}
 
-/// A publication identity for a GPU texture cache. Keeps only allocation
-/// metadata alive, not pixel storage or an exclusive writer's read lease.
-/// A new publication after thawing never matches, even at the same address.
+/// Clones share a publication. A cropped lease retains its parent allocation.
+#[derive(Clone, Debug)]
+pub struct Image {
+    frame: Arc<Published>,
+    opaque: bool,
+    region: Option<ffi::Lease>,
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.view().item();
+        let b = other.view().item();
+        a.region == b.region
+            && a.format == b.format
+            && a.stride == b.stride
+            && self.opaque == other.opaque
+            && (a.publication == b.publication || self.frame.bytes() == other.frame.bytes())
+    }
+}
+impl Eq for Image {}
+
+/// A cache key that cannot pin producer storage.
 #[derive(Clone, Debug)]
 pub struct ImagePublication {
-    frame: Weak<Frame>,
-    opaque: bool,
-    region: Option<ImageRegion>,
+    frame: Weak<Published>,
+    key: u64,
+    area: DamageRect,
 }
 
 impl ImagePublication {
     pub fn matches(&self, image: &Image) -> bool {
-        self.frame.ptr_eq(&Arc::downgrade(&image.frame)) && self.region == image.region
+        let im = image.view().item();
+        self.key == im.publication && self.area == im.region
     }
-    /// Recover the old pixels only if another reader still owns them. This
-    /// permits exact damage comparison without keeping a producer buffer busy.
+
     pub fn image(&self) -> Option<Image> {
-        self.frame.upgrade().map(|frame| Image { frame, opaque: self.opaque, region: self.region })
+        if let Some(frame) = self.frame.upgrade() {
+            let im = frame.lease.item();
+            let image = Image {
+                frame,
+                opaque: im.opaque != 0,
+                region: None,
+            };
+            if self.area == im.region {
+                return Some(image);
+            }
+            return image
+                .region(
+                    self.area.x - im.region.x,
+                    self.area.y - im.region.y,
+                    self.area.width,
+                    self.area.height,
+                )
+                .ok();
+        }
+        Some(Image::new(ffi::Lease::recover(self.key, self.area)?, None))
     }
 }
 
 impl Image {
+    fn new(lease: ffi::Lease, original: Option<Vec<u8>>) -> Self {
+        let opaque = lease.item().opaque != 0;
+        Self {
+            frame: Arc::new(Published { lease, original }),
+            opaque,
+            region: None,
+        }
+    }
+
+    fn view(&self) -> &ffi::Lease {
+        self.region.as_ref().unwrap_or(&self.frame.lease)
+    }
+    fn handle(&self) -> u64 {
+        self.view().id()
+    }
+
     pub fn publication(&self) -> ImagePublication {
-        ImagePublication { frame: Arc::downgrade(&self.frame), opaque: self.opaque, region: self.region }
+        let im = self.view().item();
+        ImagePublication {
+            frame: Arc::downgrade(&self.frame),
+            key: im.publication,
+            area: im.region,
+        }
     }
-    /// Same immutable publication and view, without reading pixel storage.
-    /// Retaining either Image keeps the identity alive; thawing requires all
-    /// readers to retire, so a later mutable publication cannot match it.
     pub fn same_publication(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.frame, &other.frame) && self.region == other.region
+        self.publication().matches(other)
     }
-    pub fn is_opaque(&self) -> bool { self.opaque }
-    /// Recover the same pixel allocation only when no other Image retains it.
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
+    }
+
     pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
-        if self.region.is_some() { return Err(self); }
-        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame, opaque: self.opaque, region: None })
+        if self.region.is_some() || Arc::strong_count(&self.frame) != 1 {
+            return Err(self);
+        }
+        let Ok(pool) = ffi::Pool::new(1) else {
+            return Err(self);
+        };
+        let mut owned = Arc::try_unwrap(self.frame).map_err(|frame| Self {
+            frame,
+            opaque: self.opaque,
+            region: None,
+        })?;
+        let im = owned.lease.item();
+        let Ok(bytes) = ffi::Surface::adopt(Arc::new(pool), &mut owned.lease) else {
+            return Err(Self::new(owned.lease, owned.original));
+        };
+        Ok(Frame {
+            width: im.region.width,
+            height: im.region.height,
+            stride: im.stride,
+            format: PixelFormat::decode(im.format),
+            bytes,
+            original: owned.original,
+            validated_pixels: true,
+            known_opaque: self.opaque,
+        })
     }
+
     pub fn width(&self) -> u32 {
-        self.region.map_or(self.frame.width(), |r| r.width)
+        self.view().item().region.width
     }
     pub fn height(&self) -> u32 {
-        self.region.map_or(self.frame.height(), |r| r.height)
+        self.view().item().region.height
     }
     pub fn stride(&self) -> usize {
-        self.frame.stride()
+        self.view().item().stride
     }
     pub fn format(&self) -> PixelFormat {
-        self.frame.format()
+        PixelFormat::decode(self.view().item().format)
     }
-    /// Contiguous storage span through the final visible pixel. Regions retain
-    /// parent row stride, but need not contain padding after their last row.
+
     pub fn bytes(&self) -> &[u8] {
-        match self.region {
-            Some(r) => &self.frame.bytes()[r.offset..r.offset + r.length],
+        if self.frame.original.is_some() && self.region.is_some() {
+            let im = self.view().item();
+            let offset = im.region.y as usize * im.stride + im.region.x as usize * 4;
+            return &self.frame.bytes()[offset..offset + im.length];
+        }
+        match &self.region {
+            Some(view) => view.bytes(),
             None => self.frame.bytes(),
         }
     }
-    /// Immutable zero-copy view. The view retains the entire allocation and
-    /// therefore excludes writes to its parent SurfacePool, including pixels
-    /// outside the view. A partial view cannot be thawed into a writable Frame.
+
     pub fn region(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self> {
-        if width == 0 || height == 0
-            || x.checked_add(width).is_none_or(|end| end > self.width())
-            || y.checked_add(height).is_none_or(|end| end > self.height()) {
-            return Err(Error::InvalidFrame);
-        }
-        if x == 0 && y == 0 && width == self.width() && height == self.height() {
+        let area = DamageRect::new(x, y, width, height);
+        let view = self.view().region(area, false)?;
+        let im = view.item();
+        if im.region == self.view().item().region {
             return Ok(self.clone());
         }
-        let offset = (y as usize).checked_mul(self.stride())
-            .and_then(|n| n.checked_add(x as usize * 4))
-            .and_then(|n| n.checked_add(self.region.map_or(0, |r| r.offset)))
-            .ok_or(Error::InvalidFrame)?;
-        let length = ((height - 1) as usize).checked_mul(self.stride())
-            .and_then(|n| n.checked_add(width as usize * 4)).ok_or(Error::InvalidFrame)?;
-        if offset.checked_add(length).is_none_or(|end| end > self.frame.bytes().len()) {
-            return Err(Error::InvalidFrame);
-        }
-        let opaque = self.opaque || (0..height as usize).all(|row| {
-            let start = offset + row * self.stride();
-            self.frame.bytes()[start..start + width as usize * 4].chunks_exact(4).all(|p| p[3] == 255)
-        });
-        Ok(Self { frame: self.frame.clone(), opaque,
-            region: Some(ImageRegion { offset, width, height, length }) })
+        Ok(Self {
+            frame: self.frame.clone(),
+            opaque: im.opaque != 0,
+            region: Some(view),
+        })
     }
 }
 
@@ -608,6 +749,7 @@ pub trait Renderer {
 
 pub struct CpuRenderer;
 
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Bounds {
     left: i64,
@@ -616,6 +758,7 @@ struct Bounds {
     bottom: i64,
 }
 
+#[cfg(test)]
 impl Bounds {
     fn rect(x: i64, y: i64, width: u32, height: u32) -> Self {
         Self {
@@ -637,324 +780,74 @@ impl Bounds {
 
 impl Renderer for CpuRenderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame) {
-        assert!(!scene.gpu_intersects(Bounds::rect(0,0,frame.width,frame.height)), "GPU images require a GPU renderer");
-        frame.validated_pixels = false;
-        frame.known_opaque = false;
-        frame.bytes.fill(0);
-        frame.format = PixelFormat::Rgba8Premultiplied;
-        let screen = Bounds::rect(0, 0, frame.width, frame.height);
-        frame.known_opaque = self.paint_region(scene, frame, screen).expect("CPU composition layer");
-        frame.validated_pixels = true;
+        self.paint(scene, frame, 0, &[]).expect("CPU composition");
     }
 }
 
 impl CpuRenderer {
-    /// Replace the clipped damage union, preserving pixel format, other pixels
-    /// and row padding. Regions start from transparent black.
     pub fn render_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
-        self.check_cpu_damage(scene,frame,damage)?;
-        self.paint_damage(scene, frame, damage, true)
+        self.paint(scene, frame, 1, damage)
     }
 
-    /// Source-over chrome into exclusively owned pixels, without a background
-    /// clear or copy. Each pixel in the damage union is painted exactly once.
-    /// The caller owns restoration of any chrome removed from the base image.
     pub fn composite_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
-        self.check_cpu_damage(scene,frame,damage)?;
-        self.paint_damage(scene, frame, damage, false)
+        self.paint(scene, frame, 2, damage)
     }
 
-    fn check_cpu_damage(&self,scene:&Scene,frame:&Frame,damage:&[Rect])->Result<()> {
-        if scene.has_gpu_images() {
-            let screen=Bounds::rect(0,0,frame.width,frame.height);
-            if damage.iter().any(|r|scene.gpu_intersects(screen.intersect(Bounds::rect(i64::from(r.x),i64::from(r.y),r.width,r.height)))) {
-                return Err(Error::GpuImageRequiresBackend);
-            }
+    fn paint(&mut self, scene: &Scene, frame: &mut Frame, mode: u32, damage: &[Rect]) -> Result<()> {
+        Self::repaint(frame, mode, damage, |surface| {
+            surface.render(scene.handle, mode, damage)
+        })
+    }
+
+    fn repaint(
+        frame: &mut Frame,
+        mode: u32,
+        damage: &[Rect],
+        render: impl FnOnce(&mut ffi::Surface) -> Result<u32>,
+    ) -> Result<()> {
+        let validated = core::mem::take(&mut frame.validated_pixels);
+        let opaque = core::mem::take(&mut frame.known_opaque);
+        if let Some(original) = &frame.original {
+            frame.bytes.copy_from_slice(original);
         }
+        let result = render(&mut frame.bytes);
+        if let Some(original) = &mut frame.original {
+            original.copy_from_slice(&frame.bytes);
+        }
+        let proof = result?;
+        if mode == 0 {
+            frame.format = PixelFormat::Rgba8Premultiplied;
+        }
+        frame.validated_pixels = proof & 1 != 0 || (mode != 0 && validated);
+        // Mapping a writer clears the registry's prior proof. An opaque base
+        // survives source-over. Only cleared pixels need checking after repair.
+        frame.known_opaque = proof & 2 != 0
+            || (opaque
+                && match mode {
+                    1 => damage.iter().all(|&change| frame.opaque_damage(change)),
+                    2 => true,
+                    _ => false,
+                });
         Ok(())
     }
-
-    fn paint_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect], clear: bool) -> Result<()> {
-        let validated = frame.validated_pixels;
-        let mut opaque = frame.known_opaque;
-        frame.known_opaque = false; // a partial/unwound repaint cannot retain the old proof
-        let screen = Bounds::rect(0, 0, frame.width, frame.height);
-        for area in damage_regions(screen, damage) {
-            if clear {
-                for y in area.top..area.bottom {
-                    let row = y as usize * frame.stride;
-                    frame.bytes[row + area.left as usize * 4..row + area.right as usize * 4].fill(0);
-                }
-            }
-            let covered = self.paint_region(scene, frame, area)?;
-            // Source-over preserves an opaque destination. A cleared region
-            // needs fresh coverage; untouched pixels keep their prior proof.
-            opaque &= !clear || covered;
-        }
-        // Untouched pixels have only their prior proof, unlike full render.
-        frame.validated_pixels = validated;
-        frame.known_opaque = opaque;
-        Ok(())
-    }
-
-    fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) -> Result<bool> {
-        let mut opaque = false;
-        for &root in &scene.roots {
-            let entry = &scene.nodes[&root];
-            if entry.opacity == 0 { continue; }
-            if entry.opacity == 255 {
-                opaque |= self.paint_root(scene, root, frame, screen, (0, 0));
-                continue;
-            }
-            let mut area = screen;
-            if let Some(r) = entry.node.clip {
-                if r.width == 0 || r.height == 0 { continue; }
-                let spread = if entry.shadow { SHADOW_SPREAD } else { 0 };
-                let offset = if entry.shadow { SHADOW_OFFSET_Y } else { 0 };
-                area = area.intersect(Bounds::rect(
-                    i64::from(entry.node.position.x) + i64::from(r.x) - i64::from(spread),
-                    i64::from(entry.node.position.y) + i64::from(r.y) - i64::from(spread),
-                    r.width.saturating_add(2 * spread), r.height.saturating_add(2 * spread + offset)));
-            }
-            if area.left >= area.right || area.top >= area.bottom { continue; }
-            let width = (area.right - area.left) as u32;
-            let height = (area.bottom - area.top) as u32;
-            let mut layer = Frame::new_with_format(width, height, width as usize * 4, frame.format)?;
-            let local = Bounds::rect(0, 0, width, height);
-            self.paint_root(scene, root, &mut layer, local, (-area.left, -area.top));
-            for row in 0..height as usize {
-                let start = (area.top as usize + row) * frame.stride + area.left as usize * 4;
-                let dst = &mut frame.bytes[start..start + layer.stride];
-                let src = &layer.bytes[row * layer.stride..(row + 1) * layer.stride];
-                for (dest, pixel) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                    let scaled = core::array::from_fn(|i|
-                        ((u16::from(pixel[i]) * u16::from(entry.opacity) + 127) / 255) as u8);
-                    blend_pixel(dest, scaled);
-                }
-            }
-        }
-        Ok(opaque)
-    }
-
-    fn paint_root(&mut self, scene: &Scene, root: NodeId, frame: &mut Frame, screen: Bounds,
-        offset: (i64, i64)) -> bool {
-        let mut opaque = false;
-        scene.visit_roots(core::slice::from_ref(&root), offset, screen, |_, content, clip, x, y| {
-            if let Content::Solid {
-                width,
-                height,
-                color,
-            } = content
-            {
-                let area = clip.intersect(Bounds::rect(x, y, *width, *height));
-                if area.left < area.right && area.top < area.bottom && color.a != 0 {
-                    // One opaque solid covering this whole clipped region is
-                    // sufficient; all subsequent source-over preserves opacity.
-                    opaque |= color.a == 255 && area == screen;
-                    let alpha = u32::from(color.a);
-                    let mut source = [
-                        ((u32::from(color.r) * alpha + 127) / 255) as u8,
-                        ((u32::from(color.g) * alpha + 127) / 255) as u8,
-                        ((u32::from(color.b) * alpha + 127) / 255) as u8,
-                        color.a,
-                    ];
-                    if frame.format == PixelFormat::Bgra8Premultiplied { source.swap(0, 2); }
-                    let start = area.left as usize * 4;
-                    let end = area.right as usize * 4;
-                    for py in area.top..area.bottom {
-                        let row = py as usize * frame.stride;
-                        let span = &mut frame.bytes[row + start..row + end];
-                        if color.a == 255 {
-                            for pixel in span.chunks_exact_mut(4) {
-                                pixel.copy_from_slice(&source);
-                            }
-                        } else {
-                            for pixel in span.chunks_exact_mut(4) {
-                                blend_pixel(pixel, source);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Content::Image(image) = content {paint_image_content(image,frame,clip,x,y);}
-            if let Content::Images(images) = content {
-                for (position,image) in images {
-                    paint_image_content(image,frame,clip,x.saturating_add(i64::from(position.x)),y.saturating_add(i64::from(position.y)));
-                }
-            }
-        });
-        opaque
-    }
 }
 
-impl Scene {
-    fn gpu_intersects(&self,screen:Bounds)->bool {
-        if !self.has_gpu_images() {return false;}
-        let mut found=false;
-        self.visit_content(screen,|_,content,clip,x,y| {
-            if let Content::GpuImages(images)=content {
-                for (p,image) in images {
-                    let area=clip.intersect(Bounds::rect(x+i64::from(p.x),y+i64::from(p.y),image.width(),image.height()));
-                    found |= area.left<area.right && area.top<area.bottom;
-                }
-            }
-            if let Content::GpuImage(image)=content {
-                let area=clip.intersect(Bounds::rect(x,y,image.width(),image.height()));
-                found |= area.left<area.right && area.top<area.bottom;
-            }
-        });
-        found
-    }
-
-    fn visit_content<'a>(&'a self, screen: Bounds,
-        visit: impl FnMut(NodeId, &'a Content, Bounds, i64, i64)) {
-        self.visit_roots(&self.roots, (0, 0), screen, visit);
-    }
-
-    fn visit_roots<'a>(&'a self, roots: &[NodeId], offset: (i64, i64), screen: Bounds,
-        mut visit: impl FnMut(NodeId, &'a Content, Bounds, i64, i64)) {
-        let mut pending = Vec::new();
-        for id in roots.iter().rev() {
-            if self.nodes[id].opacity != 0 { pending.push((*id, offset.0, offset.1, screen)); }
-        }
-        while let Some((id, parent_x, parent_y, inherited_clip)) = pending.pop() {
-            let entry = &self.nodes[&id];
-            let node = &entry.node;
-            let x = parent_x.saturating_add(i64::from(node.position.x));
-            let y = parent_y.saturating_add(i64::from(node.position.y));
-            if let Some(held) = entry.held_frame {
-                if node.clip.is_none_or(|r| r.width != 0 && r.height != 0) {
-                    pending.push((held, x, y, inherited_clip));
-                }
-                continue;
-            }
-            if entry.shadow && let Some(r) = node.clip && r.width != 0 && r.height != 0 {
-                for (spread, paint) in SHADOW_PAINTS.iter().enumerate().rev() {
-                    let spread = spread as u32 + 1;
-                    let left = x + i64::from(r.x) - i64::from(spread);
-                    let top = y + i64::from(r.y) - i64::from(spread) + i64::from(SHADOW_OFFSET_Y);
-                    let width = r.width.saturating_add(2 * spread);
-                    let height = r.height.saturating_add(2 * spread);
-                    for band in rounded_bands(width, height, entry.radius.saturating_add(spread as u8)) {
-                        let bx = left + i64::from(band.x);
-                        let by = top + i64::from(band.y);
-                        let area = inherited_clip.intersect(Bounds::rect(bx, by, band.width, band.height));
-                        if area.left < area.right && area.top < area.bottom {
-                            visit(id, paint, area, bx, by);
-                        }
-                    }
-                }
-            }
-            let clip = match node.clip {
-                Some(r) => inherited_clip.intersect(Bounds::rect(
-                    x.saturating_add(i64::from(r.x)),
-                    y.saturating_add(i64::from(r.y)),
-                    r.width,
-                    r.height,
-                )),
-                None => inherited_clip,
-            };
-            if clip.left >= clip.right || clip.top >= clip.bottom {
-                continue;
-            }
-            let mut visit_band = |band: Bounds| {
-                if band.left >= band.right || band.top >= band.bottom { return; }
-                visit(id, &node.content, band, x, y);
-                for child in entry.children.iter().rev() {
-                    pending.push((*child, x, y, band));
-                }
-            };
-            if entry.radius != 0 && let Some(r) = node.clip {
-                for band in rounded_bands(r.width, r.height, entry.radius) {
-                    visit_band(clip.intersect(Bounds::rect(
-                        x.saturating_add(i64::from(r.x) + i64::from(band.x)),
-                        y.saturating_add(i64::from(r.y) + i64::from(band.y)),
-                        band.width, band.height)));
-                }
-            } else { visit_band(clip); }
-        }
-    }
-}
-
-fn paint_image_content(image:&Image,frame:&mut Frame,clip:Bounds,x:i64,y:i64) {
-    let area=clip.intersect(Bounds::rect(x,y,image.width(),image.height()));
-    if area.left<area.right && area.top<area.bottom {
-        if image.format()==frame.format {paint_image::<false>(image,frame,area,x,y)}
-        else {paint_image::<true>(image,frame,area,x,y)}
-    }
-}
-
-/// Disjoint horizontal bands of the clipped union. Metadata only; no pixel
-/// storage or frame-size scratch allocation. This prevents double blending
-/// when independent chrome/content damage rectangles overlap.
-fn damage_regions(screen: Bounds, damage: &[Rect]) -> Vec<Bounds> {
-    let areas: Vec<_> = damage.iter().map(|r| screen.intersect(
-        Bounds::rect(i64::from(r.x), i64::from(r.y), r.width, r.height)))
-        .filter(|r| r.left < r.right && r.top < r.bottom).collect();
-    let mut edges = Vec::new();
-    for r in &areas { edges.extend_from_slice(&[r.top, r.bottom]); }
-    edges.sort_unstable();
-    edges.dedup();
-    let mut regions = Vec::new();
-    for band in edges.windows(2) {
-        let mut spans: Vec<_> = areas.iter().filter(|r| r.top <= band[0] && r.bottom >= band[1])
-            .map(|r| (r.left, r.right)).collect();
-        spans.sort_unstable();
-        let mut merged: Option<(i64, i64)> = None;
-        for (left, right) in spans {
-            match merged {
-                Some((start, end)) if left <= end => merged = Some((start, end.max(right))),
-                previous => {
-                    if let Some((start, end)) = previous {
-                        regions.push(Bounds { left: start, right: end, top: band[0], bottom: band[1] });
-                    }
-                    merged = Some((left, right));
-                }
-            }
-        }
-        if let Some((left, right)) = merged {
-            regions.push(Bounds { left, right, top: band[0], bottom: band[1] });
-        }
-    }
-    regions
-}
-
-fn blend_pixel(destination: &mut [u8], source: [u8; 4]) {
-    let inverse = 255 - u32::from(source[3]);
-    for (destination, source) in destination.iter_mut().zip(source) {
-        *destination = (u32::from(source) + (u32::from(*destination) * inverse + 127) / 255) as u8;
-    }
-}
-
-fn paint_image<const SWAP_CHANNELS: bool>(image: &Image, frame: &mut Frame, area: Bounds, x: i64, y: i64) {
-    let bytes = (area.right - area.left) as usize * 4;
-    for py in area.top..area.bottom {
-        let src = (py - y) as usize * image.stride() + (area.left - x) as usize * 4;
-        let dst = py as usize * frame.stride + area.left as usize * 4;
-        let source = &image.bytes()[src..src + bytes];
-        let destination = &mut frame.bytes[dst..dst + bytes];
-        if image.opaque {
-            if SWAP_CHANNELS {
-                for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
-                    destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
-                }
-            } else {
-                destination.copy_from_slice(source);
-            }
-            continue;
-        }
-        for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
-            let pixel = if SWAP_CHANNELS {
-                [source[2], source[1], source[0], source[3]]
-            } else {
-                [source[0], source[1], source[2], source[3]]
-            };
-            match pixel[3] {
-                0 => {}
-                255 => destination.copy_from_slice(&pixel),
-                _ => blend_pixel(destination, pixel),
-            }
-        }
+impl Frame {
+    fn opaque_damage(&self, change: Rect) -> bool {
+        let view = Rect {
+            width: self.width,
+            height: self.height,
+            ..Rect::default()
+        };
+        let Some(area) = DamageRegion::clipped(view, change).bounding_rect(self.width, self.height) else {
+            return true;
+        };
+        (area.y..area.bottom()).all(|y| {
+            let at = y as usize * self.stride + area.x as usize * 4;
+            self.bytes()[at..at + area.width as usize * 4]
+                .chunks_exact(4)
+                .all(|p| p[3] == 255)
+        })
     }
 }
 
@@ -967,75 +860,223 @@ mod tests {
     use super::*;
 
     #[test]
+    fn held_views_follow_native_ids_and_retire_with_the_last_packet() {
+        let (image, retirement) = GpuImageDomain::default()
+            .publish(8, 8, PixelFormat::Rgba8Premultiplied)
+            .unwrap();
+        let mut scene = Scene::new();
+        let root = scene.insert(None, Node::group()).unwrap();
+        let source = scene.insert(None, Node::group()).unwrap();
+        assert_eq!(NodeId::from_raw(source.raw()), source);
+        scene
+            .insert(
+                Some(source),
+                Node {
+                    content: Content::GpuImage(image),
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        scene.hold_frame(root, source).unwrap();
+        let old = scene.children(root).unwrap()[0];
+        scene.hold_frame(root, root).unwrap();
+        assert_eq!(scene.get(old), Err(Error::InvalidNode));
+        let copy = scene.children(root).unwrap()[0];
+        let child = scene.children(copy).unwrap()[0];
+        scene.remove(source).unwrap();
+        let mut snapshot = scene.clone();
+        scene.release_frame(root).unwrap();
+        assert!(scene.children(root).unwrap().is_empty());
+        assert_eq!(scene.get(child), Err(Error::InvalidNode));
+        let packet = snapshot.capture_composition(8, 8).unwrap();
+        assert_eq!(packet.draws().next().unwrap().id.node, child);
+        snapshot.remove(copy).unwrap();
+        assert!(!snapshot.holds_frame(root));
+        assert!(!retirement.retired());
+        drop(packet);
+        assert!(retirement.retired());
+    }
+
+    #[test]
+    fn adopted_unfinished_pixels_keep_their_address_and_outlive_the_pool() {
+        let mut frame = Frame::new(1, 1, 4).unwrap();
+        frame.bytes_mut()[0] = 9;
+        let address = frame.bytes().as_ptr();
+        let mut pool = SurfacePool::new(1);
+        let id = pool.adopt_writer(frame).unwrap();
+        assert_eq!(
+            pool.create(1, 1, 4, PixelFormat::Rgba8Premultiplied),
+            Err(SurfaceError::Capacity)
+        );
+        assert_eq!(
+            pool.finish_write(id),
+            Err(SurfaceError::Frame(Error::InvalidPremultipliedPixel))
+        );
+        pool.writing_frame(id).unwrap().bytes_mut()[3] = 255;
+        pool.finish_write(id).unwrap();
+        let reader = pool.image(id).unwrap();
+        let key = reader.publication();
+        drop(reader);
+        let recovered = key.image().unwrap();
+        assert_eq!(pool.begin_write(id).unwrap_err(), SurfaceError::RetainedReaders);
+        drop(pool);
+        assert_eq!(recovered.bytes(), &[9, 0, 0, 255]);
+        assert_eq!(recovered.try_into_frame().unwrap().bytes().as_ptr(), address);
+        assert!(key.image().is_none());
+    }
+
+    #[test]
     fn copied_rows_preserve_format_strip_padding_and_validate_pixels() {
         for format in [PixelFormat::Rgba8Premultiplied, PixelFormat::Bgra8Premultiplied] {
-            let mut source = [3,2,1,4, 255,255,255,0, 7,6,5,8, 255,255,255,0];
-            let image = Frame::copy_rows(1,2,8,format,&source).unwrap().freeze().unwrap();
-            assert_eq!(image.format(),format);
-            assert_eq!(image.stride(),4);
-            assert_eq!(image.bytes(),&[3,2,1,4,7,6,5,8]);
-            source[0]=255;
-            assert_eq!(image.bytes()[0],3);
-            assert_eq!(Frame::copy_rows(1,2,8,format,&source).unwrap().freeze(),Err(Error::InvalidPremultipliedPixel));
-            assert!(Frame::copy_rows(2,2,7,format,&source).is_err());
-            assert!(Frame::copy_rows(1,3,8,format,&source).is_err());
-            assert!(Frame::copy_rows(1,2,usize::MAX,format,&source).is_err());
-            assert!(Frame::copy_rows(0,2,8,format,&source).is_err());
-            let packed = Frame::copy_rows(1,2,4,format,image.bytes()).unwrap().freeze().unwrap();
-            assert_eq!(packed.bytes(),image.bytes());
+            let mut source = [3, 2, 1, 4, 255, 255, 255, 0, 7, 6, 5, 8, 255, 255, 255, 0];
+            let image = Frame::copy_rows(1, 2, 8, format, &source)
+                .unwrap()
+                .freeze()
+                .unwrap();
+            assert_eq!(image.format(), format);
+            assert_eq!(image.stride(), 4);
+            assert_eq!(image.bytes(), &[3, 2, 1, 4, 7, 6, 5, 8]);
+            source[0] = 255;
+            assert_eq!(image.bytes()[0], 3);
+            assert_eq!(
+                Frame::copy_rows(1, 2, 8, format, &source).unwrap().freeze(),
+                Err(Error::InvalidPremultipliedPixel)
+            );
+            assert!(Frame::copy_rows(2, 2, 7, format, &source).is_err());
+            assert!(Frame::copy_rows(1, 3, 8, format, &source).is_err());
+            assert!(Frame::copy_rows(1, 2, usize::MAX, format, &source).is_err());
+            assert!(Frame::copy_rows(0, 2, 8, format, &source).is_err());
+            let packed = Frame::copy_rows(1, 2, 4, format, image.bytes())
+                .unwrap()
+                .freeze()
+                .unwrap();
+            assert_eq!(packed.bytes(), image.bytes());
         }
     }
 
     #[test]
     fn opacity_proof_tracks_coverage_damage_and_exclusive_mutation() {
-        let mut scene=Scene::new();
-        let background=scene.insert(None,Node {position:Point{x:-1,y:0},
-            content:Content::Solid{width:9,height:4,color:Color::rgba(20,30,40,255)},..Node::group()}).unwrap();
-        scene.insert(None,Node {position:Point{x:1,y:1},
-            content:Content::Solid{width:2,height:2,color:Color::rgba(90,20,10,128)},..Node::group()}).unwrap();
-        for format in [PixelFormat::Rgba8Premultiplied,PixelFormat::Bgra8Premultiplied] {
-            let mut frame=Frame::new_with_format(8,4,40,format).unwrap();
-            if format==PixelFormat::Rgba8Premultiplied {CpuRenderer.render(&scene,&mut frame);}
-            else {
-                CpuRenderer.render_damage(&scene,&mut frame,&[Rect{x:0,y:0,width:8,height:4}]).unwrap();
-                frame=frame.freeze().unwrap().try_into_frame().unwrap();
+        let mut scene = Scene::new();
+        let background = scene
+            .insert(
+                None,
+                Node {
+                    position: Point { x: -1, y: 0 },
+                    content: Content::Solid {
+                        width: 9,
+                        height: 4,
+                        color: Color::rgba(20, 30, 40, 255),
+                    },
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        scene
+            .insert(
+                None,
+                Node {
+                    position: Point { x: 1, y: 1 },
+                    content: Content::Solid {
+                        width: 2,
+                        height: 2,
+                        color: Color::rgba(90, 20, 10, 128),
+                    },
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        for format in [PixelFormat::Rgba8Premultiplied, PixelFormat::Bgra8Premultiplied] {
+            let mut frame = Frame::new_with_format(8, 4, 40, format).unwrap();
+            if format == PixelFormat::Rgba8Premultiplied {
+                CpuRenderer.render(&scene, &mut frame);
+            } else {
+                CpuRenderer
+                    .render_damage(
+                        &scene,
+                        &mut frame,
+                        &[Rect {
+                            x: 0,
+                            y: 0,
+                            width: 8,
+                            height: 4,
+                        }],
+                    )
+                    .unwrap();
+                frame = frame.freeze().unwrap().try_into_frame().unwrap();
             }
-            assert_eq!(frame.format(),format);
-            assert!(frame.known_opaque);assert_eq!(frame.validate_opacity(),Ok(true));
-            let pixels=frame.bytes().to_vec();
-            let image=frame.freeze().unwrap();assert!(image.is_opaque());assert_eq!(image.bytes(),pixels);
-            let mut frame=image.try_into_frame().unwrap();
-            let damage=Rect{x:2,y:1,width:2,height:2};
-            CpuRenderer.render_damage(&scene,&mut frame,&[damage]).unwrap();
-            assert!(frame.known_opaque);assert_eq!(frame.validate_opacity(),Ok(true));
-            CpuRenderer.composite_damage(&Scene::new(),&mut frame,&[damage]).unwrap();
+            assert_eq!(frame.format(), format);
             assert!(frame.known_opaque);
-            CpuRenderer.render_damage(&Scene::new(),&mut frame,&[damage]).unwrap();
-            assert!(!frame.known_opaque);assert_eq!(frame.validate_opacity(),Ok(false));
+            assert_eq!(frame.validate_opacity(), Ok(true));
+            let pixels = frame.bytes().to_vec();
+            let image = frame.freeze().unwrap();
+            assert!(image.is_opaque());
+            assert_eq!(image.bytes(), pixels);
+            let mut frame = image.try_into_frame().unwrap();
+            let damage = Rect {
+                x: 2,
+                y: 1,
+                width: 2,
+                height: 2,
+            };
+            CpuRenderer.render_damage(&scene, &mut frame, &[damage]).unwrap();
+            assert!(frame.known_opaque);
+            assert_eq!(frame.validate_opacity(), Ok(true));
+            CpuRenderer
+                .composite_damage(&Scene::new(), &mut frame, &[damage])
+                .unwrap();
+            assert!(frame.known_opaque);
+            CpuRenderer
+                .render_damage(&Scene::new(), &mut frame, &[damage])
+                .unwrap();
+            assert!(!frame.known_opaque);
+            assert_eq!(frame.validate_opacity(), Ok(false));
             assert!(!frame.freeze().unwrap().is_opaque());
         }
-        let mut frame=Frame::new(8,4,40).unwrap();
-        let mut clipped=scene.get(background).unwrap().clone();clipped.clip=Some(Rect{x:1,y:0,width:7,height:4});
-        scene.update(background,clipped).unwrap();CpuRenderer.render(&scene,&mut frame);
-        assert!(!frame.known_opaque);assert!(!frame.freeze().unwrap().is_opaque());
-        let mut frame=Frame::new(1,1,4).unwrap();frame.bytes_mut().copy_from_slice(&[7,8,9,255]);
-        let mut frame=frame.freeze().unwrap().try_into_frame().unwrap();assert!(frame.known_opaque);
-        frame.bytes_mut()[3]=0;assert!(!frame.known_opaque);
-        assert_eq!(frame.freeze(),Err(Error::InvalidPremultipliedPixel));
+        let mut frame = Frame::new(8, 4, 40).unwrap();
+        let mut clipped = scene.get(background).unwrap().clone();
+        clipped.clip = Some(Rect {
+            x: 1,
+            y: 0,
+            width: 7,
+            height: 4,
+        });
+        scene.update(background, clipped).unwrap();
+        CpuRenderer.render(&scene, &mut frame);
+        assert!(!frame.known_opaque);
+        assert!(!frame.freeze().unwrap().is_opaque());
+        let mut frame = Frame::new(1, 1, 4).unwrap();
+        frame.bytes_mut().copy_from_slice(&[7, 8, 9, 255]);
+        let mut frame = frame.freeze().unwrap().try_into_frame().unwrap();
+        assert!(frame.known_opaque);
+        frame.bytes_mut()[3] = 0;
+        assert!(!frame.known_opaque);
+        assert_eq!(frame.freeze(), Err(Error::InvalidPremultipliedPixel));
     }
 
     #[test]
     fn interrupted_repaint_never_leaves_a_stale_opacity_proof() {
         extern crate std;
-        let mut invalid=Scene::new();invalid.roots.push(NodeId(u64::MAX));
-        for full in [false,true] {
-            let mut frame=Frame::new(2,2,8).unwrap();frame.bytes_mut().fill(255);
-            let mut frame=frame.freeze().unwrap().try_into_frame().unwrap();assert!(frame.known_opaque);
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if full {CpuRenderer.render(&invalid,&mut frame);}
-                else {CpuRenderer.render_damage(&invalid,&mut frame,&[Rect{x:0,y:0,width:1,height:1}]).unwrap();}
+        let scene = Scene::new();
+        for mode in [0, 1] {
+            let mut frame = Frame::new(2, 2, 8).unwrap();
+            frame.bytes_mut().fill(255);
+            let mut frame = frame.freeze().unwrap().try_into_frame().unwrap();
+            assert!(frame.known_opaque);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let damage = [Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }];
+                CpuRenderer::repaint(&mut frame, mode, &damage, |surface| {
+                    surface.render(scene.handle, mode, &damage).unwrap();
+                    panic!("interrupted before returning the new proof");
+                })
+                .unwrap();
             }));
-            assert!(result.is_err());assert!(!frame.known_opaque);
+            assert!(result.is_err());
+            assert!(!frame.known_opaque);
             assert!(!frame.freeze().unwrap().is_opaque());
         }
     }
@@ -1109,75 +1150,23 @@ mod tests {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DamageRect { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
 impl DamageRect {
     pub fn valid(self, width: u32, height: u32) -> bool {
-        self.width != 0 && self.height != 0
+        self.width != 0
+            && self.height != 0
             && self.x.checked_add(self.width).is_some_and(|v| v <= width)
             && self.y.checked_add(self.height).is_some_and(|v| v <= height)
     }
-    pub fn words(self) -> [u32; 4] { [self.x, self.y, self.width, self.height] }
+    pub fn words(self) -> [u32; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
 }
 /// Exact byte comparison of retained pixels, producing conservative dirty
 /// tiles. No hashes, pixel copies or retained references; padding is ignored.
 pub fn image_damage(previous: Option<&Image>, next: &Image) -> Vec<DamageRect> {
-    image_damage_impl::<false>(previous,next).expect("infallible damage path")
+    try_image_damage(previous, next).expect("image damage")
 }
-/// Same tile damage and merge policy, with recoverable metadata exhaustion.
-pub fn try_image_damage(previous:Option<&Image>,next:&Image)->Result<Vec<DamageRect>> {
-    image_damage_impl::<true>(previous,next)
-}
-fn push_damage<const FALLIBLE:bool>(damage:&mut Vec<DamageRect>,rect:DamageRect)->Result<()> {
-    if FALLIBLE {damage.try_reserve(1).map_err(|_|Error::NoSpace)?;}
-    damage.push(rect);Ok(())
-}
-fn image_damage_impl<const FALLIBLE:bool>(previous:Option<&Image>,next:&Image)->Result<Vec<DamageRect>> {
-    let full = DamageRect { x: 0, y: 0, width: next.width(), height: next.height() };
-    if full.width == 0 || full.height == 0 { return Ok(Vec::new()); }
-    let Some(previous) = previous.filter(|p| p.width() == next.width()
-        && p.height() == next.height() && p.format() == next.format()) else {
-        if FALLIBLE {
-            let mut damage=Vec::new();damage.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;damage.push(full);return Ok(damage);
-        }
-        return Ok(alloc::vec![full]);
-    };
-    // Immutable readers of the same allocation and origin cannot differ.
-    // Compare view geometry above and origin here: different crops of one
-    // retained frame may contain different pixels and still need comparison.
-    if Arc::ptr_eq(&previous.frame, &next.frame)
-        && previous.bytes().as_ptr() == next.bytes().as_ptr() {
-        return Ok(Vec::new());
-    }
-    let mut damage = Vec::new();
-    for y in (0..full.height).step_by(32) {
-        let height = 32.min(full.height - y);
-        let mut run = None;
-        for x in (0..full.width).step_by(32) {
-            let width = 32.min(full.width - x);
-            let changed = (y..y+height).any(|row| {
-                let a = row as usize * previous.stride() + x as usize * 4;
-                let b = row as usize * next.stride() + x as usize * 4;
-                previous.bytes()[a..a + width as usize * 4] != next.bytes()[b..b + width as usize * 4]
-            });
-            if changed { run.get_or_insert(x); }
-            if !changed || x + width == full.width {
-                if let Some(start) = run.take() {
-                    let end = if changed { x + width } else { x };
-                    push_damage::<FALLIBLE>(&mut damage,DamageRect { x: start, y, width: end - start, height })?;
-                }
-            }
-        }
-    }
-    // Merge exactly adjacent runs vertically; never bridge an undamaged tile.
-    damage.sort_unstable_by_key(|r| (r.x,r.width,r.y));
-    damage.dedup_by(|next, previous| {
-        if next.x==previous.x && next.width==previous.width && previous.y+previous.height==next.y {
-            previous.height+=next.height;
-            true
-        } else {false}
-    });
-    damage.sort_unstable_by_key(|r| (r.y,r.x));
-    Ok(damage)
+
+pub fn try_image_damage(previous: Option<&Image>, next: &Image) -> Result<Vec<DamageRect>> {
+    ffi::image_damage(previous.map_or(0, Image::handle), next.handle())
 }

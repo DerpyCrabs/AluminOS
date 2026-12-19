@@ -1,0 +1,159 @@
+import state.{ World, WwsRequest };
+import wire.{ WwsResult, err, ok, copy, ptr, read, get, word, zero, sa_len, min, text_out, digits, stringify,
+    swap16 };
+import tables.{ WwsAdapter };
+import overlap.{ status, error_of };
+import data.{ deadline };
+import names.{ Directory };
+
+pub linear struct Registry { pub w: World, pub names: Directory }
+impl Registry {
+    pub fn new() -> Registry { return Registry { w: World.new(), names: Directory.new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Registry { w, names } = move self;
+        (move w).dispose();
+        (move names).dispose();
+    }
+}
+pub fn configure(inout t: Registry, input: WwsAdapter, online: bool) -> WwsResult {
+    var a = input;
+    if !a.present { a = WwsAdapter { ..default }; }
+    if a.prefix > 32 { return err(87); }
+    if !a.has_dns && a.has_gateway { a.has_dns = true; a.dns = if a.gateway == 0x0a000202 { 0x0a000203u32 } else { a.gateway }; }
+    if !a.has_dns { a.dns = 0; }
+    if !a.has_gateway { a.gateway = 0; }
+    t.w.online = online;
+    let old = t.w.config;
+    if a.ip != old.ip || a.prefix != old.prefix || a.gateway != old.gateway || a.dns != old.dns ||
+    a.present != old.present || a.has_gateway != old.has_gateway || a.has_dns != old.has_dns {
+        t.w.config = a; t.w.generation += 1; t.names.changed(t.w);
+    }
+    return ok(t.w.generation);
+}
+pub fn associate(inout w: World, pid: u32, h: u64, q: u64, key: u64) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(6); };
+    if q == 0 || w.sockets.at[i].m.queue != 0 { return err(6); }
+    w.sockets.at[i].m.queue = q; w.sockets.at[i].m.key = key; return ok(0);
+}
+pub fn modes(inout w: World, pid: u32, h: u64, flags: u32) -> WwsResult {
+    if flags > 3 { return err(87); }
+    let Some(i) = w.find(pid, h) else { return err(6); };
+    w.sockets.at[i].m.modes |= flags; return ok(0);
+}
+pub fn result(w: World, pid: u32, h: u64, over: u64, internal: u64, high: u64) -> WwsResult {
+    if over < 65536 || over > u64.MAX - 32 { return err(10014); }
+    if w.find(pid, h) == None { return err(10038); }
+    if internal == 0 { return ok(high & 0xffffffff); }
+    return err(error_of(internal));
+}
+pub fn message(b: Slice[u8], base: u64, inout r: WwsRequest) -> WwsResult {
+    if b.len() < 56 || base < 65536 || base > u64.MAX - 56 { return err(10014); }
+    let n = get(b, 8);
+    r.message = base; r.flags = get(b, 48); r.sender_len = base + 8; r.remote = n;
+    r.sender = if n != 0 && n <= 0x7fffffff { read(b, 0, 8) } else { 0u64 };
+    r.output = read(b, 16, 8);
+    return ok(get(b, 24) as u64);
+}
+// Copy actions reference offsets within the claimed byte block. Literal writes carry the value inline.
+@repr(C)
+pub struct WwsWrite {
+    pub destination: u64 = 0, pub offset: usize = 0, pub length: usize = 0, pub literal: bool = false, pub value: u64 = 0
+}
+fn literal(p: u64, v: u64, n: usize) -> WwsWrite { return WwsWrite { destination: p, value: v, length: n, literal: true, ..default }; }
+pub fn write_action(w: World, ticket: u64, index: usize) -> WwsWrite {
+    for i in 0usize..w.ops.len() {
+        let op = w.ops.at[i]; let c = op.result; let r = op.r;
+        if c.ticket != ticket || !op.claimed || c.retired { continue; }
+        var k = index;
+        if c.size > 0 && r.kind == 1 {
+            let n = r.length as usize;
+            let size = (c.size - n) / 2;
+            if c.bytes > 0 {
+                if k == 0 { return WwsWrite { destination: r.output, length: c.bytes as usize, ..default }; }
+                k -= 1;
+            }
+            if k == 0 { return WwsWrite { destination: r.output + n as u64, offset: n, length: size, ..default }; }
+            if k == 1 { return WwsWrite { destination: r.output + n as u64 + r.local as u64, offset: n + size, length: size, ..default }; }
+            k -= 2;
+        }
+        if r.kind == 4 && (c.error == 0 || c.error == 10040) {
+            let limit = if c.error == 10040 { r.length as usize } else { c.bytes as usize };
+            let b = op.spans.as_slice(); var at = 0usize;
+            if b.len() == 0 && limit > 0 {
+                if k == 0 { return WwsWrite { destination: r.output, length: limit, ..default }; }
+                k -= 1;
+            }
+            for j in 0usize..(b.len() / 16) {
+                let take = min(limit - at, get(b, j * 16) as usize);
+                if take == 0 { continue; }
+                if k == 0 { return WwsWrite { destination: read(b, j * 16 + 8, 8), offset: at, length: take, ..default }; }
+                k -= 1; at += take;
+            }
+            if r.sender != 0 {
+                let size = c.size - r.length as usize;
+                if k == 0 { return WwsWrite { destination: r.sender, offset: r.length as usize, length: size, ..default }; }
+                if k == 1 { return literal(r.sender_len, size as u64, 4); }
+                k -= 2;
+            }
+            if r.message != 0 && c.error == 0 {
+                if k == 0 { return literal(r.message + 32, 0, 4); }
+                if k == 1 { return literal(r.message + 48, 0, 4); }
+                k -= 2;
+            }
+        }
+        if k == 0 { return literal(r.over + 8, c.bytes as u64, 8); }
+        if k == 1 { return literal(r.over, c.status, 8); }
+    }
+    return WwsWrite { ..default };
+}
+pub fn wait_io(w: World, pid: u32, h: u64, send: bool, start: u64, now: u64, partial: usize) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let o = w.sockets.at[i].m.options;
+    let end = deadline(start, if send { o.send_ms } else { o.recv_ms });
+    if o.nonblock || now >= end {
+        if partial > 0 { return ok(partial as u64); }
+        return err(if o.nonblock { 10035u32 } else { 10060u32 });
+    }
+    return WwsResult { value: if end - now > 10 { 10u64 } else { end - now }, error: 997 };
+}
+pub fn nameinfo(sa: Slice[u8], wide: bool, host: MutSlice[u8], svc: MutSlice[u8]) -> WwsResult {
+    var tmp = [0u8; 96];
+    let r = stringify(sa, wide, false, tmp.as_mut_slice());
+    if r.error != 0 { return r; }
+    if host.len() > 0 {
+        let n = (r.value as usize) * (if wide { 2usize } else { 1usize });
+        if host.len() < n { return err(10014); } copy(host, 0, tmp[..n]);
+    }
+    if svc.len() > 0 {
+        let n = digits(tmp.as_mut_slice(), swap16(read(sa, 2, 2) as u16) as u32, 10);
+        let v = text_out(tmp[..n], wide, svc, 10014); if v.error != 0 { return v; }
+    }
+    return ok(0);
+}
+pub fn name_provider(namespace: u32, cls: Slice[u8], has_name: bool, size: u32) -> WwsResult {
+    if size < 120 { return err(10014); }
+    if namespace == 15 || (namespace == 0 && cls.len() >= 16 && read(cls, 0, 8) == 0x4a43b5c90037e515 && read(cls, 8, 8) == 0x39d27aa8488bdaba) { return ok(3); }
+    if (namespace == 0 || namespace == 12) && has_name { return ok(2); }
+    return err(10109);
+}
+pub fn get_accept(b: Slice[u8], base: u64, rx: u32, a: u32, z: u32, out: MutSlice[u8]) -> WwsResult {
+    let start = rx as usize; let end = start + a as usize;
+    if end + z as usize > b.len() || a < 2 || z < 2 || out.len() < 32 || base > u64.MAX - end as u64 { return err(10014); }
+    zero(out, 32); ptr(out, 0, base + start as u64); ptr(out, 16, base + end as u64);
+    word(out, 8, min(a as usize, sa_len(read(b, start, 2) as u32)) as u32);
+    word(out, 24, min(z as usize, sa_len(read(b, end, 2) as u32)) as u32);
+    return ok(32);
+}
+pub fn completion_entries(items: Slice[u64], apc: bool, b: MutSlice[u8]) -> WwsResult {
+    if b.len() < 32 || items.len() % 4 != 0 { return err(87); }
+    if apc { return err(192); }
+    let n = min(items.len() / 4, b.len() / 32);
+    for i in 0usize..n {
+        let at = i * 32;
+        ptr(b, at, items[i * 4]);
+        ptr(b, at + 8, items[i * 4 + 1]);
+        ptr(b, at + 16, items[i * 4 + 2]);
+        word(b, at + 24, (items[i * 4 + 3] & 0xffffffff) as u32);
+    }
+    return ok(n as u64);
+}

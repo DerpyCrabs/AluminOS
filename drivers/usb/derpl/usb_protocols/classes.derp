@@ -1,0 +1,240 @@
+import configuration.{ UsbRecord };
+import wire.{ le, fits, BOUNDS, DESC, UNSUP };
+
+@repr(C)
+pub struct UsbChannel { pub number: u8, pub protocol: u8, pub boot: bool, pub endpoint: u8,
+    pub packet: u16, pub interval: u8, pub descriptor_bytes: u16 }
+@repr(C)
+pub struct UsbCount { pub error: u32 = 0u32, pub count: usize = 0usize }
+
+fn length(b: Slice[u8], records: Slice[UsbRecord], owner: u16) -> usize
+ensures(result <= 65536usize) {
+    var found = 65536usize;
+    for i in 0usize..records.len() invariant(found <= 65536usize) {
+        let r = records[i];
+        if r.owner != owner || r.kind != 33 { continue; }
+        let at = r.offset as usize;
+        let n = r.length as usize;
+        if n < 9 || !fits(at, n, b.len()) || n != 6 + 3 * (b[at + 5] as usize) { return 65536; }
+        var pos = at + 6;
+        while pos < at + n invariant(pos <= at + n && found <= 65536usize) {
+            if at + n - pos < 3 { return 65536; }
+            if b[pos] == 34 {
+                if found != 65536 { return 65536; }
+                found = le(b, pos + 1) as usize;
+            }
+            pos += 3;
+        }
+    }
+    return found;
+}
+
+// Supply exactly the records returned by usb_config for b. Hub and single
+// mode require exactly one channel. Use the configuration value from UsbConfig.
+pub fn usb_channels(b: Slice[u8], records: Slice[UsbRecord], hub: bool, single: bool, out: MutSlice[UsbChannel]) -> UsbCount
+ensures(result.error != 0u32 || (result.count > 0usize && result.count <= out.len() && (!(single || hub) || result.count == 1usize))) {
+    let bad = UsbCount { error: UNSUP, ..default };
+    var n = 0usize;
+    for i in 0usize..records.len() invariant(n <= out.len()) {
+        let r = records[i];
+        if r.kind != 4 || r.alternate != 0 { continue; }
+        if hub {
+            if r.class != 9 { continue; }
+            if r.subclass != 0 || r.protocol > 3 || r.count != 1 { return bad; }
+        } else if r.class != 3 || !((r.subclass == 1 && (r.protocol == 1 || r.protocol == 2)) || (r.subclass == 0 && r.protocol == 0)) { continue; }
+        var ep = UsbRecord { ..default };
+        for j in i + 1..records.len() {
+            let item = records[j];
+            if item.kind == 4 { break; }
+            if item.kind != 5 || item.address < 128 { continue; }
+            if ep.address != 0 { return bad; }
+            ep = item;
+        }
+        if ep.address == 0 {
+            if hub { return bad; }
+            continue;
+        }
+        if ep.transfer != 3 || ep.packet > 64 || ep.transactions != 1 { return bad; }
+        let bytes = if hub { 0usize } else { length(b, records, r.offset) };
+        if bytes == 65536 { return UsbCount { error: DESC, ..default }; }
+        if (!hub && bytes == 0) || bytes > 1024 { return bad; }
+        if n >= out.len() { return UsbCount { error: BOUNDS, ..default }; }
+        out[n] = UsbChannel { number: r.number, protocol: r.protocol, boot: r.subclass == 1, endpoint: ep.address, packet: ep.packet, interval: ep.interval, descriptor_bytes: bytes as u16 };
+        n += 1;
+    }
+    if n == 0 || ((hub || single) && n != 1) { return bad; }
+    return UsbCount { count: n, ..default };
+}
+
+// Values 254 and 255 distinguish malformed intervals from unknown speeds.
+pub fn usb_interval(speed: u8, interval: u8) -> u8
+ensures((interval == 0u8) == (result == 254u8))
+ensures(result < 16u8 || result >= 254u8) {
+    if interval == 0 { return 254; }
+    if speed == 1 || speed == 2 {
+        var v = 3u8;
+        for i in 1u8..8u8 invariant(v <= 10u8) { if (interval >> i) != 0 { v = i + 3; } }
+        return v;
+    }
+    if speed >= 3 && speed <= 5 && interval <= 16 { return interval - 1; }
+    return 255;
+}
+
+@repr(C)
+pub struct UsbPipes { pub error: u32 = 0u32, pub command: u8 = 0u8, pub status: u8 = 0u8,
+    pub input: u8 = 0u8, pub output: u8 = 0u8, pub streams: u16 = 0u16 }
+
+fn pair(records: Slice[UsbRecord], owner: u16) -> UsbPipes
+ensures(result.error == DESC || result.error == UNSUP || (result.error == 0u32 && result.input >= 128u8 && result.output != 0u8 && result.output < 128u8 && result.command == 0u8)) {
+    var p = UsbPipes { ..default };
+    var invalid = false;
+    for j in 0usize..records.len() invariant(p.output < 128u8 && (p.input == 0u8 || p.input >= 128u8)) {
+        let e = records[j];
+        if e.kind != 5 || e.owner != owner { continue; }
+        if e.address >= 128 { p.input = e.address; } else { p.output = e.address; }
+        if e.attributes != 2 || e.transactions != 1 || (e.companion && e.flags != 0) { invalid = true; }
+    }
+    if p.input == 0 || p.output == 0 { p.error = DESC; } else if invalid { p.error = UNSUP; }
+    return p;
+}
+
+fn uas_pipes(b: Slice[u8], records: Slice[UsbRecord], owner: u16) -> UsbPipes
+ensures(result.error != 0u32 || (result.command != 0u8 && result.input >= 128u8 && result.output != 0u8 && result.status >= 128u8)) {
+    let bad = UsbPipes { error: DESC, ..default };
+    let reject = UsbPipes { error: UNSUP, ..default };
+    var pipes = [UsbRecord { ..default }; 4];
+    var last = UsbRecord { ..default };
+    for j in 0usize..records.len() {
+        let d = records[j];
+        if d.owner != owner { continue; }
+        if d.kind == 5 { last = d; }
+        if d.kind != 36 { continue; }
+        let at = d.offset as usize;
+        if d.length != 4 || !fits(at, 4, b.len()) || b[at + 2] < 1 || b[at + 2] > 4 || b[at + 3] != 0 || last.address == 0 { return bad; }
+        let idx = (b[at + 2] as usize) - 1;
+        if pipes[idx].address != 0 { return bad; }
+        for k in 0usize..4usize { if pipes[k].address == last.address { return bad; } }
+        pipes[idx] = last;
+    }
+    if pipes[0].address == 0 || pipes[0].address >= 128 || pipes[1].address < 128 || pipes[2].address < 128 || pipes[3].address == 0 || pipes[3].address >= 128 { return bad; }
+    var high = true;
+    var super_speed = true;
+    for k in 0usize..4usize {
+        let e = pipes[k];
+        if e.packet != 512 || e.companion { high = false; }
+        if e.packet != 1024 || !e.companion { super_speed = false; }
+    }
+    if !high && !super_speed { return reject; }
+    for k in 0usize..4usize {
+        if pipes[k].attributes != 2 || pipes[k].transactions != 1 { return reject; }
+    }
+    var streams = 0u16;
+    if super_speed {
+        if pipes[0].flags != 0 { return bad; }
+        streams = 65535;
+        for k in 1usize..4usize {
+            let f = pipes[k].flags;
+            if f == 0 || f > 16 || pipes[k].bytes_per_interval != 0 { return bad; }
+            let n = 1u32 << (f as u32);
+            if n < streams as u32 { streams = n as u16; }
+        }
+    }
+    return UsbPipes { command: pipes[0].address, status: pipes[1].address, input: pipes[2].address, output: pipes[3].address, streams: streams, ..default };
+}
+
+pub fn usb_storage(b: Slice[u8], records: Slice[UsbRecord], number: u8, alt: u8, uas: bool) -> UsbPipes
+ensures(result.error != 0u32 || (result.input >= 128u8 && result.output != 0u8 && (uas || (alt == 0u8 && result.command == 0u8)))) {
+    for i in 0usize..records.len() {
+        let r = records[i];
+        if r.kind != 4 || r.number != number || r.alternate != alt || r.class != 8 || r.subclass != 6 { continue; }
+        if uas && r.protocol == 98 && r.count == 4 { return uas_pipes(b, records, r.offset); }
+        if !uas && alt == 0 && r.protocol == 80 && r.count == 2 { return pair(records, r.offset); }
+    }
+    return UsbPipes { error: UNSUP, ..default };
+}
+
+fn network(b: Slice[u8], rs: Slice[UsbRecord], r: UsbRecord, cdc: bool) -> u32
+ensures(result == 0u32 || result == DESC || result == UNSUP) {
+    if r.count != 1 { return DESC; }
+    var header = false;
+    var data = 256usize;
+    var ether = false;
+    var call = 256usize;
+    var acm = false;
+    for i in 0usize..rs.len() {
+        let d = rs[i];
+        if d.owner != r.offset { continue; }
+        if d.kind == 5 && (d.address < 128 || d.attributes != 3 || d.transactions != 1 || d.packet < 8) { return DESC; }
+        if d.kind != 36 { continue; }
+        let at = d.offset as usize;
+        let n = d.length as usize;
+        if n < 3 || !fits(at, n, b.len()) { return DESC; }
+        let kind = b[at + 2];
+        if kind == 0 {
+            if header || n != 5 || b[at + 4] != 1 { return DESC; }
+            header = true;
+        } else if kind == 6 {
+            if data != 256 || n != 5 || b[at + 3] != r.number || b[at + 4] == r.number { return DESC; }
+            data = b[at + 4] as usize;
+        } else if kind == 15 {
+            if ether || n != 13 || b[at + 3] == 0 { return DESC; }
+            if le(b, at + 8) < 1514 { return UNSUP; }
+            ether = true;
+        } else if kind == 1 && !cdc {
+            if call != 256 || n != 5 { return DESC; }
+            call = b[at + 4] as usize;
+        } else if kind == 2 && !cdc {
+            if acm || n != 4 { return DESC; }
+            acm = true;
+        } else { return UNSUP; }
+    }
+    if !header || data == 256 || (call != 256 && call != data) { return DESC; }
+    var idle = false;
+    var active = 0u16;
+    for j in 0usize..rs.len() {
+        let d = rs[j];
+        if d.kind != 4 || d.number as usize != data { continue; }
+        if (d.alternate == 0 || d.count == 2) && (d.class != 10 || d.subclass != 0 || d.protocol != 0) { return DESC; }
+        if d.alternate == 0 {
+            if cdc && d.count != 0 { return DESC; }
+            idle = true;
+        }
+        if d.count == 2 {
+            if active != 0 || cdc != (d.alternate != 0) { return DESC; }
+            active = d.offset;
+        }
+    }
+    if !idle || active == 0 || (!cdc && ether) { return DESC; }
+    let p = pair(rs, active);
+    if p.error != 0 { return p.error; }
+    if cdc && !ether { return DESC; }
+    return 0;
+}
+
+@repr(C)
+pub struct UsbChoice { pub error: u32 = 0u32, pub value: u8 = 0u8, pub mode: u8 = 0u8, pub done: bool = false }
+
+// Feed validated configurations in device order, starting with zero state.
+// Policy and mode are 0 auto/none, 1 CDC, 2 RNDIS. Retain the first value
+// until a preferred mode is admitted. Stop at done or the first error.
+pub fn usb_choose(first: UsbChoice, b: Slice[u8], rs: Slice[UsbRecord], policy: u8, last: bool) -> UsbChoice
+ensures(!first.done || result.done) {
+    if first.done || first.error != 0 { return first; }
+    if b.len() < 9 || policy > 2 { return UsbChoice { error: BOUNDS, ..default }; }
+    var c = first;
+    if first.value == 0 { c.value = b[5]; }
+    for i in 0usize..rs.len() {
+        let r = rs[i];
+        if r.kind != 4 || r.alternate != 0 || r.class != 2 { continue; }
+        let cdc = r.subclass == 6 && r.protocol == 0;
+        if !cdc && !(r.subclass == 2 && r.protocol == 255) { continue; }
+        let error = network(b, rs, r, cdc);
+        if error != 0 { return UsbChoice { error: error, ..default }; }
+        let mode = if cdc { 1u8 } else { 2u8 };
+        if mode == policy || (policy == 0 && cdc) { return UsbChoice { value: b[5], mode: mode, done: true, ..default }; }
+        if first.value == 0 { c.mode = mode; break; }
+    }
+    if last && c.mode != 0 && policy != 0 && c.mode != policy { c.error = UNSUP; }
+    c.done = last;
+    return c;
+}

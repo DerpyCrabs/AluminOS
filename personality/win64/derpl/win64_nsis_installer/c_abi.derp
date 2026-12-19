@@ -1,0 +1,180 @@
+import plan.{ install, downloads, package };
+import manifest.{ manifest };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.sync.{ LinearOrderedMutex };
+import std.core.storage.{ replace };
+import storage.{ Archive, Entry, Stream, OOM, INVALID, FILE };
+import pe.{ Image, classify };
+import nsis.{ extract };
+import zip.{ unzip, crc32 };
+import deflate.{ inflate, zlib };
+import lzma.{ lzma };
+import bzip.{ bzip };
+import strings.{ Variables, expand };
+
+// A successful call owns one handle until wns_close. Inputs may be
+// released immediately. Entry spans index the handle's immutable bytes.
+// On error the handle is zero. CRC errors carry both sums, and method
+// errors carry the ZIP method in actual.
+@repr(C)
+pub struct WnsResult {
+    pub error: u32 = 0,
+    pub expected: u32 = 0,
+    pub actual: u32 = 0,
+    pub steam: u32 = 0,
+    pub handle: u64 = 0,
+    pub count: usize = 0,
+}
+pub linear struct Session { pub id: u64, archive: Archive }
+impl Session {
+    pub fn dispose(own self) can(Alloc) {
+        let Session { id: _, archive } = move self;
+        (move archive).dispose();
+    }
+}
+linear struct Pool { serial: u64, sessions: LinearVec[Session] }
+impl Pool {
+    pub fn dispose(own self) can(Alloc) {
+        let Pool { serial: _, sessions } = move self;
+        (move sessions).dispose();
+    }
+    fn find(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.sessions.len() {
+            if self.sessions.at[i].id == id { return Some(i); }
+        }
+        return None;
+    }
+}
+static POOL: LinearOrderedMutex[Pool, 1] = LinearOrderedMutex::[Pool, 1].new(Pool { serial: 0, sessions: LinearVec::[Session].new() });
+
+// Decoding happens outside the lock. The table owns only completed results.
+fn finish(inout a: Archive, r: Result[(), u32]) -> WnsResult can(Alloc, LockLevel <= 1) {
+    if let Err(e) = r { return WnsResult { error: e, expected: a.expected, actual: a.actual, ..default }; }
+    return POOL.with::[WnsResult](|inout pool| {
+            let failed = WnsResult { error: OOM, ..default };
+            if pool.serial == u64.MAX { return failed; }
+            pool.serial += 1;
+            let result = WnsResult { handle: pool.serial, count: a.items.len(), steam: if a.steam { 1u32 } else { 0u32 }, ..default };
+            let owned = replace(inout a, Archive.new());
+            try pool.sessions.push_or_dispose(Session { id: pool.serial, archive: move owned }) else |e| return failed;
+            return result;
+        });
+}
+@export("C")
+pub fn wns_close(id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[u32](|inout pool| {
+            let i = pool.find(id) ?? return INVALID;
+            let session = pool.sessions.swap_remove(i) ?? return INVALID;
+            (move session).dispose();
+            if pool.sessions.len() == 0 {
+                let empty = replace(inout pool.sessions, LinearVec::[Session].new());
+                (move empty).dispose();
+            }
+            return 0u32;
+        });
+}
+// An invalid index or stale handle returns kind zero.
+@export("C")
+pub fn wns_entry(id: u64, index: usize) -> Entry can(LockLevel <= 1) {
+    return POOL.with::[Entry](|inout pool| {
+            let i = pool.find(id) ?? return Entry.new(0);
+            return pool.sessions.at[i].archive.items.get_or(index, Entry.new(0));
+        });
+}
+@export("C")
+pub fn wns_read(id: u64, offset: usize, dst: MutSlice[u8]) -> u32 can(LockLevel <= 1) {
+    return POOL.with::[u32](|inout pool| {
+            let i = pool.find(id) ?? return INVALID;
+            return read(pool.sessions.at[i].archive, offset, dst);
+        });
+}
+// Kinds are unknown (0), PE64 (1), PE32 NSIS (2), and other PE32 (3).
+@export("C")
+pub fn wns_classify(src: Slice[u8]) -> Image { return classify(src); }
+@export("C")
+pub fn wns_crc32(src: Slice[u8]) -> u32 { return crc32(src); }
+// With script zero, collect all distinct file operands. With script one,
+// follow selected sections in entry order and include their actions.
+@export("C")
+pub fn wns_nsis(src: Slice[u8], limit: usize, script: u32) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var a = Archive.new();
+    defer (move a).dispose();
+    let r = extract(src, limit, script != 0, inout a);
+    return finish(inout a, r);
+}
+@export("C")
+pub fn wns_zip(src: Slice[u8], limit: usize) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var a = Archive.new();
+    defer (move a).dispose();
+    let r = unzip(src, limit, inout a);
+    return finish(inout a, r);
+}
+// Codecs are raw DEFLATE (1), zlib (2), LZMA1 with properties (3),
+// and bzip2 (4). The single entry holds decoded bytes in data.
+@export("C")
+pub fn wns_decode(codec: u32, src: Slice[u8], limit: usize) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var out = Stream.new(limit);
+    defer (move out).dispose();
+    let r = match codec {
+        1u32 => inflate(src, inout out),
+        2u32 => zlib(src, inout out),
+        3u32 => lzma(src, inout out),
+        4u32 => bzip(src, inout out),
+        _ => Err(INVALID),
+    };
+    if let Err(e) = r { return WnsResult { error: e, ..default }; }
+    var a = Archive.new();
+    defer (move a).dispose();
+    let done = a.record(FILE, "", out.bytes.as_slice());
+    return finish(inout a, done);
+}
+fn read(a: Archive, offset: usize, dst: MutSlice[u8]) -> u32 {
+    let bytes = a.pool.as_slice();
+    if offset > bytes.len() || dst.len() > bytes.len() - offset { return INVALID; }
+    for j in 0usize..dst.len() { dst[j] = bytes[offset + j]; }
+    return 0;
+}
+// Apply actions in order. A FAIL entry ends the plan after earlier writes.
+// For Steam, pass the manifest response to wns_manifest with plan one.
+@export("C")
+pub fn wns_install(path: Slice[u8], src: Slice[u8], script: u32) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var a = Archive.new();
+    defer (move a).dispose();
+    let r = install(path, src, script != 0, inout a);
+    return finish(inout a, r);
+}
+// Plan zero yields VERSION then PACKAGE entries. Plan one schedules
+// each package before the installed marker. Abort on any fetch, hash,
+// unpack or required write error. OPTIONAL and MARKER writes are best effort.
+@export("C")
+pub fn wns_manifest(src: Slice[u8], plan: u32) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var a = Archive.new();
+    defer (move a).dispose();
+    let r = if plan != 0 { downloads(src, inout a) } else { manifest(src, inout a) };
+    return finish(inout a, r);
+}
+// Pass the bytes from one FETCH and its extra field as the expected SHA-256.
+@export("C")
+pub fn wns_package(src: Slice[u8], digest: Slice[u8]) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var a = Archive.new();
+    defer (move a).dispose();
+    let r = package(src, digest, inout a);
+    return finish(inout a, r);
+}
+fn expanded(src: Slice[u8], install_dir: Slice[u8], exe_dir: Slice[u8], inout a: Archive) -> Result[(), u32] can(Alloc) {
+    var vars = Variables.new();
+    defer (move vars).dispose();
+    try vars.set(21, install_dir);
+    try vars.set(23, exe_dir);
+    var out = Vec::[u8].new();
+    defer (move out).dispose();
+    try expand(src, vars, inout out);
+    return a.record(FILE, "", out.as_slice());
+}
+@export("C")
+pub fn wns_expand(src: Slice[u8], install_dir: Slice[u8], exe_dir: Slice[u8]) -> WnsResult can(Alloc, LockLevel <= 1) {
+    var a = Archive.new();
+    defer (move a).dispose();
+    let r = expanded(src, install_dir, exe_dir, inout a);
+    return finish(inout a, r);
+}

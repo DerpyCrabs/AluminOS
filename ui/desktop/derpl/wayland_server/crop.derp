@@ -1,0 +1,75 @@
+import state.{ Client, Crop, Image };
+import wire.{ Kind, Request };
+
+// The extension object holds pending state. A surface keeps its last
+// committed copy even when the extension is destroyed and recreated.
+pub fn crop(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if m.kind == Kind.CropManager {
+        if r.op == 0 { return c.remove(i); }
+        let s = c.lookup(r.b, Kind.Surface) ?? return c.bad();
+        let surface = c.objects.at[s].m;
+        if surface.crop_key != 0 { return c.fail(m.id, 0, "crop already exists"); }
+        let j = c.add(r.a, Kind.Crop, 1, surface.key) ?? return false;
+        c.objects.at[s].m.crop_key = c.objects.at[j].m.key;
+        return true;
+    }
+    if r.op == 0 {
+        if let Some(s) = c.index(m.link) { c.objects.at[s].m.crop_key = 0; }
+        return c.remove(i);
+    }
+    let _ = c.index(m.link) ?? return c.fail(m.id, 3, "surface destroyed");
+    var a = m.view.crop;
+    if r.op == 1 {
+        let x = r.a as i32;
+        let y = r.b as i32;
+        let w = r.c as i32;
+        let h = r.d as i32;
+        if x == -256 && y == -256 && w == -256 && h == -256 {
+            a.x = 0;
+            a.y = 0;
+            a.w = 0;
+            a.h = 0;
+        } else {
+            if x < 0 || y < 0 || w <= 0 || h <= 0 { return c.fail(m.id, 0, "invalid source"); }
+            a.x = x;
+            a.y = y;
+            a.w = w;
+            a.h = h;
+        }
+    } else {
+        let w = r.a as i32;
+        let h = r.b as i32;
+        if w == -1 && h == -1 {
+            a.dw = 0;
+            a.dh = 0;
+        } else {
+            if w <= 0 || h <= 0 { return c.fail(m.id, 0, "invalid destination"); }
+            a.dw = w;
+            a.dh = h;
+        }
+    }
+    c.objects.at[i].m.view.crop = a;
+    return true;
+}
+
+pub fn latch(inout c: Client, s: usize, image: Image) -> bool can(Alloc) {
+    let m = c.objects.at[s].m;
+    var a = Crop { ..default };
+    if m.crop_key != 0 {
+        let i = c.index(m.crop_key) ?? return c.bad();
+        let obj = c.objects.at[i].m;
+        a = obj.view.crop;
+        if a.dw == 0 && (a.w % 256 != 0 || a.h % 256 != 0) { return c.fail(obj.id, 1, "fractional size"); }
+        if image.token != 0 && a.w != 0 {
+            let swap = m.view.transform % 2 != 0;
+            let w = if swap { image.height } else { image.width };
+            let h = if swap { image.width } else { image.height };
+            if (a.x as u64) + (a.w as u64) > ((w / m.view.scale) as u64) * 256 || (a.y as u64) + (a.h as u64) > ((h / m.view.scale) as u64) * 256 {
+                return c.fail(obj.id, 2, "source outside image");
+            }
+        }
+    }
+    c.objects.at[s].m.view.crop = a;
+    return true;
+}

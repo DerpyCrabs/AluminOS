@@ -1,4 +1,5 @@
-import lib.{ ChunkedSlab };
+import lib.{ ChunkedSlab, ChunkedVec, LinearChunkedSlab };
+import hash.{ ChunkedHashTable };
 import math.{ CHUNK_SIZE, MAX_CHUNKS, chunk_of, slot_of, compose_index, pack_tag, unpack_index, unpack_serial, tag_valid_shape, hash_home, hash_probe, hash_next_cap, hash_should_grow };
 
 struct Item {
@@ -75,4 +76,84 @@ fn test_dynamic_growth_across_many_chunks() {
     slab.clear_and_free();
     assert_eq(slab.len(), 0usize);
     assert_eq(slab.chunk_count(), 0usize);
+    (move slab).dispose();
+}
+
+@test
+fn hash_collisions_compaction_and_growth() {
+    var map = ChunkedHashTable::[u64].new(64usize);
+    assert(!map.insert(0u64, 1u64));
+    assert_eq(map.capacity(), 0usize);
+    // All keys start in bucket 63 and wrap around.
+    for i in 0usize..45usize {
+        assert(map.insert(63u64 + (i as u64) * 64u64, i as u64));
+    }
+    for i in 0usize..32usize {
+        assert_eq(map.remove(63u64 + (i as u64) * 64u64), Some(i as u64));
+    }
+    assert_eq(map.get(63u64), None);
+    assert_eq(map.get(2111u64), Some(32u64));
+    assert(map.insert(63u64, 1u64));
+    assert_eq(map.capacity(), 64usize);
+    assert_eq(map.remove(63u64), Some(1u64));
+    assert(!map.insert(2879u64, 999u64));
+    assert_eq(map.get(2879u64), Some(44u64));
+    for i in 45usize..200usize {
+        assert(map.insert(63u64 + (i as u64) * 64u64, i as u64));
+    }
+    assert_eq(map.capacity(), 256usize);
+    assert_eq(map.len(), 168usize);
+    for i in 32usize..200usize {
+        assert_eq(map.get(63u64 + (i as u64) * 64u64), Some(i as u64));
+    }
+    assert(map.with_mut(2111u64, |inout n| { n = 17u64; }));
+    assert_eq(map.get(2111u64), Some(17u64));
+    map.clear_and_free();
+    assert_eq(map.len(), 0usize);
+    assert_eq(map.capacity(), 0usize);
+    assert(map.insert(1u64, 1u64));
+    (move map).dispose();
+}
+
+@test
+fn vector_reuse_and_dispose() {
+    var vec = ChunkedVec::[u64].new();
+    for i in 0usize..550usize { assert(vec.push(i as u64)); }
+    assert(vec.set(512usize, 7u64));
+    assert_eq(vec.get(512usize), Some(7u64));
+    vec.clear_and_free();
+    assert_eq(vec.get(0usize), None);
+    assert(vec.push(1u64));
+    (move vec).dispose();
+}
+
+linear struct Token { tag: u64 }
+
+impl Token {
+    pub fn dispose(own self) {
+        let Token { tag: _ } = move self;
+    }
+}
+
+@test
+fn linear_slot_lifecycle() {
+    var slab = LinearChunkedSlab::[Token].new();
+    let first = slab.insert_with(|tag| Token { tag: tag });
+    assert(first != 0u64);
+    assert_eq(slab.with::[u64](first, |v| v.tag), Some(first));
+    match slab.remove(first) {
+        Some(token) => {
+            let Token { tag } = move token;
+            assert_eq(tag, first);
+        },
+        None => { assert(false); },
+    }
+    let second = slab.insert_with(|tag| Token { tag: tag });
+    assert(second != 0u64 && second != first);
+    assert(!slab.contains(first));
+    slab.clear_and_free();
+    let third = slab.insert_with(|tag| Token { tag: tag });
+    assert(third != 0u64 && third != first && third != second);
+    assert(!slab.contains(second));
+    (move slab).dispose();
 }

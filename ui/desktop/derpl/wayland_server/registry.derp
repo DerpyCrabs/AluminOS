@@ -1,0 +1,80 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ LinearVec };
+import server.{ Server };
+import state.{ Client };
+
+static ROOT: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+static LAST: AtomicU64 = AtomicU64.new(0u64);
+pub fn issue() -> u64 {
+    let n = LAST.load(Ordering.Relaxed);
+    if n == u64.MAX { return 0; }
+    LAST.store(n + 1, Ordering.Relaxed);
+    return n + 1;
+}
+
+// All allocations stored in ROOT are created, borrowed and freed under this lock.
+pub fn locked[T](failure: T, f: inout scoped fn(inout LinearVec[Server]) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return ROOT.with::[T](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[LinearVec[Server]](1);
+                if ptr_is_null(ptr as *mut u8) { return failure; }
+                trust(RawPtr) { *ptr = LinearVec::[Server].new(); }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut LinearVec[Server] };
+            let result = trust(RawPtr) { f(inout *p) };
+            if trust(RawPtr) { (*p).is_empty() } {
+                let owners = trust(RawPtr) { move *p };
+                address = 0;
+                free_typed::[LinearVec[Server]](p);
+                (move owners).dispose();
+            }
+            return result;
+        });
+}
+
+pub fn server[T](id: u64, failure: T, f: inout scoped fn(inout Server) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return locked::[T](failure, |inout list| {
+            for i in 0usize..list.len() { if list.at[i].id == id { return f(inout list.at[i]); } }
+            return failure;
+        });
+}
+
+pub fn client[T](h: u64, failure: T, f: inout scoped fn(inout Client) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return locked::[T](failure, |inout list| {
+            for i in 0usize..list.len() {
+                let found = list.at[i].find(h);
+                if let Some(j) = found { return f(inout list.at[i].clients.at[j]); }
+            }
+            return failure;
+        });
+}
+
+pub fn pair[T](h: u64, failure: T, f: inout scoped fn(inout Server, inout Client) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return locked::[T](failure, |inout list| {
+            for i in 0usize..list.len() {
+                let found = list.at[i].find(h);
+                if let Some(j) = found {
+                    var c = list.at[i].clients.swap_remove(j) ?? return failure;
+                    let result = f(inout list.at[i], inout c);
+                    let _ = list.at[i].clients.push_or_dispose(move c);
+                    return result;
+                }
+            }
+            return failure;
+        });
+}
+
+pub fn count(c: Client) -> usize {
+    var n = c.rights.len();
+    for j in c.output.head..c.output.packets.len() { if c.output.packets.as_slice()[j].give { n += 1; } }
+    return n;
+}
+
+pub fn collect(c: Client, out: MutSlice[u64], offset: usize) -> usize {
+    var n = offset;
+    for j in 0usize..c.rights.len() { out[n] = c.rights.as_slice()[j].fd; n += 1; }
+    for j in c.output.head..c.output.packets.len() { let p = c.output.packets.as_slice()[j]; if p.give { out[n] = p.fd; n += 1; } }
+    return n;
+}

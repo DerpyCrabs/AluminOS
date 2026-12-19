@@ -1,0 +1,170 @@
+import std.alloc.str.{ StrBuf };
+import std.core.hash.{ fnv1a_64 };
+import std.core.storage.{ MemErr };
+import index.{ Table, NONE };
+
+pub const TMPFS_DEV: u64 = 0x20;
+pub const TMPFS_ROOT_INO: u64 = 0x70000001;
+pub const S_IFDIR: u32 = 0x4000;
+pub const S_IFREG: u32 = 0x8000;
+pub const S_IFLNK: u32 = 0xa000;
+pub const PERMS: u32 = 0xfff;
+
+pub const ENOENT: i64 = -2;
+pub const EBADF: i64 = -9;
+pub const ENOMEM: i64 = -12;
+pub const EBUSY: i64 = -16;
+pub const EEXIST: i64 = -17;
+pub const EXDEV: i64 = -18;
+pub const ENOTDIR: i64 = -20;
+pub const EISDIR: i64 = -21;
+pub const EINVAL: i64 = -22;
+pub const ERANGE: i64 = -34;
+pub const ENOTEMPTY: i64 = -39;
+pub const ELOOP: i64 = -40;
+
+@repr(C)
+pub struct TmpfsTime { pub sec: i64, pub nsec: i64 }
+
+@repr(C)
+pub struct TmpfsStat {
+    pub dev: u64, pub ino: u64, pub nlink: u64,
+    pub mode: u32, pub uid: u32, pub gid: u32,
+    pub size: u64, pub blksize: u64, pub blocks: u64,
+    pub atime: TmpfsTime, pub mtime: TmpfsTime, pub ctime: TmpfsTime,
+}
+
+pub linear struct DirEntry { pub name: StrBuf, pub ino: u64 }
+impl DirEntry {
+    pub fn dispose(own self) can(Alloc) {
+        let DirEntry { name, ino: _ } = move self;
+        (move name).dispose();
+    }
+}
+
+pub linear struct InodeRecord {
+    pub meta: TmpfsStat,
+    pub parent: u64,
+    pub open_count: u64,
+    pub content_gen: u64,
+    pub target: StrBuf,
+    pub children: Table[DirEntry],
+}
+impl InodeRecord {
+    fn new(ino: u64, parent: u64, mode: u32, uid: u32, gid: u32, now: TmpfsTime, own target: StrBuf) -> InodeRecord {
+        let dir = (mode & 0xf000) == S_IFDIR;
+        let size = if dir { 4096u64 } else { target.len() as u64 };
+        let meta = TmpfsStat { dev: TMPFS_DEV, ino: ino, nlink: if dir { 2u64 } else { 1u64 }, mode: mode,
+            uid: uid, gid: gid, size: size, blksize: 4096, blocks: if dir { 8u64 } else { 0u64 },
+            atime: now, mtime: now, ctime: now };
+        return InodeRecord { meta: meta, parent: parent, open_count: 0, content_gen: 1, target: move target, children: Table::[DirEntry].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let InodeRecord { meta: _, parent: _, open_count: _, content_gen: _, target, children } = move self;
+        (move target).dispose();
+        (move children).dispose();
+    }
+    pub fn kind(self) -> u32 { return self.meta.mode & 0xf000; }
+    pub fn dtype(self) -> u8 { return (self.kind() >> 12) as u8; }
+    pub fn entry(self, name: Slice[u8]) -> usize {
+        var i = self.children.first(fnv1a_64(name));
+        while i != NONE {
+            if self.children.items.at[i].name.eq_slice(name) { return i; }
+            i = self.children.next(i);
+        }
+        return NONE;
+    }
+    pub fn touch(inout self, now: TmpfsTime) {
+        self.meta.mtime = now;
+        self.meta.ctime = now;
+    }
+    pub fn add(inout self, name: Slice[u8], ino: u64) -> Result[(), MemErr] can(Alloc) {
+        try self.children.reserve();
+        let entry = DirEntry { name: try StrBuf.from_slice(name), ino: ino };
+        return self.children.insert(fnv1a_64(name), move entry);
+    }
+    pub fn remove(inout self, name: Slice[u8]) can(Alloc) {
+        let i = self.entry(name);
+        self.children.erase(i);
+    }
+}
+
+pub linear struct OpenHandle { id: u64, ino: u64 }
+impl OpenHandle {
+    pub fn dispose(own self) {
+        let OpenHandle { id: _, ino: _ } = move self;
+    }
+}
+
+pub linear struct Namespace {
+    pub nodes: Table[InodeRecord],
+    handles: Table[OpenHandle],
+    next_ino: u64, next_id: u64,
+    pub total_bytes: u64,
+}
+impl Namespace {
+    pub fn new() -> Result[Namespace, MemErr] can(Alloc) {
+        var nodes = Table::[InodeRecord].new();
+        try nodes.reserve() else |e| { (move nodes).dispose(); return Err(e); };
+        let root = InodeRecord.new(TMPFS_ROOT_INO, TMPFS_ROOT_INO, S_IFDIR | 0x3ff, 1000, 1000, TmpfsTime { sec: 0, nsec: 0 }, StrBuf.new());
+        try nodes.insert(TMPFS_ROOT_INO, move root) else |e| { (move nodes).dispose(); return Err(e); };
+        return Ok(Namespace { nodes: move nodes, handles: Table::[OpenHandle].new(), next_ino: TMPFS_ROOT_INO + 1, next_id: 1, total_bytes: 0 });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Namespace { nodes, handles, next_ino: _, next_id: _, total_bytes: _ } = move self;
+        (move handles).dispose();
+        (move nodes).dispose();
+    }
+    pub fn create(inout self, parent: usize, name: Slice[u8], mode: u32, uid: u32, gid: u32, now: TmpfsTime, target: Slice[u8]) -> Result[u64, i64] can(Alloc) {
+        try self.nodes.reserve() else |e| return Err(ENOMEM);
+        let ino = self.next_ino;
+        let pino = self.nodes.items.at[parent].meta.ino;
+        let text = try StrBuf.from_slice(target) else |e| return Err(ENOMEM);
+        try self.nodes.items.at[parent].add(name, ino) else |e| { (move text).dispose(); return Err(ENOMEM); };
+        let node = InodeRecord.new(ino, pino, mode, uid, gid, now, move text);
+        try self.nodes.insert(ino, move node) else |e| { self.nodes.items.at[parent].remove(name); return Err(ENOMEM); };
+        self.next_ino += 1;
+        if (mode & 0xf000) == S_IFDIR { self.nodes.items.at[parent].meta.nlink += 1; }
+        self.nodes.items.at[parent].touch(now);
+        return Ok(ino);
+    }
+    pub fn reserve_handle(inout self) -> Result[(), i64] can(Alloc) {
+        try self.handles.reserve() else |e| return Err(ENOMEM);
+        return Ok(());
+    }
+    pub fn acquire(inout self, ino: u64) -> Result[u64, i64] can(Alloc) {
+        let id = self.next_id;
+        try self.handles.reserve() else |e| return Err(ENOMEM);
+        try self.handles.insert(id, OpenHandle { id: id, ino: ino }) else |e| return Err(ENOMEM);
+        self.next_id += 1;
+        let i = self.nodes.find(ino);
+        self.nodes.items.at[i].open_count += 1;
+        return Ok(id);
+    }
+    fn retire(inout self, i: usize) -> u64 can(Alloc) {
+        if self.nodes.items.at[i].meta.nlink != 0 || self.nodes.items.at[i].open_count != 0 { return 0; }
+        let ino = self.nodes.items.at[i].meta.ino;
+        self.nodes.erase(i);
+        return ino;
+    }
+    pub fn drop_link(inout self, i: usize, now: TmpfsTime) -> u64 can(Alloc) {
+        if self.nodes.items.at[i].kind() == S_IFDIR {
+            self.nodes.items.at[i].meta.nlink = 0;
+        } else {
+            self.nodes.items.at[i].meta.nlink -= 1;
+            if self.nodes.items.at[i].meta.nlink == 0 && self.nodes.items.at[i].kind() == S_IFREG {
+                self.total_bytes -= self.nodes.items.at[i].meta.size;
+            }
+        }
+        self.nodes.items.at[i].meta.ctime = now;
+        return self.retire(i);
+    }
+    pub fn close_handle(inout self, id: u64) -> Result[u64, i64] can(Alloc) {
+        let h = self.handles.find(id);
+        if h == NONE { return Err(EBADF); }
+        let i = self.nodes.find(self.handles.items.at[h].ino);
+        self.handles.erase(h);
+        self.nodes.items.at[i].open_count -= 1;
+        return Ok(self.retire(i));
+    }
+}

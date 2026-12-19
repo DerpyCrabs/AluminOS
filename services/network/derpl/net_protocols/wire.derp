@@ -1,0 +1,43 @@
+pub fn word(data: Slice[u8], pos: usize) -> usize
+requires(pos <= data.len() && data.len() - pos >= 2usize)
+ensures(result <= 65535usize) {
+    return ((data[pos] as usize) << 8) | data[pos + 1] as usize;
+}
+
+pub fn wide(data: Slice[u8], pos: usize) -> u64
+requires(pos <= data.len() && data.len() - pos >= 8usize) {
+    var v = 0u64;
+    for i in 0usize..8usize { v = (v << 8) | data[pos + i] as u64; }
+    return v;
+}
+
+pub fn put16(out: MutSlice[u8], pos: usize, n: usize)
+requires(pos <= out.len() && out.len() - pos >= 2usize) {
+    out[pos] = ((n >> 8) & 255) as u8;
+    out[pos + 1] = (n & 255) as u8;
+}
+
+pub fn put64(out: MutSlice[u8], pos: usize, n: u64)
+requires(pos <= out.len() && out.len() - pos >= 8usize) {
+    for i in 0usize..8usize { out[pos + 7 - i] = ((n >> ((i * 8) as u64)) & 255) as u8; }
+}
+
+pub fn write(out: MutSlice[u8], pos: usize, data: Slice[u8])
+requires(pos <= out.len() && data.len() <= out.len() - pos) {
+    for i in 0usize..data.len() { out[pos + i] = data[i]; }
+}
+
+pub fn clear(out: MutSlice[u8]) {
+    for i in 0usize..out.len() { out[i] = 0; }
+}
+
+pub fn blank(data: Slice[u8]) -> bool {
+    var bits = 0u8;
+    for i in 0usize..data.len() { bits |= data[i]; }
+    return bits == 0;
+}
+
+pub fn unicast(first: u8) -> bool
+ensures(result == (first > 0u8 && first < 224u8 && first != 127u8)) {
+    return first > 0 && first < 224 && first != 127;
+}

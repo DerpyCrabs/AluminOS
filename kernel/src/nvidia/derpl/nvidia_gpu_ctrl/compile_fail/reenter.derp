@@ -1,0 +1,7 @@
+import gr.{ nvctrl_gr, Receipt };
+import std.kernel.sync.{ IrqOrderedMutex };
+// DL4005
+static OUTER: IrqOrderedMutex[u32, 3] = IrqOrderedMutex::[u32, 3].new(0u32);
+fn reenter() -> Receipt can(LockLevel <= 3) {
+    return OUTER.with::[Receipt](|inout n| nvctrl_gr(1, n, 0, 0, 0));
+}

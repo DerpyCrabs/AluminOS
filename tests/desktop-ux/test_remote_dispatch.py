@@ -12,15 +12,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class DispatchTests(unittest.TestCase):
     def test_explicit_gpu_cycles_are_limited_to_supported_runs(self):
-        for profile in ('browser-nvidia', 'intel-offscreen'):
+        for gpu in ('intel', 'nvidia'):
             for cycles in ('1', '2'):
-                _, calls = self.dispatch('run', '--machine', 'mind', '--case', profile,
+                _, calls = self.dispatch('run', '--machine', 'mind', '--gpu', gpu,
                     overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat', 'ALUMINOS_VFIO_CYCLES': cycles})
                 self.assertIn('mind', calls)
-        for action, profile, cycles in [('build', 'mesa-nvidia', '1'),
-                ('run', 'vkquake', '1'), ('run', 'mesa-nvidia', '0'),
-                ('run', 'mesa-nvidia', '3')]:
-            result, calls = self.dispatch(action, '--machine', 'mind', '--case', profile,
+        for action, cycles in [('build', '1'), ('run', '0'), ('run', '3')]:
+            result, calls = self.dispatch(action, '--machine', 'mind',
                 overrides={'ALUMINOS_VFIO_CYCLES': cycles})
             self.assertEqual(result.returncode, 2)
             self.assertEqual(calls, [])
@@ -48,9 +46,9 @@ class DispatchTests(unittest.TestCase):
             return result, calls
 
     def test_frozen_vfio_run_rejects_ignored_engine_selection_before_ssh(self):
-        for profile in ('browser-nvidia', 'intel-offscreen'):
-            with self.subTest(profile=profile):
-                result, calls = self.dispatch('run', '--machine', 'mind', '--case', profile,
+        for gpu in ('intel', 'nvidia'):
+            with self.subTest(gpu=gpu):
+                result, calls = self.dispatch('run', '--machine', 'mind', '--gpu', gpu,
                     overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat',
                                'ALUMINOS_CURRENT_ENGINE': '/new/manifest.json@' + 'a' * 64})
                 self.assertEqual(result.returncode, 2)
@@ -58,8 +56,8 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual(calls, [])
 
     def test_native_timeout_is_rejected_before_ssh(self):
-        for profile in ('vkquake', 'browser-nvidia', 'intel-offscreen'):
-            result, calls = self.dispatch('run', '--machine', 'mind', '--case', profile,
+        for gpu in ('intel', 'nvidia'):
+            result, calls = self.dispatch('run', '--machine', 'mind', '--gpu', gpu,
                 '--timeout', '301', overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat'})
             self.assertEqual(result.returncode, 2)
             self.assertIn('1..300', result.stderr)
@@ -67,7 +65,7 @@ class DispatchTests(unittest.TestCase):
 
     def test_browser_drag_duration_is_rejected_before_ssh(self):
         for duration in ('0', '-1', '120', '240', '99999999999999999999', 'oops', '08'):
-            result, calls = self.dispatch('run', '--machine', 'mind', '--case', 'browser-nvidia',
+            result, calls = self.dispatch('run', '--machine', 'mind', '--gpu', 'nvidia',
                 overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat',
                            'ALUMINOS_VFIO_DRAG_SECONDS': duration})
             self.assertEqual(result.returncode, 2)
@@ -75,7 +73,7 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
     def test_valid_frozen_browser_run_reaches_mind(self):
-        result, calls = self.dispatch('run', '--machine', 'mind', '--case', 'browser-nvidia',
+        result, calls = self.dispatch('run', '--machine', 'mind', '--gpu', 'nvidia',
             overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat', 'ALUMINOS_VFIO_DRAG_SECONDS': '30'})
         self.assertIn('mind', calls)
         self.assertNotEqual(result.returncode, 0)  # mocked SSH, no guest
@@ -88,12 +86,12 @@ class DispatchTests(unittest.TestCase):
                 self.assertIn('mind', calls)
                 self.assertNotIn('spark-2', calls)
 
-    def test_inventory_selects_build_runner_and_runtime_only_application(self):
+    def test_inventory_selects_build_runner_and_rejects_image_options(self):
         for machine in ('spark-1','spark-2','spark-3','mind'):
             _, calls = self.dispatch('build', '--machine', machine)
             self.assertIn(machine, calls)
         result, calls = self.dispatch('build', '--machine', 'mind', '--case', 'browser-desktop-media')
-        self.assertIn('select applications at runtime', result.stderr)
+        self.assertIn('Unknown argument: --case', result.stderr)
         self.assertEqual(calls, [])
 
     def test_x86_cannot_override_execution_back_to_a_spark(self):

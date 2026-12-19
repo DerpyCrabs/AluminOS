@@ -1,0 +1,6 @@
+import controller.{ CorbCommand };
+
+// DL2001
+fn forge() -> CorbCommand {
+    return CorbCommand { word: 0u32, index: 1u16 };
+}

@@ -1,11 +1,9 @@
 //! A private, contiguous guest window at an address reserved by the host.
 //! Guest RAM, guest page tables and EPT occupy disjoint parts of one lease.
 //! VMX control pages are outside that lease.
-use crate::ept::{EptEntry, EptError, EptMemoryType, EptPermissions, EptPointer, indices};
-
-const PAGE: usize = 4096;
-const MASK: u64 = 0x000f_ffff_ffff_f000;
-const NX: u64 = 1 << 63;
+use crate::ept::{EptError, EptPointer, check_status};
+use crate::hv_ffi::{HvSpace, hv_install, hv_plan};
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {
@@ -19,8 +17,7 @@ pub enum Access {
 pub struct PrivateSpace {
     va: u64,
     pages: usize,
-    guest_end: usize,
-    total: usize,
+    layout: HvSpace,
 }
 
 pub struct Roots {
@@ -28,72 +25,18 @@ pub struct Roots {
     pub ept: EptPointer,
 }
 
-// One root and one child table for each distinct prefix. Including holes
-// here gives a strict upper bound even at a 512 GiB boundary.
-fn tables(first: u64, last: u64) -> usize {
-    1 + [39, 30, 21]
-        .into_iter()
-        .map(|shift| ((last >> shift) - (first >> shift) + 1) as usize)
-        .sum::<usize>()
-}
-
-struct Writer<'a> {
-    bytes: &'a mut [u8],
-    base: u64,
-    used: usize,
-    link_flags: u64,
-}
-
-impl Writer<'_> {
-    fn insert(&mut self, address: u64, leaf: u64) -> Result<(), EptError> {
-        let mut table = 0;
-        for (depth, index) in indices(address).into_iter().enumerate() {
-            let at = table + 8 * index;
-            let slot: &mut [u8; 8] = self
-                .bytes
-                .get_mut(at..at + 8)
-                .ok_or(EptError::OutOfFrames)?
-                .try_into()
-                .unwrap();
-            let entry = u64::from_le_bytes(*slot);
-            if depth == 3 {
-                if entry != 0 {
-                    return Err(EptError::Conflict);
-                }
-                *slot = leaf.to_le_bytes();
-            } else if entry == 0 {
-                table = self.used;
-                self.used += PAGE;
-                *slot = (self.base + table as u64 | self.link_flags).to_le_bytes();
-            } else {
-                table = ((entry & MASK) - self.base) as usize;
-            }
-        }
-        Ok(())
-    }
-}
-
 impl PrivateSpace {
     pub fn new(va: u64, pages: usize) -> Result<Self, EptError> {
-        let bytes = pages.checked_mul(PAGE).ok_or(EptError::Address)?;
-        if pages == 0
-            || va < 65536
-            || va % PAGE as u64 != 0
-            || va.checked_add(bytes as u64).is_none_or(|end| end > 1 << 47)
-        {
-            return Err(EptError::Address);
-        }
-        let guest_end = pages + tables(va, va + bytes as u64 - 1);
-        let total = guest_end + tables(0, (guest_end * PAGE - 1) as u64);
+        let plan = hv_plan(va, pages as u64);
+        check_status(plan.status)?;
         Ok(Self {
             va,
             pages,
-            guest_end,
-            total,
+            layout: plan,
         })
     }
     pub fn pages(&self) -> usize {
-        self.total
+        self.layout.pages as usize
     }
     pub fn install(
         &self,
@@ -101,67 +44,27 @@ impl PrivateSpace {
         lease: &mut [u8],
         access: &[Access],
     ) -> Result<Roots, EptError> {
-        if access.len() != self.pages
-            || lease.len() != self.total * PAGE
-            || hpa
-                .checked_add(lease.len() as u64)
-                .is_none_or(|end| end > 1 << 52)
-        {
+        if access.len() != self.pages {
             return Err(EptError::Address);
         }
-        let cr3 = (self.pages * PAGE) as u64;
-        let ept = EptPointer::new(hpa + (self.guest_end * PAGE) as u64)?;
-        let (_, tables) = lease.split_at_mut(self.pages * PAGE);
-        tables.fill(0);
-        let (guest, nested) = tables.split_at_mut((self.guest_end - self.pages) * PAGE);
-        // Pre-set accessed/dirty so the processor never writes guest paging structures.
-        let mut guest = Writer {
-            bytes: guest,
-            base: cr3,
-            used: PAGE,
-            link_flags: 0x27,
-        };
-        let mut nested = Writer {
-            bytes: nested,
-            base: ept.0 & MASK,
-            used: PAGE,
-            link_flags: 7,
-        };
-        for n in 0..self.guest_end {
-            let mode = access.get(n).copied().unwrap_or(Access::Read);
-            if mode == Access::Absent {
-                continue;
-            }
-            let gpa = (n * PAGE) as u64;
-            let write = mode == Access::Data;
-            let execute = mode == Access::Code;
-            if n < self.pages {
-                let pte = gpa | 0x25 | if write { 0x42 } else { 0 } | if execute { 0 } else { NX };
-                guest.insert(self.va + gpa, pte)?;
-            }
-            nested.insert(
-                gpa,
-                EptEntry::leaf(
-                    hpa + gpa,
-                    false,
-                    EptPermissions {
-                        read: true,
-                        write,
-                        execute,
-                    },
-                    EptMemoryType::WriteBack,
-                )?
-                .0,
-            )?;
-        }
-        Ok(Roots { cr3, ept })
+        let modes: Vec<_> = access.iter().map(|&mode| mode as u8).collect();
+        let roots = hv_install(self.va, hpa, lease, &modes);
+        check_status(roots.status)?;
+        Ok(Roots {
+            cr3: roots.cr3,
+            ept: EptPointer(roots.ept),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ept::indices;
     use alloc::vec;
+    const PAGE: usize = 4096;
+    const MASK: u64 = 0x000f_ffff_ffff_f000;
+    const NX: u64 = 1 << 63;
     fn walk(lease: &[u8], base: u64, root: u64, va: u64) -> Option<u64> {
         let mut entry = root;
         for index in indices(va) {
@@ -204,11 +107,12 @@ mod tests {
             assert_eq!(ept(0), Some(hpa | 0x35));
             assert_eq!(ept(4096), None);
             assert_eq!(ept(8192), Some(hpa | 8192 | 0x33));
-            for n in 3..plan.guest_end {
+            let guest_end = plan.layout.guest_end as usize;
+            for n in 3..guest_end {
                 let gpa = (n * PAGE) as u64;
                 assert_eq!(ept(gpa), Some(hpa + gpa | 0x31));
             }
-            assert_eq!(ept((plan.guest_end * PAGE) as u64), None);
+            assert_eq!(ept((guest_end * PAGE) as u64), None);
         }
     }
     #[test]

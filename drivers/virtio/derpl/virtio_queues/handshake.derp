@@ -1,0 +1,311 @@
+import layout.{ power, OK, QUEUE, BOUNDS, STATUS, CONFIG, FEATURES, TIMEOUT, INVALID };
+import pci.{ Caps, VqIo, NET, BLOCK, INPUT, GPU, SOUND, read, write, cfg, bar, done, value, scan, fresh };
+import ring.{ VqState };
+
+pub const DISCOVER: u32 = 1u32;
+pub const INITIALIZE: u32 = 2u32;
+pub const SIZE: u32 = 3u32;
+pub const CONFIGURE: u32 = 4u32;
+pub const FINISH: u32 = 5u32;
+pub const NOTIFY: u32 = 6u32;
+pub const RESET: u32 = 7u32;
+pub const FAIL: u32 = 8u32;
+pub const ROUTE: u32 = 9u32;
+pub const HEALTH: u32 = 15u32;
+pub const INPUT_CONFIG: u32 = 16u32;
+
+@repr(C)
+pub struct VqCommand {
+    pub op: u32, pub index: u32 = 0u32, pub arg: u64 = 0u64, pub translated: bool = false,
+}
+
+pub struct Binding { pub handle: u64 = 0u64, pub notify: u64 = 0u64, pub enabled: bool = false }
+
+pub struct Bus {
+    pub c: Caps, pub cmd: VqCommand, pub io: VqIo, pub seq: u64 = 0u64, pub tries: u64 = 0u64,
+    pub high: u32 = 0u32, pub low: u32 = 0u32, pub rings: [Binding; 64], pub selected: VqState,
+    pub routed: bool = false, pub cursor: u32 = 0u32, pub generation: u64 = 0u64,
+    pub data: [u8; 128], pub count: u32 = 0u32,
+}
+
+pub fn new_bus(profile: u32) -> Bus {
+    return Bus { c: fresh(profile), cmd: VqCommand { op: 0u32, ..default }, io: done(OK),
+        rings: [Binding { ..default }; 64], selected: VqState { ..default }, data: [0u8; 128], ..default };
+}
+
+fn low_features(profile: u32, offered: u32) -> u32
+ensures(profile != NET || result == (32u32 | (offered & 3u32)))
+ensures(profile != BLOCK || result == (offered & 544u32))
+ensures(profile == NET || profile == BLOCK || result == 0u32) {
+    if profile == NET { return 32u32 | (offered & 3u32); }
+    if profile == BLOCK { return offered & 544u32; }
+    return 0u32;
+}
+
+// Steps 20..21 wait for whole-device reset, 22..33 negotiate features,
+// 34..35 enable DMA only after the device accepted FEATURES_OK.
+fn initialize(inout b: Bus, s: u32, v: u64) -> VqIo
+ensures(s != 21u32 || v == 0u64 || result.status != OK || result.step == 21u32)
+ensures(s != 21u32 || v != 0u64 || b.cmd.op == RESET || result.status != OK ||
+    (result.action == 4u32 && result.value == 1u64 && result.step == 22u32))
+ensures(s != 22u32 || result.status != OK || (result.action == 4u32 && result.value == 3u64 && result.step == 23u32))
+ensures(s != 25u32 || result.status != OK || ((v & 1u64) == 1u64 && (!b.cmd.translated || (v & 2u64) == 2u64)))
+ensures(s != 27u32 || result.status != OK || ((v & (b.low as u64)) == (b.low as u64) && (b.c.profile != NET || (b.low & 32u32) != 0u32)))
+ensures(s != 31u32 || result.status != OK || (result.action == 4u32 && result.value == 11u64 && result.step == 32u32))
+ensures(s != 33u32 || v == 11u64 || result.status == FEATURES)
+ensures(result.status != OK || result.action != 5u32 || s == 34u32) {
+    if s == 20u32 || (s == 21u32 && v != 0u64) {
+        if b.tries == 0u64 { return done(TIMEOUT); }
+        b.tries -= 1u64;
+        return read(b.c, 21u32, 20u64, 1u32);
+    }
+    if s == 21u32 {
+        if b.cmd.op == RESET { return done(OK); }
+        return write(b.c, 22u32, 20u64, 1u32, 1u64);
+    }
+    if s == 22u32 { return write(b.c, 23u32, 20u64, 1u32, 3u64); }
+    if s == 23u32 { return write(b.c, 24u32, 0u64, 4u32, 1u64); }
+    if s == 24u32 { return read(b.c, 25u32, 4u64, 4u32); }
+    if s == 25u32 {
+        b.high = if b.cmd.translated { 3u32 } else { 1u32 };
+        if (v & (b.high as u64)) != (b.high as u64) { return done(FEATURES); }
+        b.low = 0u32;
+        if b.c.profile == NET || b.c.profile == BLOCK { return write(b.c, 26u32, 0u64, 4u32, 0u64); }
+        return write(b.c, 28u32, 8u64, 4u32, 0u64);
+    }
+    if s == 26u32 { return read(b.c, 27u32, 4u64, 4u32); }
+    if s == 27u32 {
+        if v > 4294967295u64 { return done(FEATURES); }
+        b.low = low_features(b.c.profile, v as u32);
+        if (v & (b.low as u64)) != (b.low as u64) { return done(FEATURES); }
+        return write(b.c, 28u32, 8u64, 4u32, 0u64);
+    }
+    if s == 28u32 { return write(b.c, 29u32, 12u64, 4u32, b.low as u64); }
+    if s == 29u32 { return write(b.c, 30u32, 8u64, 4u32, 1u64); }
+    if s == 30u32 { return write(b.c, 31u32, 12u64, 4u32, b.high as u64); }
+    if s == 31u32 { return write(b.c, 32u32, 20u64, 1u32, 11u64); }
+    if s == 32u32 { return read(b.c, 33u32, 20u64, 1u32); }
+    if s == 33u32 {
+        if v != 11u64 { return done(FEATURES); }
+        return write(b.c, 34u32, 16u64, 2u32, 65535u64);
+    }
+    if s == 34u32 { return VqIo { action: 5u32, step: 35u32, ..default }; }
+    return value(b.low as u64);
+}
+
+pub fn choose(maximum: u64, limit: u64) -> u64
+ensures(result <= maximum && result <= limit && result <= 32768u64)
+ensures(result == 0u64 || (result & (result - 1u64)) == 0u64)
+ensures(result == 32768u64 || result * 2u64 > maximum || result * 2u64 > limit || result == 0u64) {
+    let n = if maximum < limit { maximum } else { limit };
+    if n == 0u64 { return 0u64; }
+    var size = 1u64;
+    while size < 32768u64 && size * 2u64 <= n
+    invariant(size > 0u64 && size <= n && size <= 32768u64 && (size & (size - 1u64)) == 0u64)
+    decreases(32768u64 - size) {
+        size *= 2u64;
+    }
+    return size;
+}
+
+// Steps 40..44 query the selected queue, 45..55 program and read it back.
+fn configure(inout b: Bus, s: u32, v: u64) -> VqIo
+ensures(s != 43u32 || v == 0u64 || result.status == QUEUE)
+ensures(s != 55u32 || v == 1u64 || result.status == QUEUE) {
+    let i = b.cmd.index;
+    if s == 40u32 { return read(b.c, 41u32, 18u64, 2u32); }
+    if s == 41u32 {
+        if (i as u64) >= v { return done(QUEUE); }
+        return write(b.c, 42u32, 22u64, 2u32, i as u64);
+    }
+    if s == 42u32 { return read(b.c, 43u32, 28u64, 2u32); }
+    if s == 43u32 {
+        if v != 0u64 { return done(QUEUE); }
+        return read(b.c, 44u32, 24u64, 2u32);
+    }
+    if s == 44u32 && b.cmd.op == SIZE {
+        let n = choose(v, b.cmd.arg);
+        if n == 0u64 { return done(QUEUE); }
+        return value(n);
+    }
+    if i >= 64u32 { return done(QUEUE); }
+    let q = b.selected;
+    if s == 44u32 {
+        if q.size == 0u32 || !power(q.size) || choose(v, q.size as u64) != (q.size as u64) ||
+        q.base % 16u64 != 0u64 || q.avail_addr % 2u64 != 0u64 || q.used_addr % 4u64 != 0u64 { return done(QUEUE); }
+        return write(b.c, 45u32, 24u64, 2u32, q.size as u64);
+    }
+    if s == 45u32 { return write(b.c, 46u32, 26u64, 2u32, 65535u64); }
+    if s >= 46u32 && s < 52u32 {
+        let addr = if s < 48u32 { q.base } else { if s < 50u32 { q.avail_addr } else { q.used_addr } };
+        let word = if s % 2u32 == 0u32 { addr & 0xffffffffu64 } else { addr >> 32u64 };
+        return write(b.c, s + 1u32, 32u64 + ((s - 46u32) as u64) * 4u64, 4u32, word);
+    }
+    if s == 52u32 { return read(b.c, 53u32, 30u64, 2u32); }
+    if s == 53u32 {
+        if v > 65535u64 { return done(BOUNDS); }
+        let off = v * (b.c.multiplier as u64);
+        let checked = bar(b.c.regions[1], 0u32, true, off, 2u32, i as u64);
+        if checked.status != OK { return checked; }
+        b.rings[i as usize].notify = off;
+        return write(b.c, 54u32, 28u64, 2u32, 1u64);
+    }
+    if s == 54u32 { return read(b.c, 55u32, 28u64, 2u32); }
+    if v != 1u64 { return done(QUEUE); }
+    b.rings[i as usize].enabled = true;
+    return value(b.rings[i as usize].notify);
+}
+
+// Steps 80..84 preflight every event before 85..89 assign vectors.
+fn route(inout b: Bus, s: u32, v: u64) -> VqIo
+ensures(s != 80u32 || v == 15u64 || result.status == STATUS)
+ensures(s != 89u32 || result.status != OK || (b.routed && v == (b.c.vector as u64))) {
+    let number = if b.c.profile == BLOCK { 1u32 } else { 2u32 };
+    let vector = b.c.vector as u64;
+    if s == 80u32 {
+        if v != 15u64 { return done(STATUS); }
+        b.c.seen = [false; 64];
+        b.c.irq = true;
+        b.c.control = 65536u32;
+        return cfg(3u32, 6u32, 2u32);
+    }
+    if s == 81u32 {
+        if v != 65535u64 { return done(STATUS); }
+        b.cursor = 0u32;
+        return write(b.c, 82u32, 22u64, 2u32, 0u64);
+    }
+    if s == 82u32 { return read(b.c, 83u32, 28u64, 2u32); }
+    if s == 83u32 {
+        if v != 1u64 { return done(QUEUE); }
+        return read(b.c, 84u32, 26u64, 2u32);
+    }
+    if s == 84u32 {
+        if v != 65535u64 || b.cursor >= number { return done(QUEUE); }
+        b.cursor += 1u32;
+        if b.cursor < number { return write(b.c, 82u32, 22u64, 2u32, b.cursor as u64); }
+        b.cursor = 0u32;
+        return write(b.c, 85u32, 22u64, 2u32, 0u64);
+    }
+    if s == 85u32 { return write(b.c, 86u32, 26u64, 2u32, vector); }
+    if s == 86u32 { return read(b.c, 87u32, 26u64, 2u32); }
+    if s == 87u32 {
+        if v != vector || b.cursor >= number { return done(QUEUE); }
+        b.cursor += 1u32;
+        if b.cursor < number { return write(b.c, 85u32, 22u64, 2u32, b.cursor as u64); }
+        return write(b.c, 88u32, 16u64, 2u32, vector);
+    }
+    if s == 88u32 { return read(b.c, 89u32, 16u64, 2u32); }
+    if v != vector { return done(CONFIG); }
+    b.routed = true;
+    return done(OK);
+}
+
+pub fn launch(inout b: Bus, cmd: VqCommand) -> VqIo {
+    b.cmd = cmd;
+    let op = cmd.op;
+    if op == DISCOVER { return cfg(1u32, 0u32, 2u32); }
+    if op == RESET || op == INITIALIZE {
+        b.tries = cmd.arg;
+        return write(b.c, 20u32, 20u64, 1u32, 0u64);
+    }
+    if op == FAIL { return read(b.c, 60u32, 20u64, 1u32); }
+    if op == FINISH { return read(b.c, 61u32, 20u64, 1u32); }
+    if op == SIZE { return read(b.c, 41u32, 18u64, 2u32); }
+    if op == CONFIGURE { return VqIo { action: 6u32, step: 40u32, ..default }; }
+    if op == NOTIFY {
+        if cmd.index >= 64u32 || !b.rings[cmd.index as usize].enabled { return done(QUEUE); }
+        return VqIo { action: 6u32, step: 64u32, ..default };
+    }
+    if op == ROUTE {
+        if b.routed || (b.c.profile != INPUT && b.c.profile != BLOCK && b.c.profile != NET) || cmd.arg > 65535u64 { return done(STATUS); }
+        b.c.vector = cmd.arg as u32;
+        return read(b.c, 80u32, 20u64, 1u32);
+    }
+    if op == 10u32 { return read(b.c, 66u32, 20u64, 1u32); }
+    if op == 11u32 { return read(b.c, 66u32, 21u64, 1u32); }
+    if op == 12u32 { return bar(b.c.regions[2], 66u32, false, 0u64, 1u32, 0u64); }
+    if op == 13u32 { return bar(b.c.regions[3], 66u32, false, cmd.arg, cmd.index, 0u64); }
+    if op == 14u32 && b.c.profile == GPU { return bar(b.c.regions[3], 65u32, true, 4u64, 4u32, 1u64); }
+    if op == HEALTH { return read(b.c, 67u32, 20u64, 1u32); }
+    if op == INPUT_CONFIG && b.c.profile == INPUT && cmd.index <= 255u32 && cmd.arg <= 255u64 {
+        b.tries = 8u64;
+        return read(b.c, 90u32, 21u64, 1u32);
+    }
+    return done(INVALID);
+}
+
+fn input_read(inout b: Bus, s: u32, v: u64) -> VqIo {
+    let r = b.c.regions[3];
+    if s == 90u32 {
+        if b.tries == 0u64 { return done(CONFIG); }
+        b.tries -= 1u64;
+        b.generation = v;
+        return bar(r, 91u32, true, 0u64, 1u32, b.cmd.index as u64);
+    }
+    if s == 91u32 { return bar(r, 92u32, true, 1u64, 1u32, b.cmd.arg); }
+    if s == 92u32 { return bar(r, 93u32, false, 2u64, 1u32, 0u64); }
+    if s == 95u32 {
+        if v == b.generation { return value(b.count as u64); }
+        if b.tries == 0u64 { return done(CONFIG); }
+        return read(b.c, 90u32, 21u64, 1u32);
+    }
+    if s == 93u32 {
+        if v > 128u64 { return done(CONFIG); }
+        b.count = v as u32;
+        b.cursor = 0u32;
+        b.data = [0u8; 128];
+    } else {
+        if b.cursor >= 128u32 || v > 255u64 { return done(CONFIG); }
+        b.data[b.cursor as usize] = v as u8;
+        b.cursor += 1u32;
+    }
+    if b.cursor < b.count { return bar(r, 94u32, false, 8u64 + (b.cursor as u64), 1u32, 0u64); }
+    return read(b.c, 95u32, 21u64, 1u32);
+}
+
+pub fn resume(inout b: Bus, s: u32, v: u64) -> VqIo {
+    if s <= 15u32 { return scan(inout b.c, s, v); }
+    if s <= 35u32 { return initialize(inout b, s, v); }
+    if s <= 55u32 { return configure(inout b, s, v); }
+    if s <= 63u32 { return driver_status(b, s, v); }
+    if s == 64u32 {
+        let i = b.cmd.index;
+        if i >= 64u32 { return done(QUEUE); }
+        return bar(b.c.regions[1], 65u32, true, b.rings[i as usize].notify, 2u32, i as u64);
+    }
+    if s == 65u32 { return done(OK); }
+    if s == 66u32 { return value(v); }
+    if s == 67u32 {
+        if v != 15u64 { return done(STATUS); }
+        if b.c.profile == GPU || b.c.profile == SOUND { return done(OK); }
+        if b.c.profile != BLOCK && !b.routed { return bar(b.c.regions[2], 68u32, false, 0u64, 1u32, 0u64); }
+        return read(b.c, 69u32, 21u64, 1u32);
+    }
+    if s == 68u32 {
+        if (v & 2u64) != 0u64 { return done(CONFIG); }
+        return read(b.c, 69u32, 21u64, 1u32);
+    }
+    if s == 69u32 {
+        if v != b.cmd.arg { return done(if b.c.profile == BLOCK { STATUS } else { CONFIG }); }
+        return done(OK);
+    }
+    if s < 90u32 { return route(inout b, s, v); }
+    return input_read(inout b, s, v);
+}
+
+fn driver_status(b: Bus, s: u32, v: u64) -> VqIo
+ensures(s != 60u32 || result.status != OK || (result.action == 4u32 && result.value == (v | 128u64)))
+ensures(s != 61u32 || result.status != OK || (v == 11u64 && result.action == 4u32 && result.value == 15u64))
+ensures(s != 63u32 || (result.status == OK) == (v == 15u64)) {
+    if s == 60u32 { return write(b.c, 65u32, 20u64, 1u32, v | 128u64); }
+    if s == 61u32 {
+        if v != 11u64 { return done(STATUS); }
+        return write(b.c, 62u32, 20u64, 1u32, 15u64);
+    }
+    if s == 62u32 { return read(b.c, 63u32, 20u64, 1u32); }
+    if s == 63u32 {
+        if v != 15u64 { return done(STATUS); }
+        return done(OK);
+    }
+    return done(INVALID);
+}

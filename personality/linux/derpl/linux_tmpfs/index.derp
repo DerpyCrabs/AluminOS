@@ -1,0 +1,81 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.storage.{ MemErr };
+
+// Chains index a dense vector. Removing an item repairs the moved tail's chain.
+struct Chain { key: u64, next: usize }
+pub const NONE: usize = usize.MAX;
+
+pub linear struct Table[linear T] {
+    pub items: LinearVec[T],
+    heads: Vec[usize],
+    links: Vec[Chain],
+}
+
+impl[linear T] Table[T] {
+    pub fn new() -> Table[T] {
+        return Table { items: LinearVec::[T].new(), heads: Vec::[usize].new(), links: Vec::[Chain].new() };
+    }
+    pub fn dispose(own self) can(Alloc, T.dispose) {
+        let Table { items, heads, links } = move self;
+        (move items).dispose();
+        (move heads).dispose();
+        (move links).dispose();
+    }
+    fn bucket(self, key: u64) -> usize {
+        return (key as usize) & (self.heads.len() - 1);
+    }
+    pub fn first(self, key: u64) -> usize {
+        if self.heads.is_empty() { return NONE; }
+        return self.heads.at[self.bucket(key)];
+    }
+    pub fn next(self, i: usize) -> usize { return self.links.at[i].next; }
+    pub fn find(self, key: u64) -> usize {
+        var i = self.first(key);
+        while i != NONE {
+            if self.links.at[i].key == key { return i; }
+            i = self.next(i);
+        }
+        return NONE;
+    }
+    fn attach(inout self, i: usize) {
+        let b = self.bucket(self.links.at[i].key);
+        self.links.at[i].next = self.heads.at[b];
+        self.heads.at[b] = i;
+    }
+    fn detach(inout self, i: usize) {
+        let b = self.bucket(self.links.at[i].key);
+        var pos = self.heads.at[b];
+        if pos == i { self.heads.at[b] = self.links.at[i].next; return; }
+        while self.links.at[pos].next != i { pos = self.links.at[pos].next; }
+        let next = self.links.at[i].next;
+        self.links.at[pos].next = next;
+    }
+    pub fn reserve(inout self) -> Result[(), MemErr] can(Alloc) {
+        try self.items.reserve(1);
+        try self.links.reserve(1);
+        let n = self.heads.len();
+        if self.items.len() < n { return Ok(()); }
+        let count = if n == 0 { 4usize } else { n };
+        try self.heads.reserve(count);
+        for i in 0usize..count { try self.heads.push(NONE); }
+        for i in 0usize..n { self.heads.at[i] = NONE; }
+        for i in 0usize..self.links.len() { self.attach(i); }
+        return Ok(());
+    }
+    // Both vectors have capacity after reserve.
+    pub fn insert(inout self, key: u64, own item: T) -> Result[(), MemErr] can(Alloc, T.dispose) {
+        let pos = self.items.len();
+        try self.items.push_or_dispose(move item);
+        try self.links.push(Chain { key: key, next: NONE });
+        self.attach(pos);
+        return Ok(());
+    }
+    pub fn erase(inout self, i: usize) can(T.dispose) {
+        let tail = self.items.len() - 1;
+        self.detach(i);
+        if i != tail { self.detach(tail); }
+        let _ = self.links.swap_remove(i);
+        if let Some(item) = self.items.swap_remove(i) { (move item).dispose(); }
+        if i != tail { self.attach(i); }
+    }
+}

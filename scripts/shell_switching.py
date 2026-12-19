@@ -184,7 +184,7 @@ def validate_contract(root,boot,path,expected):
     for field in ('source_manifest','elf'):
         row=contract[field]
         if digest(row['path'])!=row['sha256']:raise ValueError('AltTab '+field+' differs')
-    names={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','https-root.der','https-nonce','browser-resources.tar'}
+    names={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','https-root.der','https-nonce'}
     if set(contract['fat_files'])!=names or {str(p.relative_to(boot/'fat')) for p in (boot/'fat').rglob('*') if p.is_file()}!=names|{'boot-time'}:raise ValueError('closed AltTab FAT required')
     if contract['fat_files']['kernel']!=contract['elf']['sha256']:raise ValueError('AltTab ELF/kernel differs')
     for name,sha in contract['fat_files'].items():

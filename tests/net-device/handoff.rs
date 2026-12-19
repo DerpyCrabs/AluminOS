@@ -1,3 +1,7 @@
+extern crate alloc;
+mod derpl_bridge {
+    include!(concat!(env!("OUT_DIR"), "/pci_bus_bridge.rs"));
+}
 #[path = "../../kernel/src/input_handoff.rs"]
 mod handoff;
 #[path = "../../kernel/src/pci_device.rs"]

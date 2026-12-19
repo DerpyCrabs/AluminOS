@@ -361,6 +361,10 @@ fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
     use host_policy::{DeviceBar, FunctionClaim, Span, require_healthy_host};
     struct Cleanup { command: u32, fault: u8 }
     impl Configuration for Cleanup {
+        fn owner(&self) -> Option<u32> {
+            static OWNER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            Some(*OWNER.get_or_init(|| crate::derpl_bridge::pci_bus::claim(0, 0x200000, &[]).owner))
+        }
         fn read(&mut self, offset:usize, short:bool)->Result<u32> {
             assert_eq!((offset,short),(4,true));
             if self.fault==2 {Err(HostError::Mapping)} else {Ok(self.command)}

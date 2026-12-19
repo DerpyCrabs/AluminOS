@@ -1,0 +1,296 @@
+import std.core.registration.{ Target };
+import std.alloc.vec.{ LinearVec };
+import std.alloc.str.{ StrBuf };
+import rune.{ Surface, Frame, UiError, UiStyle };
+import rune.scene.{ TextRequest, TextStyle, TextWidth, Edges, FontWeight, Point, GradientSpec, ShadowSpec, ColorRgba };
+import shell.lucide.{ Glyph };
+import shell.window_icon.{ window_icon, TaskIcon, SvgCache, svg_image };
+import model.{ Model, Tab, Rail, Binding, EcoWindowInfo, act, group_tab, MINIMIZE_WINDOW, MAXIMIZE_WINDOW, CLOSE_WINDOW, FOCUS_WINDOW, SCROLL_TABS };
+
+struct Caption {
+    item: EcoWindowInfo, maximized: bool, resize: bool, hover: u16, pressed: u16, scale: f32, controls: [Target; 4], grouped: bool,
+}
+pub fn layout_tabs(inout surface: Surface[Model], inout m: Model) -> Result[(), UiError] can(Alloc, Ffi) {
+    m.tabs.clear();
+    let owner = m.window(m.owner) ?? return Err(UiError.Invalid);
+    let active = m.window(owner.active) ?? owner;
+    let stable = m.rail.owner == owner.id && m.rail.active == active.id;
+    let mut_scroll = if stable { m.rail.scroll } else { 0i32 };
+    m.rail = Rail { owner: owner.id, active: active.id, scroll: mut_scroll, ..default };
+    if m.members(owner) <= 1 { return Ok(()); }
+    var x = 0i32;
+    var right = 0i32;
+    for index in 0u32..128u32 {
+        for item in m.windows.as_slice() {
+            if item.closing != 0 || item.group != owner.group || item.tab_index != index { continue; }
+            let selected = item.id == active.id;
+            let title_sl = item.title[..item.title_len as usize];
+            let size = try surface.text_size(TextRequest { text: title_sl, scale: 2.0 * m.scale, wrap: false,
+                    width: TextWidth.MaxContent, style: TextStyle { size: 12.0, line_height: 14.0,
+                        weight: if selected { FontWeight.Medium } else { FontWeight.Regular }, tracking: 0.0, ..default } });
+            // Layout uses half-device-pixel advances. A fractional logical
+            // width must round outward or the label requests an ellipsis.
+            let integral = size.width as i32;
+            let rounded = if (integral as f32) < size.width { integral + 1i32 } else { integral };
+            let natural = rounded + 66i32;
+            // The reference keeps min-width:118px during the ease-out.
+            let width = if natural > 210i32 { 210i32 } else { natural };
+
+            let end = x + if width < 118 { 118i32 } else { width };
+            let slot = 8usize + 2usize * m.tabs.len();
+            let button = Target.fresh(slot) ?? return Err(UiError.Native);
+            let close = Target.fresh(slot + 1usize) ?? return Err(UiError.Native);
+            try m.tabs.push(Tab { item: item, left: x, right: end, button: button, close: close }) else |e| return Err(UiError.Native);
+            if selected { right = end; }
+            x = end + 4i32;
+        }
+    }
+    let space = m.width as i32 - if active.can_maximize != 0 { 94i32 } else { 64i32 };
+    if x + 12i32 > space + 1i32 {
+        let inner = rail_width(space, true);
+        m.rail.limit = x + 12i32 - inner;
+        if !stable && right > inner { m.rail.scroll = right - inner; }
+        if m.rail.scroll > m.rail.limit { m.rail.scroll = m.rail.limit; }
+    } else { m.rail.scroll = 0; }
+    return Ok(());
+}
+
+pub fn caption(inout m: Model, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    let owner = m.window(m.owner) ?? return Err(UiError.Invalid);
+    let item = m.window(owner.active) ?? owner;
+    let grouped = m.tabs.len() > 1;
+    let title = Target.fresh(1) ?? return Err(UiError.Native);
+    let min = Target.fresh(2) ?? return Err(UiError.Native);
+    let max = Target.fresh(3) ?? return Err(UiError.Native);
+    let close = Target.fresh(4) ?? return Err(UiError.Native);
+    let resize = item.can_maximize != 0;
+    let pressed = match m.input.pressed { Some(h) => h.binding.target.slot() as u16, None => 0u16 };
+    let c = Caption { item: item, maximized: item.maximized != 0, resize: resize, hover: if m.hot == None { 0u16 } else { m.hot_slot() as u16 }, pressed: pressed, scale: m.scale, controls: [title, min, max, close], grouped: grouped };
+    if !grouped {
+        let _ = try m.register(Binding { target: title, action: act(FOCUS_WINDOW, item.id), ..default });
+    }
+    let _ = try m.register(Binding { target: min, action: act(MINIMIZE_WINDOW, item.id), region: 102, ..default });
+    if resize { let _ = try m.register(Binding { target: max, action: act(MAXIMIZE_WINDOW, item.id), region: 102, ..default }); }
+    let _ = try m.register(Binding { target: close, action: act(CLOSE_WINDOW, item.id), region: 103, ..default });
+    if !grouped { return caption_bar(inout m.symbols, inout m.icons, f, c, m.width); }
+    for i in 0usize..m.tabs.len() {
+        let tab = m.tabs.as_slice()[i];
+        let _ = try m.register(Binding { target: tab.button, action: group_tab(tab.item, false), region: 105u64 + tab.item.tab_index as u64, clip: Some(title), ..default });
+        let _ = try m.register(Binding { target: tab.close, action: act(CLOSE_WINDOW, tab.item.id), clip: Some(title), ..default });
+    }
+    let prev = Target.fresh(5) ?? return Err(UiError.Native);
+    let next = Target.fresh(6) ?? return Err(UiError.Native);
+    if m.rail.scroll > 1 { let _ = try m.register(Binding { target: prev, action: act(SCROLL_TABS, 0), ..default }); }
+    if m.rail.scroll < m.rail.limit - 1i32 { let _ = try m.register(Binding { target: next, action: act(SCROLL_TABS, 1), ..default }); }
+    return group_bar(inout m.symbols, inout m.icons, f, c, m.tabs.as_slice(), m.rail, m.width as i32, prev, next);
+}
+
+fn caption_control(inout art: SvgCache, frame: Frame, c: Caption, id: u8) -> Result[(), UiError] can(Alloc, Ffi) {
+    let hot = c.hover == id as u16;
+    let close = id == 4u8;
+    let name = if close { if c.grouped { "Close group" } else { "Close window" } } else if id == 2u8 { "Minimize" } else if c.maximized { "Restore size" } else { "Maximize" };
+    let glyph = if close { if hot { Glyph.TabClose } else { Glyph.Close } }
+    else if id == 2u8 { if hot { Glyph.Minus } else { Glyph.MutedMinus } }
+    else if c.maximized { if hot { Glyph.Detach } else { Glyph.MutedDetach } }
+    else { if hot { Glyph.Square } else { Glyph.MutedSquare } };
+    let bg = if !hot { 0u32 } else if !close { 0x3a3a41ffu32 }
+    else if c.pressed == id as u16 { 0xf28b8b60u32 } else { 0xf28b8b38u32 };
+    let size: f32 = if close { 15.0 } else if id == 2u8 { 14.0 } else if c.maximized { 13.0 } else { 12.0 };
+    let target = c.controls[id as usize - 1usize];
+    try frame.begin_styled(UiStyle { width: 30.0, height: 32.0, align: 1u8, justify: 1u8, ..default });
+    try frame.button_begin(target, name, UiStyle { width: 28.0, height: 24.0, radius: 8.0,
+            align: 1u8, justify: 1u8, bg_rgba: bg, ..default });
+    try art.symbol(frame, glyph, size, c.scale);
+    try frame.end();
+    return frame.end();
+}
+
+fn caption_bar(inout art: SvgCache, inout icons: LinearVec[TaskIcon], frame: Frame, c: Caption, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let item = c.item;
+    let used: f32 = if c.resize { 94.0 } else { 64.0 };
+    let space = if width > used { width - used } else { 0.0 };
+    try frame.begin_styled(UiStyle { clip: true, bg_rgba: 0x333336ffu32, ..default });
+    try frame.begin_styled(UiStyle { dir: 1u8, height: 31.0, width: width, bg_rgba: 0x1c1c1fffu32, ..default });
+    if space > 56.0 {
+        let tab = c.controls[0];
+        try frame.button_begin(tab, item.title[..item.title_len as usize], UiStyle { dir: 1u8, align: 1u8, clip: true, width: space, height: 32.0, pad_x: 8.0, gap: 8.0, ..default });
+        try window_icon(inout icons, frame, item.application, c.scale);
+        try frame.label_styled(item.title[..item.title_len as usize], UiStyle { width: space - 56.0, ellipsis: true, height: 14.0, font_size: 12.0, font_weight: Some(FontWeight.Medium), fg_rgba: 0xf1f1f4ffu32, ..default });
+        try frame.end();
+    }
+    if space > 0.0 && space <= 56.0 { try frame.begin_styled(UiStyle { width: space, ..default }); try frame.end(); }
+    try caption_control(inout art, frame, c, 2u8);
+    if c.resize { try caption_control(inout art, frame, c, 3u8); }
+    try caption_control(inout art, frame, c, 4u8);
+    try frame.end();
+    return frame.end();
+}
+// src/group-strip.tsx measures overflow against the full track before
+// reserving a 28px lane on each side. Arrows never overlap a tab hit box.
+const TAB_LANE: i32 = 28i32;
+fn rail_width(space: i32, overflow: bool) -> i32 {
+    let width = if overflow { space - 2i32 * TAB_LANE } else { space };
+    return if width > 0i32 { width } else { 1i32 };
+}
+fn at(x: i32, y: i32) -> Option[Point] { return Some(Point { x: x as f32, y: y as f32 }); }
+
+// The outline follows the quadratic caps in src/tab-silhouette.tsx.
+fn tab_face(inout art: SvgCache, f: Frame, x: i32, w: i32, scale: f32, focus: bool, hot: bool, opacity: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    path.append("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ");
+    path.write_i64((w + 24i32) as i64);
+    path.append(" 32' preserveAspectRatio='none'><path fill='");
+    path.append(if hot { "#3a3a41" } else { "#1c1c1f" });
+    path.append("' stroke='");
+    path.append(if focus { "#68b9ff" } else { "#333336" });
+    if opacity < 1000u32 {
+        path.append("' opacity='0.");
+        if opacity < 100u32 { path.append("0"); }
+        if opacity < 10u32 { path.append("0"); }
+        path.write_i64(opacity as i64);
+    }
+    path.append("' d='M0 31.5 Q12 31.5 12 19.5 V12.5 Q12 .5 24 .5 H");
+    path.write_i64(w as i64);
+    path.append(" q12 0 12 12 v7 q0 12 12 12 v2 H0 Z'/></svg>");
+    let width = (w + 24i32) as f32;
+    let style = UiStyle { width: width, height: 32.0, absolute: at(x - 12i32, 0i32), ..default };
+    let pw = (width * scale + 0.5) as i32;
+    let ph = (32.0 as f32 * scale + 0.5) as i32;
+    // Intermediate opacities are transient. Keep the stable faces cached.
+    if opacity == 1000u32 { return art.paint(f, path.as_slice(), pw, ph, style); }
+    ensure(try svg_image(f, path.as_slice(), pw, ph, style), UiError.Native);
+    return Ok(());
+}
+
+fn tab_arrow(inout art: SvgCache, f: Frame, scale: f32, x: i32, prev: bool, hot: bool, target: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+    // The clipped rail fades over its first or last 10 logical pixels.
+    let fade = GradientSpec {
+        start: Point { x: if prev { 0.0 } else { 10.0 }, y: 0.0 },
+        end: Point { x: if prev { 10.0 } else { 0.0 }, y: 0.0 },
+        start_color: ColorRgba.from_srgb(0x161618ffu32), end_color: ColorRgba.from_srgb(0x16161800u32) };
+    try f.begin_styled(UiStyle { width: 10.0, height: 31.0, absolute: at(if prev { x + 25i32 } else { x - 13i32 }, 0i32), gradient: Some(fade), ..default });
+    try f.end();
+    try f.button_begin(target, if prev { "Previous tabs" } else { "Next tabs" }, UiStyle { width: 22.0, height: 22.0, absolute: at(x, 5i32), radius: 5.0,
+            bg_rgba: if hot { 0x3a3a41ffu32 } else { 0x252529ffu32 }, align: 1u8, justify: 1u8, ..default });
+    let svg = if prev { "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M10 4L6 8L10 12' stroke='#b4b4bf' fill='none' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/></svg>" }
+    else { "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M6 4L10 8L6 12' stroke='#b4b4bf' fill='none' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/></svg>" };
+    let edge = (14.0 as f32 * scale + 0.5) as i32;
+    try art.paint(f, svg, edge, edge, UiStyle { width: 14.0, height: 14.0, ..default });
+    return f.end();
+}
+fn group_bar(inout art: SvgCache, inout icons: LinearVec[TaskIcon], f: Frame, c: Caption, tabs: Slice[Tab], r: Rail, width: i32, prev: Target, next: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+    let space = width - if c.resize { 94i32 } else { 64i32 };
+    let inner = rail_width(space, r.limit > 0i32);
+    let margin = if r.limit > 0i32 { TAB_LANE } else { 0i32 };
+    try f.begin_styled(UiStyle { clip: true, bg_rgba: 0x2e2e30ffu32, ..default });
+    try f.begin_styled(UiStyle { width: width as f32, height: 31.0, dir: 1u8, bg_rgba: 0x161618ffu32, ..default });
+    try f.begin_styled(UiStyle { width: if space > 0i32 { space as f32 } else { 1.0 }, height: 32.0, clip: true, ..default });
+    try f.tab_list_begin(c.controls[0], "Window group", UiStyle { absolute: at(margin, 0i32), width: inner as f32, height: 32.0, clip: true, ..default });
+    for pass in 0usize..2usize {
+        for i in 0usize..tabs.len() {
+            let tid = tabs[i].item.id;
+            let selected = tid == c.item.id;
+            let hot = c.hover / 2u16 == 4u16 + i as u16;
+            let x = tabs[i].left - r.scroll;
+            let w = tabs[i].right - tabs[i].left;
+            if (pass == 0usize && hot && !selected) || (pass == 1usize && selected) {
+
+                if x - 12i32 < inner && x + w + 12i32 > 0i32 { try tab_face(inout art, f, x, w, c.scale, false, !selected, 1000u32); }
+            } else if pass == 0usize && x + w + 1i32 >= 0i32 && x + w + 1i32 < inner && i + 1usize < tabs.len() && !selected && !hot && c.hover / 2u16 != 5u16 + i as u16 {
+                if tabs[i + 1usize].item.id != c.item.id {
+                    try f.begin_styled(UiStyle { absolute: at(x + w + 1i32, 9i32), width: 1.0, height: 14.0, bg_rgba: 0x2e2e30ffu32, ..default });
+                    try f.end();
+                }
+            }
+        }
+    }
+    var name = StrBuf.new();
+    defer (move name).dispose();
+
+    for i in 0usize..tabs.len() {
+        let active = tabs[i].item.id == c.item.id;
+        let x = tabs[i].left - r.scroll;
+        let w = tabs[i].right - tabs[i].left;
+
+        let button = tabs[i].button;
+        let close = tabs[i].close;
+        let title = tabs[i].item.title[..tabs[i].item.title_len as usize];
+        try f.tab_begin(button, title, active, UiStyle { absolute: at(x, 0i32),
+                bg_rgba: 0u32, radius: 5.0, dir: 1u8, width: w as f32, height: 32.0,
+                align: 1u8, gap: 7.0, padding: Some(Edges { left: 8.0, right: 4.0, top: 0.0, bottom: 0.0 }), ..default });
+        // Keep every tab and close action in the accessibility tree, but
+        // avoid decoding two images per off-screen item on every scroll tick.
+        let visible = x < inner && x + w > 0i32;
+        let room = if tabs.len() == 1usize { w - 39i32 } else { w - 66i32 };
+        if visible {
+
+            try window_icon(inout icons, f, tabs[i].item.application, c.scale);
+            try f.label_styled(title, UiStyle { width: room as f32, height: 14.0, ellipsis: true, font_size: 12.0,
+                    font_weight: Some(if active { FontWeight.Medium } else { FontWeight.Regular }),
+                    fg_rgba: if active { 0xf1f1f4ffu32 } else { 0xb4b4bfffu32 }, ..default });
+        }
+        name.clear();
+        name.append("Close ");
+        name.append(title);
+        let hot = c.hover == 9u16 + 2u16 * i as u16;
+        // The selected close keeps 78% group opacity on hover. Composite
+        // its 11% white background and foreground over the active tab.
+        let hover_bg = if active { 0xffffff16u32 } else { 0xffffff1cu32 };
+        try f.button_begin(close, name.as_slice(), UiStyle { absolute: if visible { None } else { at(w - 28i32, 4i32) }, width: 24.0, height: 24.0, radius: 7.0,
+                align: 1u8, justify: 1u8, bg_rgba: if hot { hover_bg } else { 0u32 }, ..default });
+        if visible {
+            let glyph = if active { if hot { Glyph.HotActiveTabClose } else { Glyph.ActiveTabClose } }
+            else if hot { Glyph.TabClose } else { Glyph.InactiveTabClose };
+            try art.symbol(f, glyph, 12.0, c.scale);
+        }
+        try f.end();
+        try f.end();
+    }
+    try f.end();
+    if r.scroll > 1i32 { try tab_arrow(inout art, f, c.scale, 3i32, true, c.hover == 5u16, prev); }
+    if r.scroll < r.limit - 1i32 { try tab_arrow(inout art, f, c.scale, space - 25i32, false, c.hover == 6u16, next); }
+    try f.end();
+    try caption_control(inout art, f, c, 2u8);
+    if c.resize { try caption_control(inout art, f, c, 3u8); }
+    try caption_control(inout art, f, c, 4u8);
+    try f.end();
+    return f.end();
+}
+
+struct AudioReading { volume: u32, muted: bool, brightness: bool = false, microphone: bool = false }
+pub fn level(model: Model, frame: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    let value = AudioReading { volume: model.status.volume, muted: model.status.muted != 0, ..default };
+    var label = StrBuf.new();
+    defer (move label).dispose();
+    try label.push_slice(if value.brightness { "Brightness " } else if value.microphone { "Microphone " } else { "Volume " }) else |e| return Err(UiError.Native);
+    if value.muted && !value.brightness {
+        try label.push_slice("muted") else |e| return Err(UiError.Native);
+    } else {
+        try label.push_u64(value.volume as u64) else |e| return Err(UiError.Native);
+        try label.push_byte(37u8) else |e| return Err(UiError.Native);
+    }
+    let card = if model.width < 200.0 { model.width } else { 200.0 };
+    let track = if card > 50.0 { card - 50.0 } else { 1.0 };
+    let level = if value.muted && !value.brightness { 0u32 } else if value.volume > 100u32 { 100u32 } else { value.volume };
+    try frame.begin_styled(UiStyle { align: 1u8, justify: 1u8, ..default });
+    try frame.begin_styled(UiStyle { width: card, height: 56.0, align: 1u8, pad_y: 11.0,
+            gap: 5.0, radius: 14.0, bg_rgba: 0x252529ffu32, border_width: 1.0,
+            border_rgba: 0xffffff1au32, shadow: Some(ShadowSpec {
+                offset: Point { x: 0.0, y: 4.0 }, blur: 8.0, spread: 0.0,
+                inset: false, color: ColorRgba.from_srgb(0x00000061u32)
+            }), ..default });
+    try frame.status_styled(label.as_slice(), UiStyle { height: 20.0, font_size: 14.0,
+            fg_rgba: 0xf1f1f4ffu32, ..default });
+    try frame.begin_styled(UiStyle { width: track, height: 4.0, radius: 2.0,
+            bg_rgba: 0x4f4f53ffu32, ..default });
+    if level > 0u32 {
+        try frame.begin_styled(UiStyle { width: track * (level as f32) / 100.0, height: 4.0,
+                radius: 2.0, bg_rgba: 0x68b9ffffu32, ..default });
+        try frame.end();
+    }
+    try frame.end();
+    try frame.end();
+    try frame.end();
+    return Ok(());
+}

@@ -1,0 +1,169 @@
+import geometry.{ Point, Rect, coord, limit, low, nearest, point, rect, zero };
+import state.{ Desktop, Popup, Surface };
+
+pub fn find(d: Desktop, view: u64) -> Option[usize] {
+    for i in 0usize..d.popups.len() { if d.popups.at[i].view == view { return Some(i); } }
+    return None;
+}
+
+pub fn hit(d: Desktop, p: Point) -> u64 {
+    var ordinary = 0u64;
+    var i = d.popups.len();
+    while i > 0 {
+        i -= 1;
+        let a = d.popups.at[i];
+        if a.visible && a.pointer && a.bounds.has(p) {
+            if a.blackout { return a.view; }
+            if ordinary == 0 { ordinary = a.view; }
+        }
+    }
+    return ordinary;
+}
+
+fn place(d: Desktop, a: Popup, w: u32, h: u32) -> Rect {
+    var base = d.p.screen;
+    if a.kind == 1 {
+        let i = d.index(a.parent) ?? return zero();
+        base = d.windows.at[i].w.bounds;
+    }
+    if a.kind == 2 {
+        let i = find(d, a.parent) ?? return zero();
+        base = d.popups.at[i].bounds;
+    }
+    var x = (base.x as i64) + (a.anchor.x as i64);
+    var y = (base.y as i64) + (a.anchor.y as i64);
+    let b = d.outputs.at[nearest(d.outputs, point(coord(x), coord(y))).output];
+    y += a.anchor.height as i64;
+    let width = low(w, b.width) as i64;
+    let height = low(h, b.height) as i64;
+    if x + width > b.right() { x = if a.kind == 2 { (base.x as i64) - width } else { x + (a.anchor.width as i64) - width }; }
+    if y + height > b.bottom() { y -= (a.anchor.height as i64) + height; }
+    return rect(limit(x, b.x as i64, b.right() - width) as i32, limit(y, b.y as i64, b.bottom() - height) as i32, width as u32, height as u32);
+}
+
+fn dirty(inout d: Desktop, a: Popup) can(Alloc) { d.invalidate(if a.passive { a.bounds } else { a.bounds.shadow() }); }
+fn prefix(d: Desktop) -> usize {
+    var n = 0usize;
+    while n < d.popups.len() && d.popups.at[n].passive { n += 1; }
+    return n;
+}
+
+fn truncate(inout d: Desktop, n: usize) can(Alloc) {
+    for i in n..d.popups.len() {
+        let a = d.popups.at[i];
+        if a.visible { dirty(inout d, a); }
+    }
+    d.popups.truncate(n);
+}
+
+pub fn dismiss(inout d: Desktop, view: u64) -> bool can(Alloc) {
+    if view == 0 {
+        let n = prefix(d); truncate(inout d, n);
+        return true;
+    }
+    let i = find(d, view) ?? return false;
+    let a = d.popups.at[i];
+    if !a.passive { truncate(inout d, i); } else {
+        let _ = d.popups.remove(i);
+        if a.visible { dirty(inout d, a); }
+    }
+    return true;
+}
+
+pub fn sync(inout d: Desktop) can(Alloc) {
+    var i = 0usize;
+    while i < d.popups.len() {
+        let a = d.popups.at[i];
+        let b = a.bounds;
+        let next = place(d, a, b.width, b.height);
+        if (a.blackout && !d.outputs.get_or(a.parent as usize, zero()).same(b)) || !b.size(next) {
+            let _ = dismiss(inout d, a.view);
+            continue;
+        }
+        if !b.same(next) {
+            d.popups.at[i].bounds = next;
+            if a.visible {
+                dirty(inout d, a);
+                let moved = d.popups.at[i];
+                dirty(inout d, moved);
+            }
+        }
+        i += 1;
+    }
+}
+
+// Parent kind 0 desktop, 1 window, 2 menu, 3 passive overlay, 4 output blackout.
+pub fn open(inout d: Desktop, view: u64, kind: u32, parent: u64, anchor: Rect, w: u32, h: u32, serial: u64, pointer: bool) -> bool can(Alloc) {
+    if view == 0 || kind > 4 { return false; }
+    for i in 0usize..d.popups.len() {
+        let other = d.popups.at[i];
+        if other.view == view || (kind == 4 && other.blackout && other.parent == parent) { return false; }
+    }
+    var a = Popup { view: view, kind: kind, parent: parent, anchor: anchor, bounds: zero(), shown: serial, configure: serial,
+        passive: kind >= 3, pointer: kind != 3 || pointer, blackout: kind == 4, image: Surface { ..default }, ..default
+    };
+    if kind == 4 {
+        let b = d.outputs.get(parent as usize) ?? return false;
+        a.anchor = rect(b.x, b.y, 0, 0);
+        a.bounds = b;
+        a.shown = 1;
+        a.configure = 1;
+    } else {
+        if w == 0 || h == 0 || w > d.p.screen.width || h > d.p.screen.height { return false; }
+        a.bounds = place(d, a, w, h); if a.bounds.empty() { return false; }
+    }
+    a.requested = a.bounds.height;
+    try d.popups.reserve(1) else |e| return false;
+    var keep = prefix(d);
+    if kind == 2 {
+        let i = find(d, parent) ?? return false; keep = i + 1;
+    }
+    if !a.passive { truncate(inout d, keep); keep = d.popups.len(); }
+    let _ = d.popups.push(a);
+    var i = d.popups.len() - 1;
+    while i > keep {
+        d.popups.at[i] = d.popups.at[i - 1];
+        i -= 1;
+    }
+    d.popups.at[keep] = a;
+    return true;
+}
+
+pub fn ready(inout d: Desktop, view: u64, height: u32) -> bool {
+    let i = find(d, view) ?? return false;
+    if height == 0 { d.popups.at[i].ready = true; return true; }
+    let a = d.popups.at[i];
+    if a.passive || height > d.p.screen.height { return false; }
+    if height != a.requested {
+        if a.configure >= u64.MAX - 1 { return false; }
+        d.popups.at[i].configure += 1;
+        d.popups.at[i].requested = height;
+    }
+    return true;
+}
+
+pub fn publish(inout d: Desktop, view: u64, serial: u64, image: Surface, partial: bool, damage: Slice[Rect]) -> bool can(Alloc) {
+    let i = find(d, view) ?? return false;
+    let a = d.popups.at[i];
+    if image.token == 0 || !a.ready || a.configure != serial || image.width != a.bounds.width || image.height != a.requested { return false; }
+    let b = place(d, a, image.width, image.height);
+    if image.width != b.width || image.height != b.height { return false; }
+    var next = a;
+    next.bounds = b;
+    next.visible = true;
+    next.shown = serial;
+    next.image = image;
+    if a.visible && b.same(a.bounds) && partial {
+        for j in 0usize..damage.len() {
+            var r = damage[j].clip(rect(0, 0, b.width, b.height));
+            r.x += b.x;
+            r.y += b.y;
+            d.invalidate(r);
+        }
+    } else { dirty(inout d, a);
+        dirty(inout d, next);
+    }
+    d.popups.at[i] = next;
+    if !b.same(a.bounds) { sync(inout d); }
+    return true;
+}

@@ -1,0 +1,6 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wfs_retire };
+static PEER: OrderedMutex[u32, 1] = OrderedMutex::[u32, 1].new(1u32);
+fn reenter() -> u32 can(Alloc, LockLevel <= 1) {
+    return PEER.with::[u32](|inout pid| { return wfs_retire(pid).error; });
+}

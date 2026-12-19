@@ -1,13 +1,14 @@
-//! Pure `#![no_std]` Win64 WASAPI (`mmdevapi.dll`) and `winmm!waveOut*` audio state machine,
-//! ABI structures, COM GUIDs, PCM format conversion, downmixing, resampling, and ring accounting.
+//! Win64 audio ABI, PCM buffers and stream handles.
 #![forbid(unsafe_code)]
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 extern crate alloc;
 
+use crate::derpl_ffi::audio_wasapi::*;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::vec;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 // ---------------------------------------------------------------------------
 // Native AluminOS output contract (48 kHz stereo signed 16-bit PCM)
@@ -438,46 +439,58 @@ impl WAVEFORMATEXTENSIBLE {
 
 impl WAVEOUTCAPSW {
     pub fn default_aluminos() -> Self {
-        let mut sz = [0u16; 32];
-        for (slot, unit) in sz.iter_mut().take(31).zip(DEFAULT_DEVICE_NAME.encode_utf16()) {
-            *slot = unit;
-        }
+        let mut b = [0; size_of::<Self>()];
+        assert_eq!(wau_wave_caps(0, true, &mut b), 0);
         Self {
-            wMid: 1,
-            wPid: 1,
-            vDriverVersion: 0x0001_0000,
-            szPname: sz,
-            dwFormats: WAVEOUT_SUPPORTED_FORMATS,
-            wChannels: NATIVE_CHANNELS,
-            wReserved1: 0,
-            dwSupport: WAVECAPS_VOLUME | WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE,
+            wMid: word(&b, 0),
+            wPid: word(&b, 2),
+            vDriverVersion: dword(&b, 4),
+            szPname: core::array::from_fn(|i| word(&b, 8 + 2 * i)),
+            dwFormats: dword(&b, 72),
+            wChannels: word(&b, 76),
+            wReserved1: word(&b, 78),
+            dwSupport: dword(&b, 80),
         }
     }
 }
 
 impl WAVEOUTCAPSA {
     pub fn default_aluminos() -> Self {
-        let mut sz = [0u8; 32];
-        for (slot, &b) in sz.iter_mut().take(31).zip(DEFAULT_DEVICE_NAME.as_bytes()) {
-            *slot = b;
-        }
+        let mut b = [0; size_of::<Self>()];
+        assert_eq!(wau_wave_caps(0, false, &mut b), 0);
         Self {
-            wMid: 1,
-            wPid: 1,
-            vDriverVersion: 0x0001_0000,
-            szPname: sz,
-            dwFormats: WAVEOUT_SUPPORTED_FORMATS,
-            wChannels: NATIVE_CHANNELS,
-            wReserved1: 0,
-            dwSupport: WAVECAPS_VOLUME | WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE,
+            wMid: word(&b, 0),
+            wPid: word(&b, 2),
+            vDriverVersion: dword(&b, 4),
+            szPname: b[8..40].try_into().unwrap(),
+            dwFormats: dword(&b, 40),
+            wChannels: word(&b, 44),
+            wReserved1: word(&b, 46),
+            dwSupport: dword(&b, 48),
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// PCM format validation, downmixing, conversion, and linear resampling
-// ---------------------------------------------------------------------------
+fn word(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+fn dword(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
 
+impl WAVEFORMATEX {
+    fn bytes(self) -> [u8; 18] {
+        let mut b = [0; 18];
+        b[..2].copy_from_slice(&self.wFormatTag.to_le_bytes());
+        b[2..4].copy_from_slice(&self.nChannels.to_le_bytes());
+        b[4..8].copy_from_slice(&self.nSamplesPerSec.to_le_bytes());
+        b[8..12].copy_from_slice(&self.nAvgBytesPerSec.to_le_bytes());
+        b[12..14].copy_from_slice(&self.nBlockAlign.to_le_bytes());
+        b[14..16].copy_from_slice(&self.wBitsPerSample.to_le_bytes());
+        b[16..].copy_from_slice(&self.cbSize.to_le_bytes());
+        b
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleEncoding {
     U8,
@@ -530,65 +543,47 @@ impl PcmFormat {
         wfx: &WAVEFORMATEX,
         ext: Option<&WAVEFORMATEXTENSIBLE>,
     ) -> Result<Self, u32> {
-        let tag = { wfx.wFormatTag };
-        let channels = { wfx.nChannels };
-        let sample_rate = { wfx.nSamplesPerSec };
-        let bits = { wfx.wBitsPerSample };
-        let block_align = { wfx.nBlockAlign };
-
-        if !(1..=8).contains(&channels) || !(8_000..=192_000).contains(&sample_rate) {
-            return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
+        let mut data = [0; 40];
+        data[..18].copy_from_slice(&wfx.bytes());
+        if let Some(ext) = ext {
+            data[18..20].copy_from_slice(&ext.wValidBitsPerSample.to_le_bytes());
+            data[20..24].copy_from_slice(&ext.dwChannelMask.to_le_bytes());
+            data[24..].copy_from_slice(&ext.SubFormat);
         }
-
-        let is_float = match tag {
-            WAVE_FORMAT_PCM => false,
-            WAVE_FORMAT_IEEE_FLOAT => true,
-            WAVE_FORMAT_EXTENSIBLE => {
-                let Some(ext) = ext else {
-                    return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
-                };
-                let cb = { wfx.cbSize };
-                if cb < 22 {
-                    return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
-                }
-                let sub = { ext.SubFormat };
-                if sub == KSDATAFORMAT_SUBTYPE_PCM {
-                    false
-                } else if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                    true
-                } else {
-                    return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
-                }
-            }
+        let f = wau_parse(&data);
+        check(f.status)?;
+        let encoding = match (f.tag, f.width) {
+            (1, 1) => SampleEncoding::U8,
+            (1, 2) => SampleEncoding::I16,
+            (1, 3) => SampleEncoding::I24,
+            (1, 4) => SampleEncoding::I32,
+            (3, 4) => SampleEncoding::F32,
             _ => return Err(AUDCLNT_E_UNSUPPORTED_FORMAT),
         };
-
-        let encoding = match (is_float, bits) {
-            (false, 8) => SampleEncoding::U8,
-            (false, 16) => SampleEncoding::I16,
-            (false, 24) => SampleEncoding::I24,
-            (false, 32) => SampleEncoding::I32,
-            (true, 32) => SampleEncoding::F32,
-            _ => return Err(AUDCLNT_E_UNSUPPORTED_FORMAT),
-        };
-
-        let expected_align = channels.saturating_mul(encoding.bytes_per_sample() as u16);
-        let align = if block_align == 0 {
-            expected_align
-        } else if block_align != expected_align {
-            return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
-        } else {
-            block_align
-        };
-
         Ok(Self {
-            sample_rate,
-            channels,
+            sample_rate: f.rate,
+            channels: f.channels as u16,
             encoding,
-            block_align: align,
+            block_align: f.stride as u16,
         })
     }
 
+    fn bytes(self) -> [u8; 18] {
+        WAVEFORMATEX {
+            wFormatTag: if self.encoding == SampleEncoding::F32 {
+                WAVE_FORMAT_IEEE_FLOAT
+            } else {
+                WAVE_FORMAT_PCM
+            },
+            nChannels: self.channels,
+            nSamplesPerSec: self.sample_rate,
+            nAvgBytesPerSec: self.sample_rate.saturating_mul(self.block_align.into()),
+            nBlockAlign: self.block_align,
+            wBitsPerSample: (self.encoding.bytes_per_sample() * 8) as u16,
+            cbSize: 0,
+        }
+        .bytes()
+    }
     pub const fn bytes_per_frame(self) -> usize {
         self.block_align as usize
     }
@@ -602,159 +597,49 @@ impl PcmFormat {
 
 #[inline]
 pub fn f32_to_i16(sample: f32) -> i16 {
-    if !sample.is_finite() {
-        return 0;
-    }
-    let clamped = sample.clamp(-1.0, 1.0);
-    if clamped >= 1.0 {
-        i16::MAX
-    } else if clamped <= -1.0 {
-        i16::MIN
-    } else {
-        let scaled = clamped * 32767.0;
-        if scaled >= 0.0 {
-            (scaled + 0.5) as i16
-        } else {
-            (scaled - 0.5) as i16
-        }
-    }
+    wau_sample(sample.to_bits())
 }
 
-#[inline]
-fn decode_sample(encoding: SampleEncoding, bytes: &[u8]) -> f32 {
-    match encoding {
-        SampleEncoding::U8 => (f32::from(bytes[0]) - 128.0) / 128.0,
-        SampleEncoding::I16 => {
-            let v = i16::from_le_bytes([bytes[0], bytes[1]]);
-            f32::from(v) / 32768.0
-        }
-        SampleEncoding::I24 => {
-            // Sign-extend 24-bit little-endian into i32.
-            let raw = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8;
-            (raw as f32) / 8_388_608.0
-        }
-        SampleEncoding::I32 => {
-            let v = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            (v as f32) / 2_147_483_648.0
-        }
-        SampleEncoding::F32 => {
-            let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if v.is_finite() { v } else { 0.0 }
-        }
-    }
-}
-
-/// Downmix 1..=8 channels (standard Windows WAVEFORMATEXTENSIBLE channel order) into stereo `[L, R]`.
-#[inline]
 pub fn downmix_to_stereo(channels: &[f32]) -> [f32; 2] {
-    const SQRT_HALF: f32 = 0.707_106_77;
-    const SURROUND_GAIN: f32 = 0.707_106_77;
-    match channels.len() {
-        0 => [0.0, 0.0],
-        1 => [channels[0], channels[0]],
-        2 => [channels[0], channels[1]],
-        3 => {
-            // FL, FR, FC (or FL, FR, LFE)
-            let c = channels[2] * SQRT_HALF;
-            [
-                (channels[0] + c).clamp(-1.0, 1.0),
-                (channels[1] + c).clamp(-1.0, 1.0),
-            ]
-        }
-        4 => {
-            // Quad: FL, FR, BL, BR
-            [
-                (channels[0] + channels[2] * SURROUND_GAIN).clamp(-1.0, 1.0),
-                (channels[1] + channels[3] * SURROUND_GAIN).clamp(-1.0, 1.0),
-            ]
-        }
-        5 => {
-            // 5.0: FL, FR, FC, BL, BR
-            let c = channels[2] * SQRT_HALF;
-            [
-                (channels[0] + c + channels[3] * SURROUND_GAIN).clamp(-1.0, 1.0),
-                (channels[1] + c + channels[4] * SURROUND_GAIN).clamp(-1.0, 1.0),
-            ]
-        }
-        6 => {
-            // 5.1: FL, FR, FC, LFE, BL/SL, BR/SR
-            let c = channels[2] * SQRT_HALF;
-            let lfe = channels[3] * 0.5;
-            [
-                (channels[0] + c + lfe + channels[4] * SURROUND_GAIN).clamp(-1.0, 1.0),
-                (channels[1] + c + lfe + channels[5] * SURROUND_GAIN).clamp(-1.0, 1.0),
-            ]
-        }
-        7 => {
-            // 6.1: FL, FR, FC, LFE, BC, SL, SR
-            let c = channels[2] * SQRT_HALF;
-            let lfe = channels[3] * 0.5;
-            let bc = channels[4] * 0.5;
-            [
-                (channels[0] + c + lfe + bc + channels[5] * SURROUND_GAIN).clamp(-1.0, 1.0),
-                (channels[1] + c + lfe + bc + channels[6] * SURROUND_GAIN).clamp(-1.0, 1.0),
-            ]
-        }
-        _ => {
-            // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
-            let c = channels[2] * SQRT_HALF;
-            let lfe = channels[3] * 0.5;
-            [
-                (channels[0] + c + lfe + (channels[4] + channels[6]) * SURROUND_GAIN)
-                    .clamp(-1.0, 1.0),
-                (channels[1] + c + lfe + (channels[5] + channels[7]) * SURROUND_GAIN)
-                    .clamp(-1.0, 1.0),
-            ]
-        }
+    let n = channels.len().min(8);
+    let fmt = PcmFormat {
+        channels: n as u16,
+        block_align: (4 * n) as u16,
+        ..PcmFormat::mix_f32_48k_stereo()
+    };
+    let mut pcm = [0; 32];
+    for (dst, sample) in pcm.chunks_exact_mut(4).zip(channels) {
+        dst.copy_from_slice(&sample.to_le_bytes());
     }
+    let mut pair = [0; 2];
+    wau_float(
+        &fmt.bytes(),
+        &pcm[..4 * n],
+        1f32.to_bits(),
+        1f32.to_bits(),
+        &mut pair,
+    );
+    pair.map(f32::from_bits)
 }
 
-#[inline]
-fn decode_stereo_frame(fmt: PcmFormat, frame_bytes: &[u8]) -> [f32; 2] {
-    let bps = fmt.encoding.bytes_per_sample();
-    let ch = fmt.channels as usize;
-    if ch == 1 {
-        let s = decode_sample(fmt.encoding, &frame_bytes[..bps]);
-        return [s, s];
-    }
-    if ch == 2 {
-        let l = decode_sample(fmt.encoding, &frame_bytes[..bps]);
-        let r = decode_sample(fmt.encoding, &frame_bytes[bps..bps * 2]);
-        return [l, r];
-    }
-    let mut scratch = [0.0f32; 8];
-    let n = ch.min(8);
-    for (i, slot) in scratch.iter_mut().take(n).enumerate() {
-        *slot = decode_sample(fmt.encoding, &frame_bytes[i * bps..(i + 1) * bps]);
-    }
-    downmix_to_stereo(&scratch[..n])
-}
-
-/// Stateful streaming linear resampler converting arbitrary PCM formats to 48 kHz stereo `i16`.
 #[derive(Clone, Debug, Default)]
-pub struct StreamingResampler {
-    /// Fractional input phase in 32.32 fixed-point relative to the next input frame.
-    phase_fp: u64,
-    prev_frame: [f32; 2],
-    has_prev: bool,
-}
+pub struct StreamingResampler(Phase);
 
 impl StreamingResampler {
     pub const fn new() -> Self {
-        Self {
-            phase_fp: 0,
-            prev_frame: [0.0, 0.0],
-            has_prev: false,
-        }
+        Self(Phase {
+            fraction: 0,
+            left: 0,
+            right: 0,
+            frames: 0,
+            status: 0,
+        })
     }
 
     pub fn reset(&mut self) {
-        self.phase_fp = 0;
-        self.prev_frame = [0.0, 0.0];
-        self.has_prev = false;
+        *self = Self::new();
     }
 
-    /// Convert and resample `input_bytes` in `fmt` to 48 kHz stereo `i16`, scaling by `[gain_l, gain_r]`.
     pub fn convert_and_resample(
         &mut self,
         fmt: PcmFormat,
@@ -762,109 +647,27 @@ impl StreamingResampler {
         gain: [f32; 2],
         out: &mut Vec<[i16; 2]>,
     ) {
-        let bpf = fmt.bytes_per_frame();
-        if bpf == 0 {
+        let data = fmt.bytes();
+        let f = wau_parse(&data);
+        if f.status != 0 {
             return;
         }
-        let in_frames = input_bytes.len() / bpf;
-        if in_frames == 0 {
+        let n = input_bytes.len() / f.stride as usize;
+        let capacity = client_to_native_frames(n as u64, f.rate) as usize + 1;
+        let offset = out.len();
+        if out.try_reserve(capacity).is_err() {
             return;
         }
-
-        let unit_gain = (gain[0] - 1.0).abs() < 1e-6 && (gain[1] - 1.0).abs() < 1e-6;
-
-        // Zero-overhead fast path: 48 kHz stereo i16.
-        if fmt.is_native_i16() {
-            out.reserve(in_frames);
-            for i in 0..in_frames {
-                let off = i * 4;
-                let l = i16::from_le_bytes([input_bytes[off], input_bytes[off + 1]]);
-                let r = i16::from_le_bytes([input_bytes[off + 2], input_bytes[off + 3]]);
-                if unit_gain {
-                    out.push([l, r]);
-                } else {
-                    out.push([
-                        scale_i16(l, gain[0]),
-                        scale_i16(r, gain[1]),
-                    ]);
-                }
-            }
-            return;
-        }
-
-        // Fast path: already 48 kHz (format conversion + channel downmix only).
-        if fmt.sample_rate == NATIVE_SAMPLE_RATE {
-            out.reserve(in_frames);
-            for i in 0..in_frames {
-                let frame = decode_stereo_frame(fmt, &input_bytes[i * bpf..(i + 1) * bpf]);
-                out.push([
-                    f32_to_i16(frame[0] * gain[0]),
-                    f32_to_i16(frame[1] * gain[1]),
-                ]);
-            }
-            return;
-        }
-
-        // General streaming linear resampler using 32.32 fixed-point step.
-        // step = (src_rate << 32) / NATIVE_SAMPLE_RATE
-        let step_fp = ((u64::from(fmt.sample_rate)) << 32) / u64::from(NATIVE_SAMPLE_RATE);
-        if step_fp == 0 {
-            return;
-        }
-
-        let est_out = ((in_frames as u64) * u64::from(NATIVE_SAMPLE_RATE)
-            / u64::from(fmt.sample_rate)) as usize
-            + 4;
-        out.reserve(est_out);
-
-        let mut prev = if self.has_prev {
-            self.prev_frame
-        } else {
-            decode_stereo_frame(fmt, &input_bytes[..bpf])
-        };
-
-        // `phase_fp` is indexed into the virtual stream where index 0 is `prev` and index 1..=in_frames are `input_bytes`.
-        // On the very first chunk (`!has_prev`), start at index 1.0 (the first real sample) so there's no duplicate frame.
-        if !self.has_prev {
-            self.phase_fp = 1u64 << 32;
-            self.has_prev = true;
-        }
-
-        let limit_fp = (in_frames as u64) << 32;
-        let mut cached_idx: usize = 0;
-        let mut cached_sample = prev;
-
-        while self.phase_fp <= limit_fp {
-            let idx = (self.phase_fp >> 32) as usize;
-            let frac = ((self.phase_fp & 0xFFFF_FFFF) as f32) * (1.0 / 4_294_967_296.0);
-
-            let s0 = if idx == 0 {
-                prev
-            } else if idx == cached_idx {
-                cached_sample
-            } else {
-                let f = decode_stereo_frame(fmt, &input_bytes[(idx - 1) * bpf..idx * bpf]);
-                cached_idx = idx;
-                cached_sample = f;
-                f
-            };
-            let s1 = if idx >= in_frames {
-                s0
-            } else {
-                decode_stereo_frame(fmt, &input_bytes[idx * bpf..(idx + 1) * bpf])
-            };
-
-            let l = s0[0] + (s1[0] - s0[0]) * frac;
-            let r = s0[1] + (s1[1] - s0[1]) * frac;
-            out.push([f32_to_i16(l * gain[0]), f32_to_i16(r * gain[1])]);
-
-            self.phase_fp = self.phase_fp.saturating_add(step_fp);
-        }
-
-        prev = decode_stereo_frame(fmt, &input_bytes[(in_frames - 1) * bpf..in_frames * bpf]);
-        self.prev_frame = prev;
-        // Shift phase back by `in_frames` so `prev` becomes index 0 of the next chunk.
-        self.phase_fp = self.phase_fp.saturating_sub(limit_fp);
+        out.resize(offset + capacity, [0; 2]);
+        self.0 = wau_convert(
+            &data,
+            input_bytes,
+            gain[0].to_bits(),
+            gain[1].to_bits(),
+            self.0,
+            out[offset..].as_flattened_mut(),
+        );
+        out.truncate(offset + self.0.frames);
     }
 }
 
@@ -878,145 +681,100 @@ pub fn convert_pcm_to_native_i16(fmt: PcmFormat, input_bytes: &[u8]) -> Vec<[i16
 
 #[inline]
 pub fn scale_i16(sample: i16, gain: f32) -> i16 {
-    if !gain.is_finite() || gain <= 0.0 {
-        return 0;
-    }
-    let scaled = f32::from(sample) * gain.clamp(0.0, 1.0);
-    scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+    let mut dst = [0; 2];
+    let level = if gain.is_finite() {
+        gain.min(1.0).to_bits()
+    } else {
+        0
+    };
+    wau_convert(
+        &PcmFormat::native_stereo_i16().bytes(),
+        [sample.to_le_bytes(), [0; 2]].as_flattened(),
+        level,
+        level,
+        Phase::default(),
+        &mut dst,
+    );
+    dst[0]
 }
-
-// ---------------------------------------------------------------------------
-// Native 48 kHz stereo i16 ring buffer
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct AudioRingBuffer {
-    buf: Vec<[i16; 2]>,
-    read_pos: usize,
-    write_pos: usize,
-    len: usize,
+    buf: VecDeque<[i16; 2]>,
+    capacity: usize,
     total_written: u64,
     total_read: u64,
 }
 
 impl AudioRingBuffer {
     pub fn new(capacity_frames: usize) -> Self {
-        let cap = capacity_frames.max(480);
+        let capacity = capacity_frames.max(480);
         Self {
-            buf: vec![[0, 0]; cap],
-            read_pos: 0,
-            write_pos: 0,
-            len: 0,
+            buf: VecDeque::with_capacity(capacity),
+            capacity,
             total_written: 0,
             total_read: 0,
         }
     }
-
     pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn buffered_frames(&self) -> usize {
         self.buf.len()
     }
-
-    pub fn buffered_frames(&self) -> usize {
-        self.len
-    }
-
     pub fn free_frames(&self) -> usize {
-        self.buf.len().saturating_sub(self.len)
+        self.capacity - self.buf.len()
     }
-
     pub fn total_written(&self) -> u64 {
         self.total_written
     }
-
     pub fn total_read(&self) -> u64 {
         self.total_read
     }
-
     pub fn clear(&mut self) {
-        self.read_pos = 0;
-        self.write_pos = 0;
-        self.len = 0;
+        self.buf.clear();
     }
-
     pub fn reset_counters(&mut self) {
         self.clear();
         self.total_written = 0;
         self.total_read = 0;
     }
-
     pub fn push_frames(&mut self, frames: &[[i16; 2]]) -> usize {
-        let cap = self.buf.len();
-        let count = frames.len().min(self.free_frames());
-        for &frame in &frames[..count] {
-            self.buf[self.write_pos] = frame;
-            self.write_pos += 1;
-            if self.write_pos == cap {
-                self.write_pos = 0;
-            }
-        }
-        self.len += count;
-        self.total_written = self.total_written.saturating_add(count as u64);
-        count
-    }
-
-    pub fn push_silence(&mut self, count: usize) -> usize {
-        let cap = self.buf.len();
-        let n = count.min(self.free_frames());
-        for _ in 0..n {
-            self.buf[self.write_pos] = [0, 0];
-            self.write_pos += 1;
-            if self.write_pos == cap {
-                self.write_pos = 0;
-            }
-        }
-        self.len += n;
+        let n = frames.len().min(self.free_frames());
+        self.buf.extend(&frames[..n]);
         self.total_written = self.total_written.saturating_add(n as u64);
         n
     }
-
-    /// Pop up to `dst.len()` frames into `dst`, returning the number of frames read.
-    pub fn pop_frames(&mut self, dst: &mut [[i16; 2]]) -> usize {
-        let cap = self.buf.len();
-        let count = dst.len().min(self.len);
-        for slot in &mut dst[..count] {
-            *slot = self.buf[self.read_pos];
-            self.read_pos += 1;
-            if self.read_pos == cap {
-                self.read_pos = 0;
-            }
-        }
-        self.len -= count;
-        self.total_read = self.total_read.saturating_add(count as u64);
-        count
-    }
-
-    /// Mix up to `accum.len()` frames into `accum` (accumulating `i32` stereo samples),
-    /// returning how many frames were consumed from this ring.
-    pub fn mix_into(&mut self, accum: &mut [[i32; 2]]) -> usize {
-        let cap = self.buf.len();
-        let count = accum.len().min(self.len);
-        for slot in &mut accum[..count] {
-            let frame = self.buf[self.read_pos];
-            slot[0] += i32::from(frame[0]);
-            slot[1] += i32::from(frame[1]);
-            self.read_pos += 1;
-            if self.read_pos == cap {
-                self.read_pos = 0;
-            }
-        }
-        self.len -= count;
-        self.total_read = self.total_read.saturating_add(count as u64);
-        count
-    }
-
-    /// Advance read pointer (discarding frames) to simulate real-time drain when no hardware sink is attached.
-    pub fn drain_frames(&mut self, count: usize) -> usize {
-        let cap = self.buf.len();
-        let n = count.min(self.len);
-        self.read_pos = (self.read_pos + n) % cap;
-        self.len -= n;
-        self.total_read = self.total_read.saturating_add(n as u64);
+    pub fn push_silence(&mut self, count: usize) -> usize {
+        let n = count.min(self.free_frames());
+        self.buf.resize(self.buf.len() + n, [0; 2]);
+        self.total_written = self.total_written.saturating_add(n as u64);
         n
+    }
+    fn take(&mut self, count: usize) -> alloc::collections::vec_deque::Drain<'_, [i16; 2]> {
+        let n = count.min(self.buf.len());
+        self.total_read = self.total_read.saturating_add(n as u64);
+        self.buf.drain(..n)
+    }
+    pub fn pop_frames(&mut self, dst: &mut [[i16; 2]]) -> usize {
+        let frames = self.take(dst.len());
+        let n = frames.len();
+        for (out, frame) in dst.iter_mut().zip(frames) {
+            *out = frame;
+        }
+        n
+    }
+    pub fn mix_into(&mut self, accum: &mut [[i32; 2]]) -> usize {
+        let frames = self.take(accum.len());
+        let n = frames.len();
+        for (out, frame) in accum.iter_mut().zip(frames) {
+            out[0] += i32::from(frame[0]);
+            out[1] += i32::from(frame[1]);
+        }
+        n
+    }
+    pub fn drain_frames(&mut self, count: usize) -> usize {
+        self.take(count).len()
     }
 }
 
@@ -1034,8 +792,8 @@ pub fn client_to_native_frames(client_frames: u64, client_rate: u32) -> u64 {
     if client_rate == 0 || client_rate == NATIVE_SAMPLE_RATE {
         return client_frames;
     }
-    ((u128::from(client_frames) * u128::from(NATIVE_SAMPLE_RATE))
-        .div_ceil(u128::from(client_rate))) as u64
+    ((u128::from(client_frames) * u128::from(NATIVE_SAMPLE_RATE)).div_ceil(u128::from(client_rate)))
+        as u64
 }
 
 /// Convert native 48 kHz frames to client-rate frames.
@@ -1046,9 +804,34 @@ pub fn native_to_client_frames(native_frames: u64, client_rate: u32) -> u64 {
     ((u128::from(native_frames) * u128::from(client_rate)) / u128::from(NATIVE_SAMPLE_RATE)) as u64
 }
 
-// ---------------------------------------------------------------------------
-// WASAPI IAudioClient / IAudioRenderClient / IAudioClock state machine
-// ---------------------------------------------------------------------------
+fn check(status: u32) -> Result<(), u32> {
+    if status == S_OK { Ok(()) } else { Err(status) }
+}
+
+// Standalone handles have no guest heap. Their process lease owns all object IDs.
+#[derive(Debug)]
+struct Process(u32);
+
+impl Process {
+    fn new() -> Arc<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(u32::MAX);
+        Arc::new(Self(NEXT.fetch_sub(1, Ordering::Relaxed)))
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        while wau_retire(self.0) == AUDCLNT_E_BUFFER_OPERATION_PENDING {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn iid(id: [u8; 16]) -> u32 {
+    wau_iid(
+        u64::from_le_bytes(id[..8].try_into().unwrap()),
+        u64::from_le_bytes(id[8..].try_into().unwrap()),
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct WasapiStreamState {
@@ -1070,14 +853,15 @@ pub struct WasapiStreamState {
     pub master_volume: f32,
     pub muted: bool,
     pub channel_volumes: [f32; 8],
-    start_ns: u64,
-    last_wall_ns: u64,
-    last_event_period: u64,
-    fractional_ns_rem: u64,
+    process: Arc<Process>,
+    client: u64,
+    render: u64,
 }
 
 impl WasapiStreamState {
     pub fn new() -> Self {
+        let process = Process::new();
+        let client = wau_activate(process.0, iid(IID_IAudioClient), 1);
         Self {
             initialized: false,
             started: false,
@@ -1097,11 +881,14 @@ impl WasapiStreamState {
             master_volume: 1.0,
             muted: false,
             channel_volumes: [1.0; 8],
-            start_ns: 0,
-            last_wall_ns: 0,
-            last_event_period: 0,
-            fractional_ns_rem: 0,
+            process,
+            client: client.value,
+            render: 0,
         }
+    }
+
+    fn state(&self, now: u64) -> Snapshot {
+        wau_state(self.process.0, self.client, now)
     }
 
     pub fn initialize(
@@ -1112,144 +899,79 @@ impl WasapiStreamState {
         hns_periodicity: i64,
         format: PcmFormat,
     ) -> Result<usize, u32> {
-        if self.initialized {
-            return Err(AUDCLNT_E_ALREADY_INITIALIZED);
-        }
-        if share_mode != AUDCLNT_SHAREMODE_SHARED && share_mode != AUDCLNT_SHAREMODE_EXCLUSIVE {
-            return Err(E_INVALIDARG);
-        }
-
-        let default_period = hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, format.sample_rate).max(64);
-        let min_period = hns_to_frames(MIN_DEVICE_PERIOD_HNS, format.sample_rate).max(32);
-        let req_period = if hns_periodicity > 0 {
-            hns_to_frames(hns_periodicity, format.sample_rate).max(min_period)
-        } else {
-            default_period
-        };
-
-        let req_buf = if hns_buffer_duration > 0 {
-            hns_to_frames(hns_buffer_duration, format.sample_rate)
-        } else {
-            default_period.saturating_mul(4)
-        };
-        // Ensure at least 2 periods of buffer so event-driven ping-pong double buffering always works.
-        let min_buf = req_period.saturating_mul(2).max(default_period);
-        if min_buf > MAX_BUFFER_FRAMES {
-            return Err(AUDCLNT_E_INVALID_DEVICE_PERIOD);
-        }
-        let buffer_frames = req_buf.clamp(min_buf, MAX_BUFFER_FRAMES);
-
-        let native_cap = (client_to_native_frames(u64::from(buffer_frames), format.sample_rate)
-            as usize)
-            .saturating_add(1024)
-            .min(MAX_BUFFER_FRAMES as usize);
-
+        let pid = self.process.0;
+        let bytes = format.bytes();
+        check(wau_initialize(
+            pid,
+            self.client,
+            share_mode,
+            stream_flags,
+            hns_buffer_duration,
+            hns_periodicity,
+            &bytes,
+            2,
+        ))?;
+        let render = wau_service(pid, self.client, iid(IID_IAudioRenderClient), 3);
+        check(render.status)?;
+        self.render = render.value;
+        let s = self.state(0);
         self.initialized = true;
-        self.started = false;
-        self.share_mode = share_mode;
-        self.stream_flags = stream_flags;
         self.format = format;
-        self.buffer_frames = buffer_frames;
-        self.period_frames = req_period;
-        self.pending_frames = None;
-        self.resampler.reset();
-        self.ring = AudioRingBuffer::new(native_cap);
-        self.frames_written_client = 0;
-        self.frames_played_client = 0;
-        self.last_event_period = 0;
-        self.fractional_ns_rem = 0;
-
-        let staging_bytes = (buffer_frames as usize).saturating_mul(format.bytes_per_frame());
-        self.guest_buf_bytes = staging_bytes;
-        Ok(staging_bytes)
+        self.stream_flags = s.flags;
+        self.share_mode = share_mode;
+        self.buffer_frames = s.capacity;
+        self.period_frames = s.period;
+        self.guest_buf_bytes = s.capacity as usize * s.stride as usize;
+        self.ring =
+            AudioRingBuffer::new(client_to_native_frames(s.capacity.into(), s.rate) as usize + 1);
+        Ok(self.guest_buf_bytes)
     }
 
     pub fn set_event_handle(&mut self, handle: u64) -> Result<(), u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
-        }
-        if (self.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) == 0 {
-            return Err(AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED);
-        }
-        if handle == 0 {
-            return Err(E_INVALIDARG);
-        }
-        self.event_handle = handle;
+        check(wau_set_event(self.process.0, self.client, handle))?;
+        self.event_handle = self.state(0).event;
         Ok(())
     }
 
     pub fn start(&mut self, now_ns: u64) -> Result<(), u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
+        let n = wau_start(self.process.0, self.client, now_ns, true);
+        check(n.status)?;
+        if n.callback != 0 {
+            check(wau_delivered(n))?;
         }
-        if (self.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0 && self.event_handle == 0 {
-            return Err(AUDCLNT_E_EVENTHANDLE_NOT_SET);
-        }
-        if !self.started {
-            self.started = true;
-            if self.start_ns == 0 {
-                self.start_ns = now_ns;
-            }
-            self.last_wall_ns = now_ns;
-        }
+        self.started = true;
         Ok(())
     }
 
     pub fn stop(&mut self, now_ns: u64) -> Result<(), u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
-        }
-        if self.started {
-            let _ = self.advance_wall_clock(now_ns);
-            self.started = false;
-        }
+        self.advance_wall_clock(now_ns);
+        check(wau_stop(self.process.0, self.client))?;
+        self.started = false;
         Ok(())
     }
 
     pub fn reset(&mut self) -> Result<(), u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
-        }
-        if self.started {
-            return Err(AUDCLNT_E_NOT_STOPPED);
-        }
-        if self.pending_frames.is_some() {
-            return Err(AUDCLNT_E_BUFFER_OPERATION_PENDING);
-        }
+        check(wau_reset(self.process.0, self.client))?;
         self.ring.reset_counters();
         self.resampler.reset();
         self.frames_written_client = 0;
         self.frames_played_client = 0;
-        self.start_ns = 0;
-        self.last_wall_ns = 0;
-        self.last_event_period = 0;
-        self.fractional_ns_rem = 0;
+        self.pending_frames = None;
         Ok(())
     }
 
     pub fn current_padding(&self) -> Result<u32, u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
-        }
-        let native_queued = self.ring.buffered_frames() as u64;
-        let client_queued = native_to_client_frames(native_queued, self.format.sample_rate);
-        Ok(client_queued.min(u64::from(self.buffer_frames)) as u32)
+        let s = self.state(0);
+        check(s.status)?;
+        Ok(s.padding)
     }
 
     pub fn begin_get_buffer(&mut self, requested_frames: u32) -> Result<usize, u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
-        }
-        if self.pending_frames.is_some() {
-            return Err(AUDCLNT_E_OUT_OF_ORDER);
-        }
-        let padding = self.current_padding()?;
-        let available = self.buffer_frames.saturating_sub(padding);
-        if requested_frames > available {
-            return Err(AUDCLNT_E_BUFFER_TOO_LARGE);
-        }
+        check(self.state(0).status)?;
+        let r = wau_get_buffer(self.process.0, self.render, 1, requested_frames);
+        check(r.status)?;
         self.pending_frames = Some(requested_frames);
-        Ok((requested_frames as usize).saturating_mul(self.format.bytes_per_frame()))
+        Ok(r.kind as usize)
     }
 
     pub fn effective_stereo_gain(&self) -> [f32; 2] {
@@ -1272,141 +994,96 @@ impl WasapiStreamState {
         flags: u32,
         pcm_bytes: &[u8],
     ) -> Result<(), u32> {
-        if !self.initialized {
-            return Err(AUDCLNT_E_NOT_INITIALIZED);
-        }
-        let Some(requested) = self.pending_frames else {
-            return Err(AUDCLNT_E_OUT_OF_ORDER);
-        };
-        if num_frames_written > requested {
-            return Err(AUDCLNT_E_INVALID_SIZE);
-        }
+        let pid = self.process.0;
+        check(self.state(0).status)?;
+        check(wau_mute(pid, self.client, self.muted.into()))?;
+        let r = wau_render_request(pid, self.render, 1, num_frames_written, flags);
+        check(r.status)?;
+        let pcm = pcm_bytes.get(..r.kind as usize).ok_or(E_POINTER)?;
+        check(wau_release_buffer(
+            pid,
+            self.render,
+            1,
+            r.extra,
+            num_frames_written,
+            flags,
+            pcm,
+        ))?;
         self.pending_frames = None;
-
-        if num_frames_written == 0 {
-            return Ok(());
-        }
-
-        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || self.muted {
-            let native_frames =
-                client_to_native_frames(u64::from(num_frames_written), self.format.sample_rate)
-                    as usize;
-            self.ring.push_silence(native_frames);
+        self.frames_written_client += u64::from(num_frames_written);
+        if r.kind == 0 {
+            self.ring.push_silence(client_to_native_frames(
+                num_frames_written.into(),
+                self.format.sample_rate,
+            ) as usize);
         } else {
-            let need_bytes =
-                (num_frames_written as usize).saturating_mul(self.format.bytes_per_frame());
-            let slice = &pcm_bytes[..need_bytes.min(pcm_bytes.len())];
-            let mut converted = Vec::new();
-            let gain = self.effective_stereo_gain();
-            self.resampler
-                .convert_and_resample(self.format, slice, gain, &mut converted);
-            self.ring.push_frames(&converted);
+            let mut out = Vec::new();
+            self.resampler.convert_and_resample(
+                self.format,
+                pcm,
+                self.effective_stereo_gain(),
+                &mut out,
+            );
+            self.ring.push_frames(&out);
         }
-
-        self.frames_written_client = self
-            .frames_written_client
-            .saturating_add(u64::from(num_frames_written));
         Ok(())
     }
 
-    /// Called by the hardware audio pump worker after mixing `consumed_native` frames from `self.ring`.
-    /// Returns `true` if `event_handle` should be signaled.
     pub fn on_hardware_consumed(&mut self, consumed_native: usize, now_ns: u64) -> bool {
         if !self.started {
             return false;
         }
-        self.last_wall_ns = now_ns;
-        self.frames_played_client = native_to_client_frames(
-            self.ring.total_read(),
-            self.format.sample_rate,
-        )
-        .min(self.frames_written_client);
-        let _ = consumed_native;
-        self.should_signal_event(now_ns)
+        if consumed_native != 0 {
+            let end = self.ring.total_read().max(consumed_native as u64);
+            if safe::wau_mix(end, consumed_native, &mut |_| S_OK) == S_OK {
+                wau_complete(end);
+            }
+        }
+        self.update_position(now_ns)
     }
 
-    /// Wall-clock fallback pacing when no hardware audio backend is active (e.g. headless VM).
-    /// Drains the ring at real-time 48 kHz and returns `true` if `event_handle` should be signaled.
     pub fn advance_wall_clock(&mut self, now_ns: u64) -> bool {
         if !self.started {
             return false;
         }
-        if self.last_wall_ns == 0 || now_ns <= self.last_wall_ns {
-            self.last_wall_ns = now_ns;
-            return false;
-        }
-        let delta_ns = now_ns - self.last_wall_ns;
-        self.last_wall_ns = now_ns;
+        wau_pace(now_ns);
+        self.update_position(now_ns)
+    }
 
-        // frames = (delta_ns * 48000 + rem) / 1_000_000_000
-        let total = u128::from(delta_ns) * u128::from(NATIVE_SAMPLE_RATE)
-            + u128::from(self.fractional_ns_rem);
-        let frames = (total / 1_000_000_000u128) as usize;
-        self.fractional_ns_rem = (total % 1_000_000_000u128) as u64;
-
-        if frames > 0 {
-            let drained = self.ring.drain_frames(frames);
-            if drained > 0 {
-                self.frames_played_client = native_to_client_frames(
-                    self.ring.total_read(),
-                    self.format.sample_rate,
-                )
-                .min(self.frames_written_client);
+    fn update_position(&mut self, now_ns: u64) -> bool {
+        let s = self.state(now_ns);
+        self.frames_played_client = s.position;
+        let played = client_to_native_frames(s.position, s.rate);
+        self.ring
+            .drain_frames(played.saturating_sub(self.ring.total_read()) as usize);
+        let mut signal = false;
+        loop {
+            let n = wau_event(now_ns);
+            if n.callback == 0 {
+                break;
             }
+            signal |= n.pid == self.process.0;
+            wau_delivered(n);
         }
-        self.should_signal_event(now_ns)
+        signal
     }
 
-    fn should_signal_event(&mut self, now_ns: u64) -> bool {
-        if self.event_handle == 0 || (self.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) == 0 {
-            return false;
-        }
-        let period_ns = (u64::from(self.period_frames.max(64)) * 1_000_000_000)
-            / u64::from(self.format.sample_rate.max(1));
-        if period_ns == 0 {
-            return false;
-        }
-        let elapsed = now_ns.saturating_sub(self.start_ns);
-        let period_idx = elapsed / period_ns;
-        let has_room = self.current_padding().unwrap_or(self.buffer_frames)
-            < self.buffer_frames.saturating_sub(self.period_frames / 2);
-        if period_idx > self.last_event_period && has_room {
-            self.last_event_period = period_idx;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns `(frequency_hz, position_frames, qpc_100ns)`.
     pub fn clock_position(&self, now_ns: u64) -> (u64, u64, u64) {
-        (
-            u64::from(self.format.sample_rate),
-            self.frames_played_client,
-            now_ns / 100,
-        )
+        let s = self.state(now_ns);
+        (s.rate.into(), s.position, s.qpc)
     }
 
     pub fn set_master_volume(&mut self, level: f32) -> Result<(), u32> {
-        if !level.is_finite() || !(0.0..=1.0).contains(&level) {
-            return Err(E_INVALIDARG);
-        }
-        self.master_volume = level;
+        check(wau_master(self.process.0, self.client, level.to_bits()))?;
+        self.master_volume = f32::from_bits(self.state(0).master);
         Ok(())
     }
-
     pub fn set_channel_volume(&mut self, index: u32, level: f32) -> Result<(), u32> {
-        if index >= u32::from(self.format.channels)
-            || !level.is_finite()
-            || !(0.0..=1.0).contains(&level)
-        {
-            return Err(E_INVALIDARG);
-        }
+        check(wau_channel(self.process.0, self.client, index, true, level.to_bits()).status)?;
         self.channel_volumes[index as usize] = level;
         Ok(())
     }
 }
-
 impl Default for WasapiStreamState {
     fn default() -> Self {
         Self::new()
@@ -1439,12 +1116,27 @@ pub struct WaveOutStreamState {
     pub frames_played_client: u64,
     pub prepared_headers: BTreeMap<u64, u32>,
     pub queued_headers: VecDeque<QueuedWaveHdr>,
-    last_wall_ns: u64,
-    fractional_ns_rem: u64,
+    process: Arc<Process>,
+    handle: u64,
 }
 
 impl WaveOutStreamState {
     pub fn new(format: PcmFormat, callback: u64, instance: u64, callback_flags: u32) -> Self {
+        let process = Process::new();
+        // Completion keys are read through the per-process callback channel.
+        let open = wau_wave_open(
+            process.0,
+            0,
+            &format.bytes(),
+            1,
+            instance,
+            CALLBACK_FUNCTION,
+            1,
+            true,
+        );
+        if open.callback != 0 {
+            wau_delivered(open);
+        }
         Self {
             format,
             callback,
@@ -1458,8 +1150,8 @@ impl WaveOutStreamState {
             frames_played_client: 0,
             prepared_headers: BTreeMap::new(),
             queued_headers: VecDeque::new(),
-            last_wall_ns: 0,
-            fractional_ns_rem: 0,
+            process,
+            handle: open.handle,
         }
     }
 
@@ -1469,27 +1161,43 @@ impl WaveOutStreamState {
         [l, r]
     }
 
-    pub fn prepare_header(&mut self, hdr_ptr: u64, hdr: &mut WAVEHDR) -> u32 {
-        if hdr_ptr == 0 || hdr.lpData == 0 {
-            return MMSYSERR_INVALPARAM;
+    fn header(key: u64, h: &WAVEHDR) -> Header {
+        Header {
+            key,
+            data: h.lpData,
+            owner: 1,
+            size: size_of::<WAVEHDR>() as u32,
+            bytes: h.dwBufferLength,
+            flags: h.dwFlags,
         }
-        hdr.dwFlags = (hdr.dwFlags | WHDR_PREPARED) & !(WHDR_DONE | WHDR_INQUEUE);
-        self.prepared_headers.insert(hdr_ptr, hdr.dwBufferLength);
-        MMSYSERR_NOERROR
+    }
+
+    pub fn prepare_header(&mut self, hdr_ptr: u64, hdr: &mut WAVEHDR) -> u32 {
+        let r = wau_wave_prepare(
+            self.process.0,
+            self.handle,
+            Self::header(hdr_ptr, hdr),
+            true,
+        );
+        if r.status == 0 {
+            hdr.dwFlags = r.value as u32;
+            self.prepared_headers.insert(hdr_ptr, hdr.dwBufferLength);
+        }
+        r.status
     }
 
     pub fn unprepare_header(&mut self, hdr_ptr: u64, hdr: &mut WAVEHDR) -> u32 {
-        if hdr_ptr == 0 {
-            return MMSYSERR_INVALPARAM;
+        let r = wau_wave_prepare(
+            self.process.0,
+            self.handle,
+            Self::header(hdr_ptr, hdr),
+            false,
+        );
+        if r.status == 0 {
+            hdr.dwFlags = r.value as u32;
+            self.prepared_headers.remove(&hdr_ptr);
         }
-        if self.queued_headers.iter().any(|q| q.hdr_ptr == hdr_ptr)
-            || (hdr.dwFlags & WHDR_INQUEUE) != 0
-        {
-            return WAVERR_STILLPLAYING;
-        }
-        self.prepared_headers.remove(&hdr_ptr);
-        hdr.dwFlags &= !WHDR_PREPARED;
-        MMSYSERR_NOERROR
+        r.status
     }
 
     pub fn write_header(
@@ -1499,146 +1207,125 @@ impl WaveOutStreamState {
         pcm_bytes: &[u8],
         now_ns: u64,
     ) -> Result<(), u32> {
-        if hdr_ptr == 0 {
-            return Err(MMSYSERR_INVALPARAM);
+        let pid = self.process.0;
+        let format = wau_parse(&self.format.bytes());
+        if format.status != S_OK {
+            return Err(WAVERR_BADFORMAT);
         }
-        if (hdr.dwFlags & WHDR_PREPARED) == 0 && !self.prepared_headers.contains_key(&hdr_ptr) {
-            return Err(WAVERR_UNPREPARED);
-        }
-        if self.last_wall_ns == 0 {
-            self.last_wall_ns = now_ns;
-        }
-
-        let bpf = self.format.bytes_per_frame();
-        let client_frames = if bpf > 0 {
-            (pcm_bytes.len() / bpf) as u64
-        } else {
-            0
-        };
-        let gain = self.stereo_gain();
-        let mut converted = Vec::new();
+        check(wau_wave_volume(pid, self.handle, true, self.volume).status)?;
+        let r = wau_wave_write(
+            pid,
+            self.handle,
+            Self::header(hdr_ptr, hdr),
+            pcm_bytes,
+            now_ns,
+            true,
+        );
+        check(r.status)?;
+        hdr.dwFlags = r.value as u32;
+        let client_frames = pcm_bytes.len() as u64 / u64::from(format.stride);
+        let mut out = Vec::new();
         self.resampler
-            .convert_and_resample(self.format, pcm_bytes, gain, &mut converted);
-        self.ring.push_frames(&converted);
-
-        let end_native_frame = self.ring.total_written();
-        self.frames_submitted_client = self.frames_submitted_client.saturating_add(client_frames);
-
-        hdr.dwFlags = (hdr.dwFlags & !WHDR_DONE) | WHDR_INQUEUE;
+            .convert_and_resample(self.format, pcm_bytes, self.stereo_gain(), &mut out);
+        self.ring.push_frames(&out);
+        self.frames_submitted_client += client_frames;
         self.queued_headers.push_back(QueuedWaveHdr {
             hdr_ptr,
-            end_native_frame,
+            end_native_frame: self.ring.total_written(),
             client_frames,
         });
         Ok(())
     }
 
-    /// Collect any queued headers whose native frames have now been consumed.
     pub fn collect_completed_headers(&mut self) -> Vec<u64> {
-        let played_native = self.ring.total_read();
-        let mut completed = Vec::new();
-        while let Some(front) = self.queued_headers.front().copied() {
-            if played_native >= front.end_native_frame {
-                self.queued_headers.pop_front();
-                completed.push(front.hdr_ptr);
-            } else {
-                break;
-            }
+        let end = self.ring.total_read();
+        let played =
+            client_to_native_frames(self.position(TIME_SAMPLES).value, self.format.sample_rate);
+        let consumed = end.saturating_sub(played) as usize;
+        if consumed != 0 && !self.paused && safe::wau_mix(end, consumed, &mut |_| S_OK) == S_OK {
+            wau_complete(end);
         }
-        self.frames_played_client =
-            native_to_client_frames(played_native, self.format.sample_rate)
-                .min(self.frames_submitted_client);
-        completed
+        self.take_completions()
     }
 
-    /// Wall-clock fallback pacing when no hardware audio backend is active.
-    pub fn advance_wall_clock(&mut self, now_ns: u64) -> Vec<u64> {
-        if self.paused {
-            self.last_wall_ns = now_ns;
-            return Vec::new();
+    fn take_completions(&mut self) -> Vec<u64> {
+        loop {
+            let n = wau_wave_flags();
+            if n.key == 0 {
+                break;
+            }
+            wau_wave_ack(n, true);
         }
-        if self.last_wall_ns == 0 || now_ns <= self.last_wall_ns {
-            self.last_wall_ns = now_ns;
-            return self.collect_completed_headers();
+        let mut done = Vec::new();
+        loop {
+            let n = wau_callback(self.process.0, 1);
+            if n.message == 0 {
+                break;
+            }
+            done.push(n.key);
+            self.queued_headers.pop_front();
+            wau_delivered(n);
         }
-        let delta_ns = now_ns - self.last_wall_ns;
-        self.last_wall_ns = now_ns;
+        self.frames_played_client = self.position(TIME_SAMPLES).value;
+        let played = client_to_native_frames(self.frames_played_client, self.format.sample_rate);
+        self.ring
+            .drain_frames(played.saturating_sub(self.ring.total_read()) as usize);
+        done
+    }
 
-        let total = u128::from(delta_ns) * u128::from(NATIVE_SAMPLE_RATE)
-            + u128::from(self.fractional_ns_rem);
-        let frames = (total / 1_000_000_000u128) as usize;
-        self.fractional_ns_rem = (total % 1_000_000_000u128) as u64;
-        if frames > 0 {
-            self.ring.drain_frames(frames);
-        }
-        self.collect_completed_headers()
+    pub fn advance_wall_clock(&mut self, now_ns: u64) -> Vec<u64> {
+        wau_pace(now_ns);
+        self.take_completions()
     }
 
     pub fn pause(&mut self, now_ns: u64) -> Vec<u64> {
         let done = self.advance_wall_clock(now_ns);
-        self.paused = true;
+        self.paused = wau_wave_pause(self.process.0, self.handle) == 0;
         done
     }
-
     pub fn restart(&mut self, now_ns: u64) {
-        self.paused = false;
-        self.last_wall_ns = now_ns;
+        if wau_wave_restart(self.process.0, self.handle, now_ns, true) == 0 {
+            self.paused = false;
+        }
     }
-
-    /// Reset playback, discarding buffered audio and returning every queued header to complete.
     pub fn reset(&mut self) -> Vec<u64> {
+        if wau_wave_reset(self.process.0, self.handle) != 0 {
+            return Vec::new();
+        }
         self.ring.reset_counters();
         self.resampler.reset();
-        self.paused = false;
         self.frames_submitted_client = 0;
-        self.frames_played_client = 0;
-        self.fractional_ns_rem = 0;
-        let mut completed = Vec::with_capacity(self.queued_headers.len());
-        while let Some(hdr) = self.queued_headers.pop_front() {
-            completed.push(hdr.hdr_ptr);
-        }
-        completed
+        self.paused = false;
+        self.take_completions()
     }
-
     pub fn can_close(&self) -> bool {
         self.queued_headers.is_empty()
     }
 
+    fn position(&self, kind: u32) -> Reply {
+        wau_wave_position(
+            self.process.0,
+            self.handle,
+            kind,
+            size_of::<MMTIME>() as u32,
+        )
+    }
     pub fn get_position(&self, requested_type: u32) -> MMTIME {
-        let mut out = MMTIME::default();
-        match requested_type {
-            TIME_SAMPLES => {
-                out.wType = TIME_SAMPLES;
-                let samples = self.frames_played_client.min(u64::from(u32::MAX)) as u32;
-                out.u[..4].copy_from_slice(&samples.to_le_bytes());
-            }
-            TIME_MS => {
-                out.wType = TIME_MS;
-                let ms = (self.frames_played_client.saturating_mul(1000)
-                    / u64::from(self.format.sample_rate.max(1)))
-                .min(u64::from(u32::MAX)) as u32;
-                out.u[..4].copy_from_slice(&ms.to_le_bytes());
-            }
-            _ => {
-                out.wType = TIME_BYTES;
-                let bytes = self
-                    .frames_played_client
-                    .saturating_mul(u64::from(self.format.block_align))
-                    .min(u64::from(u32::MAX)) as u32;
-                out.u[..4].copy_from_slice(&bytes.to_le_bytes());
-            }
+        let r = self.position(requested_type);
+        MMTIME {
+            wType: r.kind,
+            u: r.value.to_le_bytes(),
         }
-        out
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    extern crate std;
+    // The device clock drives every active stream in the shared mixer.
+    static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn abi_struct_sizes_match_win64() {
@@ -1844,7 +1531,11 @@ mod tests {
         resampler.convert_and_resample(fmt44, &chunk, [1.0, 1.0], &mut out);
         resampler.convert_and_resample(fmt44, &chunk, [1.0, 1.0], &mut out);
         // 882 frames @ 44.1 kHz == 960 frames @ 48 kHz (+/- 1 frame boundary)
-        assert!((out.len() as i32 - 960).abs() <= 2, "got {} frames", out.len());
+        assert!(
+            (out.len() as i32 - 960).abs() <= 2,
+            "got {} frames",
+            out.len()
+        );
         for &[l, r] in &out {
             assert!((l - 8192).abs() <= 2);
             assert!((r + 8192).abs() <= 2);
@@ -1863,7 +1554,11 @@ mod tests {
             buf96.extend_from_slice(&(-10000i16).to_le_bytes());
         }
         let out96 = convert_pcm_to_native_i16(fmt96, &buf96);
-        assert!((out96.len() as i32 - 480).abs() <= 1, "got {} frames", out96.len());
+        assert!(
+            (out96.len() as i32 - 480).abs() <= 1,
+            "got {} frames",
+            out96.len()
+        );
     }
 
     #[test]
@@ -1896,6 +1591,7 @@ mod tests {
 
     #[test]
     fn wasapi_stream_lifecycle_padding_clock_and_events() {
+        let _guard = DEVICE.lock().unwrap();
         let mut st = WasapiStreamState::new();
         assert_eq!(st.current_padding(), Err(AUDCLNT_E_NOT_INITIALIZED));
 
@@ -1953,6 +1649,7 @@ mod tests {
 
     #[test]
     fn waveout_stream_lifecycle_headers_pause_volume_and_position() {
+        let _guard = DEVICE.lock().unwrap();
         let fmt = PcmFormat::native_stereo_i16();
         let mut st = WaveOutStreamState::new(fmt, 0xCAFE, 0xBEEF, CALLBACK_FUNCTION);
         let mut hdr = WAVEHDR {
@@ -1976,7 +1673,8 @@ mod tests {
             pcm.extend_from_slice(&20000i16.to_le_bytes());
             pcm.extend_from_slice(&20000i16.to_le_bytes());
         }
-        st.write_header(0x2000, &mut hdr, &pcm, 1_000_000_000).unwrap();
+        st.write_header(0x2000, &mut hdr, &pcm, 1_000_000_000)
+            .unwrap();
         assert_ne!(hdr.dwFlags & WHDR_INQUEUE, 0);
         assert!(!st.can_close());
 
@@ -1993,13 +1691,19 @@ mod tests {
 
         let pos_samples = st.get_position(TIME_SAMPLES);
         assert_eq!(pos_samples.wType, TIME_SAMPLES);
-        assert_eq!(u32::from_le_bytes(pos_samples.u[..4].try_into().unwrap()), 480);
+        assert_eq!(
+            u32::from_le_bytes(pos_samples.u[..4].try_into().unwrap()),
+            480
+        );
 
         let pos_ms = st.get_position(TIME_MS);
         assert_eq!(u32::from_le_bytes(pos_ms.u[..4].try_into().unwrap()), 10);
 
         let pos_bytes = st.get_position(TIME_BYTES);
-        assert_eq!(u32::from_le_bytes(pos_bytes.u[..4].try_into().unwrap()), 480 * 4);
+        assert_eq!(
+            u32::from_le_bytes(pos_bytes.u[..4].try_into().unwrap()),
+            480 * 4
+        );
 
         hdr.dwFlags = (hdr.dwFlags & !WHDR_INQUEUE) | WHDR_DONE;
         assert_eq!(st.unprepare_header(0x2000, &mut hdr), MMSYSERR_NOERROR);
@@ -2008,6 +1712,7 @@ mod tests {
 
     #[test]
     fn waveout_reset_drains_all_queued_headers_and_caps_match_name() {
+        let _guard = DEVICE.lock().unwrap();
         let caps_w = WAVEOUTCAPSW::default_aluminos();
         assert_eq!(caps_w.wChannels, 2);
         assert_eq!(caps_w.szPname[0], b'A' as u16);
@@ -2015,12 +1720,23 @@ mod tests {
 
         let caps_a = WAVEOUTCAPSA::default_aluminos();
         assert_eq!(caps_a.wChannels, 2);
-        assert_eq!(&caps_a.szPname[..DEFAULT_DEVICE_NAME.len()], DEFAULT_DEVICE_NAME.as_bytes());
+        assert_eq!(
+            &caps_a.szPname[..DEFAULT_DEVICE_NAME.len()],
+            DEFAULT_DEVICE_NAME.as_bytes()
+        );
         assert_eq!(caps_a.szPname[DEFAULT_DEVICE_NAME.len()], 0);
 
         let mut st = WaveOutStreamState::new(PcmFormat::native_stereo_i16(), 0, 0, CALLBACK_NULL);
-        let mut h1 = WAVEHDR { lpData: 0x1000, dwBufferLength: 16, ..Default::default() };
-        let mut h2 = WAVEHDR { lpData: 0x2000, dwBufferLength: 16, ..Default::default() };
+        let mut h1 = WAVEHDR {
+            lpData: 0x1000,
+            dwBufferLength: 16,
+            ..Default::default()
+        };
+        let mut h2 = WAVEHDR {
+            lpData: 0x2000,
+            dwBufferLength: 16,
+            ..Default::default()
+        };
         assert_eq!(st.prepare_header(0xA000, &mut h1), MMSYSERR_NOERROR);
         assert_eq!(st.prepare_header(0xB000, &mut h2), MMSYSERR_NOERROR);
         st.write_header(0xA000, &mut h1, &[0u8; 16], 100).unwrap();
@@ -2035,12 +1751,20 @@ mod tests {
 
     #[test]
     fn wasapi_silent_flag_and_mute_emit_zero_frames() {
+        let _guard = DEVICE.lock().unwrap();
         let mut st = WasapiStreamState::new();
-        st.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 100_000, PcmFormat::native_stereo_i16())
-            .unwrap();
+        st.initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            0,
+            1_000_000,
+            100_000,
+            PcmFormat::native_stereo_i16(),
+        )
+        .unwrap();
         st.begin_get_buffer(4).unwrap();
         let nonzero = [0xFFu8; 16];
-        st.release_buffer(4, AUDCLNT_BUFFERFLAGS_SILENT, &nonzero).unwrap();
+        st.release_buffer(4, AUDCLNT_BUFFERFLAGS_SILENT, &nonzero)
+            .unwrap();
         let mut out = [[99i16; 2]; 4];
         assert_eq!(st.ring.pop_frames(&mut out), 4);
         assert_eq!(out, [[0, 0]; 4]);
@@ -2053,5 +1777,54 @@ mod tests {
         let mut out2 = [[99i16; 2]; 2];
         assert_eq!(st.ring.pop_frames(&mut out2), 2);
         assert_eq!(out2, [[0, 0]; 2]);
+    }
+
+    #[test]
+    fn hardware_completion_uses_consumed_frames_and_retries_a_short_copy() {
+        let _guard = DEVICE.lock().unwrap();
+        let mut st = WasapiStreamState::new();
+        st.initialize(0, 0, 0, 0, PcmFormat::native_stereo_i16())
+            .unwrap();
+        st.begin_get_buffer(4).unwrap();
+        assert_eq!(st.release_buffer(4, 0, &[0; 15]), Err(E_POINTER));
+        assert_eq!(st.reset(), Err(AUDCLNT_E_BUFFER_OPERATION_PENDING));
+        st.release_buffer(4, 0, &[0; 16]).unwrap();
+        st.start(10).unwrap();
+        st.ring.drain_frames(2);
+        st.on_hardware_consumed(2, 10);
+        assert_eq!(st.clock_position(10).1, 2);
+        assert_eq!(st.current_padding(), Ok(2));
+        st.stop(10).unwrap();
+        st.reset().unwrap();
+    }
+
+    #[test]
+    fn wave_completion_preserves_guest_flags_and_rejects_duplicate_writes() {
+        let _guard = DEVICE.lock().unwrap();
+        let mut wave = WaveOutStreamState::new(PcmFormat::native_stereo_i16(), 0, 0, CALLBACK_NULL);
+        let mut h = WAVEHDR {
+            lpData: 1,
+            dwFlags: 0x40,
+            dwBufferLength: 8,
+            ..Default::default()
+        };
+        assert_eq!(wave.prepare_header(2, &mut h), 0);
+        wave.format.channels = 0;
+        assert_eq!(
+            wave.write_header(2, &mut h, &[0; 8], 100),
+            Err(WAVERR_BADFORMAT)
+        );
+        wave.format = PcmFormat::native_stereo_i16();
+        wave.write_header(2, &mut h, &[0; 8], 100).unwrap();
+        assert_eq!(
+            wave.write_header(2, &mut h, &[0; 8], 100),
+            Err(WAVERR_STILLPLAYING)
+        );
+        assert_eq!(wave.unprepare_header(2, &mut h), WAVERR_STILLPLAYING);
+        wave.ring.drain_frames(2);
+        assert_eq!(wave.collect_completed_headers(), [2]);
+        assert!(wave.collect_completed_headers().is_empty());
+        assert_eq!(wave.unprepare_header(2, &mut h), 0);
+        assert_eq!(h.dwFlags, 0x40 | WHDR_DONE);
     }
 }

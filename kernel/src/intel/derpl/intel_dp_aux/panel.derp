@@ -1,0 +1,103 @@
+import common.{ Bus, Fault, CONFIG, fail, done };
+import wire.{ Packet, packet, le, native, send };
+
+pub const NITS: u32 = 1u32;
+pub const PWM16: u32 = 2u32;
+pub const PWM8: u32 = 3u32;
+
+@repr(C)
+pub struct EdpBacklightCaps {
+    pub rev: u8, pub general_cap1: u8, pub adjust_cap: u8, pub general_cap2: u8,
+}
+
+pub fn protocol(c: EdpBacklightCaps) -> u32
+ensures(result <= 3u32 && (result == 0u32 || (c.rev != 0u8 && c.rev != 255u8))) {
+    if c.rev == 0u8 || c.rev == 255u8 { return 0u32; }
+    if (c.general_cap2 & 16u8) != 0u8 { return NITS; }
+    if (c.general_cap1 & 1u8) == 0u8 || (c.adjust_cap & 2u8) == 0u8 { return 0u32; }
+    return if (c.adjust_cap & 4u8) != 0u8 { PWM16 } else { PWM8 };
+}
+
+pub fn brightness_mode(current: u8, oled: bool) -> u8
+ensures((result & 3u8) == 2u8 && (!oled || (result & 128u8) != 0u8)) {
+    return (current & 252u8) | (if oled { 130u8 } else { 2u8 });
+}
+
+pub fn luminance(millinits: u32) -> u32
+ensures(result >= 5000u32 && result <= 496000u32 && (millinits < 5000u32 || millinits > 496000u32 || result == millinits)) {
+    if millinits < 5000u32 { return 5000u32; }
+    if millinits > 496000u32 { return 496000u32; }
+    return millinits;
+}
+
+pub fn step_nits(value: u32, up: bool) -> u32 {
+    let steps = [5u32, 15u32, 30u32, 50u32, 80u32, 120u32, 160u32, 220u32, 300u32, 400u32, 496u32];
+    for i in 0usize..11usize {
+        if up && steps[i] > value { return steps[i]; }
+        if !up && steps[10usize - i] < value { return steps[10usize - i]; }
+    }
+    return if up { 496u32 } else { 5u32 };
+}
+
+pub fn brightness(kind: u32, level: u16) -> Packet
+ensures(result.len <= 3u32) {
+    if kind == PWM8 { return packet(1, (level as u32) >> 8u32); }
+    if kind == PWM16 { return packet(2, bswap(level) as u32); }
+    if kind == NITS { return packet(3, 5000u32 + (((level as u64) * 491000u64 / 65535u64) as u32)); }
+    return Packet { ..default };
+}
+
+fn mode(io: Bus, ctl: u32, oled: bool) -> Result[(), Fault] {
+    let current = try native(io, ctl, 0x721, packet(1, 0), false);
+    let next = brightness_mode(current.bytes[0], oled);
+    if current.bytes[0] != next { try send(io, ctl, 0x721, 1, next as u32, false); }
+    return Ok(());
+}
+
+fn apply(io: Bus, ctl: u32, value: u32) -> Result[u32, Fault]
+ensures(match result { Ok(v) => v <= 16777215u32, Err(_) => true, }) {
+    try mode(io, ctl, true);
+    try send(io, ctl, 0x734, 3, luminance(value), false);
+    let committed = try native(io, ctl, 0x734, packet(3, 0), false);
+    return Ok(le(committed));
+}
+
+@repr(C)
+pub struct Light { pub error: Fault, pub applied: u32 = 0u32, pub valid: bool = false }
+
+pub fn set_brightness(io: Bus, ctl: u32, kind: u32, level: u16) -> Fault {
+    let p = brightness(kind, level);
+    if p.len == 0u32 { return fail(CONFIG); }
+    let first = done(mode(io, ctl, false));
+    if first.code != 0u32 { return first; }
+    if kind == NITS { return match apply(io, ctl, le(p)) { Ok(_) => fail(0), Err(e) => e, }; }
+    return done(send(io, ctl, 0x722, p.len, le(p), false));
+}
+
+pub fn clamp_panel(io: Bus, ctl: u32, enable: bool, known: bool, nits: u32) -> Light {
+    let empty = Light { error: fail(0), ..default };
+    let p = match native(io, ctl, 0x700, packet(4, 0), false) { Ok(v) => v, Err(e) => { return Light { error: e, ..default }; }, };
+    let caps = EdpBacklightCaps { rev: p.bytes[0], general_cap1: p.bytes[1], adjust_cap: p.bytes[2], general_cap2: p.bytes[3] };
+    if protocol(caps) != NITS { return empty; }
+    var target = 5000u32;
+    if known { target = saturating_mul(nits, 1000u32); }
+    else if let Ok(prev) = native(io, ctl, 0x734, packet(3, 0), false) {
+        let v = le(prev);
+        if v >= 5000u32 && v <= 496000u32 { target = v; }
+    }
+    let light = write_luminance(io, ctl, target);
+    if enable && (caps.general_cap1 & 4u8) != 0u8 {
+        if let Ok(c) = native(io, ctl, 0x720, packet(1, 0), false) {
+            let enabled = done(send(io, ctl, 0x720, 1, le(c) | 1u32, false));
+        }
+    }
+    return light;
+}
+
+pub fn write_luminance(io: Bus, ctl: u32, millinits: u32) -> Light
+ensures(!result.valid || (result.applied <= 16777215u32 && result.error.code == 0u32)) {
+    return match apply(io, ctl, millinits) {
+        Ok(v) => Light { error: fail(0), applied: v, valid: true },
+        Err(e) => Light { error: e, ..default },
+    };
+}

@@ -1,0 +1,94 @@
+import std.alloc.vec.{ Vec };
+
+// Sizes at the boundary are bytes except for API results expressed in UTF-16 units.
+@repr(C)
+pub struct Reply { pub value: u64 = 0, pub error: u32 = 0, pub extra: u32 = 0 }
+pub fn ok(n: usize) -> Reply { return Reply { value: n as u64, ..default }; }
+pub fn fail(code: u32) -> Reply { return Reply { error: code, ..default }; }
+pub fn unit(s: Slice[u8], i: usize, wide: bool) -> u32 {
+    if !wide { return if i < s.len() { s[i] as u32 } else { 0u32 }; }
+    if i >= s.len() / 2 { return 0; }
+    return s[i * 2] as u32 | ((s[i * 2 + 1] as u32) << 8);
+}
+pub fn store(dst: MutSlice[u8], at: usize, v: u64, n: usize) {
+    for i in 0usize..n { dst[at + i] = ((v >> (8 * i)) & 255) as u8; }
+}
+pub fn length(s: Slice[u8], wide: bool) -> usize {
+    var i = 0usize;
+    while unit(s, i, wide) != 0 { i += 1; }
+    return i;
+}
+pub fn digit(c: u32) -> u32 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    let b = c | 32;
+    if b >= 97 && b <= 122 { return b - 87; }
+    return 36;
+}
+pub fn space(c: u32) -> bool { return c == 32 || (c >= 9 && c <= 13); }
+pub fn letter(v: u64, upper: bool) -> u8 {
+    if v < 10 { return 48 + v as u8; }
+    return (if upper { 55u8 } else { 87u8 }) + v as u8;
+}
+
+// Allocation failure is sticky. A caller never sees a partial allocation as a successful write.
+pub linear struct Writer { pub data: Vec[u8], pub failed: bool }
+impl Writer {
+    pub fn new() -> Writer { return Writer { data: Vec::[u8].new(), failed: false }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Writer { data, failed: _ } = move self;
+        (move data).dispose();
+    }
+    pub fn add(inout self, b: u8) can(Alloc) {
+        if self.failed { return; }
+        try self.data.push(b) else |e| { self.failed = true; return; }
+    }
+    pub fn append(inout self, s: Slice[u8]) can(Alloc) {
+        if self.failed { return; }
+        try self.data.extend_from_slice(s) else |e| { self.failed = true; return; }
+    }
+    pub fn fill(inout self, b: u8, n: usize) can(Alloc) {
+        if self.failed { return; }
+        try self.data.reserve(n) else |e| { self.failed = true; return; }
+        for i in 0usize..n { self.add(b); }
+    }
+    pub fn number(inout self, value: u64, base: u64, upper: bool, width: usize) can(Alloc) {
+        var a = [0u8; 64]; var i = 64usize; var n = value;
+        loop {
+            i -= 1; a[i] = letter(n % base, upper); n /= base;
+            if n == 0 { break; }
+        }
+        if width > 64 - i { self.fill(48, width - (64 - i)); }
+        self.append(a[i..]);
+    }
+    pub fn word(inout self, u: u32) can(Alloc) {
+        self.add((u & 255) as u8); self.add((u >> 8) as u8);
+    }
+    pub fn scalar(inout self, ch: u32, wide: bool) can(Alloc) {
+        if wide {
+            if ch < 65536 { self.word(ch); }
+            else { self.word(0xd800 + ((ch - 65536) >> 10)); self.word(0xdc00 + (ch & 1023)); }
+        } else if ch < 128 { self.add(ch as u8); }
+        else {
+            if ch < 2048 { self.add((192 | (ch >> 6)) as u8); }
+            else {
+                if ch < 65536 { self.add((224 | (ch >> 12)) as u8); }
+                else { self.add((240 | (ch >> 18)) as u8); self.add((128 | ((ch >> 12) & 63)) as u8); }
+                self.add((128 | ((ch >> 6) & 63)) as u8);
+            }
+            self.add((128 | (ch & 63)) as u8);
+        }
+    }
+    pub fn publish(self, dst: MutSlice[u8], wide: bool) -> Reply {
+        if self.failed { return fail(8); }
+        let n = self.data.len();
+        if dst.len() != 0 {
+            if dst.len() < n { return fail(122); }
+            for i in 0usize..n { dst[i] = self.data.as_slice()[i]; }
+        }
+        return ok(if wide { n / 2 } else { n });
+    }
+    pub fn finish(own self, dst: MutSlice[u8], wide: bool) -> Reply can(Alloc) {
+        let r = self.publish(dst, wide);
+        (move self).dispose(); return r;
+    }
+}

@@ -1,0 +1,36 @@
+// The callback receives byte offsets into the pinned base, or usize.MAX for the key.
+fn swap(a: MutSlice[u8], left: usize, right: usize, width: usize) {
+    for j in 0usize..width {
+        let i = left * width + j; let k = right * width + j;
+        let t = a[i]; a[i] = a[k]; a[k] = t;
+    }
+}
+fn sift(a: MutSlice[u8], first: usize, end: usize, width: usize, ctx: usize, cmp: fn(usize, usize, usize) -> i32) {
+    var root = first;
+    while root < end / 2 {
+        let child = root * 2 + 1;
+        var big = root;
+        if cmp(ctx, big * width, child * width) < 0 { big = child; }
+        if child + 1 < end && cmp(ctx, big * width, (child + 1) * width) < 0 { big = child + 1; }
+        if big == root { break; }
+        swap(a, root, big, width); root = big;
+    }
+}
+pub fn order(search: bool, a: MutSlice[u8], width: usize, ctx: usize, cmp: fn(usize, usize, usize) -> i32) -> usize {
+    if width == 0 || fn_addr(cmp) == 0 || a.len() % width != 0 { return usize.MAX; }
+    var end = a.len() / width;
+    if search {
+        var lo = 0usize;
+        while lo < end {
+            let mid = lo + (end - lo) / 2;
+            let ord = cmp(ctx, usize.MAX, mid * width);
+            if ord == 0 { return mid * width; }
+            if ord < 0 { end = mid; } else { lo = mid + 1; }
+        }
+        return usize.MAX;
+    }
+    var start = end / 2;
+    while start != 0 { start -= 1; sift(a, start, end, width, ctx, cmp); }
+    while end > 1 { end -= 1; swap(a, 0, end, width); sift(a, 0, end, width, ctx, cmp); }
+    return 0;
+}

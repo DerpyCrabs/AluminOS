@@ -1,0 +1,11 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import ps2.{ IcKeyboard };
+import events.{ IcEvent };
+import c_abi.{ ic_key };
+
+static HELD: IrqOrderedMutex[IcKeyboard, 2] = IrqOrderedMutex::[IcKeyboard, 2].new(IcKeyboard { held: [0u64; 4], ..default });
+
+// DL4005
+fn reenter() -> IcEvent can(LockLevel <= 2) {
+    return HELD.with::[IcEvent](|inout k| ic_key(inout k, 1, 0x1e));
+}

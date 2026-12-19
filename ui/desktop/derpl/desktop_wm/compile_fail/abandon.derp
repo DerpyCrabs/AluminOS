@@ -1,0 +1,3 @@
+import state.{ DesktopOwner };
+// DL3101
+fn abandon(own owner: DesktopOwner) {}

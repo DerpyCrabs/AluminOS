@@ -70,6 +70,7 @@ pub struct Active {
     // Match the Google profile's admitted working set instead of discarding
     // retired holes after128 entries and growing VA/page-table highwater.
     owned_ranges: owned_ranges::Arena<MAP_CAPACITY>,
+    low_owned_ranges: owned_ranges::Arena<16>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
     _final_tables: Option<FinalTables>,
@@ -90,6 +91,7 @@ impl Active {
     pub(crate) fn enable_memory_backed_metadata(&mut self)->Result<(),&'static str> {
         self._final_tables.as_mut().ok_or("mapping owner poisoned")?
             .enable_memory_backed_metadata().map_err(|_|"mapping metadata allocation")?;
+        self.low_owned_ranges.enable_memory_backed()?;
         self.owned_ranges.enable_memory_backed()
     }
 
@@ -858,6 +860,7 @@ pub unsafe fn takeover(
         .map_err(|_| "ARM exclusive table admission")?;
     Ok(Active {
         owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
+        low_owned_ranges: owned_ranges::Arena::new(owned::LOW_WINDOW_START, DEVICE_VA),
         display: display_resource,
         display_claimed: false,
         _final_tables: Some(final_tables),

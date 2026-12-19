@@ -1,0 +1,340 @@
+import registers.{ PciReply };
+import bars.{ pair };
+import capabilities.{ valid_cap };
+
+pub const READ_ERROR: u32 = 1u32;
+pub const ROOTS: u32 = 2u32;
+pub const LIMIT: u32 = 3u32;
+pub const CAPACITY: u32 = 4u32;
+pub const HEADER: u32 = 5u32;
+pub const BRIDGE: u32 = 6u32;
+pub const POINTER: u32 = 7u32;
+pub const CYCLE: u32 = 8u32;
+pub const OVERLAP: u32 = 9u32;
+pub const BAD_CAP: u32 = 10u32;
+pub const NOT_READY: u32 = 11u32;
+
+@repr(C)
+pub struct PciLimits {
+    pub roots: u64 = 16u64, pub buses: u64 = 256u64, pub functions: u64 = 65536u64,
+    pub reads: u64 = 1000000u64, pub capabilities: u64 = 48u64,
+}
+@repr(C)
+pub struct PciSummary {
+    pub roots: u64 = 0u64, pub buses: u64 = 0u64, pub functions: u64 = 0u64, pub reads: u64 = 0u64,
+    pub unconfigured: u64 = 0u64, pub bdf: u32 = 0u32, pub addressed: bool = false,
+    pub error: u32 = 0u32, pub detail: u64 = 0u64,
+}
+@repr(C)
+pub struct PciRoot {
+    pub segment: u16, pub base_bus: u8, pub count: u32, pub starts: [u8; 256], pub ends: [u8; 256],
+}
+
+// Kind 0 retains an opaque header, 1 describes virtio, 2 describes MSI-X.
+@repr(C)
+pub struct PciCapability {
+    pub offset: u8 = 0u8, pub id: u8 = 0u8, pub next: u8 = 0u8, pub kind: u8 = 0u8,
+    pub cfg_type: u8 = 0u8, pub bar: u8 = 0u8, pub region_id: u8 = 0u8, pub pending_bar: u8 = 0u8,
+    pub start: u64 = 0u64, pub length: u64 = 0u64, pub multiplier: u32 = 0u32,
+    pub entries: u16 = 0u16, pub enabled: bool = false, pub masked: bool = false, pub pending_offset: u32 = 0u32,
+}
+
+@repr(C)
+pub struct PciFunction {
+    pub bdf: u32, pub vendor: u16, pub device: u16, pub revision: u8 = 0u8, pub class: u8 = 0u8,
+    pub subclass: u8 = 0u8, pub interface_code: u8 = 0u8, pub command: u16 = 0u16, pub status: u16 = 0u16,
+    pub header: u8 = 0u8, pub multifunction: bool = false, pub subsystem: u32 = 0u32,
+    pub bars: [u32; 6], pub bar_count: u8 = 0u8, pub bridge: u32 = 0u32,
+    pub caps: [PciCapability; 48], pub count: u32 = 0u32,
+}
+
+// The visitor returns zero on acceptance or the inventory error and detail.
+@repr(C)
+pub struct PciScan {
+    pub ctx: u64, pub roots: u64, pub limits: PciLimits,
+    pub root: fn(u64, u64) -> PciRoot,
+    pub read: fn(u64, u32, u32, u32) -> PciReply,
+    pub visit: fn(u64, PciFunction) -> PciReply,
+}
+
+@max_stack(4096)
+pub fn address(segment: u16, bus: u8, device: u8, func: u8) -> PciReply
+ensures((result.status == 0u32) == (device <= 31u8 && func <= 7u8)) {
+    if device > 31u8 || func > 7u8 { return PciReply { status: 1u32, ..default }; }
+    return PciReply { value: ((segment as u64) << 16u64) | ((bus as u64) << 8u64) | ((device as u64) << 3u64) | (func as u64), ..default };
+}
+
+@max_stack(4096)
+pub fn bus_window(start: u8, end: u8, bus: u8) -> PciReply
+ensures((result.status == 0u32) == (start <= end)) {
+    if start > end { return PciReply { status: 2u32, ..default }; }
+    return PciReply { value: if start <= bus && bus <= end { 1u64 } else { 0u64 }, ..default };
+}
+
+@max_stack(4096)
+pub fn directly_connects(bridge: u32, root: u8, bus: u8) -> bool
+ensures(!result || (bus > root && bus <= ((bridge >> 16u32) as u8))) {
+    return (bridge as u8) == root && ((bridge >> 8u32) as u8) == bus && bus > root && bus <= ((bridge >> 16u32) as u8);
+}
+
+@max_stack(4096)
+pub fn modern_virtio(vendor: u16, device: u16) -> PciReply
+ensures(result.status != 0u32 || (vendor == 0x1af4u16 && result.value < 64u64 && result.value + 0x1040u64 == device as u64)) {
+    if vendor != 0x1af4u16 || device < 0x1040u16 || device > 0x107fu16 { return PciReply { status: 6u32, ..default }; }
+    return PciReply { value: (device as u64) - 0x1040u64, ..default };
+}
+
+@max_stack(4096)
+fn contains(r: PciRoot, bus: u8) -> bool {
+    for i in 0usize..256usize {
+        if i >= (r.count as usize) { break; }
+        if r.starts[i] <= bus && bus <= r.ends[i] { return true; }
+    }
+    return false;
+}
+
+@max_stack(4096)
+pub fn valid_root(r: PciRoot) -> bool
+ensures(!result || (r.count >= 1u32 && r.count <= 256u32)) {
+    if r.count == 0u32 || r.count > 256u32 || !contains(r, r.base_bus) { return false; }
+    var used = [false; 256];
+    for i in 0usize..256usize {
+        if i >= (r.count as usize) { break; }
+        let lo = r.starts[i] as usize;
+        let hi = r.ends[i] as usize;
+        if lo > hi { return false; }
+        for j in lo..(hi + 1usize) {
+            if used[j] { return false; }
+            used[j] = true;
+        }
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn disjoint(a: PciRoot, b: PciRoot) -> bool {
+    if a.segment != b.segment { return true; }
+    for i in 0usize..256usize {
+        if i >= (a.count as usize) { break; }
+        for j in 0usize..256usize {
+            if j >= (b.count as usize) { break; }
+            if a.starts[i] <= b.ends[j] && b.starts[j] <= a.ends[i] { return false; }
+        }
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn fetch(s: PciScan, inout r: PciSummary, offset: u32, width: u32) -> Result[u32, u32]
+ensures(match result { Ok(v) => r.reads > 0u64 && r.reads <= s.limits.reads &&
+        (width != 1u32 || v <= 255u32) && (width != 2u32 || v <= 65535u32), Err(e) => e != 0u32, }) {
+    if r.reads >= s.limits.reads { return Err(LIMIT); }
+    r.reads += 1u64;
+    let read = s.read;
+    let v = read(s.ctx, r.bdf, offset, width);
+    if v.status != 0u32 { r.detail = v.status as u64; return Err(READ_ERROR); }
+    let mask = if width == 1u32 { 255u32 } else if width == 2u32 { 65535u32 } else { u32.MAX };
+    return Ok((v.value as u32) & mask);
+}
+
+@max_stack(4096)
+fn decode_cap(s: PciScan, inout r: PciSummary, inout c: PciCapability, virtio: bool, bars: u8) -> Result[u32, u32]
+ensures(match result { Ok(n) => n >= 2u32 && n <= 256u32, Err(e) => e != 0u32, }) {
+    let p = c.offset as u32;
+    if c.id == 17u8 {
+        if p > 244u32 { return Err(BAD_CAP); }
+        let control = try fetch(s, inout r, p + 2u32, 2);
+        let table = try fetch(s, inout r, p + 4u32, 4);
+        let pba = try fetch(s, inout r, p + 8u32, 4);
+        if (table & 7u32) >= (bars as u32) || (pba & 7u32) >= (bars as u32) { return Err(BAD_CAP); }
+        c.kind = 2u8;
+        c.entries = ((control & 2047u32) + 1u32) as u16;
+        c.enabled = (control & 32768u32) != 0u32;
+        c.masked = (control & 16384u32) != 0u32;
+        c.bar = (table & 7u32) as u8;
+        c.start = (table & ~7u32) as u64;
+        c.pending_bar = (pba & 7u32) as u8;
+        c.pending_offset = pba & ~7u32;
+        return Ok(12u32);
+    }
+    if c.id != 9u8 || !virtio { return Ok(2u32); }
+    let size = try fetch(s, inout r, p + 2u32, 1);
+    if size < 4u32 || size > 256u32 - p { return Err(BAD_CAP); }
+    let cfg = try fetch(s, inout r, p + 3u32, 1);
+    if (cfg >= 1u32 && cfg <= 5u32) || cfg == 8u32 {
+        let minimum = if cfg == 8u32 { 24u32 } else if cfg == 2u32 || cfg == 5u32 { 20u32 } else { 16u32 };
+        if size < minimum { return Err(BAD_CAP); }
+        let bar = try fetch(s, inout r, p + 4u32, 1);
+        if bar < 6u32 {
+            c.kind = 1u8;
+            c.cfg_type = cfg as u8;
+            c.bar = bar as u8;
+            c.region_id = (try fetch(s, inout r, p + 5u32, 1)) as u8;
+            let low = try fetch(s, inout r, p + 8u32, 4);
+            let len = try fetch(s, inout r, p + 12u32, 4);
+            c.start = low as u64;
+            c.length = len as u64;
+            if cfg == 2u32 { c.multiplier = try fetch(s, inout r, p + 16u32, 4); }
+            if cfg == 8u32 {
+                let hi = try fetch(s, inout r, p + 16u32, 4);
+                let top = try fetch(s, inout r, p + 20u32, 4);
+                c.start = pair(low, hi);
+                c.length = pair(len, top);
+            }
+            if c.length > u64.MAX - c.start { return Err(BAD_CAP); }
+        }
+    }
+    return Ok(size);
+}
+
+@max_stack(4096)
+fn walk(s: PciScan, inout r: PciSummary, inout f: PciFunction) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    var p = try fetch(s, inout r, 52, 1);
+    var seen = [false; 256];
+    var used = [false; 256];
+    let virtio = f.vendor == 0x1af4u16 && f.device >= 0x1000u16 && f.device <= 0x107fu16;
+    while p != 0u32 {
+        r.detail = p as u64;
+        if !valid_cap(p) { return Err(POINTER); }
+        let index = p as usize;
+        if seen[index] { return Err(CYCLE); }
+        if used[index] { return Err(OVERLAP); }
+        if f.count >= 48u32 || (f.count as u64) >= s.limits.capabilities { r.detail = 0u64; return Err(LIMIT); }
+        seen[index] = true;
+        let id = try fetch(s, inout r, p, 1);
+        let next = try fetch(s, inout r, p + 1u32, 1);
+        var c = PciCapability { offset: p as u8, id: id as u8, next: next as u8, ..default };
+        let size = try decode_cap(s, inout r, inout c, virtio, f.bar_count);
+        if size > 256u32 - p { return Err(BAD_CAP); }
+        for i in p..(p + size) {
+            if used[i as usize] { return Err(OVERLAP); }
+            used[i as usize] = true;
+        }
+        f.caps[f.count as usize] = c;
+        f.count += 1u32;
+        r.detail = 0u64;
+        p = next;
+    }
+    return Ok(());
+}
+
+@max_stack(4096)
+fn describe_function(s: PciScan, inout r: PciSummary, inout f: PciFunction) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let header = try fetch(s, inout r, 14, 1);
+    let kind = header & 127u32;
+    if kind > 1u32 { r.detail = kind as u64; return Err(HEADER); }
+    let class = try fetch(s, inout r, 8, 4);
+    f.class = (class >> 24u32) as u8;
+    f.subclass = (class >> 16u32) as u8;
+    f.interface_code = (class >> 8u32) as u8;
+    f.revision = class as u8;
+    f.command = (try fetch(s, inout r, 4, 2)) as u16;
+    f.status = (try fetch(s, inout r, 6, 2)) as u16;
+    f.header = kind as u8;
+    f.multifunction = (header & 128u32) != 0u32;
+    f.bar_count = if kind == 0u32 { 6u8 } else { 2u8 };
+    for i in 0usize..6usize {
+        if i >= (f.bar_count as usize) { break; }
+        f.bars[i] = try fetch(s, inout r, 16u32 + (i as u32) * 4u32, 4);
+    }
+    if kind == 0u32 { f.subsystem = try fetch(s, inout r, 44, 4); }
+    else {
+        if f.class != 6u8 || f.subclass != 4u8 { return Err(BRIDGE); }
+        f.bridge = (try fetch(s, inout r, 24, 4)) & 0xffffffu32;
+    }
+    if (f.status & 16u16) != 0u16 { try walk(s, inout r, inout f); }
+    return Ok(());
+}
+
+struct BusTask { bus: u8 = 0u8, low: u8 = 0u8, high: u8 = 255u8 }
+struct Queue { tasks: [BusTask; 256], scheduled: [bool; 256], tail: usize }
+
+@max_stack(4096)
+fn schedule(inout q: Queue, inout siblings: [bool; 256], root: PciRoot, task: BusTask, bridge: u32) -> Result[(), u32]
+ensures(match result { Ok(_) => q.tail >= 1usize && q.tail <= 256usize, Err(e) => e != 0u32, }) {
+    let primary = bridge as u8;
+    let bus = (bridge >> 8u32) as u8;
+    let high = (bridge >> 16u32) as u8;
+    if primary != task.bus || bus > high || bus < task.low || high > task.high || (bus <= task.bus && task.bus <= high) { return Err(BRIDGE); }
+    for i in (bus as usize)..((high as usize) + 1usize) {
+        if !contains(root, i as u8) || siblings[i] || q.scheduled[i] { return Err(BRIDGE); }
+        siblings[i] = true;
+    }
+    if q.tail >= 256usize { return Err(LIMIT); }
+    q.scheduled[bus as usize] = true;
+    q.tasks[q.tail] = BusTask { bus: bus, low: bus, high: high };
+    q.tail += 1usize;
+    return Ok(());
+}
+
+@max_stack(16384)
+fn scan_bus(s: PciScan, inout r: PciSummary, root: PciRoot, task: BusTask, inout q: Queue) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if r.buses >= s.limits.buses { return Err(LIMIT); }
+    r.buses += 1u64;
+    var siblings = [false; 256];
+    let visit = s.visit;
+    for d in 0u32..32u32 {
+        var multi = false;
+        for n in 0u32..8u32 {
+            if n > 0u32 && !multi { break; }
+            r.bdf = ((root.segment as u32) << 16u32) | ((task.bus as u32) << 8u32) | (d << 3u32) | n;
+            r.addressed = true;
+            let id = try fetch(s, inout r, 0, 4);
+            if (id & 65535u32) == 65535u32 { continue; }
+            if (id & 65535u32) == 1u32 { return Err(NOT_READY); }
+            if r.functions >= s.limits.functions { return Err(LIMIT); }
+            var f = PciFunction { bdf: r.bdf, vendor: id as u16, device: (id >> 16u32) as u16,
+                bars: [0u32; 6], caps: [PciCapability { ..default }; 48], ..default };
+            try describe_function(s, inout r, inout f);
+            if n == 0u32 { multi = f.multifunction; }
+            if f.header == 1u8 {
+                if (f.bridge >> 8u32) == 0u32 {
+                    if r.unconfigured == u64.MAX { return Err(LIMIT); }
+                    r.unconfigured += 1u64;
+                } else { try schedule(inout q, inout siblings, root, task, f.bridge); }
+            }
+            let v = visit(s.ctx, f);
+            if v.status != 0u32 { r.detail = v.value; return Err(v.status); }
+            if r.functions == u64.MAX { return Err(LIMIT); }
+            r.functions += 1u64;
+        }
+    }
+    return Ok(());
+}
+
+@max_stack(16384)
+fn scan(s: PciScan, inout r: PciSummary) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if s.roots > s.limits.roots { return Err(LIMIT); }
+    let get = s.root;
+    for i in 0u64..s.roots {
+        let root = get(s.ctx, i);
+        if !valid_root(root) { return Err(ROOTS); }
+        for j in 0u64..i {
+            if !disjoint(root, get(s.ctx, j)) { return Err(ROOTS); }
+        }
+    }
+    for i in 0u64..s.roots {
+        let root = get(s.ctx, i);
+        r.roots = i + 1u64;
+        var q = Queue { tasks: [BusTask { ..default }; 256], scheduled: [false; 256], tail: 1usize };
+        q.tasks[0].bus = root.base_bus;
+        q.scheduled[root.base_bus as usize] = true;
+        for head in 0usize..256usize {
+            if head >= q.tail { break; }
+            let task = q.tasks[head];
+            try scan_bus(s, inout r, root, task, inout q);
+        }
+    }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn enumerate(s: PciScan) -> PciSummary {
+    var r = PciSummary { ..default };
+    if let Err(e) = scan(s, inout r) { r.error = e; }
+    return r;
+}

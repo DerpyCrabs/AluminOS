@@ -1,0 +1,466 @@
+import a11y_wire.{ MAGIC, encode_snapshot_field, decode_snapshot_field, encode_snapshot_list, decode_snapshot_list };
+import std.core.bytes.{ ByteReader, ByteError };
+import std.core.text.{ is_valid_utf8 };
+import scene.{ TextSelection, A11yNode, A11yRole, A11yAction, A11yState, ScrollInfo, Span, ByteRange, SceneSnapshot, ElementTrace, Size, Rect, ColorRgba, FontWeight };
+import element.{ Tree, Kind, Tab, Picker, intersect };
+import kit.{ text_style };
+import taffy.{ rect };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+import std.core.math.{ round_f64 };
+import std.codec.json_dom.{ json_quote_lossy };
+
+pub linear struct Snapshot {
+    pub nodes: Vec[A11yNode], pub actions: Vec[A11yAction], pub states: Vec[A11yState],
+    pub bytes: StrBuf, pub elements: Vec[ElementTrace], pub warnings: Vec[ByteRange],
+    pub title: Option[ByteRange], pub viewport: Size, pub scale: f32, pub revision: u64,
+    pub t: f64, pub anim_t: f64, pub reduced_motion: bool, pub animating: bool, pub time_scale: f32,
+}
+
+fn store(inout buf: StrBuf, s: Slice[u8]) -> ByteRange can(Alloc) {
+    let start = buf.len();
+    buf.append(s);
+    return ByteRange { start: start, end: buf.len() };
+}
+
+fn node(id: u64, parent: Option[usize], role: A11yRole, r: Rect) -> A11yNode {
+    let empty = Span { first: 0usize, count: 0usize };
+    return A11yNode { id: id, parent: parent, role: role, bounds: r, actions: empty, states: empty, ..default };
+}
+
+impl Snapshot {
+    pub fn dispose(own self) can(Alloc) {
+        let Snapshot { nodes, actions, states, bytes, elements, warnings, title: _, viewport: _, scale: _, revision: _, t: _, anim_t: _, reduced_motion: _, animating: _, time_scale: _ } = move self;
+        (move nodes).dispose();
+        (move actions).dispose();
+        (move states).dispose();
+        (move bytes).dispose();
+        (move elements).dispose();
+        (move warnings).dispose();
+    }
+    pub fn with_snapshot[cap E](self, visit: inout scoped fn(SceneSnapshot) -> () can(E)) can(E) {
+        visit(SceneSnapshot { revision: self.revision, viewport: self.viewport, scale: self.scale, title: self.title,
+                t: self.t, anim_t: self.anim_t, dark_system: true, reduced_motion: self.reduced_motion, time_scale: self.time_scale, animating: self.animating,
+                bytes: self.bytes.as_slice(), elements: self.elements.as_slice(), warnings: self.warnings.as_slice(),
+                nodes: self.nodes.as_slice(), actions: self.actions.as_slice(), states: self.states.as_slice() });
+    }
+}
+
+struct SnapshotInfo {
+    pub title: Option[ByteRange], pub viewport: Size, pub scale: f32, pub revision: u64,
+    pub t: f64, pub anim_t: f64, pub reduced_motion: bool, pub animating: bool, pub time_scale: f32,
+}
+
+impl Snapshot {
+    pub fn write_bytes(self, inout bytes: StrBuf) -> bool can(Alloc) {
+        bytes.clear();
+        if self.bytes.failed() || self.bytes.len() > 0xffffffffusize { return false; }
+        encode_snapshot_field::[u32](inout bytes, MAGIC);
+        encode_snapshot_field::[usize](inout bytes, self.bytes.len());
+        bytes.append(self.bytes.as_slice());
+        encode_snapshot_field::[SnapshotInfo](inout bytes, SnapshotInfo { title: self.title, viewport: self.viewport, scale: self.scale,
+                revision: self.revision, t: self.t, anim_t: self.anim_t, reduced_motion: self.reduced_motion,
+                animating: self.animating, time_scale: self.time_scale });
+        encode_snapshot_list::[A11yNode](inout bytes, self.nodes.as_slice());
+        encode_snapshot_list::[A11yAction](inout bytes, self.actions.as_slice());
+        encode_snapshot_list::[A11yState](inout bytes, self.states.as_slice());
+        encode_snapshot_list::[ElementTrace](inout bytes, self.elements.as_slice());
+        encode_snapshot_list::[ByteRange](inout bytes, self.warnings.as_slice());
+        return !bytes.failed();
+    }
+}
+
+fn inside(span: Span, limit: usize) -> bool {
+    return span.first <= limit && span.count <= limit - span.first;
+}
+
+fn decode_snapshot(bytes: Slice[u8]) -> Result[Snapshot, ByteError] can(Alloc) {
+    var r = ByteReader.new(bytes);
+    ensure((try r.read_u32_le()) == MAGIC, ByteError.Overflow);
+    let len = (try r.read_u32_le()) as usize;
+    let start = r.offset();
+    try r.skip(len);
+    let text = bytes[start..r.offset()];
+    ensure(is_valid_utf8(text), ByteError.Overflow);
+    let info = try decode_snapshot_field::[SnapshotInfo](inout r, text);
+    ensure(info.scale > 0.0 && info.viewport.width >= 0.0 && info.viewport.height >= 0.0, ByteError.Overflow);
+    var s = Snapshot { nodes: Vec::[A11yNode].new(), actions: Vec::[A11yAction].new(), states: Vec::[A11yState].new(),
+        bytes: StrBuf.new(), elements: Vec::[ElementTrace].new(), warnings: Vec::[ByteRange].new(),
+        title: info.title, viewport: info.viewport, scale: info.scale, revision: info.revision, t: info.t, anim_t: info.anim_t,
+        reduced_motion: info.reduced_motion, animating: info.animating, time_scale: info.time_scale };
+    errdefer (move s).dispose();
+    try s.bytes.push_slice(text) else |e| return Err(ByteError.Overflow);
+    try decode_snapshot_list::[A11yNode](inout r, text, inout s.nodes);
+    try decode_snapshot_list::[A11yAction](inout r, text, inout s.actions);
+    try decode_snapshot_list::[A11yState](inout r, text, inout s.states);
+    try decode_snapshot_list::[ElementTrace](inout r, text, inout s.elements);
+    try decode_snapshot_list::[ByteRange](inout r, text, inout s.warnings);
+    ensure(r.remaining().len() == 0usize && s.nodes.len() > 0usize, ByteError.Overflow);
+    // Consumers walk preorder recursively. Match the depth bound in build_snapshot.
+    var path = [0usize; 66];
+    var depth = 0usize;
+    for i in 0usize..s.nodes.len() {
+        let n = s.nodes.as_slice()[i];
+        ensure(inside(n.actions, s.actions.len()) && inside(n.states, s.states.len()), ByteError.Overflow);
+        // AT-SPI component extents and text offsets are signed 32-bit values.
+        let b = n.bounds;
+        ensure(b.x >= -2147483648.0 && b.x < 2147483648.0 && b.y >= -2147483648.0 && b.y < 2147483648.0 &&
+            b.width >= 0.0 && b.width < 2147483648.0 && b.height >= 0.0 && b.height < 2147483648.0, ByteError.Overflow);
+        if let Some(selection) = n.selection {
+            let value = n.value ?? return Err(ByteError.Overflow);
+            let limit = value.end - value.start;
+            ensure(selection.anchor_index <= limit && selection.focus_index <= limit &&
+                selection.anchor_index <= 2147483647usize && selection.focus_index <= 2147483647usize, ByteError.Overflow);
+        }
+        if let Some(range) = n.range { ensure(range.valid(), ByteError.Overflow); }
+        if i == 0usize { ensure(n.parent == None && n.role == A11yRole.Window, ByteError.Overflow); continue; }
+        let parent = n.parent ?? return Err(ByteError.Overflow);
+        while depth > 0usize && path[depth] != parent { depth -= 1usize; }
+        ensure(path[depth] == parent && depth + 1usize < path.len(), ByteError.Overflow);
+        depth += 1usize;
+        path[depth] = i;
+    }
+    return Ok(move s);
+}
+
+pub fn read_snapshot(bytes: Slice[u8]) -> Option[Snapshot] can(Alloc) {
+    return match decode_snapshot(bytes) { Ok(s) => Some(move s), Err(_) => None };
+}
+
+pub fn build_snapshot(tree: Tree, title: Slice[u8]) -> Result[Snapshot, MemErr] can(Alloc) {
+    var s = Snapshot { nodes: Vec::[A11yNode].new(), actions: Vec::[A11yAction].new(), states: Vec::[A11yState].new(), bytes: StrBuf.new(),
+        elements: Vec::[ElementTrace].new(), warnings: Vec::[ByteRange].new(), title: None, viewport: tree.viewport, scale: tree.scale,
+        revision: tree.revision, t: tree.elapsed, anim_t: tree.elapsed, reduced_motion: tree.reduced, animating: tree.animating, time_scale: 1.0 };
+    errdefer (move s).dispose();
+    if title.len() > 0usize { s.title = Some(store(inout s.bytes, title)); }
+    var root = node(0u64, None, A11yRole.Window, rect(0.0, 0.0, tree.viewport.width, tree.viewport.height));
+    root.name = s.title;
+    try s.nodes.push(root);
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    let modal = tree.modal();
+    var lengths = [0usize; 66];
+    var parents = [0usize; 66];
+    for i in 0usize..tree.nodes.len() {
+        let e = tree.nodes.as_slice()[i];
+        if e.hidden { continue; }
+        path.truncate(lengths[e.depth]);
+        if e.depth > 0usize { path.append("/"); }
+        let start = path.len();
+        if e.id == 0u64 { path.append("#");
+            path.write_u64(e.ordinal as u64); } else { path.write_u64(e.id); }
+        lengths[e.depth + 1usize] = path.len();
+        let parent = parents[e.depth];
+        parents[e.depth + 1usize] = parent;
+        let input = e.kind == Kind.Input;
+        let button = e.kind == Kind.Button;
+        let label = e.kind == Kind.Label;
+        let tab = e.tab == Tab.Selected || e.tab == Tab.Inactive;
+        let combo = e.picker == Picker.Closed || e.picker == Picker.Open;
+        let option = e.picker == Picker.Current || e.picker == Picker.Item;
+        let list = e.picker == Picker.List;
+        let role = if e.status { "status" } else if combo { "combobox" } else if option { "option" } else if list { "listbox" } else if tab { "tab" } else if e.tab == Tab.List { "tablist" } else if e.range != None { "slider" } else if e.checked != None { "checkbox" } else if input { "textbox" } else if button { "button" } else if label { "text" } else { "group" };
+        let focus = tree.window_focused && e.id != 0u64 && tree.focus == e.id;
+        var trace = ElementTrace { path: store(inout s.bytes, path.as_slice()), role: store(inout s.bytes, role),
+            rect: e.bounds, fill: e.style.fill, radius: e.style.radii.top_left, baseline: e.baseline, clips: e.style.clip,
+            focusable: e.focusable(), focused: focus, focus_visible: focus && tree.keyboard, inert: e.inert, ..default };
+        if e.id != 0u64 { trace.key = Some(store(inout s.bytes, path.as_slice()[start..])); }
+        if input || button || list || (e.kind == Kind.Group && e.label.start != e.label.end) || e.tab == Tab.List || e.range != None { trace.label = Some(store(inout s.bytes, tree.data(e.label))); }
+        var selection: Option[TextSelection] = None;
+        var secure = e.secure;
+        if input || label {
+            trace.color = Some(e.style.color);
+            trace.family = Some(store(inout s.bytes, "Inter"));
+            trace.text_style = Some(text_style(e));
+            if let Some(m) = e.measured { trace.text_size = Some(m.size); }
+            if input {
+                let _ = tree.editors.with::[()](e.editor, |ed| {
+                        secure = secure || ed.secure;
+                        if !secure {
+                            trace.text = Some(store(inout s.bytes, ed.value()));
+                            if focus || ed.value().len() > 0usize {
+                                var anchor = 0usize;
+                                var cursor = 0usize;
+                                for j in 0usize..ed.value().len() {
+                                    if (ed.value()[j] & 192u8) != 128u8 {
+                                        if j < ed.anchor { anchor += 1usize; }
+                                        if j < ed.cursor { cursor += 1usize; }
+                                    }
+                                }
+                                selection = Some(TextSelection { anchor_run: e.id, focus_run: e.id, anchor_index: anchor, focus_index: cursor });
+                            }
+                        }
+                    });
+            } else { trace.text = Some(store(inout s.bytes, tree.data(e.value))); }
+        }
+        try s.elements.push(trace);
+        let owner = s.nodes.as_slice()[parent].role;
+        if (e.kind == Kind.Group && e.tab != Tab.List && trace.label == None) || e.kind == Kind.Spacer ||
+        (label && (owner == A11yRole.Button || owner == A11yRole.CheckBox || owner == A11yRole.Tab || owner == A11yRole.ComboBox || owner == A11yRole.OptionItem)) { continue; }
+        let sem = match e.kind { Kind.Input => if e.multiline { A11yRole.MultilineTextInput } else { A11yRole.TextInput }, Kind.Group => if e.tab == Tab.List { A11yRole.TabList } else { A11yRole.Group }, Kind.Button => if combo { A11yRole.ComboBox } else if option { A11yRole.OptionItem } else if tab { A11yRole.Tab } else if e.checked != None { A11yRole.CheckBox } else { A11yRole.Button }, Kind.Slider => A11yRole.Slider,
+            Kind.Label => if e.status { A11yRole.Status } else { A11yRole.Label }, Kind.Scroll => A11yRole.ScrollView, Kind.Overlay => if list { A11yRole.ListBox } else { A11yRole.Dialog }, _ => A11yRole.Group };
+        let id = if e.id == 0u64 { 0x8000000000000000u64 | (i as u64) } else { e.id };
+        var n = node(id, Some(parent), sem, e.bounds);
+        let visible = intersect(e.bounds, e.clip);
+        n.showing = visible.width > 0.0 && visible.height > 0.0;
+        let enabled = tree.active(i, modal);
+        if combo && e.value.start != e.value.end {
+            n.value = Some(store(inout s.bytes, tree.data(e.value)));
+            n.description = n.value;
+        }
+        n.key = trace.key;
+        n.range = e.range;
+        n.name = if label { trace.text } else { trace.label };
+        n.actions.first = s.actions.len();
+        n.states.first = s.states.len();
+        if e.status { try s.states.push(A11yState.LivePolite); }
+        if e.picker == Picker.Open { try s.states.push(A11yState.Expanded); }
+        if e.tab == Tab.Selected || e.picker == Picker.Current { try s.states.push(A11yState.Selected); }
+        if e.checked == Some(true) { try s.states.push(A11yState.Checked); }
+        if focus { try s.states.push(A11yState.Focused); }
+        if !enabled && e.picker != Picker.Open { try s.states.push(A11yState.Disabled); }
+        if secure { try s.states.push(A11yState.Secure); }
+        if e.style.clip { try s.states.push(A11yState.Clips); }
+        if enabled && e.focusable() {
+            if e.range != None {
+                try s.actions.push(A11yAction.SetValue);
+                try s.actions.push(A11yAction.Increment);
+                try s.actions.push(A11yAction.Decrement);
+            } else { try s.actions.push(A11yAction.Click); }
+            try s.actions.push(A11yAction.Focus); }
+        if input {
+            n.value = trace.text;
+            n.selection = selection;
+            n.placeholder = trace.label;
+            if let Some(name) = e.input_name { n.name = Some(store(inout s.bytes, tree.data(name))); }
+            if enabled && e.focusable() && !secure { try s.actions.push(A11yAction.SetValue);
+                try s.actions.push(A11yAction.ReplaceSelectedText);
+                try s.actions.push(A11yAction.SetTextSelection); }
+        }
+        if e.kind == Kind.Scroll {
+            try s.actions.push(A11yAction.ScrollUp);
+            try s.actions.push(A11yAction.ScrollDown);
+            try s.actions.push(A11yAction.SetScrollOffset);
+            n.scroll = Some(ScrollInfo { x: 0.0, y: e.scroll, max_y: e.max_scroll });
+        }
+        if s.nodes.as_slice()[parent].role == A11yRole.ScrollView { try s.actions.push(A11yAction.ScrollIntoView); }
+        n.actions.count = s.actions.len() - n.actions.first;
+        n.states.count = s.states.len() - n.states.first;
+        parents[e.depth + 1usize] = s.nodes.len();
+        try s.nodes.push(n);
+    }
+    var live = node(0xffffffffffffffffu64, Some(0usize), A11yRole.Status, rect(0.0, 0.0, 1.0, 1.0));
+    live.states = Span { first: s.states.len(), count: 1usize };
+    try s.states.push(A11yState.LivePolite);
+    try s.nodes.push(live);
+    let _ = try path.completed();
+    let _ = try s.bytes.completed();
+    return Ok(move s);
+}
+
+fn role_name(r: A11yRole) -> Slice[u8] {
+    return match r { A11yRole.Window => "window", A11yRole.Group => "group", A11yRole.Label => "label", A11yRole.Button => "button",
+        A11yRole.TextInput => "text-input", A11yRole.MultilineTextInput => "multiline-text-input", A11yRole.ScrollView => "scroll-view",
+        A11yRole.List => "list", A11yRole.ListItem => "list-item", A11yRole.Status => "status", A11yRole.Alert => "alert", A11yRole.TextRun => "text-run",
+        A11yRole.CheckBox => "check-box", A11yRole.Slider => "slider", A11yRole.Link => "link", A11yRole.TabList => "tab-list", A11yRole.Tab => "tab", A11yRole.Dialog => "dialog",
+        A11yRole.ComboBox => "combo-box", A11yRole.ListBox => "list-box", A11yRole.OptionItem => "option" };
+}
+
+fn action_name(a: A11yAction) -> Slice[u8] {
+    return match a { A11yAction.Click => "click", A11yAction.Focus => "focus", A11yAction.SetValue => "set-value",
+        A11yAction.ReplaceSelectedText => "replace-selected-text", A11yAction.SetTextSelection => "set-text-selection",
+        A11yAction.ScrollUp => "scroll-up", A11yAction.ScrollDown => "scroll-down", A11yAction.SetScrollOffset => "set-scroll-offset",
+        A11yAction.ScrollIntoView => "scroll-into-view", A11yAction.Increment => "increment", A11yAction.Decrement => "decrement" };
+}
+
+fn state_name(a: A11yState) -> Slice[u8] {
+    return match a { A11yState.Checked => "checked", A11yState.Focused => "focused", A11yState.Disabled => "disabled", A11yState.Selected => "selected",
+        A11yState.Expanded => "expanded", A11yState.Busy => "busy", A11yState.Secure => "secure", A11yState.Clips => "clips", A11yState.LivePolite => "live-polite" };
+}
+
+fn quote(inout out: StrBuf, v: Slice[u8]) can(Alloc) { let _ = json_quote_lossy(v, inout out); }
+fn field(inout out: StrBuf, s: SceneSnapshot, key: Slice[u8], range: Option[ByteRange]) can(Alloc) {
+    if let Some(r) = range { out.append(",");
+        quote(inout out, key);
+        out.append(":");
+        quote(inout out, s.bytes[r.start..r.end]); }
+}
+
+fn num(inout out: StrBuf, x: f32, k: f64) can(Alloc) { out.write_f64(round_f64((x as f64) * k) / k); }
+fn bounds(inout out: StrBuf, r: Rect, k: f64) can(Alloc) {
+    out.append("[");
+    num(inout out, r.x, k);
+    out.append(",");
+    num(inout out, r.y, k);
+    out.append(",");
+    num(inout out, r.width, k);
+    out.append(",");
+    num(inout out, r.height, k);
+    out.append("]");
+}
+
+fn size(inout out: StrBuf, sz: Size) can(Alloc) {
+    out.append("[");
+    num(inout out, sz.width, 100.0);
+    out.append(",");
+    num(inout out, sz.height, 100.0);
+    out.append("]");
+}
+
+fn color(inout out: StrBuf, c: ColorRgba) can(Alloc) {
+    let v = c.to_srgb();
+    let digits = "0123456789abcdef";
+    out.append("\"#");
+    for i in 0u32..8u32 { out.write_byte(digits[((v >> (28u32 - i * 4u32)) & 15u32) as usize]); }
+    out.append("\"");
+}
+
+fn element_json(inout out: StrBuf, s: SceneSnapshot, e: ElementTrace) can(Alloc) {
+    out.append("{\"path\":");
+    quote(inout out, s.bytes[e.path.start..e.path.end]);
+    field(inout out, s, "role", Some(e.role));
+    field(inout out, s, "key", e.key);
+    field(inout out, s, "label", e.label);
+    field(inout out, s, "text", e.text);
+    out.append(",\"rect\":");
+    bounds(inout out, e.rect, 100.0);
+    out.append(",\"fill\":");
+    color(inout out, e.fill);
+    out.append(",\"opacity\":");
+    num(inout out, e.opacity, 1000.0);
+    out.append(",\"layerOpacity\":");
+    num(inout out, e.layer_opacity, 1000.0);
+    out.append(",\"scale\":");
+    num(inout out, e.scale, 10000.0);
+    out.append(",\"blur\":");
+    num(inout out, e.blur, 100.0);
+    out.append(",\"backdropBlur\":");
+    num(inout out, e.backdrop_blur, 100.0);
+    out.append(",\"radius\":");
+    num(inout out, e.radius, 100.0);
+    out.append(",\"focusable\":");
+    out.write_bool(e.focusable);
+    out.append(",\"focused\":");
+    out.write_bool(e.focused);
+    out.append(",\"focusVisible\":");
+    out.write_bool(e.focus_visible);
+    out.append(",\"inert\":");
+    out.write_bool(e.inert);
+    out.append(",\"loopPhase\":");
+    if let Some(v) = e.loop_phase { num(inout out, v, 10000.0); } else { out.append("null"); }
+    if e.clips { out.append(",\"clips\":true"); }
+    if let Some(v) = e.baseline { out.append(",\"baseline\":");
+        num(inout out, v, 100.0); }
+    if let Some(c) = e.color { out.append(",\"color\":");
+        color(inout out, c); }
+    if let Some(sz) = e.text_size { out.append(",\"textSize\":");
+        size(inout out, sz); }
+    if let Some(st) = e.text_style {
+        out.append(",\"textStyle\":{\"size\":");
+        num(inout out, st.size, 100.0);
+        field(inout out, s, "family", e.family);
+        out.append(",\"italic\":");
+        out.write_bool(st.italic);
+        out.append(",\"lineHeight\":");
+        num(inout out, st.line_height, 100.0);
+        out.append(",\"tracking\":");
+        num(inout out, st.tracking, 100.0);
+        out.append(",\"weight\":");
+        out.write_u64(match st.weight { FontWeight.Regular => 400u64, FontWeight.Medium => 500u64, FontWeight.SemiBold => 600u64, FontWeight.Bold => 700u64 });
+        out.append("}");
+    }
+    out.append("}");
+}
+
+fn semantic(inout out: StrBuf, s: SceneSnapshot, inout index: usize) can(Alloc) {
+    let i = index;
+    let n = s.nodes[i];
+    index += 1usize;
+    out.append("{\"role\":");
+    quote(inout out, role_name(n.role));
+    field(inout out, s, "key", n.key);
+    field(inout out, s, "name", n.name);
+    field(inout out, s, "value", n.value);
+    if let Some(r) = n.range {
+        out.append(",\"value\":"); out.write_f64(r.value as f64);
+        out.append(",\"minimum\":"); out.write_f64(r.minimum as f64);
+        out.append(",\"maximum\":"); out.write_f64(r.maximum as f64);
+        out.append(",\"step\":"); out.write_f64(r.increment());
+    }
+    field(inout out, s, "placeholder", n.placeholder);
+    field(inout out, s, "description", n.description);
+    out.append(",\"bounds\":");
+    bounds(inout out, n.bounds, 10.0);
+    if n.actions.count > 0usize {
+        out.append(",\"actions\":[");
+        for j in 0usize..n.actions.count { if j > 0usize { out.append(","); } quote(inout out, action_name(s.actions[n.actions.first + j])); }
+        out.append("]");
+    }
+    if n.states.count > 0usize {
+        out.append(",\"states\":[");
+        for j in 0usize..n.states.count { if j > 0usize { out.append(","); } quote(inout out, state_name(s.states[n.states.first + j])); }
+        out.append("]");
+    }
+    if let Some(v) = n.scroll {
+        out.append(",\"scroll\":[");
+        num(inout out, v.x, 10.0);
+        out.append(",");
+        num(inout out, v.y, 10.0);
+        out.append(",");
+        num(inout out, v.max_y, 10.0);
+        out.append("]");
+    }
+    if let Some(v) = n.selection {
+        out.append(",\"selection\":[");
+        out.write_u64(v.anchor_run & 65535u64);
+        out.append(",");
+        out.write_u64(v.anchor_index as u64);
+        out.append(",");
+        out.write_u64(v.focus_run & 65535u64);
+        out.append(",");
+        out.write_u64(v.focus_index as u64);
+        out.append("]");
+    }
+    var children = false;
+    while index < s.nodes.len() && s.nodes[index].parent == Some(i) {
+        if children { out.append(","); } else { out.append(",\"children\":[");
+            children = true; }
+        semantic(inout out, s, inout index);
+    }
+    if children { out.append("]"); } out.append("}");
+}
+
+pub fn serialize_tree_json(s: SceneSnapshot, inout out: StrBuf) -> Result[(), MemErr] can(Alloc) {
+    out.append("{\"t\":");
+    out.write_f64(s.t);
+    out.append(",\"anim_t\":");
+    out.write_f64(s.anim_t);
+    field(inout out, s, "title", s.title);
+    out.append(",\"viewport\":");
+    size(inout out, s.viewport);
+    out.append(",\"scale\":");
+    num(inout out, s.scale, 10000.0);
+    out.append(",\"dark_system\":");
+    out.write_bool(s.dark_system);
+    out.append(",\"reduced_motion\":");
+    out.write_bool(s.reduced_motion);
+    out.append(",\"time_scale\":");
+    num(inout out, s.time_scale, 10000.0);
+    out.append(",\"animating\":");
+    out.write_bool(s.animating);
+    out.append(",\"elements\":[");
+    var comma = false;
+    for e in s.elements { if comma { out.append(","); } element_json(inout out, s, e);
+        comma = true; }
+    out.append("],\"warnings\":[");
+    comma = false;
+    for w in s.warnings { if comma { out.append(","); } quote(inout out, s.bytes[w.start..w.end]);
+        comma = true; }
+    out.append("],\"accessibility\":");
+    var index = 0usize;
+    if s.nodes.len() > 0usize { semantic(inout out, s, inout index); } else { out.append("null"); }
+    out.append("}");
+    let _ = try out.completed();
+    return Ok(());
+}

@@ -1,0 +1,169 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_starts_with, slice_rfind_byte };
+import sid.{ Sid, binary, well_known, word, SESSION_SID };
+import acl.{ Change, validate_fields, validate_ace, entries, short, merge_acl, inherit_dacl };
+import sddl.{ present, relative_descriptor, parse_descriptor };
+
+fn components(inout out: StrBuf, text: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var start = 0usize;
+    for i in 0usize..text.len() + 1 {
+        if i < text.len() && text[i] != '/' && text[i] != '\\' { continue; }
+        let piece = text[start..i];
+        start = i + 1;
+        if piece.len() == 0 || slice_eq(piece, ".") { continue; }
+        if slice_eq(piece, "..") {
+            let at = slice_rfind_byte(out.as_slice(), '/') ?? 0usize;
+            out.truncate(at);
+        } else {
+            if !out.is_empty() { out.write_byte('/'); }
+            try out.push_ascii_lower(piece) else |e| return Err(8u32);
+        }
+    }
+    ensure(!out.failed(), 8u32);
+    return Ok(());
+}
+pub fn file_key(raw: Slice[u8], cwd: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    var path = raw;
+    if slice_starts_with(path, "\\\\?\\") || slice_starts_with(path, "\\??\\") { path = path[4..]; }
+    if path.len() >= 2 && path[1] == ':' && (path.len() == 2 || (path[2] & 192) != 128) { path = path[2..]; }
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    if path.len() == 0 || (path[0] != '/' && path[0] != '\\') {
+        if slice_starts_with(cwd, "C:") { try components(inout out, cwd[2..]); }
+        else { try components(inout out, cwd); }
+    }
+    try components(inout out, path);
+    return Ok(move out);
+}
+pub linear struct ObjectSecurity {
+    owner: Option[Sid], group: Option[Sid], label: StrBuf, dacl: StrBuf, protected: bool,
+}
+impl ObjectSecurity {
+    pub fn new() -> ObjectSecurity {
+        return ObjectSecurity { owner: None, group: None, label: StrBuf.new(), dacl: StrBuf.new(), protected: false };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let ObjectSecurity { owner: _, group: _, label, dacl, protected: _ } = move self;
+        (move label).dispose();
+        (move dacl).dispose();
+    }
+    pub fn update(inout self, ty: u32, fields: u32, owner: Option[Slice[u8]], group: Option[Slice[u8]], label: Option[Slice[u8]], dacl: Option[Slice[u8]]) -> Result[(), u32] can(Alloc) {
+        try validate_fields(ty, fields, true);
+        var supplied = 0u32;
+        if let Some(_) = owner { supplied |= 1; }
+        if let Some(_) = group { supplied |= 2; }
+        if let Some(_) = label { supplied |= 16; }
+        if let Some(_) = dacl { supplied |= 4; }
+        ensure(supplied == (fields & 23), 87u32);
+        var next_owner = self.owner;
+        var next_group = self.group;
+        if let Some(s) = owner { next_owner = Some(try binary(s)); }
+        if let Some(s) = group { next_group = Some(try binary(s)); }
+        var next_label = StrBuf.new();
+        defer (move next_label).dispose();
+        if let Some(a) = label {
+            let info = try entries(a);
+            ensure(info.count == 1 && short(a, 10) == 20 && a[8] == 17, 1336u32);
+            try validate_ace(17, a[9] as u32, word(a, 12), a[16..28]);
+            try next_label.push_slice(a) else |e| return Err(8u32);
+        }
+        if let Some(a) = dacl {
+            let changes = Vec::[Change].new();
+            defer (move changes).dispose();
+            let next = try merge_acl(Some(a), changes.as_slice());
+            let previous = replace(inout self.dacl, move next);
+            (move previous).dispose();
+            if (fields & 0xa0000000) != 0 { self.protected = (fields & 0x80000000) != 0; }
+        }
+        if (fields & 16) != 0 {
+            let next = replace(inout next_label, StrBuf.new());
+            let previous = replace(inout self.label, move next);
+            (move previous).dispose();
+        }
+        self.owner = next_owner;
+        self.group = next_group;
+        return Ok(());
+    }
+    pub fn descriptor(self, ty: u32, fields: u32, inherited: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+        try validate_fields(ty, fields, false);
+        let owner = self.owner ?? (try binary(SESSION_SID[..]));
+        let group = self.group ?? (try well_known(27));
+        let medium = if (fields & 16) != 0 && self.label.is_empty() { try parse_descriptor("S:(ML;;NW;;;ME)") } else { StrBuf.new() };
+        defer (move medium).dispose();
+        let label = if medium.is_empty() { self.label.as_slice() } else { medium.as_slice()[20..] };
+        let dacl = if self.dacl.is_empty() { inherited } else { self.dacl.as_slice() };
+        let control = if self.protected && (fields & 4) != 0 { 16u8 } else { 0u8 };
+        return relative_descriptor(present(owner.bytes(), (fields & 1) != 0), present(group.bytes(), (fields & 2) != 0), present(label, (fields & 16) != 0), present(dacl, (fields & 4) != 0), control);
+    }
+}
+
+// File paths, names, processes, threads, token objects, handles and sync IDs use distinct keys.
+linear struct Entry { kind: u32, id: u64, name: StrBuf, security: ObjectSecurity }
+impl Entry {
+    pub fn dispose(own self) can(Alloc) {
+        let Entry { kind: _, id: _, name, security } = move self;
+        (move name).dispose();
+        (move security).dispose();
+    }
+}
+pub linear struct Objects { items: LinearVec[Entry] }
+impl Objects {
+    pub fn new() -> Objects { return Objects { items: LinearVec::[Entry].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Objects { items } = move self;
+        (move items).dispose();
+    }
+    fn find(self, kind: u32, id: u64, name: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.items.len() {
+            if self.items.at[i].kind == kind && self.items.at[i].id == id && slice_eq(self.items.at[i].name.as_slice(), name) { return Some(i); }
+        }
+        return None;
+    }
+    pub fn set(inout self, kind: u32, id: u64, name: Slice[u8], ty: u32, fields: u32, owner: Option[Slice[u8]], group: Option[Slice[u8]], label: Option[Slice[u8]], dacl: Option[Slice[u8]]) -> Result[(), u32] can(Alloc) {
+        if let Some(i) = self.find(kind, id, name) {
+            return self.items.at[i].security.update(ty, fields, owner, group, label, dacl);
+        }
+        var security = ObjectSecurity.new();
+        try security.update(ty, fields, owner, group, label, dacl) else |e| { (move security).dispose(); return Err(e); };
+        let key = try StrBuf.from_slice(name) else |e| { (move security).dispose(); return Err(8u32); };
+        try self.items.push_or_dispose(Entry { kind: kind, id: id, name: move key, security: move security }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    fn inherited(self, path: Slice[u8], directory: bool) -> Result[StrBuf, u32] can(Alloc) {
+        var current = path;
+        var levels = 0usize;
+        while current.len() != 0 {
+            let at = slice_rfind_byte(current, '/') ?? 0usize;
+            current = current[..at];
+            levels += 1;
+            if let Some(i) = self.find(1, 0, current) {
+                if self.items.at[i].security.dacl.is_empty() { continue; }
+                var acl = try self.items.at[i].security.dacl.clone() else |e| return Err(8u32);
+                errdefer (move acl).dispose();
+                while levels != 0 && !acl.is_empty() {
+                    levels -= 1;
+                    let next = try inherit_dacl(acl.as_slice(), levels != 0 || directory);
+                    let prev = replace(inout acl, move next);
+                    (move prev).dispose();
+                }
+                return Ok(move acl);
+            }
+        }
+        return Ok(StrBuf.new());
+    }
+    pub fn query(self, kind: u32, id: u64, name: Slice[u8], directory: bool, ty: u32, fields: u32, fallback: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+        try validate_fields(ty, fields, false);
+        let index = self.find(kind, id, name) ?? self.items.len();
+        let exists = index < self.items.len();
+        let need = kind == 1 && (fields & 4) != 0 && (!exists || self.items.at[index].security.dacl.is_empty());
+        let acl = if need { try self.inherited(name, directory) } else { StrBuf.new() };
+        defer (move acl).dispose();
+        let inherited = if acl.is_empty() { fallback } else { acl.as_slice() };
+        if exists { return self.items.at[index].security.descriptor(ty, fields, inherited); }
+        let blank = ObjectSecurity.new();
+        defer (move blank).dispose();
+        return blank.descriptor(ty, fields, inherited);
+    }
+}

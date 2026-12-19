@@ -1,0 +1,17 @@
+import leases.{ ThreadLease, StackLease, TlsLease };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own lease: ThreadLease) -> (ThreadLease, ThreadLease) {
+    return (move lease, move lease);
+}
+
+@max_stack(4096)
+fn duplicate_stack(own lease: StackLease) -> (StackLease, StackLease) {
+    return (move lease, move lease);
+}
+
+@max_stack(4096)
+fn duplicate_tls(own lease: TlsLease) -> (TlsLease, TlsLease) {
+    return (move lease, move lease);
+}

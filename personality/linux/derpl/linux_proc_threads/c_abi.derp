@@ -1,0 +1,358 @@
+import std.core.sync.{ LinearOrderedMutex };
+import std.core.storage.{ replace };
+import family.{ Family };
+import slots.{ Context, lookup, FUTEX, IO, SLEEP };
+import spawn.{ Job };
+import syscalls.{ normalize, ARM64, prctl };
+import futex.{ shard, domain, wake, requeue, reset, take, deadline, wake_op, command, ANY, cancel };
+import errno.{ EINVAL, ENOSYS, EFAULT };
+
+static STATE: LinearOrderedMutex[Family, 1] = LinearOrderedMutex::[Family, 1].new(Family.new());
+
+fn locked(f: inout scoped fn(inout Family) -> i64 can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[i64](|inout family| { return f(inout family); });
+}
+
+// Called after host workers and wait callbacks have joined.
+@export("C")
+pub fn lpt_shutdown() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout family| {
+            let old = replace(inout family, Family.new());
+            (move old).dispose();
+            reset();
+        });
+}
+
+// Use the ELF machine number here and in clone_prepare. Other entries take canonical numbers.
+@export("C")
+pub fn lpt_normalize(machine: u32, nr: u64) -> i64 { return normalize(machine, nr); }
+
+@export("C")
+pub fn lpt_launch(original: u64, enter: u64, lo: u64, hi: u64, image: u64, cpus: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    let ctx = Context { original: original, enter: enter, lo: lo, hi: hi, ..default };
+    return locked(|inout s| { return s.launch(ctx, image, cpus); });
+}
+
+// clone uses register order, clone3 uses the eleven copied argument words and declared byte size.
+@export("C")
+pub fn lpt_clone_prepare(caller: i32, machine: u32, nr: u64, args: Slice[u64], size: usize, rsp: u64, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    let job = try Job.decode(caller, machine == ARM64, normalize(machine, nr) as u64, args, size) else |e| return e;
+    return locked(|inout s| { return s.prepare(job, rsp, out); });
+}
+
+// Use from ordinary task context. Interrupt entry needs a separate lock-free cache.
+@export("C")
+pub fn lpt_lookup(fs: u64, sp: u64, mode: u32) -> u64 can(LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| { return lookup(s.slots, fs, sp, mode); });
+}
+
+@export("C")
+pub fn lpt_waitid(tid: i32, kind: u32, id: i32, options: u32, info: MutSlice[u8], usage: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    if kind > 1 || (kind == 1 && id <= 0) || (options & ~1u32) != 4 { return EINVAL; }
+    let target = if kind == 0 { -1i32 } else { id };
+    return locked(|inout s| { return s.wait(tid, target, options & 1, true, info, usage); });
+}
+
+@export("C")
+pub fn lpt_prctl(option: u64, out: MutSlice[u8]) -> i64 { return prctl(option, out); }
+@export("C")
+pub fn lpt_affinity(size: usize, cpus: u32, out: MutSlice[u64]) -> i64 {
+    if size < 8 { return EINVAL; }
+    if out.len() == 0 { return EFAULT; }
+    out[0] = if cpus >= 64 { u64.MAX } else { (1u64 << max(cpus, 1u32)) - 1 };
+    return 8;
+}
+@export("C")
+pub fn lpt_deadline(sec: i64, ns: i64, absolute: bool, realtime: bool, now: u64, wall: u64, out: MutSlice[u64]) -> i64 {
+    return deadline(sec, ns, absolute, realtime, now, wall, out);
+}
+@export("C")
+pub fn lpt_futex_shard(addr: u64) -> usize { return shard(addr); }
+@export("C")
+pub fn lpt_futex_domain(addr: u64) -> usize { return domain(addr); }
+@export("C")
+pub fn lpt_futex_command(op: u32) -> i64 {
+    let cmd = command(op);
+    if cmd == 0 || cmd == 1 || cmd == 3 || cmd == 4 || cmd == 5 || cmd == 9 || cmd == 10 { return cmd as i64; }
+    return ENOSYS;
+}
+// A positive ticket reserves the wait. Recheck the guest word with finish_wait before parking.
+@export("C")
+pub fn lpt_futex_wait(tid: i32, addr: u64, op: u32, val: u32, seen: u32, bits: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    let cmd = command(op);
+    if cmd != 0 && cmd != 9 { return ENOSYS; }
+    let mask = if cmd == 0 { ANY } else { bits };
+    return locked(|inout s| { return s.arm(tid, FUTEX, addr, mask, val, seen); });
+}
+@export("C")
+pub fn lpt_futex_wake(addr: u64, op: u32, count: u32, bits: u32) -> i64 {
+    let cmd = command(op);
+    if cmd != 1 && cmd != 10 { return ENOSYS; }
+    return wake(addr, count, if cmd == 1 { ANY } else { bits });
+}
+// Serialize the guest comparison with the transfer. No guest pointers are retained.
+@export("C")
+pub fn lpt_futex_requeue(addr: u64, dest: u64, op: u32, wakes: u32, moves: usize, seen: u32, expected: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    let cmd = command(op);
+    if cmd != 3 && cmd != 4 { return ENOSYS; }
+    return locked(|inout s| { return requeue(addr, dest, wakes, moves, cmd == 4, seen, expected); });
+}
+@export("C")
+pub fn lpt_futex_wake_op(dest: u64, encoded: u32, word: MutSlice[u64]) -> i64 { return wake_op(dest, encoded, word); }
+@export("C")
+pub fn lpt_futex_cancel(pid: i32) can(Alloc, LockLevel <= 1) {
+    let _ = locked(|inout s| { cancel(pid); return 0; });
+}
+// Returns a TID and writes its ticket and wait kind. Discard notifications for expired tickets.
+@export("C")
+pub fn lpt_take_wake(out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    let rc = locked(|inout s| { return s.wake(out); });
+    if rc != 0 { return rc; }
+    let tid = take(out);
+    if tid > 0 { out[1] = FUTEX as u64; }
+    return tid;
+}
+
+@export("C")
+pub fn lpt_process_info(pid: i32, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.process_info(pid, out); });
+}
+
+@export("C")
+pub fn lpt_thread_info(tid: i32, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_info(tid, out); });
+}
+
+@export("C")
+pub fn lpt_trace(tid: i32, nr: u64, cpus: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.trace(tid, nr, cpus); });
+}
+
+@export("C")
+pub fn lpt_clone_commit(tid: i32, created: bool, error: i64, region_lo: u64, region_hi: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.commit(tid, created, error, region_lo, region_hi); });
+}
+
+@export("C")
+pub fn lpt_clone_publish(tid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.publish(tid); });
+}
+
+@export("C")
+pub fn lpt_worker_claim(id: u64, original: u64, enter: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.claim(id, original, enter); });
+}
+
+@export("C")
+pub fn lpt_worker_idle(id: u64, token: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.idle(id, token); });
+}
+
+@export("C")
+pub fn lpt_worker_leave(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool.leave(id); });
+}
+
+@export("C")
+pub fn lpt_worker_drain() -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool.stop(); });
+}
+
+@export("C")
+pub fn lpt_worker_take() -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool.take() as i64; });
+}
+
+@export("C")
+pub fn lpt_vfork_resume(tid: i32, child: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.resume(tid, child); });
+}
+
+@export("C")
+pub fn lpt_exec_begin(tid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.exec_begin(tid); });
+}
+
+@export("C")
+pub fn lpt_exec_finish(tid: i32, error: i64, image: u64, lo: u64, hi: u64, cpus: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.exec_finish(tid, error, image, lo, hi, cpus); });
+}
+
+@export("C")
+pub fn lpt_detach(tid: i32, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.detach(tid, out); });
+}
+
+@export("C")
+pub fn lpt_retire(tid: i32, code: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.retire(tid, code); });
+}
+
+@export("C")
+pub fn lpt_complete(pid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.complete(pid); });
+}
+
+@export("C")
+pub fn lpt_exit_group(pid: i32, code: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.exit_group(pid, code); });
+}
+
+@export("C")
+pub fn lpt_exiting(tid: i32, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.exiting(tid, out); });
+}
+
+@export("C")
+pub fn lpt_drain(launch: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.drain(launch); });
+}
+
+// Blocking EAGAIN arms a child wait. Retry after notification to check for zombies before signals.
+@export("C")
+pub fn lpt_wait4(tid: i32, target: i32, options: u32, status: MutSlice[u8], usage: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.wait(tid, target, options, false, status, usage); });
+}
+
+@export("C")
+pub fn lpt_sigaction(tid: i32, sig: u32, set: bool, input: Slice[u64], old: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.action(tid, sig, set, input, old); });
+}
+
+@export("C")
+pub fn lpt_sigprocmask(tid: i32, how: i32, set: bool, input: Slice[u64], old: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.mask(tid, how, set, input, old); });
+}
+
+@export("C")
+pub fn lpt_kill(tid: i32, nr: u64, a: i32, b: i32, c: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.send(tid, nr, a, b, c); });
+}
+
+@export("C")
+pub fn lpt_interrupted(tid: i32, consume: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.interrupted(tid, consume); });
+}
+
+@export("C")
+pub fn lpt_control(tid: i32, nr: u64, a: u64, b: u64, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.syscall(tid, nr, a, b, out); });
+}
+
+// Kind 3 waits for I/O and 4 for sleep. A positive result is the wait ticket.
+@export("C")
+pub fn lpt_park(tid: i32, kind: u32, key: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    if kind != IO && kind != SLEEP { return EINVAL; }
+    return locked(|inout s| { return s.arm(tid, kind, key, 0, 0, 0); });
+}
+
+// A probe returns 1 while still queued. A terminal result consumes the ticket.
+@export("C")
+pub fn lpt_finish_wait(tid: i32, ticket: u64, timeout: bool, probe: bool, changed: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.finish_wait(tid, ticket, timeout, probe, changed); });
+}
+
+// Both architecture adapters use the 400-byte LinuxSyscallFrame layout.
+@export("C")
+pub fn lpt_exec_frame(entry: u64, sp: u64, frame: MutSlice[u64]) -> i64 {
+    if frame.len() < 50 { return EFAULT; }
+    for i in 0usize..50usize { frame[i] = 0; }
+    frame[7] = entry; frame[8] = 0x202; frame[9] = sp; frame[16] = 0x1f80;
+    return 0;
+}
+@export("C")
+pub fn lpt_clone_frame(parent: Slice[u64], sp: u64, child: MutSlice[u64]) -> i64 {
+    if parent.len() < 50 || child.len() < 50 { return EFAULT; }
+    for i in 0usize..50usize { child[i] = parent[i]; }
+    child[0] = 0;
+    if sp != 0 { child[9] = sp; }
+    return 0;
+}
+@export("C")
+pub fn lpt_enter(tid: i32, enter: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.enter(tid, enter); });
+}
+@export("C")
+pub fn lpt_getcpu(cpu: u32, out: MutSlice[u64]) -> i64 {
+    if out.len() > 0 { out[0] = cpu as u64; }
+    if out.len() > 1 { out[1] = 0; }
+    return 0;
+}
+// Call after storing the word from lpt_futex_wake_op.
+@export("C")
+pub fn lpt_futex_wake_pair(addr: u64, dest: u64, first: u32, second: usize, both: bool) -> i64 {
+    let n = wake(addr, first, ANY);
+    if !both { return n; }
+    return n + wake(dest, min(second, u32.MAX as usize) as u32, ANY);
+}
+
+// Save the valid stack, child TID and TLS bytes in that order. Pairs hold environ address and value.
+@export("C")
+pub fn lpt_vfork_save(child: i32, bytes: Slice[u8], pairs: Slice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.save(child, bytes, pairs); });
+}
+// Restore before resuming the parent. Short outputs leave the saved copy intact.
+@export("C")
+pub fn lpt_vfork_restore(tid: i32, child: i32, bytes: MutSlice[u8], pairs: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.restore(tid, child, bytes, pairs); });
+}
+// Read after copying argv and envp. Preserve the child's current values until exec commits.
+@export("C")
+pub fn lpt_exec_environ(tid: i32, pairs: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.environ(tid, pairs); });
+}
+@export("C")
+pub fn lpt_sysinfo(uptime: u64, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.sysinfo(uptime, out); });
+}
+@export("C")
+pub fn lpt_signalfd_flags(nr: u64, flags: u32) -> i64 {
+    if nr == 282 { return 0; }
+    if nr == 289 { return (flags & 0x80800) as i64; }
+    return ENOSYS;
+}
+
+// Returns the total and fills as many entries as fit. An empty slice queries the size.
+@export("C")
+pub fn lpt_list_tids(pid: i32, out: MutSlice[i32]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.list_tids(pid, out); });
+}
+@export("C")
+pub fn lpt_setpgid(caller: i32, pid: i32, pgid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.setpgid(caller, pid, pgid); });
+}
+@export("C")
+pub fn lpt_getpgid(caller: i32, pid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.group_id(caller, pid, false); });
+}
+@export("C")
+pub fn lpt_setsid(caller: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.setsid(caller); });
+}
+@export("C")
+pub fn lpt_getsid(caller: i32, pid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.group_id(caller, pid, true); });
+}
+// SET_NAME reads data. GET_NAME and GET_PDEATHSIG write 16 and 4 bytes respectively.
+@export("C")
+pub fn lpt_prctl_task(tid: i32, option: u64, arg: u64, data: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.task_control(tid, option, arg, data); });
+}
+@export("C")
+pub fn lpt_seccomp_install(tid: i32, op: u32, flags: u32, prog: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.seccomp_install(tid, op, flags, prog); });
+}
+// Supply the audit architecture and raw syscall number before normalization.
+@export("C")
+pub fn lpt_seccomp_check(tid: i32, arch: u32, nr: u64, ip: u64, args: Slice[u64]) -> u32 can(LockLevel <= 1) {
+    return STATE.with::[u32](|inout s| { return s.seccomp_check(tid, arch, nr, ip, args); });
+}
+
+@export("C")
+pub fn lpt_restrict_fs(tid: i32, layer: Slice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.restrict_fs(tid, layer); });
+}
+@export("C")
+pub fn lpt_fs_access(tid: i32, access: u64, chain: Slice[u64]) -> i64 can(LockLevel <= 1) {
+    return STATE.with::[i64](|inout s| { return s.fs_access(tid, access, chain); });
+}

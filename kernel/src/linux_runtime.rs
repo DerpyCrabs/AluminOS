@@ -1,48 +1,26 @@
-//! Flat-space Linux x86_64 ELF64 personality runtime inside AluminOS's single address space.
-//!
-//! Runs unmodified Linux x86_64 ELF64 binaries (ET_DYN PIE and ET_EXEC fixed-VA,
-//! static or dynamically linked via `ld-linux-x86-64.so.2`) directly in CPL0 using
-//! IA32_LSTAR SYSCALL entry, FS_BASE for Linux TLS, OwnedReservation for VMA
-//! management (2 MiB huge pages, MAP_FIXED overlays, low-canonical ET_EXEC),
-//! migratable SMP threads (`clone`), SASOS multi-process (`vfork`/`posix_spawn` +
-//! `execve` + `wait4`), 64-way sharded futex queues, pipes/socketpair/eventfd/timerfd/
-//! epoll/memfd, and AluminOS's native ext4/VFS/page-cache.
+//! Linux ELF execution, guest memory access and scheduler bindings.
 
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, VecDeque},
-    format,
-    string::String,
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+pub(crate) mod wayland;
+use aluminos_linux::derpl_ffi::{audio::*, fd_io::*, net_sockets::*, proc_threads::*, runtime_core::*, vm_space::*};
+
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use aluminos_acpi::host::Host;
-use aluminos_network::{
-    Connection as NetConnection, DnsQuery as NetDnsQuery, Endpoint as NetEndpoint,
-    Error as NetError, Network as AluminosNetwork, ReceiveStatus as NetReceiveStatus,
-    State as NetTcpState,
-};
 use aluminos_linux::{
     abi::*,
-    auxv::{self, InitialStackSpec},
     elf::{
-        ElfImage, PF_W, PF_X, align_down, align_up, find_defined_dynsym_vaddr,
-        find_dynsym_sections, parse_section_table_info,
-    },
-    path::{
-        VirtualPath, classify_virtual_path, normalize_posix_path, overlay_fallback,
-        redirect_tmp_path,
+        ElfImage, PF_W, PF_X, align_down, align_up, find_defined_dynsym_vaddr, find_dynsym_sections, parse_section_table_info,
     },
 };
 use aluminos_native_services::{
-    Access as FileAccess, CreationPermissions, DirectorySnapshot, Error as NativeError, FileKind,
-    FileLockKind, Metadata as NativeMetadata, NativeServices as _, OpenOptions,
-    Permissions as NativePermissions, WritePosition,
+    Access as FileAccess, CreationPermissions, DirectorySnapshot, Error as NativeError, FileKind, Metadata as NativeMetadata,
+    NativeServices as _, OpenOptions, Permissions as NativePermissions, WritePosition,
+};
+use aluminos_network::{
+    Connection as NetConnection, DnsQuery as NetDnsQuery, Endpoint as NetEndpoint, Error as NetError,
+    Network as AluminosNetwork, ReceiveStatus as NetReceiveStatus, State as NetTcpState,
 };
 use aluminos_scheduler::{Thread as _, WaitToken};
 use core::{
-    ffi::c_void,
     mem::size_of,
     ptr,
     sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -50,12 +28,10 @@ use core::{
 
 use crate::{
     acpi_host::BootstrapHost,
-    derpl_bridge as lpf,
     arch::{
         linux_syscall::{
-            LinuxSyscallFrame, clear_handlers, clear_pf_handler, enter_clone_child, enter_entry,
-            exit_thread, install_handlers, install_pf_handler, is_supported, read_fs_base,
-            write_fs_base,
+            LinuxSyscallFrame, clear_handlers, clear_pf_handler, enter_clone_child, enter_entry, exit_thread, install_handlers,
+            install_pf_handler, is_supported, read_fs_base, write_fs_base,
         },
         memory::owned::{OwnedReservation, ReservationAccess, SharedPhysExtent},
     },
@@ -70,43 +46,21 @@ const LINUX_USER_STACK_BYTES: u64 = 8 * 1024 * 1024;
 const LINUX_BRK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 const LINUX_KERNEL_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_THREADS: usize = 512;
-const FUTEX_SHARDS: usize = 64;
 const PIPE_CAPACITY: usize = 65536;
-const MAX_CONSOLE_LINES: usize = 512;
 const LINUX_UID: u32 = 1000;
 const LINUX_GID: u32 = 1000;
-
-unsafe extern "C" {
-    fn aluminos_libc_thread_create(
-        stack: usize,
-        entry: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        arg: *mut c_void,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn pthread_detach(thread: *mut c_void) -> i32;
-}
+const FRAME_WORDS: usize = size_of::<LinuxSyscallFrame>() / size_of::<u64>();
+type FrameWords = [u64; FRAME_WORDS];
 
 struct HostEnv {
     host: &'static BootstrapHost,
     frames: &'static Frames,
 }
 
-#[repr(align(64))]
-struct AlignedMutex<T>(spin::Mutex<T>);
-impl<T> AlignedMutex<T> {
-    const fn new(v: T) -> Self {
-        Self(spin::Mutex::new(v))
-    }
-    fn lock(&self) -> spin::MutexGuard<'_, T> {
-        self.0.lock()
-    }
-}
-
 static HOST_ENV: spin::Once<HostEnv> = spin::Once::new();
 static BACKEND_PTR: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 static LAUNCH_RUNNING: AtomicBool = AtomicBool::new(false);
 static PROCESSES: spin::Mutex<BTreeMap<i32, Arc<LinuxProcess>>> = spin::Mutex::new(BTreeMap::new());
-static NEXT_TID: AtomicI32 = AtomicI32::new(1001);
 static LINUX_LAZY_REGIONS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LINUX_LAZY_RANGE_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 static LINUX_LAZY_RANGE_MAX: AtomicU64 = AtomicU64::new(0);
@@ -149,10 +103,7 @@ struct PerCpuProf {
 
 impl PerCpuProf {
     const fn new() -> Self {
-        Self {
-            counters: [const { AtomicU64::new(0) }; PROF_COUNTERS],
-            cpu_syscalls: AtomicU64::new(0),
-        }
+        Self { counters: [const { AtomicU64::new(0) }; PROF_COUNTERS], cpu_syscalls: AtomicU64::new(0) }
     }
 }
 
@@ -198,11 +149,9 @@ fn prof_reset() {
 struct ThreadSlot {
     active: AtomicBool,
     paused: AtomicBool,
-    pending_intr: AtomicBool,
     pid: AtomicI32,
     tid: AtomicI32,
     fs_base: AtomicU64,
-    orig_fs_base: AtomicU64,
     enter_rsp: AtomicU64,
     clear_child_tid: AtomicU64,
     user_stack_lo: AtomicU64,
@@ -216,11 +165,9 @@ impl ThreadSlot {
         Self {
             active: AtomicBool::new(false),
             paused: AtomicBool::new(false),
-            pending_intr: AtomicBool::new(false),
             pid: AtomicI32::new(0),
             tid: AtomicI32::new(0),
             fs_base: AtomicU64::new(0),
-            orig_fs_base: AtomicU64::new(0),
             enter_rsp: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0),
             user_stack_lo: AtomicU64::new(0),
@@ -263,10 +210,7 @@ struct PerCpuSlotCache {
 
 impl PerCpuSlotCache {
     const fn new() -> Self {
-        Self {
-            fs_base: AtomicU64::new(0),
-            slot_idx: AtomicUsize::new(usize::MAX),
-        }
+        Self { fs_base: AtomicU64::new(0), slot_idx: AtomicUsize::new(usize::MAX) }
     }
 }
 
@@ -311,60 +255,52 @@ fn register_slot_wait_token(cur_slot: Option<usize>, tok: &Arc<WaitToken>) -> Sl
 }
 
 #[inline]
-fn is_thread_intr(cur_slot: Option<usize>) -> bool {
-    cur_slot
-        .and_then(|idx| THREAD_SLOTS.get(idx))
-        .is_some_and(|s| s.pending_intr.load(Ordering::SeqCst))
+fn slot_tid(slot: Option<usize>) -> i32 {
+    slot.map_or(0, |i| THREAD_SLOTS[i].tid.load(Ordering::Acquire))
 }
 
-#[inline]
-fn take_thread_intr(cur_slot: Option<usize>) -> bool {
-    cur_slot
-        .and_then(|idx| THREAD_SLOTS.get(idx))
-        .is_some_and(|s| s.pending_intr.swap(false, Ordering::SeqCst))
+fn is_thread_intr(slot: Option<usize>) -> bool {
+    lpt_interrupted(slot_tid(slot), false) == 1
+}
+// Scheduler keys are per ticket so a requeued futex keeps its wake target.
+fn scheduler_key(ticket: u64) -> (usize, u64) {
+    (1 + ticket as usize % 1023, ticket | (1 << 63))
 }
 
-fn wake_slot_target(target: SlotWakeTarget) {
-    match target {
-        SlotWakeTarget::Signal(sig) => {
-            sig.signaled.store(true, Ordering::SeqCst);
-            if let Ok(home) = crate::browser_smp::homes().current() {
-                let _ = home.wake(&sig.token, true);
-            }
-        }
-        SlotWakeTarget::Token(tok) => {
-            if let Ok(home) = crate::browser_smp::homes().current() {
-                let _ = home.wake(&tok, true);
-            }
-        }
-    }
-}
-
-fn interrupt_thread(pid: i32, tid: i32) -> bool {
-    let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
-    let mut found = false;
-    for idx in 0..hwm {
-        let slot = &THREAD_SLOTS[idx];
-        if !slot.active.load(Ordering::Acquire) {
-            continue;
-        }
-        if slot.pid.load(Ordering::Acquire) != pid {
-            continue;
-        }
-        if tid > 0 && slot.tid.load(Ordering::Acquire) != tid {
-            continue;
-        }
-        slot.pending_intr.store(true, Ordering::SeqCst);
-        let wake = THREAD_SLOT_WAKE[idx].0.lock().clone();
-        if let Some(w) = wake {
-            wake_slot_target(w);
-        }
-        found = true;
-        if tid > 0 {
+fn deliver_wakes() {
+    let mut event = [0; 2];
+    loop {
+        let tid = lpt_take_wake(&mut event);
+        if tid <= 0 {
             break;
         }
+        let mut info = [0; 18];
+        if lpt_thread_info(tid as i32, &mut info) != 0 || info[13] != event[0] {
+            continue;
+        }
+        if event[1] == 1 {
+            let (shard, key) = scheduler_key(event[0]);
+            crate::derpl_bridge::wait_wake(shard, 0, 0, key, false);
+        }
+        if let Some(idx) = THREAD_SLOTS.iter().position(|s| s.tid.load(Ordering::Acquire) == tid as i32) {
+            let target = THREAD_SLOT_WAKE[idx].0.lock().clone();
+            if let Some(w) = target {
+                wake_slot_target(w);
+            }
+        }
     }
-    found
+}
+fn wake_slot_target(target: SlotWakeTarget) {
+    let token = match &target {
+        SlotWakeTarget::Signal(sig) => {
+            sig.signaled.store(true, Ordering::SeqCst);
+            &sig.token
+        }
+        SlotWakeTarget::Token(tok) => tok.as_ref(),
+    };
+    if let Ok(home) = crate::browser_smp::homes().current() {
+        let _ = home.wake(token, true);
+    }
 }
 
 fn wake_all_thread_slots_for_pid(pid: i32) {
@@ -387,47 +323,6 @@ static PER_CPU_SLOT_CACHE: [PerCpuSlotCache; crate::arch::CPU_CAPACITY] =
     [const { PerCpuSlotCache::new() }; crate::arch::CPU_CAPACITY];
 static THREAD_SLOT_HWM: AtomicUsize = AtomicUsize::new(0);
 
-struct FutexWaiter {
-    pid: i32,
-    token: Arc<WaitToken>,
-    bitset: u32,
-    woken: Arc<AtomicBool>,
-}
-
-static FUTEX_BUCKETS: [AlignedMutex<BTreeMap<u64, VecDeque<FutexWaiter>>>; FUTEX_SHARDS] =
-    [const { AlignedMutex::new(BTreeMap::new()) }; FUTEX_SHARDS];
-static SLEEP_WAITERS: spin::Mutex<Vec<(i32, Arc<WaitToken>)>> = spin::Mutex::new(Vec::new());
-
-fn wake_all_sleepers() {
-    let tokens: Vec<Arc<WaitToken>> = SLEEP_WAITERS
-        .lock()
-        .drain(..)
-        .map(|(_, tok)| tok)
-        .collect();
-    wake_wait_tokens(tokens);
-}
-
-fn wake_sleepers_for_pid(pid: i32) {
-    let mut tokens = Vec::new();
-    {
-        let mut guard = SLEEP_WAITERS.lock();
-        let mut i = 0;
-        while i < guard.len() {
-            if guard[i].0 == pid {
-                tokens.push(guard.swap_remove(i).1);
-            } else {
-                i += 1;
-            }
-        }
-    }
-    wake_wait_tokens(tokens);
-}
-
-#[inline]
-fn futex_shard(addr: u64) -> usize {
-    (((addr >> 2) ^ (addr >> 12)) as usize) & (FUTEX_SHARDS - 1)
-}
-
 pub(crate) fn install(host: &'static BootstrapHost, frames: &'static Frames, backend: &'static Backend) {
     HOST_ENV.call_once(|| HostEnv { host, frames });
     BACKEND_PTR.store(core::ptr::from_ref(backend).cast_mut(), Ordering::Release);
@@ -443,8 +338,7 @@ pub(crate) fn join_shutdown(host: &BootstrapHost) {
     for p in procs {
         p.exit_group(0);
     }
-    futex_wake_all();
-    wake_all_sleepers();
+
     while LAUNCH_RUNNING.load(Ordering::Acquire) && host.now_ns() < deadline {
         if let Ok(home) = crate::browser_smp::homes().current() {
             home.yield_now();
@@ -452,6 +346,8 @@ pub(crate) fn join_shutdown(host: &BootstrapHost) {
             core::hint::spin_loop();
         }
     }
+    stop_audio();
+    crate::linux_vulkan::shutdown();
 }
 
 fn host_env() -> Result<&'static HostEnv, i64> {
@@ -505,13 +401,7 @@ fn map_native_err(err: NativeError) -> i64 {
 
 #[inline]
 fn user_addr_ok(addr: u64, len: usize) -> bool {
-    if addr < 0x1000 || addr >= 0x0000_8000_0000_0000 {
-        return false;
-    }
-    match addr.checked_add(len as u64) {
-        Some(end) => end <= 0x0000_8000_0000_0000,
-        None => false,
-    }
+    lrc_user_range(addr, len as u64)
 }
 
 fn zero_user_bytes(addr: u64, len: usize) -> Result<(), i64> {
@@ -532,16 +422,7 @@ fn zero_user_bytes(addr: u64, len: usize) -> Result<(), i64> {
 }
 
 fn write_user_bytes(addr: u64, src: &[u8]) -> Result<(), i64> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    if !user_addr_ok(addr, src.len()) {
-        return Err(EFAULT);
-    }
-    // SAFETY: Linux user space shares our CPL0 address space; caller validated canonical range.
-    unsafe {
-        ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len());
-    }
+    user_slice_mut(addr, src.len())?.copy_from_slice(src);
     Ok(())
 }
 
@@ -567,7 +448,7 @@ fn user_slice_mut<'a>(addr: u64, len: usize) -> Result<&'a mut [u8], i64> {
     Ok(unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) })
 }
 
-fn read_user_pod<T: Copy>(addr: u64) -> Result<T, i64> {
+pub(crate) fn read_user_pod<T: Copy>(addr: u64) -> Result<T, i64> {
     if !user_addr_ok(addr, size_of::<T>()) {
         return Err(EFAULT);
     }
@@ -575,7 +456,7 @@ fn read_user_pod<T: Copy>(addr: u64) -> Result<T, i64> {
     Ok(unsafe { ptr::read_unaligned(addr as *const T) })
 }
 
-fn write_user_pod<T: Copy>(addr: u64, val: T) -> Result<(), i64> {
+pub(crate) fn write_user_pod<T: Copy>(addr: u64, val: T) -> Result<(), i64> {
     if !user_addr_ok(addr, size_of::<T>()) {
         return Err(EFAULT);
     }
@@ -601,63 +482,25 @@ impl UserPathBuf {
     #[inline]
     fn into_string(self) -> String {
         match self {
-            Self::Stack { buf, len } => {
-                String::from(core::str::from_utf8(&buf[..len]).unwrap_or(""))
-            }
+            Self::Stack { buf, len } => String::from(core::str::from_utf8(&buf[..len]).unwrap_or("")),
             Self::Heap(s) => s,
         }
     }
 }
 
-#[inline]
-fn is_clean_abs_posix_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() || b[0] != b'/' {
-        return false;
+fn path_bytes(mut f: impl FnMut(&mut [u8]) -> i64) -> Result<UserPathBuf, i64> {
+    let mut buf = [0; 512];
+    let n = f(&mut buf);
+    if n != ERANGE {
+        return Ok(UserPathBuf::Stack { buf, len: checked(n)? as usize });
     }
-    if b.len() > 1 && b[b.len() - 1] == b'/' {
-        return false;
-    }
-    let mut i = 1usize;
-    while i < b.len() {
-        if b[i] == b'/' && b[i - 1] == b'/' {
-            return false;
-        }
-        if b[i] == b'.' && b[i - 1] == b'/' {
-            if i + 1 == b.len() || b[i + 1] == b'/' {
-                return false;
-            }
-            if b[i + 1] == b'.' && (i + 2 == b.len() || b[i + 2] == b'/') {
-                return false;
-            }
-        }
-        i += 1;
-    }
-    true
+    let mut bytes = vec![0; 4096];
+    let len = checked(f(&mut bytes))? as usize;
+    bytes.truncate(len);
+    String::from_utf8(bytes).map(UserPathBuf::Heap).map_err(|_| EINVAL)
 }
-
-#[inline]
-fn is_clean_rel_posix_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() || b[0] == b'/' || b[b.len() - 1] == b'/' {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'/' && i > 0 && b[i - 1] == b'/' {
-            return false;
-        }
-        if b[i] == b'.' && (i == 0 || b[i - 1] == b'/') {
-            if i + 1 == b.len() || b[i + 1] == b'/' {
-                return false;
-            }
-            if b[i + 1] == b'.' && (i + 2 == b.len() || b[i + 2] == b'/') {
-                return false;
-            }
-        }
-        i += 1;
-    }
-    true
+fn overlay_fallback(path: &str) -> Option<String> {
+    path_bytes(|buf| lrc_overlay(path.as_bytes(), true, false, buf)).ok().map(UserPathBuf::into_string)
 }
 
 fn read_user_cstr_buf(addr: u64, max_len: usize) -> Result<UserPathBuf, i64> {
@@ -669,11 +512,7 @@ fn read_user_cstr_buf(addr: u64, max_len: usize) -> Result<UserPathBuf, i64> {
     let mut len = 0usize;
     for i in 0..max_len {
         let p = addr.checked_add(i as u64).ok_or(EFAULT)?;
-        if p >= 0x0000_8000_0000_0000 {
-            return Err(EFAULT);
-        }
-        // SAFETY: validated canonical address within single address space.
-        let b = unsafe { *(p as *const u8) };
+        let b = read_user_pod::<u8>(p)?;
         if b == 0 {
             return if let Some(v) = heap {
                 String::from_utf8(v).map(UserPathBuf::Heap).map_err(|_| EINVAL)
@@ -697,7 +536,7 @@ fn read_user_cstr_buf(addr: u64, max_len: usize) -> Result<UserPathBuf, i64> {
     Err(ENAMETOOLONG)
 }
 
-fn read_user_cstr(addr: u64, max_len: usize) -> Result<String, i64> {
+pub(crate) fn read_user_cstr(addr: u64, max_len: usize) -> Result<String, i64> {
     Ok(read_user_cstr_buf(addr, max_len)?.into_string())
 }
 
@@ -716,23 +555,34 @@ fn read_user_str_array(arr_ptr: u64, max_items: usize) -> Result<Vec<String>, i6
     Ok(out)
 }
 
-fn user_atomic_u32_load(addr: u64) -> Result<u32, i64> {
+fn with_user_word<T>(addr: u64, f: impl FnOnce(&AtomicU32) -> T) -> Result<T, i64> {
     if !user_addr_ok(addr, 4) || (addr & 3) != 0 {
         return Err(EFAULT);
     }
-    // SAFETY: 4-byte aligned valid user address in shared address space.
-    let atom = unsafe { &*(addr as *const AtomicU32) };
-    Ok(atom.load(Ordering::Acquire))
+    // SAFETY: the aligned word belongs to the active address space and is only accessed atomically.
+    Ok(f(unsafe { &*(addr as *const AtomicU32) }))
+}
+
+fn user_atomic_u32_load(addr: u64) -> Result<u32, i64> {
+    with_user_word(addr, |a| a.load(Ordering::Acquire))
 }
 
 fn user_atomic_u32_store(addr: u64, val: u32) -> Result<(), i64> {
-    if !user_addr_ok(addr, 4) || (addr & 3) != 0 {
-        return Err(EFAULT);
-    }
-    // SAFETY: 4-byte aligned valid user address in shared address space.
-    let atom = unsafe { &*(addr as *const AtomicU32) };
-    atom.store(val, Ordering::Release);
-    Ok(())
+    with_user_word(addr, |a| a.store(val, Ordering::Release))
+}
+
+fn wake_op_word(dest: u64, bits: u32) -> Result<bool, i64> {
+    with_user_word(dest, |atom| {
+        let mut old = atom.load(Ordering::Acquire);
+        loop {
+            let mut word = [old as u64];
+            let both = checked(lpt_futex_wake_op(dest, bits, &mut word))?;
+            match atom.compare_exchange_weak(old, word[0] as u32, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(both != 0),
+                Err(actual) => old = actual,
+            }
+        }
+    })?
 }
 
 // --- Thread slot registry & kstack lookup ---
@@ -742,25 +592,18 @@ fn alloc_thread_slot(
     pid: i32,
     tid: i32,
     fs_base: u64,
-    orig_fs_base: u64,
     user_stack_lo: u64,
     user_stack_hi: u64,
     clear_child_tid: u64,
 ) -> Option<usize> {
     for (idx, slot) in THREAD_SLOTS.iter().enumerate() {
-        if slot
-            .active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if slot.active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             *THREAD_SLOT_PROCS[idx].0.write() = Some(proc_arc.clone());
             slot.pid.store(pid, Ordering::Release);
             slot.tid.store(tid, Ordering::Release);
             slot.paused.store(false, Ordering::Release);
-            slot.pending_intr.store(false, Ordering::Release);
             *THREAD_SLOT_WAKE[idx].0.lock() = None;
             slot.fs_base.store(fs_base, Ordering::Release);
-            slot.orig_fs_base.store(orig_fs_base, Ordering::Release);
             slot.enter_rsp.store(0, Ordering::Release);
             slot.clear_child_tid.store(clear_child_tid, Ordering::Release);
             slot.user_stack_lo.store(user_stack_lo, Ordering::Release);
@@ -769,12 +612,7 @@ fn alloc_thread_slot(
             let need = idx + 1;
             let mut cur_hwm = THREAD_SLOT_HWM.load(Ordering::Acquire);
             while need > cur_hwm {
-                match THREAD_SLOT_HWM.compare_exchange_weak(
-                    cur_hwm,
-                    need,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                match THREAD_SLOT_HWM.compare_exchange_weak(cur_hwm, need, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => break,
                     Err(actual) => cur_hwm = actual,
                 }
@@ -792,7 +630,6 @@ fn free_thread_slot(idx: usize) {
         crate::arch::linux_syscall::invalidate_fast_cache(old_fs, old_lo);
         let count = slot.syscall_count.swap(0, Ordering::Relaxed);
         slot.paused.store(false, Ordering::Release);
-        slot.pending_intr.store(false, Ordering::Release);
         *THREAD_SLOT_WAKE[idx].0.lock() = None;
         slot.fs_base.store(0, Ordering::Release);
         slot.enter_rsp.store(0, Ordering::Release);
@@ -823,9 +660,7 @@ fn try_cached_slot(fs: u64, user_rsp: u64) -> Option<usize> {
     }
     let idx = cache.slot_idx.load(Ordering::Relaxed);
     let slot = THREAD_SLOTS.get(idx)?;
-    if !slot.active.load(Ordering::Acquire)
-        || slot.paused.load(Ordering::Acquire)
-        || slot.fs_base.load(Ordering::Acquire) != fs
+    if !slot.active.load(Ordering::Acquire) || slot.paused.load(Ordering::Acquire) || slot.fs_base.load(Ordering::Acquire) != fs
     {
         return None;
     }
@@ -868,52 +703,15 @@ fn find_current_thread_slot(user_rsp: u64) -> Option<usize> {
     if let Some(idx) = try_cached_slot(fs, user_rsp) {
         return Some(idx);
     }
-    let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
-    let slots = &THREAD_SLOTS[..hwm];
-    // Skip any slot currently paused in vfork/spawn so the child running on the
-    // shared stack/FS_BASE always resolves to its own ThreadSlot and 4 MiB kstack!
-    if fs != 0 {
-        let mut first_fs_match = None;
-        for (idx, slot) in slots.iter().enumerate() {
-            if slot.active.load(Ordering::Acquire)
-                && !slot.paused.load(Ordering::Acquire)
-                && slot.fs_base.load(Ordering::Acquire) == fs
-            {
-                let lo = slot.user_stack_lo.load(Ordering::Acquire);
-                let hi = slot.user_stack_hi.load(Ordering::Acquire);
-                if lo != 0 && user_rsp >= lo && user_rsp <= hi {
-                    record_cached_slot(fs, idx);
-                    return Some(idx);
-                }
-                if first_fs_match.is_none() {
-                    first_fs_match = Some(idx);
-                }
-            }
-        }
-        if let Some(idx) = first_fs_match {
-            record_cached_slot(fs, idx);
-            return Some(idx);
-        }
+    let tid = lpt_lookup(fs, user_rsp, 0) as i32;
+    if tid <= 0 {
+        return None;
     }
-    for (idx, slot) in slots.iter().enumerate() {
-        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
-            let lo = slot.user_stack_lo.load(Ordering::Acquire);
-            let hi = slot.user_stack_hi.load(Ordering::Acquire);
-            if lo != 0 && user_rsp >= lo && user_rsp <= hi {
-                return Some(idx);
-            }
-        }
-    }
-    let mut only = None;
-    for (idx, slot) in slots.iter().enumerate() {
-        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
-            if only.is_some() {
-                return None;
-            }
-            only = Some(idx);
-        }
-    }
-    only
+    let idx = THREAD_SLOTS[..THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS)]
+        .iter()
+        .position(|s| s.active.load(Ordering::Acquire) && s.tid.load(Ordering::Acquire) == tid)?;
+    record_cached_slot(fs, idx);
+    Some(idx)
 }
 
 /// Called with IF=0 from `aluminos_linux_syscall_entry` to find the current
@@ -1118,29 +916,15 @@ fn is_interval_covered(list: &[(u64, u64)], start: u64, end: u64) -> bool {
 
 #[derive(Clone)]
 enum SharedBacking {
-    Regular {
-        file: Arc<OpenDesc>,
-        file_offset: u64,
-        mapped_len: u64,
-    },
-    MemFd {
-        memfd: Arc<LinuxMemFd>,
-        file_offset: u64,
-        mapped_len: u64,
-    },
-    Tmpfs {
-        file: Arc<crate::linux_tmpfs::TmpfsFile>,
-        file_offset: u64,
-        mapped_len: u64,
-    },
+    Regular { file: Arc<OpenDesc>, file_offset: u64, mapped_len: u64 },
+    MemFd { memfd: Arc<MemMapping>, file_offset: u64, mapped_len: u64 },
+    Tmpfs { file: Arc<crate::linux_tmpfs::TmpfsFile>, file_offset: u64, mapped_len: u64 },
 }
 
 impl SharedBacking {
     fn mapped_len(&self) -> u64 {
         match self {
-            Self::Regular { mapped_len, .. }
-            | Self::MemFd { mapped_len, .. }
-            | Self::Tmpfs { mapped_len, .. } => *mapped_len,
+            Self::Regular { mapped_len, .. } | Self::MemFd { mapped_len, .. } | Self::Tmpfs { mapped_len, .. } => *mapped_len,
         }
     }
 }
@@ -1208,11 +992,9 @@ impl AlignedSharedRoShard {
     }
 }
 
-static SHARED_RO_MAPPINGS: [AlignedSharedRoShard; SHARED_RO_SHARDS] =
-    [const { AlignedSharedRoShard::new() }; SHARED_RO_SHARDS];
+static SHARED_RO_MAPPINGS: [AlignedSharedRoShard; SHARED_RO_SHARDS] = [const { AlignedSharedRoShard::new() }; SHARED_RO_SHARDS];
 static SHARED_RO_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SHARED_RO_INFLIGHT: spin::Mutex<BTreeMap<SharedRoKey, Arc<spin::Mutex<()>>>> =
-    spin::Mutex::new(BTreeMap::new());
+static SHARED_RO_INFLIGHT: spin::Mutex<BTreeMap<SharedRoKey, Arc<spin::Mutex<()>>>> = spin::Mutex::new(BTreeMap::new());
 
 #[inline]
 fn shared_ro_shard(ino: u64) -> &'static spin::RwLock<BTreeMap<SharedRoKey, Arc<SharedRoMapping>>> {
@@ -1245,10 +1027,7 @@ struct SharedRoLoadSlot {
 
 impl SharedRoLoadSlot {
     fn new(key: SharedRoKey) -> Self {
-        Self {
-            key,
-            loader: Some(acquire_shared_ro_loader(key)),
-        }
+        Self { key, loader: Some(acquire_shared_ro_loader(key)) }
     }
     fn lock(&self) -> spin::MutexGuard<'_, ()> {
         self.loader.as_ref().unwrap().lock()
@@ -1302,14 +1081,9 @@ fn aligned_huge_file_span(
         return None;
     }
     let seg_file_start = align_down(seg_file_offset, PAGE_BYTES);
-    let seg_file_end = align_up(seg_file_offset.saturating_add(seg_file_size), PAGE_BYTES)?
-        .min(aligned_total);
+    let seg_file_end = align_up(seg_file_offset.saturating_add(seg_file_size), PAGE_BYTES)?.min(aligned_total);
     let rem_mod = seg_file_start.wrapping_add(delta_mod_2m) & (HUGEPAGE_BYTES - 1);
-    let f0 = if rem_mod == 0 {
-        seg_file_start
-    } else {
-        seg_file_start.saturating_add(HUGEPAGE_BYTES - rem_mod)
-    };
+    let f0 = if rem_mod == 0 { seg_file_start } else { seg_file_start.saturating_add(HUGEPAGE_BYTES - rem_mod) };
     let huge_len = align_down(seg_file_end.saturating_sub(f0), HUGEPAGE_BYTES);
     if huge_len == 0 {
         return None;
@@ -1416,26 +1190,12 @@ pub(crate) fn has_shared_file_backing(ino: u32) -> bool {
         return false;
     }
     let ino_u64 = u64::from(ino);
-    let lo = SharedFileKey {
-        ino: ino_u64,
-        file_len: 0,
-        mtime_sec: i64::MIN,
-        mtime_nsec: 0,
-    };
-    let hi = SharedFileKey {
-        ino: ino_u64,
-        file_len: u64::MAX,
-        mtime_sec: i64::MAX,
-        mtime_nsec: u32::MAX,
-    };
-    shared_file_shard(ino_u64)
-        .try_read()
-        .is_some_and(|map| map.range(lo..=hi).next().is_some())
+    let lo = SharedFileKey { ino: ino_u64, file_len: 0, mtime_sec: i64::MIN, mtime_nsec: 0 };
+    let hi = SharedFileKey { ino: ino_u64, file_len: u64::MAX, mtime_sec: i64::MAX, mtime_nsec: u32::MAX };
+    shared_file_shard(ino_u64).try_read().is_some_and(|map| map.range(lo..=hi).next().is_some())
 }
-static SHARED_FILE_INFLIGHT: spin::Mutex<BTreeMap<SharedFileKey, Arc<spin::Mutex<()>>>> =
-    spin::Mutex::new(BTreeMap::new());
-static EXEC_ELF_PATH_CACHE: spin::RwLock<BTreeMap<String, (u64, Arc<SharedFileBacking>)>> =
-    spin::RwLock::new(BTreeMap::new());
+static SHARED_FILE_INFLIGHT: spin::Mutex<BTreeMap<SharedFileKey, Arc<spin::Mutex<()>>>> = spin::Mutex::new(BTreeMap::new());
+static EXEC_ELF_PATH_CACHE: spin::RwLock<BTreeMap<String, (u64, Arc<SharedFileBacking>)>> = spin::RwLock::new(BTreeMap::new());
 
 fn acquire_shared_file_loader(key: SharedFileKey) -> Arc<spin::Mutex<()>> {
     let mut map = SHARED_FILE_INFLIGHT.lock();
@@ -1459,12 +1219,7 @@ fn release_shared_file_loader(key: SharedFileKey, loader: Arc<spin::Mutex<()>>) 
 const SHARED_FILE_MIN_BYTES: u64 = 16 * 1024;
 const SHARED_FILE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-fn copy_from_shared_chunks(
-    chunks: &[(u64, Arc<SharedPhysExtent>)],
-    file_len: u64,
-    file_off: u64,
-    dst: &mut [u8],
-) {
+fn copy_from_shared_chunks(chunks: &[(u64, Arc<SharedPhysExtent>)], file_len: u64, file_off: u64, dst: &mut [u8]) {
     let mut out_pos = 0usize;
     let mut cur_off = file_off;
     while out_pos < dst.len() {
@@ -1511,16 +1266,14 @@ fn build_aligned_segments(
         if (seg.flags & PF_W) != 0 {
             continue;
         }
-        let Some((f0, f1, delta_mod_2m)) =
-            aligned_huge_file_span(seg.vaddr, seg.file_offset, seg.file_size, aligned_total)
+        let Some((f0, f1, delta_mod_2m)) = aligned_huge_file_span(seg.vaddr, seg.file_offset, seg.file_size, aligned_total)
         else {
             continue;
         };
-        if out.iter().any(|existing| {
-            existing.va_minus_file_mod_2m == delta_mod_2m
-                && existing.file_start < f1
-                && f0 < existing.file_end
-        }) {
+        if out
+            .iter()
+            .any(|existing| existing.va_minus_file_mod_2m == delta_mod_2m && existing.file_start < f1 && f0 < existing.file_end)
+        {
             continue;
         }
         let span_bytes = f1 - f0;
@@ -1634,9 +1387,8 @@ fn patch_libc_fork_in_raw_chunks(
     let Some(dynstr) = read_from_raw_chunks(chunks, file_len, locs.str_off, str_len) else {
         return false;
     };
-    let fork_v =
-        find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__fork")
-            .or_else(|| find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"fork"));
+    let fork_v = find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__fork")
+        .or_else(|| find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"fork"));
     let raw_fork_v = find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"_Fork");
     let (Some(fv), Some(rfv)) = (fork_v, raw_fork_v) else {
         return false;
@@ -1680,10 +1432,7 @@ fn get_or_load_shared_file_backing(
     file: &OwnedFile,
     meta: &NativeMetadata,
 ) -> Option<Arc<SharedFileBacking>> {
-    if !is_supported()
-        || meta.length < SHARED_FILE_MIN_BYTES
-        || meta.length > SHARED_FILE_MAX_BYTES
-    {
+    if !is_supported() || meta.length < SHARED_FILE_MIN_BYTES || meta.length > SHARED_FILE_MAX_BYTES {
         return None;
     }
     let key = SharedFileKey {
@@ -1799,41 +1548,29 @@ fn get_or_load_shared_file_backing(
         }
     });
     let libc_fork_patched = if path.contains("/libc.so") {
-        elf_image
-            .as_ref()
-            .is_some_and(|img| patch_libc_fork_in_raw_chunks(&mut raw_chunks, meta.length, img))
+        elf_image.as_ref().is_some_and(|img| patch_libc_fork_in_raw_chunks(&mut raw_chunks, meta.length, img))
     } else {
         false
     };
-    let chunks: Vec<(u64, Arc<SharedPhysExtent>)> = raw_chunks
-        .into_iter()
-        .map(|(off, p)| (off, SharedPhysExtent::new(p)))
-        .collect();
-    let aligned_segments = elf_image
-        .as_ref()
-        .map(|img| build_aligned_segments(env, &chunks, meta.length, aligned_total, img))
-        .unwrap_or_default();
-    let backing = Arc::new(SharedFileBacking {
-        file_len: meta.length,
-        chunks,
-        aligned_segments,
-        elf_image,
-        libc_fork_patched,
-    });
-        let mut map = shared_file_shard(key.ino).write();
-        if let Some(prev) = map.get(&key) {
-            let out = prev.clone();
-            drop(map);
-            drop(_load_guard);
-            release_shared_file_loader(key, loader);
-            return Some(out);
-        }
-        map.insert(key, backing.clone());
-        SHARED_FILE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let chunks: Vec<(u64, Arc<SharedPhysExtent>)> =
+        raw_chunks.into_iter().map(|(off, p)| (off, SharedPhysExtent::new(p))).collect();
+    let aligned_segments =
+        elf_image.as_ref().map(|img| build_aligned_segments(env, &chunks, meta.length, aligned_total, img)).unwrap_or_default();
+    let backing = Arc::new(SharedFileBacking { file_len: meta.length, chunks, aligned_segments, elf_image, libc_fork_patched });
+    let mut map = shared_file_shard(key.ino).write();
+    if let Some(prev) = map.get(&key) {
+        let out = prev.clone();
         drop(map);
         drop(_load_guard);
         release_shared_file_loader(key, loader);
-        Some(backing)
+        return Some(out);
+    }
+    map.insert(key, backing.clone());
+    SHARED_FILE_COUNT.fetch_add(1, Ordering::Relaxed);
+    drop(map);
+    drop(_load_guard);
+    release_shared_file_loader(key, loader);
+    Some(backing)
 }
 
 fn get_or_load_shared_file_backing_tmpfs(
@@ -1841,19 +1578,11 @@ fn get_or_load_shared_file_backing_tmpfs(
     file: &Arc<crate::linux_tmpfs::TmpfsFile>,
 ) -> Option<Arc<SharedFileBacking>> {
     let file_len = file.len();
-    if !is_supported()
-        || file_len < SHARED_FILE_MIN_BYTES
-        || file_len > SHARED_FILE_MAX_BYTES
-    {
+    if !is_supported() || file_len < SHARED_FILE_MIN_BYTES || file_len > SHARED_FILE_MAX_BYTES {
         return None;
     }
     let cgen = file.content_gen.load(Ordering::Acquire);
-    let key = SharedFileKey {
-        ino: file.ino | (1u64 << 63),
-        file_len,
-        mtime_sec: cgen as i64,
-        mtime_nsec: 0,
-    };
+    let key = SharedFileKey { ino: file.ino | (1u64 << 63), file_len, mtime_sec: cgen as i64, mtime_nsec: 0 };
     if let Some(existing) = shared_file_shard(key.ino).read().get(&key).cloned() {
         return Some(existing);
     }
@@ -1862,9 +1591,7 @@ fn get_or_load_shared_file_backing_tmpfs(
     if file.mmap_count.load(Ordering::Relaxed) <= 1 {
         let mut hdr = [0u8; 20];
         let n = crate::linux_tmpfs::Tmpfs::read_at(file, 0, &mut hdr);
-        let is_et_dyn = n >= 18
-            && &hdr[0..4] == b"\x7fELF"
-            && u16::from_le_bytes([hdr[16], hdr[17]]) == 3;
+        let is_et_dyn = n >= 18 && &hdr[0..4] == b"\x7fELF" && u16::from_le_bytes([hdr[16], hdr[17]]) == 3;
         if !is_et_dyn {
             return None;
         }
@@ -1927,11 +1654,7 @@ fn get_or_load_shared_file_backing_tmpfs(
         let dst = pages.as_bytes_mut();
         let file_rem = file_len.saturating_sub(cur) as usize;
         let to_read = dst.len().min(file_rem);
-        let done = if to_read > 0 {
-            crate::linux_tmpfs::Tmpfs::read_at(file, cur, &mut dst[..to_read])
-        } else {
-            0
-        };
+        let done = if to_read > 0 { crate::linux_tmpfs::Tmpfs::read_at(file, cur, &mut dst[..to_read]) } else { 0 };
         if done < dst.len() {
             dst[done..].fill(0);
         }
@@ -1955,31 +1678,23 @@ fn get_or_load_shared_file_backing_tmpfs(
             ElfImage::parse_streaming(&s[..hdr_len], file_len).ok()
         }
     });
-    let aligned_segments = elf_image
-        .as_ref()
-        .map(|img| build_aligned_segments(env, &chunks, file_len, aligned_total, img))
-        .unwrap_or_default();
-    let backing = Arc::new(SharedFileBacking {
-        file_len,
-        chunks,
-        aligned_segments,
-        elf_image,
-        libc_fork_patched: false,
-    });
-        let mut map = shared_file_shard(key.ino).write();
-        if let Some(prev) = map.get(&key) {
-            let out = prev.clone();
-            drop(map);
-            drop(_load_guard);
-            release_shared_file_loader(key, loader);
-            return Some(out);
-        }
-        map.insert(key, backing.clone());
-        SHARED_FILE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let aligned_segments =
+        elf_image.as_ref().map(|img| build_aligned_segments(env, &chunks, file_len, aligned_total, img)).unwrap_or_default();
+    let backing = Arc::new(SharedFileBacking { file_len, chunks, aligned_segments, elf_image, libc_fork_patched: false });
+    let mut map = shared_file_shard(key.ino).write();
+    if let Some(prev) = map.get(&key) {
+        let out = prev.clone();
         drop(map);
         drop(_load_guard);
         release_shared_file_loader(key, loader);
-        Some(backing)
+        return Some(out);
+    }
+    map.insert(key, backing.clone());
+    SHARED_FILE_COUNT.fetch_add(1, Ordering::Relaxed);
+    drop(map);
+    drop(_load_guard);
+    release_shared_file_loader(key, loader);
+    Some(backing)
 }
 
 fn evict_shared_ro_inode(ino: u64) {
@@ -2032,9 +1747,6 @@ fn evict_shared_ro_for_file(backend: &Backend, file: &OwnedFile) {
 }
 
 fn evict_shared_ro_path(backend: &Backend, path: &str) {
-    if !CANONICAL_EXE_CACHE.read().is_empty() {
-        CANONICAL_EXE_CACHE.write().remove(path);
-    }
     if !EXEC_ELF_PATH_CACHE.read().is_empty() {
         EXEC_ELF_PATH_CACHE.write().remove(path);
     }
@@ -2146,13 +1858,7 @@ impl VmRegion {
         }
     }
 
-    fn decommit_range_dynamic(
-        &mut self,
-        env: &HostEnv,
-        start: u64,
-        end: u64,
-        _cpu_mask: &AtomicU64,
-    ) -> Result<(), i64> {
+    fn decommit_range_dynamic(&mut self, env: &HostEnv, start: u64, end: u64, _cpu_mask: &AtomicU64) -> Result<(), i64> {
         self.clear_lazy_range(start, end);
         let committed_copy = self.committed.clone();
         for (cs, ce) in committed_copy {
@@ -2161,10 +1867,7 @@ impl VmRegion {
             if os < oe {
                 // Single-CR3 Intel SDM law: decommit frees physical frames and leaves
                 // PTEs non-present; all CPUs must be flushed before frames/VAs reuse.
-                let retired = env
-                    .host
-                    .decommit_owned(&mut self.res, os, oe - os)
-                    .map_err(|_| ENOMEM)?;
+                let retired = env.host.decommit_owned(&mut self.res, os, oe - os).map_err(|_| ENOMEM)?;
                 retired.release();
                 self.remove_committed(os, oe);
                 self.remove_shared_slices_range(os, oe);
@@ -2215,9 +1918,7 @@ impl VmRegion {
                 }
             }
             let phys_abs = ext.phys_start() + in_chunk;
-            let use_huge = step >= HUGEPAGE_BYTES
-                && (va_abs % HUGEPAGE_BYTES == 0)
-                && (phys_abs % HUGEPAGE_BYTES == 0);
+            let use_huge = step >= HUGEPAGE_BYTES && (va_abs % HUGEPAGE_BYTES == 0) && (phys_abs % HUGEPAGE_BYTES == 0);
             let commit_bytes = if use_huge {
                 align_down(step, HUGEPAGE_BYTES)
             } else if step >= HUGEPAGE_BYTES && (phys_abs % HUGEPAGE_BYTES) == (va_abs % HUGEPAGE_BYTES) {
@@ -2254,9 +1955,7 @@ impl VmRegion {
                 .commit_shared_owned(&mut self.res, cur_va, ext, in_chunk, commit_bytes, acc, use_huge)
                 .map_err(|_| ENOMEM)?;
         } else if !specs.is_empty() {
-            env.host
-                .commit_shared_owned_batch(&mut self.res, specs)
-                .map_err(|_| ENOMEM)?;
+            env.host.commit_shared_owned_batch(&mut self.res, specs).map_err(|_| ENOMEM)?;
         }
         self.record_shared_committed(va_off, end_off, backing.clone(), file_off);
         Ok(())
@@ -2281,9 +1980,7 @@ impl VmRegion {
                 .commit_shared_owned(&mut self.res, cur_va, ext, in_chunk, commit_bytes, acc, use_huge)
                 .map_err(|_| ENOMEM)?;
         } else if !specs.is_empty() {
-            env.host
-                .commit_shared_owned_batch(&mut self.res, specs)
-                .map_err(|_| ENOMEM)?;
+            env.host.commit_shared_owned_batch(&mut self.res, specs).map_err(|_| ENOMEM)?;
         }
         for &(va_off, len, file_off, _) in runs {
             self.record_shared_committed(va_off, va_off + len, backing.clone(), file_off);
@@ -2291,13 +1988,7 @@ impl VmRegion {
         Ok(())
     }
 
-    fn materialize_private_rw(
-        &mut self,
-        env: &HostEnv,
-        start: u64,
-        end: u64,
-        cpu_mask: &AtomicU64,
-    ) -> Result<(), i64> {
+    fn materialize_private_rw(&mut self, env: &HostEnv, start: u64, end: u64, cpu_mask: &AtomicU64) -> Result<(), i64> {
         if !self.has_shared_overlap(start, end) {
             return Ok(());
         }
@@ -2346,13 +2037,7 @@ impl VmRegion {
         }
         subtract_interval(&mut self.lazy_ranges, start, end);
         self.remove_lazy_file_range(start, end);
-        self.lazy_file_slices.push(LazyFileSlice {
-            start,
-            end,
-            backing,
-            file_off,
-            access,
-        });
+        self.lazy_file_slices.push(LazyFileSlice { start, end, backing, file_off, access });
         self.ensure_lazy_tracked();
     }
 
@@ -2462,177 +2147,71 @@ impl VmRegion {
     }
 
     fn lazy_interval_containing(&self, page_off: u64) -> Option<(u64, u64)> {
-        self.lazy_ranges
-            .iter()
-            .copied()
-            .find(|&(ls, le)| page_off >= ls && page_off < le)
+        self.lazy_ranges.iter().copied().find(|&(ls, le)| page_off >= ls && page_off < le)
     }
 
     fn lazy_file_containing(&self, page_off: u64) -> Option<&LazyFileSlice> {
-        self.lazy_file_slices
-            .iter()
-            .find(|sl| page_off >= sl.start && page_off < sl.end)
+        self.lazy_file_slices.iter().find(|sl| page_off >= sl.start && page_off < sl.end)
     }
 
-    fn plan_lazy_fault(&self, fault_off: u64) -> LazyFaultPlan {
-        let page_off = align_down(fault_off, PAGE_BYTES);
-        if page_off >= self.len {
-            return LazyFaultPlan::Decline;
-        }
+    fn plan_lazy_fault(&self, vm: u64, addr: u64) -> LazyFaultPlan {
+        let page_off = align_down(addr - self.base, PAGE_BYTES);
         if is_interval_covered(&self.committed, page_off, page_off + PAGE_BYTES) {
             return LazyFaultPlan::AlreadyCommitted;
         }
-        if let Some(sl) = self.lazy_file_containing(page_off) {
-            let page_foff = sl.file_off + (page_off - sl.start);
-            let file_aligned_end = align_up(sl.backing.file_len, PAGE_BYTES).unwrap_or(sl.backing.file_len);
-            if matches!(sl.access, ReservationAccess::ReadOnly | ReservationAccess::ReadExecute)
-                && page_foff < file_aligned_end
-            {
-                // Shared RO/RX demand fault: commit 2 MiB huge SharedPhysExtent if aligned
-                // and completely covered by this slice + file chunk; else up to 512 KiB slice.
-                let (chunks, seg_limit) = sl.backing.chunks_for(self.base + page_off, page_foff);
-                let idx = chunks.partition_point(|(off, ext)| off + ext.bytes() <= page_foff);
-                if let Some((c_off, ext)) = chunks.get(idx) {
-                    if *c_off <= page_foff && page_foff < *c_off + ext.bytes() {
-                        let mut c_end = (*c_off + ext.bytes()).min(file_aligned_end);
-                        if let Some(lim) = seg_limit {
-                            c_end = c_end.min(lim);
-                        }
-                        let slice_file_end = sl.file_off + (sl.end - sl.start);
-                        let max_va_end = sl.start + (c_end.min(slice_file_end) - sl.file_off);
-                        let min_va_start = sl.start + ((*c_off).max(sl.file_off) - sl.file_off);
-                        let huge_va = align_down(page_off, HUGEPAGE_BYTES);
-                        let huge_end = huge_va.saturating_add(HUGEPAGE_BYTES);
-                        let huge_foff = sl.file_off + huge_va.saturating_sub(sl.start);
-                        let phys_huge = ext.phys_start() + huge_foff.saturating_sub(*c_off);
-                        if huge_va >= min_va_start
-                            && huge_end <= max_va_end
-                            && (self.base + huge_va) % HUGEPAGE_BYTES == 0
-                            && phys_huge % HUGEPAGE_BYTES == 0
-                        {
-                            // Fault-around consecutive 2 MiB-aligned chunks within this slice (up to 64 MiB)
-                            // so large .text/.rodata segments (including librustc_driver.so 64 MiB LOAD 1) map in 1 #PF.
-                            const HUGE_FA_MAX: u64 = 32 * HUGEPAGE_BYTES;
-                            let seg_end_file = seg_limit.map_or(file_aligned_end, |lim| file_aligned_end.min(lim));
-                            let slice_end_aligned = sl.start
-                                + (seg_end_file.min(slice_file_end).saturating_sub(sl.file_off));
-                            let mut run_lo = huge_va;
-                            let mut run_hi = huge_end;
-                            while run_hi + HUGEPAGE_BYTES <= slice_end_aligned
-                                && (run_hi - run_lo) < HUGE_FA_MAX
-                            {
-                                let next_foff = sl.file_off + (run_hi - sl.start);
-                                let nidx = chunks.partition_point(|(o, e)| o + e.bytes() <= next_foff);
-                                let Some((nc_off, next_ext)) = chunks.get(nidx) else { break };
-                                let in_c = next_foff.saturating_sub(*nc_off);
-                                if *nc_off > next_foff
-                                    || next_ext.bytes().saturating_sub(in_c) < HUGEPAGE_BYTES
-                                    || (next_ext.phys_start() + in_c) % HUGEPAGE_BYTES != 0
-                                    || (self.base + run_hi) % HUGEPAGE_BYTES != 0
-                                {
-                                    break;
-                                }
-                                run_hi += HUGEPAGE_BYTES;
-                            }
-                            while run_lo >= sl.start + HUGEPAGE_BYTES
-                                && (run_hi - run_lo) < HUGE_FA_MAX
-                            {
-                                let prev_va = run_lo - HUGEPAGE_BYTES;
-                                let prev_foff = sl.file_off + (prev_va - sl.start);
-                                let pidx = chunks.partition_point(|(o, e)| o + e.bytes() <= prev_foff);
-                                let Some((pc_off, prev_ext)) = chunks.get(pidx) else { break };
-                                let in_c = prev_foff.saturating_sub(*pc_off);
-                                if *pc_off > prev_foff
-                                    || prev_ext.bytes().saturating_sub(in_c) < HUGEPAGE_BYTES
-                                    || (prev_ext.phys_start() + in_c) % HUGEPAGE_BYTES != 0
-                                    || (self.base + prev_va) % HUGEPAGE_BYTES != 0
-                                {
-                                    break;
-                                }
-                                run_lo = prev_va;
-                            }
-                            let gaps = self.uncommitted_gaps(run_lo, run_hi);
-                            if let Some((gs, ge)) = gaps.into_iter().find(|&(gs, ge)| huge_va >= gs && huge_end <= ge) {
-                                let g_lo = align_up(gs, HUGEPAGE_BYTES).unwrap_or(huge_va).min(huge_va);
-                                let g_hi = align_down(ge, HUGEPAGE_BYTES).max(huge_end);
-                                if g_lo <= huge_va && g_hi >= huge_end {
-                                    return LazyFaultPlan::SharedFile {
-                                        va_off: g_lo,
-                                        len: g_hi - g_lo,
-                                        backing: sl.backing.clone(),
-                                        file_off: sl.file_off + (g_lo - sl.start),
-                                        access: sl.access,
-                                    };
-                                }
-                            }
-                        }
-                        let cluster = 256 * PAGE_BYTES;
-                        let cl_lo = align_down(page_off, cluster).max(min_va_start);
-                        let cl_hi = cl_lo.saturating_add(cluster).min(max_va_end);
-                        let gaps = self.uncommitted_gaps(cl_lo, cl_hi);
-                        if let Some((gs, ge)) = gaps.into_iter().find(|&(gs, ge)| page_off >= gs && page_off < ge) {
-                            return LazyFaultPlan::SharedFile {
-                                va_off: gs,
-                                len: ge - gs,
-                                backing: sl.backing.clone(),
-                                file_off: sl.file_off + (gs - sl.start),
-                                access: sl.access,
-                            };
-                        }
-                    }
+        let file = self.lazy_file_containing(page_off);
+        let mut chunks = Vec::new();
+        let (lo, hi) = if let Some(sl) = file {
+            for (off, ext) in &sl.backing.chunks {
+                chunks.extend([*off, ext.bytes(), ext.phys_start(), u64::MAX]);
+            }
+            for seg in &sl.backing.aligned_segments {
+                for (off, ext) in &seg.chunks {
+                    chunks.extend([*off, ext.bytes(), ext.phys_start(), seg.va_minus_file_mod_2m]);
                 }
             }
-            // Private RW (.data CoW) or beyond-EOF zero page: fault up to 512 KiB (128 x 4 KiB
-            // non-huge PTEs) so ld.so relocation on large .so files (librustc_driver.so) cuts
-            // #PF & HostMappings locks by 128x while avoiding 2 MiB demotion on RELRO mprotect.
-            const PRIV_CLUSTER: u64 = 128 * PAGE_BYTES;
-            let pc_lo = align_down(page_off, PRIV_CLUSTER).max(sl.start);
-            let pc_hi = pc_lo.saturating_add(PRIV_CLUSTER).min(sl.end);
-            let gaps = self.uncommitted_gaps(pc_lo, pc_hi);
-            let (gs, ge) = gaps
-                .into_iter()
-                .find(|&(gs, ge)| page_off >= gs && page_off < ge)
-                .unwrap_or((page_off, page_off + PAGE_BYTES));
-            return LazyFaultPlan::PrivateFile {
-                va_off: gs,
-                len: ge - gs,
-                backing: sl.backing.clone(),
-                file_off: sl.file_off + (gs - sl.start),
-                access: sl.access,
-            };
-        }
-        let Some((ls, le)) = self.lazy_interval_containing(page_off) else {
+            (sl.start, sl.end)
+        } else if let Some(span) = self.lazy_interval_containing(page_off) {
+            span
+        } else {
             return LazyFaultPlan::Decline;
         };
-        if self.allow_huge {
-            let huge_start = align_down(page_off, HUGEPAGE_BYTES);
-            let huge_end = huge_start.saturating_add(HUGEPAGE_BYTES);
-            if huge_start >= ls
-                && huge_end <= le
-                && huge_end <= self.len
-                && (self.base + huge_start) % HUGEPAGE_BYTES == 0
-            {
-                let gaps = self.uncommitted_gaps(huge_start, huge_end);
-                if gaps.len() == 1 && gaps[0] == (huge_start, huge_end) {
-                    return LazyFaultPlan::Huge {
-                        chunk_off: huge_start,
-                        page_off,
-                        gap_lo: huge_start,
-                        gap_hi: huge_end,
-                    };
-                }
-            }
+        let mut f = LvmFault::default();
+        let rc = lvm_fault(vm, addr, &chunks, u64::MAX, &mut f);
+        if rc == EBUSY {
+            return LazyFaultPlan::AlreadyCommitted;
         }
-        let gaps = self.uncommitted_gaps(ls, le);
-        let Some((gs, ge)) = gaps.into_iter().find(|&(gs, ge)| page_off >= gs && page_off < ge) else {
+        if rc < 0 {
+            return LazyFaultPlan::Decline;
+        }
+        // A concurrent page installation or a smaller allocation can change
+        // residency. Only the reservation knows which pages actually landed.
+        lvm_finish(vm, false);
+        if rc == 0 {
+            return LazyFaultPlan::Decline;
+        }
+        let Some((gs, ge)) = self.uncommitted_gaps(lo, hi).into_iter().find(|&(s, e)| s <= page_off && page_off < e) else {
             return LazyFaultPlan::AlreadyCommitted;
         };
-        LazyFaultPlan::Base {
-            page_off,
-            gap_lo: gs,
-            gap_hi: ge,
-            small_chunk: !self.allow_huge,
+        let (start, end) = if f.len != 0 {
+            (gs.max(f.addr.saturating_sub(self.base)), ge.min((f.addr + f.len).saturating_sub(self.base)))
+        } else {
+            (page_off, page_off + PAGE_BYTES)
+        };
+        if let Some(sl) = file {
+            let file_off = sl.file_off + (start - sl.start);
+            let backing = sl.backing.clone();
+            let access = sl.access;
+            let len = end - start;
+            if f.kind == 4 {
+                return LazyFaultPlan::SharedFile { va_off: start, len, backing, file_off, access };
+            }
+            return LazyFaultPlan::PrivateFile { va_off: start, len, backing, file_off, access };
         }
+        if f.huge && end - start == HUGEPAGE_BYTES && self.allow_huge {
+            return LazyFaultPlan::Huge { chunk_off: start, page_off, gap_lo: start, gap_hi: end };
+        }
+        LazyFaultPlan::Base { page_off, gap_lo: start, gap_hi: end, small_chunk: f.small }
     }
 
     fn install_lazy_backing(
@@ -2813,11 +2392,8 @@ impl VmRegion {
                 let mut pages = step_aligned / PAGE_BYTES;
                 let mut reclaimed_once = false;
                 let backing = loop {
-                    let alloc_res = if zero_fill {
-                        env.frames.allocate(pages, 1)
-                    } else {
-                        env.frames.allocate_for_dma(pages, 1)
-                    };
+                    let alloc_res =
+                        if zero_fill { env.frames.allocate(pages, 1) } else { env.frames.allocate_for_dma(pages, 1) };
                     match alloc_res {
                         Ok(b) => break b,
                         Err(_) if !reclaimed_once => {
@@ -3003,7 +2579,32 @@ fn reclaim_memory_on_pressure(env: &HostEnv) -> u64 {
     reclaimed
 }
 
+// Edits remain tentative until the reservation operations succeed.
+struct VmEdit(u64);
+impl VmEdit {
+    fn begin(id: u64, result: i64) -> Result<Self, i64> {
+        checked(result)?;
+        Ok(Self(id))
+    }
+    fn accept(mut self) -> Result<(), i64> {
+        checked(lvm_finish(self.0, true))?;
+        self.0 = 0;
+        Ok(())
+    }
+}
+impl Drop for VmEdit {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            lvm_finish(self.0, false);
+        }
+    }
+}
+fn region_id() -> u64 {
+    NEXT_VM_REGION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 struct VmSpace {
+    id: u64,
     regions: Vec<VmRegion>,
     /// Attached cross-process read-only file mappings (`(mapped_start, mapped_end, mapping)`).
     /// Unmapping or exiting drops the `Arc` with zero PTE writes and zero TLB shootdowns.
@@ -3016,18 +2617,13 @@ struct VmSpace {
     va_cache_small: BTreeMap<u64, Vec<VmRegion>>,
     va_cache_small_bytes: u64,
     brk_region_idx: Option<usize>,
-    brk_base: u64,
-    brk_cur: u64,
-    brk_limit: u64,
 }
 
 impl VmSpace {
     fn new() -> Self {
-        let init_mask = crate::arch::runtime::current_cpu_index()
-            .filter(|&c| c < 64)
-            .map(|c| 1u64 << c)
-            .unwrap_or(u64::MAX);
+        let init_mask = crate::arch::runtime::current_cpu_index().filter(|&c| c < 64).map(|c| 1u64 << c).unwrap_or(u64::MAX);
         Self {
+            id: region_id(),
             regions: Vec::new(),
             shared_ro_regions: Vec::new(),
             used_cpus: Arc::new(AtomicU64::new(init_mask)),
@@ -3036,9 +2632,6 @@ impl VmSpace {
             va_cache_small: BTreeMap::new(),
             va_cache_small_bytes: 0,
             brk_region_idx: None,
-            brk_base: 0,
-            brk_cur: 0,
-            brk_limit: 0,
         }
     }
 
@@ -3059,73 +2652,96 @@ impl VmSpace {
             Ok(r) => r,
             Err(_) => {
                 let _ = reclaim_memory_on_pressure(env);
-                env.host
-                    .reserve_owned(LINUX_BRK_RESERVE_BYTES, HUGEPAGE_BYTES)
-                    .map_err(|_| ENOMEM)?
+                env.host.reserve_owned(LINUX_BRK_RESERVE_BYTES, HUGEPAGE_BYTES).map_err(|_| ENOMEM)?
             }
         };
         let base = res.address();
         let idx = self.regions.len();
         self.regions.push(VmRegion::new(res, true));
         self.brk_region_idx = Some(idx);
-        self.brk_base = base;
-        self.brk_cur = base;
-        self.brk_limit = base + LINUX_BRK_RESERVE_BYTES;
-        Ok(())
-    }
-
-    fn set_brk(&mut self, env: &HostEnv, addr: u64) -> u64 {
-        if self.brk_region_idx.is_none() {
-            if self.init_brk(env).is_err() {
-                return 0;
-            }
-        }
-        if addr == 0 || addr < self.brk_base || addr > self.brk_limit {
-            return self.brk_cur;
-        }
-        let Some(idx) = self.brk_region_idx else {
-            return self.brk_cur;
+        let bounds = LvmBounds {
+            low: PAGE_BYTES,
+            high: 0x800000000000,
+            heap: base,
+            limit: base + LINUX_BRK_RESERVE_BYTES,
+            heap_id: self.regions[idx].id,
         };
-        let target_end = match align_up(addr - self.brk_base, HUGEPAGE_BYTES) {
-            Some(v) => v.min(self.brk_limit - self.brk_base),
-            None => return self.brk_cur,
-        };
-        if target_end > 0 {
-            if self.regions[idx]
-                .ensure_committed(env, 0, target_end, true)
-                .is_err()
-            {
-                let freed = self
-                    .drain_va_caches(env)
-                    .saturating_add(reclaim_memory_on_pressure(env));
-                if freed == 0
-                    || self.regions[idx]
-                        .ensure_committed(env, 0, target_end, true)
-                        .is_err()
-                {
-                    return self.brk_cur;
+        checked(lvm_create(self.id, bounds, self.used_cpus.load(Ordering::Acquire)))?;
+        for r in &self.regions[..idx] {
+            if r.is_exec_stack {
+                VmEdit::begin(self.id, lvm_stack(self.id, r.base, r.id, false))?.accept()?;
+            } else {
+                self.record_map(LvmMap {
+                    addr: r.base,
+                    len: r.len,
+                    id: r.id,
+                    flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                    prot: PROT_READ | PROT_WRITE,
+                    ..Default::default()
+                })?;
+                for sl in &r.lazy_file_slices {
+                    let prot = match sl.access {
+                        ReservationAccess::ReadOnly => PROT_READ,
+                        ReservationAccess::ReadWrite => PROT_READ | PROT_WRITE,
+                        ReservationAccess::ReadExecute => PROT_READ | PROT_EXEC,
+                        ReservationAccess::NoAccess => PROT_NONE,
+                    };
+                    self.record_map(LvmMap {
+                        addr: r.base + sl.start,
+                        len: sl.end - sl.start,
+                        id: region_id(),
+                        kind: 5,
+                        object: r.id,
+                        offset: sl.file_off,
+                        file_len: sl.backing.file_len,
+                        prot,
+                        flags: MAP_PRIVATE,
+                    })?;
                 }
             }
         }
-        self.brk_cur = addr;
-        self.brk_cur
+        Ok(())
     }
 
-    fn exact_stack_bounds(&self, sp: u64, fallback_size: u64) -> (u64, u64) {
-        let probe = sp.saturating_sub(16);
-        if let Some(r) = self.regions.iter().find(|r| probe >= r.base && probe < r.end()) {
-            if r.len <= 32 * 1024 * 1024 {
-                return (r.base, r.end());
+    fn record_map(&self, mut map: LvmMap) -> Result<(), i64> {
+        map.flags |= MAP_FIXED;
+        VmEdit::begin(self.id, lvm_mmap(self.id, map))?.accept()
+    }
+
+    fn set_brk(&mut self, env: &HostEnv, addr: u64) -> u64 {
+        let old = lvm_break_value(self.id).max(0) as u64;
+        let result = lvm_brk(self.id, addr);
+        let Ok(edit) = VmEdit::begin(self.id, result) else {
+            return old;
+        };
+        let Some(idx) = self.brk_region_idx else {
+            return old;
+        };
+        let mut effect = LvmEffect::default();
+        let mut i = 0;
+        while lvm_effect(self.id, i, &mut effect) == 0 {
+            let start = effect.addr - self.regions[idx].base;
+            if self.regions[idx].ensure_committed(env, start, effect.len, true).is_err() {
+                self.drain_va_caches(env);
+                if self.regions[idx].ensure_committed(env, start, effect.len, true).is_err() {
+                    return old;
+                }
             }
+            i += 1;
         }
-        (sp.saturating_sub(fallback_size), sp.saturating_add(4096))
+        if edit.accept().is_ok() { result as u64 } else { old }
+    }
+    fn exact_stack_bounds(&self, sp: u64, fallback_size: u64) -> (u64, u64) {
+        let mut out = [0; 2];
+        if lvm_stack_bounds(self.id, sp, fallback_size, &mut out) < 0 {
+            return (sp.saturating_sub(fallback_size), sp.saturating_add(PAGE_BYTES));
+        }
+        (out[0], out[1])
     }
 
     fn find_containing_idx(&self, start: u64, len: u64) -> Option<usize> {
         let end = start.checked_add(len)?;
-        self.regions
-            .iter()
-            .position(|r| start >= r.base && end <= r.end())
+        self.regions.iter().position(|r| start >= r.base && end <= r.end())
     }
 
     fn map_new_region(
@@ -3152,16 +2768,11 @@ impl VmSpace {
         is_anon: bool,
         zero_fill: bool,
     ) -> Result<usize, i64> {
-        self.map_new_region_opts(
-            env, hint_addr, len, prot, fixed, allow_huge, is_anon, zero_fill, false,
-        )
+        self.map_new_region_opts(env, hint_addr, len, prot, fixed, allow_huge, is_anon, zero_fill, false)
     }
 
     fn pop_va_cache(&mut self, aligned_len: u64, allow_huge: bool) -> Option<VmRegion> {
-        if allow_huge
-            && aligned_len >= HUGEPAGE_BYTES
-            && aligned_len <= VA_CACHE_ANON_HUGE_MAX
-        {
+        if allow_huge && aligned_len >= HUGEPAGE_BYTES && aligned_len <= VA_CACHE_ANON_HUGE_MAX {
             if let Some(bucket) = self.va_cache_huge.get_mut(&aligned_len) {
                 let reg = bucket.pop();
                 if bucket.is_empty() {
@@ -3233,25 +2844,17 @@ impl VmSpace {
                 Err(_) => {
                     let _ = self.drain_va_caches(env);
                     let _ = reclaim_memory_on_pressure(env);
-                    env.host
-                        .reserve_owned_at(hint_addr, aligned_len)
-                        .map_err(|_| ENOMEM)?
+                    env.host.reserve_owned_at(hint_addr, aligned_len).map_err(|_| ENOMEM)?
                 }
             }
         } else {
-            let align = if allow_huge && aligned_len >= HUGEPAGE_BYTES {
-                HUGEPAGE_BYTES
-            } else {
-                PAGE_BYTES
-            };
+            let align = if allow_huge && aligned_len >= HUGEPAGE_BYTES { HUGEPAGE_BYTES } else { PAGE_BYTES };
             match env.host.reserve_owned(aligned_len, align) {
                 Ok(r) => r,
                 Err(_) => {
                     let _ = self.drain_va_caches(env);
                     let _ = reclaim_memory_on_pressure(env);
-                    env.host
-                        .reserve_owned(aligned_len, align)
-                        .map_err(|_| ENOMEM)?
+                    env.host.reserve_owned(aligned_len, align).map_err(|_| ENOMEM)?
                 }
             }
         };
@@ -3262,8 +2865,7 @@ impl VmSpace {
                 region.add_lazy_range(0, aligned_len);
             } else if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, allow_huge, zero_fill) {
                 if e == ENOMEM {
-                    let freed = self.drain_va_caches(env)
-                        .saturating_add(reclaim_memory_on_pressure(env));
+                    let freed = self.drain_va_caches(env).saturating_add(reclaim_memory_on_pressure(env));
                     if freed > 0 {
                         region.ensure_committed_mode(env, 0, aligned_len, allow_huge, zero_fill)?;
                     } else {
@@ -3316,10 +2918,8 @@ impl VmSpace {
         let used_cpus = self.used_cpus.clone();
         let mut covered = start;
         while covered < end {
-            if let Some((_, s_end, _)) = self
-                .shared_ro_regions
-                .iter()
-                .find(|(s_start, s_end, _)| covered >= *s_start && covered < *s_end)
+            if let Some((_, s_end, _)) =
+                self.shared_ro_regions.iter().find(|(s_start, s_end, _)| covered >= *s_start && covered < *s_end)
             {
                 if prot == PROT_READ || prot == PROT_NONE {
                     covered = end.min(*s_end);
@@ -3335,11 +2935,7 @@ impl VmSpace {
             let off = covered - region.base;
             let bytes = sub_end - covered;
             if prot != PROT_NONE {
-                if region.is_anon
-                    && access == ReservationAccess::ReadWrite
-                    && (prot & PROT_EXEC) == 0
-                    && is_supported()
-                {
+                if region.is_anon && access == ReservationAccess::ReadWrite && (prot & PROT_EXEC) == 0 && is_supported() {
                     // Upgrade already-committed slices to RW and mark uncommitted gaps as lazy
                     // demand-zero ranges (so PROT_NONE -> mprotect(RW) arenas & small extents
                     // never eagerly allocate/zero or issue unnecessary TLB shootdowns).
@@ -3349,7 +2945,13 @@ impl VmSpace {
                         let oe = ce.min(off + bytes);
                         if os < oe && !is_interval_covered(&region.rw_ranges, os, oe) {
                             env.host
-                                .protect_reserved_dynamic(&mut region.res, os, oe - os, ReservationAccess::ReadWrite, &used_cpus)
+                                .protect_reserved_dynamic(
+                                    &mut region.res,
+                                    os,
+                                    oe - os,
+                                    ReservationAccess::ReadWrite,
+                                    &used_cpus,
+                                )
                                 .map_err(|_| ENOMEM)?;
                             merge_interval(&mut region.rw_ranges, os, oe);
                         }
@@ -3371,8 +2973,8 @@ impl VmSpace {
                                 if access == ReservationAccess::ReadWrite && region.has_shared_overlap(os, oe) {
                                     region.materialize_private_rw(env, os, oe, &used_cpus)?;
                                 }
-                                let sub_already_rw = access == ReservationAccess::ReadWrite
-                                    && is_interval_covered(&region.rw_ranges, os, oe);
+                                let sub_already_rw =
+                                    access == ReservationAccess::ReadWrite && is_interval_covered(&region.rw_ranges, os, oe);
                                 if !sub_already_rw {
                                     env.host
                                         .protect_reserved_dynamic(&mut region.res, os, oe - os, access, &used_cpus)
@@ -3391,8 +2993,8 @@ impl VmSpace {
                         }
                         let allow_huge = region.allow_huge && bytes >= HUGEPAGE_BYTES;
                         region.ensure_committed(env, off, bytes, allow_huge)?;
-                        let already_rw = access == ReservationAccess::ReadWrite
-                            && is_interval_covered(&region.rw_ranges, off, off + bytes);
+                        let already_rw =
+                            access == ReservationAccess::ReadWrite && is_interval_covered(&region.rw_ranges, off, off + bytes);
                         if !already_rw {
                             env.host
                                 .protect_reserved_dynamic(&mut region.res, off, bytes, access, &used_cpus)
@@ -3441,11 +3043,7 @@ impl VmSpace {
         let lazy_ok = is_supported();
         let mut large_decommits = Vec::new();
         for region in &self.regions {
-            if !region.is_anon
-                || region.end() <= addr
-                || region.base >= end
-                || region.committed.is_empty()
-            {
+            if !region.is_anon || region.end() <= addr || region.base >= end || region.committed.is_empty() {
                 continue;
             }
             let sub_start = addr.max(region.base) - region.base;
@@ -3479,11 +3077,7 @@ impl VmSpace {
         Ok(large_decommits)
     }
 
-    fn madvise_dontneed_decommit(
-        &mut self,
-        env: &HostEnv,
-        decommits: &[(u64, u64, u64)],
-    ) {
+    fn madvise_dontneed_decommit(&mut self, env: &HostEnv, decommits: &[(u64, u64, u64)]) {
         let used_cpus = self.used_cpus.clone();
         for &(region_id, start, end) in decommits {
             let Some(region) = self.regions.iter_mut().find(|r| r.id == region_id) else {
@@ -3602,10 +3196,7 @@ impl VmSpace {
                     region.release_lazy_tracking();
                     self.va_cache_huge_bytes += committed_bytes;
                     self.va_cache_huge.entry(region.len).or_default().push(region);
-                } else if fully_rw_anon
-                    && region.len < HUGEPAGE_BYTES
-                    && va_cache_has_headroom(env, region.len)
-                {
+                } else if fully_rw_anon && region.len < HUGEPAGE_BYTES && va_cache_has_headroom(env, region.len) {
                     self.va_cache_small_bytes += region.len;
                     self.va_cache_small.entry(region.len).or_default().push(region);
                 } else {
@@ -3635,6 +3226,13 @@ impl VmSpace {
 
     fn retire_all(&mut self, env: &HostEnv) {
         self.note_current_cpu();
+        let n = lvm_reservations(self.id);
+        if n >= 0 {
+            lvm_note_cpus(self.id, self.used_cpus.load(Ordering::Acquire));
+            let mut ids = vec![0; n as usize];
+            let rc = lvm_destroy(self.id, 0, &mut ids);
+            debug_assert_eq!(rc, n);
+        }
         self.brk_region_idx = None;
         self.shared_ro_regions.clear();
         let stack_cpus = self.used_cpus.load(Ordering::Acquire);
@@ -3643,8 +3241,7 @@ impl VmSpace {
             let recyclable_stack = region.is_exec_stack
                 && region.len == LINUX_USER_STACK_BYTES
                 && region.committed.len() == 1
-                && region.committed[0]
-                    == (LINUX_USER_STACK_BYTES - INITIAL_STACK_COMMIT, LINUX_USER_STACK_BYTES)
+                && region.committed[0] == (LINUX_USER_STACK_BYTES - INITIAL_STACK_COMMIT, LINUX_USER_STACK_BYTES)
                 && region.rw_ranges == region.committed
                 && region.shared_slices.is_empty()
                 && region.shared_backing.is_none();
@@ -3699,9 +3296,7 @@ impl VmSpace {
             let sub_end = end.min(region.end()) - region.base;
             if !region.lazy_file_slices.is_empty() {
                 let slices_copy = region.lazy_file_slices.clone();
-                let local_mask = crate::arch::runtime::current_cpu_index()
-                    .map(|c| 1u64 << c)
-                    .unwrap_or(u64::MAX);
+                let local_mask = crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX);
                 for sl in slices_copy {
                     let os = sl.start.max(sub_start);
                     let oe = sl.end.min(sub_end);
@@ -3751,19 +3346,11 @@ impl VmSpace {
                     // so kernel syscalls preserve 2 MiB huge-page layout too.
                     let commit_lo = {
                         let h = align_down(os, HUGEPAGE_BYTES);
-                        if h >= ls && (region.base + h) % HUGEPAGE_BYTES == 0 && (h + HUGEPAGE_BYTES) <= le {
-                            h
-                        } else {
-                            os
-                        }
+                        if h >= ls && (region.base + h) % HUGEPAGE_BYTES == 0 && (h + HUGEPAGE_BYTES) <= le { h } else { os }
                     };
                     let commit_hi = {
                         let h = align_up(oe, HUGEPAGE_BYTES).unwrap_or(oe);
-                        if h <= le && (region.base + commit_lo) % HUGEPAGE_BYTES == 0 {
-                            h
-                        } else {
-                            oe
-                        }
+                        if h <= le && (region.base + commit_lo) % HUGEPAGE_BYTES == 0 { h } else { oe }
                     };
                     let bytes = commit_hi - commit_lo;
                     let allow_huge = bytes >= HUGEPAGE_BYTES;
@@ -3804,9 +3391,7 @@ fn prefault_lazy_slice(buf: &[u8]) {
     let Some(end) = addr.checked_add(buf.len() as u64) else {
         return;
     };
-    if end <= LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire)
-        || addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire)
-    {
+    if end <= LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire) || addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire) {
         return;
     }
     let mut off = 0usize;
@@ -3824,9 +3409,7 @@ fn ensure_lazy_committed(proc_ref: &LinuxProcess, addr: u64, len: u64) -> Result
     let Some(end) = addr.checked_add(len) else {
         return Err(EFAULT);
     };
-    if end <= LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire)
-        || addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire)
-    {
+    if end <= LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire) || addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire) {
         return Ok(());
     }
     let Ok(env) = host_env() else {
@@ -3875,10 +3458,7 @@ fn find_pid_for_pf(fs_base: u64, old_rsp: u64) -> Option<i32> {
     for slot in slots {
         if slot.active.load(Ordering::Acquire) {
             let ersp = slot.enter_rsp.load(Ordering::Acquire);
-            if ersp > kstack_span
-                && old_rsp >= ersp.saturating_sub(kstack_span)
-                && old_rsp <= ersp.saturating_add(8192)
-            {
+            if ersp > kstack_span && old_rsp >= ersp.saturating_sub(kstack_span) && old_rsp <= ersp.saturating_add(8192) {
                 return Some(slot.pid.load(Ordering::Acquire));
             }
         }
@@ -3920,32 +3500,10 @@ fn find_pid_for_pf(fs_base: u64, old_rsp: u64) -> Option<i32> {
 enum LazyFaultPlan {
     AlreadyCommitted,
     Decline,
-    Huge {
-        chunk_off: u64,
-        page_off: u64,
-        gap_lo: u64,
-        gap_hi: u64,
-    },
-    Base {
-        page_off: u64,
-        gap_lo: u64,
-        gap_hi: u64,
-        small_chunk: bool,
-    },
-    SharedFile {
-        va_off: u64,
-        len: u64,
-        backing: Arc<SharedFileBacking>,
-        file_off: u64,
-        access: ReservationAccess,
-    },
-    PrivateFile {
-        va_off: u64,
-        len: u64,
-        backing: Arc<SharedFileBacking>,
-        file_off: u64,
-        access: ReservationAccess,
-    },
+    Huge { chunk_off: u64, page_off: u64, gap_lo: u64, gap_hi: u64 },
+    Base { page_off: u64, gap_lo: u64, gap_hi: u64, small_chunk: bool },
+    SharedFile { va_off: u64, len: u64, backing: Arc<SharedFileBacking>, file_off: u64, access: ReservationAccess },
+    PrivateFile { va_off: u64, len: u64, backing: Arc<SharedFileBacking>, file_off: u64, access: ReservationAccess },
 }
 
 fn try_read_vm_bounded<'a>(vm_arc: &'a spin::RwLock<VmSpace>) -> Option<spin::RwLockReadGuard<'a, VmSpace>> {
@@ -3978,10 +3536,7 @@ fn try_write_vm_bounded<'a>(vm_arc: &'a spin::RwLock<VmSpace>) -> Option<spin::R
     None
 }
 
-fn allocate_lazy_backing(
-    env: &HostEnv,
-    plan: LazyFaultPlan,
-) -> Option<(u64, crate::frame_owner::Pages<'static>, bool)> {
+fn allocate_lazy_backing(env: &HostEnv, plan: LazyFaultPlan) -> Option<(u64, crate::frame_owner::Pages<'static>, bool)> {
     let (page_off, gs, ge, max_chunk_bytes) = match plan {
         LazyFaultPlan::Huge { chunk_off, page_off, gap_lo, gap_hi } => {
             if let Ok(backing) = env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES) {
@@ -3989,12 +3544,9 @@ fn allocate_lazy_backing(
             }
             (page_off, gap_lo, gap_hi, 64 * PAGE_BYTES)
         }
-        LazyFaultPlan::Base { page_off, gap_lo, gap_hi, small_chunk } => (
-            page_off,
-            gap_lo,
-            gap_hi,
-            if small_chunk { 64 * PAGE_BYTES } else { 256 * PAGE_BYTES },
-        ),
+        LazyFaultPlan::Base { page_off, gap_lo, gap_hi, small_chunk } => {
+            (page_off, gap_lo, gap_hi, if small_chunk { 64 * PAGE_BYTES } else { 256 * PAGE_BYTES })
+        }
         LazyFaultPlan::AlreadyCommitted
         | LazyFaultPlan::Decline
         | LazyFaultPlan::SharedFile { .. }
@@ -4036,14 +3588,10 @@ fn resolve_vm_lazy_fault_inner(env: &HostEnv, vm_arc: &Arc<spin::RwLock<VmSpace>
             LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
             return 1;
         };
-        let Some(region) = vm
-            .regions
-            .iter()
-            .find(|r| fault_addr >= r.base && fault_addr < r.end())
-        else {
+        let Some(region) = vm.regions.iter().find(|r| fault_addr >= r.base && fault_addr < r.end()) else {
             return 0;
         };
-        (region.id, region.plan_lazy_fault(fault_addr - region.base))
+        (region.id, region.plan_lazy_fault(vm.id, fault_addr))
     };
     match plan {
         LazyFaultPlan::AlreadyCommitted => return 1,
@@ -4055,10 +3603,8 @@ fn resolve_vm_lazy_fault_inner(env: &HostEnv, vm_arc: &Arc<spin::RwLock<VmSpace>
                 prof_add(PROF_PF_SF_NS, env.host.now_ns().saturating_sub(sf_t0));
                 return 1;
             };
-            let Some(region) = vm
-                .regions
-                .iter_mut()
-                .find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end())
+            let Some(region) =
+                vm.regions.iter_mut().find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end())
             else {
                 prof_add(PROF_PF_SF_NS, env.host.now_ns().saturating_sub(sf_t0));
                 return 0;
@@ -4098,9 +3644,6 @@ fn resolve_vm_lazy_fault_inner(env: &HostEnv, vm_arc: &Arc<spin::RwLock<VmSpace>
                         prof_add(PROF_PF_PRIV_NS, env.host.now_ns().saturating_sub(priv_t0));
                         return 0;
                     };
-                    let single_off = align_down(fault_addr, PAGE_BYTES);
-                    // Recompute relative offset under vm lock below via fault_page fallback:
-                    let _ = single_off;
                     (u64::MAX, PAGE_BYTES, p)
                 }
                 Err(_) => {
@@ -4116,10 +3659,8 @@ fn resolve_vm_lazy_fault_inner(env: &HostEnv, vm_arc: &Arc<spin::RwLock<VmSpace>
                 prof_add(PROF_PF_PRIV_NS, env.host.now_ns().saturating_sub(priv_t0));
                 return 1;
             };
-            let Some(region) = vm
-                .regions
-                .iter_mut()
-                .find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end())
+            let Some(region) =
+                vm.regions.iter_mut().find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end())
             else {
                 prof_add(PROF_PF_PRIV_NS, env.host.now_ns().saturating_sub(priv_t0));
                 return 0;
@@ -4146,9 +3687,7 @@ fn resolve_vm_lazy_fault_inner(env: &HostEnv, vm_arc: &Arc<spin::RwLock<VmSpace>
             }
             region.record_committed(actual_off, actual_off + actual_len);
             if access != ReservationAccess::ReadWrite {
-                let local_mask = crate::arch::runtime::current_cpu_index()
-                    .map(|c| 1u64 << c)
-                    .unwrap_or(u64::MAX);
+                let local_mask = crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX);
                 let _ = env.host.protect_reserved_masked(&mut region.res, actual_off, actual_len, access, local_mask);
                 subtract_interval(&mut region.rw_ranges, actual_off, actual_off + actual_len);
             }
@@ -4176,49 +3715,37 @@ fn resolve_vm_lazy_fault_inner(env: &HostEnv, vm_arc: &Arc<spin::RwLock<VmSpace>
         return 1;
     };
     prof_add(PROF_PF_LOCK_NS, env.host.now_ns().saturating_sub(lock_t0));
-    let Some(region) = vm
-        .regions
-        .iter_mut()
-        .find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end())
-    else {
+    let Some(region) = vm.regions.iter_mut().find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end()) else {
         if huge {
             crate::frame_owner::Frames::recycle_zeroed_2m(backing);
         }
         return 0;
     };
-    if region.install_lazy_backing(env, fault_addr - region.base, chunk_off, backing, huge) {
-        1
-    } else {
-        0
-    }
+    if region.install_lazy_backing(env, fault_addr - region.base, chunk_off, backing, huge) { 1 } else { 0 }
 }
 
-/// Demand-zero `#PF` handler invoked from `aluminos_x86_linux_pf_entry` on IST5 with IF=0.
-/// Returns `1` to resume/retry the faulting instruction, or `0` to decline into fatal `#PF`.
+/// Resolve guest translation faults only when the interrupted context allowed IRQs.
 extern "C" fn linux_pf_handler(
     fault_addr: u64,
     error_code: u64,
-    _rip: u64,
+    _pc: u64,
     old_rsp: u64,
-    rflags: u64,
-    fs_base: u64,
+    flags_or_tls: u64,
+    tls_or_flags: u64,
 ) -> u64 {
-    // Only handle not-present faults (bit 0 == 0) in canonical low-half userland,
-    // and only when the interrupted context had IF=1 (never inside MappingGuard /
-    // LocalMask / irq-masked allocator critical sections).
-    if (error_code & 1) != 0
-        || (rflags & 0x200) == 0
-        || fault_addr < PAGE_BYTES
-        || fault_addr >= 0x0000_8000_0000_0000
-    {
+    let (fs_base, allowed) = if CURRENT_ELF_MACHINE == 183 {
+        // The abort entry has already selected translation faults. WnR can be either value.
+        (flags_or_tls, tls_or_flags & (1 << 7) == 0)
+    } else {
+        (tls_or_flags, flags_or_tls & 0x200 != 0 && error_code & 1 == 0)
+    };
+    if !allowed || fault_addr < PAGE_BYTES || fault_addr >= 0x0000_8000_0000_0000 {
         return 0;
     }
     if LINUX_LAZY_REGIONS_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    if fault_addr < LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire)
-        || fault_addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire)
-    {
+    if fault_addr < LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire) || fault_addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire) {
         return 0;
     }
     let Some(env) = HOST_ENV.get() else {
@@ -4293,12 +3820,7 @@ struct WaitSignal {
 
 impl WaitSignal {
     fn new() -> Option<Arc<Self>> {
-        WaitToken::new().ok().map(|token| {
-            Arc::new(Self {
-                token,
-                signaled: AtomicBool::new(false),
-            })
-        })
+        WaitToken::new().ok().map(|token| Arc::new(Self { token, signaled: AtomicBool::new(false) }))
     }
 }
 
@@ -4314,58 +3836,35 @@ fn take_io_waiters() -> Vec<Arc<WaitSignal>> {
     core::mem::take(&mut *waiters)
 }
 
-fn notify_io() {
+pub(crate) fn notify_io() {
     wake_wait_signals(take_io_waiters());
 }
 
 fn wait_io(proc: &LinuxProcess, slot: Option<usize>, seq: u64, deadline: Option<u64>) -> Result<(), i64> {
-    if proc.exiting.load(Ordering::Acquire) || take_thread_intr(slot) {
+    if proc.exiting.load(Ordering::Acquire) {
         return Err(EINTR);
     }
     let home = crate::browser_smp::homes().current().map_err(|_| EAGAIN)?;
     let sig = WaitSignal::new().ok_or(ENOMEM)?;
-    {
-        let mut waiters = IO_WAITERS.lock();
-        if IO_SEQ.load(Ordering::SeqCst) != seq {
-            return Ok(());
-        }
-        waiters.push(sig.clone());
-    }
     let _guard = register_slot_wait_signal(slot, &sig);
-    let _ = home.wait(&sig.token, deadline, &mut || {
-        IO_SEQ.load(Ordering::SeqCst) == seq && !sig.signaled.load(Ordering::SeqCst)
-            && !proc.exiting.load(Ordering::Acquire) && !is_thread_intr(slot)
-    });
-    IO_WAITERS.lock().retain(|other| !Arc::ptr_eq(other, &sig));
-    Ok(())
-}
-
-// The producer holds its own state lock across publication, including
-// falling edges. Nothing holding DESCRIPTORS locks a producer. Wake after
-// unlocking, or enqueue with the network driver's deferred wake batch.
-fn publish_external(update: impl Fn(&DescKind, u32) -> Option<u32>) -> Vec<Arc<WaitSignal>> {
-    let mut state = DESCRIPTORS.lock();
-    let mut changed = false;
-    for id in 1..=OFD_LIMIT {
-        let Some(binding) = &mut state.files[id] else { continue };
-        let Some(bits) = update(&binding.open.kind, binding.ready) else { continue };
-        if bits != binding.ready {
-            binding.ready = bits;
-            if let Some((table, num)) = state.alias(id) {
-                lpf::lpf_fd_ready(table, num, bits);
-                changed = true;
-            }
+    let tid = slot_tid(slot);
+    let ticket = checked(lpt_park(tid, 3, seq))? as u64;
+    let registered = {
+        let mut waiters = IO_WAITERS.lock();
+        if IO_SEQ.load(Ordering::SeqCst) == seq {
+            waiters.push(sig.clone());
+            true
+        } else {
+            false
         }
+    };
+    if registered {
+        let _ = home
+            .wait(&sig.token, deadline, &mut || IO_SEQ.load(Ordering::SeqCst) == seq && !sig.signaled.load(Ordering::SeqCst));
+        IO_WAITERS.lock().retain(|other| !Arc::ptr_eq(other, &sig));
     }
-    drop(state);
-    if changed { take_io_waiters() } else { Vec::new() }
-}
-
-struct PipeState {
-    buf: VecDeque<u8>,
-    readers: usize,
-    writers: usize,
-    waiters: Vec<Arc<WaitSignal>>,
+    checked(lpt_finish_wait(tid, ticket, false, false, false))?;
+    Ok(())
 }
 
 fn wake_wait_tokens(tokens: Vec<Arc<WaitToken>>) {
@@ -4392,449 +3891,746 @@ fn wake_wait_signals(signals: Vec<Arc<WaitSignal>>) {
     }
 }
 
-struct LinuxPipe {
-    state: spin::Mutex<PipeState>,
-    seq: AtomicU64,
-}
-
-impl LinuxPipe {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: spin::Mutex::new(PipeState {
-                buf: VecDeque::new(),
-                readers: 1,
-                writers: 1,
-                waiters: Vec::new(),
-            }),
-            seq: AtomicU64::new(0),
-        })
-    }
-
-    /// Bump the lock-free sequence counter and drain waiters while holding
-    /// `state`. Caller MUST drop the `PipeState` lock BEFORE calling
-    /// `wake_wait_signals()` so `pipe.state` and `WaitDomain`'s internal lock
-    /// never invert lock order across CPUs.
-    fn take_waiters_and_bump(&self, st: &mut PipeState) -> Vec<Arc<WaitSignal>> {
-        self.seq.fetch_add(1, Ordering::SeqCst);
-        let mut wakes = core::mem::take(&mut st.waiters);
-        let read = if st.buf.is_empty() { 0 } else { EPOLLIN }
-            | if st.writers == 0 { EPOLLHUP } else { 0 };
-        let write = if st.readers == 0 { EPOLLERR }
-            else if st.buf.len() < PIPE_CAPACITY { EPOLLOUT } else { 0 };
-        wakes.extend(publish_external(|kind, old| match kind {
-            DescKind::PipeRead(p) if ptr::eq(self, &**p) => Some(read),
-            DescKind::PipeWrite(p) if ptr::eq(self, &**p) => Some(write),
-            DescKind::SocketPair { rx, .. } if ptr::eq(self, &**rx) => {
-                let eof = if st.writers == 0 { EPOLLRDHUP | EPOLLIN } else { 0 };
-                Some((old & (EPOLLOUT | EPOLLERR)) | read | eof)
-            }
-            DescKind::SocketPair { tx, .. } if ptr::eq(self, &**tx) =>
-                Some((old & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) | write),
-            _ => None,
-        }));
-        wakes
-    }
-}
-
-// poll(2) has no non-consuming eventfd query in the bridge. This mirror is
-// updated only after successful DerpL transitions, under the descriptor gate.
-struct LinuxEventFd {
-    counter: AtomicU64,
-    semaphore: bool,
-}
-
-struct LinuxTimerFd {
-    clock: i32,
-    next_deadline_ns: AtomicU64,
-    interval_ns: AtomicU64,
-}
-
-struct LinuxMemFd {
-    data: spin::Mutex<Vec<u8>>,
-    offset: AtomicU64,
-}
-
-// --- Native TCP + Virtual DNS-over-UDP-53 Sockets (backed by aluminos_network::Network) ---
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NetTcpPhase {
-    Unbound,
-    Connecting,
-    Connected,
-    Closed,
-    Failed(i64),
-}
-
-const LINUX_NET_BUF_CAP: usize = 1024 * 1024;
-
-struct LinuxNetTcpState {
-    phase: NetTcpPhase,
-    conn: Option<NetConnection>,
-    pending_connect: Option<NetEndpoint>,
-    pending_close: bool,
-    peer_ip: [u8; 4],
-    peer_port: u16,
-    local_ip: [u8; 4],
-    local_port: u16,
-    tx_queue: VecDeque<u8>,
-    tx_writable: bool,
-    rx_queue: VecDeque<u8>,
-    peer_eof: bool,
-    so_error: i32,
-    waiters: Vec<Arc<WaitSignal>>,
-}
-
-struct LinuxNetTcp {
-    id: u64,
-    state: spin::Mutex<LinuxNetTcpState>,
-}
-
-impl LinuxNetTcp {
-    fn publish(&self, st: &LinuxNetTcpState) -> Vec<Arc<WaitSignal>> {
-        let bits = match st.phase {
-            NetTcpPhase::Failed(_) => EPOLLERR | EPOLLHUP | EPOLLOUT,
-            NetTcpPhase::Closed => EPOLLHUP | EPOLLIN | EPOLLRDHUP,
-            NetTcpPhase::Connected => {
-                let mut bits = if st.rx_queue.is_empty() { 0 } else { EPOLLIN };
-                if st.peer_eof { bits |= EPOLLIN | EPOLLHUP | EPOLLRDHUP; }
-                if st.tx_writable && st.tx_queue.len() < LINUX_NET_BUF_CAP { bits |= EPOLLOUT; }
-                bits
-            }
-            NetTcpPhase::Connecting | NetTcpPhase::Unbound => 0,
-        };
-        publish_external(|kind, _| match kind {
-            DescKind::NetTcp(sock) if ptr::eq(self, &**sock) => Some(bits),
-            _ => None,
-        })
-    }
-}
-
-struct LinuxDnsReq {
-    host: String,
-    raw_query: Vec<u8>,
-    q_end: usize,
-    qtype: u16,
-    query: Option<NetDnsQuery>,
-    done: bool,
-    cancelled: bool,
-}
-
-struct LinuxNetUdpDnsState {
-    peer_ip: [u8; 4],
-    peer_port: u16,
-    local_port: u16,
-    responses: VecDeque<(Vec<u8>, [u8; 4], u16)>,
-    pending_ids: Vec<u64>,
-}
-
-struct LinuxNetUdpDns {
-    state: spin::Mutex<LinuxNetUdpDnsState>,
-}
-
-impl LinuxNetUdpDns {
-    fn publish(&self, st: &LinuxNetUdpDnsState) -> Vec<Arc<WaitSignal>> {
-        let bits = if st.responses.is_empty() { EPOLLOUT } else { EPOLLIN | EPOLLOUT };
-        publish_external(|kind, _| match kind {
-            DescKind::NetUdpDns(sock) if ptr::eq(self, &**sock) => Some(bits),
-            _ => None,
-        })
-    }
-}
-
-enum LinuxNetRetire {
-    Release(NetConnection),
-    CancelDns(NetDnsQuery),
-}
-
-static NEXT_NET_ID: AtomicU64 = AtomicU64::new(1);
-static LINUX_LOCAL_IPV4: AtomicU32 = AtomicU32::new(0);
-static LINUX_NET_TCP: spin::Mutex<BTreeMap<u64, Arc<LinuxNetTcp>>> = spin::Mutex::new(BTreeMap::new());
-static LINUX_NET_DNS: spin::Mutex<BTreeMap<u64, (LinuxDnsReq, Arc<LinuxNetUdpDns>)>> =
-    spin::Mutex::new(BTreeMap::new());
-static LINUX_NET_RETIRED: spin::Mutex<Vec<LinuxNetRetire>> = spin::Mutex::new(Vec::new());
-static LINUX_NET_DEFERRED_WAKES: spin::Mutex<Vec<Arc<WaitSignal>>> = spin::Mutex::new(Vec::new());
+static NATIVE_TCP: spin::Mutex<BTreeMap<u64, (NetEndpoint, Option<NetConnection>)>> = spin::Mutex::new(BTreeMap::new());
+static NATIVE_DNS: spin::Mutex<BTreeMap<(u64, u64), NetDnsQuery>> = spin::Mutex::new(BTreeMap::new());
+static NET_DIRTY: AtomicBool = AtomicBool::new(false);
+static NET_WAKES: spin::Mutex<Vec<Arc<WaitSignal>>> = spin::Mutex::new(Vec::new());
 
 pub(crate) fn flush_network_wakes() {
-    let wakes = {
-        let mut q = LINUX_NET_DEFERRED_WAKES.lock();
-        if q.is_empty() {
-            return;
-        }
-        core::mem::take(&mut *q)
-    };
+    let wakes = core::mem::take(&mut *NET_WAKES.lock());
     wake_wait_signals(wakes);
 }
 
+// A poller may be suspended on this CPU. It refreshes descriptors on wake.
+fn queue_network_wakes() -> bool {
+    let Some(mut waiters) = IO_WAITERS.try_lock() else {
+        NET_DIRTY.store(true, Ordering::Release);
+        return false;
+    };
+    IO_SEQ.fetch_add(1, Ordering::SeqCst);
+    NET_WAKES.lock().append(&mut waiters);
+    true
+}
+
 fn wake_linux_net_worker() {
+    NET_DIRTY.store(true, Ordering::Release);
     if let Some(ch) = crate::browser_http::global() {
         ch.irq_wake();
     }
 }
 
 pub(crate) fn has_pending_network_work() -> bool {
-    !LINUX_NET_RETIRED.lock().is_empty()
-        || !LINUX_NET_DNS.lock().is_empty()
-        || !LINUX_NET_TCP.lock().is_empty()
+    NET_DIRTY.load(Ordering::Acquire) || !NATIVE_TCP.lock().is_empty() || !NATIVE_DNS.lock().is_empty()
+}
+
+fn refresh_sockets() {
+    let mut sound = Vec::new();
+    let state = DESCRIPTORS.lock();
+    for b in state.files.values() {
+        let (pid, number) = b.alias;
+        if let DescKind::Socket(id) = b.open.kind {
+            lfd_ready(pid, number, lns_poll(id).max(0) as u32);
+        } else if let DescKind::Audio(id, _) = b.open.kind {
+            sound.push((b.open.clone(), pid, number, id));
+        } else if let DescKind::Event(e) = &b.open.kind {
+            lfd_ready(pid, number, e.lock().ready());
+        } else if let Some(r) = &b.lease {
+            let mut entry = [0; 8];
+            entry[4..6].copy_from_slice(&0x201fu16.to_ne_bytes());
+            if lfd_poll(r.0 as i32, host_env().map_or(0, now_monotonic_ns), &mut entry) >= 0 {
+                lfd_ready(pid, number, u16::from_ne_bytes([entry[6], entry[7]]) as u32);
+            }
+        }
+    }
+    drop(state);
+    for (open, pid, number, id) in sound {
+        let bits = if AUDIO_FAILED.load(Ordering::Acquire) { 8 } else { laud_poll(id, host_env().map_or(0, now_monotonic_ns)) };
+        if DESCRIPTORS.lock().get(pid, number).is_ok_and(|s| Arc::ptr_eq(&s.open, &open)) {
+            lfd_ready(pid, number, bits);
+        }
+    }
 }
 
 pub(crate) fn drive_network(net: &mut AluminosNetwork, now_ms: u64) -> Option<u64> {
+    let dirty = NET_DIRTY.swap(false, Ordering::AcqRel);
+    if !dirty && !has_pending_network_work() {
+        return None;
+    }
     if let Some(cfg) = net.ipv4_configuration() {
-        LINUX_LOCAL_IPV4.store(u32::from_be_bytes(cfg.address), Ordering::Release);
+        lns_ipv4(u32::from_be_bytes(cfg.address));
     }
-    let local_ip = LINUX_LOCAL_IPV4.load(Ordering::Acquire).to_be_bytes();
-    let mut any_active = false;
-
-    let retired = {
-        let mut q = LINUX_NET_RETIRED.lock();
-        core::mem::take(&mut *q)
-    };
-    for cmd in retired {
-        match cmd {
-            LinuxNetRetire::Release(c) => {
-                let _ = net.release(c);
-            }
-            LinuxNetRetire::CancelDns(q) => {
-                let _ = net.cancel_resolve(q);
-            }
-        }
-    }
-
-    // Drive pending DNS queries for Linux UDP-53 resolver sockets.
+    let mut progress = false;
+    let mut pending = false;
     {
-        let mut dns_map = LINUX_NET_DNS.lock();
-        let mut finished = Vec::new();
-        for (&id, (req, sock)) in dns_map.iter_mut() {
-            if req.cancelled {
-                if let Some(q) = req.query.take() {
-                    let _ = net.cancel_resolve(q);
+        let mut queries = NATIVE_DNS.lock();
+        queries.retain(|&(id, q), token| {
+            if lns_dns_name(id, q, &mut []) < 0 {
+                let _ = net.cancel_resolve(*token);
+                return false;
+            }
+            let addresses = match net.resolve_destination(*token, now_ms) {
+                Ok(None) => return true,
+                Ok(Some(answer)) => answer.addresses.iter().flatten().copied().collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            };
+            lns_dns_answer(id, q, &addresses);
+            progress = true;
+            false
+        });
+        let mut after = 0;
+        loop {
+            let socket = lns_next(after);
+            if socket <= 0 {
+                break;
+            }
+            after = socket as u64;
+            let mut query = 0;
+            loop {
+                let key = lns_dns_next(after, query);
+                if key <= 0 {
+                    break;
                 }
-                finished.push(id);
-                continue;
-            }
-            if req.done {
-                finished.push(id);
-                continue;
-            }
-            if req.query.is_none() {
-                let server = net
-                    .dns_server()
-                    .or_else(|| net.ipv4_configuration().and_then(|c| c.gateway))
-                    .unwrap_or([8, 8, 8, 8]);
-                match net.start_resolve_ipv4(server, &req.host, now_ms) {
-                    Ok(q) => {
-                        req.query = Some(q);
-                        any_active = true;
+                query = key as u64;
+                if queries.contains_key(&(after, query)) {
+                    continue;
+                }
+                let mut name = [0; 256];
+                let len = lns_dns_name(after, query, &mut name);
+                let Some(host) = name.get(..len as usize).and_then(|b| core::str::from_utf8(b).ok()) else {
+                    lns_dns_answer(after, query, &[]);
+                    continue;
+                };
+                let server = net.dns_server().unwrap_or_else(crate::browser_http::active_dns_server);
+                match net.start_resolve_ipv4(server, host, now_ms) {
+                    Ok(token) => {
+                        queries.insert((after, query), token);
                     }
                     Err(NetError::WouldBlock) => {
-                        any_active = true;
+                        pending = true;
+                        NET_DIRTY.store(true, Ordering::Release);
                     }
                     Err(_) => {
-                        let pkt = build_dns_response(&req.raw_query, req.q_end, req.qtype, &[], true);
-                        let mut st = sock.state.lock();
-                        let (pip, pport) = (st.peer_ip, st.peer_port);
-                        st.responses.push_back((pkt, pip, pport));
-                        let wakes = sock.publish(&st);
-                        drop(st);
-                        LINUX_NET_DEFERRED_WAKES.lock().extend(wakes);
-                        req.done = true;
-                        finished.push(id);
-                    }
-                }
-            }
-            if let Some(q) = req.query {
-                match net.resolve_destination(q, now_ms) {
-                    Ok(Some(ans)) => {
-                        req.query = None;
-                        let pkt = build_dns_response(
-                            &req.raw_query,
-                            req.q_end,
-                            req.qtype,
-                            &ans.addresses,
-                            ans.addresses.is_empty(),
-                        );
-                        let mut st = sock.state.lock();
-                        let (pip, pport) = (st.peer_ip, st.peer_port);
-                        st.responses.push_back((pkt, pip, pport));
-                        let wakes = sock.publish(&st);
-                        drop(st);
-                        LINUX_NET_DEFERRED_WAKES.lock().extend(wakes);
-                        req.done = true;
-                        finished.push(id);
-                    }
-                    Ok(None) => {
-                        any_active = true;
-                    }
-                    Err(_) => {
-                        req.query = None;
-                        let pkt = build_dns_response(&req.raw_query, req.q_end, req.qtype, &[], true);
-                        let mut st = sock.state.lock();
-                        let (pip, pport) = (st.peer_ip, st.peer_port);
-                        st.responses.push_back((pkt, pip, pport));
-                        let wakes = sock.publish(&st);
-                        drop(st);
-                        LINUX_NET_DEFERRED_WAKES.lock().extend(wakes);
-                        req.done = true;
-                        finished.push(id);
+                        lns_dns_answer(after, query, &[]);
+                        progress = true;
                     }
                 }
             }
         }
-        for id in finished {
-            dns_map.remove(&id);
-        }
+        pending |= !queries.is_empty();
     }
-
-    // Drive native Linux TCP sockets.
-    let mut moved_data = false;
-    let sockets: Vec<Arc<LinuxNetTcp>> = LINUX_NET_TCP.lock().values().cloned().collect();
-    for sock in sockets {
-        let woken = {
-            let mut st = sock.state.lock();
-            let mut notify = false;
-            if st.conn.is_none() {
-                if let Some(ep) = st.pending_connect {
-                    match net.connect(ep, now_ms) {
-                        Ok(c) => {
-                            st.conn = Some(c);
-                            st.pending_connect = None;
-                            any_active = true;
-                            moved_data = true;
-                        }
-                        Err(NetError::WouldBlock) => {
-                            any_active = true;
-                        }
-                        Err(_) => {
-                            st.pending_connect = None;
-                            st.phase = NetTcpPhase::Failed(ECONNREFUSED);
-                            st.so_error = (-ECONNREFUSED) as i32;
-                            st.tx_writable = false;
-                            notify = true;
-                        }
-                    }
+    let mut output = vec![0; 16384];
+    NATIVE_TCP.lock().retain(|&id, (ep, conn)| {
+        if lns_flags(id) < 0 {
+            if let Some(c) = conn.take() {
+                let _ = net.release(c);
+            }
+            return false;
+        }
+        let c = match *conn {
+            Some(c) => c,
+            None => match net.connect(*ep, now_ms) {
+                Ok(c) => {
+                    *conn = Some(c);
+                    c
                 }
-            }
-            if let Some(c) = st.conn {
-                match net.state(c) {
-                    Ok(NetTcpState::Connecting) => {
-                        any_active = true;
-                    }
-                    Ok(NetTcpState::Connected) => {
-                        if st.phase == NetTcpPhase::Connecting {
-                            st.phase = NetTcpPhase::Connected;
-                            st.so_error = 0;
-                            if st.local_ip == [0; 4] && local_ip != [0; 4] {
-                                st.local_ip = local_ip;
-                            }
-                            notify = true;
-                        }
-                        while !st.tx_queue.is_empty() {
-                            let (head, _) = st.tx_queue.as_slices();
-                            let take = head.len().min(65536);
-                            match net.write_some(c, &head[..take]) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    st.tx_queue.drain(..n);
-                                    moved_data = true;
-                                    notify = true;
-                                }
-                                Err(NetError::WouldBlock) => break,
-                                Err(_) => {
-                                    st.phase = NetTcpPhase::Failed(ECONNRESET);
-                                    st.so_error = (-ECONNRESET) as i32;
-                                    st.tx_writable = false;
-                                    notify = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if st.pending_close && st.tx_queue.is_empty() {
-                            let _ = net.close(c);
-                            st.pending_close = false;
-                        }
-                        let writable_now = net.write_ready(c, 1).unwrap_or(false);
-                        if writable_now && !st.tx_writable {
-                            notify = true;
-                        }
-                        st.tx_writable = writable_now;
-                        let avail = LINUX_NET_BUF_CAP.saturating_sub(st.rx_queue.len());
-                        if avail > 0 && !st.peer_eof {
-                            let rxq = &mut st.rx_queue;
-                            match net.receive_with(c, avail, |bytes| {
-                                rxq.extend(bytes);
-                                bytes.len()
-                            }) {
-                                Ok(NetReceiveStatus::Bytes(n)) if n > 0 => {
-                                    moved_data = true;
-                                    notify = true;
-                                }
-                                Ok(NetReceiveStatus::End) => {
-                                    st.peer_eof = true;
-                                    notify = true;
-                                }
-                                Ok(NetReceiveStatus::Bytes(_) | NetReceiveStatus::Pending) => {}
-                                Err(_) => {
-                                    st.peer_eof = true;
-                                    notify = true;
-                                }
-                            }
-                        }
-                        any_active = true;
-                    }
-                    Ok(NetTcpState::Closing) => {
-                        let avail = LINUX_NET_BUF_CAP.saturating_sub(st.rx_queue.len());
-                        if avail > 0 && !st.peer_eof {
-                            let rxq = &mut st.rx_queue;
-                            match net.receive_with(c, avail, |bytes| {
-                                rxq.extend(bytes);
-                                bytes.len()
-                            }) {
-                                Ok(NetReceiveStatus::Bytes(n)) if n > 0 => {
-                                    moved_data = true;
-                                    notify = true;
-                                }
-                                Ok(NetReceiveStatus::End) | Err(_) => {
-                                    st.peer_eof = true;
-                                    notify = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                        any_active = true;
-                    }
-                    Ok(NetTcpState::Closed | NetTcpState::Failed) | Err(_) => {
-                        if st.phase == NetTcpPhase::Connecting {
-                            st.phase = NetTcpPhase::Failed(ECONNREFUSED);
-                            st.so_error = (-ECONNREFUSED) as i32;
-                            notify = true;
-                        } else if !st.peer_eof || st.tx_writable {
-                            st.peer_eof = true;
-                            st.tx_writable = false;
-                            notify = true;
-                        }
-                    }
+                Err(NetError::WouldBlock) => {
+                    pending = true;
+                    return true;
                 }
-            }
-            let mut wakes = sock.publish(&st);
-            if notify {
-                wakes.append(&mut st.waiters);
-            }
-            wakes
+                Err(_) => {
+                    lns_tcp_event(id, 5, false);
+                    progress = true;
+                    return false;
+                }
+            },
         };
-        if !woken.is_empty() {
-            for sig in &woken {
-                sig.signaled.store(true, Ordering::SeqCst);
+        let before = lns_poll(id);
+        match net.state(c) {
+            Ok(NetTcpState::Connecting) => {
+                lns_tcp_event(id, 1, false);
             }
-            LINUX_NET_DEFERRED_WAKES.lock().extend(woken);
+            Ok(state @ (NetTcpState::Connected | NetTcpState::Closing)) => {
+                if matches!(state, NetTcpState::Connected) {
+                    loop {
+                        let n = lns_tcp_output(id, 0, &mut output);
+                        if n <= 0 {
+                            break;
+                        }
+                        match net.write_some(c, &output[..n as usize]) {
+                            Ok(0) | Err(NetError::WouldBlock) => break,
+                            Ok(written) => {
+                                lns_tcp_output(id, written, &mut []);
+                                progress = true;
+                            }
+                            Err(_) => {
+                                lns_tcp_event(id, 6, false);
+                                progress = true;
+                                break;
+                            }
+                        }
+                    }
+                    if lns_tcp_finish(id) == 1 {
+                        let _ = net.close(c);
+                    }
+                    lns_tcp_event(id, 2, net.write_ready(c, 1).unwrap_or(false));
+                }
+                let room = lns_tcp_room(id);
+                if room > 0 {
+                    match net.receive_with(c, room as usize, |bytes| lns_tcp_input(id, bytes).max(0) as usize) {
+                        Ok(NetReceiveStatus::Bytes(n)) => progress |= n > 0,
+                        Ok(NetReceiveStatus::End) | Err(_) => {
+                            lns_tcp_event(id, 7, false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                lns_tcp_event(id, 4, false);
+                let _ = net.release(c);
+                progress = true;
+                return false;
+            }
         }
+        progress |= before != lns_poll(id);
+        pending = true;
+        true
+    });
+    if dirty || progress {
+        pending |= !queue_network_wakes();
     }
-
-    if moved_data {
+    if progress {
         Some(now_ms)
-    } else if any_active {
+    } else if pending {
         Some(now_ms.saturating_add(5))
     } else {
         None
     }
+}
+
+pub(super) fn wake_socket_waiters() {
+    drain_rights();
+    refresh_sockets();
+    notify_io();
+}
+
+type ThreadPtr = *mut core::ffi::c_void;
+unsafe extern "C" {
+    fn aluminos_libc_thread_create(
+        stack: usize,
+        entry: unsafe extern "C" fn(ThreadPtr) -> ThreadPtr,
+        arg: ThreadPtr,
+        out: *mut ThreadPtr,
+    ) -> i32;
+    fn pthread_join(thread: ThreadPtr, out: *mut ThreadPtr) -> i32;
+}
+static AUDIO_THREAD: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_WAIT: spin::Once<WaitToken> = spin::Once::new();
+static AUDIO_STOP: AtomicBool = AtomicBool::new(false);
+static AUDIO_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn start_audio() {
+    use aluminos_libc_thread_runtime::NativeServices as _;
+    if AUDIO_THREAD.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Some(cpu) = crate::audio_session::worker_home() else { return };
+    let Ok(wait) = WaitToken::new() else { return };
+    AUDIO_WAIT.call_once(|| wait);
+    let threads = crate::application_runtime::THREADS.get();
+    let Ok(old) = threads.exchange_creation_home(Some(cpu)) else { return };
+    let mut handle = ptr::null_mut();
+    // SAFETY: the foreground owner creates a registered child and retains its sole join handle.
+    let rc = unsafe { aluminos_libc_thread_create(1 << 20, play_audio, ptr::null_mut(), &mut handle) };
+    let _ = threads.exchange_creation_home(old);
+    if rc == 0 {
+        AUDIO_THREAD.store(handle as usize, Ordering::Release)
+    }
+}
+fn wake_audio() {
+    if let (Some(wait), Ok(home)) = (AUDIO_WAIT.get(), crate::browser_smp::homes().current()) {
+        let _ = home.wake(wait, true);
+    }
+}
+fn stop_audio() {
+    let handle = AUDIO_THREAD.swap(0, Ordering::AcqRel);
+    if handle != 0 {
+        AUDIO_STOP.store(true, Ordering::Release);
+        wake_audio();
+        // SAFETY: the swap consumes the join handle exactly once after guest shutdown.
+        unsafe {
+            pthread_join(handle as ThreadPtr, ptr::null_mut());
+        }
+    }
+}
+extern "C" fn play_audio(_: ThreadPtr) -> ThreadPtr {
+    let home = crate::browser_smp::homes().current().expect("audio CPU");
+    let wait = AUDIO_WAIT.get().unwrap();
+    let env = host_env().unwrap();
+    let mut output = None;
+    while !AUDIO_STOP.load(Ordering::Acquire) {
+        if output.is_none() {
+            if !laud_pending() || AUDIO_FAILED.load(Ordering::Acquire) {
+                let _ = home.wait(wait, None, &mut || {
+                    !AUDIO_STOP.load(Ordering::Acquire) && (!laud_pending() || AUDIO_FAILED.load(Ordering::Acquire))
+                });
+                continue;
+            }
+            output = crate::audio_session::linux::LinuxOutput::open(home.current_id().get());
+        }
+        match output.as_mut().ok_or(()).and_then(|o| o.service()) {
+            Ok(true) => {
+                let _ = home.wait(wait, Some(now_monotonic_ns(env).saturating_add(2_000_000)), &mut || {
+                    !AUDIO_STOP.load(Ordering::Acquire)
+                });
+            }
+            Ok(false) => output = None,
+            Err(()) => {
+                output = None;
+                AUDIO_FAILED.store(true, Ordering::Release);
+                audio_progress();
+            }
+        }
+    }
+    ptr::null_mut()
+}
+pub(crate) fn audio_progress() {
+    pulse_pump();
+    notify_io();
+}
+const PULSE_PATH: &str = "/run/user/0/pulse/native";
+const PULSE_ADDR: &[u8] = b"\x01\0/run/user/0/pulse/native\0";
+static PULSE: spin::Mutex<Option<(u64, Vec<PulseClient>)>> = spin::Mutex::new(None);
+struct PulseClient {
+    socket: u64,
+    id: u32,
+    input: Vec<u8>,
+    output: Vec<u8>,
+}
+impl Drop for PulseClient {
+    fn drop(&mut self) {
+        laud_close(self.id);
+        lns_close(self.socket);
+    }
+}
+impl PulseClient {
+    fn accept(socket: u64) -> Result<Self, i64> {
+        let mut cred = [0; 12];
+        if lns_getsockopt(socket, 1, 17, &mut cred) != 12 {
+            return Err(EACCES);
+        }
+        let uid = u32::from_le_bytes(cred[4..8].try_into().unwrap());
+        // Only the desktop owner maps to the private runtime directory's local UID zero.
+        let local_uid = uid.checked_sub(LINUX_UID).ok_or(EACCES)?;
+        let id = checked(laud_open(PULSE_PATH.as_bytes(), local_uid) as i64)? as u32;
+        Ok(Self { socket, id, input: Vec::new(), output: Vec::new() })
+    }
+    fn service(&mut self) -> Result<(), i64> {
+        let mut packet = [0; 128];
+        let mut chunk = [0; 4096];
+        loop {
+            if !self.output.is_empty() {
+                let n = lns_send(self.socket, &self.output);
+                if n == EAGAIN {
+                    return Ok(());
+                }
+                if n <= 0 {
+                    return Err(EIO);
+                }
+                self.output.drain(..n as usize);
+                continue;
+            }
+            let event = checked(laud_pulse_event(self.id, &mut packet) as i64)?;
+            if event > 0 {
+                self.output.extend_from_slice(&packet[..event as usize]);
+                continue;
+            }
+            let size = checked(laud_pulse_size(&self.input) as i64)? as usize;
+            if size == 0 || self.input.len() < size {
+                let need = if size == 0 { 20 } else { size } - self.input.len();
+                let n = lns_recv(self.socket, 0, &mut chunk[..need.min(4096)]);
+                if n == EAGAIN {
+                    return Ok(());
+                }
+                if n <= 0 {
+                    return Err(EIO);
+                }
+                self.input.extend_from_slice(&chunk[..n as usize]);
+                continue;
+            }
+            let n = laud_pulse_packet(self.id, &self.input, &mut packet, wall_ns() / 1000) as i64;
+            if n == EAGAIN {
+                return Ok(());
+            }
+            self.output.extend_from_slice(&packet[..checked(n)? as usize]);
+            self.input.clear();
+            if laud_pending() {
+                if AUDIO_THREAD.load(Ordering::Acquire) == 0 {
+                    return Err(EIO);
+                }
+                wake_audio()
+            }
+        }
+    }
+}
+fn pulse_start() -> Result<(), i64> {
+    AUDIO_FAILED.store(false, Ordering::Release);
+    let who = Cred { pid: 1, uid: LINUX_UID, gid: LINUX_GID };
+    let listener = checked(lns_socket(AF_UNIX, SOCK_STREAM | O_NONBLOCK, 0, who))? as u64;
+    if let Err(e) = checked(lns_bind(listener, PULSE_ADDR)).and_then(|_| checked(lns_listen(listener, 16, who))) {
+        lns_close(listener);
+        return Err(e);
+    }
+    *PULSE.lock() = Some((listener, Vec::new()));
+    Ok(())
+}
+fn pulse_pump() {
+    let mut guard = PULSE.lock();
+    let Some((listener, clients)) = guard.as_mut() else { return };
+    loop {
+        let socket = lns_accept4(*listener, O_NONBLOCK);
+        if socket < 0 {
+            break;
+        }
+        match PulseClient::accept(socket as u64) {
+            Ok(client) => clients.push(client),
+            Err(_) => {
+                lns_close(socket as u64);
+            }
+        }
+    }
+    clients.retain_mut(|client| !AUDIO_FAILED.load(Ordering::Acquire) && client.service().is_ok());
+}
+fn pump_display() {
+    pulse_pump();
+    wayland::pump(host_env().map_or(0, |env| (now_monotonic_ns(env) / 1_000_000) as u32));
+    drain_rights();
+    refresh_sockets();
+}
+
+fn socket_fd(proc: &LinuxProcess, id: i64, flags: u32) -> Result<i64, i64> {
+    let id = checked(id)? as u64;
+    let open = Arc::new(OpenDesc { kind: DescKind::Socket(id), status_flags: AtomicU32::new(O_RDWR | (flags & O_NONBLOCK)) });
+    checked(proc.descs.alloc(open, flags & O_CLOEXEC != 0) as i64)
+}
+
+fn needs_network_worker(id: u64) -> bool {
+    lns_tcp_status(id) != -95 || lns_dns_next(id, 0) > 0
+}
+
+fn socket_call(proc: &LinuxProcess, slot: Option<usize>, id: u64, flags: u32, mut f: impl FnMut() -> i64) -> i64 {
+    io_retry(proc, slot, |_| {
+        let mut rc = f();
+        if rc == EAGAIN && wayland::active() {
+            pump_display();
+            rc = f();
+        }
+        if rc == EAGAIN && lns_should_wait(id, flags) == 1 {
+            return -512;
+        }
+        if rc >= 0 {
+            pump_display();
+            if needs_network_worker(id) {
+                wake_linux_net_worker();
+            }
+        }
+        rc
+    })
+}
+
+fn send_message(pid: i32, id: u64, data: &[u8], name: &[u8], control: &[u8]) -> Result<i64, i64> {
+    if control.is_empty() {
+        return Ok(lns_sendto(id, data, name));
+    }
+    let mut fds = [0; 253];
+    let n = checked(lns_rights(control, &mut fds))? as usize;
+    let mut rights = Vec::new();
+    let state = DESCRIPTORS.lock();
+    for &number in fds.get(..n).ok_or(EINVAL)? {
+        let file = state.get(pid, number as i32)?;
+        let right = Right(retain_right(file.owner, file.number)?);
+        rights.push((right, file.open));
+    }
+    let ids: Vec<_> = rights.iter().map(|(r, _)| r.0).collect();
+    let mut queued = QUEUED.lock();
+    let rc = lns_sendmsg(id, data, name, control, &ids);
+    if rc >= 0 {
+        for (r, open) in rights {
+            if !matches!(open.kind, DescKind::Managed) {
+                queued.insert(r.0, open);
+            }
+            core::mem::forget(r);
+        }
+    }
+    Ok(rc)
+}
+
+fn receive_message(pid: i32, id: u64, flags: u32, data: &mut [u8], name: &mut [u8], control: &mut [u8]) -> Received {
+    if control.is_empty() {
+        return lns_recvfrom(id, flags, data, name);
+    }
+    let mut state = DESCRIPTORS.lock();
+    let mut fds = Vec::new();
+    let max = (control.len().saturating_sub(16) / 4).min(253).min(lns_rights_count().max(0) as usize);
+    for _ in 0..max {
+        let number = lfd_bind(pid, O_RDWR | if flags & 0x40000000 != 0 { O_CLOEXEC } else { 0 }, LfdStat::default(), true, 0);
+        if number < 0 {
+            break;
+        }
+        fds.push(number as u64);
+    }
+    let mut ids = [0; 253];
+    let mut result = lns_recvmsg(id, flags, data, name, control, &fds, &mut ids);
+    for (i, &number) in fds.iter().enumerate() {
+        let number = number as i32;
+        if i >= result.files {
+            lfd_close(pid, number);
+            continue;
+        }
+        let key = ids[i];
+        let (owner, open) = if flags & MSG_PEEK != 0 {
+            let Ok(copy) = retain_right(key as i32, 0) else {
+                lfd_close(pid, number);
+                result.flags |= 8;
+                continue;
+            };
+            (copy, QUEUED.lock().get(&key).cloned())
+        } else {
+            (key, QUEUED.lock().remove(&key))
+        };
+        if open.is_none() && lfd_receive_gpu(pid, number, owner as i32) == 0 {
+            release_right(owner);
+            continue;
+        }
+        let info = fd_info(owner as i32, 0).unwrap_or_default();
+        let open = open
+            .unwrap_or_else(|| Arc::new(OpenDesc { kind: DescKind::Managed, status_flags: AtomicU32::new(info[2] as u32) }));
+        if let Ok(local) = fd_info(pid, number) {
+            state.files.insert(local[0], FileBinding { open, alias: (pid, number), lease: Some(Arc::new(Right(owner))) });
+        } else {
+            release_right(owner);
+        }
+    }
+    result
+}
+
+fn input_bytes<'a>(addr: u64, len: u64) -> Result<&'a [u8], i64> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let bytes = read_user_slice(addr, len as usize)?;
+    prefault_lazy_slice(bytes);
+    Ok(bytes)
+}
+
+fn socket_io(proc: &LinuxProcess, slot: Option<usize>, id: u64, nr: u64, args: [u64; 6]) -> Result<i64, i64> {
+    let [_, ptr, len, flags, address, alen] = args;
+    let msg = matches!(nr, SYS_SENDMSG | SYS_RECVMSG);
+    let send = matches!(nr, SYS_SENDMSG | SYS_SENDTO);
+    let mut hdr = if msg {
+        read_user_pod::<LinuxMsgHdr>(ptr)?
+    } else {
+        let n = if address == 0 {
+            0
+        } else if send {
+            alen as u32
+        } else {
+            read_user_pod::<u32>(alen)?
+        };
+        LinuxMsgHdr { msg_name: address, msg_namelen: n, ..Default::default() }
+    };
+    let flags = if msg { len as u32 } else { flags as u32 };
+    if hdr.msg_iovlen > 1024 || hdr.msg_controllen > 65536 {
+        return Err(EINVAL);
+    }
+    let mut iovs = Vec::new();
+    if msg {
+        for i in 0..hdr.msg_iovlen {
+            iovs.push(read_user_pod::<LinuxIovec>(hdr.msg_iov.checked_add(i * 16).ok_or(EFAULT)?)?);
+        }
+    } else {
+        iovs.push(LinuxIovec { iov_base: ptr, iov_len: len });
+    }
+    let mut buf = Vec::new();
+    for iov in &iovs {
+        let n = (iov.iov_len as usize).min(4 * 1024 * 1024 - buf.len());
+        if send {
+            buf.extend_from_slice(input_bytes(iov.iov_base, n as u64)?);
+        } else {
+            if n > 0 && !user_addr_ok(iov.iov_base, n) {
+                return Err(EFAULT);
+            }
+            buf.resize(buf.len() + n, 0);
+        }
+    }
+    let n = if hdr.msg_name == 0 { 0 } else { hdr.msg_namelen.min(128) as usize };
+    if send {
+        let name = input_bytes(hdr.msg_name, n as u64)?;
+        let control = input_bytes(hdr.msg_control, hdr.msg_controllen)?;
+        if !control.is_empty() || wayland_connected(id) {
+            flush_socket_files(proc, control)?;
+        }
+        return Ok(socket_call(proc, slot, id, flags, || {
+            send_message(proc.pid, id, &buf, name, control).unwrap_or_else(|e| e)
+        }));
+    }
+    let mut name = vec![0; n];
+    let mut control = vec![0; hdr.msg_controllen as usize];
+    if (!control.is_empty() && !user_addr_ok(hdr.msg_control, control.len())) || (n > 0 && !user_addr_ok(hdr.msg_name, n)) {
+        return Err(EFAULT);
+    }
+    let mut result = Received::default();
+    let rc = checked(socket_call(proc, slot, id, flags, || {
+        result = receive_message(proc.pid, id, flags, &mut buf, &mut name, &mut control);
+        result.result
+    }))?;
+    let mut rest = &buf[..buf.len().min(rc as usize)];
+    for iov in &iovs {
+        let count = rest.len().min(iov.iov_len as usize);
+        if count > 0 {
+            write_user_bytes(iov.iov_base, &rest[..count])?;
+            rest = &rest[count..];
+        }
+    }
+    if n != 0 {
+        write_user_bytes(hdr.msg_name, &name[..n.min(result.name_len)])?;
+    }
+    if msg {
+        if result.control_len != 0 {
+            write_user_bytes(hdr.msg_control, &control[..result.control_len])?;
+        }
+        hdr.msg_controllen = result.control_len as u64;
+        hdr.msg_namelen = result.name_len as u32;
+        hdr.msg_flags = result.flags as i32;
+        write_user_pod(ptr, hdr)?;
+    } else if address != 0 {
+        write_user_pod(alen, result.name_len as u32)?;
+    }
+    Ok(rc)
+}
+
+fn wayland_connected(id: u64) -> bool {
+    let mut addr = [0; 128];
+    lns_getpeername(id, &mut addr) > 0 && addr.starts_with(wayland::ADDRESS)
+}
+
+fn flush_socket_files(proc: &LinuxProcess, control: &[u8]) -> Result<(), i64> {
+    let mut files = Vec::new();
+    if !control.is_empty() {
+        let mut fds = [0; 253];
+        let n = checked(lns_rights(control, &mut fds))? as usize;
+        for &number in fds.get(..n).ok_or(EINVAL)? {
+            files.push(proc.get_desc(number as i32)?.open);
+        }
+    }
+    let vm = proc.current_vm();
+    let guard = vm.read();
+    let mut ranges = guard.collect_shared_flushes(0, u64::MAX);
+    let queued = QUEUED.lock();
+    ranges.retain(|r| match &r.3 {
+        SharedBacking::MemFd { .. } => true,
+        SharedBacking::Regular { file, .. } => files.iter().chain(queued.values()).any(|f| Arc::ptr_eq(f, file)),
+        SharedBacking::Tmpfs { file, .. } => {
+            files.iter().chain(queued.values()).any(|f| matches!(&f.kind, DescKind::Tmpfs(tmp) if tmp.node.ino() == file.ino))
+        }
+    });
+    drop(queued);
+    flush_shared_ranges(&ranges)
+}
+
+fn socket_syscall(proc: &LinuxProcess, slot: Option<usize>, nr: u64, args: [u64; 6]) -> Result<i64, i64> {
+    let [number, a, b, c, d, _] = args;
+    let who = proc.peer();
+    if nr == SYS_SOCKET {
+        return socket_fd(proc, lns_socket(number as u32, a as u32, b as u32, who), a as u32);
+    }
+    let file = proc.get_desc(number as i32)?;
+    let DescKind::Socket(id) = file.open.kind else {
+        return Err(ENOTSOCK);
+    };
+    let name = |peer: bool, ptr: u64, len: u64, socket: u64| -> Result<i64, i64> {
+        let mut bytes = [0; 128];
+        let cap = read_user_pod::<u32>(len)? as usize;
+        let size = checked(if peer { lns_getpeername(socket, &mut bytes) } else { lns_getsockname(socket, &mut bytes) })?;
+        if cap > 0 {
+            write_user_bytes(ptr, &bytes[..cap.min(size as usize)])?;
+        }
+        write_user_pod(len, size as u32)?;
+        Ok(0)
+    };
+    let rc = match nr {
+        SYS_BIND => {
+            let addr = input_bytes(a, b.min(128))?.to_vec();
+            if addr.starts_with(&[1, 0]) && addr.get(2).is_some_and(|&c| c != 0) {
+                let name = addr[2..].split(|&v| v == 0).next().unwrap();
+                let path = proc.resolve_path(AT_FDCWD, core::str::from_utf8(name).map_err(|_| EINVAL)?)?;
+                fs_check(proc, slot_tid(slot), parent_dir(&path), 512)?;
+            }
+            lns_bind(id, &addr)
+        }
+        SYS_LISTEN => lns_listen(id, a as i32, who),
+        SYS_ACCEPT | SYS_ACCEPT4 => {
+            let flags = if nr == SYS_ACCEPT4 { c as u32 } else { 0 };
+            let child = checked(socket_call(proc, slot, id, 0, || lns_accept4(id, flags)))?;
+            if a != 0 {
+                if let Err(e) = name(true, a, b, child as u64) {
+                    lns_close(child as u64);
+                    return Err(e);
+                }
+            }
+            return socket_fd(proc, child, flags);
+        }
+        SYS_CONNECT => {
+            let addr = input_bytes(a, b.min(128))?;
+            let result = lns_connect(id, addr, who);
+            if result == EINPROGRESS {
+                let mut target = Address { family: 0, service: 0, length: 0, flow: 0, scope: 0, bytes: [0; 109] };
+                checked(lns_decode(addr, &mut target))?;
+                let ep = NetEndpoint { address: target.bytes[..4].try_into().unwrap(), port: target.service };
+                NATIVE_TCP.lock().insert(id, (ep, None));
+                wake_linux_net_worker();
+                let env = host_env()?;
+                let start = now_monotonic_ns(env);
+                loop {
+                    let seq = IO_SEQ.load(Ordering::SeqCst);
+                    let status = lns_connect_status(
+                        id,
+                        now_monotonic_ns(env).saturating_sub(start),
+                        proc.exiting.load(Ordering::Acquire),
+                    );
+                    if status != EAGAIN {
+                        return Ok(status);
+                    }
+                    wait_io(proc, slot, seq, Some(start.saturating_add(15_000_000_000)))?;
+                }
+            }
+            result
+        }
+        SYS_GETSOCKNAME | SYS_GETPEERNAME => return name(nr == SYS_GETPEERNAME, a, b, id),
+        SYS_SETSOCKOPT => lns_setsockopt(id, a as u32, b as u32, input_bytes(c, d.min(65536))?),
+        SYS_GETSOCKOPT => {
+            let mut bytes = [0; 256];
+            let cap = read_user_pod::<u32>(d)? as usize;
+            let n = checked(lns_getsockopt(id, a as u32, b as u32, &mut bytes))? as usize;
+            let len = n.min(cap);
+            if len != 0 {
+                write_user_bytes(c, &bytes[..len])?;
+            }
+            write_user_pod(d, len as u32)?;
+            0
+        }
+        SYS_SHUTDOWN => {
+            let rc = lns_shutdown(id, a as u32);
+            if rc == 0 && needs_network_worker(id) {
+                wake_linux_net_worker();
+            }
+            rc
+        }
+        _ => return socket_io(proc, slot, id, nr, args),
+    };
+    pump_display();
+    notify_io();
+    Ok(rc)
 }
 
 struct DirEntrySnap {
@@ -4875,19 +4671,13 @@ impl InlinePath {
 
     #[inline]
     fn from_string(s: String) -> Self {
-        if s.len() <= INLINE_PATH_CAP {
-            Self::from_str(&s)
-        } else {
-            Self::Heap(s)
-        }
+        if s.len() <= INLINE_PATH_CAP { Self::from_str(&s) } else { Self::Heap(s) }
     }
 
     #[inline]
     fn as_str(&self) -> &str {
         match self {
-            Self::Inline { buf, len } => {
-                core::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
-            }
+            Self::Inline { buf, len } => core::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
             Self::Heap(s) => s.as_str(),
         }
     }
@@ -4904,50 +4694,56 @@ struct OpenRegular {
     is_dir: bool,
     read_only: bool,
     shared_file: spin::Mutex<Option<Option<Arc<SharedFileBacking>>>>,
-    offset: AtomicU64,
     dir_snap: spin::Mutex<Option<RegularDirSnap>>,
-    dir_idx: AtomicUsize,
 }
 
 struct OpenTmpfs {
     node: Arc<crate::linux_tmpfs::TmpfsNode>,
     path: InlinePath,
-    offset: AtomicU64,
     dir_snap: spin::Mutex<Option<Vec<DirEntrySnap>>>,
-    dir_idx: AtomicUsize,
 }
 
 enum DescKind {
-    StdinNull,
-    Console { is_stderr: bool },
     Regular(OpenRegular),
     Tmpfs(OpenTmpfs),
-    Virtual {
-        kind: VirtualPath,
-        data: Vec<u8>,
-        offset: AtomicU64,
-    },
-    PipeRead(Arc<LinuxPipe>),
-    PipeWrite(Arc<LinuxPipe>),
-    SocketPair {
-        rx: Arc<LinuxPipe>,
-        tx: Arc<LinuxPipe>,
-    },
-    NetTcp(Arc<LinuxNetTcp>),
-    NetUdpDns(Arc<LinuxNetUdpDns>),
-    MemFd(Arc<LinuxMemFd>),
-    EventFd(Arc<LinuxEventFd>),
-    TimerFd(Arc<LinuxTimerFd>),
-    SignalFd,
-    Epoll,
+    Socket(u64),
+    Audio(u32, u64),
+    Snapshot(String, Vec<u8>),
+    Event(spin::Mutex<Event>),
+    Managed,
+    VirtualDir(String),
+    Path(String, LinuxStat),
+    Rules(spin::Mutex<Vec<u64>>),
 }
-
 struct OpenDesc {
     kind: DescKind,
     status_flags: AtomicU32,
 }
 
 impl OpenDesc {
+    fn file_len(&self) -> Result<u64, i64> {
+        match &self.kind {
+            DescKind::Regular(reg) if !reg.is_dir => Ok(get_backend()?.metadata(&reg.file.0).map_err(map_native_err)?.length),
+            DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+                crate::linux_tmpfs::TmpfsNode::File(f) => Ok(f.len()),
+                _ => Err(EISDIR),
+            },
+            _ => Err(EISDIR),
+        }
+    }
+
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<usize, i64> {
+        match &self.kind {
+            DescKind::Regular(reg) if !reg.is_dir => get_backend()?.read_at(&reg.file.0, off, dst).map_err(map_native_err),
+            DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+                crate::linux_tmpfs::TmpfsNode::File(f) => Ok(crate::linux_tmpfs::Tmpfs::read_at(f, off, dst)),
+                crate::linux_tmpfs::TmpfsNode::Symlink(_) => Err(EINVAL),
+                _ => Err(EISDIR),
+            },
+            _ => Err(EISDIR),
+        }
+    }
+
     #[inline]
     fn as_regular(&self) -> Option<&OpenRegular> {
         match &self.kind {
@@ -4957,453 +4753,539 @@ impl OpenDesc {
     }
 }
 
-#[derive(Clone)]
+// A queued right owns slot zero in a private table. Unshare it before
+// publication so closing or reusing the sending slot cannot change the file.
+static NEXT_RIGHT: AtomicI32 = AtomicI32::new(i32::MAX - 1);
+
+fn retain_right(pid: i32, number: i32) -> Result<u64, i64> {
+    let owner =
+        NEXT_RIGHT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v > 1 << 30).then_some(v - 1)).map_err(|_| ENFILE)?;
+    checked(lfd_fork(pid, owner, false))?;
+    let result = (|| {
+        checked(lfd_dup2(owner, number, 0))?;
+        checked(lfd_fcntl(owner, 0, 2, 0))?;
+        checked(lfd_close_range(owner, 1, u32::MAX, 0))?;
+        // Drop inherited mappings while retaining the queued file.
+        checked(lfd_exec(owner))?;
+        Ok(owner as u64)
+    })();
+    if result.is_err() {
+        lfd_exit(owner);
+    }
+    result
+}
+
+fn release_right(id: u64) {
+    if id != 0 {
+        QUEUED.lock().remove(&id);
+        lfd_exit(id as i32);
+        crate::linux_vulkan::reap_reclaimed();
+    }
+}
+
+fn drain_rights() {
+    let mut ids = [0; 32];
+    loop {
+        let n = lns_drain(&mut ids);
+        if n <= 0 {
+            break;
+        }
+        for &id in &ids[..n as usize] {
+            release_right(id);
+        }
+    }
+}
+
+fn checked(rc: i64) -> Result<i64, i64> {
+    if rc < 0 { Err(rc) } else { Ok(rc) }
+}
+struct MemMapping {
+    identity: u64,
+    owner: i32,
+    id: i64,
+    _lease: Option<Arc<Right>>,
+}
+
+impl MemMapping {
+    fn share(&self, env: &HostEnv, region: &mut VmRegion, offset: u64, prot: u32) -> Result<bool, i64> {
+        use alloc::sync::Weak;
+        type Blocks = BTreeMap<(u64, u64), Weak<SharedPhysExtent>>;
+        static BLOCKS: spin::Mutex<Blocks> = spin::Mutex::new(BTreeMap::new());
+        const BLOCK: u64 = 65536;
+        let mut spans = Vec::new();
+        let mut pos = 0;
+        while pos < region.len {
+            let at = offset + pos;
+            let base = align_down(at, BLOCK);
+            let key = (self.identity, base);
+            let existing = BLOCKS.lock().get(&key).and_then(Weak::upgrade);
+            let extent = if let Some(extent) = existing {
+                extent
+            } else {
+                let mut pages = env.frames.allocate(BLOCK / PAGE_BYTES, 1).map_err(|_| ENOMEM)?;
+                checked(lfd_memfd_fill(self.owner, self.id, base as usize, pages.as_bytes_mut()))?;
+                let Some(new) = SharedPhysExtent::new_data(pages) else {
+                    return Ok(false);
+                };
+                let mut blocks = BLOCKS.lock();
+                if pos == 0 {
+                    blocks.retain(|_, v| v.strong_count() != 0);
+                }
+                let entry = blocks.entry(key).or_default();
+                entry.upgrade().unwrap_or_else(|| {
+                    *entry = Arc::downgrade(&new);
+                    new
+                })
+            };
+            let within = at - base;
+            let len = (region.len - pos).min(BLOCK - within);
+            spans.push((pos, extent, within, len, prot_to_access(prot), false));
+            pos += len;
+        }
+        env.host.commit_shared_owned_batch(&mut region.res, spans).map_err(|_| ENOMEM)?;
+        region.record_committed(0, region.len);
+        if prot & PROT_WRITE == 0 {
+            region.rw_ranges.clear();
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for MemMapping {
+    fn drop(&mut self) {
+        lfd_memfd_unmap(self.owner, self.id);
+    }
+}
+
+struct Right(u64);
+impl Drop for Right {
+    fn drop(&mut self) {
+        release_right(self.0);
+    }
+}
+
 struct DescSlot {
     open: Arc<OpenDesc>,
-    cloexec: bool,
+    owner: i32,
+    number: i32,
+    kind: u64,
+    identity: u64,
+    initial_position: u64,
+    lease: Option<Arc<Right>>,
 }
 
-struct ConsoleBuffer {
-    buf: Vec<u8>,
-    lines_logged: usize,
-    suppressed: usize,
-    total_bytes: usize,
-    tail: alloc::collections::VecDeque<String>,
-}
-
-impl ConsoleBuffer {
-    fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            lines_logged: 0,
-            suppressed: 0,
-            total_bytes: 0,
-            tail: alloc::collections::VecDeque::new(),
-        }
+impl DescSlot {
+    fn position(&self) -> u64 {
+        fd_info(self.owner, self.number)
+            .ok()
+            .filter(|info| info[0] == self.identity)
+            .map_or(self.initial_position, |info| info[3])
     }
-
-    fn push(&mut self, tag: &str, data: &[u8]) {
-        self.total_bytes += data.len();
-        self.buf.extend_from_slice(data);
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
-            let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-            self.emit_line(tag, trimmed);
-        }
-        if self.buf.len() >= 1024 {
-            let chunk: Vec<u8> = self.buf.drain(..).collect();
-            self.emit_line(tag, &chunk);
-        }
-    }
-
-    fn flush(&mut self, tag: &str) {
-        if !self.buf.is_empty() {
-            let chunk: Vec<u8> = self.buf.drain(..).collect();
-            self.emit_line(tag, &chunk);
-        }
-        if self.suppressed > 0 {
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: {tag} ... ({} lines suppressed, {} total bytes)",
-                self.suppressed, self.total_bytes
-            ));
-            for line in self.tail.drain(..) {
-                crate::application_runtime::log_line(format_args!("AluminOS: {tag}-tail {line}"));
-            }
-            self.suppressed = 0;
-        }
-    }
-
-    fn emit_line(&mut self, tag: &str, bytes: &[u8]) {
-        if self.lines_logged < MAX_CONSOLE_LINES {
-            self.lines_logged += 1;
-            let text = String::from_utf8_lossy(bytes);
-            crate::application_runtime::log_line(format_args!("AluminOS: {tag} {text}"));
-        } else {
-            self.suppressed += 1;
-            if self.tail.len() >= 32 {
-                self.tail.pop_front();
-            }
-            self.tail.push_back(String::from_utf8_lossy(bytes).into_owned());
-        }
+    fn advance(&self, next: u64) {
+        lfd_complete(self.identity, next, LfdStat { mode: S_IFREG, ..Default::default() });
     }
 }
 
-const FD_LIMIT: usize = 256;
-const TABLE_LIMIT: usize = 16;
-const OFD_LIMIT: usize = 256;
-
-// Only the DerpL ledger owns descriptor leases. Each nonzero OFD has one
-// backing Arc, regardless of dup/fork. Arc identity fences stale I/O after ID
-// reuse. A cached alias is only a hint, revalidated under the same gate.
 struct FileBinding {
     open: Arc<OpenDesc>,
-    alias: (usize, usize),
-    ready: u32,
+    alias: (i32, i32),
+    lease: Option<Arc<Right>>,
 }
 
 struct DescriptorState {
-    owners: [usize; TABLE_LIMIT],
-    files: [Option<FileBinding>; OFD_LIMIT + 1],
+    pids: Vec<i32>,
+    files: BTreeMap<u64, FileBinding>,
 }
 
-static DESCRIPTORS: spin::Mutex<DescriptorState> = spin::Mutex::new(DescriptorState {
-    owners: [0; TABLE_LIMIT],
-    files: [const { None }; OFD_LIMIT + 1],
-});
+static DESCRIPTORS: spin::Mutex<DescriptorState> =
+    spin::Mutex::new(DescriptorState { pids: Vec::new(), files: BTreeMap::new() });
+static QUEUED: spin::Mutex<BTreeMap<u64, Arc<OpenDesc>>> = spin::Mutex::new(BTreeMap::new());
+const FD_LIMIT: usize = 256;
+
+fn fd_info(pid: i32, number: i32) -> Result<[u64; 6], i64> {
+    let mut info = [0; 6];
+    checked(lfd_info(pid, number, &mut info))?;
+    Ok(info)
+}
 
 impl DescriptorState {
-    fn reserve(&mut self, parent: Option<usize>) -> Result<usize, i64> {
-        let table = self.owners.iter().position(|&n| n == 0).ok_or(EAGAIN)?;
-        if let Some(src) = parent {
-            let rc = lpf::lpf_fd_fork(src, table);
-            if rc < 0 {
-                return Err(rc as i64);
-            }
-        }
-        self.owners[table] = 1;
-        Ok(table)
+    fn get(&self, pid: i32, number: i32) -> Result<DescSlot, i64> {
+        let local = fd_info(pid, number)?;
+        let binding = self.files.get(&local[0]);
+        let lease = binding.and_then(|b| b.lease.clone());
+        let (owner, number) = lease.as_ref().map_or((pid, number), |r| (r.0 as i32, 0));
+        let info = if lease.is_some() { fd_info(owner, number)? } else { local };
+        let open = binding
+            .map(|b| b.open.clone())
+            .unwrap_or_else(|| Arc::new(OpenDesc { kind: DescKind::Managed, status_flags: AtomicU32::new(info[2] as u32) }));
+        Ok(DescSlot { open, owner, number, kind: info[1], identity: info[0], initial_position: info[3], lease })
     }
 
-    fn install(&mut self, table: usize, open: &Arc<OpenDesc>, clo: bool) -> i32 {
-        let Some(id) = (1..=OFD_LIMIT).find(|&id| self.files[id].is_none()) else {
-            return if (0..FD_LIMIT).all(|num| lpf::lpf_fd_info(table, num).file != 0) {
-                EMFILE as i32
+    fn bind(&mut self, pid: i32, open: Arc<OpenDesc>, clo: bool, lease: Option<Arc<Right>>) -> i64 {
+        let flags = open.status_flags.load(Ordering::Acquire) | if clo { O_CLOEXEC } else { 0 };
+        let dir = match &open.kind {
+            DescKind::Regular(reg) => reg.is_dir,
+            DescKind::Path(_, st) => st.st_mode & S_IFMT == S_IFDIR,
+            DescKind::VirtualDir(_) => true,
+            DescKind::Tmpfs(tmp) => tmp.node.is_dir(),
+            _ => false,
+        };
+        let meta = LfdStat {
+            dev: if matches!(open.kind, DescKind::Tmpfs(_)) { 0x20 } else { 2 },
+            mode: if dir {
+                S_IFDIR
+            } else if matches!(open.kind, DescKind::Socket(_)) {
+                S_IFSOCK
             } else {
-                ENFILE as i32
-            };
+                S_IFREG
+            },
+            ..Default::default()
         };
-        let (kind, initial, semaphore) = match &open.kind {
-            DescKind::EventFd(ev) => (1, ev.counter.load(Ordering::Relaxed) as u32, ev.semaphore),
-            DescKind::TimerFd(_) => (2, 0, false),
-            DescKind::Epoll => (3, 0, false),
-            _ => (0, 0, false),
+        let meta = match &open.kind {
+            DescKind::Audio(_, rdev) => sound_meta(*rdev),
+            DescKind::Snapshot(path, bytes) => virtual_meta(path, false, bytes.len()),
+            DescKind::VirtualDir(path) => virtual_meta(path, true, 0),
+            _ => meta,
         };
-        let num = lpf::lpf_fd_alloc(table, id, clo, kind, initial, semaphore);
-        if num >= 0 {
-            let ready = match &open.kind {
-                DescKind::PipeWrite(_) | DescKind::SocketPair { .. } | DescKind::NetUdpDns(_) => EPOLLOUT,
-                _ => 0,
-            };
-            if ready != 0 {
-                lpf::lpf_fd_ready(table, num as usize, ready);
+        let external = lease.is_some()
+            || matches!(open.kind, DescKind::Socket(_) | DescKind::Managed | DescKind::Audio(..) | DescKind::Event(_));
+        let ready = match open.kind {
+            DescKind::Socket(id) => lns_poll(id).max(0) as u32,
+            _ => 0,
+        };
+        let number = lfd_bind(pid, flags, meta, external, ready);
+        if number >= 0 {
+            let alias = (pid, number as i32);
+            if let Ok(info) = fd_info(alias.0, alias.1) {
+                self.files.insert(info[0], FileBinding { open, alias, lease });
             }
-            self.files[id] = Some(FileBinding {
-                open: open.clone(), alias: (table, num as usize), ready,
+        }
+        number
+    }
+
+    // Only native objects need host ownership. Validate the cached slot after
+    // dup2, exec or close before relinquishing the last host reference.
+    fn sweep(&mut self) -> Vec<FileBinding> {
+        let mut dead = Vec::new();
+        for (&key, b) in &mut self.files {
+            let matches = |(p, f)| fd_info(p, f).is_ok_and(|info| info[0] == key);
+            if matches(b.alias) {
+                continue;
+            }
+            if let Some(alias) = self.pids.iter().flat_map(|&p| (0..FD_LIMIT as i32).map(move |f| (p, f))).find(|&a| matches(a))
+            {
+                b.alias = alias;
+            } else {
+                dead.push(key);
+            }
+        }
+        dead.into_iter().filter_map(|k| self.files.remove(&k)).collect()
+    }
+}
+
+fn update_table(mutator: impl FnOnce(&mut DescriptorState) -> i64) -> i64 {
+    let mut state = DESCRIPTORS.lock();
+    let rc = mutator(&mut state);
+    let retired = state.sweep();
+    drop(state);
+    drop(retired);
+    crate::linux_vulkan::reap_reclaimed();
+    pump_display();
+    notify_io();
+    rc
+}
+
+struct DescTable(AtomicI32);
+impl DescTable {
+    fn new(pid: i32) -> Result<Self, i64> {
+        let mut state = DESCRIPTORS.lock();
+        checked(lfd_create(pid, FD_LIMIT as i32, true))?;
+        state.pids.push(pid);
+        Ok(Self(AtomicI32::new(pid)))
+    }
+    fn id(&self) -> i32 {
+        self.0.load(Ordering::Acquire)
+    }
+    fn clone_table(&self, child: i32, share: bool) -> Result<Self, i64> {
+        let mut state = DESCRIPTORS.lock();
+        checked(lfd_fork(self.id(), child, share))?;
+        state.pids.push(child);
+        Ok(Self(AtomicI32::new(child)))
+    }
+    fn alloc(&self, open: Arc<OpenDesc>, clo: bool) -> i32 {
+        let number = DESCRIPTORS.lock().bind(self.id(), open.clone(), clo, None);
+        number as i32
+    }
+    fn get(&self, number: i32) -> Result<DescSlot, i64> {
+        DESCRIPTORS.lock().get(self.id(), number)
+    }
+    fn exec(&self) -> Result<(), i64> {
+        checked(update_table(|_| lfd_exec(self.id())))?;
+        Ok(())
+    }
+    fn release(&self) {
+        let pid = self.0.swap(0, Ordering::AcqRel);
+        if pid != 0 {
+            update_table(|state| {
+                state.pids.retain(|&p| p != pid);
+                lfd_exit(pid)
             });
         }
-        num
-    }
-
-    fn alias(&mut self, id: usize) -> Option<(usize, usize)> {
-        let binding = self.files.get_mut(id)?.as_mut()?;
-        let (table, num) = binding.alias;
-        if lpf::lpf_fd_info(table, num).file == id {
-            return Some((table, num));
-        }
-        for (table, &owners) in self.owners.iter().enumerate() {
-            if owners != 0 {
-                if let Some(num) = (0..FD_LIMIT).find(|&num| lpf::lpf_fd_info(table, num).file == id) {
-                    binding.alias = (table, num);
-                    return Some(binding.alias);
-                }
-            }
-        }
-        None
-    }
-
-    fn locate(&mut self, open: &Arc<OpenDesc>) -> Option<(usize, usize)> {
-        let id = self.files.iter().position(|f| f.as_ref().is_some_and(|b| Arc::ptr_eq(&b.open, open)))?;
-        self.alias(id)
-    }
-
-    fn detach(&mut self, last: u32) -> Option<FileBinding> {
-        self.files.get_mut(last as usize)?.take()
-    }
-
-    fn sweep(&mut self, table: usize, exec: bool, retired: &mut Vec<FileBinding>) {
-        let mut closed = lpf::LpfClosed { ids: [0; FD_LIMIT] };
-        let count = if exec {
-            lpf::lpf_fd_exec_cloexec(table, &mut closed)
-        } else {
-            lpf::lpf_fd_drain(table, &mut closed)
-        };
-        for &id in closed.ids.iter().take(count.max(0) as usize) {
-            if let Some(binding) = self.detach(id) {
-                retired.push(binding);
-            }
-        }
     }
 }
-
-// One handle per process, shared by its threads. CLONE_FILES shares the
-// underlying table until exec. Release table capacity at exit, before wait4.
-struct DescTable(AtomicUsize);
-
-impl DescTable {
-    fn id(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    fn new_empty() -> Result<Self, i64> {
-        Ok(Self(AtomicUsize::new(DESCRIPTORS.lock().reserve(None)?)))
-    }
-
-    fn clone_for_fork(&self, share: bool) -> Result<Self, i64> {
-        let mut state = DESCRIPTORS.lock();
-        let parent = self.id();
-        if parent >= TABLE_LIMIT {
-            return Err(EBADF);
-        }
-        let id = if share {
-            state.owners[parent] += 1;
-            parent
-        } else {
-            state.reserve(Some(parent))?
-        };
-        Ok(Self(AtomicUsize::new(id)))
-    }
-
-    fn alloc(&self, open: Arc<OpenDesc>, clo: bool) -> i32 {
-        let num = DESCRIPTORS.lock().install(self.id(), &open, clo);
-        num
-    }
-
-    fn pair(&self, first: OpenDesc, second: OpenDesc, clo: bool) -> Result<[i32; 2], i64> {
-        let first = Arc::new(first);
-        let second = Arc::new(second);
-        let mut state = DESCRIPTORS.lock();
-        let table = self.id();
-        let a = state.install(table, &first, clo);
-        if a < 0 {
-            return Err(a as i64);
-        }
-        let b = state.install(table, &second, clo);
-        if b < 0 {
-            let mut last = 0;
-            lpf::lpf_fd_close(table, a as usize, &mut last);
-            state.detach(last);
-            return Err(b as i64);
-        }
-        Ok([a, b])
-    }
-
-    fn get(&self, num: i32) -> Result<DescSlot, i64> {
-        let state = DESCRIPTORS.lock();
-        let info = lpf::lpf_fd_info(self.id(), num as usize);
-        let binding = state.files.get(info.file).and_then(Option::as_ref).ok_or(EBADF)?;
-        Ok(DescSlot { open: binding.open.clone(), cloexec: info.clo })
-    }
-
-    fn dup(&self, src: i32, minimum: u64, clo: bool) -> i64 {
-        let _gate = DESCRIPTORS.lock();
-        lpf::lpf_fd_dup(self.id(), src as usize, minimum as usize, clo) as i64
-    }
-
-    fn replace(&self, src: i32, dst: i32, flags: Option<u32>) -> i64 {
-        let mut state = DESCRIPTORS.lock();
-        let mut last = 0;
-        let rc = match flags {
-            Some(flags) => lpf::lpf_fd_dup3(self.id(), src as usize, dst as usize, flags, &mut last),
-            None => lpf::lpf_fd_dup2(self.id(), src as usize, dst as usize, &mut last),
-        };
-        if rc >= 0 {
-            let retired = state.detach(last);
-            drop(state);
-            drop(retired);
-            notify_io();
-        }
-        rc as i64
-    }
-
-    fn close(&self, num: i32) -> Result<(), i64> {
-        let mut state = DESCRIPTORS.lock();
-        let mut last = 0;
-        let rc = lpf::lpf_fd_close(self.id(), num as usize, &mut last);
-        if rc < 0 {
-            return Err(rc as i64);
-        }
-        let retired = state.detach(last);
-        drop(state);
-        drop(retired);
-        notify_io();
-        Ok(())
-    }
-
-    fn set_cloexec(&self, num: i32, clo: bool) -> Result<(), i64> {
-        let _gate = DESCRIPTORS.lock();
-        let rc = lpf::lpf_fd_set_cloexec(self.id(), num as usize, clo);
-        if rc < 0 { Err(rc as i64) } else { Ok(()) }
-    }
-
-    fn range(&self, first: u32, last: u32, flags: u32) -> i64 {
-        const CLOSE_RANGE_CLOEXEC: u32 = 4;
-        if first > last || flags & !CLOSE_RANGE_CLOEXEC != 0 {
-            return EINVAL;
-        }
-        let mut retired = Vec::with_capacity(FD_LIMIT);
-        let mut state = DESCRIPTORS.lock();
-        let table = self.id();
-        for num in first as usize..=(last as usize).min(FD_LIMIT - 1) {
-            if flags != 0 {
-                lpf::lpf_fd_set_cloexec(table, num, true);
-            } else {
-                let mut id = 0;
-                if lpf::lpf_fd_close(table, num, &mut id) == 0 {
-                    if let Some(binding) = state.detach(id) {
-                        retired.push(binding);
-                    }
-                }
-            }
-        }
-        drop(state);
-        drop(retired);
-        notify_io();
-        0
-    }
-
-    fn exec(&self) -> Result<(), i64> {
-        let mut retired = Vec::with_capacity(FD_LIMIT);
-        let mut state = DESCRIPTORS.lock();
-        let table = self.id();
-        if table >= TABLE_LIMIT {
-            return Err(EBADF);
-        }
-        if state.owners[table] > 1 {
-            let private = state.reserve(Some(table))?;
-            state.owners[table] -= 1;
-            self.0.store(private, Ordering::Relaxed);
-        }
-        state.sweep(self.id(), true, &mut retired);
-        drop(state);
-        drop(retired);
-        notify_io();
-        Ok(())
-    }
-
-    fn release(&self) {
-        if self.id() >= TABLE_LIMIT {
-            return;
-        }
-        let mut retired = Vec::with_capacity(FD_LIMIT);
-        let mut state = DESCRIPTORS.lock();
-        let table = self.0.swap(TABLE_LIMIT, Ordering::Relaxed);
-        if table < TABLE_LIMIT {
-            state.owners[table] -= 1;
-            if state.owners[table] == 0 {
-                state.sweep(table, false, &mut retired);
-            }
-        }
-        drop(state);
-        drop(retired);
-        notify_io();
-    }
-}
-
 impl Drop for DescTable {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-const STABLE_INO_CPUS: usize = 64;
-const STABLE_INO_SLOTS: usize = 16;
-const STABLE_INO_MAX_PATH: usize = 224;
-
-#[inline]
-fn stable_ino_hash(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-#[derive(Clone, Copy)]
-struct StableInoSlot {
-    pid: i32,
-    len: u16,
-    seq: u64,
-    hash: u64,
-    ino: u64,
-    path: [u8; STABLE_INO_MAX_PATH],
-}
-
-impl StableInoSlot {
-    const fn empty() -> Self {
-        Self {
-            pid: 0,
-            len: 0,
-            seq: 0,
-            hash: 0,
-            ino: 0,
-            path: [0u8; STABLE_INO_MAX_PATH],
+impl Drop for OpenDesc {
+    fn drop(&mut self) {
+        if matches!(self.kind, DescKind::Regular(_) | DescKind::Tmpfs(_)) {
+            unlock(self as *const Self as u64, false, None);
+        }
+        match &self.kind {
+            DescKind::Regular(reg) => {
+                if let Ok(backend) = get_backend() {
+                    backend.descriptor_closed(&reg.file.0);
+                }
+            }
+            DescKind::Audio(id, _) => {
+                laud_close(*id);
+            }
+            DescKind::Socket(id) => {
+                lns_close(*id);
+                if has_pending_network_work() {
+                    wake_linux_net_worker();
+                }
+            }
+            _ => {}
         }
     }
 }
 
-struct PerCpuStableInoTable {
-    slots: [StableInoSlot; STABLE_INO_SLOTS],
-}
-
-impl PerCpuStableInoTable {
-    const fn new() -> Self {
-        Self {
-            slots: [const { StableInoSlot::empty() }; STABLE_INO_SLOTS],
+fn drain_console(pid: i32, flush: bool) {
+    let mut buf = [0; 4096];
+    for (stderr, tag) in [(false, "linux-stdout"), (true, "linux-stderr")] {
+        loop {
+            let n = lfd_console(pid, stderr, flush, &mut buf);
+            if n <= 0 {
+                break;
+            }
+            for line in String::from_utf8_lossy(&buf[..n as usize]).lines() {
+                crate::application_runtime::output(format!("AluminOS: {tag} {line}\n").as_bytes());
+            }
         }
     }
+}
 
-    #[inline]
-    fn slot_idx(hash: u64) -> usize {
-        ((hash ^ (hash >> 16)) as usize) & (STABLE_INO_SLOTS - 1)
+fn timer_deadline(now: u64, deadline: Option<u64>) -> Option<u64> {
+    let timer = DESCRIPTORS.lock().files.values().any(|b| matches!(b.open.kind, DescKind::Audio(_, 33)));
+    let deadline = if timer {
+        Some(now.saturating_add(1_000_000).min(deadline.unwrap_or(u64::MAX)))
+    } else if wayland::active() {
+        Some(now.saturating_add(16_000_000).min(deadline.unwrap_or(u64::MAX)))
+    } else {
+        deadline
+    };
+    let next = lfd_deadline(now);
+    if next == 0 { deadline } else { Some(next.min(deadline.unwrap_or(u64::MAX))) }
+}
+
+fn io_retry(proc: &LinuxProcess, slot: Option<usize>, mut call: impl FnMut(u64) -> i64) -> i64 {
+    let Ok(env) = host_env() else { return EIO };
+    loop {
+        let seq = IO_SEQ.load(Ordering::SeqCst);
+        let now = now_monotonic_ns(env);
+        let rc = call(now);
+        if rc != -512 {
+            if rc >= 0 {
+                notify_io();
+            }
+            return rc;
+        }
+        if let Err(e) = wait_io(proc, slot, seq, timer_deadline(now, None)) {
+            return e;
+        }
     }
+}
 
-    #[inline]
-    fn lookup(&self, pid: i32, seq: u64, hash: u64, path: &[u8]) -> Option<u64> {
-        let s = &self.slots[Self::slot_idx(hash)];
-        if s.seq == seq
-            && s.pid == pid
-            && s.hash == hash
-            && s.len as usize == path.len()
-            && &s.path[..path.len()] == path
-        {
-            Some(s.ino)
+const SOUND: [(&str, u64); 3] = [("controlC0", 0), ("pcmC0D0p", 16), ("timer", 33)];
+fn sound_meta(minor: u64) -> LfdStat {
+    LfdStat {
+        dev: 2,
+        ino: 116 * 256 + minor,
+        links: 1,
+        mode: S_IFCHR | 0o660,
+        rdev: 116 * 256 + minor,
+        uid: LINUX_UID,
+        gid: LINUX_GID,
+        blksize: 4096,
+        ..Default::default()
+    }
+}
+fn virtual_meta(path: &str, dir: bool, len: usize) -> LfdStat {
+    LfdStat {
+        dev: 2,
+        ino: lrc_ino_hash(path.as_bytes()),
+        links: if dir { 2 } else { 1 },
+        mode: if dir {
+            S_IFDIR | 0o555
+        } else if path == "/proc/self/oom_score_adj" {
+            S_IFREG | 0o644
         } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn insert(&mut self, pid: i32, seq: u64, hash: u64, path: &[u8], ino: u64) {
-        if path.len() > STABLE_INO_MAX_PATH {
-            return;
-        }
-        let s = &mut self.slots[Self::slot_idx(hash)];
-        s.pid = pid;
-        s.len = path.len() as u16;
-        s.seq = seq;
-        s.hash = hash;
-        s.ino = ino;
-        s.path[..path.len()].copy_from_slice(path);
+            S_IFREG | 0o444
+        },
+        size: len as i64,
+        uid: LINUX_UID,
+        gid: LINUX_GID,
+        blksize: 4096,
+        ..Default::default()
     }
 }
-
-#[repr(align(64))]
-struct AlignedStableInoCache(spin::Mutex<PerCpuStableInoTable>);
-
-impl AlignedStableInoCache {
-    const fn new() -> Self {
-        Self(spin::Mutex::new(PerCpuStableInoTable::new()))
+fn is_virtual(path: &str) -> bool {
+    matches!(lrc_path_kind(path.as_bytes()), 1..=3)
+        || matches!(path, PULSE_PATH | "/etc/passwd" | "/etc/group" | "/etc/hosts" | "/etc/resolv.conf" | "/etc/nsswitch.conf")
+}
+fn cpus() -> u32 {
+    crate::browser_smp::homes().cpu_count().clamp(1, 64) as u32
+}
+fn snapshot(proc: &LinuxProcess, path: &str) -> Result<Vec<u8>, i64> {
+    let info = process_info(proc.pid);
+    let mut ctx = LrcProc {
+        pid: proc.pid as u32,
+        ppid: info[0] as u32,
+        threads: info[2] as u32,
+        cpus: cpus(),
+        machine: CURRENT_ELF_MACHINE,
+        uptime_ns: host_env().map_or(0, now_monotonic_ns),
+        ..Default::default()
+    };
+    if matches!(path, "/proc/meminfo" | "/proc/loadavg" | "/proc/stat" | "/proc/self/status") {
+        let mut info = [0; 14];
+        checked(lpt_sysinfo(ctx.uptime_ns / 1_000_000_000, &mut info))?;
+        ctx.total_kb = info[4] / 1024;
+        ctx.free_kb = info[5] / 1024;
+        ctx.tasks = info[10] as u32;
+        ctx.load1 = info[1] as u32;
+        ctx.load5 = info[2] as u32;
+        ctx.load15 = info[3] as u32;
     }
+    let mut maps = Vec::new();
+    let payload = match path {
+        "/proc/self/cmdline" => string_block(&proc.cmdline.lock()),
+        "/proc/self/auxv" => proc.auxv.lock().clone(),
+        "/proc/self/exe" => proc.exe_path.lock().as_bytes().to_vec(),
+        "/proc/self/cwd" => proc.cwd.read().as_bytes().to_vec(),
+        "/proc/self/root" => vec![b'/'],
+        "/proc/self/maps" | "/proc/self/smaps" | "/proc/self/stat" | "/proc/self/status" => {
+            let vm = proc.current_vm();
+            let vm = vm.read();
+            for r in &vm.regions {
+                ctx.virtual_kb += r.len as u64 / 1024;
+                maps.extend([
+                    r.base,
+                    r.end(),
+                    if !r.rw_ranges.is_empty() {
+                        0
+                    } else if !r.committed.is_empty() {
+                        1
+                    } else {
+                        4
+                    },
+                ]);
+            }
+            Vec::new()
+        }
+        _ if path.starts_with("/proc/self/fd/") || path.starts_with("/proc/self/fdinfo/") || path.starts_with("/dev/fd/") => {
+            let number = path.rsplit('/').next().unwrap().parse().map_err(|_| ENOENT)?;
+            let slot = proc.get_desc(number).map_err(|_| ENOENT)?;
+            ctx.set_descriptor(number, slot.position(), slot.open.status_flags.load(Ordering::Acquire));
+            if let Ok(st) = stat_for_slot(proc, &slot) {
+                ctx.inode = st.st_ino;
+                ctx.mount_id = st.st_dev;
+            }
+            match &slot.open.kind {
+                DescKind::Regular(r) => r.path.to_string_owned(),
+                DescKind::Tmpfs(t) => t.path.to_string_owned(),
+                DescKind::VirtualDir(p) | DescKind::Snapshot(p, _) | DescKind::Path(p, _) => p.clone(),
+                _ => format!("/dev/fd/{number}"),
+            }
+            .into_bytes()
+        }
+        _ => Vec::new(),
+    };
+    let state = *proc.credentials.lock();
+    render(|out| lrc_virtual(path.as_bytes(), ctx, &state, &payload, &maps, out))
+}
+fn virtual_file(proc: &LinuxProcess, path: &str, flags: u32, stat: Option<&mut [u8]>) -> Result<i64, i64> {
+    let kind = if path == PULSE_PATH {
+        if PULSE.lock().is_none() {
+            return Err(ENOENT);
+        }
+        if let Some(out) = stat {
+            return checked(lfd_stat(LfdStat { mode: S_IFSOCK | 0o600, ..virtual_meta(path, false, 0) }, false, out));
+        }
+        return Err(ENXIO);
+    } else if let Some(name) = path.strip_prefix("/dev/snd/") {
+        let minor = SOUND.iter().find(|(n, _)| *n == name).ok_or(ENOENT)?.1;
+        if let Some(out) = stat {
+            return checked(lfd_stat(sound_meta(minor), false, out));
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        let id = checked(laud_open(path.as_bytes(), LINUX_UID) as i64)?;
+        DescKind::Audio(id as u32, minor)
+    } else if path == "/dev/snd" || lrc_virtual_dents(path.as_bytes(), cpus(), &[], 0, &mut [0; 24]) > 0 {
+        if let Some(out) = stat {
+            return checked(lfd_stat(virtual_meta(path, true, 0), false, out));
+        }
+        if flags & 3 != 0 {
+            return Err(EISDIR);
+        }
+        DescKind::VirtualDir(String::from(path))
+    } else if matches!(
+        path,
+        "/dev/null"
+            | "/dev/zero"
+            | "/dev/random"
+            | "/dev/urandom"
+            | "/dev/tty"
+            | "/dev/console"
+            | "/dev/dri/renderD128"
+            | "/dev/aluminos-vulkan"
+    ) || path.starts_with("/proc/self/fd/")
+        || path.starts_with("/dev/fd/")
+    {
+        return checked(match stat {
+            Some(out) => lfd_stat_virtual(proc.pid, path.as_bytes(), LfdContext::default(), &[], &[], &[], 0, out),
+            None => lfd_open_virtual(proc.pid, path.as_bytes(), flags, LfdContext::default(), &[], &[], &[]),
+        });
+    } else {
+        let bytes = snapshot(proc, path)?;
+        if let Some(out) = stat {
+            return checked(lfd_stat(virtual_meta(path, false, bytes.len()), false, out));
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        if flags & 3 != 0 && path != "/proc/self/oom_score_adj" {
+            return Err(EACCES);
+        }
+        DescKind::Snapshot(path.into(), bytes)
+    };
+    Ok(proc.descs.alloc(Arc::new(OpenDesc { kind, status_flags: AtomicU32::new(flags) }), flags & O_CLOEXEC != 0) as i64)
 }
 
-static STABLE_INO_CACHE: [AlignedStableInoCache; STABLE_INO_CPUS] =
-    [const { AlignedStableInoCache::new() }; STABLE_INO_CPUS];
+fn credentials() -> [u64; 45] {
+    let mut state = [0; 45];
+    lrc_credentials(&mut state, LINUX_UID, LINUX_GID);
+    state
+}
 
 struct LinuxProcess {
     pid: i32,
-    ppid: AtomicI32,
     launch_pid: i32,
     exe_path: spin::Mutex<String>,
     cmdline: spin::Mutex<Vec<String>>,
@@ -5411,20 +5293,13 @@ struct LinuxProcess {
     /// Shared handle to the active VmSpace (shared with parent during vfork until execve).
     vm: spin::Mutex<Arc<spin::RwLock<VmSpace>>>,
     descs: DescTable,
-    stdout_buf: Arc<spin::Mutex<ConsoleBuffer>>,
-    stderr_buf: Arc<spin::Mutex<ConsoleBuffer>>,
-    sig_actions: spin::Mutex<BTreeMap<u32, LinuxSigAction>>,
-    sig_interrupt_mask: AtomicU64,
-    sig_mask: AtomicU64,
-    umask_val: AtomicU32,
+    seccomp_active: AtomicBool,
     exiting: AtomicBool,
     exited: AtomicBool,
     exit_code: AtomicI32,
-    live_threads: AtomicUsize,
-    unimpl_logged: spin::Mutex<Vec<u64>>,
+    unimpl_logged: spin::Mutex<[u64; 33]>,
     syscall_count: AtomicU64,
     vfork_done: AtomicBool,
-    vfork_in_progress: AtomicBool,
     vfork_waiter: spin::Mutex<Option<Arc<WaitToken>>>,
     child_exit_waiters: spin::Mutex<Vec<Arc<WaitToken>>>,
     child_exit_seq: AtomicU64,
@@ -5432,17 +5307,14 @@ struct LinuxProcess {
     /// scoped TLB shootdowns on `mprotect`/`munmap`/`retire_all` instead of all-CPU NMIs.
     used_cpus: AtomicU64,
     /// Stable virtual-inode aliases for newly created ext4 files before materialization.
-    stable_inos: spin::RwLock<BTreeMap<String, u64>>,
-    stable_inos_seq: AtomicU64,
-    has_stable_inos: AtomicBool,
+    stable_inos: spin::Mutex<Vec<u8>>,
+    credentials: spin::Mutex<[u64; 45]>,
+    auxv: spin::Mutex<Vec<u8>>,
     /// Runtime address(es) of glibc `__environ` in this process's loaded libc, saved and
     /// restored across `fork()` (without `CLONE_VM`) so a child overwriting `*environ = envp`
     /// before `execvp()` never leaves the parent's `__environ` pointing at freed heap memory.
     environ_addrs: spin::Mutex<Vec<u64>>,
-    /// Parent's saved `(environ_addr, value)` snapshot for a vfork/fork child so
-    /// `sys_execve` can restore parent's `*__environ` immediately after copying
-    /// `argv`/`envp` (before the slow ELF load in `prepare_fresh_vm_for_exec`).
-    vfork_saved_environs: spin::Mutex<Vec<(u64, u64)>>,
+    env_words: AtomicUsize,
     /// `(fork_va, _Fork_va)` in loaded `libc.so.6` so flat-space `fork()` routes to
     /// async-signal-safe `_Fork()` without running glibc's destructive child arena/rtld reset.
     libc_fork_redirect: spin::Mutex<Option<(u64, u64)>>,
@@ -5451,52 +5323,37 @@ struct LinuxProcess {
 impl LinuxProcess {
     fn new(
         pid: i32,
-        ppid: i32,
         launch_pid: i32,
         exe_path: String,
         cmdline: Vec<String>,
         cwd: String,
         vm: Arc<spin::RwLock<VmSpace>>,
         descs: DescTable,
-        stdout_buf: Arc<spin::Mutex<ConsoleBuffer>>,
-        stderr_buf: Arc<spin::Mutex<ConsoleBuffer>>,
     ) -> Self {
         Self {
             pid,
-            ppid: AtomicI32::new(ppid),
             launch_pid,
             exe_path: spin::Mutex::new(exe_path),
             cmdline: spin::Mutex::new(cmdline),
             cwd: spin::RwLock::new(cwd),
             vm: spin::Mutex::new(vm),
             descs,
-            stdout_buf,
-            stderr_buf,
-            sig_actions: spin::Mutex::new(BTreeMap::new()),
-            sig_interrupt_mask: AtomicU64::new(0),
-            sig_mask: AtomicU64::new(0),
-            umask_val: AtomicU32::new(0o022),
+            seccomp_active: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
-            live_threads: AtomicUsize::new(1),
-            unimpl_logged: spin::Mutex::new(Vec::new()),
+            unimpl_logged: spin::Mutex::new([0; 33]),
             syscall_count: AtomicU64::new(0),
             vfork_done: AtomicBool::new(false),
-            vfork_in_progress: AtomicBool::new(false),
             vfork_waiter: spin::Mutex::new(None),
             child_exit_waiters: spin::Mutex::new(Vec::new()),
             child_exit_seq: AtomicU64::new(0),
-            used_cpus: AtomicU64::new(
-                crate::arch::runtime::current_cpu_index()
-                    .map(|c| 1u64 << c)
-                    .unwrap_or(u64::MAX),
-            ),
-            stable_inos: spin::RwLock::new(BTreeMap::new()),
-            stable_inos_seq: AtomicU64::new(1),
-            has_stable_inos: AtomicBool::new(false),
+            used_cpus: AtomicU64::new(crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX)),
+            stable_inos: spin::Mutex::new(vec![0; 16]),
+            credentials: spin::Mutex::new(credentials()),
+            auxv: spin::Mutex::new(Vec::new()),
             environ_addrs: spin::Mutex::new(Vec::new()),
-            vfork_saved_environs: spin::Mutex::new(Vec::new()),
+            env_words: AtomicUsize::new(0),
             libc_fork_redirect: spin::Mutex::new(None),
         }
     }
@@ -5512,113 +5369,21 @@ impl LinuxProcess {
     }
 
     fn stabilize_stat_ino(&self, path: &str, st: &mut LinuxStat) {
-        if st.st_ino < 0x8000_0000 && !self.has_stable_inos.load(Ordering::Acquire) {
-            return;
+        let mut table = self.stable_inos.lock();
+        let mut ino = [st.st_ino];
+        if lrc_stable_ino(&mut table, path.as_bytes(), st.st_ino, false, &mut ino) == ENOMEM {
+            let len = table.len() * 2 + 24 + path.len();
+            table.resize(len, 0);
+            lrc_stable_ino(&mut table, path.as_bytes(), st.st_ino, false, &mut ino);
         }
-        let seq = self.stable_inos_seq.load(Ordering::Acquire);
-        let bytes = path.as_bytes();
-        let hash = stable_ino_hash(bytes);
-        if bytes.len() <= STABLE_INO_MAX_PATH {
-            if let Some(cpu) = crate::arch::runtime::current_cpu_index().filter(|&c| c < STABLE_INO_CPUS) {
-                let _mask = crate::arch::runtime::LocalMask::new();
-                let cache = STABLE_INO_CACHE[cpu].0.lock();
-                if let Some(hit) = cache.lookup(self.pid, seq, hash, bytes) {
-                    if st.st_ino >= 0x8000_0000 {
-                        if hit == st.st_ino {
-                            return;
-                        }
-                    } else {
-                        if hit != 0 {
-                            st.st_ino = hit;
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-        if st.st_ino >= 0x8000_0000 {
-            let need_insert = {
-                let map = self.stable_inos.read();
-                map.get(path).copied() != Some(st.st_ino)
-            };
-            let new_seq = if need_insert {
-                let mut map = self.stable_inos.write();
-                map.insert(String::from(path), st.st_ino);
-                self.has_stable_inos.store(true, Ordering::Release);
-                self.stable_inos_seq.fetch_add(1, Ordering::AcqRel) + 1
-            } else {
-                self.stable_inos_seq.load(Ordering::Acquire)
-            };
-            if bytes.len() <= STABLE_INO_MAX_PATH {
-                if let Some(cpu) = crate::arch::runtime::current_cpu_index().filter(|&c| c < STABLE_INO_CPUS) {
-                    let _mask = crate::arch::runtime::LocalMask::new();
-                    STABLE_INO_CACHE[cpu].0.lock().insert(self.pid, new_seq, hash, bytes, st.st_ino);
-                }
-            }
-        } else {
-            let mapped = {
-                let map = self.stable_inos.read();
-                map.get(path).copied().unwrap_or(0)
-            };
-            let cur_seq = self.stable_inos_seq.load(Ordering::Acquire);
-            if mapped != 0 {
-                st.st_ino = mapped;
-            }
-            if cur_seq == seq && bytes.len() <= STABLE_INO_MAX_PATH {
-                if let Some(cpu) = crate::arch::runtime::current_cpu_index().filter(|&c| c < STABLE_INO_CPUS) {
-                    let _mask = crate::arch::runtime::LocalMask::new();
-                    STABLE_INO_CACHE[cpu].0.lock().insert(self.pid, cur_seq, hash, bytes, mapped);
-                }
-            }
-        }
+        st.st_ino = ino[0];
     }
-
     fn forget_stable_ino(&self, path: &str) {
-        if !self.has_stable_inos.load(Ordering::Acquire) {
-            return;
-        }
-        let mut map = self.stable_inos.write();
-        if map.remove(path).is_some() {
-            self.stable_inos_seq.fetch_add(1, Ordering::AcqRel);
-        }
-        if map.is_empty() {
-            self.has_stable_inos.store(false, Ordering::Release);
-        }
+        lrc_stable_ino(&mut self.stable_inos.lock(), path.as_bytes(), 0, true, &mut [0]);
     }
-
-    fn default_descs() -> BTreeMap<i32, DescSlot> {
-        let mut descs = BTreeMap::new();
-        descs.insert(
-            0,
-            DescSlot {
-                open: Arc::new(OpenDesc {
-                    kind: DescKind::StdinNull,
-                    status_flags: AtomicU32::new(O_RDONLY),
-                }),
-                cloexec: false,
-            },
-        );
-        descs.insert(
-            1,
-            DescSlot {
-                open: Arc::new(OpenDesc {
-                    kind: DescKind::Console { is_stderr: false },
-                    status_flags: AtomicU32::new(O_WRONLY),
-                }),
-                cloexec: false,
-            },
-        );
-        descs.insert(
-            2,
-            DescSlot {
-                open: Arc::new(OpenDesc {
-                    kind: DescKind::Console { is_stderr: true },
-                    status_flags: AtomicU32::new(O_WRONLY),
-                }),
-                cloexec: false,
-            },
-        );
-        descs
+    fn peer(&self) -> Cred {
+        let state = self.credentials.lock();
+        Cred { pid: self.pid as u32, uid: state[1] as u32, gid: state[4] as u32 }
     }
 
     fn current_vm(&self) -> Arc<spin::RwLock<VmSpace>> {
@@ -5637,9 +5402,7 @@ impl LinuxProcess {
     fn exit_group(&self, code: i32) {
         {
             let _family = PROCESSES.lock();
-            if self.live_threads.load(Ordering::Relaxed) == 0
-                || lpf::lpf_exit_group(self.pid, code as u32) < 0
-            {
+            if lpt_exit_group(self.pid, code) < 0 {
                 return;
             }
             if !self.exiting.load(Ordering::Relaxed) {
@@ -5648,11 +5411,10 @@ impl LinuxProcess {
             }
         }
         self.wake_child_waiters();
-        futex_wake_pid(self.pid);
-        wake_sleepers_for_pid(self.pid);
+        deliver_wakes();
+
         wake_all_thread_slots_for_pid(self.pid);
     }
-
     fn wake_child_waiters(&self) {
         let tokens: Vec<Arc<WaitToken>> = {
             let mut waiters = self.child_exit_waiters.lock();
@@ -5667,286 +5429,40 @@ impl LinuxProcess {
     }
 
     fn resolve_path_buf(&self, dir_num: i32, raw_buf: UserPathBuf) -> Result<UserPathBuf, i64> {
-        if let UserPathBuf::Stack { buf, len } = raw_buf {
-            let raw = core::str::from_utf8(&buf[..len]).map_err(|_| EINVAL)?;
-            if is_clean_abs_posix_path(raw) && !raw.starts_with("/tmp") {
-                return Ok(UserPathBuf::Stack { buf, len });
+        let raw = raw_buf.as_str().as_bytes();
+        let slot;
+        let dir = if !raw.starts_with(b"/") && dir_num != AT_FDCWD {
+            slot = self.get_desc(dir_num)?;
+            match &slot.open.kind {
+                DescKind::Regular(reg) if reg.is_dir => reg.path.as_str(),
+                DescKind::Tmpfs(tmp) if tmp.node.is_dir() => tmp.path.as_str(),
+                DescKind::VirtualDir(p) => p,
+                DescKind::Path(p, st) if st.st_mode & S_IFMT == S_IFDIR => p,
+                _ => return Err(ENOTDIR),
             }
-            if raw == "/tmp" || raw.starts_with("/tmp/") {
-                // Fast stack-only rewrite of `/tmp...` -> `/native/linux/tmp...` when clean!
-                if is_clean_abs_posix_path(raw) && len + 13 <= 512 {
-                    let mut out = [0u8; 512];
-                    out[..13].copy_from_slice(b"/native/linux");
-                    out[13..13 + len].copy_from_slice(&buf[..len]);
-                    return Ok(UserPathBuf::Stack { buf: out, len: 13 + len });
-                }
-            } else if is_clean_rel_posix_path(raw) {
-                // Zero-allocation stack join for clean relative paths (e.g. `git status`
-                // `lstat("kernel/src/...")`, `git log` `.git/objects/...`, `rg` `openat(dirfd, ...)`),
-                // avoiding 6 global kernel `HEAP` locks and `cwd` write-lock contention!
-                let join_stack = |base: &str| -> Option<UserPathBuf> {
-                    if !is_clean_abs_posix_path(base) {
-                        return None;
-                    }
-                    let base_b = base.as_bytes();
-                    let need_slash = base_b.len() > 1;
-                    let prefix_tmp = base == "/tmp" || base.starts_with("/tmp/");
-                    let extra = if prefix_tmp { 13 } else { 0 };
-                    let total = extra + base_b.len() + usize::from(need_slash) + len;
-                    if total > 512 {
-                        return None;
-                    }
-                    let mut out = [0u8; 512];
-                    let mut pos = 0usize;
-                    if prefix_tmp {
-                        out[..13].copy_from_slice(b"/native/linux");
-                        pos = 13;
-                    }
-                    out[pos..pos + base_b.len()].copy_from_slice(base_b);
-                    pos += base_b.len();
-                    if need_slash {
-                        out[pos] = b'/';
-                        pos += 1;
-                    }
-                    out[pos..pos + len].copy_from_slice(&buf[..len]);
-                    pos += len;
-                    Some(UserPathBuf::Stack { buf: out, len: pos })
-                };
-                if dir_num == AT_FDCWD {
-                    let cwd = self.cwd.read();
-                    if let Some(joined) = join_stack(cwd.as_str()) {
-                        return Ok(joined);
-                    }
-                } else if let Ok(slot) = self.get_desc(dir_num) {
-                    let base_opt: Option<&str> = match &slot.open.kind {
-                        DescKind::Regular(reg) => Some(reg.path.as_str()),
-                        DescKind::Tmpfs(tmp) => Some(tmp.path.as_str()),
-                        _ => None,
-                    };
-                    if let Some(base) = base_opt {
-                        if let Some(joined) = join_stack(base) {
-                            return Ok(joined);
-                        }
-                    }
-                }
-            }
-            return Ok(UserPathBuf::Heap(self.resolve_path(dir_num, raw)?));
-        }
-        let raw = raw_buf.as_str();
-        Ok(UserPathBuf::Heap(self.resolve_path(dir_num, raw)?))
-    }
-
-    fn resolve_path(&self, dir_num: i32, raw_path: &str) -> Result<String, i64> {
-        let norm = if raw_path.starts_with('/') {
-            normalize_posix_path("/", raw_path)
         } else {
-            let base = if dir_num == AT_FDCWD {
-                self.cwd.read().clone()
-            } else {
-                let slot = self.get_desc(dir_num)?;
-                match &slot.open.kind {
-                    DescKind::Regular(reg) => reg.path.to_string_owned(),
-                    DescKind::Tmpfs(tmp) => tmp.path.to_string_owned(),
-                    DescKind::Virtual { kind: VirtualPath::SysCpuDir, .. } => {
-                        String::from("/sys/devices/system/cpu")
-                    }
-                    DescKind::Virtual { kind: VirtualPath::SysCpuItemDir(c), .. } => {
-                        format!("/sys/devices/system/cpu/cpu{c}")
-                    }
-                    DescKind::Virtual { kind: VirtualPath::SysCpuTopologyDir(c), .. } => {
-                        format!("/sys/devices/system/cpu/cpu{c}/topology")
-                    }
-                    _ => return Err(ENOTDIR),
-                }
-            };
-            normalize_posix_path(&base, raw_path)
+            ""
         };
-        Ok(redirect_tmp_path(&norm).unwrap_or(norm))
+        let norm =
+            path_bytes(|buf| lrc_resolve(b"/", self.cwd.read().as_bytes(), dir_num, dir.as_bytes(), raw, &[], false, buf))?;
+        let name = norm.as_str();
+        let result = if matches!(name, "/dev/shm" | "/run/user/0") {
+            UserPathBuf::Heap(format!("/native/linux/tmp{name}"))
+        } else if lrc_path_kind(name.as_bytes()) == 4 && name != PULSE_PATH {
+            path_bytes(|buf| lrc_overlay(name.as_bytes(), false, false, buf))?
+        } else {
+            norm
+        };
+        if lrc_directory_required(raw) && path_stat(self, result.as_str(), true)?.st_mode & S_IFMT != S_IFDIR {
+            return Err(ENOTDIR);
+        }
+        Ok(result)
     }
 
-    fn build_virtual_bytes(&self, kind: &VirtualPath) -> Vec<u8> {
-        let cpus = crate::browser_smp::homes().cpu_count().max(1);
-        match kind {
-            VirtualPath::ProcSelfExe => self.exe_path.lock().as_bytes().to_vec(),
-            VirtualPath::ProcSelfCmdline => {
-                let mut out = Vec::new();
-                for a in self.cmdline.lock().iter() {
-                    out.extend_from_slice(a.as_bytes());
-                    out.push(0);
-                }
-                out
-            }
-            VirtualPath::ProcSelfMaps => {
-                let vm_arc = self.current_vm();
-                let vm = vm_arc.read();
-                let mut s = String::new();
-                for r in &vm.regions {
-                    let _ = core::fmt::Write::write_fmt(
-                        &mut s,
-                        format_args!("{:012x}-{:012x} rw-p 00000000 00:00 0\n", r.base, r.end()),
-                    );
-                }
-                for (s_start, s_end, _) in &vm.shared_ro_regions {
-                    let _ = core::fmt::Write::write_fmt(
-                        &mut s,
-                        format_args!("{:012x}-{:012x} r--p 00000000 00:00 0\n", s_start, s_end),
-                    );
-                }
-                s.into_bytes()
-            }
-            VirtualPath::ProcSelfStat => {
-                format!(
-                    "{} (linux) R {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 1 0 0\n",
-                    self.pid,
-                    self.ppid.load(Ordering::Acquire),
-                    self.pid,
-                    self.pid,
-                    self.live_threads.load(Ordering::Relaxed)
-                )
-                .into_bytes()
-            }
-            VirtualPath::ProcSelfStatus => {
-                format!(
-                    "Name:\tlinux\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{LINUX_UID}\t{LINUX_UID}\t{LINUX_UID}\t{LINUX_UID}\nGid:\t{LINUX_GID}\t{LINUX_GID}\t{LINUX_GID}\t{LINUX_GID}\nThreads:\t{}\n",
-                    self.pid,
-                    self.pid,
-                    self.ppid.load(Ordering::Acquire),
-                    self.live_threads.load(Ordering::Relaxed)
-                )
-                .into_bytes()
-            }
-            VirtualPath::ProcSelfLimits => {
-                b"Limit                     Soft Limit           Hard Limit           Units\nMax open files            65536                65536                files\nMax stack size            8388608              unlimited            bytes\n".to_vec()
-            }
-            VirtualPath::ProcCpuinfo => {
-                let mut s = String::new();
-                for c in 0..cpus {
-                    let _ = core::fmt::Write::write_fmt(
-                        &mut s,
-                        format_args!("processor\t: {c}\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) Ultra 7 255H\ncpu MHz\t\t: 3800.000\ncache size\t: 24576 KB\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid aperfmperf pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 smep bmi2 erms rdseed adx clflushopt sha_ni\n\n"),
-                    );
-                }
-                s.into_bytes()
-            }
-            VirtualPath::ProcMeminfo => {
-                b"MemTotal:       32768000 kB\nMemFree:        24576000 kB\nMemAvailable:   24576000 kB\nBuffers:          512000 kB\nCached:          4096000 kB\n".to_vec()
-            }
-            VirtualPath::ProcStat => {
-                let mut s = String::from("cpu  100 0 100 10000 0 0 0 0 0 0\n");
-                for c in 0..cpus {
-                    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("cpu{c} 10 0 10 1000 0 0 0 0 0 0\n"));
-                }
-                s.into_bytes()
-            }
-            VirtualPath::ProcUptime => {
-                let secs = host_env().map_or(1, |e| e.host.now_ns() / 1_000_000_000);
-                format!("{secs}.00 {secs}.00\n").into_bytes()
-            }
-            VirtualPath::ProcSysVmOvercommitMemory => b"0\n".to_vec(),
-            VirtualPath::ProcSysVmMaxMapCount => b"1048576\n".to_vec(),
-            VirtualPath::SysCpuOnline | VirtualPath::SysCpuPossible | VirtualPath::SysCpuPresent => {
-                if cpus <= 1 {
-                    b"0\n".to_vec()
-                } else {
-                    format!("0-{}\n", cpus - 1).into_bytes()
-                }
-            }
-            VirtualPath::SysCpuTopologyCoreId(cpu) => format!("{cpu}\n").into_bytes(),
-            VirtualPath::SysCpuTopologyPackageId(_) => b"0\n".to_vec(),
-            VirtualPath::SysCpuTopologyThreadSiblings(cpu) => format!("{cpu}\n").into_bytes(),
-            VirtualPath::SysCpuTopologyCoreSiblings(_) => {
-                if cpus <= 1 {
-                    b"0\n".to_vec()
-                } else {
-                    format!("0-{}\n", cpus - 1).into_bytes()
-                }
-            }
-            VirtualPath::EtcResolvConf => b"nameserver 127.0.0.53\noptions attempts:2 timeout:3\n".to_vec(),
-            VirtualPath::EtcNsswitchConf => b"hosts: files dns\n".to_vec(),
-            VirtualPath::EtcHosts => b"127.0.0.1 localhost\n::1 localhost\n".to_vec(),
-            _ => Vec::new(),
-        }
+    fn resolve_path(&self, dir_num: i32, raw: &str) -> Result<String, i64> {
+        self.resolve_path_buf(dir_num, UserPathBuf::Heap(String::from(raw))).map(UserPathBuf::into_string)
     }
 }
-
-// DerpL detaches the last descriptor exactly once. An in-flight operation
-// may still own the backing, so defer physical cleanup until its last pin.
-impl Drop for OpenDesc {
-    fn drop(&mut self) {
-        cleanup_backing(&self.kind);
-    }
-}
-
-fn cleanup_backing(kind: &DescKind) {
-    match kind {
-        DescKind::PipeRead(pipe) => {
-            let toks = {
-                let mut st = pipe.state.lock();
-                st.readers = st.readers.saturating_sub(1);
-                pipe.take_waiters_and_bump(&mut st)
-            };
-            wake_wait_signals(toks);
-        }
-        DescKind::PipeWrite(pipe) => {
-            let toks = {
-                let mut st = pipe.state.lock();
-                st.writers = st.writers.saturating_sub(1);
-                pipe.take_waiters_and_bump(&mut st)
-            };
-            wake_wait_signals(toks);
-        }
-        DescKind::SocketPair { rx, tx } => {
-            let rx_toks = {
-                let mut st = rx.state.lock();
-                st.readers = st.readers.saturating_sub(1);
-                rx.take_waiters_and_bump(&mut st)
-            };
-            wake_wait_signals(rx_toks);
-            let tx_toks = {
-                let mut st = tx.state.lock();
-                st.writers = st.writers.saturating_sub(1);
-                tx.take_waiters_and_bump(&mut st)
-            };
-            wake_wait_signals(tx_toks);
-        }
-        DescKind::NetTcp(sock) => {
-            LINUX_NET_TCP.lock().remove(&sock.id);
-            let conn = {
-                let mut st = sock.state.lock();
-                st.phase = NetTcpPhase::Closed;
-                st.pending_connect = None;
-                st.conn.take()
-            };
-            if let Some(c) = conn {
-                LINUX_NET_RETIRED.lock().push(LinuxNetRetire::Release(c));
-                wake_linux_net_worker();
-            }
-        }
-        DescKind::NetUdpDns(sock) => {
-            let ids: Vec<u64> = core::mem::take(&mut sock.state.lock().pending_ids);
-            if !ids.is_empty() {
-                let mut dns_map = LINUX_NET_DNS.lock();
-                for id in ids {
-                    if let Some((req, _)) = dns_map.get_mut(&id) {
-                        req.cancelled = true;
-                        if let Some(q) = req.query.take() {
-                            LINUX_NET_RETIRED.lock().push(LinuxNetRetire::CancelDns(q));
-                        }
-                    }
-                }
-                wake_linux_net_worker();
-            }
-        }
-        DescKind::Regular(reg) => {
-            if let Ok(backend) = get_backend() {
-                backend.descriptor_closed(&reg.file.0);
-            }
-        }
-        _ => {}
-    }
-}
-
-// --- Native filesystem helpers with /native/linux overlay ---
 
 fn open_with_overlay(backend: &Backend, path: &str, opts: OpenOptions) -> Result<(OwnedFile, InlinePath), i64> {
     match backend.open(path.as_bytes(), opts) {
@@ -6031,126 +5547,68 @@ fn native_meta_to_linux_stat(m: NativeMetadata) -> LinuxStat {
     }
 }
 
-fn linux_stat_to_statx(st: &LinuxStat) -> LinuxStatx {
-    LinuxStatx {
-        stx_mask: STATX_BASIC_STATS,
-        stx_blksize: st.st_blksize as u32,
-        stx_attributes: 0,
-        stx_nlink: st.st_nlink as u32,
-        stx_uid: st.st_uid,
-        stx_gid: st.st_gid,
-        stx_mode: st.st_mode as u16,
-        __spare0: [0],
-        stx_ino: st.st_ino,
-        stx_size: st.st_size.max(0) as u64,
-        stx_blocks: st.st_blocks.max(0) as u64,
-        stx_attributes_mask: 0,
-        stx_atime: LinuxStatxTimestamp {
-            tv_sec: st.st_atime,
-            tv_nsec: st.st_atime_nsec as u32,
-            __reserved: 0,
-        },
-        stx_btime: LinuxStatxTimestamp {
-            tv_sec: st.st_ctime,
-            tv_nsec: st.st_ctime_nsec as u32,
-            __reserved: 0,
-        },
-        stx_ctime: LinuxStatxTimestamp {
-            tv_sec: st.st_ctime,
-            tv_nsec: st.st_ctime_nsec as u32,
-            __reserved: 0,
-        },
-        stx_mtime: LinuxStatxTimestamp {
-            tv_sec: st.st_mtime,
-            tv_nsec: st.st_mtime_nsec as u32,
-            __reserved: 0,
-        },
-        stx_rdev_major: 0,
-        stx_rdev_minor: 0,
-        stx_dev_major: 0,
-        stx_dev_minor: st.st_dev as u32,
-        stx_mnt_id: 1,
-        stx_dio_mem_align: 0,
-        stx_dio_offset_align: 0,
-        __spare3: [0; 12],
+fn packed_stat(call: impl FnOnce(&mut [u8]) -> i64) -> Result<LinuxStat, i64> {
+    let mut out = [0u8; size_of::<LinuxStat>()];
+    checked(call(&mut out))?;
+    // SAFETY: layout zero encodes a LinuxStat. All fields are integers.
+    Ok(unsafe { ptr::read_unaligned(out.as_ptr().cast::<LinuxStat>()) })
+}
+fn core_meta(st: &LinuxStat) -> LrcStat {
+    LrcStat {
+        dev: st.st_dev,
+        ino: st.st_ino,
+        links: st.st_nlink,
+        mode: st.st_mode,
+        uid: st.st_uid,
+        gid: st.st_gid,
+        rdev: st.st_rdev,
+        size: st.st_size,
+        blksize: st.st_blksize as u64,
+        blocks: st.st_blocks,
+        atime: st.st_atime,
+        ansec: st.st_atime_nsec as u32,
+        mtime: st.st_mtime,
+        mnsec: st.st_mtime_nsec as u32,
+        ctime: st.st_ctime,
+        cnsec: st.st_ctime_nsec as u32,
     }
 }
-
-fn synthetic_char_stat(ino: u64) -> LinuxStat {
-    LinuxStat {
-        st_dev: 2,
-        st_ino: ino,
-        st_nlink: 1,
-        st_mode: S_IFCHR | 0o666,
-        st_uid: LINUX_UID,
-        st_gid: LINUX_GID,
-        st_blksize: 4096,
-        ..Default::default()
+fn file_meta(st: &LinuxStat) -> LfdStat {
+    let m = core_meta(st);
+    LfdStat {
+        dev: m.dev,
+        ino: m.ino,
+        links: m.links,
+        mode: m.mode,
+        uid: m.uid,
+        gid: m.gid,
+        rdev: m.rdev,
+        size: m.size,
+        blksize: m.blksize,
+        blocks: m.blocks,
+        atime: m.atime,
+        ansec: m.ansec,
+        mtime: m.mtime,
+        mnsec: m.mnsec,
+        ctime: m.ctime,
+        cnsec: m.cnsec,
     }
 }
-
-fn synthetic_fifo_stat(ino: u64) -> LinuxStat {
-    LinuxStat {
-        st_dev: 3,
-        st_ino: ino,
-        st_nlink: 1,
-        st_mode: S_IFIFO | 0o600,
-        st_uid: LINUX_UID,
-        st_gid: LINUX_GID,
-        st_blksize: 4096,
-        ..Default::default()
-    }
-}
-
-fn synthetic_memfd_stat(ino: u64, len: usize) -> LinuxStat {
-    LinuxStat {
-        st_dev: 4,
-        st_ino: ino,
-        st_nlink: 1,
-        st_mode: S_IFREG | 0o600,
-        st_uid: LINUX_UID,
-        st_gid: LINUX_GID,
-        st_size: len as i64,
-        st_blksize: 4096,
-        ..Default::default()
-    }
-}
-
-fn synthetic_virtual_reg_stat(ino: u64, len: usize) -> LinuxStat {
-    LinuxStat {
-        st_dev: 4,
-        st_ino: ino,
-        st_nlink: 1,
-        st_mode: S_IFREG | 0o444,
-        st_uid: LINUX_UID,
-        st_gid: LINUX_GID,
-        st_size: len as i64,
-        st_blksize: 4096,
-        ..Default::default()
-    }
+fn write_stat(addr: u64, st: LinuxStat, extended: bool) -> Result<(), i64> {
+    let mut out = [0; 256];
+    let meta = core_meta(&st);
+    let len = if extended {
+        checked(lrc_statx(meta, &mut out))?;
+        size_of::<LinuxStatx>()
+    } else {
+        checked(lrc_stat(CURRENT_ELF_MACHINE, meta, &mut out))?;
+        if CURRENT_ELF_MACHINE == 183 { 128 } else { 144 }
+    };
+    write_user_bytes(addr, &out[..len])
 }
 
 fn check_access_mode(st: &LinuxStat, mode: u32) -> i64 {
-    if mode == F_OK {
-        return 0;
-    }
-    let perm = if st.st_uid == LINUX_UID {
-        (st.st_mode >> 6) & 7
-    } else if st.st_gid == LINUX_GID {
-        (st.st_mode >> 3) & 7
-    } else {
-        st.st_mode & 7
-    };
-    if (mode & R_OK) != 0 && (perm & 4) == 0 {
-        return EACCES;
-    }
-    if (mode & W_OK) != 0 && (perm & 2) == 0 {
-        return EACCES;
-    }
-    if (mode & X_OK) != 0 && (perm & 1) == 0 {
-        return EACCES;
-    }
-    0
+    lfd_access(file_meta(st), mode)
 }
 
 // --- ELF64 Loader ---
@@ -6171,11 +5629,7 @@ fn open_elf_file(backend: &Backend, path: &str) -> Result<OwnedFile, i64> {
         truncate: false,
         directory: false,
         follow_links: true,
-        permissions: CreationPermissions::from(NativePermissions {
-            read: true,
-            write: false,
-            execute: false,
-        }),
+        permissions: CreationPermissions::from(NativePermissions { read: true, write: false, execute: false }),
     };
     match backend.open(path.as_bytes(), opts) {
         Ok(f) => Ok(f),
@@ -6190,12 +5644,7 @@ fn open_elf_file(backend: &Backend, path: &str) -> Result<OwnedFile, i64> {
     }
 }
 
-fn load_elf_file_into_vm(
-    env: &HostEnv,
-    backend: &Backend,
-    vm: &mut VmSpace,
-    path: &str,
-) -> Result<(ElfImage, LoadedElf), i64> {
+fn load_elf_file_into_vm(env: &HostEnv, backend: &Backend, vm: &mut VmSpace, path: &str) -> Result<(ElfImage, LoadedElf), i64> {
     enum ElfSource {
         Ext4(Option<OwnedFile>, Option<Arc<SharedFileBacking>>),
         Tmpfs(Arc<crate::linux_tmpfs::TmpfsFile>),
@@ -6248,9 +5697,9 @@ fn load_elf_file_into_vm(
         let mut got = 0usize;
         while got < hdr_len {
             let n = match &src {
-                ElfSource::Ext4(Some(file), _) => backend
-                    .read_at(file, got as u64, &mut hdr_buf[got..])
-                    .map_err(map_native_err)?,
+                ElfSource::Ext4(Some(file), _) => {
+                    backend.read_at(file, got as u64, &mut hdr_buf[got..]).map_err(map_native_err)?
+                }
                 ElfSource::Ext4(None, _) => return Err(EIO),
                 ElfSource::Tmpfs(f) => crate::linux_tmpfs::Tmpfs::read_at(f, got as u64, &mut hdr_buf[got..]),
             };
@@ -6267,9 +5716,11 @@ fn load_elf_file_into_vm(
         }
     };
 
+    if img.header.e_machine != CURRENT_ELF_MACHINE as u16 {
+        return Err(ENOEXEC);
+    }
     let fixed = !img.is_pie();
-    let allow_huge = img.total_span >= HUGEPAGE_BYTES
-        && (!fixed || (img.min_vaddr % HUGEPAGE_BYTES == 0));
+    let allow_huge = img.total_span >= HUGEPAGE_BYTES && (!fixed || (img.min_vaddr % HUGEPAGE_BYTES == 0));
 
     let page_count = (img.total_span / PAGE_BYTES) as usize;
     let mut page_flags = vec![0u32; page_count];
@@ -6298,7 +5749,7 @@ fn load_elf_file_into_vm(
         )?;
         let mapped_base = vm.regions[idx].base;
         let bias = img.load_bias(mapped_base).ok_or(ENOMEM)?;
-        // Determine which non-writable pages map 1:1 from a single clean PT_LOAD file range.
+        // Determine which non-writable pages map directly from a single clean PT_LOAD file range.
         let mut page_shared_foff: Vec<Option<u64>> = vec![None; page_count];
         for seg in &img.segments {
             if (seg.flags & PF_W) != 0 || seg.file_size == 0 {
@@ -6322,8 +5773,7 @@ fn load_elf_file_into_vm(
                 if page_va_rel < align_down(seg_va_rel, PAGE_BYTES) {
                     continue;
                 }
-                let page_foff = align_down(seg.file_offset, PAGE_BYTES)
-                    + (page_va_rel - align_down(seg_va_rel, PAGE_BYTES));
+                let page_foff = align_down(seg.file_offset, PAGE_BYTES) + (page_va_rel - align_down(seg_va_rel, PAGE_BYTES));
                 // Require the entire 4 KiB page to lie cleanly inside [seg.file_offset, seg_file_end]
                 // (or EOF-padded in SharedFileBacking when seg_file_end == file_len) with no BSS zeroing needed.
                 let covers_full_page = page_va_rel >= seg_va_rel
@@ -6358,9 +5808,7 @@ fn load_elf_file_into_vm(
             }
         }
 
-        let local_mask = crate::arch::runtime::current_cpu_index()
-            .map(|c| 1u64 << c)
-            .unwrap_or(u64::MAX);
+        let local_mask = crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX);
 
         // Commit contiguous shared runs directly as RO/RX (batched in 1 HostMappings lock for small
         // binaries/ld.so <= 512 KiB to avoid 4 startup #PFs per posix_spawn!) and private runs as RW.
@@ -6375,17 +5823,11 @@ fn load_elf_file_into_vm(
             }
             if let Some(foff0) = page_shared_foff[p] {
                 let mut q = p + 1;
-                while q < page_count
-                    && page_flags[q] == f
-                    && page_shared_foff[q] == Some(foff0 + ((q - p) as u64) * PAGE_BYTES)
+                while q < page_count && page_flags[q] == f && page_shared_foff[q] == Some(foff0 + ((q - p) as u64) * PAGE_BYTES)
                 {
                     q += 1;
                 }
-                let access = if (f & PF_X) != 0 {
-                    ReservationAccess::ReadExecute
-                } else {
-                    ReservationAccess::ReadOnly
-                };
+                let access = if (f & PF_X) != 0 { ReservationAccess::ReadExecute } else { ReservationAccess::ReadOnly };
                 let va_off = (p as u64) * PAGE_BYTES;
                 let len = ((q - p) as u64) * PAGE_BYTES;
                 if eager_shared {
@@ -6455,16 +5897,10 @@ fn load_elf_file_into_vm(
             while q < page_count && page_flags[q] == f && page_shared_foff[q].is_none() {
                 q += 1;
             }
-            let access = if (f & PF_X) != 0 {
-                ReservationAccess::ReadExecute
-            } else {
-                ReservationAccess::ReadOnly
-            };
+            let access = if (f & PF_X) != 0 { ReservationAccess::ReadExecute } else { ReservationAccess::ReadOnly };
             let off = (p as u64) * PAGE_BYTES;
             let len = ((q - p) as u64) * PAGE_BYTES;
-            env.host
-                .protect_reserved_masked(&mut vm.regions[idx].res, off, len, access, local_mask)
-                .map_err(|_| ENOMEM)?;
+            env.host.protect_reserved_masked(&mut vm.regions[idx].res, off, len, access, local_mask).map_err(|_| ENOMEM)?;
             subtract_interval(&mut vm.regions[idx].rw_ranges, off, off + len);
             p = q;
         }
@@ -6502,9 +5938,9 @@ fn load_elf_file_into_vm(
             let mut done = 0usize;
             while done < flen {
                 let n = match &src {
-                    ElfSource::Ext4(Some(file), _) => backend
-                        .read_at(file, seg.file_offset + done as u64, &mut dst[done..])
-                        .map_err(map_native_err)?,
+                    ElfSource::Ext4(Some(file), _) => {
+                        backend.read_at(file, seg.file_offset + done as u64, &mut dst[done..]).map_err(map_native_err)?
+                    }
                     ElfSource::Ext4(None, _) => return Err(EIO),
                     ElfSource::Tmpfs(f) => {
                         crate::linux_tmpfs::Tmpfs::read_at(f, seg.file_offset + done as u64, &mut dst[done..])
@@ -6539,12 +5975,8 @@ fn load_elf_file_into_vm(
             let len = ((q - p) as u64) * PAGE_BYTES;
             // Fresh VM not yet exposed to any peer CPU: local-only TLB invalidation
             // avoids all-CPU NMI shootdowns on every process execve().
-            let local_mask = crate::arch::runtime::current_cpu_index()
-                .map(|c| 1u64 << c)
-                .unwrap_or(u64::MAX);
-            env.host
-                .protect_reserved_masked(&mut vm.regions[idx].res, off, len, access, local_mask)
-                .map_err(|_| ENOMEM)?;
+            let local_mask = crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX);
+            env.host.protect_reserved_masked(&mut vm.regions[idx].res, off, len, access, local_mask).map_err(|_| ENOMEM)?;
             subtract_interval(&mut vm.regions[idx].rw_ranges, off, off + len);
         }
         p = q;
@@ -6552,23 +5984,37 @@ fn load_elf_file_into_vm(
 
     let entry = img.runtime_entry(mapped_base).ok_or(EINVAL)?;
     let phdr = img.runtime_phdr(mapped_base).unwrap_or(mapped_base + img.header.e_phoff);
-    let loaded = LoadedElf {
-        mapped_base,
-        entry,
-        phdr,
-        phent: u64::from(img.header.e_phentsize),
-        phnum: u64::from(img.header.e_phnum),
-    };
+    let loaded =
+        LoadedElf { mapped_base, entry, phdr, phent: u64::from(img.header.e_phentsize), phnum: u64::from(img.header.e_phnum) };
     Ok((img, loaded))
 }
 
+fn string_block(strings: &[String]) -> Vec<u8> {
+    strings.iter().flat_map(|s| s.bytes().chain(core::iter::once(0))).collect()
+}
+fn render(mut f: impl FnMut(&mut [u8]) -> i64) -> Result<Vec<u8>, i64> {
+    let size = checked(f(&mut []))? as usize;
+    let mut bytes = vec![0; size];
+    let used = checked(f(&mut bytes))? as usize;
+    bytes.truncate(used);
+    Ok(bytes)
+}
+fn strings(bytes: Vec<u8>) -> Result<Vec<String>, i64> {
+    let all = core::str::from_utf8(&bytes).map_err(|_| EINVAL)?;
+    Ok(all.split_terminator('\0').map(String::from).collect())
+}
+fn arguments(exe: &str, args: &[String], launch: bool) -> Result<Vec<String>, i64> {
+    let block = string_block(args);
+    strings(render(|out| lrc_argv(exe.as_bytes(), &block, launch, out))?)
+}
 fn prepare_fresh_vm_for_exec(
     env: &HostEnv,
     backend: &Backend,
     exe_path: &str,
     cmdline: &[String],
     env_strings: &[String],
-) -> Result<(VmSpace, u64, u64, u64, u64), i64> {
+    ids: [u64; 45],
+) -> Result<(VmSpace, u64, u64, u64, u64, Vec<u8>), i64> {
     let mut vm = VmSpace::new();
     set_scheduler_vm_mask(Some(vm.used_cpus.clone()));
     let (elf_img, main_loaded) = match load_elf_file_into_vm(env, backend, &mut vm, exe_path) {
@@ -6596,9 +6042,7 @@ fn prepare_fresh_vm_for_exec(
     let stack_lazy = is_supported() && LINUX_USER_STACK_BYTES > INITIAL_STACK_COMMIT;
     let stack_idx = if stack_lazy {
         let cur_cpu = crate::arch::runtime::current_cpu_index();
-        let recycled_opt = cur_cpu
-            .and_then(|c| EXEC_STACK_POOLS.get(c))
-            .and_then(|slot| slot.0.lock().pop());
+        let recycled_opt = cur_cpu.and_then(|c| EXEC_STACK_POOLS.get(c)).and_then(|slot| slot.0.lock().pop());
         if let Some(mut recycled) = recycled_opt {
             let commit_off = LINUX_USER_STACK_BYTES - INITIAL_STACK_COMMIT;
             let _ = zero_user_bytes(recycled.base + commit_off, INITIAL_STACK_COMMIT as usize);
@@ -6633,17 +6077,7 @@ fn prepare_fresh_vm_for_exec(
             i
         }
     } else {
-        match vm.map_new_region_opts(
-            env,
-            0,
-            LINUX_USER_STACK_BYTES,
-            PROT_READ | PROT_WRITE,
-            false,
-            false,
-            true,
-            true,
-            false,
-        ) {
+        match vm.map_new_region_opts(env, 0, LINUX_USER_STACK_BYTES, PROT_READ | PROT_WRITE, false, false, true, true, false) {
             Ok(i) => i,
             Err(e) => {
                 vm.retire_all(env);
@@ -6651,37 +6085,65 @@ fn prepare_fresh_vm_for_exec(
             }
         }
     };
+    let vdso = match vm.map_new_region(env, 0, PAGE_BYTES, PROT_READ | PROT_WRITE, false, false, true).and_then(|i| {
+        let addr = vm.regions[i].base;
+        write_user_bytes(addr, aluminos_linux::auxv::VDSO)?;
+        vm.protect(env, addr, PAGE_BYTES, PROT_READ | PROT_EXEC)?;
+        Ok(addr)
+    }) {
+        Ok(addr) => addr,
+        Err(e) => {
+            vm.retire_all(env);
+            return Err(e);
+        }
+    };
     let s_lo = vm.regions[stack_idx].base;
     let s_hi = vm.regions[stack_idx].end();
 
-    let argv_refs: Vec<&str> = cmdline.iter().map(String::as_str).collect();
-    let envp_refs: Vec<&str> = env_strings.iter().map(String::as_str).collect();
-    let mut rand_bytes = [0u8; 16];
-    let _ = backend.entropy(&mut rand_bytes);
-    let built = match auxv::build_initial_stack(&InitialStackSpec {
-        stack_top: s_hi,
-        argv: &argv_refs,
-        envp: &envp_refs,
-        execfn: exe_path,
+    let argv = string_block(cmdline);
+    let envp = string_block(env_strings);
+    let mut random = [0; 16];
+    let spec = LrcExec {
+        top: s_hi,
+        machine: CURRENT_ELF_MACHINE,
         phdr: main_loaded.phdr,
-        phent: main_loaded.phent,
-        phnum: main_loaded.phnum,
+        phent: main_loaded.phent as u64,
+        phnum: main_loaded.phnum as u64,
         entry: main_loaded.entry,
         interp_base,
-        random_bytes: rand_bytes,
+        vdso,
         hwcap: 0x178bfbff,
-    }) {
-        Some(b) => b,
-        None => {
+        uid: ids[0] as u32,
+        euid: ids[1] as u32,
+        gid: ids[3] as u32,
+        egid: ids[4] as u32,
+        secure: 0,
+    };
+    let mut layout = [0; 4];
+    let stack = backend
+        .entropy(&mut random)
+        .map_err(map_native_err)
+        .and_then(|_| render(|out| lrc_stack(spec, &argv, &envp, exe_path.as_bytes(), &random, out, &mut layout)))
+        .and_then(|bytes| {
+            if layout[0] < s_lo {
+                return Err(E2BIG);
+            }
+            write_user_bytes(layout[0], &bytes)?;
+            Ok(bytes[layout[1] as usize..(layout[1] + layout[2]) as usize].to_vec())
+        });
+    let auxv = match stack {
+        Ok(v) => v,
+        Err(e) => {
             vm.retire_all(env);
-            return Err(ENOMEM);
+            return Err(e);
         }
     };
-    if let Err(e) = write_user_bytes(built.initial_sp, &built.bytes) {
+
+    if let Err(e) = vm.init_brk(env) {
         vm.retire_all(env);
         return Err(e);
     }
-    Ok((vm, exec_entry, built.initial_sp, s_lo, s_hi))
+    Ok((vm, exec_entry, layout[0], s_lo, s_hi, auxv))
 }
 
 // --- Clock / Futex helpers ---
@@ -6690,470 +6152,300 @@ fn now_monotonic_ns(env: &HostEnv) -> u64 {
     env.host.now_ns()
 }
 
+fn wall_ns() -> u64 {
+    host_env().map_or(0, |e| {
+        let ts = now_wall_ts(e);
+        (ts.tv_sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec.max(0) as u64)
+    })
+}
+
 fn now_wall_ts(env: &HostEnv) -> LinuxTimespec {
     let mono = env.host.now_ns();
-    if let Some((secs, nanos)) =
-        crate::application_runtime::services().and_then(|s| s.clock.read(mono))
-    {
-        return LinuxTimespec {
-            tv_sec: secs as i64,
-            tv_nsec: i64::from(nanos),
-        };
+    if let Some((secs, nanos)) = crate::application_runtime::services().and_then(|s| s.clock.read(mono)) {
+        return LinuxTimespec { tv_sec: secs as i64, tv_nsec: i64::from(nanos) };
     }
     let base_secs = 1_767_225_600i64 + (mono / 1_000_000_000) as i64;
-    LinuxTimespec {
-        tv_sec: base_secs,
-        tv_nsec: (mono % 1_000_000_000) as i64,
-    }
+    LinuxTimespec { tv_sec: base_secs, tv_nsec: (mono % 1_000_000_000) as i64 }
 }
 
-fn futex_wake_addr(addr: u64, max_wake: usize, bitset: u32) -> i64 {
-    let mut woken_tokens = Vec::new();
-    {
-        let mut bucket = FUTEX_BUCKETS[futex_shard(addr)].lock();
-        if let Some(queue) = bucket.get_mut(&addr) {
-            let mut i = 0;
-            while i < queue.len() && woken_tokens.len() < max_wake {
-                if (queue[i].bitset & bitset) != 0 {
-                    if let Some(w) = queue.remove(i) {
-                        w.woken.store(true, Ordering::Release);
-                        woken_tokens.push(w.token);
-                    }
-                } else {
-                    i += 1;
+fn futex_wake_addr(addr: u64) {
+    lpt_futex_wake(addr, 1, 1, 0);
+    deliver_wakes();
+}
+
+fn sys_futex(
+    tid: i32,
+    slot: Option<usize>,
+    addr: u64,
+    op: u32,
+    value: u32,
+    arg: u64,
+    dest: u64,
+    bits: u32,
+) -> Result<i64, i64> {
+    let cmd = checked(lpt_futex_command(op))?;
+    let rc = match cmd {
+        0 | 9 => {
+            let env = host_env()?;
+            let deadline = if arg == 0 {
+                None
+            } else {
+                let ts = read_user_pod::<LinuxTimespec>(arg)?;
+                let mut out = [0];
+                checked(lpt_deadline(
+                    ts.tv_sec,
+                    ts.tv_nsec,
+                    cmd == 9,
+                    op & FUTEX_CLOCK_REALTIME != 0,
+                    now_monotonic_ns(env),
+                    timespec_ns(now_wall_ts(env))?,
+                    &mut out,
+                ))?;
+                Some(out[0])
+            };
+            let home = crate::browser_smp::homes().current().map_err(|_| EAGAIN)?;
+            let signal = WaitSignal::new().ok_or(ENOMEM)?;
+            let _guard = register_slot_wait_signal(slot, &signal);
+            let ticket = checked(lpt_futex_wait(tid, addr, op, value, user_atomic_u32_load(addr)?, bits))? as u64;
+            let (shard, key) = scheduler_key(ticket);
+            let mut changed = user_atomic_u32_load(addr) != Ok(value);
+            loop {
+                let seen = crate::derpl_bridge::wait_epoch(shard);
+                signal.signaled.store(false, Ordering::SeqCst);
+                let result = lpt_finish_wait(tid, ticket, false, true, changed);
+                if result != 1 {
+                    return Ok(result);
+                }
+                changed = false;
+                let mut park = || match home.wait(&signal.token, deadline, &mut || !signal.signaled.load(Ordering::SeqCst)) {
+                    aluminos_scheduler::WaitResult::TimedOut => 5,
+                    _ => 1,
+                };
+                let result = crate::derpl_bridge::wait_park(shard, key, 0, key, seen, false, &mut park);
+                if result == 4 {
+                    lpt_finish_wait(tid, ticket, false, false, false);
+                    return Err(EAGAIN);
+                }
+                if result == 5 || (result == 3 && park() == 5) {
+                    return Ok(lpt_finish_wait(tid, ticket, true, false, false));
                 }
             }
-            if queue.is_empty() {
-                bucket.remove(&addr);
-            }
         }
-    }
-    let count = woken_tokens.len() as i64;
-    if let Ok(home) = crate::browser_smp::homes().current() {
-        for tok in woken_tokens {
-            let _ = home.wake(&tok, true);
+        1 | 10 => lpt_futex_wake(addr, op, value, bits),
+        3 | 4 => {
+            lpt_futex_requeue(addr, dest, op, value, arg as usize, if cmd == 4 { user_atomic_u32_load(addr)? } else { 0 }, bits)
         }
-    }
-    count
-}
-
-fn futex_wake_pid(pid: i32) {
-    let mut tokens = Vec::new();
-    for shard in &FUTEX_BUCKETS {
-        let mut bucket = shard.lock();
-        let mut empty_addrs = Vec::new();
-        for (&addr, queue) in bucket.iter_mut() {
-            let mut i = 0;
-            while i < queue.len() {
-                if queue[i].pid == pid {
-                    if let Some(w) = queue.remove(i) {
-                        w.woken.store(true, Ordering::Release);
-                        tokens.push(w.token);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if queue.is_empty() {
-                empty_addrs.push(addr);
-            }
-        }
-        for addr in empty_addrs {
-            bucket.remove(&addr);
-        }
-    }
-    wake_wait_tokens(tokens);
-}
-
-fn futex_wake_all() {
-    let mut tokens = Vec::new();
-    for shard in &FUTEX_BUCKETS {
-        let mut bucket = shard.lock();
-        for (_, queue) in bucket.iter_mut() {
-            while let Some(w) = queue.pop_front() {
-                w.woken.store(true, Ordering::Release);
-                tokens.push(w.token);
-            }
-        }
-        bucket.clear();
-    }
-    wake_wait_tokens(tokens);
+        5 => lpt_futex_wake_pair(addr, dest, value, arg as usize, wake_op_word(dest, bits)?),
+        _ => ENOSYS,
+    };
+    deliver_wakes();
+    Ok(rc)
 }
 
 fn sleep_until_ns(proc_ref: &LinuxProcess, cur_slot: Option<usize>, env: &HostEnv, deadline_ns: u64) -> bool {
-    let tok = WaitToken::new().ok().map(Arc::new);
-    if let Some(ref t) = tok {
-        SLEEP_WAITERS.lock().push((proc_ref.pid, t.clone()));
+    let tid = slot_tid(cur_slot);
+    let Some(signal) = WaitSignal::new() else {
+        return true;
+    };
+    let _guard = register_slot_wait_signal(cur_slot, &signal);
+    let ticket = lpt_park(tid, 4, deadline_ns);
+    if ticket <= 0 {
+        return ticket < 0;
     }
-    let mut interrupted = false;
     loop {
-        if proc_ref.exiting.load(Ordering::Acquire) {
-            break;
+        signal.signaled.store(false, Ordering::SeqCst);
+        let done = env.host.now_ns() >= deadline_ns || proc_ref.exiting.load(Ordering::Acquire);
+        let rc = lpt_finish_wait(tid, ticket as u64, false, !done, done);
+        if rc != 1 {
+            return rc == EINTR;
         }
-        if take_thread_intr(cur_slot) {
-            interrupted = true;
-            break;
-        }
-        let now = env.host.now_ns();
-        if now >= deadline_ns {
-            break;
-        }
-        let rem = deadline_ns - now;
-        if rem < 20_000 {
-            core::hint::spin_loop();
-            continue;
-        }
-        if let (Some(t), Ok(home)) = (&tok, crate::browser_smp::homes().current()) {
-            let _wg = register_slot_wait_token(cur_slot, t);
-            if is_thread_intr(cur_slot) {
-                continue;
-            }
-            let _ = home.wait(t, Some(deadline_ns), &mut || {
-                !proc_ref.exiting.load(Ordering::Acquire)
-                    && !is_thread_intr(cur_slot)
-                    && env.host.now_ns() < deadline_ns
-            });
-        } else {
-            core::hint::spin_loop();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            let _ = home.wait(&signal.token, Some(deadline_ns), &mut || !signal.signaled.load(Ordering::SeqCst));
         }
     }
-    if let Some(ref t) = tok {
-        SLEEP_WAITERS
-            .lock()
-            .retain(|(_, cur)| !Arc::ptr_eq(cur, t));
-    }
-    interrupted
 }
 
 // --- Read / Write / Pipe / Open / Stat / Getdents / Mmap ---
 
-fn read_from_pipe(
-    proc_ref: &LinuxProcess,
-    cur_slot: Option<usize>,
-    pipe: &Arc<LinuxPipe>,
-    nonblock: bool,
-    dst_addr: u64,
-    count: usize,
-) -> i64 {
-    loop {
-        if take_thread_intr(cur_slot) {
-            return EINTR;
+fn audio_call(proc: &LinuxProcess, cur: Option<usize>, open: &OpenDesc, id: u32, mut f: impl FnMut(u64) -> i32) -> i64 {
+    io_retry(proc, cur, |now| {
+        if AUDIO_FAILED.load(Ordering::Acquire) {
+            return EIO;
         }
-        let mut st = pipe.state.lock();
-        if !st.buf.is_empty() {
-            let n = st.buf.len().min(count);
-            let mut stack_buf = [0u8; 4096];
-            let write_res = if n <= stack_buf.len() {
-                let (s1, s2) = st.buf.as_slices();
-                let n1 = n.min(s1.len());
-                stack_buf[..n1].copy_from_slice(&s1[..n1]);
-                let n2 = n - n1;
-                if n2 > 0 {
-                    stack_buf[n1..n].copy_from_slice(&s2[..n2]);
-                }
-                st.buf.drain(..n);
-                let toks = pipe.take_waiters_and_bump(&mut st);
-                drop(st);
-                wake_wait_signals(toks);
-                write_user_bytes(dst_addr, &stack_buf[..n])
-            } else {
-                let mut tmp = Vec::with_capacity(n);
-                for _ in 0..n {
-                    if let Some(b) = st.buf.pop_front() {
-                        tmp.push(b);
-                    }
-                }
-                let toks = pipe.take_waiters_and_bump(&mut st);
-                drop(st);
-                wake_wait_signals(toks);
-                write_user_bytes(dst_addr, &tmp)
-            };
-            if write_res.is_err() {
-                return EFAULT;
+        let pcm = laud_pcm(id);
+        let rc = f(if pcm.frame_bytes != 0 && pcm.clock == 0 { wall_ns() } else { now }) as i64;
+        if laud_pending() {
+            if AUDIO_THREAD.load(Ordering::Acquire) == 0 {
+                return EIO;
             }
-            return n as i64;
+            wake_audio();
         }
-        if st.writers == 0 || proc_ref.exiting.load(Ordering::Acquire) {
-            return 0;
-        }
-        if nonblock {
-            return EAGAIN;
-        }
-        let seq = pipe.seq.load(Ordering::SeqCst);
-        drop(st);
-        // Bounded adaptive spin (~2-3 us) avoids ~5 us scheduler park/IPI on active IPC pipes.
-        let mut changed = false;
-        for _ in 0..120u32 {
-            if pipe.seq.load(Ordering::Acquire) != seq
-                || proc_ref.exiting.load(Ordering::Acquire)
-                || is_thread_intr(cur_slot)
-            {
-                changed = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if changed {
-            continue;
-        }
-        let mut st = pipe.state.lock();
-        if !st.buf.is_empty()
-            || st.writers == 0
-            || proc_ref.exiting.load(Ordering::Acquire)
-            || is_thread_intr(cur_slot)
-        {
-            continue;
-        }
-        let (Ok(home), Some(sig)) = (crate::browser_smp::homes().current(), WaitSignal::new()) else {
-            drop(st);
-            core::hint::spin_loop();
-            continue;
-        };
-        st.waiters.push(sig.clone());
-        let seq = pipe.seq.load(Ordering::SeqCst);
-        drop(st);
-        let _wg = register_slot_wait_signal(cur_slot, &sig);
-        if is_thread_intr(cur_slot) {
-            continue;
-        }
-        let _ = home.wait(&sig.token, None, &mut || {
-            pipe.seq.load(Ordering::SeqCst) == seq
-                && !proc_ref.exiting.load(Ordering::Acquire)
-                && !is_thread_intr(cur_slot)
-        });
-    }
+        if rc == EAGAIN && open.status_flags.load(Ordering::Acquire) & O_NONBLOCK == 0 { -512 } else { rc }
+    })
 }
-
-fn write_to_pipe(
-    proc_ref: &LinuxProcess,
-    cur_slot: Option<usize>,
-    pipe: &Arc<LinuxPipe>,
-    nonblock: bool,
-    slice: &[u8],
-) -> i64 {
-    loop {
-        if take_thread_intr(cur_slot) {
-            return EINTR;
+fn sound_ioctl(proc: &LinuxProcess, cur: Option<usize>, open: &OpenDesc, id: u32, op: u32, addr: u64) -> Result<i64, i64> {
+    let len = if op == 0x40044145 { 0 } else { (op >> 16) & 0x3fff };
+    let mut arg = read_user_slice(addr, len as usize)?.to_vec();
+    let word = |i: usize| u64::from_le_bytes(arg[i..i + 8].try_into().unwrap());
+    let (ptr, n) = match op {
+        0x40184150 => {
+            let p = laud_pcm(id);
+            (word(8), word(16).min(p.capacity as u64) as usize * p.frame_bytes as usize)
         }
-        let mut st = pipe.state.lock();
-        if st.readers == 0 {
-            return EPIPE;
-        }
-        let avail = PIPE_CAPACITY.saturating_sub(st.buf.len());
-        if avail > 0 {
-            let n = avail.min(slice.len());
-            st.buf.extend(&slice[..n]);
-            let toks = pipe.take_waiters_and_bump(&mut st);
-            drop(st);
-            wake_wait_signals(toks);
-            return n as i64;
-        }
-        if nonblock {
-            return EAGAIN;
-        }
-        if proc_ref.exiting.load(Ordering::Acquire) || take_thread_intr(cur_slot) {
-            return EINTR;
-        }
-        let (Ok(home), Some(sig)) = (crate::browser_smp::homes().current(), WaitSignal::new()) else {
-            drop(st);
-            core::hint::spin_loop();
-            continue;
-        };
-        st.waiters.push(sig.clone());
-        let seq = pipe.seq.load(Ordering::SeqCst);
-        drop(st);
-        let _wg = register_slot_wait_signal(cur_slot, &sig);
-        if is_thread_intr(cur_slot) {
-            continue;
-        }
-        let _ = home.wait(&sig.token, None, &mut || {
-            pipe.seq.load(Ordering::SeqCst) == seq
-                && !proc_ref.exiting.load(Ordering::Acquire)
-                && !is_thread_intr(cur_slot)
-        });
+        0xc0505510 if word(0) >> 32 != 0 && word(0) as u32 == 0 => (word(16), 64),
+        _ => (0, 0),
+    };
+    let data = user_slice_mut(ptr, n)?;
+    let rc = audio_call(proc, cur, open, id, |now| laud_ioctl(id, op, addr, &mut arg, data, now));
+    if op & 0x80000000 != 0 || op == 0x40184150 {
+        write_user_bytes(addr, &arg)?
     }
+    Ok(rc)
 }
-
 fn sys_read_desc(
     proc_ref: &LinuxProcess,
     cur_slot: Option<usize>,
-    open: &Arc<OpenDesc>,
+    slot: &DescSlot,
     dst_addr: u64,
     count: usize,
     explicit_off: Option<u64>,
 ) -> i64 {
-    if count == 0 {
-        return if matches!(open.kind, DescKind::EventFd(_) | DescKind::TimerFd(_)) { EINVAL } else { 0 };
-    }
-    if !user_addr_ok(dst_addr, count) {
+    let open = &slot.open;
+    if count != 0 && !user_addr_ok(dst_addr, count) {
         return EFAULT;
     }
-    let nonblock = (open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0;
     match &open.kind {
-        DescKind::StdinNull => 0,
-        DescKind::Console { .. } => EBADF,
-        DescKind::Regular(reg) => {
-            if reg.is_dir {
-                return EISDIR;
+        DescKind::Socket(id) => {
+            socket_io(proc_ref, cur_slot, *id, SYS_RECVFROM, [0, dst_addr, count as u64, 0, 0, 0]).unwrap_or_else(|e| e)
+        }
+        DescKind::VirtualDir(_) => EISDIR,
+        DescKind::Audio(id, _) => match user_slice_mut(dst_addr, count) {
+            Ok(data) => audio_call(proc_ref, cur_slot, open, *id, |now| laud_io(*id, true, data, now)),
+            Err(e) => e,
+        },
+        DescKind::Event(event) => match user_slice_mut(dst_addr, count) {
+            Ok(data) => io_retry(proc_ref, cur_slot, |_| {
+                let rc = event.lock().read(data);
+                if rc == EAGAIN && open.status_flags.load(Ordering::Acquire) & O_NONBLOCK == 0 { -512 } else { rc }
+            }),
+            Err(e) => e,
+        },
+        DescKind::Snapshot(_, data) => {
+            let pos = explicit_off.unwrap_or_else(|| slot.position()).min(data.len() as u64) as usize;
+            let n = count.min(data.len() - pos);
+            if write_user_bytes(dst_addr, &data[pos..pos + n]).is_err() {
+                return EFAULT;
             }
-            let Ok(backend) = get_backend() else { return EIO };
-            let off = explicit_off.unwrap_or_else(|| reg.offset.load(Ordering::Acquire));
-            let take = count.min(4 * 1024 * 1024);
-            let slice = match user_slice_mut(dst_addr, take) {
+            if explicit_off.is_none() {
+                lfd_lseek(slot.owner, slot.number, (pos + n) as i64, 0);
+            }
+            n as i64
+        }
+        DescKind::Path(..) | DescKind::Rules(_) => EBADF,
+        DescKind::Managed => {
+            let off = explicit_off.map_or(-1, |v| v as i64);
+            let count = count.min(4 * 1024 * 1024);
+            let mut bytes = vec![0; count];
+            let mut entropy = Vec::new();
+            if slot.kind == 15 {
+                entropy.resize(count, 0);
+                let Ok(backend) = get_backend() else {
+                    return EIO;
+                };
+                if backend.entropy(&mut entropy).is_err() {
+                    return EIO;
+                }
+            }
+            let rc = io_retry(proc_ref, cur_slot, |now| lfd_read(slot.owner, slot.number, off, now, &entropy, &mut bytes));
+            if rc > 0 && slot.kind == 4 {
+                wayland::pump_clipboard();
+            }
+            if rc > 0 && write_user_bytes(dst_addr, &bytes[..rc as usize]).is_err() {
+                return EFAULT;
+            }
+            rc
+        }
+        DescKind::Regular(_) | DescKind::Tmpfs(_) => {
+            let off = explicit_off.unwrap_or_else(|| slot.position());
+            let slice = match user_slice_mut(dst_addr, count.min(4 * 1024 * 1024)) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
             prefault_lazy_slice(slice);
-            match backend.read_at(&reg.file.0, off, slice) {
+            match open.read_at(off, slice) {
                 Ok(n) => {
                     if explicit_off.is_none() {
-                        reg.offset.store(off + n as u64, Ordering::Release);
+                        slot.advance(off + n as u64);
                     }
                     n as i64
                 }
-                Err(e) => map_native_err(e),
+                Err(e) => e,
             }
         }
-        DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
-            crate::linux_tmpfs::TmpfsNode::Dir(_) => EISDIR,
-            crate::linux_tmpfs::TmpfsNode::File(f) => {
-                let off = explicit_off.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
-                let take = count.min(4 * 1024 * 1024);
-                let slice = match user_slice_mut(dst_addr, take) {
-                    Ok(s) => s,
-                    Err(e) => return e,
-                };
-                prefault_lazy_slice(slice);
-                let n = crate::linux_tmpfs::Tmpfs::read_at(f, off, slice);
-                if explicit_off.is_none() {
-                    tmp.offset.store(off + n as u64, Ordering::Release);
-                }
-                n as i64
-            }
-            crate::linux_tmpfs::TmpfsNode::Symlink(_) => EINVAL,
-        },
-        DescKind::MemFd(mf) => {
-            let data = mf.data.lock();
-            let off = explicit_off.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
-            if off >= data.len() {
-                return 0;
-            }
-            let n = (data.len() - off).min(count);
-            if write_user_bytes(dst_addr, &data[off..off + n]).is_err() {
-                return EFAULT;
-            }
-            if explicit_off.is_none() {
-                mf.offset.store((off + n) as u64, Ordering::Release);
-            }
-            n as i64
-        }
-        DescKind::Virtual { kind, data, offset } => match kind {
-            VirtualPath::DevNull => 0,
-            VirtualPath::DevZero => {
-                if zero_user_bytes(dst_addr, count).is_err() {
-                    return EFAULT;
-                }
-                count as i64
-            }
-            VirtualPath::DevUrandom => {
-                let take = count.min(65536);
-                let slice = unsafe { core::slice::from_raw_parts_mut(dst_addr as *mut u8, take) };
-                if let Ok(backend) = get_backend() {
-                    if backend.entropy(slice).is_ok() {
-                        return take as i64;
-                    }
-                }
-                for (i, b) in slice.iter_mut().enumerate() {
-                    *b = ((i * 131 + 17) & 0xff) as u8;
-                }
-                take as i64
-            }
-            _ => {
-                let off = explicit_off.unwrap_or_else(|| offset.load(Ordering::Acquire)) as usize;
-                if off >= data.len() {
-                    return 0;
-                }
-                let n = (data.len() - off).min(count);
-                if write_user_bytes(dst_addr, &data[off..off + n]).is_err() {
-                    return EFAULT;
-                }
-                if explicit_off.is_none() {
-                    offset.store((off + n) as u64, Ordering::Release);
-                }
-                n as i64
-            }
-        },
-        DescKind::PipeRead(pipe) => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            read_from_pipe(proc_ref, cur_slot, pipe, nonblock, dst_addr, count)
-        }
-        DescKind::SocketPair { rx, .. } => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            read_from_pipe(proc_ref, cur_slot, rx, nonblock, dst_addr, count)
-        }
-        DescKind::NetTcp(sock) => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            net_tcp_recv(proc_ref, cur_slot, sock, nonblock, dst_addr, count, 0)
-        }
-        DescKind::NetUdpDns(sock) => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            net_udp_dns_recv(proc_ref, sock, nonblock, dst_addr, count, 0, 0)
-        }
-        DescKind::EventFd(_) | DescKind::TimerFd(_) => {
-            if count < 8 { return EINVAL; }
-            counter_io(proc_ref, cur_slot, open, dst_addr, None, nonblock).unwrap_or_else(|e| e)
-        }
-        DescKind::SignalFd => EAGAIN,
-        DescKind::PipeWrite(_) | DescKind::Epoll => EBADF,
     }
 }
-
 fn sys_write_desc(
     proc_ref: &LinuxProcess,
     cur_slot: Option<usize>,
-    open: &Arc<OpenDesc>,
+    slot: &DescSlot,
     src_addr: u64,
     count: usize,
     explicit_off: Option<u64>,
 ) -> i64 {
-    if count == 0 {
-        return if matches!(open.kind, DescKind::EventFd(_)) { EINVAL } else { 0 };
-    }
-    if !user_addr_ok(src_addr, count) {
+    let open = &slot.open;
+    if count != 0 && !user_addr_ok(src_addr, count) {
         return EFAULT;
     }
-    let nonblock = (open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0;
     match &open.kind {
-        DescKind::Console { is_stderr } => {
-            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
-            if *is_stderr {
-                proc_ref.stderr_buf.lock().push("linux-stderr", slice);
-            } else {
-                proc_ref.stdout_buf.lock().push("linux-stdout", slice);
-            }
-            count as i64
+        DescKind::Socket(id) => {
+            socket_io(proc_ref, cur_slot, *id, SYS_SENDTO, [0, src_addr, count as u64, 0, 0, 0]).unwrap_or_else(|e| e)
         }
-        DescKind::Virtual { kind: VirtualPath::DevNull | VirtualPath::DevZero, .. } => count as i64,
+        DescKind::VirtualDir(_) => EISDIR,
+        DescKind::Audio(id, _) => match user_slice_mut(src_addr, count) {
+            Ok(data) => audio_call(proc_ref, cur_slot, open, *id, |now| laud_io(*id, false, data, now)),
+            Err(e) => e,
+        },
+        DescKind::Event(_) => EINVAL,
+        DescKind::Snapshot(path, _) => {
+            if path != "/proc/self/oom_score_adj" || open.status_flags.load(Ordering::Acquire) & 3 == 0 {
+                return EBADF;
+            }
+            let Ok(data) = read_user_slice(src_addr, count) else { return EFAULT };
+            let Some(score) = core::str::from_utf8(data).ok().and_then(|v| v.trim().parse().ok()) else { return EINVAL };
+            let rc = lrc_oom_score_adj(&mut *proc_ref.credentials.lock(), score);
+            if rc < 0 { rc } else { count as i64 }
+        }
+        DescKind::Path(..) | DescKind::Rules(_) => EBADF,
+        DescKind::Managed => {
+            let off = explicit_off.map_or(-1, |v| v as i64);
+            let count = count.min(4 * 1024 * 1024);
+            let bytes = match input_bytes(src_addr, count as u64) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let rc = io_retry(proc_ref, cur_slot, |_| lfd_write(slot.owner, slot.number, off, bytes));
+            if rc > 0 && slot.kind == 5 {
+                wayland::pump_clipboard();
+            }
+            if matches!(slot.kind, 2 | 3) {
+                drain_console(slot.owner, false);
+            }
+            rc
+        }
         DescKind::Regular(reg) => {
             if reg.is_dir {
                 return EISDIR;
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             let append = (open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
             let pos = if let Some(off) = explicit_off {
                 WritePosition::At(off)
             } else if append {
                 WritePosition::Append
             } else {
-                WritePosition::At(reg.offset.load(Ordering::Acquire))
+                WritePosition::At(slot.position())
             };
             let take = count.min(4 * 1024 * 1024);
             let slice = match read_user_slice(src_addr, take) {
@@ -7165,7 +6457,7 @@ fn sys_write_desc(
                 Ok(res) => {
                     evict_shared_ro_for_file(backend, &reg.file.0);
                     if explicit_off.is_none() {
-                        reg.offset.store(res.next, Ordering::Release);
+                        slot.advance(res.next);
                     }
                     res.bytes as i64
                 }
@@ -7181,97 +6473,114 @@ fn sys_write_desc(
                     Err(e) => return e,
                 };
                 prefault_lazy_slice(slice);
-                let append = explicit_off.is_none()
-                    && (open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
-                let off = explicit_off.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
-                let now_ns = host_env().map_or(0, |e| {
-                    let ts = now_wall_ts(e);
-                    (ts.tv_sec.max(0) as u64)
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(ts.tv_nsec.max(0) as u64)
-                });
-                let (written, next_off) =
-                    crate::linux_tmpfs::global().write_at(f, off, slice, append, now_ns);
+                let append = explicit_off.is_none() && (open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
+                let off = explicit_off.unwrap_or_else(|| slot.position());
+                let now_ns = wall_ns();
+                let (written, next_off) = crate::linux_tmpfs::global().write_at(f, off, slice, append, now_ns);
                 if SHARED_RO_COUNT.load(Ordering::Relaxed) != 0 {
                     evict_shared_ro_inode(f.ino | (1u64 << 63));
                 }
                 if explicit_off.is_none() {
-                    tmp.offset.store(next_off, Ordering::Release);
+                    slot.advance(next_off);
                 }
                 written as i64
             }
             crate::linux_tmpfs::TmpfsNode::Symlink(_) => EINVAL,
         },
-        DescKind::MemFd(mf) => {
-            let slice = match read_user_slice(src_addr, count) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let mut data = mf.data.lock();
-            let off = explicit_off.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
-            let end = off.saturating_add(slice.len());
-            if end > data.len() {
-                data.resize(end, 0);
-            }
-            data[off..end].copy_from_slice(slice);
-            if explicit_off.is_none() {
-                mf.offset.store(end as u64, Ordering::Release);
-            }
-            slice.len() as i64
-        }
-        DescKind::PipeWrite(pipe) => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            let slice = match read_user_slice(src_addr, count) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            write_to_pipe(proc_ref, cur_slot, pipe, nonblock, slice)
-        }
-        DescKind::SocketPair { tx, .. } => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
-            write_to_pipe(proc_ref, cur_slot, tx, nonblock, slice)
-        }
-        DescKind::NetTcp(sock) => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
-            net_tcp_send(proc_ref, cur_slot, sock, nonblock, slice)
-        }
-        DescKind::NetUdpDns(sock) => {
-            if explicit_off.is_some() {
-                return ESPIPE;
-            }
-            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
-            net_udp_dns_send(sock, slice, None)
-        }
-        DescKind::EventFd(_) => {
-            if count != 8 { return EINVAL; }
-            let Ok(add) = read_user_pod::<u64>(src_addr) else { return EFAULT };
-            counter_io(proc_ref, cur_slot, open, 0, Some(add), nonblock).unwrap_or_else(|e| e)
-        }
-        _ => EBADF,
     }
 }
-
-fn sys_openat(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, mode: u32) -> i64 {
-    let cloexec = (flags & O_CLOEXEC) != 0;
-    // Support unnamed O_TMPFILE directly as an anonymous in-memory MemFd (fast, zero-unlink).
-    if (flags & O_TMPFILE) == O_TMPFILE {
-        let open = Arc::new(OpenDesc {
-            kind: DescKind::MemFd(Arc::new(LinuxMemFd {
-                data: spin::Mutex::new(Vec::new()),
-                offset: AtomicU64::new(0),
-            })),
-            status_flags: AtomicU32::new(O_RDWR),
-        });
-        return proc_ref.descs.alloc(open, cloexec) as i64;
+fn landlock(proc: &LinuxProcess, tid: i32, nr: u64, a: u64, b: u64, c: u64, d: u64) -> Result<i64, i64> {
+    if nr == 444 {
+        if b > PAGE_BYTES {
+            return Err(E2BIG);
+        }
+        let mut rules = vec![0; 2];
+        if b == 0 && a != 0 {
+            return Err(EINVAL);
+        }
+        let result = checked(lrc_ruleset(input_bytes(a, b)?, c as u32, &mut rules))?;
+        if result != 0 {
+            return Ok(result);
+        }
+        return Ok(proc.descs.alloc(
+            Arc::new(OpenDesc { kind: DescKind::Rules(spin::Mutex::new(rules)), status_flags: AtomicU32::new(O_RDWR) }),
+            true,
+        ) as i64);
     }
+    let slot = proc.get_desc(a as i32)?;
+    let DescKind::Rules(rules) = &slot.open.kind else {
+        return Err(-77);
+    };
+    if nr == 446 {
+        let rules = rules.lock();
+        let mut policies = POLICIES.lock();
+        let policy = policies.entry(tid).or_default();
+        let mut layer = policy.domain.to_vec();
+        layer.resize(layer.len().max(1) + rules.len(), 0);
+        let nnp = lpt_prctl_task(tid, 39, 0, &mut []) == 1;
+        checked(lrc_restrict_self(&mut layer, &rules, b as u32, nnp))?;
+        policy.domain = layer.into();
+        return Ok(0);
+    }
+    let rights = read_user_pod::<u64>(c)?;
+    let st = stat_for_desc(proc, read_user_pod(c.checked_add(8).ok_or(EFAULT)?)?)?;
+    let mut rules = rules.lock();
+    let len = rules.len();
+    rules.resize(len + 3, 0);
+    let rc = lrc_add_rule(&mut rules, b as u32, d as u32, st.st_dev, st.st_ino, st.st_mode & S_IFMT == S_IFDIR, rights);
+    if rc < 0 {
+        rules.truncate(len)
+    }
+    checked(rc)
+}
+fn parent_dir(path: &str) -> &str {
+    &path[..lrc_parent_len(path.as_bytes())]
+}
+
+fn fs_check(proc: &LinuxProcess, tid: i32, mut path: &str, rights: u64) -> Result<(), i64> {
+    if policy(tid).domain.is_empty() {
+        return Ok(());
+    }
+    let mut chain = Vec::new();
+    loop {
+        let st = path_stat(proc, path, false)?;
+        if st.st_mode & S_IFMT == S_IFLNK {
+            let target = path_stat(proc, path, true)?;
+            chain.extend_from_slice(&[target.st_dev, target.st_ino]);
+            break;
+        }
+        chain.extend_from_slice(&[st.st_dev, st.st_ino]);
+        if path == "/" {
+            break;
+        }
+        path = parent_dir(path);
+    }
+    checked(lrc_fs_access(&policy(tid).domain, rights, &chain))?;
+    Ok(())
+}
+
+fn fs_open(proc: &LinuxProcess, tid: i32, path: &str, flags: u32) -> Result<(), i64> {
+    if policy(tid).domain.is_empty() {
+        return Ok(());
+    }
+    let (dir, missing) = match path_stat(proc, path, true) {
+        Ok(st) => (st.st_mode & S_IFMT == S_IFDIR, false),
+        Err(ENOENT) if flags & O_CREAT != 0 && path_stat(proc, path, false).is_err() => (false, true),
+        Err(e) => return Err(e),
+    };
+    let rights = checked(lrc_open_rights(flags, dir, missing))?;
+    fs_check(proc, tid, if missing { parent_dir(path) } else { path }, rights as u64)
+}
+fn fs_move(proc: &LinuxProcess, tid: i32, old: &str, new: &str, rename: bool) -> Result<(), i64> {
+    if policy(tid).domain.is_empty() {
+        return Ok(());
+    }
+    let rights = checked(lrc_move_rights(path_stat(proc, old, false)?.st_mode, rename, parent_dir(old) == parent_dir(new)))?;
+    fs_check(proc, tid, parent_dir(new), rights as u64)
+}
+
+fn sys_openat(tid: i32, proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, mode: u32) -> i64 {
+    let cloexec = (flags & O_CLOEXEC) != 0;
     let raw_buf = match read_user_cstr_buf(path_ptr, 4096) {
         Ok(s) => s,
         Err(e) => return e,
@@ -7282,74 +6591,68 @@ fn sys_openat(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, 
     };
     let norm = norm_buf.as_str();
 
-    if let Some(vpath) = classify_virtual_path(norm) {
-        let cpu_count = crate::browser_smp::homes().cpu_count().clamp(1, 64) as u32;
-        if let VirtualPath::SysCpuItemDir(c)
-        | VirtualPath::SysCpuTopologyDir(c)
-        | VirtualPath::SysCpuTopologyCoreId(c)
-        | VirtualPath::SysCpuTopologyPackageId(c)
-        | VirtualPath::SysCpuTopologyThreadSiblings(c)
-        | VirtualPath::SysCpuTopologyCoreSiblings(c) = vpath
-        {
-            if c >= cpu_count {
-                return ENOENT;
-            }
+    if flags & O_PATH != 0 {
+        let st = match path_stat(proc_ref, norm, flags & O_NOFOLLOW == 0) {
+            Ok(st) => st,
+            Err(e) => return e,
+        };
+        if flags & O_DIRECTORY != 0 && st.st_mode & S_IFMT != S_IFDIR {
+            return ENOTDIR;
         }
-        if let VirtualPath::ProcSelfFd(target_num) = vpath {
-            return proc_ref.descs.dup(target_num, 0, cloexec);
-        }
-        if matches!(vpath, VirtualPath::DevTty) {
-            let open = Arc::new(OpenDesc {
-                kind: DescKind::Console { is_stderr: false },
-                status_flags: AtomicU32::new(flags),
-            });
-            return proc_ref.descs.alloc(open, cloexec) as i64;
-        }
-        let data = proc_ref.build_virtual_bytes(&vpath);
-        let open = Arc::new(OpenDesc {
-            kind: DescKind::Virtual {
-                kind: vpath,
-                data,
-                offset: AtomicU64::new(0),
-            },
-            status_flags: AtomicU32::new(flags),
-        });
-        return proc_ref.descs.alloc(open, cloexec) as i64;
+        return proc_ref.descs.alloc(
+            Arc::new(OpenDesc {
+                kind: DescKind::Path(String::from(norm), st),
+                status_flags: AtomicU32::new(flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW)),
+            }),
+            cloexec,
+        ) as i64;
     }
-
+    if let Err(e) = fs_open(proc_ref, tid, norm, flags) {
+        return e;
+    }
+    if flags & O_TMPFILE == O_TMPFILE {
+        match path_stat(proc_ref, norm, true) {
+            Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
+            Ok(_) => return ENOTDIR,
+            Err(e) => return e,
+        }
+        return lfd_open_virtual(proc_ref.pid, norm.as_bytes(), flags, LfdContext::default(), &[], &[], &[]);
+    }
+    if is_virtual(norm) {
+        return virtual_file(proc_ref, norm, flags, None).unwrap_or_else(|e| e);
+    }
+    let created = flags & O_CREAT != 0 && path_stat(proc_ref, norm, false).err() == Some(ENOENT);
+    let publish = |open| {
+        let number = proc_ref.descs.alloc(open, cloexec);
+        if number >= 0 && created {
+            file_event(norm, 256, 0);
+        }
+        number as i64
+    };
     if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
-        let effective_mode = mode & !proc_ref.umask_val.load(Ordering::Relaxed);
-        let now_ns = host_env().map_or(0, |e| {
-            let ts = now_wall_ts(e);
-            (ts.tv_sec.max(0) as u64)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(ts.tv_nsec.max(0) as u64)
-        });
+        let effective_mode = mode & !(proc_ref.credentials.lock()[6] as u32);
+        let now_ns = wall_ns();
         let node = match crate::linux_tmpfs::global().open(rel, flags, effective_mode, now_ns) {
             Ok(n) => n,
             Err(e) => return e,
         };
         let open = Arc::new(OpenDesc {
-            kind: DescKind::Tmpfs(OpenTmpfs {
-                node,
-                path: InlinePath::from_str(norm),
-                offset: AtomicU64::new(0),
-                dir_snap: spin::Mutex::new(None),
-                dir_idx: AtomicUsize::new(0),
-            }),
+            kind: DescKind::Tmpfs(OpenTmpfs { node, path: InlinePath::from_str(norm), dir_snap: spin::Mutex::new(None) }),
             status_flags: AtomicU32::new(flags & !O_CLOEXEC),
         });
-        return proc_ref.descs.alloc(open, cloexec) as i64;
+        return publish(open);
     }
 
-    let Ok(backend) = get_backend() else { return EIO };
+    let Ok(backend) = get_backend() else {
+        return EIO;
+    };
     let acc_bits = flags & O_ACCMODE;
     let access = match acc_bits {
         O_WRONLY => FileAccess::Write,
         O_RDWR => FileAccess::ReadWrite,
         _ => FileAccess::Read,
     };
-    let effective_mode = mode & !proc_ref.umask_val.load(Ordering::Relaxed);
+    let effective_mode = mode & !(proc_ref.credentials.lock()[6] as u32);
     let perms = CreationPermissions {
         owner: NativePermissions {
             read: (effective_mode & 0o400) != 0 || (flags & O_CREAT) == 0 || access.readable(),
@@ -7387,9 +6690,7 @@ fn sys_openat(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, 
             return e;
         }
     };
-    let is_dir = file
-        .opened_is_dir()
-        .unwrap_or_else(|| backend.file_kind(&file).map_or(false, |k| k == FileKind::Directory));
+    let is_dir = file.opened_is_dir().unwrap_or_else(|| backend.file_kind(&file).map_or(false, |k| k == FileKind::Directory));
     if (flags & O_DIRECTORY) != 0 && !is_dir {
         return ENOTDIR;
     }
@@ -7401,46 +6702,25 @@ fn sys_openat(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, 
             is_dir,
             read_only,
             shared_file: spin::Mutex::new(None),
-            offset: AtomicU64::new(0),
             dir_snap: spin::Mutex::new(None),
-            dir_idx: AtomicUsize::new(0),
         }),
         status_flags: AtomicU32::new(flags & !O_CLOEXEC),
     });
-    proc_ref.descs.alloc(open, cloexec) as i64
+    publish(open)
 }
 
 fn stat_for_desc(proc_ref: &LinuxProcess, num: i32) -> Result<LinuxStat, i64> {
-    let slot = proc_ref.get_desc(num)?;
+    stat_for_slot(proc_ref, &proc_ref.get_desc(num)?)
+}
+
+fn stat_for_slot(proc_ref: &LinuxProcess, slot: &DescSlot) -> Result<LinuxStat, i64> {
     match &slot.open.kind {
-        DescKind::StdinNull => Ok(synthetic_char_stat(10)),
-        DescKind::Console { is_stderr } => Ok(synthetic_char_stat(if *is_stderr { 12 } else { 11 })),
-        DescKind::PipeRead(_) | DescKind::PipeWrite(_) | DescKind::SocketPair { .. }
-        | DescKind::NetTcp(_) | DescKind::NetUdpDns(_) => {
-            Ok(synthetic_fifo_stat(20 + num as u64))
-        }
-        DescKind::EventFd(_) | DescKind::TimerFd(_) | DescKind::SignalFd | DescKind::Epoll => {
-            Ok(synthetic_char_stat(100 + num as u64))
-        }
-        DescKind::MemFd(mf) => Ok(synthetic_memfd_stat(200 + num as u64, mf.data.lock().len())),
-        DescKind::Virtual { kind, data, .. } => match kind {
-            VirtualPath::DevNull | VirtualPath::DevZero | VirtualPath::DevUrandom | VirtualPath::DevTty => {
-                Ok(synthetic_char_stat(30))
-            }
-            VirtualPath::SysCpuDir
-            | VirtualPath::SysCpuItemDir(_)
-            | VirtualPath::SysCpuTopologyDir(_) => Ok(LinuxStat {
-                st_dev: 2,
-                st_ino: 45,
-                st_nlink: 2,
-                st_mode: S_IFDIR | 0o555,
-                st_uid: LINUX_UID,
-                st_gid: LINUX_GID,
-                st_blksize: 4096,
-                ..Default::default()
-            }),
-            _ => Ok(synthetic_virtual_reg_stat(40, data.len())),
-        },
+        DescKind::Socket(_)
+        | DescKind::Managed
+        | DescKind::VirtualDir(_)
+        | DescKind::Audio(..)
+        | DescKind::Event(_)
+        | DescKind::Snapshot(..) => packed_stat(|out| lfd_fstat(slot.owner, slot.number, 0, out)),
         DescKind::Regular(reg) => {
             let backend = get_backend()?;
             let m = backend.metadata(&reg.file.0).map_err(map_native_err)?;
@@ -7449,6 +6729,8 @@ fn stat_for_desc(proc_ref: &LinuxProcess, num: i32) -> Result<LinuxStat, i64> {
             Ok(st)
         }
         DescKind::Tmpfs(tmp) => Ok(tmp.node.stat()),
+        DescKind::Path(_, st) => Ok(*st),
+        DescKind::Rules(_) => Err(EINVAL),
     }
 }
 
@@ -7464,124 +6746,105 @@ fn stat_for_at(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, at_flags: i
         return stat_for_desc(proc_ref, dir_num);
     }
     let norm_buf = proc_ref.resolve_path_buf(dir_num, raw_buf)?;
-    let norm = norm_buf.as_str();
-    if let Some(vpath) = classify_virtual_path(norm) {
-        let cpu_count = crate::browser_smp::homes().cpu_count().clamp(1, 64) as u32;
-        if let VirtualPath::SysCpuItemDir(c)
-        | VirtualPath::SysCpuTopologyDir(c)
-        | VirtualPath::SysCpuTopologyCoreId(c)
-        | VirtualPath::SysCpuTopologyPackageId(c)
-        | VirtualPath::SysCpuTopologyThreadSiblings(c)
-        | VirtualPath::SysCpuTopologyCoreSiblings(c) = vpath
-        {
-            if c >= cpu_count {
-                return Err(ENOENT);
-            }
-        }
-        return match vpath {
-            VirtualPath::DevNull | VirtualPath::DevZero | VirtualPath::DevUrandom | VirtualPath::DevTty => {
-                Ok(synthetic_char_stat(30))
-            }
-            VirtualPath::ProcSelfFd(n) => stat_for_desc(proc_ref, n),
-            VirtualPath::SysCpuDir
-            | VirtualPath::SysCpuItemDir(_)
-            | VirtualPath::SysCpuTopologyDir(_) => Ok(LinuxStat {
-                st_dev: 2,
-                st_ino: 45,
-                st_nlink: 2,
-                st_mode: S_IFDIR | 0o555,
-                st_uid: LINUX_UID,
-                st_gid: LINUX_GID,
-                st_blksize: 4096,
-                ..Default::default()
-            }),
-            other => {
-                let data = proc_ref.build_virtual_bytes(&other);
-                Ok(synthetic_virtual_reg_stat(40, data.len()))
-            }
-        };
+    path_stat(proc_ref, norm_buf.as_str(), (at_flags & AT_SYMLINK_NOFOLLOW) == 0)
+}
+
+fn path_stat(proc_ref: &LinuxProcess, norm: &str, follow: bool) -> Result<LinuxStat, i64> {
+    if is_virtual(norm) {
+        return packed_stat(|out| virtual_file(proc_ref, norm, 0, Some(out)).unwrap_or_else(|e| e));
     }
-    if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
-        let follow = (at_flags & AT_SYMLINK_NOFOLLOW) == 0;
+    if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(norm) {
         return crate::linux_tmpfs::global().stat(rel, follow);
     }
     let backend = get_backend()?;
-    let follow = (at_flags & AT_SYMLINK_NOFOLLOW) == 0;
-    let m = path_metadata_with_overlay(backend, &norm, follow)?;
+    let m = path_metadata_with_overlay(backend, norm, follow)?;
     let mut st = native_meta_to_linux_stat(m);
-    proc_ref.stabilize_stat_ino(&norm, &mut st);
+    proc_ref.stabilize_stat_ino(norm, &mut st);
     Ok(st)
+}
+
+fn virtual_dents(pid: i32, path: &str, start: usize, out: &mut [u8]) -> Result<i64, i64> {
+    if path == "/dev/snd" {
+        let mut used = 0;
+        for (i, (name, minor)) in [(".", 0), ("..", 0)].into_iter().chain(SOUND).enumerate().skip(start) {
+            let rc = lrc_dirent64(
+                116 * 256 + minor,
+                i as u64 + 1,
+                if i < 2 { DT_DIR } else { DT_CHR },
+                name.as_bytes(),
+                &mut out[used..],
+            );
+            if rc == EINVAL && used > 0 {
+                break;
+            }
+            used += checked(rc)? as usize;
+        }
+        return Ok(used as i64);
+    }
+    let mut ids = Vec::new();
+    if matches!(path, "/proc/self/fd" | "/dev/fd" | "/proc/self/task" | "/proc/self/fdinfo") {
+        let mut numbers = vec![0; MAX_THREADS];
+        let n = checked(if path == "/proc/self/task" {
+            lpt_list_tids(pid, &mut numbers)
+        } else {
+            lfd_list_fds(pid, &mut numbers)
+        })?;
+        ids.extend(numbers.into_iter().take(n as usize).map(|v| v as u64));
+    }
+    let n = checked(lrc_virtual_dents(path.as_bytes(), cpus(), &ids, start, out))?;
+    if path == "/dev" && n == 0 && start > 0 && lrc_virtual_dents(b"/dev", cpus(), &[], start - 1, &mut [0; 64]) > 0 {
+        return checked(lrc_dirent64(lrc_ino_hash(b"/dev/snd"), start as u64 + 1, DT_DIR, b"snd", out));
+    }
+    Ok(n)
 }
 
 fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) -> i64 {
     if count < 24 {
         return EINVAL;
     }
-    if !user_addr_ok(dirp, count) {
-        return EFAULT;
-    }
+
     let slot = match proc_ref.get_desc(num) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    if let DescKind::Virtual { kind, offset, .. } = &slot.open.kind {
-        let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
-        let entries: Vec<DirEntrySnap> = match kind {
-            VirtualPath::SysCpuDir => {
-                let mut v = Vec::with_capacity(cpus + 5);
-                v.push(DirEntrySnap { ino: 45, d_type: DT_DIR, name: b".".to_vec() });
-                v.push(DirEntrySnap { ino: 44, d_type: DT_DIR, name: b"..".to_vec() });
-                v.push(DirEntrySnap { ino: 46, d_type: DT_REG, name: b"online".to_vec() });
-                v.push(DirEntrySnap { ino: 47, d_type: DT_REG, name: b"possible".to_vec() });
-                v.push(DirEntrySnap { ino: 48, d_type: DT_REG, name: b"present".to_vec() });
-                for c in 0..cpus {
-                    v.push(DirEntrySnap {
-                        ino: 100 + c as u64,
-                        d_type: DT_DIR,
-                        name: format!("cpu{c}").into_bytes(),
-                    });
-                }
-                v
-            }
-            VirtualPath::SysCpuItemDir(c) if (*c as usize) < cpus => vec![
-                DirEntrySnap { ino: 100 + u64::from(*c), d_type: DT_DIR, name: b".".to_vec() },
-                DirEntrySnap { ino: 45, d_type: DT_DIR, name: b"..".to_vec() },
-                DirEntrySnap { ino: 200 + u64::from(*c), d_type: DT_DIR, name: b"topology".to_vec() },
-            ],
-            VirtualPath::SysCpuTopologyDir(c) if (*c as usize) < cpus => vec![
-                DirEntrySnap { ino: 200 + u64::from(*c), d_type: DT_DIR, name: b".".to_vec() },
-                DirEntrySnap { ino: 100 + u64::from(*c), d_type: DT_DIR, name: b"..".to_vec() },
-                DirEntrySnap { ino: 300 + u64::from(*c), d_type: DT_REG, name: b"core_id".to_vec() },
-                DirEntrySnap { ino: 400 + u64::from(*c), d_type: DT_REG, name: b"physical_package_id".to_vec() },
-                DirEntrySnap { ino: 500 + u64::from(*c), d_type: DT_REG, name: b"thread_siblings_list".to_vec() },
-                DirEntrySnap { ino: 600 + u64::from(*c), d_type: DT_REG, name: b"core_siblings_list".to_vec() },
-            ],
-            _ => return ENOTDIR,
-        };
-        let mut idx = offset.load(Ordering::Acquire) as usize;
-        let mut written = 0usize;
-        let out_slice = match user_slice_mut(dirp, count) {
-            Ok(s) => s,
+    let Ok(out) = user_slice_mut(dirp, count.min(4 * 1024 * 1024)) else { return EFAULT };
+    let idx = slot.position() as usize;
+    if let DescKind::VirtualDir(path) = &slot.open.kind {
+        let n = match virtual_dents(proc_ref.pid, path, idx, out) {
+            Ok(n) => n,
             Err(e) => return e,
         };
-        while idx < entries.len() {
-            let e = &entries[idx];
-            match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
-                Some(n) => {
-                    written += n;
-                    idx += 1;
-                }
-                None => {
-                    if written == 0 {
-                        return EINVAL;
-                    }
-                    break;
-                }
+        let mut p = 0;
+        let mut next = idx as u64;
+        while p < n as usize {
+            next = u64::from_le_bytes(out[p + 8..p + 16].try_into().unwrap());
+            p += u16::from_le_bytes([out[p + 16], out[p + 17]]) as usize;
+        }
+        if n > 0 {
+            let rc = lfd_lseek(slot.owner, slot.number, next as i64, 0);
+            if rc < 0 {
+                return rc;
             }
         }
-        offset.store(idx as u64, Ordering::Release);
-        return written as i64;
+        return n;
     }
+    if !matches!(slot.open.kind, DescKind::Regular(_) | DescKind::Tmpfs(_)) {
+        return ENOTDIR;
+    }
+    let mut next = idx;
+    let mut used = 0;
+    let mut add = |ino, ty, name: &[u8]| {
+        let rc = lrc_dirent64(ino, next as u64 + 1, ty, name, &mut out[used..]);
+        if rc > 0 {
+            used += rc as usize;
+            next += 1;
+            Ok(true)
+        } else if used != 0 {
+            Ok(false)
+        } else {
+            Err(rc)
+        }
+    };
     if let DescKind::Tmpfs(tmp) = &slot.open.kind {
         let crate::linux_tmpfs::TmpfsNode::Dir(ref dir) = *tmp.node else {
             return ENOTDIR;
@@ -7591,156 +6854,103 @@ fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) ->
             let raw_entries = crate::linux_tmpfs::Tmpfs::readdir(dir);
             let entries = raw_entries
                 .into_iter()
-                .map(|(ino, d_type, name)| DirEntrySnap {
-                    ino,
-                    d_type,
-                    name: name.into_bytes(),
-                })
+                .map(|(ino, d_type, name)| DirEntrySnap { ino, d_type, name: name.into_bytes() })
                 .collect();
             *snap_guard = Some(entries);
         }
         let entries = snap_guard.as_ref().unwrap();
-        let mut idx = tmp.dir_idx.load(Ordering::Acquire);
-        let mut written = 0usize;
-        let out_slice = match user_slice_mut(dirp, count) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        while idx < entries.len() {
-            let e = &entries[idx];
-            match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
-                Some(n) => {
-                    written += n;
-                    idx += 1;
-                }
-                None => {
-                    if written == 0 {
-                        return EINVAL;
-                    }
-                    break;
-                }
+        for e in entries.iter().skip(idx) {
+            match add(e.ino, e.d_type, &e.name) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return e,
             }
         }
-        tmp.dir_idx.store(idx, Ordering::Release);
-        return written as i64;
     }
-    let DescKind::Regular(reg) = &slot.open.kind else {
-        return ENOTDIR;
-    };
-    if !reg.is_dir {
-        return ENOTDIR;
-    }
-    let mut snap_guard = reg.dir_snap.lock();
-    if snap_guard.is_none() {
-        let cached = reg
-            .file
-            .0
-            .opened_inode()
-            .filter(|&ino| {
-                !crate::file_cache::is_virtual_inode(ino)
-                    && !crate::vfs_cache::has_virtual_children(crate::file_cache::ROOT_MOUNT, ino)
-            })
-            .and_then(|ino| crate::vfs_cache::get_dir(crate::file_cache::ROOT_MOUNT, ino));
-        if let Some(arc) = cached {
-            *snap_guard = Some(RegularDirSnap::Cached(arc));
-        } else {
-            let Ok(backend) = get_backend() else { return EIO };
-            let snap = match backend.snapshot_directory(&reg.file.0) {
-                Ok(s) => s,
-                Err(e) => return map_native_err(e),
-            };
-            let after_cached = reg
+    if let DescKind::Regular(reg) = &slot.open.kind {
+        if !reg.is_dir {
+            return ENOTDIR;
+        }
+        let mut snap_guard = reg.dir_snap.lock();
+        if snap_guard.is_none() {
+            let cached = reg
                 .file
                 .0
                 .opened_inode()
+                .filter(|&ino| {
+                    !crate::file_cache::is_virtual_inode(ino)
+                        && !crate::vfs_cache::has_virtual_children(crate::file_cache::ROOT_MOUNT, ino)
+                })
                 .and_then(|ino| crate::vfs_cache::get_dir(crate::file_cache::ROOT_MOUNT, ino));
-            if let Some(arc) = after_cached {
+            if let Some(arc) = cached {
                 *snap_guard = Some(RegularDirSnap::Cached(arc));
             } else {
-                let mut entries = Vec::with_capacity(snap.len());
-                for i in 0..snap.len() {
-                    if let Some(e) = snap.entry(i) {
-                        let d_type = match e.kind {
-                            FileKind::Regular => DT_REG,
-                            FileKind::Directory => DT_DIR,
-                            FileKind::Symlink => DT_LNK,
-                            FileKind::Diagnostic | FileKind::Null => DT_CHR,
-                        };
-                        entries.push(DirEntrySnap {
-                            ino: e.object.max(1),
-                            d_type,
-                            name: e.name.to_vec(),
-                        });
-                    }
-                }
-                *snap_guard = Some(RegularDirSnap::Fallback(entries));
-            }
-        }
-    }
-    let snap = snap_guard.as_ref().unwrap();
-    let mut idx = reg.dir_idx.load(Ordering::Acquire);
-    let mut written = 0usize;
-    let out_slice = match user_slice_mut(dirp, count) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    match snap {
-        RegularDirSnap::Cached(entries) => {
-            while idx < entries.len() {
-                let e = &entries[idx];
-                let d_type = match e.kind {
-                    crate::vfs_cache::EntryKind::Regular => DT_REG,
-                    crate::vfs_cache::EntryKind::Directory => DT_DIR,
-                    crate::vfs_cache::EntryKind::Symlink => DT_LNK,
+                let Ok(backend) = get_backend() else {
+                    return EIO;
                 };
-                match encode_dirent64(
-                    &mut out_slice[written..],
-                    u64::from(e.inode.max(1)),
-                    (idx + 1) as i64,
-                    d_type,
-                    e.name.as_bytes(),
-                ) {
-                    Some(n) => {
-                        written += n;
-                        idx += 1;
-                    }
-                    None => {
-                        if written == 0 {
-                            return EINVAL;
+                let snap = match backend.snapshot_directory(&reg.file.0) {
+                    Ok(s) => s,
+                    Err(e) => return map_native_err(e),
+                };
+                let after_cached =
+                    reg.file.0.opened_inode().and_then(|ino| crate::vfs_cache::get_dir(crate::file_cache::ROOT_MOUNT, ino));
+                if let Some(arc) = after_cached {
+                    *snap_guard = Some(RegularDirSnap::Cached(arc));
+                } else {
+                    let mut entries = Vec::with_capacity(snap.len());
+                    for i in 0..snap.len() {
+                        if let Some(e) = snap.entry(i) {
+                            let d_type = match e.kind {
+                                FileKind::Regular => DT_REG,
+                                FileKind::Directory => DT_DIR,
+                                FileKind::Symlink => DT_LNK,
+                                FileKind::Diagnostic | FileKind::Null => DT_CHR,
+                            };
+                            entries.push(DirEntrySnap { ino: e.object.max(1), d_type, name: e.name.to_vec() });
                         }
-                        break;
                     }
+                    *snap_guard = Some(RegularDirSnap::Fallback(entries));
                 }
             }
         }
-        RegularDirSnap::Fallback(entries) => {
-            while idx < entries.len() {
-                let e = &entries[idx];
-                match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
-                    Some(n) => {
-                        written += n;
-                        idx += 1;
+        let snap = snap_guard.as_ref().unwrap();
+
+        match snap {
+            RegularDirSnap::Cached(entries) => {
+                for e in entries.iter().skip(idx) {
+                    let d_type = match e.kind {
+                        crate::vfs_cache::EntryKind::Regular => DT_REG,
+                        crate::vfs_cache::EntryKind::Directory => DT_DIR,
+                        crate::vfs_cache::EntryKind::Symlink => DT_LNK,
+                    };
+
+                    match add(u64::from(e.inode.max(1)), d_type, e.name.as_bytes()) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => return e,
                     }
-                    None => {
-                        if written == 0 {
-                            return EINVAL;
-                        }
-                        break;
+                }
+            }
+            RegularDirSnap::Fallback(entries) => {
+                for e in entries.iter().skip(idx) {
+                    match add(e.ino, e.d_type, &e.name) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => return e,
                     }
                 }
             }
         }
     }
-    reg.dir_idx.store(idx, Ordering::Release);
-    written as i64
+    if used != 0 {
+        let rc = lfd_lseek(slot.owner, slot.number, next as i64, 0);
+        if rc < 0 {
+            return rc;
+        }
+    }
+    used as i64
 }
-
-fn read_file_exact_at(
-    backend: &Backend,
-    reg: &OpenRegular,
-    offset: u64,
-    len: usize,
-) -> Option<Vec<u8>> {
+fn read_file_exact_at(backend: &Backend, reg: &OpenRegular, offset: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let mut done = 0usize;
     while done < len {
@@ -7773,9 +6983,7 @@ fn maybe_record_libc_environ(
     }
     let cached = {
         let g = LIBC_SYM_CACHE.lock();
-        g.as_ref()
-            .filter(|e| e.path == reg.path.as_str())
-            .map(|e| (e.environ_vaddr, e.fork_pair))
+        g.as_ref().filter(|e| e.path == reg.path.as_str()).map(|e| (e.environ_vaddr, e.fork_pair))
     };
     let (environ_vaddr, fork_pair) = if let Some(hit) = cached {
         hit
@@ -7808,20 +7016,15 @@ fn maybe_record_libc_environ(
             return;
         };
         let env_v = find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__environ");
-        let fork_v =
-            find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__fork")
-                .or_else(|| find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"fork"));
-        let raw_fork_v =
-            find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"_Fork");
+        let fork_v = find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__fork")
+            .or_else(|| find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"fork"));
+        let raw_fork_v = find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"_Fork");
         let fpair = match (fork_v, raw_fork_v) {
             (Some(fv), Some(rfv)) if fv != rfv => Some((fv, rfv)),
             _ => None,
         };
-        *LIBC_SYM_CACHE.lock() = Some(LibcSymCacheEntry {
-            path: reg.path.to_string_owned(),
-            environ_vaddr: env_v,
-            fork_pair: fpair,
-        });
+        *LIBC_SYM_CACHE.lock() =
+            Some(LibcSymCacheEntry { path: reg.path.to_string_owned(), environ_vaddr: env_v, fork_pair: fpair });
         (env_v, fpair)
     };
     if let Some(vaddr) = environ_vaddr {
@@ -7847,9 +7050,6 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
     if ranges.is_empty() {
         return Ok(());
     }
-    let Ok(backend) = get_backend() else {
-        return Err(EIO);
-    };
     for (va_lo, va_hi, region_base, backing) in ranges {
         let len = va_hi.saturating_sub(*va_lo);
         if len == 0 {
@@ -7863,10 +7063,8 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
                 if file.is_dir {
                     continue;
                 }
-                let file_size = backend
-                    .metadata(&file.file.0)
-                    .map(|m| m.length)
-                    .map_err(map_native_err)?;
+                let backend = get_backend()?;
+                let file_size = backend.metadata(&file.file.0).map(|m| m.length).map_err(map_native_err)?;
                 let f_start = file_offset.saturating_add(va_lo.saturating_sub(*region_base));
                 if f_start >= file_size {
                     continue;
@@ -7876,9 +7074,7 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
                 while done < total {
                     let take = (total - done).min(4 * 1024 * 1024) as usize;
                     let slice = read_user_slice(va_lo.saturating_add(done), take)?;
-                    let res = backend
-                        .write(&file.file.0, WritePosition::At(f_start + done), slice)
-                        .map_err(map_native_err)?;
+                    let res = backend.write(&file.file.0, WritePosition::At(f_start + done), slice).map_err(map_native_err)?;
                     if res.bytes == 0 {
                         break;
                     }
@@ -7886,14 +7082,8 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
                 }
             }
             SharedBacking::MemFd { memfd, file_offset, .. } => {
-                let mut data = memfd.data.lock();
-                let f_start = file_offset.saturating_add(va_lo.saturating_sub(*region_base)) as usize;
-                if f_start >= data.len() {
-                    continue;
-                }
-                let total = (len as usize).min(data.len() - f_start);
-                let slice = read_user_slice(*va_lo, total)?;
-                data[f_start..f_start + total].copy_from_slice(slice);
+                let start = file_offset.saturating_add(va_lo.saturating_sub(*region_base)) as usize;
+                checked(lfd_memfd_flush(memfd.owner, memfd.id, start, read_user_slice(*va_lo, len as usize)?))?;
             }
             SharedBacking::Tmpfs { file, file_offset, .. } => {
                 let file_len = file.len();
@@ -7903,12 +7093,7 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
                 }
                 let total = len.min(file_len - f_start) as usize;
                 let slice = read_user_slice(*va_lo, total)?;
-                let now_ns = host_env().map_or(0, |e| {
-                    let ts = now_wall_ts(e);
-                    (ts.tv_sec.max(0) as u64)
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(ts.tv_nsec.max(0) as u64)
-                });
+                let now_ns = wall_ns();
                 let _ = crate::linux_tmpfs::global().write_at(file, f_start, slice, false, now_ns);
             }
         }
@@ -7929,17 +7114,24 @@ fn attach_shared_ro_unique(proc_ref: &LinuxProcess, mapping: Arc<SharedRoMapping
     if vm.shared_ro_regions.iter().any(|(s, e, _)| *s < end && *e > base) {
         return None;
     }
+    vm.record_map(LvmMap {
+        addr: base,
+        len: mapping.len,
+        id: region_id(),
+        flags: MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+        kind: 4,
+        object: base,
+        prot: PROT_READ,
+        file_len: mapping.len,
+        offset: 0,
+    })
+    .ok()?;
     vm.shared_ro_regions.push((base, end, mapping));
+
     Some(base as i64)
 }
 
-fn try_shared_ro_mmap(
-    env: &HostEnv,
-    proc_ref: &LinuxProcess,
-    reg: &OpenRegular,
-    offset: u64,
-    aligned_len: u64,
-) -> Option<i64> {
+fn try_shared_ro_mmap(env: &HostEnv, proc_ref: &LinuxProcess, reg: &OpenRegular, offset: u64, aligned_len: u64) -> Option<i64> {
     if aligned_len > VA_CACHE_HUGE_ENTRY_MAX || reg.is_dir {
         return None;
     }
@@ -7963,12 +7155,8 @@ fn try_shared_ro_mmap(
     // overlays their .text/.data segments in-place with MAP_FIXED. Check SHARED_FILE_BACKINGS
     // first to avoid an ext4 read_at() on every hot .so load (libc.so, libLLVM.so, elf_so_load_32m).
     if offset == 0 && meta.length >= 20 {
-        let sf_key = SharedFileKey {
-            ino: key.ino,
-            file_len: key.file_len,
-            mtime_sec: key.mtime_sec,
-            mtime_nsec: key.mtime_nsec,
-        };
+        let sf_key =
+            SharedFileKey { ino: key.ino, file_len: key.file_len, mtime_sec: key.mtime_sec, mtime_nsec: key.mtime_nsec };
         let mut hdr = [0u8; 20];
         let mut got_hdr = false;
         let mut cached_sf: Option<Arc<SharedFileBacking>> = None;
@@ -8005,11 +7193,7 @@ fn try_shared_ro_mmap(
         return attach_shared_ro_unique(proc_ref, existing);
     }
 
-    let align = if aligned_len >= HUGEPAGE_BYTES {
-        HUGEPAGE_BYTES
-    } else {
-        PAGE_BYTES
-    };
+    let align = if aligned_len >= HUGEPAGE_BYTES { HUGEPAGE_BYTES } else { PAGE_BYTES };
     let res = env
         .host
         .reserve_owned(aligned_len, align)
@@ -8056,23 +7240,13 @@ fn try_shared_ro_mmap(
     }
 
     // Brand-new VA not yet published to any other CPU: local-only TLB flush suffices.
-    let local_mask = crate::arch::runtime::current_cpu_index()
-        .map(|c| 1u64 << c)
-        .unwrap_or(u64::MAX);
-    if env
-        .host
-        .protect_reserved_masked(&mut region.res, 0, aligned_len, ReservationAccess::ReadOnly, local_mask)
-        .is_err()
-    {
+    let local_mask = crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX);
+    if env.host.protect_reserved_masked(&mut region.res, 0, aligned_len, ReservationAccess::ReadOnly, local_mask).is_err() {
         retire_region(env, region);
         return None;
     }
 
-    let mapping = Arc::new(SharedRoMapping {
-        base,
-        len: aligned_len,
-        res: spin::Mutex::new(Some(region.res)),
-    });
+    let mapping = Arc::new(SharedRoMapping { base, len: aligned_len, res: spin::Mutex::new(Some(region.res)) });
     let chosen = if va_cache_has_headroom(env, aligned_len) {
         let mut evicted: Vec<Arc<SharedRoMapping>> = Vec::new();
         let shard_cap = (SHARED_RO_MAX_ENTRIES / SHARED_RO_SHARDS).max(32);
@@ -8083,10 +7257,8 @@ fn try_shared_ro_mmap(
                 prev.clone()
             } else {
                 if map.len() >= shard_cap {
-                    let stale: Vec<SharedRoKey> = map
-                        .iter()
-                        .filter_map(|(&k, v)| (Arc::strong_count(v) == 1).then_some(k))
-                        .collect();
+                    let stale: Vec<SharedRoKey> =
+                        map.iter().filter_map(|(&k, v)| (Arc::strong_count(v) == 1).then_some(k)).collect();
                     let mut removed = 0usize;
                     for k in stale {
                         if let Some(v) = map.remove(&k) {
@@ -8128,14 +7300,8 @@ fn try_shared_ro_mmap_tmpfs(
     }
     let file_len = file.len();
     let cgen = file.content_gen.load(Ordering::Acquire);
-    let key = SharedRoKey {
-        ino: file.ino | (1u64 << 63),
-        file_len,
-        mtime_sec: cgen as i64,
-        mtime_nsec: 0,
-        offset,
-        aligned_len,
-    };
+    let key =
+        SharedRoKey { ino: file.ino | (1u64 << 63), file_len, mtime_sec: cgen as i64, mtime_nsec: 0, offset, aligned_len };
     if let Some(existing) = shared_ro_shard(key.ino).read().get(&key).cloned() {
         return attach_shared_ro_unique(proc_ref, existing);
     }
@@ -8160,11 +7326,7 @@ fn try_shared_ro_mmap_tmpfs(
         drop(_load_slot);
         return attach_shared_ro_unique(proc_ref, existing);
     }
-    let align = if aligned_len >= HUGEPAGE_BYTES {
-        HUGEPAGE_BYTES
-    } else {
-        PAGE_BYTES
-    };
+    let align = if aligned_len >= HUGEPAGE_BYTES { HUGEPAGE_BYTES } else { PAGE_BYTES };
     let res = env
         .host
         .reserve_owned(aligned_len, align)
@@ -8203,22 +7365,12 @@ fn try_shared_ro_mmap_tmpfs(
         retire_region(env, region);
         return None;
     }
-    let local_mask = crate::arch::runtime::current_cpu_index()
-        .map(|c| 1u64 << c)
-        .unwrap_or(u64::MAX);
-    if env
-        .host
-        .protect_reserved_masked(&mut region.res, 0, aligned_len, ReservationAccess::ReadOnly, local_mask)
-        .is_err()
-    {
+    let local_mask = crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX);
+    if env.host.protect_reserved_masked(&mut region.res, 0, aligned_len, ReservationAccess::ReadOnly, local_mask).is_err() {
         retire_region(env, region);
         return None;
     }
-    let mapping = Arc::new(SharedRoMapping {
-        base,
-        len: aligned_len,
-        res: spin::Mutex::new(Some(region.res)),
-    });
+    let mapping = Arc::new(SharedRoMapping { base, len: aligned_len, res: spin::Mutex::new(Some(region.res)) });
     let chosen = if va_cache_has_headroom(env, aligned_len) {
         let mut evicted: Vec<Arc<SharedRoMapping>> = Vec::new();
         let shard_cap = (SHARED_RO_MAX_ENTRIES / SHARED_RO_SHARDS).max(32);
@@ -8229,10 +7381,8 @@ fn try_shared_ro_mmap_tmpfs(
                 prev.clone()
             } else {
                 if map.len() >= shard_cap {
-                    let stale: Vec<SharedRoKey> = map
-                        .iter()
-                        .filter_map(|(&k, v)| (Arc::strong_count(v) == 1).then_some(k))
-                        .collect();
+                    let stale: Vec<SharedRoKey> =
+                        map.iter().filter_map(|(&k, v)| (Arc::strong_count(v) == 1).then_some(k)).collect();
                     let mut removed = 0usize;
                     for k in stale {
                         if let Some(v) = map.remove(&k) {
@@ -8260,16 +7410,82 @@ fn try_shared_ro_mmap_tmpfs(
     };
     attach_shared_ro_unique(proc_ref, chosen)
 }
+fn remap(proc: &LinuxProcess, addr: u64, old: u64, size: u64, flags: u32, dest: u64) -> Result<i64, i64> {
+    let env = host_env()?;
+    let vm_arc = proc.current_vm();
+    let mut vm = vm_arc.write();
+    let id = vm.id;
+    let before = align_up(old, PAGE_BYTES).ok_or(EINVAL)?;
+    let len = align_up(size, PAGE_BYTES).ok_or(ENOMEM)?;
+    if len == 0 || before == 0 || flags > 3 || addr % PAGE_BYTES != 0 {
+        return Err(EINVAL);
+    }
+    let mut source = LvmRun::default();
+    checked(lvm_find(id, addr, &mut source)).map_err(|_| EFAULT)?;
+    let fixed = flags & 2 != 0;
+    let new_id = region_id();
+    if !fixed && len <= before {
+        let edit = VmEdit::begin(id, lvm_mremap(id, addr, old, size, flags, dest, new_id))?;
+        let detached = if before > len { vm.unmap_detach(env, addr + len, before - len)? } else { Vec::new() };
+        edit.accept()?;
+        drop(vm);
+        retire_regions_deferred(env, detached);
+        return Ok(addr as i64);
+    }
+    if fixed && flags & MREMAP_MAYMOVE == 0 {
+        return Err(EINVAL);
+    }
+    let grow = flags & MREMAP_MAYMOVE == 0;
+    let base = if grow { addr.checked_add(before).ok_or(EINVAL)? } else { dest };
+    let bytes = if grow { len - before } else { len };
+    let index = vm.map_new_region_opts(
+        env,
+        base,
+        bytes,
+        PROT_READ | PROT_WRITE,
+        grow || fixed,
+        source.huge,
+        source.kind == 0,
+        true,
+        false,
+    )?;
+    let va = vm.regions[index].base;
+    let target = if grow { addr } else { va };
+    let mut apply = || {
+        let planned = checked(lvm_mremap(id, addr, old, size, if grow { 0 } else { 3 }, target, new_id))?;
+        let edit = VmEdit(id);
+        if planned as u64 != target {
+            return Err(ENOMEM);
+        }
+        if !grow {
+            let count = old.min(size);
+            if source.kind != 0 {
+                vm.ensure_lazy_committed(env, addr, count)?;
+            }
+            for (lo, hi) in vm.collect_committed_subranges(addr, count) {
+                write_user_bytes(va + (lo - addr), read_user_slice(lo, (hi - lo) as usize)?)?;
+            }
+            if let Some(i) = vm.find_containing_idx(addr, before) {
+                vm.regions[index].shared_backing = vm.regions[i].shared_backing.clone();
+            }
+        }
+        if source.prot != PROT_READ | PROT_WRITE {
+            vm.protect(env, va, bytes, source.prot)?;
+        }
+        let detached = if grow { Vec::new() } else { vm.unmap_detach(env, addr, before)? };
+        edit.accept()?;
+        Ok(detached)
+    };
+    let (rc, detached) = match apply() {
+        Ok(retired) => (Ok(target as i64), retired),
+        Err(e) => (Err(e), vm.unmap_detach(env, va, bytes).unwrap_or_default()),
+    };
+    drop(vm);
+    retire_regions_deferred(env, detached);
+    rc
+}
 
-fn sys_mmap(
-    proc_ref: &LinuxProcess,
-    addr: u64,
-    length: u64,
-    prot: u32,
-    flags: u32,
-    num: i32,
-    offset: u64,
-) -> i64 {
+fn sys_mmap(proc_ref: &LinuxProcess, addr: u64, length: u64, prot: u32, flags: u32, num: i32, offset: u64) -> i64 {
     if length == 0 || (offset & (PAGE_BYTES - 1)) != 0 {
         return EINVAL;
     }
@@ -8280,12 +7496,18 @@ fn sys_mmap(
     };
     let fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
     let anon = (flags & MAP_ANONYMOUS) != 0;
+    if prot > 7 || !matches!(flags & 3, MAP_PRIVATE | MAP_SHARED) {
+        return EINVAL;
+    }
+    if !anon && offset.checked_add(aligned_len).is_none() {
+        return EOVERFLOW;
+    }
 
     enum MmapBacking {
         None,
         Regular(Arc<OpenDesc>),
         Tmpfs(Arc<crate::linux_tmpfs::TmpfsFile>),
-        MemFd(Arc<LinuxMemFd>),
+        MemFd(Arc<MemMapping>),
     }
     let (backing, open_status_flags) = if !anon {
         let slot = match proc_ref.get_desc(num) {
@@ -8299,7 +7521,18 @@ fn sys_mmap(
                 crate::linux_tmpfs::TmpfsNode::File(f) => MmapBacking::Tmpfs(f.clone()),
                 _ => return ENODEV,
             },
-            DescKind::MemFd(m) => MmapBacking::MemFd(m.clone()),
+            DescKind::Managed if slot.kind == 10 => {
+                let id = lfd_memfd_map(slot.owner, slot.number, flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0);
+                if id < 0 {
+                    return id;
+                }
+                MmapBacking::MemFd(Arc::new(MemMapping {
+                    identity: slot.identity,
+                    owner: slot.owner,
+                    id,
+                    _lease: slot.lease.clone(),
+                }))
+            }
             _ => return ENODEV,
         };
         (b, st_flags)
@@ -8308,11 +7541,7 @@ fn sys_mmap(
     };
 
     // Stage 2/4c: cross-process zero-copy RO file mapping cache in SAS (ext4 + tmpfs .rmeta/.rlib).
-    if !fixed
-        && !anon
-        && prot == PROT_READ
-        && ((flags & MAP_SHARED) == 0 || (open_status_flags & O_ACCMODE) == O_RDONLY)
-    {
+    if !fixed && !anon && prot == PROT_READ && ((flags & MAP_SHARED) == 0 || (open_status_flags & O_ACCMODE) == O_RDONLY) {
         match backing {
             MmapBacking::Regular(ref desc) => {
                 if let Some(reg) = desc.as_regular() {
@@ -8340,70 +7569,54 @@ fn sys_mmap(
     // Stage 4/5: pre-resolve immutable SharedFileBacking for MAP_PRIVATE regular & tmpfs files >= 16 KiB
     // (covers libLLVM.so, librustc_driver.so, libc.so, proc-macro .so in /tmp, elf_so_load_32m) outside vm lock.
     let sf_t0 = env.host.now_ns();
-    let shared_file: Option<Arc<SharedFileBacking>> = if !anon
-        && (flags & MAP_SHARED) == 0
-        && prot != PROT_NONE
-        && is_supported()
-    {
-        match &backing {
-            MmapBacking::Regular(desc) => {
-                if let Some(reg) = desc.as_regular() {
-                    if reg.read_only {
-                        let cached = reg.shared_file.lock().clone();
-                        if let Some(opt) = cached {
-                            opt
+    let shared_file: Option<Arc<SharedFileBacking>> =
+        if !anon && (flags & MAP_SHARED) == 0 && prot != PROT_NONE && is_supported() {
+            match &backing {
+                MmapBacking::Regular(desc) => {
+                    if let Some(reg) = desc.as_regular() {
+                        if reg.read_only {
+                            let cached = reg.shared_file.lock().clone();
+                            if let Some(opt) = cached {
+                                opt
+                            } else if let Ok(backend) = get_backend() {
+                                let loaded = backend.metadata(&reg.file.0).ok().and_then(|meta| {
+                                    get_or_load_shared_file_backing(env, backend, reg.path.as_str(), &reg.file.0, &meta)
+                                });
+                                *reg.shared_file.lock() = Some(loaded.clone());
+                                loaded
+                            } else {
+                                None
+                            }
                         } else if let Ok(backend) = get_backend() {
-                            let loaded = backend
-                                .metadata(&reg.file.0)
-                                .ok()
-                                .and_then(|meta| get_or_load_shared_file_backing(env, backend, reg.path.as_str(), &reg.file.0, &meta));
-                            *reg.shared_file.lock() = Some(loaded.clone());
-                            loaded
+                            backend.metadata(&reg.file.0).ok().and_then(|meta| {
+                                get_or_load_shared_file_backing(env, backend, reg.path.as_str(), &reg.file.0, &meta)
+                            })
                         } else {
                             None
                         }
-                    } else if let Ok(backend) = get_backend() {
-                        backend
-                            .metadata(&reg.file.0)
-                            .ok()
-                            .and_then(|meta| get_or_load_shared_file_backing(env, backend, reg.path.as_str(), &reg.file.0, &meta))
                     } else {
                         None
                     }
-                } else {
-                    None
                 }
-            }
-            MmapBacking::Tmpfs(file) => get_or_load_shared_file_backing_tmpfs(env, file),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    prof_add(PROF_MMAP_SF_LOAD_NS, env.host.now_ns().saturating_sub(sf_t0));
-    let shared_writable: Option<SharedBacking> =
-        if !anon && (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 {
-            match &backing {
-                MmapBacking::Regular(r) => Some(SharedBacking::Regular {
-                    file: r.clone(),
-                    file_offset: offset,
-                    mapped_len: length,
-                }),
-                MmapBacking::Tmpfs(f) => Some(SharedBacking::Tmpfs {
-                    file: f.clone(),
-                    file_offset: offset,
-                    mapped_len: length,
-                }),
-                MmapBacking::MemFd(m) => Some(SharedBacking::MemFd {
-                    memfd: m.clone(),
-                    file_offset: offset,
-                    mapped_len: length,
-                }),
-                MmapBacking::None => None,
+                MmapBacking::Tmpfs(file) => get_or_load_shared_file_backing_tmpfs(env, file),
+                _ => None,
             }
         } else {
             None
         };
+    prof_add(PROF_MMAP_SF_LOAD_NS, env.host.now_ns().saturating_sub(sf_t0));
+    let shared_writable: Option<SharedBacking> = if !anon && (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 {
+        match &backing {
+            MmapBacking::Regular(r) => {
+                Some(SharedBacking::Regular { file: r.clone(), file_offset: offset, mapped_len: length })
+            }
+            MmapBacking::Tmpfs(f) => Some(SharedBacking::Tmpfs { file: f.clone(), file_offset: offset, mapped_len: length }),
+            MmapBacking::MemFd(m) => Some(SharedBacking::MemFd { memfd: m.clone(), file_offset: offset, mapped_len: length }),
+            MmapBacking::None => None,
+        }
+    } else {
+        None
+    };
     let mut skip_backing_read = false;
     let mut already_exec_protected = false;
 
@@ -8411,10 +7624,13 @@ fn sys_mmap(
     let mapped_va: u64 = {
         let mut vm = vm_arc.write();
         let used_cpus = vm.used_cpus.clone();
-        if fixed && (addr & (PAGE_BYTES - 1)) != 0 {
-            return EINVAL;
-        }
         if fixed {
+            // Validate the entire target before replacing any existing pages.
+            let probe = LvmMap { addr, len: length, id: region_id(), flags: flags | MAP_ANONYMOUS, prot, ..Default::default() };
+            match VmEdit::begin(vm.id, lvm_mmap(vm.id, probe)) {
+                Ok(edit) => drop(edit),
+                Err(e) => return e,
+            }
             if let Some(idx) = vm.find_containing_idx(addr, aligned_len) {
                 let region = &mut vm.regions[idx];
                 let off = addr - region.base;
@@ -8431,10 +7647,7 @@ fn sys_mmap(
                     // if matching RO/RX offset).
                     let sf = shared_file.as_ref().unwrap();
                     let access = prot_to_access(prot);
-                    let any_committed = region
-                        .committed
-                        .iter()
-                        .any(|&(cs, ce)| ce > off && cs < off + aligned_len);
+                    let any_committed = region.committed.iter().any(|&(cs, ce)| ce > off && cs < off + aligned_len);
                     if !any_committed {
                         region.source_file = None;
                         region.add_lazy_file_slice(off, off + aligned_len, sf.clone(), offset, access);
@@ -8468,7 +7681,13 @@ fn sys_mmap(
                         } else if !is_interval_covered(&region.rw_ranges, off, off + aligned_len) {
                             if env
                                 .host
-                                .protect_reserved_dynamic(&mut region.res, off, aligned_len, ReservationAccess::ReadWrite, &used_cpus)
+                                .protect_reserved_dynamic(
+                                    &mut region.res,
+                                    off,
+                                    aligned_len,
+                                    ReservationAccess::ReadWrite,
+                                    &used_cpus,
+                                )
                                 .is_err()
                             {
                                 return ENOMEM;
@@ -8489,10 +7708,7 @@ fn sys_mmap(
                     // prior committed subranges and arm lazy demand paging in O(1) instead
                     // of eagerly allocating and zeroing hundreds of MiB under vm.write().
                     region.source_file = None;
-                    let any_committed = region
-                        .committed
-                        .iter()
-                        .any(|&(cs, ce)| ce > off && cs < off + aligned_len);
+                    let any_committed = region.committed.iter().any(|&(cs, ce)| ce > off && cs < off + aligned_len);
                     if any_committed {
                         if region.decommit_range_dynamic(env, off, off + aligned_len, &used_cpus).is_err() {
                             return ENOMEM;
@@ -8512,14 +7728,10 @@ fn sys_mmap(
                     let allow_huge = aligned_len >= HUGEPAGE_BYTES;
                     if let Err(e) = region.ensure_committed_mode(env, off, aligned_len, allow_huge, zero_before) {
                         if e == ENOMEM {
-                            let freed = vm
-                                .drain_va_caches(env)
-                                .saturating_add(reclaim_memory_on_pressure(env));
+                            let freed = vm.drain_va_caches(env).saturating_add(reclaim_memory_on_pressure(env));
                             let region = &mut vm.regions[idx];
                             if freed == 0
-                                || region
-                                    .ensure_committed_mode(env, off, aligned_len, allow_huge, zero_before)
-                                    .is_err()
+                                || region.ensure_committed_mode(env, off, aligned_len, allow_huge, zero_before).is_err()
                             {
                                 return ENOMEM;
                             }
@@ -8531,7 +7743,13 @@ fn sys_mmap(
                     if !is_interval_covered(&region.rw_ranges, off, off + aligned_len) {
                         if env
                             .host
-                            .protect_reserved_dynamic(&mut region.res, off, aligned_len, ReservationAccess::ReadWrite, &used_cpus)
+                            .protect_reserved_dynamic(
+                                &mut region.res,
+                                off,
+                                aligned_len,
+                                ReservationAccess::ReadWrite,
+                                &used_cpus,
+                            )
                             .is_err()
                         {
                             return ENOMEM;
@@ -8547,10 +7765,7 @@ fn sys_mmap(
                     if anon && is_supported() {
                         // MAP_FIXED|MAP_ANONYMOUS|PROT_NONE (allocator decommit): release
                         // committed physical frames back to the frame pool cleanly.
-                        let any_committed = region
-                            .committed
-                            .iter()
-                            .any(|&(cs, ce)| ce > off && cs < off + aligned_len);
+                        let any_committed = region.committed.iter().any(|&(cs, ce)| ce > off && cs < off + aligned_len);
                         if any_committed {
                             if region.decommit_range_dynamic(env, off, off + aligned_len, &used_cpus).is_err() {
                                 return ENOMEM;
@@ -8590,6 +7805,33 @@ fn sys_mmap(
                 }
                 vm.regions[idx].base
             }
+        } else if let MmapBacking::MemFd(m) = &backing
+            && flags & MAP_SHARED != 0
+            && prot != PROT_NONE
+            && prot & PROT_EXEC == 0
+        {
+            drop(vm);
+            let Ok(res) = env.host.reserve_owned(aligned_len, PAGE_BYTES) else {
+                return ENOMEM;
+            };
+            let mut region = VmRegion::new(res, false);
+            match m.share(env, &mut region, offset, prot) {
+                Ok(true) => skip_backing_read = true,
+                Ok(false) => {
+                    if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, false, true) {
+                        retire_region(env, region);
+                        return e;
+                    }
+                }
+                Err(e) => {
+                    retire_region(env, region);
+                    return e;
+                }
+            }
+            region.shared_backing = shared_writable;
+            let base = region.base;
+            vm_arc.write().regions.push(region);
+            base
         } else if prot != PROT_NONE
             && (prot & PROT_WRITE) == 0
             && shared_file.is_some()
@@ -8683,11 +7925,7 @@ fn sys_mmap(
                     base
                 } else {
                     drop(vm);
-                    let align = if allow_huge && aligned_len >= HUGEPAGE_BYTES {
-                        HUGEPAGE_BYTES
-                    } else {
-                        PAGE_BYTES
-                    };
+                    let align = if allow_huge && aligned_len >= HUGEPAGE_BYTES { HUGEPAGE_BYTES } else { PAGE_BYTES };
                     let res = match env.host.reserve_owned(aligned_len, align) {
                         Ok(r) => r,
                         Err(_) => {
@@ -8705,8 +7943,7 @@ fn sys_mmap(
                         region.add_lazy_range(0, aligned_len);
                     } else if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, allow_huge, true) {
                         if e == ENOMEM {
-                            let freed = vm_arc.write().drain_va_caches(env)
-                                .saturating_add(reclaim_memory_on_pressure(env));
+                            let freed = vm_arc.write().drain_va_caches(env).saturating_add(reclaim_memory_on_pressure(env));
                             if freed == 0 || region.ensure_committed_mode(env, 0, aligned_len, allow_huge, true).is_err() {
                                 retire_region(env, region);
                                 return ENOMEM;
@@ -8746,6 +7983,27 @@ fn sys_mmap(
             }
         }
     };
+    let (kind, object, file_len) = match &backing {
+        MmapBacking::None => (0, 0, 0),
+        MmapBacking::MemFd(m) => (3, m.id as u64, stat_for_desc(proc_ref, num).map_or(0, |s| s.st_size.max(0) as u64)),
+        _ if shared_file.is_some() && skip_backing_read => {
+            (5, regular_ino.unwrap_or(1), shared_file.as_ref().unwrap().file_len)
+        }
+        MmapBacking::Regular(_) => {
+            (1, regular_ino.unwrap_or(1), stat_for_desc(proc_ref, num).map_or(0, |s| s.st_size.max(0) as u64))
+        }
+        MmapBacking::Tmpfs(f) => (if skip_backing_read { 6 } else { 2 }, regular_ino.unwrap_or(1), f.len()),
+    };
+    let map = LvmMap { addr: mapped_va, len: length, id: region_id(), flags, kind, object, prot, offset, file_len };
+    {
+        let mut vm = vm_arc.write();
+        if let Err(e) = vm.record_map(map) {
+            if !fixed {
+                let _ = vm.unmap(env, mapped_va, aligned_len);
+            }
+            return e;
+        }
+    }
 
     if prot != PROT_NONE && skip_backing_read {
         if offset == 0 && (flags & MAP_FIXED) == 0 {
@@ -8772,7 +8030,9 @@ fn sys_mmap(
                 if let Some(ref sf) = shared_file {
                     sf.copy_range(offset, dst);
                 } else {
-                    let Ok(backend) = get_backend() else { return EIO };
+                    let Ok(backend) = get_backend() else {
+                        return EIO;
+                    };
                     let mut done = 0usize;
                     while done < dst.len() {
                         match backend.read_at(&reg.file.0, offset + done as u64, &mut dst[done..]) {
@@ -8802,11 +8062,20 @@ fn sys_mmap(
                 }
             }
             MmapBacking::MemFd(mf) => {
-                let data = mf.data.lock();
-                let start = offset as usize;
-                if start < data.len() {
-                    let n = (data.len() - start).min(aligned_len as usize);
-                    let _ = write_user_bytes(mapped_va, &data[start..start + n]);
+                let dst = match user_slice_mut(mapped_va, aligned_len as usize) {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                };
+                let n = lfd_memfd_fill(mf.owner, mf.id, offset as usize, dst);
+                if n < 0 {
+                    let mut vm = vm_arc.write();
+                    let id = vm.id;
+                    if let Ok(edit) = VmEdit::begin(id, lvm_munmap(id, mapped_va, aligned_len)) {
+                        if vm.unmap(env, mapped_va, aligned_len).is_ok() {
+                            let _ = edit.accept();
+                        }
+                    }
+                    return n;
                 }
             }
             MmapBacking::None => {}
@@ -8822,8 +8091,7 @@ fn sys_mmap(
             let mut guard = proc_ref.libc_fork_redirect.lock();
             match *guard {
                 Some((f_va, rf_va))
-                    if f_va >= mapped_va
-                        && f_va.saturating_add(16) <= mapped_va.saturating_add(aligned_len) =>
+                    if f_va >= mapped_va && f_va.saturating_add(16) <= mapped_va.saturating_add(aligned_len) =>
                 {
                     *guard = None;
                     Some((f_va, rf_va))
@@ -8839,18 +8107,10 @@ fn sys_mmap(
                 let _ = vm.ensure_lazy_committed(env, f_va, 16);
             }
             if let Ok(head) = read_user_pod::<[u8; 4]>(f_va) {
-                let patch_va = if head == [0xf3, 0x0f, 0x1e, 0xfa] {
-                    f_va + 4
-                } else {
-                    f_va
-                };
+                let patch_va = if head == [0xf3, 0x0f, 0x1e, 0xfa] { f_va + 4 } else { f_va };
                 if let Ok(rel) = i32::try_from((rf_va as i64).wrapping_sub(patch_va as i64 + 5)) {
                     let page_va = align_down(patch_va, PAGE_BYTES);
-                    let page_span = if align_down(patch_va + 4, PAGE_BYTES) != page_va {
-                        2 * PAGE_BYTES
-                    } else {
-                        PAGE_BYTES
-                    };
+                    let page_span = if align_down(patch_va + 4, PAGE_BYTES) != page_va { 2 * PAGE_BYTES } else { PAGE_BYTES };
                     let ok = {
                         let mut vm = vm_arc.write();
                         let _ = vm.ensure_lazy_committed(env, page_va, page_span);
@@ -8886,1203 +8146,321 @@ fn sys_mmap(
     mapped_va as i64
 }
 
-fn sys_futex(
-    proc_ref: &LinuxProcess,
-    cur_slot: Option<usize>,
-    uaddr: u64,
-    op: u32,
-    val: u32,
-    timeout_or_val2: u64,
-    uaddr2: u64,
-    val3: u32,
-) -> i64 {
-    let cmd = op & FUTEX_CMD_MASK;
-    let is_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
-    match cmd {
-        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            let bitset = if cmd == FUTEX_WAIT_BITSET { val3 } else { u32::MAX };
-            if bitset == 0 {
-                return EINVAL;
-            }
-            let Ok(env) = host_env() else { return EINVAL };
-            let deadline_ns = if timeout_or_val2 != 0 {
-                let Ok(ts) = read_user_pod::<LinuxTimespec>(timeout_or_val2) else {
-                    return EFAULT;
-                };
-                if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-                    return EINVAL;
-                }
-                let dur_ns = (ts.tv_sec as u64)
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(ts.tv_nsec as u64);
-                if cmd == FUTEX_WAIT_BITSET {
-                    if is_realtime {
-                        let wall = now_wall_ts(env);
-                        let wall_ns = (wall.tv_sec.max(0) as u64)
-                            .saturating_mul(1_000_000_000)
-                            .saturating_add(wall.tv_nsec.max(0) as u64);
-                        let rem = dur_ns.saturating_sub(wall_ns);
-                        Some(now_monotonic_ns(env).saturating_add(rem))
-                    } else {
-                        Some(dur_ns)
-                    }
-                } else {
-                    Some(now_monotonic_ns(env).saturating_add(dur_ns))
-                }
-            } else {
-                None
-            };
-
-            for _ in 0..48 {
-                let cur = match user_atomic_u32_load(uaddr) {
-                    Ok(v) => v,
-                    Err(e) => return e,
-                };
-                if cur != val {
-                    return EAGAIN;
-                }
-                if proc_ref.exiting.load(Ordering::Acquire) || take_thread_intr(cur_slot) {
-                    return EINTR;
-                }
-                core::hint::spin_loop();
-            }
-
-            let woken = Arc::new(AtomicBool::new(false));
-            let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
-                return EAGAIN;
-            };
-            let token = Arc::new(tok);
-            {
-                let mut bucket = FUTEX_BUCKETS[futex_shard(uaddr)].lock();
-                let cur = match user_atomic_u32_load(uaddr) {
-                    Ok(v) => v,
-                    Err(e) => return e,
-                };
-                if cur != val {
-                    return EAGAIN;
-                }
-                if proc_ref.exiting.load(Ordering::Acquire) || take_thread_intr(cur_slot) {
-                    return EINTR;
-                }
-                bucket.entry(uaddr).or_default().push_back(FutexWaiter {
-                    pid: proc_ref.pid,
-                    token: token.clone(),
-                    bitset,
-                    woken: woken.clone(),
-                });
-            }
-            {
-                let _wg = register_slot_wait_token(cur_slot, &token);
-                if !is_thread_intr(cur_slot) {
-                    let _ = home.wait(&token, deadline_ns, &mut || {
-                        !woken.load(Ordering::Acquire)
-                            && !proc_ref.exiting.load(Ordering::Acquire)
-                            && !is_thread_intr(cur_slot)
-                    });
-                }
-            }
-            if woken.load(Ordering::Acquire) {
-                return 0;
-            }
-            {
-                let mut bucket = FUTEX_BUCKETS[futex_shard(uaddr)].lock();
-                if let Some(q) = bucket.get_mut(&uaddr) {
-                    if let Some(pos) = q.iter().position(|w| Arc::ptr_eq(&w.woken, &woken)) {
-                        q.remove(pos);
-                    }
-                    if q.is_empty() {
-                        bucket.remove(&uaddr);
-                    }
-                }
-            }
-            if proc_ref.exiting.load(Ordering::Acquire) || take_thread_intr(cur_slot) {
-                EINTR
-            } else {
-                ETIMEDOUT
-            }
-        }
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-            let bitset = if cmd == FUTEX_WAKE_BITSET { val3 } else { u32::MAX };
-            if bitset == 0 {
-                return EINVAL;
-            }
-            futex_wake_addr(uaddr, val as usize, bitset)
-        }
-        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
-            let nr_wake = val as usize;
-            let nr_requeue = timeout_or_val2 as usize;
-            let mut woken_tokens = Vec::new();
-            let mut moved = Vec::new();
-            {
-                let mut b1 = FUTEX_BUCKETS[futex_shard(uaddr)].lock();
-                if cmd == FUTEX_CMP_REQUEUE {
-                    let cur = match user_atomic_u32_load(uaddr) {
-                        Ok(v) => v,
-                        Err(e) => return e,
-                    };
-                    if cur != val3 {
-                        return EAGAIN;
-                    }
-                }
-                if let Some(q1) = b1.get_mut(&uaddr) {
-                    while woken_tokens.len() < nr_wake {
-                        if let Some(w) = q1.pop_front() {
-                            w.woken.store(true, Ordering::Release);
-                            woken_tokens.push(w.token);
-                        } else {
-                            break;
-                        }
-                    }
-                    while moved.len() < nr_requeue {
-                        if let Some(w) = q1.pop_front() {
-                            moved.push(w);
-                        } else {
-                            break;
-                        }
-                    }
-                    if q1.is_empty() {
-                        b1.remove(&uaddr);
-                    }
-                }
-            }
-            let woken = woken_tokens.len() as i64;
-            let moved_count = moved.len() as i64;
-            if !moved.is_empty() {
-                let mut b2 = FUTEX_BUCKETS[futex_shard(uaddr2)].lock();
-                b2.entry(uaddr2).or_default().extend(moved);
-            }
-            wake_wait_tokens(woken_tokens);
-            if cmd == FUTEX_CMP_REQUEUE { woken + moved_count } else { woken }
-        }
-        FUTEX_WAKE_OP => {
-            let op_type = (val3 >> 28) & 0xf;
-            let cmp_type = (val3 >> 24) & 0xf;
-            let mut oparg = ((val3 >> 12) & 0xfff) as i32;
-            if (oparg & 0x800) != 0 {
-                oparg |= !0xfff;
-            }
-            let mut cmparg = (val3 & 0xfff) as i32;
-            if (cmparg & 0x800) != 0 {
-                cmparg |= !0xfff;
-            }
-            if (op_type & 8) != 0 {
-                oparg = 1i32.wrapping_shl(oparg as u32);
-            }
-            let old = match user_atomic_u32_load(uaddr2) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let new_val = match op_type & 7 {
-                0 => oparg as u32,
-                1 => old.wrapping_add(oparg as u32),
-                2 => old | (oparg as u32),
-                3 => old & !(oparg as u32),
-                4 => old ^ (oparg as u32),
-                _ => return ENOSYS,
-            };
-            if let Err(e) = user_atomic_u32_store(uaddr2, new_val) {
-                return e;
-            }
-            let mut total = futex_wake_addr(uaddr, val as usize, u32::MAX);
-            let old_i = old as i32;
-            let cond = match cmp_type {
-                0 => old_i == cmparg,
-                1 => old_i != cmparg,
-                2 => old_i < cmparg,
-                3 => old_i <= cmparg,
-                4 => old_i > cmparg,
-                5 => old_i >= cmparg,
-                _ => false,
-            };
-            if cond {
-                total += futex_wake_addr(uaddr2, timeout_or_val2 as usize, u32::MAX);
-            }
-            total
-        }
-        _ => ENOSYS,
-    }
-}
-
-// --- Thread & Multi-Process Spawn (`clone` / `vfork` / `execve` / `wait4`) ---
-
 struct CloneChildJob {
     proc_arc: Arc<LinuxProcess>,
-    registered: Arc<AtomicI32>,
     frame: LinuxSyscallFrame,
     tid: i32,
-    fs_base: u64,
-    clear_child_tid: u64,
-    stack_lo: u64,
-    stack_hi: u64,
-    is_vfork_child: bool,
 }
-
-const LINUX_WORKER_POOL_MAX: usize = 96;
 
 struct PooledLinuxWorker {
     job: spin::Mutex<Option<CloneChildJob>>,
-    ready: AtomicBool,
     token: WaitToken,
+    stop: AtomicBool,
 }
 
-static LINUX_WORKER_POOL_IDLE: spin::Mutex<Vec<Arc<PooledLinuxWorker>>> =
-    spin::Mutex::new(Vec::new());
-static LINUX_WORKER_POOL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static LINUX_POOLED_ALIVE: AtomicUsize = AtomicUsize::new(0);
-static LINUX_OS_SPAWN_BUSY: AtomicBool = AtomicBool::new(false);
-
-fn acquire_os_spawn_gate() {
-    while LINUX_OS_SPAWN_BUSY
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        if let Ok(home) = crate::browser_smp::homes().current() {
-            home.yield_now();
-        } else {
-            core::hint::spin_loop();
-        }
-    }
-}
-
-fn release_os_spawn_gate() {
-    LINUX_OS_SPAWN_BUSY.store(false, Ordering::Release);
-}
+static WORKERS: spin::Mutex<BTreeMap<u64, Arc<PooledLinuxWorker>>> = spin::Mutex::new(BTreeMap::new());
 
 fn drain_linux_worker_pool() {
-    LINUX_WORKER_POOL_SHUTDOWN.store(true, Ordering::SeqCst);
-    let parked = core::mem::take(&mut *LINUX_WORKER_POOL_IDLE.lock());
-    if let Ok(home) = crate::browser_smp::homes().current() {
-        for slot in parked {
-            slot.ready.store(true, Ordering::SeqCst);
-            home.wake(&slot.token, true);
+    lpt_worker_drain();
+    let workers: Vec<_> = WORKERS.lock().values().cloned().collect();
+    for worker in workers {
+        worker.stop.store(true, Ordering::Release);
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.wake(&worker.token, true);
         }
     }
-    if let Ok(env) = host_env() {
-        let dl = env.host.now_ns().saturating_add(500_000_000);
-        while LINUX_POOLED_ALIVE.load(Ordering::Acquire) > 0 && env.host.now_ns() < dl {
-            if let Ok(home) = crate::browser_smp::homes().current() {
-                home.yield_now();
-            } else {
-                core::hint::spin_loop();
-            }
+    while !WORKERS.lock().is_empty() {
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
         }
     }
-}
-
-// The launcher is init's waiter. Keep its root zombie until reporting, but
-// promptly reclaim adopted zombies to avoid exhausting the finite group pool.
-fn reap_adopted(map: &mut BTreeMap<i32, Arc<LinuxProcess>>) {
-    map.retain(|&pid, child| {
-        pid == child.launch_pid || child.ppid.load(Ordering::Relaxed) != 1
-            || !child.exited.load(Ordering::Relaxed)
-            || lpf::lpf_wait4(1, pid, WNOHANG as u32, &mut 0) != pid
-    });
 }
 
 fn retire_linux_thread(proc: &LinuxProcess, tid: i32, code: i32) {
-    // All registration and retirement is ordered by PROCESSES. Keep the last
-    // TID registered through teardown, so wait4 cannot observe a partial exit.
-    {
-        let _family = PROCESSES.lock();
-        if proc.live_threads.fetch_sub(1, Ordering::AcqRel) > 1 {
-            let parent = lpf::lpf_thread_exit(proc.pid, tid, code as u32);
-            debug_assert_eq!(parent, 0);
-            return;
-        }
+    POLICIES.lock().remove(&tid);
+    let last = lpt_retire(tid, code);
+    if last <= 0 {
+        return;
     }
-    proc.descs.release();
-    // An unexeced vfork child still borrows its blocked parent's VM.
-    if proc.pid == proc.launch_pid || proc.vfork_done.load(Ordering::Acquire) {
+    if last == 2 {
         if let Ok(env) = host_env() {
             let vm = proc.current_vm();
             let flushes = vm.read().collect_shared_flushes(0, u64::MAX);
-            if !flushes.is_empty() {
-                let _ = flush_shared_ranges(&flushes);
-            }
+            let _ = flush_shared_ranges(&flushes);
             vm.write().retire_all(env);
         }
     }
+    unlock(proc.pid as u64, true, None);
+    drain_console(proc.pid, true);
+    proc.descs.release();
     let parent = {
         let mut map = PROCESSES.lock();
-        let parent = lpf::lpf_thread_exit(proc.pid, tid, code as u32);
-        debug_assert!(parent > 0);
-        for child in map.values() {
-            if child.ppid.load(Ordering::Relaxed) == proc.pid {
-                child.ppid.store(1, Ordering::Release);
-            }
-        }
+        let parent = lpt_complete(proc.pid) as i32;
         proc.exited.store(true, Ordering::Release);
-        reap_adopted(&mut map);
+        if proc.pid != proc.launch_pid {
+            map.remove(&proc.pid);
+        }
         map.get(&parent).cloned()
     };
+    for_events(|_, event| {
+        if let Event::Process(state, target) = event
+            && core::ptr::eq(target.as_ptr(), proc)
+        {
+            lrc_pidfd_event(state, target.as_ptr() as u64, 1, proc.exit_code.load(Ordering::Acquire) as u32);
+        }
+    });
+    notify_io();
     proc.signal_vfork_done();
-    if let Some(parent) = parent {
-        parent.wake_child_waiters();
+    if let Some(p) = parent {
+        signal_event(p.pid, 17, proc.pid);
+        p.wake_child_waiters();
     }
+    deliver_wakes();
 }
 
-fn execute_clone_child_job(job: CloneChildJob, orig_fs: u64) {
-    // The host worker is reserved first. A failed clone never enters the
-    // guest or needs a synthetic thread_exit/wait4 rollback.
-    while job.registered.load(Ordering::Acquire) == 0 {
-        if let Ok(home) = crate::browser_smp::homes().current() {
-            home.yield_now();
-        } else {
-            core::hint::spin_loop();
-        }
+fn detach_thread(proc: &LinuxProcess, tid: i32, slot: Option<usize>, code: i32) {
+    let mut output = [0; 3];
+    let rc = lpt_detach(tid, &mut output);
+    debug_assert_eq!(rc, 0);
+    if let Some(i) = slot {
+        free_thread_slot(i);
     }
-    if job.registered.load(Ordering::Acquire) < 0 {
-        return;
+    if output[0] != 0 {
+        let _ = user_atomic_u32_store(output[0], 0);
+        futex_wake_addr(output[0]);
     }
-    if lpf::lpf_thread_exiting(job.proc_arc.pid, job.tid) != 0 {
-        retire_linux_thread(&job.proc_arc, job.tid, 0);
-        return;
-    }
+    retire_linux_thread(proc, tid, code);
+}
 
-    let Some(slot_idx) = alloc_thread_slot(
-        &job.proc_arc,
-        job.proc_arc.pid,
-        job.tid,
-        job.fs_base,
-        orig_fs,
-        job.stack_lo,
-        job.stack_hi,
-        job.clear_child_tid,
-    ) else {
-        retire_linux_thread(&job.proc_arc, job.tid, 127);
+fn execute_clone_child_job(job: CloneChildJob) {
+    let mut info = [0; 18];
+    if lpt_thread_info(job.tid, &mut info) != 0 || lpt_exiting(job.tid, &mut []) != 0 {
+        detach_thread(&job.proc_arc, job.tid, None, 0);
+        return;
+    }
+    let Some(slot_idx) = alloc_thread_slot(&job.proc_arc, job.proc_arc.pid, job.tid, info[2], info[5], info[6], info[7]) else {
+        detach_thread(&job.proc_arc, job.tid, None, 127);
         return;
     };
-
     set_scheduler_vm_mask(Some(job.proc_arc.current_vm().read().used_cpus.clone()));
-    // SAFETY: frame.rcx and frame.rsp come from the live parent thread's clone/vfork syscall.
-    let exit_code = unsafe {
-        enter_clone_child(
-            &job.frame,
-            job.fs_base,
-            &THREAD_SLOTS[slot_idx].enter_rsp,
-        )
-    };
-
-    // Free this thread's ThreadSlot BEFORE clearing `clear_child_tid` and waking
-    // `pthread_join()`, because glibc immediately caches and reuses the exited
-    // thread's stack and TLS (`fs_base`) for the next `clone3()` worker!
-    let ctid = THREAD_SLOTS[slot_idx].clear_child_tid.load(Ordering::Acquire);
-    free_thread_slot(slot_idx);
-    if ctid != 0 && !job.proc_arc.exiting.load(Ordering::Acquire) {
-        let _ = user_atomic_u32_store(ctid, 0);
-        futex_wake_addr(ctid, 1, u32::MAX);
-    }
+    // SAFETY: clone inherited the caller's validated instruction and stack pointers.
+    let code = unsafe { enter_clone_child(&job.frame, info[2], &THREAD_SLOTS[slot_idx].enter_rsp) };
     set_scheduler_vm_mask(None);
-    retire_linux_thread(&job.proc_arc, job.tid, exit_code);
+    detach_thread(&job.proc_arc, job.tid, Some(slot_idx), code);
 }
 
-unsafe extern "C" fn linux_clone_thread_entry(arg: *mut c_void) -> *mut c_void {
-    LINUX_POOLED_ALIVE.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: ownership transferred from Box::into_raw in reserve_linux_worker.
-    let first_job = unsafe { Box::from_raw(arg.cast::<CloneChildJob>()) };
-    let orig_fs = read_fs_base();
-    execute_clone_child_job(*first_job, orig_fs);
-
-    if let Ok(token) = WaitToken::new() {
-        let slot = Arc::new(PooledLinuxWorker {
-            job: spin::Mutex::new(None),
-            ready: AtomicBool::new(false),
-            token,
-        });
-        loop {
-            if LINUX_WORKER_POOL_SHUTDOWN.load(Ordering::Acquire) {
+fn linux_clone_thread_entry(arg: usize) {
+    let id = arg as u64;
+    let worker = WORKERS.lock()[&id].clone();
+    loop {
+        let next = worker.job.lock().take();
+        if let Some(job) = next {
+            let claimed = lpt_worker_claim(id, 0, 0);
+            debug_assert_eq!(claimed, job.tid as i64);
+            execute_clone_child_job(job);
+            if lpt_worker_idle(id, true) != 1 {
                 break;
             }
-            slot.ready.store(false, Ordering::SeqCst);
-            let parked = {
-                let mut pool = LINUX_WORKER_POOL_IDLE.lock();
-                if LINUX_WORKER_POOL_SHUTDOWN.load(Ordering::Acquire)
-                    || pool.len() >= LINUX_WORKER_POOL_MAX
-                {
-                    false
-                } else {
-                    pool.push(slot.clone());
-                    true
-                }
-            };
-            if !parked {
-                break;
-            }
-            if let Ok(home) = crate::browser_smp::homes().current() {
-                if !slot.ready.load(Ordering::SeqCst)
-                    && !LINUX_WORKER_POOL_SHUTDOWN.load(Ordering::Acquire)
-                {
-                    let _ = home.wait(&slot.token, None, &mut || {
-                        !LINUX_WORKER_POOL_SHUTDOWN.load(Ordering::Acquire)
-                            && !slot.ready.load(Ordering::Acquire)
-                    });
-                }
-            }
-            // Even a spurious wake must rendezvous with the reservation.
-            // Never retire after a caller popped this slot but before it
-            // published the job that will own a registered TID.
-            let next = {
-                let mut pool = LINUX_WORKER_POOL_IDLE.lock();
-                let next = slot.job.lock().take();
-                if next.is_none() {
-                    pool.retain(|s| !Arc::ptr_eq(s, &slot));
-                }
-                next
-            };
-            let Some(next_job) = next else { break };
-            execute_clone_child_job(next_job, orig_fs);
+        } else if worker.stop.load(Ordering::Acquire) {
+            break;
+        } else if let Ok(home) = crate::browser_smp::homes().current() {
+            let _ = home.wait(&worker.token, None, &mut || worker.job.lock().is_none() && !worker.stop.load(Ordering::Acquire));
         }
     }
-    LINUX_POOLED_ALIVE.fetch_sub(1, Ordering::AcqRel);
-    ptr::null_mut()
+    lpt_worker_leave(id);
+    WORKERS.lock().remove(&id);
 }
 
-fn spawn_linux_os_thread(
-    orig_fs: u64,
-    job: CloneChildJob,
-    flags: u64,
-    parent_tid: u64,
-    child_tid: u64,
-) -> Result<(), i64> {
-    let proc = job.proc_arc.clone();
-    let tid = job.tid;
-    let thread = !job.is_vfork_child;
-    let registered = job.registered.clone();
-    reserve_linux_worker(orig_fs, job)?;
-    let outputs = [
-        (parent_tid, if flags & CLONE_PARENT_SETTID != 0 { 4 } else { 0 }),
-        (child_tid, if flags & CLONE_CHILD_SETTID != 0 { 4 } else { 0 }),
-    ];
-    let vm = proc.current_vm();
-    let _pin = pin_outputs(&proc, &vm, &outputs).inspect_err(|&err| {
-        registered.store(err as i32, Ordering::Release);
-    })?;
-    let mut map = PROCESSES.lock();
-    let parent = if thread { proc.pid } else { proc.ppid.load(Ordering::Relaxed) };
-    let rc = lpf::lpf_clone(parent, tid, thread);
-    if rc >= 0 {
-        if thread {
-            proc.live_threads.fetch_add(1, Ordering::AcqRel);
-        } else {
-            map.insert(tid, proc);
-        }
+fn reserve_linux_worker(id: u64, fresh: bool) -> Result<Arc<PooledLinuxWorker>, i64> {
+    if !fresh {
+        return WORKERS.lock().get(&id).cloned().ok_or(EAGAIN);
     }
-    drop(map);
-    if rc >= 0 {
-        // Publish only committed IDs, before allowing the child to run.
-        for (addr, len) in outputs {
-            if len != 0 {
-                let _ = write_user_pod(addr, tid);
-            }
-        }
-    }
-    registered.store(rc, Ordering::Release);
-    if rc < 0 { Err(rc as i64) } else { Ok(()) }
-}
-
-fn reserve_linux_worker(
-    orig_fs: u64,
-    job: CloneChildJob,
-) -> Result<(), i64> {
-    if !LINUX_WORKER_POOL_SHUTDOWN.load(Ordering::Acquire) {
-        let mut pool = LINUX_WORKER_POOL_IDLE.lock();
-        if let Some(worker) = pool.pop() {
-            *worker.job.lock() = Some(job);
-            worker.ready.store(true, Ordering::SeqCst);
-            drop(pool);
-            if let Ok(home) = crate::browser_smp::homes().current() {
-                home.wake_fork(&worker.token);
-            }
-            return Ok(());
-        }
-    }
-    let raw_job = Box::into_raw(Box::new(job));
-    acquire_os_spawn_gate();
-    let cur_linux_fs = read_fs_base();
-    if orig_fs != 0 {
-        write_fs_base(orig_fs);
-    }
-
-    let mut handle = ptr::null_mut();
-    let status = crate::browser_guest::with_win64_creation_migratable(
-        None,
+    let worker = Arc::new(PooledLinuxWorker {
+        job: spin::Mutex::new(None),
+        token: WaitToken::new().map_err(|_| EAGAIN)?,
+        stop: AtomicBool::new(false),
+    });
+    WORKERS.lock().insert(id, worker.clone());
+    if crate::native_threads::spawn_migratable(
         linux_allowed_mask(),
-        0,
-        || unsafe {
-            aluminos_libc_thread_create(
-                LINUX_KERNEL_THREAD_STACK_BYTES,
-                linux_clone_thread_entry,
-                raw_job.cast(),
-                &mut handle,
-            )
-        },
-    );
-    if status == 0 {
-        unsafe {
-            let _ = pthread_detach(handle);
-        }
-    }
-    write_fs_base(cur_linux_fs);
-    release_os_spawn_gate();
-
-    if status != 0 {
-        unsafe { drop(Box::from_raw(raw_job)) };
+        LINUX_KERNEL_THREAD_STACK_BYTES,
+        linux_clone_thread_entry,
+        id as usize,
+    )
+    .is_err()
+    {
+        WORKERS.lock().remove(&id);
         return Err(EAGAIN);
     }
-    Ok(())
+    Ok(worker)
 }
 
-fn sys_vfork_or_spawn(
-    parent: &Arc<LinuxProcess>,
-    frame: &LinuxSyscallFrame,
-    child_stack: u64,
-    clone_flags: u64,
-    parent_tidptr: u64,
-    child_tidptr: u64,
-) -> i64 {
-    // Serialize the brief shared-VM pre-execve window ONLY when child shares parent's
-    // stack or lacks CLONE_VM (legacy fork()/vfork() where Rust Command::do_exec may
-    // touch global `*__environ`). posix_spawn() passes CLONE_VM | CLONE_VFORK with a
-    // dedicated `child_stack != 0` and invokes execve(path, argv, envp) directly, so
-    // concurrent threads run in full parallel across all cores!
-    let serialize_vfork = child_stack == 0 || (clone_flags & CLONE_VM) == 0;
-    if serialize_vfork {
-        while parent
-            .vfork_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            if parent.exiting.load(Ordering::Acquire) {
-                return EINTR;
-            }
-            if let Ok(home) = crate::browser_smp::homes().current() {
-                home.yield_now();
-            } else {
-                core::hint::spin_loop();
-            }
+fn spawn(parent: &Arc<LinuxProcess>, slot: Option<usize>, frame: &LinuxSyscallFrame) -> Result<i64, i64> {
+    let caller = slot_tid(slot);
+    let mut args = [0; 11];
+    let size = frame.rsi as usize;
+    if frame.rax == SYS_CLONE3 {
+        for (i, w) in args.iter_mut().take(size / 8).enumerate() {
+            *w = read_user_pod(frame.rdi.checked_add(i as u64 * 8).ok_or(EFAULT)?)?;
         }
+    } else {
+        args[..5].copy_from_slice(&[frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8]);
     }
-
-    let child_pid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let child_descs = match parent.descs.clone_for_fork(clone_flags & CLONE_FILES != 0) {
-        Ok(table) => table,
-        Err(e) => {
-            if serialize_vfork {
-                parent.vfork_in_progress.store(false, Ordering::Release);
-            }
-            return e;
-        }
-    };
-    let child = Arc::new(LinuxProcess::new(
-        child_pid,
-        parent.pid,
-        parent.launch_pid,
-        parent.exe_path.lock().clone(),
-        parent.cmdline.lock().clone(),
-        parent.cwd.read().clone(),
-        parent.current_vm(),
-        child_descs,
-        parent.stdout_buf.clone(),
-        parent.stderr_buf.clone(),
-    ));
-
-    let mut child_frame = *frame;
-    child_frame.rax = 0;
-
-    // When child shares parent's stack (vfork / clone(SIGCHLD, 0)), snapshot the active
-    // parent frame + red zone `[rsp - 128 .. min(rsp + 2048, stack_hi)]` so child calls
-    // before execve cannot clobber the parent's syscall-wrapper return frame.
-    let parent_slot = find_current_thread_slot(frame.rsp);
-    let mut saved_stack: Option<(u64, Vec<u8>)> = None;
-    let (stack_lo, stack_hi) = if child_stack != 0 {
-        child_frame.rsp = child_stack;
-        parent.current_vm().read().exact_stack_bounds(child_stack, 64 * 1024)
-    } else {
-        let (p_lo, p_hi) = parent_slot
-            .map(|i| {
-                (
-                    THREAD_SLOTS[i].user_stack_lo.load(Ordering::Acquire),
-                    THREAD_SLOTS[i].user_stack_hi.load(Ordering::Acquire),
-                )
-            })
-            .unwrap_or((
-                frame.rsp.saturating_sub(65536),
-                frame.rsp.saturating_add(4096),
-            ));
-        let snap_lo = frame.rsp.saturating_sub(256).max(p_lo);
-        let snap_hi = frame.rsp.saturating_add(4096).min(p_hi);
-        if snap_hi > snap_lo && user_addr_ok(snap_lo, (snap_hi - snap_lo) as usize) {
-            let len = (snap_hi - snap_lo) as usize;
-            let mut buf = vec![0u8; len];
-            // SAFETY: active user stack slice of the paused parent thread.
-            unsafe { ptr::copy_nonoverlapping(snap_lo as *const u8, buf.as_mut_ptr(), len) };
-            saved_stack = Some((snap_lo, buf));
-        }
-        (p_lo, p_hi)
-    };
-
-    // Preserve libc's global `__environ` pointer across BOTH `fork()` and `vfork()`/
-    // `posix_spawn()` (with or without `CLONE_VM`), because Rust's `Command::do_exec`
-    // overwrites `*environ = envp` before `execvp()` while the parent frees `envp`
-    // immediately after the child completes execve/exit.
-    let saved_environs: Vec<(u64, u64)> = if serialize_vfork {
-        let addrs = parent.environ_addrs.lock().clone();
-        addrs
-            .into_iter()
-            .filter_map(|addr| read_user_pod::<u64>(addr).ok().map(|v| (addr, v)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if !saved_environs.is_empty() {
-        *child.vfork_saved_environs.lock() = saved_environs.clone();
-    }
-
-    // Preserve parent's TLS tid/robust_list window (`fs_base + 0x2d0..0x2f0`) across
-    // `_Fork()` so child's `set_robust_list` / `CLONE_CHILD_SETTID` never mutates parent TLS.
-    let parent_fs = read_fs_base();
-    let saved_tcb_robust: Option<(u64, [u8; 32])> = if (clone_flags & CLONE_VM) == 0 && parent_fs != 0 {
-        let addr = parent_fs.saturating_add(0x2d0);
-        read_user_pod::<[u8; 32]>(addr).ok().map(|v| (addr, v))
-    } else {
-        None
-    };
-
-    // Preserve parent's TLS tid word if glibc requested CLONE_CHILD_SETTID on shared VM.
-    let saved_child_tid: Option<(u64, i32)> =
-        if (clone_flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
-            read_user_pod::<i32>(child_tidptr).ok().map(|v| (child_tidptr, v))
+    let mut plan = [0; 12];
+    let tid = checked(lpt_clone_prepare(caller, CURRENT_ELF_MACHINE, frame.rax, &args, size, frame.rsp, &mut plan))? as i32;
+    let thread = plan[11] & CLONE_THREAD != 0;
+    let vm = parent.current_vm();
+    let mut saved = Vec::new();
+    let mut pairs = Vec::new();
+    let mut spans = Vec::new();
+    let mut prepare = || {
+        let child = if thread {
+            parent.clone()
         } else {
-            None
+            let child = Arc::new(LinuxProcess::new(
+                tid,
+                parent.launch_pid,
+                parent.exe_path.lock().clone(),
+                parent.cmdline.lock().clone(),
+                parent.cwd.read().clone(),
+                vm.clone(),
+                parent.descs.clone_table(tid, plan[5] != 0)?,
+            ));
+            *child.credentials.lock() = *parent.credentials.lock();
+            *child.auxv.lock() = parent.auxv.lock().clone();
+            *child.vfork_waiter.lock() = Some(Arc::new(WaitToken::new().map_err(|_| EAGAIN)?));
+            for (addr, len) in [(plan[7], plan[8] as usize), (plan[4], 4), (plan[9], 32)] {
+                if addr != 0 && len != 0 {
+                    let bytes = read_user_slice(addr, len)?;
+                    spans.push((addr, saved.len(), len));
+                    saved.extend_from_slice(bytes);
+                }
+            }
+            if plan[6] != 0 {
+                for &addr in parent.environ_addrs.lock().iter() {
+                    if let Ok(value) = read_user_pod::<u64>(addr) {
+                        pairs.extend([addr, value]);
+                    }
+                }
+            }
+            checked(lpt_vfork_save(tid, &saved, &pairs))?;
+            child.env_words.store(pairs.len(), Ordering::Release);
+            child
         };
-
-    let Ok(tok) = WaitToken::new() else {
-        if serialize_vfork {
-            parent.vfork_in_progress.store(false, Ordering::Release);
-        }
-        return EAGAIN;
+        let bounds = vm.read().exact_stack_bounds(plan[2], if thread { 2 * 1024 * 1024 } else { 65536 });
+        let outputs = [(plan[3], if plan[3] == 0 { 0 } else { 4 }), (plan[4], if plan[4] == 0 { 0 } else { 4 })];
+        let pin = pin_outputs(parent, &vm, &outputs)?;
+        let worker = reserve_linux_worker(plan[0], plan[1] != 0)?;
+        Ok::<_, i64>((child, bounds, worker, pin))
     };
-    let tok = Arc::new(tok);
-    *child.vfork_waiter.lock() = Some(tok.clone());
-
-    let job = CloneChildJob {
-        proc_arc: child.clone(),
-        registered: Arc::new(AtomicI32::new(0)),
-        frame: child_frame,
-        tid: child_pid,
-        fs_base: read_fs_base(),
-        clear_child_tid: 0,
-        stack_lo,
-        stack_hi,
-        is_vfork_child: true,
+    let (child, (lo, hi), worker, pin) = match prepare() {
+        Ok(v) => v,
+        Err(e) => {
+            lpt_clone_commit(tid, false, e, 0, 0);
+            return Err(e);
+        }
     };
-
-    // Mark parent slot paused BEFORE spawning child so child syscalls on the shared
-    // stack/FS_BASE never match parent's ThreadSlot or stomp parent's live kstack!
-    let parent_orig_fs = parent_slot
-        .map(|ps| THREAD_SLOTS[ps].orig_fs_base.load(Ordering::Acquire))
-        .unwrap_or(0);
-    if let Some(ps) = parent_slot {
-        let p_fs = THREAD_SLOTS[ps].fs_base.load(Ordering::Acquire);
-        let p_lo = THREAD_SLOTS[ps].user_stack_lo.load(Ordering::Acquire);
-        THREAD_SLOTS[ps].paused.store(true, Ordering::Release);
-        crate::arch::linux_syscall::invalidate_fast_cache(p_fs, p_lo);
+    {
+        let mut policies = POLICIES.lock();
+        checked(lpt_clone_commit(tid, true, 0, lo, hi))?;
+        if let Some(policy) = policies.get(&caller).cloned() {
+            policies.insert(tid, policy);
+        }
     }
-    if let Err(e) = spawn_linux_os_thread(parent_orig_fs, job, clone_flags, parent_tidptr, child_tidptr) {
-        if let Some(ps) = parent_slot {
-            THREAD_SLOTS[ps].paused.store(false, Ordering::Release);
-        }
-        if serialize_vfork {
-            parent.vfork_in_progress.store(false, Ordering::Release);
-        }
-        return e;
+    if !thread && parent.seccomp_active.load(Ordering::Acquire) {
+        child.seccomp_active.store(true, Ordering::Release);
     }
-
-    // Suspend parent until child calls execve() or exits (exact Linux vfork semantics!).
-    for _ in 0..120u32 {
-        if child.vfork_done.load(Ordering::Acquire) {
-            break;
+    for &addr in &plan[3..5] {
+        if addr != 0 {
+            let _ = write_user_pod(addr, tid);
         }
-        core::hint::spin_loop();
+    }
+    drop(pin);
+    let child_frame = LinuxSyscallFrame {
+        rsp: if plan[2] == 0 { frame.rsp } else { plan[2] },
+        rax: if CURRENT_ELF_MACHINE == 183 { frame.rax } else { 0 },
+        ..*frame
+    };
+    let waiter = child.vfork_waiter.lock().clone();
+    if !thread {
+        PROCESSES.lock().insert(tid, child.clone());
+        if let Some(i) = slot {
+            let s = &THREAD_SLOTS[i];
+            s.paused.store(true, Ordering::Release);
+            crate::arch::linux_syscall::invalidate_fast_cache(
+                s.fs_base.load(Ordering::Acquire),
+                s.user_stack_lo.load(Ordering::Acquire),
+            );
+        }
+    }
+    checked(lpt_clone_publish(tid))?;
+    *worker.job.lock() = Some(CloneChildJob { proc_arc: child.clone(), frame: child_frame, tid });
+    if let Ok(home) = crate::browser_smp::homes().current() {
+        home.wake_fork(&worker.token);
+    }
+    if thread {
+        return Ok(tid as i64);
     }
     while !child.vfork_done.load(Ordering::Acquire) {
-        if let Ok(home) = crate::browser_smp::homes().current() {
-            let _ = home.wait(&tok, None, &mut || {
-                !child.vfork_done.load(Ordering::Acquire)
-            });
+        if let (Ok(home), Some(tok)) = (crate::browser_smp::homes().current(), &waiter) {
+            let _ = home.wait(tok, None, &mut || !child.vfork_done.load(Ordering::Acquire));
+        }
+    }
+    let restored = lpt_vfork_restore(caller, tid, &mut saved, &mut pairs);
+    if restored >= 0 {
+        for pair in pairs.chunks_exact(2) {
+            let _ = write_user_pod(pair[0], pair[1]);
+        }
+        for (addr, at, len) in spans {
+            let _ = write_user_bytes(addr, &saved[at..at + len]);
+        }
+    }
+    if let Some(i) = slot {
+        THREAD_SLOTS[i].paused.store(false, Ordering::Release);
+    }
+    let resumed = lpt_vfork_resume(caller, tid);
+    checked(restored)?;
+    checked(resumed)
+}
+
+fn canonicalize_exe_path(backend: &Backend, raw: &str) -> String {
+    let mut cur = String::from(raw);
+    let mut links = Vec::new();
+    let mut bytes = vec![0; 4096];
+    for _ in 0..40 {
+        let target = if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&cur) {
+            let Ok(link) = crate::linux_tmpfs::global().readlink(rel) else { break };
+            link.into_bytes()
         } else {
-            core::hint::spin_loop();
-        }
-    }
-
-    // Restore parent's active stack frame, libc __environ, TLS tid word, and unpause ThreadSlot!
-    for &(addr, old_val) in &saved_environs {
-        let _ = write_user_pod::<u64>(addr, old_val);
-    }
-    if let Some((snap_lo, ref buf)) = saved_stack {
-        // SAFETY: parent owns this stack frame again after child switched VM or exited.
-        unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), snap_lo as *mut u8, buf.len()) };
-    }
-    if let Some((addr, old_v)) = saved_child_tid {
-        let _ = write_user_pod::<i32>(addr, old_v);
-    }
-    if let Some((addr, old_tcb)) = saved_tcb_robust {
-        let _ = write_user_pod::<[u8; 32]>(addr, old_tcb);
-    }
-    if let Some(ps) = parent_slot {
-        THREAD_SLOTS[ps].paused.store(false, Ordering::Release);
-    }
-    if serialize_vfork {
-        parent.vfork_in_progress.store(false, Ordering::Release);
-    }
-
-    child_pid as i64
-}
-
-fn net_tcp_send(proc_ref: &LinuxProcess, cur_slot: Option<usize>, sock: &Arc<LinuxNetTcp>, nonblock: bool, slice: &[u8]) -> i64 {
-    if slice.is_empty() {
-        return 0;
-    }
-    let mut cached_sig: Option<Arc<WaitSignal>> = None;
-    loop {
-        let mut reg_sig: Option<Arc<WaitSignal>> = None;
-        {
-            let mut st = sock.state.lock();
-            match st.phase {
-                NetTcpPhase::Failed(err) => return err,
-                NetTcpPhase::Closed => return EPIPE,
-                NetTcpPhase::Unbound => return ENOTCONN,
-                NetTcpPhase::Connecting => {
-                    if nonblock {
-                        return EAGAIN;
-                    }
+            let n = match backend.readlink(cur.as_bytes(), &mut bytes) {
+                Ok(n) => n,
+                Err(NativeError::Missing) => {
+                    let Some(alt) = overlay_fallback(&cur) else { break };
+                    let Ok(n) = backend.readlink(alt.as_bytes(), &mut bytes) else { break };
+                    n
                 }
-                NetTcpPhase::Connected => {
-                    let avail = LINUX_NET_BUF_CAP.saturating_sub(st.tx_queue.len());
-                    if avail > 0 {
-                        let n = avail.min(slice.len());
-                        st.tx_queue.extend(&slice[..n]);
-                        let wakes = sock.publish(&st);
-                        drop(st);
-                        wake_wait_signals(wakes);
-                        wake_linux_net_worker();
-                        return n as i64;
-                    }
-                    if nonblock {
-                        return EAGAIN;
-                    }
-                }
-            }
-            if cached_sig.is_none() {
-                if let Ok(tok) = WaitToken::new() {
-                    cached_sig = Some(Arc::new(WaitSignal {
-                        token: tok,
-                        signaled: AtomicBool::new(false),
-                    }));
-                }
-            }
-            if let Some(ref sig) = cached_sig {
-                sig.signaled.store(false, Ordering::SeqCst);
-                st.waiters.push(sig.clone());
-                reg_sig = Some(sig.clone());
-            }
-        }
-        if proc_ref.exiting.load(Ordering::Acquire) {
-            return EINTR;
-        }
-        wake_linux_net_worker();
-        if let (Some(sig), Ok(home)) = (reg_sig, crate::browser_smp::homes().current()) {
-            let _wg = register_slot_wait_signal(cur_slot, &sig);
-            let _ = home.wait(&sig.token, None, &mut || {
-                !sig.signaled.load(Ordering::SeqCst) && !proc_ref.exiting.load(Ordering::Acquire)
-            });
-        } else {
-            core::hint::spin_loop();
-        }
-    }
-}
-
-fn net_tcp_recv(
-    proc_ref: &LinuxProcess,
-    cur_slot: Option<usize>,
-    sock: &Arc<LinuxNetTcp>,
-    nonblock: bool,
-    dst_addr: u64,
-    count: usize,
-    msg_flags: u32,
-) -> i64 {
-    if count == 0 {
-        return 0;
-    }
-    let peek = (msg_flags & MSG_PEEK) != 0;
-    let nb = nonblock || (msg_flags & MSG_DONTWAIT) != 0;
-    let Ok(dst_slice) = user_slice_mut(dst_addr, count) else {
-        return EFAULT;
-    };
-    let mut cached_sig: Option<Arc<WaitSignal>> = None;
-    loop {
-        let mut reg_sig: Option<Arc<WaitSignal>> = None;
-        {
-            let mut st = sock.state.lock();
-            if !st.rx_queue.is_empty() {
-                let was_high = st.rx_queue.len() >= LINUX_NET_BUF_CAP / 2;
-                let n = st.rx_queue.len().min(count);
-                let (s1, s2) = st.rx_queue.as_slices();
-                let n1 = n.min(s1.len());
-                dst_slice[..n1].copy_from_slice(&s1[..n1]);
-                if n > n1 {
-                    dst_slice[n1..n].copy_from_slice(&s2[..n - n1]);
-                }
-                if !peek {
-                    st.rx_queue.drain(..n);
-                }
-                let wakes = sock.publish(&st);
-                drop(st);
-                wake_wait_signals(wakes);
-                if !peek && was_high {
-                    wake_linux_net_worker();
-                }
-                return n as i64;
-            }
-            if st.peer_eof || st.phase == NetTcpPhase::Closed {
-                return 0;
-            }
-            if let NetTcpPhase::Failed(err) = st.phase {
-                return err;
-            }
-            if st.phase == NetTcpPhase::Unbound {
-                return ENOTCONN;
-            }
-            if nb {
-                return EAGAIN;
-            }
-            if cached_sig.is_none() {
-                if let Ok(tok) = WaitToken::new() {
-                    cached_sig = Some(Arc::new(WaitSignal {
-                        token: tok,
-                        signaled: AtomicBool::new(false),
-                    }));
-                }
-            }
-            if let Some(ref sig) = cached_sig {
-                sig.signaled.store(false, Ordering::SeqCst);
-                st.waiters.push(sig.clone());
-                reg_sig = Some(sig.clone());
-            }
-        }
-        if proc_ref.exiting.load(Ordering::Acquire) {
-            return EINTR;
-        }
-        wake_linux_net_worker();
-        if let (Some(sig), Ok(home)) = (reg_sig, crate::browser_smp::homes().current()) {
-            let _wg = register_slot_wait_signal(cur_slot, &sig);
-            let _ = home.wait(&sig.token, None, &mut || {
-                !sig.signaled.load(Ordering::SeqCst) && !proc_ref.exiting.load(Ordering::Acquire)
-            });
-        } else {
-            core::hint::spin_loop();
-        }
-    }
-}
-
-fn net_udp_dns_send(sock: &Arc<LinuxNetUdpDns>, slice: &[u8], dest: Option<([u8; 4], u16)>) -> i64 {
-    if let Some((ip, port)) = dest {
-        let mut st = sock.state.lock();
-        st.peer_ip = ip;
-        st.peer_port = port;
-    }
-    if let Some((_txid, host, qtype, _qclass, q_end)) = parse_dns_query(slice) {
-        // Immediate reply for localhost or non-A queries (AAAA -> empty NOERROR so glibc uses A!).
-        if host.eq_ignore_ascii_case("localhost") {
-            let pkt = build_dns_response(slice, q_end, qtype, &[[127, 0, 0, 1]], false);
-            let mut st = sock.state.lock();
-            let (pip, pport) = (st.peer_ip, st.peer_port);
-            st.responses.push_back((pkt, pip, pport));
-            let wakes = sock.publish(&st);
-            drop(st);
-            wake_wait_signals(wakes);
-            return slice.len() as i64;
-        }
-        if qtype != 1 {
-            // Return NOERROR with 0 answers for AAAA/HTTPS/SVCB so glibc immediately uses IPv4 A!
-            let pkt = build_dns_response(slice, q_end, qtype, &[], false);
-            let mut st = sock.state.lock();
-            let (pip, pport) = (st.peer_ip, st.peer_port);
-            st.responses.push_back((pkt, pip, pport));
-            let wakes = sock.publish(&st);
-            drop(st);
-            wake_wait_signals(wakes);
-            return slice.len() as i64;
-        }
-        let req_id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
-        sock.state.lock().pending_ids.push(req_id);
-        LINUX_NET_DNS.lock().insert(
-            req_id,
-            (
-                LinuxDnsReq {
-                    host,
-                    raw_query: slice.to_vec(),
-                    q_end,
-                    qtype,
-                    query: None,
-                    done: false,
-                    cancelled: false,
-                },
-                sock.clone(),
-            ),
-        );
-        wake_linux_net_worker();
-    }
-    slice.len() as i64
-}
-
-fn net_udp_dns_recv(
-    proc_ref: &LinuxProcess,
-    sock: &Arc<LinuxNetUdpDns>,
-    nonblock: bool,
-    dst_addr: u64,
-    count: usize,
-    src_addr_ptr: u64,
-    addrlen_ptr: u64,
-) -> i64 {
-    loop {
-        let mut st = sock.state.lock();
-        let response = st.responses.pop_front();
-        let wakes = if response.is_some() { sock.publish(&st) } else { Vec::new() };
-        drop(st);
-        wake_wait_signals(wakes);
-        if let Some((pkt, pip, pport)) = response {
-            let n = pkt.len().min(count);
-            if write_user_bytes(dst_addr, &pkt[..n]).is_err() {
-                return EFAULT;
-            }
-            if src_addr_ptr != 0 && addrlen_ptr != 0 {
-                let sa = LinuxSockAddrIn {
-                    sin_family: AF_INET as u16,
-                    sin_port: pport.to_be(),
-                    sin_addr: pip,
-                    sin_zero: [0; 8],
-                };
-                let _ = write_user_pod(src_addr_ptr, sa);
-                let _ = write_user_pod::<u32>(addrlen_ptr, size_of::<LinuxSockAddrIn>() as u32);
-            }
-            return n as i64;
-        }
-        if nonblock {
-            return EAGAIN;
-        }
-        if proc_ref.exiting.load(Ordering::Acquire) {
-            return EINTR;
-        }
-        wake_linux_net_worker();
-        if let Ok(home) = crate::browser_smp::homes().current() {
-            home.yield_now();
-        } else {
-            core::hint::spin_loop();
-        }
-    }
-}
-
-fn sys_clone3(proc_ref: &Arc<LinuxProcess>, frame: &LinuxSyscallFrame) -> i64 {
-    let args_ptr = frame.rdi;
-    let args_size = frame.rsi as usize;
-    if args_size < 64 {
-        return EINVAL;
-    }
-    let Ok(args) = read_user_pod::<LinuxCloneArgs>(args_ptr) else {
-        return EFAULT;
-    };
-    let flags = args.flags;
-    let child_stack = if args.stack != 0 && args.stack_size != 0 {
-        args.stack.saturating_add(args.stack_size)
-    } else {
-        0
-    };
-
-    if (flags & CLONE_THREAD) == 0 {
-        return sys_vfork_or_spawn(
-            proc_ref,
-            frame,
-            child_stack,
-            flags,
-            args.parent_tid,
-            args.child_tid,
-        );
-    }
-
-    if (flags & CLONE_VM) == 0 || child_stack == 0 {
-        return ENOSYS;
-    }
-
-    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
-        args.child_tid
-    } else {
-        0
-    };
-
-    let mut child_frame = *frame;
-    child_frame.rax = 0;
-    child_frame.rsp = child_stack;
-
-    let fs_base = if (flags & CLONE_SETTLS) != 0 {
-        args.tls
-    } else {
-        read_fs_base()
-    };
-
-    let (stack_lo, stack_hi) = (args.stack, child_stack);
-    let job = CloneChildJob {
-        proc_arc: proc_ref.clone(),
-        registered: Arc::new(AtomicI32::new(0)),
-        frame: child_frame,
-        tid,
-        fs_base,
-        clear_child_tid: clear_tid,
-        stack_lo,
-        stack_hi,
-        is_vfork_child: false,
-    };
-
-    let caller_orig_fs = find_current_thread_slot(frame.rsp)
-        .map(|i| THREAD_SLOTS[i].orig_fs_base.load(Ordering::Acquire))
-        .unwrap_or(0);
-    if let Err(e) = spawn_linux_os_thread(caller_orig_fs, job, flags, args.parent_tid, args.child_tid) {
-        return e;
-    }
-    tid as i64
-}
-
-fn sys_clone(proc_ref: &Arc<LinuxProcess>, frame: &LinuxSyscallFrame) -> i64 {
-    let flags = frame.rdi;
-    let child_stack = frame.rsi;
-    let parent_tidptr = frame.rdx;
-    let child_tidptr = frame.r10;
-    let newtls = frame.r8;
-
-    // Process creation: posix_spawn (CLONE_VM|CLONE_VFORK|SIGCHLD) and glibc spawn-exec
-    // (SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) both have CLONE_THREAD == 0.
-    if (flags & CLONE_THREAD) == 0 {
-        return sys_vfork_or_spawn(
-            proc_ref,
-            frame,
-            child_stack,
-            flags,
-            parent_tidptr,
-            child_tidptr,
-        );
-    }
-
-    if (flags & CLONE_VM) == 0 || child_stack == 0 {
-        return ENOSYS;
-    }
-
-    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
-        child_tidptr
-    } else {
-        0
-    };
-
-    let mut child_frame = *frame;
-    child_frame.rax = 0;
-    child_frame.rsp = child_stack;
-
-    let fs_base = if (flags & CLONE_SETTLS) != 0 {
-        newtls
-    } else {
-        read_fs_base()
-    };
-
-    let (stack_lo, stack_hi) = proc_ref.current_vm().read().exact_stack_bounds(child_stack, 2 * 1024 * 1024);
-    let job = CloneChildJob {
-        proc_arc: proc_ref.clone(),
-        registered: Arc::new(AtomicI32::new(0)),
-        frame: child_frame,
-        tid,
-        fs_base,
-        clear_child_tid: clear_tid,
-        stack_lo,
-        stack_hi,
-        is_vfork_child: false,
-    };
-
-    let caller_orig_fs = find_current_thread_slot(frame.rsp)
-        .map(|i| THREAD_SLOTS[i].orig_fs_base.load(Ordering::Acquire))
-        .unwrap_or(0);
-    if let Err(e) = spawn_linux_os_thread(caller_orig_fs, job, flags, parent_tidptr, child_tidptr) {
-        return e;
-    }
-    tid as i64
-}
-
-static CANONICAL_EXE_CACHE: spin::RwLock<BTreeMap<String, String>> =
-    spin::RwLock::new(BTreeMap::new());
-
-fn canonicalize_exe_path(backend: &Backend, raw_path: &str) -> String {
-    if crate::linux_tmpfs::strip_tmpfs_prefix(raw_path).is_none() {
-        if let Some(hit) = CANONICAL_EXE_CACHE.read().get(raw_path) {
-            return hit.clone();
-        }
-    }
-    let mut cur = String::from(raw_path);
-    let mut tmp = vec![0u8; 4096];
-    for _ in 0..8 {
-        if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&cur) {
-            let Ok(link) = crate::linux_tmpfs::global().readlink(rel) else {
-                break;
+                _ => break,
             };
-            let parent = match cur.rfind('/') {
-                Some(0) | None => "/",
-                Some(i) => &cur[..i],
-            };
-            cur = normalize_posix_path(parent, &link);
-            continue;
-        }
-        let target_len = match backend.readlink(cur.as_bytes(), &mut tmp) {
-            Ok(n) => Some(n),
-            Err(NativeError::Missing) => {
-                if let Some(alt) = overlay_fallback(&cur) {
-                    match backend.readlink(alt.as_bytes(), &mut tmp) {
-                        Ok(n) => {
-                            cur = alt;
-                            Some(n)
-                        }
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
+            bytes[..n].to_vec()
         };
-        let Some(n) = target_len else { break };
-        let Ok(link) = core::str::from_utf8(&tmp[..n]) else { break };
-        let parent = match cur.rfind('/') {
-            Some(0) | None => "/",
-            Some(i) => &cur[..i],
+        links.extend_from_slice(cur.as_bytes());
+        links.push(0);
+        links.extend_from_slice(&target);
+        links.push(0);
+        let Ok(next) = path_bytes(|buf| lrc_resolve(b"/", b"/", AT_FDCWD, b"", raw.as_bytes(), &links, true, buf)) else {
+            break;
         };
-        cur = normalize_posix_path(parent, link);
-    }
-    if crate::linux_tmpfs::strip_tmpfs_prefix(raw_path).is_none() {
-        let mut cache = CANONICAL_EXE_CACHE.write();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(String::from(raw_path), cur.clone());
+        cur = next.into_string();
     }
     cur
 }
 
-fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i64 {
+fn sys_execve(tid: i32, exec_slot: Option<usize>, proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i64 {
     let Ok(env) = host_env() else { return ENOMEM };
-    let Ok(backend) = get_backend() else { return EIO };
+    let Ok(backend) = get_backend() else {
+        return EIO;
+    };
 
-    // Changing a live sibling's address space is unsupported. With one
-    // registered thread there is no concurrent caller that can start a clone.
-    if proc_ref.live_threads.load(Ordering::Acquire) != 1 {
-        return EAGAIN;
-    }
     let raw_path = match read_user_cstr(frame.rdi, 4096) {
         Ok(s) => s,
         Err(e) => return e,
@@ -10101,16 +8479,28 @@ fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i6
         Err(e) => return e,
     };
 
+    if let Err(e) = fs_check(proc_ref, tid, &exe_path, 1) {
+        return e;
+    }
     // Immediately restore parent's `*__environ` BEFORE the slow ELF/stack load so
     // sibling threads in a multi-threaded parent (`cargo`) never observe the child's
     // temporary `*__environ = envp` during `prepare_fresh_vm_for_exec`. If loading
     // fails (e.g. `ENOENT` during `execvp` PATH search), restore child's values.
-    let saved_parent_env = proc_ref.vfork_saved_environs.lock().clone();
+    let mut envp = envp;
+    wayland::environment(&mut envp);
+    let rc = lpt_exec_begin(tid);
+    if rc < 0 {
+        return rc;
+    }
+    let mut words = vec![0; proc_ref.env_words.load(Ordering::Acquire)];
+    let count = lpt_exec_environ(tid, &mut words);
+    if count < 0 {
+        return lpt_exec_finish(tid, count, 0, 0, 0, 0);
+    }
+    let saved_parent_env: Vec<_> = words[..count as usize].chunks_exact(2).map(|p| (p[0], p[1])).collect();
     let child_env_snapshot: Vec<(u64, u64)> = if !saved_parent_env.is_empty() {
-        let snap: Vec<(u64, u64)> = saved_parent_env
-            .iter()
-            .filter_map(|&(addr, _)| read_user_pod::<u64>(addr).ok().map(|v| (addr, v)))
-            .collect();
+        let snap: Vec<(u64, u64)> =
+            saved_parent_env.iter().filter_map(|&(addr, _)| read_user_pod::<u64>(addr).ok().map(|v| (addr, v))).collect();
         for &(addr, old_val) in &saved_parent_env {
             let _ = write_user_pod::<u64>(addr, old_val);
         }
@@ -10119,7 +8509,10 @@ fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i6
         Vec::new()
     };
 
-    let cmdline = if argv.is_empty() { vec![exe_path.clone()] } else { argv };
+    let cmdline = match arguments(&exe_path, &argv, false) {
+        Ok(v) => v,
+        Err(e) => return lpt_exec_finish(tid, e, 0, 0, 0, 0),
+    };
     // Dynamic Linux-style kernel heap growth on heavy concurrent workloads:
     // no spinlocks are held here and local IRQs are unmasked.
     let heap_free = crate::HEAP.capacity_bytes().saturating_sub(crate::HEAP.used_bytes());
@@ -10129,26 +8522,28 @@ fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i6
         }
     }
     let prev_vm_mask = proc_ref.current_vm().read().used_cpus.clone();
-    let (mut new_vm, new_entry, new_sp, s_lo, s_hi) =
-        match prepare_fresh_vm_for_exec(env, backend, &exe_path, &cmdline, &envp) {
+    let ids = *proc_ref.credentials.lock();
+    let (mut new_vm, new_entry, new_sp, s_lo, s_hi, auxv) =
+        match prepare_fresh_vm_for_exec(env, backend, &exe_path, &cmdline, &envp, ids) {
             Ok(v) => v,
             Err(e) => {
                 set_scheduler_vm_mask(Some(prev_vm_mask));
                 for &(addr, cur_val) in &child_env_snapshot {
                     let _ = write_user_pod::<u64>(addr, cur_val);
                 }
-                return e;
+                return lpt_exec_finish(tid, e, 0, 0, 0, 0);
             }
         };
-    if let Err(e) = proc_ref.descs.exec() {
+    if let Err(e) = flush_socket_files(proc_ref, &[]).and_then(|_| proc_ref.descs.exec()) {
         set_scheduler_vm_mask(Some(prev_vm_mask));
         new_vm.retire_all(env);
         for &(addr, cur_val) in &child_env_snapshot {
             let _ = write_user_pod::<u64>(addr, cur_val);
         }
-        return e;
+        return lpt_exec_finish(tid, e, 0, 0, 0, 0);
     }
-    proc_ref.vfork_saved_environs.lock().clear();
+    *proc_ref.auxv.lock() = auxv;
+    proc_ref.env_words.store(0, Ordering::Release);
 
     // Replace process VM, retiring old VM ONLY if exclusively owned by this process!
     let old_vm = {
@@ -10167,12 +8562,9 @@ fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i6
     if let Ok(home) = crate::browser_smp::homes().current() {
         home.reset_current_fork_util();
     }
-    proc_ref.used_cpus.store(
-        crate::arch::runtime::current_cpu_index()
-            .map(|c| 1u64 << c)
-            .unwrap_or(u64::MAX),
-        Ordering::Release,
-    );
+    proc_ref
+        .used_cpus
+        .store(crate::arch::runtime::current_cpu_index().map(|c| 1u64 << c).unwrap_or(u64::MAX), Ordering::Release);
 
     *proc_ref.exe_path.lock() = canonicalize_exe_path(backend, &exe_path);
     *proc_ref.cmdline.lock() = cmdline;
@@ -10180,7 +8572,7 @@ fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i6
     *proc_ref.libc_fork_redirect.lock() = None;
 
     // Look up current thread slot BEFORE zeroing FS_BASE so we always update THIS thread's slot!
-    let exec_slot = find_current_thread_slot(frame.rsp);
+
     write_fs_base(0);
     if let Some(idx) = exec_slot {
         let old_fs = THREAD_SLOTS[idx].fs_base.load(Ordering::Acquire);
@@ -10192,31 +8584,26 @@ fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i6
         THREAD_SLOTS[idx].user_stack_hi.store(s_hi, Ordering::Release);
     }
 
-    // Wake vfork parent now that child has its own independent VM and stack!
+    lpt_exec_finish(tid, 0, new_entry, s_lo, s_hi, proc_ref.used_cpus.load(Ordering::Acquire));
     proc_ref.signal_vfork_done();
 
-    // Overwrite syscall frame so aluminos_linux_return_from_frame jumps straight into new _start!
-    *frame = LinuxSyscallFrame {
-        rax: 0,
-        rdi: 0,
-        rsi: 0,
-        rdx: 0,
-        r10: 0,
-        r8: 0,
-        r9: 0,
-        rcx: new_entry,
-        r11: 0x202,
-        rsp: new_sp,
-        rbp: 0,
-        rbx: 0,
-        r12: 0,
-        r13: 0,
-        r14: 0,
-        r15: 0,
-        mxcsr: 0x1f80,
-        _pad: 0,
-        _pad2: 0,
-        xmm: [[0; 2]; 16],
+    // SAFETY: all fields are integers. The register array covers the full x86 frame.
+    *frame = unsafe {
+        if CURRENT_ELF_MACHINE == 183 {
+            LinuxSyscallFrame {
+                rcx: new_entry,
+                rsp: new_sp,
+                r11: 4, // EL1t, IRQs enabled
+                ..core::mem::zeroed()
+            }
+        } else {
+            let mut regs = [0; FRAME_WORDS];
+            let rc = lpt_exec_frame(new_entry, new_sp, &mut regs);
+            if rc != 0 {
+                return rc;
+            }
+            core::mem::transmute::<FrameWords, LinuxSyscallFrame>(regs)
+        }
     };
     0
 }
@@ -10230,45 +8617,55 @@ fn sys_wait4(
     usage: u64,
     waitid: bool,
 ) -> Result<i64, i64> {
-    let output_len = if out == 0 { 0 } else if waitid { 128 } else { size_of::<i32>() };
+    let output_len = if out == 0 {
+        0
+    } else if waitid {
+        128
+    } else {
+        size_of::<i32>()
+    };
     let usage_len = if usage == 0 { 0 } else { size_of::<LinuxRusage>() };
     let vm = proc.current_vm();
     loop {
         let seq = proc.child_exit_seq.load(Ordering::SeqCst);
         let pin = pin_outputs(proc, &vm, &[(out, output_len), (usage, usage_len)])?;
-        let mut status = 0;
-        let (pid, reaped) = {
-            let mut map = PROCESSES.lock();
-            let pid = lpf::lpf_wait4(proc.pid, target, options, &mut status);
-            let reaped = if pid > 0 { map.remove(&pid) } else { None };
-            (pid, reaped)
+        let tid = slot_tid(cur_slot);
+        let mut status = [0; 128];
+        let mut rusage = [0; 144];
+        let rc = if waitid {
+            lpt_waitid(tid, u32::from(target > 0), target, options | 4, &mut status, &mut rusage)
+        } else {
+            lpt_wait4(tid, target, options, &mut status, &mut rusage)
         };
-        drop(reaped);
-        if pid >= 0 {
-            if waitid && out != 0 {
-                let mut info = [0u32; 32];
-                if pid > 0 {
-                    info[0] = 17; // SIGCHLD
-                    info[2] = 1; // CLD_EXITED
-                    info[4] = pid as u32;
-                    info[5] = LINUX_UID;
-                    info[6] = status >> 8;
-                }
-                write_user_pod(out, info)?;
-            } else if pid > 0 && out != 0 {
-                write_user_pod(out, status)?;
+        if rc >= 0 {
+            if output_len != 0 && (waitid || rc > 0) {
+                write_user_bytes(out, &status[..output_len])?;
             }
-            if pid > 0 && usage != 0 {
-                write_user_pod(usage, LinuxRusage::default())?;
+            if usage_len != 0 && (rc > 0 || (waitid && status[0] != 0)) {
+                write_user_bytes(usage, &rusage)?;
             }
-            return Ok(if waitid { 0 } else { pid as i64 });
+            let reaped = if waitid && options & 0x01000000 == 0 {
+                u32::from_le_bytes(status[16..20].try_into().unwrap()) as u64
+            } else if !waitid {
+                rc as u64
+            } else {
+                0
+            };
+            if reaped != 0 {
+                for_events(|_, e| {
+                    if let Event::Process(state, _) = e
+                        && state[0] == reaped
+                    {
+                        let generation = state[1];
+                        lrc_pidfd_event(state, generation, 2, 0);
+                    }
+                });
+            }
+            return Ok(rc);
         }
         drop(pin);
-        if pid as i64 != EAGAIN {
-            return Err(pid as i64);
-        }
-        if proc.exiting.load(Ordering::Acquire) || take_thread_intr(cur_slot) {
-            return Err(EINTR);
+        if rc != EAGAIN {
+            return Err(rc);
         }
         let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
             core::hint::spin_loop();
@@ -10285,7 +8682,8 @@ fn sys_wait4(
         let _wg = register_slot_wait_token(cur_slot, &tok);
         let _ = home.wait(&tok, None, &mut || {
             proc.child_exit_seq.load(Ordering::SeqCst) == seq
-                && !proc.exiting.load(Ordering::Acquire) && !is_thread_intr(cur_slot)
+                && !proc.exiting.load(Ordering::Acquire)
+                && !is_thread_intr(cur_slot)
         });
         proc.child_exit_waiters.lock().retain(|t| !Arc::ptr_eq(t, &tok));
     }
@@ -10295,255 +8693,689 @@ fn timespec_ns(ts: LinuxTimespec) -> Result<u64, i64> {
     if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
         return Err(EINVAL);
     }
-    (ts.tv_sec as u64).checked_mul(1_000_000_000)
-        .and_then(|ns| ns.checked_add(ts.tv_nsec as u64)).ok_or(EOVERFLOW)
+    (ts.tv_sec as u64).checked_mul(1_000_000_000).and_then(|ns| ns.checked_add(ts.tv_nsec as u64)).ok_or(EOVERFLOW)
 }
 
 fn ns_to_timespec(ns: u64) -> LinuxTimespec {
     LinuxTimespec { tv_sec: (ns / 1_000_000_000) as i64, tv_nsec: (ns % 1_000_000_000) as i64 }
 }
-
-impl LinuxTimerFd {
-    // Match the core's phase-preserving advancement, including disarm on
-    // horizon overflow. gettime observes the next period without consuming.
-    fn next_after(&self, now: u64) -> u64 {
-        let deadline = self.next_deadline_ns.load(Ordering::Relaxed);
-        let interval = self.interval_ns.load(Ordering::Relaxed);
-        if deadline == 0 || deadline > now { return deadline; }
-        if interval == 0 { return 0; }
-        now.checked_add(interval - (now - deadline) % interval).unwrap_or(0)
-    }
-
-    fn snapshot(&self, now: u64) -> [LinuxTimespec; 2] {
-        [ns_to_timespec(self.interval_ns.load(Ordering::Relaxed)),
-         ns_to_timespec(self.next_after(now).saturating_sub(now))]
-    }
+fn process_info(pid: i32) -> [u64; 12] {
+    let mut info = [0; 12];
+    lpt_process_info(pid, &mut info);
+    info
 }
 
-fn timer_control(proc: &LinuxProcess, num: i32, set: Option<(u32, u64)>, out: u64) -> Result<i64, i64> {
-    let slot = proc.get_desc(num)?;
-    let DescKind::TimerFd(timer) = &slot.open.kind else { return Err(EINVAL) };
-    let env = host_env()?;
-    let spec = if let Some((flags, input)) = set {
-        if flags & !1 != 0 { return Err(EINVAL); }
-        let [interval, value] = read_user_pod::<[LinuxTimespec; 2]>(input)?;
-        Some((flags, timespec_ns(interval)?, timespec_ns(value)?))
-    } else {
-        None
-    };
-    let vm = proc.current_vm();
-    let len = if set.is_some() && out == 0 { 0 } else { size_of::<[LinuxTimespec; 2]>() };
-    let _pin = pin_outputs(proc, &vm, &[(out, len)])?;
-    let now = now_monotonic_ns(env);
-    let mut arm = None;
-    if let Some((flags, interval, value)) = spec {
-        let deadline = if value == 0 {
-            0
-        } else if flags == 0 {
-            now.checked_add(value).ok_or(EOVERFLOW)?
-        } else if timer.clock == CLOCK_REALTIME {
-            let wall = timespec_ns(now_wall_ts(env))?;
-            if value >= wall {
-                now.checked_add(value - wall).ok_or(EOVERFLOW)?.max(1)
-            } else {
-                now.saturating_sub(wall - value).max(1)
+fn process_control(proc: &LinuxProcess, tid: i32, nr: u64, a: u64, b: u64, c: u64, d: u64) -> Result<i64, i64> {
+    match nr {
+        SYS_RT_SIGACTION => {
+            let input = if b != 0 { read_user_pod::<[u64; 4]>(b)? } else { [0; 4] };
+            let mut old = [0; 4];
+            checked(lpt_sigaction(tid, a as u32, b != 0, &input, &mut old))?;
+            if c != 0 {
+                let mut bytes = [0; 32];
+                checked(lrc_sigaction(old[0], old[1], old[2], old[3], &mut bytes))?;
+                write_user_bytes(c, &bytes)?;
             }
-        } else {
-            value
-        };
-        arm = Some((deadline, interval));
+        }
+        SYS_RT_SIGPROCMASK => {
+            let input = if b != 0 { read_user_pod::<u64>(b)? } else { 0 };
+            let mut old = [0];
+            checked(lpt_sigprocmask(tid, a as i32, b != 0, &[input], &mut old))?;
+            if c != 0 {
+                write_user_pod(c, old)?;
+            }
+        }
+        SYS_SYSINFO => {
+            let mut out = [0; 14];
+            checked(lpt_sysinfo(now_monotonic_ns(host_env()?) / 1_000_000_000, &mut out))?;
+            let mut bytes = [0; 112];
+            checked(lrc_sysinfo(out[0], &out[1..4], out[4], out[5], out[10] as u32, &mut bytes))?;
+            write_user_bytes(a, &bytes)?;
+        }
+        SYS_SETRLIMIT | SYS_GETRLIMIT | SYS_PRLIMIT64 => {
+            let (resource, input, old) = match nr {
+                SYS_SETRLIMIT => (a, b, 0),
+                SYS_GETRLIMIT => (a, 0, b),
+                _ if a == 0 || a as i32 == proc.pid => (b, c, d),
+                _ => return Err(ESRCH),
+            };
+            let pair = if input != 0 { Some(read_user_pod::<[u64; 2]>(input)?) } else { None };
+            let mut prev = [0; 2];
+            checked(lrc_prlimit(&mut *proc.credentials.lock(), resource as u32, pair.as_slice().as_flattened(), &mut prev))?;
+            if old != 0 {
+                write_user_pod(old, prev)?;
+            }
+        }
+        SYS_PRCTL => {
+            let mut buf = [0; 16];
+            if !matches!(a, 1..=4 | PR_SET_NAME | PR_GET_NAME | 38 | 39) {
+                return Ok(lpt_prctl(a, &mut buf));
+            }
+            if a == PR_SET_NAME {
+                for (i, byte) in buf[..15].iter_mut().enumerate() {
+                    *byte = read_user_pod(b.checked_add(i as u64).ok_or(EFAULT)?)?;
+                    if *byte == 0 {
+                        break;
+                    }
+                }
+            }
+            let rc = if matches!(a, 3 | 4) {
+                checked(lrc_prctl(&mut *proc.credentials.lock(), a as u32, b, &mut buf))?
+            } else {
+                let rc = checked(lpt_prctl_task(tid, a, b, &mut buf))?;
+                if a == PR_SET_NAME && tid == proc.pid {
+                    checked(lrc_prctl(&mut *proc.credentials.lock(), a as u32, b, &mut buf))?;
+                }
+                rc
+            };
+            match a {
+                2 => write_user_bytes(b, &buf[..4])?,
+                PR_GET_NAME => write_user_bytes(b, &buf)?,
+                _ => {}
+            }
+            return Ok(rc);
+        }
+        _ => {
+            let mut out = [0; 18];
+            checked(lpt_control(tid, nr, a, b, &mut out))?;
+            if nr == SYS_SIGALTSTACK {
+                if b != 0 {
+                    let mut buf = [0; 24];
+                    checked(lrc_sigaltstack(out[0], out[1] as u32, out[2], &mut buf))?;
+                    write_user_bytes(b, &buf)?;
+                }
+            } else {
+                let mut buf = [0; 144];
+                checked(lrc_rusage(
+                    out[0] * 1_000_000_000 + out[1] * 1000,
+                    out[2] * 1_000_000_000 + out[3] * 1000,
+                    &out[4..],
+                    &mut buf,
+                ))?;
+                write_user_bytes(b, &buf)?;
+            }
+        }
     }
-    let mut state = DESCRIPTORS.lock();
-    let (table, alias) = state.locate(&slot.open).ok_or(EBADF)?;
-    let previous = timer.snapshot(now);
-    if let Some((deadline, interval)) = arm {
-        let rc = lpf::lpf_timerfd_set(table, alias, deadline, interval, now);
-        if rc < 0 { return Err(rc as i64); }
-        timer.next_deadline_ns.store(deadline, Ordering::Relaxed);
-        timer.interval_ns.store(interval, Ordering::Relaxed);
-    }
-    drop(state);
-    if arm.is_some() { notify_io(); }
-    if len != 0 { write_user_pod(out, previous)?; }
+    Ok(0)
+}
+fn statfs(proc: &LinuxProcess, nr: u64, arg: u64, dst: u64) -> Result<i64, i64> {
+    let mut buf = [0; 120];
+    let magic = |path: &str| match lrc_path_kind(path.as_bytes()) {
+        1 => 0x9fa0,
+        2 => 0x62656572,
+        3 | 4 => 0x01021994,
+        _ => 0xef53,
+    };
+    let fs = if nr == SYS_STATFS {
+        let path = proc.resolve_path_buf(AT_FDCWD, read_user_cstr_buf(arg, 4096)?)?;
+        magic(path.as_str())
+    } else {
+        let slot = proc.get_desc(arg as i32)?;
+        match &slot.open.kind {
+            DescKind::VirtualDir(p) | DescKind::Path(p, _) | DescKind::Snapshot(p, _) => magic(p),
+            DescKind::Audio(..) => 0x01021994,
+            DescKind::Tmpfs(_) => 0x01021994,
+            DescKind::Regular(_) => 0xef53,
+            _ => {
+                checked(lfd_statfs(slot.owner, slot.number, &[], &mut buf))?;
+                u64::from_le_bytes(buf[..8].try_into().unwrap())
+            }
+        }
+    };
+    checked(lrc_statfs(fs, &mut buf))?;
+    write_user_bytes(dst, &buf)?;
     Ok(0)
 }
 
-fn counter_io(
-    proc: &LinuxProcess, slot: Option<usize>, open: &Arc<OpenDesc>,
-    out: u64, write: Option<u64>, nonblock: bool,
-) -> Result<i64, i64> {
-    let vm = proc.current_vm();
-    loop {
-        let seq = IO_SEQ.load(Ordering::SeqCst);
-        let pin = if write.is_none() { Some(pin_outputs(proc, &vm, &[(out, 8)])?) } else { None };
-        let now = if matches!(open.kind, DescKind::TimerFd(_)) { now_monotonic_ns(host_env()?) } else { 0 };
-        let (rc, value, deadline) = DESCRIPTORS.lock().counter(open, write, now)?;
-        if rc == 0 {
-            if write.is_none() { write_user_pod(out, value)?; }
-            drop(pin);
-            notify_io();
-            return Ok(8);
-        }
-        drop(pin);
-        if rc != EAGAIN || nonblock { return Err(rc); }
-        wait_io(proc, slot, seq, deadline)?;
+fn truncate_tmpfs(node: &crate::linux_tmpfs::TmpfsNode, len: u64) -> i64 {
+    use crate::linux_tmpfs::TmpfsNode;
+    let TmpfsNode::File(f) = node else {
+        return if node.is_dir() { EISDIR } else { EINVAL };
+    };
+    crate::linux_tmpfs::global().truncate_file(f, len, wall_ns());
+    if SHARED_RO_COUNT.load(Ordering::Relaxed) != 0 {
+        evict_shared_ro_inode(f.ino | (1u64 << 63));
     }
+    if f.len() == len { 0 } else { EFBIG }
 }
 
-impl DescriptorState {
-    fn counter(
-        &mut self, open: &Arc<OpenDesc>, write: Option<u64>, now: u64,
-    ) -> Result<(i64, u64, Option<u64>), i64> {
-        let mut value = 0;
-        let mut deadline = None;
-        let (table, num) = self.locate(open).ok_or(EBADF)?;
-        let rc = match (&open.kind, write) {
-            (DescKind::EventFd(ev), Some(add)) => {
-                let rc = lpf::lpf_eventfd_write(table, num, add);
-                if rc == 0 { ev.counter.fetch_add(add, Ordering::Relaxed); }
-                rc
-            }
-            (DescKind::EventFd(ev), None) => {
-                let rc = lpf::lpf_eventfd_read(table, num, &mut value);
-                if rc == 0 { ev.counter.fetch_sub(value, Ordering::Relaxed); }
-                rc
-            }
-            (DescKind::TimerFd(timer), None) => {
-                let rc = lpf::lpf_timerfd_poll(table, num, now, true, &mut value);
-                if rc == 0 {
-                    timer.next_deadline_ns.store(timer.next_after(now), Ordering::Relaxed);
-                } else {
-                    let dl = timer.next_deadline_ns.load(Ordering::Relaxed);
-                    if dl != 0 { deadline = Some(dl); }
-                }
-                rc
-            }
-            _ => return Err(EINVAL),
-        };
-        Ok((rc as i64, value, deadline))
+type LockKey = (u64, u64, bool);
+static LOCKS: spin::Mutex<BTreeMap<LockKey, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
+fn unlock(owner: u64, records: bool, inode: Option<(u64, u64)>) {
+    LOCKS.lock().retain(|&(dev, ino, kind), table| {
+        if kind == records && inode.is_none_or(|key| key == (dev, ino)) {
+            lrc_unlock_owner(table, owner);
+        }
+        table.chunks_exact(4).any(|p| p[0] != 0)
+    });
+}
+fn native_record(reg: &OpenRegular, cmd: u32, pos: u64, size: u64, record: &mut [u8; 32]) -> i64 {
+    use aluminos_native_services::FileLockKind::{Read, Write};
+    let Ok(backend) = get_backend() else { return EIO };
+    let mut range = [0; 4];
+    let mut normalized = *record;
+    let kind = i16::from_le_bytes([record[0], record[1]]);
+    if kind == 2 && cmd == F_GETLK {
+        return EINVAL;
     }
-
-    // DerpL owns the watch list. Service every live timer at the earliest
-    // deadline so watches still fire when only a forked alias survives.
-    fn refresh_timers(&mut self, now: u64, mut deadline: Option<u64>) -> Option<u64> {
-        for id in 1..=OFD_LIMIT {
-            let Some(binding) = &self.files[id] else { continue };
-            let DescKind::TimerFd(timer) = &binding.open.kind else { continue };
-            let dl = timer.next_deadline_ns.load(Ordering::Relaxed);
-            if dl > now {
-                deadline = Some(deadline.map_or(dl, |d| d.min(dl)));
-            } else if dl != 0 {
-                if let Some((table, num)) = self.alias(id) {
-                    let mut count = 0;
-                    lpf::lpf_timerfd_poll(table, num, now, false, &mut count);
-                }
+    if kind == 2 {
+        normalized[..2].copy_from_slice(&0i16.to_le_bytes());
+    }
+    let rc = lrc_fcntl_lock(&mut range, 1, F_SETLK, pos, size, &mut normalized);
+    if rc < 0 {
+        return rc;
+    }
+    let start = range[1];
+    let len = if range[2] == u64::MAX { 0 } else { range[2] - start };
+    let mode = if kind == 1 { Write } else { Read };
+    let result = if cmd == F_GETLK {
+        backend.query_file_lock(&reg.file.0, start, len, mode).map(|hit| {
+            if let Some(lock) = hit {
+                record.fill(0);
+                record[0] = match lock.kind {
+                    Read => 0,
+                    Write => 1,
+                };
+                record[8..16].copy_from_slice(&lock.start.to_le_bytes());
+                record[16..24].copy_from_slice(&lock.length.to_le_bytes());
+                record[24..28].copy_from_slice(&(lock.owner.get() as i32).to_le_bytes());
+            } else {
+                record[..2].copy_from_slice(&2i16.to_le_bytes());
+            }
+        })
+    } else {
+        backend.set_file_lock(&reg.file.0, start, len, (kind != 2).then_some(mode))
+    };
+    result.map_or_else(map_native_err, |_| 0)
+}
+fn file_lock(proc: &LinuxProcess, cur: Option<usize>, number: i32, cmd: u32, arg: u64) -> Result<i64, i64> {
+    let slot = proc.get_desc(number)?;
+    let st = stat_for_slot(proc, &slot)?;
+    let key = (st.st_dev, st.st_ino, cmd != 0);
+    let mut record = if cmd == 0 { [0; 32] } else { read_user_pod::<[u8; 32]>(arg)? };
+    let rc = io_retry(proc, cur, |_| {
+        let pos = slot.position();
+        if cmd != 0
+            && let DescKind::Regular(reg) = &slot.open.kind
+        {
+            let rc = native_record(reg, cmd, pos, st.st_size.max(0) as u64, &mut record);
+            if rc != map_native_err(NativeError::Unsupported) {
+                return if rc == EAGAIN && cmd == F_SETLKW { -512 } else { rc };
             }
         }
-        deadline
-    }
-
-    fn poll(&self, table: usize, num: i32, want: i16, now: u64) -> i16 {
-        let info = lpf::lpf_fd_info(table, num as usize);
-        let Some(binding) = &self.files[info.file] else { return POLLNVAL };
-        let mut bits = match &binding.open.kind {
-            DescKind::StdinNull => POLLIN | POLLHUP,
-            DescKind::Console { .. } => POLLOUT,
-            DescKind::Regular(_) | DescKind::Tmpfs(_) | DescKind::Virtual { .. }
-            | DescKind::MemFd(_) => POLLIN | POLLOUT,
-            DescKind::EventFd(ev) => {
-                let count = ev.counter.load(Ordering::Relaxed);
-                (if count != 0 { POLLIN } else { 0 }) | (if count < u64::MAX - 1 { POLLOUT } else { 0 })
-            }
-            DescKind::TimerFd(timer) => {
-                let dl = timer.next_deadline_ns.load(Ordering::Relaxed);
-                if dl != 0 && dl <= now { POLLIN } else { 0 }
-            }
-            _ => binding.ready as i16,
+        let mut locks = LOCKS.lock();
+        let table = locks.entry(key).or_default();
+        if table.chunks_exact(4).filter(|r| r[0] == 0).take(2).count() < 2 {
+            table.resize(table.len() + 16, 0)
+        }
+        let rc = if cmd == 0 {
+            lrc_flock(table, Arc::as_ptr(&slot.open) as u64, arg as u32)
+        } else {
+            lrc_fcntl_lock(table, proc.pid as u64, cmd, pos, st.st_size.max(0) as u64, &mut record)
         };
-        if bits & POLLIN != 0 { bits |= POLLRDNORM; }
-        if bits & POLLOUT != 0 { bits |= POLLWRNORM; }
-        bits & (want | POLLHUP | POLLERR)
+        if table.chunks_exact(4).all(|p| p[0] == 0) {
+            locks.remove(&key);
+        }
+        if rc == EAGAIN && (cmd == F_SETLKW || cmd == 0 && arg & 4 == 0) { -512 } else { rc }
+    });
+    if rc == 0 && cmd == F_GETLK {
+        write_user_bytes(arg, &record)?
     }
+    Ok(rc)
+}
+fn file_operation(proc: &LinuxProcess, nr: u64, number: i32, a: u64, b: u64, c: u64) -> Result<i64, i64> {
+    let slot = proc.get_desc(number)?;
+    let (owner, number) = (slot.owner, slot.number);
+    if nr == SYS_LSEEK {
+        if slot.kind == 17 && matches!(b as i32, SEEK_END | 3 | 4) {
+            let st = stat_for_slot(proc, &slot)?;
+            checked(lfd_complete(slot.identity, slot.position(), file_meta(&st)))?;
+        }
+        return Ok(lfd_lseek(owner, number, a as i64, b as u32));
+    }
+    let len = if nr == SYS_FALLOCATE {
+        let rc = lfd_fallocate(owner, number, a as u32, b as i64, c as i64);
+        if rc != EOPNOTSUPP || slot.kind != 17 || a != 0 {
+            return Ok(rc);
+        }
+        let end = checked(lrc_fallocate_end(b as i64, c as i64, slot.open.file_len()?))?;
+        if end == 0 {
+            return Ok(0);
+        }
+        end as u64
+    } else {
+        a
+    };
+    Ok(match &slot.open.kind {
+        DescKind::Regular(reg) => {
+            let backend = get_backend()?;
+            evict_shared_ro_for_file(backend, &reg.file.0);
+            backend.truncate_file(&reg.file.0, len).map_or_else(map_native_err, |_| 0)
+        }
+        DescKind::Tmpfs(tmp) => truncate_tmpfs(&tmp.node, len),
+        DescKind::Managed => lfd_ftruncate(owner, number, len),
+        _ => EINVAL,
+    })
 }
 
-fn epoll_ctl(proc: &LinuxProcess, ep: i32, op: i32, target: i32, addr: u64) -> Result<i64, i64> {
-    let event = match op {
-        EPOLL_CTL_ADD | EPOLL_CTL_MOD => read_user_pod::<LinuxEpollEvent>(addr)?,
-        EPOLL_CTL_DEL => LinuxEpollEvent::default(),
+fn file_control(proc: &LinuxProcess, number: i32, cmd: u32, arg: u64) -> i64 {
+    let slot = match proc.get_desc(number) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let rc = lfd_fcntl(slot.owner, slot.number, cmd, arg);
+    if rc >= 0 && cmd == F_SETFL {
+        let flags = lfd_fcntl(slot.owner, slot.number, F_GETFL, 0) as u32;
+        slot.open.status_flags.store(flags, Ordering::Release);
+        if let DescKind::Socket(id) = slot.open.kind {
+            lns_nonblock(id, flags & O_NONBLOCK != 0);
+        }
+        notify_io();
+    }
+    rc
+}
+
+enum Event {
+    Watch(Vec<u64>, alloc::collections::VecDeque<Vec<u8>>),
+    Signals(Vec<u64>),
+    Process([u64; 4], alloc::sync::Weak<LinuxProcess>),
+}
+impl Event {
+    fn bytes_available(&self) -> Result<i32, i64> {
+        // inotify reports complete records including name padding. The queue
+        // holds at most 16384 entries of at most 288 bytes each.
+        match self {
+            Self::Watch(_, queue) => Ok(queue.iter().map(|record| record.len() as i32).sum()),
+            _ => Err(ENOTTY),
+        }
+    }
+
+    fn ready(&mut self) -> u32 {
+        match self {
+            Self::Watch(_, queue) => (!queue.is_empty()) as u32,
+            Self::Signals(s) => s[1..].chunks_exact(4).enumerate().any(|(i, r)| r[0] != 0 && s[0] & (1 << i) != 0) as u32,
+            Self::Process(s, _) => lrc_pidfd_event(s, 0, 0, 0) as u32,
+        }
+    }
+    fn read(&mut self, data: &mut [u8]) -> i64 {
+        match self {
+            Self::Watch(_, queue) => {
+                if queue.is_empty() {
+                    return EAGAIN;
+                }
+                let mut pos = 0;
+                while let Some(record) = queue.front() {
+                    if pos + record.len() > data.len() {
+                        break;
+                    }
+                    data[pos..pos + record.len()].copy_from_slice(record);
+                    pos += record.len();
+                    queue.pop_front();
+                }
+                if pos == 0 { EINVAL } else { pos as i64 }
+            }
+            Self::Signals(s) => lrc_signalfd_read(s, data),
+            _ => EINVAL,
+        }
+    }
+    fn watched(&mut self, wd: u32, mask: u32, cookie: u32, name: &[u8]) -> i64 {
+        let Self::Watch(table, q) = self else { return EINVAL };
+        let mut bytes = [0; 288];
+        let n = lrc_inotify_event(table, wd, mask, cookie, name, &mut bytes);
+        if n < 0 {
+            return n;
+        }
+        if n > 0 && q.len() < 16384 {
+            q.push_back(bytes[..n as usize].to_vec())
+        }
+        0
+    }
+}
+fn for_events(mut visit: impl FnMut(i32, &mut Event)) {
+    let state = DESCRIPTORS.lock();
+    for b in state.files.values() {
+        if let DescKind::Event(e) = &b.open.kind {
+            visit(b.alias.0, &mut e.lock());
+        }
+    }
+}
+fn file_event(path: &str, mask: u32, cookie: u32) {
+    let parent = lrc_ino_hash(parent_dir(path).as_bytes());
+    let object = lrc_ino_hash(path.as_bytes());
+    for_events(|_, e| {
+        if let Event::Watch(table, _) = e {
+            let wd = |id| table.chunks_exact(2).position(|p| p[0] == id).map(|i| i as u32 + 1);
+            let (dir, file) = (wd(parent), wd(object));
+            if let Some(i) = dir {
+                e.watched(i, mask, cookie, path.rsplit('/').next().unwrap().as_bytes());
+            }
+            if let Some(i) = file {
+                e.watched(
+                    i,
+                    match mask & 4095 {
+                        512 => 1024,
+                        64 => 2048,
+                        n => n,
+                    },
+                    cookie,
+                    &[],
+                );
+            }
+        }
+    });
+    notify_io();
+}
+fn signal_event(target: i32, sig: u32, pid: i32) {
+    for_events(|owner, event| {
+        if owner == target
+            && let Event::Signals(s) = event
+        {
+            lrc_signal_pending(s, sig, pid as u32, LINUX_UID, 0, 0);
+        }
+    });
+    notify_io();
+}
+fn event_fd(proc: &LinuxProcess, nr: u64, args: [u64; 6]) -> Result<i64, i64> {
+    let [a, b, c, d, ..] = args;
+    let mut flags = 0;
+    let event = match nr {
+        253 | 294 => {
+            if nr == 294 {
+                flags = a as u32;
+                if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+                    return Err(EINVAL);
+                }
+            }
+            Event::Watch(vec![0; 512], Default::default())
+        }
+        254 | 255 => {
+            let slot = proc.get_desc(a as i32)?;
+            let DescKind::Event(e) = &slot.open.kind else { return Err(EINVAL) };
+            if nr == 255 {
+                let rc = e.lock().watched(b as u32, 0x8000, 0, &[]);
+                notify_io();
+                return checked(rc);
+            }
+            let path = proc.resolve_path_buf(AT_FDCWD, read_user_cstr_buf(b, 4096)?)?;
+            let path = path.as_str();
+            let st = path_stat(proc, path, true)?;
+            let mut guard = e.lock();
+            let Event::Watch(table, _) = &mut *guard else { return Err(EINVAL) };
+            return checked(lrc_inotify_watch(table, lrc_ino_hash(path.as_bytes()), c as u32, st.st_mode & S_IFMT == S_IFDIR));
+        }
+        282 | 289 => {
+            if nr == 289 {
+                flags = d as u32
+            }
+            let mask = read_user_pod(b)?;
+            if a as i32 != -1 {
+                let slot = proc.get_desc(a as i32)?;
+                let DescKind::Event(e) = &slot.open.kind else { return Err(EINVAL) };
+                let mut guard = e.lock();
+                let Event::Signals(state) = &mut *guard else { return Err(EINVAL) };
+                checked(lrc_signalfd(state, mask, c as usize, flags))?;
+                return Ok(a as i64);
+            }
+            let mut state = vec![0; 257];
+            checked(lrc_signalfd(&mut state, mask, c as usize, flags))?;
+            Event::Signals(state)
+        }
+        434 => {
+            let mut state = [0; 4];
+            let map = PROCESSES.lock();
+            let target = map.get(&(a as i32)).ok_or(ESRCH)?;
+            checked(lrc_pidfd_open(&mut state, a as i32, Arc::as_ptr(target) as u64, b as u32))?;
+            if target.exited.load(Ordering::Acquire) {
+                lrc_pidfd_event(&mut state, Arc::as_ptr(target) as u64, 1, target.exit_code.load(Ordering::Acquire) as u32);
+            }
+            flags = b as u32 | O_CLOEXEC;
+            Event::Process(state, Arc::downgrade(target))
+        }
+        _ => return Err(ENOSYS),
+    };
+    Ok(proc.descs.alloc(
+        Arc::new(OpenDesc { kind: DescKind::Event(spin::Mutex::new(event)), status_flags: AtomicU32::new(flags) }),
+        flags & O_CLOEXEC != 0,
+    ) as i64)
+}
+fn readiness(pid: i32, now: u64, interests: &mut [u8], bits: &mut [u64]) -> i64 {
+    let rc = lfd_poll(pid, now, interests);
+    if rc < 0 {
+        return rc;
+    }
+    for entry in interests.chunks_exact(8) {
+        let number = i32::from_ne_bytes(entry[..4].try_into().unwrap()) as usize;
+        let ready = u16::from_ne_bytes([entry[6], entry[7]]);
+        if let Some(mask) = bits.get_mut(number) {
+            *mask = if ready & 32 != 0 { u64::MAX } else { ready as u64 };
+        }
+    }
+    0
+}
+fn poll_interests(fds: impl Iterator<Item = i32>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for number in fds {
+        bytes.extend_from_slice(&number.to_ne_bytes());
+        bytes.extend_from_slice(&0x201fu32.to_ne_bytes());
+    }
+    bytes
+}
+fn event_syscall(proc: &LinuxProcess, slot: Option<usize>, nr: u64, args: [u64; 6]) -> Result<i64, i64> {
+    let [a, b, c, d, e, _] = args;
+    let pid = proc.pid;
+    let number = a as i32;
+    let env = host_env()?;
+    let timeout = |v: u64| -> Result<Option<u64>, i64> {
+        let ts = if v != 0 && matches!(nr, SYS_PPOLL | SYS_SELECT | SYS_PSELECT6 | SYS_EPOLL_PWAIT2) {
+            read_user_slice(v, 16)?
+        } else {
+            &[]
+        };
+        let mut ns = [0];
+        checked(lrc_deadline(nr, 0, v as i32, ts, 0, &mut ns))?;
+        Ok((ns[0] != u64::MAX).then_some(ns[0]))
+    };
+    let wait = |duration: Option<u64>, call: &mut dyn FnMut(u64) -> i64| -> Result<i64, i64> {
+        let end = duration.map(|n| now_monotonic_ns(env).saturating_add(n));
+        loop {
+            let seq = IO_SEQ.load(Ordering::SeqCst);
+            pump_display();
+            let now = now_monotonic_ns(env);
+            let result = checked(call(now))?;
+            if result != 0 || end.is_some_and(|t| t <= now) {
+                return Ok(result);
+            }
+            wait_io(proc, slot, seq, timer_deadline(now, end))?;
+        }
+    };
+    let rc = match nr {
+        SYS_POLL | SYS_PPOLL => {
+            if b > FD_LIMIT as u64 {
+                return Err(EINVAL);
+            }
+            let mut entries = input_bytes(a, b * 8)?.to_vec();
+            let mut interests = poll_interests(entries.chunks_exact(8).map(|p| i32::from_ne_bytes(p[..4].try_into().unwrap())));
+            let mut bits = [u64::MAX; FD_LIMIT];
+            let rc = wait(timeout(c)?, &mut |now| {
+                let rc = readiness(pid, now, &mut interests, &mut bits);
+                if rc < 0 {
+                    return rc;
+                }
+                lrc_poll(&mut entries, &bits, FD_LIMIT)
+            })?;
+            if b != 0 {
+                write_user_bytes(a, &entries)?;
+            }
+            return Ok(rc);
+        }
+        SYS_SELECT | SYS_PSELECT6 => {
+            if a > FD_LIMIT as u64 {
+                return Err(EINVAL);
+            }
+            let get = |addr: u64| -> Result<Vec<u64>, i64> {
+                let mut set = Vec::new();
+                if addr != 0 {
+                    for i in 0..a.div_ceil(64) {
+                        set.push(read_user_pod(addr.checked_add(8 * i).ok_or(EFAULT)?)?);
+                    }
+                }
+                Ok(set)
+            };
+            let (read, write, except) = (get(b)?, get(c)?, get(d)?);
+            let (mut r, mut w, mut x) = (read.clone(), write.clone(), except.clone());
+            let mut interests = poll_interests((0..number).filter(|number| {
+                let i = *number as usize;
+                [&read, &write, &except].iter().any(|set| set.get(i / 64).is_some_and(|v| v & (1u64 << (i % 64)) != 0))
+            }));
+            let mut bits = [u64::MAX; FD_LIMIT];
+            let rc = wait(timeout(e)?, &mut |now| {
+                let rc = readiness(pid, now, &mut interests, &mut bits);
+                if rc < 0 {
+                    return rc;
+                }
+                r.copy_from_slice(&read);
+                w.copy_from_slice(&write);
+                x.copy_from_slice(&except);
+                lrc_select(number as usize, FD_LIMIT, &bits, &mut r, &mut w, &mut x)
+            })?;
+            for (addr, set) in [(b, r), (c, w), (d, x)] {
+                for (i, word) in set.into_iter().enumerate() {
+                    write_user_pod(addr + i as u64 * 8, word)?;
+                }
+            }
+            return Ok(rc);
+        }
+        SYS_TIMERFD_CREATE => lfd_timerfd_create(pid, number, b as u32),
+        SYS_TIMERFD_SETTIME | SYS_TIMERFD_GETTIME => {
+            let timer = proc.get_desc(number)?;
+            let set = nr == SYS_TIMERFD_SETTIME;
+            let (flags, value, interval, out) = if set {
+                let [interval, value] = read_user_pod::<[LinuxTimespec; 2]>(c)?;
+                (b as u32, timespec_ns(value)?, timespec_ns(interval)?, d)
+            } else {
+                (0, 0, 0, b)
+            };
+            let vm = proc.current_vm();
+            let _pin = pin_outputs(proc, &vm, &[(out, if set && out == 0 { 0 } else { 32 })])?;
+            let mut old = [0; 2];
+            checked(lfd_timerfd_time(
+                timer.owner,
+                timer.number,
+                set,
+                flags,
+                value,
+                interval,
+                now_monotonic_ns(env),
+                timespec_ns(now_wall_ts(env))?,
+                &mut old,
+            ))?;
+            if out != 0 {
+                write_user_pod(out, old.map(ns_to_timespec))?;
+            }
+            0
+        }
+        SYS_EVENTFD | SYS_EVENTFD2 => lfd_eventfd(pid, a as u32, if nr == SYS_EVENTFD2 { b as u32 } else { 0 }),
+        SYS_EPOLL_CREATE if number <= 0 => return Err(EINVAL),
+        SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => lfd_epoll_create1(pid, if nr == SYS_EPOLL_CREATE1 { a as u32 } else { 0 }),
+        SYS_EPOLL_CTL => {
+            let ep = proc.get_desc(number)?;
+            let mut ev = [0; 2];
+            if b as i32 != EPOLL_CTL_DEL {
+                checked(lrc_epoll_event(
+                    CURRENT_ELF_MACHINE,
+                    read_user_slice(d, if CURRENT_ELF_MACHINE == 183 { 16 } else { 12 })?,
+                    &mut ev,
+                ))?;
+            }
+            lfd_epoll_ctl(ep.owner, ep.number, b as u32, c as i32, ev[0] as u32, ev[1])
+        }
+        _ => {
+            if c as i32 <= 0 {
+                return Err(EINVAL);
+            }
+            let ep = proc.get_desc(number)?;
+            let stride = if CURRENT_ELF_MACHINE == 183 { 16 } else { 12 };
+            let mut bytes = vec![0; stride * (c as usize).min(FD_LIMIT)];
+            if !user_addr_ok(b, bytes.len()) {
+                return Err(EFAULT);
+            }
+            let timeout = timeout(d)?;
+            let rc = wait(timeout, &mut |now| lfd_epoll_wait(ep.owner, ep.number, now, stride == 16, &mut bytes))?;
+            if rc > 0 {
+                write_user_bytes(b, &bytes[..stride * rc as usize])?;
+            }
+            return Ok(rc);
+        }
+    };
+    if rc >= 0 {
+        notify_io();
+    }
+    Ok(rc)
+}
+
+const CURRENT_ELF_MACHINE: u32 = match crate::BOOT_ARCH_NAME.as_bytes() {
+    b"aarch64" => 183,
+    b"x86_64" => 62,
+    _ => panic!("unknown Linux ELF machine"),
+};
+
+const SYS_SECCOMP: u64 = 317;
+#[derive(Clone, Default)]
+struct Policy {
+    filters: Arc<[u8]>,
+    domain: Arc<[u64]>,
+}
+static POLICIES: spin::Mutex<BTreeMap<i32, Policy>> = spin::Mutex::new(BTreeMap::new());
+fn policy(tid: i32) -> Policy {
+    POLICIES.lock().get(&tid).cloned().unwrap_or_default()
+}
+fn install_seccomp(active: &AtomicBool, tid: i32, op: u32, flags: u32, addr: u64) -> Result<i64, i64> {
+    let prog = match op {
+        0 if addr == 0 => &[][..],
+        1 => {
+            let mut addr_out = [0];
+            let n = checked(lrc_seccomp_size(read_user_slice(addr, 16)?, &mut addr_out))?;
+            read_user_slice(addr_out[0], n as usize)?
+        }
+        2 => read_user_slice(addr, 4)?,
         _ => return Err(EINVAL),
     };
-    let state = DESCRIPTORS.lock();
-    let table = proc.descs.id();
-    let ep_id = lpf::lpf_fd_info(table, ep as usize).file;
-    let instance = state.files[ep_id].as_ref().ok_or(EBADF)?;
-    if !matches!(instance.open.kind, DescKind::Epoll) { return Err(EINVAL); }
-    let id = lpf::lpf_fd_info(table, target as usize).file;
-    let binding = state.files[id].as_ref().ok_or(EBADF)?;
-    if matches!(binding.open.kind, DescKind::Regular(_) | DescKind::Tmpfs(_)
-        | DescKind::Virtual { .. } | DescKind::MemFd(_) | DescKind::StdinNull | DescKind::Console { .. })
-    {
-        return Err(EPERM);
+    let mut policies = POLICIES.lock();
+    let mut store = policies.get(&tid).map(|p| p.filters.to_vec()).unwrap_or_default();
+    store.resize(store.len().max(8) + 8 + prog.len(), 0);
+    let nnp = lpt_prctl_task(tid, 39, 0, &mut []) == 1;
+    checked(lrc_seccomp_install(&mut store, op, if op == 1 { flags & !1 } else { flags }, nnp, prog))?;
+    if op == 2 {
+        return Ok(0);
     }
-    let rc = lpf::lpf_epoll_ctl(table, ep as usize, op as u32, target as usize, event.events, event.data);
-    drop(state);
-    if rc == 0 { notify_io(); }
-    Ok(rc as i64)
-}
-
-fn epoll_wait(
-    proc: &LinuxProcess, slot: Option<usize>, ep: i32, out: u64,
-    maximum: i32, timeout: u64, pwait2: bool,
-) -> Result<i64, i64> {
-    if maximum <= 0 { return Err(EINVAL); }
-    let max = (maximum as usize).min(64);
-    let instance = proc.get_desc(ep)?.open;
-    if !matches!(instance.kind, DescKind::Epoll) { return Err(EINVAL); }
-    let env = host_env()?;
-    let start = now_monotonic_ns(env);
-    let deadline = if pwait2 {
-        if timeout == 0 { None } else {
-            Some(start.saturating_add(timespec_ns(read_user_pod(timeout)?)?))
-        }
-    } else if (timeout as i32) < 0 {
-        None
-    } else {
-        Some(start.saturating_add(timeout as u32 as u64 * 1_000_000))
-    };
-    let vm = proc.current_vm();
-    let mut batch = lpf::LpfBatch { events: [0; 64], data: [0; 64] };
-    loop {
-        let seq = IO_SEQ.load(Ordering::SeqCst);
-        let pin = pin_outputs(proc, &vm, &[(out, max * size_of::<LinuxEpollEvent>())])?;
-        let now = now_monotonic_ns(env);
-        let mut state = DESCRIPTORS.lock();
-        let (table, num) = state.locate(&instance).ok_or(EBADF)?;
-        let wake = state.refresh_timers(now, deadline);
-        let count = lpf::lpf_epoll_wait(table, num, max, &mut batch);
-        drop(state);
-        if count < 0 { return Err(count as i64); }
-        for i in 0..count as usize {
-            let event = LinuxEpollEvent { events: batch.events[i], data: batch.data[i] };
-            write_user_pod(out + (i * size_of::<LinuxEpollEvent>()) as u64, event)?;
-        }
-        drop(pin);
-        if count != 0 || deadline.is_some_and(|dl| dl <= now) {
-            return Ok(count as i64);
-        }
-        wait_io(proc, slot, seq, wake)?;
+    // The task owner validates thread group synchronization before publication.
+    let mut info = [0; 18];
+    checked(lpt_thread_info(tid, &mut info))?;
+    let rc = lpt_seccomp_install(tid, op, flags, prog);
+    if rc != 0 {
+        return Ok(rc);
     }
+    let store: Arc<[u8]> = store.into();
+    policies.entry(tid).or_default().filters = store.clone();
+    if flags & 1 != 0 {
+        let mut tids = vec![0; MAX_THREADS];
+        let n = checked(lpt_list_tids(info[0] as i32, &mut tids))?;
+        for t in tids.into_iter().take(n as usize) {
+            policies.entry(t).or_default().filters = store.clone();
+        }
+    }
+    active.store(true, Ordering::Release);
+    Ok(0)
 }
-
-// --- Master Linux x86_64 Syscall Dispatcher ---
 
 fn dispatch_syscall_fallback(
+    op: LrcSyscallOp,
     cur_slot: Option<usize>,
     frame: &mut LinuxSyscallFrame,
     exit_req: &mut Option<(i32, u64)>,
 ) -> i64 {
     let proc_arc = {
-        let slot_pid = cur_slot
-            .map(|i| THREAD_SLOTS[i].pid.load(Ordering::Acquire))
-            .unwrap_or(0);
+        let slot_pid = cur_slot.map(|i| THREAD_SLOTS[i].pid.load(Ordering::Acquire)).unwrap_or(0);
         let map = PROCESSES.lock();
         if slot_pid != 0 {
             map.get(&slot_pid).cloned()
@@ -10562,58 +9394,30 @@ fn dispatch_syscall_fallback(
         ));
         return ENOSYS;
     };
-    dispatch_syscall_inner(&proc_arc, cur_slot, frame, exit_req)
+    dispatch_syscall_inner(&proc_arc, cur_slot, op, frame, exit_req)
 }
 
 extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
     let cur_slot = find_current_thread_slot(frame.rsp);
     let mut exit_req: Option<(i32, u64)> = None;
-    let nr = frame.rax;
+    let op = lrc_dispatch(CURRENT_ELF_MACHINE, frame.rax);
     let res = if let Some(sidx) = cur_slot {
-        let exiting = || THREAD_SLOT_PROCS[sidx].0.read().as_ref()
-            .is_some_and(|p| p.exiting.load(Ordering::Acquire));
-        if nr == SYS_GETPID && !exiting() {
-            let sc = &THREAD_SLOTS[sidx].syscall_count;
-            sc.store(sc.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
-            return THREAD_SLOTS[sidx].pid.load(Ordering::Relaxed) as i64;
-        }
-        if nr == SYS_GETTID && !exiting() {
-            let sc = &THREAD_SLOTS[sidx].syscall_count;
-            sc.store(sc.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
-            return THREAD_SLOTS[sidx].tid.load(Ordering::Relaxed) as i64;
-        }
         if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
             prof_add_cpu_syscall(cpu);
         }
-        let prof_idx: Option<usize> = match nr {
-            SYS_MADVISE => {
-                prof_add(PROF_MADVISE_CALLS, 1);
-                Some(PROF_MADVISE_NS)
-            }
-            SYS_MMAP => Some(PROF_MMAP_NS),
-            SYS_MUNMAP => Some(PROF_MUNMAP_NS),
-            SYS_MPROTECT => Some(PROF_MPROTECT_NS),
-            SYS_OPEN | SYS_OPENAT => Some(PROF_OPEN_NS),
-            SYS_STAT | SYS_LSTAT | SYS_NEWFSTATAT | SYS_STATX => Some(PROF_STAT_NS),
-            SYS_READ | SYS_PREAD64 | SYS_READV => Some(PROF_READ_NS),
-            SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV => Some(PROF_WRITE_NS),
-            SYS_FUTEX => Some(PROF_FUTEX_NS),
-            SYS_CLONE | SYS_CLONE3 | SYS_VFORK | SYS_FORK | SYS_EXECVE => Some(PROF_SPAWN_EXEC_NS),
-            _ => None,
-        };
-        let t0 = if prof_idx.is_some() {
-            host_env().map_or(0, |e| e.host.now_ns())
-        } else {
-            0
-        };
+        if op.nr == SYS_MADVISE as i64 {
+            prof_add(PROF_MADVISE_CALLS, 1);
+        }
+        let prof_idx = usize::try_from(op.profile).ok();
+        let t0 = if prof_idx.is_some() { host_env().map_or(0, |e| e.host.now_ns()) } else { 0 };
         let guard = THREAD_SLOT_PROCS[sidx].0.read();
         let r = if let Some(ref proc_arc) = *guard {
-            let r = dispatch_syscall_inner(proc_arc, Some(sidx), frame, &mut exit_req);
+            let r = dispatch_syscall_inner(proc_arc, Some(sidx), op, frame, &mut exit_req);
             drop(guard);
             r
         } else {
             drop(guard);
-            dispatch_syscall_fallback(cur_slot, frame, &mut exit_req)
+            dispatch_syscall_fallback(op, cur_slot, frame, &mut exit_req)
         };
         if let Some(idx) = prof_idx {
             if t0 != 0 {
@@ -10624,7 +9428,7 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
         }
         r
     } else {
-        dispatch_syscall_fallback(cur_slot, frame, &mut exit_req)
+        dispatch_syscall_fallback(op, cur_slot, frame, &mut exit_req)
     };
     if let Some((code, ersp)) = exit_req {
         // SAFETY: all local locks and Arc guards have been dropped above before unwinding.
@@ -10636,10 +9440,17 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
 fn dispatch_syscall_inner(
     proc_arc: &Arc<LinuxProcess>,
     cur_slot: Option<usize>,
+    op: LrcSyscallOp,
     frame: &mut LinuxSyscallFrame,
     exit_req: &mut Option<(i32, u64)>,
 ) -> i64 {
     proc_arc.note_current_cpu();
+    let tid = slot_tid(cur_slot);
+    let pid = proc_arc.pid;
+    if let Some(i) = cur_slot {
+        lpt_enter(tid, THREAD_SLOTS[i].enter_rsp.load(Ordering::Acquire));
+    }
+    lpt_trace(tid, frame.rax, proc_arc.used_cpus.load(Ordering::Acquire));
     if proc_arc.exiting.load(Ordering::Acquire) {
         if let Some(sidx) = cur_slot {
             let ersp = THREAD_SLOTS[sidx].enter_rsp.load(Ordering::Acquire);
@@ -10657,206 +9468,131 @@ fn dispatch_syscall_inner(
     } else {
         proc_arc.syscall_count.fetch_add(1, Ordering::Relaxed);
     }
-    let nr = frame.rax;
     let a0 = frame.rdi;
     let a1 = frame.rsi;
     let a2 = frame.rdx;
     let a3 = frame.r10;
     let a4 = frame.r8;
     let a5 = frame.r9;
-
+    let mut args = [a0, a1, a2, a3, a4, a5];
+    let mut nr = if op.route == 0 { u64::MAX } else { op.nr as u64 };
+    if proc_arc.seccomp_active.load(Ordering::Acquire) {
+        let policy = policy(tid);
+        let action = if policy.filters.is_empty() {
+            0x7fff0000
+        } else {
+            lrc_seccomp_check(&policy.filters, op.audit_arch, frame.rax, frame.rcx, &args)
+        };
+        let mut value = [0];
+        match lrc_seccomp_action(action, &mut value) {
+            0 => {}
+            1 => return value[0] as i64,
+            rc => {
+                nr = if rc == 2 { SYS_EXIT } else { SYS_EXIT_GROUP };
+                args[0] = value[0];
+            }
+        }
+    }
+    if nr == 424 {
+        let descriptor = match proc_arc.get_desc(args[0] as i32) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let DescKind::Event(event) = &descriptor.open.kind else { return EBADF };
+        if args[2] != 0 || args[3] != 0 {
+            return EINVAL;
+        }
+        let mut event = event.lock();
+        let Event::Process(state, target) = &mut *event else { return EBADF };
+        let Some(process) = target.upgrade() else { return ESRCH };
+        let target = lrc_pidfd_event(state, Arc::as_ptr(&process) as u64, 3, args[1] as u32);
+        if target < 0 {
+            return target;
+        }
+        args[0] = target as u64;
+        nr = SYS_KILL;
+    }
+    if op.route == 2 && nr == op.nr as u64 {
+        let mut decoded = [0; 6];
+        let code = lrc_at_args(nr, &args, &mut decoded);
+        if code >= 0 {
+            nr = code as u64;
+            args = decoded;
+        }
+    }
+    let [a0, a1, a2, a3, a4, a5] = args;
     let result = match nr {
+        253..=255 | SYS_SIGNALFD | SYS_SIGNALFD4 | 294 | 434 => event_fd(proc_arc, nr, args).unwrap_or_else(|e| e),
         SYS_READ => match proc_arc.get_desc(a0 as i32) {
-            Ok(s) => sys_read_desc(&proc_arc, cur_slot, &s.open, a1, a2 as usize, None),
+            Ok(s) => sys_read_desc(&proc_arc, cur_slot, &s, a1, a2 as usize, None),
             Err(e) => e,
         },
         SYS_PREAD64 => match proc_arc.get_desc(a0 as i32) {
-            Ok(s) => sys_read_desc(&proc_arc, cur_slot, &s.open, a1, a2 as usize, Some(a3)),
+            Ok(s) => sys_read_desc(&proc_arc, cur_slot, &s, a1, a2 as usize, Some(a3)),
             Err(e) => e,
         },
         SYS_WRITE => match proc_arc.get_desc(a0 as i32) {
-            Ok(s) => sys_write_desc(&proc_arc, cur_slot, &s.open, a1, a2 as usize, None),
+            Ok(s) => sys_write_desc(&proc_arc, cur_slot, &s, a1, a2 as usize, None),
             Err(e) => e,
         },
         SYS_PWRITE64 => match proc_arc.get_desc(a0 as i32) {
-            Ok(s) => sys_write_desc(&proc_arc, cur_slot, &s.open, a1, a2 as usize, Some(a3)),
+            Ok(s) => sys_write_desc(&proc_arc, cur_slot, &s, a1, a2 as usize, Some(a3)),
             Err(e) => e,
         },
-        SYS_READV | SYS_PREADV | SYS_PREADV2 => {
+        SYS_READV | SYS_PREADV | SYS_PREADV2 | SYS_WRITEV | SYS_PWRITEV | SYS_PWRITEV2 => {
             let slot = match proc_arc.get_desc(a0 as i32) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            let iovcnt = (a2 as i32).clamp(0, 1024) as usize;
-            let mut off = if nr == SYS_READV { None } else { Some(a3) };
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let Ok(iov) = read_user_pod::<LinuxIovec>(a1 + (i * size_of::<LinuxIovec>()) as u64) else {
-                    return EFAULT;
-                };
+            let io = if matches!(nr, SYS_READV | SYS_PREADV | SYS_PREADV2) { sys_read_desc } else { sys_write_desc };
+            let mut off = (!matches!(nr, SYS_READV | SYS_WRITEV)
+                && !(matches!(nr, SYS_PREADV2 | SYS_PWRITEV2) && a3 == u64::MAX))
+                .then_some(a3);
+            let n = lrc_iov_count(a2, a2.saturating_mul(16));
+            if n < 0 {
+                return n;
+            }
+            let mut total = 0;
+            for i in 0..n as u64 {
+                let Ok(iov) = read_user_pod::<LinuxIovec>(a1.saturating_add(i * 16)) else { return lrc_partial(total, EFAULT) };
                 if iov.iov_len == 0 {
                     continue;
                 }
-                let n = sys_read_desc(&proc_arc, cur_slot, &slot.open, iov.iov_base, iov.iov_len as usize, off);
-                if n < 0 {
-                    return if total > 0 { total } else { n };
-                }
-                total += n;
-                if let Some(o) = off.as_mut() {
-                    *o += n as u64;
-                }
-                if (n as u64) < iov.iov_len {
+                let rc = io(proc_arc, cur_slot, &slot, iov.iov_base, iov.iov_len as usize, off);
+                total = lrc_partial(total, rc);
+                if rc < 0 || total < 0 || (rc as u64) < iov.iov_len {
                     break;
                 }
+                off = off.map(|v| v.saturating_add(rc as u64));
             }
             total
         }
-        SYS_WRITEV | SYS_PWRITEV | SYS_PWRITEV2 => {
-            let slot = match proc_arc.get_desc(a0 as i32) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let iovcnt = (a2 as i32).clamp(0, 1024) as usize;
-            let mut off = if nr == SYS_WRITEV { None } else { Some(a3) };
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let Ok(iov) = read_user_pod::<LinuxIovec>(a1 + (i * size_of::<LinuxIovec>()) as u64) else {
-                    return EFAULT;
-                };
-                if iov.iov_len == 0 {
-                    continue;
-                }
-                let n = sys_write_desc(&proc_arc, cur_slot, &slot.open, iov.iov_base, iov.iov_len as usize, off);
-                if n < 0 {
-                    return if total > 0 { total } else { n };
-                }
-                total += n;
-                if let Some(o) = off.as_mut() {
-                    *o += n as u64;
-                }
+        SYS_OPENAT => sys_openat(tid, &proc_arc, a0 as i32, a1, a2 as u32, a3 as u32),
+        SYS_CLOSE => {
+            if !LOCKS.lock().is_empty()
+                && let Ok(st) = stat_for_desc(proc_arc, a0 as i32)
+            {
+                unlock(pid as u64, true, Some((st.st_dev, st.st_ino)));
             }
-            total
+            update_table(|_| lfd_close(pid, a0 as i32))
         }
-        SYS_OPEN => sys_openat(&proc_arc, AT_FDCWD, a0, a1 as u32, a2 as u32),
-        SYS_CREAT => sys_openat(&proc_arc, AT_FDCWD, a0, O_CREAT | O_WRONLY | O_TRUNC, a1 as u32),
-        SYS_OPENAT => sys_openat(&proc_arc, a0 as i32, a1, a2 as u32, a3 as u32),
-        SYS_CLOSE => match proc_arc.descs.close(a0 as i32) {
-            Ok(()) => 0,
-            Err(e) => e,
-        },
-        SYS_CLOSE_RANGE => proc_arc.descs.range(a0 as u32, a1 as u32, a2 as u32),
-        SYS_LSEEK => {
-            let slot = match proc_arc.get_desc(a0 as i32) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let delta = a1 as i64;
-            let whence = a2 as i32;
-            match &slot.open.kind {
-                DescKind::Regular(reg) => {
-                    let cur = reg.offset.load(Ordering::Acquire) as i64;
-                    let next = match whence {
-                        SEEK_SET => delta,
-                        SEEK_CUR => cur.saturating_add(delta),
-                        SEEK_END => {
-                            let end = get_backend()
-                                .and_then(|b| b.metadata(&reg.file.0).map_err(map_native_err))
-                                .map_or(0, |m| m.length as i64);
-                            end.saturating_add(delta)
-                        }
-                        _ => return EINVAL,
-                    };
-                    if next < 0 {
-                        return EINVAL;
-                    }
-                    reg.offset.store(next as u64, Ordering::Release);
-                    if reg.is_dir && next == 0 {
-                        *reg.dir_snap.lock() = None;
-                        reg.dir_idx.store(0, Ordering::Release);
-                    }
-                    next
-                }
-                DescKind::Tmpfs(tmp) => {
-                    let cur = tmp.offset.load(Ordering::Acquire) as i64;
-                    let next = match whence {
-                        SEEK_SET => delta,
-                        SEEK_CUR => cur.saturating_add(delta),
-                        SEEK_END => {
-                            let end = match tmp.node.as_ref() {
-                                crate::linux_tmpfs::TmpfsNode::File(f) => f.len() as i64,
-                                _ => 0,
-                            };
-                            end.saturating_add(delta)
-                        }
-                        _ => return EINVAL,
-                    };
-                    if next < 0 {
-                        return EINVAL;
-                    }
-                    tmp.offset.store(next as u64, Ordering::Release);
-                    if tmp.node.is_dir() && next == 0 {
-                        *tmp.dir_snap.lock() = None;
-                        tmp.dir_idx.store(0, Ordering::Release);
-                    }
-                    next
-                }
-                DescKind::MemFd(mf) => {
-                    let cur = mf.offset.load(Ordering::Acquire) as i64;
-                    let end = mf.data.lock().len() as i64;
-                    let next = match whence {
-                        SEEK_SET => delta,
-                        SEEK_CUR => cur.saturating_add(delta),
-                        SEEK_END => end.saturating_add(delta),
-                        _ => return EINVAL,
-                    };
-                    if next < 0 {
-                        return EINVAL;
-                    }
-                    mf.offset.store(next as u64, Ordering::Release);
-                    next
-                }
-                DescKind::Virtual { data, offset, .. } => {
-                    let cur = offset.load(Ordering::Acquire) as i64;
-                    let next = match whence {
-                        SEEK_SET => delta,
-                        SEEK_CUR => cur.saturating_add(delta),
-                        SEEK_END => (data.len() as i64).saturating_add(delta),
-                        _ => return EINVAL,
-                    };
-                    if next < 0 {
-                        return EINVAL;
-                    }
-                    offset.store(next as u64, Ordering::Release);
-                    next
-                }
-                _ => ESPIPE,
-            }
-        }
-        SYS_STAT => match stat_for_at(&proc_arc, AT_FDCWD, a0, 0) {
-            Ok(st) => write_user_pod(a1, st).map_or(EFAULT, |_| 0),
-            Err(e) => e,
-        },
-        SYS_LSTAT => match stat_for_at(&proc_arc, AT_FDCWD, a0, AT_SYMLINK_NOFOLLOW) {
-            Ok(st) => write_user_pod(a1, st).map_or(EFAULT, |_| 0),
-            Err(e) => e,
-        },
+        SYS_CLOSE_RANGE => update_table(|_| lfd_close_range(pid, a0 as u32, a1 as u32, a2 as u32)),
+        SYS_FLOCK => file_lock(proc_arc, cur_slot, a0 as i32, 0, a1).unwrap_or_else(|e| e),
+        SYS_LSEEK | SYS_FTRUNCATE | SYS_FALLOCATE => file_operation(proc_arc, nr, a0 as i32, a1, a2, a3).unwrap_or_else(|e| e),
         SYS_FSTAT => match stat_for_desc(&proc_arc, a0 as i32) {
-            Ok(st) => write_user_pod(a1, st).map_or(EFAULT, |_| 0),
+            Ok(st) => write_stat(a1, st, false).map_or(EFAULT, |_| 0),
             Err(e) => e,
         },
         SYS_NEWFSTATAT => match stat_for_at(&proc_arc, a0 as i32, a1, a3 as i32) {
-            Ok(st) => write_user_pod(a2, st).map_or(EFAULT, |_| 0),
+            Ok(st) => write_stat(a2, st, false).map_or(EFAULT, |_| 0),
             Err(e) => e,
         },
         SYS_STATX => match stat_for_at(&proc_arc, a0 as i32, a1, a2 as i32) {
-            Ok(st) => write_user_pod(a4, linux_stat_to_statx(&st)).map_or(EFAULT, |_| 0),
+            Ok(st) => write_stat(a4, st, true).map_or(EFAULT, |_| 0),
             Err(e) => e,
         },
-        SYS_ACCESS => match stat_for_at(&proc_arc, AT_FDCWD, a0, 0) {
-            Ok(st) => check_access_mode(&st, a1 as u32),
-            Err(e) => e,
-        },
-        SYS_FACCESSAT | SYS_FACCESSAT2 => match stat_for_at(&proc_arc, a0 as i32, a1, 0) {
+
+        SYS_FACCESSAT2 => match stat_for_at(proc_arc, a0 as i32, a1, a3 as i32) {
             Ok(st) => check_access_mode(&st, a2 as u32),
             Err(e) => e,
         },
@@ -10890,7 +9626,7 @@ fn dispatch_syscall_inner(
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            let norm = match proc_ref_resolve(&proc_arc, AT_FDCWD, &raw) {
+            let norm = match proc_arc.resolve_path(AT_FDCWD, &raw) {
                 Ok(p) => p,
                 Err(e) => return e,
             };
@@ -10904,7 +9640,9 @@ fn dispatch_syscall_inner(
                     Err(e) => e,
                 };
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             match path_metadata_with_overlay(backend, &norm, true) {
                 Ok(m) if m.kind == FileKind::Directory => {
                     *proc_arc.cwd.write() = norm;
@@ -10931,12 +9669,8 @@ fn dispatch_syscall_inner(
                 _ => ENOTDIR,
             }
         }
-        SYS_MKDIR | SYS_MKDIRAT => {
-            let (dir_num, path_ptr, mode) = if nr == SYS_MKDIR {
-                (AT_FDCWD, a0, a1 as u32)
-            } else {
-                (a0 as i32, a1, a2 as u32)
-            };
+        SYS_MKDIRAT => {
+            let (dir_num, path_ptr, mode) = (a0 as i32, a1, a2 as u32);
             let raw = match read_user_cstr(path_ptr, 4096) {
                 Ok(s) => s,
                 Err(e) => return e,
@@ -10945,30 +9679,35 @@ fn dispatch_syscall_inner(
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            let m = mode & !proc_arc.umask_val.load(Ordering::Relaxed);
-            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
-                let now_ns = host_env().map_or(0, |e| {
-                    let ts = now_wall_ts(e);
-                    (ts.tv_sec.max(0) as u64)
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(ts.tv_nsec.max(0) as u64)
-                });
-                return crate::linux_tmpfs::global().mkdir(rel, m, now_ns).map_or_else(|e| e, |_| 0);
+            if let Err(e) = fs_check(&proc_arc, tid, parent_dir(&norm), 128) {
+                return e;
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let m = mode & !(proc_arc.credentials.lock()[6] as u32);
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                let now_ns = wall_ns();
+                return crate::linux_tmpfs::global().mkdir(rel, m, now_ns).map_or_else(
+                    |e| e,
+                    |_| {
+                        file_event(&norm, 0x40000100, 0);
+                        0
+                    },
+                );
+            }
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             let perms = CreationPermissions {
                 owner: NativePermissions { read: (m & 0o400) != 0, write: (m & 0o200) != 0, execute: (m & 0o100) != 0 },
                 group: NativePermissions { read: (m & 0o040) != 0, write: (m & 0o020) != 0, execute: (m & 0o010) != 0 },
                 other: NativePermissions { read: (m & 0o004) != 0, write: (m & 0o002) != 0, execute: (m & 0o001) != 0 },
             };
-            backend.create_directory(norm.as_bytes(), perms).map_or_else(map_native_err, |_| 0)
+            backend.create_directory(norm.as_bytes(), perms).map_or_else(map_native_err, |_| {
+                file_event(&norm, 0x40000100, 0);
+                0
+            })
         }
-        SYS_UNLINK | SYS_RMDIR | SYS_UNLINKAT => {
-            let (dir_num, path_ptr, is_dir) = match nr {
-                SYS_UNLINK => (AT_FDCWD, a0, false),
-                SYS_RMDIR => (AT_FDCWD, a0, true),
-                _ => (a0 as i32, a1, (a2 as i32 & AT_REMOVEDIR) != 0),
-            };
+        SYS_UNLINKAT => {
+            let (dir_num, path_ptr, is_dir) = (a0 as i32, a1, a2 as i32 & AT_REMOVEDIR != 0);
             let raw_buf = match read_user_cstr_buf(path_ptr, 4096) {
                 Ok(s) => s,
                 Err(e) => return e,
@@ -10978,92 +9717,119 @@ fn dispatch_syscall_inner(
                 Err(e) => return e,
             };
             let norm = norm_buf.as_str();
+            if let Err(e) = fs_check(&proc_arc, tid, parent_dir(norm), if is_dir { 16 } else { 32 }) {
+                return e;
+            }
+            if norm.len() < 108 {
+                let mut address = vec![1, 0];
+                address.extend_from_slice(norm.as_bytes());
+                address.push(0);
+                if lns_unlink(&address) == 0 {
+                    return 0;
+                }
+            }
             if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(norm) {
-                let now_ns = host_env().map_or(0, |e| {
-                    let ts = now_wall_ts(e);
-                    (ts.tv_sec.max(0) as u64)
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(ts.tv_nsec.max(0) as u64)
-                });
+                let now_ns = wall_ns();
                 let res = if is_dir {
                     crate::linux_tmpfs::global().rmdir(rel, now_ns)
                 } else {
                     crate::linux_tmpfs::global().unlink(rel, now_ns)
                 };
-                return res.map_or_else(|e| e, |_| 0);
+                return res.map_or_else(
+                    |e| e,
+                    |_| {
+                        file_event(norm, if is_dir { 0x40000200 } else { 512 }, 0);
+                        0
+                    },
+                );
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             evict_shared_ro_path(backend, &norm);
             proc_arc.forget_stable_ino(&norm);
-            backend.remove(norm.as_bytes(), is_dir).map_or_else(map_native_err, |_| 0)
+            backend.remove(norm.as_bytes(), is_dir).map_or_else(map_native_err, |_| {
+                file_event(norm, if is_dir { 0x40000200 } else { 512 }, 0);
+                0
+            })
         }
-        SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEAT2 => {
-            let (old_dir, old_ptr, new_dir, new_ptr) = if nr == SYS_RENAME {
-                (AT_FDCWD, a0, AT_FDCWD, a1)
-            } else {
-                (a0 as i32, a1, a2 as i32, a3)
+        SYS_RENAMEAT2 => {
+            let (old_dir, old_ptr, new_dir, new_ptr) = (a0 as i32, a1, a2 as i32, a3);
+            let old_raw = match read_user_cstr(old_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
             };
-            let old_raw = match read_user_cstr(old_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let new_raw = match read_user_cstr(new_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) { Ok(p) => p, Err(e) => return e };
-            let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) { Ok(p) => p, Err(e) => return e };
-            match (
-                crate::linux_tmpfs::strip_tmpfs_prefix(&old_norm),
-                crate::linux_tmpfs::strip_tmpfs_prefix(&new_norm),
-            ) {
+            let new_raw = match read_user_cstr(new_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            if let Err(e) = fs_move(&proc_arc, tid, &old_norm, &new_norm, true) {
+                return e;
+            }
+            match (crate::linux_tmpfs::strip_tmpfs_prefix(&old_norm), crate::linux_tmpfs::strip_tmpfs_prefix(&new_norm)) {
                 (Some(old_rel), Some(new_rel)) => {
-                    let now_ns = host_env().map_or(0, |e| {
-                        let ts = now_wall_ts(e);
-                        (ts.tv_sec.max(0) as u64)
-                            .saturating_mul(1_000_000_000)
-                            .saturating_add(ts.tv_nsec.max(0) as u64)
-                    });
-                    return crate::linux_tmpfs::global()
-                        .rename(old_rel, new_rel, now_ns)
-                        .map_or_else(|e| e, |_| 0);
+                    let now_ns = wall_ns();
+                    return crate::linux_tmpfs::global().rename(old_rel, new_rel, now_ns).map_or_else(
+                        |e| e,
+                        |_| {
+                            let cookie = IO_SEQ.load(Ordering::Acquire) as u32 | 1;
+                            file_event(&old_norm, 64, cookie);
+                            file_event(&new_norm, 128, cookie);
+                            0
+                        },
+                    );
                 }
                 (Some(_), None) | (None, Some(_)) => return EXDEV,
                 (None, None) => {}
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             evict_shared_ro_path(backend, &old_norm);
             evict_shared_ro_path(backend, &new_norm);
             proc_arc.forget_stable_ino(&old_norm);
             proc_arc.forget_stable_ino(&new_norm);
-            backend
-                .rename(None, old_norm.as_bytes(), None, new_norm.as_bytes())
-                .map_or_else(map_native_err, |_| 0)
+            backend.rename(None, old_norm.as_bytes(), None, new_norm.as_bytes()).map_or_else(map_native_err, |_| {
+                let cookie = IO_SEQ.load(Ordering::Acquire) as u32 | 1;
+                file_event(&old_norm, 64, cookie);
+                file_event(&new_norm, 128, cookie);
+                0
+            })
         }
-        SYS_READLINK | SYS_READLINKAT => {
-            let (dir_num, path_ptr, buf_ptr, bufsiz) = if nr == SYS_READLINK {
-                (AT_FDCWD, a0, a1, a2 as usize)
-            } else {
-                (a0 as i32, a1, a2, a3 as usize)
-            };
+        SYS_READLINKAT => {
+            let (dir_num, path_ptr, buf_ptr, bufsiz) = (a0 as i32, a1, a2, a3 as usize);
             if bufsiz == 0 {
                 return 0;
             }
-            let raw = match read_user_cstr_buf(path_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let norm_buf = match proc_arc.resolve_path_buf(dir_num, raw) { Ok(p) => p, Err(e) => return e };
+            let raw = match read_user_cstr_buf(path_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let norm_buf = match proc_arc.resolve_path_buf(dir_num, raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             let norm = norm_buf.as_str();
-            if let Some(VirtualPath::ProcSelfExe) = classify_virtual_path(norm) {
-                let exe = proc_arc.exe_path.lock().clone();
-                let bytes = exe.as_bytes();
-                let n = bytes.len().min(bufsiz);
-                return write_user_bytes(buf_ptr, &bytes[..n]).map_or(EFAULT, |_| n as i64);
-            }
-            if let Some(VirtualPath::ProcSelfFd(n)) = classify_virtual_path(norm) {
-                let target = match proc_arc.get_desc(n) {
-                    Ok(s) => match &s.open.kind {
-                        DescKind::Regular(r) => r.path.to_string_owned(),
-                        DescKind::Tmpfs(t) => t.path.to_string_owned(),
-                        _ => format!("/dev/fd/{n}"),
-                    },
+            if matches!(
+                norm,
+                "/proc/self/exe" | "/proc/self/root" | "/proc/self/cwd" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+            ) || norm.starts_with("/proc/self/fd/")
+                || norm.starts_with("/dev/fd/")
+            {
+                let bytes = match snapshot(proc_arc, norm) {
+                    Ok(v) => v,
                     Err(e) => return e,
                 };
-                let b = target.as_bytes();
-                let take = b.len().min(bufsiz);
-                return write_user_bytes(buf_ptr, &b[..take]).map_or(EFAULT, |_| take as i64);
+                let n = bytes.len().min(bufsiz);
+                return write_user_bytes(buf_ptr, &bytes[..n]).map_or(EFAULT, |_| n as i64);
             }
             if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(norm) {
                 return match crate::linux_tmpfs::global().readlink(rel) {
@@ -11075,7 +9841,9 @@ fn dispatch_syscall_inner(
                     Err(e) => e,
                 };
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             let mut stack_tmp = [0u8; 1024];
             let mut heap_tmp: Option<Vec<u8>> = None;
             let dst: &mut [u8] = if bufsiz <= stack_tmp.len() {
@@ -11099,64 +9867,25 @@ fn dispatch_syscall_inner(
                 Err(e) => map_native_err(e),
             }
         }
-        SYS_FTRUNCATE => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            match &slot.open.kind {
-                DescKind::Regular(reg) => {
-                    let Ok(backend) = get_backend() else { return EIO };
-                    evict_shared_ro_for_file(backend, &reg.file.0);
-                    backend.truncate_file(&reg.file.0, a1).map_or_else(map_native_err, |_| 0)
-                }
-                DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
-                    crate::linux_tmpfs::TmpfsNode::File(f) => {
-                        let now_ns = host_env().map_or(0, |e| {
-                            let ts = now_wall_ts(e);
-                            (ts.tv_sec.max(0) as u64)
-                                .saturating_mul(1_000_000_000)
-                                .saturating_add(ts.tv_nsec.max(0) as u64)
-                        });
-                        crate::linux_tmpfs::global().truncate_file(f, a1, now_ns);
-                        if SHARED_RO_COUNT.load(Ordering::Relaxed) != 0 {
-                            evict_shared_ro_inode(f.ino | (1u64 << 63));
-                        }
-                        0
-                    }
-                    _ => EINVAL,
-                },
-                DescKind::MemFd(mf) => {
-                    mf.data.lock().resize(a1 as usize, 0);
-                    0
-                }
-                _ => EINVAL,
-            }
-        }
         SYS_TRUNCATE => {
-            let raw = match read_user_cstr(a0, 4096) { Ok(s) => s, Err(e) => return e };
-            let norm = match proc_arc.resolve_path(AT_FDCWD, &raw) { Ok(p) => p, Err(e) => return e };
+            let raw = match read_user_cstr(a0, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let norm = match proc_arc.resolve_path(AT_FDCWD, &raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
                 let node = match crate::linux_tmpfs::global().lookup(rel, true) {
                     Ok(n) => n,
                     Err(e) => return e,
                 };
-                return match node.as_ref() {
-                    crate::linux_tmpfs::TmpfsNode::File(f) => {
-                        let now_ns = host_env().map_or(0, |e| {
-                            let ts = now_wall_ts(e);
-                            (ts.tv_sec.max(0) as u64)
-                                .saturating_mul(1_000_000_000)
-                                .saturating_add(ts.tv_nsec.max(0) as u64)
-                        });
-                        crate::linux_tmpfs::global().truncate_file(f, a1, now_ns);
-                        if SHARED_RO_COUNT.load(Ordering::Relaxed) != 0 {
-                            evict_shared_ro_inode(f.ino | (1u64 << 63));
-                        }
-                        0
-                    }
-                    crate::linux_tmpfs::TmpfsNode::Dir(_) => EISDIR,
-                    crate::linux_tmpfs::TmpfsNode::Symlink(_) => EINVAL,
-                };
+                return truncate_tmpfs(&node, a1);
             }
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             evict_shared_ro_path(backend, &norm);
             let opts = OpenOptions {
                 access: FileAccess::Write,
@@ -11173,19 +9902,20 @@ fn dispatch_syscall_inner(
             }
         }
         SYS_FSYNC | SYS_FDATASYNC => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            let DescKind::Regular(reg) = &slot.open.kind else { return 0 };
-            let Ok(backend) = get_backend() else { return EIO };
-            backend
-                .sync_file(&reg.file.0, nr == SYS_FDATASYNC)
-                .map_or_else(map_native_err, |_| 0)
-        }
-        SYS_CHMOD | SYS_FCHMODAT => {
-            let (dir_num, path_ptr, mode) = if nr == SYS_CHMOD {
-                (AT_FDCWD, a0, a1 as u32)
-            } else {
-                (a0 as i32, a1, a2 as u32)
+            let slot = match proc_arc.get_desc(a0 as i32) {
+                Ok(s) => s,
+                Err(e) => return e,
             };
+            let DescKind::Regular(reg) = &slot.open.kind else {
+                return 0;
+            };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
+            backend.sync_file(&reg.file.0, nr == SYS_FDATASYNC).map_or_else(map_native_err, |_| 0)
+        }
+        SYS_FCHMODAT => {
+            let (dir_num, path_ptr, mode) = (a0 as i32, a1, a2 as u32);
             if let Ok(raw) = read_user_cstr(path_ptr, 4096) {
                 if let Ok(norm) = proc_arc.resolve_path(dir_num, &raw) {
                     if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
@@ -11203,551 +9933,133 @@ fn dispatch_syscall_inner(
             }
             0
         }
-        SYS_SYNC | SYS_SYNCFS | SYS_FADVISE64 | SYS_READAHEAD | SYS_FLOCK | SYS_FALLOCATE
-        | SYS_UTIMENSAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT => 0,
-        SYS_UMASK => proc_arc.umask_val.swap((a0 as u32) & 0o777, Ordering::Relaxed) as i64,
-        SYS_STATFS | SYS_FSTATFS => {
-            let (total_bytes, free_bytes) = crate::ext4_mount::volume_space_bytes();
-            let total_blocks = (total_bytes / 4096).max(1);
-            let free_blocks = (free_bytes / 4096).min(total_blocks);
-            let sf = LinuxStatfs {
-                f_type: 0xef53,
-                f_bsize: 4096,
-                f_blocks: total_blocks,
-                f_bfree: free_blocks,
-                f_bavail: free_blocks,
-                f_files: 32 * 1024 * 1024,
-                f_ffree: 30 * 1024 * 1024,
-                f_fsid: [1, 0],
-                f_namelen: 255,
-                f_frsize: 4096,
-                f_flags: 0,
-                f_spare: [0; 4],
-            };
-            write_user_pod(a1, sf).map_or(EFAULT, |_| 0)
-        }
-        SYS_MEMFD_CREATE => {
-            let cloexec = (a1 as u32 & 1) != 0; // MFD_CLOEXEC
-            let open = Arc::new(OpenDesc {
-                kind: DescKind::MemFd(Arc::new(LinuxMemFd {
-                    data: spin::Mutex::new(Vec::new()),
-                    offset: AtomicU64::new(0),
-                })),
-                status_flags: AtomicU32::new(O_RDWR),
-            });
-            proc_arc.descs.alloc(open, cloexec) as i64
-        }
-        SYS_DUP => proc_arc.descs.dup(a0 as i32, 0, false),
-        SYS_DUP2 | SYS_DUP3 => proc_arc.descs.replace(
-            a0 as i32, a1 as i32, (nr == SYS_DUP3).then_some(a2 as u32),
-        ),
-        SYS_PIPE | SYS_PIPE2 => {
-            let flags = if nr == SYS_PIPE2 { a1 as u32 } else { 0 };
-            let cloexec = (flags & O_CLOEXEC) != 0;
-            let status = flags & O_NONBLOCK;
-            let pipe = LinuxPipe::new();
-            let vm = proc_arc.current_vm();
-            let Ok(_pin) = pin_outputs(proc_arc, &vm, &[(a0, 8)]) else { return EFAULT };
-            match proc_arc.descs.pair(
-                OpenDesc {
-                    kind: DescKind::PipeRead(pipe.clone()),
-                    status_flags: AtomicU32::new(O_RDONLY | status),
-                },
-                OpenDesc {
-                    kind: DescKind::PipeWrite(pipe),
-                    status_flags: AtomicU32::new(O_WRONLY | status),
-                },
-                cloexec,
-            ) {
-                Ok(pair) => write_user_pod(a0, pair).map_or(EFAULT, |_| 0),
-                Err(e) => e,
-            }
-        }
-        SYS_SOCKETPAIR => {
-            let domain = a0 as u32;
-            let sock_type = a1 as u32;
-            if domain != AF_UNIX {
-                return EAFNOSUPPORT;
-            }
-            let cloexec = (sock_type & SOCK_CLOEXEC) != 0;
-            let nonblock = if (sock_type & SOCK_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
-            let p1 = LinuxPipe::new();
-            let p2 = LinuxPipe::new();
-            let vm = proc_arc.current_vm();
-            let Ok(_pin) = pin_outputs(proc_arc, &vm, &[(a3, 8)]) else { return EFAULT };
-            match proc_arc.descs.pair(
-                OpenDesc {
-                    kind: DescKind::SocketPair { rx: p1.clone(), tx: p2.clone() },
-                    status_flags: AtomicU32::new(O_RDWR | nonblock),
-                },
-                OpenDesc {
-                    kind: DescKind::SocketPair { rx: p2, tx: p1 },
-                    status_flags: AtomicU32::new(O_RDWR | nonblock),
-                },
-                cloexec,
-            ) {
-                Ok(pair) => write_user_pod(a3, pair).map_or(EFAULT, |_| 0),
-                Err(e) => e,
-            }
-        }
-        SYS_SOCKET => {
-            let domain = a0 as u32;
-            let raw_type = a1 as u32;
-            let sock_type = raw_type & SOCK_TYPE_MASK;
-            let cloexec = (raw_type & SOCK_CLOEXEC) != 0;
-            let nonblock = if (raw_type & SOCK_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
-            if domain != AF_INET {
-                return EAFNOSUPPORT;
-            }
-            match sock_type {
-                SOCK_STREAM => {
-                    let id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
-                    let lport = 49152u16.wrapping_add((id as u16) & 0x3fff);
-                    let sock = Arc::new(LinuxNetTcp {
-                        id,
-                        state: spin::Mutex::new(LinuxNetTcpState {
-                            phase: NetTcpPhase::Unbound,
-                            conn: None,
-                            pending_connect: None,
-                            pending_close: false,
-                            peer_ip: [0; 4],
-                            peer_port: 0,
-                            local_ip: LINUX_LOCAL_IPV4.load(Ordering::Acquire).to_be_bytes(),
-                            local_port: lport,
-                            tx_queue: VecDeque::new(),
-                            tx_writable: false,
-                            rx_queue: VecDeque::new(),
-                            peer_eof: false,
-                            so_error: 0,
-                            waiters: Vec::new(),
-                        }),
-                    });
-                    LINUX_NET_TCP.lock().insert(id, sock.clone());
-                    let open = Arc::new(OpenDesc {
-                        kind: DescKind::NetTcp(sock),
-                        status_flags: AtomicU32::new(O_RDWR | nonblock),
-                    });
-                    proc_arc.descs.alloc(open, cloexec) as i64
-                }
-                SOCK_DGRAM => {
-                    let id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
-                    let lport = 50000u16.wrapping_add((id as u16) & 0x3fff);
-                    let sock = Arc::new(LinuxNetUdpDns {
-                        state: spin::Mutex::new(LinuxNetUdpDnsState {
-                            peer_ip: [127, 0, 0, 53],
-                            peer_port: 53,
-                            local_port: lport,
-                            responses: VecDeque::new(),
-                            pending_ids: Vec::new(),
-                        }),
-                    });
-                    let open = Arc::new(OpenDesc {
-                        kind: DescKind::NetUdpDns(sock),
-                        status_flags: AtomicU32::new(O_RDWR | nonblock),
-                    });
-                    proc_arc.descs.alloc(open, cloexec) as i64
-                }
-                _ => EPROTONOSUPPORT,
-            }
-        }
-        SYS_BIND => 0,
-        SYS_CONNECT => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            if (a2 as usize) < size_of::<LinuxSockAddrIn>() {
-                return EINVAL;
-            }
-            let Ok(sa) = read_user_pod::<LinuxSockAddrIn>(a1) else { return EFAULT };
-            if u32::from(sa.sin_family) != AF_INET {
-                return EAFNOSUPPORT;
-            }
-            let port = u16::from_be(sa.sin_port);
-            let ip = sa.sin_addr;
-            let nonblock = (slot.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0;
-            match &slot.open.kind {
-                DescKind::NetUdpDns(sock) => {
-                    let mut st = sock.state.lock();
-                    st.peer_ip = ip;
-                    st.peer_port = port;
-                    0
-                }
-                DescKind::NetTcp(sock) => {
-                    {
-                        let mut st = sock.state.lock();
-                        if st.phase == NetTcpPhase::Connected {
-                            return EISCONN;
-                        }
-                        if st.phase == NetTcpPhase::Connecting {
-                            return EAGAIN;
-                        }
-                        st.peer_ip = ip;
-                        st.peer_port = port;
-                        st.phase = NetTcpPhase::Connecting;
-                        st.so_error = 0;
-                        st.pending_connect = Some(NetEndpoint { address: ip, port });
-                        let wakes = sock.publish(&st);
-                        drop(st);
-                        wake_wait_signals(wakes);
-                    }
-                    wake_linux_net_worker();
-                    if nonblock {
-                        return EINPROGRESS;
-                    }
-                    let deadline = host_env()
-                        .map_or(u64::MAX, |e| e.host.now_ns().saturating_add(15_000_000_000));
-                    loop {
-                        let phase = sock.state.lock().phase;
-                        match phase {
-                            NetTcpPhase::Connected => return 0,
-                            NetTcpPhase::Failed(err) => return err,
-                            NetTcpPhase::Closed => return ECONNREFUSED,
-                            _ => {}
-                        }
-                        if proc_arc.exiting.load(Ordering::Acquire) {
-                            return EINTR;
-                        }
-                        if host_env().is_ok_and(|e| e.host.now_ns() >= deadline) {
-                            return ETIMEDOUT;
-                        }
-                        wake_linux_net_worker();
-                        if let Ok(home) = crate::browser_smp::homes().current() {
-                            home.yield_now();
-                        } else {
-                            core::hint::spin_loop();
-                        }
-                    }
-                }
-                _ => ENOTSOCK,
-            }
-        }
-        SYS_GETSOCKNAME | SYS_GETPEERNAME => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            let is_peer = nr == SYS_GETPEERNAME;
-            let (ip, port) = match &slot.open.kind {
-                DescKind::NetTcp(sock) => {
-                    let st = sock.state.lock();
-                    if is_peer {
-                        if st.peer_port == 0 {
-                            return ENOTCONN;
-                        }
-                        (st.peer_ip, st.peer_port)
-                    } else {
-                        let lip = if st.local_ip != [0; 4] {
-                            st.local_ip
-                        } else {
-                            LINUX_LOCAL_IPV4.load(Ordering::Acquire).to_be_bytes()
-                        };
-                        (lip, st.local_port)
-                    }
-                }
-                DescKind::NetUdpDns(sock) => {
-                    let st = sock.state.lock();
-                    if is_peer {
-                        (st.peer_ip, st.peer_port)
-                    } else {
-                        ([127, 0, 0, 1], st.local_port)
-                    }
-                }
-                _ => return ENOTSOCK,
-            };
-            let sa = LinuxSockAddrIn {
-                sin_family: AF_INET as u16,
-                sin_port: port.to_be(),
-                sin_addr: ip,
-                sin_zero: [0; 8],
-            };
-            if a1 != 0 && write_user_pod(a1, sa).is_err() {
+        SYS_SYNC | SYS_SYNCFS | SYS_FADVISE64 | SYS_READAHEAD | SYS_UTIMENSAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN
+        | SYS_FCHOWNAT => 0,
+
+        SYS_STATFS | SYS_FSTATFS => statfs(proc_arc, nr, a0, a1).unwrap_or_else(|e| e),
+        SYS_MEMFD_CREATE => match read_user_cstr_buf(a0, 250) {
+            Ok(_) => lfd_memfd_create(pid, a1 as u32),
+            Err(e) => e,
+        },
+        SYS_DUP => update_table(|_| lfd_dup(pid, a0 as i32)),
+        SYS_DUP2 => update_table(|_| lfd_dup2(pid, a0 as i32, a1 as i32)),
+        SYS_DUP3 => update_table(|_| lfd_dup3(pid, a0 as i32, a1 as i32, a2 as u32)),
+        SYS_PIPE | SYS_PIPE2 | SYS_SOCKETPAIR => {
+            let mut pair = [0; 2];
+            let ptr = if nr == SYS_SOCKETPAIR { a3 } else { a0 };
+            if !user_addr_ok(ptr, 8) {
                 return EFAULT;
             }
-            if a2 != 0 && write_user_pod::<u32>(a2, size_of::<LinuxSockAddrIn>() as u32).is_err() {
-                return EFAULT;
-            }
-            0
-        }
-        SYS_SETSOCKOPT => 0,
-        SYS_GETSOCKOPT => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            let level = a1 as i32;
-            let optname = a2 as i32;
-            let val: i32 = if level == SOL_SOCKET && optname == SO_ERROR {
-                match &slot.open.kind {
-                    DescKind::NetTcp(sock) => {
-                        let mut st = sock.state.lock();
-                        let e = st.so_error;
-                        st.so_error = 0;
-                        e
+            if nr == SYS_SOCKETPAIR {
+                let who = proc_arc.peer();
+                let rc = lns_socketpair(a0 as u32, a1 as u32, who, &mut pair);
+                if rc < 0 {
+                    return rc;
+                }
+                for i in 0..2 {
+                    match socket_fd(proc_arc, pair[i] as i64, a1 as u32) {
+                        Ok(number) => pair[i] = number as u64,
+                        Err(e) => {
+                            if i == 0 {
+                                lns_close(pair[1]);
+                            } else {
+                                update_table(|_| lfd_close(pid, pair[0] as i32));
+                            }
+                            return e;
+                        }
                     }
-                    _ => 0,
                 }
-            } else if level == SOL_SOCKET && optname == SO_TYPE {
-                match &slot.open.kind {
-                    DescKind::NetTcp(_) | DescKind::SocketPair { .. } => SOCK_STREAM as i32,
-                    DescKind::NetUdpDns(_) => SOCK_DGRAM as i32,
-                    _ => return ENOTSOCK,
-                }
+                refresh_sockets();
             } else {
-                0
-            };
-            if a3 != 0 && write_user_pod::<i32>(a3, val).is_err() {
-                return EFAULT;
+                let rc = lfd_pipe2(pid, if nr == SYS_PIPE2 { a1 as u32 } else { 0 }, PIPE_CAPACITY, &mut pair);
+                if rc < 0 {
+                    return rc;
+                }
             }
-            if a4 != 0 && write_user_pod::<u32>(a4, 4).is_err() {
-                return EFAULT;
-            }
-            0
+            write_user_pod(ptr, [pair[0] as i32, pair[1] as i32]).map_or(EFAULT, |_| 0)
         }
-        SYS_SENDTO => match proc_arc.get_desc(a0 as i32) {
-            Ok(s) => {
-                let len = a2 as usize;
-                let flags = a3 as u32;
-                let nb = (s.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
-                    || (flags & MSG_DONTWAIT) != 0;
-                match &s.open.kind {
-                    DescKind::NetTcp(sock) => {
-                        if !user_addr_ok(a1, len) {
-                            return EFAULT;
-                        }
-                        let slice = unsafe { core::slice::from_raw_parts(a1 as *const u8, len) };
-                        net_tcp_send(&proc_arc, cur_slot, sock, nb, slice)
-                    }
-                    DescKind::NetUdpDns(sock) => {
-                        if !user_addr_ok(a1, len) {
-                            return EFAULT;
-                        }
-                        let dest = if a4 != 0 && (a5 as usize) >= size_of::<LinuxSockAddrIn>() {
-                            read_user_pod::<LinuxSockAddrIn>(a4)
-                                .ok()
-                                .map(|sa| (sa.sin_addr, u16::from_be(sa.sin_port)))
-                        } else {
-                            None
-                        };
-                        let slice = unsafe { core::slice::from_raw_parts(a1 as *const u8, len) };
-                        net_udp_dns_send(sock, slice, dest)
-                    }
-                    _ => sys_write_desc(&proc_arc, cur_slot, &s.open, a1, len, None),
-                }
-            }
-            Err(e) => e,
-        },
-        SYS_RECVFROM => match proc_arc.get_desc(a0 as i32) {
-            Ok(s) => {
-                let len = a2 as usize;
-                let flags = a3 as u32;
-                let nb = (s.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
-                    || (flags & MSG_DONTWAIT) != 0;
-                match &s.open.kind {
-                    DescKind::NetTcp(sock) => net_tcp_recv(&proc_arc, cur_slot, sock, nb, a1, len, flags),
-                    DescKind::NetUdpDns(sock) => net_udp_dns_recv(&proc_arc, sock, nb, a1, len, a4, a5),
-                    _ => sys_read_desc(&proc_arc, cur_slot, &s.open, a1, len, None),
-                }
-            }
-            Err(e) => e,
-        },
-        SYS_SENDMSG => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            let Ok(hdr) = read_user_pod::<LinuxMsgHdr>(a1) else { return EFAULT };
-            let flags = a2 as u32;
-            let nb = (slot.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
-                || (flags & MSG_DONTWAIT) != 0;
-            let iovcnt = (hdr.msg_iovlen as usize).min(64);
-            let mut combined = Vec::new();
-            for i in 0..iovcnt {
-                let Ok(iov) = read_user_pod::<LinuxIovec>(hdr.msg_iov + (i * size_of::<LinuxIovec>()) as u64) else {
-                    return EFAULT;
-                };
-                if iov.iov_len == 0 {
-                    continue;
-                }
-                let n = (iov.iov_len as usize).min(256 * 1024);
-                if !user_addr_ok(iov.iov_base, n) {
-                    return EFAULT;
-                }
-                let slice = unsafe { core::slice::from_raw_parts(iov.iov_base as *const u8, n) };
-                combined.extend_from_slice(slice);
-            }
-            match &slot.open.kind {
-                DescKind::NetTcp(sock) => net_tcp_send(&proc_arc, cur_slot, sock, nb, &combined),
-                DescKind::NetUdpDns(sock) => {
-                    let dest = if hdr.msg_name != 0 && (hdr.msg_namelen as usize) >= size_of::<LinuxSockAddrIn>() {
-                        read_user_pod::<LinuxSockAddrIn>(hdr.msg_name)
-                            .ok()
-                            .map(|sa| (sa.sin_addr, u16::from_be(sa.sin_port)))
-                    } else {
-                        None
-                    };
-                    net_udp_dns_send(sock, &combined, dest)
-                }
-                DescKind::SocketPair { tx, .. } => write_to_pipe(&proc_arc, cur_slot, tx, nb, &combined),
-                _ => ENOTSOCK,
-            }
-        }
-        SYS_RECVMSG => {
-            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
-            let Ok(mut hdr) = read_user_pod::<LinuxMsgHdr>(a1) else { return EFAULT };
-            let flags = a2 as u32;
-            let nb = (slot.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
-                || (flags & MSG_DONTWAIT) != 0;
-            let iovcnt = (hdr.msg_iovlen as usize).min(64);
-            if iovcnt == 0 {
-                return 0;
-            }
-            let Ok(iov) = read_user_pod::<LinuxIovec>(hdr.msg_iov) else { return EFAULT };
-            let len = (iov.iov_len as usize).min(256 * 1024);
-            let n = match &slot.open.kind {
-                DescKind::NetTcp(sock) => net_tcp_recv(&proc_arc, cur_slot, sock, nb, iov.iov_base, len, flags),
-                DescKind::NetUdpDns(sock) => {
-                    let mut namelen = hdr.msg_namelen;
-                    let r = net_udp_dns_recv(
-                        &proc_arc,
-                        sock,
-                        nb,
-                        iov.iov_base,
-                        len,
-                        hdr.msg_name,
-                        if hdr.msg_name != 0 {
-                            // updated via write_user_pod below
-                            0
-                        } else {
-                            0
-                        },
-                    );
-                    if r >= 0 && hdr.msg_name != 0 && (namelen as usize) >= size_of::<LinuxSockAddrIn>() {
-                        let st = sock.state.lock();
-                        let sa = LinuxSockAddrIn {
-                            sin_family: AF_INET as u16,
-                            sin_port: st.peer_port.to_be(),
-                            sin_addr: st.peer_ip,
-                            sin_zero: [0; 8],
-                        };
-                        let _ = write_user_pod(hdr.msg_name, sa);
-                        namelen = size_of::<LinuxSockAddrIn>() as u32;
-                        hdr.msg_namelen = namelen;
-                    }
-                    r
-                }
-                DescKind::SocketPair { rx, .. } => read_from_pipe(&proc_arc, cur_slot, rx, nb, iov.iov_base, len),
-                _ => ENOTSOCK,
-            };
-            if n >= 0 {
-                hdr.msg_controllen = 0;
-                hdr.msg_flags = 0;
-                let _ = write_user_pod(a1, hdr);
-            }
-            n
-        }
-        SYS_SHUTDOWN => {
-            if let Ok(slot) = proc_arc.get_desc(a0 as i32) {
-                if let DescKind::NetTcp(sock) = &slot.open.kind {
-                    let mut st = sock.state.lock();
-                    st.pending_close = true;
-                    drop(st);
-                    wake_linux_net_worker();
-                }
-            }
-            0
+        SYS_SOCKET | SYS_CONNECT | SYS_BIND | SYS_LISTEN | SYS_ACCEPT | SYS_ACCEPT4 | SYS_GETSOCKNAME | SYS_GETPEERNAME
+        | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SHUTDOWN => {
+            socket_syscall(proc_arc, cur_slot, nr, [a0, a1, a2, a3, a4, a5]).unwrap_or_else(|e| e)
         }
         SYS_FCNTL => {
             let num = a0 as i32;
             let cmd = a1 as u32;
             match cmd {
-                F_DUPFD | F_DUPFD_CLOEXEC => {
-                    proc_arc.descs.dup(num, a2, cmd == F_DUPFD_CLOEXEC)
-                }
-                F_GETFD => match proc_arc.get_desc(num) {
-                    Ok(s) => i64::from(s.cloexec),
-                    Err(e) => e,
-                },
-                F_SETFD => proc_arc
-                    .descs
-                    .set_cloexec(num, (a2 as u32 & FD_CLOEXEC) != 0)
-                    .map_or_else(|e| e, |_| 0),
-                F_GETFL => match proc_arc.get_desc(num) {
-                    Ok(s) => s.open.status_flags.load(Ordering::Acquire) as i64,
-                    Err(e) => e,
-                },
-                F_SETFL => match proc_arc.get_desc(num) {
-                    Ok(s) => {
-                        let old = s.open.status_flags.load(Ordering::Acquire);
-                        let new_f = (old & O_ACCMODE) | ((a2 as u32) & (O_APPEND | O_NONBLOCK));
-                        s.open.status_flags.store(new_f, Ordering::Release);
-                        0
-                    }
-                    Err(e) => e,
-                },
-                F_GETLK | F_SETLK | F_SETLKW => {
-                    let slot = match proc_arc.get_desc(num) { Ok(s) => s, Err(e) => return e };
-                    let DescKind::Regular(reg) = &slot.open.kind else { return 0 };
-                    let Ok(backend) = get_backend() else { return EIO };
-                    let Ok(l_type) = read_user_pod::<i16>(a2) else { return EFAULT };
-                    let Ok(l_start) = read_user_pod::<i64>(a2 + 8) else { return EFAULT };
-                    let Ok(l_len) = read_user_pod::<i64>(a2 + 16) else { return EFAULT };
-                    let start = l_start.max(0) as u64;
-                    let len = l_len.max(0) as u64;
-                    if cmd == F_GETLK {
-                        let kind = if l_type == 1 { FileLockKind::Write } else { FileLockKind::Read };
-                        match backend.query_file_lock(&reg.file.0, start, len, kind) {
-                            Ok(None) | Err(NativeError::Unsupported) => {
-                                let _ = write_user_pod::<i16>(a2, 2);
-                                0
-                            }
-                            Ok(Some(lk)) => {
-                                let _ = write_user_pod::<i16>(a2, match lk.kind { FileLockKind::Read => 0, FileLockKind::Write => 1 });
-                                let _ = write_user_pod::<i64>(a2 + 8, lk.start as i64);
-                                let _ = write_user_pod::<i64>(a2 + 16, lk.length as i64);
-                                let _ = write_user_pod::<i32>(a2 + 24, lk.owner.get() as i32);
-                                0
-                            }
-                            Err(e) => map_native_err(e),
-                        }
-                    } else {
-                        let kind = match l_type {
-                            0 => Some(FileLockKind::Read),
-                            1 => Some(FileLockKind::Write),
-                            2 => None,
-                            _ => return EINVAL,
-                        };
-                        match backend.set_file_lock(&reg.file.0, start, len, kind) {
-                            Ok(()) | Err(NativeError::Unsupported) => 0,
-                            Err(e) => map_native_err(e),
-                        }
-                    }
-                }
-                F_GETPIPE_SZ | F_SETPIPE_SZ => PIPE_CAPACITY as i64,
-                _ => 0,
+                F_GETLK | F_SETLK | F_SETLKW => file_lock(proc_arc, cur_slot, num, cmd, a2).unwrap_or_else(|e| e),
+                F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD => update_table(|_| lfd_fcntl(pid, num, cmd, a2)),
+                _ => file_control(proc_arc, num, cmd, a2),
             }
         }
         SYS_IOCTL => {
             let num = a0 as i32;
             let req = a1;
+            if !matches!(req, FIOCLEX | FIONCLEX | FIONBIO | FIONREAD)
+                && let Ok(s) = proc_arc.get_desc(num)
+                && let DescKind::Audio(id, _) = s.open.kind
+            {
+                return sound_ioctl(proc_arc, cur_slot, &s.open, id, req as u32, a2).unwrap_or_else(|e| e);
+            }
             match req {
-                TCGETS | TIOCGWINSZ => ENOTTY,
-                FIOCLEX | FIONCLEX => proc_arc
-                    .descs
-                    .set_cloexec(num, req == FIOCLEX)
-                    .map_or_else(|e| e, |_| 0),
-                FIONBIO => {
-                    let Ok(v) = read_user_pod::<i32>(a2) else { return EFAULT };
-                    match proc_arc.get_desc(num) {
-                        Ok(s) => {
-                            if v != 0 {
-                                s.open.status_flags.fetch_or(O_NONBLOCK, Ordering::AcqRel);
-                            } else {
-                                s.open.status_flags.fetch_and(!O_NONBLOCK, Ordering::AcqRel);
-                            }
-                            0
+                crate::linux_vulkan::INFO | crate::linux_vulkan::CALL | crate::linux_vulkan::HAS_PROC => {
+                    match stat_for_desc(proc_arc, num) {
+                        Ok(st) if st.st_dev == 2 && st.st_ino == 55 && st.st_mode & S_IFMT == S_IFCHR => {
+                            crate::linux_vulkan::control(pid, req, a2)
                         }
+                        Ok(_) => ENOTTY,
                         Err(e) => e,
                     }
                 }
-                FIONREAD => {
-                    let avail = match proc_arc.get_desc(num) {
-                        Ok(s) => match &s.open.kind {
-                            DescKind::PipeRead(p) => p.state.lock().buf.len() as i32,
-                            DescKind::SocketPair { rx, .. } => rx.state.lock().buf.len() as i32,
-                            _ => 0,
-                        },
+                TCGETS | TIOCGWINSZ => {
+                    let slot = match proc_arc.get_desc(num) {
+                        Ok(s) => s,
                         Err(e) => return e,
                     };
-                    write_user_pod(a2, avail).map_or(EFAULT, |_| 0)
+                    if !matches!(slot.kind, 1..=3) {
+                        return ENOTTY;
+                    }
+                    let mut bytes = [0; 36];
+                    let n = if req == TCGETS {
+                        lrc_termios(
+                            0x500,
+                            5,
+                            0xbf,
+                            0x8a3b,
+                            0,
+                            &[3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+                            &mut bytes,
+                        )
+                    } else {
+                        lrc_winsize(24, 80, 0, 0, &mut bytes)
+                    };
+                    if n < 0 {
+                        return n;
+                    }
+                    write_user_bytes(a2, &bytes[..if req == TCGETS { 36 } else { 8 }]).map_or(EFAULT, |_| 0)
+                }
+                FIOCLEX | FIONCLEX => lfd_fcntl(pid, num, F_SETFD, lrc_ioctl(req, 0, 0, &mut []) as u64),
+                FIONBIO => {
+                    let Ok(v) = read_user_pod::<i32>(a2) else { return EFAULT };
+                    let old = file_control(proc_arc, num, F_GETFL, 0);
+                    if old < 0 {
+                        return old;
+                    }
+                    file_control(proc_arc, num, F_SETFL, lrc_ioctl(req, old as u32, v, &mut []) as u64)
+                }
+                FIONREAD => {
+                    let s = match proc_arc.get_desc(num) {
+                        Ok(s) => s,
+                        Err(e) => return e,
+                    };
+                    let avail = match &s.open.kind {
+                        DescKind::Socket(id) => lns_available(*id),
+                        DescKind::Event(event) => match event.lock().bytes_available() {
+                            Ok(n) => i64::from(n),
+                            Err(e) => return e,
+                        },
+                        _ => packed_stat(|out| lfd_fstat(s.owner, s.number, 0, out)).map_or(0, |st| st.st_size),
+                    };
+                    write_user_pod(a2, avail as i32).map_or(EFAULT, |_| 0)
                 }
                 _ => ENOTTY,
             }
@@ -11763,7 +10075,12 @@ fn dispatch_syscall_inner(
             let Ok(env) = host_env() else { return ENOMEM };
             let vm_arc = proc_arc.current_vm();
             let mut vm = vm_arc.write();
-            vm.protect(env, a0, a1, a2 as u32).map_or_else(|e| e, |_| 0)
+            let id = vm.id;
+            let edit = match VmEdit::begin(id, lvm_mprotect(id, a0, a1, a2 as u32)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            vm.protect(env, a0, a1, a2 as u32).and_then(|_| edit.accept()).map_or_else(|e| e, |_| 0)
         }
         SYS_MUNMAP => {
             let Ok(env) = host_env() else { return ENOMEM };
@@ -11780,98 +10097,70 @@ fn dispatch_syscall_inner(
                 }
             };
             if !flushes.is_empty() {
-                let _ = flush_shared_ranges(&flushes);
+                if let Err(e) = flush_shared_ranges(&flushes) {
+                    return e;
+                }
             }
             let detached = {
                 let mut vm = vm_arc.write();
-                match vm.unmap_detach(env, a0, a1) {
+                let id = vm.id;
+                let edit = match VmEdit::begin(id, lvm_munmap(id, a0, a1)) {
                     Ok(v) => v,
                     Err(e) => return e,
+                };
+                let v = match vm.unmap_detach(env, a0, a1) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                if let Err(e) = edit.accept() {
+                    return e;
                 }
+                v
             };
             retire_regions_deferred(env, detached);
             0
         }
-        SYS_MREMAP => {
-            let old_addr = a0;
-            let old_size = a1;
-            let new_size = a2;
-            let flags = a3 as u32;
-            if new_size == 0 || (old_addr & (PAGE_BYTES - 1)) != 0 {
-                return EINVAL;
-            }
-            if new_size <= old_size {
-                return old_addr as i64;
-            }
-            if (flags & MREMAP_MAYMOVE) == 0 {
-                return ENOMEM;
-            }
-            let new_va = sys_mmap(&proc_arc, 0, new_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if new_va < 0 {
-                return new_va;
-            }
-            let copy_len = old_size.min(new_size);
-            if user_addr_ok(old_addr, copy_len as usize) {
-                let vm_arc = proc_arc.current_vm();
-                let committed = vm_arc.read().collect_committed_subranges(old_addr, copy_len);
-                for (lo, hi) in committed {
-                    let off = lo - old_addr;
-                    let n = hi - lo;
-                    let dst = (new_va as u64).saturating_add(off);
-                    if ensure_lazy_committed(&proc_arc, dst, n).is_ok() {
-                        unsafe {
-                            ptr::copy_nonoverlapping(lo as *const u8, dst as *mut u8, n as usize);
-                        }
-                    }
-                }
-            }
-            let Ok(env) = host_env() else { return new_va };
-            let vm_arc = proc_arc.current_vm();
-            let detached = vm_arc.write().unmap_detach(env, old_addr, old_size).unwrap_or_default();
-            retire_regions_deferred(env, detached);
-            new_va
-        }
+        SYS_MREMAP => remap(proc_arc, a0, a1, a2, a3 as u32, a4).unwrap_or_else(|e| e),
         SYS_MADVISE => {
-            if (a2 as u32) == MADV_DONTNEED {
-                let vm_arc = proc_arc.current_vm();
-                let large = {
-                    let vm = vm_arc.read();
-                    match vm.madvise_dontneed_read(a0, a1) {
-                        Ok(v) => v,
-                        Err(e) => return e,
-                    }
+            let Ok(env) = host_env() else { return ENOMEM };
+            let vm_arc = proc_arc.current_vm();
+            let mut vm = vm_arc.write();
+            let id = vm.id;
+            let edit = match VmEdit::begin(id, lvm_madvise(id, a0, a1, a2 as u32)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if a2 as u32 == MADV_DONTNEED {
+                let large = match vm.madvise_dontneed_read(a0, a1) {
+                    Ok(v) => v,
+                    Err(e) => return e,
                 };
-                if !large.is_empty() {
-                    if let Ok(env) = host_env() {
-                        vm_arc.write().madvise_dontneed_decommit(env, &large);
-                    }
-                }
-                0
-            } else {
-                0
+                vm.madvise_dontneed_decommit(env, &large);
             }
+            edit.accept().map_or_else(|e| e, |_| 0)
         }
         SYS_MSYNC => {
-            if (a0 & (PAGE_BYTES - 1)) != 0 {
-                return EINVAL;
-            }
-            if a1 == 0 {
-                return 0;
-            }
-            let Some(end) = align_up(a1, PAGE_BYTES).and_then(|al| a0.checked_add(al)) else {
-                return EINVAL;
-            };
             let vm_arc = proc_arc.current_vm();
-            let flushes = vm_arc.read().collect_shared_flushes(a0, end);
-            if flushes.is_empty() {
-                0
-            } else {
-                flush_shared_ranges(&flushes).map_or_else(|e| e, |_| 0)
+            let vm = vm_arc.read();
+            let id = vm.id;
+            let edit = match VmEdit::begin(id, lvm_msync(id, a0, a1)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let mut effects = Vec::new();
+            let mut effect = LvmEffect::default();
+            let mut i = 0;
+            while lvm_effect(id, i, &mut effect) == 0 {
+                effects.extend(vm.collect_shared_flushes(effect.addr, effect.addr.saturating_add(effect.len)));
+                i += 1;
             }
+            drop(vm);
+            flush_shared_ranges(&effects).and_then(|_| edit.accept()).map_or_else(|e| e, |_| 0)
         }
         SYS_MLOCK | SYS_MUNLOCK => 0,
         SYS_ARCH_PRCTL => match a0 {
             ARCH_SET_FS => {
+                lpt_control(tid, nr, a0, a1, &mut []);
                 write_fs_base(a1);
                 if let Some(idx) = cur_slot {
                     let old_fs = THREAD_SLOTS[idx].fs_base.load(Ordering::Acquire);
@@ -11884,22 +10173,20 @@ fn dispatch_syscall_inner(
             ARCH_GET_FS => write_user_pod(a1, read_fs_base()).map_or(EFAULT, |_| 0),
             _ => EINVAL,
         },
-        SYS_SET_TID_ADDRESS => {
-            if let Some(idx) = cur_slot {
-                THREAD_SLOTS[idx].clear_child_tid.store(a0, Ordering::Release);
-                THREAD_SLOTS[idx].tid.load(Ordering::Acquire) as i64
+        SYS_GET_ROBUST_LIST => {
+            let mut info = [0; 18];
+            let rc = lpt_thread_info(if a0 == 0 { tid } else { a0 as i32 }, &mut info);
+            if rc < 0 {
+                rc
             } else {
-                proc_arc.pid as i64
+                write_user_pod(a1, info[14]).and_then(|_| write_user_pod(a2, info[15])).map_or(EFAULT, |_| 0)
             }
         }
-        SYS_SET_ROBUST_LIST | SYS_GET_ROBUST_LIST => 0,
+        SYS_SET_TID_ADDRESS | SYS_SET_ROBUST_LIST => lpt_control(tid, nr, a0, a1, &mut []),
         SYS_RSEQ | SYS_IO_URING_SETUP | SYS_IO_URING_ENTER | SYS_IO_URING_REGISTER => ENOSYS,
-        SYS_CLONE3 => sys_clone3(&proc_arc, frame),
-        SYS_CLONE => sys_clone(&proc_arc, frame),
-        SYS_FORK | SYS_VFORK => sys_vfork_or_spawn(&proc_arc, frame, 0, 0, 0, 0),
-        SYS_EXECVE => sys_execve(&proc_arc, frame),
-        SYS_WAIT4 => sys_wait4(proc_arc, cur_slot, a0 as i32, a2 as u32, a1, a3, false)
-            .unwrap_or_else(|e| e),
+        SYS_CLONE3 | SYS_CLONE | SYS_FORK | SYS_VFORK => spawn(proc_arc, cur_slot, frame).unwrap_or_else(|e| e),
+        SYS_EXECVE => sys_execve(tid, cur_slot, proc_arc, frame),
+        SYS_WAIT4 => sys_wait4(proc_arc, cur_slot, a0 as i32, a2 as u32, a1, a3, false).unwrap_or_else(|e| e),
         SYS_WAITID => {
             const WEXITED: u32 = 4;
             let opts = a3 as u32;
@@ -11912,10 +10199,9 @@ fn dispatch_syscall_inner(
             if opts & WEXITED == 0 || opts & !(WEXITED | WNOHANG as u32) != 0 {
                 return EINVAL;
             }
-            sys_wait4(proc_arc, cur_slot, target, opts & !WEXITED, a2, a4, true)
-                .unwrap_or_else(|e| e)
+            sys_wait4(proc_arc, cur_slot, target, opts & !WEXITED, a2, a4, true).unwrap_or_else(|e| e)
         }
-        SYS_FUTEX => sys_futex(&proc_arc, cur_slot, a0, a1 as u32, a2 as u32, a3, a4, a5 as u32),
+        SYS_FUTEX => sys_futex(tid, cur_slot, a0, a1 as u32, a2 as u32, a3, a4, a5 as u32).unwrap_or_else(|e| e),
         SYS_SCHED_YIELD => {
             if let Ok(home) = crate::browser_smp::homes().current() {
                 home.yield_now();
@@ -11923,80 +10209,71 @@ fn dispatch_syscall_inner(
             0
         }
         SYS_SCHED_GETAFFINITY => {
-            let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
-            let mask: u64 = if cpus == 64 { u64::MAX } else { (1u64 << cpus) - 1 };
-            let bytes = (a1 as usize).min(8);
-            if bytes < 8 {
-                return EINVAL;
-            }
-            write_user_pod(a2, mask).map_or(EFAULT, |_| 8)
+            let mut mask = [0];
+            let rc = lpt_affinity(a1 as usize, crate::browser_smp::homes().cpu_count() as u32, &mut mask);
+            if rc < 0 { rc } else { write_user_pod(a2, mask).map_or(EFAULT, |_| rc) }
         }
-        SYS_SCHED_SETAFFINITY => 0,
         SYS_GETCPU => {
-            let cpu = crate::arch::runtime::current_cpu_index().unwrap_or(0) as u32;
-            if a0 != 0 {
-                let _ = write_user_pod(a0, cpu);
+            let mut out = [0; 2];
+            lpt_getcpu(crate::arch::runtime::current_cpu_index().unwrap_or(0) as u32, &mut out);
+            if (a0 != 0 && write_user_pod(a0, out[0] as u32).is_err())
+                || (a1 != 0 && write_user_pod(a1, out[1] as u32).is_err())
+            {
+                EFAULT
+            } else {
+                0
             }
-            if a1 != 0 {
-                let _ = write_user_pod(a1, 0u32);
-            }
-            0
         }
-        SYS_GETPID | SYS_GETPGRP | SYS_GETPGID | SYS_GETSID => proc_arc.pid as i64,
-        SYS_GETPPID => proc_arc.ppid.load(Ordering::Acquire) as i64,
-        SYS_GETTID => find_current_thread_slot(frame.rsp)
-            .map_or(proc_arc.pid, |i| THREAD_SLOTS[i].tid.load(Ordering::Acquire)) as i64,
-        SYS_GETUID | SYS_GETEUID => LINUX_UID as i64,
-        SYS_GETGID | SYS_GETEGID => LINUX_GID as i64,
-        SYS_SETUID | SYS_SETGID | SYS_SETPGID | SYS_SETSID | SYS_GETGROUPS => 0,
-        SYS_GETRESUID => {
-            if a0 != 0 { let _ = write_user_pod(a0, LINUX_UID); }
-            if a1 != 0 { let _ = write_user_pod(a1, LINUX_UID); }
-            if a2 != 0 { let _ = write_user_pod(a2, LINUX_UID); }
-            0
-        }
-        SYS_GETRESGID => {
-            if a0 != 0 { let _ = write_user_pod(a0, LINUX_GID); }
-            if a1 != 0 { let _ = write_user_pod(a1, LINUX_GID); }
-            if a2 != 0 { let _ = write_user_pod(a2, LINUX_GID); }
-            0
-        }
-        SYS_UNAME => write_user_pod(a0, LinuxUtsname::aluminos()).map_or(EFAULT, |_| 0),
-        SYS_CLOCK_GETTIME => {
-            let Ok(env) = host_env() else { return EINVAL };
-            let ts = match a0 as i32 {
-                CLOCK_REALTIME | CLOCK_REALTIME_COARSE => now_wall_ts(env),
-                CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME
-                | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
-                    let ns = now_monotonic_ns(env);
-                    LinuxTimespec {
-                        tv_sec: (ns / 1_000_000_000) as i64,
-                        tv_nsec: (ns % 1_000_000_000) as i64,
+        444..=446 => landlock(&proc_arc, tid, nr, a0, a1, a2, a3).unwrap_or_else(|e| e),
+        SYS_SECCOMP => install_seccomp(&proc_arc.seccomp_active, tid, a0 as u32, a1 as u32, a2).unwrap_or_else(|e| e),
+        SYS_SETPGID => lpt_setpgid(tid, a0 as i32, a1 as i32),
+        SYS_GETPGID => lpt_getpgid(tid, a0 as i32),
+        SYS_GETPGRP => lpt_getpgid(tid, 0),
+        SYS_SETSID => lpt_setsid(tid),
+        SYS_GETSID => lpt_getsid(tid, a0 as i32),
+        SYS_SCHED_SETAFFINITY | SYS_GETPID | SYS_GETPPID | SYS_GETTID => lpt_control(tid, nr, a0, a1, &mut []),
+        SYS_UMASK | SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_SETUID | SYS_SETGID | SYS_GETGROUPS
+        | SYS_GETRESUID | SYS_GETRESGID | 113 | 114 | 117 | 119 => {
+            let mut ids = [0; 3];
+            let rc = lrc_ids(&mut *proc_arc.credentials.lock(), nr, a0 as u32, a1 as u32, a2 as u32, &mut ids);
+            if rc == 0 && matches!(nr, SYS_GETRESUID | SYS_GETRESGID) {
+                for (addr, v) in [a0, a1, a2].into_iter().zip(ids) {
+                    if write_user_pod(addr, v as u32).is_err() {
+                        return EFAULT;
                     }
                 }
-                _ => return EINVAL,
+            }
+            rc
+        }
+        SYS_UNAME => {
+            let mut buf = [0; 390];
+            checked(lrc_uname(CURRENT_ELF_MACHINE, &mut buf)).and_then(|_| write_user_bytes(a0, &buf)).map_or_else(|e| e, |_| 0)
+        }
+        SYS_CLOCK_GETTIME | SYS_CLOCK_GETRES | SYS_GETTIMEOFDAY => {
+            let addr = if nr == SYS_GETTIMEOFDAY { a0 } else { a1 };
+            if addr == 0 && nr != SYS_CLOCK_GETTIME {
+                return 0;
+            }
+            let ns = if nr == SYS_CLOCK_GETRES {
+                1
+            } else if nr == SYS_GETTIMEOFDAY {
+                wall_ns()
+            } else {
+                match a0 as i32 {
+                    CLOCK_REALTIME | CLOCK_REALTIME_COARSE => wall_ns(),
+                    CLOCK_MONOTONIC
+                    | CLOCK_MONOTONIC_RAW
+                    | CLOCK_MONOTONIC_COARSE
+                    | CLOCK_BOOTTIME
+                    | CLOCK_PROCESS_CPUTIME_ID
+                    | CLOCK_THREAD_CPUTIME_ID => host_env().map_or(0, now_monotonic_ns),
+                    _ => return EINVAL,
+                }
             };
-            write_user_pod(a1, ts).map_or(EFAULT, |_| 0)
-        }
-        SYS_CLOCK_GETRES => {
-            if a1 != 0 {
-                let res = LinuxTimespec { tv_sec: 0, tv_nsec: 1 };
-                if write_user_pod(a1, res).is_err() {
-                    return EFAULT;
-                }
-            }
-            0
-        }
-        SYS_GETTIMEOFDAY => {
-            let Ok(env) = host_env() else { return EINVAL };
-            if a0 != 0 {
-                let ts = now_wall_ts(env);
-                let tv = LinuxTimeval { tv_sec: ts.tv_sec, tv_usec: ts.tv_nsec / 1000 };
-                if write_user_pod(a0, tv).is_err() {
-                    return EFAULT;
-                }
-            }
-            0
+            let mut out = [0; 16];
+            checked(lrc_time(ns, nr == SYS_GETTIMEOFDAY, &mut out))
+                .and_then(|_| write_user_bytes(addr, &out))
+                .map_or_else(|e| e, |_| 0)
         }
         SYS_TIME => {
             let Ok(env) = host_env() else { return EINVAL };
@@ -12009,18 +10286,14 @@ fn dispatch_syscall_inner(
         SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
             let Ok(env) = host_env() else { return EINVAL };
             let (ts_ptr, flags) = if nr == SYS_NANOSLEEP { (a0, 0u32) } else { (a2, a1 as u32) };
-            let Ok(ts) = read_user_pod::<LinuxTimespec>(ts_ptr) else { return EFAULT };
-            if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-                return EINVAL;
+            let Ok(bytes) = read_user_slice(ts_ptr, 16) else { return EFAULT };
+            let mut duration = [0];
+            let rc = lrc_timeout(bytes, false, &mut duration);
+            if rc < 0 {
+                return rc;
             }
-            let ns = (ts.tv_sec as u64)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(ts.tv_nsec as u64);
-            let deadline = if (flags & 1) != 0 {
-                ns
-            } else {
-                now_monotonic_ns(env).saturating_add(ns)
-            };
+            let ns = duration[0];
+            let deadline = if (flags & 1) != 0 { ns } else { now_monotonic_ns(env).saturating_add(ns) };
             if sleep_until_ns(&proc_arc, cur_slot, env, deadline) {
                 return EINTR;
             }
@@ -12028,10 +10301,7 @@ fn dispatch_syscall_inner(
         }
         SYS_GETRANDOM => {
             let len = (a1 as usize).min(65536);
-            if !user_addr_ok(a0, len) {
-                return EFAULT;
-            }
-            let slice = unsafe { core::slice::from_raw_parts_mut(a0 as *mut u8, len) };
+            let Ok(slice) = user_slice_mut(a0, len) else { return EFAULT };
             if let Ok(backend) = get_backend() {
                 if backend.entropy(slice).is_ok() {
                     return len as i64;
@@ -12043,277 +10313,105 @@ fn dispatch_syscall_inner(
             }
             len as i64
         }
-        SYS_PRLIMIT64 => {
-            let resource = a1 as u32;
-            let old_ptr = a3;
-            if old_ptr != 0 {
-                let rlim = match resource {
-                    RLIMIT_NOFILE => LinuxRlimit { rlim_cur: FD_LIMIT as u64, rlim_max: FD_LIMIT as u64 },
-                    RLIMIT_STACK => LinuxRlimit { rlim_cur: LINUX_USER_STACK_BYTES, rlim_max: RLIM_INFINITY },
-                    RLIMIT_AS => LinuxRlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY },
-                    _ => LinuxRlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY },
-                };
-                if write_user_pod(old_ptr, rlim).is_err() {
-                    return EFAULT;
-                }
-            }
-            0
+        SYS_SETRLIMIT | SYS_PRLIMIT64 | SYS_GETRLIMIT | SYS_GETRUSAGE | SYS_SIGALTSTACK | SYS_SYSINFO | SYS_PRCTL
+        | SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => process_control(proc_arc, tid, nr, a0, a1, a2, a3).unwrap_or_else(|e| e),
+        SYS_POLL | SYS_PPOLL | SYS_SELECT | SYS_PSELECT6 | SYS_TIMERFD_CREATE | SYS_TIMERFD_SETTIME | SYS_TIMERFD_GETTIME
+        | SYS_EVENTFD | SYS_EVENTFD2 | SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 | SYS_EPOLL_CTL | SYS_EPOLL_WAIT
+        | SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2 => {
+            event_syscall(proc_arc, cur_slot, nr, [a0, a1, a2, a3, a4, a5]).unwrap_or_else(|e| e)
         }
-        SYS_GETRLIMIT => {
-            let rlim = match a0 as u32 {
-                RLIMIT_NOFILE => LinuxRlimit { rlim_cur: FD_LIMIT as u64, rlim_max: FD_LIMIT as u64 },
-                RLIMIT_STACK => LinuxRlimit { rlim_cur: LINUX_USER_STACK_BYTES, rlim_max: RLIM_INFINITY },
-                _ => LinuxRlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY },
+        SYS_LINKAT => {
+            let (old_dir, old_ptr, new_dir, new_ptr) = (a0 as i32, a1, a2 as i32, a3);
+            let old_raw = match read_user_cstr(old_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
             };
-            write_user_pod(a1, rlim).map_or(EFAULT, |_| 0)
-        }
-        SYS_SETRLIMIT => 0,
-        SYS_GETRUSAGE => write_user_pod(a1, LinuxRusage::default()).map_or(EFAULT, |_| 0),
-        SYS_SYSINFO => {
-            let info = LinuxSysinfo {
-                uptime: host_env().map_or(1, |e| (e.host.now_ns() / 1_000_000_000) as i64),
-                totalram: 32 * 1024 * 1024 * 1024,
-                freeram: 24 * 1024 * 1024 * 1024,
-                procs: PROCESSES.lock().len() as u16,
-                mem_unit: 1,
-                ..Default::default()
+            let new_raw = match read_user_cstr(new_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
             };
-            write_user_pod(a0, info).map_or(EFAULT, |_| 0)
-        }
-        SYS_PRCTL => match a0 {
-            PR_SET_NAME | PR_SET_DUMPABLE => 0,
-            PR_GET_NAME => write_user_bytes(a1, b"linux\0").map_or(EFAULT, |_| 0),
-            PR_GET_DUMPABLE => 1,
-            _ => 0,
-        },
-        SYS_RT_SIGACTION => {
-            let sig = a0 as u32;
-            let new_ptr = a1;
-            let old_ptr = a2;
-            let mut map = proc_arc.sig_actions.lock();
-            if old_ptr != 0 {
-                let prev = map.get(&sig).copied().unwrap_or_default();
-                if write_user_pod(old_ptr, prev).is_err() {
-                    return EFAULT;
-                }
-            }
-            if new_ptr != 0 {
-                let Ok(act) = read_user_pod::<LinuxSigAction>(new_ptr) else { return EFAULT };
-                map.insert(sig, act);
-                if (1..=64).contains(&sig) {
-                    const SA_RESTART: u64 = 0x1000_0000;
-                    let bit = 1u64 << (sig - 1);
-                    if act.sa_handler > 1 && (act.sa_flags & SA_RESTART) == 0 {
-                        proc_arc.sig_interrupt_mask.fetch_or(bit, Ordering::Release);
-                    } else {
-                        proc_arc.sig_interrupt_mask.fetch_and(!bit, Ordering::Release);
-                    }
-                }
-            }
-            0
-        }
-        SYS_RT_SIGPROCMASK => {
-            let how = a0 as i32;
-            let set_ptr = a1;
-            let old_ptr = a2;
-            let prev = proc_arc.sig_mask.load(Ordering::Acquire);
-            if old_ptr != 0 && write_user_pod(old_ptr, prev).is_err() {
-                return EFAULT;
-            }
-            if set_ptr != 0 {
-                let Ok(mask) = read_user_pod::<u64>(set_ptr) else { return EFAULT };
-                let next = match how {
-                    0 => prev | mask,
-                    1 => prev & !mask,
-                    2 => mask,
-                    _ => return EINVAL,
-                };
-                proc_arc.sig_mask.store(next, Ordering::Release);
-            }
-            0
-        }
-        SYS_SIGALTSTACK => {
-            if a1 != 0 {
-                let _ = write_user_pod::<u64>(a1, 0);
-                let _ = write_user_pod::<i32>(a1 + 8, 2);
-                let _ = write_user_pod::<u64>(a1 + 16, 0);
-            }
-            0
-        }
-        SYS_POLL | SYS_PPOLL => {
-            if a1 > FD_LIMIT as u64 { return EINVAL; }
-            let nfds = a1 as usize;
-            let timeout_ms: i64 = if nr == SYS_POLL {
-                a2 as i32 as i64
-            } else if a2 == 0 {
-                -1
-            } else {
-                let Ok(ts) = read_user_pod::<LinuxTimespec>(a2) else { return EFAULT };
-                ts.tv_sec.saturating_mul(1000).saturating_add(ts.tv_nsec / 1_000_000)
+            let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
             };
-            let Ok(env) = host_env() else { return EINVAL };
-            let deadline = if timeout_ms < 0 {
-                None
-            } else {
-                Some(now_monotonic_ns(env).saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
+            let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
             };
-            let mut pfds: Vec<LinuxPollFd> = Vec::with_capacity(nfds);
-            for i in 0..nfds {
-                let p = a0 + (i * size_of::<LinuxPollFd>()) as u64;
-                let Ok(pfd) = read_user_pod::<LinuxPollFd>(p) else { return EFAULT };
-                pfds.push(pfd);
+            if let Err(e) = fs_move(&proc_arc, tid, &old_norm, &new_norm, false) {
+                return e;
             }
-            loop {
-                let seq = IO_SEQ.load(Ordering::SeqCst);
-                let now = now_monotonic_ns(env);
-                let mut ready = 0i64;
-                let mut state = DESCRIPTORS.lock();
-                let wake = state.refresh_timers(now, deadline);
-                for pfd in &mut pfds {
-                    let target = pfd.descriptor();
-                    pfd.revents = if target < 0 { 0 } else {
-                        state.poll(proc_arc.descs.id(), target, pfd.events, now)
-                    };
-                    if pfd.revents != 0 { ready += 1; }
-                }
-                drop(state);
-                if ready != 0 || deadline.is_some_and(|dl| dl <= now) {
-                    for (i, pfd) in pfds.iter().enumerate() {
-                        let p = a0 + (i * size_of::<LinuxPollFd>()) as u64;
-                        if write_user_pod(p, *pfd).is_err() { return EFAULT; }
-                    }
-                    return ready;
-                }
-                if let Err(e) = wait_io(proc_arc, cur_slot, seq, wake) { return e; }
-            }
-        }
-        SYS_EVENTFD | SYS_EVENTFD2 => {
-            let initval = a0 as u32 as u64;
-            let flags = if nr == SYS_EVENTFD2 { a1 as u32 } else { 0 };
-            if flags & !(O_NONBLOCK | O_CLOEXEC | 1) != 0 { return EINVAL; }
-            let open = Arc::new(OpenDesc {
-                kind: DescKind::EventFd(Arc::new(LinuxEventFd {
-                    counter: AtomicU64::new(initval),
-                    semaphore: flags & 1 != 0,
-                })),
-                status_flags: AtomicU32::new(O_RDWR | (flags & O_NONBLOCK)),
-            });
-            proc_arc.descs.alloc(open, flags & O_CLOEXEC != 0) as i64
-        }
-        SYS_TIMERFD_CREATE => {
-            let flags = a1 as u32;
-            let clock = a0 as i32;
-            if !matches!(clock, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME)
-                || flags & !(O_NONBLOCK | O_CLOEXEC) != 0
-            {
-                return EINVAL;
-            }
-            let open = Arc::new(OpenDesc {
-                kind: DescKind::TimerFd(Arc::new(LinuxTimerFd {
-                    clock,
-                    next_deadline_ns: AtomicU64::new(0),
-                    interval_ns: AtomicU64::new(0),
-                })),
-                status_flags: AtomicU32::new(O_RDWR | (flags & O_NONBLOCK)),
-            });
-            proc_arc.descs.alloc(open, flags & O_CLOEXEC != 0) as i64
-        }
-        SYS_TIMERFD_SETTIME => timer_control(proc_arc, a0 as i32, Some((a1 as u32, a2)), a3)
-            .unwrap_or_else(|e| e),
-        SYS_TIMERFD_GETTIME => timer_control(proc_arc, a0 as i32, None, a1).unwrap_or_else(|e| e),
-        SYS_SIGNALFD | SYS_SIGNALFD4 => {
-            let flags = if nr == SYS_SIGNALFD4 { a3 as u32 } else { 0 };
-            let cloexec = (flags & O_CLOEXEC) != 0;
-            let open = Arc::new(OpenDesc {
-                kind: DescKind::SignalFd,
-                status_flags: AtomicU32::new(flags & O_NONBLOCK),
-            });
-            proc_arc.descs.alloc(open, cloexec) as i64
-        }
-        SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
-            if (nr == SYS_EPOLL_CREATE && a0 as i32 <= 0)
-                || (nr == SYS_EPOLL_CREATE1 && a0 as u32 & !O_CLOEXEC != 0)
-            {
-                return EINVAL;
-            }
-            let open = Arc::new(OpenDesc {
-                kind: DescKind::Epoll,
-                status_flags: AtomicU32::new(O_RDWR),
-            });
-            proc_arc.descs.alloc(open, nr == SYS_EPOLL_CREATE1 && a0 as u32 & O_CLOEXEC != 0) as i64
-        }
-        SYS_EPOLL_CTL => epoll_ctl(proc_arc, a0 as i32, a1 as i32, a2 as i32, a3)
-            .unwrap_or_else(|e| e),
-        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2 => epoll_wait(
-            proc_arc, cur_slot, a0 as i32, a1, a2 as i32, a3, nr == SYS_EPOLL_PWAIT2,
-        ).unwrap_or_else(|e| e),
-        SYS_LINK | SYS_LINKAT => {
-            let (old_dir, old_ptr, new_dir, new_ptr) = if nr == SYS_LINK {
-                (AT_FDCWD, a0, AT_FDCWD, a1)
-            } else {
-                (a0 as i32, a1, a2 as i32, a3)
-            };
-            let old_raw = match read_user_cstr(old_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let new_raw = match read_user_cstr(new_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) { Ok(p) => p, Err(e) => return e };
-            let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) { Ok(p) => p, Err(e) => return e };
-            match (
-                crate::linux_tmpfs::strip_tmpfs_prefix(&old_norm),
-                crate::linux_tmpfs::strip_tmpfs_prefix(&new_norm),
-            ) {
+            match (crate::linux_tmpfs::strip_tmpfs_prefix(&old_norm), crate::linux_tmpfs::strip_tmpfs_prefix(&new_norm)) {
                 (Some(old_rel), Some(new_rel)) => {
-                    let now_ns = host_env().map_or(0, |e| {
-                        let ts = now_wall_ts(e);
-                        (ts.tv_sec.max(0) as u64)
-                            .saturating_mul(1_000_000_000)
-                            .saturating_add(ts.tv_nsec.max(0) as u64)
-                    });
-                    crate::linux_tmpfs::global()
-                        .link(old_rel, new_rel, now_ns)
-                        .map_or_else(|e| e, |_| 0)
+                    let now_ns = wall_ns();
+                    crate::linux_tmpfs::global().link(old_rel, new_rel, now_ns).map_or_else(
+                        |e| e,
+                        |_| {
+                            file_event(&new_norm, 256, 0);
+                            0
+                        },
+                    )
                 }
                 (None, None) => {
-                    let Ok(backend) = get_backend() else { return EIO };
-                    backend
-                        .link_path(old_norm.as_bytes(), new_norm.as_bytes())
-                        .map_or_else(map_native_err, |_| 0)
+                    let Ok(backend) = get_backend() else {
+                        return EIO;
+                    };
+                    backend.link_path(old_norm.as_bytes(), new_norm.as_bytes()).map_or_else(map_native_err, |_| {
+                        file_event(&new_norm, 256, 0);
+                        0
+                    })
                 }
                 _ => EXDEV,
             }
         }
-        SYS_SYMLINK | SYS_SYMLINKAT => {
-            let (target_ptr, dir_num, link_ptr) = if nr == SYS_SYMLINK {
-                (a0, AT_FDCWD, a1)
-            } else {
-                (a0, a1 as i32, a2)
+        SYS_SYMLINKAT => {
+            let (target_ptr, dir_num, link_ptr) = (a0, a1 as i32, a2);
+            let target = match read_user_cstr(target_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
             };
-            let target = match read_user_cstr(target_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let link_raw = match read_user_cstr(link_ptr, 4096) { Ok(s) => s, Err(e) => return e };
-            let link_norm = match proc_arc.resolve_path(dir_num, &link_raw) { Ok(p) => p, Err(e) => return e };
+            let link_raw = match read_user_cstr(link_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let link_norm = match proc_arc.resolve_path(dir_num, &link_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            if let Err(e) = fs_check(&proc_arc, tid, parent_dir(&link_norm), 4096) {
+                return e;
+            }
             if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&link_norm) {
-                let now_ns = host_env().map_or(0, |e| {
-                    let ts = now_wall_ts(e);
-                    (ts.tv_sec.max(0) as u64)
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(ts.tv_nsec.max(0) as u64)
-                });
-                return crate::linux_tmpfs::global()
-                    .symlink(&target, rel, now_ns)
-                    .map_or_else(|e| e, |_| 0);
+                let now_ns = wall_ns();
+                return crate::linux_tmpfs::global().symlink(&target, rel, now_ns).map_or_else(
+                    |e| e,
+                    |_| {
+                        file_event(&link_norm, 256, 0);
+                        0
+                    },
+                );
             }
             ENOSYS
         }
         SYS_SENDFILE | SYS_COPY_FILE_RANGE => {
-            let (in_num, in_off_ptr, out_num, out_off_ptr, count) = if nr == SYS_SENDFILE {
-                (a1 as i32, a2, a0 as i32, 0u64, (a3 as usize).min(4 * 1024 * 1024))
-            } else {
-                (a0 as i32, a1, a2 as i32, a3, (a4 as usize).min(4 * 1024 * 1024))
-            };
+            let mut copy = [0; 5];
+            let rc = lrc_copy_args(nr, &args, &mut copy);
+            if rc < 0 {
+                return rc;
+            }
+            let [input, in_off_ptr, output, out_off_ptr, len] = copy;
+            let (in_num, out_num, count) = (input as i32, output as i32, len as usize);
             if count == 0 {
                 return 0;
             }
-            let in_slot = match proc_arc.get_desc(in_num) { Ok(s) => s, Err(e) => return e };
-            let out_slot = match proc_arc.get_desc(out_num) { Ok(s) => s, Err(e) => return e };
+            let in_slot = match proc_arc.get_desc(in_num) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let out_slot = match proc_arc.get_desc(out_num) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let mut in_explicit = if in_off_ptr != 0 {
                 match read_user_pod::<i64>(in_off_ptr) {
                     Ok(v) if v >= 0 => Some(v as u64),
@@ -12332,54 +10430,39 @@ fn dispatch_syscall_inner(
             } else {
                 None
             };
-            let Ok(backend) = get_backend() else { return EIO };
+            let Ok(backend) = get_backend() else {
+                return EIO;
+            };
             let mut buf = vec![0u8; count.min(65536)];
             let mut copied = 0usize;
             while copied < count {
                 let want = (count - copied).min(buf.len());
                 let nread = match &in_slot.open.kind {
-                    DescKind::Regular(reg) => {
-                        let off = in_explicit.unwrap_or_else(|| reg.offset.load(Ordering::Acquire));
-                        match backend.read_at(&reg.file.0, off, &mut buf[..want]) {
-                            Ok(n) => {
-                                if let Some(ref mut eo) = in_explicit {
-                                    *eo += n as u64;
-                                } else {
-                                    reg.offset.store(off + n as u64, Ordering::Release);
-                                }
-                                n
-                            }
-                            Err(e) => return if copied > 0 { copied as i64 } else { map_native_err(e) },
-                        }
-                    }
-                    DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
-                        crate::linux_tmpfs::TmpfsNode::File(f) => {
-                            let off = in_explicit.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
-                            let n = crate::linux_tmpfs::Tmpfs::read_at(f, off, &mut buf[..want]);
-                            if let Some(ref mut eo) = in_explicit {
-                                *eo += n as u64;
-                            } else {
-                                tmp.offset.store(off + n as u64, Ordering::Release);
-                            }
-                            n
-                        }
-                        _ => return EINVAL,
-                    },
-                    DescKind::MemFd(mf) => {
-                        let data = mf.data.lock();
-                        let off = in_explicit.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
-                        if off >= data.len() {
-                            0
+                    DescKind::Regular(_) | DescKind::Tmpfs(_) => {
+                        let off = in_explicit.unwrap_or_else(|| in_slot.position());
+                        let n = match in_slot.open.read_at(off, &mut buf[..want]) {
+                            Ok(n) => n,
+                            Err(e) => return lrc_partial(copied as i64, e),
+                        };
+                        if let Some(ref mut pos) = in_explicit {
+                            *pos += n as u64;
                         } else {
-                            let n = (data.len() - off).min(want);
-                            buf[..n].copy_from_slice(&data[off..off + n]);
-                            if let Some(ref mut eo) = in_explicit {
-                                *eo += n as u64;
-                            } else {
-                                mf.offset.store((off + n) as u64, Ordering::Release);
-                            }
-                            n
+                            in_slot.advance(off + n as u64);
                         }
+                        n
+                    }
+                    DescKind::Managed => {
+                        let off = in_explicit.map_or(-1, |v| v as i64);
+                        let r = io_retry(proc_arc, cur_slot, |_| {
+                            lfd_read(in_slot.owner, in_slot.number, off, 0, &[], &mut buf[..want])
+                        });
+                        if r < 0 {
+                            return if copied > 0 { copied as i64 } else { r };
+                        }
+                        if let Some(ref mut pos) = in_explicit {
+                            *pos += r as u64;
+                        }
+                        r as usize
                     }
                     _ => return EINVAL,
                 };
@@ -12393,7 +10476,7 @@ fn dispatch_syscall_inner(
                         } else if (out_slot.open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0 {
                             WritePosition::Append
                         } else {
-                            WritePosition::At(reg.offset.load(Ordering::Acquire))
+                            WritePosition::At(out_slot.position())
                         };
                         match backend.write(&reg.file.0, pos, &buf[..nread]) {
                             Ok(res) => {
@@ -12401,53 +10484,41 @@ fn dispatch_syscall_inner(
                                 if let Some(ref mut eo) = out_explicit {
                                     *eo += res.bytes as u64;
                                 } else {
-                                    reg.offset.store(res.next, Ordering::Release);
+                                    out_slot.advance(res.next);
                                 }
                                 res.bytes
                             }
-                            Err(e) => return if copied > 0 { copied as i64 } else { map_native_err(e) },
+                            Err(e) => {
+                                return if copied > 0 { copied as i64 } else { map_native_err(e) };
+                            }
                         }
                     }
                     DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
                         crate::linux_tmpfs::TmpfsNode::File(f) => {
-                            let append = out_explicit.is_none()
-                                && (out_slot.open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
-                            let off = out_explicit.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
-                            let now_ns = host_env().map_or(0, |e| {
-                                let ts = now_wall_ts(e);
-                                (ts.tv_sec.max(0) as u64)
-                                    .saturating_mul(1_000_000_000)
-                                    .saturating_add(ts.tv_nsec.max(0) as u64)
-                            });
-                            let (n, next_off) = crate::linux_tmpfs::global()
-                                .write_at(f, off, &buf[..nread], append, now_ns);
+                            let append =
+                                out_explicit.is_none() && (out_slot.open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
+                            let off = out_explicit.unwrap_or_else(|| out_slot.position());
+                            let now_ns = wall_ns();
+                            let (n, next_off) = crate::linux_tmpfs::global().write_at(f, off, &buf[..nread], append, now_ns);
                             if let Some(ref mut eo) = out_explicit {
                                 *eo += n as u64;
                             } else {
-                                tmp.offset.store(next_off, Ordering::Release);
+                                out_slot.advance(next_off);
                             }
                             n
                         }
                         _ => return EINVAL,
                     },
-                    DescKind::MemFd(mf) => {
-                        let mut data = mf.data.lock();
-                        let off = out_explicit.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
-                        let end = off.saturating_add(nread);
-                        if end > data.len() {
-                            data.resize(end, 0);
+                    DescKind::Managed => {
+                        let off = out_explicit.map_or(-1, |v| v as i64);
+                        let r =
+                            io_retry(proc_arc, cur_slot, |_| lfd_write(out_slot.owner, out_slot.number, off, &buf[..nread]));
+                        if r < 0 {
+                            return if copied > 0 { copied as i64 } else { r };
                         }
-                        data[off..end].copy_from_slice(&buf[..nread]);
-                        if let Some(ref mut eo) = out_explicit {
-                            *eo += nread as u64;
-                        } else {
-                            mf.offset.store(end as u64, Ordering::Release);
+                        if let Some(ref mut pos) = out_explicit {
+                            *pos += r as u64;
                         }
-                        nread
-                    }
-                    DescKind::PipeWrite(p) => {
-                        let r = write_to_pipe(&proc_arc, cur_slot, p, false, &buf[..nread]);
-                        if r < 0 { return if copied > 0 { copied as i64 } else { r }; }
                         r as usize
                     }
                     _ => return EINVAL,
@@ -12466,66 +10537,27 @@ fn dispatch_syscall_inner(
             copied as i64
         }
         SYS_TGKILL | SYS_TKILL | SYS_KILL => {
-            let (target_pid, target_tid, sig) = if nr == SYS_TGKILL {
-                (a0 as i32, a1 as i32, a2 as i32)
-            } else if nr == SYS_TKILL {
-                (proc_arc.pid, a0 as i32, a1 as i32)
-            } else {
-                (a0 as i32, 0, a1 as i32)
-            };
-            let target_proc = if (nr == SYS_KILL || nr == SYS_TGKILL)
-                && target_pid > 0
-                && target_pid != proc_arc.pid
-            {
-                PROCESSES.lock().get(&target_pid).cloned()
-            } else {
-                Some(proc_arc.clone())
-            };
-            let Some(target) = target_proc else {
-                return ESRCH;
-            };
-            if sig == 6 || sig == 9 || sig == 11 || sig == 15 {
-                if sig == 6 || sig == 11 {
-                    let exe = target.exe_path.lock().clone();
-                    crate::application_runtime::log_line(format_args!(
-                        "AluminOS: linux-signal fatal pid={} exe={exe} sig={sig} rip={:#x}",
-                        target.pid, frame.rcx
-                    ));
-                }
-                target.exit_group(128 + sig);
-                if target.pid == proc_arc.pid {
-                    if let Some(idx) = cur_slot.or_else(|| find_current_thread_slot(frame.rsp)) {
-                        let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
-                        if ersp != 0 {
-                            *exit_req = Some((128 + sig, ersp));
-                            return 0;
-                        }
-                    }
-                }
-            } else if (1..=64).contains(&sig) {
-                let bit = 1u64 << ((sig as u32) - 1);
-                let is_intr = (target.sig_interrupt_mask.load(Ordering::Acquire) & bit) != 0
-                    || matches!(sig, 10 | 12 | 14);
-                if is_intr {
-                    let _ = interrupt_thread(target.pid, target_tid);
-                }
+            let rc = lpt_kill(tid, nr, a0 as i32, a1 as i32, a2 as i32);
+            let target = if nr == SYS_TKILL || a0 as i32 <= 0 { pid } else { a0 as i32 };
+            if rc == 0 {
+                signal_event(target, if nr == SYS_TGKILL { a2 } else { a1 } as u32, pid);
             }
-            0
-        }
-        SYS_EXIT => {
-            let code = a0 as i32;
-            if let Some(idx) = cur_slot.or_else(|| find_current_thread_slot(frame.rsp)) {
-                let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
-                if ersp != 0 {
-                    *exit_req = Some((code, ersp));
-                    return 0;
+            let p = PROCESSES.lock().get(&target).cloned();
+            if let Some(p) = p {
+                let info = process_info(target);
+                if info[3] != 0 {
+                    p.exit_group(info[5] as i32);
                 }
+                wake_all_thread_slots_for_pid(target);
             }
-            0
+            deliver_wakes();
+            rc
         }
-        SYS_EXIT_GROUP => {
+        SYS_EXIT | SYS_EXIT_GROUP => {
             let code = a0 as i32;
-            proc_arc.exit_group(code);
+            if nr == SYS_EXIT_GROUP {
+                proc_arc.exit_group(code);
+            }
             if let Some(idx) = cur_slot.or_else(|| find_current_thread_slot(frame.rsp)) {
                 let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
                 if ersp != 0 {
@@ -12537,8 +10569,8 @@ fn dispatch_syscall_inner(
         }
         _ => {
             let mut logged = proc_arc.unimpl_logged.lock();
-            if !logged.contains(&nr) && logged.len() < 32 {
-                logged.push(nr);
+            let nr = frame.rax;
+            if lrc_note_unimplemented(&mut *logged, nr) {
                 crate::application_runtime::log_line(format_args!(
                     "AluminOS: linux-syscall-unimpl pid={} nr={nr} rip={:#x} a0={:#x} a1={:#x}",
                     proc_arc.pid, frame.rcx, a0, a1
@@ -12561,10 +10593,6 @@ fn dispatch_syscall_inner(
         }
     }
     result
-}
-
-fn proc_ref_resolve(proc_ref: &LinuxProcess, dir_num: i32, raw: &str) -> Result<String, i64> {
-    proc_ref.resolve_path(dir_num, raw)
 }
 
 // --- Process Launch & Lifecycle ---
@@ -12590,37 +10618,18 @@ fn run_linux_process(job: LinuxLaunchJob) {
     crate::arch::boost_for_compute_entry();
     let start_ns = env.host.now_ns();
 
-    let pid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let mut cmdline = Vec::with_capacity(1 + job.args.len());
-    cmdline.push(job.exe_path.clone());
-    cmdline.extend(job.args.iter().cloned());
+    let Ok(cmdline) = arguments(&job.exe_path, &job.args, true) else { return };
+    let mut extra = b"PULSE_SERVER=unix:/run/user/0/pulse/native\0".to_vec();
+    extra.extend_from_slice(&string_block(&job.extra_env));
+    let Ok(mut env_strings) = render(|out| lrc_launch_env(&extra, out)).and_then(strings) else { return };
 
-    let mut env_strings: Vec<String> = vec![
-        String::from("PATH=/native/linux/bin:/usr/bin:/bin"),
-        String::from("HOME=/native/linux/home"),
-        String::from("TMPDIR=/native/linux/tmp"),
-        String::from("TERM=xterm-256color"),
-        String::from("LANG=C.UTF-8"),
-        String::from("LC_ALL=C.UTF-8"),
-        String::from("LD_LIBRARY_PATH=/native/linux/usr/lib:/native/linux/lib64"),
-        String::from("GIT_PAGER=cat"),
-        String::from("PAGER=cat"),
-    ];
-    for entry in &job.extra_env {
-        if let Some((key, _)) = entry.split_once('=') {
-            if let Some(pos) = env_strings
-                .iter()
-                .position(|e| e.split_once('=').is_some_and(|(k, _)| k == key))
-            {
-                env_strings[pos] = entry.clone();
-                continue;
-            }
-        }
-        env_strings.push(entry.clone());
+    let now = wall_ns();
+    for dir in ["dev", "dev/shm", "run", "run/user", "run/user/0", "run/user/0/pulse"] {
+        let _ = crate::linux_tmpfs::global().mkdir(dir, if dir == "dev/shm" { 0o1777 } else { 0o700 }, now);
     }
-
-    let (mut vm, start_entry, user_sp, stack_lo, stack_hi) =
-        match prepare_fresh_vm_for_exec(env, backend, &job.exe_path, &cmdline, &env_strings) {
+    wayland::environment(&mut env_strings);
+    let (mut vm, start_entry, user_sp, stack_lo, stack_hi, auxv) =
+        match prepare_fresh_vm_for_exec(env, backend, &job.exe_path, &cmdline, &env_strings, credentials()) {
             Ok(v) => v,
             Err(e) => {
                 crate::application_runtime::log_line(format_args!(
@@ -12634,9 +10643,10 @@ fn run_linux_process(job: LinuxLaunchJob) {
     if let Ok(home) = crate::browser_smp::homes().current() {
         home.reset_current_fork_util();
     }
-    let stdout_buf = Arc::new(spin::Mutex::new(ConsoleBuffer::new()));
-    let stderr_buf = Arc::new(spin::Mutex::new(ConsoleBuffer::new()));
-    let mut initial = LinuxProcess::default_descs();
+    let mut initial = BTreeMap::new();
+    struct Initial {
+        open: Arc<OpenDesc>,
+    }
     if let Some(ref sp) = job.stdin_path {
         let opts = OpenOptions {
             access: FileAccess::Read,
@@ -12645,17 +10655,13 @@ fn run_linux_process(job: LinuxLaunchJob) {
             truncate: false,
             directory: false,
             follow_links: true,
-            permissions: CreationPermissions::from(NativePermissions {
-                read: true,
-                write: false,
-                execute: false,
-            }),
+            permissions: CreationPermissions::from(NativePermissions { read: true, write: false, execute: false }),
         };
         match open_with_overlay(backend, sp, opts) {
             Ok((f, actual)) => {
                 initial.insert(
                     0,
-                    DescSlot {
+                    Initial {
                         open: Arc::new(OpenDesc {
                             kind: DescKind::Regular(OpenRegular {
                                 file: SharedOwnedFile(f),
@@ -12663,13 +10669,10 @@ fn run_linux_process(job: LinuxLaunchJob) {
                                 is_dir: false,
                                 read_only: true,
                                 shared_file: spin::Mutex::new(None),
-                                offset: AtomicU64::new(0),
                                 dir_snap: spin::Mutex::new(None),
-                                dir_idx: AtomicUsize::new(0),
                             }),
                             status_flags: AtomicU32::new(O_RDONLY),
                         }),
-                        cloexec: false,
                     },
                 );
             }
@@ -12691,17 +10694,13 @@ fn run_linux_process(job: LinuxLaunchJob) {
             truncate: true,
             directory: false,
             follow_links: true,
-            permissions: CreationPermissions::from(NativePermissions {
-                read: true,
-                write: true,
-                execute: false,
-            }),
+            permissions: CreationPermissions::from(NativePermissions { read: true, write: true, execute: false }),
         };
         match open_with_overlay(backend, op, opts) {
             Ok((f, actual)) => {
                 initial.insert(
                     1,
-                    DescSlot {
+                    Initial {
                         open: Arc::new(OpenDesc {
                             kind: DescKind::Regular(OpenRegular {
                                 file: SharedOwnedFile(f),
@@ -12709,13 +10708,10 @@ fn run_linux_process(job: LinuxLaunchJob) {
                                 is_dir: false,
                                 read_only: false,
                                 shared_file: spin::Mutex::new(None),
-                                offset: AtomicU64::new(0),
                                 dir_snap: spin::Mutex::new(None),
-                                dir_idx: AtomicUsize::new(0),
                             }),
                             status_flags: AtomicU32::new(O_RDWR),
                         }),
-                        cloexec: false,
                     },
                 );
             }
@@ -12730,23 +10726,61 @@ fn run_linux_process(job: LinuxLaunchJob) {
         }
     }
 
-    let Ok(descs) = DescTable::new_empty() else {
+    let pid = lpt_launch(read_fs_base(), 0, stack_lo, stack_hi, start_entry, vm.used_cpus.load(Ordering::Acquire)) as i32;
+    if pid <= 0 {
+        vm.retire_all(env);
+        return;
+    }
+    struct Session;
+    impl Drop for Session {
+        fn drop(&mut self) {
+            wayland::stop();
+            if let Some((listener, clients)) = PULSE.lock().take() {
+                drop(clients);
+                lns_close(listener);
+                lns_unlink(PULSE_ADDR);
+            }
+            let mut ids = vec![0; lns_rights_count().max(0) as usize];
+            if lns_teardown(&mut ids) >= 0 {
+                for id in ids {
+                    release_right(id);
+                }
+            }
+            lpt_shutdown();
+        }
+    }
+    let _session = Session;
+    if let Err(e) = pulse_start() {
+        crate::application_runtime::log_line(format_args!("AluminOS: PulseAudio listen error={e}"));
+    }
+    if let Err(e) = wayland::start() {
+        crate::application_runtime::log_line(format_args!("AluminOS: wayland listen error={e}"));
+        vm.retire_all(env);
+        return;
+    }
+    let Ok(descs) = DescTable::new(pid) else {
         vm.retire_all(env);
         return;
     };
     for (num, slot) in initial {
-        if descs.alloc(slot.open, slot.cloexec) != num {
+        let number = descs.alloc(slot.open, false);
+        if number < 0 || lfd_dup2(pid, number, num) < 0 {
             vm.retire_all(env);
             return;
         }
+        lfd_close(pid, number);
     }
     let proc_arc = Arc::new(LinuxProcess::new(
-        pid, 1, pid, canonicalize_exe_path(backend, &job.exe_path),
-        cmdline, job.cwd.clone(), Arc::new(spin::RwLock::new(vm)),
-        descs, stdout_buf.clone(), stderr_buf.clone(),
+        pid,
+        pid,
+        canonicalize_exe_path(backend, &job.exe_path),
+        cmdline,
+        job.cwd.clone(),
+        Arc::new(spin::RwLock::new(vm)),
+        descs,
     ));
 
-    LINUX_WORKER_POOL_SHUTDOWN.store(false, Ordering::Release);
+    *proc_arc.auxv.lock() = auxv;
     prof_reset();
     let hm_start = env.host.mapping_metrics();
     let fc_start = crate::file_cache::stats();
@@ -12755,15 +10789,10 @@ fn run_linux_process(job: LinuxLaunchJob) {
     let pf_huge_start = LINUX_PF_HUGE_COMMITS.load(Ordering::Relaxed);
     let pf_base_start = LINUX_PF_BASE_COMMITS.load(Ordering::Relaxed);
     let pf_retry_start = LINUX_PF_RETRIES.load(Ordering::Relaxed);
-    install_handlers(
-        linux_syscall_dispatch,
-        lookup_kstack_for_syscall,
-        lookup_kstack_for_preempt,
-    );
+    install_handlers(linux_syscall_dispatch, lookup_kstack_for_syscall, lookup_kstack_for_preempt);
     install_pf_handler(linux_pf_handler);
 
-    let orig_fs = read_fs_base();
-    let Some(main_slot) = alloc_thread_slot(&proc_arc, pid, pid, 0, orig_fs, stack_lo, stack_hi, 0) else {
+    let Some(main_slot) = alloc_thread_slot(&proc_arc, pid, pid, 0, stack_lo, stack_hi, 0) else {
         clear_pf_handler();
         clear_handlers();
         proc_arc.current_vm().write().retire_all(env);
@@ -12772,35 +10801,14 @@ fn run_linux_process(job: LinuxLaunchJob) {
 
     {
         let mut map = PROCESSES.lock();
-        if lpf::lpf_clone(1, pid, false) < 0 {
-            drop(map);
-            free_thread_slot(main_slot);
-            clear_pf_handler();
-            clear_handlers();
-            proc_arc.current_vm().write().retire_all(env);
-            return;
-        }
         map.insert(pid, proc_arc.clone());
     }
     set_scheduler_vm_mask(Some(proc_arc.current_vm().read().used_cpus.clone()));
     // SAFETY: start_entry and user_sp are valid mapped ELF/stack addresses in this address space.
-    let exit_code = unsafe {
-        enter_entry(
-            start_entry,
-            user_sp,
-            0,
-            &THREAD_SLOTS[main_slot].enter_rsp,
-        )
-    };
+    let exit_code = unsafe { enter_entry(start_entry, user_sp, 0, &THREAD_SLOTS[main_slot].enter_rsp) };
     set_scheduler_vm_mask(None);
 
-    let ctid = THREAD_SLOTS[main_slot].clear_child_tid.load(Ordering::Acquire);
-    free_thread_slot(main_slot);
-    if ctid != 0 && !proc_arc.exiting.load(Ordering::Acquire) {
-        let _ = user_atomic_u32_store(ctid, 0);
-        futex_wake_addr(ctid, 1, u32::MAX);
-    }
-    retire_linux_thread(&proc_arc, pid, exit_code);
+    detach_thread(&proc_arc, pid, Some(main_slot), exit_code);
     // A leader's SYS_EXIT leaves siblings running. Never retire their VM or
     // publish a result just because a wall-clock drain timeout elapsed.
     while !proc_arc.exited.load(Ordering::Acquire) {
@@ -12811,9 +10819,7 @@ fn run_linux_process(job: LinuxLaunchJob) {
     // Children may already have been reparented to init. Preserve launch
     // ownership independently, including clones racing the first snapshot.
     loop {
-        let descendants: Vec<_> = PROCESSES.lock().values()
-            .filter(|p| p.launch_pid == pid && p.pid != pid)
-            .cloned().collect();
+        let descendants: Vec<_> = PROCESSES.lock().values().filter(|p| p.launch_pid == pid && p.pid != pid).cloned().collect();
         if descendants.is_empty() {
             break;
         }
@@ -12826,18 +10832,14 @@ fn run_linux_process(job: LinuxLaunchJob) {
             home.yield_now();
         }
     }
-    let mut status = 0;
-    {
-        let mut map = PROCESSES.lock();
-        let reaped = lpf::lpf_wait4(1, pid, 0, &mut status);
-        debug_assert_eq!(reaped, pid);
-        map.remove(&pid);
-    }
+    let mut bytes = [0; 4];
+    let reaped = lpt_wait4(1, pid, 0, &mut bytes, &mut []);
+    debug_assert_eq!(reaped, pid as i64);
+    PROCESSES.lock().remove(&pid);
+    let status = u32::from_le_bytes(bytes);
     drain_linux_worker_pool();
     clear_pf_handler();
     clear_handlers();
-    stdout_buf.lock().flush("linux-stdout");
-    stderr_buf.lock().flush("linux-stderr");
 
     let elapsed_us = env.host.now_ns().saturating_sub(start_ns) / 1000;
     let reported_code = status >> 8;
@@ -12845,14 +10847,15 @@ fn run_linux_process(job: LinuxLaunchJob) {
     let pf_huge = LINUX_PF_HUGE_COMMITS.load(Ordering::Relaxed).saturating_sub(pf_huge_start);
     let pf_base = LINUX_PF_BASE_COMMITS.load(Ordering::Relaxed).saturating_sub(pf_base_start);
     let pf_retry = LINUX_PF_RETRIES.load(Ordering::Relaxed).saturating_sub(pf_retry_start);
-    crate::application_runtime::log_line(format_args!(
-        "AluminOS: linux-run path={} exit={} elapsed_us={} syscalls={} pf_huge={} pf_base={} pf_retry={}",
-        job.exe_path, reported_code, elapsed_us, syscalls, pf_huge, pf_base, pf_retry
-    ));
+    crate::application_runtime::output(
+        format!(
+            "AluminOS: linux-run path={} exit={} elapsed_us={} syscalls={} pf_huge={} pf_base={} pf_retry={}\n",
+            job.exe_path, reported_code, elapsed_us, syscalls, pf_huge, pf_base, pf_retry
+        )
+        .as_bytes(),
+    );
     let hm_end = env.host.mapping_metrics();
-    let hm_hz = crate::arch::time::CounterReader::for_current()
-        .map(|r| r.frequency())
-        .unwrap_or(1_000_000_000) as f64;
+    let hm_hz = crate::arch::time::CounterReader::for_current().map(|r| r.frequency()).unwrap_or(1_000_000_000) as f64;
     let hm_acq = hm_end[0].saturating_sub(hm_start[0]);
     let hm_cont = hm_end[1].saturating_sub(hm_start[1]);
     let hm_wait_ms = hm_end[2].saturating_sub(hm_start[2]) as f64 * 1e3 / hm_hz;
@@ -12917,12 +10920,12 @@ fn run_linux_process(job: LinuxLaunchJob) {
     ));
 }
 
-unsafe extern "C" fn run_linux_process_thread(arg: *mut c_void) -> *mut c_void {
-    // SAFETY: ownership transferred from Box::into_raw in launch().
-    let job = unsafe { Box::from_raw(arg.cast::<LinuxLaunchJob>()) };
-    run_linux_process(*job);
+static LAUNCH_JOB: spin::Mutex<Option<LinuxLaunchJob>> = spin::Mutex::new(None);
+
+fn run_linux_process_thread(_: usize) {
+    let job = LAUNCH_JOB.lock().take().expect("pending Linux launch");
+    run_linux_process(job);
     LAUNCH_RUNNING.store(false, Ordering::Release);
-    ptr::null_mut()
 }
 
 pub(crate) fn launch(arguments: &[u8]) -> bool {
@@ -12975,263 +10978,288 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
     let exe_path = tokens[i].clone();
     let args = tokens[i + 1..].to_vec();
 
-    if LAUNCH_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: linux-run path={exe_path} error=busy"
-        ));
+    if LAUNCH_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        crate::application_runtime::log_line(format_args!("AluminOS: linux-run path={exe_path} error=busy"));
         return false;
     }
 
-    let raw_job = Box::into_raw(Box::new(LinuxLaunchJob {
-        exe_path: exe_path.clone(),
-        args,
-        cwd,
-        stdin_path,
-        stdout_path,
-        extra_env,
-    }));
-    let mut handle = ptr::null_mut();
-    let status = crate::browser_guest::with_win64_launch_migratable(
+    start_audio();
+    *LAUNCH_JOB.lock() = Some(LinuxLaunchJob { exe_path: exe_path.clone(), args, cwd, stdin_path, stdout_path, extra_env });
+    if let Err(status) = crate::native_threads::spawn_migratable(
         linux_allowed_mask(),
+        LINUX_KERNEL_THREAD_STACK_BYTES,
+        run_linux_process_thread,
         0,
-        || unsafe {
-            aluminos_libc_thread_create(
-                LINUX_KERNEL_THREAD_STACK_BYTES,
-                run_linux_process_thread,
-                raw_job.cast(),
-                &mut handle,
-            )
-        },
-    );
-    if status != 0 {
-        unsafe { drop(Box::from_raw(raw_job)) };
+    ) {
+        LAUNCH_JOB.lock().take();
         LAUNCH_RUNNING.store(false, Ordering::Release);
         crate::application_runtime::log_line(format_args!(
             "AluminOS: linux-run path={exe_path} error=spawn-failed status={status}"
         ));
         return false;
     }
-    unsafe {
-        let _ = pthread_detach(handle);
-    }
     true
 }
-
 #[cfg(test)]
-mod lpf_tests {
-    extern crate std;
-
+mod tests {
     use super::*;
 
-    static SERIAL: spin::Mutex<()> = spin::Mutex::new(());
-
-    fn description(kind: DescKind) -> OpenDesc {
-        OpenDesc { kind, status_flags: AtomicU32::new(O_RDWR) }
-    }
-
-    fn event() -> Arc<OpenDesc> {
-        Arc::new(description(DescKind::EventFd(Arc::new(LinuxEventFd {
-            counter: AtomicU64::new(0),
-            semaphore: false,
-        }))))
+    #[test]
+    fn inotify_fionread_tracks_padded_records() {
+        let mut table = vec![0; 2];
+        assert_eq!(lrc_inotify_watch(&mut table, 1, 0x100, true), 1);
+        let mut watch = Event::Watch(table, Default::default());
+        assert_eq!(watch.bytes_available(), Ok(0));
+        assert_eq!(watch.watched(1, 0x100, 0, b"a"), 0);
+        assert_eq!(watch.watched(1, 0x100, 0, b"0123456789abcdef"), 0);
+        assert_eq!(watch.ready(), 1);
+        assert_eq!(watch.bytes_available(), Ok(80));
+        let mut data = [0; 48];
+        assert_eq!(watch.read(&mut data[..31]), EINVAL);
+        assert_eq!(watch.bytes_available(), Ok(80));
+        assert_eq!(watch.read(&mut data), 32);
+        assert_eq!(watch.bytes_available(), Ok(48));
+        assert_eq!(watch.read(&mut data), 48);
+        assert_eq!(watch.bytes_available(), Ok(0));
+        assert_eq!(watch.ready(), 0);
     }
 
     #[test]
-    fn bounded_publication_and_atomic_replacement() {
-        let _serial = SERIAL.lock();
-        let table = DescTable::new_empty().unwrap();
-        let original = event();
-        assert_eq!(table.alloc(original.clone(), true), 0);
-        assert_eq!(table.replace(0, 0, None), 0);
-        assert!(table.get(0).unwrap().cloexec);
-        assert_eq!(table.replace(0, 0, Some(0)), EINVAL);
-        assert_eq!(table.replace(0, 2, Some(1)), EINVAL);
-        assert_eq!(table.dup(0, u64::MAX, false), EINVAL);
-        assert_eq!(table.dup(0, FD_LIMIT as u64, false), EINVAL);
-        assert_eq!(table.replace(0, FD_LIMIT as i32, None), EBADF);
-        std::thread::scope(|scope| {
-            let allocation = scope.spawn(|| table.alloc(event(), false));
-            assert_eq!(table.replace(0, 1, None), 1);
-            let num = allocation.join().unwrap();
-            assert!(num == 1 || num == 2);
-            assert!(Arc::ptr_eq(&original, &table.get(1).unwrap().open));
-            if num == 2 {
-                table.close(2).unwrap();
-            }
-        });
-        for i in 2..FD_LIMIT - 1 {
-            assert_eq!(table.dup(0, 0, false), i as i64);
+    fn linux_syscall_numbers_follow_the_guest_abi() {
+        for (arm, canonical) in [
+            (63, SYS_READ),
+            (64, SYS_WRITE),
+            (56, SYS_OPENAT),
+            (222, SYS_MMAP),
+            (220, SYS_CLONE),
+            (94, SYS_EXIT_GROUP),
+            (198, SYS_SOCKET),
+            (203, SYS_CONNECT),
+            (22, SYS_EPOLL_PWAIT),
+            (279, SYS_MEMFD_CREATE),
+            (277, SYS_SECCOMP),
+        ] {
+            assert_eq!(lrc_normalize(183, arm) as u64, canonical);
         }
-        assert_eq!(table.pair(description(DescKind::SignalFd), description(DescKind::SignalFd), false), Err(EMFILE));
-        assert_eq!(table.dup(0, 0, false), (FD_LIMIT - 1) as i64);
-        assert_eq!(table.dup(0, 0, false), EMFILE);
-        assert_eq!(table.range(1, u32::MAX, 4), 0);
-        table.set_cloexec(0, false).unwrap();
-        table.exec().unwrap();
-        assert_eq!(table.dup(0, 0, false), 1);
+        assert_eq!(lrc_normalize(183, 0), 206);
     }
 
     #[test]
-    fn final_close_waits_for_io_pin_and_unshares_on_exec() {
-        let _serial = SERIAL.lock();
-        let table = DescTable::new_empty().unwrap();
-        let pipe = LinuxPipe::new();
-        let [r, w] = table.pair(
-            description(DescKind::PipeRead(pipe.clone())),
-            description(DescKind::PipeWrite(pipe.clone())),
-            false,
-        ).unwrap();
-        let pin = table.get(w).unwrap();
-        let copy = table.clone_for_fork(false).unwrap();
-        let shared = table.clone_for_fork(true).unwrap();
-        shared.set_cloexec(w, true).unwrap();
-        shared.exec().unwrap();
-        assert!(shared.get(w).is_err());
-        assert!(table.get(w).unwrap().cloexec);
-        assert!(!copy.get(w).unwrap().cloexec);
-        table.replace(r, w, None);
-        copy.release();
-        assert!(DESCRIPTORS.lock().locate(&pin.open).is_none());
-        assert_eq!(pipe.state.lock().writers, 1);
-        drop(pin);
-        assert_eq!(pipe.state.lock().writers, 0);
-        assert_eq!(DESCRIPTORS.lock().poll(table.id(), r, POLLIN, 0), POLLHUP);
-    }
-
-    #[test]
-    fn pipe_edges_follow_the_live_fork_alias() {
-        let _serial = SERIAL.lock();
-        let table = DescTable::new_empty().unwrap();
-        assert_eq!(table.alloc(Arc::new(description(DescKind::Epoll)), false), 0);
-        let pipe = LinuxPipe::new();
-        let [r, _] = table.pair(
-            description(DescKind::PipeRead(pipe.clone())),
-            description(DescKind::PipeWrite(pipe.clone())),
-            false,
-        ).unwrap();
-        assert_eq!(lpf::lpf_epoll_ctl(table.id(), 0, 1, r as usize, EPOLLIN | EPOLLET, 42), 0);
-        let copy = table.clone_for_fork(false).unwrap();
-        table.close(r).unwrap();
-        assert_eq!(table.alloc(event(), false), r);
-        let mut batch = lpf::LpfBatch { events: [0; 64], data: [0; 64] };
-        for _ in 0..2 {
-            let mut state = pipe.state.lock();
-            state.buf.push_back(1);
-            let _ = pipe.take_waiters_and_bump(&mut state);
-            assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 1);
-            assert_eq!(batch.data[0], 42);
-            let _ = pipe.take_waiters_and_bump(&mut state);
-            assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 0);
-            state.buf.clear();
-            let _ = pipe.take_waiters_and_bump(&mut state);
+    fn pulse_authenticates_fragmented_unix_stream() {
+        let who = Cred { pid: 77, uid: LINUX_UID, gid: LINUX_GID };
+        let mut pair = [0; 2];
+        assert_eq!(lns_socketpair(AF_UNIX, SOCK_STREAM, who, &mut pair), 0);
+        let mut client = PulseClient::accept(pair[1]).unwrap();
+        let mut auth = [0; 296];
+        auth[..4].copy_from_slice(&276u32.to_be_bytes());
+        auth[4..8].fill(255);
+        auth[20..40].copy_from_slice(&[76, 0, 0, 0, 8, 76, 0, 0, 0, 77, 76, 192, 0, 0, 35, 120, 0, 0, 1, 0]);
+        let mut reply = [0; 128];
+        for bytes in auth.chunks(7) {
+            assert_eq!(lns_send(pair[0], bytes), bytes.len() as i64);
+            assert_eq!(client.service(), Ok(()));
         }
-        copy.close(r).unwrap();
-        assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 0);
+        assert_eq!(lns_recv(pair[0], 0, &mut reply), 35);
+        assert_eq!((reply[24], reply[29], reply[34]), (2, 77, 13));
+        assert_eq!(lns_close(pair[0]), 0);
+        assert!(client.service().is_err());
     }
 
     #[test]
-    fn event_capacity_edges_and_reused_numbers() {
-        let _serial = SERIAL.lock();
-        let table = DescTable::new_empty().unwrap();
-        assert_eq!(table.alloc(Arc::new(description(DescKind::Epoll)), false), 0);
-        let old = event();
-        assert_eq!(table.alloc(old.clone(), false), 1);
-        let mask = EPOLLIN | EPOLLET | EPOLLONESHOT;
-        let mut batch = lpf::LpfBatch { events: [0; 64], data: [0; 64] };
-        let ctl = |op| lpf::lpf_epoll_ctl(table.id(), 0, op, 1, mask, 123);
-        assert_eq!(ctl(1), 0);
-        assert_eq!(ctl(1), EEXIST as i32);
-        {
-            let mut state = DESCRIPTORS.lock();
-            assert_eq!(state.counter(&old, Some(u64::MAX - 1), 0).unwrap().0, 0);
-            assert_eq!(state.counter(&old, Some(1), 0).unwrap().0, EAGAIN);
-            assert_eq!(state.poll(table.id(), 1, POLLOUT, 0), 0);
-            assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 1);
-            assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 0);
-            assert_eq!(ctl(3), 0);
-            assert_eq!(state.counter(&old, None, 0).unwrap().1, u64::MAX - 1);
-            assert_eq!(state.poll(table.id(), 1, POLLOUT, 0), POLLOUT);
+    fn local_shutdown_keeps_network_worker_idle() {
+        let mut pair = [0; 2];
+        assert_eq!(lns_socketpair(AF_UNIX, SOCK_STREAM, Cred::default(), &mut pair), 0);
+        assert_eq!(lns_shutdown(pair[0], 2), 0);
+        assert!(!needs_network_worker(pair[0]));
+        for id in pair {
+            lns_close(id);
         }
-        assert_eq!(table.dup(1, 0, false), 2);
-        table.close(1).unwrap();
-        let new = event();
-        assert_eq!(table.alloc(new.clone(), false), 1);
-        assert_eq!(ctl(2), ENOENT as i32);
-        DESCRIPTORS.lock().counter(&old, Some(1), 0).unwrap();
-        assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 1);
-        assert_eq!(batch.data[0], 123);
-        table.close(2).unwrap();
-        assert_eq!(table.alloc(event(), false), 2);
-        assert_eq!(DESCRIPTORS.lock().counter(&old, Some(1), 0), Err(EBADF));
-        DESCRIPTORS.lock().counter(&new, Some(1), 0).unwrap();
-        assert_eq!(lpf::lpf_epoll_wait(table.id(), 0, 1, &mut batch), 0);
     }
 
     #[test]
-    fn timer_rearm_catchup_and_horizon() {
-        let _serial = SERIAL.lock();
-        let table = DescTable::new_empty().unwrap();
-        let timer = Arc::new(LinuxTimerFd {
-            clock: CLOCK_MONOTONIC,
-            next_deadline_ns: AtomicU64::new(10),
-            interval_ns: AtomicU64::new(3),
-        });
-        let open = Arc::new(description(DescKind::TimerFd(timer.clone())));
-        assert_eq!(table.alloc(open.clone(), false), 0);
-        assert_eq!(lpf::lpf_timerfd_set(table.id(), 0, 10, 3, 0), 0);
-        let mut state = DESCRIPTORS.lock();
-        assert_eq!(state.refresh_timers(2, Some(99)), Some(10));
-        assert_eq!(state.counter(&open, None, 9), Ok((EAGAIN, 0, Some(10))));
-        assert_eq!(state.counter(&open, None, 17), Ok((0, 3, None)));
-        assert_eq!(timer.snapshot(17)[1], ns_to_timespec(2));
-        timer.next_deadline_ns.store(u64::MAX - 1, Ordering::Relaxed);
-        assert_eq!(lpf::lpf_timerfd_set(table.id(), 0, u64::MAX - 1, 3, 18), 0);
-        assert_eq!(state.counter(&open, None, u64::MAX), Ok((0, 1, None)));
-        assert_eq!(state.counter(&open, None, u64::MAX), Ok((EAGAIN, 0, None)));
-        assert_eq!(timespec_ns(LinuxTimespec { tv_sec: 1, tv_nsec: -1 }), Err(EINVAL));
+    fn network_wake_defers_while_poller_registers() {
+        let guard = IO_WAITERS.lock();
+        assert!(!queue_network_wakes());
+        assert!(NET_DIRTY.swap(false, Ordering::AcqRel));
+        drop(guard);
+        assert!(queue_network_wakes());
     }
 
     #[test]
-    fn leader_exit_and_competing_waiters() {
-        let _serial = SERIAL.lock();
-        let console = Arc::new(spin::Mutex::new(ConsoleBuffer::new()));
-        let process = |pid, parent| {
-            let proc = Arc::new(LinuxProcess::new(
-                pid, parent, 100, String::new(), Vec::new(), String::new(),
-                Arc::new(spin::RwLock::new(VmSpace::new())), DescTable::new_empty().unwrap(),
-                console.clone(), console.clone(),
-            ));
-            assert_eq!(lpf::lpf_clone(parent, pid, false), pid);
-            PROCESSES.lock().insert(pid, proc.clone());
-            proc
+    fn queued_rights_keep_memfd_contents_across_close_and_reuse() {
+        let pid = 43210;
+        assert_eq!(lfd_create(pid, 8, false), 0);
+        let mut pair = [0; 2];
+        assert_eq!(lns_socketpair(AF_UNIX, SOCK_STREAM, Cred { pid: pid as u32, ..Default::default() }, &mut pair), 0);
+        let original = lfd_memfd_create(pid, 2) as i32;
+        for len in [65536, 65537] {
+            assert_eq!(lfd_fallocate(pid, original, 0, 0, len), 0);
+            assert_eq!(lfd_lseek(pid, original, len - 1, 3), len - 1);
+            assert_eq!(lfd_lseek(pid, original, len - 1, 4), len);
+            assert_eq!(lfd_lseek(pid, original, len, 3), ENXIO);
+        }
+        assert_eq!(lfd_write(pid, original, 0, b"frame"), 5);
+        let mut control = [0; 24];
+        control[0] = 20;
+        control[8] = 1;
+        control[12] = 1;
+        control[16] = original as u8;
+        assert_eq!(send_message(pid, pair[0], b"x", &[], &control), Ok(1));
+        assert_eq!(lfd_close(pid, original), 0);
+        assert_eq!(lfd_memfd_create(pid, 0), original as i64);
+        let mut peek = [0; 24];
+        let r = receive_message(pid, pair[1], MSG_PEEK, &mut [0], &mut [], &mut peek);
+        assert_eq!((r.result, r.files), (1, 1));
+        let r = receive_message(pid, pair[1], 0x40000000, &mut [0], &mut [], &mut control);
+        assert_eq!((r.result, r.files), (1, 1));
+        assert_ne!(peek[16], control[16]);
+        assert_eq!(lfd_fcntl(pid, control[16] as i32, F_GETFD, 0), 1);
+        for number in [peek[16], control[16]] {
+            let slot = DESCRIPTORS.lock().get(pid, number as i32).unwrap();
+            let mut out = [0; 5];
+            assert_eq!(lfd_read(slot.owner, slot.number, 0, 0, &[], &mut out), 5);
+            assert_eq!(&out, b"frame");
+            assert_eq!(lfd_close(pid, number as i32), 0);
+        }
+        let retired = DESCRIPTORS.lock().sweep();
+        drop(retired);
+        for id in pair {
+            assert_eq!(lns_close(id), 0);
+        }
+        assert_eq!(lfd_exit(pid), 0);
+    }
+
+    #[test]
+    fn rejected_memory_edits_keep_prior_permissions_and_break() {
+        let id = 43111;
+        let bounds = LvmBounds { low: 4096, high: 0x40000000, heap: 0x2000000, limit: 0x4000000, heap_id: 1 };
+        assert_eq!(lvm_create(id, bounds, 1), 0);
+        let map = LvmMap {
+            addr: 0x200000,
+            len: 0x400000,
+            id: 2,
+            prot: 3,
+            flags: MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
+            ..Default::default()
         };
-        let root = process(100, 1);
-        let child = process(101, 100);
-        assert_eq!(lpf::lpf_clone(101, 102, true), 102);
-        child.live_threads.fetch_add(1, Ordering::Relaxed);
-        retire_linux_thread(&child, 101, 9);
-        let wait = || sys_wait4(&root, None, 101, WNOHANG as u32, 0, 0, false);
-        assert_eq!(wait(), Ok(0));
-        assert!(!child.vfork_done.load(Ordering::Acquire));
-        child.exit_group(0);
-        child.exit_group(7);
-        assert_eq!(lpf::lpf_thread_exiting(101, 102), 1);
-        assert_eq!(child.exit_code.load(Ordering::Acquire), 0);
-        retire_linux_thread(&child, 102, 3);
-        assert!(child.vfork_done.load(Ordering::Acquire));
-        assert_eq!(sys_wait4(&root, None, 101, 0, 1, 0, false), Err(EFAULT));
-        std::thread::scope(|scope| {
-            let first = scope.spawn(wait);
-            let second = wait();
-            let first = first.join().unwrap();
-            assert!((first == Ok(101) && second == Err(ECHILD))
-                || (first == Err(ECHILD) && second == Ok(101)));
-        });
-        retire_linux_thread(&root, 100, 0);
-        assert_eq!(lpf::lpf_wait4(1, 100, 0, &mut 0), 100);
-        PROCESSES.lock().remove(&100);
+        VmEdit::begin(id, lvm_mmap(id, map)).unwrap().accept().unwrap();
+        let overlap = LvmMap {
+            addr: map.addr - 4096,
+            len: 8192,
+            flags: MAP_FIXED_NOREPLACE | MAP_ANONYMOUS | MAP_PRIVATE,
+            id: 9,
+            ..Default::default()
+        };
+        assert_eq!(lvm_mmap(id, overlap), EEXIST);
+        drop(VmEdit::begin(id, lvm_mprotect(id, map.addr, map.len, PROT_NONE)).unwrap());
+        drop(VmEdit::begin(id, lvm_brk(id, bounds.heap + 4096)).unwrap());
+        assert_eq!(lvm_break_value(id), bounds.heap as i64);
+        let mut f = LvmFault::default();
+        VmEdit::begin(id, lvm_fault(id, map.addr, &[], 512, &mut f)).unwrap().accept().unwrap();
+        assert_eq!((f.kind, f.len), (2, 2097152));
+        VmEdit::begin(id, lvm_madvise(id, map.addr, map.len, MADV_DONTNEED as u32)).unwrap().accept().unwrap();
+        VmEdit::begin(id, lvm_mremap(id, map.addr, map.len, 0x200000, 0, 0, 3)).unwrap().accept().unwrap();
+        VmEdit::begin(id, lvm_munmap(id, map.addr, 0x200000)).unwrap().accept().unwrap();
+        assert_eq!(lvm_destroy(id, 0, &mut [0; 2]), 1);
+    }
+
+    #[test]
+    fn timer_rearm_and_forked_pipe_edges() {
+        let pid = 43212;
+        assert_eq!(lfd_create(pid, 16, false), 0);
+        let mut fds = [0; 2];
+        assert_eq!(lfd_pipe2(pid, 0, 4096, &mut fds), 0);
+        let ep = lfd_epoll_create1(pid, 0) as i32;
+        assert_eq!(lfd_epoll_ctl(pid, ep, 1, fds[0] as i32, 0x80000001, 51), 0);
+        assert_eq!(lfd_fork(pid, pid + 1, false), 0);
+        assert_eq!(lfd_close(pid, fds[1] as i32), 0);
+        assert_eq!(lfd_write(pid + 1, fds[1] as i32, -1, b"x"), 1);
+        assert_eq!(lfd_epoll_wait(pid, ep, 0, false, &mut [0; 12]), 1);
+        assert_eq!(lfd_epoll_wait(pid, ep, 0, false, &mut [0; 12]), 0);
+        let number = lfd_timerfd_create(pid, 1, 0) as i32;
+        assert_eq!(lfd_timerfd_time(pid, number, true, 0, 10, 5, 20, 0, &mut [0; 2]), 0);
+        let mut data = [0; 8];
+        assert_eq!(lfd_read(pid, number, -1, 42, &[], &mut data), 8);
+        assert_eq!(u64::from_le_bytes(data), 3);
+        assert_eq!(lfd_exit(pid + 1), 0);
+        assert_eq!(lfd_exit(pid), 0);
+    }
+    #[test]
+    fn thread_requeue_and_interrupt() {
+        let p = lpt_launch(0, 0x800000, 0x10000, 0x40000, 1, 1) as i32;
+        let mut plan = [0; 12];
+        let flags = CLONE_THREAD | CLONE_VM | CLONE_CHILD_CLEARTID;
+        let args = [flags, 0x80000, 0, 0x60000, 0];
+        let tid = lpt_clone_prepare(p, 62, SYS_CLONE, &args, 0, 0x20000, &mut plan) as i32;
+        assert!(tid > p);
+        assert_eq!(lpt_clone_commit(tid, true, 0, 0x60000, 0x80000), tid as i64);
+        assert_eq!(lpt_clone_publish(tid), 0);
+        assert_eq!(lpt_worker_claim(plan[0], 0, 0x100000), tid as i64);
+        let mut tids = [0; 2];
+        assert_eq!(lpt_list_tids(p, &mut tids), 2);
+        assert_eq!(tids, [p, tid]);
+        assert_eq!(lpt_prctl_task(p, 38, 1, &mut []), 0);
+        let code = [6u32, 0x0005_000d];
+        let header = [1u64, code.as_ptr() as u64];
+        let active = AtomicBool::new(false);
+        assert_eq!(install_seccomp(&active, p, 1, 1, header.as_ptr() as u64), Ok(0));
+        assert!(active.load(Ordering::Acquire));
+        assert_eq!(
+            lrc_seccomp_check(&policy(tid).filters, lrc_dispatch(CURRENT_ELF_MACHINE, 0).audit_arch, 0, 0, &[0; 6]),
+            code[1]
+        );
+        let t = lpt_futex_wait(tid, 0x61000, 9, 1, 1, 0x20);
+        assert!(t > 0);
+        assert_eq!(lpt_futex_requeue(0x61000, 0x64000, 3, 0, 1, 0, 0), 0);
+        assert_eq!(lpt_futex_wake(0x64000, 10, 1, 1), 0);
+        assert_eq!(lpt_futex_wake(0x64000, 10, 1, 0x20), 1);
+        let mut event = [0; 2];
+        assert_eq!(lpt_take_wake(&mut event), tid as i64);
+        assert_eq!(event, [t as u64, 1]);
+        assert_eq!(lpt_finish_wait(tid, t as u64, false, true, false), 0);
+        let ticket = lpt_park(tid, 3, 12);
+        assert!(ticket > 0);
+        assert_eq!(lpt_kill(p, SYS_TGKILL, p, tid, 10), 0);
+        assert_eq!(lpt_finish_wait(tid, ticket as u64, false, false, false), EINTR);
+        assert_eq!(lpt_detach(p, &mut [0; 3]), 0);
+        assert_eq!(lpt_retire(p, 17), 0);
+        let mut cleared = [0; 3];
+        assert_eq!(lpt_detach(tid, &mut cleared), 0);
+        assert_eq!(cleared[0], 0x60000);
+        assert_eq!(lpt_retire(tid, 0), 2);
+        assert_eq!(lpt_complete(p), 1);
+        let mut status = [0; 4];
+        assert_eq!(lpt_wait4(1, p, 0, &mut status, &mut []), p as i64);
+        assert_eq!(status[1], 17);
+        lpt_shutdown();
+    }
+
+    #[test]
+    fn shared_file_position_and_exec_unshare() {
+        let pid = 43231;
+        assert_eq!(lfd_create(pid, 4, false), 0);
+        assert_eq!(lfd_bind(pid, O_RDWR, LfdStat { mode: S_IFREG, ..Default::default() }, false, 0), 0);
+        assert_eq!(lfd_dup3(pid, 0, 1, O_CLOEXEC), 1);
+        let s = DESCRIPTORS.lock().get(pid, 0).unwrap();
+        s.advance(33);
+        assert_eq!(lfd_fork(pid, pid + 1, true), 0);
+        assert_eq!(lfd_exec(pid + 1), 0);
+        assert_eq!(lfd_lseek(pid + 1, 1, 0, 1), EBADF);
+        assert_eq!(lfd_lseek(pid, 1, 9, 1), 42);
+        assert_eq!(s.position(), 42);
+        assert_eq!(lfd_lseek(pid + 1, 0, 0, 1), 42);
+        assert_eq!(lfd_exit(pid + 1), 0);
+        assert_eq!(lfd_exit(pid), 0);
+    }
+    #[test]
+    fn wake_op_compares_previous_value() {
+        let v = AtomicU32::new(4);
+        let addr = ptr::from_ref(&v) as u64;
+        assert_eq!(wake_op_word(addr, 0x10003004), Ok(true));
+        assert_eq!(user_atomic_u32_load(addr), Ok(7));
+        assert_eq!(wake_op_word(addr, 0x10003004), Ok(false));
+        assert_eq!(user_atomic_u32_load(addr), Ok(10));
+        assert_eq!(user_atomic_u32_store(addr, 4), Ok(()));
+        assert_eq!(wake_op_word(addr + 1, 0), Err(EFAULT));
     }
 }

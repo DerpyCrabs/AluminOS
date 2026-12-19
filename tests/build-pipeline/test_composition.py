@@ -37,9 +37,23 @@ class CompositionTests(unittest.TestCase):
         artifacts = ROOT/'target/composition-tests'
         artifacts.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=artifacts) as directory:
-            binary = Path(directory)/'native-window-tests'
-            subprocess.run(['rustc', '--edition=2024', '--test', str(ROOT/'kernel/src/native_window.rs'), '-o', str(binary)], check=True)
-            subprocess.run([str(binary)], check=True)
+            fixture = Path(directory)
+            (fixture/'src').mkdir()
+            desktop = (ROOT/'ui/desktop').as_posix()
+            native_window = (ROOT/'kernel/src/native_window.rs').as_posix()
+            (fixture/'Cargo.toml').write_text(
+                '[package]\nname="native-window-tests"\nversion="0.0.0"\nedition="2024"\n'
+                '[workspace]\n'
+                f'[dependencies]\naluminos-desktop = {{ path = "{desktop}" }}\n'
+            )
+            (fixture/'src/lib.rs').write_text(
+                f'#[allow(dead_code)] #[path = "{native_window}"] mod native_window;\n'
+            )
+            subprocess.run(
+                ['cargo', 'test', '--offline', '--quiet', '--target-dir', str(artifacts/'target')],
+                cwd=fixture,
+                check=True,
+            )
 
     def test_native_reservation_geometry(self):
         artifacts = ROOT/'target/composition-tests'
@@ -49,33 +63,11 @@ class CompositionTests(unittest.TestCase):
             subprocess.run(['rustc', '--edition=2024', '--test', str(ROOT/'tests/arm-owned-ranges/aligned.rs'), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
-    def test_optional_isa_marker_does_not_invalidate_cargo_cache(self):
-        artifacts = ROOT/'target/composition-tests'
-        artifacts.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=artifacts) as directory:
-            fixture = Path(directory)
-            (fixture/'inputs').mkdir()
-            (fixture/'src').mkdir()
-            (fixture/'src/lib.rs').write_text('pub fn fixture() {}')
-            (fixture/'Cargo.toml').write_text('[package]\nname="optional-input-regression"\nversion="0.0.0"\nedition="2024"\n[workspace]\n')
-            source = str(ROOT/'kernel/build.rs')
-            (fixture/'build.rs').write_text(
-                '#[allow(dead_code)] #[path = "'+source+'"] mod production;\n'
-                'fn main() { let p=std::path::Path::new("inputs/arm-isa.txt"); '
-                'println!("cargo:rerun-if-changed={}",production::optional_input_watch(p).display()); '
-                'let out=std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()); '
-                'let counter=out.join("runs"); let n=std::fs::read_to_string(&counter).unwrap_or("0".into()).parse::<u32>().unwrap(); '
-                'std::fs::write(counter,(n+1).to_string()).unwrap(); }')
-            def build():
-                subprocess.run(['cargo','build','--offline','--quiet'], cwd=fixture, check=True)
-                counters = list((fixture/'target').rglob('runs'))
-                self.assertEqual(len(counters), 1)
-                return int(counters[0].read_text())
-            self.assertEqual(build(), 1)
-            self.assertEqual(build(), 1)
-            (fixture/'inputs/arm-isa.txt').write_text('armv8-a\n')
-            self.assertEqual(build(), 2)
-            self.assertEqual(build(), 2)
+    def test_kernel_requires_the_desktop_runtime_and_libc(self):
+        script = (ROOT/'kernel/build.rs').read_text()
+        for name in ('libdesktop.a', 'libc.a', 'allocator-bridge.o', '--no-undefined',
+                     'aluminos_libc_publish_initial_tls_v1', '_ZN5mlibc9init_libcEv'):
+            self.assertIn(name, script)
 
 
 if __name__ == '__main__':

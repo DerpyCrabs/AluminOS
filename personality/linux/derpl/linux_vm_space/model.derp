@@ -1,0 +1,104 @@
+pub const PAGE: u64 = 4096;
+pub const HUGE: u64 = 2097152;
+pub const TOP: u64 = 0x800000000000;
+pub const STACK: u64 = 8388608;
+pub const INITIAL: u64 = 65536;
+pub const INVALID: i64 = -22;
+pub const NOMEM: i64 = -12;
+pub const BUSY: i64 = -16;
+pub const EXISTS: i64 = -17;
+pub const MISSING: i64 = -2;
+pub const DENIED: i64 = -13;
+pub const FAULT: i64 = -14;
+pub const RANGE: i64 = -34;
+pub const OVERFLOW: i64 = -75;
+
+pub const SHARED: u32 = 1;
+pub const PRIVATE: u32 = 2;
+pub const FIXED: u32 = 16;
+pub const ANON: u32 = 32;
+pub const MAP_STACK: u32 = 0x20000;
+pub const NOREPLACE: u32 = 0x100000;
+pub const REGULAR: u32 = 1;
+pub const TMPFS: u32 = 2;
+pub const MEMFD: u32 = 3;
+pub const RO: u32 = 4;
+pub const IMMUTABLE: u32 = 5;
+pub const EMPTY_TMPFS: u32 = 6;
+pub const HEAP: u32 = 7;
+pub const EXEC_STACK: u32 = 8;
+
+// Residency is independent of permission. A hidden page can retain its bytes.
+pub const LAZY: u32 = 0;
+pub const PRESENT: u32 = 1;
+pub const ALIAS: u32 = 2;
+pub const DISCARDABLE: u32 = 3;
+
+// Effects are read in index order before accepting an edit.
+pub const RELEASE: u32 = 1;
+pub const UNMAP: u32 = 2;
+pub const PROTECT: u32 = 3;
+pub const COMMIT: u32 = 4;
+pub const ZERO: u32 = 5;
+pub const FLUSH: u32 = 6;
+pub const COPY: u32 = 7;
+pub const COW: u32 = 8;
+pub const DISCARD: u32 = 9;
+pub const SHARE: u32 = 10;
+pub const RESERVE: u32 = 11;
+pub const EXTEND: u32 = 12;
+pub const PARK: u32 = 13;
+
+@repr(C)
+pub struct LvmBounds { pub low: u64 = 0, pub high: u64 = 0, pub heap: u64 = 0, pub limit: u64 = 0, pub heap_id: u64 = 0 }
+
+@repr(C)
+pub struct LvmMap {
+    pub addr: u64 = 0, pub len: u64 = 0, pub id: u64 = 0, pub object: u64 = 0, pub offset: u64 = 0,
+    pub file_len: u64 = 0, pub prot: u32 = 0, pub flags: u32 = 0, pub kind: u32 = 0,
+}
+
+@repr(C)
+pub struct LvmRun {
+    pub start: u64 = 0, pub end: u64 = 0, pub base: u64 = 0, pub id: u64 = 0, pub object: u64 = 0,
+    pub offset: u64 = 0, pub file_len: u64 = 0, pub mapped_end: u64 = 0, pub prot: u32 = 0,
+    pub flags: u32 = 0, pub kind: u32 = 0, pub state: u32 = 0, pub huge: bool = false, pub writeback: bool = false,
+}
+@repr(C)
+pub struct LvmEffect {
+    pub op: u32 = 0, pub kind: u32 = 0, pub id: u64 = 0, pub addr: u64 = 0, pub len: u64 = 0,
+    pub object: u64 = 0, pub offset: u64 = 0, pub bytes: u64 = 0, pub access: u32 = 0, pub huge: bool = false,
+    pub source: u64 = 0, pub source_id: u64 = 0,
+}
+
+pub fn aligned(x: u64) -> bool { return (x & 4095) == 0; }
+pub fn down(x: u64, step: u64) -> u64 { return x - x % step; }
+pub fn rounded(n: u64, error: i64) -> Result[u64, i64] {
+    ensure(n <= u64.MAX - 4095, error);
+    return Ok(down(n + 4095, PAGE));
+}
+pub fn access(p: u32) -> u32 {
+    if p == 0 { return 0; }
+    if (p & 2) != 0 { return 3; }
+    if (p & 4) != 0 { return 5; }
+    return 1;
+}
+pub fn bytes_left(size: u64, offset: u64) -> u64 { return size - min(size, offset); }
+pub fn piece(a: LvmRun, lo: u64, hi: u64) -> LvmRun {
+    var r = a;
+    if (a.flags & ANON) == 0 { r.offset += lo - a.start; }
+    r.start = lo; r.end = hi;
+    return r;
+}
+pub fn joins(a: LvmRun, b: LvmRun) -> bool {
+    return a.end == b.start && a.id == b.id && a.base == b.base && a.object == b.object &&
+    a.kind == b.kind && a.flags == b.flags && a.prot == b.prot && a.state == b.state &&
+    a.huge == b.huge && a.writeback == b.writeback && a.file_len == b.file_len &&
+    ((a.flags & ANON) != 0 || (a.mapped_end == b.mapped_end && a.offset + (a.end - a.start) == b.offset));
+}
+pub fn effect(op: u32, a: LvmRun) -> LvmEffect {
+    let len = a.end - a.start;
+    return LvmEffect { op: op, kind: a.kind, id: a.id, addr: a.start, len: len,
+        object: a.object, offset: a.offset, bytes: min(len, bytes_left(a.file_len, a.offset)),
+        access: access(a.prot), huge: a.huge, ..default };
+}

@@ -1,15 +1,10 @@
 import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
-import chunked_slab.alloc.{ alloc_zeroed, free_typed };
+import chunked_slab.hash.{ ChunkedHashTable };
 import chunked_slab.lib.{ ChunkedVec };
-import chunked_slab.math.{ MAX_HASH_CAP, hash_home, hash_probe, hash_next_cap, hash_should_grow };
 
 pub const ENGINES: usize = 16usize;
 const OUTPUTS: usize = 8usize;
-const SLOT_EMPTY: u8 = 0u8;
-const SLOT_LIVE: u8 = 1u8;
-const SLOT_TOMB: u8 = 2u8;
 
-// Preserved linear lease types for compile-fail ownership checks.
 pub linear struct BoLease { closing: bool }
 pub linear struct PinLease { tag: u64, flip: u64 }
 enum Pin { Empty, Held(PinLease) }
@@ -22,19 +17,12 @@ struct Uses {
 }
 
 struct BoEntry {
-    state: u8,
     closing: bool,
-    tag: u64,
     uses: Uses,
 }
 
-@trusted_send
-@trusted_sync_shared
-struct Registry {
-    entries: *mut BoEntry,
-    cap: usize,
-    count: usize,
-    tombstones: usize,
+linear struct Registry {
+    entries: ChunkedHashTable[BoEntry],
     max_tag: u64,
     batches: [ChunkedVec[u64]; ENGINES],
     active: [Pin; OUTPUTS],
@@ -51,7 +39,7 @@ fn discard(own pin: Pin) {
 }
 
 static BOS: StaticIrqLinearOrderedMutex[Registry, 2] = StaticIrqLinearOrderedMutex::[Registry, 2].new(Registry {
-        entries: null_mut::[BoEntry](), cap: 0usize, count: 0usize, tombstones: 0usize, max_tag: 0u64,
+        entries: ChunkedHashTable::[BoEntry].new(256usize), max_tag: 0u64,
         batches: [
         ChunkedVec::[u64].new(), ChunkedVec::[u64].new(), ChunkedVec::[u64].new(), ChunkedVec::[u64].new(),
         ChunkedVec::[u64].new(), ChunkedVec::[u64].new(), ChunkedVec::[u64].new(), ChunkedVec::[u64].new(),
@@ -62,112 +50,8 @@ static BOS: StaticIrqLinearOrderedMutex[Registry, 2] = StaticIrqLinearOrderedMut
     });
 
 @max_stack(4096)
-fn is_pow2_cap(cap: usize) -> bool
-ensures(result == (cap > 0usize && cap <= MAX_HASH_CAP && (cap & (cap - 1usize)) == 0usize)) {
-    return cap > 0usize && cap <= MAX_HASH_CAP && (cap & (cap - 1usize)) == 0usize;
-}
-
-struct Lookup {
-    found: usize,
-    free: usize,
-}
-
-@max_stack(4096)
-fn lookup(r: Registry, tag: u64) -> Lookup {
-    if tag == 0u64 || !is_pow2_cap(r.cap) || ptr_is_null(r.entries) {
-        return Lookup { found: MAX_HASH_CAP, free: MAX_HASH_CAP };
-    }
-    let cap = r.cap;
-    let home = hash_home(tag, cap);
-    var first_free = MAX_HASH_CAP;
-    var step = 0usize;
-    while step < cap {
-        let idx = hash_probe(home, step, cap);
-        let entry = trust(RawPtr) { *ptr_add(r.entries, idx) };
-        if entry.state == SLOT_LIVE {
-            if entry.tag == tag {
-                return Lookup { found: idx, free: first_free };
-            }
-        } else if entry.state == SLOT_TOMB {
-            if first_free == MAX_HASH_CAP {
-                first_free = idx;
-            }
-        } else {
-            if first_free == MAX_HASH_CAP {
-                first_free = idx;
-            }
-            return Lookup { found: MAX_HASH_CAP, free: first_free };
-        }
-        step += 1usize;
-    }
-    return Lookup { found: MAX_HASH_CAP, free: first_free };
-}
-
-@max_stack(4096)
-fn rehash(inout r: Registry, target_cap: usize) -> bool {
-    if !is_pow2_cap(target_cap) {
-        return false;
-    }
-    let next = alloc_zeroed::[BoEntry](target_cap);
-    if ptr_is_null(next) {
-        return false;
-    }
-    if is_pow2_cap(r.cap) && !ptr_is_null(r.entries) {
-        for i in 0usize..r.cap {
-            let entry = trust(RawPtr) { *ptr_add(r.entries, i) };
-            if entry.state == SLOT_LIVE && entry.tag != 0u64 {
-                let home = hash_home(entry.tag, target_cap);
-                var step = 0usize;
-                while step < target_cap {
-                    let dst = hash_probe(home, step, target_cap);
-                    let cur = trust(RawPtr) { (*ptr_add(next, dst)).state };
-                    if cur == SLOT_EMPTY {
-                        trust(RawPtr) {
-                            *ptr_add(next, dst) = entry;
-                        }
-                        break;
-                    }
-                    step += 1usize;
-                }
-            }
-        }
-        free_typed::[BoEntry](r.entries, r.cap);
-    }
-    r.entries = next;
-    r.cap = target_cap;
-    r.tombstones = 0usize;
-    if r.cursor >= target_cap {
-        r.cursor = 0usize;
-    }
-    return true;
-}
-
-@max_stack(4096)
-fn ensure_capacity(inout r: Registry) -> bool {
-    if r.cap == 0usize {
-        return rehash(inout r, 256usize);
-    }
-    if !is_pow2_cap(r.cap) || r.count > r.cap || r.tombstones > r.cap {
-        return false;
-    }
-    let occupied = r.count + r.tombstones;
-    if occupied > r.cap || hash_should_grow(occupied, r.cap) {
-        let target = if r.count <= r.cap && !hash_should_grow(r.count, r.cap) {
-            r.cap
-        } else {
-            hash_next_cap(r.cap)
-        };
-        if target == 0usize {
-            return false;
-        }
-        return rehash(inout r, target);
-    }
-    return true;
-}
-
-@max_stack(4096)
 pub fn empty() -> bool can(LockLevel <= 2) {
-    return BOS.with::[bool](|inout r| { return r.count == 0usize; });
+    return BOS.with::[bool](|inout r| { return r.entries.len() == 0usize; });
 }
 
 @max_stack(4096)
@@ -176,26 +60,11 @@ pub fn register(tag: u64) -> bool can(LockLevel <= 2) {
     return BOS.with::[bool](|inout r| {
             // Strictly monotonic tag issuance prevents stale tag replay across retirements/epochs.
             if tag <= r.max_tag { return false; }
-            if !ensure_capacity(inout r) { return false; }
-            let loc = lookup(r, tag);
-            if loc.found < r.cap || loc.free >= r.cap || ptr_is_null(r.entries) { return false; }
-            let idx = loc.free;
-            let prev_state = trust(RawPtr) { (*ptr_add(r.entries, idx)).state };
-            if prev_state == SLOT_TOMB && r.tombstones > 0usize {
-                r.tombstones -= 1usize;
-            }
-            trust(RawPtr) {
-                *ptr_add(r.entries, idx) = BoEntry {
-                    state: SLOT_LIVE,
-                    closing: false,
-                    tag: tag,
-                    uses: Uses { last: [0u64; 16], staged: 0u32 },
-                };
-            }
+            if !r.entries.insert(tag, BoEntry {
+                closing: false,
+                uses: Uses { last: [0u64; 16], staged: 0u32 },
+            }) { return false; }
             r.max_tag = tag;
-            if r.count < r.cap {
-                r.count += 1usize;
-            }
             return true;
         });
 }
@@ -204,14 +73,7 @@ pub fn register(tag: u64) -> bool can(LockLevel <= 2) {
 pub fn request(tag: u64) -> bool can(LockLevel <= 2) {
     if tag == 0u64 { return false; }
     return BOS.with::[bool](|inout r| {
-            let loc = lookup(r, tag);
-            if loc.found >= r.cap || ptr_is_null(r.entries) { return false; }
-            trust(RawPtr) {
-                var e = *ptr_add(r.entries, loc.found);
-                e.closing = true;
-                *ptr_add(r.entries, loc.found) = e;
-            }
-            return true;
+            return r.entries.with_mut(tag, |inout e| { e.closing = true; });
         });
 }
 
@@ -257,18 +119,14 @@ fn displayed(r: Registry, tag: u64) -> bool {
 pub fn attach(q: usize, tag: u64) -> bool can(LockLevel <= 2) {
     if q >= ENGINES || tag == 0u64 { return false; }
     return BOS.with::[bool](|inout r| {
-            let loc = lookup(r, tag);
-            if loc.found >= r.cap || ptr_is_null(r.entries) || displayed(r, tag) { return false; }
-            var e = trust(RawPtr) { *ptr_add(r.entries, loc.found) };
-            if e.closing { return false; }
+            let Some(e) = r.entries.get(tag) else { return false; };
+            if displayed(r, tag) || e.closing { return false; }
             let bit = 1u32 << (q as u32);
             if (e.uses.staged & bit) != 0u32 { return true; }
             if !r.batches[q].push(tag) { return false; }
-            e.uses.staged = e.uses.staged | bit;
-            trust(RawPtr) {
-                *ptr_add(r.entries, loc.found) = e;
-            }
-            return true;
+            return r.entries.with_mut(tag, |inout entry| {
+                entry.uses.staged = entry.uses.staged | bit;
+            });
         });
 }
 
@@ -281,15 +139,10 @@ requires(q < ENGINES) {
     let bit = 1u32 << (q as u32);
     for k in 0usize..n {
         if let Some(tag) = r.batches[q].get(k) {
-            let loc = lookup(r, tag);
-            if loc.found < r.cap && !ptr_is_null(r.entries) {
-                trust(RawPtr) {
-                    var e = *ptr_add(r.entries, loc.found);
+            if !r.entries.with_mut(tag, |inout e| {
                     if seq != 0u64 { e.uses.last[q] = seq; }
                     e.uses.staged = e.uses.staged & ~bit;
-                    *ptr_add(r.entries, loc.found) = e;
-                }
-            }
+                }) { return false; }
         }
     }
     r.batches[q].clear_and_free();
@@ -348,9 +201,7 @@ pub fn present(h: usize, tag: u64, flip: u64, done: [u64; ENGINES]) -> bool can(
     return BOS.with::[bool](|inout r| {
             if h >= OUTPUTS || flip == 0u64 { return false; }
             if tag != 0u64 {
-                let loc = lookup(r, tag);
-                if loc.found >= r.cap || ptr_is_null(r.entries) { return false; }
-                let e = trust(RawPtr) { *ptr_add(r.entries, loc.found) };
+                let Some(e) = r.entries.get(tag) else { return false; };
                 if e.closing || !idle(e.uses, done) { return false; }
             }
             let slot = inout r.pending[h];
@@ -406,16 +257,9 @@ pub fn drain() -> bool can(LockLevel <= 2) {
             for q in 0usize..ENGINES {
                 if !finish(inout r, q, 0u64) { return false; }
             }
-            if !ptr_is_null(r.entries) && r.cap > 0usize {
-                for i in 0usize..r.cap {
-                    trust(RawPtr) {
-                        var e = *ptr_add(r.entries, i);
-                        if e.state == SLOT_LIVE {
-                            e.closing = true;
-                            *ptr_add(r.entries, i) = e;
-                        }
-                    }
-                }
+            let cap = r.entries.capacity();
+            for i in 0usize..cap {
+                let _ = r.entries.with_slot_mut(i, |inout e| { e.closing = true; });
             }
             return true;
         });
@@ -423,41 +267,21 @@ pub fn drain() -> bool can(LockLevel <= 2) {
 
 @max_stack(4096)
 fn take(inout r: Registry, done: [u64; ENGINES]) -> u64 {
-    if r.count == 0usize || !is_pow2_cap(r.cap) || ptr_is_null(r.entries) { return 0u64; }
-    let cap = r.cap;
-    let start = if r.cursor < cap { r.cursor } else { 0usize };
-    var k = 0usize;
-    while k < cap {
-        let i = (start + k) & (cap - 1usize);
-        let e = trust(RawPtr) { *ptr_add(r.entries, i) };
-        if e.state == SLOT_LIVE && e.closing && e.tag != 0u64 {
-            let pinned = displayed(r, e.tag);
-            if !pinned && idle(e.uses, done) {
-                let freed = e.tag;
-                trust(RawPtr) {
-                    *ptr_add(r.entries, i) = BoEntry {
-                        state: SLOT_TOMB,
-                        closing: false,
-                        tag: 0u64,
-                        uses: Uses { last: [0u64; 16], staged: 0u32 },
-                    };
-                }
+    if r.entries.len() == 0usize { return 0u64; }
+    let cap = r.entries.capacity();
+    for k in 0usize..cap {
+        let i = (r.cursor + k) & (cap - 1usize);
+        if let Some(entry) = r.entries.slot(i) {
+            if entry.value.closing && !displayed(r, entry.key) && idle(entry.value.uses, done) {
+                let Some(_) = r.entries.remove_slot(i) else { return 0u64; };
                 r.cursor = (i + 1usize) & (cap - 1usize);
-                r.count -= 1usize;
-                if r.tombstones < cap {
-                    r.tombstones += 1usize;
-                }
-                if r.count == 0usize {
-                    free_typed::[BoEntry](r.entries, r.cap);
-                    r.entries = null_mut::[BoEntry]();
-                    r.cap = 0usize;
-                    r.tombstones = 0usize;
+                if r.entries.len() == 0usize {
+                    r.entries.clear_and_free();
                     r.cursor = 0usize;
                 }
-                return freed;
+                return entry.key;
             }
         }
-        k += 1usize;
     }
     return 0u64;
 }

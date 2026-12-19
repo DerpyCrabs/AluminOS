@@ -1,230 +1,354 @@
-//! IP Helper and Winsock namespace queries share the network owner's snapshot.
-//! Signal one-shot watches only after leaving the network owner's critical section.
+//! Guest lifetimes for address lists, thread buffers and namespace queries.
 use super::*;
-use crate::win64_overlapped::{CANCELLED, Completion, WakeList};
-use aluminos_win64::winsock::adapters;
 
-struct Lookup {
-    answers: Option<ResolvedBatch>,
-    flags: u32,
-    consumed: bool,
-    generation: u64,
-    watch: Option<Completion>,
-}
-
-static NEXT: AtomicU64 = AtomicU64::new(0x4e00_0000);
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-static LOOKUPS: Mutex<BTreeMap<(u32, u64), Lookup>> = Mutex::new(BTreeMap::new());
-static ADDRESS_WATCHES: Mutex<BTreeMap<(u32, u64), (u64, Completion)>> =
-    Mutex::new(BTreeMap::new());
-
-pub(super) fn generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
-}
-
-pub(super) fn changed() {
-    GENERATION.fetch_add(1, Ordering::Release);
-}
-
-pub(super) fn retire_process(pid: u32) {
-    LOOKUPS.lock().retain(|&(owner, _), _| owner != pid);
-    ADDRESS_WATCHES.lock().retain(|&(owner, _), _| owner != pid);
-}
-
-pub(super) fn reset() {
-    LOOKUPS.lock().clear();
-    ADDRESS_WATCHES.lock().clear();
-}
-
-pub(super) fn flush() {
-    let mut wake = WakeList::default();
-    let mut lookups = LOOKUPS.lock();
-    let generation = GENERATION.load(Ordering::Acquire);
-    for lookup in lookups.values_mut() {
-        if lookup.generation != generation
-            && let Some(watch) = lookup.watch.take()
-        {
-            watch.finish(Ok(0), false, &mut wake);
-            lookup.generation = generation;
+pub(super) fn table(mut encode: impl FnMut(&mut [u8]) -> WwsResult) -> Result<Vec<u8>, u32> {
+    let mut b = Vec::new();
+    loop {
+        let r = encode(&mut b);
+        if r.error == 0 {
+            b.truncate(r.value as usize);
+            return Ok(b);
         }
-    }
-    drop(lookups);
-    let mut watches = ADDRESS_WATCHES.lock();
-    while let Some(key) = watches
-        .iter()
-        .find_map(|(k, (g, _))| (*g < generation).then_some(*k))
-    {
-        if let Some((_, watch)) = watches.remove(&key) {
-            watch.finish(Ok(0), false, &mut wake);
+        if r.error != 122 || r.value as usize <= b.len() {
+            return Err(r.error);
         }
+        b.resize(r.value as usize, 0);
     }
 }
 
-fn output(buffer: u64, size: u64, bytes: &[u8]) -> u32 {
-    let Some(cap) = get::<u32>(size) else {
-        return 87;
+fn output(buffer: u64, size: u64, encode: impl Fn(&mut [u8]) -> WwsResult) -> u32 {
+    kernel(|_| {
+        let Some(cap) = get::<u32>(size) else {
+            return 87;
+        };
+        let mut b = Vec::new();
+        let mut r = encode(&mut b);
+        if buffer != 0 && r.value <= u64::from(cap) && matches!(r.error, 111 | 122) {
+            b.resize(r.value as usize, 0);
+            r = encode(&mut b);
+        }
+        put(size, r.value as u32);
+        if r.error == 0 && !copy(buffer, &b[..r.value as usize]) {
+            return 87;
+        }
+        r.error
+    })
+}
+
+pub(super) fn thread_buffer(kind: u32) -> Result<u64, i32> {
+    let pid = owner();
+    let tid = rt::tid();
+    let r = wws_thread_buffer(pid, tid, kind, 0);
+    if r.error != 122 {
+        return value(r);
+    }
+    let base = rt::alloc(r.value as usize, true);
+    if base == 0 {
+        return Err(10055);
+    }
+    let r = wws_thread_buffer(pid, tid, kind, base);
+    if r.value != base {
+        rt::free(base);
+    }
+    value(r)
+}
+
+pub(super) fn service(name: u64, n: u16, proto: u64) -> Result<u64, i32> {
+    let base = thread_buffer(2)?;
+    let mut out = [0; 64];
+    let name = text(name, false)?;
+    let proto = text(proto, false)?;
+    value(wws_service(
+        name.as_bytes(),
+        n,
+        proto.as_bytes(),
+        base,
+        &mut out,
+    ))?;
+    copy(base, &out);
+    Ok(base)
+}
+
+struct Query {
+    pid: u32,
+    id: u64,
+}
+struct OwnedQuery(Query);
+
+impl core::ops::Deref for OwnedQuery {
+    type Target = Query;
+    fn deref(&self) -> &Query {
+        &self.0
+    }
+}
+
+impl Drop for OwnedQuery {
+    fn drop(&mut self) {
+        wws_resolve_end(self.0.pid, self.0.id);
+        wake_network_worker();
+    }
+}
+
+impl Query {
+    fn begin(node: u64, svc: u64, mut hints: WwsHints) -> Result<OwnedQuery, i32> {
+        hints.node_null = node == 0;
+        hints.service_null = svc == 0;
+        let name = text(node, hints.wide)?;
+        let service = text(svc, hints.wide)?;
+        let pid = owner();
+        let r = wws_resolve_begin(pid, hints, name.as_bytes(), service.as_bytes(), now_ms());
+        if r.error != 997 {
+            value(r)?;
+        } else {
+            wake_network_worker();
+        }
+        Ok(OwnedQuery(Self { pid, id: r.value }))
+    }
+
+    fn result(&self, flags: u32, base: u64, bytes: &mut [u8]) -> WwsResult {
+        loop {
+            let epoch = socket_epoch_in_kernel();
+            let r = wws_resolve_next(self.pid, self.id, flags, base, bytes);
+            if r.error != 997 {
+                return r;
+            }
+            if rt::is_process_exiting() || browser_http::global().is_some_and(|ch| ch.finished()) {
+                return WwsResult {
+                    value: 0,
+                    error: 11002,
+                };
+            }
+            wait_for_socket_activity(epoch, 10_000_000);
+        }
+    }
+}
+
+pub(super) fn addrinfo(
+    node: u64,
+    service: u64,
+    hints: u64,
+    res: u64,
+    is_wide: bool,
+) -> Result<u64, i32> {
+    if !put(res, 0u64) {
+        return Err(WSAEFAULT);
+    }
+    let [flags, family, socket_type, protocol] = get::<[u32; 4]>(hints).unwrap_or_default();
+    let q = Query::begin(
+        node,
+        service,
+        WwsHints {
+            flags,
+            family,
+            socket_type,
+            protocol,
+            wide: is_wide,
+            ..Default::default()
+        },
+    )?;
+    let probe = q.result(0, 0, &mut []);
+    if probe.error != 10014 || probe.value == 0 {
+        return value(probe);
+    }
+    let mut output = vec![0; probe.value as usize];
+    let base = rt::alloc(output.len(), false);
+    if base == 0 {
+        return Err(10055);
+    }
+    if let Err(e) = value(q.result(0, base, &mut output)) {
+        rt::free(base);
+        return Err(e);
+    }
+    copy(base, &output);
+    put(res, base);
+    Ok(0)
+}
+
+pub(super) fn free(head: u64) {
+    let address = wws_freeaddrinfo(rt::pid(), head);
+    if address != 0 {
+        rt::free(address);
+    }
+}
+
+pub(super) fn host(name: u64) -> Result<u64, i32> {
+    let q = Query::begin(
+        name,
+        0,
+        WwsHints {
+            kind: 1,
+            ..Default::default()
+        },
+    )?;
+    let base = thread_buffer(1)?;
+    let mut bytes = [0; 512];
+    value(q.result(0, base, &mut bytes))?;
+    copy(base, &bytes);
+    Ok(base)
+}
+
+pub(super) fn nameinfo(
+    sa: u64,
+    len: i32,
+    host: u64,
+    hn: u32,
+    svc: u64,
+    sn: u32,
+    wide: bool,
+) -> Result<u64, i32> {
+    let bytes = address(sa, len)?;
+    let width = if wide { 2 } else { 1 };
+    let mut h = [0; 128];
+    let mut s = [0; 16];
+    let field = |p: u64, n: u32, max: usize| -> Result<usize, i32> {
+        if p == 0 {
+            Ok(0)
+        } else if n == 0 {
+            Err(WSAEFAULT)
+        } else {
+            Ok(max.min(n as usize * width))
+        }
     };
-    put(size, bytes.len() as u32);
-    if buffer == 0 || (cap as usize) < bytes.len() {
-        return 111;
+    let h = &mut h[..field(host, hn, 128)?];
+    let s = &mut s[..field(svc, sn, 16)?];
+    value(wws_getnameinfo(&bytes, wide, h, s))?;
+    for (p, b) in [(host, h), (svc, s)] {
+        if p != 0 {
+            let end = b
+                .chunks_exact(width)
+                .position(|unit| unit.iter().all(|&x| x == 0))
+                .ok_or(WSAEFAULT)?;
+            copy(p, &b[..(end + 1) * width]);
+        }
     }
-    if buffer.checked_add(bytes.len() as u64).is_none() || !copy(buffer, bytes) {
-        return 87;
-    }
-    0
-}
-
-fn result(code: i32) -> i32 {
-    set_last_error(code);
-    if code == 0 { 0 } else { SOCKET_ERROR }
+    Ok(0)
 }
 
 win64_fn! {
+pub(crate) fn GetAdaptersAddresses(
+    family: u32,
+    flags: u32,
+    reserved: u64,
+    buffer: u64,
+    size: u64,
+) -> u32 {
+    output(buffer, size, |b| {
+        wws_get_adapters_addresses(family, flags, reserved, buffer, b)
+    })
+}
 pub(crate) fn GetAdaptersInfo(buffer: u64, size: u64) -> u32 {
-    if size == 0 {
-        return 87;
-    }
-    kernel(|_| match adapter() {
-        Some(a) => output(buffer, size, &adapters::adapter_info(a)),
-        None => {
-            put(size, 0u32);
-            232
-        }
-    })
+    output(buffer, size, wws_get_adapters_info)
 }
-
 pub(crate) fn GetNetworkParams(buffer: u64, size: u64) -> u32 {
-    kernel(|_| adapters::network_params(adapter(), buffer).map_or(87, |b| output(buffer, size, &b)))
+    output(buffer, size, |b| wws_get_network_params(buffer, b))
 }
-
-pub(crate) fn NotifyAddrChange(handle: u64, over: u64) -> u32 {
-    let generation = GENERATION.load(Ordering::Acquire);
-    if over == 0 {
-        if handle != 0 {
-            return 87;
-        }
-        while generation == GENERATION.load(Ordering::Acquire) {
-            if rt::is_process_exiting() {
-                return CANCELLED;
-            }
-            let epoch = kernel(|_| socket_epoch_in_kernel());
-            wait_for_socket_activity(epoch, 10_000_000);
-        }
-        return 0;
-    }
-    if handle == 0 {
+pub(crate) fn GetTcpTable2(buffer: u64, size: u64, order: i32) -> u32 {
+    output(buffer, size, |b| wws_get_tcp_table2(order != 0, b))
+}
+pub(crate) fn GetIpAddrTable(buffer: u64, size: u64, order: i32) -> u32 {
+    output(buffer, size, |b| wws_get_ip_addr_table(order != 0, b))
+}
+pub(crate) fn GetBestRoute(dest: u32, src: u32, out: u64) -> u32 {
+    if out == 0 {
         return 87;
     }
+    let mut b = [0; 56];
+    let r = kernel(|_| wws_get_best_route(dest, src, &mut b));
+    if r.error == 0 {
+        copy(out, &b);
+    }
+    r.error
+}
+pub(crate) fn NotifyAddrChange(handle: u64, over: u64) -> u32 {
     kernel(|_| {
-        let pid = rt::pid();
-        let mut watches = ADDRESS_WATCHES.lock();
-        if watches.contains_key(&(pid, over)) {
+        let generation = wws_generation();
+        if over == 0 {
+            if handle != 0 {
+                return 87;
+            }
+            loop {
+                let epoch = socket_epoch_in_kernel();
+                let r = wws_wait_addr_change(generation, rt::is_process_exiting());
+                if r.error != 997 {
+                    return r.error;
+                }
+                wait_for_socket_activity(epoch, 10_000_000);
+            }
+        }
+        if handle == 0 {
             return 87;
         }
-        let Ok(watch) = Completion::begin(pid, 0, 0, over) else {
-            return 87;
-        };
-        put(handle, get::<u64>(over + 24).unwrap_or(0) & !1);
-        if generation != GENERATION.load(Ordering::Acquire) {
-            drop(watches);
-            watch.finish(Ok(0), false, &mut WakeList::default());
-        } else {
-            watches.insert((pid, over), (generation, watch));
+        let request = overlapped::request(0, over, 6);
+        let result = overlapped::submit(request, |r| {
+            wws_notify_addr_change(r.pid, r.tid, r.over, r.event, generation)
+        });
+        if result == Err(997) {
+            put(handle, get::<u64>(over + 24).unwrap_or(0) & !1);
         }
-        997
+        result.err().unwrap_or(0) as u32
     })
 }
-
 pub(crate) fn CancelIPChangeNotify(over: u64) -> i32 {
-    let ok = kernel(|_| {
-        let removed = ADDRESS_WATCHES.lock().remove(&(rt::pid(), over));
-        if let Some((_, watch)) = removed {
-            watch.finish(Err(CANCELLED), false, &mut WakeList::default());
-            true
-        } else {
-            false
-        }
-    });
-    if !ok {
-        set_last_error(1168)
-    }
-    i32::from(ok)
+    finish(
+        kernel(|_| value(publish(wws_cancel_ip_change(rt::pid(), over))).map(|_| 1)),
+        0,
+    ) as i32
 }
-
 pub(crate) fn WSALookupServiceBeginW(query: u64, flags: u32, out: u64) -> i32 {
-    if out == 0 || query.checked_add(120).is_none() || get::<u32>(query).unwrap_or(0) < 120 {
-        return fail_i32(WSAEFAULT);
-    }
-    let ns = get::<u32>(query + 40).unwrap_or(0);
-    let name = get::<u64>(query + 8).unwrap_or(0);
-    // NS_ALL can select the NLA provider by service class alone.
-    let class = get::<u64>(query + 16).unwrap_or(0);
-    const NLA: [u8; 16] = [
-        0x15, 0xe5, 0x37, 0x00, 0xc9, 0xb5, 0x43, 0x4a,
-        0xba, 0xda, 0x8b, 0x48, 0xa8, 0x7a, 0xd2, 0x39,
-    ];
-    let answers = match ns {
-        0 if get::<[u8; 16]>(class) == Some(NLA) => None,
-        15 => None,
-        0 | 12 if name != 0 => match resolve_host_ipv4_batch(name, true, false) {
-            Ok(batch) => Some(batch),
-            Err(e) => return fail_i32(e),
-        },
-        _ => return fail_i32(WSATYPE_NOT_FOUND),
-    };
-    kernel(|_| {
-        let handle = NEXT.fetch_add(1, Ordering::Relaxed);
-        LOOKUPS.lock().insert(
-            (rt::pid(), handle),
-            Lookup {
-                answers,
+    call(|| {
+        if out == 0 || query == 0 || query.checked_add(120).is_none() {
+            return Err(WSAEFAULT);
+        }
+        let name = get::<u64>(query + 8).unwrap_or(0);
+        let class = get::<[u8; 16]>(get(query + 16).unwrap_or(0));
+        let kind = value(wws_lookup_provider(
+            get(query + 40).unwrap_or(0),
+            class.as_ref().map_or(&[][..], |c| &c[..]),
+            name != 0,
+            get(query).unwrap_or(0),
+        ))?;
+        let q = Query::begin(
+            name,
+            0,
+            WwsHints {
+                kind: kind as u32,
+                wide: true,
                 flags,
-                consumed: false,
-                generation: GENERATION.load(Ordering::Acquire),
-                watch: None,
+                ..Default::default()
             },
-        );
-        put(out, handle);
-    });
-    result(0)
+        )?;
+        if kind == 2 {
+            let probe = q.result(flags, 0, &mut []);
+            if probe.error != 10014 {
+                value(probe)?;
+            }
+        }
+        if !put(out, q.id) {
+            return Err(WSAEFAULT);
+        }
+        // WSALookupServiceEnd now owns the query.
+        core::mem::forget(q);
+        Ok(0)
+    })
 }
-
 pub(crate) fn WSALookupServiceNextW(handle: u64, flags: u32, size: u64, buffer: u64) -> i32 {
-    result(kernel(|_| {
-        let mut table = LOOKUPS.lock();
-        let Some(q) = table.get_mut(&(rt::pid(), handle)) else {
-            return 6;
-        };
-        if q.consumed {
-            return 10110;
+    call(|| {
+        let cap = get::<u32>(size).ok_or(WSAEFAULT)? as usize;
+        let q = Query { pid: rt::pid(), id: handle };
+        let probe = q.result(flags, 0, &mut []);
+        if probe.error != 10014 || probe.value == 0 {
+            return value(probe);
         }
-        let Some(cap) = get::<u32>(size) else {
-            return WSAEFAULT;
-        };
-        let fields = flags | q.flags;
-        let bytes = if let Some(batch) = &q.answers {
-            adapters::lookup_result(
-                buffer,
-                batch.canon_str(),
-                &batch.v4[..batch.count],
-                false,
-                fields,
-            )
-        } else if let Some(a) = adapter() {
-            adapters::lookup_result(buffer, "eth0", &[a.ip], true, fields)
-        } else {
-            return 10110;
-        };
-        let Some(bytes) = bytes else { return WSAEFAULT };
-        put(size, bytes.len() as u32);
-        if (cap as usize) < bytes.len() || !copy(buffer, &bytes) {
-            return WSAEFAULT;
+        put(size, probe.value as u32);
+        if buffer == 0 || cap < probe.value as usize {
+            return value(probe);
         }
-        q.consumed = true;
-        0
-    }))
+        let mut bytes = vec![0; probe.value as usize];
+        let n = value(q.result(flags, buffer, &mut bytes))?;
+        copy(buffer, &bytes[..n as usize]);
+        Ok(0)
+    })
 }
-
 pub(crate) fn WSANSPIoctl(
     handle: u64,
     code: u32,
@@ -235,44 +359,18 @@ pub(crate) fn WSANSPIoctl(
     written: u64,
     completion: u64,
 ) -> i32 {
-    if code != 0x8800_0019 || get::<u32>(completion) != Some(2) {
-        return fail_i32(WSAEOPNOTSUPP);
-    }
-    result(kernel(|_| {
-        let mut wake = WakeList::default();
-        let mut table = LOOKUPS.lock();
-        let Some(q) = table.get_mut(&(rt::pid(), handle)) else {
-            return 6;
-        };
-        if q.answers.is_some() || q.watch.is_some() {
-            return WSAEINVAL;
+    call(|| {
+        let mode = get::<u32>(completion).ok_or(WSAEFAULT)?;
+        let over = get::<u64>(completion.checked_add(8).ok_or(WSAEFAULT)?).ok_or(WSAEFAULT)?;
+        let r = overlapped::request(handle, over, 7);
+        let result = overlapped::submit(r, |req| wws_nsp_ioctl(req, code, mode));
+        if result == Err(997) {
+            put(written, 0u32);
         }
-        let Some(over) = get::<u64>(completion.wrapping_add(8)) else {
-            return WSAEFAULT;
-        };
-        let Ok(watch) = Completion::begin(rt::pid(), handle, 0, over) else {
-            return WSAEINVAL;
-        };
-        put(written, 0u32);
-        let generation = GENERATION.load(Ordering::Acquire);
-        if generation != q.generation {
-            q.generation = generation;
-            watch.finish(Ok(0), false, &mut wake);
-        } else {
-            q.watch = Some(watch)
-        }
-        997
-    }))
+        result
+    })
 }
-
 pub(crate) fn WSALookupServiceEnd(handle: u64) -> i32 {
-    result(kernel(|_| {
-        let removed = LOOKUPS.lock().remove(&(rt::pid(), handle));
-        let Some(q) = removed else { return 6 };
-        if let Some(watch) = q.watch {
-            watch.finish(Err(CANCELLED), false, &mut WakeList::default())
-        }
-        0
-    }))
+    call(|| value(publish(wws_resolve_end(rt::pid(), handle))))
 }
 }

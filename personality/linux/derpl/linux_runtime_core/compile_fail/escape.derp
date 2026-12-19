@@ -1,0 +1,5 @@
+// DL2005
+fn escape(input: Slice[u8]) -> Slice[u8] {
+    let tmp = [0u8; 128];
+    return tmp[..];
+}

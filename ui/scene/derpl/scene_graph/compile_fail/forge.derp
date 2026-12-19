@@ -1,0 +1,5 @@
+import damage.{ DamageBatch };
+import geometry.{ Area };
+import std.alloc.vec.{ Vec };
+// DL2001
+fn forge() -> DamageBatch { return DamageBatch { areas: Vec::[Area].new() }; }

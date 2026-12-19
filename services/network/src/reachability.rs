@@ -1,94 +1,85 @@
 //! Compare paths to the same destination using DNS and a TCP handshake.
 //! A check sends no application data. Its socket and query belong to one Network.
-use crate::{Connection, DnsQuery, Endpoint, Network, State};
+use crate::{Connection, DnsQuery, Endpoint, Network, State, net_ffi};
 
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Idle,
-    Resolving(DnsQuery),
-    Connecting(Connection),
-    Closing(Connection),
-}
+// Actions and results defined by np_probe in c_abi.derp.
+const START: u32 = 1;
+const LOOKUP: u32 = 2;
+const CONNECT: u32 = 3;
+const STATE: u32 = 4;
+const CLOSE: u32 = 5;
+
+const SUCCESS: u32 = 1;
+const PENDING: u32 = 2;
+const FAILED: u32 = 3;
+const CLOSING: u32 = 4;
 
 #[derive(Default)]
 pub struct Reachability {
-    phase: Phase,
-    lease: Option<([u8; 4], [u8; 4])>,
-    deadline: u64,
-    reachable: Option<bool>,
+    probe: net_ffi::NpProbe,
 }
 
 impl Reachability {
-    pub fn reachable(&self) -> Option<bool> { self.reachable }
-
-    fn clear(&mut self, network: &mut Network) {
-        match core::mem::take(&mut self.phase) {
-            Phase::Resolving(id) => { let _ = network.cancel_resolve(id); }
-            Phase::Connecting(id) | Phase::Closing(id) => { let _ = network.release(id); }
-            Phase::Idle => {}
+    pub fn reachable(&self) -> Option<bool> {
+        match self.probe.reachable {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
         }
     }
 
     /// Poll after the interface has processed packets. The caller retains the
     /// same target for both paths throughout the comparison.
     pub fn poll(&mut self, network: &mut Network, host: &str, port: u16, dns: [u8; 4], now: u64) -> Option<u64> {
-        let lease = network.ipv4_configuration().and_then(|c| Some((c.address, c.gateway?)));
-        if self.lease != lease {
-            self.clear(network);
-            self.lease = lease;
-            self.reachable = None;
-            self.deadline = now;
-        }
-        lease?;
-        let result = match self.phase {
-            Phase::Idle => {
-                if now < self.deadline { return Some(self.deadline); }
-                match network.start_resolve_ipv4(dns, host, now) {
-                    Ok(id) => {
-                        self.phase = Phase::Resolving(id);
-                        self.deadline = now.saturating_add(5_000);
-                        return Some(now);
-                    }
-                    Err(_) => false,
-                }
+        let lease = network.ipv4_configuration().and_then(|c| {
+            let address = u64::from(u32::from_be_bytes(c.address));
+            let gateway = u64::from(u32::from_be_bytes(c.gateway?));
+            Some((address << 32) | gateway)
+        });
+        let mut resolved = None;
+        let mut status = 0;
+        let mut id = 0;
+        loop {
+            self.probe = net_ffi::np_probe(self.probe, lease.is_some(), lease.unwrap_or_default(), now, status, id);
+            let probe = self.probe;
+            match probe.cleanup {
+                1 => { let _ = network.cancel_resolve(DnsQuery(probe.retired)); }
+                2 => { let _ = network.release(Connection(probe.retired)); }
+                _ => {}
             }
-            Phase::Resolving(id) => match network.resolve_result(id, now) {
-                Ok(None) if now < self.deadline => return Some(self.deadline),
-                Ok(Some(address)) => {
-                    self.phase = Phase::Idle; // resolve_result consumed the query
+            (status, id) = match probe.action {
+                0 => return probe.configured.then_some(probe.wake),
+                START => match network.start_resolve_ipv4(dns, host, now) {
+                    Ok(query) => (SUCCESS, query.0),
+                    Err(_) => (FAILED, 0),
+                },
+                LOOKUP => match network.resolve_result(DnsQuery(probe.handle), now) {
+                    Ok(Some(address)) => {
+                        resolved = Some(address);
+                        (SUCCESS, 0)
+                    }
+                    Ok(None) => (PENDING, 0),
+                    Err(_) => (FAILED, 0),
+                },
+                CONNECT => {
+                    let address = resolved.expect("connect requires a DNS result");
                     match network.connect(Endpoint { address, port }, now) {
-                        Ok(id) => {
-                            self.phase = Phase::Connecting(id);
-                            self.deadline = now.saturating_add(5_000);
-                            return Some(now);
-                        }
-                        Err(_) => false,
+                        Ok(connection) => (SUCCESS, connection.0),
+                        Err(_) => (FAILED, 0),
                     }
                 }
-                _ => false,
-            },
-            Phase::Connecting(id) => match network.state(id) {
-                Ok(State::Connected) => {
-                    self.reachable = Some(true);
-                    if network.close(id).is_ok() {
-                        self.phase = Phase::Closing(id);
-                        self.deadline = now.saturating_add(1_000);
-                        return Some(now);
-                    }
-                    true
+                STATE => match network.state(Connection(probe.handle)) {
+                    Ok(State::Connected) => (SUCCESS, 0),
+                    Ok(State::Connecting) => (PENDING, 0),
+                    Ok(State::Closing) => (CLOSING, 0),
+                    _ => (FAILED, 0),
                 },
-                Ok(State::Connecting) if now < self.deadline => return Some(self.deadline),
-                _ => false,
-            },
-            Phase::Closing(id) => match network.state(id) {
-                Ok(State::Closing) if now < self.deadline => return Some(self.deadline),
-                _ => true,
-            },
-        };
-        self.clear(network);
-        self.reachable = Some(result);
-        self.deadline = now.saturating_add(if result { 30_000 } else { 5_000 });
-        Some(self.deadline)
+                CLOSE => match network.close(Connection(probe.handle)) {
+                    Ok(()) => (SUCCESS, 0),
+                    Err(_) => (FAILED, 0),
+                },
+                _ => unreachable!("invalid np_probe action"),
+            };
+        }
     }
 }

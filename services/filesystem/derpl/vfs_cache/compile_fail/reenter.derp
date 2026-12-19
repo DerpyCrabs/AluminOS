@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ vc_count };
+static PEER: OrderedMutex[usize, 1] = OrderedMutex::[usize, 1].new(1usize);
+// DL4005
+fn reenter() -> usize can(Alloc, LockLevel <= 1) {
+    return PEER.with::[usize](|inout id| { return vc_count(trust(RawPtr) { id as *mut u8 }, 0); });
+}

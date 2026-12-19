@@ -1,0 +1,107 @@
+import registers.{ DENIED, INVALID, UNKNOWN };
+import inventory.{ directly_connects };
+
+pub const GENERAL: u32 = 0u32;
+pub const XHCI: u32 = 1u32;
+pub const NVME: u32 = 2u32;
+pub const HDA: u32 = 3u32;
+pub const LPSS: u32 = 4u32;
+pub const INTEL_GPU: u32 = 5u32;
+pub const NVIDIA_GPU: u32 = 6u32;
+pub const NVIDIA_AUDIO: u32 = 7u32;
+
+// Stable descriptors from the authenticated inventory, before ECAM mapping.
+@repr(C)
+pub struct PciCandidate {
+    pub bdf: u32, pub vendor: u16, pub device: u16, pub class: u8, pub subclass: u8,
+    pub interface_code: u8, pub header: u8, pub multifunction: bool, pub bar_count: u8, pub bridge: u32,
+}
+
+@repr(C)
+pub struct PciInventory {
+    pub ctx: u64, pub count: u64, pub belongs: bool, pub segment: u16, pub base_bus: u8,
+    pub get: fn(u64, u64) -> PciCandidate,
+}
+
+@repr(C)
+pub struct PciChoice {
+    pub index: u64 = 0u64, pub bdf: u32 = 0u32, pub parent: u32 = 0u32, pub has_parent: bool = false,
+    pub status: u32 = 0u32,
+}
+
+@max_stack(4096)
+fn lpss(f: PciCandidate) -> bool {
+    let family = f.device >> 8u16;
+    let id = f.device & 255u16;
+    return f.vendor == 0x8086u16 && (family == 0xe4u16 || family == 0x77u16 || family == 0x7eu16) &&
+    (id == 0x50u16 || id == 0x51u16 || (id >= 0x78u16 && id <= 0x7bu16));
+}
+
+@max_stack(4096)
+fn graphics(inv: PciInventory, kind: u32, gpu_bdf: u32) -> PciChoice
+ensures(result.status != 0u32 || (result.index < inv.count && (kind == INTEL_GPU ||
+    (result.has_parent && result.parent == 16u32 && (result.bdf == 256u32 || result.bdf == 257u32))))) {
+    if inv.segment != 0u16 || inv.base_bus != 0u8 { return PciChoice { status: DENIED, ..default }; }
+    let get = inv.get;
+    var gpu = inv.count;
+    var audio = inv.count;
+    var parent = false;
+    for i in 0u64..inv.count {
+        let f = get(inv.ctx, i);
+        if kind == INTEL_GPU {
+            if f.vendor == 0x8086u16 && (f.device == 0x7d51u16 || f.device == 0xb080u16) {
+                if gpu != inv.count || f.header != 0u8 || f.class != 3u8 || f.subclass != 0u8 || f.interface_code != 0u8 ||
+                f.multifunction || f.bar_count != 6u8 || (f.bdf & ~248u32) != 0u32 { return PciChoice { status: DENIED, ..default }; }
+                gpu = i;
+            }
+        } else {
+            if f.vendor == 0x10deu16 && f.device == 0x2531u16 {
+                if gpu != inv.count || f.header != 0u8 || f.class != 3u8 || f.subclass != 0u8 || f.bdf != 256u32 { return PciChoice { status: DENIED, ..default }; }
+                gpu = i;
+            }
+            if f.vendor == 0x10deu16 && f.device == 0x228eu16 {
+                if audio != inv.count || f.header != 0u8 || f.class != 4u8 || f.subclass != 3u8 || f.bdf != 257u32 { return PciChoice { status: DENIED, ..default }; }
+                audio = i;
+            }
+            if f.bdf == 16u32 && f.header == 1u8 && f.bridge == 0x10100u32 {
+                if parent || f.class != 6u8 || f.subclass != 4u8 { return PciChoice { status: DENIED, ..default }; }
+                parent = true;
+            }
+        }
+    }
+    if gpu >= inv.count { return PciChoice { status: DENIED, ..default }; }
+    if kind == INTEL_GPU {
+        let f = get(inv.ctx, gpu);
+        return PciChoice { index: gpu, bdf: f.bdf, ..default };
+    }
+    if !parent || audio >= inv.count || (kind == NVIDIA_AUDIO && gpu_bdf != 256u32) { return PciChoice { status: DENIED, ..default }; }
+    if kind == NVIDIA_AUDIO { return PciChoice { index: audio, bdf: 257u32, parent: 16u32, has_parent: true, ..default }; }
+    return PciChoice { index: gpu, bdf: 256u32, parent: 16u32, has_parent: true, ..default };
+}
+
+// The host supplies handoff proofs and authenticates the GPU for sibling audio.
+@max_stack(4096)
+pub fn select_device(inv: PciInventory, kind: u32, index: u64, parent_index: u64, gpu_bdf: u32) -> PciChoice
+ensures(result.status != 0u32 || (inv.belongs && result.index < inv.count && kind <= NVIDIA_AUDIO)) {
+    if !inv.belongs { return PciChoice { status: DENIED, ..default }; }
+    if kind > NVIDIA_AUDIO { return PciChoice { status: INVALID, ..default }; }
+    if kind >= INTEL_GPU { return graphics(inv, kind, gpu_bdf); }
+    if index >= inv.count { return PciChoice { status: INVALID, ..default }; }
+    let get = inv.get;
+    let f = get(inv.ctx, index);
+    if f.header != 0u8 || f.bar_count != 6u8 { return PciChoice { status: UNKNOWN, ..default }; }
+    if (kind == XHCI && (f.class != 12u8 || f.subclass != 3u8 || f.interface_code != 48u8)) ||
+    (kind == NVME && (f.class != 1u8 || f.subclass != 8u8 || f.interface_code != 2u8)) ||
+    (kind == HDA && (f.class != 4u8 || f.subclass != 3u8 || f.interface_code != 0u8)) ||
+    (kind == LPSS && (f.class != 12u8 || f.subclass != 128u8 || !lpss(f))) { return PciChoice { status: UNKNOWN, ..default }; }
+    let bus = (f.bdf >> 8u32) as u8;
+    if kind == NVME && parent_index != u64.MAX {
+        if parent_index >= inv.count { return PciChoice { status: INVALID, ..default }; }
+        let p = get(inv.ctx, parent_index);
+        if p.header != 1u8 || (p.bdf >> 16u32) != (inv.segment as u32) || (f.bdf >> 16u32) != (inv.segment as u32) ||
+        ((p.bdf >> 8u32) as u8) != inv.base_bus || !directly_connects(p.bridge, inv.base_bus, bus) { return PciChoice { status: DENIED, ..default }; }
+        return PciChoice { index: index, bdf: f.bdf, parent: p.bdf, has_parent: true, ..default };
+    }
+    if bus != inv.base_bus { return PciChoice { status: UNKNOWN, ..default }; }
+    return PciChoice { index: index, bdf: f.bdf, ..default };
+}

@@ -1,0 +1,183 @@
+import std.alloc.str.{ StrBuf };
+import rune.{ Frame, UiError, UiStyle };
+import rune.scene.{ Edges, FontWeight };
+import ui.motion.{ blend };
+import ui.theme.{ CONTROL_RADIUS, TASKBAR, SUBTLE, RAISED, HOVER, TEXT, MUTED, ACCENT };
+import shell.window_icon.{ symbol, tray_symbol, tinted_symbol, window_icon };
+import shell.lucide.{ Glyph };
+import shell.panel_model.{ PanelApplet, applet_state, level, task };
+import shell.clock_format.{ clock };
+import model.{ Model, act, menu, workspace, count, MENU_LAUNCHER, MINIMIZE_WINDOW, FOCUS_WINDOW, SHOW_DESKTOP, NO_REGION };
+
+pub fn panel(inout m: Model, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { bg_rgba: TASKBAR, ..default });
+    try f.begin_styled(UiStyle { height: 1.0, ..default });
+    try f.end();
+    try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, width: m.width, height: 31.0, gap: 3.0,
+            padding: Some(Edges { left: 3.0, right: 0.0, top: 0.0, bottom: 1.0 }),
+            bg_rgba: TASKBAR, ..default });
+
+    let start = try m.control(menu(MENU_LAUNCHER), 1, None);
+    let fill = if start.id() == m.interaction.hover { HOVER } else { TASKBAR };
+    try f.button_begin(start, "Start", UiStyle { width: 26.0, height: 26.0, radius: CONTROL_RADIUS, align: 1u8, justify: 1u8,
+            bg_rgba: fill, focus_width: 1.0, focus_rgba: Some(ACCENT), ..default });
+    try symbol(f, Glyph.Grid, 20.0, m.scale);
+    try f.end();
+
+    try shortcuts(inout m, f);
+    try task_buttons(inout m, f);
+    try tray(inout m, f);
+    try desktop_button(inout m, f);
+    try f.end();
+    return f.end();
+}
+fn tray(inout m: Model, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    for item in [PanelApplet.Resources, PanelApplet.Keyboard, PanelApplet.Network, PanelApplet.Sound, PanelApplet.Battery, PanelApplet.Notifications, PanelApplet.Power, PanelApplet.Calendar] {
+        if item == PanelApplet.Battery && m.status.battery_pct > 100 { continue; }
+        let (name, glyph, kind) = applet_state(item, m.status);
+        let id = if item == PanelApplet.Sound { 2u64 } else if item == PanelApplet.Power { 3u64 } else { NO_REGION };
+        let target = try m.control(menu(kind), id, None);
+        let trailing = item == PanelApplet.Calendar;
+        let hot = m.interaction.hover == target.id();
+        let active = m.input.menu == kind && item != PanelApplet.Resources && item != PanelApplet.Battery;
+        let fill = if active { RAISED } else if hot { HOVER } else { TASKBAR };
+        let ink = if active || hot { TEXT } else { MUTED };
+        let keyboard = item == PanelApplet.Keyboard;
+        let tasks = item == PanelApplet.Notifications && m.status.unread_notices != 0;
+        text.clear();
+        if trailing { clock(m.epoch(), inout text); }
+        if tasks { text.write_u64(m.status.unread_notices as u64); }
+        let label = text.as_slice();
+        let w: f32 = if tasks || keyboard || trailing { 0.0 } else { 26.0 };
+        let pad: f32 = if keyboard || tasks { 4.0 } else if trailing { 8.0 } else { 0.0 };
+        try f.button_begin(target, name, UiStyle { width: w, height: 26.0,
+                padding: if trailing { Some(Edges { left: pad, right: 10.0, top: 0.0, bottom: 0.0 }) } else { None },
+                dir: if tasks { 1u8 } else { 0u8 }, gap: if tasks { 4.0 } else { 0.0 }, pad_x: pad, radius: CONTROL_RADIUS, align: 1u8, justify: 1u8,
+                bg_rgba: fill, focus_width: 1.0, focus_rgba: Some(ACCENT), ..default });
+        if trailing {
+            try f.label_styled(label, UiStyle {
+                    font_size: 14.0,
+                    tabular_nums: true,
+                    padding: Some(Edges { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0 }),
+                    fg_rgba: ink, ..default });
+        } else if item == PanelApplet.Resources {
+            try f.begin_styled(UiStyle { dir: 1u8, height: 13.0, gap: 2.5, ..default });
+            let levels: [Option[i64]; 3] = [level(m.details.cpu), level(m.details.memory), None];
+            for level in levels {
+                try f.begin_styled(UiStyle { width: 3.0, height: 13.0, justify: 2u8, radius: 1.5, bg_rgba: 0xffffff21u32, ..default });
+                if let Some(percent) = level {
+                    let h: f32 = if percent < 8i64 { 1.0 } else if percent > 100i64 { 13.0 } else { percent as f32 * 0.13 };
+                    try f.begin_styled(UiStyle { width: 3.0, height: h, radius: 1.5, bg_rgba: ACCENT, ..default });
+                    try f.end();
+                }
+                try f.end();
+            }
+            try f.end();
+        } else if tasks {
+            try tinted_symbol(f, glyph, 15.0, m.scale, ink);
+            if label.len() > 0usize {
+                try f.label_styled(label, UiStyle { font_size: 11.0, line_height: 11.0, tabular_nums: true, fg_rgba: ink, ..default });
+            }
+        } else if keyboard {
+            let code = if m.status.input_method == 0 { "EN" } else { "PY" };
+            try f.label_styled(code, UiStyle { font_size: 11.0, line_height: 11.0, fg_rgba: ink, ..default });
+        } else {
+            if item == PanelApplet.Sound { try tinted_symbol(f, glyph, 16.0, m.scale, ink); }
+            else { try tray_symbol(f, glyph, m.scale, ink); }
+        }
+        try f.end();
+
+    }
+    return Ok(());
+}
+fn shortcuts(inout m: Model, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    let scroll = try m.target();
+    try f.hscroll_begin(scroll, UiStyle { max_width: Some((m.width - 3.0) * 0.25), height: 28.0, dir: 1u8, pad_x: 2.0, pad_y: 2.0,
+            gap: 2.0, scrollbar_rgba: Some(0u32), ..default });
+    var label = StrBuf.new();
+    defer (move label).dispose();
+
+    var number = StrBuf.new();
+    defer (move number).dispose();
+    for slot in 1u32..(count(m.out) + 1u32) {
+        let t = try m.control(workspace(m.out.output, slot), 65536u64 + m.out.output as u64 * 256u64 + slot as u64, Some(scroll));
+        number.clear();
+        number.write_u64(slot as u64);
+        let text = number.as_slice();
+        label.clear();
+        label.append("Switch to ");
+        label.append(text);
+        let selected = slot == m.out.workspace_slot;
+        let hot = m.interaction.hover == t.id();
+        let bg = if selected { RAISED } else if hot { HOVER } else { TASKBAR };
+        let ink = if selected || hot { TEXT } else { SUBTLE };
+        let style = UiStyle { dir: 1u8, height: 24.0, align: 1u8, justify: 1u8,
+            padding: Some(Edges { left: 7.0, right: 7.0, top: 1.0, bottom: 0.0 }),
+            width: if text.len() == 1usize { 24.0 } else { 0.0 },
+            radius: CONTROL_RADIUS, bg_rgba: bg, focus_width: 1.0, focus_rgba: Some(ACCENT), ..default };
+        try f.toggle_begin(t, label.as_slice(), selected, style);
+        try f.label_styled(text, UiStyle { font_size: 11.0, line_height: 11.0,
+                font_weight: Some(FontWeight.Medium),
+                fg_rgba: ink, ..default });
+        try f.end();
+    }
+    try f.scroll_end();
+    return Ok(());
+}
+
+fn task_buttons(inout m: Model, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: 1.0, height: 16.0, bg_rgba: 0x333336ffu32, ..default });
+    try f.end();
+
+    let scroll = try m.target();
+    m.task_scroll = Some(scroll);
+    m.tasks = 0;
+    try f.hscroll_begin(scroll, UiStyle { flex_grow: 1.0, height: 26.0, gap: 3.0, scrollbar_rgba: Some(0u32), ..default });
+    var title = StrBuf.new();
+    defer (move title).dispose();
+
+    for i in 0usize..m.windows.len() {
+        let w = m.windows.as_slice()[i];
+        if !task(w, m.out.output) { continue; }
+        let active = w.focused != 0 && m.status.show_desktop == 0;
+        let members = m.members(w);
+        let target = try m.control(act(if active { MINIMIZE_WINDOW } else { FOCUS_WINDOW }, w.id), NO_REGION, Some(scroll));
+        let hot = m.interaction.hover == target.id();
+        let fill = if active { RAISED } else if hot { HOVER } else { TASKBAR };
+        let ink = if hot || active { TEXT } else { MUTED };
+        title.clear();
+        title.append(w.title[..w.title_len as usize]);
+        try f.toggle_begin(target, title.as_slice(), active, UiStyle { dir: 1u8, align: 1u8, height: 26.0, width: m.task_width,
+                radius: CONTROL_RADIUS, pad_x: 9.0, gap: 7.0, bg_rgba: fill, focus_width: 1.0, focus_rgba: Some(ACCENT), ..default });
+
+        try window_icon(inout m.icons, f, w.application, m.scale);
+        m.tasks += 1usize;
+        let count_width: f32 = if members >= 100usize { 51.0 } else if members >= 10usize { 45.0 } else if members > 1usize { 39.0 } else { 0.0 };
+        try f.label_styled(title.as_slice(), UiStyle { font_size: 12.0, line_height: 12.0, font_weight: Some(FontWeight.Medium),
+                fg_rgba: ink, max_width: Some(m.task_width - 41.0 - count_width), ellipsis: true,
+                padding: Some(Edges { left: 0.0, right: 0.0, top: 1.0, bottom: 0.0 }), ..default });
+        if members > 1usize {
+            title.clear();
+            let _ = title.push_u64(members as u64);
+            try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, height: 16.0, pad_x: 5.0, radius: 8.0, gap: 4.0, bg_rgba: 0xffffff12u32, ..default });
+            try tinted_symbol(f, Glyph.Layers, 12.0, m.scale, MUTED);
+            try f.label_styled(title.as_slice(), UiStyle { font_size: 10.0, line_height: 10.0, tabular_nums: true, fg_rgba: MUTED, ..default });
+            try f.end();
+        }
+        try f.end();
+    }
+    try f.scroll_end();
+    return Ok(());
+}
+
+fn desktop_button(inout m: Model, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+
+    let target = try m.bind(act(SHOW_DESKTOP, m.out.output as u64));
+    let color = if m.interaction.hover == target.id() { HOVER } else { blend(TASKBAR, 0xffffffffu32, 0.05) };
+    let restoring = m.status.show_desktop != 0;
+    try f.toggle_begin(target, if restoring { "Restore windows" } else { "Show desktop" }, restoring, UiStyle {
+            width: 8.0, height: 24.0, radius: 3.0, bg_rgba: color, focus_width: 1.0, focus_rgba: Some(ACCENT), ..default });
+    return f.end();
+}

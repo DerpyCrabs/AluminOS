@@ -1,0 +1,102 @@
+pub const POINTER: u32 = 0x80004003;
+pub const ARG: u32 = 0x80070057;
+pub const BAD_FORMAT: u32 = 0x88890008;
+pub const OOM: u32 = 0x8007000e;
+pub const UNINIT: u32 = 0x88890001;
+pub const ORDER: u32 = 0x88890007;
+pub const PENDING: u32 = 0x8889000b;
+pub const NO_IID: u32 = 0x80004002;
+pub const NOT_FOUND: u32 = 0x80070490;
+
+@repr(C)
+pub struct Reply {
+    pub status: u32 = 0, pub kind: u32 = 0, pub value: u64 = 0, pub extra: u64 = 0,
+}
+pub fn error(hr: u32) -> Reply { return Reply { status: hr, ..default }; }
+pub fn value(n: u64) -> Reply { return Reply { value: n, ..default }; }
+
+pub fn read(data: Slice[u8], at: usize, n: usize) -> u64 {
+    var v = 0u64;
+    for i in 0usize..n { v |= (data[at + i] as u64) << (i * 8) as u64; }
+    return v;
+}
+pub fn put(dst: MutSlice[u8], at: usize, n: usize, v: u64) {
+    for i in 0usize..n { dst[at + i] = ((v >> (i * 8) as u64) & 255) as u8; }
+}
+@repr(C)
+pub struct Format {
+    pub status: u32 = 0, pub rate: u32 = 0, pub channels: u32 = 0,
+    pub width: u32 = 0, pub stride: u32 = 0, pub tag: u32 = 0,
+}
+pub fn parse(data: Slice[u8]) -> Format {
+    let bad = Format { status: BAD_FORMAT, ..default };
+    let missing = Format { status: POINTER, ..default };
+    if data.len() < 18 { return missing; }
+    var tag = read(data, 0, 2);
+    let channels = read(data, 2, 2);
+    let rate = read(data, 4, 4);
+    let stride = read(data, 12, 2);
+    let bits = read(data, 14, 2);
+    if tag == 65534 {
+        if data.len() < 40 { return missing; }
+        if read(data, 16, 2) < 22 || read(data, 28, 4) != 0x00100000 || read(data, 32, 8) != 0x719b3800aa000080 { return bad; }
+        tag = read(data, 24, 4);
+    }
+    if channels == 0 || channels > 8 || rate < 8000 || rate > 192000 { return bad; }
+    if tag == 1 {
+        if bits == 0 || bits > 32 || bits % 8 != 0 { return bad; }
+    } else if tag != 3 || bits != 32 { return bad; }
+    let bytes = channels * (bits / 8);
+    if stride != 0 && stride != bytes { return bad; }
+    return Format { rate: rate as u32, channels: channels as u32, stride: bytes as u32,
+        width: (bits / 8) as u32, tag: tag as u32, ..default };
+}
+pub fn mix_format(dst: MutSlice[u8]) -> u32 {
+    if dst.len() < 40 { return POINTER; }
+    put(dst, 0, 4, 0x0002fffe);
+    put(dst, 4, 4, 48000);
+    put(dst, 8, 4, 384000);
+    put(dst, 12, 4, 0x00200008);
+    put(dst, 16, 4, 0x00200016);
+    put(dst, 20, 4, 3);
+    put(dst, 24, 8, 0x0010000000000003);
+    put(dst, 32, 8, 0x719b3800aa000080);
+    return 0;
+}
+pub fn frames(hns: i64, rate: u32) -> u32 {
+    if hns <= 0 || rate == 0 { return 0; }
+    return min(96000u64, saturating_mul(hns as u64, rate as u64) / 10000000) as u32;
+}
+@repr(C)
+pub struct Geometry {
+    pub status: u32 = 0, pub period: u32 = 0, pub capacity: u32 = 0, pub bytes: u32 = 0,
+}
+pub fn geometry(f: Format, duration: i64, interval: i64) -> Geometry {
+    if f.status != 0 { return Geometry { status: f.status, ..default }; }
+    let normal = max(64u32, f.rate / 100);
+    let least = max(32u32, f.rate * 3 / 1000);
+    let period = if interval > 0 { max(least, frames(interval, f.rate)) } else { normal };
+    if period > 48000 { return Geometry { status: 0x88890020, ..default }; }
+    let request = if duration > 0 { frames(duration, f.rate) } else { normal * 4 };
+    let size = max(max(period * 2, normal), request);
+    return Geometry { period: period, capacity: size, bytes: size * f.stride, ..default };
+}
+pub fn valid_device(id: u64) -> bool { return id == 0 || id == 0xffffffff || id == u64.MAX; }
+pub fn device_name() -> Slice[u8] { return "AluminOS Audio Output"; }
+pub fn device_id() -> Slice[u8] { return "{0.0.0.00000000}.{a1000000-0000-4000-8000-a10000000001}"; }
+pub fn text(dst: MutSlice[u8], src: Slice[u8], wide: bool) -> u32 {
+    let unit = if wide { 2usize } else { 1usize };
+    if dst.len() < (src.len() + 1) * unit { return POINTER; }
+    for i in 0usize..src.len() { put(dst, i * unit, unit, src[i] as u64); }
+    put(dst, src.len() * unit, unit, 0);
+    return 0;
+}
+pub fn caps(id: u64, wide: bool, dst: MutSlice[u8]) -> u32 {
+    if !valid_device(id) { return 2; }
+    let size = if wide { 84usize } else { 52usize };
+    if dst.len() < size { return 11; }
+    for i in 0usize..size { dst[i] = 0; }
+    put(dst, 0, 4, 0x10001); put(dst, 4, 4, 0x10000);
+    put(dst, size - 12, 4, 0xfffff); put(dst, size - 8, 4, 2); put(dst, size - 4, 4, 0x2c);
+    return text(dst[8..], device_name(), wide);
+}

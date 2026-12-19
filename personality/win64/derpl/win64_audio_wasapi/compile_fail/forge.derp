@@ -1,0 +1,5 @@
+import stream.{ RenderLease };
+// DL2001
+fn forge() -> RenderLease {
+    return RenderLease { ticket: 1, owner: 2, reserved: 0 };
+}

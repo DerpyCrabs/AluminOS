@@ -1,0 +1,15 @@
+[package]
+name = "derp_ecosystem"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"
+
+[dependencies]
+rune = { path = "../rune" }
+image = { path = "../rune_deps/image" }
+input = { path = "../rune_deps/input" }
+unicode = { path = "../rune_deps/unicode" }
+svg = { path = "../rune_deps/svg" }
+
+[build]
+libs = ["harfbuzz", "freetype", "webp", "png16", "m"]

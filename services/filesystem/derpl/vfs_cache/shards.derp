@@ -1,0 +1,294 @@
+import std.alloc.vec.{ Vec };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import owner.{ D, I, DIR, NS, IC, WB, BYTES, CURSOR, ShardGuard, access, config, counter, add, bump };
+import types.{ Bytes, CompactName, Entry, Dentry, Metadata, Hit, absent, empty, insert, shard, valid_kind, POSITIVE, NEGATIVE, DIRECTORY, MAX_NAME_BYTES };
+import listing.{ cost, retain, release, edit };
+
+struct Row { mount: u64, inode: u32, name: CompactName, tick: u64, value: Dentry, payload: usize }
+struct Inode { epoch: u64, hit: Hit }
+fn inode_ptr(p: usize) -> *mut Inode { return trust(RawPtr) { p as *mut Inode }; }
+linear struct Table { rows: Vec[Row], clock: u64 }
+impl Table {
+    fn locate(self, m: u64, ino: u32, name: Bytes) -> usize {
+        var lo = 0usize;
+        var hi = self.rows.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let r = self.rows.at[mid];
+            if r.mount < m || (r.mount == m && (r.inode < ino || (r.inode == ino && r.name.view().compare(name) < 0))) { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    fn matches(self, i: usize, m: u64, ino: u32, name: Bytes) -> bool {
+        if i >= self.rows.len() { return false; }
+        let r = self.rows.at[i];
+        return r.mount == m && r.inode == ino && r.name.view().compare(name) == 0;
+    }
+    fn touch(inout self, i: usize) {
+        let t = self.clock | 1;
+        if self.rows.at[i].tick != t { self.rows.at[i].tick = t; }
+    }
+    fn advance(inout self, i: usize, n: u64) {
+        self.clock = self.clock +% n;
+        self.rows.at[i].tick = self.clock;
+    }
+    fn remove(inout self, id: usize, base: usize, i: usize) -> usize can(Alloc) {
+        let r = self.rows.remove(i) ?? return 0;
+        r.name.release();
+        if base == I { free_typed::[Inode](inode_ptr(r.payload)); }
+        if base == DIR {
+            let n = cost(r.payload);
+            let _ = add(id, BYTES, 0u64 -% (n as u64));
+            release(r.payload);
+            return n;
+        }
+        return 1;
+    }
+    fn evict(inout self, id: usize, base: usize) -> usize can(Alloc) {
+        if self.rows.len() == 0 { return 0; }
+        var victim = 0usize;
+        for i in 1usize..self.rows.len() { if self.rows.at[i].tick < self.rows.at[victim].tick { victim = i; } }
+        return self.remove(id, base, victim);
+    }
+    fn store(inout self, id: usize, base: usize, m: u64, ino: u32, name: Bytes, value: Dentry, payload: usize, cap: usize) -> bool can(Alloc) {
+        if self.rows.len() >= cap { let _ = self.evict(id, base); }
+        let key = CompactName.make(name) ?? return false;
+        let pos = self.locate(m, ino, name);
+        let row = Row { mount: m, inode: ino, name: key, tick: 0, value: value, payload: payload };
+        if !insert::[Row](inout self.rows, pos, row) { key.release(); return false; }
+        self.advance(pos, 2);
+        return true;
+    }
+}
+fn table(g: ShardGuard, init: bool) -> *mut Table can(Alloc) {
+    if g.data() == 0 && init {
+        let p = alloc_typed::[Table](1);
+        if p as usize != 0 {
+            trust(RawPtr) { *p = Table { rows: Vec::[Row].new(), clock: 0 }; }
+            g.set(p as usize);
+        }
+    }
+    return trust(RawPtr) { g.data() as *mut Table };
+}
+pub fn clear_shard(id: usize, base: usize, index: usize, all: bool, m: u64) -> usize can(Alloc, LockLevel <= 1) {
+    return access::[usize](id, base + index, true, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return 0usize; }
+            var freed = 0usize;
+            trust(RawPtr) {
+                var i = (*p).rows.len();
+                while i > 0 {
+                    i -= 1;
+                    if all || (*p).rows.at[i].mount == m { freed += (*p).remove(id, base, i); }
+                }
+                if all {
+                    let Table { rows, clock: _ } = move *p;
+                    (move rows).dispose();
+                    free_typed::[Table](p);
+                    g.set(0);
+                }
+            }
+            return freed;
+        });
+}
+pub fn count(id: usize, index: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return access::[usize](id, index, false, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return 0usize; }
+            return trust(RawPtr) { (*p).rows.len() };
+        });
+}
+pub fn invalidate(id: usize, base: usize, m: u64, ino: u32, name: Bytes) -> usize can(Alloc, LockLevel <= 1) {
+    return access::[usize](id, base + shard(m, ino, name), true, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return 0usize; }
+            trust(RawPtr) {
+                let i = (*p).locate(m, ino, name);
+                if !(*p).matches(i, m, ino, name) { return 0usize; }
+                return (*p).remove(id, base, i);
+            }
+        });
+}
+pub fn dget(id: usize, m: u64, parent: u32, name: Bytes, follow: bool, uid: u32, gid: u32, peek: bool) -> Dentry can(Alloc, LockLevel <= 1) {
+    let miss = Dentry { ..default };
+    if !name.valid() { return miss; }
+    return access::[Dentry](id, D + shard(m, parent, name), false, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return miss; }
+            trust(RawPtr) {
+                let i = (*p).locate(m, parent, name);
+                if !(*p).matches(i, m, parent, name) { return miss; }
+                let v = (*p).rows.at[i].value;
+                if v.followed && (peek || !follow || uid != v.uid || gid != v.gid || v.ns != counter(id, NS)) { return miss; }
+                if !peek { (*p).touch(i); }
+                return v;
+            }
+        });
+}
+pub fn dput(id: usize, m: u64, parent: u32, name: Bytes, v: Dentry, ns: u64) -> bool can(Alloc, LockLevel <= 1) {
+    if !name.valid() { return false; }
+    return access::[bool](id, D + shard(m, parent, name), true, |g| {
+            let cap = config(id).dentries;
+            if ns != counter(id, NS) || cap == 0 || name.len == 0 || name.len > MAX_NAME_BYTES || name.dot() || name.dots() { return false; }
+            if v.status != NEGATIVE && (v.status != POSITIVE || !valid_kind(v.kind)) { return false; }
+            let p = table(g, true);
+            if p as usize == 0 { return false; }
+            trust(RawPtr) {
+                let i = (*p).locate(m, parent, name);
+                if (*p).matches(i, m, parent, name) {
+                    if !(*p).rows.at[i].value.followed && v.followed { return false; }
+                    (*p).rows.at[i].value = v;
+                    (*p).advance(i, 1);
+                    return true;
+                }
+                return (*p).store(id, D, m, parent, name, v, 0, cap);
+            }
+        });
+}
+pub fn iget(id: usize, m: u64, ino: u32, epoch: u64) -> Hit can(Alloc, LockLevel <= 1) {
+    let key = empty();
+    return access::[Hit](id, I + shard(m, ino, key), false, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return absent(); }
+            trust(RawPtr) {
+                let i = (*p).locate(m, ino, key);
+                if !(*p).matches(i, m, ino, key) { return absent(); }
+                let data = inode_ptr((*p).rows.at[i].payload);
+                if (*data).epoch != epoch { return absent(); }
+                (*p).touch(i);
+                return (*data).hit;
+            }
+        });
+}
+pub fn iput(id: usize, m: u64, meta: Metadata, fc: u64, ns: u64, epoch: u64) -> bool can(Alloc, LockLevel <= 1) {
+    let key = empty();
+    let ino = meta.inode;
+    return access::[bool](id, I + shard(m, ino, key), true, |g| {
+            let cap = config(id).inodes;
+            if ns != counter(id, NS) || epoch != counter(id, IC) || cap == 0 { return false; }
+            let p = table(g, true);
+            if p as usize == 0 { return false; }
+            var hit = Hit { meta: meta, file_gen: fc, meta_gen: 1, stat_valid: true, found: true };
+            trust(RawPtr) {
+                let i = (*p).locate(m, ino, key);
+                if (*p).matches(i, m, ino, key) {
+                    let data = inode_ptr((*p).rows.at[i].payload);
+                    hit.meta_gen = (*data).hit.meta_gen +% 1;
+                    *data = Inode { epoch: epoch, hit: hit };
+                    (*p).advance(i, 2);
+                    return true;
+                }
+                let data = alloc_typed::[Inode](1);
+                if data as usize == 0 { return false; }
+                * data = Inode { epoch: epoch, hit: hit };
+                if !(*p).store(id, I, m, ino, key, Dentry { ..default }, data as usize, cap) { free_typed::[Inode](data); return false; }
+                return true;
+            }
+        });
+}
+@export("C")
+pub const STALE: u32 = 1;
+@export("C")
+pub const SIZE: u32 = 2;
+@export("C")
+pub const WRITEBACK: u32 = 3;
+@export("C")
+pub const DROP: u32 = 4;
+pub fn update(id: usize, m: u64, ino: u32, op: u32, size: u64, fc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    let key = empty();
+    let epoch = counter(id, IC);
+    let result = access::[bool](id, I + shard(m, ino, key), op != STALE, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return false; }
+            trust(RawPtr) {
+                let i = (*p).locate(m, ino, key);
+                if !(*p).matches(i, m, ino, key) { return false; }
+                let data = inode_ptr((*p).rows.at[i].payload);
+                if op == STALE {
+                    if (*data).hit.meta.kind() != DIRECTORY {
+                        let _ = (*p).remove(id, I, i);
+                        g.changed();
+                        return true;
+                    }
+                    if !(*data).hit.stat_valid { return true; }
+                    (*data).hit.stat_valid = false;
+                } else if op == DROP || (op == WRITEBACK && (*data).epoch != epoch) {
+                    let _ = (*p).remove(id, I, i);
+                    return op == DROP;
+                } else {
+                    (*data).hit.meta.size = size;
+                    if op == WRITEBACK { (*data).hit.file_gen = fc; }
+                    (*p).advance(i, 1);
+                }
+                (*data).hit.meta_gen = (*data).hit.meta_gen +% 1;
+                return true;
+            }
+        });
+    if op == WRITEBACK || op == DROP { let _ = bump(id, 8); }
+    return result;
+}
+pub fn snapshot(id: usize, m: u64, ino: u32) -> usize can(Alloc, LockLevel <= 1) {
+    let key = empty();
+    return access::[usize](id, DIR + shard(m, ino, key), false, |g| {
+            let p = table(g, false);
+            if p as usize == 0 { return 0usize; }
+            trust(RawPtr) {
+                let i = (*p).locate(m, ino, key);
+                if !(*p).matches(i, m, ino, key) { return 0usize; }
+                (*p).touch(i);
+                return retain((*p).rows.at[i].payload);
+            }
+        });
+}
+fn trim(id: usize) can(Alloc, LockLevel <= 1) {
+    let cfg = config(id);
+    let limit = cfg.dir_bytes as u64;
+    if counter(id, BYTES) <= limit { return; }
+    let target = if cfg.kernel { limit / 4 * 3 + (limit % 4) * 3 / 4 } else { limit };
+    var misses = 0usize;
+    while misses < 64 && counter(id, BYTES) > target {
+        let k = DIR + ((add(id, CURSOR, 1) as usize) & 63);
+        let freed = access::[usize](id, k, true, |g| {
+                let p = table(g, false);
+                if p as usize == 0 { return 0usize; }
+                return trust(RawPtr) { (*p).evict(id, DIR) };
+            });
+        if freed == 0 { misses += 1; } else { misses = 0; }
+    }
+}
+// A zero delta can still mean a successful same-size refresh.
+pub fn publish(id: usize, m: u64, ino: u32, snap: usize, ns: u64, entry: Entry, remove: bool) -> isize can(Alloc, LockLevel <= 1) {
+    let key = empty();
+    let delta = access::[isize](id, DIR + shard(m, ino, key), true, |g| {
+            let cfg = config(id);
+            let limit = if cfg.kernel { cfg.dir_bytes / 2 } else { cfg.dir_bytes };
+            if snap != 0 && (ns != counter(id, NS) || cost(snap) > limit) { return 0isize; }
+            let p = table(g, snap != 0);
+            if p as usize == 0 { return 0isize; }
+            trust(RawPtr) {
+                let i = (*p).locate(m, ino, key);
+                let found = (*p).matches(i, m, ino, key);
+                if !found && snap == 0 { return 0isize; }
+                let old = if found { (*p).rows.at[i].payload } else { 0usize };
+                let before = cost(old);
+                let next = if snap == 0 { edit(old, entry, remove) } else { retain(snap) };
+                if next == 0 {
+                    if snap == 0 { let _ = (*p).remove(id, DIR, i); return -(before as isize); }
+                    return 0isize;
+                }
+                if found {
+                    (*p).rows.at[i].payload = next;
+                    if snap != 0 || next != old { (*p).advance(i, 2); }
+                    release(old);
+                } else if !(*p).store(id, DIR, m, ino, key, Dentry { ..default }, next, usize.MAX) {
+                    release(next);
+                    return 0isize;
+                }
+                let after = cost(next);
+                let _ = add(id, BYTES, (after as u64) -% (before as u64));
+                return (after as isize) - (before as isize);
+            }
+        });
+    if delta > 0 { trim(id); }
+    return delta;
+}

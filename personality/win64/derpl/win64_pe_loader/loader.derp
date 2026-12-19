@@ -1,0 +1,611 @@
+import bytes.{ w, WpeBuf, BOUNDS, INVALID, MISSING, OOM, eq, z, byte, append, copy, put, q, d, clear };
+import mapping.{ bound, prepare, tls, executable, decode_rows, WpeThunk };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.text.{ ascii_to_lower, slice_find_byte, slice_eq_ascii_ci };
+import pe.{ Pe, Directory, Symbol, WpeRange };
+import search.{ Folder, lower, set_dir, remove_dir };
+import catalog.{ canonical, leaf, ordinal };
+import builtin.{ contract, native, forwarded, alias };
+
+pub const LOADING: u32 = 1;
+pub const ATTACHING: u32 = 2;
+pub const LOADED: u32 = 3;
+pub const ABSENT: u32 = 4;
+pub const DATA: u32 = 5;
+pub const DETACHING: u32 = 6;
+
+@repr(C)
+pub struct WpeModule {
+    pub pid: u64,
+    pub base: u64,
+    pub end: u64,
+    pub entry: u64,
+    pub teb: u64,
+    pub refs: u64,
+    pub state: u32,
+    pub attached: bool,
+    pub main: bool,
+    pub dll: bool,
+    pub pinned: bool,
+    pub pdata: usize,
+    pub pdata_size: usize,
+    pub slot: usize,
+    pub raw: usize,
+    pub fill: usize,
+    pub callbacks: usize,
+    pub preferred: u64,
+    pub timestamp: usize
+}
+
+pub linear struct Module {
+    pub meta: WpeModule,
+    pub name: Vec[u8],
+    pub path: Vec[u8],
+    pub strings: Vec[u8],
+    pub syms: Vec[Symbol],
+    pub template: Vec[u8],
+    pub calls: Vec[u8],
+    pub scope: u64
+}
+
+impl Module {
+    pub fn new(pid: u64, raw: Slice[u8]) -> Result[Module, u32] can(Alloc) {
+        var name = Vec::[u8].new();
+        try lower(inout name, leaf(raw), true) else |e| {
+            (move name).dispose();
+            return Err(e);
+        };
+        let m = WpeModule { pid: pid, base: 0, end: 0, entry: 0, teb: 0, refs: 1, state: LOADING, attached: false, main: false, dll: false, pinned: false, pdata: 0, pdata_size: 0, slot: usize.MAX, raw: 0, fill: 0, callbacks: 0, preferred: 0, timestamp: 0 };
+        return Ok(Module { meta: m, name: move name, path: Vec::[u8].new(), strings: Vec::[u8].new(), syms: Vec::[Symbol].new(), template: Vec::[u8].new(), calls: Vec::[u8].new(), scope: 0 });
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Module { meta: _, name, path, strings, syms, template, calls, scope: _ } = move self;
+        (move name).dispose();
+        (move path).dispose();
+        (move strings).dispose();
+        (move syms).dispose();
+        (move template).dispose();
+        (move calls).dispose();
+    }
+
+    fn remember(inout self, pe: Pe, b: Slice[u8], dir: Directory) -> Result[(), u32] can(Alloc) {
+        for i in 0usize..dir.entries.len() {
+            var s = dir.entries.as_slice()[i];
+            if s.name != usize.MAX {
+                let n = try z(try pe.raw(b, s.name), 0);
+                s.name = self.strings.len();
+                try append(inout self.strings, n);
+                try byte(inout self.strings, 0);
+            }
+            if s.forward {
+                let f = try z(try pe.raw(b, s.rva), 0);
+                s.rva = self.strings.len();
+                if let Some(split) = slice_find_byte(f, 46) {
+                    try append(inout self.strings, f[..split]);
+                    try append(inout self.strings, ".dll");
+                    try byte(inout self.strings, 0);
+                    try append(inout self.strings, f[split + 1..]);
+                } else {
+                    try byte(inout self.strings, 0);
+                }
+                try byte(inout self.strings, 0);
+            }
+            try self.syms.push(s) else |e| return Err(OOM);
+        }
+        return Ok(());
+    }
+
+    fn symbol(self, s: Slice[u8], ord: usize) -> Result[Symbol, u32] {
+        for i in 0usize..self.syms.len() {
+            let t = self.syms.as_slice()[i];
+            if ord <= 65535 {
+                if t.ord == ord { return Ok(t); }
+            } else if t.name != usize.MAX && eq(try z(self.strings.as_slice(), t.name), s) { return Ok(t); }
+        }
+        return Err(MISSING);
+    }
+
+    fn contains_target(self, stamp: usize, va: u64) -> bool {
+        let m = self.meta;
+        if m.preferred != m.base || m.timestamp != stamp || va < m.base || va >= m.end { return false; }
+        for k in 0usize..self.syms.len() {
+            let t = self.syms.as_slice()[k];
+            if !t.forward && t.rva as u64 == va - m.base { return true; }
+        }
+        return false;
+    }
+
+    pub fn available(self, caller: u64) -> bool {
+        return self.meta.state == LOADED || (self.meta.state == ATTACHING && caller == self.meta.teb);
+    }
+
+    pub fn block(self, inout out: WpeBuf) -> Result[(), u32] {
+        ensure(self.meta.slot != usize.MAX, MISSING);
+        let b = try out.space(max(16usize, self.meta.raw + self.meta.fill));
+        clear(b);
+        copy(b, 0, self.template.as_slice());
+        return Ok(());
+    }
+}
+
+pub linear struct Binding { pid: u64, dll: Vec[u8], name: Vec[u8], num: usize, value: u64 }
+
+impl Binding {
+    fn target(self, k: Slice[u8], name: Slice[u8], num: usize, ord: Slice[u8], fwd: Slice[u8]) -> Option[u64] {
+        let lib = self.dll.as_slice();
+        let s = self.name.as_slice();
+        if !slice_eq_ascii_ci(k, lib) && !(num > 65535 && fwd.len() != 0 && slice_eq_ascii_ci(canonical(fwd), lib)) { return None; }
+        if num <= 65535 && self.num == num { return Some(self.value); }
+        if self.num > 65535 && ((num > 65535 && (eq(s, name) || eq(s, alias(k, name)))) || (ord.len() != 0 && eq(s, ord))) { return Some(self.value); }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Binding { pid: _, dll, name, num: _, value: _ } = move self;
+        (move dll).dispose();
+        (move name).dispose();
+    }
+}
+
+pub struct Gate { pub base: u64, pub target: u64, pub index: usize }
+
+pub linear struct Loader {
+    pub id: u64,
+    pub modules: LinearVec[Module],
+    pub dirs: LinearVec[Folder],
+    pub gates: Vec[Gate], bindings: LinearVec[Binding],
+    pub cookie: u64
+}
+
+fn same_name(n: Slice[u8], s: Slice[u8], ext: bool) -> bool {
+    var p = 0usize;
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if c < 128 {
+            if p >= n.len() || n[p] != ascii_to_lower(c) { return false; }
+            p += 1;
+        } else {
+            if p + 2 > n.len() || n[p] != (192 | (c >> 6)) || n[p + 1] != (128 | (c & 63)) { return false; }
+            p += 2;
+        }
+    }
+    return if ext { eq(n[p..], ".dll") } else { n.len() == p };
+}
+
+impl Loader {
+    pub fn new(id: u64) -> Loader {
+        return Loader { id: id, modules: LinearVec::[Module].new(), dirs: LinearVec::[Folder].new(), gates: Vec::[Gate].new(), bindings: LinearVec::[Binding].new(), cookie: 256 };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Loader { id: _, modules, dirs, gates, bindings, cookie: _ } = move self;
+        (move modules).dispose();
+        (move dirs).dispose();
+        (move gates).dispose();
+        (move bindings).dispose();
+    }
+
+    pub fn retire(inout self, pid: u64) can(Alloc) {
+        var i = self.modules.len();
+        while i > 0 {
+            i -= 1;
+            if self.modules.at[i].meta.pid == pid {
+                if let Some(m) = self.modules.remove(i) {
+                    (move m).dispose();
+                }
+            }
+        }
+        i = self.dirs.len();
+        while i > 0 {
+            i -= 1;
+            if self.dirs.at[i].pid == pid {
+                if let Some(f) = self.dirs.remove(i) {
+                    (move f).dispose();
+                }
+            }
+        }
+        i = self.bindings.len();
+        while i > 0 {
+            i -= 1;
+            if self.bindings.at[i].pid == pid {
+                if let Some(b) = self.bindings.remove(i) {
+                    (move b).dispose();
+                }
+            }
+        }
+    }
+
+    pub fn named(self, pid: u64, raw: Slice[u8]) -> Option[usize] {
+        let s = leaf(raw);
+        let ext = s.len() != 0 && slice_find_byte(s, 46) == None;
+        for i in 0usize..self.modules.len() {
+            let m = self.modules.at[i].meta;
+            if m.pid != pid || m.state == DATA { continue; }
+            if same_name(self.modules.at[i].name.as_slice(), s, ext) { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn at(self, pid: u64, addr: u64) -> Option[usize] {
+        for i in 0usize..self.modules.len() {
+            let m = self.modules.at[i].meta;
+            if m.pid == pid && addr >= m.base && addr < m.end { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn add(inout self, pid: u64, dir: Slice[u8], cwd: Slice[u8]) -> Result[u64, u32] can(Alloc) {
+        let cookie = self.cookie;
+        try set_dir(inout self.dirs, pid, cookie, dir, cwd);
+        self.cookie = max(256u64, cookie +% 1);
+        return Ok(cookie);
+    }
+
+    pub fn begin(inout self, pid: u64, name: Slice[u8], caller: u64, flags: u32, inout addr: u64) -> Result[(), u32] can(Alloc) {
+        addr = 0;
+        let data = (flags & 0x63) != 0;
+        if let Some(i) = self.named(pid, name) {
+            if self.modules.at[i].available(caller) {
+                if self.modules.at[i].meta.state == LOADED {
+                    ensure(self.modules.at[i].meta.refs != u64.MAX, 8u32);
+                    self.modules.at[i].meta.refs += 1;
+                }
+                addr = self.modules.at[i].meta.base;
+                return Ok(());
+            }
+            ensure(data, 126u32);
+        }
+        if !data {
+            let m = try Module.new(pid, name);
+            try self.modules.push_or_dispose(move m) else |e| return Err(OOM);
+        }
+        return Ok(());
+    }
+
+    pub fn forget(inout self, i: usize) can(Alloc) {
+        if let Some(m) = self.modules.remove(i) {
+            if m.scope != 0 {
+                let r = remove_dir(inout self.dirs, m.meta.pid, m.scope);
+            }
+            (move m).dispose();
+        }
+    }
+
+    pub fn fail(inout self, pid: u64, name: Slice[u8]) -> u32 can(Alloc) {
+        let i = match self.named(pid, name) { Some(n) => n, None => return 126 };
+        if self.modules.at[i].meta.state == ATTACHING {
+            self.forget(i);
+            return 1114;
+        }
+        if self.modules.at[i].meta.state == LOADING {
+            let cookie = self.modules.at[i].scope;
+            if cookie != 0 {
+                let r = remove_dir(inout self.dirs, pid, cookie);
+                self.modules.at[i].scope = 0;
+            }
+            self.modules.at[i].meta.state = ABSENT;
+        }
+        return 126;
+    }
+
+    pub fn bind(inout self, pid: u64, dll: Slice[u8], name: Slice[u8], num: usize, value: u64) -> Result[(), u32] can(Alloc) {
+        var a = Vec::[u8].new();
+        try append(inout a, canonical(dll)) else |e| {
+            (move a).dispose();
+            return Err(e);
+        };
+        var b = Vec::[u8].new();
+        try append(inout b, name) else |e| {
+            (move a).dispose();
+            (move b).dispose();
+            return Err(e);
+        };
+        try self.bindings.push_or_dispose(Binding { pid: pid, dll: move a, name: move b, num: num, value: value }) else |e| return Err(OOM);
+        return Ok(());
+    }
+
+    pub fn host(self, pid: u64, dll: Slice[u8], name: Slice[u8], num: usize) -> Option[u64] {
+        let k = canonical(dll);
+        let ord = ordinal(k, num);
+        let fwd = forwarded(dll, name);
+        var i = self.bindings.len();
+        while i != 0 { i -= 1;
+            if self.bindings.at[i].pid != pid { continue; }
+            if let Some(v) = self.bindings.at[i].target(k, name, num, ord, fwd) { return Some(v); }
+        }
+        return None;
+    }
+
+    pub fn resolve(self, pid: u64, teb: u64, dll: Slice[u8], name: Slice[u8], num: usize, depth: usize) -> Result[u64, u32] {
+        if contract(dll) {
+            if let Some(i) = self.named(pid, "ucrtbase.dll") {
+                if self.modules.at[i].available(teb) {
+                    if let Ok(value) = self.proc(i, teb, name, num, depth + 1) { return Ok(value); }
+                }
+            }
+            ensure(num > 65535, MISSING);
+        }
+        if let Some(v) = self.host(pid, dll, name, num) { return Ok(v); }
+        ensure(!contract(dll) && !(num > 65535 && native(dll)), MISSING);
+        let i = match self.named(pid, dll) { Some(n) => n, None => return Err(MISSING) };
+        ensure(self.modules.at[i].available(teb), MISSING);
+        return self.proc(i, teb, name, num, depth + 1);
+    }
+
+    pub fn proc(self, i: usize, teb: u64, name: Slice[u8], num: usize, depth: usize) -> Result[u64, u32] {
+        ensure(depth <= 8, MISSING);
+        let m = self.modules.at[i].meta;
+        let t = try self.modules.at[i].symbol(name, num);
+        if !t.forward { return Ok(m.base + (t.rva as u64)); }
+        return self.follow(m.pid, teb, self.modules.at[i].strings.as_slice(), t.rva, depth);
+    }
+
+    fn follow(self, pid: u64, teb: u64, strings: Slice[u8], offset: usize, depth: usize) -> Result[u64, u32] {
+        let dll = try z(strings, offset);
+        ensure(dll.len() != 0, MISSING);
+        let s = try z(strings, offset + dll.len() + 1);
+        if s.len() > 0 && s[0] == 35 {
+            var p = 1usize;
+            if p < s.len() && s[p] == 43 { p += 1; }
+            ensure(p < s.len(), MISSING);
+            var n = 0usize;
+            while p < s.len() {
+                ensure(s[p] >= 48 && s[p] <= 57, MISSING);
+                n = n * 10 + (s[p] as usize) - 48;
+                ensure(n <= 65535, MISSING);
+                p += 1;
+            }
+            return self.resolve(pid, teb, dll, "", n, depth + 1);
+        }
+        return self.resolve(pid, teb, dll, s, usize.MAX, depth + 1);
+    }
+
+    pub fn link(self, pid: u64, teb: u64, pe: Pe, b: MutSlice[u8], r: WpeRange, bound_dir: WpeRange, delay: bool, data: bool) -> Result[(), u32] can(Alloc) {
+        var rows = Vec::[WpeThunk].new();
+        defer (move rows).dispose();
+        var desc = Vec::[WpeThunk].new();
+        defer (move desc).dispose();
+        try decode_rows(pe, b[..], r, true, delay, true, inout rows, inout desc);
+        var values = Vec::[u64].new();
+        defer (move values).dispose();
+        for j in 0usize..rows.len() {
+            let t = rows.as_slice()[j];
+            var v = 0u64;
+            if !data {
+                let dll = try z(b[..], t.dll);
+                if t.name == usize.MAX {
+                    let stamp = d(b[..], r.at + t.descriptor * 20 + 4);
+                    let va = q(b[..], t.iat + t.index * 8);
+                    v = try self.prebound(pid, teb, dll, stamp, bound_dir, b[..], va);
+                } else {
+                    let name = if t.ordinal > 65535 { try z(b[..], t.name) } else { "" };
+                    v = try self.resolve(pid, teb, dll, name, t.ordinal, 0);
+                }
+            }
+            try values.push(v) else |e| return Err(OOM);
+        }
+        for j in 0usize..rows.len() {
+            let t = rows.as_slice()[j];
+            put(b, t.iat + t.index * 8, 8, values.as_slice()[j]);
+        }
+        return Ok(());
+    }
+}
+
+impl Loader {
+    fn populate(
+        self,
+        inout m: Module,
+        raw: Slice[u8],
+        path: Slice[u8],
+        base: u64,
+        caller: u64,
+        main: bool,
+        data: bool,
+        inout out: WpeBuf
+    ) -> Result[(), u32] can(Alloc) {
+        var dir = Directory.new();
+        defer (move dir).dispose();
+        let p = try dir.scan(raw);
+        let pid = m.meta.pid;
+        let size = ((p.h.size + 4095) / 4096) * 4096;
+        ensure(base != 0 && size <= 0x40000000 && base <= u64.MAX - (size as u64), BOUNDS);
+        let end = base + (size as u64);
+        var slot = 1usize;
+        for j in 0usize..self.modules.len() {
+            let prev = self.modules.at[j].meta;
+            if prev.pid != pid || prev.base == 0 { continue; }
+            ensure(prev.end <= base || prev.base >= end, INVALID);
+            ensure(!main || !prev.main, INVALID);
+            if prev.slot != usize.MAX { slot = max(slot, prev.slot + 1); }
+        }
+        if main { slot = 0; }
+        ensure(slot <= 0xffffffff, BOUNDS);
+        let b = try out.space(p.h.size);
+        let entry = try prepare(p, raw, base, b);
+        try self.link(pid, caller, p, b, p.directory(raw, 1), p.directory(raw, 11), false, data);
+        let r = p.directory(raw, 9);
+        if r.size != 0 {
+            let t = try tls(b[..], r, base);
+            ensure(executable(p, raw, b[..], base, t), INVALID);
+            try append(inout m.template, b[t.raw..t.raw + t.size]);
+            try append(inout m.calls, b[t.callbacks..t.callbacks + t.count * 8]);
+            m.meta.slot = slot;
+            m.meta.fill = t.fill;
+            m.meta.raw = t.size;
+            m.meta.callbacks = t.count;
+            put(b, (t.index - base) as usize, 4, slot as u64);
+        }
+        try m.remember(p, raw, dir);
+        try append(inout m.path, path);
+        let pdata = p.directory(raw, 3);
+        m.meta.pdata = pdata.at;
+        m.meta.pdata_size = pdata.size;
+        m.meta.base = base;
+        m.meta.end = end;
+        m.meta.entry = entry;
+        m.meta.main = main;
+        m.meta.pinned = main;
+        m.meta.dll = (p.h.flags & 0x2000) != 0;
+        m.meta.teb = caller;
+        m.meta.preferred = p.h.base;
+        m.meta.timestamp = d(raw, d(raw, 60) + 8);
+        m.meta.attached = main;
+        m.meta.state = if data { DATA } else if caller != 0 && !main { ATTACHING } else { LOADED };
+        return Ok(());
+    }
+
+    pub fn stage(
+        inout self,
+        pid: u64,
+        name: Slice[u8],
+        path: Slice[u8],
+        file: Slice[u8],
+        base: u64,
+        caller: u64,
+        main: bool,
+        flags: u32,
+        inout out: WpeBuf
+    ) -> Result[(), u32] can(Alloc) {
+        let data = (flags & 0x63) != 0;
+        let idx = self.named(pid, name);
+        if !data {
+            if let Some(i) = idx {
+                ensure(self.modules.at[i].meta.state == LOADING, 126u32);
+            }
+        }
+        var m = try Module.new(pid, name);
+        try self.populate(inout m, file, path, base, caller, main, data, inout out) else |e| {
+            (move m).dispose();
+            return Err(e);
+        };
+        if !data {
+            if let Some(i) = idx {
+                if m.meta.state == ATTACHING {
+                    m.scope = self.modules.at[i].scope;
+                    self.modules.at[i].scope = 0;
+                }
+                self.forget(i);
+            }
+        }
+        try self.modules.push_or_dispose(move m) else |e| return Err(OOM);
+        return Ok(());
+    }
+
+    pub fn complete(inout self, pid: u64, base: u64, caller: u64, ok: bool) -> Result[(), u32] can(Alloc) {
+        let i = match self.at(pid, base) { Some(j) => j, None => return Err(126u32) };
+        let m = self.modules.at[i].meta;
+        ensure(m.base == base && !m.main && !m.attached && ((m.state == ATTACHING && caller == m.teb) || (m.state == LOADED && m.teb == 0 && caller != 0)), 87u32);
+        if !ok {
+            self.forget(i);
+            return Err(1114u32);
+        }
+        if self.modules.at[i].scope != 0 {
+            let removed = remove_dir(inout self.dirs, pid, self.modules.at[i].scope);
+            self.modules.at[i].scope = 0;
+        }
+        self.modules.at[i].meta.state = LOADED;
+        self.modules.at[i].meta.attached = true;
+        return Ok(());
+    }
+
+    pub fn release(inout self, pid: u64, base: u64, done: bool, inout pending: bool) -> Result[(), u32] can(Alloc) {
+        let i = match self.at(pid, base) { Some(j) => j, None => return Err(126u32) };
+        let m = self.modules.at[i].meta;
+        ensure(m.base == base, 87u32);
+        pending = false;
+        if done {
+            ensure(m.state == DETACHING, 87u32);
+            self.forget(i);
+            return Ok(());
+        }
+        ensure(m.state == LOADED || m.state == DATA, 87u32);
+        if m.pinned { return Ok(()); }
+        if m.refs > 1 {
+            self.modules.at[i].meta.refs -= 1;
+            return Ok(());
+        }
+        if m.attached && m.dll && (m.entry != 0 || m.callbacks != 0) {
+            self.modules.at[i].meta.state = DETACHING;
+            pending = true;
+        } else { self.forget(i); }
+        return Ok(());
+    }
+
+    pub fn gate(inout self, base: u64, target: u64, inout out: WpeBuf) -> Result[u64, u32] can(Alloc) {
+        ensure(base % 65536 == 0 && base <= u64.MAX - 65535, BOUNDS);
+        let b = try out.space(65536);
+        var n = 0usize;
+        for i in 0usize..self.gates.len() {
+            let g = self.gates.as_slice()[i];
+            if g.base == base {
+                if g.target == target {
+                    return Ok(base + 4096 + 8 * (g.index as u64)); } n += 1;
+            }
+        }
+        ensure(n < (0x8000 - 0x1000) / 8, BOUNDS);
+        try self.gates.push(Gate { base: base, target: target, index: n }) else |e| return Err(OOM);
+        put(b, 0x8000 + n * 8, 8, target);
+        return Ok(base + 4096 + 8 * (n as u64));
+    }
+}
+
+impl Loader {
+    fn prebound(self, pid: u64, teb: u64, dll: Slice[u8], stamp: usize, r: WpeRange, b: Slice[u8], va: u64) -> Result[u64, u32] {
+        if stamp != 0xffffffff {
+            let i = match self.named(pid, dll) { Some(pos) => pos, None => return Err(MISSING) };
+            ensure(self.modules.at[i].available(teb), MISSING);
+            ensure(self.modules.at[i].contains_target(stamp, va), MISSING);
+            return Ok(va);
+        }
+        ensure(r.size != 0 && r.at <= b.len() && r.size <= b.len() - r.at, BOUNDS);
+        let table = b[r.at..r.at + r.size];
+        var idx = 0usize;
+        while idx < table.len() / 8 {
+            let p = idx * 8;
+            if q(table, p) == 0 { break; }
+            if slice_eq_ascii_ci(try z(table, w(table, p + 4)), dll) {
+                return self.bound_target(pid, teb, table, idx, va);
+            }
+            idx += 1 + w(table, p + 6);
+        }
+        return Err(MISSING);
+    }
+
+    // An old address can be reused only when the dependency and all forwarded
+    // libraries still occupy the expected images. A stale record needs a fresh lookup.
+    pub fn bound_target(self, pid: u64, caller: u64, table: Slice[u8], idx: usize, va: u64) -> Result[u64, u32] {
+        let root = try bound(table, idx);
+        ensure(root.parent == usize.MAX, INVALID);
+        var found = false;
+        for j in 0usize..(root.children + 1) {
+            let p = (idx + j) * 8;
+            let name = try z(table, w(table, p + 4));
+            let i = match self.named(pid, name) { Some(n) => n, None => return Err(MISSING) };
+            let m = self.modules.at[i].meta;
+            ensure(self.modules.at[i].available(caller) && m.preferred == m.base && m.timestamp == d(table, p), MISSING);
+            if self.modules.at[i].contains_target(m.timestamp, va) { found = true; }
+        }
+        ensure(found, MISSING);
+        return Ok(va);
+    }
+
+    pub fn worker_callback(self, pid: u64, reason: u32, index: usize, inout base: u64) -> Result[u64, u32] {
+        ensure(reason == 0 || reason == 2 || reason == 3, 87u32);
+        let reverse = reason != 2;
+        var n = index;
+        for k in 0usize..self.modules.len() {
+            let i = if reverse { self.modules.len() - 1 - k } else { k };
+            let m = self.modules.at[i].meta;
+            if m.pid != pid || m.state == DATA || m.state == DETACHING { continue; }
+            if n < m.callbacks {
+                base = m.base;
+                let j = if reverse { m.callbacks - 1 - n } else { n };
+                return Ok(q(self.modules.at[i].calls.as_slice(), 8 * j));
+            }
+            n -= m.callbacks;
+        }
+        return Err(MISSING);
+    }
+}

@@ -1,6 +1,6 @@
 //! Workspace launch routing, independent of application or surface lifetime.
-use alloc::{string::String, vec::Vec};
 use crate::{Error, groups::GroupId, tiling::Zone};
+use alloc::{string::String, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Workspace {
@@ -19,48 +19,80 @@ pub struct Rule {
     pub zone: Option<Zone>,
 }
 
-#[derive(Clone, Default)]
-pub struct LaunchRules(Vec<Rule>);
+use crate::dwm_ffi::{self as ffi, Place, Route};
 
-fn relative_path(path: &str) -> bool {
-    path.len() <= 4096 && !path.chars().any(char::is_control)
-        && path.split('/').all(|segment| !matches!(segment, "" | "." | ".."))
+// A standalone table can describe workspaces outside the current layout.
+// Each source uses one local workspace. The route indexes the borrowed rule.
+#[derive(Default)]
+pub struct LaunchRules {
+    rules: Vec<Rule>,
+    sources: Vec<(Workspace, ffi::Owner)>,
 }
-
+impl Clone for LaunchRules {
+    fn clone(&self) -> Self {
+        let mut copy = Self::default();
+        for r in &self.rules {
+            copy.set(r.clone()).expect("copy rule")
+        }
+        copy
+    }
+}
+const LOCAL: Place = Place { output: 0, slot: 1 };
 impl LaunchRules {
+    fn source(&self, from: Workspace) -> Option<u64> {
+        self.sources.iter().find(|p| p.0 == from).map(|p| p.1.0)
+    }
     pub fn set(&mut self, rule: Rule) -> Result<(), Error> {
-        let app = rule.app.as_str();
-        let valid_app = app == "media" || (app.len() <= 255 && app.strip_suffix(".desktop")
-            .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.chars().any(char::is_control)));
-        if !valid_app || rule.from.slot == 0 || rule.to.slot == 0
-            || rule.directory.as_deref().is_some_and(|dir| !relative_path(dir))
-            || rule.media_type.as_deref().is_some_and(|ty| ty.len() > 64
-                || !ty.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                || !ty.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')) {
+        if rule.from.slot == 0 || rule.to.slot == 0 {
             return Err(Error::InvalidNode);
         }
-        let existing = self.0.iter().position(|r| r.from == rule.from && r.app == rule.app
-            && r.directory == rule.directory && r.media_type == rule.media_type);
-        if let Some(index) = existing {
-            self.0.remove(index);
-        } else {
-            if self.0.len() >= 1024 { return Err(Error::NoSpace); }
-            self.0.try_reserve(1).map_err(|_| Error::NoSpace)?;
+        let index = self
+            .rules
+            .iter()
+            .position(|r| {
+                r.from == rule.from
+                    && r.app == rule.app
+                    && r.directory == rule.directory
+                    && r.media_type == rule.media_type
+            })
+            .unwrap_or(self.rules.len());
+        if index == self.rules.len() {
+            if index >= 1024 {
+                return Err(Error::NoSpace);
+            }
+            self.rules.try_reserve(1).map_err(|_| Error::NoSpace)?;
         }
-        self.0.push(rule);
+        let route = Route {
+            to: LOCAL,
+            group: index as u64 + 1,
+            zone: 0,
+        };
+        if let Some(h) = self.source(rule.from) {
+            crate::valid(ffi::rule(h, LOCAL, &rule, route))?;
+        } else {
+            self.sources.try_reserve(1).map_err(|_| Error::NoSpace)?;
+            let h = ffi::Owner::new(1, 1, 1)?;
+            crate::valid(ffi::rule(h.0, LOCAL, &rule, route))?;
+            self.sources.push((rule.from, h));
+        }
+        if index == self.rules.len() {
+            self.rules.push(rule)
+        } else {
+            self.rules[index] = rule
+        }
         Ok(())
     }
-
-    pub fn resolve(&self, from: Workspace, app: &str, path: Option<&str>, media_type: Option<&str>) -> Option<&Rule> {
-        if path.is_some_and(|p| !p.is_empty() && !relative_path(p)) { return None; }
-        self.0.iter().filter(|r| r.from == from && r.app == app
-            && r.media_type.as_deref().is_none_or(|ty| Some(ty) == media_type)
-            && r.directory.as_deref().is_none_or(|dir| path.is_some_and(|p|
-                p == dir || p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')))))
-            .max_by_key(|r| (r.directory.as_ref().map_or(0, String::len), r.media_type.is_some()))
+    pub fn resolve(
+        &self,
+        from: Workspace,
+        app: &str,
+        path: Option<&str>,
+        media_type: Option<&str>,
+    ) -> Option<&Rule> {
+        let route = ffi::resolve(self.source(from)?, LOCAL, app, path, media_type);
+        self.rules.get(route.group.checked_sub(1)? as usize)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,12 +100,29 @@ mod tests {
     fn directory_components_and_type_determine_precedence() {
         let from = Workspace { output: 0, slot: 1 };
         let mut rules = LaunchRules::default();
-        for (dir, ty, slot) in [(None, None, 2), (Some("docs"), None, 3),
-            (Some("docs"), Some("pdf"), 4), (Some("docs/manuals"), None, 5)] {
-            rules.set(Rule { from, app: "media".into(), directory: dir.map(String::from),
-                media_type: ty.map(String::from), to: Workspace { output: 1, slot }, group: None, zone: None }).unwrap();
+        for (dir, ty, slot) in [
+            (None, None, 2),
+            (Some("docs"), None, 3),
+            (Some("docs"), Some("pdf"), 4),
+            (Some("docs/manuals"), None, 5),
+        ] {
+            rules
+                .set(Rule {
+                    from,
+                    app: "media".into(),
+                    directory: dir.map(String::from),
+                    media_type: ty.map(String::from),
+                    to: Workspace { output: 1, slot },
+                    group: None,
+                    zone: None,
+                })
+                .unwrap();
         }
-        let slot = |path| rules.resolve(from, "media", Some(path), Some("pdf")).map(|r| r.to.slot);
+        let slot = |path| {
+            rules
+                .resolve(from, "media", Some(path), Some("pdf"))
+                .map(|r| r.to.slot)
+        };
         assert_eq!(slot("docs/manuals/a.pdf"), Some(5));
         assert_eq!(slot("docs/a.pdf"), Some(4));
         assert_eq!(slot("docs-old/a.pdf"), Some(2));
@@ -84,39 +133,38 @@ mod tests {
 impl crate::Desktop {
     pub fn set_launch_rule(&mut self, rule: Rule) -> Result<(), Error> {
         for workspace in [rule.from, rule.to] {
-            if workspace.output >= self.outputs.outputs().len() || workspace.slot > self.workspace_count(workspace.output) {
+            if workspace.output >= self.outputs.outputs().len()
+                || workspace.slot > self.workspace_count(workspace.output)
+            {
                 return Err(Error::InvalidNode);
             }
         }
-        self.launch_rules.set(rule)
+        self.rules.set(rule)
     }
 
-    pub fn launch_rule(&self, from: Workspace, app: &str, path: Option<&str>, media_type: Option<&str>) -> Option<&Rule> {
-        self.launch_rules.resolve(from, app, path, media_type)
+    pub fn launch_rule(
+        &self,
+        from: Workspace,
+        app: &str,
+        path: Option<&str>,
+        media_type: Option<&str>,
+    ) -> Option<&Rule> {
+        self.rules.resolve(from, app, path, media_type)
     }
 
-    pub fn route_launched_window(&mut self, window: crate::WindowId, rule: &Rule) -> Result<(), Error> {
-        let mut candidate = self.clone();
-        let group = candidate.window_group(window).ok_or(Error::InvalidNode)?;
-        if group.tabs().len() > 1 && Some(group.id) != rule.group {
-            candidate.detach_group_tab(window)?;
-        }
-        let source = candidate.window_group(window).ok_or(Error::InvalidNode)?.id;
-        candidate.switch_workspace(rule.to.output, rule.to.slot)?;
-        candidate.transfer_group(source, rule.to.output, rule.to.slot)?;
-        if let Some(target) = rule.group.and_then(|id| candidate.input_window_ids().find(|&w|
-            candidate.window_group(w).is_some_and(|group| group.id == id) &&
-            candidate.input_bounds(w).is_some_and(|r| candidate.outputs.for_rect(r) == rule.to.output))) {
-            if candidate.window_group(target).map(|g| g.id) != candidate.window_group(window).map(|g| g.id) {
-                candidate.merge_groups(window, target)?;
-            }
-        }
-        candidate.select_group_tab(window)?;
-        if let Some(zone) = rule.zone.filter(|_| candidate.workspace_opening(rule.to.output, rule.to.slot) == crate::tiling::Opening::Floating) {
-            let area = crate::shell::work_area(candidate.outputs.outputs()[rule.to.output])?;
-            candidate.set_bounds(window, zone.bounds(area, 8).ok_or(Error::InvalidNode)?)?;
-        }
-        *self = candidate;
-        Ok(())
+    pub fn route_launched_window(
+        &mut self,
+        window: crate::WindowId,
+        rule: &Rule,
+    ) -> Result<(), Error> {
+        let route = Route {
+            to: Place {
+                output: rule.to.output,
+                slot: rule.to.slot,
+            },
+            group: rule.group.map_or(0, |g| g.0),
+            zone: rule.zone.map_or(0, |z| z as u32 + 1),
+        };
+        self.edit(|h| crate::valid(ffi::dwm_route(h, window.raw(), route)))
     }
 }

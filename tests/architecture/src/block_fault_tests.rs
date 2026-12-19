@@ -30,9 +30,8 @@ fn diagnostic_runtime_selections_reach_their_observers() {
     let local = parse(b"local-desktop\n");
     local.activate_browser_profile();
     assert!(!verbose_diagnostics());
-    assert!(!BrowserProfile::owner_probe());
-    parse(b"speedometer\n").activate_browser_profile();
-    assert!(BrowserProfile::speedometer());
+    parse(b"derpbird-engine\n").activate_browser_profile();
+    assert!(BrowserProfile::DerpBirdEngine.selected());
     assert!(verbose_diagnostics());
     select_boot_diagnostic(parse(b"smp-memory\n"));
     assert!(matches!(selected(),Diagnostic::SmpMemory));
@@ -45,7 +44,7 @@ fn diagnostic_runtime_selections_reach_their_observers() {
     enable_scanout_verification();
     assert!(scanout_verification_requested());
     for (name,expected) in [(b"cxx-ext4\n".as_slice(),Program::Sqlite),
-                            (b"profile-ext4\n",Program::Profile),(b"git-ext4\n",Program::Git)] {
+                            (b"profile-ext4\n",Program::Profile)] {
         assert!(parse(name)==Diagnostic::Program(expected));
     }
 }

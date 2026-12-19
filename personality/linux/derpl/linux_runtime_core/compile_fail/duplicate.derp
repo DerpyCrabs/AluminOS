@@ -1,0 +1,6 @@
+import abi_pack.{ Frame };
+
+// DL3102
+fn duplicate(own frame: Frame) -> (Frame, Frame) {
+    return (move frame, move frame);
+}

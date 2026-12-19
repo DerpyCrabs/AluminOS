@@ -1,0 +1,320 @@
+import wire.{ WatResult, ok, pair, err, need, read, put, word, clear, text, copy, wide };
+import state.{ CONTROLS, DISABLED, TIMER, POWER, NOTICE, DEVSET, PAD, INPUT, REQUEST, WIDTH, create, lookup, drop_slot };
+
+@export("C")
+pub fn wat_timer_caps(out: MutSlice[u8]) -> u32 {
+    if out.len() < 8 { return 97; }
+    word(out, 0, 1); word(out, 4, 1000000); return 0;
+}
+@export("C")
+pub fn wat_period(a: MutSlice[u64], ms: u32, begin: bool) -> WatResult {
+    if ms == 0 || ms > 1000000 { return err(97); }
+    var i = lookup(a, TIMER, ms as u64, false);
+    var refs = 0u64;
+    if begin {
+        if i == 0 { i = create(a, TIMER, ms as u64); if i == 0 { return err(97); } }
+        if a[i + 3] >= 0xffffffff { return err(97); }
+        a[i + 3] += 1; refs = a[i + 3];
+    } else {
+        if i == 0 || a[i + 3] == 0 { return err(97); }
+        a[i + 3] -= 1; refs = a[i + 3];
+        if refs == 0 { drop_slot(a, i); }
+    }
+    var p = 1usize; var active = 0u64;
+    while p + WIDTH <= a.len() {
+        if a[p] != 0 && a[p + 1] == TIMER && (active == 0 || a[p + 2] < active) { active = a[p + 2]; }
+        p += WIDTH;
+    }
+    return pair(active, refs);
+}
+@export("C")
+pub fn wat_power_status(out: MutSlice[u8]) -> WatResult {
+    if out.len() < 12 { return need(12, 122); }
+    word(out, 0, 0xff8001); put(out, 4, 8, u64.MAX); return ok(12);
+}
+@export("C")
+pub fn wat_execution_state(a: MutSlice[u64], tid: u64, flags: u32) -> WatResult {
+    if tid == 0 || (flags & 0x7fffffbc) != 0 || (flags & 0x80000040) == 64 { return err(87); }
+    var i = lookup(a, POWER, tid, false);
+    let old = if i == 0 { 0x80000000u64 } else { a[i + 3] };
+    if (flags & 0x80000000) != 0 {
+        if flags == 0x80000000 { if i != 0 { drop_slot(a, i); } }
+        else {
+            if i == 0 { i = create(a, POWER, tid); if i == 0 { return err(8); } }
+            a[i + 3] = flags as u64;
+        }
+    }
+    return ok(old);
+}
+// Create, set, clear or close a power request. Counts are per request type.
+@export("C")
+pub fn wat_power_request(a: MutSlice[u64], id: u64, op: u32, kind: u32) -> WatResult {
+    if op == 0 {
+        let j = create(a, REQUEST, 0); if j == 0 { return err(8); }
+        return ok(a[j]);
+    }
+    let i = lookup(a, REQUEST, id, true);
+    if i == 0 { return err(6); }
+    if op == 3 { drop_slot(a, i); return ok(0); }
+    if kind > 3 || op > 2 { return err(87); }
+    let p = i + 3 + kind as usize;
+    if op == 1 { if a[p] == u64.MAX { return err(8); } a[p] += 1; }
+    else { if a[p] == 0 { return err(87); } a[p] -= 1; }
+    return ok(a[p]);
+}
+// Flags 0 and 1 designate window and service handles, 2 a callback, 3 CM.
+@export("C")
+pub fn wat_notification(a: MutSlice[u64], flags: u32, target: u64, ctx: u64) -> WatResult {
+    if flags > 3 || target == 0 { return err(87); }
+    let i = create(a, NOTICE, flags as u64);
+    if i == 0 { return err(8); }
+    a[i + 3] = target; a[i + 4] = ctx; return ok(a[i]);
+}
+@export("C")
+pub fn wat_recipient(a: MutSlice[u64], id: u64, remove: bool) -> WatResult {
+    let i = lookup(a, NOTICE, id, true);
+    if i == 0 { return err(6); }
+    let r = pair(a[i + 3], a[i + 4]);
+    if remove { drop_slot(a, i); }
+    return r;
+}
+@export("C")
+pub fn wat_display_device(index: u32, child: bool, w: bool, out: MutSlice[u8]) -> WatResult {
+    if child || index != 0 { return err(259); }
+    let n = if w { 840usize } else { 424usize };
+    if out.len() < n { return need(n, 122); }
+    clear(out, n); word(out, 0, n as u32);
+    let _ = text("\\\\.\\DISPLAY1", w, out[4..]);
+    let _ = text("AluminOS Display", w, out[if w { 68usize } else { 36usize }..]);
+    word(out, if w { 324usize } else { 164usize }, 5);
+    return ok(n as u64);
+}
+@export("C")
+pub fn wat_display_mode(width: u32, height: u32, hz: u32, w: bool, out: MutSlice[u8]) -> WatResult {
+    if width == 0 || height == 0 || hz == 0 { return err(87); }
+    let d = if w { 32usize } else { 0usize };
+    let n = 156 + 2 * d;
+    if out.len() < n { return need(n, 122); }
+    clear(out, n); put(out, 36 + d, 2, n as u64); word(out, 40 + d, 0x005c0000);
+    word(out, 104 + 2 * d, 32); word(out, 108 + 2 * d, width); word(out, 112 + 2 * d, height); word(out, 120 + 2 * d, hz);
+    return ok(n as u64);
+}
+@export("C")
+pub fn wat_display_config(luid: u64, width: u32, height: u32, hz: u32, paths: MutSlice[u8], modes: MutSlice[u8]) -> WatResult {
+    if width == 0 || height == 0 || hz == 0 || width > 65535 || height > 65535 || hz > 65535 { return err(87); }
+    if paths.len() < 72 || modes.len() < 128 { return WatResult { value: 1, aux: 2, error: 122 }; }
+    clear(paths, 72); clear(modes, 128);
+    put(paths, 0, 8, luid); word(paths, 16, 1);
+    put(paths, 20, 8, luid); word(paths, 32, 1); word(paths, 36, 0xffffffff);
+    word(paths, 40, 1); word(paths, 44, 1); word(paths, 48, hz);
+    for p in 13usize..18usize { word(paths, p * 4, 1); }
+    word(modes, 0, 1); put(modes, 8, 8, luid);
+    word(modes, 16, width); word(modes, 20, height); word(modes, 24, 4);
+    word(modes, 64, 2); put(modes, 72, 8, luid);
+    put(modes, 80, 8, (width as u64) * (height as u64) * (hz as u64));
+    word(modes, 88, height * hz); word(modes, 92, 1); word(modes, 96, hz); word(modes, 100, 1);
+    word(modes, 104, width); word(modes, 108, height); word(modes, 112, width); word(modes, 116, height);
+    word(modes, 124, 1);
+    return pair(1, 2);
+}
+@export("C")
+pub fn wat_monitor(primary: u64, width: u32, height: u32, left: i32, top: i32, right: i32, bottom: i32, flags: u32) -> u64 {
+    if flags > 2 || width == 0 || height == 0 { return 0; }
+    if flags != 0 || (right > 0 && bottom > 0 && left < right && top < bottom && (left as i64) < (width as i64) && (top as i64) < (height as i64)) { return primary; }
+    return 0;
+}
+@export("C")
+pub fn wat_system_parameter(action: u32, width: u32, height: u32, out: MutSlice[u8]) -> WatResult {
+    if action == 0x30 {
+        if out.len() < 16 { return need(16, 122); }
+        clear(out, 8); word(out, 8, width); word(out, 12, height); return ok(16);
+    }
+    if action != 0x1000 && action != 0x100a && action != 0x1042 { return err(50); }
+    if out.len() < 4 { return need(4, 122); }
+    word(out, 0, 0); return ok(4);
+}
+// An empty update disconnects a controller. Equal samples keep the packet number.
+@export("C")
+pub fn wat_pad_update(a: MutSlice[u64], index: u32, sample: Slice[u8]) -> WatResult {
+    if index >= 4 || (sample.len() != 0 && sample.len() != 12) { return err(87); }
+    var i = lookup(a, PAD, index as u64, false);
+    if sample.len() == 0 { if i != 0 { drop_slot(a, i); } return ok(0); }
+    let lo = read(sample, 0, 8); let hi = read(sample, 8, 4);
+    if i == 0 {
+        i = create(a, PAD, index as u64); if i == 0 { return err(8); }
+        a[i + 3] = 1;
+    } else if a[i + 4] != lo || a[i + 5] != hi { a[i + 3] = ((a[i + 3] & 0xffffffff) + 1) & 0xffffffff; }
+    a[i + 4] = lo; a[i + 5] = hi; return ok(a[i + 3]);
+}
+// State, capabilities, battery, vibration, global enable, keystroke, current motor values.
+@export("C")
+pub fn wat_xinput(a: MutSlice[u64], index: u32, op: u32, arg: u32, out: MutSlice[u8]) -> WatResult {
+    if op > 6 { return err(87); }
+    let disabled = lookup(a, DISABLED, 0, false);
+    if op == 4 {
+        if arg == 0 && disabled == 0 && create(a, DISABLED, 0) == 0 { return err(8); }
+        if arg != 0 && disabled != 0 { drop_slot(a, disabled); }
+        return ok(0);
+    }
+    if index >= 4 { return err(87); }
+    let i = lookup(a, PAD, index as u64, false);
+    if i == 0 { return err(1167); }
+    if op == 3 { a[i + 6] = arg as u64; return ok(if disabled == 0 { a[i + 6] } else { 0u64 }); }
+    if op == 6 { return ok(if disabled == 0 { a[i + 6] } else { 0u64 }); }
+    if op == 5 { return err(4306); }
+    let n = if op == 0 { 16usize } else if op == 1 { 20usize } else { 2usize };
+    if out.len() < n { return need(n, 122); }
+    clear(out, n);
+    if op == 0 {
+        put(out, 0, 4, a[i + 3]);
+        if disabled == 0 { put(out, 4, 8, a[i + 4]); put(out, 12, 4, a[i + 5]); }
+    } else if op == 1 {
+        out[0] = 1; out[1] = 1; put(out, 4, 2, 0xf3ff);
+        for j in 6usize..20usize { out[j] = 255; }
+    } else { out[0] = 1; out[1] = 3; }
+    return ok(n as u64);
+}
+fn selected(mask: u32, index: u32) -> u32 {
+    var k = 0u32;
+    for j in 0u32..32u32 {
+        if (mask & (1u32 << j)) == 0 { continue; }
+        if k == index { return j + 1; }
+        k += 1;
+    }
+    return 0;
+}
+fn device_name(dev: u32) -> Slice[u8] {
+    return match dev { 1 => "AluminOS Mouse", 2 => "AluminOS Keyboard", 3 => "AluminOS Gamepad", 4 => "AluminOS Tablet", _ => "" };
+}
+fn device_path(dev: u32) -> Slice[u8] {
+    return match dev {
+        1 => "\\\\?\\HID#VID_0000&PID_0001#AluminOSMouse",
+        2 => "\\\\?\\HID#VID_0000&PID_0002#AluminOSKeyboard",
+        3 => "\\\\?\\HID#VID_0000&PID_0003#AluminOSGamepad",
+        4 => "\\\\?\\HID#VID_0000&PID_0004#AluminOSTablet",
+        _ => ""
+    };
+}
+@export("C")
+pub fn wat_direct_enum(mask: u32, index: u32, w: bool, out: MutSlice[u8]) -> WatResult {
+    let dev = selected(mask & 15, index);
+    if dev == 0 { return err(259); }
+    let n = if w { 1100usize } else { 580usize };
+    if out.len() < n { return need(n, 122); }
+    clear(out, n); word(out, 0, n as u32);
+    let ty = match dev { 1 => 18u32, 2 => 19u32, 3 => 21u32, _ => 28u32 };
+    let id = if dev == 1 { 0x6f1d2b60u32 } else if dev == 2 { 0x6f1d2b61u32 } else { 0x6f1d2b70u32 + dev };
+    for j in 0usize..2usize {
+        let p = 4 + 16 * j;
+        word(out, p, id); word(out, p + 4, 0x11cfd5a0); put(out, p + 8, 8, 0x000054534544c7bf);
+    }
+    word(out, 36, ty);
+    let _ = text(device_name(dev), w, out[40..]);
+    let p = if w { 560usize } else { 300usize };
+    let _ = text(device_name(dev), w, out[p..]);
+    return pair(n as u64, dev as u64);
+}
+// Create, acquire, unacquire, snapshot, close. Snapshot bytes use the selected device format.
+@export("C")
+pub fn wat_direct_input(a: MutSlice[u64], id: u64, op: u32, dev: u32, sample: Slice[u8], out: MutSlice[u8]) -> WatResult {
+    if op == 0 {
+        if dev < 1 || dev > 4 { return err(0x80070002); }
+        let j = create(a, INPUT, dev as u64); if j == 0 { return err(0x8007000e); }
+        return ok(a[j]);
+    }
+    let i = lookup(a, INPUT, id, true);
+    if i == 0 { return err(0x80070006); }
+    if op == 4 { drop_slot(a, i); return ok(0); }
+    if op == 1 || op == 2 {
+        let active = if op == 1 { 1u64 } else { 0u64 };
+        if a[i + 3] == active { return err(1); }
+        a[i + 3] = active; return ok(0);
+    }
+    if op != 3 { return err(0x80070057); }
+    if a[i + 3] == 0 { return err(0x8007000c); }
+    let n = sample.len();
+    let kind = a[i + 2];
+    if (kind == 1 && n != 16 && n != 20) || (kind == 2 && n != 256) || (kind == 3 && n != 80 && n != 272) || (kind == 4 && n != 24) || out.len() != n { return err(0x80070057); }
+    copy(out, 0, sample); return ok(n as u64);
+}
+@export("C")
+pub fn wat_wintab_packet(serial: u32, ms: u32, buttons: u32, x: u32, y: u32, pressure: u32, out: MutSlice[u8]) -> WatResult {
+    if out.len() < 24 { return need(24, 122); }
+    word(out, 0, ms); word(out, 4, serial); word(out, 8, buttons); word(out, 12, x); word(out, 16, y); word(out, 20, pressure); return ok(24);
+}
+@export("C")
+pub fn wat_hid_guid(out: MutSlice[u8]) -> WatResult {
+    if out.len() < 16 { return need(16, 122); }
+    put(out, 0, 8, 0x11cff16f4d1e55b2); put(out, 8, 8, 0x300000111100cb88); return ok(16);
+}
+// Open a snapshot, enumerate SP_DEVINFO_DATA or SP_DEVICE_INTERFACE_DATA, destroy.
+@export("C")
+pub fn wat_setup(a: MutSlice[u64], set: u64, op: u32, arg: u32, out: MutSlice[u8]) -> WatResult {
+    if op == 0 {
+        let j = create(a, DEVSET, (arg & 15) as u64); if j == 0 { return err(8); }
+        return ok(a[j]);
+    }
+    let i = lookup(a, DEVSET, set, true);
+    if i == 0 { return err(6); }
+    if op == 3 { drop_slot(a, i); return ok(1); }
+    if op > 3 { return err(87); }
+    let d = selected(a[i + 2] as u32, arg);
+    if d == 0 { return err(259); }
+    if out.len() < 32 { return need(32, 122); }
+    clear(out, 32); word(out, 0, 32);
+    if op == 1 {
+        put(out, 4, 8, 0x11d074d3745a17a0); put(out, 12, 8, 0xda570fc9a000feb6);
+        word(out, 20, d);
+    } else { let _ = wat_hid_guid(out[4..]); word(out, 20, 1); }
+    put(out, 24, 8, d as u64); return pair(32, d as u64);
+}
+@export("C")
+pub fn wat_device_detail(a: MutSlice[u64], set: u64, dev: u32, w: bool, out: MutSlice[u8]) -> WatResult {
+    let i = lookup(a, DEVSET, set, true);
+    if i == 0 { return err(6); }
+    if dev < 1 || dev > 4 || (a[i + 2] & (1u64 << (dev - 1))) == 0 { return err(259); }
+    let s = device_path(dev); let n = 4 + (s.len() + 1) * (if w { 2usize } else { 1usize });
+    if out.len() < n { return need(n, 122); }
+    word(out, 0, 8); let _ = text(s, w, out[4..]); return ok(n as u64);
+}
+// CM status, instance ID, friendly name, HID attributes, first child and sibling.
+@export("C")
+pub fn wat_device_property(mask: u32, dev: u32, op: u32, out: MutSlice[u8]) -> WatResult {
+    if op == 4 && dev == 0 {
+        let first = selected(mask & 15, 0);
+        return if first == 0 { err(13) } else { ok(first as u64) };
+    }
+    if dev < 1 || dev > 4 || (mask & (1u32 << (dev - 1))) == 0 { return err(13); }
+    if op == 5 {
+        let sibling = selected((mask & 15) >> dev, 0);
+        return if sibling == 0 { err(13) } else { ok((dev + sibling) as u64) };
+    }
+    if op == 0 { return pair(0x0a, 0); }
+    if op == 1 || op == 2 {
+        if op == 2 { return text(device_name(dev), true, out); }
+        let s = device_path(dev)[4..];
+        let r = text(s, true, out);
+        if r.error == 0 { for i in 0usize..s.len() { if s[i] == '#' { out[2 * i] = 92; } } }
+        return r;
+    }
+    if op != 3 { return err(87); }
+    if out.len() < 12 { return need(12, 122); }
+    clear(out, 12); word(out, 0, 12); put(out, 6, 2, dev as u64); put(out, 8, 2, 0x100);
+    return ok(12);
+}
+
+// Preserve previously registered control classes. Return the union and the new bits.
+@export("C")
+pub fn wat_common_controls(a: MutSlice[u64], init: Slice[u8]) -> WatResult {
+    if init.len() < 8 || read(init, 0, 4) != 8 { return err(87); }
+    let classes = read(init, 4, 4);
+    if classes > 0xffff { return err(87); }
+    var i = lookup(a, CONTROLS, 0, false);
+    if i == 0 {
+        i = create(a, CONTROLS, 0);
+        if i == 0 { return err(8); }
+    }
+    let added = classes & ~a[i + 3];
+    a[i + 3] |= classes;
+    return pair(a[i + 3], added);
+}

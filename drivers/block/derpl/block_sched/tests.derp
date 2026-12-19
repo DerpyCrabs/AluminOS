@@ -1,0 +1,340 @@
+import policy.{ BsRequest, OK, BUSY, BOUNDS, READ_ONLY, DEVICE, TIMEOUT, UNAVAILABLE, RESOURCES, INVALID,
+    READ, WRITE, FLUSH, DIRECT, FUA, DEMAND, SYNC, ASYNC, SPECULATIVE, MAX_QUEUED };
+import latency.{ bucket, upper };
+import scheduler.{ BsAction, BsCompletion };
+import c_abi.{ bs_profile, bs_open, bs_close, bs_stats, bs_policy, bs_read_depth, bs_set_class, bs_failure,
+    bs_activate, bs_check, bs_enqueue, bs_dispatch, bs_submitted, bs_timed, bs_complete };
+
+fn request(op: u32, sector: u64, n: u32) -> BsRequest {
+    return BsRequest { op: op, sector: sector, bytes: (n as u64) * 512u64, capacity: u64.MAX, max_transfer: 2048u32,
+        flush: true, direct: true, fua: true, ..default };
+}
+
+fn add(id: u64, base: usize, op: u32, sector: u64, n: u32, now: u64) can(Panic, LockLevel <= 2) {
+    assert_eq(bs_set_class(id, base), OK);
+    let r = request(op, sector, n);
+    assert_eq(bs_check(id, r), OK);
+    let a = bs_enqueue(id, r, now);
+    assert_eq(a.status, OK);
+    assert(a.slot < MAX_QUEUED);
+}
+
+fn accept(id: u64, a: BsAction, op: u32, sector: u64, eff: usize) -> BsAction can(Panic, LockLevel <= 2) {
+    assert_eq(a.status, OK);
+    assert(a.ticket != 0u64);
+    assert_eq(a.op, op);
+    assert_eq(a.sector, sector);
+    assert_eq(a.effective, eff);
+    return bs_submitted(id, a.ticket, OK);
+}
+
+fn end(a: BsAction) can(Panic) {
+    assert_eq(a.status, OK);
+    assert_eq(a.ticket, 0u64);
+}
+
+fn finish(id: u64, op: u32, sector: u64, n: u32, now: u64) can(Panic, LockLevel <= 2) {
+    let c = BsCompletion { kind: op, sector: sector, bytes: (n as u64) * 512u64 };
+    assert_eq(bs_complete(id, c, now), OK);
+}
+
+@test
+fn profiles_and_admission() can(Panic, LockLevel <= 2) {
+    assert_eq(bs_profile(0usize).total_tags, 1usize);
+    assert_eq(bs_profile(15usize).async_max, 7usize);
+    assert_eq(bs_profile(16usize).spec_max, 2usize);
+    assert_eq(bs_profile(47usize).sync_cap, 8usize);
+    assert_eq(bs_profile(48usize).spec_min, 4usize);
+    assert_eq(bs_profile(999usize).demand_reserve, 16usize);
+    let id = bs_open(bs_profile(64usize), 0u64);
+    assert_eq(bs_activate(id), OK);
+    assert_eq(bs_policy(id).sync_cap, 32usize);
+    assert_eq(bs_read_depth(id, 4usize), 64usize);
+    assert_eq(bs_read_depth(id, 80usize), 80usize);
+    assert_eq(bs_check(id, request(READ, u64.MAX, 1u32)), BOUNDS);
+    assert_eq(bs_check(id, request(READ, u64.MAX - 1u64, 1u32)), OK);
+    assert_eq(bs_check(id, request(READ, 0u64, 2049u32)), BOUNDS);
+    var r = request(FUA, 3u64, 0u32);
+    r.read_only = true;
+    r.fua = false;
+    assert_eq(bs_check(id, r), UNAVAILABLE);
+    r.fua = true;
+    assert_eq(bs_check(id, r), READ_ONLY);
+    r.read_only = false;
+    assert_eq(bs_check(id, r), BOUNDS);
+    r.bytes = 513u64;
+    assert_eq(bs_check(id, r), BOUNDS);
+    r.bytes = 512u64;
+    r.capacity = 3u64;
+    assert_eq(bs_check(id, r), BOUNDS);
+    assert_eq(bs_check(id, BsRequest { op: FLUSH, ..default }), UNAVAILABLE);
+    assert_eq(bs_check(id, BsRequest { op: DIRECT, ..default }), UNAVAILABLE);
+    assert_eq(bs_close(id, false), OK);
+}
+
+@test
+fn reservations_and_base_accounting() can(Panic, LockLevel <= 2) {
+    var p = bs_profile(32usize);
+    p.total_tags = 10usize;
+    let id = bs_open(p, 0u64);
+    for base in 1usize..4usize {
+        for j in 0u64..10u64 {
+            add(id, 4usize - base, READ, (base as u64) * 10u64 + j, 1u32, 0u64);
+        }
+        var a = bs_dispatch(id, 0u64);
+        while a.ticket != 0u64 { a = bs_submitted(id, a.ticket, OK); }
+        end(a);
+    }
+    let s = bs_stats(id);
+    assert_eq(s.live, 8usize);
+    assert_eq(s.submitted[ASYNC], 4u64);
+    assert_eq(s.submitted[SPECULATIVE], 2u64);
+    assert_eq(s.submitted[SYNC], 2u64);
+    add(id, DEMAND, READ, 0u64, 1u32, 0u64);
+    add(id, DEMAND, READ, 1u64, 1u32, 0u64);
+    let next = accept(id, bs_dispatch(id, 0u64), READ, 0u64, DEMAND);
+    end(accept(id, next, READ, 1u64, DEMAND));
+    assert_eq(bs_stats(id).peak_in_flight, 10usize);
+    assert_eq(bs_activate(id), BUSY);
+    assert_eq(bs_close(id, false), BUSY);
+    assert_eq(bs_close(id, true), OK);
+}
+
+@test
+fn one_level_aging_and_sequence_tie() can(Panic, LockLevel <= 2) {
+    var p = bs_profile(16usize);
+    p.async_max = 1usize;
+    p.spec_max = 0usize;
+    let id = bs_open(p, 0u64);
+    add(id, ASYNC, READ, 0u64, 1u32, 0u64);
+    add(id, ASYNC, READ, 1u64, 1u32, 0u64);
+    add(id, SPECULATIVE, READ, 2u64, 1u32, 0u64);
+    end(accept(id, bs_dispatch(id, 249999999u64), READ, 0u64, ASYNC));
+    add(id, SYNC, READ, 3u64, 1u32, 250000000u64);
+    let a = accept(id, bs_dispatch(id, 250000000u64), READ, 1u64, SYNC);
+    end(accept(id, a, READ, 3u64, SYNC));
+    finish(id, READ, 0u64, 1u32, 0u64);
+    end(bs_dispatch(id, 499999999u64));
+    end(accept(id, bs_dispatch(id, 500000000u64), READ, 2u64, ASYNC));
+    finish(id, READ, 2u64, 1u32, 0u64);
+    assert_eq(bs_stats(id).completed[SPECULATIVE], 1u64);
+    assert_eq(bs_stats(id).aging_promotions, 2u64);
+    assert_eq(bs_close(id, true), OK);
+}
+
+@test
+fn overlapping_ranges_and_fifo_dependencies() can(Panic, LockLevel <= 2) {
+    let id = bs_open(bs_profile(64usize), 0u64);
+    add(id, ASYNC, WRITE, 10u64, 4u32, 0u64);
+    add(id, SPECULATIVE, READ, 13u64, 2u32, 0u64);
+    add(id, DEMAND, FUA, 12u64, 3u32, 0u64);
+    add(id, SYNC, READ, 14u64, 1u32, 0u64);
+    add(id, DEMAND, READ, 15u64, 1u32, 0u64);
+    let a = accept(id, bs_dispatch(id, 0u64), READ, 15u64, DEMAND);
+    end(accept(id, a, WRITE, 10u64, ASYNC));
+    finish(id, WRITE, 10u64, 4u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), READ, 13u64, SPECULATIVE));
+    finish(id, READ, 13u64, 2u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), FUA, 12u64, DEMAND));
+    finish(id, WRITE, 12u64, 3u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), READ, 14u64, SYNC));
+    add(id, DEMAND, READ, 14u64, 1u32, 0u64);
+    end(bs_dispatch(id, 0u64));
+    assert_eq(bs_close(id, true), OK);
+}
+
+@test
+fn barriers_cover_earlier_writes_and_allow_reads() can(Panic, LockLevel <= 2) {
+    let id = bs_open(bs_profile(64usize), 0u64);
+    add(id, ASYNC, WRITE, 1u64, 1u32, 0u64);
+    add(id, SYNC, WRITE, 2u64, 1u32, 0u64);
+    add(id, SPECULATIVE, FLUSH, 0u64, 0u32, 0u64);
+    add(id, DEMAND, FLUSH, 0u64, 0u32, 0u64);
+    add(id, DEMAND, WRITE, 3u64, 1u32, 0u64);
+    let a = accept(id, bs_dispatch(id, 0u64), WRITE, 2u64, SYNC);
+    end(accept(id, a, WRITE, 1u64, ASYNC));
+    finish(id, WRITE, 1u64, 1u32, 0u64);
+    end(bs_dispatch(id, 0u64));
+    finish(id, WRITE, 2u64, 1u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), FLUSH, 0u64, SPECULATIVE));
+    add(id, DEMAND, READ, 4u64, 1u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), READ, 4u64, DEMAND));
+    finish(id, FLUSH, 0u64, 0u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), FLUSH, 0u64, DEMAND));
+    assert(bs_timed(id, BsCompletion { kind: FLUSH, ..default }));
+    finish(id, FLUSH, 0u64, 0u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), WRITE, 3u64, DEMAND));
+    finish(id, READ, 4u64, 1u32, 0u64);
+    finish(id, WRITE, 3u64, 1u32, 0u64);
+    assert_eq(bs_close(id, false), OK);
+}
+
+@test
+fn histogram_precision_window_rank_and_recovery() can(Panic, LockLevel <= 2) {
+    for i in 0usize..256usize {
+        assert_eq(bucket(upper(i)), i);
+        if i < 255usize { assert_eq(bucket(upper(i) + 1u64), i + 1usize); }
+    }
+    assert_eq(upper(bucket(600000u64)), 655359u64);
+    let id = bs_open(bs_profile(64usize), 0u64);
+    add(id, DEMAND, READ, 0u64, 129u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), READ, 0u64, DEMAND));
+    assert(!bs_timed(id, BsCompletion { kind: READ, bytes: 66048u64, ..default }));
+    finish(id, READ, 0u64, 129u32, 100000000u64);
+    assert_eq(bs_stats(id).limits.cap_reductions, 0u64);
+    for j in 0u64..100u64 {
+        let start = j * 1000000u64;
+        add(id, DEMAND, READ, j, 128u32, start);
+        end(accept(id, bs_dispatch(id, start), READ, j, DEMAND));
+        finish(id, READ, j, 128u32, start + (if j == 99u64 { 2000000u64 } else { 600000u64 }));
+    }
+    assert_eq(bs_stats(id).limits.last_demand_p99_ns, 655359u64);
+    assert_eq(bs_stats(id).limits.async_cap, 32usize);
+    add(id, DEMAND, FLUSH, 0u64, 0u32, 199000000u64);
+    end(accept(id, bs_dispatch(id, 199000000u64), FLUSH, 0u64, DEMAND));
+    finish(id, FLUSH, 0u64, 0u32, 201000000u64);
+    assert_eq(bs_stats(id).limits.async_cap, 16usize);
+    assert_eq(bs_stats(id).limits.spec_cap, 16usize);
+    assert_eq(bs_stats(id).limits.cap_reductions, 1u64);
+    add(id, DEMAND, READ, 0u64, 1u32, 301000000u64);
+    add(id, DEMAND, READ, 0u64, 1u32, 301000000u64);
+    end(accept(id, bs_dispatch(id, 301000000u64), READ, 0u64, DEMAND));
+    finish(id, READ, 0u64, 1u32, 301000001u64);
+    assert_eq(bs_stats(id).limits.cap_increases, 0u64);
+    end(accept(id, bs_dispatch(id, 401000001u64), READ, 0u64, DEMAND));
+    finish(id, READ, 0u64, 1u32, 401000002u64);
+    assert_eq(bs_stats(id).limits.cap_increases, 1u64);
+    assert_eq(bs_stats(id).limits.spec_cap, 17usize);
+    assert_eq(bs_close(id, false), OK);
+}
+
+@test
+fn idle_escape_and_backlog_cutoff() can(Panic, LockLevel <= 2) {
+    var p = bs_profile(16usize);
+    p.spec_max = 0usize;
+    let id = bs_open(p, 0u64);
+    add(id, SPECULATIVE, READ, 0u64, 1u32, 0u64);
+    let pass = accept(id, bs_dispatch(id, 0u64), READ, 0u64, SPECULATIVE);
+    end(pass);
+    assert(pass.live);
+    finish(id, READ, 0u64, 1u32, 1u64);
+    assert(!bs_dispatch(id, 1u64).live);
+    assert_eq(bs_close(id, true), OK);
+    let h = bs_open(bs_profile(32usize), 0u64);
+    add(h, DEMAND, READ, 0u64, 1u32, 0u64);
+    end(accept(h, bs_dispatch(h, 0u64), READ, 0u64, DEMAND));
+    for i in 0usize..9usize { add(h, DEMAND, READ, 0u64, 1u32, 0u64); }
+    add(h, SPECULATIVE, READ, 1u64, 1u32, 0u64);
+    end(bs_dispatch(h, 0u64));
+    finish(h, READ, 0u64, 1u32, 0u64);
+    let a = accept(h, bs_dispatch(h, 0u64), READ, 0u64, DEMAND);
+    end(accept(h, a, READ, 1u64, SPECULATIVE));
+    assert_eq(bs_close(h, true), OK);
+}
+
+@test
+fn bounded_scan_busy_budget_and_pending_limit() can(Panic, LockLevel <= 2) {
+    let id = bs_open(bs_profile(64usize), 0u64);
+    for i in 0u64..17u64 { add(id, DEMAND, READ, 0u64, 1u32, 0u64); }
+    add(id, DEMAND, READ, 1u64, 1u32, 0u64);
+    end(accept(id, bs_dispatch(id, 0u64), READ, 0u64, DEMAND));
+    finish(id, READ, 0u64, 1u32, 0u64);
+    let a = accept(id, bs_dispatch(id, 0u64), READ, 0u64, DEMAND);
+    end(accept(id, a, READ, 1u64, DEMAND));
+    for j in 17u64..256u64 { add(id, SYNC, WRITE, j, 1u32, 0u64); }
+    assert_eq(bs_enqueue(id, request(READ, 9u64, 1u32), 0u64).status, BUSY);
+    var b = bs_dispatch(id, 0u64);
+    for j in 17u64..26u64 {
+        assert_eq(b.sector, j);
+        b = bs_submitted(id, b.ticket, BUSY);
+    }
+    end(b);
+    assert_eq(bs_stats(id).queued, 254usize);
+    assert_eq(bs_dispatch(id, 0u64).sector, 17u64);
+    assert_eq(bs_close(id, true), OK);
+}
+
+@test
+fn direct_retry_tickets_and_failures() can(Panic, LockLevel <= 2) {
+    let id = bs_open(bs_profile(16usize), 0u64);
+    add(id, DEMAND, DIRECT, 7u64, 8u32, 0u64);
+    let a = bs_dispatch(id, 0u64);
+    assert_eq(a.op, DIRECT);
+    assert_eq(bs_dispatch(id, 0u64).status, BUSY);
+    assert_eq(bs_submitted(id, 0u64, OK).status, INVALID);
+    let b = bs_submitted(id, a.ticket, UNAVAILABLE);
+    assert(!a.reuse_class && b.reuse_class);
+    assert_eq(b.op, READ);
+    assert_eq(b.slot, a.slot);
+    assert_eq(bs_submitted(id, a.ticket, OK).status, INVALID);
+    assert_eq(bs_submitted(id, b.ticket, RESOURCES).status, RESOURCES);
+    assert_eq(bs_stats(id).failure, OK);
+    assert_eq(bs_stats(id).queued, 1usize);
+    end(accept(id, bs_dispatch(id, 1u64), READ, 7u64, DEMAND));
+    assert_eq(bs_complete(id, BsCompletion { kind: READ, sector: 7u64, bytes: 4097u64 }, 0u64), DEVICE);
+    assert_eq(bs_failure(id, TIMEOUT), DEVICE);
+    assert_eq(bs_stats(id).live, 1usize);
+    assert_eq(bs_close(id, true), OK);
+    let h = bs_open(bs_profile(16usize), 0u64);
+    add(h, ASYNC, WRITE, 0u64, 1u32, 0u64);
+    assert_eq(bs_submitted(h, bs_dispatch(h, 0u64).ticket, TIMEOUT).status, TIMEOUT);
+    assert_eq(bs_check(h, request(READ, 0u64, 0u32)), TIMEOUT);
+    assert_eq(bs_dispatch(h, 0u64).status, TIMEOUT);
+    assert_eq(bs_activate(h), TIMEOUT);
+    assert_eq(bs_close(h, true), OK);
+}
+
+@test
+fn isolated_pool_and_stale_handles() can(Panic, LockLevel <= 2) {
+    var ids = [0u64; 16];
+    for i in 0usize..16usize {
+        let id = bs_open(bs_profile(i + 1usize), 0u64);
+        assert(id != 0u64);
+        ids[i] = id;
+        add(id, SYNC, READ, i as u64, 1u32, 0u64);
+    }
+    assert_eq(bs_open(bs_profile(1usize), 0u64), 0u64);
+    for i in 0usize..16usize {
+        let id = ids[i];
+        assert_eq(bs_policy(id).total_tags, i + 1usize);
+        end(accept(id, bs_dispatch(id, 0u64), READ, i as u64, SYNC));
+        assert_eq(bs_stats(id).live, 1usize);
+        assert_eq(bs_close(id, true), OK);
+    }
+    let h = bs_open(bs_profile(1usize), 0u64);
+    assert_eq(bs_stats(ids[0usize]).status, INVALID);
+    assert_eq(bs_close(ids[0usize], true), INVALID);
+    assert_eq(bs_failure(h, BUSY), BUSY);
+    assert_eq(bs_close(h, false), BUSY);
+    assert_eq(bs_close(h, true), OK);
+}
+
+@test
+fn direct_busy_consumes_destination_and_preserves_range() can(Panic, LockLevel <= 2) {
+    let h = bs_open(bs_profile(4usize), 0u64);
+    add(h, DEMAND, DIRECT, 8u64, 8u32, 1u64);
+    let a = bs_dispatch(h, 1u64);
+    end(bs_submitted(h, a.ticket, BUSY));
+    let b = bs_dispatch(h, 2u64);
+    assert(!b.reuse_class);
+    assert_eq(a.slot, b.slot);
+    end(accept(h, b, READ, 8u64, DEMAND));
+    finish(h, READ, 8u64, 8u32, 1u64);
+    assert_eq(bs_close(h, false), OK);
+}
+
+@test
+fn sticky_commit_and_retryable_device_backpressure() can(Panic, LockLevel <= 2) {
+    let h = bs_open(bs_profile(2usize), 0u64);
+    add(h, DEMAND, WRITE, 0u64, 1u32, 1u64);
+    add(h, DEMAND, READ, 1u64, 1u32, 1u64);
+    let first = bs_dispatch(h, 1u64);
+    let second = bs_submitted(h, first.ticket, BUSY);
+    end(accept(h, second, READ, 1u64, DEMAND));
+    assert_eq(bs_stats(h).queued, 1usize);
+    assert_eq(bs_failure(h, RESOURCES), RESOURCES);
+    assert_eq(bs_failure(h, OK), RESOURCES);
+    assert_eq(bs_activate(h), RESOURCES);
+    assert_eq(bs_dispatch(h, 2u64).status, RESOURCES);
+    assert_eq(bs_close(h, true), OK);
+}

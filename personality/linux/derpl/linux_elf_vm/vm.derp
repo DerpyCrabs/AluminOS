@@ -1,0 +1,241 @@
+import std.alloc.ordered.{ OrderedMap };
+import uapi.{ EINVAL, ENOMEM, EACCES, EEXIST, EFAULT, EOVERFLOW, MAP_ANONYMOUS, MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_FIXED_NOREPLACE, PROT_WRITE, PROT_EXEC, MREMAP_FIXED, MREMAP_MAYMOVE };
+
+const MASK: u64 = 0xfffffffffffff000;
+const TOP: u64 = 0x800000000000;
+
+@repr(C)
+pub struct LevmBounds { pub low: u64, pub high: u64, pub brk_base: u64, pub brk_limit: u64 }
+@repr(C)
+pub struct LevmArea {
+    pub start: u64, pub end: u64, pub file: u64, pub offset: u64, pub prot: u32, pub flags: u32,
+}
+fn before(a: u64, b: u64) -> bool { return a < b; }
+fn aligned(x: u64) -> bool { return (x & 4095) == 0; }
+fn round(n: u64, err: i64) -> Result[u64, i64] {
+    ensure(n <= u64.MAX - 4095, err);
+    return Ok((n + 4095) & MASK);
+}
+fn protection(p: u32) -> Result[(), i64] {
+    ensure(p <= 7, EINVAL);
+    ensure((p & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC), EACCES);
+    return Ok(());
+}
+fn joins(a: LevmArea, b: LevmArea) -> bool {
+    return a.end == b.start && a.prot == b.prot && a.flags == b.flags && a.file == b.file &&
+    ((a.flags & MAP_ANONYMOUS) != 0 || a.offset + (a.end - a.start) == b.offset);
+}
+
+// Half-open, page-aligned disjoint intervals indexed by start. The break owns
+// its entire reservation independently of how much has been committed.
+pub linear struct Space {
+    pub pid: u64, bounds: LevmBounds, current: u64, first_free: u64,
+    areas: OrderedMap[u64, LevmArea],
+}
+impl Space {
+    pub fn new(pid: u64, b: LevmBounds) -> Result[Space, i64] {
+        ensure(b.low >= 4096 && b.low < b.high && b.high <= TOP && aligned(b.low) && aligned(b.high), EINVAL);
+        ensure(b.brk_base <= b.brk_limit && b.brk_limit <= TOP && aligned(b.brk_base) && aligned(b.brk_limit), EINVAL);
+        return Ok(Space { pid: pid, bounds: b, current: b.brk_base, first_free: b.low, areas: OrderedMap::[u64, LevmArea].new(before) });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Space { pid: _, bounds: _, current: _, first_free: _, areas } = move self;
+        (move areas).dispose();
+    }
+    pub fn brk(inout self, addr: u64) -> u64 {
+        if addr != 0 && addr >= self.bounds.brk_base && addr <= self.bounds.brk_limit { self.current = addr; }
+        return self.current;
+    }
+    pub fn count(self) -> usize { return self.areas.len(); }
+    pub fn at(self, i: usize) -> Option[LevmArea] {
+        let (_, v) = try self.areas.at_index(i);
+        return Some(v);
+    }
+    fn prior(self, addr: u64) -> Option[LevmArea] {
+        let i = self.areas.lower_bound(addr);
+        if i == 0 { return None; }
+        return self.at(i - 1);
+    }
+    fn next(self, addr: u64) -> Option[LevmArea] { return self.at(self.areas.lower_bound(addr)); }
+    pub fn find(self, addr: u64) -> Option[LevmArea] {
+        if let Some(v) = self.areas.get(addr) { return Some(v); }
+        let v = try self.prior(addr);
+        if v.end <= addr { return None; }
+        return Some(v);
+    }
+    fn heap(self, start: u64, end: u64) -> bool {
+        let b = self.bounds;
+        return b.brk_base < b.brk_limit && start < b.brk_limit && end > b.brk_base;
+    }
+    fn vacant(self, start: u64, n: u64) -> bool {
+        let b = self.bounds;
+        if start < b.low || start >= b.high || n > b.high - start || self.heap(start, start + n) { return false; }
+        if let Some(a) = self.prior(start + n) { return a.end <= start; }
+        return true;
+    }
+    fn choose(self, hint: u64, n: u64) -> Result[u64, i64] {
+        if self.vacant(hint & MASK, n) { return Ok(hint & MASK); }
+        var pos = self.first_free;
+        while pos < self.bounds.high && n <= self.bounds.high - pos {
+            if self.heap(pos, pos + n) { pos = self.bounds.brk_limit; continue; }
+            if let Some(a) = self.find(pos) { pos = a.end; continue; }
+            if let Some(a) = self.next(pos) {
+                if a.start < pos + n { pos = a.end; continue; }
+            }
+            return Ok(pos);
+        }
+        return Err(ENOMEM);
+    }
+    // Updating an existing B-tree key cannot allocate.
+    fn update(inout self, a: LevmArea) can(Alloc) {
+        let _ = self.areas.insert(a.start, a);
+    }
+    fn cut(inout self, x: u64) -> Result[(), i64] can(Alloc) {
+        let a = match self.find(x) { Some(v) => v, None => return Ok(()) };
+        if a.start == x { return Ok(()); }
+        var right = a;
+        right.start = x;
+        if (a.flags & MAP_ANONYMOUS) == 0 { right.offset += x - a.start; }
+        let _ = try self.areas.insert(x, right) else |e| return Err(ENOMEM);
+        var left = a;
+        left.end = x;
+        self.update(left);
+        return Ok(());
+    }
+    fn join(inout self, x: u64) can(Alloc) {
+        let b = match self.areas.get(x) { Some(v) => v, None => return };
+        let a = match self.prior(x) { Some(v) => v, None => return };
+        if joins(a, b) {
+            var merged = a;
+            merged.end = b.end;
+            self.update(merged);
+            let _ = self.areas.remove(x);
+        }
+    }
+    fn isolate(inout self, start: u64, end: u64) -> Result[(), i64] can(Alloc) {
+        try self.cut(end);
+        try self.cut(start) else |e| { self.join(end); return Err(e); };
+        return Ok(());
+    }
+    fn erase(inout self, start: u64, end: u64) {
+        while let Some(a) = self.next(start) {
+            if a.start >= end { break; }
+            let _ = self.areas.remove(a.start);
+        }
+        self.first_free = min(self.first_free, max(start, self.bounds.low));
+    }
+    fn install(inout self, a: LevmArea) -> Result[(), i64] can(Alloc) {
+        try self.isolate(a.start, a.end);
+        // Reserve the only potentially missing key before erasing the interior.
+        let _ = try self.areas.insert(a.start, a) else |e| {
+            self.join(a.start);
+            self.join(a.end);
+            return Err(ENOMEM);
+        };
+        self.erase(a.start + 4096, a.end);
+        self.join(a.start);
+        self.join(a.end);
+        if a.start <= self.first_free && self.first_free < a.end { self.first_free = a.end; }
+        return Ok(());
+    }
+    pub fn mmap(inout self, hint: u64, len: u64, prot: u32, flags: u32, file: u64, offset: u64) -> Result[u64, i64] can(Alloc) {
+        ensure(len != 0 && aligned(offset), EINVAL);
+        let n = try round(len, ENOMEM);
+        try protection(prot);
+        let mode = flags & (MAP_SHARED | MAP_PRIVATE);
+        ensure(mode == MAP_SHARED || mode == MAP_PRIVATE, EINVAL);
+        let fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
+        var start = hint;
+        if fixed {
+            ensure(aligned(start), EINVAL);
+            ensure(start >= self.bounds.low && start < self.bounds.high && n <= self.bounds.high - start, ENOMEM);
+            if (flags & MAP_FIXED_NOREPLACE) != 0 { ensure(self.vacant(start, n), EEXIST); }
+            ensure(!self.heap(start, start + n), ENOMEM);
+        } else { start = try self.choose(hint, n); }
+        let anon = (flags & MAP_ANONYMOUS) != 0;
+        ensure(anon || offset <= u64.MAX - n, EOVERFLOW);
+        let a = LevmArea { start: start, end: start + n, file: if anon { 0u64 } else { file },
+            offset: if anon { 0u64 } else { offset }, prot: prot, flags: flags & (~(MAP_FIXED | MAP_FIXED_NOREPLACE)) };
+        try self.install(a);
+        return Ok(start);
+    }
+    pub fn unmap(inout self, addr: u64, len: u64) -> Result[u64, i64] can(Alloc) {
+        ensure(len != 0 && aligned(addr), EINVAL);
+        let n = try round(len, EINVAL);
+        ensure(addr <= u64.MAX - n, EINVAL);
+        try self.isolate(addr, addr + n);
+        self.erase(addr, addr + n);
+        return Ok(0);
+    }
+    pub fn protect(inout self, addr: u64, len: u64, prot: u32) -> Result[u64, i64] can(Alloc) {
+        if len == 0 { return Ok(0); }
+        ensure(len <= u64.MAX - addr, EINVAL);
+        let start = addr & MASK;
+        let end = try round(addr + len, EINVAL);
+        try protection(prot);
+        var pos = start;
+        while pos < end {
+            let a = match self.find(pos) { Some(v) => v, None => return Err(ENOMEM) };
+            pos = a.end;
+        }
+        try self.isolate(start, end);
+        pos = start;
+        while pos < end {
+            var a = match self.areas.get(pos) { Some(v) => v, None => return Err(EFAULT) };
+            a.prot = prot;
+            self.update(a);
+            self.join(pos);
+            pos = a.end;
+        }
+        self.join(end);
+        return Ok(0);
+    }
+    pub fn remap(inout self, addr: u64, old: u64, size: u64, flags: u32, dest: u64) -> Result[u64, i64] can(Alloc) {
+        ensure(aligned(addr) && old != 0 && size != 0, EINVAL);
+        let fixed = (flags & MREMAP_FIXED) != 0;
+        let movable = (flags & MREMAP_MAYMOVE) != 0;
+        ensure(flags <= 3 && (!fixed || (movable && aligned(dest))), EINVAL);
+        let prev = try round(old, EINVAL);
+        let n = try round(size, ENOMEM);
+        ensure(addr <= u64.MAX - prev, EINVAL);
+        let end = addr + prev;
+        let src = match self.find(addr) { Some(v) => v, None => return Err(EFAULT) };
+        ensure(end <= src.end, EFAULT);
+        if !fixed && n <= prev {
+            if n < prev { let _ = try self.unmap(addr + n, prev - n); }
+            return Ok(addr);
+        }
+        var a = src;
+        if (a.flags & MAP_ANONYMOUS) == 0 {
+            a.offset += addr - src.start;
+            ensure(a.offset <= u64.MAX - n, EOVERFLOW);
+        }
+        if !fixed && self.vacant(end, n - prev) {
+            a.start = end;
+            a.end = addr + n;
+            if (a.flags & MAP_ANONYMOUS) == 0 { a.offset += prev; }
+            try self.install(a);
+            return Ok(addr);
+        }
+        ensure(movable, ENOMEM);
+        let target = if fixed { dest } else { try self.choose(0, n) };
+        ensure(target >= self.bounds.low && target < self.bounds.high && n <= self.bounds.high - target, ENOMEM);
+        ensure(target + n <= addr || target >= end, EINVAL);
+        ensure(!self.heap(target, target + n), ENOMEM);
+        a.start = target;
+        a.end = target + n;
+        try self.isolate(addr, end);
+        // Adjacent source and destination may coalesce. Keep their boundaries
+        // until source removal is complete, with no fallible work after insertion.
+        try self.isolate(target, target + n) else |e| { self.join(addr); self.join(end); return Err(e); };
+        let _ = try self.areas.insert(target, a) else |e| {
+            self.join(target); self.join(target + n); self.join(addr); self.join(end);
+            return Err(ENOMEM);
+        };
+        self.erase(target + 4096, target + n);
+        self.erase(addr, end);
+        self.join(target);
+        self.join(target + n);
+        return Ok(target);
+    }
+}

@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wwd_destroy_window };
+static PEER: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+
+fn reenter() -> bool can(Alloc, LockLevel <= 1) {
+    return PEER.with::[bool](|inout h| { return wwd_destroy_window(h); });
+}

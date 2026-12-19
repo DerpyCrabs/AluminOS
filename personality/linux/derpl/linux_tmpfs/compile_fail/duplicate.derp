@@ -1,0 +1,6 @@
+import inodes.{ OpenHandle };
+
+// DL3102
+fn duplicate(own handle: OpenHandle) -> (OpenHandle, OpenHandle) {
+    return (move handle, move handle);
+}

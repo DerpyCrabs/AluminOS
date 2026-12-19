@@ -1,0 +1,451 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+
+@repr(C)
+pub struct NsaRect {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+}
+
+impl NsaRect {
+    pub fn valid(self) -> bool { return self.width != 0 && self.height != 0; }
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        return x >= self.x && y >= self.y && x as i64 - self.x as i64 < self.width as i64 && y as i64 - self.y as i64 < self.height as i64;
+    }
+    pub fn same(self, b: NsaRect) -> bool {
+        return self.x == b.x && self.y == b.y && self.width == b.width && self.height == b.height;
+    }
+}
+
+@repr(C)
+pub struct NsaOutput {
+    pub id: u64 = 0,
+    pub bounds: NsaRect,
+    pub refresh: u32 = 0,
+    pub workspace: u32 = 1,
+    pub count: u32 = 1,
+    pub immediate: bool = false,
+    pub direct: bool = false,
+}
+
+impl NsaOutput {
+    pub fn period(self) -> u64 {
+        return 1000000000000u64 / (if self.refresh == 0 { 60000u64 } else { self.refresh as u64 });
+    }
+}
+
+pub struct Claim {
+    pub window: u64 = 0,
+    pub device: u64 = 0,
+    pub users: u64 = 0,
+    pub releasing: bool = false,
+}
+pub struct Refresh {
+    pub screen: usize,
+    pub rate: u32,
+}
+pub struct Screen {
+    pub mode: NsaOutput,
+    pub claim: Claim,
+}
+pub struct Ref {
+    pub token: u64,
+    pub id: u64,
+    pub screen: usize,
+    pub disconnecting: bool = false,
+    pub connection: bool = false,
+}
+pub linear struct ProviderSession {
+    key: u64,
+}
+pub enum Provider { Absent, Installed(ProviderSession) }
+@repr(C)
+pub struct NsaRuntime {
+    pub services: u64 = 0,
+    pub console: u64 = 0,
+    pub foreground: u64 = 0,
+    pub waited: u64 = 0,
+    pub provider: u64 = 0,
+    pub owner: u64 = 0,
+    pub backend: u32 = 0,
+    pub desktop: bool = false,
+    pub stopping: bool = false,
+    pub shutdown: bool = false,
+    pub gpu: u64 = 0,
+    pub application: u64 = 0,
+    pub starting: u64 = 0,
+    pub scanout: u32 = 0,
+    pub generation: u64 = 0,
+    pub deadline: u64 = 0,
+    pub direct_frames: u64 = 0,
+    pub cursor: u64 = 0,
+}
+
+@repr(C)
+pub struct NsaWindow {
+    pub id: u64 = 0,
+    pub owner: u64 = 0,
+    pub surface: u64 = 0,
+    pub parent: u64 = 0,
+    pub screen: usize = 0,
+    pub bounds: NsaRect,
+    pub windowed: NsaRect,
+    pub request: NsaRect,
+    pub configure: u64 = 0,
+    pub applied: u64 = 0,
+    pub fullscreen: bool = false,
+    pub scaled: bool = false,
+    pub decorated: bool = false,
+    pub hidden: bool = false,
+    pub mapped: bool = false,
+    pub minimized: bool = false,
+    pub workspace: u64 = 1,
+    pub closed: bool = false,
+    pub close_requested: bool = false,
+    pub chain: u64 = 0,
+    pub application: u64 = 0,
+    pub body_epoch: u64 = 0,
+    pub overlay_epoch: u64 = 0,
+    pub due: u64 = 0,
+    pub period: u64 = 0,
+    pub input_ns: u64 = 0,
+    pub presented: u64 = 0,
+    pub sampled: u64 = 0,
+    pub latency: u64 = 0,
+    pub buttons: u32 = 0,
+    pub deferred: bool = false,
+    pub raised: u64 = 0,
+}
+
+pub fn blank() -> NsaWindow {
+    let b = NsaRect { ..default };
+    return NsaWindow { bounds: b, windowed: b, request: b, ..default };
+}
+
+pub linear struct NativeWindow {
+    identity: u64,
+    pub w: NsaWindow,
+    pub title: Vec[u8],
+    pub icon: Vec[u8],
+    pub last_paint: NsaRect,
+}
+
+impl NativeWindow {
+    pub fn new(w: NsaWindow) -> NativeWindow {
+        return NativeWindow { identity: w.id, w: w, title: Vec::[u8].new(), icon: Vec::[u8].new(), last_paint: NsaRect { ..default } };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let NativeWindow { identity: _, w: _, title, icon, last_paint: _ } = move self;
+        (move title).dispose();
+        (move icon).dispose();
+    }
+}
+
+pub struct Slot {
+    pub id: u64,
+    pub chain: u64,
+    pub handle: u64,
+    pub producer: u64,
+    pub writer: u64,
+    pub busy: u64 = 0,
+}
+
+pub struct Timeline {
+    pub key: u64,
+    pub id: u64,
+    pub last: u64 = 0,
+    pub done: u64 = 0,
+    pub signalled: u64 = 0,
+    pub rejected: bool = false,
+    pub retiring: bool = false,
+}
+@repr(C)
+pub struct NsaFrame {
+    pub token: u64 = 0,
+    pub id: u64 = 0,
+    pub surface: u64 = 0,
+    pub chain: u64 = 0,
+    pub receipt: u64 = 0,
+    pub slot: u64 = 0,
+    pub wait_value: u64 = 0,
+    pub sequence: u64 = 0,
+    pub due: u64 = 0,
+    pub input_ns: u64 = 0,
+    pub submitted: u64 = 0,
+    pub configure: u64 = 0,
+    pub image: NsaRect,
+    pub damage: NsaRect,
+    pub regions: u32 = 0,
+    pub clipped_empty: bool = false,
+    pub paced: bool = false,
+    pub mailbox: bool = false,
+    pub phase: u32 = 0,
+    pub released: bool = false,
+    pub fence_done: bool = false,
+}
+
+pub fn no_frame() -> NsaFrame {
+    let b = NsaRect { ..default };
+    return NsaFrame { image: b, damage: b, ..default };
+}
+
+pub linear struct RetirementFence {
+    key: u64,
+}
+pub linear struct RetainedFrame {
+    fence: RetirementFence,
+    pub f: NsaFrame,
+}
+impl RetainedFrame {
+    pub fn new(f: NsaFrame) -> RetainedFrame {
+        return RetainedFrame { fence: RetirementFence { key: f.token }, f: f };
+    }
+    pub fn authenticated(self, token: u64) -> bool { return self.fence.key == token; }
+    pub fn dispose(own self) {
+        let RetainedFrame { fence, f: _ } = move self;
+        let RetirementFence { key: _ } = move fence;
+    }
+}
+
+@repr(C)
+pub struct NsaCommand {
+    pub kind: u32 = 0,
+    pub view: u64 = 0,
+    pub revision: u64 = 0,
+    pub a: u64 = 0,
+    pub b: u64 = 0,
+    pub c: u64 = 0,
+    pub d: u64 = 0,
+}
+@repr(C)
+pub struct NsaHit {
+    pub view: u64 = 0,
+    pub kind: u32 = 0,
+    pub target: u64 = 0,
+    pub bounds: NsaRect,
+}
+pub struct Closing {
+    pub view: u64,
+    pub token: u64,
+    pub finishing: bool = false,
+}
+pub struct Applet {
+    pub id: u64,
+    pub kind: u32,
+    pub view: u64,
+}
+pub linear struct Layer {
+    pub view: u64,
+    pub window: u64,
+    pub revision: u64,
+    pub epoch: u64,
+    pub regions: Vec[NsaHit],
+}
+impl Layer {
+    pub fn dispose(own self) can(Alloc) {
+        let Layer { view: _, window: _, revision: _, epoch: _, regions } = move self;
+        (move regions).dispose();
+    }
+}
+
+pub linear struct Edit {
+    pub id: u64,
+    pub token: u64,
+    pub icon: bool,
+    pub data: Vec[u8],
+}
+impl Edit {
+    pub fn apply(own self, inout window: NativeWindow) can(Alloc) {
+        let Edit { id: _, token: _, icon, data } = move self;
+        if icon { (move replace(inout window.icon, move data)).dispose(); }
+        else { (move replace(inout window.title, move data)).dispose(); }
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Edit { id: _, token: _, icon: _, data } = move self;
+        (move data).dispose();
+    }
+}
+
+@repr(C)
+pub struct NsaShell {
+    pub revision: u64 = 1,
+    pub layout: u64 = 1,
+    pub panel_epoch: u64 = 0,
+    pub theme: u64 = 0,
+    pub scale: u32 = 100,
+    pub focus: u64 = 0,
+    pub capture: u64 = 0,
+    pub relative: bool = false,
+    pub workspace: u64 = 1,
+    pub moving: bool = false,
+    pub epoch: u64 = 0,
+    pub drained: u64 = 0,
+    pub popup: u64 = 0,
+    pub menu: u32 = 0,
+    pub expires: u64 = 0,
+    pub toast: u64 = 0,
+    pub refresh_request: u64 = 0,
+    pub volume: u64 = u64.MAX,
+    pub wifi_generation: u64 = 0,
+    pub wifi_link: u64 = 0,
+    pub scan_pending: bool = false,
+    pub auto_retries: u8 = 0,
+    pub wifi_request: u64 = 0,
+    pub network: u64 = 0,
+    pub next_poll: u64 = 0,
+    pub resources_at: u64 = 0,
+    pub cpu: u32 = 101,
+    pub memory: u32 = 101,
+}
+
+@repr(C)
+pub struct NsaInput {
+    pub window: u64 = 0,
+    pub time: u64 = 0,
+    pub kind: u32 = 0,
+    pub code: u32 = 0,
+    pub flags: u32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+}
+pub linear struct State {
+    pub last: u64,
+    pub runtime: NsaRuntime,
+    pub shell: NsaShell,
+    pub tickets: Vec[u64],
+    provider: Provider,
+    pub rates: Vec[Refresh],
+    pub screens: Vec[Screen],
+    pub windows: LinearVec[NativeWindow],
+    pub refs: Vec[Ref],
+    pub chains: Vec[Timeline],
+    pub slots: Vec[Slot],
+    pub frames: LinearVec[RetainedFrame],
+    pub commands: Vec[NsaCommand],
+    pub layers: LinearVec[Layer],
+    pub closes: Vec[Closing],
+    pub anchors: Vec[NsaHit],
+    pub applets: Vec[Applet],
+    pub edits: LinearVec[Edit],
+    pub events: Vec[NsaInput],
+    pub held: Vec[NsaInput],
+    pub observed: u64,
+    pub idle: u64,
+}
+
+impl State {
+    pub fn new(last: u64) -> State {
+        return State {
+            last: last,
+            runtime: NsaRuntime { ..default },
+            shell: NsaShell { ..default },
+            tickets: Vec::[u64].new(),
+            provider: Provider.Absent,
+            rates: Vec::[Refresh].new(),
+            screens: Vec::[Screen].new(),
+            windows: LinearVec::[NativeWindow].new(),
+            refs: Vec::[Ref].new(),
+            chains: Vec::[Timeline].new(),
+            slots: Vec::[Slot].new(),
+            frames: LinearVec::[RetainedFrame].new(),
+            commands: Vec::[NsaCommand].new(),
+            layers: LinearVec::[Layer].new(),
+            closes: Vec::[Closing].new(),
+            anchors: Vec::[NsaHit].new(),
+            applets: Vec::[Applet].new(),
+            edits: LinearVec::[Edit].new(),
+            events: Vec::[NsaInput].new(),
+            held: Vec::[NsaInput].new(),
+            observed: 0,
+            idle: 0,
+        };
+    }
+    pub fn mint(inout self) -> u64 {
+        if self.last == u64.MAX { return 0; }
+        self.last += 1;
+        return self.last;
+    }
+    pub fn install(inout self, key: u64) -> bool {
+        if key == 0 || self.runtime.provider != 0 { return false; }
+        let slot = inout self.provider;
+        if let Provider.Installed(p) = move slot { let ProviderSession { key: _ } = move p; }
+        slot = Provider.Installed(ProviderSession { key: key });
+        self.runtime.provider = key;
+        return true;
+    }
+    pub fn owns(self, key: u64) -> bool {
+        if let Provider.Installed(p) = self.provider { return key != 0 && key == p.key; }
+        return false;
+    }
+    pub fn admit(self, key: u64) -> bool {
+        return self.owns(key) && !self.runtime.stopping && !self.runtime.shutdown;
+    }
+    pub fn index(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.windows.len() {
+            if self.windows.at[i].identity == id { return Some(i); }
+        }
+        return None;
+    }
+    pub fn live(self, key: u64, id: u64) -> Option[usize] {
+        if !self.admit(key) { return None; }
+        let i = self.index(id) ?? return None;
+        if self.windows.at[i].w.closed || self.windows.at[i].w.owner != self.runtime.owner {
+            return None;
+        }
+        return Some(i);
+    }
+    pub fn slot(self, handle: u64) -> Option[usize] {
+        for i in 0usize..self.slots.len() {
+            if self.slots.at[i].handle == handle { return Some(i); }
+        }
+        return None;
+    }
+    pub fn chain(self, key: u64) -> Option[usize] {
+        for i in 0usize..self.chains.len() {
+            if self.chains.at[i].key == key { return Some(i); }
+        }
+        return None;
+    }
+    pub fn detach(inout self) {
+        let slot = inout self.provider;
+        if let Provider.Installed(p) = move slot { let ProviderSession { key: _ } = move p; }
+        slot = Provider.Absent;
+        self.runtime.provider = 0;
+        self.runtime.owner = 0;
+        self.runtime.backend = 0;
+        self.runtime.cursor = 0;
+        self.runtime.desktop = false;
+        self.runtime.application = 0;
+        self.runtime.stopping = false;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let State {
+            last: _, runtime: _, shell: _, tickets, provider, rates, screens, windows,
+            refs, chains, slots, frames, commands, layers, closes, anchors, applets,
+            edits, events, held, observed: _, idle: _
+        } = move self;
+        if let Provider.Installed(p) = move provider {
+            let ProviderSession { key: _ } = move p;
+        }
+        (move tickets).dispose();
+        (move screens).dispose();
+        (move rates).dispose();
+        (move windows).dispose();
+        (move refs).dispose();
+        (move chains).dispose();
+        (move slots).dispose();
+        (move frames).dispose();
+        (move commands).dispose();
+        (move layers).dispose();
+        (move closes).dispose();
+        (move anchors).dispose();
+        (move applets).dispose();
+        (move edits).dispose();
+        (move events).dispose();
+        (move held).dispose();
+    }
+}

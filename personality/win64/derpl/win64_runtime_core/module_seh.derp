@@ -1,0 +1,249 @@
+import common.{ WrcResult, bounded, overlap, ok, pair, fail, bytes, copy_out, compare };
+import std.alloc.vec.{ Vec, LinearVec };
+
+@repr(C)
+pub struct WrcModule {
+    pub base: u64 = 0, pub size: u64 = 0, pub entry: u64 = 0, pub pdata: u32 = 0,
+    pub pdata_size: u32 = 0, pub refs: u32 = 1, pub pinned: bool = false,
+    pub tls_index: u32 = 0xffffffff, pub init_done: bool = false
+}
+
+linear struct Image { info: WrcModule, name: Vec[u8], path: Vec[u8] }
+impl Image {
+    pub fn dispose(own self) can(Alloc) {
+        let Image { info: _, name, path } = move self;
+        (move name).dispose(); (move path).dispose();
+    }
+}
+
+struct Handler { id: u64, callback: u64, continuation: bool }
+linear struct Frame { teb: u64, rsp: u64, context: Vec[u8] }
+impl Frame {
+    pub fn dispose(own self) can(Alloc) {
+        let Frame { teb: _, rsp: _, context } = move self;
+        (move context).dispose();
+    }
+}
+
+fn word(b: Slice[u8], at: usize) -> u64 {
+    return (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24);
+}
+
+linear struct Functions { address: u64, base: u64, entries: Vec[u8] }
+impl Functions {
+    pub fn dispose(own self) can(Alloc) {
+        let Functions { address: _, base: _, entries } = move self;
+        (move entries).dispose();
+    }
+    fn lookup(self, pc: u64) -> u64 {
+        if pc < self.base { return 0; }
+        let rva = pc - self.base;
+        var lo = 0usize;
+        var hi = self.entries.len() / 12;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * 12;
+            if rva < word(self.entries.as_slice(), at) { hi = mid; }
+            else if rva >= word(self.entries.as_slice(), at + 4) { lo = mid + 1; }
+            else { return self.address + (at as u64); }
+        }
+        return 0;
+    }
+}
+
+pub linear struct Loader {
+    images: LinearVec[Image], dynamic: LinearVec[Functions], handlers: Vec[Handler],
+    frames: LinearVec[Frame], last: u64, filter: u64
+}
+
+impl Loader {
+    pub fn new() -> Loader {
+        return Loader { images: LinearVec::[Image].new(), dynamic: LinearVec::[Functions].new(),
+            handlers: Vec::[Handler].new(), frames: LinearVec::[Frame].new(), last: 0, filter: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Loader { images, dynamic, handlers, frames, last: _, filter: _ } = move self;
+        (move images).dispose(); (move dynamic).dispose(); (move handlers).dispose(); (move frames).dispose();
+    }
+    fn image(self, base: u64) -> Option[usize] {
+        for i in 0usize..self.images.len() { if self.images.at[i].info.base == base { return Some(i); } }
+        return None;
+    }
+    pub fn module_at(self, index: usize) -> WrcModule {
+        if index >= self.images.len() { return WrcModule { ..default }; }
+        return self.images.at[index].info;
+    }
+    pub fn module_pc(self, pc: u64) -> WrcModule {
+        for i in 0usize..self.images.len() {
+            let m = self.images.at[i].info;
+            if pc >= m.base && pc - m.base < m.size { return m; }
+        }
+        return WrcModule { ..default };
+    }
+    pub fn module_name(self, name: Slice[u8]) -> WrcModule {
+        for i in 0usize..self.images.len() {
+            if compare(self.images.at[i].name.as_slice(), name, true) == 0 || compare(self.images.at[i].path.as_slice(), name, true) == 0 { return self.images.at[i].info; }
+        }
+        return WrcModule { ..default };
+    }
+    pub fn module_path(self, base: u64, full: bool, out: MutSlice[u8]) -> WrcResult {
+        let i = self.image(base) ?? return fail(126);
+        if full { return copy_out(self.images.at[i].path.as_slice(), out); }
+        return copy_out(self.images.at[i].name.as_slice(), out);
+    }
+    pub fn module_add(inout self, info: WrcModule, name: Slice[u8], path: Slice[u8]) -> WrcResult can(Alloc) {
+        if !bounded(info.base, info.size) || name.len() == 0 || path.len() == 0 || info.refs == 0 { return fail(87); }
+        if info.entry != 0 && (info.entry < info.base || info.entry - info.base >= info.size) { return fail(193); }
+        if (info.pdata as u64) + (info.pdata_size as u64) > info.size || info.pdata_size % 12 != 0 { return fail(193); }
+        if info.tls_index != u32.MAX && info.tls_index >= 128 { return fail(87); }
+        for i in 0usize..self.images.len() {
+            let m = self.images.at[i].info;
+            if overlap(m.base, m.size, info.base, info.size) || (info.tls_index != u32.MAX && m.tls_index == info.tls_index) { return fail(183); }
+        }
+        let n = bytes(name) ?? return fail(8);
+        let p = try clone_path(path) else |e| { (move n).dispose(); return fail(e); };
+        try self.images.push_or_dispose(Image { info: info, name: move n, path: move p }) else |e| return fail(8);
+        return ok(info.base);
+    }
+    pub fn module_attach(inout self, base: u64) -> bool {
+        let i = self.image(base) ?? return false;
+        if self.images.at[i].info.init_done { return false; }
+        { let item = inout self.images.at[i]; item.info.init_done = true; }
+        return true;
+    }
+    pub fn module_retain(inout self, base: u64, pin: bool) -> WrcResult {
+        let i = self.image(base) ?? return fail(126);
+        let m = inout self.images.at[i].info;
+        if m.refs == u32.MAX { return fail(534); }
+        m.refs += 1; m.pinned = m.pinned || pin;
+        return pair(base, m.refs as u64);
+    }
+    pub fn module_release(inout self, base: u64) -> WrcResult can(Alloc) {
+        let i = self.image(base) ?? return fail(126);
+        let m = self.module_at(i);
+        if m.refs > 1 {{ let item = inout self.images.at[i]; item.info.refs -= 1; } return ok((m.refs - 1) as u64); }
+        if m.pinned { return ok(1); }
+        if let Some(item) = self.images.remove(i) { (move item).dispose(); }
+        return pair(0, if m.init_done { m.entry } else { 0u64 });
+    }
+    // Snapshot validated RUNTIME_FUNCTION triples. The result remains a guest VA.
+    pub fn function_add(inout self, address: u64, base: u64, data: Slice[u8]) -> WrcResult can(Alloc) {
+        if data.len() % 12 != 0 || !bounded(address, data.len() as u64) { return fail(87); }
+        for i in 0usize..self.dynamic.len() { if self.dynamic.at[i].address == address { return fail(183); } }
+        var end = 0u64;
+        for i in 0usize..(data.len() / 12) {
+            let begin = word(data, i * 12);
+            if begin < end { return fail(87); }
+            end = word(data, i * 12 + 4);
+            if end <= begin || end > u64.MAX - base || word(data, i * 12 + 8) > u64.MAX - base { return fail(87); }
+        }
+        let entries = bytes(data) ?? return fail(8);
+        try self.dynamic.push_or_dispose(Functions { address: address, base: base, entries: move entries }) else |e| return fail(8);
+        return ok(address);
+    }
+    pub fn function_delete(inout self, address: u64) -> bool can(Alloc) {
+        for i in 0usize..self.dynamic.len() {
+            if self.dynamic.at[i].address != address { continue; }
+            if let Some(t) = self.dynamic.remove(i) { (move t).dispose(); }
+            return true;
+        }
+        return false;
+    }
+    pub fn function_lookup(self, pc: u64) -> WrcResult {
+        for i in 0usize..self.dynamic.len() {
+            let address = self.dynamic.at[i].lookup(pc);
+            if address != 0 { return pair(address, self.dynamic.at[i].base); }
+        }
+        return fail(1168);
+    }
+    pub fn handler_add(inout self, continuation: bool, first: bool, callback: u64) -> u64 can(Alloc) {
+        if callback == 0 || self.last == u64.MAX { return 0; }
+        var count = 0usize;
+        for i in 0usize..self.handlers.len() { if self.handlers.as_slice()[i].continuation == continuation { count += 1; } }
+        if count == 64 { return 0; }
+        let h = Handler { id: self.last + 1, callback: callback, continuation: continuation };
+        var j = self.handlers.len();
+        try self.handlers.push(h) else |e| return 0;
+        if first {
+            while j > 0 { let prev = self.handlers.as_slice()[j - 1]; self.handlers.as_mut_slice()[j] = prev; j -= 1; }
+            self.handlers.as_mut_slice()[0] = h;
+        }
+        self.last = h.id;
+        return h.id;
+    }
+    pub fn handler_remove(inout self, continuation: bool, id: u64) -> bool {
+        for i in 0usize..self.handlers.len() {
+            let h = self.handlers.as_slice()[i];
+            if h.id == id && h.continuation == continuation { let _ = self.handlers.remove(i); return true; }
+        }
+        return false;
+    }
+    pub fn handler_snapshot(self, continuation: bool, out: MutSlice[u64]) -> WrcResult {
+        var count = 0usize;
+        for i in 0usize..self.handlers.len() { if self.handlers.as_slice()[i].continuation == continuation { count += 1; } }
+        if count > out.len() { return WrcResult { error: 122, extra: count as u64, ..default }; }
+        var j = 0usize;
+        for i in 0usize..self.handlers.len() {
+            let h = self.handlers.as_slice()[i];
+            if h.continuation == continuation { out[j] = h.callback; j += 1; }
+        }
+        return ok(j as u64);
+    }
+    pub fn seh_filter(inout self, callback: u64, set: bool) -> u64 {
+        let previous = self.filter;
+        if set { self.filter = callback; }
+        return previous;
+    }
+    pub fn seh_push(inout self, teb: u64, ctx: Slice[u8]) -> WrcResult can(Alloc) {
+        if teb == 0 || ctx.len() != 1232 { return fail(87); }
+        let rsp = word(ctx, 152) | (word(ctx, 156) << 32);
+        let data = bytes(ctx) ?? return fail(8);
+        try self.frames.push_or_dispose(Frame { teb: teb, rsp: rsp, context: move data }) else |e| return fail(8);
+        return ok(rsp);
+    }
+    pub fn seh_parent(inout self, teb: u64, rsp: u64, low: u64, high: u64, consume: bool, out: MutSlice[u8]) -> WrcResult can(Alloc) {
+        if rsp < low || rsp >= high { return fail(87); }
+        if out.len() < 1232 { return fail(122); }
+        var i = self.frames.len();
+        while i != 0 {
+            i -= 1;
+            if self.frames.at[i].teb != teb { continue; }
+            let sp = self.frames.at[i].rsp;
+            let matched = sp > rsp && sp < high;
+            if matched { let _ = copy_out(self.frames.at[i].context.as_slice(), out); }
+            if consume { if let Some(f) = self.frames.remove(i) { (move f).dispose(); } }
+            if matched { return ok(sp); }
+        }
+        return fail(1168);
+    }
+    pub fn seh_trim(inout self, teb: u64, depth: u64, rsp: u64) -> u64 can(Alloc) {
+        var count = 0u64;
+        for j in 0usize..self.frames.len() { if self.frames.at[j].teb == teb { count += 1; } }
+        var i = self.frames.len();
+        while i != 0 {
+            i -= 1;
+            if self.frames.at[i].teb != teb { continue; }
+            if count <= depth && self.frames.at[i].rsp >= rsp { break; }
+            if let Some(f) = self.frames.remove(i) { (move f).dispose(); }
+            count -= 1;
+        }
+        return count;
+    }
+    pub fn seh_pop(inout self, teb: u64, all: bool) -> u64 can(Alloc) {
+        var i = self.frames.len();
+        var n = 0u64;
+        while i != 0 {
+            i -= 1;
+            if self.frames.at[i].teb != teb { continue; }
+            if let Some(f) = self.frames.remove(i) { (move f).dispose(); }
+            n += 1;
+            if !all { break; }
+        }
+        return n;
+    }
+}
+
+fn clone_path(path: Slice[u8]) -> Result[Vec[u8], u32] can(Alloc) {
+    let v = bytes(path) ?? return Err(8u32);
+    return Ok(move v);
+}

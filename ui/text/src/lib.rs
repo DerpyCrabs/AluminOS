@@ -2,11 +2,10 @@
 #![forbid(unsafe_code)]
 //! Native editable text; the caller retains one system Interaction and seat TextInput.
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 use aluminos_input::{Event, Key, KeyState};
 use aluminos_interaction::{
-    self as interaction, Action, ClientId, ClipboardCommand, ClipboardRequest, Edit, Interaction,
-    Modifiers, SessionId,
+    self as interaction, ClientId, Interaction, Modifiers, SessionId, ime_ffi,
 };
 use core::ops::Range;
 
@@ -37,59 +36,32 @@ pub struct Preedit<'a> {
     pub text: &'a str,
     pub replacement: Range<usize>,
 }
-struct Composition {
-    text: String,
-    replacement: Range<usize>,
-}
-pub struct Editor {
-    client: ClientId,
-    session: Option<SessionId>,
-    text: String,
-    caret: usize,
-    anchor: usize,
-    preedit: Option<Composition>,
-}
+
+pub struct Editor(ime_ffi::Document);
+
 impl Editor {
     pub fn new(client: ClientId, text: String) -> Self {
-        let end = text.len();
-        Self {
-            client,
-            session: None,
-            text,
-            caret: end,
-            anchor: end,
-            preedit: None,
-        }
+        Self(ime_ffi::Document::new(client, text))
     }
+
     pub fn display(&self) -> Display<'_> {
+        let view = self.0.view();
         Display {
-            text: &self.text,
-            caret: self.caret,
-            anchor: self.anchor,
-            selection: self.selection(),
-            preedit: self.preedit.as_ref().map(|p| Preedit {
-                text: &p.text,
-                replacement: p.replacement.clone(),
+            text: &view.text,
+            caret: view.caret,
+            anchor: view.anchor,
+            selection: view.anchor.min(view.caret)..view.anchor.max(view.caret),
+            preedit: (!view.preedit.is_empty()).then(|| Preedit {
+                text: &view.preedit,
+                replacement: view.captured.clone(),
             }),
         }
     }
+
     pub fn session(&self) -> Option<SessionId> {
-        self.session
+        self.0.view().session
     }
-    fn selection(&self) -> Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-    fn validate(&mut self, system: &Interaction) -> Result<SessionId, Error> {
-        if let Some(session) = self.session.filter(|s| system.is_current(*s)) {
-            return Ok(session);
-        }
-        self.detach();
-        Err(Error::StaleSession)
-    }
-    fn detach(&mut self) {
-        self.session = None;
-        self.preedit = None;
-    }
+
     /// Pointer hit testing may call this with scalar-aligned byte offsets.
     /// Validation occurs before cancellation; an invalid range changes nothing.
     pub fn select(
@@ -98,135 +70,53 @@ impl Editor {
         anchor: usize,
         caret: usize,
     ) -> Result<(), Error> {
-        let session = self.validate(system)?;
-        if !self.text.is_char_boundary(anchor) || !self.text.is_char_boundary(caret) {
-            return Err(Error::InvalidBoundary);
+        if self.0.select(system, anchor, caret)? {
+            Ok(())
+        } else {
+            Err(Error::InvalidBoundary)
         }
-        let edits = system.cancel(session)?;
-        self.apply(system, edits)?;
-        self.anchor = anchor;
-        self.caret = caret;
-        Ok(())
     }
-    /// The system focus owner selects an engine and synchronously clears any
-    /// old preedit. The editor owns no dictionary or composition implementation.
+
     pub fn set_input_method(
         &mut self,
         system: &mut Interaction,
         method: interaction::InputMethod,
     ) -> Result<(), Error> {
-        let session = self.validate(system)?;
-        let edits = system.set_input_method(session, method)?;
-        self.apply(system, edits)
+        self.0.set_input_method(system, method).map_err(Into::into)
     }
 
     pub fn cancel(&mut self, system: &mut Interaction) -> Result<(), Error> {
-        let session = self.validate(system)?;
-        let edits = system.cancel(session)?;
-        self.apply(system, edits)
+        self.0.cancel(system).map_err(Into::into)
     }
+
     pub fn commit(&mut self, system: &mut Interaction) -> Result<(), Error> {
-        let session = self.validate(system)?;
-        let edits = system.commit(session)?;
-        self.apply(system, edits)
-    }
-    fn replace(&mut self, range: Range<usize>, text: &str) {
-        self.caret = range.start + text.len();
-        self.anchor = self.caret;
-        self.text.replace_range(range, text);
-    }
-    fn previous(&self, at: usize) -> usize {
-        self.text[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-    fn next(&self, at: usize) -> usize {
-        self.text[at..]
-            .chars()
-            .next()
-            .map_or(at, |c| at + c.len_utf8())
-    }
-    fn apply(&mut self, system: &mut Interaction, edits: Vec<Edit>) -> Result<(), Error> {
-        for edit in edits {
-            if self.validate(system)? != edit.session {
-                return Err(Error::StaleSession);
-            }
-            match edit.action {
-                Action::Preedit(text) => {
-                    let replacement = self
-                        .preedit
-                        .as_ref()
-                        .map_or_else(|| self.selection(), |p| p.replacement.clone());
-                    self.preedit = Some(Composition { text, replacement });
-                }
-                Action::Cancel => self.preedit = None,
-                Action::Commit(text) => {
-                    let range = self
-                        .preedit
-                        .take()
-                        .map_or_else(|| self.selection(), |p| p.replacement);
-                    self.replace(range, &text);
-                }
-                Action::InsertText(text) => self.replace(self.selection(), &text),
-                Action::DeleteSelection => self.replace(self.selection(), ""),
-                Action::Backspace => {
-                    let mut range = self.selection();
-                    if range.is_empty() {
-                        range.start = self.previous(range.start);
-                    }
-                    self.replace(range, "");
-                }
-                Action::ClipboardRequest(request) => {
-                    let range = self.selection();
-                    // Copy/cut without selection are no-ops and preserve clipboard.
-                    if range.is_empty() && request != ClipboardRequest::Paste {
-                        continue;
-                    }
-                    let command = match request {
-                        ClipboardRequest::Copy => ClipboardCommand::Copy {
-                            selection: String::from(&self.text[range]),
-                        },
-                        ClipboardRequest::Cut => ClipboardCommand::Cut {
-                            selection: String::from(&self.text[range]),
-                        },
-                        ClipboardRequest::Paste => ClipboardCommand::Paste,
-                    };
-                    let result = system.command(edit.session, command)?;
-                    self.apply(system, result)?;
-                }
-            }
-        }
-        Ok(())
+        self.0.commit(system).map_err(Into::into)
     }
 }
 
-/// One per input seat, shared across focus transitions. Owns no IME or clipboard.
+/// One per input seat, shared across focus transitions.
 #[derive(Default)]
 pub struct TextInput {
-    held: [bool; 8],
-    caps_lock: bool,
-    caps_down: bool,
-    space_down: bool,
+    modifiers: Modifiers,
 }
+
 impl TextInput {
     pub const fn new() -> Self {
         Self {
-            held: [false; 8],
-            caps_lock: false,
-            caps_down: false,
-            space_down: false,
+            modifiers: Modifiers {
+                shift: false,
+                control: false,
+                alt: false,
+                meta: false,
+                caps_lock: false,
+            },
         }
     }
+
     pub fn modifiers(&self) -> Modifiers {
-        Modifiers {
-            shift: self.held[0] || self.held[1],
-            control: self.held[2] || self.held[3],
-            alt: self.held[4] || self.held[5],
-            meta: self.held[6] || self.held[7],
-            caps_lock: self.caps_lock,
-        }
+        self.modifiers
     }
+
     /// Pass the actual old editor, if alive, to clear its borrowed display state.
     /// Reacquire the same editor using previous=None, next=Some(editor).
     pub fn focus(
@@ -235,16 +125,10 @@ impl TextInput {
         previous: Option<&mut Editor>,
         next: Option<&mut Editor>,
     ) -> Result<(), Error> {
-        let change = system.focus(next.as_ref().map(|e| e.client))?;
-        if let Some(old) = previous {
-            old.detach();
-        }
-        if let Some(new) = next {
-            new.preedit = None;
-            new.session = change.session;
-        }
-        Ok(())
+        ime_ffi::focus(system, previous.map(|e| &mut e.0), next.map(|e| &mut e.0))
+            .map_err(Into::into)
     }
+
     /// Feed every seat event, including while no editor is focused. Pointer
     /// events are ignored: the scene owner performs hit testing and calls select.
     /// Enter/Tab accept composition; submission/traversal stays with the caller.
@@ -254,113 +138,107 @@ impl TextInput {
         editor: Option<&mut Editor>,
         event: Event,
     ) -> Result<(), Error> {
-        if event == Event::Resynchronize {
-            *self = Self::new();
-            if let Some(editor) = editor {
-                editor.cancel(system)?;
-            }
-            return Ok(());
-        }
-        let Event::Key { key, state } = event else {
-            return Ok(());
-        };
-        let index = match key {
-            Key::LeftShift => Some(0),
-            Key::RightShift => Some(1),
-            Key::LeftControl => Some(2),
-            Key::RightControl => Some(3),
-            Key::LeftAlt => Some(4),
-            Key::RightAlt => Some(5),
-            Key::LeftMeta => Some(6),
-            Key::RightMeta => Some(7),
-            _ => None,
-        };
-        if let Some(i) = index {
-            self.held[i] = state != KeyState::Released;
-        }
-        if key == Key::CapsLock {
-            if state == KeyState::Pressed && !self.caps_down {
-                self.caps_lock = !self.caps_lock;
-            }
-            self.caps_down = state != KeyState::Released;
-        }
-        let fresh_space = key == Key::Us(' ') && state == KeyState::Pressed && !self.space_down;
-        if key == Key::Us(' ') { self.space_down = state != KeyState::Released; }
-        let Some(editor) = editor else {
-            return Ok(());
-        };
-        let session = editor.validate(system)?;
-        let m = self.modifiers();
-        // Seat-owned mode switch; repeats and duplicate presses never toggle.
-        if m.control && !m.alt && !m.meta && !m.shift && key == Key::Us(' ') {
-            if fresh_space {
-                let method = match system.input_method() {
-                    interaction::InputMethod::Latin => interaction::InputMethod::PinyinTest,
-                    interaction::InputMethod::PinyinTest => interaction::InputMethod::Latin,
-                };
-                editor.set_input_method(system, method)?;
-            }
-            return Ok(());
-        }
-        if state != KeyState::Released {
-            if m.control && !m.alt && !m.meta && key == Key::Us('a') {
-                return editor.select(system, 0, editor.text.len());
-            }
-            if !m.control && !m.alt && !m.meta {
-                let range = editor.selection();
-                let target = match key {
-                    Key::Left => Some(if !m.shift && !range.is_empty() {
-                        range.start
-                    } else {
-                        editor.previous(editor.caret)
-                    }),
-                    Key::Right => Some(if !m.shift && !range.is_empty() {
-                        range.end
-                    } else {
-                        editor.next(editor.caret)
-                    }),
-                    Key::Home => Some(0),
-                    Key::End => Some(editor.text.len()),
-                    _ => None,
-                };
-                if let Some(caret) = target {
-                    return editor.select(
-                        system,
-                        if m.shift { editor.anchor } else { caret },
-                        caret,
-                    );
-                }
-                if key == Key::Delete {
-                    editor.cancel(system)?;
-                    let mut range = editor.selection();
-                    if range.is_empty() {
-                        range.end = editor.next(range.end);
-                    }
-                    editor.replace(range, "");
-                    return Ok(());
-                }
-            }
-        }
-        let key = match key {
-            Key::Us(c) => interaction::Key::Us(c),
-            Key::Backspace => interaction::Key::Backspace,
-            Key::Escape => interaction::Key::Escape,
-            Key::Enter => interaction::Key::Enter,
-            Key::Tab => interaction::Key::Tab,
-            _ => interaction::Key::Other,
-        };
-        let edits = system.key(
-            session,
-            interaction::KeyEvent {
-                key,
-                state: if state == KeyState::Released {
-                    interaction::KeyState::Released
-                } else {
-                    interaction::KeyState::Pressed
+        let (key, state) = match event {
+            Event::Resynchronize => (0x110014, 0),
+            Event::Key { key, state } => (
+                key_code(key),
+                match state {
+                    KeyState::Pressed => 0,
+                    KeyState::Released => 1,
+                    KeyState::Repeat => 2,
                 },
-                modifiers: m,
-            },
-        )?;
-        editor.apply(system, edits)
+            ),
+            _ => return Ok(()),
+        };
+        ime_ffi::handle(
+            system,
+            editor.map(|e| &mut e.0),
+            key,
+            state,
+            &mut self.modifiers,
+        )
+        .map_err(Into::into)
+    }
+}
+
+fn key_code(key: Key) -> u32 {
+    match key {
+        Key::Us(c) => c as u32,
+        Key::Backspace => 0x110001,
+        Key::Escape => 0x110002,
+        Key::Enter => 0x110003,
+        Key::Tab => 0x110004,
+        Key::Left => 0x110006,
+        Key::Right => 0x110007,
+        Key::Home => 0x110008,
+        Key::End => 0x110009,
+        Key::Delete => 0x11000a,
+        Key::LeftShift => 0x11000b,
+        Key::RightShift => 0x11000c,
+        Key::LeftControl => 0x11000d,
+        Key::RightControl => 0x11000e,
+        Key::LeftAlt => 0x11000f,
+        Key::RightAlt => 0x110010,
+        Key::LeftMeta => 0x110011,
+        Key::RightMeta => 0x110012,
+        Key::CapsLock => 0x110013,
+        _ => 0x110005,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_survives_owner_and_keeps_selection_on_rebind() {
+        let mut editor = Editor::new(ClientId(u64::MAX), "a🙂b".into());
+        let mut input = TextInput::new();
+        {
+            let mut first = Interaction::new();
+            input.focus(&mut first, None, Some(&mut editor)).unwrap();
+            editor.select(&mut first, 5, 1).unwrap();
+        }
+        let mut second = Interaction::new();
+        assert_eq!(editor.commit(&mut second), Err(Error::StaleSession));
+        input.focus(&mut second, None, Some(&mut editor)).unwrap();
+        assert_eq!(editor.display().selection, 1..5);
+        input
+            .handle(
+                &mut second,
+                Some(&mut editor),
+                Event::Key {
+                    key: Key::Us('x'),
+                    state: KeyState::Pressed,
+                },
+            )
+            .unwrap();
+        assert_eq!(editor.display().text, "axb");
+        let session = editor.session().unwrap();
+        drop(editor);
+        assert!(!second.is_current(session));
+    }
+
+    #[test]
+    fn input_observes_modifiers_before_stale_validation() {
+        let mut system = Interaction::new();
+        let mut input = TextInput::new();
+        let mut editor = Editor::new(ClientId(1), String::new());
+        assert_eq!(
+            input.handle(
+                &mut system,
+                Some(&mut editor),
+                Event::Key {
+                    key: Key::RightShift,
+                    state: KeyState::Pressed,
+                }
+            ),
+            Err(Error::StaleSession)
+        );
+        assert!(input.modifiers().shift);
+        input
+            .handle(&mut system, None, Event::Resynchronize)
+            .unwrap();
+        assert_eq!(input.modifiers(), Modifiers::default());
     }
 }

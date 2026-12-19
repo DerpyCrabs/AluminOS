@@ -1,0 +1,532 @@
+import std.core.text.{ slice_eq };
+
+@repr(C)
+pub struct LvkCmdInfo {
+    pub found: bool = false, pub scope: u8 = 0, pub arity: u8 = 0,
+    pub abi_sig: u16 = 0, pub alloc_arg: u8 = 255, pub intercepted: bool = false, pub op: u8 = 0,
+}
+
+fn cmd(scope: u8, arity: u8, sig: u16, alloc: u8, op: u8) -> LvkCmdInfo {
+    return LvkCmdInfo { found: true, scope: scope, arity: arity, abi_sig: sig,
+        alloc_arg: alloc, intercepted: op >= 1 && op <= 9, op: op };
+}
+
+@export("C")
+pub fn lvk_lookup_cmd(name: Slice[u8]) -> LvkCmdInfo {
+    if name.len() == 9 {
+        if slice_eq(name, "vkCmdDraw") { return cmd(5, 5, 39, 255, 0); }
+    }
+    if name.len() == 10 {
+        if slice_eq(name, "vkSetEvent") { return cmd(3, 2, 2, 255, 0); }
+    }
+    if name.len() == 11 {
+        if slice_eq(name, "vkMapMemory") { return cmd(3, 6, 56, 255, 29); }
+    }
+    if name.len() == 12 {
+        if slice_eq(name, "vkFreeMemory") { return cmd(3, 3, 9, 2, 14); }
+        if slice_eq(name, "vkResetEvent") { return cmd(3, 2, 2, 255, 0); }
+    }
+    if name.len() == 13 {
+        if slice_eq(name, "vkCmdDispatch") { return cmd(5, 4, 37, 255, 0); }
+        if slice_eq(name, "vkCmdEndQuery") { return cmd(5, 3, 12, 255, 0); }
+        if slice_eq(name, "vkCmdSetEvent") { return cmd(5, 3, 12, 255, 0); }
+        if slice_eq(name, "vkCreateEvent") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateFence") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateImage") { return cmd(3, 4, 45, 2, 11); }
+        if slice_eq(name, "vkQueueSubmit") { return cmd(4, 4, 59, 255, 31); }
+        if slice_eq(name, "vkResetFences") { return cmd(3, 3, 58, 255, 0); }
+        if slice_eq(name, "vkUnmapMemory") { return cmd(3, 2, 8, 255, 30); }
+    }
+    if name.len() == 14 {
+        if slice_eq(name, "vkCmdBlitImage") { return cmd(5, 8, 15, 255, 0); }
+        if slice_eq(name, "vkCmdCopyImage") { return cmd(5, 7, 14, 255, 0); }
+        if slice_eq(name, "vkCmdSetEvent2") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCreateBuffer") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateDevice") { return cmd(2, 4, 45, 2, 10); }
+        if slice_eq(name, "vkDestroyEvent") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyFence") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyImage") { return cmd(3, 3, 9, 2, 15); }
+        if slice_eq(name, "vkQueueSubmit2") { return cmd(4, 4, 59, 255, 32); }
+    }
+    if name.len() == 15 {
+        if slice_eq(name, "vkCmdBeginQuery") { return cmd(5, 4, 16, 255, 0); }
+        if slice_eq(name, "vkCmdBlitImage2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdCopyBuffer") { return cmd(5, 5, 10, 255, 0); }
+        if slice_eq(name, "vkCmdCopyImage2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdFillBuffer") { return cmd(5, 5, 24, 255, 0); }
+        if slice_eq(name, "vkCmdResetEvent") { return cmd(5, 3, 12, 255, 0); }
+        if slice_eq(name, "vkCmdSetScissor") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdWaitEvents") { return cmd(5, 11, 32, 255, 0); }
+        if slice_eq(name, "vkCreateSampler") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyBuffer") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyDevice") { return cmd(3, 2, 8, 1, 17); }
+        if slice_eq(name, "vkGetFenceFdKHR") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkMapMemory2KHR") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkQueueWaitIdle") { return cmd(4, 1, 1, 255, 0); }
+        if slice_eq(name, "vkWaitForFences") { return cmd(3, 5, 61, 255, 0); }
+    }
+    if name.len() == 16 {
+        if slice_eq(name, "vkAllocateMemory") { return cmd(3, 4, 45, 2, 12); }
+        if slice_eq(name, "vkCmdCopyBuffer2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdDrawIndexed") { return cmd(5, 6, 38, 255, 0); }
+        if slice_eq(name, "vkCmdNextSubpass") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdResetEvent2") { return cmd(5, 3, 19, 255, 0); }
+        if slice_eq(name, "vkCmdSetCullMode") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetViewport") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdWaitEvents2") { return cmd(5, 4, 27, 255, 0); }
+        if slice_eq(name, "vkCreateInstance") { return cmd(0, 3, 44, 1, 19); }
+        if slice_eq(name, "vkDestroySampler") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDeviceWaitIdle") { return cmd(3, 1, 1, 255, 0); }
+        if slice_eq(name, "vkGetDeviceQueue") { return cmd(3, 4, 34, 255, 22); }
+        if slice_eq(name, "vkGetEventStatus") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkGetFenceStatus") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkGetMemoryFdKHR") { return cmd(3, 3, 44, 255, 5); }
+        if slice_eq(name, "vkGetPrivateData") { return cmd(3, 5, 67, 255, 0); }
+        if slice_eq(name, "vkResetQueryPool") { return cmd(3, 4, 16, 255, 0); }
+        if slice_eq(name, "vkSetPrivateData") { return cmd(3, 5, 62, 255, 0); }
+        if slice_eq(name, "vkWaitSemaphores") { return cmd(3, 3, 53, 255, 0); }
+    }
+    if name.len() == 17 {
+        if slice_eq(name, "vkBindImageMemory") { return cmd(3, 4, 47, 255, 27); }
+        if slice_eq(name, "vkCmdBindPipeline") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCmdDispatchBase") { return cmd(5, 7, 42, 255, 0); }
+        if slice_eq(name, "vkCmdDrawIndirect") { return cmd(5, 5, 22, 255, 0); }
+        if slice_eq(name, "vkCmdEndRendering") { return cmd(5, 1, 4, 255, 0); }
+        if slice_eq(name, "vkCmdNextSubpass2") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdResolveImage") { return cmd(5, 7, 14, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthBias") { return cmd(5, 4, 7, 255, 0); }
+        if slice_eq(name, "vkCmdSetEvent2KHR") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdSetFrontFace") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetLineWidth") { return cmd(5, 2, 5, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilOp") { return cmd(5, 6, 41, 255, 0); }
+        if slice_eq(name, "vkCmdUpdateBuffer") { return cmd(5, 5, 23, 255, 0); }
+        if slice_eq(name, "vkCreateImageView") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateQueryPool") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateSemaphore") { return cmd(3, 4, 45, 2, 13); }
+        if slice_eq(name, "vkDestroyInstance") { return cmd(1, 2, 8, 1, 18); }
+        if slice_eq(name, "vkDestroyPipeline") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetDeviceQueue2") { return cmd(3, 3, 9, 255, 23); }
+        if slice_eq(name, "vkQueueBindSparse") { return cmd(4, 4, 59, 255, 0); }
+        if slice_eq(name, "vkQueuePresentKHR") { return cmd(4, 2, 2, 255, 0); }
+        if slice_eq(name, "vkQueueSubmit2KHR") { return cmd(4, 4, 59, 255, 32); }
+        if slice_eq(name, "vkSignalSemaphore") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkTrimCommandPool") { return cmd(3, 3, 12, 255, 0); }
+        if slice_eq(name, "vkUnmapMemory2KHR") { return cmd(3, 2, 2, 255, 0); }
+    }
+    if name.len() == 18 {
+        if slice_eq(name, "vkBindBufferMemory") { return cmd(3, 4, 47, 255, 0); }
+        if slice_eq(name, "vkBindImageMemory2") { return cmd(3, 3, 58, 255, 28); }
+        if slice_eq(name, "vkCmdBlitImage2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdCopyImage2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdEndRenderPass") { return cmd(5, 1, 4, 255, 0); }
+        if slice_eq(name, "vkCmdPushConstants") { return cmd(5, 6, 18, 255, 0); }
+        if slice_eq(name, "vkCmdResolveImage2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetDeviceMask") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetLogicOpEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCreateBufferView") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateRenderPass") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateShadersEXT") { return cmd(3, 5, 60, 3, 0); }
+        if slice_eq(name, "vkDestroyImageView") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyQueryPool") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroySemaphore") { return cmd(3, 3, 9, 2, 16); }
+        if slice_eq(name, "vkDestroyShaderEXT") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkEndCommandBuffer") { return cmd(5, 1, 1, 255, 0); }
+        if slice_eq(name, "vkImportFenceFdKHR") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkResetCommandPool") { return cmd(3, 3, 48, 255, 0); }
+    }
+    if name.len() == 19 {
+        if slice_eq(name, "vkBindBufferMemory2") { return cmd(3, 3, 58, 255, 0); }
+        if slice_eq(name, "vkCmdBeginRendering") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdBindShadersEXT") { return cmd(5, 4, 27, 255, 0); }
+        if slice_eq(name, "vkCmdCopyBuffer2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdDecodeVideoKHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdEncodeVideoKHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdEndRenderPass2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdResetEvent2KHR") { return cmd(5, 3, 19, 255, 0); }
+        if slice_eq(name, "vkCmdResetQueryPool") { return cmd(5, 4, 16, 255, 0); }
+        if slice_eq(name, "vkCmdSetCullModeEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthBounds") { return cmd(5, 3, 6, 255, 0); }
+        if slice_eq(name, "vkCmdWaitEvents2KHR") { return cmd(5, 4, 27, 255, 0); }
+        if slice_eq(name, "vkCmdWriteTimestamp") { return cmd(5, 4, 28, 255, 0); }
+        if slice_eq(name, "vkCreateCommandPool") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateFramebuffer") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateRenderPass2") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyBufferView") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyRenderPass") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroySurfaceKHR") { return cmd(1, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetDeviceProcAddr") { return cmd(3, 2, 71, 255, 33); }
+        if slice_eq(name, "vkGetPrivateDataEXT") { return cmd(3, 5, 67, 255, 0); }
+        if slice_eq(name, "vkGetSemaphoreFdKHR") { return cmd(3, 3, 44, 255, 7); }
+        if slice_eq(name, "vkResetQueryPoolEXT") { return cmd(3, 4, 16, 255, 0); }
+        if slice_eq(name, "vkSetPrivateDataEXT") { return cmd(3, 5, 62, 255, 0); }
+        if slice_eq(name, "vkWaitForPresentKHR") { return cmd(3, 4, 55, 255, 0); }
+        if slice_eq(name, "vkWaitSemaphoresKHR") { return cmd(3, 3, 53, 255, 0); }
+    }
+    if name.len() == 20 {
+        if slice_eq(name, "vkBeginCommandBuffer") { return cmd(5, 2, 2, 255, 0); }
+        if slice_eq(name, "vkCmdBeginRenderPass") { return cmd(5, 3, 12, 255, 0); }
+        if slice_eq(name, "vkCmdBindIndexBuffer") { return cmd(5, 4, 21, 255, 0); }
+        if slice_eq(name, "vkCmdClearColorImage") { return cmd(5, 6, 13, 255, 0); }
+        if slice_eq(name, "vkCmdDispatchBaseKHR") { return cmd(5, 7, 42, 255, 0); }
+        if slice_eq(name, "vkCmdEndRenderingKHR") { return cmd(5, 1, 4, 255, 0); }
+        if slice_eq(name, "vkCmdExecuteCommands") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCmdNextSubpass2KHR") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdPipelineBarrier") { return cmd(5, 10, 40, 255, 0); }
+        if slice_eq(name, "vkCmdSetFrontFaceEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilOpEXT") { return cmd(5, 6, 41, 255, 0); }
+        if slice_eq(name, "vkCmdWriteTimestamp2") { return cmd(5, 4, 43, 255, 0); }
+        if slice_eq(name, "vkCreateShaderModule") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateSwapchainKHR") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyCommandPool") { return cmd(3, 3, 9, 2, 26); }
+        if slice_eq(name, "vkDestroyFramebuffer") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkFreeCommandBuffers") { return cmd(3, 4, 65, 255, 25); }
+        if slice_eq(name, "vkFreeDescriptorSets") { return cmd(3, 4, 49, 255, 0); }
+        if slice_eq(name, "vkResetCommandBuffer") { return cmd(5, 2, 3, 255, 0); }
+        if slice_eq(name, "vkSignalSemaphoreKHR") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkTrimCommandPoolKHR") { return cmd(3, 3, 12, 255, 0); }
+        if slice_eq(name, "vkWaitForPresent2KHR") { return cmd(3, 3, 44, 255, 0); }
+    }
+    if name.len() == 21 {
+        if slice_eq(name, "vkAcquireNextImageKHR") { return cmd(3, 6, 54, 255, 0); }
+        if slice_eq(name, "vkBindImageMemory2KHR") { return cmd(3, 3, 58, 255, 28); }
+        if slice_eq(name, "vkCmdBeginRenderPass2") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdClearAttachments") { return cmd(5, 5, 29, 255, 0); }
+        if slice_eq(name, "vkCmdDispatchIndirect") { return cmd(5, 3, 19, 255, 0); }
+        if slice_eq(name, "vkCmdPipelineBarrier2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdResolveImage2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetDeviceMaskKHR") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetSampleMaskEXT") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCopyImageToImageEXT") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkCreatePipelineCache") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyShaderModule") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroySwapchainKHR") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetInstanceProcAddr") { return cmd(0, 2, 71, 255, 33); }
+        if slice_eq(name, "vkGetQueryPoolResults") { return cmd(3, 8, 52, 255, 0); }
+        if slice_eq(name, "vkMergePipelineCaches") { return cmd(3, 4, 49, 255, 0); }
+        if slice_eq(name, "vkResetDescriptorPool") { return cmd(3, 3, 48, 255, 0); }
+    }
+    if name.len() == 22 {
+        if slice_eq(name, "vkAcquireNextImage2KHR") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkBindBufferMemory2KHR") { return cmd(3, 3, 58, 255, 0); }
+        if slice_eq(name, "vkCmdBeginRenderingKHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdBindVertexBuffers") { return cmd(5, 5, 35, 255, 0); }
+        if slice_eq(name, "vkCmdCopyBufferToImage") { return cmd(5, 6, 11, 255, 0); }
+        if slice_eq(name, "vkCmdCopyImageToBuffer") { return cmd(5, 6, 13, 255, 0); }
+        if slice_eq(name, "vkCmdDrawIndirectCount") { return cmd(5, 7, 20, 255, 0); }
+        if slice_eq(name, "vkCmdEndRenderPass2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdEndVideoCodingKHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdPushConstants2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetBlendConstants") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthCompareOp") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetPolygonModeEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetVertexInputEXT") { return cmd(5, 5, 29, 255, 0); }
+        if slice_eq(name, "vkCopyImageToMemoryEXT") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkCopyMemoryToImageEXT") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkCreateDescriptorPool") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreatePipelineLayout") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateRenderPass2KHR") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyPipelineCache") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetPipelineCacheData") { return cmd(3, 4, 45, 255, 0); }
+        if slice_eq(name, "vkImportSemaphoreFdKHR") { return cmd(3, 2, 2, 255, 8); }
+        if slice_eq(name, "vkUpdateDescriptorSets") { return cmd(3, 5, 29, 255, 0); }
+    }
+    if name.len() == 23 {
+        if slice_eq(name, "vkCmdBindDescriptorSets") { return cmd(5, 8, 31, 255, 0); }
+        if slice_eq(name, "vkCmdBindVertexBuffers2") { return cmd(5, 7, 36, 255, 0); }
+        if slice_eq(name, "vkCmdCopyBufferToImage2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdCopyImageToBuffer2") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthBiasEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthTestEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdWriteTimestamp2KHR") { return cmd(5, 4, 43, 255, 0); }
+        if slice_eq(name, "vkCreatePrivateDataSlot") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateVideoSessionKHR") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyDescriptorPool") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyPipelineLayout") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetDeviceFaultInfoEXT") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetSwapchainImagesKHR") { return cmd(3, 4, 45, 255, 0); }
+        if slice_eq(name, "vkGetSwapchainStatusKHR") { return cmd(3, 2, 2, 255, 0); }
+    }
+    if name.len() == 24 {
+        if slice_eq(name, "vkAllocateCommandBuffers") { return cmd(3, 3, 44, 255, 24); }
+        if slice_eq(name, "vkAllocateDescriptorSets") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkCmdBeginRenderPass2KHR") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdBeginVideoCodingKHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdBindIndexBuffer2KHR") { return cmd(5, 5, 24, 255, 0); }
+        if slice_eq(name, "vkCmdDrawIndexedIndirect") { return cmd(5, 5, 22, 255, 0); }
+        if slice_eq(name, "vkCmdPipelineBarrier2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthWriteEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetLogicOpEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetScissorWithCount") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilReference") { return cmd(5, 3, 33, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilWriteMask") { return cmd(5, 3, 33, 255, 0); }
+        if slice_eq(name, "vkCreateComputePipelines") { return cmd(3, 6, 50, 4, 0); }
+        if slice_eq(name, "vkDestroyPrivateDataSlot") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyVideoSessionKHR") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetBufferDeviceAddress") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetShaderBinaryDataEXT") { return cmd(3, 4, 45, 255, 0); }
+    }
+    if name.len() == 25 {
+        if slice_eq(name, "vkCmdCopyQueryPoolResults") { return cmd(5, 8, 17, 255, 0); }
+        if slice_eq(name, "vkCmdDrawIndirectCountKHR") { return cmd(5, 7, 20, 255, 0); }
+        if slice_eq(name, "vkCmdOpticalFlowExecuteNV") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdPushDescriptorSetKHR") { return cmd(5, 6, 30, 255, 0); }
+        if slice_eq(name, "vkCmdSetColorWriteMaskEXT") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthCompareOpEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetPrimitiveTopology") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilTestEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetViewportSwizzleNV") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdSetViewportWithCount") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCreateGraphicsPipelines") { return cmd(3, 6, 50, 4, 0); }
+        if slice_eq(name, "vkCreateWaylandSurfaceKHR") { return cmd(1, 4, 45, 2, 0); }
+        if slice_eq(name, "vkFlushMappedMemoryRanges") { return cmd(3, 3, 58, 255, 0); }
+    }
+    if name.len() == 26 {
+        if slice_eq(name, "vkCmdBindVertexBuffers2EXT") { return cmd(5, 7, 36, 255, 0); }
+        if slice_eq(name, "vkCmdControlVideoCodingKHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdCopyBufferToImage2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdCopyImageToBuffer2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdEndDebugUtilsLabelEXT") { return cmd(5, 1, 4, 255, 0); }
+        if slice_eq(name, "vkCmdPushDescriptorSet2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthBiasEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthClampRangeEXT") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthClipEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthTestEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilCompareMask") { return cmd(5, 3, 33, 255, 0); }
+        if slice_eq(name, "vkCreatePrivateDataSlotEXT") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkEnumerateInstanceVersion") { return cmd(0, 1, 1, 255, 0); }
+        if slice_eq(name, "vkEnumeratePhysicalDevices") { return cmd(1, 3, 44, 255, 20); }
+        if slice_eq(name, "vkGetMemoryFdPropertiesKHR") { return cmd(3, 4, 57, 255, 6); }
+        if slice_eq(name, "vkGetRenderAreaGranularity") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetSemaphoreCounterValue") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkTransitionImageLayoutEXT") { return cmd(3, 3, 58, 255, 0); }
+    }
+    if name.len() == 27 {
+        if slice_eq(name, "vkBindVideoSessionMemoryKHR") { return cmd(3, 4, 49, 255, 0); }
+        if slice_eq(name, "vkCmdBindDescriptorSets2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdClearDepthStencilImage") { return cmd(5, 6, 13, 255, 0); }
+        if slice_eq(name, "vkCmdSetAlphaToOneEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetColorBlendEnableEXT") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthClampEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthWriteEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetScissorWithCountEXT") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCreateDescriptorSetLayout") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyPrivateDataSlotEXT") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetBufferDeviceAddressEXT") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetBufferDeviceAddressKHR") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetDeviceMemoryCommitment") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetImageSubresourceLayout") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFeatures") { return cmd(2, 2, 8, 255, 0); }
+        if slice_eq(name, "vkReleaseSwapchainImagesEXT") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkReleaseSwapchainImagesKHR") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkSetDebugUtilsObjectTagEXT") { return cmd(3, 2, 2, 255, 0); }
+    }
+    if name.len() == 28 {
+        if slice_eq(name, "vkCmdBeginDebugUtilsLabelEXT") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetLineStippleEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetPrimitiveTopologyEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetStencilTestEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetViewportWithCountEXT") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCreateOpticalFlowSessionNV") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyDescriptorSetLayout") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetImageMemoryRequirements") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFeatures2") { return cmd(2, 2, 8, 255, 0); }
+        if slice_eq(name, "vkQueueEndDebugUtilsLabelEXT") { return cmd(4, 1, 4, 255, 0); }
+        if slice_eq(name, "vkSetDebugUtilsObjectNameEXT") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkSubmitDebugUtilsMessageEXT") { return cmd(1, 4, 34, 255, 0); }
+    }
+    if name.len() == 29 {
+        if slice_eq(name, "vkCmdDrawIndexedIndirectCount") { return cmd(5, 7, 20, 255, 0); }
+        if slice_eq(name, "vkCmdInsertDebugUtilsLabelEXT") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetColorBlendAdvancedEXT") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdSetColorBlendEquationEXT") { return cmd(5, 4, 34, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthBoundsTestEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetPatchControlPointsEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkDestroyOpticalFlowSessionNV") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetBufferMemoryRequirements") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetImageMemoryRequirements2") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceProperties") { return cmd(2, 2, 8, 255, 0); }
+        if slice_eq(name, "vkGetSemaphoreCounterValueKHR") { return cmd(3, 3, 44, 255, 0); }
+    }
+    if name.len() == 30 {
+        if slice_eq(name, "vkCmdSetFragmentShadingRateKHR") { return cmd(5, 3, 9, 255, 0); }
+        if slice_eq(name, "vkCmdSetPrimitiveRestartEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetProvokingVertexModeEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetRasterizationStreamEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCreateDebugUtilsMessengerEXT") { return cmd(1, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateSamplerYcbcrConversion") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkGetBufferMemoryRequirements2") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceProperties2") { return cmd(2, 2, 8, 255, 2); }
+        if slice_eq(name, "vkInvalidateMappedMemoryRanges") { return cmd(3, 3, 58, 255, 0); }
+        if slice_eq(name, "vkQueueBeginDebugUtilsLabelEXT") { return cmd(4, 2, 8, 255, 0); }
+    }
+    if name.len() == 31 {
+        if slice_eq(name, "vkBindOpticalFlowSessionImageNV") { return cmd(3, 5, 51, 255, 0); }
+        if slice_eq(name, "vkCmdSetCoverageReductionModeNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetCoverageToColorEnableNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetRasterizationSamplesEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetRasterizerDiscardEnable") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkDestroyDebugUtilsMessengerEXT") { return cmd(1, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroySamplerYcbcrConversion") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkEnumeratePhysicalDeviceGroups") { return cmd(1, 3, 44, 255, 21); }
+        if slice_eq(name, "vkGetBufferOpaqueCaptureAddress") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetDescriptorSetLayoutSupport") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetImageSubresourceLayout2EXT") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetImageSubresourceLayout2KHR") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFeatures2KHR") { return cmd(2, 2, 8, 255, 0); }
+        if slice_eq(name, "vkQueueInsertDebugUtilsLabelEXT") { return cmd(4, 2, 8, 255, 0); }
+    }
+    if name.len() == 32 {
+        if slice_eq(name, "vkCmdDrawIndexedIndirectCountKHR") { return cmd(5, 7, 20, 255, 0); }
+        if slice_eq(name, "vkCmdSetAlphaToCoverageEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetCoverageModulationModeNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetDepthBoundsTestEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetLineRasterizationModeEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetSampleLocationsEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetShadingRateImageEnableNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetViewportWScalingEnableNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCreateDescriptorUpdateTemplate") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkEnumerateDeviceLayerProperties") { return cmd(2, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetImageMemoryRequirements2KHR") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetRenderingAreaGranularityKHR") { return cmd(3, 3, 9, 255, 0); }
+    }
+    if name.len() == 33 {
+        if slice_eq(name, "vkCmdSetCoverageModulationTableNV") { return cmd(5, 3, 26, 255, 0); }
+        if slice_eq(name, "vkCmdSetCoverageToColorLocationNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCmdSetPrimitiveRestartEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCreateSamplerYcbcrConversionKHR") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkCreateVideoSessionParametersKHR") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkDestroyDescriptorUpdateTemplate") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkGetBufferMemoryRequirements2KHR") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceProperties2KHR") { return cmd(2, 2, 8, 255, 2); }
+        if slice_eq(name, "vkGetPhysicalDeviceToolProperties") { return cmd(2, 3, 44, 255, 0); }
+        if slice_eq(name, "vkUpdateDescriptorSetWithTemplate") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkUpdateVideoSessionParametersKHR") { return cmd(3, 3, 44, 255, 0); }
+    }
+    if name.len() == 34 {
+        if slice_eq(name, "vkCmdSetRasterizerDiscardEnableEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkDestroySamplerYcbcrConversionKHR") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkDestroyVideoSessionParametersKHR") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkEnumerateInstanceLayerProperties") { return cmd(0, 2, 2, 255, 0); }
+        if slice_eq(name, "vkEnumeratePhysicalDeviceGroupsKHR") { return cmd(1, 3, 44, 255, 21); }
+        if slice_eq(name, "vkGetBufferOpaqueCaptureAddressKHR") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetDescriptorSetLayoutSupportKHR") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetDeviceGroupPeerMemoryFeatures") { return cmd(3, 5, 66, 255, 0); }
+        if slice_eq(name, "vkGetDeviceImageMemoryRequirements") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetImageSparseMemoryRequirements") { return cmd(3, 4, 64, 255, 0); }
+    }
+    if name.len() == 35 {
+        if slice_eq(name, "vkCmdSetDescriptorBufferOffsets2EXT") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkCmdSetTessellationDomainOriginEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkCreateDescriptorUpdateTemplateKHR") { return cmd(3, 4, 45, 2, 0); }
+        if slice_eq(name, "vkGetDeviceBufferMemoryRequirements") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetImageSparseMemoryRequirements2") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetMemoryHostPointerPropertiesEXT") { return cmd(3, 4, 59, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFormatProperties") { return cmd(2, 3, 26, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceMemoryProperties") { return cmd(2, 2, 8, 255, 0); }
+    }
+    if name.len() == 36 {
+        if slice_eq(name, "vkCmdSetDepthClipNegativeOneToOneEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkDestroyDescriptorUpdateTemplateKHR") { return cmd(3, 3, 9, 2, 0); }
+        if slice_eq(name, "vkEnumerateDeviceExtensionProperties") { return cmd(2, 4, 45, 255, 1); }
+        if slice_eq(name, "vkGetDeviceImageSubresourceLayoutKHR") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFormatProperties2") { return cmd(2, 3, 26, 255, 3); }
+        if slice_eq(name, "vkGetPhysicalDeviceMemoryProperties2") { return cmd(2, 2, 8, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSurfaceFormatsKHR") { return cmd(2, 4, 45, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSurfaceSupportKHR") { return cmd(2, 4, 59, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceToolPropertiesEXT") { return cmd(2, 3, 44, 255, 0); }
+        if slice_eq(name, "vkUpdateDescriptorSetWithTemplateKHR") { return cmd(3, 4, 64, 255, 0); }
+    }
+    if name.len() == 37 {
+        if slice_eq(name, "vkCmdPushDescriptorSetWithTemplateKHR") { return cmd(5, 5, 10, 255, 0); }
+        if slice_eq(name, "vkGetDeviceGroupPeerMemoryFeaturesKHR") { return cmd(3, 5, 66, 255, 0); }
+        if slice_eq(name, "vkGetDeviceImageMemoryRequirementsKHR") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetDeviceMemoryOpaqueCaptureAddress") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetEncodedVideoSessionParametersKHR") { return cmd(3, 5, 46, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSurfaceFormats2KHR") { return cmd(2, 4, 45, 255, 0); }
+    }
+    if name.len() == 38 {
+        if slice_eq(name, "vkCmdPushDescriptorSetWithTemplate2KHR") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkEnumerateInstanceExtensionProperties") { return cmd(0, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetDeviceBufferMemoryRequirementsKHR") { return cmd(3, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetDeviceGroupPresentCapabilitiesKHR") { return cmd(3, 2, 2, 255, 0); }
+        if slice_eq(name, "vkGetDeviceGroupSurfacePresentModesKHR") { return cmd(3, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetImageSparseMemoryRequirements2KHR") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetVideoSessionMemoryRequirementsKHR") { return cmd(3, 4, 45, 255, 0); }
+    }
+    if name.len() == 39 {
+        if slice_eq(name, "vkCmdSetCoverageModulationTableEnableNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFormatProperties2KHR") { return cmd(2, 3, 26, 255, 3); }
+        if slice_eq(name, "vkGetPhysicalDeviceMemoryProperties2KHR") { return cmd(2, 2, 8, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDevicePresentRectanglesKHR") { return cmd(2, 4, 45, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceVideoCapabilitiesKHR") { return cmd(2, 3, 44, 255, 0); }
+    }
+    if name.len() == 40 {
+        if slice_eq(name, "vkCmdSetConservativeRasterizationModeEXT") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkGetDeviceImageSparseMemoryRequirements") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetDeviceMemoryOpaqueCaptureAddressKHR") { return cmd(3, 2, 63, 255, 0); }
+        if slice_eq(name, "vkGetImageDrmFormatModifierPropertiesEXT") { return cmd(3, 3, 44, 255, 9); }
+        if slice_eq(name, "vkGetPhysicalDeviceImageFormatProperties") { return cmd(2, 7, 68, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceQueueFamilyProperties") { return cmd(2, 3, 9, 255, 0); }
+    }
+    if name.len() == 41 {
+        if slice_eq(name, "vkGetPhysicalDeviceImageFormatProperties2") { return cmd(2, 3, 44, 255, 4); }
+        if slice_eq(name, "vkGetPhysicalDeviceQueueFamilyProperties2") { return cmd(2, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") { return cmd(2, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSurfacePresentModesKHR") { return cmd(2, 4, 45, 255, 0); }
+    }
+    if name.len() == 42 {
+        if slice_eq(name, "vkCmdSetRepresentativeFragmentTestEnableNV") { return cmd(5, 2, 25, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceExternalFenceProperties") { return cmd(2, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceFragmentShadingRatesKHR") { return cmd(2, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") { return cmd(2, 3, 44, 255, 0); }
+    }
+    if name.len() == 43 {
+        if slice_eq(name, "vkCmdSetExtraPrimitiveOverestimationSizeEXT") { return cmd(5, 2, 5, 255, 0); }
+        if slice_eq(name, "vkGetDeviceImageSparseMemoryRequirementsKHR") { return cmd(3, 4, 64, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceExternalBufferProperties") { return cmd(2, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceVideoFormatPropertiesKHR") { return cmd(2, 4, 45, 255, 0); }
+    }
+    if name.len() == 44 {
+        if slice_eq(name, "vkGetPhysicalDeviceImageFormatProperties2KHR") { return cmd(2, 3, 44, 255, 4); }
+        if slice_eq(name, "vkGetPhysicalDeviceOpticalFlowImageFormatsNV") { return cmd(2, 4, 45, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceQueueFamilyProperties2KHR") { return cmd(2, 3, 9, 255, 0); }
+    }
+    if name.len() == 45 {
+        if slice_eq(name, "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT") { return cmd(5, 2, 8, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceExternalFencePropertiesKHR") { return cmd(2, 3, 9, 255, 0); }
+    }
+    if name.len() == 46 {
+        if slice_eq(name, "vkGetPhysicalDeviceExternalBufferPropertiesKHR") { return cmd(2, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceExternalSemaphoreProperties") { return cmd(2, 3, 9, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceSparseImageFormatProperties") { return cmd(2, 8, 70, 255, 0); }
+    }
+    if name.len() == 47 {
+        if slice_eq(name, "vkGetPhysicalDeviceSparseImageFormatProperties2") { return cmd(2, 4, 64, 255, 0); }
+    }
+    if name.len() == 48 {
+        if slice_eq(name, "vkGetPhysicalDeviceWaylandPresentationSupportKHR") { return cmd(2, 3, 69, 255, 0); }
+    }
+    if name.len() == 49 {
+        if slice_eq(name, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") { return cmd(2, 3, 44, 255, 0); }
+        if slice_eq(name, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR") { return cmd(2, 3, 9, 255, 0); }
+    }
+    if name.len() == 50 {
+        if slice_eq(name, "vkGetPhysicalDeviceSparseImageFormatProperties2KHR") { return cmd(2, 4, 64, 255, 0); }
+    }
+    if name.len() == 55 {
+        if slice_eq(name, "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR") { return cmd(2, 3, 44, 255, 0); }
+    }
+    return LvkCmdInfo { ..default };
+}
+
+// Decode the ioctl payload only after validating the dispatch object.
+@export("C")
+pub fn lvk_arguments(cmd: LvkCmdInfo, scope: u8, handle: u64, args: Slice[u64], words: MutSlice[u64]) -> bool {
+    let n = cmd.arity as usize;
+    let prefix = if handle == 0 { 0usize } else { 1usize };
+    if !cmd.found || cmd.op == 33 || scope != cmd.scope || args.len() > 12 || args.len() + prefix != n || words.len() < n { return false; }
+    if prefix != 0 { words[0] = handle; }
+    for i in 0usize..args.len() { words[i + prefix] = args[i]; }
+    if (cmd.alloc_arg as usize) < n { words[cmd.alloc_arg as usize] = 0; }
+    return true;
+}

@@ -127,7 +127,7 @@ def update_resources(before,candidate,old,new,installed,evidence):
 
 def _write(image, name, data, evidence):
     # Only fixed allowlisted guest paths enter debugfs's command language.
-    if name not in PAKS|{COMMAND} and not resource_name(name):raise ValueError('unsupported installed file')
+    if name not in PAKS and not resource_name(name):raise ValueError('invalid installed file')
     source=evidence/(hashlib.sha256(name.encode()).hexdigest()+'.payload')
     # debugfs receives an unquoted pathname, so reject its metacharacters.
     if not re.fullmatch(r'[A-Za-z0-9_./+-]+',str(source)):raise ValueError('unsafe evidence path')
@@ -156,17 +156,6 @@ def install_paks(before, candidate, payloads, resources, evidence):
     for name,data in payloads.items():_write(candidate,name,data,evidence)
     verify(candidate,resources|payloads)
     return resources|payloads
-
-
-def stage_command(before,candidate,argv,evidence):
-    """Runtime request in owned invocation copy; never an installed asset pin."""
-    if (not argv or argv[0]!='vkquake' or len(argv)>32
-            or any(not isinstance(arg,str) or '\0' in arg or len(arg)>256 for arg in argv)):
-        raise ValueError('invalid game runtime request')
-    copy_owned(before,candidate)
-    command=b'\0'.join(arg.encode() for arg in argv)+b'\0'
-    _write(candidate,COMMAND,command,evidence)
-    run(['e2fsck','-fn',str(candidate)])
 
 
 def retire_command(candidate):

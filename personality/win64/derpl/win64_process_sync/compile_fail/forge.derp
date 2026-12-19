@@ -1,0 +1,4 @@
+import engine.{ Handle };
+import model.{ Alias };
+// DL2001
+fn forge(alias: Alias) -> Handle { return Handle { alias: alias }; }

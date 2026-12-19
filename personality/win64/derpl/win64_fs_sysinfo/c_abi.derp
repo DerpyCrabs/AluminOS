@@ -1,0 +1,1144 @@
+import mutation.{ MKDIR, UNLINK, RENAME, COPY, LINK, RMDIR, plan, copy_step };
+import completion.{ Mail, nt_status, io_status };
+import message.{ message };
+import pipes.{ Pipes };
+import directory.{ nt_entry, Directories, WfsWatch, valid_filter, valid_buffer, change };
+import clock.{ WfsTime, calendar, ticks, unix_ticks, zone, deadline, format_time };
+import system.{ WfsMachine, info, memory, mask, count, disk, nt_info, topology, cpu_set, folder, version, verify };
+import process.{ Process, command };
+import files.{ Files, WfsMeta, WfsOpen, grant, overlap, file_info };
+import std.alloc.vec.{ LinearVec };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+import wire.{ WfsBytes, WfsOutput, WfsResult, ok, fail, scalar, status, dupe, read, put, zeros, encode, decode };
+import paths.{ normalize, canonical, full, device, leaf, lock_key, matches, search, temp, skip_root, rename_name, rename_target, final_path, sep };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+@export("C")
+pub fn wfs_normalize(raw: WfsBytes, cwd: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let path = try raw.text() else |e| return fail(e);
+    let base = try cwd.text() else |e| return fail(e);
+    return out.buffer(normalize(path, base));
+}
+@export("C")
+pub fn wfs_lock_key(raw: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let path = try raw.text() else |e| return fail(e);
+    return out.buffer(lock_key(path));
+}
+linear struct State {
+    processes: LinearVec[Process], files: Files, dirs: Directories, pipes: Pipes, mail: Mail, seq: u32, cookie: u64
+}
+impl State {
+    fn new() -> State {
+        return State {
+            processes: LinearVec::[Process].new(),
+            files: Files.new(),
+            dirs: Directories.new(),
+            pipes: Pipes.new(),
+            mail: Mail.new(),
+            seq: 1,
+            cookie: 256
+        };
+    }
+    fn index(self, pid: u32) -> Result[usize, u32] {
+        for i in 0usize..self.processes.len() { if self.processes.at[i].pid == pid { return Ok(i); } }
+        return Err(6u32);
+    }
+    fn start(inout self, pid: u32, cwd: Slice[u8], cmd: Slice[u8], env: Slice[u8], defaults: bool) -> WfsResult can(Alloc) {
+        if let Ok(_) = self.index(pid) { return fail(183); }
+        let proc = try Process.new(pid, cwd, cmd, env, defaults) else |e| return fail(e);
+        try self.processes.push_or_dispose(move proc) else |e| return fail(8);
+        return ok(1);
+    }
+    fn dispose(own self) can(Alloc) {
+        let State { processes, files, dirs, pipes, mail, seq: _, cookie: _ } = move self;
+        (move mail).dispose();
+        (move pipes).dispose();
+        (move dirs).dispose();
+        (move processes).dispose();
+        (move files).dispose();
+    }
+}
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked(f: inout scoped fn(inout State) -> WfsResult can(Alloc)) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WfsResult](|inout address| {
+            if address == 0 { return fail(6); }
+            let p = trust(RawPtr) { address as *mut State };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+@export("C")
+pub fn wfs_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return; }
+            let p = trust(RawPtr) { address as *mut State };
+            let state = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[State](p);
+            (move state).dispose();
+        });
+}
+fn path_text(path: Slice[u8], wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    var r = out.text(path, wide, false);
+    let at = leaf(path);
+    if at == path.len() { r.aux = u64.MAX; }
+    else if wide {
+        var b = StrBuf.new(); defer (move b).dispose();
+        encode(inout b, path[..at], true);
+        if b.failed() { return fail(8); }
+        r.aux = b.len() as u64;
+    } else { r.aux = at as u64; }
+    return r;
+}
+// Text inputs are UTF-8. The initial environment is a sequence of NUL-delimited key=value strings.
+@export("C")
+pub fn wfs_start(pid: u32, cwd: WfsBytes, cmd: WfsBytes, env: WfsBytes, defaults: bool) -> WfsResult can(Alloc) {
+    let cwd = try cwd.text() else |e| return fail(e);
+    let cmd = try cmd.text() else |e| return fail(e);
+    let env = try env.bytes() else |e| return fail(e);
+    return STATE.with::[WfsResult](|inout address| {
+            if address == 0 {
+                let p = alloc_typed::[State](1usize);
+                if ptr_is_null(p as *mut u8) { return fail(8); }
+                trust(RawPtr) { *p = State.new(); }
+                address = p as usize;
+            }
+            let p = trust(RawPtr) { address as *mut State };
+            return trust(RawPtr) { (*p).start(pid, cwd, cmd, env, defaults) };
+        });
+}
+// Drain stdout and close handles with external resources before retiring the process.
+@export("C")
+pub fn wfs_retire(pid: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid;
+            var n = 0u64;
+            while true {
+                if let Some(h) = s.files.first(pid) {
+                    let idx = try s.files.find(pid, h) else |e| return fail(e);
+                    let _ = s.files.close(idx, true);
+                    n += 1;
+                } else { break; }
+            }
+            s.dirs.retire(pid, 0, 0); s.pipes.retire(pid); s.mail.retire(pid, 0);
+            if let Some(proc) = s.processes.swap_remove(i) { (move proc).dispose(); }
+            return ok(n);
+        });
+}
+@export("C")
+pub fn wfs_first_handle(pid: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return ok(s.files.first(pid) ?? 0u64);
+        });
+}
+@export("C")
+pub fn wfs_set_current_dir(pid: u32, path: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return status(s.processes.at[i].set_cwd(path));
+        });
+}
+@export("C")
+pub fn wfs_current_dir(pid: u32, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return out.text(s.processes.at[i].cwd.as_slice(), wide, false);
+        });
+}
+@export("C")
+pub fn wfs_resolve(pid: u32, path: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return out.buffer(normalize(path, s.processes.at[i].cwd.as_slice()));
+        });
+}
+@export("C")
+pub fn wfs_full_path(pid: u32, path: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let buf = try full(path, s.processes.at[i].cwd.as_slice(), false) else |e| return fail(e);
+            defer (move buf).dispose();
+            return path_text(buf.as_slice(), wide, out);
+        });
+}
+@export("C")
+pub fn wfs_search_candidate(pid: u32, dirs: WfsBytes, name: WfsBytes, ext: WfsBytes, index: usize, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let dirs = try dirs.text() else |e| return fail(e);
+    let name = try name.text() else |e| return fail(e);
+    let ext = try ext.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let buf = try search(s.processes.at[i].cwd.as_slice(), dirs, name, ext, index) else |e| return fail(e);
+            defer (move buf).dispose();
+            return path_text(buf.as_slice(), wide, out);
+        });
+}
+@export("C")
+pub fn wfs_temp_file(pid: u32, dir: WfsBytes, prefix: WfsBytes, unique: u32, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let dir = try dir.text() else |e| return fail(e);
+    let prefix = try prefix.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid;
+            let id = if unique == 0 { s.seq } else { unique & 65535 };
+            var r = out.string(temp(dir, prefix, id), wide, false);
+            r.aux = id as u64;
+            if unique == 0 { r.flags = 1;
+                if r.error == 0 { s.seq = if id == 65535 { 1u32 } else { id + 1 }; } }
+            return r;
+        });
+}
+@export("C")
+pub fn wfs_set_variable(pid: u32, key: WfsBytes, value: WfsBytes, remove: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let key = try key.text() else |e| return fail(e);
+    let value = try value.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return status(s.processes.at[i].env.set(key, value, remove));
+        });
+}
+@export("C")
+pub fn wfs_get_variable(pid: u32, key: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let key = try key.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return s.processes.at[i].env.get(key, wide, out);
+        });
+}
+@export("C")
+pub fn wfs_expand(pid: u32, src: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let src = try src.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return out.string(s.processes.at[i].env.expand(src), wide, true);
+        });
+}
+@export("C")
+pub fn wfs_environment(pid: u32, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return out.buffer(s.processes.at[i].env.block(wide));
+        });
+}
+@export("C")
+pub fn wfs_set_environment(pid: u32, block: WfsBytes, wide: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let block = try block.bytes() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return status(s.processes.at[i].set_env_block(block, wide));
+        });
+}
+@export("C")
+pub fn wfs_command_line(pid: u32, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return out.text(s.processes.at[i].cmd.as_slice(), wide, false);
+        });
+}
+@export("C")
+pub fn wfs_quote_args(args: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let args = try args.text() else |e| return fail(e);
+    return out.string(command(args), wide, false);
+}
+@export("C")
+pub fn wfs_dll_change(pid: u32, cookie: u64, path: WfsBytes, remove: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let id = if cookie == u64.MAX { s.cookie } else { cookie };
+            try s.processes.at[i].dll(id, path, remove) else |e| return fail(e);
+            if cookie == u64.MAX { s.cookie += 1; }
+            return ok(id);
+        });
+}
+@export("C")
+pub fn wfs_dll_dirs(pid: u32, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return out.buffer(s.processes.at[i].dll_dirs());
+        });
+}
+@export("C")
+pub fn wfs_error_mode(pid: u32, set: bool, mode: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let old = s.processes.at[i].error_mode;
+            if set { s.processes.at[i].error_mode = mode; }
+            return ok(old as u64);
+        });
+}
+@export("C")
+pub fn wfs_execution_state(pid: u32, flags: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let old = s.processes.at[i].execution;
+            if flags != 0 { s.processes.at[i].execution = flags; }
+            return ok(old as u64);
+        });
+}
+@export("C")
+pub fn wfs_times(pid: u32, now: u64, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            if s.processes.at[i].start == 0 { s.processes.at[i].start = now; }
+            let start = s.processes.at[i].start;
+            let elapsed = if now >= start { now - start } else { 0u64 };
+            var b = try zeros(32) else |e| return fail(e);
+            defer (move b).dispose();
+            put(inout b, 0, 8, start);
+            put(inout b, 16, 8, elapsed / 16);
+            put(inout b, 24, 8, elapsed);
+            return out.send(b.as_slice());
+        });
+}
+@export("C")
+pub fn wfs_affinity(pid: u32, tid: u64, group: u32, cpus: u32, bits: u64, set: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            if group != 0 { return fail(87); }
+            return scalar(s.processes.at[i].affinity(tid, bits, mask(cpus), set));
+        });
+}
+@export("C")
+pub fn wfs_std_handle(pid: u32, kind: u32, set: bool, handle: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let j = (0xfffffff6u32 -% kind) as usize;
+            if j >= 3 { return fail(6); }
+            if set { s.processes.at[i].handles[j] = handle; }
+            return ok(s.processes.at[i].handles[j]);
+        });
+}
+@export("C")
+pub fn wfs_stdout(pid: u32, h: u64, bytes: WfsBytes, now: u64, profile: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let bytes = try bytes.bytes() else |e| return fail(e);
+    let profile = try profile.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            if h == 4099 { return ok(bytes.len() as u64); }
+            if h != 4097 && h != 4098 { return fail(6); }
+            return s.processes.at[i].stdout(bytes, now, profile);
+        });
+}
+@export("C")
+pub fn wfs_flush_stdout(pid: u32, partial: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            return s.processes.at[i].flush(partial, out);
+        });
+}
+@export("C")
+pub fn wfs_canonical(path: WfsBytes, shell: bool, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let path = try path.text() else |e| return fail(e);
+    return out.string(canonical(path, shell), wide, false);
+}
+@export("C")
+pub fn wfs_combine(base: WfsBytes, tail: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let base = try base.text() else |e| return fail(e);
+    let tail = try tail.text() else |e| return fail(e);
+    return out.string(full(tail, base, true), wide, false);
+}
+@export("C")
+pub fn wfs_skip_root(path: WfsBytes, wide: bool) -> WfsResult can(Alloc) {
+    let path = try path.text() else |e| return fail(e);
+    let n = try skip_root(path) else |e| return fail(e);
+    if !wide { return ok(n); }
+    var b = StrBuf.new(); defer (move b).dispose();
+    encode(inout b, path[..n as usize], true);
+    if b.failed() { return fail(8); }
+    return ok((b.len() / 2) as u64);
+}
+@export("C")
+pub fn wfs_remove_spec(path: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let path = try path.text() else |e| return fail(e);
+    let at = leaf(path);
+    if at == 0 { return fail(87); }
+    let end = if at == 1 || (at == 3 && path[1] == ':') { at } else { at - 1 };
+    return out.text(path[..end], wide, false);
+}
+@export("C")
+pub fn wfs_append_path(base: WfsBytes, more: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let base = try base.text() else |e| return fail(e);
+    let more = try more.text() else |e| return fail(e);
+    var b = try dupe(base) else |e| return fail(e);
+    defer (move b).dispose();
+    if base.len() != 0 && !sep(base[base.len() - 1]) { b.write_byte(92); }
+    var i = 0usize; while i < more.len() && sep(more[i]) { i += 1; }
+    b.append(more[i..]); if b.failed() { return fail(8); }
+    return out.text(b.as_slice(), wide, false);
+}
+@export("C")
+pub fn wfs_encode(text: WfsBytes, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let text = try text.text() else |e| return fail(e);
+    return out.text(text, wide, false);
+}
+@export("C")
+pub fn wfs_decode(data: WfsBytes, strict: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let data = try data.bytes() else |e| return fail(e);
+    return out.buffer(decode(data, strict));
+}
+@export("C")
+pub fn wfs_device(path: WfsBytes, access: u32) -> WfsResult can(Alloc) {
+    let path = try path.text() else |e| return fail(e);
+    return ok(device(path, access));
+}
+@export("C")
+pub fn wfs_match(pattern: WfsBytes, name: WfsBytes) -> WfsResult can(Alloc) {
+    let pattern = try pattern.text() else |e| return fail(e);
+    let name = try name.text() else |e| return fail(e);
+    return ok(if matches(pattern, name) { 1u64 } else { 0u64 });
+}
+@export("C")
+pub fn wfs_lookup_component(name: WfsBytes, listing: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let name = try name.text() else |e| return fail(e);
+    let listing = try listing.text() else |e| return fail(e);
+    var start = 0usize; var found = listing.len();
+    for i in 0usize..listing.len() + 1 {
+        if i < listing.len() && listing[i] != 0 { continue; }
+        let entry = listing[start..i];
+        if slice_eq(name, entry) { return out.send(entry); }
+        if found == listing.len() && slice_eq_ascii_ci(name, entry) { found = start; }
+        start = i + 1;
+    }
+    if found == listing.len() { return fail(2); }
+    return out.send(listing[found..found + name.len()]);
+}
+// Pass the resolved path and existence before creation to both calls. Apply the requested VFS actions before wfs_open.
+@export("C")
+pub fn wfs_open_plan(pid: u32, path: WfsBytes, opts: WfsOpen, exists: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid; return s.files.plan(path, opts, exists);
+        });
+}
+@export("C")
+pub fn wfs_open(pid: u32, path: WfsBytes, opts: WfsOpen, exists: bool, meta: WfsMeta) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid; return s.files.open(path, pid, opts, exists, meta);
+        });
+}
+@export("C")
+pub fn wfs_duplicate(pid: u32, h: u64, dest: u32, access: u32, same: bool, inherit: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let _ = try s.index(dest) else |e| return fail(e);
+            if h >= 0x43000000 && h < 0x44000000 { return s.pipes.duplicate(pid, h, dest); }
+            if h >= 4096 && h <= 4099 { return ok(h); }
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return scalar(s.files.duplicate(idx, dest, access, same, inherit));
+        });
+}
+@export("C")
+pub fn wfs_flags(pid: u32, h: u64, mask_bits: u32, value: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return s.files.flags(idx, mask_bits, value);
+        });
+}
+@export("C")
+pub fn wfs_cache(pid: u32, h: u64, set: bool, token: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return ok(s.files.cache(idx, set, token));
+        });
+}
+@export("C")
+pub fn wfs_evict(path: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            return ok(s.files.evict(path));
+        });
+}
+@export("C")
+pub fn wfs_file_path(pid: u32, h: u64, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return out.buffer(s.files.path(idx));
+        });
+}
+@export("C")
+pub fn wfs_final_path(pid: u32, h: u64, flags: u32, wide: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            let path = try s.files.path(idx) else |e| return fail(e);
+            defer (move path).dispose();
+            return out.string(final_path(path.as_slice(), if wide { flags } else { 0u32 }), wide, false);
+        });
+}
+@export("C")
+pub fn wfs_size(pid: u32, h: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return ok(s.files.meta(idx).size);
+        });
+}
+@export("C")
+pub fn wfs_seek(pid: u32, h: u64, delta: i64, method: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return scalar(s.files.seek(idx, delta, method));
+        });
+}
+@export("C")
+pub fn wfs_resize(pid: u32, h: u64, size: u64, current: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return scalar(s.files.resize(idx, size, current));
+        });
+}
+@export("C")
+pub fn wfs_lock(pid: u32, h: u64, start: u64, len: u64, exclusive: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return status(s.files.lock(idx, start, len, exclusive, false));
+        });
+}
+@export("C")
+pub fn wfs_unlock(pid: u32, h: u64, start: u64, len: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return status(s.files.lock(idx, start, len, false, true));
+        });
+}
+@export("C")
+pub fn wfs_lock_ex(pid: u32, h: u64, start: u64, len: u64, flags: u32, reserved: u32, unlock: bool, attempt: u32, elapsed: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            if reserved != 0 { return fail(87); }
+            var r = status(s.files.lock(idx, start, len, (flags & 2) != 0, unlock));
+            if r.error == 33 && (flags & 1) == 0 && attempt < 500 && elapsed < 5000000000 { r.aux = 1; }
+            return r;
+        });
+}
+// Use the returned offset and pass the ticket in aux to wfs_finish_io after the VFS call.
+@export("C")
+pub fn wfs_begin_io(pid: u32, h: u64, write: bool, explicit: bool, offset: u64, len: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return s.files.begin(idx, write, explicit, offset, len);
+        });
+}
+@export("C")
+pub fn wfs_finish_io(pid: u32, h: u64, ticket: u64, n: u64, error: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return s.files.finish(idx, ticket, n, error);
+        });
+}
+@export("C")
+pub fn wfs_ram_write(pid: u32, h: u64, explicit: bool, offset: u64, data: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let data = try data.bytes() else |e| return fail(e);
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return s.files.ram(idx, true, explicit, offset, data, WfsOutput { ptr: null_mut::[u8](), len: 0 });
+        });
+}
+@export("C")
+pub fn wfs_ram_read(pid: u32, h: u64, explicit: bool, offset: u64, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return s.files.ram(idx, false, explicit, offset, "", out);
+        });
+}
+// The result carries the discarded read token in aux and a request to unlink the path in bit zero.
+@export("C")
+pub fn wfs_close(pid: u32, h: u64, force: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            if h >= 0x43000000 && h < 0x44000000 { return s.pipes.close(pid, h); }
+            if h >= 4096 && h <= 4099 { return ok(h); }
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            let r = s.files.close(idx, force);
+            if r.error == 0 { s.dirs.retire(pid, h, 0); }
+            return r;
+        });
+}
+// Classes 100, 101 and 102 select handle information, attribute data and the three file times.
+@export("C")
+pub fn wfs_file_info(pid: u32, h: u64, class: u32, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            let path = try s.files.path(idx) else |e| return fail(e);
+            defer (move path).dispose();
+            var r = out.buffer(file_info(path.as_slice(), s.files.meta(idx), class));
+            if class == 2 && r.error == 122 { r.error = 234; }
+            return r;
+        });
+}
+@export("C")
+pub fn wfs_attributes(meta: WfsMeta, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(file_info("", meta, 101));
+}
+@export("C")
+pub fn wfs_set_info(pid: u32, h: u64, class: u32, data: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let data = try data.bytes() else |e| return fail(e);
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return scalar(s.files.set_info(idx, class, data));
+        });
+}
+@export("C")
+pub fn wfs_rename_plan(pid: u32, h: u64, data: WfsBytes, ex: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let data = try data.bytes() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            let name = try rename_name(data) else |e| return fail(e);
+            defer (move name).dispose();
+            let src = try s.files.path(idx) else |e| return fail(e);
+            defer (move src).dispose();
+            let root = read(data, 8, 8);
+            let dir = if root == 0 { StrBuf.new() } else {
+                let entry = try s.files.find(pid, root) else |e| return fail(e);
+                try s.files.path(entry) else |e| return fail(e)
+            };
+            defer (move dir).dispose();
+            let target = try rename_target(src.as_slice(), dir.as_slice(), name.as_slice(), s.processes.at[i].cwd.as_slice()) else |e| return fail(e);
+            defer (move target).dispose();
+            var r = out.buffer(normalize(target.as_slice(), s.processes.at[i].cwd.as_slice()));
+            if (ex && (data[0] & 1) != 0) || (!ex && data[0] != 0) { r.flags = 1; }
+            return r;
+        });
+}
+@export("C")
+pub fn wfs_renamed(pid: u32, h: u64, path: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            return status(s.files.rename(idx, path));
+        });
+}
+@export("C")
+pub fn wfs_nt_status(error: u32) -> WfsResult can(Alloc) {
+    return ok(nt_status(error));
+}
+@export("C")
+pub fn wfs_dos_error(code: u32) -> WfsResult can(Alloc) {
+    return ok(match code { 0 => 0u64, 0xc0000008 => 6u64, 0xc000000d => 87u64, 0xc0000017 => 8u64, 0xc0000022 => 5u64, 0xc0000034 => 2u64, 0xc000003a => 3u64, _ => 50u64 });
+}
+@export("C")
+pub fn wfs_system_info(machine: WfsMachine, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(info(machine));
+}
+@export("C")
+pub fn wfs_memory_status(machine: WfsMachine, extended: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(memory(machine, if extended { 64usize } else { 56usize }));
+}
+@export("C")
+pub fn wfs_process_memory(machine: WfsMachine, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(memory(machine, 72));
+}
+@export("C")
+pub fn wfs_performance_info(machine: WfsMachine, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(memory(machine, 104));
+}
+@export("C")
+pub fn wfs_installed_memory(machine: WfsMachine) -> WfsResult can(Alloc) {
+    return ok(machine.total / 1024);
+}
+@export("C")
+pub fn wfs_nt_query_system(machine: WfsMachine, class: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    var r = out.buffer(nt_info(machine, class));
+    if r.error == 122 { r.error = 0xc0000004; }
+    return r;
+}
+@export("C")
+pub fn wfs_logical_processors(cpus: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    return topology(cpus, 65535, false, "", out);
+}
+@export("C")
+pub fn wfs_logical_processors_ex(cpus: u32, relation: u32, ranks: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let ranks = try ranks.bytes() else |e| return fail(e);
+    return topology(cpus, relation, true, ranks, out);
+}
+@export("C")
+pub fn wfs_cpu_sets(cpus: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    return cpu_set(cpus, false, out);
+}
+@export("C")
+pub fn wfs_group_affinity(cpus: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    return cpu_set(cpus, true, out);
+}
+@export("C")
+pub fn wfs_processor_count(cpus: u32, group: u32) -> WfsResult can(Alloc) {
+    let n = count(cpus);
+    if group != 0 && group != 65535 { return fail(87); }
+    var r = ok(if group == 0 && n > 64 { 64u64 } else { n as u64 });
+    r.aux = ((n as u64) + 63) / 64; return r;
+}
+@export("C")
+pub fn wfs_numa_mask(cpus: u32, node: u32) -> WfsResult can(Alloc) {
+    if node != 0 { return fail(87); } return ok(mask(cpus));
+}
+@export("C")
+pub fn wfs_unix_filetime(seconds: i64, nanos: u32) -> WfsResult can(Alloc) {
+    return ok(unix_ticks(seconds, nanos));
+}
+@export("C")
+pub fn wfs_unix_ns(ns: i64) -> WfsResult can(Alloc) {
+    let whole = ns / 1000000000; let rem = ns % 1000000000;
+    if rem < 0 { return ok(unix_ticks(whole - 1, (rem + 1000000000) as u32)); }
+    return ok(unix_ticks(whole, rem as u32));
+}
+@export("C")
+pub fn wfs_filetime_unix(ft: u64) -> WfsResult can(Alloc) {
+    var r = ok((ft / 10000000) -% 11644473600u64);
+    r.aux = (ft % 10000000) * 100; return r;
+}
+@export("C")
+pub fn wfs_system_time(ft: u64, out: WfsOutput) -> WfsResult can(Alloc) {
+    let t = try calendar(ft) else |e| return fail(e);
+    var b = try zeros(16) else |e| return fail(e);
+    defer (move b).dispose();
+    let fields: [u16; 8] = [t.year, t.month, t.weekday, t.day, t.hour, t.minute, t.second, t.millis];
+    for i in 0usize..8usize { put(inout b, i * 2, 2, fields[i] as u64); }
+    return out.send(b.as_slice());
+}
+@export("C")
+pub fn wfs_filetime(t: WfsTime) -> WfsResult can(Alloc) {
+    return scalar(ticks(t));
+}
+@export("C")
+pub fn wfs_time_zone(dynamic: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(zone(dynamic));
+}
+@export("C")
+pub fn wfs_local_time(data: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let data = try data.bytes() else |e| return fail(e);
+    if data.len() != 8 && data.len() != 16 { return fail(87); } return out.send(data);
+}
+@export("C")
+pub fn wfs_date_format(t: WfsTime, pattern: WfsBytes, clock: bool, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    let pattern = try pattern.text() else |e| return fail(e);
+    return out.string(format_time(t, pattern, clock), wide, true);
+}
+@export("C")
+pub fn wfs_delay_deadline(now: u64, ft: u64, interval: i64) -> WfsResult can(Alloc) {
+    return ok(deadline(now, ft, interval));
+}
+@export("C")
+pub fn wfs_counter(ns: u64) -> WfsResult can(Alloc) {
+    var r = ok(ns / 100); r.aux = 10000000; return r;
+}
+@export("C")
+pub fn wfs_tick_count(ns: u64) -> WfsResult can(Alloc) {
+    return ok(ns / 1000000);
+}
+@export("C")
+pub fn wfs_timer_resolution(desired: u32) -> WfsResult can(Alloc) {
+    var r = ok(if desired < 5000 { 5000u64 } else if desired > 156250 { 156250u64 } else { desired as u64 });
+    r.aux = 156250; r.flags = 5000; return r;
+}
+@export("C")
+pub fn wfs_time_adjustment() -> WfsResult can(Alloc) {
+    var r = ok(156250); r.aux = 156250; r.flags = 1; return r;
+}
+@export("C")
+pub fn wfs_version() -> WfsResult can(Alloc) {
+    return ok((19045u64 << 16) | 10);
+}
+@export("C")
+pub fn wfs_version_ex(wide: bool, size: usize, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(version(wide, size));
+}
+@export("C")
+pub fn wfs_verify_version(data: WfsBytes, wide: bool, types: u32, conditions: u64) -> WfsResult can(Alloc) {
+    let data = try data.bytes() else |e| return fail(e);
+    return status(verify(data, wide, types, conditions));
+}
+@export("C")
+pub fn wfs_condition_mask(initial: u64, types: u32, op: u32) -> WfsResult can(Alloc) {
+    var m = initial;
+    for i in 0u32..8u32 { if (types & (1u32 << i)) != 0 { m |= ((op & 7) as u64) << (3 * i); } }
+    return ok(m);
+}
+@export("C")
+pub fn wfs_product_info() -> WfsResult can(Alloc) {
+    return ok(48);
+}
+@export("C")
+pub fn wfs_firmware_type() -> WfsResult can(Alloc) {
+    return ok(2);
+}
+@export("C")
+pub fn wfs_wow64() -> WfsResult can(Alloc) {
+    var r = ok(0); r.aux = 0x8664; return r;
+}
+@export("C")
+pub fn wfs_priority_class() -> WfsResult can(Alloc) {
+    return ok(32);
+}
+@export("C")
+pub fn wfs_startup_info(out: WfsOutput) -> WfsResult can(Alloc) {
+    var b = try zeros(104) else |e| return fail(e); defer (move b).dispose();
+    put(inout b, 0, 4, 104); return out.send(b.as_slice());
+}
+@export("C")
+pub fn wfs_power_status(out: WfsOutput) -> WfsResult can(Alloc) {
+    var b = try zeros(12) else |e| return fail(e); defer (move b).dispose();
+    put(inout b, 0, 4, 0xff8001); put(inout b, 4, 8, u64.MAX); return out.send(b.as_slice());
+}
+@export("C")
+pub fn wfs_power_scheme(out: WfsOutput) -> WfsResult can(Alloc) {
+    let guid: [u8; 16] = [218, 127, 94, 140, 191, 232, 150, 74, 154, 133, 166, 226, 58, 140, 99, 92];
+    return out.send(guid[..]);
+}
+@export("C")
+pub fn wfs_power_name(out: WfsOutput) -> WfsResult can(Alloc) {
+    var r = out.text("High performance", true, true);
+    r.value *= 2;
+    if r.error == 122 { r.error = if ptr_is_null(out.ptr) { 0u32 } else { 234u32 }; }
+    return r;
+}
+@export("C")
+pub fn wfs_user_name(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("AluminOS", wide, true);
+}
+@export("C")
+pub fn wfs_computer_name(wide: bool, extended: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    var r = out.text("ALUMINOS", wide, false);
+    if r.error == 122 { r.error = if wide && !extended { 111u32 } else { 234u32 }; } return r;
+}
+@export("C")
+pub fn wfs_user_profile(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text(folder(40, false), wide, true);
+}
+@export("C")
+pub fn wfs_known_folder(id: u32, guid: bool, wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text(folder(id, guid), wide, false);
+}
+@export("C")
+pub fn wfs_windows_directory(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("C:\\Windows", wide, false);
+}
+@export("C")
+pub fn wfs_system_directory(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("C:\\Windows\\System32", wide, false);
+}
+@export("C")
+pub fn wfs_temp_path(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("C:\\tmp\\", wide, false);
+}
+@export("C")
+pub fn wfs_volume_path(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("C:\\", wide, false);
+}
+@export("C")
+pub fn wfs_drives(wide: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("C:\\\0", wide, false);
+}
+@export("C")
+pub fn wfs_drive_mask() -> WfsResult can(Alloc) {
+    return ok(4);
+}
+@export("C")
+pub fn wfs_drive_type(path: WfsBytes, wide: bool) -> WfsResult can(Alloc) {
+    let path = try path.text() else |e| return fail(e);
+    return ok(if wide || path.len() == 0 || sep(path[0]) || path[0] == 'c' || path[0] == 'C' { 3u64 } else { 1u64 });
+}
+@export("C")
+pub fn wfs_volume_info(wide: bool, label: WfsOutput, fs: WfsOutput) -> WfsResult can(Alloc) {
+    let _ = label.text("AluminOS", wide, false); let _ = fs.text("NTFS", wide, false);
+    var r = ok(0x414c554d); r.aux = 255; r.flags = 0x3000f; return r;
+}
+@export("C")
+pub fn wfs_volume_enum(close: bool, paths: bool) -> WfsResult can(Alloc) {
+    if close { return ok(1); } return fail(if paths { 2u32 } else { 18u32 });
+}
+@export("C")
+pub fn wfs_disk_space(total: u64, free_bytes: u64, extended: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(disk(total, free_bytes, extended));
+}
+@export("C")
+pub fn wfs_console_mode(h: u64) -> WfsResult can(Alloc) {
+    if h < 4096 || h > 4098 { return fail(6); } return ok(0);
+}
+@export("C")
+pub fn wfs_console_input_count(h: u64) -> WfsResult can(Alloc) {
+    if h != 4096 { return fail(6); } return ok(0);
+}
+@export("C")
+pub fn wfs_console_title(out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.text("AluminOS", true, false);
+}
+@export("C")
+pub fn wfs_console_codepage(oem: bool) -> WfsResult can(Alloc) {
+    return ok(if oem { 437u64 } else { 65001u64 });
+}
+@export("C")
+pub fn wfs_console_info(h: u64, cursor: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    if h == 4096 && !cursor { return fail(6); }
+    var b = try zeros(if cursor { 8usize } else { 22usize }) else |e| return fail(e);
+    defer (move b).dispose();
+    if cursor { put(inout b, 0, 4, 25); put(inout b, 4, 4, 1); }
+    else { put(inout b, 0, 4, 0x280078);
+        put(inout b, 8, 2, 7);
+        put(inout b, 14, 4, 0x270077);
+        put(inout b, 18, 4, 0x280078); }
+    return out.send(b.as_slice());
+}
+@export("C")
+pub fn wfs_scan_open(pid: u32, id: u64, owner: u64, dir: WfsBytes, pattern: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let dir = try dir.text() else |e| return fail(e);
+    let pattern = try pattern.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid;
+            if owner != 0 { let entry = try s.files.find(pid, owner) else |e| return fail(e);
+                if (s.files.meta(entry).attrs & 16) == 0 { return fail(87); } }
+            return status(s.dirs.open(pid, id, owner, dir, pattern));
+        });
+}
+@export("C")
+pub fn wfs_scan_add(pid: u32, id: u64, name: WfsBytes, meta: WfsMeta) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let name = try name.text() else |e| return fail(e);
+    return locked(|inout s| {
+            return scalar(s.dirs.add(pid, id, name, meta));
+        });
+}
+@export("C")
+pub fn wfs_scan_next(pid: u32, id: u64, index: usize, wide: bool, first: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return s.dirs.next(pid, id, index, wide, first, 1, true, out);
+        });
+}
+@export("C")
+pub fn wfs_scan_close(pid: u32, id: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return status(s.dirs.close(pid, id));
+        });
+}
+@export("C")
+pub fn wfs_watch(pid: u32, req: WfsWatch, path: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid;
+            if req.over != 0 {
+                let entry = try s.files.find(pid, req.handle) else |e| return fail(e);
+                if (s.files.meta(entry).attrs & 16) == 0 { return fail(267); }
+                let dir = try s.files.path(entry) else |e| return fail(e);
+                defer (move dir).dispose();
+                return status(s.dirs.watch(pid, req, dir.as_slice()));
+            }
+            let dir = try normalize(path, s.processes.at[i].cwd.as_slice()) else |e| return fail(e);
+            defer (move dir).dispose();
+            return status(s.dirs.watch(pid, req, dir.as_slice()));
+        });
+}
+@export("C")
+pub fn wfs_notify(path: WfsBytes, action: u32, filter: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let path = try path.text() else |e| return fail(e);
+    return locked(|inout s| {
+            return scalar(s.dirs.notify(path, action, filter));
+        });
+}
+@export("C")
+pub fn wfs_cancel(pid: u32, h: u64, over: u64, tid: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return ok(s.dirs.cancel(pid, h, over, tid));
+        });
+}
+@export("C")
+pub fn wfs_poll(pid: u32, h: u64, over: u64, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return s.dirs.poll(pid, h, over, out);
+        });
+}
+@export("C")
+pub fn wfs_watch_close(pid: u32, h: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            s.dirs.retire(pid, h, 0); return ok(1);
+        });
+}
+@export("C")
+pub fn wfs_thread_exit(pid: u32, tid: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            if tid == 0 { return fail(87); }
+            let i = try s.index(pid) else |e| return fail(e);
+            s.processes.at[i].thread_exit(tid as u64);
+            s.dirs.retire(pid, 0, tid); s.mail.retire(pid, tid); return ok(1);
+        });
+}
+@export("C")
+pub fn wfs_change_filter(filter: u32, address: u64, len: u32) -> WfsResult can(Alloc) {
+    if !valid_filter(filter) || !valid_buffer(address, len) { return fail(87); } return ok(1);
+}
+@export("C")
+pub fn wfs_change_record(action: u32, name: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let name = try name.text() else |e| return fail(e);
+    var r = out.buffer(change(action, name)); if r.error == 122 { return ok(0); } return r;
+}
+@export("C")
+pub fn wfs_ranges(a: u64, alen: u64, b: u64, blen: u64) -> WfsResult can(Alloc) {
+    return ok(if overlap(a, alen, b, blen) { 1u64 } else { 0u64 });
+}
+@export("C")
+pub fn wfs_access(requested: u32) -> WfsResult can(Alloc) {
+    return ok(grant(requested) as u64);
+}
+@export("C")
+pub fn wfs_pipe_create(pid: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid; return s.pipes.create(pid);
+        });
+}
+// An empty pipe with live writers returns 997. Retry after waking outside the table lock.
+@export("C")
+pub fn wfs_pipe_read(pid: u32, h: u64, peek: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return s.pipes.read(pid, h, peek, out);
+        });
+}
+@export("C")
+pub fn wfs_pipe_write(pid: u32, h: u64, data: WfsBytes) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let data = try data.bytes() else |e| return fail(e);
+    return locked(|inout s| {
+            return s.pipes.write(pid, h, data);
+        });
+}
+@export("C")
+pub fn wfs_file_type(pid: u32, h: u64) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            if h >= 4096 && h <= 4099 { return ok(2); }
+            if let Ok(_) = s.pipes.find(pid, h) { return ok(3); }
+            let _ = try s.files.find(pid, h) else |e| return fail(e);
+            return ok(1);
+        });
+}
+@export("C")
+pub fn wfs_format_message(wide: bool, flags: u32, id: u32, size: u32, template: WfsBytes, words: WfsBytes, strings: WfsBytes, out: WfsOutput) -> WfsResult can(Alloc) {
+    let template = try template.text() else |e| return fail(e);
+    let words = try words.bytes() else |e| return fail(e);
+    let strings = try strings.text() else |e| return fail(e);
+    return message(wide, flags, id, size, template, words, strings, out);
+}
+@export("C")
+pub fn wfs_io_status(write: bool, requested: u32, bytes: u32, error: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    return io_status(write, requested, bytes, error, out);
+}
+@export("C")
+pub fn wfs_queue_io(pid: u32, tid: u32, routine: u64, over: u64, bytes: u64, error: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let i = try s.index(pid) else |e| return fail(e);
+            let _ = s.processes.at[i].pid;
+            return s.mail.queue(pid, tid, routine, over, bytes, error);
+        });
+}
+@export("C")
+pub fn wfs_take_io(pid: u32, tid: u32, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return s.mail.take(pid, tid, out);
+        });
+}
+@export("C")
+pub fn wfs_io_counters(out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.buffer(zeros(48));
+}
+@export("C")
+pub fn wfs_stack_limits(teb: WfsBytes) -> WfsResult can(Alloc) {
+    let teb = try teb.bytes() else |e| return fail(e);
+    if teb.len() < 24 { return ok(0); } var r = ok(read(teb, 16, 8));
+    r.aux = read(teb, 8, 8);
+    return r;
+}
+@export("C")
+pub fn wfs_reopen(pid: u32, h: u64, access: u32, share: u32, flags: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            let idx = try s.files.find(pid, h) else |e| return fail(e);
+            let path = try s.files.path(idx) else |e| return fail(e);
+            defer (move path).dispose();
+            let m = s.files.meta(idx);
+            return s.files.open(path.as_slice(), pid, WfsOpen { access: access, share: share, flags: flags, disposition: 3, inherit: false }, true, m);
+        });
+}
+@export("C")
+pub fn wfs_mutation_plan(op: u32, src: WfsBytes, dst: WfsBytes, exists: bool, overwrite: bool) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let src = try src.text() else |e| return fail(e);
+    let dst = try dst.text() else |e| return fail(e);
+    return locked(|inout s| {
+            let r = plan(op, src, dst, exists, overwrite);
+            if r.error != 0 { return r; }
+            if op == UNLINK || op == RENAME || op == RMDIR { try s.files.removable(src) else |e| return fail(e); }
+            if exists && op == RENAME { try s.files.removable(dst) else |e| return fail(e); }
+            return r;
+        });
+}
+@export("C")
+pub fn wfs_mutation_done(op: u32, src: WfsBytes, dst: WfsBytes, directory: bool, error: u32) -> WfsResult can(Alloc, LockLevel <= 1) {
+    let src = try src.text() else |e| return fail(e);
+    let dst = try dst.text() else |e| return fail(e);
+    return locked(|inout s| {
+            if op < MKDIR || op > RMDIR { return fail(87); }
+            if error != 0 {
+                if op == LINK && error == 50 { var r = ok(COPY as u64);
+                    r.flags = 1;
+                    return r; }
+                if op == MKDIR { return fail(3); }
+                return fail(if error == 2 || error == 183 || error == 112 { error } else { 5u32 });
+            }
+            if op == RENAME {
+                try s.files.move_path(src, dst) else |e| return fail(e);
+                let mask = if directory { 2u32 } else { 1u32 };
+                let n = try s.dirs.notify(src, 4, mask) else |e| return fail(e);
+                let m = try s.dirs.notify(dst, 5, mask) else |e| return fail(e);
+                return ok(n + m);
+            }
+            if op == MKDIR { return scalar(s.dirs.notify(src, 1, 2)); }
+            if op == RMDIR || op == UNLINK { return scalar(s.dirs.notify(src, 2, if op == RMDIR { 2u32 } else { 1u32 })); }
+            return scalar(s.dirs.notify(dst, 1, 1));
+        });
+}
+@export("C")
+pub fn wfs_copy_step(total: u64, offset: u64, pending: u64, count: u64, initial: bool) -> WfsResult can(Alloc) {
+    return copy_step(total, offset, pending, count, initial);
+}
+// Use the index from wds_peek. Advance to aux on success or exhaustion. Keep the old index on overflow.
+@export("C")
+pub fn wfs_scan_batch(pid: u32, id: u64, index: usize, first: bool, class: u32, single: bool, out: WfsOutput) -> WfsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| {
+            return s.dirs.next(pid, id, index, true, first, class, single, out);
+        });
+}
+@export("C")
+pub fn wfs_nt_entry(name: WfsBytes, meta: WfsMeta, class: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    let name = try name.text() else |e| return fail(e);
+    return out.buffer(nt_entry(name, meta, class));
+}
+// Signed nanoseconds use the two’s complement bit pattern in value. Error 534 means the result exceeds i64.
+@export("C")
+pub fn wfs_filetime_ns(ft: u64) -> WfsResult can(Alloc) {
+    let epoch = 116444736000000000u64;
+    let n = if ft < epoch { epoch - ft } else { ft - epoch };
+    if n > 92233720368547758 { return fail(534); }
+    return ok(if ft < epoch { 0u64 -% (n * 100) } else { n * 100 });
+}
+@export("C")
+pub fn wfs_hosts_file(content: bool, out: WfsOutput) -> WfsResult can(Alloc) {
+    return out.send(if content { "127.0.0.1 localhost\r\n::1 localhost\r\n" } else { "C:\\Windows\\System32\\drivers\\etc\\hosts" });
+}
+@export("C")
+pub fn wfs_console_read(h: u64) -> WfsResult can(Alloc) {
+    if h != 4096 && h != 4099 { return fail(6); } return ok(0);
+}
+@export("C")
+pub fn wfs_console_input(len: u32) -> WfsResult can(Alloc) {
+    return ok(len as u64);
+}
+@export("C")
+pub fn wfs_processor_number(cpu: u32) -> WfsResult can(Alloc) {
+    var r = ok(cpu as u64); r.aux = (cpu / 64) as u64; r.flags = cpu % 64; return r;
+}
+@export("C")
+pub fn wfs_wide_length(data: WfsBytes) -> WfsResult can(Alloc) {
+    let data = try data.bytes() else |e| return fail(e);
+    if data.len() % 2 != 0 { return fail(87); }
+    for j in 0usize..data.len() / 2 { if read(data, 2 * j, 2) == 0 { return ok(j as u64); } }
+    return ok((data.len() / 2) as u64);
+}

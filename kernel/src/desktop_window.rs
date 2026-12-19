@@ -1,4 +1,4 @@
-//! SDL producer to desktop compositor. A queued frame owns one producer
+//! Native window to desktop compositor. A queued frame owns one producer
 //! reference until imported or rejected. Only the compositor edits its scene.
 use alloc::collections::{BTreeMap,VecDeque};
 use core::ffi::c_void;
@@ -6,9 +6,9 @@ use crate::local_lock::LocalLock;
 use aluminos_scheduler::Thread;
 use crate::mesa_gpu::PublishedGpuImage;
 use crate::native_window::{Geometry,Input,Output};
-use crate::derpl_bridge::{self as bs, BsSeat, BsSurface, BsDamage};
+use crate::derpl_bridge as bs;
+use aluminos_desktop::native_abi_ffi::*;
 use crate::browser_owner::{BrowserOwner,shell_owner};
-use aluminos_browser_interaction::NativeServices;
 use aluminos_desktop::WindowId;
 use aluminos_scene::{Color,Rect};
 
@@ -18,17 +18,17 @@ enum Endpoint {
     Nvidia { owner:usize, info:crate::nvidia_gsp_init::RenderInfo, mode:Output },
     Intel {
     scanout:Option<usize>, owner:usize, snapshot:crate::intel_application::Snapshot,
-    mode:Output, frames:&'static crate::frame_owner::Frames,
+    mode:Output,
     }
 }
 // The compositor owns immutable HWCONFIG until all application workers join.
 unsafe impl Send for Endpoint {}
 static ENDPOINT:LocalLock<Option<Endpoint>>=LocalLock::new(None);
 pub(crate) fn install(scanout:Option<usize>,owner:*mut c_void,snapshot:crate::intel_application::Snapshot,
-    frames:&'static crate::frame_owner::Frames,timing:aluminos_display::edid::Timing) {
+    timing:aluminos_display::edid::Timing) {
     let mode=Output{geometry:Geometry{x:0,y:0,width:timing.width,height:timing.height},refresh:timing.refresh_millihz().unwrap()};
     ENDPOINT.with(|endpoint| {
-        assert!(endpoint.replace(Endpoint::Intel{scanout,owner:owner as usize,snapshot,frames,mode}).is_none());
+        assert!(endpoint.replace(Endpoint::Intel{scanout,owner:owner as usize,snapshot,mode}).is_none());
     });
 }
 pub(crate) fn install_software(bounds: Rect) {
@@ -56,357 +56,147 @@ pub(crate) fn uninstall() {
     ENDPOINT.with(Option::take);
 }
 fn endpoint()->Option<Endpoint>{ENDPOINT.with(|endpoint| *endpoint)}
-use core::sync::atomic::{AtomicU64,AtomicU8,Ordering};
-const DESKTOP:u8=0;
-const REQUESTED:u8=1;
-const EXCLUSIVE:u8=2;
-const RESTORING:u8=3;
-static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
-static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
-static INPUT_EPOCH:AtomicU64=AtomicU64::new(0);
-static DRAINED_EPOCH:AtomicU64=AtomicU64::new(0);
+use core::sync::atomic::{AtomicU64, Ordering};
+
 
 static SHARED_CLIPBOARD:spin::Mutex<Option<alloc::string::String>>=spin::Mutex::new(None);
 static CLIPBOARD_PUSH_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static CLIPBOARD_LAST_GEN:AtomicU64=AtomicU64::new(0);
-static DESKTOP_UI_SCALE_PERCENT:core::sync::atomic::AtomicU32=core::sync::atomic::AtomicU32::new(100);
-
 pub(crate) fn set_ui_scale_percent(percent: u32) {
-    DESKTOP_UI_SCALE_PERCENT.store(percent.clamp(100, 300), Ordering::Release);
+    loop {
+        let shell = nsa_shell();
+        if nsa_settings(shell.revision, shell.theme, percent)
+            || shell.revision == u64::MAX || shell.layout == u64::MAX { break; }
+    }
 }
-pub(crate) fn ui_scale_percent() -> u32 {
-    DESKTOP_UI_SCALE_PERCENT.load(Ordering::Acquire)
-}
-pub(crate) fn desktop_dpi() -> u32 {
-    (96 * ui_scale_percent() + 50) / 100
-}
+pub(crate) fn ui_scale_percent() -> u32 { nsa_shell().scale }
+pub(crate) fn desktop_dpi() -> u32 { nsa_dpi() }
 
 pub(crate) fn clipboard_get()->Option<alloc::string::String>{
     SHARED_CLIPBOARD.lock().clone()
 }
 
+static CLIPBOARD_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn clipboard_revision() -> u64 {
+    CLIPBOARD_REVISION.load(Ordering::Acquire)
+}
+
 pub(crate) fn clipboard_set(text:Option<alloc::string::String>){
-    {
+    update_clipboard(None,text);
+}
+
+pub(crate) fn clipboard_set_if_current(revision:u64,text:Option<alloc::string::String>)->u64 {
+    update_clipboard(Some(revision),text)
+}
+
+fn update_clipboard(expected:Option<u64>,text:Option<alloc::string::String>)->u64 {
+    let revision = {
         let mut shared = SHARED_CLIPBOARD.lock();
+        if let Some(old)=expected && clipboard_revision()!=old {return old;}
         *shared = text;
         CLIPBOARD_PUSH_PENDING.store(true, Ordering::Release);
-    }
+        CLIPBOARD_REVISION.fetch_add(1,Ordering::AcqRel).wrapping_add(1)
+    };
     if endpoint().is_some() {
         shell_owner().wake_foreground();
     }
+    revision
 }
 
-// A native ID is the non-reusable DerpL lease itself. Keep only the ABI
-// delivery state and foreign resources which the scalar session cannot own.
-// Lock order is owner State (or provider State) -> SESSION, never the reverse.
-#[derive(Default)]
-struct Client {
-    hidden: bool,
-    parent: Option<u64>,
-    relative_on_map: bool,
-    buttons: u32,
-    held: alloc::vec::Vec<Input>,
-    input_ns: u64,
-    pending: Option<(usize, u64)>,
-    flight: Option<Submission>,
-}
-struct Session {
-    clients: BTreeMap<u64, Client>,
-    events: VecDeque<Input>,
-    // Relative is a property of the current DerpL client grab. Shell focus
-    // (editor, decoration or popup) temporarily excludes native keyboard input.
-    relative: bool,
-    shell_focus: bool,
-    stopping: bool,
-}
-static SESSION: LocalLock<Session> = LocalLock::new(Session {
-    clients: BTreeMap::new(), events: VecDeque::new(),
-    relative: false, shell_focus: false, stopping: false,
-});
+// Keep the kernel bridge ABI checked while the compositor uses native receipts.
+const _: fn(u64, bs::BsFrame) -> bool = bs::dw_submit;
+const _: fn(u64, usize, u64) -> Option<bs::BsFrame> = bs::dw_retry;
 
-impl Session {
-    fn focus(&self) -> u64 {
-        if self.shell_focus { 0 } else { bs::bs_input_state().focus }
-    }
+fn key() -> u64 { nsa_runtime().provider }
+fn rect(r: Rect) -> NsaRect { NsaRect { x:r.x,y:r.y,width:r.width,height:r.height } }
+fn scene(r: NsaRect) -> Rect { Rect { x:r.x,y:r.y,width:r.width,height:r.height } }
 
-    fn pointer_target(&self, x: i32, y: i32) -> u64 {
-        // Child surfaces participate in pacing, but Win32 dispatches their
-        // input through the top-level HWND selected by the desktop.
-        let id = bs::bs_pointer_target(x, y);
-        self.clients.get(&id).and_then(|c| c.parent).unwrap_or(id)
-    }
-
-    fn hide(&self, id: u64) {
-        for (&candidate, client) in &self.clients {
-            if candidate == id || client.parent == Some(id) {
-                let mut surface = bs::bs_surface_info(candidate).surface;
-                surface.visible = false;
-                bs::bs_surface_configure(candidate, surface);
-            }
-        }
-    }
-
-    fn relative_target(&self) -> u64 {
-        if self.relative { bs::bs_input_state().capture } else { 0 }
-    }
-
-    fn enqueue(&mut self, event: Input) {
-        self.events.push_back(event);
-        INPUT_EPOCH.fetch_add(1, Ordering::Release);
-    }
-
-    fn lose_input(&mut self, id: u64) {
-        // Do not lose a release already owed to the consumer, even when the
-        // ordinary queue is full. Only synthesize for downs actually delivered.
-        self.events.retain(|e| e.window != id || e.kind == 7 ||
-            (e.flags == 0 && matches!(e.kind, 1 | 3)));
-        let Some(client) = self.clients.get_mut(&id) else { return };
-        client.relative_on_map = false;
-        client.input_ns = 0;
-        client.buttons = 0;
-        for mut event in core::mem::take(&mut client.held) {
-            event.flags = 0;
-            if !self.events.iter().any(|e| e.window == id && e.kind == event.kind && e.code == event.code) {
-                self.enqueue(event);
-            }
-        }
-        self.enqueue(Input { window: id, kind: 5, ..Default::default() });
-    }
-
-    fn reconcile(&mut self, old: BsSeat, old_focus: u64) {
-        let seat = bs::bs_input_state();
-        let focus = self.focus();
-        let lost = old.capture != 0 && old.capture != seat.capture && !old.moving;
-        if lost || old_focus != focus {
-            self.relative = false;
-            if old_focus != 0 {
-                bs::bs_release_capture(old_focus);
-                self.lose_input(old_focus);
-            }
-            if focus != 0 {
-                self.enqueue(Input { window: focus, kind: 5, flags: 1, ..Default::default() });
-            }
-        }
-        if let Some(client) = self.clients.get_mut(&focus)
-            && core::mem::take(&mut client.relative_on_map) {
-            self.relative = bs::bs_capture(focus, false);
-        }
-    }
-
-    fn transition(&mut self, change: impl FnOnce(&mut Self)) {
-        let old = bs::bs_input_state();
-        let focus = self.focus();
-        change(self);
-        self.reconcile(old, focus);
-    }
-
-    fn dequeue(&mut self) -> Option<Input> {
-        while let Some(event) = self.events.pop_front() {
-            let id = event.window;
-            let info = bs::bs_surface_info(id);
-            if info.owner == 0 { continue; }
-            let release = event.flags == 0 && matches!(event.kind, 1 | 3 | 5);
-            if !release && event.kind != 7 {
-                let seat = bs::bs_input_state();
-                let surface = info.surface;
-                if self.stopping || !surface.visible || surface.minimized || surface.workspace != seat.workspace ||
-                    (matches!(event.kind, 1 | 5) && id != self.focus()) ||
-                    (event.kind == 2 && (event.flags == 1) != (id == self.relative_target())) {
-                    continue;
-                }
-            }
-            let client = self.clients.get_mut(&id)?;
-            if matches!(event.kind, 1 | 3) {
-                client.held.retain(|e| e.kind != event.kind || e.code != event.code);
-                if !release { client.held.push(event); }
-            }
-            if matches!(event.kind, 1..=4) && client.input_ns == 0 && info.surface.visible {
-                client.input_ns = event.time;
-            }
-            return Some(event);
-        }
-        None
-    }
-}
-
-pub(crate) fn register(owner: u64, g: Geometry, refresh: u32) -> u64 {
-    SESSION.with(|session| {
-        if session.stopping { return 0; }
-        // The virtual software output has no EDID refresh.
-        let rate = if refresh == 0 { 60_000 } else { u64::from(refresh) };
-        let surface = BsSurface {
-            workspace: bs::bs_input_state().workspace, x: g.x, y: g.y,
-            width: g.width, height: g.height, visible: false, minimized: false,
-            fullscreen: false, csd: false,
-        };
-        let id = bs::bs_surface_create(owner, surface, 1_000_000_000_000 / rate);
-        if id != 0 { session.clients.insert(id, Client::default()); }
-        id
-    })
+pub(crate) fn register(owner: u64, g: Geometry, _refresh: u32) -> u64 {
+    if stopping() { return 0; }
+    nsa_window_create(key(),owner,g.into())
 }
 
 pub(crate) fn unregister(id: u64) {
-    SESSION.with(|session| {
-        session.transition(|session| {
-            session.hide(id);
-            bs::bs_surface_destroy(id);
-        });
-        if let Some(client) = session.clients.remove(&id)
-            && let Some(f) = client.flight && f.chain == 0 && f.committed {
-            SOFTWARE_RECEIPTS.with(|receipts| receipts.remove(&f.receipt));
-        }
-        session.events.retain(|e| e.window != id);
-    });
-    take_close(id);
+    let rt=nsa_runtime();
+    if nsa_destroy(rt.provider,rt.owner,id) {
+        nsa_retire_window(rt.provider,id,nsa_window(rt.provider,id).surface);
+    }
 }
 
 pub(crate) fn configure_direct(id: u64, g: Geometry, fullscreen: bool, visible: Option<bool>) {
-    SESSION.with(|session| session.transition(|session| {
-        let Some(client) = session.clients.get_mut(&id) else { return };
-        if let Some(show) = visible {
-            client.hidden = !show;
-            if !show { client.relative_on_map = false; }
-        }
-        let mut surface = bs::bs_surface_info(id).surface;
-        surface.x = g.x;
-        surface.y = g.y;
-        surface.width = g.width;
-        surface.height = g.height;
-        surface.fullscreen = fullscreen;
-        surface.workspace = bs::bs_input_state().workspace;
-        if let Some(show) = visible { surface.visible = show; }
-        if bs::bs_surface_configure(id, surface) && visible == Some(true) {
-            session.shell_focus = false;
-            bs::bs_focus(id);
-        }
-    }));
+    let key=key();
+    let w=nsa_window(key,id);
+    if !fullscreen && !w.fullscreen { nsa_geometry(key,id,g.into()); }
+    if let Some(show)=visible { nsa_visible(key,id,show,true); }
 }
 
 pub(crate) fn direct_input() -> (u64, bool) {
-    SESSION.with(|session| {
-        let id = session.focus();
-        (id, id != 0 && session.relative_target() == id)
-    })
+    let seat=nsa_shell();
+    (seat.focus,seat.relative)
 }
 
+// Relative motion is summed by the seat. Other coordinates carry SDL float
+// bits, including subpixel wheel deltas and scaled absolute positions.
+fn enqueue(e:Input)->bool {
+    let delta=e.kind==2 && e.flags==1;
+    let encode=|v:f32| if delta {v as i32} else {v.to_bits() as i32};
+    nsa_input(key(),NsaInput{window:e.window,time:e.time,kind:e.kind,code:e.code,flags:e.flags,
+        x:encode(e.x),y:encode(e.y),width:e.geometry.width,height:e.geometry.height})
+}
 pub(crate) fn queue_direct(event: Input) {
-    SESSION.with(|session| {
-        if session.focus() != event.window { return; }
-        if event.kind == 3 && let Some(client) = session.clients.get_mut(&event.window) {
-            let bit = 1u32 << event.code;
-            if event.flags != 0 {
-                client.buttons |= bit;
-                bs::bs_capture(event.window, false);
-            } else {
-                client.buttons &= !bit;
-                if !session.relative && client.buttons == 0 { bs::bs_release_capture(event.window); }
-            }
-        }
-        session.enqueue(event);
-    });
+    if nsa_shell().focus == event.window { enqueue(event); }
 }
-
 pub(crate) fn set_relative_pointer(id: u64, enabled: bool) {
-    SESSION.with(|session| {
-        let focus = session.focus();
-        let Some(client) = session.clients.get_mut(&id) else { return };
-        // A game may enable relative mode before its first swapchain image.
-        client.relative_on_map = enabled && !client.hidden && !bs::bs_surface_info(id).surface.visible;
-        if focus != id { return; }
-        let seat = bs::bs_input_state();
-        if enabled {
-            session.relative = !seat.moving && (seat.capture == id || bs::bs_capture(id, false));
-        } else if session.relative {
-            session.relative = false;
-            if client.buttons == 0 { bs::bs_release_capture(id); }
-        }
-        session.events.retain(|e| e.window != id || e.kind != 2);
-    });
+    nsa_relative(key(),id,enabled);
 }
-
-// Visible windows on other outputs share the active seat domain. Inactive
-// workspaces retain their scene pixels without becoming eligible for input.
 pub(crate) fn sync_session(s: &crate::browser_services::State) {
     project_windows(&s.desktop, &s.sdl_windows);
 }
 
 fn project_windows(desktop: &aluminos_desktop::Desktop, windows: &Windows) {
     if windows.mapped.is_empty() && windows.subsurfaces.is_empty() { return; }
-    let layout = desktop.output_layout();
-    let output = layout.for_rect(aluminos_desktop::shell::active_output(desktop));
-    let workspace = ((output as u64) << 8) | u64::from(desktop.active_workspace(output));
-    let focused = desktop.focused().and_then(|w| windows.native_id(w));
-    SESSION.with(|session| {
-        if session.stopping || scanout_exclusive() { return; }
-        session.transition(|session| {
-            let old = bs::bs_input_state();
-            if old.workspace != workspace { bs::bs_workspace_switch(workspace); }
-            for (&id, &(w, _, _)) in &windows.mapped {
-                let Some(client) = session.clients.get(&id) else { continue };
-                let Some(bounds) = desktop.content_bounds(w) else { continue };
-                let active = desktop.input_bounds(w).is_some();
-                let slot = desktop.window_workspace(w).unwrap_or_default();
-                let monitor = layout.for_rect(desktop.bounds(w).unwrap_or(bounds));
-                let on_workspace = desktop.active_workspace(monitor) == slot;
-                let surface = BsSurface {
-                    workspace: if on_workspace { workspace } else { ((monitor as u64) << 8) | u64::from(slot) },
-                    x: bounds.x, y: bounds.y, width: bounds.width.max(1), height: bounds.height.max(1),
-                    visible: !client.hidden && !windows.hidden.contains(&id),
-                    minimized: on_workspace && !active,
-                    fullscreen: desktop.is_fullscreen(w), csd: desktop.is_client_decorated(w),
-                };
-                if old.moving && old.capture == id && desktop.pointer_capture() == Some(w) {
-                    bs::bs_drag_move(id, bounds.x, bounds.y);
-                }
-                let previous = bs::bs_surface_info(id).surface;
-                if (previous.width, previous.height) != (surface.width, surface.height)
-                    && let Some(client) = session.clients.get_mut(&id) {
-                    client.pending = None;
-                }
-                if previous != surface {
-                    bs::bs_surface_configure(id, surface);
-                }
-            }
-            let top = bs::bs_input_state();
-            for (&id, &(parent, rect, shown)) in &windows.subsurfaces {
-                let Some(client) = session.clients.get_mut(&id) else { continue };
-                client.parent = Some(parent);
-                let base = bs::bs_surface_info(parent).surface;
-                let surface = BsSurface {
-                    x: base.x.saturating_add(rect.x), y: base.y.saturating_add(rect.y),
-                    width: rect.width.max(1), height: rect.height.max(1),
-                    workspace: base.workspace, minimized: base.minimized, csd: true, fullscreen: false,
-                    visible: shown && !client.hidden && base.visible && windows.mapped.contains_key(&parent)
-                        && rect.width != 0 && rect.height != 0,
-                };
-                let previous = bs::bs_surface_info(id).surface;
-                if previous != surface {
-                    if (previous.width, previous.height) != (surface.width, surface.height) {
-                        client.pending = None;
-                    }
-                    bs::bs_surface_configure(id, surface);
-                }
-            }
-            if let Some(id) = focused {
-                if old.focus != id { session.shell_focus = false; }
-                if bs::bs_input_state().focus != id && bs::bs_focus(id) && top.capture == id {
-                    // Configuring a newly mapped child can temporarily raise
-                    // it above its parent within this one seat transaction.
-                    bs::bs_capture(id, top.moving);
-                }
-            } else if SCANOUT.load(Ordering::Acquire) != EXCLUSIVE {
-                session.shell_focus = true;
-            }
-            if old.moving && desktop.pointer_capture().and_then(|w| windows.native_id(w)) != Some(old.capture) {
-                bs::bs_release_capture(old.capture);
-            }
-        });
-    });
+    let rt=nsa_runtime();
+    if rt.stopping || rt.scanout!=0 { return; }
+    let key=rt.provider;
+    let layout=desktop.output_layout();
+    let output=layout.for_rect(aluminos_desktop::shell::active_output(desktop));
+    let workspace=((output as u64)<<8)|u64::from(desktop.active_workspace(output));
+    let old=nsa_shell();
+    if old.workspace!=workspace { nsa_workspace(key,workspace); }
+    for (&id,&(w,_,_)) in &windows.mapped {
+        let Some(bounds)=desktop.content_bounds(w) else { continue; };
+        let slot=desktop.window_workspace(w).unwrap_or_default();
+        let monitor=layout.for_rect(desktop.bounds(w).unwrap_or(bounds));
+        let active=desktop.active_workspace(monitor)==slot;
+        let space=if active {workspace} else {((monitor as u64)<<8)|u64::from(slot)};
+        let minimized=active && desktop.input_bounds(w).is_none();
+        let native=nsa_window(key,id);
+        if native.workspace!=space || native.minimized!=minimized { nsa_project(key,id,space,minimized); }
+        if !native.fullscreen && native.bounds!=rect(bounds) && native.configure==0 {
+            nsa_geometry(key,id,rect(bounds));
+        }
+    }
+    for (&id,&(parent,r,shown)) in &windows.subsurfaces {
+        nsa_subsurface(key,id,parent,rect(r),shown && !windows.hidden.contains(&id));
+    }
+    let focus=desktop.focused().and_then(|w| windows.native_id(w)).unwrap_or(0);
+    if old.moving && desktop.pointer_capture().and_then(|w| windows.native_id(w))!=Some(old.capture) {
+        nsa_end_move(key,old.capture);
+    }
+    if nsa_shell().focus!=focus { nsa_focus(key,focus); }
 }
 
-pub(crate) fn input_epoch()->u64{INPUT_EPOCH.load(Ordering::Acquire)}
-pub(crate) fn has_pending_input()->bool{INPUT_EPOCH.load(Ordering::Acquire)!=DRAINED_EPOCH.load(Ordering::Acquire)}
-pub(crate) fn mark_input_drained(epoch:u64){DRAINED_EPOCH.store(epoch,Ordering::Release);}
+pub(crate) fn input_epoch()->u64 { nsa_shell().epoch.wrapping_add(bs::dw_epoch()) }
+pub(crate) fn has_pending_input()->bool {
+    let s=nsa_shell();
+    s.epoch!=s.drained || bs::dw_pending_input()
+}
+pub(crate) fn mark_input_drained(epoch:u64) {
+    let raw=bs::dw_epoch();
+    let seat=nsa_shell().epoch;
+    if seat.wrapping_add(raw)==epoch { nsa_drained(seat); bs::dw_drained(raw); }
+}
 #[derive(Default)]
 struct FullscreenSeat {
     reports: aluminos_usb::input_queue::Queue,
@@ -417,9 +207,9 @@ static INPUT:LocalLock<Option<FullscreenSeat>>=LocalLock::new(None);
 
 pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_input::Event>>){
     if batches.is_empty() { return; }
-    if SCANOUT.load(Ordering::Acquire) == EXCLUSIVE {
+    if scanout_exclusive() {
         let (shutdown, alt_tab) = INPUT.with(|focus| {
-            if SCANOUT.load(Ordering::Acquire) != EXCLUSIVE { return (false, false); }
+            if !scanout_exclusive() { return (false, false); }
             let seat = focus.get_or_insert_with(Default::default);
             let mut shutdown = false;
             let mut alt_tab = false;
@@ -442,7 +232,7 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
                 }
                 seat.reports.push(&batch);
             }
-            INPUT_EPOCH.fetch_add(1, Ordering::Release);
+            bs::dw_input();
             (shutdown, alt_tab)
         });
         if alt_tab { release_scanout(); }
@@ -452,9 +242,9 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
     // Windowed FPS relative-mouse mode: intercept unclamped relative deltas
     // before the desktop cursor clamps at screen edges.
     let now = shell_owner().application_time();
-    SESSION.with(|session| {
-        let rel_window = session.relative_target();
-        if rel_window != 0 {
+    let seat=nsa_shell();
+    if seat.relative {
+            let rel_window=seat.capture;
             let mut dx = 0i32;
             let mut dy = 0i32;
             for batch in batches.iter_mut() {
@@ -472,26 +262,10 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
             }
             batches.retain(|b| !b.is_empty());
             if dx != 0 || dy != 0 {
-                let queue = &mut session.events;
-                if let Some(last) = queue.back_mut()
-                    && last.kind == 2 && last.flags == 1 && last.window == rel_window
-                {
-                    last.x += dx as f32;
-                    last.y += dy as f32;
-                } else if queue.len() < 256 {
-                    queue.push_back(crate::native_window::Input {
-                        window: rel_window, time: now,
-                        kind: 2,
-                        flags: 1,
-                        x: dx as f32,
-                        y: dy as f32,
-                        ..Default::default()
-                    });
-                }
-                INPUT_EPOCH.fetch_add(1, Ordering::Release);
+                queue_direct(Input {window:rel_window,time:now,kind:2,flags:1,
+                    x:dx as f32,y:dy as f32,..Default::default()});
             }
-        }
-    });
+    }
 }
 
 pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
@@ -500,136 +274,103 @@ pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
         reports.drain(aluminos_usb::input_queue::MAX_BATCHES + 1, sink);
     }
 }
-pub(crate) fn scanout_requested()->bool{SCANOUT.load(Ordering::Acquire)!=DESKTOP}
-pub(crate) fn scanout_exclusive()->bool{SCANOUT.load(Ordering::Acquire)==EXCLUSIVE}
+pub(crate) fn scanout_requested()->bool { nsa_runtime().scanout != 0 }
+pub(crate) fn scanout_exclusive()->bool { nsa_runtime().scanout == 2 }
 pub(crate) fn release_scanout(){
-    if SCANOUT.compare_exchange(EXCLUSIVE,RESTORING,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+    if nsa_scanout_release(nsa_runtime().generation) {
         crate::arch::runtime::set_gpu_priority(false);
         INPUT.with(Option::take);
-        SESSION.with(|session| session.transition(|session| {
-            let focus = session.focus();
-            if focus != 0 { session.hide(focus); }
-            session.shell_focus = true;
-        }));
-        push(Update::Resume);
-    } else {
-        let _=SCANOUT.compare_exchange(REQUESTED,DESKTOP,Ordering::AcqRel,Ordering::Acquire);
+        shell_owner().notify_input();
     }
 }
 pub(crate) fn suspend_scanout(mut retired:impl FnMut()->Result<bool,i32>)->Result<bool,i32>{
-    match SCANOUT.load(Ordering::Acquire){
-        REQUESTED=>{
-            if retired()? && SCANOUT.compare_exchange(REQUESTED,EXCLUSIVE,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-                crate::arch::runtime::set_gpu_priority(true);
-            }
-            Ok(true)
-        }
-        EXCLUSIVE|RESTORING=>Ok(true),
-        _=>Ok(false),
+    let claim=nsa_runtime();
+    if claim.scanout==1 && retired()? && nsa_scanout_resolve(claim.generation,true) {
+        crate::arch::runtime::set_gpu_priority(true);
+        if !scanout_exclusive() { crate::arch::runtime::set_gpu_priority(false); }
     }
+    Ok(claim.scanout!=0)
 }
 pub(crate) fn claim_or_hold_scanout()->bool{
-    SCANOUT.load(Ordering::Acquire)==EXCLUSIVE || claim_scanout()
-}
-fn claim_scanout()->bool{
     let owner=shell_owner();
     let deadline=owner.application_time().saturating_add(2_000_000_000);
-    loop {
-        match SCANOUT.compare_exchange(DESKTOP,REQUESTED,Ordering::AcqRel,Ordering::Acquire) {
-            Ok(_)|Err(REQUESTED)=>break,
-            Err(EXCLUSIVE)=>return true,
-            Err(RESTORING)=>{
-                if owner.application_time()>=deadline {return false;}
-                owner.notify_compositor();
-                crate::smp_runtime::homes().current().unwrap().yield_now();
-            }
-            Err(_)=>return false,
-        }
+    while nsa_runtime().scanout==3 {
+        if owner.application_time()>=deadline {return false;}
+        owner.notify_compositor();
+        crate::smp_runtime::homes().current().unwrap().yield_now();
     }
+    let generation=nsa_scanout_request(key(),owner.application_time());
+    if generation==0 {return false;}
     owner.notify_compositor();
     loop {
-        let state = SCANOUT.load(Ordering::Acquire);
-        if state == EXCLUSIVE { return true; }
-        if state != REQUESTED { return false; }
-        if owner.application_time() >= deadline {
-            if SCANOUT.compare_exchange(REQUESTED, DESKTOP, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                return false;
-            }
-        }
+        let claim=nsa_runtime();
+        if claim.generation!=generation {return false;}
+        if claim.scanout!=1 {return claim.scanout==2;}
+        if nsa_scanout_timeout(generation,owner.application_time()) {return false;}
         crate::smp_runtime::homes().current().unwrap().yield_now();
     }
 }
+#[path = "../../apps/camera/frame.rs"]
+mod camera_frame;
+
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_camera_present(token: u64, id: u64, bounds: Geometry) -> i32 {
+    if stopping() { return -1; }
+    if bounds.width == 0 || bounds.height == 0 { return 0; }
+    let Some((width, height, frame)) = crate::usb_device::camera_frame(token) else { return -1; };
+    if frame.is_empty() { return 0; }
+    let Geometry { x, y, width: w, height: h } = bounds;
+    let Some(pixels) = camera_frame::render(&frame, width, height, w, h) else { return -1; };
+    publish_software_frame(id, Rect { x, y, width: w, height: h }, pixels, false);
+    1
+}
+
 pub(crate) fn launch_camera()->bool {
     unsafe extern "C" {fn aluminos_camera_launch(source:u64)->bool;}
     matches!(endpoint(),Some(Endpoint::Intel{..}|Endpoint::Nvidia{..})) && unsafe{aluminos_camera_launch(crate::shell_native::aluminos_shell_launch_source_v1())}
 }
-pub(crate) fn launch_vkquake(arguments:&[u8])->bool {
-    unsafe extern "C"{fn aluminos_vkquake_launch(data:*const u8,size:usize,source:u64)->bool;}
-    matches!(endpoint(),Some(Endpoint::Intel{..}|Endpoint::Nvidia{..})) && unsafe{aluminos_vkquake_launch(arguments.as_ptr(),arguments.len(),crate::shell_native::aluminos_shell_launch_source_v1())}
-}
-static SDL_APPLICATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// The ABI has paired starts/stops, including concurrent Win64 clients.
-// Do not expose a half-installed provider or admit another during teardown.
-static SDL_TICKETS: LocalLock<alloc::vec::Vec<u64>> = LocalLock::new(alloc::vec::Vec::new());
-
-pub(crate) fn stopping() -> bool { SESSION.with(|s| s.stopping) }
+pub(crate) fn stopping() -> bool { bs::dw_stopping() }
 
 pub(crate) fn begin_shutdown() {
-    SESSION.with(|session| {
-        if !session.stopping {
-            session.stopping = true;
-            session.transition(|_| bs::bs_shutdown_begin());
-        }
-    });
+    if !stopping() {
+        bs::dw_shutdown();
+        bs::bs_shutdown_begin();
+        release_scanout();
+    }
 }
 
 pub(crate) fn can_retire_gpu() -> bool {
-    bs::bs_can_retire_gpu() && crate::native_application::retired()
-        && SESSION.with(|session| session.clients.is_empty()) && !has_pending_updates()
+    stopping() && bs::bs_can_retire_gpu() && crate::native_application::retired() && !has_pending_updates()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->bool {
     let Some(e)=endpoint() else{return false};
-    if application == 0 || (matches!(e,Endpoint::Software(_)) && application != 5) { return false; }
-    let tagged = (source << 8) | u64::from(application);
-    let first = SDL_TICKETS.with(|tickets| {
-        let first = tickets.is_empty();
-        let cur = SDL_APPLICATION.load(Ordering::Acquire);
-        if first {
-            if cur != 0 || !crate::native_application::retired() { return None; }
-        } else if application != 5 || cur & 0xff != 5 {
-            return None;
-        }
-        let ticket = bs::bs_producer_start();
-        if ticket == 0 { return None; }
-        tickets.push(ticket);
-        Some(first)
-    });
-    let Some(first) = first else { return false };
-    if !first { return true; }
+    match crate::application_runtime::launch(application,source,matches!(e,Endpoint::Software(_))) {
+        1 => {}
+        2 => return true,
+        _ => return false,
+    }
     match e {
-        Endpoint::Software(mode)=>crate::native_application::start_software_desktop(mode,shell_owner().application_frames()),
-        Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
+        Endpoint::Software(mode)=>crate::native_application::start_software_desktop(mode),
+        Endpoint::Intel{scanout,owner,snapshot,mode}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode),
         Endpoint::Nvidia{owner,info,mode}=>{
-            crate::native_application::start_nvidia_desktop(owner as *mut c_void,info,mode,shell_owner().application_frames())
+            crate::native_application::start_nvidia_desktop(owner as *mut c_void,info,mode)
         }
     }
-    SDL_APPLICATION.store(tagged, Ordering::Release);
     true
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_stop(){
-    let Some((ticket, last)) = SDL_TICKETS.with(|tickets| {
-        let ticket = tickets.pop()?;
-        Some((ticket, tickets.is_empty()))
-    }) else { return };
+    // A second Win64 caller must not observe another ticket's last-stop result.
+    static STOP: LocalLock<()> = LocalLock::new(());
+    let (ticket,last)=STOP.with(|_| (nsa_stop_ticket(key()),nsa_runtime().stopping));
+    if ticket==0 {return;}
     if last {
         crate::native_application::stop();
         release_scanout();
-        SDL_APPLICATION.store(0, Ordering::Release);
     }
-    if bs::bs_producer_join(ticket) { shell_owner().notify_compositor(); }
+    crate::application_runtime::join(ticket);
 }
 
 enum Update {
@@ -639,12 +380,11 @@ enum Update {
     Visible(u64,bool),
     Subsurface { id: u64, parent: u64, rect: Rect, visible: bool },
     BeginMove(u64),
-    Title(u64,alloc::string::String),
-    Resume,
-    Frame(u64,usize,u64,bool,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),
-    SoftwareFrame(u64,u64,Rect,aluminos_scene::Image),
+    Frame(u64,u64,PublishedGpuImage),
+    SoftwareFrame(u64,u64,alloc::vec::Vec<u8>,bool),
     Retire(u64,usize),
     Close(u64),
+    Drain(u64),
 }
 impl Update {
     fn window(&self) -> u64 {
@@ -652,8 +392,7 @@ impl Update {
             Self::Frame(id,..) | Self::SoftwareFrame(id,..) | Self::Fullscreen(id,..)
                 | Self::ClientDecorated(id,..) | Self::Position(id,..) | Self::Visible(id,..)
                 | Self::Subsurface { id, .. } | Self::BeginMove(id)
-                | Self::Title(id,..) | Self::Close(id) | Self::Retire(id,..) => *id,
-            Self::Resume => 0,
+                | Self::Close(id) | Self::Drain(id) | Self::Retire(id,..) => *id,
         }
     }
 }
@@ -662,66 +401,80 @@ impl Update {
 // until its release and fence completion. No producer stack address is queued.
 unsafe impl Send for Update {}
 static UPDATES:LocalLock<VecDeque<Update>>=LocalLock::new(VecDeque::new());
-static RESUME_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
-static CLOSED_WINDOWS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
 
 pub(crate) fn has_pending_updates()->bool{
-    RESUME_PENDING.load(Ordering::Acquire)
-        || UPDATES.with(|state| !state.is_empty())
+    nsa_runtime().scanout==3 || EDITS.with(|e| !e.is_empty()) || UPDATES.with(|state| !state.is_empty())
 }
-pub(crate) fn publish_software_frame(id:u64,requested:Rect,bgra:alloc::vec::Vec<u8>){
-    let (width, height) = (requested.width, requested.height);
-    if id == 0 || width == 0 || height == 0 || endpoint().is_none() || stopping() || bs::bs_surface_info(id).owner == 0 { return; }
-    let Ok(image) = aluminos_scene::Frame::from_bgrx(width, height, bgra) else { return; };
-    let application = {
-        let cur = SDL_APPLICATION.load(Ordering::Acquire);
-        if cur == 0 { 5 } else { cur }
-    };
-    // Coalesce only adjacent software frames. A GPU publication or retirement
-    // between two paints is an ordering boundary. Drop old pixels outside the lock.
-    let old = UPDATES.with(|state| {
-        let old = if matches!(state.back(), Some(Update::SoftwareFrame(w, ..)) if *w == id) {
-            state.pop_back()
-        } else { None };
-        state.push_back(Update::SoftwareFrame(id, application, requested, image));
-        old
+
+fn publish(id:u64,chain:u64,receipt:u64,mailbox:bool,producer:u64,image:NsaRect,regions:&[u64])->u64 {
+    let key=key();
+    let w=nsa_window(key,id);
+    let slot=nsa_slot_create(key,id,w.surface,chain,producer,0);
+    if slot==0 {return 0;}
+    let token=nsa_publish(key,id,w.surface,chain,receipt,slot,receipt,mailbox,w.configure,image,regions);
+    if token==0 {nsa_slot_destroy(key,id,slot);}
+    else {crate::win64_runtime::cp2077::first_publish(id,image.width,image.height);}
+    token
+}
+pub(crate) fn publish_gpu_frame(id:u64,requested:Rect,image:PublishedGpuImage) {
+    let mut pending=Some(image);
+    if endpoint().is_some() && !stopping() {
+        UPDATES.with(|q| {
+            let token=publish(id,0,0,false,pending.as_ref().unwrap().owner as u64,rect(requested),&[]);
+            if token!=0 {q.push_back(Update::Frame(id,token,pending.take().unwrap()));}
+        });
+    }
+    if let Some(image)=pending {crate::linux_vulkan::discard(image);}
+    else {shell_owner().notify_compositor();}
+}
+pub(crate) fn publish_software_frame(id:u64,requested:Rect,bgra:alloc::vec::Vec<u8>,resizable:bool){
+    if endpoint().is_none() || stopping() {return;}
+    let producer=bgra.as_ptr() as u64;
+    UPDATES.with(|q| {
+        let token=publish(id,0,0,false,producer,rect(requested),&[]);
+        if token==0 {return;}
+        if let Some(Update::SoftwareFrame(previous,old,..))=q.back() && *previous==id {
+            let displaced=nsa_frame(*old);
+            if displaced.phase==3 {
+                release_frame(displaced);
+                q.pop_back();
+            }
+        }
+        q.push_back(Update::SoftwareFrame(id,token,bgra,resizable));
     });
-    drop(old);
     shell_owner().notify_input();
 }
 fn push(update:Update){
-    if matches!(update, Update::Resume) {
-        RESUME_PENDING.store(true, Ordering::Release);
-    } else {
-        UPDATES.with(|state| state.push_back(update));
-    }
+    UPDATES.with(|state| state.push_back(update));
     shell_owner().notify_input();
 }
 pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled));}
 pub(crate) fn client_decorated(id:u64,enabled:bool){push(Update::ClientDecorated(id,enabled));}
 pub(crate) fn set_position(id:u64,x:i32,y:i32){push(Update::Position(id,x,y));}
 pub(crate) fn set_visible(id:u64,visible:bool){
-    let changed = SESSION.with(|session| {
-        let Some(client) = session.clients.get_mut(&id) else { return false };
-        if client.hidden == !visible { return false; }
-        client.hidden = !visible;
-        if !visible {
-            client.relative_on_map = false;
-            session.transition(|session| session.hide(id));
-        }
-        true
-    });
-    if changed { push(Update::Visible(id,visible)); }
+    if nsa_visible(key(),id,visible,false) {push(Update::Visible(id,visible));}
 }
 pub(crate) fn set_subsurface(id:u64,parent:u64,rect:Rect,visible:bool){
-    push(Update::Subsurface { id, parent, rect, visible });
+    if nsa_subsurface(key(),id,parent,self::rect(rect),visible) {
+        push(Update::Subsurface { id, parent, rect, visible });
+    }
 }
 pub(crate) fn begin_move(id:u64){push(Update::BeginMove(id));}
-pub(crate) fn set_title(id:u64,title:alloc::string::String){push(Update::Title(id,title));}
+pub(crate) fn set_title(id:u64,title:alloc::string::String){queue_title(id,title.as_bytes());}
+pub(crate) fn queue_title(id:u64,bytes:&[u8]){
+    if EDITS.with(|edits| {
+        let token=nsa_edit(key(),id,false,bytes);
+        if token==0 {return false;}
+        edits.insert(token,id);
+        true
+    }) {shell_owner().notify_input();}
+}
 pub(crate) fn close(id:u64){
-    if !CLOSED_WINDOWS.with(|set| set.insert(id)) { return; }
-    unregister(id);
-    unmap(id);
+    let rt=nsa_runtime();
+    if nsa_destroy(rt.provider,rt.owner,id) {
+        EDITS.with(|edits| edits.retain(|_,window| *window!=id));
+        unmap(id);
+    }
 }
 pub(crate) fn unmap(id:u64){
     set_visible(id, false);
@@ -729,227 +482,126 @@ pub(crate) fn unmap(id:u64){
 }
 #[repr(C)]
 struct PresentRect { x:i32, y:i32, width:u32, height:u32, layer:u32 }
-fn merge_present_damage(
-    previous: Option<alloc::vec::Vec<Rect>>,
-    next: Option<alloc::vec::Vec<Rect>>,
-) -> Option<alloc::vec::Vec<Rect>> {
-    let (Some(mut a), Some(b)) = (previous, next) else {
-        return None;
-    };
-    if a.len().saturating_add(b.len()) > 64 {
-        return None;
+// The Mesa constructor calls chain_open synchronously without an argument.
+// Bind the minted handle to the calling thread only for that callback.
+static OPENING:LocalLock<BTreeMap<u64,u64>>=LocalLock::new(BTreeMap::new());
+pub(crate) fn open_presenter(key:u64,id:u64,surface:u64,create:impl FnOnce()->i32)->i32 {
+    let thread=crate::smp_runtime::homes().current().unwrap().current_id().get();
+    let chain=nsa_chain_open(key,id,surface);
+    if chain==0 {return -3;}
+    OPENING.with(|m|assert!(m.insert(thread,chain).is_none()));
+    let result=create();
+    if OPENING.with(|m|m.remove(&thread)).is_some() || result!=0 {
+        nsa_chain_retire(key,id,chain);
+        nsa_chain_finish(key,id,chain,true);
     }
-    a.extend(b);
-    Some(a)
+    result
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_desktop_chain_open() -> usize {
+    let thread=crate::smp_runtime::homes().current().unwrap().current_id().get();
+    OPENING.with(|m|m.remove(&thread).unwrap_or(0) as usize)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,receipt:u64,mailbox:bool,image:*const PublishedGpuImage,rectangles:*const PresentRect,count:u32)->i32 {
-    if image.is_null() || chain==0 || id==0{return -3;}
-    // Zero rectangles denotes full damage in VK_KHR_incremental_present.
-    let damage = if count == 0 || count > 64 || rectangles.is_null() {
-        None
-    } else {
-        let regions = unsafe { core::slice::from_raw_parts(rectangles, count as usize) };
-        if regions.iter().any(|r| r.layer != 0) { return -3; }
-        Some(regions.iter().map(|r| Rect{x:r.x,y:r.y,width:r.width,height:r.height}).collect())
-    };
-    if receipt == 0 || stopping() || bs::bs_surface_info(id).owner == 0 { return -3; }
-    PRESENTED.with(|timelines| { timelines.entry(chain).or_insert(Some(0)); });
-    let image = unsafe {image.read()};
-    let frame = PUBLISHED_FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if image.is_null() || chain==0 || receipt==0 || stopping() {return -3;}
+    let mut words=alloc::vec::Vec::new();
+    if (1..=64).contains(&count) && !rectangles.is_null() {
+        if words.try_reserve_exact(count as usize * 5).is_err() {return -1;}
+        for r in unsafe {core::slice::from_raw_parts(rectangles,count as usize)} {
+            words.extend([r.x as u64,r.y as u64,r.width as u64,r.height as u64,r.layer as u64]);
+        }
+    }
+    let image=unsafe {image.read()};
+    let extent=NsaRect{width:image.width,height:image.height,..Default::default()};
+    let token=UPDATES.with(|q|{
+        let token=publish(id,chain as u64,receipt,mailbox,image.owner as u64,extent,&words);
+        if token!=0 {q.push_back(Update::Frame(id,token,image));}
+        token
+    });
+    if token==0 {return -3;}
+    // Diagnostic numbering spans swapchains. Wait receipts are chain-local.
+    static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+    let next=|v:u64| v.checked_add(1).unwrap_or(1);
+    let frame=next(PUBLISHED.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|Some(next(v))).unwrap());
     if matches!(frame, 1 | 2 | 5 | 10 | 30) || frame % 60 == 0 {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: desktop-window-present id={id} frame={frame} extent={}x{} mailbox={mailbox}",
-            image.width, image.height
+            extent.width, extent.height
         ));
     }
-    let displaced=UPDATES.with(|updates| {
-        let mut previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_,true,_,_,_)) if *w==id && *c==chain){
-            updates.pop_back()
-        }else{None};
-        // Union skipped mailbox damage with the new publication's damage so
-        // incremental updates stay tight instead of collapsing to full body.
-        let damage = match &mut previous {
-            Some(Update::Frame(_, _, _, _, _, _, prev_damage)) => merge_present_damage(prev_damage.take(), damage),
-            _ => damage,
-        };
-        updates.push_back(Update::Frame(id,chain,receipt,mailbox,SDL_APPLICATION.load(Ordering::Acquire),image,damage));
-        previous
-    });
-    if let Some(Update::Frame(_,_,_,_,_,old,_))=displaced {unsafe{(old.release)(old.owner)};}
-    else {shell_owner().notify_compositor();}
+    shell_owner().notify_compositor();
     0
 }
 #[unsafe(no_mangle)]
 extern "C" fn aluminos_desktop_frame_retire(id:u64,chain:usize){
-    PRESENTED.with(|timelines| timelines.remove(&chain));
-    push(Update::Retire(id,chain));
+    if nsa_chain_retire(key(),id,chain as u64) {push(Update::Retire(id,chain));}
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_desktop_present_status(chain: usize, receipt: u64) -> i32 {
+    nsa_status(chain as u64,receipt)
 }
 
-#[derive(Clone, Copy)]
-struct Submission {
-    chain: usize,
-    receipt: u64,
-    frame: bs::BsFrame,
-    committed: bool,
+fn release_frame(f:NsaFrame) {
+    let key=key();
+    assert!(nsa_retire_frame(key,f.token,true,!f.fence_done));
+    assert_ne!(nsa_slot_destroy(key,f.id,f.slot),0);
 }
 
-fn clip_damage(rect: Rect, surface: BsSurface) -> Option<BsDamage> {
-    let edge = |start: i32, size: u32, limit: u32|
-        (i64::from(start) + i64::from(size)).clamp(0, i64::from(limit)) as u32;
-    let damage = BsDamage {
-        left: rect.x.max(0) as u32, top: rect.y.max(0) as u32,
-        right: edge(rect.x, rect.width, surface.width),
-        bottom: edge(rect.y, rect.height, surface.height),
-    };
-    (damage.left < damage.right && damage.top < damage.bottom).then_some(damage)
-}
-
-// The queue retains the pixels. Only its per-window head can enter DerpL,
-// so a later FIFO publication or chain cannot steal an earlier receipt.
-// Err means retry, None is an unmapped or inactive retained scene update.
-fn pace(id: u64, chain: usize, receipt: u64, regions: Option<&[Rect]>, now: u64)
-    -> Result<Option<bs::BsFrame>, ()>
-{
-    SESSION.with(|session| {
-        if session.stopping { return Ok(None); }
-        let Some(client) = session.clients.get_mut(&id) else { return Ok(None) };
-        if let Some(submission) = client.flight
-            && !submission.committed && (submission.chain, submission.receipt) == (chain, receipt) {
-            return Ok(Some(submission.frame));
-        }
-        let surface = bs::bs_surface_info(id).surface;
-        if !surface.visible || surface.minimized || surface.workspace != bs::bs_input_state().workspace {
-            return Ok(None);
-        }
-        if client.pending != Some((chain, receipt)) {
-            let input = core::mem::take(&mut client.input_ns);
-            let mut sequence = 0;
-            if let Some(regions) = regions {
-                for &rect in regions {
-                    if let Some(damage) = clip_damage(rect, surface) {
-                        sequence = bs::bs_frame_request(id, now, input, damage);
-                    }
-                }
-            }
-            if sequence == 0 {
-                let full = BsDamage { left: 0, top: 0, right: surface.width, bottom: surface.height };
-                sequence = bs::bs_frame_request(id, now, input, full);
-            }
-            if sequence == 0 { return Ok(None); }
-            client.pending = Some((chain, receipt));
-        }
-        let frame = bs::bs_frame_take(id, now);
-        if frame.sequence == 0 { return Err(()); }
-        client.pending = None;
-        client.flight = Some(Submission { chain, receipt, frame, committed: false });
-        Ok(Some(frame))
-    })
-}
-
-// WSI acknowledgements and timing have different lifetimes. In particular
-// hidden no-op receipts must unblock the producer without recording latency.
-fn finish_frame(id: u64, client: &mut Client, displayed: bool, ns: u64) {
-    let Some(submission) = client.flight else { return };
-    let result = bs::bs_present_complete(id, submission.frame.sequence, ns);
-    if result.sequence == 0 { return; }
-    client.flight = None;
-    if submission.chain == 0 {
-        SOFTWARE_RECEIPTS.with(|receipts| receipts.remove(&submission.receipt));
+// take scans all windows. A reservation for a different payload remains
+// paired with its token until that window's earlier scene commands run.
+fn reserve(token:u64,now:u64)->Option<NsaFrame> {
+    let key=key();
+    let mut f=nsa_frame(token);
+    while f.token!=0 && f.phase==0 {
+        let next=nsa_take(key,now,&[]);
+        if next.token==0 {return None;}
+        if next.token==token {return Some(next);}
+        f=nsa_frame(token);
     }
-    if displayed && result.sampled {
-        crate::ux_trace::record(ns, 67, id, result.sequence, result.latency_ns);
+    (f.token!=0).then_some(f)
+}
+
+// Only the compositor associates its scene receipts with native windows.
+static FLIGHTS:LocalLock<BTreeMap<u64,(usize,u64)>>=LocalLock::new(BTreeMap::new());
+fn cancel_publication(id:u64,chain:Option<usize>) {
+    if let Some((c,r))=FLIGHTS.with(|m|m.get(&id).copied()) && chain.is_none_or(|v|v==c) {
+        presented(c,r);
     }
+}
+fn commit_frame(f:NsaFrame,result:i32)->bool {
+    let key=key();
+    if !nsa_commit(key,f.token,result) {
+        if result==0 && nsa_commit(key,f.token,-1) {release_frame(f);}
+        return false;
+    }
+    if nsa_frame(f.token).phase==3 {release_frame(f);return false;}
+    if result==0 {FLIGHTS.with(|m|m.insert(f.id,(f.chain as usize,f.receipt)));}
+    result==0
 }
 
 pub(crate) fn complete_publication(chain: usize, receipt: u64, displayed: bool, ns: u64) {
-    presented(chain, receipt);
-    SESSION.with(|session| {
-        for (&id, client) in &mut session.clients {
-            if client.flight.is_some_and(|f| f.chain == chain && f.receipt == receipt) {
-                finish_frame(id, client, displayed, ns);
-                break;
+    let key=key();
+    if !nsa_complete(key,chain as u64,receipt,displayed,ns) {return;}
+    let mut after=0;
+    loop {
+        let f=nsa_pending_release(key,after);
+        if f.token==0 {return;}
+        if f.chain==chain as u64 && f.receipt==receipt {
+            FLIGHTS.with(|m|m.remove(&f.id));
+            if displayed { crate::win64_runtime::cp2077::first_present(f.id, f.image.width, f.image.height); }
+            if displayed && f.input_ns!=0 {
+                crate::ux_trace::record(ns,67,f.id,f.sequence,ns-f.input_ns);
             }
+            release_frame(f);
+            return;
         }
-    });
-}
-
-fn commit_frame(id: u64, chain: usize, receipt: u64) -> Option<u64> {
-    SESSION.with(|session| {
-        let flight = session.clients.get_mut(&id)?.flight.as_mut()?;
-        if (flight.chain, flight.receipt) != (chain, receipt) || flight.committed { return None; }
-        flight.committed = true;
-        if chain == 0 {
-            flight.receipt = flight.frame.sequence;
-            SOFTWARE_RECEIPTS.with(|receipts| receipts.insert(flight.receipt, false));
-        }
-        Some(flight.receipt)
-    })
-}
-
-// The original two-argument WSI callback also acknowledges publications
-// with no affected outputs. Drain these without attributing display latency.
-// A timestamped completion consumes its flight immediately.
-fn observe_receipts(now: u64) {
-    SESSION.with(|session| {
-        for (&id, client) in &mut session.clients {
-            if let Some(f) = client.flight && f.committed {
-                let ready = if f.chain == 0 {
-                    SOFTWARE_RECEIPTS.with(|receipts| receipts.get(&f.receipt) == Some(&true))
-                } else {
-                    aluminos_desktop_present_status(f.chain, f.receipt) != 1
-                };
-                if ready { finish_frame(id, client, false, now); }
-            }
-            // A retirement can overtake a pending, not-yet-due paint.
-            // Consume it at its original deadline, without a display sample.
-            if let Some((chain, receipt)) = client.pending && chain != 0
-                && aluminos_desktop_present_status(chain, receipt) != 1 {
-                let frame = bs::bs_frame_take(id, now);
-                if frame.sequence != 0 {
-                    bs::bs_present_complete(id, frame.sequence, now);
-                    client.pending = None;
-                }
-            }
-        }
-    });
-}
-
-// Tokens outlive queued work without borrowing a producer's C pointer. A late
-// flip or retire can never acknowledge a new swapchain at a recycled address.
-static PRESENTED: LocalLock<BTreeMap<usize, Option<u64>>> = LocalLock::new(BTreeMap::new());
-static SOFTWARE_RECEIPTS: LocalLock<BTreeMap<u64, bool>> = LocalLock::new(BTreeMap::new());
-#[unsafe(no_mangle)]
-extern "C" fn aluminos_desktop_chain_open() -> usize {
-    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0)
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn aluminos_desktop_present_status(chain: usize, receipt: u64) -> i32 {
-    PRESENTED.with(|timelines| match timelines.get(&chain) {
-        Some(Some(done)) => i32::from(*done < receipt), // VK_NOT_READY / VK_SUCCESS
-        _ => -1_000_001_004, // VK_ERROR_OUT_OF_DATE_KHR
-    })
-}
-
-pub(crate) fn presented(chain: usize, receipt: u64) {
-    if chain == 0 {
-        SOFTWARE_RECEIPTS.with(|receipts| {
-            if let Some(done) = receipts.get_mut(&receipt) { *done = true; }
-        });
-        return;
+        after=f.token;
     }
-    PRESENTED.with(|timelines| {
-        if let Some(Some(done)) = timelines.get_mut(&chain) { *done = (*done).max(receipt); }
-    });
 }
-
-fn reject(chain: usize) {
-    PRESENTED.with(|timelines| {
-        if let Some(status) = timelines.get_mut(&chain) { *status = None; }
-    });
+pub(crate) fn presented(chain: usize, receipt: u64) {
+    complete_publication(chain,receipt,false,shell_owner().application_time());
 }
 
 #[derive(Default)]
@@ -995,7 +647,6 @@ impl Windows {
         self.titles.get(&id).map(alloc::string::String::as_str).filter(|t| !t.is_empty())
     }
 }
-static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
 pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)->crate::browser_input::Dispatch {
     use crate::browser_input::{Command,Dispatch};
     let owner = shell_owner();
@@ -1003,20 +654,16 @@ pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)
         sync_session(s);
         s.desktop.focused().and_then(|w| s.sdl_windows.native_id(w))
     });
-    let mut event=Input{window:id,time:owner.application_time(),..Default::default()};
+    if let Command::ViewFocus{active,..}=command {
+        if active && focused==Some(id) {nsa_focus(key(),id);}
+        else if !active && nsa_shell().focus==id {nsa_focus(key(),0);}
+    }
+    let time=owner.application_time();
+    if crate::linux_runtime::wayland::handles_window(id) {
+        return crate::linux_runtime::wayland::route_command(id,command,(time/1_000_000) as u32);
+    }
+    let mut event=Input{window:id,time,..Default::default()};
     match command {
-        Command::ViewFocus{active,..}=>{
-            SESSION.with(|session| session.transition(|session| {
-                if active {
-                    if focused == Some(id) && bs::bs_focus(id) {
-                        session.shell_focus = false;
-                    }
-                } else if session.focus() == id {
-                    session.shell_focus = true;
-                }
-            }));
-            return Dispatch::Completed;
-        }
         Command::ViewKey{key,state,..}=>{
             if state==aluminos_input::KeyState::Repeat{return Dispatch::Completed;}
             event.kind=1;event.code=crate::native_application::scancode(key);
@@ -1032,46 +679,56 @@ pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)
         Command::ViewResize{width,height,..}=>{event.kind=7;event.geometry.width=width;event.geometry.height=height;}
         _=>return Dispatch::Completed,
     }
-    SESSION.with(|session| {
-        let info = bs::bs_surface_info(id);
-        if info.owner == 0 || session.stopping { return Dispatch::Completed; }
-        if event.kind == 1 && session.focus() != id { return Dispatch::Completed; }
-        if let Command::ViewPointer { x, y, .. } = command {
-            let surface = info.surface;
-            if session.pointer_target(surface.x.saturating_add(x), surface.y.saturating_add(y)) != id {
-                return Dispatch::Completed;
-            }
-        }
-        if event.kind == 2 {
-            if session.relative_target() == id { return Dispatch::Completed; }
-            if let Some(last) = session.events.back_mut()
-                && last.kind == 2 && last.flags == 0 && last.window == id {
-                *last = event;
-                INPUT_EPOCH.fetch_add(1, Ordering::Release);
-                return Dispatch::Completed;
-            }
-        }
-        if session.events.len() >= 256 { return Dispatch::Busy; }
-        if let Command::ViewPointer { kind, buttons, .. } = command {
-            if let Some(client) = session.clients.get_mut(&id) { client.buttons = buttons; }
-            let seat = bs::bs_input_state();
-            if kind == 0 && seat.focus == id && seat.capture == 0 {
-                if !bs::bs_capture(id, false) { return Dispatch::Completed; }
-            } else if kind == 1 && buttons == 0 && !session.relative {
-                bs::bs_release_capture(id);
-            }
-        }
-        session.enqueue(event);
-        Dispatch::Completed
-    })
+    let key=key();
+    let w=nsa_window(key,id);
+    if w.id==0 || w.closed || stopping() {return Dispatch::Completed;}
+    if event.kind==1 && nsa_shell().focus!=id {return Dispatch::Completed;}
+    if let Command::ViewPointer{x,y,..}=command {
+        if nsa_pointer_target(w.bounds.x.saturating_add(x),w.bounds.y.saturating_add(y))!=id
+            || event.kind==2 && nsa_shell().relative {return Dispatch::Completed;}
+    }
+    if event.kind==7 {
+        let request=if w.fullscreen {w.bounds} else {
+            NsaRect{width:event.geometry.width,height:event.geometry.height,..w.bounds}
+        };
+        if nsa_configure(key,id,request)==0 {return Dispatch::Rejected(3);}
+    }
+    if enqueue(event) {Dispatch::Completed} else {Dispatch::Busy}
 }
-pub(crate) fn next_window_input()->Option<Input>{SESSION.with(Session::dequeue)}
+pub(crate) fn next_window_input()->Option<Input>{
+    let key=key();
+    let e=nsa_poll(key);
+    if e.kind==0 {return None;}
+    let mut geometry=Geometry::default();
+    if e.kind==7 {
+        let w=nsa_window(key,e.window);
+        if (w.request.width,w.request.height)==(e.width,e.height) {nsa_ack_configure(key,e.window,w.configure);}
+        geometry=Geometry{x:e.x,y:e.y,width:e.width,height:e.height};
+    }
+    let delta=e.kind==2 && e.flags==1;
+    let decode=|v:i32| if delta {v as f32} else {f32::from_bits(v as u32)};
+    let (x,y)=if e.kind==7 {(0.,0.)} else {(decode(e.x),decode(e.y))};
+    Some(Input{window:e.window,time:e.time,kind:e.kind,code:e.code,flags:e.flags,x,y,geometry})
+}
 pub(crate) fn request_close(id:u64) {
-    CLOSE_REQUESTS.with(|state| state.insert(id));
-    INPUT_EPOCH.fetch_add(1,Ordering::Release);
+    if crate::linux_runtime::wayland::request_close(id) {
+        shell_owner().notify_input();
+        return;
+    }
+    nsa_input(key(),NsaInput{window:id,kind:6,..Default::default()});
 }
+// Single-window callers can still ask for a particular close. The SDL
+// multi-window poll receives the same prioritized event directly.
 pub(crate) fn take_close(id:u64)->bool {
-    CLOSE_REQUESTS.with(|state| state.remove(&id))
+    if let Some(close)=crate::linux_runtime::wayland::take_close(id) {return close;}
+    let key=key();
+    let mut i=0;
+    loop {
+        let w=nsa_window_at(key,i);
+        if w.id==0 {return false;}
+        if w.close_requested && !w.closed {return w.id==id && nsa_poll(key).kind==6;}
+        i+=1;
+    }
 }
 // Only the browser event loop owns Interaction. The dedicated GPU thread
 // never borrows it, even when it is responsible for input and window updates.
@@ -1099,26 +756,55 @@ pub(crate) fn sync_clipboard(owner: &BrowserOwner) {
             // A concurrent producer wins over this older snapshot.
             if !CLIPBOARD_PUSH_PENDING.load(Ordering::Acquire) {
                 *shared = text;
+                CLIPBOARD_REVISION.fetch_add(1, Ordering::Release);
                 CLIPBOARD_LAST_GEN.store(generation, Ordering::Release);
             }
         }
     }
 }
 
+static EDITS:LocalLock<BTreeMap<u64,u64>>=LocalLock::new(BTreeMap::new());
+fn apply_titles(owner:&BrowserOwner) {
+    let key=key();
+    while let Some(id)=EDITS.with(|edits| {
+        if edits.is_empty() {return None;}
+        edits.remove(&nsa_apply_edit(key))
+    }) {
+        let mut bytes=alloc::vec![0;nsa_read_edit(key,id,false,false,&mut [])];
+        let n=nsa_read_edit(key,id,false,false,&mut bytes);
+        bytes.truncate(n);
+        let Ok(title)=alloc::string::String::from_utf8(bytes) else {continue;};
+        owner.state(|s| {
+            let titles=&mut s.sdl_windows.titles;
+            if titles.get(&id).map_or("",|t|t.as_str())==title {return;}
+            if title.is_empty() {titles.remove(&id);} else {titles.insert(id,title);}
+            if s.sdl_windows.mapped.contains_key(&id) {s.shell_revision+=1;}
+        });
+    }
+}
+
 pub(crate) fn tick(owner:&BrowserOwner)->bool {
+    if owner.has_gpu() {crate::linux_vulkan::observe_desktop();}
     if crate::browser_guest::shutdown_requested() { begin_shutdown(); }
-    observe_receipts(owner.application_time());
+    crate::linux_runtime::wayland::pump_from_desktop((owner.application_time()/1_000_000) as u32);
+    apply_titles(owner);
+    if stopping() || nsa_runtime().stopping {
+        let pending=FLIGHTS.with(|m|m.values().copied().collect::<alloc::vec::Vec<_>>());
+        for (chain,receipt) in pending {presented(chain,receipt);}
+    }
     owner.state(|s| sync_session(s));
     // Handle Resume out-of-band before queued Update::Frame entries so a
     // mailbox frame waiting for window_output_ready can never deadlock
     // SCANOUT == RESTORING.
-    if RESUME_PENDING.swap(false, Ordering::AcqRel) {
+    let rt=nsa_runtime();
+    if rt.scanout==3 {
         if let Err(error) = owner.with_gpu(|gpu| gpu.restore_desktop_queue()) {
             crate::application_runtime::log_line(format_args!(
                 "AluminOS: desktop restore_desktop_queue warning: {error}"
             ));
         }
-        SCANOUT.store(DESKTOP, Ordering::Release);
+        nsa_restored(rt.generation);
+        crate::native_application::finish_stop();
         owner.state(|s| { s.desktop.invalidate_all(); s.render(); });
         return true;
     }
@@ -1127,15 +813,13 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
     let mut blocked = alloc::vec::Vec::new();
     let budget = UPDATES.with(|state| state.len());
     for _ in 0..budget {
-        let Some((index, update, retired)) = UPDATES.with(|state| {
+        let Some((index, update)) = UPDATES.with(|state| {
             let index = state.iter().position(|u| !blocked.contains(&u.window()))?;
             let update = state.remove(index)?;
-            let retired = matches!(&update, Update::Frame(w,c,..)
-                if state.iter().skip(index).any(|u| matches!(u, Update::Retire(id, chain) if w==id && c==chain)));
-            Some((index, update, retired))
+            Some((index, update))
         }) else { break; };
         let id = update.window();
-        if apply_update(owner, index, update, retired) {
+        if apply_update(owner, index, update) {
             // Software desktops service one publication on each owner poll.
             // Wakes may coalesce while a burst of windows is being published.
             if has_pending_updates() { owner.notify_input(); }
@@ -1146,7 +830,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
     false
 }
 
-fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: bool) -> bool {
+fn apply_update(owner: &BrowserOwner, index: usize, update: Update) -> bool {
     let mut focus = None;
     match update {
         Update::Fullscreen(id,enabled)=>owner.state(|s|{
@@ -1250,108 +934,61 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
         Update::BeginMove(id)=>owner.state(|s|{
             if let Some(&(window,_,_))=s.sdl_windows.mapped.get(&id) {
                 if s.desktop.begin_move(window) == Ok(true) {
-                    SESSION.with(|session| {
-                        session.relative = false;
-                        bs::bs_release_capture(id);
-                        if bs::bs_focus(id) { bs::bs_capture(id, true); }
-                    });
+                    nsa_begin_move(key(),id);
                 }
             }
         }),
-        Update::Title(id,title)=>owner.state(|s|{
-            let changed = if title.is_empty() {
-                s.sdl_windows.titles.remove(&id).is_some()
-            } else if s.sdl_windows.titles.get(&id).map(alloc::string::String::as_str) != Some(title.as_str()) {
-                s.sdl_windows.titles.insert(id, title);
-                true
-            } else {
+        Update::Frame(id,token,image)=>{
+            let queued=nsa_frame(token);
+            let chain=queued.chain as usize;
+            let receipt=queued.receipt;
+            let application=nsa_window(key(),id).application;
+            let width=queued.image.width;
+            let height=queued.image.height;
+            let retry=|image| {
+                UPDATES.with(|q|q.insert(index,Update::Frame(id,token,image)));
                 false
             };
-            if changed && s.sdl_windows.mapped.contains_key(&id) {
-                s.shell_revision += 1;
-            }
-        }),
-        Update::Resume=>{
-            if let Err(error) = owner.with_gpu(|gpu| gpu.restore_desktop_queue()) {
-                crate::application_runtime::log_line(format_args!(
-                    "AluminOS: desktop restore_desktop_queue warning: {error}"
-                ));
-            }
-            SCANOUT.store(DESKTOP,Ordering::Release);
-            owner.state(|s|{s.desktop.invalidate_all();s.render()});
-        }
-        Update::Frame(id,chain,receipt,mailbox,application,image,damage)=>{
-            let width=image.width;
-            let height=image.height;
-            let closed = retired || stopping() || bs::bs_surface_info(id).owner == 0;
-            let (subsurface, hidden, parent_mapped) = owner.state(|s| {
-                let sub = s.sdl_windows.subsurfaces.get(&id).copied();
-                let parent_mapped = sub.and_then(|(p, _, _)| s.sdl_windows.mapped.get(&p).map(|e| e.0));
-                (sub, s.sdl_windows.hidden.contains(&id), parent_mapped)
+            // The producer retains this allocation until release. Never call
+            // the fence or import callbacks under a queue or desktop lock.
+            let ready=unsafe{(image.poll_ready)(image.owner)};
+            if ready==1 {return retry(image);}
+            let blocked=queued.mailbox && queued.phase==0 && !owner.state(|s|{
+                let parent=s.sdl_windows.subsurfaces.get(&id).map_or(id,|v|v.0);
+                s.window_output_ready(s.sdl_windows.mapped.get(&parent).map(|v|v.0))
             });
-            let drop_acknowledged = !closed && match subsurface {
-                Some((_, rect, visible)) => !visible || rect.width == 0 || rect.height == 0 || parent_mapped.is_none(),
-                None => hidden,
-            };
-            let blocked = mailbox && !closed && !drop_acknowledged && !owner.state(|s| {
-                let window = parent_mapped.or_else(|| s.sdl_windows.mapped.get(&id).map(|entry| entry.0));
-                s.window_output_ready(window)
-            });
-            let admission = if closed || drop_acknowledged || blocked { Ok(None) }
-                else { pace(id, chain, receipt, damage.as_deref(), owner.application_time()) };
-            let blocked = blocked || admission.is_err();
-            let taken = admission.ok().flatten();
-            // An imported publication may still be waiting for its fence.
-            // Keep an already taken sequence paired with those exact pixels.
-            let mailbox = mailbox && taken.is_none();
-            let frame=match if closed { Err(0) } else if drop_acknowledged { Err(2) } else if blocked { Err(1) } else { owner.import_window_image(&image) } {
+            if blocked && !stopping() && !nsa_runtime().stopping {return retry(image);}
+            if queued.phase!=3 {nsa_signal(key(),queued.chain,receipt);}
+            let Some(taken)=reserve(token,owner.application_time()) else {return retry(image);};
+            let imported=if taken.phase==3 || stopping() {Err(2)}
+                else if ready!=0 {Err(ready)} else {owner.import_window_image(&image)};
+            let frame=match imported {
                 Ok(frame)=>frame.with_opaque_alpha(),
                 Err(error)=>{
-                    let image=if error==1 {
-                        let displaced=UPDATES.with(|state|{
-                            if mailbox && let Some(Update::Frame(w,c,_,true,_,_,new_damage))=state.get_mut(index)
-                                && *w==id && *c==chain {
-                                *new_damage=merge_present_damage(damage, new_damage.take());
-                                Some(image)
-                            } else {
-                                state.insert(index, Update::Frame(id,chain,receipt,mailbox,application,image,damage));
-                                None
-                            }
-                        });
-                        let Some(image)=displaced else{return false;};
-                        image
-                    } else if error == 2 {
-                        image
-                    } else {
-                        reject(chain);
-                        if !closed {
+                    if taken.phase==3 {release_frame(taken);}
+                    else {
+                        commit_frame(taken,error);
+                        if error==1 && nsa_frame(token).token!=0 {return retry(image);}
+                        if error!=2 {
                             crate::application_runtime::record(format_args!("desktop window={id} import error={error}"));
                         }
-                        image
-                    };
-                    if error != 1 {
-                        complete_publication(chain, receipt, false, owner.application_time());
                     }
                     unsafe{(image.release)(image.owner)};
                     return true;
                 }
             };
-            let mut adopted = false;
-            let merged = taken.map(|f| Rect {
-                x: f.damage.left as i32, y: f.damage.top as i32,
-                width: f.damage.right - f.damage.left, height: f.damage.bottom - f.damage.top,
-            });
-            let damage = if damage.is_some() && merged.is_some() { Some(merged.as_slice()) }
-                else { damage.as_deref() };
+            let mut adopted=false;
+            let merged=scene(taken.damage);
+            let damage=(taken.regions!=0).then_some(core::slice::from_ref(&merged));
             owner.state(|s|{
                 if let Some((parent_id, rect, visible)) = s.sdl_windows.subsurfaces.get(&id).copied() {
                     if !visible || rect.width == 0 || rect.height == 0 {
-                        presented(chain, receipt);
+                        commit_frame(taken,2);
                         adopted = true;
                         return;
                     }
                     let Some(&(parent_window, _, _)) = s.sdl_windows.mapped.get(&parent_id) else {
-                        presented(chain, receipt);
+                        commit_frame(taken,2);
                         adopted = true;
                         return;
                     };
@@ -1360,14 +997,13 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         return;
                     }
                     s.sdl_windows.subsurface_chains.insert(id, chain);
-                    commit_frame(id, chain, receipt);
-                    s.window_publication(parent_window, chain, receipt);
+                    if commit_frame(taken,0) {s.window_publication(parent_window,chain,receipt);}
                     adopted = true;
                     s.render();
                     return;
                 }
                 if s.sdl_windows.hidden.contains(&id) {
-                    presented(chain, receipt);
+                    commit_frame(taken,2);
                     adopted = true;
                     return;
                 }
@@ -1407,7 +1043,6 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                     }
                     let source = crate::shell_native::launch_workspace(application >> 8);
                     let app_name = match application as u8 {
-                        3 => "vkquake.desktop",
                         5 => "win64.desktop",
                         _ => "camera.desktop",
                     };
@@ -1456,25 +1091,27 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                 }
                 entry.1=chain;
                 let window = entry.0;
-                if taken.is_none() {
-                    sync_session(s);
-                    let _ = pace(id, chain, receipt, damage, owner.application_time());
-                }
-                commit_frame(id, chain, receipt);
-                s.window_publication(window, chain, receipt);
+                if commit_frame(taken,0) {s.window_publication(window,chain,receipt);}
                 adopted = true;
                 s.render();
             });
-            if !adopted {
-                reject(chain);
-                complete_publication(chain, receipt, false, owner.application_time());
-            }
+            if !adopted {commit_frame(taken,-1);}
         }
-        Update::SoftwareFrame(id,application,requested,image)=>{
-            if stopping() || bs::bs_surface_info(id).owner == 0 { return true; }
-            let mut publication = None;
-            let mut blocked = false;
-            let mut image = Some(image);
+        Update::SoftwareFrame(id,token,bgra,resizable)=>{
+            let Some(taken)=reserve(token,owner.application_time()) else {
+                UPDATES.with(|q|q.insert(index,Update::SoftwareFrame(id,token,bgra,resizable)));
+                return false;
+            };
+            if taken.phase==3 {release_frame(taken);return true;}
+            if stopping() {commit_frame(taken,2);return true;}
+            let application=nsa_window(key(),id).application;
+            let requested=scene(taken.image);
+            // Acquire the scene lease on the compositor after frame selection.
+            let Ok(image)=aluminos_scene::Frame::from_bgrx(requested.width,requested.height,bgra) else {
+                commit_frame(taken,-1);
+                return true;
+            };
+            let mut publication=None;
             owner.state(|s|{
                 if !s.sdl_windows.accepts_software(id) { return; }
                 let fullscreen=s.sdl_windows.fullscreen.contains(&id);
@@ -1506,7 +1143,6 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                     }
                     let source = crate::shell_native::launch_workspace(application >> 8);
                     let app_name = match application as u8 {
-                        3 => "vkquake.desktop",
                         5 => "win64.desktop",
                         _ => "camera.desktop",
                     };
@@ -1533,34 +1169,23 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                 }
                 sync_session(s);
                 let Some(&(window, _, _)) = s.sdl_windows.mapped.get(&id) else { return; };
-                if pace(id, 0, 0, None, owner.application_time()).is_err() {
-                    blocked = true;
-                    return;
+                if s.desktop.is_resizable(window) != resizable {
+                    let _ = s.desktop.set_resizable(window, resizable);
                 }
-                let Some(pixels) = image.take() else { return };
-                if let Err(err) = s.desktop.set_configured_content(window, pixels, 0) {
-                    if let Some(receipt) = commit_frame(id, 0, 0) {
-                        publication = Some((receipt, false));
-                    }
+                if let Err(err) = s.desktop.set_configured_content(window, image, 0) {
                     crate::application_runtime::record(format_args!("desktop window={id} set_configured_content failed: {err:?}"));
                     return;
                 }
                 let visible = s.desktop.has_damage() && !s.desktop.window_is_occluded(window)
                     && !s.output_suspended();
-                if let Some(receipt) = commit_frame(id, 0, 0) {
+                if commit_frame(taken,0) {
+                    let receipt=taken.receipt;
                     if visible && owner.has_gpu() { s.window_publication(window, 0, receipt); }
                     else { publication = Some((receipt, visible)); }
                 }
                 if s.desktop.has_damage() && (owner.has_gpu() || !visible) { s.render(); }
             });
-            if blocked && let Some(image) = image {
-                UPDATES.with(|q| {
-                    if !matches!(q.get(index), Some(Update::SoftwareFrame(w,..)) if *w == id) {
-                        q.insert(index, Update::SoftwareFrame(id, application, requested, image));
-                    }
-                });
-                return false;
-            }
+            if nsa_frame(token).phase==1 {commit_frame(taken,2);}
             if let Some((receipt, visible)) = publication {
                 // CPU desktops run on the browser owner. Its synchronous
                 // presentation path returns only after the display accepts it.
@@ -1569,6 +1194,7 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
             }
         }
         Update::Retire(id,chain)=>{
+            cancel_publication(id,Some(chain));
             // Query target window/subsurface screen rect without holding the
             // state lock across GPU snapshot / lease collection.
             enum RetireTarget {
@@ -1633,9 +1259,23 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
             if released && owner.has_gpu() {
                 let _ = owner.with_gpu(|gpu| gpu.collect_gpu_images());
             }
+            if !nsa_chain_finish(key(),id,chain as u64,true) {
+                UPDATES.with(|q|q.insert(index,Update::Retire(id,chain)));
+                return false;
+            }
+        }
+        Update::Drain(id)=>{
+            let key=key();
+            let w=nsa_window(key,id);
+            if w.closed && !nsa_retire_window(key,id,w.surface) {
+                UPDATES.with(|q|q.push_back(Update::Drain(id)));
+                return false;
+            }
+            crate::native_application::finish_stop();
         }
         Update::Close(id)=>owner.state(|s|{
-            CLOSED_WINDOWS.with(|set| set.remove(&id));
+            cancel_publication(id,None);
+            if nsa_window(key(),id).closed {UPDATES.with(|q|q.push_back(Update::Drain(id)));}
             set_relative_pointer(id, false);
             s.sdl_windows.fullscreen.remove(&id);
             s.sdl_windows.client_decorated.remove(&id);
@@ -1643,9 +1283,7 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
             s.sdl_windows.requested.remove(&id);
             s.sdl_windows.positions.remove(&id);
             s.sdl_windows.titles.remove(&id);
-            if let Some(chain) = s.sdl_windows.subsurface_chains.remove(&id) {
-                reject(chain);
-            }
+            s.sdl_windows.subsurface_chains.remove(&id);
             if let Some((parent_id, _, _)) = s.sdl_windows.subsurfaces.remove(&id)
                 && let Some(&(pw, _, _)) = s.sdl_windows.mapped.get(&parent_id)
             {
@@ -1653,8 +1291,7 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                     s.render();
                 }
             }
-            if let Some((w,chain,_))=s.sdl_windows.mapped.remove(&id){
-                if chain != 0 { reject(chain); }
+            if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){
                 let app = s.window_registry.live().find(|(_,_,window,_,_)|*window==w).map(|(app,_,_,_,_)| app);
                 if let Some(app) = app {
                     match s.window_registry.begin_close(app) {
@@ -1668,7 +1305,6 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         }
                     }
                 }
-                take_close(id);
                 focus = Some(s.desktop.focused());
                 s.shell_revision+=1;
                 s.render();
@@ -1684,129 +1320,40 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
 mod session_tests {
     use super::*;
 
-    // Shutdown is terminal. Exercise the complete boot lifetime in one test.
     #[test]
     fn native_session_lifetime() {
-        let publisher = bs::bs_producer_start();
-        assert_ne!(publisher, 0);
-        let g = Geometry { x: 10, y: 80, width: 200, height: 100 };
-        let a = register(1, g, 60_000);
-        let b = register(2, g, 0);
-        assert!(a != 0 && b > a);
-        configure_direct(a, g, false, Some(true));
-        configure_direct(b, g, false, Some(true));
-        assert_eq!(direct_input(), (b, false));
-        configure_direct(b, g, false, Some(false));
-        assert_eq!(direct_input(), (a, false));
-        // Exclusive direct-scanout windows live outside desktop's windowed list:
-        // compositor sync must not steal focus back to the shell while exclusive.
-        SCANOUT.store(EXCLUSIVE, Ordering::Release);
-        let empty_desktop = aluminos_desktop::Desktop::new(1024, 768).unwrap();
-        project_windows(&empty_desktop, &Windows::default());
-        assert_eq!(direct_input(), (a, false));
-        SCANOUT.store(DESKTOP, Ordering::Release);
-        unregister(b);
-        while let Some(e) = next_window_input() { assert_eq!(e.window, a); }
-
-        let mut desktop = aluminos_desktop::Desktop::new(1024, 768).unwrap();
-        let bounds = Rect { x: g.x, y: g.y, width: g.width, height: g.height };
-        let w = desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap();
-        let mut windows = Windows::default();
-        windows.mapped.insert(a, (w, 0, 5));
-        desktop.focus_window(w).unwrap();
-        project_windows(&desktop, &windows);
-        set_relative_pointer(a, true);
-        assert_eq!(direct_input(), (a, true));
-        queue_direct(Input { window: a, kind: 3, flags: 1, code: 1, ..Default::default() });
-        let down = next_window_input().unwrap();
-        assert_eq!((down.kind, down.flags), (3, 1));
-        for _ in 0..256 {
-            queue_direct(Input { window: a, kind: 2, flags: 1, ..Default::default() });
-        }
-        let initial = desktop.active_workspace(0);
-        desktop.switch_workspace(0, initial + 1).unwrap();
-        project_windows(&desktop, &windows);
-        assert_eq!(bs::bs_input_state().capture, 0);
-        let up = next_window_input().unwrap();
-        assert_eq!((up.kind, up.flags, up.code), (3, 0, 1));
+        let bounds = NsaRect { width: 800, height: 600, ..Default::default() };
+        assert!(nsa_display(0, NsaOutput { bounds, workspace: 1, count: 2, ..Default::default() }));
+        let key = nsa_install(42, 2, true);
+        assert_eq!(nsa_window_create(key, 7, bounds), 0);
+        let id = nsa_window_create(key, 42, bounds);
+        let surface = nsa_window(key, id).surface;
+        assert!(nsa_visible(key, id, true, true));
         assert_eq!(next_window_input().unwrap().kind, 5);
-        assert!(next_window_input().is_none());
-        desktop.switch_workspace(0, initial).unwrap();
-        desktop.focus_window(w).unwrap();
-        project_windows(&desktop, &windows);
-        assert_eq!(direct_input(), (a, false));
-        set_relative_pointer(a, true);
-        desktop.minimize_group(w).unwrap();
-        project_windows(&desktop, &windows);
-        assert_eq!(direct_input(), (0, false));
-        desktop.select_group_tab(w).unwrap();
-        project_windows(&desktop, &windows);
-        assert_eq!(direct_input(), (a, false));
+        assert!(enqueue(Input { window: id, kind: 1, code: 4, flags: 1, ..Default::default() }));
+        assert_eq!(next_window_input().unwrap().flags, 1);
+        assert!(nsa_workspace(key, 2));
+        let up = next_window_input().unwrap();
+        assert_eq!((up.kind, up.code, up.flags), (1, 4, 0));
+        assert!(nsa_workspace(key, 1));
+        request_close(id);
+        assert!(take_close(id) && !take_close(id));
 
-        set_relative_pointer(a, true);
-        desktop.move_focused_to_workspace(0, initial + 1).unwrap();
-        project_windows(&desktop, &windows);
-        assert_eq!(bs::bs_input_state().capture, 0);
-        desktop.focus_window(w).unwrap();
-        project_windows(&desktop, &windows);
-        let child = register(2, g, 60_000);
-        let rect = Rect { x: 2, y: 1, width: 66, height: 22 };
-        set_relative_pointer(a, true);
-        windows.subsurfaces.insert(child, (a, rect, true));
-        project_windows(&desktop, &windows);
-        assert_eq!(direct_input(), (a, true));
-        let base = bs::bs_surface_info(a).surface;
-        set_relative_pointer(a, false);
-        assert_eq!(SESSION.with(|s| s.pointer_target(base.x + 5, base.y + 3)), a);
-        assert!(pace(child, 7, 1, None, 50).unwrap().is_some());
-        assert_eq!(commit_frame(child, 7, 1), Some(1));
-        complete_publication(7, 1, true, 55);
-        unregister(child);
-        windows.subsurfaces.clear();
-
-        while next_window_input().is_some() {}
-        queue_direct(Input { window: a, kind: 1, code: 4, flags: 1, time: 87, ..Default::default() });
-        assert_eq!(next_window_input().unwrap().time, 87);
-        let damage = [Rect { x: -2, y: 3, width: 12, height: 4 },
-            Rect { x: 50, y: 1, width: 5, height: 4 }];
-        let frame = pace(a, 9, 1, Some(&damage), 100).unwrap().unwrap();
-        assert_eq!(frame.input_ns, 87);
-        assert_eq!(frame.damage, BsDamage { left: 0, top: 1, right: 55, bottom: 7 });
-        assert_eq!(pace(a, 9, 1, None, 101).unwrap(), Some(frame));
-        assert_eq!(commit_frame(a, 9, 1), Some(1));
-        assert!(pace(a, 0, 0, None, 102).is_err());
-        complete_publication(8, 1, true, 104);
-        assert!(pace(a, 0, 0, None, 105).is_err());
-        complete_publication(9, 1, true, 106);
-        windows.mapped.insert(a, (w, 9, 5));
-        assert!(!windows.retire_window(&mut desktop, a, w, 8, None));
-        assert!(!windows.accepts_software(a));
-        assert!(windows.retire_window(&mut desktop, a, w, 9, None));
-        assert!(windows.accepts_software(a));
-        let due = bs::bs_next_deadline(107, 0, u64::MAX);
-        assert!(due > 107 && pace(a, 0, 0, None, due - 1).is_err());
-        let next = pace(a, 0, 0, None, due).unwrap().unwrap();
-        assert!(next.sequence > frame.sequence);
-        assert_eq!(commit_frame(a, 0, 0), Some(next.sequence));
-        complete_publication(0, next.sequence, false, due);
-        set_relative_pointer(a, true);
-        unregister(a);
-        assert_eq!(bs::bs_input_state().capture, 0);
-        assert!(next_window_input().is_none());
-
-        let ids: alloc::vec::Vec<_> = (0..128).map(|_| register(1, g, 0)).collect();
-        assert!(ids.iter().all(|&id| id > a));
-        assert_eq!(register(1, g, 0), 0);
-        let tickets: alloc::vec::Vec<_> = (1..128).map(|_| bs::bs_producer_start()).collect();
-        assert!(tickets.iter().all(|&ticket| ticket > publisher));
-        assert_eq!(bs::bs_producer_start(), 0);
-        for ticket in tickets { assert!(bs::bs_producer_join(ticket)); }
-        begin_shutdown();
-        assert_eq!(register(1, g, 60_000), 0);
-        assert!(!can_retire_gpu());
-        assert!(bs::bs_producer_join(publisher));
-        assert!(!can_retire_gpu());
-        for id in ids { unregister(id); }
-        assert!(can_retire_gpu());
+        let chain = nsa_chain_open(key, id, surface);
+        let token = publish(id, chain, 1, false, 5, bounds, &[795, 590, 12, 14, 0]);
+        assert_ne!(token, 0);
+        assert!(reserve(token, 10).is_none());
+        assert!(nsa_signal(key, chain, 1));
+        let frame = reserve(token, 11).unwrap();
+        assert_eq!((frame.damage.width, frame.damage.height), (5, 10));
+        assert!(!commit_frame(frame, 1));
+        let retry = reserve(token, 12).unwrap();
+        assert_eq!(frame.sequence, retry.sequence);
+        assert!(commit_frame(retry, 0));
+        complete_publication(chain as usize, 1, true, 13);
+        assert_eq!(nsa_status(chain, 1), 0);
+        assert!(nsa_chain_retire(key, id, chain) && nsa_chain_finish(key, id, chain, true));
+        assert!(nsa_destroy(key, 42, id) && nsa_retire_window(key, id, surface));
+        assert!(nsa_stop(key, false) && nsa_uninstall(key, true, true) && nsa_teardown());
     }
 }

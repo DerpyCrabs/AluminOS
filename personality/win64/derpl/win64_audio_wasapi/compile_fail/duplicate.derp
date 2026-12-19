@@ -1,0 +1,6 @@
+import wave.{ WaveHeader };
+// DL3102
+fn duplicate(own header: WaveHeader, finish: fn(own WaveHeader)) {
+    finish(move header);
+    finish(move header);
+}

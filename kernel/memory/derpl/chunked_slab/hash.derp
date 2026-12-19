@@ -1,0 +1,169 @@
+// Open addressing for nonzero handles. Only a live key permits reading the payload.
+// Removing a key leaves a tombstone so probes can still reach later collisions.
+import alloc.{ alloc_zeroed, free_typed };
+import math.{ MAX_HASH_CAP, hash_home, hash_probe, hash_next_cap, hash_should_grow };
+
+pub struct Entry[T] {
+    pub key: u64,
+    pub value: T,
+}
+
+struct Bucket[T] {
+    used: bool,
+    entry: Entry[T],
+}
+
+struct Probe {
+    found: bool,
+    index: usize,
+}
+
+@trusted_send
+pub linear struct ChunkedHashTable[T] {
+    buckets: *mut Bucket[T],
+    initial: usize,
+    cap: usize,
+    len: usize,
+    occupied: usize,
+}
+
+impl[T] ChunkedHashTable[T] {
+    pub fn new(initial: usize) -> ChunkedHashTable[T] {
+        return ChunkedHashTable {
+            buckets: null_mut::[Bucket[T]](),
+            initial: initial, cap: 0usize, len: 0usize, occupied: 0usize,
+        };
+    }
+
+    pub fn len(self) -> usize { return self.len; }
+    pub fn capacity(self) -> usize { return self.cap; }
+
+    fn probe(self, key: u64) -> Probe {
+        var free = self.cap;
+        if key != 0u64 && self.cap != 0usize {
+            let home = hash_home(key, self.cap);
+            for step in 0usize..self.cap {
+                let idx = hash_probe(home, step, self.cap);
+                trust(RawPtr) {
+                    let slot = ptr_add(self.buckets, idx);
+                    if (*slot).entry.key == key { return Probe { found: true, index: idx }; }
+                    if (*slot).entry.key == 0u64 && free == self.cap { free = idx; }
+                    if !(*slot).used { break; }
+                }
+            }
+        }
+        return Probe { found: false, index: free };
+    }
+
+    pub fn slot(self, idx: usize) -> Option[Entry[T]] {
+        if idx >= self.cap { return None; }
+        trust(RawPtr) {
+            let slot = ptr_add(self.buckets, idx);
+            if (*slot).entry.key == 0u64 { return None; }
+            return Some((*slot).entry);
+        }
+    }
+
+    pub fn get(self, key: u64) -> Option[T] {
+        let p = self.probe(key);
+        if !p.found { return None; }
+        return trust(RawPtr) { Some((*ptr_add(self.buckets, p.index)).entry.value) };
+    }
+
+    pub fn with_mut(inout self, key: u64, edit: inout scoped fn(inout T)) -> bool {
+        let p = self.probe(key);
+        if !p.found { return false; }
+        return self.with_slot_mut(p.index, edit);
+    }
+
+    // Slot indices are valid only until the next insert, clear or removal.
+    pub fn with_slot_mut(inout self, idx: usize, edit: inout scoped fn(inout T)) -> bool {
+        if idx >= self.cap { return false; }
+        trust(RawPtr) {
+            let slot = ptr_add(self.buckets, idx);
+            if (*slot).entry.key == 0u64 { return false; }
+            edit(inout (*slot).entry.value);
+        }
+        return true;
+    }
+
+    pub fn remove(inout self, key: u64) -> Option[T] {
+        let p = self.probe(key);
+        if !p.found { return None; }
+        return self.remove_slot(p.index);
+    }
+
+    // Tombstones preserve the indices of other entries during a scan.
+    pub fn remove_slot(inout self, idx: usize) -> Option[T] {
+        if idx >= self.cap { return None; }
+        trust(RawPtr) {
+            let slot = ptr_add(self.buckets, idx);
+            if (*slot).entry.key == 0u64 { return None; }
+            (*slot).entry.key = 0u64;
+            self.len -= 1usize;
+            return Some((*slot).entry.value);
+        }
+    }
+
+    fn rehash(inout self, cap: usize) -> bool {
+        if cap <= self.len || cap > MAX_HASH_CAP || (cap & (cap - 1usize)) != 0usize {
+            return false;
+        }
+        let next = alloc_zeroed::[Bucket[T]](cap);
+        if ptr_is_null(next) { return false; }
+        // cap > len guarantees an empty destination for each live entry.
+        for i in 0usize..self.cap {
+            if let Some(entry) = self.slot(i) {
+                let home = hash_home(entry.key, cap);
+                for step in 0usize..cap {
+                    let idx = hash_probe(home, step, cap);
+                    trust(RawPtr) {
+                        let dest = ptr_add(next, idx);
+                        if !(*dest).used {
+                            *dest = Bucket { used: true, entry: entry };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        free_typed::[Bucket[T]](self.buckets, self.cap);
+        self.buckets = next;
+        self.cap = cap;
+        self.occupied = self.len;
+        return true;
+    }
+
+    pub fn insert(inout self, key: u64, value: T) -> bool {
+        if key == 0u64 { return false; }
+        if self.cap == 0usize {
+            if !self.rehash(self.initial) { return false; }
+        } else if hash_should_grow(self.occupied, self.cap) {
+            // Compact at the same capacity when tombstones alone caused high load.
+            let cap = if hash_should_grow(self.len, self.cap) { hash_next_cap(self.cap) } else { self.cap };
+            if !self.rehash(cap) { return false; }
+        }
+        let p = self.probe(key);
+        if p.found || p.index >= self.cap { return false; }
+        trust(RawPtr) {
+            let slot = ptr_add(self.buckets, p.index);
+            if !(*slot).used { self.occupied += 1usize; }
+            * slot = Bucket { used: true, entry: Entry { key: key, value: value } };
+        }
+        self.len += 1usize;
+        return true;
+    }
+
+    pub fn clear_and_free(inout self) {
+        free_typed::[Bucket[T]](self.buckets, self.cap);
+        self.buckets = null_mut::[Bucket[T]]();
+        self.cap = 0usize;
+        self.len = 0usize;
+        self.occupied = 0usize;
+    }
+
+    pub fn dispose(own self) {
+        let ChunkedHashTable { buckets, initial: _, cap, len: _, occupied: _ } = move self;
+        free_typed::[Bucket[T]](buckets, cap);
+    }
+}

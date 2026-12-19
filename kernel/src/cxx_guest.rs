@@ -179,10 +179,7 @@ unsafe impl Tls for RetainedTls { fn thread_pointer(&self) -> usize { self.0.thr
 unsafe extern "C" {
     static aluminos_libc_tcb_layout_v1: arch::personality_tls::TcbLayoutV1;
     fn aluminos_libc_publish_initial_tls_v1(tcb: *mut c_void, canary: usize) -> i32;
-    fn aluminos_profile_ext4_entry_v1() -> u32;
     fn aluminos_sqlite_ext4_entry_v1() -> u32;
-    fn aluminos_git_ext4_entry_v1() -> u32;
-    fn aluminos_vkquake_entry_v1() -> u32;
     fn aluminos_personality_path_allocate(bytes: usize) -> *mut c_void;
     fn aluminos_personality_path_free(pointer: *mut c_void);
 }
@@ -239,13 +236,8 @@ fn scheduler_access()->crate::personality_backend::NativeSchedulerAccess {
 
 pub(crate) enum Application {
     Program(crate::browser_diagnostics::Program),
-    Mesa {gpu:Option<crate::nvidia_probe::RetainedDisplay>,skia:bool},
-    Nvidia(crate::nvidia_probe::RetainedDisplay),
-    Intel(crate::intel_memory::Retained),
+    Mesa {gpu:Option<crate::nvidia_probe::RetainedDisplay>},
     IntelOffscreen(crate::intel_memory::Retained),
-}
-impl From<crate::nvidia_probe::RetainedDisplay> for Application{
-    fn from(gpu:crate::nvidia_probe::RetainedDisplay)->Self{Self::Nvidia(gpu)}
 }
 
 /// Bootstrap foreground CPU, real permanent Host/Frames, initialized FP and
@@ -332,7 +324,7 @@ pub(crate) unsafe fn run(
             let mut backend = require(unsafe { Backend::new(host, frames, scheduler_access(),
                 require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
                     maximum_created: permissions, allow_create: true },
-                    if cfg!(aluminos_current_resources) { 32 * 1024 * 1024 } else { 1024 * 1024 },
+                    32 * 1024 * 1024,
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
 
@@ -372,21 +364,9 @@ pub(crate) unsafe fn run(
                     use crate::browser_diagnostics::Program;
                     match program {
                         Program::Sqlite => aluminos_sqlite_ext4_entry_v1(),
-                        Program::Profile => aluminos_profile_ext4_entry_v1(),
-                        Program::Git => aluminos_git_ext4_entry_v1(),
                     }
                 },
-                Application::Mesa {gpu,skia}=>{crate::mesa_guest::run(scheduler,gpu,skia);0},
-                Application::Nvidia(gpu)=>{
-                    crate::native_application::start(Box::new(gpu),inputs,frames);
-                    let result=unsafe { aluminos_vkquake_entry_v1() };
-                    crate::native_application::stop();result
-                },
-                Application::Intel(gpu)=>{
-                    crate::native_application::start_intel(Box::new(gpu),inputs,frames);
-                    let result=unsafe { aluminos_vkquake_entry_v1() };
-                    crate::native_application::stop();result
-                },
+                Application::Mesa {gpu}=>{crate::mesa_guest::run(scheduler,gpu);0},
                 Application::IntelOffscreen(gpu)=>{crate::intel_application::run(gpu,inputs,frames);0},
             };
             child_threads::quiescent();

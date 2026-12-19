@@ -7,6 +7,8 @@ use core::ops::{Deref, DerefMut};
 
 type Index = u32;
 const NONE: Index = u32::MAX;
+// One PML4 slot. Keep these holes intact across sparse 4 KiB commits.
+pub(super) const SPARSE_BYTES: u64 = 1 << 39;
 const ALIGN_2M: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,6 +487,20 @@ impl<const N: usize> Arena<N> {
         }
         self.next = end;
         Ok(Span { start, end })
+    }
+
+    pub(super) fn reserve_large<const M: usize>(
+        &mut self,
+        sparse: &mut Arena<M>,
+        bytes: u64,
+        alignment: u64,
+    ) -> Result<Span, &'static str> {
+        if bytes >= SPARSE_BYTES {
+            if let Ok(span) = sparse.reserve_aligned(bytes, alignment) {
+                return Ok(span);
+            }
+        }
+        self.reserve_aligned(bytes, alignment)
     }
 
     pub(super) fn reserve_exact(&mut self, start: u64, bytes: u64) -> Result<Span, &'static str> {

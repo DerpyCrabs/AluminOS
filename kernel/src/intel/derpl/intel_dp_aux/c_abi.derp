@@ -1,0 +1,184 @@
+// Bus.access must remain callable with its context for the duration of a call.
+// The registry retains no callback. A nonzero key always requires cleanup,
+// even after a failed acquisition. See ownership for commands and common for faults.
+import common.{ Bus, Fault, Route, route };
+import link.{ Link, Ratios, TrainingPlan, Training, link, stream_m_n, plan, setting, advance };
+import ownership.{ Command, State, Completion, inspect, acquire, execute };
+import panel.{ EdpBacklightCaps, Light, protocol, brightness_mode, luminance, step_nits, brightness, set_brightness, clamp_panel, write_luminance };
+import scanout.{ FrameStamp, poll_linear };
+import watermarks.{ MemoryTiming, PlaneWatermarks, Damage, Psr2SelectiveUpdate, pkg_c_latency, watermark, compute_lp_watermarks, ddb, psr2 };
+import wire.{ Packet, Reply, Block, control, header, exchange, reply, dpcd, edid_block };
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_route(dvo: u32, aux: u32, legacy: bool, modern: bool, rev: bool) -> Route {
+    return route(dvo, aux, legacy, modern, rev);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_link(rate: u32, advertised: u32, maximum: u32) -> Link {
+    return link(rate, advertised, maximum);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_stream_m_n(l: Link, hz: u32, bpc: u32) -> Ratios {
+    return stream_m_n(l, hz, bpc);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_plan(caps: Packet, rates: Packet, edp: bool) -> TrainingPlan {
+    return plan(caps, rates, edp);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_setting(swing: u32, emphasis: u32) -> u32 {
+    return setting(swing, emphasis);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_advance(state: Training, eq_pattern: u32, lanes: u32, status: Packet) -> Training {
+    return advance(state, eq_pattern, lanes, status);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_inspect(key: u64) -> State can(LockLevel <= 2) {
+    return inspect(key);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_acquire(io: Bus, dvo: u32, aux: u32, legacy: bool, modern: bool, rev: bool, known: bool, nits: u32) -> State can(LockLevel <= 2) {
+    return acquire(io, dvo, aux, legacy, modern, rev, known, nits);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_execute(io: Bus, key: u64, cmd: Command) -> Completion can(LockLevel <= 2) {
+    return execute(io, key, cmd);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_protocol(c: EdpBacklightCaps) -> u32 {
+    return protocol(c);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_brightness_mode(current: u8, oled: bool) -> u8 {
+    return brightness_mode(current, oled);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_luminance(millinits: u32) -> u32 {
+    return luminance(millinits);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_step_nits(value: u32, up: bool) -> u32 {
+    return step_nits(value, up);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_brightness(kind: u32, level: u16) -> Packet {
+    return brightness(kind, level);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_set_brightness(io: Bus, ctl: u32, kind: u32, level: u16) -> Fault {
+    return set_brightness(io, ctl, kind, level);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_clamp_panel(io: Bus, ctl: u32, enable: bool, known: bool, nits: u32) -> Light {
+    return clamp_panel(io, ctl, enable, known, nits);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_write_luminance(io: Bus, ctl: u32, millinits: u32) -> Light {
+    return write_luminance(io, ctl, millinits);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_poll_linear(io: Bus, pipe: u32, address: u32, modern: bool) -> FrameStamp {
+    return poll_linear(io, pipe, address, modern);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_pkg_c_latency(a: u32, b: u32, c: u32) -> u32 {
+    return pkg_c_latency(a, b, c);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_watermark(m: MemoryTiming, delay: u32) -> u32 {
+    return watermark(m, delay);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_compute_lp_watermarks(m: MemoryTiming) -> PlaneWatermarks {
+    return compute_lp_watermarks(m);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_ddb(w: PlaneWatermarks, allocation: u32) -> u32 {
+    return ddb(w, allocation);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_psr2(d: Damage, width: u32, height: u32) -> Psr2SelectiveUpdate {
+    return psr2(d, width, height);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_control(len: u32) -> u32 {
+    return control(len);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_header(addr: u32, count: u32, writing: bool) -> u32 {
+    return header(addr, count, writing);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_exchange(io: Bus, ctl: u32, tx: Packet, capacity: u32) -> Reply {
+    return exchange(io, ctl, tx, capacity);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_reply(rx: Packet, count: u32, writing: bool) -> u32 {
+    return reply(rx, count, writing);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_dpcd(io: Bus, ctl: u32, addr: u32, data: Packet, writing: bool, retry: bool) -> Reply {
+    return dpcd(io, ctl, addr, data, writing, retry);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idpa_edid_block(io: Bus, ctl: u32, block: u32) -> Block {
+    return edid_block(io, ctl, block);
+}

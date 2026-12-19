@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Hybrid CPU topology descriptors and lock-free per-CPU scheduling snapshots.
 
+use crate::sc_ffi::{ScCpu, ScTopology, sc_topology};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_CPUS: usize = 64;
@@ -68,110 +69,69 @@ pub struct Topology {
 
 impl Topology {
     pub fn uniform(count: usize) -> Self {
-        let n = count.clamp(1, MAX_CPUS);
-        let cpus = core::array::from_fn(CpuInfo::uniform);
-        let online_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        Self {
-            cpus,
-            count: n,
-            online_mask,
-            max_capacity: 1024,
-            is_hybrid: false,
-        }
+        Self::configure(count, &[])
     }
-
-    /// Build a topology table from architectural `(tier << 8) | highest_perf` ranks.
-    ///
-    /// Normalizes capacities to 1024 for the fastest core while applying the
-    /// architectural no-L3 penalty for `LowPower` cores (~0.85x of raw ratio,
-    /// yielding ~390/1024 on Arrow Lake-H LP-E vs ~760/1024 E and 1024/1024 P).
     pub fn from_ranks(count: usize, rank_of: impl Fn(usize) -> u16) -> Self {
+        let mut ranks = [0; MAX_CPUS];
         let n = count.clamp(1, MAX_CPUS);
-        let mut ranks = [0u16; MAX_CPUS];
-        let mut max_raw = 0u32;
-        let mut min_tier = u8::MAX;
-        let mut max_tier = 0u8;
-        for c in 0..n {
-            let r = rank_of(c);
-            ranks[c] = r;
-            let tier = ((r >> 8) as u8).clamp(1, 3);
-            let perf = (r & 0xff) as u32;
-            min_tier = min_tier.min(tier);
-            max_tier = max_tier.max(tier);
-            let raw = if perf > 0 {
-                perf
-            } else {
-                match tier {
-                    3 => 100,
-                    2 => 75,
-                    _ => 38,
-                }
-            };
-            if raw > max_raw {
-                max_raw = raw;
-            }
+        for (cpu, r) in ranks[..n].iter_mut().enumerate() {
+            *r = rank_of(cpu);
         }
-        if max_raw == 0 {
-            max_raw = 1;
-        }
-        let is_hybrid = max_tier > min_tier;
+        Self::configure(count, &ranks[..n])
+    }
+    fn configure(count: usize, ranks: &[u16]) -> Self {
+        let mut cells = [ScCpu::default(); MAX_CPUS];
+        let t = sc_topology(count, ranks, &mut cells);
         let mut cpus = core::array::from_fn(CpuInfo::uniform);
-        let mut max_cap = 0u16;
-        for c in 0..n {
-            let r = ranks[c];
-            let tier_u8 = ((r >> 8) as u8).clamp(1, 3);
-            let tier = CpuTier::from_u8(tier_u8);
-            let perf = (r & 0xff) as u32;
-            let raw = if perf > 0 {
-                perf
-            } else {
-                match tier_u8 {
-                    3 => 100,
-                    2 => 75,
-                    _ => 38,
-                }
-            };
-            let cap = if !is_hybrid || tier == CpuTier::Performance {
-                // All P-cores have full architectural capacity (1024); favored ITMT
-                // P-cores are ordered ahead of sibling P-cores via `itmt_rank` without
-                // falsely flagging sibling P-cores as capacity-misfit.
-                1024
-            } else if tier == CpuTier::LowPower {
-                // Account for absence of shared L3 cache on SoC LP-E island.
-                let scaled = ((raw * 1024) / max_raw).clamp(64, 1024);
-                ((scaled * 85) / 100).clamp(64, 420)
-            } else {
-                ((raw * 1024) / max_raw).clamp(64, 1024)
-            };
-            let cap_u16 = cap as u16;
-            if cap_u16 > max_cap {
-                max_cap = cap_u16;
-            }
-            let (l2_cluster, l3_domain) = match tier {
-                CpuTier::Performance => (c as u8, 0),
-                CpuTier::Efficiency => ((c / 4) as u8 | 0x40, 0),
-                CpuTier::LowPower => (0x80, 1),
-            };
-            cpus[c] = CpuInfo {
-                cpu: c as u8,
-                tier,
-                capacity: cap_u16,
-                itmt_rank: r,
-                l2_cluster,
-                l3_domain,
+        for (c, out) in cells[..t.count].iter().zip(&mut cpus) {
+            *out = CpuInfo {
+                cpu: c.cpu,
+                tier: CpuTier::from_u8(c.tier),
+                capacity: c.capacity,
+                itmt_rank: c.rank,
+                l2_cluster: c.l2,
+                l3_domain: c.l3,
             };
         }
-        let online_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         Self {
             cpus,
-            count: n,
-            online_mask,
-            max_capacity: max_cap.max(1),
-            is_hybrid,
+            count: t.count,
+            online_mask: t.online,
+            max_capacity: t.maximum,
+            is_hybrid: t.hybrid,
         }
     }
-
-    #[inline]
+    pub(crate) fn descriptor(&self) -> ScTopology {
+        ScTopology {
+            count: self.count,
+            online: self.online_mask,
+            maximum: self.max_capacity,
+            hybrid: self.is_hybrid,
+        }
+    }
+    pub(crate) fn cells(&self, snaps: &[CpuSnapshot]) -> [ScCpu; MAX_CPUS] {
+        let mut cells = [ScCpu::default(); MAX_CPUS];
+        for ((cell, info), s) in cells.iter_mut().zip(&self.cpus).zip(snaps) {
+            *cell = ScCpu {
+                cpu: info.cpu,
+                tier: info.tier as u8,
+                capacity: info.capacity,
+                rank: info.itmt_rank,
+                l2: info.l2_cluster,
+                l3: info.l3_domain,
+                cap_cur: s.cap_cur,
+                util_sum: s.util_sum,
+                misfit_util: s.misfit_util,
+                running: s.nr_running,
+                queued_mig: s.nr_queued_mig,
+                idle: s.idle,
+                class_id: s.curr_class,
+                boosted: s.curr_boosted,
+                seq: s.seq,
+            };
+        }
+        cells
+    }
     pub const fn cpu_count(&self) -> usize {
         self.count
     }
@@ -285,5 +245,20 @@ impl AtomicCpuSnapshot {
         let w0 = self.w0.load(Ordering::Acquire);
         let w1 = self.w1.load(Ordering::Relaxed);
         CpuSnapshot::unpack(w0, w1)
+    }
+}
+impl From<ScCpu> for CpuSnapshot {
+    fn from(c: ScCpu) -> Self {
+        Self {
+            nr_running: c.running,
+            nr_queued_mig: c.queued_mig,
+            idle: c.idle,
+            curr_class: c.class_id,
+            curr_boosted: c.boosted,
+            util_sum: c.util_sum,
+            misfit_util: c.misfit_util,
+            cap_cur: c.cap_cur,
+            seq: c.seq,
+        }
     }
 }

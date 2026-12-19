@@ -1,19 +1,7 @@
-//! Explicit build selection and fresh-sample qualification, separate from450s legacy.
-use crate::{Arch,ImageCase};
 use std::{collections::BTreeMap,time::Duration};
-pub const SELECTOR:&str="kvm-pairing-v1";
-pub const FEATURE:&str="native-x86-kvm-wall-clock";
-pub const CONTRACT:&[u8]=include_bytes!("../../board/qemu-q35/browser-kvm-clock-launch-contract.txt");
 pub const BUNDLE:&str="2a5db285a31d70b6b43a8e9c47dce6c0eb4980d2a94c35379c355d64c53b4cdd";
 pub const CPU:&str="host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce";
 pub const BOUNDARY_NS:u64=450_000_000_000;
-/// Build-only until the separately reviewed mind harness consumes this validator.
-/// An environment value can select code, never waive runtime evidence/admission.
-pub fn select(action:&str,arch:Arch,case:Option<ImageCase>,value:Option<&str>,shell:bool,input:bool,local:bool)->Result<Option<&'static str>,String>{
-    let Some(value)=value else{return Ok(None)};
-    if value!=SELECTOR || action!="build" || arch!=Arch::X86_64 || case!=Some(ImageCase::BrowserGpu) || !shell || !input || local {return Err("fresh wall clock requires explicit build-only x86 SMP browser-gpu/shell-input policy".into());}
-    Ok(Some(FEATURE))
-}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Record{pub unix_ns:u64,pub paired_ns:u64,pub received_ns:u64,pub origin_ns:u64,pub reason:u64}
 pub fn parse_record(line:&str)->Result<Option<Record>,String>{

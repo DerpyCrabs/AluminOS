@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wrg_pop_signal_event };
+static HELD: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+// DL4005
+fn reenter() -> u64 can(Alloc, LockLevel <= 1) {
+    return HELD.with::[u64](|inout id| { return wrg_pop_signal_event(id); });
+}

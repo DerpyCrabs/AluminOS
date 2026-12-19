@@ -1,0 +1,60 @@
+import std.alloc.vec.{ Vec };
+import wire.{ WfsOutput, WfsResult, ok, fail, zeros, put };
+pub fn nt_status(error: u32) -> u64 {
+    return match error { 0 => 0u64, 5 => 0xc0000022u64, 6 => 0xc0000008u64, 38 => 0xc0000011u64, 87 => 0xc000000du64, 109 => 0xc000014bu64, _ => 0xc0000001u64 };
+}
+pub fn io_status(write: bool, requested: u32, bytes: u32, error: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+    if error == 0 && bytes > requested { return fail(87); }
+    let err = if error == 0 && !write && requested != 0 && bytes == 0 { 38u32 } else { error };
+    let status = nt_status(err);
+    var b = try zeros(16) else |e| return fail(e);
+    defer (move b).dispose();
+    put(inout b, 0, 8, status);
+    if err == 0 { put(inout b, 8, 8, bytes as u64); }
+    var r = out.send(b.as_slice());
+    r.aux = status; r.flags = err;
+    return r;
+}
+struct Completion { pid: u32, tid: u32, routine: u64, over: u64, bytes: u64, error: u32 }
+pub linear struct Mail { pending: Vec[Completion] }
+impl Mail {
+    pub fn new() -> Mail { return Mail { pending: Vec::[Completion].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Mail { pending } = move self;
+        (move pending).dispose();
+    }
+    pub fn queue(inout self, pid: u32, tid: u32, routine: u64, over: u64, bytes: u64, error: u32) -> WfsResult can(Alloc) {
+        if routine == 0 { return ok(0); }
+        if tid == 0 || over == 0 { return fail(87); }
+        try self.pending.push(Completion { pid: pid, tid: tid, routine: routine, over: over, bytes: bytes, error: error }) else |e| return fail(8);
+        return ok(1);
+    }
+    pub fn retire(inout self, pid: u32, tid: u32) {
+        var i = self.pending.len();
+        while i != 0 {
+            i -= 1;
+            let c = self.pending.as_slice()[i];
+            if c.pid == pid && (tid == 0 || tid == c.tid) { let _ = self.pending.remove(i); }
+        }
+    }
+    // Consume only after all callback arguments have been copied to the caller.
+    pub fn take(inout self, pid: u32, tid: u32, out: WfsOutput) -> WfsResult can(Alloc) {
+        let n = self.pending.len();
+        for i in 0usize..n {
+            let c = self.pending.as_slice()[i];
+            if c.pid != pid || c.tid != tid { continue; }
+            var b = try zeros(24) else |e| return fail(e);
+            defer (move b).dispose();
+            put(inout b, 0, 8, c.error as u64);
+            put(inout b, 8, 8, c.bytes);
+            put(inout b, 16, 8, c.over);
+            var r = out.send(b.as_slice());
+            if r.error == 0 {
+                let _ = self.pending.remove(i);
+                r.value = c.routine;
+            }
+            return r;
+        }
+        return ok(0);
+    }
+}

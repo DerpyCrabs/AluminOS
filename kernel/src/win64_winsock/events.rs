@@ -1,203 +1,131 @@
-//! WSAEventSelect latches a record until WSAEnumNetworkEvents consumes it.
-//! Deliver retained handles outside SOCKETS, serialized with enumeration.
+//! Propagate Winsock event changes to the process's waitable kernel handles.
 use super::*;
 
-static DELIVERY: Mutex<()> = Mutex::new(());
-
-pub(super) struct EventRef {
-    pub owner: u32,
-    pub handle: u64,
-}
-
-impl EventRef {
-    pub fn retain(handle: u64) -> Result<Option<Self>, i32> {
-        if handle == 0 {
-            return Ok(None);
-        }
-        let owner = rt::pid();
-        let mut duplicate = 0;
-        if rt::security_sync_id(handle).is_none()
-            || !rt::duplicate_handle(u64::MAX, handle, u64::MAX, &mut duplicate, 0, 0, 2)
-        {
-            return Err(6);
-        }
-        Ok(Some(Self { owner, handle: duplicate }))
-    }
-}
-
-impl Drop for EventRef {
-    fn drop(&mut self) {
-        rt::close_sync_handle_for_pid(self.owner, self.handle);
-    }
-}
-
-pub(super) struct Selection {
-    event: Arc<EventRef>,
-    pub mask: i32,
-    armed: i32,
-    record: [i32; 11],
-}
-
-impl Selection {
-    fn record(&mut self, ready: i32, error: i32) {
-        let bits = ready & self.armed;
-        if bits == 0 {
-            return;
-        }
-        self.armed &= !bits;
-        self.record[0] |= bits;
-        for (i, code) in self.record[1..].iter_mut().enumerate() {
-            if bits & (1 << i) != 0 {
-                *code = error;
-            }
-        }
-    }
-}
-
-impl SocketEntry {
-    fn record_events(&mut self, writable: bool) -> Option<Arc<EventRef>> {
-        let before = self.event_select.as_ref()?.record[0];
-        let mut ready = 0;
-        if self.state == SocketState::Listening {
-            if is_socket_readable(self) {
-                ready |= FD_ACCEPT;
-            }
-        } else {
-            if socket_readable_len(self) != 0
-                || (self.sock_type == SOCK_DGRAM && is_socket_readable(self))
-            {
-                ready |= FD_READ;
-            }
-            if self.state == SocketState::Connected || self.sock_type == SOCK_DGRAM {
-                if self.state == SocketState::Connected && self.accepted_from.is_none() {
-                    ready |= FD_CONNECT;
-                }
-                if writable {
-                    ready |= FD_WRITE;
-                }
-            }
-        }
-        let failed = match self.state {
-            SocketState::Failed(e) => Some(e),
-            _ => None,
-        };
-        let hup = is_socket_hup(self);
-        let selected = self.event_select.as_mut()?;
-        selected.record(ready, 0);
-        if let Some(error) = failed {
-            selected.record(
-                if self.connecting_failed {
-                    FD_CONNECT
-                } else {
-                    FD_CLOSE
-                },
-                error,
-            );
-        } else if hup {
-            selected.record(FD_CLOSE, 0);
-        }
-        (selected.record[0] != before).then(|| selected.event.clone())
-    }
-}
-
-pub(super) fn record(table: &mut SocketTable) -> Vec<(u64, Arc<EventRef>)> {
-    let selected: Vec<_> = table
-        .iter()
-        .filter(|(_, s)| s.event_select.is_some())
-        .map(|(&h, s)| (h, is_socket_writable(table, h, s)))
-        .collect();
-    selected
-        .into_iter()
-        .filter_map(|(h, writable)| Some((h, table.get_mut(&h)?.record_events(writable)?)))
-        .collect()
-}
-
-pub(super) fn signal(events: Vec<(u64, Arc<EventRef>)>) {
-    if events.is_empty() {
-        return;
-    }
-    let _guard = DELIVERY.lock();
-    for (socket, event) in events {
-        let active = SOCKETS
-            .lock()
-            .get(&socket)
-            .and_then(|s| s.event_select.as_ref())
-            .is_some_and(|s| Arc::ptr_eq(&s.event, &event) && s.record[0] != 0);
-        if active {
-            rt::set_event_for_pid(event.owner, event.handle);
-        }
-    }
-}
-
-pub(super) fn rearm(socket: u64, bit: i32) {
-    let mut table = SOCKETS.lock();
-    let Some(entry) = table.get(&socket).filter(|s| s.owner == rt::pid()) else {
-        return;
-    };
-    let writable = is_socket_writable(&table, socket, entry);
-    if let Some(entry) = table.get_mut(&socket)
-        && let Some(selected) = &mut entry.event_select
-        && selected.mask & bit != 0
-    {
-        selected.armed |= bit;
-        if let Some(event) = entry.record_events(writable) {
-            drop(table);
-            signal(vec![(socket, event)]);
-        }
-    }
-}
-
-pub(super) fn select(socket: u64, event: u64, mask: i32) -> Result<(), i32> {
-    let _guard = DELIVERY.lock();
-    if !is_socket(socket) {
-        return Err(WSAENOTSOCK);
-    }
-    if mask == 0 {
-        let previous = SOCKETS
-            .lock()
-            .get_mut(&socket)
-            .ok_or(WSAENOTSOCK)?
-            .event_select
-            .take();
-        drop(previous);
+pub(super) fn ensure(h: u64) -> Result<(), i32> {
+    if h == 0 {
         return Ok(());
     }
-    let event = Arc::new(EventRef::retain(event)?.ok_or(WSAEINVAL)?);
-    if !rt::reset_event(event.handle) {
-        return Err(WSAEINVAL);
+    let pid = owner();
+    if rt::security_sync_id(h).is_none() {
+        return Err(6);
     }
-    let mut table = SOCKETS.lock();
-    let entry = table.get(&socket).ok_or(WSAENOTSOCK)?;
-    let writable = is_socket_writable(&table, socket, entry);
-    let entry = table.get_mut(&socket).ok_or(WSAENOTSOCK)?;
-    entry.options.non_blocking = true;
-    let previous = entry.event_select.replace(Selection {
-        event,
-        mask,
-        armed: mask,
-        record: [0; 11],
-    });
-    let wake = entry.record_events(writable);
-    drop(table);
-    drop(previous);
-    if let Some(event) = wake {
-        rt::set_event_for_pid(event.owner, event.handle);
+    if wws_event_state(pid, h).error != 0 {
+        value(wws_create_event(pid, h))?;
     }
     Ok(())
 }
 
-pub(super) fn take(socket: u64, event: u64) -> Result<[i32; 11], i32> {
-    let _guard = DELIVERY.lock();
-    if !is_socket(socket) {
-        return Err(WSAENOTSOCK);
+pub(super) fn deliver() {
+    loop {
+        let signal = wws_next_signal();
+        if signal.handle == 0 {
+            break;
+        }
+        if signal.set {
+            rt::set_event_for_pid(signal.pid, signal.handle);
+        } else {
+            rt::reset_event(signal.handle);
+        }
     }
-    if event != 0 && !rt::reset_event(event) {
+}
+
+pub(super) fn create() -> Result<u64, i32> {
+    let h = rt::event(0, 0, 1);
+    if h == 0 {
         return Err(WSAEINVAL);
     }
-    let mut table = SOCKETS.lock();
-    let entry = table.get_mut(&socket).ok_or(WSAENOTSOCK)?;
-    Ok(entry
-        .event_select
-        .as_mut()
-        .map_or([0; 11], |s| core::mem::take(&mut s.record)))
+    if let Err(e) = value(wws_create_event(owner(), h)) {
+        rt::close_sync_handle(h);
+        return Err(e);
+    }
+    Ok(h)
+}
+
+pub(super) fn change(h: u64, mode: u32) -> i32 {
+    let result = kernel(|_| {
+        overlapped::event_update(|| {
+            ensure(h)?;
+            let pid = rt::pid();
+            let r = match mode {
+                1 => wws_set_event(pid, h),
+                2 => wws_reset_event(pid, h),
+                _ => wws_close_event(pid, h),
+            };
+            value(r)?;
+            if mode == 3 {
+                rt::close_sync_handle(h);
+            }
+            Ok(1)
+        })
+    });
+    finish(result, 0) as i32
+}
+
+fn fd_set(p: u64) -> Result<Vec<u8>, i32> {
+    if p == 0 {
+        return Ok(Vec::new());
+    }
+    let n = get::<u32>(p).ok_or(WSAEFAULT)?;
+    let size = if n == 0 || n > 64 {
+        4
+    } else {
+        8 + 8 * n as usize
+    };
+    read(p, size)
+}
+
+pub(super) fn contains(p: u64, h: u64) -> bool {
+    fd_set(p).is_ok_and(|set| wws_fd_is_set(&set, h))
+}
+
+pub(super) fn select_sets(rd: u64, wr: u64, ex: u64, time: u64) -> Result<u64, i32> {
+    let timeout = if time == 0 {
+        u64::MAX
+    } else {
+        let t = get::<aluminos_win64::winsock::TimeVal>(time).ok_or(WSAEFAULT)?;
+        value(wws_timeval(t.tv_sec, t.tv_usec))?.saturating_mul(1000)
+    };
+    let [mut r, mut w, mut x] = [fd_set(rd)?, fd_set(wr)?, fd_set(ex)?];
+    let count = wait(timeout, |expired| {
+        wws_select(rt::pid(), &mut r, &mut w, &mut x, expired)
+    })?;
+    for (p, set) in [(rd, r), (wr, w), (ex, x)] {
+        if !set.is_empty() {
+            copy(p, &set);
+        }
+    }
+    Ok(count)
+}
+
+pub(super) fn poll(p: u64, n: u32, timeout: i32) -> Result<u64, i32> {
+    if n > 1024 {
+        return Err(WSAEINVAL);
+    }
+    let mut entries = read(p, n as usize * 16)?;
+    let ns = if timeout < 0 {
+        u64::MAX
+    } else {
+        timeout as u64 * 1_000_000
+    };
+    let count = wait(ns, |expired| wws_poll(rt::pid(), &mut entries, expired))?;
+    copy(p, &entries);
+    Ok(count)
+}
+
+pub(super) fn multiple(p: u64, count: u32, all: bool, timeout: u32) -> Result<u64, i32> {
+    if p == 0 || count == 0 || count > 64 {
+        return Err(WSAEINVAL);
+    }
+    let mut ids = [0; 64];
+    let ids = &mut ids[..count as usize];
+    for (i, h) in ids.iter_mut().enumerate() {
+        *h = get(p.checked_add(i as u64 * 8).ok_or(WSAEFAULT)?).ok_or(WSAEFAULT)?;
+        ensure(*h)?;
+    }
+    let ns = if timeout == u32::MAX {
+        u64::MAX
+    } else {
+        u64::from(timeout) * 1_000_000
+    };
+    wait(ns, |expired| wws_wait_events(rt::pid(), ids, all, expired))
 }

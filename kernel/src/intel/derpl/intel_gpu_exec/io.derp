@@ -1,0 +1,5 @@
+@repr(C)
+pub struct Sample { pub value: u64 = 0u64, pub fault: u32 = 0u32 }
+pub const IO: u32 = 6;
+pub const LOST: u32 = 7;
+pub const BUSY: u32 = 8;

@@ -1,0 +1,194 @@
+import std.alloc.vec.{ Vec };
+import geometry.{ Point, point };
+
+pub fn put32(dst: MutSlice[u8], i: usize, v: u32) {
+    for j in 0usize..4usize { dst[i + j] = (v >> (8u32 * (j as u32))) as u8; }
+}
+
+pub fn put64(dst: MutSlice[u8], i: usize, v: u64) {
+    put32(dst, i, v as u32);
+    put32(dst, i + 4, (v >> 32) as u32);
+}
+
+pub fn clear(dst: MutSlice[u8], n: usize) {
+    for i in 0usize..n { dst[i] = 0; }
+}
+
+@repr(C)
+pub struct Packet {
+    pub keyboard: bool = false,
+    pub flags: u16 = 0,
+    pub data: u16 = 0,
+    pub make: u16 = 0,
+    pub vk: u16 = 0,
+    pub code: u32 = 0,
+    pub dx: i32 = 0,
+    pub dy: i32 = 0
+}
+
+impl Packet {
+    pub fn len(self) -> usize {
+        if self.keyboard { return 40; }
+        return 48;
+    }
+
+    pub fn encode(self, header: bool, dst: MutSlice[u8]) -> usize {
+        let n = if header { 24usize } else { self.len() };
+        if dst.len() < n { return n; }
+        clear(dst, n);
+        put32(dst, 4, self.len() as u32);
+        if self.keyboard {
+            put32(dst, 0, 1);
+            put64(dst, 8, 0x1002);
+            if !header {
+                put32(dst, 24, (self.make as u32) | ((self.flags as u32) << 16));
+                put32(dst, 28, (self.vk as u32) << 16);
+                put32(dst, 32, self.code);
+            }
+        } else {
+            put64(dst, 8, 0x1001);
+            if !header {
+                put32(dst, 28, (self.flags as u32) | ((self.data as u32) << 16));
+                put32(dst, 36, self.dx as u32);
+                put32(dst, 40, self.dy as u32);
+            }
+        }
+        return n;
+    }
+}
+
+@repr(C)
+pub struct Registration { pub enabled: bool = false, pub target: u64 = 0, pub flags: u32 = 0 }
+
+struct Slot { handle: u64, pid: u32, packet: Packet }
+
+// Logical order stays monotonic across wraparound. A zero PID marks an out-of-order release.
+pub linear struct RawBuffer {
+    slots: Vec[Slot],
+    head: usize,
+    count: usize,
+    live: usize,
+    next: u64,
+    pub delta: Point
+}
+
+impl RawBuffer {
+    pub fn new() -> RawBuffer {
+        return RawBuffer {
+            slots: Vec::[Slot].new(),
+            head: 0,
+            count: 0,
+            live: 0,
+            next: 0x20000,
+            delta: point(0, 0)
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let RawBuffer { slots, head: _, count: _, live: _, next: _, delta: _ } = move self;
+        (move slots).dispose();
+    }
+
+    fn physical(self, pos: usize) -> usize {
+        return (self.head + pos) % self.slots.len();
+    }
+
+    fn make_room(inout self) -> bool can(Alloc) {
+        if self.count < self.slots.len() { return true; }
+        var fresh = Vec::[Slot].new();
+        let capacity = max(8usize, self.live * 2);
+        try fresh.reserve(capacity) else |e| {
+            (move fresh).dispose();
+            return false;
+        };
+        for i in 0usize..self.count {
+            let item = self.slots.as_slice()[self.physical(i)];
+            if item.pid == 0 { continue; }
+            try fresh.push(item) else |e| {
+                (move fresh).dispose();
+                return false;
+            };
+        }
+        let empty = Slot { handle: 0, pid: 0, packet: Packet { ..default } };
+        while fresh.len() < capacity {
+            try fresh.push(empty) else |e| {
+                (move fresh).dispose();
+                return false;
+            };
+        }
+        let prev = replace(inout self.slots, move fresh);
+        (move prev).dispose();
+        self.head = 0;
+        self.count = self.live;
+        return true;
+    }
+
+    pub fn push(inout self, pid: u32, p: Packet) -> u64 can(Alloc) {
+        let h = self.next;
+        if h > u64.MAX - 16 || pid == 0 || !self.make_room() { return 0; }
+        let tail = self.physical(self.count);
+        self.slots.as_mut_slice()[tail] = Slot { handle: h, pid: pid, packet: p };
+        self.count += 1;
+        self.live += 1;
+        self.next += 16;
+        return h;
+    }
+
+    fn index(self, pid: u32, h: u64) -> Option[usize] {
+        if pid == 0 { return None; }
+        var a = 0usize;
+        var b = self.count;
+        while a < b {
+            let mid = a + (b - a) / 2;
+            let i = self.physical(mid);
+            let slot = self.slots.as_slice()[i];
+            if slot.handle == h {
+                if slot.pid == pid { return Some(i); }
+                return None;
+            }
+            if slot.handle < h { a = mid + 1; } else { b = mid; }
+        }
+        return None;
+    }
+
+    pub fn get(self, pid: u32, h: u64) -> Option[Packet] {
+        let i = self.index(pid, h) ?? return None;
+        return Some(self.slots.as_slice()[i].packet);
+    }
+
+    fn trim(inout self) {
+        while self.count > 0 && self.slots.as_slice()[self.head].pid == 0 {
+            self.head = self.physical(1);
+            self.count -= 1;
+        }
+    }
+
+    pub fn release(inout self, pid: u32, h: u64) -> bool {
+        let i = self.index(pid, h) ?? return false;
+        self.slots.as_mut_slice()[i].pid = 0;
+        self.live -= 1;
+        self.trim();
+        return true;
+    }
+
+    pub fn retire(inout self, pid: u32) {
+        for j in 0usize..self.count {
+            let i = self.physical(j);
+            if self.slots.as_slice()[i].pid == pid {
+                self.slots.as_mut_slice()[i].pid = 0;
+                self.live -= 1;
+            }
+        }
+        self.trim();
+    }
+}
+
+impl RawBuffer {
+    pub fn remember(inout self, p: Packet) -> u64 can(Alloc) {
+        if self.live >= 256 {
+            let oldest = self.slots.as_slice()[self.head];
+            let _ = self.release(oldest.pid, oldest.handle);
+        }
+        return self.push(1, p);
+    }
+}

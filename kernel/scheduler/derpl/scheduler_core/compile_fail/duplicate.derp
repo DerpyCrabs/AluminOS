@@ -1,0 +1,6 @@
+import wait.{ WaitToken };
+
+// DL3102
+fn duplicate(own wait: WaitToken) -> (WaitToken, WaitToken) {
+    return (move wait, move wait);
+}

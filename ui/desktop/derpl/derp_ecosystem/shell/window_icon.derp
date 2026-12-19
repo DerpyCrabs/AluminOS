@@ -1,0 +1,329 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ LinearVec };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq, slice_starts_with };
+import ui.theme.{ MUTED };
+import shell.lucide.{ Glyph, icon_svg };
+import rune.scene.{ Point };
+import rune.{ Frame, UiStyle, UiError };
+import image.{ ImageView, png_decode, resize_rgba };
+import svg.{ with_rendered_bgra };
+
+const ICON_SIZE: f32 = 16.0;
+fn straight(c: u8, alpha: u8) -> u8 {
+    if alpha == 0u8 { return 0u8; }
+    let a = alpha as u32;
+    return (((c as u32) * 255u32 + a / 2u32) / a) as u8;
+}
+
+fn draw_svg(frame: Frame, bytes: Slice[u8], edge: i32, size: f32) -> Result[bool, UiError] can(Alloc, Ffi) {
+    return svg_image(frame, bytes, edge, edge, UiStyle { width: size, height: size, ..default });
+}
+
+// Keep a small, pane-owned set of untinted SVGs. Match the complete source
+// and device size so hover colours, theme changes and scale cannot alias.
+linear struct Raster {
+    source: StrBuf, pixels: StrBuf, width: i32, height: i32,
+}
+impl Raster {
+    pub fn dispose(own self) can(Alloc) {
+        let Raster { source, pixels, width: _, height: _ } = move self;
+        (move source).dispose();
+        (move pixels).dispose();
+    }
+    fn paint(self, frame: Frame, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return frame.image(ImageView { width: self.width as u32, height: self.height as u32,
+                stride: self.width as usize * 4usize, pixels: self.pixels.as_slice() }, style);
+    }
+}
+pub linear struct SvgCache { entries: LinearVec[Raster], next: usize }
+impl SvgCache {
+    pub fn new() -> SvgCache { return SvgCache { entries: LinearVec::[Raster].new(), next: 0usize }; }
+    pub fn dispose(own self) can(Alloc) {
+        let SvgCache { entries, next: _ } = move self;
+        (move entries).dispose();
+    }
+    pub fn paint(inout self, frame: Frame, bytes: Slice[u8], w: i32, h: i32, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        if w <= 0i32 || h <= 0i32 || w > 512i32 || h > 128i32 || bytes.len() > 4096usize {
+            ensure(try svg_image(frame, bytes, w, h, style), UiError.Native);
+            return Ok(());
+        }
+        for i in 0usize..self.entries.len() {
+            if self.entries.at[i].width == w && self.entries.at[i].height == h && slice_eq(self.entries.at[i].source.as_slice(), bytes) {
+                return self.entries.at[i].paint(frame, style);
+            }
+        }
+        var pixels = StrBuf.new();
+        errdefer (move pixels).dispose();
+        ensure(try with_svg(bytes, w, h, 0.0, None, Point { x: 0.0, y: 0.0 }, |img| {
+                try pixels.push_slice(img.pixels) else |err| return Err(UiError.Native);
+                return Ok(());
+            }), UiError.Native);
+        let source = try StrBuf.from_slice(bytes) else |err| return Err(UiError.Native);
+        let raster = Raster { source: move source, pixels: move pixels, width: w, height: h };
+        let slot = self.next;
+        if slot == self.entries.len() {
+            try self.entries.push_or_dispose(move raster) else |err| return Err(UiError.Native);
+        } else {
+            match self.entries.replace(slot, move raster) {
+                Ok(old) => (move old).dispose(),
+                Err(unused) => { (move unused).dispose(); return Err(UiError.Native); }
+            }
+        }
+        self.next = (slot + 1usize) % 64usize;
+        return self.entries.at[slot].paint(frame, style);
+    }
+    pub fn symbol(inout self, frame: Frame, glyph: Glyph, size: f32, scale: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let edge = (size * scale + 0.5) as i32;
+        return self.paint(frame, icon_svg(glyph), edge, edge, UiStyle { width: size, height: size, ..default });
+    }
+}
+
+pub fn svg_image(frame: Frame, bytes: Slice[u8], w: i32, h: i32, style: UiStyle) -> Result[bool, UiError] can(Alloc, Ffi) {
+    return raster_svg(frame, bytes, w, h, style, 0.0, None);
+}
+
+pub fn tinted_symbol(frame: Frame, glyph: Glyph, size: f32, scale: f32, ink: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let edge = (size * scale + 0.5) as i32;
+    ensure(try raster_svg(frame, icon_svg(glyph), edge, edge, UiStyle { width: size, height: size, ..default }, 0.0, Some(ink)), UiError.Native);
+    return Ok(());
+}
+
+// The palette header has an odd content height. Let the SVG viewBox
+// centre itself within the extra pixel instead of snapping its origin.
+pub fn palette_symbol(frame: Frame, glyph: Glyph, scale: f32, ink: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let edge = (16.0 as f32 * scale + 0.5) as i32;
+    let height = (17.0 as f32 * scale + 0.5) as i32;
+    ensure(try raster_svg(frame, icon_svg(glyph), edge, height, UiStyle { width: 16.0, height: 17.0, ..default }, 0.0, Some(ink)), UiError.Native);
+    return Ok(());
+}
+
+// Centre a 15 px glyph in an even-size button.
+pub fn tray_symbol(frame: Frame, glyph: Glyph, scale: f32, ink: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let edge = (16.0 as f32 * scale + 0.5) as i32;
+    let style = UiStyle { width: 16.0, height: 16.0, ..default };
+    ensure(try raster_svg(frame, icon_svg(glyph), edge, edge, style, edge as f64 / 32.0, Some(ink)), UiError.Native);
+    return Ok(());
+}
+
+fn raster_svg(frame: Frame, bytes: Slice[u8], w: i32, h: i32, style: UiStyle, inset: f64, ink: Option[u32]) -> Result[bool, UiError] can(Alloc, Ffi) {
+    return with_svg(bytes, w, h, inset, ink, Point { x: 0.0, y: 0.0 }, |img| { return frame.image(img, style); });
+}
+
+// Host-owned Rune frames borrow the image only during this call. Store
+// immutable RGBA rasters on the heap, including the tint in the key.
+linear struct Icon {
+    source: StrBuf, pixels: StrBuf, w: i32, h: i32, inset: f64, ink: Option[u32], shift: Point,
+}
+impl Icon {
+    pub fn dispose(own self) can(Alloc) {
+        let Icon { source, pixels, w: _, h: _, inset: _, ink: _, shift: _ } = move self;
+        (move source).dispose();
+        (move pixels).dispose();
+    }
+}
+linear struct Cache { entries: LinearVec[Icon], next: usize }
+static ICONS: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+pub fn clear_icons() can(Alloc) {
+    ICONS.with::[()](|inout address| {
+            if address == 0usize { return; }
+            let ptr = trust(RawPtr) { address as *mut Cache };
+            let Cache { entries, next: _ } = trust(RawPtr) { move *ptr };
+            free_typed::[Cache](ptr);
+            address = 0usize;
+            (move entries).dispose();
+        });
+}
+
+fn with_svg(bytes: Slice[u8], w: i32, h: i32, inset: f64, ink: Option[u32], shift: Point,
+    visit: inout scoped fn(ImageView) -> Result[(), UiError] can(Alloc, Ffi)) -> Result[bool, UiError] can(Alloc, Ffi) {
+    ensure(w > 0i32 && h > 0i32 && w <= 4096i32 && h <= 4096i32, UiError.Invalid);
+    if bytes.len() == 0usize { return Ok(false); }
+
+    return ICONS.with::[Result[bool, UiError]](|inout address| {
+            if address == 0usize {
+                let p = alloc_typed::[Cache](1usize);
+                ensure(!ptr_is_null(p as *mut u8), UiError.Native);
+                trust(RawPtr) { *p = Cache { entries: LinearVec::[Icon].new(), next: 0usize }; }
+                address = p as usize;
+            }
+            let ptr = trust(RawPtr) { address as *mut Cache };
+            return trust(RawPtr) { cached(inout *ptr, bytes, w, h, inset, ink, shift, visit) };
+        });
+}
+fn cached(inout cache: Cache, bytes: Slice[u8], w: i32, h: i32, inset: f64, ink: Option[u32], shift: Point,
+    visit: inout scoped fn(ImageView) -> Result[(), UiError] can(Alloc, Ffi)) -> Result[bool, UiError] can(Alloc, Ffi) {
+    let count = (w as usize) * (h as usize);
+    for i in 0usize..cache.entries.len() {
+        if cache.entries.at[i].w == w && cache.entries.at[i].h == h && cache.entries.at[i].ink == ink &&
+        cache.entries.at[i].inset == inset && cache.entries.at[i].shift == shift &&
+        slice_eq(cache.entries.at[i].source.as_slice(), bytes) {
+            try visit(ImageView { width: w as u32, height: h as u32, stride: w as usize * 4usize, pixels: cache.entries.at[i].pixels.as_slice() });
+            return Ok(true);
+        }
+    }
+    // Use 4x4 supersampling for small monochrome symbols.
+    let samples = if ink != None && w <= 96i32 && h <= 96i32 { 4i32 } else { 1i32 };
+    let offset = inset * (samples as f64);
+    var visit_err: Option[UiError] = None;
+    let rendered = with_rendered_bgra(
+        bytes,
+        w * samples,
+        h * samples,
+        offset + (shift.x as f64) * (samples as f64),
+        offset + (shift.y as f64) * (samples as f64),
+        (w * samples) as f64 - 2.0 * offset,
+        (h * samples) as f64 - 2.0 * offset,
+        |pixels, step| {
+            if samples == 4i32 {
+                // Compact in place. Each output pixel precedes every unread sample.
+                let fill = if slice_eq(bytes, icon_svg(Glyph.GridFolder)) { 56u32 } else { 0u32 };
+                for y in 0usize..(h as usize) {
+                    for x in 0usize..(w as usize) {
+                        let base = y * 4usize * step + x * 16usize + 3usize;
+                        var sum = 0u32;
+                        for sy in 0usize..4usize {
+                            let sx = [2usize, 0usize, 3usize, 1usize][sy];
+                            let a = pixels[base + sy * step + sx * 4usize];
+                            sum += if a >= 128u8 { 255u32 } else if a >= 28u8 { fill } else { 0u32 };
+                        }
+                        pixels[(y * (w as usize) + x) * 4usize + 3usize] = ((sum + 2u32) / 4u32) as u8;
+                    }
+                }
+            }
+            for i in 0usize..count {
+                let k = i * 4usize;
+
+                let a = pixels[k + 3usize];
+                if let Some(color) = ink {
+                    pixels[k] = (color >> 24u32) as u8;
+                    pixels[k + 1usize] = ((color >> 16u32) & 255u32) as u8;
+                    pixels[k + 2usize] = ((color >> 8u32) & 255u32) as u8;
+                    pixels[k + 3usize] = (((a as u32) * (color & 255u32) + 127u32) / 255u32) as u8;
+                    continue;
+                }
+                let b = pixels[k];
+                pixels[k] = straight(pixels[k + 2usize], a);
+                pixels[k + 1usize] = straight(pixels[k + 1usize], a);
+                pixels[k + 2usize] = straight(b, a);
+            }
+            let nbytes = count * 4usize;
+
+            if w <= 512 && h <= 128 && bytes.len() <= 4096 {
+                if let Ok(source) = StrBuf.from_slice(bytes) {
+                    if let Ok(rgba) = StrBuf.from_slice(pixels.as_slice()[..nbytes]) {
+                        let item = Icon { source: move source, pixels: move rgba, w: w, h: h, inset: inset, ink: ink, shift: shift };
+                        let slot = cache.next;
+                        if cache.entries.len() < 96 {
+                            let _ = cache.entries.push_or_dispose(move item);
+                        } else {
+                            match cache.entries.replace(slot, move item) {
+                                Ok(old) => (move old).dispose(),
+                                Err(unused) => (move unused).dispose(),
+                            }
+                            cache.next = (slot + 1usize) % 96usize;
+                        }
+                    } else { (move source).dispose(); }
+                }
+            }
+            match visit(ImageView { width: w as u32, height: h as u32, stride: (w as usize) * 4usize, pixels: pixels.as_slice()[..nbytes] }) {
+                Ok(_) => return true,
+                Err(e) => { visit_err = Some(e); return false; }
+            }
+        },
+    );
+    if let Some(e) = visit_err { return Err(e); }
+    return Ok(rendered);
+}
+
+// Each entry owns one source revision and its last device-size raster.
+pub linear struct TaskIcon {
+    application: u32, source: StrBuf, edge: i32, pixels: StrBuf,
+}
+impl TaskIcon {
+    pub fn dispose(own self) can(Alloc) {
+        let TaskIcon { application: _, source, edge: _, pixels } = move self;
+        (move source).dispose();
+        (move pixels).dispose();
+    }
+
+    fn paint(inout self, frame: Frame, edge: i32) -> Result[bool, UiError] can(Alloc, Ffi) {
+        if self.edge != edge {
+            self.pixels.clear();
+            self.edge = 0;
+            let bytes = self.source.as_slice();
+            if bytes[0] == '<' {
+                if !try svg_pixels(bytes, edge, None, Point { x: 0.0, y: 0.0 }, inout self.pixels) { return Ok(false); }
+            } else {
+                let image = try png_decode(bytes) else |err| return Ok(false);
+                defer (move image).dispose();
+                let view = ImageView { width: image.width, height: image.height, stride: image.width as usize * 4usize, pixels: image.pixels.as_slice() };
+                let scaled = try resize_rgba(view, edge as u32, edge as u32) else |err| return Ok(false);
+                defer (move scaled).dispose();
+                try self.pixels.push_slice(scaled.pixels.as_slice()) else |err| return Err(UiError.Native);
+            }
+            self.edge = edge;
+        }
+        try frame.image(ImageView { width: edge as u32, height: edge as u32, stride: edge as usize * 4usize, pixels: self.pixels.as_slice() },
+            UiStyle { width: ICON_SIZE, height: ICON_SIZE, ..default });
+        return Ok(true);
+    }
+}
+
+fn lookup(icons: LinearVec[TaskIcon], application: u32) -> Option[usize] {
+    for i in 0usize..icons.len() {
+        if icons.at[i].application == application { return Some(i); }
+    }
+    return None;
+}
+
+pub fn set_app_icon(inout icons: LinearVec[TaskIcon], application: u32, bytes: Slice[u8]) -> bool can(Alloc) {
+    let slot = lookup(icons, application);
+    if bytes.len() == 0 {
+        if let Some(i) = slot {
+            let item = icons.swap_remove(i) ?? return false;
+            (move item).dispose();
+        }
+        return true;
+    }
+    if bytes[0] != '<' && !slice_starts_with(bytes, "\x89PNG\r\n\x1a\n") { return false; }
+    if let Some(i) = slot {
+        if slice_eq(icons.at[i].source.as_slice(), bytes) { return true; }
+    } else if icons.len() >= 128 { return false; }
+    let source = try StrBuf.from_slice(bytes) else |err| return false;
+    let item = TaskIcon { application: application, source: move source, edge: 0, pixels: StrBuf.new() };
+    if let Some(i) = slot {
+        match icons.replace(i, move item) {
+            Ok(prev) => (move prev).dispose(),
+            Err(unused) => { (move unused).dispose(); return false; }
+        }
+    } else {
+        try icons.push_or_dispose(move item) else |err| return false;
+    }
+    return true;
+}
+
+pub fn window_icon(inout icons: LinearVec[TaskIcon], frame: Frame, application: u32, scale: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    if let Some(i) = lookup(icons, application) {
+        let edge = (ICON_SIZE * scale + 0.5) as i32;
+        ensure(edge > 0 && edge <= 512, UiError.Invalid);
+        if try icons.at[i].paint(frame, edge) { return Ok(()); }
+    }
+    return tinted_symbol(frame, Glyph.AppWindow, ICON_SIZE, scale, MUTED);
+}
+
+fn svg_pixels(bytes: Slice[u8], edge: i32, ink: Option[u32], shift: Point, inout pixels: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi) {
+    return with_svg(bytes, edge, edge, 0.0, ink, shift, |img| {
+            try pixels.push_slice(img.pixels) else |err| return Err(UiError.Native);
+            return Ok(());
+        });
+}
+
+pub fn symbol(frame: Frame, glyph: Glyph, size: f32, scale: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let edge = (size * scale + 0.5) as i32;
+    ensure(edge > 0i32 && edge <= 512i32, UiError.Invalid);
+    ensure(try draw_svg(frame, icon_svg(glyph), edge, size), UiError.Native);
+    return Ok(());
+}
+

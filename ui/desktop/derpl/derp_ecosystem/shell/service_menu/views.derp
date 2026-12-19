@@ -1,0 +1,189 @@
+import std.alloc.str.{ StrBuf };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, Edges };
+import shell.lucide.{ Glyph };
+import shell.window_icon.{ symbol, tinted_symbol };
+import ui.theme.{ TEXT, MUTED, ACCENT, RAISED, HOVER };
+import shell.layouts.{ Layouts, Layout };
+import shell.resources.{ resources };
+import shell.panel_model.{ battery_icon };
+import shell.clock_format.{ clock };
+import shell.time_applet.{ TimeModel };
+import ui.controls.{ item_begin, keycap, item_label, service_line };
+import shell.service_controls.{ service_button };
+import model.{ Model, EcoStatus, EcoAction, act, group_tab, CLIPBOARD_RESTORE, SELECT_IM, CLOSE_WINDOW, MINIMIZE_WINDOW, FOCUS_WINDOW, MAXIMIZE_WINDOW, SET_POWER_PROFILE, SET_OPENING, REBOOT, SHUTDOWN, PREV_MONTH, NEXT_MONTH };
+pub fn inset(top: f32, bottom: f32) -> Option[Edges] {
+    return Some(Edges { top: top, bottom: bottom, left: 0.0, right: 0.0 });
+}
+
+pub fn clipboard_rows(frame: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    for i in 0usize..m.clips.len() {
+        let item = m.clips.as_slice()[i];
+        let label = item.bytes[..item.len];
+        let target = try m.row(act(CLIPBOARD_RESTORE, item.id), i);
+        try frame.button_begin(target, label, UiStyle { dir: 1u8, width: width,
+                align: 1u8, radius: 8.0, pad_x: 10.0, pad_y: 8.0,
+                focus_rgba: Some(ACCENT), bg_rgba: m.interaction.background(target), ..default });
+        try frame.label_styled(label, UiStyle { width: width - 20.0, font_size: 13.0,
+                line_height: 18.0, fg_rgba: TEXT, ..default });
+
+        try frame.end();
+        if i == m.input.selected { frame.focus(target); frame.reveal(target); }
+    }
+    if !m.clips.is_empty() { return Ok(()); }
+    let status = "Clipboard history is empty";
+    try frame.begin_styled(UiStyle { dir: 1u8, height: 37.0, width: width, pad_x: 8.0, align: 1u8, ..default });
+    try frame.status_styled(status, UiStyle { font_size: 13.0, padding: inset(2.0, 0.0), line_height: 18.0, fg_rgba: MUTED, ..default });
+    return frame.end();
+}
+
+pub fn keyboard(frame: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    var layouts = Layouts { items: [Layout { ..default }; 4], ..default };
+    let _ = layouts.add("en");
+    let _ = layouts.add("py");
+    let _ = layouts.items[0].set_name("Latin");
+    let _ = layouts.items[1].set_name("PinyinTest");
+    for group in 0u32..2u32 {
+        let target = try m.row(act(SELECT_IM, group as u64), group as usize);
+        let active = group == m.status.input_method;
+        let item = layouts.at(group);
+        let name = item.name[..item.size];
+        let short = item.upper[..item.len];
+        let bg = if active { m.interaction.fade(target, RAISED, HOVER) } else { m.interaction.background(target) };
+        try item_begin(frame, target, name, width, if active && bg == 0u32 { RAISED } else { bg }, Some(active));
+        try keycap(frame, short);
+        try item_label(frame, name, width - 78.0);
+        if active { try symbol(frame, Glyph.Check, 14.0, m.scale); }
+        try frame.end();
+
+        if m.input.selected == group as usize { frame.focus(target); }
+    }
+    return Ok(());
+}
+fn action_row(frame: Frame, inout m: Model, width: f32, action: EcoAction, name: Slice[u8], glyph: Glyph)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    let target = try m.bind(action);
+    try item_begin(frame, target, name, width, m.interaction.background(target), None);
+    try tinted_symbol(frame, glyph, 16.0, m.scale, TEXT);
+    try item_label(frame, name, width - 44.0);
+    return frame.end();
+}
+
+pub fn group_actions(frame: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let w = m.window(m.input.task) ?? return Err(UiError.Invalid);
+    try action_row(frame, inout m, width, act(CLOSE_WINDOW, w.id), "Close window", Glyph.TabClose);
+    if w.focused != 0 { try action_row(frame, inout m, width, act(MINIMIZE_WINDOW, w.id), "Minimize", Glyph.Minus); }
+    else { try action_row(frame, inout m, width, act(FOCUS_WINDOW, w.id), "Focus window", Glyph.Detach); }
+    if w.can_maximize != 0 {
+        try action_row(frame, inout m, width, act(MAXIMIZE_WINDOW, w.id), if w.maximized != 0 { "Restore size" } else { "Maximize" }, if w.maximized != 0 { Glyph.Detach } else { Glyph.Square });
+    }
+    if m.members(w) > 1 { try action_row(frame, inout m, width, group_tab(w, true), "Detach tab", Glyph.Detach); }
+    return Ok(());
+}
+
+fn battery_summary(frame: Frame, width: f32, scale: f32, s: EcoStatus) -> Result[(), UiError] can(Alloc, Ffi) {
+    let percent = s.battery_pct as i64;
+    let icon = battery_icon(s);
+    var label = StrBuf.new();
+    defer (move label).dispose();
+    label.write_i64(percent);
+    label.append("%");
+    var detail = StrBuf.new();
+    defer (move detail).dispose();
+
+    detail.append(if s.charging != 0 { "On AC power · Charging" } else if percent == 100 { "Fully charged" } else { "On battery power · Discharging" });
+    try frame.begin_styled(UiStyle { width: width, dir: 1u8, height: 58.0, pad_x: 2.0, align: 1u8, gap: 8.0, ..default });
+    try symbol(frame, icon, 24.0, scale);
+    try frame.begin_styled(UiStyle { width: width - 36.0, gap: 4.0, ..default });
+    try frame.status_styled(label.as_slice(), UiStyle { font_size: 16.0, font_weight: Some(FontWeight.SemiBold),
+            line_height: 19.2, fg_rgba: TEXT, ..default });
+    try frame.label_styled(detail.as_slice(), UiStyle { font_size: 12.0, line_height: 18.0, fg_rgba: MUTED, ..default });
+    try frame.end();
+    try frame.end();
+    try frame.begin_styled(UiStyle { width: width, height: 6.0, radius: 2.0, bg_rgba: 0x505054ffu32, ..default });
+    if percent > 0i64 {
+        let w = if percent >= 100i64 { width } else { width * percent as f32 / 100.0 };
+        try frame.begin_styled(UiStyle { width: w, height: 6.0, radius: 2.0, bg_rgba: ACCENT, ..default });
+        try frame.end();
+    }
+    return frame.end();
+}
+
+pub fn power_menu(frame: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try frame.begin_styled(UiStyle { width: width, gap: 10.0, ..default });
+
+    try resources(frame, width, m.details);
+    if m.status.battery_pct <= 100 { try battery_summary(frame, width, m.scale, m.status); }
+    let avail_profiles = 3usize;
+    let labels: [Slice[u8]; 3] = ["Power saver", "Balanced", "Performance"];
+    let icons = [Glyph.Leaf, Glyph.SlidersHorizontal, Glyph.Gauge];
+    let active = [Glyph.OnLeaf, Glyph.OnSlidersHorizontal, Glyph.OnGauge];
+    let gaps = (avail_profiles - 1usize) as f32 * 3.0;
+    let seg_w = (width - 8.0 - gaps) / (avail_profiles as f32);
+    try frame.begin_styled(UiStyle { dir: 1u8, width: width, gap: 3.0, pad_x: 4.0, pad_y: 4.0,
+            radius: 9.0, bg_rgba: 0x1d1d20ffu32, border_rgba: 0xffffff1au32, border_width: 1.0, ..default });
+    for i in 0usize..3usize {
+
+        let key = try m.bind(act(SET_POWER_PROFILE, i as u64));
+        let checked = m.status.power_profile == i as u32;
+        let lit = checked || m.interaction.hover == key.id();
+        try frame.toggle_begin(key, labels[i], checked, UiStyle { width: seg_w, height: 46.0,
+                align: 1u8, justify: 1u8, gap: 4.0, radius: 6.0, focus_rgba: Some(ACCENT),
+                bg_rgba: if checked { RAISED } else { m.interaction.background(key) }, ..default });
+        try symbol(frame, if lit { active[i] } else { icons[i] }, 16.0, m.scale);
+        try frame.label_styled(labels[i], UiStyle { font_size: 11.0, font_weight: Some(FontWeight.Medium),
+                fg_rgba: if lit { TEXT } else { MUTED }, ..default });
+        try frame.end();
+    }
+    try frame.end();
+
+    let modes: [Slice[u8]; 3] = ["Floating", "Full", "Thirds"];
+    try frame.begin_styled(UiStyle { width: width, ..default });
+    try service_line(frame, width, "Window opening", "");
+    for i in 0usize..3usize {
+        let target = try m.bind(act(SET_OPENING, i as u64));
+        try service_button(frame, target, width, m.scale, m.interaction, modes[i], modes[i], None, Some(m.status.opening_mode == i as u32), false, false);
+    }
+    try frame.end();
+    let names: [Slice[u8]; 2] = ["Reboot", "Shut down"];
+    try frame.begin_styled(UiStyle { width: width, gap: 6.0, dir: 1u8, ..default });
+
+    for i in 0usize..2usize {
+        let key = try m.bind(act(if i == 0 { REBOOT } else { SHUTDOWN }, 0));
+        let hover = m.interaction.fade(key, RAISED, HOVER);
+        let border = m.interaction.fade(key, 0x54545affu32, 0x727278ffu32);
+        try frame.button_begin(key, names[i], UiStyle { width: (width - 6.0) / 2.0, height: 32.0 + 2.0 / m.scale,
+                align: 1u8, justify: 1u8, radius: 8.0, focus_rgba: Some(ACCENT),
+                border_width: 1.0 / m.scale, border_rgba: if border == 0u32 { 0x54545affu32 } else { border }, bg_rgba: if hover == 0u32 { RAISED } else { hover }, ..default });
+        try frame.label_styled(names[i], UiStyle { font_size: 12.5, font_weight: Some(FontWeight.Medium), fg_rgba: TEXT, ..default });
+        try frame.end();
+    }
+    try frame.end();
+    return frame.end();
+}
+
+fn time_step(frame: Frame, inout m: Model, prev: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let target = try m.bind(act(if prev { PREV_MONTH } else { NEXT_MONTH }, 0));
+    try frame.button_begin(target, if prev { "Previous month" } else { "Next month" }, UiStyle { width: 28.0, height: 28.0, align: 1u8, justify: 1u8,
+            radius: 8.0, focus_rgba: Some(ACCENT), bg_rgba: m.interaction.background(target), ..default });
+    try tinted_symbol(frame, if prev { Glyph.Previous } else { Glyph.Next }, 16.0, m.scale, TEXT);
+    return frame.end();
+}
+pub fn time_menu(frame: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let time = TimeModel.civil(m.epoch(), m.input.month);
+    try frame.begin_styled(UiStyle { width: width, height: 36.0, pad_x: 4.0, dir: 1u8, align: 1u8, ..default });
+    try time_step(frame, inout m, true);
+    try frame.spacer(1.0);
+    try time.heading(frame);
+    try frame.spacer(1.0);
+    try time_step(frame, inout m, false);
+    try frame.end();
+    try time.grid(frame, width);
+
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    clock(m.epoch(), inout text);
+    try frame.begin_styled(UiStyle { width: width, height: 32.0, padding: inset(4.0, 0.0), dir: 1u8, align: 1u8, justify: 1u8, ..default });
+    try frame.label_styled(text.as_slice(), UiStyle { font_size: 14.0, tabular_nums: true, font_weight: Some(FontWeight.SemiBold), fg_rgba: TEXT, ..default });
+    return frame.end();
+}

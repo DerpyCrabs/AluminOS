@@ -1,0 +1,273 @@
+import std.core.text.{ slice_find_byte };
+
+@repr(C)
+pub struct WwsResult { pub value: u64 = 0, pub error: u32 = 0 }
+pub fn ok(v: u64) -> WwsResult { return WwsResult { value: v, ..default }; }
+pub fn err(e: u32) -> WwsResult { return WwsResult { error: e, ..default }; }
+pub fn need(n: usize, e: u32) -> WwsResult { return WwsResult { value: n as u64, error: e }; }
+pub fn min(a: usize, b: usize) -> usize { return if a < b { a } else { b }; }
+pub fn zero(b: MutSlice[u8], n: usize) { for i in 0usize..n { b[i] = 0; } }
+pub fn copy(b: MutSlice[u8], at: usize, s: Slice[u8]) { for i in 0usize..s.len() { b[at + i] = s[i]; } }
+// Caller validates the UTF-8 before measuring and emitting UTF-16.
+pub fn units(s: Slice[u8]) -> usize {
+    var n = 0usize;
+    for i in 0usize..s.len() {
+        if (s[i] & 192) != 128 { n += 1; }
+        if s[i] >= 240 { n += 1; }
+    }
+    return n;
+}
+pub fn write(b: MutSlice[u8], at: usize, s: Slice[u8], wide: bool) {
+    if !wide { copy(b, at, s); return; }
+    var i = 0usize;
+    var pos = at;
+    while i < s.len() {
+        let c = s[i]; i += 1;
+        var x = c as u64;
+        if c >= 128 {
+            let n = if c < 224 { 1usize } else if c < 240 { 2usize } else { 3usize };
+            x &= 63u64 >> (n as u64);
+            for j in 0usize..n { x = (x << 6) | ((s[i] & 63) as u64); i += 1; }
+        }
+        if x >= 65536 {
+            x -= 65536;
+            le(b, pos, 0xd800 + (x >> 10), 2); pos += 2;
+            x = 0xdc00 + (x & 1023);
+        }
+        le(b, pos, x, 2); pos += 2;
+    }
+}
+pub fn le(b: MutSlice[u8], at: usize, x: u64, n: usize) {
+    var v = x;
+    for i in 0usize..n { b[at + i] = (v & 255) as u8; v = v >> 8; }
+}
+pub fn word(b: MutSlice[u8], at: usize, x: u32) { le(b, at, x as u64, 4); }
+pub fn ptr(b: MutSlice[u8], at: usize, x: u64) { le(b, at, x, 8); }
+pub fn read(b: Slice[u8], at: usize, n: usize) -> u64 {
+    var v = 0u64;
+    for i in 0usize..n { v = (v << 8) | (b[at + n - 1 - i] as u64); }
+    return v;
+}
+pub fn get(b: Slice[u8], at: usize) -> u32 { return read(b, at, 4) as u32; }
+pub fn swap16(x: u16) -> u16 { return (x << 8) | (x >> 8); }
+pub fn swap32(x: u32) -> u32 { return (x << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24); }
+pub fn ip4(b: MutSlice[u8], at: usize, x: u32) { word(b, at, swap32(x)); }
+pub const LOCAL: u32 = 0x7f000001u32;
+pub fn ip6(b: MutSlice[u8], x: u32) {
+    zero(b, 16);
+    if x == LOCAL { b[15] = 1; }
+    else if x != 0 { b[10] = 255; b[11] = 255; ip4(b, 12, x); }
+}
+pub fn sa_len(af: u32) -> usize { return if af == 23 { 28usize } else { 16usize }; }
+pub fn address(b: MutSlice[u8], af: u32, ip: u32, service: u16) {
+    zero(b, sa_len(af));
+    b[0] = af as u8;
+    le(b, 2, swap16(service) as u64, 2);
+    if af == 23 { ip6(b[8..], ip); } else { ip4(b, 4, ip); }
+}
+pub struct Endpoint { pub ip: u32 = 0, pub service: u16 = 0, pub v4: bool = true }
+pub fn decode(b: Slice[u8], af: u32, only: bool) -> Result[Endpoint, u32] {
+    ensure(b.len() >= 2, 10014u32);
+    ensure(read(b, 0, 2) == af as u64, 10047u32);
+    ensure(b.len() >= sa_len(af), 10014u32);
+    let s = swap16(read(b, 2, 2) as u16);
+    if af == 2 { return Ok(Endpoint { ip: swap32(get(b, 4)), service: s, ..default }); }
+    ensure(af == 23, 10047u32);
+    ensure(read(b, 8, 8) == 0 && read(b, 16, 2) == 0, 10051u32);
+    let tag = read(b, 18, 2);
+    let x = swap32(get(b, 20));
+    if tag == 65535 && !only { return Ok(Endpoint { ip: x, service: s, ..default }); }
+    ensure(tag == 0 && x <= 1, 10051u32);
+    return Ok(Endpoint { ip: if x == 0 { 0u32 } else { LOCAL }, service: s, v4: false });
+}
+fn number(s: Slice[u8], radix: u64) -> u64 {
+    if s.len() == 0 { return u64.MAX; }
+    var v = 0u64;
+    for i in 0usize..s.len() {
+        let c = s[i] as u64;
+        var d = 16u64;
+        if c >= 48 && c <= 57 { d = c - 48; }
+        if c >= 65 && c <= 70 { d = c - 55; }
+        if c >= 97 && c <= 102 { d = c - 87; }
+        if d >= radix { return u64.MAX; }
+        v = v * radix + d;
+        if v > 0xffffffff { return u64.MAX; }
+    }
+    return v;
+}
+pub fn decimal(s: Slice[u8]) -> u64 {
+    if s.len() > 0 && s[0] == '+' { return number(s[1..], 10); }
+    return number(s, 10);
+}
+pub fn parse4(s: Slice[u8], legacy: bool) -> u64 {
+    var a = 0usize;
+    var n = 0usize;
+    var v = 0u64;
+    while a < s.len() && n < 4 {
+        var end = a;
+        while end < s.len() && s[end] != '.' { end += 1; }
+        var radix = 10u64;
+        if end - a > 1 && s[a] == '0' {
+            if !legacy { return u64.MAX; }
+            radix = 8;
+            if s[a + 1] == 'x' || s[a + 1] == 'X' { radix = 16; a += 2; }
+        }
+        let x = number(s[a..end], radix);
+        if end == s.len() {
+            if (!legacy && n != 3) || x > (0xffffffffu64 >> ((n * 8) as u64)) { return u64.MAX; }
+            return v | x;
+        }
+        if x > 255 || n >= 3 { return u64.MAX; }
+        v |= x << ((24 - n * 8) as u64);
+        a = end + 1; n += 1;
+    }
+    return u64.MAX;
+}
+pub fn parse6(s: Slice[u8], b: MutSlice[u8]) -> bool {
+    if s.len() == 0 || s.len() > 45 || b.len() < 16 { return false; }
+    var a = 0usize;
+    var gap = 17usize;
+    var n = 0usize;
+    if s[0] == ':' {
+        if s.len() < 2 || s[1] != ':' { return false; }
+        gap = 0; a = 2;
+    }
+    while a < s.len() {
+        if n >= 16 { return false; }
+        var end = a;
+        while end < s.len() && s[end] != ':' { end += 1; }
+        let seg = s[a..end];
+        if end == s.len() && slice_find_byte(seg, '.') != None {
+            let x = parse4(seg, false);
+            if x > 0xffffffff || n > 12 { return false; }
+            ip4(b, n, x as u32); n += 4; break;
+        }
+        let x = number(seg, 16);
+        if x > 65535 || seg.len() > 4 { return false; }
+        le(b, n, swap16(x as u16) as u64, 2); n += 2;
+        if end == s.len() { break; }
+        a = end + 1;
+        if a == s.len() { return false; }
+        if s[a] == ':' {
+            if gap != 17 { return false; }
+            gap = n; a += 1;
+        }
+    }
+    if gap == 17 { return n == 16; }
+    if n >= 16 { return false; }
+    let skip = 16 - n;
+    while n > gap { n -= 1; b[n + skip] = b[n]; }
+    zero(b[gap..], skip);
+    return true;
+}
+pub fn digits(b: MutSlice[u8], x: u32, radix: u32) -> usize {
+    var v = x;
+    var n = 0usize;
+    let chars: Slice[u8] = "0123456789abcdef";
+    loop {
+        b[n] = chars[(v % radix) as usize]; n += 1; v = v / radix;
+        if v == 0 { break; }
+    }
+    for i in 0usize..(n / 2) { let t = b[i]; b[i] = b[n - i - 1]; b[n - i - 1] = t; }
+    return n;
+}
+pub fn format4(b: MutSlice[u8], ip: u32) -> usize {
+    var n = 0usize;
+    for i in 0usize..4usize {
+        if i != 0 { b[n] = '.'; n += 1; }
+        n += digits(b[n..], (ip >> ((24 - i * 8) as u32)) & 255, 10);
+    }
+    return n;
+}
+fn format6(b: MutSlice[u8], x: Slice[u8]) -> usize {
+    if read(x, 0, 8) == 0 && get(x, 8) == 0xffff0000 {
+        copy(b, 0, "::ffff:");
+        return 7 + format4(b[7..], swap32(get(x, 12)));
+    }
+    var start = 9usize; var longest = 1usize; var run = 0usize;
+    for i in 0usize..8usize {
+        if read(x, i * 2, 2) == 0 { run += 1; } else { run = 0; }
+        if run > longest { longest = run; start = i + 1 - run; }
+    }
+    var n = 0usize; var i = 0usize;
+    while i < 8 {
+        if i == start { b[n] = ':'; b[n + 1] = ':'; n += 2; i += longest; continue; }
+        if i > 0 && i != start + longest { b[n] = ':'; n += 1; }
+        n += digits(b[n..], swap16(read(x, i * 2, 2) as u16) as u32, 16); i += 1;
+    }
+    return n;
+}
+pub fn pton(af: u32, s: Slice[u8], out: MutSlice[u8]) -> WwsResult {
+    var b = [0u8; 16]; var n = 4usize;
+    if af == 2 {
+        let v = parse4(s, false);
+        if v > 0xffffffff { return ok(0); }
+        ip4(b.as_mut_slice(), 0, v as u32);
+    } else if af == 23 {
+        if !parse6(s, b.as_mut_slice()) { return ok(0); }
+        n = 16;
+    } else { return err(10047); }
+    if out.len() < n { return err(10014); }
+    copy(out, 0, b[..n]); return ok(1);
+}
+pub fn pack(af: u32, x: Slice[u8], service: u16, flow: u32, scope: u32, out: MutSlice[u8]) -> WwsResult {
+    if af != 2 && af != 23 { return err(10047); }
+    let n = sa_len(af);
+    let len = if af == 2 { 4usize } else { 16usize };
+    if x.len() < len || out.len() < n { return need(n, 10014); }
+    zero(out, if out.len() >= 128 { 128usize } else { n });
+    out[0] = af as u8; le(out, 2, swap16(service) as u64, 2);
+    if af == 2 { copy(out, 4, x[..4]); }
+    else { word(out, 4, flow); copy(out, 8, x[..16]); word(out, 24, scope); }
+    return ok(n as u64);
+}
+pub fn parse_address(af: u32, s: Slice[u8], out: MutSlice[u8]) -> WwsResult {
+    var a = 0usize; var end = s.len(); var tail = end;
+    if af == 2 { end = slice_find_byte(s, ':') ?? s.len(); tail = end; }
+    if af == 23 && s.len() > 0 && s[0] == '[' {
+        a = 1; end = slice_find_byte(s, ']') ?? s.len();
+        if end == s.len() { return err(10022); }
+        tail = end + 1;
+    }
+    var service = 0u64;
+    if tail < s.len() {
+        if s[tail] != ':' { return err(10022); }
+        service = decimal(s[tail + 1..]);
+        if service > 65535 { return err(10022); }
+    }
+    var bytes = [0u8; 16];
+    let r = pton(af, s[a..end], bytes.as_mut_slice());
+    if r.error != 0 { return r; }
+    if r.value == 0 { return err(10022); }
+    return pack(af, bytes[..], service as u16, 0, 0, out[..min(out.len(), sa_len(af))]);
+}
+pub fn text_out(s: Slice[u8], wide: bool, out: MutSlice[u8], e: u32) -> WwsResult {
+    let n = s.len() + 1;
+    let size = if wide { n * 2 } else { n };
+    if out.len() < size { return need(n, e); }
+    write(out, 0, s, wide); out[size - 1] = 0;
+    if wide { out[size - 2] = 0; }
+    return ok(n as u64);
+}
+pub fn render(af: u32, x: Slice[u8], service: u16, wide: bool, out: MutSlice[u8], e: u32) -> WwsResult {
+    var b = [0u8; 64]; var n = 0usize;
+    if af == 2 {
+        if x.len() < 4 { return err(10014); }
+        n = format4(b.as_mut_slice(), swap32(get(x, 0)));
+    } else if af == 23 {
+        if x.len() < 16 { return err(10014); }
+        if service != 0 { b[0] = '['; n = 1; }
+        n += format6(b.as_mut_slice()[n..], x);
+        if service != 0 { b[n] = ']'; n += 1; }
+    } else { return err(10047); }
+    if service != 0 { b[n] = ':'; n += 1; n += digits(b.as_mut_slice()[n..], service as u32, 10); }
+    return text_out(b[..n], wide, out, e);
+}
+pub fn stringify(sa: Slice[u8], wide: bool, include: bool, out: MutSlice[u8]) -> WwsResult {
+    if sa.len() < 2 { return err(10014); }
+    let af = read(sa, 0, 2) as u32;
+    if af != 2 && af != 23 { return err(10047); }
+    if sa.len() < sa_len(af) { return err(10014); }
+    let s = if include { swap16(read(sa, 2, 2) as u16) } else { 0u16 };
+    return render(af, sa[if af == 2 { 4usize } else { 8usize }..], s, wide, out, 10014);
+}

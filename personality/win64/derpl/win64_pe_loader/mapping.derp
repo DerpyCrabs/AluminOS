@@ -1,0 +1,292 @@
+import bytes.{ BOUNDS, INVALID, MISSING, UNSUP, OOM, d, w, q, z, fits, put, clear, copy };
+import pe.{ Pe, WpeRange, empty };
+import std.alloc.vec.{ Vec };
+
+pub fn relocate(b: MutSlice[u8], dir: WpeRange, delta: u64) -> Result[usize, u32] {
+    if dir.size == 0 { return Ok(0); }
+    ensure(fits(dir.at, dir.size, min(b.len(), 0xffffffffusize)), BOUNDS);
+    let end = dir.at + dir.size;
+    var count = 0usize;
+
+    // Reject a fixup that could change the second pass's instruction stream.
+    for pass in 0usize..2usize {
+        var p = dir.at;
+        while p < end {
+            ensure(end - p >= 8, BOUNDS);
+            let page = d(b[..], p);
+            let len = d(b[..], p + 4);
+            ensure(len >= 8 && len % 2 == 0 && len <= end - p, INVALID);
+            for j in 4usize..(len / 2) {
+                let v = w(b[..], p + j * 2);
+                let kind = v >> 12;
+                if kind == 0 { continue; }
+                let a = page + (v & 4095);
+                ensure(a <= 0xffffffff, BOUNDS);
+                ensure(kind == 3 || kind == 10, UNSUP);
+                let n = if kind == 3 { 4usize } else { 8usize };
+                ensure(fits(a, n, b.len()), BOUNDS);
+                ensure(a >= end || a + n <= dir.at, INVALID);
+                if pass == 1 {
+                    let old = if kind == 3 { d(b[..], a) as u64 } else { q(b[..], a) };
+                    put(b, a, n, old +% delta);
+                    count += 1;
+                }
+            }
+            p += len;
+        }
+    }
+    return Ok(count);
+}
+
+pub fn prepare(pe: Pe, file: Slice[u8], base: u64, b: MutSlice[u8]) -> Result[u64, u32] {
+    let h = pe.h;
+    ensure(h.size == b.len() && base <= u64.MAX - (h.size as u64), BOUNDS);
+    clear(b);
+    copy(b, 0, file[..h.headers]);
+    for i in 0usize..h.sections {
+        let s = pe.section(file, i);
+        ensure(s.rva >= h.headers, INVALID);
+        let end = s.rva + max(s.size, s.raw);
+        for j in 0usize..i {
+            let prev = pe.section(file, j);
+            ensure(prev.rva >= end || prev.rva + max(prev.size, prev.raw) <= s.rva, INVALID);
+        }
+        if s.raw != 0 { copy(b, s.rva, file[s.offset..s.offset + s.raw]); }
+    }
+    if base != h.base {
+        let r = pe.directory(file, 5);
+        if r.size != 0 {
+            let n = try relocate(b, r, base -% h.base);
+        } else {
+            ensure((h.flags & 1) == 0 && (h.dll_flags & 64) != 0, UNSUP);
+        }
+    }
+    if (h.flags & 0x2000) != 0 && h.entry == 0 { return Ok(0); }
+    return Ok(base + (h.entry as u64));
+}
+
+@repr(C)
+pub struct WpeTls {
+    pub raw: usize,
+    pub size: usize,
+    pub index: u64,
+    pub callbacks: usize,
+    pub count: usize,
+    pub fill: usize
+}
+
+pub fn tls(b: Slice[u8], r: WpeRange, base: u64) -> Result[WpeTls, u32] {
+    ensure(r.size >= 40 && fits(r.at, r.size, min(b.len(), 0xffffffffusize)), BOUNDS);
+    let a = q(b, r.at);
+    let end = q(b, r.at + 8);
+    let idx = q(b, r.at + 16);
+    let va = q(b, r.at + 24);
+    var raw = 0usize;
+    if a != 0 || end != 0 {
+        ensure(a >= base && end >= a && end - base <= b.len() as u64, BOUNDS);
+        raw = (a - base) as usize;
+    }
+    ensure(idx >= base && fits((idx - base) as usize, 4, b.len()), BOUNDS);
+    var start = 0usize;
+    var count = 0usize;
+    if va != 0 {
+        ensure(va >= base, BOUNDS);
+        start = (va - base) as usize;
+        var p = start;
+        loop {
+            ensure(fits(p, 8, b.len()), BOUNDS);
+            if q(b, p) == 0 { break; } p += 8;
+            count += 1;
+        }
+    }
+    return Ok(WpeTls { raw: raw, size: (end - a) as usize, index: idx, callbacks: start, count: count, fill: d(b, r.at + 32) });
+}
+
+pub fn executable(pe: Pe, file: Slice[u8], b: Slice[u8], base: u64, t: WpeTls) -> bool {
+    for i in 0usize..t.count {
+        let cb = q(b, t.callbacks + 8 * i);
+        if cb < base { return false; }
+        let r = (cb - base) as usize;
+        var found = false;
+        for j in 0usize..pe.h.sections {
+            let s = pe.section(file, j);
+            if s.access >= 2 && r >= s.rva && r < s.rva + max(s.size, s.raw) {
+                found = true;
+                break;
+            }
+        }
+        if !found { return false; }
+    }
+    return true;
+}
+
+@repr(C)
+pub struct WpeThunk {
+    pub dll: usize,
+    pub name: usize,
+    pub ordinal: usize,
+    pub lookup: usize,
+    pub iat: usize,
+    pub index: usize,
+    pub descriptor: usize
+}
+
+fn span(pe: Pe, b: Slice[u8], mapped: bool, r: usize) -> Result[WpeRange, u32] {
+    if !mapped { return pe.span(b, r); }
+    ensure(r <= b.len(), BOUNDS);
+    return Ok(WpeRange { at: r, size: b.len() - r });
+}
+
+fn string_at(pe: Pe, b: Slice[u8], mapped: bool, r: usize, skip: usize) -> Result[usize, u32] {
+    let s = try span(pe, b, mapped, r);
+    let name = try z(b[..s.at + s.size], s.at + skip);
+    return Ok(s.at + skip);
+}
+
+// A descriptor without symbols is still visible to inventory callers.
+pub fn decode(pe: Pe, b: Slice[u8], dir: WpeRange, mapped: bool, delay: bool, inout rows: Vec[WpeThunk], inout desc: Vec[WpeThunk]) -> Result[(), u32] can(Alloc) {
+    return decode_rows(pe, b, dir, mapped, delay, false, inout rows, inout desc);
+}
+
+// In the absence of an original thunk table, a timestamped IAT holds addresses.
+pub fn decode_rows(
+    pe: Pe,
+    b: Slice[u8],
+    dir: WpeRange,
+    mapped: bool,
+    delay: bool,
+    bound_va: bool,
+    inout rows: Vec[WpeThunk],
+    inout desc: Vec[WpeThunk]
+) -> Result[(), u32] can(Alloc) {
+    if dir.size == 0 { return Ok(()); }
+    let table = try span(pe, b, mapped, dir.at);
+    ensure(dir.size <= table.size && fits(dir.at, dir.size, 0xffffffff), BOUNDS);
+    let stride = if delay { 32usize } else { 20usize };
+    for i in 0usize..(dir.size / stride) {
+        let p = table.at + i * stride;
+        let row = b[p..p + stride];
+        if empty(row) {
+            if mapped {
+                for j in 0usize..desc.len() {
+                    let t = desc.as_slice()[j];
+                    ensure(fits(t.iat, (t.index + 1) * 8, b.len()), BOUNDS);
+                }
+            }
+            return Ok(());
+        }
+        if delay {
+            ensure(d(row, 0) == 1, UNSUP);
+        }
+        let nr = d(row, if delay { 4usize } else { 12usize });
+        let orig = d(row, if delay { 16usize } else { 0usize });
+        let iat = d(row, if delay { 12usize } else { 16usize });
+        ensure(nr != 0 && iat != 0 && (!delay || orig != 0), INVALID);
+        let src = try span(pe, b, mapped, if orig == 0 { iat } else { orig });
+        let start = rows.len();
+        var t = WpeThunk { dll: 0, name: 0, ordinal: usize.MAX, lookup: orig, iat: iat, index: 0, descriptor: i };
+        loop {
+            ensure(fits(t.index * 8, 8, src.size), BOUNDS);
+            let v = q(b, src.at + t.index * 8);
+            if v == 0 { break; }
+            if bound_va && !delay && orig == 0 && d(row, 4) != 0 {
+                t.ordinal = usize.MAX;
+                t.name = usize.MAX;
+            } else if v >> 63 != 0 {
+                t.ordinal = (v & 65535) as usize;
+                t.name = 0;
+            } else {
+                ensure(v <= 0xffffffff, INVALID);
+                t.ordinal = usize.MAX;
+                t.name = try string_at(pe, b, mapped, v as usize, 2);
+            }
+            try rows.push(t) else |e| return Err(OOM);
+            t.index += 1;
+        }
+        t.dll = try string_at(pe, b, mapped, nr, 0);
+        t.ordinal = usize.MAX;
+        t.name = 0;
+        let items = rows.as_mut_slice();
+        for j in start..items.len() {
+            var item = items[j];
+            item.dll = t.dll;
+            items[j] = item;
+        }
+        try desc.push(t) else |e| return Err(OOM);
+    }
+    return Err(INVALID);
+}
+
+pub fn patch(pe: Pe, b: MutSlice[u8], dir: WpeRange, delay: bool, zero: bool, values: Slice[u8]) -> Result[usize, u32] can(Alloc) {
+    var rows = Vec::[WpeThunk].new();
+    defer (move rows).dispose();
+    var desc = Vec::[WpeThunk].new();
+    defer (move desc).dispose();
+    try decode(pe, b[..], dir, true, delay, inout rows, inout desc);
+    ensure(zero || rows.len() <= values.len() / 8, MISSING);
+    for i in 0usize..rows.len() {
+        let t = rows.as_slice()[i];
+        put(b, t.iat + t.index * 8, 8, if zero { 0u64 } else { q(values, i * 8) });
+    }
+    return Ok(rows.len());
+}
+
+// Bound records and their nested references use offsets relative to the table.
+@repr(C)
+pub struct WpeBound {
+    pub timestamp: usize,
+    pub name: usize,
+    pub children: usize,
+    pub parent: usize
+}
+
+pub fn bound(b: Slice[u8], index: usize) -> Result[WpeBound, u32] {
+    var p = 0usize;
+    var left = 0usize;
+    var parent = usize.MAX;
+    var result = WpeBound { timestamp: 0, name: 0, children: 0, parent: 0 };
+    while fits(p, 8, b.len()) {
+        if left == 0 && q(b, p) == 0 {
+            ensure(index < p / 8, MISSING);
+            return Ok(result);
+        }
+        let off = w(b, p + 4);
+        let name = try z(b, off);
+        let count = if left == 0 { w(b, p + 6) } else { 0usize };
+        if p / 8 == index { result = WpeBound { timestamp: d(b, p), name: off, children: count, parent: if left == 0 { usize.MAX } else { parent }
+            };
+        }
+        if left == 0 {
+            left = count;
+            parent = p / 8;
+        } else { left -= 1; }
+        p += 8;
+    }
+    return Err(INVALID);
+}
+
+// One byte per page. The high bit marks the start of an eligible 2 MiB run.
+pub fn protections(p: Pe, b: Slice[u8], base: u64, pages: MutSlice[u8]) -> Result[(), u32] {
+    ensure(pages.len() == (p.h.size + 4095) / 4096, BOUNDS);
+    clear(pages);
+    for i in 0usize..p.h.sections {
+        let s = p.section(b, i);
+        let first = s.rva / 4096;
+        let last = (s.rva + max(s.size, s.raw) + 4095) / 4096;
+        for j in first..last { pages[j] = min(s.access, 2usize) as u8; }
+    }
+    if base % 0x200000 == 0 {
+        for i in 0usize..(pages.len() / 512) {
+            let start = i * 512;
+            var same = true;
+            for j in 1usize..512usize {
+                if pages[start + j] != pages[start] {
+                    same = false;
+                    break;
+                }
+            }
+            if same { pages[start] |= 128; }
+        }
+    }
+    return Ok(());
+}

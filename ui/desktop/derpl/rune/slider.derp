@@ -1,0 +1,74 @@
+// Controlled values in logical pixels. Keep the range math in f64 so a
+// finite pair of f32 limits can span more than f32.MAX.
+import scene.{ Rect };
+import std.core.math.{ round_f64, ceil_f64 };
+import std.core.float.{ is_finite };
+
+pub enum Phase { Preview, Commit, Cancel }
+pub struct Change { pub id: u64, pub value: f32, pub phase: Phase }
+pub struct Slider {
+    pub thumb_size: f32 = 18.0,
+    pub accent_rgba: Option[u32] = None,
+    pub value: f32, pub minimum: f32 = 0.0, pub maximum: f32 = 1.0,
+    pub step: f32 = 0.0, pub reversed: bool = false, pub disabled: bool = false,
+}
+pub struct Track { pub x: f32, pub travel: f32, pub diameter: f32, pub center: f32 }
+pub struct Drag { pub initial: f32, pub offset: f32, pub last: f32 }
+
+impl Slider {
+    pub fn valid(self) -> bool {
+        return self.thumb_size > 0.0 && is_finite(self.thumb_size as f64) && self.maximum > self.minimum && is_finite(self.value as f64) &&
+        is_finite(self.minimum as f64) && is_finite(self.maximum as f64) &&
+        is_finite(self.step as f64) && self.step >= 0.0;
+    }
+    fn span(self) -> f64 { return (self.maximum as f64) - (self.minimum as f64); }
+    pub fn increment(self) -> f64 {
+        return if self.step > 0.0 { self.step as f64 } else { self.span() / 20.0 };
+    }
+    pub fn snap(self, target: f64) -> f32 {
+        if target <= self.minimum as f64 { return self.minimum; }
+        if target >= self.maximum as f64 { return self.maximum; }
+        if self.step == 0.0 { return target as f32; }
+        let base = self.minimum as f64;
+        let v = base + round_f64((target - base) / (self.step as f64)) * (self.step as f64);
+        return if (self.maximum as f64) - target <= target - v || v >= self.maximum as f64 { self.maximum } else { v as f32 };
+    }
+    pub fn key(self, sym: u32) -> Option[f32] {
+        let direction = if self.reversed { -1.0 } else { 1.0 };
+        let delta = match sym {
+            65360u32 => return Some(self.minimum), // Home
+            65367u32 => return Some(self.maximum), // End
+            65361u32 => -direction, 65363u32 => direction,
+            65362u32 => 1.0, 65364u32 => -1.0,
+            65365u32 => 10.0, 65366u32 => -10.0,
+            _ => return None,
+        };
+        // At an off-grid upper limit, step down to the last reachable tick.
+        let current = self.value as f64;
+        var target = current + delta * self.increment();
+        if self.step > 0.0 && delta < 0.0 && self.value == self.maximum {
+            let ticks = self.span() / self.increment();
+            var count = ceil_f64(ticks);
+            let base = self.minimum as f64;
+            // A rounded fractional tick may already equal the endpoint in f32.
+            if (base + (count - 1.0) * self.increment()) as f32 == self.maximum { count -= 1.0; }
+            target = base + (count + delta) * self.increment();
+        }
+        return Some(self.snap(target));
+    }
+    pub fn track(self, r: Rect) -> Track {
+        var d = if r.height < self.thumb_size { r.height } else { self.thumb_size };
+        if d > r.width { d = r.width; }
+        let x = r.x + d * 0.5;
+        let travel = r.width - d;
+        let fraction = (((self.value as f64) - (self.minimum as f64)) / self.span()) as f32;
+        return Track { x: x, travel: travel, diameter: d,
+            center: x + travel * (if self.reversed { 1.0 - fraction } else { fraction }) };
+    }
+    pub fn at(self, r: Rect, x: f32) -> f32 {
+        let t = self.track(r);
+        if t.travel <= 0.0 { return self.value; }
+        let f = ((x as f64) - (t.x as f64)) / (t.travel as f64);
+        return self.snap((self.minimum as f64) + self.span() * (if self.reversed { 1.0 - f } else { f }));
+    }
+}

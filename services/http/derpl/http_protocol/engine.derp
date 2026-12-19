@@ -1,0 +1,139 @@
+import std.alloc.vec.{ Vec };
+import common.{ Reply, result, ok, fail, yes };
+import worker.{ Record, Supervisor, record, BODY, COMPLETE, HTTP_ERROR, FULL, FINISHED };
+
+const PENDING: u32 = 1u32;
+const CAPACITY: u32 = 2u32;
+const DUPLICATE: u32 = 3u32;
+const MISSING: u32 = 4u32;
+const EVENT: u32 = 5u32;
+const OUTPUT: u32 = 6u32;
+const FAILED: u32 = 7u32;
+struct Entry { key: usize, request: usize, streamed: bool }
+// Entries remain owned until terminal publication. Discarding this owner
+// never destroys the separate worker ledger.
+pub linear struct Engine {
+    entries: Vec[Entry], pending: Vec[Record], first: usize,
+    failed: bool, retries: usize, failures: usize, clock: usize,
+}
+impl Engine {
+    pub fn new() -> Engine {
+        return Engine { entries: Vec::[Entry].new(), pending: Vec::[Record].new(), first: 0, failed: false, retries: 0, failures: 0, clock: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Engine { entries, pending, first: _, failed: _, retries: _, failures: _, clock: _ } = move self;
+        (move entries).dispose();
+        (move pending).dispose();
+    }
+    fn poison(inout self, e: u32) -> Reply { self.failed = true; return fail(e); }
+    fn index(self, key: usize) -> usize {
+        for i in 0usize..self.entries.len() { if self.entries.as_slice()[i].key == key { return i; } }
+        return self.entries.len();
+    }
+    pub fn inspect(self, mode: u32, key: usize) -> Reply {
+        if mode == 1 { return result(self.retries, self.failures, 0); }
+        if mode == 2 {
+            let i = self.index(key);
+            if i == self.entries.len() { return ok(0); }
+            let entry = self.entries.as_slice()[i];
+            return result(entry.request, yes(entry.streamed).value, 1);
+        }
+        var live = 0usize;
+        for i in 0usize..self.entries.len() { if self.entries.as_slice()[i].request != 0 { live += 1; } }
+        if mode == 3 { return ok(live); }
+        return result(self.entries.len(), self.pending.len() - self.first, if self.failed { 2u32 } else if self.pending.is_empty() { 1u32 } else { 0u32 });
+    }
+    pub fn ready(inout self, now: usize, poll: bool) -> Reply {
+        if self.failed { return fail(FAILED); }
+        if !self.pending.is_empty() {
+            if poll { return self.poison(PENDING); }
+            return ok(0);
+        }
+        // A poll hint observes the clock. A real poll delegates a time
+        // regression to the manager, which fails its outstanding requests.
+        if !poll && now < self.clock { return self.poison(FAILED); }
+        if poll && now >= self.clock { self.clock = now; }
+        return ok(1);
+    }
+    pub fn accept(inout self, key: usize, id: usize, streamed: bool, rejection: usize) -> Reply can(Alloc) {
+        if self.failed { return fail(FAILED); }
+        if !self.pending.is_empty() { return self.poison(PENDING); }
+        if self.index(key) != self.entries.len() { return self.poison(DUPLICATE); }
+        if key == 0 { return self.poison(MISSING); }
+        try self.pending.reserve(1) else |e| return self.poison(CAPACITY);
+        try self.entries.push(Entry { key: key, request: id, streamed: streamed }) else |e| return self.poison(CAPACITY);
+        if id == 0 { let _ = self.pending.push(record(key, rejection, 0, HTTP_ERROR)); }
+        return ok(1);
+    }
+    // Incoming keys are manager IDs. Diagnostic records 9 and 10 do not
+    // enter the output queue. Return one when body delivery suspends reads.
+    pub fn enqueue(inout self, item: Record) -> Reply can(Alloc) {
+        if self.failed { return fail(FAILED); }
+        if item.key == 0 { return self.poison(EVENT); }
+        for i in 0usize..self.entries.len() {
+            let entry = self.entries.as_slice()[i];
+            if entry.request != item.key { continue; }
+            if item.kind == 9 {
+                if self.retries < usize.MAX { self.retries += 1; }
+                return ok(0);
+            }
+            if item.kind == 10 {
+                if self.failures < usize.MAX { self.failures += 1; }
+                return ok(0);
+            }
+            if item.kind == 0 || item.kind > HTTP_ERROR { return self.poison(EVENT); }
+            var output = item;
+            output.key = entry.key;
+            try self.pending.push(output) else |e| return self.poison(OUTPUT);
+            if item.kind >= COMPLETE { let _ = self.entries.set(i, Entry { key: entry.key, request: 0, streamed: entry.streamed }); }
+            return yes(entry.streamed && item.kind == BODY);
+        }
+        return self.poison(EVENT);
+    }
+    pub fn cancel(inout self, key: usize) -> Reply {
+        if self.failed { return fail(FAILED); }
+        let i = self.index(key);
+        if i == self.entries.len() { return self.poison(MISSING); }
+        let id = self.entries.as_slice()[i].request;
+        let _ = self.entries.remove(i);
+        var keep = 0usize;
+        for j in self.first..self.pending.len() {
+            let item = self.pending.as_slice()[j];
+            if item.key != key {
+                self.pending.as_mut_slice()[keep] = item;
+                keep += 1;
+            }
+        }
+        self.pending.truncate(keep);
+        self.first = 0;
+        return ok(id);
+    }
+    pub fn flush(inout self, inout supervisor: Supervisor, budget: usize) -> Reply can(Alloc) {
+        if self.failed { return fail(FAILED); }
+        var count = 0usize;
+        var steps = 0usize;
+        while steps < budget && steps < 64 && self.first < self.pending.len() {
+            let item = self.pending.as_slice()[self.first];
+            if item.kind < COMPLETE {
+                let r = supervisor.publish(item);
+                if r.error == FULL { return result(count, steps, 1); }
+                if r.error == 0 { count += 1; }
+                else if r.error != FINISHED { return self.poison(OUTPUT); }
+            } else {
+                let i = self.index(item.key);
+                if i == self.entries.len() || self.entries.as_slice()[i].request != 0 { return self.poison(EVENT); }
+                if !supervisor.live(item.key) { return self.poison(MISSING); }
+                let _ = supervisor.finish(item.key, item.kind, item.token, true);
+                let _ = self.entries.remove(i);
+                count += 1;
+            }
+            steps += 1;
+            self.first += 1;
+        }
+        if self.first == self.pending.len() {
+            self.first = 0;
+            self.pending.clear();
+        }
+        return result(count, steps, 0);
+    }
+}

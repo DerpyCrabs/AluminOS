@@ -1,0 +1,237 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import wire.{ WwsResult, err, ok, need, Endpoint, zero, copy, le, LOCAL, sa_len, address, decode };
+import tables.{ WwsAdapter, WwsRow, tcp };
+
+pub const FRESH: u32 = 1;
+pub const BOUND: u32 = 2;
+pub const LISTEN: u32 = 3;
+pub const CONNECTING: u32 = 4;
+pub const CONNECTED: u32 = 5;
+pub const FAILED: u32 = 6;
+pub const CLOSED: u32 = 7;
+
+pub struct Options {
+    pub reuse: bool = false, pub exclusive: bool = false, pub keep: bool = false, pub broadcast: bool = false,
+    pub direct: bool = false, pub inline_oob: bool = false, pub fast: bool = false, pub only: bool = true,
+    pub nonblock: bool = false, pub stop_rx: bool = false, pub stop_tx: bool = false,
+    pub snd: u32 = 524288, pub rcv: u32 = 524288, pub linger: u32 = 0, pub failure: u32 = 0,
+    pub send_ms: u32 = 0, pub recv_ms: u32 = 0, pub ip: [u32; 9] = [128u32, 128u32, 0u32, 0u32, 0u32, 0u32, 7200u32, 10u32, 1u32]
+}
+pub struct Selection {
+    pub event: u64 = 0, pub mask: u32 = 0, pub armed: u32 = 0, pub bits: u32 = 0, pub errors: [u32; 10] = [0u32; 10]
+}
+pub struct Meta {
+    pub id: u64, pub pid: u32, pub af: u32, pub udp: bool,
+    pub phase: u32 = FRESH, pub options: Options,
+    pub local: Endpoint, pub remote: Endpoint,
+    pub listener: u64 = 0, pub peer: u64 = 0, pub queued: bool = false, pub backlog: usize = 0,
+    pub eof: bool = false, pub native: bool = false, pub writable: bool = false, pub token: u64 = 0,
+    pub reason: u32 = 0, pub refused: bool = false, pub deadline: u64 = 0, pub fin: bool = false,
+    pub selection: Selection, pub modes: u32 = 0, pub queue: u64 = 0, pub key: u64 = 0
+}
+pub linear struct Socket { pub m: Meta, identity: u64 }
+impl Socket { pub fn dispose(own self) { let Socket { m: _, identity: _ } = move self; } }
+pub linear struct Event { pub pid: u32, pub id: u64, pub signalled: bool, pub closed: bool, pub refs: usize, pub dirty: bool }
+impl Event { pub fn dispose(own self) { let Event { pid: _, id: _, signalled: _, closed: _, refs: _, dirty: _ } = move self; } }
+pub linear struct Chunk { pub id: u64, pub transmit: bool, pub addr: Endpoint, pub data: Vec[u8], pub offset: usize }
+impl Chunk { pub fn dispose(own self) can(Alloc) { let Chunk { id: _, transmit: _, addr: _, data, offset: _ } = move self; (move data).dispose(); } }
+@repr(C)
+pub struct WwsRequest {
+    pub pid: u32, pub tid: u32, pub socket: u64, pub over: u64, pub kind: u32,
+    pub event: u64 = 0, pub target: u64 = 0, pub length: u32 = 0, pub flags: u32 = 0,
+    pub local: u32 = 0, pub remote: u32 = 0, pub output: u64 = 0, pub message: u64 = 0,
+    pub sender: u64 = 0, pub sender_len: u64 = 0, pub callback: u64 = 0,
+    pub reserved_queue: u64 = 0, pub reservation: u64 = 0
+}
+@repr(C)
+pub struct WwsCompletion {
+    pub ticket: u64 = 0, pub socket: u64 = 0, pub over: u64 = 0, pub event: u64 = 0, pub queue: u64 = 0, pub key: u64 = 0,
+    pub status: u64 = 0, pub pid: u32 = 0, pub tid: u32 = 0, pub bytes: u32 = 0, pub error: u32 = 0,
+    pub size: usize = 0, pub retired: bool = false, pub immediate: bool = false, pub reservation: u64 = 0
+}
+pub linear struct Operation {
+    pub r: WwsRequest, pub result: WwsCompletion, pub data: Vec[u8], pub dest: Endpoint, pub explicit: bool,
+    pub spans: Vec[u8], pub sent: usize, pub attached: bool, pub generation: u64, pub done: bool, pub skip: bool,
+    pub claimed: bool, pub order: u64
+}
+impl Operation { pub fn dispose(own self) can(Alloc) {
+        let Operation { r: _, result: _, data, dest: _, explicit: _, spans, sent: _, attached: _, generation: _, done: _, skip: _, claimed: _, order: _ } = move self;
+        (move data).dispose(); (move spans).dispose();
+} }
+pub struct Context { pub pid: u32, pub tid: u32, pub value: u32 }
+pub struct Lease { pub token: u64, pub id: u64, pub kind: u32 = 0, pub deadline: u64 = 0, pub ticket: u64 = 0, pub last: u64 = 0 }
+pub linear struct World {
+    pub sockets: LinearVec[Socket], pub events: LinearVec[Event], pub chunks: LinearVec[Chunk],
+    pub ops: LinearVec[Operation], pub native: Vec[Lease], pub contexts: Vec[Context],
+    pub next: u64, pub ephemeral: u32, pub next_event: u64, pub seq: u64, pub generation: u64,
+    pub config: WwsAdapter, pub online: bool
+}
+impl World {
+    pub fn new() -> World {
+        return World { sockets: LinearVec::[Socket].new(), events: LinearVec::[Event].new(), chunks: LinearVec::[Chunk].new(),
+            ops: LinearVec::[Operation].new(), native: Vec::[Lease].new(), contexts: Vec::[Context].new(),
+            next: 8192, ephemeral: 49152, next_event: 0x4c000002, seq: 0, generation: 0, config: WwsAdapter { ..default }, online: false };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let World { sockets, events, chunks, ops, native, contexts, next: _, ephemeral: _, next_event: _, seq: _, generation: _, config: _, online: _ } = move self;
+        (move sockets).dispose(); (move events).dispose(); (move chunks).dispose();
+        (move ops).dispose(); (move native).dispose(); (move contexts).dispose();
+    }
+    pub fn index(self, id: u64) -> Option[usize] {
+        var lo = 0usize; var hi = self.sockets.len();
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            let h = self.sockets.at[i].identity;
+            if h == id { return Some(i); }
+            if h < id { lo = i + 1; } else { hi = i; }
+        }
+        return None;
+    }
+    pub fn find(self, pid: u32, id: u64) -> Option[usize] {
+        let Some(i) = self.index(id) else { return None; };
+        if self.sockets.at[i].m.pid != pid || self.sockets.at[i].m.queued { return None; }
+        return Some(i);
+    }
+    pub fn reserved(self, id: u64) -> bool {
+        for i in 0usize..self.ops.len() { let op = self.ops.at[i]; if !op.done && op.r.target == id { return true; } }
+        return false;
+    }
+    pub fn create(inout self, pid: u32, af: u32, kind: u32, proto: u32) -> WwsResult can(Alloc) {
+        if af != 2 && af != 23 { return err(10047); }
+        if kind != 1 && kind != 2 { return err(10044); }
+        if proto != 0 && proto != (if kind == 1 { 6u32 } else { 17u32 }) { return err(10043); }
+        if self.next == u64.MAX { return err(10055); }
+        let id = self.next;
+        let m = Meta { pid: pid, id: id, af: af, udp: kind == 2, options: Options { ..default }, local: Endpoint { ..default }, remote: Endpoint { ..default }, selection: Selection { ..default }, ..default };
+        try self.sockets.push_or_dispose(Socket { m: m, identity: id }) else |e| return err(10055);
+        self.next += 1; return ok(id);
+    }
+    pub fn allocate(inout self, udp: bool) -> u16 {
+        for k in 0usize..16384usize {
+            let s = self.ephemeral as u16;
+            self.ephemeral = if s == 65535 { 49152u32 } else { self.ephemeral + 1 };
+            var used = false;
+            for i in 0usize..self.sockets.len() {
+                let m = self.sockets.at[i].m;
+                if m.udp == udp && m.local.service == s { used = true; break; }
+            }
+            if !used { return s; }
+        }
+        return 0;
+    }
+    pub fn pending(self, id: u64) -> usize {
+        var n = 0usize;
+        for i in 0usize..self.sockets.len() {
+            let m = self.sockets.at[i].m;
+            if m.queued && m.listener == id { n += 1; }
+        }
+        return n;
+    }
+    pub fn event_index(self, pid: u32, id: u64) -> Option[usize] {
+        for i in 0usize..self.events.len() {
+            if self.events.at[i].id == id && self.events.at[i].pid == pid { return Some(i); }
+        }
+        return None;
+    }
+    pub fn signal(inout self, pid: u32, id: u64, set: bool) -> bool {
+        let Some(i) = self.event_index(pid, id) else { return false; };
+        self.events.at[i].signalled = set;
+        self.events.at[i].dirty = true;
+        return true;
+    }
+    pub fn release(inout self, pid: u32, id: u64) can(Alloc) {
+        if let Some(i) = self.event_index(pid, id) {
+            if self.events.at[i].refs > 0 { self.events.at[i].refs -= 1; }
+            if self.events.at[i].refs == 0 && self.events.at[i].closed {
+                if let Some(v) = self.events.remove(i) { (move v).dispose(); }
+            }
+        }
+    }
+}
+pub fn accepts(m: Meta, v4: bool) -> bool { return if v4 { m.af == 2 || !m.options.only } else { m.af == 23 }; }
+pub fn context(inout w: World, pid: u32, tid: u32, mode: u32, v: u32) -> WwsResult can(Alloc) {
+    for i in 0usize..w.contexts.len() {
+        let c = inout w.contexts.at[i];
+        if c.pid != pid || c.tid != tid { continue; }
+        if mode == 1 { c.value = v; }
+        if mode == 2 { if c.value == u32.MAX { return err(10055); } c.value += 1; }
+        if mode == 3 && c.value > 0 { c.value -= 1; }
+        return ok(c.value as u64);
+    }
+    if mode == 0 || mode == 3 { return ok(0); }
+    try w.contexts.push(Context { pid: pid, tid: tid, value: v }) else |e| return err(10055);
+    return ok(v as u64);
+}
+pub fn startup(inout w: World, pid: u32, version: u16, out: MutSlice[u8]) -> WwsResult can(Alloc) {
+    if out.len() < 408 { return err(10014); }
+    let major = version & 255;
+    if major == 0 { return err(10092); }
+    let minor = version >> 8;
+    let v = if major > 2 { 514u16 } else if minor > major { major | (major << 8) } else { version };
+    let r = context(inout w, pid, 0, 2, 1);
+    if r.error != 0 { return r; }
+    zero(out, 408);
+    le(out, 0, v as u64, 2);
+    le(out, 2, 514, 2);
+    le(out, 4, 32767, 2);
+    le(out, 6, 65467, 2);
+    copy(out, 16, "AluminOS WinSock 2.0"); copy(out, 273, "Running"); return ok(0);
+}
+pub fn bind_socket(inout w: World, pid: u32, h: u64, sa: Slice[u8]) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    var ep = try decode(sa, m.af, m.options.only) else |e| return err(e);
+    if m.phase != FRESH || w.reserved(h) { return err(10022); }
+    if ep.service == 0 {
+        ep.service = w.allocate(m.udp);
+        if ep.service == 0 { return err(10048); }
+    } else if !m.options.reuse {
+        for j in 0usize..w.sockets.len() {
+            let other = w.sockets.at[j].m;
+            if other.udp == m.udp && other.local.service == ep.service &&
+            (other.af == m.af || (accepts(other, true) && accepts(m, true))) { return err(10048); }
+        }
+    }
+    w.sockets.at[i].m.phase = BOUND; w.sockets.at[i].m.local = ep;
+    w.sockets.at[i].m.native = m.udp && (ep.ip >> 24) != 127 && w.online && accepts(m, true);
+    return ok(0);
+}
+pub fn listen_socket(inout w: World, pid: u32, h: u64, n: i32) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = inout w.sockets.at[i].m;
+    if m.udp { return err(10045); }
+    if m.phase != BOUND && m.phase != LISTEN { return err(10022); }
+    m.phase = LISTEN;
+    m.backlog = if n < 1 { 1usize } else if n > 64 { 64usize } else { n as usize };
+    m.native = m.local.ip != LOCAL && accepts(m, true);
+    let allowed = if m.backlog < 4 { m.backlog } else { 4usize };
+    var used = 0usize;
+    for k in 0usize..w.native.len() {
+        let t = inout w.native.at[k];
+        if t.id != h || t.kind != 0 { continue; }
+        if used >= allowed { t.kind = 1; } else { used += 1; }
+    }
+    return ok(0);
+}
+pub fn sockname(w: World, pid: u32, h: u64, peer: bool, b: MutSlice[u8]) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if peer && m.phase != CONNECTED { return err(10057); }
+    if !peer && m.phase == FRESH && m.local.service == 0 { return err(10022); }
+    var ep = if peer { m.remote } else { m.local };
+    if !peer && ep.ip == 0 && m.phase == CONNECTED { ep.ip = w.config.ip; }
+    let n = sa_len(m.af);
+    if b.len() < n { return need(n, 10014); }
+    address(b, m.af, ep.ip, ep.service); return ok(n as u64);
+}
+pub fn snapshot(w: World, af: u32, cls: u32, order: bool, second: bool, reserved: u32, b: MutSlice[u8]) -> WwsResult can(Alloc) {
+    if reserved != 0 { return err(87); }
+    var rows = Vec::[WwsRow].new(); defer (move rows).dispose();
+    for i in 0usize..w.sockets.len() {
+        let m = w.sockets.at[i].m;
+        if m.udp || m.af != af || m.phase < LISTEN || m.phase > CONNECTED { continue; }
+        let code = if m.phase == LISTEN { 2u32 } else if m.phase == CONNECTING { 3u32 } else if m.eof { 8u32 } else { 5u32 };
+        try rows.push(WwsRow { pid: m.pid, state: code, local: m.local.ip, remote: m.remote.ip, source: m.local.service, dest: m.remote.service }) else |e| return err(8);
+    }
+    return tcp(af, cls, order, second, rows.as_slice(), b);
+}

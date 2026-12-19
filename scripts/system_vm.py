@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
-from runtime_diagnostics import SMP_ROOT_DIAGNOSTICS, SMP_HTTP_DIAGNOSTICS, BENCHMARK_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, BROWSER_AUDIO_DIAGNOSTICS, block_arguments, verify_block, MESA_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_terminal
+from runtime_diagnostics import PROGRAM_STEPS, ProgramQualification, block_arguments, verify_block, MESA_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_terminal
 from remote_control import decode_journal, control, query_peer, MonitorPeers, renew_boot
 import subprocess
 import sys
@@ -146,7 +146,7 @@ def vm_inputs(root, arch, vfio, diagnostic=None):
     if arch == 'x86_64':
         inputs = dict(qemu=vfio.BROWSER_QEMU, slirp=vfio.BROWSER_SLIRP, code=vfio.BROWSER_CODE,
                       vars=Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'))
-    elif diagnostic in ('audio', 'derpbird-engine', 'shell-input') or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+    elif diagnostic in ('audio', 'shell-input'):
         # QEMU 8.2 PCM_INFO needs the pinned used-length correction. Use the
         # network-capable build for both standalone and browser sound.
         import hashlib
@@ -167,20 +167,13 @@ def vm_inputs(root, arch, vfio, diagnostic=None):
 
 def guest_failure(serial):
     for line in serial.splitlines():
-        if line.startswith(('AluminOS: SMP-WORKER-PANIC PASS ', 'AluminOS: SMP-HTTP-PANIC PASS ', 'AluminOS: SMP-HTTP-OWNER-PANIC PASS ')):
-            continue
         if line.startswith(('UNEXPECTED ERROR:', 'panicked at ', 'AluminOS: kernel panic at ')) or any(marker in line for marker in ('AluminOS: TEST FAIL', 'PANIC', 'VERIFICATION FAILED:')):
             return line
     return None
 
 
-def primary_browser_ready(serial):
-    opened = 'AluminOS: browser-native primary-browser open status=0'
-    before, marker, _ = serial.partition(opened)
-    if 'AluminOS: current-browser title=Can’t reach ladybird' in before and (
-            'AluminOS: current-browser title=resource://ladybird/desktop/' in before):
-        raise RuntimeError('desktop resource navigation failed before DerpBird startup')
-    return bool(marker)
+def desktop_ready(serial):
+    return 'AluminOS: browser-native shell-start status=0' in serial and 'desktop-presented ' in serial
 
 
 def check_guest(serial, returncode=None, fixture_returncode=None):
@@ -329,8 +322,7 @@ def staged_identity(esp, receipt):
     if not files or not receipt.get('source_digest'):
         raise ValueError('incomplete published image identity')
     return dict(source_digest=receipt['source_digest'],
-                image_digest=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
-                engine=receipt.get('engine'))
+                image_digest=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest())
 
 
 def capture_interactive_stacks(root, config, directory, qmp):
@@ -482,7 +474,7 @@ def finish_desktop_volume(volume, directory, offline):
 def run(root, config, application, timeout, journal_peer=None, physical_hub=False, boot_media=None, usb_image=False, stress_seed=None, workload=None, *, intel=False):
     v = vfio_helpers(root)
     diagnostic = v.diagnostic_request()
-    maximum = {"smp-deadlines": 1260, "smp-http-stress": 2400}.get(diagnostic, 300) if application == "browser" else 300
+    maximum = {"smp-deadlines": 1260}.get(diagnostic, 300) if application == "browser" else 300
     if not 1 <= timeout <= maximum: raise ValueError(f'timeout must be 1..{maximum} seconds')
     watchdog_test = application == "boot-watchdog"
     if watchdog_test: application = "browser"
@@ -546,8 +538,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             (esp/'boot-time').write_bytes(int(time.time()).to_bytes(8, 'little'))
             v.stage_application_request(esp, 'browser' if early_boot else application)
             v.stage_diagnostic(esp, application, diagnostic)
-            v.stage_browser_url(esp, 'https://aluminos.test/speedometer/' if diagnostic in BENCHMARK_DIAGNOSTICS else 'https://aluminos.test/system-runner')
-            read_diagnostic = diagnostic == 'smp-http-stress' or os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1'
+            read_diagnostic = os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1'
             if read_diagnostic:
                 from ext4_read_diagnostic import stage_request
                 stage_request(esp)
@@ -585,7 +576,6 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 shutil.copyfile(profile_path, esp/'wifi-profile')
                 with (esp/'limine.conf').open('a') as cfg:
                     cfg.write('    module_path: boot():/wifi-profile\n    module_string: aluminos-wifi-profile-v1\n')
-            media_backend = None
             root_snapshot = os.environ.get('ALUMINOS_VM_ROOT_SNAPSHOT')
             if root_snapshot:
                 if not interactive:
@@ -635,11 +625,6 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 outcome['publish_root'] = False
             else:
                 volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
-                media_backend = None
-                if os.environ.get('ALUMINOS_DESKTOP_MEDIA_FIXTURE') == '1':
-                    from desktop_media_fixture import serve
-                    media_backend = assignment.enter_context(serve(root,directory))
-                    volume.desktop_media_origin = 'https://aluminos.test'
                 volume.workload=workload
                 v.stage_sntp(esp)
                 if intel:
@@ -659,21 +644,10 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             shutil.copyfile(inputs['rom'], directory/'roms/vgabios-ramfb.bin')
         if not boot_media and volume is not None:
             fixture_log = assignment.enter_context((directory/'https.log').open('w'))
-            if diagnostic in BENCHMARK_DIAGNOSTICS:
-                distribution = Path('/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0')
-                command = [sys.executable, root/'toolchains/speedometer-2.0/server.py', distribution, fixture_dir, fixture_dir]
-                if diagnostic == 'deadline-trace': command.append('--deadline-trace')
-            else:
-                mode = 'serve_stress' if diagnostic == 'smp-http-stress' else 'serve_worker' if diagnostic == 'smp-foreign' else 'serve_system_desktop' if diagnostic == 'local-desktop' else 'serve_browser'
-                if diagnostic == 'derpbird-engine':
-                    mode = 'serve_browser_video'
-                    shutil.copyfile(root/'xtask/fixtures/native-motion.mp4', fixture_dir/'native-motion.mp4')
-                command = [sys.executable, root/'xtask/https_fixture.py', mode, fixture_dir]
-            requests = assignment.enter_context((fixture_dir/'requests.log').open('w')) if diagnostic in SMP_HTTP_DIAGNOSTICS else fixture_log
+            mode = 'serve_system_desktop' if diagnostic == 'local-desktop' else 'serve_browser'
+            command = [sys.executable, root/'xtask/https_fixture.py', mode, fixture_dir]
             fixture_env = os.environ.copy()
-            if media_backend:
-                fixture_env['ALUMINOS_DERP_ORIGIN'] = media_backend
-            fixture = subprocess.Popen(command, stdout=requests, stderr=fixture_log, env=fixture_env)
+            fixture = subprocess.Popen(command, stdout=fixture_log, stderr=fixture_log, env=fixture_env)
         qmp_path = directory/'qmp.sock'
         args = [str(inputs['qemu']), '-machine', 'q35' if x86 else 'virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
                 '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce' if x86 else 'host', '-m', f'{memory_mib}M', '-smp', '4',
@@ -685,7 +659,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 *nvme_fixture.arguments(directory), *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
                 '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
                 *disk_args, '-qmp', f'unix:{qmp_path},server=on,wait=off']
-        if diagnostic in ('audio', 'derpbird-engine', 'shell-input') or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+        if diagnostic in ('audio', 'shell-input'):
             audio_format = ',out.frequency=48000,out.channels=2,out.format=s16' if diagnostic != 'audio' else ''
             args += ['-audiodev', f'wav,id=audio0,path={directory}/virtio-audio.wav{audio_format}',
                      '-device', 'virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off']
@@ -765,21 +739,12 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 assignment.callback(igd.reaped, proc)
             chronology = v.SerialChronology(directory)
             if diagnostic in TERMINAL_DIAGNOSTICS:
-                if diagnostic == 'smp-foreign':
-                    from runtime_diagnostics import exercise_foreign_input
-                    while not qmp_path.exists():
-                        check_guest(chronology.read(), proc.poll(), fixture.poll())
-                        if time.monotonic() >= deadline: raise TimeoutError('missing QMP for SMP input')
-                        time.sleep(.02)
-                    qmp = v.QMP(qmp_path, qmp_log)
-                    exercise_foreign_input(qmp, chronology.read, deadline, fixture_dir)
                 status = proc.wait(timeout=max(1, deadline-time.monotonic()))
-                outcome.update(verify_terminal(chronology.read(), diagnostic, config['arch'], status, fixture_dir))
-                verify_root = diagnostic in MESA_DIAGNOSTICS or diagnostic in SMP_ROOT_DIAGNOSTICS or bool(workload)
+                outcome.update(verify_terminal(chronology.read(), diagnostic, config['arch'], status))
+                verify_root = diagnostic in MESA_DIAGNOSTICS or bool(workload)
                 if verify_root:
                     volume.verify(directory)
                     if workload: workload.verify(volume,directory)
-                if diagnostic in SMP_ROOT_DIAGNOSTICS: volume.commit()
                 outcome.update(success=True, shutdown=verify_root, root_verified=verify_root)
                 return
             def progress():
@@ -906,23 +871,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 else:
                     raise TimeoutError("system management unavailable during startup")
                 outcome["first_control_status"] = initial_status.decode().strip()
-            shell_ready = 'AluminOS: browser-native shell-start status=0'
-            browser_open = 'AluminOS: browser-native primary-browser open status=0'
-            startup = await_stage(primary_browser_ready)
-            if shell_ready not in startup or startup.index(shell_ready) > startup.index(browser_open):
-                raise ValueError("browser opened before the desktop shell")
-            outcome['shell_before_browser'] = True
-            if diagnostic == 'derpbird-engine':
-                revision = (root/'toolchains/cxx/current/source.lock').read_text().strip().rsplit('/', 1)[1]
-                if f'current-browser engine={revision} ' not in startup:
-                    raise ValueError(f'guest browser did not start the pinned engine {revision}')
-                checks = ('content-blocker userscript userstyle IME',
-                          'script watchdog and cumulative buffer quota',
-                          'WebContent restart restored both documents')
-                for check in checks:
-                    if f'DerpBird {check} PASS' not in startup:
-                        raise ValueError(f'guest engine check failed: {check}')
-                outcome['derpbird_engine_revision'] = revision
+            startup = await_stage(desktop_ready)
+            outcome['desktop_ready'] = True
             if watchdog_test:
                 peers = MonitorPeers([(address,int(port))], key)
                 identity = renew_boot(peers, None)
@@ -947,7 +897,6 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 return
             if nvme_fixture.enabled():
                 await_stage(nvme_fixture.probe_ready)
-            outcome['engine_revision'] = v.browser_engine_revision(startup, root)
             (directory/'input-devices.json').write_text(json.dumps(qmp.call('query-mice'), indent=2)+'\n')
             sys.path.insert(0, str(root/"tests/desktop-ux"))
             from oracle import parse_ppm
@@ -956,9 +905,6 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 path = directory/'desktop.ppm'
                 qmp.call('screendump', {'filename': str(path)})
                 return parse_ppm(path.read_bytes())
-            if diagnostic == 'shell-input' and volume.desktop_media_origin:
-                from desktop_media_fixture import verify_bottom_panel
-                outcome['bottom_panel'] = verify_bottom_panel(startup, capture, directory, deadline)
             if usb_input.enabled():
                 usb_input.exercise_storage(qmp, progress, deadline, directory)
                 usb_input.hotplug(qmp, progress, deadline, directory)
@@ -966,33 +912,13 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 outcome['usb_network_reconnect'] = usb_input.network_reconnect(qmp,progress,deadline,directory)
                 outcome['usb_pen'] = usb_input.verify_pen(qmp,directory,deadline,progress)
                 outcome['usb_leds'] = usb_input.verify_leds(qmp, directory, deadline, progress)
-            if diagnostic in BENCHMARK_DIAGNOSTICS:
-                await_stage(lambda _: (fixture_dir/'qualification-ready').exists())
-                qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': 'ret'}]})
-                result = fixture_dir/'speedometer-result.json'
-                await_stage(lambda _: result.exists())
-                subprocess.run([root/'target/debug/xtask', 'verify-speedometer-result', result], check=True)
-                outcome['speedometer'] = json.loads(result.read_text())['resultsWithStatistics']
-                capture()
-            elif interactive:
+            if interactive:
                 print(f'Interactive desktop ready at {address}:{port} (key in {esp}/journal-key)', flush=True)
                 outcome['interactive'] = True
             elif boot_media:
                 capture()
             else:
-                outcome['interaction'] = exercise(qmp, capture, directory,
-                (fixture_dir/'https-nonce').read_text().strip(), deadline, progress)
-            if not boot_media and volume is not None and volume.desktop_media_origin:
-                from desktop_media_fixture import exercise_launcher
-                outcome['desktop_media'] = exercise_launcher(qmp,capture,directory,deadline,progress)
-                if diagnostic == 'shell-input':
-                    from desktop_media_fixture import exercise_drag_cancel
-                    outcome['drag_cancel'] = exercise_drag_cancel(qmp,capture,directory,deadline,progress)
-            if diagnostic == 'derpbird-engine':
-                video_result = fixture_dir/'system-runner-video-ended'
-                nonce = (fixture_dir/'https-nonce').read_text().strip()
-                await_stage(lambda _: video_result.exists() and video_result.read_text() == nonce)
-                outcome['browser_video_ended'] = True
+                outcome['interaction'] = exercise(qmp, capture, directory, deadline, progress)
             if usb_input.enabled(): outcome['usb_typing'] = usb_input.type_text(qmp, directory, (fixture_dir/'https-nonce').read_text().strip(), deadline, progress, capture)
             if usb_input.enabled():
                 outcome['usb_composite'] = usb_input.exercise_composite(qmp, progress, deadline, directory)
@@ -1000,46 +926,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     if usb_input.pointer_model()!='usb-wacom-tablet' else {'supported':False,'reason':'QEMU PenPartner vendor reports contain no wheel'})
             # The pinned QEMU exports PPM; the validated RGB captures above
             # are the authoritative scanout artifacts.
-            if diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
-                nonce = (fixture_dir/'https-nonce').read_text().strip()
-                def audio_key(key, marker, count=1):
-                    qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': key}]})
-                    await_stage(lambda text: text.count(marker) >= count)
-
-                for cycle in range(1, 4):
-                    result = fixture_dir/f'usb-audio-result-{cycle}.json'
-                    await_stage(lambda text: result.exists())
-                    if diagnostic == 'audio-controls' and cycle > 1:
-                        audio_key('n', 'AUDIO-MIX tone joined', cycle - 1)
-                    await_stage(lambda text: text.count('AUDIO-CONSUMER end frames=') >= cycle)
-                    if json.loads(result.read_text()) != {'nonce': nonce, 'cycle': cycle, 'ended': True}:
-                        raise ValueError(f'Native playback cycle {cycle} failed')
-                    if cycle < 3:
-                        if diagnostic == 'audio-controls':
-                            audio_key('m', 'AUDIO-MIX tone started', cycle)
-                            if cycle == 2:
-                                audio_key('j', 'AUDIO-MIX tone gain=50')
-                        pending = fixture_dir/'audio-next.tmp'
-                        pending.write_text(json.dumps({'nonce': nonce, 'cycle': cycle + 1}))
-                        pending.replace(fixture_dir/'usb-audio-next.json')
-                if diagnostic == 'audio-controls':
-                    for key, marker in [('d', 'AUDIO-CONTROL discard-resolved'), ('f', 'AUDIO-CONTROL released')]:
-                        qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': key}]})
-                        await_stage(lambda text: marker in text)
             if diagnostic == 'idle-counters':
                 v.measure_static_desktop(chronology.read, deadline, directory)
             usb_input.exercise_audio(progress,directory,deadline)
-            if diagnostic == 'derpbird-engine':
-                from system_interaction import capture_derpbird_inspector, exercise_derpbird_split
-                outcome['derpbird_split'] = exercise_derpbird_split(qmp, capture, directory, deadline, progress)
-                sent = fixture_dir/'derpbird-download-sent'
-                await_stage(lambda _: sent.exists() and sent.read_text() == nonce)
-                outcome["derpbird_inspector"] = capture_derpbird_inspector(capture, directory, deadline, progress)
-                tracker_control = fixture_dir/'derpbird-tracker-control'
-                if not tracker_control.exists() or tracker_control.read_text() != nonce or (fixture_dir/'derpbird-tracker-blocked').exists():
-                    raise ValueError('The HTTPS tracker must be reached before the blocking rule and suppressed after it')
-                outcome['derpbird_content_blocking'] = {'control_received': True, 'filtered_request_received': False}
-            usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)
             if os.environ.get('ALUMINOS_VFIO_WIFI', '0') == '1' and os.environ.get('ALUMINOS_WIFI_PROFILE'):
                 wifi_deadline = min(deadline, time.monotonic() + 25.0)
                 while time.monotonic() < wifi_deadline:
@@ -1063,9 +952,6 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             elif verify_control:
                 def request(command):
                     return query_peer((address, int(port)), key, command)
-                if query_peer((address, int(port)), key, "launch", application="derpbird") != b"queued\n":
-                    raise ValueError("remote browser launch rejected")
-                await_stage(lambda text: "remote launch app=Some(1) accepted=true" in text and any("Shell browser startup" in line and line.rstrip().endswith("status=0") for line in text.splitlines()))
                 # A client waiting to send its request must not serialize other
                 # management connections behind its five-second handshake timeout.
                 peer = (address, int(port))
@@ -1136,36 +1022,12 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             qmp.close(); qmp = None
         if diagnostic == 'audio':
             subprocess.run([sys.executable, root/'scripts/test-audio-capture.py', directory/'virtio-audio.wav'], check=True)
-        if diagnostic == 'derpbird-engine' or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
-            import array
-            import wave
-            with wave.open(str(directory/'virtio-audio.wav')) as capture:
-                if (capture.getnchannels(), capture.getsampwidth(), capture.getframerate()) != (2, 2, 48000):
-                    raise ValueError('Native playback capture format mismatch')
-                samples = array.array('h', capture.readframes(capture.getnframes()))
-            if sys.byteorder != 'little': samples.byteswap()
-            left, right = samples[::2], samples[1::2]
-            if diagnostic == 'derpbird-engine':
-                from system_interaction import verify_movie_audio
-                outcome['derpbird_movie_audio'] = verify_movie_audio(left, right)
-            else:
-                outcome['browser_audio'] = usb_input.verify_virtio_audio_cycles(text, left, right, mixed=diagnostic == 'audio-controls')
         verify_block(directory, diagnostic)
         outcome['usb_audio']=usb_input.verify_audio(directory)
         outcome['usb_storage']=usb_input.verify_storage(directory)
         outcome['nvme']=nvme_fixture.verify(directory, (directory/'serial.log').read_text())
         if not boot_media and volume is not None:
-            if diagnostic == 'derpbird-engine':
-                volume.verify(directory)
-                from browser_volume import debug
-                path = f'/home/browser/Downloads/derpbird-{nonce}.txt'
-                payload = debug(directory/'root-after.raw', 'cat '+path)
-                if payload != ('DerpBird download '+nonce+'\n').encode():
-                    raise ValueError('Downloaded fixture on ext4 differs from the HTTPS response')
-                outcome['derpbird_download'] = {'path':path,'bytes':len(payload)}
-                volume.commit()
-            else:
-                finish_desktop_volume(volume, directory, offline)
+            finish_desktop_volume(volume, directory, offline)
             outcome['root_verified'] = True
         outcome.update(success=True, shutdown=True)
         if not boot_media and read_diagnostic: outcome['ext4_smp_clients_verified'] = True

@@ -1,0 +1,6 @@
+import store.{ ExtentToken };
+
+// DL3102
+fn duplicate(own token: ExtentToken) -> (ExtentToken, ExtentToken) {
+    return (move token, move token);
+}

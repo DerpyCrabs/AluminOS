@@ -1,0 +1,156 @@
+import wire.{ WatResult, ok, err, need, read, put, word, text };
+import std.core.text.{ slice_eq_ascii_ci };
+
+fn label(k: u32) -> Slice[u8] {
+    return match k {
+        0x1 => "0409",
+        0x2 => "English (United States)",
+        0x3 => "ENU",
+        0x4 => "English",
+        0x9 => "0409",
+        0xb => "437",
+        0xe => ".",
+        0xf => ",",
+        0x10 => "3;0",
+        0x11 => "2",
+        0x12 => "1",
+        0x14 => "$",
+        0x15 => "USD",
+        0x16 => ".",
+        0x17 => ",",
+        0x18 => "3;0",
+        0x19 => "2",
+        0x1b => "0",
+        0x1c => "0",
+        0x1d => "/",
+        0x1e => ":",
+        0x1f => "M/d/yyyy",
+        0x20 => "dddd, MMMM d, yyyy",
+        0x23 => "0",
+        0x28 => "AM",
+        0x29 => "PM",
+        0x2a => "Monday",
+        0x2b => "Tuesday",
+        0x2c => "Wednesday",
+        0x2d => "Thursday",
+        0x2e => "Friday",
+        0x2f => "Saturday",
+        0x30 => "Sunday",
+        0x31 => "Mon",
+        0x32 => "Tue",
+        0x33 => "Wed",
+        0x34 => "Thu",
+        0x35 => "Fri",
+        0x36 => "Sat",
+        0x37 => "Sun",
+        0x38 => "January",
+        0x39 => "February",
+        0x3a => "March",
+        0x3b => "April",
+        0x3c => "May",
+        0x3d => "June",
+        0x3e => "July",
+        0x3f => "August",
+        0x40 => "September",
+        0x41 => "October",
+        0x42 => "November",
+        0x43 => "December",
+        0x44 => "Jan",
+        0x45 => "Feb",
+        0x46 => "Mar",
+        0x47 => "Apr",
+        0x48 => "May",
+        0x49 => "Jun",
+        0x4a => "Jul",
+        0x4b => "Aug",
+        0x4c => "Sep",
+        0x4d => "Oct",
+        0x4e => "Nov",
+        0x4f => "Dec",
+        0x50 => "",
+        0x51 => "-",
+        0x55 => "0",
+        0x57 => "0",
+        0x58 => "3",
+        0x59 => "0",
+        0x5a => "US",
+        0x5c => "en-US",
+        0x1003 => "h:mm:ss tt",
+        0x1004 => "1252",
+        0x100c => "6",
+        0x100d => "0",
+        0x1010 => "1",
+        _ => ""
+    };
+}
+@export("C")
+pub fn wat_locale_id(name: Slice[u8]) -> WatResult {
+    if name.len() == 0 || slice_eq_ascii_ci(name, "en") || slice_eq_ascii_ci(name, "en-US") { return ok(0x409); }
+    return err(87);
+}
+@export("C")
+pub fn wat_locale_info(kind: u32, out: MutSlice[u8]) -> WatResult {
+    let k = kind & 65535;
+    let s = label(k);
+    if s.len() == 0 && k != 0x50 { return err(1004); }
+    if (kind & 0x20000000) == 0 {
+        if out.len() == 0 { return ok((s.len() + 1) as u64); }
+        return text(s, true, out);
+    }
+    if s.len() == 0 { return err(1004); }
+    let radix = if k == 1 || k == 9 { 16u32 } else { 10u32 };
+    var v = 0u32;
+    for i in 0usize..s.len() {
+        if s[i] < '0' || s[i] > '9' { return err(1004); }
+        v = v * radix + (s[i] - 48) as u32;
+    }
+    if out.len() == 0 { return ok(2); }
+    if out.len() < 4 { return need(2, 122); }
+    word(out, 0, v); return ok(2);
+}
+fn fold(c: u64, upper: bool) -> u64 {
+    let offset = if upper { 32u64 } else { 0u64 };
+    if c < offset { return c; }
+    let v = c - offset;
+    if (v >= 65 && v <= 90) || (v >= 192 && v <= 222 && v != 215) || (v >= 0x410 && v <= 0x42f) || (v >= 0x391 && v <= 0x3ab && v != 0x3a2) {
+        return if upper { v } else { v + 32 };
+    }
+    return c;
+}
+// Inputs contain counted UTF-16LE units, including any embedded zeros.
+@export("C")
+pub fn wat_compare(a: Slice[u8], b: Slice[u8], flags: u32) -> WatResult {
+    if (flags & ~0x1800101fu32) != 0 { return err(1004); }
+    if a.len() % 2 != 0 || b.len() % 2 != 0 { return err(87); }
+    var i = 0usize;
+    while i < a.len() && i < b.len() {
+        var x = read(a, i, 2); var y = read(b, i, 2);
+        if (flags & 17) != 0 { x = fold(x, false); y = fold(y, false); }
+        if x != y { return ok(if x < y { 1u64 } else { 3u64 }); }
+        i += 2;
+    }
+    if a.len() == b.len() { return ok(2); }
+    return ok(if a.len() < b.len() { 1u64 } else { 3u64 });
+}
+@export("C")
+pub fn wat_locale_map(src: Slice[u8], flags: u32, terminate: bool, out: MutSlice[u8]) -> WatResult {
+    let op = flags & ~0x11001001u32;
+    if op != 0x100 && op != 0x200 && op != 0x400 { return err(1004); }
+    if src.len() % 2 != 0 || src.len() > 0xffffffff { return err(87); }
+    let sort = op == 0x400;
+    let n = src.len() / 2;
+    let count = if sort { n * 3 + 1 } else if terminate { n + 1 } else { n };
+    if out.len() == 0 { return ok(count as u64); }
+    if out.len() < (if sort { count } else { count * 2 }) { return need(count, 122); }
+    for i in 0usize..n {
+        var c = read(src, 2 * i, 2);
+        if !sort || (flags & 1) != 0 { c = fold(c, op == 0x200); }
+        if sort {
+            out[3 * i] = (c / 65025 + 1) as u8; out[3 * i + 1] = (c / 255 % 255 + 1) as u8;
+            out[3 * i + 2] = (c % 255 + 1) as u8;
+        } else { put(out, 2 * i, 2, c); }
+    }
+    if sort { out[n * 3] = 0; }
+    else if terminate { put(out, 2 * n, 2, 0); }
+    return ok(count as u64);
+}

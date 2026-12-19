@@ -1,0 +1,124 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import cache.{ CacheOwner };
+import io.{ BcHost, BcStats, BcIo, error, INVALID, BUSY };
+
+// The registry guards membership and exclusive checkout only. No heap work,
+// device callback or payload copy runs under a spin lock. A checked out owner
+// stays pinned until release, including during calls back into the device.
+struct Slot { id: usize, next: usize, active: bool, address: usize }
+static HEAD: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+static SERIAL: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+
+fn take(id: usize) -> usize can(LockLevel <= 1) {
+    return HEAD.with::[usize](|inout head| {
+            var node = head;
+            while node != 0 {
+                trust(RawPtr) {
+                    let p = node as *mut Slot;
+                    if (*p).id == id {
+                        if (*p).active { return 0usize; }
+                        (*p).active = true;
+                        return (*p).address;
+                    }
+                    node = (*p).next;
+                }
+            }
+            return 0usize;
+        });
+}
+fn release(id: usize, remove: bool) can(Alloc, LockLevel <= 1) {
+    let retired = HEAD.with::[usize](|inout head| {
+            var prev = 0usize;
+            var node = head;
+            while node != 0 {
+                trust(RawPtr) {
+                    let p = node as *mut Slot;
+                    if (*p).id == id {
+                        if !remove { (*p).active = false; return 0usize; }
+                        if prev == 0 { head = (*p).next; }
+                        else { let prior = prev as *mut Slot; (*prior).next = (*p).next; }
+                        return node;
+                    }
+                    prev = node;
+                    node = (*p).next;
+                }
+            }
+            return 0usize;
+        });
+    if retired != 0 { free_typed::[Slot](trust(RawPtr) { retired as *mut Slot }); }
+}
+fn access[T](id: usize, missing: T, f: inout scoped fn(inout CacheOwner) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    let addr = take(id);
+    if addr == 0 { return missing; }
+    defer release(id, false);
+    return trust(RawPtr) { f(inout *(addr as *mut CacheOwner)) };
+}
+
+// The host context and both functions must stay valid through close. Zero
+// means invalid device limits or allocation failure. Handles are never reused.
+@export("C")
+pub fn bc_open(host: BcHost, dirty: usize, clean: usize) -> usize can(Alloc, LockLevel <= 1) {
+    let owner = try CacheOwner.new(host, dirty, clean) else |e| return 0;
+    let id = SERIAL.with::[usize](|inout serial| {
+            if serial == usize.MAX { return 0usize; }
+            serial += 1;
+            return serial;
+        });
+    if id == 0 { (move owner).dispose(); return 0; }
+    let p = alloc_typed::[CacheOwner](1);
+    if ptr_is_null(p as *mut u8) { (move owner).dispose(); return 0; }
+    let slot = alloc_typed::[Slot](1);
+    if ptr_is_null(slot as *mut u8) { free_typed::[CacheOwner](p); (move owner).dispose(); return 0; }
+    trust(RawPtr) { *p = move owner; }
+    HEAD.with::[()](|inout head| {
+            trust(RawPtr) { *slot = Slot { id: id, next: head, active: false, address: p as usize }; }
+            head = slot as usize;
+        });
+    return id;
+}
+
+// Normal close requires a healthy idle device. Discard is for teardown only.
+@export("C")
+pub fn bc_close(id: usize, discard: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    let addr = take(id);
+    if addr == 0 { return INVALID; }
+    let p = trust(RawPtr) { addr as *mut CacheOwner };
+    if !discard {
+        let failure = trust(RawPtr) { (*p).stats().failure };
+        if failure != 0 || !trust(RawPtr) { (*p).idle() } {
+            release(id, false);
+            return if failure != 0 { failure } else { BUSY };
+        }
+    }
+    release(id, true);
+    let owner = trust(RawPtr) { move *p };
+    free_typed::[CacheOwner](p);
+    (move owner).dispose();
+    return 0;
+}
+
+// READ and DIRECT use sectors, WRITE and FUA derive the count from buf.len.
+// A successful WRITE takes a supplied ReadBuffer token or copies borrowed
+// bytes. DIRECT takes a DMA token on success only. FUA always copies.
+// CLASS, BEGIN, COMMIT, ACTIVATE and FLUSH use the same status convention.
+@export("C")
+pub fn bc_submit(id: usize, req: BcIo) -> u32 can(Alloc, LockLevel <= 1) {
+    return access::[u32](id, INVALID, |inout c| {
+            return match c.submit(req) { Ok(_) => 0u32, Err(e) => e };
+        });
+}
+
+// A READ result transfers one owned token to the caller, even on a cache hit.
+@export("C")
+pub fn bc_poll(id: usize) -> BcIo can(Alloc, LockLevel <= 1) {
+    return access::[BcIo](id, error(INVALID), |inout c| c.poll());
+}
+@export("C")
+pub fn bc_prepare_wait(id: usize) -> BcIo can(Alloc, LockLevel <= 1) {
+    return access::[BcIo](id, error(INVALID), |inout c| c.wait());
+}
+@export("C")
+pub fn bc_stats(id: usize) -> BcStats can(Alloc, LockLevel <= 1) {
+    return access::[BcStats](id, BcStats { failure: INVALID, ..default }, |inout c| c.stats());
+}

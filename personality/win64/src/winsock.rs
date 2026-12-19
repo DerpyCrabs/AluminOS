@@ -1,15 +1,13 @@
-//! Pure-Rust `#![no_std]` + `alloc` Win64 Winsock2 (`ws2_32.dll`) ABI types,
-//! constants, IPv4/IPv6 address parsing/formatting, byte-order helpers, and
-//! socket option state machine.
+//! Win64 Winsock2 ABI structures and value conversions.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 pub mod adapters;
 pub mod tcp_table;
 
-use alloc::format;
+use crate::derpl_ffi::winsock_net::*;
 use alloc::string::String;
-use alloc::vec::Vec;
+
 use core::mem::{align_of, offset_of, size_of};
 
 // ---------------------------------------------------------------------------
@@ -229,22 +227,10 @@ impl SockAddrIn6 {
             if a[10] == 0xff && a[11] == 0xff {
                 return Some([a[12], a[13], a[14], a[15]]);
             }
-            if a[10] == 0
-                && a[11] == 0
-                && a[12] == 0
-                && a[13] == 0
-                && a[14] == 0
-                && a[15] == 0
-            {
+            if a[10] == 0 && a[11] == 0 && a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] == 0 {
                 return Some([0, 0, 0, 0]);
             }
-            if a[10] == 0
-                && a[11] == 0
-                && a[12] == 0
-                && a[13] == 0
-                && a[14] == 0
-                && a[15] == 1
-            {
+            if a[10] == 0 && a[11] == 0 && a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] == 1 {
                 return Some([127, 0, 0, 1]);
             }
         }
@@ -498,360 +484,146 @@ pub const fn ntohl(netlong: u32) -> u32 {
 // IPv4 & IPv6 parsing and formatting (RFC 3986 / RFC 4291 / RFC 5952)
 // ---------------------------------------------------------------------------
 
-/// Strict RFC dotted-quad IPv4 parser (rejects leading zeros, hex/octal, <4 or >4 parts).
-pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > 15 {
-        return None;
-    }
-    let mut out = [0u8; 4];
-    let mut part = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if part >= 4 {
-            return None;
-        }
-        let start = i;
-        let mut val: u16 = 0;
-        while i < bytes.len() && bytes[i] != b'.' {
-            let b = bytes[i];
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            val = val * 10 + u16::from(b - b'0');
-            if val > 255 {
-                return None;
-            }
-            i += 1;
-        }
-        let digits = i - start;
-        if digits == 0 || digits > 3 {
-            return None;
-        }
-        if digits > 1 && bytes[start] == b'0' {
-            return None;
-        }
-        out[part] = val as u8;
-        part += 1;
-        if i < bytes.len() {
-            // Must be '.' and cannot end with a trailing '.'
-            i += 1;
-            if i == bytes.len() {
-                return None;
-            }
-        }
-    }
-    if part == 4 { Some(out) } else { None }
-}
-
-fn parse_legacy_part(part: &str) -> Option<u32> {
-    if part.is_empty() {
-        return None;
-    }
-    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u32::from_str_radix(hex, 16).ok()
-    } else if part.len() > 1 && part.starts_with('0') {
-        if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-            return None;
-        }
-        u32::from_str_radix(part, 8).ok()
-    } else {
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        part.parse::<u32>().ok()
-    }
-}
-
-/// Legacy Winsock `inet_addr` parser supporting 1..4 dot-separated decimal/octal/hex parts.
-pub fn parse_ipv4_legacy(text: &str) -> Option<[u8; 4]> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut parts = [0u32; 4];
-    let mut count = 0usize;
-    for seg in text.split('.') {
-        if count >= 4 {
-            return None;
-        }
-        parts[count] = parse_legacy_part(seg)?;
-        count += 1;
-    }
-    let host_val = match count {
-        1 => parts[0],
-        2 => {
-            if parts[0] > 0xff || parts[1] > 0x00ff_ffff {
-                return None;
-            }
-            (parts[0] << 24) | parts[1]
-        }
-        3 => {
-            if parts[0] > 0xff || parts[1] > 0xff || parts[2] > 0xffff {
-                return None;
-            }
-            (parts[0] << 24) | (parts[1] << 16) | parts[2]
-        }
-        4 => {
-            if parts[0] > 0xff || parts[1] > 0xff || parts[2] > 0xff || parts[3] > 0xff {
-                return None;
-            }
-            (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
-        }
-        _ => return None,
-    };
-    Some(host_val.to_be_bytes())
-}
-
-/// Formats an IPv4 address as canonical dotted-quad text (`"a.b.c.d"`).
-pub fn format_ipv4(octets: [u8; 4]) -> String {
-    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
-}
-
-/// Winsock `inet_addr`: returns network-order `u32` (stored as `[a,b,c,d]` in memory), or `INADDR_NONE`.
-pub fn inet_addr(text: &str) -> u32 {
-    match parse_ipv4_legacy(text) {
-        Some(octets) => u32::from_ne_bytes(octets),
-        None => INADDR_NONE,
-    }
-}
-
-/// Winsock `inet_ntoa`: formats network-order `u32` (`in_addr`) to dotted-quad ASCII.
-pub fn inet_ntoa(addr: u32) -> String {
-    format_ipv4(addr.to_ne_bytes())
-}
-
-fn parse_hextet(seg: &str) -> Option<u16> {
-    if seg.is_empty() || seg.len() > 4 || !seg.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u16::from_str_radix(seg, 16).ok()
-}
-
-fn parse_ipv6_half(text: &str, allow_ipv4_tail: bool) -> Option<Vec<u16>> {
-    if text.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    let segments: Vec<&str> = text.split(':').collect();
-    for (idx, &seg) in segments.iter().enumerate() {
-        if seg.is_empty() {
-            return None;
-        }
-        let is_last = idx + 1 == segments.len();
-        if allow_ipv4_tail && is_last && seg.contains('.') {
-            let v4 = parse_ipv4(seg)?;
-            out.push(u16::from_be_bytes([v4[0], v4[1]]));
-            out.push(u16::from_be_bytes([v4[2], v4[3]]));
-        } else {
-            out.push(parse_hextet(seg)?);
-        }
-        if out.len() > 8 {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-/// Strict RFC 4291 / RFC 5952 IPv6 parser supporting `::` compression and embedded IPv4 suffix.
-pub fn parse_ipv6(text: &str) -> Option<[u8; 16]> {
-    if text.is_empty() || text.len() > 45 {
-        return None;
-    }
-    let mut groups = [0u16; 8];
-    if let Some(split_pos) = text.find("::") {
-        let head = &text[..split_pos];
-        let tail = &text[split_pos + 2..];
-        // Reject a second "::", or triple colons (head ending with ':' or tail starting with ':').
-        if tail.contains("::") || head.ends_with(':') || tail.starts_with(':') {
-            return None;
-        }
-        let left = parse_ipv6_half(head, false)?;
-        let right = parse_ipv6_half(tail, true)?;
-        // "::" must represent at least one 16-bit zero group.
-        if left.len() + right.len() >= 8 {
-            return None;
-        }
-        for (i, &g) in left.iter().enumerate() {
-            groups[i] = g;
-        }
-        let right_start = 8 - right.len();
-        for (i, &g) in right.iter().enumerate() {
-            groups[right_start + i] = g;
-        }
-    } else {
-        if text.starts_with(':') || text.ends_with(':') {
-            return None;
-        }
-        let all = parse_ipv6_half(text, true)?;
-        if all.len() != 8 {
-            return None;
-        }
-        groups.copy_from_slice(&all);
-    }
-
-    let mut out = [0u8; 16];
-    for (i, &g) in groups.iter().enumerate() {
-        let be = g.to_be_bytes();
-        out[i * 2] = be[0];
-        out[i * 2 + 1] = be[1];
-    }
-    Some(out)
-}
-
-/// Canonical RFC 5952 IPv6 formatter (longest zero run >= 2 compressed to `::`,
-/// leftmost tie-break, lowercase hex, IPv4-mapped `::ffff:a.b.c.d` notation).
-pub fn format_ipv6(bytes: [u8; 16]) -> String {
-    let mut h = [0u16; 8];
-    for i in 0..8 {
-        h[i] = u16::from_be_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
-    }
-
-    // IPv4-mapped IPv6 address (::ffff:a.b.c.d)
-    if h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 0xffff {
-        return format!(
-            "::ffff:{}.{}.{}.{}",
-            bytes[12], bytes[13], bytes[14], bytes[15]
-        );
-    }
-
-    // Find longest consecutive run of zero hextets of length >= 2 (leftmost wins ties).
-    let mut best_start = 8usize;
-    let mut best_len = 0usize;
-    let mut cur_start = 0usize;
-    let mut cur_len = 0usize;
-    for (i, &val) in h.iter().enumerate() {
-        if val == 0 {
-            if cur_len == 0 {
-                cur_start = i;
-            }
-            cur_len += 1;
-            if cur_len > best_len {
-                best_start = cur_start;
-                best_len = cur_len;
-            }
-        } else {
-            cur_len = 0;
-        }
-    }
-    if best_len < 2 {
-        best_start = 8;
-        best_len = 0;
-    }
-
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < 8 {
-        if i == best_start {
-            out.push_str("::");
-            i += best_len;
-            continue;
-        }
-        if i > 0 && i != best_start + best_len {
-            out.push(':');
-        }
-        out.push_str(&format!("{:x}", h[i]));
-        i += 1;
-    }
-    out
-}
-
-/// Parsed address returned by `inet_pton`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParsedAddr {
     V4([u8; 4]),
     V6([u8; 16]),
 }
 
-/// Pure-Rust `inet_pton`:
-/// - `Ok(Some(addr))` on valid address
-/// - `Ok(None)` on syntactically invalid address (Winsock returns `0` without setting error)
-/// - `Err(WSAEAFNOSUPPORT)` on unsupported address family (Winsock sets error and returns `-1`)
+fn value(r: WwsResult) -> Result<u64, i32> {
+    if r.error == 0 {
+        Ok(r.value)
+    } else {
+        Err(r.error as i32)
+    }
+}
+
 pub fn inet_pton(family: i32, text: &str) -> Result<Option<ParsedAddr>, i32> {
-    match family {
-        AF_INET => Ok(parse_ipv4(text).map(ParsedAddr::V4)),
-        AF_INET6 => Ok(parse_ipv6(text).map(ParsedAddr::V6)),
-        _ => Err(WSAEAFNOSUPPORT),
+    let mut bytes = [0; 16];
+    if value(wws_inet_pton(family as u32, text.as_bytes(), &mut bytes))? == 0 {
+        return Ok(None);
     }
+    Ok(Some(if family == AF_INET {
+        ParsedAddr::V4(bytes[..4].try_into().unwrap())
+    } else {
+        ParsedAddr::V6(bytes)
+    }))
 }
 
-/// Pure-Rust `inet_ntop`: formats binary IPv4 (4B) or IPv6 (16B) address to text.
+pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut bytes = [0; 4];
+    (wws_inet_pton(AF_INET as u32, text.as_bytes(), &mut bytes).value == 1).then_some(bytes)
+}
+
+pub fn parse_ipv6(text: &str) -> Option<[u8; 16]> {
+    let mut bytes = [0; 16];
+    (wws_inet_pton(AF_INET6 as u32, text.as_bytes(), &mut bytes).value == 1).then_some(bytes)
+}
+
+pub fn inet_addr(text: &str) -> u32 {
+    wws_inet_addr(text.as_bytes())
+}
+
+pub fn parse_ipv4_legacy(text: &str) -> Option<[u8; 4]> {
+    let ip = inet_addr(text);
+    if ip == INADDR_NONE {
+        // INADDR_NONE is also the broadcast address. Verify its predecessor
+        // using the same radix and component widths as the original input.
+        let mut bytes = text.as_bytes().to_vec();
+        let digit = bytes.last_mut()?;
+        *digit = match *digit {
+            b'5' | b'7' | b'f' | b'F' => *digit - 1,
+            _ => return None,
+        };
+        if wws_ntohl(wws_inet_addr(&bytes)) != u32::MAX - 1 {
+            return None;
+        }
+    }
+    Some(ip.to_le_bytes())
+}
+
+fn output(bytes: &[u8], r: WwsResult) -> Result<String, i32> {
+    let n = value(r)? as usize;
+    core::str::from_utf8(&bytes[..n - 1])
+        .map(String::from)
+        .map_err(|_| WSAEFAULT)
+}
+
 pub fn inet_ntop(family: i32, bytes: &[u8]) -> Result<String, i32> {
-    match family {
-        AF_INET => {
-            if bytes.len() < 4 {
-                return Err(WSAEFAULT);
-            }
-            Ok(format_ipv4([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        }
-        AF_INET6 => {
-            if bytes.len() < 16 {
-                return Err(WSAEFAULT);
-            }
-            let mut arr = [0u8; 16];
-            arr.copy_from_slice(&bytes[..16]);
-            Ok(format_ipv6(arr))
-        }
-        _ => Err(WSAEAFNOSUPPORT),
-    }
+    let mut out = [0; 64];
+    let r = wws_inet_ntop(family as u32, bytes, false, &mut out);
+    output(&out, r)
 }
 
-// Common services shared by getaddrinfo and the legacy SERVENT entry points.
-const SERVICES: &[(&str, u16, &str)] = &[
-    ("http", 80, "tcp"),
-    ("https", 443, "tcp"),
-    ("https", 443, "udp"),
-    ("domain", 53, "udp"),
-    ("domain", 53, "tcp"),
-    ("ftp", 21, "tcp"),
-    ("ssh", 22, "tcp"),
-    ("smtp", 25, "tcp"),
-    ("ntp", 123, "udp"),
-    ("irc", 6667, "tcp"),
-    ("mysql", 3306, "tcp"),
-    ("postgresql", 5432, "tcp"),
-    ("redis", 6379, "tcp"),
-];
+pub fn inet_ntoa(addr: u32) -> String {
+    let mut out = [0; 16];
+    let r = wws_inet_ntoa(addr, &mut out);
+    output(&out, r).unwrap_or_default()
+}
+
+pub fn format_ipv4(octets: [u8; 4]) -> String {
+    inet_ntoa(u32::from_le_bytes(octets))
+}
+pub fn format_ipv6(bytes: [u8; 16]) -> String {
+    inet_ntop(AF_INET6, &bytes).unwrap_or_default()
+}
 
 pub fn service_entry(
     name: Option<&str>,
-    port: Option<u16>,
+    number: Option<u16>,
     protocol: Option<&str>,
 ) -> Option<(&'static str, u16, &'static str)> {
-    if name.is_none() && port.is_none() {
+    let mut record = [0; 64];
+    let n = value(wws_service(
+        name.unwrap_or_default().as_bytes(),
+        number.unwrap_or_default(),
+        protocol.unwrap_or_default().as_bytes(),
+        0,
+        &mut record,
+    ))
+    .ok()? as u16;
+    if number.is_some_and(|expected| expected != n) {
         return None;
     }
-    let name = name.map(|n| match n {
-        n if n.eq_ignore_ascii_case("ws") => "http",
-        n if n.eq_ignore_ascii_case("wss") => "https",
-        n if n.eq_ignore_ascii_case("dns") => "domain",
-        n if n.eq_ignore_ascii_case("postgres") => "postgresql",
-        _ => n,
-    });
-    SERVICES.iter().copied().find(|&(key, number, proto)| {
-        name.is_none_or(|n| key.eq_ignore_ascii_case(n))
-            && port.is_none_or(|p| p == number)
-            && protocol.is_none_or(|p| proto.eq_ignore_ascii_case(p))
-    })
+    let field = |at: usize| record[at..].split(|b| *b == 0).next();
+    // The value API returns static names, while SERVENT contains inline strings.
+    let key = [
+        "http",
+        "https",
+        "domain",
+        "ftp",
+        "ssh",
+        "smtp",
+        "ntp",
+        "irc",
+        "mysql",
+        "postgresql",
+        "redis",
+    ]
+    .into_iter()
+    .find(|s| Some(s.as_bytes()) == field(40))?;
+    let proto = ["tcp", "udp"]
+        .into_iter()
+        .find(|s| Some(s.as_bytes()) == field(56))?;
+    Some((key, n, proto))
 }
 
-/// Parses a `getaddrinfo` service string (numeric port or common well-known service name).
 pub fn parse_service_port(service: &str, numeric_only: bool) -> Option<u16> {
-    if let Ok(port) = service.parse::<u16>() {
-        return Some(port);
-    }
-    if numeric_only {
-        return None;
-    }
-    service_entry(Some(service), None, None).map(|(_, port, _)| port)
+    value(wws_parse_service(service.as_bytes(), numeric_only))
+        .ok()
+        .map(|n| n as u16)
 }
 
 #[test]
 fn service_lookups_match_transport_and_network_order() {
-    assert_eq!(service_entry(Some("WSS"), None, Some("TCP")), Some(("https", 443, "tcp")));
-    assert_eq!(service_entry(None, Some(ntohs(0x3500)), Some("udp")), Some(("domain", 53, "udp")));
+    assert_eq!(
+        service_entry(Some("WSS"), None, Some("TCP")),
+        Some(("https", 443, "tcp"))
+    );
+    assert_eq!(
+        service_entry(None, Some(ntohs(0x3500)), Some("udp")),
+        Some(("domain", 53, "udp"))
+    );
     assert_eq!(service_entry(Some("ssh"), None, Some("udp")), None);
     assert_eq!(parse_service_port("dns", true), None);
 }
@@ -938,28 +710,26 @@ impl Default for SocketOptions {
     }
 }
 
-fn read_opt_bool(bytes: &[u8]) -> Result<bool, i32> {
-    if bytes.len() >= 4 {
-        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0)
-    } else if bytes.len() == 1 {
-        Ok(bytes[0] != 0)
-    } else {
-        Err(WSAEINVAL)
+// SocketOptions is a copyable ABI value without a live socket identity.
+struct OptionSocket(u64);
+
+impl OptionSocket {
+    fn new() -> Result<Self, i32> {
+        value(wws_socket(0, AF_INET6 as u32, SOCK_STREAM as u32, 0)).map(Self)
+    }
+    fn set(&self, level: i32, key: i32, bytes: &[u8]) -> Result<(), i32> {
+        value(wws_setsockopt(0, self.0, level as u32, key as u32, bytes)).map(|_| ())
+    }
+    fn read(&self, level: i32, key: i32) -> Result<i32, i32> {
+        let mut b = [0; 4];
+        value(wws_getsockopt(0, self.0, level as u32, key as u32, &mut b))?;
+        Ok(i32::from_le_bytes(b))
     }
 }
-
-fn read_opt_i32(bytes: &[u8]) -> Result<i32, i32> {
-    if bytes.len() < 4 {
-        return Err(WSAEINVAL);
+impl Drop for OptionSocket {
+    fn drop(&mut self) {
+        wws_closesocket(0, self.0);
     }
-    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_opt_u32(bytes: &[u8]) -> Result<u32, i32> {
-    if bytes.len() < 4 {
-        return Err(WSAEINVAL);
-    }
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 impl SocketOptions {
@@ -999,105 +769,45 @@ impl SocketOptions {
     }
 
     pub fn apply_shutdown(&mut self, how: i32) -> Result<(), i32> {
-        match how {
-            SD_RECEIVE => {
-                self.shutdown_recv = true;
-                Ok(())
-            }
-            SD_SEND => {
-                self.shutdown_send = true;
-                Ok(())
-            }
-            SD_BOTH => {
-                self.shutdown_recv = true;
-                self.shutdown_send = true;
-                Ok(())
-            }
-            _ => Err(WSAEINVAL),
-        }
+        let socket = OptionSocket::new()?;
+        value(wws_shutdown(0, socket.0, how as u32))?;
+        self.shutdown_recv |= how != SD_SEND;
+        self.shutdown_send |= how != SD_RECEIVE;
+        Ok(())
     }
 
     pub fn set_option(&mut self, level: i32, optname: i32, bytes: &[u8]) -> Result<(), i32> {
-        match (level, optname) {
-            (SOL_SOCKET, SO_REUSEADDR) => {
-                let val = read_opt_bool(bytes)?;
-                self.reuse_addr = val;
-                if val {
-                    self.exclusive_addr_use = false;
-                }
-                Ok(())
-            }
-            (SOL_SOCKET, SO_EXCLUSIVEADDRUSE) => {
-                let val = read_opt_bool(bytes)?;
-                self.exclusive_addr_use = val;
-                if val {
-                    self.reuse_addr = false;
-                }
-                Ok(())
-            }
-            (SOL_SOCKET, SO_KEEPALIVE) => {
-                self.keep_alive = read_opt_bool(bytes)?;
-                Ok(())
-            }
-            (SOL_SOCKET, SO_BROADCAST) => {
-                self.broadcast = read_opt_bool(bytes)?;
-                Ok(())
-            }
-            (SOL_SOCKET, SO_DONTROUTE) => {
-                self.dont_route = read_opt_bool(bytes)?;
-                Ok(())
-            }
-            (SOL_SOCKET, SO_OOBINLINE) => {
-                self.oob_inline = read_opt_bool(bytes)?;
-                Ok(())
-            }
-            (SOL_SOCKET, SO_RCVBUF) => {
-                let v = read_opt_i32(bytes)?;
-                if v < 0 {
-                    return Err(WSAEINVAL);
-                }
-                self.rcv_buf = v.clamp(MIN_SO_BUF_BYTES, MAX_SO_BUF_BYTES);
-                Ok(())
-            }
-            (SOL_SOCKET, SO_SNDBUF) => {
-                let v = read_opt_i32(bytes)?;
-                if v < 0 {
-                    return Err(WSAEINVAL);
-                }
-                self.snd_buf = v.clamp(MIN_SO_BUF_BYTES, MAX_SO_BUF_BYTES);
-                Ok(())
-            }
-            (SOL_SOCKET, SO_RCVTIMEO) => {
-                // On Windows, SO_RCVTIMEO is a DWORD in milliseconds.
-                self.recv_timeout_ms = read_opt_u32(bytes)?;
-                Ok(())
-            }
-            (SOL_SOCKET, SO_SNDTIMEO) => {
-                // On Windows, SO_SNDTIMEO is a DWORD in milliseconds.
-                self.send_timeout_ms = read_opt_u32(bytes)?;
-                Ok(())
-            }
-            (SOL_SOCKET, SO_LINGER) => {
-                if bytes.len() < 4 {
-                    return Err(WSAEINVAL);
-                }
-                self.linger = Linger {
-                    l_onoff: u16::from_le_bytes([bytes[0], bytes[1]]),
-                    l_linger: u16::from_le_bytes([bytes[2], bytes[3]]),
-                };
-                Ok(())
-            }
-            (SOL_SOCKET, SO_ERROR | SO_TYPE | SO_ACCEPTCONN) => Err(WSAENOPROTOOPT),
-            (IPPROTO_TCP, TCP_NODELAY) => {
-                self.tcp_nodelay = read_opt_bool(bytes)?;
-                Ok(())
-            }
-            (IPPROTO_IPV6, IPV6_V6ONLY) => {
-                self.ipv6_v6only = read_opt_bool(bytes)?;
-                Ok(())
-            }
-            _ => Err(WSAENOPROTOOPT),
+        let socket = OptionSocket::new()?;
+        if level == SOL_SOCKET && matches!(optname, SO_REUSEADDR | SO_EXCLUSIVEADDRUSE) {
+            socket.set(level, SO_REUSEADDR, &[self.reuse_addr as u8])?;
+            socket.set(level, SO_EXCLUSIVEADDRUSE, &[self.exclusive_addr_use as u8])?;
         }
+        socket.set(level, optname, bytes)?;
+        let v = socket.read(level, optname)?;
+        match (level, optname) {
+            (SOL_SOCKET, SO_REUSEADDR | SO_EXCLUSIVEADDRUSE) => {
+                self.reuse_addr = socket.read(level, SO_REUSEADDR)? != 0;
+                self.exclusive_addr_use = socket.read(level, SO_EXCLUSIVEADDRUSE)? != 0;
+            }
+            (SOL_SOCKET, SO_KEEPALIVE) => self.keep_alive = v != 0,
+            (SOL_SOCKET, SO_BROADCAST) => self.broadcast = v != 0,
+            (SOL_SOCKET, SO_DONTROUTE) => self.dont_route = v != 0,
+            (SOL_SOCKET, SO_OOBINLINE) => self.oob_inline = v != 0,
+            (SOL_SOCKET, SO_RCVBUF) => self.rcv_buf = v,
+            (SOL_SOCKET, SO_SNDBUF) => self.snd_buf = v,
+            (SOL_SOCKET, SO_RCVTIMEO) => self.recv_timeout_ms = v as u32,
+            (SOL_SOCKET, SO_SNDTIMEO) => self.send_timeout_ms = v as u32,
+            (SOL_SOCKET, SO_LINGER) => {
+                self.linger = Linger {
+                    l_onoff: v as u16,
+                    l_linger: (v as u32 >> 16) as u16,
+                }
+            }
+            (IPPROTO_TCP, TCP_NODELAY) => self.tcp_nodelay = v != 0,
+            (IPPROTO_IPV6, IPV6_V6ONLY) => self.ipv6_v6only = v != 0,
+            _ => return Err(WSAENOPROTOOPT),
+        }
+        Ok(())
     }
 
     pub fn get_option(
@@ -1107,6 +817,7 @@ impl SocketOptions {
         sock_type: i32,
         listening: bool,
     ) -> Result<OptValue, i32> {
+        OptionSocket::new()?.read(level, optname)?;
         match (level, optname) {
             (SOL_SOCKET, SO_REUSEADDR) => Ok(OptValue::Int(i32::from(self.reuse_addr))),
             (SOL_SOCKET, SO_EXCLUSIVEADDRUSE) => {
@@ -1211,6 +922,9 @@ mod tests {
         assert_eq!(parse_ipv4_legacy("10.0.515"), Some([10, 0, 2, 3]));
         assert_eq!(parse_ipv4_legacy("0x7f000001"), Some([127, 0, 0, 1]));
         assert_eq!(inet_addr("not.an.ip"), INADDR_NONE);
+        assert_eq!(parse_ipv4_legacy("0xffffffff"), Some([255; 4]));
+        assert_eq!(parse_ipv4_legacy("255.255.255.255"), Some([255; 4]));
+        assert_eq!(parse_ipv4_legacy("255.255.255.256"), None);
     }
 
     #[test]
@@ -1225,13 +939,16 @@ mod tests {
             ("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"),
             ("2001:db8::1", "2001:db8::1"),
             // Single zero group MUST NOT be compressed (RFC 5952 §4.2.2).
-            ("2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1"),
+            ("2001:db8:0:1:2:3:4:5", "2001:db8:0:1:2:3:4:5"),
             // Longest run wins (RFC 5952 §4.2.3).
             ("2001:0:0:1:0:0:0:1", "2001:0:0:1::1"),
             // Equal-length tie goes to leftmost run (RFC 5952 §4.2.3).
             ("2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1"),
             // Uppercase input normalized to lowercase.
-            ("2001:0DB8:85A3::8A2E:0370:7334", "2001:db8:85a3::8a2e:370:7334"),
+            (
+                "2001:0DB8:85A3::8A2E:0370:7334",
+                "2001:db8:85a3::8a2e:370:7334",
+            ),
             // IPv4-mapped IPv6 roundtrip.
             ("::ffff:192.0.2.128", "::ffff:192.0.2.128"),
             ("0:0:0:0:0:ffff:c000:0280", "::ffff:192.0.2.128"),
@@ -1243,14 +960,15 @@ mod tests {
 
         for &(input, canonical) in cases {
             let parsed = parse_ipv6(input).unwrap_or_else(|| panic!("failed to parse {input}"));
-            assert_eq!(format_ipv6(parsed), canonical, "format mismatch for {input}");
+            assert_eq!(
+                format_ipv6(parsed),
+                canonical,
+                "format mismatch for {input}"
+            );
             // Canonical form must also round-trip identically.
             let reparsed = parse_ipv6(canonical).expect("canonical must parse");
             assert_eq!(parsed, reparsed);
-            assert_eq!(
-                inet_pton(AF_INET6, input),
-                Ok(Some(ParsedAddr::V6(parsed)))
-            );
+            assert_eq!(inet_pton(AF_INET6, input), Ok(Some(ParsedAddr::V6(parsed))));
             assert_eq!(inet_ntop(AF_INET6, &parsed).as_deref(), Ok(canonical));
         }
 
@@ -1399,10 +1117,38 @@ mod tests {
 
     #[test]
     fn timeval_and_wsa_version_validation() {
-        assert_eq!(TimeVal { tv_sec: 1, tv_usec: 500_000 }.to_micros(), Ok(1_500_000));
-        assert_eq!(TimeVal { tv_sec: 0, tv_usec: 0 }.to_micros(), Ok(0));
-        assert_eq!(TimeVal { tv_sec: -1, tv_usec: 0 }.to_micros(), Err(WSAEINVAL));
-        assert_eq!(TimeVal { tv_sec: 0, tv_usec: 1_000_000 }.to_micros(), Err(WSAEINVAL));
+        assert_eq!(
+            TimeVal {
+                tv_sec: 1,
+                tv_usec: 500_000
+            }
+            .to_micros(),
+            Ok(1_500_000)
+        );
+        assert_eq!(
+            TimeVal {
+                tv_sec: 0,
+                tv_usec: 0
+            }
+            .to_micros(),
+            Ok(0)
+        );
+        assert_eq!(
+            TimeVal {
+                tv_sec: -1,
+                tv_usec: 0
+            }
+            .to_micros(),
+            Err(WSAEINVAL)
+        );
+        assert_eq!(
+            TimeVal {
+                tv_sec: 0,
+                tv_usec: 1_000_000
+            }
+            .to_micros(),
+            Err(WSAEINVAL)
+        );
 
         assert_eq!(negotiate_wsa_version(0x0202), Ok(0x0202));
         assert_eq!(negotiate_wsa_version(0x0101), Ok(0x0101));

@@ -1,0 +1,118 @@
+import buffer.{ Writer, Reply, ok, fail, unit, length, digit, store };
+import codec.{ transcode };
+import printf.{ Slot };
+import std.alloc.vec.{ Vec };
+import std.alloc.mem.{ move_bytes };
+
+fn parse_ipv4(src: Slice[u8], family: u32, dst: MutSlice[u8]) -> Reply {
+    if family != 2 { return fail(10047); }
+    let n = length(src, true);
+    var addr = [0u8; 16]; addr[0] = 2;
+    var pos = 0usize;
+    for k in 0usize..4usize {
+        if k != 0 { if unit(src, pos, true) != 46 { return fail(10022); } pos += 1; }
+        let start = pos; var value = 0u32;
+        while pos < n && digit(unit(src, pos, true)) < 10 {
+            value = value * 10 + digit(unit(src, pos, true)); pos += 1;
+            if value > 255 || (pos - start > 1 && unit(src, start, true) == 48) { return fail(10022); }
+        }
+        if pos == start { return fail(10022); }
+        addr[4 + k] = value as u8;
+    }
+    if pos < n {
+        if unit(src, pos, true) != 58 { return fail(10022); }
+        pos += 1;
+        if unit(src, pos, true) == 43 { pos += 1; }
+        if pos == n { return fail(10022); }
+        var service = 0u32;
+        while pos < n {
+            let d = digit(unit(src, pos, true));
+            if d >= 10 { return fail(10022); }
+            service = service * 10 + d; if service > 65535 { return fail(10022); }
+            pos += 1;
+        }
+        addr[2] = (service >> 8) as u8; addr[3] = (service & 255) as u8;
+    }
+    if dst.len() < 16 { return Reply { error: 10014, extra: 16, ..default }; }
+    for i in 0usize..16usize { dst[i] = addr[i]; }
+    return Reply { extra: 16, ..default };
+}
+fn numeric(op: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    if src.len() < 16 { return fail(10014); }
+    if unit(src, 0, true) != 2 { return fail(10047); }
+    let service = (src[2] as u64) * 256 + (src[3] as u64);
+    var value = Writer.new(); defer (move value).dispose();
+    if op != 3 {
+        for i in 4usize..8usize {
+            if i != 4 { value.add(46); }
+            value.number(src[i] as u64, 10, false, 0);
+        }
+    }
+    if op == 3 || (op == 1 && service != 0) {
+        if op == 1 { value.add(58); }
+        value.number(service, 10, false, 0);
+    }
+    value.add(0);
+    if value.failed { return fail(10055); }
+    let need = value.data.len();
+    let wide = op == 1;
+    if dst.len() < need * (if wide { 2usize } else { 1usize }) { return Reply { error: 10014, extra: need as u32, ..default }; }
+    var out = Writer.new();
+    transcode(inout out, value.data.as_slice(), false, wide);
+    let r = (move out).finish(dst, wide);
+    if r.error != 0 { return fail(10055); }
+    return Reply { extra: need as u32, ..default };
+}
+pub fn address(op: u32, arg: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    if op == 0 { return parse_ipv4(src, arg, dst); }
+    if op <= 3 { return numeric(op, src, dst); }
+    if op == 4 {
+        if arg == 0 { return fail(10038); }
+        return ok(0);
+    }
+    if op == 5 {
+        if arg == 0x9800000c || arg == 0x8004667e { return Reply { extra: 0, ..default }; }
+        if arg == 0x4004667f {
+            if dst.len() < 4 { return fail(10014); }
+            store(dst, 0, 0, 4); return Reply { extra: 4, ..default };
+        }
+        return fail(10045);
+    }
+    return fail(10022);
+}
+// WSABUF descriptors have already been checked and pinned. The socket callback
+// owns the source/destination address and flags, and returns a byte count.
+pub fn transfer(receive: bool, parts: Slice[Slot], ctx: usize, io: fn(usize, *mut u8, usize) -> i32 can(Block)) -> Reply can(Alloc, Block) {
+    if fn_addr(io) == 0 { return fail(10014); }
+    var total = 0usize;
+    for i in 0usize..parts.len() {
+        let span = parts[i];
+        if span.len != 0 && ptr_is_null(span.data) { return fail(10014); }
+        if !receive && span.len > 65536 - total { return fail(10040); }
+        total += min(span.len, 65536 - total);
+    }
+    var data = try Vec::[u8].filled(total, 0) else |e| return fail(10055);
+    defer (move data).dispose();
+    if !receive {
+        var offset = 0usize;
+        for i in 0usize..parts.len() {
+            let span = parts[i];
+            if span.len == 0 { continue; }
+            trust(RawPtr) { move_bytes(ptr_add(data.as_mut_ptr(), offset), span.data as *u8, span.len); }
+            offset += span.len;
+        }
+    }
+    let result = io(ctx, data.as_mut_ptr(), total);
+    if result < 0 { return ok(usize.MAX); }
+    if result as usize > total { return fail(10014); }
+    if receive {
+        var offset = 0usize;
+        for i in 0usize..parts.len() {
+            let n = min(parts[i].len, (result as usize) - offset);
+            if n == 0 { continue; }
+            trust(RawPtr) { move_bytes(parts[i].data, ptr_add(data.as_ptr(), offset), n); }
+            offset += n;
+        }
+    }
+    return Reply { extra: result as u32, ..default };
+}

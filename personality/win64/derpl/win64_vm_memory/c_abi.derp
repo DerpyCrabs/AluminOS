@@ -1,0 +1,348 @@
+import slots.{ SlabOps };
+import metadata.{ FileStat };
+import std.alloc.vec.{ LinearVec };
+import std.core.sync.{ LinearOrderedMutex };
+import std.core.storage.{ replace };
+import abi.{ Host, Reply, MemoryInfo, ok, fail, pair, INVALID, ADDRESS, OOM, BUSY, IMAGE, PRIVATE, up, normalize };
+import heap.{ placement, class_width };
+import space.{ Space };
+import sections.{ Sections, SectionSpec, window, view_mode };
+import cache.{ Cache, CacheMeta };
+
+linear struct Memory {
+    spaces: LinearVec[Space], sections: Sections, cache: Cache, serial: u64,
+}
+impl Memory {
+    fn new() -> Memory {
+        return Memory { spaces: LinearVec::[Space].new(), sections: Sections.new(), cache: Cache.new(), serial: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Memory { spaces, sections, cache, serial: _ } = move self;
+        (move spaces).dispose(); (move sections).dispose(); (move cache).dispose();
+    }
+    fn find(self, epoch: u64) -> Option[usize] {
+        for i in 0usize..self.spaces.len() { if self.spaces.at[i].epoch == epoch { return Some(i); } }
+        return None;
+    }
+}
+static STATE: LinearOrderedMutex[Memory, 1] = LinearOrderedMutex::[Memory, 1].new(Memory.new());
+
+// Contention yields ERROR_BUSY. No callback may spin waiting for a nested operation.
+fn locked(f: inout scoped fn(inout Memory) -> Reply can(Alloc)) -> Reply can(Alloc, LockLevel <= 1) {
+    return STATE.try_with::[Reply](|inout m| { return f(inout m); }) ?? fail(BUSY);
+}
+fn process(epoch: u64, f: inout scoped fn(inout Space) -> Reply can(Alloc)) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return f(inout m.spaces.at[i]);
+        });
+}
+
+@export("C")
+pub fn wvm_create(pid: u32, limit: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            if pid == 0 || m.serial == u64.MAX { return fail(INVALID); }
+            for i in 0usize..m.spaces.len() { if m.spaces.at[i].pid == pid { return fail(183); } }
+            let epoch = m.serial + 1;
+            try m.spaces.push_or_dispose(Space.new(pid, epoch, limit)) else |e| return fail(OOM);
+            m.serial = epoch;
+            return ok(epoch);
+        });
+}
+@export("C")
+pub fn wvm_retire(epoch: u64, h: Host) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            let result = m.sections.retire(h, inout m.cache, inout m.spaces.at[i]);
+            if result.error != 0 { return result; }
+            if !m.spaces.at[i].slabs.flush(h, 0, true) { return fail(BUSY); }
+            let released = m.spaces.at[i].reclaim(h, true);
+            if let Some(s) = m.spaces.swap_remove(i) { (move s).dispose(); }
+            return pair(1, released.value);
+        });
+}
+@export("C")
+pub fn wvm_shutdown() -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            if m.spaces.len() != 0 || m.cache.pending() { return fail(BUSY); }
+            let serial = m.serial;
+            let gen = m.cache.generation;
+            let meta = m.cache.meta;
+            let old = replace(inout m, Memory.new()); (move old).dispose();
+            m.serial = serial;
+            m.cache.generation = gen +% 1;
+            m.cache.meta = meta +% 1;
+            return ok(1);
+        });
+}
+@export("C")
+pub fn wvm_usage(epoch: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return pair(s.used, s.peak); });
+}
+@export("C")
+pub fn wvm_charge(epoch: u64, bytes: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| {
+            if bytes > s.limit - s.used { return fail(OOM); }
+            s.direct += bytes; s.charge(bytes); return ok(1);
+        });
+}
+@export("C")
+pub fn wvm_refund(epoch: u64, bytes: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| {
+            let amount = min(bytes, s.direct);
+            s.used -= amount; s.direct -= amount; return pair(1, amount);
+        });
+}
+@export("C")
+pub fn wvm_block(epoch: u64, kind: u32, key: u64, bytes: u64, add: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.block(kind, key, bytes, add); });
+}
+@export("C")
+pub fn wvm_budget(epoch: u64, total: u64, free: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { s.room = free - min(free, total / 4); return ok(s.room); });
+}
+@export("C")
+pub fn wvm_reclaim(epoch: u64, h: Host) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.reclaim(h, false); });
+}
+@export("C")
+pub fn wvm_scrub(epoch: u64, h: Host) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| {
+            for pass in 0usize..2usize {
+                for i in 0usize..s.regions.len() {
+                    if s.regions.at[i].cached && s.regions.at[i].dirty > 0 && s.regions.at[i].lazy == (pass == 0) {
+                        if !s.regions.at[i].scrub(h, true) { return fail(OOM); }
+                        return ok(1);
+                    }
+                }
+            }
+            return ok(0);
+        });
+}
+@export("C")
+pub fn wvm_adopt(epoch: u64, base: u64, bytes: u64, prot: u32, image: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.adopt(base, bytes, prot, if image { IMAGE } else { PRIVATE }); });
+}
+@export("C")
+pub fn wvm_virtual_alloc(epoch: u64, h: Host, address: u64, bytes: u64, flags: u32, prot: u32, cpu: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.alloc(h, address, bytes, flags, prot, cpu); });
+}
+@export("C")
+pub fn wvm_virtual_free(epoch: u64, h: Host, address: u64, bytes: u64, flags: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.free(h, address, bytes, flags); });
+}
+@export("C")
+pub fn wvm_virtual_protect(epoch: u64, h: Host, address: u64, bytes: u64, prot: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    let p = normalize(prot);
+    if p == 0 { return fail(INVALID); }
+    return process(epoch, |inout s| {
+            let result = s.change(h, address, bytes, p, true);
+            if result.error != 0 { return result; }
+            return pair(1, result.extra);
+        });
+}
+@export("C")
+pub fn wvm_virtual_query(epoch: u64, addr: u64, len: usize, inout out: MemoryInfo) -> Reply can(Alloc, LockLevel <= 1) {
+    if len < 48 { return fail(INVALID); }
+    return process(epoch, |inout s| { return s.query(addr, inout out); });
+}
+@export("C")
+pub fn wvm_fault(epoch: u64, h: Host, addr: u64, code: u32, guest: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| {
+            let i = s.find(addr) ?? return fail(ADDRESS);
+            let off = addr - s.regions.at[i].base;
+            return ok(s.regions.at[i].fault(h, off, code, guest) as u64);
+        });
+}
+@export("C")
+pub fn wvm_prefault(epoch: u64, h: Host, addr: u64, bytes: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    if bytes > u64.MAX - addr { return fail(INVALID); }
+    return process(epoch, |inout s| {
+            return s.prefault(h, addr, bytes);
+        });
+}
+@export("C")
+pub fn wvm_heap_placement(low: u64, high: u64, owners: Slice[u64], teb: u64, cls: u32) -> Reply { return placement(low, high, owners, teb, cls); }
+@export("C")
+pub fn wvm_heap_width(cls: u32) -> u64 { return class_width(cls); }
+@export("C")
+pub fn wvm_heap_alloc(epoch: u64, h: Host, n: u64, flags: u32, cpu: u32, teb: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { s.slabs.teb = teb; return s.heap_alloc(h, n, flags, cpu, 0); });
+}
+@export("C")
+pub fn wvm_heap_realloc(epoch: u64, h: Host, ptr: u64, n: u64, flags: u32, cpu: u32, teb: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { s.slabs.teb = teb; return s.heap_alloc(h, n, flags, cpu, ptr); });
+}
+@export("C")
+pub fn wvm_heap_size(epoch: u64, h: Host, ptr: u64, len: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.heap_size(h, ptr, len); });
+}
+@export("C")
+pub fn wvm_heap_free(epoch: u64, h: Host, ptr: u64, cpu: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| {
+            let result = s.heap_free(h, ptr, cpu, true);
+            if result.error == 0 { s.used -= up(result.extra, 16); }
+            return result;
+        });
+}
+@export("C")
+pub fn wvm_view_range(size: u64, off: u64, bytes: u64) -> Reply { return window(size, off, bytes); }
+@export("C")
+pub fn wvm_view_mode(grant: u32, access: u32) -> u32 { return view_mode(grant, access); }
+@export("C")
+pub fn wvm_create_file_mapping(epoch: u64, h: Host, spec: SectionSpec, name: Slice[u8], open: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.create(h, m.cache, m.spaces.at[i].pid, spec, name, open);
+        });
+}
+@export("C")
+pub fn wvm_duplicate(epoch: u64, target: u64, id: u64, rights: u32, same: bool, inherit: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6); let j = m.find(target) ?? return fail(6);
+            return m.sections.duplicate(m.spaces.at[i].pid, m.spaces.at[j].pid, id, rights, same, inherit);
+        });
+}
+@export("C")
+pub fn wvm_inherit(epoch: u64, target: u64, list: Slice[u64], all: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6); let j = m.find(target) ?? return fail(6);
+            return m.sections.inherit(m.spaces.at[i].pid, m.spaces.at[j].pid, list, all);
+        });
+}
+@export("C")
+pub fn wvm_section_flags(epoch: u64, id: u64, set: bool, inherit: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.flags(m.spaces.at[i].pid, id, set, inherit);
+        });
+}
+@export("C")
+pub fn wvm_section_query(epoch: u64, id: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.query(m.spaces.at[i].pid, id);
+        });
+}
+@export("C")
+pub fn wvm_close(epoch: u64, h: Host, id: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.close(h, m.spaces.at[i].pid, id);
+        });
+}
+@export("C")
+pub fn wvm_map_view_of_file(epoch: u64, h: Host, id: u64, access: u32, off: u64, bytes: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.map(h, m.cache, inout m.spaces.at[i], id, access, off, bytes);
+        });
+}
+@export("C")
+pub fn wvm_flush_view(epoch: u64, h: Host, addr: u64, bytes: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.flush(h, inout m.cache, inout m.spaces.at[i], addr, bytes, false);
+        });
+}
+@export("C")
+pub fn wvm_unmap_view_of_file(epoch: u64, h: Host, addr: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let i = m.find(epoch) ?? return fail(6);
+            return m.sections.flush(h, inout m.cache, inout m.spaces.at[i], addr, 0, true);
+        });
+}
+@export("C")
+pub fn wvm_cache_generation() -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return pair(m.cache.generation, m.cache.meta); });
+}
+@export("C")
+pub fn wvm_cache_stats() -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.stats(); });
+}
+@export("C")
+pub fn wvm_cache_write(key: u64, off: u64, src: Slice[u8], base: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.write(key, off, src, base); });
+}
+@export("C")
+pub fn wvm_cache_truncate(key: u64, n: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.truncate(key, n); });
+}
+@export("C")
+pub fn wvm_cache_read(key: u64, off: u64, dst: MutSlice[u8], mode: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.read(key, off, dst, mode); });
+}
+@export("C")
+pub fn wvm_cache_put(key: u64, src: Slice[u8], gen: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.put(key, src, gen); });
+}
+@export("C")
+pub fn wvm_cache_rename(src: u64, dst: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.rename(src, dst); });
+}
+@export("C")
+pub fn wvm_cache_begin(key: u64, pressure: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.begin(key, pressure); });
+}
+@export("C")
+pub fn wvm_cache_next(key: u64, ticket: u64, off: u64, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.next(key, ticket, off, dst); });
+}
+@export("C")
+pub fn wvm_cache_finish(key: u64, ticket: u64, success: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.finish(key, ticket, success); });
+}
+@export("C")
+pub fn wvm_cache_info(key: u64, plan: bool, inout out: CacheMeta) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { out = m.cache.info(key, plan); return ok(1); });
+}
+@export("C")
+pub fn wvm_path_bind(key: u64, parent: u64, name: Slice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            let r = m.cache.directory.bind(key, parent, name);
+            if r.extra != 0 { m.cache.meta = m.cache.meta +% 1; }
+            return r;
+        });
+}
+@export("C")
+pub fn wvm_path_component(key: u64, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.directory.component(key, dst); });
+}
+@export("C")
+pub fn wvm_invalidate(key: u64, tree: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { m.cache.invalidate(key, tree); return ok(1); });
+}
+@export("C")
+pub fn wvm_put_stat(key: u64, stat: FileStat, generation: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            if generation != m.cache.meta { return fail(BUSY); }
+            return m.cache.directory.put(key, stat);
+        });
+}
+@export("C")
+pub fn wvm_put_dir(key: u64, entries: Slice[FileStat], generation: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| {
+            if generation != m.cache.meta { return fail(BUSY); }
+            return m.cache.directory.list(key, entries);
+        });
+}
+@export("C")
+pub fn wvm_dir_entry(key: u64, pos: usize, inout out: FileStat) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.directory.entry(key, pos, inout out); });
+}
+@export("C")
+pub fn wvm_lookup_stat(key: u64, effective: bool, inout out: FileStat) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout m| { return m.cache.lookup(key, effective, inout out); });
+}
+
+@export("C")
+pub fn wvm_bind_slabs(epoch: u64, ops: SlabOps) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| { return s.slabs.bind(ops); });
+}
+@export("C")
+pub fn wvm_flush_teb(epoch: u64, h: Host, teb: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return process(epoch, |inout s| {
+            if !s.slabs.flush(h, teb, false) { return fail(BUSY); }
+            return ok(1);
+        });
+}

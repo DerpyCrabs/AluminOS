@@ -1,67 +1,62 @@
 // SPDX-License-Identifier: MIT
-// Build with cc preview-idle.c $(pkg-config --cflags --libs sdl3).
-#include <SDL3/SDL.h>
+#include "../camera.h"
 #include <assert.h>
+#include <time.h>
 
-static SDL_CameraSpec mode = { .format = SDL_PIXELFORMAT_YUY2, .width = 800, .height = 600 };
-static SDL_EventType termination;
-static int expected_ms, waits;
-static SDL_Window *preview_window;
+static int waits, frames, closed, destroyed, scenario;
 
-static SDL_CameraSpec **formats(SDL_CameraID id, int *count)
+uint64_t aluminos_camera_v1_next(uint64_t previous) { assert(!previous); return 42; }
+CameraMode aluminos_camera_v1_mode(uint64_t id, uint32_t i)
 {
-    assert(id == 1);
-    SDL_CameraSpec **result = SDL_malloc(sizeof(*result));
-    assert(result);
-    result[0] = &mode;
-    *count = 1;
-    return result;
+    assert(id == 42);
+    const CameraMode modes[] = {
+        {1, 800, 600, 100000}, {2, 800, 600, 1000000},
+        {2, 640, 480, 400000}, {2, 800, 600, 400000}, {0}
+    };
+    return modes[i];
 }
-
-static bool wait_for_event(SDL_Event *event, Sint32 timeout)
+uint64_t aluminos_camera_v1_open(uint64_t id, uint32_t i) { assert(id == 42 && i == 3); return 9; }
+void aluminos_camera_v1_close(uint64_t token) { assert(token == 9); ++closed; }
+uint64_t aluminos_window_v1_create(const char *title, Geometry *g)
 {
-    assert(!event && timeout == expected_ms && ++waits == 1);
-    if (!termination) return false;
-    SDL_Event queued = { .type = termination };
-    if (termination == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-        queued.window.windowID = SDL_GetWindowID(preview_window);
-    else
-        queued.cdevice.which = 1;
-    assert(SDL_PushEvent(&queued));
-    return true;
+    assert(title && g->width == 800 && g->height == 600);
+    return 17;
 }
-
-static bool camera_stop_requested(void) { return !termination && waits; }
-
-#define __aluminos__ 1
-#define SDL_GetCameraSupportedFormats formats
-#define SDL_OpenCamera(id, spec) ((SDL_Camera *)(spec))
-#define SDL_CreateWindow(title, w, h, flags) (preview_window = SDL_CreateWindow(title, w, h, SDL_WINDOW_HIDDEN))
-#define SDL_CreateRenderer(window, name) SDL_CreateRenderer(window, "software")
-#define SDL_AcquireCameraFrame(camera, timestamp) NULL
-#define SDL_CloseCamera(camera) ((void)(camera))
-#define SDL_WaitEventTimeout wait_for_event
-#include "../preview.c"
-
-static void check(int numerator, int denominator, int timeout, SDL_EventType event, bool success)
+int aluminos_window_v1_visible(uint64_t id, int visible) { assert(id == 17 && visible); return 1; }
+void aluminos_window_v1_destroy(uint64_t id) { assert(id == 17); ++destroyed; }
+int aluminos_window_v1_poll(WindowEvent *event)
 {
-    mode.framerate_numerator = numerator;
-    mode.framerate_denominator = denominator;
-    expected_ms = timeout;
-    termination = event;
-    waits = 0;
-    assert(camera_preview(1) == success);
-    assert(waits == 1);
+    static bool resized;
+    if (!resized) {
+        resized = true;
+        *event = (WindowEvent){.window = 17, .kind = WINDOW_GEOMETRY, .geometry = {0, 0, 640, 480}};
+        return 1;
+    }
+    if (waits && scenario == 0) {
+        *event = (WindowEvent){.window = 17, .kind = WINDOW_CLOSE};
+        return 1;
+    }
+    return 0;
 }
-
+int aluminos_camera_present(uint64_t token, uint64_t window, Geometry g)
+{
+    assert(token == 9 && window == 17 && (scenario || g.width == 640));
+    assert(++frames <= 2);
+    return scenario == 1 ? -1 : frames == 1;
+}
+bool camera_stop_requested(void) { return scenario == 2 && waits; }
+int nanosleep(const struct timespec *delay, struct timespec *left)
+{
+    assert(!left && delay->tv_sec == 0 && delay->tv_nsec == 32000000);
+    ++waits;
+    return 0;
+}
 int main(void)
 {
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
-    assert(SDL_Init(SDL_INIT_VIDEO));
-    check(60000, 1001, 16, SDL_EVENT_WINDOW_CLOSE_REQUESTED, true);
-    check(30, 1, 32, SDL_EVENT_CAMERA_DEVICE_REMOVED, false);
-    check(1, 1, 32, 0, true);
-    check(0, 1, 16, SDL_EVENT_CAMERA_DEVICE_DENIED, false);
-    check(2000, 1, 1, SDL_EVENT_QUIT, true);
-    SDL_Quit();
+    for (; scenario < 3; ++scenario) {
+        waits = frames = 0;
+        assert(camera_main() == (scenario == 1));
+        assert(waits == (scenario != 1));
+        assert(closed == scenario + 1 && destroyed == closed);
+    }
 }

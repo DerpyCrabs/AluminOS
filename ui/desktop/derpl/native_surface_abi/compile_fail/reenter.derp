@@ -1,0 +1,7 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ nsa_gpu_release };
+static PEER: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(0u64);
+// DL4005
+fn reenter() -> bool can(LockLevel <= 2) {
+    return PEER.with::[bool](|inout k| { return nsa_gpu_release(k, k); });
+}

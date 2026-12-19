@@ -1,0 +1,3 @@
+import loader.{ Loader };
+// DL3101
+fn abandon(own l: Loader) {}

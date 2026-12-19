@@ -1,14 +1,12 @@
-//! Counted Win32 text runs on the trusted system face. The same advances
-//! drive measurement, character spacing and actual DC output.
-#![forbid(unsafe_code)]
-use super::{draw_dc, get, put, with_gdi};
-use crate::win64_extended::copy;
-use alloc::vec::Vec;
+//! System font metrics and coverage for Win64 text runs.
+use super::{
+    Point, Present, Rect, callback, copy, draw, draw_dc, gdi, get, guest_array, kernel, put, rt,
+    win64_fn,
+};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use aluminos_font::Font;
 use aluminos_scene::Color;
-use aluminos_win64::gdi::{
-    FontInfo, OPAQUE, RECT, SurfaceTarget, colorref_to_bgra32, fill_clipped, text_anchor,
-};
+use gdi::{Glyph, INVALID, Metrics, Run};
 use spin::Once;
 
 fn face() -> Option<&'static Font> {
@@ -17,7 +15,7 @@ fn face() -> Option<&'static Font> {
 }
 
 pub(crate) fn create(height: i32) -> u64 {
-    with_gdi(|gdi| gdi.create_font(height))
+    gdi::create_font(height)
 }
 
 pub(crate) fn create_font_info(
@@ -29,27 +27,26 @@ pub(crate) fn create_font_info(
     charset: u8,
     face: &str,
 ) -> u64 {
-    let info = FontInfo {
-        weight,
-        italic,
-        underline,
-        strikeout,
-        charset,
-        ..FontInfo::new(height, face)
-    };
-    with_gdi(|gdi| gdi.create_font_with_info(info))
+    if weight == 400 && !italic && !underline && !strikeout && charset == 0 && face == "Arial" {
+        return create(height);
+    }
+    gdi::create_font_info(height, weight, italic, underline, strikeout, charset, face)
 }
 
 pub(crate) fn align(hdc: u64, align: u32) -> u32 {
-    with_gdi(|gdi| {
-        gdi.dcs
-            .get_mut(&hdc)
-            .map_or(u32::MAX, |dc| core::mem::replace(&mut dc.text_align, align))
-    })
+    gdi::set_text_align(hdc, align)
+}
+
+fn font_size(dc: u64) -> Option<u16> {
+    let px = gdi::font_size(dc);
+    (px > 0).then_some(px as u16)
 }
 
 pub(crate) fn metrics(hdc: u64) -> Option<(i32, i32, i32)> {
-    let px = with_gdi(|gdi| gdi.font_size(hdc))?;
+    let px = font_size(hdc)?;
+    if let Some(g) = aluminos_font::atlas::lookup(' ', px) {
+        return Some((g.ascent + g.descent, g.ascent, px.into()));
+    }
     let line = face()?.draw_line("", px, Color::rgba(0, 0, 0, 0), 1).ok()?;
     Some((
         line.metrics.height as i32 - 2,
@@ -58,265 +55,312 @@ pub(crate) fn metrics(hdc: u64) -> Option<(i32, i32, i32)> {
     ))
 }
 
-pub(crate) fn widths(hdc: u64, first: u32, last: u32, out: u64) -> i32 {
+fn measure(dc: u64) -> Option<Metrics> {
+    let (height, baseline, px) = metrics(dc)?;
+    Some(Metrics {
+        height,
+        baseline,
+        px,
+    })
+}
+
+fn character(font: &Font, code: u32, px: u16) -> Option<(Glyph, char)> {
+    let mut ch = char::from_u32(code).unwrap_or('?');
+    if ch.is_control() {
+        ch = ' ';
+    }
+    let [a, b, c] = font
+        .spacing(ch, px)
+        .or_else(|_| {
+            ch = '?';
+            font.spacing(ch, px)
+        })
+        .ok()?;
+    Some((
+        Glyph {
+            code,
+            id: font.glyph_index(ch).into(),
+            a,
+            b,
+            c,
+            advance: a + b + c,
+            ..Glyph::default()
+        },
+        ch,
+    ))
+}
+
+fn char_widths(dc: u64, first: u32, last: u32, out: u64, abc: bool) -> bool {
     if out == 0 || last < first || last > 0xffff {
-        return 0;
+        return false;
     }
-    let Some(font) = face() else { return 0 };
-    let Some(px) = with_gdi(|gdi| gdi.font_size(hdc)) else {
-        return 0;
+    let (Some(font), Some(px)) = (face(), font_size(dc)) else {
+        return false;
     };
+    let mut glyphs = Vec::with_capacity((last - first + 1) as usize);
     for code in first..=last {
-        let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
-        let abc = font
-            .spacing(c, px)
-            .or_else(|_| font.spacing('?', px))
-            .unwrap_or_default();
-        let Some(at) = out.checked_add(u64::from(code - first) * 12) else {
-            return 0;
+        let glyph = if abc {
+            let ch = char::from_u32(code).unwrap_or('\u{fffd}');
+            let [a, b, c] = font
+                .spacing(ch, px)
+                .or_else(|_| font.spacing('?', px))
+                .unwrap_or_default();
+            Glyph {
+                a,
+                b,
+                c,
+                ..Glyph::default()
+            }
+        } else {
+            let Some((g, _)) = character(font, code, px) else {
+                return false;
+            };
+            g
         };
-        if !put(at, abc) {
-            return 0;
-        }
+        glyphs.push(glyph);
     }
-    1
+    let mut values = vec![0; glyphs.len() * if abc { 3 } else { 1 }];
+    gdi::char_widths(&glyphs, abc, &mut values) && copy(out, &values)
+}
+
+pub(crate) fn widths(hdc: u64, first: u32, last: u32, out: u64) -> i32 {
+    i32::from(char_widths(hdc, first, last, out, true))
 }
 
 pub(crate) fn advances(hdc: u64, first: u32, last: u32, out: u64) -> u32 {
-    if first > last || last > 0xffff || out == 0 {
-        return 0;
-    }
-    let Some(px) = with_gdi(|gdi| gdi.font_size(hdc)) else {
-        return 0;
-    };
-    let Some(font) = face() else { return 0 };
-    for code in first..=last {
-        let c = char::from_u32(code).unwrap_or('?');
-        let Some((_, advance)) = character(font, c, px) else {
-            return 0;
-        };
-        let Some(at) = out.checked_add(u64::from(code - first) * 4) else {
-            return 0;
-        };
-        if !put(at, advance) {
-            return 0;
-        }
-    }
-    1
+    u32::from(char_widths(hdc, first, last, out, false))
 }
 
 pub(crate) fn indices(hdc: u64, ptr: u64, count: i32, out: u64, flags: u32) -> u32 {
-    if count < 0 || count > 65536 || out == 0 || with_gdi(|gdi| gdi.font_size(hdc)).is_none() {
-        return u32::MAX;
+    if out == 0 || font_size(hdc).is_none() {
+        return INVALID;
     }
-    let Some(font) = face() else { return u32::MAX };
-    let Some(units) = read_units(ptr, count as u32, true) else {
-        return u32::MAX;
+    let Some(font) = face() else { return INVALID };
+    let Some(units) = guest_array::<u16>(ptr, count as u32) else {
+        return INVALID;
     };
-    let ids: Vec<_> = units
+    let glyphs: Vec<_> = units
         .into_iter()
-        .map(|u| {
-            let id = char::from_u32(u.into()).map_or(0, |c| font.glyph_index(c));
-            if id == 0 && flags & 1 != 0 {
-                0xffff
-            } else {
-                id
-            }
+        .map(|u| Glyph {
+            id: char::from_u32(u.into()).map_or(0, |c| font.glyph_index(c).into()),
+            ..Glyph::default()
         })
         .collect();
-    if copy(out, &ids) {
-        count as u32
+    let mut ids = vec![0; glyphs.len()];
+    let n = gdi::glyph_indices(&glyphs, flags, &mut ids);
+    if n != INVALID && copy(out, &ids) {
+        n
     } else {
-        u32::MAX
+        INVALID
     }
 }
 
+fn indexed_glyph(font: &Font, id: u16, px: u16) -> Option<Glyph> {
+    let m = font.glyph_metrics(id, px.into()).ok()?;
+    Some(Glyph {
+        id: id.into(),
+        code: id.into(),
+        left: m.left,
+        top: m.top,
+        width: m.width as i32,
+        height: m.height as i32,
+        advance: (m.advance + 0.5) as i32,
+        ..Glyph::default()
+    })
+}
+
 pub(crate) fn outline(hdc: u64, ch: u32, fmt: u32, gm: u64, size: u32, buf: u64) -> u32 {
-    let Some(font) = face() else { return u32::MAX };
-    let Some(px) = with_gdi(|gdi| gdi.font_size(hdc)) else {
-        return u32::MAX;
+    let (Some(font), Some(px)) = (face(), font_size(hdc)) else {
+        return INVALID;
     };
     let id = if fmt & 0x80 != 0 {
         let Ok(id) = u16::try_from(ch) else {
-            return u32::MAX;
+            return INVALID;
         };
         id
     } else {
         let Some(c) = char::from_u32(ch) else {
-            return u32::MAX;
+            return INVALID;
         };
         font.glyph_index(c)
     };
-    let Ok(m) = font.glyph_metrics(id, px.into()) else {
-        return u32::MAX;
+    let Some(glyph) = indexed_glyph(font, id, px) else {
+        return INVALID;
     };
-    // Two signed 16-bit cell increments occupy the last DWORD.
-    if !put(
-        gm,
-        [
-            m.width as i32,
-            m.height as i32,
-            m.left,
-            -m.top,
-            (m.advance + 0.5) as i32,
-        ],
-    ) {
-        return u32::MAX;
+    let mut fields = [0; 20];
+    if !gdi::glyph_metrics(glyph, &mut fields) || !put(gm, fields) {
+        return INVALID;
     }
-    let mode = fmt & !0x180;
-    let levels = match mode {
-        0 => return 0,
-        1 => 1,
-        4 => 4,
-        5 => 16,
-        6 => 64,
-        _ => return u32::MAX,
+    let n = gdi::glyph_outline(glyph, fmt, &[], &mut []);
+    if buf == 0 || size == 0 || n == 0 || n == INVALID {
+        return n;
+    }
+    if size < n {
+        return INVALID;
+    }
+    let Ok(mask) = font.glyph_coverage(id, px.into(), false) else {
+        return INVALID;
     };
-    let stride = if mode == 1 {
-        m.width.div_ceil(32) * 4
+    let mut bytes = vec![0; n as usize];
+    if gdi::glyph_outline(glyph, fmt, &mask, &mut bytes) == n && copy(buf, &bytes) {
+        n
     } else {
-        m.width.div_ceil(4) * 4
-    };
-    let len = stride * m.height;
-    if buf == 0 || size == 0 || len == 0 {
-        return len as u32;
-    }
-    if (size as usize) < len {
-        return u32::MAX;
-    }
-    let Ok(coverage) = font.glyph_coverage(id, px.into(), false) else {
-        return u32::MAX;
-    };
-    let mut bytes = alloc::vec![0u8;len];
-    for (row, dst) in coverage
-        .chunks_exact(m.width)
-        .zip(bytes.chunks_exact_mut(stride))
-    {
-        for (x, &value) in row.iter().enumerate() {
-            if mode == 1 {
-                if value >= 128 {
-                    dst[x / 8] |= 0x80 >> (x % 8);
-                }
-            } else {
-                dst[x] = ((u16::from(value) * levels + 127) / 255) as u8;
-            }
-        }
-    }
-    if copy(buf, &bytes) {
-        len as u32
-    } else {
-        u32::MAX
+        INVALID
     }
 }
 
-#[derive(Clone, Copy)]
-enum Glyph {
-    Index(u16),
-    Fallback(char),
-}
-
-fn character(font: &Font, mut c: char, px: u16) -> Option<(Glyph, i32)> {
-    if c.is_control() {
-        c = ' ';
+fn decode(ptr: u64, count: u32, wide: bool, indexed: bool) -> Option<Vec<u32>> {
+    if count > 65536 {
+        return None;
     }
-    let abc = font
-        .spacing(c, px)
-        .or_else(|_| {
-            c = '?';
-            font.spacing(c, px)
-        })
-        .ok()?;
-    let id = font.glyph_index(c);
-    let glyph = if id == 0 {
-        Glyph::Fallback(c)
+    let mut codes = vec![0; count as usize];
+    let n = if wide || indexed {
+        gdi::decode_units(&guest_array(ptr, count)?, indexed, &mut codes)
     } else {
-        Glyph::Index(id)
+        gdi::decode_ansi(&guest_array(ptr, count)?, &mut codes)
     };
-    Some((glyph, abc.into_iter().sum()))
+    if n > codes.len() {
+        return None;
+    }
+    codes.truncate(n);
+    Some(codes)
 }
 
 #[derive(Default)]
-struct Run {
-    glyphs: Vec<(Glyph, i32, bool)>,
-    width: i32,
+struct Glyphs {
+    glyphs: Vec<Glyph>,
+    mask: Vec<u8>,
 }
 
-fn read_units(ptr: u64, count: u32, wide: bool) -> Option<Vec<u16>> {
-    if count > 65536 || (count != 0 && ptr == 0) {
-        return None;
+impl Glyphs {
+    fn build(codes: &[u32], m: Metrics, indexed: bool, paint: bool) -> Option<Self> {
+        let mut run = Self::default();
+        run.fill(codes, m, indexed, paint, &mut BTreeMap::new())?;
+        Some(run)
     }
-    (0..u64::from(count))
-        .map(|i| {
-            if wide {
-                get::<u16>(ptr.checked_add(i * 2)?)
+
+    fn fill(&mut self, codes: &[u32], m: Metrics, indexed: bool, paint: bool,
+            cache: &mut BTreeMap<u32, Glyph>) -> Option<()> {
+        let px = m.px as u16;
+        let run = self;
+        run.glyphs.clear();
+        for &code in codes {
+            if let Some(&g) = cache.get(&code) {
+                run.glyphs.push(g);
+                continue;
+            }
+            if !indexed && let Some(g) = char::from_u32(code).and_then(|ch| aluminos_font::atlas::lookup(ch, px)) {
+                let mut glyph = Glyph {
+                    id: g.id.into(), code, advance: g.advance,
+                    a: g.left, b: g.width, c: g.advance - g.left - g.width,
+                    ..Glyph::default()
+                };
+                if paint {
+                    glyph.left = g.left;
+                    glyph.top = g.top;
+                    glyph.width = g.width;
+                    glyph.height = g.height;
+                    glyph.offset = run.mask.len();
+                    run.mask.extend_from_slice(g.pixels);
+                }
+                cache.insert(code, glyph);
+                run.glyphs.push(glyph);
+                continue;
+            }
+            let font = face()?;
+            let mut glyph = if indexed {
+                indexed_glyph(font, code as u16, px)?
             } else {
-                Some(get::<u8>(ptr.checked_add(i)?)?.into())
+                let (mut g, ch) = character(font, code, px)?;
+                if paint && g.id == 0 {
+                    // The embedded CJK face supplies RGBA lines with a one-pixel inset.
+                    let mut utf8 = [0; 4];
+                    let frame = font
+                        .draw_line(
+                            ch.encode_utf8(&mut utf8),
+                            px,
+                            Color::rgba(255, 255, 255, 255),
+                            px as u32 * 2 + 2,
+                        )
+                        .ok()?
+                        .frame;
+                    g.left = -1;
+                    g.top = -1 - m.baseline;
+                    g.width = frame.width() as i32;
+                    g.height = frame.height() as i32;
+                    g.offset = run.mask.len();
+                    run.mask
+                        .try_reserve(g.width as usize * g.height as usize)
+                        .ok()?;
+                    for row in frame.bytes().chunks_exact(frame.stride()) {
+                        run.mask
+                            .extend(row.chunks_exact(4).take(g.width as usize).map(|p| p[3]));
+                    }
+                } else if paint {
+                    let ink = indexed_glyph(font, g.id as u16, px)?;
+                    g = Glyph {
+                        code,
+                        advance: g.advance,
+                        ..ink
+                    };
+                }
+                g
+            };
+            if paint && (indexed || glyph.id != 0) {
+                glyph.offset = run.mask.len();
+                let mask = font
+                    .glyph_coverage(glyph.id as u16, px.into(), false)
+                    .ok()?;
+                run.mask.try_reserve(mask.len()).ok()?;
+                run.mask.extend_from_slice(&mask);
             }
-        })
-        .collect()
-}
-
-fn run(hdc: u64, ptr: u64, count: u32, wide: bool, dx: u64, indexed: bool) -> Option<Run> {
-    if count > 8192 {
-        return None;
-    }
-    let px = with_gdi(|gdi| gdi.font_size(hdc))?;
-    let font = face()?;
-    let units = read_units(ptr, count, wide || indexed)?;
-    let mut run = Run::default();
-    let mut offset = 0u64;
-    let mut push = |glyph, advance, n| {
-        run.glyphs.push((glyph, run.width, false));
-        if dx == 0 {
-            run.width = run.width.checked_add(advance)?;
-        } else {
-            for i in offset..offset + n {
-                run.width = run.width.checked_add(get::<i32>(dx.checked_add(i * 4)?)?)?;
-            }
+            cache.insert(code, glyph);
+            run.glyphs.push(glyph);
         }
-        offset += n;
         Some(())
-    };
-    if indexed {
-        for id in units {
-            let m = font.glyph_metrics(id, px.into()).ok()?;
-            push(Glyph::Index(id), (m.advance + 0.5) as i32, 1)?;
-        }
-    } else {
-        for scalar in char::decode_utf16(units) {
-            let c = scalar.unwrap_or(char::REPLACEMENT_CHARACTER);
-            let (glyph, adv) = character(font, c, px)?;
-            push(glyph, adv, c.len_utf16() as u64)?;
+    }
+
+    fn run<'a>(&'a self, dx: &'a [i32]) -> Run<'a> {
+        Run {
+            glyphs: &self.glyphs,
+            mask: &self.mask,
+            dx,
         }
     }
-    Some(run)
 }
 
 pub(crate) fn extent(hdc: u64, ptr: u64, count: i32, out: u64, wide: bool) -> i32 {
-    if count < 0 || out == 0 {
+    if out == 0 || !(0..=8192).contains(&count) {
         return 0;
     }
-    let Some(text) = run(hdc, ptr, count as u32, wide, 0, false) else {
+    let Some(m) = measure(hdc) else { return 0 };
+    let Some(codes) = decode(ptr, count as u32, wide, false) else {
         return 0;
     };
-    let Some((height, ..)) = metrics(hdc) else {
+    let Some(text) = Glyphs::build(&codes, m, false, false) else {
         return 0;
     };
-    i32::from(put(out, [text.width, height]))
-}
-
-fn blend(dst: u32, src: u32, coverage: u8) -> u32 {
-    let alpha = u32::from(coverage);
-    let mut color = 0xff00_0000;
-    for shift in [0, 8, 16] {
-        let d = (dst >> shift) & 255;
-        let s = (src >> shift) & 255;
-        color |= ((s * alpha + d * (255 - alpha) + 127) / 255) << shift;
-    }
-    color
+    i32::from(put(out, gdi::text_extent(m, &text.glyphs)))
 }
 
 #[allow(clippy::too_many_arguments)]
+// One paint DC and selected font for the viewport. Glyph offsets remain
+// relative to the same coverage buffer across all visible rows.
+pub(super) fn paint_lines(dc: u64) -> impl FnMut(i32, i32, &[u16]) {
+    let metrics = measure(dc);
+    let mut codes = Vec::new();
+    let mut cache = BTreeMap::new();
+    let mut run = Glyphs::default();
+    move |x, y, line| {
+        let Some(m) = metrics else { return };
+        codes.resize(line.len(), 0);
+        let n = gdi::decode_units(line, false, &mut codes);
+        if n <= codes.len() && run.fill(&codes[..n], m, false, true, &mut cache).is_some() {
+            gdi::draw_text(dc, m, run.run(&[]), Point { x, y }, Rect::default(), 0, false);
+        }
+    }
+}
+
 pub(crate) fn out(
     hdc: u64,
     x: i32,
@@ -329,375 +373,142 @@ pub(crate) fn out(
     wide: bool,
 ) -> i32 {
     if count == 0 && flags & 2 == 0 {
-        return i32::from(with_gdi(|gdi| gdi.dcs.contains_key(&hdc)));
+        return i32::from(gdi::font_size(hdc) > 0);
     }
-    if flags & 0x2000 != 0 {
+    if count > 8192 || flags & 0x2000 != 0 {
         return 0;
     }
-    let Some(text) = run(hdc, ptr, count, wide, dx, flags & 0x10 != 0) else {
-        return 0;
-    };
     let area = if flags & 6 != 0 {
-        let Some(area) = get::<RECT>(rect) else {
-            return 0;
-        };
-        area
+        let Some(r) = get(rect) else { return 0 };
+        r
     } else {
-        RECT::default()
+        Rect::default()
     };
-    paint(hdc, &[(x, y, text)], area, flags, true)
-}
-
-fn paint(hdc: u64, lines: &[(i32, i32, Run)], area: RECT, flags: u32, aligned: bool) -> i32 {
-    let Some(font) = face() else { return 0 };
-    let Some((height, baseline, px)) = metrics(hdc) else {
+    let Some(m) = measure(hdc) else { return 0 };
+    let indexed = flags & 0x10 != 0;
+    let Some(codes) = decode(ptr, count, wide, indexed) else {
         return 0;
     };
-    draw_dc(hdc, |gdi| {
-        let Some(dc) = gdi.dcs.get(&hdc).cloned() else {
-            return false;
-        };
-        let Some(target) = gdi.dc_target(hdc) else {
-            return false;
-        };
-        let Some(surface) = gdi.surface_mut(target) else {
-            return false;
-        };
-        let Some(area) = area.offset(dc.origin.0, dc.origin.1) else {
-            return false;
-        };
-        let mut clip = RECT {
-            left: 0,
-            top: 0,
-            right: surface.width as i32,
-            bottom: surface.height as i32,
-        };
-        if flags & 4 != 0 {
-            clip.left = clip.left.max(area.left);
-            clip.top = clip.top.max(area.top);
-            clip.right = clip.right.min(area.right);
-            clip.bottom = clip.bottom.min(area.bottom);
-        }
-        if flags & 2 != 0 {
-            fill_clipped(surface, area, dc.bk_color, dc.clip.as_ref());
-        }
-        let ink = colorref_to_bgra32(dc.text_color);
-        let align = if aligned { dc.text_align } else { 0 };
-        let use_cp = align & 1 != 0;
-        let mut next_cp = dc.current_pos;
-        for &(x, y, ref text) in lines {
-            let (bx, by) = text_anchor(align, &mut next_cp, (x, y), text.width);
-            let left = bx
-                .saturating_add(dc.origin.0)
-                .saturating_sub(match align & 6 {
-                    6 => text.width / 2,
-                    2 => text.width,
-                    _ => 0,
-                });
-            let top = by
-                .saturating_add(dc.origin.1)
-                .saturating_sub(match align & 24 {
-                    24 => baseline,
-                    8 => height,
-                    _ => 0,
-                });
-            if dc.bk_mode == OPAQUE && text.width > 0 {
-                fill_clipped(
-                    surface,
-                    RECT {
-                        left: left.max(clip.left),
-                        top: top.max(clip.top),
-                        right: left.saturating_add(text.width).min(clip.right),
-                        bottom: top.saturating_add(height).min(clip.bottom),
-                    },
-                    dc.bk_color,
-                    dc.clip.as_ref(),
-                );
-            }
-            for (i, &(glyph, offset, underline)) in text.glyphs.iter().enumerate() {
-                let at = left.saturating_add(offset);
-                let mut plot = |x: i32, y: i32, alpha: u8| {
-                    if alpha != 0
-                        && x >= clip.left
-                        && x < clip.right
-                        && y >= clip.top
-                        && y < clip.bottom
-                        && dc.allows(x, y)
-                        && let Some(old) = surface.get_pixel(x, y)
-                    {
-                        surface.set_pixel(x, y, blend(old, ink, alpha));
-                    }
-                };
-                if underline {
-                    let end = text.glyphs.get(i + 1).map_or(text.width, |g| g.1);
-                    for x in at.max(clip.left)..left.saturating_add(end).min(clip.right) {
-                        plot(x, top.saturating_add(baseline + 1), 255);
-                    }
-                }
-                match glyph {
-                    Glyph::Index(id) => {
-                        let Ok(m) = font.glyph_metrics(id, px as f32) else {
-                            continue;
-                        };
-                        let gx = at.saturating_add(m.left);
-                        let gy = top.saturating_add(baseline + m.top);
-                        if m.width == 0
-                            || m.height == 0
-                            || gx >= clip.right
-                            || gy >= clip.bottom
-                            || gx.saturating_add(m.width as i32) <= clip.left
-                            || gy.saturating_add(m.height as i32) <= clip.top
-                        {
-                            continue;
-                        }
-                        let Ok(mask) = font.glyph_coverage(id, px as f32, false) else {
-                            continue;
-                        };
-                        for (row, pixels) in mask.chunks_exact(m.width).enumerate() {
-                            for (col, &alpha) in pixels.iter().enumerate() {
-                                plot(
-                                    gx.saturating_add(col as i32),
-                                    gy.saturating_add(row as i32),
-                                    alpha,
-                                );
-                            }
-                        }
-                    }
-                    Glyph::Fallback(c) => {
-                        let mut utf8 = [0; 4];
-                        let Ok(line) = font.draw_line(
-                            c.encode_utf8(&mut utf8),
-                            px as u16,
-                            Color::rgba(255, 255, 255, 255),
-                            px as u32 * 2 + 2,
-                        ) else {
-                            continue;
-                        };
-                        let frame = line.frame;
-                        for (row, pixels) in frame.bytes().chunks_exact(frame.stride()).enumerate()
-                        {
-                            for (col, p) in pixels.chunks_exact(4).enumerate() {
-                                plot(
-                                    at.saturating_add(col as i32 - 1),
-                                    top.saturating_add(row as i32 - 1),
-                                    p[3],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if use_cp && let Some(entry) = gdi.dcs.get_mut(&hdc) {
-            entry.current_pos = next_cp;
-        }
-        if let SurfaceTarget::Window(hwnd) = target {
-            gdi.bump_window_generation(hwnd);
-        }
-        true
+    let Some(text) = Glyphs::build(&codes, m, indexed, true) else {
+        return 0;
+    };
+    let Some(spacing) = guest_array(dx, if dx == 0 { 0 } else { count }) else {
+        return 0;
+    };
+    draw_dc(hdc, |_| {
+        gdi::draw_text(
+            hdc,
+            m,
+            text.run(&spacing),
+            Point { x, y },
+            area,
+            flags,
+            false,
+        )
+        .height
+            > 0
     })
 }
 
-/// Logical Windows family aliases share the system face. Keep the requested
-/// name intact for callbacks that check the enumerated LOGFONT.
 pub(crate) fn enumerate(hdc: u64, lf: u64, proc: u64, param: u64, flags: u32, teb: u64) -> i32 {
-    use crate::win64_extended::{callback, write_ansi};
-    use crate::win64_runtime::cp2077 as rt;
     if proc == 0 || flags != 0 || teb == 0 {
         return 0;
     }
     let Some(filter) = get::<[u8; 60]>(lf) else {
         return 0;
     };
-    let requested = filter[28..].split(|&b| b == 0).next().unwrap_or_default();
-    let Ok(name) = core::str::from_utf8(requested) else {
-        return 0;
-    };
-    if name.len() >= 32 || name.chars().any(char::is_control) {
-        return 0;
-    }
-    let Some((height, ascent, px)) = metrics(hdc) else {
-        return 0;
-    };
-    // ENUMLOGFONTEXA followed by NEWTEXTMETRICEXA. The callback may itself
-    // use GDI or recursively enumerate. No DC borrow survives the call.
-    let entry = rt::alloc(188 + 100, true);
+    let Some(m) = measure(hdc) else { return 0 };
+    let mut data = [0; 288];
+    let entry = rt::alloc(data.len(), true);
     if entry == 0 {
         return 0;
     }
-    let tm = entry + 188;
-    let charset = if filter[23] == 1 { 0 } else { filter[23] };
-    put(entry, -px);
-    put(entry + 16, 400i32);
-    put(entry + 23, charset);
-    put(entry + 27, 0x22u8);
-
-    write_ansi("Regular", entry + 124, 32);
-    write_ansi(
-        if charset == 204 {
-            "Cyrillic"
-        } else {
-            "Western"
-        },
-        entry + 156,
-        32,
-    );
-    put(
-        tm,
-        [
-            height,
-            ascent,
-            height - ascent,
-            (height - px).max(0),
-            0,
-            (px * 6 + 5) / 10,
-            px * 2,
-            400,
-            0,
-            96,
-            96,
-        ],
-    );
-    put(tm + 44, [32u8, 255, b'?', b' ']);
-    put(tm + 51, 0x27u8);
-    put(tm + 52, charset);
-    put(tm + 56, [0x40i32, px, height, (px * 6 + 5) / 10]);
-    let names: &[&str] = if name.is_empty() {
-        &["Arial", "Tahoma", "Segoe UI", "DejaVu Sans"]
-    } else {
-        &[name]
-    };
     let mut result = 0;
-    for name in names {
-        write_ansi(name, entry + 28, 32);
-        write_ansi(name, entry + 60, 64);
-        result = callback(proc, [entry, tm, 4, param], teb) as i32;
+    let mut index = 0;
+    while gdi::enum_font(m, &filter, index, &mut data) {
+        if !copy(entry, &data) {
+            result = 0;
+            break;
+        }
+        result = callback(proc, [entry, entry + 188, 4, param], teb) as i32;
         if result == 0 {
             break;
         }
+        index += 1;
     }
     rt::free(entry);
     result
 }
 
-pub(crate) fn draw_text(hdc: u64, ptr: u64, count: i32, rect: u64, format: u32) -> i32 {
-    const DT_SINGLELINE: u32 = 0x20;
-    const DT_WORDBREAK: u32 = 0x10;
-    const DT_NOPREFIX: u32 = 0x800;
-    const DT_CALCRECT: u32 = 0x400;
-    const DT_NOCLIP: u32 = 0x100;
-    let Some(mut area) = get::<RECT>(rect) else {
-        return 0;
-    };
-    let Some(font) = face() else { return 0 };
-    let Some((height, _, px)) = metrics(hdc) else {
-        return 0;
-    };
-    let text = if count == -1 {
-        let Some(text) = crate::win64_extended::wide(ptr) else {
-            return 0;
-        };
-        text
-    } else {
-        let Some(units) = read_units(ptr, count as u32, true) else {
-            return 0;
-        };
-        alloc::string::String::from_utf16_lossy(&units)
-    };
-    let single = format & DT_SINGLELINE != 0;
-    let wrap = !single && format & DT_WORDBREAK != 0;
-    let width = area.right.saturating_sub(area.left);
-    let mut chars = text.chars().peekable();
-    let mut lines = Vec::new();
-    let mut line = Run::default();
-    let mut space_width = 0;
-    let mut underline = false;
-    while let Some(mut c) = chars.next() {
-        if c == '\r' || c == '\n' {
-            if c == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            if !single {
-                lines.push(core::mem::take(&mut line));
-                space_width = 0;
-                underline = false;
-                continue;
-            }
-            c = ' ';
-        }
-        if c == '&' && format & DT_NOPREFIX == 0 {
-            if chars.peek() == Some(&'&') {
-                chars.next();
+fn formatted(dc: u64, ptr: u64, count: i32, rect: u64, flags: u32, wide: bool) -> i32 {
+    let Some(area) = get(rect) else { return 0 };
+    let Some(m) = measure(dc) else { return 0 };
+    let count = if count == -1 {
+        let mut n = 0u32;
+        while n < 32768 {
+            let end = if wide {
+                ptr.checked_add(u64::from(n) * 2)
+                    .and_then(get::<u16>)
+                    .map(|v| v == 0)
             } else {
-                underline = true;
-                continue;
+                ptr.checked_add(u64::from(n))
+                    .and_then(get::<u8>)
+                    .map(|v| v == 0)
+            };
+            match end {
+                Some(true) => break,
+                Some(false) => n += 1,
+                None => return 0,
             }
         }
-        let Some((glyph, adv)) = character(font, c, px as u16) else {
-            return 0;
-        };
-        if wrap && c.is_whitespace() {
-            space_width += adv;
-            continue;
-        }
-        // Measure the next word once. Whitespace at a wrap point belongs
-        // to neither line. A word wider than the rectangle stays intact.
-        if wrap && space_width > 0 && !line.glyphs.is_empty() {
-            let mut word = adv;
-            for next in chars.clone().take_while(|c| !c.is_whitespace()) {
-                if next == '&' && format & DT_NOPREFIX == 0 {
-                    continue;
-                }
-                let Some((_, w)) = character(font, next, px as u16) else {
-                    return 0;
-                };
-                word += w;
-            }
-            if line.width + space_width + word > width {
-                lines.push(core::mem::take(&mut line));
-                space_width = 0;
-            }
-        }
-        line.width += space_width;
-        space_width = 0;
-        line.glyphs.push((glyph, line.width, underline));
-        line.width += adv;
-        underline = false;
-    }
-    if !line.glyphs.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    let total = height * lines.len() as i32;
-    if format & DT_CALCRECT != 0 {
-        let max_width = lines.iter().map(|l| l.width).max().unwrap_or(0);
-        area.right = area.left.saturating_add(max_width);
-        area.bottom = area.top.saturating_add(total);
-        return if put(rect, area) { total } else { 0 };
-    }
-    let free = area.bottom.saturating_sub(area.top).saturating_sub(total);
-    let mut y = area.top.saturating_add(match format & 12 {
-        4 if single => free / 2,
-        8 if single => free,
-        _ => 0,
-    });
-    let positioned: Vec<_> = lines
-        .into_iter()
-        .map(|line| {
-            let spare = width.saturating_sub(line.width);
-            let x = area.left.saturating_add(match format & 3 {
-                1 => spare / 2,
-                2 => spare,
-                _ => 0,
-            });
-            let result = (x, y, line);
-            y = y.saturating_add(height);
-            result
-        })
-        .collect();
-    let flags = if format & DT_NOCLIP == 0 { 4 } else { 0 };
-    if paint(hdc, &positioned, area, flags, false) == 0 {
-        0
+        n
     } else {
-        total
+        count as u32
+    };
+    let Some(codes) = decode(ptr, count, wide, false) else {
+        return 0;
+    };
+    let calc = flags & 0x400 != 0;
+    let Some(text) = Glyphs::build(&codes, m, false, !calc) else {
+        return 0;
+    };
+    let render = || gdi::draw_text(dc, m, text.run(&[]), Point::default(), area, flags, true);
+    if calc {
+        let result = render();
+        if result.height > 0 && put(rect, result.area) {
+            result.height
+        } else {
+            0
+        }
+    } else {
+        draw(dc, Present::OutsidePaint, |_| render().height)
     }
+}
+
+pub(crate) fn draw_text(hdc: u64, ptr: u64, count: i32, rect: u64, format: u32) -> i32 {
+    formatted(hdc, ptr, count, rect, format, true)
+}
+
+fn text_metrics(dc: u64, ptr: u64, wide: bool) -> i32 {
+    let Some(m) = measure(dc) else { return 0 };
+    let mut bytes = [0; 60];
+    let out = &mut bytes[..if wide { 60 } else { 56 }];
+    i32::from(gdi::text_metrics(m, wide, out) && copy(ptr, out))
+}
+
+win64_fn! {
+pub(crate) fn CreateFontIndirectA(ptr: u64) -> u64 {
+    kernel(|_| get::<[u8; 60]>(ptr).map_or(0, |lf| gdi::create_font_indirect(&lf, false)))
+}
+pub(crate) fn CreateFontIndirectW(ptr: u64) -> u64 {
+    kernel(|_| get::<[u8; 92]>(ptr).map_or(0, |lf| gdi::create_font_indirect(&lf, true)))
+}
+pub(crate) fn TextOutA(dc: u64, x: i32, y: i32, ptr: u64, count: i32) -> i32 {
+    kernel(|_| out(dc, x, y, 0, 0, ptr, count as u32, 0, false))
+}
+pub(crate) fn DrawTextA(dc: u64, ptr: u64, count: i32, rect: u64, format: u32) -> i32 {
+    kernel(|_| formatted(dc, ptr, count, rect, format, false))
+}
+pub(crate) fn GetTextMetricsA(dc: u64, ptr: u64) -> i32 { kernel(|_| text_metrics(dc, ptr, false)) }
+pub(crate) fn GetTextMetricsW(dc: u64, ptr: u64) -> i32 { kernel(|_| text_metrics(dc, ptr, true)) }
 }

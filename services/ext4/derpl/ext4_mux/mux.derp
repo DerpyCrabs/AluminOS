@@ -1,0 +1,723 @@
+import common.{ Bytes, empty, UNIT, add, mul, OK, STATE, RESOURCES, BUSY, BOUNDS, READ_ONLY, UNAVAILABLE, CORRUPT, READY, PENDING, COOPERATIVE };
+import readahead.{ Range };
+import std.alloc.mem.{ alloc_typed, free_typed, copy_bytes };
+import std.alloc.vec.{ Vec };
+@export("C")
+pub const READ: u32 = 1;
+@export("C")
+pub const WRITE: u32 = 2;
+@export("C")
+pub const FLUSH: u32 = 3;
+@export("C")
+pub const FOREGROUND: u32 = 1;
+@export("C")
+pub const LANE: u32 = 2;
+@export("C")
+pub const SPECULATIVE: u32 = 3;
+@repr(C)
+pub struct Device {
+    pub sectors: u64, pub max_transfer: u32, pub depth: usize, pub read_depth: usize,
+    pub read_only: bool = false, pub flush: bool = false, pub fua: bool = false
+}
+@repr(C)
+pub struct Client {
+    pub token: u64 = 0, pub session: u64 = 0, pub file: u64 = 0, pub inode: u32 = 0
+}
+@repr(C)
+pub struct Lane {
+    pub id: u64 = 0, pub client: Client, pub start: u64 = 0, pub length: u64 = 0, pub depth: usize = 0,
+    pub foreground: bool = false, pub cancelled: bool = false, pub error: u32 = 0
+}
+fn missing(error: u32) -> Lane { return Lane { client: Client { ..default }, error: error, ..default }; }
+@repr(C)
+pub struct Request {
+    pub lane: u64 = 0, pub kind: u32 = 0, pub class: u32 = 0, pub sector: u64 = 0, pub sectors: u32 = 0,
+    pub fua: bool = false, pub data: Bytes, pub buffer: usize = 0, pub error: u32 = 0
+}
+pub fn idle(error: u32) -> Request { return Request { error: error, data: empty(), ..default }; }
+struct Node { req: Request, owner: usize, next: usize = 0 }
+fn node(id: usize) -> *mut Node { return trust(RawPtr) { id as *mut Node }; }
+fn discard(id: usize) can(Alloc) {
+    trust(RawPtr) { if (*node(id)).req.buffer == 0 { (*node(id)).req.data.release(); } free_typed::[Node](node(id)); }
+}
+struct Queue { head: usize = 0, tail: usize = 0, len: usize = 0 }
+impl Queue {
+    fn append(inout self, id: usize) {
+        trust(RawPtr) {
+            (*node(id)).next = 0;
+            if self.head == 0 { self.head = id; } else { (*node(self.tail)).next = id; }
+            self.tail = id; self.len += 1;
+        }
+    }
+    fn pop(inout self) -> usize {
+        let id = self.head;
+        if id != 0 {
+            self.head = trust(RawPtr) { (*node(id)).next };
+            if self.head == 0 { self.tail = 0; }
+            self.len -= 1;
+        }
+        return id;
+    }
+    fn clear(inout self) can(Alloc) { while self.head != 0 { discard(self.pop()); } }
+}
+struct Channel {
+    info: Lane, class: u32, outbox: Queue, inbox: Queue, flights: usize = 0, pending: bool = false
+}
+fn channel(id: usize) -> *mut Channel { return trust(RawPtr) { id as *mut Channel }; }
+fn release_channel(id: usize) can(Alloc) {
+    if id == 0 { return; }
+    trust(RawPtr) {
+        let c = channel(id);
+        (*c).outbox.clear(); (*c).inbox.clear(); free_typed::[Channel](c);
+    }
+}
+struct Block { number: u64, data: Bytes }
+const IDLE: u32 = 0;
+const DEMAND_PASS: u32 = 1;
+const FOREGROUND_PASS: u32 = 2;
+const CHECK_PRESSURE: u32 = 3;
+const AHEAD_PASS: u32 = 4;
+const META_PASS: u32 = 5;
+const COMMIT_BATCH: u32 = 6;
+struct Batch { phase: u32 = 0, step: usize = 0, offered: usize = 0, busy: bool = false, error: u32 = 0 }
+struct Mux {
+    dev: Device, lanes: Vec[usize], fg: usize = 0, next: u64 = 1, cursor: usize = 0,
+    meta: Queue, flights: usize = 0, reads: usize = 0, speculative: usize = 0, overlay: Vec[Block],
+    batch: Batch, failed: u32 = 0
+}
+fn mux(h: *mut u8) -> *mut Mux { return trust(RawPtr) { h as *mut Mux }; }
+pub linear struct MuxOwner { address: usize }
+impl MuxOwner {
+    fn create(dev: Device) -> MuxOwner can(Alloc) {
+        let p = alloc_typed::[Mux](1);
+        if p as usize != 0 {
+            trust(RawPtr) { *p = Mux { dev: dev, lanes: Vec::[usize].new(), overlay: Vec::[Block].new(), meta: Queue { ..default }, batch: Batch { ..default }, ..default }; }
+        }
+        return MuxOwner { address: p as usize };
+    }
+    fn publish(own self) -> *mut u8 {
+        let MuxOwner { address } = move self;
+        return trust(RawPtr) { address as *mut u8 };
+    }
+    fn dispose(own self) can(Alloc) {
+        let MuxOwner { address } = move self;
+        if address == 0 { return; }
+        trust(RawPtr) {
+            let p = address as *mut Mux;
+            (*p).meta.clear();
+            while (*p).flights != 0 {
+                let id = (*p).flights; (*p).flights = (*node(id)).next; discard(id);
+            }
+            release_channel((*p).fg);
+            for id in (*p).lanes.as_slice() { release_channel(id); }
+            for b in (*p).overlay.as_slice() { b.data.release(); }
+            let Mux { dev: _, lanes, fg: _, next: _, cursor: _, meta: _, flights: _, reads: _, speculative: _, overlay, batch: _, failed: _ } = move *p;
+            (move lanes).dispose(); (move overlay).dispose(); free_typed::[Mux](p);
+        }
+    }
+}
+// Single device owner. Only mailbox handles may be shared concurrently.
+// Destroy exclusively, after retiring or quarantining outstanding device I/O.
+@export("C")
+pub fn e4m_mux_new(dev: Device) -> *mut u8 can(Alloc) {
+    let owner = MuxOwner.create(dev); return (move owner).publish();
+}
+@export("C")
+pub fn e4m_mux_destroy(h: *mut u8) can(Alloc) {
+    let owner = MuxOwner { address: h as usize }; (move owner).dispose();
+}
+fn locate(p: *mut Mux, id: u64) -> usize {
+    if id == 0 || p as usize == 0 { return 0; }
+    trust(RawPtr) {
+        if (*p).fg != 0 && (*channel((*p).fg)).info.id == id { return (*p).fg; }
+        for c in (*p).lanes.as_slice() { if (*channel(c)).info.id == id { return c; } }
+    }
+    return 0;
+}
+fn spec_cap(q: usize) -> usize {
+    if q >= 64 { return 48; }
+    if q >= 32 { return 24; }
+    if q >= 16 { return 12; }
+    if q >= 4 { return 2; }
+    return 1;
+}
+fn create(p: *mut Mux, client: Client, fg: bool, start: u64, len: u64) -> Lane can(Alloc) {
+    trust(RawPtr) {
+        if (*p).next == 0 { return missing(RESOURCES); }
+        let c = alloc_typed::[Channel](1);
+        if c as usize == 0 { return missing(RESOURCES); }
+        let d = (*p).dev;
+        let depth = if fg { min(64usize, d.depth) } else { min(16usize, d.read_depth) };
+        let info = Lane { id: (*p).next, client: client, foreground: fg, start: start, length: len, depth: max(depth, 1usize), ..default };
+        let class = if !fg && client.token == 0 { SPECULATIVE } else { 0u32 };
+        *c = Channel { info: info, class: class, outbox: Queue { ..default }, inbox: Queue { ..default }, ..default };
+        if fg { (*p).fg = c as usize; }
+        else {
+            try (*p).lanes.push(c as usize) else |err| { free_typed::[Channel](c); return missing(RESOURCES); }
+        }
+        (*p).next = (*p).next +% 1;
+        return info;
+    }
+}
+@export("C")
+pub fn e4m_open(h: *mut u8, client: Client, foreground: bool) -> Lane can(Alloc) {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).failed != 0 || (*p).batch.phase != IDLE { return missing(STATE); }
+        if foreground {
+            if (*p).fg != 0 { return missing(STATE); }
+        } else {
+            if client.token == 0 { return missing(STATE); }
+            var count = 0usize;
+            for id in (*p).lanes.as_slice() { if (*channel(id)).info.client.token != 0 { count += 1; } }
+            if count >= 8 { return missing(BUSY); }
+        }
+        return create(p, client, foreground, 0, 0);
+    }
+}
+fn covered(p: *mut Mux, inode: u32, start: u64, len: u64) -> bool {
+    trust(RawPtr) {
+        for id in (*p).lanes.as_slice() {
+            let l = (*channel(id)).info;
+            if !l.cancelled && l.client.token == 0 && l.client.inode == inode && l.start <= start && add(l.start, l.length) >= add(start, len) { return true; }
+        }
+    }
+    return false;
+}
+@repr(C)
+pub struct Ahead { pub lane: Lane, pub remaining: Range, pub retained: bool = false }
+// Each returned lane needs a snapshot. On a failed snapshot close that
+// lane and stop. A covered chunk is retained without starting another read.
+@export("C")
+pub fn e4m_ahead(h: *mut u8, demand: u64, tail: Range) -> Ahead can(Alloc) {
+    let p = mux(h);
+    let id = locate(p, demand);
+    var result = Ahead { lane: missing(OK), remaining: Range { ..default }, ..default };
+    trust(RawPtr) {
+        if id == 0 || (*p).batch.phase != IDLE || (*p).failed != 0 { result.lane.error = STATE; return result; }
+        var client = (*channel(id)).info.client;
+        if client.token == 0 || (*channel(id)).info.foreground { result.lane.error = STATE; return result; }
+        client.token = 0;
+        var start = tail.start; var rem = min(tail.len, 16 * UNIT);
+        if rem == 0 { return result; }
+        if covered(p, client.inode, start, rem) { result.retained = true; return result; }
+        var unique = [0u32; 8]; var n = 0usize; var active = 0usize; var same = 0usize;
+        for c in (*p).lanes.as_slice() {
+            let l = (*channel(c)).info;
+            if l.cancelled { continue; }
+            if l.client.token == 0 { active += 1; if l.client.inode == client.inode { same += 1; } }
+            var known = false;
+            for j in 0usize..n { if unique[j] == l.client.inode { known = true; break; } }
+            if !known && n < 8 { unique[n] = l.client.inode; n += 1; }
+        }
+        let cap = spec_cap((*p).dev.read_depth);
+        if active >= cap || same >= min(cap, max(12usize, cap / max(n, 1usize))) { return result; }
+        while rem > 0 {
+            let len = min(rem, UNIT - start % UNIT);
+            if !covered(p, client.inode, start, len) {
+                result.lane = create(p, client, false, start, len);
+                if result.lane.id != 0 { result.remaining = Range { start: add(start, len), len: rem - len }; }
+                return result;
+            }
+            result.retained = true;
+            start = add(start, len); rem -= len;
+        }
+        return result;
+    }
+}
+fn remove_lane(p: *mut Mux, i: usize) can(Alloc) {
+    trust(RawPtr) {
+        let id = (*p).lanes.remove(i) ?? return;
+        release_channel(id);
+        if (*p).cursor >= (*p).lanes.len() { (*p).cursor = 0; }
+    }
+}
+@export("C")
+pub fn e4m_close(h: *mut u8, lane: u64) -> u32 can(Alloc) {
+    let p = mux(h); let id = locate(p, lane);
+    trust(RawPtr) {
+        if id == 0 || (*p).batch.phase != IDLE { return STATE; }
+        if (*channel(id)).flights != 0 {
+            if id == (*p).fg { (*p).failed = STATE; return STATE; }
+            return BUSY;
+        }
+        if id == (*p).fg { release_channel(id); (*p).fg = 0; return OK; }
+        for i in 0usize..(*p).lanes.len() { if (*p).lanes.at[i] == id { remove_lane(p, i); return OK; } }
+        return STATE;
+    }
+}
+@export("C")
+pub fn e4m_cancel(h: *mut u8, inode: u32, all: bool) -> u32 can(Alloc) {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).batch.phase != IDLE { return STATE; }
+        if all { (*p).meta.clear(); (*p).cursor = 0; }
+        var i = (*p).lanes.len();
+        while i != 0 {
+            i -= 1;
+            let c = channel((*p).lanes.at[i]);
+            if (*c).info.client.token != 0 || (!all && (*c).info.client.inode != inode) { continue; }
+            if (*c).flights == 0 { remove_lane(p, i); }
+            else { (*c).info.cancelled = true; (*c).outbox.clear(); }
+        }
+    }
+    return OK;
+}
+// Iterate a single advance pass in descending index order, demand before
+// background. Closing the current lane leaves all lower indices valid.
+@export("C")
+pub fn e4m_lane(h: *mut u8, index: usize) -> Lane {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || index >= (*p).lanes.len() { return missing(STATE); }
+        return (*channel((*p).lanes.at[index])).info;
+    }
+}
+@repr(C)
+pub struct MuxState {
+    pub count: usize = 0, pub demand: bool = false, pub background: bool = false, pub inode: bool = false,
+    pub file: bool = false, pub polling: bool = false, pub activate: bool = false, pub release: bool = false, pub error: u32 = 0
+}
+@export("C")
+pub fn e4m_mux_state(h: *mut u8, client: Client) -> MuxState {
+    let p = mux(h);
+    if p as usize == 0 { return MuxState { error: STATE, ..default }; }
+    trust(RawPtr) {
+        var s = MuxState { count: (*p).lanes.len(), error: (*p).failed, polling: (*p).flights != 0, background: (*p).meta.len != 0, ..default };
+        for id in (*p).lanes.as_slice() {
+            let c = (*channel(id)).info.client;
+            if c.token == 0 { s.background = true; continue; }
+            s.demand = true;
+            if c.inode == client.inode { s.inode = true; }
+            if c.session == client.session && c.file == client.file { s.file = true; }
+        }
+        var f = (*p).flights;
+        while f != 0 {
+            if (*node(f)).owner == 0 { s.background = true; break; }
+            f = (*node(f)).next;
+        }
+        s.activate = s.error == 0 && (*p).fg == 0 && s.count == 0 && !s.polling && (*p).batch.phase == IDLE;
+        s.release = s.activate && !s.background;
+        return s;
+    }
+}
+fn lower(p: *mut Mux, block: u64) -> usize {
+    trust(RawPtr) {
+        var lo = 0usize; var hi = (*p).overlay.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (*p).overlay.at[mid].number < block { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+}
+@export("C")
+pub fn e4m_overlay(h: *mut u8, block: u64, data: Bytes) -> u32 can(Alloc) {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).batch.phase != IDLE { return STATE; }
+        if data.len == 0 {
+            for b in (*p).overlay.as_slice() { b.data.release(); }
+            (*p).overlay.clear(); return OK;
+        }
+        if data.len != 4096 || !data.valid() { return BOUNDS; }
+        let bytes = data.copy();
+        if bytes.ptr as usize == 0 { return RESOURCES; }
+        let i = lower(p, block);
+        let b = Block { number: block, data: bytes };
+        let end = (*p).overlay.len();
+        if i < end && (*p).overlay.at[i].number == block {
+            (*p).overlay.at[i].data.release(); (*p).overlay.at[i] = b;
+        } else {
+            try (*p).overlay.push(b) else |err| { bytes.release(); return RESOURCES; }
+            var j = end;
+            while j > i { (*p).overlay.at[j] = (*p).overlay.at[j - 1]; j -= 1; }
+            (*p).overlay.at[i] = b;
+        }
+    }
+    return OK;
+}
+fn hits(p: *mut Mux, r: Request) -> bool {
+    let i = lower(p, r.sector / 8);
+    let last = (r.sector + (r.sectors as u64) - 1) / 8;
+    return trust(RawPtr) { i < (*p).overlay.len() && (*p).overlay.at[i].number <= last };
+}
+fn patch(p: *mut Mux, sector: u64, buffer: Bytes) {
+    let start = mul(sector, 512); let end = add(start, buffer.len as u64);
+    trust(RawPtr) {
+        for i in lower(p, sector / 8)..(*p).overlay.len() {
+            let b = (*p).overlay.at[i];
+            let base = mul(b.number, 4096);
+            if base >= end { break; }
+            let a = max(base, start); let z = min(end, add(base, 4096));
+            if a < z {
+                copy_bytes(ptr_add(buffer.ptr as usize as *mut u8, (a - start) as usize), ptr_add(b.data.ptr, (a - base) as usize), (z - a) as usize);
+            }
+        }
+    }
+}
+fn overlaps(a: Request, b: Request) -> bool {
+    return a.sector < b.sector + (b.sectors as u64) && b.sector < a.sector + (a.sectors as u64);
+}
+fn allowed(p: *mut Mux, r: Request) -> bool {
+    trust(RawPtr) {
+        var id = (*p).flights;
+        while id != 0 {
+            let f = (*node(id)).req;
+            if r.kind == FLUSH || f.kind == FLUSH {
+                if r.kind != READ && f.kind != READ { return false; }
+            } else if overlaps(r, f) { return false; }
+            id = (*node(id)).next;
+        }
+    }
+    return true;
+}
+fn runnable(p: *mut Mux, q: Queue) -> bool {
+    return q.head != 0 && allowed(p, trust(RawPtr) { (*node(q.head)).req });
+}
+fn unsent(p: *mut Mux) -> bool {
+    trust(RawPtr) {
+        for id in (*p).lanes.as_slice() {
+            let c = channel(id);
+            if (*c).info.client.token == 0 || (*c).info.cancelled || (*c).outbox.head == 0 { continue; }
+            if (*p).dev.read_depth < 16 || runnable(p, (*c).outbox) { return true; }
+        }
+    }
+    return false;
+}
+@export("C")
+pub fn e4m_channel(h: *mut u8, lane: u64, class: u32, pending: bool) -> u32 {
+    let id = locate(mux(h), lane);
+    if id == 0 || class > SPECULATIVE { return STATE; }
+    trust(RawPtr) { (*channel(id)).class = class; (*channel(id)).pending = pending; }
+    return OK;
+}
+@export("C")
+pub fn e4m_channel_ready(h: *mut u8, lane: u64) -> u32 {
+    let id = locate(mux(h), lane);
+    if id == 0 { return STATE; }
+    trust(RawPtr) {
+        let c = channel(id);
+        if (*c).info.error != 0 { return (*c).info.error; }
+        return if (*c).outbox.head != 0 || (*c).inbox.head != 0 { OK } else { BUSY };
+    }
+}
+// Lane zero is a best-effort metadata read. Ordinary writes take a copy
+// immediately. For shared writes a nonzero buffer key pins the caller's
+// bytes from enqueue until acceptance, terminal error or lane teardown.
+// The device borrows the submission view only until its result.
+@export("C")
+pub fn e4m_enqueue(h: *mut u8, input: Request) -> u32 can(Alloc) {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).batch.phase != IDLE { return STATE; }
+        let d = (*p).dev;
+        let owner = locate(p, input.lane);
+        let c = channel(owner);
+        let meta = input.lane == 0;
+        var r = input;
+        r.error = 0; r.data = empty(); r.buffer = 0;
+        if meta {
+            if (*p).failed != 0 || r.kind != READ { return STATE; }
+            r.class = SPECULATIVE;
+        } else {
+            if owner == 0 || (*c).info.cancelled { return STATE; }
+            if r.fua && (r.kind != WRITE || !d.fua || !(*c).info.foreground) { return UNAVAILABLE; }
+            if (*c).info.error != 0 { return (*c).info.error; }
+            r.class = (*c).class;
+        }
+        if r.kind == FLUSH {
+            if !d.flush || !(*c).info.foreground { return UNAVAILABLE; }
+            r.sector = 0; r.sectors = 0;
+        } else {
+            if r.kind == WRITE {
+                if d.read_only { return READ_ONLY; }
+                if !input.data.valid() || input.data.len % 512 != 0 || input.data.len / 512 > u32.MAX as usize { return BOUNDS; }
+                r.sectors = (input.data.len / 512) as u32;
+            } else if r.kind != READ { return STATE; }
+            if r.sectors == 0 || r.sectors > d.max_transfer || r.sector > d.sectors || (r.sectors as u64) > d.sectors - r.sector { return BOUNDS; }
+        }
+        if meta {
+            r.fua = false;
+            if hits(p, r) || !allowed(p, r) { return BUSY; }
+            var q = (*p).meta.head;
+            while q != 0 {
+                if overlaps(r, (*node(q)).req) { return BUSY; }
+                q = (*node(q)).next;
+            }
+        } else if (*c).outbox.len + (*c).flights >= (*c).info.depth { return BUSY; }
+        let n = alloc_typed::[Node](1);
+        if n as usize == 0 { return RESOURCES; }
+        if r.kind == WRITE {
+            r.buffer = input.buffer;
+            r.data = if r.buffer == 0 { input.data.copy() } else { input.data };
+            if r.data.ptr as usize == 0 { free_typed::[Node](n); return RESOURCES; }
+        }
+        * n = Node { req: r, owner: owner, ..default };
+        if meta {
+            if (*p).meta.len >= 8 { discard((*p).meta.pop()); }
+            (*p).meta.append(n as usize);
+        } else {
+            (*c).outbox.append(n as usize); (*c).pending = true;
+        }
+        return OK;
+    }
+}
+fn background(id: usize) -> bool {
+    return id == 0 || trust(RawPtr) { !(*channel(id)).info.foreground && (*channel(id)).info.client.token == 0 };
+}
+fn dequeue(p: *mut Mux, id: usize) -> usize {
+    trust(RawPtr) {
+        if id == 0 { return (*p).meta.pop(); }
+        return (*channel(id)).outbox.pop();
+    }
+}
+fn submitted(p: *mut Mux, result: u32) can(Alloc) {
+    trust(RawPtr) {
+        let id = (*p).batch.offered;
+        (*p).batch.offered = 0;
+        let n = node(id); let owner = (*n).owner;
+        if result == BUSY {
+            if (*p).batch.phase == DEMAND_PASS { (*p).batch.busy = true; }
+            if (*p).batch.phase == FOREGROUND_PASS { (*p).batch.phase = CHECK_PRESSURE; }
+            if (*p).batch.phase == META_PASS { (*p).batch.phase = COMMIT_BATCH; }
+            return;
+        }
+        let _ = dequeue(p, owner);
+        if result != OK {
+            discard(id);
+            if owner != 0 {
+                (*channel(owner)).info.error = result; (*p).failed = result;
+                (*p).batch.error = result;
+            }
+            (*p).batch.phase = COMMIT_BATCH;
+            return;
+        }
+        if (*n).req.buffer == 0 { (*n).req.data.release(); }
+        (*n).req.data = empty(); (*n).req.buffer = 0;
+        if owner != 0 { (*channel(owner)).flights += 1; }
+        if background(owner) { (*p).speculative += 1; }
+        if (*n).req.kind == READ { (*p).reads += 1; }
+        (*n).next = (*p).flights; (*p).flights = id;
+    }
+}
+fn room(p: *mut Mux) -> bool {
+    return trust(RawPtr) { (*p).reads < (*p).dev.read_depth && (*p).speculative < spec_cap((*p).dev.read_depth) };
+}
+// Select one eligible head. Demand advances once per lane per batch,
+// foreground drains until blocked, then speculative lanes and metadata.
+fn choose(p: *mut Mux) -> usize {
+    trust(RawPtr) {
+        let count = (*p).lanes.len();
+        if (*p).batch.phase == DEMAND_PASS {
+            while (*p).batch.step < count {
+                if (*p).reads >= (*p).dev.read_depth { (*p).batch.busy = true; break; }
+                let i = ((*p).cursor + (*p).batch.step) % count;
+                (*p).batch.step += 1;
+                let c = channel((*p).lanes.at[i]);
+                if (*c).info.client.token != 0 && !(*c).info.cancelled && runnable(p, (*c).outbox) { return (*c).outbox.head; }
+            }
+            if count != 0 { (*p).cursor = ((*p).cursor + 1) % count; }
+            (*p).batch.phase = FOREGROUND_PASS;
+        }
+        if (*p).batch.phase == FOREGROUND_PASS {
+            let fg = channel((*p).fg);
+            if (*p).fg != 0 && runnable(p, (*fg).outbox) { return (*fg).outbox.head; }
+            (*p).batch.phase = CHECK_PRESSURE;
+        }
+        if (*p).batch.phase == CHECK_PRESSURE {
+            if (*p).batch.busy || unsent(p) { return 0; }
+            (*p).batch.phase = AHEAD_PASS; (*p).batch.step = 0;
+        }
+        if (*p).batch.phase == AHEAD_PASS {
+            while (*p).batch.step < count && room(p) {
+                let c = channel((*p).lanes.at[(*p).batch.step]); (*p).batch.step += 1;
+                if (*c).info.client.token == 0 && !(*c).info.cancelled && runnable(p, (*c).outbox) { return (*c).outbox.head; }
+            }
+            (*p).batch.phase = META_PASS;
+        }
+        if (*p).batch.phase == META_PASS && room(p) && runnable(p, (*p).meta) { return (*p).meta.head; }
+        return 0;
+    }
+}
+// Begin the device batch, call with OK, then pass the result of each
+// offered request. A zero kind ends submission, including on failure.
+// Commit the device batch exactly once and pass its result to e4m_commit.
+@export("C")
+pub fn e4m_next(h: *mut u8, result: u32) -> Request can(Alloc) {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 { return idle(STATE); }
+        if (*p).batch.phase == IDLE {
+            if (*p).failed != 0 { return idle((*p).failed); }
+            if result != OK { return idle(STATE); }
+            (*p).batch.phase = DEMAND_PASS;
+        } else {
+            if (*p).batch.offered == 0 { return idle(STATE); }
+            submitted(p, result);
+        }
+        loop {
+            let id = choose(p);
+            if id == 0 { (*p).batch.phase = COMMIT_BATCH; return idle((*p).batch.error); }
+            let n = node(id); let r = (*n).req;
+            if (*n).owner != 0 && r.kind == READ && (r.sector % 8) + (r.sectors as u64) <= 8 && hits(p, r) {
+                let b = (*p).overlay.at[lower(p, r.sector / 8)];
+                let bytes = b.data.part(((r.sector % 8) as usize) * 512, (r.sectors as usize) * 512).copy();
+                let _ = dequeue(p, (*n).owner);
+                if bytes.ptr as usize == 0 {
+                    discard(id); (*p).batch.phase = COMMIT_BATCH; (*p).batch.error = RESOURCES; return idle(RESOURCES);
+                }
+                (*n).req.data = bytes; (*channel((*n).owner)).inbox.append(id);
+                continue;
+            }
+            (*p).batch.offered = id;
+            return r;
+        }
+    }
+}
+@export("C")
+pub fn e4m_commit(h: *mut u8, result: u32) -> u32 {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).batch.phase != COMMIT_BATCH { return STATE; }
+        let failure = (*p).batch.error;
+        (*p).batch = Batch { ..default };
+        if failure != OK { return failure; }
+        if result != OK { (*p).failed = result; }
+        return result;
+    }
+}
+@repr(C)
+pub struct Route { pub error: u32 = 0, pub source: u32 = 0, pub lane: u64 = 0, pub retired: bool = false, pub retained: bool = false }
+fn matches(r: Request, done: Request) -> bool {
+    if r.kind != done.kind { return false; }
+    if r.kind == FLUSH { return true; }
+    if r.sector != done.sector { return false; }
+    if r.kind == WRITE { return r.sectors == done.sectors; }
+    return done.data.valid() && done.data.len == (r.sectors as usize) * 512;
+}
+@export("C")
+pub fn e4m_fail(h: *mut u8, error: u32) {
+    let p = mux(h);
+    trust(RawPtr) { if p as usize != 0 && (*p).failed == 0 { (*p).failed = error; } }
+}
+// Deliver one device poll. A null result is represented by kind zero.
+// A read allocation failure leaves the flight intact for retry with the
+// same completion. A nonzero buffer key allows unmodified reads to stay
+// in the caller's immutable backing. Keep that backing until poll or
+// lane teardown only if retained is true. No borrowed read pointer is saved.
+// Cancelled lanes retire only after their last flight.
+@export("C")
+pub fn e4m_complete(h: *mut u8, done: Request) -> Route can(Alloc) {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).batch.phase != IDLE { return Route { error: STATE, ..default }; }
+        if done.error != OK { e4m_fail(h, done.error); }
+        if (*p).failed != 0 { return Route { error: (*p).failed, ..default }; }
+        if done.kind == 0 { return Route { ..default }; }
+        var link = raw_mut(inout (*p).flights);
+        while *link != 0 && !matches((*node(*link)).req, done) { link = raw_mut(inout (*node(*link)).next); }
+        if *link == 0 { (*p).failed = CORRUPT; return Route { error: CORRUPT, ..default }; }
+        let id = *link; let n = node(id); let owner = (*n).owner; let c = channel(owner);
+        if done.kind == READ && owner != 0 && !(*c).info.cancelled {
+            let changed = hits(p, (*n).req);
+            if done.buffer != 0 && !changed { (*n).req.buffer = done.buffer; }
+            else {
+                let buffer = done.data.copy();
+                if buffer.ptr as usize == 0 { return Route { error: RESOURCES, ..default }; }
+                if changed { patch(p, done.sector, buffer); }
+                (*n).req.data = buffer;
+            }
+        }
+        * link = (*n).next;
+        if done.kind == READ { (*p).reads -= 1; }
+        if background(owner) { (*p).speculative -= 1; }
+        var result = Route { source: LANE, lane: (*n).req.lane, retained: (*n).req.buffer != 0, ..default };
+        if owner == 0 { discard(id); return result; }
+        (*c).flights -= 1;
+        if (*c).info.foreground { result.source = FOREGROUND; }
+        if (*c).info.cancelled {
+            discard(id);
+            if (*c).flights == 0 { let _ = e4m_close(h, result.lane); result.retired = true; }
+        } else { (*c).inbox.append(id); }
+        return result;
+    }
+}
+// Only a read with buffer zero transfers data. Release once after use,
+// independently of lane and mux lifetime. Submission views are borrowed.
+@export("C")
+pub fn e4m_poll(h: *mut u8, lane: u64) -> Request can(Alloc) {
+    let id = locate(mux(h), lane);
+    if id == 0 { return idle(STATE); }
+    trust(RawPtr) {
+        let c = channel(id);
+        if (*c).info.error != 0 { return idle((*c).info.error); }
+        let n = node((*c).inbox.pop());
+        if n as usize == 0 { return idle(OK); }
+        let r = (*n).req; free_typed::[Node](n); return r;
+    }
+}
+@export("C")
+pub fn e4m_release(data: Bytes) can(Alloc) { data.release(); }
+@repr(C)
+pub struct Progress { pub state: u32 = 0, pub error: u32 = 0, pub arm: bool = false }
+@export("C")
+pub fn e4m_wait(ready: bool, error: u32) -> Progress {
+    if error == UNAVAILABLE { return Progress { state: COOPERATIVE, ..default }; }
+    return Progress { state: if ready { READY } else { PENDING }, error: error, ..default };
+}
+// If arm is set, call device.prepare_wait and classify it with e4m_wait.
+// Never park on this intermediate indication alone.
+@export("C")
+pub fn e4m_progress(h: *mut u8) -> Progress {
+    let p = mux(h);
+    let ready = Progress { state: READY, ..default };
+    trust(RawPtr) {
+        if p as usize == 0 || (*p).failed != 0 { return Progress { error: STATE, ..default }; }
+        if (*p).fg != 0 {
+            let c = channel((*p).fg);
+            if (*c).inbox.head != 0 || runnable(p, (*c).outbox) || ((*c).flights == 0 && (*c).outbox.head == 0) { return ready; }
+        }
+        for id in (*p).lanes.as_slice() {
+            let c = channel(id);
+            if (*c).info.cancelled { continue; }
+            if (*c).inbox.head != 0 || !(*c).pending || ((*c).flights == 0 && (*c).outbox.head == 0) { return ready; }
+        }
+        if (*p).reads < (*p).dev.read_depth {
+            let spec = !unsent(p) && room(p);
+            for id in (*p).lanes.as_slice() {
+                let c = channel(id);
+                if (*c).info.cancelled || ((*c).info.client.token == 0 && !spec) { continue; }
+                if runnable(p, (*c).outbox) { return ready; }
+            }
+            if spec && runnable(p, (*p).meta) { return ready; }
+        }
+        if (*p).flights == 0 { return ready; }
+        return Progress { arm: true, state: PENDING, ..default };
+    }
+}
+
+@repr(C)
+pub struct Advance { pub lane: Lane, pub cursor: usize = 0, pub background: bool = false }
+// Start with cursor usize.MAX and background false. Pass back the returned
+// cursor and phase after one nested reader poll. Stop at a demand result
+// or a zero lane ID. A completed lane can be closed before continuing.
+@export("C")
+pub fn e4m_advance(h: *mut u8, cursor: usize, background_pass: bool) -> Advance {
+    let p = mux(h);
+    trust(RawPtr) {
+        if p as usize == 0 { return Advance { lane: missing(STATE), ..default }; }
+        if (*p).failed != 0 { return Advance { lane: missing((*p).failed), ..default }; }
+        var i = min(cursor, (*p).lanes.len());
+        var bg = background_pass;
+        loop {
+            while i != 0 {
+                i -= 1;
+                let lane = (*channel((*p).lanes.at[i])).info;
+                if !lane.cancelled && (lane.client.token == 0) == bg { return Advance { lane: lane, cursor: i, background: bg }; }
+            }
+            if bg { return Advance { lane: missing(OK), ..default }; }
+            i = (*p).lanes.len(); bg = true;
+        }
+    }
+}

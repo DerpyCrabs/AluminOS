@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Owned system text rasterization; no editor, IME, clipboard or window policy.
 extern crate alloc;
+pub mod atlas;
 use alloc::vec::Vec;
 use aluminos_scene::{Color, Frame, Rect};
 use core::ops::Range;

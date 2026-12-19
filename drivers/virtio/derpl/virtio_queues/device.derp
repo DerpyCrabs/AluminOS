@@ -1,0 +1,318 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import layout.{ index, OK, BUSY, INVALID, STATUS, QUEUE, CONFIG, BACKEND };
+import pci.{ VqIo, done, minimum };
+import handshake.{ Bus, Binding, VqCommand, new_bus, launch, resume, DISCOVER, INITIALIZE, SIZE, CONFIGURE, FINISH, RESET, FAIL, ROUTE, NOTIFY, HEALTH, INPUT_CONFIG };
+import ring.{ close, state, quarantine, reserve, receipt };
+import jobs.{ Work, idle, VqJob, VqSelection, VqReply, VqDone, select_job, finish_job, result_code, rejected, empty_poll };
+
+const NEW: u32 = 1u32;
+const FOUND: u32 = 2u32;
+const NEGOTIATED: u32 = 3u32;
+const LIVE: u32 = 4u32;
+const FAILED: u32 = 5u32;
+const QUIET: u32 = 6u32;
+
+pub linear struct DeviceOwner { id: u64 }
+pub linear struct Lifecycle { owner: DeviceOwner, phase: u32 }
+enum Life { Empty, Held(Lifecycle) }
+linear struct Device { life: Life, work: Work, serial: u64 = 0u64, bus: Bus }
+
+fn blank() -> Device {
+    return Device { work: idle(), life: Life.Empty, bus: new_bus(0u32), ..default };
+}
+
+static DEVICES: [StaticIrqLinearOrderedMutex[Device, 3]; 64] = [
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+    StaticIrqLinearOrderedMutex::[Device, 3].new(blank()),
+];
+
+fn phase(d: Device, id: u64) -> u32
+ensures(result == 0u32 || (match d.life { Life.Held(l) => l.owner.id == id && l.phase == result, _ => false })) {
+    match d.life {
+        Life.Held(l) => { if l.owner.id == id { return l.phase; } },
+        Life.Empty => {},
+    }
+    return 0u32;
+}
+
+fn transition(own l: Lifecycle, next: u32) -> Lifecycle
+ensures(result.phase == next) {
+    let Lifecycle { owner, phase: _ } = move l;
+    return Lifecycle { owner: move owner, phase: next };
+}
+
+fn change(inout life: Life, next: u32) {
+    match move life {
+        Life.Empty => { life = Life.Empty; },
+        Life.Held(l) => { life = Life.Held(transition(move l, next)); },
+    }
+}
+
+fn claim(inout d: Device, i: usize, profile: u32) -> u64
+ensures(result == 0u64 || index(result) == i) {
+    if i >= 64usize || index(d.serial) != 0usize || d.serial > u64.MAX - 191u64 { return 0u64; }
+    let id = d.serial + 128u64 + (i as u64);
+    let life = inout d.life;
+    match move life {
+        Life.Held(l) => { life = Life.Held(move l); return 0u64; },
+        Life.Empty => { life = Life.Held(Lifecycle { owner: DeviceOwner { id: id }, phase: NEW }); },
+    }
+    d.serial += 128u64;
+    d.bus = new_bus(profile);
+    d.work = idle();
+    return id;
+}
+
+pub fn device_open(profile: u32) -> u64 can(LockLevel <= 3) {
+    if minimum(profile) == 0u64 { return 0u64; }
+    for i in 0usize..64usize {
+        let id = DEVICES[i].with::[u64](|inout d| claim(inout d, i, profile));
+        if id != 0u64 { return id; }
+    }
+    return 0u64;
+}
+
+fn destroy(inout d: Device, id: u64) -> u32 {
+    let p = phase(d, id);
+    if p == 0u32 { return INVALID; }
+    if d.bus.io.action != 0u32 || (p != QUIET && p != NEW && p != FOUND) { return BUSY; }
+    let life = inout d.life;
+    match move life {
+        Life.Empty => { life = Life.Empty; return INVALID; },
+        Life.Held(l) => {
+            let Lifecycle { owner, phase: _ } = move l;
+            let DeviceOwner { id: _ } = move owner;
+            life = Life.Empty;
+            return OK;
+        },
+    }
+}
+
+pub fn device_close(id: u64) -> u32 can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[u32](|inout d| destroy(inout d, id));
+}
+
+fn allowed(p: u32, op: u32) -> bool
+ensures(!result || op != FINISH || p == NEGOTIATED)
+ensures(!result || op != NOTIFY || p == LIVE)
+ensures(!result || p != FAILED || op == RESET || op == FAIL) {
+    if p == NEW { return op == DISCOVER; }
+    if op == RESET || op == FAIL { return true; }
+    if p == FAILED { return false; }
+    if op == INITIALIZE { return p == FOUND || p == QUIET; }
+    if op == SIZE || op == CONFIGURE || op == FINISH { return p == NEGOTIATED; }
+    if op == ROUTE || op == NOTIFY || op == HEALTH { return p == LIVE; }
+    return op >= 10u32 && op <= INPUT_CONFIG;
+}
+
+fn stop_rings(inout b: Bus, id: u64, reset: bool) -> bool can(LockLevel <= 2) {
+    for i in 0usize..64usize {
+        let handle = b.rings[i].handle;
+        if handle != 0u64 {
+            if reset {
+                if close(handle, id) != OK { return false; }
+                b.rings[i] = Binding { ..default };
+            } else {
+                if !quarantine(handle, id) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+fn issue(inout d: Device, id: u64, io: VqIo) -> VqIo can(LockLevel <= 2) {
+    var a = io;
+    if a.action != 0u32 {
+        if d.bus.seq < u64.MAX {
+            d.bus.seq += 1u64;
+            a.seq = d.bus.seq;
+            d.bus.io = a;
+            return a;
+        }
+        a = done(INVALID);
+    }
+    let op = d.bus.cmd.op;
+    if op == DISCOVER {
+        if a.status == OK { change(inout d.life, FOUND); }
+    } else {
+        if a.status != OK || op == FAIL {
+            change(inout d.life, FAILED);
+            if !stop_rings(inout d.bus, id, false) { a = done(QUEUE); }
+        } else {
+            if op == INITIALIZE { change(inout d.life, NEGOTIATED); }
+            if op == FINISH { change(inout d.life, LIVE); }
+            if op == NOTIFY && d.bus.cmd.index == 1u32 { d.work.deferred = false; }
+            if op == RESET {
+                if stop_rings(inout d.bus, id, true) {
+                    d.bus.routed = false;
+                    d.work = idle();
+                    d.bus.low = 0u32;
+                    d.bus.high = 0u32;
+                    change(inout d.life, QUIET);
+                } else {
+                    change(inout d.life, FAILED);
+                    a = done(QUEUE);
+                }
+            }
+        }
+    }
+    d.bus.io = a;
+    return a;
+}
+
+fn start(inout d: Device, id: u64, cmd: VqCommand) -> VqIo can(LockLevel <= 2) {
+    let p = phase(d, id);
+    if p == 0u32 { return done(INVALID); }
+    if d.bus.io.action != 0u32 { return done(BUSY); }
+    if !allowed(p, cmd.op) { return done(STATUS); }
+    if cmd.op == DISCOVER {
+        let previous = d.bus.seq;
+        d.bus = new_bus(d.bus.c.profile);
+        d.bus.seq = previous;
+    }
+    if cmd.op == CONFIGURE {
+        let i = cmd.index as usize;
+        if i >= 64usize || d.bus.rings[i].handle != 0u64 { return done(QUEUE); }
+        let q = state(cmd.arg, id);
+        if q.status != OK { return done(QUEUE); }
+        d.bus.rings[i].handle = cmd.arg;
+        d.bus.selected = q;
+    }
+    let a = launch(inout d.bus, cmd);
+    return issue(inout d, id, a);
+}
+
+pub fn command(id: u64, cmd: VqCommand) -> VqIo can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[VqIo](|inout d| start(inout d, id, cmd));
+}
+
+fn reply(inout d: Device, id: u64, seq: u64, ok: bool, v: u64) -> VqIo can(LockLevel <= 2) {
+    let a = d.bus.io;
+    if phase(d, id) == 0u32 || a.action == 0u32 || seq != a.seq { return done(INVALID); }
+    if !ok { return issue(inout d, id, done(BACKEND)); }
+    let next = resume(inout d.bus, a.step, v);
+    return issue(inout d, id, next);
+}
+
+pub fn answer(id: u64, seq: u64, ok: bool, v: u64) -> VqIo can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[VqIo](|inout d| reply(inout d, id, seq, ok, v));
+}
+
+pub fn input_byte(id: u64, i: usize) -> u32 can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[u32](|inout d| {
+            if phase(d, id) == 0u32 || d.bus.io.action != 0u32 || d.bus.io.status != OK ||
+            d.bus.cmd.op != INPUT_CONFIG || i >= 128usize { return u32.MAX; }
+            return d.bus.data[i] as u32;
+        });
+}
+
+fn runtime(d: Device, id: u64, i: usize) -> u64 {
+    if phase(d, id) != LIVE || d.bus.io.action != 0u32 || i >= 64usize || !d.bus.rings[i].enabled { return 0u64; }
+    return d.bus.rings[i].handle;
+}
+
+fn select_work(inout d: Device, id: u64, j: VqJob) -> VqSelection can(LockLevel <= 2) {
+    let h = runtime(d, id, j.index as usize);
+    if h == 0u64 { return rejected(STATUS); }
+    let q = state(h, 0u64);
+    var work = d.work;
+    let a = select_job(inout work, j, q, d.bus.c.profile, d.bus.low);
+    if a.status == OK {
+        if !reserve(h, id, q.seq, a.request) { return rejected(BUSY); }
+        d.work = work;
+    }
+    return a;
+}
+
+pub fn job(id: u64, j: VqJob) -> VqSelection can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[VqSelection](|inout d| select_work(inout d, id, j));
+}
+
+fn finish_work(inout d: Device, id: u64, r: VqReply) -> VqDone can(LockLevel <= 2) {
+    let h = runtime(d, id, r.index as usize);
+    if h == 0u64 { return result_code(STATUS); }
+    var a = result_code(OK);
+    if r.ticket == 0u64 {
+        a = empty_poll(inout d.work, d.bus.c.profile, r.index);
+    } else {
+        let q = receipt(h, id, r.ticket);
+        if q.status != OK { return result_code(INVALID); }
+        d.work.empty_polls = 0u32;
+        a = finish_job(inout d.work, r, q, d.bus.c.profile, d.bus.low);
+    }
+    if a.status == QUEUE || a.status == CONFIG {
+        change(inout d.life, FAILED);
+        if !stop_rings(inout d.bus, id, false) { return result_code(QUEUE); }
+    }
+    return a;
+}
+
+pub fn response(id: u64, r: VqReply) -> VqDone can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[VqDone](|inout d| finish_work(inout d, id, r));
+}
+
+pub fn deferred(id: u64) -> bool can(LockLevel <= 3) {
+    return DEVICES[index(id)].with::[bool](|inout d| phase(d, id) == LIVE && d.work.deferred);
+}

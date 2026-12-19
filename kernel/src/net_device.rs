@@ -108,9 +108,6 @@ mod native {
     impl FixedNet {
         pub(crate) fn home(&self) -> usize { self.home }
         pub(crate) fn check_home(&self) -> bool { self.net.runtime.check().is_ok() }
-        pub(crate) fn probe_drop_denied() -> bool { DROP_DENIED.load(core::sync::atomic::Ordering::Acquire) }
-        pub(crate) fn probe_revoked(&self) -> bool { self.net.runtime.probe_revoked() }
-        pub(crate) fn diagnostic(&self) -> [u64; 3] { self.net.driver.diagnostic() }
         pub(crate) fn prepare_wait(&mut self, arm: bool) -> Result<bool, aluminos_net::Error> {
             self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
             let _mask = Mask::new(self.net.host);
@@ -119,20 +116,9 @@ mod native {
             result
         }
     }
-    static DROP_DENIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     impl Drop for FixedNet {
         fn drop(&mut self) {
             self.net.runtime.quarantine();
-            if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpForeign {
-                struct Sink(bool);
-                impl FrameSink for Sink { fn receive(&mut self, _: FrameRef<'_>) { self.0 = true; } }
-                let before = self.diagnostic();
-                let mut sink = Sink(false);
-                let denied = self.poll(1, &mut sink) == Err(aluminos_net::Error::Device)
-                    && self.transmit(FrameRef::new(&[0; 14]).expect("frame size")) == Err(aluminos_net::Error::Device)
-                    && self.diagnostic() == before && !sink.0;
-                DROP_DENIED.store(denied, core::sync::atomic::Ordering::Release);
-            }
         }
     }
     impl NetworkDevice for FixedNet {

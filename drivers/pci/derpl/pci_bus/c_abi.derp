@@ -1,0 +1,354 @@
+import selection.{ PciInventory, PciChoice, select_device };
+import inventory.{ PciLimits, PciRoot, PciScan, PciSummary, enumerate, address, bus_window, valid_root,
+    directly_connects, modern_virtio };
+import reset.{ reset_xhci, reset_nvme, reset_hda, reset_lpss_i2c, suspend_pm_d3hot, wake_pm_d0,
+    idle_pcie_function, function_reset };
+import ownership.{ config_read, bar_bytes, suspend, PciClaimResult, PciBorrow, PciExclusions,
+    PciIrqContext, PciIrqResult, claim, reserve_bar, bar_window, bar_access, release_bar, poisoned,
+    quarantine_decode, enable, runtime_transfer, prepare_route, activate_route, release_msi };
+import capabilities.{ PciActiveTranslation, PciMsiLayout, PciMsixLayout, PciBarLengths,
+    PciResetClearPlan, active_translation, translation_off, find_pcie_ext_cap,
+    master_interrupts_contained, admit_bus_master, clear_reset_interrupts, prepare_msix, activate_msix,
+    prepare_msi, activate_msi, disable_msi };
+import bars.{ PciBarSpec, PciBars, PciSizedBar, PciAperture, bounds, subregion, describe, size_bars,
+    restore_reset_bars, assign_unassigned_bar0, bridge_covers, translate, select_unassigned_mmio_bar };
+import registers.{ INVALID, PciIo, PciReply, read, checked, status };
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_clear_bus_master(io: PciIo) -> u32 {
+    return match read(io, 4, 2) { Err(e) => e, Ok(cmd) => status(checked(io, 4, 2, cmd & ~4u32)), };
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bounds(length: u64, offset: u64, bytes: u64) -> bool {
+    return bounds(length, offset, bytes);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_subregion(base: u64, length: u64, offset: u64, bytes: u64) -> PciReply {
+    return subregion(base, length, offset, bytes);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_describe(spec: PciBarSpec, memory_only: bool) -> PciBars {
+    return describe(spec, memory_only);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_size_bars(io: PciIo) -> PciBars {
+    return size_bars(io, false);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_size_memory_bars(io: PciIo) -> PciBars {
+    return size_bars(io, true);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_restore_reset_bars(io: PciIo, spec: PciBarSpec) -> u32 {
+    return status(restore_reset_bars(io, spec));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_assign_unassigned_bar0(io: PciIo, bus: u64, bytes: u64) -> u32 {
+    return status(assign_unassigned_bar0(io, bus, bytes));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bridge_covers(io: PciIo, bar: PciSizedBar, prefetch: bool) -> u32 {
+    return status(bridge_covers(io, bar, prefetch));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_translate(bar: PciSizedBar, a: PciAperture) -> PciReply {
+    return translate(bar, a);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_select_unassigned_mmio_bar(a: PciAperture, bytes: u64) -> u64 {
+    return select_unassigned_mmio_bar(a, bytes);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_active_translation(io: PciIo) -> PciActiveTranslation {
+    return active_translation(io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_translation_off(io: PciIo) -> u32 {
+    return translation_off(io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_find_pcie_ext_cap(io: PciIo, id: u16) -> u32 {
+    return find_pcie_ext_cap(io, id);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_master_interrupts_contained(command: u32, pin: u32) -> bool {
+    return master_interrupts_contained(command, pin);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_admit_bus_master(io: PciIo) -> u32 {
+    return status(admit_bus_master(io));
+}
+
+// Offsets name capability headers. Control words are written two bytes later.
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_clear_reset_interrupts(io: PciIo, apply: bool) -> PciResetClearPlan {
+    return clear_reset_interrupts(io, apply);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_prepare_msix(io: PciIo, bars: PciBarLengths) -> PciMsixLayout {
+    return prepare_msix(io, bars);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_activate_msix(io: PciIo, l: PciMsixLayout) -> u32 {
+    return status(activate_msix(io, l));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_prepare_msi(io: PciIo) -> PciMsiLayout {
+    return prepare_msi(io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_activate_msi(io: PciIo, l: PciMsiLayout, address: u64, data: u32) -> u32 {
+    return status(activate_msi(io, l, address, data));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_disable_msi(io: PciIo, l: PciMsiLayout) -> u32 {
+    return status(disable_msi(io, l));
+}
+
+// The host keeps numeric keys private and supplies the mapped function on each call.
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_claim(bdf: u32, ecam: u64, excluded: PciExclusions) -> PciClaimResult can(LockLevel <= 2) {
+    return claim(bdf, ecam, excluded);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_reserve_bar(owner: u32, index: u32, start: u64, bytes: u64, prefetch: bool, excluded: PciExclusions) -> PciClaimResult can(LockLevel <= 2) {
+    return reserve_bar(owner, index, start, bytes, prefetch, excluded);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bar_window(r: PciBorrow) -> PciReply can(LockLevel <= 2) {
+    return bar_window(r);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bar_access(owner: u32, index: u32, tag: u64, offset: u64, bytes: u64) -> PciReply can(LockLevel <= 2) {
+    return bar_access(owner, index, tag, offset, bytes);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_release_bar(owner: u32, index: u32, tag: u64) -> bool can(LockLevel <= 2) {
+    return release_bar(owner, index, tag);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_poisoned() -> bool can(LockLevel <= 2) {
+    return poisoned();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_quarantine_decode(owner: u32, io: PciIo, cmd: u32) -> u32 can(LockLevel <= 2) {
+    return quarantine_decode(owner, io, cmd);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_enable(owner: u32, io: PciIo, master: bool, domain_matches: bool) -> u32 can(LockLevel <= 2) {
+    return enable(owner, io, master, domain_matches);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_runtime_transfer(owner: u32, cpu_zero: bool) -> bool can(LockLevel <= 2) {
+    return runtime_transfer(owner, cpu_zero);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_prepare_route(io: PciIo, c: PciIrqContext, msix: bool) -> PciIrqResult can(LockLevel <= 2) {
+    return prepare_route(io, c, msix);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_activate_route(io: PciIo, c: PciIrqContext, tag: u64, address: u64, data: u32) -> u32 can(LockLevel <= 2) {
+    return activate_route(io, c, tag, address, data);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_release_msi(io: PciIo, c: PciIrqContext, tag: u64, cancel: bool) -> u32 can(LockLevel <= 2) {
+    return release_msi(io, c, tag, cancel);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_reset_xhci(io: PciIo, vendor: u16) -> u32 {
+    return status(reset_xhci(io, vendor));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_reset_nvme(io: PciIo) -> u32 {
+    return status(reset_nvme(io));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_reset_hda(io: PciIo) -> u32 {
+    return status(reset_hda(io));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_reset_lpss_i2c(io: PciIo) -> u32 {
+    return status(reset_lpss_i2c(io));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_suspend_pm_d3hot(io: PciIo) -> PciReply {
+    return suspend_pm_d3hot(io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_wake_pm_d0(io: PciIo) -> u32 {
+    return wake_pm_d0(io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_idle_pcie_function(io: PciIo) -> u32 {
+    return idle_pcie_function(io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_function_reset(io: PciIo) -> u32 {
+    return status(function_reset(io));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_enumerate(s: PciScan) -> PciSummary {
+    return enumerate(s);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_address(segment: u16, bus: u8, device: u8, func: u8) -> PciReply {
+    return address(segment, bus, device, func);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bus_window(start: u8, end: u8, bus: u8) -> PciReply {
+    return bus_window(start, end, bus);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_valid_root(r: PciRoot) -> bool {
+    return valid_root(r);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_directly_connects(bridge: u32, root: u8, bus: u8) -> bool {
+    return directly_connects(bridge, root, bus);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_modern_virtio(vendor: u16, device: u16) -> PciReply {
+    return modern_virtio(vendor, device);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_config_read(owner: u32, io: PciIo, offset: u64, width: u64) -> PciReply can(LockLevel <= 2) {
+    return config_read(owner, io, offset, width);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bar_bytes(owner: u32, index: u32) -> PciReply can(LockLevel <= 2) {
+    return bar_bytes(owner, index);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_suspend(owner: u32, io: PciIo) -> PciReply can(LockLevel <= 2) {
+    return suspend(owner, io);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_retained_address(base: u64, length: u64, offset: u64, bytes: u64) -> PciReply
+ensures(result.status != 0u32 || (result.value >= base && result.value - base == offset && bytes != 0u64 && result.value % bytes == 0u64)) {
+    if !bounds(length, offset, bytes) || offset > u64.MAX - base || (base + offset) % bytes != 0u64 {
+        return PciReply { status: INVALID, ..default };
+    }
+    return PciReply { value: base + offset, ..default };
+}
+
+// A missing NVMe parent is encoded as u64.MAX.
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_select_device(inv: PciInventory, kind: u32, index: u64, parent_index: u64, gpu_bdf: u32) -> PciChoice {
+    return select_device(inv, kind, index, parent_index, gpu_bdf);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_default_limits() -> PciLimits {
+    return PciLimits { ..default };
+}
+
+@export("C")
+@max_stack(4096)
+pub fn pci_bus_bridge_register(primary: u8, secondary: u8, subordinate: u8) -> u32
+ensures(result <= 0xffffffu32 && (result as u8) == primary &&
+    ((result >> 8u32) as u8) == secondary && ((result >> 16u32) as u8) == subordinate) {
+    return (primary as u32) | ((secondary as u32) << 8u32) | ((subordinate as u32) << 16u32);
+}

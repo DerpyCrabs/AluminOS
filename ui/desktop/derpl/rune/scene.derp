@@ -1,0 +1,250 @@
+import slider.{ Slider };
+// Shared values only. Coordinates are logical pixels, +y down. All ranges
+// are half-open. Store offsets in retained records and borrow only after the
+// owner finishes growing its arenas. IDs include the owner's generation.
+import std.core.math.{ ColorRgba as Channels, ceil_f64 };
+
+pub struct Point { pub x: f32, pub y: f32 }
+pub struct Size { pub width: f32, pub height: f32 }
+impl Size {
+    // All backends must agree on the allocation, including a partial final
+    // pixel. Check the rounded area before allocating storage or opening Vulkan.
+    pub fn physical(self, scale: f32) -> Option[(usize, usize)] {
+        let w = self.width * scale; let h = self.height * scale;
+        if !(scale > 0.0 && self.width <= 2147483647.0 && self.height <= 2147483647.0 &&
+            w >= 1.0 && h >= 1.0 && w * h <= 16777216.0) { return None; }
+        let width = ceil_f64(w as f64) as usize; let height = ceil_f64(h as f64) as usize;
+        if width * height > 16777216usize { return None; }
+        return Some((width, height));
+    }
+}
+pub struct Rect { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+pub struct Edges { pub top: f32, pub right: f32, pub bottom: f32, pub left: f32 }
+pub struct CornerRadii {
+    pub top_left: f32, pub top_right: f32, pub bottom_right: f32, pub bottom_left: f32,
+}
+pub struct ClipRect { pub rect: Rect }
+pub struct Transform {
+    // x' = xx*x + xy*y + tx, y' = yx*x + yy*y + ty
+    pub xx: f32 = 1.0, pub xy: f32 = 0.0, pub tx: f32 = 0.0,
+    pub yx: f32 = 0.0, pub yy: f32 = 1.0, pub ty: f32 = 0.0,
+}
+
+const SRGB_TO_LINEAR: [f32; 256] = [
+    0.0, 0.000303526991, 0.000607053982, 0.000910580973, 0.00121410796, 0.00151763496, 0.00182116195, 0.00212468882,
+    0.00242821593, 0.00273174304, 0.00303526991, 0.00334653584, 0.00367650739, 0.00402471703, 0.00439144205, 0.00477695372,
+    0.00518151699, 0.00560539216, 0.00604883349, 0.00651209103, 0.00699541066, 0.00749903219, 0.00802319311, 0.00856812578,
+    0.00913405884, 0.00972121768, 0.010329823, 0.0109600946, 0.0116122449, 0.0122864889, 0.0129830325, 0.0137020834,
+    0.0144438446, 0.0152085163, 0.0159962941, 0.0168073773, 0.017641956, 0.0185002219, 0.0193823632, 0.0202885643,
+    0.0212190114, 0.0221738853, 0.0231533684, 0.024157634, 0.0251868609, 0.0262412224, 0.0273208935, 0.02842604,
+    0.0295568351, 0.0307134446, 0.0318960324, 0.0331047662, 0.0343398079, 0.0356013142, 0.0368894525, 0.0382043719,
+    0.0395462364, 0.0409151986, 0.0423114114, 0.043735031, 0.045186203, 0.0466650873, 0.0481718257, 0.0497065671,
+    0.0512694642, 0.0528606512, 0.0544802807, 0.0561284944, 0.0578054376, 0.0595112443, 0.0612460598, 0.063010022,
+    0.0648032725, 0.0666259453, 0.0684781745, 0.0703601018, 0.0722718537, 0.0742135718, 0.0761853904, 0.0781874284,
+    0.0802198276, 0.0822827145, 0.0843762159, 0.0865004659, 0.088655591, 0.090841718, 0.0930589661, 0.0953074694,
+    0.0975873545, 0.0998987332, 0.10224174, 0.104616493, 0.107023105, 0.109461717, 0.111932434, 0.114435382,
+    0.116970673, 0.119538434, 0.122138776, 0.124771819, 0.127437681, 0.130136475, 0.13286832, 0.135633335,
+    0.138431624, 0.141263291, 0.144128472, 0.147027269, 0.149959788, 0.152926162, 0.155926466, 0.158960834,
+    0.162029386, 0.165132195, 0.168269396, 0.171441108, 0.174647406, 0.177888423, 0.18116425, 0.18447499,
+    0.187820777, 0.191201687, 0.194617838, 0.198069319, 0.20155625, 0.205078736, 0.208636865, 0.212230757,
+    0.215860531, 0.219526231, 0.223227978, 0.226965904, 0.23074007, 0.23455061, 0.238397598, 0.242281154,
+    0.246201351, 0.25015831, 0.254152119, 0.258182883, 0.262250692, 0.266355634, 0.270497829, 0.274677336,
+    0.278894305, 0.283148766, 0.287440866, 0.291770667, 0.296138287, 0.300543815, 0.304987341, 0.309468955,
+    0.313988745, 0.318546802, 0.323143244, 0.327778131, 0.332451552, 0.337163657, 0.341914445, 0.346704096,
+    0.351532638, 0.356400162, 0.361306816, 0.366252631, 0.371237695, 0.376262158, 0.38132605, 0.386429459,
+    0.391572505, 0.396755248, 0.401977807, 0.407240242, 0.412542641, 0.417885095, 0.423267692, 0.428690523,
+    0.434153676, 0.439657211, 0.445201218, 0.450785816, 0.456411034, 0.462077022, 0.467783809, 0.473531514,
+    0.479320198, 0.48514995, 0.491020888, 0.496933013, 0.502886474, 0.50888133, 0.514917672, 0.520995617,
+    0.527115166, 0.533276439, 0.539479494, 0.545724511, 0.55201143, 0.55834043, 0.564711511, 0.571124852,
+    0.577580452, 0.584078431, 0.590618849, 0.597201824, 0.603827357, 0.610495567, 0.617206573, 0.623960435,
+    0.630757153, 0.637596905, 0.644479692, 0.651405632, 0.658374846, 0.665387332, 0.672443151, 0.679542482,
+    0.686685324, 0.693871796, 0.701101899, 0.708375812, 0.715693533, 0.723055124, 0.730460763, 0.73791045,
+    0.745404243, 0.752942204, 0.760524511, 0.768151164, 0.775822222, 0.783537805, 0.791297972, 0.799102724,
+    0.806952298, 0.814846575, 0.822785735, 0.830769897, 0.838799, 0.846873224, 0.854992628, 0.863157213,
+    0.871367097, 0.8796224, 0.887923121, 0.896269381, 0.904661179, 0.913098633, 0.921581864, 0.930110872,
+    0.938685715, 0.947306514, 0.955973327, 0.964686275, 0.973445296, 0.982250571, 0.991102099, 1.0,
+];
+
+// Straight linear RGB and linear alpha. Premultiply once at composition.
+pub struct ColorRgba { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+impl ColorRgba {
+    pub fn from_srgb(rgba: u32) -> ColorRgba {
+        // Most layout nodes use transparent black and white defaults.
+        if rgba == 0u32 { return ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }; }
+        if rgba == 0xffffffffu32 { return ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }; }
+        return ColorRgba {
+            r: SRGB_TO_LINEAR[((rgba >> 24u32) & 255u32) as usize],
+            g: SRGB_TO_LINEAR[((rgba >> 16u32) & 255u32) as usize],
+            b: SRGB_TO_LINEAR[((rgba >> 8u32) & 255u32) as usize],
+            a: ((rgba & 255u32) as f32) * (1.0 / 255.0),
+        };
+    }
+
+    pub fn to_srgb(self) -> u32 {
+        let c = Channels { r: self.r, g: self.g, b: self.b, a: self.a }.to_srgb();
+        return (byte(c.r) << 24u32) | (byte(c.g) << 16u32) | (byte(c.b) << 8u32) | byte(c.a);
+    }
+}
+fn byte(x: f32) -> u32 {
+    if x <= 0.0 { return 0u32; }
+    if x >= 1.0 { return 255u32; }
+    return (x * 255.0 + 0.5) as u32;
+}
+
+pub struct ShadowSpec {
+    pub offset: Point, pub blur: f32, pub spread: f32, pub inset: bool, pub color: ColorRgba,
+}
+pub struct GradientSpec {
+    pub start: Point, pub end: Point, pub start_color: ColorRgba, pub end_color: ColorRgba,
+}
+
+pub enum FontWeight { Regular, Medium, SemiBold, Bold }
+pub struct TextStyle {
+    pub size: f32, pub weight: FontWeight, pub line_height: f32, pub tracking: f32,
+    pub italic: bool = false, pub tabular_nums: bool = false,
+}
+pub enum TextWidth { MinContent, MaxContent, Definite(f32) }
+@view
+pub struct TextRequest {
+    pub text: Slice[u8], pub style: TextStyle, pub width: TextWidth,
+    pub scale: f32, pub wrap: bool,
+}
+pub struct MeasuredText {
+    pub size: Size, pub first_baseline: f32, pub last_baseline: f32, pub run_id: u64,
+}
+// Clusters follow logical UTF-8 order. Each owns its shaped glyphs, whose
+// positions are visual offsets from the run origin. At a bidi boundary the
+// primary caret may be at the previous cluster's trailing edge.
+pub struct ClusterRange {
+    pub start_byte: usize, pub end_byte: usize, pub first_glyph: usize, pub glyph_count: usize,
+    pub line: usize, pub leading_x: f32, pub trailing_x: f32, pub rtl: bool,
+    pub caret_x: f32 = 0.0,
+}
+pub struct GlyphPlacement {
+    pub face_id: u64, pub glyph_id: u32, pub cluster: usize,
+    pub position: Point, pub advance: Point, pub size: f32,
+}
+pub struct LineMetrics {
+    pub start_byte: usize, pub end_byte: usize, pub baseline: f32,
+    pub ascent: f32, pub descent: f32, pub width: f32,
+    pub left: f32 = 0.0, pub rtl: bool = false, pub bidi: bool = false,
+}
+@view
+pub struct TextRun {
+    pub glyphs: Slice[GlyphPlacement], pub clusters: Slice[ClusterRange], pub lines: Slice[LineMetrics],
+}
+
+pub enum BackendKind { Auto, Pixman, Vulkan }
+pub enum DrawKind { Rect, Border, Shadow, Glyph, Image, PushClip, PopClip }
+// Painter order. PushClip intersects rect with the current clip, PopClip
+// restores it. Glyph indexes a pinned run. Image uses normalized source UVs
+// and color as tint. Resources stay pinned until the submission completes.
+pub struct DrawCmd {
+    pub kind: DrawKind, pub rect: Rect,
+    pub color: ColorRgba, pub radii: CornerRadii, pub uv: Rect,
+    pub border_width: f32 = 0.0,
+    pub gradient: Option[GradientSpec] = None,
+    pub shadow: Option[ShadowSpec] = None,
+    pub run_id: u64 = 0u64, pub glyph_index: usize = 0usize,
+    pub image_offset: usize = 0usize, pub image_width: u32 = 0u32, pub image_height: u32 = 0u32, pub image_stride: usize = 0usize,
+}
+
+impl DrawCmd {
+    pub fn new(kind: DrawKind, rect: Rect) -> DrawCmd {
+        return DrawCmd {
+            kind: kind, rect: rect,
+            color: ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            radii: CornerRadii { top_left: 0.0, top_right: 0.0,
+                bottom_right: 0.0, bottom_left: 0.0 },
+            uv: Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
+            ..default
+        };
+    }
+}
+pub struct DamageRect { pub rect: Rect }
+@view
+pub struct SceneFrame {
+    pub viewport: Size, pub scale: f32, pub commands: Slice[DrawCmd],
+    pub full_damage: bool, pub damage: Slice[DamageRect],
+}
+
+// Platform callbacks append text to the owning event batch before enqueue.
+// The batch and its bytes are drained together. Preedit cursors are signed
+// byte offsets (-1 hides the cursor), deletion lengths count UTF-8 bytes.
+pub struct ByteRange { pub start: usize, pub end: usize }
+pub struct KeyMod {
+    pub shift: bool = false, pub ctrl: bool = false, pub alt: bool = false, pub logo: bool = false,
+}
+pub enum MouseButton { Left, Middle, Right, Other(u32) }
+pub struct KeyEvent {
+    pub keycode: u32, pub keysym: u32, pub mods: KeyMod, pub text: ByteRange, pub repeat: bool,
+}
+pub enum DataKind { Text, Uris }
+pub struct DropTypes { pub text: bool = false, pub uris: bool = false }
+pub enum PlatformEvent {
+    DragOver(Point, DataKind), DragLeave, Drop(Point, DataKind, ByteRange), DragFinished(bool),
+    Resize(Size, f32), CloseRequested, PointerMove(Point), PointerLeave, PointerCancel,
+    PointerButton(Point, MouseButton, bool, KeyMod), PointerWheel(Point, Point, KeyMod),
+    KeyDown(KeyEvent), KeyUp(KeyEvent), FocusChanged(bool),
+    Paste(u64, ByteRange), ImePreedit(ByteRange, i32, i32), ImeCommit(ByteRange), ImeDeleteSurrounding(usize, usize),
+    SetRange(u64, f64), AccessibilityReady, FocusNode(u64), ActivateNode(u64), ReplaceText(u64, ByteRange, ByteRange), SelectText(u64, usize, usize), Wake, TimerDue, RedrawRequested,
+}
+@view
+pub struct ImeStateReq {
+    pub enabled: bool, pub caret_rect: Rect, pub surrounding_text: Slice[u8],
+    pub cursor_byte: usize, pub anchor_byte: usize,
+}
+pub enum CursorShape { Default, Pointer, Text, Grab, ResizeNS, ResizeEW }
+@view
+pub enum PlatformRequest {
+    AcceptDrops(DropTypes), StartDrag(DataKind, Slice[u8]),
+    Resize(Size), Quit, ReadClipboard(u64), Copy(Slice[u8]), Ime(ImeStateReq), ArmDeadlineNs(u64), Redraw, Cursor(CursorShape),
+}
+
+pub enum A11yRole {
+    Window, Group, Label, Button, TextInput, MultilineTextInput, ScrollView,
+    List, ListItem, Status, Alert, TextRun, CheckBox, Slider, Link, Dialog, TabList, Tab, ComboBox, ListBox, OptionItem,
+}
+pub enum A11yAction {
+    Click, Focus, SetValue, ReplaceSelectedText, SetTextSelection, ScrollUp,
+    ScrollDown, SetScrollOffset, ScrollIntoView, Increment, Decrement,
+}
+pub enum A11yState { Checked, Focused, Disabled, Selected, Expanded, Busy, Secure, Clips, LivePolite }
+pub struct ScrollInfo { pub x: f32, pub y: f32, pub max_y: f32 }
+pub struct TextSelection {
+    pub anchor_run: u64, pub anchor_index: usize, pub focus_run: u64, pub focus_index: usize,
+}
+// Nodes in preorder, root at index zero. parent indexes nodes. Each ordered
+// action/state span indexes its corresponding snapshot arena.
+pub struct Span { pub first: usize, pub count: usize }
+pub struct A11yNode {
+    pub showing: bool = true,
+    pub range: Option[Slider] = None,
+    pub id: u64, pub parent: Option[usize], pub role: A11yRole, pub bounds: Rect,
+    pub actions: Span, pub states: Span,
+    pub key: Option[ByteRange] = None, pub name: Option[ByteRange] = None,
+    pub value: Option[ByteRange] = None, pub placeholder: Option[ByteRange] = None,
+    pub description: Option[ByteRange] = None, pub scroll: Option[ScrollInfo] = None,
+    pub selection: Option[TextSelection] = None,
+}
+pub struct ElementTrace {
+    pub path: ByteRange, pub role: ByteRange, pub rect: Rect, pub fill: ColorRgba,
+    pub key: Option[ByteRange] = None, pub label: Option[ByteRange] = None,
+    pub text: Option[ByteRange] = None, pub color: Option[ColorRgba] = None,
+    pub family: Option[ByteRange] = None,
+    pub text_style: Option[TextStyle] = None, pub text_size: Option[Size] = None,
+    pub baseline: Option[f32] = None, pub clips: bool = false,
+    pub opacity: f32 = 1.0, pub layer_opacity: f32 = 1.0, pub scale: f32 = 1.0,
+    pub blur: f32 = 0.0, pub backdrop_blur: f32 = 0.0, pub radius: f32 = 0.0,
+    pub focusable: bool = false, pub focused: bool = false, pub focus_visible: bool = false,
+    pub inert: bool = false, pub loop_phase: Option[f32] = None,
+}
+// Snapshot byte ranges index redacted UTF-8, independent of event storage.
+@view
+pub struct SceneSnapshot {
+    pub revision: u64, pub viewport: Size, pub scale: f32, pub title: Option[ByteRange],
+    pub t: f64, pub anim_t: f64, pub dark_system: bool, pub reduced_motion: bool,
+    pub time_scale: f32, pub animating: bool,
+    pub bytes: Slice[u8], pub elements: Slice[ElementTrace], pub warnings: Slice[ByteRange],
+    pub nodes: Slice[A11yNode], pub actions: Slice[A11yAction], pub states: Slice[A11yState],
+}

@@ -1,0 +1,445 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace, Unstored };
+import std.core.text.{ Utf8 };
+import unicode.{ graphemes, WordBreaks, next_scalar, category };
+import scene.{ TextRun };
+import text.{ hit_test, line_end_x };
+
+pub fn clear_private(inout text: StrBuf) {
+    var bytes = text.as_mut_slice();
+    for i in 0usize..bytes.len() { bytes[i] = 0u8; }
+    text.clear();
+}
+
+pub fn valid_utf8(s: Slice[u8]) -> bool { return match Utf8.checked(s) { Some(_) => true, None => false }; }
+pub fn boundary(s: Slice[u8], offset: usize) -> usize {
+    var i = if offset > s.len() { s.len() } else { offset };
+    while i > 0usize && i < s.len() && (s[i] & 192u8) == 128u8 { i -= 1usize; }
+    return i;
+}
+
+// The caller has validated UTF-8. Copy runs intact, skipping C0, DEL,
+// C1 and Unicode line/paragraph separators in single-line fields.
+fn append_input(inout out: StrBuf, text: Slice[u8], multiline: bool) can(Alloc) {
+    var start = 0usize;
+    var i = 0usize;
+    while i < text.len() {
+        let c = text[i];
+        var skip = 0usize;
+        if multiline {
+            if c == 13u8 && i + 1usize < text.len() && text[i + 1usize] == 10u8 { skip = 1usize; }
+        } else if c < 32u8 || c == 127u8 { skip = 1usize; }
+        else if c == 0xc2u8 && text[i + 1usize] <= 0x9fu8 { skip = 2usize; }
+        else if c == 0xe2u8 && text[i + 1usize] == 0x80u8 && (text[i + 2usize] == 0xa8u8 || text[i + 2usize] == 0xa9u8) { skip = 3usize; }
+        if skip == 0usize { i += 1usize; continue; }
+        out.append(text[start..i]);
+        i += skip;
+        start = i;
+    }
+    out.append(text[start..]);
+}
+
+enum Segment { Word, Space, Symbol }
+
+fn segment_kind(line: Utf8, start: usize, end: usize) -> Segment can(Ffi) {
+    var i = start;
+    var kind = Segment.Space;
+    while i < end {
+        let c = match next_scalar(line, inout i) { Some(v) => v, None => break };
+        let group = category(c as i32);
+        // UTF8PROC_CATEGORY_LU..LO, ND..NO and ZS..ZP.
+        if c == 95u32 || (group >= 1i32 && group <= 5i32) || (group >= 9i32 && group <= 11i32) { return Segment.Word; }
+        if (group < 23i32 || group > 25i32) && (c < 9u32 || c > 13u32) && c != 133u32 { kind = Segment.Symbol; }
+    }
+    return kind;
+}
+
+// Match Rune's Linux word motion. Keep adjacent punctuation together,
+// skip inter-word spaces and stop at the edge of a hard line.
+fn word_edge(text: Slice[u8], cursor: usize, forward: bool) -> usize can(Alloc, Ffi) {
+    var at = cursor;
+    if forward {
+        if at == text.len() { return at; }
+        if text[at] == 10u8 { return at + 1usize; }
+    } else {
+        while at > 0usize && text[at - 1usize] == 10u8 { at -= 1usize; }
+        if at == 0usize { return 0usize; }
+    }
+    var start = at;
+    var end = at;
+    while start > 0usize && text[start - 1usize] != 10u8 { start -= 1usize; }
+    while end < text.len() && text[end] != 10u8 { end += 1usize; }
+    let line = match Utf8.checked(text[start..end]) { Some(v) => v, None => return cursor };
+    var breaks = match WordBreaks.new(line) { Ok(v) => move v, Err(_) => return cursor };
+    defer (move breaks).dispose();
+    var pos = 0usize;
+    var edge = start;
+    var prev: Option[Segment] = None;
+    while let Some(next) = breaks.next_word_break() {
+        let from = pos;
+        pos = next;
+        if forward && start + next <= at { continue; }
+        let kind = segment_kind(line, from, next);
+        if forward {
+            if let Some(first) = prev {
+                if kind == Segment.Space {
+                    if first == Segment.Space { edge = start + next; }
+                    continue;
+                }
+                if first != Segment.Symbol || kind != Segment.Symbol || edge != start + from { return start + from; }
+            }
+            prev = Some(kind);
+            edge = start + next;
+        } else {
+            if kind == Segment.Word || (kind == Segment.Symbol && prev != Some(Segment.Symbol)) { edge = start + from; }
+            if start + next >= at { return edge; }
+            prev = Some(kind);
+        }
+    }
+    return edge;
+}
+
+fn ime_cursor(s: Slice[u8], i: i32) -> i32 { return if i < 0i32 { -1i32 } else { boundary(s, i as usize) as i32 }; }
+linear struct State { text: StrBuf, cursor: usize, anchor: usize }
+impl State {
+    pub fn dispose(own self) can(Alloc) { let State { text, cursor: _, anchor: _ } = move self;
+        (move text).dispose(); }
+}
+
+fn scalar_count(bytes: Slice[u8]) -> usize {
+    var count = 0usize;
+    for b in bytes { if (b & 192u8) != 128u8 { count += 1usize; } }
+    return count;
+}
+
+pub linear struct TextEditor {
+    pub max_chars: Option[usize],
+    text: StrBuf, pub cursor: usize, pub anchor: usize, pub secure: bool, pub multiline: bool,
+    pub preedit: StrBuf, pub pre_start: i32, pub pre_end: i32,
+    past: LinearVec[State], future: LinearVec[State],
+    // A soft wrap has two visual positions at the same byte.
+    trailing: bool, column: Option[f32],
+}
+
+fn save(inout stack: LinearVec[State], own state: State) can(Alloc) {
+    if let Err(e) = stack.push(move state) {
+        let Unstored { item, reason: _ } = move e;
+        (move item).dispose();
+    }
+}
+
+impl TextEditor {
+    pub fn new() -> TextEditor { return TextEditor { max_chars: None, text: StrBuf.new(), cursor: 0usize, anchor: 0usize, secure: false, multiline: false,
+            trailing: false, column: None, preedit: StrBuf.new(), pre_start: -1i32, pre_end: -1i32, past: LinearVec::[State].new(), future: LinearVec::[State].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let TextEditor { max_chars: _, text, cursor: _, anchor: _, secure, multiline: _, trailing: _, column: _, preedit, pre_start: _, pre_end: _, past, future } = move self;
+        var contents = move text;
+        var composing = move preedit;
+        if secure { clear_private(inout contents); clear_private(inout composing); }
+        (move contents).dispose();
+        (move composing).dispose();
+        (move past).dispose();
+        (move future).dispose();
+    }
+    pub fn value(self) -> Slice[u8] { return self.text.as_slice(); }
+    pub fn surrounding(self) -> Slice[u8] { if self.secure { return ""; }
+        return self.value(); }
+    pub fn start(self) -> usize { return if self.cursor < self.anchor { self.cursor } else { self.anchor }; }
+    pub fn end(self) -> usize { return if self.cursor > self.anchor { self.cursor } else { self.anchor }; }
+    pub fn copy(self) -> Slice[u8] { if self.secure { return ""; }
+        return self.value()[self.start()..self.end()]; }
+    pub fn blur(inout self) { if self.secure { clear_private(inout self.preedit); } else { self.preedit.clear(); }
+        self.column = None;
+        self.pre_start = -1i32;
+        self.pre_end = -1i32; }
+    pub fn compose(inout self, s: Slice[u8], a: i32, b: i32) -> bool can(Alloc) {
+        if !valid_utf8(s) { return false; }
+        let buf = match StrBuf.from_slice(s) { Ok(v) => move v, Err(_) => return false };
+        if self.secure { clear_private(inout self.preedit); }
+        (move replace::[StrBuf](inout self.preedit, move buf)).dispose();
+        self.pre_start = ime_cursor(s, a);
+        self.pre_end = ime_cursor(s, b);
+        return true;
+    }
+    pub fn controlled(inout self, s: Slice[u8]) -> bool can(Alloc) {
+        if self.text.eq_slice(s) { return true; }
+        if !valid_utf8(s) { return false; }
+        let buf = match StrBuf.from_slice(s) { Ok(v) => move v, Err(_) => return false };
+        if self.secure { clear_private(inout self.text); }
+        (move replace::[StrBuf](inout self.text, move buf)).dispose();
+        self.trailing = false;
+        self.cursor = s.len();
+        self.anchor = s.len();
+        self.blur();
+        self.past.clear();
+        self.future.clear();
+        return true;
+    }
+    pub fn cut(inout self, inout clipboard: StrBuf) -> bool can(Alloc) {
+        if self.secure || self.start() == self.end() { return false; }
+        let old = clipboard.len();
+        if clipboard.push_slice(self.copy()) != Ok(()) { return false; }
+        if !self.commit("") { clipboard.truncate(old);
+            return false; }
+        return true;
+    }
+    pub fn select_all(inout self) { self.anchor = 0usize;
+        self.seek(self.text.len(), true); }
+    pub fn seek(inout self, pos: usize, extend: bool) {
+        self.column = None;
+        self.trailing = false;
+        self.cursor = boundary(self.value(), pos);
+        if !extend { self.anchor = self.cursor; }
+    }
+    fn adjacent(self, forward: bool, word: bool) -> usize can(Alloc, Ffi) {
+        let at = self.cursor;
+        var pos = if forward { self.text.len() } else { 0usize };
+        if word { return if self.secure { pos } else { word_edge(self.value(), at, forward) }; }
+        let u = match Utf8.checked(self.value()) { Some(v) => v, None => return at };
+        let _ = graphemes(u, |a, b| {
+                if forward && a <= at && at < b { pos = b; }
+                if !forward && a < at { pos = a; }
+            });
+        return pos;
+    }
+    pub fn navigate(inout self, forward: bool, word: bool, extend: bool) can(Alloc, Ffi) {
+        let p = if !extend && self.cursor != self.anchor { if forward { self.end() } else { self.start() } } else { self.adjacent(forward, word) };
+        self.seek(p, extend);
+    }
+    pub fn visual(inout self, run: TextRun, right: bool, word: bool, extend: bool) can(Alloc, Ffi) {
+        if run.lines.is_empty() || !run.lines[0].bidi { self.navigate(right, word, extend); return; }
+        let at = caret_at(run, self.cursor, self.trailing);
+        let line = run.lines[at.line];
+        if !extend && self.cursor != self.anchor {
+            let other = caret_at(run, self.anchor, false);
+            let before = if other.line != at.line { (other.line < at.line) != line.rtl }
+            else { precedes(other.x, self.anchor, at.x, self.cursor, line.rtl) };
+            self.seek(if right == before { self.cursor } else { self.anchor }, false);
+            return;
+        }
+        let next = if word { visual_word(self.value(), run, at.line, self.cursor, right) }
+        else { visual_step(run, at, self.cursor, right) };
+        if let Some(pos) = next { self.seek_line(run, at.line, pos, extend); }
+        else { self.navigate(right != line.rtl, word, extend); }
+    }
+    pub fn seek_line(inout self, run: TextRun, line: usize, pos: usize, extend: bool) {
+        self.seek(pos, extend);
+        self.trailing = line < run.lines.len() && run.lines[line].end_byte == pos;
+    }
+    pub fn trailing_edge(self) -> bool { return self.trailing; }
+    pub fn line_edge(inout self, run: TextRun, finish: bool, extend: bool) {
+        if run.lines.is_empty() { return; }
+        let line = caret_at(run, self.cursor, self.trailing).line;
+        let l = run.lines[line];
+        self.seek_line(run, line, if finish { l.end_byte } else { l.start_byte }, extend);
+    }
+    pub fn insert_newline(inout self) -> bool can(Alloc) {
+        if !self.multiline { return false; }
+        return self.commit("\n");
+    }
+    pub fn line_count(self) -> usize {
+        var lines = 1usize;
+        for b in self.value() {
+            if b == 10u8 { lines += 1usize; }
+        }
+        return lines;
+    }
+    pub fn line_col(self) -> (usize, usize) {
+        let s = self.value();
+        var line = 0usize;
+        var line_start = 0usize;
+        let lim = if self.cursor > s.len() { s.len() } else { self.cursor };
+        for i in 0usize..lim {
+            if s[i] == 10u8 {
+                line += 1usize;
+                line_start = i + 1usize;
+            }
+        }
+        return (line, lim - line_start);
+    }
+    pub fn move_vertical(inout self, run: TextRun, down: bool, extend: bool) {
+        let at = caret_at(run, self.cursor, self.trailing);
+        let x = match self.column { Some(v) => v, None => at.x };
+        if (!down && at.line == 0usize) || (down && at.line + 1usize >= run.lines.len()) {
+            self.seek(if down { self.text.len() } else { 0usize }, extend);
+        } else {
+            let line = if down { at.line + 1usize } else { at.line - 1usize };
+            self.seek_line(run, line, hit_test(run, line, x), extend);
+        }
+        self.column = Some(x);
+    }
+    fn swap_state(inout self, own next: State) -> State {
+        let State { text, cursor, anchor } = move next;
+        let prev = State { text: replace::[StrBuf](inout self.text, move text), cursor: self.cursor, anchor: self.anchor };
+        self.trailing = false;
+        self.cursor = cursor;
+        self.anchor = anchor;
+        self.blur();
+        return move prev;
+    }
+    pub fn undo(inout self) -> bool can(Alloc) {
+        if self.secure || self.past.is_empty() || self.future.reserve(1usize) != Ok(()) { return false; }
+        if let Some(s) = self.past.pop() { let prev = self.swap_state(move s);
+            save(inout self.future, move prev);
+            return true; }
+        return false;
+    }
+    pub fn redo(inout self) -> bool can(Alloc) {
+        if self.secure || self.future.is_empty() || self.past.reserve(1usize) != Ok(()) { return false; }
+        if let Some(s) = self.future.pop() { let prev = self.swap_state(move s);
+            save(inout self.past, move prev);
+            return true; }
+        return false;
+    }
+    fn change(inout self, a: usize, b: usize, s: Slice[u8]) -> bool can(Alloc) {
+        if !valid_utf8(s) || (!self.secure && self.past.reserve(1usize) != Ok(())) { return false; }
+        var buf = StrBuf.new();
+        buf.append(self.value()[..a]);
+        append_input(inout buf, s, self.multiline);
+        if let Some(limit) = self.max_chars {
+            // Reserve room for the unselected suffix. Never cut a scalar.
+            var count = scalar_count(self.value()[..a]) + scalar_count(self.value()[b..]);
+            var i = a;
+            while i < buf.len() {
+                if (buf.as_slice()[i] & 192u8) != 128u8 {
+                    if count >= limit { buf.truncate(i); break; }
+                    count += 1usize;
+                }
+                i += 1usize;
+            }
+        }
+        let pos = buf.len();
+        if !s.is_empty() && pos == a && !buf.failed() {
+            // A filtered paste must not erase the selection or consume undo.
+            (move buf).dispose();
+            self.blur();
+            return true;
+        }
+        buf.append(self.value()[b..]);
+        if buf.failed() { (move buf).dispose();
+            return false; }
+        if self.secure {
+            clear_private(inout self.text);
+            (move self.swap_state(State { text: move buf, cursor: pos, anchor: pos })).dispose();
+            return true;
+        }
+        let prev = self.swap_state(State { text: move buf, cursor: pos, anchor: pos });
+        save(inout self.past, move prev);
+        self.future.clear();
+        return true;
+    }
+    // Keep the original cursor and selection in undo history, even if an
+    // assistive client changes a range unrelated to the active selection.
+    pub fn replace_range(inout self, a: usize, b: usize, s: Slice[u8]) -> bool can(Alloc) {
+        if self.secure || a > b || boundary(self.value(), a) != a || boundary(self.value(), b) != b { return false; }
+        return self.change(a, b, s);
+    }
+    pub fn commit(inout self, s: Slice[u8]) -> bool can(Alloc) {
+        let a = self.start();
+        let b = self.end();
+        return self.change(a, b, s);
+    }
+    pub fn erase(inout self, forward: bool, word: bool) -> bool can(Alloc, Ffi) {
+        if self.cursor != self.anchor { return self.commit(""); }
+        let p = self.adjacent(forward, word);
+        let at = self.cursor;
+        if p == at { return false; }
+        if p < at { return self.change(p, at, ""); }
+        return self.change(at, p, "");
+    }
+    pub fn delete_surrounding(inout self, before: usize, after: usize) -> bool can(Alloc) {
+        let at = self.cursor;
+        let a = boundary(self.value(), if before > at { 0usize } else { at - before });
+        let b = boundary(self.value(), if after > self.text.len() - at { self.text.len() } else { at + after });
+        if a == b { return false; }
+        return self.change(a, b, "");
+    }
+}
+
+pub struct Caret { pub x: f32, pub line: usize }
+pub fn caret_at(run: TextRun, pos: usize, trailing: bool) -> Caret {
+    for i in 0usize..run.lines.len() {
+        let l = run.lines[i];
+        if pos < l.start_byte || pos > l.end_byte { continue; }
+        if pos == l.end_byte {
+            if !trailing && i + 1usize < run.lines.len() && run.lines[i + 1usize].start_byte == pos { continue; }
+            return Caret { x: line_end_x(l), line: i };
+        }
+        for c in run.clusters {
+            if c.start_byte <= pos && pos < c.end_byte { return Caret { x: c.caret_x, line: i }; }
+        }
+    }
+    return Caret { x: 0.0, line: 0usize };
+}
+
+fn precedes(x: f32, a: usize, y: f32, b: usize, rtl: bool) -> bool {
+    return x < y || (x == y && (if rtl { a > b } else { a < b }));
+}
+
+fn visual_step(run: TextRun, at: Caret, cursor: usize, right: bool) -> Option[usize] {
+    let line = run.lines[at.line];
+    var pos = line.end_byte;
+    var x = line_end_x(line);
+    var found = pos != cursor && precedes(at.x, cursor, x, pos, line.rtl) == right;
+    for c in run.clusters {
+        if c.line != at.line || c.start_byte == cursor { continue; }
+        if precedes(at.x, cursor, c.caret_x, c.start_byte, line.rtl) != right { continue; }
+        if !found || precedes(c.caret_x, c.start_byte, x, pos, line.rtl) == right {
+            x = c.caret_x;
+            pos = c.start_byte;
+            found = true;
+        }
+    }
+    return if found { Some(pos) } else { None };
+}
+
+struct Stop { x: f32, pos: usize }
+struct WordCluster { x: f32, rtl: bool, boundary: bool, space: bool }
+
+// Word jumps inspect both neighbors of a visual stop. At a bidi boundary
+// the two neighboring clusters need not be adjacent in the input string.
+fn visual_word(value: Slice[u8], run: TextRun, line: usize, cursor: usize, right: bool) -> Option[usize] can(Alloc, Ffi) {
+    let l = run.lines[line];
+    let input = match Utf8.checked(value[l.start_byte..l.end_byte]) { Some(v) => v, None => return None };
+    var breaks = match WordBreaks.new(input) { Ok(v) => move v, Err(_) => return None };
+    defer (move breaks).dispose();
+    var stops = Vec::[Stop].new();
+    defer (move stops).dispose();
+    var clusters = Vec::[WordCluster].new();
+    defer (move clusters).dispose();
+    var edge = l.start_byte;
+    for c in run.clusters {
+        if c.line != line { continue; }
+        while edge < c.start_byte {
+            edge = match breaks.next_word_break() { Some(v) => l.start_byte + v, None => l.end_byte };
+        }
+        let space = segment_kind(input, c.start_byte - l.start_byte, c.end_byte - l.start_byte) == Segment.Space;
+        if clusters.push(WordCluster { x: if c.rtl { c.trailing_x } else { c.leading_x }, rtl: c.rtl, boundary: edge == c.start_byte, space: space }) != Ok(()) { return None; }
+        if stops.push(Stop { x: c.caret_x, pos: c.start_byte }) != Ok(()) { return None; }
+    }
+    if stops.push(Stop { x: line_end_x(l), pos: l.end_byte }) != Ok(()) { return None; }
+    stops.sort_by(|a, b| { return precedes(a.x, a.pos, b.x, b.pos, l.rtl); });
+    clusters.sort_by(|a, b| { return a.x < b.x; });
+    var i = 0usize;
+    while i < stops.len() && stops.as_slice()[i].pos != cursor { i += 1usize; }
+    if i == stops.len() || (right && i == clusters.len()) || (!right && i == 0usize) { return None; }
+    loop {
+        if right { i += 1usize; } else { i -= 1usize; }
+        if i == 0usize || i == clusters.len() { break; }
+        let a = clusters.as_slice()[i - 1usize];
+        let b = clusters.as_slice()[i];
+        let hit = if right {
+            if a.rtl { a.boundary && !a.space } else { b.boundary && !a.space }
+        } else {
+            if a.rtl { a.boundary && (a.space || (b.boundary && !b.space)) } else { b.boundary && !b.space }
+        };
+        if hit { break; }
+    }
+    while i > 0usize && i < clusters.len() {
+        let adj = clusters.as_slice()[if right { i } else { i - 1usize }];
+        if !adj.space || adj.rtl == right { break; }
+        if right { i += 1usize; } else { i -= 1usize; }
+    }
+    return Some(stops.as_slice()[i].pos);
+}

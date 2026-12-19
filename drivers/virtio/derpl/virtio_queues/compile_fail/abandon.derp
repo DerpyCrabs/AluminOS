@@ -1,0 +1,4 @@
+import ring.{ QueueOwner };
+
+// DL3101
+fn abandon(own owner: QueueOwner) {}

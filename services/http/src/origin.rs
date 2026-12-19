@@ -1,38 +1,143 @@
-//! Supported native HTTPS DNS authority validation, independent of a browser.
+use crate::http_ffi as ffi;
 use alloc::string::String;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Error { Invalid, Unsupported, Capacity }
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct HttpsOrigin {host:String,port:u16}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Unsupported,
+    Capacity,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpsOrigin {
+    host: String,
+    service: u16,
+    canonical: String,
+}
 impl HttpsOrigin {
-    pub fn parse(value:&str)->Result<Self,Error>{
-        let (scheme,rest)=value.split_once("://").ok_or(Error::Invalid)?;
-        if !scheme.eq_ignore_ascii_case("https"){return Err(Error::Unsupported);}
-        Self::parse_authority(rest.strip_suffix('/').unwrap_or(rest))
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::read(value, false)
     }
-    /// Validate the authority already separated by a URL consumer.
-    pub fn parse_authority(authority:&str)->Result<Self,Error>{
-        if authority.is_empty()||authority.bytes().any(|b|!(33..=126).contains(&b)||matches!(b,b'/'|b'?'|b'#'|b'\\'|b'@')){return Err(Error::Invalid);}
-        let mut parts=authority.split(':');let host=parts.next().ok_or(Error::Invalid)?;let port=parts.next();
-        if parts.next().is_some()||host.is_empty()||host.len()>253{return Err(Error::Invalid);}
-        let numeric=|label:&str|label.bytes().all(|b|b.is_ascii_digit())||label.strip_prefix("0x").or_else(||label.strip_prefix("0X")).is_some_and(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_hexdigit()));
-        if host.split('.').all(numeric)||host.split('.').any(|s|s.is_empty()||s.len()>63||!s.as_bytes()[0].is_ascii_alphanumeric()||!s.as_bytes()[s.len()-1].is_ascii_alphanumeric()||!s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')){return Err(Error::Invalid);}
-        let port=match port{None=>443,Some(text)=>{
-            if text.is_empty(){return Err(Error::Invalid);}
-            let port=text.bytes().try_fold(0u16,|n,b|if b.is_ascii_digit(){n.checked_mul(10)?.checked_add(u16::from(b-b'0'))}else{None}).ok_or(Error::Invalid)?;
-            if port==0{return Err(Error::Invalid);}port
-        }};
-        let mut name=String::new();name.try_reserve(host.len()).map_err(|_|Error::Capacity)?;name.push_str(host);name.make_ascii_lowercase();
-        Ok(Self{host:name,port})
+    pub fn parse_authority(authority: &str) -> Result<Self, Error> {
+        Self::read(authority, true)
     }
-    pub fn into_parts(self)->(String,u16){(self.host,self.port)}
-    pub fn host(&self)->&str{&self.host}
-    pub fn port(&self)->u16{self.port}
-    pub fn canonical(&self)->Result<String,Error>{
-        use core::fmt::Write;
-        let mut value=String::new();value.try_reserve(8+self.host.len()+6).map_err(|_|Error::Capacity)?;
-        value.push_str("https://");value.push_str(&self.host);
-        if self.port!=443{write!(value,":{}",self.port).map_err(|_|Error::Capacity)?;}
+    fn read(value: &str, bare: bool) -> Result<Self, Error> {
+        let (r, bytes) = ffi::bytes(|dst| ffi::http_origin(value.as_bytes(), bare, dst))
+            .map_err(|_| Error::Capacity)?;
+        match r.error {
+            0 => (),
+            2 => return Err(Error::Unsupported),
+            3 => return Err(Error::Capacity),
+            _ => return Err(Error::Invalid),
+        }
+        let canonical = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+        let start = "https://".len();
+        let mut host = String::new();
+        host.try_reserve_exact(r.detail)
+            .map_err(|_| Error::Capacity)?;
+        host.push_str(&canonical[start..start + r.detail]);
+        Ok(Self {
+            host,
+            service: r.kind as u16,
+            canonical,
+        })
+    }
+    pub fn into_parts(self) -> (String, u16) {
+        (self.host, self.service)
+    }
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+    pub fn port(&self) -> u16 {
+        self.service
+    }
+    pub fn canonical(&self) -> Result<String, Error> {
+        let mut value = String::new();
+        value
+            .try_reserve_exact(self.canonical.len())
+            .map_err(|_| Error::Capacity)?;
+        value.push_str(&self.canonical);
         Ok(value)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Redirect {
+    pub url: String,
+    pub path_offset: usize,
+    pub rewrite_to_get: bool,
+    pub filter_credentials: bool,
+    pub secure: bool,
+}
+
+/// Resolve a Location against the current URL. The caller authorizes the new destination.
+pub fn redirect(
+    base: &str,
+    method: &[u8],
+    status: u16,
+    location: &str,
+    hops: usize,
+    allow_downgrade: bool,
+) -> Result<Option<Redirect>, crate::Error> {
+    let (r, bytes) = ffi::bytes(|dst| {
+        ffi::http_redirect(
+            base.as_bytes(),
+            method,
+            status,
+            location.as_bytes(),
+            hops,
+            if allow_downgrade { 2 } else { 1 },
+            dst,
+        )
+    })?;
+    r.checked()?;
+    if r.kind & 1 == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Redirect {
+        url: String::from_utf8(bytes).map_err(|_| crate::Error::Invalid)?,
+        path_offset: r.detail,
+        rewrite_to_get: r.kind & 2 != 0,
+        filter_credentials: r.kind & 4 != 0,
+        secure: r.kind & 8 != 0,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn canonical_name_and_authority_agree() {
+        let origin = HttpsOrigin::parse("HTTPS://ExAmple.test:443/").unwrap();
+        assert_eq!(
+            origin,
+            HttpsOrigin::parse_authority("example.test").unwrap()
+        );
+        assert_eq!(origin.canonical().unwrap(), "https://example.test");
+        let other = HttpsOrigin::parse_authority("EXAMPLE.test:8443").unwrap();
+        assert_eq!(other.canonical().unwrap(), "https://example.test:8443");
+        assert_eq!(other.into_parts(), (String::from("example.test"), 8443));
+        assert_eq!(
+            HttpsOrigin::parse_authority("user@example.test"),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn redirect_preserves_policy_and_path_boundary() {
+        let base = "https://app.test/a/b";
+        let target = redirect(base, b"POST", 302, "//data.test:443/c/../d#x", 0, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.url, "https://data.test/d");
+        assert_eq!(&target.url[target.path_offset..], "/d");
+        assert!(target.secure && target.filter_credentials && target.rewrite_to_get);
+        assert_eq!(
+            redirect(base, b"GET", 307, "http://app.test/", 0, false),
+            Err(crate::Error::Invalid)
+        );
+        assert_eq!(
+            redirect(base, b"GET", 307, "../c", 10, false),
+            Err(crate::Error::Limit)
+        );
     }
 }

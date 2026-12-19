@@ -1,0 +1,24 @@
+pub const BOUNDS: u32 = 1u32;
+pub const DESC: u32 = 2u32;
+pub const UNSUP: u32 = 3u32;
+pub const BUSY: u32 = 4u32;
+pub const COMPLETION: u32 = 5u32;
+pub const MALFORMED: u32 = 6u32;
+
+pub fn le(b: Slice[u8], i: usize) -> u16
+requires(i <= b.len() && b.len() - i >= 2usize) {
+    return (b[i] as u16) | ((b[i + 1] as u16) << 8);
+}
+
+pub fn be(b: Slice[u8], i: usize, n: usize) -> u64
+requires(i <= b.len() && b.len() - i >= n) {
+    var v = 0u64;
+    for j in 0usize..n { v = (v << 8) | b[i + j] as u64; }
+    return v;
+}
+
+pub fn fits(at: usize, n: usize, limit: usize) -> bool
+ensures(result == (at <= limit && n <= limit - at))
+ensures(!result || at + n <= limit) {
+    return at <= limit && n <= limit - at;
+}

@@ -1,0 +1,1007 @@
+import c_abi.{ wls_create, wls_connect, wls_destroy, wls_disconnect, wls_feed, wls_read, wls_reclaim, wls_extent, wls_failed, wls_pointer, wls_focus, wls_key, wls_modifiers, wls_rect, wls_next, wls_label, wls_drawn, wls_present, wls_configure, wls_close, wls_ping, wls_global, wls_output, wls_dmabuf_enable, wls_dmabuf, wls_viewport };
+import wire.{ Queue, word };
+import state.{ Position, Rect };
+import shell.{ placement };
+
+fn start() -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    let id = wls_create(800, 600, 1, 77, 123);
+    assert(id != 0);
+    return id;
+}
+
+fn stop(id: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var f = [0u64; 4];
+    assert_eq(wls_destroy(id, f.as_mut_slice()), 0usize);
+}
+
+fn flush(h: u64, inout q: Queue) -> u32 can(Alloc, LockLevel <= 1) {
+    let f = [0u64];
+    let status = wls_feed(h, q.bytes.as_slice(), f[..0]);
+    q.bytes.clear();
+    q.packets.clear();
+    return status;
+}
+
+fn send(h: u64, inout q: Queue) can(Alloc, Panic, LockLevel <= 1) { assert_eq(flush(h, inout q), 1u32); }
+fn bind(inout q: Queue, name: u32, s: Slice[u8], v: u32, id: u32) can(Alloc) {
+    q.begin(2, 0);
+    q.uint(name);
+    q.string(s);
+    q.uint(v);
+    q.uint(id);
+    q.end();
+}
+
+fn event(h: u64, id: u32, op: u32) -> u32 can(Alloc, Panic, LockLevel <= 1) {
+    var b = [0u8; 256];
+    var rights = [0u64; 2];
+    let n = wls_read(h, b.as_mut_slice(), rights.as_mut_slice());
+    assert(n >= 8 && n <= 256);
+    assert_eq(word(b[..], 0), id);
+    assert_eq(word(b[..], 4), ((n as u32) << 16) | op);
+    if rights[0] != 0 { assert_eq(rights[0], 77u64); assert_eq(rights[1], 0u64); assert_eq(word(b[..], 12), 123u32); }
+    return word(b[..], 8);
+}
+
+fn quiet(h: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var b = [0u8; 8];
+    var f = [0u64; 2];
+    assert_eq(wls_read(h, b.as_mut_slice(), f.as_mut_slice()), 0usize);
+}
+
+fn setup(h: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(1, 1, 2);
+    send(h, inout q);
+    for i in 1u32..10u32 { assert_eq(event(h, 2, 0), i); }
+    bind(inout q, 1, "wl_compositor", 4, 3);
+    bind(inout q, 2, "wl_shm", 1, 4);
+    bind(inout q, 3, "xdg_wm_base", 3, 5);
+    bind(inout q, 4, "wl_seat", 5, 6);
+    bind(inout q, 5, "wl_output", 3, 7);
+    bind(inout q, 6, "wl_subcompositor", 1, 8);
+    bind(inout q, 7, "zxdg_decoration_manager_v1", 1, 9);
+    bind(inout q, 8, "wl_data_device_manager", 2, 10);
+    q.one(3, 0, 11);
+    send(h, inout q);
+    assert_eq(event(h, 4, 0), 0u32);
+    assert_eq(event(h, 4, 0), 1u32);
+    assert_eq(event(h, 6, 0), 3u32);
+    let _ = event(h, 6, 1);
+    let _ = event(h, 7, 0);
+    assert_eq(event(h, 7, 1), 3u32);
+    assert_eq(event(h, 7, 3), 1u32);
+    let _ = event(h, 7, 2);
+    quiet(h);
+}
+
+fn pool(h: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.two(4, 0, 12, 4096);
+    send(h, inout q);
+    let fd = [88u64, 4096u64];
+    assert_eq(wls_feed(h, "", fd[..]), 1u32);
+}
+
+fn buffer(inout q: Queue, w: u32, h: u32, stride: u32) can(Alloc) {
+    q.begin(12, 0);
+    q.uint(13);
+    q.uint(0);
+    q.uint(w);
+    q.uint(h);
+    q.uint(stride);
+    q.uint(1);
+    q.end();
+}
+
+fn attach(inout q: Queue, s: u32, b: u32) can(Alloc) { q.begin(s, 1); q.uint(b); q.uint(0); q.uint(0); q.end(); }
+fn area(inout q: Queue, id: u32, op: u32, x: u32) can(Alloc) { q.begin(id, op); q.uint(x); q.uint(0); q.uint(8); q.uint(8); q.end(); }
+fn retire(h: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var info = [0u64; 40];
+    let t = wls_next(h, 0, info.as_mut_slice());
+    assert(t != 0);
+    assert(wls_present(h, t, 100));
+}
+
+fn top(h: u64) can(Alloc, Panic, LockLevel <= 1) {
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.two(5, 2, 14, 11);
+    q.one(14, 1, 15);
+    q.text(15, 2, "Test");
+    q.text(15, 3, "app");
+    q.empty(11, 6);
+    send(h, inout q);
+    let _ = event(h, 15, 0);
+    let serial = event(h, 14, 0);
+    assert(serial != 0);
+    q.one(14, 4, serial);
+    send(h, inout q);
+    retire(h);
+}
+
+@test
+fn handshake_and_present() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    pool(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    buffer(inout q, 32, 32, 128);
+    q.empty(12, 1);
+    send(h, inout q);
+    assert_eq(event(h, 1, 1), 12u32);
+    top(h);
+    attach(inout q, 11, 13);
+    area(inout q, 11, 9, 2);
+    q.one(11, 3, 16);
+    q.empty(11, 6);
+    send(h, inout q);
+    assert_eq(event(h, 11, 0), 7u32);
+    quiet(h);
+    var v = [0u64; 40];
+    let t = wls_next(h, 0, v.as_mut_slice());
+    assert(t != 0 && v[6] == 1 && v[13] == 88 && v[17] == 128 && v[36] == 1);
+    var rect = [0u64; 6];
+    assert(wls_rect(h, t, 0, rect.as_mut_slice()));
+    assert(rect[0] == 1 && rect[2] == 2);
+    var label = [0u8; 5];
+    assert_eq(wls_label(h, t, false, label.as_mut_slice()), 4usize);
+    assert_eq(label[0], 84u8);
+    assert_eq(wls_reclaim(h), 0u64);
+    assert(wls_present(h, t, 234));
+    assert(!wls_present(h, t, 235));
+    let _ = event(h, 13, 0);
+    assert_eq(event(h, 16, 0), 234u32);
+    assert_eq(event(h, 1, 1), 16u32);
+    q.one(6, 0, 16);
+    q.one(6, 1, 17);
+    send(h, inout q);
+    assert_eq(event(h, 17, 0), 1u32);
+    assert_eq(event(h, 17, 5), 25u32);
+    let enter = wls_pointer(h, 0, 11, 0, 256, 512);
+    assert_eq(event(h, 16, 0), enter);
+    let _ = event(h, 16, 5);
+    assert(wls_pointer(h, 2, 11, 40, 257, 513) != 0);
+    assert_eq(event(h, 16, 2), 40u32);
+    let _ = event(h, 16, 5);
+    let keys = [42u64];
+    let serial = wls_focus(h, 11, keys[..]);
+    assert_eq(event(h, 17, 1), serial);
+    let _ = event(h, 17, 4);
+    let key = wls_key(h, 42, 30, 1);
+    assert_eq(event(h, 17, 3), key);
+    let mods = wls_modifiers(h, 1, 0, 0, 0);
+    assert_eq(event(h, 17, 4), mods);
+    assert(wls_close(h, 11));
+    let _ = event(h, 15, 1);
+    q.empty(13, 0);
+    send(h, inout q);
+    assert_eq(event(h, 1, 1), 13u32);
+    assert_eq(wls_reclaim(h), 88u64);
+    q.empty(999, 0);
+    assert_eq(flush(h, inout q), 2u32);
+    assert_eq(event(h, 1, 0), 1u32);
+    assert(wls_failed(h));
+    assert_eq(wls_disconnect(h, v.as_mut_slice()), 0usize);
+    stop(id);
+}
+
+@test
+fn early_buffer_is_fatal() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    pool(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    buffer(inout q, 1, 1, 4);
+    q.two(5, 2, 14, 11);
+    q.one(14, 1, 15);
+    attach(inout q, 11, 13);
+    q.empty(11, 6);
+    assert_eq(flush(h, inout q), 2u32);
+    assert_eq(event(h, 1, 0), 14u32);
+    var f = [0u64];
+    assert_eq(wls_destroy(id, f.as_mut_slice()[..0]), 1usize);
+    assert_eq(wls_destroy(id, f.as_mut_slice()), 1usize);
+    assert_eq(f[0], 88u64);
+}
+
+@test
+fn serial_history_and_ping() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    top(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    let a = wls_configure(h, 11, 12, 30, 1);
+    let b = wls_configure(h, 11, 20, 30, 8);
+    assert(a != b);
+    let _ = event(h, 15, 0);
+    assert_eq(event(h, 14, 0), a);
+    let _ = event(h, 15, 0);
+    assert_eq(event(h, 14, 0), b);
+    let p = wls_ping(h, 5);
+    assert_eq(event(h, 5, 0), p);
+    q.one(5, 3, p);
+    q.one(14, 4, b);
+    send(h, inout q);
+    q.one(14, 4, a);
+    assert_eq(flush(h, inout q), 2u32);
+    assert_eq(event(h, 1, 0), 14u32);
+    stop(id);
+}
+
+@test
+fn sync_child_and_region_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(3, 0, 12);
+    q.begin(8, 1);
+    q.uint(13);
+    q.uint(12);
+    q.uint(11);
+    q.end();
+    q.two(13, 1, 6, 7);
+    q.one(3, 1, 14);
+    area(inout q, 14, 1, 1);
+    area(inout q, 14, 2, 3);
+    q.one(12, 5, 14);
+    q.empty(14, 0);
+    q.empty(12, 6);
+    send(h, inout q);
+    var v = [0u64; 40];
+    assert_eq(wls_next(h, 0, v.as_mut_slice()), 0u64);
+    q.empty(11, 6);
+    send(h, inout q);
+    let t = wls_next(h, 0, v.as_mut_slice());
+    assert(t != 0 && v[36] == 2 && v[6] == 3);
+    var a = [0u64; 6];
+    assert(wls_rect(h, t, 1, a.as_mut_slice()));
+    assert_eq(a[1], 1u64);
+    retire(h);
+    retire(h);
+    retire(h);
+    q.empty(13, 5);
+    q.empty(12, 6);
+    send(h, inout q);
+    retire(h);
+    stop(id);
+}
+
+@test
+fn position_constraints() can(Panic) {
+    let p = Position { area: Rect { x: 90, y: 90, w: 10, h: 10, ..default }, width: 20, height: 30, gravity: 8, anchor: 8, adjust: 12, ..default };
+    let r = placement(p, 100, 100);
+    assert(r.x == 70 && r.y == 60);
+}
+
+@test
+fn pool_resize_and_destroy_in_flight() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    pool(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    assert(wls_extent(h, 88, 8192));
+    q.one(12, 2, 8192);
+    buffer(inout q, 32, 64, 128);
+    attach(inout q, 11, 13);
+    q.empty(11, 6);
+    q.empty(12, 1);
+    q.empty(13, 0);
+    q.one(3, 1, 13);
+    send(h, inout q);
+    assert_eq(wls_reclaim(h), 0u64);
+    retire(h);
+    assert_eq(wls_reclaim(h), 88u64);
+    let _ = event(h, 11, 0);
+    let _ = event(h, 1, 1);
+    let _ = event(h, 1, 1);
+    quiet(h);
+    stop(id);
+}
+
+@test
+fn registry_changes_and_sync() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    assert(wls_global(id, 7, false));
+    assert_eq(event(h, 2, 1), 7u32);
+    assert(wls_output(id, 1600, 1200, 2));
+    let _ = event(h, 7, 0);
+    let _ = event(h, 7, 1);
+    assert_eq(event(h, 7, 3), 2u32);
+    let _ = event(h, 7, 2);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(1, 0, 12);
+    send(h, inout q);
+    let _ = event(h, 12, 0);
+    assert_eq(event(h, 1, 1), 12u32);
+    stop(id);
+}
+
+@test
+fn clipboard_across_clients() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let a = wls_connect(id);
+    let b = wls_connect(id);
+    setup(a);
+    setup(b);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.two(10, 1, 12, 6);
+    q.one(10, 0, 13);
+    q.text(13, 0, "text/plain");
+    send(a, inout q);
+    q.two(10, 1, 12, 6);
+    send(b, inout q);
+    let fd = [94u64, 0u64];
+    let serial = wls_focus(a, 11, fd[..0]);
+    assert_eq(event(a, 12, 5), 0u32);
+    q.two(12, 1, 13, serial);
+    send(a, inout q);
+    let own_offer = event(a, 12, 0);
+    let _ = event(a, own_offer, 0);
+    assert_eq(event(a, 12, 5), own_offer);
+    assert(wls_focus(b, 11, fd[..0]) != 0);
+    let offer = event(b, 12, 0);
+    assert(offer >= 0xff000000);
+    let _ = event(b, offer, 0);
+    assert_eq(event(b, 12, 5), offer);
+    q.text(offer, 1, "text/plain");
+    assert_eq(wls_feed(b, q.bytes.as_slice(), fd[..]), 1u32);
+    var bytes = [0u8; 32];
+    var rights = [0u64; 2];
+    assert_eq(wls_read(a, bytes.as_mut_slice(), rights.as_mut_slice()), 24usize);
+    assert(word(bytes[..], 0) == 13 && word(bytes[..], 4) == 1572865 && rights[0] == 94 && rights[1] == 1);
+    assert_eq(wls_disconnect(a, rights.as_mut_slice()), 0usize);
+    assert_eq(event(b, 12, 5), 0u32);
+    stop(id);
+}
+
+@test
+fn decorated_popup_reposition() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    pool(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    buffer(inout q, 32, 32, 128);
+    q.two(5, 2, 14, 11);
+    q.one(14, 1, 15);
+    q.two(9, 1, 16, 15);
+    q.one(16, 1, 1);
+    q.empty(11, 6);
+    send(h, inout q);
+    assert_eq(event(h, 16, 0), 1u32);
+    let _ = event(h, 15, 0);
+    let serial = event(h, 14, 0);
+    retire(h);
+    q.one(14, 4, serial);
+    attach(inout q, 11, 13);
+    q.empty(11, 6);
+    send(h, inout q);
+    let _ = event(h, 11, 0);
+    retire(h);
+    let _ = event(h, 13, 0);
+    q.one(3, 0, 17);
+    q.two(5, 2, 18, 17);
+    q.one(5, 1, 19);
+    q.two(19, 1, 6, 6);
+    area(inout q, 19, 2, 4);
+    q.begin(18, 2);
+    q.uint(20);
+    q.uint(14);
+    q.uint(19);
+    q.end();
+    q.empty(17, 6);
+    send(h, inout q);
+    assert_eq(event(h, 20, 0), 5u32);
+    let first = event(h, 18, 0);
+    retire(h);
+    q.one(18, 4, first);
+    q.empty(19, 7);
+    q.two(19, 6, 7, 8);
+    q.two(20, 2, 19, 888);
+    send(h, inout q);
+    assert_eq(event(h, 20, 2), 888u32);
+    assert_eq(event(h, 20, 0), 12u32);
+    let second = event(h, 18, 0);
+    q.one(18, 4, second);
+    attach(inout q, 17, 13);
+    q.empty(17, 6);
+    send(h, inout q);
+    var v = [0u64; 40];
+    let t = wls_next(h, 0, v.as_mut_slice());
+    assert(t != 0 && v[6] == 2 && v[8] == 12 && v[9] == 9);
+    retire(h);
+    let _ = event(h, 17, 0);
+    let _ = event(h, 13, 0);
+    assert(wls_output(id, 640, 480, 1));
+    let _ = event(h, 7, 0);
+    let _ = event(h, 7, 1);
+    let _ = event(h, 7, 3);
+    let _ = event(h, 7, 2);
+    let _ = event(h, 20, 0);
+    let _ = event(h, 18, 0);
+    assert(wls_close(h, 17));
+    let _ = event(h, 20, 1);
+    assert(!wls_close(h, 17));
+    assert(wls_next(h, 0, v.as_mut_slice()) != 0 && v[4] == 1 && v[34] == 0);
+    assert_eq(wls_destroy(id, v.as_mut_slice()), 1usize);
+}
+
+@test
+fn configure_state_is_serial_specific() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    top(h);
+    let first = wls_configure(h, 11, 300, 200, 4);
+    let second = wls_configure(h, 11, 512, 400, 8);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(14, 4, first);
+    q.empty(11, 6);
+    q.one(14, 4, second);
+    q.empty(11, 6);
+    send(h, inout q);
+    var v = [0u64; 40];
+    assert(wls_next(h, 0, v.as_mut_slice()) != 0);
+    assert_eq(v[32], 4u64);
+    assert(wls_next(h, 1, v.as_mut_slice()) != 0);
+    assert_eq(v[32], 8u64);
+    stop(id);
+}
+
+@test
+fn callbacks_keep_request_order() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(3, 1, 12);
+    for j in 13u32..18u32 { q.one(11, 3, j); }
+    q.empty(12, 0);
+    q.empty(11, 6);
+    send(h, inout q);
+    assert_eq(event(h, 1, 1), 12u32);
+    retire(h);
+    for j in 13u32..18u32 { assert_eq(event(h, j, 0), 100u32); assert_eq(event(h, 1, 1), j); }
+    stop(id);
+}
+
+@test
+fn parent_group_follows_unrelated_commit() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(3, 0, 12);
+    q.one(3, 0, 13);
+    q.begin(8, 1);
+    q.uint(14);
+    q.uint(12);
+    q.uint(11);
+    q.end();
+    q.empty(12, 6);
+    q.empty(13, 6);
+    q.empty(11, 6);
+    send(h, inout q);
+    var v = [0u64; 40];
+    assert(wls_next(h, 0, v.as_mut_slice()) != 0);
+    assert_eq(v[3], 13u64);
+    assert(wls_next(h, 1, v.as_mut_slice()) != 0);
+    let group = v[1];
+    assert_eq(v[3], 12u64);
+    assert(wls_next(h, 2, v.as_mut_slice()) != 0);
+    assert_eq(v[1], group);
+    assert_eq(v[3], 11u64);
+    stop(id);
+}
+
+@test
+fn pointer_focus_and_window_actions() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    let b = wls_connect(id);
+    setup(h);
+    setup(b);
+    top(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(6, 0, 16);
+    q.one(3, 0, 17);
+    send(h, inout q);
+    let enter = wls_pointer(h, 0, 11, 0, 0, 0);
+    assert_eq(event(h, 16, 0), enter);
+    let _ = event(h, 16, 5);
+    q.begin(16, 0);
+    q.uint(enter);
+    q.uint(17);
+    q.uint(4);
+    q.uint(8);
+    q.end();
+    send(h, inout q);
+    var v = [0u64; 40];
+    assert(wls_next(h, 0, v.as_mut_slice()) != 0 && v[4] == 3 && v[6] == 4);
+    retire(h);
+    let press = wls_pointer(h, 3, 11, 10, 272, 1);
+    assert_eq(event(h, 16, 3), press);
+    let _ = event(h, 16, 5);
+    q.two(15, 5, 6, press);
+    q.begin(15, 6);
+    q.uint(6);
+    q.uint(press);
+    q.uint(10);
+    q.end();
+    q.empty(15, 13);
+    send(h, inout q);
+    assert(wls_next(h, 0, v.as_mut_slice()) != 0 && v[4] == 5);
+    assert(wls_next(h, 1, v.as_mut_slice()) != 0 && v[4] == 6 && v[5] == 10);
+    assert(wls_next(h, 2, v.as_mut_slice()) != 0 && v[4] == 8);
+    assert(wls_pointer(h, 4, 11, 20, 0, 0xfffffe00) != 0);
+    assert_eq(event(h, 16, 4), 20u32);
+    let _ = event(h, 16, 5);
+    assert(wls_pointer(b, 0, 11, 21, 0, 0) != 0);
+    let _ = event(h, 16, 1);
+    let _ = event(h, 16, 5);
+    assert_eq(wls_pointer(h, 2, 11, 22, 4, 4), 0u32);
+    stop(id);
+}
+
+@test
+fn fragmented_rights_and_short_reads() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.two(4, 0, 12, 4096);
+    q.two(4, 0, 13, 256);
+    q.one(1, 0, 14);
+    let rights = [90u64, 4096u64, 91u64, 256u64];
+    assert_eq(wls_feed(h, q.bytes.as_slice()[..7], rights[..]), 1u32);
+    quiet(h);
+    assert_eq(wls_feed(h, q.bytes.as_slice()[7..], rights[..0]), 1u32);
+    var small = [0u8; 1];
+    var f = [0u64; 2];
+    assert_eq(wls_read(h, small.as_mut_slice(), f.as_mut_slice()), 12usize);
+    let _ = event(h, 14, 0);
+    let _ = event(h, 1, 1);
+    assert_eq(wls_disconnect(h, f.as_mut_slice()[..1]), 2usize);
+    assert_eq(wls_disconnect(h, f.as_mut_slice()), 2usize);
+    assert(f[0] == 90 && f[1] == 91);
+    stop(id);
+}
+
+@test
+fn direct_reader_keeps_lease_after_callback() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    setup(h);
+    pool(h);
+    var q = Queue.new();
+    defer (move q).dispose();
+    buffer(inout q, 16, 16, 64);
+    attach(inout q, 11, 13);
+    q.one(11, 3, 14);
+    q.empty(11, 6);
+    send(h, inout q);
+    let _ = event(h, 11, 0);
+    var info = [0u64; 40];
+    let ticket = wls_next(h, 0, info.as_mut_slice());
+    assert(wls_drawn(h, ticket, 33));
+    assert(!wls_drawn(h, ticket, 34));
+    assert_eq(event(h, 14, 0), 33u32);
+    let _ = event(h, 1, 1);
+    quiet(h);
+    attach(inout q, 11, 0);
+    q.empty(11, 6);
+    send(h, inout q);
+    let _ = event(h, 11, 1);
+    let next = wls_next(h, 0, info.as_mut_slice());
+    assert(next != 0 && next != ticket);
+    assert(wls_present(h, next, 42));
+    quiet(h);
+    assert(wls_present(h, ticket, 43));
+    let _ = event(h, 13, 0);
+    quiet(h);
+    assert_eq(wls_destroy(id, info.as_mut_slice()), 1usize);
+}
+
+fn check_global(h: u64, name: u32, interface: Slice[u8], version: u32) can(Alloc, Panic, LockLevel <= 1) {
+    var b = [0u8; 64];
+    var rights = [0u64; 2];
+    let n = wls_read(h, b.as_mut_slice(), rights.as_mut_slice());
+    assert_eq(n, 20usize + ((interface.len() + 4) & ~3usize));
+    assert_eq(word(b[..], 0), 2u32);
+    assert_eq(word(b[..], 4), (n as u32) << 16);
+    assert_eq(word(b[..], 8), name);
+    assert_eq(word(b[..], 12), (interface.len() + 1) as u32);
+    for j in 0usize..interface.len() { assert_eq(b[16 + j], interface[j]); }
+    assert_eq(b[16 + interface.len()], 0u8);
+    assert_eq(word(b[..], n - 4), version);
+}
+
+fn check_feedback(h: u64, id: u32) can(Alloc, Panic, LockLevel <= 1) {
+    var b = [0u8; 32];
+    var rights = [0u64; 2];
+    let ops = [1u32, 2u32, 4u32, 5u32, 6u32, 3u32, 0u32];
+    let sizes = [12usize, 20usize, 20usize, 20usize, 12usize, 8usize, 8usize];
+    assert_eq(wls_read(h, b.as_mut_slice()[..8], rights.as_mut_slice()), 12usize);
+    for j in 0usize..7usize {
+        let n = wls_read(h, b.as_mut_slice(), rights.as_mut_slice());
+        assert_eq(n, sizes[j]);
+        assert_eq(word(b[..], 0), id);
+        assert_eq(word(b[..], 4), ((n as u32) << 16) | ops[j]);
+        assert_eq(rights[1], 0u64);
+        if j == 0 {
+            assert_eq(rights[0], 91u64);
+            assert_eq(word(b[..], 8), 48u32);
+        } else { assert_eq(rights[0], 0u64); }
+        if j == 1 || j == 2 {
+            assert_eq(word(b[..], 8), 8u32);
+            assert_eq(word(b[..], 12), 0x87654321u32);
+            assert_eq(word(b[..], 16), 0xfedcba98u32);
+        }
+        if j == 3 {
+            assert_eq(word(b[..], 8), 6u32);
+            assert_eq(word(b[..], 12), 0x00010000u32);
+            assert_eq(word(b[..], 16), 2u32);
+        }
+        if j == 4 { assert_eq(word(b[..], 8), 0u32); }
+    }
+}
+
+@test
+fn gpu_feedback_and_registry() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = wls_connect(id);
+    assert(!wls_global(id, 10, true));
+    assert(!wls_dmabuf_enable(id, 0, 91, 48, 3));
+    assert(!wls_dmabuf_enable(id, 1, 0, 48, 3));
+    assert(!wls_dmabuf_enable(id, 1, 91, 48, 0));
+    assert(!wls_dmabuf_enable(id, 1, 91, 15, 1));
+    assert(!wls_dmabuf_enable(id, 1, 91, 16, 2));
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(1, 1, 2);
+    send(h, inout q);
+    for j in 1u32..9u32 { assert_eq(event(h, 2, 0), j); }
+    check_global(h, 9, "wp_viewporter", 1);
+    quiet(h);
+    assert(wls_dmabuf_enable(id, 0xfedcba9887654321, 91, 48, 3));
+    check_global(h, 10, "zwp_linux_dmabuf_v1", 4);
+    bind(inout q, 10, "zwp_linux_dmabuf_v1", 4, 3);
+    q.one(3, 2, 4);
+    q.one(1, 0, 5);
+    send(h, inout q);
+    check_feedback(h, 4);
+    let _ = event(h, 5, 0);
+    assert_eq(event(h, 1, 1), 5u32);
+    q.empty(4, 0);
+    bind(inout q, 1, "wl_compositor", 4, 5);
+    q.one(5, 0, 6);
+    q.two(3, 3, 7, 6);
+    q.empty(7, 0);
+    q.empty(3, 0);
+    send(h, inout q);
+    assert_eq(event(h, 1, 1), 4u32);
+    check_feedback(h, 7);
+    assert_eq(event(h, 1, 1), 7u32);
+    assert_eq(event(h, 1, 1), 3u32);
+    quiet(h);
+    assert_eq(wls_reclaim(h), 0u64);
+    stop(id);
+}
+
+fn page_client(id: u64, v: u32) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    assert(wls_dmabuf_enable(id, 42, 91, 48, 3));
+    let h = wls_connect(id);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(1, 1, 2);
+    bind(inout q, 1, "wl_compositor", 4, 3);
+    bind(inout q, 9, "wp_viewporter", 1, 4);
+    bind(inout q, 10, "zwp_linux_dmabuf_v1", v, 5);
+    q.one(3, 0, 6);
+    q.two(4, 1, 7, 6);
+    q.two(7, 2, 320, 240);
+    send(h, inout q);
+    for j in 1u32..11u32 { assert_eq(event(h, 2, 0), j); }
+    quiet(h);
+    return h;
+}
+
+fn plane(inout q: Queue, idx: u32, offset: u32, stride: u32) can(Alloc) {
+    q.begin(8, 1);
+    q.uint(idx);
+    q.uint(offset);
+    q.uint(stride);
+    q.uint(0x87654321);
+    q.uint(0x12345678);
+    q.end();
+}
+
+fn make_image(inout q: Queue, id: u32, width: u32, format: u32, flags: u32) can(Alloc) {
+    if id == 0 { q.begin(8, 2); } else { q.begin(8, 3); q.uint(id); }
+    q.uint(width);
+    q.uint(480);
+    q.uint(format);
+    q.uint(flags);
+    q.end();
+}
+
+fn source_rect(inout q: Queue, x: u32, y: u32, w: u32, h: u32) can(Alloc) {
+    q.begin(7, 1);
+    q.uint(x);
+    q.uint(y);
+    q.uint(w);
+    q.uint(h);
+    q.end();
+}
+
+fn page_frame(two: bool) can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = page_client(id, 3);
+    var q = Queue.new();
+    defer (move q).dispose();
+    let format = if two { 0x3231564eu32 } else { 0x34325258u32 };
+    let stride = if two { 640u32 } else { 2560u32 };
+    q.one(5, 1, 8);
+    plane(inout q, 0, 16, stride);
+    if two { plane(inout q, 1, 4096, 704); }
+    make_image(inout q, 0, 640, format, 0);
+    send(h, inout q);
+    quiet(h);
+    let fds = [101u64, 2000000u64, 102u64, 400000u64];
+    let n = if two { 4usize } else { 2usize };
+    assert_eq(wls_feed(h, "", fds[..n]), 1u32);
+    let buffer_id = event(h, 8, 0);
+    assert_eq(buffer_id, 0xff000000u32);
+    q.empty(8, 0);
+    source_rect(inout q, 128, 256, 639 * 256, 479 * 256);
+    attach(inout q, 6, buffer_id);
+    area(inout q, 6, 9, 0);
+    q.empty(6, 6);
+    send(h, inout q);
+    assert_eq(event(h, 1, 1), 8u32);
+    quiet(h);
+    assert_eq(wls_reclaim(h), 0u64);
+    var info = [0u64; 40];
+    let t = wls_next(h, 0, info.as_mut_slice());
+    assert(t != 0 && info[5] == 1 && info[12] != 0 && info[13] == 101 && info[14] == 16);
+    assert(info[15] == 640 && info[16] == 480 && info[17] == stride as u64 && info[18] == format as u64 && info[39] == 0);
+    var p = [99u64; 18];
+    var a = [0i32; 8];
+    assert(!wls_dmabuf(h, t, p.as_mut_slice()[..17]));
+    assert(!wls_viewport(h, t, a.as_mut_slice()[..7]));
+    assert(wls_dmabuf(h, t, p.as_mut_slice()));
+    assert(p[0] == 640 && p[1] == 480 && p[2] == format as u64 && p[3] == 0);
+    assert_eq(p[4], 0x8765432112345678u64);
+    assert_eq(p[5], (n / 2) as u64);
+    assert(p[6] == 101 && p[7] == 16 && p[8] == stride as u64);
+    if two { assert(p[9] == 102 && p[10] == 4096 && p[11] == 704); }
+    for j in (6usize + n / 2 * 3)..18usize { assert_eq(p[j], 0u64); }
+    assert(wls_viewport(h, t, a.as_mut_slice()));
+    assert(a[0] == 1 && a[1] == 128 && a[2] == 256 && a[3] == 639 * 256 && a[4] == 479 * 256);
+    assert(a[5] == 1 && a[6] == 320 && a[7] == 240);
+    assert(wls_present(h, t, 99));
+    assert(!wls_dmabuf(h, t, p.as_mut_slice()));
+    assert(!wls_viewport(h, t, a.as_mut_slice()));
+    let _ = event(h, buffer_id, 0);
+    assert_eq(wls_reclaim(h), 0u64);
+    q.empty(buffer_id, 0);
+    send(h, inout q);
+    quiet(h);
+    assert_eq(wls_reclaim(h), 101u64);
+    if two { assert_eq(wls_reclaim(h), 102u64); }
+    assert_eq(wls_reclaim(h), 0u64);
+    stop(id);
+}
+
+@test
+fn page_xrgb8888() can(Alloc, Panic, LockLevel <= 1) { page_frame(false); }
+
+@test
+fn page_nv12() can(Alloc, Panic, LockLevel <= 1) { page_frame(true); }
+
+@test
+fn immediate_and_retired_planes() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = page_client(id, 4);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(5, 1, 8);
+    plane(inout q, 3, 300, 128);
+    plane(inout q, 1, 100, 256);
+    plane(inout q, 0, 0, 512);
+    plane(inout q, 2, 200, 128);
+    make_image(inout q, 9, 640, 42, 1);
+    q.empty(8, 0);
+    attach(inout q, 6, 9);
+    q.empty(6, 6);
+    q.empty(9, 0);
+    let fds = [103u64, 0u64, 101u64, 0u64, 100u64, 0u64, 102u64, 0u64];
+    assert_eq(wls_feed(h, q.bytes.as_slice(), fds[..]), 1u32);
+    assert_eq(event(h, 1, 1), 8u32);
+    assert_eq(event(h, 1, 1), 9u32);
+    quiet(h);
+    var info = [0u64; 40];
+    let t = wls_next(h, 0, info.as_mut_slice());
+    assert(t != 0 && info[13] == 100);
+    assert(wls_drawn(h, t, 12));
+    assert_eq(wls_reclaim(h), 0u64);
+    var p = [0u64; 18];
+    assert(wls_dmabuf(h, t, p.as_mut_slice()));
+    assert(p[3] == 1 && p[5] == 4 && p[6] == 100 && p[9] == 101 && p[12] == 102 && p[15] == 103);
+    assert(p[16] == 300 && p[17] == 128);
+    assert(wls_present(h, t, 13));
+    quiet(h);
+    for j in 0usize..4usize { assert_eq(wls_reclaim(h), fds[2 * j]); }
+    stop(id);
+}
+
+@test
+fn failed_and_abandoned_params() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = page_client(id, 4);
+    var q = Queue.new();
+    defer (move q).dispose();
+    q.one(5, 1, 8);
+    make_image(inout q, 0, 640, 42, 0);
+    q.empty(8, 0);
+    send(h, inout q);
+    let _ = event(h, 8, 1);
+    assert_eq(event(h, 1, 1), 8u32);
+    let fd = [115u64, 0u64];
+    for j in 0u32..3u32 {
+        q.one(5, 1, 8);
+        plane(inout q, if j == 1 { 1u32 } else { 0u32 }, 0, 512);
+        if j != 2 { make_image(inout q, 0, if j == 0 { 0u32 } else { 640u32 }, 42, 0); }
+        send(h, inout q);
+        assert_eq(wls_feed(h, "", fd[..]), 1u32);
+        if j != 2 { let _ = event(h, 8, 1); } else { assert_eq(wls_reclaim(h), 0u64); }
+        q.empty(8, 0);
+        send(h, inout q);
+        assert_eq(event(h, 1, 1), 8u32);
+        assert_eq(wls_reclaim(h), 115u64);
+        assert_eq(wls_reclaim(h), 0u64);
+    }
+    quiet(h);
+    stop(id);
+}
+
+@test
+fn invalid_plane_and_disconnect() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    for j in 0u32..3u32 {
+        let h = page_client(id, 4);
+        var q = Queue.new();
+        defer (move q).dispose();
+        q.one(5, 1, 8);
+        plane(inout q, 0, 0, 512);
+        if j == 2 { make_image(inout q, 9, 640, 42, 0); }
+        plane(inout q, if j == 1 { 4u32 } else { 0u32 }, 0, 512);
+        let fds = [101u64, 0u64, 102u64, 0u64];
+        assert_eq(wls_feed(h, q.bytes.as_slice(), fds[..]), 2u32);
+        assert_eq(event(h, 1, 0), 8u32);
+        var out = [0u64; 2];
+        assert_eq(wls_disconnect(h, out.as_mut_slice()[..1]), 2usize);
+        assert_eq(wls_disconnect(h, out.as_mut_slice()), 2usize);
+        assert(out[0] == 101 && out[1] == 102);
+    }
+    stop(id);
+}
+
+@test
+fn server_ids_and_pending_lease() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = page_client(id, 4);
+    var q = Queue.new();
+    defer (move q).dispose();
+    for j in 0u32..2u32 {
+        q.one(5, 1, 8);
+        plane(inout q, 0, 0, 2560);
+        make_image(inout q, 0, 640, 0x34325258, 0);
+        q.empty(8, 0);
+        send(h, inout q);
+        let fds = [111u64 + (j as u64), 0u64];
+        assert_eq(wls_feed(h, "", fds[..]), 1u32);
+        assert_eq(event(h, 8, 0), 0xff000000u32 + j);
+        assert_eq(event(h, 1, 1), 8u32);
+    }
+    attach(inout q, 6, 0xff000000);
+    q.empty(0xff000000, 0);
+    send(h, inout q);
+    assert_eq(wls_reclaim(h), 0u64);
+    q.empty(6, 6);
+    send(h, inout q);
+    assert_eq(wls_reclaim(h), 0u64);
+    retire(h);
+    assert_eq(wls_reclaim(h), 111u64);
+    quiet(h);
+    q.one(5, 2, 8);
+    attach(inout q, 6, 0xff000001);
+    q.empty(6, 6);
+    send(h, inout q);
+    var f = [0u64];
+    assert_eq(wls_destroy(id, f.as_mut_slice()), 1usize);
+    assert_eq(f[0], 112u64);
+}
+
+@test
+fn crop_snapshots_and_reset() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    let h = page_client(id, 4);
+    var q = Queue.new();
+    defer (move q).dispose();
+    source_rect(inout q, 1, 2, 257, 512);
+    q.empty(6, 6);
+    source_rect(inout q, 0xffffff00, 0xffffff00, 0xffffff00, 0xffffff00);
+    q.empty(6, 6);
+    q.two(7, 2, u32.MAX, u32.MAX);
+    source_rect(inout q, 2, 1, 512, 768);
+    q.empty(6, 6);
+    q.empty(7, 0);
+    q.empty(6, 6);
+    send(h, inout q);
+    assert_eq(event(h, 1, 1), 7u32);
+    var info = [0u64; 40];
+    var a = [0i32; 8];
+    for j in 0usize..4usize {
+        let t = wls_next(h, 0, info.as_mut_slice());
+        assert(wls_viewport(h, t, a.as_mut_slice()));
+        assert(!wls_dmabuf(h, t, info.as_mut_slice()));
+        if j == 0 { assert(a[0] == 1 && a[1] == 1 && a[3] == 257 && a[5] == 1 && a[6] == 320); }
+        if j == 1 { assert(a[0] == 0 && a[3] == 0 && a[5] == 1 && a[7] == 240); }
+        if j == 2 { assert(a[0] == 1 && a[3] == 512 && a[5] == 0 && a[7] == 0); }
+        if j == 3 { assert(a[0] == 0 && a[5] == 0); }
+        assert(wls_present(h, t, 0));
+    }
+    stop(id);
+}
+
+@test
+fn crop_protocol_errors() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start();
+    for j in 0u32..5u32 {
+        let h = page_client(id, 4);
+        var q = Queue.new();
+        defer (move q).dispose();
+        if j == 0 { q.two(4, 1, 8, 6); }
+        if j == 1 { q.two(7, 2, u32.MAX, 12); }
+        if j == 2 { source_rect(inout q, u32.MAX, 0, 1, 2); }
+        if j == 3 {
+            q.two(7, 2, u32.MAX, u32.MAX);
+            source_rect(inout q, 0, 0, 257, 512);
+            q.empty(6, 6);
+        }
+        if j == 4 {
+            q.empty(6, 0);
+            q.one(3, 0, 6);
+            q.two(7, 2, 10, 10);
+        }
+        assert_eq(flush(h, inout q), 2u32);
+        if j == 4 { assert_eq(event(h, 1, 1), 6u32); }
+        let obj = event(h, 1, 0);
+        assert_eq(obj, if j == 0 { 4u32 } else { 7u32 });
+    }
+    stop(id);
+}

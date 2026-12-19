@@ -1,10 +1,8 @@
-//! Pure, allocation-free per-CPU magazine and sharded global overflow pool
-//! core for 4 KiB and 64 KiB page-backed folios.
-//!
-//! Shared by `kernel/src/folio_pool.rs` (backed by `frame_owner::Frames`) and
-//! exercised directly by host unit tests with a fake physical-frame provider.
-//! Every magazine and shard stores fixed inline arrays so cache hits, refills,
-//! and spills never touch the global heap allocator.
+//! Frame classes and the shared file-cache pool. The inline stacks are also
+//! used independently by kernel DMA callers.
+
+use crate::fc_ffi::{Cache, Host, Pin, fc_class, fc_valid};
+use crate::page_cache::CleanPageBacking;
 
 /// Base hardware page size (4 KiB).
 pub const PAGE_BYTES: usize = 4096;
@@ -173,7 +171,11 @@ impl<B, const CAP: usize> Magazine<B, CAP> {
     /// Push as many items as fit from `batch[..count]`. Returns the number
     /// accepted; remaining items stay in `batch[accepted..count]` for the
     /// caller to drop outside locks.
-    pub fn push_batch<const N: usize>(&mut self, batch: &mut [Option<B>; N], count: usize) -> usize {
+    pub fn push_batch<const N: usize>(
+        &mut self,
+        batch: &mut [Option<B>; N],
+        count: usize,
+    ) -> usize {
         let limit = count.min(N);
         let mut accepted = 0usize;
         while accepted < limit && self.len < CAP {
@@ -248,11 +250,39 @@ pub struct PoolStats {
     pub cached_large: usize,
 }
 
+impl<H: Host> Cache<H> {
+    /// Hold a private block until the caller returns it to its CPU magazine.
+    pub fn alloc_folio(&self, cpu: usize, len: usize, zero: bool) -> Option<Pin<'_, H>> {
+        let size = fc_class(len);
+        if size == 0 {
+            return None;
+        }
+        let block = self.allocate(cpu, size, zero)?;
+        fc_valid(block.phys_addr()?, block.as_bytes().len(), size).then_some(block)
+    }
+
+    pub fn pool_stats(&self) -> PoolStats {
+        PoolStats {
+            small_hits: self.count(0),
+            large_hits: self.count(1),
+            small_shard_refills: self.count(2),
+            large_shard_refills: self.count(3),
+            small_frame_allocs: self.count(4),
+            large_frame_allocs: self.count(5),
+            small_spills: self.count(6),
+            large_spills: self.count(7),
+            small_frame_returns: self.count(8),
+            large_frame_returns: self.count(9),
+            cached_small: self.count(10) as usize,
+            cached_large: self.count(11) as usize,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::{boxed::Box, sync::Arc, vec::Vec};
-    use core::cell::RefCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     struct FakeFrameState {
@@ -280,7 +310,9 @@ mod tests {
 
     impl Drop for SafeFakeBlock {
         fn drop(&mut self) {
-            self.state.live_pages.fetch_sub(self.pages, Ordering::Relaxed);
+            self.state
+                .live_pages
+                .fetch_sub(self.pages, Ordering::Relaxed);
         }
     }
 
@@ -322,132 +354,10 @@ mod tests {
         }
     }
 
-    struct TestPool {
-        cpus: Box<[CpuMagazine<SafeFakeBlock>; MAX_CPUS]>,
-        shards: Box<[GlobalShard<SafeFakeBlock>; GLOBAL_SHARDS]>,
-        frames: Arc<FakeFrameState>,
-        stats: PoolStats,
-    }
-
-    impl TestPool {
-        fn new(frames: Arc<FakeFrameState>) -> Self {
-            Self {
-                cpus: Box::new([const { CpuMagazine::new() }; MAX_CPUS]),
-                shards: Box::new([const { GlobalShard::new() }; GLOBAL_SHARDS]),
-                frames,
-                stats: PoolStats::default(),
-            }
-        }
-
-        fn alloc(&mut self, cpu: usize, class: FolioClass) -> SafeFakeBlock {
-            let cpu_idx = cpu % MAX_CPUS;
-            match class {
-                FolioClass::Small4K => {
-                    if let Some(b) = self.cpus[cpu_idx].small.pop() {
-                        self.stats.small_hits += 1;
-                        return b;
-                    }
-                    // Try local then peer global overflow shards.
-                    let base = cpu_idx % GLOBAL_SHARDS;
-                    for step in 0..GLOBAL_SHARDS {
-                        let s = (base + step) % GLOBAL_SHARDS;
-                        let (mut batch, n) = self.shards[s].small.pop_batch::<SMALL_BATCH>(SMALL_BATCH);
-                        if n > 0 {
-                            self.stats.small_shard_refills += 1;
-                            let first = batch[0].take().unwrap();
-                            for item in batch.iter_mut().take(n).skip(1) {
-                                if let Some(b) = item.take() {
-                                    let _ = self.cpus[cpu_idx].small.push(b);
-                                }
-                            }
-                            return first;
-                        }
-                    }
-                    self.stats.small_frame_allocs += 1;
-                    let b = alloc_safe_block(&self.frames, FolioClass::Small4K);
-                    assert!(is_valid_page_block(b.phys_addr(), b.as_bytes().len(), FolioClass::Small4K));
-                    b
-                }
-                FolioClass::Large64K => {
-                    if let Some(b) = self.cpus[cpu_idx].large.pop() {
-                        self.stats.large_hits += 1;
-                        return b;
-                    }
-                    let base = cpu_idx % GLOBAL_SHARDS;
-                    for step in 0..GLOBAL_SHARDS {
-                        let s = (base + step) % GLOBAL_SHARDS;
-                        let (mut batch, n) = self.shards[s].large.pop_batch::<LARGE_BATCH>(LARGE_BATCH);
-                        if n > 0 {
-                            self.stats.large_shard_refills += 1;
-                            let first = batch[0].take().unwrap();
-                            for item in batch.iter_mut().take(n).skip(1) {
-                                if let Some(b) = item.take() {
-                                    let _ = self.cpus[cpu_idx].large.push(b);
-                                }
-                            }
-                            return first;
-                        }
-                    }
-                    self.stats.large_frame_allocs += 1;
-                    let b = alloc_safe_block(&self.frames, FolioClass::Large64K);
-                    assert!(is_valid_page_block(b.phys_addr(), b.as_bytes().len(), FolioClass::Large64K));
-                    b
-                }
-            }
-        }
-
-        fn free(&mut self, cpu: usize, block: SafeFakeBlock) {
-            let cpu_idx = cpu % MAX_CPUS;
-            let shard_idx = cpu_idx % GLOBAL_SHARDS;
-            if block.as_bytes().len() <= FOLIO_SMALL_BYTES {
-                match self.cpus[cpu_idx].small.push(block) {
-                    Ok(()) => {}
-                    Err(overflow) => {
-                        let (mut batch, n) = self.cpus[cpu_idx].small.pop_batch::<SMALL_BATCH>(SMALL_BATCH);
-                        let _ = self.cpus[cpu_idx].small.push(overflow);
-                        let accepted = self.shards[shard_idx].small.push_batch(&mut batch, n);
-                        self.stats.small_spills += 1;
-                        self.stats.small_frame_returns += (n - accepted) as u64;
-                        // Any remaining items in `batch` drop here -> returned to FakeFrameState.
-                    }
-                }
-            } else {
-                match self.cpus[cpu_idx].large.push(block) {
-                    Ok(()) => {}
-                    Err(overflow) => {
-                        let (mut batch, n) = self.cpus[cpu_idx].large.pop_batch::<LARGE_BATCH>(LARGE_BATCH);
-                        let _ = self.cpus[cpu_idx].large.push(overflow);
-                        let accepted = self.shards[shard_idx].large.push_batch(&mut batch, n);
-                        self.stats.large_spills += 1;
-                        self.stats.large_frame_returns += (n - accepted) as u64;
-                    }
-                }
-            }
-        }
-
-        fn drain_all(&mut self) {
-            for c in self.cpus.iter_mut() {
-                c.small.drain_all(|_| {});
-                c.large.drain_all(|_| {});
-            }
-            for s in self.shards.iter_mut() {
-                s.small.drain_all(|_| {});
-                s.large.drain_all(|_| {});
-            }
-        }
-    }
-
-    struct DropHandle<'a> {
-        pool: &'a RefCell<TestPool>,
-        cpu: usize,
-        block: Option<SafeFakeBlock>,
-    }
-
-    impl Drop for DropHandle<'_> {
-        fn drop(&mut self) {
-            if let Some(block) = self.block.take() {
-                self.pool.borrow_mut().free(self.cpu, block);
-            }
+    impl Host for Arc<FakeFrameState> {
+        fn acquire(&self, pages: usize, _: usize) -> Option<Box<dyn PageBlock>> {
+            let class = FolioClass::for_len(pages * PAGE_BYTES)?;
+            Some(Box::new(alloc_safe_block(self, class)))
         }
     }
 
@@ -456,69 +366,62 @@ mod tests {
         assert!(core::mem::align_of::<CpuMagazine<SafeFakeBlock>>() >= 64);
         assert!(core::mem::align_of::<GlobalShard<SafeFakeBlock>>() >= 64);
         let frames = FakeFrameState::new();
-        let pool = RefCell::new(TestPool::new(Arc::clone(&frames)));
+        let pool = Cache::new(frames.clone(), 32 << 20, 0);
 
-        let b1 = pool.borrow_mut().alloc(0, FolioClass::Large64K);
-        let pa1 = b1.phys_addr();
+        let b1 = pool.alloc_folio(0, FOLIO_LARGE_BYTES, true).unwrap();
+        let pa1 = b1.phys_addr().unwrap();
         assert_eq!(pa1 % FOLIO_LARGE_BYTES as u64, 0);
         assert_eq!(b1.as_bytes().len(), FOLIO_LARGE_BYTES);
         assert_eq!(frames.live_pages.load(Ordering::Relaxed), 16);
 
-        // Return on CPU 0 via Drop, then re-allocate on CPU 0 -> instant local hit!
-        {
-            let _h = DropHandle {
-                pool: &pool,
-                cpu: 0,
-                block: Some(b1),
-            };
-        }
-        let b2 = pool.borrow_mut().alloc(0, FolioClass::Large64K);
-        assert_eq!(b2.phys_addr(), pa1);
-        assert_eq!(pool.borrow().stats.large_hits, 1);
-        assert_eq!(pool.borrow().stats.large_frame_allocs, 1);
+        drop(b1);
+        let b2 = pool.alloc_folio(0, FOLIO_LARGE_BYTES, true).unwrap();
+        assert_eq!(b2.phys_addr().unwrap(), pa1);
+        assert_eq!(pool.pool_stats().large_hits, 1);
+        assert_eq!(pool.pool_stats().large_frame_allocs, 1);
         assert_eq!(frames.total_allocs.load(Ordering::Relaxed), 1);
 
         // Return to pool and drain -> zero leaked pages!
-        pool.borrow_mut().free(0, b2);
-        pool.borrow_mut().drain_all();
+        drop(b2);
+        assert_eq!(pool.drain_pool(false), 1);
         assert_eq!(frames.live_pages.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn spill_to_global_shard_refill_on_other_cpu_and_overflow_release() {
         let frames = FakeFrameState::new();
-        let mut pool = TestPool::new(Arc::clone(&frames));
+        let pool = Cache::new(frames.clone(), 32 << 20, 0);
 
         // Allocate SMALL_MAG_CAP + GLOBAL_SMALL_PER_SHARD + 20 blocks on CPU 2.
         let total = SMALL_MAG_CAP + GLOBAL_SMALL_PER_SHARD + 20;
         let mut held = Vec::with_capacity(total);
         for _ in 0..total {
-            let b = pool.alloc(2, FolioClass::Small4K);
-            assert_eq!(b.phys_addr() % PAGE_BYTES as u64, 0);
+            let b = pool.alloc_folio(2, PAGE_BYTES, true).unwrap();
+            assert_eq!(b.phys_addr().unwrap() % PAGE_BYTES as u64, 0);
             assert_eq!(b.as_bytes().len(), FOLIO_SMALL_BYTES);
             held.push(b);
         }
         assert_eq!(frames.live_pages.load(Ordering::Relaxed), total);
-        assert_eq!(pool.stats.small_frame_allocs, total as u64);
+        assert_eq!(pool.pool_stats().small_frame_allocs, total as u64);
 
         // Free all on CPU 2: fills CPU 2 magazine, spills to shard 2, excess returns to FakeFrameState!
         for b in held {
-            pool.free(2, b);
+            drop(b);
         }
-        assert!(pool.stats.small_spills >= 1);
-        assert!(pool.stats.small_frame_returns > 0);
+        assert!(pool.pool_stats().small_spills >= 1);
+        assert!(pool.pool_stats().small_frame_returns > 0);
         let live_after_free = frames.live_pages.load(Ordering::Relaxed);
         assert!(live_after_free <= SMALL_MAG_CAP + GLOBAL_SMALL_PER_SHARD);
 
         // Allocate on CPU 5 (empty local magazine): refills from global shard with ZERO new frame allocs!
         let allocs_before = frames.total_allocs.load(Ordering::Relaxed);
-        let b_peer = pool.alloc(5, FolioClass::Small4K);
+        let b_peer = pool.alloc_folio(5, PAGE_BYTES, true).unwrap();
         assert_eq!(frames.total_allocs.load(Ordering::Relaxed), allocs_before);
-        assert_eq!(pool.stats.small_shard_refills, 1);
-        pool.free(5, b_peer);
+        assert_eq!(pool.pool_stats().small_shard_refills, 1);
+        drop(b_peer);
 
         // Drain everything -> exact 0 live pages (zero leaks)!
-        pool.drain_all();
+        pool.drain_pool(false);
         assert_eq!(frames.live_pages.load(Ordering::Relaxed), 0);
     }
 

@@ -1,0 +1,469 @@
+// Freestanding C ABI exports for DerpEcosystem core subsystems.
+
+import eco_clock.{
+    CommitTiming,
+    FrameClock,
+    Ns,
+    OutputTiming,
+    commit_timing_new,
+    compute_timer_wakeup,
+    frame_clock_new,
+};
+import eco_geometry.{
+    SCALE,
+    Point,
+    Rect,
+    Shape,
+    SpringState,
+    StripHit,
+    StripLayout,
+    distance,
+    motion_timing_from_code,
+    pointf_new,
+    spring_step,
+    strip_hit_test,
+    strip_tab_rect,
+};
+import eco_layout.{
+    ColorParams,
+    ColorValidationResult,
+    MonitorGeometry,
+    SnapZone,
+    clamp_to_workspace,
+    color_params_new,
+    group_rect_with_gap,
+    initial_window_origin,
+    monitor_work_area,
+    opening_from_code,
+    tile_rect_with_gap,
+    tiling_layout_from_code,
+    translate_origin,
+    zone_from_code,
+    zone_rect_with_gap,
+};
+import eco_hotkey.{
+    Hotkey,
+    HotkeyTable,
+    hotkey_conflicts,
+    hotkey_error_to_code,
+    hotkey_is_permitted,
+    hotkey_normalize,
+    hotkey_parse,
+    hotkey_table_new,
+};
+
+// =========================================================================
+// Fractional arguments and results are signed millionths, including
+// SpringState and SnapZone fields. Rect and Point remain whole pixels.
+// =========================================================================
+
+@export("C")
+pub const ECO_SCALE: i64 = SCALE;
+
+// =========================================================================
+// Struct size queries
+// =========================================================================
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_sizeof() -> usize {
+    return size_of::[FrameClock]();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_sizeof() -> usize {
+    return size_of::[CommitTiming]();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_color_params_sizeof() -> usize {
+    return size_of::[ColorParams]();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_table_sizeof() -> usize {
+    return size_of::[HotkeyTable]();
+}
+
+// =========================================================================
+// Clock & Commit Timing C ABI
+// =========================================================================
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_init(refresh_millihz: i32, inout out: FrameClock) {
+    out = frame_clock_new(refresh_millihz);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_period_ns(clock: FrameClock) -> u64 {
+    return clock.period_ns().0;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_next_slot(clock: FrameClock, now_ns: u64) -> u64 {
+    return clock.next_slot(Ns(now_ns)).0;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_begin(inout clock: FrameClock, now_ns: u64, ready: bool, presented: bool) {
+    clock.begin(Ns(now_ns), ready, presented);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_retime(inout clock: FrameClock, refresh_millihz: i32) {
+    clock.retime(refresh_millihz);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_sleep(inout clock: FrameClock) {
+    clock.sleep();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_timeout(
+    clock: FrameClock,
+    now_ns: u64,
+    can_render: bool,
+    virtual_output: bool,
+    inout out_ns: u64,
+) -> bool {
+    match clock.timeout(Ns(now_ns), can_render, virtual_output) {
+        Some(wait) => {
+            out_ns = wait.0;
+            return true;
+        },
+        None => return false,
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_render_due(inout clock: FrameClock, now_ns: u64, changed: bool) -> bool {
+    return clock.render_due(Ns(now_ns), changed);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_frame_clock_submitted(inout clock: FrameClock, now_ns: u64) {
+    clock.submitted(Ns(now_ns));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_init(inout out: CommitTiming) {
+    out = commit_timing_new();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_watch_timer(
+    inout timing: CommitTiming,
+    surface_id: u64,
+    client_id: u64,
+    deadline_ns: u64,
+    output_id: u32,
+) -> bool {
+    return timing.watch_timer(surface_id, client_id, Ns(deadline_ns), output_id);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_apply_fifo(
+    inout timing: CommitTiming,
+    surface_id: u64,
+    client_id: u64,
+    now_ns: u64,
+) -> bool {
+    return timing.apply_fifo(surface_id, client_id, Ns(now_ns));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_destroy_surface(inout timing: CommitTiming, surface_id: u64) -> u32 {
+    return timing.destroy_surface(surface_id);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_advance_timers(
+    inout timing: CommitTiming,
+    now_ns: u64,
+    outputs: Slice[OutputTiming],
+) -> u32 {
+    return timing.advance_timers(Ns(now_ns), outputs);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_advance_fifos(
+    inout timing: CommitTiming,
+    now_ns: u64,
+    outputs: Slice[OutputTiming],
+) -> u32 {
+    return timing.advance_fifos(Ns(now_ns), outputs);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_timeout(
+    timing: CommitTiming,
+    now_ns: u64,
+    inout out_ns: u64,
+) -> bool {
+    match timing.timeout(Ns(now_ns)) {
+        Some(wait) => {
+            out_ns = wait.0;
+            return true;
+        },
+        None => return false,
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_commit_timing_wakeup(deadline_ns: u64, now_ns: u64, min_refresh_millihz: i32) -> u64 {
+    return compute_timer_wakeup(Ns(deadline_ns), Ns(now_ns), min_refresh_millihz).0;
+}
+
+// =========================================================================
+// Geometry, SDF, Motion & Group Strip C ABI
+// =========================================================================
+
+@export("C")
+@max_stack(4096)
+pub fn eco_rounded_rect_distance(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    top_radius: i64,
+    bottom_radius: i64,
+) -> i64 {
+    return distance(x, y, width, height, top_radius, bottom_radius);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_shape_hit_test(shape: Shape, px: i64, py: i64) -> bool {
+    return shape.hit_test(pointf_new(px, py));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_motion_timing_at(curve_code: u8, t: i64) -> i64 {
+    return motion_timing_from_code(curve_code).at(t);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_spring_step(
+    state: SpringState,
+    target: i64,
+    stiffness: i64,
+    damping: i64,
+    dt_sec: i64,
+) -> SpringState {
+    return spring_step(state, target, stiffness, damping, dt_sec);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_strip_hit_test(layout: StripLayout, px: i64, py: i64) -> StripHit {
+    return strip_hit_test(layout, pointf_new(px, py));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_strip_tab_rect(layout: StripLayout, index: u32, inout out: Rect) -> bool {
+    match strip_tab_rect(layout, index) {
+        Some(r) => {
+            out = r;
+            return true;
+        },
+        None => return false,
+    }
+}
+
+// =========================================================================
+// Layout, Tiling, Snap Zones & Color Management C ABI
+// =========================================================================
+
+@export("C")
+@max_stack(4096)
+pub fn eco_monitor_work_area(m: MonitorGeometry) -> Rect {
+    return monitor_work_area(m);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_initial_window_origin(work_area: Rect, client_count: u32) -> Point {
+    return initial_window_origin(work_area, client_count);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_translate_origin(origin: Point, src: Rect, dst: Rect) -> Point {
+    return translate_origin(origin, src, dst);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_clamp_to_workspace(win: Rect, bounds: Rect) -> Rect {
+    return clamp_to_workspace(win, bounds);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_group_rect_with_gap(
+    bounds: Rect,
+    opening_code: u8,
+    has_third: bool,
+    third_slot: u8,
+    gap: i32,
+    inout out: Rect,
+) -> bool {
+    match group_rect_with_gap(bounds, opening_from_code(opening_code), has_third, third_slot, gap) {
+        Some(r) => {
+            out = r;
+            return true;
+        },
+        None => return false,
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_tile_rect_with_gap(
+    layout_code: u8,
+    area: Rect,
+    index: i32,
+    count: i32,
+    gap: i32,
+    gap_single_master: bool,
+    inout out: Rect,
+) -> bool {
+    match tile_rect_with_gap(
+        tiling_layout_from_code(layout_code),
+        area,
+        index,
+        count,
+        gap,
+        gap_single_master,
+    ) {
+        Some(r) => {
+            out = r;
+            return true;
+        },
+        None => return false,
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_snap_zone_rect_with_gap(zone: SnapZone, area: Rect, gap: i32) -> Rect {
+    return zone.rect_with_gap(area, gap);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_zone_rect_with_gap(zone_code: u8, area: Rect, gap: i32, inout out: Rect) -> bool {
+    match zone_rect_with_gap(zone_from_code(zone_code), area, gap) {
+        Some(r) => {
+            out = r;
+            return true;
+        },
+        None => return false,
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_color_params_init(hdr: bool, version: u32, inout out: ColorParams) {
+    out = color_params_new(hdr, version);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_color_params_validate(params: ColorParams) -> ColorValidationResult {
+    return params.validate_create();
+}
+
+// =========================================================================
+// Hotkey Parser & Binding Table C ABI
+// =========================================================================
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_parse(bytes: Slice[u8], inout out: Hotkey) -> i32 {
+    match hotkey_parse(bytes) {
+        Ok(hk) => {
+            out = hk;
+            return 0i32;
+        },
+        Err(e) => return hotkey_error_to_code(e),
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_normalize(hk: Hotkey) -> Hotkey {
+    return hotkey_normalize(hk);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_conflicts(a: Hotkey, b: Hotkey) -> bool {
+    return hotkey_conflicts(a, b);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_is_permitted(hk: Hotkey, allow_tap: bool) -> bool {
+    return hotkey_is_permitted(hk, allow_tap);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_table_init(inout out: HotkeyTable) {
+    out = hotkey_table_new();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_table_bind(
+    inout table: HotkeyTable,
+    handle_id: u64,
+    client_id: u64,
+    hk: Hotkey,
+    is_modern: bool,
+) -> u8 {
+    return table.bind(handle_id, client_id, hk, is_modern);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_table_unbind(inout table: HotkeyTable, handle_id: u64) -> bool {
+    return table.unbind_handle(handle_id);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn eco_hotkey_table_match(table: HotkeyTable, hk: Hotkey, inout out_handle_id: u64) -> bool {
+    match table.match_hotkey(hk) {
+        Some(id) => {
+            out_handle_id = id;
+            return true;
+        },
+        None => return false,
+    }
+}

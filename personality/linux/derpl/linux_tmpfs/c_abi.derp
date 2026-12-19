@@ -1,0 +1,233 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed, copy_bytes };
+import std.alloc.str.{ StrBuf };
+import inodes.{ Namespace, TmpfsTime, TmpfsStat, ENOMEM, EINVAL, ERANGE, EXDEV, ENOENT };
+import path.{ strip_tmpfs_prefix, lookup };
+import ops.{ open, TmpfsOpenResult, TmpfsDirEntry, stat, fstat, change, change_path, Change, set_size, mkdir, remove, link, symlink, readlink, rename, readdir };
+import index.{ NONE };
+
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+
+fn locked[T](body: inout scoped fn(inout Namespace) -> Result[T, i64] can(Alloc)) -> Result[T, i64] can(Alloc, LockLevel <= 1) {
+    return STATE.with::[Result[T, i64]](|inout addr| {
+            if addr == 0 {
+                let fs = try Namespace.new() else |e| return Err(ENOMEM);
+                let fresh = alloc_typed::[Namespace](1);
+                if ptr_is_null(fresh as *mut u8) { (move fs).dispose(); return Err(ENOMEM); }
+                trust(RawPtr) { *fresh = move fs; }
+                addr = fresh as usize;
+            }
+            let ptr = trust(RawPtr) { addr as *mut Namespace };
+            return trust(RawPtr) { body(inout *ptr) };
+        });
+}
+
+@export("C")
+pub fn ltmpfs_shutdown() can(Alloc, LockLevel <= 1) {
+    let prev = STATE.with::[usize](|inout addr| { let p = addr; addr = 0; return p; });
+    if prev != 0 {
+        let ptr = trust(RawPtr) { prev as *mut Namespace };
+        let fs = trust(RawPtr) { move *ptr };
+        free_typed::[Namespace](ptr);
+        (move fs).dispose();
+    }
+}
+
+@export("C")
+pub fn ltmpfs_reset() can(Alloc, LockLevel <= 1) { ltmpfs_shutdown(); }
+
+@repr(C)
+pub struct TmpfsPath { pub data: *u8, pub len: usize }
+impl TmpfsPath {
+    fn bytes(self) -> Result[Slice[u8], i64] {
+        if self.len == 0 { return Ok(""); }
+        if ptr_is_null(self.data) || self.len > isize.MAX as usize { return Err(EINVAL); }
+        let s = trust(RawPtr) { slice_from_raw(self.data, self.len) };
+        for i in 0usize..s.len() { if s[i] == 0 { return Err(EINVAL); } }
+        return Ok(s);
+    }
+}
+
+// Caller-owned output. Length excludes NUL and gives required space on ERANGE.
+@repr(C)
+pub struct TmpfsBytes { pub data: *mut u8, pub capacity: usize, pub len: usize, pub external: bool }
+
+fn run[T](inout bytes: TmpfsBytes, output: bool, body: inout scoped fn(inout Namespace, inout StrBuf) -> Result[T, i64] can(Alloc)) -> Result[T, i64] can(Alloc, LockLevel <= 1) {
+    bytes.len = 0;
+    bytes.external = false;
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    let result = locked::[T](|inout fs| { return body(inout fs, inout text); });
+    bytes.external = match result { Err(e) => e == EXDEV, Ok(_) => false };
+    if bytes.external || output {
+        bytes.len = text.len();
+        if bytes.len > bytes.capacity { return Err(ERANGE); }
+        if bytes.len > 0 {
+            if ptr_is_null(bytes.data) { return Err(EINVAL); }
+            trust(RawPtr) { copy_bytes(bytes.data, text.as_ptr(), bytes.len); }
+        }
+    }
+    return result;
+}
+
+@repr(C)
+pub struct TmpfsMutResult { pub error: i64, pub reclaim_ino: u64 }
+fn mutation(result: Result[u64, i64]) -> TmpfsMutResult {
+    return match result {
+        Ok(ino) => TmpfsMutResult { error: 0, reclaim_ino: ino },
+        Err(e) => TmpfsMutResult { error: e, reclaim_ino: 0 },
+    };
+}
+
+@export("C")
+pub fn ltmpfs_strip_tmpfs_prefix(path: TmpfsPath, inout start: usize, inout len: usize) -> i64 {
+    let s = match path.bytes() { Ok(v) => v, Err(e) => return e };
+    let range = match strip_tmpfs_prefix(s) { Some(v) => v, None => return EXDEV };
+    start = range.start;
+    len = range.end - range.start;
+    return 0;
+}
+
+@export("C")
+pub fn ltmpfs_open(path: TmpfsPath, flags: u32, mode: u32, uid: u32, gid: u32, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsOpenResult can(Alloc, LockLevel <= 1) {
+    let result = run::[TmpfsOpenResult](inout bytes, false, |inout fs, inout text| {
+            return open(inout fs, try path.bytes(), flags, mode, uid, gid, now, inout text);
+        });
+    return match result {
+        Ok(r) => r,
+        Err(e) => TmpfsOpenResult { error: e, ino: 0, handle_id: 0, created: false, truncated: false },
+    };
+}
+@export("C")
+pub fn ltmpfs_close_handle(id: u64) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(locked::[u64](|inout fs| { return fs.close_handle(id); }));
+}
+
+@export("C")
+pub fn ltmpfs_stat(path: TmpfsPath, follow: bool, inout out: TmpfsStat, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = run::[TmpfsStat](inout bytes, false, |inout fs, inout text| {
+            return stat(fs, try path.bytes(), follow, inout text);
+        });
+    out = match result { Ok(v) => v, Err(e) => return e };
+    return 0;
+}
+@export("C")
+pub fn ltmpfs_fstat(ino: u64, inout out: TmpfsStat) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = locked::[TmpfsStat](|inout fs| { return fstat(fs, ino); });
+    out = match result { Ok(v) => v, Err(e) => return e };
+    return 0;
+}
+@export("C")
+pub fn ltmpfs_lookup(path: TmpfsPath, follow: bool, inout ino: u64, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = run::[u64](inout bytes, false, |inout fs, inout text| {
+            let i = try lookup(fs, try path.bytes(), follow, inout text);
+            return Ok(fs.nodes.items.at[i].meta.ino);
+        });
+    ino = match result { Ok(v) => v, Err(e) => return e };
+    return 0;
+}
+@export("C")
+pub fn ltmpfs_access(path: TmpfsPath, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    var ino = 0u64;
+    return ltmpfs_lookup(path, true, inout ino, inout bytes);
+}
+@export("C")
+pub fn ltmpfs_content_gen(ino: u64, inout generation: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = locked::[u64](|inout fs| {
+            let i = fs.nodes.find(ino);
+            if i == NONE { return Err(ENOENT); }
+            return Ok(fs.nodes.items.at[i].content_gen);
+        });
+    generation = match result { Ok(v) => v, Err(e) => return e };
+    return 0;
+}
+@export("C")
+pub fn ltmpfs_total_bytes() -> u64 can(Alloc, LockLevel <= 1) {
+    return match locked::[u64](|inout fs| { return Ok(fs.total_bytes); }) { Ok(v) => v, Err(_) => 0u64 };
+}
+
+@export("C")
+pub fn ltmpfs_mkdir(path: TmpfsPath, mode: u32, uid: u32, gid: u32, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return mkdir(inout fs, try path.bytes(), mode, uid, gid, now, inout text);
+        }));
+}
+@export("C")
+pub fn ltmpfs_rmdir(path: TmpfsPath, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return remove(inout fs, try path.bytes(), true, now, inout text);
+        }));
+}
+@export("C")
+pub fn ltmpfs_unlink(path: TmpfsPath, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return remove(inout fs, try path.bytes(), false, now, inout text);
+        }));
+}
+@export("C")
+pub fn ltmpfs_link(src: TmpfsPath, dst: TmpfsPath, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return link(inout fs, try src.bytes(), try dst.bytes(), now, inout text);
+        }));
+}
+@export("C")
+pub fn ltmpfs_symlink(target: TmpfsPath, path: TmpfsPath, uid: u32, gid: u32, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return symlink(inout fs, try target.bytes(), try path.bytes(), uid, gid, now, inout text);
+        }));
+}
+@export("C")
+pub fn ltmpfs_readlink(path: TmpfsPath, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = run::[u64](inout bytes, true, |inout fs, inout text| {
+            try readlink(fs, try path.bytes(), inout text);
+            return Ok(0);
+        });
+    return mutation(result).error;
+}
+@export("C")
+pub fn ltmpfs_rename(src: TmpfsPath, dst: TmpfsPath, flags: u32, now: TmpfsTime, inout bytes: TmpfsBytes) -> TmpfsMutResult can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return rename(inout fs, try src.bytes(), try dst.bytes(), flags, now, inout text);
+        }));
+}
+@export("C")
+pub fn ltmpfs_readdir(ino: u64, cursor: usize, inout out: TmpfsDirEntry, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = run::[TmpfsDirEntry](inout bytes, true, |inout fs, inout text| {
+            return readdir(fs, ino, cursor, inout text);
+        });
+    out = match result { Ok(v) => v, Err(e) => return e };
+    return 0;
+}
+@export("C")
+pub fn ltmpfs_set_size(ino: u64, size: u64, now: TmpfsTime) -> i64 can(Alloc, LockLevel <= 1) {
+    return mutation(locked::[u64](|inout fs| { return set_size(inout fs, ino, size, now); })).error;
+}
+fn modify(path: TmpfsPath, follow: bool, op: Change, now: TmpfsTime, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    return mutation(run::[u64](inout bytes, false, |inout fs, inout text| {
+            return change_path(inout fs, try path.bytes(), follow, op, now, inout text);
+        })).error;
+}
+@export("C")
+pub fn ltmpfs_chmod(path: TmpfsPath, mode: u32, now: TmpfsTime, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    return modify(path, true, Change.Mode(mode), now, inout bytes);
+}
+@export("C")
+pub fn ltmpfs_chown(path: TmpfsPath, follow: bool, uid: u32, gid: u32, now: TmpfsTime, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    return modify(path, follow, Change.Owner(uid, gid), now, inout bytes);
+}
+@export("C")
+pub fn ltmpfs_utimens(path: TmpfsPath, follow: bool, atime: TmpfsTime, mtime: TmpfsTime, now: TmpfsTime, inout bytes: TmpfsBytes) -> i64 can(Alloc, LockLevel <= 1) {
+    return modify(path, follow, Change.Times(atime, mtime), now, inout bytes);
+}
+@export("C")
+pub fn ltmpfs_fchmod(ino: u64, mode: u32, now: TmpfsTime) -> i64 can(Alloc, LockLevel <= 1) {
+    return mutation(locked::[u64](|inout fs| { return change(inout fs, ino, Change.Mode(mode), now); })).error;
+}
+@export("C")
+pub fn ltmpfs_fchown(ino: u64, uid: u32, gid: u32, now: TmpfsTime) -> i64 can(Alloc, LockLevel <= 1) {
+    return mutation(locked::[u64](|inout fs| { return change(inout fs, ino, Change.Owner(uid, gid), now); })).error;
+}
+@export("C")
+pub fn ltmpfs_futimens(ino: u64, atime: TmpfsTime, mtime: TmpfsTime, now: TmpfsTime) -> i64 can(Alloc, LockLevel <= 1) {
+    return mutation(locked::[u64](|inout fs| { return change(inout fs, ino, Change.Times(atime, mtime), now); })).error;
+}

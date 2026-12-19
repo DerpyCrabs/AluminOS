@@ -1,0 +1,107 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_ends_with, slice_eq_ascii_ci };
+import std.core.crypto.{ sha256, sha256_hex };
+import storage.{ Archive, Entry, Span, FILE, FAIL, DIR, OUTDIR, LINK, UNINSTALL, FETCH, OPTIONAL, LAUNCH, MARKER, NO_EXE, HASH, PATH, add, put, store, ends };
+import strings.{ basename };
+import pe.{ classify };
+import zip.{ unzip, safe };
+import nsis.{ extract };
+import manifest.{ manifest };
+
+fn directory(path: Slice[u8], inout out: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    try add(inout out, "/native/win64/Apps/");
+    let base = basename(path);
+    var n = base.len();
+    if slice_ends_with(base, ".exe") || slice_ends_with(base, ".EXE") { n -= 4; }
+    let start = out.len();
+    for i in 0usize..n {
+        let c = base[i];
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 { try put(inout out, c); }
+    }
+    if out.len() == start { try add(inout out, "app"); }
+    return put(inout out, 47);
+}
+fn destination(inout pool: Vec[u8], root: Slice[u8], name: Span) -> Result[Span, u32] can(Alloc) {
+    if !safe(name.read(pool)) { return Err(PATH); }
+    let start = pool.len();
+    try add(inout pool, root);
+    for j in 0usize..name.size {
+        let c = pool.at[name.begin + j];
+        try put(inout pool, c);
+    }
+    return Ok(Span { begin: start, size: pool.len() - start });
+}
+fn request(inout a: Archive, path: Span, timeout: usize) -> Result[Entry, u32] can(Alloc) {
+    var item = Entry.new(FETCH);
+    item.name = try store(inout a.pool, "client-update.fastly.steamstatic.com");
+    item.data = path;
+    item.offset = timeout;
+    return Ok(item);
+}
+pub fn install(path: Slice[u8], src: Slice[u8], script: bool, inout a: Archive) -> Result[(), u32] can(Alloc) {
+    try extract(src, 67108864, script, inout a);
+    var root = Vec::[u8].new();
+    defer (move root).dispose();
+    if a.steam { try add(inout root, "/native/win64/Steam/"); }
+    else { try directory(path, inout root); }
+    var launch = Entry.new(LAUNCH);
+    var used = 0usize;
+    for i in 0usize..a.items.len() {
+        var item = a.items.at[i];
+        if a.steam {
+            if item.kind != FILE || !slice_ends_with(item.name.read(a.pool), ".txt") { continue; }
+            item.kind = OPTIONAL;
+        }
+        if item.kind == FILE || item.kind == OPTIONAL || item.kind == DIR || item.kind == OUTDIR || item.kind == UNINSTALL || item.kind == LINK {
+            let name = item.name;
+            item.name = try destination(inout a.pool, root.as_slice(), name);
+            if item.kind == FILE && launch.name.size == 0 && name.size > 4 && ends(name.read(a.pool), ".exe") && classify(item.data.read(a.pool)).kind == 1 {
+                launch.name = item.name;
+            }
+        }
+        a.items.at[used] = item;
+        used += 1;
+    }
+    a.items.truncate(used);
+    if a.steam {
+        let target = try store(inout a.pool, "/steam_client_win64");
+        let fetch = try request(inout a, target, 30000);
+        return a.push(fetch);
+    }
+    if launch.name.size == 0 { launch.kind = FAIL; launch.flags = NO_EXE; }
+    return a.push(launch);
+}
+pub fn downloads(src: Slice[u8], inout a: Archive) -> Result[(), u32] can(Alloc) {
+    try manifest(src, inout a);
+    let version = a.items.at[0].data;
+    var save = Entry.new(OPTIONAL);
+    save.name = try store(inout a.pool, "/native/win64/Steam/package/steam_client_win64");
+    save.data = try store(inout a.pool, src);
+    a.items.at[0] = save;
+    for i in 1usize..a.items.len() {
+        let pkg = a.items.at[i];
+        let path = try destination(inout a.pool, "/", pkg.data);
+        var fetch = try request(inout a, path, 120000);
+        fetch.extra = pkg.extra;
+        fetch.aux = pkg.name;
+        fetch.value = pkg.value;
+        a.items.at[i] = fetch;
+    }
+    var marker = Entry.new(MARKER);
+    marker.name = try store(inout a.pool, "/native/win64/Steam/package/steam_client_win64.installed");
+    marker.data = version;
+    try a.push(marker);
+    return a.record(LAUNCH, "/native/win64/Steam/steam.exe", "");
+}
+pub fn package(src: Slice[u8], digest: Slice[u8], inout a: Archive) -> Result[(), u32] can(Alloc) {
+    if digest.len() != 64 { return Err(HASH); }
+    let hash = sha256_hex(sha256(src));
+    if !slice_eq_ascii_ci(hash[..], digest) { return Err(HASH); }
+    try unzip(src, 536870912, inout a);
+    for i in 0usize..a.items.len() {
+        let name = a.items.at[i].name;
+        let dest = try destination(inout a.pool, "/native/win64/Steam/", name);
+        a.items.at[i].name = dest;
+    }
+    return Ok(());
+}

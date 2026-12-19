@@ -1,0 +1,6 @@
+import controller.{ StreamLease };
+
+// DL3102
+fn duplicate(own lease: StreamLease) -> (StreamLease, StreamLease) {
+    return (move lease, move lease);
+}

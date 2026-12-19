@@ -1,0 +1,9 @@
+import std.core.sync.{ OrderedMutex };
+import state.{ lvk_empty };
+
+static HELD: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(0u64);
+
+// DL4005
+fn reenter() -> bool can(LockLevel <= 1) {
+    return HELD.with::[bool](|inout value| { return lvk_empty(); });
+}

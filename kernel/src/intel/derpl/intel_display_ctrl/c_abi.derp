@@ -1,0 +1,437 @@
+import aux.{ Packet, packet, aux_status, exchange, receive, reply };
+import common.{ Action, poll };
+import hdmi.{ Stamp, open_phy, ready, chicken, start, disable, crc, present, timestamp };
+import light.{ Light, Brightness, AuxPower, step_nits, aux_ctl, percent, pwm, light_state, brightness, retry, backlight_enable, aux_power, panel_wait };
+import ownership.{ Lease, transition, inspect };
+import phy.{ Message, message, response, program, dp_pll, snapshot, lfps, levels };
+import plane.{ Rect, Flip, Layout, Cursor, layout, fit, phase, scaler, stage, flip, latched, cursor, position, cursor_ddb, pixel, cursor_step };
+import pll.{ Dividers, Image, dividers, feedback, hdmi, mismatch, c20_word };
+import power.{ Dbuf, Point, Clock, stable, snapshot_reg, added, wells, acquire, child, release, dbuf, point, clock_start, clock_restore, configure };
+import timing.{ Mode, Timing, Link, DpPlan, pipes, timing, pipe_step, dp_mode, rank };
+import watermarks.{ MemoryTiming, PlaneWatermarks, pkg_c_latency, watermark, compute_lp_watermarks, ddb };
+
+@export("C")
+@max_stack(4096)
+pub fn idc_packet(a: Action) -> Packet {
+    return packet(a);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_aux_status(phase: u32, ctl: u32, v: u32, attempt: u32, elapsed: u64) -> Action {
+    return aux_status(phase, ctl, v, attempt, elapsed);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_exchange(ctl: u32, tx: Packet, capacity: u32, status: u32, i: u32) -> Action {
+    return exchange(ctl, tx, capacity, status, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_receive(rx: Packet, index: u32, word: u32) -> Packet {
+    return receive(rx, index, word);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_reply(rx: Packet, count: u32, writing: bool) -> u32 {
+    return reply(rx, count, writing);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_poll(a: Action, attempt: u32, start: u64, previous: u64, now: u64, observed: u32) -> u32 {
+    return poll(a, attempt, start, previous, now, observed);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_open_phy(i: u32) -> Action {
+    return open_phy(i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_ready(i: u32, rollback: bool) -> Action {
+    return ready(i, rollback);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_chicken(pipe: u32) -> Action {
+    return chicken(pipe);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_start(phase: u32, flags: u32, m: Mode, i: u32) -> Action {
+    return start(phase, flags, m, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_disable(flags: u32, i: u32) -> Action {
+    return disable(flags, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_crc(i: u32, mask: u32, enables: u32) -> Action {
+    return crc(i, mask, enables);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_present(round: u32, flags: u32, m: Mode, i: u32) -> Action {
+    return present(round, flags, m, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_timestamp(first: u32, counter: u32, now: u64, last: u32, attempt: u32) -> Stamp {
+    return timestamp(first, counter, now, last, attempt);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_step_nits(value: u32, up: bool) -> u32 {
+    return step_nits(value, up);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_aux_ctl(pci: u16) -> u32 {
+    return aux_ctl(pci);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_percent(nits: u32) -> u32 {
+    return percent(nits);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_pwm(nits: u32) -> u16 {
+    return pwm(nits);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_light_state(before: Light, event: u32, value: u32) -> Light {
+    return light_state(before, event, value);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_brightness(b: Brightness, i: u32) -> Action {
+    return brightness(b, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_retry(i: u32, attempt: u32) -> Action {
+    return retry(i, attempt);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_backlight_enable(on: bool, running: bool, cap: u8, previous: u8) -> Action {
+    return backlight_enable(on, running, cap, previous);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_aux_power(s: AuxPower, i: u32) -> Action {
+    return aux_power(s, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_panel_wait(i: u32, attempt: u32, v: u32, elapsed: u64, waited: u64) -> u32 {
+    return panel_wait(i, attempt, v, elapsed, waited);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_transition(key: u64, op: u32, original: u32, m: Mode) -> Lease can(LockLevel <= 2) {
+    return transition(key, op, original, m);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_inspect(key: u64) -> Lease can(LockLevel <= 2) {
+    return inspect(key);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_message(m: Message, i: u32, failed: bool) -> Action {
+    return message(m, i, failed);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_response(cmd: u32, v: u32) -> Action {
+    return response(cmd, v);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_program(image: Image, i: u32, dp: bool) -> Action {
+    return program(image, i, dp);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_dp_pll(rate: u32, c20: bool, context: u32, i: u32) -> Action {
+    return dp_pll(rate, c20, context, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_snapshot(i: u32, control: u8) -> Action {
+    return snapshot(i, control);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_lfps(i: u32) -> Action {
+    return lfps(i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_levels(kind: u32, vs: u32, pre: u32, step: u32) -> Action {
+    return levels(kind, vs, pre, step);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_layout(pitch: u32, width: u32, tiled: bool, immediate: bool, rgbx: bool) -> Layout {
+    return layout(pitch, width, tiled, immediate, rgbx);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_fit(sw: u32, sh: u32, dw: u32, dh: u32) -> Rect {
+    return fit(sw, sh, dw, dh);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_phase(src: u32, dst: u32) -> u32 {
+    return phase(src, dst);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_scaler(pipe: u32, sw: u32, sh: u32, r: Rect, i: u32) -> Action {
+    return scaler(pipe, sw, sh, r, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_stage(m: Mode, mbus: u32, i: u32) -> Action {
+    return stage(m, mbus, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_flip(f: Flip, i: u32) -> Action {
+    return flip(f, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_latched(address: u32, live: u32) -> bool {
+    return latched(address, live);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_cursor(x: u32, y: u32) -> u32 {
+    return cursor(x, y);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_position(x: i32, y: i32) -> u32 {
+    return position(x, y);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_cursor_ddb(pipe: u32, joined: bool) -> u32 {
+    return cursor_ddb(pipe, joined);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_pixel(x: u32, y: u32, horizontal: bool, rgba: u32) -> Action {
+    return pixel(x, y, horizontal, rgba);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_cursor_step(c: Cursor, i: u32) -> Action {
+    return cursor_step(c, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_dividers(hz: u32) -> Dividers {
+    return dividers(hz);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_feedback(d: Dividers, original: Image) -> Image {
+    return feedback(d, original);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_hdmi(m: Mode) -> Image {
+    return hdmi(m);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_mismatch(p: Image, actual: Image) -> Action {
+    return mismatch(p, actual);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_c20_word(rate: u32, context: u32, k: u32) -> Action {
+    return c20_word(rate, context, k);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_stable(streak: u32, target: u32, observed: u32, aux: bool) -> u32 {
+    return stable(streak, target, observed, aux);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_snapshot_reg(i: u32) -> Action {
+    return snapshot_reg(i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_added(original: u32) -> u32 {
+    return added(original);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_wells(pipe: u32, type_c: bool) -> u32 {
+    return wells(pipe, type_c);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_acquire(i: u32, dc: u32) -> Action {
+    return acquire(i, dc);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_child(i: u32, mask: u32, inherited: u32) -> Action {
+    return child(i, mask, inherited);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_release(i: u32, owned: u32) -> Action {
+    return release(i, owned);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_dbuf(s: Dbuf, i: u32, retire: bool) -> Action {
+    return dbuf(s, i, retire);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_point(hz: u32, modern: bool) -> Point {
+    return point(hz, modern);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_clock_start(s: Clock, i: u32) -> Action {
+    return clock_start(s, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_clock_restore(s: Clock, i: u32) -> Action {
+    return clock_restore(s, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_configure(hz: u32, modern: bool, current: u32, i: u32) -> Action {
+    return configure(hz, modern, current, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_pipes(dfsm: u32) -> u32 {
+    return pipes(dfsm);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_timing(m: Mode, capacity: u64) -> Timing {
+    return timing(m, capacity);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_pipe_step(m: Mode, pipe: u32, i: u32) -> Action {
+    return pipe_step(m, pipe, i);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_dp_mode(m: Mode, l: Link, preferred_w: u32, preferred_h: u32) -> DpPlan {
+    return dp_mode(m, l, preferred_w, preferred_h);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_rank(a: DpPlan, b: DpPlan, target: u32, requested: bool) -> u32 {
+    return rank(a, b, target, requested);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_pkg_c_latency(a: u32, b: u32, c: u32) -> u32 {
+    return pkg_c_latency(a, b, c);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_watermark(m: MemoryTiming, delay: u32) -> u32 {
+    return watermark(m, delay);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_compute_lp_watermarks(m: MemoryTiming) -> PlaneWatermarks {
+    return compute_lp_watermarks(m);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn idc_ddb(w: PlaneWatermarks, allocation: u32) -> u32 {
+    return ddb(w, allocation);
+}

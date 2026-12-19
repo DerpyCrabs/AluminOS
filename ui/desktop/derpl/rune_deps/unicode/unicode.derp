@@ -1,0 +1,1274 @@
+import std.core.text.{ Utf8 };
+import std.core.storage.{ MemErr };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import tables.{ lower_data, upper_data, category_data, combining_data, fold_data, decomp_data, pool_data, compose_data, grapheme_data, word_data, line_data, bidi_data, mirror_data };
+
+pub enum UnicodeError { Storage(MemErr), Native(isize) }
+pub enum Normalization { Nfc, Nfd, Nfkc, Nfkd, FoldedNfc }
+
+// A property run stores its first scalar in the high 21 bits.
+fn property(runs: Slice[u32], cp: u32) -> u32 {
+    var lo = 0usize;
+    var hi = runs.len();
+    while lo + 1usize < hi {
+        let mid = (lo + hi) / 2usize;
+        if runs[mid] >> 11u32 <= cp { lo = mid; } else { hi = mid; }
+    }
+    return runs[lo] & 2047u32;
+}
+
+fn mapped(rows: Slice[u64], cp: u32, otherwise: u32) -> u32 {
+    var lo = 0usize;
+    var hi = rows.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2usize;
+        let key = (rows[mid] >> 32u64) as u32;
+        if key == cp { return (rows[mid] & 0xffffffffu64) as u32; }
+        if key < cp { lo = mid + 1usize; } else { hi = mid; }
+    }
+    return otherwise;
+}
+
+fn append_scalar(inout out: StrBuf, cp: u32) can(Alloc) {
+    if cp < 128u32 { out.write_byte(cp as u8); return; }
+    if cp < 2048u32 { out.write_byte((192u32 | (cp >> 6u32)) as u8); }
+    else {
+        if cp < 65536u32 { out.write_byte((224u32 | (cp >> 12u32)) as u8); }
+        else {
+            out.write_byte((240u32 | (cp >> 18u32)) as u8);
+            out.write_byte((128u32 | ((cp >> 12u32) & 63u32)) as u8);
+        }
+        out.write_byte((128u32 | ((cp >> 6u32) & 63u32)) as u8);
+    }
+    out.write_byte((128u32 | (cp & 63u32)) as u8);
+}
+pub fn next_scalar(text: Utf8, inout at: usize) -> Option[u32] can(Ffi) {
+    let b = text.bytes();
+    let n = b.len();
+    if at >= n { return None; }
+    let b0 = b[at];
+    if b0 < 0x80u8 {
+        at += 1usize;
+        return Some(b0 as u32);
+    }
+    if b0 < 0xe0u8 && at + 1usize < n {
+        let cp = (((b0 & 0x1fu8) as u32) << 6u32) | ((b[at + 1usize] & 0x3fu8) as u32);
+        at += 2usize;
+        return Some(cp);
+    }
+    if b0 < 0xf0u8 && at + 2usize < n {
+        let cp = (((b0 & 0x0fu8) as u32) << 12u32) | (((b[at + 1usize] & 0x3fu8) as u32) << 6u32) | ((b[at + 2usize] & 0x3fu8) as u32);
+        at += 3usize;
+        return Some(cp);
+    }
+    if at + 3usize < n {
+        let cp = (((b0 & 0x07u8) as u32) << 18u32) | (((b[at + 1usize] & 0x3fu8) as u32) << 12u32) | (((b[at + 2usize] & 0x3fu8) as u32) << 6u32) | ((b[at + 3usize] & 0x3fu8) as u32);
+        at += 4usize;
+        return Some(cp);
+    }
+    return None;
+}
+
+pub fn codepoints[cap E](text: Utf8, visit: inout scoped fn(i32, usize, usize) -> () can(E))
+-> Result[(), UnicodeError] can(Ffi, E) {
+    var at = 0usize;
+    while at < text.bytes().len() {
+        let start = at;
+        let cp = next_scalar(text, inout at) ?? return Err(UnicodeError.Native(-1isize));
+        visit(cp as i32, start, at);
+    }
+    return Ok(());
+}
+
+pub fn category(cp: i32) -> i32 can(Ffi) {
+    if cp < 0i32 || cp > 0x10ffffi32 { return 0i32; }
+    return (property(category_data(), cp as u32) & 31u32) as i32;
+}
+
+pub fn display_width(text: Utf8) -> Result[usize, UnicodeError] can(Ffi) {
+    var total = 0usize;
+    var at = 0usize;
+    while let Some(cp) = next_scalar(text, inout at) {
+        let k = property(category_data(), cp);
+        let cat = k & 31u32;
+        if cat == 6u32 || cat == 8u32 || cat == 26u32 || cat == 27u32 { continue; }
+        total += if k >= 32u32 { 2usize } else { 1usize };
+    }
+    return Ok(total);
+}
+
+fn map_case(text: Utf8, upper: bool) -> Result[StrBuf, UnicodeError] can(Alloc, Ffi) {
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    let rows = if upper { upper_data() } else { lower_data() };
+    var at = 0usize;
+    while let Some(cp) = next_scalar(text, inout at) {
+        append_scalar(inout out, mapped(rows, cp, cp));
+    }
+    if let Some(e) = out.failure() { return Err(UnicodeError.Storage(e)); }
+    return Ok(move out);
+}
+
+pub fn to_lowercase(text: Utf8) -> Result[StrBuf, UnicodeError] can(Alloc, Ffi) { return map_case(text, false); }
+pub fn to_uppercase(text: Utf8) -> Result[StrBuf, UnicodeError] can(Alloc, Ffi) { return map_case(text, true); }
+
+fn decompose(inout seq: Vec[u32], cp: u32, compat: bool) -> Result[(), MemErr] can(Alloc) {
+    if cp >= 0xac00u32 && cp <= 0xd7a3u32 {
+        let s = cp - 0xac00u32;
+        try seq.push(0x1100u32 + s / 588u32);
+        try seq.push(0x1161u32 + s / 28u32 % 21u32);
+        if s % 28u32 != 0u32 { try seq.push(0x11a7u32 + s % 28u32); }
+        return Ok(());
+    }
+    let rec = mapped(decomp_data(), cp, 0u32);
+    if rec == 0u32 || (!compat && rec >= 0x80000000u32) { return seq.push(cp); }
+    let offset = ((rec & 0x7fffffffu32) >> 6u32) as usize;
+    return seq.extend_from_slice(pool_data()[offset..offset + (rec & 63u32) as usize]);
+}
+
+fn compose_pair(a: u32, b: u32) -> Option[u32] {
+    if a >= 0x1100u32 && a <= 0x1112u32 && b >= 0x1161u32 && b <= 0x1175u32 {
+        return Some(0xac00u32 + ((a - 0x1100u32) * 21u32 + b - 0x1161u32) * 28u32);
+    }
+    if a >= 0xac00u32 && a <= 0xd7a3u32 && (a - 0xac00u32) % 28u32 == 0u32 && b > 0x11a7u32 && b <= 0x11c2u32 {
+        return Some(a + b - 0x11a7u32);
+    }
+    let rows = compose_data();
+    let key = ((a as u64) << 21u64) | b as u64;
+    var lo = 0usize;
+    var hi = rows.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2usize;
+        let pair = rows[mid] >> 21u64;
+        if pair == key { return Some((rows[mid] & 0x1fffffu64) as u32); }
+        if pair < key { lo = mid + 1usize; } else { hi = mid; }
+    }
+    return None;
+}
+
+pub fn normalize(text: Utf8, form: Normalization) -> Result[StrBuf, UnicodeError] can(Alloc, Ffi) {
+    let compat = form == Normalization.Nfkd || form == Normalization.Nfkc;
+    let compose = form != Normalization.Nfkd && form != Normalization.Nfd;
+    var seq = Vec::[u32].new();
+    defer (move seq).dispose();
+    var at = 0usize;
+    while let Some(cp) = next_scalar(text, inout at) {
+        let fold = if form == Normalization.FoldedNfc { mapped(fold_data(), cp, 0u32) } else { 0u32 };
+        if fold == 0u32 { try decompose(inout seq, cp, compat) else |e| return Err(UnicodeError.Storage(e)); }
+        else {
+            let offset = (fold >> 6u32) as usize;
+            for x in pool_data()[offset..offset + (fold & 63u32) as usize] {
+                try decompose(inout seq, x, compat) else |e| return Err(UnicodeError.Storage(e));
+            }
+        }
+    }
+    let s = seq.as_mut_slice();
+    let classes = combining_data();
+    for i in 0usize..s.len() {
+        let cp = s[i];
+        let cc = property(classes, cp);
+        if cc == 0u32 { continue; }
+        var j = i;
+        while j > 0usize && property(classes, s[j - 1usize]) > cc {
+            s[j] = s[j - 1usize]; j -= 1usize;
+        }
+        s[j] = cp;
+    }
+    var starter = 0usize;
+    var n = 0usize;
+    var last = 0u32;
+    for i in 0usize..s.len() {
+        let cp = s[i];
+        let cc = property(classes, cp);
+        if compose && n > 0usize && (last == 0u32 || last < cc) {
+            if let Some(joined) = compose_pair(s[starter], cp) { s[starter] = joined; continue; }
+        }
+        if cc == 0u32 { starter = n; }
+        last = cc;
+        s[n] = cp; n += 1usize;
+    }
+    var out = StrBuf.new();
+    errdefer (move out).dispose();
+    for i in 0usize..n { append_scalar(inout out, s[i]); }
+    if let Some(e) = out.failure() { return Err(UnicodeError.Storage(e)); }
+    return Ok(move out);
+}
+
+// UAX #29 extended grapheme clusters. The high bits record InCB and
+// Extended_Pictographic. Track the prefix needed by GB9c, GB11 and GB12.
+fn joins(a: u32, b: u32, indic: u32, emoji_zwj: bool, odd: bool) -> bool {
+    let k = b & 31u32;
+    if a == 2u32 && k == 5u32 { return true; }
+    if a == 1u32 || a == 2u32 || a == 5u32 || k == 1u32 || k == 2u32 || k == 5u32 { return false; }
+    if a == 4u32 && (k == 4u32 || k == 9u32 || k == 6u32 || k == 7u32) { return true; }
+    if (a == 6u32 || a == 9u32) && (k == 9u32 || k == 8u32) { return true; }
+    if (a == 7u32 || a == 8u32) && k == 8u32 { return true; }
+    return k == 3u32 || k == 17u32 || k == 10u32 || a == 11u32 ||
+    (indic == 3u32 && (b & 96u32) == 32u32) || (emoji_zwj && b >= 128u32) || (odd && k == 12u32);
+}
+
+pub fn graphemes[cap E](text: Utf8, visit: inout scoped fn(usize, usize) -> () can(E)) -> Result[(), UnicodeError] can(Ffi, E) {
+    var at = 0usize;
+    var start = 0usize;
+    var prev = 0u32;
+    var indic = 0u32;
+    var pict = false;
+    var emoji_zwj = false;
+    var odd = false;
+    while at < text.bytes().len() {
+        let pos = at;
+        let cp = next_scalar(text, inout at) ?? return Err(UnicodeError.Native(-1isize));
+        let b = if cp >= 32u32 && cp <= 126u32 { 0u32 } else { property(grapheme_data(), cp) };
+        if pos > 0usize && !joins(prev, b, indic, emoji_zwj, odd) { visit(start, pos); start = pos; }
+        prev = b & 31u32;
+        let incb = (b >> 5u32) & 3u32;
+        if incb <= 1u32 { indic = incb; } else if incb == 3u32 && indic != 0u32 { indic = 3u32; }
+        emoji_zwj = pict && prev == 17u32;
+        pict = b >= 128u32 || (prev == 3u32 && pict);
+        odd = prev == 12u32 && !odd;
+    }
+    if at > start { visit(start, at); }
+    return Ok(());
+}
+
+fn ah(k: u32) -> bool { return k == 1u32 || k == 14u32; }
+fn mid_letter(k: u32) -> bool { return k == 4u32 || k == 11u32 || k == 15u32; }
+fn mid_num(k: u32) -> bool { return k == 5u32 || k == 11u32 || k == 15u32; }
+fn newline(k: u32) -> bool { return k == 8u32 || k == 10u32 || k == 12u32; }
+fn ignored(k: u32) -> bool { return k == 2u32 || k == 9u32 || k == 21u32; }
+fn word_part(k: u32) -> bool { return ah(k) || k == 3u32 || k == 6u32 || k == 7u32; }
+
+fn word_join(before: u32, a: u32, b: u32, after: u32, odd: bool) -> bool {
+    if ah(a) && (ah(b) || b == 6u32 || (mid_letter(b) && ah(after))) { return true; }
+    if ah(before) && mid_letter(a) && ah(b) { return true; }
+    if a == 14u32 && (b == 15u32 || (b == 16u32 && after == 14u32)) { return true; }
+    if before == 14u32 && a == 16u32 && b == 14u32 { return true; }
+    if a == 6u32 && (b == 6u32 || ah(b) || (mid_num(b) && after == 6u32)) { return true; }
+    if before == 6u32 && mid_num(a) && b == 6u32 { return true; }
+    return (a == 3u32 && b == 3u32) || (a == 7u32 && word_part(b)) || (word_part(a) && b == 7u32) || (odd && b == 13u32);
+}
+
+fn word_flags(text: Utf8, flags: MutSlice[u8]) can(Ffi) {
+    var at = 0usize;
+    var before = 0u32;
+    var a = 0u32;
+    var prev = 0u32;
+    var odd = false;
+    while at < flags.len() {
+        let pos = at;
+        let cp = next_scalar(text, inout at) ?? break;
+        let b = property(word_data(), cp);
+        var look = at;
+        var after = 0u32;
+        if mid_letter(b) || mid_num(b) || b == 16u32 {
+            while let Some(c) = next_scalar(text, inout look) {
+                after = property(word_data(), c);
+                if !ignored(after) { break; }
+            }
+        }
+        let join = if prev == 8u32 && b == 10u32 { true }
+        else if newline(prev) || newline(b) { false }
+        else if prev == 21u32 && property(grapheme_data(), cp) >= 128u32 { true }
+        else if prev == 22u32 && b == 22u32 { true }
+        else { ignored(b) || word_join(before, a, b, after, odd) };
+        if pos > 0usize && !join { flags[pos - 1usize] = 0u8; }
+        if !ignored(b) || newline(prev) {
+            before = a; a = b; odd = b == 13u32 && !odd;
+        }
+        prev = b;
+    }
+}
+
+// UAX #14 line class pairs. Combining marks inherit the preceding base.
+fn hard(k: u32) -> bool { return k == 6u32 || k == 10u32 || k == 17u32 || k == 29u32; }
+fn alpha(k: u32) -> bool { return k == 2u32 || k == 38u32; }
+fn hangul(k: u32) -> bool { return k >= 31u32 && k <= 35u32; }
+fn line_join(a: u32, b: u32, prior: u32, odd: bool) -> bool {
+    if hard(a) { return a == 10u32 && b == 17u32; }
+    if hard(b) || b == 26u32 || b == 28u32 { return true; }
+    if prior == 28u32 { return false; }
+    if a == 30u32 || b == 30u32 || a == 12u32 { return true; }
+    if b == 12u32 && a != 26u32 && a != 4u32 && a != 13u32 { return true; }
+    if b == 8u32 || b == 36u32 || b == 11u32 || b == 16u32 || b == 27u32 { return true; }
+    if prior == 20u32 || ((prior == 8u32 || prior == 36u32) && b == 18u32) || (prior == 3u32 && b == 3u32) { return true; }
+    if a == 26u32 { return false; }
+    if a == 23u32 || b == 23u32 { return true; }
+    if a == 7u32 || b == 7u32 { return false; }
+    if b == 4u32 || b == 13u32 || b == 48u32 || b == 18u32 || a == 5u32 || b == 15u32 { return true; }
+    if (a == 27u32 && b == 38u32) || (a == 40u32 && b == 41u32) { return true; }
+    if (alpha(a) || a == 19u32) && (alpha(b) || b == 19u32 || b == 20u32 || b == 21u32 || b == 22u32) { return true; }
+    if (a == 21u32 || a == 22u32 || a == 36u32) && (alpha(b) || b == 19u32) { return true; }
+    if a == 22u32 && (b == 14u32 || b == 40u32 || b == 41u32 || hangul(b)) { return true; }
+    if (a == 14u32 || a == 40u32 || a == 41u32 || hangul(a)) && b == 21u32 { return true; }
+    if (a == 13u32 || a == 16u32 || a == 27u32) && b == 19u32 { return true; }
+    if a == 16u32 && alpha(b) { return true; }
+    if a == 33u32 && (b == 33u32 || b == 35u32 || b == 31u32 || b == 32u32) { return true; }
+    if (a == 35u32 || a == 31u32) && (b == 35u32 || b == 34u32) { return true; }
+    if (a == 34u32 || a == 32u32) && b == 34u32 { return true; }
+    if a == 44u32 && (b == 43u32 || b == 45u32) { return true; }
+    if (a == 43u32 || a == 45u32) && (b == 46u32 || b == 47u32) { return true; }
+    return odd && b == 39u32;
+}
+
+fn line_flags(text: Utf8, flags: MutSlice[u8]) can(Ffi) {
+    var at = 0usize;
+    var a = 0u32;
+    var prior = 0u32;
+    var odd = false;
+    var zwj = false;
+    while at < flags.len() {
+        let pos = at;
+        let cp = next_scalar(text, inout at) ?? break;
+        var b = property(line_data(), cp);
+        if b == 0u32 || b == 1u32 || b == 24u32 || b == 25u32 { b = 2u32; }
+        if b == 37u32 { b = 18u32; }
+        let was_zwj = zwj;
+        zwj = b == 42u32;
+        if b == 9u32 || zwj {
+            if pos > 0usize && !hard(a) && a != 26u32 && a != 28u32 { continue; }
+            b = 2u32;
+        }
+        if pos > 0usize && !was_zwj && !line_join(a, b, prior, odd) { flags[pos - 1usize] = 0u8; }
+        if b != 26u32 { prior = b; }
+        odd = b == 39u32 && !odd;
+        a = b;
+    }
+}
+// Compute UAX #14 once. Offsets point just past the last byte of a line.
+pub linear struct LineBreaks { flags: Vec[u8], pos: usize }
+impl LineBreaks {
+    pub fn new(text: Utf8) -> Result[LineBreaks, UnicodeError] can(Alloc, Ffi) {
+        let bytes = text.bytes();
+        var flags = try Vec::[u8].filled(bytes.len(), 2u8) else |e| return Err(UnicodeError.Storage(e));
+        if bytes.len() > 0usize {
+            line_flags(text, flags.as_mut_slice());
+        }
+        return Ok(LineBreaks { flags: move flags, pos: 0usize });
+    }
+    pub fn next_line_break(inout self) -> Option[usize] {
+        while self.pos < self.flags.len() {
+            let code = self.flags.as_slice()[self.pos];
+            self.pos += 1usize;
+            if code <= 1u8 || self.pos == self.flags.len() { return Some(self.pos); }
+        }
+        return None;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let LineBreaks { flags, pos: _ } = move self;
+        (move flags).dispose();
+    }
+}
+pub linear struct WordBreaks { flags: Vec[u8], pos: usize }
+impl WordBreaks {
+    pub fn new(text: Utf8) -> Result[WordBreaks, UnicodeError] can(Alloc, Ffi) {
+        let bytes = text.bytes();
+        var flags = try Vec::[u8].filled(bytes.len(), 2u8) else |e| return Err(UnicodeError.Storage(e));
+        if bytes.len() > 0usize {
+            word_flags(text, flags.as_mut_slice());
+        }
+        return Ok(WordBreaks { flags: move flags, pos: 0usize });
+    }
+
+    pub fn next_word_break(inout self) -> Option[usize] {
+        while self.pos < self.flags.len() {
+            let code = self.flags.as_slice()[self.pos];
+            self.pos += 1usize;
+            // WORDBREAK_BREAK == 0
+            if code == 0u8 || self.pos == self.flags.len() {
+                return Some(self.pos);
+            }
+        }
+        return None;
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let WordBreaks { flags, pos: _ } = move self;
+        (move flags).dispose();
+    }
+}
+
+/// Visit UAX #29 word boundary byte ranges `[start, end)` in source order.
+pub fn word_boundaries[cap E](text: Utf8, visit: inout scoped fn(usize, usize) -> () can(E))
+-> Result[(), UnicodeError] can(Alloc, Ffi, E) {
+    var wb = try WordBreaks.new(text);
+    defer (move wb).dispose();
+    var start = 0usize;
+    loop {
+        match wb.next_word_break() {
+            Some(end) => {
+                visit(start, end);
+                start = end;
+            }
+            None => break,
+        }
+    }
+    return Ok(());
+}
+
+// Each run stores its first scalar in the high bits and Sentence_Break in the low four.
+fn sb_class(cp: u32) -> u8 {
+    let runs = SENTENCE_RUNS[..];
+    var lo = 0usize;
+    var hi = runs.len();
+    while lo + 1usize < hi {
+        let mid = (lo + hi) / 2usize;
+        if (runs[mid] >> 4u32) <= cp { lo = mid; }
+        else { hi = mid; }
+    }
+    return (runs[lo] & 15u32) as u8;
+}
+
+fn is_sb_para_sep(c: u8) -> bool {
+    return c == SB_SEP || c == SB_CR || c == SB_LF;
+}
+
+// SB8 only looks ahead after consuming trailing Close* Sp*. The next terminator
+// stops the lookahead, so these scans cannot overlap across sentences.
+fn lower_ahead(text: Utf8, offset: usize) -> bool can(Ffi) {
+    var at = offset;
+    while let Some(cp) = next_scalar(text, inout at) {
+        let c = sb_class(cp);
+        if c == SB_LOWER { return true; }
+        if c == SB_OLETTER || c == SB_UPPER || is_sb_para_sep(c) || c == SB_STERM || c == SB_ATERM { break; }
+    }
+    return false;
+}
+
+/// Compute Unicode 17.0 default sentence boundaries (UAX #29, SB1–SB998).
+/// Offsets are exclusive UTF-8 byte positions, including any trailing whitespace.
+pub linear struct SentenceBreaks { ends: Vec[usize], idx: usize }
+
+impl SentenceBreaks {
+    pub fn new(text: Utf8) -> Result[SentenceBreaks, UnicodeError] can(Alloc, Ffi) {
+        var ends = Vec::[usize].new();
+        errdefer (move ends).dispose();
+        var at = 0usize;
+        var before = SB_OTHER;
+        var prev = SB_OTHER;
+        var term = SB_OTHER;
+        var spaced = false;
+        while at < text.bytes().len() {
+            let start = at;
+            let cp = match next_scalar(text, inout at) {
+                Some(c) => c, None => return Err(UnicodeError.Native(-1isize)),
+            };
+            let c = sb_class(cp);
+            // SB5. A leading ignored scalar, including one after a paragraph
+            // separator, starts a new segment of its own.
+            if (c == SB_EXTEND || c == SB_FORMAT) && start != 0usize && !is_sb_para_sep(prev) { continue; }
+            var boundary = false;
+            if is_sb_para_sep(prev) {
+                boundary = !(prev == SB_CR && c == SB_LF); // SB3, SB4
+            } else if term != SB_OTHER {
+                let glued = prev == SB_ATERM && (c == SB_NUMERIC ||
+                    ((before == SB_LOWER || before == SB_UPPER) && c == SB_UPPER)); // SB6, SB7
+                let trailing = c == SB_SCONTINUE || c == SB_STERM || c == SB_ATERM ||
+                (!spaced && c == SB_CLOSE) || c == SB_SP || is_sb_para_sep(c); // SB8a–SB10
+                boundary = !glued && !trailing && !(term == SB_ATERM && lower_ahead(text, start)); // SB8, SB11
+            }
+            if boundary { try ends.push(start) else |e| return Err(UnicodeError.Storage(e)); }
+
+            if c == SB_SP { spaced = true; }
+            else if c != SB_CLOSE || spaced {
+                term = if c == SB_ATERM || c == SB_STERM { c } else { SB_OTHER };
+                spaced = false;
+            }
+            before = prev;
+            prev = c;
+        }
+        if at != 0usize { try ends.push(at) else |e| return Err(UnicodeError.Storage(e)); }
+        return Ok(SentenceBreaks { ends: move ends, idx: 0usize });
+    }
+
+    pub fn next_sentence_break(inout self) -> Option[usize] {
+        if self.idx >= self.ends.len() { return None; }
+        let off = self.ends.as_slice()[self.idx];
+        self.idx += 1usize;
+        return Some(off);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let SentenceBreaks { ends, idx: _ } = move self;
+        (move ends).dispose();
+    }
+}
+
+/// Visit UAX #29 sentence boundary byte ranges `[start, end)` in source order.
+pub fn sentence_boundaries[cap E](text: Utf8, visit: inout scoped fn(usize, usize) -> () can(E))
+-> Result[(), UnicodeError] can(Alloc, Ffi, E) {
+    var sb = try SentenceBreaks.new(text);
+    defer (move sb).dispose();
+    var start = 0usize;
+    loop {
+        match sb.next_sentence_break() {
+            Some(end) => {
+                visit(start, end);
+                start = end;
+            }
+            None => break,
+        }
+    }
+    return Ok(());
+}
+
+// Unicode 17.0.0 generated by pack_sentences.py. See LICENSE-UNICODE.txt.
+const SB_OTHER: u8 = 0u8;
+const SB_CR: u8 = 1u8;
+const SB_LF: u8 = 2u8;
+const SB_SEP: u8 = 3u8;
+const SB_SP: u8 = 4u8;
+const SB_LOWER: u8 = 5u8;
+const SB_UPPER: u8 = 6u8;
+const SB_OLETTER: u8 = 7u8;
+const SB_NUMERIC: u8 = 8u8;
+const SB_ATERM: u8 = 9u8;
+const SB_STERM: u8 = 10u8;
+const SB_CLOSE: u8 = 11u8;
+const SB_SCONTINUE: u8 = 12u8;
+const SB_EXTEND: u8 = 13u8;
+const SB_FORMAT: u8 = 14u8;
+static SENTENCE_RUNS: [u32; 3363] = [
+    0x000000u32, 0x000094u32, 0x0000a2u32, 0x0000b4u32, 0x0000d1u32, 0x0000e0u32, 0x000204u32, 0x00021au32,
+    0x00022bu32, 0x000230u32, 0x00027bu32, 0x0002a0u32, 0x0002ccu32, 0x0002e9u32, 0x0002f0u32, 0x000308u32,
+    0x0003acu32, 0x0003c0u32, 0x0003fau32, 0x000400u32, 0x000416u32, 0x0005bbu32, 0x0005c0u32, 0x0005dbu32,
+    0x0005e0u32, 0x000615u32, 0x0007bbu32, 0x0007c0u32, 0x0007dbu32, 0x0007e0u32, 0x000853u32, 0x000860u32,
+    0x000a04u32, 0x000a10u32, 0x000aa5u32, 0x000abbu32, 0x000ac0u32, 0x000adeu32, 0x000ae0u32, 0x000b55u32,
+    0x000b60u32, 0x000ba5u32, 0x000bbbu32, 0x000bc0u32, 0x000c06u32, 0x000d70u32, 0x000d86u32, 0x000df5u32,
+    0x000f70u32, 0x000f85u32, 0x001006u32, 0x001015u32, 0x001026u32, 0x001035u32, 0x001046u32, 0x001055u32,
+    0x001066u32, 0x001075u32, 0x001086u32, 0x001095u32, 0x0010a6u32, 0x0010b5u32, 0x0010c6u32, 0x0010d5u32,
+    0x0010e6u32, 0x0010f5u32, 0x001106u32, 0x001115u32, 0x001126u32, 0x001135u32, 0x001146u32, 0x001155u32,
+    0x001166u32, 0x001175u32, 0x001186u32, 0x001195u32, 0x0011a6u32, 0x0011b5u32, 0x0011c6u32, 0x0011d5u32,
+    0x0011e6u32, 0x0011f5u32, 0x001206u32, 0x001215u32, 0x001226u32, 0x001235u32, 0x001246u32, 0x001255u32,
+    0x001266u32, 0x001275u32, 0x001286u32, 0x001295u32, 0x0012a6u32, 0x0012b5u32, 0x0012c6u32, 0x0012d5u32,
+    0x0012e6u32, 0x0012f5u32, 0x001306u32, 0x001315u32, 0x001326u32, 0x001335u32, 0x001346u32, 0x001355u32,
+    0x001366u32, 0x001375u32, 0x001396u32, 0x0013a5u32, 0x0013b6u32, 0x0013c5u32, 0x0013d6u32, 0x0013e5u32,
+    0x0013f6u32, 0x001405u32, 0x001416u32, 0x001425u32, 0x001436u32, 0x001445u32, 0x001456u32, 0x001465u32,
+    0x001476u32, 0x001485u32, 0x0014a6u32, 0x0014b5u32, 0x0014c6u32, 0x0014d5u32, 0x0014e6u32, 0x0014f5u32,
+    0x001506u32, 0x001515u32, 0x001526u32, 0x001535u32, 0x001546u32, 0x001555u32, 0x001566u32, 0x001575u32,
+    0x001586u32, 0x001595u32, 0x0015a6u32, 0x0015b5u32, 0x0015c6u32, 0x0015d5u32, 0x0015e6u32, 0x0015f5u32,
+    0x001606u32, 0x001615u32, 0x001626u32, 0x001635u32, 0x001646u32, 0x001655u32, 0x001666u32, 0x001675u32,
+    0x001686u32, 0x001695u32, 0x0016a6u32, 0x0016b5u32, 0x0016c6u32, 0x0016d5u32, 0x0016e6u32, 0x0016f5u32,
+    0x001706u32, 0x001715u32, 0x001726u32, 0x001735u32, 0x001746u32, 0x001755u32, 0x001766u32, 0x001775u32,
+    0x001786u32, 0x0017a5u32, 0x0017b6u32, 0x0017c5u32, 0x0017d6u32, 0x0017e5u32, 0x001816u32, 0x001835u32,
+    0x001846u32, 0x001855u32, 0x001866u32, 0x001885u32, 0x001896u32, 0x0018c5u32, 0x0018e6u32, 0x001925u32,
+    0x001936u32, 0x001955u32, 0x001966u32, 0x001995u32, 0x0019c6u32, 0x0019e5u32, 0x0019f6u32, 0x001a15u32,
+    0x001a26u32, 0x001a35u32, 0x001a46u32, 0x001a55u32, 0x001a66u32, 0x001a85u32, 0x001a96u32, 0x001aa5u32,
+    0x001ac6u32, 0x001ad5u32, 0x001ae6u32, 0x001b05u32, 0x001b16u32, 0x001b45u32, 0x001b56u32, 0x001b65u32,
+    0x001b76u32, 0x001b95u32, 0x001bb7u32, 0x001bc6u32, 0x001bd5u32, 0x001c07u32, 0x001c46u32, 0x001c65u32,
+    0x001c76u32, 0x001c95u32, 0x001ca6u32, 0x001cc5u32, 0x001cd6u32, 0x001ce5u32, 0x001cf6u32, 0x001d05u32,
+    0x001d16u32, 0x001d25u32, 0x001d36u32, 0x001d45u32, 0x001d56u32, 0x001d65u32, 0x001d76u32, 0x001d85u32,
+    0x001d96u32, 0x001da5u32, 0x001db6u32, 0x001dc5u32, 0x001de6u32, 0x001df5u32, 0x001e06u32, 0x001e15u32,
+    0x001e26u32, 0x001e35u32, 0x001e46u32, 0x001e55u32, 0x001e66u32, 0x001e75u32, 0x001e86u32, 0x001e95u32,
+    0x001ea6u32, 0x001eb5u32, 0x001ec6u32, 0x001ed5u32, 0x001ee6u32, 0x001ef5u32, 0x001f16u32, 0x001f35u32,
+    0x001f46u32, 0x001f55u32, 0x001f66u32, 0x001f95u32, 0x001fa6u32, 0x001fb5u32, 0x001fc6u32, 0x001fd5u32,
+    0x001fe6u32, 0x001ff5u32, 0x002006u32, 0x002015u32, 0x002026u32, 0x002035u32, 0x002046u32, 0x002055u32,
+    0x002066u32, 0x002075u32, 0x002086u32, 0x002095u32, 0x0020a6u32, 0x0020b5u32, 0x0020c6u32, 0x0020d5u32,
+    0x0020e6u32, 0x0020f5u32, 0x002106u32, 0x002115u32, 0x002126u32, 0x002135u32, 0x002146u32, 0x002155u32,
+    0x002166u32, 0x002175u32, 0x002186u32, 0x002195u32, 0x0021a6u32, 0x0021b5u32, 0x0021c6u32, 0x0021d5u32,
+    0x0021e6u32, 0x0021f5u32, 0x002206u32, 0x002215u32, 0x002226u32, 0x002235u32, 0x002246u32, 0x002255u32,
+    0x002266u32, 0x002275u32, 0x002286u32, 0x002295u32, 0x0022a6u32, 0x0022b5u32, 0x0022c6u32, 0x0022d5u32,
+    0x0022e6u32, 0x0022f5u32, 0x002306u32, 0x002315u32, 0x002326u32, 0x002335u32, 0x0023a6u32, 0x0023c5u32,
+    0x0023d6u32, 0x0023f5u32, 0x002416u32, 0x002425u32, 0x002436u32, 0x002475u32, 0x002486u32, 0x002495u32,
+    0x0024a6u32, 0x0024b5u32, 0x0024c6u32, 0x0024d5u32, 0x0024e6u32, 0x0024f5u32, 0x002947u32, 0x002965u32,
+    0x002b97u32, 0x002c05u32, 0x002c20u32, 0x002c67u32, 0x002d20u32, 0x002e05u32, 0x002e50u32, 0x002ec7u32,
+    0x002ed0u32, 0x002ee7u32, 0x002ef0u32, 0x00300du32, 0x003706u32, 0x003715u32, 0x003726u32, 0x003735u32,
+    0x003747u32, 0x003750u32, 0x003766u32, 0x003775u32, 0x003780u32, 0x0037a5u32, 0x0037ecu32, 0x0037f6u32,
+    0x003800u32, 0x003866u32, 0x003870u32, 0x003886u32, 0x0038b0u32, 0x0038c6u32, 0x0038d0u32, 0x0038e6u32,
+    0x003905u32, 0x003916u32, 0x003a20u32, 0x003a36u32, 0x003ac5u32, 0x003cf6u32, 0x003d05u32, 0x003d26u32,
+    0x003d55u32, 0x003d86u32, 0x003d95u32, 0x003da6u32, 0x003db5u32, 0x003dc6u32, 0x003dd5u32, 0x003de6u32,
+    0x003df5u32, 0x003e06u32, 0x003e15u32, 0x003e26u32, 0x003e35u32, 0x003e46u32, 0x003e55u32, 0x003e66u32,
+    0x003e75u32, 0x003e86u32, 0x003e95u32, 0x003ea6u32, 0x003eb5u32, 0x003ec6u32, 0x003ed5u32, 0x003ee6u32,
+    0x003ef5u32, 0x003f46u32, 0x003f55u32, 0x003f60u32, 0x003f76u32, 0x003f85u32, 0x003f96u32, 0x003fb5u32,
+    0x003fd6u32, 0x004305u32, 0x004606u32, 0x004615u32, 0x004626u32, 0x004635u32, 0x004646u32, 0x004655u32,
+    0x004666u32, 0x004675u32, 0x004686u32, 0x004695u32, 0x0046a6u32, 0x0046b5u32, 0x0046c6u32, 0x0046d5u32,
+    0x0046e6u32, 0x0046f5u32, 0x004706u32, 0x004715u32, 0x004726u32, 0x004735u32, 0x004746u32, 0x004755u32,
+    0x004766u32, 0x004775u32, 0x004786u32, 0x004795u32, 0x0047a6u32, 0x0047b5u32, 0x0047c6u32, 0x0047d5u32,
+    0x0047e6u32, 0x0047f5u32, 0x004806u32, 0x004815u32, 0x004820u32, 0x00483du32, 0x0048a6u32, 0x0048b5u32,
+    0x0048c6u32, 0x0048d5u32, 0x0048e6u32, 0x0048f5u32, 0x004906u32, 0x004915u32, 0x004926u32, 0x004935u32,
+    0x004946u32, 0x004955u32, 0x004966u32, 0x004975u32, 0x004986u32, 0x004995u32, 0x0049a6u32, 0x0049b5u32,
+    0x0049c6u32, 0x0049d5u32, 0x0049e6u32, 0x0049f5u32, 0x004a06u32, 0x004a15u32, 0x004a26u32, 0x004a35u32,
+    0x004a46u32, 0x004a55u32, 0x004a66u32, 0x004a75u32, 0x004a86u32, 0x004a95u32, 0x004aa6u32, 0x004ab5u32,
+    0x004ac6u32, 0x004ad5u32, 0x004ae6u32, 0x004af5u32, 0x004b06u32, 0x004b15u32, 0x004b26u32, 0x004b35u32,
+    0x004b46u32, 0x004b55u32, 0x004b66u32, 0x004b75u32, 0x004b86u32, 0x004b95u32, 0x004ba6u32, 0x004bb5u32,
+    0x004bc6u32, 0x004bd5u32, 0x004be6u32, 0x004bf5u32, 0x004c06u32, 0x004c25u32, 0x004c36u32, 0x004c45u32,
+    0x004c56u32, 0x004c65u32, 0x004c76u32, 0x004c85u32, 0x004c96u32, 0x004ca5u32, 0x004cb6u32, 0x004cc5u32,
+    0x004cd6u32, 0x004ce5u32, 0x004d06u32, 0x004d15u32, 0x004d26u32, 0x004d35u32, 0x004d46u32, 0x004d55u32,
+    0x004d66u32, 0x004d75u32, 0x004d86u32, 0x004d95u32, 0x004da6u32, 0x004db5u32, 0x004dc6u32, 0x004dd5u32,
+    0x004de6u32, 0x004df5u32, 0x004e06u32, 0x004e15u32, 0x004e26u32, 0x004e35u32, 0x004e46u32, 0x004e55u32,
+    0x004e66u32, 0x004e75u32, 0x004e86u32, 0x004e95u32, 0x004ea6u32, 0x004eb5u32, 0x004ec6u32, 0x004ed5u32,
+    0x004ee6u32, 0x004ef5u32, 0x004f06u32, 0x004f15u32, 0x004f26u32, 0x004f35u32, 0x004f46u32, 0x004f55u32,
+    0x004f66u32, 0x004f75u32, 0x004f86u32, 0x004f95u32, 0x004fa6u32, 0x004fb5u32, 0x004fc6u32, 0x004fd5u32,
+    0x004fe6u32, 0x004ff5u32, 0x005006u32, 0x005015u32, 0x005026u32, 0x005035u32, 0x005046u32, 0x005055u32,
+    0x005066u32, 0x005075u32, 0x005086u32, 0x005095u32, 0x0050a6u32, 0x0050b5u32, 0x0050c6u32, 0x0050d5u32,
+    0x0050e6u32, 0x0050f5u32, 0x005106u32, 0x005115u32, 0x005126u32, 0x005135u32, 0x005146u32, 0x005155u32,
+    0x005166u32, 0x005175u32, 0x005186u32, 0x005195u32, 0x0051a6u32, 0x0051b5u32, 0x0051c6u32, 0x0051d5u32,
+    0x0051e6u32, 0x0051f5u32, 0x005206u32, 0x005215u32, 0x005226u32, 0x005235u32, 0x005246u32, 0x005255u32,
+    0x005266u32, 0x005275u32, 0x005286u32, 0x005295u32, 0x0052a6u32, 0x0052b5u32, 0x0052c6u32, 0x0052d5u32,
+    0x0052e6u32, 0x0052f5u32, 0x005300u32, 0x005316u32, 0x005570u32, 0x005597u32, 0x0055a0u32, 0x0055dcu32,
+    0x0055e0u32, 0x005605u32, 0x00589au32, 0x0058a0u32, 0x00591du32, 0x005be0u32, 0x005bfdu32, 0x005c00u32,
+    0x005c1du32, 0x005c30u32, 0x005c4du32, 0x005c60u32, 0x005c7du32, 0x005c80u32, 0x005d07u32, 0x005eb0u32,
+    0x005ef7u32, 0x005f40u32, 0x006008u32, 0x006060u32, 0x0060ccu32, 0x0060e0u32, 0x00610du32, 0x0061b0u32,
+    0x0061ceu32, 0x0061dau32, 0x006207u32, 0x0064bdu32, 0x006608u32, 0x0066a0u32, 0x0066b8u32, 0x0066d0u32,
+    0x0066e7u32, 0x00670du32, 0x006717u32, 0x006d4au32, 0x006d57u32, 0x006d6du32, 0x006dd8u32, 0x006de0u32,
+    0x006dfdu32, 0x006e57u32, 0x006e7du32, 0x006e90u32, 0x006eadu32, 0x006ee7u32, 0x006f08u32, 0x006fa7u32,
+    0x006fd0u32, 0x006ff7u32, 0x00700au32, 0x007030u32, 0x0070feu32, 0x007107u32, 0x00711du32, 0x007127u32,
+    0x00730du32, 0x0074b0u32, 0x0074d7u32, 0x007a6du32, 0x007b17u32, 0x007b20u32, 0x007c08u32, 0x007ca7u32,
+    0x007ebdu32, 0x007f47u32, 0x007f60u32, 0x007f8cu32, 0x007f9au32, 0x007fa7u32, 0x007fb0u32, 0x007fddu32,
+    0x007fe0u32, 0x008007u32, 0x00816du32, 0x0081a7u32, 0x0081bdu32, 0x008247u32, 0x00825du32, 0x008287u32,
+    0x00829du32, 0x0082e0u32, 0x00837au32, 0x008380u32, 0x00839au32, 0x0083a0u32, 0x0083dau32, 0x0083f0u32,
+    0x008407u32, 0x00859du32, 0x0085c0u32, 0x008607u32, 0x0086b0u32, 0x008707u32, 0x008880u32, 0x008897u32,
+    0x008908u32, 0x008920u32, 0x00897du32, 0x008a07u32, 0x008cadu32, 0x008e28u32, 0x008e3du32, 0x009047u32,
+    0x0093adu32, 0x0093d7u32, 0x0093edu32, 0x009507u32, 0x00951du32, 0x009587u32, 0x00962du32, 0x00964au32,
+    0x009668u32, 0x009700u32, 0x009717u32, 0x00981du32, 0x009840u32, 0x009857u32, 0x0098d0u32, 0x0098f7u32,
+    0x009910u32, 0x009937u32, 0x009a90u32, 0x009aa7u32, 0x009b10u32, 0x009b27u32, 0x009b30u32, 0x009b67u32,
+    0x009ba0u32, 0x009bcdu32, 0x009bd7u32, 0x009bedu32, 0x009c50u32, 0x009c7du32, 0x009c90u32, 0x009cbdu32,
+    0x009ce7u32, 0x009cf0u32, 0x009d7du32, 0x009d80u32, 0x009dc7u32, 0x009de0u32, 0x009df7u32, 0x009e2du32,
+    0x009e40u32, 0x009e68u32, 0x009f07u32, 0x009f20u32, 0x009fc7u32, 0x009fd0u32, 0x009fedu32, 0x009ff0u32,
+    0x00a01du32, 0x00a040u32, 0x00a057u32, 0x00a0b0u32, 0x00a0f7u32, 0x00a110u32, 0x00a137u32, 0x00a290u32,
+    0x00a2a7u32, 0x00a310u32, 0x00a327u32, 0x00a340u32, 0x00a357u32, 0x00a370u32, 0x00a387u32, 0x00a3a0u32,
+    0x00a3cdu32, 0x00a3d0u32, 0x00a3edu32, 0x00a430u32, 0x00a47du32, 0x00a490u32, 0x00a4bdu32, 0x00a4e0u32,
+    0x00a51du32, 0x00a520u32, 0x00a597u32, 0x00a5d0u32, 0x00a5e7u32, 0x00a5f0u32, 0x00a668u32, 0x00a70du32,
+    0x00a727u32, 0x00a75du32, 0x00a760u32, 0x00a81du32, 0x00a840u32, 0x00a857u32, 0x00a8e0u32, 0x00a8f7u32,
+    0x00a920u32, 0x00a937u32, 0x00aa90u32, 0x00aaa7u32, 0x00ab10u32, 0x00ab27u32, 0x00ab40u32, 0x00ab57u32,
+    0x00aba0u32, 0x00abcdu32, 0x00abd7u32, 0x00abedu32, 0x00ac60u32, 0x00ac7du32, 0x00aca0u32, 0x00acbdu32,
+    0x00ace0u32, 0x00ad07u32, 0x00ad10u32, 0x00ae07u32, 0x00ae2du32, 0x00ae40u32, 0x00ae68u32, 0x00af00u32,
+    0x00af97u32, 0x00afadu32, 0x00b000u32, 0x00b01du32, 0x00b040u32, 0x00b057u32, 0x00b0d0u32, 0x00b0f7u32,
+    0x00b110u32, 0x00b137u32, 0x00b290u32, 0x00b2a7u32, 0x00b310u32, 0x00b327u32, 0x00b340u32, 0x00b357u32,
+    0x00b3a0u32, 0x00b3cdu32, 0x00b3d7u32, 0x00b3edu32, 0x00b450u32, 0x00b47du32, 0x00b490u32, 0x00b4bdu32,
+    0x00b4e0u32, 0x00b55du32, 0x00b580u32, 0x00b5c7u32, 0x00b5e0u32, 0x00b5f7u32, 0x00b62du32, 0x00b640u32,
+    0x00b668u32, 0x00b700u32, 0x00b717u32, 0x00b720u32, 0x00b82du32, 0x00b837u32, 0x00b840u32, 0x00b857u32,
+    0x00b8b0u32, 0x00b8e7u32, 0x00b910u32, 0x00b927u32, 0x00b960u32, 0x00b997u32, 0x00b9b0u32, 0x00b9c7u32,
+    0x00b9d0u32, 0x00b9e7u32, 0x00ba00u32, 0x00ba37u32, 0x00ba50u32, 0x00ba87u32, 0x00bab0u32, 0x00bae7u32,
+    0x00bba0u32, 0x00bbedu32, 0x00bc30u32, 0x00bc6du32, 0x00bc90u32, 0x00bcadu32, 0x00bce0u32, 0x00bd07u32,
+    0x00bd10u32, 0x00bd7du32, 0x00bd80u32, 0x00be68u32, 0x00bf00u32, 0x00c00du32, 0x00c057u32, 0x00c0d0u32,
+    0x00c0e7u32, 0x00c110u32, 0x00c127u32, 0x00c290u32, 0x00c2a7u32, 0x00c3a0u32, 0x00c3cdu32, 0x00c3d7u32,
+    0x00c3edu32, 0x00c450u32, 0x00c46du32, 0x00c490u32, 0x00c4adu32, 0x00c4e0u32, 0x00c55du32, 0x00c570u32,
+    0x00c587u32, 0x00c5b0u32, 0x00c5c7u32, 0x00c5e0u32, 0x00c607u32, 0x00c62du32, 0x00c640u32, 0x00c668u32,
+    0x00c700u32, 0x00c807u32, 0x00c81du32, 0x00c840u32, 0x00c857u32, 0x00c8d0u32, 0x00c8e7u32, 0x00c910u32,
+    0x00c927u32, 0x00ca90u32, 0x00caa7u32, 0x00cb40u32, 0x00cb57u32, 0x00cba0u32, 0x00cbcdu32, 0x00cbd7u32,
+    0x00cbedu32, 0x00cc50u32, 0x00cc6du32, 0x00cc90u32, 0x00ccadu32, 0x00cce0u32, 0x00cd5du32, 0x00cd70u32,
+    0x00cdc7u32, 0x00cdf0u32, 0x00ce07u32, 0x00ce2du32, 0x00ce40u32, 0x00ce68u32, 0x00cf00u32, 0x00cf17u32,
+    0x00cf3du32, 0x00cf40u32, 0x00d00du32, 0x00d047u32, 0x00d0d0u32, 0x00d0e7u32, 0x00d110u32, 0x00d127u32,
+    0x00d3bdu32, 0x00d3d7u32, 0x00d3edu32, 0x00d450u32, 0x00d46du32, 0x00d490u32, 0x00d4adu32, 0x00d4e7u32,
+    0x00d4f0u32, 0x00d547u32, 0x00d57du32, 0x00d580u32, 0x00d5f7u32, 0x00d62du32, 0x00d640u32, 0x00d668u32,
+    0x00d700u32, 0x00d7a7u32, 0x00d800u32, 0x00d81du32, 0x00d840u32, 0x00d857u32, 0x00d970u32, 0x00d9a7u32,
+    0x00db20u32, 0x00db37u32, 0x00dbc0u32, 0x00dbd7u32, 0x00dbe0u32, 0x00dc07u32, 0x00dc70u32, 0x00dcadu32,
+    0x00dcb0u32, 0x00dcfdu32, 0x00dd50u32, 0x00dd6du32, 0x00dd70u32, 0x00dd8du32, 0x00de00u32, 0x00de68u32,
+    0x00df00u32, 0x00df2du32, 0x00df40u32, 0x00e017u32, 0x00e31du32, 0x00e327u32, 0x00e34du32, 0x00e3b0u32,
+    0x00e407u32, 0x00e47du32, 0x00e4f0u32, 0x00e508u32, 0x00e5a0u32, 0x00e817u32, 0x00e830u32, 0x00e847u32,
+    0x00e850u32, 0x00e867u32, 0x00e8b0u32, 0x00e8c7u32, 0x00ea40u32, 0x00ea57u32, 0x00ea60u32, 0x00ea77u32,
+    0x00eb1du32, 0x00eb27u32, 0x00eb4du32, 0x00ebd7u32, 0x00ebe0u32, 0x00ec07u32, 0x00ec50u32, 0x00ec67u32,
+    0x00ec70u32, 0x00ec8du32, 0x00ecf0u32, 0x00ed08u32, 0x00eda0u32, 0x00edc7u32, 0x00ee00u32, 0x00f007u32,
+    0x00f010u32, 0x00f18du32, 0x00f1a0u32, 0x00f208u32, 0x00f2a0u32, 0x00f35du32, 0x00f360u32, 0x00f37du32,
+    0x00f380u32, 0x00f39du32, 0x00f3abu32, 0x00f3edu32, 0x00f407u32, 0x00f480u32, 0x00f497u32, 0x00f6d0u32,
+    0x00f71du32, 0x00f850u32, 0x00f86du32, 0x00f887u32, 0x00f8ddu32, 0x00f980u32, 0x00f99du32, 0x00fbd0u32,
+    0x00fc6du32, 0x00fc70u32, 0x010007u32, 0x0102bdu32, 0x0103f7u32, 0x010408u32, 0x0104aau32, 0x0104c0u32,
+    0x010507u32, 0x01056du32, 0x0105a7u32, 0x0105edu32, 0x010617u32, 0x01062du32, 0x010657u32, 0x01067du32,
+    0x0106e7u32, 0x01071du32, 0x010757u32, 0x01082du32, 0x0108e7u32, 0x0108fdu32, 0x010908u32, 0x0109adu32,
+    0x0109e0u32, 0x010a06u32, 0x010c60u32, 0x010c76u32, 0x010c80u32, 0x010cd6u32, 0x010ce0u32, 0x010d07u32,
+    0x010fb0u32, 0x010fc5u32, 0x010fd7u32, 0x012490u32, 0x0124a7u32, 0x0124e0u32, 0x012507u32, 0x012570u32,
+    0x012587u32, 0x012590u32, 0x0125a7u32, 0x0125e0u32, 0x012607u32, 0x012890u32, 0x0128a7u32, 0x0128e0u32,
+    0x012907u32, 0x012b10u32, 0x012b27u32, 0x012b60u32, 0x012b87u32, 0x012bf0u32, 0x012c07u32, 0x012c10u32,
+    0x012c27u32, 0x012c60u32, 0x012c87u32, 0x012d70u32, 0x012d87u32, 0x013110u32, 0x013127u32, 0x013160u32,
+    0x013187u32, 0x0135b0u32, 0x0135ddu32, 0x013600u32, 0x01362au32, 0x013630u32, 0x01367au32, 0x013690u32,
+    0x013807u32, 0x013900u32, 0x013a06u32, 0x013f60u32, 0x013f85u32, 0x013fe0u32, 0x014017u32, 0x0166d0u32,
+    0x0166eau32, 0x0166f7u32, 0x016804u32, 0x016817u32, 0x0169bbu32, 0x0169d0u32, 0x016a07u32, 0x016eb0u32,
+    0x016ee7u32, 0x016f90u32, 0x017007u32, 0x01712du32, 0x017160u32, 0x0171f7u32, 0x01732du32, 0x01735au32,
+    0x017370u32, 0x017407u32, 0x01752du32, 0x017540u32, 0x017607u32, 0x0176d0u32, 0x0176e7u32, 0x017710u32,
+    0x01772du32, 0x017740u32, 0x017807u32, 0x017b4du32, 0x017d4au32, 0x017d60u32, 0x017d77u32, 0x017d80u32,
+    0x017dc7u32, 0x017dddu32, 0x017de0u32, 0x017e08u32, 0x017ea0u32, 0x01802cu32, 0x01803au32, 0x018040u32,
+    0x01808cu32, 0x01809au32, 0x0180a0u32, 0x0180bdu32, 0x0180eeu32, 0x0180fdu32, 0x018108u32, 0x0181a0u32,
+    0x018207u32, 0x018790u32, 0x018807u32, 0x01885du32, 0x018877u32, 0x018a9du32, 0x018aa7u32, 0x018ab0u32,
+    0x018b07u32, 0x018f60u32, 0x019007u32, 0x0191f0u32, 0x01920du32, 0x0192c0u32, 0x01930du32, 0x0193c0u32,
+    0x01944au32, 0x019468u32, 0x019507u32, 0x0196e0u32, 0x019707u32, 0x019750u32, 0x019807u32, 0x019ac0u32,
+    0x019b07u32, 0x019ca0u32, 0x019d08u32, 0x019db0u32, 0x01a007u32, 0x01a17du32, 0x01a1c0u32, 0x01a207u32,
+    0x01a55du32, 0x01a5f0u32, 0x01a60du32, 0x01a7d0u32, 0x01a7fdu32, 0x01a808u32, 0x01a8a0u32, 0x01a908u32,
+    0x01a9a0u32, 0x01aa77u32, 0x01aa8au32, 0x01aac0u32, 0x01ab0du32, 0x01ade0u32, 0x01ae0du32, 0x01aec0u32,
+    0x01b00du32, 0x01b057u32, 0x01b34du32, 0x01b457u32, 0x01b4d0u32, 0x01b4eau32, 0x01b508u32, 0x01b5aau32,
+    0x01b5c0u32, 0x01b5eau32, 0x01b600u32, 0x01b6bdu32, 0x01b740u32, 0x01b7dau32, 0x01b80du32, 0x01b837u32,
+    0x01ba1du32, 0x01bae7u32, 0x01bb08u32, 0x01bba7u32, 0x01be6du32, 0x01bf40u32, 0x01c007u32, 0x01c24du32,
+    0x01c380u32, 0x01c3bau32, 0x01c3d0u32, 0x01c408u32, 0x01c4a0u32, 0x01c4d7u32, 0x01c508u32, 0x01c5a7u32,
+    0x01c7eau32, 0x01c805u32, 0x01c896u32, 0x01c8a5u32, 0x01c8b0u32, 0x01c907u32, 0x01cbb0u32, 0x01cbd7u32,
+    0x01cc00u32, 0x01cd0du32, 0x01cd30u32, 0x01cd4du32, 0x01ce97u32, 0x01ceddu32, 0x01cee7u32, 0x01cf4du32,
+    0x01cf57u32, 0x01cf7du32, 0x01cfa7u32, 0x01cfb0u32, 0x01d005u32, 0x01dc0du32, 0x01e006u32, 0x01e015u32,
+    0x01e026u32, 0x01e035u32, 0x01e046u32, 0x01e055u32, 0x01e066u32, 0x01e075u32, 0x01e086u32, 0x01e095u32,
+    0x01e0a6u32, 0x01e0b5u32, 0x01e0c6u32, 0x01e0d5u32, 0x01e0e6u32, 0x01e0f5u32, 0x01e106u32, 0x01e115u32,
+    0x01e126u32, 0x01e135u32, 0x01e146u32, 0x01e155u32, 0x01e166u32, 0x01e175u32, 0x01e186u32, 0x01e195u32,
+    0x01e1a6u32, 0x01e1b5u32, 0x01e1c6u32, 0x01e1d5u32, 0x01e1e6u32, 0x01e1f5u32, 0x01e206u32, 0x01e215u32,
+    0x01e226u32, 0x01e235u32, 0x01e246u32, 0x01e255u32, 0x01e266u32, 0x01e275u32, 0x01e286u32, 0x01e295u32,
+    0x01e2a6u32, 0x01e2b5u32, 0x01e2c6u32, 0x01e2d5u32, 0x01e2e6u32, 0x01e2f5u32, 0x01e306u32, 0x01e315u32,
+    0x01e326u32, 0x01e335u32, 0x01e346u32, 0x01e355u32, 0x01e366u32, 0x01e375u32, 0x01e386u32, 0x01e395u32,
+    0x01e3a6u32, 0x01e3b5u32, 0x01e3c6u32, 0x01e3d5u32, 0x01e3e6u32, 0x01e3f5u32, 0x01e406u32, 0x01e415u32,
+    0x01e426u32, 0x01e435u32, 0x01e446u32, 0x01e455u32, 0x01e466u32, 0x01e475u32, 0x01e486u32, 0x01e495u32,
+    0x01e4a6u32, 0x01e4b5u32, 0x01e4c6u32, 0x01e4d5u32, 0x01e4e6u32, 0x01e4f5u32, 0x01e506u32, 0x01e515u32,
+    0x01e526u32, 0x01e535u32, 0x01e546u32, 0x01e555u32, 0x01e566u32, 0x01e575u32, 0x01e586u32, 0x01e595u32,
+    0x01e5a6u32, 0x01e5b5u32, 0x01e5c6u32, 0x01e5d5u32, 0x01e5e6u32, 0x01e5f5u32, 0x01e606u32, 0x01e615u32,
+    0x01e626u32, 0x01e635u32, 0x01e646u32, 0x01e655u32, 0x01e666u32, 0x01e675u32, 0x01e686u32, 0x01e695u32,
+    0x01e6a6u32, 0x01e6b5u32, 0x01e6c6u32, 0x01e6d5u32, 0x01e6e6u32, 0x01e6f5u32, 0x01e706u32, 0x01e715u32,
+    0x01e726u32, 0x01e735u32, 0x01e746u32, 0x01e755u32, 0x01e766u32, 0x01e775u32, 0x01e786u32, 0x01e795u32,
+    0x01e7a6u32, 0x01e7b5u32, 0x01e7c6u32, 0x01e7d5u32, 0x01e7e6u32, 0x01e7f5u32, 0x01e806u32, 0x01e815u32,
+    0x01e826u32, 0x01e835u32, 0x01e846u32, 0x01e855u32, 0x01e866u32, 0x01e875u32, 0x01e886u32, 0x01e895u32,
+    0x01e8a6u32, 0x01e8b5u32, 0x01e8c6u32, 0x01e8d5u32, 0x01e8e6u32, 0x01e8f5u32, 0x01e906u32, 0x01e915u32,
+    0x01e926u32, 0x01e935u32, 0x01e946u32, 0x01e955u32, 0x01e9e6u32, 0x01e9f5u32, 0x01ea06u32, 0x01ea15u32,
+    0x01ea26u32, 0x01ea35u32, 0x01ea46u32, 0x01ea55u32, 0x01ea66u32, 0x01ea75u32, 0x01ea86u32, 0x01ea95u32,
+    0x01eaa6u32, 0x01eab5u32, 0x01eac6u32, 0x01ead5u32, 0x01eae6u32, 0x01eaf5u32, 0x01eb06u32, 0x01eb15u32,
+    0x01eb26u32, 0x01eb35u32, 0x01eb46u32, 0x01eb55u32, 0x01eb66u32, 0x01eb75u32, 0x01eb86u32, 0x01eb95u32,
+    0x01eba6u32, 0x01ebb5u32, 0x01ebc6u32, 0x01ebd5u32, 0x01ebe6u32, 0x01ebf5u32, 0x01ec06u32, 0x01ec15u32,
+    0x01ec26u32, 0x01ec35u32, 0x01ec46u32, 0x01ec55u32, 0x01ec66u32, 0x01ec75u32, 0x01ec86u32, 0x01ec95u32,
+    0x01eca6u32, 0x01ecb5u32, 0x01ecc6u32, 0x01ecd5u32, 0x01ece6u32, 0x01ecf5u32, 0x01ed06u32, 0x01ed15u32,
+    0x01ed26u32, 0x01ed35u32, 0x01ed46u32, 0x01ed55u32, 0x01ed66u32, 0x01ed75u32, 0x01ed86u32, 0x01ed95u32,
+    0x01eda6u32, 0x01edb5u32, 0x01edc6u32, 0x01edd5u32, 0x01ede6u32, 0x01edf5u32, 0x01ee06u32, 0x01ee15u32,
+    0x01ee26u32, 0x01ee35u32, 0x01ee46u32, 0x01ee55u32, 0x01ee66u32, 0x01ee75u32, 0x01ee86u32, 0x01ee95u32,
+    0x01eea6u32, 0x01eeb5u32, 0x01eec6u32, 0x01eed5u32, 0x01eee6u32, 0x01eef5u32, 0x01ef06u32, 0x01ef15u32,
+    0x01ef26u32, 0x01ef35u32, 0x01ef46u32, 0x01ef55u32, 0x01ef66u32, 0x01ef75u32, 0x01ef86u32, 0x01ef95u32,
+    0x01efa6u32, 0x01efb5u32, 0x01efc6u32, 0x01efd5u32, 0x01efe6u32, 0x01eff5u32, 0x01f086u32, 0x01f105u32,
+    0x01f160u32, 0x01f186u32, 0x01f1e0u32, 0x01f205u32, 0x01f286u32, 0x01f305u32, 0x01f386u32, 0x01f405u32,
+    0x01f460u32, 0x01f486u32, 0x01f4e0u32, 0x01f505u32, 0x01f580u32, 0x01f596u32, 0x01f5a0u32, 0x01f5b6u32,
+    0x01f5c0u32, 0x01f5d6u32, 0x01f5e0u32, 0x01f5f6u32, 0x01f605u32, 0x01f686u32, 0x01f705u32, 0x01f7e0u32,
+    0x01f805u32, 0x01f886u32, 0x01f905u32, 0x01f986u32, 0x01fa05u32, 0x01fa86u32, 0x01fb05u32, 0x01fb50u32,
+    0x01fb65u32, 0x01fb86u32, 0x01fbd0u32, 0x01fbe5u32, 0x01fbf0u32, 0x01fc25u32, 0x01fc50u32, 0x01fc65u32,
+    0x01fc86u32, 0x01fcd0u32, 0x01fd05u32, 0x01fd40u32, 0x01fd65u32, 0x01fd86u32, 0x01fdc0u32, 0x01fe05u32,
+    0x01fe86u32, 0x01fed0u32, 0x01ff25u32, 0x01ff50u32, 0x01ff65u32, 0x01ff86u32, 0x01ffd0u32, 0x020004u32,
+    0x0200beu32, 0x0200cdu32, 0x0200eeu32, 0x020100u32, 0x02013cu32, 0x020150u32, 0x02018bu32, 0x020200u32,
+    0x020249u32, 0x020250u32, 0x020283u32, 0x0202aeu32, 0x0202f4u32, 0x020300u32, 0x02039bu32, 0x0203b0u32,
+    0x0203cau32, 0x0203e0u32, 0x02045bu32, 0x02047au32, 0x0204a0u32, 0x0205f4u32, 0x02060eu32, 0x020650u32,
+    0x02066eu32, 0x020700u32, 0x020715u32, 0x020720u32, 0x0207dbu32, 0x0207f5u32, 0x020800u32, 0x0208dbu32,
+    0x0208f0u32, 0x020905u32, 0x0209d0u32, 0x020d0du32, 0x020f10u32, 0x021026u32, 0x021030u32, 0x021076u32,
+    0x021080u32, 0x0210a5u32, 0x0210b6u32, 0x0210e5u32, 0x021106u32, 0x021135u32, 0x021140u32, 0x021156u32,
+    0x021160u32, 0x021196u32, 0x0211e0u32, 0x021246u32, 0x021250u32, 0x021266u32, 0x021270u32, 0x021286u32,
+    0x021290u32, 0x0212a6u32, 0x0212e0u32, 0x0212f5u32, 0x021306u32, 0x021345u32, 0x021357u32, 0x021395u32,
+    0x0213a0u32, 0x0213c5u32, 0x0213e6u32, 0x021400u32, 0x021456u32, 0x021465u32, 0x0214a0u32, 0x0214e5u32,
+    0x0214f0u32, 0x021606u32, 0x021705u32, 0x021807u32, 0x021836u32, 0x021845u32, 0x021857u32, 0x021890u32,
+    0x02308bu32, 0x0230c0u32, 0x02329bu32, 0x0232b0u32, 0x024b66u32, 0x024d05u32, 0x024ea0u32, 0x0275bbu32,
+    0x027610u32, 0x02768bu32, 0x027760u32, 0x027c5bu32, 0x027c70u32, 0x027e6bu32, 0x027f00u32, 0x02983bu32,
+    0x029990u32, 0x029d8bu32, 0x029dc0u32, 0x029fcbu32, 0x029fe0u32, 0x02c006u32, 0x02c305u32, 0x02c606u32,
+    0x02c615u32, 0x02c626u32, 0x02c655u32, 0x02c676u32, 0x02c685u32, 0x02c696u32, 0x02c6a5u32, 0x02c6b6u32,
+    0x02c6c5u32, 0x02c6d6u32, 0x02c715u32, 0x02c726u32, 0x02c735u32, 0x02c756u32, 0x02c765u32, 0x02c7e6u32,
+    0x02c815u32, 0x02c826u32, 0x02c835u32, 0x02c846u32, 0x02c855u32, 0x02c866u32, 0x02c875u32, 0x02c886u32,
+    0x02c895u32, 0x02c8a6u32, 0x02c8b5u32, 0x02c8c6u32, 0x02c8d5u32, 0x02c8e6u32, 0x02c8f5u32, 0x02c906u32,
+    0x02c915u32, 0x02c926u32, 0x02c935u32, 0x02c946u32, 0x02c955u32, 0x02c966u32, 0x02c975u32, 0x02c986u32,
+    0x02c995u32, 0x02c9a6u32, 0x02c9b5u32, 0x02c9c6u32, 0x02c9d5u32, 0x02c9e6u32, 0x02c9f5u32, 0x02ca06u32,
+    0x02ca15u32, 0x02ca26u32, 0x02ca35u32, 0x02ca46u32, 0x02ca55u32, 0x02ca66u32, 0x02ca75u32, 0x02ca86u32,
+    0x02ca95u32, 0x02caa6u32, 0x02cab5u32, 0x02cac6u32, 0x02cad5u32, 0x02cae6u32, 0x02caf5u32, 0x02cb06u32,
+    0x02cb15u32, 0x02cb26u32, 0x02cb35u32, 0x02cb46u32, 0x02cb55u32, 0x02cb66u32, 0x02cb75u32, 0x02cb86u32,
+    0x02cb95u32, 0x02cba6u32, 0x02cbb5u32, 0x02cbc6u32, 0x02cbd5u32, 0x02cbe6u32, 0x02cbf5u32, 0x02cc06u32,
+    0x02cc15u32, 0x02cc26u32, 0x02cc35u32, 0x02cc46u32, 0x02cc55u32, 0x02cc66u32, 0x02cc75u32, 0x02cc86u32,
+    0x02cc95u32, 0x02cca6u32, 0x02ccb5u32, 0x02ccc6u32, 0x02ccd5u32, 0x02cce6u32, 0x02ccf5u32, 0x02cd06u32,
+    0x02cd15u32, 0x02cd26u32, 0x02cd35u32, 0x02cd46u32, 0x02cd55u32, 0x02cd66u32, 0x02cd75u32, 0x02cd86u32,
+    0x02cd95u32, 0x02cda6u32, 0x02cdb5u32, 0x02cdc6u32, 0x02cdd5u32, 0x02cde6u32, 0x02cdf5u32, 0x02ce06u32,
+    0x02ce15u32, 0x02ce26u32, 0x02ce35u32, 0x02ce50u32, 0x02ceb6u32, 0x02cec5u32, 0x02ced6u32, 0x02cee5u32,
+    0x02cefdu32, 0x02cf26u32, 0x02cf35u32, 0x02cf40u32, 0x02cf9au32, 0x02cfc0u32, 0x02d005u32, 0x02d260u32,
+    0x02d275u32, 0x02d280u32, 0x02d2d5u32, 0x02d2e0u32, 0x02d307u32, 0x02d680u32, 0x02d6f7u32, 0x02d700u32,
+    0x02d7fdu32, 0x02d807u32, 0x02d970u32, 0x02da07u32, 0x02da70u32, 0x02da87u32, 0x02daf0u32, 0x02db07u32,
+    0x02db70u32, 0x02db87u32, 0x02dbf0u32, 0x02dc07u32, 0x02dc70u32, 0x02dc87u32, 0x02dcf0u32, 0x02dd07u32,
+    0x02dd70u32, 0x02dd87u32, 0x02ddf0u32, 0x02de0du32, 0x02e00bu32, 0x02e0e0u32, 0x02e1cbu32, 0x02e1e0u32,
+    0x02e20bu32, 0x02e2a0u32, 0x02e2eau32, 0x02e2f7u32, 0x02e300u32, 0x02e3cau32, 0x02e3d0u32, 0x02e42bu32,
+    0x02e430u32, 0x02e53au32, 0x02e55bu32, 0x02e5d0u32, 0x030004u32, 0x03001cu32, 0x03002au32, 0x030030u32,
+    0x030057u32, 0x03008bu32, 0x030120u32, 0x03014bu32, 0x0301c0u32, 0x0301dbu32, 0x030200u32, 0x030217u32,
+    0x0302adu32, 0x030300u32, 0x030317u32, 0x030360u32, 0x030387u32, 0x0303d0u32, 0x030417u32, 0x030970u32,
+    0x03099du32, 0x0309b0u32, 0x0309d7u32, 0x030a00u32, 0x030a17u32, 0x030fb0u32, 0x030fc7u32, 0x031000u32,
+    0x031057u32, 0x031300u32, 0x031317u32, 0x0318f0u32, 0x031a07u32, 0x031c00u32, 0x031f07u32, 0x032000u32,
+    0x034007u32, 0x04dc00u32, 0x04e007u32, 0x0a48d0u32, 0x0a4d07u32, 0x0a4fe0u32, 0x0a4ffau32, 0x0a5007u32,
+    0x0a60d0u32, 0x0a60eau32, 0x0a6107u32, 0x0a6208u32, 0x0a62a7u32, 0x0a62c0u32, 0x0a6406u32, 0x0a6415u32,
+    0x0a6426u32, 0x0a6435u32, 0x0a6446u32, 0x0a6455u32, 0x0a6466u32, 0x0a6475u32, 0x0a6486u32, 0x0a6495u32,
+    0x0a64a6u32, 0x0a64b5u32, 0x0a64c6u32, 0x0a64d5u32, 0x0a64e6u32, 0x0a64f5u32, 0x0a6506u32, 0x0a6515u32,
+    0x0a6526u32, 0x0a6535u32, 0x0a6546u32, 0x0a6555u32, 0x0a6566u32, 0x0a6575u32, 0x0a6586u32, 0x0a6595u32,
+    0x0a65a6u32, 0x0a65b5u32, 0x0a65c6u32, 0x0a65d5u32, 0x0a65e6u32, 0x0a65f5u32, 0x0a6606u32, 0x0a6615u32,
+    0x0a6626u32, 0x0a6635u32, 0x0a6646u32, 0x0a6655u32, 0x0a6666u32, 0x0a6675u32, 0x0a6686u32, 0x0a6695u32,
+    0x0a66a6u32, 0x0a66b5u32, 0x0a66c6u32, 0x0a66d5u32, 0x0a66e7u32, 0x0a66fdu32, 0x0a6730u32, 0x0a674du32,
+    0x0a67e0u32, 0x0a67f7u32, 0x0a6806u32, 0x0a6815u32, 0x0a6826u32, 0x0a6835u32, 0x0a6846u32, 0x0a6855u32,
+    0x0a6866u32, 0x0a6875u32, 0x0a6886u32, 0x0a6895u32, 0x0a68a6u32, 0x0a68b5u32, 0x0a68c6u32, 0x0a68d5u32,
+    0x0a68e6u32, 0x0a68f5u32, 0x0a6906u32, 0x0a6915u32, 0x0a6926u32, 0x0a6935u32, 0x0a6946u32, 0x0a6955u32,
+    0x0a6966u32, 0x0a6975u32, 0x0a6986u32, 0x0a6995u32, 0x0a69a6u32, 0x0a69b5u32, 0x0a69edu32, 0x0a6a07u32,
+    0x0a6f0du32, 0x0a6f20u32, 0x0a6f3au32, 0x0a6f40u32, 0x0a6f7au32, 0x0a6f80u32, 0x0a7177u32, 0x0a7200u32,
+    0x0a7226u32, 0x0a7235u32, 0x0a7246u32, 0x0a7255u32, 0x0a7266u32, 0x0a7275u32, 0x0a7286u32, 0x0a7295u32,
+    0x0a72a6u32, 0x0a72b5u32, 0x0a72c6u32, 0x0a72d5u32, 0x0a72e6u32, 0x0a72f5u32, 0x0a7326u32, 0x0a7335u32,
+    0x0a7346u32, 0x0a7355u32, 0x0a7366u32, 0x0a7375u32, 0x0a7386u32, 0x0a7395u32, 0x0a73a6u32, 0x0a73b5u32,
+    0x0a73c6u32, 0x0a73d5u32, 0x0a73e6u32, 0x0a73f5u32, 0x0a7406u32, 0x0a7415u32, 0x0a7426u32, 0x0a7435u32,
+    0x0a7446u32, 0x0a7455u32, 0x0a7466u32, 0x0a7475u32, 0x0a7486u32, 0x0a7495u32, 0x0a74a6u32, 0x0a74b5u32,
+    0x0a74c6u32, 0x0a74d5u32, 0x0a74e6u32, 0x0a74f5u32, 0x0a7506u32, 0x0a7515u32, 0x0a7526u32, 0x0a7535u32,
+    0x0a7546u32, 0x0a7555u32, 0x0a7566u32, 0x0a7575u32, 0x0a7586u32, 0x0a7595u32, 0x0a75a6u32, 0x0a75b5u32,
+    0x0a75c6u32, 0x0a75d5u32, 0x0a75e6u32, 0x0a75f5u32, 0x0a7606u32, 0x0a7615u32, 0x0a7626u32, 0x0a7635u32,
+    0x0a7646u32, 0x0a7655u32, 0x0a7666u32, 0x0a7675u32, 0x0a7686u32, 0x0a7695u32, 0x0a76a6u32, 0x0a76b5u32,
+    0x0a76c6u32, 0x0a76d5u32, 0x0a76e6u32, 0x0a76f5u32, 0x0a7796u32, 0x0a77a5u32, 0x0a77b6u32, 0x0a77c5u32,
+    0x0a77d6u32, 0x0a77f5u32, 0x0a7806u32, 0x0a7815u32, 0x0a7826u32, 0x0a7835u32, 0x0a7846u32, 0x0a7855u32,
+    0x0a7866u32, 0x0a7875u32, 0x0a7887u32, 0x0a7890u32, 0x0a78b6u32, 0x0a78c5u32, 0x0a78d6u32, 0x0a78e5u32,
+    0x0a78f7u32, 0x0a7906u32, 0x0a7915u32, 0x0a7926u32, 0x0a7935u32, 0x0a7966u32, 0x0a7975u32, 0x0a7986u32,
+    0x0a7995u32, 0x0a79a6u32, 0x0a79b5u32, 0x0a79c6u32, 0x0a79d5u32, 0x0a79e6u32, 0x0a79f5u32, 0x0a7a06u32,
+    0x0a7a15u32, 0x0a7a26u32, 0x0a7a35u32, 0x0a7a46u32, 0x0a7a55u32, 0x0a7a66u32, 0x0a7a75u32, 0x0a7a86u32,
+    0x0a7a95u32, 0x0a7aa6u32, 0x0a7af5u32, 0x0a7b06u32, 0x0a7b55u32, 0x0a7b66u32, 0x0a7b75u32, 0x0a7b86u32,
+    0x0a7b95u32, 0x0a7ba6u32, 0x0a7bb5u32, 0x0a7bc6u32, 0x0a7bd5u32, 0x0a7be6u32, 0x0a7bf5u32, 0x0a7c06u32,
+    0x0a7c15u32, 0x0a7c26u32, 0x0a7c35u32, 0x0a7c46u32, 0x0a7c85u32, 0x0a7c96u32, 0x0a7ca5u32, 0x0a7cb6u32,
+    0x0a7cd5u32, 0x0a7ce6u32, 0x0a7cf5u32, 0x0a7d06u32, 0x0a7d15u32, 0x0a7d26u32, 0x0a7d35u32, 0x0a7d46u32,
+    0x0a7d55u32, 0x0a7d66u32, 0x0a7d75u32, 0x0a7d86u32, 0x0a7d95u32, 0x0a7da6u32, 0x0a7db5u32, 0x0a7dc6u32,
+    0x0a7dd0u32, 0x0a7f15u32, 0x0a7f56u32, 0x0a7f65u32, 0x0a7f77u32, 0x0a7f85u32, 0x0a7fb7u32, 0x0a802du32,
+    0x0a8037u32, 0x0a806du32, 0x0a8077u32, 0x0a80bdu32, 0x0a80c7u32, 0x0a823du32, 0x0a8280u32, 0x0a82cdu32,
+    0x0a82d0u32, 0x0a8407u32, 0x0a8740u32, 0x0a876au32, 0x0a8780u32, 0x0a880du32, 0x0a8827u32, 0x0a8b4du32,
+    0x0a8c60u32, 0x0a8ceau32, 0x0a8d08u32, 0x0a8da0u32, 0x0a8e0du32, 0x0a8f27u32, 0x0a8f80u32, 0x0a8fb7u32,
+    0x0a8fc0u32, 0x0a8fd7u32, 0x0a8ffdu32, 0x0a9008u32, 0x0a90a7u32, 0x0a926du32, 0x0a92e0u32, 0x0a92fau32,
+    0x0a9307u32, 0x0a947du32, 0x0a9540u32, 0x0a9607u32, 0x0a97d0u32, 0x0a980du32, 0x0a9847u32, 0x0a9b3du32,
+    0x0a9c10u32, 0x0a9c8au32, 0x0a9ca0u32, 0x0a9cf7u32, 0x0a9d08u32, 0x0a9da0u32, 0x0a9e07u32, 0x0a9e5du32,
+    0x0a9e67u32, 0x0a9f08u32, 0x0a9fa7u32, 0x0a9ff0u32, 0x0aa007u32, 0x0aa29du32, 0x0aa370u32, 0x0aa407u32,
+    0x0aa43du32, 0x0aa447u32, 0x0aa4cdu32, 0x0aa4e0u32, 0x0aa508u32, 0x0aa5a0u32, 0x0aa5dau32, 0x0aa607u32,
+    0x0aa770u32, 0x0aa7a7u32, 0x0aa7bdu32, 0x0aa7e7u32, 0x0aab0du32, 0x0aab17u32, 0x0aab2du32, 0x0aab57u32,
+    0x0aab7du32, 0x0aab97u32, 0x0aabedu32, 0x0aac07u32, 0x0aac1du32, 0x0aac27u32, 0x0aac30u32, 0x0aadb7u32,
+    0x0aade0u32, 0x0aae07u32, 0x0aaebdu32, 0x0aaf0au32, 0x0aaf27u32, 0x0aaf5du32, 0x0aaf70u32, 0x0ab017u32,
+    0x0ab070u32, 0x0ab097u32, 0x0ab0f0u32, 0x0ab117u32, 0x0ab170u32, 0x0ab207u32, 0x0ab270u32, 0x0ab287u32,
+    0x0ab2f0u32, 0x0ab305u32, 0x0ab5b0u32, 0x0ab5c5u32, 0x0ab6a0u32, 0x0ab705u32, 0x0abc07u32, 0x0abe3du32,
+    0x0abebau32, 0x0abecdu32, 0x0abee0u32, 0x0abf08u32, 0x0abfa0u32, 0x0ac007u32, 0x0d7a40u32, 0x0d7b07u32,
+    0x0d7c70u32, 0x0d7cb7u32, 0x0d7fc0u32, 0x0f9007u32, 0x0fa6e0u32, 0x0fa707u32, 0x0fada0u32, 0x0fb005u32,
+    0x0fb070u32, 0x0fb135u32, 0x0fb180u32, 0x0fb1d7u32, 0x0fb1edu32, 0x0fb1f7u32, 0x0fb290u32, 0x0fb2a7u32,
+    0x0fb370u32, 0x0fb387u32, 0x0fb3d0u32, 0x0fb3e7u32, 0x0fb3f0u32, 0x0fb407u32, 0x0fb420u32, 0x0fb437u32,
+    0x0fb450u32, 0x0fb467u32, 0x0fbb20u32, 0x0fbd37u32, 0x0fd3ebu32, 0x0fd400u32, 0x0fd507u32, 0x0fd900u32,
+    0x0fd927u32, 0x0fdc80u32, 0x0fdf07u32, 0x0fdfc0u32, 0x0fe00du32, 0x0fe10cu32, 0x0fe12au32, 0x0fe13cu32,
+    0x0fe15au32, 0x0fe17bu32, 0x0fe190u32, 0x0fe20du32, 0x0fe300u32, 0x0fe31cu32, 0x0fe330u32, 0x0fe35bu32,
+    0x0fe450u32, 0x0fe47bu32, 0x0fe490u32, 0x0fe50cu32, 0x0fe529u32, 0x0fe530u32, 0x0fe54cu32, 0x0fe56au32,
+    0x0fe58cu32, 0x0fe59bu32, 0x0fe5f0u32, 0x0fe63cu32, 0x0fe640u32, 0x0fe707u32, 0x0fe750u32, 0x0fe767u32,
+    0x0fefd0u32, 0x0feffeu32, 0x0ff000u32, 0x0ff01au32, 0x0ff020u32, 0x0ff08bu32, 0x0ff0a0u32, 0x0ff0ccu32,
+    0x0ff0e9u32, 0x0ff0f0u32, 0x0ff108u32, 0x0ff1acu32, 0x0ff1c0u32, 0x0ff1fau32, 0x0ff200u32, 0x0ff216u32,
+    0x0ff3bbu32, 0x0ff3c0u32, 0x0ff3dbu32, 0x0ff3e0u32, 0x0ff415u32, 0x0ff5bbu32, 0x0ff5c0u32, 0x0ff5dbu32,
+    0x0ff5e0u32, 0x0ff5fbu32, 0x0ff61au32, 0x0ff62bu32, 0x0ff64cu32, 0x0ff650u32, 0x0ff667u32, 0x0ff9edu32,
+    0x0ffa07u32, 0x0ffbf0u32, 0x0ffc27u32, 0x0ffc80u32, 0x0ffca7u32, 0x0ffd00u32, 0x0ffd27u32, 0x0ffd80u32,
+    0x0ffda7u32, 0x0ffdd0u32, 0x0fff9eu32, 0x0fffc0u32, 0x100007u32, 0x1000c0u32, 0x1000d7u32, 0x100270u32,
+    0x100287u32, 0x1003b0u32, 0x1003c7u32, 0x1003e0u32, 0x1003f7u32, 0x1004e0u32, 0x100507u32, 0x1005e0u32,
+    0x100807u32, 0x100fb0u32, 0x101407u32, 0x101750u32, 0x101fddu32, 0x101fe0u32, 0x102807u32, 0x1029d0u32,
+    0x102a07u32, 0x102d10u32, 0x102e0du32, 0x102e10u32, 0x103007u32, 0x103200u32, 0x1032d7u32, 0x1034b0u32,
+    0x103507u32, 0x10376du32, 0x1037b0u32, 0x103807u32, 0x1039e0u32, 0x103a07u32, 0x103c40u32, 0x103c87u32,
+    0x103d00u32, 0x103d17u32, 0x103d60u32, 0x104006u32, 0x104285u32, 0x104507u32, 0x1049e0u32, 0x104a08u32,
+    0x104aa0u32, 0x104b06u32, 0x104d40u32, 0x104d85u32, 0x104fc0u32, 0x105007u32, 0x105280u32, 0x105307u32,
+    0x105640u32, 0x105706u32, 0x1057b0u32, 0x1057c6u32, 0x1058b0u32, 0x1058c6u32, 0x105930u32, 0x105946u32,
+    0x105960u32, 0x105975u32, 0x105a20u32, 0x105a35u32, 0x105b20u32, 0x105b35u32, 0x105ba0u32, 0x105bb5u32,
+    0x105bd0u32, 0x105c07u32, 0x105f40u32, 0x106007u32, 0x107370u32, 0x107407u32, 0x107560u32, 0x107607u32,
+    0x107680u32, 0x107805u32, 0x107817u32, 0x107835u32, 0x107860u32, 0x107875u32, 0x107b10u32, 0x107b25u32,
+    0x107bb0u32, 0x108007u32, 0x108060u32, 0x108087u32, 0x108090u32, 0x1080a7u32, 0x108360u32, 0x108377u32,
+    0x108390u32, 0x1083c7u32, 0x1083d0u32, 0x1083f7u32, 0x108560u32, 0x108607u32, 0x108770u32, 0x108807u32,
+    0x1089f0u32, 0x108e07u32, 0x108f30u32, 0x108f47u32, 0x108f60u32, 0x109007u32, 0x109160u32, 0x109207u32,
+    0x1093a0u32, 0x109407u32, 0x1095a0u32, 0x109807u32, 0x109b80u32, 0x109be7u32, 0x109c00u32, 0x10a007u32,
+    0x10a01du32, 0x10a040u32, 0x10a05du32, 0x10a070u32, 0x10a0cdu32, 0x10a107u32, 0x10a140u32, 0x10a157u32,
+    0x10a180u32, 0x10a197u32, 0x10a360u32, 0x10a38du32, 0x10a3b0u32, 0x10a3fdu32, 0x10a400u32, 0x10a56au32,
+    0x10a580u32, 0x10a607u32, 0x10a7d0u32, 0x10a807u32, 0x10a9d0u32, 0x10ac07u32, 0x10ac80u32, 0x10ac97u32,
+    0x10ae5du32, 0x10ae70u32, 0x10b007u32, 0x10b360u32, 0x10b407u32, 0x10b560u32, 0x10b607u32, 0x10b730u32,
+    0x10b807u32, 0x10b920u32, 0x10c007u32, 0x10c490u32, 0x10c806u32, 0x10cb30u32, 0x10cc05u32, 0x10cf30u32,
+    0x10d007u32, 0x10d24du32, 0x10d280u32, 0x10d308u32, 0x10d3a0u32, 0x10d408u32, 0x10d4a7u32, 0x10d506u32,
+    0x10d660u32, 0x10d69du32, 0x10d6e0u32, 0x10d6f7u32, 0x10d705u32, 0x10d860u32, 0x10e807u32, 0x10eaa0u32,
+    0x10eabdu32, 0x10ead0u32, 0x10eb07u32, 0x10eb20u32, 0x10ec27u32, 0x10ec80u32, 0x10efadu32, 0x10f007u32,
+    0x10f1d0u32, 0x10f277u32, 0x10f280u32, 0x10f307u32, 0x10f46du32, 0x10f510u32, 0x10f55au32, 0x10f5a0u32,
+    0x10f707u32, 0x10f82du32, 0x10f86au32, 0x10f8a0u32, 0x10fb07u32, 0x10fc50u32, 0x10fe07u32, 0x10ff70u32,
+    0x11000du32, 0x110037u32, 0x11038du32, 0x11047au32, 0x110490u32, 0x110668u32, 0x11070du32, 0x110717u32,
+    0x11073du32, 0x110757u32, 0x110760u32, 0x1107fdu32, 0x110837u32, 0x110b0du32, 0x110bb0u32, 0x110bd8u32,
+    0x110beau32, 0x110c2du32, 0x110c30u32, 0x110cd8u32, 0x110ce0u32, 0x110d07u32, 0x110e90u32, 0x110f08u32,
+    0x110fa0u32, 0x11100du32, 0x111037u32, 0x11127du32, 0x111350u32, 0x111368u32, 0x111400u32, 0x11141au32,
+    0x111447u32, 0x11145du32, 0x111477u32, 0x111480u32, 0x111507u32, 0x11173du32, 0x111740u32, 0x111767u32,
+    0x111770u32, 0x11180du32, 0x111837u32, 0x111b3du32, 0x111c17u32, 0x111c5au32, 0x111c70u32, 0x111c9du32,
+    0x111cdau32, 0x111cedu32, 0x111d08u32, 0x111da7u32, 0x111db0u32, 0x111dc7u32, 0x111dd0u32, 0x111deau32,
+    0x111e00u32, 0x112007u32, 0x112120u32, 0x112137u32, 0x1122cdu32, 0x11238au32, 0x1123a0u32, 0x1123bau32,
+    0x1123d0u32, 0x1123edu32, 0x1123f7u32, 0x11241du32, 0x112420u32, 0x112807u32, 0x112870u32, 0x112887u32,
+    0x112890u32, 0x1128a7u32, 0x1128e0u32, 0x1128f7u32, 0x1129e0u32, 0x1129f7u32, 0x112a9au32, 0x112aa0u32,
+    0x112b07u32, 0x112dfdu32, 0x112eb0u32, 0x112f08u32, 0x112fa0u32, 0x11300du32, 0x113040u32, 0x113057u32,
+    0x1130d0u32, 0x1130f7u32, 0x113110u32, 0x113137u32, 0x113290u32, 0x1132a7u32, 0x113310u32, 0x113327u32,
+    0x113340u32, 0x113357u32, 0x1133a0u32, 0x1133bdu32, 0x1133d7u32, 0x1133edu32, 0x113450u32, 0x11347du32,
+    0x113490u32, 0x1134bdu32, 0x1134e0u32, 0x113507u32, 0x113510u32, 0x11357du32, 0x113580u32, 0x1135d7u32,
+    0x11362du32, 0x113640u32, 0x11366du32, 0x1136d0u32, 0x11370du32, 0x113750u32, 0x113807u32, 0x1138a0u32,
+    0x1138b7u32, 0x1138c0u32, 0x1138e7u32, 0x1138f0u32, 0x113907u32, 0x113b60u32, 0x113b77u32, 0x113b8du32,
+    0x113c10u32, 0x113c2du32, 0x113c30u32, 0x113c5du32, 0x113c60u32, 0x113c7du32, 0x113cb0u32, 0x113ccdu32,
+    0x113d17u32, 0x113d2du32, 0x113d37u32, 0x113d4au32, 0x113d60u32, 0x113e1du32, 0x113e30u32, 0x114007u32,
+    0x11435du32, 0x114477u32, 0x1144bau32, 0x1144d0u32, 0x114508u32, 0x1145a0u32, 0x1145edu32, 0x1145f7u32,
+    0x114620u32, 0x114807u32, 0x114b0du32, 0x114c47u32, 0x114c60u32, 0x114c77u32, 0x114c80u32, 0x114d08u32,
+    0x114da0u32, 0x115807u32, 0x115afdu32, 0x115b60u32, 0x115b8du32, 0x115c10u32, 0x115c2au32, 0x115c40u32,
+    0x115c9au32, 0x115d87u32, 0x115dcdu32, 0x115de0u32, 0x116007u32, 0x11630du32, 0x11641au32, 0x116430u32,
+    0x116447u32, 0x116450u32, 0x116508u32, 0x1165a0u32, 0x116807u32, 0x116abdu32, 0x116b87u32, 0x116b90u32,
+    0x116c08u32, 0x116ca0u32, 0x116d08u32, 0x116e40u32, 0x117007u32, 0x1171b0u32, 0x1171ddu32, 0x1172c0u32,
+    0x117308u32, 0x1173a0u32, 0x1173cau32, 0x1173f0u32, 0x117407u32, 0x117470u32, 0x118007u32, 0x1182cdu32,
+    0x1183b0u32, 0x118a06u32, 0x118c05u32, 0x118e08u32, 0x118ea0u32, 0x118ff7u32, 0x119070u32, 0x119097u32,
+    0x1190a0u32, 0x1190c7u32, 0x119140u32, 0x119157u32, 0x119170u32, 0x119187u32, 0x11930du32, 0x119360u32,
+    0x11937du32, 0x119390u32, 0x1193bdu32, 0x1193f7u32, 0x11940du32, 0x119417u32, 0x11942du32, 0x11944au32,
+    0x119450u32, 0x11946au32, 0x119470u32, 0x119508u32, 0x1195a0u32, 0x119a07u32, 0x119a80u32, 0x119aa7u32,
+    0x119d1du32, 0x119d80u32, 0x119dadu32, 0x119e17u32, 0x119e20u32, 0x119e37u32, 0x119e4du32, 0x119e50u32,
+    0x11a007u32, 0x11a01du32, 0x11a0b7u32, 0x11a33du32, 0x11a3a7u32, 0x11a3bdu32, 0x11a3f0u32, 0x11a42au32,
+    0x11a440u32, 0x11a47du32, 0x11a480u32, 0x11a507u32, 0x11a51du32, 0x11a5c7u32, 0x11a8adu32, 0x11a9a0u32,
+    0x11a9bau32, 0x11a9d7u32, 0x11a9e0u32, 0x11ab07u32, 0x11af90u32, 0x11b60du32, 0x11b680u32, 0x11bc07u32,
+    0x11be10u32, 0x11bf08u32, 0x11bfa0u32, 0x11c007u32, 0x11c090u32, 0x11c0a7u32, 0x11c2fdu32, 0x11c370u32,
+    0x11c38du32, 0x11c407u32, 0x11c41au32, 0x11c430u32, 0x11c508u32, 0x11c5a0u32, 0x11c727u32, 0x11c900u32,
+    0x11c92du32, 0x11ca80u32, 0x11ca9du32, 0x11cb70u32, 0x11d007u32, 0x11d070u32, 0x11d087u32, 0x11d0a0u32,
+    0x11d0b7u32, 0x11d31du32, 0x11d370u32, 0x11d3adu32, 0x11d3b0u32, 0x11d3cdu32, 0x11d3e0u32, 0x11d3fdu32,
+    0x11d467u32, 0x11d47du32, 0x11d480u32, 0x11d508u32, 0x11d5a0u32, 0x11d607u32, 0x11d660u32, 0x11d677u32,
+    0x11d690u32, 0x11d6a7u32, 0x11d8adu32, 0x11d8f0u32, 0x11d90du32, 0x11d920u32, 0x11d93du32, 0x11d987u32,
+    0x11d990u32, 0x11da08u32, 0x11daa0u32, 0x11db07u32, 0x11ddc0u32, 0x11de08u32, 0x11dea0u32, 0x11ee07u32,
+    0x11ef3du32, 0x11ef7au32, 0x11ef90u32, 0x11f00du32, 0x11f027u32, 0x11f03du32, 0x11f047u32, 0x11f110u32,
+    0x11f127u32, 0x11f34du32, 0x11f3b0u32, 0x11f3edu32, 0x11f43au32, 0x11f450u32, 0x11f508u32, 0x11f5adu32,
+    0x11f5b0u32, 0x11fb07u32, 0x11fb10u32, 0x120007u32, 0x1239a0u32, 0x124007u32, 0x1246f0u32, 0x124807u32,
+    0x125440u32, 0x12f907u32, 0x12ff10u32, 0x130007u32, 0x13430eu32, 0x13440du32, 0x134417u32, 0x13447du32,
+    0x134560u32, 0x134607u32, 0x143fb0u32, 0x144007u32, 0x146470u32, 0x161007u32, 0x1611edu32, 0x161308u32,
+    0x1613a0u32, 0x168007u32, 0x16a390u32, 0x16a407u32, 0x16a5f0u32, 0x16a608u32, 0x16a6a0u32, 0x16a6eau32,
+    0x16a707u32, 0x16abf0u32, 0x16ac08u32, 0x16aca0u32, 0x16ad07u32, 0x16aee0u32, 0x16af0du32, 0x16af5au32,
+    0x16af60u32, 0x16b007u32, 0x16b30du32, 0x16b37au32, 0x16b390u32, 0x16b407u32, 0x16b44au32, 0x16b450u32,
+    0x16b508u32, 0x16b5a0u32, 0x16b637u32, 0x16b780u32, 0x16b7d7u32, 0x16b900u32, 0x16d407u32, 0x16d6d0u32,
+    0x16d6eau32, 0x16d708u32, 0x16d7a0u32, 0x16e406u32, 0x16e605u32, 0x16e800u32, 0x16e98au32, 0x16e990u32,
+    0x16ea06u32, 0x16eb90u32, 0x16ebb5u32, 0x16ed40u32, 0x16f007u32, 0x16f4b0u32, 0x16f4fdu32, 0x16f507u32,
+    0x16f51du32, 0x16f880u32, 0x16f8fdu32, 0x16f937u32, 0x16fa00u32, 0x16fe07u32, 0x16fe20u32, 0x16fe37u32,
+    0x16fe4du32, 0x16fe50u32, 0x16ff0du32, 0x16ff27u32, 0x16ff70u32, 0x170007u32, 0x18cd60u32, 0x18cff7u32,
+    0x18d1f0u32, 0x18d807u32, 0x18df30u32, 0x1aff07u32, 0x1aff40u32, 0x1aff57u32, 0x1affc0u32, 0x1affd7u32,
+    0x1afff0u32, 0x1b0007u32, 0x1b1230u32, 0x1b1327u32, 0x1b1330u32, 0x1b1507u32, 0x1b1530u32, 0x1b1557u32,
+    0x1b1560u32, 0x1b1647u32, 0x1b1680u32, 0x1b1707u32, 0x1b2fc0u32, 0x1bc007u32, 0x1bc6b0u32, 0x1bc707u32,
+    0x1bc7d0u32, 0x1bc807u32, 0x1bc890u32, 0x1bc907u32, 0x1bc9a0u32, 0x1bc9ddu32, 0x1bc9fau32, 0x1bca0eu32,
+    0x1bca40u32, 0x1ccf08u32, 0x1ccfa0u32, 0x1cf00du32, 0x1cf2e0u32, 0x1cf30du32, 0x1cf470u32, 0x1d165du32,
+    0x1d16a0u32, 0x1d16ddu32, 0x1d173eu32, 0x1d17bdu32, 0x1d1830u32, 0x1d185du32, 0x1d18c0u32, 0x1d1aadu32,
+    0x1d1ae0u32, 0x1d242du32, 0x1d2450u32, 0x1d4006u32, 0x1d41a5u32, 0x1d4346u32, 0x1d44e5u32, 0x1d4550u32,
+    0x1d4565u32, 0x1d4686u32, 0x1d4825u32, 0x1d49c6u32, 0x1d49d0u32, 0x1d49e6u32, 0x1d4a00u32, 0x1d4a26u32,
+    0x1d4a30u32, 0x1d4a56u32, 0x1d4a70u32, 0x1d4a96u32, 0x1d4ad0u32, 0x1d4ae6u32, 0x1d4b65u32, 0x1d4ba0u32,
+    0x1d4bb5u32, 0x1d4bc0u32, 0x1d4bd5u32, 0x1d4c40u32, 0x1d4c55u32, 0x1d4d06u32, 0x1d4ea5u32, 0x1d5046u32,
+    0x1d5060u32, 0x1d5076u32, 0x1d50b0u32, 0x1d50d6u32, 0x1d5150u32, 0x1d5166u32, 0x1d51d0u32, 0x1d51e5u32,
+    0x1d5386u32, 0x1d53a0u32, 0x1d53b6u32, 0x1d53f0u32, 0x1d5406u32, 0x1d5450u32, 0x1d5466u32, 0x1d5470u32,
+    0x1d54a6u32, 0x1d5510u32, 0x1d5525u32, 0x1d56c6u32, 0x1d5865u32, 0x1d5a06u32, 0x1d5ba5u32, 0x1d5d46u32,
+    0x1d5ee5u32, 0x1d6086u32, 0x1d6225u32, 0x1d63c6u32, 0x1d6565u32, 0x1d6706u32, 0x1d68a5u32, 0x1d6a60u32,
+    0x1d6a86u32, 0x1d6c10u32, 0x1d6c25u32, 0x1d6db0u32, 0x1d6dc5u32, 0x1d6e26u32, 0x1d6fb0u32, 0x1d6fc5u32,
+    0x1d7150u32, 0x1d7165u32, 0x1d71c6u32, 0x1d7350u32, 0x1d7365u32, 0x1d74f0u32, 0x1d7505u32, 0x1d7566u32,
+    0x1d76f0u32, 0x1d7705u32, 0x1d7890u32, 0x1d78a5u32, 0x1d7906u32, 0x1d7a90u32, 0x1d7aa5u32, 0x1d7c30u32,
+    0x1d7c45u32, 0x1d7ca6u32, 0x1d7cb5u32, 0x1d7cc0u32, 0x1d7ce8u32, 0x1d8000u32, 0x1da00du32, 0x1da370u32,
+    0x1da3bdu32, 0x1da6d0u32, 0x1da75du32, 0x1da760u32, 0x1da84du32, 0x1da850u32, 0x1da88au32, 0x1da890u32,
+    0x1da9bdu32, 0x1daa00u32, 0x1daa1du32, 0x1dab00u32, 0x1df005u32, 0x1df0a7u32, 0x1df0b5u32, 0x1df1f0u32,
+    0x1df255u32, 0x1df2b0u32, 0x1e000du32, 0x1e0070u32, 0x1e008du32, 0x1e0190u32, 0x1e01bdu32, 0x1e0220u32,
+    0x1e023du32, 0x1e0250u32, 0x1e026du32, 0x1e02b0u32, 0x1e0305u32, 0x1e06e0u32, 0x1e08fdu32, 0x1e0900u32,
+    0x1e1007u32, 0x1e12d0u32, 0x1e130du32, 0x1e1377u32, 0x1e13e0u32, 0x1e1408u32, 0x1e14a0u32, 0x1e14e7u32,
+    0x1e14f0u32, 0x1e2907u32, 0x1e2aedu32, 0x1e2af0u32, 0x1e2c07u32, 0x1e2ecdu32, 0x1e2f08u32, 0x1e2fa0u32,
+    0x1e4d07u32, 0x1e4ecdu32, 0x1e4f08u32, 0x1e4fa0u32, 0x1e5d07u32, 0x1e5eedu32, 0x1e5f07u32, 0x1e5f18u32,
+    0x1e5fb0u32, 0x1e6c07u32, 0x1e6df0u32, 0x1e6e07u32, 0x1e6e3du32, 0x1e6e47u32, 0x1e6e6du32, 0x1e6e77u32,
+    0x1e6eedu32, 0x1e6f07u32, 0x1e6f5du32, 0x1e6f60u32, 0x1e6fe7u32, 0x1e7000u32, 0x1e7e07u32, 0x1e7e70u32,
+    0x1e7e87u32, 0x1e7ec0u32, 0x1e7ed7u32, 0x1e7ef0u32, 0x1e7f07u32, 0x1e7ff0u32, 0x1e8007u32, 0x1e8c50u32,
+    0x1e8d0du32, 0x1e8d70u32, 0x1e9006u32, 0x1e9225u32, 0x1e944du32, 0x1e94b7u32, 0x1e94c0u32, 0x1e9508u32,
+    0x1e95a0u32, 0x1ee007u32, 0x1ee040u32, 0x1ee057u32, 0x1ee200u32, 0x1ee217u32, 0x1ee230u32, 0x1ee247u32,
+    0x1ee250u32, 0x1ee277u32, 0x1ee280u32, 0x1ee297u32, 0x1ee330u32, 0x1ee347u32, 0x1ee380u32, 0x1ee397u32,
+    0x1ee3a0u32, 0x1ee3b7u32, 0x1ee3c0u32, 0x1ee427u32, 0x1ee430u32, 0x1ee477u32, 0x1ee480u32, 0x1ee497u32,
+    0x1ee4a0u32, 0x1ee4b7u32, 0x1ee4c0u32, 0x1ee4d7u32, 0x1ee500u32, 0x1ee517u32, 0x1ee530u32, 0x1ee547u32,
+    0x1ee550u32, 0x1ee577u32, 0x1ee580u32, 0x1ee597u32, 0x1ee5a0u32, 0x1ee5b7u32, 0x1ee5c0u32, 0x1ee5d7u32,
+    0x1ee5e0u32, 0x1ee5f7u32, 0x1ee600u32, 0x1ee617u32, 0x1ee630u32, 0x1ee647u32, 0x1ee650u32, 0x1ee677u32,
+    0x1ee6b0u32, 0x1ee6c7u32, 0x1ee730u32, 0x1ee747u32, 0x1ee780u32, 0x1ee797u32, 0x1ee7d0u32, 0x1ee7e7u32,
+    0x1ee7f0u32, 0x1ee807u32, 0x1ee8a0u32, 0x1ee8b7u32, 0x1ee9c0u32, 0x1eea17u32, 0x1eea40u32, 0x1eea57u32,
+    0x1eeaa0u32, 0x1eeab7u32, 0x1eebc0u32, 0x1f1306u32, 0x1f14a0u32, 0x1f1506u32, 0x1f16a0u32, 0x1f1706u32,
+    0x1f18a0u32, 0x1f676bu32, 0x1f6790u32, 0x1fbf08u32, 0x1fbfa0u32, 0x200007u32, 0x2a6e00u32, 0x2a7007u32,
+    0x2b81e0u32, 0x2b8207u32, 0x2ceae0u32, 0x2ceb07u32, 0x2ebe10u32, 0x2ebf07u32, 0x2ee5e0u32, 0x2f8007u32,
+    0x2fa1e0u32, 0x300007u32, 0x3134b0u32, 0x313507u32, 0x3347a0u32, 0xe0001eu32, 0xe00020u32, 0xe0020du32,
+    0xe00800u32, 0xe0100du32, 0xe01f00u32
+];
+// End of generated Unicode data.
+pub enum Direction { Ltr, Rtl, Neutral }
+pub fn paragraph_direction(text: Utf8) -> Direction can(Ffi) {
+    var at = 0usize;
+    var depth = 0usize;
+    loop {
+        let cp = match next_scalar(text, inout at) { Some(c) => c, None => break };
+        if cp == 10u32 || cp == 13u32 || cp == 8233u32 { break; }
+        if cp >= 8294u32 && cp <= 8296u32 { depth += 1usize; continue; }
+        if cp == 8297u32 && depth > 0usize { depth -= 1usize; continue; }
+        if depth != 0usize { continue; }
+        let kind = bidi_type(cp);
+        if kind <= 1u32 || kind == 13u32 { return if (kind & 1u32) != 0u32 { Direction.Rtl } else { Direction.Ltr }; }
+    }
+    return Direction.Neutral;
+}
+/// Visual BiDi reordering result (UAX #9).
+/// - `visual`: reordered UTF-8 text in visual left-to-right display order.
+/// - `levels`: resolved UAX #9 embedding level per logical codepoint (even = LTR, odd = RTL).
+/// - `logical_map`: for each visual codepoint index, the corresponding logical codepoint index.
+/// - `base_direction`: resolved paragraph base direction.
+pub linear struct BidiVisual {
+    pub visual: StrBuf,
+    pub levels: Vec[u8],
+    pub logical_map: Vec[usize],
+    pub base_direction: Direction,
+}
+
+impl BidiVisual {
+    pub fn dispose(own self) can(Alloc) {
+        let BidiVisual { visual, levels, logical_map, base_direction: _ } = move self;
+        (move visual).dispose();
+        (move levels).dispose();
+        (move logical_map).dispose();
+    }
+}
+
+fn scalars(text: Utf8) -> Result[Vec[u32], UnicodeError] can(Alloc, Ffi) {
+    var logical = Vec::[u32].new();
+    errdefer (move logical).dispose();
+    var at = 0usize;
+    while at < text.bytes().len() {
+        let cp = match next_scalar(text, inout at) {
+            Some(c) => c,
+            None => return Err(UnicodeError.Native(-1isize)),
+        };
+        try logical.push(cp) else |e| return Err(UnicodeError.Storage(e));
+    }
+
+    return Ok(move logical);
+}
+
+// Resolve before shaping, reorder after wrapping. Positions count Unicode
+// scalars, including controls. Each successive line starts at the last end.
+pub linear struct BidiParagraph {
+    types: Vec[u32], levels: Vec[i8], order: Vec[i32], base: u32, start: usize,
+}
+
+impl BidiParagraph {
+    pub fn new(text: Utf8, base_dir: Direction) -> Result[BidiParagraph, UnicodeError] can(Alloc, Ffi) {
+        let logical = try scalars(text);
+        defer (move logical).dispose();
+        return resolve_paragraph(logical, base_dir);
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let BidiParagraph { types, levels, order, base: _, start: _ } = move self;
+        (move types).dispose();
+        (move levels).dispose();
+        (move order).dispose();
+    }
+    pub fn levels(self) -> Slice[i8] { return self.levels.as_slice(); }
+    pub fn level(self, index: usize) -> u8 {
+        let lv = self.levels.as_slice()[index];
+        return if lv < 0i8 { 0u8 } else { lv as u8 };
+    }
+    pub fn logical_at(self, visual: usize) -> usize {
+        return self.order.as_slice()[visual] as usize;
+    }
+    pub fn reorder_line(inout self, end: usize) -> Result[(), UnicodeError] can(Ffi) {
+        ensure(end >= self.start && end <= self.levels.len(), UnicodeError.Native(-3isize));
+        // L1: reset trailing whitespace to the paragraph direction.
+        let levels = self.levels.as_mut_slice();
+        let types = self.types.as_slice();
+        var last = end;
+        while last > self.start {
+            let k = types[last - 1usize];
+            if (k < 7u32 || k > 9u32) && k < 18u32 { break; }
+            last -= 1usize; levels[last] = self.base as i8;
+        }
+        // L2: reverse contiguous spans down to the lowest odd level.
+        var high = 0i8;
+        for i in self.start..end { if levels[i] > high { high = levels[i]; } }
+        let order = self.order.as_mut_slice();
+        while high > 0i8 {
+            var i = self.start;
+            while i < end {
+                if levels[i] < high { i += 1usize; continue; }
+                var j = i;
+                while i < end && levels[i] >= high { i += 1usize; }
+                var k = i - 1usize;
+                while j < k {
+                    let v = order[j]; order[j] = order[k]; order[k] = v;
+                    j += 1usize; k -= 1usize;
+                }
+            }
+            high -= 1i8;
+        }
+        self.start = end;
+        return Ok(());
+    }
+}
+
+fn bidi_type(cp: u32) -> u32 { return property(bidi_data(), cp) & 31u32; }
+pub fn needs_bidi(cp: u32) -> bool can(Ffi) {
+    if cp < 0x590u32 { return false; }
+    let k = bidi_type(cp);
+    return k == 1u32 || k == 5u32 || (k >= 11u32 && k <= 16u32) || k >= 19u32;
+}
+
+fn first_strong(types: Slice[u32]) -> u32 {
+    var depth = 0usize;
+    for k in types {
+        if k == 22u32 { if depth == 0usize { break; } depth -= 1usize; }
+        if k >= 19u32 && k <= 21u32 { depth += 1usize; }
+        if depth == 0usize && (k <= 1u32 || k == 13u32) { return k & 1u32; }
+    }
+    return 0u32;
+}
+
+fn strong(k: u32) -> u32 {
+    if k == 2u32 || k == 5u32 { return 1u32; }
+    return k;
+}
+
+// Weak and neutral resolution within a directional run, followed by I1/I2.
+fn resolve_run(cps: Slice[u32], types: MutSlice[u32], levels: MutSlice[i8], start: usize, end: usize, level: i8, sos: u32, eos: u32) {
+    let dir = (level as u32) & 1u32;
+    var prev = sos;
+    var last = sos;
+    for i in start..end {
+        var k = types[i];
+        if k == 17u32 { k = prev; }
+        if k == 2u32 && last == 13u32 { k = 5u32; }
+        if k <= 1u32 || k == 13u32 { last = k; }
+        if k == 13u32 { k = 1u32; }
+        types[i] = k; prev = k;
+    }
+    for i in start..end {
+        let k = types[i];
+        if (k == 3u32 || k == 6u32) && i > start && i + 1usize < end {
+            let a = types[i - 1usize];
+            if a == types[i + 1usize] && (a == 2u32 || (k == 6u32 && a == 5u32)) { types[i] = a; }
+        }
+    }
+    var i = start;
+    while i < end {
+        if types[i] != 4u32 { i += 1usize; continue; }
+        let j = i;
+        while i < end && types[i] == 4u32 { i += 1usize; }
+        if (j > start && types[j - 1usize] == 2u32) || (i < end && types[i] == 2u32) {
+            for p in j..i { types[p] = 2u32; }
+        }
+    }
+    last = sos;
+    for p in start..end {
+        let k = types[p];
+        if k <= 1u32 { last = k; }
+        if k == 3u32 || k == 4u32 || k == 6u32 { types[p] = 10u32; }
+        if k == 2u32 && last == 0u32 { types[p] = 0u32; }
+    }
+    // N0 paired brackets, including mirrored punctuation surrounding numbers.
+    var stack = [0usize; 63];
+    var depth = 0usize;
+    for p in start..end {
+        if types[p] != 10u32 { continue; }
+        let bracket = property(bidi_data(), cps[p]) >> 5u32;
+        if bracket == 1u32 {
+            if depth == 63usize { break; }
+            stack[depth] = p; depth += 1usize;
+        } else if bracket == 2u32 {
+            let left = mapped(mirror_data(), cps[p], 0u32);
+            var d = depth;
+            while d > 0usize && cps[stack[d - 1usize]] != left { d -= 1usize; }
+            if d == 0usize { continue; }
+            depth = d - 1usize;
+            let open = stack[depth];
+            var inside = 10u32;
+            for j in open + 1usize..p {
+                let v = strong(types[j]);
+                if v <= 1u32 { inside = v; if v == dir { break; } }
+            }
+            if inside > 1u32 { continue; }
+            if inside != dir {
+                var j = open;
+                var preceding = sos;
+                while j > start { j -= 1usize; if strong(types[j]) <= 1u32 { preceding = strong(types[j]); break; } }
+                if preceding == dir { inside = dir; }
+            }
+            types[open] = inside; types[p] = inside;
+        }
+    }
+    i = start; prev = sos;
+    while i < end {
+        if strong(types[i]) <= 1u32 { prev = strong(types[i]); i += 1usize; continue; }
+        let j = i;
+        while i < end && strong(types[i]) > 1u32 { i += 1usize; }
+        let next = if i == end { eos } else { strong(types[i]) };
+        let resolved = if prev == next { prev } else { dir };
+        for p in j..i { types[p] = resolved; }
+    }
+    for p in start..end {
+        let k = types[p];
+        if dir == 0u32 { levels[p] += if k == 1u32 { 1i8 } else if k > 1u32 { 2i8 } else { 0i8 }; }
+        else if k != 1u32 { levels[p] += 1i8; }
+    }
+}
+
+fn resolve_paragraph(logical: Vec[u32], base_dir: Direction) -> Result[BidiParagraph, UnicodeError] can(Alloc, Ffi) {
+    let n = logical.len();
+    ensure(n <= i32.MAX as usize, UnicodeError.Storage(MemErr.Overflow));
+    var types = try Vec::[u32].filled(n, 0u32) else |e| return Err(UnicodeError.Storage(e));
+    errdefer (move types).dispose();
+    var levels = try Vec::[i8].filled(n, 0i8) else |e| return Err(UnicodeError.Storage(e));
+    errdefer (move levels).dispose();
+    var order = try Vec::[i32].filled(n, 0i32) else |e| return Err(UnicodeError.Storage(e));
+    errdefer (move order).dispose();
+    let cps = logical.as_slice();
+    for i in 0usize..n {
+        let _ = types.set(i, bidi_type(cps[i]));
+        let _ = order.set(i, i as i32);
+    }
+    let base = match base_dir { Direction.Ltr => 0u32, Direction.Rtl => 1u32, Direction.Neutral => first_strong(types.as_slice()) };
+    var work = try types.clone() else |e| return Err(UnicodeError.Storage(e));
+    defer (move work).dispose();
+    let t = work.as_mut_slice();
+    let lv = levels.as_mut_slice();
+    var stack = [0i8; 126];
+    var overrides = [2u32; 126];
+    var isolate = [false; 126];
+    var depth = 0usize;
+    stack[0] = base as i8;
+    for i in 0usize..n {
+        let k = t[i];
+        let current = stack[depth];
+        lv[i] = current;
+        if k == 16u32 || k == 22u32 {
+            if k == 22u32 {
+                var j = depth;
+                while j > 0usize && !isolate[j] { j -= 1usize; }
+                if j > 0usize { depth = j - 1usize; lv[i] = stack[depth]; }
+            } else if depth > 0usize && !isolate[depth] { depth -= 1usize; }
+            t[i] = 10u32;
+        } else if k == 11u32 || k == 12u32 || k == 14u32 || k == 15u32 || (k >= 19u32 && k <= 21u32) {
+            let rtl = k == 14u32 || k == 15u32 || k == 21u32 || (k == 19u32 && first_strong(types.as_slice()[i + 1usize..]) == 1u32);
+            let next = current + if (current % 2i8 == 1i8) == rtl { 2i8 } else { 1i8 };
+            if next <= 125i8 {
+                depth += 1usize; stack[depth] = next;
+                isolate[depth] = k >= 19u32;
+                overrides[depth] = if k == 12u32 { 0u32 } else if k == 15u32 { 1u32 } else { 2u32 };
+            }
+            t[i] = 10u32;
+        } else if overrides[depth] < 2u32 { t[i] = overrides[depth]; }
+    }
+    var start = 0usize;
+    var previous = base as i8;
+    while start < n {
+        let level = lv[start];
+        var end = start + 1usize;
+        while end < n && lv[end] == level { end += 1usize; }
+        let next = if end < n { lv[end] } else { base as i8 };
+        let sos = if previous > level { previous } else { level };
+        let eos = if next > level { next } else { level };
+        resolve_run(cps, t, lv, start, end, level, (sos % 2i8) as u32, (eos % 2i8) as u32);
+        previous = level; start = end;
+    }
+    return Ok(BidiParagraph { types: move types, levels: move levels, order: move order, base: base, start: 0usize });
+}
+pub fn bidi_reorder_utf8(text: Utf8, base_dir: Direction) -> Result[BidiVisual, UnicodeError] can(Alloc, Ffi) {
+    var visual_cps = try scalars(text);
+    defer (move visual_cps).dispose();
+    let n = visual_cps.len();
+    var paragraph = try resolve_paragraph(visual_cps, base_dir);
+    defer (move paragraph).dispose();
+    try paragraph.reorder_line(n);
+    let pbase = paragraph.base;
+    var visual = StrBuf.new();
+    errdefer (move visual).dispose();
+    for i in 0usize..n {
+        let index = paragraph.logical_at(i);
+        let cp = visual_cps.as_slice()[index];
+        append_scalar(inout visual, if paragraph.level(index) % 2u8 == 1u8 { mapped(mirror_data(), cp, cp) } else { cp });
+    }
+    if let Some(e) = visual.failure() { return Err(UnicodeError.Storage(e)); }
+    var levels = Vec::[u8].new();
+    errdefer (move levels).dispose();
+    try levels.reserve(n) else |e| return Err(UnicodeError.Storage(e));
+    for i in 0usize..n {
+        try levels.push(paragraph.level(i)) else |e| return Err(UnicodeError.Storage(e));
+    }
+
+    var logical_map = Vec::[usize].new();
+    errdefer (move logical_map).dispose();
+    try logical_map.reserve(n) else |e| return Err(UnicodeError.Storage(e));
+    for i in 0usize..n {
+        try logical_map.push(paragraph.logical_at(i)) else |e| return Err(UnicodeError.Storage(e));
+    }
+
+    let resolved = if pbase == 1u32 {
+        Direction.Rtl
+    } else if pbase == 0u32 {
+        Direction.Ltr
+    } else {
+        Direction.Neutral
+    };
+    return Ok(BidiVisual {
+            visual: move visual,
+            levels: move levels,
+            logical_map: move logical_map,
+            base_direction: resolved,
+        });
+}

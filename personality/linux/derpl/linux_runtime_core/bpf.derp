@@ -1,0 +1,210 @@
+import wire.{ get, put, copy };
+pub const KILL_PROCESS: u32 = 0x80000000;
+const KILL_THREAD: u32 = 0;
+const TRAP: u32 = 0x00030000;
+const ERRNO: u32 = 0x00050000;
+const TRACE: u32 = 0x7ff00000;
+const LOG: u32 = 0x7ffc0000;
+const ALLOW: u32 = 0x7fff0000;
+const ACTION: u32 = 0xffff0000;
+
+fn available(value: u32) -> bool {
+    return value == KILL_PROCESS || value == KILL_THREAD || value == TRAP || value == ERRNO ||
+    value == TRACE || value == LOG || value == ALLOW;
+}
+fn word(bytes: Slice[u8], i: usize) -> u32 {
+    return (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8) |
+    ((bytes[i + 2] as u32) << 16) | ((bytes[i + 3] as u32) << 24);
+}
+
+struct Insn { code: u16, jt: u8, jf: u8, k: u32 }
+
+fn instruction(prog: Slice[u8], pc: usize) -> Insn {
+    let i = pc * 8;
+    return Insn { code: word(prog, i) as u16, jt: prog[i + 2], jf: prog[i + 3], k: word(prog, i + 4) };
+}
+
+fn alu_code(code: u16, k: u32) -> bool {
+    if code == 0x84 { return true; }
+    if code == 0x34 && k == 0 { return false; }
+    if (code == 0x64 || code == 0x74) && k >= 32 { return false; }
+    return code < 0x80 || code == 0xa4 || code == 0xac;
+}
+
+// Every edge advances. Intersect the initialized scratch words at each join.
+fn verify(code: Slice[u8]) -> bool {
+    if code.len() == 0 || code.len() > 32768 || code.len() % 8 != 0 { return false; }
+    var ready = [65535u16; 4096];
+    ready[0] = 0;
+    for pc in 0usize..(code.len() / 8) {
+        let ins = instruction(code, pc);
+        let op = ins.code;
+        let k = ins.k;
+        let next = pc + 1;
+        var mask = ready[pc];
+        if op == 0x06 || op == 0x16 { continue; }
+        if next == (code.len() / 8) { return false; }
+        if op == 0x05 {
+            if k as usize >= (code.len() / 8) - next { return false; }
+            ready[next + (k as usize)] &= mask;
+            continue;
+        }
+        if (op & 7) == 5 {
+            if op < 0x15 || op > 0x4d { return false; }
+            let yes = next + (ins.jt as usize);
+            let no = next + (ins.jf as usize);
+            if yes >= (code.len() / 8) || no >= (code.len() / 8) { return false; }
+            ready[yes] &= mask;
+            ready[no] &= mask;
+            continue;
+        }
+        if op == 0x20 {
+            if k >= 64 || (k & 3) != 0 { return false; }
+        } else if op == 0x02 || op == 0x03 || op == 0x60 || op == 0x61 {
+            if k >= 16 { return false; }
+            let bit = 1u16 << k;
+            if op < 4 { mask |= bit; }
+            else if (mask & bit) == 0 { return false; }
+        } else if (op & 7) == 4 {
+            if !alu_code(op, k) { return false; }
+        } else if op != 0 && op != 1 && op != 0x80 && op != 0x81 && op != 0x07 && op != 0x87 {
+            return false;
+        }
+        ready[next] &= mask;
+    }
+    return true;
+}
+
+fn evaluate(code: Slice[u8], data: Slice[u32]) -> u32 {
+    var a = 0u32;
+    var x = 0u32;
+    var mem = [0u32; 16];
+    var pc = 0usize;
+    while pc < (code.len() / 8) {
+        let ins = instruction(code, pc);
+        pc += 1;
+        let op = ins.code;
+        let k = ins.k;
+        let rhs = if (op & 8) != 0 { x } else { k };
+        if op == 0x06 { return k; }
+        if op == 0x16 { return a; }
+        if op == 0x20 {
+            let index = (k / 4) as usize;
+            if index >= data.len() { return KILL_PROCESS; }
+            a = data[index];
+        }
+        else if op == 0 { a = k; }
+        else if op == 1 { x = k; }
+        else if op == 2 { mem[k as usize] = a; }
+        else if op == 3 { mem[k as usize] = x; }
+        else if op == 0x60 { a = mem[k as usize]; }
+        else if op == 0x61 { x = mem[k as usize]; }
+        else if op == 0x80 { a = 64; }
+        else if op == 0x81 { x = 64; }
+        else if op == 0x07 { x = a; }
+        else if op == 0x87 { a = x; }
+        else if op == 0x05 { pc += k as usize; }
+        else if (op & 7) == 5 {
+            let yes = match op >> 4 {
+                1 => a == rhs, 2 => a > rhs, 3 => a >= rhs, 4 => (a & rhs) != 0,
+                _ => return KILL_PROCESS,
+            };
+            pc += if yes { ins.jt as usize } else { ins.jf as usize };
+        } else {
+            if (op >> 4) == 3 && rhs == 0 { return KILL_THREAD; }
+            a = match op >> 4 {
+                0 => a +% rhs, 1 => a -% rhs, 2 => a *% rhs, 3 => a / rhs,
+                4 => a | rhs, 5 => a & rhs, 6 => a << (rhs & 31), 7 => a >> (rhs & 31),
+                8 => 0u32 -% a, 10 => a ^ rhs, _ => return KILL_PROCESS,
+            };
+        }
+    }
+    return KILL_PROCESS;
+}
+
+fn strict_action(arch: u32, nr: u64) -> u32 {
+    if arch == 0xc000003e && (nr == 0 || nr == 1 || nr == 60 || nr == 15) { return ALLOW; }
+    if arch == 0xc00000b7 && (nr == 63 || nr == 64 || nr == 93 || nr == 139) { return ALLOW; }
+    return KILL_THREAD;
+}
+
+// Storage is initialized to zero. The first word is the used byte count,
+// or u64.MAX in strict mode. Each record is a length followed by sock_filters.
+@export("C")
+pub fn lrc_seccomp_size(header: Slice[u8], out: MutSlice[u64]) -> i64 {
+    if header.len() < 16 || out.len() == 0 { return -14; }
+    let count = get(header, 0, 2);
+    if count == 0 || count > 4096 { return -22; }
+    out[0] = get(header, 8, 8); return (count * 8) as i64;
+}
+fn record(buf: Slice[u8], pos: usize) -> usize {
+    if pos > buf.len() || buf.len() - pos < 8 { return 0; }
+    let n = get(buf, pos, 8) as usize;
+    if n == 0 || n > buf.len() - pos - 8 || !verify(buf[pos + 8..pos + 8 + n]) { return 0; }
+    return n + 8;
+}
+@export("C")
+pub fn lrc_seccomp_install(store: MutSlice[u8], op: u32, flags: u32, nnp: bool, prog: Slice[u8]) -> i64 {
+    if flags != 0 { return -22; }
+    if op == 2 {
+        if prog.len() != 4 { return -22; }
+        return if available(word(prog, 0)) { 0 } else { -95 };
+    }
+    if store.len() < 8 { return -12; }
+    let used = get(store, 0, 8);
+    if op == 0 {
+        if prog.len() != 0 || used != 0 { return -22; }
+        put(store, 0, u64.MAX, 8); return 0;
+    }
+    if op != 1 || used > store.len() as u64 || (used != 0 && used <= 8) { return -22; }
+    if !nnp { return -13; }
+    if !verify(prog) { return -22; }
+    let end = max(8usize, used as usize);
+    var i = 8usize;
+    var depth = 0usize;
+    while i < end {
+        let n = record(store[..end], i);
+        if n == 0 { return -22; }
+        i += n; depth += 1;
+    }
+    if depth >= 16 || (end - 8) / 8 + depth * 3 + prog.len() / 8 > 32768 || store.len() - end < prog.len() + 8 { return -12; }
+    put(store, end, prog.len() as u64, 8);
+    copy(store, end + 8, prog);
+    put(store, 0, (end + 8 + prog.len()) as u64, 8);
+    return 0;
+}
+@export("C")
+pub fn lrc_seccomp_check(store: Slice[u8], arch: u32, nr: u64, ip: u64, args: Slice[u64]) -> u32 {
+    if store.len() < 8 { return KILL_PROCESS; }
+    let used = get(store, 0, 8);
+    if used == 0 { return ALLOW; }
+    if used == u64.MAX { return strict_action(arch, nr); }
+    if used <= 8 || used > store.len() as u64 || used > 262152 || args.len() != 6 { return KILL_PROCESS; }
+    var data = [0u32; 16];
+    data[0] = nr as u32; data[1] = arch; data[2] = ip as u32; data[3] = (ip >> 32) as u32;
+    for i in 0usize..6usize { data[4 + 2 * i] = args[i] as u32; data[5 + 2 * i] = (args[i] >> 32) as u32; }
+    var pos = 8usize;
+    var winner = ALLOW;
+    var depth = 0usize;
+    while pos < used as usize {
+        let n = record(store[..used as usize], pos);
+        if n == 0 || depth >= 16 { return KILL_PROCESS; }
+        let raw = evaluate(store[pos + 8..pos + n], data[..]);
+        let kind = raw & ACTION;
+        if !available(kind) { return KILL_PROCESS; }
+        if (kind as i32) <= ((winner & ACTION) as i32) { winner = raw; }
+        pos += n; depth += 1;
+    }
+    return winner;
+}
+// Return 0 to dispatch, 1 to return a value, 2/3 for thread/group exit.
+@export("C")
+pub fn lrc_seccomp_action(action: u32, result: MutSlice[u64]) -> i64 {
+    if result.len() == 0 { return -14; }
+    let kind = action & ACTION;
+    if kind == ALLOW || kind == LOG { return 0; }
+    if kind == ERRNO { result[0] = 0u64 -% (min(action & 65535, 4095u32) as u64); return 1; }
+    if kind == TRACE { result[0] = (-38i64) as u64; return 1; }
+    result[0] = 159;
+    return if kind == KILL_THREAD || kind == TRAP { 2 } else { 3 };
+}

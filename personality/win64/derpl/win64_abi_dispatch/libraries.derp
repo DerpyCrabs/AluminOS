@@ -1,0 +1,174 @@
+pub const ADVAPI32: i32 = 0;
+pub const API_MS_WIN_CORE_PATH_L1_1_0: i32 = 1;
+pub const CFGMGR32: i32 = 5;
+pub const KERNEL32: i32 = 26;
+pub const KERNELBASE: i32 = 27;
+pub const NORMALIZ: i32 = 35;
+pub const NTDLL: i32 = 36;
+pub const OLE32: i32 = 37;
+pub const POWRPROF: i32 = 41;
+pub const SETUPAPI: i32 = 46;
+pub const SHCORE: i32 = 47;
+pub const SHELL32: i32 = 48;
+pub const SHLWAPI: i32 = 49;
+pub const UCRTBASE: i32 = 50;
+pub const USER32: i32 = 53;
+pub const VERSION: i32 = 57;
+pub const VULKAN_1: i32 = 58;
+pub const WS2_32: i32 = 67;
+pub const XINPUT9_1_0: i32 = 72;
+pub fn library_name(i: usize) -> Slice[u8] {
+    return match i {
+        0 => "advapi32",
+        1 => "api-ms-win-core-path-l1-1-0",
+        2 => "avrt",
+        3 => "bcrypt",
+        4 => "bcryptprimitives",
+        5 => "cfgmgr32",
+        6 => "combase",
+        7 => "comctl32",
+        8 => "comdlg32",
+        9 => "credui",
+        10 => "crypt32",
+        11 => "cryptbase",
+        12 => "d3d11",
+        13 => "dbghelp",
+        14 => "dhcpcsvc",
+        15 => "dnsapi",
+        16 => "dsound",
+        17 => "dwmapi",
+        18 => "dwrite",
+        19 => "dxcore",
+        20 => "dxgi",
+        21 => "gdi32",
+        22 => "hid",
+        23 => "imagehlp",
+        24 => "imm32",
+        25 => "iphlpapi",
+        26 => "kernel32",
+        27 => "kernelbase",
+        28 => "ktmw32",
+        29 => "msdmo",
+        30 => "msimg32",
+        31 => "msvcrt",
+        32 => "mswsock",
+        33 => "ncrypt",
+        34 => "netapi32",
+        35 => "normaliz",
+        36 => "ntdll",
+        37 => "ole32",
+        38 => "oleacc",
+        39 => "oleaut32",
+        40 => "opengl32",
+        41 => "powrprof",
+        42 => "propsys",
+        43 => "psapi",
+        44 => "rpcrt4",
+        45 => "secur32",
+        46 => "setupapi",
+        47 => "shcore",
+        48 => "shell32",
+        49 => "shlwapi",
+        50 => "ucrtbase",
+        51 => "uiautomationcore",
+        52 => "urlmon",
+        53 => "user32",
+        54 => "userenv",
+        55 => "usp10",
+        56 => "uxtheme",
+        57 => "version",
+        58 => "vulkan-1",
+        59 => "wevtapi",
+        60 => "windowscodecs",
+        61 => "winhttp",
+        62 => "wininet",
+        63 => "winmm",
+        64 => "winspool",
+        65 => "wintrust",
+        66 => "wldap32",
+        67 => "ws2_32",
+        68 => "wsock32",
+        69 => "wtsapi32",
+        70 => "xinput1_3",
+        71 => "xinput1_4",
+        72 => "xinput9_1_0",
+        _ => "",
+    };
+}
+pub fn extended_builtin(id: i32) -> bool {
+    return match id {
+        48 => true, // shell32
+        49 => true, // shlwapi
+        72 => true, // xinput9_1_0
+        71 => true, // xinput1_4
+        70 => true, // xinput1_3
+        37 => true, // ole32
+        39 => true, // oleaut32
+        41 => true, // powrprof
+        67 => true, // ws2_32
+        22 => true, // hid
+        13 => true, // dbghelp
+        5 => true, // cfgmgr32
+        10 => true, // crypt32
+        25 => true, // iphlpapi
+        32 => true, // mswsock
+        35 => true, // normaliz
+        62 => true, // wininet
+        66 => true, // wldap32
+        43 => true, // psapi
+        17 => true, // dwmapi
+        47 => true, // shcore
+        24 => true, // imm32
+        56 => true, // uxtheme
+        19 => true, // dxcore
+        65 => true, // wintrust
+        69 => true, // wtsapi32
+        2 => true, // avrt
+        4 => true, // bcryptprimitives
+        68 => true, // wsock32
+        45 => true, // secur32
+        44 => true, // rpcrt4
+        42 => true, // propsys
+        28 => true, // ktmw32
+        60 => true, // windowscodecs
+        18 => true, // dwrite
+        15 => true, // dnsapi
+        14 => true, // dhcpcsvc
+        52 => true, // urlmon
+        34 => true, // netapi32
+        38 => true, // oleacc
+        51 => true, // uiautomationcore
+        33 => true, // ncrypt
+        9 => true, // credui
+        64 => true, // winspool
+        8 => true, // comdlg32
+        23 => true, // imagehlp
+        7 => true, // comctl32
+        30 => true, // msimg32
+        40 => true, // opengl32
+        55 => true, // usp10
+        29 => true, // msdmo
+        59 => true, // wevtapi
+        _ => false,
+    };
+}
+pub fn system_builtin(id: i32) -> bool {
+    return match id {
+        61 => true, // winhttp
+        54 => true, // userenv
+        44 => true, // rpcrt4
+        _ => false,
+    };
+}
+pub fn alias(id: i32) -> i32 {
+    return match id {
+        27 => KERNEL32, // kernelbase
+        11 => ADVAPI32, // cryptbase
+        6 => OLE32, // combase
+        31 => UCRTBASE, // msvcrt
+        68 => WS2_32, // wsock32
+        70 => XINPUT9_1_0, // xinput1_3
+        71 => XINPUT9_1_0, // xinput1_4
+        _ => -1,
+    };
+}

@@ -1,0 +1,251 @@
+pub const CBC: u32 = 1u32;
+pub const ECB: u32 = 2u32;
+pub const GCM: u32 = 3u32;
+pub const INVALID: u32 = 0xc000000du32;
+pub const SMALL: u32 = 0xc0000023u32;
+pub const AUTH: u32 = 0xc000a002u32;
+@repr(C)
+pub struct WcryResult { pub value: u64, pub error: u32 }
+pub fn result(n: usize, code: u32) -> WcryResult { return WcryResult { value: n as u64, error: code }; }
+pub fn fail(code: u32) -> WcryResult { return result(0, code); }
+
+// Eight independent GF(256) lanes. No secret-indexed lookup tables.
+const ONES: u64 = 0x0101010101010101u64;
+fn twice(x: u64) -> u64 { return ((x & (ONES * 127)) << 1) ^ (((x >> 7) & ONES) * 27); }
+fn multiply(x: u64, y: u64) -> u64 {
+    var a = x;
+    var z = 0u64;
+    for i in 0u64..8u64 { z ^= a & (((y >> i) & ONES) * 255); a = twice(a); }
+    return z;
+}
+fn rotate(x: u64, n: u64) -> u64 {
+    let mask = ONES * ((1u64 << n) - 1);
+    return ((x << n) & ~mask) | ((x >> (8u64 - n)) & mask);
+}
+fn substitute(x: u64, inverse: bool) -> u64 {
+    var a = x;
+    if inverse { a = rotate(x, 1) ^ rotate(x, 3) ^ rotate(x, 6) ^ (ONES * 5); }
+    let b = multiply(a, a);
+    let c = multiply(b, a);
+    let d = multiply(c, c);
+    let e = multiply(d, d);
+    let f = multiply(c, e);
+    var g = f;
+    for i in 0usize..4usize { g = multiply(g, g); }
+    let z = multiply(multiply(g, e), b);
+    if inverse { return z; }
+    return z ^ rotate(z, 1) ^ rotate(z, 2) ^ rotate(z, 3) ^ rotate(z, 4) ^ (ONES * 99);
+}
+fn xtime(x: u8) -> u8 { return twice(x as u64) as u8; }
+fn mix(inout block: [u8; 16], inverse: bool) {
+    for j in 0usize..4usize {
+        let i = j * 4;
+        if inverse {
+            let x = xtime(xtime(block[i] ^ block[i + 2]));
+            let y = xtime(xtime(block[i + 1] ^ block[i + 3]));
+            block[i] ^= x; block[i + 2] ^= x; block[i + 1] ^= y; block[i + 3] ^= y;
+        }
+        let a = block[i]; let b = block[i + 1]; let c = block[i + 2]; let d = block[i + 3];
+        let t = a ^ b ^ c ^ d;
+        block[i] ^= t ^ xtime(a ^ b);
+        block[i + 1] ^= t ^ xtime(b ^ c);
+        block[i + 2] ^= t ^ xtime(c ^ d);
+        block[i + 3] ^= t ^ xtime(d ^ a);
+    }
+}
+pub struct Cipher { keys: [u8; 240], rounds: usize }
+impl Cipher {
+    pub fn new(key: Slice[u8]) -> Cipher {
+        let n = key.len();
+        let rounds = if n == 16 { 10usize } else { 14usize };
+        var keys = [0u8; 240];
+        for i in 0usize..n { keys[i] = key[i]; }
+        var rc = 1u8;
+        var pos = n;
+        while pos < (rounds + 1) * 16 {
+            var word = 0u64;
+            for j in 0usize..4usize {
+                let k = if pos % n == 0 { (j + 1) % 4 } else { j };
+                word |= (keys[pos - 4 + k] as u64) << ((j * 8) as u64);
+            }
+            if pos % n == 0 { word = substitute(word, false) ^ rc as u64; rc = xtime(rc); }
+            else if n == 32 && pos % n == 16 { word = substitute(word, false); }
+            for j in 0usize..4usize { keys[pos + j] = keys[pos - n + j] ^ ((word >> ((j * 8) as u64)) & 255) as u8; }
+            pos += 4;
+        }
+        return Cipher { keys: keys, rounds: rounds };
+    }
+    pub fn block(self, data: [u8; 16], inverse: bool) -> [u8; 16] {
+        var b = data;
+        let start = if inverse { self.rounds * 16 } else { 0usize };
+        for i in 0usize..16usize { b[i] ^= self.keys[start + i]; }
+        for r in 1usize..(self.rounds + 1) {
+            let prior = b;
+            let step = if inverse { 12usize } else { 4usize };
+            for half in 0usize..2usize {
+                var x = 0u64;
+                for j in 0usize..8usize {
+                    let i = half * 8 + j;
+                    x |= (prior[(i + step * (i % 4)) % 16] as u64) << ((8 * j) as u64);
+                }
+                let s = substitute(x, inverse);
+                for j in 0usize..8usize { b[half * 8 + j] = ((s >> ((8 * j) as u64)) & 255) as u8; }
+            }
+            if !inverse && r != self.rounds { mix(inout b, false); }
+            let index = if inverse { self.rounds - r } else { r };
+            for i in 0usize..16usize { b[i] ^= self.keys[index * 16 + i]; }
+            if inverse && r != self.rounds { mix(inout b, true); }
+        }
+        return b;
+    }
+}
+struct Field { hi: u64, lo: u64 }
+fn field(s: Slice[u8]) -> Field {
+    var hi = 0u64; var lo = 0u64;
+    for i in 0usize..s.len() {
+        if i < 8 { hi |= (s[i] as u64) << (((7usize - i) * 8) as u64); }
+        else { lo |= (s[i] as u64) << (((15usize - i) * 8) as u64); }
+    }
+    return Field { hi: hi, lo: lo };
+}
+fn product(acc: Field, x: Field, h: Field) -> Field {
+    var a = h.hi; var b = h.lo;
+    var y = 0u64; var z = 0u64;
+    let words = [x.hi ^ acc.hi, x.lo ^ acc.lo];
+    for j in 0usize..2usize {
+        var w = words[j];
+        for i in 0usize..64usize {
+            let mask = 0u64 -% (w >> 63);
+            y ^= a & mask; z ^= b & mask;
+            let red = (0u64 -% (b & 1)) & 0xe100000000000000u64;
+            b = (b >> 1) | (a << 63);
+            a = (a >> 1) ^ red;
+            w = w << 1;
+        }
+    }
+    return Field { hi: y, lo: z };
+}
+fn absorb(acc: Field, data: Slice[u8], h: Field) -> Field {
+    var y = acc;
+    var p = 0usize;
+    while p < data.len() {
+        let end = if data.len() - p < 16 { data.len() } else { p + 16 };
+        y = product(y, field(data[p..end]), h); p = end;
+    }
+    return y;
+}
+fn auth(c: Cipher, first: [u8; 16], aad: Slice[u8], ct: Slice[u8]) -> [u8; 16] {
+    let zero = [0u8; 16];
+    let h = field(c.block(zero, false)[..]);
+    let a = absorb(Field { hi: 0, lo: 0 }, aad, h);
+    let lengths = Field { hi: aad.len() as u64 * 8, lo: ct.len() as u64 * 8 };
+    let y = product(absorb(a, ct, h), lengths, h);
+    var tag = c.block(first, false);
+    for i in 0usize..8usize {
+        let shift = ((7usize - i) * 8) as u64;
+        tag[i] ^= ((y.hi >> shift) & 255) as u8;
+        tag[i + 8] ^= ((y.lo >> shift) & 255) as u8;
+    }
+    return tag;
+}
+pub fn gcm(c: Cipher, decrypt: bool, input: Slice[u8], nonce: Slice[u8], aad: Slice[u8], tag: MutSlice[u8], out: MutSlice[u8]) -> u32 {
+    if nonce.len() != 12 || tag.len() != 16 { return INVALID; }
+    var first = [0u8; 16];
+    for i in 0usize..12usize { first[i] = nonce[i]; }
+    first[15] = 1;
+    if decrypt {
+        let wanted = auth(c, first, aad, input);
+        var diff = 0u8;
+        for i in 0usize..16usize { diff |= tag[i] ^ wanted[i]; }
+        if diff != 0 { return AUTH; }
+    }
+    if out.len() < input.len() { return SMALL; }
+    var counter = first;
+    var p = 0usize;
+    while p < input.len() {
+        let count = p / 16 + 2;
+        for j in 0usize..4usize { counter[15 - j] = ((count >> (8 * j)) & 255) as u8; }
+        let stream = c.block(counter, false);
+        for j in 0usize..16usize {
+            if p == input.len() { break; }
+            out[p] = input[p] ^ stream[j]; p += 1;
+        }
+    }
+    if !decrypt {
+        let mac = auth(c, first, aad, out[..input.len()]);
+        for i in 0usize..16usize { tag[i] = mac[i]; }
+    }
+    return 0;
+}
+pub struct Secret { pub mode: u32, pub cipher: Cipher }
+impl Secret {
+    pub fn required(self, decrypt: bool, padded: bool, n: usize) -> WcryResult {
+        if n > 67108864 { return fail(INVALID); }
+        if decrypt || self.mode == GCM { return result(n, 0); }
+        if padded { return result(n + 16 - n % 16, 0); }
+        if n % 16 != 0 { return fail(INVALID); }
+        return result(n, 0);
+    }
+    pub fn apply(self, decrypt: bool, padded: bool, query: bool, data: Slice[u8], iv: MutSlice[u8], nonce: Slice[u8], aad: Slice[u8], tag: MutSlice[u8], out: MutSlice[u8]) -> WcryResult {
+        let n = data.len();
+        let required = self.required(decrypt, padded, n);
+        if required.error != 0 || query { return required; }
+        let pad = required.value as usize - n;
+        if !decrypt && out.len() < n + pad { return result(n + pad, SMALL); }
+        if self.mode == GCM {
+            if aad.len() > 16777216 { return fail(INVALID); }
+            let code = gcm(self.cipher, decrypt, data, nonce, aad, tag, out);
+            if code == SMALL { return result(n, SMALL); }
+            if code != 0 { return fail(code); }
+            return result(n, 0);
+        }
+        if decrypt && (n % 16 != 0 || (padded && n == 0)) { return fail(INVALID); }
+        let cbc = self.mode == CBC;
+        var prev = [0u8; 16];
+        if cbc && iv.len() != 0 {
+            if iv.len() < 16 { return fail(INVALID); }
+            for i in 0usize..16usize { prev[i] = iv[i]; }
+        }
+        // Check the final block first so a bad pad never exposes partial plaintext.
+        var length = n + pad;
+        if decrypt && padded {
+            var last = [0u8; 16];
+            for i in 0usize..16usize { last[i] = data[n - 16 + i]; }
+            last = self.cipher.block(last, true);
+            if cbc {
+                for i in 0usize..16usize { last[i] ^= if n == 16 { prev[i] } else { data[n - 32 + i] }; }
+            }
+            let count = last[15] as usize;
+            var diff = 0u8;
+            for i in 0usize..16usize {
+                let active = ((i -% count) >> 63) as u8;
+                diff |= (last[15 - i] ^ last[15]) & (0u8 -% active);
+            }
+            if count == 0 || count > 16 || diff != 0 { return fail(INVALID); }
+            length -= count;
+        }
+        if out.len() < length {
+            if cbc && iv.len() != 0 && n != 0 { for i in 0usize..16usize { iv[i] = data[n - 16 + i]; } }
+            return result(length, SMALL);
+        }
+        var pos = 0usize;
+        while pos < n + pad {
+            var b = [0u8; 16];
+            for i in 0usize..16usize {
+                b[i] = if pos + i < n { data[pos + i] } else { pad as u8 };
+                if cbc && !decrypt { b[i] ^= prev[i]; }
+            }
+            var block = self.cipher.block(b, decrypt);
+            if cbc {
+                if decrypt {
+                    for i in 0usize..16usize { block[i] ^= prev[i]; }
+                    prev = b;
+                } else { prev = block; }
+            }
+            for i in 0usize..16usize { if pos + i < length { out[pos + i] = block[i]; } }
+            pos += 16;
+        }
+        if cbc && iv.len() != 0 { for i in 0usize..16usize { iv[i] = prev[i]; } }
+        return result(length, 0);
+    }
+}

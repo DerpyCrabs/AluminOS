@@ -1,0 +1,446 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+import model.{ WpsResult, ok, pair, fail, ARG, OOM, NONE, BAD };
+import records.{ grow };
+
+fn prefix(s: Slice[u8], p: Slice[u8]) -> bool {
+    return s.len() >= p.len() && slice_eq_ascii_ci(s[..p.len()], p);
+}
+
+fn system(dll: Slice[u8]) -> bool {
+    var start = 0usize;
+    var end = dll.len();
+    for i in 0usize..end {
+        if dll[i] == 47 || dll[i] == 92 { start = i + 1; }
+    }
+    if end >= start + 4 && (slice_eq_ascii_ci(dll[end - 4..], ".dll") || slice_eq_ascii_ci(dll[end - 4..],
+        ".drv")) { end -= 4; }
+    let s = dll[start..end];
+    if prefix(s, "api-ms-win-core-localregistry-") || prefix(s, "api-ms-win-core-registry-") || prefix(s,
+        "api-ms-win-core-version-") || prefix(s, "api-ms-win-core-com-") || prefix(s,
+        "api-ms-win-core-winrt-") { return false; }
+    return slice_eq_ascii_ci(s, "kernel32") || slice_eq_ascii_ci(s, "kernelbase") || prefix(s,
+        "api-ms-win-core-") || prefix(s, "api-ms-win-appmodel-runtime-") || prefix(s, "api-ms-win-downlevel-kernel32-");
+}
+
+fn api_number(dll: Slice[u8], s: Slice[u8]) -> u32 {
+    if !system(dll) { return 0; }
+    if slice_eq(s, "ExitProcess") { return 1; }
+    if slice_eq(s, "ExitThread") { return 2; }
+    if slice_eq(s, "GetLastError") { return 3; }
+    if slice_eq(s, "SetLastError") { return 4; }
+    if slice_eq(s, "GetCurrentThreadId") { return 5; }
+    if slice_eq(s, "GetCurrentProcessId") { return 6; }
+    if slice_eq(s, "GetCurrentThread") { return 7; }
+    if slice_eq(s, "GetCurrentProcess") { return 8; }
+    if slice_eq(s, "GetCommandLineA") { return 9; }
+    if slice_eq(s, "GetCommandLineW") { return 10; }
+    if slice_eq(s, "GetTickCount") { return 11; }
+    if slice_eq(s, "GetTickCount64") { return 12; }
+    if slice_eq(s, "QueryPerformanceCounter") { return 13; }
+    if slice_eq(s, "QueryPerformanceFrequency") { return 14; }
+    return 0;
+}
+
+fn put(dst: MutSlice[u8], i: usize, v: u64, n: usize) {
+    for j in 0usize..n { dst[i + j] = (v >> ((j * 8) as u32)) as u8; }
+}
+
+linear struct Symbol { name: Vec[u8], ordinal: u32, rva: u64, forward: Vec[u8] }
+
+impl Symbol {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Symbol { name, ordinal: _, rva: _, forward } = move self;
+        (move name).dispose();
+        (move forward).dispose();
+    }
+}
+
+linear struct Module {
+    name: Vec[u8], offset: u64, size: u64, headers: u64, tls: u64, storage: u64, entry: u64, pages: Vec[u8], deps: Vec[usize],
+    calls: Vec[u64], symbols: LinearVec[Symbol],
+}
+
+impl Module {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Module { name, offset: _, size: _, headers: _, tls: _, storage: _, entry: _, pages, deps, calls, symbols } = move self;
+        (move name).dispose();
+        (move pages).dispose();
+        (move deps).dispose();
+        (move calls).dispose();
+        (move symbols).dispose();
+    }
+
+    fn executable(self, rva: u64) -> bool { return rva < self.size && self.pages.as_slice()[(rva / 4096) as usize] == 5; }
+}
+
+pub linear struct Image {
+    pub pid: u32, base: u64, end: u64, tls: u64, ansi: u64, wide: u64, length: u64,
+    files: LinearVec[Module], gates: Vec[u32], order: Vec[usize],
+}
+
+impl Image {
+
+    pub fn new(pid: u32, base: u64) -> Image {
+        return Image {
+            pid: pid, base: base, end: 0, tls: 0, ansi: 0, wide: 0, length: 0, files: LinearVec::[Module].new(),
+            gates: Vec::[u32].new(), order: Vec::[usize].new()
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Image { pid: _, base: _, end: _, tls: _, ansi: _, wide: _, length: _, files, gates, order } = move self;
+        (move files).dispose();
+        (move gates).dispose();
+        (move order).dispose();
+    }
+
+    fn index(self, dll: Slice[u8]) -> usize {
+        if dll.len() == 0 { return NONE; }
+        for i in 0usize..self.files.len() {
+            let m = self.files.at[i];
+            let n = m.name.as_slice();
+            if slice_eq_ascii_ci(n, dll) || (n.len() >= 4 && slice_eq(n[n.len() - 4..],
+                ".dll") && slice_eq_ascii_ci(n[..n.len() - 4], dll)) { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn add(inout self, name: Slice[u8], dll: bool, size: u64, tls: u64, entry: u64,
+        headers: u64) -> WpsResult can(Alloc) {
+        if self.length != 0 || self.gates.len() != 0 || dll != (self.files.len() != 0) || size == 0 || size > 536870912 || tls > 16777216 || entry >= size || headers > size || self.index(name) != NONE { return fail(193); }
+        let off = (self.end + 65535) & ~65535u64;
+        let end = (off + size + 4095) & ~4095u64;
+        let total = self.tls + ((tls + 15) & ~15u64);
+        if end > 536870912 || total > 16777216 { return fail(193); }
+        var pages = Vec::[u8].new();
+        if !grow(inout pages, ((end - off) / 4096) as usize) {
+            (move pages).dispose();
+            return fail(OOM);
+        }
+        for i in 0usize..((headers + 4095) / 4096) as usize { pages.as_mut_slice()[i] = 1; }
+        var n = Vec::[u8].new();
+        try n.extend_from_slice(name) else |e| {
+            (move pages).dispose();
+            (move n).dispose();
+            return fail(OOM);
+        }
+        let offset = self.tls;
+        try self.files.push_or_dispose(Module {
+                name: move n, offset: off, size: size, headers: headers, tls: offset, storage: tls, entry: entry, pages: move pages,
+                deps: Vec::[usize].new(), calls: Vec::[u64].new(), symbols: LinearVec::[Symbol].new()
+            }) else |e| return fail(OOM);
+        self.end = end;
+        self.tls = total;
+        return pair(self.base + off, offset);
+    }
+
+    pub fn protect(inout self, index: usize, start: u64, n: u64, mode: u32) -> WpsResult {
+        if self.length != 0 || index >= self.files.len() { return fail(ARG); }
+        if mode == 7 { return fail(50); }
+        if mode != 1 && mode != 3 && mode != 5 { return fail(ARG); }
+        let m = inout self.files.at[index];
+        if start > m.size || n > m.size - start { return fail(193); }
+        if n == 0 { return ok(0); }
+        let lo = (start / 4096) as usize;
+        let hi = ((start + n + 4095) / 4096) as usize;
+        for i in lo..hi {
+            let b = m.pages.as_slice()[i];
+            if b != 0 && b != mode as u8 { return fail(193); }
+        }
+        for i in lo..hi { m.pages.as_mut_slice()[i] = mode as u8; }
+        return ok(1);
+    }
+
+    pub fn define(inout self, index: usize, name: Slice[u8], ordinal: u32, rva: u64,
+        forward: Slice[u8]) -> WpsResult can(Alloc) {
+        if index >= self.files.len() || (forward.len() == 0 && (rva == 0 || rva >= self.files.at[index].size)) { return fail(193); }
+        var n = Vec::[u8].new();
+        var f = Vec::[u8].new();
+        try n.extend_from_slice(name) else |e| {
+            (move n).dispose();
+            (move f).dispose();
+            return fail(OOM);
+        }
+        try f.extend_from_slice(forward) else |e| {
+            (move n).dispose();
+            (move f).dispose();
+            return fail(OOM);
+        }
+        try self.files.at[index].symbols.push_or_dispose(Symbol { name: move n, ordinal: ordinal, rva: rva,
+                forward: move f }) else |e| return fail(OOM);
+        return ok(1);
+    }
+
+    fn symbol(self, dll: Slice[u8], name: Slice[u8], ordinal: u32, depth: u32) -> WpsResult {
+        if depth >= 16 { return fail(127); }
+        let k = self.index(dll);
+        if k == NONE {
+            let api = api_number(dll, name);
+            if api == 0 { return fail(127); }
+            return pair(0, api as u64);
+        }
+        let m = self.files.at[k];
+        for i in 0usize..m.symbols.len() {
+            let s = m.symbols.at[i];
+            if name.len() == 0 {
+                if ordinal != s.ordinal { continue; }
+            } else if !slice_eq(name, s.name.as_slice()) { continue; }
+            let f = s.forward.as_slice();
+            if f.len() == 0 { return ok(self.base + m.offset + s.rva); }
+            var sep = f.len();
+            while sep > 0 && f[sep - 1] != 46 { sep -= 1; }
+            if sep == 0 || sep == f.len() { return fail(127); }
+            if f[sep] != 35 { return self.symbol(f[..sep - 1], f[sep..], 0, depth + 1); }
+            var ord = 0u32;
+            if sep + 1 == f.len() { return fail(127); }
+            for j in sep + 1..f.len() {
+                if f[j] < 48 || f[j] > 57 { return fail(127); }
+                ord = ord * 10 + ((f[j] - 48) as u32);
+                if ord > 65535 { return fail(127); }
+            }
+            return self.symbol(f[..sep - 1], "", ord, depth + 1);
+        }
+        return fail(127);
+    }
+
+    pub fn bind(inout self, from: usize, dll: Slice[u8], name: Slice[u8], ordinal: u32) -> WpsResult can(Alloc) {
+        if from >= self.files.len() || self.length != 0 { return fail(ARG); }
+        let result = self.symbol(dll, name, ordinal, 0);
+        if result.error != 0 { return result; }
+        let k = self.index(dll);
+        if k != NONE { try self.files.at[from].deps.push(k) else |e| return fail(OOM); }
+        if result.value != 0 { return result; }
+        let api = result.extra as u32;
+        for i in 0usize..self.gates.len() {
+            if self.gates.as_slice()[i] == api { return pair(self.base + self.end + 4 * (i as u64), api as u64); }
+        }
+        let address = self.base + self.end + 4 * (self.gates.len() as u64);
+        try self.gates.push(api) else |e| return fail(OOM);
+        return pair(address, api as u64);
+    }
+
+    pub fn callback(inout self, index: usize, rva: u64) -> WpsResult can(Alloc) {
+        if index >= self.files.len() || !self.files.at[index].executable(rva) { return fail(193); }
+        try self.files.at[index].calls.push(rva) else |e| return fail(OOM);
+        return ok(1);
+    }
+
+    pub fn decode(self, rip: u64) -> WpsResult {
+        let gate = self.base + self.end;
+        if rip < gate || ((rip - gate) & 3) != 0 { return fail(0xc000001d); }
+        let k = ((rip - gate) / 4) as usize;
+        if k >= self.gates.len() { return fail(0xc000001d); }
+        return pair(self.gates.as_slice()[k] as u64, rip + 2);
+    }
+
+    fn visit(inout self, k: usize, seen: MutSlice[u8]) -> bool can(Alloc) {
+        if seen[k] != 0 { return true; }
+        seen[k] = 1;
+        let count = self.files.at[k].deps.len();
+        for j in 0usize..count {
+            let dep = self.files.at[k].deps.as_slice()[j];
+            if !self.visit(dep, seen) { return false; }
+        }
+        try self.order.push(k) else |e| return false;
+        return true;
+    }
+
+    fn vector_size(self) -> u64 { return (((self.files.len() as u64) * 8 + 4095) & ~4095u64); }
+
+    pub fn layout(inout self, ansi: u64, units: u64) -> WpsResult can(Alloc) {
+        if self.end == 0 || ansi > 131072 || units > 131072 { return fail(193); }
+        var seen = Vec::[u8].new();
+        self.order.clear();
+        let valid = grow(inout seen, self.files.len()) && self.visit(0, seen.as_mut_slice());
+        (move seen).dispose();
+        if !valid { return fail(OOM); }
+        for i in 0usize..self.order.len() {
+            let m = self.files.at[self.order.as_slice()[i]];
+            if m.entry != 0 && !m.executable(m.entry) { return fail(193); }
+        }
+        self.ansi = self.end + 16384 + self.vector_size() + self.tls;
+        self.wide = (self.ansi + ansi + 2) & ~1u64;
+        let guard = (self.wide + 2 * (units + 1) + 4095) & ~4095u64;
+        self.length = guard + 4096 + 1048576;
+        return pair(self.length, self.base + self.end + 4096);
+    }
+
+    pub fn next(self, index: usize, out: MutSlice[u64]) -> WpsResult {
+        if self.length == 0 || out.len() < 5 { return fail(ARG); }
+        var n = index;
+        out[0] = self.base + self.length - 40;
+        out[1] = self.base + self.end + 8192;
+        out[2] = 0;
+        out[3] = 0;
+        out[4] = 0;
+        for i in 0usize..self.order.len() {
+            let k = self.order.as_slice()[i];
+            let m = self.files.at[k];
+            let count = m.calls.len() + (if k != 0 && m.entry != 0 { 1usize } else { 0usize });
+            if n < count {
+                out[2] = self.base + m.offset;
+                out[3] = 1;
+                out[4] = self.base + self.end + 4096;
+                if n < m.calls.len() { return pair(out[2] + m.calls.as_slice()[n], 1); }
+                return pair(out[2] + m.entry, 2);
+            }
+            n -= count;
+        }
+        if n != 0 { return fail(18); }
+        return ok(self.base + self.files.at[0].entry);
+    }
+
+    // Check every span and fixup before modifying the private window.
+    pub fn map(self, index: usize, preferred: u64, dynamic: bool, file: Slice[u8],
+        sections: Slice[u32], reloc: Slice[u32], iat: Slice[u64], dst: MutSlice[u8]) -> WpsResult {
+        if index >= self.files.len() || self.length == 0 { return fail(193); }
+        if dst.len() < self.length as usize { return fail(122); }
+        let m = self.files.at[index];
+        let address = self.base + m.offset;
+        if preferred != address && reloc.len() == 0 && !dynamic { return fail(50); }
+        if sections.len() % 4 != 0 || iat.len() % 2 != 0 || m.headers > file.len() as u64 { return fail(193); }
+        for i in 0usize..(sections.len() / 4) {
+            let at = sections[i * 4] as u64;
+            let virt = sections[i * 4 + 1] as u64;
+            let raw = sections[i * 4 + 2] as u64;
+            let n = sections[i * 4 + 3] as u64;
+            let end = at + (if virt > n { virt } else { n });
+            if at < m.headers || end > m.size || (n != 0 && raw + n > file.len() as u64) { return fail(193); }
+            for j in 0usize..i {
+                let other = sections[j * 4] as u64;
+                let v = sections[j * 4 + 1] as u64;
+                let b = sections[j * 4 + 3] as u64;
+                if other < end && at < other + (if v > b { v } else { b }) { return fail(193); }
+            }
+        }
+        for i in 0usize..reloc.len() {
+            if (reloc[i] as u64) + 8 > m.size { return fail(193); }
+        }
+        for i in 0usize..(iat.len() / 2) {
+            let ptr = iat[i * 2 + 1];
+            if m.size < 8 || iat[i * 2] > m.size - 8 || ptr < self.base { return fail(193); }
+            let off = ptr - self.base;
+            if off >= self.end && self.decode(ptr).error != 0 { return fail(193); }
+        }
+        let base = m.offset as usize;
+        for i in 0usize..(m.headers as usize) { dst[base + i] = file[i]; }
+        for i in (m.headers as usize)..(m.size as usize) { dst[base + i] = 0; }
+        for i in 0usize..(sections.len() / 4) {
+            let at = base + (sections[i * 4] as usize);
+            let start = sections[i * 4 + 2] as usize;
+            for j in 0usize..(sections[i * 4 + 3] as usize) { dst[at + j] = file[start + j]; }
+        }
+        for i in 0usize..reloc.len() {
+            let pos = base + (reloc[i] as usize);
+            var prior = 0u64;
+            for j in 0usize..8usize { prior |= (dst[pos + j] as u64) << ((j * 8) as u32); }
+            put(dst, pos, (prior -% preferred) +% address, 8);
+        }
+        for i in 0usize..(iat.len() / 2) {
+            put(dst, base + (iat[i * 2] as usize), iat[i * 2 + 1], 8);
+        }
+        return pair(address, m.size);
+    }
+
+    pub fn install_tls(self, index: usize, slot: u64, template: Slice[u8], zero: u64,
+        dst: MutSlice[u8]) -> WpsResult {
+        if index >= self.files.len() || self.length == 0 || slot < self.base { return fail(193); }
+        if dst.len() < self.length as usize { return fail(122); }
+        let m = self.files.at[index];
+        let offset = slot - self.base;
+        if offset < m.offset || offset - m.offset > m.size || m.size - (offset - m.offset) < 4 { return fail(193); }
+        if !self.writable_page(offset) || !self.writable_page(offset + 3) { return fail(193); }
+        if zero > m.storage || m.storage - zero != template.len() as u64 { return fail(193); }
+        let vector = self.end + 16384;
+        let pos = vector + self.vector_size() + m.tls;
+        put(dst, offset as usize, index as u64, 4);
+        for i in 0usize..template.len() { dst[(pos as usize) + i] = template[i]; }
+        for i in template.len()..(m.storage as usize) { dst[(pos as usize) + i] = 0; }
+        put(dst, (vector as usize) + index * 8, self.base + pos, 8);
+        return pair(self.base + pos, m.storage);
+    }
+
+    pub fn returned(self, index: usize, rip: u64, rax: u64, out: MutSlice[u64]) -> WpsResult {
+        if rip != self.base + self.end + 4092 { return fail(0xc000001d); }
+        let previous = self.next(index, out);
+        if previous.error != 0 { return previous; }
+        if previous.extra == 0 { return WpsResult { value: rax & 0xffffffff, flags: 1, ..default }; }
+        if previous.extra == 2 && (rax & 0xffffffff) == 0 { return fail(0xc0000142); }
+        return self.next(index + 1, out);
+    }
+
+    pub fn emit(self, tid: u64, cmd: Slice[u8], wide: Slice[u16], dst: MutSlice[u8], pages: MutSlice[u8]) -> WpsResult {
+        if self.length == 0 || dst.len() < self.length as usize || pages.len() < (self.length / 4096) as usize { return fail(122); }
+        let gate = self.end as usize;
+        let peb = gate + 4096;
+        let teb = peb + 4096;
+        let vector = teb + 8192;
+        let top = self.length as usize;
+        if cmd.len() + 1 > (self.wide - self.ansi) as usize || wide.len() + 1 > ((top - 1052672) - (self.wide as usize)) / 2 { return fail(ARG); }
+        for i in 0usize..(top / 4096) {
+            pages[i] = if i < gate / 4096 { 0u8 } else if i == gate / 4096 { 5u8 } else { 3u8 };
+        }
+        pages[(top - 1052672) / 4096] = 0;
+        for i in 0usize..self.files.len() {
+            let m = self.files.at[i];
+            for j in 0usize..m.pages.len() { pages[(m.offset / 4096) as usize + j] = m.pages.as_slice()[j]; }
+            if m.storage != 0 { put(dst, vector + i * 8, self.base + self.end + 16384 + self.vector_size() + m.tls, 8); }
+        }
+        for i in 0usize..self.gates.len() { put(dst, gate + 4 * i, 0xccc30b0f, 4); }
+        put(dst, peb - 4, 0xcccc0b0f, 4);
+        put(dst, peb + 16, self.base, 8);
+        put(dst, teb, u64.MAX, 8);
+        put(dst, teb + 8, self.base + self.length, 8);
+        put(dst, teb + 16, self.base + self.length - 1048576, 8);
+        let gs = self.base + (teb as u64);
+        put(dst, teb + 48, gs, 8);
+        put(dst, teb + 64, self.pid as u64, 8);
+        put(dst, teb + 72, tid, 8);
+        put(dst, teb + 88, self.base + (vector as u64), 8);
+        put(dst, teb + 96, self.base + (peb as u64), 8);
+        for i in 0usize..cmd.len() { dst[(self.ansi as usize) + i] = cmd[i]; }
+        dst[(self.ansi as usize) + cmd.len()] = 0;
+        for i in 0usize..wide.len() { put(dst, (self.wide as usize) + 2 * i, wide[i] as u64, 2); }
+        put(dst,
+            (self.wide as usize) + wide.len() * 2, 0, 2);
+        put(dst, top - 40, self.base + (peb as u64) - 4, 8);
+        return pair(gs, self.base + self.length - 40);
+    }
+
+    fn writable_page(self, offset: u64) -> bool {
+        if offset >= self.end {
+            return offset >= self.end + 4096 && offset < self.length && (offset < self.length - 1052672 || offset >= self.length - 1048576);
+        }
+        for i in 0usize..self.files.len() {
+            let m = self.files.at[i];
+            if offset >= m.offset && offset < m.offset + m.size { return m.pages.as_slice()[((offset - m.offset) / 4096) as usize] == 3; }
+        }
+        return false;
+    }
+
+    pub fn invoke(self, rip: u64, tid: u64, arg: u64, now: u64, last: u32, writable: bool) -> WpsResult {
+        let r = self.decode(rip);
+        if r.error != 0 { return r; }
+        let a = r.value;
+        if a <= 2 {
+            return WpsResult { value: arg & 0xffffffff, flags: 1, ..default };
+        }
+        if a == 3 { return ok(last as u64); }
+        if a == 4 {
+            return WpsResult { extra: arg & 0xffffffff, flags: 2, ..default };
+        }
+        if a == 5 { return ok(tid); }
+        if a == 6 { return ok(self.pid as u64); }
+        if a == 7 { return ok(u64.MAX - 1); }
+        if a == 8 { return ok(u64.MAX); }
+        if a == 9 { return ok(self.base + self.ansi); }
+        if a == 10 { return ok(self.base + self.wide); }
+        if a == 11 { return ok((now / 1000000) & 0xffffffff); }
+        if a == 12 { return ok(now / 1000000); }
+        if !writable || arg < self.base || self.length < 8 || arg - self.base > self.length - 8 || !self.writable_page(arg - self.base) || !self.writable_page(arg - self.base + 7) { return fail(0xc0000005); }
+        return WpsResult { value: 1, extra: if a == 13 { now } else { 1000000000u64 }, flags: 3, ..default };
+    }
+}

@@ -1,0 +1,889 @@
+import c_abi.{ lpt_fs_access, lpt_restrict_fs, lpt_seccomp_check, lpt_seccomp_install, lpt_list_tids, lpt_setpgid, lpt_getpgid, lpt_setsid, lpt_getsid, lpt_prctl_task, lpt_vfork_save, lpt_vfork_restore, lpt_exec_environ, lpt_sysinfo, lpt_signalfd_flags, lpt_exec_frame, lpt_clone_frame, lpt_getcpu, lpt_enter, lpt_futex_wake_pair, lpt_shutdown, lpt_normalize, lpt_launch, lpt_clone_prepare, lpt_lookup, lpt_waitid, lpt_prctl, lpt_affinity, lpt_deadline, lpt_futex_shard, lpt_futex_domain, lpt_futex_command, lpt_futex_wait, lpt_futex_wake, lpt_futex_requeue, lpt_futex_wake_op, lpt_futex_cancel, lpt_take_wake, lpt_process_info, lpt_thread_info, lpt_trace, lpt_clone_commit, lpt_clone_publish, lpt_worker_claim, lpt_worker_idle, lpt_worker_leave, lpt_worker_drain, lpt_worker_take, lpt_vfork_resume, lpt_exec_begin, lpt_exec_finish, lpt_detach, lpt_retire, lpt_complete, lpt_exit_group, lpt_exiting, lpt_drain, lpt_wait4, lpt_sigaction, lpt_sigprocmask, lpt_kill, lpt_interrupted, lpt_control, lpt_park, lpt_finish_wait };
+import slots.{ Context };
+import family.{ Family };
+
+fn root() -> i32 can(Alloc, Panic, LockLevel <= 1) {
+    lpt_shutdown();
+    let pid = lpt_launch(22, 0x1000000, 0x10000, 0x20000, 88, 1);
+    assert_eq(pid, 1001i64);
+    return pid as i32;
+}
+fn spawn(tid: i32, flags: u64, sp: u64) -> i32 can(Alloc, Panic, LockLevel <= 1) {
+    var plan = [0u64; 12];
+    let args = [flags, sp, 0x7000u64, 0x8000u64, 0x9000u64];
+    let child = lpt_clone_prepare(tid, 62, 56, args[..], 0, 0x1ff00, plan.as_mut_slice()) as i32;
+    assert(child > 1);
+    assert_eq(lpt_clone_commit(child, true, 0, 0x30000, 0x40000), child as i64);
+    assert_eq(lpt_worker_claim(plan[0], 0, 0), -11i64);
+    assert_eq(lpt_clone_publish(child), 0i64);
+    assert_eq(lpt_worker_claim(plan[0], 23, 0x2000000), child as i64);
+    return child;
+}
+fn retire(tid: i32, code: i32) -> i64 can(Alloc, Panic, LockLevel <= 1) {
+    var out = [0u64; 3];
+    assert_eq(lpt_detach(tid, out.as_mut_slice()), 0i64);
+    return lpt_retire(tid, code);
+}
+fn exec_child(pid: i32, child: i32) can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(lpt_exec_begin(child), 0i64);
+    assert_eq(lpt_exec_finish(child, 0, 99, 0x30000, 0x40000, 2), 0i64);
+    assert_eq(lpt_vfork_resume(pid, child), child as i64);
+}
+@test
+fn arch_numbers() can(Panic) {
+    assert_eq(lpt_normalize(62, 56), 56i64);
+    // Indexed by the raw AArch64 number. Gaps must stay ENOSYS.
+    let expected = [
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, 79, -38, 290,
+        291, 233, 281, 32, 292, 72, 294, 254, 255, 16,
+        -38, -38, 73, -38, 258, 263, 266, 265, 264, -38,
+        -38, -38, -38, 137, 138, 76, 77, 285, 269, 80,
+        81, -38, 91, 268, 260, 93, 257, 3, -38, 293,
+        -38, 217, 8, 0, 1, 19, 20, 17, 18, 295,
+        296, 40, 270, 271, 289, -38, 275, -38, 267, 262,
+        5, 162, 74, 75, -38, 283, 286, 287, 280, -38,
+        -38, -38, -38, 60, 231, 247, 218, -38, 202, 273,
+        274, 35, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, 228, 229, 230, -38, -38, -38, -38,
+        145, 143, 203, 204, 24, 146, 147, -38, -38, 62,
+        200, 234, 131, 130, 13, 14, 127, 128, -38, 15,
+        141, 140, -38, -38, 106, -38, 105, -38, 118, -38,
+        120, -38, -38, 100, 109, 121, 124, 112, 115, -38,
+        63, -38, -38, 97, 160, 98, 95, 157, 309, 96,
+        -38, -38, 39, 110, 102, 107, 104, 108, 186, 99,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, 41, 53,
+        49, 50, 43, 42, 51, 52, 44, 45, 54, 55,
+        48, 46, 47, 187, 12, 11, 25, -38, -38, -38,
+        56, 59, 9, 221, -38, -38, 10, 26, 149, 150,
+        -38, -38, 27, 28, -38, -38, -38, -38, -38, -38,
+        -38, -38, 288, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        61, 302, -38, -38, -38, -38, -38, 306, -38, -38,
+        -38, -38, -38, -38, -38, -38, 316, 317, 318, 319,
+        -38, -38, -38, -38, -38, 326, 327, 328, -38, -38,
+        -38, 332, -38, 334, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, -38, -38, -38, -38, -38, -38,
+        -38, -38, -38, -38, 424, 425, 426, 427, -38, -38,
+        -38, -38, -38, -38, -38, 435, 436, 437, -38, 439,
+        -38, 441, -38, -38, 444, 445, 446,
+    ];
+    for i in 0usize..expected.len() { assert_eq(lpt_normalize(183, i as u64), expected[i] as i64); }
+    assert_eq(lpt_normalize(183, u64.MAX), -38i64);
+    assert_eq(lpt_normalize(62, 260), -38i64);
+    assert_eq(lpt_normalize(0, 435), -38i64);
+}
+@test
+fn clone_validation() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var plan = [0u64; 12];
+    var a = [0u64; 11];
+    a[0] = 0x10000;
+    assert_eq(lpt_clone_prepare(pid, 62, 435, a[..], 63, 0, plan.as_mut_slice()), -22i64);
+    assert_eq(lpt_clone_prepare(pid, 62, 435, a[..8], 64, 0, plan.as_mut_slice()), -14i64);
+    assert_eq(lpt_clone_prepare(pid, 62, 435, a[..], 88, 0, plan.as_mut_slice()), -38i64);
+    a[0] = 0x290100; a[2] = 0x5000; a[5] = 0x30000; a[7] = 0x1000;
+    assert_eq(lpt_clone_prepare(pid, 62, 435, a[..], 88, 0, plan.as_mut_slice()), -38i64);
+    a[6] = 0x8000;
+    let tid = lpt_clone_prepare(pid, 183, 435, a[..], 64, 0, plan.as_mut_slice()) as i32;
+    assert_eq(plan[2], 0x38000u64);
+    assert_eq(lpt_clone_commit(tid, true, 0, 0, 0), tid as i64);
+    assert_eq(lpt_clone_publish(tid), 0i64);
+    assert_eq(lpt_worker_take(), plan[0] as i64);
+    assert_eq(lpt_worker_claim(plan[0], 31, 0x2000000), tid as i64);
+    var out = [0u64; 18];
+    assert_eq(lpt_thread_info(tid, out.as_mut_slice()), 0i64);
+    assert(out[2] == 0x1000 && out[5] == 0x30000 && out[6] == 0x38000 && out[7] == 0x5000);
+    assert_eq(lpt_exec_begin(tid), -11i64);
+}
+@test
+fn arm_clone_rollback_worker_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var plan = [0u64; 12];
+    let args = [0x1390100u64, 0x40000u64, 0x5000u64, 0x6000u64, 0x7000u64];
+    let first = lpt_clone_prepare(pid, 183, 220, args[..], 0, 0, plan.as_mut_slice()) as i32;
+    assert(plan[1] == 1 && plan[3] == 0x5000 && plan[4] == 0x7000);
+    assert_eq(lpt_clone_commit(first, false, 0, 0, 0), -11i64);
+    let next = lpt_clone_prepare(pid, 183, 220, args[..], 0, 0, plan.as_mut_slice()) as i32;
+    let worker = plan[0];
+    assert_eq(lpt_clone_commit(next, true, -14, 0, 0), -14i64);
+    assert_eq(lpt_clone_publish(next), -3i64);
+    let tid = lpt_clone_prepare(pid, 183, 220, args[..], 0, 0, plan.as_mut_slice()) as i32;
+    assert(plan[0] == worker && plan[1] == 0);
+    assert_eq(lpt_worker_leave(worker), -11i64);
+    assert_eq(lpt_clone_commit(tid, false, 0, 0, 0), tid as i64);
+    assert_eq(lpt_clone_publish(tid), 0i64);
+    assert_eq(lpt_worker_claim(worker, 0, 0x2000000), tid as i64);
+    var out = [0u64; 18];
+    assert_eq(lpt_thread_info(tid, out.as_mut_slice()), 0i64);
+    assert(out[2] == 0x6000 && out[7] == 0x7000);
+    assert_eq(lpt_worker_idle(worker, true), -11i64);
+    assert_eq(retire(tid, 4), 0i64);
+    assert_eq(lpt_worker_idle(worker, true), 1i64);
+    assert_eq(lpt_worker_drain(), 1i64);
+    assert_eq(lpt_worker_take(), worker as i64);
+    assert_eq(lpt_worker_claim(worker, 0, 0), 0i64);
+    assert_eq(lpt_worker_leave(worker), 0i64);
+    assert_eq(lpt_worker_drain(), 0i64);
+}
+@test
+fn vfork_exec_retry_and_wait() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var out = [0u64; 18];
+    assert_eq(lpt_control(pid, 158, 0x1002, 0x5000, out.as_mut_slice()), 0i64);
+    let empty = [0u64; 1]; let child = lpt_clone_prepare(pid, 62, 58, empty[..], 0, 0x1ff00, out.as_mut_slice()) as i32;
+    assert(child > 0 && out[6] == 1 && out[7] == 0x1fe00 && out[8] == 512 && out[9] == 0x52d0);
+    let w = out[0];
+    assert_eq(lpt_lookup(0x5000, 0x1ff00, 0), 0u64);
+    assert_eq(lpt_clone_commit(child, true, 0, 0, 0), child as i64);
+    assert_eq(lpt_clone_publish(child), 0i64);
+    assert_eq(lpt_worker_claim(w, 11, 0x3000000), child as i64);
+    assert_eq(lpt_lookup(0x5000, 0x1ff00, 0), child as u64);
+    assert_eq(lpt_exec_begin(child), 0i64);
+    assert_eq(lpt_exec_finish(child, -2, 99, 0, 0, 0), -2i64);
+    assert_eq(lpt_vfork_resume(pid, child), -11i64);
+    exec_child(pid, child);
+    assert_eq(lpt_lookup(0x5000, 0x1ff00, 0), pid as u64);
+    assert_eq(lpt_process_info(child, out.as_mut_slice()), 0i64);
+    assert(out[8] == 99 && out[9] == 2 && out[10] == 0);
+    var status = [5u8; 4];
+    var usage = [7u8; 144];
+    assert_eq(lpt_wait4(pid, child, 1, status.as_mut_slice(), usage.as_mut_slice()), 0i64);
+    assert_eq(status[0], 5u8);
+    assert_eq(lpt_wait4(pid, child, 0, status.as_mut_slice(), usage.as_mut_slice()), -11i64);
+    assert_eq(retire(child, 263), 2i64);
+    assert_eq(lpt_wait4(pid, child, 1, status.as_mut_slice(), usage.as_mut_slice()), 0i64);
+    assert_eq(lpt_complete(child), pid as i64);
+    var bad = [0u8; 3];
+    assert_eq(lpt_wait4(pid, child, 0, bad.as_mut_slice(), usage.as_mut_slice()), -14i64);
+    assert_eq(lpt_wait4(pid, -1, 0, status.as_mut_slice(), usage.as_mut_slice()), child as i64);
+    assert(status[1] == 7 && usage[143] == 0);
+    assert_eq(lpt_wait4(pid, child, 0, status.as_mut_slice(), usage.as_mut_slice()), -10i64);
+}
+@test
+fn waitid_and_status() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let child = spawn(pid, 0x4111, 0x40000);
+    exec_child(pid, child);
+    var info = [7u8; 128];
+    var usage = [7u8; 144];
+    assert_eq(lpt_wait4(pid, 0, 1, info.as_mut_slice(), usage.as_mut_slice()), -22i64);
+    assert_eq(lpt_wait4(pid, -1, 2, info.as_mut_slice(), usage.as_mut_slice()), -22i64);
+    assert_eq(lpt_wait4(pid, -1, 0x40000000, info.as_mut_slice(), usage.as_mut_slice()), -22i64);
+    assert_eq(lpt_waitid(pid, 1, 0, 4, info.as_mut_slice(), usage.as_mut_slice()), -22i64);
+    assert_eq(lpt_waitid(pid, 0, 0, 1, info.as_mut_slice(), usage.as_mut_slice()), -22i64);
+    assert_eq(lpt_waitid(pid, 0, 0, 5, info.as_mut_slice(), usage.as_mut_slice()), 0i64);
+    assert(info[0] == 0 && info[127] == 0 && usage[0] == 7);
+    let sibling = spawn(child, 0x10100, 0x40000);
+    assert_eq(retire(child, 9), 0i64);
+    assert_eq(lpt_exit_group(child, 0), 0i64);
+    assert_eq(lpt_exit_group(child, 7), 0i64);
+    assert_eq(retire(sibling, 5), 2i64);
+    assert_eq(lpt_complete(child), pid as i64);
+    assert_eq(lpt_waitid(pid, 1, child, 4, info.as_mut_slice(), usage.as_mut_slice()), 0i64);
+    assert(info[0] == 17 && info[8] == 1 && info[16] == (child as u8) && info[20] == 232 && info[24] == 0);
+}
+@test
+fn adoption_and_drain() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let child = spawn(pid, 17, 0);
+    exec_child(pid, child);
+    let leaf = spawn(child, 17, 0);
+    exec_child(child, leaf);
+    assert_eq(retire(child, 2), 2i64);
+    assert_eq(lpt_complete(child), pid as i64);
+    var out = [0u64; 12];
+    assert_eq(lpt_process_info(leaf, out.as_mut_slice()), 0i64);
+    assert(out[0] == 1 && out[1] == pid as u64);
+    assert_eq(retire(pid, 6), 2i64);
+    assert_eq(lpt_complete(pid), 1i64);
+    assert_eq(lpt_drain(pid), 1i64);
+    assert_eq(lpt_exiting(leaf, out.as_mut_slice()), 1i64);
+    assert_eq(retire(leaf, 3), 2i64);
+    assert_eq(lpt_complete(leaf), 1i64);
+    assert_eq(lpt_drain(pid), 0i64);
+    assert_eq(lpt_process_info(leaf, out.as_mut_slice()), -3i64);
+    var status = [0u8; 4];
+    var usage = [0u8; 144];
+    assert_eq(lpt_wait4(1, pid, 0, status.as_mut_slice(), usage.as_mut_slice()), pid as i64);
+    assert_eq(status[1], 6u8);
+}
+@test
+fn slots_and_tls_release() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var out = [0u64; 18];
+    assert_eq(lpt_lookup(0, 0x10000, 1), 0xffffc0u64);
+    assert_eq(lpt_lookup(0, 0x16000, 2), 0xffffc0u64);
+    assert_eq(lpt_lookup(0, 2, 2), 0u64);
+    assert_eq(lpt_lookup(0, 0xffff80, 3), pid as u64);
+    let tid = spawn(pid, 0x90100, 0x40000);
+    assert_eq(lpt_lookup(0, 2, 0), 0u64);
+    assert_eq(lpt_lookup(0x9000, 2, 0), tid as u64);
+    assert_eq(lpt_lookup(0x9000, 0xffff80, 2), 0u64);
+    assert_eq(lpt_control(tid, 218, 0x8000, 0, out.as_mut_slice()), tid as i64);
+    assert_eq(lpt_control(tid, 273, 0x5000, 24, out.as_mut_slice()), 0i64);
+    assert_eq(lpt_control(tid, 274, 0, 0, out.as_mut_slice()), 0i64);
+    assert_eq(lpt_trace(tid, 202, 4), 0i64);
+    assert_eq(lpt_thread_info(tid, out.as_mut_slice()), 0i64);
+    assert(out[14] == 0x5000 && out[15] == 24 && out[9] == 202);
+    let ticket = lpt_futex_wait(pid, 0x8000, 128, 12, 12, 0);
+    assert_eq(lpt_detach(tid, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 0x8000u64);
+    assert_eq(lpt_lookup(0x9000, 0x40000, 0), pid as u64);
+    assert_eq(lpt_futex_wake(out[0], 1, 1, 0), 1i64);
+    assert_eq(lpt_finish_wait(pid, ticket as u64, true, false, false), 0i64);
+    assert_eq(lpt_retire(tid, 0), 0i64);
+    assert_eq(lpt_process_info(pid, out.as_mut_slice()), 0i64);
+    assert(out[7] == 1 && out[9] == 5);
+}
+@test
+fn futex_errors_and_deadlines() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    assert_eq(lpt_futex_wait(pid, 1, 9, 0, 0, 0), -22i64);
+    assert_eq(lpt_futex_wait(pid, 4097, 0, 0, 0, 0), -14i64);
+    assert_eq(lpt_futex_wait(pid, 4096, 128, 8, 7, 0), -11i64);
+    assert_eq(lpt_futex_wake(4096, 138, 1, 0), -22i64);
+    assert_eq(lpt_futex_requeue(1, 2, 4, 0, 1, 1, 1), -14i64);
+    assert_eq(lpt_futex_command(393), 9i64);
+    for cmd in 6u32..9u32 { assert_eq(lpt_futex_command(cmd), -38i64); }
+    assert_eq(lpt_futex_command(11), -38i64);
+    assert_eq(lpt_futex_command(12), -38i64);
+    assert_eq(lpt_futex_command(13), -38i64);
+    assert(lpt_futex_domain(4096) != 0 && lpt_futex_shard(4096) == 1);
+    var out = [0u64; 1];
+    assert_eq(lpt_deadline(0, 1000000000, false, false, 1, 2, out.as_mut_slice()), -22i64);
+    assert_eq(lpt_deadline(-1, 0, false, false, 1, 2, out.as_mut_slice()), -22i64);
+    assert_eq(lpt_deadline(0, 200, true, true, 50, 100, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 150u64);
+    assert_eq(lpt_deadline(0, 40, true, true, 50, 100, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 50u64);
+    assert_eq(lpt_deadline(i64.MAX, 400, false, false, 50, 100, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], u64.MAX);
+}
+@test
+fn futex_transfer_race() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let tid = spawn(pid, 0x10100, 0x40000);
+    let a = 0x4000u64;
+    let b = a + 4;
+    let one = lpt_futex_wait(pid, a, 9, 7, 7, 2) as u64;
+    let two = lpt_futex_wait(tid, a, 0, 7, 7, 0) as u64;
+    assert_eq(lpt_futex_requeue(a, b, 4, 1, 1, 7, 8), -11i64);
+    assert_eq(lpt_futex_wake(a, 1, 0, 0), 0i64);
+    assert_eq(lpt_futex_requeue(a, b, 4, 1, 1, 7, 7), 2i64);
+    assert_eq(lpt_futex_wake(b, 10, 1, 1), 0i64);
+    assert_eq(lpt_finish_wait(pid, one, false, true, true), 1i64);
+    var out = [0u64; 2];
+    assert_eq(lpt_take_wake(out.as_mut_slice()), tid as i64);
+    assert(out[0] == two && out[1] == 1);
+    assert_eq(lpt_take_wake(out.as_mut_slice()), 0i64);
+    assert_eq(lpt_finish_wait(tid, two, true, false, false), 0i64);
+    assert_eq(lpt_finish_wait(tid, two, true, false, false), -3i64);
+    assert_eq(lpt_futex_requeue(b, a + 256, 3, 0, 1, 0, 0), 0i64);
+    assert_eq(lpt_futex_requeue(a + 256, a, 4, 0, 1, 1, 1), 1i64);
+    assert_eq(lpt_finish_wait(pid, one, true, false, false), -110i64);
+    assert_eq(lpt_futex_wake(a, 1, 1, 0), 0i64);
+    let next = lpt_futex_wait(pid, a, 0, 0, 0, 0) as u64;
+    assert_eq(lpt_finish_wait(pid, one, false, false, false), -3i64);
+    assert_eq(lpt_finish_wait(pid, next, false, true, true), -11i64);
+}
+@test
+fn futex_cancellation_and_wake_op() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let ticket = lpt_futex_wait(pid, 4096, 9, 1, 1, 4) as u64;
+    assert_eq(lpt_futex_requeue(4096, 4096, 4, 0, 999, 1, 1), 1i64);
+    lpt_futex_cancel(pid);
+    assert_eq(lpt_futex_wake(4096, 1, 1, 0), 0i64);
+    assert_eq(lpt_finish_wait(pid, ticket, true, false, false), -4i64);
+    var word = [0xffffffffu64; 1];
+    assert_eq(lpt_futex_wake_op(4096, 0x12001000, word.as_mut_slice()), 1i64);
+    assert_eq(word[0], 0u64);
+    assert_eq(lpt_futex_wake_op(4096, 0x80fff000, word.as_mut_slice()), 1i64);
+    assert_eq(word[0], 0x80000000u64);
+    assert_eq(lpt_futex_wake_op(4096, 0x50000000, word.as_mut_slice()), -38i64);
+    assert_eq(lpt_futex_wake_op(7, 0, word.as_mut_slice()), -14i64);
+}
+@test
+fn signal_mask_and_pending() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let mask = [512u64; 1];
+    var old = [0u64; 4];
+    assert_eq(lpt_sigprocmask(pid, 0, true, mask[..], old.as_mut_slice()), 0i64);
+    let tid = spawn(pid, 0x10100, 0x40000);
+    assert_eq(lpt_kill(pid, 234, pid, tid, 10), 0i64);
+    assert_eq(lpt_interrupted(tid, false), 0i64);
+    let ticket = lpt_futex_wait(tid, 4096, 0, 1, 1, 0) as u64;
+    assert_eq(lpt_sigprocmask(tid, 1, true, mask[..], old.as_mut_slice()), 0i64);
+    assert_eq(old[0], 512u64);
+    assert_eq(lpt_interrupted(pid, false), 0i64);
+    assert_eq(lpt_take_wake(old.as_mut_slice()), tid as i64);
+    assert_eq(lpt_finish_wait(tid, ticket, true, false, false), -4i64);
+    assert_eq(lpt_sigprocmask(pid, 4, true, mask[..], old.as_mut_slice()), -22i64);
+    assert_eq(old[0], 512u64);
+    assert_eq(lpt_kill(pid, 62, 55555, 9, 0), -3i64);
+    assert_eq(lpt_kill(pid, 200, tid, 12, 0), 0i64);
+    assert_eq(lpt_futex_wait(tid, 4096, 0, 1, 1, 0), -4i64);
+    assert_eq(lpt_interrupted(tid, true), 0i64);
+}
+@test
+fn restart_and_fatal_signals() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var action = [100u64, 0x10000000u64, 123u64, 88u64];
+    var old = [1u64; 4];
+    assert_eq(lpt_sigaction(pid, 64, true, action[..], old.as_mut_slice()), 0i64);
+    assert_eq(old[0], 0u64);
+    assert_eq(lpt_kill(pid, 62, 0, 64, 0), 0i64);
+    assert_eq(lpt_interrupted(pid, false), 0i64);
+    action[1] = 0;
+    assert_eq(lpt_sigaction(pid, 64, true, action[..], old.as_mut_slice()), 0i64);
+    assert(old[0] == 100 && old[1] == 0x10000000 && old[2] == 123 && old[3] == 88);
+    let io = lpt_park(pid, 3, 10) as u64;
+    assert_eq(lpt_kill(pid, 62, 0, 64, 0), 0i64);
+    assert_eq(lpt_finish_wait(pid, io, false, true, false), -4i64);
+    let sleep = lpt_park(pid, 4, 100) as u64;
+    assert_eq(lpt_kill(pid, 62, pid, 9, 0), 0i64);
+    assert_eq(lpt_exiting(pid, old.as_mut_slice()), 1i64);
+    assert(old[0] == 137 && old[1] == 0x1000000);
+    assert_eq(lpt_finish_wait(pid, sleep, false, false, false), 0i64);
+    assert_eq(lpt_park(pid, 4, 101), 0i64);
+}
+@test
+fn credentials_limits_prctl() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var out = [0u64; 18];
+    var name = [1u8; 6];
+    assert_eq(lpt_control(pid, 105, 4, 0, out.as_mut_slice()), 0i64);
+    assert_eq(lpt_control(pid, 102, 0, 0, out.as_mut_slice()), 1000i64);
+    assert_eq(lpt_control(pid, 120, 0, 0, out.as_mut_slice()), 0i64);
+    assert(out[0] == 1000 && out[2] == 1000);
+    assert_eq(lpt_control(pid, 121, 0, 0, out.as_mut_slice()), pid as i64);
+    assert_eq(lpt_control(pid, 124, 0, 0, out.as_mut_slice()), pid as i64);
+    assert_eq(lpt_control(pid, 95, 0xffff, 0, out.as_mut_slice()), 18i64);
+    assert_eq(lpt_control(pid, 95, 0, 0, out.as_mut_slice()), 511i64);
+    assert_eq(lpt_control(pid, 97, 3, 0, out.as_mut_slice()), 0i64);
+    assert(out[0] == 8388608 && out[1] == u64.MAX);
+    assert_eq(lpt_control(pid, 302, 0, 7, out.as_mut_slice()), 0i64);
+    assert(out[0] == 256 && out[1] == 256);
+    assert_eq(lpt_control(pid, 97, 9, 0, out.as_mut_slice()), 0i64);
+    assert(out[0] == u64.MAX && out[1] == u64.MAX);
+    assert_eq(lpt_control(pid, 158, 0x1001, 0, out.as_mut_slice()), -22i64);
+    assert_eq(lpt_prctl(16, name.as_mut_slice()), 0i64);
+    assert(name[0] == 108 && name[4] == 120 && name[5] == 0);
+    assert_eq(lpt_prctl(3, name.as_mut_slice()), 1i64);
+    assert_eq(lpt_affinity(7, 12, out.as_mut_slice()), -22i64);
+    assert_eq(lpt_affinity(8, 12, out.as_mut_slice()), 8i64);
+    assert_eq(out[0], 4095u64);
+}
+@test
+fn oom_and_teardown() can(Alloc, Panic, LockLevel <= 1) {
+    var f = Family.new();
+    defer (move f).dispose();
+    assert_eq(f.launch(Context { ..default }, 0, 0), 1001i64);
+    if let Ok(v) = f.slots.reserve(usize.MAX) { panic("overflow"); }
+    assert_eq(f.slots.len(), 1usize);
+    let pid = root();
+    let child = spawn(pid, 0x10100, 0x40000);
+    assert(lpt_futex_wait(pid, 4096, 0, 1, 1, 0) > 0);
+    assert(lpt_futex_wait(child, 8192, 0, 1, 1, 0) > 0);
+    lpt_shutdown();
+    lpt_shutdown();
+    assert_eq(lpt_lookup(0, 0x10000, 0), 0u64);
+    assert_eq(lpt_futex_wake(4096, 1, 1, 0), 0i64);
+    assert_eq(lpt_futex_wake(8192, 1, 1, 0), 0i64);
+}
+@test
+fn frame_and_borrowed_exit() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    var frame = [7u64; 50];
+    var other = [3u64; 50];
+    assert_eq(lpt_clone_frame(frame[..], 10, other.as_mut_slice()), 0i64);
+    assert(other[0] == 0 && other[9] == 10 && other[49] == 7);
+    assert_eq(lpt_exec_frame(55, 99, frame.as_mut_slice()), 0i64);
+    assert(frame[7] == 55 && frame[8] == 0x202 && frame[9] == 99 && frame[16] == 0x1f80 && frame[49] == 0);
+    assert_eq(lpt_enter(pid, 0x5000000), 0i64);
+    let child = spawn(pid, 17, 0);
+    assert_eq(retire(child, 4), 1i64);
+    assert_eq(lpt_vfork_resume(pid, child), -11i64);
+    assert_eq(lpt_complete(child), pid as i64);
+    assert_eq(lpt_take_wake(frame.as_mut_slice()), pid as i64);
+    assert_eq(lpt_vfork_resume(pid, child), child as i64);
+    assert_eq(lpt_lookup(0, 0x15000, 1), 0x4ffffc0u64);
+    assert_eq(lpt_getcpu(29, frame.as_mut_slice()), 0i64);
+    assert(frame[0] == 29 && frame[1] == 0);
+}
+@test
+fn blocking_wait_interruption_and_publication() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let child = spawn(pid, 17, 0);
+    exec_child(pid, child);
+    var info = [0u64; 18];
+    var status = [0u8; 4];
+    var usage = [0u8; 144];
+    assert_eq(lpt_kill(pid, 62, pid, 10, 0), 0i64);
+    assert_eq(lpt_wait4(pid, child, 0, status.as_mut_slice(), usage.as_mut_slice()), -4i64);
+    assert_eq(lpt_wait4(pid, child, 0, status.as_mut_slice(), usage.as_mut_slice()), -11i64);
+    assert_eq(lpt_thread_info(pid, info.as_mut_slice()), 0i64);
+    let ticket = info[13];
+    assert_eq(lpt_finish_wait(pid, ticket, false, true, false), 1i64);
+    assert_eq(retire(child, 8), 2i64);
+    assert_eq(lpt_complete(child), pid as i64);
+    assert_eq(lpt_take_wake(info.as_mut_slice()), pid as i64);
+    assert(info[0] == ticket && info[1] == 2);
+    assert_eq(lpt_finish_wait(pid, ticket, false, true, false), 0i64);
+    assert_eq(lpt_wait4(pid, child, 0, status.as_mut_slice(), usage.as_mut_slice()), child as i64);
+}
+@test
+fn domain_overflow_and_pair_wake() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let caller = spawn(pid, 0x10100, 0x40000);
+    let first = lpt_futex_wait(pid, 4096, 9, 1, 1, 2) as u64;
+    for i in 0usize..33usize {
+        let tid = spawn(caller, 0x10100, 0x40000);
+        assert(lpt_futex_wait(tid, 4096, 0, 1, 1, 0) > 0);
+    }
+    assert_eq(lpt_futex_wake(4096, 1, 32, 0), 32i64);
+    assert_eq(lpt_finish_wait(pid, first, false, true, false), 1i64);
+    assert_eq(lpt_futex_wake(4096, 1, 1, 0), 1i64);
+    assert_eq(lpt_finish_wait(pid, first, true, false, false), 0i64);
+    let ticket = lpt_futex_wait(pid, 8192, 0, 0, 0, 0) as u64;
+    assert_eq(lpt_futex_wake_pair(4096, 8192, 2, 1, true), 2i64);
+    assert_eq(lpt_finish_wait(pid, ticket, true, false, false), 0i64);
+}
+@test
+fn dynamic_tables() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    for i in 0usize..520usize {
+        let tid = spawn(pid, 0x10100, 0x40000);
+        assert(lpt_futex_wait(tid, 4096, 0, 1, 1, 0) > 0);
+    }
+    assert_eq(lpt_futex_wake(4096, 1, 999, 0), 520i64);
+    var out = [0u64; 12];
+    assert_eq(lpt_process_info(pid, out.as_mut_slice()), 0i64);
+    assert_eq(out[2], 521u64);
+    for i in 0usize..130usize {
+        let child = spawn(pid, 0x4111, 0x40000);
+        exec_child(pid, child);
+    }
+}
+@test
+fn snapshot_survives_reap() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let sibling = spawn(pid, 0x10100, 0x40000);
+    var plan = [0u64; 14];
+    let env = [0x5000u64, 0x6000u64];
+    let child = lpt_clone_prepare(pid, 62, 57, env[..], 0, 0x1ff00, plan.as_mut_slice()) as i32;
+    let worker = plan[0];
+    let bytes = [45u8; 512];
+    assert_eq(lpt_vfork_save(child, bytes[..], env[..1]), -22i64);
+    assert_eq(lpt_vfork_save(child, bytes[..], env[..]), 0i64);
+    assert_eq(lpt_clone_commit(child, true, 0, 0, 0), child as i64);
+    assert_eq(lpt_clone_publish(child), 0i64);
+    assert_eq(lpt_worker_claim(worker, 0, 0), child as i64);
+    assert_eq(lpt_sysinfo(48, plan.as_mut_slice()), 0i64);
+    assert(plan[10] == 2 && plan[0] == 48 && plan[13] == 1);
+    assert_eq(lpt_exec_begin(child), 0i64);
+    assert_eq(lpt_exec_environ(child, plan.as_mut_slice()), 2i64);
+    assert(plan[0] == env[0] && plan[1] == env[1]);
+    assert_eq(lpt_exec_finish(child, -2, 0, 0, 0, 0), -2i64);
+    var buf = [0u8; 512];
+    assert_eq(lpt_vfork_restore(pid, child, buf.as_mut_slice(), plan.as_mut_slice()), -11i64);
+    assert_eq(retire(child, 3), 1i64);
+    assert_eq(lpt_complete(child), pid as i64);
+    var small = [0u8; 144];
+    assert_eq(lpt_wait4(sibling, child, 0, buf.as_mut_slice(), small.as_mut_slice()), child as i64);
+    assert_eq(lpt_vfork_restore(pid, child, small.as_mut_slice(), plan.as_mut_slice()), -14i64);
+    assert_eq(lpt_vfork_restore(pid, child, buf.as_mut_slice(), plan.as_mut_slice()), 512i64);
+    assert(buf[0] == 45 && buf[511] == 45 && plan[1] == env[1]);
+    assert_eq(lpt_vfork_resume(pid, child), child as i64);
+    assert_eq(lpt_signalfd_flags(282, 0xffffffff), 0i64);
+    assert_eq(lpt_signalfd_flags(289, 0xffffffff), 0x80800i64);
+}
+
+fn task(tid: i32, option: u64, arg: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    var out = [0u64; 2];
+    let rc = lpt_control(tid, 157, option, arg, out.as_mut_slice());
+    if option == 2 && rc == 0 { return out[0] as i64; }
+    return rc;
+}
+@test
+fn task_prctl() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    assert_eq(task(pid, 38, 0), -22i64);
+    assert_eq(task(pid, 38, 2), -22i64);
+    assert_eq(task(pid, 39, 0), 0i64);
+    assert_eq(task(pid, 38, 1), 0i64);
+    assert_eq(task(pid, 38, 0), -22i64);
+    assert_eq(task(pid, 39, 0), 1i64);
+    assert_eq(task(pid, 39, 1), -22i64);
+    assert_eq(task(pid, 4, 2), -22i64);
+    assert_eq(task(pid, 3, 0), 1i64);
+    assert_eq(task(pid, 1, 64), 0i64);
+    assert_eq(task(pid, 1, 65), -22i64);
+    assert_eq(task(pid, 2, 0), 64i64);
+    var name = [97u8; 20];
+    assert_eq(lpt_prctl_task(pid, 15, 0, name.as_mut_slice()), 0i64);
+    let sibling = spawn(pid, 0x10100, 0x40000);
+    assert_eq(task(sibling, 39, 0), 1i64);
+    assert_eq(task(sibling, 2, 0), 0i64);
+    assert_eq(task(sibling, 4, 0), 0i64);
+    assert_eq(task(pid, 3, 0), 0i64);
+    var short = [0u8; 3];
+    assert_eq(lpt_prctl_task(sibling, 16, 0, short.as_mut_slice()), -14i64);
+    assert_eq(lpt_prctl_task(pid, 2, 0, short.as_mut_slice()), -14i64);
+    assert_eq(lpt_prctl_task(sibling, 16, 0, name.as_mut_slice()), 0i64);
+    assert(name[14] == 97 && name[15] == 0 && name[16] == 97);
+    name[0] = 98; name[1] = 0;
+    assert_eq(lpt_prctl_task(sibling, 15, 0, name.as_mut_slice()), 0i64);
+    var words = [0u64; 2];
+    assert_eq(lpt_control(sibling, 157, 16, 0, words.as_mut_slice()), 0i64);
+    assert(words[0] == 98 && words[1] == 0);
+    assert_eq(lpt_prctl_task(pid, 16, 0, name.as_mut_slice()), 0i64);
+    assert(name[0] == 97 && name[1] == 97);
+    let child = spawn(pid, 17, 0);
+    assert_eq(task(child, 39, 0), 1i64);
+    assert_eq(task(child, 3, 0), 0i64);
+    assert_eq(task(child, 2, 0), 0i64);
+    assert_eq(task(child, 1, 10), 0i64);
+    exec_child(pid, child);
+    assert_eq(task(child, 2, 0), 10i64);
+    assert_eq(task(child, 3, 0), 1i64);
+    assert_eq(task(child, 39, 0), 1i64);
+    assert_eq(task(child, 1, 0), 0i64);
+    assert_eq(task(child, 2, 0), 0i64);
+}
+@test
+fn parent_signal_once() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let first = spawn(pid, 17, 0);
+    exec_child(pid, first);
+    let second = spawn(pid, 17, 0);
+    exec_child(pid, second);
+    let leaf = spawn(first, 17, 0);
+    exec_child(first, leaf);
+    assert_eq(task(first, 1, 64), 0i64);
+    assert_eq(task(second, 1, 12), 0i64);
+    assert_eq(task(leaf, 1, 10), 0i64);
+    let ticket = lpt_park(first, 3, 0);
+    assert(ticket > 0);
+    assert_eq(lpt_exit_group(pid, 0), 0i64);
+    var info = [0u64; 18];
+    assert_eq(lpt_take_wake(info.as_mut_slice()), first as i64);
+    assert_eq(lpt_thread_info(first, info.as_mut_slice()), 0i64);
+    assert_eq(info[11], 1u64 << 63);
+    assert_eq(lpt_finish_wait(first, ticket as u64, false, false, false), -4i64);
+    assert_eq(lpt_interrupted(second, true), 1i64);
+    assert_eq(lpt_interrupted(leaf, false), 0i64);
+    assert_eq(lpt_exit_group(pid, 1), 0i64);
+    assert_eq(retire(pid, 0), 2i64);
+    assert_eq(lpt_complete(pid), 1i64);
+    assert_eq(lpt_interrupted(first, false), 0i64);
+    assert_eq(lpt_interrupted(second, false), 0i64);
+    let sibling = spawn(first, 0x10100, 0x40000);
+    assert_eq(retire(first, 0), 0i64);
+    assert_eq(lpt_interrupted(leaf, false), 0i64);
+    assert_eq(retire(sibling, 0), 2i64);
+    assert_eq(lpt_interrupted(leaf, true), 1i64);
+}
+@test
+fn sessions_and_tasks() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let sibling = spawn(pid, 0x10100, 0x40000);
+    let child = spawn(pid, 17, 0);
+    var tids = [0i32; 3];
+    var one = [0i32; 1];
+    assert_eq(lpt_list_tids(999, tids.as_mut_slice()), -3i64);
+    assert_eq(lpt_list_tids(pid, one.as_mut_slice()), 2i64);
+    assert_eq(one[0], pid);
+    assert_eq(lpt_list_tids(pid, tids.as_mut_slice()), 2i64);
+    assert(tids[0] == pid && tids[1] == sibling && tids[2] == 0);
+    assert_eq(lpt_list_tids(child, tids.as_mut_slice()), 1i64);
+    assert_eq(tids[0], child);
+    assert_eq(lpt_getsid(sibling, 0), pid as i64);
+    assert_eq(lpt_getpgid(child, 0), pid as i64);
+    assert_eq(lpt_setsid(sibling), -1i64);
+    assert_eq(lpt_setpgid(pid, 0, 0), -1i64);
+    assert_eq(lpt_setpgid(child, 0, -1), -22i64);
+    assert_eq(lpt_setpgid(child, pid, 0), -3i64);
+    assert_eq(lpt_setpgid(pid, 123, 0), -3i64);
+    assert_eq(lpt_setpgid(child, 0, 123), -1i64);
+    assert_eq(lpt_setpgid(sibling, child, 0), 0i64);
+    assert_eq(lpt_getpgid(pid, child), child as i64);
+    assert_eq(lpt_setsid(child), -1i64);
+    assert_eq(lpt_setpgid(child, 0, pid), 0i64);
+    exec_child(pid, child);
+    assert_eq(lpt_setpgid(pid, child, 0), -13i64);
+    assert_eq(lpt_setsid(child), child as i64);
+    assert_eq(lpt_getsid(pid, child), child as i64);
+    assert_eq(lpt_getpgid(pid, child), child as i64);
+    assert_eq(lpt_setpgid(pid, child, pid), -1i64);
+    let other = spawn(pid, 17, 0);
+    assert_eq(lpt_setpgid(other, 0, child), -1i64);
+    assert_eq(lpt_getsid(other, 123), -3i64);
+    var out = [0u64; 3];
+    assert_eq(lpt_detach(sibling, out.as_mut_slice()), 0i64);
+    assert_eq(lpt_list_tids(pid, tids.as_mut_slice()), 1i64);
+    assert_eq(tids[0], pid);
+}
+
+fn insn(prog: MutSlice[u8], i: usize, op: u16, jt: u8, jf: u8, k: u32) {
+    let pos = 8 * i;
+    prog[pos] = op as u8; prog[pos + 1] = (op >> 8) as u8;
+    prog[pos + 2] = jt; prog[pos + 3] = jf;
+    for j in 0usize..4usize { prog[pos + 4 + j] = (k >> (8 * j)) as u8; }
+}
+fn policy(tid: i32, flags: u32, action: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    var prog = [0u8; 8];
+    insn(prog.as_mut_slice(), 0, 6, 0, 0, action);
+    return lpt_seccomp_install(tid, 1, flags, prog[..]);
+}
+fn verdict(tid: i32, nr: u64) -> u32 can(LockLevel <= 1) {
+    let args = [0u64; 6];
+    return lpt_seccomp_check(tid, 0xc000003e, nr, 0, args[..]);
+}
+@test
+fn seccomp_modes() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let empty = [0u8; 1];
+    let args = [0u64; 6];
+    assert_eq(verdict(pid, 99), 0x7fff0000u32);
+    assert_eq(verdict(999, 99), 0x80000000u32);
+    assert_eq(policy(pid, 0, 0), -13i64);
+    assert_eq(lpt_seccomp_install(pid, 0, 1, empty[0..0]), -22i64);
+    assert_eq(lpt_seccomp_install(pid, 0, 0, empty[..]), -22i64);
+    assert_eq(lpt_seccomp_install(pid, 3, 0, empty[0..0]), -22i64);
+    let actions = [0u32, 0x80000000u32, 0x30000u32, 0x50000u32, 0x7ff00000u32, 0x7ffc0000u32, 0x7fff0000u32];
+    var prog = [0u8; 8];
+    for i in 0usize..actions.len() {
+        insn(prog.as_mut_slice(), 0, 6, 0, 0, actions[i]);
+        assert_eq(lpt_seccomp_install(pid, 2, 0, prog[4..8]), 0i64);
+    }
+    insn(prog.as_mut_slice(), 0, 6, 0, 0, 0x7fc00000);
+    assert_eq(lpt_seccomp_install(pid, 2, 0, prog[4..8]), -95i64);
+    assert_eq(lpt_seccomp_install(pid, 0, 0, empty[0..0]), 0i64);
+    assert_eq(policy(pid, 0, 0x7fff0000), -22i64);
+    assert_eq(verdict(pid, 0), 0x7fff0000u32);
+    assert_eq(verdict(pid, 1), 0x7fff0000u32);
+    assert_eq(verdict(pid, 15), 0x7fff0000u32);
+    assert_eq(verdict(pid, 60), 0x7fff0000u32);
+    assert_eq(verdict(pid, 231), 0u32);
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 63, 0, args[..]), 0x7fff0000u32);
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 0, 0, args[..]), 0u32);
+}
+@test
+fn seccomp_validation() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    assert_eq(task(pid, 38, 1), 0i64);
+    var prog = [0u8; 32];
+    assert_eq(lpt_seccomp_install(pid, 1, 0, prog[0..0]), -22i64);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, prog[0..9]), -22i64);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, prog[..]), -22i64);
+    assert_eq(policy(pid, 2, 0), -22i64);
+    insn(prog.as_mut_slice(), 3, 6, 0, 0, 0);
+    let bad = [0x100, 0x28, 0x20, 0x20, 0x34, 0x64, 0x74, 0x02, 0x60, 0x05, 0x05, 0x15, 0x8c, 0x94];
+    let values = [0u32, 0u32, 2u32, 64u32, 0u32, 32u32, 33u32, 16u32, 1u32, 3u32, u32.MAX, 0u32, 0u32, 2u32];
+    for i in 0usize..bad.len() {
+        insn(prog.as_mut_slice(), 0, bad[i] as u16, 0, 3, values[i]);
+        assert_eq(lpt_seccomp_install(pid, 1, 0, prog[..]), -22i64);
+    }
+    insn(prog.as_mut_slice(), 0, 0x15, 1, 0, 0);
+    insn(prog.as_mut_slice(), 1, 2, 0, 0, 7);
+    insn(prog.as_mut_slice(), 2, 0x61, 0, 0, 7);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, prog[..]), -22i64);
+    assert_eq(verdict(pid, 0), 0x7fff0000u32);
+    var long = [0u8; 32776];
+    insn(long.as_mut_slice(), 4095, 6, 0, 0, 0x50001);
+    insn(long.as_mut_slice(), 4096, 6, 0, 0, 0);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, long[..]), -22i64);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, long[0..32768]), 0i64);
+    assert_eq(verdict(pid, 2), 0x50001u32);
+}
+@test
+fn seccomp_data_and_branches() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    assert_eq(task(pid, 38, 1), 0i64);
+    var prog = [0u8; 112];
+    let offsets = [4, 0, 8, 12, 16, 60];
+    let values = [0xc00000b7u32, 64u32, 0x6789abcdu32, 0x12345u32, 33u32, 0x89abcdefu32];
+    for i in 0usize..6usize {
+        insn(prog.as_mut_slice(), i * 2, 0x20, 0, 0, offsets[i] as u32);
+        insn(prog.as_mut_slice(), i * 2 + 1, 0x15, 0, (11 - i * 2) as u8, values[i]);
+    }
+    insn(prog.as_mut_slice(), 12, 6, 0, 0, 0x5000d);
+    insn(prog.as_mut_slice(), 13, 6, 0, 0, 0x7fff0000);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, prog[..]), 0i64);
+    prog[100] = 0;
+    var args = [0u64; 6];
+    args[0] = 33; args[5] = 0x89abcdef00000000;
+    let ip = 0x123456789abcdu64;
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 64, ip, args[..]), 0x5000du32);
+    assert_eq(lpt_seccomp_check(pid, 0xc000003e, 64, ip, args[..]), 0x7fff0000u32);
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 65, ip, args[..]), 0x7fff0000u32);
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 64, 0, args[..]), 0x7fff0000u32);
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 64, ip, args[0..5]), 0x80000000u32);
+    args[5] = 0;
+    assert_eq(lpt_seccomp_check(pid, 0xc00000b7, 64, ip, args[..]), 0x7fff0000u32);
+}
+@test
+fn seccomp_registers() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    assert_eq(task(pid, 38, 1), 0i64);
+    var prog = [0u8; 88];
+    insn(prog.as_mut_slice(), 0, 0x20, 0, 0, 0);
+    insn(prog.as_mut_slice(), 1, 7, 0, 0, 0);
+    insn(prog.as_mut_slice(), 2, 3, 0, 0, 15);
+    insn(prog.as_mut_slice(), 3, 0x80, 0, 0, 0);
+    insn(prog.as_mut_slice(), 4, 0x61, 0, 0, 15);
+    insn(prog.as_mut_slice(), 5, 0x3c, 0, 0, 0);
+    insn(prog.as_mut_slice(), 6, 0x04, 0, 0, u32.MAX);
+    insn(prog.as_mut_slice(), 7, 0x45, 0, 2, 1);
+    insn(prog.as_mut_slice(), 8, 0x44, 0, 0, 0x50000);
+    insn(prog.as_mut_slice(), 9, 0x16, 0, 0, 0);
+    insn(prog.as_mut_slice(), 10, 6, 0, 0, 0x7fff0000);
+    assert_eq(lpt_seccomp_install(pid, 1, 0, prog[..]), 0i64);
+    assert_eq(verdict(pid, 0), 0u32);
+    assert_eq(verdict(pid, 4), 0x5000fu32);
+    assert_eq(verdict(pid, 7), 0x7fff0000u32);
+}
+@test
+fn seccomp_order() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    assert_eq(task(pid, 38, 1), 0i64);
+    let actions = [0x7fff0000u32, 0x7ffc0000u32, 0x7ff00000u32, 0x50001u32, 0x50002u32, 0x30000u32, 0u32, 0x80000000u32];
+    for i in 0usize..actions.len() {
+        assert_eq(policy(pid, 0, actions[i]), 0i64);
+        assert_eq(verdict(pid, 42), actions[i]);
+        assert_eq(policy(pid, 0, 0x7fff0000), 0i64);
+        assert_eq(verdict(pid, 42), actions[i]);
+    }
+    assert_eq(policy(pid, 0, 0), -12i64);
+    assert_eq(verdict(pid, 42), 0x80000000u32);
+}
+@test
+fn seccomp_sync_and_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let sibling = spawn(pid, 0x10100, 0x40000);
+    assert_eq(task(pid, 38, 1), 0i64);
+    assert_eq(policy(pid, 0, 0x50001), 0i64);
+    let child = spawn(pid, 17, 0);
+    assert_eq(verdict(child, 42), 0x50001u32);
+    exec_child(pid, child);
+    assert_eq(verdict(sibling, 42), 0x7fff0000u32);
+    assert_eq(task(sibling, 39, 0), 0i64);
+    assert_eq(policy(pid, 1, 0x7ffc0000), 0i64);
+    assert_eq(task(sibling, 39, 0), 1i64);
+    assert_eq(verdict(sibling, 42), 0x50001u32);
+    let later = spawn(sibling, 0x10100, 0x40000);
+    assert_eq(verdict(later, 42), 0x50001u32);
+    assert_eq(policy(pid, 1, 0x50002), 0i64);
+    assert_eq(verdict(sibling, 42), 0x50002u32);
+    assert_eq(verdict(later, 42), 0x50002u32);
+    assert_eq(verdict(child, 42), 0x50001u32);
+    assert_eq(policy(later, 0, 0), 0i64);
+    assert_eq(policy(pid, 1, 0x80000000), later as i64);
+    assert_eq(verdict(pid, 42), 0x50002u32);
+    assert_eq(verdict(sibling, 42), 0x50002u32);
+    assert_eq(verdict(later, 42), 0u32);
+    assert_eq(retire(later, 0), 0i64);
+    assert_eq(policy(pid, 1, 0x30000), 0i64);
+    assert_eq(retire(pid, 0), 0i64);
+    assert_eq(verdict(sibling, 42), 0x30000u32);
+    assert_eq(retire(sibling, 0), 2i64);
+    assert_eq(lpt_complete(pid), 1i64);
+    assert_eq(verdict(child, 42), 0x50001u32);
+    assert_eq(retire(child, 0), 2i64);
+    assert_eq(lpt_complete(child), 1i64);
+    assert_eq(verdict(child, 42), 0x80000000u32);
+}
+@test
+fn seccomp_oom_and_teardown() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    let sibling = spawn(pid, 0x10100, 0x40000);
+    assert_eq(task(pid, 38, 1), 0i64);
+    for i in 0usize..16usize { assert_eq(policy(pid, 0, 0x50000 + (i as u32)), 0i64); }
+    assert_eq(policy(pid, 1, 0), -12i64);
+    assert_eq(verdict(pid, 0), 0x5000fu32);
+    assert_eq(verdict(sibling, 0), 0x7fff0000u32);
+    assert_eq(task(sibling, 39, 0), 0i64);
+    lpt_shutdown();
+    let fresh = root();
+    assert_eq(verdict(fresh, 0), 0x7fff0000u32);
+    assert_eq(task(fresh, 39, 0), 0i64);
+    lpt_shutdown();
+}
+
+@test
+fn landlock_layers_and_inheritance() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root(); defer lpt_shutdown();
+    var name = [0u8; 16];
+    let layer = [7u64, 8u64, 2u64, 20u64, 4u64, 2u64, 22u64, 2u64];
+    let chain = [2u64, 22u64, 2u64, 20u64];
+    assert_eq(lpt_restrict_fs(pid, layer[..]), -1i64);
+    assert_eq(lpt_prctl_task(pid, 38, 1, name.as_mut_slice()), 0i64);
+    assert_eq(lpt_restrict_fs(pid, layer[..5]), -22i64);
+    assert_eq(lpt_restrict_fs(pid, layer[..]), 0i64);
+    assert_eq(lpt_fs_access(pid, 6, chain[..]), 0i64);
+    assert_eq(lpt_fs_access(pid, 4, chain[..2]), -13i64);
+    assert_eq(lpt_fs_access(pid, 1, chain[..]), -13i64);
+    assert_eq(lpt_fs_access(pid, 8, chain[..0]), 0i64);
+    let child = spawn(pid, 0x10100, 0x40000);
+    assert_eq(lpt_fs_access(child, 1, chain[..]), -13i64);
+    let deny = [2u64, 2u64];
+    assert_eq(lpt_restrict_fs(child, deny[..]), 0i64);
+    assert_eq(lpt_fs_access(child, 6, chain[..]), -13i64);
+    assert_eq(lpt_fs_access(pid, 6, chain[..]), 0i64);
+}
+
+@test
+fn concurrent_thread_reservations() can(Alloc, Panic, LockLevel <= 1) {
+    let pid = root();
+    defer lpt_shutdown();
+    let peer = spawn(pid, 0x3d0f00, 0x40000);
+    var a = [0u64; 12];
+    var b = [0u64; 12];
+    let args = [0x3d0f00u64, 0x60000u64, 0x5000u64, 0x6000u64, 0x7000u64];
+    let first = lpt_clone_prepare(pid, 62, 56, args[..], 0, 0, a.as_mut_slice()) as i32;
+    let second = lpt_clone_prepare(peer, 62, 56, args[..], 0, 0, b.as_mut_slice()) as i32;
+    assert(first > 1 && second > first && a[0] != b[0]);
+    assert_eq(lpt_clone_commit(first, false, 0, 0, 0), -11i64);
+    assert_eq(lpt_clone_commit(second, true, 0, 0x50000, 0x60000), second as i64);
+    assert_eq(lpt_clone_publish(second), 0i64);
+    assert_eq(lpt_worker_claim(b[0], 24, 0x3000000), second as i64);
+}

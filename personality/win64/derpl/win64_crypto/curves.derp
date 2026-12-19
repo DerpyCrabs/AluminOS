@@ -1,0 +1,162 @@
+import math.{ cmp, subtract, add, mont, read, encode };
+import der.{ span, bytes };
+import digest.{ size, hash };
+
+struct Num { words: [u32; 12] }
+struct Field { n: Num, one: Num }
+struct Affine { x: Num, y: Num }
+struct Point { x: Num, y: Num, z: Num }
+struct Curve { prime: Field, order: Field, b: Num, g: Affine }
+
+static P256: [u32; 12] = [0xffffffff, 0xffffffff, 0xffffffff, 0x0, 0x0, 0x0, 0x1, 0xffffffff, 0x0, 0x0, 0x0, 0x0];
+static N256: [u32; 12] = [0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0x0, 0xffffffff, 0x0, 0x0, 0x0, 0x0];
+static ONE_P256: [u32; 12] = [0xfffffffe, 0xfffffffe, 0xffffffff, 0x2, 0x2, 0x0, 0x1, 0xfffffffe, 0x0, 0x0, 0x0, 0x0];
+static ONE_N256: [u32; 12] = [0xfc632551, 0xf01cf013, 0x9ad16947, 0x679b73e1, 0xccca0a99, 0x652e96b7, 0x9c0166ce, 0x43190552, 0x0, 0x0, 0x0, 0x0];
+static B256: [u32; 12] = [0x934964, 0xea2968e0, 0xe0b74e51, 0xdb9cbcb9, 0x3f9b54ff, 0xf7e59110, 0x9bc0e10e, 0xc359e650, 0x0, 0x0, 0x0, 0x0];
+static X256: [u32; 12] = [0xd8cd38c5, 0x1f32c8f1, 0xbdc7b53d, 0x3fc326b1, 0xf9764b4a, 0xbc1f7b96, 0x6e901dc5, 0x2f5505cf, 0x0, 0x0, 0x0, 0x0];
+static Y256: [u32; 12] = [0x2a987a95, 0xf870e40e, 0xaafa5c9d, 0x5ad98483, 0xd62471fc, 0x32f7f6b9, 0xa0f6aaf, 0xbd724f6b, 0x0, 0x0, 0x0, 0x0];
+fn curve256() -> Curve {
+    return Curve {
+        prime: Field { n: Num { words: P256 }, one: Num { words: ONE_P256 } },
+        order: Field { n: Num { words: N256 }, one: Num { words: ONE_N256 } },
+        b: Num { words: B256 }, g: Affine { x: Num { words: X256 }, y: Num { words: Y256 } },
+    };
+}
+static P384: [u32; 12] = [0xffffffff, 0x0, 0x0, 0xffffffff, 0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+static N384: [u32; 12] = [0xccc52973, 0xecec196a, 0x48b0a77a, 0x581a0db2, 0xf4372ddf, 0xc7634d81, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+static ONE_P384: [u32; 12] = [0x1, 0xffffffff, 0xffffffff, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0];
+static ONE_N384: [u32; 12] = [0x333ad68d, 0x1313e695, 0xb74f5885, 0xa7e5f24d, 0xbc8d220, 0x389cb27e, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0];
+static B384: [u32; 12] = [0x9d412dcc, 0x8118871, 0x7a4c32ec, 0xf729add8, 0x1920022e, 0x77f2209b, 0x94938ae2, 0xe3374bee, 0x1f022094, 0xb62b21f4, 0x604fbff9, 0xcd08114b];
+static X384: [u32; 12] = [0x49c0b528, 0x3dd07566, 0xa0d6ce38, 0x20e378e2, 0x541b4d6e, 0x879c3afc, 0x59a30eff, 0x64548684, 0x614ede2b, 0x812ff723, 0x299e1513, 0x4d3aadc2];
+static Y384: [u32; 12] = [0x4b03a4fe, 0x23043dad, 0x7bb4a9ac, 0xa1bfa8bf, 0x2e83b050, 0x8bade756, 0x68f4ffd9, 0xc6c35219, 0x3969a840, 0xdd800226, 0x5a15c5e9, 0x2b78abc2];
+fn curve384() -> Curve {
+    return Curve {
+        prime: Field { n: Num { words: P384 }, one: Num { words: ONE_P384 } },
+        order: Field { n: Num { words: N384 }, one: Num { words: ONE_N384 } },
+        b: Num { words: B384 }, g: Affine { x: Num { words: X384 }, y: Num { words: Y384 } },
+    };
+}
+fn zero() -> Num { let v = [0u32; 12]; return Num { words: v }; }
+fn number(data: Slice[u8]) -> Num { var x = zero(); read(data, x.words.as_mut_slice()); return x; }
+fn eq(a: Num, b: Num) -> bool { return cmp(a.words[..], b.words[..]) == 0; }
+fn bit(a: Num, i: usize) -> bool { return ((a.words[i / 32] >> ((i % 32) as u32)) & 1) != 0; }
+impl Field {
+    fn valid(self, x: Num) -> bool { return cmp(x.words[..], self.n.words[..]) < 0; }
+    fn reduce(self, x: Num) -> Num {
+        var z = x;
+        let ignored = subtract(z.words.as_mut_slice(), self.n.words[..]); return z;
+    }
+    fn plus(self, x: Num, y: Num) -> Num {
+        var z = x;
+        if add(z.words.as_mut_slice(), y.words[..]) || !self.valid(z) { return self.reduce(z); }
+        return z;
+    }
+    fn minus(self, x: Num, y: Num) -> Num {
+        var z = x;
+        if subtract(z.words.as_mut_slice(), y.words[..]) { let ignored = add(z.words.as_mut_slice(), self.n.words[..]); }
+        return z;
+    }
+    fn mul(self, x: Num, y: Num) -> Num {
+        var z = zero();
+        mont(x.words[..], y.words[..], self.n.words[..], z.words.as_mut_slice());
+        return z;
+    }
+    fn square(self, x: Num) -> Num { return self.mul(x, x); }
+    fn twice(self, x: Num) -> Num { return self.plus(x, x); }
+    fn triple(self, x: Num) -> Num { return self.plus(self.twice(x), x); }
+    fn lift(self, x: Num) -> Num {
+        var z = x; encode(z.words.as_mut_slice(), self.n.words[..]); return z;
+    }
+    fn lower(self, x: Num) -> Num { var one = zero(); one.words[0] = 1; return self.mul(x, one); }
+    fn power(self, x: Num, e: Num) -> Num {
+        var y = self.one;
+        var i = 384usize;
+        while i != 0 { i -= 1; y = self.square(y); if bit(e, i) { y = self.mul(y, x); } }
+        return y;
+    }
+    fn inverse(self, x: Num) -> Num {
+        var e = self.n; e.words[0] -= 2;
+        return self.power(x, e);
+    }
+    // Both curves have a = -3. Use Jacobian coordinates until the last comparison.
+    fn double(self, q: Point) -> Point {
+        let zz = self.square(q.z);
+        let yy = self.square(q.y);
+        let s = self.twice(self.twice(self.mul(q.x, yy)));
+        let m = self.triple(self.mul(self.minus(q.x, zz), self.plus(q.x, zz)));
+        let x = self.minus(self.square(m), self.twice(s));
+        let y = self.minus(self.mul(m, self.minus(s, x)), self.twice(self.twice(self.twice(self.square(yy)))));
+        return Point { x: x, y: y, z: self.twice(self.mul(q.y, q.z)) };
+    }
+    fn mixed(self, q: Point, p: Affine) -> Point {
+        if eq(q.z, zero()) { return Point { x: p.x, y: p.y, z: self.one }; }
+        let zz = self.square(q.z);
+        let h = self.minus(self.mul(p.x, zz), q.x);
+        let r = self.minus(self.mul(p.y, self.mul(q.z, zz)), q.y);
+        if eq(h, zero()) {
+            if eq(r, zero()) { return self.double(q); }
+            return infinity();
+        }
+        let hh = self.square(h); let hhh = self.mul(h, hh);
+        let v = self.mul(q.x, hh);
+        let x = self.minus(self.minus(self.square(r), hhh), self.twice(v));
+        let y = self.minus(self.mul(r, self.minus(v, x)), self.mul(q.y, hhh));
+        return Point { x: x, y: y, z: self.mul(q.z, h) };
+    }
+}
+fn infinity() -> Point { return Point { x: zero(), y: zero(), z: zero() }; }
+fn public_point(curve: Curve, key: Slice[u8], width: usize) -> Result[Affine, u32] {
+    let f = curve.prime;
+    ensure(key.len() == width + 1 || key.len() == 2 * width + 1, 260u32);
+    let raw = number(key[1..width + 1]);
+    ensure(f.valid(raw), 260u32);
+    let x = f.lift(raw);
+    let rhs = f.plus(f.minus(f.mul(f.square(x), x), f.triple(x)), curve.b);
+    var y = zero();
+    if key[0] == 4 {
+        ensure(key.len() == 2 * width + 1, 260u32);
+        let other = number(key[width + 1..]);
+        ensure(f.valid(other), 260u32); y = f.lift(other);
+    } else {
+        ensure((key[0] == 2 || key[0] == 3) && key.len() == width + 1, 260u32);
+        // p = 3 mod 4, so (p + 1) / 4 yields a candidate square root.
+        var e = f.n;
+        for i in 0usize..11usize { e.words[i] = (e.words[i] >> 2) | (e.words[i + 1] << 30); }
+        e.words[11] = e.words[11] >> 2;
+        var one = zero(); one.words[0] = 1;
+        let ignored = add(e.words.as_mut_slice(), one.words[..]);
+        y = f.power(rhs, e);
+        if bit(f.lower(y), 0) != (key[0] == 3) { y = f.minus(zero(), y); }
+    }
+    ensure(eq(f.square(y), rhs), 260u32);
+    return Ok(Affine { x: x, y: y });
+}
+pub fn ec_verify(key: Slice[u8], signature: Slice[u8], msg: Slice[u8], id: u32) -> Result[(), u32] {
+    let width = size(id);
+    let curve = if width == 32 { curve256() } else { curve384() };
+    let f = curve.prime; let n = curve.order;
+    var seq = try span(signature).single(signature, 48);
+    let a = try seq.uint(signature); let b = try seq.uint(signature);
+    ensure(seq.done() && a.len() <= width && b.len() <= width, 260u32);
+    let r = number(bytes(signature, a)); let s = number(bytes(signature, b));
+    ensure(n.valid(r) && n.valid(s) && !eq(r, zero()) && !eq(s, zero()), 260u32);
+    let p = try public_point(curve, key, width);
+    let d = hash(id, msg);
+    var z = number(d[..width]);
+    if !n.valid(z) { z = n.reduce(z); }
+    let w = n.inverse(n.lift(s));
+    let u = n.mul(w, z); let v = n.mul(w, r);
+    var q = infinity();
+    var i = width * 8;
+    while i != 0 {
+        i -= 1;
+        q = f.double(q);
+        if bit(u, i) { q = f.mixed(q, curve.g); }
+        if bit(v, i) { q = f.mixed(q, p); }
+    }
+    ensure(!eq(q.z, zero()), 260u32);
+    var x = f.lower(f.mul(q.x, f.inverse(f.square(q.z))));
+    if !n.valid(x) { x = n.reduce(x); }
+    ensure(eq(x, r), 260u32);
+    return Ok(());
+}

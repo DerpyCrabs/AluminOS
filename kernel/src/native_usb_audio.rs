@@ -1,25 +1,21 @@
 //! USB PCM streams share one hardware queue and one completion timeline.
 use alloc::{boxed::Box, collections::VecDeque};
 use aluminos_acpi::host::Host;
-use aluminos_audio::{Error, mixer::{PeriodReceipt, PlaybackBus, playback_bus}};
+use aluminos_audio::{Error, QueuedPlayback};
+use crate::derpl_bridge::audio_mixer::{self, BUSY, DEVICE, INVALID, OK};
 use aluminos_scheduler::Thread;
 use crate::{native_hda::{Admission, Clock}, usb_audio::Device};
 
 const CHANNELS: usize = 8;
 const FRAMES: usize = 480;
 const DEPTH: usize = 3;
-const OK: u32 = 0;
-const BUSY: u32 = 1;
-const DEVICE: u32 = 2;
-const INVALID: u32 = 3;
+const BUS: usize = 1;
 static ADMISSION: spin::Once<Admission> = spin::Once::new();
-type Streams = PlaybackBus<'static, CHANNELS, 2048, FRAMES>;
 struct Output {
-    streams: Streams,
     device: Option<Device>,
     running: bool,
     failed: bool,
-    receipts: VecDeque<PeriodReceipt<CHANNELS>>,
+    receipts: VecDeque<u64>,
     submitted: u64,
     completed: u64,
     completed_ns: Option<u64>,
@@ -44,8 +40,9 @@ fn identity() -> Option<u64> {
 // take the service briefly, and never hold its publication lock across waits.
 fn output_slot() -> &'static crate::local_lock::LocalLock<Option<Box<Output>>> {
     OUTPUT.call_once(|| {
+        assert_eq!(audio_mixer::configure(BUS, CHANNELS, 2048, FRAMES), OK);
         crate::local_lock::LocalLock::new(Some(Box::new(Output {
-            streams: playback_bus(), device: None, running: false, failed: false,
+            device: None, running: false, failed: false,
             receipts: VecDeque::with_capacity(DEPTH), submitted: 0, completed: 0, completed_ns: None, nonzero: 0,
         })))
     })
@@ -64,7 +61,7 @@ fn with_output<R>(f: impl FnOnce(&mut Output) -> R) -> R {
 
 impl Output {
     fn open(&mut self, thread: u64) -> Option<u64> {
-        if self.streams.idle() {
+        if audio_mixer::bus_stats(BUS).idle {
             if self.failed || self.device.as_ref().is_some_and(|d| d.prepare_wait().is_err()) {
                 self.device = None;
             }
@@ -82,7 +79,8 @@ impl Output {
             self.nonzero = 0;
         }
         if self.failed { return None; }
-        self.streams.open(thread)
+        let token = audio_mixer::open_channel(BUS, thread);
+        (token != 0).then_some(token)
     }
 
     fn service(&mut self) -> Result<(), Error> {
@@ -92,16 +90,20 @@ impl Output {
         while !self.receipts.is_empty() {
             let Some((done, observed_ns)) = device.poll_timed_period()? else { break };
             if usize::from(done.frames) != FRAMES { return Err(Error::Device); }
-            self.streams.complete(self.receipts.pop_front().unwrap());
+            if audio_mixer::complete_period(BUS, self.receipts.pop_front().unwrap()) != OK {
+                return Err(Error::Device);
+            }
             self.completed += FRAMES as u64;
             self.completed_ns = Some(observed_ns);
         }
         while self.receipts.len() < DEPTH {
-            match self.streams.pump(crate::audio_session::OUTPUT_VOLUME.percent(), device) {
-                Ok(Some(receipt)) => {
+            match crate::audio_session::pump::<FRAMES, _>(BUS, Error::Busy, Error::Device, |pcm| {
+                device.try_write_period(pcm)
+            }) {
+                Ok(Some(stage)) => {
                     self.submitted += FRAMES as u64;
-                    self.nonzero += receipt.nonzero_samples() as u64;
-                    self.receipts.push_back(receipt);
+                    self.nonzero += stage.nonzero_samples as u64;
+                    self.receipts.push_back(stage.receipt);
                 }
                 Ok(None) | Err(Error::Busy) => break,
                 Err(error) => return Err(error),
@@ -115,7 +117,9 @@ impl Output {
             self.failed = true;
         }
         self.running = false;
-        self.receipts.clear();
+        for receipt in self.receipts.drain(..) {
+            if audio_mixer::discard_period(BUS, receipt) != OK { self.failed = true; }
+        }
         let result = if self.failed { DEVICE } else { OK };
         if let Some(t) = self.device.as_ref().and_then(|d| d.timing().ok()) {
             if let (Some(first), Some(last)) = (t.first_submit_ns, t.last_complete_ns) {
@@ -144,13 +148,13 @@ pub extern "C" fn aluminos_usb_audio_v1_open() -> u64 {
 pub extern "C" fn aluminos_usb_audio_v1_set_level(token: u64, gain: u8, muted: bool) -> u32 {
     if gain > 100 { return INVALID; }
     let Some(thread) = identity() else { return DEVICE };
-    with_output(|out| out.streams.set_level(thread, token, gain, muted).map_or(DEVICE, |_| OK))
+    with_output(|_| audio_mixer::set_channel_level(BUS, thread, token, gain, muted))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_usb_audio_v1_begin(token: u64) -> u32 {
     let Some(thread) = identity() else { return DEVICE };
     with_output(|out| {
-        if out.failed || out.streams.clock(thread, token).is_err() { return DEVICE; }
+        if out.failed || audio_mixer::clock(BUS, thread, token).status != OK { return DEVICE; }
         if !out.running {
             if out.device.as_mut().is_none_or(|d| d.begin(1_000_000_000).is_err()) {
                 out.failed = true;
@@ -159,7 +163,7 @@ pub extern "C" fn aluminos_usb_audio_v1_begin(token: u64) -> u32 {
             out.completed_ns = None;
             out.running = true;
         }
-        out.streams.begin(thread, token).map_or(DEVICE, |_| OK)
+        audio_mixer::begin(BUS, thread, token)
     })
 }
 #[unsafe(no_mangle)]
@@ -168,16 +172,20 @@ pub extern "C" fn aluminos_usb_audio_v1_clock(token: u64) -> Clock {
     let Some(thread) = identity() else { return invalid() };
     let Some(services) = crate::application_runtime::services() else { return invalid() };
     with_output(|out| {
-        if out.streams.clock(thread,token).is_err() { return invalid(); }
+        if audio_mixer::clock(BUS, thread, token).status != OK { return invalid(); }
         if out.service().is_err() { out.failed = true; return invalid(); }
-        let Ok((playing, played_frames, next_frame, writable)) = out.streams.clock(thread, token) else { return invalid() };
+        let clock = audio_mixer::clock(BUS, thread, token);
+        if clock.status != OK { return invalid(); }
         // Only a transfer completion moves played_frames. Polling later must
         // not move the timestamp of that same position while sound is queued.
-        let observed_ns = if played_frames > 0 && !out.receipts.is_empty() {
+        let observed_ns = if clock.completed > 0 && !out.receipts.is_empty() {
             out.completed_ns.unwrap_or_else(|| services.host.now_ns())
         } else { services.host.now_ns() };
-        Clock { observed_ns, played_frames, next_frame, period_frames: FRAMES as u32,
-            buffer_frames: ((DEPTH + 4) * FRAMES) as u32, writable: u32::from(writable), status: if playing { OK } else { BUSY } }
+        Clock {
+            observed_ns, played_frames: clock.completed, next_frame: clock.submitted,
+            period_frames: FRAMES as u32, buffer_frames: ((DEPTH + 4) * FRAMES) as u32,
+            writable: u32::from(clock.writable), status: if clock.playing { OK } else { BUSY },
+        }
     })
 }
 /// # Safety
@@ -187,28 +195,26 @@ pub unsafe extern "C" fn aluminos_usb_audio_v1_submit(token: u64, samples: *cons
     if samples.is_null() || !samples.is_aligned() || count != FRAMES * 2 { return INVALID; }
     let Some(thread) = identity() else { return DEVICE };
     with_output(|out| {
-        if out.failed || !out.streams.clock(thread, token).is_ok_and(|clock| clock.0) { return DEVICE; }
+        if out.failed || !audio_mixer::clock(BUS, thread, token).playing { return DEVICE; }
         // SAFETY: the source supplies a fixed period and write copies every accepted frame.
         let period = unsafe { &*samples.cast::<[[i16; 2]; FRAMES]>() };
-        match out.streams.write(thread, token, period) {
-            Ok(()) => OK, Err(Error::Busy) => BUSY, Err(_) => DEVICE,
-        }
+        audio_mixer::write_period(BUS, thread, token, period)
     })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_usb_audio_v1_end(token: u64) -> u32 {
     let Some(thread) = identity() else { return DEVICE };
     with_output(|out| {
-        if out.streams.end(thread, token).is_err() { return DEVICE; }
-        if out.running && !out.streams.playing() { out.stop() } else { OK }
+        if audio_mixer::end(BUS, thread, token) != OK { return DEVICE; }
+        if out.running && !audio_mixer::playing(BUS) { out.stop() } else { OK }
     })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_usb_audio_v1_close(token: u64) -> u32 {
     let Some(thread) = identity() else { return DEVICE };
     with_output(|out| {
-        if out.streams.close(thread, token).is_err() { return DEVICE; }
-        if !out.streams.playing() && out.running { out.stop() }
+        if audio_mixer::close_channel(BUS, thread, token) != OK { return DEVICE; }
+        if !audio_mixer::playing(BUS) && out.running { out.stop() }
         else if out.failed { DEVICE } else { OK }
     })
 }

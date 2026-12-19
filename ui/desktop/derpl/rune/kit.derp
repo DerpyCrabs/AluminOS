@@ -1,0 +1,1177 @@
+import slider.{ Slider, Track as SliderTrack };
+import image.{ ImageView };
+import style.{ Display, Template, Track, tab_ink };
+import rune.{ Grid };
+import rune.{ UiStyle, UiError, SelectMenu };
+import scene.{ KeyEvent, TextRequest, TextStyle, TextWidth, FontWeight, Size, Rect, DrawKind, DrawCmd, SceneFrame, MeasuredText, Point, ColorRgba };
+import style.{ ResolvedStyle, Align, Length, dark, edges, corners, valid_size };
+import element.{ Tree, Kind, Element, Tab, Picker, intersect };
+import scene.{ ShadowSpec, ByteRange };
+import taffy.{ LayoutTree, rect, snapped, min, max };
+import text.{ glyph_origin, TextEngine, hit_test };
+import edit.{ caret_at };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.math.{ floor_f64, ceil_f64 };
+import std.core.float.{ is_finite };
+
+pub fn begin(inout t: Tree, row: bool, scroll: bool, gap: u32, pad: u32) -> Result[(), UiError] can(Alloc) {
+    var s = ResolvedStyle.base();
+    s.row = row;
+    s.clip = scroll;
+    s.gap = gap as f32;
+    s.padding = edges(pad as f32, pad as f32);
+    if t.nodes.is_empty() { s.fill = dark().bg; }
+    if row { s.align_items = Align.Center; }
+    if scroll { let _ = s.set_grow(1.0); }
+    return t.append(if scroll { Kind.Scroll } else { Kind.Group }, 0u64, s, "", "", FontWeight.Regular);
+}
+
+pub fn begin_grid(inout t: Tree, grid: Grid, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    ensure(grid.columns > 0usize && grid.columns <= 65536usize, UiError.Invalid);
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    s.display = Display.Grid;
+    s.grid_columns = grid.columns;
+    s.dense = grid.dense;
+    return t.append(Kind.Group, 0u64, s, "", "", FontWeight.Regular);
+}
+
+pub fn image(inout t: Tree, img: ImageView, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    try img.validate() else |e| return Err(UiError.Invalid);
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    if style.width == 0.0 { s.width = Length.Px(img.width as f32); }
+    if style.height == 0.0 { s.height = Length.Px(img.height as f32); }
+    let n = (img.height as usize - 1usize) * img.stride + (img.width as usize) * 4usize;
+    try t.append(Kind.Image, 0u64, s, "", img.pixels[..n], FontWeight.Regular);
+    let i = t.nodes.len() - 1usize;
+    var node = t.nodes.as_slice()[i];
+    node.image_width = img.width;
+    node.image_height = img.height;
+    node.image_stride = img.stride;
+    t.nodes.set(i, node);
+    return Ok(());
+}
+
+pub fn begin_styled(inout t: Tree, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    return t.append(Kind.Group, 0u64, s, "", "", FontWeight.Regular);
+}
+
+pub fn scroll_begin(inout t: Tree, id: u64, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    return scroll_axis(inout t, id, false, style);
+}
+
+pub fn hscroll_begin(inout t: Tree, id: u64, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    return scroll_axis(inout t, id, true, style);
+}
+
+pub fn scroll_axis(inout t: Tree, id: u64, horizontal: bool, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    ensure(id != 0u64, UiError.Invalid);
+    var clipped = style;
+    clipped.clip = true;
+    var s = match clipped.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    if horizontal { s.row = true; }
+    try t.append(Kind.Scroll, id, s, "", "", FontWeight.Regular);
+    if horizontal {
+        let i = t.nodes.len() - 1usize;
+        var n = t.nodes.as_slice()[i];
+        n.scroll_horizontal = true;
+        let _ = t.nodes.set(i, n);
+    }
+    return Ok(());
+}
+
+pub fn end(inout t: Tree) -> Result[(), UiError] { return t.close(false); }
+pub fn scroll_end(inout t: Tree) -> Result[(), UiError] { return t.close(true); }
+pub fn spacer(inout t: Tree, grow: f32) -> Result[(), UiError] can(Alloc) {
+    var s = ResolvedStyle.base();
+    ensure(s.set_grow(grow), UiError.Invalid);
+    return t.append(Kind.Spacer, 0u64, s, "", "", FontWeight.Regular);
+}
+
+pub fn label(inout t: Tree, value: Slice[u8], title: bool) -> Result[(), UiError] can(Alloc) {
+    return t.append(Kind.Label, 0u64, ResolvedStyle.base(), "", value, if title { FontWeight.SemiBold } else { FontWeight.Regular });
+}
+
+pub fn label_styled(inout t: Tree, value: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    return t.append(Kind.Label, 0u64, s, "", value, style.font_weight ?? FontWeight.Regular);
+}
+
+pub fn input(inout t: Tree, id: u64, placeholder: Slice[u8], value: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    var s = ResolvedStyle.base();
+    s.fill = dark().card;
+    s.padding = edges(12.0, 12.0);
+    s.radii = corners(10.0);
+    s.height = Length.Px(44.0);
+    let _ = s.set_grow(1.0);
+    return t.append(Kind.Input, id, s, placeholder, value, FontWeight.Regular);
+}
+
+pub fn input_styled(inout t: Tree, id: u64, value: Slice[u8], placeholder: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    return t.append(Kind.Input, id, s, placeholder, value, FontWeight.Regular);
+}
+
+fn control(inout t: Tree, id: u64, name: Slice[u8], style: ResolvedStyle, weight: FontWeight) -> Result[(), UiError] can(Alloc) {
+    let s = style;
+    var child = ResolvedStyle.base();
+    child.color = s.color;
+    child.font_size = s.font_size; child.italic = s.italic; child.tabular_nums = s.tabular_nums; child.line_height = s.line_height;
+    try t.append(Kind.Button, id, s, name, "", FontWeight.Regular);
+    try t.append(Kind.Label, 0u64, child, "", name, weight);
+    return t.close(false);
+}
+
+pub fn button(inout t: Tree, id: u64, name: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    var s = ResolvedStyle.base();
+    s.fill = dark().control_off;
+    s.height = Length.Px(38.0);
+    s.align_items = Align.Center;
+    s.justify = Align.Center;
+    s.font_size = 12.0;
+    s.padding = edges(16.0, 0.0);
+    s.radii = corners(9.0);
+    let index = t.nodes.len();
+    try control(inout t, id, name, s, FontWeight.Medium);
+    var n = t.nodes.as_slice()[index];
+    n.highlight = true;
+    let _ = t.nodes.set(index, n);
+    return Ok(());
+}
+
+pub fn button_styled(inout t: Tree, id: u64, name: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    return control(inout t, id, name, s, style.font_weight ?? FontWeight.Regular);
+}
+
+pub fn popover(inout t: Tree, anchor: u64, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    ensure(t.find(anchor) != None, UiError.Invalid);
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    s.absolute = true;
+    try t.append(Kind.Overlay, 0u64, s, "", "", FontWeight.Regular);
+    let i = t.nodes.len() - 1usize;
+    var n = t.nodes.as_slice()[i];
+    n.anchor = anchor;
+    let _ = t.nodes.set(i, n);
+    return Ok(());
+}
+
+pub fn context_menu(inout t: Tree, anchor: u64, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    try popover(inout t, anchor, style);
+    let i = t.nodes.len() - 1usize;
+    var menu = t.nodes.as_slice()[i];
+    menu.picker = if style.absolute == None { Picker.Menu } else { Picker.Context };
+    let _ = t.nodes.set(i, menu);
+    return Ok(());
+}
+
+pub fn submenu(inout t: Tree, anchor: u64, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let parent = t.modal();
+    let row = t.find(anchor) ?? return Err(UiError.Invalid);
+    ensure(parent != 0usize && t.active(row, parent) && t.nodes.as_slice()[row].focusable(), UiError.Invalid);
+    try popover(inout t, anchor, style);
+    let i = t.nodes.len() - 1usize;
+    ensure(t.active(i, parent), UiError.Invalid);
+    var menu = t.nodes.as_slice()[i];
+    menu.picker = Picker.Submenu;
+    menu.style.clip = true;
+    let _ = t.nodes.set(i, menu);
+    return Ok(());
+}
+
+pub fn tab_id(base_id: u64, index: usize) -> u64 {
+    return (1u64 << 48u64) | ((base_id & 0xffffffffu64) << 16u64) | ((index as u64) & 0xffffu64);
+}
+
+pub fn option_id(base_id: u64, index: usize) -> u64 {
+    return (2u64 << 48u64) | ((base_id & 0xffffffffu64) << 16u64) | ((index as u64) & 0xffffu64);
+}
+
+pub fn checkbox(inout t: Tree, id: u64, label_text: Slice[u8], checked: bool, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    s.row = true;
+    s.align_items = Align.Center;
+    if style.gap == 0.0 { s.gap = 12.0; }
+    try t.append(Kind.Button, id, s, label_text, if checked { "true" } else { "false" }, FontWeight.Regular);
+    let control = t.nodes.len() - 1usize;
+    var node = t.nodes.as_slice()[control];
+    node.checked = Some(checked);
+    let _ = t.nodes.set(control, node);
+    var box_s = ResolvedStyle.base();
+    box_s.width = Length.Px(16.0);
+    box_s.height = Length.Px(16.0);
+    box_s.radii = corners(4.0);
+    box_s.border_width = 1.5;
+    box_s.border = if checked { dark().focus_ring } else { dark().secondary };
+    box_s.fill = if checked { dark().focus_ring } else { dark().card };
+    box_s.align_items = Align.Center;
+    box_s.justify = Align.Center;
+    try t.append(Kind.Group, 0u64, box_s, "", "", FontWeight.Regular);
+    if checked {
+        var mark_s = ResolvedStyle.base();
+        mark_s.font_size = 11.0;
+        mark_s.color = dark().text;
+        try t.append(Kind.Label, 0u64, mark_s, "", "✓", FontWeight.SemiBold);
+    }
+    try t.close(false);
+    var lbl_s = ResolvedStyle.base();
+    lbl_s.color = s.color;
+    lbl_s.font_size = s.font_size; lbl_s.italic = s.italic; lbl_s.tabular_nums = s.tabular_nums;
+    try t.append(Kind.Label, 0u64, lbl_s, "", label_text, FontWeight.Regular);
+    return t.close(false);
+}
+
+pub fn toggle(inout t: Tree, id: u64, label_text: Slice[u8], on: bool, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    s.row = true;
+    s.align_items = Align.Center;
+    if style.gap == 0.0 { s.gap = 8.0; }
+    try t.append(Kind.Button, id, s, label_text, if on { "on" } else { "off" }, FontWeight.Regular);
+    let control = t.nodes.len() - 1usize;
+    var node = t.nodes.as_slice()[control];
+    node.checked = Some(on);
+    let _ = t.nodes.set(control, node);
+    var track_s = ResolvedStyle.base();
+    track_s.row = true;
+    track_s.width = Length.Px(36.0);
+    track_s.height = Length.Px(20.0);
+    track_s.radii = corners(10.0);
+    track_s.padding = edges(2.0, 2.0);
+    track_s.align_items = Align.Center;
+    track_s.justify = if on { Align.End } else { Align.Start };
+    track_s.fill = if on { dark().focus_ring } else { dark().control_off };
+    try t.append(Kind.Group, 0u64, track_s, "", "", FontWeight.Regular);
+    var thumb_s = ResolvedStyle.base();
+    thumb_s.width = Length.Px(16.0);
+    thumb_s.height = Length.Px(16.0);
+    thumb_s.radii = corners(8.0);
+    thumb_s.fill = dark().text;
+    try t.append(Kind.Group, 0u64, thumb_s, "", "", FontWeight.Regular);
+    try t.close(false);
+    try t.close(false);
+    var lbl_s = ResolvedStyle.base();
+    lbl_s.color = s.color;
+    lbl_s.font_size = s.font_size; lbl_s.italic = s.italic; lbl_s.tabular_nums = s.tabular_nums;
+    try t.append(Kind.Label, 0u64, lbl_s, "", label_text, FontWeight.Regular);
+    return t.close(false);
+}
+
+pub fn slider(inout t: Tree, id: u64, name: Slice[u8], range: Slider, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    ensure(range.valid() && name.len() > 0usize, UiError.Invalid);
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    if style.width == 0.0 { s.width = Length.Px(160.0); }
+    if style.height == 0.0 { s.height = Length.Px(24.0); }
+    if style.bg_rgba == 0u32 { s.fill = dark().control_off; }
+    if style.fg_rgba == 0xffffffffu32 { s.color = ColorRgba.from_srgb(0xfafafaffu32); }
+    try t.append(Kind.Slider, id, s, name, "", FontWeight.Regular);
+    let i = t.nodes.len() - 1usize;
+    var n = t.nodes.as_slice()[i];
+    var normalized = range;
+    normalized.value = range.snap(range.value as f64);
+    n.range = Some(normalized);
+    n.disabled = range.disabled;
+    let _ = t.nodes.set(i, n);
+    try t.bind_motion(i, i);
+    return t.close(false);
+}
+
+fn paint_slider(inout out: Vec[DrawCmd], r: Rect, range: Slider, t: SliderTrack, style: ResolvedStyle) -> Result[(), UiError] can(Alloc) {
+    let h = min(r.height, 4.0);
+    let y = r.y + r.height * 0.5;
+    var track = DrawCmd.new(DrawKind.Rect, rect(r.x, y - h * 0.5, r.width, h));
+    track.radii = corners(h * 0.5);
+    track.color = style.fill;
+    try emit(inout out, track);
+    track.color = if range.disabled { dark().secondary }
+    else if let Some(color) = range.accent_rgba { ColorRgba.from_srgb(color) }
+    else { dark().focus_ring };
+    if range.reversed { track.rect.x = t.center; track.rect.width = r.x + r.width - t.center; }
+    else { track.rect.width = t.center - r.x; }
+    try emit(inout out, track);
+    let radius = t.diameter * 0.5;
+    var knob = DrawCmd.new(DrawKind.Rect, rect(t.center - radius, y - radius, t.diameter, t.diameter));
+    knob.radii = corners(radius);
+    var shadow = DrawCmd.new(DrawKind.Shadow, knob.rect);
+    shadow.radii = knob.radii;
+    shadow.color = ColorRgba.from_srgb(0x0000004du32);
+    shadow.shadow = Some(ShadowSpec { offset: Point { x: 0.0, y: 1.0 }, blur: 3.0,
+            spread: 0.0, inset: false, color: shadow.color });
+    try emit(inout out, shadow);
+    knob.color = if range.disabled { dark().secondary } else { style.color };
+    try emit(inout out, knob);
+    return Ok(());
+}
+
+pub fn select(inout t: Tree, id: u64, name: Slice[u8], selected: Option[usize], open: bool, options: Slice[Slice[u8]], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let empty = [ByteRange { start: 0usize, end: 0usize }];
+    return select_labels(inout t, id, name, selected, open, options, "", empty[..0usize], style, None);
+}
+
+pub fn select_labels(inout t: Tree, id: u64, name: Slice[u8], selected: Option[usize], open: bool,
+    options: Slice[Slice[u8]], bytes: Slice[u8], labels: Slice[ByteRange], style: UiStyle, menu: Option[SelectMenu]) -> Result[(), UiError] can(Alloc) {
+    let count = if labels.len() > 0usize { labels.len() } else { options.len() };
+    ensure(name.len() > 0usize && id != 0u64 && count <= 65536usize && (!open || count > 0usize), UiError.Invalid);
+    if let Some(i) = selected { ensure(i < count, UiError.Invalid); }
+    for r in labels { ensure(r.start <= r.end && r.end <= bytes.len(), UiError.Invalid); }
+    let value = match selected { Some(i) => if labels.len() > 0usize { bytes[labels[i].start..labels[i].end] } else { options[i] }, None => "" };
+    let trigger = t.nodes.len();
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    s.row = true;
+    s.align_items = Align.Center;
+    s.justify = Align.Between;
+    if style.bg_rgba == 0u32 { s.fill = if open { ColorRgba.from_srgb(0x212224ffu32) } else { dark().card }; }
+    if style.height == 0.0 { s.height = Length.Px(max(28.0, s.font_size * 1.25 + 10.0)); }
+    if style.pad_x == 0.0 && style.pad_y == 0.0 { s.padding = edges(8.0, 0.0); }
+    if style.radius == 0.0 && style.radii == None { s.radii = corners(6.0); }
+    if style.gap == 0.0 { s.gap = 8.0; }
+    try t.append(Kind.Button, id, s, name, value, FontWeight.Regular);
+    var field = t.nodes.as_slice()[trigger];
+    field.picker = if open { Picker.Open } else { Picker.Closed };
+    let _ = t.nodes.set(trigger, field);
+    var lbl_s = ResolvedStyle.base();
+    lbl_s.color = s.color;
+    lbl_s.font_size = s.font_size; lbl_s.italic = s.italic; lbl_s.tabular_nums = s.tabular_nums;
+    let weight = style.font_weight ?? FontWeight.Regular;
+    if style.width > 0.0 {
+        // Both the arrow and the current option's checkmark must stay inside
+        // a fixed-width field, even when a device name exceeds the viewport.
+        lbl_s.max_width = max(0.0, style.width - s.padding.left - s.padding.right - s.gap - s.font_size);
+        lbl_s.ellipsis = true;
+    }
+    try t.append(Kind.Label, 0u64, lbl_s, "", if selected == None { name } else { value }, weight);
+    var arrow_s = ResolvedStyle.base();
+    arrow_s.color = if menu != None { s.color } else { dark().secondary };
+    arrow_s.font_size = s.font_size + 2.0;
+    try t.append(Kind.Label, 0u64, arrow_s, "", if open { "⌃" } else { "⌄" }, FontWeight.Regular);
+    try t.close(false);
+    if open {
+        var pop_style = UiStyle {
+            bg_rgba: if style.bg_rgba != 0u32 { style.bg_rgba } else { 0x121314ffu32 },
+            border_rgba: if style.border_rgba != 0u32 { style.border_rgba } else { 0xffffff10u32 },
+            border_width: if style.border_width > 0.0 { style.border_width } else { 1.0 },
+            radius: if style.radius > 0.0 { style.radius } else { 6.0 },
+            pad_x: 4.0, pad_y: 4.0, gap: 2.0,
+            width: style.width,
+            ..default
+        };
+        if let Some(theme) = menu {
+            ensure(valid_size(theme.gap), UiError.Invalid);
+            pop_style = theme.popup;
+            pop_style.width = style.width;
+        }
+        let popup = t.nodes.len();
+        try popover(inout t, id, pop_style);
+        var list = t.nodes.as_slice()[popup];
+        list.picker = Picker.List;
+        list.style.align_items = Align.Stretch;
+        list.style.clip = true;
+        list.style.font_size = s.font_size;
+        if let Some(theme) = menu { list.align_current = theme.align_current && selected != None; list.picker_gap = theme.gap; }
+        else { list.style.shadow = Some(ShadowSpec { offset: Point { x: 0.0, y: 4.0 }, blur: 10.0,
+                    spread: 0.0, inset: false, color: ColorRgba.from_srgb(0x00000066u32) }); }
+        list.label = field.label;
+        let _ = t.nodes.set(popup, list);
+        if style.width > 0.0 { lbl_s.max_width = max(0.0, style.width - 40.0 - s.font_size); }
+        var custom: Option[ResolvedStyle] = None;
+        if let Some(theme) = menu {
+            let row = theme.row.resolve() ?? return Err(UiError.Invalid);
+            custom = Some(row);
+            lbl_s.ellipsis = false;
+            lbl_s.line_height = row.line_height;
+            if style.width > 0.0 {
+                lbl_s.max_width = max(0.0, style.width - list.style.padding.left - list.style.padding.right
+                    - row.padding.left - row.padding.right - row.gap - s.font_size);
+            }
+        }
+        for i in 0usize..count {
+            var opt_s = ResolvedStyle.base();
+            opt_s.padding = edges(12.0, 0.0);
+            opt_s.min_height = max(28.0, s.font_size * 1.25 + 10.0);
+            opt_s.row = true;
+            opt_s.gap = 8.0;
+            opt_s.align_items = Align.Center;
+            opt_s.justify = Align.Between;
+            opt_s.radii = corners(4.0);
+            opt_s.color = s.color;
+            opt_s.font_size = s.font_size;
+            let current = selected == Some(i);
+            if let Some(theme) = menu {
+                opt_s = custom ?? return Err(UiError.Invalid);
+                opt_s.row = true;
+                opt_s.align_items = Align.Center;
+                opt_s.justify = Align.Between;
+                if current { opt_s.fill = ColorRgba.from_srgb(theme.selected_bg); opt_s.color = ColorRgba.from_srgb(theme.selected_fg); }
+                lbl_s.color = opt_s.color;
+            } else if current { opt_s.fill = dark().control_off; }
+            let index = t.nodes.len();
+            let text = if labels.len() > 0usize { bytes[labels[i].start..labels[i].end] } else { options[i] };
+            let row_weight = if let Some(theme) = menu { theme.row.font_weight ?? weight } else { weight };
+            try t.append(Kind.Button, option_id(id, i), opt_s, text, "", row_weight);
+            try t.append(Kind.Label, 0u64, lbl_s, "", text, row_weight);
+            if current { try t.append(Kind.Label, 0u64, lbl_s, "", "✓", FontWeight.Medium); }
+            try t.close(false);
+            var item = t.nodes.as_slice()[index];
+            item.picker = if current { Picker.Current } else { Picker.Item };
+            let _ = t.nodes.set(index, item);
+        }
+        try t.close(false);
+    }
+    return Ok(());
+}
+
+pub fn tabs(inout t: Tree, id: u64, labels: Slice[Slice[u8]], active_index: usize, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    ensure(id != 0u64 && active_index < labels.len() && labels.len() <= 65536usize, UiError.Invalid);
+    var bar_s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    bar_s.row = true;
+    bar_s.align_items = Align.Center;
+    if style.radius == 0.0 && style.radii == None { bar_s.radii = corners(6.0); }
+    if style.border_width == 0.0 { bar_s.border_width = 1.0; bar_s.border = dark().border; }
+    let list_index = t.nodes.len();
+    try t.append(Kind.Group, id, bar_s, "", "", FontWeight.Regular);
+    var list = t.nodes.as_slice()[list_index];
+    list.tab = Tab.List;
+    let _ = t.nodes.set(list_index, list);
+    for i in 0usize..labels.len() {
+        let active = i == active_index;
+        var tab_s = ResolvedStyle.base();
+        tab_s.padding = edges(12.0, 0.0);
+        tab_s.min_height = max(28.0, bar_s.font_size * 1.25 + 10.0);
+        tab_s.radii = corners(6.0);
+        if style.width > 0.0 { let _ = tab_s.set_grow(1.0); }
+        if active { tab_s.fill = dark().card; }
+        tab_s.color = if style.fg_rgba != 0xffffffffu32 { bar_s.color } else if active { dark().text } else { dark().secondary };
+        tab_s.font_size = bar_s.font_size; tab_s.italic = bar_s.italic; tab_s.tabular_nums = bar_s.tabular_nums;
+        tab_s.align_items = Align.Center;
+        tab_s.justify = Align.Center;
+        let index = t.nodes.len();
+        try control(inout t, tab_id(id, i), labels[i], tab_s, FontWeight.Regular);
+        var item = t.nodes.as_slice()[index];
+        if active { try t.bind_motion(list_index, index); }
+        item.tab = if active { Tab.Selected } else { Tab.Inactive };
+        let _ = t.nodes.set(index, item);
+        if style.fg_rgba == 0xffffffffu32 { try t.bind_motion(index, index); }
+    }
+    return t.close(false);
+}
+
+pub fn modal_begin(inout t: Tree, title: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    s.absolute = true;
+    if style.bg_rgba == 0u32 { s.fill = dark().card; }
+    if style.border_width == 0.0 {
+        s.border_width = 1.0;
+        s.border = dark().border;
+    }
+    if style.radius == 0.0 && style.radii == None { s.radii = corners(12.0); }
+    if style.pad_x == 0.0 && style.pad_y == 0.0 { s.padding = edges(16.0, 16.0); }
+    if style.gap == 0.0 { s.gap = 12.0; }
+    try t.append(Kind.Overlay, 0u64, s, title, "", FontWeight.Regular);
+    if title.len() > 0usize {
+        var title_s = ResolvedStyle.base();
+        title_s.color = s.color;
+        title_s.italic = style.italic; title_s.tabular_nums = style.tabular_nums;
+        title_s.font_size = if style.font_size > 0.0 { style.font_size } else { 16.0 };
+        try t.append(Kind.Label, 0u64, title_s, "", title, FontWeight.SemiBold);
+    }
+    return Ok(());
+}
+
+pub fn modal_end(inout t: Tree) -> Result[(), UiError] {
+    return t.close(false);
+}
+
+pub fn multiline_input(inout t: Tree, id: u64, value: Slice[u8], placeholder: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    if style.bg_rgba == 0u32 { s.fill = dark().card; }
+    if style.pad_x == 0.0 && style.pad_y == 0.0 { s.padding = edges(10.0, 10.0); }
+    if style.radius == 0.0 && style.radii == None { s.radii = corners(8.0); }
+    if style.height == 0.0 { s.height = Length.Px(96.0); }
+    try t.append(Kind.Input, id, s, placeholder, value, FontWeight.Regular);
+    let i = t.nodes.len() - 1usize;
+    var n = t.nodes.as_slice()[i];
+    n.multiline = true;
+    let _ = t.nodes.set(i, n);
+    let _ = t.editors.with_mut::[()](n.editor, |inout ed| { ed.multiline = true; });
+    return Ok(());
+}
+
+fn first_row(scroll_offset: f32, item_height: f32, total_items: usize) -> usize {
+    let index = floor_f64((max(0.0, scroll_offset) as f64) / (item_height as f64));
+    if index >= (total_items as f64) { return total_items; }
+    return index as usize;
+}
+
+// Return a half-open range with one extra row to cover a partially scrolled item.
+pub fn visible_range(scroll_offset: f32, viewport_height: f32, item_height: f32, total_items: usize) -> (usize, usize) {
+    if total_items == 0usize || !is_finite(scroll_offset as f64) ||
+    !valid_size(item_height) || item_height == 0.0 ||
+    !valid_size(viewport_height) || viewport_height == 0.0 {
+        return (0usize, 0usize);
+    }
+    let first = first_row(scroll_offset, item_height, total_items);
+    let count = ceil_f64((viewport_height as f64) / (item_height as f64));
+    if count >= ((total_items - first) as f64) { return (first, total_items); }
+    return (first, first + (count as usize) + 1usize);
+}
+
+pub fn virtual_list_begin(inout t: Tree, id: u64, total_items: usize, item_height: f32, scroll_offset: f32, style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    let height = (total_items as f32) * item_height;
+    ensure(id != 0u64 && valid_size(height) && valid_size(item_height) && item_height > 0.0 &&
+        is_finite(scroll_offset as f64), UiError.Invalid);
+    var clipped = style;
+    clipped.clip = true;
+    var s = match clipped.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    try t.append(Kind.Scroll, id, s, "", "", FontWeight.Regular);
+    let idx = t.nodes.len() - 1usize;
+    var n = t.nodes.as_slice()[idx];
+    n.scroll = max(0.0, scroll_offset);
+    n.virtual_height = Some(height);
+    let _ = t.nodes.set(idx, n);
+    let first = first_row(scroll_offset, item_height, total_items);
+    if first > 0usize {
+        var pad_top = ResolvedStyle.base();
+        pad_top.height = Length.Px((first as f32) * item_height);
+        try t.append(Kind.Spacer, 0u64, pad_top, "", "", FontWeight.Regular);
+    }
+    return Ok(());
+}
+
+pub fn tooltip(inout t: Tree, text: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc) {
+    var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+    if style.bg_rgba == 0u32 { s.fill = dark().card; }
+    if style.border_width == 0.0 {
+        s.border_width = 1.0;
+        s.border = dark().border;
+    }
+    if style.radius == 0.0 && style.radii == None { s.radii = corners(6.0); }
+    if style.pad_x == 0.0 && style.pad_y == 0.0 { s.padding = edges(8.0, 4.0); }
+    try t.append(Kind.Group, 0u64, s, "", "", FontWeight.Regular);
+    var lbl_s = ResolvedStyle.base();
+    lbl_s.color = s.color;
+    lbl_s.italic = style.italic; lbl_s.tabular_nums = style.tabular_nums;
+    lbl_s.font_size = if style.font_size > 0.0 { style.font_size } else { 12.0 };
+    try t.append(Kind.Label, 0u64, lbl_s, "", text, FontWeight.Regular);
+    return t.close(false);
+}
+
+pub fn text_style(n: Element) -> TextStyle {
+    return TextStyle { size: n.style.font_size, weight: n.weight, italic: n.style.italic, tabular_nums: n.style.tabular_nums, line_height: if n.style.line_height > 0.0 { n.style.line_height } else { n.style.font_size * 1.25 }, tracking: 0.0 };
+}
+
+fn shape(inout engine: TextEngine, n: Element, value: Slice[u8], width: f32, scale: f32) -> Result[MeasuredText, UiError] can(Alloc, Ffi) {
+    // Sample advances at half-device-pixel intervals. Rasterization uses the
+    // actual frame scale and the logical glyph sizes in the resulting run.
+    let wrap = width >= 0.0 && (n.kind != Kind.Input || n.multiline);
+    let q = TextRequest { text: value, style: text_style(n), scale: if n.style.font_size * scale <= 1024.0 { scale * 2.0 } else { scale }, wrap: wrap,
+        width: if width < 0.0 { TextWidth.MaxContent } else { TextWidth.Definite(width) } };
+    if n.kind == Kind.Label && n.style.ellipsis && width >= 0.0 {
+        let fit = try engine.ellipsize(q, width) else |e| return Err(UiError.Native);
+        return Ok(fit);
+    }
+    let m = try engine.measure(q) else |e| return Err(UiError.Native);
+    return Ok(m);
+}
+
+fn shape_size(inout engine: TextEngine, n: Element, value: Slice[u8], width: f32, scale: f32) -> Result[Size, UiError] can(Alloc, Ffi) {
+    let wrap = width >= 0.0 && (n.kind != Kind.Input || n.multiline);
+    let q = TextRequest { text: value, style: text_style(n), scale: if n.style.font_size * scale <= 1024.0 { scale * 2.0 } else { scale }, wrap: wrap,
+        width: if width < 0.0 { TextWidth.MaxContent } else { TextWidth.Definite(width) } };
+    if n.kind == Kind.Label && n.style.ellipsis && width >= 0.0 {
+        let fit = try engine.ellipsize_size(q, width) else |e| return Err(UiError.Native);
+        return Ok(fit);
+    }
+    let sz = try engine.measure_size(q) else |e| return Err(UiError.Native);
+    return Ok(sz);
+}
+
+fn measure_node_size(t: Tree, inout engine: TextEngine, n: Element, width: f32, scale: f32) -> Result[Size, UiError] can(Alloc, Ffi) {
+    if n.kind == Kind.Input {
+        let measured = t.editors.with::[Result[Size, UiError]](n.editor, |ed| {
+                return shape_size(inout engine, n, if n.secure || ed.secure { "" } else { ed.value() }, width, scale);
+            });
+        return measured ?? Err(UiError.Native);
+    }
+    return shape_size(inout engine, n, t.data(n.value), width, scale);
+}
+
+// A callback may accept an edit without rebuilding the tree. Layout,
+// pointer hit testing and paint must all use the current editor value.
+fn measure_node(t: Tree, inout engine: TextEngine, n: Element, width: f32, scale: f32) -> Result[MeasuredText, UiError] can(Alloc, Ffi) {
+    if n.kind == Kind.Input {
+        let measured = t.editors.with::[Result[MeasuredText, UiError]](n.editor, |ed| {
+                return shape(inout engine, n, if n.secure || ed.secure { "" } else { ed.value() }, width, scale);
+            });
+        return measured ?? Err(UiError.Native);
+    }
+    return shape(inout engine, n, t.data(n.value), width, scale);
+}
+
+// Work from the innermost scrolling ancestor outwards in unscrolled layout
+// coordinates. A later manual scroll must be free to hide the focused node.
+fn reveal_target(inout t: Tree, l: LayoutTree) {
+    let target = t.reveal_id;
+    t.reveal_id = 0u64;
+    var i = match t.find(target) { Some(v) => v, None => return };
+    var r = l.nodes.as_slice()[i].bounds;
+    while i != 0usize && t.nodes.as_slice()[i].kind != Kind.Overlay {
+        i = t.nodes.as_slice()[i].parent;
+        var n = t.nodes.as_slice()[i];
+        if n.kind != Kind.Scroll { continue; }
+        let item = l.nodes.as_slice()[i];
+        let b = item.bounds;
+        let p = n.style.padding;
+        let w = max(0.0, b.width - p.left - p.right);
+        let h = max(0.0, b.height - p.top - p.bottom);
+        if n.scroll_horizontal {
+            n.scroll_x = min(max(0.0, item.extent.width - w),
+                reveal(n.scroll_x, r.x - b.x - p.left, r.width, w, item.extent.width));
+        }
+        // Virtual list offsets belong to the caller that materializes the rows.
+        if n.virtual_height == None {
+            n.scroll = min(max(0.0, item.extent.height - h),
+                reveal(n.scroll, r.y - b.y - p.top, r.height, h, item.extent.height));
+        }
+        r.x -= n.scroll_x;
+        r.y -= n.scroll;
+        let _ = t.nodes.set(i, n);
+    }
+}
+
+// Labels can extend outside their layout box. Track the actual bitmap
+// bearings at this scale, including combining marks and wrapped lines.
+fn label_ink(inout engine: TextEngine, m: MeasuredText, r: Rect, origin: Point, scale: f32) -> Result[Rect, UiError] can(Alloc, Ffi) {
+    var left = r.x; var top = r.y;
+    var right = r.x + r.width; var bottom = r.y + r.height;
+    let count = match engine.lookup(m.run_id) { Some(run) => run.glyphs.len(), None => return Err(UiError.Native) };
+    for i in 0usize..count {
+        let g = match engine.lookup(m.run_id) { Some(run) => run.glyphs[i], None => return Err(UiError.Native) };
+        let pen = glyph_origin(origin.x * scale + g.position.x * scale);
+        let b = try engine.raster_phase(g.face_id, g.glyph_id, g.size * scale, pen.phase) else |e| return Err(UiError.Native);
+        if b.width == 0usize || b.height == 0usize { continue; }
+        let x = pen.x as f32 + b.bearing_x as f32;
+        let y = floor_f64((origin.y * scale + g.position.y * scale + 0.5) as f64) as f32 - b.bearing_y as f32;
+        left = min(left, x / scale); top = min(top, y / scale);
+        right = max(right, (x + b.width as f32) / scale); bottom = max(bottom, (y + b.height as f32) / scale);
+    }
+    return Ok(rect(left, top, right - left, bottom - top));
+}
+
+pub fn layout(inout t: Tree, inout engine: TextEngine, viewport: Size, scale: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    ensure(valid_size(scale) && scale > 0.0 && viewport.width > 0.0 && viewport.height > 0.0, UiError.Invalid);
+    let rescaled = scale != t.scale;
+    if t.viewport != viewport || rescaled { t.full_damage = true; }
+    t.revision += 1u64;
+    t.viewport = viewport;
+    t.scale = scale;
+    var l = LayoutTree.new();
+    defer (move l).dispose();
+    let _ = l.nodes.reserve(t.nodes.len());
+    for n in t.nodes.as_slice() {
+        var st = n.style;
+        if n.picker == Picker.List { st.max_width = viewport.width; }
+        if n.picker == Picker.Submenu { st.max_width = min(st.max_width, viewport.width); }
+        if n.parent < t.nodes.len() && (t.nodes.as_slice()[n.parent].scroll_horizontal || t.nodes.as_slice()[n.parent].virtual_height != None) {
+            st.shrink = 0.0;
+            if st.grow == 0.0 { st.basis = Length.Auto; }
+        }
+        let index = try l.add(n.parent, st) else |e| return Err(UiError.Native);
+        if n.style.grid_columns > 0usize {
+            try l.template(index, true, Template.Repeat(n.style.grid_columns, Track.Fr(1.0))) else |e| return Err(UiError.Native);
+        }
+    }
+    var failed = false;
+    try l.layout(viewport, |i, w, h| {
+            let n = t.nodes.as_slice()[i];
+            if n.kind == Kind.Label || n.kind == Kind.Input {
+                match measure_node_size(t, inout engine, n, w, scale) { Ok(sz) => return sz, Err(_) => { failed = true; } }
+            }
+            return Size { width: 0.0, height: 0.0 };
+        }) else |e| return Err(UiError.Native);
+    ensure(!failed, UiError.Native);
+    let reveal_choice = (t.reveal_id != 0u64 && t.reveal_id == t.focus) || rescaled;
+    if t.reveal_id != 0u64 { reveal_target(inout t, l); }
+    let screen = rect(0.0, 0.0, viewport.width, viewport.height);
+    for i in 0usize..t.nodes.len() {
+        var n = t.nodes.as_slice()[i];
+        let node = l.nodes.as_slice()[i];
+        var r = node.bounds;
+        var clip = screen;
+        if n.kind == Kind.Overlay {
+            if let Some(k) = t.find(n.anchor) {
+                let a = t.nodes.as_slice()[k].bounds;
+                r.x = max(0.0, min(a.x, viewport.width - r.width));
+                if n.picker == Picker.List {
+                    let gap = n.picker_gap;
+                    let below = max(0.0, viewport.height - a.y - a.height - gap);
+                    let above = max(0.0, a.y - gap);
+                    let upward = r.height > below && above > below;
+                    let room = if n.align_current { viewport.height } else { max(above, below) };
+                    // On very small surfaces allow the menu to overlap its
+                    // trigger rather than clipping the only usable row.
+                    r.height = min(r.height, min(viewport.height, max(room, n.style.font_size * 2.0 + 16.0)));
+                    var top = if upward { a.y - gap - r.height } else { a.y + a.height + gap };
+                    if n.align_current {
+                        // Anchor to the selected row even as keyboard focus moves.
+                        top = a.y - n.style.padding.top;
+                        for j in i + 1usize..t.nodes.len() {
+                            let item = t.nodes.as_slice()[j];
+                            if item.depth <= n.depth { break; }
+                            if item.parent == i && item.picker == Picker.Current {
+                                let row = l.nodes.as_slice()[j].bounds;
+                                top = a.y + (a.height - row.height) * 0.5 - (row.y - node.bounds.y);
+                                break;
+                            }
+                        }
+                    }
+                    r.y = max(0.0, min(viewport.height - r.height, top));
+                } else if n.picker == Picker.Context {
+                    r.x = max(0.0, min(viewport.width - r.width, n.style.left));
+                    r.y = max(0.0, min(viewport.height - r.height, n.style.top));
+                } else if n.picker == Picker.Submenu {
+                    r.height = min(r.height, viewport.height);
+                    let right = a.x + a.width;
+                    let x = if right + r.width <= viewport.width { right } else { a.x - r.width };
+                    r.x = max(0.0, min(viewport.width - r.width, x));
+                    r.y = max(0.0, min(viewport.height - r.height, a.y));
+                } else {
+                    r.y = if a.y + a.height + r.height <= viewport.height { a.y + a.height } else { max(0.0, a.y - r.height) };
+                }
+                if n.scrolling_overlay() && (reveal_choice || n.bounds.height != r.height) {
+                    if let Some(focus) = t.find(t.focus) {
+                        if t.active(focus, i) {
+                            let row = l.nodes.as_slice()[focus].bounds;
+                            let padding = n.style.padding;
+                            let space = max(0.0, r.height - padding.top - padding.bottom);
+                            n.scroll = reveal(n.scroll, row.y - node.bounds.y - padding.top, row.height, space, node.extent.height);
+                        }
+                    }
+                }
+            } else {
+                r.x = max(0.0, (viewport.width - r.width) * 0.5);
+                r.y = max(0.0, (viewport.height - r.height) * 0.5);
+            }
+        } else if i != 0usize {
+            let p = t.nodes.as_slice()[n.parent];
+            let base = l.nodes.as_slice()[n.parent].bounds;
+            r.x += p.bounds.x - base.x - p.scroll_x;
+            r.y += p.bounds.y - base.y - p.scroll;
+            clip = if p.style.clip { intersect(p.bounds, p.clip) } else { p.clip };
+            if p.kind == Kind.Scroll && p.style.scrollbar != None {
+                let pad = p.style.padding;
+                var right = p.bounds.x + p.bounds.width - pad.right;
+                if !p.style.overlay_scrollbar {
+                    if let Some(bar) = p.scrollbar() { right = bar.track.x; }
+                }
+                clip = intersect(clip, rect(p.bounds.x + pad.left, p.bounds.y + pad.top,
+                    max(0.0, right - p.bounds.x - pad.left), max(0.0, p.bounds.height - pad.top - pad.bottom)));
+            } else if p.scrolling_overlay() {
+                let pad = p.style.padding;
+                clip = intersect(clip, rect(p.bounds.x, p.bounds.y + pad.top, p.bounds.width,
+                    max(0.0, p.bounds.height - pad.top - pad.bottom)));
+            }
+        }
+        var ink = n.ink;
+        n.baseline = None;
+        n.measured = None;
+        let pad = n.style.padding;
+        if n.kind == Kind.Label || n.kind == Kind.Input {
+            let m = try measure_node(t, inout engine, n, max(0.0, r.width - pad.left - pad.right), scale);
+            n.measured = Some(m);
+            let vis = intersect(r, clip);
+            if n.kind == Kind.Label && (n.dirty || rescaled || r != n.bounds || ink == None) {
+                if vis.width > 0.0 && vis.height > 0.0 {
+                    ink = Some(try label_ink(inout engine, m, r, Point { x: r.x + pad.left, y: r.y + pad.top }, scale));
+                } else if ink == None {
+                    ink = Some(r);
+                }
+            }
+            if n.kind == Kind.Input {
+                if t.focus == n.id {
+                    if let Some(run) = engine.lookup(m.run_id) {
+                        let _ = t.editors.with::[()](n.editor, |ed| {
+                                let line = text_style(n).line_height;
+                                let pos = caret_at(run, ed.cursor, ed.trailing_edge());
+                                n.text_x = reveal_caret(n.text_x, pos.x, scale, r.width - pad.left - pad.right, pad.right, m.size.width);
+                                n.text_y = reveal(n.text_y, (pos.line as f32) * line, line, r.height - pad.top - pad.bottom, m.size.height);
+                            });
+                    }
+                } else { n.text_x = 0.0; n.text_y = 0.0; }
+            }
+            n.baseline = Some(r.y + pad.top + (floor_f64((m.first_baseline * scale) as f64) as f32) / scale);
+        }
+        let _ = t.nodes.set(i, n);
+        let limit_x = if n.scroll_horizontal { node.extent.width + pad.left + pad.right - r.width } else { 0.0 };
+        let content_height = match n.virtual_height { Some(h) => h, None => node.extent.height };
+        t.place_xy(i, r, clip, limit_x, content_height + pad.top + pad.bottom - r.height, ink);
+    }
+    var i = t.nodes.len();
+    while i > 1usize {
+        i -= 1usize;
+        let n = t.nodes.as_slice()[i];
+        var parent = t.nodes.as_slice()[n.parent];
+        if n.baseline != None && !n.style.absolute { parent.baseline = n.baseline;
+            let _ = t.nodes.set(n.parent, parent); }
+    }
+    return Ok(());
+}
+
+fn emit(inout out: Vec[DrawCmd], cmd: DrawCmd) -> Result[(), UiError] can(Alloc) {
+    try out.push(cmd) else |e| return Err(UiError.Native);
+    return Ok(());
+}
+
+fn solid(inout out: Vec[DrawCmd], r: Rect, c: ColorRgba) -> Result[(), UiError] can(Alloc) {
+    var cmd = DrawCmd.new(DrawKind.Rect, r);
+    cmd.color = c;
+    return emit(inout out, cmd);
+}
+
+fn caret_width(scale: f32) -> f32 {
+    return max(1.0, floor_f64(((1.5 as f32) * scale + 0.5) as f64) as f32) / scale;
+}
+
+// When a line fits, the stem at its right edge can occupy the padding.
+fn reveal_caret(previous: f32, x: f32, scale: f32, width: f32, padding: f32, total: f32) -> f32 {
+    let stem = caret_width(scale);
+    if total <= width && x + stem <= width + padding { return 0.0; }
+    return reveal(previous, x, stem, width, total);
+}
+
+fn reveal(previous: f32, start: f32, extent: f32, space: f32, total: f32) -> f32 {
+    let room = max(0.0, space - extent);
+    let offset = max(start - room, min(previous, start));
+    return max(0.0, min(offset, max(total - space, start - room)));
+}
+
+// Use the run belonging to the displayed frame, including its scroll offset.
+// Wayland may deliver the final position and release in the same batch.
+pub fn point_editor(inout tree: Tree, engine: TextEngine, p: Point, extend: bool) {
+    let id = tree.capture;
+    if id == 0u64 || id != tree.focus { return; }
+    let i = match tree.find(id) { Some(v) => v, None => return };
+    let n = tree.nodes.as_slice()[i];
+    if n.kind != Kind.Input || n.secure { return; }
+    let m = match n.measured { Some(v) => v, None => return };
+    let run = match engine.lookup(m.run_id) { Some(v) => v, None => return };
+    let x = p.x - n.bounds.x - n.style.padding.left + n.text_x;
+    let y = p.y - n.bounds.y - n.style.padding.top + n.text_y;
+    let line = if n.multiline { min(run.lines.len() as f32, max(0.0, y / text_style(n).line_height)) as usize } else { 0usize };
+    let pos = hit_test(run, line, x);
+    let _ = tree.update_editor(id, |inout ed| {
+            if !ed.secure && ed.preedit.is_empty() { ed.seek_line(run, line, pos, extend); }
+        });
+}
+
+// Navigation may follow an edit before the next layout pass. In that case
+// the previous frame's run no longer describes the current byte offsets.
+pub fn move_editor(inout tree: Tree, inout engine: TextEngine, n: Element, key: KeyEvent) -> Result[(), UiError] can(Alloc, Ffi) {
+    let horizontal = key.keysym == 65361u32 || key.keysym == 65363u32;
+    let vertical = key.keysym == 65362u32 || key.keysym == 65364u32;
+    let forward = key.keysym == 65363u32 || key.keysym == 65364u32 || key.keysym == 65367u32;
+    let extend = key.mods.shift;
+    let word = key.mods.ctrl || key.mods.alt;
+    if !horizontal && ((!vertical && key.mods.ctrl) || !n.multiline || n.secure) {
+        let _ = tree.update_editor(n.id, |inout ed| { ed.seek(if forward { ed.value().len() } else { 0usize }, extend); });
+        return Ok(());
+    }
+    let scale = tree.scale;
+    var status: Result[(), UiError] = Ok(());
+    let _ = tree.update_editor(n.id, |inout ed| {
+            if horizontal && (n.secure || ed.secure) { ed.navigate(forward, word, extend); return; }
+            let m = match n.measured {
+                Some(v) => v,
+                None => match shape(inout engine, n, ed.value(), max(0.0, n.bounds.width - n.style.padding.left - n.style.padding.right), scale) {
+                    Ok(v) => v, Err(e) => { status = Err(e); return; },
+                },
+            };
+            let run = match engine.lookup(m.run_id) { Some(v) => v, None => { status = Err(UiError.Native); return; } };
+            if horizontal { ed.visual(run, forward, word, extend); }
+            else if vertical { ed.move_vertical(run, forward, extend); }
+            else { ed.line_edge(run, forward, extend); }
+        });
+    return status;
+}
+
+fn glyphs(inout out: Vec[DrawCmd], engine: TextEngine, m: MeasuredText, origin: Rect, color: ColorRgba) -> Result[(), UiError] can(Alloc) {
+    let run = match engine.lookup(m.run_id) { Some(v) => v, None => return Err(UiError.Native) };
+    for i in 0usize..run.glyphs.len() {
+        var cmd = DrawCmd.new(DrawKind.Glyph, origin);
+        cmd.run_id = m.run_id;
+        cmd.glyph_index = i;
+        cmd.color = color;
+        try emit(inout out, cmd);
+    }
+    return Ok(());
+}
+
+fn paint_text(inout out: Vec[DrawCmd], t: Tree, n: Element, inout engine: TextEngine, m: MeasuredText, inout caret: Rect) -> Result[(), UiError] can(Alloc, Ffi) {
+    let pad = n.style.padding;
+    let r = n.bounds;
+    var origin = rect(r.x + pad.left, r.y + pad.top, max(0.0, r.width - pad.left - pad.right), m.size.height);
+    if n.kind == Kind.Label {
+        let parent = t.nodes.as_slice()[n.parent];
+        var color = n.style.color;
+        if let Some(v) = t.tab_tint(parent) {
+            color = tab_ink(v);
+            // Rune mixes the hover tint over the selection ink in linear light.
+            let k = t.highlight_amount(parent);
+            if k > 0.0 {
+                let ink = dark().text;
+                color.r += (ink.r - color.r) * k;
+                color.g += (ink.g - color.g) * k;
+                color.b += (ink.b - color.b) * k;
+            }
+        }
+        try glyphs(inout out, engine, m, origin, color);
+        if n.style.strikethrough {
+            let run = match engine.lookup(m.run_id) { Some(v) => v, None => return Err(UiError.Native) };
+            let thickness = max(1.0 / t.scale, n.style.font_size / 14.0);
+            for line in run.lines {
+                if line.width <= 0.0 { continue; }
+                let y = origin.y + line.baseline - n.style.font_size * 0.32;
+                try solid(inout out, snapped(rect(origin.x + line.left, y, line.width, thickness), t.scale), color);
+            }
+        }
+        return Ok(());
+    }
+    let height = max(0.0, r.height - pad.top - pad.bottom);
+    let clip_width = origin.width + min(caret_width(t.scale), pad.right);
+    try emit(inout out, DrawCmd.new(DrawKind.PushClip, rect(origin.x, origin.y, clip_width, height)));
+    var display = StrBuf.new();
+    defer (move display).dispose();
+    var a = 0usize;
+    var b = 0usize;
+    var cursor = 0usize;
+    var masked = n.secure;
+    var trailing = false;
+    var composing = false;
+    var hide = false;
+    let _ = t.editors.with::[()](n.editor, |ed| {
+            a = ed.start();
+            b = ed.end();
+            cursor = ed.cursor;
+            masked = masked || ed.secure;
+            if masked {
+                // Map UTF-8 byte offsets to bullet positions, including a
+                // selection or a caret in the middle of a password.
+                a = 0usize; b = 0usize; cursor = 0usize;
+                for i in 0usize..ed.value().len() {
+                    if (ed.value()[i] & 192u8) == 128u8 { continue; }
+                    display.append("•");
+                    if i < ed.start() { a = display.len(); }
+                    if i < ed.end() { b = display.len(); }
+                    if i < ed.cursor { cursor = display.len(); }
+                }
+            } else if !ed.preedit.is_empty() {
+                composing = true;
+                display.append(ed.value()[..a]);
+                display.append(ed.preedit.as_slice());
+                b = display.len();
+                display.append(ed.value()[ed.end()..]);
+                hide = ed.pre_end < 0i32;
+                cursor = if hide { a } else { a + (ed.pre_end as usize) };
+            } else { trailing = ed.trailing_edge(); display.append(ed.value()); }
+        });
+    ensure(!display.failed(), UiError.Native);
+    let empty = display.is_empty();
+    let focused = t.window_focused && t.focus == n.id;
+    let bytes = if empty { t.data(n.label) } else { display.as_slice() };
+    let measured = if !empty && !masked && !composing { m } else { try shape(inout engine, n, bytes, origin.width, t.scale) };
+    let run = match engine.lookup(measured.run_id) { Some(v) => v, None => return Err(UiError.Native) };
+    let line = text_style(n).line_height;
+    let at = caret_at(run, cursor, trailing);
+    let point = Point { x: at.x, y: (at.line as f32) * line };
+    if focused && !empty {
+        origin.x -= reveal_caret(n.text_x, point.x, t.scale, origin.width, pad.right, measured.size.width);
+        origin.y -= reveal(n.text_y, point.y, line, height, measured.size.height);
+    }
+    if focused && a != b {
+        for c in run.clusters {
+            if c.start_byte < b && c.end_byte > a {
+                let x = min(c.leading_x, c.trailing_x);
+                let y = origin.y + (c.line as f32) * line;
+                let width = max(c.leading_x, c.trailing_x) - x;
+                let highlight = rect(origin.x + x, if composing { y + line - 1.0 } else { y }, width, if composing { 1.0 } else { line });
+                try solid(inout out, highlight, if composing { n.style.color } else { ColorRgba.from_srgb(0x578aff88u32) });
+            }
+        }
+    }
+    try glyphs(inout out, engine, measured, origin, if empty { n.style.placeholder ?? dark().secondary } else { n.style.color });
+    if focused {
+        // The input method needs the full line box. The visible stem is
+        // shorter and aligned to the physical pixel grid.
+        let x = floor_f64(((origin.x + point.x) * t.scale + 0.5) as f64) as f32 / t.scale;
+        caret = rect(x, origin.y + point.y, caret_width(t.scale), line);
+        if !hide && (a == b || composing) {
+            try solid(inout out, rect(x, caret.y + line * 0.1, caret.width, line * 0.8), n.style.color);
+        }
+    }
+    return emit(inout out, DrawCmd.new(DrawKind.PopClip, r));
+}
+
+fn paint_thumb(n: Element, scale: f32, inout out: Vec[DrawCmd]) -> Result[(), UiError] can(Alloc) {
+    if let Some(bar) = n.scrollbar() {
+        var thumb = DrawCmd.new(DrawKind.Rect, snapped(bar.thumb, scale));
+        thumb.radii = corners(3.5);
+        if let Some(color) = n.style.scrollbar { thumb.color = color; }
+        try emit(inout out, thumb);
+    }
+    return Ok(());
+}
+
+// Each layer visits nodes in preorder. Finish scroll views as we leave
+// their subtrees, before painting later siblings or opening another layer.
+struct OverlayBars { pending: [usize; 64], count: usize = 0usize }
+impl OverlayBars {
+    fn finish(inout self, t: Tree, depth: usize, inout out: Vec[DrawCmd]) -> Result[(), UiError] can(Alloc) {
+        while self.count > 0usize {
+            let n = t.nodes.as_slice()[self.pending[self.count - 1usize]];
+            if n.depth < depth { break; }
+            self.count -= 1usize;
+            try emit(inout out, DrawCmd.new(DrawKind.PushClip, n.clip));
+            try paint_thumb(n, t.scale, inout out);
+            try emit(inout out, DrawCmd.new(DrawKind.PopClip, n.clip));
+        }
+        return Ok(());
+    }
+}
+
+pub fn paint(t: Tree, inout engine: TextEngine, inout out: Vec[DrawCmd], inout caret: Rect) -> Result[(), UiError] can(Alloc, Ffi) {
+    out.clear();
+    caret = rect(0.0, 0.0, 0.0, 0.0);
+    // Paint each overlay above normal siblings, even when its trigger
+    // precedes those siblings. Nested overlays start their own layers.
+    var overlays = Vec::[usize].new(); defer (move overlays).dispose();
+    var bars = OverlayBars { pending: [0usize; 64], ..default };
+    var skip = 65usize;
+    for i in 0usize..t.nodes.len() {
+        let n = t.nodes.as_slice()[i];
+        if n.kind == Kind.Overlay {
+            try overlays.push(i) else |e| return Err(UiError.Native);
+            if n.depth < skip { skip = n.depth; }
+        } else if n.depth <= skip {
+            skip = 65usize;
+            try paint_node(t, i, inout bars, inout engine, inout out, inout caret);
+        }
+    }
+    try bars.finish(t, 0usize, inout out);
+    for i in overlays.as_slice() {
+        let root = t.nodes.as_slice()[i];
+        skip = 65usize;
+        for j in i..t.nodes.len() {
+            let n = t.nodes.as_slice()[j];
+            if j > i && n.depth <= root.depth { break; }
+            if n.depth > skip { continue; }
+            if j > i && n.kind == Kind.Overlay { skip = n.depth; continue; }
+            skip = 65usize;
+            try paint_node(t, j, inout bars, inout engine, inout out, inout caret);
+        }
+        try bars.finish(t, 0usize, inout out);
+    }
+    return Ok(());
+}
+fn paint_node(t: Tree, index: usize, inout bars: OverlayBars, inout engine: TextEngine, inout out: Vec[DrawCmd], inout caret: Rect) -> Result[(), UiError] can(Alloc, Ffi) {
+    let n = t.nodes.as_slice()[index];
+    if bars.count > 0usize { try bars.finish(t, n.depth, inout out); }
+    if n.hidden || n.clip.width <= 0.0 || n.clip.height <= 0.0 { return Ok(()); }
+    let s = n.style;
+    let is_focused = t.window_focused && t.focus == n.id;
+    let has_shadow = s.shadow != None;
+    let has_scroll = s.scrollbar != None && n.kind == Kind.Scroll;
+    let amount = if n.kind == Kind.Button { t.highlight_amount(n) } else { 0.0 };
+    let has_fill = n.range != None || s.gradient != None || (s.fill.a > 0.0 && !(n.tab == Tab.Selected && t.indicator(t.nodes.as_slice()[n.parent]) != None));
+    let has_focus_ring = is_focused && (t.keyboard || (n.kind == Kind.Input && s.focus_ring != None)) && n.focusable();
+    let has_visual = has_shadow || has_fill || has_scroll || amount > 0.0 || n.kind == Kind.Image || s.border_width > 0.0 || n.tab == Tab.List || has_focus_ring || n.measured != None;
+    if !has_visual { return Ok(()); }
+    let r = snapped(n.bounds, t.scale);
+    if !has_shadow && !has_scroll && !is_focused && n.tab != Tab.List {
+        let box_r = match n.ink { Some(ir) => ir, None => r };
+        if box_r.x + box_r.width <= n.clip.x || box_r.x >= n.clip.x + n.clip.width ||
+        box_r.y + box_r.height <= n.clip.y || box_r.y >= n.clip.y + n.clip.height {
+            return Ok(());
+        }
+    }
+    try emit(inout out, DrawCmd.new(DrawKind.PushClip, n.clip));
+    var inset: Option[DrawCmd] = None;
+    if let Some(sh) = s.shadow {
+        var cmd = DrawCmd.new(DrawKind.Shadow, r);
+        cmd.shadow = Some(sh);
+        cmd.radii = s.radii;
+        cmd.color = sh.color;
+        if !s.shadow_on_focus || (is_focused && n.focusable()) {
+            if sh.inset { inset = Some(cmd); } else { try emit(inout out, cmd); }
+        }
+    }
+    if let Some(range) = n.range { try paint_slider(inout out, n.bounds, range, t.slider_track(n, range), s); }
+    else {
+        var cmd = DrawCmd.new(DrawKind.Rect, r);
+        cmd.radii = s.radii;
+        cmd.color = s.fill;
+        if s.fill.a > 0.0 && !(n.tab == Tab.Selected && t.indicator(t.nodes.as_slice()[n.parent]) != None) {
+            try emit(inout out, cmd);
+        }
+        if let Some(g) = s.gradient {
+            var axis = g;
+            axis.start.x += r.x; axis.start.y += r.y;
+            axis.end.x += r.x; axis.end.y += r.y;
+            cmd.gradient = Some(axis);
+            try emit(inout out, cmd);
+        }
+    }
+    if has_scroll {
+        if s.overlay_scrollbar && n.scrollbar() != None {
+            bars.pending[bars.count] = index;
+            bars.count += 1usize;
+        } else { try paint_thumb(n, t.scale, inout out); }
+    }
+    if amount > 0.0 {
+        var hover = DrawCmd.new(DrawKind.Rect, r);
+        hover.radii = s.radii;
+        hover.color = ColorRgba.from_srgb(if t.capture == n.id { 0xffffff10u32 } else { 0xffffff04u32 });
+        hover.color.a *= amount;
+        try emit(inout out, hover);
+    }
+    if n.kind == Kind.Image {
+        var cmd = DrawCmd.new(DrawKind.Image, r);
+        cmd.image_offset = n.value.start;
+        cmd.image_width = n.image_width;
+        cmd.image_height = n.image_height;
+        cmd.image_stride = n.image_stride;
+        try emit(inout out, cmd);
+    }
+    if let Some(shade) = inset { try emit(inout out, shade); }
+    if s.border_width > 0.0 { var cmd = DrawCmd.new(DrawKind.Border, r);
+        cmd.radii = s.radii;
+        cmd.color = s.border;
+        cmd.border_width = s.border_width;
+        try emit(inout out, cmd); }
+    if n.tab == Tab.List {
+        if let Some(b) = t.indicator(n) {
+            var cmd = DrawCmd.new(DrawKind.Rect, snapped(b, t.scale));
+            cmd.radii = corners(6.0);
+            cmd.color = dark().card;
+            try emit(inout out, cmd);
+        }
+    }
+    if has_focus_ring {
+        var cmd = DrawCmd.new(DrawKind.Border, r);
+        cmd.radii = s.radii;
+        if let Some(range) = n.range {
+            let track = t.slider_track(n, range);
+            let radius = track.diameter * 0.5 + 4.0;
+            cmd.rect = rect(track.center - radius, n.bounds.y + n.bounds.height * 0.5 - radius, radius * 2.0, radius * 2.0);
+            cmd.radii = corners(radius);
+        }
+        cmd.color = s.focus_ring ?? dark().focus_ring;
+        cmd.border_width = s.focus_width;
+        try emit(inout out, cmd);
+    }
+    if let Some(m) = n.measured { try paint_text(inout out, t, n, inout engine, m, inout caret); }
+    try emit(inout out, DrawCmd.new(DrawKind.PopClip, n.clip));
+    return Ok(());
+}
+
+pub fn with_frame[cap E](t: Tree, out: Vec[DrawCmd], visit: inout scoped fn(SceneFrame) -> () can(E)) can(E) {
+    visit(SceneFrame { viewport: t.viewport, scale: t.scale, commands: out.as_slice(), damage: t.damage.as_slice(), full_damage: t.full_damage });
+}

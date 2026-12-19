@@ -1,0 +1,79 @@
+import std.alloc.str.{ StrBuf };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, Edges };
+const MONTHS: [Slice[u8]; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEK: [Slice[u8]; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const TEXT: u32 = 0xf1f1f4ffu32;
+const MUTED: u32 = 0xb4b4bdffu32;
+
+pub struct TimeModel { pub year: i32, pub index: usize, pub today: i32, pub first: i32, pub count: i32 }
+impl TimeModel {
+    pub fn civil(epoch: i64, offset: i32) -> TimeModel {
+        // Count Gregorian days from the March-based start of a 400-year era.
+        let z = epoch / 86400i64 + 719468i64;
+        let era = z / 146097i64;
+        let doe = z % 146097i64;
+        let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+        let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+        let mp = (5i64 * doy + 2i64) / 153i64;
+        let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+        let month = (mp + 2i64) % 12i64;
+        let year = era * 400i64 + yoe + if month < 2 { 1i64 } else { 0i64 };
+        let raw = (year * 12i64 + month) as i32 + offset;
+        let index = if raw < 12 { 12i32 } else if raw >= 120000 { 119999i32 } else { raw };
+        var result = TimeModel { year: index / 12i32, index: (index % 12i32) as usize, today: if offset == 0 { day as i32 } else { 0i32 }, first: 0, count: 0 };
+        // Gregorian days before this month, Monday = 0, 1 Jan 1 = Monday.
+        let y = result.year - 1i32;
+        let leap = result.year % 4i32 == 0i32 && (result.year % 100i32 != 0i32 || result.year % 400i32 == 0i32);
+        let days = [31i32, if leap { 29i32 } else { 28i32 }, 31i32, 30i32, 31i32, 30i32, 31i32, 31i32, 30i32, 31i32, 30i32, 31i32];
+        result.count = days[result.index];
+        var prior = 365i32 * y + y / 4i32 - y / 100i32 + y / 400i32;
+        for i in 0usize..result.index { prior += days[i]; }
+        result.first = prior % 7i32;
+
+        return result;
+    }
+    pub fn heading(self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+        var label = StrBuf.new();
+        defer (move label).dispose();
+        label.append(MONTHS[self.index]);
+        label.append(" ");
+        label.write_i64(self.year as i64);
+        return f.label_styled(label.as_slice(), UiStyle { font_size: 12.25, font_weight: Some(FontWeight.SemiBold), padding: baseline(), fg_rgba: TEXT, ..default });
+    }
+    pub fn grid(self, f: Frame, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        try f.begin_styled(UiStyle { height: 2.0, ..default });
+        try f.end();
+        let rows = (self.first + self.count + 6i32) / 7i32;
+        for row in 0i32..rows + 1i32 {
+            try f.begin_styled(UiStyle { width: width, height: 32.0, dir: 1u8, align: 1u8, ..default });
+            for i in 0usize..7usize {
+                let d = (row - 1i32) * 7i32 + i as i32 + 1i32 - self.first;
+                let today = d > 0i32 && d == self.today;
+                try f.begin_styled(UiStyle { width: width / 7.0, height: 32.0, align: 1u8, justify: 1u8, ..default });
+                if row == 0i32 {
+                    try f.label_styled(WEEK[i][..2usize], UiStyle { font_size: 11.0, fg_rgba: MUTED, ..default });
+                } else if d > 0i32 && d <= self.count {
+                    text.clear();
+                    text.write_i64(d as i64);
+                    if today {
+                        try f.named_begin("Today", UiStyle { width: 28.0, height: 28.0, align: 1u8, justify: 1u8,
+                                radius: 14.0, bg_rgba: 0x68b9ffffu32, ..default });
+                    }
+                    try f.label_styled(text.as_slice(), UiStyle { font_size: 14.0, padding: baseline(), tabular_nums: true, fg_rgba: if today { 0x10243affu32 } else { TEXT },
+                            font_weight: if today { Some(FontWeight.SemiBold) } else { None }, ..default });
+                    if today { try f.end(); }
+                }
+                try f.end();
+            }
+            try f.end();
+        }
+        try f.begin_styled(UiStyle { height: 6.0, ..default });
+        return f.end();
+    }
+}
+fn baseline() -> Option[Edges] {
+    return Some(Edges { top: 2.0, bottom: 0.0, left: 0.0, right: 0.0 });
+}

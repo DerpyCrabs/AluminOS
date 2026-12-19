@@ -1,0 +1,3 @@
+import state.{ Ticket };
+// DL3101
+fn abandon(own t: Ticket) {}

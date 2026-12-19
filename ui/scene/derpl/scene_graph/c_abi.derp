@@ -1,0 +1,416 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ LinearVec, Vec };
+import geometry.{ Rect, Area, band, contains_pixel };
+import damage.{ Rows, Region, clean, clipped, rows };
+import surface.{
+    Assets, Proof, Placement, Issued, Geometry, Writer, Image, blank, invalid_writer, issue, issued, failed, input, output,
+    NONE, OK, NO_SPACE, INVALID_HANDLE, INVALID_FRAME, EXHAUSTED, GPU, BAD_PIXEL, opacity
+};
+import tree.{ SceneOwner, Node, Entry, absent };
+import composition.{ FrameTransaction, Packet, Draw, Info };
+import raster.{ render, image_damage };
+
+linear struct Registry { scenes: LinearVec[SceneOwner], packets: LinearVec[Packet], assets: Assets }
+impl Registry {
+    fn new() -> Registry {
+        return Registry { scenes: LinearVec::[SceneOwner].new(), packets: LinearVec::[Packet].new(), assets: Assets.new() };
+    }
+    fn dispose(own self) can(Alloc) {
+        let Registry { scenes, packets, assets } = move self;
+        (move scenes).dispose();
+        (move packets).dispose();
+        (move assets).dispose();
+    }
+    fn empty(self) -> bool { return self.scenes.is_empty() && self.packets.is_empty() && self.assets.empty(); }
+    fn scene(self, handle: u64) -> Option[usize] {
+        for i in 0usize..self.scenes.len() { if self.scenes.at[i].handle == handle { return Some(i); } }
+        return None;
+    }
+    fn packet(self, handle: u64) -> Option[usize] {
+        for i in 0usize..self.packets.len() { if self.packets.at[i].handle == handle { return Some(i); } }
+        return None;
+    }
+}
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+// The lock guards address, all handles and publication counts. No callbacks
+// into the caller. The last owner releases the registry and its vector capacity.
+fn locked[T](failure: T, f: inout scoped fn(inout Registry) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return STATE.with::[T](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[Registry](1);
+                if ptr_is_null(ptr as *mut u8) { return failure; }
+                trust(RawPtr) { *ptr = Registry.new(); }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut Registry };
+            let result = trust(RawPtr) { f(inout *p) };
+            if trust(RawPtr) { (*p).empty() } {
+                let state = trust(RawPtr) { move *p };
+                address = 0;
+                free_typed::[Registry](p);
+                (move state).dispose();
+            }
+            return result;
+        });
+}
+// Scene and pool handles are nonzero. Scoped node and surface IDs start at
+// zero. NONE is the root-list selector and the missing-node sentinel.
+@export("C")
+pub fn sg_create() -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| {
+            let id = issue();
+            if id == 0 { return failed(EXHAUSTED); }
+            try r.scenes.push_or_dispose(SceneOwner.new(id)) else |e| return failed(NO_SPACE);
+            return issued(id);
+        });
+}
+@export("C")
+pub fn sg_clone(scene: u64) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| {
+            let i = r.scene(scene) ?? return failed(INVALID_HANDLE);
+            let id = issue();
+            if id == 0 { return failed(EXHAUSTED); }
+            try r.scenes.reserve(1) else |e| return failed(NO_SPACE);
+            let copy = r.scenes.at[i].clone_as(id, inout r.assets) ?? return failed(NO_SPACE);
+            let _ = r.scenes.push_or_dispose(move copy);
+            return issued(id);
+        });
+}
+@export("C")
+pub fn sg_destroy(scene: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            if let Some(owner) = r.scenes.swap_remove(i) { (move owner).destroy(inout r.assets); }
+            return OK;
+        });
+}
+@export("C")
+pub fn sg_insert(scene: u64, parent: u64, node: Node) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| {
+            let i = r.scene(scene) ?? return failed(INVALID_HANDLE);
+            return r.scenes.at[i].insert(parent, node, inout r.assets);
+        });
+}
+@export("C")
+pub fn sg_update(scene: u64, id: u64, node: Node) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            return r.scenes.at[i].update(id, node, inout r.assets);
+        });
+}
+@export("C")
+pub fn sg_get(scene: u64, id: u64) -> Entry can(Alloc, LockLevel <= 1) {
+    return locked::[Entry](absent(), |inout r| {
+            let i = r.scene(scene) ?? return absent();
+            if id == NONE { return r.scenes.at[i].get(r.scenes.at[i].first); }
+            return r.scenes.at[i].get(id);
+        });
+}
+@export("C")
+pub fn sg_has_gpu(scene: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout r| {
+            let i = r.scene(scene) ?? return false;
+            for j in 0usize..r.scenes.at[i].entries.len() {
+                let k = r.scenes.at[i].entries.at[j].node.kind;
+                if k == GPU || k == 5 { return true; }
+            }
+            return false;
+        });
+}
+@export("C")
+pub fn sg_style(scene: u64, id: u64, radius: u8, shadow: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            return r.scenes.at[i].style(id, radius, shadow);
+        });
+}
+@export("C")
+pub fn sg_set_root_opacity(scene: u64, id: u64, opacity_value: u8) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            return r.scenes.at[i].set_opacity(id, opacity_value);
+        });
+}
+@export("C")
+pub fn sg_raise(scene: u64, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            return r.scenes.at[i].raise(id);
+        });
+}
+@export("C")
+pub fn sg_remove(scene: u64, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            return r.scenes.at[i].remove(id, inout r.assets);
+        });
+}
+// NONE releases the held subtree.
+@export("C")
+pub fn sg_hold_frame(scene: u64, root: u64, source: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            if source == NONE { return r.scenes.at[i].release(root, inout r.assets); }
+            return r.scenes.at[i].hold(root, source, inout r.assets);
+        });
+}
+@export("C")
+pub fn sg_rounded_contains(rect: Rect, radius: u8, x: i32, y: i32) -> bool { return contains_pixel(rect, radius, x, y); }
+@export("C")
+pub fn sg_band(w: u32, h: u32, radius: u8, row: u32) -> Area { return band(w, h, radius, row); }
+
+@export("C")
+pub fn sg_capture(scene: u64, view: Rect, optimize: bool) -> Issued can(Alloc, LockLevel <= 1) {
+    if optimize && (view.width == 0 || view.height == 0) { return failed(INVALID_FRAME); }
+    return locked::[Issued](failed(NO_SPACE), |inout r| {
+            let i = r.scene(scene) ?? return failed(INVALID_HANDLE);
+            let id = issue();
+            if id == 0 { return failed(EXHAUSTED); }
+            try r.packets.reserve(1) else |e| return failed(NO_SPACE);
+            var tx = FrameTransaction.new(view);
+            if !tx.build(r.scenes.at[i], r.assets, optimize) { (move tx).dispose(); return failed(NO_SPACE); }
+            let packet = (move tx).commit(id, inout r.assets);
+            let _ = r.packets.push_or_dispose(move packet);
+            return issued(id);
+        });
+}
+@repr(C)
+pub struct Plan { pub view: Rect, pub count: usize = 0, pub draws: *Draw }
+fn no_plan() -> Plan { return Plan { view: Rect { ..default }, draws: null_ptr::[Draw](), ..default }; }
+// The immutable draw span and its CPU pixel pointers live through packet release.
+@export("C")
+pub fn sg_plan(packet: u64) -> Plan can(Alloc, LockLevel <= 1) {
+    return locked::[Plan](no_plan(), |inout r| {
+            let i = r.packet(packet) ?? return no_plan();
+            return Plan { view: r.packets.at[i].view, count: r.packets.at[i].draws.len(), draws: r.packets.at[i].draws.as_ptr() };
+        });
+}
+@export("C")
+pub fn sg_info(packet: u64, node: u64, slot: usize) -> Info can(Alloc, LockLevel <= 1) {
+    return locked::[Info](Info { ..default }, |inout r| {
+            let i = r.packet(packet) ?? return Info { ..default };
+            return r.packets.at[i].info(node, slot);
+        });
+}
+@export("C")
+pub fn sg_scanout(packet: u64, node: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout r| {
+            let i = r.packet(packet) ?? return false;
+            return r.packets.at[i].scanout(node);
+        });
+}
+@export("C")
+pub fn sg_drop_plan(packet: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.packet(packet) ?? return INVALID_HANDLE;
+            if let Some(p) = r.packets.swap_remove(i) { (move p).destroy(inout r.assets); }
+            return OK;
+        });
+}
+
+// A pool also names a GPU domain. usize.MAX selects memory-backed capacity.
+@export("C")
+pub fn sg_pool_create(capacity: usize) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.create(capacity); });
+}
+@export("C")
+pub fn sg_pool_destroy(pool: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| { return r.assets.drop_pool(pool); });
+}
+@export("C")
+pub fn sg_surface_create(pool: u64, g: Geometry, writing: bool) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.allocate(pool, g, writing); });
+}
+@export("C")
+pub fn sg_surface_release(pool: u64, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| { return r.assets.release(pool, id); });
+}
+// A mutable mapping expires on the next surface operation. The caller must
+// end all pointer access before rendering, publishing or releasing storage.
+@export("C")
+pub fn sg_write(pool: u64, id: u64, begin: bool) -> Writer can(Alloc, LockLevel <= 1) {
+    return locked::[Writer](invalid_writer(NO_SPACE), |inout r| { return r.assets.write(pool, id, begin); });
+}
+@export("C")
+pub fn sg_finish(pool: u64, id: u64, bgrx: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| { return r.assets.finish(pool, id, bgrx); });
+}
+@export("C")
+pub fn sg_read(pool: u64, id: u64) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.read(pool, id); });
+}
+@export("C")
+pub fn sg_adopt_writer(pool: u64, image: u64) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.adopt(pool, image); });
+}
+@export("C")
+pub fn sg_copy_rows(g: Geometry, ptr: *u8, length: usize, bgrx: bool) -> Issued can(Alloc, LockLevel <= 1) {
+    let bytes = input::[u8](ptr, length) ?? return failed(INVALID_FRAME);
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.copied(g, bytes, bgrx); });
+}
+@export("C")
+pub fn sg_validate(g: Geometry, ptr: *u8, length: usize) -> u32 {
+    let n = g.size() ?? return INVALID_FRAME;
+    if length != n { return INVALID_FRAME; }
+    let bytes = input::[u8](ptr, n) ?? return INVALID_FRAME;
+    if opacity(bytes, g.width, g.height, g.stride) == 2 { return BAD_PIXEL; }
+    return OK;
+}
+@export("C")
+pub fn sg_gpu_publish(domain: u64, w: u32, h: u32, format: u32, opaque: bool) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.gpu(domain, w, h, format, opaque); });
+}
+@export("C")
+pub fn sg_retired(publication: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout r| {
+            if let Some(_) = r.assets.find(publication) { return false; }
+            return true;
+        });
+}
+@export("C")
+pub fn sg_recover(publication: u64, region: Area) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.recover(publication, region); });
+}
+@export("C")
+pub fn sg_region(image: u64, slot: usize, region: Area, opaque_gpu: bool) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| {
+            let leaf = r.assets.leaf(image, slot) ?? return failed(INVALID_HANDLE);
+            var im = leaf.image.crop(region) ?? return failed(INVALID_FRAME);
+            if opaque_gpu && im.domain != 0 { im.opaque = 1; }
+            return r.assets.single(im);
+        });
+}
+@export("C")
+pub fn sg_prepare(kind: u32, items: *Placement, count: usize) -> Issued can(Alloc, LockLevel <= 1) {
+    let input_items = input::[Placement](items, count) ?? return failed(INVALID_FRAME);
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.prepare(kind, input_items); });
+}
+@repr(C)
+pub struct Item { pub image: Image, pub x: i32 = 0, pub y: i32 = 0, pub count: usize = 0 }
+fn missing() -> Item { return Item { image: blank(), ..default }; }
+@export("C")
+pub fn sg_item(image: u64, slot: usize) -> Item can(Alloc, LockLevel <= 1) {
+    return locked::[Item](missing(), |inout r| {
+            let i = r.assets.batch(image) ?? return missing();
+            let leaf = r.assets.leaf(image, slot) ?? return missing();
+            return Item { image: leaf.image, x: leaf.x, y: leaf.y, count: r.assets.batches.at[i].leaves.len() };
+        });
+}
+// Retain a borrowed node handle or packet source beyond its owner's lifetime.
+@export("C")
+pub fn sg_clone_image(image: u64) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| { return r.assets.clone_image(image); });
+}
+@export("C")
+pub fn sg_plan_image(packet: u64, index: usize) -> Issued can(Alloc, LockLevel <= 1) {
+    return locked::[Issued](failed(NO_SPACE), |inout r| {
+            let i = r.packet(packet) ?? return failed(INVALID_HANDLE);
+            let d = r.packets.at[i].draws.get(index) ?? return failed(INVALID_HANDLE);
+            if d.kind == 1 { return failed(INVALID_HANDLE); }
+            return r.assets.single(d.image);
+        });
+}
+@export("C")
+pub fn sg_drop_image(image: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](NO_SPACE, |inout r| { return r.assets.drop_batch(image, true); });
+}
+// Borrowed spans must be valid, aligned, and nonaliasing for the entire call.
+// Full rendering writes RGBA regardless of the initial format.
+@export("C")
+pub fn sg_render(scene: u64, target: Writer, mode: u32, changes: *Rect, count: usize) -> u32 can(Alloc, LockLevel <= 1) {
+    if target.status != OK { return target.status; }
+    let damage = input::[Rect](changes, count) ?? return INVALID_FRAME;
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            let ptr = target.data; let dst = output::[u8](ptr, target.length) ?? return INVALID_FRAME;
+            var proof = Proof { ..default };
+            return render(r.scenes.at[i], r.assets, target.geometry, dst, mode, damage, inout proof);
+        });
+}
+@export("C")
+pub fn sg_render_surface(scene: u64, pool: u64, id: u64, mode: u32, changes: *Rect, count: usize) -> u32 can(Alloc, LockLevel <= 1) {
+    let damage = input::[Rect](changes, count) ?? return INVALID_FRAME;
+    return locked::[u32](NO_SPACE, |inout r| {
+            let i = r.scene(scene) ?? return INVALID_HANDLE;
+            var proof = r.assets.proof(pool, id);
+            let target = r.assets.write(pool, id, false);
+            if target.status != OK { return target.status; }
+            let ptr = target.data; let dst = output::[u8](ptr, target.length) ?? return INVALID_FRAME;
+            let status = render(r.scenes.at[i], r.assets, target.geometry, dst, mode, damage, inout proof);
+            r.assets.painted(pool, id, proof, status == OK && mode == 0);
+            return status;
+        });
+}
+
+// Bit 0 proves valid pixels and bit 1 proves full opacity. Zero means unknown.
+@export("C")
+pub fn sg_frame_proof(pool: u64, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout r| {
+            let proof = r.assets.proof(pool, id);
+            if proof.opaque { return 3u32; }
+            return if proof.validated { 1u32 } else { 0u32 };
+        });
+}
+
+// A short span receives no partial result. usize.MAX denotes failure.
+fn copy_areas(items: Vec[Area], ptr: *mut Area, capacity: usize) -> usize {
+    let n = items.len();
+    if capacity < n { return n; }
+    let out = output::[Area](ptr, n) ?? return usize.MAX;
+    for i in 0usize..n { out[i] = items.at[i]; }
+    return n;
+}
+@export("C")
+pub fn sg_image_damage(previous: u64, current: u64, ptr: *mut Area, capacity: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](usize.MAX, |inout r| {
+            let next = r.assets.leaf(current, 0) ?? return usize.MAX;
+            var old = blank();
+            if previous != 0 {
+                let p = r.assets.leaf(previous, 0) ?? return usize.MAX;
+                old = p.image;
+            }
+            if old.domain != 0 || next.image.domain != 0 { return usize.MAX; }
+            var out = Vec::[Area].new();
+            defer (move out).dispose();
+            if !image_damage(old, next.image, inout out) { return usize.MAX; }
+            return copy_areas(out, ptr, capacity);
+        });
+}
+@export("C")
+pub fn sg_rows_clip(view: Rect, change: Rect) -> Rows { return rows(clipped(view, change)); }
+@export("C")
+pub fn sg_rows_include(a: Rows, b: Rows) -> Rows { return a.include(b); }
+@export("C")
+pub fn sg_rows_range(a: Rows, height: u32) -> Rows { return a.range(height); }
+@export("C")
+pub fn sg_damage_clip(view: Rect, change: Rect) -> Region {
+    var r = clean();
+    let a = clipped(view, change);
+    if !a.empty() && a.width == view.width && a.height == view.height { r.full = 1; }
+    else { r.add(a); }
+    return r;
+}
+@export("C")
+pub fn sg_damage_add(region: Region, rect: Area) -> Region {
+    var r = region;
+    r.add(rect);
+    return r;
+}
+@export("C")
+pub fn sg_damage_include(region: Region, other: Region) -> Region {
+    var r = region;
+    r.include(other);
+    return r;
+}
+@export("C")
+pub fn sg_damage_rows(region: Region, height: u32) -> Rows { return region.bounding_rows(height); }
+@export("C")
+pub fn sg_damage_bounds(region: Region, width: u32, height: u32) -> Area { return region.bounding_rect(width, height); }
+@export("C")
+pub fn sg_damage_disjoint(region: Region, w: u32, h: u32, ptr: *mut Area, capacity: usize) -> usize can(Alloc) {
+    var out = Vec::[Area].new();
+    defer (move out).dispose();
+    if !region.disjoint(w, h, inout out) { return usize.MAX; }
+    return copy_areas(out, ptr, capacity);
+}

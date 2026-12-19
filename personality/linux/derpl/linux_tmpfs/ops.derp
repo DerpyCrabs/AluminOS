@@ -1,0 +1,245 @@
+import std.alloc.str.{ StrBuf };
+import index.{ NONE };
+import inodes.{ Namespace, TmpfsTime, TmpfsStat, S_IFDIR, S_IFREG, S_IFLNK, PERMS, EBUSY, EINVAL, EISDIR, ENOTDIR, ENOTEMPTY, ELOOP, EEXIST, ENOMEM, ENOENT };
+import path.{ Location, resolve, lookup };
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 64;
+pub const O_EXCL: u32 = 128;
+pub const O_TRUNC: u32 = 512;
+pub const O_DIRECTORY: u32 = 65536;
+pub const O_NOFOLLOW: u32 = 131072;
+pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
+
+@repr(C)
+pub struct TmpfsOpenResult {
+    pub error: i64, pub ino: u64, pub handle_id: u64, pub created: bool, pub truncated: bool,
+}
+
+pub fn stat(fs: Namespace, path: Slice[u8], follow: bool, inout text: StrBuf) -> Result[TmpfsStat, i64] can(Alloc) {
+    let i = try lookup(fs, path, follow, inout text);
+    return Ok(fs.nodes.items.at[i].meta);
+}
+
+fn slot(fs: Namespace, ino: u64) -> Result[usize, i64] {
+    let i = fs.nodes.find(ino);
+    if i == NONE { return Err(ENOENT); }
+    return Ok(i);
+}
+
+pub fn fstat(fs: Namespace, ino: u64) -> Result[TmpfsStat, i64] {
+    let i = try slot(fs, ino);
+    return Ok(fs.nodes.items.at[i].meta);
+}
+
+pub fn set_size(inout fs: Namespace, ino: u64, size: u64, now: TmpfsTime) -> Result[u64, i64] {
+    let i = try slot(fs, ino);
+    let node = inout fs.nodes.items.at[i];
+    if node.kind() == S_IFDIR { return Err(EISDIR); }
+    if node.kind() != S_IFREG { return Err(EINVAL); }
+    if node.meta.nlink != 0 {
+        let total = checked_add(fs.total_bytes - node.meta.size, size);
+        fs.total_bytes = match total { Some(n) => n, None => return Err(EINVAL) };
+    }
+    node.meta.size = size;
+    node.meta.blocks = size / 512 + if size % 512 != 0 { 1u64 } else { 0u64 };
+    node.content_gen = node.content_gen +% 1;
+    node.touch(now);
+    return Ok(0);
+}
+
+pub fn open(inout fs: Namespace, path: Slice[u8], flags: u32, mode: u32, uid: u32, gid: u32, now: TmpfsTime, inout text: StrBuf) -> Result[TmpfsOpenResult, i64] can(Alloc) {
+    let create = (flags & O_CREAT) != 0;
+    let exclusive = create && (flags & O_EXCL) != 0;
+    let follow = !exclusive && (flags & O_NOFOLLOW) == 0;
+    let dir = (flags & O_DIRECTORY) != 0;
+    let write = (flags & 3) == O_WRONLY || (flags & 3) == O_RDWR;
+    let trunc = (flags & O_TRUNC) != 0;
+    let loc = try resolve(fs, path, follow, create, inout text);
+    let created = loc.slot == NONE;
+    var ino = 0u64;
+    if created {
+        if dir { return Err(ENOTDIR); }
+        try fs.reserve_handle();
+        ino = try fs.create(loc.parent, text.as_slice(), S_IFREG | (mode & PERMS), uid, gid, now, "");
+    } else {
+        if exclusive { return Err(EEXIST); }
+        let kind = fs.nodes.items.at[loc.slot].kind();
+        if kind == S_IFLNK { return Err(ELOOP); }
+        if kind == S_IFDIR {
+            if write || (trunc && loc.slot != 0) { return Err(EISDIR); }
+        } else if dir { return Err(ENOTDIR); }
+        ino = fs.nodes.items.at[loc.slot].meta.ino;
+    }
+    let id = try fs.acquire(ino);
+    let truncated = !created && trunc && write;
+    if truncated { let _ = try set_size(inout fs, ino, 0, now); }
+    return Ok(TmpfsOpenResult { error: 0, ino: ino, handle_id: id, created: created, truncated: truncated });
+}
+
+fn vacant(fs: Namespace, path: Slice[u8], inout text: StrBuf) -> Result[usize, i64] can(Alloc) {
+    let loc = try resolve(fs, path, false, true, inout text);
+    if loc.slot != NONE { return Err(EEXIST); }
+    return Ok(loc.parent);
+}
+pub fn mkdir(inout fs: Namespace, path: Slice[u8], mode: u32, uid: u32, gid: u32, now: TmpfsTime, inout text: StrBuf) -> Result[u64, i64] can(Alloc) {
+    let parent = try vacant(fs, path, inout text);
+    let _ = try fs.create(parent, text.as_slice(), S_IFDIR | (mode & PERMS), uid, gid, now, "");
+    return Ok(0);
+}
+
+pub fn symlink(inout fs: Namespace, target: Slice[u8], path: Slice[u8], uid: u32, gid: u32, now: TmpfsTime, inout text: StrBuf) -> Result[u64, i64] can(Alloc) {
+    let parent = try vacant(fs, path, inout text);
+    let _ = try fs.create(parent, text.as_slice(), S_IFLNK | 511, uid, gid, now, target);
+    return Ok(0);
+}
+pub fn readlink(fs: Namespace, path: Slice[u8], inout text: StrBuf) -> Result[(), i64] can(Alloc) {
+    let i = try lookup(fs, path, false, inout text);
+    if fs.nodes.items.at[i].kind() != S_IFLNK { return Err(EINVAL); }
+    try text.push_slice(fs.nodes.items.at[i].target.as_slice()) else |e| return Err(ENOMEM);
+    return Ok(());
+}
+
+pub fn link(inout fs: Namespace, src: Slice[u8], dst: Slice[u8], now: TmpfsTime, inout text: StrBuf) -> Result[u64, i64] can(Alloc) {
+    let i = try lookup(fs, src, false, inout text);
+    if fs.nodes.items.at[i].kind() != S_IFREG { return Err(EISDIR); }
+    let parent = try vacant(fs, dst, inout text);
+    let ino = fs.nodes.items.at[i].meta.ino;
+    try fs.nodes.items.at[parent].add(text.as_slice(), ino) else |e| return Err(ENOMEM);
+    fs.nodes.items.at[i].meta.nlink += 1;
+    fs.nodes.items.at[i].meta.ctime = now;
+    fs.nodes.items.at[parent].touch(now);
+    return Ok(0);
+}
+
+pub fn remove(inout fs: Namespace, path: Slice[u8], dir: bool, now: TmpfsTime, inout text: StrBuf) -> Result[u64, i64] can(Alloc) {
+    let loc = try resolve(fs, path, false, false, inout text);
+    if loc.special { return Err(if dir { EINVAL } else { EISDIR }); }
+    if loc.slot == 0 { return Err(if dir { EBUSY } else { EISDIR }); }
+    if fs.nodes.items.at[loc.slot].kind() == S_IFDIR {
+        if !dir { return Err(EISDIR); }
+        if !fs.nodes.items.at[loc.slot].children.items.is_empty() { return Err(ENOTEMPTY); }
+        fs.nodes.items.at[loc.parent].meta.nlink -= 1;
+    } else if dir { return Err(ENOTDIR); }
+    fs.nodes.items.at[loc.parent].children.erase(loc.entry);
+    fs.nodes.items.at[loc.parent].touch(now);
+    return Ok(fs.drop_link(loc.slot, now));
+}
+
+fn ancestor(fs: Namespace, src: usize, parent: usize) -> bool {
+    var p = parent;
+    while p != 0 {
+        if p == src { return true; }
+        p = fs.nodes.find(fs.nodes.items.at[p].parent);
+    }
+    return false;
+}
+fn relocate(inout fs: Namespace, loc: Location, new_parent: usize, now: TmpfsTime) {
+    fs.nodes.items.at[loc.slot].meta.ctime = now;
+    if fs.nodes.items.at[loc.slot].kind() == S_IFDIR && loc.parent != new_parent {
+        fs.nodes.items.at[loc.parent].meta.nlink -= 1;
+        fs.nodes.items.at[new_parent].meta.nlink += 1;
+        let ino = fs.nodes.items.at[new_parent].meta.ino;
+        fs.nodes.items.at[loc.slot].parent = ino;
+    }
+}
+pub fn rename(inout fs: Namespace, src: Slice[u8], dst: Slice[u8], flags: u32, now: TmpfsTime, inout text: StrBuf) -> Result[u64, i64] can(Alloc) {
+    if flags > RENAME_EXCHANGE { return Err(EINVAL); }
+    let exchange = flags == RENAME_EXCHANGE;
+    let a = try resolve(fs, src, false, false, inout text);
+    if a.special { return Err(EINVAL); }
+    if a.slot == 0 { return Err(EBUSY); }
+    let b = try resolve(fs, dst, false, true, inout text);
+    if b.special { return Err(EINVAL); }
+    if b.slot == 0 { return Err(EBUSY); }
+    let exists = b.slot != NONE;
+    if exists && flags == RENAME_NOREPLACE { return Err(EEXIST); }
+    if !exists && exchange { return Err(ENOENT); }
+    if a.slot == b.slot { return Ok(0); }
+    let dir = fs.nodes.items.at[a.slot].kind() == S_IFDIR;
+    let other_dir = exists && fs.nodes.items.at[b.slot].kind() == S_IFDIR;
+    if dir && ancestor(fs, a.slot, b.parent) { return Err(EINVAL); }
+    if exchange && other_dir && ancestor(fs, b.slot, a.parent) { return Err(EINVAL); }
+    if exists && !exchange {
+        if dir && !other_dir { return Err(ENOTDIR); }
+        if !dir && other_dir { return Err(EISDIR); }
+        if other_dir && !fs.nodes.items.at[b.slot].children.items.is_empty() { return Err(ENOTEMPTY); }
+    }
+
+    // Allocate the new name before detaching anything. No later step allocates.
+    let ino = fs.nodes.items.at[a.slot].meta.ino;
+    if exists {
+        fs.nodes.items.at[b.parent].children.items.at[b.entry].ino = ino;
+    } else {
+        try fs.nodes.items.at[b.parent].add(text.as_slice(), ino) else |e| return Err(ENOMEM);
+    }
+    if exchange {
+        let victim = fs.nodes.items.at[b.slot].meta.ino;
+        fs.nodes.items.at[a.parent].children.items.at[a.entry].ino = victim;
+        relocate(inout fs, b, a.parent, now);
+    } else {
+        fs.nodes.items.at[a.parent].children.erase(a.entry);
+        if other_dir { fs.nodes.items.at[b.parent].meta.nlink -= 1; }
+    }
+    relocate(inout fs, a, b.parent, now);
+    fs.nodes.items.at[a.parent].touch(now);
+    fs.nodes.items.at[b.parent].touch(now);
+    if exists && !exchange { return Ok(fs.drop_link(b.slot, now)); }
+    return Ok(0);
+}
+
+pub enum Change {
+    Mode(u32),
+    Owner(u32, u32),
+    Times(TmpfsTime, TmpfsTime),
+}
+pub fn change(inout fs: Namespace, ino: u64, op: Change, now: TmpfsTime) -> Result[u64, i64] {
+    let i = try slot(fs, ino);
+    let node = inout fs.nodes.items.at[i];
+    match op {
+        Change.Mode(mode) => {
+            if node.kind() == S_IFLNK { return Ok(0); }
+            let kind = node.kind();
+            node.meta.mode = kind | (mode & PERMS);
+        },
+        Change.Owner(uid, gid) => {
+            if uid != u32.MAX { node.meta.uid = uid; }
+            if gid != u32.MAX { node.meta.gid = gid; }
+        },
+        Change.Times(atime, mtime) => {
+            if atime.nsec < 0 || atime.nsec >= 1000000000 || mtime.nsec < 0 || mtime.nsec >= 1000000000 { return Err(EINVAL); }
+            node.meta.atime = atime;
+            node.meta.mtime = mtime;
+        },
+    }
+    node.meta.ctime = now;
+    return Ok(0);
+}
+pub fn change_path(inout fs: Namespace, path: Slice[u8], follow: bool, op: Change, now: TmpfsTime, inout text: StrBuf) -> Result[u64, i64] can(Alloc) {
+    let i = try lookup(fs, path, follow, inout text);
+    let ino = fs.nodes.items.at[i].meta.ino;
+    return change(inout fs, ino, op, now);
+}
+
+@repr(C)
+pub struct TmpfsDirEntry { pub ino: u64, pub d_type: u8, pub next: usize }
+pub fn readdir(fs: Namespace, ino: u64, cursor: usize, inout text: StrBuf) -> Result[TmpfsDirEntry, i64] can(Alloc) {
+    let i = try slot(fs, ino);
+    if fs.nodes.items.at[i].kind() != S_IFDIR { return Err(ENOTDIR); }
+    var child = ino;
+    var dtype = 4u8;
+    if cursor == 0 { text.append("."); }
+    else if cursor == 1 { text.append(".."); child = fs.nodes.items.at[i].parent; }
+    else {
+        let d = cursor - 2;
+        if d >= fs.nodes.items.at[i].children.items.len() { return Ok(TmpfsDirEntry { ino: 0, d_type: 0, next: cursor }); }
+        child = fs.nodes.items.at[i].children.items.at[d].ino;
+        dtype = fs.nodes.items.at[fs.nodes.find(child)].dtype();
+        text.append(fs.nodes.items.at[i].children.items.at[d].name.as_slice());
+    }
+    if text.failed() { return Err(ENOMEM); }
+    return Ok(TmpfsDirEntry { ino: child, d_type: dtype, next: cursor + 1 });
+}

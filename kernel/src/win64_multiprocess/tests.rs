@@ -118,6 +118,57 @@ fn pending_publication_cancel_and_retirement() {
 }
 
 #[test]
+fn retirement_retries_a_claim_and_stops_on_other_errors() {
+    let _session = session();
+    let (pid, tid) = (rt::pid(), rt::full_tid());
+    let handle = server(0);
+    let ticket = derpl_bridge::wpipe_submit_io(derpl_bridge::WpipeRequest {
+        pid,
+        tid,
+        handle,
+        over: 0x10000,
+        op: 1,
+        length: 0,
+        event: 0,
+    })
+    .unwrap();
+    assert_eq!(derpl_bridge::wpipe_cancel_io(pid, handle, 0x10000, tid), 0);
+    assert_eq!(derpl_bridge::wpipe_claim(ticket).ticket, ticket);
+    let mut attempts = 0;
+    pipes::with_retirement(|_| {
+        attempts += 1;
+        if attempts == 2 {
+            assert!(derpl_bridge::wpipe_ack(ticket));
+        }
+        assert!(attempts <= 2);
+        pipes::status(derpl_bridge::wpipe_retire_pipe_io(tid).error)
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(io_status_for(handle, 0x10000), Err(1168));
+    assert_eq!(
+        stop(1, false, || derpl_bridge::wpipe_mark_child_exited(0, 1)),
+        None
+    );
+    assert!(pipes::GATE.try_lock().is_some());
+    assert!(PROCESSES.try_lock().is_some());
+}
+
+#[test]
+fn standalone_reset_unprotects_handles_and_reports_stale_aliases() {
+    let _session = session();
+    let handle = server(0);
+    pipe_flags(handle, 2, 2).unwrap();
+    assert!(!named_pipe_close(handle));
+    reset_named_pipes().unwrap();
+    assert!(!is_named_pipe_handle(handle));
+    let stale = server(0);
+    assert_eq!(derpl_bridge::wpipe_close_pipe(rt::pid(), stale), 0);
+    assert_eq!(reset_named_pipes(), Err(6));
+    reset_all();
+}
+
+#[test]
 fn byte_stream_partial_write_uses_snapshot_offset_and_transact_publishes_once() {
     let _session = session();
     let h = server(0);

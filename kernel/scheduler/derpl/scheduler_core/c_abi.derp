@@ -1,0 +1,1097 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import pelt.{ ScUtil, fork_util, update, dequeue };
+import entity.{ ScEntity, ScPriority, FAIR, MIGRATABLE, MISFIT, bit, new_entity, priority, win32, delta, boost, mobile, class_of };
+import topology.{ ScCpu, ScTopology, configure, NONE, pack, unpack };
+import placement.{ ScVictim, victim, peer, select };
+import eevdf.{ Queue, Index, Entities, ScTime, LIMIT, at, enqueue, pick, account, finish, preempts, any_preempt,
+    average, remaining, is_eligible, find, remove, steal_pos, reprioritize, snapshot };
+import wait.{ Domain, empty_domain, clear, park, wake, poll, pending, earliest, ScWait, ScPark, ScWake, ScDeadline,
+    OK, WOKEN, TIMEOUT, CANCELLED, FULL, BUSY, INVALID };
+
+@export("C")
+pub fn sc_util(initial: u16, now: u64) -> ScUtil { return fork_util(initial, now); }
+
+@export("C")
+pub fn sc_update(p: ScUtil, now: u64, running: bool, cap: u16, freq: u16, sleep: bool) -> ScUtil {
+    let v = update(p, now, running, cap, freq);
+    return if sleep { dequeue(v) } else { v };
+}
+
+// For a pinned task affinity is a CPU number. For a mobile task it is a mask.
+@export("C")
+pub fn sc_entity(home: usize, migratable: bool, affinity: u64, now: u64) -> ScEntity {
+    return new_entity(home, migratable, affinity, now);
+}
+
+@export("C")
+pub fn sc_priority(e: ScEntity, p: ScPriority) -> ScEntity { return priority(e, p); }
+
+@export("C")
+pub fn sc_win32(value: i32) -> ScPriority { return win32(value); }
+
+@export("C")
+pub fn sc_delta(ns: u64, weight: u32, inverse: u32) -> u64 { return delta(ns, weight, inverse); }
+
+@export("C")
+pub fn sc_boost(e: ScEntity, floor: u16, duration: u64, now: u64) -> ScEntity { return boost(e, floor, duration, now); }
+
+@export("C")
+pub fn sc_topology(count: usize, ranks: Slice[u16], table: MutSlice[ScCpu]) -> ScTopology {
+    return configure(count, ranks, table);
+}
+
+@export("C")
+pub fn sc_select(e: ScEntity, topo: ScTopology, table: Slice[ScCpu], waker: usize, now: u64) -> usize {
+    return select(e, topo, table, waker, now);
+}
+
+@export("C")
+pub fn sc_victim(thief: usize, topo: ScTopology, table: Slice[ScCpu]) -> ScVictim { return victim(thief, topo, table); }
+
+pub linear struct SchedulerOwner { id: u64 }
+pub linear struct EntityLease { tid: u64 }
+pub linear struct Dispatch { lease: EntityLease, ticket: u64 }
+pub linear struct MigrationLease { lease: EntityLease, target: usize }
+enum Owner { Closed, Active(SchedulerOwner) }
+enum Phase { Empty, Off(EntityLease), Ready(EntityLease), Running(Dispatch), Zombie(EntityLease) }
+
+struct Task {
+    tid: u64 = 0u64, cpu: usize = 0usize, home: usize = 0usize, tail: bool = false, wake: u32 = WOKEN, wait_pos: usize = LIMIT,
+    started: u64 = 0u64, total: u64 = 0u64, exit_code: u64 = 0u64, exited: u64 = 0u64, joining: u64 = 0u64,
+}
+struct Home {
+    pull: u64 = 0u64, kick: bool = false, epoch: u64 = 0u64, observed: u64 = 0u64, reserved: usize = 0usize,
+    need: bool = false, zombies: usize = 0usize,
+}
+
+@repr(C)
+pub struct ScStats {
+    pub migrations: u64 = 0u64, pub steals: u64 = 0u64, pub kicks: u64 = 0u64, pub coalesced: u64 = 0u64,
+}
+
+linear struct Core {
+    owner: Owner, serial: u64 = 0u64, ticket: u64 = 0u64, combined: bool = false,
+    topo: ScTopology, cells: [ScCpu; 64], homes: [Home; 64], queues: [Queue; 64],
+    capacity: usize = 0usize, per_home: usize = 0usize, high: usize = 0usize, live: usize = 0usize,
+    phases: [Phase; LIMIT], tasks: [Task; LIMIT], entities: Entities, waits: Domain,
+    exit_order: u64 = 0u64, enabled: bool = false, floor: u16 = 0u16, until: u64 = 0u64, stats: ScStats,
+}
+
+fn empty() -> Core {
+    return Core { owner: Owner.Closed, topo: ScTopology { count: 0, online: 0, maximum: 0, hybrid: false },
+        cells: [ScCpu { ..default }; 64], homes: [Home { ..default }; 64],
+        queues: [Queue { order: [Index { ..default }; 4096], ..default }; 64],
+        tasks: [Task { ..default }; 4096], phases: [Phase.Empty; 4096],
+        entities: Entities { items: [ScEntity { util: ScUtil { ..default }, ..default }; 4096] },
+        waits: empty_domain(), stats: ScStats { ..default }, ..default };
+}
+
+// The IRQ gate serializes ownership changes across all queues of one
+// domain. No host code runs under it. A thief only attempts the gate.
+static SYSTEMS: [StaticIrqLinearOrderedMutex[Core, 2]; 2] = [
+    StaticIrqLinearOrderedMutex::[Core, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Core, 2].new(empty()),
+];
+
+struct Publication { owner: AtomicU64, first: AtomicU64, second: AtomicU64, info: AtomicU64, epoch: AtomicU64, deferred: AtomicBool }
+static SNAP: [Publication; 128] = [Publication { owner: AtomicU64.new(0), first: AtomicU64.new(0),
+        second: AtomicU64.new(0), info: AtomicU64.new(0), epoch: AtomicU64.new(0), deferred: AtomicBool.new(false) }; 128];
+
+fn bank(id: u64) -> usize
+ensures(result < 2) { return (id & 1) as usize; }
+
+fn index(id: u64, cpu: usize) -> usize
+ensures(result < 128) { return (bank(id) << 6) | (cpu & 63); }
+
+fn active(s: Core, id: u64) -> bool {
+    return match s.owner { Owner.Closed => false, Owner.Active(h) => h.id == id };
+}
+
+fn valid(s: Core, id: u64, cpu: usize) -> bool
+ensures(!result || (cpu < s.topo.count && s.topo.count <= 64)) {
+    return cpu < s.topo.count && s.topo.count <= 64 && active(s, id);
+}
+
+fn publish(inout s: Core, cpu: usize, now: u64) {
+    if cpu >= 64 { return; }
+    if let Owner.Active(h) = s.owner {
+        let c = snapshot(s.queues[cpu], s.entities, s.cells[cpu], now);
+        s.cells[cpu] = c;
+        let i = index(h.id, cpu);
+        SNAP[i].second.store(c.cap_cur as u64, Ordering.Relaxed);
+        SNAP[i].first.store(pack(c), Ordering.Release);
+        SNAP[i].epoch.store(s.homes[cpu].epoch, Ordering.Release);
+        SNAP[i].owner.store(h.id, Ordering.Release);
+    }
+}
+
+@export("C")
+pub fn sc_snapshot(id: u64, cpu: usize) -> ScCpu {
+    let i = index(id, cpu);
+    if cpu >= 64 || id == 0 || SNAP[i].owner.load(Ordering.Acquire) != id { return ScCpu { cap_cur: 0, ..default }; }
+    var c = unpack(SNAP[i].first.load(Ordering.Acquire), SNAP[i].second.load(Ordering.Relaxed) as u16);
+    let meta = SNAP[i].info.load(Ordering.Relaxed);
+    c.cpu = cpu as u8;
+    c.capacity = (meta & 65535) as u16;
+    c.rank = ((meta >> 16) & 65535) as u16;
+    c.tier = ((meta >> 32) & 255) as u8;
+    c.l2 = ((meta >> 40) & 255) as u8;
+    c.l3 = ((meta >> 48) & 255) as u8;
+    return c;
+}
+
+@export("C")
+pub fn sc_epoch(id: u64, cpu: usize) -> u64 {
+    let i = index(id, cpu);
+    if cpu >= 64 || id == 0 || SNAP[i].owner.load(Ordering.Acquire) != id { return 0u64; }
+    return SNAP[i].epoch.load(Ordering.Acquire);
+}
+
+@repr(C)
+pub struct ScConfig { pub cpus: usize, pub capacity: usize, pub per_home: usize, pub combined: bool = false }
+
+fn claim(inout s: Core, b: usize, cfg: ScConfig, ranks: Slice[u16]) -> u64
+ensures(result == 0 || (cfg.cpus > 0 && cfg.cpus <= 64 && cfg.capacity <= LIMIT && s.live == 0)) {
+    if b > 1 || cfg.cpus == 0 || cfg.cpus > 64 || cfg.capacity == 0 || cfg.capacity > LIMIT || cfg.per_home == 0 ||
+    (ranks.len() != 0 && ranks.len() < cfg.cpus) || s.serial > u64.MAX - 3 || (s.serial & 1) != 0 { return 0u64; }
+    let id = s.serial + 2 + (b as u64);
+    {
+        let owner = inout s.owner;
+        match move owner {
+            Owner.Active(h) => { owner = Owner.Active(move h); return 0u64; },
+            Owner.Closed => { owner = Owner.Active(SchedulerOwner { id: id }); },
+        }
+    }
+    s.serial += 2;
+    s.capacity = cfg.capacity;
+    s.per_home = cfg.per_home;
+    s.combined = cfg.combined;
+    s.enabled = false;
+    s.floor = 0;
+    s.until = 0;
+    s.stats = ScStats { ..default };
+    s.high = 0;
+    s.topo = configure(cfg.cpus, ranks, s.cells.as_mut_slice());
+    for i in 0usize..cfg.cpus {
+        s.homes[i] = Home { ..default };
+        let c = s.cells[i];
+        let meta = (c.capacity as u64) | ((c.rank as u64) << 16) | ((c.tier as u64) << 32) |
+        ((c.l2 as u64) << 40) | ((c.l3 as u64) << 48);
+        SNAP[index(id, i)].info.store(meta, Ordering.Relaxed);
+        SNAP[index(id, i)].deferred.store(false, Ordering.Release);
+        s.queues[i].current = LIMIT;
+        s.queues[i].len = 0;
+        s.queues[i].parked = 0;
+        s.queues[i].minimum = 0;
+        s.queues[i].window = 0;
+        s.queues[i].used = 0;
+        publish(inout s, i, 0u64);
+    }
+    s.live = 0;
+    return id;
+}
+
+// Zero indicates invalid configuration or exhaustion. Closing requires all
+// registrations (including returned zombies) to have been released.
+@export("C")
+pub fn sc_open(cfg: ScConfig, ranks: Slice[u16]) -> u64 can(LockLevel <= 2) {
+    for b in 0usize..2usize {
+        let id = SYSTEMS[b].with::[u64](|inout s| claim(inout s, b, cfg, ranks));
+        if id != 0 { return id; }
+    }
+    return 0u64;
+}
+
+@export("C")
+pub fn sc_close(id: u64) -> bool can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[bool](|inout s| {
+            if !active(s, id) || s.live != 0 { return false; }
+            for i in 0usize..64usize { SNAP[index(id, i)].owner.store(0u64, Ordering.Release); }
+            let owner = inout s.owner;
+            match move owner {
+                Owner.Active(h) => { let SchedulerOwner { id: _ } = move h; owner = Owner.Closed; return true; },
+                Owner.Closed => { owner = Owner.Closed; return false; },
+            }
+        });
+}
+
+fn lookup(s: Core, tid: u64) -> usize
+ensures(result <= LIMIT && (result == LIMIT || (tid != 0 && s.tasks[result].tid == tid))) {
+    if tid == 0 { return LIMIT; }
+    for i in 0usize..LIMIT {
+        if i >= s.high { break; }
+        if s.tasks[i].tid == tid { return i; }
+    }
+    return LIMIT;
+}
+
+fn reserve(inout s: Core, tid: u64, entity: ScEntity) -> u32
+ensures(result != OK || (tid != 0 && s.live > 0 && s.live <= LIMIT && entity.lifecycle_home < 64)) {
+    let home = entity.lifecycle_home as usize;
+    if tid == 0 || home >= 64 || home >= s.topo.count { return INVALID; }
+    if lookup(s, tid) < LIMIT { return BUSY; }
+    if s.live >= s.capacity || s.live >= LIMIT || s.homes[home].reserved >= s.per_home { return FULL; }
+    for i in 0usize..LIMIT {
+        if s.tasks[i].tid == 0 {
+            let phase = inout s.phases[i];
+            match move phase {
+                Phase.Empty => { phase = Phase.Off(EntityLease { tid: tid }); },
+                other => { phase = move other; return BUSY; },
+            }
+            s.tasks[i] = Task { tid: tid, cpu: home, home: home, ..default };
+            s.entities.items[i] = entity;
+            s.entities.items[i].class_id = class_of(entity.class_id);
+            s.live += 1;
+            s.homes[home].reserved = saturating_add(s.homes[home].reserved, 1usize);
+            if i >= s.high { s.high = i + 1; }
+            return OK;
+        }
+    }
+    return FULL;
+}
+
+@export("C")
+pub fn sc_register(id: u64, tid: u64, e: ScEntity) -> u32 can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[u32](|inout s| {
+            if !active(s, id) { return INVALID; }
+            return reserve(inout s, tid, e);
+        });
+}
+
+fn release(inout s: Core, slot: usize, home: usize, join: bool) -> bool
+ensures(!result || (slot < LIMIT && s.tasks[slot].tid == 0)) {
+    if slot >= LIMIT || home >= 64 || s.tasks[slot].home != home || !clear(s.waits, slot) || s.live == 0 { return false; }
+    let phase = inout s.phases[slot];
+    match move phase {
+        Phase.Off(e) => {
+            if join || s.tasks[slot].joining != 0 { phase = Phase.Off(move e); return false; }
+            let EntityLease { tid: _ } = move e;
+        },
+        Phase.Zombie(e) => {
+            if !join { phase = Phase.Zombie(move e); return false; }
+            let EntityLease { tid: _ } = move e;
+            if s.tasks[slot].exited != 0 {
+                s.homes[home].zombies = saturating_sub(s.homes[home].zombies, 1usize);
+                let key = s.tasks[slot].tid;
+                let _ = wake(inout s.waits, key, LIMIT, false, true);
+            }
+        },
+        other => { phase = move other; return false; },
+    }
+    phase = Phase.Empty;
+    s.tasks[slot] = Task { ..default };
+    s.homes[home].reserved = saturating_sub(s.homes[home].reserved, 1usize);
+    s.live -= 1;
+    return true;
+}
+
+// Only the lifecycle home may release an off-queue preparation or join a zombie.
+@export("C")
+pub fn sc_release(id: u64, tid: u64, home: usize, join: bool) -> bool can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[bool](|inout s| {
+            if !valid(s, id, home) { return false; }
+            let slot = lookup(s, tid);
+            return release(inout s, slot, home, join);
+        });
+}
+
+fn notify(inout s: Core, cpu: usize) -> u64 {
+    if cpu >= 64 || cpu >= s.topo.count { return 0u64; }
+    if let Owner.Active(h) = s.owner {
+        let n = saturating_add(s.homes[cpu].epoch, 1u64);
+        s.homes[cpu].epoch = n;
+        SNAP[index(h.id, cpu)].epoch.store(n, Ordering.Release);
+        return bit(cpu);
+    }
+    return 0u64;
+}
+
+fn kick(inout s: Core, cpu: usize) -> u64 {
+    if cpu >= 64 || cpu >= s.topo.count { return 0u64; }
+    if s.homes[cpu].kick {
+        s.stats.coalesced = s.stats.coalesced +% 1;
+        return 0u64;
+    }
+    s.homes[cpu].kick = true;
+    s.stats.kicks = s.stats.kicks +% 1;
+    return notify(inout s, cpu);
+}
+
+// Return the CPU mask to notify after leaving the scheduler.
+@export("C")
+pub fn sc_kick(id: u64, cpu: usize, clear_pending: bool) -> u64 can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[u64](|inout s| {
+            if !valid(s, id, cpu) { return 0u64; }
+            if clear_pending { s.homes[cpu].kick = false; return 0u64; }
+            return kick(inout s, cpu);
+        });
+}
+
+@export("C")
+pub fn sc_stats(id: u64) -> ScStats can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScStats](|inout s| {
+            if !active(s, id) { return ScStats { ..default }; }
+            return s.stats;
+        });
+}
+
+@export("C")
+pub fn sc_migration(id: u64, enabled: bool) -> bool can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[bool](|inout s| {
+            if !active(s, id) { return false; }
+            s.enabled = enabled;
+            return true;
+        });
+}
+
+@export("C")
+pub fn sc_capacity(id: u64, cpu: usize, cap: u16, now: u64) -> bool can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[bool](|inout s| {
+            if !valid(s, id, cpu) { return false; }
+            s.cells[cpu].cap_cur = cap;
+            publish(inout s, cpu, now);
+            return true;
+        });
+}
+
+@export("C")
+pub fn sc_foreground(id: u64, floor: u16, until: u64) -> bool can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[bool](|inout s| {
+            if !active(s, id) { return false; }
+            s.floor = floor;
+            if until > s.until { s.until = until; }
+            return true;
+        });
+}
+
+fn foreground(s: Core, e: ScEntity, now: u64) -> ScEntity {
+    if now < s.until && e.class_id == FAIR && s.floor > 0 && (e.boost_floor < s.floor || e.boost_until_ns < s.until) {
+        return boost(e, s.floor, s.until - now, now);
+    }
+    return e;
+}
+
+fn target(s: Core, e: ScEntity, cpu: usize, now: u64) -> usize {
+    if s.enabled && mobile(e) {
+        let dst = select(e, s.topo, s.cells[..], cpu, now);
+        if dst < NONE { return dst; }
+    }
+    return cpu;
+}
+
+@repr(C)
+pub struct ScAction {
+    pub tid: u64 = 0u64, pub ticket: u64 = 0u64, pub notify: u64 = 0u64, pub cpu: usize = NONE,
+    pub status: u32 = OK, pub preempt: bool = false, pub migrated: bool = false,
+}
+
+fn error(code: u32) -> ScAction
+ensures(result.status == code && result.tid == 0) { return ScAction { status: code, ..default }; }
+
+fn make_ready(inout phase: Phase) -> bool {
+    match move phase {
+        Phase.Off(e) => { phase = Phase.Ready(move e); return true; },
+        other => { phase = move other; return false; },
+    }
+}
+
+fn idle_peer(s: Core, cpu: usize, allowed: u64, faster: bool) -> usize {
+    if !s.enabled || cpu >= 64 || s.topo.count > 64 || (faster && s.cells[cpu].cap_cur >= s.topo.maximum) { return NONE; }
+    return peer(cpu, allowed, faster, true, s.cells[..s.topo.count]);
+}
+
+fn submit(inout s: Core, slot: usize, cpu: usize, caller: usize, now: u64, waking: bool, signal: bool) -> ScAction
+ensures(result.status != OK || (result.cpu == cpu && cpu < 64 && slot < LIMIT)) {
+    if cpu >= 64 || cpu >= s.topo.count || slot >= LIMIT { return error(INVALID); }
+    if !clear(s.waits, slot) || s.queues[cpu].len >= LIMIT || s.queues[cpu].parked >= LIMIT - s.queues[cpu].len || s.queues[cpu].current == slot { return error(BUSY); }
+    if !make_ready(inout s.phases[slot]) { return error(BUSY); }
+    let idle = s.queues[cpu].current == LIMIT;
+    let _ = enqueue(inout s.queues[cpu], inout s.entities, slot, waking);
+    s.tasks[slot].cpu = cpu;
+    let e = s.entities.items[slot];
+    let preempt = preempts(s.queues[cpu], s.entities, e, now);
+    let tid = s.tasks[slot].tid;
+    if preempt { s.homes[cpu].need = true; }
+    publish(inout s, cpu, now);
+    var mask = 0u64;
+    if signal && caller != cpu && (idle || preempt) { mask = kick(inout s, cpu); }
+    if signal && !idle && mobile(e) {
+        let other = idle_peer(s, cpu, e.allowed, false);
+        mask = mask | kick(inout s, other);
+    }
+    return ScAction { tid: tid, cpu: cpu, notify: mask, preempt: preempt, ..default };
+}
+
+// CPU 64 requests automatic placement using the caller as waker.
+// Explicit CPU selection also serves local and already-placed work.
+@export("C")
+pub fn sc_enqueue(id: u64, tid: u64, cpu: usize, caller: usize, now: u64, waking: bool) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            if !active(s, id) { return error(INVALID); }
+            let slot = lookup(s, tid);
+            if slot >= LIMIT { return error(INVALID); }
+            let e = s.entities.items[slot];
+            var dst = cpu;
+            if cpu == NONE {
+                if !valid(s, id, caller) { return error(INVALID); }
+                dst = s.tasks[slot].cpu;
+                if mobile(e) { dst = target(s, foreground(s, e, now), caller, now); }
+            }
+            if dst >= 64 || dst >= s.topo.count || (e.allowed & bit(dst)) == 0 ||
+            (!mobile(e) && dst != s.tasks[slot].cpu) { return error(INVALID); }
+            if cpu == NONE && (e.flags & MIGRATABLE) != 0 && clear(s.waits, slot) {
+                if let Phase.Off(x) = s.phases[slot] { s.entities.items[slot] = foreground(s, e, now); }
+            }
+            return submit(inout s, slot, dst, caller, now, waking, (e.flags & MIGRATABLE) != 0);
+        });
+}
+
+fn begin(inout phase: Phase, ticket: u64) -> bool
+ensures(!result || ticket > 0) {
+    if ticket == 0 { return false; }
+    match move phase {
+        Phase.Ready(e) => { phase = Phase.Running(Dispatch { lease: move e, ticket: ticket }); return true; },
+        other => { phase = move other; return false; },
+    }
+}
+
+fn running(s: Core, cpu: usize, ticket: u64) -> usize
+ensures(result == LIMIT || (result < LIMIT && ticket > 0 && cpu < 64)) {
+    if cpu >= 64 || ticket == 0 { return LIMIT; }
+    let i = s.queues[cpu].current;
+    if i < LIMIT {
+        if let Phase.Running(d) = s.phases[i] {
+            if d.ticket == ticket { return i; }
+        }
+    }
+    return LIMIT;
+}
+
+// A dispatch ticket authorizes ticks and one switch-out. migrated also
+// covers the first dispatch when last_cpu was initialized to 255.
+@export("C")
+pub fn sc_pick(id: u64, cpu: usize, now: u64) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            if !valid(s, id, cpu) { return error(INVALID); }
+            if s.queues[cpu].current != LIMIT || s.ticket == u64.MAX { return error(BUSY); }
+            s.homes[cpu].kick = false;
+            let i = pick(inout s.queues[cpu], s.entities, now, s.combined);
+            if i >= LIMIT { return error(OK); }
+            let ticket = s.ticket + 1;
+            if !begin(inout s.phases[i], ticket) { return error(INVALID); }
+            s.ticket = ticket;
+            s.tasks[i].started = now;
+            s.homes[cpu].need = false;
+            let e = s.entities.items[i];
+            let migrated = (e.flags & MIGRATABLE) != 0 && e.last_cpu as usize != cpu;
+            if migrated {
+                s.entities.items[i].last_cpu = cpu as u8;
+                if e.last_cpu != 255 { s.stats.migrations = s.stats.migrations +% 1; }
+            }
+            publish(inout s, cpu, now);
+            return ScAction { tid: s.tasks[i].tid, ticket: ticket, cpu: cpu, migrated: migrated, ..default };
+        });
+}
+
+@export("C")
+pub fn sc_tick(id: u64, cpu: usize, ticket: u64, time: ScTime) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            if !valid(s, id, cpu) { return error(INVALID); }
+            let i = running(s, cpu, ticket);
+            if i >= LIMIT { return error(INVALID); }
+            let need = account(inout s.queues[cpu], inout s.entities, time, false);
+            publish(inout s, cpu, time.now);
+            let e = s.entities.items[i];
+            let pull = mobile(e) && (e.flags & MISFIT) != 0 &&
+            (s.homes[cpu].pull != 0 || idle_peer(s, cpu, e.allowed, true) < NONE);
+            if need || pull { s.homes[cpu].need = true; }
+            return ScAction { tid: s.tasks[i].tid, cpu: cpu, ticket: ticket, preempt: need || pull, ..default };
+        });
+}
+
+fn end_dispatch(inout phase: Phase, exit: bool) {
+    match move phase {
+        Phase.Running(d) => {
+            let Dispatch { lease, ticket: _ } = move d;
+            if exit { phase = Phase.Zombie(move lease); }
+            else { phase = Phase.Off(move lease); }
+        },
+        other => { phase = move other; },
+    }
+}
+
+fn destination(inout s: Core, cpu: usize, e: ScEntity, now: u64) -> usize {
+    if cpu >= 64 || s.topo.count > 64 || !mobile(e) { return cpu; }
+    if (e.allowed & bit(cpu)) == 0 { return target(s, e, cpu, now); }
+    if (e.flags & MISFIT) != 0 {
+        let mask = s.homes[cpu].pull;
+        s.homes[cpu].pull = 0;
+        if mask != 0 {
+            let dst = peer(cpu, mask & e.allowed, true, false, s.cells[..s.topo.count]);
+            if dst < NONE { return dst; }
+        }
+        let idle = idle_peer(s, cpu, e.allowed, true);
+        if idle < NONE { return idle; }
+    }
+    return cpu;
+}
+
+pub const DETACH: u32 = 0u32;
+pub const SLEEP: u32 = 1u32;
+pub const REQUEUE: u32 = 2u32;
+pub const YIELD: u32 = 3u32;
+pub const EXIT: u32 = 4u32;
+
+fn complete(inout s: Core, cpu: usize, ticket: u64, time: ScTime, mode: u32, code: u64) -> ScAction {
+    let i = running(s, cpu, ticket);
+    if i >= LIMIT || cpu >= 64 || mode > EXIT || (mode != SLEEP && !clear(s.waits, i)) { return error(INVALID); }
+    let home = s.tasks[i].home;
+    if s.tasks[i].joining != 0 && (mode == EXIT || mode == DETACH) { unpin_joiner(inout s, i); }
+    if home >= 64 { return error(INVALID); }
+    let tid = s.tasks[i].tid;
+    let now = time.now;
+    let _ = finish(inout s.queues[cpu], inout s.entities, time, mode == SLEEP || mode == EXIT, mode == YIELD);
+    s.tasks[i].total = saturating_add(s.tasks[i].total, saturating_sub(now, s.tasks[i].started));
+    end_dispatch(inout s.phases[i], mode == EXIT);
+    publish(inout s, cpu, now);
+    if mode == EXIT {
+        s.tasks[i].exit_code = code;
+        var mask = 0u64;
+        if home == cpu {
+            let _ = wake(inout s.waits, tid, LIMIT, false, true);
+        } else {
+            s.exit_order = saturating_add(s.exit_order, 1u64);
+            s.tasks[i].exited = s.exit_order;
+            s.homes[home].zombies = saturating_add(s.homes[home].zombies, 1usize);
+            mask = kick(inout s, home);
+        }
+        return ScAction { tid: tid, cpu: home, notify: mask, ..default };
+    }
+    if mode == REQUEUE || mode == YIELD {
+        var e = s.entities.items[i];
+        if (e.flags & MIGRATABLE) != 0 { e = foreground(s, e, now); s.entities.items[i] = e; }
+        let dst = destination(inout s, cpu, e, now);
+        var out = submit(inout s, i, dst, cpu, now, dst != cpu, dst != cpu);
+        if cpu == dst && s.queues[cpu].len >= 2 && mobile(e) {
+            let other = idle_peer(s, cpu, e.allowed, false);
+            out.notify = kick(inout s, other);
+        }
+        return out;
+    }
+    return ScAction { tid: tid, cpu: cpu, ..default };
+}
+
+// Modes 0..4 detach, sleep, requeue, yield or exit. Elapsed time excludes
+// every interval already supplied to sc_tick. Code is used only for exit.
+@export("C")
+pub fn sc_finish(id: u64, cpu: usize, ticket: u64, time: ScTime, mode: u32, code: u64) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            if !valid(s, id, cpu) { return error(INVALID); }
+            return complete(inout s, cpu, ticket, time, mode, code);
+        });
+}
+
+@repr(C)
+pub struct ScTask {
+    pub entity: ScEntity, pub state: u32 = 0u32, pub cpu: usize = NONE, pub runtime: u64 = 0u64, pub wake: u32 = 0u32, pub exit_code: u64 = 0u64,
+}
+
+// States 0..5 denote absent, detached, ready, running, waiting and exited.
+@export("C")
+pub fn sc_task(id: u64, tid: u64, now: u64) -> ScTask can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScTask](|inout s| {
+            let i = lookup(s, tid);
+            if !active(s, id) || i >= LIMIT { return ScTask { entity: new_entity(0, false, 0, 0), ..default }; }
+            let t = s.tasks[i];
+            let state = match s.phases[i] {
+                Phase.Empty => 0u32, Phase.Off(x) => if clear(s.waits, i) { 1u32 } else { 4u32 },
+                Phase.Ready(x) => 2u32, Phase.Running(x) => 3u32, Phase.Zombie(x) => 5u32,
+            };
+            let runtime = if state == 3 { saturating_add(t.total, saturating_sub(now, t.started)) } else { t.total };
+            return ScTask { entity: s.entities.items[i], state: state, cpu: t.cpu, runtime: runtime, wake: t.wake, exit_code: t.exit_code };
+        });
+}
+
+@repr(C)
+pub struct ScQueue {
+    pub len: usize = 0usize, pub current: u64 = 0u64, pub average: u64 = 0u64, pub minimum: u64 = 0u64,
+    pub remaining: u64 = 0u64, pub pull: u64 = 0u64, pub preempt: bool = false, pub zombies: usize = 0usize,
+}
+
+@export("C")
+pub fn sc_queue(id: u64, cpu: usize, now: u64, solo: u64) -> ScQueue can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScQueue](|inout s| {
+            if !valid(s, id, cpu) { return ScQueue { ..default }; }
+            let i = s.queues[cpu].current;
+            let tid = if i < LIMIT { s.tasks[i].tid } else { 0u64 };
+            return ScQueue { len: s.queues[cpu].len, current: tid, minimum: s.queues[cpu].minimum,
+                average: average(s.queues[cpu], s.entities), remaining: remaining(s.queues[cpu], s.entities, solo),
+                pull: s.homes[cpu].pull, preempt: any_preempt(s.queues[cpu], s.entities, now), zombies: s.homes[cpu].zombies };
+        });
+}
+
+@export("C")
+pub fn sc_change(id: u64, tid: u64, p: ScPriority, now: u64) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            let i = lookup(s, tid);
+            if i >= LIMIT { return error(INVALID); }
+            let cpu = s.tasks[i].cpu;
+            if !valid(s, id, cpu) { return error(INVALID); }
+            var need = false;
+            match s.phases[i] {
+                Phase.Ready(x) => {
+                    reprioritize(inout s.queues[cpu], inout s.entities, i, p);
+                    need = preempts(s.queues[cpu], s.entities, s.entities.items[i], now);
+                },
+                Phase.Running(d) => {
+                    reprioritize(inout s.queues[cpu], inout s.entities, i, p);
+                    need = any_preempt(s.queues[cpu], s.entities, now);
+                },
+                Phase.Off(x) => { s.entities.items[i] = priority(s.entities.items[i], p); },
+                _ => { return error(INVALID); },
+            }
+            if need { s.homes[cpu].need = true; }
+            publish(inout s, cpu, now);
+            return ScAction { tid: tid, cpu: cpu, preempt: need, ..default };
+        });
+}
+
+// op 0 sets the online affinity mask. Ops 1 and 2 acquire and release
+// nested migration guards, retained across blocking and redispatch.
+@export("C")
+pub fn sc_affinity(id: u64, cpu: usize, ticket: u64, op: u32, mask: u64, now: u64) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            let i = running(s, cpu, ticket);
+            if i >= LIMIT || !valid(s, id, cpu) { return error(INVALID); }
+            var e = s.entities.items[i];
+            var need = false;
+            if op == 0 {
+                let allowed = mask & s.topo.online;
+                need = (allowed & bit(cpu)) == 0;
+                if (e.flags & MIGRATABLE) == 0 || allowed == 0 || (need && !s.enabled) { return error(INVALID); }
+                e.allowed = allowed;
+            } else if op == 1 && e.migrate_disable < u16.MAX { e.migrate_disable += 1; }
+            else if op == 2 && e.migrate_disable > 0 && (e.migrate_disable > 1 || s.tasks[i].joining == 0) { e.migrate_disable -= 1; }
+            else { return error(INVALID); }
+            s.entities.items[i] = e;
+            if need { s.homes[cpu].need = true; }
+            publish(inout s, cpu, now);
+            return ScAction { tid: s.tasks[i].tid, ticket: ticket, cpu: cpu, preempt: need, ..default };
+        });
+}
+
+fn land(inout task: Task, own m: MigrationLease) -> Phase {
+    let MigrationLease { lease, target } = move m;
+    if target < NONE { task.cpu = target; }
+    return Phase.Off(move lease);
+}
+
+fn depart(inout phase: Phase, inout task: Task, dst: usize) -> bool
+ensures(!result || dst <= NONE) {
+    if dst > NONE { return false; }
+    match move phase {
+        Phase.Ready(e) => {
+            phase = land(inout task, MigrationLease { lease: move e, target: dst });
+            return true;
+        },
+        other => { phase = move other; return false; },
+    }
+}
+
+fn transfer(inout s: Core, cpu: usize, pos: usize, dst: usize, now: u64) -> ScAction {
+    if cpu >= 64 || pos >= LIMIT || pos >= s.queues[cpu].len { return error(INVALID); }
+    let i = at(s.queues[cpu], pos);
+    if dst < 64 && (dst == cpu || dst >= s.topo.count || s.queues[dst].len >= LIMIT) { return error(INVALID); }
+    if depart(inout s.phases[i], inout s.tasks[i], dst) {
+        let _ = remove(inout s.queues[cpu], inout s.entities, pos);
+        publish(inout s, cpu, now);
+        if dst < 64 {
+            s.stats.steals = s.stats.steals +% 1;
+            let to = s.tasks[i].cpu;
+            return submit(inout s, i, to, to, now, true, false);
+        }
+        return ScAction { tid: s.tasks[i].tid, cpu: cpu, ..default };
+    }
+    return error(BUSY);
+}
+
+@export("C")
+pub fn sc_remove(id: u64, tid: u64, now: u64) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            let i = lookup(s, tid);
+            if i >= LIMIT { return error(INVALID); }
+            let cpu = s.tasks[i].cpu;
+            if !valid(s, id, cpu) { return error(INVALID); }
+            let pos = find(s.queues[cpu], i);
+            return transfer(inout s, cpu, pos, NONE, now);
+        });
+}
+
+fn steal(inout s: Core, thief: usize, source: usize, prefer: bool, now: u64) -> ScAction {
+    let n = s.topo.count;
+    if n > 64 || thief >= n || !s.enabled || n <= 1 { return error(OK); }
+    var cpu = source;
+    var misfit = prefer;
+    if source == NONE {
+        var cells = s.cells;
+        for i in 0usize..n {
+            let slot = s.queues[i].current;
+            if slot < LIMIT && (s.entities.items[slot].allowed & bit(thief)) == 0 { cells[i].misfit_util = 0; }
+        }
+        let v = victim(thief, s.topo, cells[..n]);
+        if v.cpu >= n { return error(OK); }
+        cpu = v.cpu;
+        if v.pull {
+            s.homes[cpu].pull = s.homes[cpu].pull | bit(thief);
+            let mask = kick(inout s, cpu);
+            return ScAction { cpu: cpu, notify: mask, ..default };
+        }
+        misfit = v.prefer_misfit;
+    }
+    if cpu >= n || cpu == thief { return error(INVALID); }
+    let pos = steal_pos(s.queues[cpu], s.entities, thief, misfit, now);
+    if pos == LIMIT { return error(OK); }
+    return transfer(inout s, cpu, pos, thief, now);
+}
+
+// Source 64 scans for a victim. A pull returns the victim CPU with tid zero.
+@export("C")
+pub fn sc_steal(id: u64, thief: usize, source: usize, prefer: bool, now: u64) -> ScAction can(LockLevel <= 2) {
+    let attempt = SYSTEMS[bank(id)].try_with::[ScAction](|inout s| {
+            if !valid(s, id, thief) { return error(INVALID); }
+            return steal(inout s, thief, source, prefer, now);
+        });
+    return match attempt { Some(a) => a, None => error(BUSY) };
+}
+
+@export("C")
+pub fn sc_observe(id: u64) -> u64 can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[u64](|inout s| {
+            if !active(s, id) { return u64.MAX; }
+            return s.waits.signal;
+        });
+}
+
+fn register_wait(inout s: Core, i: usize, cpu: usize, keys: Slice[u64], p: ScPark, join: bool) -> ScWait
+ensures(result.status != OK || (i < LIMIT && cpu < 64 && result.generation > 0)) {
+    if i >= LIMIT || cpu >= 64 { return ScWait { status: INVALID, ..default }; }
+    let migrant = (s.entities.items[i].flags & MIGRATABLE) != 0;
+    let n = s.queues[cpu].parked;
+    if migrant && (n >= LIMIT || s.queues[cpu].len >= LIMIT - n) { return ScWait { status: FULL, ..default }; }
+    let r = park(inout s.waits, i, cpu, keys, p, join);
+    if r.status == OK {
+        s.tasks[i].cpu = cpu;
+        if migrant && n < LIMIT {
+            let pos = LIMIT - 1 - n;
+            s.queues[cpu].order[pos] = Index { slot: i as u16 };
+            s.tasks[i].wait_pos = pos;
+            s.queues[cpu].parked = n + 1;
+        }
+    }
+    return r;
+}
+
+fn unpin_joiner(inout s: Core, i: usize) {
+    if i >= LIMIT || s.tasks[i].joining == 0 { return; }
+    s.tasks[i].joining = 0;
+    s.entities.items[i].migrate_disable = saturating_sub(s.entities.items[i].migrate_disable, 1u16);
+}
+
+@repr(C)
+pub struct ScJoin { pub status: u32, pub generation: u64 = 0u64, pub code: u64 = 0u64 }
+
+// OK requests a sleep switch. Retry with the new dispatch ticket on resume.
+// WOKEN consumes the child and returns its code. Other outcomes do not join.
+fn join_task(inout s: Core, cpu: usize, ticket: u64, child: u64) -> ScJoin
+ensures(result.status != OK || result.generation > 0) {
+    let i = running(s, cpu, ticket);
+    let invalid = ScJoin { status: INVALID, ..default };
+    let busy = ScJoin { status: BUSY, ..default };
+    if cpu >= 64 || i >= LIMIT { return invalid; }
+    if !clear(s.waits, i) || s.tasks[i].tid == child { return busy; }
+    let previous = s.tasks[i].joining;
+    if previous != 0 && previous != child { return busy; }
+    let j = lookup(s, child);
+    if j >= LIMIT || s.tasks[j].home != cpu {
+        unpin_joiner(inout s, i);
+        return invalid;
+    }
+    if let Phase.Zombie(lease) = s.phases[j] {
+        let code = s.tasks[j].exit_code;
+        unpin_joiner(inout s, i);
+        if !release(inout s, j, cpu, true) { return invalid; }
+        return ScJoin { status: WOKEN, code: code, ..default };
+    }
+    let depth = s.entities.items[i].migrate_disable;
+    if previous == 0 && depth == u16.MAX { return busy; }
+    let keys = [child];
+    let p = ScPark { observed: s.waits.signal, now: 0, ..default };
+    let r = register_wait(inout s, i, cpu, keys[..], p, true);
+    if r.status == OK && previous == 0 {
+        s.tasks[i].joining = child;
+        s.entities.items[i].migrate_disable = saturating_add(depth, 1u16);
+    }
+    return ScJoin { status: r.status, generation: r.generation, ..default };
+}
+
+@export("C")
+pub fn sc_join(id: u64, cpu: usize, ticket: u64, child: u64) -> ScJoin can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScJoin](|inout s| {
+            if !valid(s, id, cpu) { return ScJoin { status: INVALID, ..default }; }
+            return join_task(inout s, cpu, ticket, child);
+        });
+}
+
+// Up to 64 distinct nonzero keys. Read sc_observe before evaluating the
+// condition. On RETRY (5) repeat both reads. CHANGED (3) precedes TIMEOUT (2).
+@export("C")
+pub fn sc_park(id: u64, tid: u64, cpu: usize, keys: Slice[u64], p: ScPark) -> ScWait can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScWait](|inout s| {
+            let i = lookup(s, tid);
+            if !valid(s, id, cpu) || i >= LIMIT { return ScWait { status: INVALID, ..default }; }
+            match s.phases[i] {
+                Phase.Off(x) => {},
+                Phase.Running(d) => { if s.tasks[i].cpu != cpu { return ScWait { status: INVALID, ..default }; } },
+                _ => { return ScWait { status: BUSY, ..default }; },
+            }
+            if s.tasks[i].joining != 0 { return ScWait { status: BUSY, ..default }; }
+            return register_wait(inout s, i, cpu, keys, p, false);
+        });
+}
+
+@export("C")
+pub fn sc_wake(id: u64, key: u64, max: usize, fork_reset: bool) -> ScWake can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScWake](|inout s| {
+            if !active(s, id) { return ScWake { ..default }; }
+            let out = wake(inout s.waits, key, max, fork_reset, false);
+            for cpu in 0usize..64usize {
+                if (out.notify & bit(cpu)) != 0 { let _ = notify(inout s, cpu); }
+            }
+            return out;
+        });
+}
+
+// Ready indices grow from the front. Parked migrants occupy the unused
+// suffix in reverse order. Swap removal preserves the dispatcher's scan.
+fn consume(inout s: Core, i: usize, cpu: usize, generation: u64, now: u64, expire: bool, cancel: bool) -> ScWait {
+    if cpu >= 64 || i >= LIMIT { return ScWait { status: INVALID, ..default }; }
+    let r = poll(inout s.waits, i, cpu, generation, now, expire, cancel);
+    if r.status != WOKEN && r.status != TIMEOUT && r.status != CANCELLED { return r; }
+    let pos = s.tasks[i].wait_pos;
+    let n = s.queues[cpu].parked;
+    if pos < LIMIT && n > 0 && n <= LIMIT {
+        let last = at(s.queues[cpu], LIMIT - n);
+        s.queues[cpu].order[pos] = Index { slot: last as u16 };
+        s.tasks[last].wait_pos = pos;
+        s.tasks[i].wait_pos = LIMIT;
+        s.queues[cpu].parked = n - 1;
+    }
+    if r.status != CANCELLED { s.tasks[i].wake = r.status; }
+    else { unpin_joiner(inout s, i); }
+    if r.fork_reset && (s.entities.items[i].flags & MIGRATABLE) != 0 {
+        s.entities.items[i].util = fork_util(512, now);
+    }
+    return r;
+}
+
+// A successful poll leaves the task detached for sc_enqueue. Use cpu 64
+// there for hybrid wake placement. Cancel (4) consumes a pending wait.
+@export("C")
+pub fn sc_poll(id: u64, tid: u64, cpu: usize, generation: u64, now: u64, expire: bool, cancel: bool) -> ScWait can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScWait](|inout s| {
+            let i = lookup(s, tid);
+            if !valid(s, id, cpu) || i >= LIMIT { return ScWait { status: INVALID, ..default }; }
+            if let Phase.Off(x) = s.phases[i] {
+                return consume(inout s, i, cpu, generation, now, expire, cancel);
+            }
+            return ScWait { status: BUSY, ..default };
+        });
+}
+
+@export("C")
+pub fn sc_deadline(id: u64, cpu: usize, now: u64, solo: u64) -> ScDeadline can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScDeadline](|inout s| {
+            if !valid(s, id, cpu) { return ScDeadline { ..default }; }
+            var out = earliest(s.waits, cpu, now, s.high, s.queues[cpu].current);
+            let slot = s.queues[cpu].current;
+            if s.queues[cpu].len != 0 || s.homes[cpu].zombies != 0 { out.runnable = true; }
+            if slot >= LIMIT { return out; }
+            var ns = remaining(s.queues[cpu], s.entities, solo);
+            let e = s.entities.items[slot];
+            if ns > 1000000 && s.cells[cpu].cap_cur < s.topo.maximum && mobile(e) &&
+            (s.homes[cpu].pull != 0 || idle_peer(s, cpu, e.allowed, true) < 64) { ns = 1000000; }
+            if ns <= u64.MAX - now && (!out.valid || now + ns < out.at) { out.valid = true; out.at = now + ns; }
+            return out;
+        });
+}
+
+// Drain one arrival. An exited task no longer forces dispatch after delivery,
+// but its lifecycle slot remains reserved until a successful join.
+@export("C")
+pub fn sc_zombie(id: u64, home: usize) -> u64 can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[u64](|inout s| {
+            if !valid(s, id, home) || s.homes[home].zombies == 0 { return 0u64; }
+            var tid = 0u64;
+            var order = u64.MAX;
+            var slot = LIMIT;
+            for i in 0usize..LIMIT {
+                if i >= s.high { break; }
+                let t = s.tasks[i];
+                if t.home == home && t.exited > 0 && (tid == 0 || t.exited < order) {
+                    tid = t.tid;
+                    order = t.exited;
+                    slot = i;
+                }
+            }
+            if slot < LIMIT {
+                s.tasks[slot].exited = 0;
+                s.homes[home].zombies = saturating_sub(s.homes[home].zombies, 1usize);
+                let _ = wake(inout s.waits, tid, LIMIT, false, true);
+            }
+            return tid;
+        });
+}
+
+// IRQ exclusion can publish while the scheduler gate is already held.
+@export("C")
+pub fn sc_defer(id: u64, cpu: usize) -> bool {
+    let i = index(id, cpu);
+    if cpu >= 64 || id == 0 || SNAP[i].owner.load(Ordering.Acquire) != id { return false; }
+    SNAP[i].deferred.store(true, Ordering.Release);
+    return true;
+}
+
+// The caller services pending external work and charges elapsed time first.
+// Returns 0 for no action, 1 to rearm, 2 to suspend, 3 to retry after return.
+// A suspended tail belongs to its task even when it resumes on another CPU.
+@export("C")
+pub fn sc_preempt(id: u64, cpu: usize, ticket: u64, task_active: bool, request: bool, returning: bool) -> u32 can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[u32](|inout s| {
+            if !valid(s, id, cpu) || !task_active { return 0u32; }
+            let slot = running(s, cpu, ticket);
+            if slot >= LIMIT || !clear(s.waits, slot) { return 0u32; }
+            let i = index(id, cpu);
+            if returning {
+                if !s.tasks[slot].tail { return 0u32; }
+                s.tasks[slot].tail = false;
+                if SNAP[i].deferred.swap(false, Ordering.AcqRel) {
+                    s.homes[cpu].need = true;
+                    return 3u32;
+                }
+                return 0u32;
+            }
+            if !request && !s.homes[cpu].need && s.homes[cpu].zombies == 0 && !SNAP[i].deferred.load(Ordering.Acquire) {
+                return 1u32;
+            }
+            s.homes[cpu].need = false;
+            if s.tasks[slot].tail {
+                SNAP[i].deferred.store(true, Ordering.Release);
+                return 0u32;
+            }
+            SNAP[i].deferred.store(false, Ordering.Release);
+            s.tasks[slot].tail = true;
+            return 2u32;
+        });
+}
+
+@export("C")
+pub fn sc_eligible(id: u64, cpu: usize, v: u64) -> bool can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[bool](|inout s| {
+            if !valid(s, id, cpu) { return false; }
+            return is_eligible(s.queues[cpu], s.entities, v);
+        });
+}
+
+// Atomic admission of a prepared host payload. Reserve the lifecycle home
+// even if placement immediately sends the thread to a different CPU.
+fn spawn(inout s: Core, tid: u64, home: usize, migratable: bool, mask: u64, now: u64) -> ScAction
+ensures(result.status != OK || (tid != 0 && home < 64)) {
+    if home >= 64 || home >= s.topo.count || tid == 0 { return error(INVALID); }
+    let allowed = mask & s.topo.online;
+    if migratable && allowed == 0 { return error(FULL); }
+    var e = new_entity(home, migratable, if migratable { allowed } else { home as u64 }, now);
+    var dst = home;
+    if migratable {
+        e.last_cpu = 255;
+        e = foreground(s, e, now);
+        if s.enabled { dst = target(s, e, home, now); }
+        else if (allowed & bit(home)) == 0 {
+            for i in 0usize..64usize {
+                if (allowed & bit(i)) != 0 { dst = i; break; }
+            }
+        }
+    }
+    let status = reserve(inout s, tid, e);
+    if status != OK { return error(status); }
+    let i = lookup(s, tid);
+    let action = submit(inout s, i, dst, home, now, true, migratable);
+    if action.status != OK { let _ = release(inout s, i, home, false); }
+    return action;
+}
+
+@export("C")
+pub fn sc_spawn(id: u64, tid: u64, home: usize, migratable: bool, mask: u64, now: u64) -> ScAction can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScAction](|inout s| {
+            if !valid(s, id, home) { return error(INVALID); }
+            return spawn(inout s, tid, home, migratable, mask, now);
+        });
+}
+
+@repr(C)
+pub struct ScCollection { pub woken: usize = 0usize, pub notify: u64 = 0u64, pub preempt: bool = false }
+
+fn resume_waiter(inout s: Core, inout out: ScCollection, i: usize, cpu: usize, now: u64, expire: bool) -> bool {
+    if i >= LIMIT || cpu >= 64 || s.tasks[i].cpu != cpu { return false; }
+    if let Phase.Off(x) = s.phases[i] {
+        let item = pending(s.waits, i, cpu, now);
+        if item.status == OK { return false; }
+        if item.status == TIMEOUT && !expire { out.preempt = true; return false; }
+        let r = consume(inout s, i, cpu, item.generation, now, expire, false);
+        if r.status != WOKEN && r.status != TIMEOUT { return false; }
+        var e = s.entities.items[i];
+        let migratable = (e.flags & MIGRATABLE) != 0;
+        if migratable {
+            e = foreground(s, e, now);
+            s.entities.items[i] = e;
+        }
+        let dst = target(s, e, cpu, now);
+        let a = submit(inout s, i, dst, cpu, now, true, migratable);
+        out.notify = out.notify | a.notify;
+        if dst == cpu && a.preempt { out.preempt = true; }
+        out.woken = saturating_add(out.woken, 1usize);
+        return true;
+    }
+    return false;
+}
+
+fn collect(inout s: Core, cpu: usize, now: u64, expire: bool) -> ScCollection {
+    var out = ScCollection { ..default };
+    if cpu >= 64 { return out; }
+    let notified = s.homes[cpu].observed != s.homes[cpu].epoch;
+    s.homes[cpu].observed = s.homes[cpu].epoch;
+    for i in 0usize..LIMIT {
+        if i >= s.high { break; }
+        if (s.entities.items[i].flags & MIGRATABLE) == 0 {
+            let _ = resume_waiter(inout s, inout out, i, cpu, now, expire);
+        }
+    }
+    var cursor = 0usize;
+    for step in 0usize..LIMIT {
+        if cursor >= LIMIT || cursor >= s.queues[cpu].parked { break; }
+        let slot = at(s.queues[cpu], LIMIT - 1 - cursor);
+        if !resume_waiter(inout s, inout out, slot, cpu, now, expire) { cursor += 1; }
+    }
+    if !expire && notified && out.woken == 0 { out.preempt = true; }
+    if out.preempt { s.homes[cpu].need = true; }
+    return out;
+}
+
+// Dispatcher collection consumes every winner and places each runnable
+// thread. IRQ tails pass expire=false and return to dispatch for due timers.
+@export("C")
+pub fn sc_collect(id: u64, cpu: usize, now: u64, expire: bool) -> ScCollection can(LockLevel <= 2) {
+    return SYSTEMS[bank(id)].with::[ScCollection](|inout s| {
+            if !valid(s, id, cpu) { return ScCollection { ..default }; }
+            return collect(inout s, cpu, now, expire);
+        });
+}

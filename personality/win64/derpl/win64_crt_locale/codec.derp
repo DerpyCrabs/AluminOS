@@ -1,0 +1,190 @@
+import buffer.{ Writer, Reply, ok, fail, unit, length };
+import tables.{ decode, mapped, cased, ignored, compose, decompose, glyph };
+
+pub const BAD: u32 = 0x110000;
+pub fn next(s: Slice[u8], inout i: usize, wide: bool) -> u32 {
+    let a = unit(s, i, wide); i += 1;
+    if wide {
+        if a < 0xd800 || a > 0xdfff { return a; }
+        let b = unit(s, i, true);
+        if a >= 0xdc00 || b < 0xdc00 || b >= 0xe000 { return BAD; }
+        i += 1; return 65536 + ((a - 0xd800) << 10) + b - 0xdc00;
+    }
+    if a < 128 { return a; }
+    if a < 194 || a > 244 { return BAD; }
+    let count = if a < 224 { 1usize } else if a < 240 { 2usize } else { 3usize };
+    var code = a & (63u32 >> count);
+    for j in 0usize..count {
+        let b = unit(s, i, false);
+        if b < 128 || b > 191 { return BAD; }
+        if j == 0 && ((a == 224 && b < 160) || (a == 237 && b > 159) || (a == 240 && b < 144) || (a == 244 && b > 143)) { return BAD; }
+        code = (code << 6) | (b & 63); i += 1;
+    }
+    return code;
+}
+pub fn transcode(inout w: Writer, s: Slice[u8], wide_in: bool, wide_out: bool) can(Alloc) {
+    var i = 0usize;
+    while i < (if wide_in { s.len() / 2 } else { s.len() }) {
+        let c = next(s, inout i, wide_in);
+        w.scalar(if c == BAD { 0xfffdu32 } else { c }, wide_out);
+    }
+}
+pub fn page(id: u32) -> u32 {
+    if id == 0 || id == 3 || id == 1252 { return 1252; }
+    if id == 1 || id == 437 { return 437; }
+    if id == 28591 || id == 65001 { return id; }
+    return 0;
+}
+fn encode(cp: u32, c: u32) -> Option[u8] {
+    if c < 128 || (c <= 255 && decode(cp, c) == c) { return Some(c as u8); }
+    if cp != 28591 {
+        for b in 128u32..256u32 { if decode(cp, b) == c { return Some(b as u8); } }
+    }
+    return None;
+}
+pub linear struct Converter { cp: u32, bytes: Writer, used: bool }
+impl Converter {
+    fn new(cp: u32) -> Converter { return Converter { cp: cp, bytes: Writer.new(), used: false }; }
+    fn run(inout self, src: Slice[u8], wide: bool, strict: bool, flags: u32, subst: u8) -> u32 can(Alloc) {
+        let n = if wide { src.len() / 2 } else { src.len() };
+        var i = 0usize;
+        while i < n {
+            if !wide && self.cp != 65001 {
+                var ch = decode(self.cp, src[i] as u32); i += 1;
+                if self.cp == 437 && (flags & 4) != 0 { ch = glyph(ch); }
+                if (flags & 2) != 0 {
+                    if let Some(pair) = decompose(ch) {
+                        let (base, mark) = pair;
+                        self.bytes.word(base); self.bytes.word(mark); continue;
+                    }
+                }
+                self.bytes.word(ch); continue;
+            }
+            var c = next(src, inout i, wide);
+            if c == BAD {
+                if strict { return 1113; }
+                c = 0xfffd;
+            }
+            if wide && self.cp != 65001 && (flags & 0x200) != 0 && i < n {
+                let mark = unit(src, i, true);
+                if mark >= 0x300 && mark <= 0x36f {
+                    if let Some(letter) = compose(c, mark) {
+                        if let Some(b) = encode(self.cp, letter) {
+                            self.bytes.add(b); i += 1; continue;
+                        }
+                    }
+                    if (flags & 0x10) != 0 { i += 1; }
+                    else if (flags & 0x40) != 0 { self.used = true; self.bytes.add(subst); i += 1; continue; }
+                }
+            }
+            if !wide || self.cp == 65001 { self.bytes.scalar(c, !wide); }
+            else if let Some(b) = encode(self.cp, c) { self.bytes.add(b); }
+            else { self.used = true; self.bytes.add(subst); }
+            if self.bytes.failed { return 8; }
+        }
+        return 0;
+    }
+    fn complete(own self, dst: MutSlice[u8], wide: bool, error: u32, legacy: bool) -> Reply can(Alloc) {
+        let Converter { cp: _, bytes: output, used } = move self;
+        var bytes = move output;
+        if error != 0 { (move bytes).dispose(); return fail(error); }
+        if legacy && dst.len() != 0 && dst.len() < bytes.data.len() {
+            bytes.data.truncate(if wide { dst.len() / 2 * 2 } else { dst.len() });
+        }
+        var r = (move bytes).finish(dst, wide);
+        if used && r.error == 0 { r.extra = 1; }
+        return r;
+    }
+}
+// The runtime's original UTF-8 wrappers ignore page and flags and allow short writes.
+pub fn convert(mode: u32, id: u32, flags: u32, subst: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let wide = (mode & 1) != 0; let legacy = (mode & 2) != 0;
+    let cp = if legacy { 65001u32 } else { page(id) };
+    if cp == 0 || mode > 3 || (wide && src.len() % 2 != 0) || (!legacy && src.len() == 0) { return fail(87); }
+    let strict_flag = if wide { 128u32 } else { 8u32 };
+    if !legacy {
+        if cp == 65001 {
+            if flags != 0 && flags != strict_flag { return fail(1004); }
+            if wide && subst != 0 { return fail(87); }
+        } else if wide {
+            let choices = flags & 0x70;
+            if (flags & 0xfffff98f) != 0 || (choices != 0 && ((flags & 0x200) == 0 || (choices & (choices - 1)) != 0)) { return fail(1004); }
+        } else if flags > 15 || (flags & 3) == 3 { return fail(1004); }
+    }
+    var conv = Converter.new(cp);
+    let status = conv.run(src, wide, !legacy && (flags & strict_flag) != 0, flags, if subst == 0 { 63u8 } else { (subst & 255) as u8 });
+    return (move conv).complete(dst, !wide, status, legacy);
+}
+fn followed(s: Slice[u8], start: usize) -> bool {
+    var i = start;
+    while i < s.len() / 2 {
+        let c = next(s, inout i, true);
+        if !ignored(c) { return cased(c); }
+    }
+    return false;
+}
+fn fold(inout w: Writer, s: Slice[u8], op: u32, lossy: bool, key: bool) -> u32 can(Alloc) {
+    var prev = false; var i = 0usize;
+    while i < s.len() / 2 {
+        var c = next(s, inout i, true);
+        if c == BAD { if !lossy { return 87; } c = 0xfffd; }
+        var seq = [c, 0u32, 0u32];
+        if op == 256 && c == 0x3a3 && prev && !followed(s, i) { seq[0] = 0x3c2; }
+        else if op != 0 { seq = mapped(c, op == 512); }
+        if !ignored(c) { prev = cased(c); }
+        for j in 0usize..3usize {
+            let ch = seq[j]; if j != 0 && ch == 0 { break; }
+            if !key { w.scalar(ch, true); }
+            else if ch < 65536 { weight(inout w, ch); }
+            else { weight(inout w, 0xd800 + ((ch - 65536) >> 10)); weight(inout w, 0xdc00 + (ch & 1023)); }
+        }
+    }
+    return if w.failed { 8u32 } else { 0u32 };
+}
+fn weight(inout w: Writer, c: u32) can(Alloc) {
+    w.add((1 + c / 65025) as u8); w.add((1 + c / 255 % 255) as u8); w.add((1 + c % 255) as u8);
+}
+pub fn mapping(mode: u32, flags: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let wide = (mode & 1) != 0; let z = (mode & 2) != 0;
+    var w = Writer.new();
+    if !wide {
+        let key = (flags & 1024) != 0;
+        let lower = if key { (flags & 1) != 0 } else { (flags & 256) != 0 };
+        let n = if z { length(src, false) } else { src.len() };
+        for i in 0usize..n {
+            var c = src[i];
+            if key && c == 0 { continue; }
+            if lower && c >= 65 && c <= 90 { c += 32; }
+            else if !lower && !key && (flags & 512) != 0 && c >= 97 && c <= 122 { c -= 32; }
+            w.add(c);
+        }
+        if key || z { w.add(0); }
+        return (move w).finish(dst, false);
+    }
+    if src.len() % 2 != 0 || (!z && src.len() == 0) { (move w).dispose(); return fail(87); }
+    var op = flags & 0xeeffeffe;
+    let key = op == 1024;
+    if key { op = if (flags & 1) != 0 { 256u32 } else { 0u32 }; }
+    else if op != 256 && op != 512 { (move w).dispose(); return fail(1004); }
+    let n = if z { length(src, true) * 2 } else { src.len() };
+    let error = fold(inout w, src[..n], op, z, key);
+    if error != 0 { (move w).dispose(); return fail(error); }
+    if key { w.add(0); } else if z { w.word(0); }
+    return (move w).finish(dst, !key);
+}
+pub fn compare(flags: u32, a: Slice[u8], b: Slice[u8]) -> Reply can(Alloc) {
+    if (flags & 0xe7ffefe0) != 0 { return fail(1004); }
+    if (a.len() | b.len()) % 2 != 0 { return fail(87); }
+    let op = if (flags & 17) != 0 { 256u32 } else { 0u32 };
+    var x = Writer.new(); var y = Writer.new();
+    let ex = fold(inout x, a, op, false, false); let ey = fold(inout y, b, op, false, false);
+    let nx = x.data.len() / 2; let ny = y.data.len() / 2;
+    var r = if nx < ny { 1usize } else if nx > ny { 3usize } else { 2usize };
+    for i in 0usize..min(nx, ny) {
+        let u = unit(x.data.as_slice(), i, true); let v = unit(y.data.as_slice(), i, true);
+        if u != v { r = if u < v { 1usize } else { 3usize }; break; }
+    }
+    (move x).dispose(); (move y).dispose();
+    if ex != 0 || ey != 0 { return fail(max(ex, ey)); }
+    return ok(r);
+}

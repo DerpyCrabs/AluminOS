@@ -1,0 +1,283 @@
+import slots.{ Slabs };
+import std.alloc.vec.{ LinearVec, Vec };
+import pages.{ Reservation };
+import heap.{ Heap };
+import abi.{ Host, Reply, MemoryInfo, ok, fail, pair, PAGE, GRAN, HUGE, TOP, COMMIT, RESERVE, PRIVATE, IMAGE, MAPPED, RW, RWX, OOM, INVALID, ADDRESS, BUSY, RESERVE_VA, COPY, UNPINNED, ZERO, up, down, normalize, physical, bucket, fits };
+
+struct Charge { kind: u32, key: u64, size: u64 }
+pub linear struct Space {
+    pub pid: u32, pub epoch: u64, pub used: u64, pub peak: u64, pub limit: u64, pub room: u64, pub direct: u64,
+    pub regions: LinearVec[Reservation], pub heap: Heap, pub slabs: Slabs, blocks: Vec[Charge], clock: u64,
+}
+impl Space {
+    pub fn new(pid: u32, epoch: u64, limit: u64) -> Space {
+        return Space { pid: pid, epoch: epoch, used: 0, peak: 0, limit: limit, room: 0, direct: 0, regions: LinearVec::[Reservation].new(), heap: Heap.new(), slabs: Slabs.new(), blocks: Vec::[Charge].new(), clock: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Space { pid: _, epoch: _, used: _, peak: _, limit: _, room: _, direct: _, regions, heap, slabs, blocks, clock: _ } = move self;
+        (move regions).dispose(); (move heap).dispose(); (move slabs).dispose(); (move blocks).dispose();
+    }
+    pub fn charge(inout self, n: u64) { self.used += n; self.peak = max(self.peak, self.used); }
+    pub fn block(inout self, kind: u32, key: u64, n: u64, add: bool) -> Reply can(Alloc) {
+        for i in 0usize..self.blocks.len() {
+            let b = self.blocks.as_slice()[i];
+            if b.kind == kind && b.key == key {
+                if add { return fail(183); }
+                self.used -= b.size;
+                let _ = self.blocks.swap_remove(i); return ok(1);
+            }
+        }
+        if !add { return fail(ADDRESS); }
+        if n > self.limit - self.used { return fail(OOM); }
+        try self.blocks.push(Charge { kind: kind, key: key, size: n }) else |e| return fail(OOM);
+        self.charge(n); return ok(1);
+    }
+    pub fn find(self, addr: u64) -> Option[usize] {
+        for i in 0usize..self.regions.len() {
+            let base = self.regions.at[i].base;
+            if !self.regions.at[i].cached && addr >= base && addr - base < self.regions.at[i].size { return Some(i); }
+        }
+        return None;
+    }
+    pub fn vacant(self, base: u64, n: u64) -> bool {
+        if base < GRAN || base > TOP || n > TOP - base || self.slabs.overlaps(base, base + n) || self.heap.overlaps(base, base + n) { return false; }
+        for i in 0usize..self.regions.len() {
+            let b = self.regions.at[i].base;
+            if base < b + self.regions.at[i].size && b < base + n { return false; }
+        }
+        return true;
+    }
+    pub fn query(self, addr: u64, inout out: MemoryInfo) -> Reply {
+        if addr >= TOP { return fail(INVALID); }
+        var base = down(addr, PAGE);
+        var next = TOP;
+        for i in 0usize..self.regions.len() {
+            if self.regions.at[i].cached { continue; }
+            let b = self.regions.at[i].base;
+            if b > base { next = min(next, b); continue; }
+            if base - b >= self.regions.at[i].size { continue; }
+            let (lo, hi, p) = self.regions.at[i].state(base - b);
+            if self.regions.at[i].slab { base = b + lo; }
+            out = MemoryInfo { base: base, allocation: b, initial: self.regions.at[i].initial, size: b + hi - base,
+                state: if p == 0 { RESERVE } else { COMMIT }, protection: p, kind: self.regions.at[i].kind, ..default };
+            return pair(48, self.regions.at[i].count() as u64);
+        }
+        out = MemoryInfo { base: base, size: next - base, state: 65536, protection: 1, ..default };
+        return ok(48);
+    }
+    pub fn change(inout self, h: Host, a: u64, n: u64, p: u32, protect: bool) -> Reply can(Alloc) {
+        if n == 0 || a >= TOP || n > TOP - a { return fail(INVALID); }
+        let i = self.find(a) ?? return fail(ADDRESS);
+        let b = self.regions.at[i].base;
+        let lo = down(a, PAGE) - b;
+        let hi = up(a + n, PAGE) - b;
+        let private = self.regions.at[i].kind == PRIVATE;
+        if self.regions.at[i].kind == MAPPED && ((p & 0x70) != 0 || ((p & 255) == RW && self.regions.at[i].initial != RW)) { return fail(5); }
+        if !protect && !private { return fail(ADDRESS); }
+        if p == 0 && !h.done(UNPINNED, b + lo, hi - lo) { return fail(BUSY); }
+        let prev = self.regions.at[i].charged;
+        let old = try self.regions.at[i].edit(h, lo, hi, p, protect, self.limit - self.used, 0) else |e| return fail(e);
+        if private {
+            self.used -= prev;
+            let charged = self.regions.at[i].charged; self.charge(charged);
+        }
+        return pair(b + lo, old as u64);
+    }
+    fn reuse(inout self, h: Host, n: u64, want: u64, lazy: bool) -> Reply can(Alloc) {
+        var index = self.regions.len();
+        var cap = u64.MAX;
+        var clean = false;
+        var stamp = 0u64;
+        for i in 0usize..self.regions.len() {
+            if !self.regions.at[i].cached || self.regions.at[i].lazy != lazy { continue; }
+            let size = self.regions.at[i].size;
+            if !fits(size, want) || (want < HUGE && size != want) { continue; }
+            let ready = self.regions.at[i].dirty == 0;
+            if (ready && !clean) || (ready == clean && (size < cap || (size == cap && self.regions.at[i].stamp > stamp))) {
+                index = i; cap = size; clean = ready; stamp = self.regions.at[i].stamp;
+            }
+        }
+        if index == self.regions.len() { return ok(0); }
+        if !self.regions.at[index].scrub(h, false) { return fail(OOM); }
+        self.regions.at[index].reset(n, RW);
+        self.charge(n);
+        return ok(self.regions.at[index].base);
+    }
+    pub fn alloc(inout self, h: Host, a: u64, bytes: u64, flags: u32, prot: u32, cpu: u32) -> Reply can(Alloc) {
+        let p = normalize(prot);
+        if p == 0 || bytes == 0 { return fail(INVALID); }
+        if a >= TOP || bytes > TOP - a || (a != 0 && a < GRAN) { return fail(ADDRESS); }
+        let commit = (flags & COMMIT) != 0;
+        if (flags & 0x1080000) != 0 {
+            if a == 0 || (flags & (COMMIT | RESERVE)) != 0 { return fail(INVALID); }
+            let i = self.find(a) ?? return fail(ADDRESS);
+            if self.regions.at[i].kind != PRIVATE || a + bytes > self.regions.at[i].base + self.regions.at[i].size { return fail(ADDRESS); }
+            return ok(down(a, PAGE));
+        }
+        if !commit && (flags & RESERVE) == 0 { return fail(INVALID); }
+        if a != 0 && (flags & RESERVE) == 0 { return self.change(h, a, bytes, p, false); }
+        let exact = down(a, GRAN);
+        let n = up(a + bytes, PAGE) - exact;
+        let cost = if commit { n } else { 0u64 };
+        if cost > self.limit - self.used { return fail(OOM); }
+        if exact != 0 && !self.vacant(exact, n) { return fail(ADDRESS); }
+        let reuse = exact == 0 && commit && p == RW;
+        let lazy = reuse && n >= 16777216;
+        var cap = if reuse && !lazy { bucket(n) } else { n };
+        if reuse {
+            let hit = self.reuse(h, n, cap, lazy);
+            if hit.error != 0 || hit.value != 0 { return hit; }
+        }
+        try self.regions.reserve(1) else |e| return fail(OOM);
+        var base = 0u64;
+        if reuse && n >= GRAN && n <= 524288 && (flags & 0xffefcfff) == 0 {
+            base = self.heap.slab(h, n, cpu, false);
+        }
+        let slab = base != 0;
+        if slab { cap = n; }
+        else {
+            var alignment = GRAN;
+            while alignment < 4194304 && alignment * 2 <= cap { alignment *= 2; }
+            if lazy { alignment = HUGE; }
+            base = h.call(RESERVE_VA, exact, cap, alignment, ((flags >> 20) & 1) as u64, 0);
+            if base == 0 { return fail(if exact != 0 { ADDRESS } else { OOM }); }
+            if base % GRAN != 0 || (exact != 0 && exact != base) || !self.vacant(base, cap) {
+                h.release(base, cap); return fail(ADDRESS);
+            }
+        }
+        var region = try Reservation.new(base, cap, p, PRIVATE, cost, lazy, reuse && !slab, slab) else |e| {
+            if slab { let _ = self.heap.unslot(base, false); } else { h.release(base, cap); }
+            return fail(e);
+        };
+        region.initial = prot;
+        if commit && !lazy && !slab {
+            let access = if p == RWX { RW } else { physical(p) };
+            if !h.map(base, cap, access, access == RW) { h.release(base, cap); (move region).dispose(); return fail(OOM); }
+        }
+        let _ = self.regions.push_or_dispose(move region);
+        self.charge(cost);
+        return ok(base);
+    }
+    pub fn adopt(inout self, base: u64, n: u64, prot: u32, kind: u32) -> Reply can(Alloc) {
+        let p = normalize(prot);
+        if n == 0 || base % PAGE != 0 || n % PAGE != 0 || p == 0 || (kind != IMAGE && kind != PRIVATE && kind != MAPPED) || !self.vacant(base, n) { return fail(INVALID); }
+        if kind == PRIVATE && n > self.limit - self.used { return fail(OOM); }
+        let r = try Reservation.new(base, n, p, kind, n, false, false, false) else |e| return fail(e);
+        try self.regions.push_or_dispose(move r) else |e| return fail(OOM);
+        if kind == PRIVATE { self.charge(n); }
+        return ok(1);
+    }
+    pub fn remove(inout self, h: Host, i: usize) can(Alloc) {
+        if let Some(r) = self.regions.swap_remove(i) {
+            if r.slab { let _ = self.heap.unslot(r.base, false); }
+            else { h.release(r.base, r.size); }
+            (move r).dispose();
+        }
+    }
+    pub fn free(inout self, h: Host, a: u64, n: u64, flags: u32) -> Reply can(Alloc) {
+        let i = self.find(a) ?? return fail(ADDRESS);
+        if flags == 16384 {
+            let mut_len = if n == 0 && a == self.regions.at[i].base { self.regions.at[i].size } else { n };
+            let r = self.change(h, a, mut_len, 0, false);
+            if r.error != 0 { return r; }
+            return ok(1);
+        }
+        if flags != 32768 || n != 0 || self.regions.at[i].base != a || self.regions.at[i].kind != PRIVATE { return fail(INVALID); }
+        let cap = self.regions.at[i].size;
+        if !h.done(UNPINNED, a, cap) { return fail(BUSY); }
+        self.used -= self.regions.at[i].charged;
+        let lazy = self.regions.at[i].lazy;
+        let cost = self.regions.at[i].cost();
+        let limit = if lazy { 536870912u64 } else if cap >= HUGE { 8589934592u64 } else { 268435456u64 };
+        if !self.regions.at[i].reusable || cost >= self.room || cost > limit {
+            self.remove(h, i); return ok(1);
+        }
+        self.clock = self.clock +% 1;
+        self.regions.at[i].stamp = self.clock;
+        self.regions.at[i].cached = true;
+        self.regions.at[i].dirty = cap;
+        while true {
+            var total = 0u64;
+            var count = 0usize;
+            var oldest = u64.MAX;
+            var victim = 0usize;
+            for j in 0usize..self.regions.len() {
+                if self.regions.at[j].cached && self.regions.at[j].lazy == lazy && (self.regions.at[j].size >= HUGE) == (cap >= HUGE) {
+                    total += self.regions.at[j].cost(); count += 1;
+                    if self.regions.at[j].stamp <= oldest { oldest = self.regions.at[j].stamp; victim = j; }
+                }
+            }
+            if total <= limit && (!lazy || count <= 16) { break; }
+            self.remove(h, victim);
+        }
+        return ok(1);
+    }
+    pub fn reclaim(inout self, h: Host, all: bool) -> Reply can(Alloc) {
+        var total = self.heap.reclaim(h, all);
+        var i = self.regions.len();
+        while i > 0 {
+            i -= 1;
+            if all || self.regions.at[i].cached { total += self.regions.at[i].cost(); self.remove(h, i); }
+        }
+        return ok(total);
+    }
+    pub fn heap_size(self, h: Host, addr: u64, len: u64) -> Reply {
+        let v = self.slabs.size(addr, len);
+        if v.error == 0 { return v; }
+        return self.heap.size(h, addr, len);
+    }
+    pub fn heap_free(inout self, h: Host, addr: u64, cpu: u32, check: bool) -> Reply can(Alloc) {
+        let v = self.slabs.size(addr, 0);
+        if v.error == 0 {
+            if check && !h.done(UNPINNED, addr, v.extra) { return fail(BUSY); }
+            if !self.slabs.free(addr) { return fail(ADDRESS); }
+            return pair(1, v.value);
+        }
+        return self.heap.free(h, addr, cpu, self.room, check);
+    }
+    pub fn heap_alloc(inout self, h: Host, n: u64, flags: u32, cpu: u32, old: u64) -> Reply can(Alloc) {
+        let cost = up(max(n, 1u64), 16);
+        if cost == 0 { return fail(OOM); }
+        var prior = 0u64;
+        if old != 0 {
+            let info = self.heap_size(h, old, 0);
+            if info.error != 0 { return info; }
+            if !h.done(UNPINNED, old, info.extra) { return fail(BUSY); }
+            prior = info.value;
+            let size = max(n, 1u64);
+            if self.slabs.size(old, 0).error == 0 && size <= info.extra {
+                let previous = up(prior, 16);
+                if cost > self.limit - self.used + previous { return fail(OOM); }
+                if size > prior && (flags & 8) != 0 && !h.done(ZERO, old + prior, size - prior) { return fail(OOM); }
+                if !self.slabs.resize(old, size) { return fail(ADDRESS); }
+                self.used -= previous; self.charge(cost);
+                return pair(old, info.extra);
+            }
+            if (flags & 16) != 0 { return fail(OOM); }
+        }
+        if cost > self.limit - self.used { return fail(OOM); }
+        let addr = self.slabs.alloc(h, max(1u64, n), (flags & 8) != 0);
+        let result = if addr == 0 { self.heap.alloc(h, n, flags, cpu) } else { pair(addr, self.slabs.size(addr, 0).extra) };
+        if result.error != 0 { return result; }
+        if old != 0 {
+            if n > 0 && h.call(COPY, result.value, old, min(n, prior), 0, 0) == 0 {
+                let _ = self.heap_free(h, result.value, cpu, false); return fail(OOM);
+            }
+            if self.heap_free(h, old, cpu, false).error != 0 {
+                let _ = self.heap_free(h, result.value, cpu, false); return fail(ADDRESS);
+            }
+        }
+        self.charge(cost);
+        self.used -= up(prior, 16);
+        return result;
+    }
+    pub fn prefault(inout self, h: Host, addr: u64, bytes: u64) -> Reply can(Alloc) {
+        for i in 0usize..self.regions.len() {
+            if self.regions.at[i].cached || !self.regions.at[i].lazy { continue; }
+            let b: u64 = self.regions.at[i].base;
+            let a = max(addr, b); let end = min(addr + bytes, b + self.regions.at[i].size);
+            if a < end { let success = self.regions.at[i].materialize(h, a - b, end - b, true); if !success { return fail(OOM); } }
+        }
+        return ok(1);
+    }
+}

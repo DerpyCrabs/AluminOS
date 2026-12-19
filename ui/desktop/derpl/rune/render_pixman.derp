@@ -1,0 +1,557 @@
+import std.core.storage.{ replace };
+import std.alloc.mem.{ copy_bytes };
+import std.core.float.{ is_finite };
+import image.{ ImageView };
+import std.core.math.{ ColorRgba as Channels };
+import scene.{ SceneFrame, DrawCmd, DrawKind, Rect, CornerRadii, ColorRgba, GlyphPlacement };
+import text.{ glyph_origin, TextEngine };
+import image.{ Image };
+import std.alloc.vec.{ Vec };
+import std.core.math.{ sqrt_f64, floor_f64, ceil_f64 };
+
+@extern("C") fn memset(dst: *mut u8, val: i32, n: usize) -> *mut u8;
+
+pub enum PaintError { Invalid, Allocation, Missing }
+pub linear struct PixelBuffer { pub width: usize, pub height: usize, pub argb: Vec[u32] }
+impl PixelBuffer {
+    pub fn dispose(own self) can(Alloc) { let PixelBuffer { width: _, height: _, argb } = move self;
+        (move argb).dispose(); }
+    // Keep this buffer in sync with one surface, starting with render().
+    pub fn update(inout self, frame: SceneFrame, inout text: TextEngine, images: Slice[u8]) -> Result[(), PaintError] can(Alloc, Ffi) {
+        let (w, h) = match frame.viewport.physical(frame.scale) { Some(v) => v, None => return Err(PaintError.Invalid) };
+        if self.width != w || self.height != h {
+            let next = try render(frame, inout text, images);
+            let old = replace::[PixelBuffer](inout self, move next);
+            (move old).dispose();
+            return Ok(());
+        }
+        return repaint(frame, inout text, images, self.argb.as_mut_slice(), try damage_region(frame));
+    }
+    pub fn rgba(self) -> Result[Image, PaintError] can(Alloc) {
+        var bytes = try Vec::[u8].filled(self.argb.len() * 4usize, 0u8) else |e| return Err(PaintError.Allocation);
+        let dst = bytes.as_mut_slice();
+        for i in 0usize..self.argb.len() {
+            let c = self.argb.as_slice()[i];
+            let a = c >> 24u32;
+            if a == 0u32 { continue; }
+            for k in 0usize..3usize {
+                let v = (c >> (16u32 - 8u32 * (k as u32))) & 255u32;
+                dst[4usize * i + k] = ((v * 255u32 + a / 2u32) / a) as u8;
+            }
+            dst[4usize * i + 3usize] = a as u8;
+        }
+        return Ok(Image { width: self.width as u32, height: self.height as u32, pixels: move bytes });
+    }
+    // Packed 0xAARRGGBB on both little-endian AluminOS targets.
+    pub fn bgra(self) -> Slice[u8] {
+        return trust(RawPtr) { slice_from_raw(self.argb.as_ptr() as *u8, self.argb.len() * 4usize) };
+    }
+    // The caller supplies a released SHM slot, valid until the copy completes.
+    pub fn blit(self, dst: MutSlice[u32]) -> Result[(), PaintError] can(Ffi) {
+        let count = self.argb.len();
+        ensure(dst.len() >= count, PaintError.Invalid);
+        if count > 0usize {
+            trust(RawPtr) { copy_bytes(raw_mut(inout dst[0]) as *mut u8, self.argb.as_ptr() as *u8, count * 4usize); }
+        }
+        return Ok(());
+    }
+}
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn abs(a: f32) -> f32 { return if a < 0.0 { -a } else { a }; }
+fn clamp(a: f32) -> f32 { return min(1.0, max(0.0, a)); }
+pub fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = max(a.x, b.x); let y = max(a.y, b.y);
+    return Rect { x: x, y: y, width: max(0.0, min(a.x + a.width, b.x + b.width) - x), height: max(0.0, min(a.y + a.height, b.y + b.height) - y) };
+}
+pub fn scaled(r: Rect, s: f32) -> Rect { return Rect { x: r.x * s, y: r.y * s, width: r.width * s, height: r.height * s }; }
+fn integral(v: f32) -> bool { return v as f64 == floor_f64(v as f64); }
+fn coverage(r: Rect, c: CornerRadii, s: f32, x: f32, y: f32, d: f32) -> f32 {
+    let w = r.width * 0.5; let h = r.height * 0.5;
+    if min(w, h) <= d { return 0.0; }
+    let px = x - r.x - w; let py = y - r.y - h;
+    let corner = if py < 0.0 { if px < 0.0 { c.top_left } else { c.top_right } } else if px < 0.0 { c.bottom_left } else { c.bottom_right };
+    let rad = max(0.0, min(corner * s, min(w, h)) - d);
+    let u = abs(px) - w + d + rad; let v = abs(py) - h + d + rad;
+    let dist = if u > 0.0 && v > 0.0 { sqrt_f64((u * u + v * v) as f64) as f32 } else { max(u, v) };
+    return clamp(0.5 + rad - dist);
+}
+// Match the reference UNORM surface. Convert straight colors before
+// applying glyph coverage or compositing translucent controls.
+fn encoded(c: ColorRgba) -> ColorRgba {
+    if c.r == 1.0 && c.g == 1.0 && c.b == 1.0 { return c; }
+    let v = Channels { r: c.r, g: c.g, b: c.b, a: c.a }.to_srgb();
+    return ColorRgba { r: v.r, g: v.g, b: v.b, a: c.a };
+}
+fn over(dst: ColorRgba, c: ColorRgba, mask: f32) -> ColorRgba {
+    let a = clamp(c.a * mask); let t: f32 = 1.0 - a;
+    return ColorRgba { r: c.r * a + dst.r * t, g: c.g * a + dst.g * t, b: c.b * a + dst.b * t, a: a + dst.a * t };
+}
+fn pack(c: ColorRgba) -> u32 {
+    if c.a <= 0.0 { return 0u32; }
+    let a = (clamp(c.a) * 255.0 + 0.5) as u32;
+    let r = (clamp(c.r) * 255.0 + 0.5) as u32;
+    let g = (clamp(c.g) * 255.0 + 0.5) as u32;
+    let b = (clamp(c.b) * 255.0 + 0.5) as u32;
+    return (a << 24u32) | (r << 16u32) | (g << 8u32) | b;
+}
+fn blur(src: Slice[f32], dst: MutSlice[f32], w: usize, h: usize, r: usize, horizontal: bool) {
+    let stride = if horizontal { 1usize } else { w };
+    let length = if horizontal { w } else { h };
+    let count = if horizontal { h } else { w };
+    let inv_denom = 1.0 / ((2usize * r + 1usize) as f64);
+    for i in 0usize..count {
+        let base = if horizontal { i * w } else { i };
+        // Accumulate with guard bits so starting the rolling window at a
+        // different tile boundary does not change eight-bit output.
+        var sum = 0.0;
+        let init_end = if r < length { r } else { length };
+        for k in 0usize..init_end { sum += src[base + k * stride] as f64; }
+        for j in 0usize..length {
+            if j + r < length { sum += src[base + (j + r) * stride] as f64; }
+            if j > r { sum -= src[base + (j - r - 1usize) * stride] as f64; }
+            dst[base + j * stride] = (sum * inv_denom) as f32;
+        }
+    }
+}
+pub fn glyph(text: TextEngine, cmd: DrawCmd) -> Result[GlyphPlacement, PaintError] {
+    let run = match text.lookup(cmd.run_id) { Some(v) => v, None => return Err(PaintError.Missing) };
+    ensure(cmd.glyph_index < run.glyphs.len(), PaintError.Missing);
+    return Ok(run.glyphs[cmd.glyph_index]);
+}
+// Half-open device coordinates. A released buffer may have missed several
+// commits. Keep a bounded union so an idle slot never grows an event log.
+pub struct Tile { pub x: usize = 0usize, pub y: usize = 0usize, pub right: usize = 0usize, pub bottom: usize = 0usize }
+pub struct Region {
+    pub full: bool = false,
+    pub count: usize = 0usize,
+    tiles: [Tile; 8],
+}
+impl Region {
+    pub fn new(full: bool) -> Region { return Region { full: full, tiles: [Tile { ..default }; 8], ..default }; }
+    pub fn tile(self, i: usize) -> Tile { return self.tiles[i]; }
+    fn add(inout self, tile: Tile) {
+        if self.full || tile.x >= tile.right || tile.y >= tile.bottom { return; }
+        var a = tile;
+        var i = 0usize;
+        while i < self.count {
+            let b = self.tiles[i];
+            // Bridge small gaps along a row or column of controls rather
+            // than walking the whole display list for each neighbor.
+            let gap_x = if a.y == b.y && a.bottom == b.bottom { 4usize } else { 0usize };
+            let gap_y = if a.x == b.x && a.right == b.right { 4usize } else { 0usize };
+            if a.x > b.right + gap_x || a.right + gap_x < b.x || a.y > b.bottom + gap_y || a.bottom + gap_y < b.y { i += 1usize; continue; }
+            if b.x < a.x { a.x = b.x; }
+            if b.y < a.y { a.y = b.y; }
+            if b.right > a.right { a.right = b.right; }
+            if b.bottom > a.bottom { a.bottom = b.bottom; }
+            self.count -= 1usize;
+            self.tiles[i] = self.tiles[self.count];
+            i = 0usize;
+        }
+        if self.count == 8usize { self.full = true; return; }
+        self.tiles[self.count] = a;
+        self.count += 1usize;
+    }
+    pub fn include(inout self, other: Region) {
+        if other.full { self.full = true; return; }
+        for i in 0usize..other.count { self.add(other.tiles[i]); }
+    }
+}
+pub fn damage_region(frame: SceneFrame) -> Result[Region, PaintError] {
+    let (w, h) = match frame.viewport.physical(frame.scale) { Some(v) => v, None => return Err(PaintError.Invalid) };
+    let all = Region.new(true);
+    if frame.full_damage { return Ok(all); }
+    var region = Region.new(false);
+    for d in frame.damage {
+        let r = scaled(d.rect, frame.scale);
+        if !is_finite(r.x as f64) || !is_finite(r.y as f64) || !is_finite(r.width as f64) || !is_finite(r.height as f64) ||
+        r.width < 0.0 || r.height < 0.0 { return Ok(all); }
+        if r.width == 0.0 || r.height == 0.0 { continue; }
+        // One device pixel covers snapping and antialiasing at both edges.
+        region.add(Tile {
+                x: min(w as f32, max(0.0, r.x - 1.0)) as usize,
+                y: min(h as f32, max(0.0, r.y - 1.0)) as usize,
+                right: ceil_f64(min(w as f32, max(0.0, r.x + r.width + 1.0)) as f64) as usize,
+                bottom: ceil_f64(min(h as f32, max(0.0, r.y + r.height + 1.0)) as f64) as usize });
+        if region.full { return Ok(all); }
+    }
+    return Ok(region);
+}
+pub fn repaint(frame: SceneFrame, inout text: TextEngine, images: Slice[u8], dst: MutSlice[u32], region: Region) -> Result[(), PaintError] can(Alloc, Ffi) {
+    let (w, h) = match frame.viewport.physical(frame.scale) { Some(v) => v, None => return Err(PaintError.Invalid) };
+    ensure(dst.len() >= w * h && region.count <= 8usize, PaintError.Invalid);
+    if region.full { return paint_tile(frame, inout text, images, dst, w, Tile { right: w, bottom: h, ..default }); }
+    for i in 0usize..region.count {
+        let a = region.tile(i);
+        ensure(a.x < a.right && a.y < a.bottom && a.right <= w && a.bottom <= h, PaintError.Invalid);
+        try paint_tile(frame, inout text, images, dst, w, a);
+    }
+    return Ok(());
+}
+pub fn render(frame: SceneFrame, inout text: TextEngine, images: Slice[u8]) -> Result[PixelBuffer, PaintError] can(Alloc, Ffi) {
+    let (w, h) = match frame.viewport.physical(frame.scale) { Some(v) => v, None => return Err(PaintError.Invalid) };
+    var out = try Vec::[u32].filled(w * h, 0u32) else |e| return Err(PaintError.Allocation);
+    errdefer (move out).dispose();
+    try repaint(frame, inout text, images, out.as_mut_slice(), Region.new(true));
+    return Ok(PixelBuffer { width: w, height: h, argb: move out });
+}
+
+// Keep sampling and rounding in global device coordinates. Only the scratch
+// buffer is local to the tile.
+fn paint_tile(frame: SceneFrame, inout text: TextEngine, images: Slice[u8], out: MutSlice[u32], stride: usize, tile: Tile) -> Result[(), PaintError] can(Alloc, Ffi) {
+    let s = frame.scale;
+    let fw = frame.viewport.width * s; let fh = frame.viewport.height * s;
+    let x0 = tile.x; let y0 = tile.y;
+    let w = tile.right - x0; let h = tile.bottom - y0;
+    let need = w * h;
+    if text.scratch.len() < need {
+        let zero = ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        let extra = need - text.scratch.len();
+        try text.scratch.reserve(extra) else |e| return Err(PaintError.Allocation);
+        for _ in 0usize..extra { try text.scratch.push(zero) else |e| return Err(PaintError.Allocation); }
+    }
+    if need > 0usize {
+        trust(RawPtr) { let _ = memset(text.scratch.as_mut_ptr() as *mut u8, 0i32, need * size_of::[ColorRgba]()); }
+    }
+    var clips_buf = [Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }; 64];
+    var clips_len = 0usize;
+    var clip = Rect { x: 0.0, y: 0.0, width: fw, height: fh };
+    let bounds = Rect { x: x0 as f32, y: y0 as f32, width: w as f32, height: h as f32 };
+    let dst = trust(RawPtr) { mut_slice_from_raw(text.scratch.as_mut_ptr(), need) };
+    var has_last_color = false;
+    var last_raw_color = ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    var last_enc_color = ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    for i in 0usize..frame.commands.len() {
+        let cmd = frame.commands[i];
+        let r = scaled(cmd.rect, s);
+        if cmd.kind == DrawKind.PushClip {
+            ensure(clips_len < 64usize, PaintError.Allocation);
+            clips_buf[clips_len] = clip;
+            clips_len += 1usize;
+            clip = intersect(clip, r);
+            continue;
+        }
+        if cmd.kind == DrawKind.PopClip {
+            ensure(clips_len > 0usize, PaintError.Invalid);
+            clips_len -= 1usize;
+            clip = clips_buf[clips_len];
+            continue;
+        }
+        if cmd.kind == DrawKind.Glyph {
+            let g = try glyph(text, cmd);
+            let gx_min = max(x0 as f32, ceil_f64((clip.x - 0.5) as f64) as f32) as i32;
+            let gy_min = max(y0 as f32, ceil_f64((clip.y - 0.5) as f64) as f32) as i32;
+            let gx_max = min(tile.right as f32, ceil_f64((clip.x + clip.width - 0.5) as f64) as f32) as i32;
+            let gy_max = min(tile.bottom as f32, ceil_f64((clip.y + clip.height - 0.5) as f64) as f32) as i32;
+            if gx_min >= gx_max || gy_min >= gy_max { continue; }
+            let pen = glyph_origin(r.x + g.position.x * s);
+            let approx_pad = (g.size * s * 2.5) as i32 + 8i32;
+            let approx_y = (r.y + g.position.y * s) as i32;
+            if pen.x + approx_pad < gx_min || pen.x - approx_pad > gx_max || approx_y + approx_pad < gy_min || approx_y - approx_pad > gy_max { continue; }
+            let b = try text.raster_phase(g.face_id, g.glyph_id, g.size * s, pen.phase) else |e| return Err(PaintError.Missing);
+            let left = pen.x + b.bearing_x;
+            let top = floor_f64((r.y + g.position.y * s + 0.5) as f64) as i32 - b.bearing_y;
+            let x_start_i = if left > gx_min { left } else { gx_min };
+            let y_start_i = if top > gy_min { top } else { gy_min };
+            let x_end_i = if left + (b.width as i32) < gx_max { left + (b.width as i32) } else { gx_max };
+            let y_end_i = if top + (b.height as i32) < gy_max { top + (b.height as i32) } else { gy_max };
+            if x_start_i >= x_end_i || y_start_i >= y_end_i { continue; }
+            var color = last_enc_color;
+            if !has_last_color || cmd.color != last_raw_color {
+                color = encoded(cmd.color);
+                last_raw_color = cmd.color;
+                last_enc_color = color;
+                has_last_color = true;
+            }
+            let by0 = (y_start_i - top) as usize;
+            let by1 = (y_end_i - top) as usize;
+            let bx0 = (x_start_i - left) as usize;
+            let bx1 = (x_end_i - left) as usize;
+            if b.color {
+                for y in by0..by1 {
+                    let dst_row = ((top + y as i32) as usize - y0) * w;
+                    let src_row = y * b.pitch;
+                    for x in bx0..bx1 {
+                        let j = src_row + x * 4usize;
+                        let ba = b.pixels[j + 3usize];
+                        if ba == 0u8 { continue; }
+                        let k = dst_row + ((left + x as i32) as usize - x0);
+                        let ink = ColorRgba { r: (b.pixels[j] as f32) * (1.0 / 255.0), g: (b.pixels[j + 1usize] as f32) * (1.0 / 255.0),
+                            b: (b.pixels[j + 2usize] as f32) * (1.0 / 255.0), a: (ba as f32) * (1.0 / 255.0) };
+                        dst[k] = over(dst[k], ink, color.a);
+                    }
+                }
+            } else {
+                let ca = color.a * (1.0 / 255.0);
+                for y in by0..by1 {
+                    let dst_row = ((top + y as i32) as usize - y0) * w;
+                    let src_row = y * b.pitch;
+                    for x in bx0..bx1 {
+                        let ba = b.pixels[src_row + x];
+                        if ba == 0u8 { continue; }
+                        let k = dst_row + ((left + x as i32) as usize - x0);
+                        let a = clamp((ba as f32) * ca);
+                        let t: f32 = 1.0 - a;
+                        let d = dst[k];
+                        dst[k] = ColorRgba { r: color.r * a + d.r * t, g: color.g * a + d.g * t, b: color.b * a + d.b * t, a: a + d.a * t };
+                    }
+                }
+            }
+            continue;
+        }
+        if cmd.kind == DrawKind.Shadow {
+            let sh = match cmd.shadow { Some(v) => v, None => return Err(PaintError.Invalid) };
+            let shadow = encoded(sh.color);
+            let rad = min(256.0, max(0.0, sh.blur * s * 0.5 + 0.5)) as usize;
+            let pad = 3usize * rad;
+            // Only sample the visible part of the mask plus the complete
+            // three-pass kernel on every side, even outside the viewport.
+            let extra = max(0.0, sh.spread * s) + pad as f32 + 1.0;
+            let cast = if sh.inset { r } else { Rect { x: r.x + sh.offset.x * s - extra, y: r.y + sh.offset.y * s - extra,
+                    width: r.width + 2.0 * extra, height: r.height + 2.0 * extra } };
+            let box = intersect(bounds, intersect(clip, cast));
+            if box.width <= 0.0 || box.height <= 0.0 { continue; }
+            let sx = box.x as usize; let sy = box.y as usize;
+            let width = ceil_f64((box.x + box.width) as f64) as usize - sx;
+            let rows = ceil_f64((box.y + box.height) as f64) as usize - sy;
+            let sw = width + 2usize * pad; let height = rows + 2usize * pad;
+            let sneed = sw * height;
+            ensure(sneed <= 33554432usize, PaintError.Invalid);
+            if text.shadow_a.len() < sneed {
+                let extra = sneed - text.shadow_a.len();
+                try text.shadow_a.reserve(extra) else |e| return Err(PaintError.Allocation);
+                for _ in 0usize..extra { try text.shadow_a.push(0.0) else |e| return Err(PaintError.Allocation); }
+            }
+            if text.shadow_tmp.len() < sneed {
+                let extra = sneed - text.shadow_tmp.len();
+                try text.shadow_tmp.reserve(extra) else |e| return Err(PaintError.Allocation);
+                for _ in 0usize..extra { try text.shadow_tmp.push(0.0) else |e| return Err(PaintError.Allocation); }
+            }
+            if sneed > 0usize {
+                trust(RawPtr) { let _ = memset(text.shadow_a.as_mut_ptr() as *mut u8, 0i32, sneed * 4usize); }
+            }
+            let spread = if sh.inset { sh.spread * s } else { -sh.spread * s };
+            let max_cr = max(max(cmd.radii.top_left, cmd.radii.top_right), max(cmd.radii.bottom_left, cmd.radii.bottom_right)) * s;
+            let in_x0 = r.x + max(0.0, spread) + max_cr + 1.0;
+            let in_x1 = r.x + r.width - max(0.0, spread) - max_cr - 1.0;
+            let in_y0 = r.y + max(0.0, spread) + max_cr + 1.0;
+            let in_y1 = r.y + r.height - max(0.0, spread) - max_cr - 1.0;
+            let out_x0 = r.x + min(0.0, spread) - 1.0;
+            let out_x1 = r.x + r.width - min(0.0, spread) + 1.0;
+            let out_y0 = r.y + min(0.0, spread) - 1.0;
+            let out_y1 = r.y + r.height - min(0.0, spread) + 1.0;
+            let base_ox: f32 = 0.5 - pad as f32 - sh.offset.x * s;
+            let base_oy: f32 = 0.5 - pad as f32 - sh.offset.y * s;
+            let a_mut = trust(RawPtr) { mut_slice_from_raw(text.shadow_a.as_mut_ptr(), sneed) };
+            for y in 0usize..height {
+                let qy = (sy + y) as f32 + base_oy;
+                if qy < out_y0 || qy > out_y1 { continue; }
+                let row_in = qy >= in_y0 && qy <= in_y1;
+                let row_off = y * sw;
+                for x in 0usize..sw {
+                    let qx = (sx + x) as f32 + base_ox;
+                    if qx < out_x0 || qx > out_x1 { continue; }
+                    if row_in && qx >= in_x0 && qx <= in_x1 {
+                        a_mut[row_off + x] = 1.0;
+                    } else {
+                        a_mut[row_off + x] = coverage(r, cmd.radii, s, qx, qy, spread);
+                    }
+                }
+            }
+            let tmp_mut = trust(RawPtr) { mut_slice_from_raw(text.shadow_tmp.as_mut_ptr(), sneed) };
+            let a_ro = trust(RawPtr) { slice_from_raw(text.shadow_a.as_ptr(), sneed) };
+            let tmp_ro = trust(RawPtr) { slice_from_raw(text.shadow_tmp.as_ptr(), sneed) };
+            for pass in 0usize..3usize { blur(a_ro, tmp_mut, sw, height, rad, true); blur(tmp_ro, a_mut, sw, height, rad, false); }
+            let a_sl = trust(RawPtr) { slice_from_raw(text.shadow_a.as_ptr(), sneed) };
+            for y in 0usize..rows {
+                let v = (sy + y) as f32 + 0.5;
+                if v < clip.y || v >= clip.y + clip.height { continue; }
+                let dst_row = (sy + y - y0) * w;
+                let sh_row = (y + pad) * sw + pad;
+                for x in 0usize..width {
+                    let u = (sx + x) as f32 + 0.5;
+                    if u < clip.x || u >= clip.x + clip.width { continue; }
+                    let m = a_sl[sh_row + x];
+                    if !sh.inset && m <= 0.0 { continue; }
+                    let mask = if sh.inset { coverage(r, cmd.radii, s, u, v, 0.0) * (1.0 - m) } else { m };
+                    let k = dst_row + (sx + x - x0);
+                    dst[k] = over(dst[k], shadow, mask);
+                }
+            }
+            continue;
+        }
+        let area = intersect(bounds, intersect(clip, r));
+        if area.width <= 0.0 || area.height <= 0.0 { continue; }
+        var color = last_enc_color;
+        if !has_last_color || cmd.color != last_raw_color {
+            color = encoded(cmd.color);
+            last_raw_color = cmd.color;
+            last_enc_color = color;
+            has_last_color = true;
+        }
+        // A snapped solid (opaque or translucent) covers its interior with
+        // mask=1.0. Keep distance calculation for corners and fractional edges.
+        if cmd.kind == DrawKind.Rect && cmd.gradient == None &&
+        integral(r.x) && integral(r.y) && integral(r.width) && integral(r.height) &&
+        integral(area.x) && integral(area.y) && integral(area.width) && integral(area.height) {
+            let c = cmd.radii;
+            let radius = max(max(c.top_left, c.top_right), max(c.bottom_left, c.bottom_right)) * s;
+            let left = area.x as usize;
+            let right = (area.x + area.width) as usize;
+            let inner_l = min(area.x + area.width, max(area.x, ceil_f64((r.x + radius) as f64) as f32)) as usize;
+            let inner_r = max(inner_l as f32, min(area.x + area.width, r.x + r.width - radius)) as usize;
+            if color.a == 1.0 {
+                for y in (area.y as usize)..((area.y + area.height) as usize) {
+                    let v = y as f32 + 0.5;
+                    let corner = v < r.y + radius || v > r.y + r.height - radius;
+                    let a = if corner { inner_l } else { left };
+                    let b = if corner { inner_r } else { right };
+                    let row = (y - y0) * w;
+                    for x in left..a { dst[row + (x - x0)] = over(dst[row + (x - x0)], color, coverage(r, c, s, x as f32 + 0.5, v, 0.0)); }
+                    for x in a..b { dst[row + (x - x0)] = color; }
+                    for x in b..right { dst[row + (x - x0)] = over(dst[row + (x - x0)], color, coverage(r, c, s, x as f32 + 0.5, v, 0.0)); }
+                }
+            } else if color.a > 0.0 {
+                let ca = color.a;
+                let t: f32 = 1.0 - ca;
+                let cr = color.r * ca;
+                let cg = color.g * ca;
+                let cb = color.b * ca;
+                for y in (area.y as usize)..((area.y + area.height) as usize) {
+                    let v = y as f32 + 0.5;
+                    let corner = v < r.y + radius || v > r.y + r.height - radius;
+                    let a = if corner { inner_l } else { left };
+                    let b = if corner { inner_r } else { right };
+                    let row = (y - y0) * w;
+                    for x in left..a { dst[row + (x - x0)] = over(dst[row + (x - x0)], color, coverage(r, c, s, x as f32 + 0.5, v, 0.0)); }
+                    for x in a..b {
+                        let k = row + (x - x0);
+                        let d = dst[k];
+                        dst[k] = ColorRgba { r: cr + d.r * t, g: cg + d.g * t, b: cb + d.b * t, a: ca + d.a * t };
+                    }
+                    for x in b..right { dst[row + (x - x0)] = over(dst[row + (x - x0)], color, coverage(r, c, s, x as f32 + 0.5, v, 0.0)); }
+                }
+            }
+            continue;
+        }
+        let offset = if cmd.image_offset <= images.len() { cmd.image_offset } else { images.len() };
+        let im = ImageView { width: cmd.image_width, height: cmd.image_height, stride: cmd.image_stride, pixels: images[offset..] };
+        if cmd.kind == DrawKind.Image { try im.validate() else |e| return Err(PaintError.Invalid); }
+        // A snapped, unscaled icon already has one texel per destination
+        // pixel. Read clipped rows directly, including padded source rows.
+        if cmd.kind == DrawKind.Image && cmd.gradient == None && color.a == 1.0 &&
+        color.r == 1.0 && color.g == 1.0 && color.b == 1.0 &&
+        cmd.uv.x == 0.0 && cmd.uv.y == 0.0 && cmd.uv.width == 1.0 && cmd.uv.height == 1.0 &&
+        cmd.radii.top_left == 0.0 && cmd.radii.top_right == 0.0 &&
+        cmd.radii.bottom_left == 0.0 && cmd.radii.bottom_right == 0.0 &&
+        integral(r.x) && integral(r.y) && r.width == im.width as f32 && r.height == im.height as f32 &&
+        integral(area.x) && integral(area.y) && integral(area.width) && integral(area.height) {
+            let b = im.pixels;
+            let left = area.x as usize;
+            let top = area.y as usize;
+            let dx = (area.x - r.x) as usize;
+            let dy = (area.y - r.y) as usize;
+            let cols = area.width as usize;
+            let rows = area.height as usize;
+            ensure(dx + cols <= im.width as usize && dy + rows <= im.height as usize, PaintError.Invalid);
+            for y in 0usize..rows {
+                let src = (dy + y) * im.stride + dx * 4usize;
+                let dst_row = (top - y0 + y) * w + (left - x0);
+                for x in 0usize..cols {
+                    let j = src + 4usize * x;
+                    let a = b[j + 3usize];
+                    if a == 0u8 { continue; }
+                    let z = Channels.from_u8(b[j], b[j + 1usize], b[j + 2usize], a);
+                    let c = ColorRgba { r: z.r, g: z.g, b: z.b, a: z.a };
+                    let k = dst_row + x;
+                    dst[k] = if a == 255u8 { c } else { over(dst[k], c, 1.0) };
+                }
+            }
+            continue;
+        }
+        // An alpha ramp has one encoded RGB value for the entire draw.
+        var ramp = false;
+        var ink = color;
+        var has_grad = false;
+        var g_dx: f32 = 0.0;
+        var g_dy: f32 = 0.0;
+        var g_inv_len2: f32 = 0.0;
+        var g_sx: f32 = 0.0;
+        var g_sy: f32 = 0.0;
+        var g_a = color;
+        var g_b = color;
+        let inv_s: f32 = 1.0 / s;
+        if let Some(g) = cmd.gradient {
+            has_grad = true;
+            g_a = g.start_color; g_b = g.end_color;
+            g_sx = g.start.x; g_sy = g.start.y;
+            g_dx = g.end.x - g.start.x; g_dy = g.end.y - g.start.y;
+            g_inv_len2 = 1.0 / max(0.000001, g_dx * g_dx + g_dy * g_dy);
+            ramp = g_a.r == g_b.r && g_a.g == g_b.g && g_a.b == g_b.b;
+            if ramp { ink = encoded(g_a); }
+        }
+        let bottom = ceil_f64((area.y + area.height) as f64) as usize;
+        let right = ceil_f64((area.x + area.width) as f64) as usize;
+        let left_u = area.x as usize;
+        let is_border = cmd.kind == DrawKind.Border;
+        let b_rad = max(max(cmd.radii.top_left, cmd.radii.top_right), max(cmd.radii.bottom_left, cmd.radii.bottom_right)) * s;
+        let b_margin = cmd.border_width * s + b_rad + 1.0;
+        let hole_y0 = r.y + b_margin;
+        let hole_y1 = r.y + r.height - b_margin;
+        let hole_x0 = ceil_f64((r.x + b_margin) as f64) as usize;
+        let hole_x1 = if r.x + r.width > b_margin { (r.x + r.width - b_margin) as usize } else { 0usize };
+        let vert_grad = has_grad && g_dx == 0.0;
+        for y in (area.y as usize)..bottom {
+            let v = y as f32 + 0.5;
+            if v < clip.y || v >= clip.y + clip.height { continue; }
+            let has_hole = is_border && v >= hole_y0 && v <= hole_y1 && hole_x0 < hole_x1;
+            var row_grad_c = color;
+            if vert_grad {
+                let t = clamp((v * inv_s - g_sy) * g_dy * g_inv_len2);
+                if ramp { row_grad_c = ink; row_grad_c.a = g_a.a + (g_b.a - g_a.a) * t; }
+                else { row_grad_c = encoded(ColorRgba { r: g_a.r + (g_b.r - g_a.r) * t, g: g_a.g + (g_b.g - g_a.g) * t, b: g_a.b + (g_b.b - g_a.b) * t, a: g_a.a + (g_b.a - g_a.a) * t }); }
+            }
+            let vy_term = (v * inv_s - g_sy) * g_dy;
+            var x = left_u;
+            while x < right {
+                if has_hole && x >= hole_x0 && x < hole_x1 {
+                    x = hole_x1;
+                    if x >= right { break; }
+                }
+                let u = x as f32 + 0.5;
+                if u < clip.x || u >= clip.x + clip.width { x += 1usize; continue; }
+                var m = coverage(r, cmd.radii, s, u, v, 0.0);
+                if is_border {
+                    m -= coverage(r, cmd.radii, s, u, v, cmd.border_width * s);
+                    if m <= 0.0 { x += 1usize; continue; }
+                }
+                var c = if vert_grad { row_grad_c } else { color };
+                if has_grad && !vert_grad {
+                    let t = clamp(((u * inv_s - g_sx) * g_dx + vy_term) * g_inv_len2);
+                    if ramp { c = ink; c.a = g_a.a + (g_b.a - g_a.a) * t; }
+                    else { c = encoded(ColorRgba { r: g_a.r + (g_b.r - g_a.r) * t, g: g_a.g + (g_b.g - g_a.g) * t, b: g_a.b + (g_b.b - g_a.b) * t, a: g_a.a + (g_b.a - g_a.a) * t }); }
+                }
+                if cmd.kind == DrawKind.Image {
+                    let ix = min((im.width - 1u32) as f32, clamp(cmd.uv.x + (u - r.x) / r.width * cmd.uv.width) * im.width as f32) as usize;
+                    let iy = min((im.height - 1u32) as f32, clamp(cmd.uv.y + (v - r.y) / r.height * cmd.uv.height) * im.height as f32) as usize;
+                    let j = iy * im.stride + 4usize * ix; let b = im.pixels;
+                    // The atlas stores straight sRGB bytes. Tint and blend
+                    // in the same UNORM space as the Vulkan sampler.
+                    if b[j + 3usize] == 0u8 { x += 1usize; continue; }
+                    let z = Channels.from_u8(b[j], b[j + 1usize], b[j + 2usize], b[j + 3usize]);
+                    c = ColorRgba { r: c.r * z.r, g: c.g * z.g, b: c.b * z.b, a: c.a * z.a };
+                }
+                let k = (y - y0) * w + (x - x0);
+                dst[k] = over(dst[k], c, m);
+                x += 1usize;
+            }
+        }
+    }
+    ensure(clips_len == 0usize, PaintError.Invalid);
+    for y in 0usize..h {
+        let row = (y0 + y) * stride + x0;
+        for x in 0usize..w { out[row + x] = pack(dst[y * w + x]); }
+    }
+    return Ok(());
+}

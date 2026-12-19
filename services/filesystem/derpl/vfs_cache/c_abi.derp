@@ -1,0 +1,315 @@
+import walk.{ Resolution, resolve };
+import fast.{ Path, FastStat, fast_put, fast_get, prefix, clear_local, no_stat };
+import xarray.{ Pair, Previous, Shape, new_tree, shape, get, put, range, evict, destroy_tree };
+import namespace.{ inode, directory, mutate_pending, complete, Prep, Mutation, prepare, mutate };
+import pending.{ Request, Change, live, lookup, metadata, handle, Age, oldest, children, MaterializeStep, begin, clear_pending, target, GONE, failure, INVALID };
+import types.{ Dentry, Metadata, Hit, empty, absent, Entry, fits, Bytes, shard };
+import owner.{ Config, CacheOwner, TREE, dispose_empty, DEFAULT_DIRCACHE_MAX_BYTES, reset_counters, record, IC, BYTES, bump, counter, config, seq, total };
+import shards.{ dget, dput, iput, update, publish, invalidate, clear_shard, count };
+import listing.{ release, length, read, build };
+
+// Handles are opaque. Cache and radix owners require exclusive teardown.
+// A snapshot owns one reference. Page names borrow that reference. All
+// other byte buffers are borrowed for a single call. Paths are UTF-8.
+// Kernel callers mask local interrupts and pass their CPU slot.
+fn opaque(address: usize) -> *mut u8 { return trust(RawPtr) { address as *mut u8 }; }
+
+@export("C")
+pub fn vc_shard(m: u64, ino: u32, name: Bytes) -> usize {
+    if !name.valid() { return 64; }
+    return shard(m, ino, name);
+}
+@export("C")
+pub fn vc_snapshot_new(entries: *Entry, n: usize) -> *mut u8 can(Alloc) { return opaque(build(entries, n)); }
+@export("C")
+pub fn vc_snapshot_drop(handle_ptr: *mut u8) can(Alloc) {
+    let id = handle_ptr as usize;
+    release(id);
+}
+@export("C")
+pub fn vc_snapshot_len(handle_ptr: *mut u8) -> usize {
+    let id = handle_ptr as usize;
+    return length(id);
+}
+@export("C")
+pub fn vc_snapshot_page(handle_ptr: *mut u8, cursor: usize, out: *mut Entry, cap: usize) -> usize {
+    let id = handle_ptr as usize;
+    let n = min(saturating_sub(length(id), cursor), cap);
+    if n == 0 || !fits::[Entry](out as usize, n) { return 0; }
+    let dst = trust(RawPtr) { mut_slice_from_raw(out, n) };
+    for i in 0usize..n { dst[i] = read(id, cursor + i); }
+    return n;
+}
+@export("C")
+pub fn vc_new(cfg: Config) -> *mut u8 can(Alloc) { let o = CacheOwner.new(cfg); return opaque((move o).publish()); }
+@export("C")
+pub fn vc_new_kernel(heap: usize) -> *mut u8 can(Alloc) {
+    return vc_new(Config { kernel: true, dir_bytes: min(max(heap / 32, 1048576usize), DEFAULT_DIRCACHE_MAX_BYTES), ..default });
+}
+@export("C")
+pub fn vc_counter(handle_ptr: *mut u8, index: usize) -> u64 {
+    let id = handle_ptr as usize;
+    if id == 0 || index > 6 { return 0; }
+    return counter(id, index);
+}
+// Masks 1, 2 and 4 select namespace, inode and directory-tree epochs.
+// Use 6 for a kernel inode flush. Mask 8 advances writeback alone.
+@export("C")
+pub fn vc_bump(handle_ptr: *mut u8, mask: u32) -> u64 {
+    let id = handle_ptr as usize;
+    if id == 0 { return 0; }
+    return bump(id, mask);
+}
+@export("C")
+pub fn vc_seq(handle_ptr: *mut u8, index: usize) -> u64 {
+    let id = handle_ptr as usize;
+    if id == 0 || index >= 192 { return 0; }
+    return seq(id, index);
+}
+// Indices 0..7 are dentry hits, negative hits, misses, inode hits,
+// inode misses, listing hits, listing misses and cached listing bytes.
+@export("C")
+pub fn vc_stats(handle_ptr: *mut u8, k: usize) -> u64 {
+    let id = handle_ptr as usize;
+    if id == 0 || k > 7 { return 0; }
+    if k == 7 { return counter(id, BYTES); }
+    return total(id, k);
+}
+// Table selectors for count and invalidate. Sequence indices flatten
+// these three tables in the same order, with NUM_SHARDS slots each.
+@export("C")
+pub const DCACHE: usize = 0;
+@export("C")
+pub const ICACHE: usize = 1;
+@export("C")
+pub const DIRCACHE: usize = 2;
+@export("C")
+pub fn vc_count(handle_ptr: *mut u8, table: usize) -> usize can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 || table > 2 { return 0; }
+    var n = 0usize;
+    for i in 0usize..64usize { n += count(id, table * 64 + i); }
+    return n;
+}
+@export("C")
+pub fn vc_dget(handle_ptr: *mut u8, m: u64, parent: u32, name: Bytes, follow: bool, uid: u32, gid: u32, peek: bool) -> Dentry can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return Dentry { ..default }; }
+    return dget(id, m, parent, name, follow, uid, gid, peek);
+}
+@export("C")
+pub fn vc_dput(handle_ptr: *mut u8, m: u64, parent: u32, name: Bytes, value: Dentry, ns: u64) -> bool can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    return id != 0 && dput(id, m, parent, name, value, ns);
+}
+@export("C")
+pub fn vc_iput(handle_ptr: *mut u8, m: u64, meta: Metadata, fc: u64, ns: u64, epoch: u64) -> bool can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    return id != 0 && iput(id, m, meta, fc, ns, epoch);
+}
+// STALE preserves traversal fields. SIZE changes only size. WRITEBACK
+// refreshes size and file generation. DROP retires an uncommitted inode.
+@export("C")
+pub fn vc_update(handle_ptr: *mut u8, m: u64, ino: u32, op: u32, size: u64, fc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    return id != 0 && op >= 1 && op <= 4 && update(id, m, ino, op, size, fc);
+}
+@export("C")
+pub fn vc_invalidate(handle_ptr: *mut u8, table: usize, m: u64, ino: u32, name: Bytes) -> usize can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 || table > 2 || !name.valid() { return 0; }
+    return invalidate(id, table * 64, m, ino, if table == 0 { name } else { empty() });
+}
+// The caller keeps its snapshot reference. Returns the signed change
+// in cached bytes. Same-size refresh and rejection both return zero.
+@export("C")
+pub fn vc_dir_put(handle_ptr: *mut u8, m: u64, ino: u32, snapshot: *mut u8, ns: u64) -> isize can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    let snap = snapshot as usize;
+    if id == 0 || snap == 0 { return 0; }
+    return publish(id, m, ino, snap, ns, Entry { name: empty(), ..default }, false);
+}
+@export("C")
+pub fn vc_dir_edit(handle_ptr: *mut u8, m: u64, ino: u32, entry: Entry, remove: bool) -> isize can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 || !entry.name.valid() { return 0; }
+    return publish(id, m, ino, 0, 0, entry, remove);
+}
+@export("C")
+pub fn vc_live(handle_ptr: *mut u8, m: u64, v: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return v; }
+    return live(id, m, v);
+}
+@export("C")
+pub fn vc_pending_oldest(handle_ptr: *mut u8, m: u64, all: bool) -> Age can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return Age { ..default }; }
+    return oldest(id, m, all);
+}
+@export("C")
+pub fn vc_pending_lookup(handle_ptr: *mut u8, m: u64, parent: u32, name: Bytes) -> Dentry can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return Dentry { ..default }; }
+    return lookup(id, m, parent, name, false);
+}
+@export("C")
+pub fn vc_pending_meta(handle_ptr: *mut u8, m: u64, v: u32) -> Hit can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return absent(); }
+    return metadata(id, m, v);
+}
+// Operations 1, 2 and 3 open, close and reap respectively.
+@export("C")
+pub fn vc_pending_handle(handle_ptr: *mut u8, m: u64, v: u32, op: u32) -> bool can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return false; }
+    return op >= 1 && op <= 3 && handle(id, m, v, op);
+}
+@export("C")
+pub fn vc_pending_list(handle_ptr: *mut u8, m: u64, parent: u32) -> *mut u8 can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return null_mut::[u8](); }
+    return opaque(children(id, m, parent, 0, false));
+}
+@export("C")
+pub fn vc_pending_children(handle_ptr: *mut u8, m: u64, parent: u32) -> usize can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return 0; }
+    return children(id, m, parent, 0, true);
+}
+@export("C")
+pub fn vc_begin(handle_ptr: *mut u8, m: u64, v: u32, next: bool, now: u64, expiry: u64, force: bool) -> MaterializeStep can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return target(GONE, 0); }
+    return begin(id, m, v, next, now, expiry, force);
+}
+@export("C")
+pub fn vc_iget(handle_ptr: *mut u8, m: u64, ino: u32, cpu: usize) -> Hit can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return absent(); }
+    let kernel = config(id).kernel;
+    let h = inode(id, m, ino, counter(id, IC), kernel);
+    if kernel { record(id, cpu, if h.found { 3usize } else { 4usize }); }
+    return h;
+}
+@export("C")
+pub fn vc_dir_get(handle_ptr: *mut u8, m: u64, ino: u32, cpu: usize) -> *mut u8 can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return null_mut::[u8](); }
+    return opaque(directory(id, m, ino, cpu));
+}
+@export("C")
+pub fn vc_pending_change(handle_ptr: *mut u8, r: Request, remove: bool) -> Change can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return failure(INVALID); }
+    return mutate_pending(id, r, remove);
+}
+@export("C")
+pub fn vc_finish(handle_ptr: *mut u8, m: u64, v: u32, op: u32, meta: Metadata, fc: u64) -> MaterializeStep can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return target(GONE, 0); }
+    return complete(id, m, v, op, meta, fc);
+}
+// Capture before I/O. For LINK prepare the source, then pass the
+// destination as parent/name. RENAME takes both names in both calls.
+@export("C")
+pub fn vc_prepare(handle_ptr: *mut u8, m: u64, a: u32, x: Bytes, b: u32, y: Bytes, rename: bool) -> Prep can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return Prep { ns: 0, src: Dentry { ..default }, dst: Dentry { ..default } }; }
+    return prepare(id, m, a, x, b, y, rename);
+}
+@export("C")
+pub fn vc_mutate(handle_ptr: *mut u8, r: Mutation, p: Prep) can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return; }
+    mutate(id, r, p);
+}
+@export("C")
+pub fn vc_xa_new() -> *mut u8 can(Alloc) { return opaque(new_tree()); }
+@export("C")
+pub fn vc_xa_shape(handle_ptr: *mut u8) -> Shape {
+    let id = handle_ptr as usize;
+    return shape(id);
+}
+@export("C")
+pub fn vc_xa_get(handle_ptr: *mut u8, index: u64) -> Previous {
+    let id = handle_ptr as usize;
+    return get(id, index);
+}
+@export("C")
+pub fn vc_xa_put(handle_ptr: *mut u8, index: u64, value: u64) -> Previous can(Alloc) {
+    let id = handle_ptr as usize;
+    return put(id, index, value);
+}
+@export("C")
+pub fn vc_xa_range(handle_ptr: *mut u8, first: u64, last: u64, out: *mut Pair, cap: usize, remove: bool) -> usize can(Alloc) {
+    let id = handle_ptr as usize;
+    return range(id, first, last, out, cap, remove);
+}
+@export("C")
+pub fn vc_xa_remove(handle_ptr: *mut u8, index: u64) -> Previous can(Alloc) {
+    let id = handle_ptr as usize;
+    var pair = Pair { ..default };
+    let n = range(id, index, index, trust(RawPtr) { raw_mut(inout pair) }, 1, true);
+    return Previous { found: n == 1, value: pair.value, ..default };
+}
+@export("C")
+pub fn vc_xa_evict(handle_ptr: *mut u8, out: *mut Pair) -> bool can(Alloc) {
+    let id = handle_ptr as usize;
+    return evict(id, out);
+}
+@export("C")
+pub fn vc_xa_destroy(handle_ptr: *mut u8) can(Alloc) {
+    let id = handle_ptr as usize;
+    destroy_tree(id);
+}
+@export("C")
+pub fn vc_fast_put(handle_ptr: *mut u8, q: Path, s: FastStat, current_fc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return false; }
+    return fast_put(id, q, s, current_fc);
+}
+@export("C")
+pub fn vc_fast_get(handle_ptr: *mut u8, q: Path, fc: *u64, n: usize) -> FastStat can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return no_stat(); }
+    return fast_get(id, q, fc, n);
+}
+@export("C")
+pub fn vc_cached_prefix(handle_ptr: *mut u8, q: Path) -> bool can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return false; }
+    if q.path.len == 0 || !q.path.valid() || q.path.slice()[0] != 47 { return false; }
+    return q.path.len == 1 || prefix(id, q, q.path.len, counter(id, TREE)) != 0;
+}
+@export("C")
+pub fn vc_invalidate_mount(handle_ptr: *mut u8, m: u64) can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return; }
+    let _ = bump(id, 5);
+    for i in 0usize..64usize {
+        for j in 0usize..3usize { let _ = clear_shard(id, j * 64, i, false, m); }
+    }
+}
+@export("C")
+pub fn vc_reset(handle_ptr: *mut u8) can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    if id == 0 { return; }
+    for i in 0usize..64usize {
+        for j in 0usize..3usize { let _ = clear_shard(id, j * 64, i, true, 0); }
+        clear_local(id, i);
+    }
+    clear_pending(id);
+    reset_counters(id);
+}
+@export("C")
+pub fn vc_destroy(handle_ptr: *mut u8) can(Alloc, LockLevel <= 1) {
+    vc_reset(handle_ptr);
+    dispose_empty(handle_ptr);
+}
+@export("C")
+pub fn vc_resolve(handle_ptr: *mut u8, q: Path, traverse: bool, parent_only: bool) -> Resolution can(Alloc, LockLevel <= 1) {
+    let id = handle_ptr as usize;
+    return resolve(id, q, traverse, parent_only);
+}

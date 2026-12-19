@@ -1,0 +1,6 @@
+import composition.{ FrameTransaction };
+// DL3102
+fn duplicate(own tx: FrameTransaction, commit: fn(own FrameTransaction)) {
+    commit(move tx);
+    commit(move tx);
+}

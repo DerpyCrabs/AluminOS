@@ -1,0 +1,302 @@
+import c_abi.{ usbp_phase, usbp_exact, usbp_config, usbp_channels, usbp_interval, usbp_storage, usbp_choose,
+    usbp_route, usbp_below, usbp_hub, usbp_changes, usbp_status, usbp_setup,
+    usbp_keyboard, usbp_pen, usbp_buttons, usbp_consumer_keys, usbp_layout, usbp_pointer,
+    usbp_sense, usbp_capacity, usbp_cdb, usbp_csw, usbp_task, usbp_command, usbp_iu, usbp_luns,
+    usbp_discover, usbp_probe, usbp_disk_io, usbp_trb, usbp_fields, usbp_ring_open, usbp_ring,
+    usbp_consumer, usbp_push, usbp_pop, usbp_close };
+import classes.{ UsbChannel, UsbChoice };
+import configuration.{ UsbRecord };
+import hub.{ UsbRoute };
+import input.{ UsbEvent, UsbPen, UsbQueue, UsbBatch, event };
+import hid.{ UsbField };
+import pointer.{ UsbPointer };
+import scsi.{ UsbPhase, UsbReceipt, UsbDisk, UsbCapacity };
+import wire.{ BOUNDS, DESC, BUSY, COMPLETION, UNSUP };
+
+@test
+fn configuration_and_hid_channel() can(Panic) {
+    var b = [9u8, 2u8, 34u8, 0u8, 1u8, 1u8, 0u8, 128u8, 50u8, 9u8, 4u8, 0u8, 0u8, 1u8, 3u8, 1u8, 2u8, 0u8, 9u8, 33u8, 17u8, 1u8, 0u8, 1u8, 34u8, 52u8, 0u8, 7u8, 5u8, 129u8, 3u8, 4u8, 0u8, 10u8];
+    var rs = [UsbRecord { ..default }; 4];
+    var channels = [UsbChannel { number: 0, protocol: 0, boot: false, endpoint: 0, packet: 0, interval: 0, descriptor_bytes: 0 }; 2];
+    let cfg = usbp_config(b[..], rs.as_mut_slice());
+    assert_eq(cfg.records, 3usize);
+    assert_eq(rs[2].context, 3u8);
+    assert_eq(usbp_channels(b[..], rs[..3], false, true, channels.as_mut_slice()).count, 1usize);
+    assert_eq(channels[0].descriptor_bytes, 52u16);
+    assert_eq(usbp_interval(1, 10), 6u8);
+    assert_eq(usbp_interval(3, 17), 255u8);
+    let choice = usbp_choose(UsbChoice { ..default }, b[..], rs[..3], 0, true);
+    assert(choice.done && choice.value == 1);
+    b[9] = 0;
+    assert_eq(usbp_config(b[..], rs.as_mut_slice()).error, DESC);
+}
+
+@test
+fn bulk_endpoints_and_duplicates() can(Panic) {
+    var b = [9u8, 2u8, 32u8, 0u8, 1u8, 1u8, 0u8, 128u8, 50u8, 9u8, 4u8, 0u8, 0u8, 2u8, 8u8, 6u8, 80u8, 0u8, 7u8, 5u8, 129u8, 2u8, 0u8, 2u8, 0u8, 7u8, 5u8, 2u8, 2u8, 0u8, 2u8, 0u8];
+    var rs = [UsbRecord { ..default }; 3];
+    assert_eq(usbp_config(b[..], rs.as_mut_slice()).error, 0u32);
+    let p = usbp_storage(b[..], rs[..], 0, 0, false);
+    assert_eq(p.output, 2u8);
+    assert_eq(p.input, 129u8);
+    b[27] = 129;
+    assert_eq(usbp_config(b[..], rs.as_mut_slice()).error, DESC);
+}
+
+@test
+fn routes_status_and_bitmap() can(Panic) {
+    let root = usbp_route(UsbRoute { ..default }, 0, 7);
+    var child = root;
+    for i in 1u8..6u8 { child = usbp_route(child, 1, i); }
+    assert_eq(child.path, 0x54321u32);
+    assert(usbp_below(child, root));
+    assert_eq(usbp_route(child, 1, 1).root, 0u8);
+    assert_eq(usbp_route(child, 2, 0).path, 0x4321u32);
+    let h = [10u8, 41u8, 8u8, 0u8, 0u8, 50u8, 0u8, 0u8, 0u8, 255u8];
+    assert_eq(usbp_hub(h[..], false, false).error, DESC);
+    assert_eq(usbp_hub(h[..], true, false).power_good_ns, 100000000u32);
+    let b = [3u8, 1u8, 17u8, 0u8];
+    assert_eq(usbp_changes(8, b[..2]), 259u32);
+    assert_eq(usbp_changes(8, b[..]), 65536u32);
+    let s = usbp_status(b[..], false);
+    assert(s.ready && s.connected);
+    assert_eq(usbp_setup(4, 2, 4, s.changes, false), 0x200140123u64);
+}
+
+@test
+fn boot_rollover_alias_and_pen() can(Panic) {
+    var held = [0u8; 8];
+    var out = [UsbEvent { ..default }; 32];
+    var b = [2u8, 0u8, 40u8, 88u8, 0u8, 0u8, 0u8, 0u8];
+    assert_eq(usbp_keyboard(held.as_mut_slice(), b[..], out.as_mut_slice()).count, 2usize);
+    b[2] = 1;
+    assert_eq(usbp_keyboard(held.as_mut_slice(), b[..], out.as_mut_slice()).count, 0usize);
+    b[2] = 0;
+    assert_eq(usbp_keyboard(held.as_mut_slice(), b[..], out.as_mut_slice()).count, 0usize);
+    let zero = [0u8; 8];
+    assert_eq(usbp_keyboard(held.as_mut_slice(), zero[..], out.as_mut_slice()).count, 2usize);
+    let pen = [2u8, 176u8, 19u8, 196u8, 14u8, 96u8, 0u8];
+    let s = usbp_pen(UsbPen { ..default }, pen[..], false, out.as_mut_slice());
+    assert_eq(s.x, 65535u16);
+    assert_eq(s.y, 65535u16);
+    assert_eq(s.count, 5usize);
+    assert_eq(usbp_pen(s, pen[..0], true, out.as_mut_slice()).count, 3usize);
+}
+
+@test
+fn pointer_signed_motion_and_media() can(Panic) {
+    let d = [5u8, 1u8, 9u8, 48u8, 9u8, 49u8, 21u8, 129u8, 37u8, 127u8, 117u8, 8u8, 149u8, 2u8, 129u8, 6u8];
+    var fs = [UsbField { ..default }; 16];
+    let l = usbp_layout(d[..], fs.as_mut_slice());
+    assert_eq(l.bits, 16u16);
+    var out = [UsbEvent { ..default }; 32];
+    let b = [255u8, 2u8];
+    let s = usbp_pointer(UsbPointer { ..default }, l, fs.as_mut_slice(), b[..], false, out.as_mut_slice());
+    assert_eq(s.count, 2usize);
+    assert_eq(out[0].value, -1i32);
+    assert_eq(out[1].value, 2i32);
+    assert_eq(usbp_layout(d[..15], fs.as_mut_slice()).error, DESC);
+    let desc = [5u8, 12u8, 9u8, 1u8, 161u8, 1u8, 9u8, 233u8, 117u8, 1u8, 149u8, 1u8, 129u8, 2u8, 192u8];
+    var usages = [0u16; 32];
+    let buttons = usbp_buttons(desc[..], usages.as_mut_slice());
+    let keys = usbp_consumer_keys(buttons, usages[..], b[..1], false, false, out.as_mut_slice());
+    assert_eq(keys.count, 1usize);
+    assert_eq(out[0].code, 65769u32);
+    assert_eq(usbp_consumer_keys(keys, usages[..], b[..0], false, true, out.as_mut_slice()).count, 1usize);
+    assert_eq(out[0].value, 0i32);
+}
+
+@test
+fn logical_blocks_and_framing() can(Panic) {
+    let b = [0u8, 0u8, 0u8, 15u8, 0u8, 0u8, 2u8, 0u8];
+    let cap = usbp_capacity(b[..], false);
+    assert_eq(cap.blocks, 16u64);
+    var cdb = [0u8; 16];
+    assert_eq(usbp_cdb(cap, true, 14, 1024, cdb.as_mut_slice()), 0u32);
+    assert_eq(cdb[0], 138u8);
+    assert_eq(cdb[9], 14u8);
+    assert_eq(cdb[13], 2u8);
+    assert_eq(usbp_cdb(cap, true, 15, 1024, cdb.as_mut_slice()), BOUNDS);
+    var out = [0u8; 32];
+    assert_eq(usbp_command(false, 7, 0, cdb[..], 1024, false, out.as_mut_slice()), 31usize);
+    assert_eq(out[15], 138u8);
+    assert_eq(usbp_command(true, 7, 0, cdb[..], 1024, false, out.as_mut_slice()), 32usize);
+    assert_eq(out[16], 138u8);
+    assert(usbp_task(3, 1, true, 7, out.as_mut_slice()));
+    assert_eq(out[7], 7u8);
+    let iu = [6u8, 0u8, 0u8, 7u8];
+    assert_eq(usbp_iu(iu[..], true, 7).kind, 6u8);
+    assert_eq(usbp_iu(iu[..], true, 8).error, COMPLETION);
+    let csw = [85u8, 83u8, 66u8, 83u8, 7u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8];
+    assert_eq(usbp_csw(csw[..], 7, 16, 12).processed, 12u32);
+    assert_eq(usbp_csw(csw[..], 7, 16, 11).error, COMPLETION);
+    let luns = [0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    assert_eq(usbp_luns(luns[..], out.as_mut_slice()).count, 1usize);
+    assert_eq(out[0], 4u8);
+}
+
+@test
+fn sense_and_readiness() can(Panic) {
+    let b = [114u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let sense = usbp_sense(b[..]);
+    assert_eq(sense.key, 5u8);
+    var d = UsbDisk { capacity: UsbCapacity { ..default }, op: 18, ..default };
+    var inquiry = [0u8; 36]; inquiry[3] = 2; inquiry[4] = 31;
+    d = usbp_discover(d, inquiry[..], false, sense);
+    assert_eq(d.op, 0u8);
+    for i in 0usize..2usize { d = usbp_discover(d, b[..0], true, sense); }
+    assert_eq(d.attempts, 2u8);
+    assert_eq(usbp_discover(d, b[..0], true, sense).error, 7u32);
+    d = usbp_discover(d, b[..0], false, sense);
+    let cap = [0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 4u8, 0u8];
+    d = usbp_discover(d, cap[..], false, sense);
+    let mode = [3u8, 0u8, 128u8, 0u8];
+    d = usbp_discover(d, mode[..], false, sense);
+    assert_eq(usbp_probe(d.op, inquiry.as_mut_slice()), 10usize);
+    d = usbp_discover(d, b[..0], true, sense);
+    assert(d.ready && d.read_only && !d.flush);
+    assert_eq(usbp_disk_io(d, 1, 0, 1024, inquiry.as_mut_slice()).error, UNSUP);
+}
+
+@test
+fn cycle_wrap_and_stale_handle() can(Panic, LockLevel <= 2) {
+    let t = usbp_trb(9, 0, 0, 0);
+    assert_eq(usbp_fields(t).kind, 9u8);
+    let h = usbp_ring_open(4096, 16);
+    assert_eq(h.available, 14u32);
+    for i in 0u32..14u32 { assert_eq(usbp_ring(h.id, 1, 0, t).offset, i * 16); }
+    assert_eq(usbp_ring(h.id, 1, 0, t).error, BUSY);
+    assert_eq(usbp_ring(h.id, 2, 14, t).available, 14u32);
+    let last = usbp_ring(h.id, 1, 0, t);
+    assert_eq(last.link_at, 240u32);
+    assert_eq(last.link.control & 3, 3u32);
+    assert_eq(last.dequeue, 4096u64);
+    assert_eq(usbp_ring(h.id, 1, 0, t).trb.control & 1, 0u32);
+    assert_eq(usbp_ring(h.id, 3, 0, t).error, 0u32);
+    assert_eq(usbp_ring(h.id, 0, 0, t).error, BOUNDS);
+    let c = usbp_consumer(16, 15, 1, 1, true);
+    assert(c.ready && c.next == 0 && c.cycle == 0);
+}
+
+@test
+fn queue_wrap_overflow_close() can(Panic) {
+    var batches = [UsbBatch { ..default }; 64];
+    var events = [UsbEvent { ..default }; 256];
+    var out = [UsbEvent { ..default }; 3];
+    var q = UsbQueue { batch: UsbBatch { ..default }, ..default };
+    var b = [event(4, 0, 3); 1];
+    var stamp = UsbBatch { ns: 30, timed: true, ..default };
+    q = usbp_push(q, batches.as_mut_slice(), events.as_mut_slice(), b[..], stamp);
+    stamp.ns = 10;
+    q = usbp_push(q, batches.as_mut_slice(), events.as_mut_slice(), b[..], stamp);
+    b[0].value = -1;
+    q = usbp_push(q, batches.as_mut_slice(), events.as_mut_slice(), b[..], stamp);
+    q = usbp_pop(q, batches[..], events[..], out.as_mut_slice());
+    assert_eq(q.batch.ns, 10u64);
+    assert_eq(out[0].value, 6i32);
+    assert_eq(q.batches, 1usize);
+    b[0] = event(1, 4, 1);
+    for i in 0usize..64usize { q = usbp_push(q, batches.as_mut_slice(), events.as_mut_slice(), b[..], stamp); }
+    assert(q.lost && q.batches == 1);
+    q = usbp_pop(q, batches[..], events[..], out.as_mut_slice());
+    assert_eq(out[0].kind, 8u32);
+    for i in 0usize..300usize {
+        q = usbp_pop(q, batches[..], events[..], out.as_mut_slice());
+        assert(q.delivered && out[0].kind == 1);
+        q = usbp_push(q, batches.as_mut_slice(), events.as_mut_slice(), b[..], stamp);
+    }
+    q = usbp_close(q);
+    q = usbp_pop(q, batches[..], events[..], out.as_mut_slice());
+    assert(q.closed && !q.lost && !usbp_close(q).lost);
+}
+
+@test
+fn status_retry_and_stream_order() can(Panic) {
+    let csw = [85u8, 83u8, 66u8, 83u8, 7u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8];
+    var s = UsbPhase { direction: 1, length: 16, tag: 7, receipt: UsbReceipt { ..default }, ..default };
+    s = usbp_phase(s, 0, 31, false, csw[..0]);
+    s = usbp_phase(s, 1, 12, true, csw[..0]);
+    assert_eq(s.clear, 1u8);
+    s = usbp_phase(s, 2, 0, true, csw[..0]);
+    assert(s.retried && s.phase == 2);
+    assert_eq(usbp_phase(s, 2, 0, true, csw[..0]).error, COMPLETION);
+    s = usbp_phase(s, 2, 13, false, csw[..]);
+    assert_eq(s.phase, 4u8);
+    let sense = [114u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    assert_eq(usbp_exact(s.receipt, 16, sense[..]).error, 7u32);
+    var iu = [0u8; 16]; iu[0] = 3; iu[3] = 7;
+    var u = UsbPhase { direction: 1, length: 16, tag: 7, uas: true, streamed: true, receipt: UsbReceipt { ..default }, ..default };
+    u = usbp_phase(u, 0, 32, false, iu[..0]);
+    assert_eq(u.phase, 3u8);
+    let waiting = usbp_phase(u, 2, 16, false, iu[..]);
+    assert_eq(waiting.phase, 1u8);
+    let done = usbp_phase(waiting, 1, 16, false, iu[..0]);
+    assert_eq(done.phase, 4u8);
+    assert_eq(usbp_exact(done.receipt, 16, iu[..0]).error, 0u32);
+    iu[6] = 2;
+    assert(usbp_phase(u, 2, 16, false, iu[..]).cancel);
+}
+
+@test
+fn prefer_cdc_and_honor_explicit_mode() can(Panic) {
+    let rndis = [
+        9u8, 2u8, 67u8, 0u8, 2u8, 2u8, 0u8, 192u8, 50u8, 9u8,
+        4u8, 3u8, 0u8, 1u8, 2u8, 2u8, 255u8, 0u8, 5u8, 36u8,
+        0u8, 16u8, 1u8, 5u8, 36u8, 6u8, 3u8, 7u8, 5u8, 36u8,
+        1u8, 0u8, 7u8, 4u8, 36u8, 2u8, 0u8, 7u8, 5u8, 133u8,
+        3u8, 16u8, 0u8, 8u8, 9u8, 4u8, 7u8, 0u8, 2u8, 10u8,
+        0u8, 0u8, 0u8, 7u8, 5u8, 6u8, 2u8, 64u8, 0u8, 0u8,
+        7u8, 5u8, 134u8, 2u8, 64u8, 0u8, 0u8
+    ];
+    let cdc = [
+        9u8, 2u8, 80u8, 0u8, 2u8, 1u8, 0u8, 192u8, 50u8, 9u8,
+        4u8, 3u8, 0u8, 1u8, 2u8, 6u8, 0u8, 0u8, 5u8, 36u8,
+        0u8, 16u8, 1u8, 5u8, 36u8, 6u8, 3u8, 7u8, 13u8, 36u8,
+        15u8, 4u8, 0u8, 0u8, 0u8, 0u8, 234u8, 5u8, 0u8, 0u8,
+        0u8, 7u8, 5u8, 133u8, 3u8, 16u8, 0u8, 8u8, 9u8, 4u8,
+        7u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 9u8, 4u8, 7u8,
+        1u8, 2u8, 10u8, 0u8, 0u8, 0u8, 7u8, 5u8, 6u8, 2u8,
+        64u8, 0u8, 0u8, 7u8, 5u8, 134u8, 2u8, 64u8, 0u8, 0u8
+    ];
+    var rs = [UsbRecord { ..default }; 16];
+    let cfg = usbp_config(rndis[..], rs.as_mut_slice());
+    let first = usbp_choose(UsbChoice { ..default }, rndis[..], rs[..cfg.records], 0, false);
+    assert(first.error == 0 && !first.done && first.value == 2 && first.mode == 2);
+    assert_eq(usbp_choose(UsbChoice { ..default }, rndis[..], rs[..cfg.records], 1, true).error, UNSUP);
+    let next = usbp_config(cdc[..], rs.as_mut_slice());
+    let selected = usbp_choose(first, cdc[..], rs[..next.records], 0, true);
+    assert(selected.done && selected.value == 1 && selected.mode == 1);
+}
+
+@test
+fn contact_order_scroll_and_drag() can(Panic) {
+    let d = [
+        5u8, 13u8, 9u8, 5u8, 161u8, 1u8, 21u8, 0u8, 37u8, 100u8,
+        69u8, 1u8, 101u8, 17u8, 117u8, 8u8, 149u8, 2u8, 5u8, 13u8,
+        9u8, 34u8, 161u8, 2u8, 9u8, 66u8, 9u8, 81u8, 129u8, 2u8,
+        5u8, 1u8, 9u8, 48u8, 9u8, 49u8, 129u8, 2u8, 192u8, 5u8,
+        13u8, 9u8, 34u8, 161u8, 2u8, 9u8, 66u8, 9u8, 81u8, 129u8,
+        2u8, 5u8, 1u8, 9u8, 48u8, 9u8, 49u8, 129u8, 2u8, 192u8,
+        5u8, 9u8, 9u8, 1u8, 149u8, 1u8, 129u8, 2u8, 192u8
+    ];
+    var fs = [UsbField { ..default }; 16];
+    var out = [UsbEvent { ..default }; 24];
+    let l = usbp_layout(d[..], fs.as_mut_slice());
+    assert(l.contacts == 2 && l.rx == 10 && l.ry == 10);
+    let start = [1u8, 3u8, 50u8, 50u8, 1u8, 5u8, 80u8, 80u8, 1u8];
+    var s = usbp_pointer(UsbPointer { ..default }, l, fs.as_mut_slice(), start[..], false, out.as_mut_slice());
+    assert(s.anchor && s.pressed == 2 && s.count == 1);
+    var b = [1u8, 5u8, 70u8, 90u8, 1u8, 3u8, 40u8, 60u8, 1u8];
+    s = usbp_pointer(s, l, fs.as_mut_slice(), b[..], false, out.as_mut_slice());
+    assert_eq(s.count, 2usize);
+    assert(out[0].kind == 6 && out[0].value == -24 && out[1].value == 24);
+    b[4] = 0;
+    s = usbp_pointer(s, l, fs.as_mut_slice(), b[..], false, out.as_mut_slice());
+    assert(s.count == 0 && s.pressed == 2 && !s.anchor);
+    b[2] = 255;
+    s = usbp_pointer(s, l, fs.as_mut_slice(), b[..], false, out.as_mut_slice());
+    assert_eq(s.error, DESC);
+    b[2] = 74; b[8] = 0;
+    s = usbp_pointer(s, l, fs.as_mut_slice(), b[..], false, out.as_mut_slice());
+    assert(s.count == 2 && out[0].value == 4 && out[1].code == 2 && out[1].value == 0);
+}

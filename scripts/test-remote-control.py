@@ -75,8 +75,10 @@ class ControlTests(unittest.TestCase):
             (["reboot"], [], b"\x03", b"rebooting\n"),
             (["pointer", "--position", "4660", "43981", "--button", "release"], [],
              bytes.fromhex("0e1234abcd02"), b"queued\n"),
-            (["launch", "vkquake"], ["--", "-game", "id1"],
-             b"\x0a\x03\x00\x0a-game\0id1\0", b"queued\n"),
+            (["launch", "derpbird"], [], bytes([9, 1]), b"queued\n"),
+            (["launch", "derpbird"], ["--", "https://example.org/"],
+             bytes([10, 1, 0, 21]) + b"https://example.org/\0", b"queued\n"),
+            (["launch", "camera"], [], bytes([9, 4]), b"queued\n"),
             (["launch", "win64"], ["--", "/native/win64/hello_pe.exe"],
              b"\x0a\x05\x00\x1b/native/win64/hello_pe.exe\0", b"queued\n"),
         ]

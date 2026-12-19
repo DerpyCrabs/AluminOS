@@ -1,0 +1,307 @@
+import std.core.sync.{ SpinMutex, RwLock };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import types.{ Key, Size, Generation, Hooks, Rows, MIB, ptr };
+import pool.{ create, release, pool, reset, destroy, unique, frame, physical };
+
+pub const DIRTY: usize = 0;
+pub const CLEAN: usize = 1;
+pub const WHOLE: usize = 2;
+pub const INODES: usize = 3;
+pub const FLIGHT: usize = 4;
+pub const PLANS: usize = 5;
+pub const WRITTEN: usize = 6;
+pub const EVICT: usize = 7;
+pub const EVICT_WHOLE: usize = 8;
+pub const SCAN: usize = 9;
+pub const HEAP: usize = 10;
+pub const USED: usize = 11;
+pub const RAM: usize = 12;
+const SAMPLE: usize = 13;
+const CACHED: usize = 14;
+
+@repr(C)
+pub struct Policy {
+    pub background: usize = 0, pub hard: usize = 0, pub clean: usize = 0, pub target: usize = 0,
+    pub expire: u64 = 5000000000, pub interval: u64 = 1000000000, pub pass: usize = 0
+}
+pub struct Run { pub start: u64, pub b: usize, pub len: usize }
+impl Run {
+    pub fn end(self) -> u64 { return saturating_add(self.start, self.len as u64); }
+}
+pub struct Clean { pub index: u64, pub b: usize, pub len: usize, pub tick: u64, pub touched: AtomicU64 }
+pub struct Inode {
+    pub key: Key, pub clean: Rows[Clean], pub whole: Clean, pub dirty: Rows[Run],
+    pub clean_bytes: usize = 0, pub dirty_bytes: usize = 0, pub flight: usize = 0,
+    pub invalid: bool = false, pub retry: bool = false, pub unlinked: bool = false,
+    pub size: Size, pub trim: Size, pub first: Size, pub ext: Generation,
+    pub secs: u64 = 0, pub nanos: u32 = 0, pub tick: u64 = 0, pub generation: u64 = 0,
+    pub handles: AtomicU64, pub errseq: u32 = 0, pub error: u32 = 0
+}
+pub fn blank() -> Clean { return Clean { index: 0, b: 0, len: 0, tick: 0, touched: AtomicU64.new(0) }; }
+pub fn node(addr: usize) -> *mut Inode { return trust(RawPtr) { addr as *mut Inode }; }
+impl Inode {
+    pub fn changed(self) -> bool { return self.dirty.len != 0 || self.trim.known; }
+    pub fn pending(self) -> bool { return self.changed() || self.flight != 0; }
+    pub fn cached(self) -> bool { return self.pending() || self.whole.b != 0 || self.clean.len != 0 || self.errseq != 0; }
+    pub fn empty(self) -> bool { return !self.cached() && self.handles.load(Ordering.Relaxed) == 0; }
+    pub fn next_gen(inout self) { self.generation = self.generation +% 1; }
+    pub fn clear(inout self, p: usize, cpu: usize) can(Alloc) {
+        for i in 0usize..self.clean.len { release(p, cpu, self.clean.get(i).b); }
+        release(p, cpu, self.whole.b);
+        self.whole = blank();
+        self.clean.release_storage();
+        self.clean = Rows::[Clean].empty();
+        self.clean_bytes = 0;
+        for i in 0usize..self.dirty.len { release(p, cpu, self.dirty.get(i).b); }
+        self.dirty.release_storage();
+        self.dirty = Rows::[Run].empty();
+        self.dirty_bytes = 0;
+        self.trim.known = false;
+        self.first.known = false;
+        self.size.known = false;
+        self.invalid = self.flight != 0;
+        self.retry = false;
+    }
+}
+pub struct Entry { pub key: Key, pub addr: usize }
+pub struct Redirect { pub key: Key, pub dest: Key }
+@align(64)
+pub struct Shard {
+    pub lock: RwLock[usize], pub seq: AtomicU64, pub epoch: AtomicU64,
+    pub entries: Rows[Entry], pub links: Rows[Redirect], pub tick: u64 = 0,
+    local: [usize; 2] = [0usize; 2], num: usize = 0
+}
+impl Shard {
+    pub fn advance(inout self) -> u64 { self.tick = self.tick +% 1; return self.tick; }
+    pub fn invalidate(self) { let _ = self.epoch.fetch_add(1, Ordering.Release); }
+    pub fn position(self, key: Key) -> usize {
+        var lo = 0usize;
+        var hi = self.entries.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entries.get(mid).key.before(key) { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn find(self, key: Key) -> usize {
+        let i = self.position(key);
+        if i < self.entries.len && self.entries.get(i).key.same(key) { return self.entries.get(i).addr; }
+        return 0;
+    }
+    pub fn ensure_entry(inout self, key: Key) -> usize can(Alloc) {
+        let i = self.position(key);
+        if i < self.entries.len && self.entries.get(i).key.same(key) { return self.entries.get(i).addr; }
+        if !self.entries.reserve(self.entries.len + 1) { return 0; }
+        let p = alloc_typed::[Inode](1);
+        if p as usize == 0 { return 0; }
+        trust(RawPtr) {
+            *p = Inode { key: key, clean: Rows::[Clean].empty(), dirty: Rows::[Run].empty(), whole: blank(),
+                size: Size { ..default }, trim: Size { ..default }, first: Size { ..default },
+                ext: Generation { ..default }, handles: AtomicU64.new(0), ..default };
+        }
+        self.entries.insert(i, Entry { key: key, addr: p as usize });
+        return p as usize;
+    }
+    pub fn remove(inout self, p: usize, cpu: usize, i: usize) can(Alloc) {
+        let e = node(self.entries.get(i).addr);
+        trust(RawPtr) {
+            (*e).clear(p, cpu);
+        }
+        free_typed::[Inode](e);
+        self.entries.erase(i, 1);
+    }
+    pub fn link_pos(self, key: Key) -> usize {
+        var lo = 0usize;
+        var hi = self.links.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.links.get(mid).key.before(key) { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn resolve(self, key: Key) -> Key {
+        if key.virtual_inode() {
+            let i = self.link_pos(key);
+            if i < self.links.len && self.links.get(i).key.same(key) { return self.links.get(i).dest; }
+        }
+        return key;
+    }
+}
+@align(64)
+struct Cpu { hits: [AtomicU64; 3] }
+@align(64)
+struct Counter { n: AtomicU64 }
+struct Cache {
+    shards: *mut Shard, cpus: *mut Cpu, counters: [Counter; 15], pool_id: usize,
+    recycled: SpinMutex[usize], buffers: [usize; 64] = [0usize; 64]
+}
+fn cache(id: usize) -> *mut Cache { return trust(RawPtr) { id as *mut Cache }; }
+pub fn bank(id: usize) -> usize { return trust(RawPtr) { (*cache(id)).pool_id }; }
+pub fn shard(id: usize, idx: usize) -> *mut Shard { return trust(RawPtr) { ptr_add((*cache(id)).shards, idx & 63) }; }
+pub fn get(id: usize, k: usize) -> usize { return trust(RawPtr) { (*cache(id)).counters[k].n.load(Ordering.Acquire) as usize }; }
+pub fn set(id: usize, k: usize, n: usize) { trust(RawPtr) { (*cache(id)).counters[k].n.store(n as u64, Ordering.Release); } }
+pub fn add(id: usize, k: usize, n: usize) -> usize { return trust(RawPtr) { (*cache(id)).counters[k].n.fetch_add(n as u64, Ordering.AcqRel) as usize }; }
+pub fn delta(id: usize, k: usize, old: usize, next: usize) -> usize {
+    if next == old { return get(id, k); }
+    if next > old { return add(id, k, next - old); }
+    var n = get(id, k);
+    loop {
+        let v = saturating_sub(n, old - next);
+        match trust(RawPtr) { (*cache(id)).counters[k].n.compare_exchange(n as u64, v as u64, Ordering.AcqRel, Ordering.Acquire) } {
+            Ok(_) => return n, Err(actual) => n = actual as usize
+        }
+    }
+}
+pub fn any_dirty(id: usize) -> bool { return get(id, INODES) != 0 || get(id, DIRTY) != 0; }
+pub fn pending(id: usize) -> bool { return any_dirty(id) || get(id, FLIGHT) != 0; }
+pub fn record(id: usize, cpu: usize, kind: usize, n: usize) {
+    trust(RawPtr) { let _ = (*ptr_add((*cache(id)).cpus, cpu & 63)).hits[kind].fetch_add(n as u64, Ordering.Relaxed); }
+}
+pub fn total(id: usize, kind: usize) -> u64 {
+    var n = 0u64;
+    for i in 0usize..64usize { n = n +% trust(RawPtr) { (*ptr_add((*cache(id)).cpus, i)).hits[kind].load(Ordering.Relaxed) }; }
+    return n;
+}
+pub fn policy(id: usize) -> Policy {
+    var h = get(id, CACHED);
+    if h == 0 || (add(id, SAMPLE, 1) & 255) == 0 { h = get(id, HEAP); set(id, CACHED, h); }
+    let ram = get(id, RAM);
+    let bg = min(max(h / 3, 4 * MIB), 192 * MIB);
+    let limit = if ram >= 1024 * MIB { min(max(ram / 12, 128 * MIB), 4096 * MIB) } else { min(max(h / 4, 16 * MIB), 128 * MIB) };
+    return Policy { background: bg, hard: max(bg, min(max(h / 2, 16 * MIB), 512 * MIB)),
+        clean: limit, target: limit * 3 / 4, pass: min(max(h / 8, 4 * MIB), 64 * MIB), ..default };
+}
+pub fn seed(id: usize, s: *mut Shard) {
+    trust(RawPtr) {
+        if (*s).num != 0 { return; }
+        var guard = match (*cache(id)).recycled.try_lock() { Some(v) => move v, None => return };
+        let n = guard.get();
+        if n > 0 { (*s).local[0] = (*cache(id)).buffers[n - 1]; (*s).num = 1; guard.set(n - 1); }
+        (move guard).unlock();
+    }
+}
+pub fn pooled(s: *mut Shard) -> usize {
+    trust(RawPtr) {
+        if (*s).num == 0 { return 0; }
+        (*s).num -= 1;
+        return (*s).local[(*s).num];
+    }
+}
+pub fn recycle(id: usize, s: *mut Shard, b: usize) -> bool {
+    if physical(b) || frame(b).bytes != MIB || !unique(b) { return false; }
+    trust(RawPtr) {
+        if (*s).num < 2 { (*s).local[(*s).num] = b; (*s).num += 1; return true; }
+        return (*cache(id)).recycled.with::[bool](|inout n| {
+                if n == 64 { return false; }
+                trust(RawPtr) { (*cache(id)).buffers[n] = b; }
+                n += 1;
+                return true;
+            });
+    }
+}
+fn init_shard(s: *mut Shard) {
+    trust(RawPtr) { *s = Shard { lock: RwLock::[usize].new(s as usize), seq: AtomicU64.new(1), epoch: AtomicU64.new(1),
+            entries: Rows::[Entry].empty(), links: Rows::[Redirect].empty(), ..default }; }
+}
+pub linear struct CacheOwner { address: usize }
+impl CacheOwner {
+    pub fn new(h: Hooks, heap: usize, ram: usize) -> CacheOwner can(Alloc) {
+        let c = alloc_typed::[Cache](1);
+        if c as usize == 0 { return CacheOwner { address: 0 }; }
+        let slots = alloc_typed::[Shard](64);
+        let cpus = alloc_typed::[Cpu](64);
+        let p = create(h);
+        if slots as usize == 0 || cpus as usize == 0 || p == 0 {
+            free_typed::[Cache](c); free_typed::[Shard](slots); free_typed::[Cpu](cpus);
+            if p != 0 { destroy(p); }
+            return CacheOwner { address: 0 };
+        }
+        trust(RawPtr) {
+            *c = Cache { shards: slots, cpus: cpus, counters: [Counter { n: AtomicU64.new(0) }; 15], pool_id: p, recycled: SpinMutex::[usize].new(0), ..default };
+            for i in 0usize..64usize {
+                init_shard(ptr_add(slots, i));
+                *ptr_add(cpus, i) = Cpu { hits: [AtomicU64.new(0); 3] };
+            }
+        }
+        set(c as usize, HEAP, heap); set(c as usize, RAM, ram);
+        return CacheOwner { address: c as usize };
+    }
+    pub fn publish(own self) -> *mut u8 { let CacheOwner { address } = move self; return ptr(address); }
+    fn dispose(own self) can(Alloc) {
+        let CacheOwner { address } = move self;
+        let c = cache(address);
+        destroy(bank(address));
+        trust(RawPtr) { free_typed::[Shard]((*c).shards); free_typed::[Cpu]((*c).cpus); }
+        free_typed::[Cache](c);
+    }
+}
+// Exclusive teardown. A live pin or writeback batch keeps the owner alive.
+pub fn teardown(id: usize, final: bool) -> bool can(Alloc) {
+    if id == 0 { return true; }
+    let p = bank(id);
+    if get(id, FLIGHT) != 0 || trust(RawPtr) { (*pool(p)).pins.load(Ordering.Acquire) } != 0 { return false; }
+    let c = cache(id);
+    trust(RawPtr) {
+        for i in 0usize..64usize {
+            let s = shard(id, i);
+            while (*s).entries.len > 0 { (*s).remove(p, 0, (*s).entries.len - 1); }
+            (*s).entries.release_storage(); (*s).links.release_storage();
+            while (*s).num > 0 { release(p, 0, pooled(s)); }
+            init_shard(s);
+            *ptr_add((*c).cpus, i) = Cpu { hits: [AtomicU64.new(0); 3] };
+        }
+        var g = (*c).recycled.lock();
+        for j in 0usize..g.get() { release(p, 0, (*c).buffers[j]); }
+        g.set(0);
+        (move g).unlock();
+    }
+    if final {
+        let owner = CacheOwner { address: id };
+        (move owner).dispose();
+    } else {
+        for i in 0usize..15usize { if i < HEAP || i > RAM { set(id, i, 0); } }
+        reset(p);
+    }
+    return true;
+}
+
+pub fn publish(s: *mut Shard) { trust(RawPtr) { let _ = (*s).seq.fetch_add(1, Ordering.Release); } }
+// Resolve under the original lock, releasing it before acquiring the real
+// shard. Even an unsuccessful write probe advances that shard's sequence.
+pub fn access[R](id: usize, key: Key, write: bool, f: inout scoped fn(*mut Shard, Key) -> R can(Alloc)) -> R can(Alloc, LockLevel <= 1) {
+    var k = key;
+    var redirected = false;
+    loop {
+        let s = shard(id, k.shard());
+        if write {
+            let g = trust(RawPtr) { (*s).lock.write() };
+            defer (move g).unlock();
+            defer publish(s);
+            let dest = trust(RawPtr) { (*s).resolve(k) };
+            if !redirected && !dest.same(k) { k = dest; redirected = true; continue; }
+            return f(s, k);
+        } else {
+            let g = trust(RawPtr) { (*s).lock.read() };
+            defer (move g).unlock();
+            let dest = trust(RawPtr) { (*s).resolve(k) };
+            if !redirected && !dest.same(k) { k = dest; redirected = true; continue; }
+            return f(s, k);
+        }
+    }
+}
+pub struct Before { pub dirty: bool, pub bytes: usize, pub clean: usize }
+pub fn before(e: *mut Inode) -> Before {
+    return trust(RawPtr) { Before { dirty: (*e).changed(), bytes: (*e).dirty_bytes, clean: (*e).clean_bytes } };
+}
+pub fn account(id: usize, e: *mut Inode, old: Before, wake: bool) -> bool {
+    let now = before(e);
+    let prev = delta(id, DIRTY, old.bytes, now.bytes);
+    let _ = delta(id, CLEAN, old.clean, now.clean);
+    var first = false;
+    if !old.dirty && now.dirty { first = add(id, INODES, 1) == 0; }
+    if old.dirty && !now.dirty { let _ = delta(id, INODES, 1, 0); }
+    if !wake || first { return first; }
+    let bg = policy(id).background;
+    let n = saturating_sub(saturating_add(prev, now.bytes), old.bytes);
+    return n >= bg && (prev < bg || prev / (4 * MIB) != n / (4 * MIB));
+}

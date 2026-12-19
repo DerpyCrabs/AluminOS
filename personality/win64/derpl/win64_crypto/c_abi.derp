@@ -1,0 +1,215 @@
+import chain.{ chain, next_der };
+import names.{ policy };
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+import aes.{ WcryResult, result, fail, Secret, Cipher, gcm, INVALID };
+import handles.{ Session, OOM };
+
+// The lock alone owns this allocation. No references escape the callback.
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked[R](failure: R, f: inout scoped fn(inout Session) -> R can(Alloc)) -> R can(Alloc, LockLevel <= 1) {
+    return STATE.with::[R](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[Session](1usize);
+                if ptr_is_null(ptr as *mut u8) { return failure; }
+                trust(RawPtr) { *ptr = Session.new(); }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut Session };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+@export("C")
+pub fn wcry_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return; }
+            let p = trust(RawPtr) { address as *mut Session };
+            let table = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[Session](p);
+            (move table).dispose();
+        });
+}
+@export("C")
+pub fn wcry_shutdown() can(Alloc, LockLevel <= 1) { wcry_reset(); }
+
+// Legacy operations return the Win32 error, zero on success. The guest
+// adapter restores the TEB before setting last error.
+@export("C")
+pub fn wcry_open(name: Slice[u8], flags: u32) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(OOM), |inout t| { return t.open(name, flags); });
+}
+@export("C")
+pub fn wcry_close(h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(OOM, |inout t| { return t.close(h); });
+}
+@export("C")
+pub fn wcry_get(h: u64, name: Slice[u8], query: u32, out: MutSlice[u8]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(OOM), |inout t| { return t.get(h, name, query != 0, out); });
+}
+@export("C")
+pub fn wcry_set(h: u64, name: Slice[u8], value: Slice[u8]) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(OOM, |inout t| { return t.set(h, name, value); });
+}
+@export("C")
+pub fn wcry_acquire(kind: u32) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return t.acquire(kind); });
+}
+@export("C")
+pub fn wcry_release(h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(8u32, |inout t| { return t.release(h); });
+}
+@export("C")
+pub fn wcry_create(h: u64, secret: Slice[u8]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(OOM), |inout t| { return t.create(h, secret); });
+}
+@export("C")
+pub fn wcry_legacy_create(h: u64, alg: u32) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return t.legacy_create(h, alg); });
+}
+@export("C")
+pub fn wcry_update(h: u64, legacy: u32, data: Slice[u8]) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(if legacy != 0 { 8u32 } else { OOM }, |inout t| { return t.update(h, legacy != 0, data); });
+}
+@export("C")
+pub fn wcry_finish(h: u64, out: MutSlice[u8]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(OOM), |inout t| { return t.digest(h, out); });
+}
+@export("C")
+pub fn wcry_param(h: u64, which: u32, query: u32, out: MutSlice[u8]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return t.param(h, which, query != 0, out); });
+}
+@export("C")
+pub fn wcry_destroy(h: u64, legacy: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(if legacy != 0 { 8u32 } else { OOM }, |inout t| { return t.destroy(h, legacy != 0); });
+}
+@export("C")
+pub fn wcry_generate(h: u64, key: Slice[u8]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(OOM), |inout t| { return t.generate(h, key); });
+}
+@export("C")
+pub fn wcry_destroy_key(h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(OOM, |inout t| { return t.drop_key(h); });
+}
+// A null-output query must not dereference the input or padding info.
+// mode tells the adapter which guest buffers apply (CBC 1, ECB 2, GCM 3).
+@repr(C)
+pub struct WcryPlan { pub length: u32, pub mode: u32, pub error: u32 }
+@export("C")
+pub fn wcry_plan(h: u64, decrypt: u32, flags: u32, length: u32) -> WcryPlan can(Alloc, LockLevel <= 1) {
+    if length > 67108864 { return WcryPlan { length: 0, mode: 0, error: INVALID }; }
+    let missing: Result[Secret, u32] = Err(OOM);
+    let key = try locked(missing, |inout t| { return t.key(h); }) else |e| return WcryPlan { length: 0, mode: 0, error: e };
+    let r = key.required(decrypt != 0, (flags & 1) != 0, length as usize);
+    return WcryPlan { length: r.value as u32, mode: key.mode, error: r.error };
+}
+@export("C")
+pub fn wcry_crypt(h: u64, decrypt: u32, flags: u32, query: u32, data: Slice[u8], iv: MutSlice[u8], nonce: Slice[u8], aad: Slice[u8], tag: MutSlice[u8], out: MutSlice[u8]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    if data.len() > 67108864 { return fail(INVALID); }
+    let missing: Result[Secret, u32] = Err(OOM);
+    let key = try locked(missing, |inout t| { return t.key(h); }) else |e| return fail(e);
+    return key.apply(decrypt != 0, (flags & 1) != 0, query != 0, data, iv, nonce, aad, tag, out);
+}
+@export("C")
+pub fn wcry_control(store: u64, valid: u32, control: u32, parameter: u64, event: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(8u32, |inout t| { return t.control(store, valid != 0, control, parameter, event); });
+}
+// A short destination reports the required count and leaves watches armed.
+@export("C")
+pub fn wcry_drain(store: u64, closed: u32, out: MutSlice[u64]) -> WcryResult can(Alloc, LockLevel <= 1) {
+    return locked(fail(8), |inout t| { return t.drain(store, closed != 0, out); });
+}
+@export("C")
+pub fn wcry_system_store(provider: u64, present: u32, name: Slice[u8], available: u32) -> WcryResult {
+    if provider != 9 && provider != 10 && provider != 12 && provider != 13 { return result(0, 0); }
+    if present == 0 { return fail(87); }
+    if !slice_eq_ascii_ci(name, "ROOT") { return result(0, 0); }
+    if available == 0 { return fail(13); }
+    return result(1, 0);
+}
+
+static NEXT: SpinMutex[u64] = SpinMutex::[u64].new(0x48000001u64);
+@export("C")
+pub fn wcry_event_register() -> u64 can(LockLevel <= 1) {
+    return NEXT.with::[u64](|inout n| { let h = n; n = n +% 1; return h; });
+}
+@export("C")
+pub fn wcry_event_status() -> u32 { return 0; }
+@export("C")
+pub fn wcry_sspi_table(ok: u64, unavailable: u64, table: MutSlice[u64]) -> u32 {
+    if table.len() < 29 { return 87; }
+    table[0] = 0x10000;
+    for i in 0usize..28usize {
+        if i == 3 || i == 8 || i == 15 { table[i + 1] = ok; }
+        else if i == 4 || i == 17 || i == 18 || i == 22 { table[i + 1] = 0; }
+        else { table[i + 1] = unavailable; }
+    }
+    return 0;
+}
+@export("C")
+pub fn wcry_sspi_status(ok: u32) -> u32 { return if ok != 0 { 0u32 } else { 0x80090302u32 }; }
+
+// Machine profile survives process reset. An all-zero key denotes absence.
+static PROFILE: SpinMutex[[u8; 32]] = SpinMutex::[[u8; 32]].new([0u8; 32]);
+fn absent(key: [u8; 32]) -> bool {
+    var any = 0u8; for i in 0usize..32usize { any |= key[i]; } return any == 0;
+}
+@export("C")
+pub fn wcry_install(key: Slice[u8]) -> u32 can(LockLevel <= 1) {
+    if key.len() != 32 { return 0; }
+    var next = [0u8; 32];
+    for i in 0usize..32usize { next[i] = key[i]; }
+    if absent(next) { return 0; }
+    return PROFILE.with::[u32](|inout value| {
+            if absent(value) { value = next; }
+            var diff = 0u8;
+            for i in 0usize..32usize { diff |= value[i] ^ next[i]; }
+            return if diff == 0 { 1u32 } else { 0u32 };
+        });
+}
+// The host supplies a fresh 96-bit nonce for each seal. Empty means its
+// entropy source failed. Opening takes the nonce only from the blob.
+@export("C")
+pub fn wcry_dpapi(open: u32, nonce: Slice[u8], aad: Slice[u8], data: Slice[u8], out: MutSlice[u8]) -> WcryResult can(LockLevel <= 1) {
+    if open != 0 && (data.len() < 32 || data.len() > 16777248) { return fail(13); }
+    if (open == 0 && data.len() > 16777216) || aad.len() > 65536 { return fail(87); }
+    let key = PROFILE.with::[[u8; 32]](|inout value| { return value; });
+    if absent(key) { return fail(0x80090016); }
+    let cipher = Cipher.new(key[..]);
+    var tag = [0u8; 16];
+    if open != 0 {
+        if !slice_eq(data[..4], "ADP2") { return fail(13); }
+        if out.len() < data.len() - 32 { return fail(8); }
+        for i in 0usize..16usize { tag[i] = data[16 + i]; }
+        if gcm(cipher, true, data[32..], data[4..16], aad, tag.as_mut_slice(), out) != 0 { return fail(13); }
+        return result(data.len() - 32, 0);
+    }
+    if nonce.len() == 0 { return fail(31); }
+    if nonce.len() != 12 { return fail(87); }
+    if out.len() < data.len() + 32 { return fail(8); }
+    if gcm(cipher, false, data, nonce, aad, tag.as_mut_slice(), out[32..]) != 0 { return fail(87); }
+    let magic: Slice[u8] = "ADP2";
+    for i in 0usize..4usize { out[i] = magic[i]; }
+    for i in 0usize..12usize { out[4 + i] = nonce[i]; }
+    for i in 0usize..16usize { out[16 + i] = tag[i]; }
+    return result(data.len() + 32, 0);
+}
+
+// The bridge supplies only the immutable kernel public-roots.bin in roots.
+// Mutable guest stores always go in issuers, including self-signed entries.
+@export("C")
+pub fn wcry_chain(leaf: Slice[u8], issuers: Slice[u8], roots: Slice[u8], now: u64) -> u32 can(Alloc) {
+    return chain(leaf, issuers, roots, now);
+}
+@export("C")
+pub fn wcry_policy(status: u32, leaf: Slice[u8], present: u32, host: Slice[u8]) -> u32 {
+    return policy(status, leaf, present != 0, host);
+}
+@export("C")
+pub fn wcry_root(roots: Slice[u8], offset: usize) -> WcryResult {
+    var pos = offset;
+    let range = try next_der(roots, inout pos) else |e| return fail(13);
+    if range.done() { return fail(13); }
+    return result(range.len(), 0);
+}

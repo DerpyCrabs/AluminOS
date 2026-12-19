@@ -1,0 +1,4 @@
+import state.{ Meta, Socket };
+
+// DL2001
+fn forge(m: Meta) -> Socket { return Socket { m: m, identity: 123 }; }

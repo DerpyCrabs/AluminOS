@@ -1,0 +1,9 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ laud_close };
+
+static HELD: OrderedMutex[u32, 1] = OrderedMutex::[u32, 1].new(0u32);
+
+// DL4005
+fn reenter() -> i32 can(LockLevel <= 1) {
+    return HELD.with::[i32](|inout id| { return laud_close(id); });
+}

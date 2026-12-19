@@ -1,0 +1,177 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.text.{ is_valid_utf8, slice_eq };
+import common.{ Reply, result, ok, fail, send, next, increment, INVALID, UNSET, CAPACITY };
+
+linear struct Item { id: usize, text: StrBuf }
+impl Item {
+    pub fn dispose(own self) can(Alloc) {
+        let Item { id: _, text } = move self;
+        (move text).dispose();
+    }
+}
+
+const HISTORY_BYTES: usize = 67108864usize;
+pub linear struct Clipboard {
+    generation: usize, present: bool, text: StrBuf, history: LinearVec[Item],
+}
+impl Clipboard {
+    pub fn new() -> Clipboard {
+        return Clipboard { generation: 0, present: false, text: StrBuf.new(), history: LinearVec::[Item].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Clipboard { generation: _, present: _, text, history } = move self;
+        (move text).dispose();
+        (move history).dispose();
+    }
+    pub fn paste(self) -> Option[Slice[u8]] {
+        if self.present { return Some(self.text.as_slice()); }
+        return None;
+    }
+    // Reserve all storage before changing the generation or evicting entries.
+    pub fn set(inout self, bytes: Slice[u8], secret: bool) -> Reply can(Alloc) {
+        let id = increment(self.generation);
+        if bytes.len() > self.text.len() {
+            let extra = bytes.len() - self.text.len();
+            try self.text.reserve(extra) else |e| return fail(CAPACITY);
+        }
+        if !secret && id < usize.MAX && bytes.len() <= HISTORY_BYTES {
+            try self.history.reserve(1) else |e| return fail(CAPACITY);
+            let copy = try StrBuf.from_slice(bytes) else |e| return fail(CAPACITY);
+            var retained = bytes.len();
+            var count = 0usize;
+            var i = self.history.len();
+            while i > 0 {
+                i -= 1;
+                let duplicate = slice_eq(self.history.at[i].text.as_slice(), bytes);
+                if !duplicate { retained += self.history.at[i].text.len(); }
+                if duplicate || count == 31 || retained > HISTORY_BYTES {
+                    if let Some(old) = self.history.remove(i) { (move old).dispose(); }
+                } else { count += 1; }
+            }
+            try self.history.push_or_dispose(Item { id: id, text: move copy }) else |e| return fail(CAPACITY);
+        }
+        self.text.clear();
+        self.text.append(bytes);
+        self.present = true;
+        self.generation = id;
+        return ok(id);
+    }
+    fn preview(self, index: usize, dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if index >= self.history.len() { return ok(0); }
+        let i = self.history.len() - index - 1;
+        return Clipboard.make_preview(self.history.at[i].text.as_slice(), self.history.at[i].id, dst);
+    }
+    fn make_preview(s: Slice[u8], id: usize, dst: MutSlice[u8]) -> Reply can(Alloc) {
+        var out = StrBuf.new();
+        defer (move out).dispose();
+        var at = 0usize;
+        for n in 0usize..100 {
+            if at == s.len() { break; }
+            let end = next(s, at);
+            if s[at] < 32 || s[at] == 127 || s[at] == 194 && s[at + 1] <= 159 {
+                out.write_byte(' ');
+            } else { out.append(s[at..end]); }
+            at = end;
+        }
+        if out.failed() { return fail(CAPACITY); }
+        var r = send(dst, out.as_slice());
+        r.a = id;
+        return r;
+    }
+    // Generation, set, conditional private set, paste, clear, conditional
+    // clear, preview by newest-first index, restore by stable history ID.
+    pub fn access(inout self, op: u32, arg: usize, data: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if op == 0 { return ok(self.generation); }
+        if op == 1 || op == 2 {
+            if op == 2 && (arg != self.generation || arg >= usize.MAX - 1) { return ok(0); }
+            if !is_valid_utf8(data) { return fail(INVALID); }
+            return self.set(data, op == 2);
+        }
+        if op == 3 {
+            if !self.present { return fail(UNSET); }
+            return send(dst, self.text.as_slice());
+        }
+        if op == 4 || op == 5 {
+            if op == 5 && (arg == 0 || arg != self.generation) { return ok(0); }
+            self.generation = increment(self.generation);
+            self.present = false;
+            self.text.release_storage();
+            return ok(1);
+        }
+        if op == 6 { return self.preview(arg, dst); }
+        if op == 7 {
+            for i in 0usize..self.history.len() {
+                if self.history.at[i].id == arg {
+                    let copy = try self.history.at[i].text.clone() else |e| return fail(CAPACITY);
+                    defer (move copy).dispose();
+                    let r = self.set(copy.as_slice(), false);
+                    if r.error != 0 { return r; }
+                    return ok(1);
+                }
+            }
+            return ok(0);
+        }
+        return fail(INVALID);
+    }
+}
+
+struct Notice { id: usize, network: u32 }
+pub linear struct Notices {
+    history: Vec[Notice], revision: usize, quiet: bool, network: u32, toast: usize, until: usize,
+}
+impl Notices {
+    pub fn new() -> Notices {
+        return Notices { history: Vec::[Notice].new(), revision: 0, quiet: false, network: 0, toast: 0, until: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Notices { history, revision: _, quiet: _, network: _, toast: _, until: _ } = move self;
+        (move history).dispose();
+    }
+    // Snapshot, observe offline/online, toggle quiet, clear, dismiss, entry.
+    pub fn access(inout self, op: u32, arg: usize) -> Reply can(Alloc) {
+        if op == 0 {
+            return result(self.revision, self.toast, self.history.len(), if self.quiet { 1u32 } else { 0u32 });
+        }
+        if op == 1 || op == 2 {
+            let changed = self.network != 0 && self.network != op;
+            if changed && self.history.len() < 64 {
+                try self.history.reserve(1) else |e| return fail(CAPACITY);
+            }
+            if self.toast != 0 && arg >= self.until { self.toast = 0; self.revision += 1; }
+            self.network = op;
+            if changed {
+                self.revision += 1;
+                if self.history.len() == 64 { let _ = self.history.remove(0); }
+                let _ = self.history.push(Notice { id: self.revision, network: op });
+                if !self.quiet {
+                    self.toast = self.revision;
+                    self.until = checked_add(arg, 4500usize) ?? usize.MAX;
+                }
+            }
+        } else if op == 3 {
+            self.quiet = !self.quiet;
+            if self.quiet { self.toast = 0; }
+            self.revision += 1;
+        } else if op == 4 {
+            self.history.clear();
+            self.toast = 0;
+            self.revision += 1;
+        } else if op == 5 {
+            for i in 0usize..self.history.len() {
+                if self.history.as_slice()[i].id == arg {
+                    let _ = self.history.remove(i);
+                    if self.toast == arg { self.toast = 0; }
+                    self.revision += 1;
+                    return ok(1);
+                }
+            }
+            return ok(0);
+        } else if op == 6 {
+            if arg >= self.history.len() { return ok(0); }
+            let event = self.history.as_slice()[self.history.len() - 1 - arg];
+            return result(event.id, 0, 0, event.network);
+        } else { return fail(INVALID); }
+        return ok(self.revision);
+    }
+}

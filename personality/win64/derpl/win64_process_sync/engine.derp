@@ -1,0 +1,3293 @@
+import model.{
+    Object, Alias, WpsResult, ok, fail, invalid, pair, rights, min, deadline, has, EVENT, MUTEX, SEM,
+    THREAD, PROCESS, FILE, SECTION, PIPE, JOB, IOCP, SNAPSHOT, EXTERNAL, SYNC, BAD, ARG, OOM, DENIED, TIMEOUT,
+    BUSY, NONE, PENDING
+};
+import isolated.{ Image };
+import records.{ word, win_path, copy_out, parse, section_key, Extent, grow };
+import channels.{ Pipe, Stream, valid_name, same_name, capacity };
+import io.{ Packet, Io, Request, status };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+
+struct Completed { pid: u32, h: u64, over: u64, n: u64, error: u32 }
+
+struct Timer {
+    pid: u32, id: u64, kind: u32, tid: u64 = 0, cb: u64 = 0, ctx: u64 = 0, due: u64 = 0, period: u64 = 0,
+    stamp: u64 = 0, generation: u64 = 0, target: u64 = 0, queued: u64 = 0, active: u64 = 0, armed: bool = false,
+    pending: bool = false, closing: bool = false
+}
+
+fn due_time(now: u64, time: u64, raw: i64) -> u64 {
+    if raw < -184467440737095516i64 { return u64.MAX; }
+    let ticks = if raw < 0 { (-raw) as u64 } else if (raw as u64) <= time { 0u64 } else { (raw as u64) - time };
+    if ticks > u64.MAX / 100 { return u64.MAX; }
+    return checked_add(now, ticks * 100) ?? u64.MAX;
+}
+
+fn advance(due: u64, now: u64, period: u64) -> u64 {
+    if period == 0 { return 0; }
+    if due > now { return due; }
+    return checked_add(now - ((now - due) % period), period) ?? u64.MAX;
+}
+
+struct View { id: u64, pid: u32, base: u64, n: u64, key: u64 }
+
+struct Cpu { pid: u32, index: u32, count: u32 }
+
+struct VaSlot { pid: u32, base: u64, size: u64, epoch: u64, generation: u64 }
+
+struct Job {
+    id: u64, flags: u32 = 0, limit: u32 = 0, per: u64 = 0, total: u64 = 0, active: u32 = 0, ever: u64 = 0,
+    used: u64 = 0, peak: u64 = 0, high: u64 = 0, cq: u64 = 0, key: u64 = 0
+}
+
+struct Member { id: u64, pid: u32 }
+
+struct Charge { pid: u32, kind: u32, key: u64, bytes: u64, ticket: u64, published: bool }
+
+struct Process {
+    pid: u32, parent: u32, id: u64, top: u64 = 0x100, runtime: bool = false, stopped: bool = false,
+    cleaned: bool = false, deny_children: bool = false, image: u64 = 0, peb: u64 = 0,
+    std: [u64; 3] = [0u64; 3], dpi: u32 = 0, dpi_set: bool = false, identity: u64 = 0,
+}
+
+struct Gap { pid: u32, h: u64 }
+
+struct ThreadState {
+    pid: u32, tid: u64, id: u64, suspend: u32 = 0, cancelled: bool = false, start: bool = true,
+    epoch: u64 = 1, wake: u64 = 0, parked: bool = false, teb: u64 = 0, low: u64 = 0, high: u64 = 0,
+    rsp: u64 = 0, rip: u64 = 0, priority: u32 = 0, affinity: u64 = 0,
+}
+
+struct WaitData {
+    pid: u32, tid: u64, ticket: u64, kind: u32 = 0, key: u64 = 0, exclusive: bool = false,
+    lock: u64 = 0, depth: u32 = 0, expired: bool = false, limit: u64 = u64.MAX,
+    handles: [u64; 64] = [0u64; 64], count: usize = 0, all: bool = false,
+    result: WpsResult, wake: u64 = 0,
+}
+
+struct Callback {
+    pid: u32, h: u64, id: u64, cb: u64, ctx: u64, ms: u32, due: u64, once: bool,
+    worker: u64 = 0, ready: bool = false, active: u64 = 0, cancelled: bool = false, done: bool = false,
+    completion: u64 = 0, join: u64 = 0,
+}
+
+struct Lock { pid: u32, va: u64, owner: u64 = 0, readers: u64 = 0, depth: u32 = 0 }
+
+struct Worker {
+    slot: u64, home: u32, pid: u32, tid: u64, entry: u64, arg: u64, stack: u64, main: bool, recycled: bool = false,
+    ready: bool = true, idle: bool = false, wake: u64 = 0
+}
+
+pub struct Serials {
+    pub sequence: u64 = 0, pub next_job: u64 = 0, pub next_cq: u64 = 0, pub next_process: u64 = 0,
+    pub next_pipe: u64 = 0, pub next_sync: u64 = 0, pub next_snapshot: u64 = 0, pub next_callback: u64 = 0,
+    pub next_task: u64 = 0, pub next_tid: u64 = 0, pub next_pid: u64 = 0
+}
+
+pub linear struct Handle { alias: Alias }
+
+impl Handle {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Handle { alias: _ } = move self;
+    }
+}
+
+pub linear struct ThreadSlot { state: ThreadState }
+
+impl ThreadSlot {
+
+    pub fn dispose(own self) can(Alloc) {
+        let ThreadSlot { state: _ } = move self;
+    }
+}
+
+pub linear struct Wait { data: WaitData }
+
+impl Wait {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Wait { data: _ } = move self;
+    }
+}
+
+pub linear struct Registration { data: Callback }
+
+impl Registration {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Registration { data: _ } = move self;
+    }
+}
+
+pub linear struct Name { id: u64, bytes: Vec[u8] }
+
+impl Name {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Name { id: _, bytes } = move self;
+        (move bytes).dispose();
+    }
+}
+
+pub linear struct Property { pid: u32, kind: u32, key: Vec[u8], data: Vec[u8] }
+
+impl Property {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Property { pid: _, kind: _, key, data } = move self;
+        (move key).dispose();
+        (move data).dispose();
+    }
+}
+
+pub linear struct Row { id: u64, pid: u32, parent: u32, threads: u32, path: Vec[u8] }
+
+impl Row {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Row { id: _, pid: _, parent: _, threads: _, path } = move self;
+        (move path).dispose();
+    }
+}
+
+pub linear struct Session {
+    foreign: Vec[Alias],
+    completed: Vec[Completed],
+    extents: LinearVec[Extent],
+    processes: Vec[Process],
+    threads: LinearVec[ThreadSlot],
+    aliases: LinearVec[Handle],
+    objects: Vec[Object],
+    names: LinearVec[Name],
+    gaps: Vec[Gap],
+    waits: LinearVec[Wait],
+    registrations: LinearVec[Registration],
+    locks: Vec[Lock],
+    workers: Vec[Worker],
+    jobs: Vec[Job],
+    members: Vec[Member],
+    charges: Vec[Charge],
+    packets: Vec[Packet],
+    pipes: LinearVec[Pipe],
+    requests: LinearVec[Request],
+    views: Vec[View],
+    rows: LinearVec[Row],
+    metadata: LinearVec[Property],
+    timers: Vec[Timer],
+    images: LinearVec[Image],
+    cpus: Vec[Cpu],
+    slices: Vec[VaSlot],
+    sequence: u64,
+    next_job: u64,
+    next_cq: u64,
+    next_process: u64,
+    next_pipe: u64,
+    next_sync: u64,
+    next_snapshot: u64,
+    next_callback: u64,
+    next_task: u64,
+    primary: u64,
+    next_tid: u64,
+    next_pid: u64,
+    release_epoch: u64,
+    flushed: u64,
+}
+
+impl Session {
+
+    pub fn new() -> Session {
+        return Session {
+            foreign: Vec::[Alias].new(),
+            completed: Vec::[Completed].new(),
+            extents: LinearVec::[Extent].new(),
+            processes: Vec::[Process].new(),
+            threads: LinearVec::[ThreadSlot].new(),
+            aliases: LinearVec::[Handle].new(),
+            objects: Vec::[Object].new(),
+            names: LinearVec::[Name].new(),
+            gaps: Vec::[Gap].new(),
+            waits: LinearVec::[Wait].new(),
+            registrations: LinearVec::[Registration].new(),
+            locks: Vec::[Lock].new(),
+            workers: Vec::[Worker].new(),
+            jobs: Vec::[Job].new(),
+            members: Vec::[Member].new(),
+            charges: Vec::[Charge].new(),
+            packets: Vec::[Packet].new(),
+            pipes: LinearVec::[Pipe].new(),
+            requests: LinearVec::[Request].new(),
+            views: Vec::[View].new(),
+            rows: LinearVec::[Row].new(),
+            metadata: LinearVec::[Property].new(),
+            timers: Vec::[Timer].new(),
+            images: LinearVec::[Image].new(),
+            cpus: Vec::[Cpu].new(),
+            slices: Vec::[VaSlot].new(),
+            sequence: 0,
+            next_job: 0x35000004,
+            next_cq: 0x41000000,
+            next_process: 0x52000000,
+            next_pipe: 0x51100000,
+            next_sync: 0x54000000,
+            next_snapshot: 0x53000000,
+            next_callback: 0x45100001,
+            next_task: 0x42000000,
+            primary: 0,
+            next_tid: 1000,
+            next_pid: 1024,
+            release_epoch: 1,
+            flushed: 0,
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Session {
+            foreign, completed, extents, processes, threads, aliases, objects, names, gaps, waits, registrations, locks,
+            workers, jobs, members, charges, packets, pipes, requests, views, rows, metadata, timers, images, cpus, slices,
+            sequence: _, next_job: _, next_cq: _, next_process: _, next_pipe: _, next_sync: _, next_snapshot: _,
+            next_callback: _, next_task: _, primary: _, next_tid: _, next_pid: _, release_epoch: _, flushed: _
+        } = move self;
+        (move foreign).dispose();
+        (move completed).dispose();
+        (move extents).dispose();
+        (move processes).dispose();
+        (move threads).dispose();
+        (move aliases).dispose();
+        (move objects).dispose();
+        (move names).dispose();
+        (move gaps).dispose();
+        (move waits).dispose();
+        (move registrations).dispose();
+        (move locks).dispose();
+        (move workers).dispose();
+        (move jobs).dispose();
+        (move members).dispose();
+        (move charges).dispose();
+        (move packets).dispose();
+        (move pipes).dispose();
+        (move requests).dispose();
+        (move views).dispose();
+        (move rows).dispose();
+        (move metadata).dispose();
+        (move timers).dispose();
+        (move images).dispose();
+        (move cpus).dispose();
+        (move slices).dispose();
+    }
+
+    pub fn counters(self) -> Serials {
+        return Serials {
+            sequence: self.sequence, next_job: self.next_job, next_cq: self.next_cq, next_process: self.next_process,
+            next_pipe: self.next_pipe, next_sync: self.next_sync, next_snapshot: self.next_snapshot,
+            next_callback: self.next_callback, next_task: self.next_task, next_tid: self.next_tid, next_pid: self.next_pid
+        };
+    }
+
+    pub fn resume_ids(inout self, ids: Serials) {
+        if ids.sequence > self.sequence { self.sequence = ids.sequence; }
+        if ids.next_job > self.next_job { self.next_job = ids.next_job; }
+        if ids.next_cq > self.next_cq { self.next_cq = ids.next_cq; }
+        if ids.next_process > self.next_process { self.next_process = ids.next_process; }
+        if ids.next_pipe > self.next_pipe { self.next_pipe = ids.next_pipe; }
+        if ids.next_sync > self.next_sync { self.next_sync = ids.next_sync; }
+        if ids.next_snapshot > self.next_snapshot { self.next_snapshot = ids.next_snapshot; }
+        if ids.next_callback > self.next_callback { self.next_callback = ids.next_callback; }
+        if ids.next_task > self.next_task { self.next_task = ids.next_task; }
+        if ids.next_tid > self.next_tid { self.next_tid = ids.next_tid; }
+        if ids.next_pid > self.next_pid { self.next_pid = ids.next_pid; }
+    }
+
+    fn serial(inout self) -> u64 {
+        self.sequence += 1;
+        return self.sequence;
+    }
+
+    fn process(self, pid: u32) -> usize {
+        for i in 0usize..self.processes.len() {
+            if self.processes.as_slice()[i].pid == pid { return i; }
+        }
+        return NONE;
+    }
+
+    fn live(self, pid: u32) -> bool {
+        let i = self.process(pid);
+        return i != NONE && !self.processes.as_slice()[i].stopped;
+    }
+
+    fn thread(self, tid: u64) -> usize {
+        for i in 0usize..self.threads.len() {
+            if self.threads.at[i].state.tid == tid { return i; }
+        }
+        return NONE;
+    }
+
+    fn object(self, id: u64) -> usize {
+        for i in 0usize..self.objects.len() {
+            if self.objects.as_slice()[i].id == id { return i; }
+        }
+        return NONE;
+    }
+
+    fn find(self, pid: u32, h: u64) -> usize {
+        for i in 0usize..self.aliases.len() {
+            let a = self.aliases.at[i].alias;
+            if a.h == h && a.pid == pid { return i; }
+        }
+        return NONE;
+    }
+
+    fn resolve(self, pid: u32, h: u64, tid: u64) -> Alias {
+        if h == u64.MAX {
+            let i = self.process(pid);
+            if i != NONE {
+                return Alias { pid: pid, h: h, id: self.processes.as_slice()[i].id, access: 0x1fffff, ..default };
+            }
+        } else if h == u64.MAX - 1 {
+            let i = self.thread(tid);
+            if i != NONE && self.threads.at[i].state.pid == pid {
+                return Alias { pid: pid, h: h, id: self.threads.at[i].state.id, access: 0x1fffff, ..default };
+            }
+        } else {
+            let i = self.find(pid, h);
+            if i != NONE { return self.aliases.at[i].alias; }
+        }
+        return Alias { ..default };
+    }
+
+    fn retain(inout self, id: u64) {
+        let i = self.object(id);
+        if i != NONE { self.objects.as_mut_slice()[i].refs += 1; }
+    }
+
+    fn drop_ref(inout self, id: u64) can(Alloc) {
+        let i = self.object(id);
+        if i == NONE { return; }
+        let o = self.objects.as_slice()[i];
+        if o.refs > 1 {
+            self.objects.as_mut_slice()[i].refs -= 1;
+            return;
+        }
+        if o.kind == JOB {
+            self.jobs.retain(|j| { return j.id != id; });
+        }
+        if o.kind == PIPE {
+            let k = self.pipe_index(id);
+            if k != NONE {
+                if let Some(p) = self.pipes.swap_remove(k) { (move p).dispose(); }
+            }
+        }
+        if o.kind == SNAPSHOT {
+            var k = self.rows.len();
+            while k > 0 {
+                k -= 1;
+                if self.rows.at[k].id == id {
+                    if let Some(row) = self.rows.remove(k) { (move row).dispose(); }
+                }
+            }
+        }
+        if o.kind == FILE { self.clear_extents(id, 0, u64.MAX); }
+        if o.kind == EVENT {
+            self.timers.retain(|t| { return t.kind != 0 || t.id != id; });
+        }
+        if o.kind == IOCP { self.retire_queue(id); }
+        let _ = self.objects.swap_remove(i);
+        for k in 0usize..self.names.len() {
+            if self.names.at[k].id == id {
+                if let Some(n) = self.names.swap_remove(k) { (move n).dispose(); }
+                break;
+            }
+        }
+    }
+
+    fn issue(inout self, p: usize, kind: u32) -> u64 {
+        let proc = self.processes.as_slice()[p];
+        if kind == JOB {
+            if self.next_job >= 0x36000000 { return 0; }
+            self.next_job += 4;
+            return self.next_job - 4;
+        }
+        if kind == IOCP {
+            if self.next_cq >= 0x42000000 { return 0; }
+            self.next_cq += 1;
+            return self.next_cq - 1;
+        }
+        if kind == SNAPSHOT {
+            if self.next_snapshot >= 0x54000000 { return 0; }
+            self.next_snapshot += 4;
+            return self.next_snapshot - 4;
+        }
+        if proc.runtime {
+            if kind == PIPE {
+                if self.next_pipe >= 0x52000000 { return 0; }
+                self.next_pipe += 4;
+                return self.next_pipe - 4;
+            }
+            if kind == PROCESS {
+                if self.next_process >= 0x53000000 { return 0; }
+                self.next_process += 4;
+                return self.next_process - 4;
+            }
+            if kind <= THREAD {
+                if self.next_sync >= 0x55000000 { return 0; }
+                self.next_sync += 4;
+                return self.next_sync - 4;
+            }
+        }
+        var n = self.gaps.len();
+        while n > 0 {
+            n -= 1;
+            let g = self.gaps.as_slice()[n];
+            if g.pid == proc.pid {
+                let _ = self.gaps.remove(n);
+                return g.h;
+            }
+        }
+        if proc.top >= 0x35000000 { return 0; }
+        self.processes.as_mut_slice()[p].top += 4;
+        return proc.top;
+    }
+
+    fn bind(inout self, src: Alias) -> WpsResult can(Alloc) {
+        let p = self.process(src.pid);
+        let i = self.object(src.id);
+        if p == NONE || self.processes.as_slice()[p].stopped || i == NONE { return fail(BAD); }
+        try self.aliases.reserve(1) else |e| return fail(OOM);
+        try self.gaps.reserve(self.aliases.len() + 1) else |e| return fail(OOM);
+        let kind = self.objects.as_slice()[i].kind;
+        var a = src;
+        a.h = self.issue(p, kind);
+        if a.h == 0 { return fail(OOM); }
+        a.flags &= 3;
+        try self.aliases.push_or_dispose(Handle { alias: a }) else |e| return fail(OOM);
+        self.retain(a.id);
+        return pair(a.h, a.id);
+    }
+
+    fn install(inout self, o: Object, access: u32, flags: u32) -> WpsResult can(Alloc) {
+        try self.objects.push(o) else |e| return fail(OOM);
+        let r = self.bind(Alias { pid: o.pid, id: o.id, access: access, flags: flags, ..default });
+        if r.error != 0 { let _ = self.objects.pop(); }
+        return r;
+    }
+
+    pub fn process_create(inout self, pid: u32, parent: u32, runtime: bool) -> WpsResult can(Alloc) {
+        if pid == 0 || self.process(pid) != NONE { return fail(ARG); }
+        if parent != 0 && (!self.live(parent) || self.processes.as_slice()[self.process(parent)].deny_children) { return fail(DENIED); }
+        let id = self.serial();
+        try self.processes.reserve(1) else |e| return fail(OOM);
+        try self.objects.push(Object { id: id, pid: pid, kind: PROCESS, refs: 1, ..default }) else |e| return fail(OOM);
+        try self.processes.push(Process { pid: pid, parent: parent, id: id, runtime: runtime,
+                ..default }) else |e| return fail(OOM);
+        if self.primary == 0 { self.primary = pid as u64; }
+        return pair(pid as u64, id);
+    }
+
+    pub fn open_process(inout self, pid: u32, target: u32, mask: u32, flags: u32) -> WpsResult can(Alloc) {
+        let i = self.process(target);
+        if i == NONE { return fail(ARG); }
+        return self.bind(Alias {
+                pid: pid, id: self.processes.as_slice()[i].id, access: rights(PROCESS, mask), flags: flags, ..default
+            });
+    }
+
+    // External objects share the slot allocator but cannot act as native sync objects.
+    pub fn handle_insert(inout self, pid: u32, key: u64, class: u32, access: u32, flags: u32) -> WpsResult can(Alloc) {
+        for i in 0usize..self.objects.len() {
+            let item = self.objects.as_slice()[i];
+            if item.kind == EXTERNAL && item.external_id == key && item.class == class {
+                return self.bind(Alias { pid: pid, id: item.id, access: access, flags: flags, ..default });
+            }
+        }
+        let id = self.serial();
+        return self.install(Object { id: id, pid: pid, kind: EXTERNAL, external_id: key, class: class, ..default },
+            access, flags);
+    }
+
+    pub fn handle_info(self, pid: u32, h: u64, tid: u64) -> WpsResult {
+        let a = self.resolve(pid, h, tid);
+        let i = self.object(a.id);
+        if i == NONE { return fail(BAD); }
+        let o = self.objects.as_slice()[i];
+        let key = if o.kind == EXTERNAL { o.external_id } else { a.id };
+        let class = if o.kind == EXTERNAL { o.class } else { o.kind };
+        return WpsResult { value: key, extra: ((class as u64) << 32) | (a.access as u64), flags: a.flags, ..default };
+    }
+
+    pub fn handle_flags(inout self, pid: u32, h: u64, mask: u32, flags: u32) -> WpsResult {
+        let i = self.find(pid, h);
+        if i == NONE { return fail(BAD); }
+        let old = self.aliases.at[i].alias.flags;
+        let value = (old & ~(mask & 3)) | (flags & mask & 3);
+        self.aliases.at[i].alias.flags = value;
+        return ok(value as u64);
+    }
+
+    pub fn duplicate(inout self, pid: u32, h: u64, dst: u32, tid: u64, mask: u32, inherit: bool,
+        options: u32) -> WpsResult can(Alloc) {
+        var a = self.resolve(pid, h, tid);
+        let i = self.object(a.id);
+        if i == NONE { return fail(BAD); }
+        let close = (options & 1) != 0 && h < u64.MAX - 1;
+        if close && (a.flags & 2) != 0 { return fail(DENIED); }
+        let kind = self.objects.as_slice()[i].kind;
+        let runtime = self.processes.as_slice()[self.process(pid)].runtime;
+        var access = a.access;
+        if (options & 2) == 0 {
+            access = rights(kind, mask);
+            if kind == FILE && (mask & 0x2000000) != 0 { access = rights(FILE, mask & ~0x2000000u32) | a.access; }
+        }
+        var r = fail(ARG);
+        if options <= 3 || kind == EXTERNAL {
+            if !self.live(dst) { r = fail(BAD); }
+            else if kind != EXTERNAL && (access & ~a.access) != 0 { r = fail(DENIED); }
+            else {
+                a.pid = dst;
+                a.access = access;
+                a.flags = if inherit { 1u32 } else { 0u32 };
+                a.cq = 0;
+                a.key = 0;
+                r = self.bind(a);
+            }
+        }
+        if close && (r.error == 0 || runtime) { let _ = self.close(pid, h); }
+        return r;
+    }
+
+    pub fn inherit(inout self, parent: u32, child: u32, filtered: bool, list: Slice[u64]) -> WpsResult can(Alloc) {
+        if parent == child || !self.live(parent) || !self.live(child) { return fail(ARG); }
+        let p = self.process(child);
+        let top = self.processes.as_slice()[p].top;
+        let count = self.aliases.len();
+        var end = top;
+        var n = 0usize;
+        for i in 0usize..count {
+            let a = self.aliases.at[i].alias;
+            if a.pid != parent || (a.flags & 1) == 0 || (filtered && !has(list, a.h)) { continue; }
+            if self.find(child, a.h) != NONE { return fail(183); }
+            if a.h < 0x35000000 && a.h >= end { end = a.h + 4; }
+            n += 1;
+        }
+        try self.aliases.reserve(n) else |e| return fail(OOM);
+        try self.gaps.reserve(count + n + ((end - top) / 4) as usize) else |e| return fail(OOM);
+        for i in 0usize..count {
+            var a = self.aliases.at[i].alias;
+            if a.pid != parent || (a.flags & 1) == 0 || (filtered && !has(list, a.h)) { continue; }
+            a.pid = child;
+            a.cq = 0;
+            a.key = 0;
+            try self.aliases.push_or_dispose(Handle { alias: a }) else |e| return fail(OOM);
+            self.retain(a.id);
+        }
+        var h = top;
+        while h < end {
+            if self.find(child, h) == NONE {
+                try self.gaps.push(Gap { pid: child, h: h }) else |e| return fail(OOM);
+            }
+            h += 4;
+        }
+        self.processes.as_mut_slice()[p].top = end;
+        var j = self.gaps.len();
+        while j > 0 {
+            j -= 1;
+            let g = self.gaps.as_slice()[j];
+            if g.pid == child && self.find(child, g.h) != NONE { let _ = self.gaps.remove(j); }
+        }
+        return ok(n as u64);
+    }
+
+    pub fn close(inout self, pid: u32, h: u64) -> WpsResult can(Alloc) {
+        let index = self.find(pid, h);
+        if index == NONE { return fail(BAD); }
+        let a = self.aliases.at[index].alias;
+        if (a.flags & 2) != 0 { return fail(DENIED); }
+        if h < 0x35000000 && self.live(pid) {
+            try self.gaps.push(Gap { pid: pid, h: h }) else |e| return fail(OOM);
+        }
+        self.completed.retain(|c| { return c.pid != pid || c.h != h; });
+        if let Some(item) = self.aliases.swap_remove(index) { (move item).dispose(); }
+        let pi = self.pipe_index(a.id);
+        if pi != NONE {
+            let _ = self.io_cancel(pid, h, 0, 0);
+            self.pipe_closed(a, pi);
+        }
+        let k = self.job_index(a.id);
+        if k != NONE {
+            let j = self.jobs.as_slice()[k];
+            let last = self.objects.as_slice()[self.object(a.id)].refs == (j.active as usize) + 1;
+            if last && (j.flags & 8192) != 0 { let _ = self.kill_members(a.id, 0); }
+        }
+        let item = self.objects.as_slice()[self.object(a.id)];
+        self.drop_ref(a.id);
+        self.dispatch();
+        if item.kind == EXTERNAL {
+            return WpsResult { value: item.external_id, extra: item.class as u64,
+                flags: if item.refs == 1 { 1u32 } else { 0u32 }, ..default };
+        }
+        return ok(a.id);
+    }
+
+    fn named(self, name: Slice[u8], section: bool) -> u64 {
+        for i in 0usize..self.names.len() {
+            let id = self.names.at[i].id;
+            let kind = self.objects.as_slice()[self.object(id)].kind;
+            if kind != FILE && (kind == SECTION) == section && slice_eq(self.names.at[i].bytes.as_slice(), name) { return id; }
+        }
+        return 0;
+    }
+
+    fn name(inout self, id: u64, bytes: Slice[u8]) -> bool can(Alloc) {
+        if bytes.len() == 0 { return true; }
+        var v = Vec::[u8].new();
+        try v.extend_from_slice(bytes) else |e| {
+            (move v).dispose();
+            return false;
+        }
+        try self.names.push_or_dispose(Name { id: id, bytes: move v }) else |e| return false;
+        return true;
+    }
+
+    pub fn sync_create(inout self, pid: u32, kind: u32, tid: u64, initial: u32, maximum: u32, manual: bool,
+        mask: u32, flags: u32, name: Slice[u8], open: bool) -> WpsResult can(Alloc) {
+        if kind < EVENT || kind > SEM || (open && name.len() == 0) { return fail(ARG); }
+        let access = rights(kind, mask);
+        if access == u32.MAX { return fail(DENIED); }
+        let existing = self.named(name, false);
+        if existing != 0 {
+            if self.objects.as_slice()[self.object(existing)].kind != kind { return fail(BAD); }
+            var r = self.bind(Alias { pid: pid, id: existing, access: access, flags: flags, ..default });
+            if !open && r.error == 0 { r.error = 183; }
+            return r;
+        }
+        if open { return fail(2); }
+        if kind == SEM && (maximum == 0 || maximum > 0x7fffffff || initial > maximum) { return fail(ARG); }
+        if kind == EVENT && initial > 1 { return fail(ARG); }
+        let id = self.serial();
+        var o = Object { id: id, pid: pid, kind: kind, ..default };
+        if kind == EVENT {
+            o.manual = manual;
+            o.signaled = initial != 0;
+        }
+        if kind == SEM {
+            o.count = initial;
+            o.maximum = maximum;
+        }
+        if kind == MUTEX && tid != 0 {
+            o.owner = tid;
+            o.count = 1;
+        }
+        let r = self.install(o, access, flags);
+        if r.error == 0 && !self.name(id, name) {
+            let _ = self.handle_flags(pid, r.value, 2, 0);
+            let _ = self.close(pid, r.value);
+            return fail(OOM);
+        }
+        return r;
+    }
+
+    pub fn sync_state(self, pid: u32, h: u64) -> WpsResult {
+        let i = self.object(self.resolve(pid, h, 0).id);
+        if i == NONE { return fail(BAD); }
+        let o = self.objects.as_slice()[i];
+        return WpsResult {
+            value: if o.signaled { 1u64 } else { o.count as u64 }, extra: o.owner,
+            flags: if o.abandoned { 1u32 } else { 0u32 }, ..default
+        };
+    }
+
+    fn waiter(self, pid: u32, tid: u64) -> usize {
+        for i in 0usize..self.waits.len() {
+            if self.waits.at[i].data.pid == pid && self.waits.at[i].data.tid == tid { return i; }
+        }
+        return NONE;
+    }
+
+    fn wake_thread(inout self, tid: u64) {
+        let i = self.thread(tid);
+        if i != NONE {
+            let stamp = self.serial();
+            self.threads.at[i].state.epoch = stamp;
+            if self.threads.at[i].state.wake == 0 { self.threads.at[i].state.wake = stamp; }
+        }
+    }
+
+    fn grant(inout self, i: usize, r: WpsResult) {
+        let t = self.waits.at[i].data.tid;
+        self.waits.at[i].data.result = r;
+        if self.thread(t) != NONE { self.wake_thread(t); } else {
+            let stamp = self.serial();
+            self.waits.at[i].data.wake = stamp;
+        }
+    }
+
+    fn remove_wait(inout self, i: usize) can(Alloc) {
+        if let Some(w) = self.waits.remove(i) { (move w).dispose(); }
+    }
+
+    pub fn take_wake(inout self) -> WpsResult {
+        var stamp = u64.MAX;
+        var index = NONE;
+        var kind = 0u32;
+        for i in 0usize..self.waits.len() {
+            let w = self.waits.at[i].data.wake;
+            if w != 0 && w < stamp {
+                stamp = w;
+                index = i;
+            }
+        }
+        for i in 0usize..self.threads.len() {
+            let w = self.threads.at[i].state.wake;
+            if w != 0 && w < stamp {
+                stamp = w;
+                index = i;
+                kind = 1;
+            }
+        }
+        for i in 0usize..self.workers.len() {
+            let w = self.workers.as_slice()[i].wake;
+            if w != 0 && w < stamp {
+                stamp = w;
+                index = i;
+                kind = 2;
+            }
+        }
+        if index == NONE { return ok(0); }
+        if kind == 2 {
+            self.workers.as_mut_slice()[index].wake = 0;
+            return WpsResult { value: self.workers.as_slice()[index].slot, flags: 2, extra: stamp, ..default };
+        }
+        if kind == 1 {
+            self.threads.at[index].state.wake = 0;
+            return pair(self.threads.at[index].state.tid, stamp);
+        }
+        self.waits.at[index].data.wake = 0;
+        return pair(self.waits.at[index].data.tid, stamp);
+    }
+    // Validation and acquisition share one critical section. No object changes
+    // until every handle, grant and alias constraint has been checked.
+    fn poll(inout self, w: WaitData) -> WpsResult {
+        var ids = [0usize; 64];
+        var first = NONE;
+        var every = true;
+        for k in 0usize..w.count {
+            if w.handles[k] >= u64.MAX - 1 && !self.processes.as_slice()[self.process(w.pid)].runtime { return invalid(BAD); }
+            let a = self.resolve(w.pid, w.handles[k], w.tid);
+            let i = self.object(a.id);
+            if i == NONE || self.objects.as_slice()[i].kind > PROCESS { return invalid(BAD); }
+            if (a.access & SYNC) == 0 { return invalid(DENIED); }
+            if w.all {
+                for j in 0usize..k {
+                    if ids[j] == i { return invalid(ARG); }
+                }
+            }
+            ids[k] = i;
+            if self.objects.as_slice()[i].ready(w.tid) {
+                if first == NONE { first = k; }
+            } else { every = false; }
+        }
+        if first == NONE || (w.all && !every) { return ok(TIMEOUT); }
+        var code = if w.all { 0u64 } else { first as u64 };
+        for k in 0usize..w.count {
+            if w.all || k == first {
+                if self.objects.as_mut_slice()[ids[k]].take(w.tid) && code < 128 { code = 128 + (k as u64); }
+            }
+        }
+        return ok(code);
+    }
+
+    fn dispatch(inout self) {
+        for i in 0usize..self.waits.len() {
+            let w = self.waits.at[i].data;
+            if w.kind == 0 && w.result.value == TIMEOUT {
+                let r = self.poll(w);
+                if r.value != TIMEOUT { self.grant(i, r); }
+            }
+        }
+        for i in 0usize..self.registrations.len() {
+            let c = self.registrations.at[i].data;
+            if c.active != 0 || c.cancelled || c.done || c.worker == 0 || c.ready { continue; }
+            let j = self.object(c.id);
+            if j != NONE && self.objects.as_slice()[j].ready(c.worker) {
+                let _ = self.objects.as_mut_slice()[j].take(c.worker);
+                self.registrations.at[i].data.ready = true;
+                self.wake_thread(c.worker);
+            }
+        }
+    }
+
+    fn enqueue(inout self, w: WaitData) -> WpsResult can(Alloc) {
+        if self.waiter(w.pid, w.tid) != NONE { return invalid(BUSY); }
+        try self.waits.push_or_dispose(Wait { data: w }) else |e| return invalid(OOM);
+        return pair(TIMEOUT, w.ticket);
+    }
+
+    pub fn wait(inout self, pid: u32, tid: u64, handles: Slice[u64], all: bool, ms: u32,
+        now: u64) -> WpsResult can(Alloc) {
+        if !self.live(pid) { return invalid(BAD); }
+        if tid == 0 || handles.len() == 0 || handles.len() > 64 { return invalid(ARG); }
+        let previous = self.waiter(pid, tid);
+        if previous != NONE {
+            let old = self.waits.at[previous].data;
+            if old.kind != 0 || old.result.value == TIMEOUT { return invalid(BUSY); }
+            self.remove_wait(previous);
+            var same = old.count == handles.len() && old.all == all;
+            if same {
+                for i in 0usize..old.count {
+                    if old.handles[i] != handles[i] {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same { return old.result; }
+        }
+        var w = WaitData {
+            pid: pid, tid: tid, ticket: self.serial(), count: handles.len(), all: all, limit: deadline(now, ms),
+            result: ok(TIMEOUT), ..default
+        };
+        for i in 0usize..handles.len() { w.handles[i] = handles[i]; }
+        let r = self.poll(w);
+        if r.value != TIMEOUT || ms == 0 { return r; }
+        return self.enqueue(w);
+    }
+
+    pub fn finish_wait(inout self, pid: u32, tid: u64, ticket: u64, now: u64, cancel: bool) -> WpsResult can(Alloc) {
+        let i = self.waiter(pid, tid);
+        if i == NONE || self.waits.at[i].data.ticket != ticket { return invalid(BAD); }
+        let w = self.waits.at[i].data;
+        if w.result.value == TIMEOUT && !cancel && now < w.limit { return pair(TIMEOUT, ticket); }
+        if w.result.value == TIMEOUT && w.kind == 2 && !cancel {
+            self.relock(i, true);
+            if self.waits.at[i].data.result.value == TIMEOUT { return pair(TIMEOUT, ticket); }
+        }
+        let r = self.waits.at[i].data.result;
+        self.remove_wait(i);
+        if r.value != TIMEOUT { return r; }
+        if cancel { return invalid(995); }
+        if w.kind == 5 { return fail(258); }
+        if w.kind != 0 { return fail(1460); }
+        return ok(TIMEOUT);
+    }
+
+    fn signal(inout self, id: u64, pulse: bool) {
+        let i = self.object(id);
+        if i == NONE { return; }
+        self.objects.as_mut_slice()[i].signaled = true;
+        self.objects.as_mut_slice()[i].signals += 1;
+        self.dispatch();
+        if pulse {
+            self.objects.as_mut_slice()[i].signaled = false;
+            self.objects.as_mut_slice()[i].resets += 1;
+        }
+    }
+
+    pub fn event(inout self, pid: u32, h: u64, action: u32) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != EVENT { return fail(BAD); }
+        if (a.access & 2) == 0 { return fail(DENIED); }
+        if action > 2 { return fail(ARG); }
+        if action == 0 {
+            self.objects.as_mut_slice()[i].signaled = false;
+            self.objects.as_mut_slice()[i].resets += 1;
+        }
+        else { self.signal(a.id, action == 2); }
+        return ok(1);
+    }
+
+    pub fn release_mutex(inout self, pid: u32, h: u64, tid: u64) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != MUTEX { return fail(BAD); }
+        if (a.access & 1) == 0 { return fail(DENIED); }
+        let o = self.objects.as_slice()[i];
+        if tid == 0 || o.owner != tid { return fail(288); }
+        self.objects.as_mut_slice()[i].count -= 1;
+        if o.count == 1 {
+            self.objects.as_mut_slice()[i].owner = 0;
+            self.dispatch();
+        }
+        return ok(1);
+    }
+
+    pub fn release_semaphore(inout self, pid: u32, h: u64, n: u32) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != SEM { return fail(BAD); }
+        if (a.access & 2) == 0 { return fail(DENIED); }
+        let o = self.objects.as_slice()[i];
+        if n == 0 || n > 0x7fffffff { return fail(ARG); }
+        if n > o.maximum - o.count { return fail(298); }
+        self.objects.as_mut_slice()[i].count += n;
+        self.dispatch();
+        return ok(o.count as u64);
+    }
+
+    fn find_lock(self, pid: u32, va: u64) -> usize {
+        for i in 0usize..self.locks.len() {
+            let l = self.locks.as_slice()[i];
+            if l.pid == pid && l.va == va { return i; }
+        }
+        return NONE;
+    }
+
+    fn take_lock(inout self, k: usize, tid: u64, exclusive: bool, depth: u32) -> bool {
+        let l = self.locks.as_slice()[k];
+        if l.owner != 0 || (exclusive && l.readers != 0) { return false; }
+        if exclusive {
+            self.locks.as_mut_slice()[k].owner = tid;
+            self.locks.as_mut_slice()[k].depth = depth;
+        }
+        else { self.locks.as_mut_slice()[k].readers += 1; }
+        return true;
+    }
+
+    fn queue_word(inout self, pid: u32, tid: u64, kind: u32, key: u64, exclusive: bool, lock: u64, depth: u32,
+        limit: u64) -> WpsResult can(Alloc) {
+        if tid == 0 || key == 0 || !self.live(pid) { return fail(ARG); }
+        let i = self.waiter(pid, tid);
+        if i != NONE {
+            let w = self.waits.at[i].data;
+            if w.kind == kind && w.key == key { return pair(TIMEOUT, w.ticket); }
+            return fail(BUSY);
+        }
+        return self.enqueue(WaitData {
+                pid: pid, tid: tid, kind: kind, key: key, lock: lock, depth: depth, exclusive: exclusive, limit: limit,
+                ticket: self.serial(), result: ok(TIMEOUT), ..default
+            });
+    }
+
+    pub fn srw_acquire(inout self, pid: u32, tid: u64, va: u64, exclusive: bool, block: bool,
+        recursive: bool) -> WpsResult can(Alloc) {
+        if va == 0 || tid == 0 || !self.live(pid) { return fail(ARG); }
+        var k = self.find_lock(pid, va);
+        if k == NONE {
+            k = self.locks.len();
+            try self.locks.push(Lock { pid: pid, va: va, ..default }) else |e| return fail(OOM);
+        }
+        if recursive && exclusive && self.locks.as_slice()[k].owner == tid {
+            if self.locks.as_slice()[k].depth == u32.MAX { return fail(298); }
+            self.locks.as_mut_slice()[k].depth += 1;
+            return ok(1);
+        }
+        if self.take_lock(k, tid, exclusive, 1) { return ok(1); }
+        if !block { return ok(0); }
+        return self.queue_word(pid, tid, 1, va, exclusive, 0, 1, u64.MAX);
+    }
+
+    fn relock(inout self, i: usize, expired: bool) {
+        let w = self.waits.at[i].data;
+        let k = self.find_lock(w.pid, w.lock);
+        if k != NONE && self.take_lock(k, w.tid, w.exclusive, w.depth) {
+            self.grant(i, if expired { fail(1460) } else { ok(1) });
+        } else {
+            self.waits.at[i].data.kind = 1;
+            self.waits.at[i].data.key = w.lock;
+            self.waits.at[i].data.expired = expired;
+            self.waits.at[i].data.limit = u64.MAX;
+        }
+    }
+
+    fn unlock(inout self, k: usize, exclusive: bool) {
+        let l = self.locks.as_slice()[k];
+        if exclusive {
+            self.locks.as_mut_slice()[k].owner = 0;
+            self.locks.as_mut_slice()[k].depth = 0;
+        }
+        else {
+            self.locks.as_mut_slice()[k].readers -= 1;
+            if l.readers > 1 { return; }
+        }
+        for i in 0usize..self.waits.len() {
+            let w = self.waits.at[i].data;
+            if w.kind != 1 || w.pid != l.pid || w.key != l.va || w.result.value != TIMEOUT { continue; }
+            if !self.take_lock(k, w.tid, w.exclusive, w.depth) { break; }
+            self.grant(i, if w.expired { fail(1460) } else { ok(1) });
+            if w.exclusive { break; }
+        }
+    }
+
+    pub fn srw_release(inout self, pid: u32, tid: u64, va: u64, exclusive: bool) -> WpsResult {
+        let k = self.find_lock(pid, va);
+        if k == NONE { return fail(BAD); }
+        let l = self.locks.as_slice()[k];
+        if (exclusive && (l.owner != tid || tid == 0)) || (!exclusive && l.readers == 0) { return fail(288); }
+        if exclusive && l.depth > 1 { self.locks.as_mut_slice()[k].depth -= 1; } else { self.unlock(k, exclusive); }
+        return ok(1);
+    }
+
+    pub fn cv_sleep(inout self, pid: u32, tid: u64, va: u64, lock: u64, exclusive: bool, ms: u32,
+        now: u64) -> WpsResult can(Alloc) {
+        let k = self.find_lock(pid, lock);
+        if k == NONE { return fail(BAD); }
+        let l = self.locks.as_slice()[k];
+        if (exclusive && l.owner != tid) || (!exclusive && l.readers == 0) { return fail(288); }
+        if self.waiter(pid, tid) != NONE { return fail(BUSY); }
+        let r = self.queue_word(pid, tid, 2, va, exclusive, lock, l.depth, deadline(now, ms));
+        if r.error == 0 { self.unlock(k, exclusive); }
+        return r;
+    }
+
+    pub fn address_wait(inout self, pid: u32, tid: u64, va: u64, size: u32, actual: u64, expected: u64, ms: u32,
+        now: u64) -> WpsResult can(Alloc) {
+        if va == 0 || (size != 1 && size != 2 && size != 4 && size != 8) { return ok(1); }
+        if ((actual ^ expected) & (u64.MAX >> (64u32 - size * 8))) != 0 { return ok(1); }
+        if ms == 0 { return fail(1460); }
+        return self.queue_word(pid, tid, 3, va, false, 0, 0, deadline(now, ms));
+    }
+
+    pub fn wake(inout self, pid: u32, kind: u32, va: u64, all: bool) -> WpsResult {
+        if kind < 2 || kind > 4 { return fail(ARG); }
+        var count = 0u64;
+        for i in 0usize..self.waits.len() {
+            let w = self.waits.at[i].data;
+            if w.pid == pid && w.kind == kind && w.key == va && w.result.value == TIMEOUT {
+                if kind == 2 { self.relock(i, false); } else { self.grant(i, ok(1)); }
+                count += 1;
+                if !all { break; }
+            }
+        }
+        return ok(count);
+    }
+
+    pub fn once_begin(inout self, pid: u32, tid: u64, va: u64, raw: u64, flags: u32) -> WpsResult can(Alloc) {
+        if va == 0 || (flags & 3) == 3 { return fail(ARG); }
+        if (raw & 3) == 2 { return pair(0, raw & ~3u64); }
+        if (flags & 1) != 0 { return fail(1168); }
+        if (raw & 3) == 0 || ((raw & 3) == 1 && (flags & 2) != 0) { return pair(1, 1); }
+        if (raw & 3) != 1 { return fail(ARG); }
+        return self.queue_word(pid, tid, 4, va, false, 0, 0, u64.MAX);
+    }
+
+    pub fn once_complete(inout self, pid: u32, va: u64, raw: u64, flags: u32, ctx: u64) -> WpsResult {
+        if va == 0 || (ctx & 3) != 0 || (flags & 6) == 6 || (raw & 3) == 2 || ((flags & 4) != 0 && (raw & 3) != 1) { return fail(ARG); }
+        let r = self.wake(pid, 4, va, true);
+        return pair(if (flags & 4) != 0 { 0u64 } else { ctx | 2 }, r.value);
+    }
+
+    pub fn thread_create(inout self, pid: u32, creator: u32, tid: u64, entry: u64,
+        suspended: bool) -> WpsResult can(Alloc) {
+        if !self.live(pid) || !self.live(creator) || tid == 0 || self.thread(tid) != NONE { return fail(ARG); }
+        try self.threads.reserve(1) else |e| return fail(OOM);
+        let id = self.serial();
+        let r = self.install(Object { id: id, kind: THREAD, pid: creator, tid: tid, ..default }, 0x1fffff, 0);
+        if r.error != 0 { return r; }
+        let state = ThreadState {
+            pid: pid, tid: tid, id: id, rip: entry, start: suspended, suspend: if suspended { 1u32 } else { 0u32 }, epoch: id, ..default
+        };
+        try self.threads.push_or_dispose(ThreadSlot { state: state }) else |e| return fail(OOM);
+        self.retain(id);
+        return pair(r.value, tid);
+    }
+
+    pub fn open_thread(inout self, pid: u32, tid: u64, mask: u32, inherit: bool) -> WpsResult can(Alloc) {
+        let k = self.thread(tid);
+        if k == NONE { return fail(ARG); }
+        let t = self.threads.at[k].state;
+        let access = rights(THREAD, mask);
+        if pid != t.pid || access == u32.MAX { return fail(DENIED); }
+        if !self.processes.as_slice()[self.process(pid)].runtime && (mask & ~0x100840u32) != 0 { return fail(DENIED); }
+        return self.bind(Alias { pid: pid, id: t.id, access: access, flags: if inherit { 1u32 } else { 0u32 }, ..default });
+    }
+
+    pub fn exit_code(self, pid: u32, h: u64, current: u64) -> WpsResult {
+        let a = self.resolve(pid, h, current);
+        let i = self.object(a.id);
+        if i == NONE { return fail(BAD); }
+        let o = self.objects.as_slice()[i];
+        if o.kind == THREAD {
+            if (a.access & 0x840) == 0 { return fail(DENIED); }
+            return pair(o.code as u64, o.tid);
+        }
+        if o.kind != PROCESS { return fail(BAD); }
+        if (a.access & 0x1400) == 0 { return fail(DENIED); }
+        return pair(o.code as u64, o.pid as u64);
+    }
+
+    pub fn suspend(inout self, pid: u32, h: u64, current: u64, resume: bool) -> WpsResult {
+        let a = self.resolve(pid, h, current);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != THREAD { return fail(BAD); }
+        if (a.access & 2) == 0 { return fail(DENIED); }
+        let k = self.thread(self.objects.as_slice()[i].tid);
+        if k == NONE || self.threads.at[k].state.id != a.id { return fail(BAD); }
+        let t = self.threads.at[k].state;
+        if resume {
+            if t.suspend > 0 { self.threads.at[k].state.suspend -= 1; }
+            if t.suspend == 1 {
+                self.threads.at[k].state.start = false;
+                self.wake_thread(t.tid);
+            }
+        } else {
+            if t.suspend >= 127 { return fail(298); }
+            self.threads.at[k].state.suspend += 1;
+        }
+        return pair(t.suspend as u64, t.tid);
+    }
+
+    pub fn thread_bind(inout self, tid: u64, teb: u64, low: u64, high: u64, rsp: u64) -> WpsResult {
+        let k = self.thread(tid);
+        if k == NONE { return fail(BAD); }
+        if low >= high || rsp < low || rsp > high { return fail(ARG); }
+        let t = inout self.threads.at[k].state;
+        t.teb = teb;
+        t.low = low;
+        t.high = high;
+        t.rsp = rsp;
+        t.start = t.suspend != 0;
+        return pair(t.suspend as u64, t.epoch);
+    }
+
+    pub fn thread_snapshot(self, tid: u64, out: MutSlice[u64]) -> WpsResult {
+        let i = self.thread(tid);
+        if i == NONE { return fail(BAD); }
+        let t = self.threads.at[i].state;
+        if out.len() >= 7 {
+            out[0] = t.teb;
+            out[1] = t.low;
+            out[2] = t.high;
+            out[3] = t.rsp;
+            out[4] = t.rip;
+            out[5] = t.priority as u64;
+            out[6] = t.affinity;
+        }
+        var bits = 0u32;
+        if t.cancelled { bits |= 1; }
+        if t.parked { bits |= 2; }
+        if t.start { bits |= 4; }
+        return WpsResult { value: t.suspend as u64, extra: t.epoch, flags: bits, ..default };
+    }
+
+    pub fn thread_policy(inout self, pid: u32, h: u64, current: u64, priority: u32, mask: u64,
+        available: u64) -> WpsResult {
+        let a = self.resolve(pid, h, current);
+        let i = self.object(a.id);
+        if i == NONE { return fail(BAD); }
+        if (a.access & 0x420) == 0 { return fail(DENIED); }
+        let t = self.thread(self.objects.as_slice()[i].tid);
+        if t == NONE || self.threads.at[t].state.id != a.id { return fail(BAD); }
+        if mask != 0 && (mask & available) == 0 { return fail(ARG); }
+        let old = self.threads.at[t].state;
+        self.threads.at[t].state.priority = priority;
+        if mask != 0 { self.threads.at[t].state.affinity = mask & available; }
+        return pair(old.priority as u64, if old.affinity == 0 { available } else { old.affinity });
+    }
+
+    pub fn park(inout self, tid: u64, observed: u64, rsp: u64, enter: bool) -> WpsResult {
+        let i = self.thread(tid);
+        if i == NONE { return fail(BAD); }
+        let t = inout self.threads.at[i].state;
+        if rsp >= t.low && rsp < t.high { t.rsp = rsp; }
+        t.parked = enter && !t.cancelled && t.epoch == observed;
+        if t.cancelled { return fail(995); }
+        return pair(if t.parked { 1u64 } else { 0u64 }, t.epoch);
+    }
+
+    pub fn live_threads(self, pid: u32) -> WpsResult {
+        var n = 0u64;
+        for i in 0usize..self.threads.len() {
+            if self.threads.at[i].state.pid == pid { n += 1; }
+        }
+        return ok(n);
+    }
+
+    pub fn worker_submit(inout self, creator: u32, pid: u32, home: u32, entry: u64, arg: u64, requested: u64,
+        flags: u32, main: bool) -> WpsResult can(Alloc) {
+        if entry == 0 { return fail(ARG); }
+        let stack = if requested <= 2097152 { 2097152u64 } else if requested >= 16777216 { 16777216u64 } else { (requested + 4095) & ~4095u64 };
+        try self.workers.reserve(1) else |e| return fail(OOM);
+        while self.thread(self.next_tid) != NONE { self.next_tid += 1; }
+        let tid = self.next_tid;
+        self.next_tid += 1;
+        let budget = self.charge_reserve(pid, 1, tid, stack);
+        if budget.error != 0 { return budget; }
+        let r = self.thread_create(pid, creator, tid, entry, (flags & 4) != 0);
+        let _ = self.charge_publish(pid, budget.value, tid, r.error == 0);
+        if r.error != 0 { return r; }
+        var job = Worker {
+            slot: self.serial(), home: home, pid: pid, tid: tid, entry: entry, arg: arg, stack: stack, main: main, ..default
+        };
+        if !main && stack == 2097152 {
+            var n = self.workers.len();
+            while n > 0 {
+                n -= 1;
+                let old = self.workers.as_slice()[n];
+                if old.idle && old.home == home {
+                    job.slot = old.slot;
+                    job.recycled = true;
+                    job.wake = self.serial();
+                    self.workers.as_mut_slice()[n] = job;
+                    return WpsResult { value: r.value, extra: tid, flags: 1, ..default };
+                }
+            }
+        }
+        try self.workers.push(job) else |e| return fail(OOM);
+        return r;
+    }
+
+    pub fn worker_claim(inout self, home: u32, slot: u64, out: MutSlice[u64]) -> WpsResult {
+        if out.len() < 6 { return fail(122); }
+        for i in 0usize..self.workers.len() {
+            let j = self.workers.as_slice()[i];
+            if !j.ready || j.home != home || (slot != 0 && slot != j.slot) || (slot == 0 && j.recycled) { continue; }
+            self.workers.as_mut_slice()[i].ready = false;
+            self.workers.as_mut_slice()[i].wake = 0;
+            out[0] = j.pid as u64;
+            out[1] = j.entry;
+            out[2] = j.arg;
+            out[3] = j.stack;
+            out[4] = self.processes.as_slice()[self.process(j.pid)].peb;
+            out[5] = if j.main { 1u64 } else { 0u64 };
+            return pair(j.tid, j.slot);
+        }
+        return ok(0);
+    }
+
+    fn callback_index(self, pid: u32, h: u64) -> usize {
+        for i in 0usize..self.registrations.len() {
+            let c = self.registrations.at[i].data;
+            if c.pid == pid && c.h == h { return i; }
+        }
+        return NONE;
+    }
+
+    fn forget_callback(inout self, k: usize) can(Alloc) {
+        let c = self.registrations.at[k].data;
+        if let Some(item) = self.registrations.remove(k) { (move item).dispose(); }
+        self.drop_ref(c.id);
+        if c.completion != 0 {
+            self.signal(c.completion, false);
+            self.drop_ref(c.completion);
+        }
+        if c.join != 0 {
+            let w = self.waiter(c.pid, c.join);
+            if w != NONE && self.waits.at[w].data.kind == 6 && self.waits.at[w].data.key == c.h {
+                self.grant(w, ok(1));
+            }
+        }
+    }
+
+    pub fn register_wait(inout self, pid: u32, h: u64, cb: u64, ctx: u64, ms: u32, flags: u32,
+        now: u64) -> WpsResult can(Alloc) {
+        if cb == 0 { return fail(ARG); }
+        if (flags & ~29u32) != 0 { return fail(50); }
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE { return fail(BAD); }
+        let kind = self.objects.as_slice()[i].kind;
+        if (a.access & SYNC) == 0 { return fail(DENIED); }
+        if kind != EVENT && kind != THREAD && kind != SEM && kind != PROCESS { return fail(BAD); }
+        let id = self.next_callback;
+        self.next_callback += 1;
+        let c = Callback {
+            pid: pid, h: id, id: a.id, cb: cb, ctx: ctx, ms: ms, due: deadline(now, ms), once: (flags & 8) != 0, ..default
+        };
+        try self.registrations.push_or_dispose(Registration { data: c }) else |e| return fail(OOM);
+        self.retain(a.id);
+        return pair(id, c.due);
+    }
+
+    pub fn wait_callback(inout self, pid: u32, h: u64, tid: u64, now: u64) -> WpsResult {
+        let k = self.callback_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let c = self.registrations.at[k].data;
+        if c.done || c.cancelled { return fail(995); }
+        if tid == 0 || c.active != 0 || (c.worker != 0 && c.worker != tid) { return fail(BUSY); }
+        self.registrations.at[k].data.worker = tid;
+        self.dispatch();
+        let ready = self.registrations.at[k].data.ready;
+        if !ready && now < c.due { return pair(TIMEOUT, c.due); }
+        self.registrations.at[k].data.active = tid;
+        self.registrations.at[k].data.ready = false;
+        return WpsResult { value: c.cb, extra: c.ctx, flags: if ready { 0u32 } else { 1u32 }, ..default };
+    }
+
+    pub fn callback_done(inout self, pid: u32, h: u64, tid: u64, now: u64) -> WpsResult can(Alloc) {
+        let k = self.callback_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let c = self.registrations.at[k].data;
+        if tid == 0 || c.active != tid { return fail(BAD); }
+        if c.cancelled {
+            self.forget_callback(k);
+            return ok(0);
+        }
+        self.registrations.at[k].data.active = 0;
+        self.registrations.at[k].data.done = c.once;
+        self.registrations.at[k].data.due = deadline(now, c.ms);
+        return ok(if c.once { 0u64 } else { 1u64 });
+    }
+
+    pub fn unregister_wait(inout self, pid: u32, h: u64, tid: u64, completion: u64) -> WpsResult can(Alloc) {
+        let k = self.callback_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let c = self.registrations.at[k].data;
+        if c.cancelled { return fail(BAD); }
+        if completion == u64.MAX && c.active != 0 && c.active == tid { return fail(1131); }
+        if completion != 0 && completion != u64.MAX {
+            let a = self.resolve(pid, completion, tid);
+            let i = self.object(a.id);
+            if i == NONE || self.objects.as_slice()[i].kind != EVENT { return fail(BAD); }
+            if (a.access & 2) == 0 { return fail(DENIED); }
+            self.retain(a.id);
+            self.registrations.at[k].data.completion = a.id;
+        }
+        var joined = ok(1);
+        if completion == u64.MAX && c.active != 0 {
+            joined = self.queue_word(pid, tid, 6, h, false, 0, 0, u64.MAX);
+            if joined.error != 0 { return joined; }
+        }
+        self.registrations.at[k].data.cancelled = true;
+        self.wake_thread(c.worker);
+        if c.active == 0 {
+            self.forget_callback(k);
+            return ok(1);
+        }
+        if completion == u64.MAX {
+            self.registrations.at[k].data.join = tid;
+            return joined;
+        }
+        return fail(PENDING);
+    }
+
+    pub fn thread_exit(inout self, tid: u64, code: u32) -> WpsResult can(Alloc) {
+        let k = self.thread(tid);
+        if k == NONE { return fail(BAD); }
+        let t = self.threads.at[k].state;
+        let retired = self.io_retire(t.pid, tid);
+        if retired.error != 0 { return retired; }
+        let _ = self.charge_release(t.pid, 1, tid, 0);
+        let w = self.waiter(t.pid, tid);
+        if w != NONE { self.remove_wait(w); }
+        if let Some(slot) = self.threads.swap_remove(k) { (move slot).dispose(); }
+        var ci = self.registrations.len();
+        while ci > 0 {
+            ci -= 1;
+            if self.registrations.at[ci].data.worker == tid { self.forget_callback(ci); }
+        }
+        for i in 0usize..self.objects.len() {
+            let o = inout self.objects.as_mut_slice()[i];
+            if o.id == t.id {
+                o.code = code;
+                o.signaled = true;
+            }
+            if o.kind == MUTEX && o.owner == tid {
+                o.owner = 0;
+                o.count = 0;
+                o.abandoned = true;
+            }
+        }
+        self.dispatch();
+        self.drop_ref(t.id);
+        var recycled = 0u64;
+        for i in 0usize..self.workers.len() {
+            let j = self.workers.as_slice()[i];
+            if j.tid != tid { continue; }
+            if !j.ready && !j.main && j.stack == 2097152 && self.live(t.pid) {
+                recycled = j.slot;
+                self.workers.as_mut_slice()[i] = Worker {
+                    slot: j.slot, home: j.home, tid: 0, pid: 0, entry: 0, arg: 0, stack: j.stack, main: false, idle: true,
+                    ready: false, ..default
+                };
+            } else { let _ = self.workers.remove(i); }
+            if j.main && self.live(t.pid) { let _ = self.process_exit(t.pid, code); }
+            break;
+        }
+        if !self.live(t.pid) && self.live_threads(t.pid).value == 0 { self.cleanup(t.pid); }
+        return pair(t.pid as u64, recycled);
+    }
+
+    pub fn process_exit(inout self, pid: u32, code: u32) -> WpsResult can(Alloc) {
+        if !self.live(pid) { return fail(BAD); }
+        let p = self.process(pid);
+        self.processes.as_mut_slice()[p].stopped = true;
+        let id = self.processes.as_slice()[p].id;
+        self.objects.as_mut_slice()[self.object(id)].code = code;
+        for i in 0usize..self.threads.len() {
+            let t = self.threads.at[i].state;
+            if t.pid == pid {
+                self.threads.at[i].state.cancelled = true;
+                self.wake_thread(t.tid);
+            }
+        }
+        let n = self.live_threads(pid).value;
+        if n == 0 { self.cleanup(pid); }
+        return ok(n);
+    }
+
+    fn cleanup(inout self, pid: u32) can(Alloc) {
+        let p = self.process(pid);
+        if p == NONE || self.processes.as_slice()[p].cleaned { return; }
+        for i in 0usize..self.requests.len() {
+            let req = self.requests.at[i].data;
+            if req.a.pid == pid && req.claimed { return; }
+        }
+        self.foreign.retain(|a| { return a.pid != pid; });
+        self.completed.retain(|c| { return c.pid != pid; });
+        self.processes.as_mut_slice()[p].cleaned = true;
+        var vi = self.views.len();
+        while vi > 0 {
+            vi -= 1;
+            let v = self.views.as_slice()[vi];
+            if v.pid == pid {
+                let _ = self.views.swap_remove(vi);
+                self.drop_ref(v.id);
+            }
+        }
+        let img = self.image_index(pid);
+        if img != NONE {
+            if let Some(item) = self.images.swap_remove(img) { (move item).dispose(); }
+        }
+        var tk = 0usize;
+        while tk < self.timers.len() {
+            let t = self.timers.as_slice()[tk];
+            if t.pid == pid && t.kind != 0 {
+                let _ = self.timers.swap_remove(tk);
+                self.drop_ref(t.target);
+                tk = 0;
+            } else { tk += 1; }
+        }
+        self.job_leave(pid);
+        var n = self.waits.len();
+        while n > 0 {
+            n -= 1;
+            if self.waits.at[n].data.pid == pid { self.remove_wait(n); }
+        }
+        n = self.requests.len();
+        while n > 0 {
+            n -= 1;
+            if self.requests.at[n].data.a.pid == pid && !self.requests.at[n].data.claimed { self.discard(n); }
+        }
+        n = self.registrations.len();
+        while n > 0 {
+            n -= 1;
+            if self.registrations.at[n].data.pid == pid { self.forget_callback(n); }
+        }
+        n = self.aliases.len();
+        while n > 0 {
+            if n > self.aliases.len() {
+                n = self.aliases.len();
+                continue;
+            }
+            n -= 1;
+            let a = self.aliases.at[n].alias;
+            if a.pid == pid {
+                self.aliases.at[n].alias.flags = 0;
+                let _ = self.close(pid, a.h);
+            }
+        }
+        self.gaps.retain(|g| { return g.pid != pid; });
+        self.locks.retain(|l| { return l.pid != pid; });
+        self.signal(self.processes.as_slice()[p].id, false);
+    }
+
+    pub fn reap(inout self, pid: u32) -> WpsResult can(Alloc) {
+        let p = self.process(pid);
+        if p == NONE { return fail(BAD); }
+        let proc = self.processes.as_slice()[p];
+        let o = self.objects.as_slice()[self.object(proc.id)];
+        for j in 0usize..self.requests.len() {
+            if self.requests.at[j].data.a.pid == pid { return fail(BUSY); }
+        }
+        if !proc.cleaned || o.refs != 1 { return fail(BUSY); }
+        self.cpus.retain(|c| { return c.pid != pid; });
+        for i in 0usize..self.slices.len() {
+            let v = self.slices.as_slice()[i];
+            if v.pid == pid { let _ = self.va_release(pid, v.generation); }
+        }
+        var n = self.metadata.len();
+        while n > 0 {
+            n -= 1;
+            if self.metadata.at[n].pid == pid {
+                if let Some(item) = self.metadata.swap_remove(n) { (move item).dispose(); }
+            }
+        }
+        self.drop_ref(o.id);
+        let _ = self.processes.remove(p);
+        if self.primary == pid as u64 { self.primary = 0; }
+        return ok(o.code as u64);
+    }
+
+    fn typed(self, pid: u32, h: u64, kind: u32) -> u64 {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i != NONE && self.objects.as_slice()[i].kind == kind { return a.id; }
+        return 0;
+    }
+
+    pub fn cq_create(inout self, pid: u32, h: u64, existing: u64, key: u64, concurrency: u32) -> WpsResult can(Alloc) {
+        let f = self.find(pid, h);
+        if !self.live(pid) { return fail(BAD); }
+        if h != u64.MAX {
+            if f == NONE {
+                if self.external(pid, h) != NONE { return fail(ARG); }
+                try self.foreign.reserve(1) else |e| return fail(OOM);
+            } else if self.aliases.at[f].alias.cq != 0 { return fail(ARG); }
+        }
+        var q = existing;
+        var id = self.typed(pid, q, IOCP);
+        if existing == 0 {
+            id = self.serial();
+            let r = self.install(Object { pid: pid, id: id, kind: IOCP, maximum: concurrency, ..default }, 0x1f0003, 0);
+            if r.error != 0 { return r; }
+            q = r.value;
+        } else if id == 0 { return fail(BAD); }
+        if f != NONE {
+            self.aliases.at[f].alias.cq = id;
+            self.aliases.at[f].alias.key = key;
+        }
+        else if h != u64.MAX {
+            try self.foreign.push(Alias { pid: pid, h: h, cq: id, key: key, ..default }) else |e| return fail(OOM);
+        }
+        return pair(q, id);
+    }
+
+    fn post(inout self, p: Packet) -> bool can(Alloc) {
+        let k = self.object(p.id);
+        if k == NONE { return false; }
+        try self.packets.push(p) else |e| return false;
+        self.objects.as_mut_slice()[k].signaled = true;
+        for j in 0usize..self.waits.len() {
+            let w = self.waits.at[j].data;
+            if w.kind == 5 && w.key == p.id && w.result.value == TIMEOUT {
+                self.grant(j, ok(1));
+                break;
+            }
+        }
+        return true;
+    }
+
+    pub fn cq_post(inout self, pid: u32, h: u64, n: u32, key: u64, over: u64, error: u32) -> WpsResult can(Alloc) {
+        let id = self.typed(pid, h, IOCP);
+        if id == 0 { return fail(BAD); }
+        if !self.post(Packet { id: id, n: n, key: key, over: over, error: error }) { return fail(OOM); }
+        return ok(1);
+    }
+
+    pub fn cq_get(inout self, pid: u32, h: u64, tid: u64, ms: u32, now: u64) -> WpsResult can(Alloc) {
+        let id = self.typed(pid, h, IOCP);
+        if id == 0 { return fail(BAD); }
+        for i in 0usize..self.packets.len() {
+            let p = self.packets.as_slice()[i];
+            if p.id != id { continue; }
+            let _ = self.packets.remove(i);
+            var more = false;
+            for j in i..self.packets.len() {
+                if self.packets.as_slice()[j].id == id {
+                    more = true;
+                    break;
+                }
+            }
+            self.objects.as_mut_slice()[self.object(id)].signaled = more;
+            return WpsResult { value: p.key, extra: p.over, error: p.error, flags: p.n };
+        }
+        if ms == 0 { return fail(258); }
+        var r = self.queue_word(pid, tid, 5, id, false, 0, 0, deadline(now, ms));
+        if r.error == 0 { r.error = PENDING; }
+        return r;
+    }
+
+    pub fn io_modes(inout self, pid: u32, h: u64, modes: u32) -> WpsResult {
+        if modes > 3 { return fail(ARG); }
+        let i = self.find(pid, h);
+        if i == NONE {
+            let f = self.external(pid, h);
+            if f == NONE { return fail(BAD); }
+            self.foreign.as_mut_slice()[f].modes |= modes;
+            return ok(1);
+        }
+        self.aliases.at[i].alias.modes |= modes;
+        return ok(1);
+    }
+
+    fn request(self, pid: u32, ticket: u64) -> usize {
+        for i in 0usize..self.requests.len() {
+            let r = self.requests.at[i].data;
+            if r.a.pid == pid && r.ticket == ticket { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn io_begin(inout self, pid: u32, tid: u64, h: u64, over: u64, event: u64,
+        writable: bool) -> WpsResult can(Alloc) {
+        if !writable || over < 65536 || over > u64.MAX - 32 { return fail(ARG); }
+        if !self.live(pid) { return fail(BAD); }
+        for i in 0usize..self.requests.len() {
+            let req = self.requests.at[i].data;
+            if req.a.pid == pid && req.over == over { return fail(ARG); }
+        }
+        var a = self.resolve(pid, h, tid);
+        if a.id == 0 {
+            let f = self.external(pid, h);
+            a = if f == NONE { Alias { pid: pid, h: h, ..default } } else { self.foreign.as_slice()[f] };
+        }
+        try self.completed.reserve(self.requests.len() + 1) else |e| return fail(OOM);
+        let eh = event & ~1u64;
+        let eid = self.typed(pid, eh, EVENT);
+        if eh != 0 && (eid == 0 || (self.resolve(pid, eh, tid).access & 2) == 0) { return fail(BAD); }
+        let id = self.serial();
+        let r = Io { a: a, tid: tid, ticket: id, over: over, event: eid, quiet: (event & 1) != 0, ..default };
+        try self.requests.push_or_dispose(Request { data: r, bytes: Vec::[u8].new() }) else |e| return fail(OOM);
+        self.completed.retain(|c| { return c.pid != pid || c.over != over; });
+        if eid != 0 {
+            self.retain(eid);
+            let _ = self.event(pid, eh, 0);
+        }
+        return pair(id, 259);
+    }
+
+    fn io_ready(inout self, i: usize, error: u32, n: usize, immediate: bool) {
+        let r = self.requests.at[i].data;
+        self.requests.at[i].data.ready = true;
+        self.requests.at[i].data.done = n;
+        self.requests.at[i].data.error = error;
+        self.requests.at[i].data.immediate = immediate;
+        if !immediate { self.wake_thread(r.tid); }
+    }
+
+    pub fn io_finish(inout self, pid: u32, ticket: u64, error: u32, n: u32, immediate: bool) -> WpsResult {
+        let i = self.request(pid, ticket);
+        if i == NONE { return fail(BAD); }
+        let r = self.requests.at[i].data;
+        if r.ready || r.op != 0 { return fail(ARG); }
+        self.io_ready(i, error, if error == 0 { n as usize } else { 0usize }, immediate);
+        return pair(status(error, false), self.requests.at[i].data.done as u64);
+    }
+
+    pub fn io_next(self, pid: u32, tid: u64) -> WpsResult {
+        for i in 0usize..self.requests.len() {
+            let r = self.requests.at[i].data;
+            if r.a.pid == pid && (tid == 0 || r.tid == tid) && r.ready && !r.claimed { return pair(r.ticket, r.over); }
+        }
+        return ok(0);
+    }
+
+    pub fn io_claim(inout self, pid: u32, ticket: u64, out: MutSlice[u8], addresses: MutSlice[u64]) -> WpsResult {
+        let i = self.request(pid, ticket);
+        if i == NONE { return fail(BAD); }
+        let r = self.requests.at[i].data;
+        if !r.ready { return fail(996); }
+        if r.claimed { return fail(BUSY); }
+        if r.op == 1 {
+            if out.len() < r.done {
+                return WpsResult { value: r.done as u64, error: 122, ..default };
+            }
+            for j in 0usize..r.done { out[j] = self.requests.at[i].bytes.as_slice()[j]; }
+        }
+        if addresses.len() >= 2 {
+            addresses[0] = r.over;
+            addresses[1] = r.dest;
+        }
+        self.requests.at[i].data.claimed = true;
+        return WpsResult { value: status(r.error, r.op != 0), extra: r.done as u64, flags: r.error, ..default };
+    }
+
+    fn discard(inout self, i: usize) can(Alloc) {
+        let e = self.requests.at[i].data.event;
+        if let Some(req) = self.requests.remove(i) { (move req).dispose(); }
+        if e != 0 { self.drop_ref(e); }
+    }
+    // Guest status and byte count become visible before any notification.
+    pub fn io_publish(inout self, pid: u32, ticket: u64, written: bool) -> WpsResult can(Alloc) {
+        let i = self.request(pid, ticket);
+        if i == NONE { return fail(BAD); }
+        let r = self.requests.at[i].data;
+        if !r.claimed { return fail(ARG); }
+        if written && !(r.immediate && r.error != 0) {
+            if !r.quiet && !(r.immediate && (r.a.modes & 1) != 0) && self.object(r.a.cq) != NONE {
+                if !self.post(Packet { id: r.a.cq, key: r.a.key, over: r.over, n: r.done as u32,
+                        error: r.error }) { return fail(OOM); }
+            }
+            if r.event != 0 { self.signal(r.event, false); }
+        }
+        if written && self.live(pid) && self.resolve(pid, r.a.h, 0).id == r.a.id {
+            try self.completed.push(Completed { pid: pid, h: r.a.h, over: r.over, n: r.done as u64,
+                    error: r.error }) else |e| return fail(OOM);
+        }
+        self.discard(i);
+        if !self.live(pid) && self.live_threads(pid).value == 0 { self.cleanup(pid); }
+        return ok(1);
+    }
+
+    pub fn io_cancel(inout self, pid: u32, h: u64, tid: u64, over: u64) -> WpsResult can(Alloc) {
+        var count = 0u64;
+        for i in 0usize..self.requests.len() {
+            let r = self.requests.at[i].data;
+            if !r.ready && r.a.pid == pid && r.a.h == h && (tid == 0 || tid == r.tid) && (over == 0 || over == r.over) {
+                self.io_ready(i, 995, 0, false);
+                count += 1;
+            }
+        }
+        if count == 0 && (tid == 0 || over != 0) { return fail(1168); }
+        self.pump(0);
+        return ok(count);
+    }
+
+    fn retire_queue(inout self, id: u64) {
+        self.foreign.retain(|a| { return a.cq != id; });
+        self.packets.retain(|p| { return p.id != id; });
+        for j in 0usize..self.waits.len() {
+            let w = self.waits.at[j].data;
+            if w.kind == 5 && w.key == id && w.result.value == TIMEOUT { self.grant(j, fail(735)); }
+        }
+        for j in 0usize..self.aliases.len() {
+            if self.aliases.at[j].alias.cq == id { self.aliases.at[j].alias.cq = 0; }
+        }
+    }
+
+    pub fn address_recheck(inout self, pid: u32, tid: u64, ticket: u64, unchanged: bool) -> WpsResult {
+        let i = self.waiter(pid, tid);
+        if i == NONE { return fail(BAD); }
+        let w = self.waits.at[i].data;
+        if w.ticket != ticket || (w.kind != 3 && w.kind != 4) { return fail(BAD); }
+        if !unchanged && w.result.value == TIMEOUT { self.grant(i, ok(1)); }
+        return self.waits.at[i].data.result;
+    }
+
+    fn job_index(self, id: u64) -> usize {
+        for i in 0usize..self.jobs.len() {
+            if self.jobs.as_slice()[i].id == id { return i; }
+        }
+        return NONE;
+    }
+
+    fn member(self, id: u64, pid: u32) -> bool {
+        for i in 0usize..self.members.len() {
+            let m = self.members.as_slice()[i];
+            if m.pid == pid && (id == 0 || id == m.id) { return true; }
+        }
+        return false;
+    }
+
+    fn notice(inout self, j: Job, code: u32, pid: u32) can(Alloc) {
+        if j.cq != 0 {
+            let _ = self.post(Packet { id: j.cq, key: j.key, n: code, over: pid as u64, ..default });
+        }
+    }
+
+    pub fn job_create(inout self, pid: u32) -> WpsResult can(Alloc) {
+        try self.jobs.reserve(1) else |e| return fail(OOM);
+        let id = self.serial();
+        let r = self.install(Object { pid: pid, id: id, kind: JOB, ..default }, 0x1f003f, 0);
+        if r.error == 0 {
+            try self.jobs.push(Job { id: id, ..default }) else |e| return fail(OOM);
+        }
+        return r;
+    }
+
+    pub fn job_limits(inout self, pid: u32, h: u64, flags: u32, limit: u32, per: u64, total: u64) -> WpsResult {
+        let i = self.job_index(self.typed(pid, h, JOB));
+        if i == NONE { return fail(BAD); }
+        var j = self.jobs.as_slice()[i];
+        let valid = if self.processes.as_slice()[self.process(pid)].runtime { 0x2708u32 } else { 0x2508u32 };
+        if (flags & ~valid) != 0 { return fail(50); }
+        if ((flags & 8) != 0 && (limit == 0 || limit < j.active)) || ((flags & 256) != 0 && per == 0) || ((flags & 512) != 0 && total == 0) { return fail(ARG); }
+        let p = if (flags & 256) != 0 { per } else { 0u64 };
+        let t = if (flags & 512) != 0 { total } else { 0u64 };
+        if j.active != 0 && (p != j.per || t != j.total) { return fail(50); }
+        j.flags = flags;
+        j.limit = if (flags & 8) != 0 { limit } else { 0u32 };
+        j.per = p;
+        j.total = t;
+        self.jobs.as_mut_slice()[i] = j;
+        return ok(1);
+    }
+
+    pub fn job_query(self, pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult {
+        let i = self.job_index(self.typed(pid, h, JOB));
+        if i == NONE { return fail(BAD); }
+        let j = self.jobs.as_slice()[i];
+        if out.len() >= 6 {
+            out[0] = j.per;
+            out[1] = j.total;
+            out[2] = j.used;
+            out[3] = j.peak;
+            out[4] = j.high;
+            out[5] = j.ever;
+        }
+        return WpsResult { value: j.active as u64, extra: j.limit as u64, flags: j.flags, ..default };
+    }
+
+    pub fn job_contains(self, pid: u32, h: u64, target: u32) -> WpsResult {
+        let id = self.typed(pid, h, JOB);
+        if id == 0 && h != 0 { return fail(BAD); }
+        return ok(if self.member(id, target) { 1u64 } else { 0u64 });
+    }
+
+    pub fn job_associate(inout self, pid: u32, h: u64, cq: u64, key: u64) -> WpsResult can(Alloc) {
+        let i = self.job_index(self.typed(pid, h, JOB));
+        let id = self.typed(pid, cq, IOCP);
+        if i == NONE || id == 0 { return fail(BAD); }
+        var j = self.jobs.as_slice()[i];
+        if j.cq != 0 { return fail(ARG); }
+        try self.packets.reserve(j.active as usize) else |e| return fail(OOM);
+        j.cq = id;
+        j.key = key;
+        self.jobs.as_mut_slice()[i] = j;
+        for k in 0usize..self.members.len() {
+            let m = self.members.as_slice()[k];
+            if m.id == j.id { self.notice(j, 6, m.pid); }
+        }
+        return ok(1);
+    }
+
+    fn selected(self, owner: u32, id: u64, inherit: bool, handles: Slice[u64]) -> bool {
+        if inherit && self.member(id, owner) { return true; }
+        for i in 0usize..handles.len() {
+            if self.typed(owner, handles[i], JOB) == id { return true; }
+        }
+        return false;
+    }
+
+    pub fn job_join(inout self, owner: u32, pid: u32, inherit: bool, handles: Slice[u64]) -> WpsResult can(Alloc) {
+        if !self.live(pid) { return fail(BAD); }
+        for i in 0usize..handles.len() {
+            let id = self.typed(owner, handles[i], JOB);
+            let k = self.job_index(id);
+            if k == NONE { return fail(BAD); }
+            let j = self.jobs.as_slice()[k];
+            if !inherit && (j.per != 0 || j.total != 0) { return fail(50); }
+            if self.member(id, pid) || self.selected(owner, id, false, handles[..i]) { return fail(DENIED); }
+        }
+        var n = 0usize;
+        for i in 0usize..self.jobs.len() {
+            let j = self.jobs.as_slice()[i];
+            if !self.selected(owner, j.id, inherit, handles) { continue; }
+            if j.limit != 0 && j.active >= j.limit { return fail(DENIED); }
+            let used = self.charged(pid);
+            if used > u64.MAX - j.used || (j.total != 0 && used + j.used > j.total) || (j.per != 0 && used > j.per) { return fail(OOM); } n += 1;
+        }
+        try self.members.reserve(n) else |e| return fail(OOM);
+        try self.packets.reserve(n) else |e| return fail(OOM);
+        for i in 0usize..self.jobs.len() {
+            let j = self.jobs.as_slice()[i];
+            if self.selected(owner, j.id, inherit, handles) && !self.member(j.id, pid) {
+                try self.members.push(Member { id: j.id, pid: pid }) else |e| return fail(OOM);
+                var k = self.members.len() - 1;
+                while k > 0 && self.members.as_slice()[k - 1].pid > pid {
+                    self.members.as_mut_slice()[k] = self.members.as_slice()[k - 1];
+                    k -= 1;
+                }
+                self.members.as_mut_slice()[k] = Member { id: j.id, pid: pid };
+                self.jobs.as_mut_slice()[i].active += 1;
+                self.jobs.as_mut_slice()[i].ever += 1;
+                let used = self.charged(pid);
+                self.add_usage(i, used, used);
+                self.retain(j.id);
+                self.notice(j, 6, pid);
+            }
+        }
+        return ok(n as u64);
+    }
+
+    pub fn job_members(self, pid: u32, h: u64, out: MutSlice[u32]) -> WpsResult {
+        let id = self.typed(pid, h, JOB);
+        if id == 0 { return fail(BAD); }
+        var n = 0usize;
+        for i in 0usize..self.members.len() {
+            let m = self.members.as_slice()[i];
+            if m.id == id {
+                if n < out.len() { out[n] = m.pid; } n += 1;
+            }
+        }
+        return pair(n as u64, min(n, out.len()) as u64);
+    }
+
+    fn kill_members(inout self, id: u64, code: u32) -> u64 can(Alloc) {
+        var count = 0u64;
+        loop {
+            var target = 0u32;
+            for i in 0usize..self.members.len() {
+                let m = self.members.as_slice()[i];
+                if m.id == id && self.live(m.pid) {
+                    target = m.pid;
+                    break;
+                }
+            }
+            if target == 0 { break; }
+            let _ = self.process_exit(target, code);
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn job_terminate(inout self, pid: u32, h: u64, code: u32) -> WpsResult can(Alloc) {
+        let id = self.typed(pid, h, JOB);
+        if id == 0 { return fail(BAD); }
+        return ok(self.kill_members(id, code));
+    }
+
+    fn job_leave(inout self, pid: u32) can(Alloc) {
+        let used = self.charged(pid);
+        self.charges.retain(|c| { return c.pid != pid; });
+        var k = 0usize;
+        while k < self.members.len() {
+            let m = self.members.as_slice()[k];
+            if m.pid != pid {
+                k += 1;
+                continue;
+            }
+            let i = self.job_index(m.id);
+            let j = self.jobs.as_slice()[i];
+            self.jobs.as_mut_slice()[i].active -= 1;
+            self.jobs.as_mut_slice()[i].used -= min(j.used as usize, used as usize) as u64;
+            let _ = self.members.remove(k);
+            self.notice(j, 7, pid);
+            if j.active == 1 { self.notice(j, 4, 0); }
+            self.drop_ref(m.id);
+        }
+    }
+
+    fn charged(self, pid: u32) -> u64 {
+        var n = 0u64;
+        for i in 0usize..self.charges.len() {
+            let c = self.charges.as_slice()[i];
+            if c.pid == pid { n += c.bytes; }
+        }
+        return n;
+    }
+
+    fn add_usage(inout self, i: usize, delta: u64, process_used: u64) {
+        let j = inout self.jobs.as_mut_slice()[i];
+        j.used += delta;
+        if j.used > j.peak { j.peak = j.used; }
+        if process_used > j.high { j.high = process_used; }
+    }
+
+    pub fn charge_reserve(inout self, pid: u32, kind: u32, key: u64, bytes: u64) -> WpsResult can(Alloc) {
+        if kind < 1 || kind > 5 || pid == 0 || bytes == 0 { return fail(ARG); }
+        if self.process(pid) == NONE { return fail(BAD); }
+        if !self.live(pid) { return fail(DENIED); }
+        let old = self.charged(pid);
+        var denied = bytes > u64.MAX - old;
+        for i in 0usize..self.jobs.len() {
+            let j = self.jobs.as_slice()[i];
+            if !self.member(j.id, pid) { continue; }
+            if j.per != 0 && (old > j.per || bytes > j.per - old) {
+                self.notice(j, 9, pid);
+                denied = true;
+            }
+            if bytes > u64.MAX - j.used || (j.total != 0 && j.used + bytes > j.total) {
+                if j.total != 0 { self.notice(j, 10, pid); } denied = true;
+            }
+        }
+        if denied { return fail(OOM); }
+        for i in 0usize..self.charges.len() {
+            let c = self.charges.as_slice()[i];
+            if c.pid == pid && c.kind == kind && c.key == key { return fail(DENIED); }
+        }
+        let ticket = self.serial();
+        try self.charges.push(Charge { pid: pid, kind: kind, key: key, bytes: bytes, ticket: ticket,
+                published: false }) else |e| return fail(OOM);
+        for i in 0usize..self.jobs.len() {
+            let j = self.jobs.as_slice()[i];
+            if self.member(j.id, pid) { self.add_usage(i, bytes, old + bytes); }
+        }
+        return pair(ticket, old + bytes);
+    }
+
+    fn refund(inout self, k: usize, n: u64) {
+        let c = self.charges.as_slice()[k];
+        if n == c.bytes { let _ = self.charges.swap_remove(k); } else { self.charges.as_mut_slice()[k].bytes -= n; }
+        for i in 0usize..self.jobs.len() {
+            let j = self.jobs.as_slice()[i];
+            if self.member(j.id, c.pid) && j.used >= n { self.jobs.as_mut_slice()[i].used -= n; }
+        }
+    }
+
+    pub fn charge_publish(inout self, pid: u32, ticket: u64, key: u64, commit: bool) -> WpsResult {
+        for i in 0usize..self.charges.len() {
+            let c = self.charges.as_slice()[i];
+            if c.pid != pid || c.ticket != ticket || c.published { continue; }
+            if !commit {
+                self.refund(i, c.bytes);
+                return ok(0);
+            }
+            if key != 0 && key != c.key {
+                for j in 0usize..self.charges.len() {
+                    let other = self.charges.as_slice()[j];
+                    if other.pid == pid && other.kind == c.kind && other.key == key { return fail(DENIED); }
+                }
+                self.charges.as_mut_slice()[i].key = key;
+            }
+            self.charges.as_mut_slice()[i].published = true;
+            return ok(c.bytes);
+        }
+        return fail(BAD);
+    }
+
+    pub fn charge_release(inout self, pid: u32, kind: u32, key: u64, bytes: u64) -> WpsResult {
+        if pid == 0 || kind == 0 || kind > 5 || kind == 3 || (kind != 5 && bytes != 0) { return fail(ARG); }
+        for i in 0usize..self.charges.len() {
+            let c = self.charges.as_slice()[i];
+            if c.pid == pid && c.kind == kind && c.key == key && c.published && bytes <= c.bytes {
+                let n = if bytes == 0 { c.bytes } else { bytes };
+                self.refund(i, n);
+                return ok(n);
+            }
+        }
+        return fail(BAD);
+    }
+
+    fn pipe_index(self, id: u64) -> usize {
+        for i in 0usize..self.pipes.len() {
+            if self.pipes.at[i].id == id { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn pipe_create(inout self, pid: u32, name: Slice[u8], direction: u32, mode: u32, limit: u32, rx: u32,
+        tx: u32, flags: u32) -> WpsResult can(Alloc) {
+        if !self.live(pid) { return fail(BAD); }
+        let anon = name.len() == 0;
+        let runtime = self.processes.as_slice()[self.process(pid)].runtime;
+        if !runtime && (rx > 16777216 || tx > 16777216) { return fail(ARG); }
+        if !anon {
+            if !valid_name(name) { return fail(123); }
+            if limit == 0 || limit > 255 || (direction & 3) == 0 || ((mode & 2) != 0 && (mode & 4) == 0) { return fail(ARG); }
+            var count = 0u32;
+            for i in 0usize..self.pipes.len() {
+                let p = self.pipes.at[i];
+                if same_name(p.name.as_slice(), name) && p.server != 0 {
+                    if (direction & 0x80000) != 0 { return fail(DENIED); }
+                    if p.limit != limit || p.direction != (direction & 3) || p.framed != ((mode & 4) != 0) { return fail(ARG); } count += 1;
+                }
+            }
+            if count >= limit { return fail(231); }
+        }
+        try self.pipes.reserve(1) else |e| return fail(OOM);
+        var bytes = Vec::[u8].new();
+        try bytes.extend_from_slice(name) else |e| {
+            (move bytes).dispose();
+            return fail(OOM);
+        }
+        let id = self.serial();
+        let d = if anon { 1u32 } else { direction & 3 };
+        let grant = if d == 1 { 0x120089u32 } else if d == 2 { 0x120116u32 } else { 0x12019fu32 };
+        let r = self.install(Object { pid: pid, id: id, kind: PIPE, ..default }, grant, flags);
+        if r.error != 0 {
+            (move bytes).dispose();
+            return r;
+        }
+        let alias = self.find(pid, r.value);
+        self.aliases.at[alias].alias.mode = mode & 3;
+        let p = Pipe {
+            id: id, server: pid, client: if anon { pid } else { 0u32 }, state: if anon { 2u32 } else { 1u32 },
+            generation: id, limit: limit, framed: !anon && (mode & 4) != 0, direction: d, name: move bytes,
+            incoming: Stream.new(capacity(rx, runtime)), outgoing: Stream.new(capacity(tx, runtime))
+        };
+        try self.pipes.push_or_dispose(move p) else |e| return fail(OOM);
+        if !anon { return r; }
+        let w = self.bind(Alias { pid: pid, id: id, side: 1, generation: id, access: 0x120116, flags: flags, ..default });
+        if w.error != 0 {
+            let _ = self.handle_flags(pid, r.value, 2, 0);
+            let _ = self.close(pid, r.value);
+            return w;
+        }
+        return pair(r.value, w.value);
+    }
+
+    pub fn pipe_open(inout self, pid: u32, name: Slice[u8], access: u32, flags: u32, probe: bool) -> WpsResult can(Alloc) {
+        if !valid_name(name) { return fail(123); }
+        var found = false;
+        var best = NONE;
+        for i in 0usize..self.pipes.len() {
+            if !same_name(self.pipes.at[i].name.as_slice(), name) || self.pipes.at[i].server == 0 { continue; }
+            found = true;
+            if self.pipes.at[i].state != 1 { continue; }
+            if best == NONE || self.pipes.at[i].id < self.pipes.at[best].id { best = i; }
+        }
+        if best == NONE { return fail(if found { 231u32 } else { 2u32 }); }
+        let i = best;
+        let id = self.pipes.at[i].id;
+        if probe { return ok(id); }
+        let d = self.pipes.at[i].direction;
+        let grant = rights(PIPE, access);
+        if ((grant & 1) != 0 && (d & 2) == 0) || ((grant & 2) != 0 && (d & 1) == 0) { return fail(DENIED); }
+        let gen = self.pipes.at[i].generation;
+        let r = self.bind(Alias { pid: pid, id: id, side: 1, generation: gen, access: grant, flags: flags, ..default });
+        if r.error == 0 {
+            self.pipes.at[i].client = pid;
+            self.pipes.at[i].state = 2;
+            self.pump(0);
+        }
+        return r;
+    }
+
+    pub fn pipe_connect(inout self, pid: u32, h: u64, disconnect: bool) -> WpsResult can(Alloc) {
+        let a = self.resolve(pid, h, 0);
+        let i = self.pipe_index(a.id);
+        if i == NONE || a.side != 0 || self.pipes.at[i].name.len() == 0 { return fail(BAD); }
+        let state = self.pipes.at[i].state;
+        if disconnect {
+            if state == 4 { return fail(233); }
+            self.pipes.at[i].state = 4;
+            self.pipes.at[i].client = 0;
+            let gen = self.serial();
+            self.pipes.at[i].generation = gen;
+            self.pipes.at[i].incoming.clear();
+            self.pipes.at[i].outgoing.clear();
+            self.pump(0);
+            return ok(1);
+        }
+        if state == 2 { return fail(535); }
+        if state == 3 { let _ = self.pipe_connect(pid, h, true); }
+        self.pipes.at[i].state = 1;
+        return fail(if (a.mode & 1) != 0 { 536u32 } else { PENDING });
+    }
+
+    pub fn pipe_mode(inout self, pid: u32, h: u64, mode: u32) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let k = self.pipe_index(a.id);
+        if k == NONE { return fail(BAD); }
+        if mode > 3 || ((mode & 2) != 0 && !self.pipes.at[k].framed) { return fail(ARG); }
+        self.aliases.at[self.find(pid, h)].alias.mode = mode;
+        return ok(1);
+    }
+
+    pub fn pipe_info(self, pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.pipe_index(a.id);
+        if i == NONE { return fail(BAD); }
+        let p = self.pipes.at[i];
+        if !p.valid(a) { return fail(233); }
+        if out.len() >= 6 {
+            out[0] = p.server as u64;
+            out[1] = p.client as u64;
+            out[2] = p.limit as u64;
+            out[3] = p.generation;
+            out[4] = p.incoming.available() as u64;
+            out[5] = p.outgoing.available() as u64;
+        }
+        return WpsResult {
+            value: p.state as u64, extra: a.side as u64, flags: a.mode | (if p.framed { 4u32 } else { 0u32 }), ..default
+        };
+    }
+
+    fn pipe_closed(inout self, a: Alias, i: usize) can(Alloc) {
+        if !self.pipes.at[i].valid(a) { return; }
+        for k in 0usize..self.aliases.len() {
+            let b = self.aliases.at[k].alias;
+            if b.id == a.id && b.side == a.side && self.pipes.at[i].valid(b) { return; }
+        }
+        if a.side == 0 { self.pipes.at[i].server = 0; } else { self.pipes.at[i].client = 0; }
+        self.pipes.at[i].state = 3;
+        self.pump(0);
+    }
+
+    pub fn pipe_read(inout self, pid: u32, h: u64, dst: MutSlice[u8], peek: bool) -> WpsResult can(Alloc) {
+        let a = self.resolve(pid, h, 0);
+        let i = self.pipe_index(a.id);
+        if i == NONE { return fail(BAD); }
+        let r = self.pipes.at[i].receive(a, dst, peek);
+        if !peek && r.value != 0 { self.pump(0); }
+        if r.error == PENDING && (a.mode & 1) != 0 { return fail(232); }
+        return r;
+    }
+
+    pub fn pipe_write(inout self, pid: u32, h: u64, src: Slice[u8]) -> WpsResult can(Alloc) {
+        let a = self.resolve(pid, h, 0);
+        let i = self.pipe_index(a.id);
+        if i == NONE { return fail(BAD); }
+        let r = self.pipes.at[i].send(a, src);
+        if r.value != 0 { self.pump(0); }
+        if r.error == PENDING && (a.mode & 1) != 0 { return ok(0); }
+        return r;
+    }
+
+    fn blocked(self, k: usize, r: Io) -> bool {
+        for j in 0usize..k {
+            let old = self.requests.at[j].data;
+            if !old.ready && old.op != 0 && old.a.id == r.a.id && old.a.side == r.a.side && (old.op == 2 || old.op == 4) == (r.op == 2 || r.op == 4) { return true; }
+        }
+        return false;
+    }
+
+    fn pipe_step(inout self, k: usize, r: Io) -> WpsResult can(Alloc) {
+        let i = self.pipe_index(r.a.id);
+        if i == NONE { return fail(BAD); }
+        if r.op == 3 {
+            let state = self.pipes.at[i].state;
+            if state == 2 { return ok(0); }
+            return fail(if state == 1 { PENDING } else { 233u32 });
+        }
+        if r.op == 1 { return self.pipes.at[i].receive(r.a, self.requests.at[k].bytes.as_mut_slice()[..r.count], false); }
+        let n = self.requests.at[k].bytes.len();
+        let sent = self.pipes.at[i].send(r.a, self.requests.at[k].bytes.as_slice()[r.done..]);
+        if sent.error != 0 { return sent; }
+        let done = r.done + (sent.value as usize);
+        self.requests.at[k].data.done = done;
+        if done < n { return fail(PENDING); }
+        if r.op == 4 {
+            self.requests.at[k].bytes.clear();
+            for j in 0usize..r.count { try self.requests.at[k].bytes.push(0) else |e| return fail(OOM); }
+            self.requests.at[k].data.op = 1;
+            self.requests.at[k].data.done = 0;
+            return fail(PENDING);
+        }
+        return ok(done as u64);
+    }
+
+    fn pump(inout self, current: u64) can(Alloc) {
+        loop {
+            var changed = false;
+            for k in 0usize..self.requests.len() {
+                let r = self.requests.at[k].data;
+                if r.ready || r.op == 0 || self.blocked(k, r) { continue; }
+                let step = self.pipe_step(k, r);
+                if step.error == PENDING {
+                    if r.done != self.requests.at[k].data.done || r.op != self.requests.at[k].data.op { changed = true; }
+                    continue;
+                }
+                self.io_ready(k, step.error, step.value as usize, r.ticket == current);
+                changed = true;
+            }
+            if !changed { break; }
+        }
+    }
+
+    pub fn pipe_submit(inout self, pid: u32, ticket: u64, op: u32, src: Slice[u8], dest: u64,
+        n: u32) -> WpsResult can(Alloc) {
+        let k = self.request(pid, ticket);
+        if k == NONE { return fail(BAD); }
+        let r = self.requests.at[k].data;
+        let i = self.pipe_index(r.a.id);
+        if i == NONE || self.resolve(pid, r.a.h, 0).id != r.a.id { return fail(BAD); }
+        if r.ready || r.op != 0 || op < 1 || op > 4 { return fail(ARG); }
+        if (op == 1 || op == 4) && n != 0 && (dest < 65536 || dest > u64.MAX - (n as u64)) { return fail(ARG); }
+        if op == 3 {
+            let c = self.pipe_connect(pid, r.a.h, false);
+            if c.error != PENDING {
+                self.io_ready(k, c.error, 0, true);
+                return c;
+            }
+        }
+        if op == 4 { try self.requests.at[k].bytes.reserve(n as usize) else |e| return fail(OOM); }
+        if op == 2 || op == 4 { try self.requests.at[k].bytes.extend_from_slice(src) else |e| return fail(OOM); }
+        if op == 1 {
+            try self.requests.at[k].bytes.reserve(n as usize) else |e| return fail(OOM);
+            for j in 0usize..(n as usize) { try self.requests.at[k].bytes.push(0) else |e| return fail(OOM); }
+        }
+        self.requests.at[k].data.op = op;
+        self.requests.at[k].data.count = n as usize;
+        self.requests.at[k].data.dest = dest;
+        self.pump(ticket);
+        let updated = self.requests.at[k].data;
+        if !updated.ready { return fail(PENDING); }
+        return WpsResult { value: updated.done as u64, error: updated.error, ..default };
+    }
+
+    pub fn parse_command(self, app: Slice[u8], cmd: Slice[u8], exe: MutSlice[u8], line: MutSlice[u8]) -> WpsResult {
+        return parse(app, cmd, exe, line);
+    }
+
+    pub fn process_target(self, pid: u32, h: u64, access: u32) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != PROCESS { return fail(BAD); }
+        if (access & ~a.access) != 0 { return fail(DENIED); }
+        let target = self.objects.as_slice()[i].pid;
+        return pair(target as u64, self.processes.as_slice()[self.process(target)].identity);
+    }
+
+    pub fn duplicate_between(inout self, pid: u32, source: u64, h: u64, target: u64, tid: u64, mask: u32,
+        inherit: bool, options: u32) -> WpsResult can(Alloc) {
+        let s = self.process_target(pid, source, 64);
+        if s.error != 0 { return s; }
+        let d = self.process_target(pid, target, 64);
+        if d.error != 0 { return d; }
+        return self.duplicate(s.value as u32, h, d.value as u32, tid, mask, inherit, options);
+    }
+
+    pub fn terminate(inout self, pid: u32, h: u64, code: u32) -> WpsResult can(Alloc) {
+        let t = self.process_target(pid, h, 1);
+        if t.error != 0 { return t; }
+        return self.process_exit(t.value as u32, code);
+    }
+
+    pub fn standard(inout self, pid: u32, kind: u32, set: bool, h: u64) -> WpsResult {
+        let i = self.process(pid);
+        if i == NONE { return fail(BAD); }
+        if kind < 0xfffffff4 || kind > 0xfffffff6 { return fail(ARG); }
+        let k = (0xfffffff6u32 - kind) as usize;
+        if set { self.processes.as_mut_slice()[i].std[k] = h; }
+        return ok(self.processes.as_slice()[i].std[k]);
+    }
+
+    pub fn process_init(inout self, pid: u32, image: u64, peb: u64, token: u64, deny_children: bool) -> WpsResult {
+        if !self.live(pid) { return fail(BAD); }
+        let i = self.process(pid);
+        let p = inout self.processes.as_mut_slice()[i];
+        p.image = image;
+        p.peb = peb;
+        p.identity = token;
+        p.deny_children = deny_children;
+        return ok(1);
+    }
+
+    pub fn dpi(inout self, pid: u32, set: bool, value: u32) -> WpsResult {
+        let i = self.process(pid);
+        if i == NONE { return fail(BAD); }
+        let p = inout self.processes.as_mut_slice()[i];
+        if set {
+            if p.dpi_set { return fail(DENIED); }
+            p.dpi_set = true;
+            p.dpi = value;
+        }
+        return ok(p.dpi as u64);
+    }
+
+    pub fn process_info(self, pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult {
+        let t = self.process_target(pid, h, 0x1000);
+        if t.error != 0 { return t; }
+        let p = self.processes.as_slice()[self.process(t.value as u32)];
+        if out.len() >= 6 {
+            out[0] = p.peb;
+            out[1] = p.image;
+            out[2] = p.parent as u64;
+            out[3] = p.identity;
+            out[4] = self.live_threads(p.pid).value;
+            out[5] = p.dpi as u64;
+        }
+        return pair(t.value, self.objects.as_slice()[self.object(p.id)].code as u64);
+    }
+
+    fn property(self, pid: u32, kind: u32, key: Slice[u8]) -> usize {
+        for i in 0usize..self.metadata.len() {
+            let p = self.metadata.at[i];
+            if p.pid == pid && p.kind == kind && slice_eq_ascii_ci(p.key.as_slice(), key) { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn metadata_set(inout self, pid: u32, kind: u32, key: Slice[u8], value: Slice[u8],
+        remove: bool) -> WpsResult can(Alloc) {
+        if !self.live(pid) { return fail(BAD); }
+        let old = self.property(pid, kind, key);
+        if !remove {
+            var k = Vec::[u8].new();
+            var v = Vec::[u8].new();
+            try k.extend_from_slice(key) else |e| {
+                (move k).dispose();
+                (move v).dispose();
+                return fail(OOM);
+            }
+            try v.extend_from_slice(value) else |e| {
+                (move k).dispose();
+                (move v).dispose();
+                return fail(OOM);
+            }
+            try self.metadata.push_or_dispose(Property { pid: pid, kind: kind, key: move k,
+                    data: move v }) else |e| return fail(OOM);
+        }
+        if old != NONE {
+            if let Some(item) = self.metadata.swap_remove(old) { (move item).dispose(); }
+        }
+        return ok(if old == NONE { 0u64 } else { 1u64 });
+    }
+
+    pub fn metadata_get(self, pid: u32, kind: u32, key: Slice[u8], out: MutSlice[u8]) -> WpsResult {
+        let i = self.property(pid, kind, key);
+        if i == NONE { return fail(203); }
+        return copy_out(self.metadata.at[i].data.as_slice(), out);
+    }
+
+    pub fn snapshot(inout self, pid: u32, flags: u32) -> WpsResult can(Alloc) {
+        if flags != 2 {
+            return fail(if flags == 0 { ARG } else { 50u32 });
+        }
+        let id = self.serial();
+        let r = self.install(Object { pid: pid, id: id, kind: SNAPSHOT, ..default }, 1, 0);
+        if r.error != 0 { return r; }
+        for i in 0usize..self.processes.len() {
+            let p = self.processes.as_slice()[i];
+            if p.stopped { continue; }
+            var path = Vec::[u8].new();
+            let m = self.property(p.pid, 1, "");
+            if m != NONE {
+                try path.extend_from_slice(self.metadata.at[m].data.as_slice()) else |e| {
+                    (move path).dispose();
+                    let _ = self.close(pid, r.value);
+                    return fail(OOM);
+                }
+            }
+            let n = self.live_threads(p.pid).value as u32;
+            try self.rows.push_or_dispose(Row { id: id, pid: p.pid, parent: p.parent, threads: n, path: move path }) else |e| {
+                let _ = self.close(pid, r.value);
+                return fail(OOM);
+            }
+        }
+        return r;
+    }
+
+    pub fn snapshot_next(inout self, pid: u32, h: u64, first: bool, out: MutSlice[u8]) -> WpsResult {
+        let id = self.typed(pid, h, SNAPSHOT);
+        if id == 0 { return fail(BAD); }
+        let o = self.object(id);
+        if first { self.objects.as_mut_slice()[o].offset = 0; }
+        var index = 0u64;
+        for i in 0usize..self.rows.len() {
+            if self.rows.at[i].id != id { continue; }
+            if index == self.objects.as_slice()[o].offset {
+                let row = self.rows.at[i];
+                let path = row.path.as_slice();
+                var start = 0usize;
+                for j in 0usize..path.len() {
+                    if path[j] == 47 || path[j] == 92 { start = j + 1; }
+                }
+                let r = copy_out(path[start..], out);
+                if r.error != 0 { return r; }
+                self.objects.as_mut_slice()[o].offset += 1;
+                return WpsResult { value: row.pid as u64, extra: row.parent as u64, flags: row.threads, ..default };
+            } index += 1;
+        }
+        return fail(18);
+    }
+
+    pub fn enumerate(self, out: MutSlice[u32]) -> WpsResult {
+        var n = 0usize;
+        for i in 0usize..self.processes.len() {
+            let p = self.processes.as_slice()[i];
+            if !p.stopped {
+                if n < out.len() { out[n] = p.pid; } n += 1;
+            }
+        }
+        return pair(min(n, out.len()) as u64, n as u64);
+    }
+
+    pub fn spawn(inout self, parent: u32, runtime: bool, inherit: bool, filtered: bool, list: Slice[u64],
+        jobs: Slice[u64]) -> WpsResult can(Alloc) {
+        if parent == 0 && jobs.len() != 0 { return fail(ARG); }
+        while self.next_pid <= 0xfffffffc && self.process(self.next_pid as u32) != NONE { self.next_pid += 4; }
+        if self.next_pid > 0xfffffffc { return fail(OOM); }
+        let pid = self.next_pid as u32;
+        self.next_pid += 4;
+        let created = self.process_create(pid, parent, runtime);
+        if created.error != 0 { return created; }
+        if parent == 0 { return created; }
+        let p = self.process(parent);
+        let c = self.process(pid);
+        self.processes.as_mut_slice()[c].std = self.processes.as_slice()[p].std;
+        self.processes.as_mut_slice()[c].identity = self.processes.as_slice()[p].identity;
+        var r = ok(0);
+        if inherit { r = self.inherit(parent, pid, filtered, list); }
+        if r.error == 0 { r = self.copy_environment(parent, pid); }
+        if r.error == 0 { r = self.open_process(parent, pid, 0x1fffff, 0); }
+        if r.error == 0 {
+            let admission = self.job_join(parent, pid, true, jobs);
+            if admission.error != 0 {
+                let _ = self.close(parent, r.value);
+                r = admission;
+            }
+        }
+        if r.error != 0 {
+            let _ = self.process_exit(pid, 1);
+            let _ = self.reap(pid);
+            return r;
+        }
+        return pair(pid as u64, r.value);
+    }
+
+    fn copy_environment(inout self, parent: u32, pid: u32) -> WpsResult can(Alloc) {
+        let n = self.metadata.len();
+        for i in 0usize..n {
+            let kind = self.metadata.at[i].kind;
+            if self.metadata.at[i].pid != parent || kind < 3 { continue; }
+            let key = try self.metadata.at[i].key.clone() else |e| return fail(OOM);
+            let data = try self.metadata.at[i].data.clone() else |e| {
+                (move key).dispose();
+                return fail(OOM);
+            };
+            try self.metadata.push_or_dispose(Property { pid: pid, kind: kind, key: move key,
+                    data: move data }) else |e| return fail(OOM);
+        }
+        return ok(1);
+    }
+
+    pub fn cpu(inout self, pid: u32, index: u32, action: u32) -> WpsResult can(Alloc) {
+        if self.process(pid) == NONE || index >= 64 || action > 3 { return fail(ARG); }
+        var k = NONE;
+        for i in 0usize..self.cpus.len() {
+            let c = self.cpus.as_slice()[i];
+            if c.pid == pid && c.index == index {
+                k = i;
+                break;
+            }
+        }
+        if action == 1 && k == NONE {
+            k = self.cpus.len();
+            try self.cpus.push(Cpu { pid: pid, index: index, count: 0 }) else |e| return fail(OOM);
+        }
+        if k != NONE {
+            if action == 1 { self.cpus.as_mut_slice()[k].count += 1; }
+            if action == 2 && self.cpus.as_slice()[k].count != 0 { self.cpus.as_mut_slice()[k].count -= 1; }
+            if action == 3 && self.cpus.as_slice()[k].count == 0 { let _ = self.cpus.swap_remove(k); }
+        }
+        var active = 0u64;
+        var resident = 0u64;
+        for i in 0usize..self.cpus.len() {
+            let c = self.cpus.as_slice()[i];
+            if c.pid == pid {
+                resident |= 1u64 << c.index;
+                if c.count > 0 { active |= 1u64 << c.index; }
+            }
+        }
+        return pair(active, resident);
+    }
+
+    pub fn va_allocate(inout self, pid: u32, base: u64, size: u64, end: u64) -> WpsResult can(Alloc) {
+        if !self.live(pid) || size == 0 || ((base | size) & 0x1fffff) != 0 || end > 0x7fffffff0000 || base >= end || size > end - base { return fail(ARG); }
+        var clean = NONE;
+        var dirty = NONE;
+        var next = base;
+        for i in 0usize..self.slices.len() {
+            let v = self.slices.as_slice()[i];
+            if v.pid == pid || v.size != size || v.base < base || v.base + size > end { return fail(ARG); }
+            if v.pid == 0 {
+                if v.epoch <= self.flushed && clean == NONE { clean = i; } else if dirty == NONE { dirty = i; }
+            }
+            if v.base >= next { next = v.base + size; }
+        }
+        var k = if clean == NONE { dirty } else { clean };
+        if size <= end - next {
+            k = self.slices.len();
+            try self.slices.push(VaSlot { pid: 0, base: next, size: size, epoch: 0, generation: 0 }) else |e| return fail(OOM);
+        }
+        if k == NONE { return fail(OOM); }
+        let gen = self.serial();
+        let s = inout self.slices.as_mut_slice()[k];
+        s.pid = pid;
+        s.generation = gen;
+        return WpsResult { value: s.base, extra: gen, flags: if s.epoch > self.flushed { 1u32 } else { 0u32 }, ..default };
+    }
+
+    pub fn va_release(inout self, pid: u32, gen: u64) -> WpsResult {
+        for i in 0usize..self.slices.len() {
+            let v = inout self.slices.as_mut_slice()[i];
+            if v.pid == pid && pid != 0 && v.generation == gen {
+                v.pid = 0;
+                v.epoch = self.release_epoch;
+                return ok(1);
+            }
+        }
+        return fail(ARG);
+    }
+
+    pub fn barrier(inout self, completed: u64) -> WpsResult {
+        if completed == 0 {
+            self.release_epoch += 1;
+            return ok(self.release_epoch - 1);
+        }
+        if completed >= self.release_epoch { return fail(ARG); }
+        if completed > self.flushed { self.flushed = completed; }
+        return ok(self.flushed);
+    }
+
+    pub fn section(inout self, pid: u32, name: Slice[u8], size: u64, base: u64, protect: u32, open: bool,
+        access: u32, flags: u32) -> WpsResult can(Alloc) {
+        var key = Vec::[u8].new();
+        let error = section_key(name, inout key);
+        if error != 0 {
+            (move key).dispose();
+            return fail(error);
+        }
+        let id = self.named(key.as_slice(), true);
+        let o = self.object(id);
+        let protection = if o == NONE { protect & 255 } else { self.objects.as_slice()[o].protect & 255 };
+        let maximum = if protection == 4 || protection == 64 { 0xf001fu32 } else { 0xf001du32 };
+        if o != NONE {
+            (move key).dispose();
+            let grant = if !open { maximum } else if access == 1 { 4u32 } else { access };
+            if (grant & ~maximum) != 0 { return fail(DENIED); }
+            var r = self.bind(Alias { pid: pid, id: id, access: grant, flags: flags, ..default });
+            if r.error == 0 && !open { r.error = 183; }
+            return r;
+        }
+        if open || size == 0 || size > u64.MAX - base {
+            (move key).dispose();
+            return fail(if open { 2u32 } else { ARG });
+        }
+        let new_id = self.serial();
+        let r = self.install(Object { pid: pid, id: new_id, kind: SECTION, size: size, base: base, protect: protect,
+                ..default }, maximum, flags);
+        let saved = r.error != 0 || self.name(new_id, key.as_slice());
+        (move key).dispose();
+        if !saved {
+            let _ = self.handle_flags(pid, r.value, 2, 0);
+            let _ = self.close(pid, r.value);
+            return fail(OOM);
+        }
+        return r;
+    }
+
+    pub fn section_query(self, pid: u32, h: u64) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != SECTION { return fail(BAD); }
+        if (a.access & 1) == 0 { return fail(DENIED); }
+        let o = self.objects.as_slice()[i];
+        return WpsResult { value: o.base, extra: o.size, flags: o.protect, ..default };
+    }
+
+    pub fn map_view(inout self, pid: u32, h: u64, offset: u64, length: u64, access: u32) -> WpsResult can(Alloc) {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE || self.objects.as_slice()[i].kind != SECTION { return fail(BAD); }
+        let read = access == 1 || access == 4;
+        let write = access == 2 || access == 6 || access == 0xf001f;
+        if (!read || (a.access & 6) == 0) && (!write || (a.access & 2) == 0) { return fail(DENIED); }
+        let o = self.objects.as_slice()[i];
+        if offset >= o.size || length > o.size - offset { return fail(ARG); }
+        let n = if length == 0 { o.size - offset } else { length };
+        try self.views.reserve(1) else |e| return fail(OOM);
+        let base = o.base + offset;
+        let key = self.serial();
+        let c = self.charge_reserve(pid, 2, key, n);
+        if c.error != 0 { return c; }
+        try self.views.push(View { id: o.id, pid: pid, base: base, n: n, key: key }) else |e| {
+            let _ = self.charge_publish(pid, c.value, 0, false);
+            return fail(OOM);
+        }
+        let _ = self.charge_publish(pid, c.value, key, true);
+        self.retain(a.id);
+        return pair(base, n);
+    }
+
+    pub fn unmap(inout self, pid: u32, base: u64) -> WpsResult can(Alloc) {
+        for i in 0usize..self.views.len() {
+            let v = self.views.as_slice()[i];
+            if v.pid == pid && v.base == base {
+                let _ = self.views.swap_remove(i);
+                let _ = self.charge_release(pid, 2, v.key, 0);
+                self.drop_ref(v.id);
+                return ok(v.n);
+            }
+        }
+        return fail(487);
+    }
+
+    pub fn file_open(inout self, pid: u32, path: Slice[u8], size: u64, access: u32, flags: u32,
+        ram: bool) -> WpsResult can(Alloc) {
+        let id = self.serial();
+        let r = self.install(Object { id: id, kind: FILE, pid: pid, size: if ram { 0u64 } else { size }, manual: ram,
+                ..default }, rights(FILE, access), flags);
+        if r.error == 0 && !self.name(id, path) {
+            let _ = self.handle_flags(pid, r.value, 2, 0);
+            let _ = self.close(pid, r.value);
+            return fail(OOM);
+        }
+        return r;
+    }
+
+    pub fn file_position(inout self, pid: u32, h: u64, offset: u64, set: bool) -> WpsResult {
+        let id = self.typed(pid, h, FILE);
+        if id == 0 { return fail(BAD); }
+        let i = self.object(id);
+        if set { self.objects.as_mut_slice()[i].offset = offset; }
+        let o = self.objects.as_slice()[i];
+        return pair(o.offset, o.size);
+    }
+
+    fn clear_extents(inout self, id: u64, lo: u64, hi: u64) can(Alloc) {
+        var i = self.extents.len();
+        while i > 0 {
+            i -= 1;
+            if self.extents.at[i].id == id && self.extents.at[i].offset >= lo && self.extents.at[i].offset <= hi {
+                if let Some(item) = self.extents.swap_remove(i) { (move item).dispose(); }
+            }
+        }
+    }
+
+    pub fn file_write(inout self, pid: u32, h: u64, offset: u64, src: Slice[u8], truncate: bool) -> WpsResult can(Alloc) {
+        let id = self.typed(pid, h, FILE);
+        if id == 0 { return fail(BAD); }
+        if (self.resolve(pid, h, 0).access & 6) == 0 { return fail(DENIED); }
+        let i = self.object(id);
+        let o = self.objects.as_slice()[i];
+        if truncate && !o.manual { return fail(ARG); }
+        if !o.manual && src.len() == 0 { return ok(0); }
+        if (src.len() as u64) > u64.MAX - offset { return fail(ARG); }
+        var lo = if o.manual { 0u64 } else { offset };
+        var hi = offset + (src.len() as u64);
+        for k in 0usize..self.extents.len() {
+            let e = self.extents.at[k];
+            if e.id != id { continue; }
+            let end = e.offset + (e.data.len() as u64);
+            if end >= lo && e.offset <= hi {
+                if e.offset < lo { lo = e.offset; }
+                if end > hi && !truncate { hi = end; }
+            }
+        }
+        try self.extents.reserve(1) else |e| return fail(OOM);
+        var bytes = Vec::[u8].new();
+        if !grow(inout bytes, (hi - lo) as usize) {
+            (move bytes).dispose();
+            return fail(OOM);
+        }
+        for k in 0usize..self.extents.len() {
+            let e = self.extents.at[k];
+            if e.id != id || e.offset < lo || e.offset > hi { continue; }
+            let pos = (e.offset - lo) as usize;
+            for j in 0usize..min(e.data.len(), bytes.len() - pos) { bytes.as_mut_slice()[pos + j] = e.data.as_slice()[j]; }
+        }
+        for k in 0usize..src.len() { bytes.as_mut_slice()[((offset - lo) as usize) + k] = src[k]; }
+        self.clear_extents(id, lo, hi);
+        try self.extents.push_or_dispose(Extent { id: id, offset: lo, data: move bytes }) else |e| return fail(OOM);
+        if truncate || hi > o.size { self.objects.as_mut_slice()[i].size = hi; }
+        return pair(src.len() as u64, hi);
+    }
+
+    pub fn file_read(self, pid: u32, h: u64, offset: u64, dst: MutSlice[u8]) -> WpsResult {
+        let id = self.typed(pid, h, FILE);
+        if id == 0 { return fail(BAD); }
+        if (self.resolve(pid, h, 0).access & 1) == 0 { return fail(DENIED); }
+        let ram = self.objects.as_slice()[self.object(id)].manual;
+        if dst.len() == 0 { return ok(0); }
+        for i in 0usize..self.extents.len() {
+            let e = self.extents.at[i];
+            if e.id != id || offset < e.offset || offset - e.offset >= e.data.len() as u64 { continue; }
+            let pos = (offset - e.offset) as usize;
+            let n = min(e.data.len() - pos, dst.len());
+            if !ram && n < dst.len() { return fail(1168); }
+            for j in 0usize..n { dst[j] = e.data.as_slice()[pos + j]; }
+            return ok(n as u64);
+        }
+        if ram { return ok(0); }
+        return fail(1168);
+    }
+
+    pub fn dirty_run(inout self, pid: u32, h: u64, dst: MutSlice[u8], remove: bool) -> WpsResult can(Alloc) {
+        let id = self.typed(pid, h, FILE);
+        if id == 0 { return fail(BAD); }
+        if self.objects.as_slice()[self.object(id)].manual { return fail(18); }
+        var first = NONE;
+        var lo = u64.MAX;
+        for i in 0usize..self.extents.len() {
+            if self.extents.at[i].id == id && self.extents.at[i].offset < lo {
+                first = i;
+                lo = self.extents.at[i].offset;
+            }
+        }
+        if first == NONE { return fail(18); }
+        let r = copy_out(self.extents.at[first].data.as_slice(), dst);
+        if r.error != 0 { return r; }
+        if remove { self.clear_extents(id, lo, lo); }
+        return pair(lo, r.value);
+    }
+
+    fn image_index(self, pid: u32) -> usize {
+        for i in 0usize..self.images.len() {
+            if self.images.at[i].pid == pid { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn image_begin(inout self, pid: u32, base: u64, restricted: bool, kind: u32, pin: u64, low: bool,
+        control_end: u64) -> WpsResult can(Alloc) {
+        if !restricted || kind != 1 || (pin & (1u64 << 38)) == 0 || (low && control_end > 0x100000000) { return fail(50); }
+        if !self.live(pid) || self.image_index(pid) != NONE || base < 65536 || base > 0x7fffc0000000 || (base & 65535) != 0 { return fail(ARG); }
+        try self.images.push_or_dispose(Image.new(pid, base)) else |e| return fail(OOM);
+        self.processes.as_mut_slice()[self.process(pid)].image = base;
+        return ok(base);
+    }
+
+    pub fn image_layout(inout self, pid: u32, ansi: u64, units: u64) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        let p = self.process(pid);
+        let r = self.images.at[k].layout(ansi, units);
+        if r.error != 0 { return r; }
+        self.processes.as_mut_slice()[p].peb = r.extra;
+        return r;
+    }
+
+    pub fn image_map(self, pid: u32, index: usize, preferred: u64, dynamic: bool, file: Slice[u8],
+        sections: Slice[u32], reloc: Slice[u32], iat: Slice[u64], dst: MutSlice[u8]) -> WpsResult {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].map(index, preferred, dynamic, file, sections, reloc, iat, dst);
+    }
+
+    pub fn image_tls(self, pid: u32, index: usize, slot: u64, template: Slice[u8], zero: u64,
+        dst: MutSlice[u8]) -> WpsResult {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].install_tls(index, slot, template, zero, dst);
+    }
+
+    pub fn image_return(self, pid: u32, index: usize, rip: u64, rax: u64, out: MutSlice[u64]) -> WpsResult {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].returned(index, rip, rax, out);
+    }
+
+    pub fn image_add(inout self, pid: u32, name: Slice[u8], dll: bool, size: u64, tls: u64, entry: u64,
+        headers: u64) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].add(name, dll, size, tls, entry, headers);
+    }
+
+    pub fn image_protect(inout self, pid: u32, index: usize, start: u64, n: u64, mode: u32) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].protect(index, start, n, mode);
+    }
+
+    pub fn image_define(inout self, pid: u32, index: usize, name: Slice[u8], ordinal: u32, rva: u64,
+        forward: Slice[u8]) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].define(index, name, ordinal, rva, forward);
+    }
+
+    pub fn image_bind(inout self, pid: u32, from: usize, dll: Slice[u8], name: Slice[u8],
+        ordinal: u32) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].bind(from, dll, name, ordinal);
+    }
+
+    pub fn image_callback(inout self, pid: u32, index: usize, rva: u64) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].callback(index, rva);
+    }
+
+    pub fn image_decode(inout self, pid: u32, rip: u64) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].decode(rip);
+    }
+
+    pub fn image_next(inout self, pid: u32, index: usize, out: MutSlice[u64]) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].next(index, out);
+    }
+
+    pub fn image_emit(inout self, pid: u32, tid: u64, cmd: Slice[u8], wide: Slice[u16], dst: MutSlice[u8],
+        pages: MutSlice[u8]) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].emit(tid, cmd, wide, dst, pages);
+    }
+
+    pub fn image_invoke(inout self, pid: u32, rip: u64, tid: u64, arg: u64, now: u64, last: u32,
+        writable: bool) -> WpsResult can(Alloc) {
+        let k = self.image_index(pid);
+        if k == NONE { return fail(BAD); }
+        return self.images.at[k].invoke(rip, tid, arg, now, last, writable);
+    }
+    // This entry performs the guest word transition while the wait list is locked.
+    pub fn once_update(inout self, pid: u32, tid: u64, va: u64, word: MutSlice[u64], flags: u32, complete: bool,
+        ctx: u64) -> WpsResult can(Alloc) {
+        if word.len() == 0 || !self.live(pid) { return fail(ARG); }
+        if complete {
+            let r = self.once_complete(pid, va, word[0], flags, ctx);
+            if r.error == 0 { word[0] = r.value; }
+            return r;
+        }
+        let r = self.once_begin(pid, tid, va, word[0], flags);
+        if r.error == 0 && r.value == 1 { word[0] = 1; }
+        return r;
+    }
+
+    pub fn timer_create(inout self, pid: u32, manual: bool, flags: u32, name: Slice[u8]) -> WpsResult can(Alloc) {
+        try self.timers.reserve(1) else |e| return fail(OOM);
+        let r = self.sync_create(pid, EVENT, 0, 0, 0, manual, 0x1f0003, flags, name, false);
+        if r.error == 0 {
+            try self.timers.push(Timer { pid: pid, id: r.extra, kind: 0, ..default }) else |e| return fail(OOM);
+        }
+        return r;
+    }
+
+    fn timer_index(self, pid: u32, h: u64) -> usize {
+        let id = self.typed(pid, h, EVENT);
+        for i in 0usize..self.timers.len() {
+            let t = self.timers.as_slice()[i];
+            if (t.kind == 0 && t.id == id) || (t.kind != 0 && t.id == h && t.pid == pid) { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn timer_set(inout self, pid: u32, h: u64, tid: u64, raw: i64, now: u64, filetime: u64, period: u32,
+        routine: u64, arg: u64) -> WpsResult {
+        let i = self.timer_index(pid, h);
+        if i == NONE || self.timers.as_slice()[i].kind != 0 { return fail(BAD); }
+        if (self.resolve(pid, h, tid).access & 2) == 0 { return fail(DENIED); }
+        let due = due_time(now, filetime, raw);
+        let id = self.timers.as_slice()[i].id;
+        self.timers.as_mut_slice()[i] = Timer {
+            pid: pid, id: id, kind: 0, tid: tid, due: due, period: (period as u64) * 1000000, cb: routine, ctx: arg,
+            armed: true, ..default
+        };
+        self.objects.as_mut_slice()[self.object(id)].signaled = false;
+        return pair(1, due);
+    }
+
+    pub fn timers_due(inout self, now: u64, filetime: u64) -> WpsResult {
+        var next = u64.MAX;
+        var n = 0u64;
+        for i in 0usize..self.timers.len() {
+            let t = self.timers.as_slice()[i];
+            if !t.armed || t.kind != 0 { continue; }
+            if t.due <= now {
+                self.timers.as_mut_slice()[i].armed = t.period != 0;
+                self.timers.as_mut_slice()[i].due = advance(t.due, now, t.period);
+                if t.cb != 0 && !t.pending {
+                    self.timers.as_mut_slice()[i].pending = true;
+                    self.timers.as_mut_slice()[i].stamp = filetime;
+                    self.wake_thread(t.tid);
+                }
+                self.signal(t.id, false);
+                n += 1;
+            }
+            let updated = self.timers.as_slice()[i];
+            if updated.armed && updated.due < next { next = updated.due; }
+        }
+        return pair(n, next);
+    }
+
+    pub fn timer_apc(inout self, pid: u32, tid: u64, teb: u64, args: MutSlice[u64]) -> WpsResult {
+        if tid == 0 || teb == 0 || args.len() < 3 { return fail(ARG); }
+        for i in 0usize..self.timers.len() {
+            let t = self.timers.as_slice()[i];
+            if t.kind == 0 && t.pid == pid && t.tid == tid && t.pending {
+                args[0] = t.ctx;
+                args[1] = t.stamp & 0xffffffff;
+                args[2] = t.stamp >> 32;
+                self.timers.as_mut_slice()[i].pending = false;
+                return ok(t.cb);
+            }
+        }
+        return ok(0);
+    }
+
+    pub fn pool_create(inout self, pid: u32, kind: u32, cb: u64, ctx: u64) -> WpsResult can(Alloc) {
+        if !self.live(pid) || kind == 0 || kind > 3 || cb == 0 { return fail(ARG); }
+        let h = self.next_task;
+        self.next_task += 1;
+        try self.timers.push(Timer { pid: pid, id: h, kind: kind, cb: cb, ctx: ctx, ..default }) else |e| return fail(OOM);
+        return ok(h);
+    }
+
+    pub fn pool_submit(inout self, pid: u32, h: u64, handle: u64, due: u64, period: u64) -> WpsResult can(Alloc) {
+        let k = self.timer_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let t = self.timers.as_slice()[k];
+        if t.kind == 0 || t.closing { return fail(BAD); }
+        if t.kind == 1 {
+            if t.queued == u64.MAX { return fail(OOM); }
+            self.timers.as_mut_slice()[k].queued += 1;
+            return ok(1);
+        }
+        if t.kind == 3 {
+            let a = self.resolve(pid, handle, 0);
+            let i = self.object(a.id);
+            if i == NONE || self.objects.as_slice()[i].kind > PROCESS { return fail(BAD); }
+            if (a.access & SYNC) == 0 { return fail(DENIED); }
+            self.retain(a.id);
+            self.timers.as_mut_slice()[k].target = a.id;
+        }
+        let gen = self.serial();
+        let timer = inout self.timers.as_mut_slice()[k];
+        timer.armed = true;
+        timer.generation = gen;
+        timer.due = due;
+        timer.period = period;
+        self.drop_ref(t.target);
+        return pair(gen, due);
+    }
+
+    pub fn pool_claim(inout self, pid: u32, h: u64, tid: u64, gen: u64, now: u64) -> WpsResult can(Alloc) {
+        let k = self.timer_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let t = self.timers.as_slice()[k];
+        if t.kind == 0 || t.closing { return fail(BAD); }
+        var result = 0u32;
+        if t.kind == 1 {
+            if t.queued == 0 { return ok(0); }
+            self.timers.as_mut_slice()[k].queued -= 1;
+        }
+        else {
+            if !t.armed || t.generation != gen { return ok(0); }
+            if t.kind == 3 {
+                let i = self.object(t.target);
+                if i == NONE { return fail(BAD); }
+                if self.objects.as_slice()[i].ready(tid) { let _ = self.objects.as_mut_slice()[i].take(tid); }
+                else if now >= t.due { result = 258; } else { return ok(0); }
+                self.timers.as_mut_slice()[k].target = 0;
+                self.timers.as_mut_slice()[k].armed = false;
+            } else {
+                if now < t.due { return ok(0); }
+                self.timers.as_mut_slice()[k].armed = t.period != 0;
+                self.timers.as_mut_slice()[k].due = advance(t.due, now, t.period);
+            }
+        }
+        self.timers.as_mut_slice()[k].active += 1;
+        self.drop_ref(t.target);
+        return WpsResult { value: t.cb, extra: t.ctx, flags: result, ..default };
+    }
+
+    pub fn pool_finish(inout self, pid: u32, h: u64) -> WpsResult {
+        let k = self.timer_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let t = self.timers.as_slice()[k];
+        if t.active == 0 { return fail(ARG); }
+        self.timers.as_mut_slice()[k].active -= 1;
+        if t.active == 1 && t.closing { let _ = self.timers.swap_remove(k); }
+        return ok(t.active - 1);
+    }
+
+    pub fn timer_state(inout self, pid: u32, h: u64, cancel: bool, close: bool) -> WpsResult can(Alloc) {
+        let k = self.timer_index(pid, h);
+        if k == NONE { return fail(BAD); }
+        let t = self.timers.as_slice()[k];
+        if t.kind == 0 && close { return self.close(pid, h); }
+        if cancel || close {
+            if t.kind == 0 && (self.resolve(pid, h, 0).access & 2) == 0 { return fail(DENIED); }
+            self.timers.as_mut_slice()[k].target = 0;
+            self.timers.as_mut_slice()[k].armed = false;
+            self.timers.as_mut_slice()[k].queued = 0;
+            self.timers.as_mut_slice()[k].pending = false;
+            if close {
+                if t.active == 0 { let _ = self.timers.swap_remove(k); } else { self.timers.as_mut_slice()[k].closing = true; }
+            }
+            self.drop_ref(t.target);
+        }
+        return WpsResult { value: t.active, extra: t.queued, flags: if t.armed { 1u32 } else { 0u32 }, ..default };
+    }
+
+    pub fn io_status(self, pid: u32, h: u64, over: u64) -> WpsResult {
+        if pid == 0 || over < 65536 || over > u64.MAX - 32 { return fail(ARG); }
+        for i in 0usize..self.requests.len() {
+            let r = self.requests.at[i].data;
+            if r.a.pid == pid && (h == 0 || r.a.h == h) && r.over == over { return fail(996); }
+        }
+        for i in 0usize..self.completed.len() {
+            let c = self.completed.as_slice()[i];
+            if c.pid == pid && (h == 0 || c.h == h) && c.over == over {
+                return WpsResult { value: c.n, error: c.error, ..default };
+            }
+        }
+        return fail(1168);
+    }
+
+    pub fn io_pinned(self, pid: u32, base: u64, size: u64) -> WpsResult {
+        if size == 0 { return ok(0); }
+        if base > u64.MAX - size { return fail(ARG); }
+        for i in 0usize..self.requests.len() {
+            let r = self.requests.at[i].data;
+            if r.a.pid != pid { continue; }
+            if (base < r.over + 32 && r.over < base + size) || ((r.op == 1 || r.op == 4) && r.count != 0 && base < r.dest + (r.count as u64) && r.dest < base + size) { return ok(r.ticket); }
+        }
+        return ok(0);
+    }
+
+    pub fn io_retire(inout self, pid: u32, tid: u64) -> WpsResult can(Alloc) {
+        for i in 0usize..self.requests.len() {
+            let r = self.requests.at[i].data;
+            if r.a.pid == pid && (tid == 0 || r.tid == tid) && r.claimed { return fail(BUSY); }
+        }
+        var i = self.requests.len();
+        var n = 0u64;
+        while i > 0 {
+            i -= 1;
+            let r = self.requests.at[i].data;
+            if r.a.pid == pid && (tid == 0 || tid == r.tid) {
+                self.discard(i);
+                n += 1;
+            }
+        }
+        self.pump(0);
+        return ok(n);
+    }
+
+    pub fn worker_abort(inout self, creator: u32, h: u64, tid: u64, code: u32) -> WpsResult can(Alloc) {
+        let i = self.thread(tid);
+        if i == NONE || self.resolve(creator, h, 0).id != self.threads.at[i].state.id { return fail(BAD); }
+        for j in 0usize..self.workers.len() {
+            if self.workers.as_slice()[j].tid == tid {
+                self.workers.as_mut_slice()[j].ready = true;
+                let r = self.thread_exit(tid, code);
+                if r.error == 0 && self.find(creator, h) != NONE { let _ = self.close(creator, h); }
+                return r;
+            }
+        }
+        return fail(BAD);
+    }
+
+    pub fn worker_drain(inout self, home: u32) -> WpsResult {
+        for i in 0usize..self.workers.len() {
+            let w = self.workers.as_slice()[i];
+            if w.idle && w.home == home {
+                let _ = self.workers.swap_remove(i);
+                return ok(w.slot);
+            }
+        }
+        return ok(0);
+    }
+
+    pub fn nt_query(self, pid: u32, h: u64, class: u32, mask: u64, out: MutSlice[u64]) -> WpsResult {
+        let r = self.process_target(pid, h, 0x1000);
+        if r.error != 0 {
+            return fail(if r.error == DENIED { 0xc0000022u32 } else { 0xc0000008u32 });
+        }
+        if class != 0 && class != 26 { return fail(0xc0000003); }
+        let n = if class == 26 { 1usize } else { 6usize };
+        if out.len() < n {
+            return WpsResult { value: (n * 8) as u64, error: 0xc0000004, ..default };
+        }
+        if class == 26 {
+            out[0] = 0;
+            return ok(8);
+        }
+        let p = self.processes.as_slice()[self.process(r.value as u32)];
+        out[0] = self.objects.as_slice()[self.object(p.id)].code as u64;
+        out[1] = p.peb;
+        out[2] = mask;
+        out[3] = 8;
+        out[4] = r.value;
+        out[5] = p.parent as u64;
+        return ok(48);
+    }
+
+    pub fn handle_activity(self, pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult {
+        let a = self.resolve(pid, h, 0);
+        let i = self.object(a.id);
+        if i == NONE { return fail(BAD); }
+        let o = self.objects.as_slice()[i];
+        if out.len() < 3 { return fail(122); }
+        out[0] = o.signals;
+        out[1] = o.resets;
+        out[2] = o.acquired;
+        return pair(o.id, o.refs as u64);
+    }
+
+    fn external(self, pid: u32, h: u64) -> usize {
+        for i in 0usize..self.foreign.len() {
+            let a = self.foreign.as_slice()[i];
+            if a.pid == pid && a.h == h { return i; }
+        }
+        return NONE;
+    }
+
+    pub fn association(inout self, pid: u32, h: u64, forget: bool) -> WpsResult {
+        let i = self.find(pid, h);
+        let j = self.external(pid, h);
+        if i == NONE && j == NONE { return fail(BAD); }
+        let a = if i != NONE { self.aliases.at[i].alias } else { self.foreign.as_slice()[j] };
+        if forget {
+            if i != NONE {
+                self.aliases.at[i].alias.cq = 0;
+                self.aliases.at[i].alias.key = 0;
+            }
+            else { let _ = self.foreign.swap_remove(j); }
+            self.completed.retain(|c| { return c.pid != pid || c.h != h; });
+        }
+        return pair(a.cq, a.key);
+    }
+
+    pub fn cq_batch(inout self, pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult can(Alloc) {
+        let id = self.typed(pid, h, IOCP);
+        if id == 0 { return fail(BAD); }
+        if out.len() < 4 { return fail(ARG); }
+        var count = 0usize;
+        for i in 0usize..(out.len() / 4) {
+            var available = false;
+            for j in 0usize..self.packets.len() {
+                if self.packets.as_slice()[j].id == id {
+                    available = true;
+                    break;
+                }
+            }
+            if !available { break; }
+            let packet = self.cq_get(pid, h, 0, 0, 0);
+            out[i * 4] = packet.value;
+            out[i * 4 + 1] = packet.extra;
+            out[i * 4 + 2] = status(packet.error, true);
+            out[i * 4 + 3] = packet.flags as u64;
+            count += 1;
+        }
+        if count == 0 { return fail(258); }
+        return ok(count as u64);
+    }
+
+    pub fn thread_context(self, pid: u32, h: u64, tid: u64, current_rsp: u64, flags: u32, out: MutSlice[u8]) -> WpsResult {
+        let a = self.resolve(pid, h, tid);
+        let o = self.object(a.id);
+        if o == NONE || self.objects.as_slice()[o].kind != THREAD { return fail(BAD); }
+        if (a.access & 8) == 0 { return fail(DENIED); }
+        let k = self.thread(self.objects.as_slice()[o].tid);
+        if k == NONE || self.threads.at[k].state.id != a.id { return fail(BAD); }
+        if out.len() < 256 { return fail(ARG); }
+        let t = self.threads.at[k].state;
+        let lo = checked_add(t.low, 4096u64) ?? u64.MAX;
+        var rsp = 0u64;
+        if h == u64.MAX - 1 { rsp = current_rsp; }
+        else if t.rsp >= lo && t.rsp < t.high {
+            rsp = t.rsp;
+            if !t.parked {
+                rsp = if rsp - lo > 65536 { rsp - 65536 } else { lo };
+            }
+        } else if t.high > lo {
+            rsp = if t.high - lo > 262144 { t.high - 262144 } else { lo };
+        }
+        if (flags & 1) != 0 {
+            word(out, 56, 51, 2);
+            word(out, 66, 43, 2);
+            word(out, 68, 514, 4);
+            word(out, 152, rsp, 8);
+            word(out, 248, t.rip, 8);
+        }
+        if (flags & 2) != 0 {
+            for i in 0usize..16usize {
+                let off = 120 + i * 8;
+                word(out, off, if off == 152 || off == 160 { rsp } else { 0u64 }, 8);
+            }
+        }
+        if (flags & 4) != 0 {
+            for j in 0usize..4usize { word(out, 58 + j * 2, 43, 2); }
+        }
+        return pair(rsp, t.rip);
+    }
+
+    pub fn image_path(self, pid: u32, h: u64, module: u64, native: bool, leaf: bool, out: MutSlice[u8]) -> WpsResult {
+        let target = self.process_target(pid, h, if module == 0 { 0x1000u32 } else { 0x410u32 });
+        if target.error != 0 { return target; }
+        let child = target.value as u32;
+        var m = self.property(child, 1, "");
+        if module != 0 && self.processes.as_slice()[self.process(child)].image != module {
+            var key = [0u8; 8];
+            word(key.as_mut_slice(), 0, module, 8);
+            m = self.property(child, 5, key[..]);
+        }
+        if m == NONE { return fail(126); }
+        return win_path(self.metadata.at[m].data.as_slice(), native, leaf, out);
+    }
+
+    pub fn process_state(self, pid: u32) -> WpsResult {
+        let k = self.process(pid);
+        if k == NONE { return fail(BAD); }
+        let p = self.processes.as_slice()[k];
+        let status = if p.cleaned { 2u32 } else if p.stopped { 1u32 } else { 0u32 };
+        return WpsResult { value: self.live_threads(pid).value, extra: self.primary, flags: status, ..default };
+    }
+
+    pub fn signal_wait(inout self, pid: u32, tid: u64, h: u64, target: u64, ms: u32, now: u64) -> WpsResult can(Alloc) {
+        let i = self.object(self.resolve(pid, h, tid).id);
+        if i == NONE { return invalid(BAD); }
+        if self.waiter(pid, tid) != NONE { return invalid(BUSY); }
+        try self.waits.reserve(1) else |e| return invalid(OOM);
+        let kind = self.objects.as_slice()[i].kind;
+        var r = fail(BAD);
+        if kind == EVENT { r = self.event(pid, h, 1); }
+        else if kind == SEM { r = self.release_semaphore(pid, h, 1); }
+        else if kind == MUTEX { r = self.release_mutex(pid, h, tid); }
+        if r.error != 0 { return invalid(r.error); }
+        let one = [target];
+        return self.wait(pid, tid, one[..], false, ms, now);
+    }
+}

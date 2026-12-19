@@ -1,0 +1,84 @@
+import std.alloc.mem.{ alloc_typed, free_typed, move_bytes, copy_bytes };
+
+pub const PAGE: usize = 4096;
+pub const FOLIO: usize = 65536;
+pub const MIB: usize = 1048576;
+@repr(C)
+pub struct Key { pub mount: u64 = 0, pub inode: u32 = 0 }
+impl Key {
+    pub fn shard(self) -> usize {
+        let h = (((0xcbf29ce484222325u64 ^ self.mount) *% 1099511628211u64) ^ (self.inode as u64)) *% 1099511628211u64;
+        return ((h ^ (h >> 32)) & 63) as usize;
+    }
+    pub fn virtual_inode(self) -> bool { return (self.inode & 0x80000000) != 0; }
+    pub fn same(self, k: Key) -> bool { return self.mount == k.mount && self.inode == k.inode; }
+    pub fn before(self, k: Key) -> bool { return self.mount < k.mount || (self.mount == k.mount && self.inode < k.inode); }
+}
+@repr(C)
+pub struct Size { pub value: u64 = 0, pub known: bool = false }
+pub fn some_size(v: u64) -> Size { return Size { value: v, known: true }; }
+pub fn smaller(a: Size, b: Size) -> Size {
+    if !a.known || (b.known && b.value < a.value) { return b; }
+    return a;
+}
+@repr(C)
+pub struct Generation { pub value: u32 = 0, pub known: bool = false }
+@repr(C)
+pub struct Frame { pub token: usize = 0, pub data: usize = 0, pub phys: u64 = 0, pub bytes: usize = 0 }
+// Frame tokens transfer on successful allocation. Return the exact token on
+// release, including a rejected span. Completion runs under the inode lock.
+@repr(C)
+pub struct Hooks {
+    pub ctx: usize, pub acquire: fn(usize, usize, usize) -> Frame can(Alloc),
+    pub release: fn(usize, Frame) can(Alloc),
+    pub complete: fn(usize, Key, Size, u64) can(Alloc)
+}
+pub fn fits[T](p: usize, n: usize) -> bool {
+    let size = size_of::[T]();
+    return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
+}
+pub fn ptr(p: usize) -> *mut u8 { return trust(RawPtr) { p as *mut u8 }; }
+pub fn copy(dst: usize, src: usize, n: usize) {
+    if n > 0 { trust(RawPtr) { copy_bytes(ptr(dst), ptr(src) as *u8, n); } }
+}
+
+// Ordered tables own their storage. Only the locked shard may grow or
+// compact them. Rows contain stable handles and never self-references.
+pub struct Rows[T] { pub base: usize = 0, pub len: usize = 0, cap: usize = 0 }
+impl[T] Rows[T] {
+    pub fn empty() -> Rows[T] { return Rows { ..default }; }
+    pub fn at(self, i: usize) -> *mut T { return trust(RawPtr) { ptr_add(self.base as *mut T, i) }; }
+    pub fn get(self, i: usize) -> T { return trust(RawPtr) { *self.at(i) }; }
+    pub fn reserve(inout self, n: usize) -> bool can(Alloc) {
+        if n <= self.cap { return true; }
+        let cap = max(n, max(4usize, saturating_add(self.cap, self.cap / 2)));
+        let p = alloc_typed::[T](cap);
+        if p as usize == 0 { return false; }
+        copy(p as usize, self.base, self.len * size_of::[T]());
+        self.release_storage();
+        self.base = p as usize;
+        self.cap = cap;
+        return true;
+    }
+    pub fn release_storage(self) can(Alloc) { free_typed::[T](trust(RawPtr) { self.base as *mut T }); }
+    // Capacity is reserved before changing ownership of any row.
+    pub fn insert(inout self, i: usize, item: T) {
+        trust(RawPtr) {
+            if i < self.len { move_bytes(self.at(i + 1) as *mut u8, self.at(i) as *u8, (self.len - i) * size_of::[T]()); }
+            copy_bytes(self.at(i) as *mut u8, raw_ptr(item) as *u8, size_of::[T]());
+        }
+        self.len += 1;
+    }
+    pub fn erase(inout self, i: usize, n: usize) {
+        if i + n < self.len {
+            trust(RawPtr) { move_bytes(self.at(i) as *mut u8, self.at(i + n) as *u8, (self.len - i - n) * size_of::[T]()); }
+        }
+        self.len -= n;
+    }
+}
+pub fn zero_bytes(dst: usize, n: usize) {
+    if n != 0 {
+        let bytes = trust(RawPtr) { mut_slice_from_raw(ptr(dst), n) };
+        for i in 0usize..n { bytes[i] = 0; }
+    }
+}

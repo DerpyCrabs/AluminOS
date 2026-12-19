@@ -1,0 +1,432 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+
+const CAPACITY: usize = 1024usize;
+const RECYCLED: usize = 32usize;
+
+pub linear struct StackLease { id: u64, recyclable: bool }
+pub linear struct TlsLease { id: u64 }
+enum Stack { Empty, Held(StackLease) }
+
+// Views are snapshots only. No handle or backing ownership crosses the lock.
+@repr(C)
+pub struct ThreadView {
+    pub tid: u64 = 0u64,
+    pub home: usize = 0usize,
+    pub promote_pending: u64 = 0u64,
+    pub prepared: bool = false,
+    pub live: bool = false,
+    pub exited: bool = false,
+    pub has_handle: bool = false,
+    pub released: bool = false,
+    pub reclaiming: bool = false,
+}
+
+pub linear struct ThreadLease {
+    state: ThreadView,
+    stack: Stack,
+    tls: TlsLease,
+}
+
+enum Slot { Empty, Held(ThreadLease) }
+linear struct Cache { slots: [Stack; RECYCLED], len: usize }
+linear struct Registry { slots: [Slot; CAPACITY], last: u64, cache: Cache }
+
+static THREADS: StaticIrqLinearOrderedMutex[Registry, 2] =
+StaticIrqLinearOrderedMutex::[Registry, 2].new(Registry {
+        slots: [Slot.Empty; 1024], last: 0u64, cache: Cache { slots: [Stack.Empty; 32], len: 0usize },
+    });
+
+@max_stack(4096)
+fn find(r: Registry, tid: u64) -> usize
+ensures(result == CAPACITY || (result < CAPACITY && (match r.slots[result] {
+        Slot.Empty => false, Slot.Held(t) => t.state.tid == tid,
+    }))) {
+    for i in 0usize..CAPACITY {
+        if let Slot.Held(t) = r.slots[i] {
+            if t.state.tid == tid { return i; }
+        }
+    }
+    return CAPACITY;
+}
+
+@max_stack(4096)
+pub fn view(tid: u64) -> ThreadView can(LockLevel <= 2) {
+    return THREADS.with::[ThreadView](|inout r| {
+            let i = find(r, tid);
+            if i < CAPACITY {
+                if let Slot.Held(t) = r.slots[i] { return t.state; }
+            }
+            return ThreadView { ..default };
+        });
+}
+
+// IDs name native backings, including those still held by the recycle cache.
+// A claimed TLS record remains visible until native destruction finishes.
+@max_stack(4096)
+fn vacancy(r: Registry, stack: u64, tls: u64) -> usize
+ensures(result <= CAPACITY) {
+    for i in 0usize..RECYCLED {
+        if let Stack.Held(s) = r.cache.slots[i] {
+            if s.id == stack || s.id == tls { return CAPACITY; }
+        }
+    }
+    var free = CAPACITY;
+    var i = 0usize;
+    while i < CAPACITY
+    invariant(i <= CAPACITY && free <= CAPACITY)
+    decreases(CAPACITY - i) {
+        match r.slots[i] {
+            Slot.Empty => { if free == CAPACITY { free = i; } },
+            Slot.Held(t) => {
+                if t.tls.id == tls || t.tls.id == stack { return CAPACITY; }
+                if let Stack.Held(s) = t.stack {
+                    if s.id == stack || s.id == tls { return CAPACITY; }
+                }
+            },
+        }
+        i += 1usize;
+    }
+    return free;
+}
+
+@max_stack(4096)
+fn reserve(inout r: Registry, tid: u64, home: usize, stack: u64, tls: u64, promote: u64, recyclable: bool) -> bool
+ensures(!result || (r.last == tid && tid <= 2147483647u64 && home < 64usize &&
+    stack != 0u64 && tls != 0u64 && stack != tls)) {
+    if tid <= r.last || tid > 2147483647u64 || home >= 64usize || stack == 0u64 || tls == 0u64 || stack == tls { return false; }
+    let i = vacancy(r, stack, tls);
+    if i >= CAPACITY { return false; }
+    let slot = inout r.slots[i];
+    match move slot {
+        Slot.Held(t) => { slot = Slot.Held(move t); return false; },
+        Slot.Empty => {
+            let state = ThreadView { tid: tid, home: home, prepared: true, promote_pending: promote, ..default };
+            slot = Slot.Held(ThreadLease {
+                    state: state, stack: Stack.Held(StackLease { id: stack, recyclable: recyclable }), tls: TlsLease { id: tls },
+                });
+            r.last = tid;
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn prepare(tid: u64, home: usize, stack: u64, tls: u64, promote: u64, recyclable: bool) -> bool can(LockLevel <= 2) {
+    return THREADS.with::[bool](|inout r| reserve(inout r, tid, home, stack, tls, promote, recyclable));
+}
+
+@max_stack(4096)
+fn replace_lease_stack(inout stack: Stack, old_stack: u64, new_stack: u64) -> bool
+requires(old_stack != 0u64 && new_stack != 0u64 && old_stack != new_stack) {
+    var ok = false;
+    match move stack {
+        Stack.Empty => {
+            stack = Stack.Empty;
+        },
+        Stack.Held(s) => {
+            if s.id != old_stack {
+                stack = Stack.Held(move s);
+            } else {
+                let StackLease { id: _, recyclable: _ } = move s;
+                stack = Stack.Held(StackLease { id: new_stack, recyclable: false });
+                ok = true;
+            }
+        },
+    }
+    return ok;
+}
+
+@max_stack(4096)
+fn swap_prepared_stack(inout r: Registry, tid: u64, old_stack: u64, new_stack: u64) -> bool
+ensures(!result || (old_stack != 0u64 && new_stack != 0u64 && old_stack != new_stack)) {
+    if tid == 0u64 || old_stack == 0u64 || new_stack == 0u64 || old_stack == new_stack { return false; }
+    for ci in 0usize..RECYCLED {
+        if let Stack.Held(s) = r.cache.slots[ci] {
+            if s.id == new_stack { return false; }
+        }
+    }
+    var target = CAPACITY;
+    var j = 0usize;
+    while j < CAPACITY
+    invariant(j <= CAPACITY && target <= CAPACITY)
+    decreases(CAPACITY - j) {
+        if let Slot.Held(t) = r.slots[j] {
+            if t.tls.id == new_stack { return false; }
+            if let Stack.Held(s) = t.stack {
+                if s.id == new_stack { return false; }
+            }
+            if t.state.tid == tid { target = j; }
+        }
+        j += 1usize;
+    }
+    if target >= CAPACITY { return false; }
+    let slot = inout r.slots[target];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Held(lease) => {
+            var t = move lease;
+            let ok = if !t.state.prepared || t.state.live || t.state.exited || t.state.has_handle || t.state.reclaiming {
+                false
+            } else {
+                replace_lease_stack(inout t.stack, old_stack, new_stack)
+            };
+            slot = Slot.Held(move t);
+            return ok;
+        },
+    }
+}
+
+// Replace an initial prepared stack with a non-recyclable backing before
+// publication. Returning true releases `old_stack` for immediate unmap.
+@max_stack(4096)
+pub fn replace_stack(tid: u64, old_stack: u64, new_stack: u64) -> bool can(LockLevel <= 2) {
+    return THREADS.with::[bool](|inout r| swap_prepared_stack(inout r, tid, old_stack, new_stack));
+}
+
+// Publication can precede handle installation on a remote home. Neither
+// detachment nor a wakeup implies exit, and exit alone does not consume a
+// scheduler handle. Only a successful home-side try_join does that.
+pub enum Action { Publish, Install, Exit, Join, Detach, Release, Abort }
+
+@max_stack(4096)
+fn change(inout v: ThreadView, action: Action, home: usize, caller: u64) -> bool
+ensures(!result || (match action {
+        Action.Publish => !v.prepared && v.live && !v.has_handle,
+        Action.Install => home == v.home && v.live && v.has_handle,
+        Action.Exit => home == v.home && !v.live && v.exited && v.has_handle,
+        Action.Join => home == v.home && v.exited && !v.live && !v.has_handle,
+        Action.Detach => !v.prepared && v.released,
+        Action.Release => !v.prepared && v.released && caller != v.tid,
+        Action.Abort => !v.prepared && !v.live && !v.has_handle && v.exited && v.released,
+    })) {
+    if v.reclaiming { return false; }
+    match action {
+        Action.Publish => {
+            if !v.prepared || v.has_handle || v.exited { return false; }
+            v.prepared = false;
+            v.live = true;
+        },
+        Action.Install => {
+            if home != v.home || !v.live || v.has_handle { return false; }
+            v.has_handle = true;
+        },
+        Action.Exit => {
+            if home != v.home || !v.live || !v.has_handle { return false; }
+            v.live = false;
+            v.exited = true;
+            v.promote_pending = 0u64;
+        },
+        Action.Join => {
+            if home != v.home || !v.exited || v.live || !v.has_handle { return false; }
+            v.has_handle = false;
+        },
+        Action.Detach => {
+            if v.prepared || v.released { return false; }
+            v.released = true;
+        },
+        Action.Release => {
+            if v.prepared || v.released || caller == v.tid || caller == 0u64 { return false; }
+            v.released = true;
+        },
+        Action.Abort => {
+            if !v.prepared || v.live || v.has_handle { return false; }
+            v.prepared = false;
+            v.exited = true;
+            v.released = true;
+            v.promote_pending = 0u64;
+        },
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn update(tid: u64, action: Action, home: usize, caller: u64) -> bool can(LockLevel <= 2) {
+    return THREADS.with::[bool](|inout r| {
+            let i = find(r, tid);
+            if i >= CAPACITY { return false; }
+            let slot = inout r.slots[i];
+            match move slot {
+                Slot.Empty => { slot = Slot.Empty; return false; },
+                Slot.Held(lease) => {
+                    var t = move lease;
+                    let ok = change(inout t.state, action, home, caller);
+                    slot = Slot.Held(move t);
+                    return ok;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+fn promote(inout v: ThreadView, home: usize) -> u64
+ensures(result == 0u64 || (v.live && v.home == home && v.promote_pending == 0u64)) {
+    if !v.live || v.home != home { return 0u64; }
+    let mask = v.promote_pending;
+    v.promote_pending = 0u64;
+    return mask;
+}
+
+@max_stack(4096)
+pub fn take_promotion(current: u64, home: usize) -> u64 can(LockLevel <= 2) {
+    return THREADS.with::[u64](|inout r| {
+            let i = find(r, current);
+            if i >= CAPACITY { return 0u64; }
+            let slot = inout r.slots[i];
+            match move slot {
+                Slot.Empty => { slot = Slot.Empty; return 0u64; },
+                Slot.Held(lease) => {
+                    var t = move lease;
+                    let mask = promote(inout t.state, home);
+                    slot = Slot.Held(move t);
+                    return mask;
+                },
+            }
+        });
+}
+
+@repr(C)
+pub struct StackReceipt { pub id: u64 = 0u64, pub recycled: bool = false }
+
+// Only a contiguous 2 MiB floor stack is recyclable. The native caller
+// classifies the backing at preparation. A full cache returns it for unmap.
+@max_stack(4096)
+fn release_stack(inout stack: Stack, inout cache: Cache, v: ThreadView, home: usize) -> StackReceipt
+ensures((result.id == 0u64 && !result.recycled) || (v.home == home && v.exited && !v.prepared && !v.live && !v.has_handle &&
+    (match stack { Stack.Empty => true, Stack.Held(_) => false })))
+ensures(!result.recycled || cache.len <= RECYCLED) {
+    if home != v.home || !v.exited || v.prepared || v.live || v.has_handle { return StackReceipt { ..default }; }
+    match move stack {
+        Stack.Empty => { stack = Stack.Empty; return StackReceipt { ..default }; },
+        Stack.Held(s) => {
+            stack = Stack.Empty;
+            if s.recyclable && cache.len < RECYCLED {
+                let slot = inout cache.slots[cache.len];
+                match move slot {
+                    Stack.Empty => {
+                        let id = s.id;
+                        slot = Stack.Held(move s);
+                        cache.len += 1usize;
+                        return StackReceipt { id: id, recycled: true };
+                    },
+                    Stack.Held(other) => { slot = Stack.Held(move other); },
+                }
+            }
+            let StackLease { id, recyclable: _ } = move s;
+            return StackReceipt { id: id, recycled: false };
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn take_stack(tid: u64, home: usize) -> StackReceipt can(LockLevel <= 2) {
+    return THREADS.with::[StackReceipt](|inout r| {
+            let i = find(r, tid);
+            if i >= CAPACITY { return StackReceipt { ..default }; }
+            let slot = inout r.slots[i];
+            match move slot {
+                Slot.Empty => { slot = Slot.Empty; return StackReceipt { ..default }; },
+                Slot.Held(lease) => {
+                    var t = move lease;
+                    let receipt = release_stack(inout t.stack, inout r.cache, t.state, home);
+                    slot = Slot.Held(move t);
+                    return receipt;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+fn pop(inout cache: Cache) -> u64
+ensures(result == 0u64 || cache.len < RECYCLED) {
+    if cache.len == 0usize || cache.len > RECYCLED { return 0u64; }
+    let i = cache.len - 1usize;
+    let slot = inout cache.slots[i];
+    match move slot {
+        Stack.Empty => { slot = Stack.Empty; return 0u64; },
+        Stack.Held(s) => {
+            let StackLease { id, recyclable: _ } = move s;
+            slot = Stack.Empty;
+            cache.len = i;
+            return id;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn pop_stack() -> u64 can(LockLevel <= 2) {
+    return THREADS.with::[u64](|inout r| pop(inout r.cache));
+}
+
+// Claim once, destroy native TLS outside the lock, then publish removal.
+// This is the reserved edit/take/drop interval in thread_records.rs.
+@max_stack(4096)
+fn claim(inout v: ThreadView, home: usize, tls: u64) -> u64
+ensures(result == 0u64 || (result == tls && home == v.home && v.exited && !v.prepared && !v.live &&
+    !v.has_handle && v.released && v.reclaiming)) {
+    if home != v.home || !v.exited || v.prepared || v.live || v.has_handle || !v.released || v.reclaiming { return 0u64; }
+    v.reclaiming = true;
+    return tls;
+}
+
+@max_stack(4096)
+pub fn claim_tls(tid: u64, home: usize) -> u64 can(LockLevel <= 2) {
+    return THREADS.with::[u64](|inout r| {
+            let i = find(r, tid);
+            if i >= CAPACITY { return 0u64; }
+            let slot = inout r.slots[i];
+            match move slot {
+                Slot.Empty => { slot = Slot.Empty; return 0u64; },
+                Slot.Held(lease) => {
+                    var t = move lease;
+                    var id = 0u64;
+                    if let Stack.Empty = t.stack { id = claim(inout t.state, home, t.tls.id); }
+                    slot = Slot.Held(move t);
+                    return id;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+fn consume_tls(own tls: TlsLease, v: ThreadView, tid: u64, home: usize, tls_id: u64)
+requires(tls.id == tls_id && v.tid == tid && v.home == home)
+requires(v.reclaiming && v.exited && !v.prepared && !v.live && !v.has_handle && v.released) {
+    let TlsLease { id: _ } = move tls;
+}
+
+@max_stack(4096)
+fn finish(inout slot: Slot, tid: u64, home: usize, tls_id: u64) -> bool
+ensures(!result || (match slot { Slot.Empty => true, Slot.Held(_) => false })) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Held(t) => {
+            let v = t.state;
+            if v.tid != tid || v.home != home || t.tls.id != tls_id || !v.reclaiming || !v.exited ||
+            v.prepared || v.live || v.has_handle || !v.released {
+                slot = Slot.Held(move t);
+                return false;
+            }
+            let ThreadLease { state, stack, tls } = move t;
+            match move stack {
+                Stack.Held(s) => {
+                    slot = Slot.Held(ThreadLease { state: state, stack: Stack.Held(move s), tls: move tls });
+                    return false;
+                },
+                Stack.Empty => {
+                    consume_tls(move tls, state, tid, home, tls_id);
+                    slot = Slot.Empty;
+                    return true;
+                },
+            }
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn retire(tid: u64, home: usize, tls: u64) -> bool can(LockLevel <= 2) {
+    return THREADS.with::[bool](|inout r| {
+            let i = find(r, tid);
+            if i >= CAPACITY { return false; }
+            return finish(inout r.slots[i], tid, home, tls);
+        });
+}

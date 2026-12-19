@@ -1,0 +1,210 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr, replace };
+
+pub const RGN_AND: i32 = 1;
+pub const RGN_OR: i32 = 2;
+pub const RGN_XOR: i32 = 3;
+pub const RGN_DIFF: i32 = 4;
+pub const RGN_COPY: i32 = 5;
+pub const ERROR: i32 = 0;
+pub const NULLREGION: i32 = 1;
+pub const SIMPLEREGION: i32 = 2;
+pub const COMPLEXREGION: i32 = 3;
+
+@repr(C)
+pub struct Point { pub x: i32 = 0, pub y: i32 = 0 }
+@repr(C)
+pub struct Rect { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+pub fn point(x: i32, y: i32) -> Point { return Point { x: x, y: y }; }
+pub fn rect(l: i32, t: i32, r: i32, b: i32) -> Rect { return Rect { left: l, top: t, right: r, bottom: b }; }
+pub fn lo(a: i32, b: i32) -> i32 { return if a < b { a } else { b }; }
+pub fn hi(a: i32, b: i32) -> i32 { return if a > b { a } else { b }; }
+pub fn clamp(n: i64) -> i32 {
+    if n < (i32.MIN as i64) { return i32.MIN; }
+    if n > (i32.MAX as i64) { return i32.MAX; }
+    return n as i32;
+}
+impl Rect {
+    pub fn empty(self) -> bool { return self.left >= self.right || self.top >= self.bottom; }
+    pub fn normalized(self) -> Rect { return rect(lo(self.left, self.right), lo(self.top, self.bottom), hi(self.left, self.right), hi(self.top, self.bottom)); }
+    pub fn intersect(self, b: Rect) -> Rect { return rect(hi(self.left, b.left), hi(self.top, b.top), lo(self.right, b.right), lo(self.bottom, b.bottom)); }
+    pub fn offset(self, p: Point) -> Option[Rect] {
+        let l = checked_add(self.left, p.x) ?? return None;
+        let t = checked_add(self.top, p.y) ?? return None;
+        let r = checked_add(self.right, p.x) ?? return None;
+        let b = checked_add(self.bottom, p.y) ?? return None;
+        return Some(rect(l, t, r, b));
+    }
+    pub fn same(self, b: Rect) -> bool { return self.left == b.left && self.right == b.right && self.top == b.top && self.bottom == b.bottom; }
+}
+
+struct Event { y: i32, id: usize, enter: bool }
+struct Edge { x: i32, a: i64, b: i64 }
+
+pub linear struct Region { pub boxes: Vec[Rect] }
+impl Region {
+    pub fn new() -> Region { return Region { boxes: Vec::[Rect].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Region { boxes } = move self;
+        (move boxes).dispose();
+    }
+    pub fn assign(inout self, own next: Region) can(Alloc) {
+        let prev = replace(inout self, move next);
+        (move prev).dispose();
+    }
+    pub fn copy(self) -> Result[Region, MemErr] can(Alloc) {
+        let boxes = try self.boxes.clone();
+        return Ok(Region { boxes: move boxes });
+    }
+    pub fn set_rect(inout self, r: Rect) -> bool can(Alloc) {
+        let n = r.normalized();
+        if !n.empty() && self.boxes.is_empty() {
+            try self.boxes.push(n) else |e| return false;
+        } else if n.empty() { self.boxes.clear(); }
+        else { self.boxes.truncate(1); self.boxes.at[0] = n; }
+        return true;
+    }
+    pub fn bounds(self) -> Rect {
+        if self.boxes.is_empty() { return Rect { ..default }; }
+        var b = self.boxes.at[0];
+        for i in 1usize..self.boxes.len() {
+            let r = self.boxes.at[i];
+            b.left = lo(b.left, r.left);
+            b.right = hi(b.right, r.right);
+            b.bottom = r.bottom;
+        }
+        return b;
+    }
+    pub fn complexity(self) -> i32 {
+        if self.boxes.is_empty() { return NULLREGION; }
+        return if self.boxes.len() == 1 { SIMPLEREGION } else { COMPLEXREGION };
+    }
+    pub fn offset(inout self, p: Point) -> i32 {
+        if self.boxes.is_empty() { return NULLREGION; }
+        let _ = self.bounds().offset(p) ?? return ERROR;
+        for i in 0usize..self.boxes.len() {
+            let r = self.boxes.at[i].offset(p) ?? return ERROR;
+            self.boxes.at[i] = r;
+        }
+        return self.complexity();
+    }
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        var i = 0usize;
+        var end = self.boxes.len();
+        while i < end {
+            let mid = i + (end - i) / 2;
+            let r = self.boxes.at[mid];
+            if r.bottom <= y || (r.top <= y && r.right <= x) { i = mid + 1; } else { end = mid; }
+        }
+        if i == self.boxes.len() { return false; }
+        let r = self.boxes.at[i];
+        return r.top <= y && r.left <= x;
+    }
+    pub fn overlaps(self, r: Rect) -> bool {
+        for i in 0usize..self.boxes.len() {
+            let b = self.boxes.at[i];
+            if b.top >= r.bottom { break; }
+            if !b.intersect(r).empty() { return true; }
+        }
+        return false;
+    }
+    pub fn equal(self, b: Region) -> bool {
+        if self.boxes.len() != b.boxes.len() { return false; }
+        for i in 0usize..self.boxes.len() { if !self.boxes.at[i].same(b.boxes.at[i]) { return false; } }
+        return true;
+    }
+    pub fn combine(self, b: Region, mode: i32) -> Result[Region, MemErr] can(Alloc) {
+        if mode == RGN_COPY { return self.copy(); }
+        return sweep(self.boxes.as_slice(), b.boxes.as_slice(), mode);
+    }
+}
+fn box_at(a: Slice[Rect], b: Slice[Rect], i: usize) -> Rect {
+    if i < a.len() { return a[i]; }
+    return b[i - a.len()];
+}
+fn inside(a: i64, b: i64, mode: i32) -> bool {
+    if mode == RGN_AND { return a > 0 && b > 0; }
+    if mode == RGN_OR { return a > 0 || b > 0; }
+    if mode == RGN_XOR { return (a > 0) != (b > 0); }
+    return a > 0 && b == 0;
+}
+fn merge_band(inout boxes: Vec[Rect], start: usize, band: Slice[Rect]) -> Result[usize, MemErr] can(Alloc) {
+    var same = boxes.len() - start == band.len();
+    if same {
+        for j in 0usize..band.len() {
+            let p = boxes.at[start + j];
+            if p.bottom != band[j].top || p.left != band[j].left || p.right != band[j].right { same = false; break; }
+        }
+    }
+    if same {
+        for j in 0usize..band.len() { boxes.at[start + j].bottom = band[j].bottom; }
+        return Ok(start);
+    }
+    let next = boxes.len();
+    try boxes.extend_from_slice(band);
+    return Ok(next);
+}
+// Each active rectangle contributes two signed x events to its scan band.
+pub fn sweep(a: Slice[Rect], b: Slice[Rect], mode: i32) -> Result[Region, MemErr] can(Alloc) {
+    ensure(mode >= 1 && mode <= 4, MemErr.Overflow);
+    let count = a.len() + b.len();
+    var events = Vec::[Event].new();
+    defer (move events).dispose();
+    for i in 0usize..count {
+        let r = box_at(a, b, i);
+        ensure(!r.empty(), MemErr.Overflow);
+        try events.push(Event { y: r.top, id: i, enter: true });
+        try events.push(Event { y: r.bottom, id: i, enter: false });
+    }
+    events.sort_by(|p, q| { return p.y < q.y; });
+    var active = Vec::[usize].new();
+    defer (move active).dispose();
+    var slots = try Vec::[usize].filled(count, 0);
+    defer (move slots).dispose();
+    var edges = Vec::[Edge].new();
+    defer (move edges).dispose();
+    var band = Vec::[Rect].new();
+    defer (move band).dispose();
+    var result = Region.new();
+    errdefer (move result).dispose();
+    var start = 0usize;
+    for i in 0usize..events.len() {
+        let ev = events.at[i];
+        if ev.enter {
+            slots.at[ev.id] = active.len();
+            try active.push(ev.id);
+        } else {
+            let at = slots.at[ev.id];
+            let _ = active.swap_remove(at);
+            if at < active.len() { slots.at[active.at[at]] = at; }
+        }
+        if i + 1 == events.len() || events.at[i + 1].y == ev.y || active.is_empty() { continue; }
+        let bottom = events.at[i + 1].y;
+        edges.clear();
+        for j in 0usize..active.len() {
+            let id = active.at[j];
+            let r = box_at(a, b, id);
+            let d = if id < a.len() { 1i64 } else { 0i64 };
+            try edges.push(Edge { x: r.left, a: d, b: 1 - d });
+            try edges.push(Edge { x: r.right, a: -d, b: d - 1 });
+        }
+        edges.sort_by(|p, q| { return p.x < q.x; });
+        band.clear();
+        var n = 0i64;
+        var m = 0i64;
+        var open = false;
+        var left = 0i32;
+        for j in 0usize..edges.len() {
+            let edge = edges.at[j];
+            n += edge.a;
+            m += edge.b;
+            if j + 1 < edges.len() && edges.at[j + 1].x == edge.x { continue; }
+            let fill = inside(n, m, mode);
+            if fill && !open { left = edge.x; }
+            if !fill && open { try band.push(rect(left, ev.y, edge.x, bottom)); }
+            open = fill;
+        }
+        start = try merge_band(inout result.boxes, start, band.as_slice());
+    }
+    return Ok(move result);
+}

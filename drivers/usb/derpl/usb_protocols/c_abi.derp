@@ -1,0 +1,129 @@
+// Error codes are 0 success, 1 bounds, 2 descriptor, 3 class or feature unavailable,
+// 4 busy, 5 completion, 6 malformed SCSI data, 7 check condition.
+// Slices borrow caller storage for one call. Retain the returned state
+// and its backing arrays together. Only the producer ring owns a handle.
+import classes.{ UsbChannel, UsbCount, UsbPipes, UsbChoice, usb_channels, usb_interval, usb_storage, usb_choose };
+import configuration.{ UsbConfig, UsbRecord, usb_config };
+import hid.{ UsbButtons, UsbField, UsbLayout, usb_buttons, usb_consumer_keys, usb_layout };
+import hub.{ UsbRoute, UsbHub, UsbStatus, usb_route, usb_below, usb_hub, usb_changes, usb_status, usb_setup };
+import input.{ UsbEvent, UsbPen, UsbBatch, UsbQueue, usb_keyboard, usb_pen_device, usb_pen, usb_push, usb_pop, usb_close };
+import pointer.{ UsbPointer, usb_pointer };
+import ring.{ UsbTrb, UsbFields, UsbRing, UsbConsumer, usb_trb, usb_fields, usb_ring_open, usb_ring, usb_consumer };
+import scsi.{ UsbSense, UsbCapacity, UsbDisk, UsbReceipt, UsbPhase, usb_sense, usb_luns, usb_capacity, usb_cdb, usb_probe, usb_discover, usb_disk_io, usb_command, usb_task, usb_csw, usb_iu, usb_phase, usb_exact };
+
+@export("C")
+pub fn usbp_channels(b: Slice[u8], records: Slice[UsbRecord], hub: bool, single: bool, out: MutSlice[UsbChannel]) -> UsbCount { return usb_channels(b, records, hub, single, out); }
+
+@export("C")
+pub fn usbp_interval(speed: u8, interval: u8) -> u8 { return usb_interval(speed, interval); }
+
+@export("C")
+pub fn usbp_storage(b: Slice[u8], records: Slice[UsbRecord], number: u8, alt: u8, uas: bool) -> UsbPipes { return usb_storage(b, records, number, alt, uas); }
+
+@export("C")
+pub fn usbp_choose(first: UsbChoice, b: Slice[u8], rs: Slice[UsbRecord], policy: u8, last: bool) -> UsbChoice { return usb_choose(first, b, rs, policy, last); }
+
+@export("C")
+pub fn usbp_config(b: Slice[u8], out: MutSlice[UsbRecord]) -> UsbConfig { return usb_config(b, out); }
+
+@export("C")
+pub fn usbp_buttons(b: Slice[u8], usages: MutSlice[u16]) -> UsbButtons { return usb_buttons(b, usages); }
+
+@export("C")
+pub fn usbp_consumer_keys(prev: UsbButtons, usages: Slice[u16], b: Slice[u8], raw: bool, disconnect: bool, out: MutSlice[UsbEvent]) -> UsbButtons { return usb_consumer_keys(prev, usages, b, raw, disconnect, out); }
+
+@export("C")
+pub fn usbp_layout(b: Slice[u8], out: MutSlice[UsbField]) -> UsbLayout { return usb_layout(b, out); }
+
+@export("C")
+pub fn usbp_route(r: UsbRoute, op: u8, slot: u8) -> UsbRoute { return usb_route(r, op, slot); }
+
+@export("C")
+pub fn usbp_below(r: UsbRoute, ancestor: UsbRoute) -> bool { return usb_below(r, ancestor); }
+
+@export("C")
+pub fn usbp_hub(b: Slice[u8], qemu: bool, header: bool) -> UsbHub { return usb_hub(b, qemu, header); }
+
+@export("C")
+pub fn usbp_changes(n: u8, b: Slice[u8]) -> u32 { return usb_changes(n, b); }
+
+@export("C")
+pub fn usbp_status(b: Slice[u8], ss: bool) -> UsbStatus { return usb_status(b, ss); }
+
+@export("C")
+pub fn usbp_setup(op: u8, slot: u8, arg: u8, changes: u16, ss: bool) -> u64 { return usb_setup(op, slot, arg, changes, ss); }
+
+@export("C")
+pub fn usbp_keyboard(held: MutSlice[u8], b: Slice[u8], out: MutSlice[UsbEvent]) -> UsbCount { return usb_keyboard(held, b, out); }
+
+@export("C")
+pub fn usbp_pen_device(b: Slice[u8]) -> bool { return usb_pen_device(b); }
+
+@export("C")
+pub fn usbp_pen(last: UsbPen, b: Slice[u8], disconnect: bool, out: MutSlice[UsbEvent]) -> UsbPen { return usb_pen(last, b, disconnect, out); }
+
+@export("C")
+pub fn usbp_push(q: UsbQueue, batches: MutSlice[UsbBatch], events: MutSlice[UsbEvent], b: Slice[UsbEvent], stamp: UsbBatch) -> UsbQueue { return usb_push(q, batches, events, b, stamp); }
+
+@export("C")
+pub fn usbp_pop(q: UsbQueue, batches: Slice[UsbBatch], events: Slice[UsbEvent], out: MutSlice[UsbEvent]) -> UsbQueue { return usb_pop(q, batches, events, out); }
+
+@export("C")
+pub fn usbp_close(q: UsbQueue) -> UsbQueue { return usb_close(q); }
+
+@export("C")
+pub fn usbp_pointer(prev: UsbPointer, l: UsbLayout, storage: MutSlice[UsbField], b: Slice[u8], off: bool, out: MutSlice[UsbEvent]) -> UsbPointer { return usb_pointer(prev, l, storage, b, off, out); }
+
+@export("C")
+pub fn usbp_trb(kind: u8, parameter: u64, status: u32, flags: u32) -> UsbTrb { return usb_trb(kind, parameter, status, flags); }
+
+@export("C")
+pub fn usbp_fields(t: UsbTrb) -> UsbFields { return usb_fields(t); }
+
+@export("C")
+pub fn usbp_ring_open(base: u64, size: u32) -> UsbRing can(LockLevel <= 2) { return usb_ring_open(base, size); }
+
+@export("C")
+pub fn usbp_ring(id: u64, op: u32, count: u32, trb: UsbTrb) -> UsbRing can(LockLevel <= 2) { return usb_ring(id, op, count, trb); }
+
+@export("C")
+pub fn usbp_consumer(size: u32, next: u32, cycle: u32, control: u32, advance: bool) -> UsbConsumer { return usb_consumer(size, next, cycle, control, advance); }
+
+@export("C")
+pub fn usbp_sense(b: Slice[u8]) -> UsbSense { return usb_sense(b); }
+
+@export("C")
+pub fn usbp_luns(b: Slice[u8], out: MutSlice[u8]) -> UsbCount { return usb_luns(b, out); }
+
+@export("C")
+pub fn usbp_capacity(b: Slice[u8], wide: bool) -> UsbCapacity { return usb_capacity(b, wide); }
+
+@export("C")
+pub fn usbp_cdb(cap: UsbCapacity, write: bool, lba: u64, bytes: u64, out: MutSlice[u8]) -> u32 { return usb_cdb(cap, write, lba, bytes, out); }
+
+@export("C")
+pub fn usbp_probe(op: u8, out: MutSlice[u8]) -> usize { return usb_probe(op, out); }
+
+@export("C")
+pub fn usbp_discover(d: UsbDisk, b: Slice[u8], failed: bool, sense: UsbSense) -> UsbDisk { return usb_discover(d, b, failed, sense); }
+
+@export("C")
+pub fn usbp_disk_io(d: UsbDisk, op: u8, lba: u64, bytes: u64, out: MutSlice[u8]) -> UsbCount { return usb_disk_io(d, op, lba, bytes, out); }
+
+@export("C")
+pub fn usbp_command(uas: bool, tag: u32, lun: u8, cdb: Slice[u8], length: u32, incoming: bool, out: MutSlice[u8]) -> usize { return usb_command(uas, tag, lun, cdb, length, incoming, out); }
+
+@export("C")
+pub fn usbp_task(tag: u16, lun: u8, abort: bool, target: u16, out: MutSlice[u8]) -> bool { return usb_task(tag, lun, abort, target, out); }
+
+@export("C")
+pub fn usbp_csw(b: Slice[u8], tag: u32, length: u32, actual: u64) -> UsbReceipt { return usb_csw(b, tag, length, actual); }
+
+@export("C")
+pub fn usbp_iu(b: Slice[u8], check: bool, expected: u16) -> UsbReceipt { return usb_iu(b, check, expected); }
+
+@export("C")
+pub fn usbp_phase(s: UsbPhase, lane: u8, actual: u64, stalled: bool, b: Slice[u8]) -> UsbPhase { return usb_phase(s, lane, actual, stalled, b); }
+
+@export("C")
+pub fn usbp_exact(r: UsbReceipt, expected: u32, b: Slice[u8]) -> UsbSense { return usb_exact(r, expected, b); }

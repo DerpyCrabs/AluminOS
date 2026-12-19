@@ -1,0 +1,7 @@
+import ports.{ PendingIo };
+
+// DL2001. Only the port registry can manufacture a reservation.
+@max_stack(4096)
+fn forge() -> PendingIo {
+    return PendingIo { index: 0usize, generation: 0u64 };
+}

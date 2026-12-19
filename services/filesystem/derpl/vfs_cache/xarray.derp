@@ -1,0 +1,181 @@
+import std.alloc.mem.{ alloc_typed, free_typed };
+import types.{ fits };
+
+// Payloads are caller-owned words. Presence is independent of the value,
+// including zero. As with a mutable map, the caller serializes writers.
+struct Node { bits: u64 = 0, slots: [u64; 64] = [0u64; 64] }
+struct Tree { root: usize = 0, shift: u32 = 0, len: usize = 0 }
+@repr(C)
+pub struct Pair { pub index: u64 = 0, pub value: u64 = 0 }
+@repr(C)
+pub struct Previous { pub value: u64 = 0, pub found: bool = false, pub failed: bool = false }
+@repr(C)
+pub struct Shape { pub length: usize = 0, pub height: usize = 0 }
+fn tree(id: usize) -> *mut Tree { return trust(RawPtr) { id as *mut Tree }; }
+fn node(id: usize) -> *mut Node { return trust(RawPtr) { id as *mut Node }; }
+fn allocate() -> usize can(Alloc) {
+    let p = alloc_typed::[Node](1);
+    if p as usize != 0 { trust(RawPtr) { *p = Node { ..default }; } }
+    return p as usize;
+}
+fn high(shift: u32) -> u64 {
+    if shift >= 60 { return u64.MAX; }
+    return (1u64 << (shift + 6)) - 1;
+}
+fn slot(index: u64, shift: u32) -> usize { return ((index >> shift) & 63) as usize; }
+pub fn new_tree() -> usize can(Alloc) {
+    let p = alloc_typed::[Tree](1);
+    if p as usize != 0 { trust(RawPtr) { *p = Tree { ..default }; } }
+    return p as usize;
+}
+pub fn shape(id: usize) -> Shape {
+    if id == 0 { return Shape { ..default }; }
+    let t = trust(RawPtr) { *tree(id) };
+    if t.root == 0 { return Shape { ..default }; }
+    return Shape { length: t.len, height: (t.shift as usize) / 6 + 1 };
+}
+pub fn get(id: usize, index: u64) -> Previous {
+    if id == 0 { return Previous { ..default }; }
+    let t = trust(RawPtr) { *tree(id) };
+    if t.root == 0 || index > high(t.shift) { return Previous { ..default }; }
+    var p = node(t.root);
+    var shift = t.shift;
+    loop {
+        let i = slot(index, shift);
+        trust(RawPtr) {
+            if ((*p).bits & (1u64 << i)) == 0 { return Previous { ..default }; }
+            let v = (*p).slots[i];
+            if shift == 0 { return Previous { value: v, found: true, ..default }; }
+            p = node(v as usize);
+            shift -= 6;
+        }
+    }
+}
+fn shrink(inout t: Tree) can(Alloc) {
+    while t.root != 0 {
+        let p = node(t.root);
+        let bits = trust(RawPtr) { (*p).bits };
+        if bits == 0 { t.root = 0; t.shift = 0; }
+        else if bits == 1 && t.shift > 0 { t.root = trust(RawPtr) { (*p).slots[0] as usize }; t.shift -= 6; }
+        else { break; }
+        free_typed::[Node](p);
+    }
+}
+// New branches become visible only after the leaf is initialized.
+fn store(p: *mut Node, shift: u32, index: u64, value: u64) -> Previous can(Alloc) {
+    let i = slot(index, shift);
+    let bit = 1u64 << i;
+    trust(RawPtr) {
+        let found = ((*p).bits & bit) != 0;
+        let old = (*p).slots[i];
+        if shift == 0 {
+            (*p).bits |= bit;
+            (*p).slots[i] = value;
+            return Previous { value: old, found: found, ..default };
+        }
+        let child = if found { old as usize } else { allocate() };
+        if child == 0 { return Previous { failed: true, ..default }; }
+        let result = store(node(child), shift - 6, index, value);
+        if !found {
+            if result.failed { free_typed::[Node](node(child)); }
+            else { (*p).slots[i] = child as u64; (*p).bits |= bit; }
+        }
+        return result;
+    }
+}
+pub fn put(id: usize, index: u64, value: u64) -> Previous can(Alloc) {
+    if id == 0 { return Previous { failed: true, ..default }; }
+    let p = tree(id);
+    trust(RawPtr) {
+        if (*p).root == 0 {
+            let root = allocate();
+            if root == 0 { return Previous { failed: true, ..default }; }
+            (*p).root = root;
+            while index > high((*p).shift) { (*p).shift += 6; }
+        }
+        while index > high((*p).shift) {
+            let next = allocate();
+            if next == 0 { shrink(inout *p); return Previous { failed: true, ..default }; }
+            (*node(next)).bits = 1;
+            (*node(next)).slots[0] = (*p).root as u64;
+            (*p).root = next;
+            (*p).shift += 6;
+        }
+        let result = store(node((*p).root), (*p).shift, index, value);
+        if result.failed { shrink(inout *p); }
+        else if !result.found { (*p).len += 1; }
+        return result;
+    }
+}
+struct Scan {
+    first: u64, last: u64, cap: usize, remove: bool, count: usize = 0
+}
+fn visit(p: *mut Node, base: u64, shift: u32, inout scan: Scan, each: inout scoped fn(u64, inout u64)) can(Alloc) {
+    let end = base | high(shift);
+    if scan.first > end || scan.last < base { return; }
+    let lo = slot(max(base, scan.first), shift);
+    let hi = slot(min(end, scan.last), shift);
+    var active = trust(RawPtr) { (*p).bits } & (u64.MAX << lo) & (u64.MAX >> (63usize - hi));
+    while active != 0 && scan.count < scan.cap {
+        let i = trailing_zeros(active) as usize;
+        active &= active - 1;
+        let index = base | ((i as u64) << shift);
+        let v = trust(RawPtr) { (*p).slots[i] };
+        if shift == 0 {
+            trust(RawPtr) { each(index, inout (*p).slots[i]); }
+            scan.count += 1;
+            if !scan.remove { continue; }
+        } else {
+            let child = node(v as usize);
+            visit(child, index, shift - 6, inout scan, each);
+            if !scan.remove || trust(RawPtr) { (*child).bits } != 0 { continue; }
+            free_typed::[Node](child);
+        }
+        trust(RawPtr) {
+            (*p).bits &= ~(1u64 << i);
+            (*p).slots[i] = 0;
+        }
+    }
+}
+// Inclusive endpoints. A bounded drain removes only the returned prefix.
+// A null output with zero capacity counts or discards the entire range.
+pub fn range(id: usize, first: u64, last: u64, out: *mut Pair, cap: usize, remove: bool) -> usize can(Alloc) {
+    if id == 0 || first > last || !fits::[Pair](out as usize, cap) { return 0; }
+    let p = tree(id);
+    var scan = Scan { first: first, last: last, cap: if out as usize == 0 { usize.MAX } else { cap }, remove: remove, ..default };
+    trust(RawPtr) {
+        if (*p).root == 0 { return 0; }
+        var i = 0usize;
+        visit(node((*p).root), 0, (*p).shift, inout scan, |index, inout value| {
+                if out as usize != 0 { trust(RawPtr) { *ptr_add(out, i) = Pair { index: index, value: value }; } i += 1; }
+            });
+        if remove && scan.count > 0 { (*p).len -= scan.count; shrink(inout *p); }
+    }
+    return scan.count;
+}
+// A visitor can update the current word. Structural changes require
+// another call after iteration has finished.
+pub fn for_each_mut(id: usize, each: inout scoped fn(u64, inout u64)) can(Alloc) {
+    if id == 0 { return; }
+    let t = trust(RawPtr) { *tree(id) };
+    if t.root == 0 { return; }
+    var scan = Scan { first: 0, last: u64.MAX, cap: usize.MAX, remove: false, ..default };
+    visit(node(t.root), 0, t.shift, inout scan, each);
+}
+pub fn evict_by(id: usize, out: *mut Pair, key: inout scoped fn(u64) -> u64) -> bool can(Alloc) {
+    if !fits::[Pair](out as usize, 1) { return false; }
+    var found = false;
+    var lowest = 0u64;
+    var victim = 0u64;
+    for_each_mut(id, |index, inout value| {
+            let k = key(value);
+            if !found || k < lowest { found = true; lowest = k; victim = index; }
+        });
+    return found && range(id, victim, victim, out, 1, true) == 1;
+}
+pub fn evict(id: usize, out: *mut Pair) -> bool can(Alloc) {
+    return evict_by(id, out, |v| { return v; });
+}
+pub fn destroy_tree(id: usize) can(Alloc) {
+    if id != 0 { let _ = range(id, 0, u64.MAX, null_mut::[Pair](), 0, true); free_typed::[Tree](tree(id)); }
+}

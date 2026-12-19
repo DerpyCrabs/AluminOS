@@ -1,0 +1,136 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+import wire.{ Kind, Request, decode, word };
+import state.{ Client, Right };
+import server.{ Server, data };
+import shell.{ shell };
+import surface.{ surface, sub, shm };
+import dmabuf.{ dmabuf };
+import crop.{ crop };
+import seat.{ seat, output };
+
+struct Global { kind: Kind, version: u32 }
+fn global(id: u32) -> Global {
+    if id == 1 { return Global { kind: Kind.Compositor, version: 4 }; }
+    if id == 2 { return Global { kind: Kind.Shm, version: 2 }; }
+    if id == 3 { return Global { kind: Kind.Shell, version: 3 }; }
+    if id == 4 { return Global { kind: Kind.Seat, version: 5 }; }
+    if id == 5 { return Global { kind: Kind.Output, version: 3 }; }
+    if id == 6 { return Global { kind: Kind.Subcompositor, version: 1 }; }
+    if id == 7 { return Global { kind: Kind.Decorations, version: 1 }; }
+    if id == 8 { return Global { kind: Kind.Manager, version: 2 }; }
+    if id == 9 { return Global { kind: Kind.CropManager, version: 1 }; }
+    return Global { kind: Kind.Dmabuf, version: 4 };
+}
+
+pub fn announce(inout c: Client, registry: u32, n: u32) can(Alloc) {
+    if (c.screen.globals & (1u32 << (n - 1))) == 0 { return; }
+    let g = global(n);
+    c.output.begin(registry, 0);
+    c.output.uint(n);
+    c.output.string(interface_name(n));
+    c.output.uint(g.version);
+    c.output.end();
+}
+
+fn bind(inout c: Client, r: Request, text: Slice[u8]) -> bool can(Alloc) {
+    let g = global(r.a);
+    if r.a == 0 || r.a > 10 || (c.screen.globals & (1u32 << (r.a - 1))) == 0 || !slice_eq(interface_name(r.a), text) || r.c == 0 || r.c > g.version { return c.bad(); }
+    let _ = c.add(r.d, g.kind, r.c, 0) ?? return false;
+    if g.kind == Kind.Shm { c.output.one(r.d, 0, 0); c.output.one(r.d, 0, 1); }
+    if g.kind == Kind.Seat { c.output.one(r.d, 0, 3); if r.c >= 2 { c.output.text(r.d, 1, "seat0"); } }
+    if g.kind == Kind.Output {
+        output(inout c, r.d, r.c);
+        for j in 0usize..c.objects.len() { let m = c.objects.at[j].m; if m.kind == Kind.Surface && m.view.mapped { c.output.one(m.id, 0, r.d); } }
+    }
+    return true;
+}
+
+fn dispatch(inout srv: Server, inout c: Client, i: usize, r: Request, text: Slice[u8]) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    let k = m.kind;
+    if k == Kind.Display {
+        if r.op == 0 {
+            let cb = c.add(r.a, Kind.Callback, 1, 0) ?? return false;
+            let serial = c.serial();
+            c.output.one(r.a, 0, serial);
+            return c.remove(cb);
+        }
+        let _ = c.add(r.a, Kind.Registry, 1, 0) ?? return false;
+        for n in 1u32..11u32 { announce(inout c, r.a, n); } return true;
+    }
+    if k == Kind.Registry { return bind(inout c, r, text); }
+    if k == Kind.Compositor {
+        let kind = if r.op == 0 { Kind.Surface } else { Kind.Region };
+        let _ = c.add(r.a, kind, m.version, 0) ?? return false;
+        return true;
+    }
+    if k == Kind.CropManager || k == Kind.Crop { return crop(inout c, i, r); }
+    if k == Kind.Dmabuf || k == Kind.Feedback || k == Kind.Params { return dmabuf(inout c, i, r); }
+    if k == Kind.Shm || k == Kind.Pool || k == Kind.Buffer { return shm(inout c, i, r); }
+    if k == Kind.Surface || k == Kind.Region { return surface(inout c, i, r); }
+    if k == Kind.Subcompositor || k == Kind.Subsurface { return sub(inout c, i, r); }
+    if k == Kind.Output || k == Kind.Seat || k == Kind.Pointer || k == Kind.Keyboard { return seat(inout c, i, r); }
+    if k == Kind.Manager || k == Kind.Device || k == Kind.Source || k == Kind.Offer { return data(inout srv, inout c, i, r, text); }
+    return shell(inout c, i, r, text);
+}
+
+fn parse(inout srv: Server, inout c: Client, bytes: Slice[u8]) -> usize can(Alloc) {
+    var p = 0usize;
+    while bytes.len() - p >= 8 {
+        let id = word(bytes, p);
+        let size = (word(bytes, p + 4) >> 16) as usize;
+        if size < 8 || size % 4 != 0 { let _ = c.fail(1, 1, "invalid frame length"); break; }
+        if size > bytes.len() - p { break; }
+        let idx = c.find(id);
+        if let Some(i) = idx {
+            let m = c.objects.at[i].m;
+            let frame = bytes[p..p + size];
+            if let Some(r) = decode(m.kind, m.version, frame) {
+                if r.fd { if let Some(f) = c.pending_fd() {} else { break; } }
+                if !dispatch(inout srv, inout c, i, r, frame[r.start..r.end]) { if !c.dead { let _ = c.bad(); } break; }
+                if c.output.failed { c.dead = true; break; }
+            } else { let _ = c.fail(1, 1, "invalid request");
+                break;
+            }
+        } else { let _ = c.bad();
+            break;
+        }
+        p += size;
+    }
+    return p;
+}
+
+// A zero result leaves all incoming descriptors with the caller. A fatal
+// protocol error still transfers ownership and leaves the error readable.
+pub fn feed(inout srv: Server, inout c: Client, bytes: Slice[u8], fds: Slice[u64]) -> u32 can(Alloc) {
+    if c.dead || fds.len() % 2 != 0 { return 0; }
+    for j in 0usize..(fds.len() / 2) { if fds[j * 2] == 0 { return 0; } }
+    try c.rights.reserve(fds.len() / 2) else |e| return 0u32;
+    try c.input.extend_from_slice(bytes) else |e| return 0u32;
+    for j in 0usize..(fds.len() / 2) { let _ = c.rights.push(Right { fd: fds[j * 2], extent: fds[j * 2 + 1], ..default }); }
+    var buf = replace(inout c.input, Vec::[u8].new());
+    let p = parse(inout srv, inout c, buf.as_slice());
+    if p != 0 {
+        let n = buf.len() - p;
+        for j in 0usize..n { let b = buf.as_slice()[p + j]; buf.set(j, b); }
+        buf.truncate(n);
+    }
+    (move replace(inout c.input, move buf)).dispose();
+    if c.dead { return 2; } return 1;
+}
+
+fn interface_name(n: u32) -> Slice[u8] {
+    if n == 1 { return "wl_compositor"; }
+    if n == 2 { return "wl_shm"; }
+    if n == 3 { return "xdg_wm_base"; }
+    if n == 4 { return "wl_seat"; }
+    if n == 5 { return "wl_output"; }
+    if n == 6 { return "wl_subcompositor"; }
+    if n == 7 { return "zxdg_decoration_manager_v1"; }
+    if n == 8 { return "wl_data_device_manager"; }
+    if n == 9 { return "wp_viewporter"; }
+    if n == 10 { return "zwp_linux_dmabuf_v1"; }
+    return "";
+}

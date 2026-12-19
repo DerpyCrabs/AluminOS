@@ -1,0 +1,7 @@
+import state.{ Operation };
+
+// DL3102
+fn duplicate(own request: Operation) can(Alloc) {
+    (move request).dispose();
+    (move request).dispose();
+}

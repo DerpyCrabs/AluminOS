@@ -1,0 +1,7 @@
+import c_abi.{ ScanoutLease, Claim };
+
+// DL2001: only the scanout arbiter can mint a lease.
+@max_stack(4096)
+fn forge() -> ScanoutLease {
+    return ScanoutLease { state: Claim { phase: 2u8, generation: 1u64 } };
+}

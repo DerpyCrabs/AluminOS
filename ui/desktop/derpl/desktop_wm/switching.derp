@@ -1,0 +1,275 @@
+import registry.{ live_index };
+import state.{ Candidate, Desktop, DesktopOwner, SwitchTransaction };
+import std.core.storage.{ replace };
+import windows.{ focus };
+
+@repr(C)
+pub struct Outcome {
+    pub focus: u64 = 0,
+    pub modifiers: u32 = 0,
+    pub consumed: bool = false,
+    pub started: bool = false,
+    pub changed: bool = false,
+    pub failed: bool = false,
+    pub captured: bool = false,
+    pub cycling: bool = false,
+}
+
+fn contains(order: Slice[Candidate], id: u64) -> bool {
+    for i in 0usize..order.len() { if order[i].window == id { return true; } }
+    return false;
+}
+
+fn matches(d: Desktop, order: Slice[Candidate]) -> bool {
+    var pos = 0usize;
+    var n = order.len();
+    while n > 0 {
+        n -= 1;
+        let id = order[n].window;
+        if let Some(i) = d.index(id) {
+            while pos < d.order.len() && !contains(order, d.windows.at[d.order.at[pos]].key()) { pos += 1; }
+            if pos == d.order.len() || d.order.at[pos] != i { return false; }
+            pos += 1;
+        }
+    }
+    return true;
+}
+
+// A matching stack has no allocation path. Otherwise validate the final focus
+// and build the entire permutation before the single exchange.
+pub fn restore(inout d: Desktop, order: Slice[Candidate], target: u64) -> i32 can(Alloc) {
+    if matches(d, order) {
+        if target != 0 && (d.p.focus != target || d.order.is_empty() || d.windows.at[d.order.at[d.order.len() - 1]].key() != target) {
+            if !focus(inout d, target) { return -1; }
+            return 1;
+        }
+        return 0;
+    }
+    let final_index = if target == 0 { usize.MAX } else { d.index(target) ?? return -1 };
+    var proposed = try d.order.clone() else |e| return -1;
+    var pos = 0usize;
+    var n = order.len();
+    while n > 0 {
+        n -= 1;
+        let id = order[n].window;
+        let i = d.index(id) ?? continue;
+        while pos < proposed.len() && !contains(order, d.windows.at[proposed.at[pos]].key()) { pos += 1; }
+        if pos == proposed.len() { break; }
+        for k in 0usize..proposed.len() {
+            if proposed.at[k] == i {
+                let prev = proposed.at[pos];
+                proposed.at[k] = prev;
+                proposed.at[pos] = i;
+                break;
+            }
+        }
+        pos += 1;
+    }
+    let change = target != 0 && (d.p.focus != target || proposed.at[proposed.len() - 1] != final_index);
+    let old = replace(inout d.order, move proposed);
+    (move old).dispose();
+    if change { d.raise(final_index); d.release(); }
+    d.p.dirty = false;
+    let screen = d.p.screen;
+    d.invalidate(screen);
+    return 1;
+}
+
+fn eligible(d: Desktop, c: Candidate) -> bool {
+    let i = live_index(d, c.window) ?? return false;
+    let a = d.apps.at[i];
+    let j = d.index(c.window) ?? return false;
+    return a.id == c.app && a.role != 2 && a.closing == 0 && d.visible(j);
+}
+
+fn snapshot(inout s: DesktopOwner) -> bool can(Alloc) {
+    var cycle = SwitchTransaction.empty();
+    try cycle.order.reserve(s.desk.apps.len()) else |e| {
+        (move cycle).dispose();
+        return false;
+    };
+    var n = s.desk.order.len();
+    while n > 0 {
+        n -= 1;
+        let id = s.desk.windows.at[s.desk.order.at[n]].key();
+        let j = live_index(s.desk, id) ?? continue;
+        let c = Candidate { app: s.desk.apps.at[j].id, window: id };
+        if id == s.desk.p.focus {
+            cycle.position = cycle.order.len();
+            if eligible(s.desk, c) { cycle.origin = id; }
+        }
+        let _ = cycle.order.push(c);
+    }
+    cycle.preview = s.desk.p.focus;
+    let old = replace(inout s.cycle, move cycle);
+    (move old).dispose();
+    s.keys.cycling = true;
+    return true;
+}
+
+fn advance(inout s: DesktopOwner, inout result: Outcome) can(Alloc) {
+    let n = s.cycle.order.len();
+    let reverse = (s.keys.physical & 3) != 0;
+    var pos = s.cycle.position;
+    for step in 0usize..n {
+        if reverse { pos = if pos == usize.MAX || pos == 0 { n - 1 } else { pos - 1 }; }
+        else { pos = if pos == usize.MAX || pos + 1 == n { 0usize } else { pos + 1 }; }
+        let c = s.cycle.order.at[pos];
+        if !eligible(s.desk, c) { continue; }
+        if !focus(inout s.desk, c.window) { result.failed = true; return; }
+        s.cycle.position = pos;
+        s.cycle.preview = c.window;
+        result.focus = c.window;
+        result.changed = true;
+        return;
+    }
+    result.focus = 0;
+}
+
+fn finish(inout s: DesktopOwner, cancel: bool, external: bool, inout result: Outcome) can(Alloc) {
+    let cycle = replace(inout s.cycle, SwitchTransaction.empty());
+    defer (move cycle).dispose();
+    var first = 0u64;
+    var origin = 0u64;
+    var current = 0u64;
+    for i in 0usize..cycle.order.len() {
+        let c = cycle.order.at[i];
+        if !eligible(s.desk, c) { continue; }
+        if first == 0 { first = c.window; }
+        if c.window == cycle.origin { origin = c.window; }
+        if c.window == s.desk.p.focus { current = c.window; }
+    }
+    var target = if !cancel && current != 0 { current } else if origin != 0 { origin } else { first };
+    if external {
+        target = 0;
+        if let Some(i) = s.desk.index(s.desk.p.focus) { if s.desk.visible(i) { target = s.desk.p.focus; } }
+    }
+    let status = restore(inout s.desk, cycle.order.as_slice(), target);
+    if status < 0 { result.failed = true; } else { result.changed = result.changed || status != 0;
+        if target != 0 { result.focus = s.desk.p.focus; }
+    }
+    s.keys.cycling = false;
+}
+
+fn reconcile(inout s: DesktopOwner, inout result: Outcome) can(Alloc) {
+    if s.keys.reset {
+        let external = s.keys.external || s.desk.p.focus != s.cycle.preview;
+        finish(inout s, true, external, inout result);
+        if s.keys.external { result.focus = 0; }
+        s.keys.reset = false;
+    }
+    if s.keys.external || (s.keys.cycling && s.desk.p.focus != s.cycle.preview) {
+        if s.keys.cycling { finish(inout s, false, true, inout result); }
+        if s.keys.external { result.focus = 0; }
+        s.keys.cancelled = true;
+        s.keys.external = false;
+    }
+}
+
+fn reset(inout s: DesktopOwner) {
+    s.keys.muted = s.keys.muted | s.keys.physical;
+    s.keys.physical = 0;
+    s.keys.captured = false;
+    s.keys.reset = s.keys.reset || s.keys.cycling;
+    s.keys.cycling = false;
+    s.keys.cancelled = false;
+}
+
+fn modifier(inout s: DesktopOwner, bit: u32, state: u32, inout result: Outcome) can(Alloc) {
+    if (s.keys.muted & bit) != 0 {
+        if state != 1 {
+            if state == 0 {
+                s.keys.muted = s.keys.muted & (255 - bit);
+                if ((s.keys.physical | s.keys.muted) & 48) == 0 { s.keys.cancelled = false; }
+            }
+            result.consumed = true;
+            return;
+        }
+        s.keys.muted = s.keys.muted & (255 - bit);
+    }
+    if state == 0 { s.keys.physical = s.keys.physical & (255 - bit); } else { s.keys.physical = s.keys.physical | bit; }
+    if (bit & 48) != 0 && (s.keys.physical & 48) == 0 { s.keys.cancelled = false; }
+    if !s.keys.captured { return; }
+    if (bit & 51) != 0 {
+        result.consumed = true;
+        if (s.keys.physical & 48) == 0 {
+            if s.keys.cycling { finish(inout s, false, false, inout result); }
+            s.keys.captured = false;
+            s.keys.cancelled = false;
+            result.modifiers = s.keys.physical & 3;
+        }
+        return;
+    }
+    if s.keys.cycling { finish(inout s, false, false, inout result); }
+    s.keys.captured = false;
+    s.keys.cancelled = true;
+    result.modifiers = s.keys.physical & 51;
+}
+
+// Modifier bits 1..128, Tab 256, Escape 257, pointer 258, resync 259,
+// external focus 260, reconcile 261, reset 262. State is up, down, repeat.
+fn event(inout s: DesktopOwner, key: u32, state: u32, inout result: Outcome) can(Alloc) {
+    if key == 260 {
+        s.keys.external = s.keys.external || s.keys.cycling || s.keys.reset;
+        return;
+    }
+    if key == 262 { reset(inout s); return; }
+    reconcile(inout s, inout result);
+    if key == 259 { reset(inout s); return; }
+    if key == 258 {
+        if s.keys.cycling {
+            finish(inout s, false, false, inout result);
+            s.keys.cancelled = true;
+        }
+        return;
+    }
+    if key > 0 && key <= 128 && (key & (key - 1)) == 0 {
+        modifier(inout s, key, state, inout result);
+        return;
+    }
+    if key == 256 {
+        if state == 0 {
+            result.consumed = s.keys.tab == 2;
+            s.keys.tab = 0;
+            return;
+        }
+        if s.keys.tab == 1 || (s.keys.physical & 48) == 0 || (s.keys.physical & 204) != 0 || s.keys.escape == 1 || s.keys.cancelled {
+            result.consumed = s.keys.tab == 2 || s.keys.captured;
+            s.keys.tab = if result.consumed { 2u8 } else { 1u8 };
+            return;
+        }
+        s.keys.tab = 2;
+        result.consumed = true;
+        if !s.keys.cycling && !snapshot(inout s) {
+            result.failed = true;
+            return;
+        }
+        result.started = !s.keys.captured;
+        s.keys.captured = true;
+        advance(inout s, inout result);
+    }
+    if key == 257 {
+        if state == 0 {
+            result.consumed = s.keys.escape == 2;
+            s.keys.escape = 0;
+            return;
+        }
+        if s.keys.escape == 2 { result.consumed = true; return; }
+        if s.keys.captured && s.keys.escape != 1 {
+            s.keys.escape = 2;
+            result.consumed = true;
+            if s.keys.cycling { finish(inout s, true, false, inout result); }
+            s.keys.cancelled = true;
+            return;
+        }
+        s.keys.escape = 1;
+    }
+}
+
+pub fn switch_key(inout s: DesktopOwner, key: u32, state: u32) -> Outcome can(Alloc) {
+    var result = Outcome { ..default };
+    event(inout s, key, state, inout result);
+    result.captured = s.keys.captured;
+    result.cycling = s.keys.cycling;
+    return result;
+}

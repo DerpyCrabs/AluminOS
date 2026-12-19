@@ -30,13 +30,6 @@ Downloaded on Spark3 over HTTPS:
 `plane00-unassigned.hex`, COPYING, OFL-1.1.txt and README were extracted from
 that source tar. The exact upstream gzipped glyph source is retained here.
 
-Run on a Spark checkout:
-
-```sh
-python3 toolchains/fonts/cjk-bitmap.py resources/fonts/cjk
-python3 toolchains/fonts/cjk-bitmap.py resources/fonts/cjk --check
-```
-
 The converter authenticates both source hashes and packs U+3000–U+9FFF,
 U+F900–U+FAFF and U+FF00–U+FFEF. It excludes upstream unassigned-codepoint
 placeholder glyphs. This covers CJK punctuation, kana, ideograph extensions A,

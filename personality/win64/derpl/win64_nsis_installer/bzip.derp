@@ -1,0 +1,151 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_starts_with };
+import storage.{ BZIP, OOM, Stream, put };
+import huffman.{ Bits, Tree };
+
+fn front(list: MutSlice[u8], index: usize) -> u8 {
+    let v = list[index];
+    var i = index;
+    while i != 0 { list[i] = list[i - 1]; i -= 1; }
+    list[0] = v;
+    return v;
+}
+
+fn tables(src: Slice[u8], inout bits: Bits, alphabet: usize, inout selectors: Vec[u8], inout trees: Vec[Tree]) -> Result[(), u32] can(Alloc) {
+    let count = try bits.read(src, 3);
+    let groups = try bits.read(src, 15);
+    if count < 2 || count > 6 || groups == 0 { return Err(BZIP); }
+    var order = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8];
+    for i in 0usize..groups {
+        var index = 0usize;
+        while (try bits.read(src, 1)) != 0 {
+            index += 1;
+            if index >= count { return Err(BZIP); }
+        }
+        try put(inout selectors, front(order.as_mut_slice(), index));
+    }
+    for i in 0usize..count {
+        var lens = [0u8; 258];
+        var width = try bits.read(src, 5);
+        for j in 0usize..alphabet {
+            while true {
+                if width < 1 || width > 20 { return Err(BZIP); }
+                if (try bits.read(src, 1)) == 0 { break; }
+                if (try bits.read(src, 1)) == 0 { width += 1; } else { width -= 1; }
+            }
+            lens[j] = width as u8;
+        }
+        var tree = Tree.new();
+        try tree.build(lens[..alphabet], false, true);
+        try trees.push(tree) else |e| return Err(OOM);
+    }
+    return Ok(());
+}
+
+fn last_column(src: Slice[u8], inout bits: Bits, cap: usize, inout col: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    var values = [0u8; 256];
+    var n = 0usize;
+    let mask = try bits.read(src, 16);
+    for i in 0usize..16usize {
+        if (mask & (32768usize >> i)) == 0 { continue; }
+        for j in 0usize..16usize {
+            if (try bits.read(src, 1)) != 0 { values[n] = (i * 16 + j) as u8; n += 1; }
+        }
+    }
+    if n == 0 { return Err(BZIP); }
+    var selectors = Vec::[u8].new();
+    defer (move selectors).dispose();
+    var trees = Vec::[Tree].new();
+    defer (move trees).dispose();
+    try tables(src, inout bits, n + 2, inout selectors, inout trees);
+    var power = 1usize;
+    for i in 0usize..selectors.len() {
+        let group = selectors.at[i] as usize;
+        for j in 0usize..50usize {
+            let code = try trees.at[group].next(inout bits, src);
+            if code == n + 1 { return Ok(()); }
+            var run = 1usize;
+            if code < 2 {
+                run = (code + 1) * power;
+                power *= 2;
+            } else {
+                let _ = front(values.as_mut_slice(), code - 1);
+                power = 1;
+            }
+            if run > cap - col.len() { return Err(BZIP); }
+            for k in 0usize..run { try put(inout col, values[0]); }
+        }
+    }
+    return Err(BZIP);
+}
+
+fn restore(col: Slice[u8], origin: usize, inout out: Stream) -> Result[u32, u32] can(Alloc) {
+    if origin >= col.len() { return Err(BZIP); }
+    var starts = [0usize; 257];
+    for i in 0usize..col.len() { starts[(col[i] as usize) + 1] += 1; }
+    for i in 1usize..257usize { starts[i] += starts[i - 1]; }
+    var next = try Vec::[u32].filled(col.len(), 0) else |e| return Err(OOM);
+    defer (move next).dispose();
+    for i in 0usize..col.len() {
+        let c = col[i] as usize;
+        next.at[starts[c]] = i as u32;
+        starts[c] += 1;
+    }
+    var cursor = origin;
+    var run = 0usize;
+    var prev = 0u8;
+    var crc = u32.MAX;
+    for i in 0usize..col.len() {
+        cursor = next.at[cursor] as usize;
+        let c = col[cursor];
+        var count = 1usize;
+        if run == 4 { count = c as usize; run = 0; }
+        else {
+            run = if prev == c { run + 1 } else { 1usize };
+            prev = c;
+        }
+        for j in 0usize..count {
+            try out.emit(prev);
+            crc ^= (prev as u32) << 24;
+            for k in 0usize..8usize {
+                crc = (crc << 1) ^ (if (crc & 0x80000000) != 0 { 0x04c11db7u32 } else { 0u32 });
+            }
+        }
+    }
+    if run == 4 { return Err(BZIP); }
+    return Ok(crc ^ u32.MAX);
+}
+pub fn bzip(src: Slice[u8], inout out: Stream) -> Result[(), u32] can(Alloc) {
+    let framed = slice_starts_with(src, "BZh");
+    var cap = 900000usize;
+    var bits = Bits { msb: true, ..default };
+    if framed {
+        if src.len() < 4 || src[3] < 49 || src[3] > 57 { return Err(BZIP); }
+        cap = ((src[3] as usize) - 48) * 100000;
+        bits.pos = 4;
+    }
+    var total = 0u32;
+    var col = Vec::[u8].new();
+    defer (move col).dispose();
+    while true {
+        let tag = try bits.read(src, 8);
+        if tag == 0x17 {
+            if framed && ((try bits.read(src, 40)) != 0x7245385090 || (try bits.read(src, 32)) != (total as usize)) { return Err(BZIP); }
+            break;
+        }
+        if tag != 0x31 { return Err(BZIP); }
+        var expected = 0u32;
+        if framed {
+            if (try bits.read(src, 40)) != 0x4159265359 { return Err(BZIP); }
+            expected = (try bits.read(src, 32)) as u32;
+            if (try bits.read(src, 1)) != 0 { return Err(BZIP); }
+        }
+        let origin = try bits.read(src, 24);
+        col.clear();
+        try last_column(src, inout bits, cap, inout col);
+        let crc = try restore(col.as_slice(), origin, inout out);
+        if framed && crc != expected { return Err(BZIP); }
+        total = ((total << 1) | (total >> 31)) ^ crc;
+    }
+    return Ok(());
+}

@@ -184,7 +184,6 @@ impl HomeService for Services {
     fn after_run(&mut self) {
         if crate::ext4_smp::active() {self.namespace.after_run();return;}
         let cpu = self.scheduler.target().cpu().expect("browser scheduler home");
-        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_http_probe::progress(cpu); }
         if let Some((handle, _)) = self.http.as_mut() {
             if let Some(exit) = self.scheduler.try_join(handle).expect("HTTP join") {
                 if exit != Exit(0) && exit != Exit(42) { crate::browser_guest::smp_fatal(); }
@@ -192,10 +191,9 @@ impl HomeService for Services {
                 self.http = None;
             }
         }
-        let reaped=crate::browser_guest::smp_reap();
+        crate::browser_guest::smp_reap();
         crate::win64_runtime::reap_finished_on_home(self.scheduler);
         crate::linux_vm::reap_finished_on_home(self.scheduler);
         crate::ext4_stress::reap_finished_on_home(self.scheduler);
-        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_smp_probe::record_reaped(reaped); }
     }
 }

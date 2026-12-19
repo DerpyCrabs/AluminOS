@@ -13,10 +13,32 @@ use crate::win64_runtime::cp2077 as rt;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use aluminos_win64::derpl_ffi::api_tables as wat;
+use aluminos_win64::derpl_ffi::winsock_net::*;
 use aluminos_win64::extended_abi::ExtendedWin32Api;
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::win64_extended::{nt_record, with_api};
 
-use aluminos_win64::teb::{Apartment, TEB_APARTMENT, TEB_DPI_CONTEXT, dpi_awareness, effective_dpi_context};
+use aluminos_win64::teb::{TEB_DPI_CONTEXT, dpi_awareness, effective_dpi_context};
+
+
+const POWER_BASE: u64 = 0x3700_0000;
+
+pub(crate) fn power_operation(handle: u64, op: u32, kind: u32) -> u32 {
+    if handle <= POWER_BASE || handle & 3 != 0 { return fail(6); }
+    let r = with_api(|a| wat::wat_power_request(a, (handle - POWER_BASE) / 4, op, kind));
+    if r.error == 0 { 1 } else { fail(r.error) }
+}
+
+fn computer_name(buf: u64, size: u64, wide: bool) -> u32 {
+    let Some(cap) = get::<u32>(size) else { return fail(87) };
+    let unit = if wide { 2 } else { 1 };
+    let mut name = [0; 18];
+    let len = if buf == 0 { 0 } else { name.len().min(cap as usize * unit) };
+    let r = wws_computer_name(wide, &mut name[..len]);
+    put(size, r.value as u32);
+    if r.error != 0 { return fail(r.error); }
+    u32::from(copy(buf, &name[..(r.value as usize + 1) * unit]))
+}
 
 fn sid_from_text(text: Option<String>, out: u64) -> u32 {
     let Some(bytes) = text.as_deref().and_then(aluminos_win64::sid::parse) else { return fail(1337) };
@@ -53,20 +75,11 @@ pub(crate) fn set_process_dpi_context(ctx: i32) -> bool {
 }
 
 pub(crate) fn init_apartment(multi: bool) -> i32 {
-    let teb = rt::teb_va();
-    if teb == 0 { return 0x800401f0u32 as i32; }
-    let mut state = get::<Apartment>(teb + TEB_APARTMENT).unwrap_or_default();
-    let result = state.initialize(multi);
-    put(teb + TEB_APARTMENT, state);
-    result
+    with_api(|a| wat::wat_apartment(a, rt::full_tid(), 1, if multi { 0 } else { 2 }).error as i32)
 }
 
 pub(crate) fn uninit_apartment() {
-    let teb = rt::teb_va();
-    if teb == 0 { return; }
-    let mut state = get::<Apartment>(teb + TEB_APARTMENT).unwrap_or_default();
-    state.uninitialize();
-    put(teb + TEB_APARTMENT, state);
+    with_api(|a| wat::wat_apartment(a, rt::full_tid(), 2, 0));
 }
 
 fn pipe_process_id(pipe: u64, out_pid: u64, server: bool) -> u32 {
@@ -155,29 +168,46 @@ fn nt_path_to_win_path(nt: &str) -> String {
     String::from(stripped)
 }
 
-fn wildcard_match(pattern: &[u16], text: &[u16]) -> bool {
-    let (mut p, mut t) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' as u16 || to_lower_u16(pattern[p]) == to_lower_u16(text[t])) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' as u16 {
-            star_p = Some(p);
-            star_t = t;
-            p += 1;
-        } else if let Some(sp) = star_p {
-            p = sp + 1;
-            star_t += 1;
-            t = star_t;
-        } else {
-            return false;
+fn guid_string(id: u64, out: u64, braces: bool) -> u32 {
+    let invalid = if braces { 0x80070057 } else { 87 };
+    let Some(bytes) = get::<[u8; 16]>(id) else { return invalid; };
+    if out == 0 { return invalid; }
+    let mut data = [0; 78];
+    let r = wat::wat_guid_string(&bytes, braces, true, &mut data);
+    let ptr = crate::win64_extended::alloc_copy(&data[..r.value as usize * 2]);
+    put(out, ptr);
+    if ptr != 0 { 0 } else if braces { 0x8007000e } else { 14 }
+}
+
+fn parse_guid(src: u64, out: u64) -> i32 {
+    if out == 0 { return 0x80070057u32 as i32; }
+    kernel(|_| {
+        let mut bytes = [0; 16];
+        if src != 0 {
+            let Some(s) = wide(src) else { return 0x800401f3u32 as i32; };
+            let hr = wat::wat_guid_parse(s.as_bytes(), &mut bytes);
+            if hr != 0 { return hr as i32; }
         }
-    }
-    while p < pattern.len() && pattern[p] == b'*' as u16 {
-        p += 1;
-    }
-    p == pattern.len()
+        put(out, bytes);
+        0
+    })
+}
+
+pub(crate) fn path_write(out: u64, cap: usize, dir: u64, file: u64, op: u32) -> i32 {
+    if out == 0 || cap == 0 || (dir == 0 && file == 0) { return 0x80070057u32 as i32; }
+    kernel(|_| {
+        let d = wide(dir).unwrap_or_default();
+        let f = wide(file).unwrap_or_default();
+        let mut buf = alloc::vec![0; d.len() + f.len() + 2];
+        let r = wat::wat_path(d.as_bytes(), f.as_bytes(), op, &mut buf);
+        if r.error != 0 { return 0x80070057u32 as i32; }
+        let Ok(text) = core::str::from_utf8(&buf[..r.value as usize - 1]) else { return 0x80070057u32 as i32; };
+        if write_text(text, out, cap.min(u32::MAX as usize) as u32) == 0 { 0x8007007au32 as i32 } else { 0 }
+    })
+}
+
+fn path_part(path: u64, op: u32) -> u64 {
+    kernel(|_| wide(path).map_or(0, |s| path + 2 * wat::wat_path_offset(s.as_bytes(), op, &[]).aux))
 }
 
 #[inline]
@@ -282,64 +312,6 @@ pub(crate) fn RtlFormatCurrentUserKeyPath(out: u64) -> i32 {
 }
 }
 
-fn query_directory_entry_header_size(info_class: u32) -> Option<usize> {
-    match info_class {
-        1 => Some(64),  // FileDirectoryInformation
-        2 => Some(68),  // FileFullDirectoryInformation
-        3 => Some(94),  // FileBothDirectoryInformation
-        12 => Some(12), // FileNamesInformation
-        37 => Some(104), // FileIdBothDirectoryInformation
-        38 => Some(80), // FileIdFullDirectoryInformation
-        _ => None,
-    }
-}
-
-fn format_directory_entry(
-    info_class: u32,
-    name: &str,
-    attr: u32,
-    size: u64,
-    times: [u64; 3],
-    inode: u32,
-    out: &mut Vec<u8>,
-) -> Option<usize> {
-    let hdr = query_directory_entry_header_size(info_class)?;
-    let utf16: Vec<u16> = name.encode_utf16().collect();
-    let name_bytes = utf16.len() * 2;
-    let total = hdr + name_bytes;
-    out.clear();
-    out.resize(total, 0);
-    let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    };
-    if info_class == 12 {
-        write_u32(out, 8, name_bytes as u32);
-    } else {
-        let alloc_size = size.div_ceil(4096).saturating_mul(4096);
-        write_u64(out, 8, times[0]);  // CreationTime
-        write_u64(out, 16, times[1]); // LastAccessTime
-        write_u64(out, 24, times[2]); // LastWriteTime
-        write_u64(out, 32, times[2]); // ChangeTime
-        write_u64(out, 40, size);     // EndOfFile
-        write_u64(out, 48, alloc_size); // AllocationSize
-        write_u32(out, 56, attr);     // FileAttributes
-        write_u32(out, 60, name_bytes as u32); // FileNameLength
-        if info_class == 37 {
-            write_u64(out, 96, u64::from(inode));
-        } else if info_class == 38 {
-            write_u64(out, 72, u64::from(inode));
-        }
-    }
-    for (i, unit) in utf16.iter().enumerate() {
-        let off = hdr + i * 2;
-        out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
-    }
-    Some(total)
-}
-
 fn query_directory_file_impl(
     file: u64,
     event: u64,
@@ -353,16 +325,13 @@ fn query_directory_file_impl(
 ) -> i32 {
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
     const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
-    let Some(min_hdr) = query_directory_entry_header_size(info_class) else {
-        return STATUS_INVALID_INFO_CLASS;
-    };
-    if buf == 0 || (len as usize) < min_hdr {
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
+    let probe = wat::wat_nt_directory(info_class, wat::WatFile::default(), &[], 0, 0, &mut []);
+    if probe.error as i32 == STATUS_INVALID_INFO_CLASS { return STATUS_INVALID_INFO_CLASS; }
+    if buf == 0 || u64::from(len) < probe.value { return STATUS_INFO_LENGTH_MISMATCH; }
     let pattern = if file_name != 0 { read_unicode_string(file_name) } else { None };
     let cap = len as usize;
     let mut written = 0usize;
-    let mut prev_offset: Option<usize> = None;
+    let mut prev_offset = 0usize;
     let mut scratch = Vec::new();
     let res = kernel(|_| {
         rt::query_directory_file(
@@ -371,32 +340,22 @@ fn query_directory_file_impl(
             restart,
             single,
             |name, attr, size, times, inode| {
-                let Some(entry_len) = format_directory_entry(
-                    info_class, name, attr, size, times, inode, &mut scratch,
-                ) else {
-                    return false;
+                let file = wat::WatFile {
+                    created: times[0], accessed: times[1], written: times[2], size,
+                    inode: u64::from(inode), attrs: attr,
                 };
-                let aligned_pos = if written == 0 { 0 } else { (written + 7) & !7 };
-                if aligned_pos + entry_len > cap {
-                    return false;
-                }
-                if let Some(prev) = prev_offset {
-                    let delta = (aligned_pos - prev) as u32;
-                    put(buf + prev as u64, delta);
-                }
-                if aligned_pos > written {
-                    let pad = aligned_pos - written;
-                    copy(buf + written as u64, &[0u8; 8][..pad]);
-                }
-                if !copy(buf + aligned_pos as u64, &scratch[..entry_len]) {
-                    return false;
-                }
-                prev_offset = Some(aligned_pos);
-                written = aligned_pos + entry_len;
+                let limit = cap.min(written + 111 + name.len() * 2);
+                if scratch.try_reserve(limit - written).is_err() { return false; }
+                scratch.resize(limit, 0);
+                let r = wat::wat_nt_directory(info_class, file, name.as_bytes(), written, prev_offset, &mut scratch);
+                if r.error != 0 { return false; }
+                prev_offset = r.aux as usize;
+                written = r.value as usize;
                 true
             },
         )
     });
+    copy(buf, &scratch[..written]);
     let status = match res {
         Ok(_) => STATUS_SUCCESS,
         Err(st) => st,
@@ -555,46 +514,19 @@ fn NtOpenFile(
     STATUS_SUCCESS
 }
 fn NtQueryObject(handle: u64, info_class: u32, buf: u64, len: u32, ret_len: u64) -> i32 {
-    const BASIC_SIZE: u32 = 56;
-    let size = if info_class == 0 { BASIC_SIZE } else { 0 };
-    if ret_len != 0 && !put(ret_len, size) { return 0xc0000005u32 as i32; }
-    if info_class != 0 { return STATUS_NOT_IMPLEMENTED; }
-    let Some((attributes, access, handles)) = kernel(|_| rt::object_basic_info(handle)) else {
-        return 0xc0000008u32 as i32;
-    };
-    if len < size { return 0xc0000004u32 as i32; }
-    let mut basic = [0u32; BASIC_SIZE as usize / 4];
-    basic[0] = attributes;
-    basic[1] = access;
-    basic[2] = handles;
-    basic[3] = handles;
-    if buf == 0 || !copy(buf, &basic) { return 0xc0000005u32 as i32; }
-    STATUS_SUCCESS
+    let info = kernel(|_| rt::object_basic_info(handle));
+    let (attributes, access, handles) = info.unwrap_or_default();
+    nt_record(buf, len as usize, ret_len, false, |b| {
+        wat::wat_nt_object(info_class, info.is_some(), attributes, access, handles, b)
+    }) as i32
 }
 fn NtQueryInformationThread(_handle: u64, info_class: u32, buf: u64, len: u32, ret_len: u64) -> i32 {
-    match info_class {
-        0 => {
-            // ThreadBasicInformation (48 bytes)
-            let needed = 48u32;
-            if ret_len != 0 { put(ret_len, needed); }
-            if buf == 0 || len < needed { return 0xC000_0004u32 as i32; }
-            copy(buf, &[0u8; 48]);
-            put(buf + 16, rt::pid() as u64);
-            put(buf + 24, rt::tid());
-            0
-        }
-        9 => {
-            // ThreadQuerySetWin32StartAddress (8 bytes)
-            if ret_len != 0 { put(ret_len, 8u32); }
-            if buf == 0 || len < 8 { return 0xC000_0004u32 as i32; }
-            put(buf, 0u64);
-            0
-        }
-        _ => {
-            if ret_len != 0 { put(ret_len, 0u32); }
-            STATUS_NOT_IMPLEMENTED
-        }
-    }
+    let task = match kernel(|_| rt::thread_record(_handle)) {
+        Ok(t) => t,
+        Err(5) => return 0xc0000022u32 as i32,
+        Err(_) => return 0xc0000008u32 as i32,
+    };
+    nt_record(buf, len as usize, ret_len, false, |b| wat::wat_nt_thread(task, info_class, b)) as i32
 }
 fn NtSetInformationThread(_handle: u64, _info_class: u32, _buf: u64, _len: u32) -> i32 {
     STATUS_SUCCESS
@@ -666,17 +598,9 @@ fn NtProtectVirtualMemory(
 fn NtQueryVirtualMemory(
     _proc: u64, base: u64, info_class: u32, buf: u64, len: usize, ret_len: u64,
 ) -> i32 {
-    if info_class != 0 || buf == 0 {
-        return STATUS_NOT_IMPLEMENTED;
-    }
-    let n = rt::virtual_query(base, buf, len);
-    if n == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if ret_len != 0 {
-        put(ret_len, n);
-    }
-    STATUS_SUCCESS
+    rt::exit_if_cancelled();
+    let region = rt::region(base).unwrap_or_default();
+    nt_record(buf, len, ret_len, true, |b| wat::wat_nt_virtual_memory(region, info_class, b)) as i32
 }
 fn NtReadVirtualMemory(
     _proc: u64, base: u64, dst: u64, size: usize, read_out: u64,
@@ -755,21 +679,17 @@ fn RtlCompareMemory(a: u64, b: u64, len: usize) -> usize {
 }
 fn RtlInitAnsiString(dst: u64, src: u64) {
     if dst == 0 { return; }
-    if src == 0 {
-        put(dst, AnsiString::default());
-        return;
-    }
-    let len = ansi(src).map_or(0, |s| s.len().min(u16::MAX as usize - 1)) as u16;
-    put(dst, AnsiString { length: len, max_length: len + 1, _pad: 0, buffer: src });
+    let mut header = [0; 16];
+    let bytes = ansi(src).map_or(0, |s| s.len());
+    wat::wat_unicode_header(src, bytes as u64, false, &mut header);
+    copy(dst, &header);
 }
 fn RtlInitUnicodeString(dst: u64, src: u64) {
     if dst == 0 { return; }
-    if src == 0 {
-        put(dst, UnicodeString::default());
-        return;
-    }
-    let bytes = (wide(src).map_or(0, |s| s.encode_utf16().count()) * 2).min(u16::MAX as usize - 2) as u16;
-    put(dst, UnicodeString { length: bytes, max_length: bytes + 2, _pad: 0, buffer: src });
+    let mut header = [0; 16];
+    let bytes = wide(src).map_or(0, |s| s.encode_utf16().count() * 2);
+    wat::wat_unicode_header(src, bytes as u64, true, &mut header);
+    copy(dst, &header);
 }
 fn RtlAnsiStringToUnicodeString(dst: u64, src: u64, alloc_buf: u8) -> i32 {
     if dst == 0 || src == 0 { return STATUS_INVALID_PARAMETER; }
@@ -991,30 +911,8 @@ pub(crate) fn GetUserPreferredUILanguages(_flags: u32, out_num: u64, buf: u64, o
     }
     1
 }
-fn GetComputerNameW(buf: u64, size_ptr: u64) -> u32 {
-    if size_ptr == 0 { return fail(87); }
-    let cap = get::<u32>(size_ptr).unwrap_or(0);
-    let name = "ALUMINOS";
-    if buf == 0 || cap <= name.len() as u32 {
-        put(size_ptr, name.len() as u32 + 1);
-        return fail(111); // ERROR_BUFFER_OVERFLOW
-    }
-    let written = write_text(name, buf, cap);
-    put(size_ptr, written.saturating_sub(1));
-    1
-}
-fn GetComputerNameExA(_fmt: u32, buf: u64, size_ptr: u64) -> u32 {
-    if size_ptr == 0 { return fail(87); }
-    let cap = get::<u32>(size_ptr).unwrap_or(0);
-    let name = "ALUMINOS";
-    if buf == 0 || cap <= name.len() as u32 {
-        put(size_ptr, name.len() as u32 + 1);
-        return fail(234); // ERROR_MORE_DATA
-    }
-    let written = write_ansi(name, buf, cap);
-    put(size_ptr, written.saturating_sub(1));
-    1
-}
+fn GetComputerNameW(buf: u64, size_ptr: u64) -> u32 { computer_name(buf, size_ptr, true) }
+fn GetComputerNameExA(_fmt: u32, buf: u64, size_ptr: u64) -> u32 { computer_name(buf, size_ptr, false) }
 fn GetSystemWindowsDirectoryW(buf: u64, cap: u32) -> u32 {
     let dir = r"C:\Windows";
     let len = dir.len() as u32;
@@ -1070,27 +968,27 @@ fn GetTimeZoneInformationForYear(_year: u16, _dtzi: u64, out_tzi: u64) -> u32 {
     1
 }
 fn GetQueuedCompletionStatusEx(
-    port: u64, entries: u64, count: u32, removed_out: u64, timeout_ms: u32, alertable: u32,
+    queue: u64, entries: u64, count: u32, removed_out: u64, timeout_ms: u32, alertable: u32,
 ) -> u32 {
     if entries == 0 || count == 0 || removed_out == 0 { return fail(87); }
     put(removed_out,0u32);
     if alertable != 0 && crate::win64_sysinfo_fs::run_pending_apcs() {
-        return fail(0xc0);
+        return fail(wws_completion_entries(&[], true, &mut [0; 32]).error);
     }
     let mut removed=0u32;
     while removed<count {
         let (mut bytes,mut key,mut ov)=(0u32,0u64,0u64);
         let ok=crate::win64_sync_once::GetQueuedCompletionStatus(
-            port, &raw mut bytes as u64, &raw mut key as u64, &raw mut ov as u64,
+            queue, &raw mut bytes as u64, &raw mut key as u64, &raw mut ov as u64,
             if removed==0 {timeout_ms} else {0},
         );
         if ok==0 && ov==0 {break;}
-        let entry=entries+32*u64::from(removed);
-        put(entry,key);
-        put(entry+8,ov);
-        put(entry+16,if ok==0 {get::<u64>(ov).unwrap_or(0)} else {0});
-        put(entry+24,bytes);
-        removed+=1;
+        let status = if ok == 0 { get::<u64>(ov).unwrap_or(0) } else { 0 };
+        let mut entry = [0; 32];
+        let r = wws_completion_entries(&[key, ov, status, u64::from(bytes)], false, &mut entry);
+        if r.error != 0 { return fail(r.error); }
+        copy(entries + 32 * u64::from(removed), &entry);
+        removed += r.value as u32;
     }
     put(removed_out,removed);
     u32::from(removed!=0)
@@ -1181,17 +1079,11 @@ fn GetProcessMitigationPolicy(process:u64,policy:u32,buf:u64,len:usize)->u32 {
             let Some(pid)=crate::win64_multiprocess::process_handle_pid(process) else {return fail(6);};
             pid
         };
-        match policy {
-            5 if len==8=>put(buf,0u64) as u32,
-            5 if len==16=>put(buf,[0u64;2]) as u32,
-            13 if len==4=>{
-                let denied=crate::win64_multiprocess::with_child(pid,|c|c.deny_children).unwrap_or(false);
-                put(buf,u32::from(denied)) as u32
-            }
-            15 if len==4=>put(buf,0u32) as u32,
-            5|13|15=>fail(87),
-            _=>fail(50),
-        }
+        let denied = policy == 13 && crate::win64_multiprocess::with_child(pid, |c| c.deny_children).unwrap_or(false);
+        let mut bytes = [0; 16];
+        let out = bytes.get_mut(..len).unwrap_or_default();
+        let error = wat::wat_mitigation(policy, denied, out);
+        if error == 0 { u32::from(copy(buf, out)) } else { fail(error) }
     })
 }
 fn SetProcessDEPPolicy(_flags:u32)->u32 {fail(50)}
@@ -1247,11 +1139,15 @@ fn TerminateJobObject(job:u64,code:u32)->u32 {
     kernel(|_|crate::win64_jobs::terminate(job,code)).map_or_else(fail,|_|1)
 }
 fn PowerCreateRequest(_ctx: u64) -> u64 {
-    static NEXT_POWER_REQ: AtomicU64 = AtomicU64::new(0x3700_0004);
-    NEXT_POWER_REQ.fetch_add(4, Ordering::Relaxed)
+    let r = with_api(|a| wat::wat_power_request(a, 0, 0, 0));
+    if r.error != 0 { fail(r.error); u64::MAX } else { POWER_BASE + r.value * 4 }
 }
-fn PowerSetRequest(_req: u64, _kind: u32) -> u32 { 1 }
-fn PowerClearRequest(_req: u64, _kind: u32) -> u32 { 1 }
+fn PowerSetRequest(_req: u64, _kind: u32) -> u32 {
+    power_operation(_req, 1, _kind)
+}
+fn PowerClearRequest(_req: u64, _kind: u32) -> u32 {
+    power_operation(_req, 2, _kind)
+}
 fn RegisterApplicationRestart(_cmd: u64, _flags: u32) -> i32 { 0 }
 fn UnregisterApplicationRestart() -> i32 { 0 }
 fn WerRegisterRuntimeExceptionModule(_path: u64, _ctx: u64) -> i32 { 0 }
@@ -1495,76 +1391,25 @@ fn RegRenameKey(hkey: u64, subkey: u64, new_name: u64) -> u32 {
 
 // --- shlwapi.dll & api-ms-win-core-path ---
 fn PathAppendW(path_buf: u64, more: u64) -> u32 {
-    if path_buf == 0 || more == 0 { return 0; }
-    let Some(mut base) = wide(path_buf) else { return 0; };
-    let Some(add) = wide(more) else { return 0; };
-    let add_trim = add.trim_start_matches(|c| c == '\\' || c == '/');
-    if !base.is_empty() && !base.ends_with('\\') && !base.ends_with('/') {
-        base.push('\\');
-    }
-    base.push_str(add_trim);
-    let _ = write_text(&base, path_buf, 260);
-    1
+    u32::from(more != 0 && path_write(path_buf, 260, path_buf, more, 1) == 0)
 }
 fn PathMatchSpecW(file_ptr: u64, spec_ptr: u64) -> u32 {
-    let Some(file) = wide(file_ptr) else { return 0; };
-    let Some(spec) = wide(spec_ptr) else { return 0; };
-    let file_u16: Vec<u16> = file.encode_utf16().collect();
-    for pat in spec.split(';') {
-        let pat_u16: Vec<u16> = pat.trim().encode_utf16().collect();
-        if wildcard_match(&pat_u16, &file_u16) {
-            return 1;
-        }
-    }
-    0
+    kernel(|_| {
+        let (Some(file), Some(spec)) = (wide(file_ptr), wide(spec_ptr)) else { return 0; };
+        u32::from(wat::wat_match_spec(file.as_bytes(), spec.as_bytes()))
+    })
 }
 fn PathCchCanonicalize(out: u64, cap: usize, src: u64) -> i32 {
-    if out == 0 || src == 0 || cap == 0 { return E_NOTIMPL; }
-    let Some(raw) = wide(src) else { return E_NOTIMPL; };
-    let norm = raw.replace('/', "\\");
-    if write_text(&norm, out, cap as u32) == 0 {
-        return 0x8007_007Au32 as i32; // STRSAFE_E_INSUFFICIENT_BUFFER
-    }
-    0
+    path_write(out, cap, 0, src, 2)
 }
 
 // --- rpcrt4.dll ---
 fn UuidToStringW(uuid_ptr: u64, out_str: u64) -> u32 {
-    if uuid_ptr == 0 || out_str == 0 { return 87; }
-    let mut b = [0u8; 16];
-    if !read_bytes(uuid_ptr, &mut b) { return 87; }
-    let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let d2 = u16::from_le_bytes([b[4], b[5]]);
-    let d3 = u16::from_le_bytes([b[6], b[7]]);
-    let s = format!(
-        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    );
-    let p = rt::alloc((s.len() + 1) * 2, false);
-    if p == 0 { return 14; }
-    let _ = write_text(&s, p, (s.len() + 1) as u32);
-    put(out_str, p);
-    0
+    guid_string(uuid_ptr, out_str, false)
 }
 fn UuidFromStringW(str_ptr: u64, out_uuid: u64) -> u32 {
     if out_uuid == 0 { return 87; }
-    let Some(raw) = wide(str_ptr) else { return 1705; }; // RPC_S_INVALID_STRING_UUID
-    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if hex.len() != 32 { return 1705; }
-    let parse_hex = |s: &str| u64::from_str_radix(s, 16).ok();
-    let (Some(d1), Some(d2), Some(d3)) = (parse_hex(&hex[0..8]), parse_hex(&hex[8..12]), parse_hex(&hex[12..16])) else {
-        return 1705;
-    };
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&(d1 as u32).to_le_bytes());
-    out[4..6].copy_from_slice(&(d2 as u16).to_le_bytes());
-    out[6..8].copy_from_slice(&(d3 as u16).to_le_bytes());
-    for i in 0..8 {
-        let Some(byte) = parse_hex(&hex[16 + i * 2..18 + i * 2]) else { return 1705; };
-        out[8 + i] = byte as u8;
-    }
-    copy(out_uuid, &out);
-    0
+    if parse_guid(str_ptr, out_uuid) == 0 { 0 } else { 1705 }
 }
 fn RpcStringFreeW(ptr_to_str: u64) -> u32 {
     if let Some(p) = get::<u64>(ptr_to_str) {
@@ -1654,10 +1499,9 @@ fn CoGetApartmentType(apt_type: u64, apt_qual: u64) -> i32 {
     if apt_type == 0 || apt_qual == 0 {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
-    let teb = rt::teb_va();
-    let kind = (teb != 0).then(|| get::<Apartment>(teb + TEB_APARTMENT)).flatten().and_then(|a| a.kind());
-    let Some(kind) = kind else { return 0x800401f0u32 as i32 };
-    put(apt_type, kind);
+    let r = with_api(|a| wat::wat_apartment(a, rt::full_tid(), 0, 0));
+    if r.error != 0 { return r.error as i32; }
+    put(apt_type, r.value as u32);
     put(apt_qual, 0u32); // APTTYPEQUALIFIER_NONE
     0
 }
@@ -1666,8 +1510,7 @@ fn CoGetCallerTID(tid_out: u64) -> i32 {
     0
 }
 fn CLSIDFromString(_s: u64, out_clsid: u64) -> i32 {
-    if out_clsid != 0 { copy(out_clsid, &[0u8; 16]); }
-    0x8004_01F3u32 as i32 // CO_E_CLASSSTRING
+    parse_guid(_s, out_clsid)
 }
 fn CoAllowSetForegroundWindow(_unk: u64, _res: u64) -> i32 { 0 }
 fn CoRegisterChannelHook(_guid: u64, _hook: u64) -> i32 { 0 }
@@ -1774,57 +1617,23 @@ fn WindowsCompareStringOrdinal(a: u64, b: u64, out_res: u64) -> i32 {
 
 // --- shell32 extended ---
 fn CommandLineToArgvW(cmd_line: u64, num_args: u64) -> u64 {
-    if num_args == 0 { fail(87); return 0; }
-    let text = wide(cmd_line).unwrap_or_default();
-    let mut args: Vec<Vec<u16>> = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') { i += 1; }
-        if i >= chars.len() { break; }
-        let mut cur = String::new();
-        let mut in_quotes = false;
-        while i < chars.len() {
-            let c = chars[i];
-            if c == '"' {
-                if in_quotes && i + 1 < chars.len() && chars[i + 1] == '"' {
-                    cur.push('"');
-                    i += 2;
-                } else {
-                    in_quotes = !in_quotes;
-                    i += 1;
-                }
-            } else if (c == ' ' || c == '\t') && !in_quotes {
-                break;
-            } else {
-                cur.push(c);
-                i += 1;
-            }
+    if num_args == 0 { return fail(87) as u64; }
+    kernel(|_| {
+        let cmd: Vec<u8> = wide(cmd_line).unwrap_or_default().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let need = wat::wat_argv(&cmd, 0, &mut []);
+        if need.error != 122 { return fail(need.error) as u64; }
+        let mut out = alloc::vec![0; need.value as usize];
+        let mem = rt::alloc(out.len(), false);
+        if mem == 0 { return fail(8) as u64; }
+        let result = wat::wat_argv(&cmd, mem, &mut out);
+        if result.error != 0 {
+            rt::free(mem);
+            return fail(result.error) as u64;
         }
-        let mut w: Vec<u16> = cur.encode_utf16().collect();
-        w.push(0);
-        args.push(w);
-    }
-    if args.is_empty() {
-        args.push(alloc::vec![0u16]);
-    }
-    let ptr_bytes = (args.len() + 1) * 8;
-    let str_bytes: usize = args.iter().map(|a| a.len() * 2).sum();
-    let mem = rt::alloc(ptr_bytes + str_bytes, true);
-    if mem == 0 {
-        fail(8);
-        return 0;
-    }
-    let mut off = mem + ptr_bytes as u64;
-    for (idx, w) in args.iter().enumerate() {
-        put(mem + (idx * 8) as u64, off);
-        for (j, &u) in w.iter().enumerate() {
-            put(off + (j * 2) as u64, u);
-        }
-        off += (w.len() * 2) as u64;
-    }
-    put(num_args, args.len() as i32);
-    mem
+        copy(mem, &out);
+        put(num_args, result.aux as i32);
+        mem
+    })
 }
 fn DragQueryFileW(_hdrop: u64, _idx: u32, _buf: u64, _cch: u32) -> u32 { 0 }
 fn GetCurrentProcessExplicitAppUserModelID(out_id: u64) -> i32 {
@@ -1841,11 +1650,13 @@ fn SHCreateItemFromParsingName(_path: u64, _pbc: u64, _riid: u64, out: u64) -> i
     E_NOTIMPL
 }
 fn SHGetFileInfoW(_path: u64, _attr: u32, psfi: u64, cb: u32, _flags: u32) -> u64 {
-    if psfi != 0 && cb > 0 {
-        let z = alloc::vec![0u8; (cb as usize).min(1024)];
-        copy(psfi, &z);
-    }
-    0
+    if psfi == 0 || cb < 696 { return 0; }
+    kernel(|_| {
+        let Some(path) = wide(_path) else { return 0; };
+        let mut buf = [0; 696];
+        let r = wat::wat_file_info(path.as_bytes(), _attr, _flags, &mut buf);
+        if r.error != 0 || !copy(psfi, &buf) { 0 } else { r.value }
+    })
 }
 fn SHGetKnownFolderItem(_rfid: u64, _flags: u32, _tok: u64, _riid: u64, out: u64) -> i32 {
     if out != 0 { put(out, 0u64); }
@@ -1863,58 +1674,36 @@ fn ShellExecuteW(_hwnd: u64, _op: u64, _file: u64, _params: u64, _dir: u64, _sho
 fn ShellExecuteExW(_info: u64) -> u32 { fail(2) }
 
 // --- shlwapi extended ---
-fn AssocQueryStringW(_flags: u32, _str: u32, _assoc: u64, _extra: u64, _out: u64, _cch: u64) -> i32 { E_FAIL }
+fn AssocQueryStringW(_flags: u32, _str: u32, _assoc: u64, _extra: u64, _out: u64, _cch: u64) -> i32 {
+    let Some(cap) = get::<u32>(_cch) else { return 0x80070057u32 as i32; };
+    kernel(|_| {
+        let Some(ext) = wide(_assoc) else { return 0x80070057u32 as i32; };
+        let mut data = [0; 520];
+        let n = if _out == 0 { 0 } else { cap.min(260) as usize * 2 };
+        let r = wat::wat_assoc(_str, ext.as_bytes(), &mut data[..n]);
+        if r.value != 0 { put(_cch, r.value as u32); }
+        if r.error == 0 { copy(_out, &data[..r.value as usize * 2]); }
+        r.error as i32
+    })
+}
 fn IsOS(feature: u32) -> u32 {
     // OS_NT, OS_WIN2000ORGREATER. The local workstation is not domain joined.
     u32::from(matches!(feature, 1 | 7))
 }
 fn PathCombineW(out: u64, dir: u64, file: u64) -> u64 {
-    if out == 0 { return 0; }
-    let d = wide(dir).unwrap_or_default();
-    let f = wide(file).unwrap_or_default();
-    let combined = if d.is_empty() {
-        f
-    } else if f.is_empty() {
-        d
-    } else if d.ends_with('\\') || d.ends_with('/') {
-        alloc::format!("{d}{f}")
-    } else {
-        alloc::format!("{d}\\{f}")
-    };
-    let _ = write_text(&combined, out, 260);
-    out
+    if path_write(out, 260, dir, file, 0) == 0 { out } else { 0 }
 }
 fn PathFindExtensionW(path:u64)->u64 {
-    if path == 0 {return 0;}
-    let offset=aluminos_win64::abi::extension_offset((0..32768).map(|i|get::<u16>(path+i*2).unwrap_or(0)));
-    if offset==32768 {return 0;}
-    path+offset as u64*2
+    path_part(path, 2)
 }
 fn PathRemoveExtensionW(path:u64) {
     let ext=PathFindExtensionW(path);
     if ext!=0 {put(ext,0u16);}
 }
 fn PathFindFileNameW(path: u64) -> u64 {
-    if path == 0 { return 0; }
-    let mut last = path;
-    let mut i = 0u64;
-    while i < 4096 {
-        let ch = get::<u16>(path + i * 2).unwrap_or(0);
-        if ch == 0 { break; }
-        if ch == b'\\' as u16 || ch == b'/' as u16 || ch == b':' as u16 {
-            let next = get::<u16>(path + (i + 1) * 2).unwrap_or(0);
-            if next != 0 {
-                last = path + (i + 1) * 2;
-            }
-        }
-        i += 1;
-    }
-    last
+    path_part(path, 1)
 }
-fn PathIsNetworkPathW(path: u64) -> u32 {
-    let s = wide(path).unwrap_or_default();
-    u32::from(s.starts_with(r"\\"))
-}
+fn PathIsNetworkPathW(path: u64) -> u32 { kernel(|_| u32::from(wws_path_is_network(wide(path).unwrap_or_default().as_bytes()))) }
 fn PathUnExpandEnvStringsW(src: u64, dst: u64, cap: u32) -> u32 {
     if dst == 0 || cap == 0 { return 0; }
     let s = wide(src).unwrap_or_default();
@@ -1938,27 +1727,35 @@ fn StrStrIW(first: u64, srch: u64) -> u64 {
 
 // --- iphlpapi / uxtheme / dwmapi / imm32 / secur32 / wininet / setupapi / wintrust / ole32 / shell32 extra ---
 fn NotifyIpInterfaceChange(_fam: u16, _cb: u64, _ctx: u64, _init: u8, out_handle: u64) -> u32 {
-    if out_handle != 0 { put(out_handle, 0x4B00_0001u64); }
-    0
+    let r = wws_notify_ip_interface_change();
+    put(out_handle, r.value);
+    r.error
 }
-fn CancelMibChangeNotify2(_handle: u64) -> u32 { 0 }
+fn CancelMibChangeNotify2(_handle: u64) -> u32 { wws_cancel_mib_change_notify2().error }
 fn FreeMibTable(mem: u64) {
-    if mem != 0 { rt::free(mem); }
+    let address = wws_free_mib_table(mem);
+    if address != 0 { rt::free(address); }
 }
 fn GetBestInterfaceEx(_dest: u64, out_idx: u64) -> u32 {
-    if out_idx != 0 { put(out_idx, 1u32); }
-    0
+    let r = wws_get_best_interface_ex();
+    put(out_idx, r.value as u32);
+    r.error
 }
 fn GetIpInterfaceTable(_fam: u16, out_table: u64) -> u32 {
     if out_table == 0 { return 87; }
-    let mem = rt::alloc(16, true);
+    let mut bytes = [0; 16];
+    let r = wws_get_ip_interface_table(&mut bytes);
+    if r.error != 0 { return r.error; }
+    let mem = rt::alloc(r.value as usize, false);
     if mem == 0 { return 8; }
-    put(mem, 0u32); // NumEntries = 0
+    copy(mem, &bytes);
     put(out_table, mem);
     0
 }
 fn if_indextoname(_idx: u32, name_buf: u64) -> u64 {
-    if name_buf != 0 { copy(name_buf, b"eth0\0"); }
+    let mut bytes = [0; 16];
+    let r = wws_if_indextoname(&mut bytes);
+    if r.error != 0 || !copy(name_buf, &bytes[..r.value as usize]) { return 0; }
     name_buf
 }
 fn BeginPanningFeedback(_hwnd: u64) -> u32 { 0 }
@@ -2012,17 +1809,17 @@ fn LsaLogonUser(
     _prof: u64, _plen: u64, _luid: u64, _tok: u64, _quota: u64, _sub: u64,
 ) -> i32 { STATUS_NOT_IMPLEMENTED }
 fn InternetGetConnectedStateExW(flags: u64, _name: u64, _cch: u32, _res: u32) -> u32 {
-    if flags != 0 { put(flags, 2u32); } // INTERNET_CONNECTION_LAN
-    1
+    let r = wws_internet_connected_state();
+    put(flags, r.value as u32);
+    u32::from(r.error == 0)
 }
-fn InternetQueryOptionW(_h: u64, _opt: u32, _buf: u64, _len: u64) -> u32 { fail(50) }
+fn InternetQueryOptionW(_h: u64, _opt: u32, _buf: u64, _len: u64) -> u32 { fail(wws_internet_query_option().error) }
 fn SetupDiGetDevicePropertyW(
     _set: u64, _dev: u64, _key: u64, _ty: u64, _buf: u64, _sz: u32, _req: u64, _flags: u32,
 ) -> u32 { fail(1168) }
 fn WTHelperProvDataFromStateData(_state: u64) -> u64 { 0 }
 fn IIDFromString(_s: u64, out_iid: u64) -> i32 {
-    if out_iid != 0 { copy(out_iid, &[0u8; 16]); }
-    0x8004_01F3u32 as i32
+    parse_guid(_s, out_iid)
 }
 fn OleDuplicateData(_hsrc: u64, _fmt: u32, _flags: u32) -> u64 { 0 }
 fn OleGetClipboard(out_data: u64) -> i32 {
@@ -2037,13 +1834,7 @@ fn StgCreateStorageEx(
     E_NOTIMPL
 }
 fn StringFromCLSID(_rclsid: u64, out_str: u64) -> i32 {
-    if out_str == 0 { return 0x8007_0057u32 as i32; }
-    let s = "{00000000-0000-0000-0000-000000000000}";
-    let mem = rt::alloc((s.len() + 1) * 2, true);
-    if mem == 0 { return 0x8007_000Eu32 as i32; }
-    let _ = write_text(s, mem, (s.len() + 1) as u32);
-    put(out_str, mem);
-    0
+    guid_string(_rclsid, out_str, true) as i32
 }
 fn StringFromIID(riid: u64, out_str: u64) -> i32 { StringFromCLSID(riid, out_str) }
 fn SHGetPropertyStoreForWindow(_hwnd: u64, _riid: u64, out: u64) -> i32 {
@@ -2083,33 +1874,19 @@ fn PSCreateMemoryPropertyStore(_iid: u64, out: u64) -> i32 {
     E_NOTIMPL
 }
 fn PSStringFromPropertyKey(pkey: u64, out: u64, cap: u32) -> i32 {
-    if pkey == 0 || out == 0 || cap == 0 {
-        return 0x8007_0057u32 as i32;
-    }
-    let mut raw = [0u8; 20];
-    if !read_bytes(pkey, &mut raw) {
-        return 0x8007_0057u32 as i32;
-    }
-    let d1 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    let d2 = u16::from_le_bytes([raw[4], raw[5]]);
-    let d3 = u16::from_le_bytes([raw[6], raw[7]]);
-    let pid = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-    let formatted = format!(
-        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}} {}",
-        d1, d2, d3, raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], pid
-    );
-    if write_text(&formatted, out, cap) != 0 {
-        STATUS_SUCCESS
-    } else {
-        0x8007_007Au32 as i32
-    }
+    let Some(raw) = get::<[u8; 20]>(pkey) else { return 0x80070057u32 as i32; };
+    if out == 0 { return 0x80070057u32 as i32; }
+    let mut text = [0; 100];
+    let r = wat::wat_property_key(&raw, &mut text[..cap.min(50) as usize * 2]);
+    if r.error == 0 { copy(out, &text[..r.value as usize * 2]); }
+    r.error as i32
 }
 fn SetupDiGetClassDevsExW(
     _guid: u64, _enumerator: u64, _hwnd: u64, _flags: u32,
     _dev_info: u64, _machine: u64, _reserved: u64,
 ) -> u64 {
-    fail(259);
-    u64::MAX
+    if _machine != 0 || _dev_info != 0 { fail(50); return u64::MAX; }
+    crate::win64_extended::setup_devices(_guid, _flags)
 }
 fn PropVariantToString(_pv: u64, out: u64, cap: u32) -> i32 {
     if out != 0 && cap > 0 { put(out, 0u16); }
@@ -2120,19 +1897,22 @@ fn WICConvertBitmapSource(_fmt: u64, _src: u64, out: u64) -> i32 {
     if out != 0 { put(out, 0u64); }
     E_NOTIMPL
 }
-fn WSASendMsg(_s: u64, _msg: u64, _flags: u32, _sent: u64, _ov: u64, _comp: u64) -> i32 { -1 }
+fn WSASendMsg(_s: u64, _msg: u64, _flags: u32, _sent: u64, _ov: u64, _comp: u64) -> i32 { wws_shell_send_msg() }
 fn WSCEnumProtocols(_protos: u64, _buf: u64, len_ptr: u64, err_ptr: u64) -> i32 {
-    if len_ptr != 0 { put(len_ptr, 0u32); }
-    if err_ptr != 0 { put(err_ptr, 0i32); }
-    0
+    let r = wws_wsc_enum_protocols();
+    put(len_ptr, r.value as u32);
+    put(err_ptr, r.error);
+    r.value as i32
 }
 fn WSCGetProviderInfo(_id: u64, _cat: u32, _info: u64, _len: u64, _flags: u32, err: u64) -> i32 {
-    if err != 0 { put(err, 10022i32); }
-    -1
+    let r = wws_wsc_provider_info();
+    put(err, r.error);
+    if r.error == 0 { r.value as i32 } else { -1 }
 }
 fn WSCGetProviderPath(_id: u64, _path: u64, _len: u64, err: u64) -> i32 {
-    if err != 0 { put(err, 10022i32); }
-    -1
+    let r = wws_wsc_provider_path();
+    put(err, r.error);
+    if r.error == 0 { r.value as i32 } else { -1 }
 }
 // --- dnsapi / dhcpcsvc / urlmon / netapi32 / oleacc / uiautomationcore / ncrypt / credui / winspool / comdlg32 ---
 fn NtQuerySection(
@@ -2142,72 +1922,65 @@ fn NtQuerySection(
     info_len: u32,
     return_len: u64,
 ) -> i32 {
-    if info_class != 0 {
-        return STATUS_NOT_IMPLEMENTED;
-    }
-    const BASIC_INFO_LEN: u32 = 24;
-    if return_len != 0 {
-        put(return_len, BASIC_INFO_LEN as u64);
-    }
-    if info_buf == 0 || info_len < BASIC_INFO_LEN {
-        return 0xC000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
-    }
-    let size = match kernel(|_| rt::section_size(handle)) {
-        Ok(size) => size,
-        Err(status) => return status,
-    };
-    put(info_buf, 0u64); // BaseAddress
-    put(info_buf + 8, 0x0800_0000u32); // SEC_COMMIT
-    put(info_buf + 12, 0u32);
-    put(info_buf + 16, size); // MaximumSize
-    STATUS_SUCCESS
+    let size = if info_class == 0 && info_buf != 0 && info_len >= 24 {
+        match kernel(|_| rt::section_size(handle)) {
+            Ok(size) => size,
+            Err(status) => return status,
+        }
+    } else { 0 };
+    nt_record(info_buf, info_len as usize, return_len, true, |b| wat::wat_nt_section(info_class, size, b)) as i32
 }
-fn DnsFree(_data: u64, _free_type: u32) {}
-fn DnsRecordListFree(_list: u64, _free_type: u32) {}
+fn DnsFree(_data: u64, _free_type: u32) { wws_dns_free(); }
+fn DnsRecordListFree(_list: u64, _free_type: u32) { wws_dns_record_list_free(); }
 fn DnsQuery_A(
     _name: u64, _type: u16, _options: u32, _extra: u64, out_results: u64, _reserved: u64,
 ) -> i32 {
-    if out_results != 0 {
-        put(out_results, 0u64);
-    }
-    9003 // DNS_ERROR_RCODE_NAME_ERROR
+    let r = wws_dns_query();
+    put(out_results, r.value);
+    r.error as i32
 }
 fn DnsQuery_W(
     _name: u64, _type: u16, _options: u32, _extra: u64, out_results: u64, _reserved: u64,
 ) -> i32 {
-    if out_results != 0 {
-        put(out_results, 0u64);
-    }
-    9003 // DNS_ERROR_RCODE_NAME_ERROR
+    let r = wws_dns_query();
+    put(out_results, r.value);
+    r.error as i32
 }
 fn DhcpRequestParams(
     _flags: u32, _reserved: u64, _adapter: u64, _class_id: u64, _send: u64, _recv: u64,
     _buf: u64, out_size: u64, _req_str: u64,
 ) -> u32 {
-    if out_size != 0 {
-        put(out_size, 0u32);
-    }
-    2 // ERROR_FILE_NOT_FOUND
+    let r = wws_dhcp_request_params();
+    put(out_size, r.value as u32);
+    r.error
 }
 fn CoInternetParseUrl(
     _url: u64, _action: u32, _flags: u32, _out: u64, _out_chars: u32, _written: u64, _reserved: u32,
 ) -> i32 {
-    E_NOTIMPL
+    if !matches!(_action, 7 | 8 | 12 | 13) { return E_NOTIMPL; }
+    kernel(|_| {
+        let Some(url) = wide(_url) else { return 0x80070057u32 as i32; };
+        let mut data = alloc::vec![0; url.len() * 3 + 1];
+        let r = wat::wat_url_escape(url.as_bytes(), matches!(_action, 7 | 13), &mut data);
+        if r.error != 0 { return 0x80070057u32 as i32; }
+        let Ok(text) = core::str::from_utf8(&data[..r.value as usize - 1]) else { return 0x80070057u32 as i32; };
+        let n = text.encode_utf16().count() as u32;
+        if _out == 0 || n >= _out_chars { put(_written, n + 1); return 1; }
+        put(_written, n);
+        write_text(text, _out, _out_chars);
+        0
+    })
 }
 fn CreateUri(_uri: u64, _flags: u32, _reserved: u64, out_uri: u64) -> i32 {
-    if out_uri != 0 {
-        put(out_uri, 0u64);
-    }
-    E_NOTIMPL
+    let r = wws_create_uri();
+    put(out_uri, r.value);
+    r.error as i32
 }
-fn NetApiBufferFree(_buf: u64) -> u32 {
-    0
-}
+fn NetApiBufferFree(_buf: u64) -> u32 { wws_net_api_buffer_free().error }
 fn NetUserGetInfo(_server: u64, _user: u64, _level: u32, out_buf: u64) -> u32 {
-    if out_buf != 0 {
-        put(out_buf, 0u64);
-    }
-    2221 // NERR_UserNotFound
+    let r = wws_net_user_get_info();
+    put(out_buf, r.value);
+    r.error
 }
 fn CreateStdAccessibleObject(_hwnd: u64, _obj_id: i32, _riid: u64, out_obj: u64) -> i32 {
     if out_obj != 0 {
@@ -2395,371 +2168,109 @@ fn DirectSoundCaptureCreate8(_guid: u64, out: u64, _unk: u64) -> i32 {
 }
 
 pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
-    Some(match api {
-        // ntdll
-        ExtendedWin32Api::NtAllocateVirtualMemory => NtAllocateVirtualMemory as *const (),
-        ExtendedWin32Api::NtCancelIoFileEx => NtCancelIoFileEx as *const (),
-        ExtendedWin32Api::NtClose => NtClose as *const (),
-        ExtendedWin32Api::NtDeviceIoControlFile => NtDeviceIoControlFile as *const (),
-        ExtendedWin32Api::NtDuplicateObject => NtDuplicateObject as *const (),
-        ExtendedWin32Api::NtFlushInstructionCache => NtFlushInstructionCache as *const (),
-        ExtendedWin32Api::NtFreeVirtualMemory => NtFreeVirtualMemory as *const (),
-        ExtendedWin32Api::NtMapViewOfSection => NtMapViewOfSection as *const (),
-        ExtendedWin32Api::NtOpenDirectoryObject => NtOpenDirectoryObject as *const (),
-        ExtendedWin32Api::NtOpenFile => NtOpenFile as *const (),
-        ExtendedWin32Api::NtProtectVirtualMemory => NtProtectVirtualMemory as *const (),
-        ExtendedWin32Api::NtQueryDirectoryFile => NtQueryDirectoryFile as *const (),
-        ExtendedWin32Api::NtQueryDirectoryFileEx => NtQueryDirectoryFileEx as *const (),
-        ExtendedWin32Api::NtQueryDirectoryObject => NtQueryDirectoryObject as *const (),
-        ExtendedWin32Api::NtQueryInformationThread => NtQueryInformationThread as *const (),
-        ExtendedWin32Api::NtQueryObject => NtQueryObject as *const (),
-        ExtendedWin32Api::NtQueryPerformanceCounter => NtQueryPerformanceCounter as *const (),
-        ExtendedWin32Api::NtQuerySection => NtQuerySection as *const (),
-        ExtendedWin32Api::NtQueryVirtualMemory => NtQueryVirtualMemory as *const (),
-        ExtendedWin32Api::NtReadVirtualMemory => NtReadVirtualMemory as *const (),
-        ExtendedWin32Api::NtSetInformationProcess => NtSetInformationProcess as *const (),
-        ExtendedWin32Api::NtSetInformationThread => NtSetInformationThread as *const (),
-        ExtendedWin32Api::NtUnmapViewOfSection => NtUnmapViewOfSection as *const (),
-        ExtendedWin32Api::NtYieldExecution => NtYieldExecution as *const (),
-        ExtendedWin32Api::RtlAcquireSRWLockExclusive => RtlAcquireSRWLockExclusive as *const (),
-        ExtendedWin32Api::RtlAcquireSRWLockShared => RtlAcquireSRWLockShared as *const (),
-        ExtendedWin32Api::RtlAddGrowableFunctionTable => RtlAddGrowableFunctionTable as *const (),
-        ExtendedWin32Api::RtlAllocateHeap => RtlAllocateHeap as *const (),
-        ExtendedWin32Api::RtlAnsiStringToUnicodeString => RtlAnsiStringToUnicodeString as *const (),
-        ExtendedWin32Api::RtlCompareMemory => RtlCompareMemory as *const (),
-        ExtendedWin32Api::RtlCompareUnicodeString => RtlCompareUnicodeString as *const (),
-        ExtendedWin32Api::RtlDosPathNameToNtPathName_U_WithStatus => {
-            RtlDosPathNameToNtPathName_U_WithStatus as *const ()
-        }
-        ExtendedWin32Api::RtlDuplicateUnicodeString => RtlDuplicateUnicodeString as *const (),
-        ExtendedWin32Api::RtlEqualUnicodeString => RtlEqualUnicodeString as *const (),
-        ExtendedWin32Api::RtlFreeHeap => RtlFreeHeap as *const (),
-        ExtendedWin32Api::RtlFreeUnicodeString => RtlFreeUnicodeString as *const (),
-        ExtendedWin32Api::RtlGetLastNtStatus => RtlGetLastNtStatus as *const (),
-        ExtendedWin32Api::RtlGetLastWin32Error => RtlGetLastWin32Error as *const (),
-        ExtendedWin32Api::RtlInitAnsiString => RtlInitAnsiString as *const (),
-        ExtendedWin32Api::RtlInitUnicodeString => RtlInitUnicodeString as *const (),
-        ExtendedWin32Api::RtlQueryPerformanceCounter => RtlQueryPerformanceCounter as *const (),
-        ExtendedWin32Api::RtlReAllocateHeap => RtlReAllocateHeap as *const (),
-        ExtendedWin32Api::RtlReleaseSRWLockExclusive => RtlReleaseSRWLockExclusive as *const (),
-        ExtendedWin32Api::RtlReleaseSRWLockShared => RtlReleaseSRWLockShared as *const (),
-        ExtendedWin32Api::RtlRunOnceInitialize => RtlRunOnceInitialize as *const (),
-        ExtendedWin32Api::RtlSetLastWin32Error => RtlSetLastWin32Error as *const (),
-        ExtendedWin32Api::RtlSleepConditionVariableSRW => RtlSleepConditionVariableSRW as *const (),
-        ExtendedWin32Api::RtlWakeAllConditionVariable => RtlWakeAllConditionVariable as *const (),
-        // kernel32
-        ExtendedWin32Api::AttachConsole => AttachConsole as *const (),
-        ExtendedWin32Api::CompareFileTime => CompareFileTime as *const (),
-        ExtendedWin32Api::CreateMemoryResourceNotification => CreateMemoryResourceNotification as *const (),
-        ExtendedWin32Api::CreateRemoteThread => CreateRemoteThread as *const (),
-        ExtendedWin32Api::CreateWaitableTimerExA => CreateWaitableTimerExA as *const (),
-        ExtendedWin32Api::GetApplicationRestartSettings => GetApplicationRestartSettings as *const (),
-        ExtendedWin32Api::GetComputerNameExA => GetComputerNameExA as *const (),
-        ExtendedWin32Api::GetComputerNameW => GetComputerNameW as *const (),
-        ExtendedWin32Api::GetCurrentApplicationUserModelId => GetCurrentApplicationUserModelId as *const (),
-        ExtendedWin32Api::GetCurrentPackageFamilyName => GetCurrentPackageFamilyName as *const (),
-        ExtendedWin32Api::GetCurrentPackageFullName => GetCurrentPackageFullName as *const (),
-        ExtendedWin32Api::GetDateFormatA => GetDateFormatA as *const (),
-        ExtendedWin32Api::GetFileAttributesExA => GetFileAttributesExA as *const (),
-        ExtendedWin32Api::GetNamedPipeClientProcessId => GetNamedPipeClientProcessId as *const (),
-        ExtendedWin32Api::GetNamedPipeServerProcessId => GetNamedPipeServerProcessId as *const (),
-        ExtendedWin32Api::GetProcessHandleCount => GetProcessHandleCount as *const (),
-        ExtendedWin32Api::GetProcessHeaps => GetProcessHeaps as *const (),
-        ExtendedWin32Api::GetProcessIdOfThread => GetProcessIdOfThread as *const (),
-        ExtendedWin32Api::GetProcessMitigationPolicy => GetProcessMitigationPolicy as *const (),
-        ExtendedWin32Api::GetQueuedCompletionStatusEx => GetQueuedCompletionStatusEx as *const (),
-        ExtendedWin32Api::GetSystemTimes => GetSystemTimes as *const (),
-        ExtendedWin32Api::GetSystemWindowsDirectoryW => GetSystemWindowsDirectoryW as *const (),
-        ExtendedWin32Api::GetTimeFormatA => GetTimeFormatA as *const (),
-        ExtendedWin32Api::GetTimeZoneInformationForYear => GetTimeZoneInformationForYear as *const (),
-        ExtendedWin32Api::GetUserDefaultLangID => GetUserDefaultLangID as *const (),
-        ExtendedWin32Api::GetUserPreferredUILanguages => GetUserPreferredUILanguages as *const (),
-        ExtendedWin32Api::GetVolumeInformationA => GetVolumeInformationA as *const (),
-        ExtendedWin32Api::GetVolumeInformationW => GetVolumeInformationW as *const (),
-        ExtendedWin32Api::GlobalReAlloc => GlobalReAlloc as *const (),
-        ExtendedWin32Api::GlobalSize => GlobalSize as *const (),
-        ExtendedWin32Api::HeapLock => HeapLock as *const (),
-        ExtendedWin32Api::HeapUnlock => HeapUnlock as *const (),
-        ExtendedWin32Api::IsBadReadPtr => IsBadReadPtr as *const (),
-        ExtendedWin32Api::IsProcessInJob => IsProcessInJob as *const (),
-        ExtendedWin32Api::K32GetMappedFileNameW => K32GetMappedFileNameW as *const (),
-        ExtendedWin32Api::K32GetProcessImageFileNameW => K32GetProcessImageFileNameW as *const (),
-        ExtendedWin32Api::K32QueryWorkingSet => K32QueryWorkingSet as *const (),
-        ExtendedWin32Api::OpenSemaphoreW => OpenSemaphoreW as *const (),
-        ExtendedWin32Api::OpenSemaphoreA => OpenSemaphoreA as *const (),
-        ExtendedWin32Api::PowerClearRequest => PowerClearRequest as *const (),
-        ExtendedWin32Api::PowerCreateRequest => PowerCreateRequest as *const (),
-        ExtendedWin32Api::PowerSetRequest => PowerSetRequest as *const (),
-        ExtendedWin32Api::QueryDosDeviceW => QueryDosDeviceW as *const (),
-        ExtendedWin32Api::QueryInformationJobObject => QueryInformationJobObject as *const (),
-        ExtendedWin32Api::QueryInterruptTime
-        | ExtendedWin32Api::QueryInterruptTimePrecise
-        | ExtendedWin32Api::QueryUnbiasedInterruptTimePrecise => {
-            QueryUnbiasedInterruptTimePrecise as *const ()
-        }
-        ExtendedWin32Api::QueryProcessCycleTime => QueryProcessCycleTime as *const (),
-        ExtendedWin32Api::QueryThreadCycleTime => QueryThreadCycleTime as *const (),
-        ExtendedWin32Api::QueryUnbiasedInterruptTime => QueryUnbiasedInterruptTime as *const (),
-        ExtendedWin32Api::NtFlushBuffersFileEx => NtFlushBuffersFileEx as *const (),
-        ExtendedWin32Api::PrefetchVirtualMemory => PrefetchVirtualMemory as *const (),
-        ExtendedWin32Api::RegisterApplicationRestart => RegisterApplicationRestart as *const (),
-        ExtendedWin32Api::SetCommState => SetCommState as *const (),
-        ExtendedWin32Api::SetCommTimeouts => SetCommTimeouts as *const (),
-        ExtendedWin32Api::SetDefaultDllDirectories => SetDefaultDllDirectories as *const (),
-        ExtendedWin32Api::GetDllDirectoryW => GetDllDirectoryW as *const (),
-        ExtendedWin32Api::SetDllDirectoryW => SetDllDirectoryW as *const (),
-        ExtendedWin32Api::SetProcessDEPPolicy => SetProcessDEPPolicy as *const (),
-        ExtendedWin32Api::SetProcessMitigationPolicy => SetProcessMitigationPolicy as *const (),
-        ExtendedWin32Api::SetProcessShutdownParameters => SetProcessShutdownParameters as *const (),
-        ExtendedWin32Api::SetThreadErrorMode => SetThreadErrorMode as *const (),
-        ExtendedWin32Api::SignalObjectAndWait => SignalObjectAndWait as *const (),
-        ExtendedWin32Api::TerminateJobObject => TerminateJobObject as *const (),
-        ExtendedWin32Api::TransactNamedPipe => TransactNamedPipe as *const (),
-        ExtendedWin32Api::TrySubmitThreadpoolCallback => TrySubmitThreadpoolCallback as *const (),
-        ExtendedWin32Api::UnregisterApplicationRestart => UnregisterApplicationRestart as *const (),
-        ExtendedWin32Api::WTSGetActiveConsoleSessionId => WTSGetActiveConsoleSessionId as *const (),
-        ExtendedWin32Api::WaitForThreadpoolWaitCallbacks => WaitForThreadpoolWaitCallbacks as *const (),
-        ExtendedWin32Api::WaitNamedPipeA => WaitNamedPipeA as *const (),
-        ExtendedWin32Api::WerRegisterRuntimeExceptionModule => WerRegisterRuntimeExceptionModule as *const (),
-        ExtendedWin32Api::WerUnregisterRuntimeExceptionModule => {
-            WerUnregisterRuntimeExceptionModule as *const ()
-        }
-        ExtendedWin32Api::WriteProcessMemory => WriteProcessMemory as *const (),
-        ExtendedWin32Api::lstrcatW => lstrcatW as *const (),
-        ExtendedWin32Api::lstrcmpiW => lstrcmpiW as *const (),
-        ExtendedWin32Api::lstrcpyW => lstrcpyW as *const (),
-        ExtendedWin32Api::lstrcpynW => lstrcpynW as *const (),
-        // advapi32
-        ExtendedWin32Api::BuildTrusteeWithSidW => BuildTrusteeWithSidW as *const (),
-        ExtendedWin32Api::ConvertStringSidToSidA => ConvertStringSidToSidA as *const (),
-        ExtendedWin32Api::ConvertStringSidToSidW => ConvertStringSidToSidW as *const (),
-        ExtendedWin32Api::ConvertSidToStringSidA => ConvertSidToStringSidA as *const (),
-        ExtendedWin32Api::ConvertSidToStringSidW => ConvertSidToStringSidW as *const (),
-        ExtendedWin32Api::CopySid => CopySid as *const (),
-        ExtendedWin32Api::CreatePrivateObjectSecurityEx => CreatePrivateObjectSecurityEx as *const (),
-        ExtendedWin32Api::CreateWellKnownSid => CreateWellKnownSid as *const (),
-        ExtendedWin32Api::CredDeleteA => CredDeleteA as *const (),
-        ExtendedWin32Api::CredFree => CredFree as *const (),
-        ExtendedWin32Api::CredReadW => CredReadW as *const (),
-        ExtendedWin32Api::CredWriteW => CredWriteW as *const (),
-        ExtendedWin32Api::CredDeleteW => CredDeleteW as *const (),
-        ExtendedWin32Api::CredReadA => CredReadA as *const (),
-        ExtendedWin32Api::CredWriteA => CredWriteA as *const (),
-        ExtendedWin32Api::DestroyPrivateObjectSecurity => DestroyPrivateObjectSecurity as *const (),
-        ExtendedWin32Api::DuplicateToken => crate::win64_security::DuplicateToken as *const (),
-        ExtendedWin32Api::EqualSid => EqualSid as *const (),
-        ExtendedWin32Api::EventWrite => EventWrite as *const (),
-        ExtendedWin32Api::GetNamedSecurityInfoW => crate::win64_security::GetNamedSecurityInfoW as *const (),
-        ExtendedWin32Api::GetSecurityDescriptorDacl => GetSecurityDescriptorDacl as *const (),
-        ExtendedWin32Api::GetTraceLoggerHandle => GetTraceLoggerHandle as *const (),
-        ExtendedWin32Api::LogonUserW => LogonUserW as *const (),
-        ExtendedWin32Api::LookupAccountNameW => LookupAccountNameW as *const (),
-        ExtendedWin32Api::LsaNtStatusToWinError => LsaNtStatusToWinError as *const (),
-        ExtendedWin32Api::OpenSCManagerW => OpenSCManagerW as *const (),
-        ExtendedWin32Api::OpenServiceW => OpenServiceW as *const (),
-        ExtendedWin32Api::RegCreateKeyTransactedW => RegCreateKeyTransactedW as *const (),
-        ExtendedWin32Api::RegDeleteKeyValueW => RegDeleteKeyValueW as *const (),
-        ExtendedWin32Api::RegDeleteTreeW => RegDeleteTreeW as *const (),
-        ExtendedWin32Api::RegRenameKey => RegRenameKey as *const (),
-        ExtendedWin32Api::RegSetKeyValueW => RegSetKeyValueW as *const (),
-        ExtendedWin32Api::RegisterTraceGuidsW => RegisterTraceGuidsW as *const (),
-        ExtendedWin32Api::SetEntriesInAclW => SetEntriesInAclW as *const (),
-        ExtendedWin32Api::SetNamedSecurityInfoW => crate::win64_security::SetNamedSecurityInfoW as *const (),
-        ExtendedWin32Api::SetThreadToken => SetThreadToken as *const (),
-        ExtendedWin32Api::TraceEvent => TraceEvent as *const (),
-        ExtendedWin32Api::UnregisterTraceGuids => UnregisterTraceGuids as *const (),
-        // shlwapi / rpcrt4 / ole32 / cfgmgr32 / dbghelp / ktmw32 / propsys / windowscodecs / ws2_32
-        ExtendedWin32Api::PathAppendW => PathAppendW as *const (),
-        ExtendedWin32Api::PathMatchSpecW => PathMatchSpecW as *const (),
-        ExtendedWin32Api::PathCchCanonicalize => PathCchCanonicalize as *const (),
-        ExtendedWin32Api::RpcStringFreeW => RpcStringFreeW as *const (),
-        ExtendedWin32Api::UuidFromStringW => UuidFromStringW as *const (),
-        ExtendedWin32Api::UuidToStringW => UuidToStringW as *const (),
-        ExtendedWin32Api::CoCreateFreeThreadedMarshaler => CoCreateFreeThreadedMarshaler as *const (),
-        ExtendedWin32Api::CoIncrementMTAUsage => CoIncrementMTAUsage as *const (),
-        ExtendedWin32Api::RoInitialize => RoInitialize as *const (),
-        ExtendedWin32Api::RoUninitialize => RoUninitialize as *const (),
-        ExtendedWin32Api::RoGetActivationFactory => RoGetActivationFactory as *const (),
-        ExtendedWin32Api::RoGetAgileReference => RoGetAgileReference as *const (),
-        ExtendedWin32Api::WindowsCreateStringReference => WindowsCreateStringReference as *const (),
-        ExtendedWin32Api::CM_Get_Device_Interface_List_SizeW => CM_Get_Device_Interface_List_SizeW as *const (),
-        ExtendedWin32Api::CM_Register_Notification => CM_Register_Notification as *const (),
-        ExtendedWin32Api::CM_Unregister_Notification => CM_Unregister_Notification as *const (),
-        ExtendedWin32Api::SymFromAddr => SymFromAddr as *const (),
-        ExtendedWin32Api::CreateTransaction => CreateTransaction as *const (),
-        ExtendedWin32Api::CommitTransaction => CommitTransaction as *const (),
-        ExtendedWin32Api::PSCreateMemoryPropertyStore => PSCreateMemoryPropertyStore as *const (),
-        ExtendedWin32Api::PropVariantToString => PropVariantToString as *const (),
-        ExtendedWin32Api::PSStringFromPropertyKey => PSStringFromPropertyKey as *const (),
-        ExtendedWin32Api::SetupDiGetClassDevsExW => SetupDiGetClassDevsExW as *const (),
-        // dsound
-        ExtendedWin32Api::DirectSoundCreate => DirectSoundCreate as *const (),
-        ExtendedWin32Api::DirectSoundEnumerateA => DirectSoundEnumerateA as *const (),
-        ExtendedWin32Api::DirectSoundEnumerateW => DirectSoundEnumerateW as *const (),
-        ExtendedWin32Api::DirectSoundCaptureCreate => DirectSoundCaptureCreate as *const (),
-        ExtendedWin32Api::DirectSoundCaptureEnumerateA => DirectSoundCaptureEnumerateA as *const (),
-        ExtendedWin32Api::DirectSoundCaptureEnumerateW => DirectSoundCaptureEnumerateW as *const (),
-        ExtendedWin32Api::GetDeviceID => GetDeviceID as *const (),
-        ExtendedWin32Api::DirectSoundFullDuplexCreate => DirectSoundFullDuplexCreate as *const (),
-        ExtendedWin32Api::DirectSoundCreate8 => DirectSoundCreate8 as *const (),
-        ExtendedWin32Api::DirectSoundCaptureCreate8 => DirectSoundCaptureCreate8 as *const (),
-        ExtendedWin32Api::VariantCompare => VariantCompare as *const (),
-        ExtendedWin32Api::WICConvertBitmapSource => WICConvertBitmapSource as *const (),
-        ExtendedWin32Api::WSASendMsg => WSASendMsg as *const (),
-        ExtendedWin32Api::WSCEnumProtocols => WSCEnumProtocols as *const (),
-        ExtendedWin32Api::WSCGetProviderInfo => WSCGetProviderInfo as *const (),
-        ExtendedWin32Api::WSCGetProviderPath => WSCGetProviderPath as *const (),
-        ExtendedWin32Api::GetWindowDpiAwarenessContext => GetWindowDpiAwarenessContext as *const (),
-        ExtendedWin32Api::GetThreadDpiAwarenessContext => GetThreadDpiAwarenessContext as *const (),
-        ExtendedWin32Api::AreDpiAwarenessContextsEqual => AreDpiAwarenessContextsEqual as *const (),
-        ExtendedWin32Api::IsValidDpiAwarenessContext => IsValidDpiAwarenessContext as *const (),
-        ExtendedWin32Api::GetAwarenessFromDpiAwarenessContext => GetAwarenessFromDpiAwarenessContext as *const (),
-        ExtendedWin32Api::GetSystemMetricsForDpi => GetSystemMetricsForDpi as *const (),
-        ExtendedWin32Api::GetDpiForWindow => GetDpiForWindow as *const (),
-        ExtendedWin32Api::EnableNonClientDpiScaling => EnableNonClientDpiScaling as *const (),
-        ExtendedWin32Api::SetThreadDpiAwarenessContext => SetThreadDpiAwarenessContext as *const (),
-        // ole32 / combase / winrt extended
-        ExtendedWin32Api::CLSIDFromString => CLSIDFromString as *const (),
-        ExtendedWin32Api::CoAllowSetForegroundWindow => CoAllowSetForegroundWindow as *const (),
-        ExtendedWin32Api::CoGetApartmentType => CoGetApartmentType as *const (),
-        ExtendedWin32Api::CoGetCallerTID => CoGetCallerTID as *const (),
-        ExtendedWin32Api::CoGetInterfaceAndReleaseStream => CoGetInterfaceAndReleaseStream as *const (),
-        ExtendedWin32Api::CoMarshalInterThreadInterfaceInStream => CoMarshalInterThreadInterfaceInStream as *const (),
-        ExtendedWin32Api::CoRegisterChannelHook => CoRegisterChannelHook as *const (),
-        ExtendedWin32Api::CoRegisterMessageFilter => CoRegisterMessageFilter as *const (),
-        ExtendedWin32Api::CreateBindCtx => CreateBindCtx as *const (),
-        ExtendedWin32Api::CreateStreamOnHGlobal => CreateStreamOnHGlobal as *const (),
-        ExtendedWin32Api::DoDragDrop => DoDragDrop as *const (),
-        ExtendedWin32Api::OleFlushClipboard => OleFlushClipboard as *const (),
-        ExtendedWin32Api::OleInitialize => OleInitialize as *const (),
-        ExtendedWin32Api::OleSetClipboard => OleSetClipboard as *const (),
-        ExtendedWin32Api::OleUninitialize => OleUninitialize as *const (),
-        ExtendedWin32Api::RevokeDragDrop => RevokeDragDrop as *const (),
-        ExtendedWin32Api::RoActivateInstance => RoActivateInstance as *const (),
-        ExtendedWin32Api::WindowsCompareStringOrdinal => WindowsCompareStringOrdinal as *const (),
-        ExtendedWin32Api::WindowsCreateString => WindowsCreateString as *const (),
-        ExtendedWin32Api::WindowsDeleteString => WindowsDeleteString as *const (),
-        ExtendedWin32Api::WindowsDuplicateString => WindowsDuplicateString as *const (),
-        ExtendedWin32Api::WindowsGetStringRawBuffer => WindowsGetStringRawBuffer as *const (),
-        // shell32 extended
-        ExtendedWin32Api::CommandLineToArgvW => CommandLineToArgvW as *const (),
-        ExtendedWin32Api::DragQueryFileW => DragQueryFileW as *const (),
-        ExtendedWin32Api::GetCurrentProcessExplicitAppUserModelID => GetCurrentProcessExplicitAppUserModelID as *const (),
-        ExtendedWin32Api::ILCreateFromPathW => ILCreateFromPathW as *const (),
-        ExtendedWin32Api::ILFree => ILFree as *const (),
-        ExtendedWin32Api::SHAddToRecentDocs => SHAddToRecentDocs as *const (),
-        ExtendedWin32Api::SHChangeNotify => SHChangeNotify as *const (),
-        ExtendedWin32Api::SHCreateItemFromParsingName => SHCreateItemFromParsingName as *const (),
-        ExtendedWin32Api::SHGetFileInfoW => SHGetFileInfoW as *const (),
-        ExtendedWin32Api::SHGetKnownFolderItem => SHGetKnownFolderItem as *const (),
-        ExtendedWin32Api::SHGetPathFromIDListW => SHGetPathFromIDListW as *const (),
-        ExtendedWin32Api::SHGetSpecialFolderLocation => SHGetSpecialFolderLocation as *const (),
-        ExtendedWin32Api::SetCurrentProcessExplicitAppUserModelID => SetCurrentProcessExplicitAppUserModelID as *const (),
-        ExtendedWin32Api::ShellExecuteExW => ShellExecuteExW as *const (),
-        ExtendedWin32Api::ShellExecuteW => ShellExecuteW as *const (),
-        // shlwapi extended
-        ExtendedWin32Api::AssocQueryStringW => AssocQueryStringW as *const (),
-        ExtendedWin32Api::IsOS => IsOS as *const (),
-        ExtendedWin32Api::PathCombineW => PathCombineW as *const (),
-        ExtendedWin32Api::PathFindExtensionW => PathFindExtensionW as *const (),
-        ExtendedWin32Api::PathRemoveExtensionW => PathRemoveExtensionW as *const (),
-        ExtendedWin32Api::PathFindFileNameW => PathFindFileNameW as *const (),
-        ExtendedWin32Api::PathIsNetworkPathW => PathIsNetworkPathW as *const (),
-        ExtendedWin32Api::PathUnExpandEnvStringsW => PathUnExpandEnvStringsW as *const (),
-        ExtendedWin32Api::StrStrIW => StrStrIW as *const (),
-        // iphlpapi / uxtheme / dwmapi / imm32 / secur32 / wininet / setupapi / wintrust / extra
-        ExtendedWin32Api::CancelMibChangeNotify2 => CancelMibChangeNotify2 as *const (),
-        ExtendedWin32Api::FreeMibTable => FreeMibTable as *const (),
-        ExtendedWin32Api::GetBestInterfaceEx => GetBestInterfaceEx as *const (),
-        ExtendedWin32Api::GetIpInterfaceTable => GetIpInterfaceTable as *const (),
-        ExtendedWin32Api::NotifyIpInterfaceChange => NotifyIpInterfaceChange as *const (),
-        ExtendedWin32Api::if_indextoname => if_indextoname as *const (),
-        ExtendedWin32Api::BeginPanningFeedback => BeginPanningFeedback as *const (),
-        ExtendedWin32Api::EndPanningFeedback => EndPanningFeedback as *const (),
-        ExtendedWin32Api::GetThemeColor => GetThemeColor as *const (),
-        ExtendedWin32Api::UpdatePanningFeedback => UpdatePanningFeedback as *const (),
-        ExtendedWin32Api::DwmGetCompositionTimingInfo => DwmGetCompositionTimingInfo as *const (),
-        ExtendedWin32Api::DwmInvalidateIconicBitmaps => DwmInvalidateIconicBitmaps as *const (),
-        ExtendedWin32Api::DwmSetIconicLivePreviewBitmap => DwmSetIconicLivePreviewBitmap as *const (),
-        ExtendedWin32Api::DwmSetIconicThumbnail => DwmSetIconicThumbnail as *const (),
-        ExtendedWin32Api::ImmGetCompositionFontW => ImmGetCompositionFontW as *const (),
-        ExtendedWin32Api::ImmGetCompositionStringA => ImmGetCompositionStringA as *const (),
-        ExtendedWin32Api::ImmGetDefaultIMEWnd => ImmGetDefaultIMEWnd as *const (),
-        ExtendedWin32Api::ImmGetDescriptionW => ImmGetDescriptionW as *const (),
-        ExtendedWin32Api::ImmGetIMEFileNameW => ImmGetIMEFileNameW as *const (),
-        ExtendedWin32Api::ImmGetOpenStatus => ImmGetOpenStatus as *const (),
-        ExtendedWin32Api::ImmGetProperty => ImmGetProperty as *const (),
-        ExtendedWin32Api::ImmNotifyIME => ImmNotifyIME as *const (),
-        ExtendedWin32Api::ImmSetCandidateWindow => ImmSetCandidateWindow as *const (),
-        ExtendedWin32Api::ImmSetCompositionFontW => ImmSetCompositionFontW as *const (),
-        ExtendedWin32Api::ImmSetOpenStatus => ImmSetOpenStatus as *const (),
-        ExtendedWin32Api::GetUserNameExW => GetUserNameExW as *const (),
-        ExtendedWin32Api::InitSecurityInterfaceW => crate::win64_crypto::InitSecurityInterfaceW as *const (),
-        ExtendedWin32Api::LsaConnectUntrusted => LsaConnectUntrusted as *const (),
-        ExtendedWin32Api::LsaDeregisterLogonProcess => LsaDeregisterLogonProcess as *const (),
-        ExtendedWin32Api::LsaFreeReturnBuffer => LsaFreeReturnBuffer as *const (),
-        ExtendedWin32Api::LsaLogonUser => LsaLogonUser as *const (),
-        ExtendedWin32Api::InternetGetConnectedStateExW => InternetGetConnectedStateExW as *const (),
-        ExtendedWin32Api::InternetQueryOptionW => InternetQueryOptionW as *const (),
-        ExtendedWin32Api::SetupDiGetDevicePropertyW => SetupDiGetDevicePropertyW as *const (),
-        ExtendedWin32Api::WTHelperProvDataFromStateData => WTHelperProvDataFromStateData as *const (),
-        ExtendedWin32Api::IIDFromString => IIDFromString as *const (),
-        ExtendedWin32Api::OleDuplicateData => OleDuplicateData as *const (),
-        ExtendedWin32Api::OleGetClipboard => OleGetClipboard as *const (),
-        ExtendedWin32Api::OleQueryLinkFromData => OleQueryLinkFromData as *const (),
-        ExtendedWin32Api::StgCreateStorageEx => StgCreateStorageEx as *const (),
-        ExtendedWin32Api::StringFromCLSID => StringFromCLSID as *const (),
-        ExtendedWin32Api::StringFromIID => StringFromIID as *const (),
-        ExtendedWin32Api::SHGetPropertyStoreForWindow => SHGetPropertyStoreForWindow as *const (),
-        ExtendedWin32Api::SHGetStockIconInfo => SHGetStockIconInfo as *const (),
-        ExtendedWin32Api::SHOpenFolderAndSelectItems => SHOpenFolderAndSelectItems as *const (),
-        ExtendedWin32Api::SHParseDisplayName => SHParseDisplayName as *const (),
-        ExtendedWin32Api::SHQueryUserNotificationState => SHQueryUserNotificationState as *const (),
-        ExtendedWin32Api::Shell_NotifyIconW => Shell_NotifyIconW as *const (),
-        ExtendedWin32Api::DWriteCreateFactory => crate::win64_dwrite::dwrite_create_factory_ptr(),
-        // dnsapi / dhcpcsvc / urlmon / netapi32 / oleacc / uiautomationcore / ncrypt / credui / winspool / comdlg32
-        ExtendedWin32Api::DnsFree => DnsFree as *const (),
-        ExtendedWin32Api::DnsQuery_A => DnsQuery_A as *const (),
-        ExtendedWin32Api::DnsQuery_W => DnsQuery_W as *const (),
-        ExtendedWin32Api::DnsRecordListFree => DnsRecordListFree as *const (),
-        ExtendedWin32Api::DhcpRequestParams => DhcpRequestParams as *const (),
-        ExtendedWin32Api::CoInternetParseUrl => CoInternetParseUrl as *const (),
-        ExtendedWin32Api::CreateUri => CreateUri as *const (),
-        ExtendedWin32Api::NetApiBufferFree => NetApiBufferFree as *const (),
-        ExtendedWin32Api::NetUserGetInfo => NetUserGetInfo as *const (),
-        ExtendedWin32Api::CreateStdAccessibleObject => CreateStdAccessibleObject as *const (),
-        ExtendedWin32Api::LresultFromObject => LresultFromObject as *const (),
-        ExtendedWin32Api::UiaClientsAreListening => UiaClientsAreListening as *const (),
-        ExtendedWin32Api::UiaDisconnectAllProviders => UiaDisconnectAllProviders as *const (),
-        ExtendedWin32Api::UiaGetReservedMixedAttributeValue => UiaGetReservedMixedAttributeValue as *const (),
-        ExtendedWin32Api::UiaGetReservedNotSupportedValue => UiaGetReservedNotSupportedValue as *const (),
-        ExtendedWin32Api::UiaHostProviderFromHwnd => UiaHostProviderFromHwnd as *const (),
-        ExtendedWin32Api::UiaRaiseAutomationEvent => UiaRaiseAutomationEvent as *const (),
-        ExtendedWin32Api::UiaRaiseAutomationPropertyChangedEvent => {
-            UiaRaiseAutomationPropertyChangedEvent as *const ()
-        }
-        ExtendedWin32Api::UiaRaiseNotificationEvent => UiaRaiseNotificationEvent as *const (),
-        ExtendedWin32Api::UiaRaiseStructureChangedEvent => UiaRaiseStructureChangedEvent as *const (),
-        ExtendedWin32Api::UiaReturnRawElementProvider => UiaReturnRawElementProvider as *const (),
-        ExtendedWin32Api::NCryptCreatePersistedKey => NCryptCreatePersistedKey as *const (),
-        ExtendedWin32Api::NCryptDeleteKey => NCryptDeleteKey as *const (),
-        ExtendedWin32Api::NCryptExportKey => NCryptExportKey as *const (),
-        ExtendedWin32Api::NCryptFinalizeKey => NCryptFinalizeKey as *const (),
-        ExtendedWin32Api::NCryptFreeObject => NCryptFreeObject as *const (),
-        ExtendedWin32Api::NCryptImportKey => NCryptImportKey as *const (),
-        ExtendedWin32Api::NCryptOpenStorageProvider => NCryptOpenStorageProvider as *const (),
-        ExtendedWin32Api::NCryptSetProperty => NCryptSetProperty as *const (),
-        ExtendedWin32Api::NCryptSignHash => NCryptSignHash as *const (),
-        ExtendedWin32Api::CredUIPromptForWindowsCredentialsW => {
-            CredUIPromptForWindowsCredentialsW as *const ()
-        }
-        ExtendedWin32Api::ClosePrinter => ClosePrinter as *const (),
-        ExtendedWin32Api::DeviceCapabilitiesW => DeviceCapabilitiesW as *const (),
-        ExtendedWin32Api::DocumentPropertiesW => DocumentPropertiesW as *const (),
-        ExtendedWin32Api::EnumPrintersW => EnumPrintersW as *const (),
-        ExtendedWin32Api::OpenPrinterW => OpenPrinterW as *const (),
-        ExtendedWin32Api::ChooseColorW => ChooseColorW as *const (),
-        ExtendedWin32Api::PrintDlgExW => PrintDlgExW as *const (),
-        _ => return crate::win64_user_gdi_ext::resolve(api),
-    })
+    static BANK: spin::Once<[u64; 342]> = spin::Once::new();
+    let addresses = BANK.call_once(|| crate::win64_extended::thunk_bank![
+        AttachConsole, CompareFileTime, CreateMemoryResourceNotification, CreateRemoteThread,
+        CreateWaitableTimerExA, GetApplicationRestartSettings, GetComputerNameExA,
+        GetComputerNameW, GetCurrentApplicationUserModelId, GetCurrentPackageFamilyName,
+        GetCurrentPackageFullName, GetDateFormatA, GetFileAttributesExA,
+        GetNamedPipeServerProcessId, GetNamedPipeClientProcessId, GetProcessHandleCount,
+        GetProcessHeaps, GetProcessIdOfThread, GetProcessMitigationPolicy,
+        GetQueuedCompletionStatusEx, GetSystemTimes, GetSystemWindowsDirectoryW, GetTimeFormatA,
+        GetTimeZoneInformationForYear, GetUserDefaultLangID, GetUserPreferredUILanguages,
+        GetVolumeInformationA, GetVolumeInformationW, GlobalReAlloc, GlobalSize, HeapLock,
+        HeapUnlock, IsBadReadPtr, IsProcessInJob, K32GetMappedFileNameW,
+        K32GetProcessImageFileNameW, K32QueryWorkingSet, OpenSemaphoreA, OpenSemaphoreW,
+        PathCchCanonicalize, PowerClearRequest, PowerCreateRequest, PowerSetRequest,
+        PrefetchVirtualMemory, QueryDosDeviceW, QueryInformationJobObject,
+        QueryUnbiasedInterruptTimePrecise, QueryProcessCycleTime, QueryThreadCycleTime,
+        QueryUnbiasedInterruptTime, RegisterApplicationRestart, SetCommState, SetCommTimeouts,
+        SetDefaultDllDirectories, SetDllDirectoryW, SetProcessDEPPolicy,
+        SetProcessMitigationPolicy, SetProcessShutdownParameters, SetThreadErrorMode,
+        SignalObjectAndWait, TerminateJobObject, TransactNamedPipe, TrySubmitThreadpoolCallback,
+        UnregisterApplicationRestart, WTSGetActiveConsoleSessionId,
+        WaitForThreadpoolWaitCallbacks, WaitNamedPipeA, WerRegisterRuntimeExceptionModule,
+        WerUnregisterRuntimeExceptionModule, WriteProcessMemory, lstrcatW, lstrcmpiW, lstrcpyW,
+        lstrcpynW, GetDllDirectoryW, GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
+        AreDpiAwarenessContextsEqual, IsValidDpiAwarenessContext,
+        GetAwarenessFromDpiAwarenessContext, GetSystemMetricsForDpi, GetDpiForWindow,
+        EnableNonClientDpiScaling, SetThreadDpiAwarenessContext, CommandLineToArgvW,
+        DragQueryFileW, GetCurrentProcessExplicitAppUserModelID, ILCreateFromPathW, ILFree,
+        SHAddToRecentDocs, SHChangeNotify, SHCreateItemFromParsingName, SHGetFileInfoW,
+        SHGetKnownFolderItem, SHGetPathFromIDListW, SHGetPropertyStoreForWindow,
+        SHGetSpecialFolderLocation, SHGetStockIconInfo, SHOpenFolderAndSelectItems,
+        SHParseDisplayName, SHQueryUserNotificationState,
+        SetCurrentProcessExplicitAppUserModelID, ShellExecuteExW, ShellExecuteW,
+        Shell_NotifyIconW, AssocQueryStringW, IsOS, PathAppendW, PathCombineW, PathFindFileNameW,
+        PathFindExtensionW, PathRemoveExtensionW, PathIsNetworkPathW, PathMatchSpecW,
+        PathUnExpandEnvStringsW, StrStrIW, SymFromAddr, BuildTrusteeWithSidW,
+        ConvertSidToStringSidA, ConvertSidToStringSidW, ConvertStringSidToSidA,
+        ConvertStringSidToSidW, CopySid, CreatePrivateObjectSecurityEx, CreateWellKnownSid,
+        CredDeleteA, CredFree, CredReadA, CredWriteA, DestroyPrivateObjectSecurity,
+        crate::win64_security::DuplicateToken, EqualSid, EventWrite,
+        crate::win64_security::GetNamedSecurityInfoW, GetSecurityDescriptorDacl,
+        GetTraceLoggerHandle, LogonUserW, LookupAccountNameW, LsaNtStatusToWinError,
+        OpenSCManagerW, OpenServiceW, RegCreateKeyTransactedW, RegDeleteKeyValueW,
+        RegDeleteTreeW, RegRenameKey, RegSetKeyValueW, RegisterTraceGuidsW, SetEntriesInAclW,
+        crate::win64_security::SetNamedSecurityInfoW, SetThreadToken, TraceEvent,
+        UnregisterTraceGuids, CredDeleteW, CredReadW, CredWriteW, CLSIDFromString,
+        CoAllowSetForegroundWindow, CoCreateFreeThreadedMarshaler, CoGetApartmentType,
+        CoGetCallerTID, CoGetInterfaceAndReleaseStream, CoIncrementMTAUsage,
+        CoMarshalInterThreadInterfaceInStream, CoRegisterChannelHook, CoRegisterMessageFilter,
+        CreateBindCtx, CreateStreamOnHGlobal, DoDragDrop, IIDFromString, OleDuplicateData,
+        OleFlushClipboard, OleGetClipboard, OleInitialize, OleQueryLinkFromData, OleSetClipboard,
+        OleUninitialize, RevokeDragDrop, RoActivateInstance, RoInitialize, RoUninitialize,
+        RoGetActivationFactory, RoGetAgileReference, StgCreateStorageEx, StringFromCLSID,
+        StringFromIID, WindowsCompareStringOrdinal, WindowsCreateString,
+        WindowsCreateStringReference, WindowsDeleteString, WindowsDuplicateString,
+        WindowsGetStringRawBuffer, SetupDiGetDevicePropertyW, SetupDiGetClassDevsExW,
+        NtAllocateVirtualMemory, NtCancelIoFileEx, NtClose, NtDeviceIoControlFile,
+        NtDuplicateObject, NtFlushBuffersFileEx, NtFlushInstructionCache, NtFreeVirtualMemory,
+        NtMapViewOfSection, NtOpenDirectoryObject, NtOpenFile, NtProtectVirtualMemory,
+        NtQueryDirectoryFile, NtQueryDirectoryFileEx, NtQueryDirectoryObject,
+        NtQueryInformationThread, NtQueryObject, NtQueryPerformanceCounter, NtQuerySection,
+        NtQueryVirtualMemory, NtReadVirtualMemory, NtSetInformationProcess,
+        NtSetInformationThread, NtUnmapViewOfSection, NtYieldExecution,
+        RtlAcquireSRWLockExclusive, RtlAcquireSRWLockShared, RtlAddGrowableFunctionTable,
+        RtlAllocateHeap, RtlAnsiStringToUnicodeString, RtlCompareMemory, RtlCompareUnicodeString,
+        RtlDosPathNameToNtPathName_U_WithStatus, RtlDuplicateUnicodeString,
+        RtlEqualUnicodeString, RtlFreeHeap, RtlFreeUnicodeString, RtlGetLastNtStatus,
+        RtlGetLastWin32Error, RtlInitAnsiString, RtlInitUnicodeString,
+        RtlQueryPerformanceCounter, RtlReAllocateHeap, RtlReleaseSRWLockExclusive,
+        RtlReleaseSRWLockShared, RtlRunOnceInitialize, RtlSetLastWin32Error,
+        RtlSleepConditionVariableSRW, RtlWakeAllConditionVariable, WSASendMsg, WSCEnumProtocols,
+        WSCGetProviderInfo, WSCGetProviderPath, CM_Get_Device_Interface_List_SizeW,
+        CM_Register_Notification, CM_Unregister_Notification, CancelMibChangeNotify2,
+        FreeMibTable, GetBestInterfaceEx, GetIpInterfaceTable, NotifyIpInterfaceChange,
+        if_indextoname, InternetGetConnectedStateExW, InternetQueryOptionW, GetUserNameExW,
+        crate::win64_crypto::InitSecurityInterfaceW, LsaConnectUntrusted,
+        LsaDeregisterLogonProcess, LsaFreeReturnBuffer, LsaLogonUser,
+        DwmGetCompositionTimingInfo, DwmInvalidateIconicBitmaps, DwmSetIconicLivePreviewBitmap,
+        DwmSetIconicThumbnail, ImmGetCompositionFontW, ImmGetCompositionStringA,
+        ImmGetDefaultIMEWnd, ImmGetDescriptionW, ImmGetIMEFileNameW, ImmGetOpenStatus,
+        ImmGetProperty, ImmNotifyIME, ImmSetCandidateWindow, ImmSetCompositionFontW,
+        ImmSetOpenStatus, BeginPanningFeedback, EndPanningFeedback, GetThemeColor,
+        UpdatePanningFeedback, crate::win64_dwrite::dwrite_create_factory_ptr,
+        WTHelperProvDataFromStateData, RpcStringFreeW, UuidFromStringW, UuidToStringW,
+        PSCreateMemoryPropertyStore, PropVariantToString, PSStringFromPropertyKey,
+        VariantCompare, CommitTransaction, CreateTransaction, WICConvertBitmapSource, DnsFree,
+        DnsQuery_A, DnsQuery_W, DnsRecordListFree, DhcpRequestParams, CoInternetParseUrl,
+        CreateUri, NetApiBufferFree, NetUserGetInfo, CreateStdAccessibleObject,
+        LresultFromObject, UiaClientsAreListening, UiaDisconnectAllProviders,
+        UiaGetReservedMixedAttributeValue, UiaGetReservedNotSupportedValue,
+        UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+        UiaRaiseNotificationEvent, UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider,
+        NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey,
+        NCryptFreeObject, NCryptImportKey, NCryptOpenStorageProvider, NCryptSetProperty,
+        NCryptSignHash, CredUIPromptForWindowsCredentialsW, ClosePrinter, DeviceCapabilitiesW,
+        DocumentPropertiesW, EnumPrintersW, OpenPrinterW, ChooseColorW, PrintDlgExW,
+        DirectSoundCreate, DirectSoundEnumerateA, DirectSoundEnumerateW,
+        DirectSoundCaptureCreate, DirectSoundCaptureEnumerateA, DirectSoundCaptureEnumerateW,
+        GetDeviceID, DirectSoundFullDuplexCreate, DirectSoundCreate8, DirectSoundCaptureCreate8,
+    ]);
+    match wat::wat_route(false, api as u32).value {
+        2 => Some(wat::wat_resolve(false, api as u32, &[], addresses, &[]) as *const ()),
+        0 => crate::win64_user_gdi_ext::resolve(api),
+        _ => None,
+    }
 }

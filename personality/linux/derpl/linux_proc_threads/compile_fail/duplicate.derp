@@ -1,0 +1,6 @@
+import slots.{ ThreadSlot };
+
+// DL3102
+fn duplicate(own slot: ThreadSlot) -> (ThreadSlot, ThreadSlot) {
+    return (move slot, move slot);
+}

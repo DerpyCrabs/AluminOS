@@ -1,0 +1,71 @@
+// Public verification arithmetic. Little-endian limbs, radix 2^32.
+pub fn read(s: Slice[u8], dst: MutSlice[u32]) {
+    for i in 0usize..dst.len() { dst[i] = 0; }
+    for i in 0usize..s.len() { dst[i / 4] |= (s[s.len() - 1 - i] as u32) << ((i % 4 * 8) as u32); }
+}
+pub fn cmp(x: Slice[u32], y: Slice[u32]) -> i32 {
+    var i = x.len();
+    while i != 0 {
+        i -= 1;
+        if x[i] < y[i] { return -1; }
+        if x[i] > y[i] { return 1; }
+    }
+    return 0;
+}
+pub fn subtract(x: MutSlice[u32], y: Slice[u32]) -> bool {
+    var carry = 1u64;
+    for i in 0usize..x.len() {
+        let v = x[i] as u64 + (~y[i]) as u64 + carry;
+        x[i] = (v & 0xffffffff) as u32;
+        carry = v >> 32;
+    }
+    return carry == 0;
+}
+pub fn add(x: MutSlice[u32], y: Slice[u32]) -> bool {
+    var carry = 0u64;
+    for i in 0usize..x.len() {
+        let v = x[i] as u64 + y[i] as u64 + carry;
+        x[i] = (v & 0xffffffff) as u32;
+        carry = v >> 32;
+    }
+    return carry != 0;
+}
+pub fn encode(x: MutSlice[u32], n: Slice[u32]) {
+    for j in 0usize..(32usize * n.len()) {
+        var carry = 0u32;
+        for i in 0usize..n.len() {
+            let v = x[i]; x[i] = (v << 1) | carry; carry = v >> 31;
+        }
+        if carry != 0 || cmp(x[..], n) >= 0 { let ignored = subtract(x, n); }
+    }
+}
+// Coarsely integrated operand scanning. Each sum has two single-limb
+// addends and one full product, so it fits exactly in a double limb.
+pub fn mont(x: Slice[u32], y: Slice[u32], n: Slice[u32], dst: MutSlice[u32]) {
+    var inv = 1u32;
+    for j in 0usize..5usize { inv = inv *% (2u32 -% (inv *% n[0])); }
+    let factor = 0u32 -% inv;
+    let k = n.len();
+    for j in 0usize..k { dst[j] = 0; }
+    var high = 0u64;
+    for i in 0usize..k {
+        var carry = 0u64;
+        for j in 0usize..k {
+            let v = x[j] as u64 * y[i] as u64 + dst[j] as u64 + carry;
+            dst[j] = (v & 0xffffffff) as u32;
+            carry = v >> 32;
+        }
+        high += carry;
+        let m = (dst[0] *% factor) as u64;
+        carry = 0;
+        for j in 0usize..k {
+            let v = n[j] as u64 * m + dst[j] as u64 + carry;
+            if j != 0 { dst[j - 1] = (v & 0xffffffff) as u32; }
+            carry = v >> 32;
+        }
+        high += carry;
+        dst[k - 1] = (high & 0xffffffff) as u32;
+        high = high >> 32;
+    }
+    if high != 0 || cmp(dst[..], n) >= 0 { let ignored = subtract(dst, n); }
+}

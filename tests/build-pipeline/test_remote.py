@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -39,26 +40,31 @@ class RemoteTests(unittest.TestCase):
                                         cwd=project, env=env, capture_output=True, text=True)
                 return result, marker.exists()
             for arguments in (
+                ['run', '--machine', 'spark-3', '--case', 'browser'],
+                ['run', '--machine', 'mind', '--case', 'browser-nvidia'],
                 ['build'],
-                ['build', '--machine', 'mind', '--case', 'vkquake'],
+                ['build', '--machine', 'mind', '--case', 'browser'],
                 ['build', '--machine', 'mind', '--target', 'x86_64'],
                 ['run', '--machine', 'mind', '--case', 'pass'],
-                ['git-build', '--target', 'x86_64', '--runner', 'spark-2'],
+                ['ext4-check', '--target', 'x86_64', '--runner', 'spark-2'],
             ):
                 with self.subTest(arguments=arguments):
                     result, contacted = run(arguments)
                     self.assertEqual(result.returncode, 2, result.stdout+result.stderr)
+                    if '--case' in arguments:
+                        self.assertIn('Unknown argument: --case', result.stderr)
                     self.assertFalse(contacted)
             for arguments in (
                 ['build', '--machine', 'mind'],
                 ['build', '--machine', 'spark-1'],
                 ['build', '--machine', 'spark-2'],
                 ['build', '--machine', 'spark-3'],
-                ['run', '--machine', 'spark-3', '--case', 'browser'],
-                ['run', '--machine', 'mind', '--case', 'browser-nvidia'],
-                ['run', '--machine', 'mind', '--case', 'vkquake'],
-                ['git-build', '--machine', 'mind'],
-                ['git-build', '--machine', 'spark-2'],
+                ['run', '--machine', 'spark-3'],
+                ['run', '--machine', 'mind', '--timeout', '60'],
+                ['run', '--machine', 'mind', '--gpu', 'nvidia'],
+                ['run', '--machine', 'mind', '--gpu', 'virtio'],
+                ['ext4-check', '--machine', 'mind'],
+                ['ext4-check', '--machine', 'spark-2'],
             ):
                 with self.subTest(arguments=arguments):
                     result, contacted = run(arguments)
@@ -112,7 +118,7 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             env = {k:v for k,v in os.environ.items() if not k.startswith('ALUMINOS_')}
             env.update(PATH=str(binary)+':'+env['PATH'], TEST_REMOTE=str(remote), REAL_RSYNC=shutil.which('rsync'))
             def run():
-                result = subprocess.run(['bash',str(project/'scripts/remote.sh'),'run','--machine','mind','--case','vkquake'],env=env,capture_output=True,text=True)
+                result = subprocess.run(['bash',str(project/'scripts/remote.sh'),'run','--machine','mind'],env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             run()
             mtime = (remote/'keep').stat().st_mtime_ns
@@ -174,13 +180,13 @@ else:
             env = {k: v for k, v in os.environ.items() if not k.startswith('ALUMINOS_')}
             env.update(PATH=str(binary) + ':' + env['PATH'], TEST_CAPTURED=str(captured))
 
-            # Mind should not pin CARGO_BUILD_JOBS=4 (7th bash -s arg is empty '').
+            # Mind should not pin CARGO_BUILD_JOBS=4 (6th bash -s arg is empty '').
             res_mind = subprocess.run(
                 ['bash', str(project/'scripts/remote.sh'), 'host-test', '--target', 'x86_64'],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(res_mind.returncode, 0, res_mind.stdout + res_mind.stderr)
-            self.assertIn("bash -s -- /home/crab/Projects/AluminOS-build host-test x86_64 120 '' '' ''", captured.read_text())
+            self.assertEqual(shlex.split(captured.read_text())[3 + 5], '')
             if os.uname().machine == 'x86_64':
                 self.assertIn('scripts/local-check.sh', res_mind.stderr)
 
@@ -190,7 +196,7 @@ else:
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(res_spark.returncode, 0, res_spark.stdout + res_spark.stderr)
-            self.assertIn("bash -s -- /home/crab/Projects/AluminOS-build host-test aarch64 120 '' '' ''", captured.read_text())
+            self.assertEqual(shlex.split(captured.read_text())[3 + 5], '')
 
     def test_local_check_help_and_arch(self):
         help_res = subprocess.run(

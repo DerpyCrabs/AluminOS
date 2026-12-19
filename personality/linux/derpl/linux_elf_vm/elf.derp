@@ -1,0 +1,217 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ is_valid_utf8, slice_eq, slice_find_byte };
+import buffers.{ fits, le16, le32, le64 };
+import uapi.{ ENOMEM, EINVAL, ERANGE };
+
+pub const ELF_MAGIC: u32 = 0x464c457f;
+pub const ELFCLASS64: u8 = 2;
+pub const ELFDATA2LSB: u8 = 1;
+pub const EV_CURRENT: u8 = 1;
+pub const ET_EXEC: u16 = 2;
+pub const ET_DYN: u16 = 3;
+pub const EM_X86_64: u16 = 62;
+pub const EM_AARCH64: u16 = 183;
+pub const PT_NULL: u32 = 0;
+pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
+pub const PT_NOTE: u32 = 4;
+pub const PT_PHDR: u32 = 6;
+pub const PT_TLS: u32 = 7;
+pub const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+pub const PT_GNU_STACK: u32 = 0x6474_e551;
+pub const PT_GNU_RELRO: u32 = 0x6474_e552;
+pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
+pub const PF_R: u32 = 4;
+pub const PAGE_SIZE: u64 = 4096;
+pub const SHT_DYNSYM: u32 = 11;
+pub fn align_down(value: u64, align: u64) -> u64 { return value & (~(align - 1)); }
+pub fn align_up(value: u64, align: u64) -> Option[u64] {
+    if align == 0 || value > u64.MAX - (align - 1) { return None; }
+    return Some(align_down(value + (align - 1), align));
+}
+
+// Positive results are ElfError discriminants plus one. Negative results are errno.
+pub const TRUNCATED: i64 = 1;
+pub const BAD_MAGIC: i64 = 2;
+pub const BAD_CLASS: i64 = 3;
+pub const BAD_ENDIAN: i64 = 4;
+pub const BAD_MACHINE: i64 = 5;
+pub const BAD_TYPE: i64 = 6;
+pub const BAD_TABLE: i64 = 7;
+pub const NO_LOAD: i64 = 8;
+pub const BAD_SEGMENT: i64 = 9;
+pub const BAD_INTERP: i64 = 10;
+pub const OVERFLOW: i64 = 11;
+
+@repr(C)
+pub struct LevmSegment {
+    pub vaddr: u64, pub map_start: u64, pub map_end: u64,
+    pub file_offset: u64, pub file_size: u64, pub mem_size: u64,
+    pub flags: u32, pub align: u64,
+}
+@repr(C)
+pub struct LevmImage {
+    pub e_type: u16, pub machine: u16, pub phentsize: u16, pub phnum: u16,
+    pub entry: u64, pub phoff: u64, pub min_vaddr: u64, pub max_vaddr: u64, pub span: u64,
+    pub phdr: u64, pub dynamic: u64, pub has_phdr: bool, pub has_dynamic: bool, pub stack_exec: bool,
+    pub count: usize, pub interp_offset: usize, pub interp_len: usize,
+    pub tls_offset: u64, pub tls_vaddr: u64, pub tls_filesz: u64, pub tls_memsz: u64, pub tls_align: u64, pub has_tls: bool,
+}
+@repr(C)
+pub struct LevmRuntime {
+    pub bias: u64, pub entry: u64, pub phdr: u64, pub has_bias: bool, pub has_entry: bool, pub has_phdr: bool, pub pie: bool,
+}
+pub fn relocate(img: LevmImage, base: u64) -> LevmRuntime {
+    let valid = base >= img.min_vaddr;
+    let bias = if valid { base - img.min_vaddr } else { 0u64 };
+    let entry = valid && img.entry <= u64.MAX - bias;
+    let phdr = valid && img.has_phdr && img.phdr <= u64.MAX - bias;
+    return LevmRuntime { bias: bias, entry: if entry { img.entry + bias } else { 0u64 },
+        phdr: if phdr { img.phdr + bias } else { 0u64 }, has_bias: valid, has_entry: entry, has_phdr: phdr, pie: img.e_type == ET_DYN };
+}
+fn cstr(s: Slice[u8]) -> Slice[u8] {
+    return match slice_find_byte(s, 0) { Some(i) => s[..i], None => s };
+}
+pub linear struct LoadPlan { img: LevmImage, loads: Vec[LevmSegment] }
+impl LoadPlan {
+    fn scan(inout self, b: Slice[u8], full: u64, table_end: u64, check_tls: bool) -> Result[(), i64] can(Alloc) {
+        for i in 0usize..(self.img.phnum as usize) {
+            let at = (self.img.phoff as usize) + i * (self.img.phentsize as usize);
+            let kind = le32(b, at);
+            let flags = le32(b, at + 4);
+            let off = le64(b, at + 8);
+            let va = le64(b, at + 16);
+            let filesz = le64(b, at + 32);
+            let memsz = le64(b, at + 40);
+            let align = le64(b, at + 48);
+            if kind == PT_LOAD {
+                if memsz == 0 { continue; }
+                ensure(filesz <= memsz, BAD_SEGMENT);
+                ensure(filesz <= u64.MAX - off, OVERFLOW);
+                let file_end = off + filesz;
+                ensure(file_end <= full, BAD_SEGMENT);
+                ensure(memsz <= u64.MAX - va, OVERFLOW);
+                let start = align_down(va, PAGE_SIZE);
+                let end = match align_up(va + memsz, PAGE_SIZE) { Some(v) => v, None => return Err(OVERFLOW) };
+                self.img.min_vaddr = min(start, self.img.min_vaddr);
+                self.img.max_vaddr = max(end, self.img.max_vaddr);
+                if !self.img.has_phdr && self.img.phoff >= off && table_end <= file_end {
+                    self.img.has_phdr = true;
+                    self.img.phdr = va + (self.img.phoff - off);
+                }
+                try self.loads.push(LevmSegment { vaddr: va, map_start: start, map_end: end, file_offset: off,
+                        file_size: filesz, mem_size: memsz, flags: flags, align: align }) else |e| return Err(ENOMEM);
+            } else if kind == PT_INTERP {
+                ensure(off <= b.len() as u64 && filesz <= (b.len() as u64) - off, BAD_INTERP);
+                let s = cstr(b[off as usize..(off + filesz) as usize]);
+                ensure(s.len() != 0 && is_valid_utf8(s), BAD_INTERP);
+                self.img.interp_offset = off as usize;
+                self.img.interp_len = s.len();
+            } else if kind == PT_PHDR {
+                self.img.has_phdr = true;
+                self.img.phdr = va;
+            } else if kind == PT_DYNAMIC {
+                self.img.has_dynamic = true;
+                self.img.dynamic = va;
+            } else if kind == PT_GNU_STACK {
+                self.img.stack_exec = (flags & PF_X) != 0;
+            } else if kind == PT_TLS {
+                // Header-only parsing permits opaque TLS. Consumers that instantiate it
+                // also need a single, bounded template with a power-of-two alignment.
+                if check_tls {
+                    ensure(!self.img.has_tls && filesz <= memsz && (align == 0 || (align & (align - 1)) == 0), BAD_SEGMENT);
+                    ensure(filesz <= u64.MAX - off && memsz <= u64.MAX - va, OVERFLOW);
+                    ensure(off + filesz <= full, BAD_SEGMENT);
+                }
+                self.img.has_tls = true;
+                self.img.tls_offset = off;
+                self.img.tls_vaddr = va;
+                self.img.tls_filesz = filesz;
+                self.img.tls_memsz = memsz;
+                self.img.tls_align = align;
+            }
+        }
+        ensure(self.loads.len() != 0 && self.img.min_vaddr < self.img.max_vaddr, NO_LOAD);
+        self.img.span = self.img.max_vaddr - self.img.min_vaddr;
+        self.img.count = self.loads.len();
+        return Ok(());
+    }
+
+    pub fn parse(b: Slice[u8], full: u64, check_tls: bool) -> Result[LoadPlan, i64] can(Alloc) {
+        ensure(b.len() >= 64 && full >= b.len() as u64, TRUNCATED);
+        ensure(le32(b, 0) == ELF_MAGIC, BAD_MAGIC);
+        ensure(b[4] == ELFCLASS64, BAD_CLASS);
+        ensure(b[5] == ELFDATA2LSB, BAD_ENDIAN);
+        ensure(b[6] == EV_CURRENT, BAD_CLASS);
+        let ty = le16(b, 16);
+        ensure(ty == ET_EXEC || ty == ET_DYN, BAD_TYPE);
+        let machine = le16(b, 18);
+        ensure(machine == EM_X86_64 || machine == EM_AARCH64, BAD_MACHINE);
+        let off = le64(b, 32);
+        let stride = le16(b, 54);
+        let count = le16(b, 56);
+        ensure(stride >= 56 && count > 0, BAD_TABLE);
+        let n = (stride as u64) * (count as u64);
+        ensure(off <= u64.MAX - n, OVERFLOW);
+        ensure(off + n <= b.len() as u64, BAD_TABLE);
+        let img = LevmImage { e_type: ty, machine: machine, phentsize: stride, phnum: count, entry: le64(b, 24), phoff: off,
+            min_vaddr: u64.MAX, max_vaddr: 0, span: 0, phdr: 0, dynamic: 0, has_phdr: false, has_dynamic: false, stack_exec: false,
+            count: 0, interp_offset: 0, interp_len: 0, tls_offset: 0, tls_vaddr: 0, tls_filesz: 0, tls_memsz: 0, tls_align: 0, has_tls: false };
+        var plan = LoadPlan { img: img, loads: Vec::[LevmSegment].new() };
+        try plan.scan(b, full, off + n, check_tls) else |e| { (move plan).dispose(); return Err(e); };
+        return Ok(move plan);
+    }
+    pub fn finish(own self, inout img: LevmImage, dst: *mut LevmSegment, cap: usize) -> i64 can(Alloc) {
+        let LoadPlan { img: info, loads } = move self;
+        defer (move loads).dispose();
+        img = info;
+        if cap < info.count { return ERANGE; }
+        if !fits(dst as usize, info.count, size_of::[LevmSegment]()) || ((dst as usize) & 7) != 0 { return EINVAL; }
+        let out = trust(RawPtr) { mut_slice_from_raw(dst, info.count) };
+        for i in 0usize..info.count { out[i] = loads.at[i]; }
+        return 0;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let LoadPlan { img: _, loads } = move self;
+        (move loads).dispose();
+    }
+}
+
+@repr(C)
+pub struct LevmSections { pub offset: u64, pub stride: u16, pub count: u16 }
+@repr(C)
+pub struct LevmSymbols { pub sym_off: u64, pub sym_size: u64, pub stride: u64, pub str_off: u64, pub str_size: u64 }
+pub fn sections(b: Slice[u8]) -> Option[LevmSections] {
+    if b.len() < 64 || le32(b, 0) != ELF_MAGIC || b[4] != ELFCLASS64 || b[5] != ELFDATA2LSB { return None; }
+    let h = LevmSections { offset: le64(b, 40), stride: le16(b, 58), count: le16(b, 60) };
+    if h.offset == 0 || h.stride < 64 || h.count == 0 || h.count > 2048 { return None; }
+    return Some(h);
+}
+pub fn symbols(b: Slice[u8], h: LevmSections) -> Option[LevmSymbols] {
+    let step = h.stride as usize;
+    let n = h.count as usize;
+    if step < 64 || b.len() < step * n { return None; }
+    for i in 0usize..n {
+        let at = i * step;
+        if le32(b, at + 4) != SHT_DYNSYM { continue; }
+        let link = le32(b, at + 40) as usize;
+        if link >= n { return None; }
+        let s = LevmSymbols { sym_off: le64(b, at + 24), sym_size: le64(b, at + 32), stride: le64(b, at + 56),
+            str_off: le64(b, link * step + 24), str_size: le64(b, link * step + 32) };
+        if s.stride < 24 || s.sym_size == 0 || s.str_size == 0 { return None; }
+        return Some(s);
+    }
+    return None;
+}
+pub fn lookup(sym: Slice[u8], names: Slice[u8], stride: usize, key: Slice[u8]) -> u64 {
+    if stride < 24 || key.len() == 0 { return 0; }
+    for i in 0usize..(sym.len() / stride) {
+        let at = i * stride;
+        let name = le32(sym, at) as usize;
+        let value = le64(sym, at + 8);
+        if le16(sym, at + 6) != 0 && value != 0 && name < names.len() && slice_eq(cstr(names[name..]), key) { return value; }
+    }
+    return 0;
+}

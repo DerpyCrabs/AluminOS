@@ -1,0 +1,160 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import abi.{ Reply, ok, pair, fail, INVALID, OOM };
+
+// The key follows an inode through a directory move. Children reference the parent key.
+@repr(C)
+pub struct FileStat {
+    pub key: u64 = 0, pub size: u64 = 0, pub inode: u32 = 0, pub kind: u32 = 0,
+    pub created: u64 = 0, pub accessed: u64 = 0, pub written: u64 = 0,
+}
+linear struct Path {
+    key: u64, parent: u64, name: Vec[u8], stat: FileStat, tick: u64, volatile: bool,
+    listing: Vec[FileStat], listed: bool, hit: u64,
+}
+impl Path {
+    pub fn dispose(own self) can(Alloc) {
+        let Path { key: _, parent: _, name, stat: _, tick: _, volatile: _, listing, listed: _, hit: _ } = move self;
+        (move name).dispose(); (move listing).dispose();
+    }
+    fn clear(inout self) can(Alloc) {
+        self.listed = false;
+        self.listing.clear();
+    }
+}
+fn fold(c: u8) -> u8 { if c >= 65 && c <= 90 { return c + 32; } return c; }
+fn same(a: Slice[u8], b: Slice[u8], exact: bool) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] && (exact || fold(a[i]) != fold(b[i])) { return false; }
+    }
+    return true;
+}
+pub linear struct Directory {
+    paths: LinearVec[Path], tick: u64,
+}
+impl Directory {
+    pub fn new() -> Directory { return Directory { paths: LinearVec::[Path].new(), tick: 0 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Directory { paths, tick: _ } = move self;
+        (move paths).dispose();
+    }
+    fn find(self, key: u64) -> Option[usize] {
+        for i in 0usize..self.paths.len() { if self.paths.at[i].key == key { return Some(i); } }
+        return None;
+    }
+    pub fn bind(inout self, key: u64, parent: u64, name: Slice[u8]) -> Reply can(Alloc) {
+        if key == 0 || parent == key || name.len() == 0 { return fail(INVALID); }
+        var ancestor = parent;
+        while ancestor != 0 {
+            if ancestor == key { return fail(INVALID); }
+            let p = self.find(ancestor) ?? return fail(INVALID);
+            ancestor = self.paths.at[p].parent;
+        }
+        var item = Path { key: key, parent: parent, name: Vec::[u8].new(), stat: FileStat { ..default }, tick: 0, volatile: false, listing: Vec::[FileStat].new(), listed: false, hit: 0 };
+        try item.name.extend_from_slice(name) else |e| { (move item).dispose(); return fail(OOM); }
+        var changed = 0u64;
+        if let Some(i) = self.find(key) {
+            if parent == self.paths.at[i].parent && same(name, self.paths.at[i].name.as_slice(), true) { (move item).dispose(); return ok(key); }
+            changed = 1; self.invalidate(key, true);
+            if let Some(old) = self.paths.swap_remove(i) { (move old).dispose(); }
+        }
+        try self.paths.push_or_dispose(move item) else |e| return fail(OOM);
+        return pair(key, changed);
+    }
+    pub fn component(self, key: u64, dst: MutSlice[u8]) -> Reply {
+        let i = self.find(key) ?? return fail(2);
+        let len = self.paths.at[i].name.len();
+        if dst.len() < len { return Reply { extra: len as u64, error: 122, ..default }; }
+        for j in 0usize..len { dst[j] = self.paths.at[i].name.as_slice()[j]; }
+        return pair(len as u64, self.paths.at[i].parent);
+    }
+    pub fn invalidate(inout self, key: u64, tree: bool) can(Alloc) {
+        let mut_parent = self.find(key);
+        var parent = 0u64;
+        if let Some(i) = mut_parent { parent = self.paths.at[i].parent; }
+        for i in 0usize..self.paths.len() {
+            let id = self.paths.at[i].key;
+            if tree || self.paths.at[i].volatile || id == key { self.paths.at[i].tick = 0; }
+            if tree || id == parent || id == key { self.paths.at[i].clear(); }
+        }
+    }
+    fn bound(inout self, i: usize, listing: bool) can(Alloc) {
+        let shard = self.paths.at[i].key % 64;
+        let limit = if listing { 64usize } else { 512usize };
+        var count = 0usize;
+        var oldest = u64.MAX;
+        var victim = 0usize;
+        for j in 0usize..self.paths.len() {
+            if j == i || self.paths.at[j].key % 64 != shard { continue; }
+            var tick = self.paths.at[j].tick;
+            if listing {
+                if !self.paths.at[j].listed { continue; }
+                tick = self.paths.at[j].hit;
+            }
+            if tick == 0 { continue; }
+            count += 1;
+            if tick < oldest { oldest = tick; victim = j; }
+        }
+        if count >= limit {
+            if listing { self.paths.at[victim].clear(); } else { self.paths.at[victim].tick = 0; }
+        }
+    }
+    fn store(inout self, i: usize, st: FileStat) can(Alloc) {
+        self.bound(i, false);
+        self.tick = self.tick +% 1;
+        self.paths.at[i].tick = self.tick;
+        self.paths.at[i].stat = st;
+        self.paths.at[i].volatile = st.kind == 0 || st.key != self.paths.at[i].key;
+    }
+    pub fn put(inout self, key: u64, st: FileStat) -> Reply can(Alloc) {
+        let i = self.find(key) ?? return fail(2);
+        if st.kind != 0 && st.key != key {
+            let j = self.find(st.key) ?? return fail(2);
+            self.store(j, st);
+        }
+        self.store(i, st); return ok(1);
+    }
+    pub fn list(inout self, key: u64, entries: Slice[FileStat]) -> Reply can(Alloc) {
+        let i = self.find(key) ?? return fail(2);
+        for j in 0usize..entries.len() {
+            let k = self.find(entries[j].key) ?? return fail(2);
+            if self.paths.at[k].parent != key { return fail(INVALID); }
+        }
+        try self.paths.at[i].listing.reserve(entries.len()) else |e| return fail(OOM);
+        self.bound(i, true);
+        self.paths.at[i].listing.clear();
+        let _ = self.paths.at[i].listing.extend_from_slice(entries);
+        self.paths.at[i].listed = true;
+        self.tick = self.tick +% 1; self.paths.at[i].hit = self.tick;
+        for j in 0usize..entries.len() { let _ = self.put(entries[j].key, entries[j]); }
+        return ok(1);
+    }
+    pub fn entry(inout self, key: u64, pos: usize, inout out: FileStat) -> Reply {
+        let i = self.find(key) ?? return fail(2);
+        if !self.paths.at[i].listed { return fail(2); }
+        self.tick = self.tick +% 1; self.paths.at[i].hit = self.tick;
+        let n = self.paths.at[i].listing.len();
+        if pos >= n { return pair(0, n as u64); }
+        out = self.paths.at[i].listing.as_slice()[pos];
+        return pair(1, n as u64);
+    }
+    pub fn lookup(inout self, key: u64, inout out: FileStat) -> Reply {
+        let i = self.find(key) ?? return fail(2);
+        self.tick = self.tick +% 1;
+        if self.paths.at[i].tick != 0 {
+            self.paths.at[i].tick = self.tick;
+            out = self.paths.at[i].stat; return ok(1);
+        }
+        let j = self.find(self.paths.at[i].parent) ?? return fail(2);
+        if !self.paths.at[j].listed { return fail(2); }
+        self.paths.at[j].hit = self.tick;
+        for pass in 0usize..2usize {
+            for k in 0usize..self.paths.at[j].listing.len() {
+                let st = self.paths.at[j].listing.as_slice()[k];
+                let idx = self.find(st.key) ?? continue;
+                if same(self.paths.at[i].name.as_slice(), self.paths.at[idx].name.as_slice(), pass == 0) { out = st; return ok(1); }
+            }
+        }
+        out = FileStat { ..default }; return ok(1);
+    }
+}

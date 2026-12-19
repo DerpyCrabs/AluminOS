@@ -1,4 +1,5 @@
 use crate::guest_memory::{GuestMemoryMap, MemoryError};
+use crate::hv_ffi::{HvDesc, hv_used, hv_walk};
 use alloc::{vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug)]
@@ -27,8 +28,18 @@ pub enum QueueError {
     Memory(MemoryError),
 }
 
-fn valid_size(size: usize) -> bool {
-    size.is_power_of_two() && size <= 32768
+impl QueueError {
+    pub(crate) fn from_status(code: u32) -> Self {
+        match code {
+            18 => Self::Size,
+            19 => Self::Index,
+            20 => Self::Cycle,
+            21 => Self::Indirect,
+            22 => Self::Order,
+            33..=37 => Self::Memory(MemoryError::from_status(code - 32)),
+            _ => unreachable!("invalid queue status {code}"),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -43,44 +54,29 @@ impl DescriptorChain {
         head: u16,
         memory: &GuestMemoryMap,
     ) -> Result<Self, QueueError> {
-        Self::walk_checked(descs, head, |addr, len, write| {
-            memory.validate_range(addr, len, write)
-        })
-    }
-    pub(crate) fn walk_checked(
-        descs: &[VirtqDesc],
-        head: u16,
-        check: impl Fn(u64, u64, bool) -> Result<(), MemoryError>,
-    ) -> Result<Self, QueueError> {
-        if !valid_size(descs.len()) {
+        if descs.len() > 32768 {
             return Err(QueueError::Size);
         }
-        let mut visited = vec![false; descs.len()];
-        let mut result = Self::default();
-        let mut index = usize::from(head);
-        loop {
-            let desc = *descs.get(index).ok_or(QueueError::Index)?;
-            if visited[index] {
-                return Err(QueueError::Cycle);
-            }
-            visited[index] = true;
-            if desc.flags.0 & DescFlags::INDIRECT != 0 {
-                return Err(QueueError::Indirect);
-            }
-            let write = desc.flags.0 & DescFlags::WRITE != 0;
-            check(desc.addr, u64::from(desc.len), write).map_err(QueueError::Memory)?;
-            if write {
-                result.writable.push(desc);
-            } else if result.writable.is_empty() {
-                result.readable.push(desc);
-            } else {
-                return Err(QueueError::Order);
-            }
-            if desc.flags.0 & DescFlags::NEXT == 0 {
-                return Ok(result);
-            }
-            index = usize::from(desc.next);
+        let table: Vec<_> = descs
+            .iter()
+            .map(|d| HvDesc {
+                addr: d.addr,
+                length: d.len,
+                flags: d.flags.0,
+                next: d.next,
+            })
+            .collect();
+        let mut order = vec![0; table.len()];
+        let chain = hv_walk(memory.vm.id(), &table, head, &mut order);
+        if chain.status != 0 {
+            return Err(QueueError::from_status(chain.status));
         }
+        let entries = |indices: &[u16]| indices.iter().map(|&i| descs[usize::from(i)]).collect();
+        let (input, output) = order.split_at(chain.readable);
+        Ok(Self {
+            readable: entries(input),
+            writable: entries(&output[..chain.writable]),
+        })
     }
 }
 
@@ -91,20 +87,16 @@ pub struct UsedRing<'a> {
 }
 impl<'a> UsedRing<'a> {
     pub fn new(bytes: &'a mut [u8], size: u16) -> Result<Self, QueueError> {
-        if !valid_size(usize::from(size)) || bytes.len() < 4 + 8 * usize::from(size) {
-            return Err(QueueError::Size);
+        // A head equal to size checks the ring layout without publishing an entry.
+        match hv_used(bytes, size, size, 0) {
+            19 => Ok(Self { bytes, size }),
+            code => Err(QueueError::from_status(code)),
         }
-        Ok(Self { bytes, size })
     }
     pub fn push(&mut self, head: u16, written: u32) -> Result<(), QueueError> {
-        if head >= self.size {
-            return Err(QueueError::Index);
+        match hv_used(self.bytes, self.size, head, written) {
+            0 => Ok(()),
+            code => Err(QueueError::from_status(code)),
         }
-        let idx = u16::from_le_bytes([self.bytes[2], self.bytes[3]]);
-        let at = 4 + 8 * usize::from(idx % self.size);
-        self.bytes[at..at + 4].copy_from_slice(&u32::from(head).to_le_bytes());
-        self.bytes[at + 4..at + 8].copy_from_slice(&written.to_le_bytes());
-        self.bytes[2..4].copy_from_slice(&idx.wrapping_add(1).to_le_bytes());
-        Ok(())
     }
 }

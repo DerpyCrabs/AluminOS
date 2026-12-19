@@ -1,0 +1,146 @@
+import std.alloc.vec.{ Vec, LinearVec };
+
+pub fn equal(a: Slice[u8], b: Slice[u8], fold: bool) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        var x = a[i];
+        var y = b[i];
+        if fold {
+            if x >= 65 && x <= 90 { x += 32; } if y >= 65 && y <= 90 { y += 32; }
+        }
+        if x != y { return false; }
+    }
+    return true;
+}
+
+pub fn copy_name(name: Slice[u8], dst: MutSlice[u8]) -> usize {
+    if dst.len() == 0 { return name.len(); }
+    let n = min(name.len(), dst.len() - 1);
+    for i in 0usize..n { dst[i] = name[i]; }
+    dst[n] = 0;
+    return n;
+}
+
+pub fn assign(inout dst: Vec[u8], src: Slice[u8]) -> bool can(Alloc) {
+    var v = Vec::[u8].new();
+    try v.extend_from_slice(src) else |e| {
+        (move v).dispose();
+        return false;
+    };
+    let prev = replace(inout dst, move v);
+    (move prev).dispose();
+    return true;
+}
+
+pub fn atom_name(atom: u16, inout dst: Vec[u8]) -> bool can(Alloc) {
+    var divisor = 10000u32;
+    let n = atom as u32;
+    try dst.push(35) else |e| return false;
+    while divisor > n && divisor > 1 { divisor /= 10; }
+    while divisor > 0 {
+        try dst.push((48 + n / divisor % 10) as u8) else |e| return false;
+        divisor /= 10;
+    }
+    return true;
+}
+linear struct Entry { key: Vec[u8], value: u64 }
+
+impl Entry {
+    pub fn dispose(own self) can(Alloc) {
+        let Entry { key, value: _ } = move self;
+        (move key).dispose();
+    }
+}
+
+pub linear struct Names { entries: LinearVec[Entry], fold: bool }
+
+impl Names {
+    pub fn new(fold: bool) -> Names { return Names { entries: LinearVec::[Entry].new(), fold: fold }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Names { entries, fold: _ } = move self;
+        (move entries).dispose();
+    }
+
+    pub fn query(inout self, key: Slice[u8], op: u32, value: u64) -> u64 can(Alloc) {
+        for i in 0usize..self.entries.len() {
+            if equal(self.entries.at[i].key.as_slice(), key, self.fold) {
+                let old = self.entries.at[i].value;
+                if op == 1 {
+                    self.entries.at[i].value = value;
+                    return 1;
+                }
+                if op == 2 {
+                    if let Some(entry) = self.entries.swap_remove(i) { (move entry).dispose(); }
+                }
+                return old;
+            }
+        }
+        if op != 1 { return 0; }
+        var name = Vec::[u8].new();
+        try name.extend_from_slice(key) else |e| {
+            (move name).dispose();
+            return 0;
+        };
+        try self.entries.push_or_dispose(Entry { key: move name, value: value }) else |e| return 0;
+        return 1;
+    }
+
+    pub fn register(inout self, name: Slice[u8]) -> u32 can(Alloc) {
+        if name.len() == 0 { return 0; }
+        let old = self.query(name, 0, 0);
+        if old != 0 { return old as u32; }
+        if self.entries.len() >= 0x4000 { return 0; }
+        let id = 0xc000u32 + (self.entries.len() as u32);
+        if self.query(name, 1, id as u64) == 0 { return 0; }
+        return id;
+    }
+}
+
+@repr(C)
+pub struct ClassInfo { pub atom: u16 = 0, pub style: u32 = 0, pub wnd_proc: u64 = 0, pub instance: u64 = 0 }
+
+pub linear struct Class { pub menu: u64, pid: u32, pub info: ClassInfo, pub name: Vec[u8] }
+
+impl Class {
+    pub fn owner(self) -> u32 { return self.pid; }
+
+    pub fn new(pid: u32, info: ClassInfo) -> Class { return Class { menu: 0, pid: pid, info: info, name: Vec::[u8].new() }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Class { menu: _, pid: _, info: _, name } = move self;
+        (move name).dispose();
+    }
+}
+
+pub fn builtin(name: Slice[u8]) -> bool {
+    if equal(name, "STATIC", true) { return true; }
+    if equal(name, "BUTTON", true) { return true; }
+    if equal(name, "EDIT", true) { return true; }
+    if equal(name, "LISTBOX", true) { return true; }
+    if equal(name, "COMBOBOX", true) { return true; }
+    if equal(name, "SCROLLBAR", true) { return true; }
+    if equal(name, "MDICLIENT", true) { return true; }
+    if equal(name, "#32770", true) { return true; }
+    if equal(name, "#32768", true) { return true; }
+    if equal(name, "#32769", true) { return true; }
+    if equal(name, "#32771", true) { return true; }
+    if equal(name, "#32772", true) { return true; }
+    if equal(name, "msctls_progress32", true) { return true; }
+    if equal(name, "msctls_statusbar32", true) { return true; }
+    if equal(name, "msctls_trackbar32", true) { return true; }
+    if equal(name, "msctls_updown32", true) { return true; }
+    if equal(name, "SysListView32", true) { return true; }
+    if equal(name, "SysTreeView32", true) { return true; }
+    if equal(name, "SysTabControl32", true) { return true; }
+    if equal(name, "SysHeader32", true) { return true; }
+    if equal(name, "SysLink", true) { return true; }
+    if equal(name, "ToolbarWindow32", true) { return true; }
+    if equal(name, "tooltips_class32", true) { return true; }
+    if equal(name, "ReBarWindow32", true) { return true; }
+    if equal(name, "ComboBoxEx32", true) { return true; }
+    if equal(name, "RichEdit20W", true) { return true; }
+    if equal(name, "RichEdit20A", true) { return true; }
+    if equal(name, "RICHEDIT50W", true) { return true; }
+    return false;
+}

@@ -1,0 +1,4 @@
+import handles.{ Entry };
+import digest.{ Mac };
+// DL3101
+fn abandon(own hash: Entry[Mac]) {}

@@ -33,6 +33,7 @@ impl Frames {
         self.ready.entry(view).or_default();
         self.entries.insert(id,Submission{capture:Arc::new(Capture{view,configure,viewport,layout,regions}),readers:1});id
     }
+    #[cfg(test)]
     pub fn retain(&mut self,id:u64) {
         if id==0 {return;}
         let entry=self.entries.get_mut(&id).expect("live frame capture");

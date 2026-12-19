@@ -1,0 +1,6 @@
+import pending.{ Materialization };
+// DL3102
+fn duplicate(own claim: Materialization, consume: fn(own Materialization)) {
+    consume(move claim);
+    consume(move claim);
+}

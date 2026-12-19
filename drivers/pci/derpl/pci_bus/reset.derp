@@ -1,0 +1,288 @@
+import registers.{ PciReply, PciIo, INVALID, DENIED, UNKNOWN, TIMEOUT, INTERNAL, read, write, checked };
+import capabilities.{ valid_cap, find_pcie_ext_cap };
+import bars.{ pair };
+
+@max_stack(4096)
+fn now(io: PciIo) -> Result[u64, u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let access = io.access;
+    let r = access(io.ctx, 0, 0, 0);
+    if r.status != 0u32 { return Err(r.status); }
+    return Ok(r.value);
+}
+
+@max_stack(4096)
+fn elapsed(start: u64, current: u64) -> u64
+ensures((current < start && result == 0u64) || (current >= start && result == current - start)) {
+    if current < start { return 0u64; }
+    return current - start;
+}
+
+@max_stack(4096)
+fn wait_xhci(io: PciIo, off: u32, mask: u32, expected: u32, ready: bool, final_check: bool) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let start = try now(io);
+    for step in 0usize..1000000usize {
+        let reg = try read(io, off, 4);
+        if (reg & mask) == expected { return Ok(()); }
+        let current = try now(io);
+        let ns = elapsed(start, current);
+        if ns > 1000000000u64 || (ready && ns == 1000000000u64) { break; }
+    }
+    return Err(if final_check { DENIED } else { TIMEOUT });
+}
+
+@max_stack(4096)
+pub fn reset_xhci(io: PciIo, vendor: u16) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let cap = try read(io, 0, 4);
+    let op = cap & 255u32;
+    if op < 32u32 || (op & 3u32) != 0u32 || (cap >> 16u32) < 256u32 { return Err(UNKNOWN); }
+    try wait_xhci(io, op + 4u32, 2048, 0, true, false);
+    try write(io, op, 4, 0);
+    try wait_xhci(io, op + 4u32, 1, 1, false, false);
+    try write(io, op, 4, 2);
+    if vendor == 0x8086u16 {
+        let start = try now(io);
+        var waited = false;
+        for step in 0usize..1000000usize {
+            let current = try now(io);
+            if elapsed(start, current) >= 1000000u64 { waited = true; break; }
+        }
+        if !waited { return Err(TIMEOUT); }
+    }
+    try wait_xhci(io, op, 2, 0, false, false);
+    return wait_xhci(io, op + 4u32, 2049, 1, false, true);
+}
+
+@max_stack(4096)
+pub fn reset_nvme(io: PciIo) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let low = try read(io, 0, 4);
+    let high = try read(io, 4, 4);
+    let cap = pair(low, high);
+    if cap == u64.MAX || (cap & 0x2000000000u64) == 0u64 { return Err(UNKNOWN); }
+    let limit = (((cap >> 24u64) & 255u64) + 1u64) * 500000000u64;
+    try write(io, 12, 4, u32.MAX);
+    try write(io, 20, 4, 0);
+    let cmd = try read(io, 20, 4);
+    if (cmd & 1u32) != 0u32 { return Err(DENIED); }
+    let start = try now(io);
+    var previous = start;
+    for step in 0usize..1000000usize {
+        let state = try read(io, 28, 4);
+        if (state & 1u32) == 0u32 { return Ok(()); }
+        let current = try now(io);
+        if current < previous { return Err(INTERNAL); }
+        if elapsed(start, current) >= limit { return Err(TIMEOUT); }
+        previous = current;
+    }
+    return Err(TIMEOUT);
+}
+
+@max_stack(4096)
+pub fn reset_hda(io: PciIo) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let version = try read(io, 3, 1);
+    if version != 1u32 { return Err(UNKNOWN); }
+    let control = try read(io, 8, 4);
+    try write(io, 8, 4, control & ~257u32);
+    let start = try now(io);
+    var previous = start;
+    for step in 0usize..20000000usize {
+        let current = try now(io);
+        if current < previous { return Err(INTERNAL); }
+        previous = current;
+        let v = try read(io, 8, 4);
+        let ns = elapsed(start, current);
+        if (v & 1u32) == 0u32 && ns >= 100000u64 { return Ok(()); }
+        if ns >= 100000000u64 { return Err(TIMEOUT); }
+    }
+    return Err(TIMEOUT);
+}
+
+@max_stack(4096)
+pub fn reset_lpss_i2c(io: PciIo) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    try write(io, 516, 4, 0);
+    let flush = try read(io, 516, 4);
+    let start = try now(io);
+    while true {
+        let current = try now(io);
+        if elapsed(start, current) >= 200000u64 { break; }
+    }
+    try write(io, 516, 4, 7);
+    let resets = try read(io, 516, 4);
+    if resets == u32.MAX || (resets & 7u32) != 7u32 { return Err(UNKNOWN); }
+    let kind = try read(io, 252, 4);
+    if kind != 0x44570140u32 { return Err(UNKNOWN); }
+    try write(io, 108, 4, 0);
+    try write(io, 48, 4, 0);
+    let clear = try read(io, 64, 4);
+    return Ok(());
+}
+
+@max_stack(4096)
+fn pm(io: PciIo, suspend: bool) -> Result[bool, u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let status = try read(io, 6, 2);
+    if (status & 16u32) == 0u32 { return Ok(false); }
+    var p = try read(io, 52, 1);
+    var seen = [false; 256];
+    while p != 0u32 {
+        if !valid_cap(p) || seen[p as usize] { return Err(INVALID); }
+        seen[p as usize] = true;
+        let header = try read(io, p, 4);
+        if (header & 255u32) == 1u32 {
+            if suspend {
+                let cmd = try read(io, 4, 2);
+                if (cmd & 7u32) != 0u32 { try write(io, 4, 2, (cmd & ~7u32) | 1024u32); }
+            }
+            let reg = p + 4u32;
+            let csr = try read(io, reg, 2);
+            let mode = if suspend { 3u32 } else { 0u32 };
+            if (csr & 3u32) != mode {
+                try write(io, reg, 2, (csr & ~3u32) | mode);
+                let flush = try read(io, reg, 2);
+                if !suspend {
+                    let start = try now(io);
+                    while true {
+                        let current = try now(io);
+                        if elapsed(start, current) >= 10000000u64 { break; }
+                        let v = try read(io, reg, 2);
+                        if (v & 3u32) == 0u32 { break; }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        p = (header >> 8u32) & 255u32;
+    }
+    return Ok(false);
+}
+
+@max_stack(4096)
+pub fn suspend_pm_d3hot(io: PciIo) -> PciReply
+ensures(result.value <= 1u64 && (result.status == 0u32 || result.value == 0u64)) {
+    return match pm(io, true) {
+        Ok(v) => PciReply { value: if v { 1u64 } else { 0u64 }, ..default },
+        Err(e) => PciReply { status: e, ..default },
+    };
+}
+
+@max_stack(4096)
+pub fn wake_pm_d0(io: PciIo) -> u32 {
+    return match pm(io, false) { Ok(_) => 0u32, Err(e) => e, };
+}
+
+@max_stack(4096)
+fn endpoint(io: PciIo, idle: bool) -> Result[u32, u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if idle {
+        let cmd = try read(io, 4, 2);
+        if (cmd & 4u32) != 0u32 { return Err(DENIED); }
+    }
+    let status = try read(io, 6, 2);
+    if (status & 16u32) == 0u32 { return Err(if idle { DENIED } else { UNKNOWN }); }
+    var p = try read(io, 52, 1);
+    var seen = [false; 256];
+    var cap = 0u32;
+    while p != 0u32 {
+        if !valid_cap(p) || seen[p as usize] { return Err(INVALID); }
+        seen[p as usize] = true;
+        let header = try read(io, p, 4);
+        if (header & 255u32) == 16u32 {
+            let kind = (header >> 20u32) & 15u32;
+            if cap != 0u32 || p > 244u32 || (kind > 1u32 && (idle || kind != 9u32)) { return Err(UNKNOWN); }
+            if idle {
+                let state = try read(io, p + 10u32, 2);
+                if (state & 32u32) != 0u32 { return Err(DENIED); }
+            }
+            cap = p;
+        }
+        p = (header >> 8u32) & 255u32;
+    }
+    if cap == 0u32 { return Err(UNKNOWN); }
+    return Ok(cap);
+}
+
+@max_stack(4096)
+pub fn idle_pcie_function(io: PciIo) -> u32 {
+    return match endpoint(io, true) { Ok(_) => 0u32, Err(e) => e, };
+}
+
+struct Substates { offset: u32 = 0u32, first: u32 = 0u32, second: u32 = 0u32 }
+
+@max_stack(4096)
+fn save_substates(io: PciIo) -> Substates
+ensures(result.offset <= 4080u32 && (result.offset != 0u32 || (result.first == 0u32 && result.second == 0u32))) {
+    let off = find_pcie_ext_cap(io, 30);
+    if off != 0u32 && off <= 4080u32 {
+        if let Ok(a) = read(io, off + 8u32, 4) {
+            if let Ok(b) = read(io, off + 12u32, 4) { return Substates { offset: off, first: a, second: b }; }
+        }
+    }
+    return Substates { ..default };
+}
+
+// The quiet interval after FLR uses only the independent clock.
+@max_stack(4096)
+fn wait_flr(io: PciIo, state: u32, drain: bool) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let start = try now(io);
+    var previous = start;
+    for step in 0usize..20000000usize {
+        if drain {
+            let v = try read(io, state, 2);
+            if (v & 32u32) == 0u32 { return Ok(()); }
+        }
+        let current = try now(io);
+        if current < previous { return Err(INTERNAL); }
+        previous = current;
+        if elapsed(start, current) >= 100000000u64 {
+            if drain { return Err(TIMEOUT); }
+            return Ok(());
+        }
+    }
+    return Err(TIMEOUT);
+}
+
+@max_stack(4096)
+pub fn function_reset(io: PciIo) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let p = try endpoint(io, false);
+    if p > 244u32 { return Err(UNKNOWN); }
+    let features = try read(io, p + 4u32, 4);
+    if (features & 0x10000000u32) == 0u32 { return Err(UNKNOWN); }
+    let id = try read(io, 0, 4);
+    let version = try read(io, p + 2u32, 2);
+    let control = try read(io, p + 8u32, 2);
+    let header = try read(io, p, 4);
+    var link = 0u32;
+    var ctl2 = 0u32;
+    if ((header >> 20u32) & 15u32) <= 1u32 && p <= 236u32 { link = (try read(io, p + 16u32, 2)) & ~32u32; }
+    if (version & 15u32) >= 2u32 && p <= 212u32 { ctl2 = try read(io, p + 40u32, 2); }
+    let l1 = save_substates(io);
+    if (id & 65535u32) == 65535u32 || (control & 32768u32) != 0u32 { return Err(DENIED); }
+    let cmd = try read(io, 4, 2);
+    try checked(io, 4, 2, cmd & ~7u32);
+    try wait_flr(io, p + 10u32, true);
+    try write(io, p + 8u32, 2, control | 32768u32);
+    try wait_flr(io, p + 10u32, false);
+    let identity = try read(io, 0, 4);
+    if identity != id { return Err(DENIED); }
+    let command = try read(io, 4, 2);
+    if (command & 7u32) != 0u32 { return Err(DENIED); }
+    let observed = try read(io, p + 8u32, 2);
+    if (observed & 32768u32) != 0u32 { return Err(DENIED); }
+    let state = try read(io, p + 10u32, 2);
+    if (state & 32u32) != 0u32 { return Err(DENIED); }
+    if control != 0u32 { try write(io, p + 8u32, 2, control); }
+    if link != 0u32 { try write(io, p + 16u32, 2, link); }
+    if ctl2 != 0u32 { try write(io, p + 40u32, 2, ctl2); }
+    if l1.offset <= 4080u32 && (l1.first != 0u32 || l1.second != 0u32) {
+        try write(io, l1.offset + 12u32, 4, l1.second);
+        try write(io, l1.offset + 8u32, 4, l1.first);
+    }
+    return Ok(());
+}

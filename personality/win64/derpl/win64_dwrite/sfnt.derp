@@ -1,0 +1,71 @@
+import common.{ FAIL };
+import std.alloc.vec.{ Vec };
+
+pub const FILE_FORMAT: i32 = 0x88985000u32 as i32;
+pub struct Table { pub tag: u32, pub offset: u32, pub length: u32 }
+@repr(C)
+pub struct FontInfo {
+    pub words: [u16; 24], pub weight: u32, pub style: u32, pub glyph_count: u32,
+    pub data: u64 = 0, pub bytes: u64 = 0, pub key: u64 = 0, pub key_bytes: u32 = 0, pub mono: u32 = 0,
+}
+
+fn word(bytes: Slice[u8], i: usize) -> u16 {
+    return ((bytes[i] as u16) << 8) | (bytes[i + 1] as u16);
+}
+fn dword(bytes: Slice[u8], i: usize) -> u32 {
+    return ((word(bytes, i) as u32) << 16) | (word(bytes, i + 2) as u32);
+}
+fn table(data: Slice[u8], tables: Slice[Table], tag: u32, required: u32) -> Option[Slice[u8]] {
+    for i in 0usize..tables.len() {
+        let t = tables[i];
+        if t.tag != tag { continue; }
+        if t.length < required { return None; }
+        let start = t.offset as usize;
+        return Some(data[start..start + (t.length as usize)]);
+    }
+    return None;
+}
+// Offsets and lengths are big endian. DirectWrite takes tags in byte order.
+pub fn read(data: Slice[u8], inout tables: Vec[Table]) -> Result[FontInfo, i32] can(Alloc) {
+    ensure(data.len() >= 12, FILE_FORMAT);
+    var glyphs = 512u32;
+    for i in 0usize..(word(data, 4) as usize) {
+        let at = 12 + i * 16;
+        if at + 16 > data.len() { break; }
+        let tag = (data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24);
+        let offset = dword(data, at + 8);
+        let length = dword(data, at + 12);
+        if (offset as usize) + (length as usize) > data.len() { continue; }
+        if tag == 0x7078616d && length >= 6 {
+            glyphs = word(data, (offset as usize) + 4) as u32;
+            if glyphs == 0 { glyphs = 1; }
+        }
+        try tables.push(Table { tag: tag, offset: offset, length: length }) else |e| return Err(FAIL);
+    }
+    let head = table(data, tables.as_slice(), 0x64616568, 44) ?? return Err(FILE_FORMAT);
+    let os = table(data, tables.as_slice(), 0x322f534f, 90) ?? return Err(FILE_FORMAT);
+    let hhea = table(data, tables.as_slice(), 0x61656868, 0) ?? return Err(FILE_FORMAT);
+    let post = table(data, tables.as_slice(), 0x74736f70, 12) ?? return Err(FILE_FORMAT);
+    let flags = word(os, 62);
+    let typo = (flags & 128) != 0;
+    var ascent = word(os, 74);
+    var descent = word(os, 76);
+    var gap = 0u16;
+    if typo {
+        ascent = word(os, 68);
+        descent = 0u16 -% word(os, 70);
+        gap = word(os, 72);
+    } else {
+        ensure(hhea.len() >= 10, FILE_FORMAT);
+        let height = ((word(hhea, 4) as i16) as i32) - ((word(hhea, 6) as i16) as i32) + ((word(hhea, 8) as i16) as i32);
+        let extra = height - (ascent as i32) - (descent as i32);
+        if extra > 0 { gap = extra as u16; }
+    }
+    let words = [
+        word(head, 18), ascent, descent, gap, word(os, 88), word(os, 86), word(post, 8), word(post, 10),
+        word(os, 28), word(os, 26), word(head, 36), word(head, 42), word(head, 40), word(head, 38),
+        word(os, 14), 0u16 -% word(os, 16), word(os, 10), word(os, 12), word(os, 22), word(os, 24),
+        word(os, 18), word(os, 20), (flags >> 7) & 1, 0u16,
+    ];
+    return Ok(FontInfo { words: words, weight: word(os, 4) as u32, style: ((flags & 1) as u32) * 2, glyph_count: glyphs, bytes: data.len() as u64, ..default });
+}

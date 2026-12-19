@@ -1,0 +1,102 @@
+// Snapshot records contain no process-local addresses. Encode their fields
+// in declaration order, without native padding, uninitialised option payloads
+// or unchecked enum casts. Bump MAGIC for changes to this field layout.
+import scene.{ ByteRange };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.bytes.{ ByteReader, ByteError };
+import std.core.float.{ f32_to_bits, f64_to_bits, f32_from_bits, f64_from_bits, is_finite };
+
+pub const MAGIC: u32 = 0x01584152u32; // RAX, version 1
+
+pub fn encode_snapshot_field[T](inout out: StrBuf, v: T) can(Alloc) {
+    comptime if is_bool::[T]() {
+        out.write_byte(if v { 1u8 } else { 0u8 });
+    } else if is_same_type::[T, f32]() {
+        encode_snapshot_field::[u32](inout out, f32_to_bits(v));
+    } else if is_same_type::[T, f64]() {
+        encode_snapshot_field::[u64](inout out, f64_to_bits(v));
+    } else if is_same_type::[T, u64]() {
+        var b = [0u8; 8];
+        var dst = (inout b).as_mut_slice();
+        write_u64_le(inout dst, 0usize, v);
+        out.append(b[..]);
+    } else if is_same_type::[T, usize]() || is_same_type::[T, u32]() {
+        var b = [0u8; 4];
+        var dst = (inout b).as_mut_slice();
+        write_u32_le(inout dst, 0usize, v as u32);
+        out.append(b[..]);
+    } else if is_option::[T]() {
+        if let Some(inner) = v {
+            out.write_byte(1u8);
+            encode_snapshot_field::[option_elem[T]](inout out, inner);
+        } else { out.write_byte(0u8); }
+    } else if is_enum::[T]() {
+        comptime for tag in variants_of::[T](v) {
+            comptime if tag.arity != 0usize || tag.index >= 256usize { comptime compile_error("invalid snapshot tag"); }
+            out.write_byte(tag.index as u8);
+        }
+    } else if is_struct::[T]() {
+        comptime for f in fields_of::[T]() { encode_snapshot_field::[f.type](inout out, field(v, f)); }
+    } else { comptime compile_error("invalid snapshot field"); }
+}
+
+fn boundary(text: Slice[u8], i: usize) -> bool {
+    return i == text.len() || (text[i] & 0xc0u8) != 0x80u8;
+}
+
+pub fn decode_snapshot_field[T](inout r: ByteReader, text: Slice[u8]) -> Result[T, ByteError] {
+    comptime if is_bool::[T]() {
+        let v = try r.read_u8();
+        ensure(v <= 1u8, ByteError.Overflow);
+        return Ok(v != 0u8);
+    } else if is_same_type::[T, f32]() {
+        let v = f32_from_bits(try r.read_u32_le());
+        ensure(is_finite(v as f64), ByteError.Overflow);
+        return Ok(v);
+    } else if is_same_type::[T, f64]() {
+        let v = f64_from_bits(try r.read_u64_le());
+        ensure(is_finite(v), ByteError.Overflow);
+        return Ok(v);
+    } else if is_same_type::[T, u64]() {
+        return r.read_u64_le();
+    } else if is_same_type::[T, usize]() || is_same_type::[T, u32]() {
+        return Ok((try r.read_u32_le()) as T);
+    } else if is_option::[T]() {
+        if try decode_snapshot_field::[bool](inout r, text) { return Ok(Some(try decode_snapshot_field::[option_elem[T]](inout r, text))); }
+        return Ok(None);
+    } else if is_enum::[T]() {
+        let key = try r.read_u8();
+        comptime for tag in variants_of::[T]() {
+            if key as usize == tag.index { return Ok(variant(tag)); }
+        }
+        return Err(ByteError.Overflow);
+    } else if is_struct::[T]() {
+        let value = T {
+            comptime for f in fields_of::[T]() {
+                f: try decode_snapshot_field::[f.type](inout r, text),
+            }
+        };
+        comptime if is_same_type::[T, ByteRange]() {
+            ensure(value.start <= value.end && value.end <= text.len() &&
+                boundary(text, value.start) && boundary(text, value.end), ByteError.Overflow);
+        }
+        return Ok(value);
+    } else { comptime compile_error("invalid snapshot field"); }
+}
+
+pub fn encode_snapshot_list[T](inout out: StrBuf, values: Slice[T]) can(Alloc) {
+    encode_snapshot_field::[usize](inout out, values.len());
+    for v in values { encode_snapshot_field::[T](inout out, v); }
+}
+
+pub fn decode_snapshot_list[T](inout r: ByteReader, text: Slice[u8], inout dst: Vec[T]) -> Result[(), ByteError] can(Alloc) {
+    let count = (try r.read_u32_le()) as usize;
+    // Do not allocate based on a claimed count before consuming records.
+    ensure(count <= r.remaining().len(), ByteError.Truncated);
+    for i in 0usize..count {
+        let item = try decode_snapshot_field::[T](inout r, text);
+        try dst.push(item) else |e| return Err(ByteError.Overflow);
+    }
+    return Ok(());
+}

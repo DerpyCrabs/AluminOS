@@ -2,328 +2,248 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::derpl_bridge;
-use crate::local_lock::LocalLock;
+use crate::{derpl_bridge, local_lock::LocalLock};
 use crate::win64_extended::{
-    ansi, copy, cpu_count, cpu_mask, fail, get, kernel, put, ram_bytes, read_bytes, wide,
-    write_ansi, write_text,
+    alloc_copy, ansi, copy, cpu_count, fail, get, kernel, put, read_bytes, wide,
 };
 use crate::win64_runtime::cp2077 as rt;
 use crate::win64_overlapped::{CANCELLED, Completion, WakeList};
-use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    format,
-    string::String,
-    vec::Vec,
+use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use aluminos_win64::derpl_ffi::fs_sysinfo::{
+    self as fs, safe as wfs, WfsMachine, WfsMeta, WfsOpen, WfsResult, WfsWatch,
 };
 use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use spin::Mutex;
 
-const WINDOWS: &str = r"C:\Windows";
-const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
-const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_LOCK_VIOLATION: u32 = 33;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_NOT_LOCKED: u32 = 158;
-
-const FILE_BASIC_INFO: u32 = 0;
 const FILE_RENAME_INFO: u32 = 3;
-const FILE_DISPOSITION_INFO: u32 = 4;
 const FILE_ALLOCATION_INFO: u32 = 5;
 const FILE_END_OF_FILE_INFO: u32 = 6;
-const FILE_IO_PRIORITY_HINT_INFO: u32 = 13;
-const FILE_DISPOSITION_INFO_EX: u32 = 21;
 const FILE_RENAME_INFO_EX: u32 = 22;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ByteRangeLock {
-    path_key: String,
-    handle: u64,
-    start: u64,
-    len: u64,
-    exclusive: bool,
+// File handles and inherited anonymous pipes share a namespace across guest processes.
+const SHARED: u32 = 0;
+static FILES: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn checked(r: WfsResult) -> Result<u64, u32> {
+    if r.error == 0 { Ok(r.value) } else { Err(r.error) }
 }
 
-static FILE_LOCKS: Mutex<Vec<ByteRangeLock>> = Mutex::new(Vec::new());
-static FILE_LOCKS_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DELETE_ON_CLOSE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
-static DELETE_ON_CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-fn canonical_lock_key(path: &str) -> String {
-    let mut normalized = path.replace('\\', "/");
-    if normalized.len() >= 2
-        && normalized.as_bytes()[0].is_ascii_alphabetic()
-        && normalized.as_bytes()[1] == b':'
-    {
-        normalized.drain(..2);
+fn start(pid: u32) -> Result<u32, u32> {
+    match wfs::wfs_start(pid, b"", b"", b"", false).error {
+        0 | 183 => Ok(pid),
+        error => Err(error),
     }
-    while normalized.len() > 1 && normalized.ends_with('/') {
-        normalized.pop();
+}
+
+pub(crate) fn machine() -> WfsMachine {
+    let (free_bytes, reserved) = rt::memory_usage();
+    WfsMachine {
+        total: crate::win64_extended::ram_bytes(), free_bytes, reserved,
+        cpus: cpu_count() as u32, ..WfsMachine::default()
     }
-    normalized.make_ascii_lowercase();
-    normalized
 }
 
-fn ranges_overlap(start1: u64, len1: u64, start2: u64, len2: u64) -> bool {
-    if len1 == 0 || len2 == 0 {
-        return false;
+pub(crate) fn fixed<const N: usize>(dst: u64, call: impl FnOnce(&mut [u8]) -> WfsResult) -> u32 {
+    if dst == 0 { return fail(87); }
+    kernel(|_| {
+        let mut bytes = [0; N];
+        match checked(call(&mut bytes)) {
+            Ok(n) => u32::from(copy(dst, &bytes[..n as usize])),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+// A sizing call includes the terminator for text. Binary records use byte counts.
+pub(crate) fn output(width: usize, call: impl Fn(&mut [u8]) -> WfsResult) -> Result<(Vec<u8>, WfsResult), u32> {
+    let mut bytes = Vec::new();
+    loop {
+        let r = call(&mut bytes);
+        if r.error == 0 { return Ok((bytes, r)); }
+        let size = (r.value as usize).checked_mul(width).ok_or(8u32)?;
+        if !matches!(r.error, 122 | 234) || size <= bytes.len() { return Err(r.error); }
+        bytes.try_reserve_exact(size - bytes.len()).map_err(|_| 8u32)?;
+        bytes.resize(size, 0);
     }
-    let s1 = u128::from(start1);
-    let e1 = s1 + u128::from(len1);
-    let s2 = u128::from(start2);
-    let e2 = s2 + u128::from(len2);
-    s1 < e2 && s2 < e1
 }
 
-fn lock_conflicts(
-    existing: &ByteRangeLock,
-    path_key: &str,
-    start: u64,
-    len: u64,
-    exclusive: bool,
-) -> bool {
-    existing.path_key == path_key
-        && (existing.exclusive || exclusive)
-        && ranges_overlap(existing.start, existing.len, start, len)
+pub(crate) fn text_result(dst: u64, cap: u32, unicode: bool, call: impl Fn(&mut [u8]) -> WfsResult) -> u32 {
+    kernel(|_| {
+        let width = if unicode { 2 } else { 1 };
+        let (bytes, r) = match output(width, call) {
+            Ok(pair) => pair,
+            Err(e) => return fail(e),
+        };
+        let needed = (bytes.len() / width) as u32;
+        if dst == 0 || cap < needed { return needed; }
+        copy(dst, &bytes);
+        r.value as u32
+    })
 }
 
-fn try_lock_range(
-    locks: &mut Vec<ByteRangeLock>,
-    path_key: &str,
-    handle: u64,
-    start: u64,
-    len: u64,
-    exclusive: bool,
-) -> Result<(), u32> {
-    if locks
-        .iter()
-        .any(|existing| lock_conflicts(existing, path_key, start, len, exclusive))
-    {
-        return Err(ERROR_LOCK_VIOLATION);
-    }
-    locks.push(ByteRangeLock {
-        path_key: String::from(path_key),
-        handle,
-        start,
-        len,
-        exclusive,
-    });
-    Ok(())
+pub(crate) fn sized_record(dst: u64, cap: u32, length: u64, call: impl Fn(&mut [u8]) -> WfsResult) -> u32 {
+    if length == 0 { return fail(87); }
+    kernel(|_| {
+        let probe = call(&mut []);
+        if probe.error != 122 { return fail(probe.error); }
+        put(length, probe.value as u32);
+        if dst == 0 || u64::from(cap) < probe.value { return fail(122); }
+        let mut data = vec![0; probe.value as usize];
+        match checked(call(&mut data)) {
+            Ok(n) => u32::from(copy(dst, &data[..n as usize])),
+            Err(e) => fail(e),
+        }
+    })
 }
 
-fn unlock_range(locks: &mut Vec<ByteRangeLock>, handle: u64, start: u64, len: u64) -> Result<(), u32> {
-    let Some(pos) = locks
-        .iter()
-        .position(|lock| lock.handle == handle && lock.start == start && lock.len == len)
-    else {
-        return Err(ERROR_NOT_LOCKED);
-    };
-    locks.swap_remove(pos);
-    Ok(())
+pub(crate) fn name_result(dst: u64, length: u64, unicode: bool, includes_nul: bool, call: impl Fn(&mut [u8]) -> WfsResult) -> u32 {
+    let Some(cap) = get::<u32>(length) else { return fail(87) };
+    kernel(|_| {
+        let mut data = [0; 520];
+        let width = if unicode { 2 } else { 1 };
+        let limit = if dst == 0 { 0 } else { data.len().min(cap as usize * width) };
+        let r = call(&mut data[..limit]);
+        put(length, r.value as u32);
+        if r.error != 0 { return fail(r.error); }
+        let n = (r.value as usize + usize::from(!includes_nul)) * width;
+        u32::from(copy(dst, &data[..n]))
+    })
+}
+
+pub(crate) fn disk_space(addresses: &[u64], extended: bool) -> u32 {
+    kernel(|_| {
+        let (total, free) = crate::ext4_mount::volume_space_bytes();
+        let mut bytes = [0; 24];
+        let r = wfs::wfs_disk_space(total, free, extended, &mut bytes);
+        if r.error != 0 { return fail(r.error); }
+        for (&dst, field) in addresses.iter().zip(bytes.chunks_exact(if extended { 8 } else { 4 })) {
+            copy(dst, field);
+        }
+        1
+    })
+}
+
+pub(crate) fn folder_path(id: u32, guid: bool, unicode: bool, dst: u64) -> u32 {
+    kernel(|_| {
+        let mut bytes = [0; 520];
+        let r = wfs::wfs_known_folder(id, guid, unicode, &mut bytes);
+        if r.error != 0 { return fail(r.error); }
+        let count = (r.value as usize + 1) * if unicode { 2 } else { 1 };
+        let path = if guid { alloc_copy(&bytes[..count]) } else { dst };
+        if guid { put(dst, path); } else if !copy(dst, &bytes[..count]) { return 0; }
+        if path == 0 { return 0; }
+        if let Some(name) = if unicode { wide(path) } else { ansi(path) } {
+            rt::ensure_directory(&name);
+        }
+        1
+    })
+}
+
+pub(crate) fn environment_block(unicode: bool) -> u64 {
+    kernel(|_| {
+        let pid = rt::pid();
+        output(1, |buf| wfs::wfs_environment(pid, unicode, buf))
+            .map_or_else(|e| u64::from(fail(e)), |(bytes, r)| alloc_copy(&bytes[..r.value as usize]))
+    })
+}
+
+pub(crate) fn expand_environment(src: u64, dst: u64, size: u32, unicode: bool) -> u32 {
+    kernel(|_| {
+        let Some(s) = (if unicode { wide(src) } else { ansi(src) }) else { return fail(87) };
+        let pid = rt::pid();
+        text_result(dst, size, unicode, |buf| wfs::wfs_expand(pid, s.as_bytes(), unicode, buf))
+    })
+}
+
+pub(crate) fn child_environment(block: &[u8], unicode: bool) -> Option<BTreeMap<String, String>> {
+    static CHILD_BLOCK: Mutex<()> = Mutex::new(());
+    let _guard = CHILD_BLOCK.lock();
+    let pid = start(SHARED).ok()?;
+    checked(wfs::wfs_set_environment(pid, block, unicode)).ok()?;
+    let (data, _) = output(1, |out| wfs::wfs_environment(pid, false, out)).ok()?;
+    Some(core::str::from_utf8(&data).ok()?.split('\0').filter_map(|s| {
+        let i = s.as_bytes().get(1..)?.iter().position(|&b| b == b'=')? + 1;
+        Some((String::from(&s[..i]), String::from(&s[i+1..])))
+    }).collect())
+}
+
+fn canonical_lock_key(path: &str) -> Result<Vec<u8>, u32> {
+    output(1, |out| wfs::wfs_lock_key(path.as_bytes(), out)).map(|(key, _)| key)
+}
+
+fn open_file(pid: u32, path: &str, meta: WfsMeta) -> Result<u64, u32> {
+    start(pid)?;
+    let opts = WfsOpen { access: 0xc000_0000, share: 7, disposition: 3, ..WfsOpen::default() };
+    checked(wfs::wfs_open(pid, path.as_bytes(), opts, true, meta))
+}
+
+fn file_id(handle: u64, path: &str, attrs: u32) -> Result<u64, u32> {
+    let mut files = FILES.lock();
+    if let Some(&id) = files.get(&handle) { return Ok(id); }
+    let id = open_file(SHARED, path, WfsMeta { attrs, ..WfsMeta::default() })?;
+    files.insert(handle, id);
+    Ok(id)
+}
+
+fn close_file(handle: u64) -> bool {
+    let Some(id) = FILES.lock().remove(&handle) else { return false };
+    fs::wfs_close(SHARED, id, true).flags & 1 != 0
 }
 
 #[allow(dead_code)]
 pub(crate) fn release_file_locks(handle: u64) {
-    if FILE_LOCKS_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut locks = FILE_LOCKS.lock();
-    locks.retain(|lock| lock.handle != handle);
-    FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
+    close_file(handle);
 }
 
-#[allow(dead_code)]
 pub(crate) fn on_file_handle_close(handle: u64, path: &str) {
     cancel_directory_io(handle, 0, false);
-    release_file_locks(handle);
-    if DELETE_ON_CLOSE_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let should_delete = {
-        let mut pending = DELETE_ON_CLOSE.lock();
-        let removed = pending.remove(&handle);
-        DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
-        removed
-    };
-    if should_delete && !path.is_empty() {
-        kernel(|_| {
-            let _ = rt::delete_file(0, path);
-        });
+    if close_file(handle) && !path.is_empty() {
+        kernel(|_| { let _ = rt::delete_file(0, path); });
     }
 }
 
-fn lock_file_range(
-    handle: u64,
-    start: u64,
-    len: u64,
-    exclusive: bool,
-    fail_immediately: bool,
-) -> u32 {
-    let Some(path_key) = kernel(|_| rt::file_path(handle).map(|p| canonical_lock_key(&p))) else {
-        return fail(ERROR_INVALID_HANDLE);
-    };
-    {
-        let mut locks = FILE_LOCKS.lock();
-        if try_lock_range(&mut locks, &path_key, handle, start, len, exclusive).is_ok() {
-            FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
-            return 1;
+fn lock_range(handle: u64, start: u64, len: u64, flags: u32, unlock: bool) -> u32 {
+    kernel(|_| {
+        let (path, attrs, _) = rt::file_handle_info(handle).ok_or(6u32)?;
+        let id = file_id(handle, &path, attrs)?;
+        let begin = rt::now_ns();
+        let mut attempt = 0;
+        loop {
+            let elapsed = rt::now_ns().saturating_sub(begin);
+            let r = fs::wfs_lock_ex(SHARED, id, start, len, flags, 0, unlock, attempt, elapsed);
+            if r.aux == 0 { return checked(r).map(|_| 1); }
+            rt::sleep(r.aux as u32);
+            attempt += 1;
         }
-    }
-    if fail_immediately {
-        return fail(ERROR_LOCK_VIOLATION);
-    }
-    #[cfg(not(test))]
-    {
-        let start_ns = rt::now_ns();
-        let deadline_ns = start_ns.saturating_add(5_000_000_000);
-        for _ in 0..500 {
-            rt::sleep(1);
-            let now = rt::now_ns();
-            if start_ns != 0 && now >= deadline_ns {
-                break;
-            }
-            if kernel(|_| rt::file_path(handle).is_none()) {
-                return fail(ERROR_INVALID_HANDLE);
-            }
-            let mut locks = FILE_LOCKS.lock();
-            if try_lock_range(&mut locks, &path_key, handle, start, len, exclusive).is_ok() {
-                FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
-                return 1;
-            }
-        }
-    }
-    fail(ERROR_LOCK_VIOLATION)
+    }).unwrap_or_else(fail)
 }
 
-fn unlock_file_range(handle: u64, start: u64, len: u64) -> u32 {
-    if kernel(|_| rt::file_path(handle).is_none()) {
-        return fail(ERROR_INVALID_HANDLE);
+fn rename_file(teb: u64, handle: u64, src: &str, attrs: u32, mut data: Vec<u8>, ex: bool) -> Result<u32, u32> {
+    if data.len() < 20 { return Err(87); }
+    let root = u64::from_le_bytes(data[8..16].try_into().unwrap());
+    if root != 0 {
+        let path = rt::file_path(root).ok_or(6u32)?;
+        data[8..16].copy_from_slice(&file_id(root, &path, 16)?.to_le_bytes());
     }
-    let res = {
-        let mut locks = FILE_LOCKS.lock();
-        let r = unlock_range(&mut locks, handle, start, len);
-        FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
-        r
+    let id = file_id(handle, src, attrs)?;
+    let (bytes, plan) = {
+        static RENAME: Mutex<()> = Mutex::new(());
+        let cwd = rt::current_dir();
+        let _guard = RENAME.lock();
+        checked(wfs::wfs_set_current_dir(SHARED, cwd.as_bytes()))?;
+        output(1, |out| wfs::wfs_rename_plan(SHARED, id, &data, ex, out))?
     };
-    match res {
-        Ok(()) => 1,
-        Err(code) => fail(code),
-    }
+    let dst = core::str::from_utf8(&bytes).map_err(|_| 87u32)?;
+    if canonical_lock_key(src)? == canonical_lock_key(dst)? { return Ok(1); }
+    let overwrite = plan.flags & 1 != 0;
+    if rt::move_file(teb, src, dst, overwrite) == 0
+        && !(overwrite && rt::copy_file(teb, src, dst, false) != 0 && rt::delete_file(teb, src) != 0)
+    { return Ok(0); }
+    rt::update_file_path(handle, dst);
+    checked(wfs::wfs_renamed(SHARED, id, &bytes))?;
+    Ok(1)
 }
-
-struct RenameRequest {
-    replace_if_exists: bool,
-    root_dir: u64,
-    file_name: String,
-}
-
-fn parse_rename_info(info: u64, size: u32, is_ex: bool) -> Result<RenameRequest, u32> {
-    if size < 20 {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let replace_if_exists = if is_ex {
-        let flags = get::<u32>(info).ok_or(ERROR_INVALID_PARAMETER)?;
-        (flags & 1) != 0
-    } else {
-        get::<u8>(info).ok_or(ERROR_INVALID_PARAMETER)? != 0
-    };
-    let root_dir = get::<u64>(info + 8).ok_or(ERROR_INVALID_PARAMETER)?;
-    let name_bytes = get::<u32>(info + 16).ok_or(ERROR_INVALID_PARAMETER)? as usize;
-    if name_bytes == 0
-        || name_bytes % 2 != 0
-        || 20usize.saturating_add(name_bytes) > size as usize
-    {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let unit_count = name_bytes / 2;
-    let mut units = Vec::with_capacity(unit_count);
-    for i in 0..unit_count {
-        units.push(get::<u16>(info + 20 + (i as u64) * 2).ok_or(ERROR_INVALID_PARAMETER)?);
-    }
-    while units.last() == Some(&0) {
-        units.pop();
-    }
-    if units.is_empty() {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    Ok(RenameRequest {
-        replace_if_exists,
-        root_dir,
-        file_name: String::from_utf16_lossy(&units),
-    })
-}
-
-fn join_win_path(base: &str, child: &str) -> String {
-    let trimmed_base = base.trim_end_matches(|c| c == '\\' || c == '/');
-    let trimmed_child = child.trim_start_matches(|c| c == '\\' || c == '/');
-    if trimmed_base.is_empty() {
-        format!("/{trimmed_child}")
-    } else {
-        let sep = if trimmed_base.contains('\\') { '\\' } else { '/' };
-        format!("{trimmed_base}{sep}{trimmed_child}")
-    }
-}
-
-fn resolve_rename_destination(
-    src_path: &str,
-    root_dir_path: Option<&str>,
-    raw_name: &str,
-    current_dir: &str,
-) -> String {
-    let cleaned = raw_name
-        .strip_prefix(r"\??\")
-        .or_else(|| raw_name.strip_prefix(r"\\?\"))
-        .unwrap_or(raw_name);
-    let is_drive_abs = cleaned.len() >= 2
-        && cleaned.as_bytes()[0].is_ascii_alphabetic()
-        && cleaned.as_bytes()[1] == b':';
-    if is_drive_abs || cleaned.starts_with('\\') || cleaned.starts_with('/') {
-        return String::from(cleaned);
-    }
-    if let Some(root) = root_dir_path {
-        return join_win_path(root, cleaned);
-    }
-    if !cleaned.contains('\\') && !cleaned.contains('/') {
-        if let Some(idx) = src_path.rfind(|c| c == '/' || c == '\\') {
-            return join_win_path(&src_path[..idx], cleaned);
-        }
-    }
-    join_win_path(current_dir, cleaned)
-}
-
-fn update_lock_keys_on_rename(old_path: &str, new_path: &str) {
-    let old_key = canonical_lock_key(old_path);
-    let new_key = canonical_lock_key(new_path);
-    if old_key == new_key {
-        return;
-    }
-    let mut locks = FILE_LOCKS.lock();
-    for lock in locks.iter_mut() {
-        if lock.path_key == old_key {
-            lock.path_key = new_key.clone();
-        }
-    }
-}
-
-fn topology_record(mask: u64, relationship: u32) -> [u8; 32] {
-    let mut record = [0; 32];
-    record[..8].copy_from_slice(&mask.to_le_bytes());
-    record[8..12].copy_from_slice(&relationship.to_le_bytes());
-    record
-}
-
-fn cache(mask: u64, level: u8, ways: u8, bytes: u32, kind: u32) -> [u8; 32] {
-    let mut record = topology_record(mask, 2);
-    record[16] = level;
-    record[17] = ways;
-    record[18..20].copy_from_slice(&64u16.to_le_bytes());
-    record[20..24].copy_from_slice(&bytes.to_le_bytes());
-    record[24..28].copy_from_slice(&kind.to_le_bytes());
-    record
-}
-
 struct FileInfo {
     path: Option<String>,
     attrs: u32,
@@ -360,218 +280,130 @@ impl FileInfo {
     }
 }
 
-fn valid_file(handle: u64) -> bool {
-    kernel(|_| rt::file_path(handle).is_some() || rt::file_size(handle).is_some())
+fn set_basic_info(id: u64, times: [u64; 3], attrs: u32) -> Result<u32, u32> {
+    let [created, accessed, modified] = times;
+    let basic = [created, accessed, modified, 0, u64::from(attrs)].map(u64::to_le_bytes);
+    let basic = basic.as_flattened();
+    checked(wfs::wfs_set_info(SHARED, id, 0, basic)).map(|_| 1)
 }
 
 fn system_time(src: u64, dst: u64) -> u32 {
-    match get::<[u16; 8]>(src) {
-        Some(time) if put(dst, time) => 1,
-        _ => fail(87),
-    }
+    let Some(time) = get::<[u8; 16]>(src) else { return fail(87) };
+    fixed::<16>(dst, |out| wfs::wfs_local_time(&time, out))
 }
 
-struct PipeTable {
-    next: u64,
-    // Keyed globally by the read end handle so parent/child processes sharing
-    // inherited/duplicated anonymous pipes can communicate across PIDs.
-    buffers: BTreeMap<u64, VecDeque<u8>>,
-    // Tracks (read_refs, write_refs) per live pipe so EOF / broken-pipe and
-    // cross-process DuplicateHandle refcounting work cleanly.
-    refs: BTreeMap<u64, (u32, u32)>,
+fn snapshot(handle: u64) -> Result<u64, u32> {
+    let file = FileInfo::lookup(handle).ok_or(6u32)?;
+    let [created, accessed, modified, changed] = file.times();
+    let meta = WfsMeta {
+        created, accessed, modified, changed, attrs: file.attrs, size: file.bytes, inode: 0,
+    };
+    open_file(SHARED, file.path.as_deref().unwrap_or_default(), meta)
 }
 
-static PIPES: Mutex<PipeTable> = Mutex::new(PipeTable {
-    next: 0x4300_0000,
-    buffers: BTreeMap::new(),
-    refs: BTreeMap::new(),
-});
-static PIPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+fn file_info(handle: u64, class: u32, dst: u64, cap: u32) -> u32 {
+    if dst == 0 { return fail(87); }
+    kernel(|_| {
+        let id = snapshot(handle)?;
+        let result = output(1, |out| wfs::wfs_file_info(SHARED, id, class, out));
+        fs::wfs_close(SHARED, id, true);
+        let (bytes, _) = result?;
+        if bytes.len() > cap as usize { return Err(if class == 2 { 234 } else { 122 }); }
+        Ok(u32::from(copy(dst, &bytes)))
+    }).unwrap_or_else(fail)
+}
 
-#[inline]
-fn is_pipe_handle_range(handle: u64) -> bool {
-    (0x4300_0000..0x4400_0000).contains(&handle)
+pub(crate) fn find_next(handle: u64, data: u64, unicode: bool) -> u32 {
+    if data == 0 { return fail(87); }
+    kernel(|_| {
+        let (name, attrs, size, [created, accessed, modified]) = rt::find_next(handle).ok_or(18u32)?;
+        let meta = WfsMeta { attrs, size, created, accessed, modified, ..WfsMeta::default() };
+        // The VFS cursor owns the iteration. Only the current entry needs a wire record.
+        let mut bytes = [0; 592];
+        let scan = bytes.as_ptr() as u64;
+        let pid = rt::pid();
+        checked(wfs::wfs_scan_open(pid, scan, 0, &[], &[]))?;
+        let result = checked(wfs::wfs_scan_add(pid, scan, name.as_bytes(), meta))
+            .and_then(|_| checked(wfs::wfs_scan_next(pid, scan, 0, unicode, false, &mut bytes)));
+        fs::wfs_scan_close(pid, scan);
+        let n = result?;
+        Ok(u32::from(copy(data, &bytes[..n as usize])))
+    }).unwrap_or_else(fail)
+}
+
+pub(crate) fn final_path(handle: u64, flags: u32, dst: u64, cap: u32, unicode: bool) -> u32 {
+    kernel(|_| {
+        let Some(path) = rt::file_path(handle) else { return fail(6) };
+        let id = match open_file(SHARED, &path, WfsMeta::default()) {
+            Ok(id) => id, Err(e) => return fail(e),
+        };
+        let n = text_result(dst, cap, unicode, |out| wfs::wfs_final_path(SHARED, id, flags, unicode, out));
+        fs::wfs_close(SHARED, id, true);
+        n
+    })
 }
 
 pub(crate) fn reset_process_state() {
     WATCHES.lock().clear();
     APC_MAILBOXES.with(retire_all_mailboxes);
-    {
-        let mut table = PIPES.lock();
-        table.buffers.clear();
-        table.refs.clear();
-        PIPE_COUNT.store(0, Ordering::Release);
-    }
-    {
-        let mut locks = FILE_LOCKS.lock();
-        locks.clear();
-        FILE_LOCKS_COUNT.store(0, Ordering::Release);
-    }
-    {
-        let mut pending = DELETE_ON_CLOSE.lock();
-        pending.clear();
-        DELETE_ON_CLOSE_COUNT.store(0, Ordering::Release);
-    }
+    FILES.lock().clear();
+    fs::wfs_retire(SHARED);
+}
+
+fn is_pipe_handle_range(handle: u64) -> bool {
+    (0x4300_0000..0x4400_0000).contains(&handle)
 }
 
 pub(crate) fn is_pipe_handle(handle: u64) -> bool {
-    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
-        return false;
-    }
-    let table = PIPES.lock();
-    let read_end = handle & !1;
-    let is_write = (handle & 1) != 0;
-    let Some(&(r, w)) = table.refs.get(&read_end) else {
-        return false;
-    };
-    if is_write { w > 0 } else { r > 0 }
+    is_pipe_handle_range(handle) && fs::wfs_file_type(SHARED, handle).value == 3
 }
 
 pub(crate) fn pipe_duplicate(handle: u64) -> Option<u64> {
-    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
-        return None;
-    }
-    let mut table = PIPES.lock();
-    let read_end = handle & !1;
-    let is_write = (handle & 1) != 0;
-    let entry = table.refs.get_mut(&read_end)?;
-    if is_write {
-        if entry.1 == 0 {
-            return None;
-        }
-        entry.1 = entry.1.saturating_add(1);
-    } else {
-        if entry.0 == 0 {
-            return None;
-        }
-        entry.0 = entry.0.saturating_add(1);
-    }
-    Some(handle)
+    if !is_pipe_handle_range(handle) { return None; }
+    checked(fs::wfs_duplicate(SHARED, handle, SHARED, 0, true, true)).ok()
 }
 
 pub(crate) fn pipe_write(handle: u64, data: &[u8]) -> Option<Result<usize, u32>> {
-    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
-        return None;
-    }
-    let mut table = PIPES.lock();
-    let read_end = handle & !1;
-    if !table.buffers.contains_key(&read_end) {
-        return None;
-    }
-    if (handle & 1) == 0 {
-        return Some(Err(5)); // ERROR_ACCESS_DENIED: write to read end
-    }
-    let (r, w) = table.refs.get(&read_end).copied().unwrap_or((0, 0));
-    if w == 0 {
-        return Some(Err(6)); // ERROR_INVALID_HANDLE
-    }
-    if r == 0 {
-        return Some(Err(109)); // ERROR_BROKEN_PIPE
-    }
-    if let Some(buf) = table.buffers.get_mut(&read_end) {
-        buf.extend(data);
-    }
-    Some(Ok(data.len()))
+    if !is_pipe_handle_range(handle) { return None; }
+    Some(checked(wfs::wfs_pipe_write(SHARED, handle, data)).map(|n| n as usize))
 }
 
 pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32>> {
-    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
-        return None;
-    }
-    let read_end = handle & !1;
+    if !is_pipe_handle_range(handle) { return None; }
     loop {
-        {
-            let mut table = PIPES.lock();
-            if !table.buffers.contains_key(&read_end) {
-                return None;
-            }
-            if (handle & 1) != 0 {
-                return Some(Err(5)); // ERROR_ACCESS_DENIED: read from write end
-            }
-            let (r, w) = table.refs.get(&read_end).copied().unwrap_or((0, 0));
-            if r == 0 {
-                return Some(Err(6)); // ERROR_INVALID_HANDLE
-            }
-            let buf = table.buffers.get_mut(&read_end).unwrap();
-            if dst.is_empty() {
-                return Some(Ok(0));
-            }
-            let avail = buf.len().min(dst.len());
-            if avail > 0 {
-                for slot in &mut dst[..avail] {
-                    *slot = buf.pop_front().unwrap();
-                }
-                return Some(Ok(avail));
-            }
-            if w == 0 {
-                return Some(Err(109)); // ERROR_BROKEN_PIPE (EOF)
-            }
-        }
-        #[cfg(test)]
-        {
-            return Some(Ok(0));
-        }
-        #[cfg(not(test))]
-        {
-            if rt::is_process_exiting() {
-                return Some(Err(109));
-            }
-            rt::sleep(1);
-        }
+        let r = wfs::wfs_pipe_read(SHARED, handle, false, dst);
+        if r.error != 997 { return Some(checked(r).map(|n| n as usize)); }
+        if rt::is_process_exiting() { return Some(Err(109)); }
+        rt::sleep(1);
     }
 }
 
 pub(crate) fn pipe_close(handle: u64) -> bool {
-    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
-        return false;
-    }
-    let mut table = PIPES.lock();
-    let read_end = handle & !1;
-    let is_write = (handle & 1) != 0;
-    let Some(state) = table.refs.get_mut(&read_end) else {
-        return false;
-    };
-    if is_write {
-        if state.1 == 0 {
-            return false;
-        }
-        state.1 -= 1;
-    } else {
-        if state.0 == 0 {
-            return false;
-        }
-        state.0 -= 1;
-    }
-    if state.0 == 0 && state.1 == 0 {
-        table.buffers.remove(&read_end);
-        table.refs.remove(&read_end);
-        PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
-    }
-    true
+    is_pipe_handle_range(handle) && fs::wfs_close(SHARED, handle, true).error == 0
 }
 
-const HOSTS_DIR: &str = r"C:\Windows\System32\drivers\etc";
-const HOSTS: &str = r"C:\Windows\System32\drivers\etc\hosts";
+fn hosts_path() -> Result<String, u32> {
+    let (path, _) = output(1, |out| wfs::wfs_hosts_file(false, out))?;
+    String::from_utf8(path).map_err(|_| 87)
+}
 
 pub(crate) fn ensure_hosts_file() -> bool {
-    if rt::file_metadata(HOSTS).is_some() { return true; }
-    rt::ensure_directory(HOSTS_DIR) && crate::win64_runtime::write_ext4_file_opt(
-        HOSTS, b"127.0.0.1 localhost\r\n::1 localhost\r\n",
-    )
+    let Ok(path) = hosts_path() else { return false };
+    if rt::file_metadata(&path).is_some() { return true; }
+    let Some((dir, _)) = path.rsplit_once('\\') else { return false };
+    let Ok((data, _)) = output(1, |out| wfs::wfs_hosts_file(true, out)) else { return false };
+    rt::ensure_directory(dir) && crate::win64_runtime::write_ext4_file_opt(&path, &data)
 }
 
 struct DirectoryWatch {
-    path: String,
-    subtree: bool,
-    filter: u32,
     handle: u64,
+    id: u64,
     request: Option<DirectoryRead>,
 }
 
 struct DirectoryRead {
     tid: u32,
     buf: u64,
-    len: usize,
     over: u64,
     completion: DirectoryCompletion,
 }
@@ -672,12 +504,13 @@ fn lookup_apc_mailbox(tid: u32) -> Option<(usize, u64)> {
     })
 }
 
-fn read_file_ex_completion_status(requested: u32, read: u32) -> (u32, u64) {
-    if requested > 0 && read == 0 {
-        (38, 0xc000_0011u64) // ERROR_HANDLE_EOF / STATUS_END_OF_FILE
-    } else {
-        (0, 0)
-    }
+fn completion_status(write: bool, requested: u32, bytes: u32, error: u32, io: u64) -> WfsResult {
+    kernel(|_| {
+        let mut data = [0; 16];
+        let r = wfs::wfs_io_status(write, requested, bytes, error, &mut data);
+        if r.error == 0 { copy(io, &data); }
+        r
+    })
 }
 
 fn queue_io_apc(tid: u32, routine: u64, error: u32, bytes: u64, over: u64) {
@@ -746,11 +579,15 @@ impl DirectoryRead {
 }
 
 pub(crate) fn retire_directory_thread(tid: u32) {
-    WATCHES.lock().retain(|w| {
+    let mut watches = WATCHES.lock();
+    fs::wfs_thread_exit(rt::pid(), tid);
+    fs::wfs_thread_exit(SHARED, tid);
+    watches.retain(|w| {
         !w.request.as_ref().is_some_and(|r| {
             r.tid == tid && matches!(r.completion, DirectoryCompletion::Routine(_))
         })
     });
+    drop(watches);
     APC_MAILBOXES.with(|table| {
         for (idx, entry) in table.slots.iter_mut().enumerate() {
             if let Some(slot) = entry.as_mut()
@@ -825,42 +662,47 @@ pub(crate) fn alertable_wait(ms: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
 
 static WATCHES: Mutex<Vec<DirectoryWatch>> = Mutex::new(Vec::new());
 
-fn valid_filter(filter: u32) -> bool {
-    filter != 0 && filter & !0x17f == 0
-}
-
 fn first_change(path: Option<String>, subtree: u32, filter: u32) -> Result<u64, u32> {
     let path = path.filter(|s| !s.is_empty()).ok_or(87u32)?;
-    if !valid_filter(filter) { return Err(87); }
-    let key = canonical_lock_key(path.strip_prefix(r"\\?\").unwrap_or(&path));
-    let key = if key.starts_with('/') { key } else {
-        canonical_lock_key(&format!("{}/{}", rt::current_dir(), key))
-    };
-    if key == canonical_lock_key(HOSTS_DIR) { ensure_hosts_file(); }
-    let (attrs, _) = rt::file_metadata(&path).ok_or(3u32)?;
+    let cwd = rt::current_dir();
+    let (normalized, _) = output(1, |out| wfs::wfs_normalize(path.as_bytes(), cwd.as_bytes(), out))?;
+    let path = core::str::from_utf8(&normalized).map_err(|_| 87u32)?;
+    let hosts = hosts_path()?;
+    if let Some((dir, _)) = hosts.rsplit_once('\\')
+        && canonical_lock_key(path)? == canonical_lock_key(dir)? { ensure_hosts_file(); }
+    let (attrs, _) = rt::file_metadata(path).ok_or(3u32)?;
     if attrs & 16 == 0 { return Err(267); }
+    start(SHARED)?;
     let event = rt::event(0, 0, 1);
     if event == 0 { return Err(8); }
-    WATCHES.lock().push(DirectoryWatch {
-        path: key, subtree: subtree != 0, filter, handle: event, request: None,
-    });
+    let req = WfsWatch { handle: event, filter, subtree: subtree != 0, ..WfsWatch::default() };
+    let mut watches = WATCHES.lock();
+    if let Err(e) = checked(wfs::wfs_watch(SHARED, req, &normalized)) {
+        drop(watches);
+        rt::close_handle(event);
+        return Err(e);
+    }
+    watches.push(DirectoryWatch { handle: event, id: event, request: None });
     Ok(event)
 }
 
-fn relative_change<'a>(directory: &str, path: &'a str, subtree: bool) -> Option<&'a str> {
-    let name = path.strip_prefix(directory.trim_end_matches('/'))?.strip_prefix('/')?;
-    (!name.is_empty() && (subtree || !name.contains('/'))).then_some(name)
+fn drain_changes(watches: &mut Vec<DirectoryWatch>, wake: &mut WakeList) {
+    watches.retain_mut(|watch| {
+        let over = watch.request.as_ref().map_or(0, |req| req.over);
+        let result = output(1, |out| wfs::wfs_poll(SHARED, watch.id, over, out));
+        if matches!(result, Err(996)) { return true; }
+        let Some(request) = watch.request.take() else {
+            if result.is_ok() { rt::set_event(watch.handle); }
+            return true;
+        };
+        let bytes = result.map(|(data, _)| {
+            copy(request.buf, &data);
+            data.len()
+        });
+        request.finish(bytes, wake);
+        false
+    });
 }
-
-fn write_change(buf: u64, len: usize, action: u32, name: &str) -> usize {
-    let name: Vec<u16> = name.replace('/', "\\").encode_utf16().collect();
-    let size = (12 + name.len() * 2 + 3) & !3;
-    if size > len { return 0; } // Overflow requests a directory rescan.
-    put(buf, [0u32, action, (name.len() * 2) as u32]);
-    copy(buf + 12, &name);
-    size
-}
-
 pub(crate) fn notify_file_write(handle: u64) {
     if !WATCHES.lock().is_empty() && let Some(path) = rt::file_path(handle) {
         notify_directory_change(&path, 3, 0x18);
@@ -869,47 +711,26 @@ pub(crate) fn notify_file_write(handle: u64) {
 
 /// Called after successful mutations, with FILE_ACTION_* and FILE_NOTIFY_CHANGE_*.
 pub(crate) fn notify_directory_change(path: &str, action: u32, filter: u32) {
+
     let mut wake = WakeList::default();
     let mut watches = WATCHES.lock();
     if watches.is_empty() { return; }
-    let path = path.trim_end_matches(['/', '\\']);
-    let key = canonical_lock_key(path);
-    watches.retain_mut(|watch| {
-        if watch.filter & filter == 0 { return true; }
-        let Some(name) = relative_change(&watch.path, &key, watch.subtree) else { return true };
-        let Some(request) = watch.request.take() else {
-            rt::set_event(watch.handle);
-            return true;
-        };
-        let name = &path[path.len() - name.len()..];
-        let count = write_change(request.buf, request.len, action, name);
-        request.finish(Ok(count), &mut wake);
-        false
-    });
+    if wfs::wfs_notify(path.as_bytes(), action, filter).value != 0 {
+        drain_changes(&mut watches, &mut wake);
+    }
 }
 
 pub(crate) fn cancel_directory_io(handle: u64, over: u64, current_thread: bool) -> bool {
     let mut wake = WakeList::default();
-    let mut found = false;
-    WATCHES.lock().retain_mut(|watch| {
-        if watch.handle != handle { return true; }
-        let Some(req) = watch.request.as_ref() else { return true };
-        if (over != 0 && req.over != over) || (current_thread && req.tid != rt::tid()) {
-            return true;
-        }
-        let req = watch.request.take().unwrap();
-        req.finish(Err(CANCELLED), &mut wake);
-        found = true;
-        false
-    });
-    found
+    let mut watches = WATCHES.lock();
+    let Some(watch) = watches.iter().find(|w| w.handle == handle && w.request.is_some()) else {
+        return false;
+    };
+    let tid = if current_thread { rt::tid() } else { 0 };
+    if fs::wfs_cancel(SHARED, watch.id, over, tid).value == 0 { return false; }
+    drain_changes(&mut watches, &mut wake);
+    true
 }
-
-// Chromium deliberately requests one DWORD and rescans on a zero-byte completion.
-fn valid_change_buffer(buf: u64, len: u32) -> bool {
-    buf >= 65536 && buf & 3 == 0 && len != 0 && buf.checked_add(u64::from(len)).is_some()
-}
-
 fn read_changes(
     dir: u64,
     buf: u64,
@@ -920,8 +741,7 @@ fn read_changes(
     over: u64,
     callback: u64,
 ) -> Result<u32, u32> {
-    if !valid_change_buffer(buf, len)
-        || !valid_filter(filter)
+    if fs::wfs_change_filter(filter, buf, len).error != 0
         || (over == 0 && (bytes == 0 || callback != 0))
     {
         return Err(87);
@@ -944,33 +764,34 @@ fn read_changes(
         if attrs & 16 == 0 {
             return Err(267);
         }
+        if watches.iter().any(|w| w.handle == dir && w.request.as_ref().is_some_and(|r| r.over == over)) {
+            return Err(87);
+        }
+        let id = file_id(dir, &path, attrs)?;
+        let pid = rt::pid();
+        let tid = rt::tid();
+        if callback != 0 && crate::win64_sync_once::association(pid, dir).is_some() {
+            return Err(87);
+        }
+        let req = WfsWatch { handle: id, over, routine: callback, buffer: buf, len, tid, filter, subtree: subtree != 0 };
+        checked(wfs::wfs_watch(SHARED, req, &[]))?;
         let completion = if callback == 0 {
-            DirectoryCompletion::Overlapped(Completion::begin(rt::pid(), dir, 0, over)?)
-        } else {
-            // hEvent is application-owned for completion routines.
-            if over < 65536
-                || over.checked_add(32).is_none()
-                || callback < 65536
-                || crate::win64_sync_once::association(rt::pid(), dir).is_some()
-            {
-                return Err(87);
+            match Completion::begin(pid, dir, 0, over) {
+                Ok(io) => DirectoryCompletion::Overlapped(io),
+                Err(e) => {
+                    fs::wfs_cancel(SHARED, id, over, tid);
+                    wfs::wfs_poll(SHARED, id, over, &mut []);
+                    return Err(e);
+                }
             }
+        } else {
             put(over + 8, 0u64);
             put(over, crate::win64_overlapped::PENDING);
             DirectoryCompletion::Routine(callback)
         };
         watches.push(DirectoryWatch {
-            path: canonical_lock_key(&path),
-            subtree: subtree != 0,
-            filter,
-            handle: dir,
-            request: Some(DirectoryRead {
-                tid: rt::tid(),
-                buf,
-                len: len as usize,
-                over,
-                completion,
-            }),
+            handle: dir, id,
+            request: Some(DirectoryRead { tid, buf, over, completion }),
         });
         drop(watches);
         if sync {
@@ -991,132 +812,55 @@ fn read_changes(
     result
 }
 
-fn system_message(id: u32) -> Option<&'static str> {
-    let code = if id >> 16 == 0x8007 { id & 0xffff } else { id };
-    Some(match code {
-        0 => "The operation completed successfully.",
-        2 => "The system cannot find the file specified.",
-        3 => "The system cannot find the path specified.",
-        5 => "Access is denied.",
-        6 => "The handle is invalid.",
-        8 => "Not enough memory resources are available to process this command.",
-        13 => "The data is invalid.",
-        14 => "Not enough storage is available to complete this operation.",
-        18 => "There are no more files.",
-        32 => "The process cannot access the file because it is being used by another process.",
-        33 => "The process cannot access the file because another process has locked a portion of the file.",
-        38 => "Reached the end of the file.",
-        50 => "The request is not supported.",
-        80 => "The file exists.",
-        87 => "The parameter is incorrect.",
-        109 => "The pipe has been ended.",
-        112 => "There is not enough space on the disk.",
-        120 => "This function is not supported on this system.",
-        122 => "The data area passed to a system call is too small.",
-        123 => "The filename, directory name, or volume label syntax is incorrect.",
-        126 => "The specified module could not be found.",
-        127 => "The specified procedure could not be found.",
-        183 => "Cannot create a file when that file already exists.",
-        203 => "The system could not find the environment option that was entered.",
-        234 => "More data is available.",
-        258 => "The wait operation timed out.",
-        259 => "No more data is available.",
-        267 => "The directory name is invalid.",
-        995 => "The I/O operation has been aborted because of either a thread exit or an application request.",
-        996 => "Overlapped I/O event is not in a signaled state.",
-        997 => "Overlapped I/O operation is in progress.",
-        1168 => "Element not found.",
-        1400 => "Invalid window handle.",
-        1460 => "This operation returned because the timeout period expired.",
-        10054 => "An existing connection was forcibly closed by the remote host.",
-        10060 => "A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
-        10061 => "No connection could be made because the target machine actively refused it.",
-        11001 => "No such host is known.",
-        _ => return None,
-    })
-}
-
-fn message_string(template: &str, unicode: bool, args: u64) -> Result<String, u32> {
-    let mut out = String::new();
-    let mut chars = template.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '%' { out.push(ch); continue; }
-        match chars.next().ok_or(87u32)? {
-            '0' => break,
-            'n' => out.push_str("\r\n"),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'b' => out.push(' '),
-            digit @ '1'..='9' => {
-                if args == 0 { return Err(87); }
-                let mut index = digit as u64 - '0' as u64;
-                if let Some(second) = chars.next_if(char::is_ascii_digit) {
-                    index = index * 10 + second as u64 - '0' as u64;
+fn format_message(unicode: bool, flags: u32, src: u64, id: u32, dst: u64, size: u32, args: u64) -> u32 {
+    if dst == 0 { return fail(87); }
+    let allocate = flags & 0x100 != 0;
+    if allocate { put(dst, 0u64); }
+    let template = if flags & 0x400 != 0 {
+        let Some(s) = (if unicode { wide(src) } else { ansi(src) }) else { return fail(87) };
+        s
+    } else { String::new() };
+    let mut words = Vec::new();
+    let mut strings = Vec::new();
+    let mut data = Vec::new();
+    loop {
+        let r = wfs::wfs_format_message(unicode, flags, id, size, template.as_bytes(), &words, &strings, &mut data);
+        match r.error {
+            87 if args != 0 && (1..=99).contains(&r.aux) => {
+                let at = (r.aux as usize - 1) * 8;
+                if words.len() <= at {
+                    let old = words.len();
+                    words.resize(at + 8, 0);
+                    if !read_bytes(args.wrapping_add(old as u64), &mut words[old..]) { return fail(87); }
                 }
-                let arg = get::<u64>(args.checked_add((index - 1) * 8).ok_or(87u32)?).ok_or(87u32)?;
-                let mut spec = String::new();
-                if chars.next_if_eq(&'!').is_some() {
-                    loop {
-                        let c = chars.next().ok_or(87u32)?;
-                        if c == '!' { break; }
-                        spec.push(c);
-                    }
+                if r.flags != 0 {
+                    let Some(addr) = get::<u64>(args.wrapping_add(at as u64)) else { return fail(87) };
+                    let Some(s) = (if r.flags == 2 { wide(addr) } else { ansi(addr) }) else { return fail(87) };
+                    words[at..at + 8].copy_from_slice(&(strings.len() as u64).to_le_bytes());
+                    strings.extend_from_slice(s.as_bytes());
+                    strings.push(0);
                 }
-                let value = match spec.as_str() {
-                    "d" | "i" | "ld" => format!("{}", arg as i32),
-                    "u" | "lu" => format!("{}", arg as u32),
-                    "x" => format!("{:x}", arg as u32),
-                    "X" => format!("{:X}", arg as u32),
-                    "" | "s" | "S" | "hs" | "ls" | "ws" => {
-                        let utf16 = match spec.as_str() {
-                            "ls" | "ws" => true, "hs" => false, "S" => !unicode, _ => unicode,
-                        };
-                        (if utf16 { wide(arg) } else { ansi(arg) }).ok_or(87u32)?
-                    }
-                    _ => return Err(87),
-                };
-                out.push_str(&value);
-                if out.len() > 131072 { return Err(234); }
             }
-            other => out.push(other),
+            122 if data.is_empty() && (allocate || r.value <= u64::from(size)) => {
+                data.resize(r.aux as usize, 0);
+            }
+            0 => {
+                if allocate {
+                    let p = alloc_copy(&data);
+                    if p == 0 { return fail(8); }
+                    put(dst, p);
+                } else { copy(dst, &data); }
+                return r.value as u32;
+            }
+            e => return fail(e),
         }
     }
-    Ok(out)
 }
-
-fn format_message(unicode: bool, flags: u32, src: u64, id: u32, dst: u64, size: u32, args: u64) -> u32 {
-    let allocate = flags & 0x100 != 0;
-    if dst == 0 { return fail(87); }
-    if allocate { put(dst, 0u64); }
-    let text = if flags & 0x400 != 0 {
-        if flags & 0x1800 != 0 { return fail(87); }
-        let Some(template) = (if unicode { wide(src) } else { ansi(src) }) else { return fail(87) };
-        if flags & 0x200 != 0 { template } else {
-            match message_string(&template, unicode, args) {
-                Ok(text) => text, Err(e) => return fail(e),
-            }
-        }
-    } else if flags & 0x1000 != 0 {
-        let Some(msg) = system_message(id) else { return fail(317) };
-        if flags & 0xff == 0 { format!("{msg}\r\n") } else { String::from(msg) }
-    } else { return fail(87); };
-    let units = if unicode { text.encode_utf16().count() } else { text.len() };
-    let width = if unicode { 2 } else { 1 };
-    if (units + 1) * width > 65536 { return fail(234); }
-    let count = units as u32 + 1;
-    let buf = if allocate {
-        let cap = size.max(count) as usize;
-        if cap * width > 65536 { return fail(234); }
-        let ptr = rt::alloc(cap * width, false);
-        if ptr == 0 { return fail(8); }
-        put(dst, ptr);
-        ptr
-    } else {
-        if size < count { return fail(122); }
-        dst
-    };
-    if unicode { write_text(&text, buf, count); } else { write_ansi(&text, buf, count); }
-    count - 1
+fn io_result(write: bool, len: u32, result: Result<u32, u32>, io: u64, event: u64) -> i32 {
+    let r = completion_status(write, len, result.unwrap_or(0), result.err().unwrap_or(0), io);
+    if r.error != 0 { return fs::wfs_nt_status(r.error).value as i32; }
+    if event != 0 { rt::set_event(event); }
+    r.aux as i32
 }
 
 win64_fn! {
@@ -1138,6 +882,7 @@ pub(crate) fn FindCloseChangeNotification(handle: u64) -> u32 {
         let mut watches = WATCHES.lock();
         let Some(pos) = watches.iter().position(|w| w.handle == handle && w.request.is_none()) else { return fail(6) };
         watches.swap_remove(pos);
+        fs::wfs_watch_close(SHARED, handle);
         drop(watches);
         if rt::close_handle(handle) { 1 } else { fail(6) }
     })
@@ -1155,204 +900,93 @@ pub(crate) fn FormatMessageA(flags: u32, src: u64, id: u32, _lang: u32, dst: u64
 
 pub(crate) fn GetLogicalProcessorInformation(buf: u64, len_ptr: u64) -> u32 {
     let Some(cap) = get::<u32>(len_ptr) else { return fail(87) };
-    let n = cpu_count().min(64);
-    let required = ((4 * n + 3) * 32) as u32;
-    put(len_ptr, required);
-    if buf == 0 || cap < required { return fail(122); }
-
-    let mut dst = buf;
-    let mut emit = |record| {
-        put(dst, record);
-        dst += 32;
-    };
-    let all = cpu_mask(n);
-    for i in 0..n { emit(topology_record(1 << i, 0)); }
-    emit(topology_record(all, 1));
-    for i in 0..n {
-        let mask = 1 << i;
-        emit(cache(mask, 1, 8, 32 << 10, 2));
-        emit(cache(mask, 1, 8, 32 << 10, 1));
-        emit(cache(mask, 2, 16, 2 << 20, 0));
-    }
-    emit(cache(all, 3, 12, 24 << 20, 0));
-    emit(topology_record(all, 3));
-    1
+    sized_record(buf, cap, len_ptr, |out| wfs::wfs_logical_processors(cpu_count() as u32, out))
 }
 
 pub(crate) fn GetCurrentProcessorNumber() -> u32 {
-    rt::cpu_index_fast().unwrap_or_else(|| kernel(|_| rt::cpu_index()))
+    let index = rt::cpu_index_fast().unwrap_or_else(|| kernel(|_| rt::cpu_index()));
+    fs::wfs_processor_number(index).value as u32
 }
 
 pub(crate) fn GetFileInformationByHandle(handle: u64, info: u64) -> u32 {
-    if info == 0 { return fail(87); }
-    kernel(|_| {
-        let Some(file) = FileInfo::lookup(handle) else { return Err(6) };
-        let [created, accessed, modified, _] = file.times();
-        let index = file.path.as_deref().map_or(handle as u32, |path| {
-            path.bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193))
-        });
-        put(info, file.attrs);
-        put(info + 4, [created, accessed, modified]);
-        put(info + 28, [0x414c_554d, (file.bytes >> 32) as u32, file.bytes as u32, 1, 0, index]);
-        Ok(1)
-    }).unwrap_or_else(fail)
+    file_info(handle, 100, info, 52)
 }
 
 pub(crate) fn GetFileInformationByHandleEx(handle: u64, class: u32, info: u64, size: u32) -> u32 {
-    if info == 0 { return fail(87); }
-    kernel(|_| {
-        let Some(file) = FileInfo::lookup(handle) else { return Err(6) };
-        match class {
-            0 if size >= 40 => {
-                put(info, file.times());
-                put(info + 32, [file.attrs, 0]);
+    if class >= 100 { return fail(50); }
+    file_info(handle, class, info, size)
+}
+
+pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, size: u32) -> u32 {
+    if info == 0 || size == 0 { return fail(87); }
+    kernel(|teb| {
+        let (src, attrs, _) = rt::file_handle_info(handle).ok_or(6u32)?;
+        let rename = matches!(class, FILE_RENAME_INFO | FILE_RENAME_INFO_EX);
+        let n = match class {
+            3 | 22 if size >= 20 => {
+                let name = get::<u32>(info + 16).ok_or(87u32)?;
+                if name > 65536 || name > size - 20 { return Err(87); }
+                20 + name
             }
-            1 if size >= 24 => {
-                put(info, [file.bytes.saturating_add(4095) & !4095, file.bytes]);
-                put(info + 16, 1u32);
-                put(info + 20, [0, u8::from(file.attrs & 16 != 0), 0, 0]);
-            }
-            2 => {
-                let Some(path) = file.path else { return Err(6) };
-                let name = path.replace('/', "\\");
-                let relative = name.strip_prefix("C:").or_else(|| name.strip_prefix("c:")).unwrap_or(&name);
-                let units: Vec<u16> = core::iter::once(b'\\' as u16)
-                    .chain(relative.trim_start_matches('\\').encode_utf16()).collect();
-                let bytes = units.len() * 2;
-                if (size as usize) < 4 + bytes { return Err(234); }
-                put(info, bytes as u32);
-                copy(info + 4, &units);
-            }
-            9 if size >= 8 => { put(info, [file.attrs, 0]); }
-            0 | 1 | 9 => return Err(122),
-            _ => return Err(50),
+            0 => 40, 4 => 1, 5 | 6 => 8, 13 | 21 => 4, _ => 1,
+        };
+        let mut bytes = vec![0; n.min(size) as usize];
+        if !read_bytes(info, &mut bytes) { return Err(87); }
+        if rename { return rename_file(teb, handle, &src, attrs, bytes, class == FILE_RENAME_INFO_EX); }
+        let id = file_id(handle, &src, attrs)?;
+        let value = checked(wfs::wfs_set_info(SHARED, id, class, &bytes))?;
+        if matches!(class, FILE_ALLOCATION_INFO | FILE_END_OF_FILE_INFO) {
+            rt::resize_file(handle, value)?;
+            notify_file_write(handle);
         }
         Ok(1)
     }).unwrap_or_else(fail)
 }
 
-pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, size: u32) -> u32 {
-    if info == 0 || size == 0 {
-        return fail(ERROR_INVALID_PARAMETER);
-    }
-    kernel(|teb| {
-        let Some(src_path) = rt::file_path(handle) else {
-            return Err(ERROR_INVALID_HANDLE);
-        };
-        match class {
-            FILE_BASIC_INFO => {
-                if size < 40 || get::<[u8; 40]>(info).is_none() {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                Ok(1)
-            }
-            FILE_RENAME_INFO | FILE_RENAME_INFO_EX => {
-                let req = parse_rename_info(info, size, class == FILE_RENAME_INFO_EX)?;
-                let root_path = if req.root_dir != 0 {
-                    Some(rt::file_path(req.root_dir).ok_or(ERROR_INVALID_HANDLE)?)
-                } else {
-                    None
-                };
-                let cwd = rt::current_dir();
-                let dst_path =
-                    resolve_rename_destination(&src_path, root_path.as_deref(), &req.file_name, &cwd);
-                if canonical_lock_key(&src_path) == canonical_lock_key(&dst_path) {
-                    return Ok(1);
-                }
-                if rt::move_file(teb, &src_path, &dst_path, req.replace_if_exists) != 0 {
-                    update_lock_keys_on_rename(&src_path, &dst_path);
-                    rt::update_file_path(handle, &dst_path);
-                    return Ok(1);
-                }
-                if req.replace_if_exists
-                    && rt::copy_file(teb, &src_path, &dst_path, false) != 0
-                    && rt::delete_file(teb, &src_path) != 0
-                {
-                    update_lock_keys_on_rename(&src_path, &dst_path);
-                    rt::update_file_path(handle, &dst_path);
-                    return Ok(1);
-                }
-                // rt::move_file / rt::copy_file already set the Win32 last error.
-                Ok(0)
-            }
-            FILE_DISPOSITION_INFO => {
-                let delete = get::<u8>(info).ok_or(ERROR_INVALID_PARAMETER)? != 0;
-                let mut pending = DELETE_ON_CLOSE.lock();
-                if delete {
-                    pending.insert(handle);
-                } else {
-                    pending.remove(&handle);
-                }
-                DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
-                Ok(1)
-            }
-            FILE_DISPOSITION_INFO_EX => {
-                if size < 4 {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                let flags = get::<u32>(info).ok_or(ERROR_INVALID_PARAMETER)?;
-                let delete = (flags & 1) != 0;
-                let mut pending = DELETE_ON_CLOSE.lock();
-                if delete {
-                    pending.insert(handle);
-                } else {
-                    pending.remove(&handle);
-                }
-                DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
-                Ok(1)
-            }
-            FILE_ALLOCATION_INFO | FILE_END_OF_FILE_INFO => {
-                if size < 8 {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                let new_len = get::<i64>(info).ok_or(ERROR_INVALID_PARAMETER)?;
-                if new_len < 0 {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                rt::resize_file(handle, new_len as u64)?;
-                notify_file_write(handle);
-                Ok(1)
-            }
-            FILE_IO_PRIORITY_HINT_INFO => {
-                if size < 4 || get::<u32>(info).is_none() {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                Ok(1)
-            }
-            _ => Err(ERROR_NOT_SUPPORTED),
-        }
-    })
-    .unwrap_or_else(fail)
-}
-
 pub(crate) fn GetFileTime(handle: u64, created: u64, accessed: u64, written: u64) -> u32 {
-    let Some([birth, access, write, _]) = kernel(|_| FileInfo::lookup(handle).map(|file| file.times())) else {
-        return fail(6);
-    };
-    put(created, birth);
-    put(accessed, access);
-    put(written, write);
-    1
+    kernel(|_| {
+        let id = snapshot(handle)?;
+        let mut times = [0; 24];
+        let r = wfs::wfs_file_info(SHARED, id, 102, &mut times);
+        fs::wfs_close(SHARED, id, true);
+        checked(r)?;
+        for (addr, field) in [created, accessed, written].into_iter().zip(times.chunks_exact(8)) {
+            copy(addr, field);
+        }
+        Ok(1)
+    }).unwrap_or_else(fail)
 }
 
 pub(crate) fn SetFileTime(handle: u64, _created: u64, _accessed: u64, _written: u64) -> u32 {
-    if valid_file(handle) { 1 } else { fail(6) }
+    kernel(|_| {
+        let id = snapshot(handle)?;
+        let times = [_created, _accessed, _written].map(|ptr| get::<u64>(ptr).unwrap_or(0));
+        let result = set_basic_info(id, times, 0);
+        fs::wfs_close(SHARED, id, true);
+        result
+    }).unwrap_or_else(fail)
 }
 
 pub(crate) fn SetFileAttributesW(path: u64, _attrs: u32) -> u32 {
-    if kernel(|_| wide(path).is_some()) { 1 } else { fail(87) }
+    kernel(|_| {
+        let path = wide(path).ok_or(87u32)?;
+        let id = open_file(SHARED, &path, WfsMeta::default())?;
+        let result = set_basic_info(id, [0; 3], _attrs);
+        fs::wfs_close(SHARED, id, true);
+        result
+    }).unwrap_or_else(fail)
 }
 
 pub(crate) fn LockFile(handle: u64, off_lo: u32, off_hi: u32, len_lo: u32, len_hi: u32) -> u32 {
     let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
     let len = u64::from(len_lo) | (u64::from(len_hi) << 32);
-    lock_file_range(handle, start, len, true, true)
+    lock_range(handle, start, len, 3, false)
 }
 
 pub(crate) fn UnlockFile(handle: u64, off_lo: u32, off_hi: u32, len_lo: u32, len_hi: u32) -> u32 {
     let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
     let len = u64::from(len_lo) | (u64::from(len_hi) << 32);
-    unlock_file_range(handle, start, len)
+    lock_range(handle, start, len, 0, true)
 }
 
 pub(crate) fn LockFileEx(
@@ -1372,9 +1006,7 @@ pub(crate) fn LockFileEx(
     };
     let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
     let len = u64::from(low) | (u64::from(high) << 32);
-    let exclusive = (flags & LOCKFILE_EXCLUSIVE_LOCK) != 0;
-    let fail_immediately = (flags & LOCKFILE_FAIL_IMMEDIATELY) != 0;
-    lock_file_range(handle, start, len, exclusive, fail_immediately)
+    lock_range(handle, start, len, flags, false)
 }
 
 pub(crate) fn UnlockFileEx(
@@ -1393,7 +1025,7 @@ pub(crate) fn UnlockFileEx(
     };
     let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
     let len = u64::from(low) | (u64::from(high) << 32);
-    unlock_file_range(handle, start, len)
+    lock_range(handle, start, len, 0, true)
 }
 
 pub(crate) fn SetHandleInformation(handle: u64, mask: u32, flags: u32) -> u32 {
@@ -1403,70 +1035,40 @@ pub(crate) fn SetHandleInformation(handle: u64, mask: u32, flags: u32) -> u32 {
     if let Some(result) = kernel(|_| rt::set_mapping_flags(handle, mask, flags)) {
         return result.map(|_| 1).unwrap_or_else(fail);
     }
-    if handle == 0 || handle == u64::MAX { fail(6) } else { 1 }
-}
-
-pub(crate) fn SetCurrentDirectoryW(path: u64) -> u32 {
+    if handle == 0 || handle == u64::MAX { return fail(6); }
     kernel(|_| {
-        let Some(path) = wide(path).filter(|p| !p.is_empty()) else { return Err(87) };
-        rt::set_current_dir(path);
+        let Some((path, attrs, _)) = rt::file_handle_info(handle) else { return Ok(1) };
+        let id = file_id(handle, &path, attrs)?;
+        checked(fs::wfs_flags(SHARED, id, mask, flags))?;
         Ok(1)
     }).unwrap_or_else(fail)
 }
 
-pub(crate) fn GetWindowsDirectoryA(buf: u64, size: u32) -> u32 {
-    if buf == 0 || size < 11 { return 11; }
-    write_ansi(WINDOWS, buf, size) - 1
-}
-
-pub(crate) fn GetWindowsDirectoryW(buf: u64, size: u32) -> u32 {
-    if buf == 0 || size < 11 { return 11; }
-    write_text(WINDOWS, buf, size) - 1
-}
-
-pub(crate) fn ExpandEnvironmentStringsA(src: u64, dst: u64, size: u32) -> u32 {
+pub(crate) fn SetCurrentDirectoryW(path: u64) -> u32 {
     kernel(|_| {
-        let Some(source) = ansi(src) else { return Err(87) };
-        let vars = rt::env_map();
-        let mut text = String::new();
-        let mut tail = source.as_str();
-        while let Some((prefix, token)) = tail.split_once('%') {
-            text.push_str(prefix);
-            let Some((key, rest)) = token.split_once('%') else {
-                text.push('%');
-                tail = token;
-                break;
-            };
-            if let Some((_, value)) = vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                text.push_str(value);
-            } else {
-                text.push('%');
-                text.push_str(key);
-                text.push('%');
-            }
-            tail = rest;
-        }
-        text.push_str(tail);
-        write_ansi(&text, dst, size);
-        Ok(text.len() as u32 + 1)
+        let path = wide(path).filter(|s| !s.is_empty()).ok_or(87u32)?;
+        let pid = rt::pid();
+        let (mut bytes, r) = output(1, |out| wfs::wfs_full_path(pid, path.as_bytes(), false, out))?;
+        bytes.truncate(r.value as usize);
+        let path = String::from_utf8(bytes).map_err(|_| 87u32)?;
+        Ok(u32::from(rt::set_current_dir(path)))
     }).unwrap_or_else(fail)
 }
 
+pub(crate) fn GetWindowsDirectoryA(buf: u64, size: u32) -> u32 {
+    text_result(buf, size, false, |out| wfs::wfs_windows_directory(false, out))
+}
+
+pub(crate) fn GetWindowsDirectoryW(buf: u64, size: u32) -> u32 {
+    text_result(buf, size, true, |out| wfs::wfs_windows_directory(true, out))
+}
+
+pub(crate) fn ExpandEnvironmentStringsA(src: u64, dst: u64, size: u32) -> u32 {
+    expand_environment(src, dst, size, false)
+}
+
 pub(crate) fn GetEnvironmentStrings() -> u64 {
-    kernel(|_| {
-        let mut bytes = Vec::new();
-        for (key, value) in rt::env_map() {
-            bytes.extend_from_slice(key.as_bytes());
-            bytes.push(b'=');
-            bytes.extend_from_slice(value.as_bytes());
-            bytes.push(0);
-        }
-        if bytes.is_empty() { bytes.push(0); }
-        bytes.push(0);
-        let dst = rt::alloc(bytes.len(), false);
-        copy(dst, &bytes);
-        dst
-    })
+    environment_block(false)
 }
 
 pub(crate) fn FreeEnvironmentStringsA(ptr: u64) -> u32 { rt::free(ptr) as u32 }
@@ -1477,13 +1079,7 @@ pub(crate) fn QueryFullProcessImageNameA(process: u64, flags: u32, dst: u64, siz
 
 pub(crate) fn K32GetProcessMemoryInfo(_proc: u64, counters: u64, cb: u32) -> u32 {
     if counters == 0 || cb < 72 { return fail(122); }
-    let (used, reserved) = kernel(|_| {
-        let (free, reserved) = rt::memory_usage();
-        (ram_bytes().saturating_sub(free), reserved)
-    });
-    put(counters, [72u32, 0]);
-    put(counters + 8, [used, used, 0, 0, 0, 0, reserved, reserved]);
-    1
+    fixed::<72>(counters, |out| wfs::wfs_process_memory(machine(), out))
 }
 
 pub(crate) fn HeapSetInformation(_heap: u64, _class: u32, _info: u64, _len: usize) -> u32 { 1 }
@@ -1524,15 +1120,10 @@ pub(crate) fn TzSpecificLocalTimeToSystemTime(_tz: u64, local: u64, utc: u64) ->
 pub(crate) fn CreatePipe(read_out: u64, write_out: u64, _sec: u64, _size: u32) -> u32 {
     if read_out == 0 || write_out == 0 { return fail(87); }
     kernel(|_| {
-        let mut table = PIPES.lock();
-        let read = table.next;
-        let Some(next) = read.checked_add(2) else { return Err(8) };
-        table.next = next;
-        table.buffers.insert(read, VecDeque::new());
-        table.refs.insert(read, (1, 1));
-        PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
-        put(read_out, read);
-        put(write_out, read + 1);
+        let r = fs::wfs_pipe_create(start(SHARED)?);
+        checked(r)?;
+        put(read_out, r.value);
+        put(write_out, r.aux);
         Ok(1)
     }).unwrap_or_else(fail)
 }
@@ -1554,18 +1145,15 @@ pub(crate) fn PeekNamedPipe(pipe: u64, buf: u64, buf_size: u32, read_out: u64, a
             put(left_out, left.min(u32::MAX as usize) as u32);
             return Ok(1);
         }
-        let table = PIPES.lock();
-        if table.refs.get(&pipe).is_none_or(|&(r, _)| r == 0) {
-            return Err(6);
-        }
-        let Some(bytes) = table.buffers.get(&pipe) else { return Err(6) };
-        let count = if buf == 0 { 0 } else { bytes.len().min(buf_size as usize) };
-        let (front, back) = bytes.as_slices();
-        let first = front.len().min(count);
-        if first > 0 { copy(buf, &front[..first]); }
-        if count > first { copy(buf + first as u64, &back[..count - first]); }
-        put(read_out, count as u32);
-        put(avail_out, bytes.len().min(u32::MAX as usize) as u32);
+        let available = wfs::wfs_pipe_read(SHARED, pipe, true, &mut []);
+        checked(available)?;
+        let cap = if buf == 0 { 0 } else { available.aux.min(u64::from(buf_size)) as usize };
+        let mut data = vec![0; cap];
+        let r = wfs::wfs_pipe_read(SHARED, pipe, true, &mut data);
+        let n = checked(r)?;
+        copy(buf, &data[..n as usize]);
+        put(read_out, n as u32);
+        put(avail_out, r.aux.min(u64::from(u32::MAX)) as u32);
         put(left_out, 0u32);
         Ok(1)
     }).unwrap_or_else(fail)
@@ -1595,58 +1183,28 @@ pub(crate) fn GetTempFileNameW(
     unique: u32,
     out_buf: u64,
 ) -> u32 {
-    static TEMP_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
-    if path_name == 0 || out_buf == 0 {
-        return fail(ERROR_INVALID_PARAMETER);
-    }
+    if out_buf == 0 { return fail(87); }
     kernel(|teb| {
-        let Some(dir_raw) = wide(path_name) else {
-            return fail(ERROR_INVALID_PARAMETER);
-        };
-        let pfx_raw = wide(prefix).unwrap_or_default();
-        let pfx: String = pfx_raw.chars().take(3).collect();
-        let dir = dir_raw.trim_end_matches(['\\', '/']);
-        let id = if unique != 0 {
-            unique & 0xffff
-        } else {
-            let mut n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff;
-            if n == 0 {
-                n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff;
-            }
-            n.max(1)
-        };
-        let full = if dir.is_empty() {
-            format!(r"C:\tmp\{pfx}{id:04X}.tmp")
-        } else {
-            format!(r"{dir}\{pfx}{id:04X}.tmp")
-        };
-        if unique == 0 {
-            let _ = rt::ensure_directory(if dir.is_empty() { r"C:\tmp" } else { dir });
-            if !rt::create_empty_file(teb, &full) {
-                return 0;
-            }
+        let dir = wide(path_name).ok_or(87u32)?;
+        let prefix = wide(prefix).unwrap_or_default();
+        let pid = rt::pid();
+        let mut bytes = [0; 520];
+        let r = wfs::wfs_temp_file(pid, dir.as_bytes(), prefix.as_bytes(), unique, true, &mut bytes);
+        let n = checked(r)? as usize;
+        if r.flags & 1 != 0 {
+            let (path, _) = output(1, |out| wfs::wfs_decode(&bytes[..2*n], false, out))?;
+            let path = core::str::from_utf8(&path).map_err(|_| 87u32)?;
+            if let Some((base, _)) = path.rsplit_once('\\') { rt::ensure_directory(base); }
+            if !rt::create_empty_file(teb, path) { return Ok(0); }
         }
-        let units: Vec<u16> = full.encode_utf16().chain(core::iter::once(0)).collect();
-        copy(out_buf, &units);
+        copy(out_buf, &bytes[..2*(n+1)]);
         rt::error(0);
-        id
-    })
+        Ok(r.aux as u32)
+    }).unwrap_or_else(fail)
 }
 
 pub(crate) fn GetComputerNameExW(_name_type: u32, buf: u64, size_ptr: u64) -> u32 {
-    const NAME: &[u16] = &[b'A' as u16, b'L' as u16, b'U' as u16, b'M' as u16, b'I' as u16, b'N' as u16, b'O' as u16, b'S' as u16];
-    let Some(cap) = get::<u32>(size_ptr) else {
-        return fail(ERROR_INVALID_PARAMETER);
-    };
-    let needed = (NAME.len() + 1) as u32;
-    if buf == 0 || cap < needed {
-        put(size_ptr, needed);
-        return fail(234); // ERROR_MORE_DATA
-    }
-    copy(buf, NAME);
-    put(buf + (NAME.len() * 2) as u64, 0u16);
-    put(size_ptr, NAME.len() as u32);
-    1
+    name_result(buf, size_ptr, true, false, |out| wfs::wfs_computer_name(true, true, out))
 }
 
 pub(crate) fn lstrlenW(s: u64) -> i32 {
@@ -1679,11 +1237,10 @@ pub(crate) fn ReadFileEx(
     };
     match rt::read_file_raw(handle, buf, len, offset) {
         Ok(read) => {
-            let (error, status) = read_file_ex_completion_status(len, read);
-            put(overlapped, status);
-            put(overlapped + 8, u64::from(read));
+            let status = completion_status(false, len, read, 0, overlapped);
+            if status.error != 0 { return fail(status.error); }
             if completion_routine != 0 {
-                kernel(|_| queue_io_apc(rt::tid(), completion_routine, error, u64::from(read), overlapped));
+                kernel(|_| queue_io_apc(rt::tid(), completion_routine, status.flags, u64::from(read), overlapped));
             }
             rt::error(0);
             1
@@ -1708,27 +1265,15 @@ pub(crate) fn WriteFileEx(
     };
     match rt::write_file_raw(handle, buf, len, offset) {
         Ok(written) => {
-            put(overlapped, 0u64);
-            put(overlapped + 8, u64::from(written));
+            let status = completion_status(true, len, written, 0, overlapped);
+            if status.error != 0 { return fail(status.error); }
             if completion_routine != 0 {
-                kernel(|_| queue_io_apc(rt::tid(), completion_routine, 0, u64::from(written), overlapped));
+                kernel(|_| queue_io_apc(rt::tid(), completion_routine, status.flags, u64::from(written), overlapped));
             }
             rt::error(0);
             1
         }
         Err(err) => fail(err),
-    }
-}
-
-fn win32_error_to_ntstatus(err: u32) -> i32 {
-    match err {
-        0 => 0,
-        5 => -1073741790i32,   // STATUS_ACCESS_DENIED (0xC0000022)
-        6 => -1073741816i32,   // STATUS_INVALID_HANDLE (0xC0000008)
-        38 => -1073741807i32,  // STATUS_END_OF_FILE (0xC0000011)
-        87 => -1073741811i32,  // STATUS_INVALID_PARAMETER (0xC000000D)
-        109 => -1073741493i32, // STATUS_PIPE_BROKEN (0xC000014B)
-        _ => -1073741823i32,   // STATUS_UNSUCCESSFUL (0xC0000001)
     }
 }
 
@@ -1747,17 +1292,7 @@ pub(crate) fn NtReadFile(
         return -1073741811i32; // STATUS_INVALID_PARAMETER
     }
     let offset = get::<i64>(byte_offset_ptr).and_then(|v| (v >= 0).then_some(v as u64));
-    let (status, info) = match rt::read_file_raw(handle, buf, len, offset) {
-        Ok(0) if len > 0 => (-1073741807i32, 0u64), // STATUS_END_OF_FILE
-        Ok(n) => (0i32, u64::from(n)),
-        Err(err) => (win32_error_to_ntstatus(err), 0u64),
-    };
-    put(io_status_block, status as u32 as u64);
-    put(io_status_block + 8, info);
-    if event != 0 {
-        let _ = rt::set_event(event);
-    }
-    status
+    io_result(false, len, rt::read_file_raw(handle, buf, len, offset), io_status_block, event)
 }
 
 pub(crate) fn NtWriteFile(
@@ -1775,50 +1310,57 @@ pub(crate) fn NtWriteFile(
         return -1073741811i32; // STATUS_INVALID_PARAMETER
     }
     let offset = get::<i64>(byte_offset_ptr).and_then(|v| (v >= 0).then_some(v as u64));
-    let (status, info) = match rt::write_file_raw(handle, buf, len, offset) {
-        Ok(n) => (0i32, u64::from(n)),
-        Err(err) => (win32_error_to_ntstatus(err), 0u64),
-    };
-    put(io_status_block, status as u32 as u64);
-    put(io_status_block + 8, info);
-    if event != 0 {
-        let _ = rt::set_event(event);
-    }
-    status
+    io_result(true, len, rt::write_file_raw(handle, buf, len, offset), io_status_block, event)
 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use crate::win64_extended::cpu_mask;
 
     #[test]
     fn chromium_hosts_watch_accepts_signal_only_buffer_and_reports_overflow() {
         let mut word = 0x12345678u32;
         let ptr = &raw mut word as u64;
-        assert!(valid_change_buffer(ptr, 4));
-        assert!(!valid_change_buffer(ptr, 0));
-        assert!(!valid_change_buffer(ptr + 1, 4));
-        assert!(valid_filter(0x11f));
-        assert!(valid_filter(0x140));
-        assert!(!valid_filter(0x80));
-        let path = canonical_lock_key(HOSTS);
-        let name = relative_change(&canonical_lock_key(HOSTS_DIR), &path, true).unwrap();
-        assert_eq!(name, "hosts");
-        assert_eq!(write_change(ptr, 4, 3, name), 0);
+        for filter in [0x11f, 0x140] {
+            assert_eq!(fs::wfs_change_filter(filter, ptr, 4).error, 0);
+        }
+        for (f, addr, n) in [(1, ptr, 0), (1, ptr + 1, 4), (0x80, ptr, 4)] {
+            assert_eq!(fs::wfs_change_filter(f, addr, n).error, 87);
+        }
+        let path = hosts_path().unwrap();
+        let dir = path.rsplit_once('\\').unwrap().0;
+        let id = open_file(71, dir, WfsMeta { attrs: 16, ..WfsMeta::default() }).unwrap();
+        let req = WfsWatch { handle: id, filter: 1, subtree: true, over: ptr, buffer: ptr, len: 4, ..WfsWatch::default() };
+        assert_eq!(wfs::wfs_watch(71, req, &[]).error, 0);
+        assert!(wfs::wfs_notify(path.as_bytes(), 3, 1).value > 0);
+        let mut bytes = word.to_le_bytes();
+        assert_eq!(checked(wfs::wfs_poll(71, id, ptr, &mut bytes)), Ok(0));
+        word = u32::from_le_bytes(bytes);
+        fs::wfs_retire(71);
         assert_eq!(word, 0x12345678);
     }
 
     #[test]
     fn directory_changes_match_components_and_preserve_utf16_names() {
-        assert_eq!(relative_change("/etc", "/etc2/hosts", true), None);
-        assert_eq!(relative_change("/etc", "/etc/sub/hosts", false), None);
-        assert_eq!(relative_change("/etc", "/etc/sub/hosts", true), Some("sub/hosts"));
+        start(72).unwrap();
+        for subtree in [false, true] {
+            let req = WfsWatch { handle: 10, filter: 1, subtree, ..WfsWatch::default() };
+            assert_eq!(wfs::wfs_watch(72, req, b"/etc").error, 0);
+            wfs::wfs_notify(b"/etc2/hosts", 3, 1);
+            assert_eq!(wfs::wfs_poll(72, 10, 0, &mut []).error, 996);
+            wfs::wfs_notify(b"/etc/sub/hosts", 3, 1);
+            assert_eq!(wfs::wfs_poll(72, 10, 0, &mut []).error == 0, subtree);
+            fs::wfs_watch_close(72, 10);
+        }
+        fs::wfs_retire(72);
         let mut data = [0u32; 10];
         let ptr = data.as_mut_ptr() as u64;
-        assert_eq!(write_change(ptr, 12, 3, "Dir/名"), 0);
-        assert_eq!(write_change(ptr, 40, 3, "Dir/名"), 24);
+        let mut bytes = [0; 40];
+        assert_eq!(wfs::wfs_change_record(3, "Dir/名".as_bytes(), &mut bytes[..12]).value, 0);
+        assert_eq!(wfs::wfs_change_record(3, "Dir/名".as_bytes(), &mut bytes).value, 24);
+        copy(ptr, &bytes);
         assert_eq!(data[..3], [0, 3, 10]);
         assert_eq!(get::<[u16; 5]>(ptr + 12).unwrap(), [68, 105, 114, 92, 0x540d]);
     }
@@ -1832,9 +1374,11 @@ mod tests {
         assert_eq!(String::from_utf16(&buf[..msg.len()]).unwrap(), msg);
         assert_eq!(buf[msg.len()], 0);
         let args = [42u64];
-        assert_eq!(message_string("%1!u!%%%n%0end", false, args.as_ptr() as u64).unwrap(), "42%\r\n");
-        assert_eq!(system_message(0x80070005), system_message(5));
-        assert_eq!(system_message(0xffff), None);
+        assert_eq!(format_message(true, 0x1200, 0, 0x80070005, ptr, 32, 0), msg.len() as u32);
+        assert_eq!(format_message(true, 0x1200, 0, 0xffff, ptr, 32, 0), 0);
+        let mut text = [0; 16];
+        assert_eq!(FormatMessageA(0x400, c"%1!u!%%%n%0end".as_ptr() as u64, 0, 0, text.as_mut_ptr() as u64, 16, args.as_ptr() as u64), 5);
+        assert_eq!(&text[..6], b"42%\r\n\0");
     }
 
     #[test]
@@ -1956,8 +1500,9 @@ mod tests {
         );
         assert_eq!(write, read + 1);
         assert_eq!(PeekNamedPipe(write, 0, 0, 0, 0, 0), 0);
-        let key = (rt::pid(), read);
-        PIPES.lock().buffers.get_mut(&key).unwrap().extend(b"hello");
+        assert_eq!(pipe_duplicate(write), Some(write));
+        assert!(pipe_close(write));
+        assert_eq!(pipe_write(write, b"hello"), Some(Ok(5)));
         for _ in 0..2 {
             let mut out = [0u8; 2];
             let mut counts = [u32::MAX; 3];
@@ -1969,11 +1514,9 @@ mod tests {
             assert_eq!(out, *b"he");
             assert_eq!(counts, [2, 5, 0]);
         }
-        {
-            let mut table = PIPES.lock();
-            table.buffers.remove(&key);
-            PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
-        }
+        assert!(pipe_close(read));
+        assert_eq!(pipe_write(write, b"x"), Some(Err(109)));
+        assert!(pipe_close(write));
     }
 
     #[test]
@@ -2001,142 +1544,76 @@ mod tests {
         assert_eq!(pipe_read(read, &mut rest), Some(Err(109)));
         assert!(pipe_close(read));
         assert!(!is_pipe_handle(read));
-        assert!(!PIPES.lock().buffers.contains_key(&(rt::pid(), read)));
     }
 
     #[test]
     fn byte_range_locks_enforce_windows_shared_exclusive_and_overlap_rules() {
-        let mut locks = Vec::new();
-        let path_a = canonical_lock_key(r"C:\Data\test.db");
-        let path_b = canonical_lock_key("/data/other.db");
-        assert_eq!(path_a, "/data/test.db");
-        assert_eq!(canonical_lock_key("/DATA/TEST.DB/"), path_a);
-
-        // Two shared locks on overlapping ranges succeed (same and different handles).
-        assert_eq!(try_lock_range(&mut locks, &path_a, 10, 0, 100, false), Ok(()));
-        assert_eq!(try_lock_range(&mut locks, &path_a, 11, 50, 100, false), Ok(()));
-        assert_eq!(try_lock_range(&mut locks, &path_a, 10, 25, 25, false), Ok(()));
-
-        // Exclusive lock overlapping shared lock fails even for the same handle.
-        assert_eq!(
-            try_lock_range(&mut locks, &path_a, 10, 0, 10, true),
-            Err(ERROR_LOCK_VIOLATION)
-        );
-        assert_eq!(
-            try_lock_range(&mut locks, &path_a, 12, 149, 10, true),
-            Err(ERROR_LOCK_VIOLATION)
-        );
-
-        // Adjacent non-overlapping exclusive lock succeeds.
-        assert_eq!(try_lock_range(&mut locks, &path_a, 12, 150, 50, true), Ok(()));
-
-        // Shared or exclusive overlapping an existing exclusive lock fails.
-        assert_eq!(
-            try_lock_range(&mut locks, &path_a, 13, 199, 1, false),
-            Err(ERROR_LOCK_VIOLATION)
-        );
-        assert_eq!(
-            try_lock_range(&mut locks, &path_a, 12, 150, 1, true),
-            Err(ERROR_LOCK_VIOLATION)
-        );
-
-        // Different file path never conflicts.
-        assert_eq!(try_lock_range(&mut locks, &path_b, 20, 0, 200, true), Ok(()));
-
-        // High-offset u64::MAX range overlap uses u128 without overflow.
-        assert_eq!(
-            try_lock_range(&mut locks, &path_a, 14, u64::MAX - 10, 100, true),
-            Ok(())
-        );
-        assert_eq!(
-            try_lock_range(&mut locks, &path_a, 15, u64::MAX - 5, 20, false),
-            Err(ERROR_LOCK_VIOLATION)
-        );
-        // Zero-length range never conflicts.
-        assert_eq!(try_lock_range(&mut locks, &path_a, 15, 160, 0, true), Ok(()));
-
-        // Unlock requires exact (handle, start, len).
-        assert_eq!(unlock_range(&mut locks, 12, 150, 49), Err(ERROR_NOT_LOCKED));
-        assert_eq!(unlock_range(&mut locks, 13, 150, 50), Err(ERROR_NOT_LOCKED));
-        assert_eq!(unlock_range(&mut locks, 12, 150, 50), Ok(()));
-        assert_eq!(unlock_range(&mut locks, 12, 150, 50), Err(ERROR_NOT_LOCKED));
-
-        // After unlocking exclusive [150, 200), another handle can lock it.
-        assert_eq!(try_lock_range(&mut locks, &path_a, 13, 150, 50, true), Ok(()));
+        let a = r"C:\Data\test.db";
+        assert_eq!(canonical_lock_key(a).unwrap(), b"/data/test.db");
+        let handles = [a, "/DATA/TEST.DB/", a, a, a, a, "/data/other.db"]
+            .map(|path| open_file(73, path, WfsMeta::default()).unwrap());
+        let lock = |i: usize, start, len, exclusive| {
+            fs::wfs_lock(73, handles[i], start, len, exclusive).error
+        };
+        let unlock = |i: usize, len| fs::wfs_unlock(73, handles[i], 150, len).error;
+        assert_eq!(lock(0, 0, 100, false), 0);
+        assert_eq!(lock(1, 50, 100, false), 0);
+        assert_eq!(lock(0, 25, 25, false), 0);
+        assert_eq!(lock(0, 0, 10, true), 33);
+        assert_eq!(lock(2, 149, 10, true), 33);
+        assert_eq!(lock(2, 150, 50, true), 0);
+        assert_eq!(lock(3, 199, 1, false), 33);
+        assert_eq!(lock(2, 150, 1, true), 33);
+        assert_eq!(lock(6, 0, 200, true), 0);
+        assert_eq!(lock(4, u64::MAX - 10, 100, true), 0);
+        assert_eq!(lock(5, u64::MAX - 5, 20, false), 33);
+        assert_eq!(lock(5, 160, 0, true), 0);
+        assert_eq!(unlock(2, 49), 158);
+        assert_eq!(unlock(3, 50), 158);
+        assert_eq!(unlock(2, 50), 0);
+        assert_eq!(unlock(2, 50), 158);
+        assert_eq!(lock(3, 150, 50, true), 0);
+        fs::wfs_retire(73);
     }
 
     #[test]
     fn release_file_locks_and_delete_on_close_cleanup_handle_state() {
-        let h1 = 0x7010_0001u64;
-        let h2 = 0x7010_0002u64;
-        {
-            let mut guard = FILE_LOCKS.lock();
-            assert_eq!(try_lock_range(&mut guard, "/tmp/close_test_f", h1, 0, 64, true), Ok(()));
-            assert_eq!(try_lock_range(&mut guard, "/tmp/close_test_f", h2, 64, 64, true), Ok(()));
-            FILE_LOCKS_COUNT.store(guard.len(), Ordering::Release);
-        }
-
-        {
-            let mut pending = DELETE_ON_CLOSE.lock();
-            pending.insert(h1);
-            DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
-        }
-        on_file_handle_close(h1, "");
-        assert!(!DELETE_ON_CLOSE.lock().contains(&h1));
-
-        {
-            let locks = FILE_LOCKS.lock();
-            assert!(!locks.iter().any(|l| l.handle == h1));
-            assert!(locks.iter().any(|l| l.handle == h2));
-        }
-
-        release_file_locks(h2);
-        assert!(!FILE_LOCKS.lock().iter().any(|l| l.handle == h2));
+        let path = "/tmp/close_test_f";
+        let a = file_id(81, path, 128).unwrap();
+        let b = file_id(82, path, 128).unwrap();
+        assert_eq!(fs::wfs_lock(SHARED, a, 0, 64, true).error, 0);
+        assert_eq!(fs::wfs_lock(SHARED, b, 0, 64, true).error, 33);
+        assert_eq!(wfs::wfs_set_info(SHARED, a, 4, &[1]).error, 0);
+        assert!(close_file(81));
+        assert!(!close_file(81));
+        assert_eq!(fs::wfs_lock(SHARED, b, 0, 64, true).error, 0);
+        release_file_locks(82);
+        assert_eq!(fs::wfs_unlock(SHARED, b, 0, 64).error, 6);
+        assert_ne!(file_id(81, path, 128).unwrap(), a);
+        assert!(!close_file(81));
     }
 
     #[test]
     fn rename_info_parsing_and_destination_resolution_match_win32_layout() {
-        let target_wide: Vec<u16> = r"\??\C:\Work\next.dat".encode_utf16().collect();
-        let name_bytes = (target_wide.len() * 2) as u32;
-        let mut buf = vec![0u8; 20 + name_bytes as usize];
-        buf[0] = 1; // ReplaceIfExists = TRUE
-        buf[8..16].copy_from_slice(&0u64.to_le_bytes()); // RootDirectory = NULL
-        buf[16..20].copy_from_slice(&name_bytes.to_le_bytes());
-        for (i, unit) in target_wide.iter().enumerate() {
-            buf[20 + i * 2..20 + (i + 1) * 2].copy_from_slice(&unit.to_le_bytes());
-        }
-        let req = parse_rename_info(buf.as_ptr() as u64, buf.len() as u32, false).unwrap();
-        assert!(req.replace_if_exists);
-        assert_eq!(req.root_dir, 0);
-        assert_eq!(req.file_name, r"\??\C:\Work\next.dat");
-        assert_eq!(
-            resolve_rename_destination("/home/old.dat", None, &req.file_name, r"C:\App"),
-            r"C:\Work\next.dat"
-        );
-        assert_eq!(
-            resolve_rename_destination("/home/dir/old.dat", None, "new.dat", r"C:\App"),
-            "/home/dir/new.dat"
-        );
-        assert_eq!(
-            resolve_rename_destination("/home/dir/old.dat", Some("/mnt/sub"), "a/b.dat", r"C:\App"),
-            "/mnt/sub/a/b.dat"
-        );
-        assert_eq!(
-            resolve_rename_destination("/home/dir/old.dat", None, r"sub\c.dat", r"C:\App"),
-            r"C:\App\sub\c.dat"
-        );
-        // Undersized buffer rejected.
-        assert_eq!(
-            parse_rename_info(buf.as_ptr() as u64, 19, false).err(),
-            Some(ERROR_INVALID_PARAMETER)
-        );
-        // FileRenameInfoEx checks bit 0 of u32 Flags.
-        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
-        let req_ex = parse_rename_info(buf.as_ptr() as u64, buf.len() as u32, true).unwrap();
-        assert!(!req_ex.replace_if_exists);
-        buf[0..4].copy_from_slice(&3u32.to_le_bytes());
-        let req_ex2 = parse_rename_info(buf.as_ptr() as u64, buf.len() as u32, true).unwrap();
-        assert!(req_ex2.replace_if_exists);
+        let h = open_file(74, "/home/dir/old.dat", WfsMeta::default()).unwrap();
+        let root = open_file(74, "/mnt/sub", WfsMeta::default()).unwrap();
+        checked(wfs::wfs_set_current_dir(74, br"C:\App")).unwrap();
+        let plan = |name: &str, dir: u64, flags: u32, ex| {
+            let mut data = vec![0; 20];
+            data[..4].copy_from_slice(&flags.to_le_bytes());
+            data[8..16].copy_from_slice(&dir.to_le_bytes());
+            data.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+            let n = (data.len() - 20) as u32;
+            data[16..20].copy_from_slice(&n.to_le_bytes());
+            let (bytes, result) = output(1, |out| wfs::wfs_rename_plan(74, h, &data, ex, out)).unwrap();
+            (String::from_utf8(bytes).unwrap(), result.flags)
+        };
+        assert_eq!(plan(r"\??\C:\Work\next.dat", 0, 1, false), ("/Work/next.dat".into(), 1));
+        assert_eq!(plan("new.dat", 0, 2, true), ("/home/dir/new.dat".into(), 0));
+        assert_eq!(plan("a/b.dat", root, 3, true), ("/mnt/sub/a/b.dat".into(), 1));
+        assert_eq!(plan(r"sub\c.dat", 0, 0, false).0, "/App/sub/c.dat");
+        assert_eq!(wfs::wfs_rename_plan(74, h, &[0; 19], false, &mut []).error, 87);
+        fs::wfs_retire(74);
     }
 
     #[test]
@@ -2149,6 +1626,10 @@ mod tests {
 
     #[test]
     fn read_file_ex_eof_status_mapping() {
+        let read_file_ex_completion_status = |len, bytes| {
+            let r = completion_status(false, len, bytes, 0, 0);
+            (r.flags, r.aux)
+        };
         assert_eq!(read_file_ex_completion_status(4096, 4096), (0, 0));
         assert_eq!(read_file_ex_completion_status(0, 0), (0, 0));
         assert_eq!(read_file_ex_completion_status(4096, 0), (38, 0xc000_0011));

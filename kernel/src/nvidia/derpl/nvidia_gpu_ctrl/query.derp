@@ -1,0 +1,191 @@
+import wire.{ r, q, w, put, blank, zero, BOUNDS, ADDRESS, PACKET, LIMIT };
+import rpc.{ kind_ok };
+
+@repr(C)
+pub struct Answer { pub error: u32 = 0, pub value: u64 = 0, pub size: u64 = 0 }
+fn invalid() -> Answer ensures(result.error == BOUNDS) { return Answer { error: BOUNDS, ..default }; }
+fn vector(b: Slice[u8], engine: u32, stall: bool) -> Answer
+requires(b.len() == 2112)
+ensures(result.error != 0 || result.value < 256) {
+    let n = r(b, 0) as usize;
+    if n > 128 { return invalid(); }
+    var v = u32.MAX; var seen = false;
+    for i in 0usize..n {
+        let at = 4usize + i * 16;
+        if (r(b, at) & 65535) == engine {
+            if seen { return invalid(); }
+            seen = true; v = if stall { r(b, at + 8) } else { r(b, at + 12) };
+        }
+    }
+    if !seen || v >= 256 { return invalid(); }
+    var allowed = 0u64;
+    for i in 0usize..7usize {
+        let mask = q(b, 2056usize + i * 8);
+        if mask > 15 { return invalid(); }
+        if stall || i == 2 { allowed |= mask; }
+    }
+    if (allowed & (1u64 << ((v / 64) as u64))) == 0 { return invalid(); }
+    return Answer { value: v as u64, ..default };
+}
+
+// Fixed reply layouts. Class list uses the queried class, partner list the channel
+// class, and the interrupt table the engine (u64.MAX denotes the display stall vector).
+// VRAM takes a limit and minimum length. For masks use u64.MAX for GPC, else the GPC index.
+@export("C")
+pub fn nvctrl_query(b: Slice[u8], key: u64, requested: u64) -> Answer
+ensures(result.error != 0 || b.len() == 804 || b.len() == 144 || b.len() == 2112 || b.len() == 128 || b.len() == 24) {
+    if b.len() == 804 {
+        let n = r(b, 0) as usize;
+        if n > 200 || key > 0xffffffff { return invalid(); }
+        for i in 0usize..n { if (r(b, 4usize + i * 4) as u64) == key { return Answer { value: 1, ..default }; } }
+        return Answer { ..default };
+    }
+    if b.len() == 144 {
+        if r(b, 0) != 1 || (r(b, 4) as u64) != key || r(b, 8) != 0 { return Answer { error: PACKET, ..default }; }
+        let n = r(b, 12) as usize;
+        if n > 32 { return invalid(); }
+        var selected = 0u32;
+        for i in 0usize..n {
+            let e = r(b, 16usize + i * 4);
+            if ((e >= 9 && e <= 18) || (e >= 52 && e <= 61)) && (selected == 0 || e < selected) { selected = e; }
+        }
+        return Answer { value: selected as u64, ..default };
+    }
+    if b.len() == 2112 {
+        if key == u64.MAX { return vector(b, 2, true); }
+        if key > 65535 { return invalid(); }
+        return vector(b, key as u32, false);
+    }
+    if b.len() == 128 {
+        let size = q(b, 64); let offset = q(b, 80);
+        if (r(b, 24) & 0x1e000000) != 0x10000000 || requested == 0 || size < requested || offset == 0 || (offset & 4095) != 0 || offset > key || size > key - offset {
+            return Answer { error: ADDRESS, ..default };
+        }
+        return Answer { value: offset, size: size, ..default };
+    }
+    if b.len() == 24 {
+        let a = r(b, 16); let v = if key == u64.MAX { a } else { r(b, 20) };
+        if !blank(b[..16]) || v == 0 || (key != u64.MAX && key != (a as u64)) { return Answer { error: PACKET, ..default }; }
+        return Answer { value: v as u64, ..default };
+    }
+    return invalid();
+}
+
+@export("C")
+pub fn nvctrl_parameters(value: u64, alignment: u64, out: MutSlice[u8]) -> u32
+ensures(result != 0 || out.len() == 12 || out.len() == 128 || out.len() == 144 || out.len() == 528 || out.len() == 1028) {
+    if out.len() == 12 {
+        if value >= 8 { return PACKET; }
+        w(out, 0, 12); w(out, 4, 0); w(out, 8, value as u32);
+    } else if out.len() == 128 {
+        if value == 0 || (value & 4095) != 0 || alignment < 4096 || (alignment & (alignment - 1)) != 0 || value > LIMIT || alignment > LIMIT { return ADDRESS; }
+        zero(out); w(out, 0, 0x414c554d); w(out, 8, 256); w(out, 24, 0x10000000); w(out, 28, 4); put(out, 64, value); put(out, 72, alignment);
+    } else if out.len() == 144 {
+        if value > 0xffffffff { return BOUNDS; }
+        zero(out); w(out, 0, 1); w(out, 4, value as u32);
+    } else if out.len() == 528 {
+        zero(out); w(out, 0, 3); w(out, 4, 12); w(out, 12, 32); w(out, 20, 13);
+    } else if out.len() == 1028 {
+        zero(out); w(out, 0, 4); w(out, 4, 7); w(out, 12, 9); w(out, 20, 22); w(out, 28, 10);
+    } else { return BOUNDS; }
+    return 0;
+}
+
+@repr(C)
+pub struct Compression {
+    pub error: u32 = 0, pub mode: u32 = 0, pub flags: u32 = 0, pub page_size: u32 = 0, pub page_shift: u32 = 0,
+    pub ltc_count: u32 = 0, pub lts_per_ltc: u32 = 0, pub ram_type: u32 = 0, pub l2_cache_bytes: u64 = 0,
+}
+@export("C")
+pub fn nvctrl_compression(b: Slice[u8]) -> Compression
+ensures(result.error != 0 || (b.len() == 40 && result.ltc_count <= 256 && result.lts_per_ltc <= 256 && (result.page_size == 0 || (result.page_shift >= 12 && result.page_shift <= 30)))) {
+    if b.len() != 40 { return Compression { error: BOUNDS, ..default }; }
+    for i in 0usize..7usize { if b[i] > 1 { return Compression { error: PACKET, ..default }; } }
+    if b[16] > 1 { return Compression { error: PACKET, ..default }; }
+    let mode = (b[0] as u32) | ((b[1] as u32) << 1) | ((b[2] as u32) << 2);
+    let size = r(b, 20); let shift = r(b, 24);
+    if size == 0 {
+        if mode != 0 || shift != 0 { return Compression { error: PACKET, ..default }; }
+    } else if shift < 12 || shift > 30 || size != (1u32 << shift) { return Compression { error: PACKET, ..default }; }
+    let ltc = r(b, 32); let lts = r(b, 36);
+    if ltc > 256 || lts > 256 || (mode != 0 && (ltc == 0 || lts == 0)) { return Compression { error: PACKET, ..default }; }
+    let flags = (b[3] as u32) | ((b[4] as u32) << 1) | ((b[5] as u32) << 2) | ((b[6] as u32) << 3) | ((b[16] as u32) << 4);
+    return Compression { mode: mode, flags: flags, page_size: size, page_shift: shift, ltc_count: ltc, lts_per_ltc: lts, ram_type: r(b, 28), l2_cache_bytes: q(b, 8), ..default };
+}
+@export("C")
+pub fn nvctrl_layout(kind: u32, tile: u32) -> bool
+ensures(!result || (kind != 0 && tile <= 0x550)) {
+    return kind != 0 && kind_ok(kind) && (tile & ~0x770u32) == 0 && ((tile >> 4) & 7) <= 5 && (tile >> 8) <= 5;
+}
+
+@repr(C)
+pub struct Heap { pub error: u32 = 0, pub physical: u64 = 0, pub heap: u64 = 0, pub free: u64 = 0, pub mappable: u64 = 0 }
+@export("C")
+pub fn nvctrl_heap(b: Slice[u8]) -> Heap
+ensures(result.error != 0 || (result.heap != 0 && result.free <= result.heap && result.heap <= result.physical && result.mappable <= result.physical)) {
+    if b.len() != 1028 { return Heap { error: BOUNDS, ..default }; }
+    if r(b, 0) != 4 || r(b, 4) != 7 || r(b, 12) != 9 || r(b, 20) != 22 || r(b, 28) != 10 { return Heap { error: PACKET, ..default }; }
+    let p = (r(b, 8) as u64) * 1024; let h = (r(b, 16) as u64) * 1024; let f = (r(b, 24) as u64) * 1024; let m = (r(b, 32) as u64) * 1024;
+    if h == 0 || h > p || f > h || m > p { return Heap { error: PACKET, ..default }; }
+    return Heap { physical: p, heap: h, free: f, mappable: m, ..default };
+}
+
+// Class families follow R615 order: CE, 2D, 3D, M2MF, compute, FIFO.
+fn family(id: u32) -> usize ensures(result <= 6) {
+    if id == 0x85b5 || id == 0x90b5 || id == 0xa0b5 || id == 0xb0b5 || id == 0xc0b5 || id == 0xc1b5 || id == 0xc3b5 || id == 0xc5b5 || id == 0xc6b5 || id == 0xc7b5 || id == 0xc8b5 || id == 0xc9b5 || id == 0xcab5 { return 0; }
+    if id == 0x902d { return 1; }
+    if id == 0x9097 || id == 0x9197 || id == 0x9297 || id == 0xa097 || id == 0xa197 || id == 0xa297 || id == 0xb097 || id == 0xb197 || id == 0xc097 || id == 0xc197 || id == 0xc397 || id == 0xc597 || id == 0xc697 || id == 0xc797 || id == 0xc997 || id == 0xcb97 || id == 0xcd97 || id == 0xce97 { return 2; }
+    if id == 0xa040 || id == 0xa140 { return 3; }
+    if id == 0x85c0 || id == 0x90c0 || id == 0x91c0 || id == 0xa0c0 || id == 0xa1c0 || id == 0xb0c0 || id == 0xb1c0 || id == 0xc0c0 || id == 0xc1c0 || id == 0xc3c0 || id == 0xc5c0 || id == 0xc6c0 || id == 0xc7c0 || id == 0xc9c0 || id == 0xcbc0 || id == 0xcdc0 || id == 0xcec0 { return 4; }
+    if id == 0x826f || id == 0x866f || id == 0x906f || id == 0xa06f || id == 0xa16f || id == 0xa26f || id == 0xb06f || id == 0xc06f || id == 0xc36f || id == 0xc46f || id == 0xc56f || id == 0xc76f || id == 0xc86f || id == 0xc96f || id == 0xca6f { return 5; }
+    return 6;
+}
+
+@repr(C)
+pub struct Identity { pub error: u32 = 0, pub chipset: u32 = 0, pub device_id: u32 = 0, pub revision: u32 = 0, pub domain: u32 = 0, pub bus: u32 = 0, pub device: u32 = 0, pub function: u32 = 0 }
+@export("C")
+pub fn nvctrl_identity(boot0: u32, pci: u32, revision: u32, address: Slice[u32], b: Slice[u8], classes: MutSlice[u32]) -> Identity
+ensures(result.error != 0 || (result.chipset > 0 && result.chipset < 511 && result.device_id > 0 && result.device_id < 65535 && result.revision <= 255 && classes.len() == 6)) {
+    if address.len() != 4 || classes.len() != 6 { return Identity { error: BOUNDS, ..default }; }
+    if (pci & 65535) != 0x10de || (pci >> 16) == 0 || (pci >> 16) == 65535 || revision > 255 || address[0] > 65535 || address[1] > 255 || address[2] > 31 || address[3] > 7 { return Identity { error: PACKET, ..default }; }
+    if b.len() != 804 { return Identity { error: BOUNDS, ..default }; }
+    let count = r(b, 0) as usize;
+    if count > 200 { return Identity { error: BOUNDS, ..default }; }
+    let chipset = (boot0 >> 20) & 511;
+    if chipset == 0 || chipset == 511 { return Identity { error: PACKET, ..default }; }
+    var values = [0u32; 6];
+    for i in 0usize..count {
+        let id = r(b, 4usize + i * 4); let k = family(id);
+        if k < 6 && id > values[k] { values[k] = id; }
+    }
+    if values[2] == 0 || values[5] == 0 { return Identity { error: PACKET, ..default }; }
+    for i in 0usize..6usize { classes[i] = values[i]; }
+    return Identity { chipset: chipset, device_id: pci >> 16, revision: revision, domain: address[0], bus: address[1], device: address[2], function: address[3], ..default };
+}
+
+@repr(C)
+pub struct Topology { pub error: u32 = 0, pub sm: u32 = 0, pub tpc_count: u32 = 0, pub mp_per_tpc: u32 = 0, pub max_warps_per_mp: u32 = 0, pub gpc_count: u32 = 0 }
+@export("C")
+pub fn nvctrl_topology(name: Slice[u8], info: Slice[u8], mask: u32, masks: Slice[u32], out: MutSlice[u8]) -> Topology
+ensures(result.error != 0 || (result.sm >= 50 && result.sm <= 255 && mask != 0 && out.len() == 64 && result.mp_per_tpc > 0 && result.max_warps_per_mp > 0)) {
+    if name.len() != 68 || info.len() != 528 || masks.len() != 32 || out.len() != 64 { return Topology { error: BOUNDS, ..default }; }
+    if r(name, 0) != 0 || r(info, 0) != 3 || r(info, 4) != 12 || r(info, 12) != 32 || r(info, 20) != 13 { return Topology { error: PACKET, ..default }; }
+    let major = r(info, 8) >> 8; let minor = r(info, 8) & 255;
+    let mp = r(info, 16); let warps = r(info, 24);
+    if major < 5 || major > 25 || minor > 9 || major * 10 + minor > 255 || mp == 0 || mp > 255 || warps == 0 || warps > 255 || mask == 0 { return Topology { error: PACKET, ..default }; }
+    var tpcs = 0u32;
+    for i in 0usize..32usize {
+        if ((mask & (1u32 << (i as u32))) != 0) != (masks[i] != 0) || tpcs > 992 { return Topology { error: PACKET, ..default }; }
+        tpcs += count_ones(masks[i]) & 63;
+    }
+    for i in 0usize..64usize {
+        let ch = name[4usize + i];
+        if ch == 0 && i != 0 {
+            zero(out);
+            for j in 0usize..i { out[j] = name[4usize + j]; }
+            return Topology { sm: major * 10 + minor, tpc_count: tpcs, mp_per_tpc: mp, max_warps_per_mp: warps, gpc_count: count_ones(mask), ..default };
+        }
+        if ch < 32 || ch > 126 { return Topology { error: PACKET, ..default }; }
+    }
+    return Topology { error: PACKET, ..default };
+}

@@ -1,0 +1,420 @@
+import wire.{ WatResult, ok, pair, err, need, clear, copy, text, units, wide, read, put, word };
+import state.{ DIALOG, CLIP, WIDTH, create, lookup, drop_slot };
+import std.core.text.{ is_valid_utf8, slice_eq_ascii_ci, trim_unicode, ascii_to_lower };
+import com.{ matches_guid, nibble };
+
+fn folder(n: u32) -> Slice[u8] {
+    return match n {
+        0 => "C:\\home\\browser\\win64\\Desktop",
+        2 => "C:\\home\\browser\\win64\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
+        5 => "C:\\home\\browser\\win64\\Documents",
+        6 => "C:\\home\\browser\\win64\\Favorites",
+        7 => "C:\\home\\browser\\win64\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+        8 => "C:\\home\\browser\\win64\\AppData\\Roaming\\Microsoft\\Windows\\Recent",
+        11 => "C:\\home\\browser\\win64\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu",
+        13 => "C:\\home\\browser\\win64\\Music",
+        14 => "C:\\home\\browser\\win64\\Videos",
+        16 => "C:\\home\\browser\\win64\\Desktop",
+        20 => "C:\\Windows\\Fonts",
+        21 => "C:\\home\\browser\\win64\\AppData\\Roaming\\Microsoft\\Windows\\Templates",
+        25 => "C:\\Users\\Public\\Desktop",
+        26 => "C:\\home\\browser\\win64\\AppData\\Roaming",
+        28 => "C:\\home\\browser\\win64\\AppData\\Local",
+        35 => "C:\\ProgramData",
+        36 => "C:\\Windows",
+        37 => "C:\\Windows\\System32",
+        38 => "C:\\Program Files",
+        39 => "C:\\home\\browser\\win64\\Pictures",
+        40 => "C:\\home\\browser\\win64",
+        41 => "C:\\Windows\\SysWOW64",
+        42 => "C:\\Program Files (x86)",
+        43 => "C:\\Program Files\\Common Files",
+        44 => "C:\\Program Files (x86)\\Common Files",
+        46 => "C:\\Users\\Public\\Documents",
+        256 => "C:\\home\\browser\\win64\\Saved Games",
+        257 => "C:\\home\\browser\\win64\\AppData\\LocalLow",
+        258 => "C:\\home\\browser\\win64\\Downloads",
+        259 => "C:\\Users\\Public",
+        _ => ""
+    };
+}
+fn folder_id(g: Slice[u8]) -> u32 {
+    if matches_guid(g, "b4bfcc3a-db2c-424c-b029-7fe99a87c641") { return 0; }
+    if matches_guid(g, "fdd39ad0-238f-46af-adb4-6c85480369c7") { return 5; }
+    if matches_guid(g, "1777f761-68ad-4d8a-87bd-30b759fa33dd") { return 6; }
+    if matches_guid(g, "4bd8d571-6d19-48d3-be97-422220080e43") { return 13; }
+    if matches_guid(g, "18989b1d-99b5-455b-841c-ab7c74e4ddfc") { return 14; }
+    if matches_guid(g, "fd228cb7-ae11-4ae3-864c-16f3910ab8fe") { return 20; }
+    if matches_guid(g, "c4aa340d-f20f-4863-afef-f87ef2e6ba25") { return 25; }
+    if matches_guid(g, "3eb685db-65f9-4cf6-a03a-e3ef65729f3d") { return 26; }
+    if matches_guid(g, "f1b32785-6fba-4fcf-9d55-7b8e7f157091") { return 28; }
+    if matches_guid(g, "62ab5d82-fdc1-4dc3-a9dd-070d1d495d97") { return 35; }
+    if matches_guid(g, "f38bf404-1d43-42f2-9305-67de0b28fc23") { return 36; }
+    if matches_guid(g, "1ac14e77-02e7-4e5d-b744-2eb1ae5198b7") { return 37; }
+    if matches_guid(g, "905e63b6-c1bf-494e-b29c-65b732d3d21a") || matches_guid(g, "6d809377-6af0-444b-8957-a3773f02200e") { return 38; }
+    if matches_guid(g, "33e28130-4e1e-4676-835a-98395c3bc3bb") { return 39; }
+    if matches_guid(g, "5e6c858f-0e22-4760-9afe-ea3317b67173") { return 40; }
+    if matches_guid(g, "d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27") { return 41; }
+    if matches_guid(g, "7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e") { return 42; }
+    if matches_guid(g, "f7f1ed05-9f6d-47a2-aaae-29d317c6f066") { return 43; }
+    if matches_guid(g, "de974d24-d9c6-4d3e-bf91-f4455120b917") { return 44; }
+    if matches_guid(g, "ed4824af-dce4-45a8-81e2-fc7965083634") { return 46; }
+    if matches_guid(g, "4c5c32ff-bb9d-43b0-b5b4-2d72e54eaaa4") { return 256; }
+    if matches_guid(g, "a520a1a4-1780-4ff6-bd18-167343c5af16") { return 257; }
+    if matches_guid(g, "374de290-123f-4565-9164-39c4925e467b") { return 258; }
+    if matches_guid(g, "dfdf76a2-c82a-4d63-906a-5644ac457385") { return 259; }
+    return 0xffffffff;
+}
+@export("C")
+pub fn wat_known_folder(g: Slice[u8], csidl: u32, w: bool, out: MutSlice[u8]) -> WatResult {
+    let n = if g.len() == 0 { csidl & 255 } else { folder_id(g) };
+    let s = folder(n);
+    if s.len() == 0 { return err(0x80070057); }
+    return text(s, w, out);
+}
+fn slash(c: u8) -> bool { return c == 92 || c == '/'; }
+fn starts(s: Slice[u8], head: Slice[u8]) -> bool {
+    return s.len() >= head.len() && slice_eq_ascii_ci(s[..head.len()], head);
+}
+fn root(s: Slice[u8]) -> usize {
+    var p = 0usize;
+    let unc = starts(s, "\\\\?\\UNC\\");
+    if starts(s, "\\\\?\\") || starts(s, "\\??\\") { p = 4; }
+    if s.len() >= p + 2 && s[p + 1] == ':' {
+        if s.len() > p + 2 && slash(s[p + 2]) { return p + 3; }
+        return p + 2;
+    }
+    if unc { p = 8; }
+    else if s.len() >= 2 && slash(s[0]) && slash(s[1]) { p = 2; }
+    else { return if s.len() != 0 && slash(s[0]) { 1usize } else { 0usize }; }
+    for j in 0usize..2usize {
+        while p < s.len() && !slash(s[p]) { p += 1; }
+        if p < s.len() { p += 1; }
+    }
+    return p;
+}
+fn leaf(s: Slice[u8]) -> usize {
+    var p = 0usize;
+    for i in 0usize..s.len() {
+        if i + 1 < s.len() && (slash(s[i]) || s[i] == ':') { p = i + 1; }
+    }
+    return p;
+}
+fn extension(s: Slice[u8]) -> usize {
+    var p = s.len();
+    for i in 0usize..s.len() {
+        if s[i] == '.' { p = i; }
+        if s[i] == ' ' || slash(s[i]) || s[i] == ':' { p = s.len(); }
+    }
+    return p;
+}
+// Root, filename, extension, parent end, NT prefix, case-insensitive substring.
+// Return both byte and UTF-16 offsets so the shim can form a guest address.
+@export("C")
+pub fn wat_path_offset(s: Slice[u8], op: u32, needle: Slice[u8]) -> WatResult {
+    if !is_valid_utf8(s) { return err(1113); }
+    var p = root(s);
+    if op == 0 && p == 0 { return err(0x80070057); }
+    if op == 1 { p = leaf(s); }
+    if op == 2 { p = extension(s); }
+    if op == 3 {
+        var n = s.len();
+        while n > p && slash(s[n - 1]) { n -= 1; }
+        while n > p && !slash(s[n - 1]) { n -= 1; }
+        if n > p { n -= 1; }
+        p = n;
+    }
+    if op == 4 { p = if starts(s, "\\Device\\HarddiskVolume1") { 23usize } else if starts(s, "\\??\\") || starts(s, "\\\\?\\") { 4usize } else { 0usize }; }
+    if op == 5 {
+        p = 0;
+        while p < s.len() && !starts(s[p..], needle) { p += 1; }
+        if p == s.len() && needle.len() != 0 { return err(1168); }
+    }
+    if op > 5 { return err(87); }
+    return pair(p as u64, units(s[..p]) as u64);
+}
+// Join, append or canonicalize in caller scratch. Never traverse above a root.
+@export("C")
+pub fn wat_path(dir: Slice[u8], file: Slice[u8], op: u32, out: MutSlice[u8]) -> WatResult {
+    if op > 2 || !is_valid_utf8(dir) || !is_valid_utf8(file) { return err(87); }
+    var start = 0usize;
+    if op == 1 { while start < file.len() && slash(file[start]) { start += 1; } }
+    let base = if op != 1 && root(file) > 0 { "" } else { dir };
+    var p = base.len();
+    let sep = p != 0 && start < file.len() && !slash(base[p - 1]);
+    let cap = p + (file.len() - start) + (if sep { 2usize } else { 1usize });
+    if out.len() < cap { return need(cap, 122); }
+    copy(out, 0, base);
+    if sep { out[p] = 92; p += 1; }
+    copy(out, p, file[start..]); p = cap - 1;
+    if op == 2 {
+        let boundary = if base.len() == 0 { root(file) } else { root(base) };
+        for j in 0usize..p { if slash(out[j]) { out[j] = 92; } }
+        var i = boundary; var end = boundary;
+        while i < p {
+            if slash(out[i]) { i += 1; continue; }
+            let a = i;
+            while i < p && !slash(out[i]) { i += 1; }
+            if i - a == 1 && out[a] == '.' { continue; }
+            if i - a == 2 && out[a] == '.' && out[a + 1] == '.' {
+                if end > boundary {
+                    var q = end;
+                    while q > boundary && out[q - 1] != 92 { q -= 1; }
+                    if end - q != 2 || out[q] != '.' || out[q + 1] != '.' {
+                        end = if q > boundary { q - 1 } else { q }; continue;
+                    }
+                }
+                if boundary > 0 { continue; }
+            }
+            if end > boundary { out[end] = 92; end += 1; }
+            for j in a..i { out[end] = out[j]; end += 1; }
+        }
+        p = end;
+    }
+    out[p] = 0; return ok((p + 1) as u64);
+}
+fn next(s: Slice[u8], at: usize) -> usize {
+    var p = at + 1;
+    while p < s.len() && (s[p] & 192) == 128 { p += 1; }
+    return p;
+}
+fn glob(s: Slice[u8], pat: Slice[u8]) -> bool {
+    var i = 0usize; var p = 0usize; var retry = 0usize; var star = 0usize;
+    while i < s.len() {
+        if p < pat.len() && pat[p] == '*' { p += 1; star = p; retry = i; continue; }
+        if p < pat.len() && pat[p] == '?' { p += 1; i = next(s, i); continue; }
+        if p < pat.len() && ascii_to_lower(pat[p]) == ascii_to_lower(s[i]) { p += 1; i += 1; continue; }
+        if star == 0 { return false; }
+        retry = next(s, retry); i = retry; p = star;
+    }
+    while p < pat.len() && pat[p] == '*' { p += 1; }
+    return p == pat.len();
+}
+@export("C")
+pub fn wat_match_spec(s: Slice[u8], spec: Slice[u8]) -> bool {
+    if !is_valid_utf8(s) || !is_valid_utf8(spec) { return false; }
+    var a = 0usize;
+    for i in 0usize..spec.len() + 1 {
+        if i == spec.len() || spec[i] == ';' {
+            if glob(s, trim_unicode(spec[a..i])) { return true; }
+            a = i + 1;
+        }
+    }
+    return false;
+}
+@export("C")
+pub fn wat_url_kind(s: Slice[u8]) -> u32 {
+    if starts(s, "http://") { return 1; }
+    if starts(s, "https://") { return 2; }
+    if starts(s, "file:") { return 3; }
+    if starts(s, "mailto:") { return 4; }
+    if starts(s, "ftp://") { return 5; }
+    return 0;
+}
+fn plain(c: u8) -> bool {
+    let v = ascii_to_lower(c);
+    return (v >= 'a' && v <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':';
+}
+@export("C")
+pub fn wat_url_escape(s: Slice[u8], decode: bool, out: MutSlice[u8]) -> WatResult {
+    let hex = "0123456789ABCDEF";
+    var n = 0usize;
+    for pass in 0usize..2usize {
+        var p = 0usize; var i = 0usize;
+        while i < s.len() {
+            let c = s[i]; i += 1;
+            if decode && c == '%' {
+                if s.len() - i < 2 { return err(87); }
+                let hi = nibble(s[i]); let lo = nibble(s[i + 1]); i += 2;
+                if hi > 15 || lo > 15 || (hi == 0 && lo == 0) { return err(87); }
+                if pass != 0 { out[p] = hi * 16 + lo; }
+                p += 1;
+            } else if decode || plain(c) {
+                if c == 0 { return err(87); }
+                if pass != 0 { out[p] = c; }
+                p += 1;
+            } else {
+                if pass != 0 { out[p] = '%'; out[p + 1] = hex[(c >> 4) as usize]; out[p + 2] = hex[(c & 15) as usize]; }
+                p += 3;
+            }
+        }
+        if p >= out.len() { return need(p + 1, 122); }
+        n = p;
+    }
+    out[n] = 0; return ok((n + 1) as u64);
+}
+// Result describes the target and verb, never a successful process launch.
+@export("C")
+pub fn wat_shell_execute(verb: Slice[u8], target: Slice[u8], directory: bool) -> WatResult {
+    if target.len() == 0 { return err(2); }
+    var v = 1u64;
+    if slice_eq_ascii_ci(verb, "explore") { v = 2; }
+    else if slice_eq_ascii_ci(verb, "runas") { v = 3; }
+    else if slice_eq_ascii_ci(verb, "print") { v = 4; }
+    else if slice_eq_ascii_ci(verb, "edit") { v = 5; }
+    else if verb.len() != 0 && !slice_eq_ascii_ci(verb, "open") { return err(31); }
+    if directory { return pair(2, v); }
+    let url = wat_url_kind(target);
+    if url != 0 { return pair(10 + url as u64, v); }
+    let ext = target[extension(target)..];
+    if slice_eq_ascii_ci(ext, ".exe") || slice_eq_ascii_ci(ext, ".com") { return pair(1, v); }
+    if slice_eq_ascii_ci(ext, ".bat") || slice_eq_ascii_ci(ext, ".cmd") { return pair(3, v); }
+    return pair(4, v);
+}
+fn file_type(ext: Slice[u8], folder_flag: bool, mime: bool) -> Slice[u8] {
+    if folder_flag { return "File folder"; }
+    if slice_eq_ascii_ci(ext, ".exe") { return if mime { "application/x-msdownload" } else { "Application" }; }
+    if slice_eq_ascii_ci(ext, ".txt") { return if mime { "text/plain" } else { "Text Document" }; }
+    if slice_eq_ascii_ci(ext, ".html") || slice_eq_ascii_ci(ext, ".htm") { return if mime { "text/html" } else { "HTML Document" }; }
+    if slice_eq_ascii_ci(ext, ".png") { return if mime { "image/png" } else { "PNG File" }; }
+    return if mime { "" } else { "File" };
+}
+@export("C")
+pub fn wat_assoc(kind: u32, ext: Slice[u8], out: MutSlice[u8]) -> WatResult {
+    if kind != 3 && kind != 14 { return err(0x80004005); }
+    let s = file_type(ext, false, kind == 14);
+    if s.len() == 0 { return err(0x80070483); }
+    let r = text(s, true, out);
+    if r.error != 0 { return WatResult { value: r.value, error: if out.len() == 0 { 1u32 } else { 0x8007007au32 }, ..default }; }
+    return r;
+}
+@export("C")
+pub fn wat_file_info(path: Slice[u8], attrs: u32, flags: u32, out: MutSlice[u8]) -> WatResult {
+    if out.len() < 696 { return need(696, 122); }
+    let name = path[leaf(path)..];
+    if !is_valid_utf8(name) || units(name) >= 260 { return err(206); }
+    clear(out, 696);
+    if (flags & 0x800) != 0 { word(out, 12, attrs); }
+    if (flags & 0x200) != 0 { wide(out, 16, name); }
+    if (flags & 0x400) != 0 { wide(out, 536, file_type(name[extension(name)..], (attrs & 16) != 0, false)); }
+    return ok(696);
+}
+@export("C")
+pub fn wat_file_operation(op: u32, flags: u32, sources: u32, targets: u32) -> WatResult {
+    if op == 0 || op > 4 || sources == 0 { return err(87); }
+    if op == 4 && (sources != 1 || targets != 1) { return err(114); }
+    if op != 3 && targets != (if (flags & 1) != 0 { sources } else { 1u32 }) { return err(87); }
+    return pair(op as u64, sources as u64);
+}
+// Create, configure, show, accept, cancel, read result, close. Item IDs belong to the caller.
+@export("C")
+pub fn wat_dialog(a: MutSlice[u64], id: u64, op: u32, arg: u64) -> WatResult {
+    if op == 0 {
+        let j = create(a, DIALOG, arg);
+        if j == 0 { return err(0x8007000e); }
+        return ok(a[j]);
+    }
+    let i = lookup(a, DIALOG, id, true);
+    if i == 0 { return err(6); }
+    if op == 6 { drop_slot(a, i); return ok(0); }
+    if op == 1 && a[i + 3] == 0 { a[i + 4] = arg; return ok(0); }
+    if op == 2 && a[i + 3] != 1 { a[i + 3] = 1; a[i + 5] = 0; return pair(a[i + 4], a[i + 2]); }
+    if op == 3 && a[i + 3] == 1 && arg != 0 { a[i + 3] = 2; a[i + 5] = arg; return ok(arg); }
+    if op == 4 && a[i + 3] == 1 { a[i + 3] = 3; return err(0x800704c7); }
+    if op == 5 && a[i + 3] == 2 { return ok(a[i + 5]); }
+    return err(0x8000ffff);
+}
+@export("C")
+pub fn wat_open_filename(s: Slice[u8], w: bool, out: MutSlice[u8]) -> WatResult {
+    let r = text(s, w, out);
+    if r.error != 0 {
+        if r.error == 122 && out.len() >= 2 { put(out, 0, 2, r.value); }
+        return WatResult { value: r.value, error: 0x3003, ..default };
+    }
+    let name = leaf(s); let ext = extension(s);
+    var e = 0usize;
+    if ext < s.len() { e = if w { units(s[..ext + 1]) } else { ext + 1 }; }
+    return pair(if w { units(s[..name]) as u64 } else { name as u64 }, e as u64);
+}
+// Open, close, clear, set, get, available. Keep desktop synchronization in the caller.
+@export("C")
+pub fn wat_clipboard(a: MutSlice[u64], op: u32, fmt: u32, value: u64) -> WatResult {
+    let owner = lookup(a, CLIP, 0, false);
+    if op == 0 {
+        if owner == 0 && create(a, CLIP, 0) == 0 { return err(8); }
+        return ok(1);
+    }
+    if op == 1 { if owner != 0 { drop_slot(a, owner); } return ok(1); }
+    if op <= 3 && owner == 0 { return err(1418); }
+    if op == 2 {
+        var p = 1usize;
+        while p + WIDTH <= a.len() {
+            if a[p + 1] == CLIP && p != owner { drop_slot(a, p); }
+            p += WIDTH;
+        }
+        return ok(1);
+    }
+    if fmt == 0 { return err(87); }
+    var i = lookup(a, CLIP, fmt as u64, false);
+    if op == 3 {
+        if value == 0 { return ok(0); }
+        if i == 0 { i = create(a, CLIP, fmt as u64); if i == 0 { return err(8); } }
+        a[i + 3] = value; return ok(value);
+    }
+    if op == 5 { return ok(if i != 0 || ((fmt == 1 || fmt == 13) && value != 0) { 1u64 } else { 0u64 }); }
+    if op == 4 { return ok(if i == 0 { 0u64 } else { a[i + 3] }); }
+    return err(87);
+}
+
+// Two passes keep pointer slots and the trailing null ahead of the counted UTF-16 strings.
+@export("C")
+pub fn wat_argv(cmd: Slice[u8], base: u64, out: MutSlice[u8]) -> WatResult {
+    if cmd.len() % 2 != 0 || cmd.len() > 0xffffffff { return err(87); }
+    var argc = 0usize; var total = 0usize;
+    for pass in 0usize..2usize {
+        var p = 0usize; var n = 0usize; var pos = if pass == 0 { 0usize } else { (argc + 1) * 8 };
+        while p < cmd.len() {
+            let first = read(cmd, p, 2);
+            if first == 32 || first == 9 { p += 2; continue; }
+            if pass != 0 { put(out, 8 * n, 8, base + (pos as u64)); }
+            n += 1;
+            var quoted = false;
+            while p < cmd.len() {
+                let c = read(cmd, p, 2);
+                if (c == 32 || c == 9) && !quoted { break; }
+                p += 2;
+                if c == 34 {
+                    if quoted && p < cmd.len() && read(cmd, p, 2) == 34 { p += 2; }
+                    else { quoted = !quoted; continue; }
+                }
+                if pass != 0 { put(out, pos, 2, c); }
+                pos += 2;
+            }
+            pos += 2;
+        }
+        if n == 0 {
+            n = 1;
+            if pass != 0 { put(out, 0, 8, base + 16); }
+            pos += 2;
+        }
+        if pass == 0 {
+            argc = n; total = pos + (n + 1) * 8;
+            if out.len() < total { return need(total, 122); }
+            if base > u64.MAX - (total as u64) { return err(87); }
+            clear(out, total);
+        }
+    }
+    return pair(total as u64, argc as u64);
+}
+// Append-only registered format names, stored as a length byte and folded UTF-8 bytes.
+@export("C")
+pub fn wat_register_format(names: MutSlice[u8], name: Slice[u8]) -> WatResult {
+    if name.len() == 0 || name.len() > 255 || !is_valid_utf8(name) { return err(87); }
+    var p = 0usize; var id = 0xc000u64;
+    while p < names.len() && names[p] != 0 {
+        let n = names[p] as usize;
+        if names.len() - p <= n || id > 65535 { return err(13); }
+        if n == name.len() {
+            var same = true;
+            for j in 0usize..n { if names[p + 1 + j] != ascii_to_lower(name[j]) { same = false; break; } }
+            if same { return ok(id); }
+        }
+        p += n + 1; id += 1;
+    }
+    if id > 65535 || names.len() - p <= name.len() { return err(8); }
+    names[p] = name.len() as u8;
+    for j in 0usize..name.len() { names[p + 1 + j] = ascii_to_lower(name[j]); }
+    p += name.len() + 1;
+    if p < names.len() { names[p] = 0; }
+    return ok(id);
+}

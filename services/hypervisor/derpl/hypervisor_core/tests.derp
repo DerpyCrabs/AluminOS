@@ -1,0 +1,334 @@
+import common.{ OK, FULL, EMPTY, OVERFLOW, OVERLAP, UNMAPPED, READ_ONLY, INVALID, ADDRESS, PERMISSIONS, CONFLICT,
+    DUPLICATE, NO_FRAMES, CYCLE, ORDER, INDIRECT, LAYOUT, COMMAND, PROTOCOL, TRUNCATED, E820, get, put };
+import memory.{ HvRegion };
+import virtqueue.{ HvDesc };
+import boot.{ HvBoot, HvE820 };
+import c_abi.{ hv_open, hv_close, hv_insert, hv_region, hv_translate, hv_range, hv_check, hv_read, hv_write,
+    hv_entry, hv_index, hv_root, hv_map, hv_plan, hv_install, hv_parse, hv_params, hv_boot, hv_boot_step,
+    hv_cmdline, hv_walk, hv_used, hv_io, hv_mmio_read, hv_mmio_write, hv_resume };
+
+fn slot(gpa: u64, ro: bool) -> HvRegion {
+    return HvRegion { gpa: gpa, size: 4096u64, hpa: gpa + 8192u64, readonly: ro };
+}
+
+@test
+fn pool_and_memory() can(Panic, LockLevel <= 2) {
+    var ids = [0u64; 8];
+    for i in 0usize..8usize { ids[i] = hv_open(i as u64); assert(ids[i] != 0u64); }
+    assert_eq(hv_open(0u64), 0u64);
+    let id = ids[0];
+    assert_eq(hv_insert(id, slot(4096u64, true)), OK);
+    assert_eq(hv_insert(id, slot(0u64, false)), OK);
+    assert_eq(hv_insert(id, slot(1u64, false)), OVERLAP);
+    assert_eq(hv_region(id, 0usize).gpa, 0u64);
+    assert_eq(hv_translate(id, 33u64).value, 8225u64);
+    assert_eq(hv_translate(ids[1], 33u64).status, UNMAPPED);
+    assert_eq(hv_range(id, 4095u64, 2u64, false), OK);
+    assert_eq(hv_range(id, 4095u64, 2u64, true), READ_ONLY);
+    assert_eq(hv_range(id, 8191u64, 2u64, false), UNMAPPED);
+    assert_eq(hv_range(id, u64.MAX, 1u64, true), OVERFLOW);
+    assert_eq(hv_range(id, u64.MAX, 0u64, true), OK);
+    assert_eq(hv_check(1u64, 2u64, 0u64), UNMAPPED);
+    var b = [0u8; 3];
+    assert_eq(hv_write(b.as_mut_slice(), 1u64, "ab"), OK);
+    assert_eq(hv_write(b.as_mut_slice(), 2u64, "cd"), UNMAPPED);
+    var dst = [0u8; 2];
+    assert_eq(hv_read(b[..], 1u64, dst.as_mut_slice()), OK);
+    assert_eq(dst[1], 98u8);
+    for i in 0usize..8usize { assert_eq(hv_close(ids[i]), OK); }
+    let fresh = hv_open(0u64);
+    assert(fresh != id);
+    assert_eq(hv_region(fresh, 0usize).size, 0u64);
+    assert_eq(hv_close(id), INVALID);
+    assert_eq(hv_close(fresh), OK);
+}
+
+@test
+fn ept_walk_and_failures() can(Panic) {
+    var words = [u64.MAX; 2048];
+    var frames = [4096u64, 8192u64, 12288u64, 16384u64];
+    var n = 0usize;
+    assert_eq(hv_root(frames[..], words.as_mut_slice(), inout n).value, 0x101eu64);
+    let small = 0x8080604000u64;
+    let large = 0x8080a00000u64;
+    assert_eq(hv_index(small, 2usize), 3usize);
+    assert_eq(hv_map(frames[..], words.as_mut_slice(), inout n, small, 0x91000u64, false, 3u64, 6u64), OK);
+    assert_eq(hv_map(frames[..], words.as_mut_slice(), inout n, large, 0x400000u64, true, 3u64, 6u64), OK);
+    assert_eq(words[1], 0x2007u64);
+    assert_eq(words[514], 0x3007u64);
+    assert_eq(words[1027], 0x4007u64);
+    assert_eq(words[1540], 0x91033u64);
+    assert_eq(words[1029], 0x4000b3u64);
+    assert_eq(hv_map(frames[..], words.as_mut_slice(), inout n, large, 0u64, false, 1u64, 0u64), CONFLICT);
+    assert_eq(hv_map(frames[..], words.as_mut_slice(), inout n, 0u64, 0u64, false, 1u64, 0u64), NO_FRAMES);
+    assert_eq(hv_entry(1u64, 2u32, 2u64, 0u64).status, PERMISSIONS);
+    assert_eq(hv_entry(1u64, 2u32, 4u64, 0u64).status, ADDRESS);
+    frames[1] = 4096u64;
+    assert_eq(hv_root(frames[..], words.as_mut_slice(), inout n).status, OK);
+    assert_eq(hv_map(frames[..], words.as_mut_slice(), inout n, 0u64, 0u64, false, 1u64, 0u64), DUPLICATE);
+}
+
+@test
+fn private_space() can(Panic) {
+    assert_eq(hv_plan(0u64, 1u64).status, ADDRESS);
+    assert_eq(hv_plan(65536u64, u64.MAX).status, ADDRESS);
+    let va = 65536u64;
+    let modes = [3u8, 0u8, 2u8, 1u8];
+    var b = [171u8; 49152];
+    assert_eq(hv_install(va, 3u64, b.as_mut_slice(), modes[..]).status, ADDRESS);
+    assert_eq(b[16384], 171u8);
+    let r = hv_install(va, 0x100000000u64, b.as_mut_slice(), modes[..]);
+    assert_eq(r.status, OK);
+    assert_eq(b[16383], 171u8);
+    assert_eq(r.ept, 0x10000801eu64);
+    assert_eq(get(b[..], 28800usize, 8usize), 0x25u64);
+    assert_eq(get(b[..], 28808usize, 8usize), 0u64);
+    assert_eq(get(b[..], 28816usize, 8usize), 0x8000000000002067u64);
+    assert_eq(get(b[..], 45056usize, 8usize), 0x100000035u64);
+    assert_eq(get(b[..], 45088usize, 8usize), 0x100004031u64);
+}
+
+@test
+fn linux_layout() can(Panic) {
+    var image = [0u8; 4096];
+    put(image.as_mut_slice(), 510usize, 8usize, 0x537264486aebaa55u64);
+    put(image.as_mut_slice(), 518usize, 2usize, 0x20cu64);
+    image[0x211] = 129u8;
+    image[0x234] = 1u8;
+    image[0x236] = 1u8;
+    put(image.as_mut_slice(), 0x230usize, 4usize, 0x200000u64);
+    put(image.as_mut_slice(), 0x238usize, 4usize, 2048u64);
+    put(image.as_mut_slice(), 0x260usize, 4usize, 0x400000u64);
+    put(image.as_mut_slice(), 0x22cusize, 4usize, 0x7fffffffu64);
+    assert_eq(hv_parse(image[..500], false).status, TRUNCATED);
+    assert_eq(hv_parse(image[..], false).offset, 2560u64);
+    assert_eq(hv_parse(image[..], true).status, PROTOCOL);
+    image[518] = 13u8;
+    var c = HvBoot { ram: 0x100000000u64, base: 0x200000u32, rd: 0x400000u32, rd_len: 6u64 };
+    assert_eq(hv_boot(c, image[..], "x").status, LAYOUT);
+    c.rd = 0x800000u32;
+    var page = [0u8; 4096];
+    assert_eq(hv_boot(c, image[..], page[..1]).status, COMMAND);
+    assert_eq(hv_boot(c, image[..], "x").rip, 0x200200u64);
+    assert(hv_cmdline(page.as_mut_slice()) > 60usize);
+    let invalid = [HvE820 { address: u64.MAX, size: 2u64, kind: 1u32 }];
+    assert_eq(hv_params(image[..], 0u32, 0u32, 0u32, invalid[..], page.as_mut_slice()), E820);
+    for i in 3u32..8u32 {
+        let w = hv_boot_step(c, image[..], "x", i, page.as_mut_slice());
+        var sum = 0u8;
+        for j in 0usize..(w.length as usize) { sum = sum +% page[j]; }
+        if i != 6u32 { assert_eq(sum, 0u8); }
+    }
+    assert_eq(hv_boot_step(c, image[..], "x", 8u32, page.as_mut_slice()).address, 0x7000u64);
+    assert_eq(page[0x211], 1u8);
+    assert_eq(page[0x1e8], 3u8);
+    assert_eq(get(page[..], 0x228usize, 4usize), 0x20000u64);
+    assert_eq(hv_boot_step(c, image[..], "x", 16u32, page.as_mut_slice()).address, 0x15000u64);
+    assert_eq(get(page[..], 4088usize, 8usize), 0xffe00083u64);
+}
+
+fn wr(id: u64, a: u32, v: u64) can(Panic, LockLevel <= 2) { assert_eq(hv_io(id, 1u32, a, 1u32, v).status, OK); }
+
+fn rd(id: u64, a: u32) -> u64 can(LockLevel <= 2) { return hv_io(id, 0u32, a, 1u32, 0u64).value; }
+
+@test
+fn serial_fifo_and_interrupts() can(Panic, LockLevel <= 2) {
+    let id = hv_open(0u64);
+    wr(id, 1019u32, 131u64); wr(id, 1016u32, 12u64); wr(id, 1017u32, 1u64);
+    assert_eq(rd(id, 1016u32), 12u64);
+    assert_eq(rd(id, 1017u32), 1u64);
+    assert_eq(hv_io(id, 8u32, 0u32, 0u32, 0u64).status, EMPTY);
+    wr(id, 1019u32, 3u64); wr(id, 1018u32, 1u64); wr(id, 1017u32, 7u64); wr(id, 1016u32, 42u64);
+    assert_eq(hv_io(id, 8u32, 0u32, 0u32, 0u64).value, 42u64);
+    for n in 0u64..16u64 { assert_eq(hv_io(id, 7u32, 0u32, 0u32, n).value, 1u64); }
+    assert_eq(hv_io(id, 7u32, 0u32, 0u32, 17u64).value, 0u64);
+    assert_eq(rd(id, 1018u32), 198u64);
+    assert_eq(rd(id, 1021u32), 99u64);
+    assert_eq(rd(id, 1018u32), 196u64);
+    for n in 0u64..16u64 { assert_eq(rd(id, 1016u32), n); }
+    assert_eq(rd(id, 1018u32), 194u64);
+    assert_eq(hv_io(id, 9u32, 0u32, 0u32, 0u64).value, 0u64);
+    wr(id, 1020u32, 16u64); wr(id, 1016u32, 99u64);
+    assert_eq(rd(id, 1022u32), 11u64);
+    assert_eq(rd(id, 1022u32), 0u64);
+    assert_eq(rd(id, 1016u32), 99u64);
+    wr(id, 1023u32, 88u64);
+    assert_eq(rd(id, 1023u32), 88u64);
+    assert_eq(hv_close(id), OK);
+}
+
+@test
+fn legacy_dispatch() can(Panic, LockLevel <= 2) {
+    let id = hv_open(0u64);
+    wr(id, 33u32, 170u64); assert_eq(rd(id, 33u32), 170u64);
+    wr(id, 67u32, 52u64); wr(id, 64u32, 52u64); wr(id, 64u32, 18u64);
+    assert_eq(hv_io(id, 2u32, 0u32, 0u32, 4u64).status, OK);
+    wr(id, 67u32, 0u64);
+    assert_eq(rd(id, 64u32), 48u64);
+    assert_eq(hv_io(id, 2u32, 0u32, 0u32, 256u64).status, OK);
+    assert_eq(rd(id, 64u32), 18u64);
+    assert_eq(hv_io(id, 0u32, 0x608u32, 4u32, 0u64).value, 780u64);
+    assert_eq(hv_io(id, 1u32, 0xcf8u32, 4u32, 0x80000600u64).status, OK);
+    wr(id, 0xcf9u32, 2u64);
+    assert_eq(hv_io(id, 0u32, 0xcf8u32, 4u32, 0u64).value, 0x80000600u64);
+    wr(id, 0x70u32, 141u64); assert_eq(rd(id, 0x71u32), 128u64);
+    assert_eq(hv_io(id, 4u32, 0xc0000080u32, 0u32, 0u64).value, 0x500u64);
+    assert_eq(hv_io(id, 5u32, 0x803u32, 0u32, 7u64).status, INVALID);
+    assert_eq(hv_io(id, 3u32, 0u32, 0u32, 0u64).value, 0u64);
+    assert_eq(hv_io(id, 1u32, 0x604u32, 2u32, 8193u64).status, OK);
+    wr(id, 0x64u32, 254u64);
+    assert_eq(hv_io(id, 3u32, 0u32, 0u32, 0u64).value, 3u64);
+    assert_eq(hv_close(id), OK);
+}
+
+@test
+fn direct_chain_and_wrap() can(Panic, LockLevel <= 2) {
+    let id = hv_open(0u64);
+    assert_eq(hv_insert(id, slot(0u64, false)), OK);
+    var table = [HvDesc { addr: 16u64, length: 8u32, flags: 1u16, next: 1u16 },
+        HvDesc { addr: 24u64, length: 8u32, flags: 2u16, next: 0u16 }];
+    var order = [0u16; 2];
+    let chain = hv_walk(id, table[..], 0u16, order.as_mut_slice());
+    assert_eq(chain.readable, 1usize);
+    assert_eq(chain.writable, 1usize);
+    assert_eq(order[1], 1u16);
+    table[1].flags = 3u16;
+    assert_eq(hv_walk(id, table[..], 0u16, order.as_mut_slice()).status, CYCLE);
+    table[1].addr = 4095u64;
+    assert_eq(hv_walk(id, table[..], 0u16, order.as_mut_slice()).status, 36u32);
+    table[1].flags = 4u16;
+    assert_eq(hv_walk(id, table[..], 0u16, order.as_mut_slice()).status, INDIRECT);
+    table[1].flags = 0u16; table[1].length = 0u32; table[0].flags = 3u16;
+    assert_eq(hv_walk(id, table[..], 0u16, order.as_mut_slice()).status, ORDER);
+    var bytes = [0u8; 20];
+    put(bytes.as_mut_slice(), 2usize, 2usize, 65535u64);
+    assert_eq(hv_used(bytes.as_mut_slice(), 2u16, 1u16, 8u32), OK);
+    assert_eq(get(bytes[..], 2usize, 2usize), 0u64);
+    assert_eq(get(bytes[..], 12usize, 8usize), 0x800000001u64);
+    assert_eq(hv_close(id), OK);
+}
+
+fn reg(id: u64, dev: u32, a: u32, v: u32) can(Panic, LockLevel <= 2) {
+    let e = hv_mmio_write(id, dev, a, v);
+    assert_eq(e.action, 0u32);
+    assert_eq(e.status, OK);
+}
+
+fn setup(id: u64, dev: u32, q: u32) can(Panic, LockLevel <= 2) {
+    reg(id, dev, 0x70u32, 1u32); reg(id, dev, 0x70u32, 3u32); reg(id, dev, 0x14u32, 1u32);
+    assert_eq(hv_mmio_read(id, dev, 16u32).value, 1u64);
+    reg(id, dev, 0x24u32, 1u32); reg(id, dev, 0x20u32, 1u32); reg(id, dev, 0x70u32, 11u32);
+    reg(id, dev, 0x30u32, q); reg(id, dev, 0x38u32, 8u32);
+    reg(id, dev, 0x80u32, 256u32); reg(id, dev, 0x90u32, 512u32); reg(id, dev, 0xa0u32, 768u32);
+    reg(id, dev, 0x44u32, 1u32); reg(id, dev, 0x70u32, 15u32);
+    assert_eq(hv_mmio_read(id, dev, 0x44u32).value, 1u64);
+}
+
+fn desc(m: MutSlice[u8], i: usize, a: u64, n: u64, flags: u64, next: u64) {
+    let p = 256usize + i * 16usize;
+    put(m, p, 8usize, a);
+    put(m, p + 8usize, 4usize, n);
+    put(m, p + 12usize, 2usize, flags);
+    put(m, p + 14usize, 2usize, next);
+}
+
+fn service(id: u64, dev: u32, q: u32, m: MutSlice[u8], backing: MutSlice[u8], rx: u64) -> u32 can(Panic, LockLevel <= 2) {
+    var buf = [0u8; 512];
+    var e = hv_mmio_write(id, dev, 0x50u32, q);
+    for i in 0usize..100usize {
+        if e.action == 0u32 { return e.status; }
+        let n = e.length as usize;
+        var code = OK;
+        if e.action <= 2u32 { code = hv_check(m.len() as u64, e.address, e.length); }
+        else if e.action == 3u32 { code = hv_read(m.as_slice(), e.address, buf.as_mut_slice()[..n]); }
+        else if e.action == 4u32 { code = hv_write(m, e.address, buf[..n]); }
+        else if e.action == 5u32 || e.action == 7u32 { code = hv_read(backing.as_slice(), 0u64, buf.as_mut_slice()[..n]); }
+        else { code = hv_write(backing, 0u64, buf[..n]); }
+        e = hv_resume(id, dev, code, rx, buf.as_mut_slice());
+    }
+    return INVALID;
+}
+
+@test
+fn block_io_and_fault() can(Panic, LockLevel <= 2) {
+    let id = hv_open(1u64);
+    var ram = [0u8; 4096];
+    var disk = [42u8; 512];
+    reg(id, 2u32, 0x20u32, 1u32); reg(id, 2u32, 0x70u32, 15u32);
+    assert_eq(hv_mmio_read(id, 2u32, 0x70u32).value, 3u64);
+    reg(id, 2u32, 0x70u32, 0u32);
+    setup(id, 2u32, 0u32);
+    assert_eq(hv_mmio_read(id, 2u32, 256u32).value, 1u64);
+    desc(ram.as_mut_slice(), 0usize, 1024u64, 16u64, 1u64, 1u64);
+    desc(ram.as_mut_slice(), 1usize, 1280u64, 255u64, 3u64, 2u64);
+    desc(ram.as_mut_slice(), 2usize, 1792u64, 257u64, 3u64, 3u64);
+    desc(ram.as_mut_slice(), 3usize, 2304u64, 1u64, 2u64, 0u64);
+    ram[514] = 1u8; ram[2304] = 255u8;
+    assert_eq(service(id, 2u32, 0u32, ram.as_mut_slice(), disk.as_mut_slice(), 0u64), OK);
+    assert_eq(ram[1280], 42u8); assert_eq(ram[2048], 42u8); assert_eq(ram[2304], 0u8);
+    assert_eq(get(ram[..], 776usize, 4usize), 513u64);
+    assert_eq(hv_mmio_read(id, 2u32, 96u32).value, 1u64);
+    assert_eq(hv_mmio_read(id, 3u32, 96u32).value, 0u64);
+    reg(id, 2u32, 100u32, 1u32);
+    ram[1024] = 1u8; ram[1280] = 12u8; ram[514] = 2u8; ram[284] = 1u8; ram[300] = 1u8;
+    assert_eq(service(id, 2u32, 0u32, ram.as_mut_slice(), disk.as_mut_slice(), 0u64), OK);
+    assert_eq(disk[0], 12u8); assert_eq(ram[784], 1u8);
+    ram[1032] = 1u8; ram[514] = 3u8;
+    assert_eq(service(id, 2u32, 0u32, ram.as_mut_slice(), disk.as_mut_slice(), 0u64), OK);
+    assert_eq(ram[2304], 1u8);
+    ram[270] = 0u8; ram[514] = 4u8;
+    assert_eq(service(id, 2u32, 0u32, ram.as_mut_slice(), disk.as_mut_slice(), 0u64), CYCLE);
+    assert_eq(hv_mmio_read(id, 2u32, 96u32).value, 3u64);
+    assert_eq(hv_mmio_read(id, 2u32, 112u32).value, 79u64);
+    assert_eq(ram[770], 3u8);
+    assert_eq(hv_close(id), OK);
+}
+
+@test
+fn console_pending_and_reset() can(Panic, LockLevel <= 2) {
+    let id = hv_open(0u64);
+    var ram = [0u8; 4096];
+    var tty = [0u8; 512];
+    setup(id, 3u32, 1u32);
+    desc(ram.as_mut_slice(), 0usize, 1024u64, 3u64, 0u64, 0u64);
+    assert_eq(hv_write(ram.as_mut_slice(), 1024u64, "log"), OK);
+    ram[514] = 1u8;
+    assert_eq(service(id, 3u32, 1u32, ram.as_mut_slice(), tty.as_mut_slice(), 0u64), OK);
+    assert_eq(get(tty[..], 0usize, 3usize), 0x676f6cu64);
+    reg(id, 3u32, 112u32, 0u32);
+    assert_eq(hv_mmio_read(id, 3u32, 68u32).value, 0u64);
+    assert_eq(hv_mmio_read(id, 3u32, 96u32).value, 0u64);
+    setup(id, 3u32, 0u32);
+    ram[770] = 0u8; ram[268] = 2u8;
+    assert_eq(service(id, 3u32, 0u32, ram.as_mut_slice(), tty.as_mut_slice(), 0u64), OK);
+    assert_eq(ram[770], 0u8);
+    tty[0] = 42u8;
+    assert_eq(service(id, 3u32, 0u32, ram.as_mut_slice(), tty.as_mut_slice(), 1u64), OK);
+    assert_eq(ram[1024], 42u8); assert_eq(ram[770], 1u8); assert_eq(ram[776], 1u8);
+    assert_eq(hv_mmio_write(id, 3u32, 80u32, 0u32).action, 1u32);
+    assert_eq(hv_close(id), OK);
+    assert_eq(hv_resume(id, 3u32, OK, 0u64, tty.as_mut_slice()).status, INVALID);
+}
+
+@test
+fn capacity_and_reuse() can(Panic, LockLevel <= 2) {
+    let id = hv_open(0u64);
+    for i in 0u64..256u64 { assert_eq(hv_insert(id, slot((255u64 - i) * 4096u64, false)), OK); }
+    assert_eq(hv_insert(id, slot(0u64, false)), OVERLAP);
+    assert_eq(hv_insert(id, slot(0x100000u64, false)), FULL);
+    assert_eq(hv_range(id, 0u64, 0x100000u64, true), OK);
+    assert_eq(hv_region(id, 255usize).gpa, 0xff000u64);
+    for i in 0u64..4097u64 { wr(id, 1016u32, i); }
+    assert_eq(hv_io(id, 8u32, 0u32, 0u32, 0u64).value, 1u64);
+    wr(id, 1018u32, 193u64); wr(id, 1017u32, 1u64);
+    assert_eq(hv_io(id, 7u32, 0u32, 0u32, 42u64).value, 1u64);
+    assert_eq(rd(id, 1018u32), 204u64);
+    wr(id, 1018u32, 195u64);
+    assert_eq(hv_io(id, 6u32, 0u32, 0u32, 0u64).value, 16u64);
+    assert_eq(hv_close(id), OK);
+    let next = hv_open(1u64);
+    assert_eq(hv_io(next, 8u32, 0u32, 0u32, 0u64).status, EMPTY);
+    assert_eq(hv_io(next, 6u32, 0u32, 0u32, 0u64).value, 1u64);
+    assert_eq(hv_range(next, 0u64, 1u64, false), UNMAPPED);
+    assert_eq(hv_close(next), OK);
+}

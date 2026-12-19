@@ -1,0 +1,449 @@
+import jobs.{ VqJob, VqSelection, VqReply };
+import c_abi.{ vq_profile, vq_initial, vq_job, vq_reply, vq_deferred };
+import layout.{ OK, QUEUE, BOUNDS, BACKEND, BUSY, INVALID, STATUS, FEATURES, CAP, TIMEOUT };
+import ring.{ VqRequest, VqResult, INIT, DIRECT, CHAIN, POP, ARM, SUPPRESS };
+import pci.{ VqIo, INPUT, NET, BLOCK, SOUND, GPU };
+import handshake.{ VqCommand, DISCOVER, INITIALIZE, SIZE, CONFIGURE, FINISH, RESET, FAIL, ROUTE, NOTIFY, HEALTH };
+import c_abi.{ vq_layout, vq_open, vq_close, vq_state, vq_buffer, vq_begin, vq_applied, vq_complete,
+    vq_device_open, vq_device_close, vq_command, vq_answer };
+
+fn queue(n: u32) -> u64 can(Panic, LockLevel <= 2) {
+    let l = vq_layout(n, n, 16u64, 16u64);
+    let id = vq_open(l, 4096u64, l.bytes);
+    assert(id != 0u64);
+    let p = vq_begin(id, VqRequest { op: INIT, ..default });
+    assert_eq(p.status, OK);
+    assert_eq(p.slot, l.available);
+    assert_eq(p.value, 1u32);
+    assert_eq(vq_applied(id, p.seq, true, 0u32).status, OK);
+    return id;
+}
+
+fn submit(id: u64, head: u32, tail: u32, writable: bool) -> u64 can(Panic, LockLevel <= 2) {
+    let op = if head == tail { DIRECT } else { CHAIN };
+    let p = vq_begin(id, VqRequest { op: op, head: head, len: 16u32, tail: tail, response: 8u32, writable: writable });
+    assert_eq(p.status, OK);
+    assert_eq(p.value, head);
+    assert_eq(p.head.at, head * 16u32);
+    if head != tail {
+        assert_eq(p.head.flags, 1u16);
+        assert_eq(p.tail.flags, 2u16);
+        assert_eq(p.head.next, tail as u16);
+        assert_eq(p.tail.len, 8u32);
+    }
+    let a = vq_applied(id, p.seq, true, 0u32);
+    assert_eq(a.status, OK);
+    assert_eq(a.ticket, p.seq);
+    return p.seq;
+}
+
+fn poll(id: u64, idx: u32, h: u32, len: u32) -> VqResult can(Panic, LockLevel <= 2) {
+    let p = vq_begin(id, VqRequest { op: POP, ..default });
+    assert_eq(p.status, OK);
+    let a = vq_applied(id, p.seq, true, idx);
+    if !a.pending { return a; }
+    return vq_complete(id, p.seq, true, h, len);
+}
+
+@test
+fn pool_and_dma_bounds() can(Panic, LockLevel <= 2) {
+    assert_eq(vq_layout(3u32, 3u32, 4u64, 4u64).status, QUEUE);
+    assert_eq(vq_layout(4u32, 2u32, u64.MAX, 4u64).status, BOUNDS);
+    var l = vq_layout(4u32, 2u32, 16u64, 8u64);
+    assert_eq(l.used, 80u32);
+    assert_eq(l.buffers, 128u32);
+    assert_eq(l.bytes, 176u64);
+    assert_eq(vq_open(l, u64.MAX - 15u64, l.bytes), 0u64);
+    assert_eq(vq_open(l, 256u64, 175u64), 0u64);
+    l.used = 84u32;
+    assert_eq(vq_open(l, 256u64, l.bytes), 0u64);
+    var handles = [0u64; 64];
+    for i in 0usize..64usize {
+        handles[i] = queue(1024u32);
+        assert(submit(handles[i], 1023u32, 0u32, false) != 0u64);
+    }
+    assert_eq(vq_open(vq_layout(1u32, 1u32, 4u64, 4u64), 0u64, 1024u64), 0u64);
+    for i in 0usize..64usize {
+        assert_eq(vq_state(handles[i]).outstanding, 1u32);
+        assert_eq(vq_close(handles[i]), OK);
+    }
+    let id = queue(4u32);
+    assert(id != handles[0]);
+    assert_eq(vq_close(handles[0]), INVALID);
+    assert_eq(vq_buffer(id, 0u32, 0u64, 16u64, 0u32), 128u64);
+    assert_eq(vq_buffer(id, 0u32, 1u64, 2u64, 2u32), u64.MAX);
+    assert_eq(vq_buffer(id, 0u32, u64.MAX - 3u64, 8u64, 0u32), u64.MAX);
+    assert_eq(vq_close(id), OK);
+}
+
+@test
+fn out_of_order_and_recycling() can(Panic, LockLevel <= 2) {
+    let id = queue(4u32);
+    assert_eq(vq_begin(id, VqRequest { op: CHAIN, len: 8u32, response: 4u32, ..default }).status, QUEUE);
+    let a = submit(id, 0u32, 1u32, false);
+    let b = submit(id, 2u32, 3u32, false);
+    assert_eq(vq_state(id).free, u32.MAX);
+    assert_eq(vq_begin(id, VqRequest { op: DIRECT, len: 4u32, ..default }).status, QUEUE);
+    assert_eq(vq_buffer(id, 3u32, 0u64, 4u64, 4u32), u64.MAX);
+    assert_eq(poll(id, 2u32, 2u32, 8u32).ticket, b);
+    assert_eq(vq_state(id).free, 2u32);
+    let c = submit(id, 3u32, 3u32, false);
+    assert_eq(poll(id, 3u32, 0u32, 8u32).ticket, a);
+    assert_eq(poll(id, 3u32, 3u32, 0u32).ticket, c);
+    assert_eq(vq_state(id).outstanding, 0u32);
+    assert_eq(vq_close(id), OK);
+}
+
+@test
+fn wraps_and_arms_without_consuming() can(Panic, LockLevel <= 2) {
+    let id = queue(4u32);
+    for i in 1u32..65539u32 {
+        let t = submit(id, 0u32, 0u32, true);
+        let idx = i & 65535u32;
+        let p = vq_begin(id, VqRequest { op: ARM, ..default });
+        assert_eq(p.value, 0u32);
+        assert(vq_applied(id, p.seq, true, idx).pending);
+        assert_eq(poll(id, idx, 0u32, 8u32).ticket, t);
+    }
+    assert_eq(vq_state(id).available, 2u32);
+    assert_eq(vq_state(id).used, 2u32);
+    assert_eq(vq_close(id), OK);
+}
+
+@test
+fn malformed_duplicate_and_failed_access() can(Panic, LockLevel <= 2) {
+    for case in 0u32..7u32 {
+        let id = queue(4u32);
+        assert(submit(id, 0u32, 1u32, false) != 0u64);
+        assert(submit(id, 2u32, 2u32, false) != 0u64);
+        if case == 0u32 {
+            assert_eq(poll(id, 1u32, 0u32, 8u32).status, OK);
+            assert_eq(poll(id, 2u32, 0u32, 8u32).status, QUEUE);
+        }
+        if case == 1u32 { assert_eq(poll(id, 1u32, 1u32, 4u32).status, QUEUE); }
+        if case == 2u32 { assert_eq(poll(id, 1u32, u32.MAX, 0u32).status, QUEUE); }
+        if case == 3u32 { assert_eq(poll(id, 1u32, 2u32, 1u32).status, QUEUE); }
+        if case == 4u32 { assert_eq(poll(id, 1u32, 0u32, 9u32).status, QUEUE); }
+        if case == 5u32 { assert_eq(poll(id, 3u32, 0u32, 0u32).status, QUEUE); }
+        if case == 6u32 {
+            let p = vq_begin(id, VqRequest { op: SUPPRESS, ..default });
+            assert_eq(vq_applied(id, p.seq - 1u64, true, 0u32).status, INVALID);
+            assert_eq(vq_applied(id, p.seq, false, 0u32).status, BACKEND);
+        }
+        assert_eq(vq_begin(id, VqRequest { op: POP, ..default }).status, QUEUE);
+        assert_eq(vq_buffer(id, 3u32, 0u64, 4u64, 4u32), u64.MAX);
+        assert_eq(vq_close(id), OK);
+    }
+}
+
+fn run_at(id: u64, profile: u32, op: u32, arg: u64, fault: u32, index: u32) -> VqIo can(Panic, LockLevel <= 3) {
+    var a = vq_command(id, VqCommand { op: op, index: index, arg: arg, translated: true });
+    var status = if op == FINISH { 11u64 } else { 15u64 };
+    var high = false;
+    var enabled = op == ROUTE;
+    var vector = 65535u64;
+    var config = 65535u64;
+    var writes = 0u32;
+    for i in 0u32..256u32 {
+        if a.action == 0u32 { return a; }
+        var v = 0u64;
+        if a.action == 1u32 {
+            if a.offset == 0u64 { v = 0x1af4u64; }
+            if a.offset == 2u64 { v = profile as u64; }
+            if a.offset == 6u64 { v = 16u64; }
+            if a.offset == 52u64 { v = 64u64; }
+            if a.offset >= 64u64 && a.offset < 160u64 {
+                let k = (a.offset - 64u64) / 24u64;
+                let off = (a.offset - 64u64) % 24u64;
+                if off == 0u64 { v = 9u64; }
+                if off == 1u64 { v = if fault == 1u32 { 64u64 } else { 88u64 + k * 24u64 }; }
+                if off == 2u64 { v = 20u64; }
+                if off == 3u64 { v = k + 1u64; }
+                if off == 8u64 && fault != 2u32 { v = 256u64 * k; }
+                if off == 12u64 { v = 136u64; }
+                if off == 16u64 { v = if fault == 3u32 { 3u64 } else { 2u64 }; }
+            }
+            if a.offset == 160u64 { v = 17u64; }
+            if a.offset == 162u64 { v = 0xc000u64; }
+        }
+        if a.action == 2u32 { v = 1024u64; }
+        if a.action == 3u32 {
+            if a.offset == 20u64 { v = status; }
+            if a.offset == 4u64 {
+                v = if high { 3u64 } else { 0xffffffffu64 };
+                if fault == 4u32 && high { v = 1u64; }
+                if fault == 5u32 && !high { v = 3u64; }
+            }
+            if a.offset == 18u64 { v = 4u64; }
+            if a.offset == 24u64 { v = if op == CONFIGURE { 64u64 } else { 15u64 }; }
+            if a.offset == 28u64 && enabled { v = 1u64; }
+            if a.offset == 30u64 { v = 1u64; }
+            if a.offset == 26u64 { v = vector; }
+            if a.offset == 16u64 { v = config; }
+        }
+        if a.action == 4u32 {
+            if a.offset == 20u64 {
+                if op == INITIALIZE {
+                    if writes == 0u32 { assert_eq(a.value, 0u64); }
+                    if writes == 1u32 { assert_eq(a.value, 1u64); }
+                    if writes == 2u32 { assert_eq(a.value, 3u64); }
+                    if writes == 3u32 { assert_eq(a.value, 11u64); }
+                    writes += 1u32;
+                }
+                if op == FAIL { assert_eq(a.value, 143u64); }
+                if op == FINISH { assert_eq(a.value, 15u64); }
+                status = a.value;
+                if fault == 6u32 && status == 11u64 { status = 3u64; }
+                if fault == 7u32 && status == 0u64 { status = 1u64; }
+            }
+            if a.offset == 0u64 { high = a.value == 1u64; }
+            if a.offset == 28u64 { enabled = true; }
+            if a.offset == 16u64 { config = a.value; }
+            if a.offset == 26u64 { vector = a.value; }
+            if op == NOTIFY { assert_eq(a.offset, 258u64); }
+        }
+        if a.action == 5u32 { assert_eq(status, 11u64); assert_eq(writes, 4u32); }
+        a = vq_answer(id, a.seq, true, v);
+    }
+    assert(false);
+    return a;
+}
+
+@test
+fn capability_and_feature_rejection() can(Panic, LockLevel <= 3) {
+    for f in 1u32..8u32 {
+        let d = vq_device_open(NET);
+        let a = run(d, NET, DISCOVER, 0u64, f);
+        if f <= 3u32 {
+            assert_eq(a.status, CAP);
+        } else {
+            assert_eq(a.status, OK);
+            let b = run(d, NET, INITIALIZE, 3u64, f);
+            assert_eq(b.status, if f == 7u32 { TIMEOUT } else { FEATURES });
+            assert_eq(vq_device_close(d), BUSY);
+            assert_eq(run(d, NET, FAIL, 0u64, 0u32).status, OK);
+            assert_eq(run(d, NET, RESET, 1u64, 0u32).status, OK);
+        }
+        assert_eq(vq_device_close(d), OK);
+    }
+}
+
+@test
+fn profiles_handshake_and_reset() can(Panic, LockLevel <= 3) {
+    let profiles = [INPUT, NET, BLOCK, SOUND, GPU];
+    for i in 0usize..5usize {
+        let p = profiles[i];
+        let d = vq_device_open(p);
+        assert_eq(run(d, p, DISCOVER, 0u64, 0u32).status, OK);
+        assert_eq(run(d, p, FINISH, 0u64, 0u32).status, STATUS);
+        let init = run(d, p, INITIALIZE, 3u64, 0u32);
+        assert_eq(init.status, OK);
+        assert_eq(init.value, if p == BLOCK { 544u64 } else { if p == NET { 35u64 } else { 0u64 } });
+        assert_eq(run(d, p, SIZE, 64u64, 0u32).value, 8u64);
+        let q = queue(8u32);
+        assert_eq(run(d, p, CONFIGURE, q, 0u32).value, 2u64);
+        assert_eq(vq_close(q), BUSY);
+        assert_eq(run(d, p, NOTIFY, 0u64, 0u32).status, STATUS);
+        assert_eq(run(d, p, FINISH, 0u64, 0u32).status, OK);
+        assert_eq(run(d, p, NOTIFY, 0u64, 0u32).status, OK);
+        if p == BLOCK { assert_eq(run(d, p, ROUTE, 0u64, 0u32).status, OK); }
+        assert_eq(run(d, p, RESET, 2u64, 7u32).status, TIMEOUT);
+        assert_eq(vq_close(q), BUSY);
+        assert_eq(vq_state(q).status, QUEUE);
+        assert_eq(run(d, p, RESET, 1u64, 0u32).status, OK);
+        assert_eq(vq_state(q).status, INVALID);
+        assert_eq(vq_device_close(d), OK);
+        assert_eq(vq_device_close(d), INVALID);
+    }
+}
+
+fn run(id: u64, profile: u32, op: u32, arg: u64, fault: u32) -> VqIo can(Panic, LockLevel <= 3) {
+    return run_at(id, profile, op, arg, fault, 0u32);
+}
+
+fn device(p: u32) -> u64 can(Panic, LockLevel <= 3) {
+    let d = vq_device_open(p);
+    assert_eq(run(d, p, DISCOVER, 0u64, 0u32).status, OK);
+    assert_eq(run(d, p, INITIALIZE, 3u64, 0u32).status, OK);
+    return d;
+}
+
+fn bind(d: u64, p: u32, index: u32, n: u32, stride: u64) -> u64 can(Panic, LockLevel <= 3) {
+    let l = vq_layout(n, n, stride, stride);
+    let id = vq_open(l, 4096u64, l.bytes);
+    let init = vq_begin(id, VqRequest { op: INIT, ..default });
+    assert_eq(vq_applied(id, init.seq, true, 0u32).status, OK);
+    assert_eq(run_at(d, p, CONFIGURE, id, 0u32, index).status, OK);
+    return id;
+}
+
+fn post(q: u64, selection: VqSelection) -> u64 can(Panic, LockLevel <= 2) {
+    assert_eq(selection.status, OK);
+    let a = vq_begin(q, selection.request);
+    assert_eq(a.status, OK);
+    assert_eq(vq_applied(q, a.seq, true, 0u32).status, OK);
+    return a.seq;
+}
+
+fn shutdown(d: u64, p: u32) can(Panic, LockLevel <= 3) {
+    assert_eq(run(d, p, RESET, 1u64, 0u32).status, OK);
+    assert_eq(vq_device_close(d), OK);
+}
+
+@test
+fn block_slots_ranges_and_reverse_status() can(Panic, LockLevel <= 3) {
+    let d = device(BLOCK);
+    let q = bind(d, BLOCK, 0u32, 64u32, 1048592u64);
+    assert_eq(run(d, BLOCK, FINISH, 0u64, 0u32).status, OK);
+    var j = VqJob { bytes: 512u32, sector: 42u64, capacity: 4096u64, ..default };
+    let a = vq_job(d, j);
+    assert_eq(a.request.head, 8u32);
+    assert_eq(a.status_offset, 512u32);
+    assert_eq(vq_begin(q, VqRequest { op: POP, ..default }).status, BUSY);
+    let t = post(q, a);
+    for k in 0u32..63u32 { assert(!vq_reply(d, VqReply { ..default }).health); }
+    assert(vq_reply(d, VqReply { ..default }).health);
+    assert_eq(vq_job(d, j).status, BUSY);
+    j.code = 1u32;
+    assert_eq(vq_job(d, j).status, 12u32);
+    let flush = VqJob { code: 4u32, ..default };
+    let f = post(q, vq_job(d, flush));
+    assert_eq(vq_job(d, flush).status, BUSY);
+    assert_eq(poll(q, 2u32, 10u32, 1u32).ticket, f);
+    assert_eq(vq_reply(d, VqReply { ticket: f, ..default }).code, 4u32);
+    assert_eq(poll(q, 2u32, 8u32, 513u32).ticket, t);
+    assert_eq(vq_reply(d, VqReply { ticket: t, ..default }).sector, 42u64);
+    assert_eq(vq_reply(d, VqReply { ticket: t, ..default }).status, INVALID);
+    j.code = 0u32;
+    j.bytes = 131072u32;
+    j.background = true;
+    for i in 0u64..3u64 {
+        j.sector = i * 256u64;
+        assert(post(q, vq_job(d, j)) > 0u64);
+    }
+    j.sector = 768u64;
+    assert_eq(vq_job(d, j).status, BUSY);
+    j.background = false;
+    assert(post(q, vq_job(d, j)) > 0u64);
+    shutdown(d, BLOCK);
+}
+
+@test
+fn gpu_fence_and_cursor() can(Panic, LockLevel <= 3) {
+    let d = device(GPU);
+    let control = bind(d, GPU, 0u32, 2u32, 32768u64);
+    let cursor = bind(d, GPU, 1u32, 2u32, 64u64);
+    assert_eq(run(d, GPU, FINISH, 0u64, 0u32).status, OK);
+    let c = post(cursor, vq_job(d, VqJob { index: 1u32, code: 768u32, bytes: 56u32, ..default }));
+    assert_eq(poll(cursor, 1u32, 0u32, 0u32).ticket, c);
+    assert_eq(vq_reply(d, VqReply { index: 1u32, ticket: c, ..default }).status, OK);
+    let j = VqJob { code: 256u32, bytes: 24u32, ..default };
+    let a = vq_job(d, j);
+    assert_eq(a.fence, 1u64);
+    let t = post(control, a);
+    assert_eq(vq_job(d, j).status, BUSY);
+    assert_eq(poll(control, 1u32, 0u32, 408u32).ticket, t);
+    assert_eq(vq_reply(d, VqReply { ticket: t, status: 0x1101u32, flags: 1u32, fence: 2u64, ..default }).status, 9u32);
+    assert_eq(vq_state(cursor).status, QUEUE);
+    shutdown(d, GPU);
+}
+
+fn sound_control(d: u64, q: u64, code: u32, idx: u32) can(Panic, LockLevel <= 3) {
+    let len = if code == 257u32 { 24u32 } else { 8u32 };
+    let t = post(q, vq_job(d, VqJob { code: code, bytes: len, discard: code == 259u32, ..default }));
+    assert_eq(poll(q, idx, 0u32, 4u32).ticket, t);
+    assert_eq(vq_reply(d, VqReply { ticket: t, status: 0x8000u32, ..default }).status, OK);
+}
+
+@test
+fn sound_release_waits_for_status() can(Panic, LockLevel <= 3) {
+    let d = device(SOUND);
+    let q = bind(d, SOUND, 0u32, 2u32, 1924u64);
+    let tx = bind(d, SOUND, 2u32, 2u32, 1924u64);
+    assert_eq(run(d, SOUND, FINISH, 0u64, 0u32).status, OK);
+    let j = VqJob { index: 2u32, bytes: 1924u32, ..default };
+    assert_eq(vq_job(d, j).status, STATUS);
+    sound_control(d, q, 257u32, 1u32);
+    sound_control(d, q, 258u32, 2u32);
+    sound_control(d, q, 260u32, 3u32);
+    let t = post(tx, vq_job(d, j));
+    assert_eq(vq_job(d, j).status, BUSY);
+    sound_control(d, q, 261u32, 4u32);
+    assert_eq(vq_job(d, VqJob { bytes: 8u32, code: 259u32, ..default }).status, BUSY);
+    sound_control(d, q, 259u32, 5u32);
+    assert_eq(poll(tx, 1u32, 0u32, 8u32).ticket, t);
+    assert_eq(vq_reply(d, VqReply { index: 2u32, ticket: t, status: 0x8000u32, ..default }).status, OK);
+    sound_control(d, q, 257u32, 6u32);
+    shutdown(d, SOUND);
+}
+
+@test
+fn network_batch_and_receive_refill() can(Panic, LockLevel <= 3) {
+    let d = device(NET);
+    let rx = bind(d, NET, 0u32, 8u32, 1528u64);
+    let tx = bind(d, NET, 1u32, 8u32, 1528u64);
+    let rxp = vq_begin(rx, VqRequest { op: DIRECT, len: 1526u32, writable: true, ..default });
+    assert_eq(vq_applied(rx, rxp.seq, true, 0u32).status, OK);
+    assert_eq(run(d, NET, FINISH, 0u64, 0u32).status, OK);
+    let a = vq_job(d, VqJob { index: 1u32, bytes: 61u32, more: true, ..default });
+    assert(!a.notify);
+    assert(post(tx, a) != 0u64);
+    assert(vq_deferred(d));
+    assert_eq(run_at(d, NET, NOTIFY, 0u64, 0u32, 1u32).status, OK);
+    assert(!vq_deferred(d));
+    let t = poll(rx, 1u32, 0u32, 73u32).ticket;
+    let r = vq_reply(d, VqReply { ticket: t, flags: 1u32, buffers: 1u32, ..default });
+    assert_eq(r.status, OK);
+    assert_eq(r.bytes, 61u32);
+    assert_eq(r.refill.len, 1526u32);
+    assert(r.refill.writable);
+    shutdown(d, NET);
+}
+
+@test
+fn profile_layouts_and_input_repost() can(Panic, LockLevel <= 3) {
+    let l = vq_profile(BLOCK, 0u32, 64u32);
+    assert_eq(l.large, 8u32);
+    assert_eq(l.stride, 1048592u32);
+    assert_eq(l.small, 65552u32);
+    assert_eq(vq_profile(GPU, 1u32, 2u32).stride, 64u32);
+    assert_eq(vq_profile(SOUND, 3u32, 2u32).stride, 1924u32);
+    assert_eq(vq_profile(NET, 0u32, 1024u32).stride, 1528u32);
+    assert_eq(vq_initial(INPUT, 1u32, 0u32).op, 0u32);
+    let d = device(INPUT);
+    let q = bind(d, INPUT, 0u32, 8u32, 8u64);
+    let initial = vq_initial(INPUT, 0u32, 3u32);
+    let p = vq_begin(q, initial);
+    assert_eq(vq_applied(q, p.seq, true, 0u32).status, OK);
+    assert_eq(run(d, INPUT, FINISH, 0u64, 0u32).status, OK);
+    let r = poll(q, 1u32, 3u32, 8u32);
+    let a = vq_reply(d, VqReply { ticket: r.ticket, ..default });
+    assert_eq(a.status, OK);
+    assert_eq(a.refill.head, 3u32);
+    assert_eq(a.refill.len, 8u32);
+    let next = vq_begin(q, a.refill);
+    assert_eq(vq_applied(q, next.seq, true, 0u32).status, OK);
+    let bad = poll(q, 2u32, 3u32, 7u32);
+    assert_eq(vq_reply(d, VqReply { ticket: bad.ticket, ..default }).status, QUEUE);
+    shutdown(d, INPUT);
+}
+
+@test
+fn dma_error_and_stale_acknowledgement() can(Panic, LockLevel <= 3) {
+    let q = queue(8u32);
+    let a = vq_begin(q, VqRequest { op: CHAIN, tail: 1u32, len: 8u32, response: 8u32, ..default });
+    assert_eq(vq_applied(q, a.seq, false, 0u32).status, BACKEND);
+    assert_eq(vq_applied(q, a.seq, true, 0u32).status, INVALID);
+    assert_eq(vq_begin(q, VqRequest { op: POP, ..default }).status, QUEUE);
+    assert_eq(vq_close(q), OK);
+    let d = vq_device_open(INPUT);
+    let cmd = VqCommand { op: DISCOVER, ..default };
+    let p = vq_command(d, cmd);
+    assert_eq(vq_command(d, cmd).status, BUSY);
+    assert_eq(vq_answer(d, p.seq, false, 0u64).status, BACKEND);
+    let retry = vq_command(d, cmd);
+    assert(retry.seq != p.seq);
+    assert_eq(vq_answer(d, p.seq, true, 0u64).status, INVALID);
+    assert_eq(vq_answer(d, retry.seq, false, 0u64).status, BACKEND);
+    assert_eq(vq_device_close(d), OK);
+}

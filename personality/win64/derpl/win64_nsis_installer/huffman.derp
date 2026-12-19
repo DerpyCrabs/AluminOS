@@ -1,0 +1,80 @@
+import storage.{ BZIP, DEFLATE };
+
+pub struct Bits {
+    pub pos: usize = 0,
+    pub buf: usize = 0,
+    pub count: usize = 0,
+    pub msb: bool = false,
+}
+impl Bits {
+    pub fn read(inout self, src: Slice[u8], n: usize) -> Result[usize, u32] {
+        while self.count < n {
+            if self.pos >= src.len() { return Err(if self.msb { BZIP } else { DEFLATE }); }
+            let b = src[self.pos] as usize;
+            if self.msb { self.buf = (self.buf << 8) | b; }
+            else { self.buf |= b << self.count; }
+            self.pos += 1;
+            self.count += 8;
+        }
+        self.count -= n;
+        let mask = (1usize << n) - 1;
+        if self.msb {
+            let code = self.buf >> self.count;
+            self.buf &= (1usize << self.count) - 1;
+            return Ok(code);
+        }
+        let code = self.buf & mask;
+        self.buf = self.buf >> n;
+        return Ok(code);
+    }
+}
+
+// Alphabet sizes and code widths follow the two wire formats.
+pub struct Tree { counts: [usize; 21], symbols: [u16; 288], width: usize }
+impl Tree {
+    pub fn new() -> Tree { return Tree { counts: [0usize; 21], symbols: [0u16; 288], width: 0 }; }
+    pub fn build(inout self, lengths: Slice[u8], empty: bool, bz: bool) -> Result[(), u32] {
+        let err = if bz { BZIP } else { DEFLATE };
+        let bits = if bz { 20usize } else { 15usize };
+        self.width = 0;
+        self.counts = [0usize; 21];
+        if lengths.len() > 288 { return Err(err); }
+        for i in 0usize..lengths.len() {
+            let n = lengths[i] as usize;
+            if n > bits { return Err(err); }
+            if n > self.width { self.width = n; }
+            self.counts[n] += 1;
+        }
+        if self.width == 0 && empty { return Ok(()); }
+        var left = 1usize;
+        var total = 0usize;
+        var offsets = [0usize; 21];
+        for i in 1usize..bits + 1 {
+            left *= 2;
+            if left < self.counts[i] { return Err(err); }
+            left -= self.counts[i];
+            offsets[i] = total;
+            total += self.counts[i];
+        }
+        if left != 0 && !(total == 1 && self.width == 1) { return Err(err); }
+        for i in 0usize..lengths.len() {
+            let n = lengths[i] as usize;
+            if n != 0 {
+                self.symbols[offsets[n]] = i as u16;
+                offsets[n] += 1;
+            }
+        }
+        return Ok(());
+    }
+    pub fn next(self, inout bits: Bits, src: Slice[u8]) -> Result[usize, u32] {
+        var index = 0usize;
+        var code = 0usize;
+        for i in 1usize..self.width + 1 {
+            code = (code << 1) | (try bits.read(src, 1));
+            if code < self.counts[i] { return Ok(self.symbols[index + code] as usize); }
+            index += self.counts[i];
+            code -= self.counts[i];
+        }
+        return Err(if bits.msb { BZIP } else { DEFLATE });
+    }
+}

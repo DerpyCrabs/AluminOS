@@ -1,0 +1,176 @@
+import std.alloc.ordered.{ OrderedMap };
+import std.alloc.vec.{ Vec };
+import io.{ BcHost, BcStats, BcBuffer, empty, overlay, bytes, MAX_CLEAN_RANGES };
+
+const NONE: usize = usize.MAX;
+struct Entry {
+    start: u64, buf: BcBuffer, prev: usize = NONE, next: usize = NONE,
+}
+impl Entry {
+    fn end(self) -> u64 { return self.start + (self.buf.len / 512) as u64; }
+    fn tier(self) -> usize { return if self.buf.len <= 4096 { 0usize } else { 1usize }; }
+}
+struct List { head: usize = NONE, tail: usize = NONE }
+fn before(a: u64, b: u64) -> bool { return a < b; }
+
+// Ranks locate adjacent sectors. Stable slot indices link the two recency
+// queues, so a hit never allocates index nodes. Equal ages enter in sector order.
+pub linear struct Clean {
+    index: OrderedMap[u64, usize], slots: Vec[Entry], spare: usize = NONE, lru: [List; 2],
+    limit: usize, count: usize, meta: usize = 0, clock: u64 = 0,
+}
+pub struct Plan {
+    pub start: u64, pub count: u32, pub buf: BcBuffer,
+}
+impl Clean {
+    pub fn new(limit: usize) -> Clean {
+        return Clean { index: OrderedMap::[u64, usize].new(before), slots: Vec::[Entry].new(),
+            lru: [List { ..default }; 2], limit: limit, count: max(1usize, min(limit / 512, MAX_CLEAN_RANGES)), ..default };
+    }
+    pub fn destroy(own self, host: BcHost) can(Alloc) {
+        let Clean { index, slots, spare: _, lru: _, limit: _, count: _, meta: _, clock: _ } = move self;
+        for i in 0usize..slots.len() { host.release(slots.at[i].buf); }
+        (move slots).dispose();
+        (move index).dispose();
+    }
+    fn unlink(inout self, i: usize) {
+        let e = self.slots.at[i];
+        let tier = e.tier();
+        if e.prev == NONE { self.lru[tier].head = e.next; }
+        else { self.slots.at[e.prev].next = e.next; }
+        if e.next == NONE { self.lru[tier].tail = e.prev; }
+        else { self.slots.at[e.next].prev = e.prev; }
+    }
+    fn newest(inout self, i: usize) {
+        let tier = self.slots.at[i].tier();
+        let tail = self.lru[tier].tail;
+        if tail == NONE { self.lru[tier].head = i; }
+        else { self.slots.at[tail].next = i; }
+        self.slots.at[i].prev = tail;
+        self.slots.at[i].next = NONE;
+        self.lru[tier].tail = i;
+    }
+    fn retire(inout self, host: BcHost, inout stats: BcStats, i: usize) can(Alloc) {
+        let e = self.slots.at[i];
+        self.unlink(i);
+        stats.clean_bytes -= e.buf.capacity;
+        if e.tier() == 0 { self.meta -= e.buf.capacity; }
+        host.release(e.buf);
+        self.slots.at[i] = Entry { start: 0, buf: empty(), next: self.spare, ..default };
+        self.spare = i;
+    }
+    fn evict(inout self, host: BcHost, inout stats: BcStats, i: usize) can(Alloc) {
+        let _ = self.index.remove(self.slots.at[i].start);
+        self.retire(host, inout stats, i);
+    }
+    fn tick(inout self, host: BcHost, inout stats: BcStats) can(Alloc) {
+        if self.clock == u64.MAX {
+            for t in 0usize..2usize {
+                while self.lru[t].head != NONE {
+                    let i = self.lru[t].head;
+                    self.evict(host, inout stats, i);
+                }
+            }
+            self.clock = 0;
+        }
+        self.clock += 1;
+    }
+    fn slot(self, rank: usize) -> usize {
+        let (_, i) = self.index.at_index(rank) ?? return NONE;
+        return i;
+    }
+    fn first(self, start: u64) -> usize {
+        let rank = self.index.lower_bound(start);
+        if rank > 0 && self.slots.at[self.slot(rank - 1)].end() > start { return rank - 1; }
+        return rank;
+    }
+    pub fn invalidate(inout self, host: BcHost, inout stats: BcStats, start: u64, end: u64) can(Alloc) {
+        let rank = self.first(start);
+        while rank < self.index.len() {
+            let i = self.slot(rank);
+            if self.slots.at[i].start >= end { break; }
+            self.evict(host, inout stats, i);
+        }
+    }
+    pub fn insert(inout self, host: BcHost, inout stats: BcStats, start: u64, b: BcBuffer) -> u64 can(Alloc) {
+        if b.capacity > self.limit { return 0; }
+        let shared = try host.share(b, 0, (b.len / 512) as u32) else |e| return 0;
+        self.tick(host, inout stats);
+        if self.spare == NONE {
+            try self.slots.push(Entry { start: 0, buf: empty(), ..default }) else |e| { host.release(shared); return 0; };
+            self.spare = self.slots.len() - 1;
+        }
+        // Reserve the index key before any eviction. On failure the original
+        // read still succeeds and all previously cached ranges remain intact.
+        let i = self.spare;
+        let old = try self.index.insert(start, i) else |e| { host.release(shared); return 0; };
+        self.spare = self.slots.at[i].next;
+        if let Some(prior) = old { self.retire(host, inout stats, prior); }
+        let e = Entry { start: start, buf: shared, ..default };
+        self.slots.at[i] = e;
+        let rank = self.index.lower_bound(start);
+        if rank > 0 {
+            let prev = self.slot(rank - 1);
+            if self.slots.at[prev].end() > start { self.evict(host, inout stats, prev); }
+        }
+        let next = self.index.lower_bound(start) + 1;
+        while next < self.index.len() {
+            let j = self.slot(next);
+            if self.slots.at[j].start >= e.end() { break; }
+            self.evict(host, inout stats, j);
+        }
+        while stats.clean_bytes > self.limit - b.capacity || self.index.len() > self.count {
+            let data = self.lru[1].head;
+            let meta = self.lru[0].head;
+            let victim = if data != NONE && (e.tier() == 1 || self.meta <= self.limit / 4 || meta == NONE) { data } else { meta };
+            self.evict(host, inout stats, victim);
+        }
+        self.newest(i);
+        if e.tier() == 0 { self.meta += b.capacity; }
+        stats.clean_bytes += b.capacity;
+        stats.peak_clean_bytes = max(stats.peak_clean_bytes, stats.clean_bytes);
+        return b.len as u64;
+    }
+
+    // Snapshot both boundaries now. A later completion can evict either one
+    // while the single remaining device read is outstanding.
+    pub fn plan(inout self, host: BcHost, inout stats: BcStats, start: u64, n: u32) -> Result[Plan, u32] can(Alloc) {
+        self.tick(host, inout stats);
+        let end = start + (n as u64);
+        let first = self.first(start);
+        let last = self.index.lower_bound(end);
+        var a = start;
+        for rank in first..last {
+            let e = self.slots.at[self.slot(rank)];
+            if e.start > a { break; }
+            a = min(end, e.end());
+        }
+        if a == end && last == first + 1 {
+            let i = self.slot(first);
+            let e = self.slots.at[i];
+            self.unlink(i);
+            self.newest(i);
+            let b = try host.share(e.buf, start - e.start, n);
+            stats.cache_shared_bytes = saturating_add(stats.cache_shared_bytes, b.len as u64);
+            return Ok(Plan { start: start, count: 0, buf: b });
+        }
+        var stop = end;
+        var k = last;
+        while k > first && stop > a {
+            k -= 1;
+            let e = self.slots.at[self.slot(k)];
+            if e.end() < stop { break; }
+            stop = max(a, e.start);
+        }
+        if a == start && stop == end { return Ok(Plan { start: start, count: n, buf: empty() }); }
+        let out = try host.allocate(n);
+        for rank in first..last {
+            let i = self.slot(rank);
+            let e = self.slots.at[i];
+            overlay(out, start, e.buf, e.start);
+            if a == end { self.unlink(i); self.newest(i); }
+        }
+        if a == end { stats.cache_assembly_bytes = saturating_add(stats.cache_assembly_bytes, bytes(n) as u64); }
+        return Ok(Plan { start: a, count: (stop - a) as u32, buf: out });
+    }
+}

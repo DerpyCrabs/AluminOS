@@ -1,0 +1,101 @@
+// A terminal interrupt follows the GGTT receipt. The two arbitration
+// commands and final NOOP still belong to this reservation after the IRQ.
+pub const SUBMIT: u32 = 1u32;
+pub const PREFIX: u32 = 2u32;
+pub const SEAL: u32 = 3u32;
+pub const STREAM: u32 = 4u32;
+pub const FLUSH: u32 = 5u32;
+pub const EXECUTE: u32 = 6u32;
+pub const COMMAND: u32 = 10u32;
+
+@repr(C)
+pub struct Packet {
+    pub start: u32 = 0u32, pub pad_start: u32 = 0u32, pub pad_end: u32 = 0u32,
+    pub tail: u32 = 0u32, pub words: [u32; 40],
+}
+
+pub linear struct RingReservation { packet: Packet }
+
+fn layout(previous: u32) -> Packet
+requires(previous < 4096u32 && previous % 8u32 == 0u32)
+ensures(result.start + 160u32 <= 4096u32 && result.tail < 4096u32 && result.tail % 8u32 == 0u32)
+ensures(result.tail == (result.start + 160u32) % 4096u32)
+ensures(result.words[25] == 0u32 && result.words[36] == 0u32 && result.words[39] == 0u32)
+ensures((previous <= 3936u32 && result.start == previous && result.pad_start == 0u32 && result.pad_end == 0u32) ||
+    (previous > 3936u32 && result.start == 0u32 && result.pad_start == previous && result.pad_end == 4096u32)) {
+    let zero = 0u32;
+    var p = Packet { words: [zero; 40], ..default };
+    if previous > 3936u32 {
+        p.pad_start = previous;
+        p.pad_end = 4096u32;
+    } else { p.start = previous; }
+    p.tail = (p.start + 160u32) % 4096u32;
+    return p;
+}
+
+pub fn reserve(previous: u32, kind: u32, batch: u64, status: u64, seq: u64) -> Result[RingReservation, u32]
+requires(kind >= 1u32 && kind <= 6u32)
+ensures(match result { Ok(_) => true, Err(e) => e == COMMAND, }) {
+    let dispatch = kind != SEAL && kind != FLUSH;
+    if previous >= 4096u32 || previous % 8u32 != 0u32 ||
+    status == 0u64 || status >= 0x100000000u64 || (status & 7u64) != 0u64 ||
+    (dispatch && (batch == 0u64 || batch >= 0x1000000000000u64 || (batch & 7u64) != 0u64)) {
+        return Err(COMMAND);
+    }
+    return Ok(RingReservation { packet: encode(previous, kind, batch, status, seq) });
+}
+
+fn encode(previous: u32, kind: u32, batch: u64, status: u64, seq: u64) -> Packet
+requires(previous < 4096u32 && previous % 8u32 == 0u32)
+requires(status != 0u64 && status < 0x100000000u64 && (status & 7u64) == 0u64)
+requires(kind == SEAL || kind == FLUSH || (batch != 0u64 && batch < 0x1000000000000u64 && (batch & 7u64) == 0u64))
+ensures(result.start + 160u32 <= 4096u32 && result.tail == (result.start + 160u32) % 4096u32)
+ensures(result.words[30] == 0x7a000004u32 && result.words[31] == 0x01104080u32 && result.words[32] == status as u32)
+ensures(result.words[34] == seq as u32 && result.words[35] == (seq >> 32u64) as u32)
+ensures((kind == PREFIX && result.words[36] == 0u32) || (kind != PREFIX && result.words[36] == 0x01000000u32))
+ensures(result.words[37] == 0x04000001u32 && result.words[38] == 0x02800000u32 && result.words[39] == 0u32)
+ensures(kind == SEAL || kind == FLUSH || (result.words[11] == 0x18800101u32 && result.words[12] == batch as u32 && result.words[13] == (batch >> 32u64) as u32))
+ensures((result.words[25] == 0x101010a1u32) == (kind != STREAM && kind != SEAL)) {
+    let dispatch = kind != SEAL && kind != FLUSH;
+    var p = layout(previous);
+    let hi = (seq >> 32u64) as u32;
+    if dispatch {
+        // MI_STORE_DATA_IMM to the private started slot, then predicate
+        // restore, PPGTT batch and retained GGTT workaround batch.
+        p.words[0] = 0x10600003u32;
+        p.words[1] = ((status as u32) & 0xfffff000u32) | 128u32;
+        p.words[3] = seq as u32;
+        p.words[4] = hi;
+        p.words[6] = 0x04000001u32;
+        p.words[7] = 0x14c80002u32;
+        p.words[8] = 0x3b8u32;
+        p.words[9] = 0x0700eff8u32;
+        p.words[11] = 0x18800101u32;
+        p.words[12] = batch as u32;
+        p.words[13] = (batch >> 32u64) as u32;
+        p.words[14] = 0x18800001u32;
+        p.words[15] = 0x0700e800u32;
+        p.words[17] = 0x04000000u32;
+    }
+    if kind != STREAM && kind != SEAL {
+        // Wa_14016712196 depth flush before the full cache drain.
+        p.words[18] = 0x7a000004u32;
+        p.words[19] = 1u32;
+        p.words[24] = 0x7a000204u32;
+        p.words[25] = 0x101010a1u32;
+    }
+    p.words[30] = 0x7a000004u32;
+    p.words[31] = 0x01104080u32;
+    p.words[32] = status as u32;
+    p.words[34] = seq as u32;
+    p.words[35] = hi;
+    if kind != PREFIX { p.words[36] = 0x01000000u32; }
+    p.words[37] = 0x04000001u32;
+    p.words[38] = 0x02800000u32;
+    return p;
+}
+
+pub fn consume(own r: RingReservation) -> Packet {
+    let RingReservation { packet: p } = move r;
+    return p;
+}

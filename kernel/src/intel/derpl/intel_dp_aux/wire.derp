@@ -1,0 +1,201 @@
+import common.{ Bus, Fault, ON, POWER, UNAVAILABLE, BUSY, SIZE, STATUS, TIMEOUT, BOUNDS, NACK, DEFER, INVALID, fail, detail, now, relax, read, write, checked, delay, pause, done };
+
+const CLEAR: u32 = 0x52000000u32;
+const ZERO: u8 = 0u8;
+
+@repr(C)
+pub struct Packet { pub bytes: [u8; 20] = [ZERO; 20], pub len: u32 = 0u32 }
+@repr(C)
+pub struct Reply { pub error: Fault, pub data: Packet }
+@repr(C)
+pub struct Block { pub error: Fault, pub bytes: [u8; 128] = [ZERO; 128] }
+
+pub fn control(len: u32) -> u32
+ensures(result == 0u32 || (len >= 1u32 && len <= 20u32 && ((result >> 20u32) & 31u32) == len)) {
+    if len == 0u32 || len > 20u32 { return 0u32; }
+    return ON | CLEAR | POWER | (3u32 << 26u32) | (len << 20u32) | (17u32 << 5u32) | 31u32;
+}
+
+pub fn header(addr: u32, count: u32, writing: bool) -> u32
+ensures(result == 0u32 || (count > 0u32 && count <= 16u32 && addr <= 0x100000u32 - count && ((result >> 8u32) & 0xfffffu32) == addr)) {
+    if count == 0u32 || count > 16u32 || addr > 0x100000u32 - count { return 0u32; }
+    let cmd = if writing { ON } else { 0x90000000u32 };
+    return cmd | (addr << 8u32) | (count - 1u32);
+}
+
+pub fn transfer(io: Bus, ctl: u32, tx: Packet, capacity: u32) -> Result[Packet, Fault]
+ensures(match result { Ok(p) => p.len > 0u32 && p.len <= capacity && p.len <= 20u32, Err(_) => true, }) {
+    if tx.len < 1u32 || tx.len > 20u32 || capacity < 1u32 || capacity > 20u32 { return Err(fail(SIZE)); }
+    let before = try checked(io, ctl);
+    if (before & POWER) == 0u32 { return Err(fail(UNAVAILABLE)); }
+    if (before & ON) != 0u32 { return Err(fail(BUSY)); }
+    for i in 0usize..5usize {
+        if i * 4usize >= (tx.len as usize) { break; }
+        var word = 0u32;
+        for j in 0usize..4usize {
+            let k = i * 4usize + j;
+            word = word << 8u32;
+            if k < (tx.len as usize) { word |= tx.bytes[k] as u32; }
+        }
+        try write(io, ctl +% (4u32 + 4u32 * (i as u32)), word);
+    }
+    try write(io, ctl, control(tx.len));
+    let start = now(io);
+    for attempt in 0usize..100000usize {
+        let v = try checked(io, ctl);
+        if (v & ON) == 0u32 {
+            try write(io, ctl, v | CLEAR);
+            if (v & CLEAR) != 0x40000000u32 { return Err(detail(STATUS, v)); }
+            let n = (v >> 20u32) & 31u32;
+            if n == 0u32 || n > capacity { return Err(fail(SIZE)); }
+            var rx = Packet { len: n, ..default };
+            for i in 0usize..5usize {
+                if i * 4usize >= (n as usize) { break; }
+                let word = try read(io, ctl +% (4u32 + 4u32 * (i as u32)));
+                for j in 0usize..4usize {
+                    let k = i * 4usize + j;
+                    if k < (n as usize) { rx.bytes[k] = (word >> (24u32 - 8u32 * (j as u32))) as u8; }
+                }
+            }
+            return Ok(rx);
+        }
+        if now(io) -% start >= 10000000u64 { break; }
+        relax(io);
+    }
+    return Err(fail(TIMEOUT));
+}
+
+pub fn finish(r: Result[Packet, Fault]) -> Reply {
+    return match r {
+        Ok(p) => Reply { data: p, error: fail(0) },
+        Err(e) => Reply { data: Packet { ..default }, error: e },
+    };
+}
+
+pub fn exchange(io: Bus, ctl: u32, tx: Packet, capacity: u32) -> Reply {
+    return finish(transfer(io, ctl, tx, capacity));
+}
+
+pub fn reply(rx: Packet, count: u32, writing: bool) -> u32
+ensures(result == 0u32 || result == INVALID || result == BOUNDS || result == DEFER || result == NACK) {
+    if count < 1u32 || count > 16u32 { return BOUNDS; }
+    let limit = if writing { 2u32 } else { count + 1u32 };
+    if rx.len == 0u32 || rx.len > limit { return INVALID; }
+    let ack = rx.bytes[0] >> 4u8;
+    if ack == 1u8 { return NACK; }
+    if ack == 2u8 { return DEFER; }
+    if ack != 0u8 { return INVALID; }
+    if writing {
+        if rx.len == 1u32 || (rx.bytes[1] as u32) == count { return 0u32; }
+    } else if rx.len == limit { return 0u32; }
+    return INVALID;
+}
+
+pub fn packet(count: u32, data: u32) -> Packet
+ensures(result.len == count) {
+    var p = Packet { len: count, ..default };
+    for i in 0usize..4usize { p.bytes[i] = (data >> (8u32 * (i as u32))) as u8; }
+    return p;
+}
+
+pub fn le(p: Packet) -> u32
+ensures(result <= 16777215u32) {
+    return (p.bytes[0] as u32) | ((p.bytes[1] as u32) << 8u32) | ((p.bytes[2] as u32) << 16u32);
+}
+
+fn payload(rx: Packet, n: u32) -> Packet
+ensures(result.len == n) {
+    var p = Packet { len: n, ..default };
+    for i in 0usize..16usize {
+        if i < (n as usize) { p.bytes[i] = rx.bytes[i + 1usize]; }
+    }
+    return p;
+}
+
+pub fn native(io: Bus, ctl: u32, addr: u32, data: Packet, writing: bool) -> Result[Packet, Fault]
+ensures(match result { Ok(p) => p.len <= 16u32 && (if writing { p.len == 0u32 } else { p.len == data.len }), Err(_) => true, }) {
+    let h = header(addr, data.len, writing);
+    if h == 0u32 || data.len > 16u32 { return Err(fail(BOUNDS)); }
+    var tx = packet(4, bswap(h));
+    if writing {
+        tx.len = 4u32 + data.len;
+        for i in 0usize..16usize { tx.bytes[i + 4usize] = data.bytes[i]; }
+    }
+    let rx = try transfer(io, ctl, tx, if writing { 2u32 } else { data.len + 1u32 });
+    let code = reply(rx, data.len, writing);
+    if code != 0u32 { return Err(fail(code)); }
+    return Ok(payload(rx, if writing { 0u32 } else { data.len }));
+}
+
+// Policy 0 is a single request, 1 training, 2 TC discovery, 3 eDP discovery,
+// Even the final deferred reply incurs its wait.
+pub fn request(io: Bus, ctl: u32, addr: u32, data: Packet, writing: bool, policy: u32) -> Result[Packet, Fault]
+ensures(match result { Ok(p) => p.len <= 16u32, Err(_) => true, }) {
+    let limit = if policy == 3u32 { 30usize } else { 7usize };
+    for i in 0usize..30usize {
+        if i >= limit { break; }
+        match native(io, ctl, addr, data, writing) {
+            Ok(p) => { return Ok(p); },
+            Err(e) => {
+                if policy == 0u32 { return Err(e); }
+                if e.code == DEFER {
+                    if policy >= 3u32 { try delay(io, 400000); } else { try pause(io, 400000, policy == 1u32); }
+                } else if policy == 3u32 && e.code == STATUS && (e.detail & 0x12000000u32) != 0u32 {
+                    try delay(io, 10000000);
+                } else if (policy == 2u32 || policy == 3u32) && (e.code == NACK || e.code == INVALID || e.code == BOUNDS) {
+                    return Err(fail(UNAVAILABLE));
+                } else { return Err(e); }
+            },
+        }
+    }
+    return Err(fail(TIMEOUT));
+}
+
+pub fn dpcd(io: Bus, ctl: u32, addr: u32, data: Packet, writing: bool, retry: bool) -> Reply {
+    return finish(request(io, ctl, addr, data, writing, if retry { 1u32 } else { 0u32 }));
+}
+
+pub fn send(io: Bus, ctl: u32, addr: u32, n: u32, value: u32, retry: bool) -> Result[(), Fault] {
+    let ack = try request(io, ctl, addr, packet(n, value), true, if retry { 1u32 } else { 0u32 });
+    return Ok(());
+}
+
+fn i2c(io: Bus, ctl: u32, tx: Packet, n: u32) -> Result[Packet, Fault]
+ensures(match result { Ok(p) => p.len == n && n <= 16u32, Err(_) => true, }) {
+    if n > 16u32 { return Err(fail(SIZE)); }
+    for i in 0usize..7usize {
+        let rx = try transfer(io, ctl, tx, n + 1u32);
+        let ack = rx.bytes[0] >> 4u8;
+        if ack == 0u8 && rx.len == n + 1u32 { return Ok(payload(rx, n)); }
+        if ack != 2u8 && ack != 8u8 { return Err(detail(STATUS, rx.bytes[0] as u32)); }
+        try pause(io, 400000, false);
+    }
+    return Err(fail(TIMEOUT));
+}
+
+fn chunks(io: Bus, ctl: u32, block: u32, inout result: Block) -> Result[(), Fault] {
+    if block >= 2u32 {
+        var segment = packet(5, 0x00300040);
+        segment.bytes[4] = (block / 2u32) as u8;
+        let ack = try i2c(io, ctl, segment, 0);
+    }
+    var offset = packet(5, 0x00500040);
+    offset.bytes[4] = ((block & 1u32) << 7u32) as u8;
+    let ack = try i2c(io, ctl, offset, 0);
+    for i in 0usize..8usize {
+        let p = try i2c(io, ctl, packet(4, 0x0f500050), 16);
+        for j in 0usize..16usize { result.bytes[i * 16usize + j] = p.bytes[j]; }
+    }
+    return Ok(());
+}
+
+pub fn edid_block(io: Bus, ctl: u32, block: u32) -> Block
+ensures(block < 16u32 || result.error.code == SIZE) {
+    var b = Block { error: fail(SIZE), ..default };
+    if block >= 16u32 { return b; }
+    let first = done(chunks(io, ctl, block, inout b));
+    let stop = finish(i2c(io, ctl, packet(3, 0x00500010), 0));
+    b.error = if first.code == 0u32 { stop.error } else { first };
+    return b;
+}
+

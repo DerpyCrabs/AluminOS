@@ -1,0 +1,124 @@
+import std.alloc.mem.{ copy_bytes };
+// Status 0 succeeds. Codes 1..7 follow BlockDevice errors in declaration order.
+pub const BOUNDS: u32 = 1;
+pub const BUSY: u32 = 2;
+pub const READ_ONLY: u32 = 3;
+pub const DEVICE: u32 = 4;
+pub const UNAVAILABLE: u32 = 6;
+pub const RESOURCES: u32 = 7;
+pub const INVALID: u32 = 8;
+
+pub const READ: u32 = 1;
+pub const WRITE: u32 = 2;
+pub const FLUSH: u32 = 3;
+pub const DIRECT: u32 = 4;
+pub const FUA: u32 = 5;
+pub const POLL: u32 = 6;
+pub const WAIT: u32 = 7;
+pub const ACTIVATE: u32 = 8;
+pub const CLASS: u32 = 9;
+pub const BEGIN: u32 = 10;
+pub const COMMIT: u32 = 11;
+pub const ALLOCATE: u32 = 12;
+pub const SHARE: u32 = 13;
+pub const RELEASE: u32 = 14;
+pub const DMA_ALLOC: u32 = 15;
+pub const DMA_DROP: u32 = 16;
+
+pub const MAX_DIRTY_BYTES: usize = 33554432;
+pub const MAX_CLEAN_BYTES: usize = 2147483648;
+pub const DEFAULT_CLEAN_BYTES: usize = 67108864;
+pub const MAX_DIRTY_RANGES: usize = 256;
+pub const MAX_CLEAN_RANGES: usize = 16384;
+pub const MAX_READ_REQUESTS: usize = 64;
+pub const MAX_COVERAGE_SECTORS: usize = 2048;
+
+@repr(C)
+pub struct BcLimits {
+    pub sectors: u64, pub depth: usize, pub read_depth: usize, pub transfer: u32,
+    pub read_only: bool = false, pub flush: bool = true, pub fua: bool = false, pub direct: bool = false,
+}
+@repr(C)
+pub struct BcStats {
+    pub peak_device_reads: usize = 0, pub cache_shared_bytes: u64 = 0, pub cache_assembly_bytes: u64 = 0,
+    pub cache_adopted_bytes: u64 = 0, pub device_reads: u64 = 0, pub device_read_bytes: u64 = 0,
+    pub device_write_bytes: u64 = 0, pub cache_hit_bytes: u64 = 0, pub peak_clean_bytes: usize = 0,
+    pub read_hits: u64 = 0, pub coalesced: u64 = 0, pub merged_writes: u64 = 0, pub device_writes: u64 = 0,
+    pub flushes: u64 = 0, pub peak_dirty_bytes: usize = 0, pub peak_device_writes: usize = 0,
+    pub direct_dma_reads: u64 = 0, pub direct_dma_read_bytes: u64 = 0, pub direct_dma_writes: u64 = 0,
+    pub dirty_bytes: usize = 0, pub clean_bytes: usize = 0, pub failure: u32 = 0,
+}
+
+// The host keeps a stable ReadBuffer per token. A shared view has its own token
+// and retains the capacity of its entire backing. Zero denotes a borrowed input.
+@repr(C)
+pub struct BcBuffer {
+    pub token: usize = 0, pub data: usize = 0, pub len: usize = 0, pub capacity: usize = 0, pub pages: bool = false,
+}
+@repr(C)
+pub struct BcIo {
+    pub op: u32 = 0, pub status: u32 = 0, pub sector: u64 = 0, pub sectors: u32 = 0, pub class: u32 = 0,
+    pub buf: BcBuffer,
+}
+pub fn empty() -> BcBuffer { return BcBuffer { ..default }; }
+pub fn message(op: u32) -> BcIo { return BcIo { op: op, buf: empty(), ..default }; }
+pub fn error(code: u32) -> BcIo { return BcIo { status: code, buf: empty(), ..default }; }
+
+// Device calls are synchronous, nonblocking and run outside the registry lock.
+// POLL returns op 0 (pending), READ (owned), WRITE or FLUSH. WAIT puts readiness
+// in sectors. WRITE borrows a token to clone, FUA borrows bytes. DIRECT consumes
+// a DMA token on every attempt. DMA_ALLOC returns token zero on exhaustion.
+// ALLOCATE returns exclusive bytes of exactly the requested sector count.
+// SHARE slices at a relative sector offset. RELEASE and DMA_DROP consume tokens.
+@repr(C)
+pub struct BcHost {
+    pub ctx: usize, pub limits: fn(usize) -> BcLimits, pub call: fn(usize, BcIo) -> BcIo can(Alloc),
+}
+impl BcHost {
+    pub fn config(self) -> BcLimits { let f = self.limits; return f(self.ctx); }
+    pub fn send(self, req: BcIo) -> BcIo can(Alloc) {
+        let f = self.call;
+        return f(self.ctx, req);
+    }
+    pub fn release(self, b: BcBuffer) can(Alloc) {
+        if b.token != 0 { let _ = self.send(BcIo { op: RELEASE, buf: b, ..default }); }
+    }
+    pub fn drop_dma(self, token: usize) can(Alloc) {
+        if token != 0 { let _ = self.send(BcIo { op: DMA_DROP, buf: BcBuffer { token: token, ..default }, ..default }); }
+    }
+    pub fn allocate(self, n: u32) -> Result[BcBuffer, u32] can(Alloc) {
+        let r = self.send(BcIo { op: ALLOCATE, sectors: n, buf: empty(), ..default });
+        if r.status != 0 || !valid(r.buf, n) || r.buf.capacity != bytes(n) {
+            self.release(r.buf);
+            return Err(RESOURCES);
+        }
+        return Ok(r.buf);
+    }
+    pub fn share(self, b: BcBuffer, offset: u64, n: u32) -> Result[BcBuffer, u32] can(Alloc) {
+        let r = self.send(BcIo { op: SHARE, sector: offset, sectors: n, buf: b, ..default });
+        if r.status != 0 { return Err(r.status); }
+        if !valid(r.buf, n) || r.buf.data != b.data + (offset as usize) * 512 || r.buf.capacity != b.capacity {
+            self.release(r.buf);
+            return Err(DEVICE);
+        }
+        return Ok(r.buf);
+    }
+}
+pub fn bytes(n: u32) -> usize { return (n as usize) * 512; }
+pub fn valid(b: BcBuffer, n: u32) -> bool {
+    return b.token != 0 && b.data != 0 && b.len == bytes(n) && b.capacity >= b.len && b.len <= usize.MAX - b.data;
+}
+pub fn overlap(a: u64, end_a: u64, b: u64, end_b: u64) -> bool {
+    return a < end_b && b < end_a;
+}
+
+// Both views are validated on entry. Only freshly allocated, exclusive storage
+// can be the destination, and only the intersection of the sector spans moves.
+pub fn overlay(dst: BcBuffer, base: u64, src: BcBuffer, start: u64) {
+    let a = max(base, start);
+    let b = min(base + (dst.len / 512) as u64, start + (src.len / 512) as u64);
+    if a >= b { return; }
+    let to = dst.data + ((a - base) as usize) * 512;
+    let from = src.data + ((a - start) as usize) * 512;
+    trust(RawPtr) { copy_bytes(to as *mut u8, from as *u8, ((b - a) as usize) * 512); }
+}

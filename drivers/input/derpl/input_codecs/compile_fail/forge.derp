@@ -1,0 +1,4 @@
+import ps2.{ Decoder, IcKeyboard };
+
+// DL2001
+fn forge(k: IcKeyboard) -> Decoder { return Decoder { state: k }; }

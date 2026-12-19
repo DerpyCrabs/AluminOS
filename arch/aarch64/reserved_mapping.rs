@@ -8,16 +8,16 @@ use core::mem::ManuallyDrop;
 #[allow(dead_code)]
 pub struct SharedPhysExtent {
     pages: Pages<'static>,
+    kind: SharedKind,
 }
 
 #[allow(dead_code)]
 impl SharedPhysExtent {
-    // This backend does not implement commit_shared_batch.
-    pub fn new_data(_pages: Pages<'static>) -> Option<Arc<Self>> {
-        None
+    pub fn new_data(pages: Pages<'static>) -> Option<Arc<Self>> {
+        Some(Arc::new(Self { pages, kind: SharedKind::Data }))
     }
     pub fn new(pages: Pages<'static>) -> Arc<Self> {
-        Arc::new(Self { pages })
+        Arc::new(Self { pages, kind: SharedKind::Immutable })
     }
     #[inline]
     pub fn bytes(&self) -> u64 {
@@ -33,6 +33,7 @@ impl SharedPhysExtent {
     }
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
+        assert!(self.kind == SharedKind::Immutable, "writable aliases cannot lend immutable slices");
         self.pages.as_bytes()
     }
 }
@@ -40,15 +41,72 @@ impl SharedPhysExtent {
 // Partial decommit requires base-page leaves. Keep reservation publications
 // below a 2 MiB block; ordinary whole allocations retain block admission.
 const RESERVATION_CHUNK_PAGES: u64 = 504;
-struct Commitment { offset: u64, pages: ManuallyDrop<Pages<'static>> }
+impl ReservationAccess {
+    fn permissions(self) -> Option<Permissions> {
+        match self {
+            Self::NoAccess => None,
+            Self::ReadOnly => Some(Permissions::ReadOnly),
+            Self::ReadWrite => Some(Permissions::ReadWrite),
+            Self::ReadExecute => Some(Permissions::ReadExecute),
+        }
+    }
+}
+
+pub(crate) enum Backing {
+    Private(Pages<'static>),
+    Shared { extent: Arc<SharedPhysExtent>, start: u64, bytes: u64 },
+}
+impl Backing {
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Self::Private(pages) => pages.range().page_count() * PAGE_SIZE,
+            Self::Shared { bytes, .. } => *bytes,
+        }
+    }
+    fn phys_start(&self) -> u64 {
+        match self {
+            Self::Private(pages) => pages.range().start().get(),
+            Self::Shared { extent, start, .. } => extent.phys_start() + start,
+        }
+    }
+    fn hhdm(&self) -> u64 {
+        match self {
+            Self::Private(pages) => pages.address() as u64 - pages.range().start().get(),
+            Self::Shared { extent, .. } => extent.hhdm(),
+        }
+    }
+    pub(crate) fn permits(&self, access: ReservationAccess) -> bool {
+        match self {
+            Self::Private(_) => true,
+            Self::Shared { extent, start, bytes } => extent.kind.permits(access)
+                && start % PAGE_SIZE == 0 && start.checked_add(*bytes).is_some_and(|end| end <= extent.bytes()),
+        }
+    }
+    fn split_off(&mut self, delta: u64) -> Result<Self, &'static str> {
+        match self {
+            Self::Private(pages) => pages.split_off(delta / PAGE_SIZE).map(Self::Private)
+                .map_err(|_| "reservation backing metadata"),
+            Self::Shared { extent, start, bytes } => {
+                let tail = Self::Shared { extent: Arc::clone(extent), start: *start + delta, bytes: *bytes - delta };
+                *bytes = delta;
+                Ok(tail)
+            }
+        }
+    }
+}
+struct Commitment {
+    offset: u64,
+    backing: ManuallyDrop<Backing>,
+    permissions: Option<Permissions>,
+}
 impl Commitment {
-    fn bytes(&self) -> u64 { self.pages.range().page_count() * PAGE_SIZE }
-    fn mapping(&self, base: u64, offset: u64) -> Result<Mapping, &'static str> {
+    fn bytes(&self) -> u64 { self.backing.bytes() }
+    fn mapping(&self, base: u64, offset: u64, permissions: Permissions) -> Result<Mapping, &'static str> {
         let bytes = (self.bytes() - offset).min(RESERVATION_CHUNK_PAGES * PAGE_SIZE);
         Mapping::new(
             VirtRange::new(VirtAddr::new(base + self.offset + offset), bytes).map_err(|_| "commit virtual range")?,
-            PhysRange::new(PhysAddr::new(self.pages.range().start().get() + offset), bytes).map_err(|_| "commit backing range")?,
-            Permissions::ReadWrite, MemoryKind::Normal,
+            PhysRange::new(PhysAddr::new(self.backing.phys_start() + offset), bytes).map_err(|_| "commit backing range")?,
+            permissions, MemoryKind::Normal,
         ).map_err(|_| "commit geometry")
     }
 }
@@ -78,18 +136,26 @@ impl OwnedReservation {
     /// Partition backing before the table lock. Failure may leave finer extents,
     /// but never changes coverage or releases pages. All new metadata is prepared
     /// here so publication/retirement performs no allocator calls.
-    pub(crate) fn prepare_decommit(&mut self, offset: u64, bytes: u64) -> Result<RetiredReservation, &'static str> {
+    pub(crate) fn prepare_protect(&mut self, offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), &'static str> {
         if (offset | bytes) % PAGE_SIZE != 0 || !self.contains_committed(offset, bytes) {
-            return Err("decommit range not fully committed");
+            return Err("reservation range not fully committed");
         }
-        self.committed.try_reserve(2).map_err(|_| "decommit metadata allocation")?;
-        for boundary in [offset, offset + bytes] {
-            if let Some(index) = self.committed.iter().position(|c| c.offset < boundary && boundary < c.offset + c.bytes()) {
-                let chunk = &mut self.committed[index];
-                let pages = chunk.pages.split_off((boundary - chunk.offset) / PAGE_SIZE).map_err(|_| "decommit backing metadata")?;
-                self.committed.push(Commitment { offset: boundary, pages: ManuallyDrop::new(pages) });
+        let end = offset + bytes;
+        if self.committed.iter().any(|c| c.offset < end && offset < c.offset + c.bytes() && !c.backing.permits(access)) {
+            return Err("incompatible shared backing access");
+        }
+        self.committed.try_reserve(2).map_err(|_| "reservation metadata allocation")?;
+        for boundary in [offset, end] {
+            if let Some(chunk) = self.committed.iter_mut().find(|c| c.offset < boundary && boundary < c.offset + c.bytes()) {
+                let permissions = chunk.permissions;
+                let backing = ManuallyDrop::new(chunk.backing.split_off(boundary - chunk.offset)?);
+                self.committed.push(Commitment { offset: boundary, backing, permissions });
             }
         }
+        Ok(())
+    }
+    pub(crate) fn prepare_decommit(&mut self, offset: u64, bytes: u64) -> Result<RetiredReservation, &'static str> {
+        self.prepare_protect(offset, bytes, ReservationAccess::NoAccess)?;
         let mut retired = RetiredReservation { committed: Vec::new() };
         retired.committed.try_reserve(self.committed.iter().filter(|c| c.offset >= offset && c.offset < offset + bytes).count())
             .map_err(|_| "decommit retirement metadata")?;
@@ -123,7 +189,7 @@ impl OwnedReservation {
 pub struct RetiredReservation { committed: Vec<Commitment> }
 impl RetiredReservation {
     pub fn release(self) {
-        for chunk in self.committed { drop(ManuallyDrop::into_inner(chunk.pages)); }
+        for chunk in self.committed { drop(ManuallyDrop::into_inner(chunk.backing)); }
     }
 }
 impl Active {
@@ -140,6 +206,24 @@ impl Active {
             Ok(span) => span,
             Err(error) => return Ok(Err(error)),
         };
+        self.finish_reservation(span)
+    }
+    pub(crate) fn reserve_owned_at_inner(&mut self, address: u64, bytes: u64)
+        -> Result<Result<OwnedReservation, &'static str>, &'static str> {
+        if self._final_tables.is_none() { return Err("reservation mapping owner poisoned"); }
+        let span = if address < WINDOW_START {
+            self.low_owned_ranges.reserve_exact(address, bytes)
+        } else {
+            self.owned_ranges.reserve_exact(address, bytes)
+        };
+        match span {
+            Ok(span) => self.finish_reservation(span),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+    fn finish_reservation(&self, span: owned_ranges::Span)
+        -> Result<Result<OwnedReservation, &'static str>, &'static str> {
+        let bytes = span.end() - span.start();
         let range = VirtRange::new(VirtAddr::new(span.start()), bytes).map_err(|_| "reservation range")?;
         if !self._final_tables.as_ref().ok_or("reservation tables absent")?.intentions_vacant(range)
             .map_err(|_| "reservation inspection")? {
@@ -148,46 +232,75 @@ impl Active {
         Ok(Ok(OwnedReservation { span, roots: self.roots, healthy: true, committed: Vec::new() }))
     }
     /// # Safety
-    /// Authenticated shared mapping transaction; caller prepared metadata and
-    /// supplies exclusive, initialized Pages. No new range is exposed yet.
+    /// Authenticated table transaction with prepared, retained backing.
     pub(crate) unsafe fn commit_owned_inner(&mut self, owner: &mut OwnedReservation,
-        offset: u64, pages: Pages<'static>) -> Result<(), &'static str> {
+        offset: u64, backing: Backing, access: ReservationAccess) -> Result<(), &'static str> {
         owner.check(self)?;
-        // Retain backing before the first PTE publication. Any subsequent error
-        // quarantines both the capability and its physical pages, even on Drop.
         if owner.committed.len() == owner.committed.capacity() { return Err("commit slot not prepared"); }
         owner.healthy = false;
-        owner.committed.push(Commitment { offset, pages: ManuallyDrop::new(pages) });
+        let permissions = access.permissions();
+        owner.committed.push(Commitment { offset, backing: ManuallyDrop::new(backing), permissions });
         let chunk = owner.committed.last().ok_or("commit slot absent")?;
-        for at in (0..chunk.bytes()).step_by((RESERVATION_CHUNK_PAGES * PAGE_SIZE) as usize) {
-            // SAFETY: prepared disjoint subrange of this authentic reservation;
-            // retained initialized Pages and exclusive table publication guard.
-            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(
-                chunk.mapping(owner.address(), at)?, None) }?;
+        if let Some(p) = permissions {
+            for at in (0..chunk.bytes()).step_by((RESERVATION_CHUNK_PAGES * PAGE_SIZE) as usize) {
+                let mapping = chunk.mapping(owner.address(), at, p)?;
+                // SAFETY: disjoint vacant subrange with backing retained before publication.
+                unsafe {
+                    match &*chunk.backing {
+                        Backing::Private(_) => {
+                            self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(mapping, None)?;
+                        }
+                        Backing::Shared { .. } => self.change_owned(mapping, Change::Map { hhdm: chunk.backing.hhdm() })?,
+                    }
+                }
+            }
         }
         owner.healthy = true;
         Ok(())
     }
     /// # Safety
-    /// Caller excludes accesses and pins to this range. Boundary partitions and
-    /// retirement slots were prepared outside the shared table transaction.
-    pub(crate) unsafe fn decommit_owned_inner(&mut self, owner: &mut OwnedReservation,
+    /// The caller holds the table transaction and excludes concurrent accesses.
+    /// Both ends were partitioned before entering the transaction.
+    pub(crate) unsafe fn protect_reservation_inner(&mut self, owner: &mut OwnedReservation,
+        offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), &'static str> {
+        owner.check(self)?;
+        if !owner.contains_committed(offset, bytes) { return Err("reservation coverage changed"); }
+        let end = offset + bytes;
+        let base = owner.address();
+        let next = access.permissions();
+        owner.healthy = false;
+        for chunk in &mut owner.committed {
+            if chunk.offset >= end || chunk.offset + chunk.bytes() <= offset { continue; }
+            if chunk.offset < offset || chunk.offset + chunk.bytes() > end || !chunk.backing.permits(access) {
+                return Err("reservation partition mismatch");
+            }
+            if chunk.permissions == next { continue; }
+            let hhdm = chunk.backing.hhdm();
+            for at in (0..chunk.bytes()).step_by((RESERVATION_CHUNK_PAGES * PAGE_SIZE) as usize) {
+                let (p, change) = match chunk.permissions {
+                    Some(old) => (old, Change::Reserved { access: next, hhdm }),
+                    None => (next.ok_or("absent reservation access")?, Change::Map { hhdm }),
+                };
+                // SAFETY: current permissions and physical identity come from the retained lease.
+                unsafe { self.change_owned(chunk.mapping(base, at, p)?, change) }?;
+            }
+            chunk.permissions = next;
+        }
+        owner.healthy = true;
+        Ok(())
+    }
+    /// Detach only verified vacant chunks after revoking their mappings.
+    pub(crate) fn decommit_owned_inner(&mut self, owner: &mut OwnedReservation,
         offset: u64, bytes: u64, mut retired: RetiredReservation) -> Result<RetiredReservation, &'static str> {
         owner.check(self)?;
-        if !owner.contains_committed(offset, bytes) { return Err("decommit coverage changed"); }
         let end = offset.checked_add(bytes).ok_or("decommit overflow")?;
-        let count = owner.committed.iter().filter(|c| c.offset >= offset && c.offset < end).count();
-        if count == 0 || retired.committed.capacity() < count { return Err("decommit not prepared"); }
-        owner.healthy = false;
-        for chunk in owner.committed.iter().filter(|c| c.offset >= offset && c.offset < end) {
-            if chunk.offset + chunk.bytes() > end { return Err("decommit partition mismatch"); }
-            for at in (0..chunk.bytes()).step_by((RESERVATION_CHUNK_PAGES * PAGE_SIZE) as usize) {
-                // SAFETY: retained backing and exact owned extent; this completes
-                // all-CPU invalidation before any backing may become reusable.
-                unsafe { self.change_owned(chunk.mapping(owner.address(), at)?, None) }
-                    .map_err(|_| "decommit publication failed")?;
-            }
+        let mut chunks = owner.committed.iter().filter(|c| c.offset >= offset && c.offset < end);
+        let count = chunks.clone().count();
+        if count == 0 || retired.committed.capacity() < count
+            || chunks.any(|c| c.permissions.is_some() || c.offset + c.bytes() > end) {
+            return Err("decommit not prepared");
         }
+        owner.healthy = false;
         let range = VirtRange::new(VirtAddr::new(owner.address() + offset), bytes).map_err(|_| "decommit range")?;
         if !self._final_tables.as_ref().ok_or("decommit tables absent")?.intentions_vacant(range).map_err(|_| "decommit inspection")? {
             return Err("decommitted range not vacant");
@@ -209,10 +322,12 @@ impl Active {
         owner.check(self)?;
         owner.healthy = false;
         for chunk in &owner.committed {
+            let Some(p) = chunk.permissions else { continue; };
             for at in (0..chunk.bytes()).step_by((RESERVATION_CHUNK_PAGES * PAGE_SIZE) as usize) {
                 // SAFETY: exact retained owned mapping; change_owned completes
                 // broadcast BBM invalidation and root verification before return.
-                unsafe { self.change_owned(chunk.mapping(owner.address(), at)?, None) }?;
+                unsafe { self.change_owned(chunk.mapping(owner.address(), at, p)?,
+                    Change::Reserved { access: None, hhdm: chunk.backing.hhdm() }) }?;
             }
         }
         let range = VirtRange::new(VirtAddr::new(owner.address()), owner.bytes()).map_err(|_| "reservation retirement range")?;
@@ -220,7 +335,11 @@ impl Active {
             .map_err(|_| "reservation retirement inspection")? {
             return Err("retired reservation not vacant");
         }
-        let _remembered = self.owned_ranges.release(owner.span)?;
+        if owner.address() < WINDOW_START {
+            self.low_owned_ranges.release(owner.span)?;
+        } else {
+            self.owned_ranges.release(owner.span)?;
+        }
         Ok(RetiredReservation { committed: owner.committed })
     }
 }

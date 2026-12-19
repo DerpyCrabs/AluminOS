@@ -1,0 +1,141 @@
+import desktop.{ Desktop };
+import windows.{ Windows, Info, Create, VISIBLE, MESSAGE };
+import queue.{ Msg, message };
+import geometry.{ point, rect, Bounds, Rect, Size, scaled, frame };
+
+@repr(C)
+pub struct Change {
+    pub flags: u32 = 0,
+    pub moved: bool = false,
+    pub resized: bool = false,
+    pub visibility: bool = false,
+    pub probe: bool = false,
+    pub repaint: bool = false
+}
+
+@repr(C)
+pub struct Call { pub proc: u64 = 0, pub native_move: u64 = 0, pub dpi: i32 = 0, pub msg: Msg }
+
+pub fn idle() -> Call { return Call { msg: message(0, 0, 0, 0), ..default }; }
+
+pub fn prepare(c: Create, output: Size) -> Bounds {
+    var b = c.bounds;
+    if b.width <= 0 { b.width = 1280; }
+    if b.height <= 0 { b.height = 720; }
+    let root = c.parent != MESSAGE && c.style & 0x40000000 == 0;
+    if b.x == i32.MIN || (root && (b.x < -100000 || b.x > 100000)) { b.x = (saturating_sub(output.width, b.width as u32) / 2) as i32; }
+    if b.y == i32.MIN || (root && (b.y < -100000 || b.y > 100000)) { b.y = (saturating_sub(output.height, b.height as u32) / 2) as i32; }
+    return b;
+}
+
+pub fn position(inout d: Desktop, tid: u64, h: u64, after: u64, b: Bounds, flags: u32, inout change: Change) -> bool {
+    let i = d.windows.index(h) ?? return false;
+    if flags & 4 == 0 && !d.windows.reorder(h, after) { return false; }
+    let dpi = d.scale(tid);
+    let old = d.windows.items.at[i].info;
+    var w = old;
+    if flags & 2 == 0 {
+        w.bounds.x = scaled(b.x, dpi, true);
+        w.bounds.y = scaled(b.y, dpi, true);
+    }
+    let cx = scaled(b.width, dpi, true);
+    let cy = scaled(b.height, dpi, true);
+    if flags & 1 == 0 && cx > 0 && cy > 0 {
+        w.bounds.width = cx;
+        w.bounds.height = cy;
+    }
+    if flags & 128 != 0 { w.style &= ~VISIBLE; } else if flags & 64 != 0 { w.style |= VISIBLE; }
+    let moved = w.bounds.x != old.bounds.x || w.bounds.y != old.bounds.y;
+    let resized = w.bounds.width != old.bounds.width || w.bounds.height != old.bounds.height;
+    let shown = w.shown() != old.shown();
+    var bits = flags & ~3u32;
+    if !resized { bits |= 1; }
+    if !moved { bits |= 2; }
+    if shown { bits |= 0x8000; }
+    d.windows.items.at[i].info = w;
+    if shown { d.windows.clear_hidden(); }
+    change = Change {
+        flags: bits,
+        moved: moved,
+        resized: resized,
+        visibility: shown,
+        probe: w.parent == 0 && w.native != 0 && (resized || flags & 32 != 0),
+        repaint: (shown || resized) && flags & 8 == 0
+    };
+    return true;
+}
+
+pub fn apply_nc(inout windows: Windows, h: u64, p: Rect, r: Rect) -> bool {
+    let i = windows.index(h) ?? return false;
+    let b = windows.items.at[i].info.bounds;
+    if b.x != p.left || b.y != p.top || saturating_add(b.x, b.width) != p.right || saturating_add(b.y, b.height) != p.bottom { return false; }
+    if r.left < p.left || r.top < p.top || r.right > p.right || r.bottom > p.bottom || r.right < r.left || r.bottom < r.top { return false; }
+    windows.items.at[i].info.inset = rect(p.left - r.left, p.top - r.top, p.right - r.right, p.bottom - r.bottom);
+    windows.items.at[i].info.probed = true;
+    windows.items.at[i].info.decorated = p.top == r.top;
+    return true;
+}
+
+pub fn dispatch(windows: Windows, m: Msg, now: u64) -> Call {
+    let w = windows.get(m.hwnd);
+    var c = Call { msg: m, proc: w.wnd_proc, dpi: w.dpi, ..default };
+    if m.code == 275 && m.lparam != 0 {
+        c.proc = m.lparam;
+        c.msg.lparam = now / 1000000;
+        c.dpi = 0;
+    }
+    return c;
+}
+
+pub fn hit_probe(windows: Windows, m: Msg) -> Call {
+    if m.code != 513 { return idle(); }
+    let w = windows.get(windows.ancestor(m.hwnd, 2));
+    if !w.csd() || w.wnd_proc == 0 || w.native == 0 { return idle(); }
+    return dispatch(windows, message(w.hwnd, 132, 0, m.pt.pack()), 0);
+}
+
+pub fn resume(windows: Windows, initial: Call, probe: Call, hit: i64) -> Call {
+    if windows.get(initial.msg.hwnd).wnd_proc != initial.proc || windows.get(probe.msg.hwnd).wnd_proc != probe.proc { return idle(); }
+    if hit != 2 { return initial; }
+    var c = probe;
+    c.native_move = windows.get(probe.msg.hwnd).native;
+    c.msg.code = 161;
+    c.msg.wparam = 2;
+    return c;
+}
+
+pub fn change_call(inout d: Desktop, h: u64, tid: u64, show: bool) -> Call can(Alloc) {
+    let w = d.windows.get(h);
+    if w.wnd_proc == 0 { return idle(); }
+    var m = message(h, 24, 0, 0);
+    if show {
+        if w.shown() { m.wparam = 1; }
+    } else {
+        let r = w.client();
+        m.code = 5;
+        m.lparam = point(r.right, r.bottom).pack();
+    }
+    if w.tid != tid {
+        let _ = d.post(tid, m, false);
+        return idle();
+    }
+    return dispatch(d.windows, m, 0);
+}
+
+pub fn default_proc(inout d: Desktop, m: Msg, inout r: Rect, inout native: u64) -> i64 can(Alloc) {
+    native = 0;
+    let w = d.windows.get(m.hwnd);
+    if m.code == 129 || m.code == 132 { return 1; }
+    if m.code == 131 && m.lparam != 0 && w.hwnd != 0 {
+        let f = frame(w.style, w.menu != 0, w.ex, 96);
+        r = rect(saturating_sub(r.left, f.left), saturating_sub(r.top, f.top), saturating_sub(r.right, f.right), saturating_sub(r.bottom, f.bottom));
+    }
+    if (m.code == 161 && m.wparam == 2) || (m.code == 274 && m.wparam & 0xfff0 == 0xf010) {
+        if w.parent == 0 { native = w.native; }
+    }
+    if m.code == 15 {
+        if let Some(i) = d.windows.index(m.hwnd) { d.windows.items.at[i].paint.clear(); }
+    }
+    if m.code == 16 && m.hwnd != 0 { let _ = d.retire(m.hwnd, 0, 0); }
+    return 0;
+}

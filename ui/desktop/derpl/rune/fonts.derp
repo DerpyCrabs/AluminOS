@@ -1,0 +1,398 @@
+import std.core.sync.{ SpinMutex };
+import image.{ ImageView, resize_rgba };
+import std.core.math.{ round_f64 };
+import std.alloc.mem.{ copy_bytes };
+import scene.{ FontWeight };
+import std.alloc.vec.{ Vec };
+
+@extern("C") fn hb_ft_font_create_referenced(face: *mut u8) -> *mut u8;
+@extern("C") fn hb_ft_font_set_load_flags(font: *mut u8, flags: i32);
+@extern("C") fn hb_ft_font_changed(font: *mut u8);
+@extern("C") fn hb_font_destroy(font: *mut u8);
+
+@extern("C") fn FT_Init_FreeType(lib: *mut*mut u8) -> i32;
+@extern("C") fn FT_New_Memory_Face(lib: *mut u8, data: *u8, n: i64, index: i64, out: *mut*mut u8) -> i32;
+@extern("C") fn FT_Reference_Face(face: *mut u8) -> i32;
+@extern("C") fn FT_GlyphSlot_Oblique(slot: *mut Slot);
+@extern("C") fn FT_Done_Face(face: *mut u8) -> i32;
+@extern("C") fn FT_Done_FreeType(lib: *mut u8) -> i32;
+@extern("C") fn FT_Select_Size(face: *mut u8, index: i32) -> i32;
+@extern("C") fn FT_Set_Char_Size(face: *mut u8, w: i64, h: i64, x: u32, y: u32) -> i32;
+@extern("C") fn FT_Get_Char_Index(face: *mut u8, cp: u64) -> u32;
+@repr(C)
+struct Delta { x: i64, y: i64 }
+@extern("C") fn FT_Set_Transform(face: *mut u8, matrix: *u8, delta: *Delta);
+@extern("C") fn FT_Load_Glyph(face: *mut u8, id: u32, flags: i32) -> i32;
+@extern("C") fn FT_Render_Glyph(slot: *mut Slot, mode: i32) -> i32;
+
+// LP64 public prefixes through FT_FaceRec.glyph and FT_GlyphSlotRec.bitmap_top.
+@repr(C)
+struct Face { prefix: [u64; 2], flags: i64, rest: [u64; 4], count: i32, strikes: *Strike, metrics: [u64; 10], glyph: *mut Slot }
+@repr(C)
+struct Strike { height: i16, width: i16, size: i64, x_ppem: i64, y_ppem: i64 }
+@repr(C)
+struct Bitmap { rows: u32, width: u32, pitch: i32, data: *u8, grays: u16, mode: u8, palette_mode: u8, palette: *u8 }
+@repr(C)
+struct Slot { prefix: [u64; 19], bitmap: Bitmap, left: i32, top: i32 }
+@extern("C") fn malloc(n: usize) -> *mut u8;
+@extern("C") fn free(data: *mut u8);
+
+const FT_LOAD_NO_HINTING: i32 = 2i32;
+pub const FT_LOAD_COLOR: i32 = 0x100000i32;
+
+pub enum FontError { Init, Size, Shape, Raster, Allocation, Invalid }
+@view
+pub struct GlyphBitmap { pub width: usize, pub height: usize, pub pitch: usize, pub bearing_x: i32, pub bearing_y: i32, pub color: bool, pub pixels: Slice[u8] }
+struct Mask { face: u64, id: u32, size: i64, stamp: u64, w: usize, h: usize, pitch: usize, color: bool, x: i32, y: i32, data: *mut u8 }
+pub struct SizedFace { pub raw: *mut u8, pub hb: *mut u8, pub scale: f32, pub fixed: bool }
+// IDs name a face plus its synthesis. The bitmap cache and Vulkan atlas
+// can therefore share their existing face/glyph/size key.
+struct LoadedFace { raw: *mut u8, hb: *mut u8, last_size: i64, weight: FontWeight, italic: bool, oblique: bool, emoji: bool }
+
+// Register immutable, host-owned buffers before opening the first Surface.
+// Slots 0..3 are Regular, Medium, SemiBold and Bold. Missing weights use
+// Regular. Slots 4..15 are searched in order for missing glyphs and emoji.
+// Buffers must remain valid for the lifetime of every referencing engine.
+struct SharedEmbedFonts {
+    ptr: [usize; 16],
+    len: [usize; 16],
+}
+static G_SHARED_EMBED_FONTS: SpinMutex[SharedEmbedFonts] = SpinMutex::[SharedEmbedFonts].new(SharedEmbedFonts {
+        ptr: [0usize; 16],
+        len: [0usize; 16],
+    });
+
+@export("C")
+pub fn rune_register_font(slot: u32, data: *u8, len: usize) -> bool {
+    if slot >= 16u32 || ptr_is_null(data) || len == 0usize || len > i64.MAX as usize { return false; }
+    var g = G_SHARED_EMBED_FONTS.lock();
+    defer (move g).unlock();
+    let i = slot as usize;
+    trust(RawPtr) {
+        let sp = g.as_mut_ptr();
+        if (*sp).len[i] != 0usize { return (*sp).ptr[i] == data as usize && (*sp).len[i] == len; }
+        (*sp).ptr[i] = data as usize;
+        (*sp).len[i] = len;
+    }
+    return true;
+}
+
+fn registered_font(slot: usize) -> Option[(*u8, usize)] {
+    let g = G_SHARED_EMBED_FONTS.lock();
+    defer (move g).unlock();
+    let cur = g.get();
+    let i = if slot < 4usize && cur.len[slot] == 0usize { 0usize } else { slot };
+    if cur.len[i] == 0usize { return None; }
+    return Some((trust(RawPtr) { cur.ptr[i] as *u8 }, cur.len[i]));
+}
+
+const GLYPH_INDEX_CAP: usize = 8192usize;
+const GLYPH_INDEX_MASK: usize = 8191usize;
+
+fn glyph_hash(face: u64, id: u32, key: i64) -> usize {
+    var h = face *% 0x9e3779b97f4a7c15u64;
+    h ^= (id as u64) *% 0xbf58476d1ce4e5b9u64;
+    h ^= (key as u64) *% 0x94d049bb133111ebu64;
+    h ^= h >> 30u64;
+    return (h as usize) & GLYPH_INDEX_MASK;
+}
+
+pub linear struct Fonts { lib: *mut u8, faces: Vec[LoadedFace], cache: Vec[Mask], cache_idx: Vec[u16], bytes: usize, tick: u64 }
+impl Fonts {
+    pub fn new() -> Result[Fonts, FontError] can(Alloc, Ffi) {
+        var lib = null_mut::[u8]();
+        ensure(trust(RawPtr) { FT_Init_FreeType(raw_mut(inout lib)) } == 0i32, FontError.Init);
+        var idx = try Vec::[u16].filled(GLYPH_INDEX_CAP, 0u16) else |e| { let _ = FT_Done_FreeType(lib); return Err(FontError.Allocation); };
+        var f = Fonts { lib: lib, faces: Vec::[LoadedFace].new(), cache: Vec::[Mask].new(), cache_idx: move idx, bytes: 0usize, tick: 0u64 };
+        errdefer (move f).dispose();
+        let weights = [FontWeight.Regular, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold];
+        for w in weights {
+            try f.faces.push(LoadedFace { raw: null_mut::[u8](), hb: null_mut::[u8](), last_size: -1i64, weight: w, italic: false, oblique: false, emoji: false }) else |e| return Err(FontError.Allocation);
+        }
+        // Load Regular eagerly; Medium/SemiBold/Bold load lazily on first use.
+        let _ = try f.ensure_primary(0usize);
+        return Ok(move f);
+    }
+    fn ensure_primary(inout self, primary: usize) -> Result[*mut u8, FontError] can(Alloc, Ffi) {
+        let cur = self.faces.as_slice()[primary].raw;
+        if !ptr_is_null(cur) { return Ok(cur); }
+        let (ptr, n) = registered_font(primary) ?? return Err(FontError.Init);
+        var face = null_mut::[u8]();
+        ensure(trust(RawPtr) { FT_New_Memory_Face(self.lib, ptr, n as i64, 0i64, raw_mut(inout face)) } == 0i32, FontError.Init);
+        var lf = self.faces.as_slice()[primary];
+        lf.raw = face;
+        let _ = self.faces.set(primary, lf);
+        return Ok(face);
+    }
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let Fonts { lib, faces, cache, cache_idx, bytes: _, tick: _ } = move self;
+        for i in 0usize..cache.len() { free(cache.as_slice()[i].data); }
+        (move cache).dispose();
+        (move cache_idx).dispose();
+        for i in 0usize..faces.len() {
+            let lf = faces.as_slice()[i];
+            if !ptr_is_null(lf.hb) { hb_font_destroy(lf.hb); }
+            if !ptr_is_null(lf.raw) { let _ = FT_Done_Face(lf.raw); }
+        }
+        (move faces).dispose();
+        let _ = FT_Done_FreeType(lib);
+    }
+    fn rebuild_cache_index(inout self) {
+        let tbl = self.cache_idx.as_mut_slice();
+        for s in 0usize..GLYPH_INDEX_CAP { tbl[s] = 0u16; }
+        let items = self.cache.as_slice();
+        for i in 0usize..items.len() {
+            let m = items[i];
+            var slot = glyph_hash(m.face, m.id, m.size);
+            while tbl[slot] != 0u16 { slot = (slot + 1usize) & GLYPH_INDEX_MASK; }
+            tbl[slot] = (i + 1usize) as u16;
+        }
+    }
+    pub fn resolve(inout self, weight: FontWeight, italic: bool, cp: u32, emoji: bool) -> Result[u64, FontError] can(Alloc, Ffi) {
+        let primary = match weight { FontWeight.Regular => 0usize, FontWeight.Medium => 1usize, FontWeight.SemiBold => 2usize, FontWeight.Bold => 3usize };
+        let base = try self.ensure_primary(primary);
+        let embedded = !emoji && FT_Get_Char_Index(base, cp as u64) != 0u32;
+        if embedded && !italic { return Ok(primary as u64); }
+        for i in 4usize..self.faces.len() {
+            let item = self.faces.as_slice()[i];
+            if item.weight != weight || item.italic != italic || item.emoji != emoji { continue; }
+            if embedded {
+                if item.raw == base { return Ok(i as u64); }
+            } else if FT_Get_Char_Index(item.raw, cp as u64) != 0u32 { return Ok(i as u64); }
+        }
+        if embedded {
+            // Primary slots contain upright outlines.
+            ensure(FT_Reference_Face(base) == 0i32, FontError.Init);
+            errdefer { let _ = FT_Done_Face(base); }
+            let id = self.faces.len();
+            try self.faces.push(LoadedFace { raw: base, hb: null_mut::[u8](), last_size: -1i64, weight: weight, italic: true, oblique: true, emoji: false }) else |e| return Err(FontError.Allocation);
+            return Ok(id as u64);
+        }
+        for i in 4usize..16usize {
+            let (ptr, n) = registered_font(i) ?? continue;
+            var face = null_mut::[u8]();
+            if trust(RawPtr) { FT_New_Memory_Face(self.lib, ptr, n as i64, 0i64, raw_mut(inout face)) } != 0i32 { continue; }
+            if FT_Get_Char_Index(face, cp as u64) == 0u32 { let _ = FT_Done_Face(face); continue; }
+            errdefer { let _ = FT_Done_Face(face); }
+            let id = self.faces.len();
+            try self.faces.push(LoadedFace { raw: face, hb: null_mut::[u8](), last_size: -1i64, weight: weight, italic: italic, oblique: italic, emoji: emoji }) else |e| return Err(FontError.Allocation);
+            return Ok(id as u64);
+        }
+        // The primary face's .notdef glyph keeps the original cluster and
+        // text accessible even when no installed font covers the scalar.
+        return Ok(primary as u64);
+    }
+    pub fn sized(inout self, id: u64, size: f32) -> Result[SizedFace, FontError] can(Alloc, Ffi) {
+        ensure(id < (self.faces.len() as u64) && size > 0.0 && size <= 2048.0, FontError.Size);
+        let idx = id as usize;
+        if idx < 4usize && ptr_is_null(self.faces.as_slice()[idx].raw) {
+            let _ = try self.ensure_primary(idx);
+        }
+        var lf = self.faces.as_slice()[idx];
+        let face = lf.raw;
+        let target = (size * 64.0 + 0.5) as i64;
+        var scale: f32 = 1.0;
+        var fixed = false;
+        var size_changed = false;
+        if trust(RawPtr) { ((*(face as *Face)).flags & 1i64) != 0i64 } {
+            if lf.last_size != target {
+                ensure(FT_Set_Char_Size(face, 0i64, target, 72u32, 72u32) == 0i32, FontError.Size);
+                lf.last_size = target;
+                size_changed = true;
+            }
+        } else {
+            fixed = true;
+            let count = trust(RawPtr) { (*(face as *Face)).count };
+            ensure(count > 0i32, FontError.Size);
+            let strikes = trust(RawPtr) { slice_from_raw((*(face as *Face)).strikes, count as usize) };
+            var best = 0usize;
+            var distance = i64.MAX;
+            for i in 0usize..strikes.len() {
+                let ppem = strikes[i].y_ppem;
+                if ppem <= 0i64 { continue; }
+                let delta = if ppem < target { target - ppem } else { ppem - target };
+                if delta < distance { best = i; distance = delta; }
+            }
+            ensure(distance < i64.MAX, FontError.Size);
+            let strike_key = -(best as i64) - 2i64;
+            if lf.last_size != strike_key {
+                ensure(FT_Select_Size(face, best as i32) == 0i32, FontError.Size);
+                lf.last_size = strike_key;
+                size_changed = true;
+            }
+            scale = size * 64.0 / (strikes[best].y_ppem as f32);
+        }
+        if ptr_is_null(lf.hb) {
+            let hb = hb_ft_font_create_referenced(face);
+            ensure(!ptr_is_null(hb), FontError.Shape);
+            if fixed { hb_ft_font_set_load_flags(hb, FT_LOAD_COLOR); }
+            lf.hb = hb;
+            let _ = self.faces.set(idx, lf);
+        } else if size_changed {
+            hb_ft_font_changed(lf.hb);
+            let _ = self.faces.set(idx, lf);
+        }
+        return Ok(SizedFace { raw: face, hb: lf.hb, scale: scale, fixed: fixed });
+    }
+    // The returned bitmap borrows the cache. Copy to the frame atlas before
+    // requesting another bitmap, which may evict the least recently used entry.
+    pub fn raster(inout self, face: u64, id: u32, size: f32) -> Result[GlyphBitmap, FontError] can(Alloc, Ffi) {
+        return self.raster_phase(face, id, size, 0u8);
+    }
+    pub fn raster_phase(inout self, face: u64, id: u32, size: f32, phase: u8) -> Result[GlyphBitmap, FontError] can(Alloc, Ffi) {
+        let i = match self.load(face, id, size, phase) { Ok(v) => v, Err(e) => return Err(e) };
+        return Ok(self.mask(i));
+    }
+    fn mask(self, i: usize) -> GlyphBitmap { let m = self.cache.as_slice()[i];
+        return GlyphBitmap { width: m.w, height: m.h, pitch: m.pitch, color: m.color, bearing_x: m.x, bearing_y: m.y,
+            pixels: trust(RawPtr) { slice_from_raw(m.data as *u8, m.pitch * m.h) } };
+    }
+    fn load(inout self, face: u64, id: u32, size: f32, phase: u8) -> Result[usize, FontError] can(Alloc, Ffi) {
+        ensure(size > 0.0 && size <= 2048.0, FontError.Size);
+        ensure(phase < 4u8, FontError.Size);
+        let key = ((size * 64.0 + 0.5) as i64) * 4i64 + phase as i64;
+        self.tick += 1u64;
+        var slot = glyph_hash(face, id, key);
+        let tbl = self.cache_idx.as_slice();
+        let items = self.cache.as_slice();
+        while tbl[slot] != 0u16 {
+            let idx = (tbl[slot] - 1u16) as usize;
+            var item = items[idx];
+            if item.face == face && item.id == id && item.size == key {
+                item.stamp = self.tick;
+                let _ = self.cache.set(idx, item);
+                return Ok(idx);
+            }
+            slot = (slot + 1usize) & GLYPH_INDEX_MASK;
+        }
+        let f = try self.sized(face, size);
+        // Match HarfBuzz's unhinted advances for scalable faces. Fixed
+        // bitmap strikes (including colour emoji) retain their own metrics.
+        let flags = if f.fixed { FT_LOAD_COLOR } else { FT_LOAD_COLOR | FT_LOAD_NO_HINTING };
+        // Preserve the fractional pen position without assuming an LCD stripe
+        // direction. Reset before returning the shared face to HarfBuzz.
+        let shift = phase != 0u8 && !f.fixed;
+        let delta = Delta { x: phase as i64 * 16i64, y: 0i64 };
+        if shift { trust(RawPtr) { FT_Set_Transform(f.raw, null_ptr::[u8](), raw_ptr(delta)); } }
+        let loaded = FT_Load_Glyph(f.raw, id, flags);
+        if shift { trust(RawPtr) { FT_Set_Transform(f.raw, null_ptr::[u8](), null_ptr::[Delta]()); } }
+        ensure(loaded == 0i32, FontError.Raster);
+        let slot = trust(RawPtr) { (*(f.raw as *Face)).glyph };
+        if !f.fixed && self.faces.as_slice()[face as usize].oblique { FT_GlyphSlot_Oblique(slot); }
+        ensure(FT_Render_Glyph(slot, 0i32) == 0i32, FontError.Raster);
+        let b = trust(RawPtr) { (*slot).bitmap };
+        let src_w = b.width as usize;
+        let src_h = b.rows as usize;
+        let color = b.mode == 7u8;
+        let channels = if color { 4usize } else { 1usize };
+        let w = (src_w as f32 * f.scale + 0.5) as usize;
+        let h = (src_h as f32 * f.scale + 0.5) as usize;
+        ensure(w <= 8192usize && h <= 8192usize && src_w * src_h <= 8388608usize, FontError.Raster);
+        let pitch = w * channels;
+        let n = pitch * h;
+        ensure(n <= 8388608usize && (n == 0usize || color || b.mode == 2u8 || b.mode == 1u8), FontError.Raster);
+        let data = malloc(n + 1usize);
+        ensure(!ptr_is_null(data), FontError.Allocation);
+        errdefer free(data);
+        if n > 0usize {
+            let dst = trust(RawPtr) { mut_slice_from_raw(data, n) };
+            if color {
+                try color_bitmap(b, dst, w, h);
+            } else {
+                for y in 0usize..h {
+                    let row = y * src_h / h;
+                    let src = trust(RawPtr) { slice_from_raw(((b.data as i64) + (row as i64) * (b.pitch as i64)) as *u8,
+                            if b.mode == 1u8 { (src_w + 7usize) / 8usize } else { src_w }) };
+                    if b.mode == 2u8 && src_w == w {
+                        trust(RawPtr) { copy_bytes(raw_mut(inout dst[y * w]), raw_ptr(src[0]), w); }
+                    } else {
+                        for x in 0usize..w {
+                            let j = x * src_w / w;
+                            dst[y * w + x] = if b.mode == 2u8 { src[j] } else if (src[j / 8usize] & (128u8 >> (j % 8usize) as u8)) != 0u8 { 255u8 } else { 0u8 };
+                        }
+                    }
+                }
+            }
+        }
+        var evicted = false;
+        if self.bytes + n > 8388608usize || self.cache.len() >= 4096usize {
+            // Batch-evict oldest ~25% in one pass to amortize index rebuild.
+            let cnt = self.cache.len();
+            if cnt > 0usize {
+                var min_st = self.cache.as_slice()[0].stamp;
+                var max_st = min_st;
+                for m in self.cache.as_slice() {
+                    if m.stamp < min_st { min_st = m.stamp; }
+                    if m.stamp > max_st { max_st = m.stamp; }
+                }
+                let cutoff = min_st + (max_st - min_st) / 4u64;
+                var i = 0usize;
+                while i < self.cache.len() {
+                    if self.cache.as_slice()[i].stamp <= cutoff {
+                        let old = self.cache.as_slice()[i];
+                        let _ = self.cache.swap_remove(i);
+                        self.bytes -= old.pitch * old.h;
+                        free(old.data);
+                        evicted = true;
+                    } else {
+                        i += 1usize;
+                    }
+                }
+            }
+            while self.bytes + n > 8388608usize || self.cache.len() >= 4096usize {
+                var oldest = 0usize;
+                for i in 1usize..self.cache.len() { if self.cache.as_slice()[i].stamp < self.cache.as_slice()[oldest].stamp { oldest = i; } }
+                let old = self.cache.as_slice()[oldest];
+                let _ = self.cache.swap_remove(oldest);
+                self.bytes -= old.pitch * old.h;
+                free(old.data);
+                evicted = true;
+            }
+        }
+        let left = trust(RawPtr) { (*slot).left };
+        let top = trust(RawPtr) { (*slot).top };
+        let item = Mask { face: face, id: id, size: key, stamp: self.tick, w: w, h: h, pitch: pitch, color: color,
+            x: round_f64((left as f64) * (f.scale as f64)) as i32, y: round_f64((top as f64) * (f.scale as f64)) as i32, data: data };
+        let new_idx = self.cache.len();
+        try self.cache.push(item) else |e| return Err(FontError.Allocation);
+        self.bytes += n;
+        if evicted {
+            self.rebuild_cache_index();
+        } else {
+            var hslot = glyph_hash(face, id, key);
+            let mtbl = self.cache_idx.as_mut_slice();
+            while mtbl[hslot] != 0u16 { hslot = (hslot + 1usize) & GLYPH_INDEX_MASK; }
+            mtbl[hslot] = (new_idx + 1usize) as u16;
+        }
+        return Ok(new_idx);
+    }
+}
+
+// FreeType returns premultiplied BGRA. Both renderers and resize_rgba
+// consume straight RGBA. Decode and filter once on a glyph-cache miss.
+fn color_bitmap(b: Bitmap, dst: MutSlice[u8], w: usize, h: usize) -> Result[(), FontError] can(Alloc, Ffi) {
+    let width = b.width as usize;
+    let height = b.rows as usize;
+    var rgba = try Vec::[u8].filled(width * height * 4usize, 0u8) else |e| return Err(FontError.Allocation);
+    defer (move rgba).dispose();
+    let pixels = rgba.as_mut_slice();
+    for y in 0usize..height {
+        let row = trust(RawPtr) { slice_from_raw(((b.data as i64) + (y as i64) * (b.pitch as i64)) as *u8, width * 4usize) };
+        for x in 0usize..width {
+            let i = x * 4usize;
+            let a = row[i + 3usize] as u32;
+            if a == 0u32 { continue; }
+            let j = (y * width + x) * 4usize;
+            pixels[j + 3usize] = a as u8;
+            for k in 0usize..3usize {
+                let v = ((row[i + 2usize - k] as u32) * 255u32 + a / 2u32) / a;
+                pixels[j + k] = if v > 255u32 { 255u8 } else { v as u8 };
+            }
+        }
+    }
+    let src = ImageView { width: b.width, height: b.rows, stride: width * 4usize, pixels: rgba.as_slice() };
+    let result = try resize_rgba(src, w as u32, h as u32) else |e| return Err(FontError.Raster);
+    defer (move result).dispose();
+    trust(RawPtr) { copy_bytes(raw_mut(inout dst[0]), result.pixels.as_ptr(), dst.len()); }
+    return Ok(());
+}

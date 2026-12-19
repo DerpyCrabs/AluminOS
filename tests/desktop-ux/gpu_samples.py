@@ -91,7 +91,7 @@ def snapshot_descriptor(serial,events):
         d=_snapshot_fields(serial,'AluminOS: browser-native gpu-native-capture ','native startup')
         completed=[f for f in summarize(events)['frames'] if f['output']==0 and f['frame']==d['frame']]
         if len(completed)!=1:raise ValueError('native snapshot lacks completed GPU frame')
-        if not any(e.get('kind')=='gpu-paint-ready' and e.get('view')==2 for e in events):
+        if not any(e.get('kind')=='content-presented' and e.get('view')==2 for e in events):
             raise ValueError('native snapshot lacks shell GPU publication')
         d['scope']='Immutable readback of a completed GPU output after native shell publication; requires visual inspection, no CPU scene oracle comparison'
         return d

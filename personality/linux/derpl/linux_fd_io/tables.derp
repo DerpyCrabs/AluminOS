@@ -1,0 +1,462 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+import console.{ Console };
+import wire.{ EAGAIN, EBADF, ENOMEM, EMFILE, EINVAL, EEXIST, EPERM, NONE, NONBLOCK, EOVERFLOW };
+import resources.{ Description, EVENT, MEM, EPOLL, READER, WRITER, PAIR, REGULAR, MAXVAL, DMABUF, SYNC_FILE };
+
+pub linear struct Client { pub pid: i32, pub stdout: Console, pub stderr: Console }
+impl Client {
+    fn new(pid: i32) -> Client { return Client { pid: pid, stdout: Console.new(), stderr: Console.new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Client { pid: _, stdout, stderr } = move self;
+        (move stdout).dispose(); (move stderr).dispose();
+    }
+}
+
+pub struct Slot { pub fd: i32, pub file: usize, pub clo: bool }
+pub linear struct Table { pub clients: LinearVec[Client], pub slots: Vec[Slot], pub limit: i32 }
+impl Table {
+    pub fn dispose(own self) can(Alloc) {
+        let Table { clients, slots, limit: _ } = move self;
+        (move clients).dispose(); (move slots).dispose();
+    }
+    pub fn client(self, pid: i32) -> usize {
+        for i in 0usize..self.clients.len() { if self.clients.at[i].pid == pid { return i; } }
+        return NONE;
+    }
+    pub fn list_fds(self, out: MutSlice[i32]) -> i64 {
+        for i in 0usize..min(self.slots.len(), out.len()) { out[i] = self.slots.at[i].fd; }
+        return self.slots.len() as i64;
+    }
+    // Sorted slots allow a sparse dup2 target without allocating the gap.
+    fn lower(self, fd: i32) -> usize {
+        var lo = 0usize; var hi = self.slots.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.slots.at[mid].fd < fd { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn find(self, fd: i32) -> usize {
+        let i = self.lower(fd);
+        if i < self.slots.len() && self.slots.at[i].fd == fd { return i; }
+        return NONE;
+    }
+    fn lowest(self, start: i32) -> i32 {
+        var lo = self.lower(start); var hi = self.slots.len();
+        let base = lo;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.slots.at[mid].fd - start == (mid - base) as i32 { lo = mid + 1; } else { hi = mid; }
+        }
+        return start + ((lo - base) as i32);
+    }
+    fn insert(inout self, slot: Slot) -> i64 can(Alloc) {
+        var i = self.slots.len();
+        try self.slots.push(slot) else |e| return ENOMEM;
+        while i > 0 && self.slots.at[i - 1].fd > slot.fd {
+            let prev = self.slots.at[i - 1]; self.slots.at[i] = prev; i -= 1;
+        }
+        self.slots.at[i] = slot;
+        return slot.fd as i64;
+    }
+}
+
+pub struct Mapping { pub pid: i32, pub id: i64, pub file: usize, pub writable: bool }
+struct Right { id: u64, file: usize }
+// One process can close a full table at exit. Keep that batch independent
+// of the file arena, then link vacated slots for any further backlog.
+const BATCH: usize = 256usize;
+struct Queue {
+    items: [u64; BATCH], start: usize = 0, len: usize = 0,
+    head: usize = NONE, tail: usize = NONE,
+}
+impl Queue {
+    fn push(inout self, inout files: LinearVec[Description], inout free: usize, f: usize, handle: u64) {
+        if self.len < BATCH {
+            self.items[(self.start + self.len) % BATCH] = handle; self.len += 1;
+            files.at[f].pos = free; free = f;
+        } else {
+            files.at[f].value = handle; files.at[f].pos = NONE;
+            if self.tail == NONE { self.head = f; } else { files.at[self.tail].pos = f; }
+            self.tail = f;
+        }
+    }
+    fn pop(inout self, inout files: LinearVec[Description], inout free: usize) -> u64 {
+        if self.len == 0 { return 0; }
+        let handle = self.items[self.start];
+        let f = self.head;
+        if f == NONE { self.len -= 1; self.items[self.start] = 0; }
+        else {
+            self.items[self.start] = files.at[f].value;
+            self.head = files.at[f].pos;
+            if self.head == NONE { self.tail = NONE; }
+            files.at[f].value = 0; files.at[f].pos = free; free = f;
+        }
+        self.start = (self.start + 1) % BATCH;
+        return handle;
+    }
+}
+pub linear struct State {
+    rights: Vec[Right], buffers: Queue, syncs: Queue,
+    pub maps: Vec[Mapping], serial: i64,
+    pub tables: LinearVec[Table], pub files: LinearVec[Description], free: usize,
+    pub epoch: u64, pollers: usize,
+}
+impl State {
+    pub fn new() -> State {
+        return State { rights: Vec::[Right].new(), buffers: Queue { items: [0u64; BATCH], ..default }, syncs: Queue { items: [0u64; BATCH], ..default },
+            maps: Vec::[Mapping].new(), serial: 0, tables: LinearVec::[Table].new(), files: LinearVec::[Description].new(), free: NONE, epoch: 0, pollers: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let State { rights, buffers: _, syncs: _, maps, serial: _, tables, files, free: _, epoch: _, pollers: _ } = move self;
+        (move rights).dispose(); (move maps).dispose(); (move tables).dispose(); (move files).dispose();
+    }
+    pub fn changed(inout self) { self.epoch = self.epoch +% 1; }
+    pub fn table(self, pid: i32) -> usize {
+        for i in 0usize..self.tables.len() { if self.tables.at[i].client(pid) != NONE { return i; } }
+        return NONE;
+    }
+    pub fn lookup(self, t: usize, fd: i32) -> usize {
+        let i = self.tables.at[t].find(fd);
+        if i == NONE { return NONE; }
+        return self.tables.at[t].slots.at[i].file;
+    }
+    pub fn create(inout self, pid: i32, limit: i32, parent: usize, share: bool) -> i64 can(Alloc) {
+        if pid <= 0 || limit < 0 { return EINVAL; }
+        if self.table(pid) != NONE { return EEXIST; }
+        if share {
+            try self.tables.at[parent].clients.push_or_dispose(Client.new(pid)) else |e| return ENOMEM;
+            return 0;
+        }
+        var table = Table { clients: LinearVec::[Client].new(), slots: Vec::[Slot].new(), limit: limit };
+        try table.clients.push_or_dispose(Client.new(pid)) else |e| { (move table).dispose(); return ENOMEM; };
+        if parent != NONE {
+            try table.slots.extend_from_slice(self.tables.at[parent].slots.as_slice()) else |e| { (move table).dispose(); return ENOMEM; };
+        }
+        let t = self.tables.len();
+        try self.tables.push_or_dispose(move table) else |e| return ENOMEM;
+        for i in 0usize..self.tables.at[t].slots.len() {
+            let f = self.tables.at[t].slots.at[i].file;
+            self.files.at[f].refs += 1;
+        }
+        return 0;
+    }
+    pub fn fork(inout self, t: usize, pid: i32, child: i32, share: bool) -> i64 can(Alloc) {
+        let n = self.maps.len();
+        var count = 0usize;
+        for i in 0usize..n { if self.maps.at[i].pid == pid { count += 1; } }
+        try self.maps.reserve(count) else |e| return ENOMEM;
+        let limit = self.tables.at[t].limit;
+        let rc = self.create(child, limit, t, share);
+        if rc < 0 { return rc; }
+        for i in 0usize..n {
+            var m = self.maps.at[i];
+            if m.pid != pid { continue; }
+            m.pid = child;
+            try self.maps.push(m) else |e| return ENOMEM;
+            self.files.at[m.file].refs += 1;
+            if m.writable { self.files.at[m.file].mem.pin_writer(); }
+        }
+        return 0;
+    }
+    pub fn map(inout self, t: usize, pid: i32, fd: i32, writable: bool) -> i64 can(Alloc) {
+        let f = self.lookup(t, fd);
+        if f == NONE { return EBADF; }
+        if self.files.at[f].kind != MEM { return EINVAL; }
+        if writable && (self.files.at[f].mem.seals & 24) != 0 { return EPERM; }
+        if self.serial == i64.MAX { return EOVERFLOW; }
+        let id = self.serial + 1;
+        try self.maps.push(Mapping { pid: pid, id: id, file: f, writable: writable }) else |e| return ENOMEM;
+        self.serial = id;
+        self.files.at[f].refs += 1;
+        if writable { self.files.at[f].mem.pin_writer(); }
+        return id;
+    }
+    pub fn mapping(self, pid: i32, id: i64) -> usize {
+        for i in 0usize..self.maps.len() {
+            if self.maps.at[i].pid == pid && self.maps.at[i].id == id { return i; }
+        }
+        return NONE;
+    }
+    pub fn unmap(inout self, i: usize) can(Alloc) {
+        if let Some(m) = self.maps.swap_remove(i) {
+            if m.writable { self.files.at[m.file].mem.unpin_writer(); }
+            self.release(m.file);
+        }
+    }
+    fn drop_maps(inout self, pid: i32) can(Alloc) {
+        var i = self.maps.len();
+        while i != 0 {
+            i -= 1;
+            if self.maps.at[i].pid == pid { self.unmap(i); }
+        }
+    }
+    pub fn install(inout self, t: usize, own file: Description, clo: bool) -> i64 can(Alloc) {
+        let fd = self.tables.at[t].lowest(0);
+        if fd >= self.tables.at[t].limit { (move file).dispose(); return EMFILE; }
+        if self.serial == i64.MAX { (move file).dispose(); return EOVERFLOW; }
+        try self.tables.at[t].slots.reserve(1) else |e| { (move file).dispose(); return ENOMEM; };
+        var id = self.free;
+        let ep = file.kind == EPOLL;
+        if id == NONE {
+            id = self.files.len();
+            try self.files.push_or_dispose(move file) else |e| return ENOMEM;
+        } else {
+            self.free = self.files.at[id].pos;
+            let old = replace(inout self.files.at[id], move file);
+            (move old).dispose();
+        }
+        self.serial += 1; self.files.at[id].identity = self.serial;
+        if ep { self.pollers += 1; }
+        self.changed();
+        return self.tables.at[t].insert(Slot { fd: fd, file: id, clo: clo });
+    }
+    pub fn bits(self, f: usize) -> u32 {
+        let d = self.files.at[f];
+        if d.kind == EPOLL {
+            for i in 0usize..d.watches.len() { if d.watches.at[i].active() { return 1; } }
+            return 0;
+        }
+        return d.ready;
+    }
+    pub fn publish(inout self, f: usize, bits: u32) {
+        self.notify(f, bits, 0);
+    }
+    fn notify(inout self, f: usize, bits: u32, wake: u32) {
+        if self.files.at[f].ready == bits && (bits & wake) == 0 { return; }
+        self.files.at[f].ready = bits;
+        self.changed();
+        if self.pollers == 0 { return; }
+        for i in 0usize..self.files.len() {
+            if self.files.at[i].kind != EPOLL { continue; }
+            let w = inout self.files.at[i].watches;
+            for j in 0usize..w.len() { if w.at[j].file == f { w.at[j].update(bits, wake); } }
+        }
+    }
+    pub fn refresh(inout self, f: usize, wake: u32) {
+        let k = self.files.at[f].kind;
+        let peer = self.files.at[f].pipe.peer;
+        var bits = 0u32;
+        if k == EVENT {
+            let value = self.files.at[f].value;
+            if value != 0 { bits |= 1; }
+            if value < MAXVAL { bits |= 4; }
+        } else {
+            if k != WRITER {
+                if self.files.at[f].pipe.used != 0 { bits |= 1; }
+                if peer == NONE { bits |= 16; if k == PAIR { bits |= 0x2001; } }
+            }
+            if k != READER {
+                if peer == NONE { bits |= 8; }
+                else if self.files.at[peer].pipe.space() > 0 { bits |= 4; }
+            }
+        }
+        self.notify(f, bits, wake);
+    }
+    fn release(inout self, f: usize) can(Alloc) {
+        self.files.at[f].refs -= 1;
+        self.changed();
+        if self.files.at[f].refs != 0 { return; }
+        let peer = self.files.at[f].pipe.peer;
+        if peer != NONE { self.files.at[peer].pipe.peer = NONE; self.refresh(peer, 0); }
+        if self.files.at[f].kind == EPOLL { self.pollers -= 1; }
+        if self.pollers != 0 {
+            for i in 0usize..self.files.len() {
+                if self.files.at[i].kind != EPOLL { continue; }
+                let w = inout self.files.at[i].watches;
+                var j = w.len();
+                while j != 0 {
+                    j -= 1;
+                    if w.at[j].file == f { if let Some(v) = w.swap_remove(j) { (move v).dispose(); } }
+                }
+            }
+        }
+        var empty = Description.new(0, 0); empty.refs = 0;
+        let old = replace(inout self.files.at[f], move empty);
+        if old.kind == DMABUF { self.buffers.push(inout self.files, inout self.free, f, old.value); }
+        else if old.kind == SYNC_FILE { self.syncs.push(inout self.files, inout self.free, f, old.value); }
+        else { self.files.at[f].pos = self.free; self.free = f; }
+        (move old).dispose();
+    }
+    pub fn reclaim(inout self, kind: u32) -> u64 {
+        if kind == DMABUF { return self.buffers.pop(inout self.files, inout self.free); }
+        return self.syncs.pop(inout self.files, inout self.free);
+    }
+    // Fill an already reserved recvmsg slot while both tables are locked.
+    pub fn receive_gpu(inout self, t: usize, number: i32, source: i32) -> i64 can(Alloc) {
+        let src = self.table(source);
+        if src == NONE { return EBADF; }
+        let f = self.lookup(src, 0);
+        let i = self.tables.at[t].find(number);
+        if f == NONE || i == NONE { return EBADF; }
+        let k = self.files.at[f].kind;
+        if k != DMABUF && k != SYNC_FILE { return EINVAL; }
+        let old = self.tables.at[t].slots.at[i].file;
+        self.files.at[f].refs += 1;
+        self.tables.at[t].slots.at[i].file = f;
+        self.release(old);
+        self.changed();
+        return 0;
+    }
+    pub fn retain_right(inout self, t: usize, fd: i32) -> i64 can(Alloc) {
+        let f = self.lookup(t, fd);
+        if f == NONE { return EBADF; }
+        if self.serial == i64.MAX { return EOVERFLOW; }
+        let id = self.serial + 1;
+        try self.rights.push(Right { id: id as u64, file: f }) else |e| return ENOMEM;
+        self.serial = id; self.files.at[f].refs += 1;
+        return id;
+    }
+    fn right_index(self, id: u64) -> usize {
+        for i in 0usize..self.rights.len() { if self.rights.at[i].id == id { return i; } }
+        return NONE;
+    }
+    // A successful installation transfers the reference. On error the sender still owns it.
+    pub fn install_right(inout self, t: usize, id: u64, clo: bool) -> i64 can(Alloc) {
+        let i = self.right_index(id);
+        if i == NONE { return EBADF; }
+        let fd = self.tables.at[t].lowest(0);
+        if fd >= self.tables.at[t].limit { return EMFILE; }
+        let slot = Slot { fd: fd, file: self.rights.at[i].file, clo: clo };
+        let rc = self.tables.at[t].insert(slot);
+        if rc >= 0 { let _ = self.rights.swap_remove(i); self.changed(); }
+        return rc;
+    }
+    pub fn release_right(inout self, id: u64) -> i64 can(Alloc) {
+        let i = self.right_index(id);
+        let right = self.rights.swap_remove(i) ?? return EBADF;
+        self.release(right.file);
+        self.reset_if_idle();
+        return 0;
+    }
+    fn reset_if_idle(inout self) can(Alloc) {
+        if !self.tables.is_empty() || !self.rights.is_empty() { return; }
+        let rights = replace(inout self.rights, Vec::[Right].new()); (move rights).dispose();
+        let maps = replace(inout self.maps, Vec::[Mapping].new()); (move maps).dispose();
+        let tables = replace(inout self.tables, LinearVec::[Table].new()); (move tables).dispose();
+        if self.buffers.head == NONE && self.syncs.head == NONE {
+            let files = replace(inout self.files, LinearVec::[Description].new()); (move files).dispose();
+            self.free = NONE;
+        }
+    }
+    pub fn close(inout self, t: usize, fd: i32) -> i64 can(Alloc) {
+        let i = self.tables.at[t].find(fd);
+        if i == NONE { return EBADF; }
+        let slot = self.tables.at[t].slots.remove(i) ?? return EBADF;
+        self.release(slot.file);
+        return 0;
+    }
+    pub fn sweep(inout self, t: usize, first: u32, last: u32, mark: bool, exec: bool) can(Alloc) {
+        var i = self.tables.at[t].slots.len();
+        while i > 0 {
+            i -= 1;
+            let s = self.tables.at[t].slots.at[i];
+            if (s.fd as u32) < first || (s.fd as u32) > last || (exec && !s.clo) { continue; }
+            if mark { self.tables.at[t].slots.at[i].clo = true; }
+            else { let _ = self.tables.at[t].slots.remove(i); self.release(s.file); }
+        }
+    }
+    pub fn retire(inout self, t: usize, pid: i32, exec: bool) -> i64 can(Alloc) {
+        let i = self.tables.at[t].client(pid);
+        if exec {
+            var private = t;
+            if self.tables.at[t].clients.len() > 1 {
+                let slots = try self.tables.at[t].slots.clone() else |e| return ENOMEM;
+                var next = Table { clients: LinearVec::[Client].new(), slots: move slots, limit: self.tables.at[t].limit };
+                try next.clients.reserve(1) else |e| { (move next).dispose(); return ENOMEM; };
+                try self.tables.reserve(1) else |e| { (move next).dispose(); return ENOMEM; };
+                if let Some(c) = self.tables.at[t].clients.swap_remove(i) {
+                    try next.clients.push_or_dispose(move c) else |e| { (move next).dispose(); return ENOMEM; };
+                }
+                private = self.tables.len();
+                try self.tables.push_or_dispose(move next) else |e| return ENOMEM;
+                let count = self.tables.at[t].slots.len(); for j in 0usize..count {
+                    let f = self.tables.at[t].slots.at[j].file; self.files.at[f].refs += 1;
+                }
+            }
+            self.drop_maps(pid);
+            self.sweep(private, 0, u32.MAX, false, true);
+        } else {
+            self.drop_maps(pid);
+            if let Some(c) = self.tables.at[t].clients.swap_remove(i) { (move c).dispose(); }
+            if self.tables.at[t].clients.is_empty() {
+                self.sweep(t, 0, u32.MAX, false, false);
+                if let Some(old) = self.tables.swap_remove(t) { (move old).dispose(); }
+            }
+            self.reset_if_idle();
+        }
+        return 0;
+    }
+    pub fn duplicate(inout self, t: usize, src: i32, dst: i32, exact: bool, clo: bool) -> i64 can(Alloc) {
+        let f = self.lookup(t, src);
+        if f == NONE { return EBADF; }
+        let limit = self.tables.at[t].limit;
+        if dst < 0 || dst >= limit { return if exact { EBADF } else { EINVAL }; }
+        if exact && src == dst { return dst as i64; }
+        let fd = if exact { dst } else { self.tables.at[t].lowest(dst) };
+        if fd >= limit { return EMFILE; }
+        let slot = Slot { fd: fd, file: f, clo: clo };
+        let i = self.tables.at[t].find(fd);
+        if i != NONE {
+            let old = self.tables.at[t].slots.at[i].file;
+            self.tables.at[t].slots.at[i] = slot;
+            self.release(old);
+        } else {
+            let rc = self.tables.at[t].insert(slot);
+            if rc < 0 { return rc; }
+        }
+        self.files.at[f].refs += 1; self.changed();
+        return fd as i64;
+    }
+    // Each description owns one lock. Final release discards it with the file.
+    pub fn flock(inout self, t: usize, fd: i32, op: u32, key: u64) -> i64 {
+        let f = self.lookup(t, fd);
+        if f == NONE { return EBADF; }
+        let mode = op & ~4u32;
+        if mode != 1 && mode != 2 && mode != 8 { return EINVAL; }
+        let id = if key == 0 { self.files.at[f].identity as u64 } else { key };
+        if mode != 8 {
+            for i in 0usize..self.files.len() {
+                let other = self.files.at[i];
+                if i == f || other.lock_mode == 0 || other.lock_key != id { continue; }
+                if mode == 2 || other.lock_mode == 2 { return EAGAIN; }
+            }
+        }
+        self.files.at[f].lock_mode = if mode == 8 { 0u32 } else { mode };
+        self.files.at[f].lock_key = id;
+        self.changed();
+        return 0;
+    }
+    pub fn fcntl(inout self, t: usize, fd: i32, cmd: u32, arg: u64) -> i64 can(Alloc) {
+        let i = self.tables.at[t].find(fd);
+        if i == NONE { return EBADF; }
+        let slot = self.tables.at[t].slots.at[i];
+        let f = slot.file;
+        if cmd == 0 || cmd == 1030 {
+            if arg > 0x7fffffff { return EINVAL; }
+            return self.duplicate(t, fd, arg as i32, false, cmd == 1030);
+        }
+        if cmd == 1 { return if slot.clo { 1i64 } else { 0i64 }; }
+        if cmd == 2 { self.tables.at[t].slots.at[i].clo = (arg & 1) != 0; return 0; }
+        if cmd == 3 { return self.files.at[f].flags as i64; }
+        if cmd == 4 {
+            let flags = (self.files.at[f].flags & 3) | ((arg as u32) & (NONBLOCK | 0x400));
+            self.files.at[f].flags = flags; self.changed(); return 0;
+        }
+        if cmd >= 5 && cmd <= 7 {
+            if self.files.at[f].kind == REGULAR { return -38; }
+            return 0;
+        }
+        if cmd == 1031 || cmd == 1032 {
+            let k = self.files.at[f].kind;
+            if k != READER && k != WRITER { return EBADF; }
+            return self.files.at[f].value as i64;
+        }
+        if self.files.at[f].kind == MEM {
+            if cmd == 1033 { return self.files.at[f].mem.seal(arg); }
+            if cmd == 1034 { return self.files.at[f].mem.seals as i64; }
+        }
+        return EINVAL;
+    }
+}

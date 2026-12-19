@@ -1,0 +1,161 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq };
+import der.{ Span, Cert, parse, properties, span, bytes };
+import digest.{ SHA256, SHA384, SHA512 };
+import curves.{ ec_verify };
+import rsa.{ rsa_verify };
+import names.{ check_names };
+
+// Require exact AlgorithmIdentifier parameters including PSS MGF and salt.
+
+static ECDSA_P256: [u8; 19] = [6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7];
+static ECDSA_P384: [u8; 16] = [6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 5, 43, 129, 4, 0, 34];
+static ECDSA_SHA256: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 4, 3, 2];
+static ECDSA_SHA384: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 4, 3, 3];
+static RSA_ENCRYPTION: [u8; 13] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0];
+static RSA_PKCS1_SHA256: [u8; 13] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 11, 5, 0];
+static RSA_PKCS1_SHA384: [u8; 13] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 12, 5, 0];
+static RSA_PKCS1_SHA512: [u8; 13] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 13, 5, 0];
+static RSA_PSS_SHA256: [u8; 65] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 10, 48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 162, 3, 2, 1, 32];
+static RSA_PSS_SHA384: [u8; 65] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 10, 48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 162, 3, 2, 1, 48];
+static RSA_PSS_SHA512: [u8; 65] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 10, 48, 52, 160, 15, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 161, 28, 48, 26, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 8, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 162, 3, 2, 1, 64];
+fn verify(parent: Slice[u8], spki: Span, child: Slice[u8], cert: Cert) -> Result[(), u32] can(Alloc) {
+    var fields = spki;
+    let alg = try fields.take(parent, 48);
+    let pk = try fields.bits(parent);
+    ensure(fields.done(), 10u32);
+    let scheme = bytes(child, cert.alg);
+    let key_id = bytes(parent, alg);
+    let key = bytes(parent, pk);
+    let sig = bytes(child, cert.signature);
+    let msg = bytes(child, cert.signed);
+    if slice_eq(scheme, ECDSA_SHA256[..]) || slice_eq(scheme, ECDSA_SHA384[..]) {
+        let small = slice_eq(scheme, ECDSA_SHA256[..]);
+        ensure((small && slice_eq(key_id, ECDSA_P256[..])) || (!small && slice_eq(key_id, ECDSA_P384[..])), 150u32);
+        try ec_verify(key, sig, msg, if small { SHA256 } else { SHA384 }) else |e| return Err(260u32);
+        return Ok(());
+    }
+    var id = SHA256;
+    var pss = false;
+    if slice_eq(scheme, RSA_PKCS1_SHA384[..]) { id = SHA384; }
+    else if slice_eq(scheme, RSA_PKCS1_SHA512[..]) { id = SHA512; }
+    else if slice_eq(scheme, RSA_PSS_SHA256[..]) { pss = true; }
+    else if slice_eq(scheme, RSA_PSS_SHA384[..]) { pss = true; id = SHA384; }
+    else if slice_eq(scheme, RSA_PSS_SHA512[..]) { pss = true; id = SHA512; }
+    else { ensure(slice_eq(scheme, RSA_PKCS1_SHA256[..]), 140u32); }
+    ensure(slice_eq(key_id, RSA_ENCRYPTION[..]), 150u32);
+    try rsa_verify(key, sig, msg, id, pss) else |e| return Err(260u32);
+    return Ok(());
+}
+
+// Each bundle is a sequence of little-endian u32 lengths and DER values.
+pub fn next_der(data: Slice[u8], inout pos: usize) -> Result[Span, u32] {
+    ensure(pos <= data.len() && data.len() - pos >= 4, 13u32);
+    var n = 0usize;
+    for i in 0usize..4usize { n |= (data[pos + i] as usize) << (8 * i); }
+    pos += 4;
+    ensure(n <= data.len() - pos, 13u32);
+    let begin = pos; pos += n;
+    return Ok(Span { start: begin, end: pos });
+}
+fn higher(a: u32, b: u32) -> u32 { return if a > b { a } else { b }; }
+fn status(rank: u32) -> u32 {
+    if rank == 290 { return 1; }
+    if rank == 240 { return 16; }
+    if rank == 0 { return 32; }
+    return 8;
+}
+struct Budget { signatures: usize, calls: usize, comparisons: usize }
+// These are the webpki path validation limits, independent of store size.
+const DEPTH: usize = 7usize;
+struct Path { nodes: [Cert; DEPTH], depth: usize }
+fn check_path(path: Path, leaf: Slice[u8], issuers: Slice[u8], roots: Slice[u8], root: Cert, inout budget: Budget) -> Result[(), u32] can(Alloc) {
+    var j = path.depth + 1;
+    while j > 0 {
+        j -= 1;
+        ensure(budget.signatures != 0, 1000u32); budget.signatures -= 1;
+        let child = if j == 0 { leaf } else { issuers };
+        if j == path.depth { try verify(roots, root.spki, child, path.nodes[j]); }
+        else { try verify(issuers, path.nodes[j + 1].spki, child, path.nodes[j]); }
+    }
+    j = path.depth + 1;
+    while j > 0 {
+        j -= 1;
+        for i in 0usize..(j + 1) {
+            let child = if i == 0 { leaf } else { issuers };
+            if j == path.depth { try check_names(child, path.nodes[i].san, roots, root.constraints, inout budget.comparisons); }
+            else { try check_names(child, path.nodes[i].san, issuers, path.nodes[j + 1].constraints, inout budget.comparisons); }
+        }
+    }
+    return Ok(());
+}
+fn cycle(path: Path, leaf: Slice[u8], issuers: Slice[u8], next: Cert) -> bool {
+    for j in 0usize..(path.depth + 1) {
+        let data = if j == 0 { leaf } else { issuers };
+        let prev = path.nodes[j];
+        if slice_eq(bytes(data, prev.subject), bytes(issuers, next.subject)) && slice_eq(bytes(data, prev.spki), bytes(issuers, next.spki)) { return true; }
+    }
+    return false;
+}
+pub fn chain(leaf: Slice[u8], issuers: Slice[u8], roots: Slice[u8], now: u64) -> u32 can(Alloc) {
+    if roots.len() == 0 { return 32; }
+    var anchors = Vec::[Cert].new(); defer (move anchors).dispose();
+    var pos = 0usize;
+    while pos < roots.len() {
+        let range = try next_der(roots, inout pos) else |e| return 32;
+        let cert = try parse(roots, range, true) else |e| return 32;
+        try anchors.push(cert) else |e| return 32;
+    }
+    let end = try parse(leaf, span(leaf), false) else |e| return 8;
+    var candidates = Vec::[Cert].new(); defer (move candidates).dispose();
+    var invalid = 0u32;
+    pos = 0;
+    while pos < issuers.len() {
+        let range = try next_der(issuers, inout pos) else |e| return 8;
+        let cert = try parse(issuers, range, false) else |e| { invalid = higher(invalid, e); continue; };
+        try candidates.push(cert) else |e| return 8;
+    }
+    var budget = Budget { signatures: 100, calls: 200000, comparisons: 250000 };
+    let nodes = [end; DEPTH];
+    var path = Path { nodes: nodes, depth: 0 };
+    var cursor = [0usize; DEPTH];
+    var rank = 0u32;
+    // Depth-first search, checking signatures from the anchor down only
+    // after finding a complete candidate path.
+    while true {
+        let d = path.depth;
+        let head = path.nodes[d];
+        let data = if d == 0 { leaf } else { issuers };
+        let name = bytes(data, head.issuer);
+        if cursor[d] == 0 {
+            if let Err(e) = properties(data, head, now, d) {
+                if d == 0 { return status(e); }
+                rank = higher(rank, e); path.depth -= 1; continue;
+            }
+            for i in 0usize..anchors.len() {
+                let root = anchors.as_slice()[i];
+                if !slice_eq(name, bytes(roots, root.subject)) { continue; }
+                if let Err(e) = check_path(path, leaf, issuers, roots, root, inout budget) {
+                    if e == 1000 { return 8; }
+                    rank = higher(rank, e);
+                } else { return 0; }
+            }
+            rank = higher(rank, invalid);
+        }
+        var pushed = false;
+        while cursor[d] < candidates.len() {
+            let next = candidates.as_slice()[cursor[d]];
+            cursor[d] += 1;
+            if !slice_eq(name, bytes(issuers, next.subject)) || cycle(path, leaf, issuers, next) { continue; }
+            if budget.calls == 0 { return 8; }
+            budget.calls -= 1;
+            if d + 1 >= DEPTH { rank = higher(rank, 61); continue; }
+            path.depth += 1; path.nodes[d + 1] = next; cursor[d + 1] = 0; pushed = true; break;
+        }
+        if !pushed {
+            if d == 0 { break; }
+            path.depth -= 1;
+        }
+    }
+    return status(rank);
+}

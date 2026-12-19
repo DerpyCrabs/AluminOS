@@ -1,0 +1,161 @@
+import std.core.text.{ slice_eq };
+
+// Half-open offsets into a single immutable DER buffer. Every child is
+// bounded by its parent before any content is read.
+pub struct Span { pub start: usize, pub end: usize }
+pub fn span(data: Slice[u8]) -> Span { return Span { start: 0, end: data.len() }; }
+pub fn empty() -> Span { return Span { start: 0, end: 0 }; }
+pub fn bytes(data: Slice[u8], s: Span) -> Slice[u8] { return data[s.start..s.end]; }
+impl Span {
+    pub fn done(self) -> bool { return self.start == self.end; }
+    pub fn len(self) -> usize { return self.end - self.start; }
+    pub fn peek(self, data: Slice[u8]) -> u8 { return if self.done() { 0u8 } else { data[self.start] }; }
+    pub fn take(inout self, data: Slice[u8], tag: u8) -> Result[Span, u32] {
+        let p = self.start;
+        ensure(self.len() >= 2 && data[p] == tag && (tag & 31) != 31, 10u32);
+        var n = data[p + 1] as usize;
+        var pos = p + 2;
+        if n >= 128 {
+            let count = n - 128;
+            ensure(count >= 1 && count <= 2 && count <= self.end - pos && data[pos] != 0, 10u32);
+            n = 0;
+            for i in 0usize..count { n = n * 256 + data[pos + i] as usize; }
+            ensure(n >= 128, 10u32);
+            pos += count;
+        }
+        ensure(n <= self.end - pos, 10u32);
+        self.start = pos + n;
+        return Ok(Span { start: pos, end: pos + n });
+    }
+    pub fn single(self, data: Slice[u8], tag: u8) -> Result[Span, u32] {
+        var s = self;
+        let item = try s.take(data, tag);
+        ensure(s.done(), 40u32);
+        return Ok(item);
+    }
+    pub fn boolean(inout self, data: Slice[u8]) -> Result[bool, u32] {
+        if self.peek(data) != 1 { return Ok(false); }
+        let v = try self.take(data, 1);
+        ensure(v.len() == 1 && (data[v.start] == 0 || data[v.start] == 255), 10u32);
+        return Ok(data[v.start] != 0);
+    }
+    pub fn uint(inout self, data: Slice[u8]) -> Result[Span, u32] {
+        var v = try self.take(data, 2);
+        ensure(!v.done() && data[v.start] < 128, 10u32);
+        if v.len() > 1 && data[v.start] == 0 {
+            v.start += 1;
+            ensure(data[v.start] >= 128, 10u32);
+        }
+        return Ok(v);
+    }
+    pub fn bits(inout self, data: Slice[u8]) -> Result[Span, u32] {
+        var v = try self.take(data, 3);
+        ensure(!v.done() && data[v.start] == 0, 10u32);
+        v.start += 1; return Ok(v);
+    }
+}
+pub struct Cert {
+    pub signed: Span, pub alg: Span, pub signature: Span, pub issuer: Span, pub subject: Span,
+    pub spki: Span, pub validity: Span, pub basic: Span, pub eku: Span, pub san: Span, pub constraints: Span,
+}
+pub fn parse(data: Slice[u8], input: Span, anchor: bool) -> Result[Cert, u32] {
+    var outer = try input.single(data, 48);
+    let begin = outer.start;
+    var tbs = try outer.take(data, 48);
+    let signed = Span { start: begin, end: outer.start };
+    let alg = try outer.take(data, 48);
+    let signature = try outer.bits(data);
+    ensure(outer.done(), 40u32);
+    let v3 = tbs.peek(data) == 160;
+    if v3 {
+        let version = try tbs.take(data, 160);
+        let v = try version.single(data, 2);
+        ensure(v.len() == 1 && data[v.start] == 2, 130u32);
+    } else { ensure(anchor, 130u32); }
+    let serial = try tbs.take(data, 2);
+    let inner = try tbs.take(data, 48);
+    ensure(!v3 || slice_eq(bytes(data, inner), bytes(data, alg)), 250u32);
+    let issuer = try tbs.take(data, 48);
+    let validity = try tbs.take(data, 48);
+    let subject = try tbs.take(data, 48);
+    let spki = try tbs.take(data, 48);
+    var cert = Cert { signed: signed, alg: alg, signature: signature, issuer: issuer, subject: subject,
+        spki: spki, validity: validity, basic: empty(), eku: empty(), san: empty(), constraints: empty() };
+    if tbs.done() { return Ok(cert); }
+    ensure(v3, 10u32);
+    let wrapper = try tbs.single(data, 163);
+    var list = try wrapper.single(data, 48);
+    var seen = 0u64;
+    while !list.done() {
+        var ext = try list.take(data, 48);
+        let oid = try ext.take(data, 6);
+        let critical = try ext.boolean(data);
+        let value = try ext.single(data, 4);
+        var id = 0u8;
+        if oid.len() == 3 && data[oid.start] == 85 && data[oid.start + 1] == 29 { id = data[oid.start + 2]; }
+        if id != 15 && id != 17 && id != 19 && id != 30 && id != 31 && id != 37 {
+            ensure(!critical || anchor, 130u32); continue;
+        }
+        let bit = 1u64 << id as u64;
+        ensure((seen & bit) == 0, 30u32); seen |= bit;
+        if id == 15 { continue; }
+        let s = try value.single(data, 48);
+        if id == 17 { cert.san = s; }
+        if id == 19 { cert.basic = s; }
+        if id == 30 { cert.constraints = s; }
+        if id == 37 { cert.eku = s; }
+    }
+    return Ok(cert);
+}
+fn date(inout s: Span, data: Slice[u8]) -> Result[u64, u32] {
+    let tag = s.peek(data);
+    ensure(tag == 23 || tag == 24, 20u32);
+    let time = try s.take(data, tag);
+    let n = if tag == 23 { 6usize } else { 7usize };
+    ensure(time.len() == n * 2 + 1 && data[time.end - 1] == 'Z', 20u32);
+    var fields = [0u64; 7];
+    for i in 0usize..n {
+        let a = data[time.start + i * 2]; let b = data[time.start + i * 2 + 1];
+        ensure(a >= 48 && a <= 57 && b >= 48 && b <= 57, 20u32);
+        fields[7 - n + i] = (a as u64 - 48) * 10 + (b as u64 - 48);
+    }
+    if n == 6 { fields[0] = if fields[1] >= 50 { 19u64 } else { 20u64 }; }
+    let year = fields[0] * 100 + fields[1];
+    let month = fields[2] as usize;
+    ensure(year >= 1970 && month > 0 && month <= 12 && fields[4] < 24 && fields[5] < 60 && fields[6] < 60, 20u32);
+    var months: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { months[1] = 29; }
+    ensure(fields[3] > 0 && fields[3] <= months[month - 1], 20u32);
+    let y = year - 1;
+    var days = y * 365 + y / 4 - y / 100 + y / 400 - 719162;
+    for i in 0usize..(month - 1) { days += months[i]; }
+    return Ok((((days + fields[3] - 1) * 24 + fields[4]) * 60 + fields[5]) * 60 + fields[6]);
+}
+static SERVER: [u8; 8] = [43, 6, 1, 5, 5, 7, 3, 1];
+pub fn properties(data: Slice[u8], cert: Cert, now: u64, depth: usize) -> Result[(), u32] {
+    var times = cert.validity;
+    let a = try date(inout times, data);
+    let b = try date(inout times, data);
+    ensure(a <= b, 190u32);
+    ensure(now >= a && now <= b, 290u32);
+    ensure(times.done(), 10u32);
+    var basic = cert.basic;
+    let ca = try basic.boolean(data);
+    if !basic.done() {
+        let limit = try basic.uint(data);
+        ensure(limit.len() == 1, 10u32);
+        ensure(!ca || depth <= data[limit.start] as usize + 1, 220u32);
+    }
+    ensure(ca == (depth != 0), 210u32);
+    ensure(basic.done(), 10u32);
+    var eku = cert.eku;
+    if eku.start != 0 {
+        ensure(!eku.done(), 245u32);
+        while !eku.done() {
+            let purpose = try eku.take(data, 6);
+            if slice_eq(bytes(data, purpose), SERVER[..]) { return Ok(()); }
+        }
+        return Err(240u32);
+    }
+    return Ok(());
+}

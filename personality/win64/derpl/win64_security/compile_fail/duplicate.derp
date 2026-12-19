@@ -1,0 +1,6 @@
+import tokens.{ TokenEntry };
+// DL3102
+fn duplicate(own entry: TokenEntry, consume: fn(own TokenEntry)) {
+    consume(move entry);
+    consume(move entry);
+}

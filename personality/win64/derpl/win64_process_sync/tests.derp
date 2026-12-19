@@ -1,0 +1,741 @@
+import std.alloc.vec.{ Vec };
+import records.{ grow };
+import std.linux.thread.{ ThreadGroup };
+import c_abi.{
+    wps_address_recheck, wps_address_wait, wps_barrier, wps_callback_done, wps_charge_publish,
+    wps_charge_release, wps_charge_reserve, wps_close, wps_cpu, wps_cq_create, wps_cq_get,
+    wps_cq_post, wps_cv_sleep, wps_dirty_run, wps_duplicate, wps_event, wps_exit_code, wps_file_open,
+    wps_file_position, wps_file_write, wps_finish_wait, wps_handle_info, wps_handle_insert, wps_handle_flags, wps_inherit,
+    wps_image_add,
+    wps_image_begin, wps_image_bind, wps_image_decode, wps_image_define, wps_image_invoke,
+    wps_image_layout, wps_image_return, wps_image_emit, wps_image_tls, wps_image_map,
+    wps_image_next, wps_image_path, wps_image_protect, wps_io_begin, wps_io_cancel,
+    wps_io_claim, wps_io_pinned, wps_io_publish, wps_io_status, wps_job_associate, wps_job_contains,
+    wps_job_create, wps_job_join, wps_job_limits, wps_job_query, wps_map_view, wps_metadata_get,
+    wps_metadata_set, wps_once_begin, wps_once_complete, wps_once_update, wps_park, wps_parse_command, wps_pipe_connect, wps_pipe_create,
+    wps_pipe_open, wps_pipe_read, wps_pipe_submit, wps_pipe_write, wps_pool_claim, wps_pool_create,
+    wps_pool_finish, wps_pool_submit, wps_process_create, wps_process_exit, wps_reap,
+    wps_register_wait, wps_release_semaphore, wps_reset, wps_section, wps_snapshot, wps_snapshot_next,
+    wps_spawn, wps_srw_acquire, wps_srw_release, wps_suspend, wps_sync_create, wps_sync_state,
+    wps_take_wake, wps_thread_bind, wps_thread_context, wps_thread_create, wps_thread_exit,
+    wps_thread_snapshot, wps_timer_apc, wps_timer_create, wps_timer_set, wps_timer_state,
+    wps_timers_due, wps_unmap, wps_unregister_wait, wps_va_allocate, wps_va_release, wps_wait,
+    wps_wait_callback, wps_wake, wps_worker_claim, wps_worker_submit
+};
+
+fn start() can(Alloc, Panic, LockLevel <= 1) {
+    wps_reset();
+    assert_eq(wps_process_create(1, 0, false).value, 1u64);
+}
+
+fn obj(kind: u32, initial: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return wps_sync_create(1, kind, 0, initial, 3, false, 0x10000000, 0, "", false).value;
+}
+
+@test
+fn atomic_wait() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let e = obj(1, 1);
+    let m = obj(2, 0);
+    let s = obj(3, 0);
+    let all = [e, m, s];
+    assert_eq(wps_wait(1, 2, all[..], true, 0, 0).value, 258u64);
+    assert_eq(wps_sync_state(1, e).value, 1u64);
+    assert_eq(wps_sync_state(1, m).extra, 0u64);
+    let ticket = wps_wait(1, 2, all[..], true, 1, 0).extra;
+    assert_eq(wps_release_semaphore(1, s, 1).error, 0u32);
+    assert_eq(wps_finish_wait(1, 2, ticket, 2000000, false).value, 0u64);
+    assert_eq(wps_sync_state(1, m).extra, 2u64);
+    assert_eq(wps_sync_state(1, e).value, 0u64);
+    assert_eq(wps_sync_state(1, s).value, 0u64);
+    wps_reset();
+}
+
+@test
+fn abandon_mutex() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let th = wps_thread_create(1, 1, 4, 0, false).value;
+    let alias = wps_duplicate(1, th, 1, 4, 0, true, 2).value;
+    let _ = wps_close(1, th);
+    let m = obj(2, 0);
+    let list = [m];
+    for i in 0usize..2usize { assert_eq(wps_wait(1, 4, list[..], false, 0, 0).value, 0u64); }
+    let ticket = wps_wait(1, 8, list[..], false, 100, 0).extra;
+    let _ = wps_thread_exit(4, 23);
+    assert_eq(wps_exit_code(1, alias, 0).value, 23u64);
+    assert_eq(wps_finish_wait(1, 8, ticket, 0, false).value, 128u64);
+    assert_eq(wps_sync_state(1, m).extra, 8u64);
+    wps_reset();
+}
+
+@test
+fn message_disconnect() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_process_create(2, 1, false);
+    let s = wps_pipe_create(1, "//./pipe/T", 3, 6, 2, 8, 8, 0).value;
+    let c = wps_pipe_open(2, "//?/PIPE/t", 0xc0000000, 0, false).value;
+    assert_eq(wps_pipe_write(2, c, "abc").value, 3u64);
+    assert_eq(wps_pipe_write(2, c, "de").value, 2u64);
+    var b = [0u8; 4];
+    assert_eq(wps_pipe_read(1, s, b.as_mut_slice()[..2], false).error, 234u32);
+    assert_eq(wps_pipe_read(1, s, b.as_mut_slice(), false).value, 1u64);
+    assert_eq(b[0], 99u8);
+    assert_eq(wps_pipe_connect(1, s, true).value, 1u64);
+    assert_eq(wps_pipe_connect(1, s, false).error, 997u32);
+    let c2 = wps_pipe_open(2, "//?/PIPE/t", 0xc0000000, 0, false).value;
+    assert_eq(wps_pipe_write(2, c, "x").error, 233u32);
+    assert_eq(wps_pipe_read(1, s, b.as_mut_slice(), true).extra, 0u64);
+    let _ = wps_close(2, c2);
+    assert_eq(wps_pipe_read(1, s, b.as_mut_slice(), false).error, 109u32);
+    wps_reset();
+}
+
+@test
+fn pending_and_publish() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let pipe = wps_pipe_create(1, "", 0, 0, 0, 2, 2, 0);
+    let cq = wps_cq_create(1, pipe.extra, 0, 88, 0).value;
+    let event = obj(1, 1);
+    let ticket = wps_io_begin(1, 4, pipe.extra, 65536, event, true).value;
+    assert_eq(wps_pipe_submit(1, ticket, 2, "abcd", 0, 0).error, 997u32);
+    assert_eq(wps_sync_state(1, event).value, 0u64);
+    var b = [0u8; 2];
+    var a = [0u64; 2];
+    assert_eq(wps_pipe_read(1, pipe.value, b.as_mut_slice(), false).value, 2u64);
+    assert_eq(b[0], 97u8);
+    assert_eq(wps_io_claim(1, ticket, b.as_mut_slice(), a.as_mut_slice()).extra, 4u64);
+    assert_eq(wps_cq_get(1, cq, 0, 0, 0).error, 258u32);
+    assert_eq(wps_io_publish(1, ticket, true).value, 1u64);
+    assert_eq(wps_sync_state(1, event).value, 1u64);
+    let p = wps_cq_get(1, cq, 0, 0, 0);
+    assert_eq(p.value, 88u64);
+    assert_eq(p.extra, 65536u64);
+    assert_eq(p.flags, 4u32);
+    assert_eq(wps_pipe_read(1, pipe.value, b.as_mut_slice(), false).value, 2u64);
+    assert_eq(b[0], 99u8);
+    wps_reset();
+}
+
+@test
+fn job_admission() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_process_create(2, 1, false);
+    let _ = wps_process_create(3, 1, false);
+    let j = wps_job_create(1).value;
+    let j2 = wps_job_create(1).value;
+    let q = wps_cq_create(1, u64.MAX, 0, 0, 0).value;
+    let _ = wps_job_associate(1, j, q, 4);
+    let _ = wps_job_limits(1, j, 0x2108, 1, 100, 0);
+    let list = [j2, j];
+    assert_eq(wps_job_join(1, 2, true, list[1..]).value, 1u64);
+    assert_eq(wps_cq_get(1, q, 0, 0, 0).flags, 6u32);
+    assert_eq(wps_job_join(1, 3, true, list[..]).error, 5u32);
+    assert_eq(wps_job_contains(1, j2, 3).value, 0u64);
+    let t = wps_charge_reserve(2, 4, 0, 80).value;
+    assert_eq(wps_charge_reserve(2, 3, 7, 30).error, 8u32);
+    assert_eq(wps_charge_publish(2, t, 8, false).value, 0u64);
+    assert_eq(wps_charge_reserve(2, 3, 7, 30).error, 0u32);
+    let _ = wps_close(1, j);
+    assert_eq(wps_reap(2).error, 0u32);
+    assert_eq(wps_cq_get(1, q, 0, 0, 0).flags, 9u32);
+    assert_eq(wps_cq_get(1, q, 0, 0, 0).flags, 7u32);
+    assert_eq(wps_cq_get(1, q, 0, 0, 0).flags, 4u32);
+    wps_reset();
+}
+
+@test
+fn manual_pulse_and_alias_rejection() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let e = obj(1, 1);
+    let copy = wps_duplicate(1, e, 1, 1, 0, false, 2).value;
+    let list = [e, copy];
+    assert_eq(wps_wait(1, 1, list[..], true, 0, 0).error, 87u32);
+    assert_eq(wps_wait(1, 1, list[..], false, 0, 0).value, 0u64);
+    let manual = wps_sync_create(1, 1, 0, 0, 0, true, 0x10000000, 0, "manual", false).value;
+    let a = [manual];
+    let t = wps_wait(1, 3, a[..], false, 100, 0).extra;
+    let u = wps_wait(1, 4, a[..], false, 100, 0).extra;
+    let _ = wps_event(1, manual, 2);
+    assert_eq(wps_take_wake().value, 3u64);
+    assert_eq(wps_take_wake().value, 4u64);
+    assert_eq(wps_finish_wait(1, 3, t, 0, false).value, 0u64);
+    assert_eq(wps_finish_wait(1, 4, u, 0, false).value, 0u64);
+    assert_eq(wps_wait(1, 1, a[..], false, 0, 0).value, 258u64);
+    wps_reset();
+}
+
+@test
+fn lock_handoff_and_timeout() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_srw_acquire(1, 1, 99, true, true, false);
+    let a = wps_srw_acquire(1, 2, 99, false, true, false).extra;
+    let b = wps_srw_acquire(1, 3, 99, false, true, false).extra;
+    let c = wps_srw_acquire(1, 4, 99, true, true, false).extra;
+    let _ = wps_srw_release(1, 1, 99, true);
+    assert_eq(wps_finish_wait(1, 2, a, 0, false).value, 1u64);
+    assert_eq(wps_finish_wait(1, 3, b, 0, false).value, 1u64);
+    let _ = wps_srw_release(1, 2, 99, false);
+    assert_eq(wps_finish_wait(1, 4, c, 0, false).value, 258u64);
+    let _ = wps_srw_release(1, 3, 99, false);
+    assert_eq(wps_finish_wait(1, 4, c, 0, false).value, 1u64);
+    let _ = wps_srw_acquire(1, 4, 99, true, true, true);
+    let t = wps_cv_sleep(1, 4, 12, 99, true, 1, 0).extra;
+    assert_eq(wps_srw_acquire(1, 5, 99, true, false, false).value, 1u64);
+    assert_eq(wps_finish_wait(1, 4, t, 2000000, false).value, 258u64);
+    assert_eq(wps_wake(1, 2, 12, true).value, 0u64);
+    let _ = wps_srw_release(1, 5, 99, true);
+    assert_eq(wps_finish_wait(1, 4, t, 2000001, false).error, 1460u32);
+    let _ = wps_srw_release(1, 4, 99, true);
+    assert_eq(wps_srw_acquire(1, 6, 99, true, false, false).value, 0u64);
+    let _ = wps_srw_release(1, 4, 99, true);
+    assert_eq(wps_srw_acquire(1, 6, 99, true, false, false).value, 1u64);
+    let v = wps_cv_sleep(1, 6, 12, 99, true, 1, 0).extra;
+    assert_eq(wps_wake(1, 2, 12, false).value, 1u64);
+    assert_eq(wps_finish_wait(1, 6, v, 3000000, false).value, 1u64);
+    wps_reset();
+}
+
+@test
+fn address_park_race() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_thread_create(1, 1, 3, 0, false);
+    var out = [0u64; 7];
+    let old = wps_thread_snapshot(3, out.as_mut_slice()).extra;
+    let t = wps_address_wait(1, 3, 5, 1, 257, 1, 1, 0).extra;
+    assert_eq(wps_wake(1, 3, 5, false).value, 1u64);
+    assert_eq(wps_park(3, old, 0, true).value, 0u64);
+    assert_eq(wps_finish_wait(1, 3, t, 3000000, false).value, 1u64);
+    let u = wps_address_wait(1, 3, 5, 8, 2, 2, 1, 0).extra;
+    assert_eq(wps_address_recheck(1, 3, u, false).value, 1u64);
+    assert_eq(wps_finish_wait(1, 3, u, 0, false).value, 1u64);
+    assert_eq(wps_wake(1, 3, 5, true).value, 0u64);
+    assert_eq(wps_finish_wait(1, 3, t, 0, false).error, 6u32);
+    wps_reset();
+}
+
+@test
+fn once_failed_then_retry() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    var word = [0u64; 1];
+    assert_eq(wps_once_update(1, 3, 16, word.as_mut_slice(), 0, false, 0).value, 1u64);
+    let t = wps_once_update(1, 4, 16, word.as_mut_slice(), 0, false, 0).extra;
+    assert_eq(wps_once_update(1, 3, 16, word.as_mut_slice(), 4, true, 0).extra, 1u64);
+    assert_eq(word[0], 0u64);
+    assert_eq(wps_finish_wait(1, 4, t, 0, false).value, 1u64);
+    let _ = wps_once_update(1, 4, 16, word.as_mut_slice(), 0, false, 0);
+    assert_eq(wps_once_update(1, 4, 16, word.as_mut_slice(), 0, true, 256).value, 258u64);
+    assert_eq(wps_once_update(1, 3, 16, word.as_mut_slice(), 1, false, 0).extra, 256u64);
+    assert_eq(wps_once_update(1, 4, 16, word.as_mut_slice(), 0, true, 256).error, 87u32);
+    wps_reset();
+}
+
+@test
+fn callback_cancellation() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let e = obj(1, 0);
+    let done = obj(1, 0);
+    let h = wps_register_wait(1, e, 11, 22, 10, 8, 0).value;
+    assert_eq(wps_wait_callback(1, h, 3, 0).value, 258u64);
+    let _ = wps_event(1, e, 1);
+    let _ = wps_close(1, e);
+    let cb = wps_wait_callback(1, h, 3, 20000000);
+    assert_eq(cb.flags, 0u32);
+    assert_eq(cb.value, 11u64);
+    assert_eq(wps_unregister_wait(1, h, 3, u64.MAX).error, 1131u32);
+    assert_eq(wps_unregister_wait(1, h, 4, done).error, 997u32);
+    assert_eq(wps_sync_state(1, done).value, 0u64);
+    let _ = wps_callback_done(1, h, 3, 0);
+    assert_eq(wps_sync_state(1, done).value, 1u64);
+    assert_eq(wps_wait_callback(1, h, 3, 0).error, 6u32);
+    wps_reset();
+}
+
+@test
+fn worker_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let a = wps_worker_submit(1, 1, 6, 99, 17, 0, 4, false);
+    var data = [0u64; 6];
+    let job = wps_worker_claim(6, 0, data.as_mut_slice());
+    assert_eq(job.value, a.extra);
+    assert_eq(data[2], 17u64);
+    assert_eq(wps_suspend(1, a.value, 0, true).value, 1u64);
+    assert_eq(wps_thread_exit(a.extra, 45).extra, job.extra);
+    let b = wps_worker_submit(1, 1, 6, 101, 21, 0, 0, false);
+    assert_eq(b.flags, 1u32);
+    assert_eq(wps_take_wake().value, job.extra);
+    assert_eq(wps_worker_claim(6, job.extra, data.as_mut_slice()).value, b.extra);
+    assert_eq(wps_exit_code(1, a.value, 0).value, 45u64);
+    assert_eq(wps_exit_code(1, b.value, 0).value, 259u64);
+    wps_reset();
+}
+
+@test
+fn child_retirement() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let p = wps_pipe_create(1, "", 0, 0, 0, 10, 10, 1);
+    let _ = wps_metadata_set(1, 4, "Home", "dir", false);
+    let only = [p.extra];
+    let result = wps_spawn(1, false, true, true, only[..], only[..0]);
+    let pid = result.value as u32;
+    let h = result.extra;
+    assert_eq(wps_handle_info(pid, p.value, 0).error, 6u32);
+    assert_eq(wps_pipe_write(pid, p.extra, "a").value, 1u64);
+    var b = [0u8; 4];
+    assert_eq(wps_metadata_get(pid, 4, "HOME", b.as_mut_slice()).value, 3u64);
+    let th = wps_thread_create(pid, 1, 90, 8, false);
+    let _ = wps_close(1, p.extra);
+    let _ = wps_process_exit(pid, 77);
+    assert_eq(wps_reap(pid).error, 170u32);
+    let waits = [h, th.value];
+    let t = wps_wait(1, 3, waits[..], true, 200, 0).extra;
+    assert_eq(wps_thread_exit(90, 9).value, result.value);
+    assert_eq(wps_finish_wait(1, 3, t, 0, false).value, 0u64);
+    assert_eq(wps_pipe_read(1, p.value, b.as_mut_slice(), false).value, 1u64);
+    assert_eq(wps_pipe_read(1, p.value, b.as_mut_slice(), false).error, 109u32);
+    assert_eq(wps_exit_code(1, h, 0).value, 77u64);
+    let _ = wps_close(1, h);
+    assert_eq(wps_reap(pid).value, 77u64);
+    assert_eq(wps_exit_code(1, th.value, 0).value, 9u64);
+    wps_reset();
+}
+
+@test
+fn memory_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let r = wps_section(1, "Local\\X", 32, 65536, 4, false, 0, 1);
+    let h = wps_section(1, "x", 0, 0, 0, true, 1, 0).value;
+    assert_eq(wps_map_view(1, h, 0, 0, 2).error, 5u32);
+    assert_eq(wps_map_view(1, h, 1, 0, 1).extra, 31u64);
+    let _ = wps_close(1, h);
+    let _ = wps_close(1, r.value);
+    assert_eq(wps_section(1, "X", 0, 0, 0, true, 4, 0).error, 0u32);
+    assert_eq(wps_unmap(1, 65537).value, 31u64);
+    let _ = wps_metadata_set(1, 1, "", "dir/Test", false);
+    let sn = wps_snapshot(1, 2).value;
+    let _ = wps_metadata_set(1, 1, "", "New", false);
+    var b = [0u8; 10];
+    assert_eq(wps_snapshot_next(1, sn, true, b.as_mut_slice()).value, 1u64);
+    assert_eq(b[0], 84u8);
+    assert_eq(wps_snapshot_next(1, sn, false, b.as_mut_slice()).error, 18u32);
+    let _ = wps_close(1, sn);
+    wps_reset();
+}
+
+@test
+fn file_shared_dirty_runs() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let f = wps_file_open(1, "a", 0, 0xc0000000, 0, false).value;
+    let h = wps_duplicate(1, f, 1, 0, 0, false, 2).value;
+    let _ = wps_file_write(1, f, 4, "xyz", false);
+    let _ = wps_file_write(1, h, 1, "ab", false);
+    let _ = wps_file_write(1, f, 3, "cd", false);
+    let _ = wps_file_position(1, f, 7, true);
+    let _ = wps_close(1, f);
+    assert_eq(wps_file_position(1, h, 0, false).value, 7u64);
+    var data = [0u8; 8];
+    assert_eq(wps_dirty_run(1, h, data.as_mut_slice(), true).extra, 6u64);
+    assert_eq(data[3], 100u8);
+    assert_eq(data[4], 121u8);
+    assert_eq(wps_dirty_run(1, h, data.as_mut_slice(), true).error, 18u32);
+    wps_reset();
+}
+
+@test
+fn periodic_and_pool_generation() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let h = wps_timer_create(1, false, 0, "").value;
+    let alias = wps_duplicate(1, h, 1, 0, 0, false, 3).value;
+    assert_eq(wps_timer_set(1, alias, 3, -10, 5, 0, 1, 8, 9).extra, 1005u64);
+    assert_eq(wps_timers_due(3001006, 401).extra, 4001005u64);
+    let mut_wait = [alias];
+    assert_eq(wps_wait(1, 3, mut_wait[..], false, 0, 0).value, 0u64);
+    var args = [0u64; 3];
+    assert_eq(wps_timer_apc(1, 4, 1, args.as_mut_slice()).value, 0u64);
+    assert_eq(wps_timer_apc(1, 3, 1, args.as_mut_slice()).value, 8u64);
+    assert_eq(args[1], 401u64);
+    let pool = wps_pool_create(1, 3, 21, 9).value;
+    let g = wps_pool_submit(1, pool, alias, 99, 0).value;
+    let g2 = wps_pool_submit(1, pool, alias, 100, 0).value;
+    assert_eq(wps_pool_claim(1, pool, 3, g, 200).value, 0u64);
+    assert_eq(wps_pool_claim(1, pool, 3, g2, 200).flags, 258u32);
+    assert_eq(wps_timer_state(1, pool, true, true).value, 1u64);
+    assert_eq(wps_pool_finish(1, pool).value, 0u64);
+    wps_reset();
+}
+
+@test
+fn image_layout_and_calls() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    assert_eq(wps_image_begin(1, 65536, false, 1, 1u64 << 38, false, 0).error, 50u32);
+    let _ = wps_image_begin(1, 65536, true, 1, 1u64 << 38, false, 0);
+    let _ = wps_image_add(1, "", false, 12288, 5, 4096, 100);
+    let lib = wps_image_add(1, "a.dll", true, 8192, 0, 4096, 0);
+    assert_eq(lib.value, 131072u64);
+    assert_eq(lib.extra, 16u64);
+    assert_eq(wps_image_protect(1, 0, 0, 128, 5).error, 193u32);
+    assert_eq(wps_image_protect(1, 0, 4096, 4096, 7).error, 50u32);
+    let _ = wps_image_protect(1, 0, 4096, 4096, 5);
+    let _ = wps_image_protect(1, 1, 4096, 4096, 5);
+    let _ = wps_image_define(1, 1, "Foo", 3, 4096, "");
+    assert_eq(wps_image_bind(1, 0, "a", "Foo", 0).value, 135168u64);
+    let g = wps_image_bind(1, 0, "kernelbase.dll", "GetCurrentProcessId", 0).value;
+    assert_eq(wps_image_decode(1, g + 1).error, 0xc000001du32);
+    assert_eq(wps_image_layout(1, 0, 0).error, 0u32);
+    var cpu = [0u64; 5];
+    assert_eq(wps_image_next(1, 0, cpu.as_mut_slice()).value, 135168u64);
+    assert_eq(wps_image_next(1, 1, cpu.as_mut_slice()).value, 69632u64);
+    assert_eq(wps_image_return(1, 0, g + 4092, 0, cpu.as_mut_slice()).error, 0xc0000142u32);
+    assert_eq(wps_image_return(1, 0, g + 4092, 1, cpu.as_mut_slice()).value, 69632u64);
+    assert_eq(wps_image_return(1, 1, g + 4092, 13, cpu.as_mut_slice()).value, 13u64);
+    assert_eq(wps_image_invoke(1, g, 9, 0, 0, 0, false).value, 1u64);
+    wps_reset();
+}
+
+@test
+fn publication_fence() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_thread_create(1, 1, 7, 0, false);
+    let pair = wps_pipe_create(1, "", 0, 0, 0, 2, 2, 0);
+    let t = wps_io_begin(1, 7, pair.value, 65536, 0, true).value;
+    assert_eq(wps_pipe_submit(1, t, 1, "", 70000, 2).error, 997u32);
+    assert_eq(wps_io_pinned(1, 70001, 8).value, t);
+    assert_eq(wps_io_pinned(1, 70002, 8).value, 0u64);
+    assert_eq(wps_pipe_write(1, pair.extra, "ab").value, 2u64);
+    var b = [0u8; 2];
+    var a = [0u64; 2];
+    assert_eq(wps_io_claim(1, t, b.as_mut_slice(), a.as_mut_slice()).extra, 2u64);
+    assert_eq(b[1], 98u8);
+    assert_eq(a[1], 70000u64);
+    assert_eq(wps_io_claim(1, t, b.as_mut_slice(), a.as_mut_slice()).error, 170u32);
+    assert_eq(wps_thread_exit(7, 0).error, 170u32);
+    assert_eq(wps_io_status(1, pair.value, 65536).error, 996u32);
+    assert_eq(wps_io_publish(1, t, true).value, 1u64);
+    assert_eq(wps_io_status(1, pair.value, 65536).value, 2u64);
+    assert_eq(wps_io_publish(1, t, true).error, 6u32);
+    assert_eq(wps_thread_exit(7, 0).error, 0u32);
+    wps_reset();
+}
+
+@test
+fn cancel_and_close_queue() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let pair = wps_pipe_create(1, "", 0, 0, 0, 8, 8, 0);
+    let q = wps_cq_create(1, pair.value, 0, 0x24, 0).value;
+    let t = wps_io_begin(1, 7, pair.value, 65536, 0, true).value;
+    let _ = wps_pipe_submit(1, t, 1, "", 70000, 2);
+    assert_eq(wps_io_cancel(1, pair.value, 8, 65536).error, 1168u32);
+    assert_eq(wps_io_cancel(1, pair.value, 7, 65536).value, 1u64);
+    var b = [0u8; 2];
+    var a = [0u64; 2];
+    assert_eq(wps_io_claim(1, t, b.as_mut_slice(), a.as_mut_slice()).value, 0xc0000120u64);
+    let _ = wps_io_publish(1, t, true);
+    assert_eq(wps_cq_get(1, q, 3, 0, 0).error, 995u32);
+    let wait = wps_cq_get(1, q, 3, 100, 0);
+    assert_eq(wait.error, 997u32);
+    let _ = wps_close(1, q);
+    assert_eq(wps_finish_wait(1, 3, wait.extra, 0, false).error, 735u32);
+    wps_reset();
+}
+
+@test
+fn epoch_and_residency() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let first = wps_va_allocate(1, 0x200000, 0x200000, 0x400000);
+    let barrier = wps_barrier(0).value;
+    let _ = wps_va_release(1, first.extra);
+    let _ = wps_barrier(barrier);
+    let next = wps_va_allocate(1, 0x200000, 0x200000, 0x400000);
+    assert_eq(next.flags, 1u32);
+    assert_eq(wps_va_release(1, first.extra).error, 87u32);
+    assert_eq(wps_cpu(1, 7, 1).value, 128u64);
+    assert_eq(wps_cpu(1, 7, 2).extra, 128u64);
+    assert_eq(wps_cpu(1, 7, 3).extra, 0u64);
+    wps_reset();
+}
+
+@test
+fn job_last_handle_and_partial_refund() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_process_create(2, 1, false);
+    let job = wps_job_create(1).value;
+    let alias = wps_duplicate(1, job, 1, 0, 0, false, 2).value;
+    let _ = wps_job_limits(1, job, 0x2100, 0, 100, 0);
+    let list = [job];
+    let _ = wps_job_join(1, 2, true, list[..]);
+    let _ = wps_close(1, job);
+    let r = wps_charge_reserve(2, 5, 14, 100);
+    assert_eq(wps_charge_publish(2, r.value, 0, true).value, 100u64);
+    assert_eq(wps_charge_release(2, 5, 14, 101).error, 6u32);
+    assert_eq(wps_charge_release(2, 5, 14, 60).value, 60u64);
+    var out = [0u64; 6];
+    let _ = wps_job_query(1, alias, out.as_mut_slice());
+    assert_eq(out[2], 40u64);
+    assert_eq(out[3], 100u64);
+    let _ = wps_close(1, alias);
+    assert_eq(wps_reap(2).error, 0u32);
+    wps_reset();
+}
+static GRANTED: AtomicBool = AtomicBool.new(false);
+static GO: AtomicBool = AtomicBool.new(false);
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+
+struct Contender { pid: u32 }
+
+fn compete(own item: Contender) can(Alloc, LockLevel <= 1) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    let t = wps_charge_reserve(item.pid, 1, 99, 10);
+    if t.error == 0 && wps_charge_publish(item.pid, t.value, 0, true).error == 0 { let _ = WINS.fetch_add(1u32,
+            Ordering.AcqRel); }
+}
+
+@test
+fn concurrent_quota() can(Alloc, Block, Panic, LockLevel <= 1) {
+    wps_reset();
+    let _ = wps_process_create(1, 0, true);
+    let j = wps_job_create(1).value;
+    let _ = wps_job_limits(1, j, 512, 0, 0, 10);
+    let list = [j];
+    GO.store(false, Ordering.Release);
+    WINS.store(0u32, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 2u32..6u32 {
+        let _ = wps_process_create(i, 1, true);
+        let _ = wps_job_join(1, i, true, list[..]);
+        match group.start::[Contender](Contender { pid: i }, compete) { Ok(_) => {}, Err(_) => panic("cannot start thread"), }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Acquire), 1u32);
+    wps_reset();
+}
+
+struct Race { ticket: u64, mode: u32, key: u64 }
+
+fn race_action(own r: Race) can(Alloc, LockLevel <= 1) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    if r.mode == 0 { let _ = wps_event(1, r.key, 1); }
+    else if r.mode == 1 {
+        let r2 = wps_finish_wait(1, 7, r.ticket, 2000000, false);
+        GRANTED.store(r2.value == 0 && r2.error == 0, Ordering.Release);
+    }
+    else if r.mode == 2 { let _ = wps_io_cancel(1, r.key, 0, 65536); }
+    else if r.mode == 3 { let _ = wps_pipe_write(1, r.key, "a"); }
+    else if r.mode == 4 { let _ = wps_srw_release(1, 8, r.key, true); }
+    else if r.mode == 5 { let _ = wps_wake(1, 2, r.key, false); }
+    else if r.mode == 6 { let _ = wps_address_recheck(1, 7, r.ticket, false); }
+    else if r.mode == 7 { let _ = wps_wake(1, 3, r.key, true); }
+    else if r.mode == 8 { let _ = wps_once_complete(1, r.key, 1, 0, 0x120); }
+}
+
+fn race_pair(a: Race, b: Race) can(Alloc, Block, Panic, LockLevel <= 1) {
+    GO.store(false, Ordering.Release);
+    var group = ThreadGroup.new();
+    match group.start::[Race](a, race_action) { Ok(_) => {}, Err(_) => panic("cannot start thread"), }
+    match group.start::[Race](b, race_action) { Ok(_) => {}, Err(_) => panic("cannot start thread"), }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+}
+
+@test
+fn cancel_races_write() can(Alloc, Block, Panic, LockLevel <= 1) {
+    start();
+    let p = wps_pipe_create(1, "", 0, 0, 0, 8, 8, 0);
+    let cq = wps_cq_create(1, p.value, 0, 8, 0).value;
+    let t = wps_io_begin(1, 7, p.value, 65536, 0, true).value;
+    let _ = wps_pipe_submit(1, t, 1, "", 80000, 1);
+    race_pair(Race { ticket: t, key: p.value, mode: 2 }, Race { ticket: t, key: p.extra, mode: 3 });
+    var b = [0u8; 2];
+    var a = [0u64; 2];
+    let r = wps_io_claim(1, t, b.as_mut_slice(), a.as_mut_slice());
+    assert_eq(r.error, 0u32);
+    let _ = wps_io_publish(1, t, true);
+    if r.flags == 995 { assert_eq(wps_pipe_read(1, p.value, b.as_mut_slice(), false).value, 1u64); }
+    else {
+        assert_eq(r.extra, 1u64);
+        assert_eq(r.flags, 0u32);
+    }
+    assert_eq(b[0], 97u8);
+    assert_eq(wps_cq_get(1, cq, 0, 0, 0).error, r.flags);
+    assert_eq(wps_cq_get(1, cq, 0, 0, 0).error, 258u32);
+    wps_reset();
+}
+
+@test
+fn cross_reset_and_growth() can(Alloc, Panic, LockLevel <= 1) {
+    wps_reset();
+    let _ = wps_process_create(1, 0, true);
+    let event = obj(1, 0);
+    let one = [event];
+    let ticket = wps_wait(1, 3, one[..], false, 1, 0).extra;
+    wps_reset();
+    let _ = wps_process_create(1, 0, true);
+    let next = obj(1, 0);
+    assert(event != next);
+    assert_eq(wps_event(1, event, 1).error, 6u32);
+    assert_eq(wps_finish_wait(1, 3, ticket, 0, false).error, 6u32);
+    let q = wps_cq_create(1, u64.MAX, 0, 0, 0).value;
+    for i in 0u32..2049u32 { assert_eq(wps_cq_post(1, q, i, 0, 0, 0).error, 0u32); }
+    for i in 0u32..2049u32 { assert_eq(wps_cq_get(1, q, 0, 0, 0).flags, i); }
+    wps_reset();
+}
+
+@test
+fn suspend_and_context() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let h = wps_thread_create(1, 1, 7, 0x1234, true).value;
+    let _ = wps_thread_bind(7, 65536, 0x20000, 0x100000, 0x80000);
+    for i in 1u64..127u64 { assert_eq(wps_suspend(1, h, 1, false).value, i); }
+    assert_eq(wps_suspend(1, h, 1, false).error, 298u32);
+    var bytes = [0u8; 256];
+    assert_eq(wps_thread_context(1, h, 1, 0, 7, bytes.as_mut_slice()).value, 0x70000u64);
+    assert_eq(bytes[248], 52u8);
+    let limited = wps_duplicate(1, h, 1, 0, 0x800, false, 0).value;
+    assert_eq(wps_suspend(1, limited, 1, true).error, 5u32);
+    assert_eq(wps_thread_context(1, limited, 1, 0, 7, bytes.as_mut_slice()).error, 5u32);
+    for i in 1u64..128u64 { assert_eq(wps_suspend(1, h, 1, true).value, 128u64 - i); }
+    assert_eq(wps_take_wake().value, 7u64);
+    wps_reset();
+}
+
+@test
+fn quoted_command_and_path() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    var exe = [0u8; 32];
+    var line = [0u8; 64];
+    assert_eq(wps_parse_command(" a b ", "", exe.as_mut_slice(), line.as_mut_slice()).extra, 5u64);
+    assert_eq(line[0], 34u8);
+    assert_eq(line[4], 34u8);
+    let _ = wps_metadata_set(1, 1, "", "/bin/a.exe", false);
+    assert_eq(wps_image_path(1, u64.MAX, 0, false, false, line.as_mut_slice()).value, 12u64);
+    assert_eq(line[0], 67u8);
+    assert_eq(line[2], 92u8);
+    assert_eq(wps_image_path(1, u64.MAX, 0, false, true, line.as_mut_slice()).value, 5u64);
+    assert_eq(line[0], 97u8);
+    wps_reset();
+}
+
+@test
+fn timeout_races_signal() can(Alloc, Block, Panic, LockLevel <= 1) {
+    start();
+    let e = obj(1, 0);
+    let one = [e];
+    let ticket = wps_wait(1, 7, one[..], false, 1, 0).extra;
+    assert(ticket != 0);
+    race_pair(Race { ticket: ticket, key: e, mode: 0 }, Race { ticket: ticket, key: e, mode: 1 });
+    let remaining = wps_sync_state(1, e).value;
+    assert(GRANTED.load(Ordering.Acquire) == (remaining == 0));
+    wps_reset();
+}
+
+@test
+fn callback_join() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let e = obj(1, 1);
+    let h = wps_register_wait(1, e, 11, 22, 10, 8, 0).value;
+    assert_eq(wps_wait_callback(1, h, 3, 0).value, 11u64);
+    let join = wps_unregister_wait(1, h, 4, u64.MAX);
+    assert_eq(join.value, 258u64);
+    assert_eq(wps_finish_wait(1, 4, join.extra, 1, false).value, 258u64);
+    assert_eq(wps_callback_done(1, h, 3, 0).error, 0u32);
+    assert_eq(wps_finish_wait(1, 4, join.extra, 2, false).value, 1u64);
+    wps_reset();
+}
+
+@test
+fn child_memory() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_image_begin(1, 65536, true, 1, 1u64 << 38, false, 0);
+    let _ = wps_image_add(1, "", false, 12288, 5, 4096, 2);
+    let _ = wps_image_protect(1, 0, 4096, 4096, 5);
+    let _ = wps_image_protect(1, 0, 8192, 4096, 3);
+    let gate = wps_image_bind(1, 0, "kernel32.dll", "ExitProcess", 0).value;
+    let size = wps_image_layout(1, 1, 1).value as usize;
+    var mem = Vec::[u8].new();
+    var pages = Vec::[u8].new();
+    assert(grow(inout mem, size));
+    assert(grow(inout pages, size / 4096));
+    let file = [77u8, 90u8, 43u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let section = [8192u32, 4096u32, 2u32, 8u32];
+    let reloc = [8192u32];
+    let bindings = [8200u64, gate];
+    let bad = [12282u32];
+    assert_eq(wps_image_map(1, 0, 131072, false, file[..], section[..], bad[..], bindings[..],
+        mem.as_mut_slice()).error, 193u32);
+    assert_eq(mem.as_slice()[0], 0u8);
+    assert_eq(wps_image_map(1, 0, 131072, false, file[..], section[..], reloc[..], bindings[..],
+        mem.as_mut_slice()).error, 0u32);
+    assert_eq(mem.as_slice()[0], 77u8);
+    assert_eq(mem.as_slice()[8192], 43u8);
+    assert_eq(mem.as_slice()[8194], 1u8);
+    assert_eq(mem.as_slice()[8201], 48u8);
+    let wide = [65u16];
+    let emitted = wps_image_emit(1, 7, "A", wide[..], mem.as_mut_slice(), pages.as_mut_slice());
+    assert_eq(emitted.value, gate + 8192);
+    assert_eq(pages.as_slice()[size / 4096 - 257], 0u8);
+    assert_eq(mem.as_slice()[12288], 15u8);
+    assert_eq(wps_image_tls(1, 0, 69632, "abc", 2, mem.as_mut_slice()).error, 193u32);
+    let tls = wps_image_tls(1, 0, 73744, "abc", 2, mem.as_mut_slice());
+    assert_eq(tls.value, gate + 20480);
+    assert_eq(mem.as_slice()[32768], 97u8);
+    assert_eq(mem.as_slice()[32771], 0u8);
+    assert_eq(mem.as_slice()[28673], 128u8);
+    assert_eq(mem.as_slice()[32784], 65u8);
+    (move mem).dispose();
+    (move pages).dispose();
+    wps_reset();
+}
+
+@test
+fn external_handles_and_typed_grants() can(Alloc, Panic, LockLevel <= 1) {
+    start();
+    let _ = wps_process_create(2, 1, false);
+    let h = wps_handle_insert(1, 200, 1, 0, 7).value;
+    assert_eq(wps_duplicate(1, h, 2, 0, 1, true, 1).error, 5u32);
+    let list = [h];
+    assert_eq(wps_inherit(1, 2, true, list[..]).value, 1u64);
+    assert_eq(wps_inherit(1, 2, true, list[..]).error, 183u32);
+    let _ = wps_handle_flags(2, h, 2, 0);
+    let alias = wps_duplicate(2, h, 1, 0, 0x80000000, false, 1).value;
+    assert_eq(wps_handle_info(1, alias, 0).extra, 0x180000000u64);
+    assert_eq(wps_close(1, alias).flags, 0u32);
+    let _ = wps_handle_flags(1, h, 2, 0);
+    assert_eq(wps_close(1, h).flags, 1u32);
+    let event = wps_sync_create(1, 1, 0, 0, 0, false, 0x100000, 0, "", false).value;
+    assert_eq(wps_duplicate(1, event, 2, 0, 2, false, 0).error, 5u32);
+    let pipe = wps_pipe_create(1, "", 0, 0, 0, 8, 8, 0);
+    let _ = wps_close(1, pipe.extra);
+    var dst = [0u8; 1];
+    assert_eq(wps_pipe_read(1, pipe.value, dst.as_mut_slice()[..0], false).error, 109u32);
+    wps_reset();
+}
+
+@test
+fn wake_during_recheck() can(Alloc, Block, Panic, LockLevel <= 1) {
+    start();
+    let t = wps_address_wait(1, 7, 16, 8, 10, 10, 1, 0).extra;
+    race_pair(Race { ticket: t, key: 16, mode: 6 }, Race { ticket: t, key: 16, mode: 7 });
+    assert_eq(wps_take_wake().value, 7u64);
+    assert_eq(wps_take_wake().value, 0u64);
+    assert_eq(wps_finish_wait(1, 7, t, 3000000, false).value, 1u64);
+    let u = wps_once_begin(1, 7, 32, 1, 0).extra;
+    race_pair(Race { ticket: u, key: 32, mode: 6 }, Race { ticket: u, key: 32, mode: 8 });
+    assert_eq(wps_take_wake().value, 7u64);
+    assert_eq(wps_take_wake().value, 0u64);
+    assert_eq(wps_finish_wait(1, 7, u, 1, false).value, 1u64);
+    wps_reset();
+}
+
+@test
+fn cv_wake_during_unlock() can(Alloc, Block, Panic, LockLevel <= 1) {
+    start();
+    assert_eq(wps_srw_acquire(1, 7, 32, true, true, false).value, 1u64);
+    let ticket = wps_cv_sleep(1, 7, 16, 32, true, 1, 0).extra;
+    assert_eq(wps_srw_acquire(1, 8, 32, true, true, false).value, 1u64);
+    race_pair(Race { ticket: ticket, key: 32, mode: 4 }, Race { ticket: ticket, key: 16, mode: 5 });
+    assert_eq(wps_take_wake().value, 7u64);
+    assert_eq(wps_take_wake().value, 0u64);
+    assert_eq(wps_finish_wait(1, 7, ticket, 2000000, false).value, 1u64);
+    assert_eq(wps_srw_acquire(1, 8, 32, false, false, false).value, 0u64);
+    assert_eq(wps_srw_release(1, 7, 32, true).value, 1u64);
+    wps_reset();
+}

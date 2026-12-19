@@ -1,0 +1,9 @@
+import abi_pack.{ lrc_time };
+
+// DL3002
+fn alias() -> i64 {
+    var storage = [0u8; 16];
+    let view = storage[..];
+    let rc = lrc_time(3, false, storage.as_mut_slice());
+    return rc + (view[0] as i64);
+}

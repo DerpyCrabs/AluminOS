@@ -1,0 +1,143 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq_ascii_ci };
+
+pub const SHORT: u32 = 1;
+pub const HEADER: u32 = 2;
+pub const MAGIC: u32 = 3;
+pub const PROPS: u32 = 4;
+pub const LZ: u32 = 5;
+pub const DEFLATE: u32 = 6;
+pub const ZLIB: u32 = 7;
+pub const CRC: u32 = 8;
+pub const LIMIT: u32 = 9;
+pub const METHOD: u32 = 10;
+pub const PATH: u32 = 11;
+pub const VDF: u32 = 12;
+pub const ZIP: u32 = 13;
+pub const OOM: u32 = 14;
+pub const BZIP: u32 = 15;
+pub const HASH: u32 = 16;
+pub const INVALID: u32 = 17;
+pub const NO_EXE: u32 = 18;
+
+pub fn word(s: Slice[u8], i: usize) -> usize {
+    return (s[i] as usize) | ((s[i + 1] as usize) << 8);
+}
+pub fn dword(s: Slice[u8], i: usize) -> usize {
+    return word(s, i) | (word(s, i + 2) << 16);
+}
+pub fn starts(s: Slice[u8], p: Slice[u8]) -> bool {
+    return s.len() >= p.len() && slice_eq_ascii_ci(s[..p.len()], p);
+}
+pub fn ends(s: Slice[u8], p: Slice[u8]) -> bool {
+    return s.len() >= p.len() && slice_eq_ascii_ci(s[s.len() - p.len()..], p);
+}
+pub fn add(inout buf: Vec[u8], s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    try buf.extend_from_slice(s) else |e| return Err(OOM);
+    return Ok(());
+}
+pub fn put(inout buf: Vec[u8], c: u8) -> Result[(), u32] can(Alloc) {
+    try buf.push(c) else |e| return Err(OOM);
+    return Ok(());
+}
+pub linear struct Stream {
+    pub bytes: Vec[u8],
+    pub limit: usize,
+}
+impl Stream {
+    pub fn new(limit: usize) -> Stream { return Stream { bytes: Vec::[u8].new(), limit: limit }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Stream { bytes, limit: _ } = move self;
+        (move bytes).dispose();
+    }
+    pub fn emit(inout self, b: u8) -> Result[(), u32] can(Alloc) {
+        if self.bytes.len() >= self.limit { return Err(LIMIT); }
+        return put(inout self.bytes, b);
+    }
+    pub fn copy(inout self, distance: usize, count: usize) -> Result[(), u32] can(Alloc) {
+        if distance == 0 || distance > self.bytes.len() { return Err(INVALID); }
+        if count > self.limit - self.bytes.len() { return Err(LIMIT); }
+        try self.bytes.reserve(count) else |e| return Err(OOM);
+        for i in 0usize..count {
+            let b = self.bytes.at[self.bytes.len() - distance];
+            try put(inout self.bytes, b);
+        }
+        return Ok(());
+    }
+}
+
+@repr(C)
+pub struct Span { pub begin: usize = 0, pub size: usize = 0 }
+impl Span {
+    pub fn read(self, buf: Vec[u8]) -> Slice[u8] { return buf.as_slice()[self.begin..self.begin + self.size]; }
+}
+pub fn store(inout buf: Vec[u8], s: Slice[u8]) -> Result[Span, u32] can(Alloc) {
+    let pos = buf.len();
+    try add(inout buf, s);
+    return Ok(Span { begin: pos, size: s.len() });
+}
+
+pub const FILE: u32 = 1;
+pub const SECTION: u32 = 2;
+pub const DIR: u32 = 3;
+pub const OUTDIR: u32 = 4;
+pub const UNINSTALL: u32 = 5;
+pub const LINK: u32 = 6;
+pub const REGISTRY: u32 = 7;
+pub const FETCH: u32 = 8;
+pub const MARKER: u32 = 9;
+pub const LAUNCH: u32 = 10;
+pub const VERSION: u32 = 11;
+pub const PACKAGE: u32 = 12;
+pub const OPTIONAL: u32 = 13;
+pub const FAIL: u32 = 14;
+
+// FILE and UNINSTALL carry destination and bytes in name and data.
+// SECTION uses offset and value for first instruction and instruction count.
+// LINK carries path, target, arguments and icon in the four spans.
+// REGISTRY carries key, value name, content and raw operands. flags is
+// the instruction number, value is the hive, offset is the action or type.
+// FETCH carries host, URL path, digest and package key. offset is the
+// timeout in milliseconds, value is the declared size.
+// PACKAGE carries key, filename and digest. VERSION stores text in data.
+@repr(C)
+pub struct Entry {
+    pub kind: u32 = 0,
+    pub flags: u32 = 0,
+    pub value: u64 = 0,
+    pub offset: usize = 0,
+    pub name: Span,
+    pub data: Span,
+    pub extra: Span,
+    pub aux: Span,
+}
+pub linear struct Archive {
+    pub pool: Vec[u8],
+    pub items: Vec[Entry],
+    pub steam: bool,
+    pub expected: u32,
+    pub actual: u32,
+}
+impl Archive {
+    pub fn new() -> Archive { return Archive { pool: Vec::[u8].new(), items: Vec::[Entry].new(), steam: false, expected: 0, actual: 0 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Archive { pool, items, steam: _, expected: _, actual: _ } = move self;
+        (move pool).dispose();
+        (move items).dispose();
+    }
+    pub fn push(inout self, item: Entry) -> Result[(), u32] can(Alloc) {
+        try self.items.push(item) else |e| return Err(OOM);
+        return Ok(());
+    }
+    pub fn record(inout self, kind: u32, name: Slice[u8], data: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let a = try store(inout self.pool, name);
+        let b = try store(inout self.pool, data);
+        var item = Entry.new(kind); item.name = a; item.data = b; return self.push(item);
+    }
+}
+impl Entry {
+    pub fn new(kind: u32) -> Entry {
+        let blank = Span { ..default };
+        return Entry { kind: kind, name: blank, data: blank, extra: blank, aux: blank, ..default };
+    }
+}

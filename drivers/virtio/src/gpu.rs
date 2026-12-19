@@ -2,7 +2,8 @@
 use crate::{
     Error, Transport, Width,
     pci::{DeviceKind, Modern},
-    queue::{Layout, SplitQueue},
+    queue::SplitQueue,
+    vq_ffi::{VqJob, check},
 };
 
 const HEADER_WORDS: usize = 6;
@@ -25,11 +26,7 @@ pub struct Driver<T: Transport> {
     transport: Modern<T>,
     control: SplitQueue<T::Memory, 2>,
     cursor: SplitQueue<T::Memory, 2>,
-    cursor_notify: u64,
-    notify: u64,
-    fence: u64,
     scanouts: u32,
-    failed: bool,
 }
 impl<T: Transport> Driver<T> {
     pub fn initialize(backend: T, reset_attempts: usize) -> Result<Self, Error> {
@@ -48,35 +45,17 @@ impl<T: Transport> Driver<T> {
             let scanouts = scanouts
                 .filter(|n| (1..=16).contains(n))
                 .ok_or(Error::Config)?;
-            let size = transport.queue_size(0, 2)?;
-            if size != 2 {
-                return Err(Error::Queue);
-            }
-            let layout = Layout::new(size, COMMAND_BYTES)?;
-            let mut control = SplitQueue::new(transport.allocate(layout)?, layout)?;
-            control.before_doorbell();
-            let notify = transport.configure_queue(0, size, control.addresses())?;
-            let size = transport.queue_size(1, 2)?;
-            if size != 2 {
-                return Err(Error::Queue);
-            }
-            let layout = Layout::new(size, 64)?;
-            let mut cursor = SplitQueue::new(transport.allocate(layout)?, layout)?;
-            cursor.before_doorbell();
-            let cursor_notify = transport.configure_queue(1, size, cursor.addresses())?;
+            let control = transport.queue(0)?;
+            let cursor = transport.queue(1)?;
             transport.finish()?;
-            Ok((control, cursor, notify, cursor_notify, scanouts))
+            Ok((control, cursor, scanouts))
         })();
         match initialized {
-            Ok((control, cursor, notify, cursor_notify, scanouts)) => Ok(Self {
+            Ok((control, cursor, scanouts)) => Ok(Self {
                 transport,
                 control,
                 cursor,
-                cursor_notify,
-                notify,
-                fence: 0,
                 scanouts,
-                failed: false,
             }),
             Err(error) => {
                 transport.fail();
@@ -89,13 +68,13 @@ impl<T: Transport> Driver<T> {
     /// callers cannot mistake a returned descriptor for an unfenced completion.
     fn command(
         &mut self,
+        index: u32,
         kind: u32,
         payload: &[u32],
-        expected: u32,
         response: &mut [u32],
         poll_budget: usize,
     ) -> Result<(), Error> {
-        if self.failed {
+        if self.transport.failed() {
             return Err(Error::Status);
         }
         if response.len() < HEADER_WORDS
@@ -106,108 +85,95 @@ impl<T: Transport> Driver<T> {
             return Err(Error::Bounds);
         }
         let result = (|| {
-            if self.transport.status()? != 15 {
-                return Err(Error::Status);
+            self.transport.health(0)?;
+            let selection = self.transport.job(VqJob {
+                index,
+                code: kind,
+                bytes: ((HEADER_WORDS + payload.len()) * 4) as u32,
+                ..Default::default()
+            });
+            check(selection.status)?;
+            let request = selection.request;
+            if request.response as usize != response.len() * 4 {
+                return Err(Error::Bounds);
             }
-            self.fence = self.fence.checked_add(1).ok_or(Error::Bounds)?;
-            let header = [kind, 1, self.fence as u32, (self.fence >> 32) as u32, 0, 0];
-            for (i, word) in header.iter().chain(payload).enumerate() {
-                self.control
-                    .write_buffer(0, i * 4, Width::U32, u64::from(*word))?;
-            }
-            // Poison stale response data before every request.
-            for i in 0..response.len() {
-                self.control.write_buffer(1, i * 4, Width::U32, 0)?;
-            }
-            self.control.submit_request(
+            let fence = selection.fence;
+            let header = [
+                kind,
+                u32::from(fence != 0),
+                fence as u32,
+                (fence >> 32) as u32,
                 0,
-                ((HEADER_WORDS + payload.len()) * 4) as u32,
-                1,
-                (response.len() * 4) as u32,
-            )?;
-            self.control.before_doorbell();
-            self.transport.notify(0, self.notify)?;
-            let mut complete = None;
+                0,
+            ];
+            let queue = if index == 0 {
+                &mut self.control
+            } else {
+                &mut self.cursor
+            };
+            for (i, word) in header.iter().chain(payload).enumerate() {
+                queue.write_buffer(request.head as u16, i * 4, Width::U32, (*word).into())?;
+            }
+            let tail = request.tail as u16;
+            queue.fill_payload(tail, 0, request.response as usize, 0)?;
+            queue.post(request)?;
+            self.transport.kick(index, queue)?;
             for _ in 0..poll_budget {
-                if let Some(done) = self.control.pop_used()? {
-                    complete = Some(done);
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            let complete = complete.ok_or(Error::Busy)?;
-            if complete.id != 0 || complete.len != (response.len() * 4) as u32 {
-                return Err(Error::Queue);
-            }
-            for (i, word) in response.iter_mut().enumerate() {
-                *word = self.control.read_buffer(1, i * 4, Width::U32)? as u32;
-            }
-            if response[0] != expected
-                || response[1] & 1 == 0
-                || response[2] != self.fence as u32
-                || response[3] != (self.fence >> 32) as u32
-            {
-                return Err(Error::Config);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.failed = true;
-            self.transport.fail();
-        }
-        result
-    }
-
-    /// Unfenced cursor update. Used-ring return releases descriptor storage,
-    /// not a rendering fence. Cursor resources remain alive independently.
-    fn cursor_command(&mut self, kind: u32, payload: &[u32; 8], budget: usize) -> Result<(), Error> {
-        if self.failed { return Err(Error::Status); }
-        if budget == 0 { return Err(Error::Bounds); }
-        let result = (|| {
-            if self.transport.status()? != 15 { return Err(Error::Status); }
-            for (i, word) in [kind, 0, 0, 0, 0, 0].iter().chain(payload).enumerate() {
-                self.cursor.write_buffer(0, i * 4, Width::U32, u64::from(*word))?;
-            }
-            for i in 0..HEADER_WORDS { self.cursor.write_buffer(1, i * 4, Width::U32, 0)?; }
-            self.cursor.submit_request(0, 56, 1, 24)?;
-            self.cursor.before_doorbell();
-            self.transport.notify(1, self.cursor_notify)?;
-            for _ in 0..budget {
-                if let Some(done) = self.cursor.pop_used()? {
-                    if done.id != 0 { return Err(Error::Queue); }
-                    // An unfenced command may return no response payload. This
-                    // never releases a resource or any application DMA lease.
-                    if done.len == 0 { return Ok(()); }
-                    if done.len != 24 || self.cursor.read_buffer(1, 0, Width::U32)? != 0x1100 {
-                        return Err(Error::Config);
+                if let Some((used, mut reply)) = self.transport.pop(index, queue)? {
+                    if used.len == request.response {
+                        for (i, word) in response.iter_mut().enumerate() {
+                            *word = queue.read_buffer(tail, i * 4, Width::U32)? as u32;
+                        }
+                        reply.status = response[0];
+                        reply.flags = response[1];
+                        reply.fence = u64::from(response[2]) | (u64::from(response[3]) << 32);
                     }
+                    self.transport.reply(reply)?;
                     return Ok(());
                 }
                 core::hint::spin_loop();
             }
             Err(Error::Busy)
         })();
-        if result.is_err() { self.failed = true; self.transport.fail(); }
+        if result.is_err() {
+            self.transport.fail();
+        }
         result
+    }
+
+    /// The cursor queue can finish without a response payload.
+    fn cursor_command(
+        &mut self,
+        kind: u32,
+        payload: &[u32; 8],
+        budget: usize,
+    ) -> Result<(), Error> {
+        self.command(1, kind, payload, &mut [0; HEADER_WORDS], budget)
     }
 
     /// Clear before querying: an event arriving during GET_DISPLAY_INFO remains
     /// pending for the next poll. Never clear unknown device event bits.
     pub fn poll_display_change(&mut self, budget: usize) -> Result<Option<[Scanout; 16]>, Error> {
-        if self.failed { return Err(Error::Status); }
+        if self.transport.failed() {
+            return Err(Error::Status);
+        }
         let result = (|| {
-            if self.transport.status()? != 15 { return Err(Error::Status); }
-            if self.transport.device_read(0, Width::U32)? & 1 == 0 { return Ok(None); }
+            self.transport.health(0)?;
+            if self.transport.device_read(0, Width::U32)? & 1 == 0 {
+                return Ok(None);
+            }
             self.transport.clear_gpu_display_event()?;
             self.display_info(budget).map(Some)
         })();
-        if result.is_err() { self.failed = true; self.transport.fail(); }
+        if result.is_err() {
+            self.transport.fail();
+        }
         result
     }
 
     pub fn display_info(&mut self, poll_budget: usize) -> Result<[Scanout; 16], Error> {
         let mut response = [0; DISPLAY_WORDS];
-        self.command(0x100, &[], 0x1101, &mut response, poll_budget)?;
+        self.command(0, 0x100, &[], &mut response, poll_budget)?;
         let mut modes = [Scanout::default(); 16];
         for (mode, words) in modes
             .iter_mut()
@@ -230,7 +196,6 @@ impl<T: Transport> Driver<T> {
                         || m.y.checked_add(m.height).is_none())
             })
         {
-            self.failed = true;
             self.transport.fail();
             return Err(Error::Config);
         }
@@ -334,12 +299,12 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
     }
     fn nodata(&mut self, kind: u32, payload: &[u32], budget: usize) -> Result<(), Error> {
         self.driver
-            .command(kind, payload, 0x1100, &mut [0; HEADER_WORDS], budget)?;
+            .command(0, kind, payload, &mut [0; HEADER_WORDS], budget)?;
         self.driver.transport.record_command(kind == 0x104);
         Ok(())
     }
     pub fn attach(&mut self, image: Image, budget: usize) -> Result<ResourceId, Error> {
-        if self.driver.failed {
+        if self.driver.transport.failed() {
             return Err(Error::Status);
         }
         let width = image.width();
@@ -427,7 +392,7 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
     }
     /// Preserve the host pixels while releasing guest backing after a fence.
     pub fn detach_image(&mut self, id: ResourceId, budget: usize) -> Result<(), Error> {
-        if self.driver.failed { return Err(Error::Status); }
+        if self.driver.transport.failed() { return Err(Error::Status); }
         if self.resources.get(&id.0).ok_or(Error::Bounds)?.backing.is_none() { return Ok(()); }
         self.nodata(0x107, &[id.0, 0], budget)?;
         let backing = self.resources.get_mut(&id.0).ok_or(Error::Bounds)?.backing.take().ok_or(Error::Bounds)?;
@@ -435,7 +400,7 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
         Ok(())
     }
     pub fn rebind_image(&mut self, id: ResourceId, image: Image, budget: usize) -> Result<(), Error> {
-        if self.driver.failed { return Err(Error::Status); }
+        if self.driver.transport.failed() { return Err(Error::Status); }
         let resource = self.resources.get(&id.0).ok_or(Error::Bounds)?;
         if resource.backing.is_some() || resource.geometry != (image.width(), image.height(), image.format())
             || image.stride() as u64 != u64::from(image.width()) * 4 || budget == 0 {
@@ -451,7 +416,7 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
         self.present_view(id,damage,full,budget)
     }
     fn present_view(&mut self, id: ResourceId, damage: &[Rect], full: Rect, budget: usize) -> Result<(), Error> {
-        if self.driver.failed {
+        if self.driver.transport.failed() {
             return Err(Error::Status);
         }
         let resource = self.resources.get(&id.0).ok_or(Error::Bounds)?;

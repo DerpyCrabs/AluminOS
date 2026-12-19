@@ -316,7 +316,7 @@ def main(argv=None):
             Path(options.save_log).write_bytes(b"")
         snapshot = guest.query("log", deadline)
         report["markers"] = list(dict.fromkeys(line for line in (initial + b"\n" + snapshot).decode(
-            errors="replace").splitlines() if any(m in line for m in ("engine_revision", "engine=", "ganesh-vulkan", "cpu-compose"))))
+            errors="replace").splitlines() if any(m in line for m in ("desktop-config", "desktop-presented", "gpu-compositor", "cpu-compose"))))
         print(f"Boot {report['boot_seconds']}s  {report['status']}", *report["markers"], sep="\n", file=sys.stderr)
         for step, row in zip(options.step, rows):
             started = time.monotonic()

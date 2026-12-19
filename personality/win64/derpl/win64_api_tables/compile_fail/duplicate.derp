@@ -1,0 +1,6 @@
+import state.{ Ticket };
+// DL3102
+fn duplicate(own t: Ticket) {
+    (move t).cancel();
+    (move t).cancel();
+}

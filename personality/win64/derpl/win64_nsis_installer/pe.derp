@@ -1,0 +1,33 @@
+import storage.{ word, dword };
+import std.core.text.{ slice_eq };
+
+pub fn header(src: Slice[u8]) -> Option[usize] {
+    var found: Option[usize] = None;
+    if src.len() < 20 { return None; }
+    for i in 0usize..src.len() - 19 {
+        if src[i + 4] != 239 || dword(src, i + 4) != 0xdeadbeef || !slice_eq(src[i + 8..i + 20], "NullsoftInst") { continue; }
+        if let None = found { found = Some(i); }
+        if i + 28 <= src.len() && dword(src, i + 20) >= 68 {
+            let size = dword(src, i + 24);
+            if size >= 28 && size <= src.len() - i { return Some(i); }
+        }
+    }
+    return found;
+}
+
+@repr(C)
+pub struct Image { pub kind: u32 = 0, pub offset: usize = 0 }
+pub fn classify(s: Slice[u8]) -> Image {
+    let unknown = Image { ..default };
+    if s.len() < 64 || word(s, 0) != 0x5a4d { return unknown; }
+    let p = dword(s, 60);
+    if p + 26 > s.len() || dword(s, p) != 0x4550 || word(s, p + 20) < 2 { return unknown; }
+    let cpu = word(s, p + 4);
+    let magic = word(s, p + 24);
+    if cpu == 0x8664 && magic == 0x20b { return Image { kind: 1, ..default }; }
+    if cpu == 0x14c && magic == 0x10b {
+        if let Some(i) = header(s) { return Image { kind: 2, offset: i }; }
+        return Image { kind: 3, ..default };
+    }
+    return unknown;
+}

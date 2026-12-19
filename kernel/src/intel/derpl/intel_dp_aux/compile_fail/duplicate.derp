@@ -1,0 +1,5 @@
+import ownership.{ TrainingSession };
+// DL3102
+fn duplicate(own session: TrainingSession) -> (TrainingSession, TrainingSession) {
+    return (move session, move session);
+}

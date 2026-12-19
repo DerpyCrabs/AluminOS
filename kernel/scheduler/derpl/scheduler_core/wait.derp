@@ -1,0 +1,222 @@
+import entity.{ bit };
+import eevdf.{ LIMIT, Index };
+
+pub const OK: u32 = 0u32;
+pub const WOKEN: u32 = 1u32;
+pub const TIMEOUT: u32 = 2u32;
+pub const CHANGED: u32 = 3u32;
+pub const CANCELLED: u32 = 4u32;
+pub const RETRY: u32 = 5u32;
+pub const FULL: u32 = 6u32;
+pub const BUSY: u32 = 7u32;
+pub const INVALID: u32 = 8u32;
+
+@repr(C)
+pub struct ScWait {
+    pub status: u32 = OK, pub generation: u64 = 0u64, pub fork_reset: bool = false,
+}
+@repr(C)
+pub struct ScPark {
+    pub observed: u64, pub now: u64, pub deadline: u64 = 0u64, pub timed: bool = false, pub unchanged: bool = true,
+}
+@repr(C)
+pub struct ScWake { pub count: usize = 0usize, pub notify: u64 = 0u64 }
+
+pub linear struct WaitToken { generation: u64 }
+enum Registration { Clear, Parked(WaitToken), Published(WaitToken) }
+
+struct Keys { data: [u64; 64], count: usize = 0usize }
+struct Entry {
+    cpu: usize = 0usize, generation: u64 = 0u64, timed: bool = false, deadline: u64 = 0u64,
+    outcome: u32 = OK, fork_reset: bool = false, join: bool = false, keys: Keys,
+}
+
+pub linear struct Domain {
+    tokens: [Registration; LIMIT], entries: [Entry; LIMIT], order: [Index; LIMIT], len: usize = 0usize,
+    pub signal: u64 = 0u64, pending: [u64; 64],
+}
+
+pub fn empty_domain() -> Domain {
+    return Domain { tokens: [Registration.Clear; 4096],
+        entries: [Entry { keys: Keys { data: [0u64; 64], ..default }, ..default }; 4096],
+        order: [Index { ..default }; 4096], pending: [0u64; 64], ..default };
+}
+
+pub fn clear(d: Domain, slot: usize) -> bool {
+    if slot >= LIMIT { return false; }
+    return match d.tokens[slot] { Registration.Clear => true, _ => false };
+}
+
+fn contains(keys: Keys, key: u64) -> bool {
+    for i in 0usize..64usize {
+        if i >= keys.count { break; }
+        if keys.data[i] == key { return true; }
+    }
+    return false;
+}
+
+fn collect(keys: Slice[u64]) -> Keys
+ensures(result.count <= 65) {
+    var out = Keys { data: [0u64; 64], ..default };
+    var i = 0usize;
+    let n = keys.len();
+    while i < n invariant(n == keys.len() && i <= n && out.count <= 64) decreases(n - i) {
+        let k = keys[i];
+        if k == 0 { out.count = 0; return out; }
+        if !contains(out, k) {
+            if out.count >= 64 { out.count = 65; return out; }
+            out.data[out.count] = k;
+            out.count += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Observe before the masked condition read. Even a signal with no waiter
+// invalidates that read. RETRY requires a new observation and predicate.
+pub fn park(inout d: Domain, slot: usize, cpu: usize, keys: Slice[u64], p: ScPark, join: bool) -> ScWait
+ensures(result.status != OK || (result.generation != 0 && slot < LIMIT && cpu < 64 && d.len > 0 && d.len <= LIMIT))
+ensures(result.status != TIMEOUT || (p.unchanged && p.timed && p.deadline <= p.now)) {
+    if slot >= LIMIT || cpu >= 64 { return ScWait { status: INVALID, ..default }; }
+    if !clear(d, slot) { return ScWait { status: BUSY, ..default }; }
+    if keys.len() == 0 || !p.unchanged { return ScWait { status: CHANGED, ..default }; }
+    if p.observed != d.signal { return ScWait { status: RETRY, ..default }; }
+    if p.timed && p.deadline <= p.now { return ScWait { status: TIMEOUT, ..default }; }
+    let list = collect(keys);
+    if list.count == 0 { return ScWait { status: INVALID, ..default }; }
+    let prev = d.entries[slot].generation;
+    if d.len >= LIMIT || list.count > 64 || prev == u64.MAX || d.signal == u64.MAX { return ScWait { status: FULL, ..default }; }
+    let gen = prev + 1;
+    let token = inout d.tokens[slot];
+    match move token {
+        Registration.Clear => { token = Registration.Parked(WaitToken { generation: gen }); },
+        other => { token = move other; return ScWait { status: BUSY, ..default }; },
+    }
+    d.entries[slot] = Entry { keys: list, join: join, cpu: cpu, generation: gen, timed: p.timed, deadline: p.deadline, ..default };
+    d.order[d.len] = Index { slot: slot as u16 };
+    d.len += 1;
+    return ScWait { generation: gen, ..default };
+}
+
+// Removing one position detaches every key at once. The retained order
+// is the FIFO for every possible subsequence of matching registrations.
+fn publish(inout d: Domain, slot: usize, status: u32, fork_reset: bool) -> bool
+ensures(!result || (slot < LIMIT && d.entries[slot].outcome == status && d.entries[slot].keys.count == 0)) {
+    if slot >= LIMIT { return false; }
+    let token = inout d.tokens[slot];
+    match move token {
+        Registration.Parked(t) => { token = Registration.Published(move t); },
+        other => { token = move other; return false; },
+    }
+    d.entries[slot].outcome = status;
+    // The parking CPU retains its timer until it consumes the result.
+    d.entries[slot].keys.count = 0;
+    d.entries[slot].fork_reset = fork_reset;
+    return true;
+}
+
+pub fn wake(inout d: Domain, key: u64, max: usize, fork_reset: bool, join: bool) -> ScWake
+ensures(result.count <= max && result.count <= LIMIT)
+ensures(result.count != 0 || result.notify == 0) {
+    var out = ScWake { ..default };
+    if max == 0 || key == 0 { return out; }
+    if !join { d.signal = saturating_add(d.signal, 1u64); }
+    let n = if d.len > LIMIT { LIMIT } else { d.len };
+    var i = 0usize;
+    var keep = 0usize;
+    while i < n invariant(n <= LIMIT && i <= n && keep <= i && out.count <= i && out.count <= max &&
+        (out.count != 0 || out.notify == 0)) decreases(n - i) {
+        let ix = d.order[i];
+        let slot = (ix.slot & 4095) as usize;
+        let cpu = d.entries[slot].cpu;
+        if out.count < max && cpu < 64 && d.entries[slot].join == join && contains(d.entries[slot].keys, key) && publish(inout d, slot, WOKEN, fork_reset) {
+            out.count += 1;
+            out.notify = out.notify | bit(cpu);
+            d.pending[cpu] = saturating_add(d.pending[cpu], 1u64);
+        } else {
+            d.order[keep] = ix;
+            keep += 1;
+        }
+        i += 1;
+    }
+    d.len = keep;
+    return out;
+}
+
+fn detach(inout d: Domain, slot: usize, status: u32) {
+    let n = if d.len > LIMIT { LIMIT } else { d.len };
+    var keep = 0usize;
+    var i = 0usize;
+    while i < n invariant(n <= LIMIT && keep <= i && i <= n) decreases(n - i) {
+        let ix = d.order[i];
+        if ix.slot as usize != slot { d.order[keep] = ix; keep += 1; }
+        i += 1;
+    }
+    d.len = keep;
+    let _ = publish(inout d, slot, status, false);
+}
+
+// A published wake wins even at deadline equality. An IRQ poll cannot
+// expire a timer. Cancellation consumes only the specified generation.
+pub fn poll(inout d: Domain, slot: usize, cpu: usize, gen: u64, now: u64, expire: bool, cancel: bool) -> ScWait
+ensures(result.status != WOKEN || (result.generation == gen && gen != 0))
+ensures(result.status != OK || !result.fork_reset) {
+    let invalid = ScWait { status: INVALID, ..default };
+    if slot >= LIMIT || cpu >= 64 || gen == 0 || d.entries[slot].cpu != cpu || d.entries[slot].generation != gen { return invalid; }
+    if !cancel && !expire && d.pending[cpu] == 0 { return ScWait { ..default }; }
+    if let Registration.Parked(t) = d.tokens[slot] {
+        if cancel { detach(inout d, slot, CANCELLED); }
+        else if expire && d.entries[slot].timed && d.entries[slot].deadline <= now { detach(inout d, slot, TIMEOUT); }
+        else { return ScWait { ..default }; }
+    }
+    let token = inout d.tokens[slot];
+    match move token {
+        Registration.Published(t) => {
+            if t.generation != gen { token = Registration.Published(move t); return invalid; }
+            let WaitToken { generation } = move t;
+            d.entries[slot].timed = false;
+            token = Registration.Clear;
+            let status = d.entries[slot].outcome;
+            let hint = d.entries[slot].fork_reset;
+            if status == WOKEN { d.pending[cpu] = saturating_sub(d.pending[cpu], 1u64); }
+            d.entries[slot].outcome = OK;
+            d.entries[slot].fork_reset = false;
+            return ScWait { status: status, generation: generation, fork_reset: hint && status == WOKEN };
+        },
+        other => { token = move other; return ScWait { ..default }; },
+    }
+}
+
+@repr(C)
+pub struct ScDeadline { pub valid: bool = false, pub at: u64 = 0u64, pub runnable: bool = false }
+
+pub fn earliest(d: Domain, cpu: usize, now: u64, high: usize, current: usize) -> ScDeadline
+ensures(!result.valid || result.at >= now) {
+    var out = ScDeadline { ..default };
+    if cpu >= 64 { return out; }
+    out.runnable = d.pending[cpu] > 0;
+    let n = if high < LIMIT { high } else { LIMIT };
+    var slot = 0usize;
+    while slot < n invariant(n <= LIMIT && slot <= n && (!out.valid || out.at >= now)) decreases(n - slot) {
+        if slot != current && d.entries[slot].cpu == cpu && d.entries[slot].timed {
+            let due = d.entries[slot].deadline;
+            if due <= now { return ScDeadline { valid: true, at: now, runnable: true }; }
+            if !out.valid || due < out.at { out.at = due; out.valid = true; }
+        }
+        slot += 1;
+    }
+    return out;
+}
+
+// Inspect without consuming. IRQ collection leaves due timers for the dispatcher.
+pub fn pending(d: Domain, slot: usize, cpu: usize, now: u64) -> ScWait
+ensures(result.status == OK || result.status == WOKEN || result.status == TIMEOUT) {
+    if slot >= LIMIT || cpu >= 64 || d.entries[slot].cpu != cpu { return ScWait { ..default }; }
+    let gen = d.entries[slot].generation;
+    if d.entries[slot].timed && d.entries[slot].deadline <= now {
+        return ScWait { status: TIMEOUT, generation: gen, ..default };
+    }
+    if d.entries[slot].outcome == WOKEN { return ScWait { status: WOKEN, generation: gen, ..default }; }
+    return ScWait { ..default };
+}

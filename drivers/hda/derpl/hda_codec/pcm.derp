@@ -1,0 +1,158 @@
+import wire.{ OK, DMA, IO, TIMEOUT, FAILED, JUMP, HdaWord };
+
+pub const WIRE: u16 = 0x11u16;
+const BILLION: u64 = 1000000000u64;
+// Signed 16-bit stereo at 48 kHz, matching the converter and stream format.
+const RATE: u64 = 48000u64 * 4u64;
+
+@repr(C)
+pub struct HdaLayout {
+    pub bdl: u64 = 0u64, pub samples: u64 = 0u64, pub period_bytes: u32 = 0u32, pub periods: u16 = 0u16,
+}
+@repr(C)
+pub struct HdaDescriptor { pub address: u64 = 0u64, pub length: u32 = 0u32, pub ioc: u32 = 0u32 }
+
+pub fn byte_count(l: HdaLayout) -> HdaWord
+ensures(result.status != OK || result.value == l.period_bytes * (l.periods as u32)) {
+    let n = (l.period_bytes as u64) * (l.periods as u64);
+    if n > 0xffffffffu64 { return HdaWord { status: DMA, ..default }; }
+    return HdaWord { value: n as u32, ..default };
+}
+
+pub fn separate(a: u64, n: u64, b: u64, m: u64) -> bool
+ensures(!result || (a <= u64.MAX - n && b <= u64.MAX - m && (a + n <= b || b + m <= a))) {
+    return a <= u64.MAX - n && b <= u64.MAX - m && (a + n <= b || b + m <= a);
+}
+
+pub fn pair(a: u64, n: u64, b: u64, m: u64, wide: bool) -> bool
+ensures(!result || (a != 0u64 && b != 0u64 && ((a | b) & 127u64) == 0u64 &&
+    (wide || (a + n <= 0x100000000u64 && b + m <= 0x100000000u64)))) {
+    if a == 0u64 || b == 0u64 || ((a | b) & 127u64) != 0u64 || !separate(a, n, b, m) { return false; }
+    return wide || (a + n <= 0x100000000u64 && b + m <= 0x100000000u64);
+}
+
+pub fn validate(l: HdaLayout, wide: bool) -> HdaWord
+ensures(result.status != OK || (l.periods >= 2u16 && l.periods <= 256u16 &&
+    l.period_bytes != 0u32 && (l.period_bytes & 127u32) == 0u32)) {
+    let n = byte_count(l);
+    if l.periods < 2u16 || l.periods > 256u16 || l.period_bytes == 0u32 || (l.period_bytes & 127u32) != 0u32 ||
+    n.status != OK || !pair(l.bdl, (l.periods as u64) * 16u64, l.samples, n.value as u64, wide) {
+        return HdaWord { status: DMA, ..default };
+    }
+    return n;
+}
+
+pub fn descriptor(l: HdaLayout, index: u16, inout desc: HdaDescriptor) -> u32
+ensures(result != OK || (index < l.periods && desc.address >= l.samples && desc.length == l.period_bytes && desc.ioc == 1u32 &&
+    desc.address == l.samples + (index as u64) * (l.period_bytes as u64))) {
+    let offset = (index as u64) * (l.period_bytes as u64);
+    if index >= l.periods || l.samples > u64.MAX - offset { return DMA; }
+    desc = HdaDescriptor { address: l.samples + offset, length: l.period_bytes, ioc: 1u32 };
+    return OK;
+}
+
+@repr(C)
+pub struct HdaClock {
+    pub bytes: u32 = 0u32, pub fifo: u32 = 0u32, pub last: u32 = 0u32, pub failed: bool = false,
+    pub time: u64 = 0u64, pub credit: u64 = 0u64, pub burst: u64 = 0u64, pub total: u64 = 0u64,
+}
+@repr(C)
+pub struct HdaPosition {
+    pub status: u32 = OK, pub fifo: u32 = 0u32, pub frames: u64 = 0u64, pub observed_ns: u64 = 0u64,
+    pub delta: u64 = 0u64, pub elapsed: u64 = 0u64,
+}
+
+pub fn clock_reset(inout c: HdaClock, bytes: u32, fifo: u32, now: u64, granularity: u32) -> u32
+ensures((result == OK) == (granularity < bytes && fifo < bytes && bytes % 4u32 == 0u32))
+ensures(result != OK || (!c.failed && c.last == 0u32 && c.total == 0u64 && c.time == now &&
+    c.burst >= (fifo as u64) + 4u64 && c.burst >= (granularity as u64) + 4u64 && c.credit == c.burst * BILLION)) {
+    if granularity >= bytes || fifo >= bytes || bytes % 4u32 != 0u32 { return DMA; }
+    let burst = ((if fifo > granularity { fifo } else { granularity }) as u64) + 4u64;
+    c = HdaClock { bytes: bytes, fifo: fifo, time: now, burst: burst, credit: burst * BILLION, ..default };
+    return OK;
+}
+
+fn distance(last: u32, position: u32, bytes: u32) -> u64
+requires(last < bytes && position < bytes)
+ensures(result < (bytes as u64) && (result == 0u64) == (last == position)) {
+    if position >= last { return (position - last) as u64; }
+    return ((bytes - last) + position) as u64;
+}
+
+fn credits(balance: u64, earned: u64) -> u64
+ensures(balance > u64.MAX - earned || result == balance + earned) {
+    if balance > u64.MAX - earned { return u64.MAX; }
+    return balance + earned;
+}
+
+pub fn observe(inout c: HdaClock, position: u32, now: u64) -> HdaPosition
+ensures(c.failed == (result.status != OK))
+ensures(c.failed || (c.last < c.bytes && result.frames == c.total / 4u64 && c.time == now && result.observed_ns == now))
+ensures(result.status != JUMP || (result.fifo == c.fifo && result.delta < (c.bytes as u64))) {
+    if c.failed { return HdaPosition { status: FAILED, ..default }; }
+    c.failed = true;
+    if position > c.bytes || c.last >= c.bytes || now < c.time { return HdaPosition { status: IO, ..default }; }
+    let elapsed = now - c.time;
+    // At 192000 bytes/s even the largest u32 ring laps in less than 23000 seconds.
+    if elapsed >= 23000000000000u64 || c.burst >= (c.bytes as u64) { return HdaPosition { status: TIMEOUT, ..default }; }
+    let earned = elapsed * RATE;
+    // ceil(earned / 1e9) + burst must be strictly smaller than CBL.
+    if earned > ((c.bytes as u64) - c.burst - 1u64) * BILLION { return HdaPosition { status: TIMEOUT, ..default }; }
+    let current = if position == c.bytes { 0u32 } else { position };
+    let delta = distance(c.last, current, c.bytes);
+    let limit = c.burst * BILLION;
+    if c.credit > limit { return HdaPosition { status: IO, ..default }; }
+    let available = credits(c.credit, earned);
+    let consumed = delta * BILLION;
+    if consumed > available { return HdaPosition { status: JUMP, delta: delta, elapsed: elapsed, fifo: c.fifo, ..default }; }
+    let left = available - consumed;
+    c.credit = if left > limit { limit } else { left };
+    if c.total > u64.MAX - delta { return HdaPosition { status: IO, ..default }; }
+    c.total += delta;
+    c.last = current;
+    c.time = now;
+    c.failed = false;
+    return HdaPosition { frames: c.total / 4u64, observed_ns: now, ..default };
+}
+
+@repr(C)
+pub struct HdaRefill {
+    pub period: u64 = 0u64, pub capacity: u64 = 0u64, pub prefetch: u64 = 0u64, pub next: u64 = 0u64,
+}
+
+pub fn refill(inout r: HdaRefill, bytes: u32, periods: u16, fifo: u32) -> u32
+ensures(result != OK || (r.period > 0u64 && r.prefetch + r.period < r.capacity && r.next == r.capacity)) {
+    if bytes == 0u32 || bytes % 4u32 != 0u32 || periods < 3u16 { return DMA; }
+    let period = (bytes as u64) / 4u64;
+    let cap = period * (periods as u64);
+    let guard = ((fifo as u64) + 3u64) / 4u64;
+    if guard + period >= cap { return DMA; }
+    r = HdaRefill { period: period, capacity: cap, prefetch: guard, next: cap };
+    return OK;
+}
+
+pub fn check_played(r: HdaRefill, played: u64) -> u32
+ensures((result == OK) == (played < r.next && r.prefetch < r.next - played)) {
+    if played >= r.next || r.prefetch >= r.next - played { return IO; }
+    return OK;
+}
+
+// Index 65536 denotes backpressure. A missed deadline is an I/O fault.
+pub fn available(r: HdaRefill, played: u64) -> HdaWord
+ensures(result.status != OK || (played < r.next && r.prefetch < r.next - played))
+ensures(result.status != OK || result.value == 65536u32 || r.period < r.next - played - r.prefetch) {
+    if check_played(r, played) != OK || r.period == 0u64 || r.period > r.capacity || r.capacity > r.next {
+        return HdaWord { status: IO, ..default };
+    }
+    if played < r.next - r.capacity + r.period { return HdaWord { value: 65536u32, ..default }; }
+    if r.period >= r.next - played - r.prefetch { return HdaWord { status: IO, ..default }; }
+    return HdaWord { value: ((r.next % r.capacity) / r.period) as u32, ..default };
+}
+
+pub fn publish(inout r: HdaRefill, played: u64) -> u32
+ensures(result != OK || r.next > played) {
+    let slot = available(r, played);
+    if slot.status != OK || slot.value == 65536u32 || r.next > u64.MAX - r.period { return IO; }
+    r.next += r.period;
+    return OK;
+}

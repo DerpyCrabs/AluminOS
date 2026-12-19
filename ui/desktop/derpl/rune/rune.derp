@@ -1,0 +1,967 @@
+import edit.{ clear_private };
+import std.core.text.{ is_valid_utf8 };
+import scene.{ TextRequest, Edges, FontWeight, SceneFrame, ByteRange, Point, DataKind, DropTypes, ShadowSpec, GradientSpec, CornerRadii };
+import render_pixman.{ PixelBuffer };
+import a11y.{ Snapshot };
+import slider.{ Slider, Phase, Change };
+import std.core.float.{ is_finite };
+import image.{ ImageView };
+import kit.{ point_editor, move_editor, begin_grid as grid_panel, image as add_image };
+import std.core.registration.{ Target };
+import std.core.time.{ Instant };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import style.{ ResolvedStyle, valid_size, edges, corners, Align };
+import scene.{ ColorRgba, DrawCmd, Size, Rect, PlatformRequest, PlatformEvent, ImeStateReq, MouseButton, CursorShape, KeyMod };
+import element.{ Tree, Kind, Picker, Tab };
+import kit.{ begin as open_group, end as close_group, label as add_label, button as add_button, input as add_input };
+import kit.{ begin_styled as panel, label_styled as caption, input_styled as field, button_styled as action, spacer as space, scroll_begin as open_scroll, scroll_end as close_scroll, hscroll_begin as open_hscroll, scroll_axis as open_scroll_axis };
+import kit.{ popover as open_popover, checkbox as add_checkbox, toggle as add_toggle, slider as add_slider, select as add_select, select_labels, tabs as add_tabs, modal_begin as open_modal, modal_end as close_modal, multiline_input as add_multiline_input, virtual_list_begin as open_virtual_list, visible_range as kit_visible_range, tooltip as add_tooltip, tab_id as kit_tab_id, option_id as kit_option_id };
+import kit.{ layout, paint, context_menu as open_context, submenu as open_submenu };
+import text.{ TextEngine };
+import render_pixman.{ render };
+import a11y.{ build_snapshot };
+
+// Straight sRGB 0xRRGGBBAA. Zero width/height use intrinsic sizing,
+// zero font_size uses BODY. dir is column/row (0/1). align and justify
+// use start/center/end (0/1/2), with space-between (3) for justify.
+// A picker may use a raised menu different from the closed field.
+pub struct SelectMenu {
+    pub popup: UiStyle, pub row: UiStyle, pub selected_bg: u32, pub selected_fg: u32,
+    pub align_current: bool = false, pub gap: f32 = 2.0,
+}
+
+@repr(C)
+pub struct UiStyle {
+    pub bg_rgba: u32 = 0u32,
+    pub fg_rgba: u32 = 0xffffffffu32,
+    pub scrollbar_rgba: Option[u32] = None,
+    pub overlay_scrollbar: bool = false,
+    pub focus_rgba: Option[u32] = None,
+    pub shadow_on_focus: bool = false, pub placeholder_rgba: Option[u32] = None,
+    pub focus_width: f32 = 2.0,
+    pub border_rgba: u32 = 0u32,
+    pub border_width: f32 = 0.0,
+    pub radius: f32 = 0.0,
+    pub radii: Option[CornerRadii] = None,
+    pub shadow: Option[ShadowSpec] = None,
+    pub gradient: Option[GradientSpec] = None,
+    pub clip: bool = false,
+    pub absolute: Option[Point] = None,
+    pub padding: Option[Edges] = None,
+    pub pad_x: f32 = 0.0,
+    pub pad_y: f32 = 0.0,
+    pub gap: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub max_width: Option[f32] = None,
+    pub max_height: Option[f32] = None,
+    pub font_size: f32 = 0.0,
+    pub font_weight: Option[FontWeight] = None,
+    pub ellipsis: bool = false, pub strikethrough: bool = false,
+    pub line_height: f32 = 0.0,
+    pub flex_wrap: bool = false,
+    pub italic: bool = false, pub tabular_nums: bool = false,
+    pub dir: u8 = 0u8,
+    pub align: u8 = 0u8,
+    pub justify: u8 = 0u8,
+    pub flex_grow: f32 = 0.0,
+}
+
+fn valid_color(c: ColorRgba) -> bool {
+    return c.r >= 0.0 && c.r <= 1.0 && c.g >= 0.0 && c.g <= 1.0 &&
+    c.b >= 0.0 && c.b <= 1.0 && c.a >= 0.0 && c.a <= 1.0;
+}
+impl UiStyle {
+    pub fn valid(self) -> bool {
+        if let Some(p) = self.absolute { if !valid_point(p) { return false; } }
+        if let Some(w) = self.max_width { if !valid_size(w) { return false; } }
+        if let Some(h) = self.max_height { if !valid_size(h) { return false; } }
+        if let Some(p) = self.padding {
+            if !valid_size(p.left) || !valid_size(p.right) || !valid_size(p.top) || !valid_size(p.bottom) { return false; }
+        }
+        if let Some(r) = self.radii {
+            if !valid_size(r.top_left) || !valid_size(r.top_right) ||
+            !valid_size(r.bottom_left) || !valid_size(r.bottom_right) { return false; }
+        }
+        if let Some(sh) = self.shadow {
+            if !valid_point(sh.offset) || !valid_size(sh.blur) || !is_finite(sh.spread as f64) ||
+            !valid_color(sh.color) { return false; }
+        }
+        if let Some(g) = self.gradient {
+            if !valid_point(g.start) || !valid_point(g.end) || g.start == g.end ||
+            !valid_color(g.start_color) || !valid_color(g.end_color) { return false; }
+        }
+        return self.dir <= 1u8 && self.align <= 2u8 && self.justify <= 3u8 &&
+        valid_size(self.focus_width) && valid_size(self.border_width) && valid_size(self.radius) && valid_size(self.pad_x) &&
+        valid_size(self.pad_y) && valid_size(self.gap) && valid_size(self.width) &&
+        valid_size(self.height) && valid_size(self.font_size) && valid_size(self.line_height) && valid_size(self.flex_grow);
+    }
+    pub fn resolve(self) -> Option[ResolvedStyle] {
+        if !self.valid() { return None; }
+        var s = ResolvedStyle.base();
+        if let Some(p) = self.absolute { s.absolute = true; s.left = p.x; s.top = p.y; }
+        s.row = self.dir == 1u8;
+        s.wrap = self.flex_wrap;
+        s.ellipsis = self.ellipsis;
+        s.strikethrough = self.strikethrough;
+        s.line_height = self.line_height;
+        s.align_items = alignment(self.align);
+        s.justify = alignment(self.justify);
+        s.padding = self.padding ?? edges(self.pad_x, self.pad_y);
+        s.gap = self.gap;
+        if self.width > 0.0 { s.width = Length.Px(self.width); }
+        if self.height > 0.0 { s.height = Length.Px(self.height); }
+        if let Some(w) = self.max_width { s.max_width = w; }
+        if let Some(h) = self.max_height { s.max_height = h; }
+        s.radii = self.radii ?? corners(self.radius);
+        s.shadow = self.shadow;
+        s.shadow_on_focus = self.shadow_on_focus;
+        if let Some(color) = self.placeholder_rgba { s.placeholder = Some(ColorRgba.from_srgb(color)); }
+        s.gradient = self.gradient;
+        s.clip = self.clip;
+        s.border_width = self.border_width;
+        s.focus_width = self.focus_width;
+        if let Some(color) = self.scrollbar_rgba { s.scrollbar = Some(ColorRgba.from_srgb(color)); }
+        s.overlay_scrollbar = self.overlay_scrollbar;
+        if let Some(color) = self.focus_rgba { s.focus_ring = Some(ColorRgba.from_srgb(color)); }
+        s.border = ColorRgba.from_srgb(self.border_rgba);
+        s.fill = ColorRgba.from_srgb(self.bg_rgba);
+        s.color = ColorRgba.from_srgb(self.fg_rgba);
+        s.italic = self.italic;
+        s.tabular_nums = self.tabular_nums;
+        if self.font_size > 0.0 { s.font_size = self.font_size; }
+        let _ = s.set_grow(self.flex_grow);
+        if self.clip && self.flex_grow == 0.0 { s.basis = Length.Auto; }
+        return Some(s);
+    }
+}
+fn alignment(code: u8) -> Align {
+    return match code { 1u8 => Align.Center, 2u8 => Align.End, 3u8 => Align.Between, _ => Align.Start };
+}
+
+pub enum UiError { Vulkan, Invalid, Tree, Duplicate, Native, Application }
+pub struct Grid { pub columns: usize, pub dense: bool = false }
+pub enum Axis { Horizontal, Vertical }
+pub enum Font { Body, Title }
+@view
+pub struct Input { pub id: u64, pub value: Slice[u8] }
+@view
+pub enum Event {
+    DragOver(u64, Point, DataKind), DragLeave, Drop(u64, Point, DataKind, Slice[u8]), DragFinished(bool),
+    Start,
+    Poll,
+    Input(Input),
+    Press(u64),
+    Dismiss(u64),
+    Slide(Change),
+    Submit(u64),
+    Hover(u64, f32, f32), PointerLeave, PointerCancel,
+    PointerDown(u64, u32, f32, f32),
+    PointerUp(u64, u32, f32, f32),
+    Wheel(f32, f32),
+    KeyDown(u32, u32),
+    Resize(u32, u32),
+    FocusChanged(bool),
+}
+
+pub fn visible_range(scroll_offset: f32, viewport_height: f32, item_height: f32, total_items: usize) -> (usize, usize) {
+    return kit_visible_range(scroll_offset, viewport_height, item_height, total_items);
+}
+pub fn tab_id(target: Target, index: usize) -> u64 { return kit_tab_id(target.id(), index); }
+pub fn option_id(target: Target, index: usize) -> u64 { return kit_option_id(target.id(), index); }
+pub fn pack_mods(m: KeyMod) -> u32 {
+    return (if m.shift { 1u32 } else { 0u32 }) |
+    (if m.ctrl { 2u32 } else { 0u32 }) |
+    (if m.alt { 4u32 } else { 0u32 }) |
+    (if m.logo { 8u32 } else { 0u32 });
+}
+
+// Limit clipboard and drag payloads to the same size as the desktop host.
+const MAX_BYTES: usize = 16777216usize;
+linear struct Requests {
+    deadline: Option[Instant], cursor: CursorShape, resize: Option[Size],
+    clipboard: StrBuf, copied: bool, paste: Option[u64],
+    accepts: DropTypes, drag: StrBuf, dragging: Option[DataKind],
+}
+enum Host { Embedded(*mut Requests) }
+impl Host {
+    fn request(self, q: PlatformRequest) -> Result[(), UiError] can(Alloc, Ffi) {
+        trust(RawPtr) {
+            match self {
+                Embedded(h) => {
+                    match q {
+                        AcceptDrops(types) => { (*h).accepts = types; },
+                        StartDrag(kind, text) => {
+                            (*h).drag.clear();
+                            try (*h).drag.push_slice(text) else |e| return Err(UiError.Native);
+                            (*h).dragging = Some(kind);
+                        },
+                        ReadClipboard(id) => { (*h).paste = Some(id); },
+                        Copy(text) => {
+                            (*h).clipboard.clear();
+                            try (*h).clipboard.push_slice(text) else |e| return Err(UiError.Native);
+                            (*h).copied = true;
+                        },
+                        Resize(size) => { (*h).resize = Some(size); },
+                        Cursor(shape) => { (*h).cursor = shape; },
+                        _ => return Err(UiError.Invalid),
+                    }
+                },
+            }
+        }
+        return Ok(());
+    }
+}
+struct Context { stage: *mut Tree, focused: u64, pointer: Option[KeyMod], host: Host, reduced: bool, quit: bool }
+@not_send
+pub linear struct Frame { ctx: *mut Context }
+impl Frame {
+    pub fn begin_grid(self, grid: Grid, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { grid_panel(inout *(*self.ctx).stage, grid, style) };
+    }
+    pub fn image(self, img: ImageView, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_image(inout *(*self.ctx).stage, img, style) };
+    }
+    pub fn begin_styled(self, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { panel(inout *(*self.ctx).stage, style) };
+    }
+    pub fn label_styled(self, text: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { caption(inout *(*self.ctx).stage, text, style) };
+    }
+    // Visible status text is also a polite live region without a tab stop.
+    pub fn status_styled(self, text: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.label_styled(text, style);
+        trust(RawPtr) {
+            let tree = (*self.ctx).stage;
+            let index = (*tree).nodes.len() - 1usize;
+            var label = (*tree).nodes.as_slice()[index];
+            label.status = true;
+            let _ = (*tree).nodes.set(index, label);
+        }
+        return Ok(());
+    }
+    // A structural label for an accessibility group, with no tab stop.
+    pub fn named_begin(self, name: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+        return trust(RawPtr) { (*(*self.ctx).stage).append(Kind.Group, 0u64, s, name, "", FontWeight.Regular) };
+    }
+    // A named control with arbitrary children, closed with end(). Keeps one
+    // activation target for the icon, heading and supporting text.
+    pub fn button_begin(self, target: Target, name: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+        return trust(RawPtr) { (*(*self.ctx).stage).append(Kind.Button, target.id(), s, name, "", style.font_weight ?? FontWeight.Regular) };
+    }
+    // The disabled target remains in the accessibility tree and layout.
+    pub fn disabled_button_begin(self, target: Target, name: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.button_begin(target, name, style);
+        trust(RawPtr) {
+            let tree = (*self.ctx).stage;
+            let index = (*tree).nodes.len() - 1usize;
+            var button = (*tree).nodes.as_slice()[index];
+            button.disabled = true;
+            let _ = (*tree).nodes.set(index, button);
+        }
+        return Ok(());
+    }
+    // Custom tab contents share the keyboard and accessibility model of tabs().
+    pub fn tab_list_begin(self, target: Target, name: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        var s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+        s.row = true;
+        return trust(RawPtr) { (*(*self.ctx).stage).append_tab(target.id(), s, name, Tab.List) };
+    }
+    pub fn tab_begin(self, target: Target, name: Slice[u8], selected: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+        let tab = if selected { Tab.Selected } else { Tab.Inactive };
+        return trust(RawPtr) { (*(*self.ctx).stage).append_tab(target.id(), s, name, tab) };
+    }
+    pub fn toggle_begin(self, target: Target, name: Slice[u8], on: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.button_begin(target, name, style);
+        trust(RawPtr) {
+            let tree = (*self.ctx).stage;
+            let index = (*tree).nodes.len() - 1usize;
+            var button = (*tree).nodes.as_slice()[index];
+            button.checked = Some(on);
+            let _ = (*tree).nodes.set(index, button);
+        }
+        return Ok(());
+    }
+    pub fn button_styled(self, target: Target, text: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { action(inout *(*self.ctx).stage, target.id(), text, style) };
+    }
+    pub fn named_input(self, target: Target, name: Slice[u8], text: Slice[u8], placeholder: Slice[u8], limit: Option[usize], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        let s = match style.resolve() { Some(v) => v, None => return Err(UiError.Invalid) };
+        return trust(RawPtr) { (*(*self.ctx).stage).named_input(target.id(), s, name, text, placeholder, limit) };
+    }
+    // Keep the controlled value out of the node byte arena. It is
+    // available to the owner via Input, never as a public label or value.
+    pub fn password_input(self, target: Target, name: Slice[u8], text: Slice[u8], disabled: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.named_input(target, name, "", "", None, style);
+        trust(RawPtr) {
+            let tree = (*self.ctx).stage;
+            let index = (*tree).nodes.len() - 1usize;
+            var field = (*tree).nodes.as_slice()[index];
+            field.secure = true;
+            field.disabled = disabled;
+            let _ = (*tree).nodes.set(index, field);
+            let ok = (*tree).editors.with_mut::[bool](field.editor, |inout ed| {
+                    ed.secure = true;
+                    return ed.controlled(text);
+                });
+            ensure(ok == Some(true), UiError.Invalid);
+        }
+        return Ok(());
+    }
+    pub fn input_styled(self, target: Target, text: Slice[u8], placeholder: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { field(inout *(*self.ctx).stage, target.id(), text, placeholder, style) };
+    }
+    pub fn scroll_begin(self, target: Target, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_scroll(inout *(*self.ctx).stage, target.id(), style) };
+    }
+    pub fn hscroll_begin(self, target: Target, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_hscroll(inout *(*self.ctx).stage, target.id(), style) };
+    }
+    pub fn scroll_axis(self, target: Target, horizontal: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_scroll_axis(inout *(*self.ctx).stage, target.id(), horizontal, style) };
+    }
+    pub fn scroll_end(self) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { close_scroll(inout *(*self.ctx).stage) };
+    }
+    pub fn popover(self, anchor: Target, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_popover(inout *(*self.ctx).stage, anchor.id(), style) };
+    }
+    pub fn context_menu(self, anchor: Target, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_context(inout *(*self.ctx).stage, anchor.id(), style) };
+    }
+    pub fn submenu(self, anchor: Target, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_submenu(inout *(*self.ctx).stage, anchor.id(), style) };
+    }
+    pub fn checkbox(self, target: Target, label: Slice[u8], checked: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_checkbox(inout *(*self.ctx).stage, target.id(), label, checked, style) };
+    }
+    pub fn toggle(self, target: Target, label: Slice[u8], on: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_toggle(inout *(*self.ctx).stage, target.id(), label, on, style) };
+    }
+    pub fn slider(self, target: Target, name: Slice[u8], range: Slider, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_slider(inout *(*self.ctx).stage, target.id(), name, range, style) };
+    }
+    pub fn select(self, target: Target, name: Slice[u8], selected: Option[usize], open: bool, options: Slice[Slice[u8]], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_select(inout *(*self.ctx).stage, target.id(), name, selected, open, options, style) };
+    }
+    pub fn select_ranges(self, target: Target, name: Slice[u8], selected: Option[usize], open: bool,
+        bytes: Slice[u8], labels: Slice[ByteRange], style: UiStyle, menu: Option[SelectMenu]) -> Result[(), UiError] can(Alloc, Ffi) {
+        let empty = [""];
+        return trust(RawPtr) { select_labels(inout *(*self.ctx).stage, target.id(), name, selected, open, empty[..0usize], bytes, labels, style, menu) };
+    }
+    pub fn tabs(self, target: Target, labels: Slice[Slice[u8]], active_index: usize, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_tabs(inout *(*self.ctx).stage, target.id(), labels, active_index, style) };
+    }
+    pub fn modal_begin(self, title: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_modal(inout *(*self.ctx).stage, title, style) };
+    }
+    pub fn modal_end(self) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { close_modal(inout *(*self.ctx).stage) };
+    }
+    pub fn multiline_input(self, target: Target, text: Slice[u8], placeholder: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_multiline_input(inout *(*self.ctx).stage, target.id(), text, placeholder, style) };
+    }
+    pub fn virtual_list_begin(self, target: Target, total_items: usize, item_height: f32, scroll_offset: f32, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_virtual_list(inout *(*self.ctx).stage, target.id(), total_items, item_height, scroll_offset, style) };
+    }
+    pub fn tooltip(self, text: Slice[u8], style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_tooltip(inout *(*self.ctx).stage, text, style) };
+    }
+    pub fn cursor(self, shape: CursorShape) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.request(PlatformRequest.Cursor(shape));
+    }
+    pub fn spacer(self, grow: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { space(inout *(*self.ctx).stage, grow) };
+    }
+    pub fn begin(self, axis: Axis, scroll: bool, gap: u32, padding: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { open_group(inout *(*self.ctx).stage, axis == Axis.Horizontal, scroll, gap, padding) };
+    }
+    pub fn end(self) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { close_group(inout *(*self.ctx).stage) };
+    }
+    pub fn label(self, text: Slice[u8], font: Font) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_label(inout *(*self.ctx).stage, text, font == Font.Title) };
+    }
+    pub fn input(self, node: Target, label: Slice[u8], value: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_input(inout *(*self.ctx).stage, node.id(), label, value) };
+    }
+    pub fn button(self, node: Target, label: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { add_button(inout *(*self.ctx).stage, node.id(), label) };
+    }
+    // Scroll to a selection once, without affecting input focus.
+    pub fn reveal(self, node: Target) { trust(RawPtr) { (*(*self.ctx).stage).reveal_id = node.id(); } }
+    // Dispatch snapshot, independent of the tree being constructed.
+    pub fn focused_id(self) -> Option[u64] {
+        let id = trust(RawPtr) { (*self.ctx).focused };
+        return if id == 0u64 { None } else { Some(id) };
+    }
+    // Modifiers of this PointerDown, PointerUp or the release generating
+    // this Press. Keyboard and accessibility activations return None.
+    pub fn pointer_mods(self) -> Option[KeyMod] { return trust(RawPtr) { (*self.ctx).pointer }; }
+    pub fn focus(self, node: Target) { trust(RawPtr) { (*(*self.ctx).stage).focus = node.id(); } }
+    pub fn reduced_motion(self, enabled: bool) { trust(RawPtr) { (*self.ctx).reduced = enabled; } }
+    pub fn quit(self) { trust(RawPtr) { (*self.ctx).quit = true; } }
+    fn request(self, q: PlatformRequest) -> Result[(), UiError] can(Alloc, Ffi) {
+        return trust(RawPtr) { (*self.ctx).host.request(q) };
+    }
+    pub fn resize(self, width: u32, height: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        ensure(valid_dimensions(width, height), UiError.Invalid);
+        return self.request(PlatformRequest.Resize(Size { width: width as f32, height: height as f32 }));
+    }
+    pub fn accept_drops(self, types: DropTypes) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.request(PlatformRequest.AcceptDrops(types));
+    }
+    pub fn start_drag(self, kind: DataKind, data: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        ensure(data.len() > 0usize && data.len() <= MAX_BYTES && is_valid_utf8(data), UiError.Invalid);
+        return self.request(PlatformRequest.StartDrag(kind, data));
+    }
+    pub fn copy(self, text: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        ensure(text.len() <= MAX_BYTES && is_valid_utf8(text), UiError.Invalid);
+        return self.request(PlatformRequest.Copy(text));
+    }
+    pub fn arm(self, now: Instant, deadline: Option[Instant]) can(Ffi) {
+        trust(RawPtr) {
+            match (*self.ctx).host {
+                Embedded(h) => { (*h).deadline = deadline; },
+            }
+        }
+    }
+}
+
+fn valid_dimensions(w: u32, h: u32) -> bool {
+    return w > 0u32 && h > 0u32 && w <= 2147483647u32 && h <= 2147483647u32;
+}
+
+struct Driver[linear T] {
+    state: *mut T,
+    dispatch: fn(inout T, Frame, Event) -> Result[(), UiError] can(Alloc, Ffi, Block),
+    host: Host,
+    quit: bool,
+}
+impl[linear T] Driver[T] {
+    fn menu_target(inout self, inout tree: Tree, p: Point, down: bool) -> Result[Option[u64], UiError] can(Alloc, Ffi, Block) {
+        while true {
+            let (id, leave) = tree.pointer_target(p, down);
+            let anchor = leave ?? return Ok(Some(id));
+            let _ = tree.dismiss();
+            try self.send(inout tree, Event.Dismiss(anchor));
+            // A callback can remove the whole menu or replace the branch.
+            // Never replay the original click on controls behind the menu.
+            if self.quit || tree.modal() == 0usize || tree.popup_anchor() == Some(anchor) { return Ok(None); }
+        }
+        return Ok(None);
+    }
+    fn send(inout self, inout tree: Tree, event: Event) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        return self.dispatch_event(inout tree, event, None);
+    }
+    fn dispatch_event(inout self, inout tree: Tree, event: Event, pointer: Option[KeyMod]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var stage = Tree.new();
+        var context = Context { focused: tree.focus, pointer: pointer, stage: trust(RawPtr) { raw_mut(inout stage) }, host: self.host, reduced: tree.reduced, quit: false };
+        let frame = Frame { ctx: trust(RawPtr) { raw_mut(inout context) } };
+        let result = trust(RawPtr) { (self.dispatch)(inout *self.state, frame, event) };
+        let Frame { ctx: _ } = move frame;
+        if let Err(e) = result { (move stage).dispose(); return Err(e); }
+        if context.quit { self.quit = true; (move stage).dispose(); return Ok(()); }
+        try tree.commit(move stage, match event { Event.Start => true, _ => false });
+        tree.reduced = context.reduced;
+        return Ok(());
+    }
+}
+
+fn draw(tree: Tree, inout engine: TextEngine, inout commands: Vec[DrawCmd]) -> Result[Rect, UiError] can(Alloc, Ffi) {
+    var caret = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    commands.clear();
+    try paint(tree, inout engine, inout commands, inout caret);
+    return Ok(caret);
+}
+
+fn edit_event(inout tree: Tree, e: PlatformEvent, bytes: Slice[u8], inout value: StrBuf, host: Host)
+-> Result[bool, UiError] can(Alloc, Ffi) {
+    var changed = false;
+    var ok = true;
+    let id = tree.focus;
+    let _ = tree.update_editor(id, |inout ed| {
+            var insertion: Option[ByteRange] = None;
+            match e {
+                ImePreedit(r, a, b) => { ok = ed.compose(bytes[r.start..r.end], a, b); },
+                ReplaceText(_, range, r) => {
+                    changed = ed.replace_range(range.start, range.end, bytes[r.start..r.end]);
+                },
+                Paste(_, r) => { insertion = Some(r); },
+                ImeCommit(r) => { ed.blur(); insertion = Some(r); },
+                ImeDeleteSurrounding(a, b) => { changed = ed.delete_surrounding(a, b); },
+                KeyDown(k) => {
+                    let sym = k.keysym;
+                    let ctrl = k.mods.ctrl;
+                    if ctrl && (sym == 97u32 || sym == 65u32) { ed.select_all(); }
+                    else if ctrl && (sym == 118u32 || sym == 86u32) {
+                        ok = host.request(PlatformRequest.ReadClipboard(id)) == Ok(());
+                    }
+                    else if ctrl && (sym == 99u32 || sym == 67u32 || sym == 120u32 || sym == 88u32) {
+                        if ed.copy().len() > 0usize && ed.copy().len() <= MAX_BYTES {
+                            ok = host.request(PlatformRequest.Copy(ed.copy())) == Ok(());
+                            if ok && (sym == 120u32 || sym == 88u32) { changed = ed.commit(""); }
+                        }
+                    }
+                    else if ctrl && sym == 122u32 { changed = ed.undo(); }
+                    else if ctrl && (sym == 121u32 || sym == 90u32) { changed = ed.redo(); }
+                    else if sym == 65288u32 || sym == 65535u32 { changed = ed.erase(sym == 65535u32, ctrl || k.mods.alt); }
+                    else if (sym == 65293u32 || sym == 65421u32) && ed.multiline { changed = ed.insert_newline(); }
+                    else if k.text.end > k.text.start { insertion = Some(k.text); }
+                },
+                _ => {},
+            }
+            if let Some(r) = insertion {
+                if r.start < r.end {
+                    let start = ed.start();
+                    ok = ed.commit(bytes[r.start..r.end]);
+                    changed = ok && ed.cursor == ed.anchor && ed.cursor > start;
+                }
+            }
+            if changed { ok = value.push_slice(ed.value()) == Ok(()); }
+        });
+    ensure(ok, UiError.Native);
+    return Ok(changed);
+}
+
+fn handle[linear T](inout driver: Driver[T], inout tree: Tree, inout engine: TextEngine, e: PlatformEvent, bytes: Slice[u8])
+-> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if !tree.window_focused {
+        match e {
+            KeyDown(_) => return Ok(()), KeyUp(_) => return Ok(()), Paste(_, _) => return Ok(()),
+            ImePreedit(_, _, _) => return Ok(()), ImeCommit(_) => return Ok(()),
+            ImeDeleteSurrounding(_, _) => return Ok(()), _ => {},
+        }
+    }
+    match e {
+        DragOver(p, kind) => {
+            let id = match tree.hit(p) { Some(i) => tree.nodes.as_slice()[i].id, None => 0u64 };
+            return driver.send(inout tree, Event.DragOver(id, p, kind));
+        },
+        PlatformEvent.DragLeave => return driver.send(inout tree, Event.DragLeave),
+        Drop(p, kind, r) => {
+            let id = match tree.hit(p) { Some(i) => tree.nodes.as_slice()[i].id, None => 0u64 };
+            return driver.send(inout tree, Event.Drop(id, p, kind, bytes[r.start..r.end]));
+        },
+        DragFinished(ok) => {
+            tree.capture = 0u64;
+            return driver.send(inout tree, Event.DragFinished(ok));
+        },
+        SetRange(id, value) => {
+            ensure(is_finite(value), UiError.Invalid);
+            if let Some(n) = tree.range_node(id) {
+                if let Some(r) = n.range {
+                    return driver.send(inout tree, Event.Slide(Change { id: id, value: r.snap(value), phase: Phase.Commit }));
+                }
+            }
+            return Ok(());
+        },
+        // AT-SPI addresses a logical control. A synthetic click at its
+        // center can land on a different row after scrolling or a resize.
+        ActivateNode(id) => {
+            let i = match tree.find(id) { Some(v) => v, None => return Ok(()) };
+            let node = tree.nodes.as_slice()[i];
+            if !node.focusable() || !tree.active(i, tree.modal()) { return Ok(()); }
+            tree.set_focus(id, true);
+            if node.kind == Kind.Button { return driver.send(inout tree, Event.Press(id)); }
+            return Ok(());
+        },
+        ReplaceText(id, _, _) => {
+            let i = match tree.find(id) { Some(v) => v, None => return Ok(()) };
+            let node = tree.nodes.as_slice()[i];
+            if node.kind != Kind.Input || node.secure || !tree.active(i, tree.modal()) { return Ok(()); }
+            tree.set_focus(id, true);
+            if tree.focus != id { return Ok(()); }
+        },
+        SelectText(id, anchor, cursor) => {
+            tree.set_focus(id, true);
+            if tree.focus == id {
+                let _ = tree.update_editor(id, |inout ed| {
+                        ed.seek(anchor, false);
+                        ed.seek(cursor, true);
+                    });
+            }
+            return Ok(());
+        },
+        FocusNode(id) => { tree.set_focus(id, true); return Ok(()); },
+        PlatformEvent.CloseRequested => { driver.quit = true; return Ok(()); },
+        Resize(size, _) => {
+            try driver.send(inout tree, Event.Resize(size.width as u32, size.height as u32));
+            return Ok(());
+        },
+        PlatformEvent.PointerCancel => {
+            tree.point(None);
+            if let Some(change) = tree.slide(0.0, Phase.Cancel) {
+                try driver.send(inout tree, Event.Slide(change));
+                if driver.quit { return Ok(()); }
+            }
+            tree.capture = 0u64;
+            return driver.send(inout tree, Event.PointerCancel);
+        },
+        PlatformEvent.PointerLeave => {
+            tree.point(None);
+            return driver.send(inout tree, Event.PointerLeave);
+        },
+        PointerMove(p) => {
+            tree.point(Some(p));
+            if tree.drag_scroll(p) { return Ok(()); }
+            point_editor(inout tree, engine, p, true);
+            let target_id = (try driver.menu_target(inout tree, p, false)) ?? return Ok(());
+            if let Some(change) = tree.slide(p.x, Phase.Preview) {
+                tree.follow_pointer(change);
+                try driver.send(inout tree, Event.Slide(change));
+                if driver.quit { return Ok(()); }
+            }
+            try driver.send(inout tree, Event.Hover(target_id, p.x, p.y));
+            return Ok(());
+        },
+        PointerButton(p, button, down, mods) => {
+            tree.point(Some(p));
+            let btn_code = match button {
+                MouseButton.Left => 0u32,
+                MouseButton.Right => 1u32,
+                MouseButton.Middle => 2u32,
+                MouseButton.Other(k) => k,
+            };
+            let target_id = if down && button == MouseButton.Left {
+                (try driver.menu_target(inout tree, p, true)) ?? return Ok(())
+            } else { match tree.hit(p) { Some(i) => tree.nodes.as_slice()[i].id, None => 0u64 } };
+            let ev = if down { Event.PointerDown(target_id, btn_code, p.x, p.y) } else { Event.PointerUp(target_id, btn_code, p.x, p.y) };
+            try driver.dispatch_event(inout tree, ev, Some(mods));
+            if driver.quit { return Ok(()); }
+            if button == MouseButton.Left {
+                if !down {
+                    let _ = tree.drag_scroll(p);
+                    point_editor(inout tree, engine, p, true);
+                    if let Some(change) = tree.slide(p.x, Phase.Commit) {
+                        return driver.send(inout tree, Event.Slide(change));
+                    }
+                }
+                let popup = if down { tree.popup_anchor() } else { None };
+                let id = tree.pointer(p, down);
+                if let Some(anchor) = popup {
+                    if tree.popup_anchor() != popup { return driver.send(inout tree, Event.Dismiss(anchor)); }
+                }
+                if down {
+                    point_editor(inout tree, engine, p, mods.shift);
+                    if let Some(change) = tree.start_slide(p.x) {
+                        return driver.send(inout tree, Event.Slide(change));
+                    }
+                }
+                if id != 0u64 { try driver.dispatch_event(inout tree, Event.Press(id), Some(mods)); }
+            }
+            return Ok(());
+        },
+        PointerWheel(p, delta, mods) => {
+            let _ = tree.wheel_axis(p, delta.x, delta.y);
+            try driver.send(inout tree, Event.Wheel(delta.x, delta.y));
+            return Ok(());
+        },
+        KeyDown(k) => {
+            tree.point(None);
+            // During preedit, Return and Escape belong to the input method.
+            if k.keysym == 65293u32 || k.keysym == 65421u32 || k.keysym == 65307u32 {
+                if let Some(i) = tree.find(tree.focus) {
+                    let n = tree.nodes.as_slice()[i];
+                    if n.kind == Kind.Input && tree.editors.with::[bool](n.editor, |ed| { return !ed.preedit.is_empty(); }) == Some(true) {
+                        return Ok(());
+                    }
+                }
+            }
+            if k.keysym == 65307u32 {
+                if let Some(change) = tree.slide(0.0, Phase.Cancel) {
+                    return driver.send(inout tree, Event.Slide(change));
+                }
+            }
+            if !k.mods.ctrl && !k.mods.alt && !k.mods.logo {
+                // Home through End includes the four arrows and Page Up/Down.
+                // Typing after a pointer click should leave the ring hidden.
+                if k.keysym >= 65360u32 && k.keysym <= 65367u32 && tree.focus != 0u64 && !tree.keyboard {
+                    tree.set_focus(tree.focus, true);
+                }
+                if let Some(choice) = tree.group_key(k.keysym) {
+                    let (id, activate) = choice;
+                    let changed = activate && tree.focus != id;
+                    tree.set_focus(id, true);
+                    if changed { try driver.send(inout tree, Event.Press(id)); }
+                    return Ok(());
+                }
+            }
+            if let Some(i) = tree.find(tree.focus) {
+                let n = tree.nodes.as_slice()[i];
+                if n.picker == Picker.Closed && (k.keysym == 65364u32 || k.keysym == 65362u32) && !k.mods.ctrl && !k.mods.logo {
+                    tree.set_focus(n.id, true);
+                    return driver.send(inout tree, Event.Press(n.id));
+                }
+                if (n.picker == Picker.Item || n.picker == Picker.Current) && (k.keysym == 65289u32 || k.keysym == 65056u32) {
+                    if let Some(anchor) = tree.popup_anchor() {
+                        let _ = tree.dismiss();
+                        try driver.send(inout tree, Event.Dismiss(anchor));
+                        if !driver.quit { tree.tab(k.mods.shift || k.keysym == 65056u32); }
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(n) = tree.range_node(tree.focus) {
+                if let Some(range) = n.range {
+                    if let Some(value) = range.key(k.keysym) {
+                        tree.set_focus(n.id, true);
+                        return driver.send(inout tree, Event.Slide(Change { id: n.id, value: value, phase: Phase.Commit }));
+                    }
+                }
+            }
+            try driver.send(inout tree, Event.KeyDown(k.keysym, pack_mods(k.mods)));
+            if driver.quit { return Ok(()); }
+            if k.keysym == 65289u32 || k.keysym == 65056u32 { tree.tab(k.mods.shift || k.keysym == 65056u32); return Ok(()); }
+            if k.keysym == 65307u32 {
+                if let Some(anchor) = tree.popup_anchor() {
+                    let _ = tree.dismiss();
+                    return driver.send(inout tree, Event.Dismiss(anchor));
+                }
+                return Ok(());
+            }
+            if let Some(i) = tree.find(tree.focus) {
+                let node = tree.nodes.as_slice()[i];
+                if node.kind == Kind.Input && ((k.keysym >= 65360u32 && k.keysym <= 65364u32) || k.keysym == 65367u32) {
+                    return move_editor(inout tree, inout engine, node, k);
+                }
+                let enter = k.keysym == 65293u32 || k.keysym == 65421u32;
+                if node.kind == Kind.Button && (enter || k.keysym == 32u32) {
+                    return driver.send(inout tree, Event.Press(node.id));
+                }
+                if enter && (!node.multiline || k.mods.ctrl) { return driver.send(inout tree, Event.Submit(node.id)); }
+            }
+        },
+        Paste(target, r) => {
+            // A delayed clipboard response belongs only to its requesting editor.
+            if tree.focus != target || r.start == r.end { return Ok(()); }
+        },
+        ImePreedit(_, _, _) => {}, ImeCommit(_) => {}, ImeDeleteSurrounding(_, _) => {},
+        FocusChanged(active) => {
+            tree.window_focus(active);
+            if !active {
+                if let Some(change) = tree.slide(0.0, Phase.Cancel) {
+                    try driver.send(inout tree, Event.Slide(change));
+                }
+                tree.capture = 0u64;
+            }
+            return driver.send(inout tree, Event.FocusChanged(active));
+        },
+        _ => return Ok(()),
+    }
+    var value = StrBuf.new();
+    defer { clear_private(inout value); (move value).dispose(); }
+    if try edit_event(inout tree, e, bytes, inout value, driver.host) {
+        if let Some(i) = tree.find(tree.focus) {
+            var n = tree.nodes.as_slice()[i];
+            n.measured = None;
+            let _ = tree.nodes.set(i, n);
+        }
+        let input = Input { id: tree.focus, value: value.as_slice() };
+        try driver.send(inout tree, Event.Input(input));
+    }
+    return Ok(());
+}
+
+fn with_ime[cap E](tree: Tree, caret: Rect, visit: inout scoped fn(ImeStateReq) -> () can(E)) can(E) {
+    if let Some(i) = tree.find(tree.focus) {
+        let node = tree.nodes.as_slice()[i];
+        if tree.window_focused && node.kind == Kind.Input {
+            let _ = tree.editors.with::[()](node.editor, |ed| {
+                    visit(ImeStateReq { enabled: true, caret_rect: caret,
+                        surrounding_text: ed.surrounding(), cursor_byte: if ed.secure { 0usize } else { ed.cursor },
+                        anchor_byte: if ed.secure { 0usize } else { ed.anchor } });
+                });
+            return;
+        }
+    }
+    visit(ImeStateReq { enabled: false, caret_rect: caret,
+            surrounding_text: "", cursor_byte: 0usize, anchor_byte: 0usize });
+}
+
+fn valid_span(r: ByteRange, bytes: Slice[u8]) -> bool {
+    return r.start <= r.end && r.end <= bytes.len() && is_valid_utf8(bytes[r.start..r.end]);
+}
+fn valid_point(p: Point) -> bool { return is_finite(p.x as f64) && is_finite(p.y as f64); }
+fn valid_event(e: PlatformEvent, bytes: Slice[u8]) -> bool {
+    return match e {
+        DragOver(p, _) => valid_point(p),
+        Drop(p, _, r) => valid_point(p) && valid_span(r, bytes) && r.end - r.start <= MAX_BYTES,
+        ReplaceText(id, range, r) => id != 0u64 && range.start <= range.end && valid_span(r, bytes) && r.end - r.start <= MAX_BYTES,
+        Paste(id, r) => id != 0u64 && valid_span(r, bytes) && r.end - r.start <= MAX_BYTES,
+        ImePreedit(r, _, _) => valid_span(r, bytes),
+        ImeCommit(r) => valid_span(r, bytes),
+        KeyDown(k) => valid_span(k.text, bytes),
+        KeyUp(k) => valid_span(k.text, bytes),
+        PointerMove(p) => valid_point(p),
+        PointerButton(p, _, _, _) => valid_point(p),
+        PointerWheel(p, d, _) => valid_point(p) && valid_point(d),
+        Resize(s, scale) => s.physical(scale) != None,
+        SetRange(_, v) => is_finite(v),
+        _ => true,
+    };
+}
+
+// One retained scene per host pane. The embedding event loop owns placement,
+// scheduling and presentation. No wl_display or xdg_toplevel is created.
+@not_send
+pub linear struct Surface[linear T] {
+    tree: Tree, engine: TextEngine, commands: Vec[DrawCmd], requests: Requests,
+    dispatch: fn(inout T, Frame, Event) -> Result[(), UiError] can(Alloc, Ffi, Block),
+    size: Size, scale: f32, caret: Rect, started: bool, closed: bool, pending: bool,
+}
+impl[linear T] Surface[T] {
+    pub fn new(size: Size, scale: f32,
+        dispatch: fn(inout T, Frame, Event) -> Result[(), UiError] can(Alloc, Ffi, Block))
+    -> Result[Surface[T], UiError] can(Alloc, Ffi) {
+        ensure(size.physical(scale) != None, UiError.Invalid);
+        let engine = try TextEngine.new() else |e| return Err(UiError.Native);
+        let requests = Requests { deadline: None, cursor: CursorShape.Default,
+            resize: None, clipboard: StrBuf.new(), copied: false, paste: None, accepts: DropTypes { ..default },
+            drag: StrBuf.new(), dragging: None };
+        return Ok(Surface::[T] { tree: Tree.new(), engine: move engine, commands: Vec::[DrawCmd].new(),
+                requests: move requests, dispatch: dispatch, size: size, scale: scale,
+                caret: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+                started: false, closed: false, pending: false });
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Surface { tree, engine, commands, requests, dispatch: _, size: _, scale: _, caret: _, started: _, closed: _, pending: _ } = move self;
+        let Requests { deadline: _, cursor: _, resize: _, clipboard, copied: _, paste: _, accepts: _, drag, dragging: _ } = move requests;
+        (move drag).dispose();
+        (move clipboard).dispose();
+        (move commands).dispose();
+        (move engine).dispose();
+        (move tree).dispose();
+    }
+    pub fn deadline(self) -> Option[Instant] { return self.requests.deadline; }
+    pub fn cursor(self) -> CursorShape { return self.requests.cursor; }
+    pub fn resize_request(self) -> Option[Size] { return self.requests.resize; }
+    pub fn drop_types(self) -> DropTypes { return self.requests.accepts; }
+    pub fn drag_request(self) -> Option[(DataKind, Slice[u8])] {
+        if let Some(kind) = self.requests.dragging { return Some((kind, self.requests.drag.as_slice())); }
+        return None;
+    }
+    pub fn paste_request(self) -> Option[u64] { return self.requests.paste; }
+    pub fn clipboard(self) -> Option[Slice[u8]] {
+        if self.requests.copied { return Some(self.requests.clipboard.as_slice()); }
+        return None;
+    }
+    pub fn ime[cap E](self, visit: inout scoped fn(ImeStateReq) -> () can(E)) can(E) {
+        with_ime(self.tree, self.caret, visit);
+    }
+    pub fn animating(self) -> bool { return !self.closed && self.tree.animating; }
+    pub fn closed(self) -> bool { return self.closed; }
+    pub fn focused_id(self) -> Option[u64] {
+        let id = self.tree.focus;
+        return if id == 0u64 || self.closed { None } else { Some(id) };
+    }
+    pub fn target_bounds(self, target: Target) -> Option[Rect] { return self.bounds(target.id()); }
+    pub fn bounds(self, id: u64) -> Option[Rect] {
+        let pos = match self.tree.find(id) { Some(i) => i, None => return None };
+        let n = self.tree.nodes.as_slice()[pos];
+        if n.hidden { return None; }
+        return Some(n.bounds);
+    }
+    // A host can restore the keyboard cue after closing a separate popup
+    // without synthesizing a keystroke or moving focus to another control.
+    pub fn set_focus_visible(inout self, visible: bool) -> Result[(), UiError] {
+        ensure(!self.pending && !self.closed, UiError.Invalid);
+        if self.tree.focus != 0u64 { self.tree.set_focus(self.tree.focus, visible); }
+        return Ok(());
+    }
+    pub fn snapshot(self, title: Slice[u8]) -> Result[Snapshot, UiError] can(Alloc) {
+        let s = try build_snapshot(self.tree, title) else |e| return Err(UiError.Native);
+        return Ok(move s);
+    }
+    // Acknowledge only after the host has accepted the frame. A busy host
+    // can retry without rebuilding or losing pending damage.
+    pub fn presented(inout self) {
+        if self.pending { self.tree.presented(); self.pending = false; }
+    }
+    // Reset all UI tree, interaction, focus, hover, capture, and pending frame
+    // state while keeping TextEngine, Fonts, and glyph/shaping caches warm.
+    pub fn reset_tree(inout self) can(Alloc) {
+        self.tree.reset_interaction();
+        self.commands.clear();
+        self.requests.deadline = None;
+        self.requests.cursor = CursorShape.Default;
+        self.requests.resize = None;
+        self.requests.clipboard.clear();
+        self.requests.copied = false;
+        self.requests.paste = None;
+        self.requests.accepts = DropTypes { ..default };
+        self.requests.drag.clear();
+        self.requests.dragging = None;
+        self.caret = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        self.started = false;
+        self.closed = false;
+        self.pending = false;
+    }
+    // Measure against the same font set and cache as the next update. A
+    // pending frame still references the current generation of shaped runs.
+    pub fn text_size(inout self, request: TextRequest) -> Result[Size, UiError] can(Alloc, Ffi) {
+        ensure(!self.pending && !self.closed, UiError.Invalid);
+        let text = try self.engine.measure(request) else |e| return Err(UiError.Native);
+        return Ok(text.size);
+    }
+    pub fn frame[linear R, cap E](inout self,
+        visit: inout scoped fn(SceneFrame, inout TextEngine, Slice[u8]) -> Result[R, UiError] can(E))
+    -> Result[R, UiError] can(E) {
+        ensure(self.pending && !self.closed, UiError.Invalid);
+        let frame = SceneFrame { viewport: self.tree.viewport, scale: self.tree.scale,
+            commands: self.commands.as_slice(), damage: self.tree.damage.as_slice(), full_damage: self.tree.full_damage };
+        return visit(frame, inout self.engine, self.tree.bytes.as_slice());
+    }
+    pub fn pixels(inout self) -> Result[PixelBuffer, UiError] can(Alloc, Ffi) {
+        return self.frame::[PixelBuffer](|f, inout engine, bytes| {
+                let pixels = try render(f, inout engine, bytes) else |e| return Err(UiError.Native);
+                return Ok(move pixels);
+            });
+    }
+    pub fn update(inout self, inout state: T, events: Slice[PlatformEvent], bytes: Slice[u8], now: Instant)
+    -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        ensure(!self.closed, UiError.Invalid);
+        if let Some(previous) = self.tree.last { ensure(!now.before(previous), UiError.Invalid); }
+        for e in events { ensure(valid_event(e, bytes), UiError.Invalid); }
+        var driver = Driver::[T] { state: trust(RawPtr) { raw_mut(inout state) }, dispatch: self.dispatch,
+            host: Host.Embedded(trust(RawPtr) { raw_mut(inout self.requests) }), quit: false };
+        self.requests.copied = false;
+        self.requests.paste = None;
+        self.requests.dragging = None;
+        self.requests.resize = None;
+        if !self.started {
+            try driver.send(inout self.tree, Event.Start);
+            self.started = true;
+        }
+        var force = false;
+        for e in events {
+            if driver.quit { break; }
+            match e {
+                Resize(s, scale) => { self.size = s; self.scale = scale; },
+                PlatformEvent.TimerDue => { self.requests.deadline = None; },
+                PlatformEvent.RedrawRequested => { force = true; },
+                _ => {},
+            }
+            try handle(inout driver, inout self.tree, inout self.engine, e, bytes);
+        }
+        if !driver.quit { try driver.send(inout self.tree, Event.Poll); }
+        if driver.quit { self.closed = true; self.pending = false; return Ok(false); }
+        let arrange = force || !self.tree.is_clean() || self.tree.viewport != self.size || self.tree.scale != self.scale;
+        if arrange {
+            self.pending = false;
+            if force { self.tree.full_damage = true; }
+            self.engine.reset();
+            try layout(inout self.tree, inout self.engine, self.size, self.scale);
+        }
+        self.tree.advance(now, arrange);
+        if !arrange && self.tree.is_clean() { return Ok(self.pending); }
+        self.pending = false;
+        self.caret = try draw(self.tree, inout self.engine, inout self.commands);
+        self.pending = true;
+        return Ok(true);
+    }
+}

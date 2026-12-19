@@ -1,0 +1,175 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+
+@repr(C)
+pub struct Rect { pub x: i32 = 0, pub y: i32 = 0, pub width: u32 = 0, pub height: u32 = 0 }
+
+@repr(C)
+pub struct Point { pub x: i32 = 0, pub y: i32 = 0 }
+
+@repr(C)
+pub struct Pixel { pub output: usize, pub point: Point }
+pub fn point(x: i32, y: i32) -> Point { return Point { x: x, y: y }; }
+pub fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect { return Rect { x: x, y: y, width: w, height: h }; }
+pub fn zero() -> Rect { return Rect { ..default }; }
+pub fn low(a: u32, b: u32) -> u32 { return if a < b { a } else { b }; }
+pub fn high(a: u32, b: u32) -> u32 { return if a > b { a } else { b }; }
+pub fn smaller(a: i64, b: i64) -> i64 { return if a < b { a } else { b }; }
+pub fn larger(a: i64, b: i64) -> i64 { return if a > b { a } else { b }; }
+pub fn limit(a: i64, l: i64, h: i64) -> i64 { return larger(l, smaller(a, h)); }
+
+pub fn coord(n: i64) -> i32 { return limit(n, i32.MIN as i64, i32.MAX as i64) as i32; }
+
+pub fn distance(a: i32, b: i32) -> u64 {
+    let v = (a as i64) - (b as i64);
+    return if v < 0 { (-v) as u64 } else { v as u64 };
+}
+
+impl Rect {
+    pub fn origin(self) -> Point { return point(self.x, self.y); }
+    pub fn right(self) -> i64 { return (self.x as i64) + (self.width as i64); }
+    pub fn bottom(self) -> i64 { return (self.y as i64) + (self.height as i64); }
+    pub fn empty(self) -> bool { return self.width == 0 || self.height == 0; }
+    pub fn size(self, b: Rect) -> bool { return self.width == b.width && self.height == b.height; }
+    pub fn same(self, b: Rect) -> bool { return self.size(b) && self.x == b.x && self.y == b.y; }
+    pub fn covers(self, b: Rect) -> bool { return self.x <= b.x && self.y <= b.y && self.right() >= b.right() && self.bottom() >= b.bottom(); }
+    pub fn has(self, p: Point) -> bool { return p.x >= self.x && p.y >= self.y && (p.x as i64) < self.right() && (p.y as i64) < self.bottom(); }
+    pub fn rounded(self, p: Point) -> bool {
+        if !self.has(p) { return false; }
+        let r = low(11, low(self.width / 2, self.height / 2));
+        let x = (p.x - self.x) as u32;
+        let y = (p.y - self.y) as u32;
+        let h = low(x, self.width - 1 - x);
+        let v = low(y, self.height - 1 - y);
+        if h >= r || v >= r { return true; }
+        let dx = 2 * (r - h) - 1;
+        let dy = 2 * (r - v) - 1;
+        return dx * dx + dy * dy <= 4 * r * r;
+    }
+    pub fn shadow(self) -> Rect { return rect(saturating_sub(self.x, 4), saturating_sub(self.y, 2), saturating_add(self.width, 8), saturating_add(self.height, 8)); }
+    pub fn clip(self, b: Rect) -> Rect {
+        let x = larger(self.x as i64, b.x as i64);
+        let y = larger(self.y as i64, b.y as i64);
+        let w = smaller(self.right(), b.right()) - x;
+        let h = smaller(self.bottom(), b.bottom()) - y;
+        if w <= 0 || h <= 0 { return zero(); }
+        return rect(x as i32, y as i32, w as u32, h as u32);
+    }
+    pub fn area(self, title: u32) -> Rect {
+        if self.width == 0 || self.width > 2147483647 || self.height > 2147483647 || self.height <= 2 * title { return zero(); }
+        return rect(self.x, self.y, self.width, self.height - title);
+    }
+    pub fn constrain(self, b: Rect) -> Rect {
+        let w = low(self.width, b.width);
+        let h = low(self.height, b.height);
+        return rect(limit(b.x as i64, self.x as i64, self.right() - (w as i64)) as i32,
+            limit(b.y as i64, self.y as i64, self.bottom() - (h as i64)) as i32, w, h);
+    }
+    pub fn fit(self, b: Rect, title: u32) -> Rect {
+        if b.width == 0 || b.height <= title { return zero(); }
+        return self.area(title).constrain(b);
+    }
+}
+
+pub fn nearest(outputs: Vec[Rect], p: Point) -> Pixel {
+    var best = Pixel { output: 0, point: p };
+    var carry = true;
+    var score = u64.MAX;
+    for i in 0usize..outputs.len() {
+        let b = outputs.at[i];
+        let q = point(limit(p.x as i64, b.x as i64, b.right() - 1) as i32, limit(p.y as i64, b.y as i64, b.bottom() - 1) as i32);
+        let x = distance(p.x, q.x);
+        let y = distance(p.y, q.y);
+        // Each square fits in 64 bits. Their sum needs one carry bit.
+        let sum = x * x +% (y * y);
+        let overflow = sum < x * x;
+        if i == 0 || (!overflow && carry) || (overflow == carry && sum < score) {
+            best = Pixel { output: i, point: q };
+            score = sum;
+            carry = overflow;
+        }
+    }
+    return best;
+}
+
+pub fn monitor(outputs: Vec[Rect], b: Rect) -> usize {
+    var best = 0u64;
+    var index = 0usize;
+    for i in 0usize..outputs.len() {
+        let r = b.clip(outputs.at[i]);
+        let area = (r.width as u64) * (r.height as u64);
+        if area > best { index = i; best = area; }
+    }
+    if best == 0 { return nearest(outputs, b.origin()).output; }
+    return index;
+}
+
+// Zone codes in order are none, max, left, right, then corners in row order.
+pub fn edge(b: Rect, p: Point) -> u32 {
+    if !b.has(p) { return 0; }
+    let left = (p.x as i64) - (b.x as i64) < 18;
+    let right = !left && (p.x as i64) >= b.right() - 18;
+    if (p.y as i64) - (b.y as i64) < 18 { if left { return 4; } if right { return 5; } return 1; }
+    if (p.y as i64) >= b.bottom() - 18 { if left { return 6; } if right { return 7; } }
+    if left { return 2; } if right { return 3; } return 0;
+}
+
+pub fn tile(b: Rect, zone: u32, gap: u32) -> Option[Rect] {
+    if zone == 1 { return Some(b); }
+    if zone < 2 || zone > 7 { return None; }
+    let g = gap as i64;
+    let w = b.width as i64;
+    let h = b.height as i64;
+    let half = (w - g) / 2;
+    let mid = (h - g) / 2;
+    let right = zone == 3 || zone == 5 || zone == 7;
+    let x = if right { half + g } else { g };
+    let y = if zone >= 6 { mid + g } else { g };
+    let width = (if right { w - g } else { half }) - x;
+    let height = (if zone == 4 || zone == 5 { mid } else { h - g }) - y;
+    if width < 0 || height < 0 || x > 2147483647 || y > 2147483647 { return None; }
+    let px = checked_add(b.x, x as i32) ?? return None;
+    let py = checked_add(b.y, y as i32) ?? return None;
+    return Some(rect(px, py, width as u32, height as u32));
+}
+
+pub fn band(b: Rect, slot: u32, gap: u32) -> Option[Rect] {
+    if slot >= 3 { return None; }
+    let inner = saturating_sub(b.height, gap) as i64;
+    let start = inner * (slot as i64) / 3;
+    let end = inner * ((slot as i64) + 1) / 3;
+    let x = (b.x as i64) + (gap as i64);
+    let y = (b.y as i64) + (gap as i64) + start;
+    if x > 2147483647 || y > 2147483647 { return None; }
+    return Some(rect(x as i32, y as i32, high(1, saturating_sub(b.width, saturating_mul(gap, 2))), high(1, saturating_sub((end - start) as u32, gap))));
+}
+
+pub fn subtract(inout parts: Vec[Rect], hole: Rect) -> bool can(Alloc) {
+    var next = Vec::[Rect].new();
+    for i in 0usize..parts.len() {
+        let p = parts.at[i];
+        let hit = p.clip(hole);
+        try next.reserve(4) else |e| {
+            (move next).dispose();
+            return false;
+        };
+        if hit.empty() {
+            let _ = next.push(p); continue;
+        }
+        if hit.y > p.y {
+            let _ = next.push(rect(p.x, p.y, p.width, (hit.y - p.y) as u32));
+        }
+        if hit.bottom() < p.bottom() {
+            let _ = next.push(rect(p.x, coord(hit.bottom()), p.width, (p.bottom() - hit.bottom()) as u32));
+        }
+        if hit.x > p.x {
+            let _ = next.push(rect(p.x, hit.y, (hit.x - p.x) as u32, hit.height));
+        }
+        if hit.right() < p.right() {
+            let _ = next.push(rect(coord(hit.right()), hit.y, (p.right() - hit.right()) as u32, hit.height));
+        }
+    }
+    let old = replace(inout parts, move next);
+    (move old).dispose();
+    return true;
+}

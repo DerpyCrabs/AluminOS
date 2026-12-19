@@ -3,48 +3,51 @@
 
 use crate::{
     arch::win64::win64_fn,
+    derpl_bridge::win64_security as sec,
     win64_extended::{copy, fail, get, kernel, put, read_bytes},
     win64_runtime::cp2077 as rt,
 };
 use alloc::{vec, vec::Vec};
-use aluminos_win64::{
-    security::{self, Token, Tokens},
-    sid,
-    window::SESSION_SID,
-};
-use spin::Mutex;
+use aluminos_win64::security::{ALL, LABEL, QUERY, Token};
 
-use core::sync::atomic::{AtomicU64, Ordering};
-static LOGON_LUID: AtomicU64 = AtomicU64::new(0);
-pub(crate) fn session() -> Token {
-    let mut luid = LOGON_LUID.load(Ordering::Acquire);
-    if luid == 0 {
-        let next = crate::win64_runtime::allocate_luid();
-        luid = LOGON_LUID
-            .compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire)
-            .err()
-            .unwrap_or(next);
-    }
-    Token::session(luid)
+fn status(error: u32) -> Result<(), u32> {
+    if error == 0 { Ok(()) } else { Err(error) }
 }
-static TOKENS: Mutex<Tokens> = Mutex::new(Tokens::new());
+
+fn value(result: sec::WsecResult) -> Result<u64, u32> {
+    status(result.error)?;
+    Ok(result.value)
+}
+
+fn session_luid() -> Result<u64, u32> {
+    value(sec::session(crate::win64_runtime::allocate_luid()))
+}
+
+fn prepare_query(h: u64) -> Result<(), u32> {
+    if h == u64::MAX - 3 || h == u64::MAX - 5 {
+        session_luid()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn session() -> Token {
+    Token::session(session_luid().expect("Win64 logon session"))
+}
 
 pub(crate) fn reset() {
-    LOGON_LUID.store(0, Ordering::Release);
-    *TOKENS.lock() = Tokens::new();
-    OBJECTS.lock().clear();
+    sec::reset();
 }
 pub(crate) fn retire(pid: u32) {
-    TOKENS.lock().retire(pid);
+    sec::retire(pid);
 }
 pub(crate) fn is_token(handle: u64) -> bool {
-    (security::FIRST..security::END).contains(&handle)
+    sec::is_token(handle)
 }
 pub(crate) fn valid(handle: u64) -> bool {
-    TOKENS.lock().get(rt::pid(), handle, 0).is_ok()
+    sec::valid(rt::pid(), handle)
 }
 pub(crate) fn close(handle: u64) -> bool {
-    TOKENS.lock().close(rt::pid(), handle)
+    sec::close(rt::pid(), handle)
 }
 pub(crate) fn duplicate(
     src: u32,
@@ -53,38 +56,128 @@ pub(crate) fn duplicate(
     access: u32,
     options: u32,
 ) -> Result<u64, u32> {
-    let mut tokens = TOKENS.lock();
-    let result = dst
-        .ok_or(6u32)
-        .and_then(|dst| tokens.duplicate(src, h, dst, (options & 2 == 0).then_some(access)));
-    if options & 1 != 0 {
-        tokens.close(src, h);
-    }
-    result
+    value(sec::duplicate(
+        src,
+        h,
+        dst.unwrap_or_default(),
+        dst.is_some(),
+        access,
+        options,
+    ))
 }
 
-// Ordinary CreateProcess already installs the current session identity.
-// A different primary token must never silently receive that identity.
+// Process creation takes a value snapshot before assigning the child PID.
+fn primary_identity(pid: u32, h: u64) -> Result<Token, u32> {
+    let query = |class| sec::collect_bytes(|out| sec::query_information(pid, h, class, 1, out));
+    let mut token = session();
+    token.restricted = query(21)?[0] != 0;
+    token.integrity = value(sec::integrity_rid(&query(25)?[16..]))? as u32;
+    token.dacl = query(6)?.split_off(8);
+    let user = query(1)?;
+    if user[8] & 16 != 0 {
+        token.denied.push(user[16..].to_vec());
+    }
+    for class in [2, 11] {
+        let data = query(class)?;
+        let count = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+        let mut ids = &data[8 + 16 * count..];
+        for entry in data[8..8 + 16 * count].chunks_exact(16) {
+            let (sid, rest) = ids.split_at(8 + 4 * usize::from(ids[1]));
+            ids = rest;
+            if class == 11 {
+                token.restricting.push(sid.to_vec());
+            } else if entry[8] & 16 != 0 {
+                token.denied.push(sid.to_vec());
+            }
+        }
+    }
+    Ok(token)
+}
+
 pub(crate) fn check_primary(h: u64, startup: u64, api: &str) -> Result<Option<Token>, u32> {
     if h == 0 {
         return Ok(None);
     }
     let pid = rt::pid();
-    let token = TOKENS.lock().primary(pid, h).cloned();
-    let result = token.and_then(|token| {
-            let same = Tokens::same_identity(&token, session());
-            if crate::browser_guest::wait_tracing::enabled() {
-                let desktop = startup.checked_add(16).filter(|_| startup != 0)
-                    .and_then(get::<u64>).is_some_and(|p| p != 0);
-                crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-primary pid={pid} same={same} restricted={} integrity={:#x} denied={} restricting={} desktop={desktop}",
-                    token.restricted, token.integrity, token.denied.len(), token.restricting.len()));
+    let result = match value(sec::primary(pid, h)) {
+        Ok(0) => Ok(None),
+        Ok(_) => primary_identity(pid, h).map(Some),
+        Err(code) => Err(code),
+    };
+    if crate::browser_guest::wait_tracing::enabled() {
+        let same = matches!(result, Ok(None));
+        let log = |token: &Token| {
+            let desktop = startup
+                .checked_add(16)
+                .filter(|_| startup != 0)
+                .and_then(get::<u64>)
+                .is_some_and(|p| p != 0);
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-primary pid={pid} same={same} restricted={} integrity={:#x} denied={} restricting={} desktop={desktop}",
+                token.restricted,
+                token.integrity,
+                token.denied.len(),
+                token.restricting.len()
+            ));
+        };
+        match &result {
+            Ok(Some(token)) => log(token),
+            Ok(None) => log(&session()),
+            Err(50) => {
+                if let Ok(token) = primary_identity(pid, h) {
+                    log(&token);
+                }
             }
-            if same {Ok(None)} else if token.restricted {Ok(Some(token))} else {Err(50)}
-        });
+            Err(_) => (),
+        }
+    }
     if let Err(code) = result {
         crate::win64_extended::trace_api_error("advapi32.dll", api, 0, code);
     }
+    result
+}
+
+fn slices(ids: &[Vec<u8>]) -> Vec<&[u8]> {
+    ids.iter().map(Vec::as_slice).collect()
+}
+
+// The child record first supplies its PID when the broker resolves the process.
+// PID zero keeps temporary handles outside the guest handle namespace.
+fn process_id(pid: u32, process: u64) -> Result<u32, u32> {
+    let (target, identity) = crate::win64_multiprocess::process_identity(pid, process)?;
+    if !identity.restricted {
+        return Ok(target);
+    }
+    let current = value(sec::open_process_token(0, target, QUERY))?;
+    let mut restricted = [0; 4];
+    let query = sec::query_information(0, current, 21, 1, &mut restricted);
+    sec::close(0, current);
+    status(query.error)?;
+    if restricted[0] != 0 {
+        return Ok(target);
+    }
+    let base = value(sec::open_process_token(0, 0, ALL))?;
+    let token = sec::restrict(
+        0,
+        base,
+        0,
+        &slices(&identity.denied),
+        0,
+        0,
+        &slices(&identity.restricting),
+    );
+    sec::close(0, base);
+    let h = value(token)?;
+    let result = (|| {
+        let label = sec::collect_bytes(|out| sec::integrity_sid(identity.integrity, out))?;
+        status(sec::set_information(0, h, 25, 16, &label))?;
+        status(sec::set_information(0, h, 6, 8, &identity.dacl))?;
+        match sec::install_primary(0, h, target) {
+            0 | 87 => Ok(target), // Another lookup may have installed this PID.
+            error => Err(error),
+        }
+    })();
+    sec::close(0, h);
     result
 }
 
@@ -96,16 +189,12 @@ fn trace(op: &str, class: u32, error: u32) {
         ));
     }
 }
-fn handle_result(
-    out: u64,
-    op: &str,
-    make: impl FnOnce(&mut Tokens, u32) -> Result<u64, u32>,
-) -> u32 {
+fn handle_result(out: u64, op: &str, make: impl FnOnce(u32) -> Result<u64, u32>) -> u32 {
     if out == 0 {
         return fail(87);
     }
     let result = kernel(|_| {
-        let result = make(&mut TOKENS.lock(), rt::pid());
+        let result = make(rt::pid());
         if result.is_err() || op == "restrict" {
             trace(op, 0, result.as_ref().err().copied().unwrap_or(0));
         }
@@ -126,7 +215,7 @@ pub(crate) fn read_sid(ptr: u64) -> Result<Vec<u8>, u32> {
     }
     let count = get::<u8>(ptr + 1).filter(|n| *n <= 15).ok_or(1337u32)?;
     let mut bytes = vec![0; 8 + 4 * usize::from(count)];
-    if !read_bytes(ptr, &mut bytes) || !sid::valid(&bytes) {
+    if !read_bytes(ptr, &mut bytes) || !sec::valid_sid(&bytes) {
         return Err(1337);
     }
     Ok(bytes)
@@ -153,134 +242,92 @@ pub(crate) fn read_acl(ptr: u64) -> Result<Vec<u8>, u32> {
     if !read_bytes(ptr, &mut acl) {
         return Err(1336);
     }
+    status(sec::entries(&acl).error)?;
     Ok(acl)
 }
 fn add(prt: u64, revision: u32, index: u32, extra: &[u8]) -> Result<(), u32> {
     let mut acl = read_acl(prt)?;
-    security::insert_aces(&mut acl, revision, index, extra)?;
+    status(sec::insert_aces(&mut acl, revision, index, extra).error)?;
     copy(prt, &acl);
     Ok(())
 }
-fn add_sid_ace(acl: u64, revision: u32, flags: u32, mask: u32, ptr: u64, kind: u8) -> u32 {
+fn add_sid_ace(acl: u64, revision: u32, flags: u32, mask: u32, ptr: u64, kind: u32) -> u32 {
     kernel(|_| {
-        let flags = u8::try_from(flags).map_err(|_| 87u32)?;
-        let bytes = security::ace(kind, flags, mask, &read_sid(ptr)?)?;
+        if flags > 255 {
+            return Err(87);
+        }
+        let sid = read_sid(ptr)?;
+        let bytes = sec::collect_bytes(|out| sec::ace(kind, flags, mask, &sid, out))?;
         add(acl, revision, u32::MAX, &bytes)
     })
     .map(|_| 1)
     .unwrap_or_else(fail)
 }
 
-fn snapshot(h: u64) -> Result<Token, u32> {
-    if h == (-4i64 as u64) || h == (-6i64 as u64) {
-        return Ok(session());
-    }
-    TOKENS.lock().get(rt::pid(), h, security::QUERY).cloned()
+fn query_access(pid: u32, h: u64) -> Result<(), u32> {
+    status(sec::query_information(pid, h, 8, 1, &mut [0; 4]).error)
 }
 
-fn token_information(
-    token: &Token,
-    class: u32,
-    buf: u64,
-    len: u32,
-    returned: u64,
-) -> Result<(), u32> {
+fn token_information(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Result<(), u32> {
+    let pid = rt::pid();
+    prepare_query(h)?;
     if returned == 0 {
+        query_access(pid, h)?;
         return Err(87);
     }
-    let required = |bytes: usize| {
-        put(returned, bytes as u32);
-        if buf == 0 || (len as usize) < bytes {
-            Err(122u32)
-        } else if buf.checked_add(bytes as u64).is_none() {
-            Err(87)
-        } else {
-            Ok(())
-        }
-    };
-    let scalar = |value: u32| {
-        required(4)?;
-        put(buf, value);
-        Ok(())
-    };
-    match class {
-        1 | 4 | 5 | 25 => {
-            let offset = if matches!(class, 1 | 25) { 16 } else { 8 };
-            required(offset + 12)?;
-            let addr = buf + offset as u64;
-            put(buf, addr);
-            if class == 25 {
-                put(buf + 8, 0x60u64);
-                copy(addr, &[1u8, 1, 0, 0, 0, 0, 0, 16]);
-                put(addr + 8, token.integrity);
-            } else {
-                if class == 1 {
-                    put(
-                        buf + 8,
-                        if token.denied.iter().any(|g| g == &SESSION_SID) {
-                            16u64
-                        } else {
-                            0
-                        },
-                    );
-                }
-                copy(addr, &SESSION_SID);
-            }
-            Ok(())
-        }
-        2 | 11 | 28 => {
-            let list = match class {
-                2 => token.groups.as_slice(),
-                28 => core::slice::from_ref(token.logon_sid()),
-                _ => token.restricting.as_slice(),
-            };
-            let offset = 8 + 16 * list.len();
-            required(offset + list.iter().map(Vec::len).sum::<usize>())?;
-            put(buf, list.len() as u64);
-            let mut addr = buf + offset as u64;
-            for (i, id) in list.iter().enumerate() {
-                let entry = buf + 8 + 16 * i as u64;
-                put(entry, addr);
-                let mut attrs: u32 = if class == 11 {
-                    0
-                } else if token.denied.contains(id) {
-                    16
-                } else {
-                    7
-                };
-                if class != 11 && id == token.logon_sid() {
-                    attrs |= 0xc0000000;
-                }
-                put(entry + 8, u64::from(attrs));
-                copy(addr, id);
-                addr += id.len() as u64;
-            }
-            Ok(())
-        }
-        3 => scalar(0),
-        6 => {
-            required(8 + token.dacl.len())?;
-            put(buf, buf + 8);
-            copy(buf + 8, &token.dacl);
-            Ok(())
-        }
-        8 => scalar(token.kind),
-        9 if token.kind == 2 => scalar(token.level),
-        9 => Err(1349),
-        12 => scalar(1),
-        18 => scalar(1),
-        20 | 23 | 24 | 26 | 29 => scalar(0),
-        21 | 40 => scalar(u32::from(token.restricted)),
-        31 => {
-            required(8)?;
-            put(buf, 0u64);
-            Ok(())
-        }
-        _ => {
-            put(returned, 0u32);
-            Err(50)
-        }
+    let query = |out: &mut [u8]| sec::query_information(pid, h, class, buf, out);
+    let mut small = [0; 160];
+    let capacity = small.len().min(len as usize);
+    let mut result = query(&mut small[..capacity]);
+    let mut bytes = &small[..];
+    let mut large = Vec::new();
+    if result.error == 122 && buf != 0 && result.value <= u64::from(len) {
+        let size = result.value as usize;
+        large.try_reserve_exact(size).map_err(|_| 8u32)?;
+        large.resize(size, 0);
+        result = query(&mut large);
+        bytes = &large;
     }
+    if result.value != 0 || result.error == 50 {
+        put(returned, result.value as u32);
+    }
+    let written = value(result)?;
+    copy(buf, &bytes[..written as usize]);
+    Ok(())
+}
+
+fn set_information(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
+    let pid = rt::pid();
+    // Check handle rights and mutability before reading the guest wrapper.
+    let code = sec::set_information(pid, h, class, 0, &[]);
+    if code != 122 {
+        return status(code);
+    }
+    let data = match class {
+        6 if len >= 8 => read_acl(get::<u64>(buf).ok_or(87u32)?)?,
+        25 if len >= 16 => read_sid(get::<u64>(buf).ok_or(1337u32)?)?,
+        _ => return Err(122),
+    };
+    status(sec::set_information(pid, h, class, len, &data))
+}
+
+fn descriptor_acl(sd: u64, index: u64) -> Result<Option<Vec<u8>>, u32> {
+    let mut acl = 0u64;
+    let mut present = 0u32;
+    let mut defaulted = 0u32;
+    if crate::win64_sysapi::descriptor_part(
+        sd,
+        index,
+        &raw mut present as u64,
+        &raw mut acl as u64,
+        &raw mut defaulted as u64,
+    ) == 0
+    {
+        return Err(1338);
+    }
+    (present != 0 && acl != 0)
+        .then(|| read_acl(acl))
+        .transpose()
 }
 
 pub(crate) fn merge_acl(count: u32, list: u64, old: u64, out: u64) -> u32 {
@@ -293,6 +340,7 @@ pub(crate) fn merge_acl(count: u32, list: u64, old: u64, out: u64) -> u32 {
     }
     let result = kernel(|_| {
         let acl = if old != 0 { Some(read_acl(old)?) } else { None };
+        let mut principals = Vec::new();
         let mut changes = Vec::new();
         for i in 0..u64::from(count) {
             let p = list + 48 * i;
@@ -303,16 +351,22 @@ pub(crate) fn merge_acl(count: u32, list: u64, old: u64, out: u64) -> u32 {
             {
                 return Err(50u32);
             }
-            let principal = read_sid(get::<u64>(trustee + 24).ok_or(87u32)?)?;
-            let flags = u8::try_from(get::<u32>(p + 8).ok_or(87u32)?).map_err(|_| 87u32)?;
-            changes.push((
-                get::<u32>(p + 4).ok_or(87u32)?,
-                get::<u32>(p).ok_or(87u32)?,
+            principals.push(read_sid(get::<u64>(trustee + 24).ok_or(87u32)?)?);
+            let flags = get::<u32>(p + 8).ok_or(87u32)?;
+            if flags > 255 {
+                return Err(87);
+            }
+            changes.push(sec::Change {
+                mode: get::<u32>(p + 4).ok_or(87u32)?,
+                mask: get::<u32>(p).ok_or(87u32)?,
                 flags,
-                principal,
-            ));
+                ..Default::default()
+            });
         }
-        security::merge_acl(acl.as_deref(), &changes)
+        for (change, sid) in changes.iter_mut().zip(&principals) {
+            change.principal = sid;
+        }
+        sec::collect_bytes(|out| sec::merge_acl(acl.as_deref(), &changes, out))
     });
     let bytes = match result {
         Ok(bytes) => bytes,
@@ -332,44 +386,38 @@ pub(crate) fn merge_acl(count: u32, list: u64, old: u64, out: u64) -> u32 {
 
 win64_fn! {
 pub(crate) fn OpenProcessToken(process:u64,access:u32,out:u64)->u32 {
-    handle_result(out,"open",|tokens,pid|{
+    handle_result(out,"open",|pid|{
         crate::browser_guest::wait_tracing::win64_event(format_args!(
             "process-token current={} access={access:#x}", process == u64::MAX));
-        let (target, identity) = crate::win64_multiprocess::process_identity(pid, process)?;
-        tokens.query_process(pid, target, access, identity)
+        let target = process_id(pid, process)?;
+        value(sec::open_process_token(pid, target, access))
     })
 }
 
 pub(crate) fn DuplicateTokenEx(existing:u64,access:u32,attrs:u64,level:u32,kind:u32,out:u64)->u32 {
     if attrs!=0{return fail(50);}
     if !matches!(kind,1|2) || level>3{return fail(87);}
-    handle_result(out,"duplicate",|tokens,pid|{
-        tokens.derive(pid,existing,access,|old|{
-            if old.kind==2 && (level>old.level || (kind==1&&old.level<2)) {return Err(1346);}
-            let mut token=old.clone();
-            token.kind=kind;
-            token.level=level;
-            Ok(token)
-        })
+    handle_result(out,"duplicate",|pid|{
+        value(sec::duplicate_token(pid,existing,access,attrs,level,kind))
     })
 }
 pub(crate) fn DuplicateToken(existing:u64,level:u32,out:u64)->u32 {
-    DuplicateTokenEx(existing,security::QUERY|4,0,level,2,out)
+    DuplicateTokenEx(existing,QUERY|4,0,level,2,out)
 }
 
 pub(crate) fn CreateRestrictedToken(existing:u64,flags:u32,disable_cnt:u32,disable:u64,
     delete_cnt:u32,delete:u64,restrict_cnt:u32,restrict:u64,out:u64)->u32 {
     if delete_cnt!=0 && delete==0{return fail(87);}
-    handle_result(out,"restrict",|tokens,pid|{
+    handle_result(out,"restrict",|pid|{
         let disabled=sid_list(disable,disable_cnt)?;
         let restricting=sid_list(restrict,restrict_cnt)?;
-        tokens.derive(pid,existing,0,|t|t.restrict(flags,disabled,restricting))
+        value(sec::restrict(pid,existing,flags,&slices(&disabled),delete_cnt,delete,&slices(&restricting)))
     })
 }
 
 pub(crate) fn GetTokenInformation(h:u64,class:u32,buf:u64,len:u32,returned:u64)->u32{
     kernel(|_|{
-        let result=snapshot(h).and_then(|t|token_information(&t,class,buf,len,returned));
+        let result=token_information(h,class,buf,len,returned);
         if let Err(e)=result {trace("query",class,e);}
         result
     }).map(|_|1).unwrap_or_else(fail)
@@ -377,20 +425,7 @@ pub(crate) fn GetTokenInformation(h:u64,class:u32,buf:u64,len:u32,returned:u64)-
 pub(crate) fn SetTokenInformation(h:u64,class:u32,buf:u64,len:u32)->u32{
     if buf==0{return fail(87);}
     kernel(|_|{
-        let result=(||{
-            let mut tokens=TOKENS.lock();
-            let token=tokens.adjust(rt::pid(),h)?;
-            match class {
-                6 if len>=8=>token.set_dacl(read_acl(get::<u64>(buf).ok_or(87u32)?)?),
-                25 if len>=16=>{
-                    let id=read_sid(get::<u64>(buf).ok_or(1337u32)?)?;
-                    if id.len()!=12 || id[..8]!=[1,1,0,0,0,0,0,16]{return Err(1337);}
-                    token.lower_integrity(u32::from_le_bytes(id[8..].try_into().unwrap()))
-                }
-                6|25=>Err(122),
-                _=>Err(50),
-            }
-        })();
+        let result=set_information(h,class,buf,len);
         trace("set",class,result.as_ref().err().copied().unwrap_or(0));
         result
     }).map(|_|1).unwrap_or_else(fail)
@@ -401,9 +436,9 @@ pub(crate) fn CheckTokenMembership(h:u64,ptr:u64,out:u64)->u32{
     put(out,0u32);
     kernel(|_|{
         let principal=read_sid(ptr)?;
-        let token=if h==0{session()}else{snapshot(h)?};
-        if h!=0 && token.kind!=2{return Err(1309);}
-        put(out,u32::from(token.member(&principal)));
+        if h==0 { session_luid()?; } else { prepare_query(h)?; }
+        let member=value(sec::check_membership(rt::pid(),h,&principal))?;
+        put(out,member as u32);
         Ok(1)
     }).unwrap_or_else(fail)
 }
@@ -416,17 +451,19 @@ pub(crate) fn AccessCheck(sd:u64,h:u64,desired:u32,mapping:u64,privileges:u64,pr
     if privileges==0||len<8{return fail(122);}
     put(privileges,0u64);
     kernel(|_|{
-        let mut dacl=0u64;
-        let mut present=0u32;
-        let mut defaulted=0u32;
-        if crate::win64_sysapi::descriptor_part(sd,3,&raw mut present as u64,&raw mut dacl as u64,&raw mut defaulted as u64)==0{return Err(1338);}
-        // This subset handles explicit discretionary lists only.
-        if present==0 || dacl==0 || get::<u16>(sd+2).is_some_and(|c|c&16!=0){return Err(50);}
-        let token=snapshot(h)?;
-        let generic=get::<[u32;4]>(mapping).ok_or(87u32)?;
-        let allowed=token.check(&read_acl(dacl)?,desired,generic)?;
-        put(status,u32::from(allowed));
-        if allowed{put(granted,desired);}else{rt::error(5);}
+        let dacl=descriptor_acl(sd,3)?.ok_or(50u32)?;
+        let sacl=descriptor_acl(sd,2)?;
+        let pid=rt::pid();
+        prepare_query(h)?;
+        // A missing TOKEN_QUERY fails the call. A DACL denial sets AccessStatus.
+        query_access(pid,h)?;
+        let [read,write,execute,all]=get::<[u32;4]>(mapping).ok_or(87u32)?;
+        let generic=sec::WsecMapping{read,write,execute,all};
+        match value(sec::access_check(pid,h,Some(&dacl),sacl.as_deref(),desired,generic)) {
+            Ok(mask)=>{put(status,1u32);put(granted,mask as u32);}
+            Err(5)=>rt::error(5),
+            Err(code)=>return Err(code),
+        }
         Ok(1)
     }).unwrap_or_else(fail)
 }
@@ -450,117 +487,66 @@ pub(crate) fn AddMandatoryAce(acl:u64,rev:u32,flags:u32,mask:u32,principal:u64)-
 }
 }
 
-// Win64 session metadata shared by the broker and child processes.
-use alloc::{collections::BTreeMap, string::String};
-
-#[derive(PartialOrd, Ord, PartialEq, Eq)]
-enum Object {
-    File(String),
-    Named(String),
-    Process(u32),
-    Thread(u32),
-    Token(u64),
-    Handle(u64),
-    Sync(u64),
-}
-static OBJECTS: Mutex<BTreeMap<Object, security::ObjectSecurity>> = Mutex::new(BTreeMap::new());
-
-fn resolve(target: Target, ty: u32) -> Result<(Object, bool), u32> {
+fn resolve<'a>(target: Target, ty: u32, name_buf: &'a mut Vec<u8>) -> Result<sec::Object<'a>, u32> {
     let (raw, dir) = match target {
         Target::Name(name) => {
             let raw = crate::win64_extended::wide(name)
                 .filter(|n| !n.is_empty())
                 .ok_or(87u32)?;
             if ty == 6 {
-                return Ok((Object::Named(raw), false));
+                *name_buf = raw.into_bytes();
+                return Ok(sec::Object {
+                    kind: sec::WSEC_NAMED,
+                    name: name_buf,
+                    ..Default::default()
+                });
             }
             let (attrs, _) = rt::file_metadata(&raw).ok_or(2u32)?;
             (raw, attrs & 16 != 0)
         }
         Target::Handle(h, sync) if ty == 6 => {
             use crate::win64_multiprocess as mp;
-            let key = if h == u64::MAX {
-                Object::Process(rt::pid())
+            let (kind, id) = if h == u64::MAX {
+                (sec::WSEC_PROCESS, u64::from(rt::pid()))
             } else if h == u64::MAX - 1 {
-                Object::Thread(rt::tid())
+                (sec::WSEC_THREAD, u64::from(rt::tid()))
             } else if let Some(pid) = mp::process_handle_pid(h) {
-                Object::Process(pid)
+                (sec::WSEC_PROCESS, u64::from(pid))
             } else if is_token(h) {
-                Object::Token(TOKENS.lock().object_id(rt::pid(), h)?)
+                (sec::WSEC_TOKEN, value(sec::object_id(rt::pid(), h))?)
             } else if let Some(tid) = rt::thread_id_for_handle(h) {
-                Object::Thread(tid)
+                (sec::WSEC_THREAD, u64::from(tid))
             } else if let Some(id) = sync {
-                Object::Sync(id)
+                (sec::WSEC_SYNC, id)
             } else if rt::object_basic_info(h).is_some()
                 || crate::win64_jobs::valid(h)
                 || mp::is_named_pipe_handle(h)
                 || crate::win64_sysinfo_fs::is_pipe_handle(h)
                 || crate::win64_sync_once::is_iocp_handle(h)
             {
-                Object::Handle(h)
+                (sec::WSEC_HANDLE, h)
             } else {
                 return Err(6);
             };
-            return Ok((key, false));
+            return Ok(sec::Object {
+                kind,
+                id,
+                ..Default::default()
+            });
         }
         Target::Handle(h, _) => {
             let (path, attrs, _) = rt::file_handle_info(h).ok_or(6u32)?;
             (path, attrs & 16 != 0)
         }
     };
-    let raw = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\??\"))
-        .unwrap_or(&raw);
-    let path = raw
-        .get(2..)
-        .filter(|_| raw.as_bytes()[1] == b':')
-        .unwrap_or(raw);
     let cwd = rt::current_dir();
-    let prefix = if path.starts_with(['/', '\\']) {
-        ""
-    } else {
-        cwd.strip_prefix("C:").unwrap_or(&cwd)
-    };
-    let mut parts = Vec::new();
-    for piece in prefix.split(['/', '\\']).chain(path.split(['/', '\\'])) {
-        match piece {
-            "" | "." => (),
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(piece),
-        }
-    }
-    Ok((Object::File(parts.join("/").to_ascii_lowercase()), dir))
-}
-
-fn file_dacl(path: &str, directory: bool) -> Result<Vec<u8>, u32> {
-    let table = OBJECTS.lock();
-    let mut current = path;
-    let mut levels = 0;
-    loop {
-        if let Some(parent) = table
-            .get(&Object::File(String::from(current)))
-            .and_then(|o| o.dacl.as_ref())
-        {
-            let mut acl = parent.clone();
-            drop(table);
-            for depth in (0..levels).rev() {
-                let Some(next) = security::inherit_dacl(&acl, depth != 0 || directory)? else {
-                    return Ok(session().dacl);
-                };
-                acl = next;
-            }
-            return Ok(acl);
-        }
-        if current.is_empty() {
-            break;
-        }
-        current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
-        levels += 1;
-    }
-    Ok(session().dacl)
+    *name_buf = sec::collect_bytes(|out| sec::file_key(raw.as_bytes(), cwd.as_bytes(), out))?;
+    Ok(sec::Object {
+        kind: sec::WSEC_FILE,
+        directory: dir,
+        name: name_buf,
+        id: 0,
+    })
 }
 
 win64_fn! {
@@ -568,7 +554,10 @@ pub(crate) fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text:u64, rev
     if !put(out,0u64) { return fail(87); }
     put(size,0u32);
     if rev!=1 { return fail(1305); }
-    let parsed = kernel(|_| security::parse_descriptor(&crate::win64_extended::wide(text).ok_or(87u32)?));
+    let parsed = kernel(|_| {
+        let text=crate::win64_extended::wide(text).ok_or(87u32)?;
+        sec::collect_bytes(|out| sec::parse_descriptor(text.as_bytes(),rev,out))
+    });
     let bytes = match parsed { Ok(bytes)=>bytes, Err(e)=>return fail(e) };
     let base = rt::alloc(bytes.len(),false);
     if base==0 { return fail(8); }
@@ -608,17 +597,11 @@ pub(crate) fn get_security(
         return 87;
     }
     let result = kernel(|_| {
-        security::validate_fields(ty, fields, false)?;
-        let (key, dir) = resolve(target, ty)?;
-        let object = OBJECTS.lock().get(&key).cloned().unwrap_or_default();
-        let inherited = if fields & 4 == 0 || object.dacl.is_some() {
-            Vec::new()
-        } else if let Object::File(path) = key {
-            file_dacl(&path, dir)?
-        } else {
-            session().dacl
-        };
-        object.descriptor(ty, fields, &inherited)
+        status(sec::validate_fields(ty, fields, false))?;
+        let mut name = Vec::new();
+        let key = resolve(target, ty, &mut name)?;
+        session_luid()?;
+        sec::collect_bytes(|out| sec::get_security(key, ty, fields, out))
     });
     let bytes = match result {
         Ok(bytes) => bytes,
@@ -649,31 +632,24 @@ pub(crate) fn set_security(
     sacl: u64,
 ) -> u32 {
     kernel(|_| {
-        security::validate_fields(ty, fields, true)?;
-        let (key, _) = resolve(target, ty)?;
-        let (_, identity) = crate::win64_multiprocess::process_identity(rt::pid(), u64::MAX)?;
-        if identity.restricted || identity.integrity < 0x2000 || !identity.member(&SESSION_SID) {
-            return Err(5u32);
-        }
-        let parts = [
-            (fields & 1 != 0).then(|| read_sid(owner)).transpose()?,
-            (fields & 2 != 0).then(|| read_sid(group)).transpose()?,
-            (fields & security::LABEL != 0)
-                .then(|| read_acl(sacl))
-                .transpose()?,
-            (fields & 4 != 0).then(|| read_acl(dacl)).transpose()?,
-        ];
-        let mut objects = OBJECTS.lock();
-        let mut object = objects.get(&key).cloned().unwrap_or_default();
-        object.update(ty, fields, parts)?;
-        let changed = match &key {
-            Object::File(path) => Some(alloc::format!("/{path}")),
-            _ => None,
+        status(sec::validate_fields(ty, fields, true))?;
+        let mut name = Vec::new();
+        let key = resolve(target, ty, &mut name)?;
+        let pid = process_id(rt::pid(), u64::MAX)?;
+        let owner = (fields & 1 != 0).then(|| read_sid(owner)).transpose()?;
+        let group = (fields & 2 != 0).then(|| read_sid(group)).transpose()?;
+        let sacl = (fields & LABEL != 0).then(|| read_acl(sacl)).transpose()?;
+        let dacl = (fields & 4 != 0).then(|| read_acl(dacl)).transpose()?;
+        let parts = sec::Parts {
+            owner: owner.as_deref(),
+            group: group.as_deref(),
+            sacl: sacl.as_deref(),
+            dacl: dacl.as_deref(),
         };
-        objects.insert(key, object);
-        drop(objects);
-        if let Some(path) = changed {
-            crate::win64_sysinfo_fs::notify_directory_change(&path, 3, 0x100);
+        status(sec::set_security(pid, key, ty, fields, parts))?;
+        if key.kind == sec::WSEC_FILE {
+            let path = core::str::from_utf8(key.name).map_err(|_| 87u32)?;
+            crate::win64_sysinfo_fs::notify_directory_change(&alloc::format!("/{path}"), 3, 0x100);
         }
         Ok(())
     })

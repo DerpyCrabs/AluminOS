@@ -1,0 +1,6 @@
+import state.{ Graph };
+
+// DL3102
+fn duplicate(own graph: Graph) -> (Graph, Graph) {
+    return (move graph, move graph);
+}

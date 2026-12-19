@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
 """Execute actual mlibc stream methods with an in-memory I/O backend on a runner.
-
-This covers stream buffering, not libc locking or native syscall dispatch;
-the real vkQuake VM exercises those boundaries.
 """
 import argparse
 import json

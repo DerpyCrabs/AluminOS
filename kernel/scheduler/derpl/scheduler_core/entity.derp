@@ -1,0 +1,125 @@
+import std.core.int128.{ U128 };
+import pelt.{ ScUtil, estimate, clamp, fork_util };
+
+pub const CRITICAL: u8 = 0u8;
+pub const FAIR: u8 = 1u8;
+pub const IDLE: u8 = 2u8;
+pub const MIGRATABLE: u8 = 1u8;
+pub const BOOSTED: u8 = 2u8;
+pub const MISFIT: u8 = 4u8;
+pub const DEFAULT_SLICE: u32 = 3000000u32;
+pub const BOOST_SLICE: u32 = 750000u32;
+pub const BATCH_SLICE: u32 = 6000000u32;
+pub const SOLO_SLICE: u64 = 250000000u64;
+
+@repr(C)
+pub struct ScEntity {
+    pub vruntime: u64 = 0u64, pub deadline: u64 = 0u64, pub vlag: i64 = 0i64,
+    pub weight: u32 = 1024u32, pub inv_weight: u32 = 4194304u32,
+    pub slice_ns: u32 = DEFAULT_SLICE, pub base_slice_ns: u32 = DEFAULT_SLICE,
+    pub class_id: u8 = FAIR, pub flags: u8 = 0u8, pub last_cpu: u8 = 0u8, pub lifecycle_home: u8 = 0u8,
+    pub migrate_disable: u16 = 0u16, pub boost_floor: u16 = 0u16,
+    pub util: ScUtil, pub allowed: u64 = 0u64, pub last_ran_ns: u64 = 0u64, pub boost_until_ns: u64 = 0u64,
+}
+
+pub fn bit(cpu: usize) -> u64
+ensures(cpu < 64 || result == 0u64) {
+    if cpu >= 64 { return 0u64; }
+    return 1u64 << (cpu as u32);
+}
+
+pub fn new_entity(home: usize, mobile: bool, affinity: u64, now: u64) -> ScEntity
+ensures(result.lifecycle_home < 64 && result.last_cpu == result.lifecycle_home)
+ensures(result.class_id == FAIR && result.slice_ns == DEFAULT_SLICE && result.util.util_avg == 512) {
+    let cpu = if home < 64 { home as u8 } else { 0u8 };
+    return ScEntity { last_cpu: cpu, lifecycle_home: cpu, flags: if mobile { MIGRATABLE } else { 0u8 },
+        allowed: if mobile { affinity } else { bit(affinity as usize) }, util: fork_util(512, now), ..default };
+}
+
+static WEIGHT: [u32; 40] = [
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
+    1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
+    110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+];
+static INVERSE: [u32; 40] = [
+    48388, 59856, 76040, 92818, 118348, 147320, 184698, 229616, 287308, 360437,
+    449829, 563644, 704093, 875809, 1099582, 1376151, 1717300, 2157191, 2708050, 3363326,
+    4194304, 5237765, 6557202, 8165337, 10153587, 12820798, 15790321, 19976592, 24970740, 31350126,
+    39045157, 49367440, 61356676, 76695844, 95443717, 119304647, 148102320, 186737708, 238609294, 286331153,
+];
+
+pub fn class_of(c: u8) -> u8
+ensures(result <= IDLE) {
+    return if c == CRITICAL || c == IDLE { c } else { FAIR };
+}
+
+@repr(C)
+pub struct ScPriority { pub class_id: u8, pub nice: i8 }
+
+pub fn win32(prio: i32) -> ScPriority
+ensures((result.class_id == CRITICAL) == (prio >= 15))
+ensures((result.class_id == IDLE) == (prio < -2)) {
+    if prio >= 15 { return ScPriority { class_id: CRITICAL, nice: -20 }; }
+    if prio < -2 { return ScPriority { class_id: IDLE, nice: 19 }; }
+    if prio >= 2 { return ScPriority { class_id: FAIR, nice: -10 }; }
+    return ScPriority { class_id: FAIR, nice: (-5 * prio) as i8 };
+}
+
+pub fn priority(e: ScEntity, p: ScPriority) -> ScEntity
+ensures(result.class_id <= IDLE && result.vruntime == e.vruntime)
+ensures(result.class_id != IDLE || result.weight == 3) {
+    var t = e;
+    t.class_id = class_of(p.class_id);
+    if t.class_id == IDLE {
+        t.weight = 3;
+        t.inv_weight = 1431655765;
+    } else {
+        let n = if t.class_id == CRITICAL || p.nice < -20 { -20i32 } else { if p.nice > 19 { 19i32 } else { p.nice as i32 } };
+        let i = (n + 20) as usize;
+        t.weight = WEIGHT[i];
+        t.inv_weight = INVERSE[i];
+    }
+    return t;
+}
+
+pub fn delta(ns: u64, weight: u32, inverse: u32) -> u64
+ensures(weight != 1024 || result == ns) {
+    if weight == 1024 { return ns; }
+    return U128.mul_u64(ns, inverse as u64).shr(22).lo;
+}
+
+pub fn vslice(e: ScEntity) -> u64 { return delta(e.slice_ns as u64, e.weight, e.inv_weight); }
+pub fn mobile(e: ScEntity) -> bool { return (e.flags & MIGRATABLE) != 0 && e.migrate_disable == 0; }
+pub fn boosted(e: ScEntity, now: u64) -> bool { return e.boost_until_ns > now && e.boost_floor > 0; }
+pub fn hot(e: ScEntity, now: u64) -> bool { return e.last_ran_ns != 0 && saturating_sub(now, e.last_ran_ns) < 500000; }
+
+pub fn effective(e: ScEntity, now: u64) -> u16
+ensures(result >= e.util.util_avg && result >= e.util.ewma_dequeue) {
+    let base = estimate(e.util);
+    return if e.boost_until_ns > now && e.boost_floor > base { e.boost_floor } else { base };
+}
+
+pub fn boost(e: ScEntity, floor: u16, duration: u64, now: u64) -> ScEntity
+ensures(result.boost_floor >= e.boost_floor && result.boost_until_ns >= e.boost_until_ns && result.slice_ns == BOOST_SLICE) {
+    var t = e;
+    let f = clamp(floor as u32);
+    let end = saturating_add(now, duration);
+    if f > t.boost_floor { t.boost_floor = f; }
+    if end > t.boost_until_ns { t.boost_until_ns = end; }
+    t.slice_ns = BOOST_SLICE;
+    t.flags = t.flags | BOOSTED;
+    return t;
+}
+
+pub fn refresh(e: ScEntity, now: u64) -> ScEntity
+ensures(e.boost_until_ns > now || (result.boost_floor == 0 && result.slice_ns == e.base_slice_ns)) {
+    var t = e;
+    if e.boost_until_ns <= now {
+        t.boost_floor = 0;
+        t.boost_until_ns = 0;
+        t.slice_ns = t.base_slice_ns;
+        t.flags = t.flags & 253;
+    }
+    return t;
+}

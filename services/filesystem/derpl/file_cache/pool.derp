@@ -1,0 +1,218 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import types.{ PAGE, FOLIO, MIB, Frame, Hooks, zero_bytes, fits, ptr, copy };
+
+// A free block carries its own stack link. No allocation on hit, spill,
+// refill or drain. Slots 0..64 are CPU-local, 64..72 are shared, with
+// separate banks for the two orders. The last slot holds DMA write runs.
+const MEGA: usize = 144;
+@align(64)
+struct Stack { head: SpinMutex[usize] }
+pub struct Pool {
+    slots: *mut Stack, pub hooks: Hooks, stats: [AtomicU64; 10], pub pins: AtomicU64
+}
+struct Buffer {
+    home: usize, refs: AtomicU64, frame: Frame, next: usize = 0, depth: usize = 0, pages: bool, external: bool = false
+}
+pub fn create(h: Hooks) -> usize can(Alloc) {
+    let p = alloc_typed::[Pool](1);
+    if p as usize == 0 { return 0; }
+    let slots = alloc_typed::[Stack](MEGA + 1);
+    if slots as usize == 0 { free_typed::[Pool](p); return 0; }
+    trust(RawPtr) {
+        for i in 0usize..(MEGA + 1) { *ptr_add(slots, i) = Stack { head: SpinMutex::[usize].new(0) }; }
+        * p = Pool { slots: slots, hooks: h, stats: [AtomicU64.new(0); 10], pins: AtomicU64.new(0) };
+    }
+    return p as usize;
+}
+pub fn pool(id: usize) -> *mut Pool { return trust(RawPtr) { id as *mut Pool }; }
+fn buf(b: usize) -> *mut Buffer { return trust(RawPtr) { b as *mut Buffer }; }
+fn stack(id: usize, i: usize) -> *Stack { return trust(RawPtr) { ptr_add((*pool(id)).slots, i) as *Stack }; }
+pub fn belongs(id: usize, b: usize) -> bool { return b != 0 && trust(RawPtr) { (*buf(b)).home == id }; }
+pub fn frame(b: usize) -> Frame { return trust(RawPtr) { (*buf(b)).frame }; }
+pub fn data(b: usize) -> usize { return frame(b).data; }
+pub fn physical(b: usize) -> bool { return trust(RawPtr) { (*buf(b)).pages }; }
+pub fn count(id: usize, k: usize) -> u64 {
+    if k < 10 { return trust(RawPtr) { (*pool(id)).stats[k].load(Ordering.Relaxed) }; }
+    let base = (k - 10) * 72;
+    var n = 0u64;
+    for i in base..(base + 72) {
+        let g = trust(RawPtr) { (*stack(id, i)).head.lock() };
+        n += depth(g.get()) as u64;
+        (move g).unlock();
+    }
+    return n;
+}
+fn add(id: usize, k: usize, n: u64) { trust(RawPtr) { let _ = (*pool(id)).stats[k].fetch_add(n, Ordering.Relaxed); } }
+pub fn valid(phys: u64, bytes: usize, size: usize) -> bool {
+    return phys != 0 && phys % 4096 == 0 && bytes == size && phys <= u64.MAX - (size as u64);
+}
+pub fn class_size(n: usize) -> usize {
+    if n <= PAGE { return PAGE; }
+    if n <= FOLIO { return FOLIO; }
+    return 0;
+}
+fn depth(b: usize) -> usize {
+    if b == 0 { return 0; }
+    return trust(RawPtr) { (*buf(b)).depth };
+}
+fn pop(inout head: usize) -> usize {
+    let b = head;
+    if b != 0 { head = trust(RawPtr) { (*buf(b)).next }; }
+    return b;
+}
+fn push(inout head: usize, b: usize) {
+    trust(RawPtr) { (*buf(b)).next = head; (*buf(b)).depth = depth(head) + 1; }
+    head = b;
+}
+fn drop_block(id: usize, b: usize) can(Alloc) {
+    let f = frame(b);
+    if physical(b) || external(b) {
+        let h = trust(RawPtr) { (*pool(id)).hooks }; let give_back = h.release;
+        give_back(h.ctx, f);
+        if !external(b) && f.bytes != MIB { add(id, if f.bytes == PAGE { 8usize } else { 9usize }, 1); }
+    } else { free_typed::[u8](ptr(f.data)); }
+    free_typed::[Buffer](buf(b));
+}
+fn fresh(id: usize, size: usize) -> usize can(Alloc) {
+    let h = trust(RawPtr) { (*pool(id)).hooks }; let give_back = h.release;
+    let align = if size == FOLIO { 16usize } else { 1usize };
+    let get_frame = h.acquire; var f = get_frame(h.ctx, size / PAGE, align);
+    if f.token == 0 && align > 1 { f = get_frame(h.ctx, size / PAGE, 1); }
+    if f.token == 0 { return 0; }
+    if !valid(f.phys, f.bytes, size) || !fits::[u8](f.data, size) { give_back(h.ctx, f); return 0; }
+    let p = alloc_typed::[Buffer](1);
+    if p as usize == 0 { give_back(h.ctx, f); return 0; }
+    trust(RawPtr) { *p = Buffer { home: id, refs: AtomicU64.new(1), frame: f, pages: true, ..default }; }
+    if size != MIB { add(id, if size == PAGE { 4usize } else { 5usize }, 1); }
+    return p as usize;
+}
+pub fn heap(id: usize, size: usize) -> usize can(Alloc) {
+    let p = alloc_typed::[Buffer](1);
+    if p as usize == 0 { return 0; }
+    let raw = alloc_typed::[u8](max(size, 1usize));
+    if raw as usize == 0 { free_typed::[Buffer](p); return 0; }
+    trust(RawPtr) { *p = Buffer { home: id, refs: AtomicU64.new(1), frame: Frame { data: raw as usize, bytes: size, ..default }, pages: false, ..default }; }
+    return p as usize;
+}
+pub fn copied(id: usize, src: usize, n: usize) -> usize can(Alloc) {
+    let b = heap(id, n);
+    if b != 0 { copy(data(b), src, n); }
+    return b;
+}
+struct Batch { items: [usize; 16] = [0usize; 16], n: usize = 0 }
+fn take(inout head: usize, n: usize) -> Batch {
+    var batch = Batch { ..default };
+    while head != 0 && batch.n < n {
+        batch.items[batch.n] = pop(inout head);
+        batch.n += 1;
+    }
+    return batch;
+}
+fn give(id: usize, i: usize, cap: usize, batch: Batch, start: usize) can(Alloc) {
+    let end = trust(RawPtr) { (*stack(id, i)).head.with::[usize](|inout head| {
+                var j = start;
+                while j < batch.n && depth(head) < cap { push(inout head, batch.items[j]); j += 1; }
+                return j;
+            }) };
+    for j in end..batch.n { drop_block(id, batch.items[j]); }
+}
+fn cached(id: usize, cpu: usize, size: usize) -> usize can(Alloc) {
+    let k = if size == PAGE { 0usize } else { 1usize };
+    let base = k * 72;
+    let local = if size == MIB { MEGA } else { base + (cpu & 63) };
+    let hit = trust(RawPtr) { (*stack(id, local)).head.with::[usize](|inout head| { return pop(inout head); }) };
+    if size == MIB { return hit; }
+    if hit != 0 { add(id, k, 1); return hit; }
+    let cap = 64usize >> (2 * k);
+    for step in 0usize..8usize {
+        let i = base + 64 + (((cpu & 7) + step) & 7);
+        let batch = trust(RawPtr) { (*stack(id, i)).head.with::[Batch](|inout head| { return take(inout head, cap / 4); }) };
+        if batch.n != 0 {
+            add(id, 2 + k, 1);
+            give(id, local, cap, batch, 1);
+            return batch.items[0];
+        }
+    }
+    return 0;
+}
+pub fn allocate(id: usize, cpu: usize, size: usize, zero: bool) -> usize can(Alloc) {
+    let b = cached(id, cpu, size);
+    if b == 0 { return fresh(id, size); }
+    trust(RawPtr) {
+        (*buf(b)).refs.store(1, Ordering.Release);
+        if zero { zero_bytes(data(b), size); }
+    }
+    return b;
+}
+pub fn unique(b: usize) -> bool { return trust(RawPtr) { (*buf(b)).refs.load(Ordering.Acquire) == 1 }; }
+pub fn retain(b: usize) -> usize {
+    trust(RawPtr) {
+        var n = (*buf(b)).refs.load(Ordering.Acquire);
+        loop {
+            if n == 0 || n == u64.MAX { return 0; }
+            match (*buf(b)).refs.compare_exchange(n, n + 1, Ordering.AcqRel, Ordering.Acquire) {
+                Ok(_) => return b, Err(actual) => n = actual
+            }
+        }
+    }
+}
+pub fn release(id: usize, cpu: usize, b: usize) can(Alloc) {
+    if b == 0 || trust(RawPtr) { (*buf(b)).refs.fetch_sub(1, Ordering.AcqRel) } != 1 { return; }
+    if external(b) || !physical(b) { drop_block(id, b); return; }
+    let size = frame(b).bytes;
+    if size == MIB {
+        let kept = trust(RawPtr) { (*stack(id, MEGA)).head.with::[bool](|inout head| {
+                    if depth(head) >= 256 { return false; }
+                    push(inout head, b);
+                    return true;
+                }) };
+        if !kept { drop_block(id, b); }
+        return;
+    }
+    let k = if size == PAGE { 0usize } else { 1usize };
+    let base = k * 72;
+    let cap = 64usize >> (2 * k);
+    let batch = trust(RawPtr) { (*stack(id, base + (cpu & 63))).head.with::[Batch](|inout head| {
+                var items = Batch { ..default };
+                if depth(head) == cap { items = take(inout head, cap / 4); }
+                push(inout head, b);
+                return items;
+            }) };
+    if batch.n != 0 {
+        add(id, 6 + k, 1);
+        give(id, base + 64 + (cpu & 7), cap, batch, 0);
+    }
+}
+pub fn drain(id: usize, nonblocking: bool) -> usize can(Alloc) {
+    var n = 0usize;
+    for i in 0usize..(MEGA + 1) {
+        var g = if nonblocking { match trust(RawPtr) { (*stack(id, i)).head.try_lock() } { Some(v) => move v, None => continue } } else { trust(RawPtr) { (*stack(id, i)).head.lock() } };
+        var head = g.get();
+        g.set(0);
+        (move g).unlock();
+        while head != 0 { drop_block(id, pop(inout head)); n += 1; }
+    }
+    return n;
+}
+pub fn reset(id: usize) can(Alloc) {
+    let _ = drain(id, false);
+    for i in 0usize..10usize { trust(RawPtr) { (*pool(id)).stats[i].store(0, Ordering.Relaxed); } }
+}
+pub fn destroy(id: usize) can(Alloc) {
+    reset(id);
+    free_typed::[Stack](trust(RawPtr) { (*pool(id)).slots });
+    free_typed::[Pool](pool(id));
+}
+
+// An immutable external backing has a host-owned lifetime token. It is
+// never writable and cannot enter a magazine or the dirty buffer stacks.
+pub fn external(b: usize) -> bool { return trust(RawPtr) { (*buf(b)).external }; }
+pub fn adopt(id: usize, f: Frame) -> usize can(Alloc) {
+    if f.token == 0 || !fits::[u8](f.data, f.bytes) { return 0; }
+    if f.phys != 0 && !valid(f.phys, f.bytes, f.bytes) { return 0; }
+    let p = alloc_typed::[Buffer](1);
+    if p as usize == 0 { return 0; }
+    trust(RawPtr) { *p = Buffer { home: id, refs: AtomicU64.new(1), frame: f, pages: f.phys != 0, external: true, ..default }; }
+    return p as usize;
+}

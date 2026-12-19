@@ -1,0 +1,310 @@
+import bytes.{ BOUNDS, INVALID, UNSUP, MISSING, OOM, w, d, q, z, fits };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+
+@repr(C)
+pub struct WpeInfo {
+    pub base: u64,
+    pub size: usize,
+    pub headers: usize,
+    pub entry: usize,
+    pub alignment: usize,
+    pub stack: u64,
+    pub commit: u64,
+    pub heap: u64,
+    pub subsystem: usize,
+    pub flags: usize,
+    pub dll_flags: usize,
+    pub sections: usize,
+    pub table: usize,
+    pub dirs: usize,
+    pub count: usize
+}
+
+@repr(C)
+pub struct WpeSection {
+    pub name: u64,
+    pub rva: usize,
+    pub size: usize,
+    pub raw: usize,
+    pub offset: usize,
+    pub flags: usize,
+    pub access: usize
+}
+
+@repr(C)
+pub struct WpeRange { pub at: usize, pub size: usize }
+
+pub struct Pe { pub h: WpeInfo }
+
+impl Pe {
+    pub fn directory(self, file: Slice[u8], i: usize) -> WpeRange {
+        if i >= self.h.count {
+            return WpeRange { at: 0, size: 0 };
+        }
+        let p = self.h.dirs + 8 * i;
+        return WpeRange { at: d(file, p), size: d(file, p + 4) };
+    }
+
+    pub fn section(self, file: Slice[u8], i: usize) -> WpeSection {
+        let p = self.h.table + i * 40;
+        let flags = d(file, p + 36);
+        return WpeSection { name: q(file, p), rva: d(file, p + 12), size: d(file, p + 8), raw: d(file, p + 16), offset: d(file, p + 20), flags: flags, access: ((flags >> 31) & 1) | ((flags >> 28) & 2) };
+    }
+
+    pub fn span(self, file: Slice[u8], r: usize) -> Result[WpeRange, u32] {
+        if r < self.h.headers {
+            return Ok(WpeRange { at: r, size: self.h.headers - r });
+        }
+        for i in 0usize..self.h.sections {
+            let s = self.section(file, i);
+            if r >= s.rva && r - s.rva < s.raw {
+                let off = r - s.rva;
+                return Ok(WpeRange { at: s.offset + off, size: s.raw - off });
+            }
+        }
+        return Err(BOUNDS);
+    }
+
+    pub fn raw(self, file: Slice[u8], r: usize) -> Result[Slice[u8], u32] {
+        let s = try self.span(file, r);
+        return Ok(file[s.at..s.at + s.size]);
+    }
+
+    pub fn part(self, file: Slice[u8], r: usize, n: usize) -> Result[Slice[u8], u32] {
+        let s = try self.raw(file, r);
+        ensure(n <= s.len(), BOUNDS);
+        return Ok(s[..n]);
+    }
+
+    pub fn tls_size(self, file: Slice[u8]) -> Result[usize, u32] {
+        let t = self.directory(file, 9);
+        if t.size == 0 { return Ok(0); }
+        ensure(t.size >= 40, INVALID);
+        let b = try self.raw(file, t.at);
+        ensure(b.len() >= 16, BOUNDS);
+        let a = q(b, 0);
+        let end = q(b, 8);
+        ensure(end >= a, INVALID);
+        ensure(end - a <= self.h.size as u64 && b.len() >= 36, BOUNDS);
+        return Ok(((end - a) as usize) + d(b, 32));
+    }
+
+    pub fn resource(self, file: Slice[u8], kind: usize, id: usize) -> Result[WpeRange, u32] {
+        let dir = self.directory(file, 2);
+        let b = try self.part(file, dir.at, dir.size);
+        var p = 0usize;
+        for level in 0usize..3usize {
+            ensure(fits(p, 16, b.len()), BOUNDS);
+            let start = p + 16 + 8 * w(b, p + 12);
+            let n = w(b, p + 14);
+            ensure(fits(start, n * 8, b.len()), BOUNDS);
+            var found = false;
+            for i in 0usize..n {
+                let pos = start + 8 * i;
+                if level < 2 && d(b, pos) != (if level == 0 { kind } else { id }) { continue; }
+                let next = d(b, pos + 4);
+                ensure((next >> 31 != 0) == (level < 2), MISSING);
+                p = next & 0x7fffffff;
+                found = true;
+                break;
+            }
+            ensure(found, MISSING);
+        }
+        ensure(fits(p, 8, b.len()), BOUNDS);
+        let r = try self.span(file, d(b, p));
+        let size = d(b, p + 4);
+        ensure(size <= r.size, BOUNDS);
+        return Ok(WpeRange { at: r.at, size: size });
+    }
+
+    pub fn deps(self, file: Slice[u8], inout names: Vec[usize]) -> Result[(), u32] can(Alloc) {
+        let dir = self.directory(file, 1);
+        if dir.size == 0 { return Ok(()); }
+        let table = try self.part(file, dir.at, dir.size);
+        for i in 0usize..(table.len() / 20) {
+            let row = table[i * 20..i * 20 + 20];
+            if empty(row) { return Ok(()); }
+            let r = d(row, 12);
+            let name = try z(try self.raw(file, r), 0);
+            var seen = false;
+            for j in 0usize..names.len() {
+                if slice_eq_ascii_ci(try z(try self.raw(file, names.as_slice()[j]), 0), name) {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                try names.push(r) else |e| return Err(OOM);
+            }
+        }
+        return Err(INVALID);
+    }
+
+    pub fn symbols(self, file: Slice[u8], inout syms: Vec[Symbol]) -> Result[(), u32] can(Alloc) {
+        let dir = self.directory(file, 0);
+        if dir.size == 0 { return Ok(()); }
+        ensure(dir.size >= 40, INVALID);
+        let b = try self.raw(file, dir.at);
+        ensure(b.len() >= 16, BOUNDS);
+        if d(b, 12) != 0 {
+            let dll = try z(try self.raw(file, d(b, 12)), 0);
+        }
+        ensure(b.len() >= 32, BOUNDS);
+        let base = d(b, 16);
+        let count = d(b, 20);
+        let named = d(b, 24);
+        let funcs = try self.part(file, d(b, 28), count * 4);
+        ensure(b.len() >= 36, BOUNDS);
+        let names = try self.part(file, d(b, 32), named * 4);
+        ensure(b.len() >= 40, BOUNDS);
+        let ords = try self.part(file, d(b, 36), named * 2);
+        var aliases = Vec::[Alias].new();
+        defer (move aliases).dispose();
+        for i in 0usize..named {
+            let index = w(ords, 2 * i);
+            ensure(index < count, INVALID);
+            let r = d(names, 4 * i);
+            let name = try z(try self.raw(file, r), 0);
+            try aliases.push(Alias { idx: index, rva: r }) else |e| return Err(OOM);
+        }
+        aliases.sort_by(|a, b| { return a.idx < b.idx; });
+        var j = 0usize;
+        for i in 0usize..count {
+            let r = d(funcs, i * 4);
+            let has = j < named && aliases.as_slice()[j].idx == i;
+            if r == 0 {
+                ensure(!has, INVALID);
+                continue;
+            }
+            ensure(r < self.h.size && base + i <= 65535, BOUNDS);
+            let fwd = r >= dir.at && r < dir.at + dir.size;
+            if fwd {
+                let raw = try self.raw(file, r);
+                let target = try z(raw[..min(raw.len(), dir.at + dir.size - r)], 0);
+            }
+            var s = Symbol { ord: base + i, rva: r, name: usize.MAX, forward: fwd };
+            if has {
+                while j < named && aliases.as_slice()[j].idx == i {
+                    s.name = aliases.as_slice()[j].rva;
+                    j += 1;
+                    try syms.push(s) else |e| return Err(OOM);
+                }
+            } else {
+                try syms.push(s) else |e| return Err(OOM);
+            }
+        }
+        return Ok(());
+    }
+}
+
+struct Alias { idx: usize, rva: usize }
+
+pub struct Symbol { pub ord: usize, pub name: usize, pub rva: usize, pub forward: bool }
+
+pub fn empty(s: Slice[u8]) -> bool {
+    for i in 0usize..s.len() {
+        if s[i] != 0 { return false; }
+    }
+    return true;
+}
+
+pub fn headers(b: Slice[u8]) -> Result[Pe, u32] {
+    ensure(b.len() >= 2, BOUNDS);
+    ensure(w(b, 0) == 0x5a4d, INVALID);
+    ensure(b.len() >= 64, BOUNDS);
+    let p = d(b, 60);
+    ensure(p >= 64, INVALID);
+    ensure(fits(p, 4, b.len()), BOUNDS);
+    ensure(d(b, p) == 0x4550, INVALID);
+    ensure(fits(p, 6, b.len()), BOUNDS);
+    ensure(w(b, p + 4) == 0x8664, INVALID);
+    ensure(fits(p, 24, b.len()), BOUNDS);
+    let count = w(b, p + 6);
+    let length = w(b, p + 20);
+    let o = p + 24;
+    ensure(length >= 2 && fits(o, length, b.len()), BOUNDS);
+    ensure(w(b, o) == 0x20b, UNSUP);
+    ensure(length >= 64, BOUNDS);
+    let size = d(b, o + 56);
+    let head = d(b, o + 60);
+    let entry = d(b, o + 16);
+    let align = d(b, o + 32);
+    let table = o + length;
+    ensure(count > 0 && head <= size && head <= b.len() && table + count * 40 <= head && entry < size && align != 0 && (align & (align - 1)) == 0, INVALID);
+    ensure(length >= 112 && 112 + d(b, o + 108) * 8 <= length, BOUNDS);
+    let pe = Pe { h: WpeInfo { base: q(b, o + 24), size: size, headers: head, entry: entry, alignment: align, stack: q(b, o + 72), commit: q(b, o + 80), heap: q(b, o + 88), subsystem: w(b, o + 68), flags: w(b, p + 22), dll_flags: w(b, o + 70), sections: count, table: table, dirs: o + 112, count: min(16usize, d(b, o + 108)) }
+    };
+    for i in 0usize..pe.h.count {
+        let dir = pe.directory(b, i);
+        let limit = if i == 4 { b.len() } else { size };
+        if dir.size != 0 {
+            ensure(dir.at != 0 && fits(dir.at, dir.size, min(limit, 0xffffffffusize)), BOUNDS);
+        }
+    }
+    for i in 0usize..count {
+        let s = pe.section(b, i);
+        let n = max(s.raw, s.size);
+        ensure((s.raw == 0 || fits(s.offset, s.raw, b.len())) && fits(s.rva, n, size) && (n == 0 || s.rva >= head), BOUNDS);
+    }
+    return Ok(pe);
+}
+
+pub linear struct Directory { pub entries: Vec[Symbol], pub names: Vec[usize] }
+
+impl Directory {
+    pub fn new() -> Directory {
+        return Directory { entries: Vec::[Symbol].new(), names: Vec::[usize].new() };
+    }
+
+    pub fn scan(inout self, b: Slice[u8]) -> Result[Pe, u32] can(Alloc) {
+        let pe = try headers(b);
+        try pe.symbols(b, inout self.entries);
+        try pe.deps(b, inout self.names);
+        return Ok(pe);
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Directory { entries, names } = move self;
+        (move entries).dispose();
+        (move names).dispose();
+    }
+}
+
+pub fn parse(b: Slice[u8]) -> Result[Pe, u32] can(Alloc) {
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    return dir.scan(b);
+}
+
+pub fn find_rva(b: Slice[u8], r: WpeRange, name: Slice[u8], ordinal: usize) -> Result[usize, u32] {
+    if r.size == 0 { return Ok(0); }
+    ensure(fits(r.at, r.size, min(b.len(), 0xffffffffusize)) && r.size >= 24, BOUNDS);
+    let t = b[r.at..r.at + r.size];
+    let count = d(t, 20);
+    var index = count;
+    if ordinal <= 65535 {
+        if ordinal >= d(t, 16) { index = ordinal - d(t, 16); }
+    } else {
+        ensure(t.len() >= 28, BOUNDS);
+        for i in 0usize..d(t, 24) {
+            ensure(t.len() >= 36, BOUNDS);
+            let at = d(t, 32) + i * 4;
+            ensure(fits(at, 4, b.len()), BOUNDS);
+            if slice_eq(try z(b, d(b, at)), name) {
+                ensure(t.len() >= 40, BOUNDS);
+                let a = d(t, 36) + 2 * i;
+                ensure(fits(a, 2, b.len()), BOUNDS);
+                index = w(b, a);
+                break;
+            }
+        }
+    }
+    if index >= count { return Ok(0); }
+    ensure(t.len() >= 32, BOUNDS);
+    let a = d(t, 28) + 4 * index;
+    ensure(fits(a, 4, b.len()), BOUNDS);
+    let v = d(b, a);
+    ensure(v < b.len(), BOUNDS);
+    return Ok(v);
+}

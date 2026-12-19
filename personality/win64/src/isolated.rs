@@ -1,70 +1,80 @@
-//! Import gates for a process whose addresses cannot be dereferenced by
-//! native Win64 thunks. Only a fault at the exact gate entry is a call.
-use crate::{abi::Win32Api, extended_abi::canonical_system_dll};
+use crate::{abi::Win32Api, derpl_ffi::process_sync::*, process::EngineProcess};
 use alloc::vec::Vec;
 
-pub fn lookup(dll: &str, name: &str) -> Option<Win32Api> {
-    use Win32Api::*;
-    if !canonical_system_dll(dll).eq_ignore_ascii_case("kernel32") {
-        return None;
-    }
-    let api = Win32Api::lookup("kernel32.dll", name)?;
-    match api {
-        ExitProcess
-        | ExitThread
-        | GetLastError
-        | SetLastError
-        | GetCurrentThreadId
-        | GetCurrentProcessId
-        | GetCurrentThread
-        | GetCurrentProcess
-        | GetCommandLineA
-        | GetCommandLineW
-        | GetTickCount
-        | GetTickCount64
-        | QueryPerformanceCounter
-        | QueryPerformanceFrequency => Some(api),
-        _ => None,
-    }
+// Bind relative to an aligned image even during the zero-base admission pass.
+// The kernel checks the physical VM controls before it creates a guest.
+const ORIGIN: u64 = 65536;
+const GATE_PAGE: u64 = ORIGIN + 4096;
+const SLOT: [u8; 4] = [0x0f, 0x0b, 0xc3, 0xcc];
+
+fn begin() -> Option<EngineProcess> {
+    let mut process = EngineProcess::new();
+    let pid = process.start().ok()?;
+    (wps_image_begin(pid, ORIGIN, true, 1, 1 << 38, false, 0).error == 0).then_some(process)
 }
 
-const SLOT: [u8; 4] = [0x0f, 0x0b, 0xc3, 0xcc]; // ud2; ret; int3
+fn api(number: u64) -> Option<&'static str> {
+    const NAMES: [&str; 14] = [
+        "ExitProcess",
+        "ExitThread",
+        "GetLastError",
+        "SetLastError",
+        "GetCurrentThreadId",
+        "GetCurrentProcessId",
+        "GetCurrentThread",
+        "GetCurrentProcess",
+        "GetCommandLineA",
+        "GetCommandLineW",
+        "GetTickCount",
+        "GetTickCount64",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+    ];
+    NAMES.get(number.checked_sub(1)? as usize).copied()
+}
+
+pub fn lookup(dll: &str, name: &str) -> Option<Win32Api> {
+    let mut gates = Gates::new(0);
+    let address = gates.bind(dll, name)?;
+    gates.decode(address)
+}
+
 pub struct Gates {
     base: u64,
-    calls: Vec<Win32Api>,
+    process: EngineProcess,
+    bytes: usize,
 }
 impl Gates {
     pub fn new(base: u64) -> Self {
-        Self {
-            base,
-            calls: Vec::new(),
-        }
+        Self { base, process: EngineProcess::new(), bytes: 0 }
     }
     pub fn bind(&mut self, dll: &str, name: &str) -> Option<u64> {
-        let api = lookup(dll, name)?;
-        let slot = self
-            .calls
-            .iter()
-            .position(|&a| a == api)
-            .unwrap_or_else(|| {
-                self.calls.push(api);
-                self.calls.len() - 1
-            });
-        self.base.checked_add((slot * SLOT.len()) as u64)
+        if self.process.pid() == 0 {
+            let process = begin()?;
+            if wps_image_add(process.pid(), &[], false, 4096, 0, 0, 0).error != 0 {
+                return None;
+            }
+            self.process = process;
+        }
+        let r = wps_image_bind(self.process.pid(), 0, dll.as_bytes(), name.as_bytes(), 0);
+        let offset = r.value.checked_sub(GATE_PAGE)?;
+        let address = self.base.checked_add(offset)?;
+        self.bytes = self.bytes.max(offset as usize + SLOT.len());
+        Some(address)
     }
     pub fn emit(&self, window: &mut [u8]) -> Option<()> {
-        let bytes = window.get_mut(..self.calls.len() * SLOT.len())?;
-        for slot in bytes.chunks_exact_mut(SLOT.len()) {
+        for slot in window.get_mut(..self.bytes)?.chunks_exact_mut(SLOT.len()) {
             slot.copy_from_slice(&SLOT);
         }
         Some(())
     }
     pub fn decode(&self, rip: u64) -> Option<Win32Api> {
-        let off = usize::try_from(rip.checked_sub(self.base)?).ok()?;
-        if off % SLOT.len() != 0 {
+        let offset = rip.checked_sub(self.base)?;
+        if offset >= self.bytes as u64 {
             return None;
         }
-        self.calls.get(off / SLOT.len()).copied()
+        let r = wps_image_decode(self.process.pid(), GATE_PAGE + offset);
+        Win32Api::lookup("kernel32.dll", api(r.value)?)
     }
 }
 
@@ -76,10 +86,7 @@ mod tests {
         let mut gates = Gates::new(0x10000);
         assert_eq!(gates.bind("kernel32.dll", "GetLastError"), Some(0x10000));
         assert_eq!(gates.bind("kernelbase.dll", "GetLastError"), Some(0x10000));
-        assert_eq!(
-            gates.bind("api-ms-win-core-processthreads-l1-1-0.dll", "ExitProcess"),
-            Some(0x10004)
-        );
+        assert_eq!(gates.bind("api-ms-win-core-processthreads-l1-1-0.dll", "ExitProcess"), Some(0x10004));
         assert!(gates.bind("kernel32.dll", "CreateProcessW").is_none());
         assert!(gates.bind("other.dll", "GetLastError").is_none());
         let mut bytes = [0; 8];
@@ -107,43 +114,65 @@ pub struct Images<'a> {
     pub files: Vec<Image<'a>>,
     pub end: usize,
     pub tls_bytes: usize,
+    process: EngineProcess,
 }
 impl<'a> Images<'a> {
     pub fn new(
         main: &'a PeImage<'a>,
         libraries: impl Iterator<Item = (&'a str, &'a PeImage<'a>)>,
     ) -> Result<Self, PeError> {
+        let process = begin().ok_or(PeError::Bounds)?;
+        let pid = process.pid();
         let mut files = Vec::new();
-        let mut end = 0usize;
-        let mut tls_bytes = 0usize;
-        for (name, pe) in core::iter::once(("", main)).chain(libraries) {
-            if files.len() >= 128 || pe.is_dll != !files.is_empty() || pe.size_of_image == 0 {
+        let mut end = 0;
+        let mut tls_bytes = 0;
+        for (index, (name, pe)) in core::iter::once(("", main)).chain(libraries).enumerate() {
+            if index >= 128 || pe.is_dll != (index != 0) || pe.size_of_image == 0 {
                 return Err(PeError::Invalid);
             }
-            let offset = end.next_multiple_of(65536);
-            end = offset
-                .checked_add(pe.size_of_image as usize)
-                .ok_or(PeError::Bounds)?
-                .next_multiple_of(4096);
-            let tls = tls_bytes;
-            tls_bytes = tls_bytes
-                .checked_add(pe.tls_storage()?.next_multiple_of(16))
-                .ok_or(PeError::Bounds)?;
-            if end > 512 * 1024 * 1024 || tls_bytes > 16 * 1024 * 1024 {
+            let storage = pe.tls_storage()?;
+            let r = wps_image_add(
+                pid,
+                name.as_bytes(),
+                pe.is_dll,
+                pe.size_of_image as u64,
+                storage as u64,
+                pe.entry_rva as u64,
+                pe.size_of_headers as u64,
+            );
+            if r.error != 0 {
                 return Err(PeError::Bounds);
             }
-            files.push(Image {
-                name,
-                pe,
-                offset,
-                tls,
-            });
+            let offset = (r.value - ORIGIN) as usize;
+            let tls = r.extra as usize;
+            end = (offset + pe.size_of_image as usize).next_multiple_of(4096);
+            tls_bytes = tls + storage.next_multiple_of(16);
+            if let Some(exports) = &pe.exports {
+                for e in &exports.entries {
+                    let (rva, forward) = match &e.target {
+                        ExportTarget::Rva(rva) if *rva != 0 && *rva < pe.size_of_image => (*rva, ""),
+                        ExportTarget::Forwarder(f) if !f.is_empty() => (0, f.as_str()),
+                        _ => continue,
+                    };
+                    let name = e.name.as_deref().unwrap_or_default();
+                    if wps_image_define(
+                        pid,
+                        index,
+                        name.as_bytes(),
+                        e.ordinal as u32,
+                        rva as u64,
+                        forward.as_bytes(),
+                    )
+                    .error
+                        != 0
+                    {
+                        return Err(PeError::Invalid);
+                    }
+                }
+            }
+            files.push(Image { name, pe, offset, tls });
         }
-        Ok(Self {
-            files,
-            end,
-            tls_bytes,
-        })
+        Ok(Self { files, end, tls_bytes, process })
     }
     fn index(&self, dll: &str) -> Option<usize> {
         if dll.is_empty() {
@@ -151,9 +180,7 @@ impl<'a> Images<'a> {
         }
         self.files.iter().position(|f| {
             f.name.eq_ignore_ascii_case(dll)
-                || f.name
-                    .strip_suffix(".dll")
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(dll))
+                || f.name.strip_suffix(".dll").is_some_and(|stem| stem.eq_ignore_ascii_case(dll))
         })
     }
     pub fn resolve(
@@ -167,33 +194,18 @@ impl<'a> Images<'a> {
         if depth >= 16 {
             return None;
         }
-        let Some(index) = self.index(dll) else {
-            return match symbol {
-                ImportSymbol::Name(name) => gates.bind(dll, name),
-                _ => None,
-            };
+        let (name, ordinal) = match symbol {
+            ImportSymbol::Name(s) => (s, 0),
+            ImportSymbol::Ordinal(n) => ("", n as u32),
         };
-        let file = &self.files[index];
-        let exports = file.pe.exports.as_ref()?;
-        let target = match symbol {
-            ImportSymbol::Name(name) => exports.find_by_name(name)?,
-            ImportSymbol::Ordinal(num) => exports.find_by_ordinal(num)?,
-        };
-        match target {
-            ExportTarget::Rva(rva) if *rva != 0 && *rva < file.pe.size_of_image => {
-                base.checked_add(file.offset as u64 + u64::from(*rva))
-            }
-            ExportTarget::Forwarder(text) => {
-                let (dll, name) = text.rsplit_once('.')?;
-                let symbol = if let Some(n) = name.strip_prefix('#') {
-                    ImportSymbol::Ordinal(n.parse().ok()?)
-                } else {
-                    ImportSymbol::Name(name)
-                };
-                self.resolve(base, gates, dll, symbol, depth + 1)
-            }
-            _ => None,
+        let r = wps_image_bind(self.process.pid(), 0, dll.as_bytes(), name.as_bytes(), ordinal);
+        if r.error != 0 {
+            return None;
         }
+        if r.extra != 0 {
+            return gates.bind("kernel32.dll", api(r.extra)?);
+        }
+        base.checked_add(r.value.checked_sub(ORIGIN)?)
     }
 
     pub fn initialization_order(&self) -> Vec<usize> {

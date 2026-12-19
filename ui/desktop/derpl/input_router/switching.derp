@@ -1,0 +1,347 @@
+import model.{
+    RouterSeatSnapshot, RouterEvent, WindowSwitch, RouterCommandBatch, KEY_EVENT, RESYNC, PRESS,
+    RELEASE, begin,
+};
+import keys.{ US, ESCAPE, TAB, LEFT, RIGHT, UP, DOWN, modifier_bit, switch_modifiers };
+import seat.{ reset_switch, release_pointer, focus_view };
+
+@export("C")
+pub const NAV_CONSUMED: u32 = 1;
+@export("C")
+pub const WORKSPACE: u32 = 2;
+@export("C")
+pub const DIRECTION: u32 = 3;
+@export("C")
+pub const GROUP_TAB: u32 = 4;
+@export("C")
+pub const HISTORY: u32 = 5;
+@export("C")
+pub const LAUNCHER: u32 = 6;
+@export("C")
+pub const SHOW_DESKTOP: u32 = 7;
+
+@repr(C)
+pub struct RouterNavigation {
+    // Group tab indices start at zero.
+    pub action: u32 = 0,
+    pub bit: u32 = 0,
+    pub moving: bool = false,
+    pub vertical: bool = false,
+    pub forward: bool = false,
+    pub workspace: u32 = 0,
+    pub tab: usize = 0,
+    pub changes_focus: bool = false,
+    pub failed: bool = false,
+}
+
+@repr(C)
+pub struct RouterContext {
+    pub focused: u64 = 0,
+    pub popup: u64 = 0,
+    pub workspace: u32 = 0,
+    pub group: bool = false,
+    pub count: usize = 0,
+    pub index: usize = 0,
+    pub directional: bool = false,
+}
+
+@max_stack(4096)
+pub fn navigation_bit(key: u32, label: u32) -> u32
+ensures(result <= 131072u32) {
+    if key == US {
+        if label == 48u32 { return 512u32; }
+        if label >= 49u32 && label <= 57u32 { return 1u32 << (label - 49u32); }
+        if label == 118u32 { return 32768u32; }
+        if label == 107u32 { return 65536u32; }
+        if label == 100u32 { return 131072u32; }
+    }
+    if key == LEFT {
+        return 1024u32;
+    }
+    if key == RIGHT {
+        return 2048u32;
+    }
+    if key == UP {
+        return 4096u32;
+    }
+    if key == DOWN {
+        return 8192u32;
+    }
+    if key == TAB { return 16384u32; }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn navigation(inout s: RouterSeatSnapshot, e: RouterEvent, d: RouterContext) -> RouterNavigation
+ensures(result.action <= 7u32)
+ensures(result.action != GROUP_TAB || (d.count >= 2usize && result.tab < d.count)) {
+    var a = RouterNavigation { ..default };
+    if s.output_suspended || !s.shell_mode || e.tag != KEY_EVENT { return a; }
+    let bit = navigation_bit(e.key, e.label);
+    if bit == 0u32 { return a; }
+    if (s.navigation_keys & bit) != 0u32 {
+        if e.state == RELEASE { s.navigation_keys = s.navigation_keys & ~bit; }
+        a.action = NAV_CONSUMED;
+        return a;
+    }
+    let shift = (s.held & 3u16) != 0u16;
+    let allowed = if bit == 16384u32 { (s.held & 48u16) != 0u16 && (s.held & 12u16) == 0u16 }
+    else { (s.held & 60u16) == 0u16 && (bit <= 512u32 || !shift) };
+    let search = bit == 65536u32 && d.focused == 0u64 && d.popup == 0u64 && s.surface_focus == 0u64 && (s.held & 12u16) != 0u16 && (s.held & ~12u16) == 0u16;
+    if e.state != PRESS || (!search && ((s.held & 192u16) == 0u16 || !allowed)) { return a; }
+    a.bit = bit;
+    a.action = NAV_CONSUMED;
+    a.moving = shift;
+    if bit <= 512u32 {
+        a.workspace = if e.label == 48u32 { 10u32 } else { e.label -% 48u32 };
+        if d.workspace != a.workspace && (!shift || d.focused != 0u64) { a.action = WORKSPACE; }
+    } else if bit < 16384u32 {
+        a.vertical = e.key == UP || e.key == DOWN;
+        a.forward = e.key == RIGHT || e.key == DOWN;
+        if d.directional { a.action = DIRECTION; }
+    } else if bit == 16384u32 {
+        if d.focused != 0u64 {
+            if !d.group { a.failed = true; }
+            else if d.count >= 2usize {
+                if d.index >= d.count { a.failed = true; }
+                else {
+                    a.action = GROUP_TAB;
+                    if shift { a.tab = if d.index == 0usize { d.count - 1usize } else { d.index - 1usize }; }
+                    else { a.tab = if d.index == d.count - 1usize { 0usize } else { d.index + 1usize }; }
+                }
+            }
+        }
+    } else if bit == 32768u32 { a.action = HISTORY; }
+    else if bit == 65536u32 { a.action = LAUNCHER; }
+    else { a.action = SHOW_DESKTOP; }
+    a.changes_focus = a.action == WORKSPACE || a.action == DIRECTION || a.action == GROUP_TAB || a.action == SHOW_DESKTOP;
+    return a;
+}
+
+// The caller retains ordered (app, window) pairs for restore_switch_order.
+// Scan them newest first on each step. A zero position denotes no selection.
+@repr(C)
+pub struct RouterRing {
+    // Positions start at one. Set admitted after reserving the snapshot.
+    pub count: usize = 0,
+    pub current: usize = 0,
+    pub origin: u64 = 0,
+    pub first: usize = 0,
+    pub last: usize = 0,
+    pub next: usize = 0,
+    pub previous: usize = 0,
+    pub selected: usize = 0,
+    pub original: usize = 0,
+    pub admitted: bool = false,
+    pub current_live: bool = false,
+}
+
+@max_stack(4096)
+pub fn candidate(inout r: RouterRing, w: WindowSwitch, focused: u64, window: u64, same_app: bool, closing: bool, shell: bool, visible: bool) {
+    if r.count == usize.MAX {
+        r.admitted = false;
+        return;
+    }
+    r.count += 1usize;
+    let i = r.count;
+    let eligible = same_app && !closing && !shell && visible;
+    if !w.cycling && !w.reset_pending && window == focused {
+        r.current = i;
+        r.origin = if eligible { window } else { 0u64 };
+        r.previous = r.last;
+    }
+    if !eligible { return; }
+    let pos = if w.cycling || w.reset_pending { w.position } else { r.current };
+    if r.first == 0usize { r.first = i; }
+    if window == focused { r.selected = i; }
+    if window == w.origin { r.original = i; }
+    if pos != 0usize && i > pos && r.next == 0usize { r.next = i; }
+    if i < pos { r.previous = i; }
+    r.last = i;
+}
+
+@export("C")
+pub const RAISE: u32 = 1;
+@export("C")
+pub const RESTORE: u32 = 2;
+@export("C")
+pub const RESTORE_EXTERNAL: u32 = 3;
+@repr(C)
+pub struct RouterSwitchAction {
+    pub action: u32 = 0,
+    pub index: usize = 0,
+    pub target: u64 = 0,
+    pub consumed: bool = false,
+    pub started: bool = false,
+    pub restore: u16 = 0,
+    pub suppress_focus: bool = false,
+    pub refused: bool = false,
+}
+
+@max_stack(4096)
+fn finish(inout w: WindowSwitch, r: RouterRing, current: u64, cancel: bool, external: bool, inout a: RouterSwitchAction) {
+    if external {
+        a.action = RESTORE_EXTERNAL;
+        a.target = if r.current_live { current } else { 0u64 };
+    }
+    else {
+        a.action = RESTORE;
+        a.index = if !cancel && r.selected != 0usize { r.selected } else if r.original != 0usize { r.original } else { r.first };
+    }
+    w.cycling = false;
+    w.position = 0usize;
+    w.origin = 0u64;
+    w.preview = 0u64;
+}
+
+@max_stack(4096)
+pub fn reconcile(inout w: WindowSwitch, r: RouterRing, current: u64) -> RouterSwitchAction {
+    var a = RouterSwitchAction { ..default };
+    if w.reset_pending {
+        let external = w.external_pending || current != w.preview;
+        finish(inout w, r, current, true, external, inout a);
+        w.reset_pending = false;
+    }
+    if w.external_pending || (w.cycling && current != w.preview) {
+        if w.cycling { finish(inout w, r, current, false, true, inout a); }
+        a.suppress_focus = w.external_pending;
+        w.cancelled = true;
+        w.external_pending = false;
+    }
+    return a;
+}
+
+@max_stack(4096)
+fn modifier(inout w: WindowSwitch, bit: u16, state: u32, r: RouterRing, current: u64, inout a: RouterSwitchAction) {
+    if (w.muted & bit) != 0u16 {
+        if state != PRESS {
+            if state == RELEASE {
+                w.muted = w.muted & ~bit;
+                if ((w.physical | w.muted) & 48u16) == 0u16 { w.cancelled = false; }
+            }
+            a.consumed = true;
+            return;
+        }
+        w.muted = w.muted & ~bit;
+    }
+    if state == RELEASE { w.physical = w.physical & ~bit; } else { w.physical = w.physical | bit; }
+    if (bit & 48u16) != 0u16 && (w.physical & 48u16) == 0u16 { w.cancelled = false; }
+    if !w.captured { return; }
+    if (bit & 51u16) != 0u16 {
+        a.consumed = true;
+        if (w.physical & 48u16) != 0u16 { return; }
+    }
+    if w.cycling { finish(inout w, r, current, false, false, inout a); }
+    w.captured = false;
+    w.cancelled = !a.consumed;
+    a.restore = w.physical & 51u16;
+}
+
+@max_stack(4096)
+fn tab(inout w: WindowSwitch, state: u32, r: RouterRing, current: u64, inout a: RouterSwitchAction) {
+    if state == RELEASE {
+        a.consumed = w.tab == 2u8;
+        w.tab = 0u8;
+        return;
+    }
+    if w.tab == 1u8 || (w.physical & 48u16) == 0u16 || (w.physical & 204u16) != 0u16 || w.escape == 1u8 || w.cancelled {
+        a.consumed = w.tab == 2u8 || w.captured;
+        w.tab = if a.consumed { 2u8 } else { 1u8 };
+        return;
+    }
+    w.tab = 2u8;
+    a.consumed = true;
+    if !w.cycling {
+        if !r.admitted {
+            a.refused = true;
+            return;
+        }
+        w.position = r.current;
+        w.origin = r.origin;
+        w.cycling = true;
+        w.preview = current;
+    }
+    a.started = !w.captured;
+    w.captured = true;
+    if (w.physical & 3u16) != 0u16 { a.index = if r.previous != 0usize { r.previous } else { r.last }; }
+    else { a.index = if r.next != 0usize { r.next } else { r.first }; }
+    if a.index != 0usize { a.action = RAISE; }
+}
+
+@max_stack(4096)
+pub fn switch_event(inout w: WindowSwitch, e: RouterEvent, r: RouterRing, current: u64) -> RouterSwitchAction {
+    var a = reconcile(inout w, r, current);
+    if e.tag != KEY_EVENT {
+        if e.tag == RESYNC { reset_switch(inout w); }
+        else if w.cycling {
+            finish(inout w, r, current, false, false, inout a);
+            w.cancelled = true;
+        }
+        return a;
+    }
+    let bit = modifier_bit(e.key);
+    if bit != 0u16 { modifier(inout w, bit, e.state, r, current, inout a); }
+    else if e.key == TAB { tab(inout w, e.state, r, current, inout a); }
+    else if e.key == ESCAPE {
+        if e.state == RELEASE {
+            a.consumed = w.escape == 2u8;
+            w.escape = 0u8;
+        }
+        else if w.escape == 2u8 { a.consumed = true; }
+        else if w.captured && w.escape != 1u8 {
+            w.escape = 2u8;
+            a.consumed = true;
+            if w.cycling { finish(inout w, r, current, true, false, inout a); }
+            w.cancelled = true;
+        } else { w.escape = 1u8; }
+    }
+    return a;
+}
+
+// Balance delivered edges after the registry operation and before desktop pointer reset.
+@max_stack(4096)
+pub fn outcome(inout s: RouterSeatSnapshot, a: RouterSwitchAction, before: u64, after: u64, success: bool, changed: bool, inout out: RouterCommandBatch) -> u64
+ensures(out.count <= 15usize) {
+    begin(inout out);
+    out.consumed = a.consumed;
+    var focus = 0u64;
+    if a.action == RAISE {
+        if success {
+            s.switching.position = a.index;
+            s.switching.preview = after;
+            out.changed = true;
+        }
+        if success || before != after { focus = after; }
+    } else if a.action != 0u32 && success {
+        out.changed = changed;
+        if !a.suppress_focus && (a.index != 0usize || a.target != 0u64) { focus = after; }
+    }
+    if a.started { switch_modifiers(inout s, 51u16, RELEASE, inout out, 0usize); }
+    if a.started || (focus != 0u64 && focus != s.view_focus) {
+        let n = out.count;
+        release_pointer(inout s, inout out, n);
+        out.reset_pointer = true;
+    }
+    return focus;
+}
+
+@max_stack(4096)
+pub fn restore_focus(inout s: RouterSeatSnapshot, focus: u64, primary: u64, restore: u16, inout out: RouterCommandBatch)
+ensures(out.count <= 10usize) {
+    begin(inout out);
+    if focus != 0u64 { focus_view(inout s, focus, primary, false, inout out, 0usize); }
+    let n = out.count;
+    switch_modifiers(inout s, restore, PRESS, inout out, n);
+}
+
+@max_stack(4096)
+pub fn resync(inout s: RouterSeatSnapshot, inout out: RouterCommandBatch)
+ensures(out.count <= 15usize && s.buttons == 0u32 && s.navigation_keys == 0u32) {
+    begin(inout out);
+    switch_modifiers(inout s, 255u16, RELEASE, inout out, 0usize);
+    let n = out.count;
+    release_pointer(inout s, inout out, n);
+    s.navigation_keys = 0u32;
+    out.changed = true;
+    out.consumed = true;
+}

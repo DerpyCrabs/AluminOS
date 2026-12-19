@@ -1,0 +1,104 @@
+import geometry.{ KhImage, KhLayout, OK, INVALID, CAPACITY, region_ok, growth, fits, valid_layout };
+import bitmap.{ FIXED, footprint };
+import pool.{ KhState, active, init, grow, enable, enter, leave, retire, close };
+import policy.{ possible, allocate, release };
+import blocks.{ is_live };
+
+@repr(C)
+pub struct KhStats {
+    pub ready: bool,
+    pub capacity: usize,
+    pub used: usize,
+    pub cached: usize,
+    pub regions: usize,
+    pub pending: usize,
+    pub words: usize,
+}
+
+@repr(C)
+pub struct KhPlan { pub status: u32, pub words: usize = 0 }
+
+@repr(C)
+pub struct KhMove { pub address: usize = 0, pub copy_bytes: usize = 0 }
+
+// All state access is serialized by the caller's IRQ-masked heap lock.
+// Each independent instance starts with a zero header and FIXED words.
+// Queries accept shared views and never drain or reserve.
+@export("C")
+pub fn kh_stats(s: KhState) -> KhStats can(LockLevel <= 2) {
+    return KhStats { ready: active(s), capacity: s.capacity, used: s.used, cached: s.cached,
+        regions: s.regions, pending: s.pending, words: if active(s) { s.words } else { FIXED } };
+}
+
+@export("C")
+pub fn kh_init(inout s: KhState, m: MutSlice[usize], image: KhImage) -> u32 can(LockLevel <= 2) {
+    return init(inout s, m, image);
+}
+
+@export("C")
+pub fn kh_enable(inout s: KhState, cpus: usize) -> bool can(LockLevel <= 2) {
+    return enable(inout s, cpus);
+}
+
+@export("C")
+pub fn kh_growth_bytes(bytes: usize) -> usize { return growth(bytes); }
+
+// Additional words needed for this extent. Recheck capacity and overlap
+// during publication, since preparation may race another producer.
+@export("C")
+pub fn kh_prepare(base: usize, bytes: usize, current: usize) -> KhPlan {
+    if !region_ok(base, bytes) { return KhPlan { status: INVALID, ..default }; }
+    if !fits(current, bytes) { return KhPlan { status: CAPACITY, ..default }; }
+    return KhPlan { status: OK, words: footprint(bytes) };
+}
+
+@export("C")
+pub fn kh_grow(inout s: KhState, m: MutSlice[usize], base: usize, bytes: usize, reclaimable: bool) -> u32 can(LockLevel <= 2) {
+    return grow(inout s, m, base, bytes, reclaimable);
+}
+
+@export("C")
+pub fn kh_can_allocate(s: KhState, m: Slice[usize], l: KhLayout) -> bool can(LockLevel <= 2) {
+    return possible(s, m, l);
+}
+
+@export("C")
+pub fn kh_alloc(inout s: KhState, m: MutSlice[usize], l: KhLayout) -> usize can(LockLevel <= 2) {
+    if !active(s) { return 0usize; }
+    let Some(h0) = enter(inout s, m.len()) else { return 0usize; };
+    var h = move h0;
+    let p = allocate(inout h, m, l);
+    leave(inout s, move h);
+    return p;
+}
+
+@export("C")
+pub fn kh_dealloc(inout s: KhState, m: MutSlice[usize], p: usize, l: KhLayout) -> bool can(LockLevel <= 2) {
+    if !active(s) { return false; }
+    let Some(h0) = enter(inout s, m.len()) else { return false; };
+    var h = move h0;
+    let ok = release(inout h, m, p, l);
+    leave(inout s, move h);
+    return ok;
+}
+
+// Keep the source live across the caller's physical copy. On success
+// finish with kh_dealloc(source), or cancel with kh_dealloc(destination).
+@export("C")
+pub fn kh_realloc(inout s: KhState, m: MutSlice[usize], p: usize, l: KhLayout, bytes: usize) -> KhMove can(LockLevel <= 2)
+ensures(result.copy_bytes <= bytes && result.copy_bytes <= l.bytes && (result.address != 0usize || result.copy_bytes == 0usize)) {
+    let failed = KhMove { ..default };
+    if !active(s) || !valid_layout(l) || !is_live(s, m[..], p, l) { return failed; }
+    let next = KhLayout { bytes: bytes, alignment: l.alignment, cpu: l.cpu };
+    let addr = kh_alloc(inout s, m, next);
+    if addr == 0usize { return failed; }
+    return KhMove { address: addr, copy_bytes: if bytes < l.bytes { bytes } else { l.bytes } };
+}
+
+@export("C")
+pub fn kh_retire(inout s: KhState, m: MutSlice[usize]) -> usize can(LockLevel <= 2) { return retire(inout s, m); }
+
+// End an isolated instance only after its clients and retirement queue
+// are empty. The caller then releases all remaining backing owners.
+@export("C")
+pub fn kh_close(inout s: KhState) -> bool can(LockLevel <= 2) { return close(inout s); }

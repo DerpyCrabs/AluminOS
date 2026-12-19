@@ -1,0 +1,4 @@
+import c_abi.{ Runtime };
+
+// DL2001
+fn bypass(runtime: Runtime) -> u32 { return runtime.pid; }

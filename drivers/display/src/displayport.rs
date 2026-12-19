@@ -16,6 +16,10 @@ impl Link {
         Some(Self { rate, lanes })
     }
 
+    pub const fn dpcd(self) -> (u8, u8) {
+        (self.rate, self.lanes)
+    }
+
     /// Transport bandwidth for uncompressed RGB, before optional FEC.
     pub fn carries_rgb(&self, pixel_clock_hz: u32, bits_per_component: u8) -> bool {
         let payload = u64::from(self.rate) * 216_000_000 * u64::from(self.lanes);

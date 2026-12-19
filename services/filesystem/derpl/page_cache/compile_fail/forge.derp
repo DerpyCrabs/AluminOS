@@ -1,0 +1,7 @@
+import cache.{ FlushTicket };
+
+// DL2001
+@max_stack(4096)
+fn forge() -> FlushTicket {
+    return FlushTicket { key: 1u64 };
+}

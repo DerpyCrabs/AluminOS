@@ -1,0 +1,6 @@
+import mailbox.{ Ticket };
+// DL3102
+fn duplicate(own ticket: Ticket, publish: fn(own Ticket)) {
+    publish(move ticket);
+    publish(move ticket);
+}

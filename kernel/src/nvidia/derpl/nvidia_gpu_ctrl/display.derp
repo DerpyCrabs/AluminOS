@@ -1,0 +1,151 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import wire.{ BOUNDS, BUSY, FAULT, CLOCK, TIMEOUT, Timer, timer, sample, SEQUENCE };
+
+@repr(C)
+pub struct PushPlan {
+    pub status: u32 = 0, pub start: u32 = 0, pub put: u32 = 0, pub jump: u32 = u32.MAX,
+    pub ticket: u64 = 0,
+}
+
+// A non-sentinel jump requires writing 0x20000000 at that byte offset and publishing PUT=0 before PUT=plan.put.
+// The chase gap applies ahead of GET. The last dword is always available for JUMP.
+@export("C")
+pub fn nvctrl_plan(put: u32, get: u32, words: u32, bytes: u32) -> PushPlan
+ensures(result.status != 0 || (result.put <= bytes - 4 && result.put == result.start + words * 4 &&
+    ((result.start == put && result.jump == u32.MAX && (get <= put || result.put + 20 < get)) ||
+    (result.start == 0 && result.jump == put && get <= put && result.put + 20 < get)))) {
+    if bytes < 32 || bytes > 65536 || ((put | get | bytes) & 3) != 0 || put > bytes - 4 || get > bytes - 4 || words == 0 || words > (bytes - 24) / 4 {
+        return PushPlan { status: BOUNDS, ..default };
+    }
+    let n = words * 4;
+    if put < get {
+        if put + n + 20 >= get { return PushPlan { status: BUSY, ..default }; }
+    } else if put + n > bytes - 4 {
+        if n + 20 >= get { return PushPlan { status: BUSY, ..default }; }
+        return PushPlan { put: n, jump: put, ..default };
+    }
+    return PushPlan { start: put, put: put + n, ..default };
+}
+
+pub linear struct Reservation { ticket: u64, next: u32, offset: u32, mode: u32, begun: bool, time: Timer }
+enum Slot { Empty, Writing(Reservation), Pending(Reservation), Failed(Reservation) }
+struct Ring { put: u32 = 0, last: u32 = u32.MAX, stamp: u64 = 0 }
+struct Display { serial: u64, rings: [Ring; 33], slots: [Slot; 33] }
+
+fn release(own item: Reservation) { let Reservation { ticket: _, next: _, offset: _, mode: _, begun: _, time: _ } = move item; }
+fn clear(own slot: Slot) {
+    match move slot {
+        Slot.Empty => {}, Slot.Writing(a) => { release(move a); }, Slot.Pending(a) => { release(move a); }, Slot.Failed(a) => { release(move a); },
+    }
+}
+impl Display {
+    pub fn dispose(own self) {
+        let Display { serial: _, rings: _, slots } = move self;
+        for slot in move slots { clear(move slot); }
+    }
+}
+static DISPLAY: IrqLinearOrderedMutex[Display, 3] = IrqLinearOrderedMutex::[Display, 3].new(Display {
+        serial: 0, slots: [Slot.Empty; 33], rings: [Ring { ..default }; 33],
+    });
+fn vacant(s: Slot) -> bool { match s { Slot.Empty => { return true; }, _ => { return false; } } }
+
+// Rings 0..31 are windows, 32 is core. Modes 0/1 are FIFO/immediate, 2 is core. Mode 3 publishes setup commands without a notifier.
+@export("C")
+pub fn nvctrl_reserve(ring: usize, get: u32, words: u32, bytes: u32, offset: u32, mode: u32) -> PushPlan can(LockLevel <= 3) {
+    return DISPLAY.with::[PushPlan](|inout d| {
+            if ring > 32 || mode > 3 || (mode != 3 && (ring == 32) != (mode == 2)) || offset > 4080 || (offset & 15) != 0 || d.serial == u64.MAX { return PushPlan { status: BOUNDS, ..default }; }
+            if !vacant(d.slots[ring]) || (mode < 2 && d.rings[ring].last == offset) { return PushPlan { status: BUSY, ..default }; }
+            var plan = nvctrl_plan(d.rings[ring].put, get, words, bytes);
+            if plan.status == 0 {
+                d.serial += 1; plan.ticket = d.serial;
+
+                install(inout d.slots[ring], Reservation { ticket: d.serial, next: plan.put, offset: offset, mode: mode, begun: false, time: timer(0, 0) });
+            }
+            return plan;
+        });
+}
+
+@export("C")
+pub fn nvctrl_progress(word: u32, mode: u32) -> u32
+ensures(result == 0 || result == 4 || result == u32.MAX)
+ensures(result != 4 || (word >> 30) == 2 || ((word >> 30) == 1 && mode < 2)) {
+    let state = word >> 30;
+    if mode > 2 || state == 3 { return u32.MAX; }
+    if state == 0 || (mode == 2 && state == 1) { return 0; }
+    if mode == 0 && (word & 512) != 0 { return u32.MAX; }
+    return 4;
+}
+
+@export("C")
+pub fn nvctrl_stamp(lo: u32, hi: u32, again_lo: u32, again_hi: u32) -> u64
+ensures(result == u64.MAX || (lo != 1 && hi <= 0x1fffffff && lo == again_lo && hi == again_hi && result == ((lo as u64) | ((hi as u64) << 32)))) {
+    if lo == 1 || hi > 0x1fffffff || lo != again_lo || hi != again_hi { return u64.MAX; }
+    return (lo as u64) | ((hi as u64) << 32);
+}
+
+fn observe(inout p: Reservation, word: u32, stamp: u64, previous: u64, now: u64) -> u32
+ensures(result != 0 || p.mode == 2 || (stamp <= 0x1fffffffffffffff && stamp > previous && (stamp as u32) != 1)) {
+    if !p.begun {
+        let progress = nvctrl_progress(word, p.mode);
+        if progress == u32.MAX { return FAULT; }
+        let status = sample(inout p.time, now, progress == 4, 2000000000);
+        if status != 0 || p.mode == 2 { return status; }
+        p.begun = true; p.time = timer(now, 10000000);
+    }
+    let fresh = stamp <= 0x1fffffffffffffff && (stamp as u32) != 1 && stamp > previous;
+    return sample(inout p.time, now, fresh, 1000000000);
+}
+
+// 0 cancel before publication, 1 publish, 2 observe, 3 uncertain write, 4 confirmed reset.
+// A GET sample alone never releases a scanout. Pass the stable stamp from nvctrl_stamp.
+fn advance(inout ring: Ring, inout slot: Slot, ticket: u64, event: u32, word: u32, stamp: u64, now: u64) -> u32
+ensures(result != 0 || event == 0 || event == 1 || event == 2 || event == 4) {
+    if event == 4 {
+        let old = move slot;
+        slot = Slot.Empty; clear(move old); ring.put = 0; ring.stamp = 0; ring.last = u32.MAX; return 0;
+    }
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return SEQUENCE; },
+        Slot.Failed(a) => { slot = Slot.Failed(move a); return FAULT; },
+        Slot.Writing(a) => {
+            if a.ticket != ticket || (event != 0 && event != 1 && event != 3) { slot = Slot.Writing(move a); return SEQUENCE; }
+            if event == 3 { slot = Slot.Failed(move a); return FAULT; }
+            if event == 0 { release(move a); slot = Slot.Empty; return 0; }
+            ring.put = a.next;
+            if a.mode == 3 { release(move a); slot = Slot.Empty; return 0; }
+            ring.last = a.offset;
+            var p = move a; p.time = timer(now, 20000000);
+            slot = Slot.Pending(move p); return 0;
+        },
+        Slot.Pending(a) => {
+            if a.ticket != ticket || (event != 2 && event != 3) { slot = Slot.Pending(move a); return SEQUENCE; }
+            if event == 3 { slot = Slot.Failed(move a); return FAULT; }
+            var p = move a;
+            let status = observe(inout p, word, stamp, ring.stamp, now);
+            if status == BUSY { slot = Slot.Pending(move p); return BUSY; }
+            if status != 0 { slot = Slot.Failed(move p); return status; }
+            if p.mode != 2 { ring.stamp = stamp; }
+            release(move p); slot = Slot.Empty; return 0;
+        },
+    }
+}
+@export("C")
+pub fn nvctrl_display(ring: usize, ticket: u64, event: u32, word: u32, stamp: u64, now: u64) -> u32 can(LockLevel <= 3) {
+    return DISPLAY.with::[u32](|inout d| {
+            if ring >= 33 { return BOUNDS; }
+            return advance(inout d.rings[ring], inout d.slots[ring], ticket, event, word, stamp, now);
+        });
+}
+
+@export("C")
+pub fn nvctrl_drain(target: u32, get: u32, ring: bool, start: u64, previous: u64, now: u64, timeout: u64, reads_left: u32) -> u32
+ensures(result != 0 || get == target) {
+    if target >= 4096 || (target & 3) != 0 || (!ring && target == 0) { return BOUNDS; }
+    if reads_left == 0 { return TIMEOUT; }
+    if get >= 4096 || (get & 3) != 0 || (!ring && get > target) { return BOUNDS; }
+    if get == target { return 0; }
+    if now < previous || previous < start { return CLOCK; }
+    if now - start >= timeout || reads_left == 1 { return TIMEOUT; }
+    return BUSY;
+}
+fn install(inout slot: Slot, own item: Reservation) { clear(move slot); slot = Slot.Writing(move item); }

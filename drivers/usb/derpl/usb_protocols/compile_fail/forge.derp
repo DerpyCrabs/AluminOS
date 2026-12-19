@@ -1,0 +1,6 @@
+import hub.{ HubSlot };
+
+// DL2001
+fn forge(number: u8) -> HubSlot {
+    return HubSlot { number: number };
+}

@@ -1,0 +1,3 @@
+import state.{ DcEntry };
+// DL3101
+fn abandon(own dc: DcEntry) {}

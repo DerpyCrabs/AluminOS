@@ -1,0 +1,152 @@
+import state.{ Client, Image };
+import wire.{ Kind, Request };
+
+fn device(inout c: Client, id: u32, op: u32) can(Alloc) {
+    c.output.begin(id, op);
+    c.output.uint(8);
+    c.output.uint(c.screen.device as u32);
+    c.output.uint((c.screen.device >> 32) as u32);
+    c.output.end();
+}
+
+fn feedback(inout c: Client, id: u32) can(Alloc) {
+    c.output.begin(id, 1);
+    c.output.uint(c.screen.table_size);
+    c.output.finish(c.screen.table, false);
+    device(inout c, id, 2);
+    device(inout c, id, 4);
+    // Keep each array within a 4096-byte Wayland message, including
+    // the header and length. Padding is excluded from the array length.
+    var first = 0u32;
+    while first < c.screen.formats {
+        let left = c.screen.formats - first;
+        let n = if left > 2042 { 2042u32 } else { left };
+        c.output.begin(id, 5);
+        c.output.uint(n * 2);
+        let end = first + n;
+        while first < end {
+            let high = if first + 1 < end { (first + 1) << 16 } else { 0u32 };
+            c.output.uint(first | high);
+            first += 2;
+        }
+        c.output.end();
+    }
+    c.output.one(id, 6, 0);
+    c.output.empty(id, 3);
+    c.output.empty(id, 0);
+}
+
+// The descriptor has no bytes in the message, but occupies argument a.
+fn add_plane(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if r.b >= 4 { return c.fail(m.id, 1, "invalid plane index"); }
+    for j in 0usize..c.rights.len() {
+        let other = c.rights.as_slice()[j];
+        if other.owner == m.key && other.plane == r.b { return c.fail(m.id, 2, "duplicate plane"); }
+    }
+    let modifier = ((r.e as u64) << 32) | (r.f as u64);
+    if m.image.planes != 0 && m.image.modifier != modifier { return c.fail(m.id, 4, "inconsistent modifier"); }
+    let j = c.pending_fd() ?? return c.bad();
+    var fd = c.rights.as_slice()[j];
+    fd.owner = m.key;
+    fd.plane = r.b;
+    fd.offset = r.c;
+    fd.stride = r.d;
+    c.rights.set(j, fd);
+    c.objects.at[i].m.image.modifier = modifier;
+    c.objects.at[i].m.image.planes += 1;
+    if r.b == 0 {
+        c.objects.at[i].m.image.fd = fd.fd;
+        c.objects.at[i].m.image.offset = fd.offset;
+        c.objects.at[i].m.image.stride = fd.stride;
+    }
+    return true;
+}
+
+fn assign_planes(inout c: Client, from_key: u64, to_key: u64) {
+    for j in 0usize..c.rights.len() {
+        var fd = c.rights.as_slice()[j];
+        if fd.owner == from_key {
+            fd.owner = to_key;
+            c.rights.set(j, fd);
+        }
+    }
+}
+
+fn create_buffer(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    c.objects.at[i].m.used = true;
+    let immediate = r.op == 3;
+    var image = m.image;
+    image.width = if immediate { r.b } else { r.a };
+    image.height = if immediate { r.c } else { r.b };
+    image.format = if immediate { r.d } else { r.c };
+    image.flags = if immediate { r.e } else { r.d };
+    var error = 0u32;
+    if image.planes == 0 { error = 3; }
+    for j in 0usize..c.rights.len() {
+        let fd = c.rights.as_slice()[j];
+        if fd.owner == m.key && fd.plane >= image.planes { error = 3; }
+    }
+    if image.width as i32 <= 0 || image.height as i32 <= 0 { error = 5; }
+    if error != 0 {
+        assign_planes(inout c, m.key, u64.MAX);
+        if immediate { return c.fail(m.id, error, "invalid buffer parameters"); }
+        c.output.empty(m.id, 1);
+        return true;
+    }
+    var b = 0usize;
+    if immediate {
+        b = c.add(r.a, Kind.Buffer, 1, 0) ?? return false;
+    } else {
+        b = c.allocate_id(Kind.Buffer, 1, 0) ?? return false;
+    }
+    image.token = c.objects.at[b].m.key;
+    assign_planes(inout c, m.key, image.token);
+    c.objects.at[b].m.image = image;
+    if !immediate { c.output.one(m.id, 0, c.objects.at[b].m.id); }
+    return true;
+}
+
+pub fn dmabuf(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if r.op == 0 { return c.remove(i); }
+    if m.kind == Kind.Dmabuf {
+        if r.op == 1 {
+            let _ = c.add(r.a, Kind.Params, m.version, 0) ?? return false;
+            return true;
+        }
+        var key = 0u64;
+        if r.op == 3 {
+            let s = c.lookup(r.b, Kind.Surface) ?? return c.bad();
+            key = c.objects.at[s].m.key;
+        }
+        let _ = c.add(r.a, Kind.Feedback, m.version, key) ?? return false;
+        feedback(inout c, r.a);
+        return true;
+    }
+    if m.used { return c.fail(m.id, 0, "parameters already used"); }
+    if r.op == 1 { return add_plane(inout c, i, r); }
+    return create_buffer(inout c, i, r);
+}
+
+pub fn read_planes(c: Client, image: Image, out: MutSlice[u64]) -> bool {
+    if image.planes == 0 { return false; }
+    out[0] = image.width as u64;
+    out[1] = image.height as u64;
+    out[2] = image.format as u64;
+    out[3] = image.flags as u64;
+    out[4] = image.modifier;
+    out[5] = image.planes as u64;
+    for j in 6usize..18usize { out[j] = 0; }
+    for j in 0usize..c.rights.len() {
+        let fd = c.rights.as_slice()[j];
+        if fd.owner == image.token {
+            let p = 6usize + (fd.plane as usize) * 3;
+            out[p] = fd.fd;
+            out[p + 1] = fd.offset as u64;
+            out[p + 2] = fd.stride as u64;
+        }
+    }
+    return true;
+}

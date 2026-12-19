@@ -1,0 +1,221 @@
+// One producer per slot. The audio callback never waits on the descriptor table.
+// HEAD contains a 40-bit frame count, phase in 160ths, state, rate and epoch.
+// A simultaneous pause, close or flush invalidates an in-flight sample.
+pub const N: usize = 16;
+pub const CAP: u32 = 16384;
+pub const PCM: u32 = 1;
+pub const CTL: u32 = 2;
+pub const TIMER: u32 = 3;
+pub const CLIENT: u32 = 4;
+pub const PULSE: u32 = 5;
+pub const CAPTURE: u32 = 6;
+pub const OPEN: u32 = 0;
+pub const SETUP: u32 = 1;
+pub const PREPARED: u32 = 2;
+pub const RUNNING: u32 = 3;
+pub const XRUN: u32 = 4;
+pub const DRAINING: u32 = 5;
+pub const PAUSED: u32 = 6;
+const PLAY: u32 = 9;
+pub const RECORD: u32 = 10;
+const MASK: u64 = 0xffffffffff;
+const SLOW: u64 = 1u64 << 52;
+static HEAD: [AtomicU64; N] = [AtomicU64.new(0u64); N];
+static TAIL: [AtomicU64; N] = [AtomicU64.new(0u64); N];
+static GAIN: [AtomicU64; N] = [AtomicU64.new(0u64); N];
+static DATA: [AtomicU64; 262144] = [AtomicU64.new(0u64); 262144];
+static MASTER: AtomicU64 = AtomicU64.new(0x6400000064u64);
+
+pub struct Stream {
+    pub id: u32 = 0, pub owner: u32 = 0, pub kind: u32 = 0,
+    pub fmt: u32 = 2, pub channels: u32 = 2, pub rate: u32 = 48000,
+    pub capacity: u32 = CAP, pub period: u32 = 512, pub avail: u64 = 1,
+    pub start: u64 = 1, pub boundary: u64 = 0x4000000000000000,
+    pub trigger: u64 = 0, pub timestamp: u32 = 0, pub auth: bool = false, pub periodic: bool = false,
+    pub credit: u32 = 0, pub drain: u32 = 0, pub pending: bool = false,
+    pub ticks: u64 = 0, pub active: bool = false, pub extended: bool = false,
+}
+pub struct Book {
+    pub slots: [Stream; N], pub serial: u32,
+}
+impl Book {
+    pub fn index(self, id: u32) -> usize {
+        for i in 0usize..N { if id != 0 && self.slots[i].id == id { return i; } }
+        return N;
+    }
+    pub fn add(inout self, kind: u32, owner: u32) -> usize {
+        for i in 0usize..N {
+            if self.slots[i].id != 0 { continue; }
+            if self.serial >= 0x7ffffffe { return N; }
+            self.serial += 1;
+            self.slots[i] = Stream { id: self.serial, kind: kind, owner: owner, ..default };
+            reset(i, OPEN, 48000);
+            volume(i, 65536, 65536);
+            return i;
+        }
+        return N;
+    }
+    pub fn remove(inout self, i: usize) {
+        reset(i, OPEN, 48000);
+        self.slots[i] = Stream { ..default };
+    }
+}
+pub fn width(s: Stream) -> u32 { return if s.fmt == 2 { 2u32 } else { 4u32 }; }
+pub fn stride(s: Stream) -> u32 { return s.channels * width(s); }
+pub fn master() -> u64 { return MASTER.load(Ordering.Acquire); }
+pub fn set_master(v: u64) { MASTER.store(v, Ordering.Release); }
+pub fn volume(i: usize, left: u32, right: u32) {
+    GAIN[i].store(left as u64 | (right as u64 << 32), Ordering.Release);
+}
+pub fn state(i: usize) -> u32 {
+    let v = ((HEAD[i].load(Ordering.Acquire) >> 48) & 15) as u32;
+    return if v == RECORD { RUNNING } else { v };
+}
+@export("C")
+pub fn laud_pending() -> bool {
+    for i in 0usize..N {
+        let h = HEAD[i].load(Ordering.Acquire);
+        let st = ((h >> 48) & 15) as u32;
+        if st == RUNNING || st == DRAINING || (st == PLAY && written(i) > (h & MASK)) { return true; }
+    }
+    return false;
+}
+pub fn change(i: usize, st: u32) {
+    loop {
+        let h = HEAD[i].load(Ordering.Acquire);
+        let next = (h & 0xfff0ffffffffffff) | (st as u64 << 48);
+        if let Ok(_) = HEAD[i].compare_exchange(h, next, Ordering.AcqRel, Ordering.Acquire) { return; }
+    }
+}
+pub fn resume(i: usize, cork: bool) { change(i, if cork { PAUSED } else { PLAY }); }
+pub fn reset(i: usize, st: u32, rate: u32) {
+    let epoch = ((HEAD[i].load(Ordering.Acquire) >> 53) + 1) & 2047;
+    let base = (epoch << 53) | (if rate == 44100 { SLOW } else { 0u64 });
+    HEAD[i].store(base, Ordering.Release);
+    TAIL[i].store(0, Ordering.Release);
+    change(i, st);
+}
+pub fn written(i: usize) -> u64 { return TAIL[i].load(Ordering.Acquire); }
+pub fn played(i: usize) -> u64 { return HEAD[i].load(Ordering.Acquire) & MASK; }
+pub fn queued(i: usize) -> u32 { return (written(i) - played(i)) as u32; }
+pub fn get(b: Slice[u8], pos: usize, size: usize) -> u64 {
+    var value = 0u64;
+    for k in 0usize..size { value |= b[pos + k] as u64 << (8 * k) as u64; }
+    return value;
+}
+pub fn put(inout b: MutSlice[u8], pos: usize, value: u64, size: usize) {
+    for k in 0usize..size { b[pos + k] = (value >> (8 * k) as u64) as u8; }
+}
+// Signed Q31 keeps S32 precision and avoids floating point in kernel callbacks.
+fn decode(b: Slice[u8], pos: usize, fmt: u32) -> u32 {
+    if fmt == 2 { return get(b, pos, 2) as u32 << 16; }
+    let raw = get(b, pos, 4) as u32;
+    if fmt == 10 { return raw; }
+    let exp = (raw >> 23) & 255;
+    if exp == 255 || exp < 96 { return 0; }
+    let neg = (raw >> 31) != 0;
+    if exp >= 127 { return if neg { 0x80000000u32 } else { 0x7fffffffu32 }; }
+    let magnitude = (((raw & 0x7fffff) | 0x800000) << 7) >> (126 - exp);
+    return if neg { (-(magnitude as i64)) as u32 } else { magnitude };
+}
+fn binary32(v: i32) -> u32 {
+    if v == 0 { return 0; }
+    let mag = if v < 0 { (-(v as i64)) as u32 } else { v as u32 };
+    let shift = leading_zeros(mag) as u32;
+    return (v as u32 & 0x80000000) | ((127 - shift) << 23) | (((mag << shift) >> 8) & 0x7fffff);
+}
+pub fn push(i: usize, s: Stream, data: Slice[u8], frames: u32) -> u32 {
+    let step = stride(s) as usize;
+    let n = min(frames, s.capacity - queued(i));
+    if data.len() / step < n as usize { return 0; }
+    let tail = written(i);
+    for j in 0usize..n as usize {
+        let left = decode(data, j * step, s.fmt);
+        let right = decode(data, (j + 1) * step - width(s) as usize, s.fmt);
+        DATA[i * CAP as usize + (tail as usize + j) % CAP as usize].store(left as u64 | (right as u64 << 32), Ordering.Relaxed);
+    }
+    TAIL[i].store(tail + n as u64, Ordering.Release);
+    return n;
+}
+pub fn capture_read(i: usize, s: Stream, inout data: MutSlice[u8], frames: u32) -> u32 {
+    let n = min(frames, queued(i));
+    let head = HEAD[i].load(Ordering.Acquire);
+    let bytes = width(s) as usize;
+    for j in 0usize..n as usize {
+        let pair = DATA[i * CAP as usize + ((head & MASK) as usize + j) % CAP as usize].load(Ordering.Relaxed);
+        for c in 0usize..s.channels as usize {
+            var word = (pair >> (32 * c) as u64) as u32;
+            if s.fmt == 2 { word = word >> 16; }
+            if s.fmt == 14 { word = binary32(word as i32); }
+            put(inout data, j * stride(s) as usize + c * bytes, word as u64, bytes);
+        }
+    }
+    HEAD[i].store(head + n as u64, Ordering.Release);
+    return n;
+}
+fn sample(i: usize, ref_pos: u64) -> u64 {
+    return DATA[i * CAP as usize + ref_pos as usize % CAP as usize].load(Ordering.Relaxed);
+}
+fn next_pair() -> [i32; 2] {
+    var sum = [0i64; 2];
+    let level = master();
+    for i in 0usize..N {
+        let head = HEAD[i].load(Ordering.Acquire);
+        let st = ((head >> 48) & 15) as u32;
+        if st != RUNNING && st != DRAINING && st != PLAY { continue; }
+        let pos = head & MASK;
+        let end = written(i);
+        if pos >= end {
+            if st != PLAY {
+                let stop = if st == RUNNING { XRUN } else { SETUP };
+                let swapped = HEAD[i].compare_exchange(head, (head & 0xfff0ffffffffffff) | (stop as u64 << 48), Ordering.AcqRel, Ordering.Acquire);
+            }
+            continue;
+        }
+        let a = sample(i, pos);
+        let b = if pos + 1 < end { sample(i, pos + 1) } else { a };
+        let t = (head >> 40) & 255;
+        let phase = t + (if (head & SLOW) != 0 { 147u64 } else { 160u64 });
+        let index = pos + phase / 160;
+        var next = (head & 0xffff000000000000) | ((phase % 160) << 40) | index;
+        if st == DRAINING && index == end { next = (next & 0xfff0ffffffffffff) | (SETUP as u64 << 48); }
+        let gain = GAIN[i].load(Ordering.Acquire);
+        if let Ok(_) = HEAD[i].compare_exchange(head, next, Ordering.AcqRel, Ordering.Acquire) {
+            for c in 0usize..2usize {
+                let shift = (32 * c) as u64;
+                let x = (a >> shift) as i32 as i64;
+                let y = (b >> shift) as i32 as i64;
+                let scale = (gain >> shift) as u32 as i64;
+                sum[c] += (x + (y - x) * t as i64 / 160) * scale / 65536;
+            }
+        }
+    }
+    var out = [0i32; 2];
+    for c in 0usize..2usize {
+        let v = sum[c] * (level >> (c * 32) as u64) as u32 as i64 / 100;
+        out[c] = max(-2147483648i64, min(2147483647i64, v)) as i32;
+    }
+    return out;
+}
+@export("C")
+pub fn laud_mix_frames(out: MutSlice[i16], frames: u32) -> u32 {
+    if out.len() / 2 < frames as usize { return 0; }
+    for j in 0usize..frames as usize {
+        let pair = next_pair();
+        for c in 0usize..2usize { out[2 * j + c] = (pair[c] >> 16) as i16; }
+    }
+    return frames;
+}
+@export("C")
+pub fn laud_mix_f32(out: MutSlice[f32], frames: u32) -> u32 {
+    if out.len() / 2 < frames as usize { return 0; }
+    for j in 0usize..frames as usize {
+        let pair = next_pair();
+        for c in 0usize..2usize {
+            let bits = binary32(pair[c]);
+            // Both types have 32 bits. Store the IEEE representation without a floating-point ABI call.
+            out[2 * j + c] = trust(Transmute) { transmute::[f32](bits) };
+        }
+    }
+    return frames;
+}

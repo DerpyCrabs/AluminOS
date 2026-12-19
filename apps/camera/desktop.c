@@ -8,7 +8,7 @@
 
 extern bool aluminos_desktop_sdl_start(unsigned int application, uint64_t source);
 extern void aluminos_desktop_sdl_stop(void);
-extern int camera_main(void);
+#include "camera.h"
 
 static pthread_t worker;
 static bool joinable;

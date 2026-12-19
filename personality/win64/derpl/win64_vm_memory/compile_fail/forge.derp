@@ -1,0 +1,6 @@
+import std.alloc.vec.{ Vec };
+import sections.{ View, Run };
+// DL2001
+fn forge(id: u64) -> View {
+    return View { pid: 1, base: 65536, offset: 0, len: 4096, object: id, key: 0, file_size: 0, cost: 0, private_runs: Vec::[Run].new() };
+}

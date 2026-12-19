@@ -1,17 +1,11 @@
 #![forbid(unsafe_code)]
-//! Per-CPU EEVDF-lite runqueue with Critical / Fair / Idle classes.
-//!
-//! Dense linear scan over `Vec<(T, SchedEntity)>` (typically <= 8 runnable tasks
-//! per CPU): zero pointer chasing, exact integer eligibility without division,
-//! and bounded virtual lag preservation across sleep and cross-CPU migration.
-
-use alloc::vec::Vec;
-
-use crate::entity::{
-    calc_delta_fair, flags, SchedClass, SchedEntity, CRITICAL_BUDGET_NS, CRITICAL_WINDOW_NS,
-    DEFAULT_SLICE_NS,
+//! Queue payload ownership and dispatch tickets.
+use crate::{
+    entity::{SchedClass, SchedEntity},
+    sc_ffi as sc,
+    wait::{Notify, WaitDomain},
 };
-
+use alloc::{sync::Arc, vec::Vec};
 /// Kernel-provided policy operations. Calls are serialized by the payload
 /// queue lock, including peers stealing work or publishing a wakeup.
 pub trait RunQueueOps: Sync {
@@ -27,233 +21,149 @@ pub struct Charge {
     pub credit: i64,
 }
 
-const NATIVE_CAPACITY: usize = 256;
-
-struct Native<T> {
-    ops: &'static dyn RunQueueOps,
-    cpu: usize,
-    id: fn(&T) -> u64,
-    running: Option<u64>,
-    tick_ns: u64,
-    dirty: bool,
+struct Local;
+impl Notify for Local {
+    fn notify(&self, _: usize) {}
 }
 
-impl<T> Native<T> {
-    fn enqueue(&self, item: &T, entity: &SchedEntity) {
-        assert!(self.ops.enqueue(self.cpu, (self.id)(item), entity), "native runqueue admission");
-    }
-
-    // The ABI has no arbitrary removal or priority update. Invalidate once
-    // under the payload lock, then discard stale IDs before the next pick.
-    // These removals charge no runtime and never dispatch a context.
-    fn rebuild(&mut self, entries: &[(T, SchedEntity)]) {
-        assert!(self.running.is_none());
-        loop {
-            let tid = self.ops.pick(self.cpu, true);
-            if tid == 0 { break; }
-            assert_eq!(self.ops.finish(self.cpu, 0, false).tid, tid);
-        }
-        for (item, entity) in entries {
-            self.enqueue(item, entity);
-        }
-        self.dirty = false;
-    }
-
-    fn finish(&mut self, delta: u64, sleep: bool) -> Option<Charge> {
-        let tid = self.running.take()?;
-        let elapsed = core::mem::take(&mut self.tick_ns).saturating_add(delta);
-        let charge = self.ops.finish(self.cpu, elapsed, sleep);
-        assert_eq!(charge.tid, tid, "native runqueue completion");
-        Some(charge)
-    }
+pub(crate) struct Entry<T> {
+    item: T,
+    tid: u64,
+    entity: SchedEntity,
+    temporary: bool,
 }
 
-// Wake placement, stealing and IRQ preemption need a view of the current
-// payloads. Derive it once per scan, including any tick projection, without
-// maintaining a second set of weighted counters alongside the native queue.
-#[derive(Default)]
-struct FairSum {
-    weighted: u128,
-    weight: u64,
+struct Dispatch {
+    tid: u64,
+    ticket: u64,
+    entity: SchedEntity,
+    temporary: bool,
+    elapsed: u64,
+    bound: bool,
 }
 
-impl FairSum {
-    fn eligible(&self, runtime: u64) -> bool {
-        u128::from(runtime) * u128::from(self.weight) <= self.weighted
-    }
-}
-
-/// Dense per-CPU queue of runnable payloads and the current task's timer state.
 pub struct RunQueue<T> {
-    entries: Vec<(T, SchedEntity)>,
-    native: Option<Native<T>>,
-    min_vruntime: u64,
-    /// Currently running task's entity (participates in `avg_vruntime` when Fair).
-    curr: Option<SchedEntity>,
-    /// Start of the current 1 ms Critical-class budget window.
-    critical_window_start_ns: u64,
-    /// Consumed Critical-class runtime in the current window.
-    critical_used_ns: u32,
+    pub(crate) domain: Arc<WaitDomain>,
+    cpu: usize,
+    entries: Vec<Entry<T>>,
+    pub(crate) mobile: Option<Arc<spin::Mutex<Vec<Entry<T>>>>>,
+    current: Option<Dispatch>,
+    key: Option<fn(&T) -> u64>,
+    ops: Option<&'static dyn RunQueueOps>,
+    pub(crate) now: u64,
+    pub(crate) notify: u64,
+}
+
+impl<T> Drop for RunQueue<T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl<T> RunQueue<T> {
+    pub(crate) fn clear(&mut self) {
+        if let Some(d) = self.current.take() {
+            self.domain.release(d.tid);
+        }
+        for e in self.entries.drain(..) {
+            self.domain.release(e.tid);
+        }
+    }
+
+    // Installation changes the Rust owner only. Tasks keep their original
+    // order, placement and accounting in the same CPU queue.
+    pub(crate) fn move_entries<U>(&mut self, dst: &mut RunQueue<U>, map: impl Fn(T) -> U) {
+        assert!(Arc::ptr_eq(&self.domain, &dst.domain));
+        assert_eq!(self.cpu, dst.cpu);
+        for Entry {
+            item,
+            tid,
+            entity,
+            temporary,
+        } in self.entries.drain(..)
+        {
+            dst.entries.push(Entry {
+                item: map(item),
+                tid,
+                entity,
+                temporary,
+            });
+        }
+    }
     pub fn with_capacity(cap: usize) -> Self {
+        let domain = WaitDomain::new(sc::LIMIT, 64, Arc::new(Local)).unwrap();
+        domain
+            .migration
+            .store(true, core::sync::atomic::Ordering::Release);
+        Self::in_domain(cap, domain, 0, None)
+    }
+
+    pub(crate) fn in_domain(
+        cap: usize,
+        domain: Arc<WaitDomain>,
+        cpu: usize,
+        key: Option<fn(&T) -> u64>,
+    ) -> Self {
         Self {
+            domain,
+            cpu,
+            mobile: None,
             entries: Vec::with_capacity(cap),
-            native: None,
-            min_vruntime: 0,
-            curr: None,
-            critical_window_start_ns: 0,
-            critical_used_ns: 0,
+            current: None,
+            key,
+            ops: None,
+            now: 0,
+            notify: 0,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn bind(&mut self, cpu: usize, ops: &'static dyn RunQueueOps, id: fn(&T) -> u64) {
-        self.native = Some(Native { ops, cpu, id, running: None, tick_ns: 0, dirty: false });
+        self.cpu = cpu;
+        self.ops = Some(ops);
+        self.key = Some(id);
     }
 
-    fn invalidate_ready(&mut self) {
-        if let Some(native) = &mut self.native {
-            native.dirty = true;
-        }
-    }
-
-    // After an in-place weight or slice change, the remaining interval
-    // starts from the already ticked entity with its new parameters.
-    fn replace_running(&mut self, entity: &SchedEntity) {
-        let Some(native) = &mut self.native else { return };
-        let Some(old) = native.finish(0, false) else { return };
-        native.rebuild(&[]);
-        assert!(native.ops.enqueue(native.cpu, old.tid, entity));
-        assert_eq!(native.ops.pick(native.cpu, true), old.tid);
-        native.running = Some(old.tid);
-        if self.entries.len() >= NATIVE_CAPACITY {
-            native.dirty = true;
-        } else {
-            for (item, e) in &self.entries {
-                native.enqueue(item, e);
-            }
-        }
-    }
-
-    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.queue(0, 0).len
     }
-
-    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
-
-    #[inline]
-    pub fn min_vruntime(&self) -> u64 {
-        self.min_vruntime
-    }
-
-    #[inline]
     pub fn curr(&self) -> Option<&SchedEntity> {
-        self.curr.as_ref()
+        self.current.as_ref().map(|d| &d.entity)
     }
-
-    #[inline]
     pub fn curr_mut(&mut self) -> Option<&mut SchedEntity> {
-        self.curr.as_mut()
+        self.current.as_mut().map(|d| &mut d.entity)
     }
-
-    /// Number of queued migratable tasks eligible to be stolen.
     pub fn nr_queued_migratable(&self) -> usize {
-        self.entries.iter().filter(|(_, e)| e.is_migratable()).count()
+        sc::sc_snapshot(self.domain.active(), self.cpu).queued_mig as usize
     }
-
-    /// Sum of `effective_util` across queued entries and `curr`.
     pub fn util_sum(&self, now_ns: u64) -> u16 {
-        let mut sum = 0u32;
-        if let Some(c) = &self.curr {
-            sum = sum.saturating_add(u32::from(c.effective_util(now_ns)));
+        if self.mobile.is_some() || now_ns == self.now {
+            return sc::sc_snapshot(self.domain.active(), self.cpu).util_sum;
         }
-        for (_, e) in &self.entries {
-            sum = sum.saturating_add(u32::from(e.effective_util(now_ns)));
-        }
-        sum.min(u32::from(u16::MAX)) as u16
+        self.entries
+            .iter()
+            .map(|e| &e.entity)
+            .chain(self.curr())
+            .fold(0u16, |sum, e| sum.saturating_add(e.effective_util(now_ns)))
     }
-
-    fn fair_entities(&self) -> impl Iterator<Item = &SchedEntity> {
-        self.curr.iter().chain(self.entries.iter().map(|(_, e)| e))
-            .filter(|e| e.sched_class() == SchedClass::Fair)
+    fn queue(&self, now: u64, solo: u64) -> sc::ScQueue {
+        sc::sc_queue(self.domain.active(), self.cpu, now, solo)
     }
-
-    fn fair_sum(&self) -> FairSum {
-        let mut sum = FairSum::default();
-        for e in self.fair_entities() {
-            sum.weight += u64::from(e.weight);
-            sum.weighted += u128::from(e.vruntime) * u128::from(e.weight);
-        }
-        sum
+    pub fn min_vruntime(&self) -> u64 {
+        self.queue(0, 0).minimum
     }
-
     pub fn avg_vruntime(&self) -> u64 {
-        let sum = self.fair_sum();
-        if sum.weight == 0 { self.min_vruntime }
-        else { (sum.weighted / u128::from(sum.weight)) as u64 }
+        self.queue(0, 0).average
     }
-
     pub fn is_eligible(&self, vruntime: u64) -> bool {
-        self.fair_sum().eligible(vruntime)
+        self.domain.active() == 0 || sc::sc_eligible(self.domain.active(), self.cpu, vruntime)
     }
-
-    fn update_min_vruntime(&mut self) {
-        let lowest = self.fair_entities().map(|e| e.vruntime).min();
-        if let Some(lowest) = lowest {
-            self.min_vruntime = self.min_vruntime.max(lowest);
-        }
+    pub fn enqueue(&mut self, item: T, entity: SchedEntity, migrated_or_woken: bool) {
+        self.enqueue_and_check_preempt(item, entity, migrated_or_woken, self.now);
     }
-
-    #[inline]
-    fn clamp_lag(lag: i64, slice_ns: u32, weight: u32, inv_weight: u32) -> i64 {
-        let vslice = calc_delta_fair(slice_ns as u64, weight, inv_weight);
-        let limit = (vslice.saturating_mul(2)).max(DEFAULT_SLICE_NS as u64) as i64;
-        lag.clamp(-limit, limit)
-    }
-
-    /// Place an entity into this runqueue (new task, wakeup, or migrated task).
-    ///
-    /// - `migrated_or_woken`: if true, renormalizes `vruntime = avg_v - vlag`
-    ///   and computes a fresh `deadline = vruntime + vslice`.
-    pub fn enqueue(&mut self, item: T, mut entity: SchedEntity, migrated_or_woken: bool) {
-        if entity.sched_class() == SchedClass::Fair {
-            if migrated_or_woken {
-                let avg = self.avg_vruntime();
-                let clamped_lag = Self::clamp_lag(
-                    entity.vlag,
-                    entity.slice_ns,
-                    entity.weight,
-                    entity.inv_weight,
-                );
-                entity.vruntime = if clamped_lag >= 0 {
-                    avg.saturating_sub(clamped_lag as u64)
-                } else {
-                    avg.saturating_add(clamped_lag.unsigned_abs())
-                };
-                entity.deadline = entity.vruntime.saturating_add(entity.vslice());
-            } else if entity.deadline <= entity.vruntime {
-                entity.deadline = entity.vruntime.saturating_add(entity.vslice());
-            }
-        }
-        if let Some(native) = &mut self.native {
-            if self.entries.len() + usize::from(self.curr.is_some()) >= NATIVE_CAPACITY {
-                native.dirty = true;
-            }
-            if !native.dirty {
-                native.enqueue(&item, &entity);
-            }
-        }
-        self.entries.push((item, entity));
-        self.update_min_vruntime();
-    }
-
-    /// Place an entity into this runqueue and report whether the newly placed
-    /// entity should preempt `curr` at `now_ns`.
     pub fn enqueue_and_check_preempt(
         &mut self,
         item: T,
@@ -261,66 +171,72 @@ impl<T> RunQueue<T> {
         migrated_or_woken: bool,
         now_ns: u64,
     ) -> bool {
-        self.enqueue(item, entity, migrated_or_woken);
-        let placed = &self.entries.last().expect("just enqueued").1;
-        self.should_preempt_curr(placed, now_ns)
+        let tid = self
+            .key
+            .map_or_else(|| crate::identity().unwrap().get(), |key| key(&item));
+        self.submit(item, tid, entity, migrated_or_woken, now_ns, self.cpu)
     }
-
-    /// Cooperative `yield_now`: relinquish positive virtual lag and push
-    /// `entity`'s deadline behind queued Fair peers so a peer runs next
-    /// immediately rather than spinning through the rest of `entity`'s slice.
-    /// For `Critical` tasks, relinquish the remainder of the current critical
-    /// budget window so a spinning RT/Critical waiter cannot priority-invert
-    /// and starve a `Fair` lock holder queued on the same CPU.
-    pub fn yield_entity(&mut self, entity: &mut SchedEntity, now_ns: u64) {
-        if entity.sched_class() == SchedClass::Critical {
-            if !self.entries.is_empty() {
-                self.critical_window_start_ns = now_ns;
-                self.critical_used_ns = CRITICAL_BUDGET_NS;
-            }
-            return;
+    pub(crate) fn submit(
+        &mut self,
+        item: T,
+        tid: u64,
+        entity: SchedEntity,
+        waking: bool,
+        now: u64,
+        caller: usize,
+    ) -> bool {
+        let id = self.domain.core_id();
+        let task = sc::sc_task(id, tid, now);
+        let temporary = task.state == 0;
+        if temporary {
+            self.domain
+                .register_entity(tid, entity)
+                .expect("task admission");
+        } else if task.entity != entity.into() {
+            assert_eq!(task.state, 1);
+            self.domain.refresh(tid, entity);
         }
-        if entity.sched_class() != SchedClass::Fair {
-            return;
-        }
-        let mut min_peer_deadline: Option<u64> = None;
-        for (_, e) in &self.entries {
-            if e.sched_class() == SchedClass::Fair {
-                min_peer_deadline =
-                    Some(min_peer_deadline.map_or(e.deadline, |d| d.min(e.deadline)));
-            }
-        }
-        let Some(peer_d) = min_peer_deadline else {
-            return;
+        let a = sc::sc_enqueue(id, tid, self.cpu, caller, now, waking);
+        assert_eq!(a.status, 0, "enqueue {tid} cpu {}", self.cpu);
+        self.now = now;
+        self.notify |= a.notify;
+        self.accept(item, tid, temporary, now);
+        a.preempt
+    }
+    pub(crate) fn accept(&mut self, item: T, tid: u64, temporary: bool, now: u64) {
+        let entity = sc::sc_task(self.domain.active(), tid, now).entity.into();
+        let entry = Entry {
+            item,
+            tid,
+            entity,
+            temporary,
         };
-        let avg = self.avg_vruntime();
-        if entity.vruntime < avg {
-            entity.vruntime = avg;
+        if let Some(pool) = &self.mobile
+            && entry.entity.flags & crate::entity::flags::MIGRATABLE != 0
+        {
+            pool.lock().push(entry);
+        } else {
+            self.entries.push(entry);
         }
-        let fresh = entity.vruntime.saturating_add(entity.vslice());
-        entity.deadline = fresh.max(peer_d.saturating_add(1));
     }
 
-    /// Update the priority/class of `curr`.
     pub fn update_curr_priority(&mut self, class: SchedClass, nice: i8) {
-        let Some(mut c) = self.curr.take() else {
+        let Some(d) = self.current.as_mut() else {
             return;
         };
-        let was_fair = c.sched_class() == SchedClass::Fair;
-        c.set_class(class, nice);
-        if c.sched_class() == SchedClass::Fair {
-            if !was_fair {
-                c.vruntime = self.avg_vruntime();
-            }
-            c.deadline = c.vruntime.saturating_add(c.vslice());
-        }
-        self.replace_running(&c);
-        self.curr = Some(c);
-        self.update_min_vruntime();
+        let id = self.domain.active();
+        let a = sc::sc_change(
+            id,
+            d.tid,
+            sc::ScPriority {
+                class_id: class as u8,
+                nice,
+            },
+            self.now,
+        );
+        assert_eq!(a.status, 0);
+        d.entity = sc::sc_task(id, d.tid, self.now).entity.into();
     }
-
-    /// Update the priority/class of a queued entry matching `pred`, keeping
-    /// Fair accounting exact. Returns `Some(should_preempt)` if found.
     pub fn update_queued_priority(
         &mut self,
         mut pred: impl FnMut(&T) -> bool,
@@ -328,137 +244,128 @@ impl<T> RunQueue<T> {
         nice: i8,
         now_ns: u64,
     ) -> Option<bool> {
-        let idx = self.entries.iter().position(|(item, _)| pred(item))?;
-        let mut entity = self.entries[idx].1;
-        let was_fair = entity.sched_class() == SchedClass::Fair;
-        entity.set_class(class, nice);
-        if entity.sched_class() == SchedClass::Fair {
-            if !was_fair {
-                entity.vruntime = self.avg_vruntime();
-            }
-            entity.deadline = entity.vruntime.saturating_add(entity.vslice());
-        }
-        self.invalidate_ready();
-        self.entries[idx].1 = entity;
-        self.update_min_vruntime();
-        Some(self.should_preempt_curr(&entity, now_ns))
-    }
-
-    /// Save clamped virtual lag when an entity leaves the runqueue (sleep or steal).
-    ///
-    /// Voluntary sleepers clamp `vlag >= 0` (preventing sleeper-bonus gaming
-    /// while preserving negative debt only for active/migrated preempted tasks?
-    /// Actually: clamping `vlag >= 0` on voluntary sleep avoids punishing a sleeper
-    /// with negative lag; capping upper lag at `+vslice` prevents sleeper exploits).
-    fn compute_saved_lag(&self, entity: &SchedEntity, voluntary_sleep: bool) -> i64 {
-        let avg = self.avg_vruntime();
-        let raw = (avg as i128) - (entity.vruntime as i128);
-        let clamped = Self::clamp_lag(
-            raw.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-            entity.slice_ns,
-            entity.weight,
-            entity.inv_weight,
+        let e = self.entries.iter_mut().find(|e| pred(&e.item))?;
+        let id = self.domain.active();
+        let a = sc::sc_change(
+            id,
+            e.tid,
+            sc::ScPriority {
+                class_id: class as u8,
+                nice,
+            },
+            now_ns,
         );
-        if voluntary_sleep {
-            // Sleepers keep bounded non-negative lag (0..=vslice) to avoid
-            // starvation without enabling unbounded sleeper-bonus hoarding.
-            let max_sleep_lag = entity.vslice().max(DEFAULT_SLICE_NS as u64) as i64;
-            clamped.clamp(0, max_sleep_lag)
-        } else {
-            clamped
-        }
+        assert_eq!(a.status, 0);
+        e.entity = sc::sc_task(id, e.tid, now_ns).entity.into();
+        Some(a.preempt)
     }
 
-    fn critical_budget_available(&mut self, now_ns: u64) -> bool {
-        if now_ns.saturating_sub(self.critical_window_start_ns) >= CRITICAL_WINDOW_NS {
-            self.critical_window_start_ns = now_ns;
-            self.critical_used_ns = 0;
-        }
-        self.critical_used_ns < CRITICAL_BUDGET_NS
-    }
-
-    /// Pick the next task to run and install its entity as `curr`.
-    pub fn pick_next(&mut self, now_ns: u64) -> Option<(T, SchedEntity)> {
-        let critical = self.critical_budget_available(now_ns);
-        // Migration can concentrate more than one home's worth of runnable
-        // contexts here. Never choose from a truncated set of candidates.
-        if let Some(native) = &mut self.native && self.entries.len() <= NATIVE_CAPACITY {
-            if native.dirty {
-                native.rebuild(&self.entries);
-            }
-            if self.entries.is_empty() { return None; }
-            let tid = native.ops.pick(native.cpu, critical);
-            let idx = self.entries.iter().position(|(item, _)| (native.id)(item) == tid)
-                .expect("native runqueue selected unknown task");
-            let (item, entity) = self.entries.remove(idx);
-            native.running = Some(tid);
-            self.curr = Some(entity);
-            return Some((item, entity));
-        }
-        if self.entries.is_empty() {
+    pub(crate) fn affinity(&mut self, op: u32, mask: u64, now: u64) -> Option<SchedEntity> {
+        let d = self.current.as_mut()?;
+        let id = self.domain.active();
+        let a = sc::sc_affinity(id, self.cpu, d.ticket, op, mask, now);
+        if a.status != 0 {
             return None;
         }
+        d.entity = sc::sc_task(id, d.tid, now).entity.into();
+        Some(d.entity)
+    }
 
-        // Standalone schedulers and queues exceeding the native ABI bound.
-        if critical {
-            if let Some(pos) = self
-                .entries
+    // Explicitly bound clients can request a particular dispatch. The callback
+    // sees only ready payloads and never runs under the system gate.
+    fn requested(&self) -> Option<u64> {
+        let ops = self.ops?;
+        if self.entries.is_empty() || self.len() > 256 {
+            return None;
+        }
+        for e in &self.entries {
+            assert!(ops.enqueue(self.cpu, e.tid, &e.entity));
+        }
+        let tid = ops.pick(self.cpu, true);
+        assert!(self.entries.iter().any(|e| e.tid == tid));
+        Some(tid)
+    }
+    fn pick_selected(&self, tid: u64, now: u64) -> sc::ScAction {
+        let id = self.domain.active();
+        for e in &self.entries {
+            if e.tid != tid {
+                assert_eq!(sc::sc_remove(id, e.tid, now).status, 0);
+            }
+        }
+        let peers = self
+            .mobile
+            .as_ref()
+            .map(|pool| {
+                pool.lock()
+                    .iter()
+                    .filter_map(|e| {
+                        let t = sc::sc_task(id, e.tid, now);
+                        (t.cpu == self.cpu && t.state == sc::READY).then_some(e.tid)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for &peer in &peers {
+            assert_eq!(sc::sc_remove(id, peer, now).status, 0);
+        }
+        let d = sc::sc_pick(id, self.cpu, now);
+        assert_eq!(d.tid, tid);
+        for peer in peers {
+            assert_eq!(
+                sc::sc_enqueue(id, peer, self.cpu, self.cpu, now, false).status,
+                0
+            );
+        }
+        for e in &self.entries {
+            if e.tid != tid {
+                assert_eq!(
+                    sc::sc_enqueue(id, e.tid, self.cpu, self.cpu, now, false).status,
+                    0
+                );
+            }
+        }
+        d
+    }
+    pub fn pick_next(&mut self, now_ns: u64) -> Option<(T, SchedEntity)> {
+        if self.domain.active() == 0 {
+            return None;
+        }
+        self.now = now_ns;
+        let id = self.domain.active();
+        let requested = self.requested();
+        let a = match requested {
+            Some(tid) => self.pick_selected(tid, now_ns),
+            None => sc::sc_pick(id, self.cpu, now_ns),
+        };
+        assert_eq!(a.status, 0);
+        if a.tid == 0 {
+            return None;
+        }
+        let entry = if let Some(pos) = self.entries.iter().position(|e| e.tid == a.tid) {
+            self.entries.remove(pos)
+        } else {
+            let mut pool = self.mobile.as_ref().expect("shared payloads").lock();
+            let pos = pool
                 .iter()
-                .position(|(_, e)| e.sched_class() == SchedClass::Critical)
-            {
-                let (item, entity) = self.entries.remove(pos);
-                self.curr = Some(entity);
-                return Some((item, entity));
-            }
-        }
-
-        // 2. Fair class: EEVDF — argmin deadline among eligible, fallback argmin vruntime.
-        let sum = self.fair_sum();
-        let mut best_eligible: Option<(usize, u64)> = None;
-        let mut best_fallback: Option<(usize, u64)> = None;
-        for (idx, (_, e)) in self.entries.iter().enumerate() {
-            if e.sched_class() != SchedClass::Fair {
-                continue;
-            }
-            if sum.eligible(e.vruntime) {
-                if best_eligible.is_none_or(|(_, d)| e.deadline < d) {
-                    best_eligible = Some((idx, e.deadline));
-                }
-            }
-            if best_fallback.is_none_or(|(_, v)| e.vruntime < v) {
-                best_fallback = Some((idx, e.vruntime));
-            }
-        }
-        if let Some((idx, _)) = best_eligible.or(best_fallback) {
-            let (item, entity) = self.entries.swap_remove(idx);
-            // Entity stays in Fair accounting while running as `curr`.
-            self.curr = Some(entity);
-            return Some((item, entity));
-        }
-
-        // 3. Idle class (or Critical whose budget just exhausted, fallback FIFO).
-        let idx = self
-            .entries
-            .iter()
-            .position(|(_, e)| e.sched_class() == SchedClass::Idle)
-            .unwrap_or(0);
-        let (item, entity) = self.entries.remove(idx);
-        self.curr = Some(entity);
-        Some((item, entity))
+                .position(|e| e.tid == a.tid)
+                .expect("dispatch payload");
+            pool.swap_remove(pos)
+        };
+        self.domain.set_ticket(a.tid, a.ticket);
+        let entity: SchedEntity = sc::sc_task(id, a.tid, now_ns).entity.into();
+        self.current = Some(Dispatch {
+            tid: a.tid,
+            ticket: a.ticket,
+            entity,
+            temporary: entry.temporary,
+            elapsed: 0,
+            bound: requested.is_some(),
+        });
+        let mut picked = entity;
+        picked.last_cpu = entry.entity.last_cpu;
+        Some((entry.item, picked))
     }
 
-    fn refresh_slice(&mut self, now: u64) {
-        let Some(c) = &mut self.curr else { return };
-        let old = c.slice_ns;
-        c.refresh_boost(now);
-        if c.slice_ns != old {
-            let updated = *c;
-            self.replace_running(&updated);
-        }
-    }
-
-    /// Account `delta_ns` of execution for `curr`.
-    /// Returns `true` if a reschedule is warranted (`need_resched`).
     pub fn account_curr(
         &mut self,
         delta_ns: u64,
@@ -466,230 +373,200 @@ impl<T> RunQueue<T> {
         cpu_cap: u16,
         freq_scale_q10: u16,
     ) -> bool {
-        self.refresh_slice(now_ns);
-        if let Some(native) = &mut self.native && native.running.is_some() {
-            // IRQ ticks project the running state for timer/preemption only.
-            // The native dispatch is charged once, on switch-out.
-            native.tick_ns = native.tick_ns.saturating_add(delta_ns);
-        }
-        self.account(delta_ns, now_ns, cpu_cap, freq_scale_q10, true)
+        let Some(d) = self.current.as_mut() else {
+            return false;
+        };
+        let id = self.domain.active();
+        self.now = now_ns;
+        let a = sc::sc_tick(
+            id,
+            self.cpu,
+            d.ticket,
+            sc::ScTime {
+                now: now_ns,
+                elapsed: delta_ns,
+                cap: cpu_cap,
+                freq: freq_scale_q10,
+            },
+        );
+        assert_eq!(a.status, 0);
+        d.elapsed = d.elapsed.saturating_add(delta_ns);
+        d.entity = sc::sc_task(id, d.tid, now_ns).entity.into();
+        a.preempt
     }
-
-    fn account(
-        &mut self,
-        delta_ns: u64,
-        now_ns: u64,
-        cpu_cap: u16,
-        freq_scale_q10: u16,
-        advance_fair: bool,
-    ) -> bool {
-        let Some(mut c) = self.curr.take() else { return false; };
-        c.util.update(now_ns, true, cpu_cap, freq_scale_q10);
-        c.last_ran_ns = now_ns;
-        let u_eff = c.effective_util(now_ns);
-        if c.util.is_misfit(cpu_cap)
-            || (cpu_cap < 1024 && !crate::placement::fits_capacity(u_eff, cpu_cap))
-        {
-            c.flags |= flags::MISFIT;
-        } else {
-            c.flags &= !flags::MISFIT;
-        }
-
-        let mut need_resched = false;
-        match c.sched_class() {
-            SchedClass::Critical => {
-                if now_ns.saturating_sub(self.critical_window_start_ns) >= CRITICAL_WINDOW_NS {
-                    self.critical_window_start_ns = now_ns;
-                    self.critical_used_ns = 0;
-                }
-                self.critical_used_ns = self
-                    .critical_used_ns
-                    .saturating_add(delta_ns.min(u64::from(u32::MAX)) as u32);
-                if self.critical_used_ns >= CRITICAL_BUDGET_NS && !self.entries.is_empty() {
-                    need_resched = true;
-                }
-            }
-            SchedClass::Fair if advance_fair => {
-                let dv = calc_delta_fair(delta_ns, c.weight, c.inv_weight);
-                c.vruntime = c.vruntime.saturating_add(dv);
-                if c.vruntime >= c.deadline {
-                    c.deadline = c.vruntime.saturating_add(c.vslice());
-                    need_resched = !self.entries.is_empty();
-                }
-            }
-            SchedClass::Fair => {}
-            SchedClass::Idle => {
-                if self
-                    .entries
-                    .iter()
-                    .any(|(_, e)| e.sched_class() != SchedClass::Idle)
-                {
-                    need_resched = true;
-                }
-            }
-        }
-        self.curr = Some(c);
-        self.update_min_vruntime();
-        if !need_resched {
-            need_resched = self.any_queued_should_preempt(now_ns);
-        }
-        need_resched
-    }
-
-    /// Finish running `curr` (called by dispatcher right after context switch out).
-    /// Returns the updated entity removed from `curr` and Fair accounting.
     pub fn finish_curr(&mut self, voluntary_sleep: bool) -> Option<SchedEntity> {
-        self.finish_dispatch(0, 0, 1024, 1024, voluntary_sleep)
+        self.finish_dispatch(0, self.now, 1024, 1024, voluntary_sleep)
     }
-
     pub(crate) fn finish_dispatch(
-        &mut self, delta: u64, now: u64, cap: u16, freq: u16, voluntary_sleep: bool,
+        &mut self,
+        delta: u64,
+        now: u64,
+        cap: u16,
+        freq: u16,
+        voluntary_sleep: bool,
     ) -> Option<SchedEntity> {
-        if delta != 0 {
-            self.refresh_slice(now);
-        }
-        let charge = self.native.as_mut().and_then(|n| n.finish(delta, voluntary_sleep));
-        if let Some(charge) = &charge {
-            let c = self.curr.as_mut().expect("native dispatch without context");
-            if c.sched_class() == SchedClass::Fair {
-                c.vruntime = charge.runtime;
-                c.deadline = charge.deadline;
-            }
-        }
-        if delta != 0 {
-            self.account(delta, now, cap, freq, charge.is_none());
-        } else if charge.is_some() {
-            self.update_min_vruntime();
-        }
-        let mut c = self.curr?;
-        if c.sched_class() == SchedClass::Fair {
-            // A steal or priority edit can change the peer set mid-dispatch.
-            c.vlag = match charge {
-                Some(charge) if self.native.as_ref().is_some_and(|n| !n.dirty) => charge.credit,
-                _ => self.compute_saved_lag(&c, voluntary_sleep),
-            };
-        }
-        self.curr = None;
-        if voluntary_sleep {
-            c.util.on_dequeue();
-        }
-        self.update_min_vruntime();
-        Some(c)
+        let mode = if voluntary_sleep {
+            sc::SLEEP
+        } else {
+            sc::DETACH
+        };
+        self.finish(
+            sc::ScTime {
+                now,
+                elapsed: delta,
+                cap,
+                freq,
+            },
+            mode,
+            0,
+        )
+        .map(|(_, e)| e)
     }
 
-    /// Decide whether a freshly enqueued `woken` entity should preempt `curr`.
+    pub(crate) fn finish(
+        &mut self,
+        time: sc::ScTime,
+        mode: u32,
+        code: u64,
+    ) -> Option<(sc::ScAction, SchedEntity)> {
+        let d = self.current.take()?;
+        let id = self.domain.active();
+        let a = sc::sc_finish(id, self.cpu, d.ticket, time, mode, code);
+        assert_eq!(a.status, 0, "finish {}", d.tid);
+        let mut entity: SchedEntity = sc::sc_task(id, d.tid, time.now).entity.into();
+        if let Some(ops) = self.ops
+            && d.bound
+        {
+            let charge = ops.finish(
+                self.cpu,
+                d.elapsed.saturating_add(time.elapsed),
+                mode == sc::SLEEP,
+            );
+            assert_eq!(charge.tid, d.tid);
+            while ops.pick(self.cpu, true) != 0 {
+                ops.finish(self.cpu, 0, false);
+            }
+            entity.vruntime = charge.runtime;
+            entity.deadline = charge.deadline;
+            entity.vlag = charge.credit;
+        }
+        if d.temporary && mode <= sc::SLEEP {
+            self.domain.release(d.tid);
+        }
+        Some((a, entity))
+    }
+
+    pub fn yield_entity(&mut self, entity: &mut SchedEntity, now_ns: u64) {
+        if self.is_empty() {
+            return;
+        }
+        // A standalone client may split finish and yield. Recreate the
+        // detached dispatch without charging an additional interval.
+        // Shared schedulers always yield on their original dispatch ticket.
+        let tid = crate::identity().unwrap().get();
+        let id = self.domain.core_id();
+        self.domain.register_entity(tid, *entity).unwrap();
+        assert_eq!(
+            sc::sc_enqueue(id, tid, self.cpu, self.cpu, now_ns, false).status,
+            0
+        );
+        let d = self.pick_selected(tid, now_ns);
+        let time = sc::ScTime {
+            now: now_ns,
+            cap: 1024,
+            freq: 1024,
+            ..Default::default()
+        };
+        let action = sc::sc_finish(id, self.cpu, d.ticket, time, sc::YIELD, 0);
+        assert_eq!(action.status, 0);
+        *entity = sc::sc_task(id, tid, now_ns).entity.into();
+        self.domain.release(tid);
+    }
+
     pub fn should_preempt_curr(&self, woken: &SchedEntity, now_ns: u64) -> bool {
-        self.preempts(woken, now_ns, &mut None)
-    }
-
-    fn preempts(&self, woken: &SchedEntity, now_ns: u64, sum: &mut Option<FairSum>) -> bool {
-        let Some(curr) = &self.curr else {
+        let Some(curr) = self.curr() else {
             return false;
         };
-        let wc = woken.sched_class();
-        let cc = curr.sched_class();
-        if wc < cc {
-            return true;
+        if woken.sched_class() != curr.sched_class() {
+            return woken.sched_class() < curr.sched_class();
         }
-        if wc > cc {
-            return false;
-        }
-        if wc != SchedClass::Fair {
-            return false;
-        }
-        if woken.is_boosted(now_ns) && !curr.is_boosted(now_ns) {
-            return true;
-        }
-        woken.deadline < curr.deadline && sum.get_or_insert_with(|| self.fair_sum()).eligible(woken.vruntime)
+        woken.sched_class() == SchedClass::Fair
+            && ((woken.is_boosted(now_ns) && !curr.is_boosted(now_ns))
+                || (woken.deadline < curr.deadline && self.is_eligible(woken.vruntime)))
     }
-
     pub fn any_queued_should_preempt(&self, now_ns: u64) -> bool {
-        let mut sum = None;
-        self.entries.iter().any(|(_, e)| self.preempts(e, now_ns, &mut sum))
+        self.queue(now_ns, 0).preempt
     }
-
-    /// Compute the remaining time slice (ns) before `curr` hits its virtual deadline
-    /// or budget cap, for arming the preemption timer.
     pub fn remaining_slice_ns(&self, now_ns: u64, solo_slice_ns: u64) -> u64 {
-        let Some(curr) = &self.curr else {
-            return solo_slice_ns;
-        };
-        if self.entries.is_empty() {
+        if self.current.is_none() {
             return solo_slice_ns;
         }
-        match curr.sched_class() {
-            SchedClass::Critical => {
-                let rem = CRITICAL_BUDGET_NS.saturating_sub(self.critical_used_ns);
-                u64::from(rem).max(100_000)
-            }
-            SchedClass::Fair => {
-                if curr.vruntime >= curr.deadline {
-                    return 250_000; // already overdue; reschedule promptly
-                }
-                let rem_v = curr.deadline - curr.vruntime;
-                // Convert virtual time back to wall time: rem_v * weight / NICE0_WEIGHT.
-                let wall = ((rem_v as u128) * (curr.weight as u128) / 1024) as u64;
-                let _ = now_ns;
-                wall.clamp(250_000, solo_slice_ns)
-            }
-            SchedClass::Idle => 500_000,
-        }
+        self.queue(now_ns, solo_slice_ns).remaining
     }
-
-    /// Steal one migratable task allowed to run on `thief_cpu`.
-    ///
-    /// Prefers misfit tasks first (especially when `prefer_misfit` is true, e.g.
-    /// P-core stealing from LP-E), then cache-cold migratable tasks, then any
-    /// allowed migratable task. Saves renormalized `vlag` on the stolen entity.
     pub fn steal_migratable(
         &mut self,
         thief_cpu: usize,
         prefer_misfit: bool,
         now_ns: u64,
     ) -> Option<(T, SchedEntity)> {
-        if thief_cpu >= 64 || self.entries.is_empty() {
+        if thief_cpu >= 64 || self.is_empty() {
             return None;
         }
-        let bit = 1u64 << thief_cpu;
-        let mut best: Option<(usize, u8, u64)> = None;
-        for (idx, (_, e)) in self.entries.iter().enumerate() {
-            if !e.is_migratable() || (e.allowed & bit) == 0 {
-                continue;
-            }
-            let misfit = (e.flags & flags::MISFIT) != 0;
-            let hot = e.is_cache_hot(now_ns);
-            // Lower rank = higher steal priority.
-            let rank = if prefer_misfit && misfit {
-                0u8
-            } else if misfit {
-                1u8
-            } else if !hot {
-                2u8
-            } else {
-                3u8
-            };
-            if best.is_none_or(|(_, br, bd)| (rank, e.deadline) < (br, bd)) {
-                best = Some((idx, rank, e.deadline));
-            }
+        let id = self.domain.active();
+        let a = sc::sc_steal(id, thief_cpu, self.cpu, prefer_misfit, now_ns);
+        if a.tid == 0 {
+            return None;
         }
-        let (idx, _, _) = best?;
-        Some(self.remove_ready(idx))
+        let pos = self.entries.iter().position(|e| e.tid == a.tid)?;
+        Some(self.remove_ready(pos))
     }
-
-    fn remove_ready(&mut self, idx: usize) -> (T, SchedEntity) {
-        self.invalidate_ready();
-        let mut entity = self.entries[idx].1;
-        if entity.sched_class() == SchedClass::Fair {
-            entity.vlag = self.compute_saved_lag(&entity, false);
+    fn remove_ready(&mut self, pos: usize) -> (T, SchedEntity) {
+        let entry = self.entries.swap_remove(pos);
+        let id = self.domain.active();
+        assert_eq!(sc::sc_remove(id, entry.tid, self.now).status, 0);
+        let entity = sc::sc_task(id, entry.tid, self.now).entity.into();
+        if entry.temporary {
+            self.domain.release(entry.tid);
         }
-        let (item, _) = self.entries.swap_remove(idx);
-        self.update_min_vruntime();
-        (item, entity)
+        (entry.item, entity)
     }
-
-    /// Remove a specific queued entry matching `pred` (e.g. for cancellation/migration).
     pub fn remove_where(&mut self, mut pred: impl FnMut(&T) -> bool) -> Option<(T, SchedEntity)> {
-        let idx = self.entries.iter().position(|(item, _)| pred(item))?;
-        Some(self.remove_ready(idx))
+        let pos = self.entries.iter().position(|e| pred(&e.item))?;
+        Some(self.remove_ready(pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::Affinity;
+
+    #[test]
+    fn install_keeps_ticket_order_and_releases_running_and_ready_tasks() {
+        let mut local = RunQueue::with_capacity(2);
+        let domain = local.domain.clone();
+        let mut shared = RunQueue::in_domain(2, domain.clone(), 0, None);
+        let entity = SchedEntity::new(Affinity::Pinned(0), 0, 0);
+        for i in 1..=2 {
+            domain.register_entity(i, entity).unwrap();
+            local.submit(i, i, entity, true, 0, 0);
+        }
+        local.move_entries(&mut shared, |i| i);
+        drop(local);
+        let (first, _) = shared.pick_next(0).unwrap();
+        assert_eq!(first, 1);
+        let time = sc::ScTime {
+            now: 100,
+            elapsed: 100,
+            cap: 1024,
+            freq: 1024,
+        };
+        let (action, _) = shared.finish(time, sc::YIELD, 0).unwrap();
+        shared.accept(first, action.tid, false, time.now);
+        assert_eq!(shared.pick_next(101).unwrap().0, 2);
+        drop(shared);
+        for i in 1..=2 {
+            assert_eq!(sc::sc_task(domain.active(), i, 101).state, 0);
+        }
     }
 }

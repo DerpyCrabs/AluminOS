@@ -1,0 +1,663 @@
+import seccomp.{ Filters, KILL_PROCESS };
+import std.alloc.vec.{ LinearVec, Vec };
+import slots.{ ThreadSlot, Context, Park, STARTING, ACTIVE, PAUSED, DETACHED, FUTEX, CHILD, SLEEP, IO, VFORK };
+import syscalls.{ Action, interrupts, bit, control, sigaction, sigmask, task_prctl, PRCTL, PR_GET_PDEATHSIG, PR_SET_NAME, PR_GET_NAME, KILL, TKILL, TGKILL };
+import spawn.{ Job, Snapshot, PARENT_SETTID, CHILD_SETTID };
+import workers.{ Pool, RESERVED, REGISTERED, READY, RUNNING, STOPPING };
+import futex.{ cancel, enqueue, finish, valid_word };
+import errno.{ EPERM, EACCES, ESRCH, ENOMEM, EINVAL, EAGAIN, EINTR, ECHILD, EFAULT, ENOSYS };
+
+pub linear struct Process {
+    pid: i32, parent: i32, launch: i32, live: usize, code: i32, exiting: bool, zombie: bool,
+    serial_child: i32, borrower: i32, exec_tid: i32, image: u64, cpus: u64, calls: u64, seq: u64,
+    pgid: i32, sid: i32, did_exec: bool, dumpable: u32,
+    umask: u64, actions: Vec[Action],
+}
+impl Process {
+    fn new(pid: i32, parent: i32, launch: i32, borrower: i32, image: u64, cpus: u64) -> Process {
+        return Process { pid: pid, parent: parent, launch: launch, live: 1, code: 0, exiting: false,
+            zombie: false, serial_child: 0, borrower: borrower, exec_tid: 0, image: image, cpus: cpus,
+            pgid: pid, sid: pid, did_exec: false, dumpable: 1,
+            calls: 0, seq: 0, umask: 18, actions: Vec::[Action].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Process { pid: _, parent: _, launch: _, live: _, code: _, exiting: _, zombie: _, serial_child: _,
+            borrower: _, exec_tid: _, image: _, cpus: _, calls: _, seq: _, pgid: _, sid: _, did_exec: _, dumpable: _, umask: _, actions } = move self;
+        (move actions).dispose();
+    }
+    fn running(self) -> bool { return self.live > 0 && !self.exiting && !self.zombie; }
+    fn snapshot(self, out: MutSlice[u64]) -> i64 {
+        if out.len() < 12 { return EFAULT; }
+        out[0] = self.parent as u64; out[1] = self.launch as u64; out[2] = self.live as u64;
+        out[3] = if self.exiting { 1 } else { 0 }; out[4] = if self.zombie { 1 } else { 0 };
+        out[5] = self.code as u64; out[6] = self.seq; out[7] = self.calls; out[8] = self.image;
+        out[9] = self.cpus; out[10] = self.borrower as u64; out[11] = self.umask;
+        return 0;
+    }
+}
+
+pub linear struct Family {
+    groups: LinearVec[Process], saved: LinearVec[Snapshot], pub slots: LinearVec[ThreadSlot], pub pool: Pool,
+    filters: Filters, next: i32, serial: u64,
+}
+impl Family {
+    pub fn new() -> Family {
+        return Family { groups: LinearVec::[Process].new(), saved: LinearVec::[Snapshot].new(), slots: LinearVec::[ThreadSlot].new(),
+            pool: Pool.new(), filters: Filters.new(), next: 0, serial: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Family { groups, saved, slots, pool, filters, next: _, serial: _ } = move self;
+        (move groups).dispose(); (move saved).dispose(); (move slots).dispose(); (move pool).dispose(); (move filters).dispose();
+    }
+    fn process(self, pid: i32) -> Option[usize] {
+        for i in 0usize..self.groups.len() { if self.groups.at[i].pid == pid { return Some(i); } }
+        return None;
+    }
+    fn thread(self, tid: i32) -> Option[usize] {
+        for i in 0usize..self.slots.len() { if self.slots.at[i].tid == tid { return Some(i); } }
+        return None;
+    }
+    pub fn sysinfo(self, uptime: u64, out: MutSlice[u64]) -> i64 {
+        if out.len() < 14 { return EFAULT; }
+        for i in 0usize..14usize { out[i] = 0; }
+        out[0] = uptime;
+        out[4] = 34359738368;
+        out[5] = 25769803776;
+        out[10] = (self.groups.len() as u16) as u64;
+        out[13] = 1;
+        return 0;
+    }
+    pub fn process_info(self, pid: i32, out: MutSlice[u64]) -> i64 {
+        let p = self.process(pid) ?? return ESRCH;
+        return self.groups.at[p].snapshot(out);
+    }
+    pub fn thread_info(self, tid: i32, out: MutSlice[u64]) -> i64 {
+        let i = self.thread(tid) ?? return ESRCH;
+        return self.slots.at[i].snapshot(out);
+    }
+    fn id(inout self) -> i32 {
+        if self.next == i32.MAX { return 0; }
+        self.next = max(self.next, 1000i32) + 1;
+        return self.next;
+    }
+    fn ticket(inout self) -> u64 {
+        if self.serial >= 0x7fffffffffffffff { return 0; }
+        self.serial += 1;
+        return self.serial;
+    }
+    fn install(inout self, own proc: Process, own slot: ThreadSlot) -> i64 can(Alloc) {
+        let pid = proc.pid;
+        try self.groups.push_or_dispose(move proc) else |e| { (move slot).dispose(); return EAGAIN; };
+        try self.slots.push_or_dispose(move slot) else |e| {
+            if let Some(dead) = self.groups.pop() { (move dead).dispose(); }
+            return EAGAIN;
+        };
+        return pid as i64;
+    }
+    pub fn launch(inout self, ctx: Context, image: u64, cpus: u64) -> i64 can(Alloc) {
+        let pid = self.id();
+        if pid == 0 { return EAGAIN; }
+        let rc = self.install(Process.new(pid, 1, pid, 0, image, cpus), ThreadSlot.new(pid, pid, ctx, 0, 0));
+        if rc > 0 { self.pool.start(); }
+        return rc;
+    }
+    pub fn prepare(inout self, spec: Job, rsp: u64, out: MutSlice[u64]) -> i64 can(Alloc) {
+        if out.len() < 12 { return EFAULT; }
+        let t = self.thread(spec.caller) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if spec.serial() && self.groups.at[p].serial_child != 0 {
+            return if self.groups.at[p].exiting { EINTR } else { EAGAIN };
+        }
+        if !self.groups.at[p].running() { return ESRCH; }
+        if self.groups.at[p].exec_tid != 0 || self.slots.at[t].phase != ACTIVE || self.slots.at[t].park.kind != 0 { return EAGAIN; }
+        var job = spec;
+        job.tid = self.id();
+        if job.tid == 0 { return EAGAIN; }
+        let worker = try self.pool.reserve(job) else |e| return e;
+        if job.serial() { self.groups.at[p].serial_child = job.tid; }
+        if !job.thread() { self.slots.at[t].phase = PAUSED; }
+        self.slots.at[t].park = Park { kind: VFORK, ticket: job.tid as u64, ..default };
+        job.plan(self.slots.at[t].context, rsp, worker.id, worker.fresh, out);
+        return job.tid as i64;
+    }
+    fn snapshot(self, child: i32) -> Option[usize] {
+        for i in 0usize..self.saved.len() { if self.saved.at[i].child == child { return Some(i); } }
+        return None;
+    }
+    pub fn save(inout self, child: i32, bytes: Slice[u8], pairs: Slice[u64]) -> i64 can(Alloc) {
+        let i = self.pool.by_tid(child) ?? return ESRCH;
+        let w = self.pool.workers.as_slice()[i];
+        if w.phase != RESERVED || w.job.thread() || self.snapshot(child) != None { return EINVAL; }
+        if !w.job.serial() && pairs.len() != 0 { return EINVAL; }
+        let snap = try Snapshot.save(child, bytes, pairs) else |e| return e;
+        try self.saved.push_or_dispose(move snap) else |e| return ENOMEM;
+        return 0;
+    }
+    pub fn restore(self, tid: i32, child: i32, bytes: MutSlice[u8], pairs: MutSlice[u64]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        if self.slots.at[t].phase != PAUSED || self.slots.at[t].park.ticket != child as u64 { return EINVAL; }
+        if self.slots.at[t].park.addr == 0 { return EAGAIN; }
+        let i = self.snapshot(child) ?? return 0;
+        return self.saved.at[i].restore(bytes, pairs);
+    }
+    pub fn environ(self, tid: i32, pairs: MutSlice[u64]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let pid = self.slots.at[t].pid;
+        let p = self.process(pid) ?? return ESRCH;
+        if self.groups.at[p].exec_tid != tid { return EINVAL; }
+        if self.groups.at[p].borrower == 0 { return 0; }
+        let i = self.snapshot(pid) ?? return 0;
+        return self.saved.at[i].environment(pairs);
+    }
+    fn unpause(inout self, t: usize, child: i32) can(Alloc) {
+        if let Some(i) = self.snapshot(child) {
+            if let Some(snap) = self.saved.swap_remove(i) { (move snap).dispose(); }
+        }
+        if let Some(p) = self.process(self.slots.at[t].pid) {
+            if self.groups.at[p].serial_child == child { self.groups.at[p].serial_child = 0; }
+        }
+        self.slots.at[t].park = Park { ..default };
+        self.slots.at[t].phase = ACTIVE;
+    }
+    fn register(inout self, t: usize, job: Job, worker: u64, lo: u64, hi: u64) -> i64 can(Alloc) {
+        let pid = self.slots.at[t].pid;
+        let p = self.process(pid) ?? return ESRCH;
+        if !self.groups.at[p].running() { return ESRCH; }
+        if (job.flags & PARENT_SETTID) != 0 && (job.parent_tid < 4096 || job.parent_tid > 0x7ffffffffffc) { return EFAULT; }
+        if (job.flags & CHILD_SETTID) != 0 && (job.child_tid < 4096 || job.child_tid > 0x7ffffffffffc) { return EFAULT; }
+        let ctx = job.context(self.slots.at[t].context, lo, hi);
+        let mask = self.slots.at[t].mask;
+        let owner = if job.thread() { pid } else { job.tid };
+        var slot = ThreadSlot.new(job.tid, owner, ctx, mask, worker);
+        slot.name = self.slots.at[t].name;
+        slot.no_new_privs = self.slots.at[t].no_new_privs;
+        slot.strict = self.slots.at[t].strict;
+        slot.filter = self.slots.at[t].filter;
+        try slot.rules.extend_from_slice(self.slots.at[t].rules.as_slice()) else |e| {
+            (move slot).dispose(); return ENOMEM;
+        };
+        if job.thread() {
+            try self.slots.push_or_dispose(move slot) else |e| return EAGAIN;
+            self.filters.retain(self.slots.at[t].filter);
+            self.groups.at[p].live += 1;
+            return job.tid as i64;
+        }
+        var child = Process.new(job.tid, pid, self.groups.at[p].launch, job.caller, self.groups.at[p].image, self.groups.at[p].cpus);
+        child.pgid = self.groups.at[p].pgid;
+        child.sid = self.groups.at[p].sid;
+        child.dumpable = self.groups.at[p].dumpable;
+        let rc = self.install(move child, move slot);
+        if rc > 0 { self.filters.retain(self.slots.at[t].filter); }
+        return rc;
+    }
+    // A host creation failure frees the gate. A created worker still needs to park on a pin failure.
+    pub fn commit(inout self, tid: i32, created: bool, error: i64, lo: u64, hi: u64) -> i64 can(Alloc) {
+        let i = self.pool.by_tid(tid) ?? return ESRCH;
+        let w = self.pool.workers.as_slice()[i];
+        if w.phase != RESERVED { return EINVAL; }
+        let t = self.thread(w.job.caller) ?? return ESRCH;
+        let rc = if error < 0 { error } else if w.fresh && !created { EAGAIN } else { self.register(t, w.job, w.id, lo, hi) };
+        self.pool.spawned(i, created, rc >= 0);
+        if rc < 0 {
+            self.unpause(t, tid);
+        }
+        return rc;
+    }
+    // Only the caller that stored the pinned TID outputs may make the job runnable.
+    pub fn publish(inout self, tid: i32) -> i64 can(Alloc) {
+        let i = self.pool.by_tid(tid) ?? return ESRCH;
+        let w = self.pool.workers.as_slice()[i];
+        if w.phase != REGISTERED { return EINVAL; }
+        if w.job.thread() {
+            let t = self.thread(w.job.caller) ?? return ESRCH;
+            self.unpause(t, tid);
+        }
+        self.pool.transition(i, READY, true);
+        return 0;
+    }
+    pub fn claim(inout self, id: u64, original: u64, enter: u64) -> i64 {
+        let i = self.pool.by_id(id) ?? return ESRCH;
+        let w = self.pool.workers.as_slice()[i];
+        if w.phase == STOPPING { return 0; }
+        if w.phase != READY { return EAGAIN; }
+        let t = self.thread(w.job.tid) ?? return ESRCH;
+        self.slots.at[t].context.original = original;
+        self.slots.at[t].context.enter = enter;
+        self.slots.at[t].phase = ACTIVE;
+        self.pool.transition(i, RUNNING, false);
+        return w.job.tid as i64;
+    }
+    pub fn idle(inout self, id: u64, token: bool) -> i64 {
+        let i = self.pool.by_id(id) ?? return ESRCH;
+        let w = self.pool.workers.as_slice()[i];
+        if w.phase != RUNNING || self.thread(w.job.tid) != None { return EAGAIN; }
+        return self.pool.park(i, token);
+    }
+    fn release_vm(inout self, p: usize) {
+        let parent = self.groups.at[p].borrower;
+        self.groups.at[p].borrower = 0;
+        if let Some(t) = self.thread(parent) {
+            if self.slots.at[t].phase == PAUSED && self.slots.at[t].park.ticket == self.groups.at[p].pid as u64 {
+                self.slots.at[t].park.addr = 1;
+                self.slots.at[t].park.notified = true;
+            }
+        }
+    }
+    pub fn resume(inout self, tid: i32, child: i32) -> i64 can(Alloc) {
+        let t = self.thread(tid) ?? return ESRCH;
+        let park = self.slots.at[t].park;
+        if self.slots.at[t].phase != PAUSED || park.ticket != child as u64 { return EINVAL; }
+        if park.addr == 0 { return EAGAIN; }
+        self.unpause(t, child);
+        return child as i64;
+    }
+    pub fn exec_begin(inout self, tid: i32) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if self.groups.at[p].live != 1 || self.groups.at[p].exec_tid != 0 || self.slots.at[t].phase != ACTIVE || self.slots.at[t].park.kind != 0 { return EAGAIN; }
+        self.groups.at[p].exec_tid = tid;
+        return 0;
+    }
+    pub fn exec_finish(inout self, tid: i32, error: i64, image: u64, lo: u64, hi: u64, cpus: u64) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if self.groups.at[p].exec_tid != tid { return EINVAL; }
+        self.groups.at[p].exec_tid = 0;
+        if error < 0 { return error; }
+        let old = self.slots.at[t].context;
+        self.slots.at[t].context = Context { original: old.original, enter: old.enter, lo: lo, hi: hi, ..default };
+        self.groups.at[p].did_exec = true;
+        self.groups.at[p].dumpable = 1;
+        self.groups.at[p].image = image;
+        self.groups.at[p].cpus = cpus;
+        self.release_vm(p);
+        return 0;
+    }
+    fn changed(inout self, p: usize, all: bool) {
+        self.groups.at[p].seq = self.groups.at[p].seq +% 1;
+        for i in 0usize..self.slots.len() {
+            if self.slots.at[i].pid == self.groups.at[p].pid && self.slots.at[i].park.kind != FUTEX && (all || self.slots.at[i].park.kind == CHILD) {
+                self.slots.at[i].notify();
+            }
+        }
+    }
+    fn parent_death(inout self, pid: i32) {
+        for i in 0usize..self.slots.len() {
+            let sig = self.slots.at[i].pdeathsig;
+            if sig == 0 || self.slots.at[i].phase == DETACHED { continue; }
+            let p = self.process(self.slots.at[i].pid) ?? continue;
+            if self.groups.at[p].parent != pid || !self.groups.at[p].running() { continue; }
+            self.slots.at[i].pending |= bit(sig);
+            if self.slots.at[i].interrupt() { self.slots.at[i].notify(); }
+        }
+    }
+    pub fn exit_group(inout self, pid: i32, code: i32) -> i64 {
+        let p = self.process(pid) ?? return ESRCH;
+        if self.groups.at[p].live == 0 { return ESRCH; }
+        if !self.groups.at[p].exiting {
+            self.groups.at[p].exiting = true;
+            self.groups.at[p].code = code;
+            self.parent_death(pid);
+        }
+        self.changed(p, true);
+        cancel(pid);
+        return 0;
+    }
+    pub fn exiting(self, tid: i32, out: MutSlice[u64]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if !self.groups.at[p].exiting { return 0; }
+        if out.len() >= 2 { out[0] = self.groups.at[p].code as u64; out[1] = self.slots.at[t].context.enter; }
+        return 1;
+    }
+    // Detach before clearing the TLS word. Its wake may allow immediate stack reuse.
+    pub fn detach(inout self, tid: i32, out: MutSlice[u64]) -> i64 {
+        if out.len() < 3 { return EFAULT; }
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if self.slots.at[t].phase != ACTIVE || self.slots.at[t].park.kind == VFORK || self.groups.at[p].exec_tid == tid { return EAGAIN; }
+        let park = self.slots.at[t].park;
+        if park.kind == FUTEX { let _ = finish(park.addr, park.ticket, true, false, false, false); }
+        let ctx = self.slots.at[t].context;
+        out[0] = if self.groups.at[p].exiting { 0 } else { ctx.clear_tid };
+        out[1] = ctx.fs; out[2] = ctx.lo;
+        self.groups.at[p].calls = self.groups.at[p].calls +% self.slots.at[t].calls;
+        self.slots.at[t].phase = DETACHED;
+        self.slots.at[t].park = Park { ..default };
+        return 0;
+    }
+    // Last runner releases descriptors and, unless borrowed, the VM before complete.
+    pub fn retire(inout self, tid: i32, code: i32) -> i64 can(Alloc) {
+        let t = self.thread(tid) ?? return ESRCH;
+        if self.slots.at[t].phase != DETACHED { return EINVAL; }
+        let pid = self.slots.at[t].pid;
+        let p = self.process(pid) ?? return ESRCH;
+        self.filters.release(self.slots.at[t].filter);
+        if let Some(slot) = self.slots.remove(t) { (move slot).dispose(); }
+        if tid == pid && !self.groups.at[p].exiting { self.groups.at[p].code = code; }
+        self.groups.at[p].live -= 1;
+        if self.groups.at[p].live > 0 { return 0; }
+        if !self.groups.at[p].exiting { self.parent_death(pid); }
+        return if self.groups.at[p].borrower != 0 { 1 } else { 2 };
+    }
+    pub fn complete(inout self, pid: i32) -> i64 can(Alloc) {
+        let p = self.process(pid) ?? return ESRCH;
+        if self.groups.at[p].live != 0 || self.groups.at[p].zombie { return EAGAIN; }
+        let parent = self.groups.at[p].parent;
+        self.groups.at[p].zombie = true;
+        self.release_vm(p);
+        if let Some(pp) = self.process(parent) { self.changed(pp, false); }
+        var i = 0usize;
+        while i < self.groups.len() {
+            if self.groups.at[i].parent == pid { self.groups.at[i].parent = 1; }
+            if self.groups.at[i].parent == 1 && self.groups.at[i].zombie && self.groups.at[i].pid != self.groups.at[i].launch {
+                if let Some(dead) = self.groups.remove(i) { (move dead).dispose(); }
+            } else { i += 1; }
+        }
+        return parent as i64;
+    }
+    pub fn drain(inout self, launch: i32) -> i64 {
+        let p = self.process(launch) ?? return ESRCH;
+        if !self.groups.at[p].zombie { return EAGAIN; }
+        var count = 0i64;
+        for i in 0usize..self.groups.len() {
+            let pid = self.groups.at[i].pid;
+            if self.groups.at[i].launch == launch && pid != launch {
+                count += 1;
+                if !self.groups.at[i].exiting { let _ = self.exit_group(pid, 0); }
+            }
+        }
+        return count;
+    }
+    // Empty spans omit optional outputs. Pin the guest ranges before calling.
+    pub fn wait(inout self, tid: i32, target: i32, options: u32, waitid: bool, out: MutSlice[u8], usage: MutSlice[u8]) -> i64 can(Alloc) {
+        let bytes = if waitid { 128usize } else { 4usize };
+        if (out.len() != 0 && out.len() < bytes) || (usage.len() != 0 && usage.len() < 144) { return EFAULT; }
+        if tid < 1 || (target <= 0 && target != -1) || options > 1 { return EINVAL; }
+        var parent = 1i32;
+        var slot = 0usize;
+        if tid != 1 {
+            slot = self.thread(tid) ?? return ESRCH;
+            parent = self.slots.at[slot].pid;
+            let kind = self.slots.at[slot].park.kind;
+            if kind != CHILD && kind != 0 { return EAGAIN; }
+            self.slots.at[slot].park = Park { ..default };
+        }
+        var found = false;
+        for i in 0usize..self.groups.len() {
+            let pid = self.groups.at[i].pid;
+            if self.groups.at[i].parent != parent || (target != -1 && target != pid) { continue; }
+            found = true;
+            if !self.groups.at[i].zombie { continue; }
+            let code = (self.groups.at[i].code as u32) & 255;
+            if out.len() != 0 {
+                for j in 0usize..bytes { out[j] = 0; }
+                if waitid {
+                    out[0] = 17; out[8] = 1;
+                    for k in 0usize..4usize { out[16 + k] = ((pid as u32) >> (8 * k)) as u8; }
+                    out[20] = 232; out[21] = 3; out[24] = code as u8;
+                } else { out[1] = code as u8; }
+            }
+            if usage.len() != 0 { for j in 0usize..144usize { usage[j] = 0; } }
+            if let Some(dead) = self.groups.remove(i) { (move dead).dispose(); }
+            return if waitid { 0 } else { pid as i64 };
+        }
+        if !found { return ECHILD; }
+        if options == 1 {
+            if waitid && out.len() > 0 { for j in 0usize..128usize { out[j] = 0; } }
+            return 0;
+        }
+        if tid != 1 {
+            let p = self.process(parent) ?? return ESRCH;
+            if self.groups.at[p].exiting { return EINTR; }
+            if self.slots.at[slot].consume() { return EINTR; }
+            let ticket = self.ticket();
+            if ticket == 0 { return EAGAIN; }
+            self.slots.at[slot].park = Park { kind: CHILD, ticket: ticket, addr: self.groups.at[p].seq, ..default };
+        }
+        return EAGAIN;
+    }
+    pub fn send(inout self, tid: i32, nr: u64, a: i32, b: i32, c: i32) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let current = self.slots.at[t].pid;
+        if nr != KILL && nr != TGKILL && nr != TKILL { return ENOSYS; }
+        let pid = if nr == TKILL || a <= 0 { current } else { a };
+        let target = if nr == KILL { 0i32 } else if nr == TKILL { a } else { b };
+        let sig = if nr == TGKILL { c } else { b };
+        let p = self.process(pid) ?? return ESRCH;
+        if sig == 6 || sig == 9 || sig == 11 || sig == 15 {
+            let _ = self.exit_group(pid, 128 + sig);
+        } else if sig >= 1 && sig <= 64 && interrupts(self.groups.at[p].actions, sig as u32) {
+            for i in 0usize..self.slots.len() {
+                if self.slots.at[i].pid != pid || self.slots.at[i].phase == DETACHED || self.slots.at[i].phase == STARTING { continue; }
+                if target > 0 && self.slots.at[i].tid != target { continue; }
+                self.slots.at[i].pending |= bit(sig as u32);
+                if self.slots.at[i].interrupt() { self.slots.at[i].notify(); }
+            }
+        }
+        return 0;
+    }
+    pub fn action(inout self, tid: i32, sig: u32, set: bool, input: Slice[u64], old: MutSlice[u64]) -> i64 can(Alloc) {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        return sigaction(inout self.groups.at[p].actions, sig, set, input, old);
+    }
+    pub fn mask(inout self, tid: i32, how: i32, set: bool, input: Slice[u64], old: MutSlice[u64]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        return sigmask(inout self.slots.at[t], how, set, input, old);
+    }
+    pub fn interrupted(inout self, tid: i32, consume: bool) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let pending = if consume { self.slots.at[t].consume() } else { self.slots.at[t].interrupt() };
+        return if pending { 1 } else { 0 };
+    }
+    // A layer starts with its handled mask and word count, followed by (device, inode, rights).
+    pub fn restrict_fs(inout self, tid: i32, layer: Slice[u64]) -> i64 can(Alloc) {
+        let t = self.thread(tid) ?? return ESRCH;
+        if !self.slots.at[t].no_new_privs { return EPERM; }
+        if layer.len() < 2 || (layer.len() - 2) % 3 != 0 || layer[1] != layer.len() as u64 { return EINVAL; }
+        if layer[0] == 0 || layer[0] > 0x1fff { return EINVAL; }
+        var i = 2usize;
+        while i < layer.len() {
+            if layer[i + 2] == 0 || (layer[i + 2] & ~layer[0]) != 0 { return EINVAL; }
+            i += 3;
+        }
+        let rules = inout self.slots.at[t].rules;
+        var depth = 0usize;
+        i = 0;
+        while i < rules.len() { depth += 1; i += rules.as_slice()[i + 1] as usize; }
+        if depth >= 16 { return -7; }
+        try rules.extend_from_slice(layer) else |e| return ENOMEM;
+        return 0;
+    }
+    pub fn fs_access(self, tid: i32, access: u64, chain: Slice[u64]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        return self.check_rules(self.slots.at[t].rules.as_slice(), access, chain);
+    }
+    fn check_rules(self, rules: Slice[u64], access: u64, chain: Slice[u64]) -> i64 {
+        if access == 0 { return if rules.len() == 0 { 0 } else { 1 }; }
+        if chain.len() % 2 != 0 { return EINVAL; }
+        var i = 0usize;
+        while i < rules.len() {
+            var need = access & rules[i];
+            let end = i + rules[i + 1] as usize;
+            i += 2;
+            while i < end && need != 0 {
+                var j = 0usize;
+                while j < chain.len() {
+                    if rules[i] == chain[j] && rules[i + 1] == chain[j + 1] {
+                        need &= ~rules[i + 2];
+                        break;
+                    }
+                    j += 2;
+                }
+                i += 3;
+            }
+            if need != 0 { return EACCES; }
+            i = end;
+        }
+        return 0;
+    }
+    pub fn seccomp_install(inout self, tid: i32, op: u32, flags: u32, prog: Slice[u8]) -> i64 can(Alloc) {
+        let t = self.thread(tid) ?? return ESRCH;
+        if self.slots.at[t].phase == DETACHED { return ESRCH; }
+        return self.filters.install(inout self.slots, t, op, flags, prog);
+    }
+    pub fn seccomp_check(self, tid: i32, arch: u32, nr: u64, ip: u64, args: Slice[u64]) -> u32 {
+        let t = self.thread(tid) ?? return KILL_PROCESS;
+        if self.slots.at[t].phase == DETACHED { return KILL_PROCESS; }
+        return self.filters.check(self.slots.at[t], arch, nr, ip, args);
+    }
+    pub fn list_tids(self, pid: i32, out: MutSlice[i32]) -> i64 {
+        if self.process(pid) == None { return ESRCH; }
+        var count = 0usize;
+        for i in 0usize..self.slots.len() {
+            if self.slots.at[i].pid != pid || self.slots.at[i].phase == DETACHED { continue; }
+            if count < out.len() { out[count] = self.slots.at[i].tid; }
+            count += 1;
+        }
+        return count as i64;
+    }
+    fn caller_group(self, caller: i32) -> Option[usize] {
+        let t = self.thread(caller) ?? return None;
+        if self.slots.at[t].phase == DETACHED { return None; }
+        return self.process(self.slots.at[t].pid);
+    }
+    pub fn group_id(self, caller: i32, pid: i32, session: bool) -> i64 {
+        let current = self.caller_group(caller) ?? return ESRCH;
+        var p = current;
+        if pid != 0 {
+            if let Some(t) = self.thread(pid) { p = self.process(self.slots.at[t].pid) ?? return ESRCH; }
+            else { p = self.process(pid) ?? return ESRCH; }
+        }
+        return if session { self.groups.at[p].sid as i64 } else { self.groups.at[p].pgid as i64 };
+    }
+    pub fn setpgid(inout self, caller: i32, pid: i32, pgid: i32) -> i64 {
+        if pgid < 0 { return EINVAL; }
+        let current = self.caller_group(caller) ?? return ESRCH;
+        let owner = self.groups.at[current].pid;
+        let target = if pid == 0 { owner } else { pid };
+        let p = self.process(target) ?? return ESRCH;
+        let sid = self.groups.at[current].sid;
+        if target != owner {
+            if self.groups.at[p].parent != owner { return ESRCH; }
+            if self.groups.at[p].sid != sid { return EPERM; }
+            if self.groups.at[p].did_exec { return EACCES; }
+        }
+        if target == sid { return EPERM; }
+        let group = if pgid == 0 { target } else { pgid };
+        if group != target {
+            var exists = false;
+            for i in 0usize..self.groups.len() {
+                if self.groups.at[i].pgid == group && self.groups.at[i].sid == sid { exists = true; break; }
+            }
+            if !exists { return EPERM; }
+        }
+        self.groups.at[p].pgid = group;
+        return 0;
+    }
+    pub fn setsid(inout self, caller: i32) -> i64 {
+        let p = self.caller_group(caller) ?? return ESRCH;
+        let pid = self.groups.at[p].pid;
+        for i in 0usize..self.groups.len() {
+            if self.groups.at[i].pgid == pid { return EPERM; }
+        }
+        self.groups.at[p].pgid = pid;
+        self.groups.at[p].sid = pid;
+        return pid as i64;
+    }
+    pub fn task_control(inout self, tid: i32, option: u64, arg: u64, data: MutSlice[u8]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if self.slots.at[t].phase == DETACHED { return ESRCH; }
+        return task_prctl(inout self.slots.at[t], inout self.groups.at[p].dumpable, option, arg, data);
+    }
+    pub fn syscall(inout self, tid: i32, nr: u64, a: u64, b: u64, out: MutSlice[u64]) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if nr == PRCTL {
+            var data = [0u8; 16];
+            if (a == PR_GET_PDEATHSIG && out.len() == 0) || ((a == PR_SET_NAME || a == PR_GET_NAME) && out.len() < 2) { return EFAULT; }
+            if a == PR_SET_NAME {
+                for i in 0usize..16usize { data[i] = (out[i / 8] >> (8 * (i % 8))) as u8; }
+            }
+            if self.slots.at[t].phase == DETACHED { return ESRCH; }
+            let rc = task_prctl(inout self.slots.at[t], inout self.groups.at[p].dumpable, a, b, data.as_mut_slice());
+            if rc == 0 && a == PR_GET_PDEATHSIG { out[0] = data[0] as u64; }
+            if rc == 0 && a == PR_GET_NAME {
+                out[0] = 0; out[1] = 0;
+                for i in 0usize..16usize { out[i / 8] |= (data[i] as u64) << (8 * (i % 8)); }
+            }
+            return rc;
+        }
+        let parent = self.groups.at[p].parent;
+        return control(inout self.slots.at[t], parent, inout self.groups.at[p].umask, nr, a, b, out);
+    }
+    pub fn enter(inout self, tid: i32, enter: u64) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        if self.slots.at[t].phase != ACTIVE { return EAGAIN; }
+        self.slots.at[t].context.enter = enter;
+        return 0;
+    }
+    pub fn trace(inout self, tid: i32, nr: u64, cpus: u64) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        if nr != u64.MAX {
+            self.groups.at[p].cpus |= cpus;
+            self.slots.at[t].calls = self.slots.at[t].calls +% 1;
+        }
+        self.slots.at[t].last = nr;
+        return if self.groups.at[p].exiting { 1 } else { 0 };
+    }
+    pub fn arm(inout self, tid: i32, kind: u32, addr: u64, mask: u32, expected: u32, seen: u32) -> i64 can(Alloc) {
+        let t = self.thread(tid) ?? return ESRCH;
+        let pid = self.slots.at[t].pid;
+        let p = self.process(pid) ?? return ESRCH;
+        if kind == FUTEX {
+            if mask == 0 { return EINVAL; }
+            if !valid_word(addr) { return EFAULT; }
+            if expected != seen { return EAGAIN; }
+        } else if kind != IO && kind != SLEEP { return EINVAL; }
+        if self.slots.at[t].park.kind != 0 || self.slots.at[t].phase != ACTIVE { return EAGAIN; }
+        if self.groups.at[p].exiting { return if kind == SLEEP { 0 } else { EINTR }; }
+        if self.slots.at[t].consume() { return EINTR; }
+        let ticket = self.ticket();
+        if ticket == 0 { return EAGAIN; }
+        if kind == FUTEX {
+            let rc = enqueue(pid, tid, ticket, addr, mask);
+            if rc < 0 { return rc; }
+        }
+        self.slots.at[t].park = Park { kind: kind, ticket: ticket, addr: addr, ..default };
+        return ticket as i64;
+    }
+    pub fn finish_wait(inout self, tid: i32, ticket: u64, timeout: bool, probe: bool, changed: bool) -> i64 {
+        let t = self.thread(tid) ?? return ESRCH;
+        let park = self.slots.at[t].park;
+        if park.ticket != ticket || ticket == 0 || park.kind == VFORK { return ESRCH; }
+        let p = self.process(self.slots.at[t].pid) ?? return ESRCH;
+        let intr = self.groups.at[p].exiting || self.slots.at[t].interrupt();
+        var rc = 0i64;
+        if park.kind == FUTEX {
+            rc = finish(park.addr, ticket, intr, timeout, probe, changed);
+        } else if park.kind == SLEEP && self.groups.at[p].exiting { rc = 0; }
+        else if intr { rc = EINTR; }
+        else if probe && !changed && (park.kind != CHILD || park.addr == self.groups.at[p].seq) { rc = 1; }
+        if rc != 1 {
+            self.slots.at[t].park = Park { ..default };
+            if rc == EINTR { let _ = self.slots.at[t].consume(); }
+        }
+        return rc;
+    }
+    pub fn wake(inout self, out: MutSlice[u64]) -> i64 {
+        if out.len() < 2 { return EFAULT; }
+        for i in 0usize..self.slots.len() {
+            if self.slots.at[i].park.notified {
+                self.slots.at[i].park.notified = false;
+                out[0] = self.slots.at[i].park.ticket;
+                out[1] = self.slots.at[i].park.kind as u64;
+                return self.slots.at[i].tid as i64;
+            }
+        }
+        return 0;
+    }
+}

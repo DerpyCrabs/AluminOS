@@ -2,19 +2,18 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::derpl_bridge::{self, IocpPacket, WtmDueBatch};
+use crate::derpl_bridge::{self, WtmDueBatch};
 use crate::local_lock::LocalLock;
 use crate::win64_extended::{ansi, callback, fail, get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use aluminos_win64::derpl_ffi::process_sync::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_NOT_FOUND: u32 = 1168;
 
 const INIT_ONCE_CHECK_ONLY: u32 = 0x0000_0001;
 const INIT_ONCE_ASYNC: u32 = 0x0000_0002;
@@ -25,80 +24,171 @@ const WAIT_TIMEOUT: u32 = 258;
 
 static ONCE_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) static NAMED_EVENTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
-static TIMER_OWNERS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
 
-pub(crate) fn reset_process_state() {
-    NAMED_EVENTS.lock().clear();
-    TIMER_OWNERS.lock().clear();
-    derpl_bridge::wtm_reset_all();
-    let ids: Vec<u64> = PORTS.with(|ports| {
-        let keys: Vec<u64> = ports.keys().copied().collect();
-        ports.clear();
-        keys
-    });
-    for id in ids {
-        drain_and_destroy_derpl_port(id);
+// File I/O APCs have a 32-bit first argument. Timer APCs need the full
+// pointer, and at most one undelivered completion per timer.
+struct TimerApc {
+    routine: u64,
+    args: [u64; 3],
+}
+
+#[derive(Default)]
+struct TimerOwner {
+    event_pid: u32,
+    arming_pid: u32,
+    arming_tid: u64,
+    pending: Option<TimerApc>,
+}
+
+static TIMER_OWNERS: Mutex<BTreeMap<u64, TimerOwner>> = Mutex::new(BTreeMap::new());
+static TIMER_APCS_PENDING: AtomicBool = AtomicBool::new(false);
+
+impl TimerOwner {
+    fn rearm(&mut self, pid: u32, tid: u64) {
+        self.arming_pid = pid;
+        self.arming_tid = tid;
+        self.pending = None;
+    }
+
+    fn queue_apc(&mut self, routine: u64, arg: u64, time: u64) -> bool {
+        if routine == 0 || self.pending.is_some() {
+            return false;
+        }
+        self.pending = Some(TimerApc {
+            routine,
+            args: [arg, time & 0xffff_ffff, time >> 32],
+        });
+        true
+    }
+
+    fn signal(&mut self, handle: u64, routine: u64, arg: u64) -> bool {
+        // Publish before waking an event waiter. It will take the same lock
+        // before consuming the APC, including for the last one-shot timer.
+        let queued = routine != 0 && self.queue_apc(routine, arg, rt::clock());
+        if queued {
+            TIMER_APCS_PENDING.store(true, Ordering::Release);
+        }
+        if !rt::set_event_for_pid(self.event_pid, handle) {
+            self.pending = None;
+            return false;
+        }
+        if queued && self.arming_tid != rt::full_tid() {
+            crate::win64_runtime::wake_tids(&[self.arming_tid]);
+        }
+        true
+    }
+
+    fn take_apc(&mut self, pid: u32, tid: u64, teb: u64) -> Option<TimerApc> {
+        if teb == 0 || pid == 0 || tid == 0 || self.arming_pid != pid || self.arming_tid != tid {
+            return None;
+        }
+        self.pending.take()
     }
 }
 
-enum OnceState {
-    Initialize,
-    Complete(u64),
-    Busy,
-}
-
-fn begin_once(once: u64, check_only: bool, async_mode: bool) -> Result<OnceState, u32> {
-    loop {
-        let state = kernel(|_| {
-            let _guard = ONCE_LOCK.lock();
-            let raw = get::<u64>(once).ok_or(ERROR_INVALID_PARAMETER)?;
-            match raw & 3 {
-                2 => Ok(OnceState::Complete(raw & !3)),
-                _ if check_only => Err(ERROR_NOT_FOUND),
-                0 => {
-                    put(once, 1u64);
-                    Ok(OnceState::Initialize)
+fn deliver_timer_apcs() -> bool {
+    if !TIMER_APCS_PENDING.load(Ordering::Acquire) {
+        return false;
+    }
+    kernel(|entry_teb| {
+        let teb = if entry_teb != 0 {
+            entry_teb
+        } else {
+            rt::callback_teb()
+        };
+        let (pid, tid) = (rt::pid(), rt::full_tid());
+        let mut delivered = false;
+        loop {
+            let apc = {
+                let mut timers = TIMER_OWNERS.lock();
+                let next = timers
+                    .values_mut()
+                    .find_map(|timer| timer.take_apc(pid, tid, teb));
+                if next.is_none() && !timers.values().any(|timer| timer.pending.is_some()) {
+                    TIMER_APCS_PENDING.store(false, Ordering::Release);
                 }
-                1 if async_mode => Ok(OnceState::Initialize),
-                1 => Ok(OnceState::Busy),
-                _ => Err(ERROR_INVALID_PARAMETER),
-            }
-        })?;
-        match state {
-            OnceState::Busy => rt::sleep(1),
-            _ => return Ok(state),
+                next
+            };
+            let Some(apc) = apc else { return delivered };
+            // Guest code can rearm, cancel or close any timer.
+            callback(apc.routine, apc.args, teb);
+            delivered = true;
         }
-    }
-}
-
-fn finish_once(once: u64, raw: u64) {
-    kernel(|_| {
-        let _guard = ONCE_LOCK.lock();
-        put(once, raw);
-    });
-}
-
-fn complete_once(once: u64, flags: u32, context: u64) -> Result<(), u32> {
-    kernel(|_| {
-        let _guard = ONCE_LOCK.lock();
-        let raw = get::<u64>(once).ok_or(ERROR_INVALID_PARAMETER)?;
-        if (flags & INIT_ONCE_INIT_FAILED) != 0 {
-            if (raw & 3) != 1 {
-                return Err(ERROR_INVALID_PARAMETER);
-            }
-            put(once, 0u64);
-            return Ok(());
-        }
-        if (raw & 3) == 2 {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        put(once, context | 2);
-        Ok(())
     })
 }
 
-struct Port {
+pub(crate) fn reset_process_state() {
+    NAMED_EVENTS.lock().clear();
+    {
+        let mut timers = TIMER_OWNERS.lock();
+        timers.clear();
+        TIMER_APCS_PENDING.store(false, Ordering::Release);
+        derpl_bridge::wtm_reset_all();
+    }
+    let queues = PORTS.with(core::mem::take);
+    for (id, q) in queues {
+        wps_close(q.owner, id);
+        if q.sockets {
+            derpl_bridge::iocp_destroy(id);
+        }
+        port_events::close(q.owner, q.wake);
+    }
+}
+enum OnceState {
+    Initialize,
+    Complete(u64),
+}
+fn update_once(once: u64, flags: u32, complete: bool, ctx: u64) -> Result<WpsResult, u32> {
+    kernel(|_| {
+        let _guard = ONCE_LOCK.lock();
+        let mut word = [get::<u64>(once).ok_or(ERROR_INVALID_PARAMETER)?];
+        let r = wps_once_update(
+            rt::pid(),
+            rt::full_tid(),
+            once,
+            &mut word,
+            flags,
+            complete,
+            ctx,
+        );
+        if r.error != 0 {
+            return Err(r.error);
+        }
+        if complete || r.value == 1 {
+            put(once, word[0]);
+        }
+        Ok(r)
+    })
+}
+fn begin_once(once: u64, flags: u32) -> Result<OnceState, u32> {
+    loop {
+        let r = update_once(once, flags, false, 0)?;
+        match r.value {
+            0 => return Ok(OnceState::Complete(r.extra)),
+            1 => return Ok(OnceState::Initialize),
+            258 => loop {
+                rt::sleep(1);
+                let wait =
+                    kernel(|_| wps_finish_wait(rt::pid(), rt::full_tid(), r.extra, 0, false));
+                if wait.error != 0 {
+                    return Err(wait.error);
+                }
+                if wait.value != 258 {
+                    break;
+                }
+            },
+            _ => return Err(ERROR_INVALID_PARAMETER),
+        }
+    }
+}
+fn complete_once(once: u64, flags: u32, context: u64) -> Result<(), u32> {
+    update_once(once, flags, true, context).map(|_| ())
+}
+
+struct CompletionQueue {
     owner: u32,
+    object: u64,
+    sockets: bool,
     consumer: u32,
     delivered: u64,
     posted: u64,
@@ -108,44 +198,10 @@ struct Port {
     queued: usize,
     last: (u32, u64, u64, u32),
     wake: u64,
-    keys: BTreeMap<(u32,u64), u64>,
+    keys: BTreeMap<(u32, u64), u64>,
 }
 
-static NEXT_PORT: AtomicU64 = AtomicU64::new(0x4100_0000);
-static PORTS: LocalLock<BTreeMap<u64, Port>> = LocalLock::new(BTreeMap::new());
-static IOCP_DROPPED: AtomicUsize = AtomicUsize::new(0);
-
-fn drain_and_destroy_derpl_port(id: u64) {
-    for _ in 0..512 {
-        if derpl_bridge::iocp_dequeue(id).is_err() {
-            break;
-        }
-    }
-    let _ = derpl_bridge::iocp_destroy(id);
-}
-
-// Host unit tests have no active guest process to own the runtime event handles.
-#[cfg(test)]
-mod port_events {
-    use crate::derpl_bridge;
-
-    const TEST_PID: u32 = 1;
-
-    pub(super) fn create() -> (u32, u64) {
-        let created = derpl_bridge::ws_create_event(TEST_PID, false, false);
-        (TEST_PID, if created.error == 0 { created.handle } else { 0 })
-    }
-
-    pub(super) fn signal(_owner: u32, wake: u64) -> bool {
-        derpl_bridge::ws_signal_event(TEST_PID, wake).error == 0
-    }
-
-    pub(super) fn close(_owner: u32, wake: u64) {
-        let _ = derpl_bridge::ws_close_handle(TEST_PID, wake);
-    }
-}
-
-#[cfg(not(test))]
+static PORTS: LocalLock<BTreeMap<u64, CompletionQueue>> = LocalLock::new(BTreeMap::new());
 mod port_events {
     use super::rt;
 
@@ -162,14 +218,14 @@ mod port_events {
 
 pub(crate) fn describe_ports(out: &mut impl core::fmt::Write) {
     let _ = PORTS.try_with(|ports| {
-        for (id, port) in ports.iter().rev().filter(|(_, port)| !port.keys.is_empty()).take(32) {
-            let (lb, lk, lo, le) = port.last;
+        for (id, queue) in ports.iter().rev().filter(|(_, queue)| !queue.keys.is_empty()).take(32) {
+            let (lb, lk, lo, le) = queue.last;
             let _ = write!(
                 out,
-                "win64-port h={id:#x} wake={:#x} delivered={} posted={} io_ok={} io_zero={} io_err={} last=({lb},{lk:#x},{lo:#x},{le}) queued={} consumer={} files=",
-                port.wake, port.delivered, port.posted, port.io_ok, port.io_zero, port.io_err, port.queued, port.consumer
+                "win64-queue h={id:#x} wake={:#x} delivered={} posted={} io_ok={} io_zero={} io_err={} last=({lb},{lk:#x},{lo:#x},{le}) queued={} consumer={} files=",
+                queue.wake, queue.delivered, queue.posted, queue.io_ok, queue.io_zero, queue.io_err, queue.queued, queue.consumer
             );
-            for (pid, handle) in port.keys.keys().take(12) {
+            for (pid, handle) in queue.keys.keys().take(12) {
                 let _ = write!(out, "{pid}/{handle:#x},");
             }
             let _ = writeln!(out);
@@ -177,13 +233,30 @@ pub(crate) fn describe_ports(out: &mut impl core::fmt::Write) {
     });
 }
 
-pub(crate) fn association(pid:u32,handle: u64) -> Option<(u64,u64)> {
-    PORTS.with(|ports| ports.iter().find_map(|(&id,port)|port.keys.get(&(pid,handle)).map(|&key|(id,key))))
-}
-
-pub(crate) fn forget_association(pid:u32,handle: u64) {
+pub(crate) fn association(pid: u32, handle: u64) -> Option<(u64, u64)> {
+    let a = wps_association(pid, handle, false);
+    if a.error != 0 || a.value == 0 {
+        return None;
+    }
     PORTS.with(|ports| {
-        for port in ports.values_mut() {port.keys.remove(&(pid,handle));}
+        ports
+            .iter()
+            .find_map(|(&id, q)| (q.object == a.value).then_some((id, a.extra)))
+    })
+}
+pub(crate) fn pending_wake(id: u64) -> Option<(u32, u64)> {
+    let (owner, wake) = queue_wake(id)?;
+    (wps_sync_state(owner, id).value != 0).then_some((owner, wake))
+}
+pub(crate) fn queue_wake(id: u64) -> Option<(u32, u64)> {
+    PORTS.with(|ports| ports.get(&id).map(|q| (q.owner, q.wake)))
+}
+pub(crate) fn forget_association(pid: u32, handle: u64) {
+    wps_association(pid, handle, true);
+    PORTS.with(|ports| {
+        for queue in ports.values_mut() {
+            queue.keys.remove(&(pid, handle));
+        }
     });
 }
 
@@ -192,45 +265,42 @@ pub(crate) fn port_owner(id: u64) -> Option<u32> {
 }
 
 pub(crate) fn wake_owner(wake: u64) -> Option<u32> {
-    PORTS.with(|ports| ports.values().find_map(|p| (p.wake == wake).then_some(p.owner)))
+    PORTS.with(|ports| {
+        ports
+            .values()
+            .find_map(|p| (p.wake == wake).then_some(p.owner))
+    })
 }
 
-fn enqueue_kind(port_id: u64, bytes: u32, key: u64, over: u64, error: u32, posted: bool) -> Option<(u32, u64)> {
-    let wake = match derpl_bridge::iocp_post(
-        port_id,
-        IocpPacket {
-            key,
-            over,
-            bytes,
-            error,
-        },
-    ) {
-        Ok(w) => w,
-        Err(10055) => {
-            let count = IOCP_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-            if count <= 8 {
-                crate::boot_journal::record_reason(format_args!(
-                    "win64: derpl iocp queue full port={port_id:#x} dropped={count}"
-                ));
-            }
-            return None;
-        }
-        Err(_) => return None,
-    };
+fn enqueue_kind(
+    port_id: u64,
+    bytes: u32,
+    key: u64,
+    over: u64,
+    error: u32,
+    posted: bool,
+) -> Option<(u32, u64)> {
+    let (owner, wake) = queue_wake(port_id)?;
+    if posted {
+        drain_sockets(port_id);
+    }
+    if wps_cq_post(owner, port_id, bytes, key, over, error).error != 0 {
+        return None;
+    }
     let owner = PORTS.with(|ports| {
-        if let Some(port) = ports.get_mut(&port_id) {
+        if let Some(queue) = ports.get_mut(&port_id) {
             if posted {
-                port.posted = port.posted.wrapping_add(1);
+                queue.posted = queue.posted.wrapping_add(1);
             } else if error != 0 {
-                port.io_err = port.io_err.wrapping_add(1);
+                queue.io_err = queue.io_err.wrapping_add(1);
             } else if bytes == 0 {
-                port.io_zero = port.io_zero.wrapping_add(1);
+                queue.io_zero = queue.io_zero.wrapping_add(1);
             } else {
-                port.io_ok = port.io_ok.wrapping_add(1);
+                queue.io_ok = queue.io_ok.wrapping_add(1);
             }
-            port.last = (bytes, key, over, error);
-            port.queued = port.queued.saturating_add(1);
-            Some(port.owner)
+            queue.last = (bytes, key, over, error);
+            queue.queued = queue.queued.saturating_add(1);
+            Some(queue.owner)
         } else {
             None
         }
@@ -238,30 +308,131 @@ fn enqueue_kind(port_id: u64, bytes: u32, key: u64, over: u64, error: u32, poste
     Some((owner, wake))
 }
 
-pub(crate) fn enqueue(port: u64, bytes: u32, key: u64, over: u64, error: u32) -> Option<(u32, u64)> {
-    enqueue_kind(port, bytes, key, over, error, false)
+pub(crate) fn enqueue(
+    queue: u64,
+    bytes: u32,
+    key: u64,
+    over: u64,
+    error: u32,
+) -> Option<(u32, u64)> {
+    enqueue_kind(queue, bytes, key, over, error, false)
 }
 
 pub(crate) fn is_iocp_handle(handle: u64) -> bool {
-    PORTS.with(|ports| ports.contains_key(&handle))
+    port_owner(handle).is_some()
 }
 
 pub(crate) fn close_iocp_handle(handle: u64) -> bool {
-    let removed = PORTS.with(|ports| ports.remove(&handle));
-    if let Some(port) = removed {
-        drain_and_destroy_derpl_port(handle);
-        crate::win64_multiprocess::flush_pipe_completions(handle);
-        port_events::signal(port.owner, port.wake);
-        port_events::close(port.owner, port.wake);
-        true
-    } else {
-        false
+    let Some(q) = PORTS.with(|ports| ports.remove(&handle)) else {
+        return false;
+    };
+    if q.sockets {
+        derpl_bridge::iocp_destroy(handle);
+    }
+    wps_close(q.owner, handle);
+    crate::win64_multiprocess::flush_pipe_completions(handle);
+    port_events::signal(q.owner, q.wake);
+    port_events::close(q.owner, q.wake);
+    true
+}
+
+// Winsock reserves packet storage when the receive is issued.
+fn drain_sockets(id: u64) {
+    if PORTS.with(|ports| ports.get(&id).is_some_and(|q| q.sockets)) {
+        while let Ok((pkt, _)) = derpl_bridge::iocp_dequeue(id) {
+            if enqueue(id, pkt.bytes, pkt.key, pkt.over, pkt.error).is_none() {
+                break;
+            }
+        }
     }
 }
 
+fn create_queue(file: u64, existing: u64, key: u64, threads: u32) -> Result<u64, u32> {
+    let pid = rt::pid();
+    let wake = if existing == 0 {
+        let (_, w) = port_events::create();
+        if w == 0 {
+            return Err(8);
+        }
+        w
+    } else {
+        queue_wake(existing).ok_or(ERROR_INVALID_HANDLE)?.1
+    };
+    let r = wps_cq_create(pid, file, existing, key, threads);
+    if r.error != 0 {
+        if existing == 0 {
+            port_events::close(pid, wake);
+        }
+        return Err(r.error);
+    }
+    let id = r.value;
+    let socket = file != u64::MAX && crate::win64_winsock::is_socket(file);
+    let bind = PORTS
+        .with(|ports| {
+            let q = ports.entry(id).or_insert_with(|| CompletionQueue {
+                owner: pid,
+                object: r.extra,
+                sockets: false,
+                wake,
+                consumer: 0,
+                delivered: 0,
+                posted: 0,
+                io_ok: 0,
+                io_zero: 0,
+                io_err: 0,
+                queued: 0,
+                last: (0, 0, 0, 0),
+                keys: BTreeMap::new(),
+            });
+            if socket && !q.sockets {
+                if derpl_bridge::iocp_create(id, wake) != 0 {
+                    return Err(8u32);
+                }
+                q.sockets = true;
+            }
+            if file != u64::MAX {
+                q.keys.insert((pid, file), key);
+            }
+            Ok(())
+        })
+        .and_then(|_| {
+            if socket {
+                crate::win64_winsock::bind_port(pid, file, id, key)
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(e) = bind {
+        forget_association(pid, file);
+        if existing == 0 {
+            close_iocp_handle(id);
+        }
+        return Err(e);
+    }
+    Ok(id)
+}
+
+fn register_timer(handle: u64, manual: bool) -> bool {
+    let mut timers = TIMER_OWNERS.lock();
+    if !derpl_bridge::wtm_register(handle, manual) {
+        return false;
+    }
+    timers.insert(
+        handle,
+        TimerOwner {
+            event_pid: rt::pid(),
+            ..Default::default()
+        },
+    );
+    true
+}
+
 pub(crate) fn cleanup_timer_handle(handle: u64) {
-    let _ = derpl_bridge::wtm_forget(handle);
-    TIMER_OWNERS.lock().remove(&handle);
+    {
+        let mut timers = TIMER_OWNERS.lock();
+        let _ = derpl_bridge::wtm_forget(handle);
+        timers.remove(&handle);
+    }
     NAMED_EVENTS.lock().retain(|_, &mut h| h != handle);
 }
 
@@ -269,30 +440,33 @@ pub(crate) fn cleanup_timer_handle(handle: u64) {
 pub(crate) fn poll_due_timers() -> Option<u64> {
     let now_ns = rt::now_ns();
     let mm_next = crate::win64_gui_compat::poll_due_mm_timers(now_ns);
-    if derpl_bridge::wtm_armed_count() == 0 {
+    // Another thread may have observed the last one-shot expiry.
+    if derpl_bridge::wtm_armed_count() == 0 && !TIMER_APCS_PENDING.load(Ordering::Acquire) {
         return mm_next;
     }
     loop {
-        let mut batch = WtmDueBatch {
-            count: 0,
-            has_next: false,
-            next_deadline_ns: 0,
-            handles: [0; 32],
-            completions: [0; 32],
-            args: [0; 32],
-        };
-        kernel(|_| derpl_bridge::wtm_poll_due(now_ns, &mut batch));
-        let count = (batch.count as usize).min(batch.handles.len());
-        for i in 0..count {
-            let handle = batch.handles[i];
-            let owner = TIMER_OWNERS.lock().get(&handle).copied().unwrap_or_else(rt::pid);
-            let _ = rt::set_event_for_pid(owner, handle);
-        }
+        let mut batch = WtmDueBatch::default();
+        let count = kernel(|_| {
+            // Serialize the batch with rearm and cancellation so a previous
+            // arm's guest pointer can never be routed to a new thread.
+            let mut timers = TIMER_OWNERS.lock();
+            derpl_bridge::wtm_poll_due(now_ns, &mut batch);
+            let count = (batch.count as usize).min(batch.handles.len());
+            for i in 0..count {
+                let handle = batch.handles[i];
+                if let Some(timer) = timers.get_mut(&handle) {
+                    timer.signal(handle, batch.completions[i], batch.args[i]);
+                }
+            }
+            count
+        });
         let next_deadline = match (batch.has_next.then_some(batch.next_deadline_ns), mm_next) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if count < batch.handles.len() {
+        // A callback may change the next deadline. Take a fresh snapshot
+        // at the same instant before letting the caller park.
+        if count < batch.handles.len() && !deliver_timer_apcs() {
             return next_deadline;
         }
     }
@@ -369,13 +543,12 @@ win64_fn! {
         if once == 0 || pending == 0 || (flags & (INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC)) == (INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC) {
             return fail(ERROR_INVALID_PARAMETER);
         }
-        match begin_once(once, (flags & INIT_ONCE_CHECK_ONLY) != 0, (flags & INIT_ONCE_ASYNC) != 0) {
+        match begin_once(once, flags) {
             Ok(OnceState::Initialize) => { put(pending, 1i32); }
             Ok(OnceState::Complete(value)) => {
                 put(pending, 0i32);
                 put(context, value);
             }
-            Ok(OnceState::Busy) => unreachable!(),
             Err(code) => return fail(code),
         }
         1
@@ -398,16 +571,15 @@ win64_fn! {
         if once == 0 || init_fn == 0 {
             return 0xc000000d;
         }
-        match begin_once(once, false, false) {
+        match begin_once(once,0) {
             Ok(OnceState::Complete(value)) => { put(context, value); }
             Ok(OnceState::Initialize) => {
                 if kernel(|teb| callback(init_fn, [once, param, context, 0], teb)) as u32 == 0 {
-                    finish_once(once, 0);
+                    let _=complete_once(once,INIT_ONCE_INIT_FAILED,0);
                     return 0xc0000001;
                 }
-                finish_once(once, (get::<u64>(context).unwrap_or(0) & !3) | 2);
+                let _=complete_once(once,0,get::<u64>(context).unwrap_or(0) & !3);
             }
-            Ok(OnceState::Busy) => unreachable!(),
             Err(_) => return 0xc000000d,
         }
         0
@@ -430,10 +602,9 @@ win64_fn! {
         let handle = rt::event(sec, 0, u32::from(is_manual));
         if handle != 0 {
             let registered = kernel(|_| {
-                if !derpl_bridge::wtm_register(handle, is_manual) {
+                if !register_timer(handle, is_manual) {
                     return false;
                 }
-                TIMER_OWNERS.lock().insert(handle, rt::pid());
                 if let Some(name) = ansi(name).filter(|s| !s.is_empty()) {
                     NAMED_EVENTS.lock().insert(name, handle);
                 }
@@ -452,10 +623,9 @@ win64_fn! {
         let handle = rt::event(sec, 0, u32::from(is_manual));
         if handle != 0 {
             let registered = kernel(|_| {
-                if !derpl_bridge::wtm_register(handle, is_manual) {
+                if !register_timer(handle, is_manual) {
                     return false;
                 }
-                TIMER_OWNERS.lock().insert(handle, rt::pid());
                 if let Some(name) = crate::win64_extended::wide(name).filter(|s| !s.is_empty()) {
                     NAMED_EVENTS.lock().insert(name, handle);
                 }
@@ -476,21 +646,23 @@ win64_fn! {
         let now_ns = rt::now_ns();
         let now_ft = rt::clock();
         let armed = kernel(|_| {
-            derpl_bridge::wtm_arm(handle, now_ns, now_ft, raw_due, period, completion, arg)
+            let mut timers = TIMER_OWNERS.lock();
+            let timer = timers.get_mut(&handle).ok_or(ERROR_INVALID_HANDLE)?;
+            let armed = derpl_bridge::wtm_arm(handle, now_ns, now_ft, raw_due, period, completion, arg);
+            if armed.error != 0 {
+                return Err(armed.error);
+            }
+            timer.rearm(rt::pid(), rt::full_tid());
+            if armed.due_now && !timer.signal(handle, completion, arg) {
+                return Err(ERROR_INVALID_HANDLE);
+            }
+            Ok(armed)
         });
-        if armed.error != 0 {
-            return fail(armed.error);
-        }
-        if armed.due_now {
-            let owner = TIMER_OWNERS.lock().get(&handle).copied().unwrap_or_else(rt::pid);
-            if !rt::set_event_for_pid(owner, handle) {
-                return fail(ERROR_INVALID_HANDLE);
-            }
-            if completion != 0 {
-                let time = rt::clock();
-                kernel(|teb| callback(completion, [arg, time & 0xffff_ffff, time >> 32, 0], teb));
-            }
-        } else if !armed.manual_reset {
+        let armed = match armed {
+            Ok(armed) => armed,
+            Err(error) => return fail(error),
+        };
+        if !armed.due_now && !armed.manual_reset {
             // Clear any stale auto-reset signal when re-arming for a future deadline.
             let _ = rt::wait_single(handle, 0);
         }
@@ -499,62 +671,17 @@ win64_fn! {
     }
 
     pub(crate) fn CreateIoCompletionPort(file_handle: u64, existing_port: u64, completion_key: u64, _max_threads: u32) -> u64 {
-        let id = if existing_port == 0 {
-            let (owner, wake) = port_events::create();
-            if wake == 0 {
-                return fail(8) as u64;
-            }
-            let created = kernel(|_| {
-                let id = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-                if derpl_bridge::iocp_create(id, wake) != 0 {
-                    return None;
-                }
-                PORTS.with(|ports| {
-                    ports.insert(id, Port {
-                        owner, consumer: 0, delivered: 0, posted: 0, io_ok: 0, io_zero: 0, io_err: 0,
-                        queued: 0, last: (0, 0, 0, 0), wake, keys: BTreeMap::new(),
-                    });
-                });
-                Some(id)
-            });
-            let Some(id) = created else {
-                port_events::close(owner, wake);
-                return fail(1450) as u64; // ERROR_NO_SYSTEM_RESOURCES
-            };
-            id
-        } else {
-            existing_port
-        };
-        let found = kernel(|_| {
-            let pid = rt::pid();
-            if file_handle != u64::MAX && crate::win64_winsock::is_socket(file_handle) {
-                let exists = PORTS.with(|ports| ports.contains_key(&id));
-                return exists && crate::win64_winsock::bind_port(pid, file_handle, id, completion_key).is_ok();
-            }
-            PORTS.with(|ports| {
-                if file_handle != u64::MAX && ports.values().any(|port|port.keys.contains_key(&(pid,file_handle))) {
-                    return false;
-                }
-                let Some(port) = ports.get_mut(&id) else { return false };
-                if file_handle != u64::MAX {
-                    port.keys.insert((pid,file_handle), completion_key);
-                }
-                true
-            })
-        });
-        if found { return id; }
-        if existing_port == 0 {kernel(|_| close_iocp_handle(id));}
-        fail(ERROR_INVALID_HANDLE) as u64
+        kernel(|_|create_queue(file_handle,existing_port,completion_key,_max_threads)).unwrap_or_else(|e|fail(e) as u64)
     }
 
-    pub(crate) fn PostQueuedCompletionStatus(port: u64, bytes: u32, key: u64, overlapped: u64) -> u32 {
-        let wake = kernel(|_| enqueue_kind(port,bytes,key,overlapped,0,true));
+    pub(crate) fn PostQueuedCompletionStatus(queue: u64, bytes: u32, key: u64, overlapped: u64) -> u32 {
+        let wake = kernel(|_| enqueue_kind(queue,bytes,key,overlapped,0,true));
         let Some((owner, wake)) = wake else { return fail(ERROR_INVALID_HANDLE) };
         port_events::signal(owner, wake);
         1
     }
 
-    pub(crate) fn GetQueuedCompletionStatus(port: u64, bytes_out: u64, key_out: u64, overlapped_out: u64, timeout_ms: u32) -> u32 {
+    pub(crate) fn GetQueuedCompletionStatus(queue: u64, bytes_out: u64, key_out: u64, overlapped_out: u64, timeout_ms: u32) -> u32 {
         if bytes_out == 0 || key_out == 0 || overlapped_out == 0 {
             return fail(ERROR_INVALID_PARAMETER);
         }
@@ -563,22 +690,20 @@ win64_fn! {
         loop {
             let _ = poll_due_timers();
             let next = kernel(|_| {
-                let (owner, wake) = PORTS.with(|ports| ports.get(&port).map(|p| (p.owner, p.wake)))?;
-                match derpl_bridge::iocp_dequeue(port) {
-                    Ok((pkt, baton_wake)) => {
-                        PORTS.with(|ports| {
-                            if let Some(entry) = ports.get_mut(&port) {
-                                entry.consumer = tid;
-                                entry.delivered = entry.delivered.wrapping_add(1);
-                                entry.queued = entry.queued.saturating_sub(1);
-                            }
-                        });
-                        crate::win64_multiprocess::flush_pipe_completions(port);
-                        Some((Some((pkt.bytes, pkt.key, pkt.over, pkt.error)), owner, wake, baton_wake))
+                let (owner, wake) = PORTS.with(|ports| ports.get(&queue).map(|p| (p.owner, p.wake)))?;
+                drain_sockets(queue);
+                let pkt = wps_cq_get(owner, queue, rt::full_tid(), 0, 0);
+                if pkt.error==258 && pkt.extra==0{return Some((None,owner,wake,0))}
+                PORTS.with(|ports|{
+                    if let Some(q)=ports.get_mut(&queue){
+                        q.consumer=tid;
+                        q.delivered=q.delivered.wrapping_add(1);
+                        q.queued=q.queued.saturating_sub(1);
                     }
-                    Err(258) => Some((None, owner, wake, 0)),
-                    Err(_) => None,
-                }
+                });
+                crate::win64_multiprocess::flush_pipe_completions(queue);
+                let baton=if wps_sync_state(owner,queue).value!=0{wake}else{0};
+                Some((Some((pkt.flags,pkt.value,pkt.extra,pkt.error)),owner,wake,baton))
             });
             let Some((item, owner, wake, baton_wake)) = next else {
                 put(overlapped_out, 0u64);
@@ -752,7 +877,14 @@ mod extra_api {
 
     win64_fn! {
         pub(crate) fn CancelWaitableTimer(handle: u64) -> u32 {
-            match kernel(|_| derpl_bridge::wtm_cancel(handle)) {
+            match kernel(|_| {
+                let mut timers = TIMER_OWNERS.lock();
+                let error = derpl_bridge::wtm_cancel(handle);
+                if error == 0 && let Some(timer) = timers.get_mut(&handle) {
+                    timer.pending = None;
+                }
+                error
+            }) {
                 0 => 1,
                 code => fail(code),
             }
@@ -812,6 +944,7 @@ mod tests {
 
     #[test]
     fn once_retries_after_failure_and_preserves_completed_context() {
+        wps_process_create(rt::pid(), 0, true);
         let mut once = 0u64;
         let mut pending = -1i32;
         let mut context = 0u64;
@@ -837,15 +970,16 @@ mod tests {
 
     #[test]
     fn completion_port_dequeues_fifo_and_clears_overlapped_on_timeout() {
-        let port = CreateIoCompletionPort(u64::MAX, 0, 0, 0);
-        assert_ne!(port, 0);
-        assert_eq!(CreateIoCompletionPort(12, port, 55, 0), port);
-        assert_eq!(association(rt::pid(),12),Some((port,55)));
-        assert_eq!(CreateIoCompletionPort(12, port, 56, 0),0);
-        assert_eq!(association(rt::pid(),12),Some((port,55)));
+        wps_process_create(rt::pid(), 0, true);
+        let queue = CreateIoCompletionPort(u64::MAX, 0, 0, 0);
+        assert_ne!(queue, 0);
+        assert_eq!(CreateIoCompletionPort(12, queue, 55, 0), queue);
+        assert_eq!(association(rt::pid(), 12), Some((queue, 55)));
+        assert_eq!(CreateIoCompletionPort(12, queue, 56, 0), 0);
+        assert_eq!(association(rt::pid(), 12), Some((queue, 55)));
         let packets = [(12, 55, 80), (9, 22, 16)];
         for (bytes, key, overlapped) in packets {
-            assert_eq!(PostQueuedCompletionStatus(port, bytes, key, overlapped), 1);
+            assert_eq!(PostQueuedCompletionStatus(queue, bytes, key, overlapped), 1);
         }
         let mut bytes = 0u32;
         let mut key = 0u64;
@@ -854,15 +988,15 @@ mod tests {
         let k = &raw mut key as u64;
         let o = &raw mut overlapped as u64;
         for packet in packets {
-            assert_eq!(GetQueuedCompletionStatus(port, b, k, o, 0), 1);
+            assert_eq!(GetQueuedCompletionStatus(queue, b, k, o, 0), 1);
             assert_eq!((bytes, key, overlapped), packet);
         }
-        assert_eq!(GetQueuedCompletionStatus(port, b, k, o, 0), 0);
+        assert_eq!(GetQueuedCompletionStatus(queue, b, k, o, 0), 0);
         assert_eq!(overlapped, 0);
-        assert!(is_iocp_handle(port));
-        assert!(close_iocp_handle(port));
-        assert!(!is_iocp_handle(port));
-        assert!(!close_iocp_handle(port));
+        assert!(is_iocp_handle(queue));
+        assert!(close_iocp_handle(queue));
+        assert!(!is_iocp_handle(queue));
+        assert!(!close_iocp_handle(queue));
     }
 
     #[test]
@@ -884,7 +1018,10 @@ mod tests {
         let now_ft = 134_118_720_000_000_000u64;
 
         // Zero is immediately due.
-        assert_eq!(derpl_bridge::wtm_compute_deadline_ns(now_ns, now_ft, 0), now_ns);
+        assert_eq!(
+            derpl_bridge::wtm_compute_deadline_ns(now_ns, now_ft, 0),
+            now_ns
+        );
         // Negative values are relative 100ns intervals (-10_000 = 1ms = 1_000_000ns).
         assert_eq!(
             derpl_bridge::wtm_compute_deadline_ns(now_ns, now_ft, -10_000),
@@ -916,6 +1053,27 @@ mod tests {
         assert_eq!(derpl_bridge::wtm_advance_periodic(1_000, 2_200, 500), 2_500);
         assert_eq!(derpl_bridge::wtm_advance_periodic(3_000, 2_200, 500), 3_000);
         assert_eq!(derpl_bridge::wtm_advance_periodic(1_000, 2_200, 0), 0);
+    }
+
+    #[test]
+    fn timer_apc_preserves_context_and_only_runs_on_the_arming_thread() {
+        let mut timer = TimerOwner::default();
+        timer.rearm(7, 42);
+        let arg = 0x1234_5678_90ab_cdef;
+        let time = 0x01dc_1234_89ab_cdef;
+        assert!(!timer.queue_apc(0, arg, time));
+        assert!(timer.queue_apc(0x1000, arg, time));
+        assert!(!timer.queue_apc(0x1000, arg, time + 1));
+        assert!(timer.take_apc(8, 42, 1).is_none());
+        assert!(timer.take_apc(7, 43, 1).is_none());
+        assert!(timer.take_apc(7, 42, 0).is_none());
+        let apc = timer.take_apc(7, 42, 1).unwrap();
+        assert_eq!(apc.routine, 0x1000);
+        assert_eq!(apc.args, [arg, 0x89ab_cdef, 0x01dc_1234]);
+        assert!(timer.take_apc(7, 42, 1).is_none());
+        assert!(timer.queue_apc(0x1000, arg, time + 2));
+        timer.rearm(7, 43);
+        assert!(timer.take_apc(7, 43, 1).is_none());
     }
 
     #[test]
@@ -961,7 +1119,10 @@ mod tests {
 
         // At +10ms: both fire; one-shot disarms, periodic rolls to +15ms.
         derpl_bridge::wtm_poll_due(t0 + 10_000_000, &mut batch);
-        assert_eq!(&batch.handles[..batch.count as usize], &[h_oneshot, h_periodic]);
+        assert_eq!(
+            &batch.handles[..batch.count as usize],
+            &[h_oneshot, h_periodic]
+        );
         assert!(batch.has_next && batch.next_deadline_ns == t0 + 15_000_000);
 
         assert_eq!(CancelWaitableTimer(h_periodic), 1);
@@ -999,10 +1160,20 @@ mod tests {
         let mut has_dl = false;
         let mut dl = 0u64;
         let mut active = 0u32;
-        assert!(derpl_bridge::wtp_timer_state(timer, &mut has_dl, &mut dl, &mut active));
+        assert!(derpl_bridge::wtp_timer_state(
+            timer,
+            &mut has_dl,
+            &mut dl,
+            &mut active
+        ));
         assert_eq!(active, 1);
         drop(PoolTimerActiveGuard { id: timer });
-        assert!(!derpl_bridge::wtp_timer_state(timer, &mut has_dl, &mut dl, &mut active));
+        assert!(!derpl_bridge::wtp_timer_state(
+            timer,
+            &mut has_dl,
+            &mut dl,
+            &mut active
+        ));
     }
 
     #[test]
@@ -1043,6 +1214,7 @@ mod tests {
 
     #[test]
     fn init_once_rejects_invalid_flag_combinations_and_supports_async() {
+        wps_process_create(rt::pid(), 0, true);
         let mut once = 0u64;
         let mut pending = -1i32;
         let mut context = 0u64;
@@ -1068,7 +1240,10 @@ mod tests {
         assert_eq!(pending, 1);
         assert_eq!(InitOnceComplete(word, INIT_ONCE_ASYNC, 0x4400), 1);
         assert_eq!(InitOnceComplete(word, INIT_ONCE_ASYNC, 0x8800), 0);
-        assert_eq!(InitOnceBeginInitialize(word, INIT_ONCE_CHECK_ONLY, out, ctx), 1);
+        assert_eq!(
+            InitOnceBeginInitialize(word, INIT_ONCE_CHECK_ONLY, out, ctx),
+            1
+        );
         assert_eq!((pending, context), (0, 0x4400));
     }
 }

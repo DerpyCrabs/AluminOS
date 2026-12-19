@@ -380,12 +380,6 @@ impl GraphicsOwner {
         result.expect("Intel scene owner reply")
     }
 
-    pub unsafe fn create_instance(&self,info:*const c_void,allocator:*const c_void,out:*mut *mut c_void)->i32 {
-        unsafe extern "C" {fn aluminos_anv_create_instance(owner:*mut c_void,snapshot:*const Snapshot,worker_access:bool,info:*const c_void,allocator:*const c_void,out:*mut *mut c_void)->i32;}
-        let owner=self.desktop.as_ref().map_or(self.owner, |clients| clients.application);
-        unsafe{aluminos_anv_create_instance(owner,&self.snapshot,true,info,allocator,out)}
-    }
-
     pub fn finish(mut self,output:crate::intel_memory::Display)->Result<(),i32> {
         unsafe{check(aluminos_anv_owner_destroy(self.owner),"graphics-owner-retire");}
         if let Some(clients)=self.desktop.as_ref() {
@@ -409,7 +403,7 @@ pub(crate) struct BrowserRenderer {
     graphics:GraphicsOwner,
     session:*mut c_void,
     pub scene:crate::intel_scene::Renderer,
-    scanout:Box<crate::native_application::GameScanout>,
+    scanout:Box<crate::native_application::DesktopScanout>,
     outputs:Vec<(u64,u32)>,
     output_pitch:u32,
     output_bytes:usize,
@@ -482,9 +476,9 @@ impl BrowserRenderer {
             })
         }).collect();
         let ledger=scanout.ledger();
-        let scanout=crate::native_application::GameScanout::for_desktop(core::ptr::from_ref(&graphics.desktop.as_ref().unwrap().clients[1]) as usize,graphics.dispatch(),scanout);
+        let scanout=crate::native_application::DesktopScanout::for_desktop(core::ptr::from_ref(&graphics.desktop.as_ref().unwrap().clients[1]) as usize,graphics.dispatch(),scanout);
         let direct = scanout.display.lock().supports_direct_tile4().then(|| core::ptr::from_ref(&*scanout) as usize);
-        crate::desktop_window::install(direct,graphics.desktop.as_ref().unwrap().application,graphics.snapshot,frames,timing);
+        crate::desktop_window::install(direct,graphics.desktop.as_ref().unwrap().application,graphics.snapshot,timing);
         Self{graphics,session,outputs,ledger,scene:unsafe {crate::intel_scene::Renderer::new(session,slot_count as usize/2)},
             scanout,output_pitch,output_bytes,extent:(timing.width,timing.height),next_slot:alloc::vec![0;slot_count as usize/2],dirty_regions:alloc::vec![aluminos_scene::DamageRegion::Full;slot_count as usize],pending_flip:alloc::vec![None;slot_count as usize/2],next_crc_poll:0}
     }

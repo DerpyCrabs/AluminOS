@@ -4,14 +4,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'kernel/src/browser_services.rs').read_text()
+s=(root/'kernel/src/desktop_state.rs').read_text()
 a=s.index('    pub(crate) fn poll_pending_output(')
-methods=s[a:s.index('    pub(crate) fn gpu_publication(',a)]
-a=s.index('    pub fn present_surface<')
-legacy=s[a:s.index('        let Some(body)',a)]+ '        let _=(address,registry,host,chrome_only); Ok(None)\n    }\n'
+methods=s[a:s.index('    pub(crate) fn window_publication(',a)]
 signals='#[path="'+str(root/'kernel/src/frame_signals.rs')+'"] mod frame_signals; use frame_signals::FrameSignals;\n'
 a=s.index('struct PendingOutput {')
-pending=s[a:s.index('struct Overlay {',a)]
+pending=s[a:s.index('impl State {',a)]
 fixture=r'''
 #![allow(dead_code)]
 extern crate alloc;
@@ -22,7 +20,6 @@ mod browser_diagnostics {pub fn verbose_diagnostics()->bool{true}}
 mod browser_guest {pub fn native_failure(a:std::fmt::Arguments){super::LOGS.with(|l|l.borrow_mut().push(a.to_string()));}}
 mod ux_trace {pub fn record(_:u64,k:u64,v:u64,_:u64,_:u64){super::note(k,v);}}
 mod acpi_host {pub struct BootstrapHost;impl BootstrapHost{pub fn now_ns(&self)->u64{100}}}
-mod native_surfaces {pub struct Registry<W>(pub W);}
 mod aluminos_scene {
  #[derive(Clone)] pub struct Image(pub std::rc::Rc<()>);
  pub struct Frame;
@@ -61,8 +58,8 @@ impl State {
  fn output_layout(&self)->OutputLayout {OutputLayout(self.layout)}
  fn observe_output_layout(&mut self,_:u64,l:OutputLayout){note(18,l.0);}
  fn observe_shell_scanout(&mut self,_:u64){note(18,self.layout);}
- fn present_output<W:Copy+Eq>(&mut self,_:&native_surfaces::Registry<W>,_:&acpi_host::BootstrapHost)->Result<(),()>{note(2,0);Ok(())}
-'''+methods+legacy+r'''
+ fn present_output(&mut self,_:&acpi_host::BootstrapHost)->Result<(),()>{note(2,0);Ok(())}
+'''+methods+r'''
 }
 fn fresh()->State {EVENTS.with(|e|e.borrow_mut().clear());LOGS.with(|l|l.borrow_mut().clear());State {
  accelerated:false,gpu_dirty:false,gpu_signals:FrameSignals{publications:vec![],inputs:vec![]},
@@ -73,9 +70,9 @@ static HOST:acpi_host::BootstrapHost=acpi_host::BootstrapHost;
 fn signals()->FrameSignals {FrameSignals{publications:vec![(3,10)],inputs:vec![(50,true)]}}
 fn events()->Vec<(u64,u64)>{EVENTS.with(|e|e.borrow().clone())}
 fn main(){
- let mut s=fresh();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
+ let mut s=fresh();s.queue_output(&HOST,signals()).unwrap();
  assert!(s.output.is_none());assert!(s.pending_output.is_some());assert_eq!(events(),[(25,0)]);LOGS.with(|l|assert!(l.borrow().is_empty()));
- assert!(s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).is_err());
+ assert!(s.queue_output(&HOST,signals()).is_err());
  s.layout=99; // New model geometry must not be attributed to the old frame.
  assert!(!s.poll_pending_output().unwrap());assert!(s.output.is_none());assert_eq!(events(),[(25,0)]);
  assert!(s.poll_pending_output().unwrap());assert!(s.output.is_some());assert!(s.pending_output.is_none());
@@ -83,18 +80,14 @@ fn main(){
  LOGS.with(|l|assert_eq!(*l.borrow(),["surface-composition damage-rectangles=1 scanout-copy-bytes=4096"]));
  assert!(s.poll_pending_output().unwrap());assert_eq!(s.display.polls,2);
  assert_eq!(events().len(),5);
- let mut s=fresh();s.display.immediate=true;s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
+ let mut s=fresh();s.display.immediate=true;s.queue_output(&HOST,signals()).unwrap();
  assert!(s.output.is_some());assert!(s.pending_output.is_none());assert_eq!(events(),[(25,0),(18,7),(14,3),(42,0)]);
- let mut s=fresh();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();s.display.fail=true;
+ let mut s=fresh();s.queue_output(&HOST,signals()).unwrap();s.display.fail=true;
  assert!(s.poll_pending_output().is_err());assert!(s.output.is_none());assert!(s.pending_output.is_some());assert!(s.display.held.is_some());
  assert_eq!(events(),[(25,0)]);
- let mut s=fresh();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();s.finish_output().unwrap();
+ let mut s=fresh();s.queue_output(&HOST,signals()).unwrap();s.finish_output().unwrap();
  assert!(s.output.is_some());assert_eq!(s.display.polls,2);
- let mut s=fresh();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
- assert_eq!(s.present_surface(1,0,&native_surfaces::Registry(()),&HOST,false),Ok(None));assert!(s.output.is_some());assert_eq!(s.display.polls,2);
- let mut s=fresh();s.shell_view=Some(2);s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
- assert_eq!(s.present_surface(1,0,&native_surfaces::Registry(()),&HOST,false),Ok(None));assert!(s.output.is_none());assert_eq!(s.display.polls,0);
- let mut s=fresh();s.output_damage.clear();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
+ let mut s=fresh();s.output_damage.clear();s.queue_output(&HOST,signals()).unwrap();
  assert!(s.pending_output.is_none());assert_eq!(s.display.polls,0);assert_eq!(events(),[(2,0),(18,7),(14,3),(42,0)]);
  EVENTS.with(|e|e.borrow_mut().clear());
  FrameSignals {publications:vec![],inputs:vec![(100,true),(101,true)]}.complete_outputs(200,&[(0,77)]);

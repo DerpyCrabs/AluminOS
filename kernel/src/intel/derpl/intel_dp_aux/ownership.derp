@@ -1,0 +1,254 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import common.{ Bus, Route, Fault, BUSY, ACTIVE, CONFIG, fail, done, route };
+import wire.{ Packet, packet, request, Block, edid_block };
+import connection.{ Connection, Mode, Surface, Cursor, selected, connect, release };
+import link.{ Link };
+import panel.{ Light };
+import training.{ train_stream, start_clock, stop_clock, prepare };
+import stream.{ start, retime, stop };
+import scanout.{ arm, cursor, latch, retire };
+import replay.{ wake, sleep };
+
+// Pipe 0 is A, 1 is B, and state 2 has no assigned pipe. Address carries
+// the block number for EDID, otherwise the GGTT address. Completion.value
+// is a frame period in us for START and RETIME or a timestamp in ns for
+// PRESENT and POLL. An invalid symbol counter reads as u32.MAX.
+pub const TRAIN: u32 = 1u32;
+pub const START: u32 = 2u32;
+pub const STOP: u32 = 3u32;
+pub const RELEASE: u32 = 4u32;
+pub const ARM: u32 = 5u32;
+pub const PRESENT: u32 = 6u32;
+pub const POLL: u32 = 7u32;
+pub const RETIRE: u32 = 8u32;
+pub const CURSOR: u32 = 9u32;
+pub const RETIME: u32 = 10u32;
+pub const SYMBOLS: u32 = 11u32;
+pub const CLOCK_ON: u32 = 12u32;
+pub const CLOCK_OFF: u32 = 13u32;
+pub const PREPARE: u32 = 14u32;
+pub const EDID: u32 = 15u32;
+pub const UNLOCK: u32 = 16u32;
+
+@repr(C)
+pub struct Command {
+    pub op: u32, pub pipe: u32, pub mode: Mode, pub surface: Surface, pub cursor: Cursor,
+    pub address: u32, pub known: bool, pub nits: u32,
+}
+@repr(C)
+pub struct State {
+    pub key: u64 = 0u64, pub error: Fault, pub caps: Packet, pub rates: Packet, pub link: Link,
+    pub light: Light, pub pipe: u32 = 2u32, pub trained: bool = false, pub running: bool = false,
+    pub clock: bool = false, pub requests: u32 = 0u32, pub armed: bool = false,
+    pub scaled: bool = false, pub replay: bool = false, pub paused: bool = false,
+}
+@repr(C)
+pub struct Completion {
+    pub state: State, pub value: u64 = 0u64, pub symbols: [u32; 4], pub edid: Block,
+}
+
+linear struct Operation { key: u64, state: Connection }
+pub linear struct AuxLease { key: u64, state: Connection }
+pub linear struct TrainingSession { channel: AuxLease }
+pub linear struct LinkLease { channel: AuxLease }
+enum Slot { Free, Ready(AuxLease), Training(TrainingSession), Linked(LinkLease), Working(AuxLease) }
+linear struct Registry { last: u64, slots: [Slot; 5], ddi: [u32; 5] }
+const FREE: u32 = 0u32;
+static BANK: StaticIrqLinearOrderedMutex[Registry, 2] = StaticIrqLinearOrderedMutex::[Registry, 2].new(Registry {
+        last: 0u64, slots: [Slot.Free; 5], ddi: [FREE; 5],
+    });
+
+fn initial(r: Route) -> Connection {
+    return Connection { route: r, caps: Packet { ..default }, rates: Packet { ..default },
+        light: Light { error: fail(0), ..default }, cursor: Cursor { ..default }, surface: Surface { ..default }, ..default };
+}
+fn view(key: u64, c: Connection, e: Fault) -> State
+ensures(result.key == key && result.error.code == e.code && result.running == c.running && result.trained == c.trained) {
+    return State { key: key, error: e, caps: c.caps, rates: c.rates, link: selected(c), light: c.light,
+        pipe: if c.bound { c.offset / 4096u32 } else { 2u32 }, trained: c.trained, running: c.running,
+        clock: c.clock, requests: c.requests, armed: c.armed, scaled: c.scaled, replay: c.replay, paused: c.paused };
+}
+fn denied(code: u32) -> State
+ensures(result.key == 0u64 && result.error.code == code) { return view(0, initial(Route { ..default }), fail(code)); }
+
+fn reserve(inout bank: Registry, c: Connection) -> Option[Operation] {
+    let i = c.route.channel as usize;
+    if i >= 5usize || c.route.index >= 5u32 || bank.last >= u64.MAX / 8u64 { return None; }
+    for j in 0usize..5usize {
+        if bank.ddi[j] == c.route.index + 1u32 { return None; }
+    }
+    if bank.ddi[i] != 0u32 { return None; }
+    let slot = inout bank.slots[i];
+    match move slot {
+        Slot.Free => {
+            bank.last += 1u64;
+            let key = bank.last * 8u64 + (i as u64);
+            slot = Slot.Working(AuxLease { key: key, state: c });
+            bank.ddi[i] = c.route.index + 1u32;
+            return Some(Operation { key: key, state: c });
+        },
+        other => { slot = move other; return None; },
+    }
+}
+
+// Keep the lock only while changing ownership. The busy slot excludes nested
+// callbacks and competing users throughout MMIO and panel settling delays.
+fn begin(inout bank: Registry, key: u64, op: u32) -> Option[Operation] {
+    let i = (key & 7u64) as usize;
+    if key == 0u64 || i >= 5usize { return None; }
+    let slot = inout bank.slots[i];
+    match move slot {
+        Slot.Ready(a) => {
+            if a.key != key { slot = Slot.Ready(move a); return None; }
+            let c = a.state;
+            if op == TRAIN {
+                if c.bound || c.clock || c.requests != 0u32 { slot = Slot.Ready(move a); return None; }
+                slot = Slot.Training(TrainingSession { channel: move a });
+            } else { slot = Slot.Working(move a); }
+            return Some(Operation { key: key, state: c });
+        },
+        Slot.Linked(l) => {
+            if l.channel.key != key || op == TRAIN || op == RELEASE || op == CLOCK_OFF || op == CLOCK_ON {
+                slot = Slot.Linked(move l);
+                return None;
+            }
+            let LinkLease { channel: a } = move l;
+            let c = a.state;
+            slot = Slot.Working(move a);
+            return Some(Operation { key: key, state: c });
+        },
+        other => { slot = move other; return None; },
+    }
+}
+
+fn save(inout bank: Registry, key: u64, c: Connection, free: bool) -> bool {
+    let i = (key & 7u64) as usize;
+    if i >= 5usize { return false; }
+    let slot = inout bank.slots[i];
+    match move slot {
+        Slot.Training(t) => {
+            if t.channel.key != key { slot = Slot.Training(move t); return false; }
+            let TrainingSession { channel: a } = move t;
+            var lease = move a;
+            lease.state = c;
+            if c.trained { slot = Slot.Linked(LinkLease { channel: move lease }); }
+            else { slot = Slot.Ready(move lease); }
+            return true;
+        },
+        Slot.Working(a) => {
+            if a.key != key { slot = Slot.Working(move a); return false; }
+            var lease = move a;
+            lease.state = c;
+            if free {
+                let AuxLease { key: _, state: _ } = move lease;
+                bank.ddi[i] = 0u32;
+                slot = Slot.Free;
+            } else if c.trained { slot = Slot.Linked(LinkLease { channel: move lease }); }
+            else { slot = Slot.Ready(move lease); }
+            return true;
+        },
+        other => { slot = move other; return false; },
+    }
+}
+
+pub fn inspect(key: u64) -> State can(LockLevel <= 2) {
+    return BANK.with::[State](|inout bank| {
+            let i = (key & 7u64) as usize;
+            if i >= 5usize || key == 0u64 { return denied(CONFIG); }
+            if let Slot.Ready(a) = bank.slots[i] {
+                if a.key == key { return view(key, a.state, fail(0)); }
+            }
+            if let Slot.Linked(l) = bank.slots[i] {
+                if l.channel.key == key { return view(key, l.channel.state, fail(0)); }
+            }
+            return denied(BUSY);
+        });
+}
+
+fn finish(own op: Operation, error: Fault, free: bool) -> State can(LockLevel <= 2)
+ensures((!free || result.key == 0u64) && (result.error.code != 0u32 || (error.code == 0u32 && (free || result.key != 0u64)))) {
+    let Operation { key: key, state: c } = move op;
+    let saved = BANK.with::[bool](|inout bank| save(inout bank, key, c, free));
+    if !saved || key == 0u64 { return denied(BUSY); }
+    return view(if free { 0u64 } else { key }, c, error);
+}
+
+pub fn acquire(io: Bus, dvo: u32, aux: u32, legacy: bool, modern: bool, rev: bool, known: bool, nits: u32) -> State can(LockLevel <= 2)
+ensures(result.error.code != 0u32 || result.key != 0u64) {
+    let r = route(dvo, aux, legacy, modern, rev);
+    if r.base == 0u32 { return denied(CONFIG); }
+    let c = initial(r);
+    let reserved = BANK.with::[Option[Operation]](|inout bank| reserve(inout bank, c));
+    match move reserved {
+        None => { return denied(BUSY); },
+        Some(token) => {
+            var op = move token;
+            var error = done(connect(io, inout op.state, known, nits));
+            var free = false;
+            if error.code != 0u32 {
+                let cleanup = done(release(io, inout op.state));
+                if cleanup.code == 0u32 { free = true; } else { error = cleanup; }
+            }
+            return finish(move op, error, free);
+        },
+    }
+}
+
+fn perform(io: Bus, inout c: Connection, cmd: Command, inout out: Completion) -> Result[(), Fault] {
+    if (cmd.op == TRAIN || cmd.op == PREPARE) && cmd.pipe > 1u32 { return Err(fail(CONFIG)); }
+    let o = (cmd.pipe & 1u32) * 4096u32;
+    if cmd.op == TRAIN { return train_stream(io, inout c, o, cmd.mode); }
+    if cmd.op == START { out.value = (try start(io, inout c, cmd.known, cmd.nits)) as u64; }
+    else if cmd.op == STOP { return stop(io, inout c); }
+    else if cmd.op == RELEASE { return release(io, inout c); }
+    else if cmd.op == CLOCK_ON { return start_clock(io, inout c); }
+    else if cmd.op == CLOCK_OFF {
+        if c.bound { return Err(fail(BUSY)); }
+        return stop_clock(io, inout c);
+    }
+    else if cmd.op == PREPARE { return prepare(io, inout c, o, cmd.mode); }
+    else if cmd.op == ARM || cmd.op == PRESENT {
+        try arm(io, inout c, cmd.mode, cmd.surface, cmd.address);
+        if cmd.op == PRESENT { out.value = try latch(io, c.offset, cmd.address, c.route.display30, true); }
+    } else if cmd.op == POLL {
+        if !c.bound { return Err(fail(ACTIVE)); }
+        out.value = try latch(io, c.offset, cmd.address, c.route.display30, false);
+    } else if cmd.op == RETIRE {
+        if !c.bound { return Err(fail(ACTIVE)); }
+        try wake(io, c.route.display30, false);
+        let first = retire(io, inout c);
+        let last = sleep(io, c.route.display30);
+        return match first { Err(e) => Err(e), Ok(_) => last, };
+    } else if cmd.op == CURSOR { return cursor(io, inout c, cmd.address, cmd.cursor); }
+    else if cmd.op == RETIME { out.value = (try retime(io, inout c, cmd.mode, cmd.known, cmd.nits)) as u64; }
+    else if cmd.op == SYMBOLS {
+        if !c.bound { return Err(fail(CONFIG)); }
+        let p = try request(io, c.route.aux, 0x210, packet(8, 0), false, 1);
+        for i in 0usize..4usize {
+            let word = (p.bytes[2usize * i] as u32) | ((p.bytes[2usize * i + 1usize] as u32) << 8u32);
+            out.symbols[i] = if (word & 32768u32) != 0u32 { word & 32767u32 } else { u32.MAX };
+        }
+    } else if cmd.op == EDID {
+        out.edid = edid_block(io, c.route.aux, cmd.address);
+        if out.edid.error.code != 0u32 { return Err(out.edid.error); }
+    } else if cmd.op == UNLOCK { return sleep(io, c.route.display30); }
+    else { return Err(fail(CONFIG)); }
+    return Ok(());
+}
+
+pub fn execute(io: Bus, key: u64, cmd: Command) -> Completion can(LockLevel <= 2)
+ensures(cmd.op != RELEASE || result.state.error.code != 0u32 || result.state.key == 0u64) {
+    let zero = 0u32;
+    var out = Completion { state: denied(BUSY), symbols: [zero; 4], edid: Block { error: fail(0), ..default }, ..default };
+    let pending = BANK.with::[Option[Operation]](|inout bank| begin(inout bank, key, cmd.op));
+    match move pending {
+        None => { return out; },
+        Some(token) => {
+            var op = move token;
+            let error = done(perform(io, inout op.state, cmd, inout out));
+            let free = cmd.op == RELEASE && error.code == 0u32;
+            out.state = finish(move op, error, free);
+            return out;
+        },
+    }
+}

@@ -1,4 +1,8 @@
 //! Exercises the native PCI transaction after its reviewed workspace integration.
+extern crate alloc;
+mod derpl_bridge {
+    include!(concat!(env!("OUT_DIR"), "/pci_bus_bridge.rs"));
+}
 #[path = "../../kernel/src/pci_device.rs"]
 mod pci_device;
 use aluminos_acpi::host::{HostError, Result};

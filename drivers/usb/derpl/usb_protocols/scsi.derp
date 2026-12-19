@@ -1,0 +1,318 @@
+import wire.{ be, BOUNDS, MALFORMED, UNSUP, COMPLETION };
+import classes.{ UsbCount };
+
+@repr(C)
+pub struct UsbSense { pub error: u32 = 0u32, pub key: u8 = 0u8, pub asc: u8 = 0u8, pub ascq: u8 = 0u8 }
+
+pub fn usb_sense(b: Slice[u8]) -> UsbSense
+ensures(result.error != 0u32 || (b.len() >= 8usize && result.key <= 15u8)) {
+    let bad = UsbSense { error: MALFORMED, ..default };
+    if b.len() < 8 || (b[7] as usize) + 8 > b.len() { return bad; }
+    let kind = b[0] & 127;
+    if (kind == 112 || kind == 113) && b.len() >= 14 && b[7] >= 6 {
+        return UsbSense { key: b[2] & 15, asc: b[12], ascq: b[13], ..default };
+    }
+    if kind == 114 || kind == 115 { return UsbSense { key: b[1] & 15, asc: b[2], ascq: b[3], ..default }; }
+    return bad;
+}
+
+pub fn usb_luns(b: Slice[u8], out: MutSlice[u8]) -> UsbCount
+ensures(result.error != 0u32 || (result.count > 0usize && result.count <= 256usize && result.count <= out.len() && b.len() == 8usize + 8usize * result.count)) {
+    let bad = UsbCount { error: MALFORMED, ..default };
+    if b.len() < 16 || b.len() > 2056 || b.len() % 8 != 0 || be(b, 4, 4) != 0 || be(b, 0, 4) != (b.len() - 8) as u64 { return bad; }
+    let count = b.len() / 8 - 1;
+    if out.len() < count { return UsbCount { error: BOUNDS, ..default }; }
+    var seen = [false; 256];
+    for i in 0usize..count {
+        let at = 8 + i * 8;
+        if b[at] != 0 || be(b, at + 2, 6) != 0 { return UsbCount { error: UNSUP, ..default }; }
+        let n = b[at + 1];
+        if seen[n as usize] { return bad; }
+        seen[n as usize] = true;
+        out[i] = n;
+    }
+    return UsbCount { count: count, ..default };
+}
+
+@repr(C)
+pub struct UsbCapacity { pub error: u32 = 0u32, pub block_bytes: u32 = 0u32, pub blocks: u64 = 0u64 }
+
+fn valid_size(n: u32) -> bool
+ensures(result == (n == 512u32 || n == 1024u32 || n == 2048u32 || n == 4096u32)) {
+    return n == 512 || n == 1024 || n == 2048 || n == 4096;
+}
+
+// A successful zero count requests READ CAPACITY(16).
+pub fn usb_capacity(b: Slice[u8], wide: bool) -> UsbCapacity
+ensures(result.error != 0u32 || (result.blocks == 0u64 && !wide) || (result.blocks > 0u64 && result.block_bytes >= 512u32 && result.block_bytes <= 4096u32 && result.blocks <= u64.MAX / (result.block_bytes as u64))) {
+    let n = if wide { 8usize } else { 4usize };
+    if (wide && b.len() != 32) || (!wide && b.len() != 8) { return UsbCapacity { error: MALFORMED, ..default }; }
+    let last = be(b, 0, n);
+    if !wide && last == 0xffffffffu64 { return UsbCapacity { ..default }; }
+    let size = (be(b, n, 4) & 0xffffffffu64) as u32;
+    if !valid_size(size) { return UsbCapacity { error: UNSUP, ..default }; }
+    if last >= u64.MAX / (size as u64) { return UsbCapacity { error: BOUNDS, ..default }; }
+    return UsbCapacity { block_bytes: size, blocks: last + 1, ..default };
+}
+
+fn put(out: MutSlice[u8], at: usize, n: usize, value: u64, little: bool)
+requires(n <= 8usize && at <= out.len() && n <= out.len() - at) {
+    for j in 0usize..n {
+        let k = if little { j } else { n - 1 - j };
+        out[at + k] = ((value >> ((j as u64) * 8)) & 255) as u8;
+    }
+}
+
+pub linear struct ScsiCommand { op: u8, lba: u64, count: u32 }
+
+fn encode(own command: ScsiCommand, out: MutSlice[u8])
+requires(out.len() >= 16usize) {
+    let ScsiCommand { op, lba, count } = move command;
+    for i in 0usize..16usize { out[i] = 0; }
+    out[0] = op;
+    put(out, 2, 8, lba, false);
+    put(out, 10, 4, count as u64, false);
+}
+
+pub fn usb_cdb(cap: UsbCapacity, write: bool, lba: u64, bytes: u64, out: MutSlice[u8]) -> u32
+ensures(result != 0u32 || (out.len() >= 16usize && bytes != 0u64 && lba < cap.blocks && cap.block_bytes >= 512u32 && cap.block_bytes <= 4096u32)) {
+    if !valid_size(cap.block_bytes) { return UNSUP; }
+    let size = cap.block_bytes as u64;
+    if bytes == 0 || bytes % size != 0 || out.len() < 16 || lba >= cap.blocks { return BOUNDS; }
+    let n = bytes / size;
+    if n > 0xffffffffu64 || n > cap.blocks - lba { return BOUNDS; }
+    let cmd = ScsiCommand { op: if write { 138u8 } else { 136u8 }, lba: lba, count: n as u32 };
+    encode(move cmd, out);
+    return 0;
+}
+
+// Discovery and auxiliary CDBs by opcode. Zero rejects the request.
+pub fn usb_probe(op: u8, out: MutSlice[u8]) -> usize
+ensures(result == 0usize || (result <= out.len() && (result == 6usize || result == 10usize || result == 12usize || result == 16usize))) {
+    var n = 6usize;
+    if op == 37 || op == 53 { n = 10; }
+    else if op == 158 { n = 16; }
+    else if op == 160 { n = 12; }
+    else if op != 0 && op != 3 && op != 18 && op != 26 { return 0; }
+    if out.len() < n { return 0; }
+    for j in 0usize..n { out[j] = 0; }
+    out[0] = op;
+    if op == 18 { out[4] = 36; }
+    if op == 3 { out[4] = 252; }
+    if op == 26 { out[1] = 8; out[2] = 63; out[4] = 4; }
+    if op == 158 { out[1] = 16; out[13] = 32; }
+    if op == 160 { out[8] = 8; out[9] = 8; }
+    return n;
+}
+
+@repr(C)
+pub struct UsbDisk { pub error: u32 = 0u32, pub capacity: UsbCapacity, pub lun: u8 = 0u8, pub op: u8 = 0u8,
+    pub attempts: u8 = 0u8, pub ready: bool = false, pub read_only: bool = false, pub flush: bool = false }
+
+// Initialize with op 18 and the LUN. Supply the actual payload on success.
+// On check condition pass the decoded sense. Error 7 preserves that sense.
+// Forward other I/O errors directly. Only TEST UNIT READY may be repeated.
+pub fn usb_discover(d: UsbDisk, b: Slice[u8], failed: bool, sense: UsbSense) -> UsbDisk
+ensures(!result.ready || d.ready || d.op == 53u8)
+ensures(result.op != 0u8 || result.error != 0u32 || result.ready || result.attempts < 3u8) {
+    var r = d;
+    if d.ready || d.error != 0 { return d; }
+    r.error = MALFORMED;
+    if failed {
+        if sense.error != 0 && sense.error != 7 { r.error = sense.error; return r; }
+        if d.op == 0 && d.attempts < 2 { r.attempts += 1; r.error = 0; return r; }
+        if d.op == 53 && sense.key == 5 && sense.asc == 32 { r.ready = true; r.flush = false; r.error = 0; return r; }
+        r.error = 7;
+        return r;
+    }
+    if d.op == 18 {
+        if b.len() != 36 { return r; }
+        if b[0] != 0 || (b[3] & 15) < 2 || b[4] < 31 { r.error = UNSUP; return r; }
+        r.op = 0; r.attempts = 0;
+    } else if d.op == 0 {
+        if b.len() != 0 { return r; }
+        r.op = 37;
+    } else if d.op == 37 || d.op == 158 {
+        let c = usb_capacity(b, d.op == 158);
+        if c.error != 0 { r.error = c.error; return r; }
+        r.capacity = c;
+        r.op = if c.blocks == 0 { 158u8 } else { 26u8 };
+    } else if d.op == 26 {
+        if b.len() != 4 || b[0] < 3 { return r; }
+        r.read_only = (b[2] & 128) != 0;
+        r.op = 53;
+    } else if d.op == 53 {
+        if b.len() != 0 { return r; }
+        r.flush = true; r.ready = true;
+    } else { return r; }
+    r.error = 0;
+    return r;
+}
+
+// op 0 read, 1 write, 2 flush. Use the disk LUN and require exactly bytes
+// on successful completion. Never retry a failed data command here.
+pub fn usb_disk_io(d: UsbDisk, op: u8, lba: u64, bytes: u64, out: MutSlice[u8]) -> UsbCount
+ensures(result.error != 0u32 || (d.ready && (op != 1u8 || !d.read_only) && (op != 2u8 || d.flush) && result.count <= out.len())) {
+    if !d.ready || d.error != 0 || op > 2 || (op == 1 && d.read_only) || (op == 2 && !d.flush) { return UsbCount { error: UNSUP, ..default }; }
+    if op == 2 {
+        if bytes != 0 || usb_probe(53, out) != 10 { return UsbCount { error: BOUNDS, ..default }; }
+        return UsbCount { count: 10, ..default };
+    }
+    if bytes > 0xffffffffu64 { return UsbCount { error: BOUNDS, ..default }; }
+    let e = usb_cdb(d.capacity, op == 1, lba, bytes, out);
+    return UsbCount { error: e, count: if e == 0 { 16usize } else { 0usize } };
+}
+
+// Output length 31 for BOT, 32 for UAS. Zero indicates invalid arguments.
+pub fn usb_command(uas: bool, tag: u32, lun: u8, cdb: Slice[u8], length: u32, incoming: bool, out: MutSlice[u8]) -> usize
+ensures(result == 0usize || (result <= out.len() && cdb.len() >= 1usize && cdb.len() <= 16usize && ((uas && result == 32usize && tag != 0u32 && tag <= 65535u32) || (!uas && result == 31usize && lun <= 15u8)))) {
+    let n = if uas { 32usize } else { 31usize };
+    if out.len() < n || cdb.len() == 0 || cdb.len() > 16 { return 0; }
+    if (uas && (tag == 0 || tag > 65535)) || (!uas && lun > 15) { return 0; }
+    for i in 0usize..n { out[i] = 0; }
+    if uas {
+        out[0] = 1; put(out, 2, 2, tag as u64, false); out[9] = lun;
+    } else {
+        put(out, 0, 4, 0x43425355u64, true);
+        put(out, 4, 4, tag as u64, true);
+        put(out, 8, 4, length as u64, true);
+        if incoming { out[12] = 128; }
+        out[13] = lun; out[14] = cdb.len() as u8;
+    }
+    for i in 0usize..cdb.len() { out[n - 16 + i] = cdb[i]; }
+    return n;
+}
+
+pub fn usb_task(tag: u16, lun: u8, abort: bool, target: u16, out: MutSlice[u8]) -> bool
+ensures(result == (tag != 0u16 && out.len() >= 16usize && (!abort || (target != 0u16 && tag != target)))) {
+    if tag == 0 || out.len() < 16 || (abort && (target == 0 || tag == target)) { return false; }
+    for i in 0usize..16usize { out[i] = 0; }
+    out[0] = 5; put(out, 2, 2, tag as u64, false); out[9] = lun;
+    if abort { out[4] = 1; put(out, 6, 2, target as u64, false); } else { out[4] = 8; }
+    return true;
+}
+
+@repr(C)
+pub struct UsbReceipt { pub error: u32 = 0u32, pub tag: u32 = 0u32, pub processed: u32 = 0u32, pub status: u8 = 0u8,
+    pub kind: u8 = 0u8, pub qualifier: u16 = 0u16, pub additional: u32 = 0u32, pub sense_len: u16 = 0u16 }
+
+fn little32(b: Slice[u8], i: usize) -> u32
+requires(i <= b.len() && b.len() - i >= 4usize) {
+    return (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24);
+}
+
+pub fn usb_csw(b: Slice[u8], tag: u32, length: u32, actual: u64) -> UsbReceipt
+ensures(result.error != 0u32 || (result.tag == tag && result.status <= 1u8 && result.processed as u64 <= actual && actual <= length as u64 && b.len() == 13usize)) {
+    let bad = UsbReceipt { error: COMPLETION, ..default };
+    if b.len() != 13 || little32(b, 0) != 0x53425355 || little32(b, 4) != tag || b[12] > 1 { return bad; }
+    let residue = little32(b, 8);
+    if residue > length || actual > length as u64 || (length - residue) as u64 > actual { return bad; }
+    return UsbReceipt { tag: tag, status: b[12], processed: length - residue, ..default };
+}
+
+// Sense begins at byte 16. Response additional bytes are in network order.
+pub fn usb_iu(b: Slice[u8], check: bool, expected: u16) -> UsbReceipt
+ensures(result.error != 0u32 || (result.tag > 0u32 && (!check || result.tag == expected as u32) && (result.kind != 3u8 || b.len() == 16usize + result.sense_len as usize))) {
+    let bad = UsbReceipt { error: COMPLETION, ..default };
+    if b.len() < 4 || b[1] != 0 { return bad; }
+    let tag = ((b[2] as u32) << 8) | b[3] as u32;
+    if tag == 0 || (check && tag != expected as u32) { return bad; }
+    let kind = b[0];
+    var r = UsbReceipt { kind: kind, tag: tag, ..default };
+    if (kind == 6 || kind == 7) && b.len() == 4 { return r; }
+    if kind == 3 && b.len() >= 16 {
+        let n = ((b[14] as u16) << 8) | b[15] as u16;
+        if b.len() != 16 + (n as usize) || be(b, 7, 7) != 0 { return bad; }
+        r.sense_len = n;
+        r.qualifier = ((b[4] as u16) << 8) | b[5] as u16;
+        r.status = b[6];
+        return r;
+    }
+    if kind == 4 && b.len() == 8 {
+        r.status = b[7];
+        r.additional = ((b[4] as u32) << 16) | ((b[5] as u32) << 8) | b[6] as u32;
+        return r;
+    }
+    return bad;
+}
+
+// One command's wire state. Start with phase 0, tag, length, direction
+// (0 none, 1 in, 2 out), uas and streamed. Feed a completed lane:
+// 0 command, 1 data, 2 status. Return phases 1 data, 2 status, 3 both,
+// 4 complete. The owner clears the indicated direction before proceeding.
+// A cancel request requires a fence and class recovery before reuse.
+@repr(C)
+pub struct UsbPhase {
+    pub error: u32 = 0u32, pub phase: u8 = 0u8, pub direction: u8 = 0u8,
+    pub uas: bool = false, pub streamed: bool = false, pub retried: bool = false,
+    pub clear: u8 = 0u8, pub cancel: bool = false, pub tag: u32 = 0u32,
+    pub length: u32 = 0u32, pub actual: u32 = 0u32, pub receipt: UsbReceipt
+}
+
+pub fn usb_phase(s: UsbPhase, lane: u8, actual: u64, stalled: bool, b: Slice[u8]) -> UsbPhase
+ensures(result.error != 0u32 || (result.phase >= 1u8 && result.phase <= 4u8 && result.clear <= 2u8))
+ensures(result.error != 0u32 || !result.cancel || (result.uas && result.phase == 4u8)) {
+    if s.error != 0 { return s; }
+    var r = s;
+    r.error = BOUNDS;
+    if s.phase >= 4 || s.direction > 2 || (s.direction == 0 && s.length != 0) || lane > 2 { return r; }
+    if s.uas && (s.tag == 0 || s.tag > 65535 || s.length > 4096 || (s.length == 0 && s.direction != 0)) { return r; }
+    r.error = COMPLETION; r.clear = 0; r.cancel = false;
+    if lane == 0 {
+        if s.phase != 0 || stalled || actual != (if s.uas { 32u64 } else { 31u64 }) { return r; }
+        r.phase = 2; r.actual = 0; r.retried = false; r.receipt = UsbReceipt { ..default };
+        if s.direction != 0 {
+            if !s.uas { r.phase = 1; } else if s.streamed { r.phase = 3; }
+        }
+    } else if lane == 1 {
+        if (s.phase != 1 && s.phase != 3) || s.direction == 0 || actual > s.length as u64 || (s.uas && stalled) ||
+        (s.direction == 2 && !stalled && actual != s.length as u64) { return r; }
+        r.actual = actual as u32;
+        if stalled { r.clear = s.direction; }
+        r.phase = if s.uas && s.phase == 1 { 4u8 } else { 2u8 };
+    } else if s.phase != 2 && s.phase != 3 { return r; }
+    else if !s.uas {
+        if stalled && !s.retried {
+            r.clear = 1; r.retried = true; r.phase = 2;
+        } else {
+            if stalled || actual != 13 { return r; }
+            let csw = usb_csw(b, s.tag, s.length, s.actual as u64);
+            if csw.error != 0 { return r; }
+            r.receipt = csw; r.phase = 4;
+        }
+    } else {
+        if stalled || actual > 268 || actual != b.len() as u64 || s.tag > 65535 { return r; }
+        let iu = usb_iu(b, true, s.tag as u16);
+        if iu.error != 0 { return r; }
+        if iu.kind == 6 || iu.kind == 7 {
+            if s.streamed || s.retried || s.direction == 0 || (s.direction == 1) != (iu.kind == 6) { return r; }
+            r.phase = 3; r.retried = true;
+        } else if iu.kind == 3 {
+            r.receipt = iu; r.phase = 4;
+            if s.phase == 3 {
+                if iu.status == 0 { r.phase = 1; } else { r.cancel = true; r.actual = 0; }
+            } else if s.direction != 0 && !s.streamed && !s.retried && iu.status == 0 { return r; }
+        } else { return r; }
+    }
+    if r.phase == 4 && s.uas { r.receipt.processed = r.actual; }
+    r.error = 0;
+    return r;
+}
+
+// Resolve a completed SCSI operation. For BOT check condition supply the
+// actual bytes of a successful REQUEST SENSE. For UAS use the IU sense tail.
+// An I/O error must be handled before calling this function.
+pub fn usb_exact(r: UsbReceipt, expected: u32, b: Slice[u8]) -> UsbSense
+ensures(result.error != 0u32 || (r.error == 0u32 && r.status == 0u8 && r.processed == expected && r.qualifier == 0u16)) {
+    let bad = UsbSense { error: COMPLETION, ..default };
+    if r.error != 0 || r.qualifier != 0 || (r.kind != 0 && r.kind != 3) { return bad; }
+    if r.status == 0 {
+        if r.processed != expected { return UsbSense { error: MALFORMED, ..default }; }
+        return UsbSense { ..default };
+    }
+    if (r.kind == 0 && r.status != 1) || (r.kind == 3 && r.status != 2) { return bad; }
+    if b.len() > 252 || (r.kind == 3 && b.len() != r.sense_len as usize) { return UsbSense { error: MALFORMED, ..default }; }
+    var s = usb_sense(b);
+    if s.error == 0 { s.error = 7; }
+    return s;
+}

@@ -1,0 +1,157 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ trim_unicode, slice_eq, slice_find_byte, slice_starts_with };
+import sid.{ parse, put32 };
+import acl.{ begin_acl, finish_acl, ace };
+
+fn part(inout out: StrBuf, slot: usize, bytes: Option[Slice[u8]]) -> Result[(), u32] can(Alloc) {
+    if let Some(data) = bytes {
+        let start = out.len();
+        ensure(data.len() <= 0xffffffffusize - start, 8u32);
+        put32(out.as_mut_slice(), 4usize + 4usize * slot, start as u32);
+        if slot == 2 { out.as_mut_slice()[2] |= 16; }
+        if slot == 3 { out.as_mut_slice()[2] |= 4; }
+        out.append(data);
+        ensure(!out.failed(), 8u32);
+    }
+    return Ok(());
+}
+pub fn relative_descriptor(owner: Option[Slice[u8]], group: Option[Slice[u8]], sacl: Option[Slice[u8]], dacl: Option[Slice[u8]], control: u8) -> Result[StrBuf, u32] can(Alloc) {
+    var head = [0u8; 20];
+    head[0] = 1;
+    head[3] = 128u8 | control;
+    var out = try StrBuf.from_slice(head[..]) else |e| return Err(8u32);
+    errdefer (move out).dispose();
+    try part(inout out, 0, owner);
+    try part(inout out, 1, group);
+    try part(inout out, 2, sacl);
+    try part(inout out, 3, dacl);
+    return Ok(move out);
+}
+fn hex(s: Slice[u8]) -> Result[u32, u32] {
+    let start = if slice_starts_with(s, "+") { 1usize } else { 0usize };
+    ensure(start < s.len(), 1338u32);
+    var n = 0u32;
+    for i in start..s.len() {
+        let b = s[i];
+        var digit = 0u8;
+        if b >= '0' && b <= '9' { digit = b - '0'; }
+        else if b >= 'a' && b <= 'f' { digit = b - 'a' + 10; }
+        else if b >= 'A' && b <= 'F' { digit = b - 'A' + 10; }
+        else { return Err(1338u32); }
+        ensure(n <= 0x0fffffff, 1338u32);
+        n = (n << 4) | digit as u32;
+    }
+    return Ok(n);
+}
+fn bits(s: Slice[u8], names: Slice[u8], values: Slice[u32]) -> Result[u32, u32] {
+    if slice_starts_with(s, "0x") { return hex(s[2..]); }
+    ensure(s.len() % 2 == 0, 1338u32);
+    var mask = 0u32;
+    for i in 0usize..s.len() / 2 {
+        var found = false;
+        for j in 0usize..values.len() {
+            if slice_eq(s[i * 2..i * 2 + 2], names[j * 2..j * 2 + 2]) {
+                mask |= values[j];
+                found = true;
+                break;
+            }
+        }
+        ensure(found, 1338u32);
+    }
+    return Ok(mask);
+}
+fn next_field(s: Slice[u8], inout at: usize) -> Result[Slice[u8], u32] {
+    let start = at;
+    let n = slice_find_byte(s[start..], ';') ?? s.len();
+    ensure(n < s.len() - start, 1338u32);
+    at += n + 1;
+    return Ok(s[start..start + n]);
+}
+fn parse_ace(inout out: StrBuf, body: Slice[u8], label: bool) -> Result[(), u32] can(Alloc) {
+    var at = 0usize;
+    let ty = try next_field(body, inout at);
+    var kind = 0u32;
+    if label { ensure(slice_eq(ty, "ML"), 1338u32); kind = 17; }
+    else if slice_eq(ty, "D") { kind = 1; }
+    else { ensure(slice_eq(ty, "A"), 1338u32); }
+    let inheritance: [u32; 5] = [1, 2, 4, 8, 16];
+    let flags = try bits(try next_field(body, inout at), "OICINPIOID", inheritance[..]);
+    let rights = try next_field(body, inout at);
+    let mandatory: [u32; 3] = [1, 2, 4];
+    let access: [u32; 8] = [0x10000000, 0x80000000, 0x40000000, 0x20000000, 0x1f01ff, 0x120089, 0x120116, 0x1200a0];
+    let mask = if label { try bits(rights, "NWNRNX", mandatory[..]) } else { try bits(rights, "GAGRGWGXFAFRFWFX", access[..]) };
+    ensure(slice_starts_with(body[at..], ";;"), 1338u32);
+    let principal = body[at + 2..];
+    let end = slice_find_byte(principal, ';') ?? principal.len();
+    let id = try parse(principal[..end]);
+    ensure(end == principal.len() && flags <= 255, 1338u32);
+    try ace(inout out, kind, flags, mask, id.bytes());
+    ensure(out.len() <= 65535, 1344u32);
+    return Ok(());
+}
+fn list(s: Slice[u8], inout pos: usize, label: bool) -> Result[StrBuf, u32] can(Alloc) {
+    var acl = try begin_acl(2);
+    errdefer (move acl).dispose();
+    var n = 0usize;
+    while pos < s.len() && s[pos] == '(' {
+        let tail = s[pos + 1..];
+        let end = slice_find_byte(tail, ')') ?? tail.len();
+        ensure(end < tail.len(), 1338u32);
+        try parse_ace(inout acl, tail[..end], label);
+        pos += end + 2;
+        while pos < s.len() && (s[pos] == 32 || (s[pos] >= 9 && s[pos] <= 13)) { pos += 1; }
+        n += 1;
+    }
+    try finish_acl(inout acl, n);
+    return Ok(move acl);
+}
+pub fn present(data: Slice[u8], enabled: bool) -> Option[Slice[u8]] {
+    if enabled { return Some(data); }
+    return None;
+}
+pub fn parse_descriptor(text: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    let s = trim_unicode(text);
+    ensure(s.len() != 0, 1338u32);
+    for i in 0usize..s.len() { ensure(s[i] < 128, 1338u32); }
+    var owner = StrBuf.new();
+    defer (move owner).dispose();
+    var group = StrBuf.new();
+    defer (move group).dispose();
+    var sacl = StrBuf.new();
+    defer (move sacl).dispose();
+    var dacl = StrBuf.new();
+    defer (move dacl).dispose();
+    var control = 0u8;
+    var pos = 0usize;
+    var seen = 0u32;
+    while pos < s.len() {
+        ensure(s.len() - pos >= 2 && s[pos + 1] == ':', 1338u32);
+        let slot = slice_find_byte("OGSD", s[pos]) ?? 4usize;
+        ensure(slot < 4, 1338u32);
+        let bit = 1u32 << slot as u32;
+        ensure((seen & bit) == 0, 1338u32);
+        seen |= bit;
+        pos += 2;
+        if slot < 2 {
+            var end = s.len();
+            if let Some(n) = slice_find_byte(s[pos..], ':') {
+                end = pos;
+                if n != 0 { end += n - 1; }
+            }
+            let id = try parse(trim_unicode(s[pos..end]));
+            if slot == 0 { owner.append(id.bytes()); } else { group.append(id.bytes()); }
+            ensure(!owner.failed() && !group.failed(), 8u32);
+            pos = end;
+        } else {
+            if pos < s.len() && s[pos] == 'P' {
+                control |= if slot == 2 { 32u8 } else { 16u8 };
+                pos += 1;
+            }
+            let a = try list(s, inout pos, slot == 2);
+            defer (move a).dispose();
+            if slot == 2 { sacl.append(a.as_slice()); } else { dacl.append(a.as_slice()); }
+            ensure(!sacl.failed() && !dacl.failed(), 8u32);
+        }
+    }
+    return relative_descriptor(present(owner.as_slice(), !owner.is_empty()), present(group.as_slice(), !group.is_empty()), present(sacl.as_slice(), !sacl.is_empty()), present(dacl.as_slice(), !dacl.is_empty()), control);
+}

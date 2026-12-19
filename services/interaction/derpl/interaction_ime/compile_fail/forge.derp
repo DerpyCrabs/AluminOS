@@ -1,0 +1,5 @@
+import editor.{ Editor };
+// DL2001
+fn forge(inout editor: Editor) {
+    editor.generation = 1;
+}

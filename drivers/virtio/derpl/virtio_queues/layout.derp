@@ -1,0 +1,77 @@
+pub const OK: u32 = 0u32;
+pub const BACKEND: u32 = 1u32;
+pub const BOUNDS: u32 = 2u32;
+pub const CAP: u32 = 3u32;
+pub const PROFILE: u32 = 4u32;
+pub const TIMEOUT: u32 = 5u32;
+pub const FEATURES: u32 = 6u32;
+pub const STATUS: u32 = 7u32;
+pub const QUEUE: u32 = 8u32;
+pub const CONFIG: u32 = 9u32;
+pub const BUSY: u32 = 10u32;
+pub const INVALID: u32 = 11u32;
+pub const LIMIT: usize = 1024usize;
+
+@repr(C)
+pub struct VqLayout {
+    pub status: u32 = OK, pub size: u32 = 0u32, pub large: u32 = 0u32,
+    pub stride: u32 = 0u32, pub small: u32 = 0u32,
+    pub available: u32 = 0u32, pub used: u32 = 0u32, pub buffers: u32 = 0u32, pub bytes: u64 = 0u64,
+}
+
+pub fn power(n: u32) -> bool
+ensures(result == (n > 0u32 && (n & (n - 1u32)) == 0u32)) {
+    return n > 0u32 && (n & (n - 1u32)) == 0u32;
+}
+
+// Layout arithmetic also covers the full range of the PCI queue size register.
+pub fn layout(n: u32, large: u32, stride: u64, small: u64) -> VqLayout
+ensures(result.status != OK || (result.size == n && large <= n && n <= 32768u32 && n > 0u32))
+ensures(result.status != OK || (result.available == n * 16u32 && result.used % 4u32 == 0u32 &&
+    result.buffers % 16u32 == 0u32 && result.used >= result.available + 6u32 + 2u32 * n &&
+    result.buffers >= result.used + 6u32 + 8u32 * n)) {
+    if n == 0u32 || n > 32768u32 || !power(n) || large > n { return VqLayout { status: QUEUE, ..default }; }
+    if stride == 0u64 || small == 0u64 || stride > 4294967295u64 || small > 4294967295u64 ||
+    stride % 4u64 != 0u64 || small % 4u64 != 0u64 { return VqLayout { status: BOUNDS, ..default }; }
+    let used = (18u32 * n + 9u32) & 0xfffffffcu32;
+    let buffers = (used + 8u32 * n + 21u32) & 0xfffffff0u32;
+    let bytes = (buffers as u64) + area(large, stride as u32) + area(n - large, small as u32);
+    return VqLayout { size: n, large: large, stride: stride as u32, small: small as u32, available: n * 16u32,
+        used: used, buffers: buffers, bytes: bytes, ..default };
+}
+
+pub fn capacity(l: VqLayout, id: u32) -> u32
+ensures(result == (if id < l.large { l.stride } else { l.small })) {
+    return if id < l.large { l.stride } else { l.small };
+}
+
+pub fn offset(l: VqLayout, id: u32) -> u64
+requires(id <= 32768u32)
+ensures(result >= (l.buffers as u64)) {
+    let count = if id < l.large { id } else { l.large };
+    return (l.buffers as u64) + (count as u64) * (l.stride as u64) + ((id - count) as u64) * (l.small as u64);
+}
+
+pub fn advance(idx: u32) -> u32
+requires(idx <= 65535u32)
+ensures(result == (if idx == 65535u32 { 0u32 } else { idx + 1u32 })) {
+    return (idx + 1u32) & 65535u32;
+}
+
+pub fn distance(idx: u32, used: u32) -> u32
+requires(idx <= 65535u32 && used <= 65535u32)
+ensures(result <= 65535u32 && (result == 0u32) == (idx == used))
+ensures(result == (if idx >= used { idx - used } else { idx + 65536u32 - used })) {
+    return (idx + 65536u32 - used) & 65535u32;
+}
+
+pub fn index(id: u64) -> usize
+ensures(result < 64usize && result == ((id & 63u64) as usize)) {
+    return (id & 63u64) as usize;
+}
+
+fn area(n: u32, stride: u32) -> u64
+requires(n <= 32768u32)
+ensures(result <= 140737488355328u64 && result == (n as u64) * (stride as u64)) {
+    return (n as u64) * (stride as u64);
+}

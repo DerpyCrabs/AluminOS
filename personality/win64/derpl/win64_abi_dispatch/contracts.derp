@@ -1,0 +1,37 @@
+import libraries.{ ADVAPI32, CFGMGR32, KERNEL32, NORMALIZ, OLE32, POWRPROF, SHCORE, SHELL32, SHLWAPI, UCRTBASE, USER32, VERSION };
+import std.core.text.{ slice_eq_ascii_ci };
+
+pub fn starts(s: Slice[u8], prefix: Slice[u8]) -> bool {
+    return s.len() >= prefix.len() && slice_eq_ascii_ci(s[..prefix.len()], prefix);
+}
+
+pub fn contract(stem: Slice[u8]) -> i32 {
+    if starts(stem, "api-ms-win-base-util-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-core-shlwapi-") { return SHLWAPI; }
+    if starts(stem, "api-ms-win-core-localregistry-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-core-registry-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-core-version-") { return VERSION; }
+    if starts(stem, "api-ms-win-core-com-") { return OLE32; }
+    if starts(stem, "api-ms-win-core-winrt-") { return OLE32; }
+    if starts(stem, "api-ms-win-security-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-eventing-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-service-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-devices-config-") { return CFGMGR32; }
+    if starts(stem, "api-ms-win-appmodel-runtime-") { return KERNEL32; }
+    if starts(stem, "api-ms-win-core-") { return KERNEL32; }
+    if starts(stem, "api-ms-win-downlevel-kernel32-") { return KERNEL32; }
+    if starts(stem, "api-ms-win-downlevel-advapi32-") { return ADVAPI32; }
+    if starts(stem, "api-ms-win-downlevel-ole32-") { return OLE32; }
+    if starts(stem, "api-ms-win-downlevel-shell32-") { return SHELL32; }
+    if starts(stem, "api-ms-win-downlevel-shlwapi-") { return SHLWAPI; }
+    if starts(stem, "api-ms-win-downlevel-user32-") { return USER32; }
+    if starts(stem, "api-ms-win-downlevel-version-") { return VERSION; }
+    if starts(stem, "api-ms-win-downlevel-normaliz-") { return NORMALIZ; }
+    if starts(stem, "api-ms-win-rtcore-ntuser-") { return USER32; }
+    if starts(stem, "ext-ms-win-ntuser-") { return USER32; }
+    if starts(stem, "api-ms-win-power-base-") { return POWRPROF; }
+    if starts(stem, "api-ms-win-power-setting-") { return POWRPROF; }
+    if starts(stem, "api-ms-win-shcore-") { return SHCORE; }
+    if starts(stem, "api-ms-win-crt-") { return UCRTBASE; }
+    return -1;
+}

@@ -1,0 +1,217 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import abi.{ Host, Reply, ok, pair, fail, HUGE, RESERVE_VA, ZERO, RW, BUSY, ADDRESS };
+import heap.{ placement, class_width };
+
+@repr(C)
+pub struct SlotUpdate { pub ok: bool, pub empty: bool, pub count: usize }
+@repr(C)
+pub struct SlabOps {
+    pub generation: fn() -> u64,
+    pub register: fn(u64, u64) -> u64,
+    pub retire: fn(u64, u64) -> bool,
+    pub claim: fn(u64, u64, usize) -> u64,
+    pub release: fn(u64, u64) -> bool,
+    pub allocate: fn(u64, u64) -> SlotUpdate,
+    pub recycle: fn(u64, u64) -> bool,
+    pub free: fn(u64, u64) -> SlotUpdate,
+}
+struct Owner { id: u64, base: u64, low: u64, high: u64, slices: [u64; 8] }
+linear struct Page {
+    id: u64, owner: u64, start: u64, head: u64, width: u64, capacity: usize, slots: Vec[u32], free: u32,
+}
+const END: u32 = 0x7fffffff;
+const FREE: u32 = 0x80000000;
+impl Page {
+    pub fn dispose(own self) can(Alloc) {
+        let Page { id: _, owner: _, start: _, head: _, width: _, capacity: _, slots, free: _ } = move self;
+        (move slots).dispose();
+    }
+    fn allocate(inout self, ops: SlabOps, n: u64) -> u64 can(Alloc) {
+        let fresh = self.free == END;
+        let i = if fresh { self.slots.len() } else { self.free as usize };
+        if i >= self.capacity { return 0; }
+        let addr = self.head + (i as u64) * self.width;
+        if !fresh {
+            let link = self.slots.as_slice()[i];
+            if (link & FREE) == 0 { return 0; }
+            self.free = link & END;
+            let recycle = ops.recycle;
+            if !recycle(self.id, addr) { return 0; }
+        }
+        let allocate = ops.allocate;
+        if !allocate(self.id, addr).ok { return 0; }
+        if fresh { let _ = self.slots.push(n as u32); }
+        else { self.slots.as_mut_slice()[i] = n as u32; }
+        return addr;
+    }
+}
+pub linear struct Slabs {
+    ops: Option[SlabOps], epoch: u64, owners: Vec[Owner], pages: LinearVec[Page], pub teb: u64,
+}
+impl Slabs {
+    pub fn new() -> Slabs {
+        return Slabs { ops: None, epoch: 0, owners: Vec::[Owner].new(), pages: LinearVec::[Page].new(), teb: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Slabs { ops: _, epoch: _, owners, pages, teb: _ } = move self;
+        (move owners).dispose(); (move pages).dispose();
+    }
+    pub fn bind(inout self, ops: SlabOps) -> Reply {
+        if self.owners.len() != 0 { return fail(BUSY); }
+        let generation = ops.generation;
+        self.epoch = generation(); self.ops = Some(ops); return ok(1);
+    }
+    fn mark(inout self, owner: u64, start: u64, width: u64) {
+        for i in 0usize..self.owners.len() {
+            if self.owners.as_slice()[i].id != owner { continue; }
+            var c = self.owners.as_slice()[i];
+            for j in start..start + max(width / 16384, 1u64) {
+                let bit = 1u64 << ((j % 64) as u32);
+                if j < 64 { c.low = c.low ^ bit; } else { c.high = c.high ^ bit; }
+            }
+            self.owners.as_mut_slice()[i] = c;
+            break;
+        }
+    }
+    pub fn alloc(inout self, h: Host, n: u64, zero: bool) -> u64 can(Alloc) {
+        let ops = self.ops ?? return 0;
+        if n == 0 || n > 524288 { return 0; }
+        let generation = ops.generation;
+        if generation() != self.epoch { return 0; }
+        var cls = 0u32;
+        while class_width(cls) < n { cls += 1; }
+        let width = class_width(cls);
+        var addr = 0u64;
+        var index = self.owners.len();
+        var pos = 0u64;
+        while index > 0 {
+            index -= 1;
+            let c = self.owners.as_slice()[index];
+            var earliest = u64.MAX;
+            var choice = usize.MAX;
+            for j in 0usize..self.pages.len() {
+                if self.pages.at[j].owner == c.id && self.pages.at[j].width == width && self.pages.at[j].head < earliest &&
+                (self.pages.at[j].free != END || self.pages.at[j].slots.len() < self.pages.at[j].capacity) {
+                    earliest = self.pages.at[j].head; choice = j;
+                }
+            }
+            if choice != usize.MAX { addr = self.pages.at[choice].allocate(ops, n); break; }
+        }
+        if addr == 0 {
+            try self.pages.reserve(1) else |e| return 0;
+            index = self.owners.len();
+            var found = false;
+            while index > 0 {
+                index -= 1;
+                let c = self.owners.as_slice()[index];
+                let r = placement(c.low, c.high, c.slices[..], self.teb, cls);
+                if r.error == 0 { found = true; pos = r.value; break; }
+            }
+            if !found {
+                try self.owners.reserve(1) else |e| return 0;
+                let base = h.call(RESERVE_VA, 0, HUGE, HUGE, 0, 0);
+                if base == 0 { return 0; }
+                if base % HUGE != 0 || base > u64.MAX - HUGE || !h.map(base, HUGE, RW, true) { h.release(base, HUGE); return 0; }
+                let register = ops.register;
+                let id = register(self.epoch, base);
+                if id == 0 { h.release(base, HUGE); return 0; }
+                index = self.owners.len();
+                let _ = self.owners.push(Owner { id: id, base: base, low: 0, high: 0, slices: [0u64; 8] });
+            }
+            let c = self.owners.as_slice()[index];
+            let head = c.base + pos * 16384;
+            let capacity = max(1u64, 16384 / width) as usize;
+            let slots = try Vec::[u32].with_capacity(capacity) else |e| return 0;
+            let claim = ops.claim;
+            let id = claim(c.id, head, cls as usize);
+            if id == 0 { (move slots).dispose(); return 0; }
+            var page = Page { id: id, owner: c.id, start: pos, head: head, width: width, capacity: capacity, slots: move slots, free: END };
+            addr = page.allocate(ops, n);
+            if addr == 0 {
+                let release = ops.release;
+                let _ = release(id, head); (move page).dispose(); return 0;
+            }
+            self.mark(c.id, pos, width);
+            self.owners.as_mut_slice()[index].slices[(pos / 16) as usize] = self.teb;
+            let _ = self.pages.push_or_dispose(move page);
+        }
+        if addr != 0 && zero && !h.done(ZERO, addr, n) { let _ = self.free(addr); return 0; }
+        return addr;
+    }
+    pub fn overlaps(self, a: u64, end: u64) -> bool {
+        for i in 0usize..self.owners.len() {
+            let b = self.owners.as_slice()[i].base;
+            if a < b + HUGE && b < end { return true; }
+        }
+        return false;
+    }
+    fn locate(self, addr: u64) -> Option[(usize, usize)] {
+        for i in 0usize..self.pages.len() {
+            let head = self.pages.at[i].head;
+            if addr < head { continue; }
+            let j = ((addr - head) / self.pages.at[i].width) as usize;
+            if j < self.pages.at[i].slots.len() && self.pages.at[i].slots.as_slice()[j] < FREE { return Some((i, j)); }
+        }
+        return None;
+    }
+    pub fn size(self, addr: u64, len: u64) -> Reply {
+        let (i, j) = self.locate(addr) ?? return fail(ADDRESS);
+        let width = self.pages.at[i].width;
+        let off = (addr - self.pages.at[i].head) % width;
+        let n = self.pages.at[i].slots.as_slice()[j] as u64;
+        if off >= n || (len == 0 && off != 0) || len > n - off { return fail(ADDRESS); }
+        return pair(n, width);
+    }
+    pub fn resize(inout self, addr: u64, n: u64) -> bool {
+        let (i, j) = self.locate(addr) ?? return false;
+        if n == 0 || n > self.pages.at[i].width || addr != self.pages.at[i].head + (j as u64) * self.pages.at[i].width { return false; }
+        self.pages.at[i].slots.as_mut_slice()[j] = n as u32;
+        return true;
+    }
+    pub fn free(inout self, addr: u64) -> bool can(Alloc) {
+        let ops = self.ops ?? return false;
+        let (i, j) = self.locate(addr) ?? return false;
+        let head = self.pages.at[i].head;
+        if addr != head + (j as u64) * self.pages.at[i].width { return false; }
+        let free = ops.free;
+        let result = free(self.pages.at[i].id, addr);
+        if !result.ok { return false; }
+        if result.empty {
+            if let Some(page) = self.pages.swap_remove(i) {
+                let release = ops.release;
+                if release(page.id, head) { self.mark(page.owner, page.start, page.width); }
+                (move page).dispose();
+            }
+        } else {
+            let link = self.pages.at[i].free;
+            self.pages.at[i].slots.as_mut_slice()[j] = FREE | link;
+            self.pages.at[i].free = j as u32;
+        }
+        return true;
+    }
+    pub fn flush(inout self, h: Host, teb: u64, all: bool) -> bool can(Alloc) {
+        let ops = self.ops ?? return true;
+        if all {
+            while self.pages.len() > 0 {
+                let head = self.pages.at[0].head;
+                let width = self.pages.at[0].width;
+                var addr = 0u64;
+                let count = self.pages.at[0].slots.len(); for i in 0usize..count {
+                    if self.pages.at[0].slots.as_slice()[i] < FREE { addr = head + (i as u64) * width; break; }
+                }
+                if addr == 0 || !self.free(addr) { return false; }
+            }
+        }
+        var i = self.owners.len();
+        while i > 0 {
+            i -= 1;
+            let c = self.owners.get(i) ?? return false;
+            for j in 0usize..8usize { if c.slices[j] == teb { self.owners.as_mut_slice()[i].slices[j] = 0; } }
+            if c.low == 0 && c.high == 0 {
+                let retire = ops.retire;
+                if retire(c.id, c.base) { h.release(c.base, HUGE); let _ = self.owners.swap_remove(i); }
+            }
+        }
+        return !all || self.owners.len() == 0;
+    }
+}

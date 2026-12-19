@@ -1,0 +1,261 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+import errno.{ EINVAL, ENOMEM, EACCES, EOPNOTSUPP };
+import slots.{ ThreadSlot, DETACHED };
+
+pub const KILL_PROCESS: u32 = 0x80000000;
+const KILL_THREAD: u32 = 0;
+const TRAP: u32 = 0x00030000;
+const ERRNO: u32 = 0x00050000;
+const TRACE: u32 = 0x7ff00000;
+const LOG: u32 = 0x7ffc0000;
+const ALLOW: u32 = 0x7fff0000;
+const ACTION: u32 = 0xffff0000;
+
+fn available(value: u32) -> bool {
+    return value == KILL_PROCESS || value == KILL_THREAD || value == TRAP || value == ERRNO ||
+    value == TRACE || value == LOG || value == ALLOW;
+}
+fn word(bytes: Slice[u8], i: usize) -> u32 {
+    return (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8) |
+    ((bytes[i + 2] as u32) << 16) | ((bytes[i + 3] as u32) << 24);
+}
+
+struct Insn { code: u16, jt: u8, jf: u8, k: u32 }
+
+fn alu_code(code: u16, k: u32) -> bool {
+    if code == 0x84 { return true; }
+    if code == 0x34 && k == 0 { return false; }
+    if (code == 0x64 || code == 0x74) && k >= 32 { return false; }
+    return code < 0x80 || code == 0xa4 || code == 0xac;
+}
+
+// Every edge advances. Intersect the initialized scratch words at each join.
+fn verify(code: Slice[Insn], ready: MutSlice[u16]) -> bool {
+    ready[0] = 0;
+    for pc in 0usize..code.len() {
+        let ins = code[pc];
+        let op = ins.code;
+        let k = ins.k;
+        let next = pc + 1;
+        var mask = ready[pc];
+        if op == 0x06 || op == 0x16 { continue; }
+        if next == code.len() { return false; }
+        if op == 0x05 {
+            if k as usize >= code.len() - next { return false; }
+            ready[next + (k as usize)] &= mask;
+            continue;
+        }
+        if (op & 7) == 5 {
+            if op < 0x15 || op > 0x4d { return false; }
+            let yes = next + (ins.jt as usize);
+            let no = next + (ins.jf as usize);
+            if yes >= code.len() || no >= code.len() { return false; }
+            ready[yes] &= mask;
+            ready[no] &= mask;
+            continue;
+        }
+        if op == 0x20 {
+            if k >= 64 || (k & 3) != 0 { return false; }
+        } else if op == 0x02 || op == 0x03 || op == 0x60 || op == 0x61 {
+            if k >= 16 { return false; }
+            let bit = 1u16 << k;
+            if op < 4 { mask |= bit; }
+            else if (mask & bit) == 0 { return false; }
+        } else if (op & 7) == 4 {
+            if !alu_code(op, k) { return false; }
+        } else if op != 0 && op != 1 && op != 0x80 && op != 0x81 && op != 0x07 && op != 0x87 {
+            return false;
+        }
+        ready[next] &= mask;
+    }
+    return true;
+}
+
+fn decode(prog: Slice[u8]) -> Result[Vec[Insn], i64] can(Alloc) {
+    let count = prog.len() / 8;
+    if count == 0 || count > 4096 || prog.len() % 8 != 0 { return Err(EINVAL); }
+    var ready = try Vec::[u16].filled(count, u16.MAX) else |e| return Err(ENOMEM);
+    defer (move ready).dispose();
+    var code = try Vec::[Insn].with_capacity(count) else |e| return Err(ENOMEM);
+    for pc in 0usize..count {
+        let i = pc * 8;
+        let ins = Insn { code: word(prog, i) as u16, jt: prog[i + 2], jf: prog[i + 3], k: word(prog, i + 4) };
+        try code.push(ins) else |e| { (move code).dispose(); return Err(ENOMEM); };
+    }
+    if !verify(code.as_slice(), ready.as_mut_slice()) {
+        (move code).dispose();
+        return Err(EINVAL);
+    }
+    return Ok(move code);
+}
+
+fn evaluate(code: Slice[Insn], data: Slice[u32]) -> u32 {
+    var a = 0u32;
+    var x = 0u32;
+    var mem = [0u32; 16];
+    var pc = 0usize;
+    while pc < code.len() {
+        let ins = code[pc];
+        pc += 1;
+        let op = ins.code;
+        let k = ins.k;
+        let rhs = if (op & 8) != 0 { x } else { k };
+        if op == 0x06 { return k; }
+        if op == 0x16 { return a; }
+        if op == 0x20 {
+            let index = (k / 4) as usize;
+            if index >= data.len() { return KILL_PROCESS; }
+            a = data[index];
+        }
+        else if op == 0 { a = k; }
+        else if op == 1 { x = k; }
+        else if op == 2 { mem[k as usize] = a; }
+        else if op == 3 { mem[k as usize] = x; }
+        else if op == 0x60 { a = mem[k as usize]; }
+        else if op == 0x61 { x = mem[k as usize]; }
+        else if op == 0x80 { a = 64; }
+        else if op == 0x81 { x = 64; }
+        else if op == 0x07 { x = a; }
+        else if op == 0x87 { a = x; }
+        else if op == 0x05 { pc += k as usize; }
+        else if (op & 7) == 5 {
+            let yes = match op >> 4 {
+                1 => a == rhs, 2 => a > rhs, 3 => a >= rhs, 4 => (a & rhs) != 0,
+                _ => return KILL_PROCESS,
+            };
+            pc += if yes { ins.jt as usize } else { ins.jf as usize };
+        } else {
+            if (op >> 4) == 3 && rhs == 0 { return KILL_THREAD; }
+            a = match op >> 4 {
+                0 => a +% rhs, 1 => a -% rhs, 2 => a *% rhs, 3 => a / rhs,
+                4 => a | rhs, 5 => a & rhs, 6 => a << (rhs & 31), 7 => a >> (rhs & 31),
+                8 => 0u32 -% a, 10 => a ^ rhs, _ => return KILL_PROCESS,
+            };
+        }
+    }
+    return KILL_PROCESS;
+}
+
+fn strict_action(arch: u32, nr: u64) -> u32 {
+    if arch == 0xc000003e && (nr == 0 || nr == 1 || nr == 60 || nr == 15) { return ALLOW; }
+    if arch == 0xc00000b7 && (nr == 63 || nr == 64 || nr == 93 || nr == 139) { return ALLOW; }
+    return KILL_THREAD;
+}
+
+// A nonzero handle is a stable one-based index. Each thread head and each
+// link to an older program holds one reference under the family lock.
+linear struct Filter {
+    refs: usize, prev: usize, depth: usize, code: Vec[Insn],
+}
+impl Filter {
+    pub fn dispose(own self) can(Alloc) {
+        let Filter { refs: _, prev: _, depth: _, code } = move self;
+        (move code).dispose();
+    }
+}
+pub linear struct Filters { nodes: LinearVec[Filter] }
+impl Filters {
+    pub fn new() -> Filters {
+        return Filters { nodes: LinearVec::[Filter].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Filters { nodes } = move self;
+        (move nodes).dispose();
+    }
+    pub fn retain(inout self, head: usize) {
+        if head != 0 { self.nodes.at[head - 1].refs += 1; }
+    }
+    pub fn release(inout self, head: usize) can(Alloc) {
+        var id = head;
+        while id != 0 {
+            let i = id - 1;
+            self.nodes.at[i].refs -= 1;
+            if self.nodes.at[i].refs != 0 { break; }
+            id = self.nodes.at[i].prev;
+            let old = replace(inout self.nodes.at[i].code, Vec::[Insn].new());
+            (move old).dispose();
+        }
+    }
+    fn ancestor(self, head: usize, candidate: usize) -> bool {
+        var id = head;
+        while id != 0 && id != candidate { id = self.nodes.at[id - 1].prev; }
+        return id == candidate;
+    }
+    fn insert(inout self, own node: Filter) -> Result[usize, i64] can(Alloc) {
+        for i in 0usize..self.nodes.len() {
+            if self.nodes.at[i].refs == 0 {
+                let old = replace(inout self.nodes.at[i], move node);
+                (move old).dispose();
+                return Ok(i + 1);
+            }
+        }
+        try self.nodes.push_or_dispose(move node) else |e| return Err(ENOMEM);
+        return Ok(self.nodes.len());
+    }
+    pub fn install(inout self, inout slots: LinearVec[ThreadSlot], t: usize, op: u32, flags: u32, prog: Slice[u8]) -> i64 can(Alloc) {
+        let head = slots.at[t].filter;
+        if op == 2 {
+            if flags != 0 || prog.len() != 4 { return EINVAL; }
+            return if available(word(prog, 0)) { 0 } else { EOPNOTSUPP };
+        }
+        if op == 0 {
+            if flags != 0 || prog.len() != 0 || head != 0 { return EINVAL; }
+            slots.at[t].strict = true;
+            return 0;
+        }
+        if op != 1 || flags > 1 || slots.at[t].strict { return EINVAL; }
+        if !slots.at[t].no_new_privs { return EACCES; }
+        let depth = if head == 0 { 1usize } else { self.nodes.at[head - 1].depth + 1 };
+        if depth > 16 { return ENOMEM; }
+        let code = try decode(prog) else |e| return e;
+        let pid = slots.at[t].pid;
+        if flags == 1 {
+            for i in 0usize..slots.len() {
+                if slots.at[i].pid != pid || slots.at[i].phase == DETACHED { continue; }
+                if slots.at[i].strict || !self.ancestor(head, slots.at[i].filter) {
+                    (move code).dispose();
+                    return slots.at[i].tid as i64;
+                }
+            }
+        }
+        // Transfer the caller's old reference to the new link. All fallible
+        // work finishes before any thread is updated.
+        let node = Filter { refs: 1, prev: head, depth: depth, code: move code };
+        let id = try self.insert(move node) else |e| return e;
+        slots.at[t].filter = id;
+        if flags == 1 {
+            for i in 0usize..slots.len() {
+                if i == t || slots.at[i].pid != pid || slots.at[i].phase == DETACHED { continue; }
+                self.retain(id);
+                self.release(slots.at[i].filter);
+                slots.at[i].filter = id;
+                slots.at[i].no_new_privs = true;
+            }
+        }
+        return 0;
+    }
+    pub fn check(self, slot: ThreadSlot, arch: u32, nr: u64, ip: u64, args: Slice[u64]) -> u32 {
+        if slot.strict { return strict_action(arch, nr); }
+        var id = slot.filter;
+        if id == 0 { return ALLOW; }
+        var data = [0u32; 16];
+        data[0] = nr as u32; data[1] = arch;
+        data[2] = ip as u32; data[3] = (ip >> 32) as u32;
+        let argc = min(6usize, args.len());
+        for i in 0usize..argc {
+            data[4 + i * 2] = args[i] as u32;
+            data[5 + i * 2] = (args[i] >> 32) as u32;
+        }
+        var winner = ALLOW;
+        while id != 0 {
+            let raw = evaluate(self.nodes.at[id - 1].code.as_slice(), data[0..4 + 2 * argc]);
+            let kind = raw & ACTION;
+            if !available(kind) { return KILL_PROCESS; }
+            // Signed action order places KILL_PROCESS first. Newest wins ties.
+            if id == slot.filter || (kind as i32) < ((winner & ACTION) as i32) { winner = raw; }
+            id = self.nodes.at[id - 1].prev;
+        }
+        return winner;
+    }
+}

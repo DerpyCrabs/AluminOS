@@ -1,0 +1,280 @@
+import registers.{ PciReply, PciIo, INVALID, DENIED, UNKNOWN, read, write, checked, status };
+
+@repr(C)
+pub struct PciBarSpec { pub saved: [u32; 6], pub masks: [u32; 6] }
+@repr(C)
+pub struct PciSizedBar { pub bus: u64 = 0u64, pub bytes: u64 = 0u64 }
+@repr(C)
+pub struct PciBars { pub slots: [PciSizedBar; 6], pub status: u32 = 0u32 }
+@repr(C)
+pub struct PciWindow { pub bus_start: u64, pub length: u64, pub translation: u64, pub kind: u32 }
+
+// Windows and occupied bases are stable for the duration of a selection.
+@repr(C)
+pub struct PciAperture {
+    pub ctx: u64, pub windows: u32, pub bases: u32,
+    pub window: fn(u64, u32) -> PciWindow,
+    pub occupied: fn(u64, u32) -> u64,
+    pub conflicts: fn(u64, u64, u64) -> bool,
+}
+
+@max_stack(4096)
+pub fn bounds(length: u64, offset: u64, bytes: u64) -> bool
+ensures(result == ((bytes == 1u64 || bytes == 2u64 || bytes == 4u64 || bytes == 8u64) &&
+    offset <= length && bytes <= length - offset && offset % bytes == 0u64)) {
+    if bytes != 1u64 && bytes != 2u64 && bytes != 4u64 && bytes != 8u64 { return false; }
+    return offset <= length && bytes <= length - offset && offset % bytes == 0u64;
+}
+
+@max_stack(4096)
+pub fn subregion(base: u64, length: u64, offset: u64, bytes: u64) -> PciReply
+ensures(result.status != 0u32 || (bytes != 0u64 && offset <= length && bytes <= length - offset && result.value >= base && result.value - base == offset)) {
+    if bytes == 0u64 || offset > length || bytes > length - offset || offset > u64.MAX - base { return PciReply { status: INVALID, ..default }; }
+    return PciReply { value: base + offset, ..default };
+}
+
+@max_stack(4096)
+fn power(n: u64) -> bool
+ensures(result == (n > 0u64 && (n & (n - 1u64)) == 0u64)) {
+    return n != 0u64 && (n & (n - 1u64)) == 0u64;
+}
+
+@max_stack(4096)
+pub fn pair(low: u32, high: u32) -> u64
+ensures((result >> 32u64) == high as u64 && (result & 0xffffffffu64) == low as u64) {
+    return (low as u64) | ((high as u64) << 32u64);
+}
+
+@max_stack(4096)
+fn decode(low: u32, high: u32, ml: u32, mh: u32, wide: bool) -> Result[PciSizedBar, u32]
+ensures(match result {
+        Ok(b) => (b.bytes == 0u64 && b.bus == 0u64 && !wide && low == 0u32 && ml == 0u32) ||
+        (b.bytes >= 16u64 && (b.bytes & (b.bytes - 1u64)) == 0u64 && b.bus > 0u64 &&
+        (b.bus & (b.bytes - 1u64)) == 0u64 && b.bytes <= u64.MAX - b.bus),
+        Err(e) => e == INVALID || e == DENIED,
+    }) {
+    if ml == 0u32 && !wide {
+        if low != 0u32 { return Err(INVALID); }
+        return Ok(PciSizedBar { ..default });
+    }
+    if (ml & 15u32) != (low & 15u32) { return Err(INVALID); }
+    let mask = pair(ml & ~15u32, if wide { mh } else { 0u32 });
+    let bus = pair(low & ~15u32, if wide { high } else { 0u32 });
+    if wide && mask == 0u64 { return Err(INVALID); }
+    let bytes = if wide { (~mask) + 1u64 } else { ((~mask) & 0xffffffffu64) + 1u64 };
+    if bytes < 16u64 || !power(bytes) { return Err(INVALID); }
+    if bus == 0u64 || (bus & (bytes - 1u64)) != 0u64 || bytes > u64.MAX - bus { return Err(DENIED); }
+    return Ok(PciSizedBar { bus: bus, bytes: bytes });
+}
+
+@max_stack(4096)
+fn probe(io: Option[PciIo], spec: PciBarSpec, memory_only: bool, inout bars: PciBars) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    var upper = false;
+    for i in 0usize..6usize {
+        if upper { upper = false; continue; }
+        let low = spec.saved[i];
+        if memory_only && (low & 1u32) != 0u32 { continue; }
+        if (low & 3u32) != 0u32 { return Err(UNKNOWN); }
+        upper = (low & 6u32) == 4u32;
+        if upper && i == 5usize { return Err(UNKNOWN); }
+        let j = if i < 5usize { i + 1usize } else { i };
+        let off = 16u32 + (i as u32) * 4u32;
+        var ml = spec.masks[i];
+        var mh = spec.masks[j];
+        if let Some(c) = io {
+            try write(c, off, 4, u32.MAX);
+            if upper { try write(c, off + 4u32, 4, u32.MAX); }
+            ml = try read(c, off, 4);
+            if upper { mh = try read(c, off + 4u32, 4); }
+            try checked(c, off, 4, low);
+            if upper { try checked(c, off + 4u32, 4, spec.saved[j]); }
+        }
+        let bar = try decode(low, spec.saved[j], ml, mh, upper);
+        bars.slots[i] = bar;
+    }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn describe(spec: PciBarSpec, memory_only: bool) -> PciBars {
+    var bars = PciBars { slots: [PciSizedBar { ..default }; 6], ..default };
+    let code = status(probe(None, spec, memory_only, inout bars));
+    bars.status = code;
+    return bars;
+}
+
+@max_stack(4096)
+fn size(io: PciIo, memory_only: bool, inout bars: PciBars) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let cmd = try read(io, 4, 2);
+    if (cmd & 4u32) != 0u32 { return Err(DENIED); }
+    let disabled = cmd & ~7u32;
+    var spec = PciBarSpec { saved: [0u32; 6], masks: [0u32; 6] };
+    for i in 0usize..6usize { spec.saved[i] = try read(io, 16u32 + (i as u32) * 4u32, 4); }
+    if let Err(e) = checked(io, 4, 2, disabled) {
+        let retry = status(checked(io, 4, 2, disabled));
+        return Err(e);
+    }
+    if let Err(e) = probe(Some(io), spec, memory_only, inout bars) {
+        var upper = false;
+        for i in 0usize..6usize {
+            let v = spec.saved[i];
+            let skip = memory_only && !upper && (v & 1u32) != 0u32;
+            upper = !upper && (v & 7u32) == 4u32;
+            if !skip { let restore = status(checked(io, 16u32 + (i as u32) * 4u32, 4, v)); }
+        }
+        let retry = status(checked(io, 4, 2, disabled));
+        return Err(e);
+    }
+    if let Err(e) = checked(io, 4, 2, if memory_only { cmd & ~1u32 } else { cmd }) {
+        let retry = status(checked(io, 4, 2, disabled));
+        return Err(e);
+    }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn size_bars(io: PciIo, memory_only: bool) -> PciBars {
+    var bars = PciBars { slots: [PciSizedBar { ..default }; 6], ..default };
+    let code = status(size(io, memory_only, inout bars));
+    bars.status = code;
+    return bars;
+}
+
+@max_stack(4096)
+pub fn restore_reset_bars(io: PciIo, spec: PciBarSpec) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let cmd = try read(io, 4, 2);
+    if (cmd & 7u32) != 0u32 { return Err(DENIED); }
+    for i in 0usize..6usize {
+        let off = 16u32 + (i as u32) * 4u32;
+        let v = try read(io, off, 4);
+        if v != spec.saved[i] { try checked(io, off, 4, spec.saved[i]); }
+    }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn assign_unassigned_bar0(io: PciIo, bus: u64, bytes: u64) -> Result[(), u32]
+ensures(match result {
+        Ok(_) => bus > 0u64 && bytes >= 4096u64 && (bytes & (bytes - 1u64)) == 0u64 &&
+        (bus & (bytes - 1u64)) == 0u64 && bytes <= u64.MAX - bus,
+        Err(e) => e != 0u32,
+    }) {
+    if bus == 0u64 || bytes < 4096u64 || !power(bytes) || (bus & (bytes - 1u64)) != 0u64 || bytes > u64.MAX - bus { return Err(INVALID); }
+    let cmd = try read(io, 4, 2);
+    if (cmd & 7u32) != 0u32 { return Err(DENIED); }
+    let low = try read(io, 16, 4);
+    let high = try read(io, 20, 4);
+    if low != 4u32 || high != 0u32 { return Err(DENIED); }
+    try write(io, 16, 4, u32.MAX);
+    try write(io, 20, 4, u32.MAX);
+    let ml = try read(io, 16, 4);
+    let mh = try read(io, 20, 4);
+    let mask = pair(ml & ~15u32, mh);
+    if (ml & 15u32) == 4u32 && mask == 0u64 { return Err(INVALID); }
+    if (ml & 15u32) != 4u32 || (~mask) + 1u64 != bytes {
+        let restore_low = status(checked(io, 16, 4, low));
+        let restore_high = status(checked(io, 20, 4, high));
+        return Err(if (ml & 15u32) != 4u32 { INVALID } else { DENIED });
+    }
+    try checked(io, 16, 4, ((bus as u32) & ~15u32) | 4u32);
+    return checked(io, 20, 4, (bus >> 32u64) as u32);
+}
+
+@max_stack(4096)
+pub fn bridge_covers(io: PciIo, bar: PciSizedBar, prefetch: bool) -> Result[(), u32]
+ensures(match result { Ok(_) => bar.bytes > 0u64 && bar.bytes <= u64.MAX - bar.bus, Err(e) => e != 0u32, }) {
+    let cmd = try read(io, 4, 2);
+    if (cmd & 2u32) == 0u32 { return Err(DENIED); }
+    let field = try read(io, if prefetch { 36u32 } else { 32u32 }, 4);
+    var base = ((field & 0xfff0u32) as u64) << 16u64;
+    var limit = ((field & 0xfff00000u32) as u64) | 0xfffffu64;
+    if prefetch {
+        let kind = field & 15u32;
+        if kind != ((field >> 16u32) & 15u32) || kind > 1u32 { return Err(INVALID); }
+        if kind == 1u32 {
+            let hi = try read(io, 40, 4);
+            let top = try read(io, 44, 4);
+            base |= (hi as u64) << 32u64;
+            limit |= (top as u64) << 32u64;
+        }
+    } else if (field & 0xf000fu32) != 0u32 { return Err(INVALID); }
+    if bar.bytes == 0u64 || bar.bytes > u64.MAX - bar.bus { return Err(INVALID); }
+    if base > limit || bar.bus < base || bar.bus + bar.bytes - 1u64 > limit { return Err(DENIED); }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn translate(bar: PciSizedBar, a: PciAperture) -> PciReply
+ensures(result.status != 0u32 || (bar.bytes > 0u64 && result.value >= bar.bus && bar.bytes <= u64.MAX - result.value)) {
+    var found = false;
+    var cpu = 0u64;
+    let window = a.window;
+    let count = a.windows;
+    var i = 0u32;
+    while i < count
+    invariant(i <= count)
+    invariant(!found || (bar.bytes > 0u64 && cpu >= bar.bus && bar.bytes <= u64.MAX - cpu))
+    decreases(count - i) {
+        let w = window(a.ctx, i);
+        i += 1u32;
+        if w.kind != 0u32 { continue; }
+        if bar.bytes > u64.MAX - bar.bus || w.length > u64.MAX - w.bus_start { return PciReply { status: INVALID, ..default }; }
+        let end = bar.bus + bar.bytes;
+        let top = w.bus_start + w.length;
+        if bar.bus < top && w.bus_start < end {
+            if found || bar.bytes == 0u64 || bar.bus < w.bus_start || end > top || w.translation > u64.MAX - end { return PciReply { status: DENIED, ..default }; }
+            found = true;
+            cpu = bar.bus + w.translation;
+        }
+    }
+    return PciReply { value: cpu, status: if found { 0u32 } else { DENIED } };
+}
+
+@max_stack(4096)
+fn saturate(a: u64, b: u64) -> u64
+ensures(result == (if b > u64.MAX - a { u64.MAX } else { a + b })) {
+    if b > u64.MAX - a { return u64.MAX; }
+    return a + b;
+}
+
+@max_stack(4096)
+pub fn select_unassigned_mmio_bar(a: PciAperture, bytes: u64) -> u64
+ensures(result == 0u64 || (bytes >= 4096u64 && (bytes & (bytes - 1u64)) == 0u64 && bytes <= u64.MAX - result)) {
+    if bytes < 4096u64 || !power(bytes) { return 0u64; }
+    let window = a.window;
+    let occupied = a.occupied;
+    let conflicts = a.conflicts;
+    for i in 0u32..a.windows {
+        let w = window(a.ctx, i);
+        if w.kind != 0u32 || w.translation != 0u64 || w.bus_start < 0x100000000u64 || w.length < bytes { continue; }
+        if w.length > u64.MAX - w.bus_start { return 0u64; }
+        var top = w.bus_start + w.length;
+        if w.bus_start < 0x40000000000u64 && top > 0x40000000000u64 { top = 0x40000000000u64; }
+        if top < w.bus_start || top - w.bus_start < bytes { continue; }
+        var highest = 0u64;
+        for j in 0u32..a.bases {
+            let b = occupied(a.ctx, j);
+            if b >= w.bus_start && b < top && b > highest { highest = b; }
+        }
+        var candidate = saturate(w.bus_start, bytes - 1u64) & ~(bytes - 1u64);
+        if highest != 0u64 {
+            let aligned = saturate(highest, 0x400fffffu64) & ~0xfffffu64;
+            if aligned <= top && bytes <= top - aligned { candidate = aligned; }
+        }
+        for step in 0usize..256usize {
+            if candidate > top || bytes > top - candidate { break; }
+            let end = candidate + bytes;
+            var busy = false;
+            for k in 0u32..a.bases {
+                let b = occupied(a.ctx, k);
+                if b >= candidate && b < end { busy = true; break; }
+            }
+            if !busy && !conflicts(a.ctx, candidate, bytes) { return candidate; }
+            candidate = end;
+        }
+    }
+    return 0u64;
+}

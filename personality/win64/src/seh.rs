@@ -1,3 +1,9 @@
+use crate::derpl_ffi::pe_loader::{
+    self as ffi, WpeCode, WpeFunction, WpeRange, WpeStep, WpeUnwind, safe,
+};
+use crate::pe::{PeError, R, check};
+use alloc::vec::Vec;
+
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct Win64Context {
@@ -129,52 +135,53 @@ impl Win64Context {
     }
 }
 const _: () = assert!(core::mem::size_of::<Win64Context>() == 1232);
+
 impl Win64Context {
-    fn reg(&mut self, n: u8) -> &mut u64 {
-        match n {
-            0 => &mut self.rax,
-            1 => &mut self.rcx,
-            2 => &mut self.rdx,
-            3 => &mut self.rbx,
-            4 => &mut self.rsp,
-            5 => &mut self.rbp,
-            6 => &mut self.rsi,
-            7 => &mut self.rdi,
-            8 => &mut self.r8,
-            9 => &mut self.r9,
-            10 => &mut self.r10,
-            11 => &mut self.r11,
-            12 => &mut self.r12,
-            13 => &mut self.r13,
-            14 => &mut self.r14,
-            15 => &mut self.r15,
-            _ => unreachable!(),
+    fn registers(&mut self, mut visit: impl FnMut(usize, &mut u64)) {
+        macro_rules! registers {
+            ($($reg:ident),*) => { $(visit(core::mem::offset_of!(Self,$reg), &mut self.$reg);)* }
         }
+        registers!(
+            rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, rip
+        );
+        macro_rules! vectors {
+            ($($reg:ident),*) => { $(
+                visit(core::mem::offset_of!(Self,$reg), &mut self.$reg[0]);
+                visit(core::mem::offset_of!(Self,$reg) + 8, &mut self.$reg[1]);
+            )* }
+        }
+        vectors!(
+            xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+            xmm14, xmm15
+        );
     }
-    fn xmm(&mut self, n: u8) -> &mut [u64; 2] {
-        match n {
-            0 => &mut self.xmm0,
-            1 => &mut self.xmm1,
-            2 => &mut self.xmm2,
-            3 => &mut self.xmm3,
-            4 => &mut self.xmm4,
-            5 => &mut self.xmm5,
-            6 => &mut self.xmm6,
-            7 => &mut self.xmm7,
-            8 => &mut self.xmm8,
-            9 => &mut self.xmm9,
-            10 => &mut self.xmm10,
-            11 => &mut self.xmm11,
-            12 => &mut self.xmm12,
-            13 => &mut self.xmm13,
-            14 => &mut self.xmm14,
-            15 => &mut self.xmm15,
-            _ => unreachable!(),
+
+    fn advance(
+        &mut self,
+        read: &dyn Fn(u64) -> Option<u64>,
+        mut run: impl FnMut(&mut [u8], &[u8], &mut u64) -> u32,
+    ) -> R<()> {
+        const NEED_WORD: u32 = 6;
+        let mut bytes = [0; core::mem::size_of::<Self>()];
+        self.registers(|at, reg| bytes[at..at + 8].copy_from_slice(&reg.to_le_bytes()));
+        let mut words = Vec::new();
+        let mut address = 0;
+        loop {
+            let status = run(&mut bytes, &words, &mut address);
+            if status != NEED_WORD {
+                check(status)?;
+                self.registers(|at, reg| {
+                    *reg = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+                });
+                return Ok(());
+            }
+            let word = read(address).ok_or(PeError::Bounds)?;
+            words.try_reserve(8).map_err(|_| PeError::Allocation)?;
+            words.extend_from_slice(&word.to_le_bytes());
         }
     }
 }
-use crate::pe::{PeError, R, long, slice, word};
-use alloc::vec::Vec;
+
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 pub const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 pub const STATUS_STACK_OVERFLOW: u32 = 0xC000_00FD;
@@ -243,27 +250,20 @@ pub struct RuntimeFunction {
     pub end_address: u32,
     pub unwind_info_address: u32,
 }
-fn function(b: &[u8]) -> R<RuntimeFunction> {
-    Ok(RuntimeFunction {
-        begin_address: long(b, 0)?,
-        end_address: long(b, 4)?,
-        unwind_info_address: long(b, 8)?,
-    })
-}
-pub fn lookup_runtime_function_index(pdata: &[u8], rva: u32) -> Option<(usize, RuntimeFunction)> {
-    let (mut lo, mut hi) = (0, pdata.len() / 12);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let f = function(&pdata[mid * 12..]).ok()?;
-        if rva < f.begin_address {
-            hi = mid
-        } else if rva >= f.end_address {
-            lo = mid + 1
-        } else {
-            return Some((mid, f));
+impl From<WpeFunction> for RuntimeFunction {
+    fn from(f: WpeFunction) -> Self {
+        Self {
+            begin_address: f.begin,
+            end_address: f.end,
+            unwind_info_address: f.info,
         }
     }
-    None
+}
+
+pub fn lookup_runtime_function_index(pdata: &[u8], rva: u32) -> Option<(usize, RuntimeFunction)> {
+    let mut f = WpeFunction::default();
+    let mut index = 0;
+    (safe::wpe_lookup(pdata, rva, &mut f, &mut index) == 0).then(|| (index, f.into()))
 }
 pub fn lookup_runtime_function(pdata: &[u8], rva: u32) -> Option<RuntimeFunction> {
     lookup_runtime_function_index(pdata, rva).map(|(_, f)| f)
@@ -298,87 +298,47 @@ pub struct UnwindInfo {
 }
 impl UnwindInfo {
     pub fn parse(image: &[u8], unwind_rva: u32) -> R<Self> {
-        let at = unwind_rva as usize;
-        let h = slice(image, at, 4)?;
-        let version = h[0] & 7;
-        let flags = h[0] >> 3;
-        if (version != 1 && version != 2) || flags > 4 {
-            return Err(PeError::Unsupported);
-        }
-        let count = h[2] as usize;
-        let raw = slice(image, at + 4, count * 2)?;
-        let mut pos = 0;
-        let mut unwind_codes = Vec::new();
-        while pos < raw.len() {
-            let code_offset = raw[pos];
-            let opcode = raw[pos + 1] & 15;
-            let info = raw[pos + 1] >> 4;
-            pos += 2;
-            let slots = match (opcode, info) {
-                (0 | 2 | 3 | 6 | 10, _) => 0,
-                (1, 0) | (4 | 8, _) => 1,
-                (1, 1) | (5 | 7 | 9, _) => 2,
-                _ => return Err(PeError::Unsupported),
-            };
-            let operand = match slots {
-                1 => word(raw, pos)? as u32,
-                2 => long(raw, pos)?,
-                _ => 0,
-            };
-            pos += slots * 2;
-            unwind_codes.push(UnwindCode {
-                code_offset,
-                opcode,
-                info,
-                operand,
+        let mut u = WpeUnwind::default();
+        check(safe::wpe_unwind_info(image, unwind_rva, &mut u))?;
+        let mut codes = alloc::vec![WpeCode::default(); u.codes];
+        let mut scopes = alloc::vec![ffi::WpeScope::default(); u.scopes];
+        let mut chain = WpeFunction::default();
+        check(ffi::wpe_records(
+            image,
+            unwind_rva,
+            &mut codes,
+            &mut scopes,
+            &mut chain,
+        ))?;
+        let unwind_codes = codes
+            .into_iter()
+            .map(|c| UnwindCode {
+                code_offset: c.offset as u8,
+                opcode: c.op as u8,
+                info: c.info as u8,
+                operand: c.value as u32,
             })
-        }
-        let tail = at + 4 + count.next_multiple_of(2) * 2;
-        let mut scopes = Vec::new();
-        let mut handler_rva = None;
-        let mut handler_data_rva = None;
-        let mut chained = None;
-        if flags == 4 {
-            chained = Some(function(slice(image, tail, 12)?)?)
-        } else if flags != 0 {
-            handler_rva = Some(long(image, tail)?);
-            let data_at = tail.checked_add(4).ok_or(PeError::Bounds)?;
-            if data_at <= image.len() {
-                handler_data_rva = u32::try_from(data_at).ok();
-            }
-            // C SEH (__C_specific_handler) stores a scope table at tail+4, whereas
-            // C++ (__CxxFrameHandler3/4) stores a FuncInfo RVA. Parse scopes best-effort
-            // without failing on non-C handler data.
-            if let Ok(n) = long(image, data_at) {
-                let n = n as usize;
-                if n <= 256 {
-                    if let Some(byte_len) = n.checked_mul(16) {
-                        if let Ok(table) = slice(image, data_at + 4, byte_len) {
-                            for s in table.chunks_exact(16) {
-                                scopes.push(ScopeRecord {
-                                    begin_address: long(s, 0)?,
-                                    end_address: long(s, 4)?,
-                                    handler_address: long(s, 8)?,
-                                    jump_target: long(s, 12)?,
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            .collect();
         Ok(Self {
-            version,
-            flags,
-            size_of_prolog: h[1],
-            count_of_codes: h[2],
-            frame_register: h[3] & 15,
-            frame_offset: h[3] >> 4,
+            version: u.version as u8,
+            flags: u.flags as u8,
+            size_of_prolog: u.prolog as u8,
+            count_of_codes: u.slots as u8,
+            frame_register: u.reg as u8,
+            frame_offset: u.offset as u8,
             unwind_codes,
-            handler_rva,
-            handler_data_rva,
-            scopes,
-            chained,
+            handler_rva: (u.flags & 3 != 0).then_some(u.handler as u32),
+            handler_data_rva: (u.data != 0).then_some(u.data as u32),
+            scopes: scopes
+                .into_iter()
+                .map(|s| ScopeRecord {
+                    begin_address: s.begin as u32,
+                    end_address: s.end as u32,
+                    handler_address: s.handler as u32,
+                    jump_target: s.jump as u32,
+                })
+                .collect(),
+            chained: (u.flags == usize::from(UNW_FLAG_CHAININFO)).then(|| chain.into()),
         })
     }
 }
@@ -400,118 +360,34 @@ pub fn virtual_unwind_detailed(
     ctx: &mut Win64Context,
     read_u64: &dyn Fn(u64) -> Option<u64>,
 ) -> R<UnwindStep> {
-    let add = |a: u64, b: u64| a.checked_add(b).ok_or(PeError::Bounds);
-    let read = |a| read_u64(a).ok_or(PeError::Bounds);
-    let mut next = ctx.clone();
-    let mut f = *func;
-    let mut visited = Vec::new();
-    let mut offset = next
-        .rip
-        .checked_sub(add(module_base, f.begin_address as u64)?)
-        .ok_or(PeError::Bounds)?;
-    let mut saved_int = [0u64; 16];
-    let mut saved_xmm = [0u64; 16];
-    let mut establisher_frame;
-    let mut in_prolog = false;
-    let final_flags;
-    let final_handler_rva;
-    let final_handler_data_rva;
-    let mut mach_frame = false;
-    let mut first = true;
-    loop {
-        if visited.contains(&f.unwind_info_address) {
-            return Err(PeError::Invalid);
-        }
-        visited.push(f.unwind_info_address);
-        let u = UnwindInfo::parse(image, f.unwind_info_address)?;
-        if first {
-            in_prolog = offset < u.size_of_prolog as u64;
-            first = false;
-        }
-        let fp_established = u.frame_register != 0
-            && (offset >= u.size_of_prolog as u64
-                || u.unwind_codes
-                    .iter()
-                    .any(|c| c.opcode == 3 && c.code_offset as u64 <= offset));
-        establisher_frame = if fp_established {
-            next.reg(u.frame_register)
-                .checked_sub(u.frame_offset as u64 * 16)
-                .ok_or(PeError::Bounds)?
-        } else {
-            next.rsp
-        };
-        for c in &u.unwind_codes {
-            if c.opcode == 6 || c.opcode == 7 {
-                continue;
-            }
-            if c.code_offset as u64 > offset {
-                continue;
-            }
-            let op = c.operand as u64;
-            match c.opcode {
-                0 => {
-                    let at = next.rsp;
-                    *next.reg(c.info) = read(at)?;
-                    if saved_int[c.info as usize] == 0 {
-                        saved_int[c.info as usize] = at;
-                    }
-                    next.rsp = add(next.rsp, 8)?
-                }
-                1 => next.rsp = add(next.rsp, if c.info == 0 { op * 8 } else { op })?,
-                2 => next.rsp = add(next.rsp, 8 + c.info as u64 * 8)?,
-                3 => {
-                    next.rsp = next
-                        .reg(u.frame_register)
-                        .checked_sub(u.frame_offset as u64 * 16)
-                        .ok_or(PeError::Bounds)?
-                }
-                4 | 5 => {
-                    let at = add(next.rsp, if c.opcode == 4 { op * 8 } else { op })?;
-                    *next.reg(c.info) = read(at)?;
-                    if saved_int[c.info as usize] == 0 {
-                        saved_int[c.info as usize] = at;
-                    }
-                }
-                8 | 9 => {
-                    let at = add(next.rsp, if c.opcode == 8 { op * 16 } else { op })?;
-                    *next.xmm(c.info) = [read(at)?, read(add(at, 8)?)?];
-                    if saved_xmm[c.info as usize] == 0 {
-                        saved_xmm[c.info as usize] = at;
-                    }
-                }
-                10 => {
-                    let delta = if c.info != 0 { 8 } else { 0 };
-                    next.rip = read(add(next.rsp, delta)?)?;
-                    next.rsp = read(add(next.rsp, delta + 24)?)?;
-                    mach_frame = true;
-                }
-                _ => return Err(PeError::Unsupported),
-            }
-        }
-        if let Some(parent) = u.chained {
-            f = parent;
-            offset = u64::MAX
-        } else {
-            final_flags = u.flags;
-            final_handler_rva = u.handler_rva;
-            final_handler_data_rva = u.handler_data_rva;
-            break;
-        }
-    }
-    if !mach_frame {
-        next.rip = read(next.rsp)?;
-        next.rsp = add(next.rsp, 8)?;
-    }
-    *ctx = next;
+    let f = WpeFunction {
+        begin: func.begin_address,
+        end: func.end_address,
+        info: func.unwind_info_address,
+    };
+    let mut slots = [[0; 8]; 32];
+    let mut step = WpeStep::default();
+    ctx.advance(read_u64, |bytes, words, address| {
+        ffi::wpe_unwind_sparse(
+            image,
+            module_base,
+            f,
+            bytes,
+            words,
+            slots.as_flattened_mut(),
+            &mut step,
+            address,
+        )
+    })?;
     Ok(UnwindStep {
-        return_ip: ctx.rip,
-        establisher_frame,
-        flags: final_flags,
-        in_prolog,
-        handler_rva: final_handler_rva,
-        handler_data_rva: final_handler_data_rva,
-        saved_int,
-        saved_xmm,
+        return_ip: step.ip,
+        establisher_frame: step.frame,
+        flags: step.flags as u8,
+        in_prolog: step.prolog != 0,
+        handler_rva: (step.flags & 3 != 0).then_some(step.handler as u32),
+        handler_data_rva: (step.data != 0).then_some(step.data as u32),
+        saved_int: core::array::from_fn(|i| u64::from_le_bytes(slots[i + 16])),
+        saved_xmm: core::array::from_fn(|i| u64::from_le_bytes(slots[i])),
     })
 }
 pub fn virtual_unwind_step(
@@ -534,19 +410,14 @@ pub fn walk_frame(
     ctx: &mut Win64Context,
     read_stack: &dyn Fn(u64) -> Option<u64>,
 ) -> Option<()> {
-    let rva = u32::try_from(ctx.rip.checked_sub(base)?).ok()?;
-    if rva as usize >= image.len() { return None; }
-    let start = pdata_rva as usize;
-    let pdata = image.get(start..start.checked_add(pdata_size as usize)?)?;
-    let sp = ctx.rsp;
-    if let Some((_, entry)) = lookup_runtime_function_index(pdata, rva) {
-        virtual_unwind_step(image, base, &entry, ctx, read_stack).ok()?;
-    } else {
-        let next = sp.checked_add(8)?;
-        ctx.rip = read_stack(sp)?;
-        ctx.rsp = next;
-    }
-    (ctx.rsp > sp && ctx.rip != 0).then_some(())
+    let dir = WpeRange {
+        at: pdata_rva as usize,
+        size: pdata_size as usize,
+    };
+    ctx.advance(read_stack, |bytes, words, address| {
+        ffi::wpe_walk_sparse(image, base, dir, bytes, words, address)
+    })
+    .ok()
 }
 
 /// Find the PE continuation for a nested search which just left a language
@@ -556,23 +427,60 @@ pub fn dispatch_parent<'a>(
     rsp: u64,
     stack: &core::ops::Range<u64>,
 ) -> Option<&'a Win64Context> {
-    if !stack.contains(&rsp) { return None; }
-    saved.iter().rev().find(|frame| frame.rsp > rsp && stack.contains(&frame.rsp))
+    for group in saved.rchunks(16) {
+        let mut frames = [[0; 8]; 16];
+        for (word, ctx) in frames.iter_mut().zip(group) {
+            *word = ctx.rsp.to_le_bytes();
+        }
+        let mut index = 0;
+        if ffi::wpe_parent_stack(
+            frames[..group.len()].as_flattened(),
+            rsp,
+            stack.start,
+            stack.end,
+            &mut index,
+        ) == 0
+        {
+            return group.get(index);
+        }
+    }
+    None
 }
 
 #[test]
 fn nested_search_skips_its_own_frame_and_preserves_the_cleanup_target() {
     let frame = |rsp| {
-        let mut ctx=Win64Context::init();
-        ctx.rsp=rsp;
+        let mut ctx = Win64Context::init();
+        ctx.rsp = rsp;
         ctx
     };
     let saved = [frame(0xa000), frame(0x9000), frame(0x4000)];
-    let stack=0x2000..0xb000;
-    let parent=|rsp| dispatch_parent(&saved,rsp,&stack).map(|ctx|ctx.rsp);
-    assert_eq!(parent(0x4000),Some(0x9000));
-    assert_eq!(parent(0x5000),Some(0x9000));
-    assert_eq!(parent(0x9000),Some(0xa000));
-    assert_eq!(parent(0xa000),None);
-    assert_eq!(parent(0x1000),None);
+    let stack = 0x2000..0xb000;
+    let parent = |rsp| dispatch_parent(&saved, rsp, &stack).map(|ctx| ctx.rsp);
+    assert_eq!(parent(0x4000), Some(0x9000));
+    assert_eq!(parent(0x5000), Some(0x9000));
+    assert_eq!(parent(0x9000), Some(0xa000));
+    assert_eq!(parent(0xa000), None);
+    assert_eq!(parent(0x1000), None);
+}
+
+#[test]
+fn sparse_reads_are_ordered_and_failure_does_not_commit_registers() {
+    let image = [1, 1, 1, 0, 1, 0x30];
+    let f = RuntimeFunction {
+        begin_address: 0,
+        end_address: 8,
+        unwind_info_address: 0,
+    };
+    let mut ctx = Win64Context::init();
+    ctx.rip = 1;
+    ctx.rsp = 0x8000;
+    let reads = core::cell::RefCell::new(Vec::new());
+    let result = virtual_unwind_step(&image, 0, &f, &mut ctx, &|at| {
+        reads.borrow_mut().push(at);
+        (at == 0x8000).then_some(7)
+    });
+    assert_eq!(result, Err(PeError::Bounds));
+    assert_eq!(*reads.borrow(), [0x8000, 0x8008]);
+    assert_eq!((ctx.rbx, ctx.rip, ctx.rsp), (0, 1, 0x8000));
 }

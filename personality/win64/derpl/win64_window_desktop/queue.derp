@@ -1,0 +1,295 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import windows.{ Windows };
+import geometry.{ Point, point, scaled };
+
+@repr(C)
+pub struct Msg {
+    pub hwnd: u64 = 0,
+    pub code: u32 = 0,
+    pub pad: u32 = 0,
+    pub wparam: u64 = 0,
+    pub lparam: u64 = 0,
+    pub time: u32 = 0,
+    pub pt: Point,
+    pub reserved: u32 = 0
+}
+
+pub fn message(h: u64, code: u32, wp: u64, lp: u64) -> Msg { return Msg { hwnd: h, code: code, wparam: wp, lparam: lp, pt: point(0, 0), ..default }; }
+
+pub fn scale_message(m: Msg, dpi: u32) -> Msg {
+    if dpi <= 96 { return m; }
+    var out = m;
+    out.pt = point(scaled(m.pt.x, dpi, false), scaled(m.pt.y, dpi, false));
+    let c = m.code;
+    if (c >= 512 && c <= 526 && c != 515 && c != 518 && c != 521 && c != 525) || (c >= 581 && c <= 583) || c == 132 || c == 161 {
+        out.lparam = point(scaled(m.lparam as i16 as i32, dpi, false), scaled((m.lparam >> 16) as i16 as i32, dpi, false)).pack();
+    }
+    return out;
+}
+
+@repr(C)
+pub struct Filter { pub hwnd: u64 = 0, pub low: u32 = 0, pub high: u32 = 0, pub flags: u32 = 0 }
+
+impl Filter {
+    pub fn code(self, c: u32) -> bool { return (self.low == 0 && self.high == 0) || (c >= self.low && c <= self.high); }
+
+    pub fn window(self, h: u64, windows: Windows) -> bool {
+        return self.hwnd == 0 || self.hwnd == h || (self.hwnd == u64.MAX && h == 0) || windows.child(self.hwnd, h);
+    }
+}
+
+pub linear struct Timer { id: u64, hwnd: u64, cb: u64, period: u64, due: u64, seen: bool }
+
+impl Timer {
+    pub fn dispose(own self) {
+        let Timer { id: _, hwnd: _, cb: _, period: _, due: _, seen: _ } = move self;
+    }
+}
+
+pub linear struct Queue {
+    pub pid: u32,
+    pub tid: u64,
+    pub gui: bool,
+    pub context: i32,
+    pub posts: Vec[Msg],
+    fresh: u32,
+    pub timers: LinearVec[Timer],
+    quit: bool,
+    exit_code: i32,
+    com_count: u32,
+    multi: bool
+}
+
+impl Queue {
+    pub fn pending(self) -> bool { return self.quit || self.posts.len() != 0; }
+
+    pub fn new(pid: u32, tid: u64) -> Queue {
+        return Queue {
+            gui: false,
+            pid: pid,
+            tid: tid,
+            context: 0,
+            posts: Vec::[Msg].new(),
+            fresh: 0,
+            timers: LinearVec::[Timer].new(),
+            quit: false,
+            exit_code: 0,
+            com_count: 0,
+            multi: false
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Queue {
+            gui: _, pid: _, tid: _, context: _, posts, fresh: _, timers, quit: _, exit_code: _, com_count: _, multi: _
+        } = move self;
+        (move posts).dispose();
+        (move timers).dispose();
+    }
+
+    pub fn apartment(inout self, init: bool, multi: bool) -> u32 {
+        if !init {
+            self.com_count = saturating_sub(self.com_count, 1);
+            return 0;
+        }
+        if self.com_count > 0 && self.multi != multi { return 0x80010106; }
+        if self.com_count == u32.MAX { return 0x8007000e; }
+        self.multi = multi;
+        self.com_count += 1;
+        if self.com_count > 1 { return 1; }
+        return 0;
+    }
+
+    pub fn post(inout self, m: Msg, coalesce: bool) -> u32 can(Alloc) {
+        let n = self.posts.len();
+        if coalesce && m.code == 512 && n != 0 {
+            let tail = self.posts.as_slice()[n - 1];
+            if tail.code == m.code && tail.hwnd == m.hwnd {
+                self.posts.as_mut_slice()[n - 1] = m;
+                self.fresh = 0x108;
+                return 0;
+            }
+        }
+        try self.posts.push(m) else |e| return 1816;
+        self.fresh = 0x108;
+        return 0;
+    }
+
+    pub fn post_quit(inout self, code: i32) can(Alloc) {
+        if self.post(message(0, 18, code as i64 as u64, 0), false) != 0 {
+            self.quit = true;
+            self.exit_code = code;
+            self.fresh = 0x108;
+        }
+    }
+
+    pub fn prune(inout self, windows: Windows) can(Alloc) {
+        self.posts.retain(|m| { return m.hwnd == 0 || windows.get(m.hwnd).hwnd != 0; });
+        var i = self.timers.len();
+        while i > 0 {
+            i -= 1;
+            let h = self.timers.at[i].hwnd;
+            if h != 0 && windows.get(h).hwnd == 0 {
+                if let Some(t) = self.timers.remove(i) { (move t).dispose(); }
+            }
+        }
+        if self.posts.len() == 0 && !self.quit { self.fresh = 0; }
+    }
+
+    fn timer(self, h: u64, id: u64) -> Option[usize] {
+        for i in 0usize..self.timers.len() {
+            if self.timers.at[i].hwnd == h && self.timers.at[i].id == id { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn set_timer(inout self, h: u64, id: u64, ms: u32, cb: u64, tol: u32, now: u64, inout next: u64, inout result: u64) -> u32 can(Alloc) {
+        let delay = max(10u32, min(0x7fffffffu32, ms));
+        if tol != u32.MAX && tol > 0x7fffffff - delay { return 87; }
+        let period = (delay as u64) * 1000000;
+        let due = saturating_add(now, period);
+        if let Some(i) = self.timer(h, id) {
+            self.timers.at[i].period = period;
+            self.timers.at[i].cb = cb;
+            self.timers.at[i].due = due;
+            self.timers.at[i].seen = false;
+            result = max(1u64, id);
+            return 0;
+        }
+        if h == 0 && next == u64.MAX { return 8; }
+        let chosen = if h == 0 { next } else { id };
+        try self.timers.push_or_dispose(Timer { id: chosen, hwnd: h, cb: cb, period: period, due: due, seen: false }) else |e| return 8;
+        if h == 0 { next += 1; }
+        result = max(1u64, chosen);
+        return 0;
+    }
+
+    pub fn kill(inout self, h: u64, id: u64) -> bool {
+        let i = self.timer(h, id) ?? return false;
+        if let Some(t) = self.timers.remove(i) {
+            (move t).dispose();
+            return true;
+        }
+        return false;
+    }
+
+    pub fn status(inout self, inout windows: Windows, mask: u32, now: u64) -> u32 {
+        var bits = 0u32;
+        if self.posts.len() != 0 || self.quit {
+            bits |= 0x1080000 | self.fresh;
+            self.fresh &= ~mask;
+        }
+        if mask & 32 != 0 {
+            for i in 0usize..windows.items.len() {
+                let w = windows.items.at[i].info;
+                if w.tid == self.tid && w.wnd_proc != 0 && windows.items.at[i].paint.dirty() && windows.visible(w.hwnd) {
+                    bits |= 0x200000;
+                    if windows.items.at[i].paint.fresh {
+                        bits |= 32;
+                        windows.items.at[i].paint.fresh = false;
+                    }
+                }
+            }
+        }
+        if mask & 16 != 0 {
+            for i in 0usize..self.timers.len() {
+                if self.timers.at[i].due <= now {
+                    bits |= 0x100000;
+                    if !self.timers.at[i].seen {
+                        bits |= 16;
+                        self.timers.at[i].seen = true;
+                    }
+                }
+            }
+        }
+        return bits & ((mask << 16) | (mask & 65535));
+    }
+
+    pub fn peek(inout self, inout windows: Windows, f: Filter, now: u64, cursor: Point, inout out: Msg) -> bool {
+        let remove = f.flags & 1 != 0;
+        for i in 0usize..self.posts.len() {
+            let m = self.posts.as_slice()[i];
+            if m.code == 18 || (f.code(m.code) && f.window(m.hwnd, windows)) {
+                out = m;
+                if remove {
+                    let _ = self.posts.remove(i);
+                    if self.posts.len() == 0 && !self.quit { self.fresh = 0; }
+                }
+                return true;
+            }
+        }
+        if self.quit {
+            out = message(0, 18, self.exit_code as i64 as u64, 0);
+            if remove { self.quit = false; }
+            return true;
+        }
+        if f.code(15) {
+            for i in 0usize..windows.items.len() {
+                let w = windows.items.at[i].info;
+                if w.tid == self.tid && w.wnd_proc != 0 && windows.items.at[i].paint.dirty() && windows.visible(w.hwnd) && f.window(w.hwnd, windows) {
+                    let _ = self.status(inout windows, 32, now);
+                    out = message(w.hwnd, 15, 0, 0);
+                    out.pt = cursor;
+                    return true;
+                }
+            }
+        }
+        if f.code(275) {
+            for i in 0usize..self.timers.len() {
+                let h = self.timers.at[i].hwnd;
+                if self.timers.at[i].due <= now && (f.hwnd == 0 || f.hwnd == h || (f.hwnd == u64.MAX && h == 0)) {
+                    out = message(h, 275, self.timers.at[i].id, self.timers.at[i].cb);
+                    out.time = (now / 1000000) as u32;
+                    if remove {
+                        let period = self.timers.at[i].period;
+                        self.timers.at[i].due = saturating_add(now, period);
+                        self.timers.at[i].seen = false;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
+impl Queue {
+    pub fn timer_status(inout self, now: u64, mark: bool) -> u32 {
+        var bits = 0u32;
+        for i in 0usize..self.timers.len() {
+            if self.timers.at[i].due > now { continue; }
+            bits |= 0x100000;
+            if !self.timers.at[i].seen {
+                bits |= 16;
+                self.timers.at[i].seen = mark;
+            }
+        }
+        return bits;
+    }
+
+    pub fn due(inout self, filter: u64, now: u64, remove: bool, inout out: Msg) -> bool {
+        for i in 0usize..self.timers.len() {
+            let h = self.timers.at[i].hwnd;
+            if self.timers.at[i].due > now || (filter != 0 && filter != h && !(filter == u64.MAX && h == 0)) { continue; }
+            out = message(h, 275, self.timers.at[i].id, self.timers.at[i].cb);
+            out.time = (now / 1000000) as u32;
+            if remove {
+                let period = self.timers.at[i].period;
+                self.timers.at[i].due = saturating_add(now, period);
+                self.timers.at[i].seen = false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn retire_timers(inout self, h: u64, thread: bool) {
+        var i = self.timers.len();
+        while i > 0 {
+            i -= 1;
+            if thread || self.timers.at[i].hwnd == h {
+                if let Some(t) = self.timers.remove(i) { (move t).dispose(); }
+            }
+        }
+    }
+}

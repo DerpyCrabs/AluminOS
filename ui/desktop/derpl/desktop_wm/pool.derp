@@ -1,0 +1,107 @@
+import geometry.{ rect };
+import state.{ Desktop, DesktopOwner };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+
+// The lock protects list membership and all owner borrows. No pointer is a public identity.
+static HEAD: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+static LAST: AtomicU64 = AtomicU64.new(0u64);
+linear struct Entry { next: usize, owner: DesktopOwner }
+pub fn create(w: u32, h: u32, first: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    if w == 0 || h == 0 || w > 2147483647 || h > 2147483647 { return 0; }
+    return HEAD.with::[u64](|inout head| {
+            let last = LAST.load(Ordering.Relaxed);
+            if last == u64.MAX { return 0u64; }
+            let d = try Desktop.new(rect(0, 0, w, h), first) else |e| return 0u64;
+            let p = alloc_typed::[Entry](1usize);
+            if ptr_is_null(p as *mut u8) {
+                (move d).dispose();
+                return 0u64;
+            }
+            let id = last + 1;
+            trust(RawPtr) { *p = Entry { next: head, owner: DesktopOwner.new(id, move d) }; }
+            head = p as usize;
+            LAST.store(id, Ordering.Relaxed);
+            return id;
+        });
+}
+
+pub fn destroy(id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return HEAD.with::[bool](|inout head| {
+            var address = head;
+            var prev = 0usize;
+            while address != 0 {
+                let p = trust(RawPtr) { address as *mut Entry };
+                if trust(RawPtr) { (*p).owner.key() } == id {
+                    let item = trust(RawPtr) { move *p };
+                    let Entry { next, owner } = move item;
+                    if prev == 0 { head = next; } else { trust(RawPtr) {
+                            let prior = prev as *mut Entry;
+                            (*prior).next = next;
+                        }
+                    }
+                    free_typed::[Entry](p);
+                    (move owner).dispose();
+                    return true;
+                }
+                prev = address;
+                address = trust(RawPtr) { (*p).next };
+            }
+            return false;
+        });
+}
+
+pub fn locked[T](id: u64, failure: T, f: inout scoped fn(inout DesktopOwner) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return HEAD.with::[T](|inout head| {
+            var address = head;
+            while address != 0 {
+                let p = trust(RawPtr) { address as *mut Entry };
+                if trust(RawPtr) { (*p).owner.key() } == id { return trust(RawPtr) { f(inout (*p).owner) }; }
+                address = trust(RawPtr) { (*p).next };
+            }
+            return failure;
+        });
+}
+
+pub fn desktop[T](id: u64, failure: T, f: inout scoped fn(inout Desktop) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return locked::[T](id, failure, |inout owner| { return f(inout owner.desk); });
+}
+
+pub fn transaction(inout d: Desktop, edit: inout scoped fn(inout Desktop) -> bool can(Alloc)) -> bool can(Alloc) {
+    var next = try d.copy() else |e| return false;
+    if !edit(inout next) { (move next).dispose(); return false; }
+    d.commit(move next);
+    return true;
+}
+
+// Borrowed arrays are valid for one call only. The caller supplies live, disjoint storage.
+pub fn input[T](p: *T, n: usize) -> Option[Slice[T]] {
+    let a = p as usize;
+    let size = size_of::[T]();
+    if n != 0 && (a == 0 || a % align_of::[T]() != 0 || n > (isize.MAX as usize) / size || n > (usize.MAX - a) / size) { return None; }
+    return trust(RawPtr) { Some(slice_from_raw(p, n)) };
+}
+
+// Both entries stay pinned by the same lock. Only the desktop value changes.
+// The destination keeps its own key stream and launch rules.
+pub fn copy_desktop(source: u64, destination: u64) -> bool can(Alloc, LockLevel <= 1) {
+    if source == destination { return false; }
+    return HEAD.with::[bool](|inout head| {
+            var address = head;
+            var from = 0usize;
+            var to = 0usize;
+            while address != 0 {
+                let p = trust(RawPtr) { address as *mut Entry };
+                let key = trust(RawPtr) { (*p).owner.key() };
+                if key == source { from = address; }
+                if key == destination { to = address; }
+                address = trust(RawPtr) { (*p).next };
+            }
+            if from == 0 || to == 0 { return false; }
+            let a = trust(RawPtr) { from as *mut Entry };
+            let b = trust(RawPtr) { to as *mut Entry };
+            let next = try trust(RawPtr) { (*a).owner.desk.copy() } else |e| return false;
+            trust(RawPtr) { (*b).owner.desk.commit(move next); }
+            return true;
+        });
+}

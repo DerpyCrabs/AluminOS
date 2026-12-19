@@ -1,0 +1,50 @@
+import std.alloc.str.{ StrBuf };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight };
+import shell.lucide.{ Glyph };
+import shell.window_icon.{ tinted_symbol };
+import ui.theme.{ TEXT, MUTED, ACCENT, RAISED, HOVER, ERROR, ERROR_SOFT };
+import model.{ Model, Binding, EcoAction, SET_MIXER };
+import rune.slider.{ Slider };
+pub fn channel(f: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let muted = m.status.muted != 0;
+    let disabled = m.status.audio_avail == 0;
+    let level = m.status.volume as u64;
+    let name = if muted { "Unmute" } else { "Mute" };
+    let label = "Volume";
+    let toggle = if disabled { try m.target() } else { try m.bind(EcoAction { kind: SET_MIXER, arg0: if muted { 0u64 } else { 1u64 }, arg1: level, ..default }) };
+    let slider = if disabled { try m.target() } else { try m.register(Binding { target: try m.target(), action: EcoAction { kind: SET_MIXER, ..default }, slider: true, ..default }) };
+    let ui = m.interaction;
+    let scale = m.scale;
+    let hot = ui.hover == toggle.id() || ui.hover == slider.id();
+    let w = width - 56.0;
+    try f.begin_styled(UiStyle { width: width, dir: 1u8, align: 1u8, gap: 10.0, pad_x: 8.0, pad_y: 7.0,
+            radius: 8.0, bg_rgba: if hot { 0xffffff08u32 } else { 0u32 }, ..default });
+    let fill = ui.fade(toggle, RAISED, HOVER);
+    let button = UiStyle { width: 30.0, height: 30.0, radius: 7.0, align: 1u8, justify: 1u8, focus_rgba: Some(ACCENT),
+        bg_rgba: if muted { ERROR_SOFT } else if fill != 0u32 { fill } else { RAISED }, ..default };
+    if disabled { try f.disabled_button_begin(toggle, name, button); }
+    else { try f.toggle_begin(toggle, name, muted, button); }
+
+    let glyph = if muted { Glyph.VolumeOff } else { Glyph.Volume };
+    try tinted_symbol(f, glyph, 16.0, scale, if muted { ERROR } else { TEXT });
+    try f.end();
+    try f.begin_styled(UiStyle { width: w, gap: 2.0, ..default });
+    try f.begin_styled(UiStyle { width: w, dir: 1u8, align: 1u8, ..default });
+
+    try f.label_styled(if disabled { "No output device" } else { "Output" }, UiStyle { width: w - 45.0, fg_rgba: TEXT, font_size: 13.0,
+            font_weight: Some(FontWeight.Medium), line_height: 19.5, ..default });
+    try f.spacer(1.0);
+    var percent = StrBuf.new();
+    defer (move percent).dispose();
+    if disabled { percent.append("—"); } else { let _ = percent.push_u64(level); percent.append("%"); }
+    try f.label_styled(percent.as_slice(), UiStyle { font_size: 12.0, line_height: 17.4,
+            font_weight: Some(FontWeight.Medium), tabular_nums: true, fg_rgba: MUTED, ..default });
+    try f.end();
+    try f.slider(slider, label, Slider { value: level as f32, maximum: 100.0, step: 1.0, disabled: disabled,
+            thumb_size: 12.0, accent_rgba: Some(if muted { 0x497292ffu32 } else { ACCENT }), ..default },
+        UiStyle { width: w, height: 20.0, fg_rgba: if muted { 0x959597ffu32 } else { TEXT },
+            bg_rgba: if muted { 0x303035ffu32 } else { 0x414145ffu32 }, focus_rgba: Some(ACCENT), ..default });
+    try f.end();
+    return f.end();
+}

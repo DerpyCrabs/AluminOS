@@ -1,0 +1,8 @@
+import ports.{ PendingIo, rollback };
+
+// DL3102. A reservation cannot be returned twice.
+@max_stack(4096)
+fn twice(own io: PendingIo) can(LockLevel <= 2) {
+    rollback(move io);
+    rollback(move io);
+}

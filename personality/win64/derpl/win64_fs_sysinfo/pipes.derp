@@ -1,0 +1,121 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.alloc.str.{ StrBuf };
+import wire.{ WfsOutput, WfsResult, ok, fail };
+struct End { pid: u32, h: u64 }
+linear struct Pipe { id: u64, ends: Vec[End], data: StrBuf, start: usize }
+impl Pipe {
+    pub fn dispose(own self) can(Alloc) {
+        let Pipe { id: _, ends, data, start: _ } = move self;
+        (move ends).dispose();
+        (move data).dispose();
+    }
+    fn end(self, pid: u32, h: u64) -> Option[usize] {
+        let ends = self.ends.as_slice();
+        for i in 0usize..ends.len() {
+            if ends[i].pid == pid && ends[i].h == h { return Some(i); }
+        }
+        return None;
+    }
+    fn peer(self, h: u64) -> bool {
+        let ends = self.ends.as_slice();
+        for i in 0usize..ends.len() { if ends[i].h != h { return true; } }
+        return false;
+    }
+    fn read(inout self, h: u64, peek: bool, out: WfsOutput) -> WfsResult {
+        if h != self.id { return fail(5); }
+        let avail = self.data.len() - self.start;
+        if !peek && out.len != 0 && avail == 0 {
+            if self.peer(h) { return fail(997); }
+            return fail(109);
+        }
+        let n = if avail < out.len { avail } else { out.len };
+        var r = out.send(self.data.as_slice()[self.start..self.start + n]);
+        r.aux = avail as u64;
+        if r.error == 0 && !peek {
+            self.start += n;
+            if n == avail { self.data.clear(); self.start = 0; }
+        }
+        return r;
+    }
+    fn write(inout self, h: u64, data: Slice[u8]) -> WfsResult can(Alloc) {
+        if h == self.id { return fail(5); }
+        if !self.peer(h) { return fail(109); }
+        let avail = self.data.len() - self.start;
+        if self.start != 0 && self.start >= avail {
+            for j in 0usize..avail {
+                let byte = self.data.as_slice()[self.start + j];
+                let _ = self.data.set_byte(j, byte);
+            }
+            self.data.truncate(avail);
+            self.start = 0;
+        }
+        try self.data.reserve(data.len()) else |e| return fail(8);
+        self.data.append(data);
+        return ok(data.len() as u64);
+    }
+}
+pub linear struct Pipes { list: LinearVec[Pipe], next: u64 }
+impl Pipes {
+    pub fn new() -> Pipes { return Pipes { list: LinearVec::[Pipe].new(), next: 0x43000000 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Pipes { list, next: _ } = move self;
+        (move list).dispose();
+    }
+    pub fn create(inout self, pid: u32) -> WfsResult can(Alloc) {
+        let h = self.next;
+        if h >= 0x44000000 { return fail(8); }
+        var ends = Vec::[End].new();
+        try ends.reserve(2) else |e| { (move ends).dispose(); return fail(8); };
+        let _ = ends.push(End { pid: pid, h: h });
+        let _ = ends.push(End { pid: pid, h: h + 1 });
+        let pipe = Pipe { id: h, ends: move ends, data: StrBuf.new(), start: 0 };
+        try self.list.push_or_dispose(move pipe) else |e| return fail(8);
+        self.next += 2;
+        var r = ok(h); r.aux = h + 1; return r;
+    }
+    pub fn find(self, pid: u32, h: u64) -> Result[usize, u32] {
+        for i in 0usize..self.list.len() {
+            if self.list.at[i].id == (h & ~1u64) {
+                if let Some(_) = self.list.at[i].end(pid, h) { return Ok(i); }
+            }
+        }
+        return Err(6u32);
+    }
+    pub fn duplicate(inout self, pid: u32, h: u64, dest: u32) -> WfsResult can(Alloc) {
+        let i = try self.find(pid, h) else |e| return fail(e);
+        try self.list.at[i].ends.push(End { pid: dest, h: h }) else |e| return fail(8);
+        return ok(h);
+    }
+    pub fn read(inout self, pid: u32, h: u64, peek: bool, out: WfsOutput) -> WfsResult {
+        let i = try self.find(pid, h) else |e| return fail(e);
+        return self.list.at[i].read(h, peek, out);
+    }
+    pub fn write(inout self, pid: u32, h: u64, data: Slice[u8]) -> WfsResult can(Alloc) {
+        let i = try self.find(pid, h) else |e| return fail(e);
+        return self.list.at[i].write(h, data);
+    }
+    fn prune(inout self, i: usize) can(Alloc) {
+        if self.list.at[i].ends.len() == 0 {
+            if let Some(item) = self.list.swap_remove(i) { (move item).dispose(); }
+        }
+    }
+    pub fn close(inout self, pid: u32, h: u64) -> WfsResult can(Alloc) {
+        let i = try self.find(pid, h) else |e| return fail(e);
+        let j = self.list.at[i].end(pid, h);
+        if let Some(slot) = j { let _ = self.list.at[i].ends.swap_remove(slot); }
+        self.prune(i);
+        return ok(h);
+    }
+    pub fn retire(inout self, pid: u32) can(Alloc) {
+        var i = self.list.len();
+        while i != 0 {
+            i -= 1;
+            var j = self.list.at[i].ends.len();
+            while j != 0 {
+                j -= 1;
+                if self.list.at[i].ends.as_slice()[j].pid == pid { let _ = self.list.at[i].ends.swap_remove(j); }
+            }
+            self.prune(i);
+        }
+    }
+}

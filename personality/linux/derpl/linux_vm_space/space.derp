@@ -1,0 +1,632 @@
+import std.alloc.ordered.{ OrderedMap };
+import std.alloc.vec.{ Vec, LinearVec };
+import model.{ PAGE, HUGE, TOP, STACK, INITIAL, INVALID, NOMEM, BUSY, EXISTS, DENIED, FAULT, RANGE, OVERFLOW, SHARED, PRIVATE, FIXED, ANON, MAP_STACK, NOREPLACE, REGULAR, RO, IMMUTABLE, EMPTY_TMPFS, HEAP, EXEC_STACK, LAZY, PRESENT, ALIAS, DISCARDABLE, RELEASE, UNMAP, PROTECT, COMMIT, ZERO, FLUSH, COPY, COW, DISCARD, SHARE, RESERVE, EXTEND, PARK, LvmRun, LvmBounds, LvmMap, LvmEffect, aligned, down, rounded, access, piece, joins, effect };
+import fault.{ LvmFault, plan, READY, FILE };
+
+pub linear struct ReservationExtent { id: u64, base: u64, kind: u32 }
+impl ReservationExtent {
+    pub fn dispose(own self) {
+        let ReservationExtent { id: _, base: _, kind: _ } = move self;
+    }
+}
+
+// Sorted, disjoint runs. Splits keep the reservation identity and file displacement.
+fn lower(runs: Vec[LvmRun], addr: u64) -> usize {
+    var lo = 0usize;
+    var hi = runs.len();
+    while lo < hi {
+        let i = lo + (hi - lo) / 2;
+        if runs.at[i].end <= addr { lo = i + 1; } else { hi = i; }
+    }
+    return lo;
+}
+fn find_run(runs: Vec[LvmRun], addr: u64) -> Option[LvmRun] {
+    let a = try runs.get(lower(runs, addr));
+    if a.start > addr { return None; }
+    return Some(a);
+}
+fn put(inout runs: Vec[LvmRun], i: usize, a: LvmRun) -> Result[(), i64] can(Alloc) {
+    var j = runs.len();
+    try runs.push(a) else |e| return Err(NOMEM);
+    while j > i { let prev = runs.at[j - 1]; runs.at[j] = prev; j -= 1; }
+    runs.at[i] = a;
+    return Ok(());
+}
+fn cut(inout runs: Vec[LvmRun], addr: u64) -> Result[usize, i64] can(Alloc) {
+    let i = lower(runs, addr);
+    let r = match runs.get(i) { Some(a) => a, None => return Ok(i) };
+    if r.start >= addr { return Ok(i); }
+    try put(inout runs, i + 1, piece(r, addr, r.end));
+    runs.at[i] = piece(r, r.start, addr);
+    return Ok(i + 1);
+}
+fn compact(inout runs: Vec[LvmRun]) {
+    var n = 0usize;
+    for i in 0usize..runs.len() {
+        let r = runs.at[i];
+        if n > 0 && joins(runs.at[n - 1], r) {
+            runs.at[n - 1].end = r.end;
+            runs.at[n - 1].mapped_end = max(runs.at[n - 1].mapped_end, r.mapped_end);
+        } else { runs.at[n] = r; n += 1; }
+    }
+    runs.truncate(n);
+}
+
+fn less(a: u64, b: u64) -> bool { return a < b; }
+fn exchange(inout active: Vec[LvmRun], inout staged: Vec[LvmRun]) can(Alloc) {
+    let next = replace::[Vec[LvmRun]](inout staged, Vec::[LvmRun].new());
+    let old = replace::[Vec[LvmRun]](inout active, move next);
+    let empty = replace::[Vec[LvmRun]](inout staged, move old);
+    (move empty).dispose();
+}
+
+pub linear struct Space {
+    pub pid: u64, pub cpus: u64, bounds: LvmBounds,
+    current: u64, next_break: u64, pub pending: bool,
+    pub live: Vec[LvmRun], draft: Vec[LvmRun], pub effects: Vec[LvmEffect],
+    owned: LinearVec[ReservationExtent], prior_count: usize, detached: OrderedMap[u64, bool],
+    cached: Vec[LvmRun], next_cache: Vec[LvmRun], cache_dirty: bool,
+}
+impl Space {
+    pub fn new(pid: u64, b: LvmBounds, cpus: u64) -> Result[Space, i64] can(Alloc) {
+        ensure(b.low >= PAGE && b.low < b.high && b.high <= TOP && aligned(b.low) && aligned(b.high), INVALID);
+        ensure(b.heap <= b.limit && b.limit <= TOP && aligned(b.heap) && aligned(b.limit), INVALID);
+        ensure((b.heap == b.limit && b.heap_id == 0) || (b.heap >= PAGE && b.heap < b.limit && b.heap_id != 0), INVALID);
+        var s = Space { pid: pid, cpus: cpus, bounds: b, current: b.heap, next_break: b.heap,
+            pending: false, live: Vec::[LvmRun].new(), draft: Vec::[LvmRun].new(),
+            effects: Vec::[LvmEffect].new(), owned: LinearVec::[ReservationExtent].new(), prior_count: 0,
+            detached: OrderedMap::[u64, bool].new(less), cached: Vec::[LvmRun].new(), next_cache: Vec::[LvmRun].new(), cache_dirty: false };
+        errdefer (move s).dispose();
+        if b.heap_id != 0 { try s.acquire(b.heap_id, b.heap, HEAP); }
+        return Ok(move s);
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Space { pid: _, cpus: _, bounds: _, current: _, next_break: _, pending: _, live, draft, effects, owned, prior_count: _, detached, cached, next_cache, cache_dirty: _ } = move self;
+        (move detached).dispose(); (move cached).dispose(); (move next_cache).dispose();
+        (move live).dispose(); (move draft).dispose(); (move effects).dispose(); (move owned).dispose();
+    }
+    pub fn count(self) -> usize { return self.owned.len(); }
+    pub fn reservation(self, i: usize) -> u64 { return self.owned.at[i].id; }
+    pub fn lookup(self, addr: u64) -> Option[LvmRun] { return find_run(self.live, addr); }
+    pub fn brk_value(self) -> u64 { return self.current; }
+    fn acquire(inout self, id: u64, base: u64, kind: u32) -> Result[(), i64] can(Alloc) {
+        ensure(id != 0, INVALID);
+        for i in 0usize..self.owned.len() { ensure(self.owned.at[i].id != id, EXISTS); }
+        let owner = ReservationExtent { id: id, base: base, kind: kind };
+        try self.owned.push_or_dispose(move owner) else |e| return Err(NOMEM);
+        return Ok(());
+    }
+    fn emit(inout self, e: LvmEffect) -> Result[(), i64] can(Alloc) {
+        try self.effects.push(e) else |x| return Err(NOMEM);
+        return Ok(());
+    }
+    fn begin(inout self) -> Result[(), i64] can(Alloc) {
+        ensure(!self.pending, BUSY);
+        self.draft.clear(); self.effects.clear();
+        self.cache_dirty = false;
+        while let Some((id, v)) = self.detached.at_index(0) { let _ = self.detached.remove(id); }
+        try self.draft.extend_from_slice(self.live.as_slice()) else |e| return Err(NOMEM);
+        self.prior_count = self.owned.len();
+        self.next_break = self.current;
+        self.pending = true;
+        return Ok(());
+    }
+    fn seal(inout self) -> Result[(), i64] can(Alloc) {
+        compact(inout self.draft);
+        if self.detached.len() == 0 { return Ok(()); }
+        for i in 0usize..self.draft.len() {
+            let id = self.draft.at[i].id;
+            let _ = self.detached.remove(id);
+        }
+        for i in 0usize..self.prior_count {
+            let id = self.owned.at[i].id;
+            if let Some(v) = self.detached.get(id) {
+                let release = LvmEffect { op: RELEASE, id: id, kind: self.owned.at[i].kind, addr: self.owned.at[i].base, ..default };
+                try self.emit(release);
+            }
+        }
+        return Ok(());
+    }
+    pub fn edit(inout self, f: inout scoped fn(inout Space) -> Result[u64, i64] can(Alloc)) -> i64 can(Alloc) {
+        try self.begin() else |e| return e;
+        let v = try f(inout self) else |e| { let _ = self.finish(false); return e; };
+        try self.seal() else |e| { let _ = self.finish(false); return e; };
+        return v as i64;
+    }
+    pub fn finish(inout self, success: bool) -> i64 can(Alloc) {
+        if !self.pending { return INVALID; }
+        if success {
+            exchange(inout self.live, inout self.draft);
+            if self.cache_dirty { exchange(inout self.cached, inout self.next_cache); }
+            self.current = self.next_break;
+            if self.detached.len() != 0 {
+                var j = self.owned.len();
+                while j != 0 {
+                    j -= 1;
+                    let id = self.owned.at[j].id;
+                    if let Some(v) = self.detached.get(id) {
+                        if let Some(owner) = self.owned.swap_remove(j) { (move owner).dispose(); }
+                    }
+                }
+            }
+        } else {
+            while self.owned.len() > self.prior_count {
+                if let Some(owner) = self.owned.pop() { (move owner).dispose(); }
+            }
+        }
+        self.pending = false;
+        self.effects.clear();
+        return 0;
+    }
+    fn in_heap(self, lo: u64, hi: u64) -> bool {
+        return self.bounds.heap_id != 0 && lo < self.bounds.limit && hi > self.bounds.heap;
+    }
+    fn fits(self, addr: u64, n: u64) -> bool {
+        return addr >= self.bounds.low && addr < self.bounds.high && n <= self.bounds.high - addr;
+    }
+    fn vacant(self, addr: u64, n: u64) -> bool {
+        if !self.fits(addr, n) || self.in_heap(addr, addr + n) { return false; }
+        if let Some(a) = self.live.get(lower(self.live, addr)) { return a.start >= addr + n; }
+        return true;
+    }
+    fn choose(self, hint: u64, n: u64, huge: bool) -> Result[u64, i64] {
+        let start = down(hint, PAGE);
+        if self.vacant(start, n) { return Ok(start); }
+        var pos = self.bounds.low;
+        var step = if huge { HUGE } else { PAGE };
+        loop {
+            pos = down(pos + step - 1, step);
+            if !self.fits(pos, n) {
+                if step == PAGE { return Err(NOMEM); }
+                step = PAGE; pos = self.bounds.low; continue;
+            }
+            if self.in_heap(pos, pos + n) { pos = self.bounds.limit; continue; }
+            if let Some(a) = self.live.get(lower(self.live, pos)) {
+                if a.start < pos + n { pos = a.end; continue; }
+            }
+            return Ok(pos);
+        }
+    }
+    fn flush(inout self, a: LvmRun) -> Result[(), i64] can(Alloc) {
+        if a.writeback && a.state != LAZY && a.start < a.mapped_end {
+            try self.emit(effect(FLUSH, piece(a, a.start, min(a.end, a.mapped_end))));
+        }
+        return Ok(());
+    }
+    fn erase(inout self, lo: u64, hi: u64, flush: bool) -> Result[(), i64] can(Alloc) {
+        let first = try cut(inout self.draft, lo);
+        let last = try cut(inout self.draft, hi);
+        for i in first..last {
+            let r = self.draft.at[i];
+            if r.id != self.bounds.heap_id {
+                let _ = try self.detached.insert(r.id, true) else |e| return Err(NOMEM);
+            }
+            if flush { try self.flush(r); }
+            if r.kind != RO { try self.emit(effect(UNMAP, r)); }
+        }
+        if last > first {
+            for i in last..self.draft.len() {
+                let r = self.draft.at[i];
+                self.draft.at[i - (last - first)] = r;
+            }
+            let n = self.draft.len() - (last - first);
+            self.draft.truncate(n);
+        }
+        return Ok(());
+    }
+    fn insert(inout self, r: LvmRun) -> Result[(), i64] can(Alloc) {
+        let i = lower(self.draft, r.start);
+        return put(inout self.draft, i, r);
+    }
+    pub fn mmap(inout self, m: LvmMap) -> Result[u64, i64] can(Alloc) {
+        ensure(m.len != 0 && aligned(m.offset) && m.prot <= 7, INVALID);
+        let n = try rounded(m.len, NOMEM);
+        let mode = m.flags & 3;
+        ensure(mode == PRIVATE || mode == SHARED, INVALID);
+        let anon = (m.flags & ANON) != 0;
+        ensure(!anon || (m.flags & MAP_STACK) != 0 || (m.prot & 6) != 6, DENIED);
+        let fixed = (m.flags & (FIXED | NOREPLACE)) != 0;
+        ensure((anon && m.kind == 0) || (!anon && m.kind >= REGULAR && m.kind <= EMPTY_TMPFS && m.object != 0), INVALID);
+        ensure(anon || m.offset <= u64.MAX - n, OVERFLOW);
+        ensure(m.kind != IMMUTABLE || mode == PRIVATE, INVALID);
+        ensure(m.kind != RO || (m.prot == 1 && (m.flags & NOREPLACE) != 0), DENIED);
+        let huge = n >= HUGE && (m.flags & MAP_STACK) == 0;
+        if !fixed && anon && mode == PRIVATE && m.prot == 3 {
+            if let Some(base) = try self.reuse_cached(n, huge, m.flags) { return Ok(base); }
+        }
+        var addr = m.addr;
+        if fixed {
+            ensure(aligned(addr), INVALID);
+            ensure(self.fits(addr, n), NOMEM);
+            if (m.flags & NOREPLACE) != 0 { ensure(self.vacant(addr, n), EXISTS); }
+            ensure(!self.in_heap(addr, addr + n), NOMEM);
+        } else { addr = try self.choose(addr, n, huge); }
+        var r = LvmRun { start: addr, end: addr + n, base: addr, id: m.id, prot: m.prot, kind: m.kind,
+            flags: m.flags & (~(FIXED | NOREPLACE)), huge: huge, mapped_end: addr + m.len, ..default };
+        if !anon {
+            r.object = m.object; r.file_len = m.file_len; r.offset = m.offset;
+            r.writeback = mode == SHARED && (m.prot & 2) != 0;
+        }
+        var reuse = false;
+        if fixed {
+            if let Some(old) = self.lookup(addr) {
+                if old.id == m.id && old.kind != RO && m.kind != RO {
+                    var pos = addr;
+                    while pos < addr + n {
+                        let a = match self.lookup(pos) { Some(v) => v, None => return Err(INVALID) };
+                        ensure(a.id == old.id, INVALID);
+                        pos = a.end;
+                    }
+                    if old.state == ALIAS && old.kind == IMMUTABLE && m.kind == IMMUTABLE && m.object == old.object &&
+                    old.offset + (addr - old.start) == m.offset && addr + n <= old.end && m.prot != 0 {
+                        let j = try cut(inout self.draft, addr);
+                        let _ = try cut(inout self.draft, addr + n);
+                        r.base = old.base;
+                        r.huge = old.huge;
+                        r.state = if access(r.prot) == 3 { PRESENT } else { ALIAS };
+                        self.draft.at[j] = r;
+                        if r.state == PRESENT { try self.emit(effect(COW, r)); }
+                        else if access(old.prot) != access(r.prot) { try self.emit(effect(PROTECT, r)); }
+                        return Ok(addr);
+                    }
+                    reuse = true; r.base = old.base; r.huge = old.huge;
+                }
+            }
+            try self.erase(addr, addr + n, true);
+        }
+        try self.evict_conflicts(addr, addr + n);
+        if !reuse {
+            try self.acquire(m.id, addr, m.kind);
+            if m.kind != RO { try self.emit(effect(RESERVE, r)); }
+        }
+        let lazy_zero = n >= HUGE && (m.prot & 4) == 0 && ((anon && mode == PRIVATE) || (m.kind == EMPTY_TMPFS && mode == SHARED));
+        let lazy_file = m.kind == IMMUTABLE && (fixed || ((m.prot & 2) == 0 && m.offset < m.file_len));
+        if m.kind == RO { r.state = ALIAS; }
+        else if m.prot != 0 && !lazy_zero && !lazy_file {
+            r.state = PRESENT;
+            try self.emit(effect(if !anon && mode == SHARED { SHARE } else { COMMIT }, r));
+        }
+        try self.insert(r);
+        return Ok(addr);
+    }
+    pub fn unmap(inout self, addr: u64, len: u64) -> Result[u64, i64] can(Alloc) {
+        ensure(len != 0 && aligned(addr), INVALID);
+        let n = try rounded(len, INVALID);
+        ensure(addr <= u64.MAX - n, INVALID);
+        try self.erase(addr, addr + n, true);
+        return Ok(0);
+    }
+    pub fn protect(inout self, addr: u64, len: u64, p: u32) -> Result[u64, i64] can(Alloc) {
+        if len == 0 { return Ok(0); }
+        ensure(len <= u64.MAX - addr && p <= 7, INVALID);
+        let lo = down(addr, PAGE);
+        let hi = try rounded(addr + len, INVALID);
+        let first = try cut(inout self.draft, lo);
+        let last = try cut(inout self.draft, hi);
+        var pos = lo;
+        for i in first..last {
+            var r = self.draft.at[i];
+            ensure(r.start == pos, NOMEM);
+            pos = r.end;
+            ensure(r.kind != RO || p <= 1, DENIED);
+            if r.prot == p { continue; }
+            r.prot = p;
+            let shared = (r.flags & SHARED) != 0 && (r.flags & ANON) == 0;
+            if shared && (p & 2) != 0 { r.writeback = true; }
+            if r.kind != RO {
+                if r.state == ALIAS && access(p) == 3 {
+                    r.state = PRESENT;
+                    try self.emit(effect(COW, r));
+                } else if r.state != LAZY { try self.emit(effect(PROTECT, r)); }
+                else if p != 0 && r.kind != IMMUTABLE && !((r.flags & ANON) != 0 && access(p) == 3 && (p & 4) == 0) {
+                    r.state = PRESENT;
+                    try self.emit(effect(if shared { SHARE } else { COMMIT }, r));
+                }
+            }
+            self.draft.at[i] = r;
+        }
+        ensure(pos == hi, NOMEM);
+        return Ok(0);
+    }
+    pub fn advise(inout self, addr: u64, len: u64, advice: u32) -> Result[u64, i64] can(Alloc) {
+        if advice != 4 && advice != 8 && advice != 14 && advice != 15 { return Ok(0); }
+        ensure(aligned(addr), INVALID);
+        let n = try rounded(len, INVALID);
+        ensure(addr <= u64.MAX - n, INVALID);
+        let first = try cut(inout self.draft, addr);
+        let last = try cut(inout self.draft, addr + n);
+        for i in first..last {
+            var r = self.draft.at[i];
+            if advice == 14 || advice == 15 { r.huge = advice == 14 && (r.flags & MAP_STACK) == 0; }
+            else if (r.flags & ANON) != 0 && r.state != LAZY && access(r.prot) == 3 {
+                if advice == 8 {
+                    ensure((r.flags & PRIVATE) != 0, INVALID);
+                    r.state = DISCARDABLE;
+                    try self.emit(effect(DISCARD, r));
+                } else if r.end - r.start <= 2 * HUGE {
+                    r.state = PRESENT;
+                    try self.emit(effect(ZERO, r));
+                } else {
+                    r.state = LAZY;
+                    try self.emit(effect(UNMAP, r));
+                }
+            }
+            self.draft.at[i] = r;
+        }
+        return Ok(0);
+    }
+    pub fn sync(inout self, addr: u64, len: u64) -> Result[u64, i64] can(Alloc) {
+        ensure(aligned(addr) && addr <= u64.MAX - len, INVALID);
+        if len == 0 { return Ok(0); }
+        let end = try rounded(addr + len, INVALID);
+        for i in lower(self.live, addr)..self.live.len() {
+            let r = self.live.at[i];
+            if r.start >= end { break; }
+            try self.flush(piece(r, max(r.start, addr), min(r.end, end)));
+        }
+        return Ok(0);
+    }
+    pub fn fault(inout self, addr: u64, chunks: Slice[u64], pages: u64, inout out: LvmFault) -> Result[u64, i64] can(Alloc) {
+        out = LvmFault { ..default };
+        let r = match self.lookup(addr) { Some(a) => a, None => return Ok(0) };
+        let owned = try plan(r, addr, chunks, pages);
+        let f = (move owned).take();
+        if f.kind > READY {
+            let i = try cut(inout self.draft, f.addr);
+            let _ = try cut(inout self.draft, f.addr + f.len);
+            self.draft.at[i].state = if f.kind == FILE { ALIAS } else { PRESENT };
+        }
+        out = f;
+        return Ok(f.kind as u64);
+    }
+    pub fn remap(inout self, addr: u64, old: u64, size: u64, flags: u32, dest: u64, id: u64) -> Result[u64, i64] can(Alloc) {
+        let fixed = (flags & 2) != 0;
+        let movable = (flags & 1) != 0;
+        ensure(flags <= 3 && aligned(addr) && old != 0 && size != 0, INVALID);
+        ensure(!fixed || (movable && aligned(dest)), INVALID);
+        let before = try rounded(old, INVALID);
+        let n = try rounded(size, NOMEM);
+        ensure(addr <= u64.MAX - before, INVALID);
+        let end = addr + before;
+        let src = match self.lookup(addr) { Some(v) => v, None => return Err(FAULT) };
+        ensure(src.kind != HEAP && src.kind != RO && src.kind != EXEC_STACK, INVALID);
+        let anon = (src.flags & ANON) != 0;
+        let offset = if anon { 0u64 } else { src.offset + (addr - src.start) };
+        ensure(offset <= u64.MAX - n, OVERFLOW);
+        var pos = addr;
+        while pos < end {
+            let r = match self.lookup(pos) { Some(v) => v, None => return Err(FAULT) };
+            ensure(r.id == src.id && r.flags == src.flags && r.kind == src.kind && r.object == src.object && r.prot == src.prot, FAULT);
+            ensure(anon || r.offset + (pos - r.start) == offset + (pos - addr), FAULT);
+            pos = r.end;
+        }
+        if !fixed && n <= before {
+            if n < before { try self.erase(addr + n, end, true); }
+            return Ok(addr);
+        }
+        let grow = !fixed && self.vacant(end, n - before);
+        ensure(grow || movable, NOMEM);
+        let target = if grow { addr } else if fixed { dest } else { try self.choose(0, n, src.huge) };
+        ensure(self.fits(target, n) && !self.in_heap(target, target + n), NOMEM);
+        ensure(grow || target + n <= addr || target >= end, INVALID);
+        try self.evict_conflicts(target, target + n);
+        let shared = !anon && (src.flags & SHARED) != 0;
+        var tail = src;
+        tail.mapped_end = target + size;
+        if !grow {
+            try self.acquire(id, target, src.kind);
+            try self.erase(target, target + n, true);
+            tail.base = target; tail.id = id;
+            tail.start = target; tail.end = target + n; tail.offset = offset;
+            try self.emit(effect(RESERVE, tail));
+            let stop = addr + min(before, n);
+            pos = addr;
+            while pos < stop {
+                let r = match self.lookup(pos) { Some(v) => v, None => return Err(FAULT) };
+                var a = piece(r, pos, min(stop, r.end));
+                let next = a.end;
+                a.id = id; a.base = target; a.mapped_end = target + size;
+                a.start = target + (pos - addr); a.end = target + (next - addr);
+                if a.state != LAZY {
+                    var e = effect(if shared || a.state == ALIAS { SHARE } else { COPY }, a);
+                    e.source = pos; e.source_id = src.id;
+                    try self.emit(e);
+                }
+                try self.insert(a);
+                pos = next;
+            }
+            if n < before { try self.erase(addr + n, end, true); }
+            try self.erase(addr, stop, false);
+        } else {
+            for i in lower(self.draft, addr)..self.draft.len() {
+                if self.draft.at[i].start >= end { break; }
+                self.draft.at[i].mapped_end = target + size;
+            }
+        }
+        if n > before {
+            tail.start = target + before; tail.end = target + n;
+            if !anon { tail.offset = offset + before; }
+            if grow { try self.emit(effect(EXTEND, tail)); }
+            tail.state = LAZY;
+            if tail.prot != 0 && tail.kind != IMMUTABLE && !(anon && n >= HUGE && (tail.prot & 4) == 0 && (tail.flags & PRIVATE) != 0) {
+                tail.state = PRESENT;
+                try self.emit(effect(if shared { SHARE } else { COMMIT }, tail));
+            }
+            try self.insert(tail);
+        }
+        return Ok(target);
+    }
+    // The logical break is byte granular. Shrinking retains the committed high water mark.
+    pub fn brk(inout self, addr: u64) -> Result[u64, i64] can(Alloc) {
+        let b = self.bounds;
+        if addr == 0 || addr < b.heap || addr > b.limit || b.heap_id == 0 { return Ok(self.current); }
+        let end = min(b.limit, b.heap + down(addr - b.heap + HUGE - 1, HUGE));
+        var pos = b.heap;
+        while pos < end {
+            let i = lower(self.draft, pos);
+            var hi = end;
+            if let Some(r) = self.draft.get(i) {
+                if r.start <= pos { pos = r.end; continue; }
+                hi = min(hi, r.start);
+            }
+            let a = LvmRun { start: pos, end: hi, base: b.heap, id: b.heap_id, kind: HEAP,
+                mapped_end: hi, prot: 3, flags: PRIVATE | ANON, state: PRESENT, huge: true, ..default };
+            try self.emit(effect(COMMIT, a));
+            try self.insert(a);
+            pos = hi;
+        }
+        self.next_break = addr;
+        return Ok(addr);
+    }
+    pub fn stack(inout self, base: u64, id: u64, recycled: bool) -> Result[u64, i64] can(Alloc) {
+        ensure(aligned(base) && self.vacant(base, STACK), NOMEM);
+        try self.evict_conflicts(base, base + STACK);
+        try self.acquire(id, base, EXEC_STACK);
+        var r = LvmRun { start: base, end: base + STACK, base: base, id: id, kind: EXEC_STACK,
+            prot: 3, flags: PRIVATE | ANON | MAP_STACK, mapped_end: base + STACK, ..default };
+        if !recycled { try self.emit(effect(RESERVE, r)); }
+        r.end -= INITIAL;
+        try self.insert(r);
+        r.start = r.end; r.end += INITIAL; r.state = PRESENT;
+        try self.insert(r);
+        try self.emit(effect(if recycled { ZERO } else { COMMIT }, r));
+        return Ok(base);
+    }
+    pub fn recyclable(self, id: u64) -> Option[u64] {
+        if self.cpus == 0 || (self.cpus & (self.cpus - 1)) != 0 { return None; }
+        var seen = 0u32;
+        var base = 0u64;
+        for i in 0usize..self.live.len() {
+            let r = self.live.at[i];
+            if r.id != id { continue; }
+            if r.kind != EXEC_STACK || r.prot != 3 { return None; }
+            base = r.base;
+            if r.start == base && r.end == base + STACK - INITIAL && r.state == LAZY { seen |= 1; }
+            else if r.start == base + STACK - INITIAL && r.end == base + STACK && r.state == PRESENT { seen |= 2; }
+            else { return None; }
+        }
+        if seen != 3 { return None; }
+        return Some(base);
+    }
+
+    // Cached runs remain owned, but are absent from address lookups.
+    fn stage_cache(inout self) -> Result[(), i64] can(Alloc) {
+        if self.cache_dirty { return Ok(()); }
+        self.next_cache.clear();
+        try self.next_cache.extend_from_slice(self.cached.as_slice()) else |e| return Err(NOMEM);
+        self.cache_dirty = true;
+        return Ok(());
+    }
+    fn evict_conflicts(inout self, lo: u64, hi: u64) -> Result[(), i64] can(Alloc) {
+        if self.cached.is_empty() { return Ok(()); }
+        try self.stage_cache();
+        var i = 0usize;
+        var keep = 0usize;
+        while i < self.cached.len() {
+            let a = self.cached.at[i];
+            let first = i;
+            while i < self.cached.len() && self.cached.at[i].id == a.id { i += 1; }
+            if a.start < hi && self.cached.at[i - 1].end > lo {
+                let _ = try self.detached.insert(a.id, true) else |e| return Err(NOMEM);
+            } else {
+                for j in first..i { self.next_cache.at[keep] = self.cached.at[j]; keep += 1; }
+            }
+        }
+        self.next_cache.truncate(keep);
+        return Ok(());
+    }
+    pub fn drain(inout self) -> Result[u64, i64] can(Alloc) {
+        try self.evict_conflicts(0, TOP);
+        return Ok(0);
+    }
+    fn reuse_cached(inout self, n: u64, huge: bool, flags: u32) -> Result[Option[u64], i64] can(Alloc) {
+        var i = self.cached.len();
+        while i > 0 {
+            let last = i;
+            let tail = self.cached.at[i - 1];
+            while i > 0 && self.cached.at[i - 1].id == tail.id { i -= 1; }
+            if tail.end - tail.base != n || (n >= HUGE && !huge) { continue; }
+            try self.stage_cache();
+            for j in i..last {
+                var r = self.cached.at[j];
+                r.flags = flags; r.huge = huge;
+                if r.state == PRESENT { try self.emit(effect(ZERO, r)); }
+                try self.insert(r);
+            }
+            for j in last..self.cached.len() { self.next_cache.at[j - (last - i)] = self.cached.at[j]; }
+            self.next_cache.truncate(self.cached.len() - (last - i));
+            return Ok(Some(tail.base));
+        }
+        return Ok(None);
+    }
+    // Cache only intact anonymous reservations with writable committed pages.
+    pub fn unmap_budget(inout self, addr: u64, len: u64, total: u64, free: u64) -> Result[u64, i64] can(Alloc) {
+        ensure(len != 0 && aligned(addr), INVALID);
+        let n = try rounded(len, INVALID);
+        if n > 128 * 1024 * 1024 || !self.fits(addr, n) { return self.unmap(addr, len); }
+        let first = lower(self.live, addr);
+        let last = lower(self.live, addr + n);
+        let a = match self.live.get(first) { Some(v) => v, None => return self.unmap(addr, len) };
+        if a.base != addr || a.mapped_end > addr + n || (n >= HUGE && (!a.huge || addr % HUGE != 0)) { return self.unmap(addr, len); }
+        var pos = addr;
+        var bytes = 0u64;
+        for i in first..last {
+            let r = self.live.at[i];
+            if r.start != pos || r.id != a.id || r.kind != 0 || (r.flags & PRIVATE) == 0 ||
+            r.prot != 3 || (r.state != LAZY && r.state != PRESENT) { return self.unmap(addr, len); }
+            if r.state == PRESENT { bytes += r.end - r.start; }
+            pos = r.end;
+        }
+        if pos != addr + n || bytes == 0 || (n < HUGE && bytes != n) || free <= bytes || free - bytes <= total / 4 {
+            return self.unmap(addr, len);
+        }
+        for i in last..self.live.len() { if self.live.at[i].id == a.id { return self.unmap(addr, len); } }
+        try self.stage_cache();
+        for i in first..last {
+            let r = self.live.at[i];
+            try self.next_cache.push(r) else |e| return Err(NOMEM);
+        }
+        var e = effect(PARK, a);
+        e.len = n; e.bytes = bytes;
+        try self.emit(e);
+        for i in last..self.live.len() { self.draft.at[i - (last - first)] = self.live.at[i]; }
+        self.draft.truncate(self.live.len() - (last - first));
+        return Ok(0);
+    }
+
+    // The host checks dirty bits before reporting the outcome of deferred reclamation.
+    pub fn reclaim(inout self, addr: u64, len: u64, dirty: bool) -> Result[u64, i64] can(Alloc) {
+        ensure(aligned(addr) && aligned(len) && len > 0 && addr <= u64.MAX - len, INVALID);
+        let first = try cut(inout self.draft, addr);
+        let last = try cut(inout self.draft, addr + len);
+        var pos = addr;
+        for i in first..last {
+            var a = self.draft.at[i];
+            ensure(a.start == pos && a.state == DISCARDABLE, INVALID);
+            pos = a.end;
+            a.state = if dirty { PRESENT } else { LAZY };
+            if !dirty { try self.emit(effect(UNMAP, a)); }
+            self.draft.at[i] = a;
+        }
+        ensure(pos == addr + len, INVALID);
+        return Ok(0);
+    }
+    pub fn stack_bounds(self, sp: u64, fallback: u64, out: MutSlice[u64]) -> i64 {
+        if out.len() < 2 { return RANGE; }
+        let probe = sp - min(sp, 16u64);
+        if let Some(r) = self.lookup(probe) {
+            var end = r.end;
+            for i in lower(self.live, r.end)..self.live.len() {
+                let b = self.live.at[i];
+                if b.id != r.id || b.start != end { break; }
+                end = b.end;
+            }
+            if end - r.base <= 32 * 1024 * 1024 {
+                out[0] = r.base; out[1] = end; return 0;
+            }
+        }
+        out[0] = sp - min(sp, fallback);
+        out[1] = min(sp, u64.MAX - PAGE) + PAGE;
+        return 0;
+    }
+}

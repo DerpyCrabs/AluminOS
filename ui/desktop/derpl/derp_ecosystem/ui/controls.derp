@@ -1,0 +1,282 @@
+// Shared Rune composition for DerpUI controls. No dependency on session
+// services or compositor input. The caller supplies stable Rune targets.
+import std.core.registration.{ Target };
+import rune.{ Frame, UiStyle, UiError, SelectMenu };
+import rune.scene.{ ByteRange, Edges, Size, FontWeight, Point, ShadowSpec, ColorRgba };
+import ui.theme.{ ERROR, BG, ACCENT, ACCENT_INK, EDGE, CONTROL_RADIUS, HOVER, TEXT, MUTED, RAISED, LINE, PANEL, INSET, ITEM_RADIUS, SURFACE_RADIUS };
+import ui.motion.{ Interaction, blend, ease };
+
+// The outer stroke sits outside the CSS padding.
+pub const POPUP_PAD: f32 = INSET + 1.0;
+pub fn popup(width: f32, limit: f32, stroke: f32) -> UiStyle {
+    return UiStyle { width: width, max_height: Some(limit), scrollbar_rgba: Some(0x89898bffu32),
+        pad_y: POPUP_PAD, pad_x: POPUP_PAD, radius: SURFACE_RADIUS, border_width: stroke,
+        border_rgba: LINE, bg_rgba: PANEL, ..default };
+}
+
+// src/desktop-chrome.css service-action, including the keyboard-only
+// inset ring. The accessible name is independent of the visible caption.
+pub fn item_begin(f: Frame, t: Target, name: Slice[u8], width: f32, fill: u32, checked: Option[bool])
+-> Result[(), UiError] can(Alloc, Ffi) {
+    return service_item_begin(f, t, name, width, fill, checked, false);
+}
+pub fn service_item_begin(f: Frame, t: Target, name: Slice[u8], width: f32, fill: u32, checked: Option[bool], disabled: bool)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { dir: 1u8, align: 1u8, width: width, height: 34.0, pad_x: 10.0, gap: 8.0,
+        bg_rgba: fill, focus_width: 1.0, focus_rgba: Some(ACCENT), radius: ITEM_RADIUS, ..default };
+    if disabled { return f.disabled_button_begin(t, name, style); }
+    if let Some(active) = checked { return f.toggle_begin(t, name, active, style); }
+    return f.button_begin(t, name, style);
+}
+
+pub fn item_label(f: Frame, text: Slice[u8], available: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(text, UiStyle { width: available, ellipsis: true, fg_rgba: TEXT,
+            font_size: 13.0, line_height: 18.0, ..default });
+}
+
+pub fn keycap(f: Frame, code: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: 28.0, height: 22.0, radius: 4.0, align: 1u8,
+            justify: 1u8, bg_rgba: RAISED, ..default });
+    try f.label_styled(code, UiStyle { font_size: 11.0, line_height: 14.0,
+            font_weight: Some(FontWeight.Medium), fg_rgba: MUTED, ..default });
+    return f.end();
+}
+
+// src/style.css .switch-track and its desktop chrome override. State belongs
+// to the control, so independent rows can reverse halfway through a transition.
+const SWITCH_NS: u64 = 150_000_000u64;
+pub struct SwitchTrack {
+    checked: Option[bool] = None, progress: f32 = 0.0, from: f32 = 0.0, start: u64 = 0u64,
+}
+impl SwitchTrack {
+    pub fn new() -> SwitchTrack { return SwitchTrack { ..default }; }
+    pub fn sample(inout self, on: bool, now: u64, reduced: bool, inout animating: bool) -> f32 {
+        let goal: f32 = if on { 1.0 } else { 0.0 };
+        if self.checked != Some(on) {
+            if self.checked == None { self.progress = goal; }
+            self.start = now;
+            self.from = self.progress;
+            self.checked = Some(on);
+        }
+        let elapsed = now - self.start;
+        if reduced || elapsed >= SWITCH_NS || self.from == goal {
+            self.progress = goal;
+            self.from = goal;
+        } else {
+            self.progress = self.from + (goal - self.from) * ease(elapsed, SWITCH_NS);
+            animating = true;
+        }
+        return self.progress;
+    }
+    pub fn draw(inout self, f: Frame, on: bool, now: u64, reduced: bool, inout animating: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = self.sample(on, now, reduced, inout animating);
+        try f.begin_styled(UiStyle { width: 34.0, height: 20.0, radius: 10.0,
+                padding: Some(Edges { left: 3.0 + 14.0 * k, top: 3.0, right: 3.0, bottom: 3.0 }),
+                border_width: 1.0, border_rgba: blend(EDGE, ACCENT, k),
+                bg_rgba: blend(HOVER, 0x4a769fffu32, k), ..default });
+        try f.begin_styled(UiStyle { width: 14.0, height: 14.0, radius: 7.0,
+                shadow: Some(ShadowSpec { offset: Point { x: 0.0, y: 1.0 }, blur: 2.0, spread: 0.0,
+                    inset: false, color: ColorRgba.from_srgb(0x00000059u32) }),
+                bg_rgba: blend(0xd8dde3ffu32, ACCENT_INK, k), ..default });
+        try f.end();
+        return f.end();
+    }
+}
+
+// .device-row and .weather-now share this copy block. The title occupies
+// one line. The web view rounds the 12px × 1.35 secondary line up to 17px.
+pub fn detail(f: Frame, width: f32, title: Slice[u8], subtitle: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bound = if width > 0.0 { Some(width) } else { None };
+    try f.begin_styled(UiStyle { width: width, flex_grow: if width > 0.0 { 0.0 } else { 1.0 }, gap: 4.0, ..default });
+    try f.label_styled(title, UiStyle { font_size: 14.0, font_weight: Some(FontWeight.SemiBold),
+            max_width: bound, ellipsis: true, line_height: 21.0, fg_rgba: TEXT, ..default });
+    if subtitle.len() != 0usize {
+        try f.label_styled(subtitle, UiStyle { font_size: 12.0, line_height: 17.0,
+                max_width: bound, ellipsis: true, fg_rgba: MUTED, ..default });
+    }
+    return f.end();
+}
+pub fn device_begin(f: Frame, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.begin_styled(UiStyle { width: width, dir: 1u8, align: 1u8, pad_y: 8.0, pad_x: 8.0, gap: 8.0, ..default });
+}
+pub fn status(f: Frame, width: f32, message: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.status_styled(message, UiStyle { width: width, font_size: 12.0, line_height: 18.0,
+            pad_x: 8.0, pad_y: 8.0, fg_rgba: MUTED, ..default });
+}
+
+pub fn compact_action(f: Frame, t: Target, name: Slice[u8], caption: Slice[u8], fill: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.button_begin(t, name, UiStyle { pad_y: 8.0, pad_x: 12.0, radius: 6.0,
+            focus_width: 1.0, focus_rgba: Some(ACCENT), bg_rgba: if fill == 0u32 { RAISED } else { fill }, ..default });
+    try f.label_styled(caption, UiStyle { font_size: 14.0, line_height: 21.0, fg_rgba: TEXT, ..default });
+    return f.end();
+}
+
+// DerpEcosystem service-title and service-action. The caller supplies
+// the leading icon so this layer stays independent of the shell icon set.
+pub fn service_title_begin(f: Frame, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return service_header(f, width, 21.0);
+}
+pub fn service_header(f: Frame, width: f32, line: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.begin_styled(UiStyle { width: width, height: line + 18.0, dir: 1u8, align: 1u8, gap: 8.0,
+            padding: Some(Edges { left: 8.0, right: 8.0, top: 8.0, bottom: 10.0 }), ..default });
+}
+pub fn service_heading(f: Frame, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(title, UiStyle { font_size: 14.0, line_height: 21.0,
+            font_weight: Some(FontWeight.SemiBold), fg_rgba: TEXT, ..default });
+}
+pub fn service_title_end(f: Frame, title: Slice[u8], state: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try service_heading(f, title);
+    if state.len() > 0usize {
+        try f.spacer(1.0);
+        try f.label_styled(state, UiStyle { font_size: 12.0, line_height: 18.0, fg_rgba: MUTED, ..default });
+    }
+    return f.end();
+}
+pub fn inline_message(f: Frame, width: f32, message: Slice[u8], ink: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    // Snap the shorter alert line box to half pixels before fitting the popup.
+    // <small> in service menus inherits 5/6 of the 14px body font.
+    return f.status_styled(message, UiStyle { width: width, font_size: if ink == MUTED { 14.0 * 5.0 / 6.0 } else { 12.0 }, line_height: if ink == ERROR { 16.5 } else { 18.0 },
+            pad_x: 8.0, pad_y: 8.0, fg_rgba: ink, ..default });
+}
+
+pub fn service_line(f: Frame, width: f32, name: Slice[u8], value: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, height: 34.0, dir: 1u8, padding: Some(Edges { left: 8.0, right: 8.0, top: 1.0, bottom: 0.0 }), align: 1u8, ..default });
+    try f.label_styled(name, UiStyle { font_size: 13.0, line_height: 18.0, fg_rgba: TEXT, ..default });
+    try f.spacer(1.0);
+    try f.label_styled(value, UiStyle { font_size: 12.0, line_height: 18.0, max_width: Some(width - 100.0),
+            ellipsis: true, tabular_nums: true, fg_rgba: MUTED, ..default });
+    return f.end();
+}
+pub fn password_field(f: Frame, t: Target, width: f32, name: Slice[u8], value: Slice[u8], disabled: bool, scale: f32)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, gap: 6.0, ..default });
+    try f.label_styled(name, UiStyle { font_size: 12.0, line_height: 18.5,
+            font_weight: Some(FontWeight.Medium), fg_rgba: MUTED, ..default });
+    try f.password_input(t, name, value, disabled, UiStyle { width: width, height: 35.0, pad_x: 11.0, pad_y: 8.0,
+            border_width: 1.0 / scale, border_rgba: 0xffffff1fu32, radius: ITEM_RADIUS, focus_width: 1.0 / scale,
+            focus_rgba: Some(ACCENT), font_size: 13.0, line_height: 19.0, bg_rgba: BG, fg_rgba: TEXT, ..default });
+    return f.end();
+}
+pub fn service_submit_begin(f: Frame, t: Target, width: f32, name: Slice[u8], disabled: bool, hot: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { width: width, height: 34.0, dir: 1u8, align: 1u8, justify: 1u8, gap: 7.0, radius: ITEM_RADIUS,
+        focus_width: 1.0, focus_rgba: Some(TEXT), bg_rgba: if disabled { 0x68b9ff80u32 } else if hot { 0x71caffffu32 } else { ACCENT }, ..default };
+    if disabled { return f.disabled_button_begin(t, name, style); }
+    return f.button_begin(t, name, style);
+}
+
+pub fn tool_begin(f: Frame, t: Target, name: Slice[u8], width: f32, fill: u32, checked: Option[bool], disabled: bool)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { dir: 1u8, align: 1u8, justify: 1u8, width: width, height: 30.0, gap: 6.0,
+        bg_rgba: fill, focus_width: 1.0, focus_rgba: Some(ACCENT), radius: ITEM_RADIUS, ..default };
+    if disabled { return f.disabled_button_begin(t, name, style); }
+    if let Some(active) = checked { return f.toggle_begin(t, name, active, style); }
+    return f.button_begin(t, name, style);
+}
+
+// Shared portal permission layout. Close with scroll_end and end.
+pub fn permission_inner(size: Size) -> f32 {
+    return (if size.width >= 388.0 { 364.0 } else { size.width - 24.0 }) - 42.0;
+}
+pub fn permission_begin(f: Frame, scroll: Target, title: Slice[u8], size: Size, inner: f32, gap: f32)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    ensure(inner > 48.0 && size.height > 64.0, UiError.Invalid);
+    let width = inner + 42.0;
+    try f.named_begin(title, UiStyle { width: size.width, height: size.height, align: 1u8, justify: 1u8, ..default });
+    try f.scroll_begin(scroll, UiStyle { width: width, max_height: Some(size.height - 24.0),
+            pad_x: 21.0, pad_y: 21.0, gap: gap, bg_rgba: PANEL, border_width: 1.0, border_rgba: LINE, radius: 12.0,
+            scrollbar_rgba: Some(0xffffff42u32),
+            shadow: Some(ShadowSpec { offset: Point { x: 0.0, y: 9.0 }, blur: 26.0, spread: 0.0, inset: false,
+                color: ColorRgba.from_srgb(0x00000044u32) }), ..default });
+    try f.label_styled(title, UiStyle { width: inner, font_size: 14.0, font_weight: Some(FontWeight.SemiBold), line_height: 20.0, fg_rgba: TEXT, ..default });
+    return Ok(());
+}
+
+// DerpUI preference buttons. A zero width fits the label and padding.
+pub fn preference_button(f: Frame, target: Target, caption: Slice[u8], width: f32, primary: bool, fill: u32)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    try f.button_begin(target, caption, UiStyle { width: width, height: 34.0, pad_x: 14.0,
+            align: 1u8, justify: 1u8, radius: 7.0, focus_width: 1.0, focus_rgba: Some(ACCENT),
+            bg_rgba: if fill != 0u32 { fill } else if primary { ACCENT } else { RAISED },
+            border_width: 1.0, border_rgba: if primary { LINE } else { 0xffffff29u32 }, ..default });
+    try f.label_styled(caption, UiStyle { font_size: 13.0, line_height: 20.0, ellipsis: true,
+            fg_rgba: if primary { ACCENT_INK } else { TEXT },
+            font_weight: Some(if primary { FontWeight.SemiBold } else { FontWeight.Medium }), ..default });
+    return f.end();
+}
+
+pub fn preference_check_begin(f: Frame, target: Target, label: Slice[u8], width: f32, checked: bool)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    try f.toggle_begin(target, label, checked, UiStyle { dir: 1u8, align: 1u8, gap: 8.0, width: width,
+            focus_width: 1.0, focus_rgba: Some(ACCENT), ..default });
+    return f.begin_styled(UiStyle { width: 18.0, height: 18.0, radius: 4.0, align: 1u8, justify: 1u8,
+            bg_rgba: if checked { 0x4a78a3ffu32 } else { BG },
+            border_width: if checked { 0.0 } else { 1.0 }, border_rgba: EDGE, ..default });
+}
+
+// Inline preference editor used by permission rows. Keep the label visible
+// and use it as the accessible name of the controlled input.
+pub fn preference_text(f: Frame, t: Target, width: f32, label: Slice[u8], value: Slice[u8], limit: usize)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    let field = if width * 0.55 < 124.0 { width * 0.55 } else { 124.0 };
+    try f.begin_styled(UiStyle { width: width, dir: 1u8, align: 1u8, gap: 8.0, ..default });
+    try f.label_styled(label, UiStyle { width: width - field - 8.0, font_size: 13.0, line_height: 20.0, fg_rgba: TEXT, ..default });
+    try f.named_input(t, label, value, "", Some(limit), UiStyle { width: field, height: 34.0, pad_x: 11.0, pad_y: 7.0,
+            border_width: 1.0, border_rgba: EDGE, radius: ITEM_RADIUS, focus_width: 1.0, focus_rgba: Some(ACCENT),
+            shadow_on_focus: true, shadow: Some(ShadowSpec { offset: Point { x: 0.0, y: 0.0 }, blur: 0.0, spread: 2.0,
+                inset: false, color: ColorRgba.from_srgb(0x68b9ff29u32) }),
+            font_size: 13.0, line_height: 20.0, bg_rgba: BG, fg_rgba: TEXT, ..default });
+    return f.end();
+}
+
+// src/desktop-select.css. Reuse Rune's listbox focus, scrolling, dismissal
+// and option IDs across device, access and screen selection dialogs.
+pub fn desktop_select(f: Frame, t: Target, name: Slice[u8], selected: Option[usize], open: bool,
+    text: Slice[u8], options: Slice[ByteRange], width: f32, ui: Interaction, weight: FontWeight) -> Result[(), UiError] can(Alloc, Ffi) {
+    let menu = SelectMenu {
+        popup: UiStyle { bg_rgba: RAISED, border_rgba: LINE, border_width: 1.0, radius: ITEM_RADIUS,
+            pad_x: 5.0, pad_y: 5.0, max_height: Some(280.0),
+            shadow: Some(ShadowSpec { offset: Point { x: 0.0, y: 6.0 }, blur: 20.0,
+                    spread: 0.0, inset: false, color: ColorRgba.from_srgb(0x00000055u32) }), ..default },
+        row: UiStyle { pad_x: 10.0, pad_y: 7.0, gap: 8.0, radius: CONTROL_RADIUS,
+            font_size: 13.0, line_height: 20.0, font_weight: Some(FontWeight.Regular), fg_rgba: TEXT, ..default },
+        selected_bg: 0x68b9ff29u32, selected_fg: ACCENT, align_current: true, gap: 4.0 };
+    return f.select_ranges(t, name, selected, open, text, options,
+        UiStyle { width: width, height: 34.0, bg_rgba: if open { HOVER } else { ui.fade(t, BG, HOVER) },
+            radius: CONTROL_RADIUS, border_rgba: LINE, border_width: 1.0, pad_x: 11.0, fg_rgba: TEXT,
+            font_size: 13.0, font_weight: Some(weight), focus_width: 1.0, focus_rgba: Some(ACCENT), ..default }, Some(menu));
+}
+
+// DerpUI Meter. Missing data has its own animation and reduced-motion state.
+import ui.motion.{ ease };
+import std.alloc.str.{ StrBuf };
+pub fn service_meter(f: Frame, width: f32, label: Slice[u8], value: Option[u64], now: u64, reduced: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    if let Some(percent) = value { let _ = text.push_u64(percent); text.append("%"); }
+    else { text.append("Unavailable"); }
+    return service_meter_value(f, width, label, match value { Some(v) => Some(v as f32), None => None }, text.as_slice(), now, reduced);
+}
+
+pub fn service_meter_value(f: Frame, width: f32, label: Slice[u8], value: Option[f32], text: Slice[u8], now: u64, reduced: bool)
+-> Result[(), UiError] can(Alloc, Ffi) {
+    let amount = value ?? 0.0;
+    let color = if amount >= 90.0 { ERROR } else if amount >= 80.0 { 0xebb875ffu32 } else { MUTED };
+    try f.begin_styled(UiStyle { width: width, height: 48.0, pad_x: 8.0, ..default });
+    let track = width - 16.0;
+    try f.begin_styled(UiStyle { width: track, height: 34.5, dir: 1u8, align: 1u8, padding: Some(Edges { top: 0.5, bottom: 0.0, left: 0.0, right: 0.0 }), ..default });
+    try f.label_styled(label, UiStyle { font_size: 13.0, line_height: 19.5, fg_rgba: TEXT, ..default });
+    try f.spacer(1.0);
+    try f.label_styled(text, UiStyle { font_size: 11.0, line_height: 16.5, fg_rgba: color, tabular_nums: true, ..default });
+    try f.end();
+    try f.begin_styled(UiStyle { width: track, height: 6.0, radius: 3.0, bg_rgba: RAISED, clip: true, ..default });
+    let running = value == None && !reduced;
+    let ratio: f32 = if running { 0.36 } else if value == None || amount > 100.0 { 1.0 } else { amount / 100.0 };
+    if ratio > 0.0 {
+        let x = if running { track * ratio * (4.1 as f32 * ease(now % 1200000000u64, 1200000000u64) - 1.1) } else { 0.0 };
+        let fill = if value == None && reduced { 0x8bb8df73u32 } else if amount >= 80.0 { color } else { 0x8bb8dfffu32 };
+        try f.begin_styled(UiStyle { width: track * ratio, height: 6.0, radius: 3.0, bg_rgba: fill, absolute: Some(Point { x: x, y: 0.0 }), ..default });
+        try f.end();
+    }
+    try f.end();
+    return f.end();
+}

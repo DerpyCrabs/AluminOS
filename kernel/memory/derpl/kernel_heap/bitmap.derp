@@ -1,0 +1,188 @@
+import geometry.{ PAGE, UNIT, LIMIT, align_up, region_ok };
+
+// Each pool starts with the slab bits and magazines. Append page extents
+// in publication order. The footer permits newest-first traversal.
+pub const CACHE: usize = 9216usize;
+pub const BOOT: usize = 11264usize;
+pub const FIXED: usize = 35845usize;
+pub const PERMANENT: usize = 0usize;
+pub const DEMAND: usize = 1usize;
+pub const RETIRED: usize = 2usize;
+
+pub struct Chunk {
+    pub at: usize = 0,
+    pub base: usize = 0,
+    pub bytes: usize = 0,
+    pub used: usize = 0,
+    pub mode: usize = 0,
+    pub words: usize = 0,
+}
+
+// A header of four words, three bitmaps, then the descriptor offset.
+// Every page contains exactly four complete 64-bit bitmap words.
+pub fn footprint(bytes: usize) -> usize
+ensures(result == 0usize || (bytes > 0usize && bytes <= LIMIT && result == 5usize + 3usize * (bytes / 1024usize))) {
+    if bytes == 0usize || bytes > LIMIT || bytes % PAGE != 0usize { return 0usize; }
+    return 5usize + 3usize * (bytes / 1024usize);
+}
+
+pub fn install(m: MutSlice[usize], at: usize, base: usize, bytes: usize, mode: usize) -> usize
+ensures(result == 0usize || (result > at && result <= m.len() && result - at == 5usize + 3usize * (bytes / 1024usize))) {
+    let n = footprint(bytes);
+    if n == 0usize || at > m.len() || n > m.len() - at { return 0usize; }
+    let end = at + n;
+    m[at] = base;
+    m[at + 1usize] = bytes;
+    m[at + 2usize] = 0usize;
+    m[at + 3usize] = mode;
+    for i in at + 4usize..end - 1usize { m[i] = 0usize; }
+    m[end - 1usize] = at;
+    return end;
+}
+
+pub fn read_chunk(m: Slice[usize], end: usize) -> Chunk
+ensures(result.base == 0usize || (result.base % PAGE == 0usize && result.at >= BOOT && result.at < end && end <= m.len() && result.bytes > 0usize &&
+    result.bytes <= LIMIT && result.used <= result.bytes && result.words == result.bytes / 1024usize &&
+    result.at + 5usize + 3usize * result.words == end && result.base <= usize.MAX - result.bytes)) {
+    let bad = Chunk { ..default };
+    if end > m.len() || end < FIXED { return bad; }
+    let at = m[end - 1usize];
+    if at < BOOT || at > end - 5usize { return bad; }
+    let base = m[at];
+    let bytes = m[at + 1usize];
+    let used = m[at + 2usize];
+    let mode = m[at + 3usize];
+    if !region_ok(base, bytes) || footprint(bytes) != end - at || used > bytes || used % UNIT != 0usize ||
+    mode > RETIRED || (mode == RETIRED && used != 0usize) { return bad; }
+    return Chunk { at: at, base: base, bytes: bytes, used: used, mode: mode, words: bytes / 1024usize };
+}
+
+fn next_bit(m: Slice[usize], start: usize, stop: usize, occupied: bool) -> usize
+requires(start <= stop && stop <= 268435456usize && m.len() <= 4194304usize && stop <= m.len() * 64usize)
+ensures(result >= start && result <= stop) {
+    var p = start;
+    while p < stop invariant(p >= start && p <= stop) decreases(stop - p) {
+        let w = m[p / 64usize];
+        let bits = (if occupied { w } else { ~w }) & (usize.MAX << (p % 64usize));
+        if bits != 0usize {
+            let at = p / 64usize * 64usize + trailing_zeros(bits) as usize;
+            if at >= p && at < stop { return at; }
+            return stop;
+        }
+        let next = p + (64usize - p % 64usize);
+        if next >= stop { return stop; }
+        p = next;
+    }
+    return stop;
+}
+
+// Splitting consumes only the aligned subrange. Clearing a run joins
+// neighbors on both sides, including runs crossing bitmap word boundaries.
+pub fn find(m: Slice[usize], r: Chunk, bytes: usize, alignment: usize) -> usize
+ensures(result == 0usize || (result >= r.base && result - r.base <= r.bytes - bytes &&
+    bytes <= r.bytes && (result & (alignment - 1usize)) == 0usize)) {
+    if bytes == 0usize || bytes % UNIT != 0usize || bytes > r.bytes || r.bytes > LIMIT || r.used > r.bytes - bytes || r.mode == RETIRED ||
+    r.base > usize.MAX - r.bytes || alignment == 0usize { return 0usize; }
+    if r.at > m.len() || m.len() - r.at < 4usize + r.bytes / 1024usize || r.bytes % PAGE != 0usize { return 0usize; }
+    let pos = r.at + 4usize;
+    let end = pos + r.bytes / 1024usize;
+    let n = bytes / UNIT;
+    let last = (r.bytes - bytes) / UNIT;
+    var p = 0usize;
+    let bound = last + 1usize;
+    while p < bound invariant(p <= bound) decreases(bound - p) {
+        let free = next_bit(m[pos..end], p, last + 1usize, false);
+        if free > last { return 0usize; }
+        let addr = align_up(r.base + free * UNIT, alignment);
+        if addr == 0usize || addr < r.base || addr - r.base > r.bytes - bytes { return 0usize; }
+        let first = (addr - r.base) / UNIT;
+        if first < p || first > last { return 0usize; }
+        let busy = next_bit(m[pos..end], first, first + n, true);
+        if busy == first + n { return addr; }
+        if busy >= last { return 0usize; }
+        p = busy + 1usize;
+    }
+    return 0usize;
+}
+
+fn mask(lo: usize, count: usize) -> usize
+requires(lo < 64usize && count > 0usize && count <= 64usize - lo)
+ensures(result == ((usize.MAX >> (64usize - count)) << lo)) {
+    return (usize.MAX >> (64usize - count)) << lo;
+}
+
+pub const FREE: usize = 0usize;
+pub const LIVE: usize = 1usize;
+pub const CACHED: usize = 2usize;
+
+// A live start bit is absent while a magazine owns the block. The final
+// bit stays set until global release. Verify the entire run before writing.
+pub fn matches_run(m: Slice[usize], r: Chunk, addr: usize, bytes: usize, state: usize) -> bool
+ensures(!result || (r.mode != RETIRED && addr >= r.base && bytes > 0usize && bytes <= r.bytes &&
+    addr - r.base <= r.bytes - bytes && (addr - r.base) % UNIT == 0usize && bytes % UNIT == 0usize))
+ensures(!result || (r.at <= 268435456usize && r.words <= 4194304usize && r.bytes <= LIMIT &&
+    r.at + 5usize + 3usize * r.words <= m.len() && r.used <= LIMIT && (state == FREE || r.used >= bytes))) {
+    if r.mode == RETIRED || addr < r.base || bytes == 0usize || bytes > r.bytes || addr - r.base > r.bytes - bytes ||
+    (addr - r.base) % UNIT != 0usize || bytes % UNIT != 0usize || r.bytes > LIMIT || r.bytes % PAGE != 0usize ||
+    r.at > 268435456usize || r.words != r.bytes / 1024usize || r.at > m.len() || m.len() - r.at < 5usize + 3usize * r.words { return false; }
+    if r.used > LIMIT { return false; }
+    if state == FREE {
+        if r.used > r.bytes - bytes { return false; }
+    } else if r.used < bytes { return false; }
+    let first = (addr - r.base) / UNIT;
+    let last = first + bytes / UNIT - 1usize;
+    // A cached run has no live head. An interior address must not turn
+    // a suffix of a longer reservation into a magazine entry.
+    if state == CACHED && first != 0usize {
+        let w = (first - 1usize) / 64usize;
+        if w >= r.words { return false; }
+        let i = r.at + 4usize + w;
+        let bit = 1usize << ((first - 1usize) % 64usize);
+        if (m[i] & bit) != 0usize && (m[i + 2usize * r.words] & bit) == 0usize { return false; }
+    }
+    for w in first / 64usize..last / 64usize + 1usize {
+        if w >= r.words { return false; }
+        let i = r.at + 4usize + w;
+        let lo = if w == first / 64usize { first % 64usize } else { 0usize };
+        let hi = if w == last / 64usize { last % 64usize + 1usize } else { 64usize };
+        if hi <= lo { return false; }
+        let bits = mask(lo, hi - lo);
+        let occupied = if state == FREE { 0usize } else { bits };
+        let head = if state == LIVE && w == first / 64usize { 1usize << lo } else { 0usize };
+        let tail = if state != FREE && w == last / 64usize { 1usize << (hi - 1usize) } else { 0usize };
+        if (m[i] & bits) != occupied || (m[i + r.words] & bits) != head || (m[i + 2usize * r.words] & bits) != tail { return false; }
+    }
+    return true;
+}
+
+pub fn change(m: MutSlice[usize], r: Chunk, addr: usize, bytes: usize, before: usize, after: usize) -> bool
+ensures(!result || (bytes != 0usize && bytes <= r.bytes && addr >= r.base && addr - r.base <= r.bytes - bytes)) {
+    if !matches_run(m[..], r, addr, bytes, before) { return false; }
+    let first = (addr - r.base) / UNIT;
+    let last = first + bytes / UNIT - 1usize;
+    if last / 64usize >= r.words || first > last || (before == FREE && after == FREE) { return false; }
+    let head = r.at + 4usize + r.words + first / 64usize;
+    let tail = r.at + 4usize + 2usize * r.words + last / 64usize;
+    let bit = 1usize << (first % 64usize);
+    if after == LIVE { m[head] |= bit; } else { m[head] &= ~bit; }
+    if before != FREE && after != FREE { return true; }
+    if after == FREE {
+        m[tail] &= ~(1usize << (last % 64usize));
+        m[r.at + 2usize] = r.used - bytes;
+    } else {
+        m[tail] |= 1usize << (last % 64usize);
+        m[r.at + 2usize] = r.used + bytes;
+    }
+    var p = first;
+    let end = last + 1usize;
+    while p < end invariant(p <= end) decreases(end - p) {
+        let shift = p % 64usize;
+        let left = last - p + 1usize;
+        let take = if left < 64usize - shift { left } else { 64usize - shift };
+        let bits = mask(shift, take);
+        let i = r.at + 4usize + p / 64usize;
+        if after == FREE { m[i] &= ~bits; } else { m[i] |= bits; }
+        p += take;
+    }
+    return true;
+}

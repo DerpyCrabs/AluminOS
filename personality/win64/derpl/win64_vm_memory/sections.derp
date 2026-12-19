@@ -1,0 +1,327 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import abi.{ Host, Reply, ok, fail, pair, PAGE, HUGE, GRAN, MAPPED, OOM, INVALID, ADDRESS, BUSY, RESERVE_VA, FRAMES, DROP_FRAMES, SHARE, SNAPSHOT, READ_VIEW, UNPINNED, up };
+import space.{ Space };
+import cache.{ Cache };
+
+const ALL: u32 = 0xf001f;
+const MAX_VIEW: u64 = 1073741824;
+const MAX_DISK: u64 = 1099511627776;
+pub struct Run { pos: u64, phys: u64, size: u64 }
+struct Handle { pid: u32, id: u64, object: u64, grant: u32, inherit: bool }
+@repr(C)
+pub struct SectionSpec {
+    pub key: u64 = 0, pub file_size: u64 = 0, pub maximum: u64 = 0, pub protection: u32 = 4,
+    pub rights: u32 = 0, pub inherit: bool = false, pub ram: bool = false,
+}
+pub fn window(size: u64, offset: u64, bytes: u64) -> Reply {
+    if offset % GRAN != 0 { return fail(1132); }
+    if offset >= size || bytes > size - offset { return fail(INVALID); }
+    let n = if bytes == 0 { size - offset } else { bytes };
+    if n > MAX_VIEW { return fail(INVALID); }
+    return pair(n, up(n, PAGE));
+}
+pub fn view_mode(grant: u32, access: u32) -> u32 {
+    if (access == 1 || access == 4) && (grant & 6) != 0 { return access; }
+    if (access == 2 || access == 6 || access == ALL) && (grant & 2) != 0 { return 2; }
+    return 0;
+}
+fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { return c + 32; } return c; }
+fn named(a: Slice[u8], b: Slice[u8]) -> bool {
+    if a.len() == 0 || a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if lower(a[i]) != lower(b[i]) { return false; } }
+    return true;
+}
+fn drop_runs(h: Host, inout runs: Vec[Run], start: usize) {
+    while runs.len() > start {
+        if let Some(r) = runs.pop() { let _ = h.done(DROP_FRAMES, r.phys, r.size); }
+    }
+}
+pub linear struct Section {
+    id: u64, name: Vec[u8], key: u64, file_size: u64, size: u64, maximum: u32, disk: bool, lazy: bool, runs: Vec[Run],
+}
+impl Section {
+    pub fn dispose(own self) can(Alloc) {
+        let Section { id: _, name, key: _, file_size: _, size: _, maximum: _, disk: _, lazy: _, runs } = move self;
+        (move name).dispose(); (move runs).dispose();
+    }
+    // A window can intersect several previously materialized ranges.
+    fn fill(inout self, h: Host, cache: Cache, start: u64, end: u64) -> bool can(Alloc) {
+        let keep = self.runs.len();
+        var pos = start;
+        while pos < end {
+            var next = end;
+            var skip = pos;
+            for i in 0usize..keep {
+                let r = self.runs.as_slice()[i];
+                if r.pos <= pos && r.pos + r.size > pos { skip = r.pos + r.size; break; }
+                if r.pos > pos { next = min(next, r.pos); }
+            }
+            if skip > pos { pos = skip; continue; }
+            try self.runs.reserve(1) else |e| { drop_runs(h, inout self.runs, keep); return false; }
+            var pages = (next - pos) / PAGE;
+            var phys = 0u64;
+            while pages != 0 {
+                phys = h.call(FRAMES, pages * PAGE, if pages >= 512 { HUGE } else { PAGE }, 0, 0, 0);
+                if phys != 0 { break; }
+                pages /= 2;
+            }
+            if phys == 0 { drop_runs(h, inout self.runs, keep); return false; }
+            let n = pages * PAGE;
+            let _ = self.runs.push(Run { pos: pos, phys: phys, size: n });
+            if phys > u64.MAX - n || (self.key != 0 && !cache.load(h, self.key, self.file_size, pos, phys, min(n, self.size - pos))) {
+                drop_runs(h, inout self.runs, keep); return false;
+            }
+            pos += n;
+        }
+        return true;
+    }
+    fn map(self, h: Host, inout v: View, n: u64, copy: bool, access: u32) -> u32 can(Alloc) {
+        let end = v.offset + n;
+        var mapped = 0u64;
+        for i in 0usize..self.runs.len() {
+            let r = self.runs.as_slice()[i];
+            let at = max(v.offset, r.pos);
+            let stop = min(end, r.pos + r.size);
+            if at >= stop { continue; }
+            let bytes = stop - at;
+            let dst = v.base + (at - v.offset);
+            var src = r.phys + (at - r.pos);
+            if copy {
+                try v.private_runs.reserve(1) else |e| return OOM;
+                let phys = h.call(FRAMES, bytes, PAGE, 0, 0, 0);
+                if phys == 0 { return OOM; }
+                let _ = v.private_runs.push(Run { pos: at, phys: phys, size: bytes });
+                if h.call(SNAPSHOT, phys, src, min(bytes, v.offset + v.len - at), 0, 0) == 0 { return 998; }
+                src = phys;
+            }
+            let huge = bytes % HUGE == 0 && dst % HUGE == 0 && src % HUGE == 0;
+            if h.call(SHARE, dst, src, bytes, access as u64, if huge { 1u64 } else { 0u64 }) == 0 { return OOM; }
+            mapped += bytes;
+        }
+        if mapped != n { return INVALID; }
+        return 0;
+    }
+}
+pub linear struct View {
+    pid: u32, base: u64, offset: u64, len: u64, object: u64, key: u64, file_size: u64, cost: u64, private_runs: Vec[Run],
+}
+impl View {
+    pub fn dispose(own self) can(Alloc) {
+        let View { pid: _, base: _, offset: _, len: _, object: _, key: _, file_size: _, cost: _, private_runs } = move self;
+        (move private_runs).dispose();
+    }
+    fn flush(self, h: Host, inout cache: Cache, rel: u64, bytes: u64) -> Reply can(Alloc) {
+        if self.key == 0 || rel >= self.len { return ok(1); }
+        var n = self.len - rel;
+        if bytes != 0 { n = min(bytes, n); }
+        var buf = try Vec::[u8].filled(min(n, 1048576u64) as usize, 0) else |e| return fail(OOM);
+        defer (move buf).dispose();
+        var pos = 0u64;
+        var pressure = 0u64;
+        while pos < n {
+            let step = min(1048576u64, n - pos);
+            if h.call(READ_VIEW, buf.as_mut_ptr() as usize as u64, self.base + rel + pos, step, 0, 0) == 0 { return fail(998); }
+            let r = cache.write(self.key, self.offset + rel + pos, buf.as_slice()[..step as usize], self.file_size);
+            if r.error != 0 { return r; }
+            pressure = max(pressure, r.extra);
+            pos += step;
+        }
+        return pair(1, pressure);
+    }
+}
+pub linear struct Sections {
+    objects: LinearVec[Section], handles: Vec[Handle], views: LinearVec[View], serial: u64,
+}
+impl Sections {
+    pub fn new() -> Sections {
+        return Sections { objects: LinearVec::[Section].new(), handles: Vec::[Handle].new(), views: LinearVec::[View].new(), serial: 0x20000000 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Sections { objects, handles, views, serial: _ } = move self;
+        (move objects).dispose(); (move handles).dispose(); (move views).dispose();
+    }
+    fn lookup(self, pid: u32, id: u64) -> Option[usize] {
+        for i in 0usize..self.handles.len() {
+            let v = self.handles.as_slice()[i];
+            if v.pid == pid && v.id == id { return Some(i); }
+        }
+        return None;
+    }
+    fn object(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.objects.len() { if self.objects.at[i].id == id { return Some(i); } }
+        return None;
+    }
+    fn refs(self, obj: u64) -> u64 {
+        var count = 0u64;
+        for i in 0usize..self.handles.len() { if self.handles.as_slice()[i].object == obj { count += 1; } }
+        return count;
+    }
+    fn grant(inout self, pid: u32, obj: u64, rights: u32, inherit: bool) -> Reply can(Alloc) {
+        if self.serial >= 0x30000000 { return fail(OOM); }
+        let id = self.serial;
+        try self.handles.push(Handle { pid: pid, id: id, object: obj, grant: rights, inherit: inherit }) else |e| return fail(OOM);
+        self.serial += 1; return ok(id);
+    }
+    pub fn create(inout self, h: Host, cache: Cache, pid: u32, spec: SectionSpec, name: Slice[u8], open: bool) -> Reply can(Alloc) {
+        for i in 0usize..self.objects.len() {
+            if !named(name, self.objects.at[i].name.as_slice()) { continue; }
+            let obj = self.objects.at[i].id;
+            if self.refs(obj) == 0 { continue; }
+            let rights = if !open { ALL } else if spec.rights == 1 { 4u32 } else { spec.rights };
+            if (rights & ~self.objects.at[i].maximum) != 0 { return fail(5); }
+            var result = self.grant(pid, obj, rights, spec.inherit);
+            if !open && result.value != 0 { result.error = 183; }
+            return result;
+        }
+        if open { return fail(2); }
+        let disk = spec.key != 0 && !spec.ram;
+        let p = spec.protection & 255;
+        let write = p == 4 || p == 64;
+        if p != 2 && p != 32 && p != 8 && !write { return fail(INVALID); }
+        if spec.key != 0 && ((spec.rights & 1) == 0 || (write && (spec.rights & 6) != 2)) { return fail(5); }
+        let meta = cache.info(spec.key, false);
+        let file_size = if meta.active { meta.eof } else if spec.key == 0 { 0u64 } else { spec.file_size };
+        let size = if spec.maximum == 0 { file_size } else { spec.maximum };
+        if size == 0 || size > MAX_DISK || (!disk && size > MAX_VIEW) { return fail(INVALID); }
+        try self.objects.reserve(1) else |e| return fail(OOM);
+        let max_access = if write { ALL } else { ALL & ~2u32 };
+        let id = self.serial;
+        var obj = Section { id: id, name: Vec::[u8].new(), key: spec.key, file_size: spec.file_size, size: size, maximum: max_access, disk: disk, lazy: disk && size > 8388608, runs: Vec::[Run].new() };
+        try obj.name.extend_from_slice(name) else |e| { (move obj).dispose(); return fail(OOM); }
+        if !obj.lazy && !obj.fill(h, cache, 0, up(size, PAGE)) { (move obj).dispose(); return fail(OOM); }
+        let result = self.grant(pid, id, max_access, spec.inherit);
+        if result.error != 0 { drop_runs(h, inout obj.runs, 0); (move obj).dispose(); return result; }
+        let _ = self.objects.push_or_dispose(move obj);
+        return result;
+    }
+    pub fn duplicate(inout self, src: u32, dst: u32, id: u64, rights: u32, same: bool, inherit: bool) -> Reply can(Alloc) {
+        let i = self.lookup(src, id) ?? return fail(6);
+        let v = self.handles.as_slice()[i];
+        let granted = if same { v.grant } else { rights };
+        if (granted & ~v.grant) != 0 { return fail(5); }
+        return self.grant(dst, v.object, granted, inherit);
+    }
+    pub fn inherit(inout self, src: u32, dst: u32, list: Slice[u64], all: bool) -> Reply can(Alloc) {
+        let count = self.handles.len();
+        try self.handles.reserve(count) else |e| return fail(OOM);
+        for i in 0usize..count {
+            var v = self.handles.as_slice()[i];
+            if v.pid != src || !v.inherit || self.lookup(dst, v.id) != None { continue; }
+            var allow = all;
+            for j in 0usize..list.len() { if list[j] == v.id { allow = true; break; } }
+            if allow { v.pid = dst; let _ = self.handles.push(v); }
+        }
+        return ok((self.handles.len() - count) as u64);
+    }
+    pub fn flags(inout self, pid: u32, id: u64, set: bool, inherit: bool) -> Reply {
+        let i = self.lookup(pid, id) ?? return fail(6);
+        if set { self.handles.as_mut_slice()[i].inherit = inherit; }
+        let v = self.handles.as_slice()[i];
+        return pair(v.grant as u64, if v.inherit { 1u64 } else { 0u64 });
+    }
+    pub fn query(self, pid: u32, id: u64) -> Reply {
+        let i = self.lookup(pid, id) ?? return fail(6);
+        let v = self.handles.as_slice()[i];
+        if (v.grant & 1) == 0 { return fail(5); }
+        let j = self.object(v.object) ?? return fail(6);
+        return pair(self.objects.at[j].size, self.refs(v.object));
+    }
+    // After the final handle closes only extents intersecting shared views survive.
+    fn collect(inout self, h: Host, id: u64) can(Alloc) {
+        let i = self.object(id) ?? return;
+        let open = self.refs(id) != 0;
+        if open && !self.objects.at[i].lazy { return; }
+        var j = self.objects.at[i].runs.len();
+        while j > 0 {
+            j -= 1;
+            let r = self.objects.at[i].runs.as_slice()[j];
+            var held = false;
+            for k in 0usize..self.views.len() {
+                if self.views.at[k].object != id || self.views.at[k].cost != 0 { continue; }
+                let start = self.views.at[k].offset;
+                if start < r.pos + r.size && start + self.views.at[k].len > r.pos { held = true; break; }
+            }
+            if !held {
+                let _ = h.done(DROP_FRAMES, r.phys, r.size);
+                let _ = self.objects.at[i].runs.swap_remove(j);
+            }
+        }
+        if !open && self.objects.at[i].runs.len() == 0 {
+            if let Some(o) = self.objects.swap_remove(i) { (move o).dispose(); }
+        }
+    }
+    pub fn close(inout self, h: Host, pid: u32, id: u64) -> Reply can(Alloc) {
+        let i = self.lookup(pid, id) ?? return fail(6);
+        if let Some(v) = self.handles.swap_remove(i) { self.collect(h, v.object); }
+        return ok(1);
+    }
+    pub fn map(inout self, h: Host, cache: Cache, inout s: Space, id: u64, access: u32, off: u64, bytes: u64) -> Reply can(Alloc) {
+        let i = self.lookup(s.pid, id) ?? return fail(6);
+        let handle = self.handles.as_slice()[i];
+        let mode = view_mode(handle.grant, access);
+        if mode == 0 { return fail(5); }
+        let j = self.object(handle.object) ?? return fail(6);
+        let range = window(self.objects.at[j].size, off, bytes);
+        if range.error != 0 { return range; }
+        let n = range.extra;
+        let cost = if mode == 1 { n } else { 0u64 };
+        if cost > s.limit - s.used { return fail(OOM); }
+        try self.views.reserve(1) else |e| return fail(OOM);
+        let alignment = if n >= HUGE && off % HUGE == 0 { HUGE } else { GRAN };
+        let base = h.call(RESERVE_VA, 0, n, alignment, 0, 0);
+        if base == 0 { return fail(OOM); }
+        if base % GRAN != 0 || !s.vacant(base, n) { h.release(base, n); return fail(ADDRESS); }
+        let key = if mode == 2 && self.objects.at[j].disk { self.objects.at[j].key } else { 0u64 };
+        var v = View { pid: s.pid, base: base, offset: off, len: range.value, object: handle.object, key: key, file_size: self.objects.at[j].file_size, cost: cost, private_runs: Vec::[Run].new() };
+        let p = if mode == 4 { 2u32 } else { 4u32 };
+        var err = OOM;
+        if self.objects.at[j].fill(h, cache, off, off + n) {
+            err = self.objects.at[j].map(h, inout v, n, mode == 1, p);
+            if err == 0 { err = s.adopt(base, n, p, MAPPED).error; }
+        }
+        if err != 0 {
+            h.release(base, n); drop_runs(h, inout v.private_runs, 0); (move v).dispose(); self.collect(h, handle.object);
+            return fail(err);
+        }
+        s.charge(cost);
+        let _ = self.views.push_or_dispose(move v);
+        if mode == 1 { self.collect(h, handle.object); }
+        return pair(base, range.value);
+    }
+    pub fn flush(inout self, h: Host, inout cache: Cache, inout s: Space, addr: u64, bytes: u64, unmap: bool) -> Reply can(Alloc) {
+        for i in 0usize..self.views.len() {
+            let base = self.views.at[i].base;
+            if self.views.at[i].pid != s.pid || addr < base || addr - base >= self.views.at[i].len || (unmap && addr != base) { continue; }
+            if unmap && !h.done(UNPINNED, base, self.views.at[i].len) { return fail(BUSY); }
+            let j = s.find(base) ?? return fail(ADDRESS);
+            let result = self.views.at[i].flush(h, inout cache, addr - base, if unmap { 0u64 } else { bytes });
+            if !unmap || result.error != 0 { return result; }
+            if let Some(view) = self.views.swap_remove(i) {
+                var v = move view;
+                s.remove(h, j); s.used -= v.cost;
+                drop_runs(h, inout v.private_runs, 0); self.collect(h, v.object); (move v).dispose();
+            }
+            return result;
+        }
+        if unmap { return fail(ADDRESS); }
+        return ok(1);
+    }
+    pub fn retire(inout self, h: Host, inout cache: Cache, inout s: Space) -> Reply can(Alloc) {
+        var i = self.views.len();
+        while i > 0 {
+            i -= 1;
+            if self.views.at[i].pid == s.pid {
+                let addr = self.views.at[i].base;
+                let result = self.flush(h, inout cache, inout s, addr, 0, true);
+                if result.error != 0 { return result; }
+            }
+        }
+        i = self.handles.len();
+        while i > 0 {
+            i -= 1;
+            let v = self.handles.as_slice()[i];
+            if v.pid == s.pid { let _ = self.close(h, s.pid, v.id); }
+        }
+        return ok(1);
+    }
+}

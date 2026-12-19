@@ -1,0 +1,9 @@
+import rune.{ Frame, UiError, UiStyle };
+import ui.controls.{ service_meter };
+import model.{ Details };
+pub fn resources(f: Frame, width: f32, details: Details) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, gap: 4.0, ..default });
+    try service_meter(f, width, "CPU", if details.cpu <= 100 { Some(details.cpu as u64) } else { None }, 0, true);
+    try service_meter(f, width, "RAM used", if details.memory <= 100 { Some(details.memory as u64) } else { None }, 0, true);
+    return f.end();
+}

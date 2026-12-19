@@ -1,0 +1,921 @@
+// Desktop handles and all object identities are nonzero. A missing window,
+// app, popup or layer returns a zero identity. Stack indices start at the back.
+// WindowInfo.visible selects input and WindowInfo.shown records the root clip.
+//
+// The owner serializes a multi-call composition read and acknowledges it with
+// dwm_composed only after submission succeeds. Failed reads leave damage intact.
+// Arrays are borrowed for one call. The caller retains immutable pixel leases
+// for every nonzero Surface.token, including frozen frames. Null changes mean
+// full damage. A non-null empty list means no changed pixels.
+//
+// For variable-length reads, pass null and zero to query the required count.
+// A short buffer is untouched. usize.MAX indicates failure for pixel or region
+// operations. No pointer to a desktop or one of its members escapes the lock.
+import geometry.{ Pixel, Point, Rect, band, edge, nearest, point, rect, tile, zero };
+import groups.{ add, detach, merge, move_focused, remove, select, tab, transfer };
+import launch.{ Bytes, Command, Query, batch, label, no_route, resolve, route, set_rule };
+import pointer.{ Hit, Input, begin, cancel, hover, pick, process_input, snap };
+import pool.{ copy_desktop, create, desktop, destroy, input, locked, transaction };
+import popup.{ dismiss, find, hit, open, publish, ready };
+import presentation.{ Handoff, Proof, Slot, attest, cpu_damage, cursor, handoff, outside, snapshot };
+import regions.{ direct, measure, occluded, regions, shell, transient };
+import registry.{ app_index, begin_close, direction, finish_close, for_view, live_index, new_view, placement };
+import registry.{ reflow, register, reopen, unframe };
+import state.{ App, Candidate, Control, Desktop, Layer, Place, Popup, Route, Surface };
+import surfaces.{ blank, body, browser, child, decorate, request, title_image };
+import switching.{ Outcome, restore, switch_key };
+import windows.{ active_output, can_max, client, configure, focus, full_bounds, fullscreen, max_bounds, maximize };
+import windows.{ minimize, opening, resizable, scale, set_bounds, show, workspace };
+
+@repr(C)
+pub struct Summary {
+    pub screen: Rect,
+    pub pointer: Point,
+    pub focused: u64 = 0,
+    pub capture: u64 = 0,
+    pub deadline: u64 = 0,
+    pub windows: usize = 0,
+    pub outputs: usize = 0,
+    pub active: usize = 0,
+    pub popups: usize = 0,
+    pub menu: u64 = 0,
+    pub damage: usize = 0,
+    pub scale: u32 = 0,
+    pub title: u32 = 0,
+    pub primary: bool = false,
+    pub resizing: bool = false,
+    pub controls: usize = 0,
+    pub shell: Surface,
+    pub presented: bool = false,
+    pub plane: bool = false,
+}
+
+fn empty_summary() -> Summary { return Summary { screen: zero(), pointer: point(-1, -1), shell: Surface { ..default }, ..default }; }
+
+@repr(C)
+pub struct WindowInfo {
+    pub id: u64 = 0,
+    pub bounds: Rect,
+    pub body: Rect,
+    pub editor: Rect,
+    pub group: u64 = 0,
+    pub active: u64 = 0,
+    pub tabs: usize = 0,
+    pub tab: usize = 0,
+    pub output: usize = 0,
+    pub space: u8 = 0,
+    pub third: u32 = 3,
+    pub visible: bool = false,
+    pub shown: bool = false,
+    pub hidden: bool = false,
+    pub fullscreen: bool = false,
+    pub resizable: bool = false,
+    pub maximized: bool = false,
+    pub can_maximize: bool = false,
+    pub client: bool = false,
+    pub moving: bool = false,
+    pub held: u64 = 0,
+    pub configure: u64 = 0,
+    pub chrome: bool = false,
+    pub current: bool = false,
+    pub view: u64 = 0,
+    pub generation: u64 = 0,
+    pub image: Surface,
+    pub strip: Surface,
+    pub title: Surface,
+    pub browser: bool = false,
+    pub layout: u64 = 0,
+    pub panes: usize = 0,
+    pub children: usize = 0,
+    pub frozen: usize = 0,
+    pub split: usize = 0,
+    pub controls: usize = 0,
+    pub alpha: u8 = 0,
+}
+
+fn missing() -> WindowInfo {
+    let blank = Surface { ..default };
+    return WindowInfo { bounds: zero(), body: zero(), editor: zero(), image: blank, strip: blank, title: blank, ..default };
+}
+
+fn info(d: Desktop, i: usize) -> WindowInfo {
+    let w = d.windows.at[i].w;
+    let g = d.groups.at[w.group];
+    let active = d.index(g.active) ?? return missing();
+    return WindowInfo { id: d.windows.at[i].key(), bounds: w.bounds, body: w.body(d.title()), editor: w.editor_rect(), group: g.id,
+        active: g.active, tabs: g.count, tab: w.tab, output: d.output(w.bounds), space: d.windows.at[active].w.space, third: g.third,
+        visible: d.visible(i), shown: w.shown, hidden: g.hidden, fullscreen: w.full(), resizable: w.resize, maximized: g.restore.width != 0, can_maximize: can_max(d, i),
+        client: w.client, moving: w.moving, held: w.held, configure: w.configure, chrome: w.chrome, current: w.current, view: w.view, generation: w.generation,
+        image: w.image, strip: w.strip, title: w.title, browser: w.browser, layout: w.layout, panes: d.windows.at[i].panes.len(),
+        children: d.windows.at[i].children.len(), frozen: d.windows.at[i].frozen.len(), split: d.windows.at[i].split, controls: d.windows.at[i].controls.len(), alpha: w.alpha
+    };
+}
+
+@repr(C)
+pub struct WorkspaceInfo { pub active: u8 = 0, pub count: u8 = 0, pub opening: u32 = 0 }
+
+@repr(C)
+pub struct Geometry { pub valid: bool, pub bounds: Rect }
+fn absent() -> Popup { return Popup { anchor: zero(), bounds: zero(), image: Surface { ..default }, ..default }; }
+
+@export("C")
+pub fn dwm_create(width: u32, height: u32, first_view: u64) -> u64 can(Alloc, LockLevel <= 1) { return create(width, height, first_view); }
+
+@export("C")
+pub fn dwm_destroy(handle: u64) -> bool can(Alloc, LockLevel <= 1) { return destroy(handle); }
+
+@export("C")
+pub fn dwm_edge(area: Rect, p: Point) -> u32 { return edge(area, p); }
+
+@export("C")
+pub fn dwm_tile(area: Rect, zone: u32, gap: u32) -> Geometry {
+    let b = tile(area, zone, gap) ?? return Geometry { valid: false, bounds: zero() };
+    return Geometry { valid: true, bounds: b };
+}
+
+@export("C")
+pub fn dwm_third(area: Rect, slot: u32, gap: u32) -> Geometry {
+    let b = band(area, slot, gap) ?? return Geometry { valid: false, bounds: zero() };
+    return Geometry { valid: true, bounds: b };
+}
+
+@export("C")
+pub fn dwm_summary(handle: u64) -> Summary can(Alloc, LockLevel <= 1) {
+    return desktop::[Summary](handle, empty_summary(), |inout d| {
+            var menu = 0u64;
+            for i in 0usize..d.popups.len() {
+                let a = d.popups.at[i];
+                if a.visible && !a.passive { menu = a.view; }
+            }
+            let g = d.grab.get();
+            return Summary {
+                screen: d.p.screen, pointer: d.pointer(),
+                focused: d.p.focus, capture: g.id, deadline: g.deadline,
+                windows: d.windows.len(), outputs: d.outputs.len(), active: active_output(d), popups: d.popups.len(), menu: menu,
+                damage: d.damage.len(), scale: d.p.scale, title: d.title(), primary: d.p.primary, resizing: g.resize, controls: d.controls.len(),
+                shell: d.p.shell, presented: d.p.presented, plane: d.p.plane
+            };
+        });
+}
+
+@export("C")
+pub fn dwm_window(handle: u64, id: u64) -> WindowInfo can(Alloc, LockLevel <= 1) {
+    return desktop::[WindowInfo](handle, missing(), |inout d| {
+            let i = d.index(id) ?? return missing();
+            return info(d, i);
+        });
+}
+
+@export("C")
+pub fn dwm_stack(handle: u64, index: usize) -> WindowInfo can(Alloc, LockLevel <= 1) {
+    return desktop::[WindowInfo](handle, missing(), |inout d| {
+            let i = d.order.get(index) ?? return missing();
+            return info(d, i);
+        });
+}
+
+// The scene owner retains the solid fill. Only alpha affects occlusion.
+@export("C")
+pub fn dwm_add(handle: u64, bounds: Rect, alpha: u8) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return add(inout d, bounds, alpha);
+        });
+}
+
+@export("C")
+pub fn dwm_tab(handle: u64, id: u64, index: usize) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            let i = d.index(id) ?? return 0u64;
+            return tab(d, d.windows.at[i].w.group, index);
+        });
+}
+
+@export("C")
+pub fn dwm_remove(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return remove(inout d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_focus(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return focus(inout d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_minimize(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return minimize(inout d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_select(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return select(inout d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_detach(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return detach(inout d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_resizable(handle: u64, id: u64, enabled: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return resizable(inout d, id, enabled);
+        });
+}
+
+@export("C")
+pub fn dwm_client(handle: u64, id: u64, enabled: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return client(inout d, id, enabled);
+        });
+}
+
+@export("C")
+pub fn dwm_fullscreen(handle: u64, id: u64, enabled: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return fullscreen(inout d, id, enabled);
+        });
+}
+
+@export("C")
+pub fn dwm_maximize(handle: u64, id: u64, enabled: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return maximize(inout d, id, enabled);
+        });
+}
+
+@export("C")
+pub fn dwm_full_bounds(handle: u64, id: u64, enabled: bool) -> Rect can(Alloc, LockLevel <= 1) {
+    return desktop::[Rect](handle, zero(), |inout d| {
+            let i = d.index(id) ?? return zero();
+            return full_bounds(d, i, enabled);
+        });
+}
+
+@export("C")
+pub fn dwm_max_bounds(handle: u64, id: u64, enabled: bool) -> Rect can(Alloc, LockLevel <= 1) {
+    return desktop::[Rect](handle, zero(), |inout d| {
+            let i = d.index(id) ?? return zero();
+            return max_bounds(d, i, enabled);
+        });
+}
+
+@export("C")
+pub fn dwm_set_bounds(handle: u64, id: u64, b: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return set_bounds(inout d, id, b);
+        });
+}
+
+@export("C")
+pub fn dwm_merge(handle: u64, source: u64, target: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return merge(inout d, source, target);
+        });
+}
+
+@export("C")
+pub fn dwm_outputs(handle: u64, ptr: *Rect, n: usize, horizontal: bool) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](ptr, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return configure(inout d, list, horizontal, false);
+        });
+}
+
+@export("C")
+pub fn dwm_resize(handle: u64, width: u32, height: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            let list = [rect(0, 0, width, height)];
+            return configure(inout d, list[..], false, true);
+        });
+}
+
+@export("C")
+pub fn dwm_output(handle: u64, index: usize) -> Rect can(Alloc, LockLevel <= 1) {
+    return desktop::[Rect](handle, zero(), |inout d| {
+            return d.outputs.get_or(index, zero());
+        });
+}
+
+@export("C")
+pub fn dwm_nearest(handle: u64, p: Point) -> Pixel can(Alloc, LockLevel <= 1) {
+    return desktop::[Pixel](handle, Pixel { output: usize.MAX, point: p }, |inout d| {
+            return nearest(d.outputs, p);
+        });
+}
+
+@export("C")
+pub fn dwm_monitor(handle: u64, b: Rect) -> usize can(Alloc, LockLevel <= 1) {
+    return desktop::[usize](handle, usize.MAX, |inout d| {
+            return d.output(b);
+        });
+}
+
+@export("C")
+pub fn dwm_work_area(handle: u64, output: Rect) -> Rect can(Alloc, LockLevel <= 1) {
+    return desktop::[Rect](handle, zero(), |inout d| {
+            return output.area(d.title());
+        });
+}
+
+@export("C")
+pub fn dwm_fit(handle: u64, b: Rect, output: Rect) -> Rect can(Alloc, LockLevel <= 1) {
+    return desktop::[Rect](handle, zero(), |inout d| {
+            return output.fit(b, d.title());
+        });
+}
+
+@export("C")
+pub fn dwm_scale(handle: u64, percent: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return scale(inout d, percent);
+        });
+}
+
+@export("C")
+pub fn dwm_space(handle: u64, a: Place) -> WorkspaceInfo can(Alloc, LockLevel <= 1) {
+    return desktop::[WorkspaceInfo](handle, WorkspaceInfo { ..default }, |inout d| {
+            let s = d.space(a.output);
+            return WorkspaceInfo { active: s.active, count: s.count, opening: d.mode(a) };
+        });
+}
+
+// Modes 0, 1 and 2 select floating, full and thirds placement.
+@export("C")
+pub fn dwm_opening(handle: u64, a: Place, mode: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return opening(inout d, a, mode);
+        });
+}
+
+@export("C")
+pub fn dwm_workspace(handle: u64, a: Place) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return workspace(inout d, a);
+        });
+}
+
+@export("C")
+pub fn dwm_move_focused(handle: u64, a: Place) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return transaction(inout d, |inout next| {
+                return move_focused(inout next, a);
+            });
+        });
+}
+
+@export("C")
+pub fn dwm_transfer(handle: u64, group: u64, a: Place) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return transaction(inout d, |inout next| {
+                return transfer(inout next, group, a);
+            });
+        });
+}
+
+@export("C")
+pub fn dwm_show_desktop(handle: u64, output: usize) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return show(inout d, output);
+        });
+}
+
+@export("C")
+pub fn dwm_popup(handle: u64, view: u64) -> Popup can(Alloc, LockLevel <= 1) {
+    return desktop::[Popup](handle, absent(), |inout d| {
+            let i = find(d, view) ?? return absent();
+            return d.popups.at[i];
+        });
+}
+
+@export("C")
+pub fn dwm_popup_at(handle: u64, index: usize) -> Popup can(Alloc, LockLevel <= 1) {
+    return desktop::[Popup](handle, absent(), |inout d| {
+            return d.popups.get_or(index, absent());
+        });
+}
+
+@export("C")
+pub fn dwm_popup_hit(handle: u64, p: Point) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return hit(d, p);
+        });
+}
+
+@export("C")
+pub fn dwm_open_popup(handle: u64,
+    view: u64,
+    kind: u32,
+    parent: u64,
+    anchor: Rect,
+    width: u32,
+    height: u32,
+    serial: u64,
+    pointer: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return open(inout d, view, kind, parent, anchor, width, height, serial, pointer);
+        });
+}
+
+@export("C")
+pub fn dwm_ready_popup(handle: u64, view: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return ready(inout d, view, 0);
+        });
+}
+
+@export("C")
+pub fn dwm_popup_height(handle: u64, view: u64, height: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return height != 0 && ready(inout d, view, height);
+        });
+}
+
+@export("C")
+pub fn dwm_publish_popup(handle: u64, view: u64, serial: u64, image: Surface, changes: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](changes, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return publish(inout d, view, serial, image, !ptr_is_null(changes), list);
+        });
+}
+
+// View zero dismisses the menu chain while retaining passive overlays.
+@export("C")
+pub fn dwm_dismiss(handle: u64, view: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return dismiss(inout d, view);
+        });
+}
+
+fn no_app() -> App { return App { id: 0, role: 0, window: 0, view: 0, color: 0, preferred: zero(), reflow: zero(), ..default }; }
+
+@export("C")
+pub fn dwm_app(handle: u64, id: u64) -> App can(Alloc, LockLevel <= 1) {
+    return desktop::[App](handle, no_app(), |inout d| {
+            let i = app_index(d, id) ?? return no_app();
+            return d.apps.at[i];
+        });
+}
+
+@export("C")
+pub fn dwm_live(handle: u64, window: u64) -> App can(Alloc, LockLevel <= 1) {
+    return desktop::[App](handle, no_app(), |inout d| {
+            let i = live_index(d, window) ?? return no_app();
+            return d.apps.at[i];
+        });
+}
+
+@export("C")
+pub fn dwm_for_view(handle: u64, view: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return for_view(d, view);
+        });
+}
+
+@export("C")
+pub fn dwm_new_view(handle: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return new_view(inout d);
+        });
+}
+
+@export("C")
+pub fn dwm_register(handle: u64, role: u32, b: Rect, color: u32, window: u64, view: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return register(inout d, role, b, color, window, view);
+        });
+}
+
+@export("C")
+pub fn dwm_unframe(handle: u64, app: u64, view: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return unframe(inout d, app, view);
+        });
+}
+
+@export("C")
+pub fn dwm_begin_close(handle: u64, app: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return begin_close(inout d, app);
+        });
+}
+
+// True acknowledges a matching token. The ready flag determines removal.
+@export("C")
+pub fn dwm_finish_close(handle: u64, app: u64, token: u64, ready_to_close: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return finish_close(inout d, app, token, ready_to_close);
+        });
+}
+
+@export("C")
+pub fn dwm_reopen(handle: u64, app: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return reopen(inout d, app);
+        });
+}
+
+@export("C")
+pub fn dwm_reflow(handle: u64, width: u32, height: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return transaction(inout d, |inout next| {
+                return reflow(inout next, width, height);
+            });
+        });
+}
+
+// Modes 0, 1 and 2 apply explicit bounds, finish reflow or observe a gesture.
+@export("C")
+pub fn dwm_placement(handle: u64, app: u64, b: Rect, mode: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return mode <= 2 && placement(inout d, app, b, mode);
+        });
+}
+
+@export("C")
+pub fn dwm_direction(handle: u64, vertical: bool, forward: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            return direction(d, vertical, forward);
+        });
+}
+
+// The snapshot is top first. Return -1 on failure, 0 if unchanged, 1 on commit.
+@export("C")
+pub fn dwm_restore_switch_order(handle: u64, order: *Candidate, n: usize, target: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    let list = input::[Candidate](order, n) ?? return -1;
+    return desktop::[i32](handle, -1i32, |inout d| {
+            return restore(inout d, list, target);
+        });
+}
+
+@export("C")
+pub fn dwm_switch(handle: u64, key: u32, state: u32) -> Outcome can(Alloc, LockLevel <= 1) {
+    return locked::[Outcome](handle, Outcome { failed: true, ..default }, |inout d| {
+            return switch_key(inout d, key, state);
+        });
+}
+
+@export("C")
+pub fn dwm_input(handle: u64, ptr: *Input, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let events = input::[Input](ptr, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            process_input(inout d, events);
+            return true;
+        });
+}
+
+@export("C")
+pub fn dwm_hit(handle: u64, p: Point) -> Hit can(Alloc, LockLevel <= 1) {
+    return desktop::[Hit](handle, Hit { local: p, ..default }, |inout d| {
+            return pick(d, p);
+        });
+}
+
+@export("C")
+pub fn dwm_hover(handle: u64, now: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return hover(inout d, now);
+        });
+}
+
+// Call immediately before the primary release, while capture still belongs to the drag.
+@export("C")
+pub fn dwm_snap(handle: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return transaction(inout d, |inout next| {
+                return snap(inout next);
+            });
+        });
+}
+
+@export("C")
+pub fn dwm_cancel(handle: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return cancel(inout d);
+        });
+}
+
+@export("C")
+pub fn dwm_cursor_plane(handle: u64, enabled: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            let p = d.pointer();
+            if p.x >= 0 && (!enabled || !d.p.plane) { d.invalidate(rect(p.x, p.y, 16, 24)); }
+            d.p.plane = enabled;
+            return true;
+        });
+}
+
+@export("C")
+pub fn dwm_rule(handle: u64, query: Query, r: Route) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](handle, false, |inout d| {
+            return set_rule(inout d, query, r);
+        });
+}
+
+@export("C")
+pub fn dwm_resolve(handle: u64, query: Query) -> Route can(Alloc, LockLevel <= 1) {
+    return locked::[Route](handle, no_route(), |inout d| {
+            return resolve(d, query);
+        });
+}
+
+@export("C")
+pub fn dwm_route(handle: u64, id: u64, r: Route) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return transaction(inout d, |inout next| {
+                return route(inout next, id, r);
+            });
+        });
+}
+
+// Return the next revision on commit and zero on rejection.
+@export("C")
+pub fn dwm_batch(handle: u64, version: u32, current: u64, expected: u64, ptr: *Command, n: usize) -> u64 can(Alloc, LockLevel <= 1) {
+    if version != 1 || current != expected || current == u64.MAX || n == 0 || n > 128 { return 0; }
+    let commands = input::[Command](ptr, n) ?? return 0;
+    return desktop::[u64](handle, 0u64, |inout d| {
+            if transaction(inout d, |inout next| {
+                return batch(inout next, commands); }) { return current + 1;
+            }
+            return 0u64;
+        });
+}
+
+@export("C")
+pub fn dwm_label(handle: u64, a: Place, wall: bool, out: *mut u8, capacity: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return desktop::[usize](handle, 0usize, |inout d| {
+            let i = label(d, a, wall) ?? return 0usize;
+            let n = d.labels.at[i].text.len();
+            if capacity >= n && !ptr_is_null(out) && (out as usize) <= usize.MAX - n {
+                for j in 0usize..n { trust(RawPtr) { *(((out as usize) + j) as *mut u8) = d.labels.at[i].text.at[j]; } }
+            }
+            return n;
+        });
+}
+
+@export("C")
+pub fn dwm_handoff(slot: Slot, op: u32, sequence: u64, frame: u64) -> Handoff { return handoff(slot, op, sequence, frame); }
+fn empty_control() -> Control { return Control { action: 0, bounds: zero() }; }
+
+@export("C")
+pub fn dwm_begin_move(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return begin(inout d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_anchor(handle: u64, clipboard: bool, take: bool) -> Point can(Alloc, LockLevel <= 1) {
+    return desktop::[Point](handle, point(-1, -1), |inout d| {
+            let b = d.outputs.at[active_output(d)];
+            let none = point(-1, -1);
+            if clipboard {
+                if !take {
+                    d.p.clipboard = b.origin(); }
+                let p = d.p.clipboard;
+                if take { d.p.clipboard = none; }
+                return p;
+            }
+            if !take { d.p.launcher = point(b.x, (b.bottom() - 1) as i32); }
+            let p = d.p.launcher;
+            if take { d.p.launcher = none; }
+            return p;
+        });
+}
+
+@export("C")
+pub fn dwm_regions(handle: u64, id: u64, kind: u32, out: *mut Rect, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return desktop::[usize](handle, usize.MAX, |inout d| {
+            return regions(d, id, kind, out, n);
+        });
+}
+
+@export("C")
+pub fn dwm_direct(handle: u64, id: u64) -> Rect can(Alloc, LockLevel <= 1) {
+    return desktop::[Rect](handle, zero(), |inout d| {
+            return direct(d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_occluded(handle: u64, id: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, true, |inout d| {
+            return occluded(d, id);
+        });
+}
+
+@export("C")
+pub fn dwm_invalidate(handle: u64, b: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            d.invalidate(b);
+            return true;
+        });
+}
+
+@export("C")
+pub fn dwm_composed(handle: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            d.damage.clear();
+            if d.p.shell.token != 0 { d.p.dirty = false; }
+            return true;
+        });
+}
+
+@export("C")
+pub fn dwm_measure(handle: u64, ptr: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](ptr, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return measure(inout d, list);
+        });
+}
+
+// A nonempty frame commits captured controls. An empty frame updates pixels only.
+@export("C")
+pub fn dwm_shell(handle: u64,
+    frame: Rect,
+    image: Surface,
+    areas: *Rect,
+    count: usize,
+    controls: *Control,
+    buttons: usize,
+    changes: *Rect,
+    n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](changes, n) ?? return false;
+    let interactive = input::[Rect](areas, count) ?? return false;
+    let keys = input::[Control](controls, buttons) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return shell(inout d, frame, image, interactive, keys, (changes as usize) != 0, list);
+        });
+}
+
+@export("C")
+pub fn dwm_transient(handle: u64, image: Surface, offset: Point, view: Rect, clips: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](clips, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return transient(inout d, image, offset, view, list);
+        });
+}
+
+@export("C")
+pub fn dwm_request(handle: u64, id: u64, view: u64, generation: u64, extent: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return request(inout d, id, view, generation, extent);
+        });
+}
+
+@export("C")
+pub fn dwm_decorate(handle: u64, id: u64, view: u64, generation: u64, image: Surface, controls: *Control, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Control](controls, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return decorate(inout d, id, view, generation, image, list);
+        });
+}
+
+@export("C")
+pub fn dwm_title(handle: u64, id: u64, image: Surface) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            return title_image(inout d, id, image);
+        });
+}
+
+@export("C")
+pub fn dwm_body(handle: u64,
+    id: u64,
+    image: Surface,
+    configure: u64,
+    previous: u64,
+    publication: u64,
+    changes: *Rect,
+    n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](changes, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return body(inout d, id, image, configure, previous, publication, (changes as usize) != 0, list);
+        });
+}
+
+@export("C")
+pub fn dwm_browser(handle: u64,
+    id: u64,
+    layout: u64,
+    configure: u64,
+    image: Surface,
+    panes: *Layer,
+    count: usize,
+    changes: *Rect,
+    n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](changes, n) ?? return false;
+    let items = input::[Layer](panes, count) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return browser(inout d, id, layout, configure, image, items, (changes as usize) != 0, list);
+        });
+}
+
+// Quiet updates preserve geometry and damage. Key zero selects the body in this mode.
+@export("C")
+pub fn dwm_child(handle: u64, id: u64, layer: Layer, quiet: bool, changes: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](changes, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            return child(inout d, id, layer, quiet, (changes as usize) != 0, list);
+        });
+}
+
+@export("C")
+pub fn dwm_layer(handle: u64, id: u64, pane: bool, index: usize) -> Layer can(Alloc, LockLevel <= 1) {
+    return desktop::[Layer](handle, blank(), |inout d| {
+            if id == 0 { return Layer { key: 0, bounds: rect(d.p.offset.x, d.p.offset.y, d.p.transient.width, d.p.transient.height), image: d.p.transient }; }
+            let i = d.index(id) ?? return blank();
+            if pane { return d.windows.at[i].panes.get_or(index, blank()); }
+            return d.windows.at[i].children.get_or(index, blank());
+        });
+}
+
+@export("C")
+pub fn dwm_control(handle: u64, id: u64, index: usize) -> Control can(Alloc, LockLevel <= 1) {
+    return desktop::[Control](handle, empty_control(), |inout d| {
+            if id == 0 { return d.controls.get_or(index, empty_control()); }
+            let i = d.index(id) ?? return empty_control();
+            return d.windows.at[i].controls.get_or(index, empty_control());
+        });
+}
+
+@export("C")
+pub fn dwm_proof(handle: u64, id: u64, token: u64, src: Bytes, frame: Surface, dst: Bytes) -> Proof can(Alloc, LockLevel <= 1) {
+    return desktop::[Proof](handle, Proof { ..default }, |inout d| {
+            return attest(d, id, token, src, frame, dst);
+        });
+}
+
+// Entries 0..2 are the strip, body and editor. Panes precede split, then children.
+@export("C")
+pub fn dwm_frozen(handle: u64, id: u64, index: usize) -> Layer can(Alloc, LockLevel <= 1) {
+    return desktop::[Layer](handle, blank(), |inout d| {
+            let i = d.index(id) ?? return blank();
+            return d.windows.at[i].frozen.get_or(index, blank());
+        });
+}
+
+@export("C")
+pub fn dwm_damaged(handle: u64, index: usize, ptr: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    let list = input::[Rect](ptr, n) ?? return false;
+    return desktop::[bool](handle, false, |inout d| {
+            let b = d.outputs.get(index) ?? return false;
+            for i in 0usize..list.len() { if !b.clip(list[i]).empty() { return true; } }
+            return false;
+        });
+}
+
+@export("C")
+pub fn dwm_cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes, out: *mut Rect, n: usize) -> usize can(Alloc) {
+    return cpu_damage(old, previous, image, current, out, n);
+}
+
+@export("C")
+pub fn dwm_cursor(x: u32, y: u32) -> u32 { return cursor(x, y); }
+
+@export("C")
+pub fn dwm_snapshot(handle: u64, id: u64, token: u64, next: u64, src: Bytes, dst: *mut u8, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return desktop::[usize](handle, usize.MAX, |inout d| {
+            return snapshot(inout d, id, token, next, src, dst, n);
+        });
+}
+
+@export("C")
+pub fn dwm_outside(handle: u64, frame: Rect, b: Rect, out: *mut Rect, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return desktop::[usize](handle, usize.MAX, |inout d| {
+            return outside(d, frame, b, out, n);
+        });
+}
+
+// Select the content node for the compositor eligibility check.
+@export("C")
+pub fn dwm_scanout(handle: u64, output: Rect) -> u64 can(Alloc, LockLevel <= 1) {
+    return desktop::[u64](handle, 0u64, |inout d| {
+            let i = d.index(d.p.focus) ?? return 0u64;
+            let w = d.windows.at[i].w;
+            if !w.browser && w.full() && w.bounds.same(output) { return d.p.focus; }
+            return 0u64;
+        });
+}
+
+@export("C")
+pub fn dwm_copy(source: u64, destination: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return copy_desktop(source, destination);
+}
+
+@export("C")
+pub fn dwm_first_view(handle: u64, first: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return desktop::[bool](handle, false, |inout d| {
+            if d.p.next_app != 1 || d.p.next_view != 1 { return false; }
+            d.p.next_view = first;
+            return true;
+        });
+}

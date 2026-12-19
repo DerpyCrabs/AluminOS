@@ -1,0 +1,190 @@
+import layout.{ power, OK, CAP, PROFILE, BOUNDS, STATUS };
+
+pub const INPUT: u32 = 0x1052u32;
+pub const NET: u32 = 0x1041u32;
+pub const GPU: u32 = 0x1050u32;
+pub const SOUND: u32 = 0x1059u32;
+pub const BLOCK: u32 = 0x1042u32;
+
+// Each nonzero action requests exactly one observation or store.
+// 1 config read, 2 BAR length, 3 BAR read, 4 BAR write, 5 enable DMA,
+// 6 order queue writes before MMIO. Step is the continuation after success.
+@repr(C)
+pub struct VqIo {
+    pub status: u32 = OK, pub action: u32 = 0u32, pub step: u32 = 0u32, pub bar: u32 = 0u32,
+    pub width: u32 = 0u32, pub offset: u64 = 0u64, pub value: u64 = 0u64, pub seq: u64 = 0u64,
+}
+
+pub struct Region { pub bar: u32 = 0u32, pub base: u64 = 0u64, pub len: u64 = 0u64 }
+pub struct Caps {
+    pub profile: u32, pub regions: [Region; 4], pub multiplier: u32 = 0u32,
+    pub seen: [bool; 64], pub pos: u32 = 0u32, pub link: u32 = 0u32, pub id: u32 = 0u32,
+    pub size: u32 = 0u32, pub kind: u32 = 0u32, pub candidate: Region,
+    pub irq: bool = false, pub control: u32 = 65536u32, pub vector: u32 = 0u32,
+}
+
+pub fn fresh(profile: u32) -> Caps {
+    return Caps { profile: profile, regions: [Region { ..default }; 4], seen: [false; 64],
+        candidate: Region { ..default }, ..default };
+}
+
+pub fn minimum(profile: u32) -> u64
+ensures(result <= 136u64) {
+    if profile == INPUT { return 136u64; }
+    if profile == NET { return 6u64; }
+    if profile == GPU { return 16u64; }
+    if profile == SOUND { return 12u64; }
+    if profile == BLOCK { return 8u64; }
+    return 0u64;
+}
+
+pub fn done(code: u32) -> VqIo
+ensures(result.status == code && result.action == 0u32) {
+    return VqIo { status: code, ..default };
+}
+
+pub fn value(v: u64) -> VqIo
+ensures(result.status == OK && result.action == 0u32 && result.value == v) {
+    return VqIo { value: v, ..default };
+}
+
+pub fn cfg(step: u32, at: u32, width: u32) -> VqIo
+ensures(result.offset == (at as u64) && result.action == 1u32 && result.step == step) {
+    return VqIo { action: 1u32, step: step, offset: at as u64, width: width, ..default };
+}
+
+pub fn bar(r: Region, step: u32, write: bool, at: u64, width: u32, v: u64) -> VqIo
+ensures(result.status != OK || (result.offset == r.base + at && at <= r.len && (width as u64) <= r.len - at))
+ensures(result.status != OK || result.width == width)
+ensures(result.status != OK || (result.bar == r.bar && result.step == step && result.value == v &&
+    result.action == (if write { 4u32 } else { 3u32 }))) {
+    if (width != 1u32 && width != 2u32 && width != 4u32) || r.base > u64.MAX - at ||
+    at > r.len || (width as u64) > r.len - at || (r.base + at) % (width as u64) != 0u64 { return done(BOUNDS); }
+    return VqIo { action: if write { 4u32 } else { 3u32 }, step: step, bar: r.bar, offset: r.base + at,
+        width: width, value: v, ..default };
+}
+
+pub fn read(c: Caps, step: u32, at: u64, width: u32) -> VqIo
+ensures(result.status != OK || (result.action == 3u32 && result.width == width && result.step == step)) {
+    return bar(c.regions[0], step, false, at, width, 0u64);
+}
+
+pub fn write(c: Caps, step: u32, at: u64, width: u32, v: u64) -> VqIo
+ensures(result.status != OK || (result.action == 4u32 && result.width == width && result.step == step && result.value == v)) {
+    return bar(c.regions[0], step, true, at, width, v);
+}
+
+fn valid(r: Region, kind: u32, profile: u32, limit: u64) -> bool
+ensures(!result || (r.bar < 6u32 && r.base <= limit && r.len <= limit - r.base))
+ensures(!result || kind != 1u32 || (r.len >= 56u64 && r.base % 4u64 == 0u64))
+ensures(!result || kind != 2u32 || (r.len >= 2u64 && r.base % 2u64 == 0u64)) {
+    if r.bar >= 6u32 || r.base > limit || r.len > limit - r.base { return false; }
+    if kind == 1u32 { return r.len >= 56u64 && r.base % 4u64 == 0u64; }
+    if kind == 2u32 { return r.len >= 2u64 && r.base % 2u64 == 0u64; }
+    if kind == 3u32 { return r.len >= 1u64; }
+    return kind == 4u32 && r.len >= minimum(profile) && r.base % 4u64 == 0u64;
+}
+
+fn disjoint_regions(a: Region, b: Region) -> bool
+ensures(!result || a.bar != b.bar || (a.base <= b.base && a.len <= b.base - a.base) ||
+    (b.base <= a.base && b.len <= a.base - b.base)) {
+    if a.bar != b.bar { return true; }
+    if a.base <= b.base { return a.len <= b.base - a.base; }
+    return b.len <= a.base - b.base;
+}
+
+fn finish(c: Caps) -> VqIo
+ensures(!c.irq || result.status != OK || ((c.control & 0xc000u32) == 0xc000u32 && c.vector <= (c.control & 2047u32))) {
+    if c.irq {
+        if c.control >= 65536u32 || (c.control & 0xc000u32) != 0xc000u32 || c.vector > (c.control & 2047u32) { return done(CAP); }
+        return read(c, 81u32, 16u64, 2u32);
+    }
+    for i in 0usize..4usize {
+        if c.regions[i].len == 0u64 { return done(CAP); }
+        for j in 0usize..4usize {
+            if i < j && !disjoint_regions(c.regions[i], c.regions[j]) { return done(CAP); }
+        }
+    }
+    return done(OK);
+}
+
+fn visit(inout c: Caps, pos: u32) -> VqIo
+ensures(pos == 0u32 || result.action != 1u32 || (pos >= 64u32 && pos <= 252u32 && pos % 4u32 == 0u32)) {
+    if pos == 0u32 { return finish(c); }
+    if pos < 64u32 || pos > 252u32 || pos % 4u32 != 0u32 { return done(CAP); }
+    let i = (pos / 4u32) as usize;
+    if c.seen[i] { return done(CAP); }
+    c.seen[i] = true;
+    c.pos = pos;
+    return cfg(5u32, pos, 1u32);
+}
+
+fn record(inout c: Caps, limit: u64) -> VqIo {
+    if c.kind < 1u32 || c.kind > 4u32 || c.pos > 236u32 && c.kind == 2u32 ||
+    !valid(c.candidate, c.kind, c.profile, limit) { return done(CAP); }
+    let i = (c.kind - 1u32) as usize;
+    if c.regions[i].len == 0u64 {
+        c.regions[i] = c.candidate;
+        if c.kind == 2u32 { return cfg(13u32, c.pos + 16u32, 4u32); }
+    }
+    let next = c.link;
+    return visit(inout c, next);
+}
+
+pub fn scan(inout c: Caps, step: u32, v: u64) -> VqIo {
+    if step == 12u32 { return record(inout c, v); }
+    if v > 4294967295u64 || c.pos > 252u32 { return done(CAP); }
+    let x = v as u32;
+    let pos = c.pos;
+    let next = c.link;
+    if step == 1u32 {
+        if x != 0x1af4u32 { return done(PROFILE); }
+        return cfg(2u32, 2u32, 2u32);
+    }
+    if step == 2u32 {
+        if x != c.profile { return done(PROFILE); }
+        return cfg(3u32, 6u32, 2u32);
+    }
+    if step == 3u32 {
+        if (x & 16u32) == 0u32 { return done(CAP); }
+        return cfg(4u32, 52u32, 1u32);
+    }
+    if step == 4u32 { return visit(inout c, x); }
+    if step == 5u32 {
+        c.id = x;
+        if c.irq {
+            if x == 17u32 {
+                if pos > 244u32 || c.control != 65536u32 { return done(CAP); }
+                return cfg(14u32, pos + 2u32, 2u32);
+            }
+            if x == 5u32 { return cfg(15u32, pos + 2u32, 2u32); }
+        }
+        return cfg(6u32, pos + 1u32, 1u32);
+    }
+    if step == 6u32 {
+        c.link = x;
+        if c.irq || c.id != 9u32 { return visit(inout c, x); }
+        return cfg(7u32, pos + 2u32, 1u32);
+    }
+    if step == 7u32 { c.size = x; return cfg(8u32, pos + 3u32, 1u32); }
+    if step == 8u32 {
+        if x < 1u32 || x > 4u32 { return visit(inout c, next); }
+        if c.size < 16u32 || c.size > 256u32 - pos || (x == 2u32 && c.size < 20u32) { return done(CAP); }
+        c.kind = x;
+        return cfg(9u32, pos + 4u32, 1u32);
+    }
+    if step == 9u32 { c.candidate.bar = x; return cfg(10u32, pos + 8u32, 4u32); }
+    if step == 10u32 { c.candidate.base = v; return cfg(11u32, pos + 12u32, 4u32); }
+    if step == 11u32 {
+        c.candidate.len = v;
+        return VqIo { action: 2u32, step: 12u32, bar: c.candidate.bar, ..default };
+    }
+    if step == 13u32 {
+        if x != 0u32 && (x % 2u32 != 0u32 || !power(x)) { return done(CAP); }
+        c.multiplier = x;
+        return visit(inout c, next);
+    }
+    if step == 14u32 { c.control = x; }
+    if step == 15u32 && (x & 1u32) != 0u32 { return done(STATUS); }
+    return cfg(6u32, pos + 1u32, 1u32);
+}

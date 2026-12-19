@@ -1,0 +1,64 @@
+import policy.{ BsPolicy, BsRequest, profile, maximum };
+import scheduler.{ BsStats, BsAdmission, BsAction, BsCompletion, open, destroy, stats, policy_for, set_class,
+    fail, activate, check, enqueue, dispatch, submitted, timed, complete };
+
+// Classes follow IoClass. Status zero means success, 1..7 follow Error in
+// declaration order, 8 rejects an invalid handle, argument or stale ticket.
+// Operations are read, write, flush, direct read and FUA write (0..4).
+@export("C")
+pub fn bs_profile(depth: usize) -> BsPolicy { return profile(depth); }
+
+// Zero indicates pool exhaustion. Each successful open has one exclusive caller.
+@export("C")
+pub fn bs_open(p: BsPolicy, now: u64) -> u64 can(LockLevel <= 2) { return open(p, now); }
+
+// Use discard only on device teardown. A normal close requires clean idle state.
+@export("C")
+pub fn bs_close(id: u64, discard: bool) -> u32 can(LockLevel <= 2) { return destroy(id, discard); }
+
+@export("C")
+pub fn bs_policy(id: u64) -> BsPolicy can(LockLevel <= 2) { return policy_for(id); }
+
+@export("C")
+pub fn bs_read_depth(id: u64, depth: usize) -> usize can(LockLevel <= 2) { return maximum(policy_for(id).total_tags, depth); }
+
+@export("C")
+pub fn bs_stats(id: u64) -> BsStats can(LockLevel <= 2) { return stats(id); }
+
+@export("C")
+pub fn bs_set_class(id: u64, base: usize) -> u32 can(LockLevel <= 2) { return set_class(id, base); }
+
+// Poll and commit errors are sticky. Pass zero to query the existing failure.
+@export("C")
+pub fn bs_failure(id: u64, code: u32) -> u32 can(LockLevel <= 2) { return fail(id, code); }
+
+// Activate device interrupts only on OK. Return wait and activation errors directly.
+@export("C")
+pub fn bs_activate(id: u64) -> u32 can(LockLevel <= 2) { return activate(id); }
+
+// Check before copying bytes or sampling the enqueue clock.
+@export("C")
+pub fn bs_check(id: u64, r: BsRequest) -> u32 can(LockLevel <= 2) { return check(id, r); }
+
+// Keep the payload at the returned slot until successful device submission.
+@export("C")
+pub fn bs_enqueue(id: u64, r: BsRequest, now: u64) -> BsAdmission can(LockLevel <= 2) { return enqueue(id, r, now); }
+
+// Start one pass after enqueue, before poll or wait, and after completion.
+// A zero ticket ends the pass. On success, live selects device poll or wait.
+// Without live work, return no completion or immediate readiness respectively.
+@export("C")
+pub fn bs_dispatch(id: u64, now: u64) -> BsAction can(LockLevel <= 2) { return dispatch(id, now); }
+
+// Return the device result once. The next action uses the same pass timestamp.
+// Set the effective device class unless reuse_class continues a direct read.
+@export("C")
+pub fn bs_submitted(id: u64, ticket: u64, code: u32) -> BsAction can(LockLevel <= 2) { return submitted(id, ticket, code); }
+
+// Completions use read, write or flush (0..2) and exact byte lengths.
+// Sample the clock only for an interactive Demand completion.
+@export("C")
+pub fn bs_timed(id: u64, done: BsCompletion) -> bool can(LockLevel <= 2) { return timed(id, done); }
+
+@export("C")
+pub fn bs_complete(id: u64, done: BsCompletion, now: u64) -> u32 can(LockLevel <= 2) { return complete(id, done, now); }

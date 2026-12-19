@@ -12,7 +12,7 @@ version = 1
 "board/qemu-virt/mod.rs" = 4
 "firmware/acpi/src/lib.rs" = 28
 "firmware/acpi/tests/discovery.rs" = 6
-"kernel/src/main.rs" = 43 # Runtime session transfers the same admitted owners into one non-returning entry.
+"kernel/src/main.rs" = 38
 "kernel/src/frame_owner.rs" = 4
 "xtask/src/qmp.rs" = 1
 "xtask/src/host_clock.rs" = 1
@@ -25,12 +25,11 @@ version = 1
 "arch/x86_64/faults.rs" = 14 # ADR0115 x86 private CPU installation wrapper and entry.
 "arch/x86_64/transition.rs" = 6 # ADR0115 retained AP root/control admission.
 "arch/x86_64/host_tests.rs" = 1
-"arch/aarch64/memory.rs" = 18
+"arch/aarch64/memory.rs" = 14
 "arch/x86_64/memory.rs" = 20 # Stable-A/D admission to the existing exclusive journal.
 "tests/architecture/src/mapping_tests.rs" = 6
 "kernel/src/mapping_benchmark.rs" = 5
 "kernel/src/memory_compare.rs" = 5
-"kernel/src/owner_ledger_smoke.rs" = 8
 "arch/aarch64/memory_probe.rs" = 4
 "arch/x86_64/memory_probe.rs" = 6
 "kernel/src/heap.rs" = 7
@@ -38,7 +37,6 @@ version = 1
 "kernel/src/component_runtime.rs" = 2
 "kernel/src/smp_runtime.rs" = 6 # ADR0115: extracted generic runtime, no unsafe growth
 "kernel/src/completion_event_abi.rs" = 16 # ADR0139: five callback types/functions and five Arc lease accesses.
-"kernel/src/browser_smp_probe.rs" = 7 # ADR0117: genuine pthread/executor probe
 "arch/x86_64/unwind.rs" = 2
 "arch/aarch64/display.rs" = 5
 "arch/x86_64/display.rs" = 3
@@ -108,7 +106,6 @@ version = 1
 "drivers/virtio/tests/device.rs" = 1
 "drivers/virtio/tests/support/mod.rs" = 2
 
-"kernel/src/derpbird_controller.rs" = 31 # Controller handle, borrowed WebUI inputs, download exe launch and native view retirement.
 
 # Native input adapter reviewed in audits/2026-10-26-input-window-source.md.
 
@@ -167,7 +164,7 @@ version = 1
 "personality/libc/runtime/tests/aligned_allocation.rs" = 22 # Owned synthetic leases: bounded byte access, pin rejection and exact retirement.
 "personality/libc/runtime/tests/metadata_construction.rs" = 4 # Retained mock startup vectors; allocator sentinels; exact synthetic lease retirement.
 "personality/libc/runtime/tests/support/mod.rs" = 4
-"kernel/src/cxx_guest.rs" = 49 # SMP admission, immutable child publication and joined-task retirement.
+"kernel/src/cxx_guest.rs" = 45
 "arch/x86_64/cxx_image.rs" = 16 # Native startup checks actual math ABI before IFUNCs.
 
 # Scoped owned-view source review, audits/2026-10-27-owned-vm-integration-source.md.
@@ -175,16 +172,11 @@ version = 1
 "kernel/memory/tests/removal.rs" = 6
 
 # Browser queue/services and VM source reviews, 2026-10-27; thread fixes remain separate.
-"personality/browser-runtime/src/exports.rs" = 15 # ADR0137: current native boundary inventory.
 "services/executor/src/lib.rs" = 14 # ADR0137: current native boundary inventory.
 "services/executor/tests/owner.rs" = 34 # ADR0137: current native boundary inventory.
 "services/executor/tests/memory_backed.rs" = 18 # Real allocator failure, exclusive Send captures and owner-only lifecycle callbacks.
-"personality/browser-runtime/tests/owner.rs" = 29
-"personality/browser-services/src/lib.rs" = 50 # Streamed requests, verified proxy endpoint slices and destination policy callbacks.
-"kernel/src/browser_services.rs" = 18 # ADR0137: current native boundary inventory.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 65 # ADR0141: independently reviewed native boundary.
-"tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
+"kernel/src/browser_owner.rs" = 23
 "personality/libc/runtime/src/vm.rs" = 7
 
 # Thread R3 and browser image source reviews, 2026-10-27.
@@ -193,7 +185,7 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 57 # Native entry points include three script CPU clock operations.
+"kernel/src/browser_guest.rs" = 41
 "personality/libc/runtime/src/browser.rs" = 58 # Exact recount includes unsafe method declarations; pwrite adds three.
 "services/http/tests/allocation.rs" = 7 # Test-only System allocator delegation for actual fallible admission/ownership regressions.
 "tests/personality-backend/browser_calls.rs" = 10
@@ -203,12 +195,9 @@ version = 1
 "kernel/memory/tests/owned_burst.rs" = 8 # Real-arena whole-owner incremental admission and publication regression.
 
 # ADR0081 and browser-native-input-source-r2: exact owner/FFI integration.
-"kernel/src/browser_input.rs" = 6
-"personality/browser-interaction/src/lib.rs" = 26 # Native IME selection and composition ABI exports.
 
 # Browser acceptance host state machine; no unsafe code.
 # ADR0080 existing bridge test/ABI fixture: registration only, no source increase.
-"tests/browser-interaction/src/lib.rs" = 30
 
 # ADR0084: unchanged native contract moved inward; no new unsafe operations.
 "services/native/src/lib.rs" = 6
@@ -307,18 +296,13 @@ version = 1
 
 # ADR0117: focused actual pthread ABI and authenticated SMP composition root.
 "personality/libc/thread-runtime/src/smp_probe.rs" = 7
-"kernel/src/smp_foreign.rs" = 26
 
 # ADR0117: shared native executor wake and actual owner-only capture test.
-"kernel/src/smp_executor_probe.rs" = 10
-"kernel/src/smp_reservation_probe.rs" = 7
 
 # ADR0118 fixed-home initialized network capability guest probe.
-"kernel/src/browser_http.rs" = 6 # Native destination policy callback.
 # ADR0118 real Manager ownership adapter and its focused protocol checks.
 
 # ADR0118 authenticated owner HTTP response fixture.
-"kernel/src/browser_http_probe.rs" = 12 # Static watchdog task and synchronous native request descriptors.
 
 "kernel/src/deadline_probe.rs" = 6 # Native deadline measurement callbacks/Host adapter.
 
@@ -349,9 +333,9 @@ version = 1
 "arch/x86_64/native_math.rs" = 3 # Assembly SysV caller and authenticated startup check.
 "arch/x86_64/owned_mapping_tests.rs" = 2 # Numeric exclusive-arena publication and fault-injection model.
 
-"kernel/src/native_virtio_audio.rs" = 14 # ADR0129/0141: virtio PCM worker and diagnostic ABI.
+"kernel/src/native_virtio_audio.rs" = 11
 
-"kernel/src/shell_native.rs" = 95 # Native shell exports and borrowed frame, command, title and applet buffers.
+"kernel/src/shell_native.rs" = 79
 
 
 
@@ -361,7 +345,6 @@ version = 1
 
 
 # Default-disabled native idle scalars; no pointer or trusted-boundary additions.
-"tests/shell-replay/fixtures/interaction-service.rs" = 3 # Test-only single-owner NativeServices and authentic C ABI exports.
 
 # Native-capacity actual-body host fixtures; no native/production unsafe.
 
@@ -369,8 +352,6 @@ version = 1
 
 
 
-"tests/browser-services/tests/id_admission.rs" = 7 # System allocator delegation with one armed rejection.
-"tests/browser-services/tests/request_admission.rs" = 1 # Borrowed request descriptor for synchronous native admission.
 "services/filesystem/tests/read_snapshot.rs" = 7 # Exact System allocator forwarding and selected rejection.
 
 "services/filesystem/tests/resource.rs" = 7 # Exact System allocator forwarding and selected rejection.
@@ -419,12 +400,13 @@ version = 1
 
 "arch/x86_64/reserved_mapping.rs" = 9 # Authenticated commit/protect/decommit/retire transactions only.
 "arch/x86_64/win64.rs" = 29 # M0 Win64 GS_BASE TEB bridge, recoverable #PF dispatch, and ExitProcess jump.
-"kernel/src/win64_crt.rs" = 86
-"kernel/src/win64_extended.rs" = 8
-"kernel/src/win64_heap.rs" = 18
+"kernel/src/win64_crt.rs" = 74
+"kernel/src/win64_extended.rs" = 6
+"kernel/src/win64_heap.rs" = 2
 "kernel/src/win64_va_slab.rs" = 1 # Zeroing pages under DerpL va_folio busy ticket.
-"kernel/src/win64_audio.rs" = 5 # Win64 WASAPI COM vtables and winmm waveOut bridge over audio_session.
-"kernel/src/win64_runtime.rs" = 223 # M0+M1+M2+M3+M4 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, Vulkan instance/surface/swapchain lifecycle, NT timer/delay, and Win32 ABI thunks.
+"kernel/src/win64_audio.rs" = 1 # Win64 WASAPI COM vtables and winmm waveOut bridge over audio_session.
+"kernel/src/native_threads.rs" = 2 # Native kernel SMP worker stack ownership and scheduler spawn entry.
+"kernel/src/win64_runtime.rs" = 189 # M0+M1+M2+M3+M4 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, Vulkan instance/surface/swapchain lifecycle, NT timer/delay, and Win32 ABI thunks.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.
 
@@ -478,11 +460,10 @@ version = 1
 
 
 # ADR0137: native GPU, current Rust platform and qualification boundaries.
-"kernel/src/browser_gpu.rs" = 15
 "kernel/src/mesa_gpu.rs" = 176 # Progress ABI type/function, serialized retained-owner borrow and three exclusive live output pointers; retirement still owns release.
 "kernel/src/mesa_guest.rs" = 10
 "kernel/src/mesa_runtime.rs" = 9
-"kernel/src/mesa_scene.rs" = 51 # ADR0141: independently reviewed native boundary.
+"kernel/src/mesa_scene.rs" = 41
 "kernel/src/mesa_scene_benchmark.rs" = 4
 "kernel/src/nvidia/nvidia_compute_memory.rs" = 4
 "kernel/src/nvidia/nvidia_gr_channel.rs" = 36
@@ -491,17 +472,6 @@ version = 1
 "kernel/src/nvidia/nvidia_retained_render.rs" = 73 # Explicit mode preserves the scanout producer/retirement contract.
 "kernel/src/nvidia/nvidia_retained_shutdown.rs" = 4
 "kernel/src/nvidia/nvidia_video_channel.rs" = 8
-"personality/browser-runtime/tests/deadline_abi.rs" = 6
-"toolchains/cxx/current/native-runtime/src/wasm_probe.rs" = 1
-"toolchains/cxx/current/rust-platform/alloc.rs" = 10
-"toolchains/cxx/current/rust-platform/error.rs" = 2
-"toolchains/cxx/current/rust-platform/futex.rs" = 4
-"toolchains/cxx/current/rust-platform/key.rs" = 10
-"toolchains/cxx/current/rust-platform/random.rs" = 2
-"toolchains/cxx/current/rust-platform/stdio.rs" = 3
-"toolchains/cxx/current/rust-platform/tests.rs" = 14
-"toolchains/cxx/current/rust-platform/thread.rs" = 15
-"toolchains/cxx/current/rust-platform/time.rs" = 2
 "toolchains/mesa/export_store.rs" = 6
 "toolchains/mesa/nak_runtime.rs" = 4
 "toolchains/mesa/nak_runtime_host.rs" = 5
@@ -518,7 +488,7 @@ version = 1
 
 # Native application ABI: authenticated UI owner, retained Arc window/consumer
 # handles, trusted C arguments, and serialized GPU callbacks.
-"kernel/src/native_application.rs" = 101 # ADR0141: independently reviewed native boundary.
+"kernel/src/native_application.rs" = 95 # ADR0141: independently reviewed native boundary.
 
 # ADR0138: retained VRAM and direct presentation ownership, exact reviewed counts.
 "kernel/src/nvidia/nvidia_bar1.rs" = 11
@@ -526,7 +496,7 @@ version = 1
 
 
 
-"kernel/src/application_runtime.rs" = 4 # Retained shared services publication, console exclusion and ELF symbols.
+"kernel/src/application_runtime.rs" = 3 # Retained shared services publication, console exclusion and ELF symbols.
 
 
 
@@ -540,15 +510,14 @@ version = 1
 "arch/x86_64/package_energy.rs" = 2
 "arch/x86_64/tco.rs" = 12
 "kernel/src/boot_console.rs" = 2
-"kernel/src/desktop_window.rs" = 17 # ADR0141, two scalar WSI timeline exports (no pointer access).
-"kernel/src/intel/intel_application.rs" = 38
+"kernel/src/desktop_window.rs" = 16
+"kernel/src/intel/intel_application.rs" = 35
 "kernel/src/intel/intel_memory.rs" = 34
 "kernel/src/intel/intel_owner.rs" = 123
 "kernel/src/intel/intel_scene.rs" = 10
 "kernel/src/iwlwifi_device.rs" = 20
 "kernel/src/native_usb_audio.rs" = 10 # ADR0141: independently reviewed native boundary.
 "kernel/src/nvme_device.rs" = 4
-"kernel/src/remote_control.rs" = 2
 "kernel/src/system_power.rs" = 1 # Firmware reset descriptor validated during ACPI discovery.
 "kernel/src/usb_device/cameras.rs" = 8
 "kernel/src/usb_device.rs" = 6
@@ -557,9 +526,19 @@ version = 1
 "toolchains/mesa/compile_guard.rs" = 5
 
 # Flat-space Linux x86_64 ELF64 personality: CPL0 LSTAR trampoline and syscall bridge.
-"arch/aarch64/linux_syscall.rs" = 3
+"arch/aarch64/linux_syscall.rs" = 9 # EL1h SVC #0 trampoline, TPIDR_EL0 TLS, and thread enter/clone/exit assembly.
 "arch/x86_64/linux_syscall.rs" = 16
-"kernel/src/linux_runtime.rs" = 39
+"kernel/src/linux_runtime.rs" = 18
+"kernel/src/linux_vulkan.rs" = 14 # Native Vulkan dispatch, device memory and scene lifetime.
 
 # Formally verified freestanding DerpL kernel module FFI bridge (derp_trap + derp_kernel_alloc/free + C ABI calls + synchronous trampolines).
-"kernel/src/derpl_bridge.rs" = 17
+"kernel/src/derpl_bridge.rs" = 42
+"drivers/block/src/cache_ffi.rs" = 4
+"services/filesystem/src/vfs_ffi.rs" = 2
+"services/filesystem/src/fc_ffi.rs" = 6
+"ui/scene/src/scene_ffi.rs" = 11
+"ui/desktop/src/dwm_ffi.rs" = 15
+"personality/linux/src/levm_ffi.rs" = 1
+"personality/win64/src/derpl_ffi.rs" = 3
+"services/ext4/src/e4m_ffi.rs" = 2
+"kernel/src/desktop_gpu.rs" = 10

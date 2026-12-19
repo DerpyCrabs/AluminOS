@@ -3,47 +3,31 @@
 use crate::{
     Error, Transport, Width,
     pci::{DeviceKind, Modern},
-    queue::{Layout, SplitQueue},
+    queue::SplitQueue,
+    vq_ffi::{VqJob, check},
 };
 const PERIOD_BYTES: usize = 1920;
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Idle,
-    Prepared,
-    Running,
-    Stopped,
-    Failed,
-}
 pub struct Driver<T: Transport> {
     transport: Modern<T>,
     queues: [SplitQueue<T::Memory, 2>; 4],
-    notify: [u64; 4],
     stream: u32,
     budget: usize,
-    tx_pending: bool,
-    state: State,
 }
 impl<T: Transport> Driver<T> {
     pub fn initialize(backend: T, budget: usize) -> Result<Self, Error> {
         let mut transport = Modern::discover_device(backend, DeviceKind::Sound)?;
         let result = (|| {
             transport.initialize(budget)?;
-            let mut queues = alloc::vec::Vec::new();
-            let mut notify = [0; 4];
-            for index in 0..4 {
-                if transport.queue_size(index as u16, 2)? != 2 {
-                    return Err(Error::Queue);
-                }
-                let layout = Layout::new(2, PERIOD_BYTES + 4)?;
-                let mut queue = SplitQueue::new(transport.allocate(layout)?, layout)?;
-                queue.before_doorbell();
-                notify[index] = transport.configure_queue(index as u16, 2, queue.addresses())?;
-                queues.push(queue);
-            }
+            let queues = [
+                transport.queue(0)?,
+                transport.queue(1)?,
+                transport.queue(2)?,
+                transport.queue(3)?,
+            ];
             transport.finish()?;
-            Ok((queues.try_into().map_err(|_| Error::Queue)?, notify))
+            Ok(queues)
         })();
-        let (queues, notify) = match result {
+        let queues = match result {
             Ok(value) => value,
             Err(e) => {
                 transport.fail();
@@ -53,11 +37,8 @@ impl<T: Transport> Driver<T> {
         let mut driver = Self {
             transport,
             queues,
-            notify,
             stream: 0,
             budget,
-            tx_pending: false,
-            state: State::Idle,
         };
         let result = (|| {
             let generation = driver.transport.generation()?;
@@ -71,7 +52,7 @@ impl<T: Transport> Driver<T> {
                 for (at, value) in [(0, 0x100u32), (4, stream), (8, 1), (12, 32)] {
                     request[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
-                driver.request(0, &request, &mut response, budget)?;
+                driver.request(&request, &mut response, budget, false)?;
                 let formats = u64::from_le_bytes(response[12..20].try_into().unwrap());
                 let rates = u64::from_le_bytes(response[20..28].try_into().unwrap());
                 if response[28] == 0
@@ -93,67 +74,82 @@ impl<T: Transport> Driver<T> {
         Ok(driver)
     }
     fn fail(&mut self) {
-        self.state = State::Failed;
         self.transport.fail();
     }
     fn request(
         &mut self,
-        index: usize,
         request: &[u8],
         response: &mut [u8],
         budget: usize,
+        discard: bool,
     ) -> Result<(), Error> {
-        if self.state == State::Failed {
-            return Err(Error::Status);
-        }
         if budget == 0 {
             return Err(Error::Bounds);
         }
-        self.submit(index,request,response.len())?;
+        self.submit(0, request, discard)?;
         for _ in 0..budget {
-            if self.poll(index,response)?.is_some() { return Ok(()); }
+            if self.poll(0, response)?.is_some() {
+                return Ok(());
+            }
             core::hint::spin_loop();
         }
-        self.fail(); Err(Error::Busy)
+        self.fail();
+        Err(Error::Busy)
     }
-    fn submit(&mut self,index:usize,request:&[u8],response_len:usize)->Result<(),Error> {
-        let result=(|| {
-            if self.state==State::Failed || self.transport.status()?!=15 {return Err(Error::Status);}
-            let queue=&mut self.queues[index];
-            for (at,word) in request.chunks_exact(4).enumerate() {
-                queue.write_buffer(0,at*4,Width::U32,u32::from_le_bytes(word.try_into().unwrap()) as u64)?;
-            }
-            for at in (0..response_len).step_by(4) {queue.write_buffer(1,at,Width::U32,0)?;}
-            queue.submit_request(0,request.len() as u32,1,response_len as u32)?;
-            queue.before_doorbell();self.transport.notify(index as u16,self.notify[index])
+    fn submit(&mut self, index: usize, request: &[u8], discard: bool) -> Result<(), Error> {
+        let selection = self.transport.job(VqJob {
+            index: index as u32,
+            code: u32::from_le_bytes(request[..4].try_into().unwrap()),
+            bytes: request.len() as u32,
+            discard,
+            ..Default::default()
+        });
+        // Control requests have fixed sizes. A rejected SET_PARAMS indicates
+        // a stream that is already configured.
+        if index == 0 && selection.status == 2 {
+            return Err(Error::Status);
+        }
+        check(selection.status)?;
+        let result = (|| {
+            self.transport.health(0)?;
+            let queue = &mut self.queues[index];
+            let plan = selection.request;
+            queue.write_payload(plan.head as u16, 0, request)?;
+            queue.fill_payload(plan.tail as u16, 0, plan.response as usize, 0)?;
+            queue.post(plan)?;
+            self.transport.kick(index as u32, queue)
         })();
-        if result.is_err(){self.fail();} result
+        if result.is_err() {
+            self.fail();
+        }
+        result
     }
-    fn poll(&mut self,index:usize,response:&mut [u8])->Result<Option<()>,Error> {
-        let result=(|| {
-            if self.state==State::Failed || self.transport.status()?!=15 {return Err(Error::Status);}
-            let queue=&mut self.queues[index];
-            let Some(done)=queue.pop_used()? else {return Ok(None);};
-            if done.id!=0 || done.len!=response.len() as u32 {return Err(Error::Queue);}
-            for (at,word) in response.chunks_exact_mut(4).enumerate() {
-                word.copy_from_slice(&(queue.read_buffer(1,at*4,Width::U32)? as u32).to_le_bytes());
+    fn poll(&mut self, index: usize, response: &mut [u8]) -> Result<Option<()>, Error> {
+        let result = (|| {
+            self.transport.health(0)?;
+            let queue = &mut self.queues[index];
+            let Some((used, mut reply)) = self.transport.pop(index as u32, queue)? else {
+                return Ok(None);
+            };
+            if used.len as usize == response.len() {
+                queue.read_payload(used.id + 1, 0, response)?;
+                reply.status = u32::from_le_bytes(response[..4].try_into().unwrap());
             }
-            if response[..4]!=0x8000u32.to_le_bytes(){return Err(Error::Config);}
+            self.transport.reply(reply)?;
             Ok(Some(()))
         })();
-        if result.is_err(){self.fail();} result
+        if result.is_err() {
+            self.fail();
+        }
+        result
     }
-
-    fn control(&mut self, code: u32, budget: usize) -> Result<(), Error> {
+    fn control(&mut self, code: u32, budget: usize, discard: bool) -> Result<(), Error> {
         let mut request = [0u8; 8];
         request[..4].copy_from_slice(&code.to_le_bytes());
         request[4..].copy_from_slice(&self.stream.to_le_bytes());
-        self.request(0, &request, &mut [0; 4], budget)
+        self.request(&request, &mut [0; 4], budget, discard)
     }
     pub fn prepare(&mut self, budget: usize) -> Result<(), Error> {
-        if self.state != State::Idle {
-            return Err(Error::Status);
-        }
         let mut request = [0u8; 24];
         for (at, value) in [
             (0, 0x101u32),
@@ -164,70 +160,57 @@ impl<T: Transport> Driver<T> {
             request[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         request[20..24].copy_from_slice(&[2, 5, 7, 0]);
-        self.request(0, &request, &mut [0; 4], budget)?;
-        self.control(0x102, budget)?;
-        self.state = State::Prepared;
-        Ok(())
+        self.request(&request, &mut [0; 4], budget, false)?;
+        self.control(0x102, budget, false)
     }
     pub fn start(&mut self, budget: usize) -> Result<(), Error> {
-        if !matches!(self.state, State::Prepared | State::Stopped) {
-            return Err(Error::Status);
-        }
-        self.control(0x104, budget)?;
-        self.state = State::Running;
-        Ok(())
+        self.control(0x104, budget, false)
     }
     /// Exactly one 10ms period (480 stereo frames). Completion releases the
     /// copied DMA buffer only after the host's PCM status has been acquired.
-    pub fn write(&mut self,samples:&[i16],budget:usize)->Result<(),Error> {
+    pub fn write(&mut self, samples: &[i16], budget: usize) -> Result<(), Error> {
         use aluminos_audio::QueuedPlayback;
-        if budget==0 {return Err(Error::Bounds);}
-        self.try_write_period(samples).map_err(|e|match e {aluminos_audio::Error::Busy=>Error::Busy,aluminos_audio::Error::InvalidPeriod=>Error::Bounds,_=>Error::Status})?;
+        if budget == 0 {
+            return Err(Error::Bounds);
+        }
+        self.try_write_period(samples).map_err(|e| match e {
+            aluminos_audio::Error::Busy => Error::Busy,
+            aluminos_audio::Error::InvalidPeriod => Error::Bounds,
+            _ => Error::Status,
+        })?;
         for _ in 0..budget {
-            if self.poll_period().map_err(|_|Error::Config)?.is_some(){return Ok(());}
+            if self.poll_period().map_err(|_| Error::Config)?.is_some() {
+                return Ok(());
+            }
             core::hint::spin_loop();
         }
-        self.fail();Err(Error::Busy)
+        self.fail();
+        Err(Error::Busy)
     }
     pub fn stop(&mut self, budget: usize) -> Result<(), Error> {
-        if self.state != State::Running {
-            return Err(Error::Status);
-        }
-        self.control(0x105, budget)?;
-        self.state = State::Stopped;
-        Ok(())
+        self.control(0x105, budget, false)
     }
     /// Stop and discard queued PCM. RELEASE makes the device flush outstanding
     /// I/O; keep its DMA storage owned until both control and TX used status are
     /// acquired. Ordinary release still rejects an unacquired pending period.
-    pub fn discard(&mut self,budget:usize)->Result<Option<aluminos_audio::Completion>,Error> {
+    pub fn discard(&mut self, budget: usize) -> Result<Option<aluminos_audio::Completion>, Error> {
         use aluminos_audio::QueuedPlayback;
-        if self.state==State::Running {self.stop(budget)?;}
-        if self.state!=State::Stopped {return Err(Error::Status);}
-        let pending=self.tx_pending;
-        self.control(0x103,budget)?;
-        let completion=if pending {
-            match self.poll_period() {
-                Ok(Some(done))=>Some(done),
-                // Virtio1.2 section5.14.6.6.5: RELEASE must not complete before
-                // every pending I/O message. Missing status is a device fault.
-                _=>{self.fail();return Err(Error::Queue);}
-            }
-        } else {None};
-        self.state=State::Idle;
-        Ok(completion)
+        // A stopped stream rejects STOP. RELEASE with discard is accepted
+        // only in the stopped state, and requires any TX reply to be visible.
+        match self.stop(budget) {
+            Ok(()) | Err(Error::Status) => {}
+            Err(e) => return Err(e),
+        }
+        self.control(0x103, budget, true)?;
+        self.poll_period().map_err(|_| Error::Queue)
     }
     pub fn release(&mut self, budget: usize) -> Result<(), Error> {
-        if self.tx_pending {return Err(Error::Busy);}
-        if !matches!(self.state, State::Prepared | State::Stopped) {
-            return Err(Error::Status);
+        if self.queues[2].outstanding() != 0 {
+            return Err(Error::Busy);
         }
-        self.control(0x103, budget)?;
-        self.state = State::Idle;
-        Ok(())
+        self.control(0x103, budget, false)
     }
 }
-extern crate alloc;
 
 impl<T: Transport> aluminos_audio::Playback for Driver<T> {
     fn format(&self) -> aluminos_audio::Format {
@@ -250,7 +233,7 @@ impl<T: Transport> aluminos_audio::Playback for Driver<T> {
             .map_err(|_| aluminos_audio::Error::Device)
     }
     fn end(&mut self) -> Result<(), aluminos_audio::Error> {
-        if self.tx_pending {
+        if self.queues[2].outstanding() != 0 {
             return Err(aluminos_audio::Error::Busy);
         }
         self.stop(self.budget)
@@ -259,23 +242,34 @@ impl<T: Transport> aluminos_audio::Playback for Driver<T> {
     }
 }
 
-impl<T:Transport> aluminos_audio::QueuedPlayback for Driver<T> {
-    fn try_write_period(&mut self,samples:&[i16])->Result<(),aluminos_audio::Error> {
+impl<T: Transport> aluminos_audio::QueuedPlayback for Driver<T> {
+    fn try_write_period(&mut self, samples: &[i16]) -> Result<(), aluminos_audio::Error> {
         use aluminos_audio::Error as E;
-        if self.state!=State::Running {return Err(E::Device);}
-        if samples.len()!=PERIOD_BYTES/2 {return Err(E::InvalidPeriod);}
-        if self.tx_pending {return Err(E::Busy);}
-        let mut request=[0u8;PERIOD_BYTES+4];request[..4].copy_from_slice(&self.stream.to_le_bytes());
-        for (sample,bytes) in samples.iter().zip(request[4..].chunks_exact_mut(2)){bytes.copy_from_slice(&sample.to_le_bytes());}
-        self.tx_pending=true;
-        self.submit(2,&request,8).map_err(|_|E::Device)
+        if samples.len() != PERIOD_BYTES / 2 {
+            return Err(E::InvalidPeriod);
+        }
+        let mut request = [0u8; PERIOD_BYTES + 4];
+        request[..4].copy_from_slice(&self.stream.to_le_bytes());
+        for (sample, bytes) in samples.iter().zip(request[4..].chunks_exact_mut(2)) {
+            bytes.copy_from_slice(&sample.to_le_bytes());
+        }
+        self.submit(2, &request, false).map_err(|e| match e {
+            Error::Busy => E::Busy,
+            _ => E::Device,
+        })
     }
-    fn poll_period(&mut self)->Result<Option<aluminos_audio::Completion>,aluminos_audio::Error> {
-        if self.state==State::Failed {return Err(aluminos_audio::Error::Device);}
-        if !self.tx_pending {return Ok(None);}
-        let mut response=[0u8;8];
-        if self.poll(2,&mut response).map_err(|_|aluminos_audio::Error::Device)?.is_none(){return Ok(None);}
-        self.tx_pending=false;
-        Ok(Some(aluminos_audio::Completion{frames:480,latency_frames:u32::from_le_bytes(response[4..8].try_into().unwrap())/4}))
+    fn poll_period(&mut self) -> Result<Option<aluminos_audio::Completion>, aluminos_audio::Error> {
+        let mut response = [0u8; 8];
+        if self
+            .poll(2, &mut response)
+            .map_err(|_| aluminos_audio::Error::Device)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(aluminos_audio::Completion {
+            frames: 480,
+            latency_frames: u32::from_le_bytes(response[4..8].try_into().unwrap()) / 4,
+        }))
     }
 }

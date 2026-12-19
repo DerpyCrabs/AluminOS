@@ -1,0 +1,721 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import wire.{ OK, IO, UNSUP, DMA, BUSY, RESPONSE, FAILED, TIMEOUT, STREAM_STATE, ADDRESS, HdaRings, reset, submit, response, next_response };
+import pcm.{ HdaLayout, HdaDescriptor, HdaClock, HdaPosition, HdaRefill, WIRE, pair, separate, validate, descriptor,
+    clock_reset, observe, refill, check_played, available, publish };
+
+pub const START: u8 = 1u8;
+pub const EXEC: u8 = 2u8;
+pub const D0: u8 = 3u8;
+pub const PRIME: u8 = 4u8;
+pub const OUTPUT: u8 = 5u8;
+pub const STREAM: u8 = 6u8;
+pub const POSITION: u8 = 7u8;
+pub const CLOCK: u8 = 8u8;
+pub const COPY: u8 = 9u8;
+pub const STOP_OUTPUT: u8 = 10u8;
+pub const STOP: u8 = 11u8;
+
+@repr(C)
+pub struct HdaRequest {
+    pub op: u8 = 0u8, pub tag: u8 = 0u8, pub codec: u8 = 0u8, pub node: u8 = 0u8,
+    pub word: u32 = 0u32, pub buffer: u32 = 0u32, pub samples: usize = 0usize, pub layout: HdaLayout,
+}
+
+pub const READ: u8 = 1u8;
+pub const WRITE: u8 = 2u8;
+pub const COMMAND: u8 = 3u8;
+pub const REPLY: u8 = 4u8;
+pub const PUBLISH: u8 = 5u8;
+pub const ACQUIRE: u8 = 6u8;
+pub const NOW: u8 = 7u8;
+pub const WAIT: u8 = 8u8;
+pub const BDL: u8 = 9u8;
+pub const PERIOD: u8 = 10u8;
+
+// For each nonzero action perform one operation outside the lock. Echo seq
+// with status and read data (value, extra for RIRB, time for NOW). On error
+// reg and the two data fields carry fault details. Step is diagnostic only.
+// BDL uses address, value (length), extra (IOC). PERIOD copies caller samples.
+// On completion value is the codec mask, reply, writable flag or copy result.
+@repr(C)
+pub struct HdaIo {
+    pub seq: u64 = 0u64, pub action: u8 = 0u8, pub width: u8 = 0u8, pub reg: u16 = 0u16,
+    pub index: u16 = 0u16, pub step: u16 = 0u16, pub status: u32 = OK,
+    pub value: u32 = 0u32, pub extra: u32 = 0u32, pub address: u64 = 0u64,
+    pub time: u64 = 0u64, pub frames: u64 = 0u64, pub next: u64 = 0u64,
+}
+
+pub linear struct ControllerOwner { id: u64 }
+pub linear struct StreamLease { base: u16 }
+pub linear struct CorbCommand { word: u32, index: u16 }
+enum Owner { Empty, Held(ControllerOwner) }
+enum Stream { Stopped, Active(StreamLease) }
+enum Flight { Idle, Sent(CorbCommand) }
+
+struct Poll {
+    reg: u16 = 0u16, width: u8 = 0u8, mask: u32 = 0u32, expected: u32 = 0u32,
+    delay: u64 = 0u64, resume: u16 = 0u16, start: u64 = 0u64,
+}
+
+linear struct Device {
+    owner: Owner, stream: Stream, flight: Flight, serial: u64 = 0u64, seq: u64 = 0u64,
+    corb: u64 = 0u64, rirb: u64 = 0u64, self_clear: bool = false,
+    started: bool = false, healthy: bool = false, rings: HdaRings, codecs: u32 = 0u32,
+    control: u32 = 0u32, cs: u32 = 0u32, rs: u32 = 0u32, word: u32 = 0u32,
+    start: u64 = 0u64, power_start: u64 = 0u64, powering: bool = false,
+    v: u32 = 0u32, ext: u32 = 0u32, index: u16 = 0u16, fifo: u32 = 0u32, bytes: u32 = 0u32,
+    clock: HdaClock, refill: HdaRefill, ticking: bool = false, streaming: bool = false,
+    copying: bool = false, stopping: bool = false, retry: bool = false, saved: HdaIo,
+    request: HdaRequest, step: u16 = 0u16, poll: Poll,
+}
+
+fn empty() -> Device {
+    return Device { owner: Owner.Empty, stream: Stream.Stopped, flight: Flight.Idle, rings: HdaRings { ..default },
+        clock: HdaClock { ..default }, refill: HdaRefill { ..default }, saved: HdaIo { ..default },
+        request: HdaRequest { layout: HdaLayout { ..default }, ..default }, poll: Poll { ..default }, ..default };
+}
+
+static DEVICES: [StaticIrqLinearOrderedMutex[Device, 2]; 8] = [
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+    StaticIrqLinearOrderedMutex::[Device, 2].new(empty()),
+];
+
+fn slot(id: u64) -> usize
+ensures(result < 8usize && result == ((id & 7u64) as usize)) { return (id & 7u64) as usize; }
+
+fn held(d: Device, id: u64) -> bool
+ensures(result == (match d.owner { Owner.Empty => false, Owner.Held(o) => o.id == id })) {
+    return match d.owner { Owner.Empty => false, Owner.Held(o) => o.id == id };
+}
+
+fn take(inout d: Device, i: usize, corb: u64, rirb: u64, self_clear: bool) -> u64
+ensures(result == 0u64 || (slot(result) == i && !d.started && !d.healthy && d.step == 0u16)) {
+    if i >= 8usize || d.serial > u64.MAX - 15u64 || slot(d.serial) != 0usize { return 0u64; }
+    let id = d.serial + 8u64 + (i as u64);
+    let owner = inout d.owner;
+    match move owner {
+        Owner.Held(o) => { owner = Owner.Held(move o); return 0u64; },
+        Owner.Empty => { owner = Owner.Held(ControllerOwner { id: id }); },
+    }
+    d.serial += 8u64;
+    d.corb = corb;
+    d.rirb = rirb;
+    d.self_clear = self_clear;
+    d.started = false;
+    d.healthy = false;
+    d.step = 0u16;
+    d.seq = 0u64;
+    d.codecs = 0u32;
+    return id;
+}
+
+// A claim is retained on every failure, including a failed START. Only a
+// successful STOP allows the adapter to reclaim DMA allocations.
+pub fn claim(corb: u64, rirb: u64, self_clear: bool) -> u64 can(LockLevel <= 2) {
+    for i in 0usize..8usize {
+        let id = DEVICES[i].with::[u64](|inout d| take(inout d, i, corb, rirb, self_clear));
+        if id != 0u64 { return id; }
+    }
+    return 0u64;
+}
+
+pub fn codecs(id: u64) -> u16 can(LockLevel <= 2) {
+    return DEVICES[slot(id)].with::[u16](|inout d| {
+            if !held(d, id) { return 0u16; }
+            return d.codecs as u16;
+        });
+}
+
+fn release(inout o: Owner)
+ensures(match o { Owner.Empty => true, _ => false }) {
+    match move o {
+        Owner.Empty => {},
+        Owner.Held(h) => { let ControllerOwner { id: _ } = move h; },
+    }
+    o = Owner.Empty;
+}
+
+fn base(d: Device) -> u16
+ensures(result == (match d.stream { Stream.Stopped => 0u16, Stream.Active(l) => l.base })) {
+    return match d.stream { Stream.Stopped => 0u16, Stream.Active(l) => l.base };
+}
+
+fn lease(inout s: Stream, b: u16) -> bool
+ensures(!result || (match s { Stream.Active(h) => h.base == b, _ => false })) {
+    match move s {
+        Stream.Active(l) => { s = Stream.Active(move l); return false; },
+        Stream.Stopped => {},
+    }
+    s = Stream.Active(StreamLease { base: b });
+    return match s { Stream.Active(h) => h.base == b, _ => false };
+}
+
+fn stopped(inout s: Stream)
+ensures(match s { Stream.Stopped => true, _ => false }) {
+    match move s {
+        Stream.Stopped => {},
+        Stream.Active(l) => { let StreamLease { base: _ } = move l; },
+    }
+    s = Stream.Stopped;
+}
+
+fn send(inout f: Flight, word: u32, index: u16) -> bool
+ensures(!result || (match f { Flight.Sent(h) => h.word == word && h.index == index, _ => false })) {
+    match move f {
+        Flight.Sent(c) => { f = Flight.Sent(move c); return false; },
+        Flight.Idle => {},
+    }
+    f = Flight.Sent(CorbCommand { word: word, index: index });
+    return match f { Flight.Sent(h) => h.word == word && h.index == index, _ => false };
+}
+
+fn retire(inout f: Flight)
+ensures(match f { Flight.Idle => true, _ => false }) {
+    match move f {
+        Flight.Idle => {},
+        Flight.Sent(c) => { let CorbCommand { word: _, index: _ } = move c; },
+    }
+    f = Flight.Idle;
+}
+
+// The adapter permanently retains the device and all DMA allocations on drop.
+// Discard the software state without issuing MMIO or granting a stop result.
+fn discard(inout d: Device, id: u64) -> bool
+ensures(!result || (!d.healthy && !d.streaming && !d.ticking && d.step == 0u16))
+ensures(!result || (match d.owner { Owner.Empty => true, _ => false }))
+ensures(!result || (match d.stream { Stream.Stopped => true, _ => false }))
+ensures(!result || (match d.flight { Flight.Idle => true, _ => false })) {
+    if !held(d, id) { return false; }
+    d.healthy = false;
+    d.ticking = false;
+    d.streaming = false;
+    d.step = 0u16;
+    retire(inout d.flight);
+    stopped(inout d.stream);
+    release(inout d.owner);
+    return true;
+}
+
+pub fn quarantine(id: u64) -> bool can(LockLevel <= 2) {
+    return DEVICES[slot(id)].with::[bool](|inout d| discard(inout d, id));
+}
+
+fn done(status: u32) -> HdaIo
+ensures(result.status == status && result.action == 0u8 && result.step == 0u16) {
+    return HdaIo { status: status, ..default };
+}
+
+fn action(step: u16, op: u8) -> HdaIo
+ensures(result.step == step && result.action == op && result.status == OK) {
+    return HdaIo { step: step, action: op, ..default };
+}
+
+fn read(step: u16, reg: u16, width: u8) -> HdaIo
+ensures(result.step == step && result.action == READ && result.reg == reg && result.width == width && result.status == OK) {
+    return HdaIo { action: READ, step: step, reg: reg, width: width, ..default };
+}
+
+fn write(step: u16, reg: u16, width: u8, value: u32) -> HdaIo
+ensures(result.step == step && result.action == WRITE && result.reg == reg && result.width == width && result.value == value && result.status == OK) {
+    return HdaIo { action: WRITE, step: step, reg: reg, width: width, value: value, ..default };
+}
+
+fn poll(inout d: Device, resume: u16, reg: u16, width: u8, mask: u32, expected: u32) -> HdaIo {
+    d.poll = Poll { resume: resume, reg: reg, width: width, mask: mask, expected: expected, ..default };
+    return action(200u16, NOW);
+}
+
+fn delay(inout d: Device, resume: u16, ns: u64) -> HdaIo {
+    d.poll = Poll { resume: resume, delay: ns, ..default };
+    return action(200u16, NOW);
+}
+
+fn elapsed(now: u64, start: u64) -> u64
+ensures(result == (if now >= start { now - start } else { 0u64 })) {
+    if now < start { return 0u64; }
+    return now - start;
+}
+
+fn timeout(reg: u16) -> HdaIo
+ensures(result.reg == reg && result.status == TIMEOUT && result.action == 0u8) { return HdaIo { status: TIMEOUT, reg: reg, ..default }; }
+
+fn size_code(caps: u32) -> u32
+ensures(result <= 3u32 && (result == 3u32) == ((caps & 112u32) == 0u32))
+ensures((result == 2u32) == ((caps & 64u32) != 0u32)) {
+    if (caps & 64u32) != 0u32 { return 2u32; }
+    if (caps & 32u32) != 0u32 { return 1u32; }
+    if (caps & 16u32) != 0u32 { return 0u32; }
+    return 3u32;
+}
+
+fn entries(code: u32) -> u16 {
+    if code == 2u32 { return 256u16; }
+    if code == 1u32 { return 16u16; }
+    return 2u16;
+}
+
+// Steps 4..8 are shared by initial reset and final DMA shutdown.
+fn link(inout d: Device, s: u16, v: u32) -> HdaIo
+ensures(s != 16u16 || d.codecs == (v & 0x7fffu32))
+ensures(s != 40u16 || (d.healthy && result.value == d.codecs))
+ensures(s != 37u16 || result.action == PUBLISH)
+ensures(s != 38u16 || (result.reg == 0x5cu16 && result.value == 3u32))
+ensures(s != 39u16 || (result.reg == 0x4cu16 && result.value == 2u32)) {
+    match s {
+        0u16 => {
+            if !pair(d.corb, 1024u64, d.rirb, 2048u64, true) { return done(DMA); }
+            return read(1u16, 0u16, 2u8);
+        },
+        1u16 => {
+            if !pair(d.corb, 1024u64, d.rirb, 2048u64, (v & 1u32) != 0u32) { return done(DMA); }
+            return read(2u16, 3u16, 1u8);
+        },
+        2u16 => {
+            if v != 1u32 { return done(UNSUP); }
+            return write(4u16, 0x20u16, 4u8, 0u32);
+        },
+        4u16 => { return write(5u16, 0x4cu16, 1u8, 0u32); },
+        5u16 => { return write(6u16, 0x5cu16, 1u8, 0u32); },
+        6u16 => { return poll(inout d, 7u16, 0x4cu16, 1u8, 2u32, 0u32); },
+        7u16 => { return poll(inout d, 8u16, 0x5cu16, 1u8, 2u32, 0u32); },
+        8u16 => {
+            if d.request.op == STOP {
+                retire(inout d.flight);
+                release(inout d.owner);
+                return done(OK);
+            }
+            return read(9u16, 8u16, 4u8);
+        },
+        9u16 => { d.control = v & 0xfffffefeu32; return write(10u16, 8u16, 4u8, d.control); },
+        10u16 => { return poll(inout d, 11u16, 8u16, 4u8, 1u32, 0u32); },
+        11u16 => { return delay(inout d, 12u16, 100000u64); },
+        12u16 => { return write(13u16, 8u16, 4u8, d.control | 1u32); },
+        13u16 => { return poll(inout d, 14u16, 8u16, 4u8, 1u32, 1u32); },
+        14u16 => { return delay(inout d, 15u16, 521000u64); },
+        15u16 => { return read(16u16, 14u16, 2u8); },
+        16u16 => { d.codecs = v & 0x7fffu32; return write(17u16, 12u16, 2u8, 0u32); },
+        17u16 => { return read(18u16, 0x4eu16, 1u8); },
+        18u16 => {
+            d.cs = size_code(v);
+            if d.cs == 3u32 { return done(UNSUP); }
+            return read(19u16, 0x5eu16, 1u8);
+        },
+        19u16 => {
+            d.rs = size_code(v);
+            if d.rs == 3u32 { return done(UNSUP); }
+            return write(20u16, 0x4eu16, 1u8, d.cs);
+        },
+        20u16 => { return write(21u16, 0x5eu16, 1u8, d.rs); },
+        21u16 => { return write(22u16, 0x40u16, 4u8, d.corb as u32); },
+        22u16 => { return write(23u16, 0x44u16, 4u8, (d.corb >> 32u32) as u32); },
+        23u16 => { return write(24u16, 0x50u16, 4u8, d.rirb as u32); },
+        24u16 => { return write(25u16, 0x54u16, 4u8, (d.rirb >> 32u32) as u32); },
+        25u16 => { return write(26u16, 0x48u16, 2u8, 0u32); },
+        26u16 => { return write(27u16, 0x4au16, 2u8, 0x8000u32); },
+        27u16 => {
+            if !d.self_clear { return poll(inout d, 28u16, 0x4au16, 2u8, 0x8000u32, 0x8000u32); }
+            return poll(inout d, 30u16, 0x4au16, 2u8, 65535u32, 0u32);
+        },
+        28u16 => { return write(29u16, 0x4au16, 2u8, 0u32); },
+        29u16 => { return poll(inout d, 30u16, 0x4au16, 2u8, 65535u32, 0u32); },
+        30u16 => { return write(31u16, 0x58u16, 2u8, 0x8000u32); },
+        31u16 => { return poll(inout d, 32u16, 0x58u16, 2u8, 255u32, 0u32); },
+        32u16 => {
+            let code = reset(inout d.rings, entries(d.cs), entries(d.rs));
+            if code != OK { return done(code); }
+            return write(35u16, 0x5au16, 2u8, 1u32);
+        },
+        35u16 => { return write(36u16, 0x4du16, 1u8, 1u32); },
+        36u16 => { return write(37u16, 0x5du16, 1u8, 5u32); },
+        37u16 => { return action(38u16, PUBLISH); },
+        38u16 => { return write(39u16, 0x5cu16, 1u8, 3u32); },
+        39u16 => { return write(40u16, 0x4cu16, 1u8, 2u32); },
+        40u16 => { d.healthy = true; return HdaIo { value: d.codecs, ..default }; },
+        _ => { return done(FAILED); },
+    }
+}
+
+// A failed exchange leaves the ticket quarantined until the rings stop.
+fn exchange(inout d: Device, s: u16, a: HdaIo) -> HdaIo
+ensures(s != 49u16 || (result.action == NOW && result.step == 53u16))
+ensures(s != 51u16 || result.action == PUBLISH)
+ensures(s != 52u16 || result.status != OK || (result.reg == 0x48u16 && result.action == WRITE))
+ensures(s != 56u16 || result.action != ACQUIRE || (d.index < 256u16 && result.step == 57u16))
+ensures(s != 58u16 || (result.reg == 0x5du16 && result.value == 1u32)) {
+    let v = a.value;
+    match s {
+        49u16 => { return action(53u16, NOW); },
+        50u16 => {
+            let item = submit(inout d.rings, (v & 255u32) as u16, d.word);
+            if item.status != OK { return done(item.status); }
+            if !send(inout d.flight, d.word, item.value as u16) { return done(BUSY); }
+            return HdaIo { action: COMMAND, step: 51u16, index: item.value as u16, value: d.word, ..default };
+        },
+        51u16 => { return action(52u16, PUBLISH); },
+        52u16 => {
+            if let Flight.Sent(cmd) = d.flight { return write(49u16, 0x48u16, 2u8, cmd.index as u32); }
+            return done(FAILED);
+        },
+        53u16 => { d.start = a.time; return read(54u16, 0x4du16, 1u8); },
+        54u16 => {
+            if (v & 1u32) != 0u32 { return done(IO); }
+            return read(55u16, 0x5du16, 1u8);
+        },
+        55u16 => { d.ext = v; return read(56u16, 0x58u16, 2u8); },
+        56u16 => {
+            let item = next_response(inout d.rings, (v & 255u32) as u16, (d.ext & 4u32) != 0u32);
+            if item.status != OK { return done(item.status); }
+            if item.value >= 256u32 { return action(60u16, NOW); }
+            d.index = item.value as u16;
+            return action(57u16, ACQUIRE);
+        },
+        57u16 => { return HdaIo { action: REPLY, step: 58u16, index: d.index, ..default }; },
+        58u16 => { d.v = v; d.ext = a.extra; return write(59u16, 0x5du16, 1u8, 1u32); },
+        59u16 => {
+            let event = response(inout d.rings, d.v, d.ext);
+            if event.status != OK { return done(event.status); }
+            if event.unsolicited { return done(RESPONSE); }
+            retire(inout d.flight);
+            if d.request.op == EXEC { return HdaIo { value: event.value, ..default }; }
+            if !d.powering { return action(62u16, NOW); }
+            if (event.value & 256u32) != 0u32 { return done(IO); }
+            if (event.value & 255u32) == 0u32 { return done(OK); }
+            return action(63u16, NOW);
+        },
+        60u16 => {
+            if elapsed(a.time, d.start) >= 100000000u64 { return timeout(0x58u16); }
+            return action(61u16, WAIT);
+        },
+        61u16 => { return read(54u16, 0x4du16, 1u8); },
+        62u16 => {
+            d.powering = true;
+            d.power_start = a.time;
+            d.word = d.word | 0x80000u32;
+            return read(50u16, 0x4au16, 2u8);
+        },
+        63u16 => {
+            if elapsed(a.time, d.power_start) >= 100000000u64 { return timeout(0xf05u16); }
+            return action(64u16, WAIT);
+        },
+        64u16 => { return read(50u16, 0x4au16, 2u8); },
+        _ => { return done(FAILED); },
+    }
+}
+
+fn disjoint(d: Device, addr: u64, len: u64) -> bool {
+    return separate(addr, len, d.corb, 1024u64) && separate(addr, len, d.rirb, 2048u64);
+}
+
+fn prepare(inout d: Device, caps: u32) -> HdaIo
+ensures(result.status != OK || (result.action == WRITE && result.value == 0u32 && result.reg >= 128u16 && result.reg <= 608u16)) {
+    if (caps & 0xf000u32) == 0u32 { return done(UNSUP); }
+    let l = d.request.layout;
+    let n = validate(l, (caps & 1u32) != 0u32);
+    if n.status != OK || !disjoint(d, l.bdl, (l.periods as u64) * 16u64) || !disjoint(d, l.samples, n.value as u64) { return done(DMA); }
+    let b = (128u32 + 32u32 * ((caps >> 8u32) & 15u32)) as u16;
+    d.bytes = n.value;
+    if !lease(inout d.stream, b) { return done(BUSY); }
+    return write(71u16, b, 1u8, 0u32);
+}
+
+fn shutdown(inout d: Device, result_io: HdaIo) -> HdaIo
+ensures(!d.ticking && !d.streaming && d.stopping)
+ensures(match d.stream { Stream.Stopped => true, Stream.Active(l) => l.base == 0u16 || (result.reg == l.base && result.action == WRITE && result.value == 0u32) }) {
+    d.ticking = false;
+    d.streaming = false;
+    d.stopping = true;
+    d.saved = result_io;
+    let b = base(d);
+    if b != 0u16 { return write(71u16, b, 1u8, 0u32); }
+    if d.request.op == STOP { return write(4u16, 0x20u16, 4u8, 0u32); }
+    return result_io;
+}
+
+fn fill(inout d: Device) -> HdaIo
+ensures(result.action != PERIOD || result.index < d.request.layout.periods) {
+    if d.index >= d.request.layout.periods { return action(111u16, PUBLISH); }
+    let i = d.index;
+    d.index += 1u16;
+    return HdaIo { action: PERIOD, step: 110u16, index: i, ..default };
+}
+
+fn descriptors(inout d: Device, b: u16) -> HdaIo
+requires(b <= 608u16)
+ensures(result.action != BDL || (result.extra == 1u32 && result.index < d.request.layout.periods && result.value == d.request.layout.period_bytes)) {
+    let l = d.request.layout;
+    let i = d.index;
+    if i >= l.periods { return write(85u16, b + 24u16, 4u8, l.bdl as u32); }
+    var desc = HdaDescriptor { ..default };
+    let code = descriptor(l, i, inout desc);
+    if code != OK { return done(code); }
+    d.index += 1u16;
+    return HdaIo { action: BDL, step: 84u16, index: i, address: desc.address, value: desc.length, extra: desc.ioc, ..default };
+}
+
+// RUN clear, assert reset and deassert reset apply on both start and stop.
+// Only the final reset acknowledgment discharges a live stream lease.
+fn engine(inout d: Device, s: u16, a: HdaIo) -> HdaIo
+ensures(s != 86u16 || result.status != OK || result.action == PUBLISH)
+ensures(s != 88u16 || result.status != OK || (result.action == WRITE && result.value == 2u32 && d.ticking)) {
+    let b = base(d);
+    if b == 0u16 || b > 608u16 { return done(FAILED); }
+    let l = d.request.layout;
+    match s {
+        71u16 => { return poll(inout d, 72u16, b, 1u8, 2u32, 0u32); },
+        72u16 => { return write(73u16, b, 1u8, 1u32); },
+        73u16 => { return poll(inout d, 74u16, b, 1u8, 1u32, 1u32); },
+        74u16 => { return write(75u16, b, 1u8, 0u32); },
+        75u16 => { return poll(inout d, 76u16, b, 1u8, 1u32, 0u32); },
+        76u16 => {
+            if d.stopping {
+                stopped(inout d.stream);
+                if d.request.op == STOP { return write(4u16, 0x20u16, 4u8, 0u32); }
+                return d.saved;
+            }
+            return write(77u16, b + 2u16, 1u8, (d.request.tag as u32) << 4u32);
+        },
+        77u16 => { return write(78u16, b + 3u16, 1u8, 28u32); },
+        78u16 => { return write(79u16, b + 8u16, 4u8, d.bytes); },
+        79u16 => {
+            if l.periods == 0u16 { return done(DMA); }
+            return write(80u16, b + 12u16, 2u8, (l.periods as u32) - 1u32);
+        },
+        80u16 => { return write(81u16, b + 18u16, 2u8, WIRE as u32); },
+        81u16 => { return read(82u16, b + 16u16, 2u8); },
+        82u16 => { d.fifo = a.value; return action(83u16, NOW); },
+        83u16 => {
+            let code = clock_reset(inout d.clock, d.bytes, d.fifo, a.time, d.request.buffer);
+            if code != OK { return done(code); }
+            d.index = 0u16;
+            return descriptors(inout d, b);
+        },
+        84u16 => { return descriptors(inout d, b); },
+        85u16 => { return write(86u16, b + 28u16, 4u8, (l.bdl >> 32u32) as u32); },
+        86u16 => { return action(87u16, PUBLISH); },
+        87u16 => { return action(88u16, NOW); },
+        88u16 => {
+            let code = clock_reset(inout d.clock, d.bytes, d.fifo, a.time, d.request.buffer);
+            if code != OK { return done(code); }
+            d.ticking = true;
+            return write(89u16, b, 1u8, 2u32);
+        },
+        89u16 => { return poll(inout d, 90u16, b, 1u8, 2u32, 2u32); },
+        90u16 => {
+            if d.request.op == STREAM {
+                let code = refill(inout d.refill, l.period_bytes, l.periods, d.fifo);
+                if code != OK { return shutdown(inout d, done(code)); }
+                d.streaming = true;
+            }
+            return done(OK);
+        },
+        _ => { return done(FAILED); },
+    }
+}
+
+fn position_fault(pos: HdaPosition) -> HdaIo
+ensures(result.action == 0u8 && result.status == pos.status) {
+    if pos.status == TIMEOUT { return timeout(0x84u16); }
+    return HdaIo { status: pos.status, value: pos.fifo, address: pos.delta, time: pos.elapsed, ..default };
+}
+
+fn account(inout d: Device, now: u64) -> HdaIo
+ensures(result.action != PERIOD || (d.streaming && d.copying && result.index < 65535u16)) {
+    if !d.ticking { return done(FAILED); }
+    let pos = observe(inout d.clock, d.v, now);
+    if pos.status != OK { return position_fault(pos); }
+    if d.streaming && check_played(d.refill, pos.frames) != OK { return done(IO); }
+    var out = HdaIo { frames: pos.frames, time: pos.observed_ns, ..default };
+    if d.request.op == POSITION { return out; }
+    if !d.streaming { return done(FAILED); }
+    if d.copying {
+        let code = publish(inout d.refill, pos.frames);
+        if code != OK { return done(code); }
+        return HdaIo { value: 1u32, ..default };
+    }
+    let slot_info = available(d.refill, pos.frames);
+    if d.request.op == CLOCK {
+        // Missing the copy window is distinct from exhausting queued samples.
+        out.status = slot_info.status;
+        out.next = d.refill.next;
+        out.value = if slot_info.value == 65536u32 { 0u32 } else { 1u32 };
+        return out;
+    }
+    if slot_info.status != OK { return done(slot_info.status); }
+    if slot_info.value == 65536u32 { return done(OK); }
+    if slot_info.value >= 65535u32 { return done(IO); }
+    d.copying = true;
+    return HdaIo { action: PERIOD, step: 105u16, index: slot_info.value as u16, ..default };
+}
+
+fn playback(inout d: Device, s: u16, a: HdaIo) -> HdaIo
+ensures(s != 105u16 || result.status != OK || result.action == PUBLISH) {
+    let b = base(d);
+    if b == 0u16 || b > 608u16 { return done(FAILED); }
+    match s {
+        101u16 => { d.v = a.value; return read(102u16, b, 1u8); },
+        102u16 => {
+            if (d.v & 24u32) != 0u32 || (a.value & 2u32) == 0u32 {
+                return HdaIo { status: STREAM_STATE, value: d.v, extra: a.value, ..default };
+            }
+            return read(103u16, b + 4u16, 4u8);
+        },
+        103u16 => { d.v = a.value; return action(104u16, NOW); },
+        104u16 => { return account(inout d, a.time); },
+        105u16 => { return action(106u16, PUBLISH); },
+        106u16 => { return read(101u16, b + 3u16, 1u8); },
+        _ => { return done(FAILED); },
+    }
+}
+
+fn begin(inout d: Device, req: HdaRequest) -> HdaIo {
+    let op = req.op;
+    let b = base(d);
+    d.request = req;
+    d.copying = false;
+    d.stopping = false;
+    d.retry = false;
+    if op == STOP || op == STOP_OUTPUT {
+        if op == STOP { d.healthy = false; }
+        return shutdown(inout d, done(OK));
+    }
+    if op == START {
+        if d.started { return done(FAILED); }
+        d.started = true;
+        return link(inout d, 0u16, 0u32);
+    }
+    if op == D0 && req.codec >= 15u8 { return done(ADDRESS); }
+    if op == COPY && req.samples != (req.layout.period_bytes as usize) / 2usize { return done(DMA); }
+    if !d.healthy {
+        if op == COPY { return shutdown(inout d, done(FAILED)); }
+        return done(FAILED);
+    }
+    if op == EXEC || op == D0 {
+        d.powering = false;
+        d.word = req.word;
+        if op == D0 { d.word = ((req.codec as u32) << 28u32) | ((req.node as u32) << 20u32) | 0x70500u32; }
+        if (d.word >> 28u32) >= 15u32 { return done(ADDRESS); }
+        return read(50u16, 0x4au16, 2u8);
+    }
+    if op == PRIME {
+        if b != 0u16 { return done(FAILED); }
+        if req.samples != (req.layout.period_bytes as usize) / 2usize { return done(DMA); }
+        d.index = 0u16;
+        return fill(inout d);
+    }
+    if op == OUTPUT || op == STREAM {
+        if b != 0u16 { return done(BUSY); }
+        if req.tag == 0u8 || req.tag > 15u8 { return done(UNSUP); }
+        if op == OUTPUT { d.request.buffer = 0u32; }
+        return read(70u16, 0u16, 2u8);
+    }
+    if (op == POSITION || op == CLOCK || op == COPY) && b != 0u16 && b <= 608u16 {
+        return read(101u16, b + 3u16, 1u8);
+    }
+    return done(FAILED);
+}
+
+fn advance(inout d: Device, a: HdaIo) -> HdaIo {
+    if a.status != OK {
+        return HdaIo { status: a.status, reg: a.reg, value: a.value, extra: a.extra, address: a.address, time: a.time, ..default };
+    }
+    var s = d.step;
+    if s >= 200u16 {
+        let p = d.poll;
+        if s == 200u16 {
+            d.poll.start = a.time;
+            if p.delay != 0u64 { return action(202u16, NOW); }
+            return read(201u16, p.reg, p.width);
+        }
+        if s == 201u16 && (a.value & p.mask) != p.expected { return action(202u16, NOW); }
+        if s == 202u16 {
+            let ns = elapsed(a.time, p.start);
+            if p.delay == 0u64 && ns >= 100000000u64 { return timeout(p.reg); }
+            if p.delay == 0u64 || ns < p.delay { return action(203u16, WAIT); }
+        }
+        if s == 203u16 {
+            if p.delay != 0u64 { return action(202u16, NOW); }
+            return read(201u16, p.reg, p.width);
+        }
+        s = p.resume;
+    }
+    if s <= 40u16 { return link(inout d, s, a.value); }
+    if s <= 64u16 { return exchange(inout d, s, a); }
+    if s == 70u16 { return prepare(inout d, a.value); }
+    if s <= 90u16 { return engine(inout d, s, a); }
+    if s <= 106u16 { return playback(inout d, s, a); }
+    if s == 110u16 { return fill(inout d); }
+    if s == 111u16 { return done(OK); }
+    return done(FAILED);
+}
+
+fn complete(inout d: Device, a: HdaIo) -> HdaIo {
+    let s = d.step;
+    let op = d.request.op;
+    let r = advance(inout d, a);
+    if r.status == OK { return r; }
+    if d.stopping {
+        if d.retry && base(d) != 0u16 {
+            d.retry = false;
+            return shutdown(inout d, r);
+        }
+        return r;
+    }
+    if op == EXEC || op == D0 {
+        // D0 errors after a matched reply do not poison the command channel.
+        if op == D0 && a.status == OK && ((s == 59u16 && r.status == IO) || s == 63u16) { return r; }
+        d.healthy = false;
+        d.rings.cmd_failed = true;
+    }
+    if (op == OUTPUT || op == STREAM) && base(d) != 0u16 {
+        d.healthy = false;
+        d.ticking = false;
+    }
+    let sampled = s == 104u16 && a.status == OK && d.ticking && !d.clock.failed &&
+    (!d.streaming || check_played(d.refill, d.clock.total / 4u64) == OK);
+    if op == CLOCK && sampled { return r; }
+    if op == POSITION || op == CLOCK || op == COPY {
+        // A failed nested position check is stopped once by position and
+        // again by the copy operation if that first reset failed.
+        d.retry = op == COPY && s >= 101u16 && s <= 104u16 && !sampled;
+        return shutdown(inout d, r);
+    }
+    return r;
+}
+
+fn issue(inout d: Device, io: HdaIo) -> HdaIo
+ensures(result.action == 0u8 || (result.seq != 0u64 && result.seq == d.seq && result.step == d.step)) {
+    d.step = io.step;
+    if io.action == 0u8 { return io; }
+    if d.seq == u64.MAX { d.healthy = false; return done(FAILED); }
+    d.seq += 1u64;
+    var plan = io;
+    plan.seq = d.seq;
+    return plan;
+}
+
+fn request(inout d: Device, id: u64, req: HdaRequest) -> HdaIo {
+    if !held(d, id) { return done(FAILED); }
+    if d.step != 0u16 { return done(BUSY); }
+    let io = begin(inout d, req);
+    return issue(inout d, io);
+}
+
+fn resume(inout d: Device, id: u64, a: HdaIo) -> HdaIo {
+    if !held(d, id) || d.step == 0u16 || a.seq != d.seq { return done(FAILED); }
+    let io = complete(inout d, a);
+    return issue(inout d, io);
+}
+
+pub fn start_request(id: u64, req: HdaRequest) -> HdaIo can(LockLevel <= 2) {
+    return DEVICES[slot(id)].with::[HdaIo](|inout d| request(inout d, id, req));
+}
+
+pub fn continue_request(id: u64, a: HdaIo) -> HdaIo can(LockLevel <= 2) {
+    return DEVICES[slot(id)].with::[HdaIo](|inout d| resume(inout d, id, a));
+}

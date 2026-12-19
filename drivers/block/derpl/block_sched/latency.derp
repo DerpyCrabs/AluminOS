@@ -1,0 +1,113 @@
+import policy.{ BsPolicy, minimum, maximum, increment, elapsed };
+
+// Four sub-buckets per binary exponent, with exact values below 16 ns.
+pub struct Bin { pub count: u32 = 0u32 }
+pub struct Window {
+    pub bins: [Bin; 256], pub samples: u32 = 0u32, pub start: u64 = 0u64,
+}
+
+@repr(C)
+pub struct BsLimits {
+    pub async_cap: usize = 0usize, pub spec_cap: usize = 0usize, pub last_demand_p99_ns: u64 = 0u64,
+    pub cap_reductions: u64 = 0u64, pub cap_increases: u64 = 0u64,
+}
+
+pub fn bucket(ns: u64) -> usize
+ensures(result < 256usize)
+ensures(ns >= 16u64 || result == (ns as usize))
+ensures(ns < 16u64 || result >= 16usize) {
+    if ns < 16u64 { return ns as usize; }
+    for i in 0usize..60usize {
+        let exp = 63usize - i;
+        if (ns >> exp) != 0u64 {
+            return exp * 4usize + (((ns >> (exp - 2usize)) & 3u64) as usize);
+        }
+    }
+    return 16usize;
+}
+
+pub fn upper(index: usize) -> u64
+ensures(index >= 16usize || result == (index as u64))
+ensures(index < 255usize || result == u64.MAX) {
+    if index < 16usize { return index as u64; }
+    if index >= 255usize { return u64.MAX; }
+    let shift = index / 4usize - 2usize;
+    return (((index % 4usize + 5usize) as u64) << shift) - 1u64;
+}
+
+fn bump(n: u32) -> u32
+ensures(result >= n && result > 0u32 && (n == u32.MAX || result == n + 1u32)) {
+    if n == u32.MAX { return n; }
+    return n + 1u32;
+}
+
+fn grow(cap: usize, ceiling: usize) -> usize
+ensures(result <= ceiling)
+ensures(result == (if cap == usize.MAX { 0usize } else { if cap < ceiling { cap + 1usize } else { ceiling } })) {
+    if cap == usize.MAX { return 0usize; }
+    return minimum(cap + 1usize, ceiling);
+}
+
+fn adapt(l: BsLimits, p: BsPolicy, ns: u64, empty: bool) -> BsLimits
+ensures(result.last_demand_p99_ns == ns)
+ensures(ns <= p.demand_target_ns || (result.async_cap == maximum(l.async_cap / 2usize, p.async_min) &&
+    result.spec_cap == maximum(l.spec_cap / 2usize, p.spec_min)))
+ensures(ns > p.demand_target_ns || (ns < p.demand_target_ns / 2u64 && empty) ||
+    (result.async_cap == l.async_cap && result.spec_cap == l.spec_cap))
+ensures(ns >= p.demand_target_ns / 2u64 || !empty ||
+    (result.async_cap == grow(l.async_cap, p.async_max) && result.spec_cap == grow(l.spec_cap, p.spec_max)))
+ensures(result.cap_increases > l.cap_increases || l.cap_increases == u64.MAX ||
+    ns >= p.demand_target_ns / 2u64 || !empty || (result.async_cap <= l.async_cap && result.spec_cap <= l.spec_cap))
+ensures(result.cap_reductions > l.cap_reductions ||
+    ns <= p.demand_target_ns || l.cap_reductions == u64.MAX || (result.async_cap >= l.async_cap && result.spec_cap >= l.spec_cap))
+ensures(result.cap_increases >= l.cap_increases && result.cap_reductions >= l.cap_reductions) {
+    var next = l;
+    next.last_demand_p99_ns = ns;
+    if ns > p.demand_target_ns {
+        next.async_cap = maximum(l.async_cap / 2usize, p.async_min);
+        next.spec_cap = maximum(l.spec_cap / 2usize, p.spec_min);
+        if next.async_cap < l.async_cap || next.spec_cap < l.spec_cap {
+            next.cap_reductions = increment(l.cap_reductions);
+        }
+    } else if ns < p.demand_target_ns / 2u64 && empty {
+        next.async_cap = grow(l.async_cap, p.async_max);
+        next.spec_cap = grow(l.spec_cap, p.spec_max);
+        if next.async_cap > l.async_cap || next.spec_cap > l.spec_cap {
+            next.cap_increases = increment(l.cap_increases);
+        }
+    }
+    return next;
+}
+
+pub fn reset(inout w: Window, now: u64)
+ensures(w.start == now && w.samples == 0u32) {
+    for i in 0usize..256usize { w.bins[i].count = 0u32; }
+    w.samples = 0u32;
+    w.start = now;
+}
+
+fn percentile(w: Window) -> u64
+requires(w.samples > 0u32) {
+    let rank = ((w.samples as u64) * 99u64 + 99u64) / 100u64;
+    var sum = 0u64;
+    var i = 0usize;
+    while i < 256usize
+    invariant(i <= 256usize && sum <= (i as u64) * 4294967295u64)
+    decreases(256usize - i) {
+        sum += w.bins[i].count as u64;
+        if sum >= rank { return upper(i); }
+        i += 1usize;
+    }
+    return 0u64;
+}
+
+pub fn record(inout w: Window, limits: BsLimits, p: BsPolicy, now: u64, submitted: u64, empty: bool) -> BsLimits
+ensures(w.samples > 0u32 || w.start == now) {
+    let i = bucket(elapsed(now, submitted));
+    w.bins[i].count = bump(w.bins[i].count);
+    w.samples = bump(w.samples);
+    if elapsed(now, w.start) < 100000000u64 { return limits; }
+    let next = adapt(limits, p, percentile(w), empty);
+    reset(inout w, now);
+    return next;
+}

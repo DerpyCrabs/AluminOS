@@ -8,8 +8,6 @@ compile-only archive milestone is retired; it is not the current runtime status.
 Contracts and implementation entry points:
 
 - [Runtime ABI](RUNTIME-ABI.md): personality boundary and native service contract.
-- [Browser integration](BROWSER-NATIVE.md): browser service handoff.
-- [Typed service seams](BROWSER-SERVICES.md): service ownership and communication.
 - `runtime/` and `../libc/thread-runtime/`: native runtime and threading adapters.
 - `sysdeps/aluminos/`: mlibc platform integration.
 

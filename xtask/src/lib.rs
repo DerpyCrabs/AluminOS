@@ -1,20 +1,13 @@
 pub mod smp;
 pub mod host_clock;
-pub mod browser;
-pub mod desktop_media;
-pub mod video;
 pub mod network;
 pub mod launch;
 pub mod display;
 pub mod block;
-pub mod x86_inputs;
 pub mod x86_wall_clock;
 pub mod clock_evidence;
 pub mod memory_probe;
-pub mod mapping_benchmark;
-pub mod memory_compare;
 pub mod owner_ledger;
-pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
 pub mod timing;
 pub mod vm_inputs;
@@ -29,7 +22,6 @@ pub struct Lifecycle {
 
 use std::{
     io,
-    path::Path,
     process::{Command, ExitStatus},
     time::Duration,
 };
@@ -153,71 +145,6 @@ pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Completio
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-pub fn qemu_args(arch: Arch, fat: &Path, code: &Path, vars: &Path) -> Vec<String> {
-    let board: &[&str] = match arch {
-        Arch::Aarch64 => &[
-            "-machine",
-            "virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off",
-            "-accel",
-            "kvm",
-            "-cpu",
-            "host",
-        ],
-        Arch::X86_64 => &[
-            "-machine",
-            "pc-q35-8.2,acpi=on",
-            "-accel",
-            "tcg",
-            "-cpu",
-            "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce",
-            "-device",
-            "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        ],
-    };
-    let mut args: Vec<String> = board.iter().map(|s| s.to_string()).collect();
-    args.extend(
-        [
-            "-m",
-            "512M",
-            "-smp",
-            "4",
-            "-display",
-            "none",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-            "-nic",
-            "none",
-            "-boot",
-            "menu=on,splash-time=0",
-            "-no-reboot",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    args.extend([
-        "-drive".into(),
-        format!("if=pflash,format=raw,readonly=on,file={}", code.display()),
-        "-drive".into(),
-        format!("if=pflash,format=raw,file={}", vars.display()),
-        "-drive".into(),
-        format!(
-            "{}format=raw,readonly=on,file=fat:ro:{}",
-            if arch == Arch::X86_64 {
-                "if=none,id=esp,"
-            } else {
-                ""
-            },
-            fat.display()
-        ),
-    ]);
-    if arch == Arch::X86_64 {
-        args.extend(["-device".into(), "virtio-blk-pci,drive=esp".into()]);
-    }
-    args
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,72 +285,6 @@ mod tests {
         assert_eq!(result.status.code(), Some(7));
     }
 }
-
-/// The desktop image has graphics and modern PCI input devices on both boards.
-pub fn qemu_args_for_case(
-    arch: Arch,
-    fat: &Path,
-    code: &Path,
-    vars: &Path,
-    case: ImageCase,
-) -> Vec<String> {
-    let mut args = qemu_args(arch, fat, code, vars);
-    if case.uses_smp_qemu() {
-        if arch == Arch::X86_64 {
-            let accel=args.iter().position(|arg|arg=="-accel").unwrap();
-            args[accel+1]="tcg,thread=single".into();
-            let cpu=args.iter().position(|arg|arg=="-cpu").unwrap();
-            args[cpu+1]=launch::X86_SMP_CPU.into();
-        }
-        let cpus = args.iter().position(|a| a == "-smp").unwrap();
-        args[cpus + 1] = if arch==Arch::X86_64 {"4".into()} else if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {launch::topology_cpus().expect("validated topology profile").to_string()} else {"4".into()};
-    }
-    // Public browsing needs the same 8GiB budget as the ARM diagnostic workloads.
-    // Keep small non-browser runtime gates on their original launch contracts.
-    if (case.uses_large_browser_profile() && (arch == Arch::Aarch64 || matches!(case,ImageCase::BrowserExt4|ImageCase::BrowserGoogle|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)))
-        || (arch == Arch::X86_64 && case == ImageCase::BrowserSmp) {
-        let memory = args.iter().position(|a| a == "-m").unwrap();
-        args[memory + 1] = "8192M".into();
-    }
-    if case==ImageCase::BrowserAudio {
-        let memory=args.iter().position(|a|a=="-m").unwrap();args[memory+1]=launch::audio_browser_memory().expect("audio memory").into();
-    }
-    // The complete current Web engine includes large native stage-thread stacks.
-    if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {
-        let memory = args.iter().position(|a| a == "-m").unwrap();
-        args[memory + 1] = "1024M".into();
-    }
-    if case.uses_display() {
-        if case.uses_gpu() {
-            args.extend(["-device", launch::GPU_DEVICE].map(str::to_owned));
-            if arch == Arch::X86_64 { args.extend(["-vga", "none"].map(str::to_owned)); }
-        } else {
-        let graphics = match arch {
-            Arch::Aarch64 => ["-device", "ramfb"],
-            Arch::X86_64 => ["-vga", "std"],
-        };
-        args.extend(graphics.map(str::to_owned));
-        }
-        args.extend(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
-            "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
-    }
-    if case==ImageCase::Audio || case.uses_browser_audio() {
-        args.extend(["-audiodev".into(),format!("wav,id=audio0,path={}",fat.parent().unwrap().join("audio.wav").display()),
-            "-device".into(),"virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off".into()]);
-    }
-    if case.is_block() {
-        args.extend(["-drive".into(),block::drive(&fat.parent().unwrap().join("block-test.raw"),case.block_read_only()),"-device".into(),block::DEVICE.into()]);
-    }
-    if case.uses_network() {
-        if arch == Arch::X86_64 {
-            let cpu = args.iter().position(|a| a == "-cpu").unwrap();
-            args[cpu + 1] = if case.uses_smp_qemu(){network::SMP_CPU}else{network::CPU}.into();
-        }
-        args.extend(["-netdev", "user,id=net0", "-device", network::DEVICE].map(str::to_owned));
-    }
-    args
-}
-pub mod boot_disk;
 
 #[path="../../kernel/src/application.rs"]
 pub mod application;

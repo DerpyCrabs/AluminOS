@@ -1,0 +1,4 @@
+import files.{ FileHandle };
+fn forge() -> FileHandle {
+    return FileHandle { pid: 1, h: 0x10000000, rights: 1, flags: 0, pending_delete: false, cache: 0 };
+}

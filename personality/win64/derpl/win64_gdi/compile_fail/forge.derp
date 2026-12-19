@@ -1,0 +1,7 @@
+import state.{ GdiObject };
+import region.{ Region };
+import font.{ font };
+// DL2001
+fn forge() -> GdiObject {
+    return GdiObject { id: 1, kind: 2, style: 0, color: 0, width: 0, hatch: 0, face: font(-13, "Arial"), region: Region.new() };
+}

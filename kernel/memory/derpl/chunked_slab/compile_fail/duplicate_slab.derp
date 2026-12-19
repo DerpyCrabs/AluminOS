@@ -1,0 +1,7 @@
+import lib.{ ChunkedSlab };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own owner: ChunkedSlab[u64]) -> (ChunkedSlab[u64], ChunkedSlab[u64]) {
+    return (move owner, move owner);
+}

@@ -1,0 +1,5 @@
+[package]
+name = "win64_winhttp"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"

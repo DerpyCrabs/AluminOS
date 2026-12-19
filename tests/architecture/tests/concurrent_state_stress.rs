@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+use aluminos_platform_tests::derpl_bridge;
+
 #[path = "../../../kernel/src/browser_input.rs"]
 mod routing;
 

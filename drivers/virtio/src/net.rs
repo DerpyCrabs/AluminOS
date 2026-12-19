@@ -2,14 +2,13 @@
 use crate::{
     Error, Transport, Width,
     pci::{DeviceKind, Modern},
-    queue::{Layout, SplitQueue},
+    queue::SplitQueue,
+    vq_ffi::{VqJob, check},
 };
-use aluminos_net::{FrameRef, FrameSink, MAX_FRAME_LEN, MIN_FRAME_LEN, MacAddress, NetworkDevice};
+use aluminos_net::{FrameRef, FrameSink, MAX_FRAME_LEN, MacAddress, NetworkDevice};
 
 /// Modern header includes num_buffers even when MRG_RXBUF is not negotiated.
 pub const HEADER_LEN: usize = 12;
-const BUFFER_LEN: usize = HEADER_LEN + MAX_FRAME_LEN;
-const STRIDE: usize = (BUFFER_LEN + 3) & !3;
 
 /// One bounded RX/TX queue pair using the shared split-queue ownership engine.
 /// Backend must already satisfy native admission, including historical firmware
@@ -18,24 +17,27 @@ pub struct Driver<T: Transport, const N: usize = 64> {
     transport: Modern<T>,
     rx: SplitQueue<T::Memory, N>,
     tx: SplitQueue<T::Memory, N>,
-    rx_notify: u64,
-    tx_notify: u64,
     mac: MacAddress,
     generation: u8,
-    failed: bool,
     interrupts: bool,
     tx_csum: bool,
     rx_csum: bool,
-    tx_pending_doorbell: bool,
     diagnostic: [u64; 3],
 }
 impl<T: crate::InterruptSetup, const N: usize> Driver<T, N> {
     /// Complete bootstrap transaction while retaining this driver's backend.
     pub fn enable_interrupts(&mut self, route: &T::Route) -> Result<(), aluminos_net::Error> {
-        if self.failed || self.interrupts { return Err(self.fail(Error::Status)); }
-        let vector = self.transport.prepare_interrupts(route).map_err(|e| self.fail(e))?;
+        if self.transport.failed() || self.interrupts {
+            return Err(self.fail(Error::Status));
+        }
+        let vector = self
+            .transport
+            .prepare_interrupts(route)
+            .map_err(|e| self.fail(e))?;
         self.route_interrupts(vector)?;
-        self.transport.activate_interrupts().map_err(|e| self.fail(e))
+        self.transport
+            .activate_interrupts()
+            .map_err(|e| self.fail(e))
     }
 }
 impl<T: Transport, const N: usize> Driver<T, N> {
@@ -44,40 +46,23 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         let result = (|| {
             transport.initialize(reset_attempts)?;
             let (mac, generation) = read_mac(&mut transport)?;
-            let limit = u16::try_from(N).map_err(|_| Error::Queue)?;
-            let rx_size = transport.queue_size(0, limit)?;
-            let tx_size = transport.queue_size(1, limit)?;
-            let layout = Layout::new(rx_size, STRIDE)?;
-            let mut rx = SplitQueue::new(transport.allocate(layout)?, layout)?;
-            let layout = Layout::new(tx_size, STRIDE)?;
-            let mut tx = SplitQueue::new(transport.allocate(layout)?, layout)?;
-            for id in 0..rx_size {
-                rx.submit(id, BUFFER_LEN as u32, true)?;
-            }
-            rx.before_doorbell();
-            let rx_notify = transport.configure_queue(0, rx_size, rx.addresses())?;
-            tx.before_doorbell();
-            let tx_notify = transport.configure_queue(1, tx_size, tx.addresses())?;
+            let mut rx = transport.queue(0)?;
+            let tx = transport.queue(1)?;
             transport.finish()?;
-            rx.before_doorbell();
-            transport.notify(0, rx_notify)?;
-            Ok((rx, tx, rx_notify, tx_notify, mac, generation))
+            transport.kick(0, &mut rx)?;
+            Ok((rx, tx, mac, generation))
         })();
         let negotiated = transport.negotiated_low();
         match result {
-            Ok((rx, tx, rx_notify, tx_notify, mac, generation)) => Ok(Self {
+            Ok((rx, tx, mac, generation)) => Ok(Self {
                 transport,
                 rx,
                 tx,
-                rx_notify,
-                tx_notify,
                 mac,
                 generation,
-                failed: false,
                 interrupts: false,
                 tx_csum: (negotiated & (1 << 0)) != 0,
                 rx_csum: (negotiated & (1 << 1)) != 0,
-                tx_pending_doorbell: false,
                 diagnostic: [0; 3],
             }),
             Err(e) => {
@@ -87,18 +72,10 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         }
     }
     fn healthy(&mut self) -> Result<(), Error> {
-        if self.failed || self.transport.status()? != 15 {
-            return Err(Error::Status);
-        }
-        if (!self.interrupts && self.transport.read_isr()? & 2 != 0)
-            || self.transport.generation()? != self.generation {
-            return Err(Error::Config);
-        }
-        Ok(())
+        self.transport.health(self.generation)
     }
     fn fail(&mut self, e: Error) -> aluminos_net::Error {
-        if e != Error::Busy && !self.failed {
-            self.failed = true;
+        if e != Error::Busy && !self.transport.failed() {
             self.transport.fail();
         }
         match e {
@@ -108,14 +85,25 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         }
     }
     fn send_inner(&mut self, frame: FrameRef<'_>, notify: bool) -> Result<(), Error> {
-        if !self.tx_pending_doorbell {
+        if !self.transport.deferred() {
             self.healthy()?;
-        } else if self.failed {
+        } else if self.transport.failed() {
             return Err(Error::Status);
         }
-        let id = self.tx.free_id().ok_or(Error::Busy)?;
         let payload = frame.bytes();
-        let tx_offload = if self.tx_csum { ipv4_l4_tx_offload(payload) } else { None };
+        let selection = self.transport.job(VqJob {
+            index: 1,
+            bytes: payload.len() as u32,
+            more: !notify,
+            ..Default::default()
+        });
+        check(selection.status)?;
+        let id = selection.request.head as u16;
+        let tx_offload = if self.tx_csum {
+            ipv4_l4_tx_offload(payload)
+        } else {
+            None
+        };
         let mut hdr = [0u8; HEADER_LEN];
         if let Some((csum_start, csum_offset, _)) = tx_offload {
             hdr[0] = 1; // VIRTIO_NET_HDR_F_NEEDS_CSUM
@@ -146,30 +134,23 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             self.tx
                 .write_buffer(id, field_off, Width::U16, u64::from(le_word))?;
         }
-        self.tx
-            .submit(id, (HEADER_LEN + payload.len()) as u32, false)?;
-        if notify {
-            self.tx_pending_doorbell = false;
-            self.tx.before_doorbell();
-            self.transport.notify(1, self.tx_notify)
-        } else {
-            self.tx_pending_doorbell = true;
-            Ok(())
+        self.tx.post(selection.request)?;
+        if selection.notify {
+            self.transport.kick(1, &mut self.tx)?;
         }
+        Ok(())
     }
     fn flush_tx_inner(&mut self) -> Result<(), Error> {
-        if self.failed {
+        if self.transport.failed() {
             return Err(Error::Status);
         }
-        if self.tx_pending_doorbell {
-            self.tx_pending_doorbell = false;
-            self.tx.before_doorbell();
-            self.transport.notify(1, self.tx_notify)?;
+        if self.transport.deferred() {
+            self.transport.kick(1, &mut self.tx)?;
         }
         Ok(())
     }
     fn service(&mut self, budget: usize, sink: &mut dyn FrameSink) -> Result<usize, Error> {
-        if self.failed {
+        if self.transport.failed() {
             return Err(Error::Status);
         }
         if budget == 0 {
@@ -181,47 +162,27 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             self.rx.suppress_notifications()?;
             self.tx.suppress_notifications()?;
         }
-        let mut count = 0;
-        // Each pass is bounded even if a device completes buffers concurrently.
-        for _ in 0..budget.min(usize::from(self.tx.layout().size)) {
-            self.diagnostic = [2, 0, 0];
-            if self.tx.pop_used()?.is_none() {
-                break;
-            }
-            count += 1;
-        }
+        self.diagnostic = [2, 0, 0];
+        let mut count = self.transport.reap(&mut self.tx, budget)?;
         let mut received = 0;
         let mut bytes = [0; MAX_FRAME_LEN];
         for _ in 0..(budget - count).min(usize::from(self.rx.layout().size)) {
-            if !sink.can_receive() { break; }
+            if !sink.can_receive() {
+                break;
+            }
             self.diagnostic = [3, 0, 0];
-            let Some(c) = self.rx.pop_used()? else {
+            let Some((c, mut reply)) = self.transport.pop(0, &mut self.rx)? else {
                 break;
             };
             self.diagnostic = [4, u64::from(c.id), u64::from(c.len)];
-            if !(HEADER_LEN + MIN_FRAME_LEN..=BUFFER_LEN).contains(&(c.len as usize)) {
-                return Err(Error::Queue);
+            if c.len as usize >= HEADER_LEN {
+                reply.flags = self.rx.read_buffer(c.id, 0, Width::U16)? as u32;
+                reply.buffers = self.rx.read_buffer(c.id, 10, Width::U16)? as u32;
+                self.diagnostic = [5, reply.flags.into(), reply.buffers.into()];
             }
-            // Without GUEST_CSUM, both flags and gso_type must be zero. With
-            // GUEST_CSUM negotiated, NEEDS_CSUM (bit 0) and DATA_VALID (bit 1)
-            // are valid RX header flags while gso_type must remain zero.
-            let flags_gso = self.rx.read_buffer(c.id, 0, Width::U16)?;
-            let buffers = self.rx.read_buffer(c.id, 10, Width::U16)?;
-            self.diagnostic = [5, flags_gso, buffers];
-            let rx_flags = (flags_gso & 0xff) as u8;
-            let rx_gso = (flags_gso >> 8) as u8;
-            let flags_ok = if self.rx_csum {
-                rx_gso == 0 && (rx_flags & !0x03) == 0
-            } else {
-                flags_gso == 0
-            };
-            // VirtIO 1.2 §5.1.6.4.1: when VIRTIO_NET_F_MRG_RXBUF is not
-            // negotiated, devices set num_buffers to 0 (QEMU 10+/11+) or 1
-            // (older QEMU). Any value >= 2 is a multi-buffer protocol error.
-            if !flags_ok || !matches!(buffers, 0 | 1) {
-                return Err(Error::Queue);
-            }
-            let len = c.len as usize - HEADER_LEN;
+            let done = self.transport.reply(reply)?;
+            let rx_flags = reply.flags as u8;
+            let len = done.bytes as usize;
             let aligned = len & !3;
             if aligned != 0 {
                 self.rx
@@ -229,15 +190,19 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             }
             let rem = len - aligned;
             if rem != 0 {
-                let tail = (self.rx.read_buffer(c.id, HEADER_LEN + aligned, Width::U32)? as u32)
+                let tail = (self
+                    .rx
+                    .read_buffer(c.id, HEADER_LEN + aligned, Width::U32)?
+                    as u32)
                     .to_le_bytes();
                 bytes[aligned..len].copy_from_slice(&tail[..rem]);
             }
             // Copy completed bytes before re-publication. No live DMA borrow escapes.
-            self.rx.submit(c.id, BUFFER_LEN as u32, true)?;
+            self.rx.post(done.refill)?;
             // If GUEST_CSUM is advertised to the stack but the host did not mark
             // this frame validated, verify IPv4 TCP/UDP L4 checksum in software.
-            let l4_valid = !self.rx_csum || (rx_flags & 0x03) != 0 || verify_ipv4_l4_rx(&bytes[..len]);
+            let l4_valid =
+                !self.rx_csum || (rx_flags & 0x03) != 0 || verify_ipv4_l4_rx(&bytes[..len]);
             if l4_valid {
                 sink.receive(FrameRef::new(&bytes[..len]).map_err(|_| Error::Queue)?);
             }
@@ -245,8 +210,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             received += 1;
         }
         if received != 0 {
-            self.rx.before_doorbell();
-            self.transport.notify(0, self.rx_notify)?;
+            self.transport.kick(0, &mut self.rx)?;
         }
         Ok(count)
     }
@@ -257,9 +221,9 @@ impl<T: Transport, const N: usize> Driver<T, N> {
     /// with runtime queue access. Any failed or partial assignment is sticky.
     pub fn route_interrupts(&mut self, vector: u16) -> Result<(), aluminos_net::Error> {
         let result = (|| {
-            if self.failed || self.interrupts { return Err(Error::Status); }
+            if self.transport.failed() || self.interrupts { return Err(Error::Status); }
             if self.transport.generation()? != self.generation { return Err(Error::Config); }
-            self.transport.route_pair_interrupts(vector)?;
+            self.transport.route_interrupts(vector)?;
             self.interrupts = true;
             Ok(())
         })();
@@ -270,7 +234,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
     /// result still requires the owner's IRQ observation in its park predicate.
     pub fn prepare_wait(&mut self, arm: bool) -> Result<bool, aluminos_net::Error> {
         let result = (|| {
-            if self.failed { return Err(Error::Status); }
+            if self.transport.failed() { return Err(Error::Status); }
             if !self.interrupts { return Ok(false); }
             self.healthy()?;
             if !arm {

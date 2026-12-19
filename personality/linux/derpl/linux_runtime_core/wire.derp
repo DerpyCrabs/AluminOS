@@ -1,0 +1,18 @@
+pub fn put(out: MutSlice[u8], pos: usize, value: u64, n: usize) {
+    var v = value;
+    for i in 0usize..n { out[pos + i] = (v & 255) as u8; v = v >> 8; }
+}
+pub fn get(src: Slice[u8], pos: usize, n: usize) -> u64 {
+    var v = 0u64;
+    for i in 0usize..n { v = (v << 8) | (src[pos + n - 1 - i] as u64); }
+    return v;
+}
+pub fn copy(out: MutSlice[u8], pos: usize, src: Slice[u8]) {
+    for i in 0usize..src.len() { out[pos + i] = src[i]; }
+}
+
+pub fn clear(out: MutSlice[u8], n: usize) -> bool {
+    if out.len() < n { return false; }
+    for i in 0usize..n { out[i] = 0; }
+    return true;
+}

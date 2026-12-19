@@ -1,0 +1,6 @@
+import ring.{ Ticket };
+
+// DL3102
+fn duplicate(own ticket: Ticket) -> (Ticket, Ticket) {
+    return (move ticket, move ticket);
+}

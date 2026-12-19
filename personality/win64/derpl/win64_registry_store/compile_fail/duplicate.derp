@@ -1,0 +1,6 @@
+import tree.{ KeyHandle };
+// DL3102
+fn duplicate(own key: KeyHandle) {
+    (move key).dispose();
+    (move key).dispose();
+}

@@ -1,0 +1,120 @@
+pub const ENXIO: i64 = -6;
+pub const EFBIG: i64 = -27;
+pub const EOPNOTSUPP: i64 = -95;
+pub const EBADF: i64 = -9;
+pub const EINVAL: i64 = -22;
+pub const ENOMEM: i64 = -12;
+pub const ENOENT: i64 = -2;
+pub const EAGAIN: i64 = -11;
+pub const EFAULT: i64 = -14;
+pub const EEXIST: i64 = -17;
+pub const EMFILE: i64 = -24;
+pub const EPERM: i64 = -1;
+pub const EOVERFLOW: i64 = -75;
+pub const RENDER_DEV: u64 = 0xe280;
+pub const NONBLOCK: u32 = 0x800;
+pub const CLOEXEC: u32 = 0x80000;
+pub const NONE: usize = usize.MAX;
+
+pub fn put(out: MutSlice[u8], pos: usize, value: u64, n: usize) {
+    var v = value;
+    for i in 0usize..n { out[pos + i] = (v & 255) as u8; v = v >> 8; }
+}
+pub fn get(src: Slice[u8], pos: usize, n: usize) -> u64 {
+    var v = 0u64;
+    for i in 0usize..n { v = (v << 8) | (src[pos + n - 1 - i] as u64); }
+    return v;
+}
+pub fn copy(out: MutSlice[u8], pos: usize, src: Slice[u8]) {
+    for i in 0usize..src.len() { out[pos + i] = src[i]; }
+}
+
+pub fn dirent(out: MutSlice[u8], pos: usize, ino: u64, next: u64, ty: u8, name: Slice[u8]) -> i64 {
+    let n = (name.len() + 27) & ~7usize;
+    if n > 65535 { return EOVERFLOW; }
+    if n > out.len() - pos { return EINVAL; }
+    put(out, pos, ino, 8);
+    put(out, pos + 8, next, 8);
+    put(out, pos + 16, n as u64, 2);
+    out[pos + 18] = ty;
+    copy(out, pos + 19, name);
+    for i in (19usize + name.len())..n { out[pos + i] = 0; }
+    return n as i64;
+}
+
+@repr(C)
+pub struct LfdStat {
+    pub dev: u64 = 2, pub ino: u64 = 1, pub links: u64 = 1, pub mode: u32 = 0x21b6,
+    pub uid: u32 = 1000, pub gid: u32 = 1000, pub rdev: u64 = 0, pub size: i64 = 0,
+    pub blksize: u64 = 4096, pub blocks: i64 = 0,
+    pub atime: i64 = 0, pub ansec: u32 = 0, pub mtime: i64 = 0, pub mnsec: u32 = 0,
+    pub ctime: i64 = 0, pub cnsec: u32 = 0,
+}
+fn timestamp(out: MutSlice[u8], pos: usize, sec: i64, ns: u32) {
+    put(out, pos, sec as u64, 8); put(out, pos + 8, ns as u64, 4);
+}
+// Layout 0 is x86_64, 1 is aarch64 and 2 is statx on both.
+pub fn pack(st: LfdStat, layout: u32, out: MutSlice[u8]) -> i64 {
+    if layout > 2 { return EINVAL; }
+    let n = if layout == 0 { 144usize } else if layout == 1 { 128usize } else { 256usize };
+    if out.len() < n { return EFAULT; }
+    for i in 0usize..n { out[i] = 0; }
+    if layout == 2 {
+        put(out, 0, 0x7ff, 4); put(out, 4, st.blksize, 4);
+        put(out, 16, st.links, 4); put(out, 20, st.uid as u64, 4); put(out, 24, st.gid as u64, 4);
+        put(out, 28, st.mode as u64, 2); put(out, 32, st.ino, 8);
+        if st.size > 0 { put(out, 40, st.size as u64, 8); }
+        if st.blocks > 0 { put(out, 48, st.blocks as u64, 8); }
+        timestamp(out, 64, st.atime, st.ansec); timestamp(out, 80, st.ctime, st.cnsec);
+        timestamp(out, 96, st.ctime, st.cnsec); timestamp(out, 112, st.mtime, st.mnsec);
+        if st.rdev == RENDER_DEV { put(out, 128, 226, 4); put(out, 132, 128, 4); }
+        if st.dev == RENDER_DEV { put(out, 136, 226, 4); put(out, 140, 128, 4); }
+        else { put(out, 140, st.dev, 4); }
+        put(out, 144, 1, 8);
+        return 0;
+    }
+    put(out, 0, st.dev, 8); put(out, 8, st.ino, 8);
+    if layout == 0 {
+        put(out, 16, st.links, 8); put(out, 24, st.mode as u64, 4);
+        put(out, 28, st.uid as u64, 4); put(out, 32, st.gid as u64, 4);
+        put(out, 40, st.rdev, 8); put(out, 56, st.blksize, 8);
+    } else {
+        put(out, 16, st.mode as u64, 4); put(out, 20, st.links, 4);
+        put(out, 24, st.uid as u64, 4); put(out, 28, st.gid as u64, 4);
+        put(out, 32, st.rdev, 8); put(out, 56, st.blksize, 4);
+    }
+    put(out, 48, st.size as u64, 8); put(out, 64, st.blocks as u64, 8);
+    timestamp(out, 72, st.atime, st.ansec); timestamp(out, 88, st.mtime, st.mnsec);
+    timestamp(out, 104, st.ctime, st.cnsec);
+    return 0;
+}
+
+pub const TMPFS_DEV: u64 = 0x20;
+pub const TMPFS_MAGIC: u64 = 0x01021994;
+pub const PROC_MAGIC: u64 = 0x9fa0;
+pub const EXT4_MAGIC: u64 = 0xef53;
+
+// Both 64-bit ABIs use eleven words followed by four spare words.
+// Capacity figures describe the guest volume, with no storage charged to proc.
+pub fn pack_fs(magic: u64, out: MutSlice[u8]) -> i64 {
+    if out.len() < 120 { return EFAULT; }
+    for i in 0usize..120usize { out[i] = 0; }
+    put(out, 0, magic, 8);
+    put(out, 8, 4096, 8);
+    if magic != PROC_MAGIC {
+        let blocks = if magic == TMPFS_MAGIC { 4096000u64 } else { 33554432u64 };
+        let free = blocks * 3 / 4;
+        put(out, 16, blocks, 8);
+        put(out, 24, free, 8);
+        put(out, 32, free, 8);
+        put(out, 40, blocks, 8);
+        put(out, 48, blocks * 15 / 16, 8);
+    }
+    put(out, 56, magic, 8);
+    put(out, 64, 255, 8);
+    put(out, 72, 4096, 8);
+    // ST_VALID, plus NOSUID/NODEV for tmpfs and NOEXEC for proc.
+    let flags = if magic == PROC_MAGIC { 0x2eu64 } else if magic == TMPFS_MAGIC { 0x26u64 } else { 0x20u64 };
+    put(out, 80, flags, 8);
+    return 0;
+}

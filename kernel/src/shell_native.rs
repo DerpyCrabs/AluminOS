@@ -1,8 +1,8 @@
 //! Owner-only shell bridge. Scalars cross ordinary native calls, never a protocol.
 use crate::browser_owner::shell_owner;
+use aluminos_desktop::native_abi_ffi::*;
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_input_method_v1() -> u8 {
-    use aluminos_browser_interaction::NativeServices;
     let owner = shell_owner();
     let _mask = owner.enter_native();
     owner.with_interaction(|i| match i.input_method() {
@@ -13,7 +13,6 @@ pub extern "C" fn aluminos_shell_input_method_v1() -> u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_select_input_method_v1(method: u8) -> bool {
-    use aluminos_browser_interaction::NativeServices;
     use aluminos_interaction::InputMethod;
     let method = match method { 0 => InputMethod::Latin, 1 => InputMethod::PinyinTest, _ => return false };
     let owner = shell_owner();
@@ -28,7 +27,6 @@ pub struct NoticeEntry { id: u64, kind: u32 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_notice_state_v1(online: bool) -> NoticeState {
-    use aluminos_browser_interaction::NativeServices;
     let owner = shell_owner();
     let _mask = owner.enter_native();
     let now = aluminos_executor::NativeServices::now_ms(owner);
@@ -41,7 +39,6 @@ pub extern "C" fn aluminos_shell_notice_state_v1(online: bool) -> NoticeState {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_notice_entry_v1(index: u32) -> NoticeEntry {
-    use aluminos_browser_interaction::NativeServices;
     use aluminos_interaction::SystemNotice;
     let owner = shell_owner();
     let _mask = owner.enter_native();
@@ -53,7 +50,6 @@ pub extern "C" fn aluminos_shell_notice_entry_v1(index: u32) -> NoticeEntry {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_notice_edit_v1(op: u32, id: u64) -> bool {
-    use aluminos_browser_interaction::NativeServices;
     let owner = shell_owner();
     let _mask = owner.enter_native();
     owner.with_interaction(|interaction| {
@@ -70,18 +66,19 @@ pub extern "C" fn aluminos_shell_notice_edit_v1(op: u32, id: u64) -> bool {
 #[repr(C)]
 pub struct ClipboardAnchor { x: i32, y: i32, pending: u32 }
 
+fn anchor(kind:u32, point:Option<aluminos_scene::Point>)->ClipboardAnchor {
+    if let Some(p)=point {nsa_anchor(kind,p.x,p.y);}
+    let a=nsa_take_anchor(kind);
+    ClipboardAnchor{x:a.bounds.x,y:a.bounds.y,pending:u32::from(a.kind!=0)}
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_take_launcher_anchor_v1() -> ClipboardAnchor {
-    shell_owner().state(|s| s.desktop.take_launcher_anchor().map_or(
-        ClipboardAnchor { x: 0, y: 0, pending: 0 },
-        |point| ClipboardAnchor { x: point.x, y: point.y, pending: 1 }))
+    anchor(LAUNCHER,shell_owner().state(|s|s.desktop.take_launcher_anchor()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_take_clipboard_anchor_v1() -> ClipboardAnchor {
-    shell_owner().state(|s| s.desktop.take_clipboard_anchor().map_or(
-        ClipboardAnchor { x: 0, y: 0, pending: 0 },
-        |point| ClipboardAnchor { x: point.x, y: point.y, pending: 1 }))
+    anchor(CLIPBOARD,shell_owner().state(|s|s.desktop.take_clipboard_anchor()))
 }
 
 #[repr(C)]
@@ -93,7 +90,6 @@ pub struct ClipboardPreview {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_clipboard_preview_v1(index: u32) -> ClipboardPreview {
-    use aluminos_browser_interaction::NativeServices;
     let owner = shell_owner();
     let _mask = owner.enter_native();
     let mut result = ClipboardPreview { id: 0, length: 0, text: [0; 400] };
@@ -107,7 +103,6 @@ pub extern "C" fn aluminos_shell_clipboard_preview_v1(index: u32) -> ClipboardPr
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_clipboard_restore_v1(id: u64) -> bool {
-    use aluminos_browser_interaction::NativeServices;
     let owner = shell_owner();
     let _mask = owner.enter_native();
     owner.with_interaction(|i| i.clipboard().restore_history(id))
@@ -128,19 +123,28 @@ pub(crate) struct WifiRequest {
     pub profile: aluminos_network::wifi::PersonalProfile,
 }
 static WIFI_REQUEST: crate::local_lock::LocalLock<Option<WifiRequest>> = crate::local_lock::LocalLock::new(None);
-pub(crate) fn take_wifi_request() -> Option<WifiRequest> { WIFI_REQUEST.with(Option::take) }
+pub(crate) fn take_wifi_request() -> Option<WifiRequest> {
+    WIFI_REQUEST.with(|slot| {
+        let request=slot.take()?;
+        (nsa_wifi_take()==nsa_link_id(&request.bssid)).then_some(request)
+    })
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_shell_wifi_connect_v1(generation: u64, index: u32, password: *const u8, length: usize) -> u32 {
     shell_owner().assert_owner();
     if password.is_null() || !(8..=64).contains(&length) { return 0; }
-    let Some(net) = wifi_entry(generation, index) else { return 0 };
-    if net.personal == 0 { return 0; }
     // The shell binding lends a live immutable UTF-8 string for this call.
     let password = unsafe { core::slice::from_raw_parts(password, length) };
+    connect_wifi(generation, index, password)
+}
+
+fn connect_wifi(generation: u64, index: u32, password: &[u8]) -> u32 {
+    let Some(net) = wifi_entry(generation, index) else { return 0 };
+    if net.personal == 0 { return 0; }
     let Ok(profile) = aluminos_network::wifi::PersonalProfile::new(&net.ssid[..usize::from(net.length)], password) else { return 0 };
     let queued = WIFI_REQUEST.with(|request| {
-        if request.is_some() { return 0; }
+        if !nsa_wifi_connect(generation,&net.bssid,net.personal!=0,true) { return 0; }
         *request = Some(WifiRequest { bssid: net.bssid, profile });
         1
     });
@@ -150,62 +154,40 @@ pub unsafe extern "C" fn aluminos_shell_wifi_connect_v1(generation: u64, index: 
     queued
 }
 
-static AUTOCONNECT_PROFILE: crate::local_lock::LocalLock<Option<(aluminos_network::wifi::PersonalProfile, u8)>> =
+static AUTOCONNECT_PROFILE: crate::local_lock::LocalLock<Option<aluminos_network::wifi::PersonalProfile>> =
     crate::local_lock::LocalLock::new(None);
 
-fn try_dispatch_autoconnect() {
-    if WIFI_LINK.load(core::sync::atomic::Ordering::Acquire) != 0 {
-        drop(AUTOCONNECT_PROFILE.with(Option::take));
-        return;
-    }
-    if WIFI_REQUEST.with(|slot| slot.is_some()) {
-        return;
-    }
-    let Some((profile, retries_left)) = AUTOCONNECT_PROFILE.with(Option::take) else {
-        return;
-    };
-    if let Some(network) = WIFI_NETWORKS.with(|scan| scan.networks.iter().find(|net|
-        net.personal != 0 && &net.ssid[..usize::from(net.length)] == profile.ssid()).copied()) {
-        drop(WIFI_REQUEST.with(|slot| slot.replace(WifiRequest { bssid: network.bssid, profile })));
-    } else if retries_left > 0 {
-        drop(AUTOCONNECT_PROFILE.with(|slot| slot.replace((profile, retries_left - 1))));
-        SCAN_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
-    }
+fn try_dispatch_autoconnect(start:bool) {
+    AUTOCONNECT_PROFILE.with(|slot| {
+        let Some(profile)=slot.as_ref() else {return;};
+        let bssid=WIFI_NETWORKS.with(|scan|scan.networks.iter().find(|net|
+            net.personal!=0 && &net.ssid[..usize::from(net.length)]==profile.ssid()).map(|net|net.bssid));
+        WIFI_REQUEST.with(|request| {
+            if nsa_autoconnect(start,bssid.as_ref().map_or(&[],|b|b.as_slice())) {
+                *request=Some(WifiRequest{bssid:bssid.unwrap(),profile:slot.take().unwrap()});
+            } else if nsa_shell().auto_retries==0 { *slot=None; }
+        });
+    });
 }
 
 pub(crate) fn autoconnect(profile: aluminos_network::wifi::PersonalProfile) {
-    drop(AUTOCONNECT_PROFILE.with(|slot| slot.replace((profile, 6))));
-    try_dispatch_autoconnect();
+    AUTOCONNECT_PROFILE.with(|slot| *slot=Some(profile));
+    try_dispatch_autoconnect(true);
 }
-
-static NETWORK_LEASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn publish_network_lease(address: Option<[u8; 4]>, wifi: bool) {
-    let lease = address.map_or(0, |address| (if wifi { 2u64 } else { 1u64 }) << 32 | u64::from(u32::from_be_bytes(address)));
-    NETWORK_LEASE.store(lease, core::sync::atomic::Ordering::Release);
+    nsa_network(address.is_some(),address.map_or(0,u32::from_be_bytes),wifi);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_network_lease_v1() -> u64 {
-    NETWORK_LEASE.load(core::sync::atomic::Ordering::Acquire)
-}
-
-static WIFI_LINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub extern "C" fn aluminos_shell_network_lease_v1() -> u64 { nsa_shell().network }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_wifi_link_v1() -> u64 {
-    WIFI_LINK.load(core::sync::atomic::Ordering::Acquire)
-}
-
-fn link_id(bssid: [u8; 6]) -> u64 {
-    bssid.into_iter().fold(1, |id, byte| (id << 8) | u64::from(byte))
-}
+pub extern "C" fn aluminos_shell_wifi_link_v1() -> u64 { nsa_shell().wifi_link }
 
 pub(crate) fn publish_wifi_link(bssid: Option<[u8; 6]>) {
-    WIFI_LINK.store(bssid.map_or(0, link_id), core::sync::atomic::Ordering::Release);
-    if bssid.is_some() {
-        drop(AUTOCONNECT_PROFILE.with(Option::take));
-    }
+    nsa_wifi_link(bssid.as_ref().map_or(&[],|b|b.as_slice()));
+    if bssid.is_some() {drop(AUTOCONNECT_PROFILE.with(Option::take));}
 }
 
 struct WifiScan {
@@ -224,20 +206,16 @@ pub fn publish_wifi_scan(networks: &[aluminos_iwlwifi::station::Bss]) {
             channel: bss.channel, personal: u8::from(bss.wpa2_psk), connected: 0 }
     }).collect();
     drop(WIFI_NETWORKS.with(|scan| {
-        scan.generation = scan.generation.checked_add(1).expect("Wi-Fi scan generation");
+        scan.generation = nsa_wifi_results();
         core::mem::replace(&mut scan.networks, entries)
     }));
-    try_dispatch_autoconnect();
+    try_dispatch_autoconnect(false);
 }
 
-static SCAN_REQUESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub(crate) fn take_wifi_scan() -> bool { SCAN_REQUESTED.swap(false, core::sync::atomic::Ordering::AcqRel) }
+pub(crate) fn take_wifi_scan() -> bool { nsa_wifi_scan(true) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_wifi_scan_v1() -> bool {
-    if aluminos_shell_wifi_generation_v1() == 0 || aluminos_shell_wifi_link_v1() != 0 { return false; }
-    !SCAN_REQUESTED.swap(true, core::sync::atomic::Ordering::AcqRel)
-}
+pub extern "C" fn aluminos_shell_wifi_scan_v1() -> bool { nsa_wifi_scan(false) }
 
 fn wifi_entry(generation: u64, index: u32) -> Option<WifiNetwork> {
     WIFI_NETWORKS.with(|scan| {
@@ -261,7 +239,7 @@ pub extern "C" fn aluminos_shell_wifi_count_v1() -> i32 {
 pub extern "C" fn aluminos_shell_wifi_network_v1(generation: u64, index: u32) -> WifiNetwork {
     shell_owner().assert_owner();
     let Some(mut net) = wifi_entry(generation, index) else { return WifiNetwork::default(); };
-    net.connected = u8::from(WIFI_LINK.load(core::sync::atomic::Ordering::Acquire) == link_id(net.bssid));
+    net.connected = u8::from(nsa_shell().wifi_link == nsa_link_id(&net.bssid));
     net
 }
 
@@ -276,18 +254,9 @@ pub struct ShellPower {
 }
 
 fn battery_minutes(power: aluminos_native_services::PowerReading) -> i32 {
-    let Some(flags) = power.battery_flags else { return 0; };
-    let Some(rate) = power.battery_rate_mw.filter(|&r| r > 0) else { return 0; };
-    let Some(rem) = power.battery_remaining_mwh else { return 0; };
-    let mwh = if flags & 1 != 0 {
-        rem
-    } else if flags & 2 != 0 {
-        power.battery_full_mwh.unwrap_or(0).saturating_sub(rem)
-    } else {
-        return 0;
-    };
-    let mins = (u64::from(mwh) * 60 + u64::from(rate) / 2) / u64::from(rate);
-    i32::try_from(mins).unwrap_or(i32::MAX)
+    let Some(rem)=power.battery_remaining_mwh else {return 0;};
+    nsa_battery_minutes(power.battery_flags.unwrap_or(0),power.battery_rate_mw.unwrap_or(0),
+        rem,power.battery_full_mwh.unwrap_or(0))
 }
 
 #[unsafe(no_mangle)]
@@ -383,6 +352,7 @@ pub extern "C" fn aluminos_shell_mixer_set_v1(mute: bool, value: u8) -> bool {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32,pub output_count:u32,pub viewport_revision:u64}
 #[repr(C)]
 #[derive(Default)]
@@ -415,11 +385,16 @@ pub extern "C" fn aluminos_shell_display_v1(index:u32)->DisplayOutput {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_refresh_option_v1(output:u32, option:u32)->u32 {
-    shell_owner().refresh_choices(output as usize).get(option as usize).copied().unwrap_or(0)
+    nsa_refresh_option(output as usize,option as usize)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_refresh_select_v1(output:u32,rate:u32)->u32 {
-    u32::from(shell_owner().request_refresh(output as usize,rate))
+    if !nsa_refresh_select(output as usize,rate) {return 0;}
+    let request=nsa_shell().refresh_request;
+    let ok=shell_owner().request_refresh(output as usize,rate);
+    // Completion is asynchronous. Only commit the observed hardware rate.
+    if request!=0 {nsa_refresh_finish(request,false);}
+    u32::from(ok)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
@@ -677,35 +652,505 @@ pub extern "C" fn aluminos_shell_focus_v1(id:u64)->u32 {
  if let Some(window)=window {owner.shell_focus_view(window);1}else{0}
 
 }
-unsafe extern "C" {
- fn aluminos_shell_v1_start_desktop(view:u64)->u32;
- fn aluminos_shell_v1_tick(view:u64);
- fn aluminos_shell_v1_configure_ready(view:u64);
+use crate::derpl_bridge::eco::{self, EcoAction, EcoOutputInfo, EcoStatus, EcoWindowInfo, ShellBytes, Surface};
+use alloc::vec::Vec;
+use crate::browser_input::Command as ShellCommand;
+
+const INTER_REGULAR: &[u8] = include_bytes!("../../resources/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../../resources/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../../resources/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../../resources/fonts/Inter-Bold.ttf");
+const WALLPAPER_FOREST: &[u8] = include_bytes!("../../resources/wallpapers/forest.webp");
+const ICON_DERPBIRD: &[u8] = include_bytes!("../../resources/icons/derpbird.svg");
+
+const LAUNCHER: u32 = 1;
+const SYSTEM: u32 = 3;
+const NETWORK: u32 = 4;
+const CLIPBOARD: u32 = 6;
+const AUDIO_OSD: u32 = 9;
+const TOAST: u32 = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Decoration {
+    view: u64,
+    request: u64,
+    info: EcoWindowInfo,
 }
+
+impl Decoration {
+    fn read(index: u32, focused: u64) -> Option<Self> {
+        let w = aluminos_shell_window_v1(index);
+        if w.id == 0 { return None; }
+        let mut info = EcoWindowInfo {
+            id: w.id, view: w.view, group: w.group, tab_index: w.tab_index, output: w.output,
+            focused: u32::from(w.id == focused), active: w.active, closing: w.closing,
+            application: match w.application { 0 => 1, 1 => 2, other => other }, header_w: w.header_width, header_h: w.header_height,
+            maximized: w.maximized, can_maximize: w.can_maximize,
+            title: [0; 96], title_len: 0,
+        };
+        shell_owner().state(|s| {
+            if let Some(window) = s.window_for_view(w.view)
+                && let Some(id) = s.sdl_windows.native_id(window)
+            {
+                info.title_len=nsa_read_edit(nsa_runtime().provider,id,false,true,&mut info.title) as u32;
+            }
+        });
+        let view = if w.closing == 0 { aluminos_shell_decoration_v1(w.id) } else { 0 };
+        Some(Self { view, request: w.header_request, info })
+    }
+}
+
+#[derive(Default)]
+struct Popup {
+    view: u64,
+    kind: u32,
+    output: u32,
+    password: Option<WifiPassword>,
+}
+
+struct WifiPassword {
+    generation: u64,
+    index: u32,
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Drop for WifiPassword {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+        core::hint::black_box(&mut self.bytes);
+    }
+}
+
+#[derive(Default)]
+struct DesktopShell {
+    snapshot: Option<Snapshot>,
+    outputs: Vec<EcoOutputInfo>,
+    windows: Vec<Decoration>,
+    next_windows: Vec<Decoration>,
+    status: EcoStatus,
+    popup: Popup,
+    menu_changed: bool,
+    wifi: Option<u64>,
+    clipboard: Option<u64>,
+    date: i64,
+    hovering_panel: bool,
+}
+
+// The owner is the only caller. Unlike LocalLock, this guard leaves IRQs
+// enabled during rasterization, FreeType calls and compositor publication.
+static SHELL: spin::Once<spin::Mutex<DesktopShell>> = spin::Once::new();
+
+// Called on the browser owner between dispatches, including during editor
+// lookup under owner.state(). Never re-enter the compositor from this query.
+pub(crate) fn owns_view(view: u64) -> bool {
+    view == 2 || view > 2 && SHELL.get().is_some_and(|shell| {
+        let shell = shell.lock();
+        view == shell.popup.view || shell.windows.iter().any(|w| w.view == view)
+    })
+}
+
+fn publish_output(index:u32, o:&Output) {
+    let owner=shell_owner();
+    let i=index as usize;
+    let (id,refresh)=owner.output_timing(i).unwrap_or_default();
+    let old=nsa_output(i);
+    let next=NsaOutput{id,refresh,workspace:o.workspace,count:o.workspace_count,
+        bounds:NsaRect{x:o.x,y:o.y,width:o.width,height:o.height},..old};
+    if old!=next {
+        if old.refresh!=refresh && nsa_refresh_select(i,refresh) {
+            nsa_refresh_finish(nsa_shell().refresh_request,true);
+        }
+        if nsa_display(i,next) {
+            let rates=owner.refresh_choices(i).iter().copied().map(u64::from).collect::<Vec<_>>();
+            nsa_refresh_choices(i,&rates);
+        }
+    }
+}
+
 pub fn start() {
- let owner=shell_owner();owner.assert_owner();
- owner.attach_shell(2);
- // SAFETY: authenticated engine owner after ordinary startup, no native borrow;
- // the fresh view loads its document from the packaged Ladybird resources.
- let status=unsafe {aluminos_shell_v1_start_desktop(2)};
- crate::browser_guest::native_failure(format_args!("shell-start status={status}"));
- assert_eq!(status,0,"shell view startup");
+    let owner = shell_owner();
+    owner.assert_owner();
+    owner.attach_shell(2);
+    let scale=owner.state(|s|s.desktop.ui_scale_percent());
+    assert!(nsa_settings(nsa_shell().revision,1,scale));
+    for i in 0..aluminos_shell_snapshot_v1().output_count {
+        let d = aluminos_shell_display_v1(i);
+        publish_output(i,&aluminos_shell_output_v1(i));
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: shell-display index={i} id={} x={} y={} width={} height={} refresh-millihz={}",
+            d.id, d.x, d.y, d.width, d.height, d.refresh_millihz));
+    }
+    crate::application_runtime::log_line(format_args!("AluminOS: desktop-config scale=1.00 wallpaper=forest.webp"));
+    assert!(eco::supply(ShellBytes::Init(INTER_REGULAR)), "DerpL desktop init");
+    assert!(eco::supply(ShellBytes::Font(1, INTER_MEDIUM)));
+    assert!(eco::supply(ShellBytes::Font(2, INTER_SEMIBOLD)));
+    assert!(eco::supply(ShellBytes::Font(3, INTER_BOLD)));
+    assert!(eco::supply(ShellBytes::Font(4, aluminos_font::EMBEDDED_FONT)));
+    assert!(eco::supply(ShellBytes::Wallpaper(WALLPAPER_FOREST)));
+    assert!(eco::supply(ShellBytes::AppIcon(1, ICON_DERPBIRD)));
+    let mut shell = DesktopShell::default();
+    assert!(shell.refresh(2), "DerpL desktop first frame");
+    SHELL.call_once(|| spin::Mutex::new(shell));
+    crate::browser_guest::native_failure(format_args!("shell-start status=0"));
+}
 
-}
-fn configure_applied(view:u64,generation:u64) {
- shell_owner().state(|s|s.configure_applied(view,generation));
- // SAFETY: completed resize on the fixed owner, live scalar identity, and the
- // state borrow has ended before requesting native display-list recording.
- unsafe {aluminos_shell_v1_configure_ready(view);}
-}
-static DESKTOP_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub fn desktop_ready() -> bool { DESKTOP_READY.load(core::sync::atomic::Ordering::Acquire) }
+
 pub fn tick() {
- crate::derpbird_controller::poll();
- // SAFETY: outer owner pump returned; no callback, mask or native borrow spans it.
- unsafe {aluminos_shell_v1_tick(2)}
+
+    let owner = shell_owner();
+    let mut shell = SHELL.get().expect("desktop started").lock();
+    if owner.application_time() >= nsa_shell().next_poll || owner.state(|s| Some(s.shell_revision) != shell.snapshot.map(|v| v.revision)) {
+        shell.refresh(0);
+    }
 }
 
+impl DesktopShell {
+    fn close_menu(&mut self) {
+        if self.popup.view == 0 { return; }
+        eco::close_menu();
+        nsa_menu(0,0,0);
+        aluminos_shell_popup_close_v1(self.popup.view);
+        self.popup = Popup::default();
+        self.menu_changed = true;
+    }
+
+    fn open_menu(&mut self, kind: u32, task: u64, x: i32, y: i32) {
+        let (output, scale) = shell_owner().state(|s| (
+            s.desktop.output_layout().nearest(aluminos_scene::Point { x, y }).0,
+            s.desktop.ui_scale_percent(),
+        ));
+        let out = aluminos_shell_output_v1(output as u32);
+        // SAFETY: the owner measures the menu after releasing the desktop borrow.
+        let extent = unsafe { eco::popup_size(kind, scale) };
+        let width = ((extent >> 32) as u32).min(out.width);
+        let height = (extent as u32).min(out.height);
+        if width == 0 || height == 0 { return; }
+        self.close_menu();
+        let view = if matches!(kind, AUDIO_OSD | TOAST) {
+            let r=nsa_menu_bounds(output,kind,width,height);
+            aluminos_shell_overlay_v1(r.x,r.y,r.width,r.height,false)
+        } else {
+            aluminos_shell_popup_v1(2, x, y, width, height)
+        };
+        if view == 0 { crate::application_runtime::log_line(format_args!("AluminOS: menu unavailable kind={kind}")); return; }
+        if !eco::open_menu(kind, view, task) || aluminos_shell_popup_ready_v1(view) == 0 {
+            eco::close_menu();
+            aluminos_shell_popup_close_v1(view);
+            return;
+        }
+        assert!(nsa_menu(view,kind,shell_owner().application_time()));
+        if crate::browser_diagnostics::verbose_diagnostics() {
+            crate::application_runtime::log_line(format_args!("AluminOS: shell-menu view={view} kind={kind} width={width} height={height}"));
+        }
+        self.popup = Popup {view,kind,output:output as u32,password:None};
+        self.menu_changed = true;
+    }
+
+    fn sync_menu(&mut self, now: u64, mixer: &ShellMixer, toast: u64) {
+        let alive=self.popup.view!=0 && aluminos_shell_popup_alive_v1(self.popup.view)!=0;
+        let next=nsa_sync_menu(now,alive,mixer.volume_gen,toast);
+        if self.popup.view!=nsa_shell().popup {self.close_menu();}
+        if next!=0 {
+            let out=aluminos_shell_output_v1(aluminos_shell_pointer_output_v1());
+            self.open_menu(next,0,out.x,out.y);
+        }
+        for (kind, anchor) in [(LAUNCHER, aluminos_shell_take_launcher_anchor_v1()),
+                               (CLIPBOARD, aluminos_shell_take_clipboard_anchor_v1())] {
+            if anchor.pending != 0 { self.open_menu(kind, 0, anchor.x, anchor.y); }
+        }
+    }
+
+    fn sample_resources(&mut self, now: u64) -> bool {
+        if now<nsa_shell().resources_at {return false;}
+        let r = aluminos_shell_resources_v1();
+        let mut total = (0u64, 0u64);
+        let mut mask = r.cpu_mask;
+        while mask != 0 {
+            let t = aluminos_shell_cpu_time_v1(mask.trailing_zeros());
+            mask &= mask - 1;
+            total.0 = total.0.saturating_add(t.observed_ns);
+            total.1 = total.1.saturating_add(t.idle_ns);
+        }
+        nsa_sample(now,total.0,total.1,r.ram,r.free)
+    }
+
+    fn sync_lists(&mut self, clipboard: u64) -> bool {
+        let mut changed = false;
+        let generation = aluminos_shell_wifi_generation_v1();
+        if self.popup.password.as_ref().is_some_and(|p| p.generation != generation) {
+            self.popup.password = None;
+        }
+        if let Some(p) = &self.popup.password {
+            // DerpL only receives the masked prompt, never the passphrase.
+            if self.menu_changed {
+                let masked = alloc::format!("Password: {}  Enter to join", "*".repeat(p.len));
+                eco::supply(ShellBytes::Wifi(0, generation, Some(masked.as_bytes())));
+                self.wifi = None;
+                changed = true;
+            }
+        } else if self.wifi != Some(generation) {
+            let count = aluminos_shell_wifi_count_v1().clamp(0, 256) as u32;
+            let complete = if count == 0 { eco::supply(ShellBytes::Wifi(0, generation, None)) }
+            else { (0..count).all(|i| wifi_entry(generation, i).is_some_and(|net|
+                eco::supply(ShellBytes::Wifi(i, generation, Some(&net.ssid[..usize::from(net.length)]))))) };
+            if complete { self.wifi = Some(generation); }
+            changed = self.popup.kind == NETWORK;
+        }
+        if self.clipboard != Some(clipboard) {
+            for index in 0..=256 {
+                let entry = aluminos_shell_clipboard_preview_v1(index);
+                if entry.id == 0 {
+                    if index != 0 || eco::supply(ShellBytes::Clipboard(0, 0, None)) { self.clipboard = Some(clipboard); }
+                    break;
+                }
+                if !eco::supply(ShellBytes::Clipboard(index, entry.id, Some(&entry.text[..entry.length as usize]))) { break; }
+            }
+            changed |= self.popup.kind == CLIPBOARD;
+        }
+        changed
+    }
+
+    fn refresh(&mut self, input: u64) -> bool {
+        let owner = shell_owner();
+        let now = owner.application_time();
+        let mixer = aluminos_shell_mixer_v1();
+        let online = aluminos_shell_network_lease_v1() != 0;
+        let notice = aluminos_shell_notice_state_v1(online);
+        self.sync_menu(now, &mixer, notice.toast);
+        let snap = aluminos_shell_snapshot_v1();
+        let viewport_changed = self.snapshot.is_none_or(|old| old.viewport_revision != snap.viewport_revision
+            || old.output_width != snap.output_width || old.output_height != snap.output_height);
+        let mut panel_dirty = input == 2 || self.menu_changed || self.snapshot != Some(snap);
+        let mut outputs_changed = viewport_changed || self.outputs.len() != snap.output_count as usize;
+        self.outputs.truncate(snap.output_count as usize);
+        for output in 0..snap.output_count {
+            let o = aluminos_shell_output_v1(output);
+            publish_output(output,&o);
+            let info = EcoOutputInfo { x: o.x, y: o.y, width: o.width, height: o.height,
+                output, workspace_slot: o.workspace, workspace_count: o.workspace_count };
+            if let Some(old) = self.outputs.get_mut(output as usize) {
+                outputs_changed |= *old != info;
+                *old = info;
+            } else { self.outputs.push(info); }
+        }
+        if outputs_changed {
+            eco::set_viewport(snap.output_width, snap.output_height);
+            if !self.outputs.iter().copied().all(|o| eco::push_output(o)) {
+                self.snapshot = None;
+                return false;
+            }
+            panel_dirty = true;
+        }
+        let output = if self.popup.view != 0 { self.popup.output } else { aluminos_shell_pointer_output_v1() };
+        let out = aluminos_shell_output_v1(output);
+        let state=nsa_shell();
+        if nsa_refresh_due(output as usize,state.revision,now) {
+            let rate=nsa_output(output as usize).refresh;
+            debug_assert_eq!(nsa_shell().next_poll,
+                now.saturating_add(eco::period_ns(if rate==0 {60_000} else {rate})));
+        }
+        let (clipboard, unread_notices) = {
+            let _mask = owner.enter_native();
+            owner.with_interaction(|i| (i.clipboard().generation(), i.notifications().entries().count() as u32))
+        };
+        let lists_changed = self.sync_lists(clipboard);
+        let sampled = self.sample_resources(now);
+        let seconds = crate::application_runtime::services().and_then(|s| s.clock.read(now))
+            .map_or(-1, |(seconds, _)| seconds as i64);
+        let date = seconds.div_euclid(86400);
+        let minutes = (seconds.max(0) % 86400) as u32 / 60;
+        let power = aluminos_shell_power_v1();
+        let (scale, show_desktop) = owner.state(|s| {
+            let mut groups = s.window_registry.live().filter_map(|(_, _, w, _, closing)| {
+                let g = s.desktop.window_group(w)?;
+                (!closing && g.active() == w && s.desktop.window_workspace(w)? == out.workspace as u8
+                    && s.desktop.output_layout().for_rect(s.desktop.bounds(w)?) == output as usize).then_some(g.hidden)
+            }).peekable();
+            (s.desktop.ui_scale_percent(), groups.peek().is_some() && groups.all(|hidden| hidden))
+        });
+        let status = EcoStatus {
+            hour: minutes / 60 % 24, minute: minutes % 60, network_online: u32::from(online),
+            wifi_connected: u32::from(aluminos_shell_wifi_link_v1() != 0), wifi_signal: 101,
+            volume: mixer.level.into(), muted: mixer.muted.into(), audio_avail: mixer.available.into(),
+            battery_pct: u32::try_from(power.percent).unwrap_or(101), charging: u32::from(power.flags >= 0 && power.flags & 2 != 0),
+            power_profile: power.profile.into(), unread_notices, input_method: aluminos_shell_input_method_v1().into(),
+            ui_scale_pct: scale, show_desktop: u32::from(show_desktop), workspace_slot: out.workspace,
+            workspace_count: out.workspace_count, opening_mode: aluminos_shell_opening_v1(output, out.workspace as u8).into(),
+        };
+        let status_changed = status != self.status;
+        let scale_changed = status.ui_scale_pct != self.status.ui_scale_pct;
+        if status_changed { eco::set_status(status); }
+        let sample=nsa_shell();
+        eco::set_details(seconds,sample.cpu,sample.memory);
+        let popup_dirty = self.menu_changed || input == self.popup.view && input != 0 || lists_changed
+            || status_changed || sampled && self.popup.kind == SYSTEM || self.date != date || viewport_changed;
+        self.date = date;
+        self.status = status;
+        self.next_windows.clear();
+        self.next_windows.extend((0..snap.count).filter_map(|i| Decoration::read(i, snap.focused)));
+        // The compositor can retire or regroup windows between owner borrows.
+        // Keep the last complete hit map until we can submit a coherent list.
+        if self.next_windows.len() != snap.count as usize || owner.state(|s| s.shell_revision != snap.revision) {
+            self.snapshot = None;
+            return false;
+        }
+        let windows_changed = self.next_windows != self.windows;
+        if windows_changed {
+            eco::begin_windows();
+            if !self.next_windows.iter().all(|w| eco::push_window(w.info)) || !eco::end_windows() { return false; }
+            owner.state(|s| {
+                s.decoration_views.retain(|view, _| self.next_windows.iter().any(|w| w.view == *view));
+                s.retire_configures();
+            });
+        }
+        let mut ok = true;
+        for w in self.next_windows.iter().filter(|w| w.view != 0) {
+            let reconfigure = windows_changed || scale_changed || viewport_changed;
+            if !reconfigure && input != w.view { continue; }
+            let info = w.info;
+            if reconfigure {
+                aluminos_shell_decoration_configured_v1(w.view, info.header_w, info.header_h, w.request);
+            }
+            let configure = aluminos_shell_decoration_revision_v1(w.view);
+            ok &= eco::publish(Surface::Decoration { view: w.view, id: info.id, configure });
+        }
+        core::mem::swap(&mut self.windows, &mut self.next_windows);
+        if panel_dirty || status_changed || windows_changed {
+            ok &= eco::publish(Surface::Panel { viewport_revision: snap.viewport_revision });
+        }
+        if self.popup.view != 0 && popup_dirty {
+            let view = self.popup.view;
+            let extent = aluminos_shell_popup_extent_v1(view);
+            if extent != 0 {
+                ok &= eco::publish(Surface::Popup { view, width: (extent >> 32) as u32, height: extent as u32 });
+            }
+        }
+        self.snapshot = ok.then_some(snap);
+        self.menu_changed = false;
+        ok
+    }
+
+    fn input(&mut self, view: u64, command: ShellCommand) {
+        use aluminos_input::{Key, KeyState};
+        let action = match command {
+            ShellCommand::ViewPointer { kind, x, y, button, .. } => {
+                let action = eco::pointer(view, kind, x, y, button);
+                if view == 2 {
+                    let inside = kind != 3 && nsa_hit(view,x,y).kind!=0;
+                    let was_inside = core::mem::replace(&mut self.hovering_panel, inside);
+                    if !inside && !was_inside && action.kind == 0 { return; }
+                }
+                action
+            }
+            ShellCommand::ViewKey { key, state, modifiers, .. } => {
+                let pressed = state != KeyState::Released;
+                let (_, _, _, scalar, _) = crate::browser_input::view_key_event(key, state, modifiers);
+                if let Some(p) = &mut self.popup.password && pressed && key != Key::Escape {
+                    self.menu_changed = true;
+                    match key {
+                        Key::Enter => {
+                            if connect_wifi(p.generation, p.index, &p.bytes[..p.len]) != 0 { self.close_menu(); }
+                        }
+                        Key::Backspace => { p.len = p.len.saturating_sub(1); p.bytes[p.len] = 0; }
+                        _ if (32..=126).contains(&scalar) && p.len < p.bytes.len() => {
+                            p.bytes[p.len] = scalar as u8;
+                            p.len += 1;
+                        }
+                        _ => {}
+                    }
+                    EcoAction::default()
+                } else {
+                    // SAFETY: the owner holds the shell lock and passes only seat values.
+                    unsafe { eco::key(view, crate::browser_input::browser_key(key), pressed, modifiers, scalar) }
+                }
+            }
+            ShellCommand::ViewFocus { active, .. } => eco::focus(view, active),
+            ShellCommand::ViewResize { .. } => {
+                // Viewport and header requests are authoritative in the owner snapshot.
+                self.snapshot = None;
+                EcoAction::default()
+            }
+            _ => unreachable!(),
+        };
+        if action.kind!=0 {
+            if crate::browser_diagnostics::verbose_diagnostics() {
+                crate::application_runtime::log_line(format_args!("AluminOS: shell-action view={view} kind={} id={}",action.kind,action.arg0));
+            }
+            let channel=if view==self.popup.view || view==2 {view} else {
+                native_decoration(view).map_or(2,|w|w.surface)
+            };
+            let cmd=NsaCommand{kind:action.kind,view:channel,revision:nsa_shell().revision,
+                a:action.arg0,b:action.arg1,c:action.arg2.into(),d:action.arg3.into()};
+            if nsa_command(cmd) {self.execute(nsa_next_command());}
+        }
+        self.refresh(view);
+    }
+
+    fn execute(&mut self, a: NsaCommand) {
+        let view=a.view;
+        // Action numbers and argument order follow derp_ecosystem/model.derp.
+        let id = a.a;
+        match a.kind {
+            0 => return,
+            1 => {
+                let (x, y) = if view == self.popup.view {
+                    shell_owner().state(|s| s.desktop.popup_bounds(view).map(|r| (r.x, r.y))).unwrap_or_default()
+                } else { (a.c as i32, a.d as i32) };
+                self.open_menu(id as u32, a.b, x, y);
+                return;
+            }
+            2 => { self.close_menu(); return; }
+            11 => {
+                let mixer = aluminos_shell_mixer_v1();
+                let muted = id != 0;
+                if muted != (mixer.muted != 0) { aluminos_shell_mixer_set_v1(true, u8::from(muted)); }
+                if !muted && a.b != u64::from(mixer.level) { aluminos_shell_mixer_set_v1(false, a.b as u8); }
+                return;
+            }
+            12 => { aluminos_shell_set_power_profile_v1(id as u8); return; }
+            13 => { self.popup.password = None; aluminos_shell_wifi_scan_v1(); return; }
+            14 => {
+                let index = a.b as u32;
+                if self.popup.password.is_none() && wifi_entry(id, index).is_some_and(|net| net.personal != 0) {
+                    self.popup.password = Some(WifiPassword { generation: id, index, bytes: [0; 64], len: 0 });
+                    self.menu_changed = true;
+                }
+                return;
+            }
+            19 => {
+                aluminos_shell_set_opening_v1(aluminos_shell_snapshot_v1().revision, self.popup.output, 0, id as u8);
+                return;
+            }
+            _ => {}
+        }
+        self.close_menu();
+        let snap = aluminos_shell_snapshot_v1();
+        let revision = snap.revision;
+        match a.kind {
+            3 => { aluminos_shell_open_application_v1(id as u32); }
+            4 => { aluminos_shell_task_action_v1(revision, id, false); }
+            5..=7 => {
+                let Some(w) = (0..snap.count).map(|i| aluminos_shell_window_v1(i))
+                    .find(|w| w.id == id && w.closing == 0) else { return; };
+                match a.kind {
+                    5 => { aluminos_shell_task_action_v1(revision, w.group, true); }
+                    6 => { aluminos_shell_maximize_v1(revision, id, w.maximized == 0); }
+                    _ if w.application != 0 => { aluminos_shell_request_sdl_close_v1(id); }
+                    _ => {}
+                }
+            }
+            8 => { aluminos_shell_switch_workspace_v1(revision, id as u32, a.b as u8); }
+            9 => { aluminos_shell_show_desktop_v1(revision, id as u32); }
+            10 => { aluminos_shell_group_tab_v1(id, a.b, a.c != 0); }
+            15 => { aluminos_shell_clipboard_restore_v1(id); }
+            16 => { aluminos_shell_select_input_method_v1(id as u8); }
+            17 => { aluminos_shell_request_reboot_v1(); }
+            18 => aluminos_shell_request_shutdown_v1(),
+            _ => {}
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u32)->u32 {
  let owner=shell_owner();owner.assert_owner();
@@ -733,9 +1178,38 @@ pub extern "C" fn aluminos_shell_fullscreen_v1(view:u64,enabled:u32)->u32 {
 pub extern "C" fn aluminos_shell_fullscreen_state_v1(view:u64)->u32 {
  let owner=shell_owner();owner.assert_owner();owner.state(|s|u32::from(s.configured_fullscreen(view)))
 }
-#[derive(Clone,Copy)]
-#[repr(C)]
-pub struct Region {pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub target:u64}
+use crate::derpl_bridge::eco::EcoRegion as Region;
+fn native_decoration(view:u64)->Option<NsaWindow> {
+    let id=shell_owner().state(|s|s.sdl_windows.native_id(*s.decoration_views.get(&view)?))?;
+    Some(nsa_window(nsa_runtime().provider,id))
+}
+fn submit_regions(view:u64,input:&[Region])->bool {
+    let (layer,layout,epoch)=if view==2 {
+        let s=nsa_shell();
+        (view,s.layout,s.panel_epoch)
+    } else {
+        // A hide/show or client-decoration change can allocate another
+        // compositor view for the same live surface. The surface owns the
+        // layer and the new view supersedes the earlier view's hit map.
+        let Some(w)=native_decoration(view) else {return true;};
+        let key=nsa_runtime().provider;
+        if !nsa_decoration(key,w.id,w.surface,view) {return false;}
+        (w.surface,view,w.overlay_epoch)
+    };
+    let Some(epoch)=epoch.checked_add(1) else {return false;};
+    let mut words=Vec::new();
+    if words.try_reserve_exact(input.len().saturating_mul(6)).is_err() {return false;}
+    for r in input {
+        let (kind,target)=match (view,r.target) {
+            (2,0)=>(1,0),
+            (2,1..=3)=>(4,nsa_applet(view,r.target as u32)),
+            (_,0)=>(2,0),
+            _=>(3,r.target),
+        };
+        words.extend([kind,target,r.x as u64,r.y as u64,r.width.into(),r.height.into()]);
+    }
+    nsa_regions(layer,layout,epoch,&words)
+}
 /// # Safety
 /// Owner-only C++ binder passes count initialized Region values borrowed for call.
 #[unsafe(no_mangle)]
@@ -757,36 +1231,12 @@ pub unsafe extern "C" fn aluminos_shell_regions_v1(view:u64,revision:u64,regions
    let rect=aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height};
    if r.target==0 {owned.push(rect);}else{controls.push((r.target,rect));}
   }
-  let accepted = owner.submit_shell_frame(view,revision,owned,controls);
-  if accepted && view == 2 { DESKTOP_READY.store(true,core::sync::atomic::Ordering::Release); }
+  let valid=owner.state(|s|if view==2 {revision==s.shell_viewport_revision}
+      else {s.decoration_views.contains_key(&view) && s.applied_configure(view)==revision});
+  let accepted = valid && submit_regions(view,input) && owner.submit_shell_frame(view,revision,owned,controls);
   u32::from(accepted)
 }
 
-/// # Safety
-/// Always consumes one valid static owner-task capture from the C++ embedding.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn aluminos_shell_schedule_retirement_v1(task:aluminos_browser_runtime::BrowserTask)->u32 {
- let owner=shell_owner();owner.assert_owner();
- // SAFETY: capture ownership/lifetime forwarded from the trusted UI embedding.
- match unsafe {owner.try_enqueue(task)} {
-  Ok(())=>1,
-  Err(task)=>{
-   let _mask=owner.irq_mask();
-   // SAFETY: rejected task stayed caller-owned; destroy exactly once on owner,
-   // outside any State/Desktop borrow, under the ordinary native allocator mask.
-   unsafe {task.destroy.expect("retirement destructor")(task.capture)};0
-  }
- }
-}
-
-unsafe extern "C" {
- fn aluminos_derpbird_close_inspector(view:u64)->u32;
- fn aluminos_derpbird_focus_address(view:u64)->u32;
- fn aluminos_shell_v1_pointer(view:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32)->u32;
- fn aluminos_shell_v1_interaction_focus(view:u64,active:u32)->u32;
- fn aluminos_shell_v1_dispatch_key(view:u64,key:u32,modifiers:u32,scalar:u32,repeat:u32,event:aluminos_browser_interaction::KeyEvent)->u32;
- fn aluminos_shell_v1_resize(view:u64,width:u32,height:u32)->u32;
-}
 pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser_input::Command)->Option<Result<crate::browser_input::Dispatch,u32>> {
  use crate::browser_input::{Command,Dispatch};
  let (surface,command)=match command {
@@ -806,52 +1256,11 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
  if !crate::browser_input::pointer_matches_configure(command,owner.state(|s|s.applied_configure(view))) {
   return Some(Ok(Dispatch::Rejected(2)));
  }
- let parent=view;
- let original=command;
- let Some((view,command,is_browser))=owner.state(|s| match s.browser_frames.get_mut(&parent) {
-     Some(frames) => frames.input(parent,command).map(|(view,command)|(view,command,true)),
-     None => Some((parent,command,false)),
- }) else { return Some(Ok(Dispatch::Rejected(2))); };
- if view==1 && !is_browser {
-  let legacy=match command {
-   Command::ViewPointer{kind:kind @ (4|6),x,y,buttons,modifiers,dx,dy,..}=>Command::Wheel{precise:kind==6,x,y,buttons,modifiers,dx,dy},
-   Command::ViewPointer{kind,x,y,button,buttons,modifiers,..}=>Command::Pointer{kind,x,y,button,buttons,modifiers},
-   Command::ViewKey{key,state,modifiers,..}=>Command::Key{key,state,modifiers},
-   Command::ViewFocus{active,..}=>Command::Focus(active),
-   Command::ViewResize{width,height,..}=>Command::Resize{width,height},_=>unreachable!()};
-  let result=crate::browser_input::dispatch(legacy);
-  if matches!(result,Ok(Dispatch::Completed)) {
-   if let Command::ViewResize{generation,..}=command {configure_applied(view,generation);}
-  }
-  return Some(result);
+ if owns_view(view) && let Some(shell) = SHELL.get() {
+     shell.lock().input(view, command);
+     return Some(Ok(Dispatch::Completed));
  }
- // SAFETY: fixed engine owner, no state/desktop/input borrow or outer mask;
- // numeric native identities are live and all event values are bounded by seat.
- let status=unsafe {
- if is_browser && matches!(command,Command::ViewKey{key:aluminos_input::Key::Us('l'),state:aluminos_input::KeyState::Pressed,modifiers,..} if modifiers&(4|8|16)==4) {
-     let status=aluminos_derpbird_focus_address(parent);
-     if status==0 {owner.state(|s|s.browser_frames.get_mut(&parent).unwrap().focus_chrome());}
-     return Some(crate::browser_input::view_disposition(command,status));
- }
- if is_browser && matches!(command,Command::ViewPointer{kind:0,..}) {
-     // SAFETY: the retained hit target is live on the native owner.
-     let focus=aluminos_shell_v1_interaction_focus(view,1);
-     if focus!=0 {return Some(crate::browser_input::view_disposition(command,focus));}
- }
- match command {
-  Command::ViewPointer{kind,x,y,button,buttons,modifiers,dx,dy,..}=>aluminos_shell_v1_pointer(view,kind,x,y,button,buttons,modifiers,dx,dy),
-  Command::ViewFocus{active,..}=>aluminos_shell_v1_interaction_focus(view,u32::from(active)),
-  Command::ViewKey{key,state,modifiers,..}=>{
-   let (kind,label)=crate::browser_input::system_key(key);
-   let (_,key,encoded,scalar,repeat)=crate::browser_input::view_key_event(key,state,modifiers);
-   aluminos_shell_v1_dispatch_key(view,key,encoded,scalar,repeat,aluminos_browser_interaction::KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=aluminos_input::KeyState::Released),modifiers})
-  },
-  Command::ViewResize{width,height,..}=>aluminos_shell_v1_resize(view,width,height),_=>unreachable!()}};
- if status==0 {
-  if is_browser {owner.state(|s| {if let Some(frames)=s.browser_frames.get_mut(&parent) {frames.accept_input(view,original,command);}});}
-  if let Command::ViewResize{generation,..}=command {configure_applied(view,generation);}
- }
- Some(crate::browser_input::view_disposition(command,status))
+ Some(Ok(Dispatch::Rejected(2)))
 }
 
 #[repr(C)]
@@ -894,85 +1303,29 @@ pub unsafe extern "C" fn aluminos_shell_launch_rule_v1(from: u64, to: u64, app: 
 pub extern "C" fn aluminos_shell_launch_source_v1() -> u64 {
     shell_owner().state(|s| {
         let output = s.desktop.output_layout().for_rect(aluminos_desktop::shell::active_output(&s.desktop));
-        ((output as u64) << 8) | u64::from(s.desktop.active_workspace(output))
+        let slot=s.desktop.active_workspace(output);
+        let source=nsa_launch_source(output);
+        if source as u8==slot {source} else {((output as u64)<<8)|u64::from(slot)}
     })
 }
 
-/// # Safety
-/// Optional media path and type must be readable through this synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn aluminos_shell_new_browser_v1(source: u64, path: LaunchText, media: LaunchText)->Window {
- // SAFETY: borrowed strings are copied before entering the window owner.
- let (Ok(path), Ok(media)) = (unsafe { (path.copy(), media.copy()) }) else { return Window::default() };
- let owner=shell_owner();owner.assert_owner();
- owner.state(|s|{
-  let o=aluminos_desktop::shell::active_output(&s.desktop);
-  let scale = s.desktop.ui_scale_percent();
-  let width=o.width.saturating_sub(96).min(800 * scale / 100);
-  let height=o.height.saturating_sub(120).min(560 * scale / 100);
-  let Ok(bounds)=aluminos_desktop::shell::fit_on_output_for(aluminos_scene::Rect{x:o.x.saturating_add(48),y:o.y.saturating_add(72),width,height},o,s.desktop.panel_height(),s.desktop.title_height()) else{return Window::default();};
-  let Ok(id)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Browser,bounds,aluminos_scene::Color::rgba(255,255,255,255)) else{return Window::default();};
-  let window=s.window_registry.window(id).expect("new window");s.desktop.set_resizable(window,true).expect("new window resize");
-  let app = if path.is_some() { "media" } else { "derpbird.desktop" };
-  if let Some(rule) = s.desktop.launch_rule(launch_workspace(source), app, path.as_deref(), media.as_deref()).cloned() {
-      if s.desktop.route_launched_window(window, &rule).is_ok() {
-          s.window_registry.observe_bounds(&s.desktop, id).expect("registered routed browser");
-      }
-  }
-  let view=s.window_registry.view(id).expect("new view");s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
-  crate::browser_guest::native_failure(format_args!("shell-created id={} view={}",id.0,view.0));
-  let bounds=s.desktop.bounds(window).expect("new window bounds");
-  let group=s.desktop.window_group(window).expect("new window group");
-  Window{output:s.desktop.output_layout().for_rect(bounds) as u32,header_request:0,header_width:bounds.width,header_height:bounds.height,id:id.0,view:view.0,x:bounds.x,y:bounds.y,width:bounds.width,height:bounds.height,application:0,closing:0,workspace:u32::from(s.desktop.window_workspace(window).unwrap_or(1)),group:group.id.0,active:id.0,tab_index:group.tabs().iter().position(|tab|*tab==window).expect("new tab") as u32,can_maximize:u32::from(s.desktop.can_maximize(window)),maximized:u32::from(s.desktop.is_maximized(window)),hidden:u32::from(group.hidden),third_slot_plus_one:group.third.map_or(0, |slot| u32::from(slot)+1)}
- })
-}
-/// A detached inspector still belongs to the source browser's tab lifecycle.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_close_inspector_v1(id:u64)->u32 {
- let owner=shell_owner();owner.assert_owner();
- let view=owner.state(|s| {
-     let view=s.window_registry.view(aluminos_desktop::shell::AppWindowId(id))?.0;
-     s.browser_frames.values().any(|frames|frames.detached.contains_key(&view)).then_some(view)
- });
- let Some(view)=view else{return 0;};
- // SAFETY: this live inspector callback is posted outside the desktop borrow.
- if unsafe {aluminos_derpbird_close_inspector(view)}==0 {1} else {2}
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_begin_browser_close_v1(id:u64)->u64 {
- let owner=shell_owner();owner.assert_owner();
- owner.state(|s|{
-  let Some((_,view,_,role,closing))=s.window_registry.live().find(|(app,..)|app.0==id) else{return 0;};
-  if closing || view.0==1 || role!=aluminos_desktop::shell::WindowRole::Browser {return 0;}
-  let Ok(token)=s.window_registry.begin_close(aluminos_desktop::shell::AppWindowId(id)) else{return 0;};
-  if let Some(frames)=s.browser_frames.get_mut(&view.0) {frames.closing=true;frames.retire_closed();}
-  s.shell_browser_closes.push((view.0,token));s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");view.0
- })
-}
-/// Called by the owner embedding only after its stopped FIFO barrier, or a
-/// factory rejection which created no producer (argument/immutable-resource error).
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_finish_browser_close_v1(view:u64,proof:u32)->u32 {
- let owner=shell_owner();owner.assert_owner();if !matches!(proof,1|2){return 0;}
- let result = owner.state(|s| {
-     let index = s.shell_browser_closes.iter().position(|(v, _)| *v == view)?;
-     let (_, token) = s.shell_browser_closes[index];
-     if s.browser_frames.get(&view).is_some_and(|frames| !frames.retiring.is_empty()) { return None; }
-     let previous_focus = s.desktop.focused();
-     if !s.window_registry.finish_close(&mut s.desktop, token, true).ok()? { return None; }
-     s.browser_frames.remove(&view);
-     s.retire_configures();
-     s.shell_browser_closes.remove(index);
-     s.shell_revision = s.shell_revision.checked_add(1).expect("shell revision");
-     let focus = s.desktop.focused();
-     Some((previous_focus != focus).then_some(focus))
- });
- let Some(changed_focus) = result else { return 0; };
- if let Some(focus) = changed_focus { owner.workspace_focus(focus); }
- owner.composition_changed();
- crate::application_runtime::record(format_args!("shell-closed view={view} proof={proof}"));
- 1
-
+pub(crate) fn launch_derpbird(url:&[u8])->bool {
+    use aluminos_native_services::NativeServices as _;
+    const EXE:&str="/usr/lib/derpbird/bin/ladybird";
+    let fs=shell_owner().filesystem();
+    if fs.path_metadata(EXE.as_bytes(),true).is_err() &&
+        !aluminos_linux::path::overlay_fallback(EXE).is_some_and(|p|fs.path_metadata(p.as_bytes(),true).is_ok()) {
+        crate::application_runtime::log_line(format_args!("AluminOS: DerpBird missing path={EXE}"));
+        return false;
+    }
+    let mut args=b"--env\0WAYLAND_DISPLAY=wayland-0\0".to_vec();
+    args.extend_from_slice(EXE.as_bytes());
+    args.push(0);
+    if !url.is_empty() {
+        args.extend_from_slice(url.strip_suffix(&[0]).unwrap_or(url));
+        args.push(0);
+    }
+    crate::linux_runtime::launch(&args)
 }
 
 /// UI names the application role; native policy owns its root target and view.
@@ -980,7 +1333,7 @@ pub extern "C" fn aluminos_shell_finish_browser_close_v1(view:u64,proof:u32)->u3
 pub extern "C" fn aluminos_shell_open_application_v1(application:u32)->u32 {
  let owner=shell_owner();owner.assert_owner();
  let accepted=match application {
-     3=>crate::desktop_window::launch_vkquake(&[]),
+     1=>launch_derpbird(&[]),
      4=>crate::desktop_window::launch_camera(),
      _=>false,
  };
@@ -989,7 +1342,7 @@ pub extern "C" fn aluminos_shell_open_application_v1(application:u32)->u32 {
 }
 
 /// Allocate one local-coordinate decoration producer for a registered window.
-/// The engine and executable code remain shared with the desktop shell.
+/// DerpL uses the view to retain per-window input geometry.
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_decoration_v1(id:u64)->u64 {
     let owner=shell_owner();owner.assert_owner();
@@ -1007,10 +1360,7 @@ pub extern "C" fn aluminos_shell_decoration_v1(id:u64)->u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_decoration_configured_v1(view:u64,width:u32,height:u32,request:u64) {
     let owner=shell_owner();owner.assert_owner();
-    if owner.state(|s|s.decoration_configured(view,width,height,request).expect("live decoration configure")) {
-        // SAFETY: owner-thread view is live and has accepted this viewport.
-        unsafe {aluminos_shell_v1_configure_ready(view);}
-    }
+    owner.state(|s| s.decoration_configured(view, width, height, request).expect("live decoration configure"));
 }
 
 #[unsafe(no_mangle)]
@@ -1087,8 +1437,7 @@ pub extern "C" fn aluminos_shell_popup_close_v1(view:u64)->u32 {
     if closed {owner.composition_changed();}u32::from(closed)
 }
 
-/// UI has constructed its menu DOM. Only subsequent display-list captures may
-/// publish it; already-recorded blank/about:blank frames keep their old token.
+/// Only captures taken after the popup has been configured may publish it.
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_popup_ready_v1(view:u64)->u32 {
     let owner=shell_owner();owner.assert_owner();u32::from(owner.state(|s|s.desktop.ready_popup(view)))

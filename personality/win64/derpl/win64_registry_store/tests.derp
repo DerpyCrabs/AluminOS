@@ -1,0 +1,335 @@
+import std.core.text.{ slice_eq };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import tree.{ HKCR, HKCU, HKLM, HKU, HKCC, ALL, hive };
+import c_abi.{ WrgKey, WrgOut, WrgBytes, wrg_epoch, wrg_clear_session, wrg_new, wrg_destroy, wrg_open_key, wrg_create_key, wrg_close_key, wrg_resolve, wrg_duplicate, wrg_retire_process,
+    wrg_get_value, wrg_set_value, wrg_delete_value, wrg_query_value, wrg_enum_key, wrg_enum_value, wrg_query_info_key, wrg_delete_key, wrg_delete_tree,
+    wrg_watch, wrg_pop_signal_event, wrg_rename_key, wrg_native_key, wrg_snapshot, wrg_restore, wrg_dirty, wrg_mark_persisted, wrg_ensure_dns, wrg_decode_name, wrg_create_transacted };
+fn bytes(s: Slice[u8]) -> WrgBytes {
+    if s.len() == 0 { return WrgBytes { ptr: null_ptr::[u8](), len: 0 }; }
+    return WrgBytes { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+fn out(s: MutSlice[u8]) -> WrgOut {
+    return WrgOut { ptr: trust(RawPtr) { raw_mut(inout s[0]) }, cap: s.len() };
+}
+fn size() -> WrgOut { return WrgOut { ptr: null_mut::[u8](), cap: 0 }; }
+fn key(id: u64, h: u64) -> WrgKey { return WrgKey { store: id, pid: 1, hkey: h }; }
+fn start(profile: u32) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    let id = wrg_new(profile, true, bytes(""));
+    assert(id != 0);
+    return id;
+}
+fn finish(id: u64) can(Alloc, Panic, LockLevel <= 1) {
+    let _ = wrg_retire_process(id, 1);
+    assert(wrg_destroy(id));
+}
+fn make(k: WrgKey, path: Slice[u8]) -> WrgKey can(Alloc, Panic, LockLevel <= 1) {
+    let v = wrg_create_key(k, bytes(path), bytes("cls"), ALL, 123);
+    assert_eq(v.error, 0u32);
+    assert_eq(v.disposition, 1u32);
+    return key(k.store, v.hkey);
+}
+fn value(k: WrgKey, path: Slice[u8], name: Slice[u8], expected: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+    var buf = [0xffu8; 256];
+    let r = wrg_get_value(k, bytes(path), bytes(name), 0, false, out(buf.as_mut_slice()[..]));
+    assert_eq(r.error, 0u32);
+    assert_eq(r.size, expected.len() + 1);
+    assert_eq(buf[expected.len()], 0u8);
+    assert(slice_eq(buf[..expected.len()], expected));
+}
+@test
+fn roots_and_relative_paths() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    for i in 0usize..5usize {
+        let k = key(id, hive(i) | 0xffffffff00000000);
+        let h = make(k, "\\Ab\\\\C\\");
+        let alias = wrg_create_key(key(id, hive(i)), bytes("aB\\c"), bytes("new"), ALL, 456);
+        assert_eq(alias.disposition, 2u32);
+        assert(h.hkey != alias.hkey);
+        assert_eq(wrg_query_info_key(h, false, size()).last_write, 123u64);
+        assert_eq(wrg_close_key(k), 0u32);
+        assert_eq(wrg_close_key(h), 0u32);
+        assert_eq(wrg_close_key(h), 6u32);
+    }
+    assert_eq(wrg_open_key(key(id, 0x80000004), bytes(""), ALL).error, 6u32);
+    assert_eq(wrg_create_transacted(), 50u32);
+    finish(id);
+}
+@test
+fn seeded_system() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(2);
+    let lm = key(id, HKLM);
+    value(lm, "software\\MICROSOFT\\Windows NT\\CurrentVersion", "displayVERSION", "22H2");
+    value(lm, "software\\Microsoft\\DirectX", "Version", "4.09.00.0904");
+    value(lm, "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "ACP", "1252");
+    value(lm, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", "Arial (TrueType)", "C:\\res\\fonts\\LiberationSans-Regular.ttf");
+    value(key(id, HKCU), "Software\\DXVK", "dxvk_log_level", "error");
+    value(key(id, HKCR), "CLSID\\{4590F811-1D3A-11D0-891F-00AA004B2E24}", "", "WbemLocator");
+    value(lm, "HARDWARE\\DEVICEMAP\\VIDEO", "\\Device\\Video0", "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000001}\\0000");
+    let vk = wrg_get_value(lm, bytes("SOFTWARE\\Khronos\\Vulkan\\Drivers"), bytes("C:\\Windows\\System32\\aluminos_icd.json"), 16, false, size());
+    assert_eq(vk.size, 4usize);
+    assert_eq(wrg_ensure_dns(id, bytes("10.0.2.3")), 0u32);
+    assert_eq(wrg_ensure_dns(id, bytes("192.0.2.1")), 0u32);
+    value(lm, "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", "NameServer", "10.0.2.3");
+    finish(id);
+}
+@test
+fn wow64_views() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let lm = key(id, HKLM);
+    let path = bytes("Software\\Vendor\\A");
+    let a = wrg_create_key(lm, path, bytes(""), ALL | 0x200, 8);
+    assert_eq(a.error, 0u32);
+    let h = key(id, a.hkey);
+    assert_eq(wrg_set_value(h, bytes(""), 1, bytes("x"), false, 9), 0u32);
+    value(lm, "SOFTWARE\\Wow6432Node\\Vendor\\A", "", "x");
+    assert_eq(wrg_open_key(lm, path, ALL | 0x100).error, 2u32);
+    assert_eq(wrg_get_value(lm, path, bytes(""), 0x20000, false, size()).size, 2usize);
+    assert_eq(wrg_open_key(lm, path, ALL | 0x300).error, 87u32);
+    let other = make(lm, "Software\\Vendor\\A");
+    assert_eq(wrg_set_value(other, bytes(""), 1, bytes("64"), false, 10), 0u32);
+    let switched = wrg_open_key(h, bytes(""), ALL | 0x100);
+    value(key(id, switched.hkey), "", "", "64");
+    let child = make(h, "Child");
+    assert_eq(wrg_delete_key(lm, bytes("SOFTWARE\\Vendor\\A\\Child"), 0x200, 0, 12), 0u32);
+    assert_eq(wrg_resolve(child, 0).error, 1018u32);
+    assert_eq(wrg_open_key(lm, path, 0x80000100).access, 0x20019u32);
+    finish(id);
+}
+@test
+fn value_types_and_sizes() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let k = key(id, HKCC);
+    let kinds: [u32; 9] = [0, 1, 2, 3, 4, 5, 7, 11, 45];
+    for i in 0usize..kinds.len() {
+        let kind = kinds[i];
+        let raw: Slice[u8] = if kind == 4 { "abcd" } else { "abcdefgh" };
+        assert_eq(wrg_set_value(k, bytes("X"), kind, bytes(raw), false, 4), 0u32);
+        let m = wrg_query_value(k, bytes("x"), true, size());
+        assert_eq(m.error, 0u32);
+        assert_eq(m.kind, kind);
+        let n = if kind == 7 { 20usize } else if kind == 1 || kind == 2 { 18usize } else { raw.len() };
+        assert_eq(m.size, n);
+        var buf = [0xaau8; 24];
+        let small = wrg_query_value(k, bytes("x"), true, out(buf.as_mut_slice()[..n - 1]));
+        assert_eq(small.error, 234u32);
+        assert_eq(small.size, n);
+        assert_eq(buf[0], 0xaau8);
+        assert_eq(wrg_query_value(k, bytes("x"), true, out(buf.as_mut_slice()[..n])).error, 0u32);
+        assert_eq(buf[n], 0xaau8);
+        assert_eq(buf[0], 97u8);
+    }
+    assert_eq(wrg_set_value(k, bytes("X"), 4, bytes("a"), false, 7), 0u32);
+    assert_eq(wrg_get_value(k, bytes(""), bytes("X"), 16, false, size()).error, 1630u32);
+    assert_eq(wrg_delete_value(k, bytes("x"), 9), 0u32);
+    assert_eq(wrg_delete_value(k, bytes("X"), 9), 2u32);
+    finish(id);
+}
+@test
+fn utf16_and_ansi_roundtrip() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let k = key(id, HKU);
+    let input: [u8; 11] = [0x3d, 0xd8, 0, 0xde, 0, 0xd8, 0xe9, 0, 0, 0, 9];
+    let expected: [u8; 10] = [0x3d, 0xd8, 0, 0xde, 0xfd, 0xff, 0xe9, 0, 0, 0];
+    var buf = [0xffu8; 32];
+    assert_eq(wrg_set_value(k, bytes(""), 1, bytes(input[..]), true, 1), 0u32);
+    let r = wrg_query_value(k, bytes(""), true, out(buf.as_mut_slice()));
+    assert_eq(r.size, 10usize);
+    assert(slice_eq(buf[..10], expected[..]));
+    let a = wrg_query_value(k, bytes(""), false, out(buf.as_mut_slice()));
+    assert_eq(a.size, 4usize);
+    assert(buf[0] == '?' && buf[1] == '?' && buf[2] == 0xe9 && buf[3] == 0);
+    let multi: [u8; 9] = [0xc3, 0xa9, 0, 255, 0, 0, 65, 66, 67];
+    assert_eq(wrg_set_value(k, bytes(""), 7, bytes(multi[..]), false, 1), 0u32);
+    assert_eq(wrg_query_value(k, bytes(""), false, out(buf.as_mut_slice())).size, 5usize);
+    assert(buf[0] == 0xe9 && buf[1] == 0 && buf[2] == 255 && buf[3] == 0 && buf[4] == 0);
+    assert_eq(wrg_set_value(k, bytes(""), 7, bytes(""), false, 1), 0u32);
+    assert_eq(wrg_query_value(k, bytes(""), true, size()).size, 2usize);
+    assert_eq(wrg_query_value(k, bytes(""), false, size()).size, 1usize);
+    assert_eq(wrg_decode_name(bytes(input[..]), true, out(buf.as_mut_slice())).size, 9usize);
+    assert(slice_eq(buf[..9], "😀�é"));
+    finish(id);
+}
+@test
+fn get_flags_and_environment() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(1);
+    let k = key(id, HKCU);
+    assert_eq(wrg_set_value(k, bytes("Path"), 2, bytes("%Temp%/%OS%/%x%/%%"), false, 1), 0u32);
+    value(k, "", "path", "C:\\Users\\AluminOS\\AppData\\Local\\Temp/Windows_NT/%x%/%%");
+    assert_eq(wrg_get_value(k, bytes(""), bytes("path"), 4, false, size()).error, 87u32);
+    assert_eq(wrg_get_value(k, bytes(""), bytes("path"), 0x10000004, false, size()).kind, 2u32);
+    var buf = [7u8; 4];
+    assert_eq(wrg_get_value(k, bytes(""), bytes("path"), 0x20000002, true, out(buf.as_mut_slice()[..3])).error, 234u32);
+    assert(buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 7);
+    assert_eq(wrg_get_value(k, bytes(""), bytes("missing"), 0x20000000, true, out(buf.as_mut_slice())).error, 2u32);
+    assert_eq(buf[3], 0u8);
+    assert_eq(wrg_set_value(k, bytes("bin"), 3, bytes("abcd"), false, 1), 0u32);
+    assert_eq(wrg_get_value(k, bytes(""), bytes("bin"), 24, true, size()).error, 0u32);
+    assert_eq(wrg_get_value(k, bytes(""), bytes("bin"), 72, true, size()).error, 1630u32);
+    finish(id);
+}
+@test
+fn enum_and_clear() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let root = key(id, HKCU);
+    let k = make(root, "App");
+    let child = make(k, "Zulu\\leaf");
+    let _ = make(k, "Alpha");
+    assert_eq(wrg_set_value(k, bytes("Zulu"), 3, bytes("one"), false, 1), 0u32);
+    assert_eq(wrg_set_value(k, bytes("alpha"), 1, bytes("two"), false, 2), 0u32);
+    assert_eq(wrg_set_value(k, bytes("ALPHA"), 1, bytes("four"), false, 3), 0u32);
+    let meta = wrg_query_info_key(k, true, size());
+    assert(meta.values == 2 && meta.subkeys == 2 && meta.max_subkey == 5 && meta.max_class == 3 && meta.max_value_name == 5 && meta.max_value_len == 10 && meta.last_write == 3);
+    var buf = [0u8; 32];
+    var data = [0u8; 32];
+    let a = wrg_enum_key(k, 0, false, out(buf.as_mut_slice()), out(data.as_mut_slice()));
+    assert(a.error == 0 && a.name_len == 5 && a.class_len == 3 && a.last_write == 123);
+    assert(slice_eq(buf[..5], "Alpha") && slice_eq(data[..3], "cls"));
+    let small = wrg_enum_value(k, 0, true, out(buf.as_mut_slice()[..10]), out(data.as_mut_slice()));
+    assert(small.error == 234 && small.size == 10 && small.kind == 1 && data[0] == 'c');
+    assert_eq(wrg_enum_value(k, 0, false, out(buf.as_mut_slice()), out(data.as_mut_slice())).error, 0u32);
+    assert(slice_eq(buf[..5], "ALPHA") && slice_eq(data[..4], "four"));
+    assert_eq(wrg_enum_value(k, 2, true, out(buf.as_mut_slice()), size()).error, 259u32);
+    assert_eq(wrg_delete_key(root, bytes("App"), 0, 0, 4), 5u32);
+    assert_eq(wrg_delete_tree(k, bytes("\\"), 5), 87u32);
+    assert_eq(wrg_delete_tree(k, bytes(""), 6), 0u32);
+    assert_eq(wrg_query_info_key(k, false, size()).values, 0usize);
+    assert_eq(wrg_resolve(child, 0).error, 1018u32);
+    let new_child = make(k, "Zulu\\leaf");
+    assert_eq(wrg_set_value(child, bytes(""), 1, bytes("bad"), false, 7), 1018u32);
+    assert_eq(wrg_query_value(new_child, bytes(""), false, size()).error, 2u32);
+    assert_eq(wrg_delete_tree(root, bytes("APP"), 8), 0u32);
+    assert_eq(wrg_resolve(k, 0).error, 1018u32);
+    finish(id);
+}
+@test
+fn native_aliases_and_grants() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let root = key(id, HKCU);
+    let h = wrg_native_key(key(id, 0), bytes("\\REGISTRY\\User\\S-1-5-21-1000-1000-1001\\Test"), ALL, true, 1);
+    assert_eq(h.error, 0u32);
+    assert_eq(wrg_native_key(key(id, 0), bytes("\\Registry\\MachineExtra"), ALL, true, 1).error, 87u32);
+    let ro = wrg_open_key(root, bytes("test"), 0x80000000);
+    let r = key(id, ro.hkey);
+    assert_eq(wrg_set_value(r, bytes(""), 1, bytes("no"), false, 2), 5u32);
+    assert_eq(wrg_duplicate(r, 1, 1, ALL, 0).error, 5u32);
+    assert_eq(wrg_rename_key(root, bytes("Test"), bytes("Moved"), 3), 0u32);
+    assert_eq(wrg_set_value(key(id, h.hkey), bytes(""), 1, bytes("yes"), false, 4), 0u32);
+    value(r, "", "", "yes");
+    assert_eq(wrg_duplicate(r, 1, 2, ALL, 1).error, 5u32);
+    assert_eq(wrg_close_key(r), 6u32);
+    finish(id);
+}
+@test
+fn watches_and_retirement() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let root = key(id, HKCU);
+    let k = make(root, "User");
+    let other = WrgKey { store: id, pid: 2, hkey: HKCU };
+    let alias = wrg_open_key(other, bytes("user"), ALL);
+    let q = WrgKey { store: id, pid: 2, hkey: alias.hkey };
+    assert_eq(wrg_close_key(key(id, alias.hkey)), 6u32);
+    assert_eq(wrg_watch(k, true, 0, 99), 87u32);
+    assert_eq(wrg_watch(k, true, 1, 11), 0u32);
+    assert_eq(wrg_watch(q, false, 4, 22), 0u32);
+    assert_eq(wrg_watch(k, true, 0x10000004, 33), 0u32);
+    let child = make(k, "Nested\\Leaf");
+    assert_eq(wrg_pop_signal_event(id), 11u64);
+    assert_eq(wrg_set_value(child, bytes(""), 1, bytes("ok"), false, 1), 0u32);
+    assert_eq(wrg_delete_value(child, bytes(""), 2), 0u32);
+    assert_eq(wrg_pop_signal_event(id), 33u64);
+    assert_eq(wrg_pop_signal_event(id), 0u64);
+    assert_eq(wrg_watch(other, true, 8, 44), 0u32);
+    assert_eq(wrg_retire_process(id, 2), 1usize);
+    assert_eq(wrg_close_key(q), 6u32);
+    assert_eq(wrg_resolve(k, 1).error, 0u32);
+    assert_eq(wrg_pop_signal_event(id), 22u64);
+    assert_eq(wrg_pop_signal_event(id), 44u64);
+    assert_eq(wrg_watch(child, false, 8, 55), 0u32);
+    assert_eq(wrg_delete_tree(root, bytes("User"), 4), 0u32);
+    assert_eq(wrg_pop_signal_event(id), 55u64);
+    assert_eq(wrg_retire_process(id, 1), 2usize);
+    assert_eq(wrg_watch(root, true, 1, 66), 0u32);
+    assert_eq(wrg_close_key(root), 0u32);
+    assert(!wrg_destroy(id));
+    assert_eq(wrg_pop_signal_event(id), 66u64);
+    finish(id);
+}
+@test
+fn snapshot_validation_and_epochs() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(1);
+    let other = start(0);
+    let k = key(id, HKCU);
+    assert_eq(wrg_set_value(k, bytes("M"), 7, bytes("abc"), false, 1), 0u32);
+    let n = wrg_snapshot(id, size());
+    var buf = try Vec::[u8].filled(n.size, 0) else |e| panic("snapshot");
+    defer (move buf).dispose();
+    assert_eq(wrg_snapshot(id, out(buf.as_mut_slice())).error, 0u32);
+    assert_eq(wrg_set_value(k, bytes("M"), 7, bytes("xyz"), false, 2), 0u32);
+    assert(!wrg_mark_persisted(id, n.epoch));
+    assert(wrg_dirty(id));
+    assert_eq(wrg_restore(id, bytes(buf.as_slice()), bytes("")), 170u32);
+    assert_eq(wrg_restore(other, bytes(buf.as_slice()), bytes("")), 0u32);
+    assert(!wrg_dirty(other));
+    assert_eq(wrg_restore(other, bytes(buf.as_slice()[..n.size - 1]), bytes("")), 1009u32);
+    assert_eq(wrg_restore(other, bytes("NOPE"), bytes("")), 1009u32);
+    var data = [0u8; 8];
+    assert_eq(wrg_query_value(key(other, HKCU), bytes("M"), false, out(data.as_mut_slice())).size, 5usize);
+    assert(slice_eq(data[..3], "abc"));
+    assert(wrg_mark_persisted(id, wrg_snapshot(id, size()).epoch));
+    finish(id);
+    finish(other);
+}
+@test
+fn dynamic_storage() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(0);
+    let k = key(id, HKLM);
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    for i in 0usize..1100usize {
+        path.append("a\\");
+        assert_eq(wrg_open_key(k, bytes(""), ALL).error, 0u32);
+        assert_eq(wrg_watch(k, true, 1, (i + 1) as u64), 0u32);
+    }
+    let h = make(k, path.as_slice());
+    for i in 0usize..1100usize { assert_eq(wrg_pop_signal_event(id), (i + 1) as u64); }
+    assert_eq(wrg_delete_tree(k, bytes("a"), 1), 0u32);
+    assert_eq(wrg_resolve(h, 0).error, 1018u32);
+    assert_eq(wrg_retire_process(id, 1), 1101usize);
+    finish(id);
+}
+@test
+fn session_identity_and_shared_view() can(Alloc, Panic, LockLevel <= 1) {
+    let a = wrg_new(1, false, bytes(""));
+    let b = start(0);
+    let path = bytes("Software\\Microsoft\\Windows NT\\CurrentVersion");
+    let r = wrg_open_key(key(a, HKLM), path, ALL | 0x200);
+    assert_eq(r.error, 0u32);
+    assert_eq(wrg_close_key(key(b, r.hkey)), 6u32);
+    assert_eq(wrg_set_value(key(a, r.hkey), bytes("Marker"), 1, bytes("one"), false, 5), 0u32);
+    assert_eq(wrg_get_value(key(a, HKLM), path, bytes("marker"), 0x10000, false, size()).size, 4usize);
+    assert(!wrg_clear_session(a));
+    assert(wrg_mark_persisted(a, wrg_epoch(a)));
+    assert(!wrg_clear_session(a));
+    assert_eq(wrg_close_key(key(a, r.hkey)), 0u32);
+    assert(wrg_clear_session(a));
+    assert_eq(wrg_open_key(key(a, HKLM), path, ALL).error, 2u32);
+    let new_key = make(key(a, HKLM), "New");
+    assert(new_key.hkey != r.hkey);
+    assert_eq(wrg_resolve(key(a, r.hkey), 0).error, 6u32);
+    finish(a);
+    finish(b);
+}
+@test
+fn seeded_views_and_com() can(Alloc, Panic, LockLevel <= 1) {
+    let id = start(2);
+    let lm = key(id, HKLM);
+    let sw = wrg_open_key(lm, bytes("SOFTWARE"), ALL | 0x200);
+    assert_eq(sw.error, 0u32);
+    value(key(id, sw.hkey), "Microsoft\\Windows\\CurrentVersion", "ProgramFilesDir", "C:\\Program Files (x86)");
+    value(key(id, sw.hkey), "Classes\\CLSID\\{4590F811-1D3A-11D0-891F-00AA004B2E24}", "", "WbemLocator");
+    let cv = bytes("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    assert_eq(wrg_get_value(lm, cv, bytes("CurrentBuild"), 0x20000, false, size()).size, 6usize);
+    assert_eq(wrg_get_value(lm, cv, bytes("CurrentBuild"), 0x30000, false, size()).error, 87u32);
+    finish(id);
+}

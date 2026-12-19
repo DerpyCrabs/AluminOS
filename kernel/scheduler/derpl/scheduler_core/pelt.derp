@@ -1,0 +1,86 @@
+@repr(C)
+pub struct ScUtil {
+    pub last_update_ns: u64 = 0u64, pub sub_ms_ns: u32 = 0u32,
+    pub util_avg: u16 = 0u16, pub ewma_dequeue: u16 = 0u16,
+}
+
+static UP: [u32; 32] = [
+    1024, 797, 621, 484, 377, 293, 228, 178, 139, 108, 84, 65, 51, 40, 31, 24,
+    19, 15, 11, 9, 7, 5, 4, 3, 3, 2, 2, 1, 1, 1, 1, 0,
+];
+static DOWN: [u32; 32] = [
+    1024, 992, 962, 932, 904, 876, 849, 823, 797, 773, 749, 726, 704, 682, 661, 641,
+    621, 602, 583, 565, 548, 531, 515, 499, 484, 469, 454, 440, 427, 414, 401, 389,
+];
+
+pub fn clamp(u: u32) -> u16
+ensures(result <= 1024 && (u > 1024 || result as u32 == u)) {
+    return if u > 1024 { 1024u16 } else { u as u16 };
+}
+
+pub fn fork_util(initial: u16, now: u64) -> ScUtil
+ensures(initial > 1024 || result.util_avg == initial)
+ensures(result.util_avg <= 1024 && result.ewma_dequeue == result.util_avg && result.last_update_ns == now) {
+    let v = clamp(initial as u32);
+    return ScUtil { last_update_ns: now, util_avg: v, ewma_dequeue: v, ..default };
+}
+
+pub fn estimate(p: ScUtil) -> u16
+ensures(result >= p.util_avg && result >= p.ewma_dequeue) {
+    return if p.util_avg > p.ewma_dequeue { p.util_avg } else { p.ewma_dequeue };
+}
+
+pub fn fits(u: u16, cap: u16) -> bool
+ensures(result == ((u as u32) * 1280 < (cap as u32) * 1024)) {
+    return (u as u32) * 1280 < (cap as u32) * 1024;
+}
+
+fn decay(diff: u32, ms: u64, rising: bool) -> u32
+ensures(ms < 512 || result == 0)
+ensures(!rising || ms < 32 || result == 0) {
+    if ms >= 512 || (rising && ms >= 32) { return 0u32; }
+    var v = diff;
+    var left = ms;
+    while left >= 32 && v > 0 decreases(left) {
+        v = (v *% 377) >> 10;
+        left -= 32;
+    }
+    if left == 0 || left >= 32 || v == 0 { return v; }
+    let factor = if rising { UP[left as usize] } else { DOWN[left as usize] };
+    return (v *% factor) >> 10;
+}
+
+pub fn update(p: ScUtil, now: u64, running: bool, cap: u16, freq: u16) -> ScUtil
+ensures(result.last_update_ns == (if now > p.last_update_ns { now } else { p.last_update_ns }))
+ensures(now <= p.last_update_ns || (result.sub_ms_ns < 1000000 && result.util_avg <= 1024))
+ensures(result.ewma_dequeue == p.ewma_dequeue) {
+    if now <= p.last_update_ns { return p; }
+    let delta = now - p.last_update_ns;
+    let total = saturating_add(delta, p.sub_ms_ns as u64);
+    let ms = total / 1000000;
+    var rem = (total % 1000000) as u32;
+    let sample = if running { ((clamp(cap as u32) as u32) * (clamp(freq as u32) as u32)) >> 10 } else { 0u32 };
+    let cur = p.util_avg as u32;
+    var next = cur;
+    if ms > 0 {
+        if sample >= cur { next = saturating_sub(sample, decay(sample - cur, ms, true)); }
+        else { next = saturating_add(sample, decay(cur - sample, ms, false)); }
+    } else if running && sample > cur {
+        let gain = ((((sample - cur) *% 227) >> 10) as u64) *% delta / 1000000;
+        next = saturating_add(cur, gain as u32);
+        rem = 0u32;
+    } else if !running && cur > 0 {
+        let drop = (((cur * 32) >> 10) as u64) *% delta;
+        next = saturating_sub(cur, (drop / 1000000) as u32);
+    }
+    return ScUtil { last_update_ns: now, sub_ms_ns: rem, util_avg: clamp(next), ewma_dequeue: p.ewma_dequeue };
+}
+
+pub fn dequeue(p: ScUtil) -> ScUtil
+ensures(result.util_avg == p.util_avg && result.last_update_ns == p.last_update_ns && result.sub_ms_ns == p.sub_ms_ns) {
+    let a = p.util_avg as u32;
+    let b = p.ewma_dequeue as u32;
+    var q = p;
+    q.ewma_dequeue = if a >= b { clamp((b * 3 + a * 5) >> 3) } else { ((b * 7 + a) >> 3) as u16 };
+    return q;
+}

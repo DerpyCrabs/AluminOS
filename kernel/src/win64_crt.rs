@@ -1,141 +1,46 @@
-//! Milestone M3+M4 Win64 UCRT (`api-ms-win-crt-*` / `ucrtbase.dll` / `msvcrt.dll`) bridge.
 #![allow(unused_unsafe)]
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
-use aluminos_win64::{abi::UcrtApi, printf::format_win64_printf};
+use alloc::{boxed::Box, collections::BTreeSet, vec, vec::Vec};
+use aluminos_win64::abi::UcrtApi;
 use core::{
     ffi::{c_char, c_int, c_void},
-    ptr,
-    sync::atomic::{AtomicI32, AtomicU64, Ordering},
+    ptr, slice,
 };
 
 use crate::{
     arch::win64::{call_win64_callback, exit_win64_thread, win64_fn, with_kernel_gs},
+    derpl_bridge::win64_crt_locale::{self as crt, Slot},
+    win64_extended::{copy, get, kernel, put},
     win64_runtime::{
-        get_env_var_cstr, read_ansi_string_pub, read_ext4_file_opt, read_wide_string_pub,
+        cp2077 as rt, get_env_var_cstr, read_ansi_string_pub, read_ext4_file_opt, read_wide_string_pub,
         spawn_win64_thread, write_ext4_file_opt, write_stdout_bytes,
     },
 };
-
-const FILE_STDIN: u64 = 0x100;
-const FILE_STDOUT: u64 = 0x101;
-const FILE_STDERR: u64 = 0x102;
-const FILE_FIRST_USER: u64 = 0x200;
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
     fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
-    fn fmaxf(a: f32, b: f32) -> f32;
-    fn fminf(a: f32, b: f32) -> f32;
-    fn powf(a: f32, b: f32) -> f32;
-    fn roundf(a: f32) -> f32;
-    fn lroundf(a: f32) -> i64;
-    fn strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i64;
-    fn strtoll(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i64;
-    fn strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u64;
-    fn strtoull(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u64;
 }
 
-struct CrtFile {
-    path: String,
-    data: Vec<u8>,
-    pos: usize,
-    writable: bool,
-    dirty: bool,
-    eof: bool,
-    unget: Option<u8>,
+// Reset runs after the guest threads have joined, without a current TEB.
+static ACTIVE_PIDS: spin::Mutex<BTreeSet<u32>> = spin::Mutex::new(BTreeSet::new());
+
+fn pid() -> u32 {
+    let id = rt::pid();
+    ACTIVE_PIDS.lock().insert(id);
+    id
 }
 
-static CRT_FILES: spin::Mutex<BTreeMap<u64, CrtFile>> = spin::Mutex::new(BTreeMap::new());
-static NEXT_CRT_FD: AtomicU64 = AtomicU64::new(FILE_FIRST_USER);
-static CRT_ERRNO: AtomicI32 = AtomicI32::new(0);
-static LAST_INITTERM_FN: AtomicU64 = AtomicU64::new(0);
-
-#[repr(C)]
-struct WinLconv {
-    decimal_point: *const u8,
-    thousands_sep: *const u8,
-    grouping: *const u8,
-    int_curr_symbol: *const u8,
-    currency_symbol: *const u8,
-    mon_decimal_point: *const u8,
-    mon_thousands_sep: *const u8,
-    mon_grouping: *const u8,
-    positive_sign: *const u8,
-    negative_sign: *const u8,
-    int_frac_digits: i8,
-    frac_digits: i8,
-    p_cs_precedes: i8,
-    p_sep_by_space: i8,
-    n_cs_precedes: i8,
-    n_sep_by_space: i8,
-    p_sign_posn: i8,
-    n_sign_posn: i8,
-    _w_decimal_point: *const u16,
-    _w_thousands_sep: *const u16,
-    _w_int_curr_symbol: *const u16,
-    _w_currency_symbol: *const u16,
-    _w_mon_decimal_point: *const u16,
-    _w_mon_thousands_sep: *const u16,
-    _w_positive_sign: *const u16,
-    _w_negative_sign: *const u16,
+fn save(path: &[u8], data: &[u8]) -> bool {
+    core::str::from_utf8(path).is_ok_and(|name| write_ext4_file_opt(name, data))
 }
-
-unsafe impl Sync for WinLconv {}
-
-static DOT_A: [u8; 2] = [b'.', 0];
-static EMPTY_A: [u8; 1] = [0];
-static DOT_W: [u16; 2] = [b'.' as u16, 0];
-static EMPTY_W: [u16; 1] = [0];
-static C_LOCALE_NAME: [u8; 2] = [b'C', 0];
-static GENERIC_ERR_STR: [u8; 14] = *b"Unknown error\0";
-
-static C_LCONV: WinLconv = WinLconv {
-    decimal_point: DOT_A.as_ptr(),
-    thousands_sep: EMPTY_A.as_ptr(),
-    grouping: EMPTY_A.as_ptr(),
-    int_curr_symbol: EMPTY_A.as_ptr(),
-    currency_symbol: EMPTY_A.as_ptr(),
-    mon_decimal_point: EMPTY_A.as_ptr(),
-    mon_thousands_sep: EMPTY_A.as_ptr(),
-    mon_grouping: EMPTY_A.as_ptr(),
-    positive_sign: EMPTY_A.as_ptr(),
-    negative_sign: EMPTY_A.as_ptr(),
-    int_frac_digits: i8::MAX,
-    frac_digits: i8::MAX,
-    p_cs_precedes: i8::MAX,
-    p_sep_by_space: i8::MAX,
-    n_cs_precedes: i8::MAX,
-    n_sep_by_space: i8::MAX,
-    p_sign_posn: i8::MAX,
-    n_sign_posn: i8::MAX,
-    _w_decimal_point: DOT_W.as_ptr(),
-    _w_thousands_sep: EMPTY_W.as_ptr(),
-    _w_int_curr_symbol: EMPTY_W.as_ptr(),
-    _w_currency_symbol: EMPTY_W.as_ptr(),
-    _w_mon_decimal_point: EMPTY_W.as_ptr(),
-    _w_mon_thousands_sep: EMPTY_W.as_ptr(),
-    _w_positive_sign: EMPTY_W.as_ptr(),
-    _w_negative_sign: EMPTY_W.as_ptr(),
-};
 
 pub(crate) fn reset_crt_state() {
-    let dirty: Vec<(String, Vec<u8>)> = {
-        let mut files = CRT_FILES.lock();
-        let out = files
-            .values()
-            .filter(|f| f.writable && f.dirty && !f.path.is_empty())
-            .map(|f| (f.path.clone(), f.data.clone()))
-            .collect();
-        files.clear();
-        out
-    };
-    for (path, data) in dirty {
-        let _ = write_ext4_file_opt(&path, &data);
+    let ids = core::mem::take(&mut *ACTIVE_PIDS.lock());
+    for id in ids {
+        crt::retire(id, &mut save);
     }
-    NEXT_CRT_FD.store(FILE_FIRST_USER, Ordering::Release);
-    CRT_ERRNO.store(0, Ordering::Release);
 }
 
 pub(crate) fn resolve_ucrt_symbol(name: &str) -> Option<u64> {
@@ -209,13 +114,9 @@ pub(crate) fn resolve_ucrt_symbol(name: &str) -> Option<u64> {
         UcrtApi::Endthreadex => crt_endthreadex as *const () as u64,
         UcrtApi::Abort => {
             let stub = crate::arch::win64::abort_thunk_addr();
-            if stub != 0 {
-                stub
-            } else {
-                crt_abort as *const () as u64
-            }
+            if stub != 0 { stub } else { crt_abort as *const () as u64 }
         }
-        UcrtApi::Exit => crt_exit as *const () as u64,
+        UcrtApi::Exit => crt_immediate_exit as *const () as u64,
         UcrtApi::Assert => crt_assert as *const () as u64,
         UcrtApi::IntrinsicSetjmp => crt_setjmp as *const () as u64,
         UcrtApi::Longjmp => crt_longjmp as *const () as u64,
@@ -263,109 +164,222 @@ pub(crate) fn resolve_ucrt_symbol(name: &str) -> Option<u64> {
     })
 }
 
-fn open_crt_file_common(path: &str, mode: &str) -> u64 {
-    let write_mode = mode.contains('w') || mode.contains('a') || mode.contains('+');
-    let data = if mode.contains('w') {
-        Vec::new()
-    } else if let Some(bytes) = read_ext4_file_opt(path) {
-        bytes
-    } else if write_mode {
-        Vec::new()
-    } else {
-        CRT_ERRNO.store(2, Ordering::Relaxed);
-        return 0;
-    };
-    let pos = if mode.contains('a') { data.len() } else { 0 };
-    let id = NEXT_CRT_FD.fetch_add(1, Ordering::Relaxed);
-    CRT_FILES.lock().insert(
-        id,
-        CrtFile {
-            path: String::from(path),
-            data,
-            pos,
-            writable: write_mode,
-            dirty: mode.contains('w'),
-            eof: false,
-            unget: None,
-        },
-    );
-    id
+// SAFETY: ABI callers supply live spans for the duration of one synchronous call.
+// A zero count may be paired with a null pointer.
+unsafe fn input<'a>(p: *const u8, len: usize) -> &'a [u8] {
+    if p.is_null() || len > isize::MAX as usize {
+        return &[];
+    }
+    unsafe { slice::from_raw_parts(p, len) }
 }
 
-fn format_va_to_string(fmt: &str, va_list: *const u64) -> String {
-    let mut slots = [0u64; 16];
-    if !va_list.is_null() {
-        for (i, slot) in slots.iter_mut().enumerate() {
-            // SAFETY: Win64 va_list points to an array of 64-bit argument slots on the caller's stack.
-            *slot = unsafe { *va_list.add(i) };
+unsafe fn output<'a>(p: *mut u8, len: usize) -> &'a mut [u8] {
+    if p.is_null() || len > isize::MAX as usize {
+        return &mut [];
+    }
+    unsafe { slice::from_raw_parts_mut(p, len) }
+}
+
+// Include the terminator when present so searches can find it. Never borrow
+// past the last readable unit, even if the caller supplied a larger bound.
+unsafe fn terminated<'a, T: Copy + Default + Eq>(s: *const T, max: usize) -> &'a [u8] {
+    if s.is_null() {
+        return &[];
+    }
+    let mut n = 0;
+    while n < max {
+        let c = unsafe { s.add(n).read_unaligned() };
+        n += 1;
+        if c == T::default() {
+            break;
         }
     }
-    format_win64_printf(
-        fmt,
-        &slots,
-        &mut |addr, max| {
-            if addr < 0x10000 {
-                String::from("(null)")
-            } else {
-                unsafe { read_ansi_string_pub(addr as *const u8, max.min(4096)) }
-                    .unwrap_or_default()
-            }
-        },
-        &mut |addr, max| {
-            if addr < 0x10000 {
-                String::from("(null)")
-            } else {
-                unsafe { read_wide_string_pub(addr as *const u16, max.min(4096)) }
-                    .unwrap_or_default()
-            }
-        },
+    unsafe { input(s.cast(), n * size_of::<T>()) }
+}
+
+fn compare<T: Copy + Default + Eq>(a: *const T, b: *const T, max: usize, op: u32) -> i32 {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    unsafe { crt::string(op, max, 0, terminated(a, max), terminated(b, max), &mut []).value as i32 }
+}
+
+fn find<T: Copy + Default + Eq>(p: *const T, op: u32, c: u32) -> *const T {
+    let index = crt::string(op, usize::MAX, c, unsafe { terminated(p, usize::MAX) }, &[], &mut []).value;
+    if index == u64::MAX { ptr::null() } else { p.wrapping_add(index as usize) }
+}
+
+fn parse<T: Copy + Default + Eq>(s: *const T, end: *mut *mut T, base: i32, kind: u32) -> u64 {
+    let r = crt::parse(kind, base as u32, unsafe { terminated(s, usize::MAX) });
+    if r.error != 0 {
+        state(2, 0, r.error as u64);
+    }
+    put(end as u64, s.wrapping_add(r.extra as usize).cast_mut());
+    r.value
+}
+
+fn state(op: u32, key: u64, value: u64) -> crt::Reply {
+    kernel(|_| crt::state(pid(), op, key, value, &mut []))
+}
+
+fn invoke(op: u32, table: u64, entries: &[u64]) -> i32 {
+    kernel(|teb| {
+        let r = crt::callbacks(pid(), op, table, entries, &mut |entry| unsafe {
+            call_win64_callback(entry, 0, 0, 0, 0, teb) as i32
+        });
+        if r.error == 0 { r.value as i32 } else { -1 }
+    })
+}
+
+fn initialize(start: *const u64, end: *const u64, op: u32) -> i32 {
+    if start.is_null() || end <= start {
+        return 0;
+    }
+    let len = (end as usize - start as usize) / 8;
+    // SAFETY: The initializer array is aligned and lives through this call.
+    invoke(op, 0, unsafe { slice::from_raw_parts(start, len) })
+}
+
+fn order(key: u64, base: u64, n: usize, width: usize, cmp: u64) -> u64 {
+    let Some(bytes) = n.checked_mul(width) else { return 0 };
+    if base == 0 || bytes == 0 || cmp == 0 {
+        return 0;
+    }
+    kernel(|teb| {
+        let data = unsafe { output(base as *mut u8, bytes) };
+        let addr = data.as_mut_ptr() as u64;
+        let offset = crt::order(u32::from(key != 0), data, width, &mut |a, b| {
+            let left = if a == usize::MAX { key } else { addr + a as u64 };
+            unsafe { call_win64_callback(cmp, left, addr + b as u64, 0, 0, teb) as i32 }
+        });
+        if offset == usize::MAX { 0 } else { base + offset as u64 }
+    })
+}
+
+fn open(path: &str, mode: &[u8], flags: u32) -> u64 {
+    let bytes = read_ext4_file_opt(path);
+    crt::open(
+        pid(),
+        path.as_bytes(),
+        mode,
+        flags,
+        u32::from(bytes.is_some()),
+        bytes.as_deref().unwrap_or_default(),
     )
+    .value
 }
 
-fn write_to_stream(stream: u64, bytes: &[u8]) -> usize {
-    if stream == FILE_STDOUT || stream == FILE_STDERR {
-        write_stdout_bytes(bytes);
-        return bytes.len();
-    }
-    let mut files = CRT_FILES.lock();
-    let Some(f) = files.get_mut(&stream) else {
-        return 0;
-    };
-    if !f.writable {
-        return 0;
-    }
-    let end = f.pos.saturating_add(bytes.len());
-    if end > f.data.len() {
-        f.data.resize(end, 0);
-    }
-    f.data[f.pos..end].copy_from_slice(bytes);
-    f.pos = end;
-    f.dirty = true;
-    bytes.len()
+fn stream_io(id: u64, op: u32, arg: i64, origin: u32, src: &[u8], dst: &mut [u8]) -> u64 {
+    kernel(|_| {
+        let r = crt::io(pid(), id, op, arg, origin, src, dst);
+        if r.extra == 1 {
+            write_stdout_bytes(src);
+        }
+        r.value
+    })
 }
 
-fn read_from_stream(stream: u64, dst: &mut [u8]) -> usize {
-    let mut files = CRT_FILES.lock();
-    let Some(f) = files.get_mut(&stream) else {
-        return 0;
-    };
-    let mut written = 0usize;
-    if !dst.is_empty() {
-        if let Some(b) = f.unget.take() {
-            dst[0] = b;
-            written = 1;
+fn control(id: u64, op: u32, arg: i64) -> u64 { stream_io(id, op, arg, 0, &[], &mut []) }
+
+fn flush(id: u64, close: bool) -> i32 {
+    kernel(|_| if crt::flush(pid(), id, u32::from(close), &mut save) == 0 { 0 } else { -1 })
+}
+
+// The first 152 bytes form the Win64 lconv. Its pointers refer into the trailing pool.
+#[repr(C, align(8))]
+struct WinLconv([u8; 158]);
+
+enum Args<'a> {
+    Direct(&'a [u64]),
+    List(*const u64),
+}
+
+impl Args<'_> {
+    fn at(&self, index: usize) -> u64 {
+        match self {
+            Self::Direct(args) => args.get(index).copied().unwrap_or(0),
+            Self::List(p) if !p.is_null() => get(p.wrapping_add(index) as u64).unwrap_or(0),
+            Self::List(_) => 0,
         }
     }
-    if written < dst.len() && f.pos < f.data.len() {
-        let avail = (f.data.len() - f.pos).min(dst.len() - written);
-        dst[written..written + avail].copy_from_slice(&f.data[f.pos..f.pos + avail]);
-        f.pos += avail;
-        written += avail;
+}
+
+fn print(mode: u32, fmt: u64, args: Args<'_>, file: Option<u64>, dst: u64, count: usize) -> i32 {
+    if fmt == 0 {
+        return -1;
     }
-    if written == 0 && f.pos >= f.data.len() {
-        f.eof = true;
-    }
-    written
+    kernel(|_| {
+        let format = unsafe {
+            if mode & 1 == 0 {
+                terminated(fmt as *const u8, 4096)
+            } else {
+                terminated(fmt as *const u16, 4096)
+            }
+        };
+        // Query the slot count before touching va_list, then resolve dynamic precision.
+        let plan = 4 | (mode & 9);
+        let size = crt::format(plan, format, &mut [], &mut []);
+        if size.error != 0 {
+            return -1;
+        }
+        let mut layout = vec![0; size.value as usize];
+        let values: Vec<_> = (0..layout.len() / 4).map(|i| args.at(i)).collect();
+        let mut slots: Vec<_> = values.iter().copied().map(Slot::scalar).collect();
+        if crt::format(plan, format, &mut slots, &mut layout).error != 0 {
+            return -1;
+        }
+        let mut strings: Vec<_> = layout
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, bytes)| {
+                let code = u32::from_le_bytes(bytes.try_into().unwrap());
+                let n = (code & 0x7fff_ffff).min(4096) as usize;
+                let p = values[i];
+                if n == 0 || p < 0x10000 {
+                    return None;
+                }
+                let bytes = unsafe {
+                    if code >> 31 == 0 {
+                        terminated(p as *const u8, n)
+                    } else {
+                        terminated(p as *const u16, n)
+                    }
+                };
+                Some(bytes.to_vec())
+            })
+            .collect();
+        for (i, data) in strings.iter_mut().enumerate() {
+            if let Some(bytes) = data {
+                slots[i] = Slot::buffer(values[i], bytes);
+            }
+        }
+        let size = crt::format(mode, format, &mut slots, &mut []);
+        if size.error != 0 {
+            return -1;
+        }
+        let units = size.value as usize + 1;
+        let cap = if file.is_some() {
+            units
+        } else if dst == 0 {
+            0
+        } else {
+            count.min(units)
+        };
+        let mut buf = vec![0; cap * if mode & 2 != 0 { 2 } else { 1 }];
+        if cap == 0 {
+            return size.value as i32;
+        }
+        let r = crt::format(mode, format, &mut slots, &mut buf);
+        if r.error != 0 || r.value != size.value {
+            return -1;
+        }
+        if let Some(id) = file {
+            stream_io(id, 1, 0, 0, &buf[..r.value as usize], &mut []) as i32
+        } else {
+            copy(dst, &buf);
+            r.value as i32
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -374,1465 +388,828 @@ pub extern "C" fn aluminos_win64_abort_handler(caller_rip: u64, caller_rsp: u64)
         with_kernel_gs(|_| {
             crate::win64_runtime::log_abort_backtrace(caller_rip, caller_rsp);
         });
-        exit_win64_thread(3)
+        exit_win64_thread(state(13, 0, 0).value as u32)
     }
 }
 
 win64_fn! {
-fn crt_malloc(size: usize) -> *mut c_void {
-    unsafe { with_kernel_gs(|_| malloc(size.max(1))) }
-}
+    fn crt_malloc(size: usize) -> *mut c_void { unsafe { with_kernel_gs(|_| malloc(size.max(1))) } }
 
-fn crt_calloc(nmemb: usize, size: usize) -> *mut c_void {
-    unsafe { with_kernel_gs(|_| calloc(nmemb.max(1), size.max(1))) }
-}
-
-fn crt_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { with_kernel_gs(|_| realloc(p, size.max(1))) }
-}
-
-fn crt_free(p: *mut c_void) {
-    if !p.is_null() {
-        unsafe { with_kernel_gs(|_| free(p)) };
+    fn crt_calloc(nmemb: usize, size: usize) -> *mut c_void {
+        unsafe { with_kernel_gs(|_| calloc(nmemb.max(1), size.max(1))) }
     }
-}
 
-fn crt_aligned_malloc(size: usize, align: usize) -> *mut c_void {
-    let a = align.max(16).next_power_of_two();
-    let total = size.max(1).saturating_add(a).saturating_add(8);
-    unsafe {
-        with_kernel_gs(|_| {
-            let raw = malloc(total) as usize;
-            if raw == 0 {
-                return ptr::null_mut();
-            }
-            let aligned = (raw + 8 + a - 1) & !(a - 1);
-            ((aligned - 8) as *mut usize).write(raw);
-            aligned as *mut c_void
-        })
+    fn crt_realloc(p: *mut c_void, size: usize) -> *mut c_void {
+        unsafe { with_kernel_gs(|_| realloc(p, size.max(1))) }
     }
-}
 
-fn crt_aligned_free(p: *mut c_void) {
-    if !p.is_null() {
+    fn crt_free(p: *mut c_void) {
+        if !p.is_null() {
+            unsafe { with_kernel_gs(|_| free(p)) };
+        }
+    }
+
+    fn crt_aligned_malloc(size: usize, align: usize) -> *mut c_void {
+        let Some(a) = align.max(16).checked_next_power_of_two() else { return ptr::null_mut() };
+        let Some(total) = size.max(1).checked_add(a + 8) else { return ptr::null_mut() };
         unsafe {
             with_kernel_gs(|_| {
-                let raw = ((p as usize) - 8) as *const usize;
-                free(raw.read() as *mut c_void);
-            });
+                let raw = malloc(total) as usize;
+                if raw == 0 {
+                    return ptr::null_mut();
+                }
+                let aligned = (raw + 8 + a - 1) & !(a - 1);
+                ((aligned - 8) as *mut usize).write(raw);
+                aligned as *mut c_void
+            })
         }
     }
-}
 
-fn crt_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if !dst.is_null() && !src.is_null() && n > 0 {
-        unsafe { ptr::copy_nonoverlapping(src, dst, n) };
+    fn crt_aligned_free(p: *mut c_void) {
+        if !p.is_null() {
+            unsafe {
+                with_kernel_gs(|_| {
+                    let raw = ((p as usize) - 8) as *const usize;
+                    free(raw.read() as *mut c_void);
+                });
+            }
+        }
     }
-    dst
-}
 
-fn crt_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if !dst.is_null() && !src.is_null() && n > 0 {
+    fn crt_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        if !dst.is_null() && !src.is_null() && n != 0 {
+            unsafe {
+                crt::copy(output(dst, n), input(src, n));
+            }
+        }
+        dst
+    }
+
+    fn crt_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        if dst.is_null() || src.is_null() || n == 0 {
+            return dst;
+        }
+        if (dst as usize).abs_diff(src as usize) >= n {
+            return crt_memcpy(dst, src, n);
+        }
+        // Overlapping spans cannot be lent as distinct Rust slices.
         unsafe { ptr::copy(src, dst, n) };
+        dst
     }
-    dst
-}
 
-fn crt_memset(dst: *mut u8, val: i32, n: usize) -> *mut u8 {
-    if !dst.is_null() && n > 0 {
-        unsafe { ptr::write_bytes(dst, val as u8, n) };
+    fn crt_memset(dst: *mut u8, val: i32, n: usize) -> *mut u8 {
+        crt::fill(unsafe { output(dst, n) }, val as u8);
+        dst
     }
-    dst
-}
 
-fn crt_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    if a.is_null() || b.is_null() {
-        return 0;
+    fn crt_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        unsafe { crt::string(3, n, 0, input(a, n), input(b, n), &mut []).value as i32 }
     }
-    unsafe {
-        for i in 0..n {
-            let x = *a.add(i);
-            let y = *b.add(i);
-            if x != y {
-                return i32::from(x) - i32::from(y);
-            }
-        }
-    }
-    0
-}
 
-fn crt_memchr(s: *const u8, c: i32, n: usize) -> *const u8 {
-    if s.is_null() {
-        return ptr::null();
+    fn crt_memchr(s: *const u8, c: i32, n: usize) -> *const u8 {
+        let i = crt::string(6, n, c as u32, unsafe { input(s, n) }, &[], &mut []).value;
+        if i == u64::MAX { ptr::null() } else { s.wrapping_add(i as usize) }
     }
-    let needle = c as u8;
-    unsafe {
-        for i in 0..n {
-            if *s.add(i) == needle {
-                return s.add(i);
-            }
-        }
-    }
-    ptr::null()
-}
 
-fn crt_strlen(s: *const u8) -> usize {
-    if s.is_null() {
-        return 0;
+    fn crt_strlen(s: *const u8) -> usize { crt_strnlen(s, usize::MAX) }
+    fn crt_strnlen(s: *const u8, max: usize) -> usize {
+        crt::string(0, max, 0, unsafe { terminated(s, max) }, &[], &mut []).value as usize
     }
-    let mut n = 0usize;
-    unsafe {
-        while *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
+    fn crt_strcmp(a: *const u8, b: *const u8) -> i32 { compare(a, b, usize::MAX, 1) }
+    fn crt_strncmp(a: *const u8, b: *const u8, max: usize) -> i32 { compare(a, b, max, 1) }
 
-fn crt_strnlen(s: *const u8, max: usize) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    let mut n = 0usize;
-    unsafe {
-        while n < max && *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-fn crt_strcmp(a: *const u8, b: *const u8) -> i32 {
-    if a.is_null() || b.is_null() {
-        return 0;
-    }
-    let mut i = 0usize;
-    unsafe {
-        loop {
-            let x = *a.add(i);
-            let y = *b.add(i);
-            if x != y || x == 0 {
-                return i32::from(x) - i32::from(y);
-            }
-            i += 1;
-        }
-    }
-}
-
-fn crt_strncmp(a: *const u8, b: *const u8, max: usize) -> i32 {
-    if a.is_null() || b.is_null() {
-        return 0;
-    }
-    unsafe {
-        for i in 0..max {
-            let x = *a.add(i);
-            let y = *b.add(i);
-            if x != y || x == 0 {
-                return i32::from(x) - i32::from(y);
-            }
-        }
-    }
-    0
-}
-
-fn crt_strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
-    if dst.is_null() || src.is_null() {
-        return dst;
-    }
-    let mut i = 0usize;
-    unsafe {
-        loop {
-            let b = *src.add(i);
-            dst.add(i).write(b);
-            if b == 0 {
-                break;
-            }
-            i += 1;
-        }
-    }
-    dst
-}
-
-fn crt_strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if dst.is_null() || src.is_null() {
-        return dst;
-    }
-    let mut i = 0usize;
-    unsafe {
-        while i < n {
-            let b = *src.add(i);
-            dst.add(i).write(b);
-            i += 1;
-            if b == 0 {
-                while i < n {
-                    dst.add(i).write(0);
-                    i += 1;
-                }
-                break;
-            }
-        }
-    }
-    dst
-}
-
-fn crt_strncat(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if dst.is_null() || src.is_null() {
-        return dst;
-    }
-    let start = crt_strlen(dst);
-    let mut i = 0usize;
-    unsafe {
-        while i < n {
-            let b = *src.add(i);
-            if b == 0 {
-                break;
-            }
-            dst.add(start + i).write(b);
-            i += 1;
-        }
-        dst.add(start + i).write(0);
-    }
-    dst
-}
-
-fn crt_strchr(s: *const u8, c: i32) -> *const u8 {
-    if s.is_null() {
-        return ptr::null();
-    }
-    let needle = c as u8;
-    let mut i = 0usize;
-    unsafe {
-        loop {
-            let b = *s.add(i);
-            if b == needle {
-                return s.add(i);
-            }
-            if b == 0 {
-                return ptr::null();
-            }
-            i += 1;
-        }
-    }
-}
-
-fn crt_strrchr(s: *const u8, c: i32) -> *const u8 {
-    if s.is_null() {
-        return ptr::null();
-    }
-    let needle = c as u8;
-    let mut last = ptr::null();
-    let mut i = 0usize;
-    unsafe {
-        loop {
-            let b = *s.add(i);
-            if b == needle {
-                last = s.add(i);
-            }
-            if b == 0 {
-                return last;
-            }
-            i += 1;
-        }
-    }
-}
-
-fn crt_strstr(hay: *const u8, needle: *const u8) -> *const u8 {
-    if hay.is_null() || needle.is_null() {
-        return ptr::null();
-    }
-    let nlen = crt_strlen(needle);
-    if nlen == 0 {
-        return hay;
-    }
-    let hlen = crt_strlen(hay);
-    if nlen > hlen {
-        return ptr::null();
-    }
-    unsafe {
-        for i in 0..=(hlen - nlen) {
-            if crt_memcmp(hay.add(i), needle, nlen) == 0 {
-                return hay.add(i);
-            }
-        }
-    }
-    ptr::null()
-}
-
-fn crt_strdup(s: *const u8) -> *mut u8 {
-    if s.is_null() {
-        return ptr::null_mut();
-    }
-    let len = crt_strlen(s) + 1;
-    let p = crt_malloc(len) as *mut u8;
-    if !p.is_null() {
-        unsafe { ptr::copy_nonoverlapping(s, p, len) };
-    }
-    p
-}
-
-fn crt_strxfrm(dst: *mut u8, src: *const u8, n: usize) -> usize {
-    let len = crt_strlen(src);
-    if !dst.is_null() && n > 0 {
-        let copy = len.min(n - 1);
+    fn crt_strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
         unsafe {
-            ptr::copy_nonoverlapping(src, dst, copy);
-            dst.add(copy).write(0);
+            let s = terminated(src, usize::MAX);
+            crt::string(10, s.len(), 0, s, &[], output(dst, s.len()));
         }
+        dst
     }
-    len
-}
-
-fn crt_strerror(_err: i32) -> *const u8 {
-    GENERIC_ERR_STR.as_ptr()
-}
-
-fn crt_wcslen(s: *const u16) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    let mut n = 0usize;
-    unsafe {
-        while *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-fn crt_wcsnlen(s: *const u16, max: usize) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    let mut n = 0usize;
-    unsafe {
-        while n < max && *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-fn crt_wcscmp(a: *const u16, b: *const u16) -> i32 {
-    if a.is_null() || b.is_null() {
-        return 0;
-    }
-    let mut i = 0usize;
-    unsafe {
-        loop {
-            let x = *a.add(i);
-            let y = *b.add(i);
-            if x != y || x == 0 {
-                return i32::from(x) - i32::from(y);
+    fn crt_strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        if !src.is_null() {
+            unsafe {
+                crt::string(11, n, 0, terminated(src, n), &[], output(dst, n));
             }
-            i += 1;
         }
+        dst
     }
-}
-
-fn crt_wcsicmp(a: *const u16, b: *const u16) -> i32 {
-    if a.is_null() || b.is_null() {
-        return 0;
-    }
-    let mut i = 0usize;
-    unsafe {
-        loop {
-            let x = crt_towlower(*a.add(i));
-            let y = crt_towlower(*b.add(i));
-            if x != y || x == 0 {
-                return i32::from(x) - i32::from(y);
+    fn crt_strncat(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        if !dst.is_null() && !src.is_null() {
+            let len = crt_strlen(dst) + crt_strnlen(src, n) + 1;
+            unsafe {
+                crt::string(12, n, 0, terminated(src, n), &[], output(dst, len));
             }
-            i += 1;
         }
+        dst
     }
-}
-
-fn crt_wcsxfrm(dst: *mut u16, src: *const u16, n: usize) -> usize {
-    let len = crt_wcslen(src);
-    if !dst.is_null() && n > 0 {
-        let copy = len.min(n - 1);
+    fn crt_strchr(s: *const u8, c: i32) -> *const u8 { find(s, 4, c as u32) }
+    fn crt_strrchr(s: *const u8, c: i32) -> *const u8 { find(s, 5, c as u32) }
+    fn crt_strstr(hay: *const u8, needle: *const u8) -> *const u8 {
+        if hay.is_null() || needle.is_null() {
+            return ptr::null();
+        }
+        let i = unsafe {
+            crt::string(7, usize::MAX, 0, terminated(hay, usize::MAX), terminated(needle, usize::MAX), &mut [])
+                .value
+        };
+        if i == u64::MAX { ptr::null() } else { hay.wrapping_add(i as usize) }
+    }
+    fn crt_strdup(s: *const u8) -> *mut u8 {
+        if s.is_null() {
+            return ptr::null_mut();
+        }
+        let len = crt_strlen(s) + 1;
+        crt_memcpy(crt_malloc(len).cast(), s, len)
+    }
+    fn crt_strxfrm(dst: *mut u8, src: *const u8, n: usize) -> usize {
         unsafe {
-            ptr::copy_nonoverlapping(src, dst, copy);
-            dst.add(copy).write(0);
+            let s = terminated(src, usize::MAX);
+            crt::string(13, n, 0, s, &[], output(dst, n.min(s.len()))).value as usize
         }
     }
-    len
-}
-
-fn crt_tolower(c: i32) -> i32 {
-    if (b'A' as i32..=b'Z' as i32).contains(&c) {
-        c + 32
-    } else {
-        c
-    }
-}
-
-fn crt_towlower(c: u16) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&c) {
-        c + 32
-    } else {
-        c
-    }
-}
-
-fn crt_towupper(c: u16) -> u16 {
-    if (b'a' as u16..=b'z' as u16).contains(&c) {
-        c - 32
-    } else {
-        c
-    }
-}
-
-fn crt_isalnum(c: i32) -> i32 {
-    i32::from((c as u8).is_ascii_alphanumeric())
-}
-
-fn crt_isalpha(c: i32) -> i32 {
-    i32::from((c as u8).is_ascii_alphabetic())
-}
-
-fn crt_isdigit(c: i32) -> i32 {
-    i32::from((c as u8).is_ascii_digit())
-}
-
-fn crt_isprint(c: i32) -> i32 {
-    i32::from((0x20..=0x7e).contains(&c))
-}
-
-fn crt_isspace(c: i32) -> i32 {
-    i32::from(matches!(c as u8, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
-}
-
-fn crt_isxdigit(c: i32) -> i32 {
-    i32::from((c as u8).is_ascii_hexdigit())
-}
-
-fn crt_wctype(prop: *const u8) -> u16 {
-    if prop.is_null() {
-        return 0;
-    }
-    unsafe {
-        with_kernel_gs(|_| match read_ansi_string_pub(prop, 32).as_deref() {
-            Some("alnum") => 1,
-            Some("alpha") => 2,
-            Some("digit") => 3,
-            Some("space") => 4,
-            Some("xdigit") => 5,
-            Some("lower") => 6,
-            Some("upper") => 7,
-            Some("print") => 8,
-            _ => 0,
+    fn crt_strerror(_err: i32) -> *const u8 {
+        static MESSAGE: spin::Once<[u8; 14]> = spin::Once::new();
+        kernel(|_| {
+            MESSAGE
+                .call_once(|| {
+                    let mut bytes = [0; 14];
+                    crt::locale(19, 0, 0, &[], &mut bytes);
+                    bytes
+                })
+                .as_ptr()
         })
     }
-}
-
-fn crt_iswctype(c: u16, desc: u16) -> i32 {
-    if c > 0x7f {
-        return 0;
+    fn crt_wcslen(s: *const u16) -> usize { crt_wcsnlen(s, usize::MAX) }
+    fn crt_wcsnlen(s: *const u16, max: usize) -> usize {
+        crt::string(256, max, 0, unsafe { terminated(s, max) }, &[], &mut []).value as usize
     }
-    let ch = c as i32;
-    match desc {
-        1 => crt_isalnum(ch),
-        2 => crt_isalpha(ch),
-        3 => crt_isdigit(ch),
-        4 => crt_isspace(ch),
-        5 => crt_isxdigit(ch),
-        6 => i32::from((b'a' as i32..=b'z' as i32).contains(&ch)),
-        7 => i32::from((b'A' as i32..=b'Z' as i32).contains(&ch)),
-        8 => crt_isprint(ch),
-        _ => 0,
-    }
-}
-
-fn crt_mbrlen(s: *const u8, n: usize, _ps: u64) -> usize {
-    if s.is_null() || n == 0 {
-        return 0;
-    }
-    let b = unsafe { *s };
-    if b == 0 { 0 } else { 1 }
-}
-
-fn crt_mbrtowc(pwc: *mut u16, s: *const u8, n: usize, _ps: u64) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    if n == 0 {
-        return usize::MAX - 1;
-    }
-    let b = unsafe { *s };
-    if !pwc.is_null() {
-        unsafe { pwc.write(u16::from(b)) };
-    }
-    if b == 0 { 0 } else { 1 }
-}
-
-fn crt_mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, _ps: u64) -> usize {
-    if src.is_null() {
-        return 0;
-    }
-    let p = unsafe { *src };
-    if p.is_null() {
-        return 0;
-    }
-    let slen = crt_strlen(p);
-    if dst.is_null() {
-        return slen;
-    }
-    let count = slen.min(len);
-    unsafe {
-        for i in 0..count {
-            dst.add(i).write(u16::from(*p.add(i)));
-        }
-        if count < len {
-            dst.add(count).write(0);
-            *src = ptr::null();
-        } else {
-            *src = p.add(count);
+    fn crt_wcscmp(a: *const u16, b: *const u16) -> i32 { compare(a, b, usize::MAX, 257) }
+    fn crt_wcsicmp(a: *const u16, b: *const u16) -> i32 { compare(a, b, usize::MAX, 258) }
+    fn crt_wcsxfrm(dst: *mut u16, src: *const u16, n: usize) -> usize {
+        unsafe {
+            let s = terminated(src, usize::MAX);
+            crt::string(269, n, 0, s, &[], output(dst.cast(), 2 * n.min(s.len() / 2))).value as usize
         }
     }
-    count
-}
-
-fn crt_wcrtomb(s: *mut u8, wc: u16, _ps: u64) -> usize {
-    if !s.is_null() {
-        unsafe { s.write((wc & 0xff) as u8) };
+    fn crt_tolower(c: i32) -> i32 { crt::class(9, c as u32, &[]) as i32 }
+    fn crt_towlower(c: u16) -> u16 { crt::class(9, c as u32, &[]) as u16 }
+    fn crt_towupper(c: u16) -> u16 { crt::class(10, c as u32, &[]) as u16 }
+    fn crt_isalnum(c: i32) -> i32 { crt::class(1, c as u32, &[]) as i32 }
+    fn crt_isalpha(c: i32) -> i32 { crt::class(2, c as u32, &[]) as i32 }
+    fn crt_isdigit(c: i32) -> i32 { crt::class(3, c as u32, &[]) as i32 }
+    fn crt_isprint(c: i32) -> i32 { crt::class(8, c as u32, &[]) as i32 }
+    fn crt_isspace(c: i32) -> i32 { crt::class(4, c as u32, &[]) as i32 }
+    fn crt_isxdigit(c: i32) -> i32 { crt::class(5, c as u32, &[]) as i32 }
+    fn crt_wctype(prop: *const u8) -> u16 {
+        let s = unsafe { terminated(prop, 32) };
+        crt::class(0, 0, s.strip_suffix(&[0]).unwrap_or(s)) as u16
     }
-    1
-}
-
-fn crt_strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i32 {
-    unsafe { with_kernel_gs(|_| strtol(s, end, base) as i32) }
-}
-
-fn crt_strtoll(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 {
-    unsafe { with_kernel_gs(|_| strtoll(s, end, base)) }
-}
-
-fn crt_strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u32 {
-    unsafe { with_kernel_gs(|_| strtoul(s, end, base) as u32) }
-}
-
-fn crt_strtoull(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 {
-    unsafe { with_kernel_gs(|_| strtoull(s, end, base)) }
-}
-
-fn crt_fmaxf(a: f32, b: f32) -> f32 {
-    unsafe { with_kernel_gs(|_| fmaxf(a, b)) }
-}
-
-fn crt_fminf(a: f32, b: f32) -> f32 {
-    unsafe { with_kernel_gs(|_| fminf(a, b)) }
-}
-
-fn crt_powf(a: f32, b: f32) -> f32 {
-    unsafe { with_kernel_gs(|_| powf(a, b)) }
-}
-
-fn crt_roundf(a: f32) -> f32 {
-    unsafe { with_kernel_gs(|_| roundf(a)) }
-}
-
-fn crt_lroundf(a: f32) -> i32 {
-    unsafe { with_kernel_gs(|_| lroundf(a) as i32) }
-}
-
-fn crt_mb_cur_max() -> i32 {
-    1
-}
-
-fn crt_localeconv() -> *const WinLconv {
-    &C_LCONV
-}
-
-fn crt_setlocale(_category: i32, _locale: *const u8) -> *const u8 {
-    C_LOCALE_NAME.as_ptr()
-}
-
-fn crt_errno() -> *mut i32 {
-    CRT_ERRNO.as_ptr()
-}
-
-fn crt_initterm(start: *const u64, end: *const u64) {
-    if start.is_null() || end.is_null() {
-        return;
+    fn crt_iswctype(c: u16, desc: u16) -> i32 {
+        if desc > 8 {
+            return 0;
+        }
+        crt::class(256 | desc as u32, c as u32, &[]) as i32
     }
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            let mut cur = start;
-            while cur < end {
-                let f = cur.read();
-                if f != 0 {
-                    LAST_INITTERM_FN.store(f, Ordering::Release);
-                    call_win64_callback(f, 0, 0, 0, 0, teb_va);
-                }
-                cur = cur.add(1);
-            }
-            LAST_INITTERM_FN.store(0, Ordering::Release);
-        });
+    fn crt_mbrlen(s: *const u8, n: usize, _ps: u64) -> usize {
+        crt::string(15, n, 0, unsafe { input(s, n.min(1)) }, &[], &mut []).value as usize
     }
-}
-
-fn crt_initterm_e(start: *const u64, end: *const u64) -> i32 {
-    if start.is_null() || end.is_null() {
-        return 0;
+    fn crt_mbrtowc(pwc: *mut u16, s: *const u8, n: usize, _ps: u64) -> usize {
+        if s.is_null() {
+            return 0;
+        }
+        unsafe { crt::string(16, n, 0, input(s, n.min(1)), &[], output(pwc.cast(), 2)).value as usize }
     }
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            let mut cur = start;
-            while cur < end {
-                let f = cur.read();
-                if f != 0 {
-                    LAST_INITTERM_FN.store(f, Ordering::Release);
-                    let rc = call_win64_callback(f, 0, 0, 0, 0, teb_va) as i32;
-                    if rc != 0 {
-                        return rc;
-                    }
-                }
-                cur = cur.add(1);
-            }
-            LAST_INITTERM_FN.store(0, Ordering::Release);
-            0
+    fn crt_mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, _ps: u64) -> usize {
+        let Some(p) = get::<*const u8>(src as u64) else { return 0 };
+        if p.is_null() || (!dst.is_null() && len == 0) {
+            return 0;
+        }
+        let s = unsafe { terminated(p, if dst.is_null() { usize::MAX } else { len }) };
+        let r = crt::string(17, len, 0, s, &[], unsafe { output(dst.cast(), 2 * len.min(s.len())) });
+        if !dst.is_null() {
+            put(src as u64, if r.extra != 0 { ptr::null() } else { p.wrapping_add(r.value as usize) });
+        }
+        r.value as usize
+    }
+    fn crt_wcrtomb(s: *mut u8, wc: u16, _ps: u64) -> usize {
+        crt::string(18, 1, wc as u32, &[], &[], unsafe { output(s, 1) }).value as usize
+    }
+    fn crt_strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i32 { parse(s, end, base, 0) as i32 }
+    fn crt_strtoll(s: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 {
+        parse(s, end, base, 0) as i64
+    }
+    fn crt_strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u32 {
+        parse(s, end, base, 1) as u32
+    }
+    fn crt_strtoull(s: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 { parse(s, end, base, 1) }
+    fn crt_strtod(s: *const c_char, end: *mut *mut c_char) -> f64 { f64::from_bits(parse(s, end, 0, 2)) }
+    fn crt_strtof(s: *const c_char, end: *mut *mut c_char) -> f32 { f32::from_bits(parse(s, end, 0, 3) as u32) }
+    fn crt_atoi(s: *const c_char) -> i32 { parse(s, ptr::null_mut(), 10, 6) as i32 }
+    fn crt_wcstol(s: *const u16, end: *mut *mut u16, base: i32) -> i32 { parse(s, end, base, 4) as i32 }
+    fn crt_wcstoul(s: *const u16, end: *mut *mut u16, base: i32) -> u32 { parse(s, end, base, 5) as u32 }
+    fn crt_fmaxf(a: f32, b: f32) -> f32 { f32::from_bits(crt::math(0, a.to_bits(), b.to_bits())) }
+    fn crt_fminf(a: f32, b: f32) -> f32 { f32::from_bits(crt::math(1, a.to_bits(), b.to_bits())) }
+    fn crt_powf(a: f32, b: f32) -> f32 { f32::from_bits(crt::math(2, a.to_bits(), b.to_bits())) }
+    fn crt_roundf(a: f32) -> f32 { f32::from_bits(crt::math(3, a.to_bits(), 0)) }
+    fn crt_lroundf(a: f32) -> i32 { crt::math(4, a.to_bits(), 0) as i32 }
+    fn crt_mb_cur_max() -> i32 { MSVCRT_MB_CUR_MAX.load(core::sync::atomic::Ordering::Relaxed) }
+    fn crt_localeconv() -> *const WinLconv {
+        static DATA: spin::Once<Box<WinLconv>> = spin::Once::new();
+        kernel(|_| {
+            DATA.call_once(|| {
+                let mut storage = Box::new(WinLconv([0; 158]));
+                let base = storage.0.as_ptr() as u64;
+                crt::locale(20, 0, 0, &base.to_le_bytes(), &mut storage.0);
+                storage
+            })
+            .as_ref() as *const WinLconv
         })
     }
-}
+    fn crt_setlocale(_category: i32, _locale: *const u8) -> *const u8 {
+        static NAME: spin::Once<[u8; 2]> = spin::Once::new();
+        kernel(|_| {
+            NAME.call_once(|| {
+                let mut bytes = [0; 2];
+                crt::locale(18, 0, 0, &[], &mut bytes);
+                bytes
+            })
+            .as_ptr()
+        })
+    }
+    fn crt_errno() -> *mut i32 { state(0, 0, 0).value as *mut i32 }
+    fn crt_initterm(start: *const u64, end: *const u64) { initialize(start, end, 0); }
+    fn crt_initterm_e(start: *const u64, end: *const u64) -> i32 { initialize(start, end, 1) }
+    fn crt_init_onexit_table(table: *mut u64) -> i32 {
+        kernel(|_| crt::state(pid(), 6, table as u64, 0, unsafe { output(table.cast(), 24) }).error as i32)
+    }
+    fn crt_register_onexit(table: *mut u64, func: u64) -> i32 { state(7, table as u64, func).error as i32 }
+    fn crt_execute_onexit_table(table: *mut u64) -> i32 { invoke(2, table as u64, &[]) }
+    fn crt_atexit(func: u64) -> i32 { state(7, 0, func).error as i32 }
+    fn crt_cexit() { invoke(2, 0, &[]); }
 
-fn crt_init_onexit_table(table: *mut u64) -> i32 {
-    if !table.is_null() {
+    fn crt_beginthreadex(
+        _security: u64,
+        stack_size: u32,
+        start_addr: u64,
+        arg: u64,
+        init_flag: u32,
+        out_tid: *mut u32,
+    ) -> u64 {
         unsafe {
-            table.write(0);
-            table.add(1).write(0);
-            table.add(2).write(0);
+            with_kernel_gs(|_| spawn_win64_thread(start_addr, arg, out_tid, stack_size as usize, init_flag))
         }
     }
-    0
-}
 
-fn crt_register_onexit(_table: *mut u64, _func: u64) -> i32 {
-    0
-}
+    fn crt_endthreadex(code: u32) -> ! { unsafe { exit_win64_thread(code) } }
 
-fn crt_execute_onexit_table(_table: *mut u64) -> i32 {
-    0
-}
-
-fn crt_beginthreadex(
-    _security: u64,
-    stack_size: u32,
-    start_addr: u64,
-    arg: u64,
-    init_flag: u32,
-    out_tid: *mut u32,
-) -> u64 {
-    unsafe { with_kernel_gs(|_| spawn_win64_thread(start_addr, arg, out_tid, stack_size as usize, init_flag)) }
-}
-
-fn crt_endthreadex(code: u32) -> ! {
-    unsafe { exit_win64_thread(code) }
-}
-
-fn crt_abort() -> ! {
-    unsafe {
-        with_kernel_gs(|_| {
-            let last_fn = LAST_INITTERM_FN.load(Ordering::Acquire);
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-crt abort() last_initterm={last_fn:#x}"
-            ));
-        });
-        exit_win64_thread(3)
+    fn crt_abort() -> ! {
+        unsafe {
+            with_kernel_gs(|_| {
+                let last_fn = state(11, 0, 0).value;
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-crt abort() last_initterm={last_fn:#x}"
+                ));
+            });
+            exit_win64_thread(state(13, 0, 0).value as u32)
+        }
     }
-}
 
-fn crt_exit(code: i32) -> ! {
-    unsafe { exit_win64_thread(code as u32) }
-}
-
-fn crt_assert(msg: *const u8, file: *const u8, line: u32) -> ! {
-    unsafe {
-        with_kernel_gs(|_| {
-            let m = read_ansi_string_pub(msg, 256).unwrap_or_default();
-            let f = read_ansi_string_pub(file, 256).unwrap_or_default();
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-crt assert failed: {m} ({f}:{line})"
-            ));
-        });
-        exit_win64_thread(3)
+    fn crt_exit(code: i32) -> ! {
+        crt_cexit();
+        crt_immediate_exit(code)
     }
-}
 
-fn crt_setjmp(_buf: *mut u8, _frame: u64) -> i32 {
-    0
-}
+    fn crt_immediate_exit(code: i32) -> ! {
+        unsafe { exit_win64_thread(state(12, 0, code as u64).value as u32) }
+    }
 
-fn crt_longjmp(_buf: *const u8, val: i32) -> ! {
-    unsafe {
-        with_kernel_gs(|_| {
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-crt longjmp({val})"
-            ));
-        });
-        exit_win64_thread(if val == 0 { 1 } else { val as u32 })
+    fn crt_assert(msg: *const u8, file: *const u8, line: u32) -> ! {
+        unsafe {
+            with_kernel_gs(|_| {
+                let m = read_ansi_string_pub(msg, 256).unwrap_or_default();
+                let f = read_ansi_string_pub(file, 256).unwrap_or_default();
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-crt assert failed: {m} ({f}:{line})"
+                ));
+            });
+            exit_win64_thread(state(13, 0, 0).value as u32)
+        }
     }
-}
 
-fn crt_qsort(base: *mut u8, nmemb: usize, size: usize, cmp: u64) {
-    if base.is_null() || nmemb <= 1 || size == 0 || cmp == 0 {
-        return;
-    }
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            let mut tmp = vec![0u8; size];
-            let mut swap = |a: usize, b: usize| {
-                if a == b {
-                    return;
-                }
-                let pa = base.add(a * size);
-                let pb = base.add(b * size);
-                ptr::copy_nonoverlapping(pa, tmp.as_mut_ptr(), size);
-                ptr::copy_nonoverlapping(pb, pa, size);
-                ptr::copy_nonoverlapping(tmp.as_ptr(), pb, size);
-            };
-            let compare = |a: usize, b: usize| -> i32 {
-                let pa = base.add(a * size) as u64;
-                let pb = base.add(b * size) as u64;
-                call_win64_callback(cmp, pa, pb, 0, 0, teb_va) as i32
-            };
-            // In-place heapsort (O(n log n) worst-case, zero recursion).
-            let mut start = nmemb / 2;
-            while start > 0 {
-                start -= 1;
-                let mut root = start;
-                loop {
-                    let child = root * 2 + 1;
-                    if child >= nmemb {
-                        break;
-                    }
-                    let mut largest = root;
-                    if compare(largest, child) < 0 {
-                        largest = child;
-                    }
-                    if child + 1 < nmemb && compare(largest, child + 1) < 0 {
-                        largest = child + 1;
-                    }
-                    if largest == root {
-                        break;
-                    }
-                    swap(root, largest);
-                    root = largest;
-                }
-            }
-            let mut end = nmemb;
-            while end > 1 {
-                end -= 1;
-                swap(0, end);
-                let mut root = 0;
-                loop {
-                    let child = root * 2 + 1;
-                    if child >= end {
-                        break;
-                    }
-                    let mut largest = root;
-                    if compare(largest, child) < 0 {
-                        largest = child;
-                    }
-                    if child + 1 < end && compare(largest, child + 1) < 0 {
-                        largest = child + 1;
-                    }
-                    if largest == root {
-                        break;
-                    }
-                    swap(root, largest);
-                    root = largest;
-                }
-            }
-        });
-    }
-}
+    fn crt_setjmp(_buf: *mut u8, _frame: u64) -> i32 { 0 }
 
-fn crt_rand_s(out: *mut u32) -> i32 {
-    if out.is_null() {
-        return 22;
+    fn crt_longjmp(_buf: *const u8, val: i32) -> ! {
+        unsafe {
+            with_kernel_gs(|_| {
+                crate::application_runtime::log_line(format_args!("AluminOS: win64-crt longjmp({val})"));
+            });
+            exit_win64_thread(state(14, 0, val as u64).value as u32)
+        }
     }
-    unsafe {
-        with_kernel_gs(|_| {
-            let mut bytes = [0u8; 4];
+
+    fn crt_qsort(base: *mut u8, nmemb: usize, size: usize, cmp: u64) {
+        if nmemb > 1 {
+            order(0, base as u64, nmemb, size, cmp);
+        }
+    }
+    fn crt_rand_s(out: *mut u32) -> i32 {
+        kernel(|_| {
+            let mut bytes = [0; 4];
             let _ = crate::arch::entropy::fill(&mut bytes);
-            out.write(u32::from_le_bytes(bytes));
-            0
+            crt::state(pid(), 5, 0, u32::from_le_bytes(bytes) as u64, unsafe { output(out.cast(), 4) }).error
+                as i32
         })
     }
-}
-
-fn crt_getenv(name: *const u8) -> *const u8 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let Some(key) = read_ansi_string_pub(name, 256) else {
-                return ptr::null();
-            };
-            get_env_var_cstr(&key)
+    fn crt_srand(seed: u32) { state(3, 0, seed as u64); }
+    fn crt_rand() -> i32 { state(4, 0, 0).value as i32 }
+    fn crt_getenv(name: *const u8) -> *const u8 {
+        kernel(|_| {
+            let Some(key) = (unsafe { read_ansi_string_pub(name, 256) }) else { return ptr::null() };
+            let r = crt::text(pid(), 0, 0, key.as_bytes(), &[], &mut []);
+            if r.value == 0 { get_env_var_cstr(&key) } else { r.value as *const u8 }
         })
     }
-}
-
-fn crt_acrt_iob_func(idx: u32) -> u64 {
-    match idx {
-        0 => FILE_STDIN,
-        1 => FILE_STDOUT,
-        _ => FILE_STDERR,
+    fn crt_acrt_iob_func(idx: u32) -> u64 { control(idx as u64, 18, 0) }
+    fn crt_stdio_vfprintf(
+        _options: u64,
+        stream: u64,
+        fmt: *const u8,
+        _locale: u64,
+        va_list: *const u64,
+    ) -> i32 {
+        print(0, fmt as u64, Args::List(va_list), Some(stream), 0, 0)
     }
-}
-
-fn crt_stdio_vfprintf(
-    _options: u64,
-    stream: u64,
-    fmt: *const u8,
-    _locale: u64,
-    va_list: *const u64,
-) -> i32 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let Some(fmt_str) = read_ansi_string_pub(fmt, 4096) else {
-                return -1;
-            };
-            let formatted = format_va_to_string(&fmt_str, va_list);
-            write_to_stream(stream, formatted.as_bytes()) as i32
-        })
+    fn crt_stdio_vfwprintf(
+        _options: u64,
+        stream: u64,
+        fmt: *const u16,
+        _locale: u64,
+        va_list: *const u64,
+    ) -> i32 {
+        print(1, fmt as u64, Args::List(va_list), Some(stream), 0, 0)
     }
-}
-
-fn crt_stdio_vfwprintf(
-    _options: u64,
-    stream: u64,
-    fmt: *const u16,
-    _locale: u64,
-    va_list: *const u64,
-) -> i32 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let Some(fmt_str) = read_wide_string_pub(fmt, 4096) else {
-                return -1;
-            };
-            let formatted = format_va_to_string(&fmt_str, va_list);
-            write_to_stream(stream, formatted.as_bytes()) as i32
-        })
+    fn crt_stdio_vsprintf(
+        _options: u64,
+        buf: *mut u8,
+        buf_count: usize,
+        fmt: *const u8,
+        _locale: u64,
+        va_list: *const u64,
+    ) -> i32 {
+        print(0, fmt as u64, Args::List(va_list), None, buf as u64, buf_count)
     }
-}
 
-fn crt_stdio_vsprintf(
-    _options: u64,
-    buf: *mut u8,
-    buf_count: usize,
-    fmt: *const u8,
-    _locale: u64,
-    va_list: *const u64,
-) -> i32 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let Some(fmt_str) = read_ansi_string_pub(fmt, 4096) else {
-                return -1;
-            };
-            let formatted = format_va_to_string(&fmt_str, va_list);
-            let bytes = formatted.as_bytes();
-            if !buf.is_null() && buf_count > 0 {
-                let copy = bytes.len().min(buf_count - 1);
-                ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy);
-                buf.add(copy).write(0);
-            }
-            bytes.len() as i32
-        })
+    fn crt_fopen(path: *const u8, mode: *const u8) -> u64 {
+        unsafe {
+            with_kernel_gs(|_| {
+                let (Some(p), Some(m)) = (read_ansi_string_pub(path, 512), read_ansi_string_pub(mode, 16))
+                else {
+                    return 0;
+                };
+                open(&p, m.as_bytes(), 0)
+            })
+        }
     }
-}
 
-fn crt_fopen(path: *const u8, mode: *const u8) -> u64 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let (Some(p), Some(m)) = (read_ansi_string_pub(path, 512), read_ansi_string_pub(mode, 16))
-            else {
-                return 0;
-            };
-            open_crt_file_common(&p, &m)
-        })
+    fn crt_wfopen(path: *const u16, mode: *const u16) -> u64 {
+        unsafe {
+            with_kernel_gs(|_| {
+                let (Some(p), Some(m)) = (read_wide_string_pub(path, 512), read_wide_string_pub(mode, 16))
+                else {
+                    return 0;
+                };
+                open(&p, m.as_bytes(), 0)
+            })
+        }
     }
-}
 
-fn crt_wfopen(path: *const u16, mode: *const u16) -> u64 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let (Some(p), Some(m)) =
-                (read_wide_string_pub(path, 512), read_wide_string_pub(mode, 16))
-            else {
-                return 0;
-            };
-            open_crt_file_common(&p, &m)
-        })
+    fn crt_wfopen_s(out: *mut u64, path: *const u16, mode: *const u16) -> i32 {
+        let f = crt_wfopen(path, mode);
+        if !out.is_null() {
+            unsafe { out.write(f) };
+        }
+        if f == 0 { state(1, 0, 0).value.max(2) as i32 } else { 0 }
     }
-}
 
-fn crt_wfopen_s(out: *mut u64, path: *const u16, mode: *const u16) -> i32 {
-    let f = crt_wfopen(path, mode);
-    if !out.is_null() {
-        unsafe { out.write(f) };
+    fn crt_fdopen(handle_id: i32, _mode: *const u8) -> u64 { control(handle_id as u64, 20, 0) }
+    fn crt_fclose(stream: u64) -> i32 { flush(stream, true) }
+    fn crt_fflush(stream: u64) -> i32 { flush(stream, false) }
+    fn crt_fread(dst: *mut u8, size: usize, nmemb: usize, stream: u64) -> usize {
+        let Some(n) = size.checked_mul(nmemb) else { return 0 };
+        if n == 0 || dst.is_null() {
+            return 0;
+        }
+        stream_io(stream, 16, size as i64, 0, &[], unsafe { output(dst, n) }) as usize
     }
-    if f == 0 { 2 } else { 0 }
-}
-
-fn crt_fdopen(handle_id: i32, _mode: *const u8) -> u64 {
-    if handle_id < 0 { 0 } else { handle_id as u64 }
-}
-
-fn flush_crt_file(stream: u64, remove: bool) -> i32 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let pending = {
-                let mut files = CRT_FILES.lock();
-                if remove {
-                    files.remove(&stream).and_then(|f| {
-                        if f.writable && f.dirty && !f.path.is_empty() {
-                            Some((f.path, f.data))
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    files.get_mut(&stream).and_then(|f| {
-                        if f.writable && f.dirty && !f.path.is_empty() {
-                            f.dirty = false;
-                            Some((f.path.clone(), f.data.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                }
-            };
-            if let Some((path, data)) = pending {
-                if !write_ext4_file_opt(&path, &data) {
-                    CRT_ERRNO.store(5, Ordering::Relaxed);
-                    return -1;
-                }
-            }
-            0
-        })
+    fn crt_fwrite(src: *const u8, size: usize, nmemb: usize, stream: u64) -> usize {
+        let Some(n) = size.checked_mul(nmemb) else { return 0 };
+        if n == 0 || src.is_null() {
+            return 0;
+        }
+        stream_io(stream, 17, size as i64, 0, unsafe { input(src, n) }, &mut []) as usize
     }
-}
-
-fn crt_fclose(stream: u64) -> i32 {
-    flush_crt_file(stream, true)
-}
-
-fn crt_fflush(stream: u64) -> i32 {
-    flush_crt_file(stream, false)
-}
-
-fn crt_fread(dst: *mut u8, size: usize, nmemb: usize, stream: u64) -> usize {
-    if dst.is_null() || size == 0 || nmemb == 0 {
-        return 0;
+    fn crt_fseeki64(stream: u64, offset: i64, origin: i32) -> i32 {
+        stream_io(stream, 2, offset, origin as u32, &[], &mut []) as i32
     }
-    unsafe {
-        with_kernel_gs(|_| {
-            let total = size.saturating_mul(nmemb);
-            let slice = core::slice::from_raw_parts_mut(dst, total);
-            read_from_stream(stream, slice) / size
-        })
+    fn crt_fseek(stream: u64, offset: i32, origin: i32) -> i32 { crt_fseeki64(stream, offset as i64, origin) }
+    fn crt_ftelli64(stream: u64) -> i64 { control(stream, 3, 0) as i64 }
+    fn crt_ftell(stream: u64) -> i32 { crt_ftelli64(stream) as i32 }
+    fn crt_rewind(stream: u64) { crt_fseeki64(stream, 0, 0); }
+    fn crt_fgets(buf: *mut u8, n: i32, stream: u64) -> *mut u8 {
+        if n <= 1 || buf.is_null() {
+            return ptr::null_mut();
+        }
+        let r = stream_io(stream, 6, 0, 0, &[], unsafe { output(buf, n as usize) });
+        if r == 0 { ptr::null_mut() } else { buf }
     }
-}
-
-fn crt_fwrite(src: *const u8, size: usize, nmemb: usize, stream: u64) -> usize {
-    if src.is_null() || size == 0 || nmemb == 0 {
-        return 0;
+    fn crt_fputc(c: i32, stream: u64) -> i32 { stream_io(stream, 11, c as i64, 0, &[c as u8], &mut []) as i32 }
+    fn crt_fputs(s: *const u8, stream: u64) -> i32 {
+        if s.is_null() {
+            return -1;
+        }
+        stream_io(stream, 13, 0, 0, unsafe { input(s, crt_strlen(s)) }, &mut []) as i32
     }
-    unsafe {
-        with_kernel_gs(|_| {
-            let total = size.saturating_mul(nmemb);
-            let slice = core::slice::from_raw_parts(src, total);
-            write_to_stream(stream, slice) / size
-        })
-    }
-}
-
-fn crt_fseeki64(stream: u64, offset: i64, origin: i32) -> i32 {
-    unsafe {
-        with_kernel_gs(|_| {
-            let mut files = CRT_FILES.lock();
-            let Some(f) = files.get_mut(&stream) else {
-                return -1;
-            };
-            let base = match origin {
-                0 => 0i64,
-                1 => f.pos as i64,
-                2 => f.data.len() as i64,
-                _ => return -1,
-            };
-            let next = base.saturating_add(offset);
-            if next < 0 {
-                return -1;
-            }
-            f.pos = next as usize;
-            f.eof = false;
-            f.unget = None;
-            0
-        })
-    }
-}
-
-fn crt_fseek(stream: u64, offset: i32, origin: i32) -> i32 {
-    crt_fseeki64(stream, i64::from(offset), origin)
-}
-
-fn crt_ftelli64(stream: u64) -> i64 {
-    unsafe {
-        with_kernel_gs(|_| {
-            CRT_FILES
-                .lock()
-                .get(&stream)
-                .map_or(-1, |f| f.pos as i64)
-        })
-    }
-}
-
-fn crt_ftell(stream: u64) -> i32 {
-    crt_ftelli64(stream) as i32
-}
-
-fn crt_rewind(stream: u64) {
-    let _ = crt_fseeki64(stream, 0, 0);
-}
-
-fn crt_fgets(buf: *mut u8, n: i32, stream: u64) -> *mut u8 {
-    if buf.is_null() || n <= 1 {
-        return ptr::null_mut();
-    }
-    unsafe {
-        with_kernel_gs(|_| {
-            let mut count = 0usize;
-            let limit = (n - 1) as usize;
-            let mut one = [0u8; 1];
-            while count < limit {
-                if read_from_stream(stream, &mut one) == 0 {
-                    break;
-                }
-                buf.add(count).write(one[0]);
-                count += 1;
-                if one[0] == b'\n' {
-                    break;
-                }
-            }
-            if count == 0 {
-                return ptr::null_mut();
-            }
-            buf.add(count).write(0);
-            buf
-        })
-    }
-}
-
-fn crt_fputc(c: i32, stream: u64) -> i32 {
-    let b = [c as u8];
-    unsafe {
-        with_kernel_gs(|_| {
-            if write_to_stream(stream, &b) == 1 {
-                c & 0xff
-            } else {
-                -1
-            }
-        })
-    }
-}
-
-fn crt_fputs(s: *const u8, stream: u64) -> i32 {
-    if s.is_null() {
-        return -1;
-    }
-    let len = crt_strlen(s);
-    unsafe {
-        with_kernel_gs(|_| {
-            let slice = core::slice::from_raw_parts(s, len);
-            write_to_stream(stream, slice) as i32
-        })
-    }
-}
-
-fn crt_fputwc(c: u16, stream: u64) -> u16 {
-    let b = [(c & 0xff) as u8];
-    unsafe {
-        with_kernel_gs(|_| {
-            write_to_stream(stream, &b);
-        });
-    }
-    c
-}
-
-fn crt_getc(stream: u64) -> i32 {
-    let mut b = [0u8; 1];
-    unsafe {
-        with_kernel_gs(|_| {
-            if read_from_stream(stream, &mut b) == 1 {
-                i32::from(b[0])
-            } else {
-                -1
-            }
-        })
-    }
-}
-
-fn crt_getwc(stream: u64) -> u16 {
-    let c = crt_getc(stream);
-    if c < 0 { 0xffff } else { c as u16 }
-}
-
-fn crt_ungetc(c: i32, stream: u64) -> i32 {
-    if c < 0 {
-        return -1;
-    }
-    unsafe {
-        with_kernel_gs(|_| {
-            if let Some(f) = CRT_FILES.lock().get_mut(&stream) {
-                f.unget = Some(c as u8);
-                f.eof = false;
-                c & 0xff
-            } else {
-                -1
-            }
-        })
-    }
-}
-
-fn crt_ungetwc(c: u16, stream: u64) -> u16 {
-    if c == 0xffff {
-        return 0xffff;
-    }
-    let _ = crt_ungetc(i32::from((c & 0xff) as u8), stream);
-    c
-}
-
-fn crt_fileno(stream: u64) -> i32 {
-    match stream {
-        FILE_STDIN => 0,
-        FILE_STDOUT => 1,
-        FILE_STDERR => 2,
-        other => other as i32,
-    }
-}
-
-fn crt_get_osfhandle(handle_id: i32) -> i64 {
-    i64::from(handle_id)
-}
-
-fn crt_open(path: *const u8, oflag: i32, _pmode: i32) -> i32 {
-    const O_APPEND: i32 = 0x0008;
-    const O_CREAT: i32 = 0x0100;
-    const O_TRUNC: i32 = 0x0200;
-    let writable = (oflag & 3) != 0;
-    let mode = if !writable {
-        "rb"
-    } else if (oflag & O_TRUNC) != 0 {
-        "w+b"
-    } else if (oflag & O_APPEND) != 0 {
-        "a+b"
-    } else if (oflag & O_CREAT) != 0 {
-        "r+b"
-    } else {
-        "r+b"
-    };
-    unsafe {
-        with_kernel_gs(|_| {
-            let Some(p) = read_ansi_string_pub(path, 512) else {
-                return -1;
-            };
-            // When `O_CREAT` is NOT set on a write open, fail if file does not exist.
-            if writable && (oflag & (O_CREAT | O_TRUNC)) == 0 && read_ext4_file_opt(&p).is_none() {
-                CRT_ERRNO.store(2, Ordering::Relaxed);
-                return -1;
-            }
-            let id = open_crt_file_common(&p, mode);
+    fn crt_fputwc(c: u16, stream: u64) -> u16 { stream_io(stream, 12, c as i64, 0, &[c as u8], &mut []) as u16 }
+    fn crt_getc(stream: u64) -> i32 { control(stream, 8, 0) as i32 }
+    fn crt_getwc(stream: u64) -> u16 { control(stream, 10, 0) as u16 }
+    fn crt_ungetc(c: i32, stream: u64) -> i32 { control(stream, 5, c as i64) as i32 }
+    fn crt_ungetwc(c: u16, stream: u64) -> u16 { control(stream, 9, c as i64) as u16 }
+    fn crt_fileno(stream: u64) -> i32 { control(stream, 19, 0) as i32 }
+    fn crt_get_osfhandle(handle_id: i32) -> i64 { control(handle_id as u64, 21, 0) as i64 }
+    fn crt_open(path: *const u8, oflag: i32, _pmode: i32) -> i32 {
+        kernel(|_| {
+            let Some(p) = (unsafe { read_ansi_string_pub(path, 512) }) else { return -1 };
+            let id = open(&p, &[], oflag as u32);
             if id == 0 { -1 } else { id as i32 }
         })
     }
-}
-
-fn crt_close(handle_id: i32) -> i32 {
-    crt_fclose(handle_id as u64)
-}
-
-fn crt_read(handle_id: i32, buf: *mut u8, count: u32) -> i32 {
-    if buf.is_null() {
-        return -1;
+    fn crt_close(handle_id: i32) -> i32 { crt_fclose(handle_id as u64) }
+    fn crt_read(handle_id: i32, buf: *mut u8, count: u32) -> i32 {
+        if buf.is_null() {
+            return -1;
+        }
+        stream_io(handle_id as u64, 0, 0, 0, &[], unsafe { output(buf, count as usize) }) as i32
     }
-    unsafe {
-        with_kernel_gs(|_| {
-            let slice = core::slice::from_raw_parts_mut(buf, count as usize);
-            read_from_stream(handle_id as u64, slice) as i32
+    fn crt_write(handle_id: i32, buf: *const u8, count: u32) -> i32 {
+        if buf.is_null() {
+            return -1;
+        }
+        stream_io(handle_id as u64, 14, 0, 0, unsafe { input(buf, count as usize) }, &mut []) as i32
+    }
+    fn crt_lseeki64(handle_id: i32, offset: i64, origin: i32) -> i64 {
+        stream_io(handle_id as u64, 15, offset, origin as u32, &[], &mut []) as i64
+    }
+    fn crt_fstat64(handle_id: i32, stat_buf: *mut u8) -> i32 {
+        stream_io(handle_id as u64, 7, 0, 0, &[], unsafe { output(stat_buf, 56) }) as i32
+    }
+    fn crt_strftime(buf: *mut u8, max: usize, _fmt: *const u8, _tm: u64) -> usize {
+        crt::string(19, max, 0, &[], &[], unsafe { output(buf, max.min(1)) }).value as usize
+    }
+    fn crt_wcsftime(buf: *mut u16, max: usize, _fmt: *const u16, _tm: u64) -> usize {
+        crt::string(275, max, 0, &[], &[], unsafe { output(buf.cast(), max.min(1) * 2) }).value as usize
+    }
+    fn crt_zero_2(_a: u64, _b: u64) -> i32 { control(_a, 22, 0) as i32 }
+    fn crt_zero_4(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 { control(_a, 22, 0) as i32 }
+    fn crt_zero() -> u32 { 0 }
+    fn crt_continue_search() -> u32 { 1 }
+    fn crt_exception_copy(src: u64, out: u64) {
+        if let Some([message, _]) = get::<[u64; 2]>(src) { put(out, [message, 0]); }
+    }
+    fn crt_current_exception() -> u64 { state(17, 0, 0).value }
+    fn crt_exception_context() -> u64 { state(18, 0, 0).value }
+    fn crt_commode() -> u64 { state(16, 0, 0).value }
+    fn crt_winmain_args() -> u64 {
+        let cmd = crate::win64_runtime::win32_get_command_line_w() as u64;
+        kernel(|_| {
+            let args: Vec<_> = crate::win64_extended::wide(cmd).unwrap_or_default().encode_utf16().collect();
+            cmd + 2 * aluminos_win64::derpl_ffi::api_tables::wat_winmain_offset(&args) as u64
         })
     }
-}
-
-fn crt_write(handle_id: i32, buf: *const u8, count: u32) -> i32 {
-    if buf.is_null() {
-        return -1;
+    fn crt_wcsrchr(s: u64, ch: u16) -> u64 { find(s as *const u16, 261, ch as u32) as u64 }
+    fn crt_wtol(s: *const u16) -> i32 { crt_wcstol(s, ptr::null_mut(), 10) }
+    fn crt_iswdigit(c: u16) -> i32 { crt_isdigit(i32::from(c)) }
+    fn crt_vswprintf(opts: u64, buf: u64, count: usize, fmt: u64, _locale: u64, args: u64) -> i32 {
+        let mode = if opts & 4 != 0 { 11 } else { 3 };
+        print(mode, fmt, Args::List(args as *const u64), None, buf, count)
     }
-    let stream = match handle_id {
-        1 => FILE_STDOUT,
-        2 => FILE_STDERR,
-        other => other as u64,
-    };
-    unsafe {
-        with_kernel_gs(|_| {
-            let slice = core::slice::from_raw_parts(buf, count as usize);
-            write_to_stream(stream, slice) as i32
+    fn crt_noop_1(_a: u64) {}
+
+    fn msvcrt_lc_codepage_func() -> u32 { crt::locale(15, 0, 0, &[], &mut []).value as u32 }
+    fn msvcrt_iob_func() -> u64 { crt_acrt_iob_func(0) }
+    fn msvcrt_dllonexit(func: u64, begin: u64, _end: u64) -> u64 { state(8, begin, func).value }
+    fn msvcrt_onexit(func: u64) -> u64 { state(8, 0, func).value }
+    fn msvcrt_amsg_exit(code: i32) { crt_exit(code) }
+    fn msvcrt_getcwd(buf: u64, maxlen: i32) -> u64 {
+        kernel(|_| {
+            let cwd = rt::current_dir();
+            let n = maxlen.max(0) as usize;
+            let need = crt::string(20, n, 0, cwd.as_bytes(), &[], &mut []).value as usize;
+            let (dst, cap) = if buf == 0 { (unsafe { malloc(need) } as u64, need) } else { (buf, n) };
+            if dst == 0 {
+                return 0;
+            }
+            let bytes = unsafe { output(dst as *mut u8, cap.min(cwd.len() + 1)) };
+            let r = crt::string(20, cap, 0, cwd.as_bytes(), &[], bytes);
+            if cap == 0 || r.error != 0 {
+                state(2, 0, 34);
+                return 0;
+            }
+            dst
         })
     }
-}
-
-fn crt_lseeki64(handle_id: i32, offset: i64, origin: i32) -> i64 {
-    if crt_fseeki64(handle_id as u64, offset, origin) == 0 {
-        crt_ftelli64(handle_id as u64)
-    } else {
-        -1
-    }
-}
-
-fn crt_fstat64(handle_id: i32, stat_buf: *mut u8) -> i32 {
-    if stat_buf.is_null() {
-        return -1;
-    }
-    unsafe {
-        with_kernel_gs(|_| {
-            let size = CRT_FILES
-                .lock()
-                .get(&(handle_id as u64))
-                .map(|f| f.data.len() as i64);
-            let Some(sz) = size else { return -1 };
-            ptr::write_bytes(stat_buf, 0, 56);
-            (stat_buf.add(6) as *mut u16).write(0o100644);
-            (stat_buf.add(24) as *mut i64).write(sz);
-            0
-        })
-    }
-}
-
-fn crt_strftime(buf: *mut u8, max: usize, _fmt: *const u8, _tm: u64) -> usize {
-    if !buf.is_null() && max > 0 {
-        unsafe { buf.write(0) };
-    }
-    0
-}
-
-fn crt_wcsftime(buf: *mut u16, max: usize, _fmt: *const u16, _tm: u64) -> usize {
-    if !buf.is_null() && max > 0 {
-        unsafe { buf.write(0) };
-    }
-    0
-}
-
-fn crt_zero_2(_a: u64, _b: u64) -> i32 {
-    0
-}
-
-fn crt_zero_4(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 {
-    0
-}
-
-fn crt_noop_1(_a: u64) {}
-
-fn msvcrt_lc_codepage_func() -> u32 {
-    65001
-}
-fn msvcrt_iob_func() -> u64 {
-    crt_acrt_iob_func(0) as u64
-}
-fn msvcrt_dllonexit(func: u64, _begin: u64, _end: u64) -> u64 {
-    func
-}
-fn msvcrt_onexit(func: u64) -> u64 {
-    func
-}
-fn msvcrt_amsg_exit(code: i32) {
-    crt_exit(code)
-}
-fn msvcrt_getcwd(buf: u64, maxlen: i32) -> u64 {
-    let cwd = crate::win64_extended::kernel(|_| crate::win64_runtime::cp2077::current_dir());
-    let needed = cwd.len() + 1;
-    let dst = if buf != 0 {
-        if maxlen <= 0 || (maxlen as usize) < needed {
-            CRT_ERRNO.store(34, Ordering::Relaxed); // ERANGE
-            return 0;
+    fn msvcrt_stricmp(a: u64, b: u64) -> i32 { compare(a as *const u8, b as *const u8, usize::MAX, 2) }
+    fn msvcrt_ultoa(val: u32, buf: u64, radix: i32) -> u64 {
+        let mut bytes = [0; 33];
+        let r = crt::string(14, radix as usize, val, &[], &[], &mut bytes);
+        if r.error == 0 {
+            copy(buf, &bytes[..=r.value as usize]);
         }
         buf
-    } else {
-        let cap = needed.max(maxlen.max(0) as usize);
-        let p = crt_malloc(cap) as u64;
-        if p == 0 {
+    }
+    fn msvcrt_strcspn(s: u64, reject: u64) -> usize {
+        if s == 0 || reject == 0 {
             return 0;
         }
-        p
+        unsafe {
+            crt::string(
+                8,
+                usize::MAX,
+                0,
+                terminated(s as *const u8, usize::MAX),
+                terminated(reject as *const u8, 4096),
+                &mut [],
+            )
+            .value as usize
+        }
+    }
+    fn msvcrt_wcschr(s: u64, ch: u16) -> u64 { find(s as *const u16, 260, ch as u32) as u64 }
+    fn msvcrt_feof(stream: u64) -> i32 { control(stream, 4, 0) as i32 }
+    fn msvcrt_vsnwprintf(buf: u64, count: usize, fmt: u64, va: u64) -> i32 {
+        if buf == 0 || count == 0 || fmt == 0 {
+            return 0;
+        }
+        if va == 0 {
+            return kernel(|_| {
+                let s = unsafe { terminated(fmt as *const u16, count) };
+                let mut bytes = vec![0; count.saturating_mul(2).min(s.len() + 2)];
+                let r = crt::format(7, s, &mut [], &mut bytes);
+                if r.error != 0 {
+                    return -1;
+                }
+                copy(buf, &bytes[..(r.value as usize + 1) * 2]);
+                r.value as i32
+            });
+        }
+        print(3, fmt, Args::List(va as *const u64), None, buf, count)
+    }
+    fn msvcrt_fprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+        print(0, fmt, Args::Direct(&[a1, a2, a3, a4]), Some(stream), 0, 0)
+    }
+    fn msvcrt_vfprintf(stream: u64, fmt: u64, va: u64) -> i32 {
+        crt_stdio_vfprintf(0, stream, fmt as *const u8, 0, va as *const u64)
+    }
+    fn msvcrt_fwprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+        print(1, fmt, Args::Direct(&[a1, a2, a3, a4]), Some(stream), 0, 0)
+    }
+    fn msvcrt_bsearch(key: u64, base: u64, num: usize, size: usize, cmp: u64) -> u64 {
+        if key == 0 {
+            return 0;
+        }
+        order(key, base, num, size, cmp)
+    }
+    fn msvcrt_printf(fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+        msvcrt_fprintf(crt_acrt_iob_func(1), fmt, a1, a2, a3, a4)
+    }
+    fn msvcrt_wprintf(fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+        msvcrt_fwprintf(crt_acrt_iob_func(1), fmt, a1, a2, a3, a4)
+    }
+    fn msvcrt_sprintf(buf: *mut u8, fmt: *const u8, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+        print(0, fmt as u64, Args::Direct(&[a1, a2, a3, a4]), None, buf as u64, 65536)
+    }
+
+    fn msvcrt_vsprintf(buf: *mut u8, fmt: *const u8, va_list: *const u64) -> i32 {
+        crt_stdio_vsprintf(0, buf, 65536, fmt, 0, va_list)
+    }
+    fn msvcrt_vsprintf_s(buf: *mut u8, count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
+        crt_stdio_vsprintf(0, buf, count, fmt, 0, va_list)
+    }
+    fn msvcrt_vsnprintf(buf: *mut u8, count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
+        crt_stdio_vsprintf(0, buf, count, fmt, 0, va_list)
+    }
+    fn msvcrt_vsnprintf_s(
+        buf: *mut u8,
+        size_of_buf: usize,
+        _max_count: usize,
+        fmt: *const u8,
+        va_list: *const u64,
+    ) -> i32 {
+        crt_stdio_vsprintf(0, buf, size_of_buf, fmt, 0, va_list)
+    }
+    fn msvcrt_signal(_sig: i32, _handler: u64) -> u64 { 0 }
+
+    fn msvcrt_putenv(entry: u64) -> i32 {
+        kernel(|_| {
+            let s = unsafe { terminated(entry as *const u8, 4096) };
+            let Some(s) = s.strip_suffix(&[0]) else { return -1 };
+            let Some(i) = s.iter().position(|&b| b == b'=') else { return -1 };
+            if i == 0 {
+                return -1;
+            }
+            let value = &s[i + 1..];
+            let op = if value.is_empty() { 2 } else { 1 };
+            if crt::text(pid(), op, 0, &s[..i], value, &mut []).error == 0 { 0 } else { -1 }
+        })
+    }
+    fn msvcrt_c_specific_handler(_rec: u64, _frame: u64, _ctx: u64, _disp: u64) -> u32 { 1 }
+    fn msvcrt_sscanf(src: u64, fmt: u64, a: u64, b: u64, c: u64, d: u64) -> i32 {
+        if src == 0 {
+            return -1;
+        }
+        kernel(|_| scan(unsafe { terminated(src as *const u8, usize::MAX) }, fmt, Args::Direct(&[a, b, c, d])))
+    }
+    fn msvcrt_scanf(fmt: u64, a: u64, b: u64, c: u64, d: u64) -> i32 {
+        kernel(|_| {
+            let mut line = Vec::new();
+            if let Some(handle) = crate::win64_multiprocess::with_child(rt::pid(), |p| p.std_handles[0]) {
+                let mut byte = 0u8;
+                while rt::read_file_raw(handle, &raw mut byte as u64, 1, None) == Ok(1) {
+                    line.push(byte);
+                    if byte == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                let stdin = crt_acrt_iob_func(0);
+                loop {
+                    let c = crt_getc(stdin);
+                    if c < 0 {
+                        break;
+                    }
+                    line.push(c as u8);
+                    if c == 10 {
+                        break;
+                    }
+                }
+            }
+            scan(&line, fmt, Args::Direct(&[a, b, c, d]))
+        })
+    }
+    fn crt_stdio_vsscanf(_options: u64, src: u64, count: usize, fmt: u64, _locale: u64, va: u64) -> i32 {
+        if src == 0 {
+            return -1;
+        }
+        kernel(|_| scan(unsafe { terminated(src as *const u8, count) }, fmt, Args::List(va as *const u64)))
+    }
+    fn msvcrt_vsscanf(src: u64, fmt: u64, va: u64) -> i32 { crt_stdio_vsscanf(0, src, usize::MAX, fmt, 0, va) }
+}
+
+// A scan writes a contiguous prefix of each assigned slot. Two distinct initial
+// fills identify the exact extent, including zeros and uncounted %n assignments.
+// This keeps aliased guest outputs separate until the final ordered copy.
+fn scan(src: &[u8], fmt: u64, args: Args<'_>) -> i32 {
+    if fmt == 0 {
+        return -1;
+    }
+    let format = unsafe { terminated(fmt as *const u8, 4096) };
+    let n = match args {
+        Args::Direct(values) => values.len(),
+        Args::List(_) => format.iter().filter(|&&c| c == b'%').count(),
     };
-    crate::win64_extended::write_ansi(&cwd, dst, needed as u32);
-    dst
-}
-fn msvcrt_stricmp(a: u64, b: u64) -> i32 {
-    let mut i = 0u64;
+    let mut left = vec![vec![0; 8]; n];
+    let mut right = vec![vec![255; 8]; n];
+    let run = |buffers: &mut [Vec<u8>]| {
+        let mut slots: Vec<_> = buffers.iter_mut().map(|b| Slot::buffer(0, b)).collect();
+        crt::scan(src, format, &mut slots)
+    };
     loop {
-        let ca = crate::win64_extended::get::<u8>(a.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
-        let cb = crate::win64_extended::get::<u8>(b.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
-        if ca != cb || ca == 0 {
-            return i32::from(ca) - i32::from(cb);
+        let r = run(&mut left);
+        run(&mut right);
+        let assigned = left.iter().zip(&right).take_while(|(a, b)| a[0] == b[0]).count();
+        if r.error == 34 && assigned < n {
+            let len = left[assigned].len();
+            let next = (len * 2).min((src.len() + 1) * 2);
+            if next > len {
+                left[assigned].resize(next, 0);
+                right[assigned].resize(next, 255);
+                continue;
+            }
         }
-        i += 1;
-    }
-}
-fn msvcrt_ultoa(val: u32, buf: u64, radix: i32) -> u64 {
-    if buf == 0 || !(2..=36).contains(&radix) {
-        return buf;
-    }
-    let mut n = val;
-    let r = radix as u32;
-    let mut digits = [0u8; 36];
-    let mut len = 0usize;
-    loop {
-        let d = (n % r) as u8;
-        digits[len] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
-        len += 1;
-        n /= r;
-        if n == 0 {
-            break;
+        for i in 0..assigned {
+            let used = left[i].iter().zip(&right[i]).take_while(|(a, b)| a == b).count();
+            if !copy(args.at(i), &left[i][..used]) {
+                return -1;
+            }
         }
-    }
-    for i in 0..len {
-        crate::win64_extended::put(buf.wrapping_add(i as u64), digits[len - 1 - i]);
-    }
-    crate::win64_extended::put(buf.wrapping_add(len as u64), 0u8);
-    buf
-}
-fn msvcrt_strcspn(s: u64, reject: u64) -> usize {
-    if s == 0 || reject == 0 {
-        return 0;
-    }
-    let mut rej = [false; 256];
-    let mut j = 0u64;
-    while j < 4096 {
-        let c = crate::win64_extended::get::<u8>(reject.wrapping_add(j)).unwrap_or(0);
-        if c == 0 {
-            break;
+        if r.error != 0 {
+            state(2, 0, r.error as u64);
         }
-        rej[c as usize] = true;
-        j += 1;
+        return r.value as i32;
     }
-    let mut i = 0u64;
-    loop {
-        let c = crate::win64_extended::get::<u8>(s.wrapping_add(i)).unwrap_or(0);
-        if c == 0 || rej[c as usize] {
-            return i as usize;
-        }
-        i += 1;
-    }
-}
-fn msvcrt_wcschr(s: u64, ch: u16) -> u64 {
-    if s == 0 {
-        return 0;
-    }
-    let mut i = 0u64;
-    loop {
-        let addr = s.wrapping_add(i * 2);
-        let c = crate::win64_extended::get::<u16>(addr).unwrap_or(0);
-        if c == ch {
-            return addr;
-        }
-        if c == 0 {
-            return 0;
-        }
-        i += 1;
-    }
-}
-fn msvcrt_feof(stream: u64) -> i32 {
-    if stream == 0 || stream < FILE_FIRST_USER {
-        return 0;
-    }
-    crate::win64_extended::kernel(|_| {
-        CRT_FILES
-            .lock()
-            .get(&stream)
-            .map_or(1, |f| i32::from(f.pos >= f.data.len()))
-    })
-}
-fn msvcrt_vsnwprintf(buf: u64, count: usize, fmt: u64, _va: u64) -> i32 {
-    if buf == 0 || count == 0 || fmt == 0 {
-        return 0;
-    }
-    let mut written = 0usize;
-    while written + 1 < count {
-        let c = crate::win64_extended::get::<u16>(fmt.wrapping_add((written * 2) as u64)).unwrap_or(0);
-        crate::win64_extended::put(buf.wrapping_add((written * 2) as u64), c);
-        if c == 0 {
-            return written as i32;
-        }
-        written += 1;
-    }
-    crate::win64_extended::put(buf.wrapping_add((written * 2) as u64), 0u16);
-    written as i32
-}
-fn msvcrt_fprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
-    let args = [a1, a2, a3, a4];
-    crt_stdio_vfprintf(0, stream, fmt as *const u8, 0, args.as_ptr())
-}
-fn msvcrt_vfprintf(stream: u64, fmt: u64, va: u64) -> i32 {
-    crt_stdio_vfprintf(0, stream, fmt as *const u8, 0, va as *const u64)
-}
-fn msvcrt_fwprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
-    let args = [a1, a2, a3, a4];
-    crt_stdio_vfwprintf(0, stream, fmt as *const u16, 0, args.as_ptr())
-}
-fn msvcrt_bsearch(key: u64, base: u64, num: usize, size: usize, cmp: u64) -> u64 {
-    if key == 0 || base == 0 || num == 0 || size == 0 || cmp == 0 {
-        return 0;
-    }
-    let mut lo = 0usize;
-    let mut hi = num;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let elem = base.wrapping_add((mid * size) as u64);
-        let ord = crate::win64_extended::kernel(|teb| {
-            crate::win64_extended::callback(cmp, [key, elem, 0, 0], teb) as i32
-        });
-        if ord == 0 {
-            return elem;
-        } else if ord < 0 {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    0
-}
-fn msvcrt_printf(fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
-    let args = [a1, a2, a3, a4];
-    crt_stdio_vfprintf(0, 1, fmt as *const u8, 0, args.as_ptr())
-}
-fn msvcrt_sprintf(buf: *mut u8, fmt: *const u8, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
-    let args = [a1, a2, a3, a4];
-    crt_stdio_vsprintf(0, buf, 65536, fmt, 0, args.as_ptr())
-}
-fn msvcrt_vsprintf(buf: *mut u8, fmt: *const u8, va_list: *const u64) -> i32 {
-    crt_stdio_vsprintf(0, buf, 65536, fmt, 0, va_list)
-}
-fn msvcrt_vsprintf_s(buf: *mut u8, count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
-    crt_stdio_vsprintf(0, buf, count, fmt, 0, va_list)
-}
-fn msvcrt_vsnprintf(buf: *mut u8, count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
-    crt_stdio_vsprintf(0, buf, count, fmt, 0, va_list)
-}
-fn msvcrt_vsnprintf_s(buf: *mut u8, size_of_buf: usize, _max_count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
-    crt_stdio_vsprintf(0, buf, size_of_buf, fmt, 0, va_list)
-}
-fn msvcrt_signal(_sig: i32, _handler: u64) -> u64 {
-    0
-}
-fn msvcrt_putenv(_entry: u64) -> i32 {
-    0
-}
-fn msvcrt_c_specific_handler(_rec: u64, _frame: u64, _ctx: u64, _disp: u64) -> u32 {
-    1 // ExceptionContinueSearch
-}
 }
 
 static MSVCRT_MB_CUR_MAX: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(1);
 
 fn resolve_msvcrt_compat_symbol(name: &str) -> Option<u64> {
-    aluminos_win64::win64_crt_exports!(native_address, "ucrtbase", name)
+    let entry = match name {
+        "atexit" => crt_atexit as *const (),
+        "_cexit" => crt_cexit as *const (),
+        "rand" => crt_rand as *const (),
+        "srand" => crt_srand as *const (),
+        "atoi" => crt_atoi as *const (),
+        "strtod" => crt_strtod as *const (),
+        "strtof" => crt_strtof as *const (),
+        "wcstol" => crt_wcstol as *const (),
+        "wcstoul" => crt_wcstoul as *const (),
+        "wprintf" => msvcrt_wprintf as *const (),
+        "scanf" => msvcrt_scanf as *const (),
+        "sscanf" => msvcrt_sscanf as *const (),
+        "vsscanf" => msvcrt_vsscanf as *const (),
+        "__stdio_common_vsscanf" => crt_stdio_vsscanf as *const (),
+        _ => return aluminos_win64::win64_crt_exports!(native_address, "ucrtbase", name),
+    };
+    Some(entry as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variadic_precision_and_short_buffers() {
+        let fmt = b"%.*s:%04d\0";
+        let args = [2, b"abc\0".as_ptr() as u64, 42];
+        let mut b = [0xccu8; 8];
+        assert_eq!(msvcrt_vsnprintf(b.as_mut_ptr(), 6, fmt.as_ptr(), args.as_ptr()), 7);
+        assert_eq!(&b, b"ab:00\0\xcc\xcc");
+        assert_eq!(msvcrt_vsnprintf(ptr::null_mut(), 0, fmt.as_ptr(), args.as_ptr()), 7);
+        let wide: Vec<u16> = "%ls:%d\0".encode_utf16().collect();
+        let name: Vec<u16> = "λ\0".encode_utf16().collect();
+        let args = [name.as_ptr() as u64, 42];
+        let mut w = [0xffffu16; 6];
+        assert_eq!(
+            msvcrt_vsnwprintf(w.as_mut_ptr() as u64, 6, wide.as_ptr() as u64, args.as_ptr() as u64),
+            4
+        );
+        assert_eq!(w, [955, 58, 52, 50, 0, 65535]);
+    }
+
+    #[test]
+    fn scan_respects_assignment_width_and_order() {
+        let mut bytes = [0x55u8; 14];
+        let mut n = 0u32;
+        let mut v = 0u16;
+        let args = [&raw mut v as u64, bytes.as_mut_ptr() as u64, &raw mut n as u64];
+        assert_eq!(
+            msvcrt_vsscanf(
+                b"65535 abcdefghijkl!\0".as_ptr() as u64,
+                b"%hu %12[a-z]%n\0".as_ptr() as u64,
+                args.as_ptr() as u64
+            ),
+            2
+        );
+        assert_eq!((v, n), (65535, 18));
+        assert_eq!(&bytes, b"abcdefghijkl\0\x55");
+        assert_eq!(
+            msvcrt_sscanf(
+                b"2 0\0".as_ptr() as u64,
+                b"%d%d\0".as_ptr() as u64,
+                &raw mut n as u64,
+                &raw mut n as u64,
+                0,
+                0
+            ),
+            2
+        );
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn parse_consumed_units_and_ctype() {
+        let s = c" -0x2ax".as_ptr();
+        let mut end = ptr::null_mut();
+        assert_eq!(crt_strtol(s, &raw mut end, 0), -42);
+        assert_eq!(end, s.wrapping_add(6).cast_mut());
+        assert_eq!(crt_strtod(c"1.25".as_ptr(), ptr::null_mut()), 1.25);
+        assert_eq!(crt_iswctype(65, crt_wctype(b"upper\0".as_ptr())), 1);
+        assert_eq!(crt_iswctype(321, 7), 0);
+        assert_eq!(crt_lroundf(-2.5), -3);
+        assert_eq!(crt_powf(2.0, 3.0), 8.0);
+    }
+
+    #[test]
+    fn bounded_strings_and_multibyte_cursor() {
+        let mut dst = [0xffu8; 6];
+        crt_strncpy(dst.as_mut_ptr(), b"a\0".as_ptr(), 4);
+        assert_eq!(&dst, b"a\0\0\0\xff\xff");
+        crt_strncat(dst.as_mut_ptr(), b"bc".as_ptr(), 2);
+        assert_eq!(crt_strchr(dst.as_ptr(), 0), dst.as_ptr().wrapping_add(3));
+        assert_eq!(crt_strstr(dst.as_ptr(), b"bc\0".as_ptr()), dst.as_ptr().wrapping_add(1));
+        let mut p = dst.as_ptr();
+        let mut wide = [0xffffu16; 4];
+        assert_eq!(crt_mbsrtowcs(wide.as_mut_ptr(), &raw mut p, 2, 0), 2);
+        assert_eq!(p, dst.as_ptr().wrapping_add(2));
+        assert_eq!(crt_mbsrtowcs(wide.as_mut_ptr().wrapping_add(2), &raw mut p, 2, 0), 1);
+        assert_eq!(wide, [97, 98, 99, 0]);
+        assert!(p.is_null());
+    }
 }

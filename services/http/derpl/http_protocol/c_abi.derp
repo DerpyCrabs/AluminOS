@@ -1,0 +1,595 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ LinearVec };
+import std.alloc.str.{ StrBuf };
+import common.{ Reply, Field, fail, ok, yes, send, LIMIT, MISSING };
+import request.{ request, origin, redirect, route };
+import response.{ Stream };
+import handshake.{ key_bytes, upgrade, url_matches, validate, MAX_HEAD, TOO_LARGE };
+import std.core.text.{ slice_find };
+import frames.{ encode };
+import connection.{ Connection };
+import session.{ Manager, Session, Admission, needs_dns };
+import worker.{ Supervisor, Record };
+import engine.{ Engine };
+
+// Handles never wrap or alias across owner types. The sole raw allocation
+// stores the registry, with all accesses scoped to the same mutex. No
+// callback into a device, codec or consumer occurs under this lock.
+linear struct Slot[linear T] { id: usize, item: T }
+impl[linear T] Slot[T] {
+    pub fn dispose(own self) can(T.dispose) {
+        let Slot { id: _, item } = move self;
+        (move item).dispose();
+    }
+}
+linear struct Store[linear T] { slots: LinearVec[Slot[T]] }
+impl[linear T] Store[T] {
+    fn new() -> Store[T] { return Store { slots: LinearVec::[Slot[T]].new() }; }
+    fn dispose(own self) can(Alloc, T.dispose) {
+        let Store { slots } = move self;
+        (move slots).dispose();
+    }
+    fn add(inout self, inout serial: usize, own item: T) -> Reply can(Alloc, T.dispose) {
+        if serial == usize.MAX { (move item).dispose(); return fail(LIMIT); }
+        let id = serial;
+        try self.slots.push_or_dispose(Slot::[T] { id: id, item: move item }) else |e| return fail(LIMIT);
+        serial += 1;
+        return ok(id);
+    }
+    fn index(self, id: usize) -> usize {
+        var lo = 0usize;
+        var hi = self.slots.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.slots.at[mid].id < id { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < self.slots.len() && self.slots.at[lo].id == id { return lo; }
+        return self.slots.len();
+    }
+    fn close(inout self, id: usize) -> bool can(Alloc, T.dispose) {
+        let i = self.index(id);
+        if let Some(slot) = self.slots.remove(i) { (move slot).dispose(); return true; }
+        return false;
+    }
+}
+linear struct Owners {
+    next: usize, key: usize, lease: usize,
+    streams: Store[Stream], sockets: Store[Connection], managers: Store[Manager],
+    workers: Store[Supervisor], engines: Store[Engine],
+}
+impl Owners {
+    fn new() -> Owners {
+        return Owners { next: 1, key: 1, lease: 1, streams: Store::[Stream].new(), sockets: Store::[Connection].new(),
+            managers: Store::[Manager].new(), workers: Store::[Supervisor].new(), engines: Store::[Engine].new() };
+    }
+    fn dispose(own self) can(Alloc) {
+        let Owners { next: _, key: _, lease: _, streams, sockets, managers, workers, engines } = move self;
+        (move streams).dispose();
+        (move sockets).dispose();
+        (move managers).dispose();
+        (move workers).dispose();
+        (move engines).dispose();
+    }
+}
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked(f: inout scoped fn(inout Owners) -> Reply can(Alloc)) -> Reply can(Alloc, LockLevel <= 1) {
+    return STATE.with::[Reply](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[Owners](1usize);
+                if ptr_is_null(ptr as *mut u8) { return fail(LIMIT); }
+                trust(RawPtr) { *ptr = Owners.new(); }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut Owners };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+// Whole-service teardown only, after all handles have been surrendered.
+@export("C")
+pub fn http_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return; }
+            let p = trust(RawPtr) { address as *mut Owners };
+            let owners = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[Owners](p);
+            (move owners).dispose();
+        });
+}
+@export("C")
+pub fn http_close(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            if t.streams.close(id) { return ok(1); }
+            if t.sockets.close(id) { return ok(1); }
+            if t.managers.close(id) { return ok(1); }
+            if t.workers.close(id) { return ok(1); }
+            return yes(t.engines.close(id));
+        });
+}
+@export("C")
+pub fn http_origin(raw: Slice[u8], bare: bool, dst: MutSlice[u8]) -> Reply can(Alloc) { return origin(raw, bare, dst); }
+@export("C")
+pub fn http_request(method: Slice[u8], path: Slice[u8], authority: Slice[u8], fields: Slice[Field], data: Slice[u8], body: Slice[u8], flags: u32, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return request(method, path, authority, fields, data, body, flags, dst);
+}
+@export("C")
+pub fn http_redirect(base: Slice[u8], method: Slice[u8], status: u16, location: Slice[u8], hops: usize, policy: u32, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return redirect(base, method, status, location, hops, policy, dst);
+}
+@export("C")
+pub fn http_ws_key(input: Slice[u8], accept: bool, dst: MutSlice[u8]) -> Reply { return key_bytes(input, accept, dst); }
+@export("C")
+pub fn http_ws_url(url: Slice[u8], host: Slice[u8], name: Slice[u8], authority: Slice[u8], path: Slice[u8], service: u16, secure: bool) -> bool {
+    return url_matches(url, host, name, authority, path, service as usize, secure);
+}
+@export("C")
+pub fn http_ws_request(path: Slice[u8], authority: Slice[u8], origin_value: Slice[u8], with_origin: bool, key: Slice[u8], lengths: Slice[usize], names: Slice[u8], fields: Slice[Field], data: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try upgrade(path, authority, origin_value, with_origin, key, lengths, names, fields, data, inout out) else |e| return fail(e);
+    return send(dst, out.as_slice());
+}
+@export("C")
+pub fn http_ws_upgrade(input: Slice[u8], expected: Slice[u8], lengths: Slice[usize], names: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let n = if input.len() < MAX_HEAD { input.len() } else { MAX_HEAD };
+    if let Some(end) = slice_find(input[..n], "\r\n\r\n") {
+        var protocol = StrBuf.new();
+        defer (move protocol).dispose();
+        try validate(input[..end], expected, names, lengths, true, inout protocol) else |e| return fail(e);
+        var r = send(dst, protocol.as_slice());
+        r.detail = end + 4;
+        r.kind = 101;
+        return r;
+    }
+    if n == MAX_HEAD { return fail(TOO_LARGE); }
+    return ok(0);
+}
+@export("C")
+pub fn http_ws_frame(op: u8, fin: bool, data: Slice[u8], mask: u32, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let bytes = try encode(op, fin, data, mask) else |e| return fail(e);
+    defer (move bytes).dispose();
+    return send(dst, bytes.as_slice());
+}
+@export("C")
+pub fn http_needs_dns(name: Slice[u8], plain_or_proxy: bool) -> bool { return needs_dns(name, plain_or_proxy); }
+// Standalone flags are HEAD (1), gzip (2), and keep-alive (4). A
+// manager derives all three from its own serialized request instead.
+@export("C")
+pub fn http_stream_new(limit: usize, flags: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            return t.streams.add(inout t.next, Stream.new(limit, flags));
+        });
+}
+@export("C")
+pub fn http_stream_feed(id: usize, input: Slice[u8], tls: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.streams.index(id);
+            if i == t.streams.slots.len() { return fail(MISSING); }
+            return t.streams.slots.at[i].item.feed(input, tls);
+        });
+}
+@export("C")
+pub fn http_stream_info(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.streams.index(id);
+            if i == t.streams.slots.len() { return fail(MISSING); }
+            return t.streams.slots.at[i].item.info(false);
+        });
+}
+@export("C")
+pub fn http_stream_eof(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.streams.index(id);
+            if i == t.streams.slots.len() { return fail(MISSING); }
+            return t.streams.slots.at[i].item.eof();
+        });
+}
+@export("C")
+pub fn http_stream_field(id: usize, index: usize, value: bool, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.streams.index(id);
+            if i == t.streams.slots.len() { return fail(MISSING); }
+            return t.streams.slots.at[i].item.field(index, value, dst);
+        });
+}
+@export("C")
+pub fn http_stream_event(id: usize, index: usize, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.streams.index(id);
+            if i == t.streams.slots.len() { return fail(MISSING); }
+            return t.streams.slots.at[i].item.event(index, dst);
+        });
+}
+@export("C")
+pub fn http_stream_drain(id: usize, used: usize, written: usize, capacity: usize, finished: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.streams.index(id);
+            if i == t.streams.slots.len() { return fail(MISSING); }
+            return t.streams.slots.at[i].item.drain(used, written, capacity, finished);
+        });
+}
+@export("C")
+pub fn http_ws_new(limit: usize, key: Slice[u8], lengths: Slice[usize], names: Slice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let item = try Connection.new(limit, key, lengths, names) else |e| return fail(e);
+            return t.sockets.add(inout t.next, move item);
+        });
+}
+@export("C")
+pub fn http_ws_begin(id: usize, path: Slice[u8], authority: Slice[u8], origin_value: Slice[u8], with_origin: bool, fields: Slice[Field], data: Slice[u8], secure: bool, budget: usize, timeout: usize, now: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.begin(path, authority, origin_value, with_origin, fields, data, secure, budget, timeout, now);
+        });
+}
+@export("C")
+pub fn http_ws_decide(id: usize, allowed: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.decide(allowed);
+        });
+}
+@export("C")
+pub fn http_ws_command(id: usize, op: u8, data: Slice[u8], masks: Slice[u32], now: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.command(op, data, masks, now);
+        });
+}
+@export("C")
+pub fn http_ws_next(id: usize, input: Slice[u8], masks: Slice[u32], now: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.next(input, masks, now);
+        });
+}
+@export("C")
+pub fn http_ws_payload(id: usize, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.payload(dst);
+        });
+}
+@export("C")
+pub fn http_ws_output(id: usize, sent: usize, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.output(sent, dst);
+        });
+}
+@export("C")
+pub fn http_ws_poll(id: usize, now: usize, ack: u32, error: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.poll(now, ack, error);
+        });
+}
+@export("C")
+pub fn http_manager_new(bounded: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            return t.managers.add(inout t.next, Manager.new(bounded));
+        });
+}
+@export("C")
+pub fn http_manager_info(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.info();
+        });
+}
+@export("C")
+pub fn http_manager_start(id: usize, a: Admission, name: Slice[u8], authority: Slice[u8], method: Slice[u8], proxy: Slice[u8], path: Slice[u8], fields: Slice[Field], data: Slice[u8], body: Slice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.start(a, name, authority, method, proxy, path, fields, data, body);
+        });
+}
+@export("C")
+pub fn http_manager_update(id: usize, key: usize, action: u32, now: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.visit(key, |inout s| { return s.update(action, now); });
+        });
+}
+@export("C")
+pub fn http_manager_resolve(id: usize, key: usize, addresses: Slice[u32], now: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.visit(key, |inout s| { return s.resolve(addresses, now); });
+        });
+}
+@export("C")
+pub fn http_manager_proxy(id: usize, key: usize, read: bool, input: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.visit(key, |inout s| { return s.proxy(read, input, dst); });
+        });
+}
+@export("C")
+pub fn http_manager_tick(id: usize, now: usize, fault: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.tick(now, fault);
+        });
+}
+@export("C")
+pub fn http_manager_promote(id: usize, peek: bool, error: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.promote(peek, error);
+        });
+}
+@export("C")
+pub fn http_manager_finish(id: usize, key: usize, error: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.finish(key, error);
+        });
+}
+@export("C")
+pub fn http_manager_shutdown(id: usize, error: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.shutdown(error);
+        });
+}
+@export("C")
+pub fn http_manager_take(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.take();
+        });
+}
+@export("C")
+pub fn http_worker_new(requests: usize, slots: usize, budget: usize, bounded: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let item = try Supervisor.new(requests, slots, budget, bounded) else |e| return fail(e);
+            return t.workers.add(inout t.next, move item);
+        });
+}
+@export("C")
+pub fn http_worker_info(id: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.info();
+        });
+}
+@export("C")
+pub fn http_worker_submit(id: usize, mode: u32, token: usize, bytes: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.submit(inout t.key, mode, token, bytes);
+        });
+}
+@export("C")
+pub fn http_worker_take(id: usize, peek: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.take(peek);
+        });
+}
+@export("C")
+pub fn http_worker_pause(id: usize, key: usize, paused: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.pause(key, paused);
+        });
+}
+@export("C")
+pub fn http_worker_allow(id: usize, key: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.allow(key);
+        });
+}
+@export("C")
+pub fn http_worker_control(id: usize, mode: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.control(mode);
+        });
+}
+@export("C")
+pub fn http_worker_publish(id: usize, item: Record) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.publish(item);
+        });
+}
+@export("C")
+pub fn http_worker_finish(id: usize, key: usize, kind: u32, token: usize, ack: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.finish(key, kind, token, ack);
+        });
+}
+@export("C")
+pub fn http_worker_close(id: usize, mode: u32, survivors: Slice[usize]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.close(mode, survivors);
+        });
+}
+@export("C")
+pub fn http_worker_deliver(id: usize, dst: MutSlice[Record]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.deliver(inout t.lease, dst);
+        });
+}
+@export("C")
+pub fn http_worker_ack(id: usize, slot: usize, serial: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.workers.index(id);
+            if i == t.workers.slots.len() { return fail(MISSING); }
+            return t.workers.slots.at[i].item.acknowledge(slot, serial);
+        });
+}
+@export("C")
+pub fn http_engine_new() -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            return t.engines.add(inout t.next, Engine.new());
+        });
+}
+@export("C")
+pub fn http_engine_inspect(id: usize, mode: u32, key: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.engines.index(id);
+            if i == t.engines.slots.len() { return fail(MISSING); }
+            return t.engines.slots.at[i].item.inspect(mode, key);
+        });
+}
+@export("C")
+pub fn http_engine_ready(id: usize, now: usize, poll: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.engines.index(id);
+            if i == t.engines.slots.len() { return fail(MISSING); }
+            return t.engines.slots.at[i].item.ready(now, poll);
+        });
+}
+@export("C")
+pub fn http_engine_accept(id: usize, key: usize, request_id: usize, streamed: bool, rejection: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.engines.index(id);
+            if i == t.engines.slots.len() { return fail(MISSING); }
+            return t.engines.slots.at[i].item.accept(key, request_id, streamed, rejection);
+        });
+}
+@export("C")
+pub fn http_engine_enqueue(id: usize, item: Record) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.engines.index(id);
+            if i == t.engines.slots.len() { return fail(MISSING); }
+            return t.engines.slots.at[i].item.enqueue(item);
+        });
+}
+@export("C")
+pub fn http_engine_cancel(id: usize, key: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.engines.index(id);
+            if i == t.engines.slots.len() { return fail(MISSING); }
+            return t.engines.slots.at[i].item.cancel(key);
+        });
+}
+@export("C")
+pub fn http_engine_flush(id: usize, worker: usize, budget: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.engines.index(id);
+            if i == t.engines.slots.len() { return fail(MISSING); }
+            let j = t.workers.index(worker);
+            if j == t.workers.slots.len() { return fail(MISSING); }
+            return t.engines.slots.at[i].item.flush(inout t.workers.slots.at[j].item, budget);
+        });
+}
+
+@export("C")
+pub fn http_manager_wake(id: usize, now: usize, network: usize, readiness: Slice[u32]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.wake(now, network, readiness);
+        });
+}
+// Bind a fresh parser to a session before any response data. On release
+// callers close the stream, except when recycle consumes it successfully.
+@export("C")
+pub fn http_manager_stream(id: usize, key: usize, limit: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            let flags = t.managers.slots.at[i].item.stream_flags(key);
+            if flags == 0 { return fail(MISSING); }
+            let r = t.streams.add(inout t.next, Stream.new(limit, flags));
+            if r.error != 0 { return r; }
+            if t.managers.slots.at[i].item.bind(key, r.value) { return r; }
+            let _ = t.streams.close(r.value);
+            return fail(MISSING);
+        });
+}
+@export("C")
+pub fn http_manager_recycle(id: usize, key: usize, stream: usize, partition: usize, token: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            let j = t.streams.index(stream);
+            if i == t.managers.slots.len() || j == t.streams.slots.len() { return fail(MISSING); }
+            let info = t.streams.slots.at[j].item.info(false);
+            if (info.kind & 2) == 0 { return ok(0); }
+            let r = t.managers.slots.at[i].item.recycle(key, stream, partition, token);
+            if r.value == 1 { let _ = t.streams.close(stream); }
+            return r;
+        });
+}
+@export("C")
+pub fn http_manager_checkout(id: usize, key: usize, partition: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.checkout(key, partition);
+        });
+}
+@export("C")
+pub fn http_manager_active(id: usize, index: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.active(index);
+        });
+}
+@export("C")
+pub fn http_ws_wake(id: usize, now: usize, mask: u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.sockets.index(id);
+            if i == t.sockets.slots.len() { return fail(MISSING); }
+            return t.sockets.slots.at[i].item.wake(now, mask);
+        });
+}
+@export("C")
+pub fn http_manager_io(id: usize, key: usize, accepted: usize, state: u32, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            if i == t.managers.slots.len() { return fail(MISSING); }
+            return t.managers.slots.at[i].item.visit(key, |inout s| { return s.io(accepted, state, dst); });
+        });
+}
+// Session input goes through this entry so an authenticated prefix
+// prevents replay before framing, including on an incomplete TLS record.
+@export("C")
+pub fn http_manager_feed(id: usize, key: usize, stream: usize, input: Slice[u8], tls: u32, now: usize) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(|inout t| {
+            let i = t.managers.index(id);
+            let j = t.streams.index(stream);
+            if i == t.managers.slots.len() || j == t.streams.slots.len() { return fail(MISSING); }
+            let r = t.managers.slots.at[i].item.visit(key, |inout s| { return s.incoming(stream, input.len(), now); });
+            if r.error != 0 { return r; }
+            if r.value == 0 { return fail(MISSING); }
+            return t.streams.slots.at[j].item.feed(input, tls);
+        });
+}

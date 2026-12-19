@@ -1,0 +1,7 @@
+import handles.{ HandleTable };
+// DL2001
+fn forge() -> HandleTable {
+    var table = HandleTable.new();
+    table.next = 1;
+    return move table;
+}

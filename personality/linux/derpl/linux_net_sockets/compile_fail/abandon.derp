@@ -1,0 +1,3 @@
+import socket.{ Socket };
+// DL3101
+fn abandon(own socket: Socket) {}

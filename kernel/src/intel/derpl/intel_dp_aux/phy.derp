@@ -1,0 +1,126 @@
+import common.{ Bus, Route, Fault, ON, ADDRESS, RESPONSE, fail, detail, checked, write, update, poll, wait_bits };
+
+fn transaction(io: Bus, ctl: u32, addr: u32, data: u32, cmd: u32) -> Result[u32, Fault]
+ensures(match result { Ok(v) => v <= 255u32, Err(_) => true, }) {
+    let status = ctl +% 8u32;
+    try wait_bits(io, ctl, ON, 0, 1000000);
+    try update(io, status, 0, ON | 32768u32);
+    try write(io, ctl, ON | (cmd << 27u32) | ((data & 255u32) << 16u32) | addr);
+    if cmd != 3u32 { try wait_bits(io, ctl, ON, 0, 1000000); }
+    let response = if cmd == 1u32 { try checked(io, status) } else { try poll(io, status, ON, ON, 1000000) };
+    let expected = if cmd == 3u32 { 4u32 } else { 5u32 };
+    if (response & 32768u32) != 0u32 || (cmd != 1u32 && ((response >> 27u32) & 15u32) != expected) { return Err(detail(RESPONSE, response)); }
+    return Ok((response >> 16u32) & 255u32);
+}
+
+fn message(io: Bus, r: Route, lane: u32, addr: u32, data: u32, cmd: u32) -> Result[u32, Fault]
+ensures(match result { Ok(v) => v <= 255u32 && lane <= 1u32 && addr <= 4095u32, Err(_) => true, }) {
+    if lane > 1u32 || addr > 4095u32 { return Err(fail(ADDRESS)); }
+    let ctl = r.base +% (64u32 + lane * 4u32);
+    let result = transaction(io, ctl, addr, data, cmd);
+    let reset = match result { Ok(_) => !r.display30, Err(_) => true, };
+    if reset {
+        try write(io, ctl, 32768);
+        try wait_bits(io, ctl, 32768, 0, 1000000);
+        try update(io, ctl +% 8u32, 0, ON | 32768u32);
+    }
+    return result;
+}
+
+fn put(io: Bus, r: Route, lane: u32, addr: u32, data: u32, commit: bool) -> Result[(), Fault] {
+    let reply = try message(io, r, lane, addr, data, if commit { 2u32 } else { 1u32 });
+    return Ok(());
+}
+fn adjust(io: Bus, r: Route, lane: u32, addr: u32, mask: u32, bits: u32, commit: bool) -> Result[(), Fault] {
+    let before = try message(io, r, lane, addr, 0, 3);
+    return put(io, r, lane, addr, (before & ~mask) | bits, commit);
+}
+
+pub fn lfps(io: Bus, r: Route) -> Result[(), Fault] {
+    for lane in 0u32..2u32 {
+        try adjust(io, r, lane, 0xc70, 0, 4, true);
+        try adjust(io, r, lane, 0x800, 2, 2, true);
+        try adjust(io, r, lane, 0xa00, 2, 2, true);
+        try adjust(io, r, lane, 0xc70, 0, 1, true);
+    }
+    return Ok(());
+}
+
+pub fn levels(io: Bus, r: Route, swing: u32, emphasis: u32) -> Result[(), Fault] {
+    if swing > 3u32 || emphasis > 3u32 || swing + emphasis > 3u32 { return Err(fail(ADDRESS)); }
+    let i = (4u32 * swing + emphasis) as usize;
+    let c10 = [26u32, 33u32, 38u32, 43u32, 39u32, 45u32, 46u32, 0u32, 46u32, 55u32, 0u32, 0u32, 62u32];
+    let c20 = [20u32, 24u32, 30u32, 34u32, 29u32, 34u32, 38u32, 0u32, 36u32, 40u32, 0u32, 0u32, 48u32];
+    let post10 = [0u32, 6u32, 11u32, 19u32, 0u32, 7u32, 13u32, 0u32, 0u32, 7u32, 0u32, 0u32, 0u32];
+    let post20 = [0u32, 4u32, 9u32, 14u32, 0u32, 5u32, 10u32, 0u32, 0u32, 6u32, 0u32, 0u32, 0u32];
+    let amplitude = if r.edp { c10[i] } else { c20[i] };
+    let post = if r.edp { post10[i] } else { post20[i] };
+    for lane in 0u32..2u32 {
+        if r.edp {
+            try adjust(io, r, lane, 0xc70, 0, 4, true);
+            try adjust(io, r, lane, 0xc23, 224, 128, false);
+            try adjust(io, r, lane, 0xc31, 224, 64, true);
+        }
+        for tx in 0u32..2u32 {
+            let base = 0xd80u32 + (lane ^ tx) * 16u32;
+            try adjust(io, r, lane, base, 63, 0, true);
+            try adjust(io, r, lane, base + 1u32, 63, amplitude, true);
+            try adjust(io, r, lane, base + 2u32, 63, post, true);
+        }
+        if r.edp {
+            try adjust(io, r, lane, 0xd71, 0, 5, true);
+            try adjust(io, r, lane, 0xc70, 0, 1, true);
+        }
+    }
+    if !r.edp { for lane in 0u32..2u32 { try adjust(io, r, lane, 0xd71, 0, 5, true); } }
+    return Ok(());
+}
+
+// Intel intel_cx0_phy.c (MIT), C10 non-SSC and C20 inactive SRAM context.
+fn c10_pll(io: Bus, r: Route, rate: u32) -> Result[(), Fault] {
+    var image = [0xf4u32, 0u32, 0xf8u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0xa0u32, 0u32, 0u32, 0u32, 0x84u32, 0x4fu32, 0xe5u32, 0x23u32];
+    if rate == 6u32 { image[0] = 0xb4u32; image[2] = 0x30u32; image[3] = 1u32; image[12] = 0xc0u32; image[15] = 2u32; }
+    if rate == 10u32 { image[15] = 1u32; }
+    if rate == 30u32 { image[0] = 0x34u32; image[2] = 0x84u32; image[3] = 1u32; image[12] = 0xf0u32; image[17] = 15u32; }
+    for lane in 0u32..2u32 { try adjust(io, r, lane, 0xc70, 0, 4, true); }
+    for i in 0usize..20usize { try put(io, r, 0, 0xc00u32 + (i as u32), image[i], i % 4usize == 0usize); }
+    try put(io, r, 0, 0xc20, 0x21, true);
+    try put(io, r, 0, 0xc30, 0x10, true);
+    for lane in 0u32..2u32 { try adjust(io, r, lane, 0xd02, 3, 0, true); }
+    return adjust(io, r, 0, 0xc70, 0, 3, true);
+}
+
+fn c20_pll(io: Bus, r: Route, rate: u32) -> Result[(), Fault] {
+    let context = (try message(io, r, 0, 0xd00, 0, 3)) & 1u32;
+    let index = if rate == 6u32 { 0u32 } else if rate == 10u32 { 1u32 } else if rate == 20u32 { 2u32 } else { 3u32 };
+    var image = [0xbe88u32, 0x4800u32, 0u32, 0x500u32, 5u32, 0u32, 0u32, 0x108cu32, 0x2108u32, 0xcc9cu32, 0xbfc1u32, 0x4b9au32, 0x3f81u32, 0x2000u32, 1u32, 0x5000u32, 0u32, 0u32];
+    if rate == 6u32 { image[1] = 0x5800u32; image[7] = 0x50a8u32; image[8] = 0x2120u32; image[9] = 0xcd9au32; image[11] = 0x5ab8u32; image[12] = 0x4c34u32; image[15] = 0x6000u32; }
+    if rate == 10u32 { image[7] = 0x308cu32; image[8] = 0x2110u32; }
+    if rate == 30u32 { image[7] = 0x10d2u32; image[9] = 0x8d98u32; image[11] = 0x7166u32; image[12] = 0x5f42u32; image[15] = 0x7800u32; }
+    for i in 0usize..18usize {
+        let start = if i < 3usize { if context != 0u32 { 0xcf2eu32 } else { 0xcf2au32 } }
+        else if i < 7usize { if context != 0u32 { 0xcdaau32 } else { 0xcda5u32 } }
+        else { if context != 0u32 { 0xcb5au32 } else { 0xcb4eu32 } };
+        let offset = if i < 3usize { i } else if i < 7usize { i - 3usize } else { i - 7usize };
+        let addr = start - (offset as u32);
+        try put(io, r, 0, 0xc03, addr >> 8u32, false);
+        try put(io, r, 0, 0xc02, addr, false);
+        try put(io, r, 0, 0xc05, image[i] >> 8u32, false);
+        try put(io, r, 0, 0xc04, image[i], true);
+    }
+    for lane in 0u32..2u32 { try adjust(io, r, lane, 0xd02, 3, 0, true); }
+    for lane in 0u32..2u32 { try adjust(io, r, lane, 0xd00, 0xde, 64u32 | (index << 1u32), true); }
+    for lane in 0u32..2u32 { try adjust(io, r, lane, 0xd00, 1, context ^ 1u32, true); }
+    return Ok(());
+}
+
+pub fn program(io: Bus, r: Route, rate: u32) -> Result[(), Fault] {
+    if r.edp { try c10_pll(io, r, rate); } else { try c20_pll(io, r, rate); }
+    for lane in 0u32..2u32 {
+        if r.edp { try adjust(io, r, lane, 0xc70, 0, 4, true); }
+        try adjust(io, r, lane, 0x402, 64, 0, true);
+        try adjust(io, r, lane, 0x602, 64, 0, true);
+        if r.edp { try adjust(io, r, lane, 0xc70, 0, 1, true); }
+    }
+    return Ok(());
+}

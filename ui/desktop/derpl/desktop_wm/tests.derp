@@ -1,0 +1,482 @@
+import c_abi.{ dwm_client, dwm_copy, dwm_first_view, dwm_new_view };
+import c_abi.{ dwm_add, dwm_app, dwm_batch, dwm_begin_close, dwm_begin_move, dwm_body, dwm_browser, dwm_cancel };
+import c_abi.{ dwm_child, dwm_composed, dwm_cpu_damage, dwm_create, dwm_cursor, dwm_decorate, dwm_destroy };
+import c_abi.{ dwm_detach, dwm_edge, dwm_finish_close, dwm_focus, dwm_frozen, dwm_fullscreen, dwm_handoff };
+import c_abi.{ dwm_hit, dwm_hover, dwm_input, dwm_label, dwm_layer, dwm_maximize, dwm_measure, dwm_merge };
+import c_abi.{ dwm_minimize, dwm_monitor, dwm_move_focused, dwm_nearest, dwm_occluded, dwm_open_popup };
+import c_abi.{ dwm_opening, dwm_outputs, dwm_popup, dwm_popup_height, dwm_popup_hit, dwm_proof };
+import c_abi.{ dwm_publish_popup, dwm_ready_popup, dwm_regions, dwm_register, dwm_remove, dwm_reopen };
+import c_abi.{ dwm_request, dwm_resizable, dwm_resolve, dwm_restore_switch_order, dwm_route, dwm_rule, dwm_scale };
+import c_abi.{ dwm_scanout, dwm_select, dwm_set_bounds, dwm_shell, dwm_show_desktop, dwm_snap, dwm_snapshot };
+import c_abi.{ dwm_stack, dwm_summary, dwm_switch, dwm_tab, dwm_tile, dwm_transient, dwm_window, dwm_workspace };
+import geometry.{ Rect, point, rect, zero };
+import launch.{ Bytes, Command, Query };
+import pointer.{ Input };
+import presentation.{ Slot };
+import state.{ Candidate, Control, Layer, Place, Route, Surface };
+
+fn first() -> Place { return Place { output: 0, slot: 1 }; }
+fn image(w: u32, h: u32) -> Surface { return Surface { token: 1, width: w, height: h, ..default }; }
+
+@test
+fn pool_and_stack() can(Alloc, Panic, LockLevel <= 1) {
+    let a = dwm_create(500, 400, 1);
+    let b = dwm_create(100, 100, 1);
+    assert(a != 0 && b != 0 && a != b);
+    let r = rect(10, 10, 90, 90);
+    let x = dwm_add(a, r, 255);
+    let y = dwm_add(a, r, 255);
+    assert_eq(dwm_summary(a).focused, 0u64);
+    assert(dwm_focus(a, x));
+    assert_eq(dwm_stack(a, 0).id, y);
+    assert(dwm_remove(a, x));
+    assert_eq(dwm_summary(a).focused, y);
+    assert_eq(dwm_summary(b).windows, 0usize);
+    assert(dwm_destroy(a));
+    assert(!dwm_destroy(a));
+    assert(dwm_destroy(b));
+    let c = dwm_create(200, 150, 1);
+    assert(c != a && c != b);
+    assert_eq(dwm_add(a, r, 255), 0u64);
+    assert(dwm_destroy(c));
+}
+
+@test
+fn outputs_and_restore() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(800, 300, 1);
+    defer { assert(dwm_destroy(d)); }
+    let list = [rect(0, 0, 400, 240), rect(400, 60, 400, 240)];
+    assert(dwm_outputs(d, trust(RawPtr) { raw_ptr(list[0]) }, 2, false));
+    assert_eq(dwm_monitor(d, rect(350, 100, 100, 100)), 0usize);
+    assert_eq(dwm_monitor(d, rect(351, 100, 100, 100)), 1usize);
+    assert_eq(dwm_nearest(d, point(i32.MIN, i32.MIN)).output, 0usize);
+    assert_eq(dwm_nearest(d, point(5, 299)).point.y, 239i32);
+    let original = rect(420, 80, 150, 100);
+    let w = dwm_add(d, original, 255);
+    assert(dwm_fullscreen(d, w, true));
+    assert(dwm_fullscreen(d, w, true));
+    assert(dwm_window(d, w).body.same(list[1]));
+    assert(!dwm_set_bounds(d, w, original));
+    assert(dwm_fullscreen(d, w, false));
+    assert(dwm_window(d, w).bounds.same(original));
+}
+
+@test
+fn shared_restore_and_hidden_groups() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(480, 360, 1);
+    defer { assert(dwm_destroy(d)); }
+    let b = rect(20, 30, 200, 160);
+    let a = dwm_add(d, b, 255);
+    let c = dwm_add(d, b, 255);
+    let m = dwm_add(d, b, 255);
+    assert(dwm_resizable(d, a, true));
+    assert(dwm_resizable(d, c, true));
+    assert(dwm_merge(d, c, a));
+    assert(dwm_maximize(d, c, true));
+    assert(dwm_select(d, a));
+    assert(dwm_window(d, a).maximized);
+    assert(dwm_maximize(d, a, false));
+    assert(dwm_window(d, a).bounds.same(b));
+    assert(dwm_minimize(d, m));
+    assert(dwm_show_desktop(d, 0));
+    assert(!dwm_window(d, a).visible);
+    assert(dwm_show_desktop(d, 0));
+    assert(dwm_window(d, a).visible && !dwm_window(d, m).visible);
+    let dest = Place { output: 0, slot: 3 };
+    assert(dwm_move_focused(d, dest));
+    assert(dwm_detach(d, a));
+    assert_eq(dwm_window(d, c).space, 3u8);
+    assert(dwm_window(d, c).bounds.same(b));
+}
+
+@test
+fn thirds_occupancy() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(480, 360, 1);
+    defer { assert(dwm_destroy(d)); }
+    assert(dwm_opening(d, first(), 2));
+    let b = rect(20, 30, 200, 160);
+    let _ = dwm_add(d, b, 255);
+    let _ = dwm_add(d, b, 255);
+    let c = dwm_add(d, b, 255);
+    let e = dwm_add(d, b, 255);
+    assert_eq(dwm_tab(d, e, 0), c);
+    assert_eq(dwm_tab(d, c, 1), e);
+    assert_eq(dwm_window(d, e).third, 2u32);
+    assert(dwm_window(d, e).bounds.same(rect(8, 221, 464, 99)));
+    let area = rect(0, 0, 512, 352);
+    assert_eq(dwm_edge(area, point(510, 100)), 3u32);
+    assert(dwm_tile(area, 3, 8).bounds.same(rect(260, 8, 244, 336)));
+}
+
+@test
+fn popup_serial_and_parent() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(800, 600, 1);
+    defer { assert(dwm_destroy(d)); }
+    let w = dwm_add(d, rect(600, 400, 190, 180), 255);
+    assert(dwm_open_popup(d, 20, 1, w, rect(180, 150, 0, 0), 200, 160, 1, true));
+    assert(dwm_popup(d, 20).bounds.same(rect(580, 390, 200, 160)));
+    assert(!dwm_publish_popup(d, 20, 1, image(200, 160), trust(RawPtr) { 0usize as *Rect }, 0));
+    assert(dwm_ready_popup(d, 20));
+    assert(dwm_publish_popup(d, 20, 1, image(200, 160), trust(RawPtr) { 0usize as *Rect }, 0));
+    assert(dwm_popup_height(d, 20, 60));
+    assert_eq(dwm_popup_hit(d, point(600, 410)), 20u64);
+    assert(dwm_publish_popup(d, 20, 2, image(200, 60), trust(RawPtr) { 0usize as *Rect }, 0));
+    assert_eq(dwm_popup_hit(d, point(600, 410)), 0u64);
+    assert(dwm_remove(d, w));
+    assert_eq(dwm_summary(d).popups, 0usize);
+}
+
+@test
+fn close_tokens_and_switch_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(640, 480, 3);
+    defer { assert(dwm_destroy(d)); }
+    let b = rect(40, 60, 400, 300);
+    for i in 0usize..3usize {
+        assert(dwm_register(d, 0, b, 255, 0, 0) != 0);
+    }
+    let a = dwm_app(d, 1);
+    let c = dwm_app(d, 2);
+    let e = dwm_app(d, 3);
+    assert(!dwm_switch(d, 16, 1).consumed);
+    assert_eq(dwm_switch(d, 256, 1).focus, c.window);
+    assert_eq(dwm_switch(d, 256, 2).focus, a.window);
+    assert_eq(dwm_switch(d, 257, 1).focus, e.window);
+    assert(dwm_switch(d, 16, 0).consumed);
+    assert_eq(dwm_stack(d, 0).id, a.window);
+    assert_eq(dwm_stack(d, 1).id, c.window);
+    let cancel = dwm_begin_close(d, 2);
+    assert(dwm_finish_close(d, 2, cancel, false));
+    let token = dwm_begin_close(d, 2);
+    assert(!dwm_finish_close(d, 2, cancel, true));
+    assert(dwm_finish_close(d, 2, token, true));
+    assert(dwm_reopen(d, 2) > e.view);
+    assert(dwm_app(d, 2).window != c.window);
+}
+
+fn tick(d: u64, x: i32, y: i32, button: i32) can(Alloc, Panic, LockLevel <= 1) {
+    let events = [Input { kind: 6, value: x }, Input { kind: 7, value: y }, Input { kind: 4, value: button }];
+    assert(dwm_input(d, trust(RawPtr) { raw_ptr(events[0]) }, if button < 0 { 2usize } else { 3usize }));
+}
+
+@test
+fn client_decorated_resize_preserves_the_full_content_area() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(800, 600, 1);
+    defer { assert(dwm_destroy(d)); }
+    let original = rect(0, 0, 160, 96);
+    let w = dwm_add(d, original, 255);
+    assert(dwm_client(d, w, true));
+    tick(d, 154, 90, 1);
+    assert(!dwm_summary(d).resizing);
+    tick(d, 154, 90, 0);
+    assert(dwm_resizable(d, w, true));
+    tick(d, 70, 10, 1);
+    tick(d, 90, 30, 0);
+    assert(dwm_window(d, w).bounds.same(original));
+    tick(d, 154, 90, 1);
+    assert(dwm_summary(d).resizing);
+    tick(d, 250, 154, 0);
+    assert(dwm_window(d, w).body.same(rect(0, 0, 256, 160)));
+    assert(!dwm_summary(d).resizing);
+}
+
+@test
+fn pointer_resize_snap_and_cancel() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(800, 600, 1);
+    defer { assert(dwm_destroy(d)); }
+    let original = rect(100, 50, 180, 120);
+    let w = dwm_add(d, original, 255);
+    assert(dwm_resizable(d, w, true));
+    tick(d, 278, 168, 1);
+    assert(dwm_summary(d).resizing);
+    tick(d, 20, 20, -1);
+    assert(dwm_window(d, w).bounds.same(rect(100, 50, 64, 64)));
+    assert(dwm_cancel(d));
+    assert(dwm_window(d, w).bounds.same(original));
+    tick(d, 110, 60, 0);
+    tick(d, 110, 60, 1);
+    tick(d, 799, 599, -1);
+    assert(dwm_window(d, w).bounds.same(rect(620, 480, 180, 120)));
+    tick(d, 0, 200, -1);
+    assert(dwm_snap(d));
+    let up = [Input { kind: 4, value: 0 }];
+    assert(dwm_input(d, trust(RawPtr) { raw_ptr(up[0]) }, 1));
+    assert(dwm_window(d, w).bounds.same(rect(8, 8, 388, 552)));
+    tick(d, 40, 120, 1);
+    assert(dwm_begin_move(d, w));
+    assert(!dwm_begin_move(d, w));
+    tick(d, 70, 150, 0);
+    assert(dwm_window(d, w).bounds.same(rect(38, 38, 388, 552)));
+}
+
+fn bytes(s: Slice[u8]) -> Bytes { return Bytes { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() }; }
+fn none() -> Bytes { return Bytes { ptr: trust(RawPtr) { 0usize as *u8 }, len: 0 }; }
+fn no_rects() -> *Rect { return trust(RawPtr) { 0usize as *Rect }; }
+fn rule(slot: u8) -> Route { return Route { to: Place { output: 0, slot: slot }, zone: 2, ..default }; }
+
+@test
+fn route_specificity_and_atomic_batch() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(800, 600, 1);
+    defer { assert(dwm_destroy(d)); }
+    let w = dwm_add(d, rect(10, 30, 120, 100), 255);
+    var q = Query { source: first(), app: bytes("media"), path: none(), media: none() };
+    assert(dwm_rule(d, q, rule(1)));
+    q.path = bytes("docs");
+    q.media = bytes("pdf");
+    assert(dwm_rule(d, q, rule(2)));
+    q.path = bytes("docs-old/a.pdf");
+    assert_eq(dwm_resolve(d, q).to.slot, 1u8);
+    q.path = bytes("docs/../a.pdf");
+    assert_eq(dwm_resolve(d, q).to.slot, 0u8);
+    q.path = bytes("docs/manuals/a.pdf");
+    let route = dwm_resolve(d, q);
+    assert_eq(route.to.slot, 2u8);
+    assert(dwm_route(d, w, route));
+    assert(dwm_window(d, w).bounds.same(rect(8, 8, 388, 552)));
+    var c = Command { kind: 0, id: w, other: 0, place: first(), value: 0, text: bytes("  Work  ") };
+    var ops = [c, c];
+    ops[1].kind = 1;
+    ops[1].text = bytes("bad/wall.png");
+    assert_eq(dwm_batch(d, 1, 1, 1, trust(RawPtr) { raw_ptr(ops[0]) }, 2), 0u64);
+    assert_eq(dwm_label(d, first(), false, trust(RawPtr) { 0usize as *mut u8 }, 0), 0usize);
+    ops[1].text = bytes("~/wall.PnG");
+    assert_eq(dwm_batch(d, 1, 1, 1, trust(RawPtr) { raw_ptr(ops[0]) }, 2), 2u64);
+    assert_eq(dwm_label(d, first(), false, trust(RawPtr) { 0usize as *mut u8 }, 0), 4usize);
+    q.app = bytes("browser.desktop");
+    q.path = none();
+    q.media = none();
+    assert(dwm_rule(d, q, rule(1)));
+    q.app = bytes(".desktop");
+    assert(!dwm_rule(d, q, rule(2)));
+}
+
+@test
+fn chrome_tabs_and_browser_publication() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(600, 400, 1);
+    defer { assert(dwm_destroy(d)); }
+    let b = rect(40, 40, 300, 200);
+    let w = dwm_add(d, b, 255);
+    let c = dwm_add(d, b, 255);
+    let controls = [Control { action: 104, bounds: rect(50, 6, 40, 24) }];
+    assert(dwm_request(d, w, 7, 9, b));
+    assert(!dwm_decorate(d, w, 7, 8, image(300, 200), trust(RawPtr) { raw_ptr(controls[0]) }, 1));
+    assert(dwm_decorate(d, w, 7, 9, image(300, 200), trust(RawPtr) { raw_ptr(controls[0]) }, 1));
+    assert(dwm_focus(d, w));
+    assert_eq(dwm_hit(d, point(40, 40)).window, c);
+    assert_eq(dwm_hit(d, point(100, 50)).action, 104u64);
+    tick(d, 100, 50, 1);
+    assert_eq(dwm_summary(d).capture, 0u64);
+    tick(d, 100, 50, 0);
+    assert(dwm_body(d, c, image(40, 40), 4, 0, 0, no_rects(), 0));
+    assert(dwm_merge(d, c, w));
+    assert_eq(dwm_window(d, c).held, w);
+    assert(dwm_decorate(d, c, 8, 1, image(300, 200), trust(RawPtr) { raw_ptr(controls[0]) }, 1));
+    assert_eq(dwm_window(d, c).held, w);
+    let pane = Layer { key: 4, image: image(80, 40), bounds: rect(20, 30, 80, 40) };
+    let panes = [pane, pane];
+    assert(!dwm_browser(d, c, 3, 7, image(300, 168), trust(RawPtr) { raw_ptr(panes[0]) }, 2, no_rects(), 0));
+    assert(dwm_browser(d, c, 3, 7, image(300, 168), trust(RawPtr) { raw_ptr(panes[0]) }, 1, no_rects(), 0));
+    assert_eq(dwm_window(d, c).held, 0u64);
+    assert_eq(dwm_layer(d, c, true, 0).key, 4u64);
+    assert(!dwm_browser(d, c, 2, 8, image(300, 168), trust(RawPtr) { raw_ptr(panes[0]) }, 1, no_rects(), 0));
+    assert_eq(dwm_window(d, c).configure, 7u64);
+}
+
+@test
+fn shell_capture_and_hover() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(640, 480, 1);
+    defer { assert(dwm_destroy(d)); }
+    let w = dwm_add(d, rect(40, 40, 300, 200), 255);
+    let bar = rect(0, 448, 640, 32);
+    let buttons = [Control { action: 65538, bounds: bar }];
+    let areas = [bar, rect(10, 450, 50, 30)];
+    assert(dwm_shell(d, rect(0, 0, 640, 480), image(640, 480), trust(RawPtr) { raw_ptr(areas[0]) }, 2, trust(RawPtr) { raw_ptr(buttons[0]) }, 1, no_rects(), 0));
+    assert(dwm_measure(d, no_rects(), 0));
+    assert(dwm_hit(d, point(5, 460)).shell);
+    assert_eq(dwm_regions(d, 0, 5, trust(RawPtr) { 0usize as *mut Rect }, 0), 1usize);
+    tick(d, 50, 50, 1);
+    tick(d, 5, 460, -1);
+    assert(!dwm_hover(d, 42));
+    assert_eq(dwm_summary(d).deadline, 1800000042u64);
+    assert(dwm_hover(d, 1800000042));
+    assert(dwm_snap(d));
+    tick(d, 5, 460, 0);
+    assert_eq(dwm_window(d, w).space, 2u8);
+    assert(dwm_window(d, w).visible);
+}
+
+@test
+fn occlusion_and_proof() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(8, 40, 1);
+    defer { assert(dwm_destroy(d)); }
+    let w = dwm_add(d, rect(0, 0, 8, 40), 255);
+    let other = dwm_add(d, rect(0, 0, 8, 40), 255);
+    assert(dwm_occluded(d, w));
+    assert(dwm_composed(d));
+    var src = image(8, 8);
+    src.stride = 32;
+    assert(dwm_body(d, w, src, 1, 0, 0, no_rects(), 0));
+    assert_eq(dwm_summary(d).damage, 0usize);
+    assert(dwm_remove(d, other));
+    var pixels = [255u8; 1280];
+    pixels[1024] = 1;
+    let input = Bytes { ptr: trust(RawPtr) { raw_ptr(pixels[1024]) }, len: 256 };
+    let output = Bytes { ptr: trust(RawPtr) { raw_ptr(pixels[0]) }, len: 1280 };
+    var frame = image(8, 40);
+    frame.stride = 32;
+    let p = dwm_proof(d, w, 1, input, frame, output);
+    assert_eq(p.samples, 64u32);
+    assert_eq(p.source, p.output);
+    assert(p.nonuniform);
+    frame.bgra = true;
+    assert(dwm_proof(d, w, 1, input, frame, output).output != p.source);
+    let clips = [rect(0, 32, 8, 8)];
+    assert(dwm_transient(d, src, point(0, 0), clips[0], trust(RawPtr) { raw_ptr(clips[0]) }, 1));
+    assert_eq(dwm_proof(d, w, 1, input, frame, output).samples, 0u32);
+}
+
+@test
+fn irreversible_close() can(Panic) {
+    let a = dwm_handoff(Slot { ..default }, 0, 3, 40);
+    let b = dwm_handoff(a.slot, 0, 2, 20);
+    assert(!b.accepted && b.frame == 20);
+    let c = dwm_handoff(b.slot, 0, 4, 50);
+    assert(c.returned && c.frame == 40);
+    let closed = dwm_handoff(c.slot, 2, 0, 0);
+    assert(closed.returned && closed.frame == 50);
+    assert(!dwm_handoff(closed.slot, 0, 5, 60).accepted);
+}
+
+@test
+fn dynamic_windows_and_atomic_restore() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(640, 480, 1);
+    defer { assert(dwm_destroy(d)); }
+    for i in 0usize..300usize {
+        assert(dwm_add(d, rect(0, 0, 100, 80), 255) != 0);
+    }
+    let order = [Candidate { app: 0, window: 1 }, Candidate { app: 0, window: 300 }];
+    assert_eq(dwm_restore_switch_order(d, trust(RawPtr) { raw_ptr(order[0]) }, 2, 301), -1i32);
+    assert_eq(dwm_stack(d, 0).id, 1u64);
+    assert_eq(dwm_stack(d, 299).id, 300u64);
+    assert_eq(dwm_restore_switch_order(d, trust(RawPtr) { raw_ptr(order[0]) }, 2, 1), 1i32);
+    assert_eq(dwm_stack(d, 0).id, 300u64);
+    assert_eq(dwm_stack(d, 299).id, 1u64);
+    for i in 1u64..301u64 {
+        assert(dwm_remove(d, i));
+    }
+    assert_eq(dwm_summary(d).windows, 0usize);
+}
+
+@test
+fn retained_source_after_close() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(600, 400, 1);
+    defer { assert(dwm_destroy(d)); }
+    let b = rect(50, 50, 300, 200);
+    let w = dwm_add(d, b, 255);
+    let other = dwm_add(d, b, 255);
+    let controls = trust(RawPtr) { 0usize as *Control };
+    assert(dwm_decorate(d, w, 5, 1, image(300, 200), controls, 0));
+    var surface = image(300, 168);
+    surface.token = 99;
+    assert(dwm_body(d, w, surface, 7, 0, 0, no_rects(), 0));
+    assert(dwm_merge(d, other, w));
+    assert(dwm_remove(d, w));
+    assert_eq(dwm_frozen(d, other, 1).image.token, 99u64);
+    assert(dwm_decorate(d, other, 6, 2, image(300, 200), controls, 0));
+    assert_eq(dwm_window(d, other).frozen, 0usize);
+}
+
+@test
+fn cpu_tiles_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(64, 96, 1);
+    defer { assert(dwm_destroy(d)); }
+    let w = dwm_add(d, rect(0, 0, 64, 96), 255);
+    var s = image(64, 64);
+    s.stride = 256;
+    let old = [0u8; 16384];
+    var change = [0u8; 16384];
+    change[0] = 255;
+    change[8192] = 255;
+    let previous = Bytes { ptr: trust(RawPtr) { raw_ptr(old[0]) }, len: 16384 };
+    let current = Bytes { ptr: trust(RawPtr) { raw_ptr(change[0]) }, len: 16384 };
+    var parts = [zero(); 2];
+    let ptr = trust(RawPtr) { (raw_ptr(parts[0]) as usize) as *mut Rect };
+    assert_eq(dwm_cpu_damage(s, previous, s, current, ptr, 2), 1usize);
+    assert(parts[0].same(rect(0, 0, 32, 64)));
+    assert(dwm_body(d, w, s, 3, 0, 0, no_rects(), 0));
+    assert(dwm_composed(d));
+    var dst = [0u8; 16384];
+    let saved = trust(RawPtr) { (raw_ptr(dst[0]) as usize) as *mut u8 };
+    assert_eq(dwm_snapshot(d, w, 1, 2, current, saved, 16384), 16384usize);
+    assert_eq(dst[8192], 255u8);
+    assert_eq(dwm_window(d, w).image.token, 2u64);
+    assert_eq(dwm_summary(d).damage, 0usize);
+}
+
+@test
+fn gpu_damage_continuity_and_children() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(640, 480, 1);
+    defer { assert(dwm_destroy(d)); }
+    let w = dwm_add(d, rect(40, 40, 300, 200), 255);
+    var s = image(300, 168);
+    s.gpu = true;
+    let dirty = [rect(-1, -1, 11, 11)];
+    let p = trust(RawPtr) { raw_ptr(dirty[0]) };
+    assert(dwm_body(d, w, s, 1, 0, 9, p, 1));
+    assert(dwm_composed(d));
+    var parts = [zero(); 2];
+    let out = trust(RawPtr) { (raw_ptr(parts[0]) as usize) as *mut Rect };
+    assert(dwm_body(d, w, s, 2, 9, 10, p, 1));
+    assert_eq(dwm_regions(d, 0, 0, out, 2), 1usize);
+    assert(parts[0].same(rect(40, 72, 10, 10)));
+    assert(dwm_composed(d));
+    assert(dwm_body(d, w, s, 2, 9, 11, p, 1));
+    assert_eq(dwm_regions(d, 0, 0, out, 2), 1usize);
+    assert(parts[0].same(rect(40, 72, 300, 168)));
+    assert(dwm_composed(d));
+    var child = Layer { key: 7, image: s, bounds: rect(-40, -20, 100, 60) };
+    assert(dwm_child(d, w, child, false, no_rects(), 0));
+    assert_eq(dwm_regions(d, 0, 0, out, 2), 1usize);
+    assert(parts[0].same(rect(40, 72, 60, 40)));
+    child.image = Surface { ..default };
+    assert(dwm_child(d, w, child, false, no_rects(), 0));
+    assert_eq(dwm_window(d, w).children, 0usize);
+    assert(dwm_fullscreen(d, w, true));
+    assert_eq(dwm_scanout(d, rect(0, 0, 640, 480)), w);
+}
+
+@test
+fn monitor_clip_follows_workspace_commit() can(Alloc, Panic, LockLevel <= 1) {
+    let d = dwm_create(640, 480, 1);
+    defer { assert(dwm_destroy(d)); }
+    let both = [rect(0, 0, 320, 480), rect(320, 0, 320, 480)];
+    let all = [rect(0, 0, 640, 480)];
+    assert(dwm_outputs(d, trust(RawPtr) { raw_ptr(both[0]) }, 2, false));
+    assert(dwm_workspace(d, Place { output: 1, slot: 2 }));
+    let w = dwm_add(d, rect(360, 40, 200, 100), 255);
+    assert(dwm_outputs(d, trust(RawPtr) { raw_ptr(all[0]) }, 1, false));
+    assert(!dwm_window(d, w).visible && dwm_window(d, w).shown);
+    assert(dwm_composed(d));
+    assert(dwm_workspace(d, Place { output: 0, slot: 2 }));
+    assert(dwm_window(d, w).visible);
+    assert_eq(dwm_summary(d).damage, 0usize);
+    assert(dwm_scale(d, 150));
+    assert_eq(dwm_window(d, w).body.height, 52u32);
+    assert_eq(dwm_cursor(0, 0), 0xff000000u32);
+    assert_eq(dwm_cursor(1, 2), u32.MAX);
+}
+
+@test
+fn independent_desktops() can(Alloc, Panic, LockLevel <= 1) {
+    let a = dwm_create(600, 400, 1);
+    let b = dwm_create(100, 100, 1);
+    defer { assert(dwm_destroy(b)); }
+    assert(dwm_first_view(a, 91));
+    assert_eq(dwm_new_view(a), 91u64);
+    assert(!dwm_first_view(a, 91));
+    let w = dwm_add(a, rect(20, 20, 300, 180), 255);
+    assert(w != 0 && !dwm_copy(a, a) && dwm_copy(a, b));
+    assert(dwm_remove(a, w) && dwm_destroy(a));
+    assert(!dwm_copy(a, b) && !dwm_copy(b, a));
+    assert_eq(dwm_window(b, w).bounds.width, 300u32);
+    assert_eq(dwm_new_view(b), 92u64);
+}

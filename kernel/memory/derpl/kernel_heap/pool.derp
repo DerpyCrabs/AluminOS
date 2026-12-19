@@ -1,0 +1,171 @@
+import geometry.{ KhImage, ARENA, HOMES, CLASS, LIMIT, PAGE, SLABS, covered, region_ok, overlaps, fits,
+    OK, TAKEN, IMAGE, NOT_READY, INVALID, OVERLAP, CAPACITY, METADATA };
+import bitmap.{ Chunk, BOOT, FIXED, PERMANENT, DEMAND, RETIRED, install, read_chunk };
+
+// Zero-initialize once. The caller retains the byte owners and pairs this
+// header with its exclusive word slice. Only the committed prefix must be
+// preserved when extending the metadata outside the critical section.
+@repr(C)
+pub struct KhState {
+    phase: usize = 0,
+    low: usize = 0,
+    high: usize = 0,
+    pub arena: usize = 0,
+    pub slabs: usize = 0,
+    pub online: usize = 0,
+    pub capacity: usize = 0,
+    pub used: usize = 0,
+    pub cached: usize = 0,
+    pub words: usize = 0,
+    pub regions: usize = 0,
+    pub pending: usize = 0,
+}
+
+pub const READY: usize = 2usize;
+const BUSY: usize = 3usize;
+
+pub linear struct HeapOwner { pub state: KhState, identity: usize }
+pub linear struct Growth { base: usize, bytes: usize, demand: bool }
+
+pub fn empty() -> KhState
+ensures(result.phase == 0usize && result.words == 0usize && result.capacity == 0usize) { return KhState { ..default }; }
+
+pub fn init(inout s: KhState, m: MutSlice[usize], image: KhImage) -> u32
+ensures(result != OK || (s.phase == READY && s.words == FIXED && s.capacity == ARENA && s.used == 0usize &&
+    s.arena == image.arena && s.slabs == image.slabs)) {
+    if s.phase != 0usize { return TAKEN; }
+    s.phase = 1usize;
+    if !covered(image) { return IMAGE; }
+    if m.len() < FIXED { return METADATA; }
+    for i in 0usize..BOOT { m[i] = 0usize; }
+    if install(m, BOOT, image.arena, ARENA, PERMANENT) != FIXED { return METADATA; }
+    s = KhState { phase: READY, low: image.start, high: image.start + image.bytes, arena: image.arena,
+        slabs: image.slabs, capacity: ARENA, words: FIXED, ..default };
+    return OK;
+}
+
+pub fn active(s: KhState) -> bool
+ensures(result == (s.phase == READY)) { return s.phase == READY; }
+
+pub fn enable(inout s: KhState, cpus: usize) -> bool
+ensures(!result || (s.online == cpus && cpus > 0usize && cpus <= HOMES)) {
+    if !active(s) || s.online != 0usize || cpus == 0usize || cpus > HOMES || s.capacity > LIMIT { return false; }
+    s.capacity += cpus * 9usize * CLASS;
+    s.online = cpus;
+    return true;
+}
+
+pub fn enter(inout s: KhState, length: usize) -> Option[HeapOwner]
+requires(s.phase == READY)
+ensures(s.phase == READY || (s.phase == BUSY && s.words >= FIXED && s.words <= length && s.online <= HOMES && s.used <= s.capacity)) {
+    if s.words < FIXED || s.words > length || s.online > HOMES || s.capacity < ARENA ||
+    s.capacity > LIMIT + SLABS || s.used > s.capacity || s.cached > s.capacity - s.used ||
+    s.regions > LIMIT / PAGE || s.pending > s.words || s.low >= s.high ||
+    !covered(KhImage { start: s.low, bytes: s.high - s.low, arena: s.arena, slabs: s.slabs, low: s.low, high: s.high }) { return None; }
+    let h = HeapOwner { state: s, identity: s.low };
+    s.phase = BUSY;
+    return Some(move h);
+}
+
+pub fn leave(inout s: KhState, own owner: HeapOwner)
+ensures(s.phase != BUSY) {
+    let HeapOwner { state, identity } = move owner;
+    if s.phase == BUSY && s.low == identity && state.phase == READY { s = state; }
+    else { s.phase = 1usize; }
+}
+
+pub fn bootstrap(s: KhState, m: Slice[usize]) -> Chunk
+ensures(result.base == 0usize || (result.base == s.arena && result.bytes == ARENA && result.at == BOOT)) {
+    let r = read_chunk(m, FIXED);
+    if r.at != BOOT || r.base != s.arena || r.bytes != ARENA || r.mode != PERMANENT { return Chunk { ..default }; }
+    return r;
+}
+
+pub fn extent(s: KhState, m: Slice[usize], end: usize) -> Chunk
+ensures(result.base == 0usize || (result.base % PAGE == 0usize && result.at < end && result.at >= FIXED && end <= m.len() && result.bytes <= LIMIT &&
+    result.base <= usize.MAX - result.bytes && result.used <= result.bytes)) {
+    let r = read_chunk(m, end);
+    if r.base == 0usize || r.at < FIXED || overlaps(s.low, s.high, r.base, r.base + r.bytes) { return Chunk { ..default }; }
+    return r;
+}
+
+fn publish(inout h: HeapOwner, m: MutSlice[usize], own token: Growth) -> u32
+ensures(result != OK || (h.state.capacity <= LIMIT && h.state.words <= m.len())) {
+    let Growth { base, bytes, demand } = move token;
+    let s = h.state;
+    if !region_ok(base, bytes) { return INVALID; }
+    let end = base + bytes;
+    if overlaps(base, end, s.low, s.high) { return OVERLAP; }
+    var cursor = s.words;
+    while cursor > FIXED decreases(cursor) {
+        let r = extent(s, m[..], cursor);
+        if r.base == 0usize { return METADATA; }
+        if overlaps(base, end, r.base, r.base + r.bytes) { return OVERLAP; }
+        cursor = r.at;
+    }
+    if !fits(s.capacity, bytes) { return CAPACITY; }
+    if s.regions >= LIMIT / PAGE { return METADATA; }
+    let n = install(m, s.words, base, bytes, if demand { DEMAND } else { PERMANENT });
+    if n == 0usize { return METADATA; }
+    h.state.words = n;
+    h.state.regions = s.regions + 1usize;
+    h.state.capacity = s.capacity + bytes;
+    return OK;
+}
+
+pub fn grow(inout s: KhState, m: MutSlice[usize], base: usize, bytes: usize, demand: bool) -> u32
+ensures(result != OK || (bytes > 0usize && base != 0usize && bytes % PAGE == 0usize)) {
+    if !region_ok(base, bytes) { return INVALID; }
+    if !active(s) { return NOT_READY; }
+    let Some(h0) = enter(inout s, m.len()) else { return METADATA; };
+    var h = move h0;
+    let code = publish(inout h, m, Growth { base: base, bytes: bytes, demand: demand });
+    leave(inout s, move h);
+    return code;
+}
+
+// Detach under exclusion. Hand one backing address at a time to the caller
+// for destruction after unlock. No client bytes move when compacting metadata.
+fn remove(inout h: HeapOwner, m: MutSlice[usize]) -> usize
+ensures(result == 0usize || (result % PAGE == 0usize && h.state.words >= FIXED)) {
+    let s = h.state;
+    if s.words > m.len() || s.pending == 0usize { return 0usize; }
+    var end = s.words;
+    while end > FIXED invariant(end <= s.words) decreases(end) {
+        let r = extent(s, m[..], end);
+        if r.base == 0usize { return 0usize; }
+        if r.mode == RETIRED {
+            let n = end - r.at;
+            var cursor = s.words;
+            while cursor > end invariant(cursor <= s.words) decreases(cursor) {
+                let at = m[cursor - 1usize];
+                if at < end || at >= cursor { return 0usize; }
+                m[cursor - 1usize] = at - n;
+                cursor = at;
+            }
+            for i in end..s.words { m[i - n] = m[i]; }
+            h.state.words = s.words - n;
+            h.state.pending -= 1usize;
+            return r.base;
+        }
+        end = r.at;
+    }
+    return 0usize;
+}
+
+pub fn retire(inout s: KhState, m: MutSlice[usize]) -> usize
+ensures(result % PAGE == 0usize) {
+    if !active(s) { return 0usize; }
+    let Some(h0) = enter(inout s, m.len()) else { return 0usize; };
+    var h = move h0;
+    let base = remove(inout h, m);
+    leave(inout s, move h);
+    return base;
+}
+
+pub fn close(inout s: KhState) -> bool
+ensures(!result || (s.phase == 0usize && s.capacity == 0usize)) {
+    if s.phase == BUSY || s.used != 0usize || s.pending != 0usize { return false; }
+    s = KhState { ..default };
+    return true;
+}

@@ -1,0 +1,77 @@
+import common.{ OK, SIZE, INDEX, CYCLE, INDIRECT, ORDER, CHAIN, FULL, power, get, put };
+import memory.{ Memory, range };
+
+@repr(C)
+pub struct HvDesc {
+    pub addr: u64 = 0u64, pub length: u32 = 0u32, pub flags: u16 = 0u16, pub next: u16 = 0u16,
+}
+
+@repr(C)
+pub struct HvChain { pub status: u32 = OK, pub readable: usize = 0usize, pub writable: usize = 0usize }
+
+pub fn valid(n: usize) -> bool
+ensures(result == (n > 0usize && n <= 32768usize && (n & (n - 1usize)) == 0usize)) {
+    return n <= 32768usize && power(n as u64);
+}
+
+pub fn decode(bytes: Slice[u8]) -> HvDesc {
+    return HvDesc { addr: get(bytes, 0usize, 8usize), length: (get(bytes, 8usize, 4usize) & 0xffffffffu64) as u32,
+        flags: (get(bytes, 12usize, 2usize) & 65535u64) as u16, next: (get(bytes, 14usize, 2usize) & 65535u64) as u16 };
+}
+
+pub fn writable(d: HvDesc) -> bool
+ensures(result == ((d.flags & 2u16) != 0u16)) { return (d.flags & 2u16) != 0u16; }
+
+pub fn visit(seen: MutSlice[u64], i: usize, n: usize, d: HvDesc) -> u32
+ensures(result != OK || (i < n && (d.flags & 4u16) == 0u16)) {
+    let pos = i >> 6usize;
+    if i >= n || pos >= seen.len() { return INDEX; }
+    let bit = 1u64 << ((i as u64) & 63u64);
+    if (seen[pos] & bit) != 0u64 { return CYCLE; }
+    seen[pos] |= bit;
+    if (d.flags & 4u16) != 0u16 { return INDIRECT; }
+    return OK;
+}
+
+// The output contains indices in chain order; readable entries come first.
+pub fn walk(m: Memory, table: Slice[HvDesc], head: u16, out: MutSlice[u16]) -> HvChain
+ensures(result.status != OK || (result.readable <= table.len() && result.writable <= table.len())) {
+    let n = table.len();
+    if !valid(n) { return HvChain { status: SIZE, ..default }; }
+    var seen = [0u64; 512];
+    var index = head as usize;
+    var start = n;
+    for i in 0usize..n {
+        if index >= n { return HvChain { status: INDEX, ..default }; }
+        let d = table[index];
+        let code = visit(seen.as_mut_slice(), index, n, d);
+        if code != OK { return HvChain { status: code, ..default }; }
+        let w = writable(d);
+        let status = range(m, d.addr, d.length as u64, w).status;
+        if status != OK { return HvChain { status: CHAIN +% status, ..default }; }
+        if w && start == n { start = i; }
+        if !w && start != n { return HvChain { status: ORDER, ..default }; }
+        if i < out.len() { out[i] = index as u16; }
+        if (d.flags & 1u16) == 0u16 {
+            if i >= out.len() { return HvChain { status: FULL, ..default }; }
+            let r = if start <= i { start } else { i + 1usize };
+            return HvChain { readable: r, writable: i + 1usize - r, ..default };
+        }
+        index = d.next as usize;
+    }
+    if index >= n { return HvChain { status: INDEX, ..default }; }
+    return HvChain { status: CYCLE, ..default };
+}
+
+pub fn used(bytes: MutSlice[u8], count: u16, head: u16, written: u32) -> u32
+ensures(result != OK || (head < count && bytes.len() >= 4usize + 8usize * (count as usize))) {
+    let n = count as usize;
+    if !valid(n) || bytes.len() < 4usize + 8usize * n || n == 0usize { return SIZE; }
+    if head >= count { return INDEX; }
+    let idx = get(bytes.as_slice(), 2usize, 2usize) & 65535u64;
+    let pos = 4usize + 8usize * ((idx as usize) % n);
+    put(bytes, pos, 4usize, head as u64);
+    put(bytes, pos + 4usize, 4usize, written as u64);
+    put(bytes, 2usize, 2usize, idx + 1u64);
+    return OK;
+}

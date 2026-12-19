@@ -1,0 +1,198 @@
+import state.{ lvk_capture_begin, lvk_capture_source, lvk_capture_record, lvk_capture_end };
+import commands.{ lvk_lookup_cmd, lvk_arguments };
+import extensions.{ lvk_ext_count, lvk_ext_name, lvk_ext_is_synthetic, lvk_video_flag, lvk_pnext_words, lvk_node, lvk_normalize };
+import formats.{ lvk_vk_to_drm, lvk_image_matches, lvk_nv12_to_bgra, lvk_bgra };
+import state.{ LvkBacking, lvk_reset, lvk_empty, lvk_lookup, lvk_reserve, lvk_track, lvk_drop_command,
+    lvk_created, lvk_image, lvk_memory, lvk_bind, lvk_map, lvk_dmabuf_export, lvk_dmabuf_import,
+    lvk_buffer, lvk_reclaim, lvk_pub_pin, lvk_pub_unpin, lvk_destroy, lvk_collect_next, lvk_finish_session,
+    lvk_alias, lvk_ticket, lvk_nvk_backing, lvk_sync_export, lvk_sync_import, lvk_submit, lvk_signal_next, lvk_plane };
+
+@test
+fn registry() can(Panic) {
+    let c = lvk_lookup_cmd("vkCreateInstance");
+    assert(c.found && c.scope == 0 && c.arity == 3 && c.alloc_arg == 1 && c.op == 19);
+    assert(lvk_lookup_cmd("vkEnumeratePhysicalDevices").scope == 1);
+    let wayland = lvk_lookup_cmd("vkGetPhysicalDeviceWaylandPresentationSupportKHR");
+    assert(wayland.found && wayland.scope == 2 && wayland.arity == 3 && wayland.abi_sig == 69);
+    assert(lvk_lookup_cmd("vkCreateWaylandSurfaceKHR").scope == 1);
+    assert(lvk_lookup_cmd("vkGetPhysicalDeviceVideoCapabilitiesKHR").scope == 2);
+    assert(lvk_lookup_cmd("vkCreateVideoSessionKHR").alloc_arg == 2);
+    assert(lvk_lookup_cmd("vkCmdDecodeVideoKHR").scope == 5);
+    assert(lvk_lookup_cmd("vkCmdEncodeVideoKHR").arity == 2);
+    assert(lvk_lookup_cmd("vkCmdSetLineWidth").abi_sig != lvk_lookup_cmd("vkCmdDecodeVideoKHR").abi_sig);
+    assert(lvk_lookup_cmd("vkQueueSubmit2KHR").scope == 4);
+    assert(lvk_lookup_cmd("vkQueueSubmit2").op == lvk_lookup_cmd("vkQueueSubmit2KHR").op);
+    assert(lvk_lookup_cmd("vkGetMemoryFdKHR").intercepted);
+    assert(lvk_lookup_cmd("vkImportSemaphoreFdKHR").intercepted);
+    assert(lvk_lookup_cmd("vkGetImageDrmFormatModifierPropertiesEXT").intercepted);
+    assert(!lvk_lookup_cmd("vkCmdDecodeVideo").found);
+    assert(!lvk_lookup_cmd("").found);
+}
+@test
+fn words_and_allocator() can(Panic) {
+    let args = [10u64, 99u64, 21u64]; var w = [0u64; 4];
+    let c = lvk_lookup_cmd("vkCreateDevice");
+    assert(lvk_arguments(c, 2, 42, args[..], w.as_mut_slice()));
+    assert(w[0] == 42 && w[1] == 10 && w[2] == 0 && w[3] == 21);
+    assert(!lvk_arguments(c, 1, 42, args[..], w.as_mut_slice()));
+    assert(!lvk_arguments(c, 2, 42, args[..2], w.as_mut_slice()));
+    assert(!lvk_arguments(lvk_lookup_cmd("vkGetDeviceProcAddr"), 3, 42, args[..1], w.as_mut_slice()));
+}
+@test
+fn extensions_and_chains() can(Panic) {
+    var name = [0u8; 64]; var short = [0u8; 1];
+    assert(lvk_ext_count() == 8);
+    for i in 0usize..lvk_ext_count() {
+        let n = lvk_ext_name(i, name.as_mut_slice());
+        assert(n > 0 && name[n] == 0 && lvk_ext_is_synthetic(name[..n]));
+        assert(lvk_ext_name(i, short.as_mut_slice()) == 0);
+    }
+    assert(lvk_ext_name(8, name.as_mut_slice()) == 0 && !lvk_ext_is_synthetic(""));
+    assert(!lvk_ext_is_synthetic("VK_KHR_video_decode_h264"));
+    assert(lvk_video_flag("VK_KHR_video_decode_h264") == 2 && lvk_video_flag("VK_KHR_video_decode_h265") == 4);
+    assert(lvk_video_flag("VK_KHR_video_decode_av1") == 8 && lvk_video_flag("VK_KHR_video_decode_vp9") == 16);
+    assert(lvk_video_flag("VK_KHR_video_queue") == 0);
+    assert(lvk_pnext_words(1000026002) == 4 && lvk_pnext_words(1000709002) == 3 && lvk_pnext_words(1) == 0);
+    assert(lvk_node(12, 1000074000) == 4 && lvk_node(11, 1000074000) == 0);
+    assert(lvk_node(4, 1000071001) == 0 && lvk_node(34, 1000071001) == 1);
+    var info = [0u64; 11]; info[3] = 44; info[6] = (1000158000u64 << 32) | 2;
+    lvk_normalize(11, info.as_mut_slice());
+    assert(info[6] == 0x100000002 && info[7] == 4);
+}
+@test
+fn formats_and_channels() can(Panic) {
+    assert(lvk_vk_to_drm(37) == 0x34324241 && lvk_vk_to_drm(50) == 0x34325241);
+    assert(lvk_vk_to_drm(1000156003) == 0x3231564e && lvk_vk_to_drm(0) == 0);
+    assert(lvk_image_matches(3, 2, 44, 3, 2, 0x34325258));
+    assert(!lvk_image_matches(3, 2, 37, 3, 2, 0x34325258));
+    var p = [1u8, 2u8, 3u8, 4u8];
+    lvk_bgra(43, p.as_mut_slice()); assert(p[0] == 3 && p[2] == 1 && p[3] == 4);
+}
+@test
+fn odd_nv12() can(Panic) {
+    let y = [16u8, 235u8, 81u8, 0u8, 16u8, 235u8, 81u8, 0u8, 235u8, 16u8, 81u8];
+    let uv = [128u8, 128u8, 90u8, 240u8, 0u8, 128u8, 128u8, 90u8, 240u8];
+    var p = [0u8; 36];
+    assert(lvk_nv12_to_bgra(y[..], uv[..], 3, 3, 4, 5, p.as_mut_slice()));
+    assert(p[0] == 0 && p[3] == 255 && p[4] == 255 && p[8] == 0 && p[9] == 0 && p[10] == 255);
+    assert(p[24] == 255 && p[28] == 0 && p[34] == 255 && p[35] == 255);
+    assert(!lvk_nv12_to_bgra(y[..], uv[..8], 3, 3, 4, 5, p.as_mut_slice()));
+    assert(!lvk_nv12_to_bgra(y[..], uv[..], 3, 3, 4, 3, p.as_mut_slice()));
+    assert(!lvk_nv12_to_bgra(y[..], uv[..], u32.MAX, u32.MAX, u32.MAX, u32.MAX, p.as_mut_slice()));
+}
+fn setup() can(Alloc, Panic, LockLevel <= 1) {
+    lvk_reset();
+    assert(lvk_track(lvk_lookup(7, 0), 19, 1, 0));
+    assert(lvk_track(lvk_lookup(7, 1), 20, 2, 0));
+    assert(lvk_track(lvk_lookup(7, 2), 10, 3, 0));
+    assert(lvk_track(lvk_lookup(7, 3), 22, 4, 0));
+}
+fn allocation() can(Alloc, Panic, LockLevel <= 1) {
+    let b = LvkBacking { owner: 9, handle: 10, size: 4096 };
+    let m = [5u64, 0u64, 256u64, 2u64];
+    var im = [0u64; 11]; im[3] = (4u64 << 32) | 44; im[4] = 4; im[6] = 1u64 << 32; im[7] = 4;
+    assert(lvk_created(3, 12, 6, m[..], b)); assert(lvk_created(3, 11, 5, im[..], b));
+    let layout = [0u64, 0u64, 16u64]; lvk_bind(3, 5, 6, 0, layout[..]);
+}
+fn dma() -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    var meta = [0u64; 8];
+    let f = lvk_dmabuf_export(3, 6, meta.as_mut_slice());
+    assert(f.serial != 0 && f.size == 256 && meta[0] == 4 && meta[2] == 0x34325241 && meta[3] == 16 && meta[7] == 5);
+    return f.serial;
+}
+fn action(kind: u8, h: u64) can(Panic, LockLevel <= 1) {
+    let a = lvk_collect_next(); assert_eq(a.kind, kind); assert_eq(a.handle, h);
+}
+@test
+fn objects_and_pool() can(Alloc, Panic, LockLevel <= 1) {
+    setup(); defer lvk_reset();
+    assert(lvk_lookup(8, 3).handle == 0);
+    assert(!lvk_track(lvk_lookup(7, 4), 24, 77, 0));
+    assert(!lvk_track(lvk_lookup(7, 1), 10, 78, 0));
+    for i in 5u64..55u64 { assert(lvk_track(lvk_lookup(7, 3), 24, 60 - i, i % 2 + 1)); }
+    assert(lvk_lookup(7, 6).pool == 1 && lvk_lookup(7, 7).scope == 5);
+    lvk_drop_command(3, 1, 0);
+    assert(lvk_lookup(7, 6).handle == 0 && lvk_lookup(7, 7).device == 3);
+    lvk_drop_command(3, 2, 7); assert(lvk_lookup(7, 7).handle == 0);
+    lvk_finish_session(); lvk_finish_session();
+    action(1, 3); action(5, 3); action(6, 1); action(0, 0); assert(lvk_empty());
+}
+@test
+fn delayed_frame_and_alias() can(Alloc, Panic, LockLevel <= 1) {
+    setup(); defer lvk_reset(); allocation();
+    let key = dma();
+    assert(lvk_pub_pin(key, 3, 4, 0x34325258).serial == 0);
+    let f = lvk_pub_pin(key, 4, 4, 0x34325258);
+    assert(lvk_nvk_backing(f.serial, 5) == 6 && lvk_image(5).pins == 2);
+    lvk_alias(f.serial, 11, 12, 13, 14); lvk_ticket(f.serial, 42, 17, 91);
+    assert(lvk_nvk_backing(f.serial, 5) == 0);
+    lvk_destroy(15, 3, 5); lvk_destroy(14, 3, 6);
+    lvk_destroy(17, 3, 0); lvk_destroy(18, 1, 0);
+    assert(lvk_lookup(7, 4).handle == 0);
+    action(1, 3); action(0, 0);
+    lvk_reclaim(key, false); lvk_reclaim(key, false);
+    assert(lvk_buffer(key).serial == 0 && lvk_memory(6).refs == 1); action(0, 0);
+    let t = lvk_pub_unpin(f.serial);
+    assert(t.client == 42 && t.ticket == 17 && t.time == 91 && lvk_pub_unpin(f.serial).ticket == 0);
+    let a = lvk_collect_next(); assert(a.kind == 2 && a.device == 12 && a.instance == 11 && a.handle == 13);
+    action(4, 14); action(2, 5); action(4, 6); action(5, 3); action(6, 1); action(0, 0);
+}
+@test
+fn shared_memory() can(Alloc, Panic, LockLevel <= 1) {
+    setup(); defer lvk_reset(); allocation();
+    assert(lvk_track(lvk_lookup(7, 2), 10, 7, 0));
+    let key = dma();
+    assert(lvk_dmabuf_import(7, key, 257, 2) == 0 && lvk_dmabuf_import(7, key, 256, 3) == 0);
+    assert(lvk_dmabuf_import(7, key, 128, 2) == 6 && lvk_dmabuf_import(7, key, 256, 2) == 6);
+    lvk_reclaim(key, false); assert(lvk_memory(6).refs == 3);
+    lvk_destroy(14, 7, 6); lvk_destroy(17, 3, 0);
+    action(1, 3); action(2, 5); action(0, 0);
+    assert(lvk_memory(6).refs == 1 && lvk_memory(6).backing.handle == 10);
+    lvk_finish_session(); action(1, 7); action(4, 6); action(5, 3); action(5, 7); action(6, 1);
+}
+@test
+fn sync_files() can(Alloc, Panic, LockLevel <= 1) {
+    setup(); defer lvk_reset();
+    let info = [0u64; 3]; assert(lvk_created(3, 13, 9, info[..], LvkBacking { ..default }));
+    let a = lvk_sync_export(3, 9); let b = lvk_sync_export(3, 9);
+    assert(a.serial != b.serial && a.queue == 0 && lvk_sync_export(2, 9).error < 0);
+    assert(lvk_sync_import(3, 9, a.serial, false) == 0 && lvk_sync_import(3, 9, 0, true) == 4);
+    assert(lvk_submit(4, 9, true)); assert(lvk_signal_next() == a.serial && lvk_signal_next() == b.serial);
+    assert(lvk_signal_next() == 0 && lvk_sync_import(3, 9, a.serial, true) == 4);
+    let c = lvk_sync_export(3, 9); assert(c.queue == 4); assert(!lvk_submit(4, 9, false));
+    lvk_reclaim(c.serial, true); lvk_destroy(16, 3, 9); lvk_finish_session(); action(1, 3);
+    lvk_reclaim(a.serial, true); action(0, 0); lvk_reclaim(b.serial, true);
+    action(3, 9); action(5, 3); action(6, 1);
+}
+@test
+fn mapped_bounds() can(Alloc, Panic, LockLevel <= 1) {
+    setup(); defer lvk_reset(); allocation(); let key = dma();
+    lvk_map(6, 4096, 16, 64);
+    assert(lvk_plane(key, 16, 16, 16, 4, false).mapped == 4096);
+    assert(lvk_plane(key, 15, 16, 16, 4, false).handle == 0);
+    assert(lvk_plane(key, 17, 16, 16, 4, false).handle == 0);
+    assert(lvk_plane(key, 16, u64.MAX, 16, 4, false).handle == 0);
+    lvk_map(6, 0, 0, 0); assert(lvk_plane(key, 0, 16, 16, 4, false).handle == 6);
+}
+@test
+fn oom_and_short_buffers() can(Alloc, Panic, LockLevel <= 1) {
+    setup(); defer lvk_reset(); allocation();
+    assert(!lvk_reserve(24, usize.MAX)); assert(lvk_lookup(7, 3).device == 3);
+    var meta = [0u64; 7]; assert(lvk_dmabuf_export(3, 6, meta.as_mut_slice()).error < 0);
+    assert(lvk_memory(6).refs == 1 && lvk_image(5).pins == 0);
+    assert(!lvk_created(3, 11, 10, meta[..], LvkBacking { ..default }));
+}
+@test
+fn anv_capture() can(Panic, LockLevel <= 1) {
+    let source = LvkBacking { owner: 123, handle: 44, size: 8192 };
+    let other = LvkBacking { owner: 777, handle: 45, size: 8192 };
+    lvk_capture_begin(3, 5000, source);
+    assert(lvk_capture_source(4, 5000).owner == 0 && lvk_capture_source(3, 4096).owner == 0);
+    assert(lvk_capture_source(3, 8192).handle == 44);
+    lvk_capture_record(4, 5000, other); lvk_capture_record(3, 8192, other);
+    assert(lvk_capture_source(3, 8192).owner == usize.MAX);
+    assert(lvk_capture_end().handle == 45 && lvk_capture_source(3, 8192).owner == 0);
+    lvk_capture_begin(3, 8192, LvkBacking { ..default });
+    lvk_capture_record(3, 5000, other); lvk_capture_record(3, 8192, source);
+    assert(lvk_capture_end().owner == 0);
+}

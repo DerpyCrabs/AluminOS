@@ -1,0 +1,206 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+import std.core.math.{ sqrt_f64, min_f64, max_f64, clamp_f64, ceil_f64 };
+import geometry.{ Point, Vertex, Kind };
+import affine.{ Affine };
+
+pub enum Cap { Butt, Round, Square }
+pub enum Join { Miter, Round, Bevel }
+pub struct Pen { pub radius: f64, pub cap: Cap, pub join: Join }
+
+// A disk contributes two crossings per scan line. Keeping it analytic
+// avoids tessellating a full circle at each point of a round stroke.
+struct Edge { a: Point, b: Point, r: f64 }
+struct Crossing { x: f64, dir: i32 }
+
+fn edge(inout edges: Vec[Edge], a: Point, b: Point) -> Result[(), MemErr] can(Alloc) {
+    if a == b { return Ok(()); }
+    return edges.push(Edge { a: a, b: b, r: 0.0 });
+}
+
+fn disk(inout edges: Vec[Edge], p: Point, r: f64) -> Result[(), MemErr] can(Alloc) {
+    return edges.push(Edge { a: p, b: p, r: r });
+}
+
+fn quad(inout edges: Vec[Edge], a: Point, b: Point, c: Point, d: Point) -> Result[(), MemErr] can(Alloc) {
+    try edge(inout edges, a, b);
+    try edge(inout edges, b, c);
+    try edge(inout edges, c, d);
+    return edge(inout edges, d, a);
+}
+
+fn cap(inout edges: Vec[Edge], p: Point, n: Point, pen: Pen) -> Result[(), MemErr] can(Alloc) {
+    if pen.cap == Cap.Round { return disk(inout edges, p, pen.radius); }
+    if pen.cap == Cap.Square {
+        let q = p.add(Point.new(n.y, -n.x));
+        return quad(inout edges, p.sub(n), q.sub(n), q.add(n), p.add(n));
+    }
+    return Ok(());
+}
+
+// All stroke primitives have positive winding. Their union receives a
+// single source-over operation, even at intersections and repeated points.
+fn join(inout edges: Vec[Edge], p: Point, n: Point, m: Point, pen: Pen) -> Result[(), MemErr] can(Alloc) {
+    if pen.join == Join.Round { return disk(inout edges, p, pen.radius); }
+    let turn = n.cross(m);
+    if turn == 0.0 { return Ok(()); }
+    let a = if turn > 0.0 { n.mul(-1.0) } else { m };
+    let b = if turn > 0.0 { m.mul(-1.0) } else { n };
+    let denom = 1.0 + a.dot(b) / (pen.radius * pen.radius);
+    // SVG's default miter limit is 4. Beyond it use the bevel triangle.
+    let tip = if pen.join == Join.Miter && denom >= 0.125 { p.add(a.add(b).mul(1.0 / denom)) } else { p.add(b) };
+    return quad(inout edges, p, p.add(a), tip, p.add(b));
+}
+
+fn contour(inout edges: Vec[Edge], v: Slice[Vertex], pen: Pen) -> Result[(), MemErr] can(Alloc) {
+    if v.len() < 2usize { return Ok(()); }
+    let first = v[0].p;
+    var a = first;
+    var initial = Point.new(0.0, 0.0);
+    var last = initial;
+    var have = false;
+    for i in 1usize..v.len() {
+        let b = v[i].p;
+        if pen.radius == 0.0 {
+            try edge(inout edges, a, b);
+        } else {
+            let d = b.sub(a);
+            let len = d.length();
+            if len < 1.0e-12 { continue; }
+            let n = Point.new(-d.y, d.x).mul(pen.radius / len);
+            if have { try join(inout edges, a, last, n, pen); }
+            else { initial = n; have = true; }
+            try quad(inout edges, a.sub(n), b.sub(n), b.add(n), a.add(n));
+            last = n;
+        }
+        a = b;
+    }
+    if pen.radius == 0.0 { return edge(inout edges, a, first); }
+    if !have { last = Point.new(0.0, pen.radius); initial = last; }
+    if have && v[v.len() - 1usize].kind == Kind.Close {
+        return join(inout edges, first, last, initial, pen);
+    }
+    try cap(inout edges, first, initial.mul(-1.0), pen);
+    return cap(inout edges, a, last, pen);
+}
+
+fn mul255(value: u32, alpha: u32) -> u32 { return (value * alpha + 127u32) / 255u32; }
+
+fn over(dst: MutSlice[u8], i: usize, b: u32, g: u32, r: u32, a: u32) {
+    let inv = 255u32 - a;
+    dst[i] = (b + mul255(dst[i] as u32, inv)) as u8;
+    dst[i + 1usize] = (g + mul255(dst[i + 1usize] as u32, inv)) as u8;
+    dst[i + 2usize] = (r + mul255(dst[i + 2usize] as u32, inv)) as u8;
+    dst[i + 3usize] = (a + mul255(dst[i + 3usize] as u32, inv)) as u8;
+}
+
+// Apply object/group opacity after compositing all its children.
+pub fn merge(dst: MutSlice[u8], size: usize, opacity: f64) {
+    let k = (opacity * 255.0 + 0.5) as u32;
+    var i = dst.len() - size;
+    while i < dst.len() {
+        let a = mul255(dst[i + 3usize] as u32, k);
+        if a != 0u32 {
+            let b = mul255(dst[i] as u32, k);
+            let g = mul255(dst[i + 1usize] as u32, k);
+            let r = mul255(dst[i + 2usize] as u32, k);
+            over(dst, i - size, b, g, r, a);
+        }
+        i += 4usize;
+    }
+}
+
+fn crossings(edges: Slice[Edge], y: f64, disk_axes: Point, inout hits: Vec[Crossing]) -> Result[(), MemErr] can(Alloc) {
+    hits.clear();
+    for e in edges {
+        if e.r > 0.0 {
+            let dy = y - e.a.y;
+            if dy <= -e.r || dy >= e.r { continue; }
+            let center = e.a.x + disk_axes.x * dy;
+            let dx = disk_axes.y * sqrt_f64(max_f64(0.0, e.r * e.r - dy * dy));
+            try hits.push(Crossing { x: center - dx, dir: -1i32 });
+            try hits.push(Crossing { x: center + dx, dir: 1i32 });
+        } else if (e.a.y <= y) != (e.b.y <= y) {
+            let t = (y - e.a.y) / (e.b.y - e.a.y);
+            let x = e.a.x + (e.b.x - e.a.x) * t;
+            try hits.push(Crossing { x: x, dir: if e.a.y < e.b.y { 1i32 } else { -1i32 } });
+        }
+    }
+    hits.sort_by(|a, b| a.x < b.x);
+    return Ok(());
+}
+
+// Integrate horizontal coverage exactly between winding transitions,
+// sampling eight equally spaced subrows vertically.
+fn accumulate(row: MutSlice[f64], hits: Slice[Crossing]) {
+    var winding = 0i32;
+    var start = 0.0;
+    for h in hits {
+        if winding == 0i32 { start = h.x; }
+        winding += h.dir;
+        if winding != 0i32 { continue; }
+        let left = max_f64(start, 0.0);
+        let right = min_f64(h.x, row.len() as f64);
+        if left >= right { continue; }
+        for x in (left as usize)..(ceil_f64(right) as usize) {
+            let p = x as f64;
+            row[x] += min_f64(right, p + 1.0) - max_f64(left, p);
+        }
+    }
+}
+
+pub fn paint(dst: MutSlice[u8], width: usize, map: Affine, v: Slice[Vertex], pen: Pen, rgb: u32, opacity: f64) -> Result[(), MemErr] can(Alloc) {
+    if v.len() == 0usize || opacity <= 0.0 { return Ok(()); }
+    let det = map.a * map.d - map.b * map.c;
+    let vertical = map.b * map.b + map.d * map.d;
+    if det == 0.0 || vertical == 0.0 { return Ok(()); }
+    // A transformed disk cuts a row at a shifted centre. The signed
+    // half-width preserves the outline winding through reflections.
+    let disk_axes = Point.new((map.a * map.b + map.c * map.d) / vertical, det / vertical);
+    let radius_scale = sqrt_f64(vertical);
+    var edges = Vec::[Edge].new();
+    defer (move edges).dispose();
+    var start = 0usize;
+    for i in 1usize..v.len() {
+        if v[i].kind == Kind.Start {
+            try contour(inout edges, v[start..i], pen);
+            start = i;
+        }
+    }
+    try contour(inout edges, v[start..], pen);
+    if edges.is_empty() { return Ok(()); }
+    let height = (dst.len() / 4usize / width) as f64;
+    var top = height;
+    var bottom = 0.0;
+    for i in 0usize..edges.len() {
+        let local = edges.as_slice()[i];
+        let e = Edge { a: map.apply(local.a), b: map.apply(local.b), r: local.r * radius_scale };
+        let _ = edges.set(i, e);
+        top = min_f64(top, min_f64(e.a.y, e.b.y) - e.r);
+        bottom = max_f64(bottom, max_f64(e.a.y, e.b.y) + e.r);
+    }
+    if bottom <= top { return Ok(()); }
+    var row = try Vec::[f64].filled(width, 0.0);
+    defer (move row).dispose();
+    var hits = Vec::[Crossing].new();
+    defer (move hits).dispose();
+    let blue = rgb & 255u32;
+    let green = (rgb >> 8u32) & 255u32;
+    let red = (rgb >> 16u32) & 255u32;
+    for y in (max_f64(0.0, top) as usize)..(ceil_f64(min_f64(height, bottom)) as usize) {
+        for j in 0usize..8usize {
+            let sample = (y as f64) + ((j as f64) + 0.5) / 8.0;
+            try crossings(edges.as_slice(), sample, disk_axes, inout hits);
+            accumulate(row.as_mut_slice(), hits.as_slice());
+        }
+        for x in 0usize..width {
+            let coverage = clamp_f64(row.as_slice()[x] / 8.0, 0.0, 1.0);
+            let a = (coverage * opacity * 255.0 + 0.5) as u32;
+            if a > 0u32 {
+                over(dst, (y * width + x) * 4usize, mul255(blue, a), mul255(green, a), mul255(red, a), a);
+            }
+            row.as_mut_slice()[x] = 0.0;
+        }
+    }
+    return Ok(());
+}

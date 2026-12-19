@@ -1,0 +1,104 @@
+import reachability.{ NpProbe, step };
+import sntp.{ NpClock, local_number, request, reply, poll };
+import dns.{ NpAnswer, NpRecord, NpQuestion, NpRetry, start, retry, answer, read_record, question };
+import profile.{ NpProfile, derive, save, load };
+import wifi.{ pairwise, offer, install, cancel };
+
+// PMK is exactly 32 bytes. Status 1 rejects the SSID, 2 the password, 3 the buffer.
+@export("C")
+pub fn np_pmk(ssid: Slice[u8], password: Slice[u8], pmk: MutSlice[u8]) -> u32 {
+    return derive(ssid, password, pmk);
+}
+
+@export("C")
+pub fn np_settings(pmk: Slice[u8], auto_connect: bool, out: MutSlice[u8]) -> usize {
+    return save(pmk, auto_connect, out);
+}
+
+// Config reads SSID from [Network]. Otherwise the external SSID is authoritative.
+// Provide 32 bytes each for name and PMK. Zero length means invalid.
+@export("C")
+pub fn np_load(data: Slice[u8], ssid: Slice[u8], config: bool, name: MutSlice[u8], pmk: MutSlice[u8]) -> NpProfile {
+    return load(data, ssid, config, name, pmk);
+}
+
+@export("C")
+pub fn np_ptk(pmk: Slice[u8], ap: Slice[u8], station: Slice[u8], anonce: Slice[u8], snonce: Slice[u8], out: MutSlice[u8]) -> bool {
+    return pairwise(pmk, ap, station, anonce, snonce, out);
+}
+
+// Returns a unique exchange ID or zero. M2 occupies 99 + rsn.len() bytes.
+// Release each successful exchange with np_cancel. Up to 16 may be live.
+@export("C")
+pub fn np_offer(pmk: Slice[u8], m1: Slice[u8], ap: Slice[u8], station: Slice[u8], snonce: Slice[u8],
+    rsn: Slice[u8], m2: MutSlice[u8]) -> u64 can(LockLevel <= 2) {
+    return offer(pmk, m1, ap, station, snonce, rsn, m2);
+}
+
+// On success return TK[16], GTK[16], group index, RSC[6], M4[99] in order.
+// Keep M4 for retransmissions. Failure leaves the caller's output unchanged.
+@export("C")
+pub fn np_install(id: u64, m3: Slice[u8], rsn: Slice[u8], out: MutSlice[u8]) -> bool can(LockLevel <= 2) {
+    return install(id, m3, rsn, out);
+}
+
+@export("C")
+pub fn np_cancel(id: u64) -> bool can(LockLevel <= 2) { return cancel(id); }
+
+// Zero length rejects a malformed host, a short buffer or exhausted local numbers.
+@export("C")
+pub fn np_dns_question(seed: u64, id: u64, host: Slice[u8], bound: Slice[u16], out: MutSlice[u8]) -> NpQuestion {
+    return question(seed, id, host, bound, out);
+}
+
+// Status 0 keeps waiting, 1 completes, 2 fails, 3 needs more space.
+// Read outputs only on success. Aliases are length-prefixed (4064 bytes maximum).
+// Addresses occupy four bytes each in network order (1024 bytes maximum).
+@export("C")
+pub fn np_dns_answer(packet: Slice[u8], transaction: u16, host: Slice[u8], aliases: MutSlice[u8], addresses: MutSlice[u8]) -> NpAnswer {
+    return answer(packet, transaction, host, aliases, addresses);
+}
+
+// Start at a record owner. A zero end rejects the record. Otherwise the data
+// occupies packet[data..end] and the next owner starts at end.
+@export("C")
+pub fn np_dns_record(packet: Slice[u8], start: usize) -> NpRecord { return read_record(packet, start); }
+
+@export("C")
+pub fn np_dns_start(now: u64) -> NpRetry { return start(now); }
+
+// Call for a pending query after draining replies. If resend is set, enqueue
+// the same question and confirm success by calling again with sent set.
+@export("C")
+pub fn np_dns_retry(timer: NpRetry, now: u64, empty_queue: bool, sent: bool) -> NpRetry {
+    return retry(timer, now, empty_queue, sent);
+}
+
+@export("C")
+pub fn np_sntp_local(server: Slice[u8], seed: u64) -> u16 { return local_number(server, seed); }
+
+@export("C")
+pub fn np_sntp_request(cookie: u64, out: MutSlice[u8]) -> bool { return request(cookie, out); }
+
+// Invalid replies yield u64.MAX. Unix epoch zero is a valid result.
+@export("C")
+pub fn np_sntp_reply(packet: Slice[u8], cookie: u64) -> u64 { return reply(packet, cookie); }
+
+// Start with a zeroed clock. Set peer only for the configured source endpoint.
+// On send, save the cookie in the clock only after enqueue succeeds.
+@export("C")
+pub fn np_sntp_poll(clock: NpClock, now: u64, configured: bool, peer: bool, packet: Slice[u8]) -> NpClock {
+    return poll(clock, now, configured, peer, packet);
+}
+
+// Zero-initialize per path. Lease packs the address and gateway. Begin each
+// poll with status 0. First cancel (cleanup 1) or release (2) retired.
+// Then drive action 1 start DNS, 2 lookup, 3 connect to the resolved address,
+// 4 read TCP state, 5 close. Feed back 1 success/connected, 2 pending/connecting,
+// 3 error/other, 4 closing, and the new handle on successful start/connect.
+// Action 0 ends the poll. Use wake only while configured. Reachable is
+// 0 unknown, 1 false, 2 true. Retire a path by polling without a lease.
+@export("C")
+pub fn np_probe(state: NpProbe, configured: bool, lease: u64, now: u64, status: u32, id: u64) -> NpProbe {
+    return step(state, configured, lease, now, status, id);
+}

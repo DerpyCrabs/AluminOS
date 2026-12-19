@@ -1,0 +1,7 @@
+import search.{ Lookup, resolve };
+
+// DL3102
+fn duplicate(own request: Lookup) -> bool {
+    let first = resolve(move request, "Sleep", false);
+    return first == resolve(move request, "Sleep", false);
+}

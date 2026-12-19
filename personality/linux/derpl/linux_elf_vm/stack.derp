@@ -1,0 +1,77 @@
+import buffers.{ LevmBytes, LevmBuffer, fits, put, copy };
+import uapi.{ EINVAL, EOVERFLOW, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID, AT_PLATFORM, AT_HWCAP, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_EXECFN };
+
+@repr(C)
+pub struct LevmStack {
+    pub top: u64, pub argv: *LevmBytes, pub argc: usize, pub envp: *LevmBytes, pub envc: usize,
+    pub execfn: LevmBytes, pub phdr: u64, pub phent: u64, pub phnum: u64,
+    pub entry: u64, pub interp_base: u64, pub random: [u8; 16], pub hwcap: u64,
+}
+
+fn strings(data: *LevmBytes, n: usize, inout cursor: u64) -> Result[(), i64] {
+    if n == 0 { return Ok(()); }
+    ensure(fits(data as usize, n, size_of::[LevmBytes]()) && ((data as usize) & 7) == 0, EINVAL);
+    let list = trust(RawPtr) { slice_from_raw(data, n) };
+    for i in 0usize..n {
+        let s = try list[i].text();
+        ensure(cursor > s.len() as u64, EOVERFLOW);
+        cursor -= (s.len() as u64) + 1;
+    }
+    return Ok(());
+}
+fn write_list(inout dst: MutSlice[u8], data: *LevmBytes, n: usize, sp: u64, inout pos: usize, inout va: u64) -> Result[(), i64] {
+    if n != 0 {
+        let list = trust(RawPtr) { slice_from_raw(data, n) };
+        for i in 0usize..n {
+            let s = try list[i].bytes();
+            put(inout dst, pos, va);
+            pos += 8;
+            copy(inout dst, (va - sp) as usize, s);
+            va += (s.len() as u64) + 1;
+        }
+    }
+    pos += 8;
+    return Ok(());
+}
+
+// Measure first, then consume the validated layout into caller storage.
+pub linear struct StackBuilder {
+    spec: LevmStack, sp: u64, top: u64, first: u64, random: u64, exe: u64,
+}
+impl StackBuilder {
+    pub fn measure(s: LevmStack) -> Result[StackBuilder, i64] {
+        let top = s.top & 0xfffffffffffffff0;
+        let name = try s.execfn.text();
+        ensure(top >= 8 + (name.len() as u64), EOVERFLOW);
+        let exe = top - 8 - (name.len() as u64);
+        var first = exe;
+        try strings(s.envp, s.envc, inout first);
+        try strings(s.argv, s.argc, inout first);
+        ensure(first >= 16, EOVERFLOW);
+        let rand = (first & 0xfffffffffffffff0) - 16;
+        // argc, two list terminators and 18 aux pairs including AT_NULL.
+        let table = ((s.argc + s.envc + 39) as u64) * 8;
+        ensure(rand >= table, EOVERFLOW);
+        let sp = (rand - table) & 0xfffffffffffffff0;
+        return Ok(StackBuilder { spec: s, sp: sp, top: top, first: first, random: rand, exe: exe });
+    }
+    pub fn write(own self, inout out: LevmBuffer, inout initial_sp: u64) -> Result[(), i64] {
+        let StackBuilder { spec: s, sp, top, first, random, exe } = move self;
+        initial_sp = sp;
+        var dst = try out.space((top - sp) as usize);
+        for i in 0usize..dst.len() { dst[i] = 0; }
+        put(inout dst, 0, s.argc as u64);
+        var pos = 8usize;
+        var va = first;
+        try write_list(inout dst, s.argv, s.argc, sp, inout pos, inout va);
+        try write_list(inout dst, s.envp, s.envc, sp, inout pos, inout va);
+        let aux = [AT_PHDR, s.phdr, AT_PHENT, s.phent, AT_PHNUM, s.phnum, AT_PAGESZ, 4096u64, AT_BASE, s.interp_base,
+            AT_FLAGS, 0u64, AT_ENTRY, s.entry, AT_UID, 1000u64, AT_EUID, 1000u64, AT_GID, 1000u64, AT_EGID, 1000u64,
+            AT_PLATFORM, top - 7, AT_HWCAP, s.hwcap, AT_CLKTCK, 100u64, AT_SECURE, 0u64, AT_RANDOM, random, AT_EXECFN, exe];
+        for i in 0usize..34usize { put(inout dst, pos + i * 8, aux[i]); }
+        copy(inout dst, (random - sp) as usize, s.random[..]);
+        copy(inout dst, (exe - sp) as usize, try s.execfn.bytes());
+        copy(inout dst, (top - sp - 7) as usize, "x86_64");
+        return Ok(());
+    }
+}

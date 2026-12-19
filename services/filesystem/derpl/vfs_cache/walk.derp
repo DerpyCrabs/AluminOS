@@ -1,0 +1,149 @@
+import types.{ Bytes, Hit, absent, empty, shard, REGULAR, DIRECTORY, SYMLINK, VIRTUAL, POSITIVE, NEGATIVE, NOT_DIRECTORY, DENIED, MISS, MAX_PATH_BYTES, MAX_NAME_BYTES };
+import owner.{ IC, TREE, I, NODES, config, counter, record, seq };
+import namespace.{ inode, child };
+import fast.{ Path, Proof, prefix, remember };
+
+@repr(C)
+pub struct Resolution {
+    pub status: u32 = 0, pub hit: Hit, pub parent: u32 = 0, pub leaf: usize = 0, pub proof: Proof
+}
+fn outcome(status: u32) -> Resolution { return Resolution { status: status, hit: absent(), proof: Proof { ..default }, ..default }; }
+struct Walk {
+    id: usize, q: Path, epoch: u64, tree: u64, kernel: bool, pending: bool, stats: bool, traverse: bool, parent_only: bool,
+    followed: bool = false, count: usize = 0, ends: [usize; 16] = [0usize; 16], dirs: [u32; 16] = [0u32; 16]
+}
+// A hot directory proof establishes the parent only. Match the kernel's
+// split before running the full syntax check on any uncached walk.
+fn split_prefix(q: Path) -> usize {
+    let path = q.path.slice();
+    var start = q.path.len;
+    while start > 0 && path[start - 1] != 47 { start -= 1; }
+    if start <= 1 || start > 193 || start == q.path.len { return 0; }
+    let leaf = q.path.part(start, q.path.len);
+    if leaf.dot() || leaf.dots() { return 0; }
+    var part = if q.absolute { 1usize } else { 0usize };
+    for i in part..start {
+        if path[i] != 47 { continue; }
+        let c = q.path.part(part, i);
+        if c.len == 0 || c.dot() || c.dots() { return 0; }
+        part = i + 1;
+    }
+    return start - 1;
+}
+// Validate the remaining walk before consulting DAC or a negative entry.
+fn validate(q: Path, start: usize) -> bool {
+    let b = q.path;
+    if b.len > MAX_PATH_BYTES && (start <= 1 || b.len - start > MAX_PATH_BYTES) { return false; }
+    let path = b.slice();
+    var part = start;
+    for i in start..(b.len + 1) {
+        if i < b.len && path[i] == 0 { return false; }
+        if i == b.len || path[i] == 47 {
+            let c = b.part(part, i);
+            if c.len == 0 || c.len > MAX_NAME_BYTES || c.dots() || (q.absolute && c.dot()) { return false; }
+            part = i + 1;
+        }
+    }
+    return true;
+}
+impl Walk {
+    fn get_inode(self, v: u32) -> Hit can(Alloc, LockLevel <= 1) {
+        let h = inode(self.id, self.q.mount, v, self.epoch, self.kernel);
+        if self.stats { record(self.id, self.q.cpu, if h.found { 3usize } else { 4usize }); }
+        return h;
+    }
+    fn terminal(self, v: u32, root: bool) -> Resolution can(Alloc, LockLevel <= 1) {
+        let h = self.get_inode(v);
+        if !h.found || (!self.traverse && !h.stat_valid) || (!root && self.q.follow && h.meta.kind() == SYMLINK) { return outcome(MISS); }
+        return Resolution { status: POSITIVE, hit: h, proof: Proof { ..default }, ..default };
+    }
+    fn run(inout self, split: usize) -> Resolution can(Alloc, LockLevel <= 1) {
+        let q = self.q;
+        let b = q.path;
+        if q.absolute && b.len == 1 {
+            if self.parent_only { return outcome(MISS); }
+            return self.terminal(q.start, true);
+        }
+        let bytes = b.slice();
+        var cur = q.start;
+        var start = if q.absolute { 1usize } else { 0usize };
+        var verified = false;
+        var fast = false;
+        if split != 0 {
+            var end = split;
+            while end > 0 {
+                let found = prefix(self.id, q, end, self.tree);
+                if found != 0 { cur = found; start = end + 1; verified = true; fast = end == split; break; }
+                if self.parent_only { break; }
+                end -= 1;
+                while end > 0 && bytes[end] != 47 { end -= 1; }
+            }
+        }
+        if !fast && !validate(q, start) { return outcome(MISS); }
+        let base = if verified { start } else { 0usize };
+        while start < b.len {
+            var end = start;
+            while end < b.len && bytes[end] != 47 { end += 1; }
+            let last = end == b.len;
+            let name = b.part(start, end);
+            if self.parent_only && last && name.dot() { return outcome(MISS); }
+            if !verified {
+                let h = self.get_inode(cur);
+                if !h.found { return outcome(MISS); }
+                let kind = h.meta.kind();
+                if kind != DIRECTORY {
+                    if !self.parent_only && kind == REGULAR { return outcome(NOT_DIRECTORY); }
+                    return outcome(MISS);
+                }
+                if !h.meta.permits(q.uid, q.gid, 1) { return outcome(if self.parent_only { MISS } else { DENIED }); }
+            }
+            verified = false;
+            if name.dot() { start = end + 1; continue; }
+            if split != 0 && !fast && (!self.parent_only || last) && start > base + 1 && !self.followed && cur < VIRTUAL && self.count < 16 {
+                self.ends[self.count] = start - 1;
+                self.dirs[self.count] = cur;
+                self.count += 1;
+            }
+            if self.parent_only && last { return Resolution { status: POSITIVE, hit: absent(), proof: Proof { ..default }, parent: cur, leaf: start }; }
+            let follow = if self.parent_only || last { q.follow } else { true };
+            var proof = Proof { ..default };
+            if fast {
+                proof.tree = self.tree;
+                proof.d_shard = shard(q.mount, cur, name);
+                proof.d_seq = seq(self.id, proof.d_shard);
+            }
+            let d = child(self.id, q.mount, cur, name, follow, q.uid, q.gid, self.pending);
+            if d.followed { self.followed = true; }
+            if self.stats { record(self.id, q.cpu, if d.status == POSITIVE { 0usize } else if d.status == NEGATIVE { 1usize } else { 2usize }); }
+            if self.parent_only && (d.status != POSITIVE || d.kind != DIRECTORY) { return outcome(MISS); }
+            if d.status == MISS || (d.status == POSITIVE && d.kind == SYMLINK && follow) { return outcome(MISS); }
+            if d.status == NEGATIVE {
+                proof.valid = fast && !d.followed;
+                return Resolution { status: NEGATIVE, hit: absent(), proof: proof, ..default };
+            }
+            cur = d.inode;
+            if fast {
+                proof.i_shard = shard(q.mount, cur, empty());
+                proof.i_seq = seq(self.id, I + proof.i_shard);
+                var result = self.terminal(cur, false);
+                if result.status == POSITIVE && !d.followed && cur < VIRTUAL && (d.kind == REGULAR || d.kind == DIRECTORY) && result.hit.meta.kind() == d.kind {
+                    proof.valid = true;
+                    result.proof = proof;
+                }
+                return result;
+            }
+            start = end + 1;
+        }
+        return self.terminal(cur, false);
+    }
+}
+pub fn resolve(id: usize, q: Path, traverse: bool, parent_only: bool) -> Resolution can(Alloc, LockLevel <= 1) {
+    if id == 0 || q.path.len == 0 || !q.path.valid() || (q.path.slice()[0] == 47) != q.absolute { return outcome(MISS); }
+    let kernel = config(id).kernel;
+    var w = Walk { id: id, q: q, epoch: counter(id, IC), tree: counter(id, TREE), kernel: kernel, pending: kernel && counter(id, NODES) != 0,
+        stats: kernel && !traverse && !parent_only, traverse: traverse, parent_only: parent_only, ..default };
+    let split = if kernel && (!parent_only || q.follow) { split_prefix(q) } else { 0usize };
+    let result = w.run(split);
+    for i in 0usize..w.count { remember(id, q, w.ends[i], w.dirs[i], w.tree); }
+    return result;
+}

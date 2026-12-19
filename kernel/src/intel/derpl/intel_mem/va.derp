@@ -28,7 +28,7 @@ struct VaNode {
 
 // Dynamic chunked sorted interval list: 0 bytes allocated for unused VMs,
 // zero copy-on-grow, O(1) free-list node allocation up to 65,536 VA leases per VM.
-struct Space {
+linear struct Space {
     nodes: ChunkedVec[VaNode],
     head: usize,
     free_head: usize,

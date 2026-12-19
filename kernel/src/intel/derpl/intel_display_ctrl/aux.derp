@@ -1,0 +1,103 @@
+import common.{ Action, DPCD_WRITE, ON, error, end, skip, write, raw, RAW, WRITE };
+
+const POWER: u32 = 0x80000u32;
+const CLEAR: u32 = 0x52000000u32;
+const ZERO: u8 = 0u8;
+@repr(C)
+pub struct Packet { pub bytes: [u8; 20] = [ZERO; 20], pub len: u32 = 0u32 }
+
+pub fn control(len: u32) -> u32
+ensures(result == 0u32 || (len >= 1u32 && len <= 20u32 && ((result >> 20u32) & 31u32) == len)) {
+    if len == 0u32 || len > 20u32 { return 0u32; }
+    return ON | CLEAR | POWER | (3u32 << 26u32) | (len << 20u32) | (17u32 << 5u32) | 31u32;
+}
+
+pub fn header(addr: u32, count: u32, writing: bool) -> u32
+ensures(result == 0u32 || (count > 0u32 && count <= 16u32 && addr <= 0x100000u32 - count && ((result >> 8u32) & 0xfffffu32) == addr)) {
+    if count == 0u32 || count > 16u32 || addr > 0x100000u32 - count { return 0u32; }
+    let cmd = if writing { ON } else { 0x90000000u32 };
+    return cmd | (addr << 8u32) | (count - 1u32);
+}
+
+pub fn packet(a: Action) -> Packet {
+    let writing = a.op == DPCD_WRITE;
+    let h = header(a.reg, a.extra, writing);
+    if h == 0u32 || a.extra > 4u32 { return Packet { ..default }; }
+    var p = Packet { len: if writing { 4u32 + a.extra } else { 4u32 }, ..default };
+    for i in 0usize..4usize {
+        let shift = 8u32 * (i as u32);
+        p.bytes[i] = (h >> (24u32 - shift)) as u8;
+        if writing && i < (a.extra as usize) { p.bytes[i + 4usize] = (a.value >> shift) as u8; }
+    }
+    return p;
+}
+// Initial, preflight busy, completion. Advance for END, retry SKIP
+// with relax. The final status must be cleared before decoding errors.
+pub fn aux_status(phase: u32, ctl: u32, v: u32, attempt: u32, elapsed: u64) -> Action
+ensures(result.op != WRITE || (phase == 2u32 && result.reg == ctl && result.value == (v | CLEAR) && (v & ON) == 0u32)) {
+    if v == u32.MAX || (phase == 0u32 && (v & POWER) == 0u32) {
+        var e = error(2);
+        e.extra = if phase == 0u32 { v } else { ctl };
+        return e;
+    }
+    if (v & ON) != 0u32 {
+        if phase != 0u32 && (attempt >= 99999u32 || elapsed >= 10000000u64) { return error(if phase == 1u32 { 3u32 } else { 5u32 }); }
+        return skip();
+    }
+    if phase == 2u32 { return write(ctl, v | CLEAR); }
+    return end();
+}
+// Validate lengths before preflight. Pass zero status while submitting.
+// Use indices 0..5 for transmit, 6..10 for receive after status clear.
+pub fn exchange(ctl: u32, tx: Packet, capacity: u32, status: u32, i: u32) -> Action
+ensures((result.op != WRITE || (i <= 5u32 && tx.len > 0u32 && tx.len <= 20u32 && capacity > 0u32 && capacity <= 20u32)) && (result.op != RAW || (i >= 6u32 && i <= 10u32 && (status & CLEAR) == 0x40000000u32))) {
+    if tx.len < 1u32 || tx.len > 20u32 || capacity < 1u32 || capacity > 20u32 { return error(4); }
+    if i < 5u32 {
+        let start = (i * 4u32) as usize;
+        if start >= (tx.len as usize) { return skip(); }
+        var word = 0u32;
+        for j in 0usize..4usize {
+            word = word << 8u32;
+            if start + j < (tx.len as usize) { word |= tx.bytes[start + j] as u32; }
+        }
+        return write(ctl +% (4u32 + 4u32 * i), word);
+    }
+    if i == 5u32 { return write(ctl, control(tx.len)); }
+    if (status & CLEAR) != 0x40000000u32 {
+        var e = error(0x10000000u32 | (status & 0x0fffffffu32));
+        e.extra = status;
+        return e;
+    }
+    let n = (status >> 20u32) & 31u32;
+    if n == 0u32 || n > capacity { return error(4); }
+    if i > 10u32 || (i - 6u32) * 4u32 >= n { return Action { value: n, ..default }; }
+    return raw(ctl +% (4u32 + (i - 6u32) * 4u32));
+}
+pub fn receive(rx: Packet, index: u32, word: u32) -> Packet {
+    if index >= 5u32 { return rx; }
+    var p = rx;
+    for i in 0usize..4usize {
+        let k = (index as usize) * 4usize + i;
+        if k < (rx.len as usize) { p.bytes[k] = (word >> (24u32 - 8u32 * (i as u32))) as u8; }
+    }
+    return p;
+}
+const BOUNDS: u32 = 1u32;
+const INVALID: u32 = 2u32;
+const NACK: u32 = 3u32;
+const DEFER: u32 = 4u32;
+pub fn reply(rx: Packet, count: u32, writing: bool) -> u32
+ensures(result == 0u32 || result == INVALID || result == BOUNDS || result == DEFER || result == NACK) {
+    if count < 1u32 || count > 16u32 { return BOUNDS; }
+    let limit = if writing { 2u32 } else { count + 1u32 };
+    if rx.len == 0u32 || rx.len > limit { return INVALID; }
+    let ack = rx.bytes[0] >> 4u8;
+    if ack == 1u8 { return NACK; }
+    if ack == 2u8 { return DEFER; }
+    if ack != 0u8 { return INVALID; }
+    if writing {
+        if rx.len == 1u32 || (rx.bytes[1] as u32) == count { return 0u32; }
+    } else if rx.len == limit { return 0u32; }
+    return INVALID;
+}
+

@@ -1,0 +1,6 @@
+import scheduler.{ Barrier };
+
+// DL3102
+fn duplicate(own fence: Barrier) -> (Barrier, Barrier) {
+    return (move fence, move fence);
+}

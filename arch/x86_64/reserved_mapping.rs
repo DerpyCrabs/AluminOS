@@ -309,7 +309,7 @@ impl Active {
         {
             match self
                 .huge_owned_ranges
-                .reserve_aligned(bytes, alignment)
+                .reserve_large(&mut self.sparse_ranges, bytes, alignment)
                 .or_else(|_| self.owned_ranges.reserve_aligned(bytes, alignment))
             {
                 Ok(span) => (span, false),
@@ -353,7 +353,9 @@ impl Active {
                 Err(error) => return Ok(Err(error)),
             }
         } else if address >= HUGE_WINDOW_START {
-            if let Ok(span) = self.tainted_4k_ranges.reserve_exact(address, bytes) {
+            if let Ok(span) = self.tainted_4k_ranges.reserve_exact(address, bytes)
+                .or_else(|_| self.sparse_ranges.reserve_exact(address, bytes))
+            {
                 (span, true)
             } else {
                 match self.huge_owned_ranges.reserve_exact(address, bytes) {
@@ -788,6 +790,13 @@ impl Active {
     ) -> Result<(), &'static str> {
         if span.start() < WINDOW_START {
             let _ = self.low_owned_ranges.release(span)?;
+            return Ok(());
+        }
+        // Splitting a sparse reservation at every populated PT strands the
+        // untouched space between them. Preserve the whole vacant interval.
+        // Commit checks each PD slot before selecting the huge leaf journal.
+        if span.start() >= HUGE_WINDOW_START && span.end() - span.start() >= owned_ranges::SPARSE_BYTES {
+            let _ = self.sparse_ranges.release(span)?;
             return Ok(());
         }
         if from_tainted {

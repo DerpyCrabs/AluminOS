@@ -1,0 +1,121 @@
+import wire.{ le, DESC, UNSUP };
+
+@repr(C)
+pub struct UsbRoute { pub path: u32 = 0u32, pub root: u8 = 0u8, pub depth: u8 = 0u8, pub slot: u8 = 0u8 }
+pub linear struct HubSlot { number: u8 }
+
+fn valid(r: UsbRoute) -> bool
+ensures(!result || (r.root > 0u8 && r.depth <= 5u8 && r.path < 1048576u32)) {
+    if r.root == 0 || r.depth > 5 || r.path >= 1048576 { return false; }
+    var bits = r.path;
+    var last = r.root;
+    for i in 0u8..r.depth {
+        last = (bits & 15) as u8;
+        if last == 0 { return false; }
+        bits = bits >> 4;
+    }
+    return bits == 0 && last == r.slot;
+}
+
+fn attach(parent: UsbRoute, own child: HubSlot) -> UsbRoute
+requires(parent.depth < 5u8)
+ensures(result.depth == parent.depth + 1u8 && result.root == parent.root) {
+    let HubSlot { number } = move child;
+    return UsbRoute { root: parent.root, depth: parent.depth + 1, slot: number,
+        path: parent.path | ((number as u32) << ((parent.depth as u32) * 4)) };
+}
+
+// Root zero signals failure. Operation 0 root, 1 child, 2 parent.
+pub fn usb_route(r: UsbRoute, op: u8, slot: u8) -> UsbRoute
+ensures(result.depth <= 5u8 && (op != 0u8 || result.root == slot)) {
+    let empty = UsbRoute { ..default };
+    if op == 0 { return UsbRoute { root: slot, slot: slot, ..default }; }
+    if !valid(r) { return empty; }
+    if op == 1 && slot > 0 && slot <= 15 && r.depth < 5 {
+        let child = HubSlot { number: slot };
+        return attach(r, move child);
+    }
+    if op != 2 || r.depth == 0 { return empty; }
+    let depth = r.depth - 1;
+    let path = r.path & ((1u32 << ((depth as u32) * 4)) - 1);
+    let last = if depth == 0 { r.root } else { ((path >> (((depth as u32) - 1) * 4)) & 15) as u8 };
+    return UsbRoute { path: path, root: r.root, depth: depth, slot: last };
+}
+
+pub fn usb_below(r: UsbRoute, ancestor: UsbRoute) -> bool
+ensures(!result || (r.depth > ancestor.depth && r.root == ancestor.root)) {
+    if !valid(r) || !valid(ancestor) || r.root != ancestor.root || r.depth <= ancestor.depth { return false; }
+    return (r.path & ((1u32 << ((ancestor.depth as u32) * 4)) - 1)) == ancestor.path;
+}
+
+@repr(C)
+pub struct UsbHub { pub error: u32 = 0u32, pub power_good_ns: u32 = 0u32, pub characteristics: u16 = 0u16,
+    pub slots: u8 = 0u8, pub bitmap: u8 = 0u8, pub length: u8 = 0u8 }
+
+pub fn usb_hub(b: Slice[u8], qemu: bool, header: bool) -> UsbHub
+ensures(result.error != 0u32 || (result.slots >= 1u8 && result.slots <= 15u8 && result.bitmap >= 1u8 && result.bitmap <= 2u8 && (header || b.len() == result.length as usize))) {
+    let bad = UsbHub { error: DESC, ..default };
+    if b.len() < 7 || (b[1] != 0x29 && b[1] != 0x2a) { return bad; }
+    let n = b[2];
+    if n == 0 || n > 15 { return UsbHub { error: UNSUP, ..default }; }
+    let used = (n + 8) / 8;
+    var len = if b[1] == 0x2a { 12u8 } else { 7u8 + 2u8 * used };
+    if qemu && b[0] == 10 && b[1] == 0x29 && n == 8 { len = 10; }
+    if b[0] != len || (!header && b.len() != len as usize) { return bad; }
+    let c = le(b, 3);
+    if !header && (c > 255 || (c & 3) == 3 || (c & 24) == 24) { return bad; }
+    return UsbHub { power_good_ns: (b[5] as u32) * 2000000, characteristics: c, slots: n, bitmap: used, length: len, ..default };
+}
+
+// Invalid bitmap returns bit 16.
+pub fn usb_changes(n: u8, b: Slice[u8]) -> u32
+ensures(result <= 65536u32) {
+    if n == 0 || n > 15 { return 65536; }
+    let used = ((n as usize) + 8) / 8;
+    if b.len() < used { return 65536; }
+    for i in used..b.len() { if b[i] != 0 { return 65536; } }
+    let bits = if used == 2 { le(b, 0) as u32 } else { b[0] as u32 };
+    if (bits >> ((n as u32) + 1)) != 0 { return 65536; }
+    return bits;
+}
+
+@repr(C)
+pub struct UsbStatus { pub error: u32 = 0u32, pub status: u16 = 0u16, pub changes: u16 = 0u16,
+    pub speed: u8 = 0u8, pub connected: bool = false, pub ready: bool = false }
+
+// Zero speed with a connected device means unknown speed.
+pub fn usb_status(b: Slice[u8], ss: bool) -> UsbStatus
+ensures(result.error != 0u32 || (result.connected == ((result.status & 1u16) != 0u16) && result.speed <= 4u8 && (result.connected || result.speed == 0u8))) {
+    let bad = UsbStatus { error: DESC, ..default };
+    if b.len() != 4 { return bad; }
+    let s = le(b, 0);
+    let c = le(b, 2);
+    if ss {
+        if (s & 0xe004) != 0 || (c & 0xff06) != 0 { return bad; }
+    } else if (s & 0xe000) != 0 || c > 31 || (s & 0x600) == 0x600 { return bad; }
+    let on = (s & 1) != 0;
+    let ready = if ss { (s & 0x3ff) == 0x203 } else { (s & 0x11f) == 0x103 };
+    var speed = 0u8;
+    if on {
+        if ss { if (s & 0x1c00) == 0 { speed = 4; } }
+        else { speed = if (s & 512) != 0 { 2u8 } else if (s & 1024) != 0 { 3u8 } else { 1u8 }; }
+    }
+    return UsbStatus { status: s, changes: c, speed: speed, connected: on, ready: ready, ..default };
+}
+
+// Setup words are little endian. 0 descriptor(length), 1 status, 2 power,
+// 3 reset. For 4 clear one changed bit specified by arg, in ascending order.
+// Zero skips absent bits or rejects an invalid slot or operation.
+pub fn usb_setup(op: u8, slot: u8, arg: u8, changes: u16, ss: bool) -> u64
+ensures(op == 0u8 || result == 0u64 || (slot >= 1u8 && slot <= 15u8 && ((result >> 32u64) & 255u64) == slot as u64)) {
+    if op == 0 { return 0x290006a0u64 | ((arg as u64) << 48); }
+    if slot < 1 || slot > 15 { return 0; }
+    let idx = (slot as u64) << 32;
+    if op == 1 { return idx | 0x40000000000a3u64; }
+    if op == 2 { return idx | 0x80323u64; }
+    if op == 3 { return idx | 0x40323u64; }
+    if op != 4 || arg >= 8 || (changes & (1u16 << (arg as u16))) == 0 { return 0; }
+    if (!ss && arg >= 5) || (ss && (arg == 1 || arg == 2)) { return 0; }
+    let features = [16u64, 17u64, 18u64, 19u64, 20u64, 29u64, 25u64, 26u64];
+    return idx | 0x123u64 | (features[arg as usize] << 16);
+}

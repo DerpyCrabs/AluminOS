@@ -1,0 +1,4 @@
+import reachability.{ Probe };
+
+// DL3101
+fn abandon(own probe: Probe) {}

@@ -1,0 +1,6 @@
+import resources.{ Endpoint };
+
+// DL3102
+fn duplicate(own end: Endpoint) -> (Endpoint, Endpoint) {
+    return (move end, move end);
+}

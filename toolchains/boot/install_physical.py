@@ -25,8 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ext4'))
 import browser_volume as volume
 
 MODULES = {'launch-contract': 'launch-v3', 'boot-time': 'time-v1',
-           'https-root.der': 'https-root-v1', 'https-nonce': 'https-nonce-v1',
-           'browser-resources.tar': 'browser-resources-v1'}
+           'https-root.der': 'https-root-v1', 'https-nonce': 'https-nonce-v1'}
 SHARED = {'root-volume': 'root-volume-v1', 'journal-key': 'journal-key-v1',
           'trial-watchdog': 'trial-watchdog-v1', 'wifi.conf': 'wifi-profile-v1',
           'intel.vbt': 'intel-vbt-v1', 'browser-url': 'browser-url-v1'}
@@ -39,10 +38,7 @@ def digest(path):
 
 
 def resources(bundle):
-    files = volume.resources(bundle, digest(bundle))
-    if any(not name.startswith(('res/', 'licenses/')) for name in files):
-        raise ValueError('bundle contains paths outside res/ and licenses/')
-    return files
+    return volume.desktop_resources(bundle)
 
 
 def guard_mount(image):
@@ -270,10 +266,7 @@ def verify(config, root, image):
     elif magic[:2] == b'\x1f\x8b':
         raise ValueError(f'gzip kernel requires $boot():/ prefix in limine.conf: {kernel_path}')
     if image:
-        bundles = [p for key, p, _ in paths if key == 'module_path' and p.name == 'browser-resources.tar']
-        if len(bundles) != 1:
-            raise ValueError('expected one browser resource module')
-        verify_ext4(image, resources(bundles[0]))
+        verify_ext4(image, resources(kernel_path.parent))
     return dict(verified=True, references=len(paths))
 
 
@@ -296,7 +289,7 @@ def install(args, esp, root):
         guard_mount(args.ext4)
     if args.bootnext:
         guard_bootnext(args.bootnext)
-    bundle = fat/'browser-resources.tar'
+    bundle = fat
     resources(bundle)
     config_path = esp/'limine.conf'
     old = config_path.read_bytes() if config_path.exists() else b''
@@ -328,7 +321,7 @@ def install(args, esp, root):
                 with kernel.open('rb') as src, gzip.open(source, 'wb', compresslevel=1) as dst:
                     shutil.copyfileobj(src, dst)
         needed = (16 << 20) + len(old) + source.stat().st_size + sum(
-            (fat/name).stat().st_size for name in MODULES if name != 'boot-time') + 8 + len(peer or b'')
+            (fat/name).stat().st_size for name in MODULES if name != 'boot-time') + sum(map(len,resources(fat).values())) + 8 + len(peer or b'')
         free = shutil.disk_usage(root).free
         if free < needed:
             raise ValueError(f'ESP needs {needed} bytes, {free} available')
@@ -336,6 +329,8 @@ def install(args, esp, root):
         gen = esp/f'gen-{time.time_ns()}-{kernel_hash[:10]}'
         gen.mkdir()
         shutil.copyfile(source, gen/source.name)
+    for name in ('res', 'licenses'):
+        if (fat/name).is_dir(): shutil.copytree(fat/name, gen/name)
     modules = dict(MODULES)
     for name in modules:
         if name != 'boot-time':
@@ -346,7 +341,7 @@ def install(args, esp, root):
         modules['journal-peer'] = 'journal-peer-v1'
     if old:
         (gen/'previous-limine.conf').write_bytes(old)
-    manifest = dict(generation=gen.name, kernel_sha256=kernel_hash, resources_sha256=digest(gen/bundle.name),
+    manifest = dict(generation=gen.name, kernel_sha256=kernel_hash, resources_sha256=volume.desktop_digest(resources(gen)),
                     timestamp=now, compressed=args.compress_kernel, watchdog=args.watchdog,
                     ext4=str(args.ext4) if args.ext4 else None)
     (gen/'manifest.json').write_text(json.dumps(manifest)+'\n')
@@ -361,7 +356,7 @@ def install(args, esp, root):
                 lines.extend([f'    module_path: boot():/{path.relative_to(root)}', f'    module_string: aluminos-{tag}'])
     config = '\n'.join(lines)+'\n'
     verify(config, root, None)
-    resources(gen/bundle.name)
+    resources(gen)
     temporary = esp/'limine.conf.tmp'
     temporary.unlink(missing_ok=True)
     temporary.write_text(config)
@@ -385,7 +380,7 @@ def install(args, esp, root):
             if hashlib.file_digest(staged, 'sha256').hexdigest() != kernel_hash:
                 raise ValueError('staged kernel digest mismatch')
     if args.ext4:
-        sync_ext4_resources(args.ext4, gen/bundle.name)
+        sync_ext4_resources(args.ext4, gen)
         with args.ext4.open('rb') as image:
             os.fsync(image.fileno())
     os.replace(temporary, config_path)

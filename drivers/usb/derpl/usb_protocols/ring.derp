@@ -1,0 +1,137 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import wire.{ BOUNDS, BUSY, COMPLETION };
+
+@repr(C)
+pub struct UsbTrb { pub parameter: u64 = 0u64, pub status: u32 = 0u32, pub control: u32 = 0u32 }
+
+@repr(C)
+pub struct UsbFields { pub kind: u8, pub completion: u8, pub slot: u8, pub endpoint: u8 }
+
+pub fn usb_trb(kind: u8, parameter: u64, status: u32, flags: u32) -> UsbTrb
+ensures(result.control == ((kind as u32) << 10u32 | flags)) {
+    return UsbTrb { parameter: parameter, status: status, control: ((kind as u32) << 10) | flags };
+}
+
+pub fn usb_fields(t: UsbTrb) -> UsbFields
+ensures(result.kind < 64u8 && result.endpoint < 32u8) {
+    return UsbFields { kind: ((t.control >> 10) & 63) as u8, completion: (t.status >> 24) as u8,
+        slot: (t.control >> 24) as u8, endpoint: ((t.control >> 16) & 31) as u8 };
+}
+
+@repr(C)
+pub struct UsbRing {
+    pub id: u64 = 0u64, pub dequeue: u64 = 0u64, pub error: u32 = 0u32,
+    pub available: u32 = 0u32, pub offset: u32 = 0u32, pub link_at: u32 = 0u32,
+    pub trb: UsbTrb, pub link: UsbTrb,
+}
+
+pub linear struct Reservation { at: u32, cycle: u32 }
+pub linear struct TransferTicket { pending: u32, id: u64 }
+enum Live { Empty, Pending(TransferTicket) }
+struct Cursor { id: u64 = 0u64, base: u64 = 0u64, size: u32 = 0u32, next: u32 = 0u32, cycle: u32 = 1u32 }
+struct Table { serial: u64, cursors: [Cursor; 1024], tickets: [Live; 1024] }
+static RINGS: StaticIrqLinearOrderedMutex[Table, 2] = StaticIrqLinearOrderedMutex::[Table, 2].new(
+    Table { serial: 0u64, cursors: [Cursor { ..default }; 1024], tickets: [Live.Empty; 1024] });
+
+fn blank(error: u32) -> UsbRing
+ensures(result.error == error && result.id == 0u64) {
+    return UsbRing { error: error, trb: UsbTrb { ..default }, link: UsbTrb { ..default }, ..default };
+}
+
+fn state(c: Cursor, pending: u32) -> UsbRing
+requires(c.size >= 16u32 && c.size <= 4096u32 && c.next < c.size - 1u32 && pending <= c.size - 2u32 && c.base <= u64.MAX - (c.size as u64) * 16u64)
+ensures(result.available + pending == c.size - 2u32 && result.id == c.id) {
+    var r = blank(0);
+    r.id = c.id;
+    r.available = c.size - 2 - pending;
+    r.dequeue = (c.base + (c.next as u64) * 16) | c.cycle as u64;
+    return r;
+}
+
+fn start(inout t: Table, base: u64, size: u32) -> UsbRing
+ensures(result.error != 0u32 || (size >= 16u32 && size <= 4096u32 && result.available == size - 2u32 && base % 64u64 == 0u64)) {
+    if base % 64 != 0 || size < 16 || size > 4096 || base > u64.MAX - (size as u64) * 16 || t.serial > u64.MAX - 2048 { return blank(BOUNDS); }
+    for i in 0usize..1024usize {
+        if t.cursors[i].id == 0 && t.serial <= u64.MAX - 2048 {
+            t.serial += 1024;
+            let c = Cursor { id: t.serial + (i as u64), base: base, size: size, ..default };
+            t.cursors[i] = c;
+            return state(c, 0);
+        }
+    }
+    return blank(BUSY);
+}
+
+pub fn usb_ring_open(base: u64, size: u32) -> UsbRing can(LockLevel <= 2) {
+    return RINGS.with::[UsbRing](|inout t| start(inout t, base, size));
+}
+
+fn publish(own reservation: Reservation, trb: UsbTrb, base: u64, size: u32, inout r: UsbRing) {
+    let Reservation { at, cycle } = move reservation;
+    r.offset = at << 4;
+    r.trb = trb;
+    r.trb.control = (trb.control & 0xfffffffeu32) | cycle;
+    if size >= 2 && at == size - 2u32 {
+        r.link_at = (size - 1) << 4;
+        r.link = usb_trb(6, base, 0, 2 | cycle);
+    }
+}
+
+fn update(inout live: Live, id: u64, pending: u32) {
+    match move live {
+        Live.Empty => {},
+        Live.Pending(ticket) => { let TransferTicket { pending: _, id: _ } = move ticket; },
+    }
+    if pending == 0 { live = Live.Empty; } else {
+        let next = TransferTicket { pending: pending, id: id };
+        live = Live.Pending(move next);
+    }
+}
+
+// 0 inspect, 1 submit, 2 complete count, 3 release after quiescence.
+fn step(inout t: Table, id: u64, op: u32, count: u32, trb: UsbTrb) -> UsbRing
+ensures(result.error != 0u32 || (op <= 3u32 && (op == 3u32 || result.id == id))) {
+    let i = (id & 1023) as usize;
+    var c = t.cursors[i];
+    if id == 0 || c.id != id || c.size < 16 || c.size > 4096 || c.next >= c.size - 1 || c.base > u64.MAX - (c.size as u64) * 16 { return blank(BOUNDS); }
+    var pending = match t.tickets[i] { Live.Empty => 0u32, Live.Pending(h) => if h.id == id { h.pending } else { u32.MAX } };
+    if pending > c.size - 2 { return blank(BOUNDS); }
+    if op == 0 { return state(c, pending); }
+    if op == 3 {
+        update(inout t.tickets[i], id, 0);
+        t.cursors[i] = Cursor { ..default };
+        return blank(0);
+    }
+    if op == 2 {
+        if count == 0 || count > pending { return blank(COMPLETION); }
+        pending -= count;
+        update(inout t.tickets[i], id, pending);
+        return state(c, pending);
+    }
+    if op != 1 { return blank(BOUNDS); }
+    if pending == c.size - 2 { return blank(BUSY); }
+    let slot = Reservation { at: c.next, cycle: c.cycle };
+    c.next += 1;
+    if c.next == c.size - 1 { c.next = 0; c.cycle = c.cycle ^ 1; }
+    pending += 1;
+    var result_state = state(c, pending);
+    publish(move slot, trb, c.base, c.size, inout result_state);
+    update(inout t.tickets[i], id, pending);
+    t.cursors[i] = c;
+    return result_state;
+}
+
+pub fn usb_ring(id: u64, op: u32, count: u32, trb: UsbTrb) -> UsbRing can(LockLevel <= 2) {
+    return RINGS.with::[UsbRing](|inout t| step(inout t, id, op, count, trb));
+}
+
+@repr(C)
+pub struct UsbConsumer { pub size: u32, pub next: u32, pub cycle: u32, pub offset: u32, pub ready: bool }
+
+// Start at next zero and cycle one. Return readiness and offset before advancing.
+pub fn usb_consumer(size: u32, next: u32, cycle: u32, control: u32, advance: bool) -> UsbConsumer
+ensures(result.size == 0u32 || (result.next < size && result.offset == next * 16u32 && result.cycle <= 1u32 && result.ready == ((control & 1u32) == cycle))) {
+    if size < 16 || size > 4096 || next >= size || cycle > 1 { return UsbConsumer { size: 0, next: 0, cycle: 0, offset: 0, ready: false }; }
+    let wrap = advance && next + 1 == size;
+    return UsbConsumer { size: size, next: if wrap { 0u32 } else if advance { next + 1 } else { next }, cycle: if wrap { cycle ^ 1 } else { cycle }, offset: next * 16, ready: (control & 1) == cycle };
+}

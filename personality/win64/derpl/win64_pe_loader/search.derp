@@ -1,0 +1,276 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.text.{ slice_find_byte, slice_trim, ascii_to_lower };
+import bytes.{ eq, append, byte, z, OOM, MISSING, INVALID };
+import catalog.{ leaf };
+
+pub linear struct Folder { pub pid: u64, pub cookie: u64, pub temporary: bool, pub path: Vec[u8] }
+
+impl Folder {
+    pub fn dispose(own self) can(Alloc) {
+        let Folder { pid: _, cookie: _, temporary: _, path } = move self;
+        (move path).dispose();
+    }
+}
+
+fn slash(b: u8) -> bool { return b == 47 || b == 92; }
+
+fn strip(s: Slice[u8]) -> Slice[u8] {
+    var i = 0usize;
+    var n = s.len();
+    while i < n && s[i] == 0 { i += 1; }
+    while n > i && s[n - 1] == 0 { n -= 1; }
+    if n - i >= 4 && s[i] == 92 && (s[i + 1] == 92 || s[i + 1] == 63) && s[i + 2] == 63 && s[i + 3] == 92 { i += 4; }
+    if n - i >= 2 && s[i + 1] == 58 && ascii_to_lower(s[i]) >= 97 && ascii_to_lower(s[i]) <= 122 { i += 2; }
+    return s[i..n];
+}
+
+fn join_parts(inout b: Vec[u8], s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var p = 0usize;
+    while p < s.len() {
+        if slash(s[p]) {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p < s.len() && !slash(s[p]) {
+            ensure(s[p] != 0, INVALID);
+            p += 1;
+        }
+        let part = s[start..p];
+        if eq(part, ".") { continue; }
+        if eq(part, "..") {
+            var n = b.len();
+            while n > 0 && b.as_slice()[n - 1] != 47 { n -= 1; }
+            if n != 0 { b.truncate(n - 1); }
+        } else {
+            try byte(inout b, 47);
+            try append(inout b, part);
+        }
+    }
+    return Ok(());
+}
+
+pub fn normalize(inout b: Vec[u8], raw: Slice[u8], cwd: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    b.clear();
+    let s = strip(raw);
+    if s.len() == 0 || !slash(s[0]) {
+        let c = strip(cwd);
+        try join_parts(inout b, if c.len() == 0 { "/native/win64" } else { c });
+    }
+    try join_parts(inout b, s);
+    if b.len() == 0 {
+        try byte(inout b, 47);
+    }
+    return Ok(());
+}
+
+pub fn set_dir(inout dirs: LinearVec[Folder], pid: u64, cookie: u64, raw: Slice[u8], cwd: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var path = Vec::[u8].new();
+    let s = slice_trim(raw);
+    if s.len() == 0 && cookie != 0 {
+        (move path).dispose();
+        return Err(87u32);
+    }
+    if s.len() != 0 {
+        try normalize(inout path, s, cwd) else |e| {
+            (move path).dispose();
+            return Err(e);
+        };
+    }
+    let n = dirs.len();
+    try dirs.push_or_dispose(Folder { pid: pid, cookie: cookie, temporary: false, path: move path }) else |e| return Err(OOM);
+    if cookie == 0 {
+        for i in 0usize..n {
+            if dirs.at[i].pid == pid && dirs.at[i].cookie == 0 {
+                if let Some(old) = dirs.remove(i) {
+                    (move old).dispose();
+                }
+                break;
+            }
+        }
+    }
+    return Ok(());
+}
+
+pub fn remove_dir(inout dirs: LinearVec[Folder], pid: u64, cookie: u64) -> Result[(), u32] can(Alloc) {
+    for i in 0usize..dirs.len() {
+        if dirs.at[i].cookie == cookie && (dirs.at[i].pid == pid || (pid == 0 && cookie != 0)) {
+            if let Some(old) = dirs.remove(i) {
+                (move old).dispose();
+            }
+            return Ok(());
+        }
+    }
+    return Err(MISSING);
+}
+
+fn unique(inout dirs: Vec[u8], s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    if s.len() == 0 { return Ok(()); }
+    var i = 0usize;
+    while i < dirs.len() {
+        let item = try z(dirs.as_slice(), i);
+        if eq(item, s) {
+            return Ok(()); } i += item.len() + 1;
+    }
+    try append(inout dirs, s);
+    return byte(inout dirs, 0);
+}
+
+fn extras(dirs: LinearVec[Folder], pid: u64, cwd: Slice[u8], path: Slice[u8], inout b: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    if pid == 0 { return Ok(()); }
+    for pass in 0usize..2usize {
+        var i = dirs.len();
+        while i > 0 { i -= 1;
+            if dirs.at[i].pid == pid && ((pass == 0) == (dirs.at[i].cookie == 0)) {
+                try unique(inout b, dirs.at[i].path.as_slice());
+            }
+        }
+    }
+    var tmp = Vec::[u8].new();
+    defer (move tmp).dispose();
+    var p = 0usize;
+    while p < path.len() {
+        let start = p;
+        while p < path.len() && path[p] != 59 { p += 1; }
+        let s = slice_trim(path[start..p]);
+        p += 1;
+        var l = 0usize;
+        var h = s.len();
+        while l < h && s[l] == 34 { l += 1; }
+        while h > l && s[h - 1] == 34 { h -= 1; }
+        if l < h {
+            try normalize(inout tmp, slice_trim(s[l..h]), cwd);
+            if tmp.len() > 1 {
+                try unique(inout b, tmp.as_slice());
+            }
+        }
+    }
+    return Ok(());
+}
+
+fn emit(inout b: Vec[u8], dir: Slice[u8], name: Slice[u8], ext: bool) -> Result[(), u32] can(Alloc) {
+    if dir.len() != 0 {
+        try append(inout b, dir);
+        try byte(inout b, 47);
+    }
+    try append(inout b, name);
+    if ext {
+        try append(inout b, ".dll");
+    }
+    return byte(inout b, 0);
+}
+
+fn graphics(s: Slice[u8]) -> bool {
+    return eq(s, "d3d12.dll") || eq(s, "d3d12core.dll") || eq(s, "d3d11.dll") || eq(s, "d3d10core.dll") || eq(s, "d3d9.dll") || eq(s, "dxgi.dll");
+}
+
+pub fn lower(inout b: Vec[u8], s: Slice[u8], ext: bool) -> Result[(), u32] can(Alloc) {
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if c >= 128 {
+            try byte(inout b, 192 | (c >> 6));
+            try byte(inout b, 128 | (c & 63));
+        } else {
+            try byte(inout b, ascii_to_lower(c));
+        }
+    }
+    if ext && s.len() != 0 && slice_find_byte(s, 46) == None {
+        try append(inout b, ".dll");
+    }
+    return Ok(());
+}
+
+pub fn candidates(
+    dirs: LinearVec[Folder],
+    pid: u64,
+    raw: Slice[u8],
+    exe: Slice[u8],
+    cwd: Slice[u8],
+    path: Slice[u8],
+    flags: u32,
+    inout b: Vec[u8]
+) -> Result[(), u32] can(Alloc) {
+    ensure(slice_find_byte(raw, 0) == None && slice_find_byte(exe, 0) == None, INVALID);
+    let base = leaf(raw);
+    let ext = base.len() > 0 && slice_find_byte(base, 46) == None;
+    let explicit = base.len() != raw.len();
+    var low = Vec::[u8].new();
+    defer (move low).dispose();
+    try lower(inout low, base, false);
+    let k = low.as_slice();
+    if graphics(k) {
+        try emit(inout b, "/native/win64/dlls", k, false);
+    }
+    var full = Vec::[u8].new();
+    defer (move full).dispose();
+    if explicit {
+        try normalize(inout full, raw, cwd);
+        try emit(inout b, "", full.as_slice(), false);
+        if ext {
+            try emit(inout b, "", full.as_slice(), true);
+        }
+        if !slash(raw[0]) && !(raw.len() >= 2 && raw[1] == 58) && exe.len() > 0 {
+            var rel = Vec::[u8].new();
+            defer (move rel).dispose();
+            try append(inout rel, exe);
+            try byte(inout rel, 47);
+            var i = 0usize;
+            while i + 1 < raw.len() && raw[i] == 46 && slash(raw[i + 1]) { i += 2; }
+            while i < raw.len() {
+                try byte(inout rel, if raw[i] == 92 { 47u8 } else { raw[i] });
+                i += 1;
+            }
+            if !eq(rel.as_slice(), full.as_slice()) {
+                try emit(inout b, "", rel.as_slice(), false);
+                if ext {
+                    try emit(inout b, "", rel.as_slice(), true);
+                }
+            }
+        }
+    }
+    var extra = Vec::[u8].new();
+    defer (move extra).dispose();
+    let mask = flags & 0x1f00;
+    var scope = dirs.len();
+    if (mask & 0x100) != 0 {
+        var i = dirs.len();
+        while i != 0 {
+            i -= 1;
+            if dirs.at[i].pid == pid && dirs.at[i].temporary {
+                scope = i;
+                break;
+            }
+        }
+    }
+    if mask == 0 || (mask & 0x1400) != 0 {
+        try extras(dirs, pid, cwd, if mask == 0 { path } else { "" }, inout extra);
+    }
+    try normalize(inout full, cwd, cwd);
+    for j in 0usize..4usize {
+        let add = j % 2 == 1;
+        if (add && !ext) || (j >= 2 && eq(base, k)) { continue; }
+        let name = if j < 2 { base } else { k };
+        if scope < dirs.len() {
+            try emit(inout b, dirs.at[scope].path.as_slice(), name, add);
+        }
+        if exe.len() != 0 && (mask == 0 || (mask & 0x1200) != 0) {
+            try emit(inout b, exe, name, add);
+        }
+        var p = 0usize;
+        while p < extra.len() {
+            let s = try z(extra.as_slice(), p);
+            if scope == dirs.len() || !eq(s, dirs.at[scope].path.as_slice()) {
+                try emit(inout b, s, name, add);
+            }
+            p += s.len() + 1;
+        }
+        if mask == 0 || (mask & 0x1800) != 0 {
+            try emit(inout b, "/native/win64/dlls", name, add);
+            try emit(inout b, "/native/win64", name, add);
+        }
+        if mask == 0 && !explicit && !eq(full.as_slice(), exe) {
+            try emit(inout b, full.as_slice(), name, add);
+        }
+    }
+    return Ok(());
+}

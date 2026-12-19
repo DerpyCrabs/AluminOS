@@ -1,4 +1,4 @@
-// 2-level pointer-stable Chunked Generational Slab (`ChunkedSlab[T]`).
+// 2-level pointer-stable Chunked Generational Slab (`LinearChunkedSlab[T]`).
 // - 0 bytes allocated at boot until first insertion.
 // - Chunks of 64 slots never move once allocated (zero copy-on-grow).
 // - O(1) insert, O(1) lookup, O(1) remove with ABA-proof 64-bit monotonic tags.
@@ -9,15 +9,14 @@ import math.{
 };
 import alloc.{ alloc_zeroed, free_typed };
 
-pub struct Chunk[T] {
-    pub tags: [u64; CHUNK_SIZE],
-    pub next_free: [u32; CHUNK_SIZE],
-    pub items: [T; CHUNK_SIZE],
+struct Chunk[linear T] {
+    tags: [u64; CHUNK_SIZE],
+    next_free: [u32; CHUNK_SIZE],
+    items: [T; CHUNK_SIZE],
 }
 
 @trusted_send
-@trusted_sync_shared
-pub struct ChunkedSlab[T] {
+pub linear struct LinearChunkedSlab[linear T] {
     dir: *mut*mut Chunk[T],
     dir_cap: usize,
     chunks: usize,
@@ -26,9 +25,9 @@ pub struct ChunkedSlab[T] {
     free_head: u32,
 }
 
-impl[T] ChunkedSlab[T] {
-    pub fn new() -> ChunkedSlab[T] {
-        return ChunkedSlab {
+impl[linear T] LinearChunkedSlab[T] {
+    pub fn new() -> LinearChunkedSlab[T] {
+        return LinearChunkedSlab {
             dir: null_mut::[*mut Chunk[T]](),
             dir_cap: 0usize,
             chunks: 0usize,
@@ -99,7 +98,8 @@ impl[T] ChunkedSlab[T] {
         return true;
     }
 
-    pub fn insert(inout self, val: T) -> u64 {
+    // Mint a lease only once its slot exists, so allocation failure cannot lose an owner.
+    pub fn insert_with(inout self, make: scoped fn(u64) -> T) -> u64 {
         let next_s = next_serial(self.serial);
         if next_s == 0u64 {
             return 0u64;
@@ -119,12 +119,13 @@ impl[T] ChunkedSlab[T] {
             return 0u64;
         }
         let tag = pack_tag(next_s, idx);
+        let item = make(tag);
         trust(RawPtr) {
             let chunk = *ptr_add(self.dir, ci);
             self.free_head = (*chunk).next_free[si];
             (*chunk).next_free[si] = FREE_NONE;
             (*chunk).tags[si] = tag;
-            (*chunk).items[si] = val;
+            (*chunk).items[si] = move item;
         }
         self.serial = next_s;
         self.len += 1usize;
@@ -147,45 +148,23 @@ impl[T] ChunkedSlab[T] {
         };
     }
 
-    pub fn get(self, tag: u64) -> Option[T] {
-        if !tag_valid_shape(tag) {
-            return None;
-        }
+    pub fn with[R](self, tag: u64, read: scoped fn(T) -> R) -> Option[R] {
+        if !self.contains(tag) { return None; }
         let idx = unpack_index(tag);
-        let ci = chunk_of(idx);
-        let si = slot_of(idx);
-        if ci >= self.chunks {
-            return None;
-        }
         return trust(RawPtr) {
-            let chunk = *ptr_add(self.dir, ci);
-            if (*chunk).tags[si] != tag {
-                None
-            } else {
-                Some((*chunk).items[si])
-            }
+            let chunk = *ptr_add(self.dir, chunk_of(idx));
+            Some(read((*chunk).items[slot_of(idx)]))
         };
     }
 
-    pub fn set(inout self, tag: u64, val: T) -> bool {
-        if !tag_valid_shape(tag) {
-            return false;
-        }
+    pub fn with_mut(inout self, tag: u64, edit: scoped fn(inout T)) -> bool {
+        if !self.contains(tag) { return false; }
         let idx = unpack_index(tag);
-        let ci = chunk_of(idx);
-        let si = slot_of(idx);
-        if ci >= self.chunks {
-            return false;
+        trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, chunk_of(idx));
+            edit(inout (*chunk).items[slot_of(idx)]);
         }
-        return trust(RawPtr) {
-            let chunk = *ptr_add(self.dir, ci);
-            if (*chunk).tags[si] != tag {
-                false
-            } else {
-                (*chunk).items[si] = val;
-                true
-            }
-        };
+        return true;
     }
 
     pub fn remove(inout self, tag: u64) -> Option[T] {
@@ -198,23 +177,16 @@ impl[T] ChunkedSlab[T] {
         if ci >= self.chunks {
             return None;
         }
-        let found = trust(RawPtr) {
+        trust(RawPtr) {
             let chunk = *ptr_add(self.dir, ci);
-            if (*chunk).tags[si] != tag {
-                None
-            } else {
-                let val = (*chunk).items[si];
-                (*chunk).tags[si] = 0u64;
-                (*chunk).next_free[si] = self.free_head;
-                self.free_head = idx as u32;
-                Some(val)
-            }
-        };
-        if let Some(v) = found {
+            if (*chunk).tags[si] != tag { return None; }
+            let val = move (*chunk).items[si];
+            (*chunk).tags[si] = 0u64;
+            (*chunk).next_free[si] = self.free_head;
+            self.free_head = idx as u32;
             self.len -= 1usize;
-            return Some(v);
+            return Some(move val);
         }
-        return None;
     }
 
     pub fn slot_tag(self, ci: usize, si: usize) -> u64 {
@@ -227,36 +199,15 @@ impl[T] ChunkedSlab[T] {
         };
     }
 
-    pub fn slot_get(self, ci: usize, si: usize) -> Option[T] {
-        if ci >= self.chunks || si >= CHUNK_SIZE {
-            return None;
-        }
-        return trust(RawPtr) {
-            let chunk = *ptr_add(self.dir, ci);
-            if (*chunk).tags[si] == 0u64 {
-                None
-            } else {
-                Some((*chunk).items[si])
+    pub fn clear_and_free(inout self) can(T.dispose) {
+        if self.len != 0usize {
+            for ci in 0usize..self.chunks {
+                for si in 0usize..CHUNK_SIZE {
+                    let tag = self.slot_tag(ci, si);
+                    if let Some(item) = self.remove(tag) { (move item).dispose(); }
+                }
             }
-        };
-    }
-
-    pub fn slot_set(inout self, ci: usize, si: usize, val: T) -> bool {
-        if ci >= self.chunks || si >= CHUNK_SIZE {
-            return false;
         }
-        return trust(RawPtr) {
-            let chunk = *ptr_add(self.dir, ci);
-            if (*chunk).tags[si] == 0u64 {
-                false
-            } else {
-                (*chunk).items[si] = val;
-                true
-            }
-        };
-    }
-
-    pub fn clear_and_free(inout self) {
         for i in 0usize..self.chunks {
             trust(RawPtr) {
                 let chunk = *ptr_add(self.dir, i);
@@ -270,17 +221,59 @@ impl[T] ChunkedSlab[T] {
         self.len = 0usize;
         self.free_head = FREE_NONE;
     }
+
+    pub fn dispose(own self) can(T.dispose) {
+        var slab = move self;
+        slab.clear_and_free();
+        let LinearChunkedSlab { dir: _, dir_cap: _, chunks: _, len: _, serial: _, free_head: _ } = move slab;
+    }
 }
 
-pub struct VecChunk[T] {
-    pub items: [T; CHUNK_SIZE],
+// Copyable payloads keep the direct get/set API. Only the owner is linear.
+@trusted_send
+pub linear struct ChunkedSlab[T] {
+    slots: LinearChunkedSlab[T],
+}
+
+impl[T] ChunkedSlab[T] {
+    pub fn new() -> ChunkedSlab[T] {
+        return ChunkedSlab { slots: LinearChunkedSlab::[T].new() };
+    }
+
+    pub fn len(self) -> usize { return self.slots.len(); }
+    pub fn is_empty(self) -> bool { return self.slots.is_empty(); }
+    pub fn chunk_count(self) -> usize { return self.slots.chunk_count(); }
+    pub fn slot_capacity(self) -> usize { return self.slots.slot_capacity(); }
+    pub fn contains(self, tag: u64) -> bool { return self.slots.contains(tag); }
+    pub fn insert(inout self, val: T) -> u64 { return self.slots.insert_with(|tag| val); }
+    pub fn remove(inout self, tag: u64) -> Option[T] { return self.slots.remove(tag); }
+    pub fn get(self, tag: u64) -> Option[T] { return self.slots.with::[T](tag, |item| item); }
+    pub fn set(inout self, tag: u64, val: T) -> bool {
+        return self.slots.with_mut(tag, |inout item| { item = val; });
+    }
+    pub fn slot_tag(self, ci: usize, si: usize) -> u64 { return self.slots.slot_tag(ci, si); }
+    pub fn slot_get(self, ci: usize, si: usize) -> Option[T] {
+        return self.get(self.slot_tag(ci, si));
+    }
+    pub fn slot_set(inout self, ci: usize, si: usize, val: T) -> bool {
+        let tag = self.slot_tag(ci, si);
+        return self.set(tag, val);
+    }
+    pub fn clear_and_free(inout self) { self.slots.clear_and_free(); }
+    pub fn dispose(own self) {
+        let ChunkedSlab { slots } = move self;
+        (move slots).dispose();
+    }
+}
+
+struct VecChunk[T] {
+    items: [T; CHUNK_SIZE],
 }
 
 // 2-level pointer-stable growable array (64-element chunks, 0 bytes at boot,
 // zero copy-on-grow, O(1) indexed get/set). Keeps all RawPtr/Ffi inside chunked_slab.
 @trusted_send
-@trusted_sync_shared
-pub struct ChunkedVec[T] {
+pub linear struct ChunkedVec[T] {
     dir: *mut*mut VecChunk[T],
     dir_cap: usize,
     chunks: usize,
@@ -398,5 +391,11 @@ impl[T] ChunkedVec[T] {
         self.dir_cap = 0usize;
         self.chunks = 0usize;
         self.len = 0usize;
+    }
+
+    pub fn dispose(own self) {
+        var vec = move self;
+        vec.clear_and_free();
+        let ChunkedVec { dir: _, dir_cap: _, chunks: _, len: _ } = move vec;
     }
 }

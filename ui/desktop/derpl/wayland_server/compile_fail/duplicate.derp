@@ -1,0 +1,3 @@
+import state.{ Commit };
+// DL3102
+fn duplicate(own c: Commit, submit: fn(own Commit)) { submit(move c); submit(move c); }

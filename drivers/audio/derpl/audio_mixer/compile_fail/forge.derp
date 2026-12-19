@@ -1,0 +1,7 @@
+import bus.{ ChannelHandle };
+
+// DL2001
+@max_stack(4096)
+fn forge() -> ChannelHandle {
+    return ChannelHandle { owner: 1u64, token: 1u64 };
+}

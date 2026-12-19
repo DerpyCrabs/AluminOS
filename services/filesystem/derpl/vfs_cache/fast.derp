@@ -1,0 +1,161 @@
+import std.alloc.mem.{ alloc_typed, free_typed };
+import owner.{ CPU, I, TREE, WB, access, ShardGuard, counter, seq };
+import types.{ Bytes, Metadata, blank, SEED, POSITIVE, NEGATIVE, fits };
+
+@repr(C)
+pub struct Path {
+    pub mount: u64 = 0, pub start: u32 = 2, pub path: Bytes, pub absolute: bool = true, pub follow: bool = true,
+    pub uid: u32 = 0, pub gid: u32 = 0, pub cpu: usize = 0
+}
+@repr(C)
+pub struct Proof {
+    pub valid: bool = false, pub tree: u64 = 0, pub d_shard: usize = 0, pub d_seq: u64 = 0, pub i_shard: usize = 0, pub i_seq: u64 = 0
+}
+@repr(C)
+pub struct FastStat {
+    pub status: u32 = 0, pub meta: Metadata, pub proof: Proof, pub fc_shard: usize = 255, pub fc_seq: u64 = 0, pub wb: u64 = 0
+}
+pub fn no_stat() -> FastStat { return FastStat { meta: blank(), proof: Proof { ..default }, ..default }; }
+struct Slot {
+    mount: u64, start: u32, uid: u32, gid: u32, absolute: bool, follow: bool, hash: u64, len: usize,
+    bytes: [u8; 224] = [0u8; 224], dir: u32, stat: FastStat
+}
+impl Slot {
+    fn same(self, q: Path, key: Bytes, h: u64) -> bool {
+        if self.mount != q.mount || self.start != q.start || self.uid != q.uid || self.gid != q.gid || self.hash != h || self.len != key.len { return false; }
+        let b = key.slice();
+        for i in 0usize..key.len { if self.bytes[i] != b[i] { return false; } }
+        return true;
+    }
+}
+// 128 two-way prefix sets followed by 64 two-way stat sets. Slots are
+// allocated on first use and promoted by swapping addresses.
+struct Local { slots: [usize; 384] = [0usize; 384] }
+fn local(g: ShardGuard, create: bool) -> *mut Local can(Alloc) {
+    if create && g.data() == 0 {
+        let p = alloc_typed::[Local](1);
+        if p as usize != 0 { trust(RawPtr) { *p = Local { ..default }; } g.set(p as usize); }
+    }
+    return trust(RawPtr) { g.data() as *mut Local };
+}
+fn item(addr: usize) -> *mut Slot { return trust(RawPtr) { addr as *mut Slot }; }
+pub fn clear_local(id: usize, cpu: usize) can(Alloc, LockLevel <= 1) {
+    let _ = access::[bool](id, CPU + cpu, false, |g| {
+            let p = local(g, false);
+            if p as usize == 0 { return false; }
+            for i in 0usize..384usize {
+                let addr = trust(RawPtr) { (*p).slots[i] };
+                if addr != 0 { free_typed::[Slot](item(addr)); }
+            }
+            free_typed::[Local](p);
+            g.set(0);
+            return true;
+        });
+}
+fn base(h: u64, stat: bool) -> usize {
+    if stat { return 256 + (((h ^ (h >> 16)) & 63) as usize) * 2; }
+    return ((h & 127) as usize) * 2;
+}
+fn promote(p: *mut Local, b: usize, i: usize) {
+    if i != b {
+        trust(RawPtr) {
+            let t = (*p).slots[b];
+            (*p).slots[b] = (*p).slots[i];
+            (*p).slots[i] = t;
+        }
+    }
+}
+fn proof_valid(id: usize, s: FastStat) -> bool {
+    let p = s.proof;
+    return p.valid && p.tree == counter(id, TREE) && p.d_shard < 64 && seq(id, p.d_shard) == p.d_seq &&
+    (s.status == NEGATIVE || (s.status == POSITIVE && p.i_shard < 64 && seq(id, I + p.i_shard) == p.i_seq));
+}
+fn save(id: usize, q: Path, key: Bytes, dir: u32, s: FastStat, stat: bool) -> bool can(Alloc, LockLevel <= 1) {
+    let h = key.hash(SEED);
+    let b = base(h, stat);
+    return access::[bool](id, CPU + (q.cpu & 63), false, |g| {
+            let p = local(g, true);
+            if p as usize == 0 { return false; }
+            trust(RawPtr) {
+                var i = b;
+                let a = (*p).slots[b];
+                if a != 0 {
+                    let x = item(a);
+                    let valid = if stat { (*x).stat.proof.valid } else { (*x).stat.proof.tree == s.proof.tree };
+                    let same = (*x).same(q, key, h) && (!stat || ((*x).absolute == q.absolute && (*x).follow == q.follow));
+                    if valid && !same { i += 1; }
+                }
+                if (*p).slots[i] == 0 {
+                    let addr = alloc_typed::[Slot](1) as usize;
+                    if addr == 0 { return false; }
+                    (*p).slots[i] = addr;
+                }
+                let x = item((*p).slots[i]);
+                *x = Slot { mount: q.mount, start: q.start, uid: q.uid, gid: q.gid, absolute: q.absolute, follow: q.follow, hash: h, len: key.len, dir: dir, stat: s, ..default };
+                let bytes = key.slice();
+                for j in 0usize..key.len { (*x).bytes[j] = bytes[j]; }
+                promote(p, b, i);
+                return true;
+            }
+        });
+}
+pub fn remember(id: usize, q: Path, len: usize, dir: u32, ep: u64) can(Alloc, LockLevel <= 1) {
+    if len == 0 || len > 192 || len > q.path.len || counter(id, TREE) != ep { return; }
+    var s = no_stat();
+    s.proof.tree = ep;
+    let _ = save(id, q, q.path.part(0, len), dir, s, false);
+}
+pub fn prefix(id: usize, q: Path, len: usize, ep: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    if len == 0 || len > 192 || len > q.path.len || !q.path.valid() { return 0; }
+    let key = q.path.part(0, len);
+    let h = key.hash(SEED);
+    let b = base(h, false);
+    return access::[u32](id, CPU + (q.cpu & 63), false, |g| {
+            let p = local(g, false);
+            if p as usize == 0 { return 0u32; }
+            trust(RawPtr) {
+                for i in b..(b + 2) {
+                    let x = item((*p).slots[i]);
+                    if x as usize != 0 && (*x).stat.proof.tree == ep && (*x).same(q, key, h) {
+                        promote(p, b, i);
+                        return (*x).dir;
+                    }
+                }
+            }
+            return 0u32;
+        });
+}
+pub fn fast_put(id: usize, q: Path, s: FastStat, current_fc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    if !q.path.valid() || q.path.len == 0 || q.path.len > 224 || !proof_valid(id, s) { return false; }
+    if s.status == POSITIVE && ((s.fc_shard < 64 && current_fc != s.fc_seq) || counter(id, WB) != s.wb) { return false; }
+    return save(id, q, q.path, 0, s, true);
+}
+// The caller supplies a stable array of current file-cache shard sequences.
+// With no array, only entries independent of that cache can hit.
+pub fn fast_get(id: usize, q: Path, fc: *u64, n: usize) -> FastStat can(Alloc, LockLevel <= 1) {
+    if !q.path.valid() || q.path.len == 0 || q.path.len > 224 || !fits::[u64](fc as usize, n) { return no_stat(); }
+    let h = q.path.hash(SEED);
+    let b = base(h, true);
+    let ep = counter(id, TREE);
+    return access::[FastStat](id, CPU + (q.cpu & 63), false, |g| {
+            let p = local(g, false);
+            if p as usize == 0 { return no_stat(); }
+            trust(RawPtr) {
+                for i in b..(b + 2) {
+                    let x = item((*p).slots[i]);
+                    if x as usize == 0 { continue; }
+                    let s = (*x).stat;
+                    if !s.proof.valid || s.proof.tree != ep || (*x).absolute != q.absolute || (s.status == NEGATIVE && (*x).follow != q.follow) || !(*x).same(q, q.path, h) { continue; }
+                    let check = s.status == POSITIVE && s.fc_shard < 64;
+                    if check && s.fc_shard >= n { return no_stat(); }
+                    if !proof_valid(id, s) || (check && *ptr_add(fc, s.fc_shard) != s.fc_seq) {
+                        (*x).stat.proof.valid = false;
+                        return no_stat();
+                    }
+                    promote(p, b, i);
+                    return s;
+                }
+            }
+            return no_stat();
+        });
+}

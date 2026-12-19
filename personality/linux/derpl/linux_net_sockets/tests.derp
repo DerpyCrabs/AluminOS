@@ -1,0 +1,522 @@
+import std.core.text.{ slice_eq };
+import c_abi.{ lns_connect_status, lns_should_wait, lns_decode, lns_encode, lns_rights, lns_socket, lns_socketpair, lns_bind, lns_unlink, lns_listen, lns_connect, lns_accept4, lns_accept, lns_getsockname, lns_getpeername, lns_setsockopt, lns_getsockopt, lns_flags, lns_nonblock, lns_poll, lns_available, lns_next, lns_sendmsg, lns_sendto, lns_send, lns_recvmsg, lns_recvfrom, lns_recv, lns_shutdown, lns_close, lns_rights_count, lns_drain, lns_teardown, lns_ipv4, lns_tcp_status, lns_tcp_event, lns_tcp_output, lns_tcp_finish, lns_tcp_room, lns_tcp_input, lns_dns_next, lns_dns_name, lns_dns_answer };
+import wire.{ Address, get32, UNIX, INET, STREAM, DGRAM, SEQPACKET, AGAIN, FLAGS, CMSG_CLOEXEC, PEEK, TRUNC, CTRUNC };
+import socket.{ Cred };
+import table.{ Table };
+
+fn user(pid: u32) -> Cred { return Cred { pid: pid, uid: pid + 1, gid: pid + 2 }; }
+fn path() -> Slice[u8] { return "\x01\0/run/user/0/wayland-0\0"; }
+fn inet() -> Slice[u8] { return "\x02\0\x01\xbb\x0a\0\0\x01\0\0\0\0\0\0\0\0"; }
+fn rights() -> Slice[u8] { return "\x18\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x05\0\0\0\x06\0\0\0"; }
+fn open(domain: u32, kind: u32) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    let n = lns_socket(domain, kind, 0, user(3));
+    assert(n > 0);
+    return n as u64;
+}
+fn pair(kind: u32) -> [u64; 2] can(Alloc, Panic, LockLevel <= 1) {
+    var p = [0u64; 2];
+    assert_eq(lns_socketpair(UNIX, kind, user(5), p.as_mut_slice()), 0i64);
+    return p;
+}
+fn finish() can(Alloc, Panic, LockLevel <= 1) {
+    var ids = [0u64; 0];
+    assert_eq(lns_teardown(ids.as_mut_slice()), 0i64);
+    assert_eq(lns_next(0), 0i64);
+}
+fn option(id: u64, level: u32, key: u32) -> u32 can(Alloc, Panic, LockLevel <= 1) {
+    var b = [0u8; 4];
+    assert_eq(lns_getsockopt(id, level, key, b.as_mut_slice()), 4i64);
+    return get32(b[..], 0);
+}
+@test
+fn wayland_stream() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let s = open(UNIX, STREAM | FLAGS);
+    let c = open(UNIX, STREAM);
+    let b = open(UNIX, STREAM);
+    assert_eq(lns_connect(c, path(), user(7)), -2i64);
+    assert_eq(lns_bind(s, path()), 0i64);
+    assert_eq(lns_bind(c, path()), -98i64);
+    assert_eq(lns_connect(c, path(), user(7)), -111i64);
+    assert_eq(lns_listen(s, 1, user(8)), 0i64);
+    assert_eq(lns_accept(s), AGAIN);
+    assert_eq(lns_connect(c, path(), user(7)), 0i64);
+    assert_eq(lns_connect(b, path(), user(9)), AGAIN);
+    assert_eq(lns_poll(s), 1i64);
+    assert_eq(lns_send(c, "hello"), 5i64);
+    assert_eq(lns_accept4(s, 2), -22i64);
+    let a = lns_accept4(s, FLAGS) as u64;
+    assert_eq(lns_flags(a), FLAGS as i64);
+    assert_eq(lns_poll(s), 0i64);
+    assert_eq(lns_poll(a), 5i64);
+    var buf = [0u8; 64];
+    assert_eq(lns_getpeername(c, buf.as_mut_slice()), path().len() as i64);
+    assert(slice_eq(buf[..path().len()], path()));
+    assert_eq(lns_getsockname(a, buf.as_mut_slice()), path().len() as i64);
+    assert_eq(lns_getpeername(a, buf.as_mut_slice()), 2i64);
+    assert_eq(lns_getsockopt(a, 1, 17, buf.as_mut_slice()), 12i64);
+    assert_eq(get32(buf[..], 0), 7u32);
+    assert_eq(get32(buf[..], 4), 8u32);
+    assert_eq(get32(buf[..], 8), 9u32);
+    assert_eq(option(c, 1, 17), 8u32);
+    assert_eq(lns_recv(a, 0, buf.as_mut_slice()), 5i64);
+    assert(slice_eq(buf[..5], "hello"));
+    assert_eq(lns_connect(b, path(), user(9)), 0i64);
+    assert_eq(lns_flags(lns_accept(s) as u64), 0i64);
+    assert_eq(lns_close(s), 0i64);
+    assert_eq(lns_bind(c, path()), -98i64);
+    assert_eq(lns_unlink(path()), 0i64);
+    assert_eq(lns_bind(c, path()), 0i64);
+    assert_eq(lns_send(a, "ok"), 2i64);
+}
+@test
+fn datagram_names() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let a = open(UNIX, DGRAM);
+    let b = open(UNIX, DGRAM);
+    let x = "\x01\0\0a\0b";
+    let y = "\x01\0\0a";
+    assert_eq(lns_bind(a, x), 0i64);
+    assert_eq(lns_bind(b, y), 0i64);
+    assert_eq(lns_sendto(a, "abcd", y), 4i64);
+    assert_eq(lns_connect(a, y, user(3)), 0i64);
+    assert_eq(lns_send(a, "ef"), 2i64);
+    assert_eq(lns_available(b), 4i64);
+    var src = [0u8; 12];
+    var data = [0u8; 2];
+    let r = lns_recvfrom(b, TRUNC, data.as_mut_slice(), src.as_mut_slice());
+    assert_eq(r.result, 4i64);
+    assert_eq(r.flags, TRUNC);
+    assert(slice_eq(src[..r.name_len], x));
+    assert_eq(lns_recv(b, 0, data.as_mut_slice()), 2i64);
+    assert(slice_eq(data[..], "ef"));
+    assert_eq(lns_connect(a, "\0\0", user(3)), 0i64);
+    assert_eq(lns_send(a, "z"), -89i64);
+    assert_eq(lns_close(a), 0i64);
+    assert_eq(lns_bind(open(UNIX, DGRAM), x), 0i64);
+}
+@test
+fn half_close() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let p = pair(STREAM | FLAGS);
+    assert_eq(lns_nonblock(p[0], false), 0i64);
+    assert_eq(lns_flags(p[0]), 0x80000i64);
+    assert_eq(lns_shutdown(p[0], 1), 0i64);
+    assert_eq(lns_poll(p[1]), 0x2005i64);
+    assert_eq(lns_send(p[0], "x"), -32i64);
+    assert_eq(lns_send(p[1], "y"), 1i64);
+    var data = [0u8; 8];
+    assert_eq(lns_recv(p[1], 0, data.as_mut_slice()), 0i64);
+    assert_eq(lns_recv(p[0], 0, data.as_mut_slice()), 1i64);
+    assert_eq(lns_shutdown(p[0], 0), 0i64);
+    assert_eq(lns_send(p[1], "z"), -32i64);
+    assert_eq(lns_poll(p[1]), 0x2015i64);
+    assert_eq(lns_shutdown(p[1], 2), 0i64);
+    assert_eq(lns_shutdown(p[1], 3), -22i64);
+}
+@test
+fn stream_control_boundary() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let p = pair(STREAM);
+    let files = [701u64, 702u64];
+    let dest = [10u64, 11u64];
+    var got = [0u64; 2];
+    var c = [0u8; 24];
+    var name = [0u8; 2];
+    var data = [0u8; 8];
+    assert_eq(lns_send(p[0], "a"), 1i64);
+    assert_eq(lns_sendmsg(p[0], "bcd", "", rights(), files[..]), 3i64);
+    assert_eq(lns_send(p[0], "ef"), 2i64);
+    var one = [0u8; 1];
+    let before = lns_recvmsg(p[1], 0, one.as_mut_slice(), name.as_mut_slice(), c.as_mut_slice(), dest[..], got.as_mut_slice());
+    assert_eq(before.files, 0usize);
+    assert_eq(one[0], 'a');
+    let peek = lns_recvmsg(p[1], PEEK, data.as_mut_slice(), name.as_mut_slice(), c.as_mut_slice(), dest[..], got.as_mut_slice());
+    assert_eq(peek.result, 3i64);
+    assert_eq(peek.files, 2usize);
+    assert_eq(got[0], 701u64);
+    assert_eq(lns_rights_count(), 2i64);
+    let r = lns_recvmsg(p[1], CMSG_CLOEXEC, one.as_mut_slice(), name.as_mut_slice(), c.as_mut_slice(), dest[..], got.as_mut_slice());
+    assert_eq(r.flags, CMSG_CLOEXEC);
+    assert_eq(one[0], 'b');
+    assert_eq(r.files, 2usize);
+    assert_eq(got[1], 702u64);
+    assert_eq(lns_rights_count(), 0i64);
+    assert_eq(lns_rights(c[..r.control_len], got.as_mut_slice()), 2i64);
+    assert_eq(got[0], 10u64);
+    assert_eq(got[1], 11u64);
+    let tail = lns_recvmsg(p[1], 0, data.as_mut_slice(), name.as_mut_slice(), c.as_mut_slice(), dest[..], got.as_mut_slice());
+    assert_eq(tail.files, 0usize);
+    assert_eq(tail.result, 4i64);
+    assert(slice_eq(data[..4], "cdef"));
+}
+@test
+fn packet_truncation() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let p = pair(SEQPACKET);
+    let files = [71u64, 72u64];
+    let dest = [18u64, 19u64];
+    var got = [0u64; 2];
+    var c = [0u8; 20];
+    var name = [0u8; 2];
+    var data = [0u8; 2];
+    assert_eq(lns_sendmsg(p[0], "xyz", "", rights(), files[..]), 3i64);
+    let r = lns_recvmsg(p[1], 0, data.as_mut_slice(), name.as_mut_slice(), c.as_mut_slice(), dest[..], got.as_mut_slice());
+    assert_eq(r.flags, CTRUNC | TRUNC);
+    assert_eq(r.control_len, 20usize);
+    assert_eq(r.files, 1usize);
+    assert_eq(got[0], 71u64);
+    assert_eq(lns_drain(got.as_mut_slice()), 1i64);
+    assert_eq(got[0], 72u64);
+    assert_eq(lns_recv(p[1], 0, data.as_mut_slice()), AGAIN);
+    assert_eq(lns_sendmsg(p[0], "", "", rights(), files[..]), 0i64);
+    assert_eq(lns_recv(p[1], 0, data.as_mut_slice()), 0i64);
+    assert_eq(lns_drain(got.as_mut_slice()), 2i64);
+}
+@test
+fn listener_discard() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let s = open(UNIX, SEQPACKET);
+    let c = open(UNIX, SEQPACKET);
+    assert_eq(lns_bind(s, path()), 0i64);
+    assert_eq(lns_listen(s, 1, user(1)), 0i64);
+    assert_eq(lns_connect(c, path(), user(2)), 0i64);
+    let files = [77u64, 78u64];
+    assert_eq(lns_sendmsg(c, "x", "", rights(), files[..]), 1i64);
+    assert_eq(lns_close(s), 0i64);
+    var got = [0u64; 1];
+    assert_eq(lns_drain(got.as_mut_slice()), 1i64);
+    assert_eq(got[0], 78u64);
+    assert_eq(lns_drain(got.as_mut_slice()), 1i64);
+    assert_eq(got[0], 77u64);
+    assert_eq(lns_drain(got.as_mut_slice()), 0i64);
+}
+@test
+fn teardown_is_atomic() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let p = pair(DGRAM);
+    let files = [101u64, 101u64];
+    assert_eq(lns_sendmsg(p[0], "x", "", rights(), files[..]), 1i64);
+    assert_eq(lns_close(p[0]), 0i64);
+    var short = [0u64; 1];
+    assert_eq(lns_teardown(short.as_mut_slice()), -28i64);
+    assert_eq(lns_available(p[1]), 1i64);
+    var got = [0u64; 2];
+    assert_eq(lns_teardown(got.as_mut_slice()), 2i64);
+    assert_eq(got[0], 101u64);
+    assert_eq(got[1], 101u64);
+    assert_eq(lns_poll(p[1]), -9i64);
+}
+
+@test
+fn cmsg_alignment() can(Panic) {
+    var ids = [0u64; 4];
+    let chain = "\x14\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x03\0\0\0\0\0\0\0\x14\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x04\0\0\0";
+    assert_eq(lns_rights(chain, ids.as_mut_slice()), 2i64);
+    assert_eq(ids[0], 3u64);
+    assert_eq(ids[1], 4u64);
+    assert_eq(lns_rights(chain[..43], ids.as_mut_slice()), -22i64);
+    assert_eq(lns_rights("bad", ids.as_mut_slice()), -22i64);
+    var bad = [0u8; 24];
+    for i in 0usize..24usize { bad[i] = rights()[i]; }
+    bad[19] = 128;
+    assert_eq(lns_rights(bad[..], ids.as_mut_slice()), -9i64);
+    bad[12] = 2;
+    assert_eq(lns_rights(bad[..], ids.as_mut_slice()), -22i64);
+    bad[12] = 1;
+    bad[7] = 128;
+    assert_eq(lns_rights(bad[..], ids.as_mut_slice()), -22i64);
+}
+@test
+fn rights_rollback_and_shutdown() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let p = pair(STREAM);
+    let ids = [1u64, 2u64];
+    assert_eq(lns_sendmsg(p[0], "x", "", rights(), ids[..1]), -9i64);
+    assert_eq(lns_sendmsg(p[0], "", "", rights(), ids[..]), -22i64);
+    assert_eq(lns_rights_count(), 0i64);
+    assert_eq(lns_sendmsg(p[0], "abc", "", rights(), ids[..]), 3i64);
+    assert_eq(lns_shutdown(p[1], 0), 0i64);
+    assert_eq(lns_available(p[1]), 3i64);
+    assert_eq(lns_send(p[0], "x"), -32i64);
+    assert_eq(lns_close(p[1]), 0i64);
+    var got = [0u64; 2];
+    assert_eq(lns_drain(got.as_mut_slice()), 2i64);
+    assert_eq(lns_rights_count(), 0i64);
+}
+@test
+fn codecs() can(Panic) {
+    var a = Address { ..default };
+    var out = [0u8; 111];
+    assert_eq(lns_decode(inet(), inout a), 0i64);
+    assert_eq(a.service, 443u16);
+    assert_eq(lns_encode(a, out.as_mut_slice()), 16i64);
+    assert(slice_eq(out[..16], inet()));
+    let v6 = "\x0a\0\x12\x34\0\x01\x02\x03abcdefghABCDEFGH\x04\x03\x02\x01";
+    assert_eq(lns_decode(v6, inout a), 0i64);
+    assert_eq(a.service, 0x1234u16);
+    assert_eq(a.flow, 0x10203u32);
+    assert_eq(a.scope, 0x1020304u32);
+    assert_eq(lns_encode(a, out.as_mut_slice()), 28i64);
+    assert(slice_eq(out[..28], v6));
+    assert_eq(lns_decode(v6[..27], inout a), -22i64);
+    assert_eq(lns_decode("\x01\0name\0junk", inout a), 0i64);
+    assert_eq(lns_encode(a, out.as_mut_slice()), 7i64);
+    assert(slice_eq(out[..7], "\x01\0name\0"));
+    assert_eq(lns_decode("\x01\0\0a\0\0", inout a), 0i64);
+    assert_eq(lns_encode(a, out.as_mut_slice()), 6i64);
+    assert(slice_eq(out[..6], "\x01\0\0a\0\0"));
+    var full = [97u8; 110];
+    full[0] = 1;
+    full[1] = 0;
+    assert_eq(lns_decode(full[..], inout a), 0i64);
+    assert_eq(lns_encode(a, out.as_mut_slice()), 111i64);
+    assert_eq(out[110], 0u8);
+}
+@test
+fn socket_options() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let t = open(INET, STREAM);
+    assert_eq(option(t, 1, 3), 1u32);
+    assert_eq(option(t, 1, 39), INET);
+    assert_eq(option(t, 1, 38), 6u32);
+    let on = "\x01\0\0\0";
+    assert_eq(lns_setsockopt(t, 1, 2, on), 0i64);
+    assert_eq(lns_setsockopt(t, 1, 9, on), 0i64);
+    assert_eq(lns_setsockopt(t, 6, 1, on), 0i64);
+    assert_eq(option(t, 1, 2), 1u32);
+    assert_eq(option(t, 1, 9), 1u32);
+    assert_eq(option(t, 6, 1), 1u32);
+    assert_eq(lns_setsockopt(t, 1, 7, "\0\x40\0\0"), 0i64);
+    assert_eq(lns_setsockopt(t, 1, 8, "\0\x20\0\0"), 0i64);
+    assert_eq(option(t, 1, 7), 32768u32);
+    assert_eq(option(t, 1, 8), 16384u32);
+}
+@test
+fn tcp_progress() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let t = open(INET, STREAM | FLAGS);
+    var b = [0u8; 16];
+    assert_eq(lns_send(t, "ping"), -107i64);
+    assert_eq(lns_connect(t, inet(), user(3)), -115i64);
+    assert_eq(lns_connect(t, inet(), user(3)), AGAIN);
+    assert_eq(lns_tcp_status(t), AGAIN);
+    assert_eq(lns_tcp_event(t, 1, false), 0i64);
+    assert_eq(lns_ipv4(0xc0a80101), 0i64);
+    assert_eq(lns_tcp_event(t, 2, true), 0i64);
+    assert_eq(lns_getsockname(t, b.as_mut_slice()), 16i64);
+    assert_eq(b[4], 192u8);
+    assert_eq(lns_tcp_status(t), 0i64);
+    assert_eq(lns_poll(t), 4i64);
+    assert_eq(lns_send(t, "ping"), 4i64);
+    assert_eq(lns_shutdown(t, 1), 0i64);
+    assert_eq(lns_tcp_finish(t), 0i64);
+    assert_eq(lns_tcp_output(t, 0, b.as_mut_slice()), 4i64);
+    assert(slice_eq(b[..4], "ping"));
+    assert_eq(lns_tcp_output(t, 5, b.as_mut_slice()), -22i64);
+    assert_eq(lns_tcp_output(t, 1, b.as_mut_slice()), 3i64);
+    assert(slice_eq(b[..3], "ing"));
+    assert_eq(lns_tcp_output(t, 3, b.as_mut_slice()), 0i64);
+    assert_eq(lns_tcp_finish(t), 1i64);
+    assert_eq(lns_tcp_finish(t), 0i64);
+    assert_eq(lns_tcp_input(t, "pong"), 4i64);
+    assert_eq(lns_tcp_room(t), 1048572i64);
+    assert_eq(lns_poll(t), 5i64);
+    assert_eq(lns_recv(t, PEEK, b.as_mut_slice()), 4i64);
+    assert_eq(lns_tcp_event(t, 3, false), 0i64);
+    assert_eq(lns_tcp_event(t, 7, false), 0i64);
+    assert_eq(lns_recv(t, 0, b.as_mut_slice()), 4i64);
+    assert(slice_eq(b[..4], "pong"));
+    assert_eq(lns_recv(t, 0, b.as_mut_slice()), 0i64);
+    assert_eq(lns_tcp_event(t, 4, false), 0i64);
+    assert_eq(lns_poll(t), 0x2011i64);
+}
+@test
+fn tcp_error_latch() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let t = open(INET, STREAM);
+    assert_eq(lns_connect(t, inet(), user(3)), -115i64);
+    assert_eq(lns_tcp_event(t, 5, false), 0i64);
+    assert_eq(lns_poll(t), 28i64);
+    assert_eq(lns_tcp_status(t), -111i64);
+    assert_eq(option(t, 1, 4), 111u32);
+    assert_eq(option(t, 1, 4), 0u32);
+    assert_eq(lns_send(t, "xx"), -111i64);
+    assert_eq(lns_connect(t, inet(), user(3)), -115i64);
+    assert_eq(lns_tcp_event(t, 2, true), 0i64);
+    assert_eq(lns_tcp_event(t, 6, false), 0i64);
+    assert_eq(option(t, 1, 4), 104u32);
+}
+@test
+fn dns_local() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let s = open(INET, DGRAM);
+    let q = "\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x09LocalHOST\0\0\x01\0\x01";
+    assert_eq(lns_send(s, q), 27i64);
+    assert_eq(lns_poll(s), 5i64);
+    var buf = [0u8; 64];
+    var addr = [0u8; 16];
+    let r = lns_recvfrom(s, 0, buf.as_mut_slice(), addr.as_mut_slice());
+    assert_eq(r.result, 43i64);
+    assert_eq(addr[3], 53u8);
+    assert_eq(addr[7], 53u8);
+    assert_eq(buf[7], 1u8);
+    assert(slice_eq(buf[39..43], "\x7f\0\0\x01"));
+    assert_eq(lns_poll(s), 4i64);
+    assert_eq(lns_send(s, "bogus"), 5i64);
+    assert_eq(lns_recv(s, 0, buf.as_mut_slice()), AGAIN);
+    let aaaa = "\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\x03com\0\0\x1c\0\x01";
+    assert_eq(lns_send(s, aaaa), 23i64);
+    assert_eq(lns_recv(s, 0, buf.as_mut_slice()), 23i64);
+    assert_eq(buf[7], 0u8);
+    assert_eq(buf[3], 128u8);
+}
+@test
+fn dns_during_descriptor_drain() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let dns = open(INET, DGRAM);
+    let query = "\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+    let p = pair(STREAM);
+    let files = [71u64, 72u64];
+    var ids = [0u64; 2];
+    var buf = [0u8; 64];
+    assert_eq(lns_send(dns, query), 29i64);
+    let id = lns_dns_next(dns, 0) as u64;
+    assert(id > 0);
+    assert_eq(lns_sendmsg(p[0], "x", "", rights(), files[..]), 1i64);
+    assert_eq(lns_close(p[1]), 0i64);
+    assert_eq(lns_ipv4(0x0a00020f), 0i64);
+    assert_eq(lns_drain(ids.as_mut_slice()), 2i64);
+    assert_eq(lns_dns_name(dns, id, buf.as_mut_slice()), 11i64);
+    assert(slice_eq(buf[..11], "example.com"));
+    assert_eq(lns_dns_answer(dns, id, "\xc0\0\x02\x01"), 0i64);
+    assert_eq(lns_recv(dns, 0, buf.as_mut_slice()), 45i64);
+    assert(slice_eq(buf[41..45], "\xc0\0\x02\x01"));
+}
+@test
+fn dns_async() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let s = open(INET, DGRAM);
+    let q = "\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\x03com\0\0\x01\0\x01";
+    var buf = [0u8; 64];
+    assert_eq(lns_sendto(s, q, inet()), 23i64);
+    assert_eq(lns_send(s, q), 23i64);
+    let a = lns_dns_next(s, 0) as u64;
+    let b = lns_dns_next(s, a) as u64;
+    assert(a > 0 && b > a);
+    assert_eq(lns_dns_name(s, a, buf.as_mut_slice()), 5i64);
+    assert(slice_eq(buf[..5], "a.com"));
+    assert_eq(lns_dns_answer(s, b, "bad"), -22i64);
+    assert_eq(lns_dns_answer(s, b, "abcd"), 0i64);
+    assert_eq(lns_dns_answer(s, a, ""), 0i64);
+    assert_eq(lns_dns_next(s, 0), 0i64);
+    assert_eq(lns_recv(s, 0, buf.as_mut_slice()), 39i64);
+    assert(slice_eq(buf[35..39], "abcd"));
+    assert_eq(lns_recv(s, 0, buf.as_mut_slice()), 23i64);
+    assert_eq(buf[3], 131u8);
+    assert_eq(lns_send(s, q), 23i64);
+    let k = lns_dns_next(s, 0) as u64;
+    assert_eq(lns_close(s), 0i64);
+    assert_eq(lns_dns_answer(s, k, "abcd"), -9i64);
+}
+@test
+fn table_growth_and_oom() can(Alloc, Panic) {
+    var t = Table.new();
+    defer (move t).dispose();
+    for i in 0usize..1025usize { assert(t.open(UNIX, STREAM, user(2)) > 0); }
+    if let Ok(v) = t.sockets.reserve(usize.MAX) { panic("overflow"); }
+    assert_eq(t.sockets.len(), 1025usize);
+    assert_eq(t.close(1), 0i64);
+    assert_eq(t.close(1), -9i64);
+    assert_eq(t.sockets.len(), 1024usize);
+}
+
+@test
+fn wait_policy() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let t = open(INET, STREAM);
+    assert_eq(lns_should_wait(t, 0), 1i64);
+    assert_eq(lns_should_wait(t, 0x40), 0i64);
+    assert_eq(lns_connect(t, inet(), user(3)), -115i64);
+    assert_eq(lns_connect_status(t, 14999999999, false), AGAIN);
+    assert_eq(lns_connect_status(t, 15000000000, false), -110i64);
+    assert_eq(lns_connect_status(t, 15000000000, true), -4i64);
+    assert_eq(lns_nonblock(t, true), 0i64);
+    assert_eq(lns_should_wait(t, 0), 0i64);
+    assert_eq(lns_connect_status(t, 0, false), -115i64);
+    assert_eq(lns_tcp_event(t, 2, true), 0i64);
+    assert_eq(lns_connect_status(t, 0, false), 0i64);
+}
+@test
+fn wayland_rights_before_accept() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let server = open(UNIX, STREAM);
+    let client = open(UNIX, STREAM);
+    assert_eq(lns_poll(client), 20i64);
+    assert_eq(lns_bind(server, path()), 0i64);
+    assert_eq(lns_listen(server, 2, user(9)), 0i64);
+    assert_eq(lns_connect(client, path(), user(4)), 0i64);
+    let files = [889u64, 890u64];
+    let slots = [8u64, 9u64];
+    assert_eq(lns_send(client, "abc"), 3i64);
+    assert_eq(lns_sendmsg(client, "d", "", rights(), files[..]), 1i64);
+    assert_eq(lns_sendmsg(client, "e", "", rights(), files[..]), 1i64);
+    let peer = lns_accept(server) as u64;
+    assert_eq(lns_shutdown(peer, 0), 0i64);
+    assert_eq(lns_poll(client), 4i64);
+    var got = [0u64; 2];
+    var data = [0u8; 32];
+    var c = [0u8; 24];
+    var src = [0u8; 2];
+    let first = lns_recvmsg(peer, 0, data.as_mut_slice(), src.as_mut_slice(), c.as_mut_slice(), slots[..], got.as_mut_slice());
+    assert_eq(first.files, 2usize);
+    assert_eq(first.name_len, 0usize);
+    assert_eq(first.result, 4i64);
+    assert(slice_eq(data[..4], "abcd"));
+    assert_eq(got[0], 889u64);
+    assert_eq(lns_close(peer), 0i64);
+    assert_eq(lns_drain(got.as_mut_slice()), 2i64);
+    assert_eq(lns_poll(client), 0x2015i64);
+}
+@test
+fn datagram_zero_rights() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let s = open(UNIX, DGRAM);
+    assert_eq(lns_bind(s, "\x01\0"), 0i64);
+    var addr = [0u8; 8];
+    assert_eq(lns_getsockname(s, addr.as_mut_slice()), 8i64);
+    assert_eq(addr[2], 0u8);
+    let c = open(UNIX, DGRAM);
+    let files = [20u64, 21u64];
+    let slots = [8u64, 9u64];
+    assert_eq(lns_sendmsg(c, "", addr[..], rights(), files[..]), 0i64);
+    assert_eq(lns_poll(s), 5i64);
+    var got = [0u64; 2];
+    var control = [0u8; 24];
+    var data = [0u8; 0];
+    let r = lns_recvmsg(s, 0, data.as_mut_slice(), addr.as_mut_slice(), control.as_mut_slice(), slots[..], got.as_mut_slice());
+    assert_eq(r.result, 0i64);
+    assert_eq(r.files, 2usize);
+    assert_eq(got[1], 21u64);
+    assert_eq(lns_poll(s), 4i64);
+}
+@test
+fn stream_backpressure() can(Alloc, Panic, LockLevel <= 1) {
+    defer finish();
+    let p = pair(STREAM);
+    let block = [55u8; 1024];
+    for i in 0usize..64usize { assert_eq(lns_send(p[0], block[..]), 1024i64); }
+    assert_eq(lns_poll(p[0]), 0i64);
+    let files = [91u64, 92u64];
+    assert_eq(lns_sendmsg(p[0], "ab", "", rights(), files[..]), AGAIN);
+    assert_eq(lns_rights_count(), 0i64);
+    var one = [0u8; 1];
+    assert_eq(lns_recv(p[1], 0, one.as_mut_slice()), 1i64);
+    assert_eq(lns_poll(p[0]), 4i64);
+    assert_eq(lns_sendmsg(p[0], "ab", "", rights(), files[..]), 1i64);
+    assert_eq(lns_rights_count(), 2i64);
+    assert_eq(lns_close(p[1]), 0i64);
+    var ids = [0u64; 2];
+    assert_eq(lns_drain(ids.as_mut_slice()), 2i64);
+    assert_eq(lns_poll(p[0]), 0x2019i64);
+}

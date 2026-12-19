@@ -1,0 +1,234 @@
+import std.core.text.{ slice_eq };
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import wire.{ blank, clear, put16, wide, word, write };
+import sha1.{ Hmac };
+import aes_kw.{ unwrap, valid_size };
+
+pub linear struct Pairwise { bytes: [u8; 48] }
+pub linear struct Pending { key: Pairwise, nonce: [u8; 32], replay: u64, id: u64 }
+// Use an explicit zero payload on retirement. A tag-only write leaves the old PTK in memory.
+enum Slot { Empty, Live(Pending), Cleared([u8; 48]) }
+linear struct Exchanges { serial: u64, slots: [Slot; 16] }
+static ACTIVE: StaticIrqLinearOrderedMutex[Exchanges, 2] = StaticIrqLinearOrderedMutex::[Exchanges, 2].new(
+    Exchanges { serial: 0, slots: [Slot.Empty; 16] });
+
+fn ordered(inout mac: Hmac, a: Slice[u8], b: Slice[u8])
+requires(a.len() == b.len()) {
+    for i in 0usize..a.len() {
+        if a[i] > b[i] { mac.update(b); mac.update(a); return; }
+        if a[i] < b[i] { break; }
+    }
+    mac.update(a);
+    mac.update(b);
+}
+
+fn expand(pmk: Slice[u8], ap: Slice[u8], station: Slice[u8], anonce: Slice[u8], snonce: Slice[u8]) -> Pairwise
+requires(ap.len() == station.len() && anonce.len() == snonce.len()) {
+    var mac = Hmac.new(pmk);
+    mac.update("Pairwise key expansion\0");
+    ordered(inout mac, ap, station);
+    ordered(inout mac, anonce, snonce);
+    var key = [0u8; 48];
+    for i in 0usize..3usize {
+        let n = [i as u8; 1];
+        var part = mac.sign(n[..]);
+        let take = if i == 2 { 8usize } else { 20usize };
+        write(key.as_mut_slice(), i * 20, part[..take]);
+        clear(part.as_mut_slice());
+    }
+    return Pairwise { bytes: key };
+}
+
+fn dimensions(pmk: usize, ap: usize, station: usize, a: usize, s: usize) -> bool
+ensures(result == (pmk == 32usize && ap == 6usize && station == 6usize && a == 32usize && s == 32usize)) {
+    return pmk == 32 && ap == 6 && station == 6 && a == 32 && s == 32;
+}
+
+pub fn pairwise(pmk: Slice[u8], ap: Slice[u8], station: Slice[u8], anonce: Slice[u8], snonce: Slice[u8], out: MutSlice[u8]) -> bool
+ensures(!result || (out.len() == 48usize && pmk.len() == 32usize && ap.len() == 6usize && station.len() == 6usize && anonce.len() == 32usize && snonce.len() == 32usize)) {
+    if !dimensions(pmk.len(), ap.len(), station.len(), anonce.len(), snonce.len()) || out.len() != 48 { return false; }
+    let Pairwise { bytes } = expand(pmk, ap, station, anonce, snonce);
+    write(out, 0, bytes[..]);
+    return true;
+}
+
+fn header(p: Slice[u8], flags: usize) -> bool
+ensures(!result || (p.len() >= 99usize && p.len() <= 65539usize && p[0] >= 1u8 && p[0] <= 3u8 && p[1] == 3u8 && p[4] == 2u8)) {
+    return p.len() >= 99 && p[0] >= 1 && p[0] <= 3 && p[1] == 3 && p[4] == 2 &&
+    word(p, 2) + 4 == p.len() && word(p, 97) + 99 == p.len() && word(p, 5) == flags && word(p, 7) == 16;
+}
+
+fn response(p: Slice[u8], flags: usize, nonce: Slice[u8], ie: Slice[u8], kck: Slice[u8], out: MutSlice[u8])
+requires(p.len() >= 99usize && nonce.len() <= 32usize && ie.len() <= 257usize && out.len() == 99usize + ie.len()) {
+    clear(out);
+    write(out, 0, p[..2]);
+    put16(out, 2, 95 + ie.len());
+    out[4] = 2;
+    put16(out, 5, flags);
+    write(out, 9, p[9..17]);
+    write(out, 17, nonce);
+    put16(out, 97, ie.len());
+    write(out, 99, ie);
+    let mac = Hmac.new(kck);
+    let tag = mac.sign(out[..]);
+    write(out, 81, tag[..16]);
+}
+
+fn index(id: u64) -> usize
+ensures(result < 16usize && result == ((id & 15u64) as usize)) {
+    return (id & 15) as usize;
+}
+
+fn retire(own p: Pending) {
+    let Pending { key, nonce: _, replay: _, id: _ } = move p;
+    let Pairwise { bytes: _ } = move key;
+}
+
+fn register(inout table: Exchanges, inout staged: Option[Pending]) -> u64 {
+    if table.serial > u64.MAX - 31u64 { return 0; }
+    for i in 0usize..16usize {
+        let slot = inout table.slots[i];
+        match move slot {
+            Slot.Live(previous) => { slot = Slot.Live(move previous); },
+            Slot.Empty | Slot.Cleared(_) => {
+                match move staged {
+                    None => { staged = None; slot = Slot.Empty; return 0; },
+                    Some(p) => {
+                        staged = None;
+                        table.serial += 16;
+                        let id = table.serial + i as u64;
+                        let Pending { key, nonce, replay, id: _ } = move p;
+                        slot = Slot.Live(Pending { id: id, key: move key, nonce: nonce, replay: replay });
+                        return id;
+                    },
+                }
+            },
+        }
+    }
+    return 0;
+}
+
+pub fn offer(pmk: Slice[u8], p: Slice[u8], ap: Slice[u8], station: Slice[u8], snonce: Slice[u8], rsn: Slice[u8],
+    out: MutSlice[u8]) -> u64 can(LockLevel <= 2)
+ensures(result == 0u64 || (p.len() >= 99usize && rsn.len() >= 2usize && rsn.len() <= 257usize && out.len() >= rsn.len() + 99usize)) {
+    if !header(p, 0x008a) || !dimensions(pmk.len(), ap.len(), station.len(), 32, snonce.len()) ||
+    rsn.len() < 2 || rsn[0] != 48 || (rsn[1] as usize) + 2 != rsn.len() || out.len() < 99 + rsn.len() ||
+    blank(p[17..49]) || blank(snonce) { return 0; }
+    var nonce = [0u8; 32];
+    write(nonce.as_mut_slice(), 0, p[17..49]);
+    let key = expand(pmk, ap, station, nonce[..], snonce);
+    response(p, 0x010a, snonce, rsn, key.bytes[..16], out[..99 + rsn.len()]);
+    return store(Pending { key: move key, nonce: nonce, replay: wide(p, 9), id: 0 });
+}
+
+fn store(own pending: Pending) -> u64 can(LockLevel <= 2) {
+    var staged = Some(move pending);
+    let id = ACTIVE.with::[u64](|inout table| register(inout table, inout staged));
+    if let Some(unused) = move staged { retire(move unused); }
+    return id;
+}
+
+pub fn cancel(id: u64) -> bool can(LockLevel <= 2) {
+    return ACTIVE.with::[bool](|inout table| {
+            let slot = inout table.slots[index(id)];
+            match move slot {
+                Slot.Empty | Slot.Cleared(_) => { slot = Slot.Empty; return false; },
+                Slot.Live(p) => {
+                    if p.id != id { slot = Slot.Live(move p); return false; }
+                    retire(move p);
+                    slot = Slot.Cleared([0u8; 48]);
+                    return true;
+                },
+            }
+        });
+}
+
+// Zero means invalid. The GTK starts eight bytes after the KDE header.
+fn group_element(data: Slice[u8], rsn: Slice[u8]) -> usize
+ensures(result == 0usize || (result >= 8usize && result <= data.len() && data.len() - result >= 16usize)) {
+    var matched = false;
+    var group = 0usize;
+    var pos = 0usize;
+    let length = data.len();
+    while pos < data.len()
+    invariant(pos <= data.len() && (group == 0usize || (group >= 8usize && group <= pos && pos - group >= 16usize)))
+    decreases(length - pos) {
+        let kind = data[pos];
+        if kind == 221 && blank(data[pos + 1..]) { break; }
+        if data.len() - pos < 2 { return 0; }
+        let size = (data[pos + 1] as usize) + 2;
+        if size > data.len() - pos { return 0; }
+        let ie = data[pos..pos + size];
+        if kind == 48 {
+            if matched || !slice_eq(ie, rsn) { return 0; }
+            matched = true;
+        } else if kind == 221 && size >= 6 && ie[2] == 0 && ie[3] == 15 && ie[4] == 172 && ie[5] == 1 {
+            if group != 0 || size != 24 { return 0; }
+            group = pos + 8;
+        }
+        pos += size;
+    }
+    return if matched { group } else { 0usize };
+}
+
+fn authentic(packet: Slice[u8], key: Slice[u8]) -> bool
+requires(packet.len() >= 99usize && key.len() == 16usize) {
+    var mac = Hmac.new(key);
+    mac.update(packet[..81]);
+    let zero = [0u8; 16];
+    mac.update(zero[..]);
+    let tag = mac.sign(packet[97..]);
+    var difference = 0u8;
+    for i in 0usize..16usize { difference |= tag[i] ^ packet[81 + i]; }
+    return difference == 0;
+}
+
+fn fresh(id: u64, expected: u64, replay: u64, previous: u64) -> bool
+ensures(result == (id == expected && replay > previous)) {
+    return id == expected && replay > previous;
+}
+
+// Perform cryptography outside the IRQ lock. Revalidate identity and freshness
+// under the lock before publishing keys, even if another M3 raced this one.
+fn commit(inout slot: Slot, id: u64, replay: u64) -> bool {
+    match move slot {
+        Slot.Empty | Slot.Cleared(_) => { slot = Slot.Empty; return false; },
+        Slot.Live(p) => {
+            if !fresh(id, p.id, replay, p.replay) { slot = Slot.Live(move p); return false; }
+            let Pending { key, nonce, replay: _, id: _ } = move p;
+            slot = Slot.Live(Pending { key: move key, nonce: nonce, replay: replay, id: id });
+            return true;
+        },
+    }
+}
+
+pub fn install(id: u64, packet: Slice[u8], rsn: Slice[u8], out: MutSlice[u8]) -> bool can(LockLevel <= 2)
+ensures(!result || (packet.len() >= 123usize && packet.len() <= 619usize && out.len() >= 138usize)) {
+    if !header(packet, 0x13ca) || !valid_size(packet.len() - 99) || out.len() < 138 { return false; }
+    let replay = wide(packet, 9);
+    var key = [0u8; 48];
+    defer clear(key.as_mut_slice());
+    let found = ACTIVE.with::[bool](|inout table| {
+            match table.slots[index(id)] {
+                Slot.Empty | Slot.Cleared(_) => { return false; },
+                Slot.Live(p) => {
+                    if !fresh(id, p.id, replay, p.replay) || !slice_eq(p.nonce[..], packet[17..49]) { return false; }
+                    key = p.key.bytes;
+                    return true;
+                },
+            }
+        });
+    if !found || !authentic(packet, key[..16]) { return false; }
+    var plain = [0u8; 512];
+    defer clear(plain.as_mut_slice());
+    let n = packet.len() - 107;
+    if !unwrap(key[16..32], packet[99..], plain.as_mut_slice()[..n]) { return false; }
+    let group = group_element(plain[..n], rsn);
+    if group == 0 || !ACTIVE.with::[bool](|inout table| commit(inout table.slots[index(id)], id, replay)) { return false; }
+    write(out, 0, key[32..]);
+    write(out, 16, plain[group..group + 16]);
+    out[32] = plain[group - 2] & 3;
+    write(out, 33, packet[65..71]);
+    response(packet, 0x030a, "", "", key[..16], out[39..138]);
+    return true;
+}

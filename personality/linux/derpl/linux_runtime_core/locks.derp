@@ -1,0 +1,106 @@
+import wire.{ get, put, clear };
+
+// Each inode owns separate flock and record tables. A record is
+// [owner, start, exclusive end, type]. Zero owner means vacant.
+fn assign(table: MutSlice[u64], p: usize, owner: u64, lo: u64, hi: u64, kind: u64) {
+    table[p] = owner; table[p + 1] = lo; table[p + 2] = hi; table[p + 3] = kind;
+}
+fn vacancy(table: Slice[u64]) -> usize {
+    for i in 0usize..(table.len() / 4) { if table[i * 4] == 0 { return i * 4; } }
+    return table.len();
+}
+fn locks(table: MutSlice[u64], owner: u64, kind: u64, lo: u64, hi: u64, query: bool, out: MutSlice[u8]) -> i64 {
+    if table.len() % 4 != 0 || owner == 0 || kind > 2 || lo >= hi || (query && (out.len() < 32 || kind == 2)) { return -22; }
+    var space = 0usize;
+    var need = if kind == 2 { 0usize } else { 1usize };
+    var hit = table.len();
+    let count = table.len() / 4;
+    for i in 0usize..count {
+        let p = i * 4;
+        if table[p] == 0 { space += 1; continue; }
+        let a = table[p + 1]; let b = table[p + 2];
+        if a >= b || table[p + 3] > 1 { return -22; }
+        if lo >= b || hi <= a { continue; }
+        if table[p] != owner {
+            if kind != 2 && (kind == 1 || table[p + 3] == 1) && (hit == table.len() || a < table[hit + 1]) { hit = p; }
+        } else if lo <= a && hi >= b { space += 1; }
+        else if a < lo && b > hi { need += 1; }
+    }
+    if query {
+        if hit == table.len() { put(out, 0, 2, 2); return 0; }
+        let _ = clear(out, 32);
+        put(out, 0, table[hit + 3], 2); put(out, 8, table[hit + 1], 8);
+        if table[hit + 2] != u64.MAX { put(out, 16, table[hit + 2] - table[hit + 1], 8); }
+        put(out, 24, table[hit], 4); return 0;
+    }
+    if hit != table.len() { return -11; }
+    if need > space { return -37; }
+    // Dropping fully covered ranges first makes the capacity check exact.
+    for i in 0usize..count {
+        let p = i * 4;
+        if table[p] == owner && lo <= table[p + 1] && hi >= table[p + 2] { table[p] = 0; }
+    }
+    for i in 0usize..count {
+        let p = i * 4;
+        let a = table[p + 1]; let b = table[p + 2];
+        if table[p] != owner || lo >= b || hi <= a { continue; }
+        if a < lo {
+            table[p + 2] = lo;
+            if b > hi {
+                let v = vacancy(table);
+                let old = table[p + 3];
+                assign(table, v, owner, hi, b, old);
+            }
+        } else { table[p + 1] = hi; }
+    }
+    if kind != 2 {
+        let v = vacancy(table);
+        assign(table, v, owner, lo, hi, kind);
+        for i in 0usize..count {
+            let p = i * 4;
+            if table[p] != owner || p == v || table[p + 3] != kind { continue; }
+            if table[p + 2] == table[v + 1] { table[v + 1] = table[p + 1]; table[p] = 0; }
+            else if table[p + 1] == table[v + 2] { table[v + 2] = table[p + 2]; table[p] = 0; }
+        }
+    }
+    return 0;
+}
+@export("C")
+pub fn lrc_flock(table: MutSlice[u64], description: u64, op: u32) -> i64 {
+    let kind = match op & ~4u32 { 1 => 0u64, 2 => 1u64, 8 => 2u64, _ => return -22 };
+    var unused = [0u8; 1];
+    return locks(table, description, kind, 0, u64.MAX, false, unused.as_mut_slice());
+}
+fn adjust(base: u64, offset: i64) -> Result[u64, i64] {
+    if base > i64.MAX as u64 { return Err(-75); }
+    if offset < 0 {
+        let delta = 0u64 -% (offset as u64);
+        if delta > base { return Err(-22); }
+        return Ok(base - delta);
+    }
+    if (offset as u64) > (i64.MAX as u64) - base { return Err(-75); }
+    return Ok(base + (offset as u64));
+}
+@export("C")
+pub fn lrc_fcntl_lock(table: MutSlice[u64], owner: u64, cmd: u32, pos: u64, size: u64, record: MutSlice[u8]) -> i64 {
+    if cmd < 5 || cmd > 7 { return -22; }
+    if record.len() < 32 { return -14; }
+    let kind = get(record, 0, 2);
+    let base = match get(record, 2, 2) { 0 => 0u64, 1 => pos, 2 => size, _ => return -22 };
+    var start = try adjust(base, get(record, 8, 8) as i64) else |e| return e;
+    let length = get(record, 16, 8) as i64;
+    var end = u64.MAX;
+    if length < 0 {
+        end = start; start = try adjust(start, length) else |e| return e;
+    } else if length > 0 {
+        if (length as u64) - 1 > (i64.MAX as u64) - start { return -75; }
+        end = start + (length as u64);
+    }
+    return locks(table, owner, kind, start, end, cmd == 5, record);
+}
+@export("C")
+pub fn lrc_unlock_owner(table: MutSlice[u64], owner: u64) -> i64 {
+    if table.len() % 4 != 0 || owner == 0 { return -22; }
+    for i in 0usize..(table.len() / 4) { if table[i * 4] == owner { table[i * 4] = 0; } }
+    return 0;
+}

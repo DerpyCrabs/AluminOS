@@ -1,0 +1,218 @@
+import std.alloc.vec.{ LinearVec };
+import std.core.sync.{ LinearSpinMutex, SpinMutex };
+import std.core.storage.{ replace };
+import errno.{ EINVAL, ESRCH, ENOSYS, EFAULT, EAGAIN, ENOMEM, ETIMEDOUT, EINTR };
+
+pub const ANY: u32 = 0xffffffff;
+pub fn shard(addr: u64) -> usize { return (((addr >> 2) ^ (addr >> 12)) & 63) as usize; }
+pub fn domain(addr: u64) -> usize { return 1usize + (((addr ^ (addr >> 10) ^ (addr >> 20)) & 1023) as usize) % 1023; }
+pub fn valid_word(addr: u64) -> bool { return addr >= 4096 && addr <= 0x7ffffffffffc && (addr & 3) == 0; }
+pub fn command(op: u32) -> u32 { return op & 0xfffffe7f; }
+
+pub fn deadline(sec: i64, ns: i64, absolute: bool, realtime: bool, now: u64, wall: u64, out: MutSlice[u64]) -> i64 {
+    if sec < 0 || ns < 0 || ns >= 1000000000 { return EINVAL; }
+    if out.len() == 0 { return EFAULT; }
+    let duration = saturating_add(saturating_mul(sec as u64, 1000000000u64), ns as u64);
+    out[0] = if !absolute { saturating_add(now, duration) } else if realtime { saturating_add(now, saturating_sub(duration, wall)) } else { duration };
+    return 0;
+}
+
+// Only the first 32 unmasked tickets per scheduler domain precede the ordinary FIFO.
+// Overflow remains eligible alongside masked waits and transfers.
+static FAST: [SpinMutex[usize]; 1024] = [SpinMutex::[usize].new(0usize); 1024];
+fn admit(addr: u64) -> bool {
+    return FAST[domain(addr)].with::[bool](|inout n| {
+            if n == 32 { return false; }
+            n += 1;
+            return true;
+        });
+}
+fn release(addr: u64) { FAST[domain(addr)].with::[()](|inout n| { n -= 1; }); }
+
+// A grant remains pinned until the owner finishes, even after the host takes its notification.
+pub linear struct Waiter {
+    tid: i32, pid: i32, ticket: u64, addr: u64, mask: u32, fast: bool,
+    granted: bool, notified: bool, cancelled: bool,
+}
+impl Waiter {
+    fn demote(inout self) {
+        if self.fast { release(self.addr); self.fast = false; }
+    }
+    pub fn dispose(own self) {
+        if self.fast { release(self.addr); }
+        let Waiter { tid: _, pid: _, ticket: _, addr: _, mask: _, fast: _, granted: _, notified: _, cancelled: _ } = move self;
+    }
+    fn matches(self, addr: u64, fast: bool, bits: u32) -> bool {
+        return !self.granted && !self.cancelled && self.addr == addr && self.fast == fast && (self.mask & bits) != 0;
+    }
+}
+
+linear struct Bucket { queue: LinearSpinMutex[LinearVec[Waiter]] }
+impl Bucket {
+    fn new() -> Bucket { return Bucket { queue: LinearSpinMutex::[LinearVec[Waiter]].new(LinearVec::[Waiter].new()) }; }
+}
+static QUEUES: [Bucket; 64] = [
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+    Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(), Bucket.new(),
+];
+
+pub fn reset() can(Alloc) {
+    for s in 0usize..64usize {
+        QUEUES[s].queue.with::[()](|inout q| {
+                let old = replace(inout q, LinearVec::[Waiter].new());
+                (move old).dispose();
+            });
+    }
+}
+pub fn enqueue(pid: i32, tid: i32, ticket: u64, addr: u64, mask: u32) -> i64 can(Alloc) {
+    return QUEUES[shard(addr)].queue.with::[i64](|inout q| {
+            let w = Waiter { pid: pid, tid: tid, ticket: ticket, addr: addr, mask: mask, fast: mask == ANY && admit(addr),
+                granted: false, notified: false, cancelled: false };
+            try q.push_or_dispose(move w) else |e| return EAGAIN;
+            return ticket as i64;
+        });
+}
+fn grant(inout q: LinearVec[Waiter], addr: u64, bits: u32, count: usize) -> usize {
+    var n = 0usize;
+    for lane in 0usize..2usize {
+        for i in 0usize..q.len() {
+            if n == count { return n; }
+            if q.at[i].matches(addr, lane == 0, bits) {
+                q.at[i].demote(); q.at[i].granted = true;
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+pub fn wake(addr: u64, count: u32, bits: u32) -> i64 {
+    if bits == 0 { return EINVAL; }
+    return QUEUES[shard(addr)].queue.with::[i64](|inout q| {
+            return grant(inout q, addr, bits, count as usize) as i64;
+        });
+}
+
+fn transfer(inout src: LinearVec[Waiter], inout dst: LinearVec[Waiter], addr: u64, dest: u64,
+    wake_count: usize, moves: usize, compare: bool) -> i64 can(Alloc) {
+    var available = 0usize;
+    for i in 0usize..src.len() {
+        if src.at[i].addr == addr && !src.at[i].granted && !src.at[i].cancelled { available += 1; }
+    }
+    let count = min(moves, saturating_sub(available, wake_count));
+    try dst.reserve(count) else |e| return ENOMEM;
+    let n = grant(inout src, addr, ANY, wake_count);
+    var moved = 0usize;
+    for lane in 0usize..2usize {
+        var i = 0usize;
+        while i < src.len() && moved < count {
+            if !src.at[i].matches(addr, lane == 0, ANY) { i += 1; continue; }
+            src.at[i].demote();
+            src.at[i].addr = dest;
+            if let Some(w) = src.remove(i) {
+                try dst.push_or_dispose(move w) else |e| return ENOMEM;
+                moved += 1;
+            }
+        }
+    }
+    return if compare { (n + moved) as i64 } else { n as i64 };
+}
+
+// The family lock serializes transfers with finish. Independent wake calls take just one shard.
+pub fn requeue(addr: u64, dest: u64, wakes: u32, moves: usize, compare: bool, seen: u32, expected: u32) -> i64 can(Alloc) {
+    if compare && !valid_word(addr) { return EFAULT; }
+    if compare && seen != expected { return EAGAIN; }
+    let a = shard(addr);
+    let b = shard(dest);
+    return QUEUES[min(a, b)].queue.with::[i64](|inout left| {
+            if a == b {
+                var tail = LinearVec::[Waiter].new();
+                defer (move tail).dispose();
+                let rc = transfer(inout left, inout tail, addr, dest, wakes as usize, moves, compare);
+                while let Some(w) = tail.remove(0) {
+                    try left.push_or_dispose(move w) else |e| return ENOMEM;
+                }
+                return rc;
+            }
+            return QUEUES[max(a, b)].queue.with::[i64](|inout right| {
+                if a < b { return transfer(inout left, inout right, addr, dest, wakes as usize, moves, compare); }
+                return transfer(inout right, inout left, addr, dest, wakes as usize, moves, compare);
+            });
+        });
+}
+
+pub fn cancel(pid: i32) {
+    for s in 0usize..64usize {
+        QUEUES[s].queue.with::[()](|inout q| {
+                for i in 0usize..q.len() {
+                    if (pid == 0 || q.at[i].pid == pid) && !q.at[i].granted { q.at[i].demote(); q.at[i].cancelled = true; }
+                }
+            });
+    }
+}
+fn notify(inout q: LinearVec[Waiter], out: MutSlice[u64]) -> i64 {
+    for i in 0usize..q.len() {
+        if (q.at[i].granted || q.at[i].cancelled) && !q.at[i].notified {
+            q.at[i].notified = true;
+            out[0] = q.at[i].ticket;
+            return q.at[i].tid as i64;
+        }
+    }
+    return 0;
+}
+pub fn take(out: MutSlice[u64]) -> i64 {
+    if out.len() == 0 { return EFAULT; }
+    for s in 0usize..64usize {
+        let tid = QUEUES[s].queue.with::[i64](|inout q| { return notify(inout q, out); });
+        if tid != 0 { return tid; }
+    }
+    return 0;
+}
+// Probe the initial shard first. A transfer can change both address and shard repeatedly.
+pub fn finish(addr: u64, ticket: u64, interrupted: bool, timeout: bool, probe: bool, changed: bool) -> i64 {
+    for offset in 0usize..64usize {
+        let s = (shard(addr) + offset) & 63;
+        let rc = QUEUES[s].queue.with::[i64](|inout q| {
+                for i in 0usize..q.len() {
+                    if q.at[i].ticket != ticket { continue; }
+                    let won = q.at[i].granted;
+                    let cancel_wait = interrupted || q.at[i].cancelled;
+                    if probe && !won && !cancel_wait && (!changed || q.at[i].addr != addr) { return 1; }
+                    if let Some(w) = q.remove(i) { (move w).dispose(); }
+                    if won { return 0; }
+                    if cancel_wait { return EINTR; }
+                    return if timeout { ETIMEDOUT } else { EAGAIN };
+                }
+                return ESRCH;
+            });
+        if rc != ESRCH { return rc; }
+    }
+    return ESRCH;
+}
+
+fn signed12(bits: u32) -> i32 {
+    let v = bits & 4095;
+    return if v >= 2048 { (v as i32) - 4096 } else { v as i32 };
+}
+// Publish the returned word before waking either address. A result of one selects both.
+pub fn wake_op(addr: u64, encoded: u32, word: MutSlice[u64]) -> i64 {
+    if !valid_word(addr) || word.len() == 0 { return EFAULT; }
+    let kind = encoded >> 28;
+    let cmp = (encoded >> 24) & 15;
+    var arg = signed12(encoded >> 12) as u32;
+    if (kind & 8) != 0 { arg = 1u32 << (arg & 31); }
+    let old = word[0] as u32;
+    let next = match kind & 7 {
+        0 => arg, 1 => old +% arg, 2 => old | arg, 3 => old & ~arg, 4 => old ^ arg, _ => return ENOSYS,
+    };
+    word[0] = next as u64;
+    let a = old as i32;
+    let b = signed12(encoded);
+    let both = match cmp { 0 => a == b, 1 => a != b, 2 => a < b, 3 => a <= b, 4 => a > b, 5 => a >= b, _ => false };
+    return if both { 1 } else { 0 };
+}

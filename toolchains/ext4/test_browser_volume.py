@@ -77,7 +77,7 @@ class BrowserVolume(unittest.TestCase):
         digest = self.archive([('res/a', b'browser resource', tarfile.REGTYPE)])
         installed = {'native/quake/id1/pak0.pak': b'PACKzero',
                      'native/quake/id1/pak1.pak': b'PACKone',
-                     'native/quake-command': b'vkquake\0'}
+                     'native/quake-command': b'obsolete\0'}
         files = volume.create(self.bundle, digest, self.image, installed_files=installed)
         self.assertEqual(volume.debug(self.image, 'cat /res/a'), b'browser resource')
         self.assertEqual(volume.debug(self.image, 'cat /native/quake/id1/pak1.pak'), b'PACKone')
@@ -228,7 +228,7 @@ class BrowserVolume(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'authenticated previous'):
             store.previous_resources(active,legacy,{'res/new':b'x'},'f'*64)
 
-    def test_transactional_install_runtime_request_and_failure_preserve_active_root(self):
+    def test_transactional_install_and_failure_preserve_active_root(self):
         import json
         from unittest.mock import patch
         import system_root_store as store
@@ -259,9 +259,8 @@ class BrowserVolume(unittest.TestCase):
                     owner.publish(candidate,files,digest,'e'*32)
                 retire.assert_not_called()
         self.assertEqual(hashlib.sha256(active.read_bytes()).hexdigest(),initial_digest)
-        staged=self.root/'runtime.raw';runtime=self.root/'runtime';runtime.mkdir()
-        store.stage_command(active,staged,['vkquake','+vid_vsync','0'],runtime)
-        self.assertEqual(volume.debug(staged,'cat /native/quake-command'),b'\0'.join([b'vkquake',b'+vid_vsync',b'0',b'']))
+        staged=self.root/'runtime.raw'
+        store.copy_owned(active,staged)
         self.assertEqual(owner.receipt.read_bytes(),initial_receipt)
         with patch.object(store,'verify',side_effect=ValueError('host validator rejected')):
             with self.assertRaisesRegex(ValueError,'validator rejected'):

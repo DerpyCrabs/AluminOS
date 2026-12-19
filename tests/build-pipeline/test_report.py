@@ -18,7 +18,7 @@ class ReportTests(unittest.TestCase):
                 evidence = root/f'run.{index}'
                 invocation = evidence/f'logs/run-{index}-1'
                 invocation.mkdir(parents=True)
-                (invocation/'requested-command.json').write_text('["run","--case","pass"]')
+                (invocation/'requested-command.json').write_text('["run","--machine","spark-3"]')
                 (invocation/'source-manifest.json').write_text(json.dumps({'files':files}))
                 result = report.summarize(evidence, 'spark-3', '/remote', 0)
             result = report.summarize(evidence, 'spark-3', '/remote', 0)

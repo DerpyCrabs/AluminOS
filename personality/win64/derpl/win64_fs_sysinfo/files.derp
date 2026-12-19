@@ -1,0 +1,488 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+import wire.{ zeros, dupe, done, put, read, encode, ok, fail, WfsOutput, WfsResult };
+import paths.{ device, lock_key, final_path };
+@repr(C)
+pub struct WfsMeta {
+    pub size: u64, pub created: u64, pub accessed: u64, pub modified: u64, pub changed: u64, pub inode: u64, pub attrs: u32
+}
+@repr(C)
+pub struct WfsOpen { pub access: u32, pub share: u32, pub disposition: u32, pub flags: u32, pub inherit: bool }
+pub fn grant(a: u32) -> u32 {
+    var g = a & 0x0dffffff;
+    if (a & 0x10000000) != 0 { g |= 0x1f01ff; }
+    if (a & 0x20000000) != 0 { g |= 0x1200a0; }
+    if (a & 0x40000000) != 0 { g |= 0x120116; }
+    if (a & 0x82000000) != 0 { g |= 0x120089; }
+    return g;
+}
+fn usage(g: u32, delete: bool) -> u32 {
+    var m = 0u32;
+    if (g & 33) != 0 { m |= 1; }
+    if (g & 6) != 0 { m |= 2; }
+    if delete || (g & 65536) != 0 { m |= 4; }
+    return m;
+}
+pub fn overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0 || blen == 0 { return false; }
+    return if a <= b { b - a < alen } else { a - b < blen };
+}
+pub fn file_info(path: Slice[u8], m: WfsMeta, class: u32) -> Result[StrBuf, u32] can(Alloc) {
+    if class == 2 {
+        let name = try final_path(path, 4);
+        defer (move name).dispose();
+        var tail = name.as_slice();
+        if tail.len() >= 2 && (tail[0] == 'c' || tail[0] == 'C') && tail[1] == ':' { tail = tail[2..]; }
+        while tail.len() != 0 && tail[0] == '\\' { tail = tail[1..]; }
+        var result = try zeros(4);
+        encode(inout result, "\\", true); encode(inout result, tail, true);
+        let len = result.len() - 4;
+        put(inout result, 0, 4, len as u64);
+        return done(move result);
+    }
+    let n = match class { 0 => 40usize, 1 => 24usize, 9 => 8usize, 100 => 52usize, 101 => 36usize, 102 => 24usize, _ => 0usize };
+    ensure(n != 0, 50u32);
+    var b = try zeros(n);
+    if class == 1 {
+        let alloc = if m.size > u64.MAX - 4095 { u64.MAX } else { m.size + 4095 };
+        put(inout b, 0, 8, alloc & ~4095u64);
+        put(inout b, 8, 8, m.size);
+        put(inout b, 16, 4, 1);
+        if (m.attrs & 16) != 0 { put(inout b, 21, 1, 1); }
+    } else if class == 9 { put(inout b, 0, 4, m.attrs as u64); }
+    else {
+        let base = if class == 100 || class == 101 { 4usize } else { 0usize };
+        put(inout b, base, 8, m.created);
+        put(inout b, base + 8, 8, m.accessed);
+        put(inout b, base + 16, 8, m.modified);
+        if class == 0 { put(inout b, 24, 8, m.changed); put(inout b, 32, 4, m.attrs as u64); }
+        if base != 0 {
+            put(inout b, 0, 4, m.attrs as u64);
+            let at = if class == 100 { 32usize } else { 28usize };
+            put(inout b, at, 4, m.size >> 32); put(inout b, at + 4, 4, m.size);
+            if class == 100 {
+                var hash = 0x811c9dc5u32;
+                for i in 0usize..path.len() { hash = (hash ^ (path[i] as u32)) *% 0x01000193; }
+                put(inout b, 28, 4, 0x414c554d);
+                put(inout b, 40, 4, 1);
+                put(inout b, 48, 4, hash as u64);
+            }
+        }
+    }
+    return Ok(move b);
+}
+pub linear struct RangeLock { handle: u64, start: u64, len: u64, exclusive: bool }
+impl RangeLock {
+    pub fn dispose(own self) { let RangeLock { handle: _, start: _, len: _, exclusive: _ } = move self; }
+}
+pub linear struct FileHandle { pid: u32, h: u64, rights: u32, flags: u32, pending_delete: bool, cache: u64 }
+impl FileHandle {
+    pub fn dispose(own self) {
+        let FileHandle { pid: _, h: _, rights: _, flags: _, pending_delete: _, cache: _ } = move self;
+    }
+}
+struct Pending { id: u64, h: u64, offset: u64, len: u64, explicit: bool, write: bool }
+linear struct Description {
+    path: StrBuf, key: StrBuf, meta: WfsMeta, offset: u64, share: u32, used: u32, temporary: bool, delete: bool,
+    aliases: LinearVec[FileHandle], locks: LinearVec[RangeLock], data: StrBuf, pending: Option[Pending],
+}
+impl Description {
+    pub fn dispose(own self) can(Alloc) {
+        let Description {
+            path, key,
+            meta: _,
+            offset: _,
+            share: _,
+            used: _,
+            temporary: _,
+            delete: _, aliases, locks, data,
+            pending: _
+        } = move self;
+        (move path).dispose();
+        (move key).dispose();
+        (move aliases).dispose();
+        (move locks).dispose();
+        (move data).dispose();
+    }
+    fn release(inout self, h: u64) can(Alloc) {
+        var i = self.locks.len();
+        while i != 0 {
+            i -= 1;
+            if self.locks.at[i].handle == h { if let Some(l) = self.locks.swap_remove(i) { (move l).dispose(); } }
+        }
+        if let Some(op) = self.pending { if op.h == h { self.pending = None; } }
+    }
+    fn resize(inout self, size: u64) -> Result[(), u32] can(Alloc) {
+        if self.temporary {
+            ensure(size <= isize.MAX as u64, 8u32);
+            let n = size as usize;
+            if n > self.data.len() {
+                let extra = n - self.data.len();
+                try self.data.reserve(extra) else |e| return Err(8u32);
+                for i in 0usize..extra { self.data.write_byte(0); }
+            } else { self.data.truncate(n); }
+        }
+        self.meta.size = size;
+        return Ok(());
+    }
+}
+pub struct Index { pub file: usize, pub alias: usize }
+struct Link { pid: u32, h: u64, idx: Index }
+linear struct Shard { links: Vec[Link] }
+impl Shard {
+    pub fn dispose(own self) can(Alloc) {
+        let Shard { links } = move self;
+        (move links).dispose();
+    }
+    fn slot(self, h: u64) -> Option[usize] {
+        let links = self.links.as_slice();
+        for j in 0usize..links.len() { if links[j].h == h { return Some(j); } }
+        return None;
+    }
+}
+fn shard(h: u64) -> usize { return ((h >> 2) & 63) as usize; }
+pub linear struct Files { shards: LinearVec[Shard], list: LinearVec[Description], next: u64, ticket: u64 }
+impl Files {
+    pub fn new() -> Files {
+        return Files { shards: LinearVec::[Shard].new(), list: LinearVec::[Description].new(), next: 0x10000000, ticket: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Files { list, shards, next: _, ticket: _ } = move self;
+        (move shards).dispose();
+        (move list).dispose();
+    }
+    fn bind(inout self, pid: u32, h: u64, idx: Index) -> Result[(), u32] can(Alloc) {
+        let k = shard(h);
+        while self.shards.len() <= k {
+            try self.shards.push_or_dispose(Shard { links: Vec::[Link].new() }) else |e| return Err(8u32);
+        }
+        try self.shards.at[k].links.push(Link { pid: pid, h: h, idx: idx }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    fn remap(inout self, idx: Index) {
+        let h = self.list.at[idx.file].aliases.at[idx.alias].h;
+        let k = shard(h);
+        let place = self.shards.at[k].slot(h); if let Some(j) = place {
+            self.shards.at[k].links.as_mut_slice()[j].idx = idx;
+        }
+    }
+    pub fn find(self, pid: u32, h: u64) -> Result[Index, u32] {
+        let k = shard(h);
+        if k < self.shards.len() {
+            let place = self.shards.at[k].slot(h); if let Some(j) = place {
+                let link = self.shards.at[k].links.as_slice()[j];
+                if link.pid == pid { return Ok(link.idx); }
+            }
+        }
+        return Err(6u32);
+    }
+    pub fn first(self, pid: u32) -> Option[u64] {
+        for i in 0usize..self.list.len() {
+            for j in 0usize..self.list.at[i].aliases.len() {
+                if self.list.at[i].aliases.at[j].pid == pid { return Some(self.list.at[i].aliases.at[j].h); }
+            }
+        }
+        return None;
+    }
+    pub fn path(self, idx: Index) -> Result[StrBuf, u32] can(Alloc) {
+        return dupe(self.list.at[idx.file].path.as_slice());
+    }
+    pub fn meta(self, idx: Index) -> WfsMeta { return self.list.at[idx.file].meta; }
+    pub fn rights(self, idx: Index) -> u32 { return self.list.at[idx.file].aliases.at[idx.alias].rights; }
+    pub fn flags(inout self, idx: Index, mask: u32, value: u32) -> WfsResult {
+        let old = self.list.at[idx.file].aliases.at[idx.alias].flags;
+        self.list.at[idx.file].aliases.at[idx.alias].flags = (old & ~mask) | (mask & value & 3);
+        var r = ok(old as u64); r.aux = self.rights(idx) as u64; return r;
+    }
+    pub fn cache(inout self, idx: Index, set: bool, token: u64) -> u64 {
+        let old = self.list.at[idx.file].aliases.at[idx.alias].cache;
+        if set { self.list.at[idx.file].aliases.at[idx.alias].cache = token; }
+        return old;
+    }
+    pub fn evict(inout self, path: Slice[u8]) -> u64 {
+        for i in 0usize..self.list.len() {
+            if path.len() != 0 && !slice_eq_ascii_ci(self.list.at[i].path.as_slice(), path) { continue; }
+            let count = self.list.at[i].aliases.len(); for j in 0usize..count {
+                let id = self.list.at[i].aliases.at[j].cache;
+                if id != 0 { self.list.at[i].aliases.at[j].cache = 0; return id; }
+            }
+        }
+        return 0;
+    }
+    // Flags request create, truncate, private memory, write access and exclusive creation.
+    pub fn plan(self, path: Slice[u8], opts: WfsOpen, exists: bool) -> WfsResult can(Alloc) {
+        let special = device(path, opts.access);
+        if special != 0 { return ok(special); }
+        let d = opts.disposition;
+        if d < 1 || d > 5 || opts.share > 7 { return fail(87); }
+        let g = grant(opts.access);
+        let delete = (opts.flags & 0x04000000) != 0;
+        let ram = delete && (d == 1 || d == 2 || (d == 4 && (opts.flags & 256) != 0));
+        if !ram {
+            if exists && d == 1 { return fail(80); }
+            if !exists && (d == 3 || d == 5) { return fail(2); }
+        }
+        let used = usage(g, delete);
+        let key = try lock_key(path) else |e| return fail(e);
+        defer (move key).dispose();
+        for i in 0usize..self.list.len() {
+            if !self.list.at[i].key.eq_slice(key.as_slice()) { continue; }
+            if (self.list.at[i].used & ~opts.share) != 0 || (used & ~self.list.at[i].share) != 0 { return fail(32); }
+        }
+        var r = ok(0); r.aux = g as u64;
+        if d == 1 || d == 2 || d == 4 { r.flags |= 1; }
+        if d == 2 || d == 5 { r.flags |= 2; }
+        if ram { r.flags |= 4; }
+        if (g & 6) != 0 || (r.flags & 3) != 0 { r.flags |= 8; }
+        if d == 1 { r.flags |= 16; }
+        return r;
+    }
+    pub fn open(inout self, path: Slice[u8], pid: u32, opts: WfsOpen, exists: bool, meta: WfsMeta) -> WfsResult can(Alloc) {
+        var r = self.plan(path, opts, exists);
+        if r.error != 0 || r.value != 0 { return r; }
+        if self.next >= 0x20000000 { return fail(8); }
+        let name = try dupe(path) else |e| return fail(e);
+        let key = try lock_key(path) else |e| { (move name).dispose(); return fail(e); };
+        let h = self.next;
+        let g = r.aux as u32; let ram = (r.flags & 4) != 0;
+        let delete = (opts.flags & 0x04000000) != 0;
+        var m = meta;
+        if !exists || ram || (r.flags & 2) != 0 { m.size = 0; }
+        if m.attrs == 0 || ram { m.attrs = 128; }
+        var desc = Description {
+            path: move name,
+            key: move key,
+            meta: m,
+            offset: if (g & 6) == 4 { m.size } else { 0u64 },
+            share: opts.share,
+            used: usage(g, delete),
+            temporary: ram,
+            delete: delete,
+            aliases: LinearVec::[FileHandle].new(),
+            locks: LinearVec::[RangeLock].new(),
+            data: StrBuf.new(),
+            pending: None
+        };
+        try desc.aliases.push_or_dispose(FileHandle {
+                pid: pid,
+                h: h,
+                rights: g,
+                flags: if opts.inherit { 1u32 } else { 0u32 },
+                pending_delete: false,
+                cache: 0 }) else |e| { (move desc).dispose(); return fail(8);
+        };
+        try self.list.push_or_dispose(move desc) else |e| return fail(8);
+        let pos = self.list.len() - 1;
+        try self.bind(pid, h, Index { file: pos, alias: 0 }) else |e| {
+            if let Some(d) = self.list.swap_remove(pos) { (move d).dispose(); }
+            return fail(e);
+        };
+        self.next += 4;
+        r.value = h;
+        if !ram && (r.flags & 2) != 0 { self.sync_size(self.list.len() - 1, 0); }
+        return r;
+    }
+    fn sync_size(inout self, i: usize, n: u64) {
+        self.list.at[i].meta.size = n;
+        if self.list.at[i].temporary { return; }
+        for j in 0usize..self.list.len() {
+            if j != i && !self.list.at[j].temporary && slice_eq(self.list.at[i].key.as_slice(), self.list.at[j].key.as_slice()) { self.list.at[j].meta.size = n; }
+        }
+    }
+    pub fn duplicate(inout self, idx: Index, dest: u32, access: u32, same: bool, inherit: bool) -> Result[u64, u32] can(Alloc) {
+        let src = self.rights(idx);
+        var g = grant(access & ~0x02000000u32);
+        if (access & 0x02000000) != 0 { g |= src; }
+        if same { g = src; }
+        ensure((g & ~src) == 0, 5u32);
+        let h = self.next; ensure(h < 0x20000000, 8u32);
+        try self.list.at[idx.file].aliases.push_or_dispose(FileHandle {
+                pid: dest,
+                h: h,
+                rights: g,
+                flags: if inherit { 1u32 } else { 0u32 },
+                pending_delete: false,
+                cache: 0
+            }) else |e| return Err(8u32);
+        let j = self.list.at[idx.file].aliases.len() - 1;
+        try self.bind(dest, h, Index { file: idx.file, alias: j }) else |e| {
+            if let Some(a) = self.list.at[idx.file].aliases.swap_remove(j) { (move a).dispose(); }
+            return Err(e);
+        };
+        self.next += 4;
+        return Ok(h);
+    }
+    pub fn close(inout self, idx: Index, force: bool) -> WfsResult can(Alloc) {
+        let i = idx.file; let j = idx.alias;
+        if !force && (self.list.at[i].aliases.at[j].flags & 2) != 0 { return fail(5); }
+        let h = self.list.at[i].aliases.at[j].h;
+        var r = ok(h);
+        r.aux = self.list.at[i].aliases.at[j].cache;
+        let last = self.list.at[i].aliases.len() == 1;
+        if !self.list.at[i].temporary && ((last && self.list.at[i].delete) || self.list.at[i].aliases.at[j].pending_delete) { r.flags = 1; }
+        self.list.at[i].release(h);
+        if let Some(a) = self.list.at[i].aliases.swap_remove(j) { (move a).dispose(); }
+        let k = shard(h);
+        let place = self.shards.at[k].slot(h);
+        if let Some(slot) = place { let _ = self.shards.at[k].links.swap_remove(slot); }
+        if last {
+            if let Some(d) = self.list.swap_remove(i) { (move d).dispose(); }
+            if i < self.list.len() {
+                let n = self.list.at[i].aliases.len();
+                for a in 0usize..n { self.remap(Index { file: i, alias: a }); }
+            }
+        } else if j < self.list.at[i].aliases.len() { self.remap(idx); }
+        return r;
+    }
+    pub fn seek(inout self, idx: Index, delta: i64, method: u32) -> Result[u64, u32] {
+        let i = idx.file;
+        ensure(method <= 2, 87u32);
+        if let Some(op) = self.list.at[i].pending { ensure(op.explicit, 997u32); }
+        let base = if method == 0 { 0u64 } else if method == 1 { self.list.at[i].offset } else { self.list.at[i].meta.size };
+        let pos = base +% (delta as u64);
+        ensure(pos <= 0x7fffffffffffffff && (delta < 0 || base > 0x7fffffffffffffff || pos >= base) && !(delta < 0 && base > 0x7fffffffffffffff), 131u32);
+        self.list.at[i].offset = pos;
+        return Ok(pos);
+    }
+    pub fn resize(inout self, idx: Index, size: u64, current: bool) -> Result[u64, u32] can(Alloc) {
+        ensure((self.rights(idx) & 6) != 0, 5u32);
+        let i = idx.file;
+        if let Some(_) = self.list.at[i].pending { return Err(997u32); }
+        ensure(!self.writing(i), 997u32);
+        let n = if current { self.list.at[i].offset } else { size };
+        ensure(n <= 0x7fffffffffffffff, 87u32);
+        try self.list.at[i].resize(n);
+        self.sync_size(i, n);
+        return Ok(n);
+    }
+    pub fn lock(inout self, idx: Index, start: u64, len: u64, exclusive: bool, unlock: bool) -> Result[(), u32] can(Alloc) {
+        let i = idx.file; let h = self.list.at[i].aliases.at[idx.alias].h;
+        for k in 0usize..self.list.len() {
+            if unlock && k != i { continue; }
+            if k != i && !slice_eq(self.list.at[i].key.as_slice(), self.list.at[k].key.as_slice()) { continue; }
+            let count = self.list.at[k].locks.len(); for j in 0usize..count {
+                let l = self.list.at[k].locks.at[j].len;
+                let a = self.list.at[k].locks.at[j].start;
+                if unlock {
+                    if self.list.at[k].locks.at[j].handle == h && a == start && l == len {
+                        if let Some(item) = self.list.at[k].locks.swap_remove(j) { (move item).dispose(); }
+                        return Ok(());
+                    }
+                } else if (exclusive || self.list.at[k].locks.at[j].exclusive) && overlap(start, len, a, l) { return Err(33u32); }
+            }
+        }
+        ensure(!unlock, 158u32);
+        try self.list.at[i].locks.push_or_dispose(RangeLock { handle: h, start: start, len: len, exclusive: exclusive }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    pub fn set_info(inout self, idx: Index, class: u32, data: Slice[u8]) -> Result[u64, u32] can(Alloc) {
+        ensure(data.len() != 0, 87u32);
+        if class == 0 { ensure(data.len() >= 40, 87u32); }
+        else if class == 13 { ensure(data.len() >= 4, 87u32); }
+        else if class == 4 || class == 21 {
+            ensure(class == 4 || data.len() >= 4, 87u32);
+            self.list.at[idx.file].aliases.at[idx.alias].pending_delete = if class == 4 { data[0] != 0 } else { (data[0] & 1) != 0 };
+        } else if class == 5 || class == 6 {
+            ensure(data.len() >= 8, 87u32);
+            return self.resize(idx, read(data, 0, 8), false);
+        } else { return Err(50u32); }
+        return Ok(1u64);
+    }
+    pub fn rename(inout self, idx: Index, path: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let old = try self.path(idx);
+        defer (move old).dispose();
+        return self.move_path(old.as_slice(), path);
+    }
+    pub fn removable(self, path: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let key = try lock_key(path);
+        defer (move key).dispose();
+        for j in 0usize..self.list.len() {
+            if self.list.at[j].key.eq_slice(key.as_slice()) { ensure((self.list.at[j].share & 4) != 0, 32u32); }
+        }
+        return Ok(());
+    }
+    pub fn move_path(inout self, src: Slice[u8], path: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let key = try lock_key(path);
+        defer (move key).dispose();
+        let original = try lock_key(src);
+        defer (move original).dispose();
+        for j in 0usize..self.list.len() {
+            if self.list.at[j].key.eq_slice(original.as_slice()) {
+                try self.list.at[j].path.reserve(path.len()) else |e| return Err(8u32);
+                try self.list.at[j].key.reserve(key.len()) else |e| return Err(8u32);
+            }
+        }
+        for j in 0usize..self.list.len() {
+            if self.list.at[j].key.eq_slice(original.as_slice()) {
+                self.list.at[j].path.clear(); self.list.at[j].path.append(path);
+                self.list.at[j].key.clear(); self.list.at[j].key.append(key.as_slice());
+            }
+        }
+        return Ok(());
+    }
+    fn writing(self, i: usize) -> bool {
+        if self.list.at[i].temporary { return false; }
+        for k in 0usize..self.list.len() {
+            if k == i || self.list.at[k].temporary { continue; }
+            if let Some(op) = self.list.at[k].pending {
+                if op.write && slice_eq(self.list.at[i].key.as_slice(), self.list.at[k].key.as_slice()) { return true; }
+            }
+        }
+        return false;
+    }
+    // A nonzero ticket reserves the offset until the VFS returns its actual byte count.
+    pub fn begin(inout self, idx: Index, write: bool, explicit: bool, offset: u64, len: u64) -> WfsResult {
+        let i = idx.file; let rights = self.rights(idx);
+        if (write && (rights & 6) == 0) || (!write && (rights & 1) == 0) || (self.meta(idx).attrs & 16) != 0 { return fail(5); }
+        if let Some(_) = self.list.at[i].pending { return fail(997); }
+        let h = self.list.at[i].aliases.at[idx.alias].h;
+        if write && self.writing(i) { return fail(997); }
+        let pos = if write && (rights & 6) == 4 { self.meta(idx).size } else if explicit { offset } else { self.list.at[i].offset };
+        if len > u64.MAX - pos { return fail(87); }
+        self.ticket += 1;
+        self.list.at[i].pending = Some(Pending { id: self.ticket, h: h, offset: pos, len: len, explicit: explicit, write: write });
+        var r = ok(pos); r.aux = self.ticket;
+        if self.list.at[i].temporary { r.flags = 1; }
+        if write && len > 4194304 { r.flags |= 2; }
+        return r;
+    }
+    pub fn finish(inout self, idx: Index, id: u64, n: u64, error: u32) -> WfsResult {
+        let i = idx.file;
+        let pending = self.list.at[i].pending; if let Some(op) = pending {
+            if op.id != id || op.h != self.list.at[i].aliases.at[idx.alias].h { return fail(87); }
+            self.list.at[i].pending = None;
+            if error != 0 { return fail(error); }
+            if n > op.len { return fail(87); }
+            let end = op.offset + n;
+            if !op.explicit { self.list.at[i].offset = end; }
+            if op.write && n != 0 && end > self.meta(idx).size { self.sync_size(i, end); }
+            var r = ok(n);
+            if !op.write && n == 0 && op.len != 0 { r.aux = 0xc0000011; r.flags = 38; }
+            return r;
+        }
+        return fail(87);
+    }
+    pub fn ram(inout self, idx: Index, write: bool, explicit: bool, offset: u64, data: Slice[u8], out: WfsOutput) -> WfsResult can(Alloc) {
+        let i = idx.file;
+        if !self.list.at[i].temporary { return fail(50); }
+        let n = if write { data.len() } else { out.len };
+        let op = self.begin(idx, write, explicit, offset, n as u64);
+        if op.error != 0 { return op; }
+        if n == 0 { return self.finish(idx, op.aux, 0, 0); }
+        let pos = op.value as usize;
+        if write {
+            let end = op.value + (n as u64);
+            if end > self.meta(idx).size {
+                try self.list.at[i].resize(end) else |e| return self.finish(idx, op.aux, 0, e);
+            }
+            for j in 0usize..n { let _ = self.list.at[i].data.set_byte(pos + j, data[j]); }
+            return self.finish(idx, op.aux, n as u64, 0);
+        }
+        let size = self.list.at[i].data.len();
+        if pos >= size { return self.finish(idx, op.aux, 0, 0); }
+        let end = if n > size - pos { size } else { pos + n };
+        let r = out.send(self.list.at[i].data.as_slice()[pos..end]);
+        return self.finish(idx, op.aux, r.value, r.error);
+    }
+}

@@ -4,6 +4,7 @@ pub mod abi;
 pub mod builtin;
 pub mod commit;
 pub mod audio;
+pub mod derpl_ffi;
 pub mod extended_abi;
 pub mod exports;
 pub mod gdi;

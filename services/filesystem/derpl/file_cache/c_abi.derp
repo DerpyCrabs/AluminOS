@@ -1,0 +1,198 @@
+import writeback.{ Plan, Completion, Segment, segment, step, batch, needed, finish };
+import inode.{ STATE, State, Opened, epoch, query, open, close, change, rekey };
+import types.{ Key, Size, Generation, Hooks, Frame, FOLIO, PAGE };
+import owner.{ CacheOwner, bank, teardown, shard, Policy, policy, get, set, total, HEAP, USED, RAM, DIRTY, CLEAN, PLANS, WRITTEN, INODES, FLIGHT };
+import clean.{ fill, borrow, evict, View, new_pin, host_pin, clone_pin, unpin };
+import pool.{ class_size, valid, count, drain };
+import ranges.{ read, write, Read, Write, Written };
+
+// Each handle owns independent shards, counters and magazines. Kernel callers
+// mask local interrupts and pass the current CPU. Hooks outlive the handle.
+// Reset and destroy require exclusive access and fail with outstanding leases.
+@export("C")
+pub fn fc_new(hooks: Hooks, heap: usize, ram: usize) -> *mut u8 can(Alloc) {
+    let owner = CacheOwner.new(hooks, heap, ram);
+    return (move owner).publish();
+}
+@export("C")
+pub fn fc_destroy(c: *mut u8) -> bool can(Alloc) { return teardown(c as usize, true); }
+@export("C")
+pub fn fc_reset(c: *mut u8) -> bool can(Alloc) { return teardown(c as usize, false); }
+@export("C")
+pub fn fc_memory(c: *mut u8, heap: usize, used: usize, ram: usize) {
+    let id = c as usize;
+    if id != 0 { set(id, HEAP, heap); set(id, USED, used); set(id, RAM, ram); }
+}
+@export("C")
+pub fn fc_policy(c: *mut u8) -> Policy {
+    if c as usize == 0 { return Policy { ..default }; }
+    return policy(c as usize);
+}
+@export("C")
+pub fn fc_shard(key: Key) -> usize { return key.shard(); }
+@export("C")
+pub fn fc_seq(c: *mut u8, index: usize) -> u64 {
+    if c as usize == 0 { return 0; }
+    return trust(RawPtr) { (*shard(c as usize, index)).seq.load(Ordering.Acquire) };
+}
+@repr(C)
+pub struct Stats {
+    pub clean_hits: u64 = 0, pub dirty_hits: u64 = 0, pub misses: u64 = 0,
+    pub plans: usize = 0, pub written: usize = 0, pub dirty: usize = 0,
+    pub clean: usize = 0, pub dirty_inodes: usize = 0, pub in_flight: usize = 0
+}
+@export("C")
+pub fn fc_stats(c: *mut u8) -> Stats {
+    let id = c as usize;
+    if id == 0 { return Stats { ..default }; }
+    return Stats { clean_hits: total(id, 0), dirty_hits: total(id, 1), misses: total(id, 2),
+        plans: get(id, PLANS), written: get(id, WRITTEN), dirty: get(id, DIRTY), clean: get(id, CLEAN),
+        dirty_inodes: get(id, INODES), in_flight: get(id, FLIGHT) };
+}
+@export("C")
+pub fn fc_read(c: *mut u8, cpu: usize, key: Key, offset: u64, dst: *mut u8, n: usize) -> Read can(Alloc, LockLevel <= 1) {
+    return read(c as usize, cpu, key, offset, dst as usize, n, false, 0, 0);
+}
+@export("C")
+pub fn fc_finish_read(c: *mut u8, key: Key, offset: u64, dst: *mut u8, n: usize, got: usize, gen: u64) -> Read can(Alloc, LockLevel <= 1) {
+    return read(c as usize, 0, key, offset, dst as usize, n, true, got, gen);
+}
+@export("C")
+pub fn fc_write(c: *mut u8, cpu: usize, key: Key, w: Write, src: *u8, n: usize) -> Written can(Alloc, LockLevel <= 1) {
+    return write(c as usize, cpu, key, w, src as usize, n);
+}
+@export("C")
+pub fn fc_reclaim(c: *mut u8, cpu: usize, bytes: usize) -> usize can(Alloc) {
+    if c as usize == 0 { return 0; }
+    return evict(c as usize, cpu, false, true, bytes);
+}
+@export("C")
+pub fn fc_class(n: usize) -> usize { return class_size(n); }
+@export("C")
+pub fn fc_valid(phys: u64, bytes: usize, size: usize) -> bool {
+    return (size == PAGE || size == FOLIO) && valid(phys, bytes, size);
+}
+// Counter pairs (small, large) in order of hits, refills, allocations,
+// spills, returns and cached blocks.
+@export("C")
+pub fn fc_pool_count(c: *mut u8, k: usize) -> u64 {
+    if c as usize == 0 || k >= 12 { return 0; }
+    return count(bank(c as usize), k);
+}
+@export("C")
+pub fn fc_pool_drain(c: *mut u8, nonblocking: bool) -> usize can(Alloc) {
+    if c as usize == 0 { return 0; }
+    return drain(bank(c as usize), nonblocking);
+}
+// A fresh pin is writable until first shared. All other views are immutable.
+// Each nonzero token must be released once on its originating cache.
+@export("C")
+pub fn fc_alloc(c: *mut u8, cpu: usize, n: usize, zero: bool) -> View can(Alloc) {
+    let size = class_size(n);
+    if c as usize == 0 || size == 0 { return View { ..default }; }
+    let p = bank(c as usize);
+    let held = new_pin(p, cpu, size, zero);
+    return (move held).publish(p, n, 0);
+}
+// Transfers one host backing on success only. Use phys zero for a shared
+// heap allocation. Its release hook runs after the final reference drops.
+@export("C")
+pub fn fc_adopt(c: *mut u8, f: Frame, n: usize) -> View can(Alloc) {
+    if c as usize == 0 || n > f.bytes { return View { ..default }; }
+    let held = host_pin(bank(c as usize), f);
+    return (move held).publish(bank(c as usize), n, 0);
+}
+@export("C")
+pub fn fc_clone(c: *mut u8, v: View) -> View {
+    if c as usize == 0 { return View { ..default }; }
+    let held = clone_pin(bank(c as usize), v);
+    return (move held).publish(bank(c as usize), v.len, v.generation);
+}
+@export("C")
+pub fn fc_unpin(c: *mut u8, cpu: usize, token: usize) can(Alloc) {
+    if c as usize != 0 { unpin(bank(c as usize), cpu, token); }
+}
+@export("C")
+pub fn fc_get(c: *mut u8, cpu: usize, key: Key, index: u64, whole: bool, out: *mut View, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return borrow(c as usize, cpu, key, index, whole, out, n);
+}
+// Borrow v for this call. Token zero denotes a heap input copied from data.
+@export("C")
+pub fn fc_put(c: *mut u8, cpu: usize, key: Key, index: u64, whole: bool, gen: u64, v: View) -> bool can(Alloc, LockLevel <= 1) {
+    var item = v;
+    return fill(c as usize, cpu, key, index, gen, whole, trust(RawPtr) { raw_mut(inout item) }, 1, false) != 0;
+}
+@export("C")
+pub fn fc_put_batch(c: *mut u8, cpu: usize, key: Key, index: u64, gen: u64, views: *mut View, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return fill(c as usize, cpu, key, index, gen, false, views, n, true);
+}
+@export("C")
+pub fn fc_epoch(c: *mut u8, key: Key) -> u64 can(LockLevel <= 1) {
+    if c as usize == 0 { return 0; }
+    return epoch(c as usize, key);
+}
+@export("C")
+pub fn fc_query(c: *mut u8, key: Key, mode: u32, disk: u64, ext: Generation, expected: Size) -> State can(Alloc, LockLevel <= 1) {
+    return query(c as usize, key, mode, disk, ext, expected);
+}
+@export("C")
+pub fn fc_open(c: *mut u8, cpu: usize, key: Key, gen: Generation, plain: bool) -> Opened can(Alloc, LockLevel <= 1) {
+    return open(c as usize, cpu, key, gen, plain);
+}
+@export("C")
+pub fn fc_close(c: *mut u8, cpu: usize, key: Key) -> bool can(Alloc, LockLevel <= 1) { return close(c as usize, cpu, key); }
+@export("C")
+pub fn fc_change(c: *mut u8, cpu: usize, key: Key, op: u32, a: u64, b: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return change(c as usize, cpu, key, op, a, b);
+}
+@export("C")
+pub fn fc_rekey(c: *mut u8, cpu: usize, old: Key, dest: Key, gen: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return rekey(c as usize, cpu, old, dest, gen);
+}
+// With failed set, probe retry state on mount. Otherwise check the global
+// watermark and age of eligible inodes.
+@export("C")
+pub fn fc_needed(c: *mut u8, mount: u64, now: u64, failed: bool) -> bool can(LockLevel <= 1) {
+    return needed(c as usize, mount, now, failed);
+}
+@export("C")
+pub fn fc_step(c: *mut u8, cpu: usize, key: Key) -> Plan can(Alloc, LockLevel <= 1) { return step(c as usize, cpu, key); }
+@export("C")
+pub fn fc_batch(c: *mut u8, cpu: usize, mount: u64, now: u64, force: bool, out: *mut Plan, n: usize, bytes: usize) -> usize can(Alloc, LockLevel <= 1) {
+    return batch(c as usize, cpu, mount, now, force, out, n, bytes);
+}
+@export("C")
+pub fn fc_run(c: *mut u8, token: usize, index: usize) -> Segment { return segment(c as usize, token, index); }
+// Zero error means success. Each FLUSH token requires one successful
+// completion. If done is false the caller still owns the token.
+@export("C")
+pub fn fc_finish(c: *mut u8, cpu: usize, token: usize, error: u32, reuse: bool) -> Completion can(Alloc, LockLevel <= 1) {
+    return finish(c as usize, cpu, token, error, reuse);
+}
+
+@repr(C)
+pub struct Pressure {
+    pub bytes: usize = 0, pub dirty: bool = false, pub pending: bool = false,
+    pub background: bool = false, pub throttle: bool = false
+}
+@export("C")
+pub fn fc_pressure(c: *mut u8) -> Pressure {
+    let id = c as usize;
+    if id == 0 { return Pressure { ..default }; }
+    let pol = policy(id);
+    let bytes = get(id, DIRTY);
+    let dirty = bytes != 0 || get(id, INODES) != 0;
+    return Pressure { bytes: bytes, dirty: dirty, pending: dirty || get(id, FLIGHT) != 0,
+        background: bytes >= pol.background, throttle: bytes >= pol.hard };
+}
+
+// Errors are numbered from one in filesystem declaration order. A changed
+// sequence without a saved error means Io. Absent entries have no event.
+@repr(C)
+pub struct ErrorEvent { pub sequence: u32 = 0, pub code: u32 = 0 }
+@export("C")
+pub fn fc_check_errseq(c: *mut u8, key: Key, seen: u32) -> ErrorEvent can(Alloc, LockLevel <= 1) {
+    let r = query(c as usize, key, STATE, 0, Generation { ..default }, Size { ..default });
+    if !r.present || seen == r.errseq { return ErrorEvent { ..default }; }
+    return ErrorEvent { sequence: r.errseq, code: if r.error == 0 { 11u32 } else { r.error } };
+}

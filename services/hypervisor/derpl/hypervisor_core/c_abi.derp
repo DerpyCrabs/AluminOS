@@ -1,0 +1,129 @@
+import common.{ HvResult, OK, INVALID, bounds, copy };
+import memory.{ HvRegion };
+import ept.{ HvSpace, entry, index, root, map, plan, install };
+import boot.{ HvImage, HvBoot, HvEntry, HvE820, HvWrite, parse, prepare, step, params };
+import virtio.{ HvEvent };
+import virtqueue.{ HvDesc, HvChain, used };
+import pool.{ open, close, insert, lookup, check_range, chain, legacy_io, mmio_read, mmio_write, complete };
+
+// Eight independent VMs. Zero means no free slot. Keep one caller per VM
+// through a complete device operation. Closing also cancels outstanding I/O.
+@export("C")
+pub fn hv_open(sectors: u64) -> u64 can(LockLevel <= 2) { return open(sectors); }
+
+@export("C")
+pub fn hv_close(id: u64) -> u32 can(LockLevel <= 2) { return close(id); }
+
+// Each VM accepts up to 256 disjoint regions. FULL leaves the map unchanged.
+@export("C")
+pub fn hv_insert(id: u64, r: HvRegion) -> u32 can(LockLevel <= 2) { return insert(id, r); }
+
+// Sorted by guest address. Size zero marks the end of the map.
+@export("C")
+pub fn hv_region(id: u64, i: usize) -> HvRegion can(LockLevel <= 2) { return lookup(id, i); }
+
+@export("C")
+pub fn hv_translate(id: u64, addr: u64) -> HvResult can(LockLevel <= 2) { return check_range(id, addr, 1u64, false, true); }
+
+@export("C")
+pub fn hv_range(id: u64, addr: u64, n: u64, write: bool) -> u32 can(LockLevel <= 2) {
+    return check_range(id, addr, n, write, false).status;
+}
+
+@export("C")
+pub fn hv_check(limit: u64, addr: u64, n: u64) -> u32
+ensures((result == OK) == (addr <= limit && n <= limit - addr)) { return bounds(limit, addr, n); }
+
+@export("C")
+pub fn hv_read(ram: Slice[u8], addr: u64, buf: MutSlice[u8]) -> u32
+ensures(result != OK || (addr <= (ram.len() as u64) && (buf.len() as u64) <= (ram.len() as u64) - addr)) {
+    let code = bounds(ram.len() as u64, addr, buf.len() as u64);
+    if code != OK { return code; }
+    for i in 0usize..buf.len() { buf[i] = ram[(addr as usize) + i]; }
+    return OK;
+}
+
+@export("C")
+pub fn hv_write(ram: MutSlice[u8], addr: u64, buf: Slice[u8]) -> u32
+ensures(result != OK || (addr <= (ram.len() as u64) && (buf.len() as u64) <= (ram.len() as u64) - addr)) {
+    let code = bounds(ram.len() as u64, addr, buf.len() as u64);
+    if code != OK { return code; }
+    if !copy(ram, addr as usize, buf) { return INVALID; }
+    return OK;
+}
+
+@export("C")
+pub fn hv_entry(addr: u64, kind: u32, rights: u64, cache: u64) -> HvResult { return entry(addr, kind, rights, cache); }
+
+@export("C")
+pub fn hv_index(addr: u64, depth: usize) -> usize { return index(addr, depth); }
+
+@export("C")
+pub fn hv_root(frames: Slice[u64], words: MutSlice[u64], inout cursor: usize) -> HvResult {
+    return root(frames, words, inout cursor);
+}
+
+@export("C")
+pub fn hv_map(frames: Slice[u64], words: MutSlice[u64], inout cursor: usize, gpa: u64, hpa: u64, large: bool, rights: u64, cache: u64) -> u32 {
+    return map(frames, words, inout cursor, gpa, hpa, large, rights, cache);
+}
+
+@export("C")
+pub fn hv_plan(va: u64, count: u64) -> HvSpace { return plan(va, count); }
+
+@export("C")
+pub fn hv_install(va: u64, hpa: u64, lease: MutSlice[u8], access: Slice[u8]) -> HvSpace {
+    return install(va, hpa, lease, access);
+}
+
+@export("C")
+pub fn hv_parse(image: Slice[u8], strict: bool) -> HvImage { return parse(image, strict); }
+
+@export("C")
+pub fn hv_params(image: Slice[u8], cmd: u32, rd: u32, n: u32, regions: Slice[HvE820], page: MutSlice[u8]) -> u32 {
+    return params(image, cmd, rd, n, regions, page);
+}
+
+@export("C")
+pub fn hv_cmdline(dst: MutSlice[u8]) -> usize {
+    let text = "console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8 nokaslr";
+    if !copy(dst, 0usize, text) { return 0usize; }
+    return text.len();
+}
+
+// Use entry registers only after all steps succeed. Start seq at zero.
+@export("C")
+pub fn hv_boot(c: HvBoot, image: Slice[u8], cmd: Slice[u8]) -> HvEntry { return prepare(c, image, cmd); }
+
+@export("C")
+pub fn hv_boot_step(c: HvBoot, image: Slice[u8], cmd: Slice[u8], seq: u32, page: MutSlice[u8]) -> HvWrite {
+    return step(c, image, cmd, seq, page);
+}
+
+@export("C")
+pub fn hv_walk(id: u64, table: Slice[HvDesc], head: u16, out: MutSlice[u16]) -> HvChain can(LockLevel <= 2) {
+    return chain(id, table, head, out);
+}
+
+@export("C")
+pub fn hv_used(bytes: MutSlice[u8], size: u16, head: u16, written: u32) -> u32 { return used(bytes, size, head, written); }
+
+@export("C")
+pub fn hv_io(id: u64, op: u32, addr: u32, width: u32, value: u64) -> HvResult can(LockLevel <= 2) {
+    return legacy_io(id, op, addr, width, value);
+}
+
+// dev 2 selects disk, 3 selects console. Register 0x50 also services a
+// previously idle receive queue. Resume each event until action is zero.
+@export("C")
+pub fn hv_mmio_read(id: u64, dev: u32, addr: u32) -> HvResult can(LockLevel <= 2) { return mmio_read(id, dev, addr); }
+
+@export("C")
+pub fn hv_mmio_write(id: u64, dev: u32, addr: u32, value: u32) -> HvEvent can(LockLevel <= 2) {
+    return mmio_write(id, dev, addr, value);
+}
+
+@export("C")
+pub fn hv_resume(id: u64, dev: u32, code: u32, amount: u64, buf: MutSlice[u8]) -> HvEvent can(LockLevel <= 2) {
+    return complete(id, dev, code, amount, buf);
+}

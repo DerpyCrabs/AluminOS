@@ -1,0 +1,278 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import formats.{ Format, Reply, error, value, ARG, POINTER, PENDING, NO_IID, UNINIT, OOM };
+import interfaces.{ UNKNOWN, COLLECTION, DEVICE, ENDPOINT, CLIENT, RENDER, SESSION };
+import stream.{ Stream };
+import wave.{ Notice, OPEN, CLOSE, BUSY, BAD_HANDLE, NOMEM };
+
+pub linear struct Object {
+    id: u64, pid: u32, kind: u32, guest: u64, refs: u32, stream: u64, count: u32,
+}
+impl Object {
+    pub fn dispose(own self) {
+        let Object { id: _, pid: _, kind: _, guest: _, refs: _, stream: _, count: _ } = move self;
+    }
+}
+pub linear struct Hub {
+    objects: LinearVec[Object], pub streams: LinearVec[Stream], serial: u64, epoch: u64,
+    pump: Pump, pcm: Vec[i16], decoded: Vec[[i16; 2]], accum: Vec[[i64; 2]],
+}
+impl Hub {
+    pub fn new() -> Hub {
+        return Hub { objects: LinearVec::[Object].new(), streams: LinearVec::[Stream].new(), serial: 0, epoch: 0,
+            pump: Pump { ..default }, pcm: Vec::[i16].new(), decoded: Vec::[[i16; 2]].new(), accum: Vec::[[i64; 2]].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Hub { objects, streams, serial: _, epoch: _, pump: _, pcm, decoded, accum } = move self;
+        (move objects).dispose(); (move streams).dispose(); (move pcm).dispose(); (move decoded).dispose(); (move accum).dispose();
+    }
+    // Only a retry of the final release may reach an object while its last period drains.
+    fn find(self, pid: u32, id: u64) -> Option[usize] {
+        let i = self.locate(pid, id) ?? return None;
+        if self.objects.at[i].refs == 0 { return None; }
+        return Some(i);
+    }
+    fn locate(self, pid: u32, id: u64) -> Option[usize] {
+        for i in 0usize..self.objects.len() {
+            if self.objects.at[i].pid == pid && self.objects.at[i].id == id { return Some(i); }
+        }
+        return None;
+    }
+    pub fn stream(self, pid: u32, id: u64, wave: bool) -> Option[usize] {
+        for i in 0usize..self.streams.len() {
+            if self.streams.at[i].pid == pid && self.streams.at[i].id == id && self.streams.at[i].wave == wave && !self.streams.at[i].closing { return Some(i); }
+        }
+        return None;
+    }
+    pub fn resolve(self, pid: u32, id: u64, kind: u32) -> Option[usize] {
+        let i = self.find(pid, id) ?? return None;
+        if kind != 0 && self.objects.at[i].kind != kind { return None; }
+        return self.stream(pid, self.objects.at[i].stream, false);
+    }
+    pub fn create(inout self, pid: u32, kind: u32, guest: u64, count: u32, stream: u64) -> Reply can(Alloc) {
+        if self.serial == u64.MAX || guest == 0 { return error(OOM); }
+        self.serial += 1;
+        let obj = Object { id: self.serial, pid: pid, kind: kind, guest: guest, refs: 1, stream: stream, count: count };
+        try self.objects.push_or_dispose(move obj) else |e| return error(OOM);
+        if let Some(i) = self.stream(pid, stream, false) { self.streams.at[i].refs = saturating_add(self.streams.at[i].refs, 1); }
+        return Reply { kind: kind, value: self.serial, extra: guest, ..default };
+    }
+    pub fn collection(self, pid: u32, id: u64) -> u32 {
+        let i = self.find(pid, id) ?? return 0;
+        if self.objects.at[i].kind != COLLECTION { return 0; }
+        return self.objects.at[i].count;
+    }
+    pub fn addref(inout self, pid: u32, id: u64) -> u32 {
+        let i = self.find(pid, id) ?? return 0;
+        let obj = inout self.objects.at[i];
+        obj.refs = saturating_add(obj.refs, 1); return obj.refs;
+    }
+    pub fn query(inout self, pid: u32, id: u64, kind: u32, guest: u64) -> Reply can(Alloc) {
+        let i = self.find(pid, id) ?? return error(NO_IID);
+        let current = self.objects.at[i].kind;
+        if kind == ENDPOINT && current == DEVICE { return self.create(pid, ENDPOINT, guest, 0, 0); }
+        if kind != UNKNOWN && kind != current { return error(NO_IID); }
+        let _ = self.addref(pid, id);
+        return Reply { kind: current, value: id, extra: self.objects.at[i].guest, ..default };
+    }
+    pub fn activate(inout self, pid: u32, kind: u32, guest: u64) -> Reply can(Alloc) {
+        if kind != CLIENT { return error(NO_IID); }
+        if self.epoch == u64.MAX { return error(OOM); }
+        self.epoch += 1;
+        let i = self.streams.len();
+        let s = Stream.new(pid, self.epoch, false, Format { rate: 48000, channels: 2, stride: 4, width: 2, tag: 1, ..default }, Notice { ..default });
+        try self.streams.push_or_dispose(move s) else |e| return error(OOM);
+        let obj = self.create(pid, CLIENT, guest, 0, self.epoch);
+        if obj.status != 0 { self.remove(i); }
+        return obj;
+    }
+    pub fn service(inout self, pid: u32, id: u64, kind: u32, guest: u64) -> Reply can(Alloc) {
+        let i = self.resolve(pid, id, CLIENT) ?? return error(POINTER);
+        if self.streams.at[i].info.phase == 0 { return error(UNINIT); }
+        if kind < RENDER || kind > SESSION { return error(NO_IID); }
+        let stream = self.streams.at[i].id;
+        return self.create(pid, kind, guest, 0, stream);
+    }
+    pub fn remove(inout self, i: usize) can(Alloc) {
+        if let Some(s) = self.streams.remove(i) { (move s).dispose(); }
+    }
+    pub fn release(inout self, pid: u32, id: u64) -> Reply can(Alloc) {
+        let i = self.locate(pid, id) ?? return value(0);
+        if self.objects.at[i].refs > 1 {
+            self.objects.at[i].refs -= 1;
+            return Reply { kind: self.objects.at[i].refs, ..default };
+        }
+        var out = value(self.objects.at[i].guest);
+        let lookup = self.stream(pid, self.objects.at[i].stream, false);
+        if let Some(j) = lookup {
+            if self.streams.at[j].refs == 1 {
+                if self.streams.at[j].fence() {
+                    self.objects.at[i].refs = 0;
+                    return error(PENDING);
+                }
+                out.extra = self.streams.at[j].guest;
+                self.remove(j);
+            } else { self.streams.at[j].refs -= 1; }
+        }
+        if let Some(obj) = self.objects.swap_remove(i) { (move obj).dispose(); }
+        return out;
+    }
+    pub fn open(inout self, pid: u32, f: Format, flags: u32, callback: u64, instance: u64, owner: u64) -> Notice can(Alloc) {
+        if self.epoch >= u64.MAX - 0x48000000 { return Notice { status: NOMEM, ..default }; }
+        self.epoch += 1;
+        let id = self.epoch + 0x48000000;
+        let mode = flags & 0x70000;
+        let cb = if mode == 0x30000 || mode == 0x50000 { callback } else { 0u64 };
+        let target = Notice { pid: pid, handle: id, mode: mode, callback: cb, instance: instance, ..default };
+        var s = Stream.new(pid, id, true, f, target);
+        s.info.phase = 2;
+        let n = s.queue.begin(OPEN, owner);
+        try self.streams.push_or_dispose(move s) else |e| return Notice { status: NOMEM, ..default };
+        return n;
+    }
+    pub fn close(inout self, pid: u32, id: u64, owner: u64) -> Notice can(Alloc) {
+        let i = self.stream(pid, id, true) ?? return Notice { status: BAD_HANDLE, ..default };
+        if self.streams.at[i].queue.busy() { return Notice { status: BUSY, ..default }; }
+        let n = self.streams.at[i].queue.begin(CLOSE, owner);
+        if n.callback == 0 { self.remove(i); } else { self.streams.at[i].closing = true; }
+        return n;
+    }
+    pub fn finish(inout self, n: Notice) -> u32 can(Alloc) {
+        for i in 0usize..self.streams.len() {
+            if self.streams.at[i].pid != n.pid || self.streams.at[i].id != n.handle { continue; }
+            if !self.streams.at[i].wave {
+                if n.message != 0 { continue; }
+                return self.streams.at[i].signaled(n.token);
+            }
+            if n.message == 0 { continue; }
+            let rc = self.streams.at[i].queue.finish(n);
+            if rc == 0 && n.message == CLOSE { self.remove(i); }
+            return rc;
+        }
+        return BAD_HANDLE;
+    }
+    pub fn retire(inout self, pid: u32) -> u32 can(Alloc) {
+        for i in 0usize..self.streams.len() {
+            if self.streams.at[i].pid == pid && self.streams.at[i].delivering() { return PENDING; }
+        }
+        var i = self.objects.len();
+        while i > 0 {
+            i -= 1;
+            if self.objects.at[i].pid == pid {
+                if let Some(o) = self.objects.swap_remove(i) { (move o).dispose(); }
+            }
+        }
+        i = self.streams.len();
+        while i > 0 { i -= 1; if self.streams.at[i].pid == pid { self.remove(i); } }
+        if self.streams.is_empty() && self.objects.is_empty() {
+            let epoch = self.epoch; let serial = self.serial;
+            let old = move self;
+            self = Hub.new(); self.epoch = epoch; self.serial = serial;
+            (move old).dispose();
+        }
+        return 0;
+    }
+    // The sink synchronously copies a single period. Only acceptance advances phase and cursors.
+    pub fn mix(inout self, end: u64, frames: usize, ctx: usize, submit: fn(usize, *i16, usize) -> u32) -> u32 can(Alloc) {
+        if frames == 0 || fn_addr(submit) == 0 || frames > 0xffffffff { return 2; }
+        self.accum.clear(); self.pcm.clear();
+        try self.pcm.reserve(frames * 2) else |e| return 2;
+        try self.accum.reserve(frames) else |e| return 2;
+        for i in 0usize..frames { try self.accum.push([0i64; 2]) else |e| return 2; }
+        var ready = false;
+        for i in 0usize..self.streams.len() {
+            let rc = self.streams.at[i].stage(inout self.decoded, self.accum.as_mut_slice());
+            if rc == 2 { return 2; }
+            if rc == 0 { ready = true; }
+        }
+        if !ready { return 1; }
+        for i in 0usize..frames {
+            for ch in 0usize..2usize { try self.pcm.push(min(32767i64, max(-32768i64, self.accum.at[i][ch])) as i16) else |e| return 2; }
+        }
+        let status = submit(ctx, self.pcm.as_ptr(), self.pcm.len());
+        if status == 0 { for i in 0usize..self.streams.len() { self.streams.at[i].commit(end); } }
+        return status;
+    }
+}
+
+@repr(C)
+pub struct Clock {
+    pub now: u64 = 0, pub played: u64 = 0, pub next: u64 = 0, pub period: u32 = 0, pub writable: u32 = 0, pub status: u32 = 0,
+}
+struct Pump {
+    idle: u32 = 0, refill: u32 = 0, last: u64 = 0, progress: u64 = 0, origin: u64 = 0,
+    attached: bool = false, fault: bool = false, tail: bool = false,
+}
+impl Hub {
+    pub fn active(self) -> bool {
+        for i in 0usize..self.streams.len() {
+            if self.streams.at[i].active() || self.streams.at[i].info.pending != 0 { return true; }
+        }
+        return false;
+    }
+    pub fn complete(inout self, played: u64) can(Alloc) {
+        for i in 0usize..self.streams.len() { self.streams.at[i].complete(played); }
+    }
+    pub fn pace(inout self, now: u64) can(Alloc) {
+        for i in 0usize..self.streams.len() { self.streams.at[i].pace(now); }
+    }
+    // A zero period denotes no sink. Retire the last accepted tail before switching clocks.
+    pub fn tick(inout self, c: Clock, ctx: usize, submit: fn(usize, *i16, usize) -> u32) -> Reply can(Alloc) {
+        let active = self.active();
+        if active { self.pump.idle = 0; } else { self.pump.idle += 1; }
+        let deadline = saturating_add(c.now, 4000000);
+        var out = Reply { value: deadline, ..default };
+        if self.pump.idle >= 250 {
+            self.pump = Pump { ..default };
+            out.kind = 2;
+            return out;
+        }
+        if c.period == 0 || self.pump.fault {
+            if self.pump.attached { self.fail(c.now); }
+            if !active { return out; }
+            if self.pump.tail {
+                let elapsed = saturating_sub(c.now, self.pump.origin);
+                self.complete(saturating_add(self.pump.last, saturating_mul(elapsed, 48000) / 1000000000));
+                var tail = false;
+                for i in 0usize..self.streams.len() {
+                    self.streams.at[i].resume(c.now, false);
+                    if self.streams.at[i].info.pending != 0 { tail = true; }
+                }
+                self.pump.tail = tail;
+            } else { self.pace(c.now); }
+            return out;
+        }
+        if !self.pump.attached {
+            self.pump.progress = c.now;
+            self.pump.attached = true;
+        }
+        if c.status == 0 {
+            self.complete(c.played);
+            if c.played != self.pump.last || c.played == c.next {
+                self.pump.progress = c.now; self.pump.last = c.played;
+            }
+        }
+        if c.status == 2 || saturating_sub(c.now, self.pump.progress) > 1000000000 {
+            self.fail(c.now); out.kind = 1; return out;
+        }
+        if !active || c.writable == 0 || saturating_sub(c.next, c.played) >= 2 * c.period as u64 { return out; }
+        if c.next > c.played && c.period > 480 && self.pump.refill < 2 {
+            for i in 0usize..self.streams.len() {
+                if self.streams.at[i].short(c.period as usize) {
+                    self.pump.refill += 1;
+                    return out;
+                }
+            }
+        }
+        self.pump.refill = 0;
+        out.extra = saturating_add(c.next, c.period as u64);
+        out.status = self.mix(out.extra, c.period as usize, ctx, submit);
+        if out.status >= 2 { self.fail(c.now); out.kind = 1; }
+        return out;
+    }
+    fn fail(inout self, now: u64) {
+        self.pump.attached = false;
+        self.pump.fault = true;
+        self.pump.tail = true;
+        self.pump.origin = now;
+    }
+}

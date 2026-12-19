@@ -1,0 +1,343 @@
+// Vector 2D path builder, Bezier curve flattening, and anti-aliased scanline rasterizer.
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+import std.core.math.{ floor_f64 };
+import scene.{ Point, ColorRgba };
+
+pub enum PathOp {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    QuadTo(f32, f32, f32, f32),
+    CubicTo(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+pub linear struct PathBuilder {
+    ops: Vec[PathOp],
+}
+
+fn abs_f32(x: f32) -> f32 { return if x < 0.0 { -x } else { x }; }
+fn max_f32(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn min_f32(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+
+fn flatten_quad(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, tol: f32, depth: u32, inout out: Vec[Point]) -> Result[(), MemErr] can(Alloc) {
+    // Flatness metric: distance of control point from midpoint of chord.
+    let mx = (x0 + x1) * 0.5;
+    let my = (y0 + y1) * 0.5;
+    let err = max_f32(abs_f32(cx - mx), abs_f32(cy - my));
+    if err <= tol || depth >= 10u32 {
+        return out.push(Point { x: x1, y: y1 });
+    }
+    let ax = (x0 + cx) * 0.5;
+    let ay = (y0 + cy) * 0.5;
+    let bx = (cx + x1) * 0.5;
+    let by = (cy + y1) * 0.5;
+    let px = (ax + bx) * 0.5;
+    let py = (ay + by) * 0.5;
+    try flatten_quad(x0, y0, ax, ay, px, py, tol, depth + 1u32, inout out);
+    return flatten_quad(px, py, bx, by, x1, y1, tol, depth + 1u32, inout out);
+}
+
+fn flatten_cubic(x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, tol: f32, depth: u32, inout out: Vec[Point]) -> Result[(), MemErr] can(Alloc) {
+    // Wang/de Casteljau flatness bound.
+    let d1x = abs_f32(3.0 * c1x - 2.0 * x0 - x1);
+    let d1y = abs_f32(3.0 * c1y - 2.0 * y0 - y1);
+    let d2x = abs_f32(3.0 * c2x - x0 - 2.0 * x1);
+    let d2y = abs_f32(3.0 * c2y - y0 - 2.0 * y1);
+    let err = max_f32(max_f32(d1x, d1y), max_f32(d2x, d2y));
+    if err <= tol * 4.0 || depth >= 10u32 {
+        return out.push(Point { x: x1, y: y1 });
+    }
+    let m01x = (x0 + c1x) * 0.5;
+    let m01y = (y0 + c1y) * 0.5;
+    let m12x = (c1x + c2x) * 0.5;
+    let m12y = (c1y + c2y) * 0.5;
+    let m23x = (c2x + x1) * 0.5;
+    let m23y = (c2y + y1) * 0.5;
+    let m012x = (m01x + m12x) * 0.5;
+    let m012y = (m01y + m12y) * 0.5;
+    let m123x = (m12x + m23x) * 0.5;
+    let m123y = (m12y + m23y) * 0.5;
+    let px = (m012x + m123x) * 0.5;
+    let py = (m012y + m123y) * 0.5;
+    try flatten_cubic(x0, y0, m01x, m01y, m012x, m012y, px, py, tol, depth + 1u32, inout out);
+    return flatten_cubic(px, py, m123x, m123y, m23x, m23y, x1, y1, tol, depth + 1u32, inout out);
+}
+
+struct Edge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dir: i32,
+}
+
+fn clamp_u8(x: f32) -> u8 {
+    if x <= 0.0 { return 0u8; }
+    if x >= 255.0 { return 255u8; }
+    return (x + 0.5) as u8;
+}
+
+impl PathBuilder {
+    pub fn new() -> PathBuilder {
+        return PathBuilder { ops: Vec::[PathOp].new() };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let PathBuilder { ops } = move self;
+        (move ops).dispose();
+    }
+
+    pub fn clear(inout self) { self.ops.clear(); }
+    pub fn len(self) -> usize { return self.ops.len(); }
+
+    pub fn move_to(inout self, x: f32, y: f32) -> Result[(), MemErr] can(Alloc) {
+        return self.ops.push(PathOp.MoveTo(x, y));
+    }
+
+    pub fn line_to(inout self, x: f32, y: f32) -> Result[(), MemErr] can(Alloc) {
+        return self.ops.push(PathOp.LineTo(x, y));
+    }
+
+    pub fn quad_to(inout self, cx: f32, cy: f32, x: f32, y: f32) -> Result[(), MemErr] can(Alloc) {
+        return self.ops.push(PathOp.QuadTo(cx, cy, x, y));
+    }
+
+    pub fn cubic_to(inout self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) -> Result[(), MemErr] can(Alloc) {
+        return self.ops.push(PathOp.CubicTo(c1x, c1y, c2x, c2y, x, y));
+    }
+
+    pub fn close(inout self) -> Result[(), MemErr] can(Alloc) {
+        return self.ops.push(PathOp.Close);
+    }
+
+    // Flattens all curves into polylines. `contours` stores end offsets into `points`.
+    pub fn flatten(self, tolerance: f32, inout points: Vec[Point], inout contours: Vec[usize]) -> Result[(), MemErr] can(Alloc) {
+        points.clear();
+        contours.clear();
+        let tol = if tolerance > 0.01 { tolerance } else { 0.01 };
+        var has_cur = false;
+        var sx: f32 = 0.0;
+        var sy: f32 = 0.0;
+        var cx: f32 = 0.0;
+        var cy: f32 = 0.0;
+        var contour_start = 0usize;
+        for op in self.ops.as_slice() {
+            match op {
+                PathOp.MoveTo(x, y) => {
+                    if has_cur && points.len() > contour_start {
+                        try contours.push(points.len());
+                    }
+                    contour_start = points.len();
+                    try points.push(Point { x: x, y: y });
+                    sx = x; sy = y; cx = x; cy = y; has_cur = true;
+                },
+                PathOp.LineTo(x, y) => {
+                    if !has_cur {
+                        contour_start = points.len();
+                        try points.push(Point { x: x, y: y });
+                        sx = x; sy = y; has_cur = true;
+                    } else {
+                        try points.push(Point { x: x, y: y });
+                    }
+                    cx = x; cy = y;
+                },
+                PathOp.QuadTo(qx, qy, x, y) => {
+                    if !has_cur {
+                        contour_start = points.len();
+                        try points.push(Point { x: 0.0, y: 0.0 });
+                        sx = 0.0; sy = 0.0; cx = 0.0; cy = 0.0; has_cur = true;
+                    }
+                    try flatten_quad(cx, cy, qx, qy, x, y, tol, 0u32, inout points);
+                    cx = x; cy = y;
+                },
+                PathOp.CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    if !has_cur {
+                        contour_start = points.len();
+                        try points.push(Point { x: 0.0, y: 0.0 });
+                        sx = 0.0; sy = 0.0; cx = 0.0; cy = 0.0; has_cur = true;
+                    }
+                    try flatten_cubic(cx, cy, c1x, c1y, c2x, c2y, x, y, tol, 0u32, inout points);
+                    cx = x; cy = y;
+                },
+                PathOp.Close => {
+                    if has_cur {
+                        if cx != sx || cy != sy {
+                            try points.push(Point { x: sx, y: sy });
+                        }
+                        if points.len() > contour_start {
+                            try contours.push(points.len());
+                        }
+                        cx = sx; cy = sy; has_cur = false;
+                    }
+                },
+            }
+        }
+        if has_cur && points.len() > contour_start {
+            try contours.push(points.len());
+        }
+        return Ok(());
+    }
+
+    // 4x4 supersampled anti-aliased non-zero winding scanline rasterizer into RGBA8 buffer.
+    pub fn rasterize_rgba(self, width: u32, height: u32, color: ColorRgba, tolerance: f32, inout rgba: Vec[u8]) -> Result[(), MemErr] can(Alloc) {
+        let w = width as usize;
+        let h = height as usize;
+        let needed = w * h * 4usize;
+        if rgba.len() < needed {
+            try rgba.reserve(needed - rgba.len());
+            while rgba.len() < needed {
+                try rgba.push(0u8);
+            }
+        }
+        if w == 0usize || h == 0usize { return Ok(()); }
+        var pts = Vec::[Point].new();
+        defer (move pts).dispose();
+        var contours = Vec::[usize].new();
+        defer (move contours).dispose();
+        try self.flatten(tolerance, inout pts, inout contours);
+
+        var edges = Vec::[Edge].new();
+        defer (move edges).dispose();
+        var start = 0usize;
+        for end in contours.as_slice() {
+            if end > start + 1usize {
+                for i in start..(end - 1usize) {
+                    let a = pts.as_slice()[i];
+                    let b = pts.as_slice()[i + 1usize];
+                    if a.y != b.y {
+                        if a.y < b.y {
+                            try edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1i32 });
+                        } else {
+                            try edges.push(Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1i32 });
+                        }
+                    }
+                }
+                let first = pts.as_slice()[start];
+                let last = pts.as_slice()[end - 1usize];
+                if last.y != first.y {
+                    if last.y < first.y {
+                        try edges.push(Edge { x0: last.x, y0: last.y, x1: first.x, y1: first.y, dir: 1i32 });
+                    } else {
+                        try edges.push(Edge { x0: first.x, y0: first.y, x1: last.x, y1: last.y, dir: -1i32 });
+                    }
+                }
+            }
+            start = end;
+        }
+        if edges.is_empty() { return Ok(()); }
+
+        let srgb = color.to_srgb();
+        let sr = ((srgb >> 24u32) & 255u32) as f32;
+        let sg = ((srgb >> 16u32) & 255u32) as f32;
+        let sb = ((srgb >> 8u32) & 255u32) as f32;
+        let sa = ((srgb & 255u32) as f32) / 255.0;
+
+        // Compute vertical bounds of all edges.
+        var min_y = edges.as_slice()[0].y0;
+        var max_y = edges.as_slice()[0].y1;
+        var min_x = min_f32(edges.as_slice()[0].x0, edges.as_slice()[0].x1);
+        var max_x = max_f32(edges.as_slice()[0].x0, edges.as_slice()[0].x1);
+        for e in edges.as_slice() {
+            min_y = min_f32(min_y, e.y0);
+            max_y = max_f32(max_y, e.y1);
+            min_x = min_f32(min_x, min_f32(e.x0, e.x1));
+            max_x = max_f32(max_x, max_f32(e.x0, e.x1));
+        }
+        let y_start = if min_y < 0.0 { 0usize } else { floor_f64(min_y as f64) as usize };
+        let y_end_raw = if max_y < 0.0 { 0usize } else { (floor_f64(max_y as f64) as usize) + 1usize };
+        let y_end = if y_end_raw > h { h } else { y_end_raw };
+        let x_start = if min_x < 0.0 { 0usize } else { floor_f64(min_x as f64) as usize };
+        let x_end_raw = if max_x < 0.0 { 0usize } else { (floor_f64(max_x as f64) as usize) + 1usize };
+        let x_end = if x_end_raw > w { w } else { x_end_raw };
+
+        // 4x4 subpixel AA scanline rasterizer: intersect active edges once per sub-scanline.
+        let offsets: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+        let span_w = if x_end > x_start { x_end - x_start } else { 0usize };
+        if span_w == 0usize || y_end <= y_start { return Ok(()); }
+        var row_hits = try Vec::[u8].filled(span_w, 0u8);
+        defer (move row_hits).dispose();
+        var ix_vals = Vec::[f32].new();
+        defer (move ix_vals).dispose();
+        var ix_dirs = Vec::[i32].new();
+        defer (move ix_dirs).dispose();
+        var inv_dys = try Vec::[f32].with_capacity(edges.len());
+        defer (move inv_dys).dispose();
+        for e in edges.as_slice() {
+            try inv_dys.push((e.x1 - e.x0) / (e.y1 - e.y0));
+        }
+        let esl = edges.as_slice();
+        let slopes = inv_dys.as_slice();
+        var buf = rgba.as_mut_slice();
+        for py in y_start..y_end {
+            let rmut = row_hits.as_mut_slice();
+            for i in 0usize..span_w { rmut[i] = 0u8; }
+            for sy in 0usize..4usize {
+                let sample_y = (py as f32) + offsets[sy];
+                ix_vals.clear();
+                ix_dirs.clear();
+                for ei in 0usize..esl.len() {
+                    let e = esl[ei];
+                    if sample_y >= e.y0 && sample_y < e.y1 {
+                        let ix = e.x0 + (sample_y - e.y0) * slopes[ei];
+                        try ix_vals.push(ix);
+                        try ix_dirs.push(e.dir);
+                    }
+                }
+                let n_ix = ix_vals.len();
+                if n_ix == 0usize { continue; }
+                // Insertion sort active x-intersections (typically 2-12 edges per scanline).
+                let xv = ix_vals.as_mut_slice();
+                let xd = ix_dirs.as_mut_slice();
+                for i in 1usize..n_ix {
+                    let key_x = xv[i];
+                    let key_d = xd[i];
+                    var j = i;
+                    while j > 0usize && xv[j - 1usize] > key_x {
+                        xv[j] = xv[j - 1usize];
+                        xd[j] = xd[j - 1usize];
+                        j -= 1usize;
+                    }
+                    xv[j] = key_x;
+                    xd[j] = key_d;
+                }
+                var winding = 0i32;
+                var k = 0usize;
+                for px in x_start..x_end {
+                    let base_x = px as f32;
+                    var px_hits: u8 = 0u8;
+                    for sx in 0usize..4usize {
+                        let sample_x = base_x + offsets[sx];
+                        while k < n_ix && xv[k] <= sample_x {
+                            winding += xd[k];
+                            k += 1usize;
+                        }
+                        if winding != 0i32 { px_hits += 1u8; }
+                    }
+                    if px_hits > 0u8 { rmut[px - x_start] += px_hits; }
+                }
+            }
+            let rsl = row_hits.as_slice();
+            for px in x_start..x_end {
+                let hits = rsl[px - x_start];
+                if hits > 0u8 {
+                    let cov = ((hits as f32) * (1.0 / 16.0)) * sa;
+                    let idx = (py * w + px) * 4usize;
+                    let dr = buf[idx] as f32;
+                    let dg = buf[idx + 1usize] as f32;
+                    let db = buf[idx + 2usize] as f32;
+                    let da = (buf[idx + 3usize] as f32) * (1.0 / 255.0);
+                    let out_a = cov + da * (1.0 - cov);
+                    if out_a > 0.0 {
+                        let inv_out: f32 = 1.0 / out_a;
+                        buf[idx] = clamp_u8((sr * cov + dr * da * (1.0 - cov)) * inv_out);
+                        buf[idx + 1usize] = clamp_u8((sg * cov + dg * da * (1.0 - cov)) * inv_out);
+                        buf[idx + 2usize] = clamp_u8((sb * cov + db * da * (1.0 - cov)) * inv_out);
+                        buf[idx + 3usize] = clamp_u8(out_a * 255.0);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+}

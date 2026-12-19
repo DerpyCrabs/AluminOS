@@ -1,0 +1,113 @@
+@repr(C)
+pub struct Rect { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+
+@repr(C)
+pub struct Point { pub x: i32 = 0, pub y: i32 = 0 }
+
+@repr(C)
+pub struct Size { pub width: u32 = 0, pub height: u32 = 0 }
+
+@repr(C)
+pub struct Bounds { pub x: i32 = 0, pub y: i32 = 0, pub width: i32 = 0, pub height: i32 = 0 }
+
+pub fn rect(l: i32, t: i32, r: i32, b: i32) -> Rect { return Rect { left: l, top: t, right: r, bottom: b }; }
+
+pub fn point(x: i32, y: i32) -> Point { return Point { x: x, y: y }; }
+
+pub fn size(w: u32, h: u32) -> Size { return Size { width: w, height: h }; }
+
+pub fn fits(v: i64) -> bool { return v >= (i32.MIN as i64) && v <= (i32.MAX as i64); }
+
+pub fn clamp(v: i64) -> i32 { return max(i32.MIN as i64, min(i32.MAX as i64, v)) as i32; }
+
+impl Rect {
+    pub fn empty(self) -> bool { return self.left >= self.right || self.top >= self.bottom; }
+
+    pub fn contains(self, p: Point) -> bool { return p.x >= self.left && p.x < self.right && p.y >= self.top && p.y < self.bottom; }
+
+    pub fn cut(self, b: Rect) -> Rect {
+        let r = rect(max(self.left, b.left), max(self.top, b.top), min(self.right, b.right), min(self.bottom, b.bottom));
+        if r.empty() { return Rect { ..default }; } return r;
+    }
+
+    pub fn union(self, b: Rect) -> Rect {
+        if self.empty() {
+            if b.empty() { return Rect { ..default }; }
+            return b;
+        }
+        if b.empty() { return self; }
+        return rect(min(self.left, b.left), min(self.top, b.top), max(self.right, b.right), max(self.bottom, b.bottom));
+    }
+
+    pub fn offset(self, x: i32, y: i32) -> Rect {
+        return rect(saturating_add(self.left, x), saturating_add(self.top, y), saturating_add(self.right, x), saturating_add(self.bottom, y));
+    }
+}
+
+impl Point {
+    pub fn pack(self) -> u64 { return ((self.y as u16 as u64) << 16) | (self.x as u16 as u64); }
+
+    pub fn plus(self, b: Point) -> Point { return point(saturating_add(self.x, b.x), saturating_add(self.y, b.y)); }
+
+    pub fn minus(self, b: Point) -> Point { return point(saturating_sub(self.x, b.x), saturating_sub(self.y, b.y)); }
+}
+
+pub fn metric(i: i32, dpi: u32, screen: Size) -> i32 {
+    if i == 0 || i == 16 || i == 78 { return screen.width as i32; }
+    if i == 1 || i == 17 || i == 79 { return screen.height as i32; }
+    if i == 80 { return 1; }
+    var n = 0u64;
+    if i == 2 || i == 3 || i == 9 || i == 10 || i == 20 || i == 21 { n = 17; }
+    if i == 4 { n = 23; } if i == 5 || i == 6 { n = 1; } if i == 7 || i == 8 { n = 3; }
+    if i >= 11 && i <= 14 { n = 32; } if i == 15 { n = 20; } if i == 32 || i == 33 { n = 4; }
+    if i == 45 || i == 46 { n = 2; } if i == 49 || i == 50 { n = 16; } if i == 51 { n = 19; }
+    return ((n * (dpi as u64) + 48) / 96) as i32;
+}
+
+pub fn frame(style: u32, menu: bool, ex: u32, dpi: u32) -> Rect {
+    let s = Size { ..default };
+    var edge = 0i32;
+    if style & 0x40000 != 0 { edge = metric(32, dpi, s); }
+    else if style & 0x400000 != 0 || ex & 1 != 0 { edge = metric(7, dpi, s); }
+    else if style & 0x800000 != 0 || ex & 0x20000 != 0 { edge = metric(5, dpi, s); }
+    if ex & 0x200 != 0 { edge += metric(45, dpi, s); }
+    var top = edge;
+    if style & 0xc00000 == 0xc00000 {
+        top += metric(if ex & 0x80 != 0 { 51i32 } else { 4i32 }, dpi, s);
+    }
+    if menu { top += metric(15, dpi, s); }
+    return rect(-edge, -top, edge, edge);
+}
+
+pub fn adjust(r: Rect, f: Rect) -> Option[Rect] {
+    let l = (r.left as i64) + (f.left as i64);
+    let t = (r.top as i64) + (f.top as i64);
+    let b = (r.bottom as i64) + (f.bottom as i64);
+    let right = (r.right as i64) + (f.right as i64);
+    if !fits(l) || !fits(t) || !fits(b) || !fits(right) { return None; }
+    return Some(rect(l as i32, t as i32, right as i32, b as i32));
+}
+
+pub fn awareness(ctx: i32) -> i32 {
+    if ctx == -1 || ctx == -5 { return 0; } if ctx == -2 { return 1; } if ctx == -3 || ctx == -4 { return 2; }
+    return -1;
+}
+
+pub fn scaled(v: i32, dpi: u32, physical: bool) -> i32 {
+    if dpi <= 96 { return v; }
+    if physical { return (((v as i64) * (dpi as i64)) / 96) as i32; }
+    return (((v as i64) * 96) / (dpi as i64)) as i32;
+}
+
+pub fn mode(native: Size, active: Size, index: u32) -> Size {
+    if index == u32.MAX { return active; }
+    if index == 0 || index == u32.MAX - 1 { return native; }
+    let modes = [size(2560, 1440), size(1920, 1200), size(1920, 1080), size(1600, 900), size(1440, 900), size(1280, 800), size(1280, 720), size(1024, 768), size(800, 600), size(640, 480)];
+    var n = 1u32;
+    for i in 0usize..10usize {
+        let m = modes[i];
+        if m.width > native.width || m.height > native.height || (m.width == native.width && m.height == native.height) { continue; }
+        if n == index { return m; } n += 1;
+    }
+    return size(0, 0);
+}

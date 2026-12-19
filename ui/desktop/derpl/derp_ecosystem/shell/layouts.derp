@@ -1,0 +1,64 @@
+import std.core.text.{ slice_eq };
+
+pub struct Layout {
+    pub code: [u8; 16] = [0u8; 16],
+    pub upper: [u8; 16] = [0u8; 16],
+    pub len: usize = 0usize,
+    pub name: [u8; 128] = [0u8; 128],
+    pub size: usize = 0usize,
+}
+
+impl Layout {
+    pub fn set_name(inout self, value: Slice[u8]) -> bool {
+        if value.len() > self.name.len() { return false; }
+        self.size = value.len();
+        for i in 0usize..value.len() { self.name[i] = value[i]; }
+        return true;
+    }
+}
+
+pub struct Layouts {
+    pub count: usize = 0usize,
+    pub items: [Layout; 4],
+}
+
+impl Layouts {
+    pub fn initial() -> Layouts {
+        var list = Layouts { items: [Layout { ..default }; 4], ..default };
+        let _ = list.add("us");
+        let _ = list.add("ru");
+        let _ = list.items[0].set_name("English (US)");
+        let _ = list.items[1].set_name("Russian");
+        return list;
+    }
+    pub fn find(self, code: Slice[u8]) -> Option[u32] {
+        for i in 0usize..self.count {
+            let item = self.items[i];
+            if slice_eq(code, item.code[..item.len]) { return Some(i as u32); }
+        }
+        return None;
+    }
+    pub fn add(inout self, code: Slice[u8]) -> bool {
+        if code.len() == 0usize || code.len() >= 16usize || self.count == 4usize || self.find(code) != None { return false; }
+        var entry = Layout { ..default };
+        entry.len = code.len();
+        for i in 0usize..code.len() {
+            let c = code[i];
+            let lower = c >= 97u8 && c <= 122u8;
+            if !lower && !(c >= 65u8 && c <= 90u8) && !(c >= 48u8 && c <= 57u8) && c != 95u8 && c != 45u8 { return false; }
+            entry.code[i] = c;
+            entry.upper[i] = if lower { c - 32u8 } else { c };
+        }
+        self.items[self.count] = entry;
+        self.count += 1usize;
+        return true;
+    }
+    pub fn same_codes(self, other: Layouts) -> bool {
+        if self.count != other.count { return false; }
+        for i in 0usize..self.count { if self.items[i].code != other.items[i].code { return false; } }
+        return true;
+    }
+    pub fn at(self, group: u32) -> Layout {
+        return self.items[if group as usize < self.count { group as usize } else { 0usize }];
+    }
+}

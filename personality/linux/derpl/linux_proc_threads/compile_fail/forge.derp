@@ -1,0 +1,7 @@
+import futex.{ Waiter };
+
+// DL2001
+fn forge() -> Waiter {
+    return Waiter { tid: 2, pid: 2, ticket: 1, addr: 4096, mask: 1, fast: false,
+        granted: true, notified: false, cancelled: false };
+}

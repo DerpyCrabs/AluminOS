@@ -9,7 +9,7 @@ import unittest
 
 SOURCE = Path(__file__).parents[1]
 
-class RemoteCaseTests(unittest.TestCase):
+class RemoteMachineTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -48,7 +48,13 @@ raise SystemExit(subprocess.run([os.environ['FIXTURE_RSYNC'], *args]).returncode
         machine.rename(machine.with_name('publisher.py'))
         machine.write_text("""from pathlib import Path
 from publisher import MACHINE, configuration, digest_tree, publish_build
-import sys
+import json, os, sys
+if sys.argv[1] == "run":
+    with open(os.environ["FIXTURE_LOG"], "a") as out:
+        print(json.dumps({"tool": "vm", "argv": sys.argv[1:],
+                          "pinning": os.environ.get("ALUMINOS_QEMU_PINNING"),
+                          "memory": os.environ.get("ALUMINOS_VM_MEMORY_MIB")}), file=out)
+    raise SystemExit(0)
 assert sys.argv[1:] == ['build', '--machine', MACHINE]
 fat=Path('target/fixture-image/fat')
 fat.mkdir(parents=True)
@@ -59,7 +65,7 @@ publish_build(fat,dict(files=digest_tree(fat),hardware=configuration(MACHINE)))
         self.write_tool('sudo', '''#!/usr/bin/env python3
 import json,os,sys
 with open(os.environ['FIXTURE_LOG'],'a') as out:
-    out.write(json.dumps({'tool':'vfio','argv':sys.argv[1:]})+'\\n')
+    out.write(json.dumps({'tool':'sudo','argv':sys.argv[1:]})+'\\n')
 ''')
         self.write_tool('ssh', '''#!/usr/bin/env python3
 import json,os,shlex,subprocess,sys
@@ -114,8 +120,7 @@ else:
                               capture_output=True,text=True)
 
     def build_env(self):
-        return dict(self.env,ALUMINOS_CURRENT_ENGINE='/fixture/manifest.json@'+'a'*64,
-                    ALUMINOS_SHELL_ASSETS='/fixture/shell assets',ALUMINOS_MESA_BUILD='1',ALUMINOS_SKIA_BUILD='1')
+        return dict(self.env, ALUMINOS_MESA_BUILD="1")
 
     def test_machine_build_publishes_complete_image(self):
         env=dict(self.build_env(),ALUMINOS_X86_SMP_NEGATIVE='0')
@@ -125,10 +130,44 @@ else:
         self.assertTrue(published.is_symlink())
         self.assertEqual((published/'BOOTX64.EFI').read_text(), 'complete machine image')
 
+    def test_default_run_uses_the_machine_desktop(self):
+        result = self.invoke('run', '--machine', 'mind')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        vm, = self.calls('vm')
+        self.assertEqual(vm['argv'], ['run', '--machine', 'mind', '--timeout', '120'])
+        self.assertEqual(self.calls('sudo'), [])
+
+    def test_vm_device_and_runtime_arguments_survive_ssh(self):
+        options = ['--machine', 'mind', '--timeout', '65']
+        for devices in (['--usb-ethernet', '1-2.3', '--gpu', 'nvidia'],
+                        ['--boot-media', '/media/My USB', '--gpu', 'virtio'],
+                        ['--stress-seed', '42', '--journal-peer', '127.0.0.1:29400', '--gpu', 'virtio']):
+            with self.subTest(devices=devices):
+                result = self.invoke('run', *options, *devices, '--pinning', '0,1,2,3:4',
+                                     env=dict(self.env, ALUMINOS_VM_MEMORY_MIB='8192'))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                vm = self.calls('vm')[-1]
+                self.assertEqual(vm['argv'], ['run', *options, *devices])
+                self.assertEqual(vm['pinning'], '0,1,2,3:4')
+                self.assertEqual(vm['memory'], '8192')
+                self.assertEqual(self.calls('sudo'), [])
+
+    def test_physical_verification_uses_the_installer_and_inventory_devices(self):
+        physical = json.loads((self.root/'scripts/machines.json').read_text())['mind']['physical']
+        result = self.invoke('deploy-physical', '--machine', 'mind', '--verify-only',
+                             '--journal-peer', '192.0.2.1:29400')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls('vm'), [])
+        installer, = self.calls('sudo')
+        self.assertEqual(installer['argv'], [
+            '-n', 'python3', '-B', 'toolchains/boot/install_physical.py', 'target/system/mind',
+            '--esp', physical['esp'], '--ext4', physical['ext4'],
+            '--journal-peer', '192.0.2.1:29400', '--verify-only'])
+
     def test_old_build_selectors_and_guest_images_rejected_before_ssh(self):
-        requests=[('build',),('build','--target','aarch64','--case','display'),
+        requests=[('run','--machine','mind','--case','browser'),('build',),('build','--target','aarch64','--case','display'),
                   ('build','--target','x86_64','--case','browser-nvidia'),
-                  ('build','--machine','mind','--case','vkquake'),
+                  ('build','--machine','mind','--case','intel-offscreen'),
                   ('build','--machine','mind','--target','x86_64'),
                   ('build','--machine','mind','--gpu','intel'),('test','--target','aarch64','--case','display'),
                   ('demo',),('run','--target','x86_64','--case','nvidia')]
@@ -137,6 +176,8 @@ else:
                 before=self.calls()
                 result=self.invoke(*request,env=self.build_env())
                 self.assertEqual(result.returncode,2,result.stderr)
+                if '--case' in request:
+                    self.assertIn('Unknown argument: --case', result.stderr)
                 self.assertEqual(self.calls(),before)
 
     def test_machine_build_owns_inputs_without_environment_selectors(self):

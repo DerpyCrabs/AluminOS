@@ -1,0 +1,672 @@
+import state.{ State, NsaRect, NsaOutput, NsaInput, NsaCommand };
+import c_abi.{
+    nsa_ack_configure, nsa_anchor, nsa_applet, nsa_apply_edit, nsa_autoconnect, nsa_begin_close,
+    nsa_can_detach, nsa_chain_finish, nsa_chain_open, nsa_chain_retire, nsa_close_ready, nsa_close_result,
+    nsa_command, nsa_commit, nsa_complete, nsa_configure, nsa_connect, nsa_console_bytes, nsa_console_enter,
+    nsa_console_leave, nsa_decoration, nsa_destroy, nsa_disconnect, nsa_disconnected, nsa_dispatch_ms,
+    nsa_display, nsa_dpi, nsa_edit, nsa_flip_deadline, nsa_foreground, nsa_frame, nsa_fullscreen,
+    nsa_geometry, nsa_gpu_acquire, nsa_gpu_release, nsa_hit, nsa_initial_output, nsa_input, nsa_install,
+    nsa_launch, nsa_link_id, nsa_menu, nsa_menu_bounds, nsa_network, nsa_next_command, nsa_pending_ids,
+    nsa_pending_release, nsa_poll, nsa_present_modes, nsa_publish, nsa_read_edit, nsa_refresh_choices,
+    nsa_refresh_due, nsa_refresh_finish, nsa_refresh_option, nsa_refresh_select, nsa_regions, nsa_relative,
+    nsa_release, nsa_remove_applet, nsa_restored, nsa_retain, nsa_retire_frame, nsa_retire_window,
+    nsa_runtime, nsa_sample, nsa_scanout_release, nsa_scanout_request, nsa_scanout_resolve,
+    nsa_scanout_timeout, nsa_services, nsa_settings, nsa_shell, nsa_signal, nsa_slot_create,
+    nsa_slot_destroy, nsa_slot_writer, nsa_status, nsa_stop, nsa_stop_ticket, nsa_sync_menu, nsa_take,
+    nsa_take_anchor, nsa_teardown, nsa_uninstall, nsa_visible, nsa_wait_end, nsa_wifi_connect,
+    nsa_wifi_link, nsa_wifi_results, nsa_wifi_scan, nsa_wifi_take, nsa_window, nsa_window_create,
+    nsa_workspace, nsa_project, nsa_subsurface, nsa_cursor
+};
+
+fn rect(x: i32, w: u32) -> NsaRect {
+    return NsaRect { x: x, width: w, height: 80, ..default };
+}
+
+fn screen(x: i32) -> NsaOutput {
+    return NsaOutput { bounds: rect(x, 100), refresh: 60000, direct: true, ..default };
+}
+
+fn start() -> u64 can(Alloc, Panic, LockLevel <= 2) {
+    assert(nsa_display(0, screen(0)));
+    let k = nsa_install(42, 2, true);
+    assert(k != 0);
+    return k;
+}
+
+fn create(k: u64) -> u64 can(Alloc, Panic, LockLevel <= 2) {
+    let id = nsa_window_create(k, 42, rect(0, 100));
+    assert(id != 0);
+    return id;
+}
+
+fn close(k: u64, id: u64) can(Alloc, Panic, LockLevel <= 2) {
+    let surface = nsa_window(k, id).surface;
+    assert(nsa_destroy(k, 42, id));
+    assert(nsa_retire_window(k, id, surface));
+}
+
+fn finish(k: u64) can(Alloc, Panic, LockLevel <= 2) {
+    assert(nsa_stop(k, false));
+    assert(nsa_uninstall(k, true, true));
+    assert(nsa_teardown());
+}
+
+fn take(k: u64, time: u64) -> u64 can(LockLevel <= 2) {
+    let a = [0u64];
+    return nsa_take(k, time, a[..0]).token;
+}
+
+fn send(k: u64, id: u64, chain: u64, r: u64, slot: u64) -> u64 can(Alloc, LockLevel <= 2) {
+    let a = [0u64];
+    return nsa_publish(k, id, nsa_window(k, id).surface, chain, r, slot, 0, false, 0, rect(0, 100), a[..0]);
+}
+
+fn backing(k: u64, id: u64, c: u64, p: u64) -> u64 can(Alloc, Panic, LockLevel <= 2) {
+    let h = nsa_slot_create(k, id, nsa_window(k, id).surface, c, p, 0);
+    assert(h != 0);
+    return h;
+}
+
+@test
+fn provider_drain() can(Alloc, Panic, LockLevel <= 2) {
+    assert(!nsa_destroy(0, 42, 1));
+    let k = start();
+    assert_eq(nsa_install(42, 2, true), 0u64);
+    let id = create(k);
+    let surf = nsa_window(k, id).surface;
+    assert_eq(nsa_window_create(k, 7, rect(0, 100)), 0u64);
+    assert(!nsa_destroy(k, 7, id));
+    assert(!nsa_destroy(k, 42, surf));
+    let gpu = nsa_gpu_acquire(k);
+    let r = nsa_retain(k, id, surf);
+    assert(gpu != 0 && r != 0);
+    assert_eq(nsa_gpu_acquire(k), 0u64);
+    assert(nsa_stop(k, false));
+    assert_eq(nsa_window_create(k, 42, rect(0, 100)), 0u64);
+    var ids = [0u64; 1];
+    assert_eq(nsa_pending_ids(k, ids.as_mut_slice()), 1usize);
+    assert_eq(ids[0], id);
+    assert(nsa_destroy(k, 42, id));
+    assert(!nsa_destroy(k, 42, id));
+    assert(!nsa_retire_window(k, id, surf));
+    assert(nsa_release(k, r));
+    assert(!nsa_release(k, r));
+    assert(nsa_retire_window(k, id, surf));
+    assert(!nsa_uninstall(k, true, true));
+    assert(nsa_gpu_release(k, gpu));
+    assert(!nsa_gpu_release(k, gpu));
+    assert(!nsa_uninstall(k, true, false));
+    assert(nsa_uninstall(k, true, true));
+    let next = nsa_install(42, 2, true);
+    assert(next > k);
+    let other = create(next);
+    assert(other > surf);
+    assert(!nsa_destroy(k, 42, other));
+    close(next, other);
+    finish(next);
+}
+
+@test
+fn display_claim() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    assert(nsa_display(1, screen(100)));
+    assert_eq(nsa_initial_output(rect(50, 100)), 0usize);
+    let id = create(k);
+    let sf = nsa_window(k, id).surface;
+    assert(nsa_fullscreen(k, id, 1, true));
+    assert(nsa_geometry(k, id, rect(23, 44)));
+    assert_eq(nsa_window(k, id).bounds.x, 100i32);
+    let c = nsa_connect(k, id, sf, 3, true);
+    let d = nsa_connect(k, id, sf, 3, true);
+    assert(c != 0 && d != 0);
+    assert_eq(nsa_connect(k, id, sf, 4, true), 0u64);
+    assert_eq(nsa_disconnect(k, c, false), 0u32);
+    assert_eq(nsa_disconnect(k, c, true), 1u32);
+    assert_eq(nsa_disconnect(k, d, true), 2u32);
+    assert_eq(nsa_connect(k, id, sf, 3, true), 0u64);
+    assert(nsa_disconnected(k, d));
+    assert(!nsa_disconnected(k, d));
+    assert(nsa_fullscreen(k, id, 1, false));
+    assert_eq(nsa_window(k, id).bounds.x, 23i32);
+    let g = nsa_scanout_request(k, 12);
+    assert(!nsa_scanout_resolve(g + 1, true));
+    assert(nsa_scanout_resolve(g, true));
+    assert(nsa_scanout_release(g));
+    assert_eq(nsa_scanout_request(k, 200), 0u64);
+    assert(nsa_restored(g));
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn timeline_and_slots() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let sf = nsa_window(k, id).surface;
+    let c = nsa_chain_open(k, id, sf);
+    let a = [0u64];
+    let other = create(k);
+    let h = backing(k, id, c, 1);
+    let h2 = backing(k, id, c, 2);
+    let ob = backing(k, other, 0, 4);
+    assert_eq(send(k, other, c, 1, h), 0u64);
+    assert_eq(nsa_publish(k, id, id, c, 1, h, 0, false, 0, rect(0, 100), a[..0]), 0u64);
+    let f = nsa_publish(k, id, sf, c, 9, h, 4, false, 0, rect(0, 100), a[..0]);
+    assert(f != 0);
+    assert_eq(send(k, id, c, 9, h2), 0u64);
+    assert_eq(send(k, id, c, 10, h), 0u64);
+    let b = send(k, other, 0, 0, ob);
+    assert_eq(take(k, 10), b);
+    assert(nsa_commit(k, b, 0));
+    assert(nsa_complete(k, 0, nsa_frame(b).sequence, true, 11));
+    assert(nsa_retire_frame(k, b, true, false));
+    assert(nsa_signal(k, c, 4));
+    assert(!nsa_signal(k, c, 3));
+    assert_eq(take(k, 11), f);
+    let seq = nsa_frame(f).sequence;
+    assert(nsa_commit(k, f, 1));
+    assert_eq(take(k, 12), f);
+    assert_eq(nsa_frame(f).sequence, seq);
+    assert(nsa_commit(k, f, 0));
+    assert(!nsa_commit(k, f, 0));
+    assert(!nsa_complete(k, c, 8, true, 13));
+    assert_eq(nsa_status(c, 9), 1i32);
+    assert(nsa_complete(k, c, 9, true, 13));
+    assert_eq(nsa_status(c, 9), 0i32);
+    assert(nsa_retire_frame(k, f, true, false));
+    assert_eq(send(k, id, c, 11, h), 0u64);
+    assert(nsa_retire_frame(k, f, false, true));
+    assert(!nsa_retire_frame(k, f, false, true));
+    assert(nsa_chain_retire(k, id, c));
+    assert(!nsa_chain_finish(k, id, c, true));
+    assert_eq(nsa_window(k, id).chain, c);
+    assert_eq(nsa_slot_destroy(k, id, h), 1u64);
+    assert_eq(nsa_slot_destroy(k, id, h2), 2u64);
+    assert_eq(nsa_slot_destroy(k, other, ob), 4u64);
+    assert(!nsa_chain_finish(k, id, c, false));
+    assert(nsa_chain_finish(k, id, c, true));
+    assert_eq(nsa_status(c, 9), -1000001004i32);
+    let cpu_slot = backing(k, id, 0, 1);
+    let sw = send(k, id, 0, 0, cpu_slot);
+    let due = nsa_window(k, id).due;
+    assert_eq(take(k, due - 1), 0u64);
+    assert_eq(take(k, due), sw);
+    assert(nsa_commit(k, sw, 0));
+    assert(nsa_complete(k, 0, nsa_frame(sw).receipt, false, due));
+    assert(nsa_retire_frame(k, sw, true, false));
+    assert_eq(nsa_slot_destroy(k, id, cpu_slot), 1u64);
+    close(k, id);
+    close(k, other);
+    finish(k);
+}
+
+@test
+fn mailbox_damage() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let sf = nsa_window(k, id).surface;
+    let c = nsa_chain_open(k, id, sf);
+    let a = [4294967294u64, 3u64, 12u64, 4u64, 0u64];
+    let b = [50u64, 1u64, 5u64, 4u64, 0u64];
+    let h = backing(k, id, c, 1);
+    let h2 = backing(k, id, c, 2);
+    let x = nsa_publish(k, id, sf, c, 1, h, 0, true, 0, rect(0, 100), a[..]);
+    let y = nsa_publish(k, id, sf, c, 2, h2, 0, true, 0, rect(0, 100), b[..]);
+    assert_eq(nsa_pending_release(k, 0).token, x);
+    assert(nsa_retire_frame(k, x, true, true));
+    assert_eq(nsa_frame(y).damage.width, 55u32);
+    assert_eq(nsa_frame(y).damage.height, 6u32);
+    let busy = [0u64];
+    assert_eq(nsa_take(k, 1, busy[..]).token, 0u64);
+    assert(nsa_visible(k, id, false, false));
+    assert_eq(take(k, 2), y);
+    assert_eq(nsa_status(c, 2), 0i32);
+    assert_eq(nsa_window(k, id).presented, 0u64);
+    assert(nsa_retire_frame(k, y, true, true));
+    assert_eq(nsa_slot_destroy(k, id, h), 1u64);
+    assert_eq(nsa_slot_destroy(k, id, h2), 2u64);
+    assert(nsa_chain_retire(k, id, c));
+    assert(nsa_chain_finish(k, id, c, true));
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn resize() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let sf = nsa_window(k, id).surface;
+    let a = nsa_configure(k, id, rect(11, 70));
+    let b = nsa_configure(k, id, rect(4, 50));
+    assert(!nsa_ack_configure(k, id, a));
+    assert(nsa_ack_configure(k, id, b));
+    assert(!nsa_ack_configure(k, id, b));
+    let empty = [0u64];
+    let h = backing(k, id, 0, 1);
+    assert_eq(send(k, id, 0, 0, h), 0u64);
+    let f = nsa_publish(k, id, sf, 0, 0, h, 0, false, b, rect(4, 50), empty[..0]);
+    assert_eq(nsa_window(k, id).bounds.width, 100u32);
+    assert_eq(take(k, 2), f);
+    assert(nsa_commit(k, f, 0));
+    assert_eq(nsa_window(k, id).bounds.width, 50u32);
+    assert(nsa_complete(k, 0, nsa_frame(f).receipt, true, 2));
+    assert(nsa_retire_frame(k, f, true, false));
+    assert_eq(nsa_slot_destroy(k, id, h), 1u64);
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn input_focus() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let a = create(k);
+    let b = create(k);
+    assert(nsa_visible(k, a, true, true));
+    assert(nsa_visible(k, b, true, true));
+    assert(nsa_visible(k, b, false, true));
+    assert_eq(nsa_shell().focus, a);
+    while nsa_poll(k).kind != 0 {}
+    assert(nsa_relative(k, a, true));
+    assert(nsa_input(k, NsaInput { window: a, kind: 3, flags: 1, code: 1, time: 90, ..default }));
+    assert_eq(nsa_poll(k).time, 90u64);
+    assert(nsa_workspace(k, 2));
+    assert_eq(nsa_shell().capture, 0u64);
+    assert_eq(nsa_poll(k).kind, 3u32);
+    assert_eq(nsa_poll(k).kind, 5u32);
+    assert_eq(nsa_poll(k).window, 0u64);
+    assert(nsa_workspace(k, 1));
+    assert(!nsa_shell().relative);
+    close(k, a);
+    close(k, b);
+    finish(k);
+}
+
+@test
+fn shell_map() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    assert(nsa_visible(k, id, true, true));
+    let app = nsa_applet(2, 1);
+    let regions = [1u64, 0u64, 0u64, 0u64, 400u64, 40u64, 4u64, app, 10u64, 0u64, 20u64, 20u64];
+    let layout = nsa_shell().layout;
+    assert(nsa_regions(2, layout, 1, regions[..]));
+    assert(!nsa_regions(2, layout, 2, regions[..11]));
+    assert_eq(nsa_hit(2, 10, 0).target, app);
+    assert_eq(nsa_hit(2, 30, 1).kind, 1u32);
+    assert(nsa_remove_applet(app));
+    assert_eq(nsa_hit(2, 12, 1).target, 0u64);
+    assert(nsa_decoration(k, id, 8, 2));
+    let controls = [2u64, 0u64, 0u64, 0u64, 100u64, 30u64, 3u64, 7u64, 80u64, 0u64, 20u64, 30u64];
+    assert(!nsa_regions(8, 1, 1, controls[..]));
+    assert(nsa_regions(8, 2, 3, controls[..]));
+    assert_eq(nsa_hit(8, 80, 1).target, 7u64);
+    assert_eq(nsa_hit(8, 79, 1).kind, 2u32);
+    assert_eq(nsa_window(k, id).overlay_epoch, 3u64);
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn commands_and_titles() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let text = nsa_edit(k, id, false, "  Hello  ");
+    let bytes = [1u8, 0u8, 255u8];
+    let icon = nsa_edit(k, id, true, bytes[..]);
+    assert_eq(nsa_apply_edit(k), text);
+    assert_eq(nsa_apply_edit(k), icon);
+    var out = [9u8; 10];
+    assert_eq(nsa_read_edit(k, id, false, false, out.as_mut_slice()[..2]), 5usize);
+    assert_eq(out[0], 9u8);
+    assert_eq(nsa_read_edit(k, id, false, false, out.as_mut_slice()), 5usize);
+    assert_eq(out[0], 72u8);
+    assert_eq(nsa_read_edit(k, id, true, false, out.as_mut_slice()), 3usize);
+    assert_eq(out[2], 255u8);
+    let rev = nsa_shell().revision;
+    assert(nsa_command(NsaCommand { kind: 3, a: 1, view: 2, revision: rev, ..default }));
+    assert(nsa_command(NsaCommand { kind: 8, view: 2, revision: rev, ..default }));
+    assert_eq(nsa_next_command().kind, 3u32);
+    assert_eq(nsa_next_command().kind, 8u32);
+    assert(nsa_settings(rev, 1, 400));
+    assert_eq(nsa_dpi(), 288u32);
+    assert(!nsa_settings(rev, 0, 100));
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn services_and_tickets() can(Alloc, Panic, LockLevel <= 2) {
+    assert_eq(nsa_console_enter(), 0u64);
+    assert(nsa_services(81, true));
+    assert(!nsa_services(82, true));
+    let ticket = nsa_console_enter();
+    assert(ticket != 0);
+    assert_eq(nsa_console_enter(), 0u64);
+    assert(!nsa_teardown());
+    assert(nsa_console_leave(ticket));
+    let _ = nsa_foreground(3, 7000000);
+    let before = nsa_foreground(4, 0);
+    assert(nsa_wait_end(before, 3000000));
+    assert_eq(nsa_dispatch_ms(17), 7u64);
+    assert(nsa_display(0, screen(0)));
+    assert_eq(nsa_launch(7, 3, 0, true), 0u32);
+    assert_eq(nsa_launch(7, 5, 2, true), 1u32);
+    assert_eq(nsa_launch(8, 5, 2, true), 0u32);
+    let k = nsa_install(42, 1, true);
+    assert_eq(nsa_launch(8, 5, 2, true), 2u32);
+    assert_eq(nsa_stop_ticket(k), 8u64);
+    assert(!nsa_runtime().stopping);
+    assert_eq(nsa_stop_ticket(k), 7u64);
+    assert(nsa_can_detach(k));
+    finish(k);
+    assert(nsa_display(0, screen(0)));
+    assert_eq(nsa_launch(9, 8, 0, true), 1u32);
+    let lk = nsa_install(88, 1, true);
+    assert(lk != 0u64);
+    assert_eq(nsa_launch(10, 5, 0, true), 2u32);
+    assert_eq(nsa_stop_ticket(lk), 10u64);
+    assert_eq(nsa_stop_ticket(lk), 9u64);
+    assert(nsa_can_detach(lk));
+    finish(lk);
+}
+
+@test
+fn allocation_failure() can(Alloc, Panic) {
+    var s = State.new(u64.MAX - 1);
+    assert_eq(s.mint(), u64.MAX);
+    assert_eq(s.mint(), 0u64);
+    if let Ok(v) = s.frames.reserve(usize.MAX) { assert(false); }
+    assert(s.frames.is_empty());
+    assert_eq(s.windows.len(), 0usize);
+    (move s).dispose();
+}
+
+@test
+fn dynamic_storage() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    var ids = [0u64; 300];
+    for i in 0usize..300usize { ids[i] = create(k); }
+    assert(nsa_stop(k, false));
+    var out = [0u64; 300];
+    assert_eq(nsa_pending_ids(k, out.as_mut_slice()), 300usize);
+    for i in 0usize..300usize { assert_eq(out[i], ids[i]); close(k, ids[i]); }
+    finish(k);
+}
+
+@test
+fn shell_timers() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    assert(nsa_refresh_due(0, 0, 10));
+    assert(!nsa_refresh_due(0, nsa_shell().revision, 11));
+    assert(nsa_sample(1, 100, 30, 100, 21));
+    assert_eq(nsa_shell().cpu, 70u32);
+    assert_eq(nsa_shell().memory, 79u32);
+    assert(!nsa_sample(2, 200, 40, 100, 21));
+    assert_eq(nsa_sync_menu(1, true, 2, 0), 0u32);
+    assert_eq(nsa_sync_menu(2, true, 3, 7), 9u32);
+    assert(nsa_menu(9, 9, 10));
+    assert_eq(nsa_menu_bounds(0, 9, 20, 20).x, 40i32);
+    assert_eq(nsa_sync_menu(20, true, 4, 0), 0u32);
+    assert_eq(nsa_shell().expires, 1500000020u64);
+    assert_eq(nsa_sync_menu(1500000020, true, 4, 10), 10u32);
+    assert_eq(nsa_shell().popup, 0u64);
+    finish(k);
+}
+
+@test
+fn refresh_and_scanout() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let rates = [60000u64, 120000u64];
+    assert(nsa_refresh_choices(0, rates[..]));
+    assert_eq(nsa_refresh_option(0, 1), 120000u32);
+    assert(!nsa_refresh_select(0, 144000));
+    assert(nsa_refresh_select(0, 120000));
+    assert(!nsa_refresh_select(0, 60000));
+    assert(!nsa_refresh_finish(60000, true));
+    assert(nsa_refresh_finish(120000, true));
+    assert_eq(nsa_window(k, id).period, 8333333u64);
+    assert_eq(nsa_present_modes(k, id, true), 2u32);
+    assert(nsa_fullscreen(k, id, 0, true));
+    assert_eq(nsa_present_modes(k, id, true), 1u32);
+    let g = nsa_scanout_request(k, 0);
+    assert(!nsa_scanout_timeout(g, 1999999999));
+    assert(nsa_scanout_timeout(g, 2000000000));
+    assert(!nsa_scanout_resolve(g, true));
+    assert_eq(nsa_flip_deadline(0, 73000000, false), 75000000u64);
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn network_menu() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let b = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8];
+    let id = nsa_link_id(b[..]);
+    assert(!nsa_wifi_scan(false));
+    let g = nsa_wifi_results();
+    assert(nsa_wifi_scan(false));
+    assert(!nsa_wifi_scan(false));
+    assert(nsa_wifi_scan(true));
+    assert(!nsa_autoconnect(true, b[..0]));
+    assert(nsa_wifi_scan(true));
+    assert(nsa_autoconnect(false, b[..]));
+    assert(!nsa_wifi_connect(g, b[..], true, true));
+    assert_eq(nsa_wifi_take(), id);
+    assert(!nsa_wifi_connect(g + 1, b[..], true, true));
+    assert(nsa_wifi_link(b[..]));
+    assert(!nsa_wifi_scan(false));
+    assert_eq(nsa_network(true, 1, true), 8589934593u64);
+    finish(k);
+}
+
+@test
+fn held_presentation() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let sf = nsa_window(k, id).surface;
+    let c = nsa_chain_open(k, id, sf);
+    assert(nsa_visible(k, id, true, true));
+    let _ = nsa_poll(k);
+    assert(nsa_input(k, NsaInput { kind: 1, code: 4, window: id, time: 80, flags: 1, ..default }));
+    assert_eq(nsa_poll(k).time, 80u64);
+    let h = backing(k, id, c, 7);
+    let a = send(k, id, c, 1, h);
+    assert_eq(take(k, 90), a);
+    assert(nsa_commit(k, a, 0));
+    assert(nsa_retire_frame(k, a, false, true));
+    assert(!nsa_retire_frame(k, a, true, false));
+    assert(nsa_complete(k, c, 1, true, 100));
+    assert_eq(nsa_window(k, id).latency, 20u64);
+    assert_eq(nsa_window(k, id).sampled, 1u64);
+    assert(nsa_retire_frame(k, a, true, false));
+    let b = send(k, id, c, 2, h);
+    let due = nsa_window(k, id).due;
+    assert_eq(take(k, due), b);
+    assert(nsa_commit(k, b, 0));
+    assert(nsa_stop(k, false));
+    assert(nsa_destroy(k, 42, id));
+    assert(nsa_chain_retire(k, id, c));
+    assert(!nsa_retire_window(k, id, sf));
+    assert(!nsa_uninstall(k, true, true));
+    assert(nsa_complete(k, c, 2, false, due));
+    assert(nsa_retire_frame(k, b, true, true));
+    assert_eq(nsa_slot_destroy(k, id, h), 7u64);
+    assert(nsa_chain_finish(k, id, c, true));
+    assert(nsa_retire_window(k, id, sf));
+    finish(k);
+}
+
+@test
+fn slot_exclusion() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let other = create(k);
+    let sf = nsa_window(k, id).surface;
+    let h = nsa_slot_create(k, id, sf, 0, 77, 5);
+    assert(h != 0);
+    assert_eq(nsa_slot_create(k, other, nsa_window(k, other).surface, 0, 77, 0), 0u64);
+    assert_eq(nsa_slot_create(k, id, id, 0, 78, 0), 0u64);
+    assert_eq(send(k, id, 0, 0, h), 0u64);
+    assert(!nsa_slot_writer(k, h, 6, false));
+    assert(nsa_slot_writer(k, h, 5, false));
+    assert_eq(send(k, other, 0, 0, h), 0u64);
+    assert_eq(send(k, id, 0, 0, 77), 0u64);
+    let f = send(k, id, 0, 0, h);
+    assert(f != 0);
+    assert(!nsa_slot_writer(k, h, 6, true));
+    assert_eq(nsa_slot_destroy(k, id, h), 0u64);
+    assert_eq(take(k, 1), f);
+    assert(nsa_commit(k, f, 2));
+    assert(nsa_retire_frame(k, f, true, false));
+    assert(nsa_slot_writer(k, h, 6, true));
+    assert(nsa_destroy(k, 42, id));
+    assert(!nsa_retire_window(k, id, sf));
+    assert(nsa_slot_writer(k, h, 6, false));
+    assert(!nsa_slot_writer(k, h, 6, true));
+    assert_eq(nsa_slot_destroy(k, other, h), 0u64);
+    assert_eq(nsa_slot_destroy(k, id, h), 77u64);
+    assert_eq(nsa_slot_destroy(k, id, h), 0u64);
+    assert(nsa_retire_window(k, id, sf));
+    close(k, other);
+    finish(k);
+}
+
+@test
+fn shell_barrier() can(Alloc, Panic, LockLevel <= 2) {
+    assert(nsa_anchor(1, 11, 4));
+    assert(nsa_anchor(6, 23, 2));
+    assert(nsa_anchor(1, -2, 7));
+    assert_eq(nsa_take_anchor(1).bounds.x, -2i32);
+    assert_eq(nsa_take_anchor(1).kind, 0u32);
+    assert_eq(nsa_take_anchor(6).bounds.x, 23i32);
+    assert(!nsa_begin_close(1, 22));
+    assert(nsa_begin_close(8, 22));
+    assert(!nsa_begin_close(8, 23));
+    assert(!nsa_teardown());
+    assert_eq(nsa_close_ready(8, 3, 0), 0u64);
+    assert_eq(nsa_close_ready(8, 1, 1), 0u64);
+    assert_eq(nsa_close_ready(8, 2, 0), 22u64);
+    assert_eq(nsa_close_ready(8, 1, 0), 0u64);
+    assert(!nsa_close_result(8, 23, true));
+    assert(nsa_close_result(8, 22, false));
+    assert_eq(nsa_close_ready(8, 1, 0), 22u64);
+    assert(nsa_close_result(8, 22, true));
+    assert(!nsa_close_result(8, 22, true));
+    assert(nsa_teardown());
+}
+
+@test
+fn serial_writer() can(Alloc, Panic, LockLevel <= 2) {
+    assert(nsa_services(1, true));
+    let t = nsa_console_enter();
+    let msg = [32u8, 10u8, 65u8];
+    var dst = [0u8; 4];
+    assert_eq(nsa_console_bytes(t, msg[..], dst.as_mut_slice()), 4usize);
+    assert_eq(dst[1], 13u8);
+    assert_eq(dst[2], 10u8);
+    assert_eq(dst[3], 65u8);
+    assert(nsa_console_leave(t));
+    assert_eq(nsa_console_bytes(t, msg[..], dst.as_mut_slice()), 0usize);
+    assert(nsa_teardown());
+}
+
+@test
+fn retry_and_edit_order() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let ha = backing(k, id, 0, 90);
+    let hb = backing(k, id, 0, 91);
+    let a = send(k, id, 0, 0, ha);
+    assert_eq(take(k, 7), a);
+    assert(nsa_commit(k, a, 1));
+    let b = send(k, id, 0, 0, hb);
+    assert(b != 0);
+    let edit = nsa_edit(k, id, false, "Later");
+    assert_eq(nsa_apply_edit(k), 0u64);
+    assert_eq(take(k, 9), a);
+    assert(nsa_commit(k, a, 0));
+    assert(nsa_complete(k, 0, nsa_frame(a).receipt, true, 10));
+    let due = nsa_window(k, id).due;
+    assert_eq(take(k, 12), 0u64);
+    assert_eq(nsa_frame(b).due, due);
+    assert_eq(take(k, due + 4), b);
+    assert(nsa_commit(k, b, 0));
+    assert_eq(nsa_apply_edit(k), edit);
+    assert(nsa_complete(k, 0, nsa_frame(b).receipt, true, due + 5));
+    assert_eq(nsa_window(k, id).due, due + nsa_window(k, id).period);
+    assert(nsa_retire_frame(k, a, true, false));
+    assert(nsa_retire_frame(k, b, true, false));
+    assert_eq(nsa_slot_destroy(k, id, ha), 90u64);
+    assert_eq(nsa_slot_destroy(k, id, hb), 91u64);
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn output_change() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    var d = screen(100);
+    d.refresh = 100000;
+    assert(nsa_display(1, d));
+    assert(nsa_fullscreen(k, id, 1, true));
+    assert_eq(nsa_window(k, id).period, 10000000u64);
+    d.refresh = 50000;
+    d.bounds.width = 200;
+    assert(nsa_display(1, d));
+    assert_eq(nsa_window(k, id).period, 20000000u64);
+    assert_eq(nsa_window(k, id).bounds.width, 200u32);
+    assert(nsa_fullscreen(k, id, 1, false));
+    assert_eq(nsa_window(k, id).bounds.width, 100u32);
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn direct_geometry() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    assert(nsa_fullscreen(k, id, 0, true));
+    assert(nsa_input(k, NsaInput { window: id, kind: 7, width: 75, height: 44, ..default }));
+    assert_eq(nsa_poll(k).width, 100u32);
+    assert(nsa_fullscreen(k, id, 0, false));
+    assert_eq(nsa_window(k, id).bounds.width, 75u32);
+    assert_eq(nsa_cursor(k, -1, 0, false), (1u64 << 63) | 65535u64);
+    close(k, id);
+    finish(k);
+}
+
+@test
+fn child_and_workspace() can(Alloc, Panic, LockLevel <= 2) {
+    let k = start();
+    let id = create(k);
+    let child = create(k);
+    let sf = nsa_window(k, child).surface;
+    let c = nsa_chain_open(k, child, sf);
+    let h = backing(k, child, c, 5);
+    assert(nsa_visible(k, id, true, true));
+    assert(nsa_subsurface(k, child, id, rect(4, 20), true));
+    assert(!nsa_subsurface(k, id, child, rect(5, 10), true));
+    assert(nsa_project(k, id, 2, false));
+    let a = send(k, child, c, 1, h);
+    assert_eq(take(k, 10), a);
+    assert(!nsa_frame(a).paced);
+    assert(nsa_commit(k, a, 0));
+    assert(nsa_complete(k, c, 1, false, 11));
+    assert(nsa_retire_frame(k, a, true, true));
+    assert_eq(nsa_window(k, child).due, 0u64);
+    assert(nsa_project(k, id, 1, false));
+    let b = send(k, child, c, 2, h);
+    assert_eq(take(k, 12), b);
+    assert(nsa_frame(b).paced);
+    close(k, id);
+    assert(nsa_commit(k, b, 0));
+    assert_eq(nsa_status(c, 2), 0i32);
+    assert(nsa_retire_frame(k, b, true, true));
+    assert_eq(nsa_slot_destroy(k, child, h), 5u64);
+    assert(nsa_chain_retire(k, child, c));
+    assert(nsa_chain_finish(k, child, c, true));
+    close(k, child);
+    finish(k);
+}

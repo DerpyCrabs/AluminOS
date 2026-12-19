@@ -1,0 +1,6 @@
+import socket.{ Listener };
+// DL3102
+fn duplicate(own listener: Listener, close: fn(own Listener)) {
+    close(move listener);
+    close(move listener);
+}

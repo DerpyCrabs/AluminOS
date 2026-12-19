@@ -1,0 +1,6 @@
+import raw.{ RawBuffer };
+
+fn duplicate(own p: RawBuffer, consume: fn(own RawBuffer)) {
+    consume(move p);
+    consume(move p);
+}

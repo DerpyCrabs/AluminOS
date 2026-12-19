@@ -4,7 +4,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use aluminos_libc_thread_runtime::mapping::{admits_stack, mapping_result};
 use core::{ffi::c_void, sync::atomic::{AtomicUsize,Ordering}};
-use crate::thread_records::Records;
+use core::mem::ManuallyDrop;
+use crate::{derpl_bridge, thread_records::{Lease, Records}};
 use aluminos_libc_thread_runtime::{Error, NativeServices, PreparedStack, Result, StackInfo, StackRequest};
 use aluminos_native_services::{TaskId, Result as RuntimeResult};
 use aluminos_scheduler::{context, JoinHandle, PreparedThread, Stack, Task, Thread, ThreadId, Tls};
@@ -33,27 +34,28 @@ impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(hos
 impl Drop for Mask { fn drop(&mut self) { if let Some(s)=self.saved.take(){self.host.restore_interrupts(s);} } }
 const NATIVE_STACK_FLOOR: usize = 2 * 1024 * 1024;
 const RECYCLED_STACK_CAP: usize = 32;
+// DerpL owns the cache order. Keep the native capabilities under the same
+// outer lock as each receipt, so another CPU cannot pop before we store one.
 struct RecycledStacks {
     slots: [Option<OwnedMapping>; RECYCLED_STACK_CAP],
-    len: usize,
 }
 impl RecycledStacks {
-    const fn new() -> Self {
-        Self { slots: [const { None }; RECYCLED_STACK_CAP], len: 0 }
-    }
     fn pop(&mut self) -> Option<OwnedMapping> {
-        if self.len == 0 { return None; }
-        self.len -= 1;
-        self.slots[self.len].take()
-    }
-    fn push(&mut self, m: OwnedMapping) -> core::result::Result<(), OwnedMapping> {
-        if self.len >= RECYCLED_STACK_CAP { return Err(m); }
-        self.slots[self.len] = Some(m);
-        self.len += 1;
-        Ok(())
+        let id = derpl_bridge::thl_pop_stack();
+        if id == 0 { return None; }
+        let slot = self.slots.iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|m| m.address() == id))
+            .expect("registered recycled stack");
+        slot.take()
     }
 }
-static RECYCLED_STACKS: spin::Mutex<RecycledStacks> = spin::Mutex::new(RecycledStacks::new());
+static RECYCLED_STACKS: spin::Mutex<RecycledStacks> = spin::Mutex::new(RecycledStacks {
+    slots: [const { None }; RECYCLED_STACK_CAP],
+});
+
+// Order scheduler ID issuance through admission across all lifecycle homes.
+// Also prevent a just-freed TCB address from being admitted before retire.
+static TLS_ADMISSION: spin::Mutex<()> = spin::Mutex::new(());
 
 pub(crate) fn flush_recycled_stacks(host: &BootstrapHost) {
     loop {
@@ -90,8 +92,14 @@ impl OwnedStack {
         }
     }
 }
-// SAFETY: exclusive real owned virtual mapping, alive until off-stack destruction.
-unsafe impl Stack for OwnedStack { fn bounds(&self)->(usize,usize) { let s=self.info();(s.base,s.base+s.size) } }
+// try_join drops the scheduler object before returning the joined handle.
+// As with RetainedTls, the record keeps the actual mapping until retirement.
+struct RetainedStack(StackInfo);
+// SAFETY: the record retains exclusive stable backing for the entire scheduler
+// lifetime. Only the scheduler accesses its contents while the child is live.
+unsafe impl Stack for RetainedStack {
+    fn bounds(&self) -> (usize, usize) { (self.0.base, self.0.base + self.0.size) }
+}
 impl Drop for OwnedStack {
     fn drop(&mut self) {
         // Admission precedes even mask creation; denial is terminal without Host.
@@ -101,14 +109,6 @@ impl Drop for OwnedStack {
         if let Some(backing)=self.backing.take(){
             match backing {
                 StackBacking::Contiguous(m) => {
-                    let m = if m.bytes() == NATIVE_STACK_FLOOR as u64 {
-                        match RECYCLED_STACKS.lock().push(m) {
-                            Ok(()) => return,
-                            Err(m) => m,
-                        }
-                    } else {
-                        m
-                    };
                     drop(mapping_result(self.host.unmap_owned(m),self.fatal));
                 }
                 StackBacking::Segmented { reservation, .. } => {
@@ -130,16 +130,45 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     // Only Copy values; no reference to scheduler-retained context, mask, Rc or
     // owned Rust local remains when upstream destructors reach ThreadExit.
     let Entry{entry,argument,tcb}=unsafe { pointer.read() };
-    if crate::browser_diagnostics::BrowserProfile::WorkerPanic.selected() { crate::browser_guest::smp_thread_entry(_thread.id(),tcb); }
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {
-    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, migratable:Option<(u64,u32)>, promote_allowed:Option<u64>, published:bool, released:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
+    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, migratable:Option<(u64,u32)>, tls:Owner<'static>, stack:Option<ManuallyDrop<OwnedStack>>, info:StackInfo,
     prepared:Option<PreparedThread>, entry:Option<Entry>, handle:Option<JoinHandle>,
 }
 #[derive(Clone,Copy)]
 struct View { id:ThreadId, home:usize, entry:Option<usize>, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, released:bool, promote_pending:bool }
-impl Record { fn view(&self)->View { View { id:self.id, home:self.home, entry:self.entry.map(|e|e.entry), tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, released:self.released, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), promote_pending:self.promote_allowed.is_some() } } }
+impl Record {
+    fn view(&self) -> View {
+        let state = derpl_bridge::thl_view(self.id.get());
+        assert_eq!(state.tid, self.id.get());
+        assert_eq!(state.home, self.home);
+        assert_eq!(state.has_handle, self.handle.is_some());
+        assert_eq!(state.prepared, self.prepared.is_some());
+        View {
+            id: self.id, home: self.home, entry: self.entry.map(|e| e.entry),
+            tcb: self.tls.tcb_pointer(), tp: self.tls.thread_pointer(), info: self.info,
+            live: state.live, released: state.released, prepared: state.prepared,
+            has_handle: state.has_handle, promote_pending: state.promote_pending != 0,
+        }
+    }
+
+    fn release_stack(&mut self) {
+        let mut cache = RECYCLED_STACKS.lock();
+        let receipt = derpl_bridge::thl_take_stack(self.id.get(), self.home);
+        assert_eq!(receipt.id, self.info.base as u64);
+        let mut stack = ManuallyDrop::into_inner(self.stack.take().expect("retained stack"));
+        if receipt.recycled {
+            let Some(StackBacking::Contiguous(mapping)) = stack.backing.take() else {
+                (stack.fatal)()
+            };
+            let slot = cache.slots.iter_mut().find(|s| s.is_none()).expect("free stack slot");
+            *slot = Some(mapping);
+        }
+        drop(cache);
+        drop(stack); // Non-recycled backing is unmapped outside the cache lock.
+    }
+}
 #[derive(Clone,Copy)]
 struct Initial { id:ThreadId, creation:crate::thread_affinity::Creation, stack:&'static OwnedMapping, tls:&'static Owner<'static> }
 pub struct Backend {
@@ -147,6 +176,7 @@ pub struct Backend {
     services:&'static Services, image:TlsMetadata, initialized:&'static [u8], descriptor:&'static TcbLayoutV1,
     reclaimed:aluminos_scheduler::WaitToken, next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,0>, initial:spin::Mutex<Option<Initial>>,
     default_migratable:core::sync::atomic::AtomicU64,
+    publication: [spin::Mutex<()>; 64],
     pending_spawn:[core::sync::atomic::AtomicU64;64],
     drained_spawn:[core::sync::atomic::AtomicU64;64],
     pending_release:[core::sync::atomic::AtomicU64;64],
@@ -180,6 +210,7 @@ impl Backend {
         if image.file_size as usize != initialized.len(){return Err(Error::Invalid);}
         Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,reclaimed:aluminos_scheduler::WaitToken::new().map_err(|_|Error::Exhausted)?,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None),
             default_migratable:core::sync::atomic::AtomicU64::new(0),
+            publication: [const { spin::Mutex::new(()) }; 64],
             pending_spawn:[const{core::sync::atomic::AtomicU64::new(0)};64],
             drained_spawn:[const{core::sync::atomic::AtomicU64::new(0)};64],
             pending_release:[const{core::sync::atomic::AtomicU64::new(0)};64],
@@ -189,27 +220,13 @@ impl Backend {
     pub(crate) fn preferred_worker_home(&self) -> usize {
         self.placement.worker(0)
     }
-    pub(crate) fn worker_home(&self, index: usize) -> usize {
-        self.placement.worker(index)
-    }
     pub(crate) fn reset_worker_sequence(&self, start: usize) {
         self.next_worker.store(start, Ordering::Relaxed);
     }
     /// Enable default migratability (`allowed` mask, tag 0) for general pthreads
-    /// created without an explicit `creation_home` (after SMP probes complete).
+    /// created without an explicit `creation_home`.
     pub(crate) fn enable_default_migratable(&self, allowed: u64) {
         self.default_migratable.store(allowed, Ordering::Release);
-    }
-    /// Arm one-shot migratable startup on the calling parent's private `Creation`
-    /// for the next thread created with explicit `creation_home == Some(home)`
-    /// (e.g. WebContent): it starts on `home` so startup verification observes
-    /// `actual_home == home`, then widens its allowed mask on `current_home()`.
-    pub(crate) fn arm_web_content_migratable(&self, home: usize, wide_allowed: u64) -> Result<()> {
-        self.current_stack()?;
-        self.with_current_creation(|c| {
-            c.arm_promote(home, wide_allowed);
-            Ok(())
-        })
     }
     pub(crate) fn exchange_creation_migratable(&self, cfg: Option<(u64, u32)>) -> Result<Option<(u64, u32)>> {
         self.current_stack()?;
@@ -245,10 +262,10 @@ impl Backend {
         let mut lease=self.records.edit(|v|v.tcb==tcb).ok_or_else(||
             if self.records.find(|v|v.tcb==tcb).is_some(){Error::Busy}else{Error::Denied})?;
         let r=lease.value();
-        if cookie!=r.info.base+r.info.size || r.entry.is_none() || r.prepared.is_none() || r.published{return Err(Error::Invalid);}
+        if cookie!=r.info.base+r.info.size || r.entry.is_none() || r.prepared.is_none(){return Err(Error::Invalid);}
         let entry=r.entry.ok_or(Error::Invalid)?;
         let prepared=r.prepared.take().ok_or(Error::Invalid)?;
-        let stack=r.stack.take().ok_or(Error::Invalid)?;
+        let stack=RetainedStack(r.info);
         let id=r.id; let home=r.home;
         // SAFETY: real Clone entry/argument belong to the unchanged pthread ABI;
         // its caller permits child access. Code/TCB/TLS remain retained, entry
@@ -262,22 +279,27 @@ impl Backend {
         // both registries and stable metadata before any home can consume it.
         let assigned=unsafe{self.services.register_task(id,b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/register-task"));
         unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/tcb"));
-        r.published=true;
-        let view=r.view();lease.update(view);drop(lease);
-        self.pending_spawn[home].fetch_add(1, Ordering::Release);
+        // The home cannot take this package until both metadata stores commit.
+        // On rejection it never left Prepared, so abort is still legal.
+        let gate = self.publication[home].lock();
         match homes.submit(home,package){
             Ok(())=>{
+                assert!(derpl_bridge::thl_publish(id.get()));
+                let view=r.view();lease.update(view);drop(lease);
                 self.pending_spawn[home].fetch_add(1, Ordering::Release);
+                drop(gate);
                 let _ = homes.notify_home(home);
                 Ok(id.get() as i32)
             }
             Err((_,package))=>{
+                drop(gate);
                 // SAFETY: rejection retained all owners and the child was never
                 // queued/runnable. Remove TCB first, then its prepared identity.
                 unsafe{(self.hooks.unregister_tcb)(tcb as *mut c_void)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/tcb"));
                 unsafe{self.services.unregister_unstarted_task(id)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote"));
-                self.with_record(tcb,|r|{r.published=false;Ok(())}).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote"));
-                drop(package);Err(Error::Exhausted)
+                drop(package);
+                self.retire_record(lease);
+                Err(Error::Exhausted)
             }
         }
     }
@@ -293,7 +315,12 @@ impl Backend {
         self.check("native-threads/drain_ready/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         let mut count=0;
-        while let Some(package)=homes.take().map_err(|_|Error::Denied)?{
+        loop {
+            let package = {
+                let _gate = self.publication[home].lock();
+                homes.take().map_err(|_|Error::Denied)?
+            };
+            let Some(package) = package else { break };
             let id=package.id();
             let view = self.records.find(|v| v.id == id)
                 .unwrap_or_else(|| (self.hooks.fatal_reason)("native-threads/drain_ready/record"));
@@ -313,7 +340,7 @@ impl Backend {
                 core::hint::spin_loop();
             };
             let r=lease.value();
-            if r.home!=home || !r.published || r.handle.is_some(){(self.hooks.fatal_reason)("native-threads/drain_ready");}
+            if r.home!=home || r.handle.is_some() || !derpl_bridge::thl_install_handle(id.get(), home){(self.hooks.fatal_reason)("native-threads/drain_ready");}
             r.handle=Some(handle);let view=r.view();lease.update(view);drop(lease);count+=1;
         }
         self.drained_spawn[home].store(sp, Ordering::Release);
@@ -440,8 +467,28 @@ impl Backend {
         }),self.hooks.fatal);
         Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,backing:Some(StackBacking::Contiguous(mapping)),fatal:self.hooks.fatal})
     }
+    fn retire_record(&self, mut lease: Lease<'_, Record, View, 0>) {
+        let mut record = lease.take().expect("reserved native thread");
+        let tid = record.id.get();
+        // A joined thread already released its stack. Only an unstarted,
+        // rejected submission can relinquish both backings in this call.
+        if record.stack.is_some() {
+            assert!(derpl_bridge::thl_abort(tid));
+            record.release_stack();
+        }
+        let tls = derpl_bridge::thl_claim_tls(tid, record.home);
+        assert_ne!(tls, 0);
+        assert_eq!(tls, record.tls.tcb_pointer() as u64);
+        let _admission = TLS_ADMISSION.lock();
+        // SAFETY: an unstarted rejection or both the libc release and a joined
+        // scheduler handle. No stack, saved context or registration remains.
+        unsafe { record.tls.reclaim(); }
+        assert!(derpl_bridge::thl_retire(tid, record.home, tls));
+        // Remove the old pointer from lookup before another CPU can reuse it.
+        drop(lease);
+    }
     /// Nonblocking supervisor reap; never runs destructors itself. try_join only
-    /// drops the departed scheduler stack after upstream ThreadExit switched out.
+    /// drops the scheduler view after upstream ThreadExit switched out.
     /// TLS is reclaimed only after the independent libc joiner release.
     pub fn reap(&self)->Result<usize> {
         let _pin = aluminos_scheduler::MigrationGuard::new(self.scheduler());
@@ -465,7 +512,7 @@ impl Backend {
             // `Error::Busy` on their own record during a home-side reap pass.
             let Some(v) = self.records.view(index).filter(|v| v.home == home && v.has_handle) else { continue; };
             if !scheduler.is_exited(v.id) { continue; }
-            let Some(mut lease)=self.records.edit(|cur|cur.tcb==v.tcb) else{skipped=true;continue;};
+            let Some(mut lease)=self.records.edit(|cur|cur.id==v.id) else{skipped=true;continue;};
             let mut reaped_one = false;
             { let r=lease.value();
                 if let Some(handle)=r.handle.as_mut() {
@@ -474,7 +521,11 @@ impl Backend {
                             (self.hooks.unregister_tcb)(r.tls.tcb_pointer() as *mut c_void).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/reap/tcb"));
                             self.services.unregister_joined_task(r.id).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/reap/unregister-task"));
                         }
-                        r.handle=None;r.published=false;count+=1;reaped_one=true;
+                        assert!(derpl_bridge::thl_exit(r.id.get(), home));
+                        r.handle=None;
+                        assert!(derpl_bridge::thl_retire_handle(r.id.get(), home));
+                        r.release_stack();
+                        count+=1;reaped_one=true;
                     }
                 }
             }
@@ -487,12 +538,8 @@ impl Backend {
         // the exclusive record only on its home, after both conditions hold.
         for index in 0..self.records.len() {
             let Some(v)=self.records.view(index).filter(|v|v.home==home && v.released && !v.live && !v.prepared && !v.has_handle) else{continue;};
-            let Some(mut lease)=self.records.edit(|current|current.id==v.id) else{skipped=true;continue;};
-            let r=lease.take().ok_or(Error::Invalid)?;
-            // SAFETY: libc relinquished its last joiner access; try_join above
-            // removed every saved context and registry reference. Mask held.
-            unsafe{r.tls.reclaim();}drop(r.stack);
-            drop(lease); // Publish removal only after backing was released.
+            let Some(lease)=self.records.edit(|current|current.id==v.id) else{skipped=true;continue;};
+            self.retire_record(lease);
             scheduler.wake(&self.reclaimed,true);
         }
         if !skipped {
@@ -551,7 +598,7 @@ unsafe impl NativeServices for Backend {
             let wide = loop {
                 let outcome = {
                     let _mask = Mask::new(self.host);
-                    self.with_record(tcb, |r| Ok(r.promote_allowed.take()))
+                    self.with_record(tcb, |r| Ok(core::num::NonZeroU64::new(derpl_bridge::thl_promote(r.id.get(), home))))
                 };
                 match outcome {
                     Ok(v) => break v,
@@ -560,7 +607,7 @@ unsafe impl NativeServices for Backend {
                 }
             };
             if let Some(wide_allowed) = wide {
-                self.scheduler().set_current_allowed(wide_allowed);
+                self.scheduler().set_current_allowed(wide_allowed.get());
             }
         }
         Ok(home)
@@ -631,10 +678,6 @@ unsafe impl NativeServices for Backend {
             }
         };
         let home=target.cpu().unwrap_or(0);
-        let prepared=target.prepare_thread().map_err(|_|Error::Exhausted)?;
-        let id=prepared.id();let tid=i32::try_from(id.get()).map_err(|error|{
-            self.tcb_diagnostic("tid",false,format_args!("error={error:?}"));Error::Exhausted
-        })?;
         let stack=self.stack(1024*1024).map_err(|error|{
             self.tcb_diagnostic("stack",false,format_args!("error={error:?}"));error
         })?;let info=stack.info();
@@ -642,14 +685,33 @@ unsafe impl NativeServices for Backend {
             self.tcb_diagnostic("entropy",false,format_args!("error={error:?}"));Error::Exhausted
         })?;
         let canary=usize::from_le_bytes(entropy);
+        let admission = TLS_ADMISSION.lock();
+        let prepared=target.prepare_thread().map_err(|_|Error::Exhausted)?;
+        let id=prepared.id();let tid=i32::try_from(id.get()).map_err(|error|{
+            self.tcb_diagnostic("tid",false,format_args!("error={error:?}"));Error::Exhausted
+        })?;
         let thread=InitialThread::new(tid,info.base,info.base+info.size,4096,canary).map_err(|error|{
             self.tcb_diagnostic("initial-thread",false,format_args!("error={error:?}"));Error::Invalid
         })?;
-        let tls=unsafe{Owner::construct(self.frames,self.image,self.initialized,self.descriptor,thread)}.map_err(|error|{
-            self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
-        })?;
+        let recyclable = matches!(&stack.backing,
+            Some(StackBacking::Contiguous(m)) if m.bytes() == NATIVE_STACK_FLOOR as u64);
+        // SAFETY: authentic prepared identity, stack and pinned image. On denied
+        // admission no TCB pointer has escaped and no scheduler task exists.
+        let tls = unsafe {
+            let tls = Owner::construct(self.frames,self.image,self.initialized,self.descriptor,thread).map_err(|error|{
+                self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
+            })?;
+            if !derpl_bridge::thl_prepare(id.get(), home, info.base as u64,
+                tls.tcb_pointer() as u64, promote_allowed.unwrap_or(0), recyclable) {
+                tls.reclaim();
+                return Err(Error::Exhausted);
+            }
+            tls
+        };
+        drop(admission);
         let pointer=tls.tcb_pointer();
-        let record=Record{id,home,creation:Default::default(),migratable,promote_allowed,published:false,released:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
+        let record=Record{id,home,creation:Default::default(),migratable,tls,
+            stack:Some(ManuallyDrop::new(stack)),info,prepared:Some(prepared),entry:None,handle:None};
         let view=record.view();
         reservation.set(record,view);
         drop(reservation);
@@ -664,8 +726,8 @@ unsafe impl NativeServices for Backend {
           let released={
             let _mask=Mask::new(self.host);
             self.with_record(tcb,|r|{
-                if r.id==current || r.prepared.is_some() || r.released {return Err(Error::Denied);}
-                r.released=true;Ok((r.id,r.home))
+                if !derpl_bridge::thl_release(r.id.get(), current.get(), false) {return Err(Error::Denied);}
+                Ok((r.id,r.home))
             })
           };
           match released {
@@ -699,9 +761,10 @@ unsafe impl NativeServices for Backend {
           let released={
             let _mask=Mask::new(self.host);
             match self.with_record(tcb,|r|{
-                if r.prepared.is_some() || r.released {return Err(Error::Denied);}
-                r.released=true;
-                Ok((r.home,!r.published && r.handle.is_none()))
+                if !derpl_bridge::thl_release(r.id.get(), self.scheduler().current_id().get(), true) {
+                    return Err(Error::Denied);
+                }
+                Ok((r.home,derpl_bridge::thl_view(r.id.get()).exited && r.handle.is_none()))
             }) {
                 Err(Error::Denied) if self.initial.lock().as_ref().is_some_and(|i|i.tls.tcb_pointer()==tcb) => {
                     return Ok(());
@@ -733,13 +796,17 @@ unsafe impl NativeServices for Backend {
         // Trait callers also cannot bypass ABI policy by constructing the report.
         if entry==0 || StackRequest::new(0,request.bytes,request.guard)? != request {return Err(Error::Invalid);}
         self.with_record(tcb,|r|{
-        if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpForeign { crate::smp_foreign::construction_checkpoint(r.home); }
         if r.prepared.is_none() || r.entry.is_some(){return Err(Error::Busy);}
         if r.info.size!=stack_bytes(request.bytes) {
             let stack=self.stack(request.bytes)?;let info=stack.info();
             let thread=InitialThread::new(r.id.get() as i32,info.base,info.base+info.size,4096,r.tls.canary()).map_err(|_|Error::Invalid)?;
+            if !derpl_bridge::thl_replace_stack(r.id.get(), r.info.base as u64, info.base as u64) {
+                return Err(Error::Denied);
+            }
             unsafe {r.tls.rebind_unstarted_stack(thread);}
-            r.stack=Some(stack);r.info=info;
+            let old = r.stack.replace(ManuallyDrop::new(stack)).expect("prepared stack");
+            r.info=info;
+            drop(ManuallyDrop::into_inner(old));
         }
         r.entry=Some(Entry{entry,argument,tcb});
         Ok(PreparedStack{info:r.info,guard:4096,cookie:r.info.base+r.info.size})
@@ -749,19 +816,32 @@ unsafe impl NativeServices for Backend {
         self.check("native-threads/spawn/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler{return self.spawn_remote(tcb,cookie,homes);}
-        self.with_record(tcb,|r|{
+        let mut lease=self.records.edit(|v|v.tcb==tcb).ok_or_else(||
+            if self.records.find(|v|v.tcb==tcb).is_some(){Error::Busy}else{Error::Denied})?;
+        let r=lease.value();
         if cookie!=r.info.base+r.info.size || r.entry.is_none() || r.prepared.is_none(){return Err(Error::Invalid);}
         let entry=r.entry.ok_or(Error::Invalid)?;
         let prepared=r.prepared.take().ok_or(Error::Invalid)?;
-        let stack=r.stack.take().ok_or(Error::Invalid)?;
+        let stack=RetainedStack(r.info);
         let task=unsafe{Task::foreign(entry,enter)};
-        let handle=self.scheduler().spawn_prepared(prepared,Box::new(stack),Box::new(RetainedTls(r.tls.thread_pointer())),task).map_err(|_|Error::Exhausted)?;
+        let handle=match self.scheduler().spawn_prepared(prepared,Box::new(stack),Box::new(RetainedTls(r.tls.thread_pointer())),task) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.retire_record(lease);
+                return Err(Error::Exhausted);
+            }
+        };
         // Once published, failure is fail-stop; never unregister a ready task or
         // free a TCB still held by scheduler contexts. No task can run here.
         let assigned=unsafe{self.services.register_task(handle.id(),b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn/register-task"));
         unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn/tcb"));
-        r.handle=Some(handle);r.published=true;Ok(r.id.get() as i32)
-        })
+        let id = r.id.get();
+        assert!(derpl_bridge::thl_publish(id));
+        assert!(derpl_bridge::thl_install_handle(id, r.home));
+        r.handle=Some(handle);
+        let view=r.view();
+        lease.update(view);
+        Ok(id as i32)
     }
     fn validate_current_tcb(&self,tcb:usize)->Result<()> {
         self.check("native-threads/validate_current_tcb/context");let _mask=Mask::new(self.host);

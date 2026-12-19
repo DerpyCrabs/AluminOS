@@ -8,105 +8,232 @@ use crate::{
 use aluminos_win64::jobs::{END, FIRST};
 use spin::Mutex;
 
-use alloc::{collections::BTreeMap, sync::Arc};
-use aluminos_win64::commit::{Block, Commit};
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use aluminos_win64::{commit::Reservations, derpl_ffi::process_sync::*};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-type Account = Arc<Mutex<Commit>>;
-static LIMITED: AtomicBool = AtomicBool::new(false);
-static ACCOUNTS: Mutex<BTreeMap<u32, Account>> = Mutex::new(BTreeMap::new());
+// Commit classes shared with the process engine.
+const THREAD: u32 = 1;
+const VIEW: u32 = 2;
+const IMAGE: u32 = 3;
+const HEAP: u32 = 4;
+const PRIVATE: u32 = 5;
+
+static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static ACCOUNTS: Mutex<BTreeMap<u32, Arc<Mutex<Account>>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct Account {
+    pid: u32,
+    heaps: BTreeMap<u64, u64>,
+    reservations: Reservations,
+    private: Vec<(u64, u64)>,
+}
 
 #[inline]
 pub(crate) fn enabled() -> bool {
-    LIMITED.load(Ordering::Acquire)
+    ENABLED.load(Ordering::Acquire)
 }
 
-pub(crate) fn account(pid: u32) -> Option<Account> {
+pub(crate) fn account(pid: u32) -> Option<Arc<Mutex<Account>>> {
     if !enabled() {
         return None;
     }
     ACCOUNTS.lock().get(&pid).cloned()
 }
 
-// A failing image load rolls back its charge. Published images stay resident
-// for the lifetime of the Win64 process.
-pub(crate) struct ImageCharge(Option<Account>, u64);
-impl ImageCharge {
-    pub(crate) fn reserve(pid: u32, bytes: u64) -> Option<Self> {
-        let account = account(pid);
-        if account.as_ref().is_some_and(|a| !a.lock().charge(bytes)) {
-            return None;
-        }
-        Some(Self(account, bytes))
-    }
-    pub(crate) fn publish(mut self) {
-        self.0 = None;
+fn track_member(accounts: &mut BTreeMap<u32, Arc<Mutex<Account>>>, pid: u32) {
+    if wps_job_contains(pid, 0, pid).value != 0 {
+        accounts.entry(pid).or_insert_with(|| {
+            Arc::new(Mutex::new(Account {
+                pid,
+                heaps: BTreeMap::new(),
+                reservations: Reservations::default(),
+                private: Vec::new(),
+            }))
+        });
+        ENABLED.store(true, Ordering::Release);
     }
 }
-impl Drop for ImageCharge {
+
+// DerpL debits all memberships at reserve time. Only an unpublished ticket
+// can roll back. Published images are purged at process retirement.
+pub(crate) struct Charge {
+    pid: u32,
+    ticket: u64,
+}
+
+impl Charge {
+    fn reserve(pid: u32, kind: u32, key: u64, bytes: u64) -> Option<Self> {
+        let r = wps_charge_reserve(pid, kind, key, bytes);
+        if r.error != 0 {
+            notify();
+            return None;
+        }
+        Some(Self {
+            pid,
+            ticket: r.value,
+        })
+    }
+
+    pub(crate) fn image(pid: u32, bytes: u64) -> Option<Self> {
+        if account(pid).is_none() {
+            return Some(Self { pid, ticket: 0 });
+        }
+        Self::reserve(pid, IMAGE, NEXT_KEY.fetch_add(1, Ordering::Relaxed), bytes)
+    }
+
+    pub(crate) fn publish(mut self) -> bool {
+        if self.ticket != 0 && wps_charge_publish(self.pid, self.ticket, 0, true).error != 0 {
+            return false;
+        }
+        self.ticket = 0;
+        true
+    }
+}
+
+impl Drop for Charge {
     fn drop(&mut self) {
-        if let Some(account) = &self.0 {
-            account.lock().refund(self.1);
+        if self.ticket != 0 {
+            let _ = wps_charge_publish(self.pid, self.ticket, 0, false);
         }
     }
+}
+
+impl Account {
+    pub(crate) fn heap_alloc(&mut self, bytes: u64, make: impl FnOnce() -> u64) -> u64 {
+        // The address is unknown until after admission. Keep just its lease key.
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let Some(charge) = Charge::reserve(self.pid, HEAP, key, bytes) else {
+            return 0;
+        };
+        let address = make();
+        if address == 0 || !charge.publish() {
+            return 0;
+        }
+        self.heaps.insert(address, key);
+        address
+    }
+
+    pub(crate) fn heap_free(&mut self, address: u64, free: impl FnOnce() -> i32) -> i32 {
+        let ok = free();
+        if ok != 0
+            && let Some(key) = self.heaps.remove(&address)
+        {
+            let _ = wps_charge_release(self.pid, HEAP, key, 0);
+        }
+        ok
+    }
+
+    pub(crate) fn virtual_alloc(
+        &mut self,
+        start: u64,
+        bytes: u64,
+        reserve: bool,
+        commit: bool,
+        make: impl FnOnce() -> u64,
+    ) -> u64 {
+        let mut pending = None;
+        let address = self
+            .reservations
+            .virtual_alloc(start, bytes, reserve, commit, |delta| {
+                if delta != 0 {
+                    let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+                    let Some(charge) = Charge::reserve(self.pid, PRIVATE, key, delta) else {
+                        return 0;
+                    };
+                    pending = Some((charge, key, delta));
+                }
+                make()
+            });
+        if address != 0
+            && let Some((charge, key, delta)) = pending
+        {
+            if !charge.publish() {
+                return 0;
+            }
+            self.private.push((key, delta));
+        }
+        address
+    }
+
+    pub(crate) fn virtual_free(
+        &mut self,
+        base: u64,
+        bytes: u64,
+        release: bool,
+        free: impl FnOnce() -> i32,
+    ) -> i32 {
+        let (ok, mut refund) = self.reservations.virtual_free(base, bytes, release, free);
+        // PRIVATE leases are fungible within a PID. A single decommit can
+        // cross several commits, or split one. Never pass zero (release all).
+        while refund != 0 {
+            let Some((key, remaining)) = self.private.last_mut() else {
+                return 0;
+            };
+            let amount = refund.min(*remaining);
+            if wps_charge_release(self.pid, PRIVATE, *key, amount).error != 0 {
+                return 0;
+            }
+            refund -= amount;
+            *remaining -= amount;
+            if *remaining == 0 {
+                self.private.pop();
+            }
+        }
+        ok
+    }
+}
+
+pub(crate) fn thread(pid: u32, tid: u64, bytes: u64) -> bool {
+    account(pid).is_none() || Charge::reserve(pid, THREAD, tid, bytes).is_some_and(Charge::publish)
 }
 
 pub(crate) fn release_thread(pid: u32, tid: u64) {
-    let _ = crate::derpl_bridge::wj_release_thread(pid, tid);
-    if let Some(account) = account(pid) {
-        account.lock().remove(Block::Thread(tid));
+    if account(pid).is_some() {
+        let _ = wps_charge_release(pid, THREAD, tid, 0);
     }
 }
+
 pub(crate) fn view(base: u64, bytes: usize) -> bool {
-    account(rt::pid()).is_none_or(|a| {
-        a.lock()
-            .block(Block::View(base), (bytes as u64).next_multiple_of(4096))
-    })
+    let pid = rt::pid();
+    account(pid).is_none()
+        || (bytes as u64)
+            .checked_next_multiple_of(4096)
+            .and_then(|size| Charge::reserve(pid, VIEW, base, size))
+            .is_some_and(Charge::publish)
 }
 
-fn ensure_registered(pid: u32) {
-    if pid != 0 && crate::derpl_bridge::wj_process(pid).error != 0 {
-        let mut empty = crate::derpl_bridge::WjJobList { handles: [0; 64] };
-        let _ = crate::derpl_bridge::wj_start(0, pid, 0, &mut empty);
+pub(crate) fn release_view(pid: u32, base: u64) {
+    if account(pid).is_some() {
+        let _ = wps_charge_release(pid, VIEW, base, 0);
     }
 }
 
-fn drain_effects() {
-    loop {
-        let ev = crate::derpl_bridge::wj_pop_notice();
-        if ev.code == 0 {
-            break;
-        }
-        if let Some((owner, wake)) =
-            ports::enqueue(ev.port, ev.code, ev.key, u64::from(ev.pid), 0)
-        {
-            rt::set_event_for_pid(owner, wake);
-        }
-    }
-    loop {
-        let mut code = 0u32;
-        let pid = crate::derpl_bridge::wj_pop_kill_pid(&mut code);
-        if pid == 0 {
-            break;
-        }
-        if pid == processes::primary_pid() {
-            crate::win64_runtime::request_shutdown();
-        } else if let Some(event) = processes::mark_child_exited(pid, code) {
-            rt::set_event(event);
-        }
+fn value(r: WpsResult) -> Result<u64, u32> {
+    if r.error == 0 {
+        Ok(r.value)
+    } else {
+        Err(r.error)
     }
 }
-
+static NOTICES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+fn notify() {
+    let queues = NOTICES.lock().clone();
+    for (owner, wake) in queues.into_iter().filter_map(ports::pending_wake) {
+        rt::set_event_for_pid(owner, wake);
+    }
+}
 pub(crate) fn reset() {
-    crate::derpl_bridge::wj_reset();
+    NOTICES.lock().clear();
     ACCOUNTS.lock().clear();
-    LIMITED.store(false, Ordering::Release);
+    ENABLED.store(false, Ordering::Release);
 }
 pub(crate) fn is_handle(h: u64) -> bool {
     (FIRST..END).contains(&h)
 }
 pub(crate) fn valid(h: u64) -> bool {
-    crate::derpl_bridge::wj_query(rt::pid(), h).error == 0
+    wps_job_query(rt::pid(), h, &mut []).error == 0
 }
 
 fn pid(h: u64) -> Result<u32, u32> {
@@ -122,14 +249,7 @@ pub(crate) fn create(sa: u64, name: u64) -> Result<u64, u32> {
         return Err(50);
     }
     let owner = rt::pid();
-    ensure_registered(owner);
-    let mut handle = 0u64;
-    let err = crate::derpl_bridge::wj_create(owner, &mut handle);
-    if err == 0 {
-        Ok(handle)
-    } else {
-        Err(err)
-    }
+    value(wps_job_create(owner))
 }
 
 pub(crate) fn set(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
@@ -151,22 +271,12 @@ pub(crate) fn set(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
             } else {
                 0
             };
-            let err = crate::derpl_bridge::wj_set_limits(
-                owner,
-                h,
-                crate::derpl_bridge::WjLimits {
-                    flags,
-                    active: limit,
-                    process,
-                    total,
-                },
-            );
-            let result = if err == 0 { Ok(()) } else { Err(err) };
+            let result = value(wps_job_limits(owner, h, flags, limit, process, total)).map(|_| ());
             trace_limits(class, flags, result);
             result
         }
         4 if len >= 4 => {
-            let q = crate::derpl_bridge::wj_query(owner, h);
+            let q = wps_job_query(owner, h, &mut []);
             if q.error != 0 {
                 return Err(q.error);
             }
@@ -176,13 +286,16 @@ pub(crate) fn set(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
             result
         }
         7 if len >= 16 => {
-            let [key, port] = get::<[u64; 2]>(buf).ok_or(87u32)?;
-            if !ports::is_iocp_handle(port) {
-                return Err(6);
+            let [key, queue] = get::<[u64; 2]>(buf).ok_or(87u32)?;
+            ports::queue_wake(queue).ok_or(6u32)?;
+            value(wps_job_associate(owner, h, queue, key))?;
+            let mut ids = NOTICES.lock();
+            if !ids.contains(&queue) {
+                ids.push(queue);
             }
-            let err = crate::derpl_bridge::wj_associate(owner, h, port, key);
-            drain_effects();
-            if err == 0 { Ok(()) } else { Err(err) }
+            drop(ids);
+            notify();
+            Ok(())
         }
         2 | 4 | 7 | 9 => Err(24),
         _ => Err(50),
@@ -199,7 +312,8 @@ fn trace_limits(class: u32, flags: u32, result: Result<(), u32>) {
 }
 
 pub(crate) fn query(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Result<(), u32> {
-    let info = crate::derpl_bridge::wj_query(rt::pid(), h);
+    let mut data = [0; 6];
+    let info = wps_job_query(rt::pid(), h, &mut data);
     if info.error != 0 {
         return Err(info.error);
     }
@@ -219,12 +333,12 @@ pub(crate) fn query(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Re
     copy(buf, &[0u8; 144][..needed as usize]);
     if class != 4 {
         put(buf + 16, info.flags);
-        put(buf + 40, info.active_limit);
+        put(buf + 40, info.extra as u32);
         if class == 9 {
-            put(buf + 112, info.process_limit);
-            put(buf + 120, info.job_limit);
-            put(buf + 128, info.process_peak);
-            put(buf + 136, info.peak);
+            put(buf + 112, data[0]);
+            put(buf + 120, data[1]);
+            put(buf + 128, data[4]);
+            put(buf + 136, data[3]);
         }
     }
     Ok(())
@@ -232,9 +346,7 @@ pub(crate) fn query(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Re
 
 pub(crate) fn contains(process: u64, h: u64) -> Result<bool, u32> {
     let target = pid(process)?;
-    let mut yes = false;
-    let err = crate::derpl_bridge::wj_contains(rt::pid(), h, target, &mut yes);
-    if err == 0 { Ok(yes) } else { Err(err) }
+    value(wps_job_contains(rt::pid(), h, target)).map(|n| n != 0)
 }
 pub(crate) fn assign(h: u64, process: u64) -> Result<(), u32> {
     let target = pid(process)?;
@@ -243,51 +355,155 @@ pub(crate) fn assign(h: u64, process: u64) -> Result<(), u32> {
     {
         return Err(6);
     }
-    let err = crate::derpl_bridge::wj_assign(rt::pid(), h, target);
-    drain_effects();
+    let mut accounts = ACCOUNTS.lock();
+    let err = wps_job_join(rt::pid(), target, false, &[h]).error;
+    if err == 0 {
+        track_member(&mut accounts, target);
+    }
+    drop(accounts);
+    notify();
     if err == 0 { Ok(()) } else { Err(err) }
 }
 pub(crate) fn start(parent: u32, child: u32, jobs: &[u64]) -> Result<(), u32> {
-    ensure_registered(parent);
     if jobs.len() > 64 {
         return Err(87);
     }
-    let mut list = crate::derpl_bridge::WjJobList { handles: [0; 64] };
-    for (dst, &h) in list.handles.iter_mut().zip(jobs.iter()) {
-        *dst = h;
+    let mut accounts = ACCOUNTS.lock();
+    let err = wps_job_join(parent, child, true, jobs).error;
+    if err == 0 {
+        track_member(&mut accounts, child);
     }
-    let err = crate::derpl_bridge::wj_start(parent, child, jobs.len() as u32, &mut list);
-    if err != 0 {
-        drain_effects();
-        return Err(err);
-    }
-    let info = crate::derpl_bridge::wj_process(child);
-    if info.error == 0 && info.process_limit != u64::MAX {
-        ACCOUNTS
-            .lock()
-            .insert(child, Arc::new(Mutex::new(Commit::new(info.process_limit))));
-        LIMITED.store(true, Ordering::Release);
-    }
-    drain_effects();
-    Ok(())
+    drop(accounts);
+    notify();
+    if err == 0 { Ok(()) } else { Err(err) }
 }
 
+pub(crate) fn duplicate(
+    src_proc: u64,
+    h: u64,
+    dst_proc: u64,
+    options: u32,
+    has_output: bool,
+) -> Result<u64, u32> {
+    let src = processes::process_target(src_proc, 0x40)?;
+    let result = processes::process_target(dst_proc, 0x40).and_then(|dst| {
+        if options & !3 != 0 || !has_output {
+            return Err(87);
+        }
+        if dst != processes::primary_pid()
+            && !processes::with_child(dst, |c| !c.exited).unwrap_or(false)
+        {
+            return Err(6);
+        }
+        value(wps_duplicate(src, h, dst, rt::full_tid(), 0, false, 2))
+    });
+    // Take the new reference before close, including for kill-on-close jobs.
+    if options & 1 != 0 {
+        let _ = close(src, h);
+    }
+    result
+}
+
+fn finish(owner: u32, h: u64, code: u32, f: impl FnOnce() -> WpsResult) -> Result<(), u32> {
+    let n = value(wps_job_members(owner, h, &mut []))?;
+    let mut members = alloc::vec![0;n as usize];
+    let count = wps_job_members(owner, h, &mut members).extra as usize;
+    value(f())?;
+    for &pid in &members[..count] {
+        if wps_process_state(pid).flags == 0 {
+            continue;
+        }
+        if pid == processes::primary_pid() {
+            crate::win64_runtime::request_shutdown();
+        } else if let Some(event) = processes::job_stopped(pid, code) {
+            rt::set_event(event);
+        }
+    }
+    notify();
+    Ok(())
+}
 pub(crate) fn terminate(h: u64, code: u32) -> Result<(), u32> {
-    let err = crate::derpl_bridge::wj_terminate(rt::pid(), h, code);
-    drain_effects();
-    if err == 0 { Ok(()) } else { Err(err) }
+    let owner = rt::pid();
+    finish(owner, h, code, || wps_job_terminate(owner, h, code))
 }
 pub(crate) fn close(owner: u32, h: u64) -> Result<(), u32> {
-    let err = crate::derpl_bridge::wj_close(owner, h);
-    drain_effects();
-    if err == 0 { Ok(()) } else { Err(err) }
+    finish(owner, h, 0, || wps_close(owner, h))
 }
 pub(crate) fn retire(pid: u32) {
-    {
-        let mut accounts = ACCOUNTS.lock();
-        accounts.remove(&pid);
-        LIMITED.store(!accounts.is_empty(), Ordering::Release);
+    let mut accounts = ACCOUNTS.lock();
+    accounts.remove(&pid);
+    ENABLED.store(!accounts.is_empty(), Ordering::Release);
+    drop(accounts);
+    notify();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_commit_includes_inherited_members_and_refunds_exact_deltas() {
+        let (owner, first, second) = (7200, 7201, 7202);
+        for (pid, parent) in [(owner, 0), (first, owner), (second, first)] {
+            value(wps_process_create(pid, parent, true)).unwrap();
+        }
+        let job = value(wps_job_create(owner)).unwrap();
+        value(wps_job_limits(owner, job, 0x200, 0, 0, 16)).unwrap();
+        start(owner, first, &[job]).unwrap();
+        start(first, second, &[]).unwrap();
+        let stats = || {
+            let mut fields = [0; 6];
+            value(wps_job_query(owner, job, &mut fields)).unwrap();
+            fields
+        };
+        let usage = || stats()[2];
+        let account = account(first).unwrap();
+        assert!(thread(second, 99, 4));
+        assert_eq!(account.lock().heap_alloc(4, || 0), 0);
+        assert_eq!(usage(), 4);
+        assert_eq!(account.lock().heap_alloc(4, || 42), 42);
+        assert_eq!(
+            account.lock().virtual_alloc(0, 32, true, false, || 100),
+            100
+        );
+        assert_eq!(
+            account.lock().virtual_alloc(100, 6, false, true, || 100),
+            100
+        );
+        assert_eq!(
+            account.lock().virtual_alloc(104, 4, false, true, || 104),
+            104
+        );
+        assert_eq!(
+            account.lock().virtual_alloc(104, 4, false, true, || 104),
+            104
+        );
+        assert!(!thread(second, 100, 1));
+        let q = stats();
+        assert_eq!((q[2], q[3], q[4]), (16, 16, 12));
+        assert_eq!(account.lock().virtual_free(102, 4, false, || 1), 1);
+        assert_eq!(usage(), 12);
+        assert_eq!(account.lock().virtual_alloc(102, 4, false, true, || 0), 0);
+        assert_eq!(usage(), 12);
+        assert_eq!(account.lock().virtual_free(100, 0, true, || 1), 1);
+        assert_eq!(usage(), 8);
+        assert_eq!(account.lock().heap_free(42, || 0), 0);
+        assert_eq!(usage(), 8);
+        assert_eq!(account.lock().heap_free(42, || 1), 1);
+        release_thread(second, 99);
+        assert_eq!(usage(), 0);
+        drop(Charge::image(first, 8).unwrap());
+        assert_eq!(usage(), 0);
+        assert!(Charge::image(first, 8).unwrap().publish());
+        assert_eq!(usage(), 8);
+        wps_process_exit(first, 0);
+        retire(first);
+        assert_eq!(usage(), 0);
+        retire(second);
+        retire(owner);
+        for pid in [first, second, owner] {
+            wps_process_exit(pid, 0);
+            wps_reap(pid);
+        }
     }
-    let _ = crate::derpl_bridge::wj_retire_process(pid);
-    drain_effects();
 }

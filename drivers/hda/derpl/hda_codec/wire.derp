@@ -1,0 +1,107 @@
+// Status 1..7 follow the command errors in declaration order.
+pub const OK: u32 = 0u32;
+pub const ADDRESS: u32 = 1u32;
+pub const VERB: u32 = 2u32;
+pub const SIZE: u32 = 3u32;
+pub const POINTER: u32 = 4u32;
+pub const BUSY: u32 = 5u32;
+pub const RESPONSE: u32 = 6u32;
+pub const POISON: u32 = 7u32;
+pub const IO: u32 = 8u32;
+pub const DMA: u32 = 9u32;
+pub const UNSUP: u32 = 10u32;
+pub const TIMEOUT: u32 = 11u32;
+pub const FAILED: u32 = 12u32;
+pub const JUMP: u32 = 13u32;
+pub const STREAM_STATE: u32 = 14u32;
+
+@repr(C)
+pub struct HdaWord { pub status: u32 = OK, pub value: u32 = 0u32 }
+
+pub fn command(codec: u8, node: u8, payload: u32) -> HdaWord
+ensures((result.status == OK) == (codec < 15u8 && payload < 0x100000u32))
+ensures(result.status != OK || ((result.value >> 28u32) == (codec as u32) &&
+    ((result.value >> 20u32) & 255u32) == (node as u32) && (result.value & 0xfffffu32) == payload)) {
+    if codec >= 15u8 { return HdaWord { status: ADDRESS, ..default }; }
+    if payload >= 0x100000u32 { return HdaWord { status: VERB, ..default }; }
+    return HdaWord { value: ((codec as u32) << 28u32) | ((node as u32) << 20u32) | payload, ..default };
+}
+
+@repr(C)
+pub struct HdaRings {
+    pub corb: u16 = 0u16, pub rirb: u16 = 0u16, pub write: u16 = 0u16, pub read: u16 = 0u16,
+    pub pending: u8 = 0u8, pub cmd_failed: bool = false, pub rsp_failed: bool = false,
+}
+@repr(C)
+pub struct HdaEvent {
+    pub status: u32 = OK, pub value: u32 = 0u32, pub codec: u8 = 0u8, pub unsolicited: bool = false,
+}
+
+fn valid(n: u16) -> bool
+ensures(result == (n == 2u16 || n == 16u16 || n == 256u16)) {
+    return n == 2u16 || n == 16u16 || n == 256u16;
+}
+
+pub fn reset(inout r: HdaRings, corb: u16, rirb: u16) -> u32
+ensures(result != OK || (r.write == 0u16 && r.read == 0u16 && r.pending == 0u8 && !r.cmd_failed && !r.rsp_failed)) {
+    if !valid(corb) || !valid(rirb) { return SIZE; }
+    r = HdaRings { corb: corb, rirb: rirb, ..default };
+    return OK;
+}
+
+fn advance(cursor: u16, size: u16) -> u16
+requires(cursor < size)
+ensures(result < size && (result == 0u16) == (cursor + 1u16 == size))
+ensures(result == 0u16 || result == cursor + 1u16) {
+    return if cursor + 1u16 == size { 0u16 } else { cursor + 1u16 };
+}
+
+// The pending field stores codec + 1. Zero means no outstanding verb.
+pub fn submit(inout r: HdaRings, rp: u16, word: u32) -> HdaWord
+ensures(result.status != OK || (result.value == (r.write as u32) && r.write != rp && r.write < r.corb &&
+    r.pending == ((word >> 28u32) as u8) + 1u8))
+ensures(result.status != POINTER || r.cmd_failed) {
+    if r.cmd_failed { return HdaWord { status: POISON, ..default }; }
+    if !valid(r.corb) { return HdaWord { status: SIZE, ..default }; }
+    if rp >= r.corb || r.write >= r.corb {
+        r.cmd_failed = true;
+        return HdaWord { status: POINTER, ..default };
+    }
+    let codec = (word >> 28u32) as u8;
+    if codec >= 15u8 { return HdaWord { status: ADDRESS, ..default }; }
+    let index = advance(r.write, r.corb);
+    if r.pending != 0u8 || index == rp { return HdaWord { status: BUSY, ..default }; }
+    r.write = index;
+    r.pending = codec + 1u8;
+    return HdaWord { value: index as u32, ..default };
+}
+
+pub fn response(inout r: HdaRings, value: u32, ext: u32) -> HdaEvent
+ensures(result.status != OK || (result.value == value && result.codec < 15u8 && ext < 32u32 &&
+    result.unsolicited == (ext >= 16u32) && (result.unsolicited || r.pending == 0u8)))
+ensures(result.status == OK || r.cmd_failed) {
+    if r.cmd_failed { return HdaEvent { status: POISON, ..default }; }
+    let codec = (ext & 15u32) as u8;
+    let unsol = (ext & 16u32) != 0u32;
+    if codec >= 15u8 || ext >= 32u32 || (!unsol && r.pending != codec + 1u8) {
+        r.cmd_failed = true;
+        return HdaEvent { status: RESPONSE, ..default };
+    }
+    if !unsol { r.pending = 0u8; }
+    return HdaEvent { value: value, codec: codec, unsolicited: unsol, ..default };
+}
+
+// Empty RIRB is a successful observation with index 256.
+pub fn next_response(inout r: HdaRings, wp: u16, overrun: bool) -> HdaWord
+ensures(result.status != OK || (!overrun && (result.value == 256u32 || (result.value == (r.read as u32) && r.read < r.rirb))))
+ensures(result.status != RESPONSE || r.rsp_failed) {
+    if r.rsp_failed { return HdaWord { status: POISON, ..default }; }
+    if !valid(r.rirb) { return HdaWord { status: SIZE, ..default }; }
+    if overrun || wp >= r.rirb || r.read >= r.rirb {
+        r.rsp_failed = true;
+        return HdaWord { status: if overrun { RESPONSE } else { POINTER }, ..default };
+    }
+    if r.read == wp { return HdaWord { value: 256u32, ..default }; }
+    r.read = advance(r.read, r.rirb);
+    return HdaWord { value: r.read as u32, ..default };
+}

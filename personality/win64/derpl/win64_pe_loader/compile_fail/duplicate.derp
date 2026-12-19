@@ -1,0 +1,3 @@
+import loader.{ Module };
+// DL3102
+fn duplicate(own m: Module) -> (Module, Module) { return (move m, move m); }

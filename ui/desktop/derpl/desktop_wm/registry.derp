@@ -1,0 +1,199 @@
+import geometry.{ Rect, rect, zero };
+import groups.{ add, remove };
+import state.{ App, Desktop };
+import windows.{ active_output, configure, focus, resizable, set_bounds };
+
+pub fn app_index(d: Desktop, id: u64) -> Option[usize] {
+    for i in 0usize..d.apps.len() { if d.apps.at[i].id == id { return Some(i); } }
+    return None;
+}
+
+pub fn live_index(d: Desktop, id: u64) -> Option[usize] {
+    if id != 0 {
+        for i in 0usize..d.apps.len() { if d.apps.at[i].window == id { return Some(i); } }
+    }
+    return None;
+}
+
+pub fn for_view(d: Desktop, view: u64) -> u64 {
+    if view != 0 {
+        for i in 0usize..d.apps.len() { if d.apps.at[i].view == view { return d.apps.at[i].id; } }
+    }
+    return 0;
+}
+
+pub fn new_view(inout d: Desktop) -> u64 {
+    let v = d.p.next_view;
+    if v == 0 || v == u64.MAX { return 0; }
+    d.p.next_view += 1;
+    return v;
+}
+
+// Roles 0 browser, 1 application, 2 shell. A supplied view either adopts a boot
+// window or frames an existing browser surface. Colors are packed RGBA, alpha low.
+pub fn register(inout d: Desktop, role: u32, b: Rect, color: u32, window: u64, view: u64) -> u64 can(Alloc) {
+    if role > 2 || d.p.next_app == u64.MAX { return 0; }
+    var bounds = b;
+    var rgba = color;
+    var id = window;
+    var v = view;
+    if window != 0 {
+        if !d.p.adopting || v == 0 || v == u64.MAX || for_view(d, v) != 0 { return 0; }
+        if let Some(i) = live_index(d, window) { return 0; }
+        let j = d.index(window) ?? return 0;
+        bounds = d.windows.at[j].w.bounds;
+    } else if v != 0 {
+        if role != 0 || v >= d.p.next_view || for_view(d, v) != 0 { return 0; }
+        rgba = 0x202020ff;
+    }
+    try d.apps.reserve(1) else |e| return 0;
+    let app = d.p.next_app;
+    d.p.next_app += 1;
+    if window != 0 { if d.p.next_view <= v { d.p.next_view = v + 1; } }
+    else {
+        if v == 0 { v = new_view(inout d); if v == 0 { return 0; } }
+        id = add(inout d, bounds, (rgba & 255) as u8); if id == 0 { return 0; }
+        if (view != 0 && !resizable(inout d, id, true)) || !focus(inout d, id) {
+            let _ = remove(inout d, id);
+            return 0;
+        }
+        if view == 0 { d.p.adopting = false; }
+    }
+    let _ = d.apps.push(App { id: app, role: role, window: id, view: v, color: rgba, preferred: bounds, reflow: zero(), ..default });
+    return app;
+}
+
+pub fn unframe(inout d: Desktop, id: u64, view: u64) -> bool can(Alloc) {
+    let i = app_index(d, id) ?? return false;
+    let a = d.apps.at[i];
+    if a.closing != 0 || a.view != view || !remove(inout d, a.window) { return false; }
+    let _ = d.apps.remove(i);
+    return true;
+}
+
+pub fn begin_close(inout d: Desktop, id: u64) -> u64 {
+    let i = app_index(d, id) ?? return 0;
+    let a = d.apps.at[i];
+    if a.closing != 0 || a.window == 0 || d.p.next_close == u64.MAX { return 0; }
+    let token = d.p.next_close;
+    d.p.next_close += 1;
+    d.apps.at[i].closing = token;
+    d.p.adopting = false;
+    return token;
+}
+
+pub fn finish_close(inout d: Desktop, id: u64, token: u64, ready: bool) -> bool can(Alloc) {
+    let i = app_index(d, id) ?? return false;
+    let a = d.apps.at[i];
+    if token == 0 || a.closing != token { return false; }
+    if ready {
+        let j = d.index(a.window) ?? return false;
+        let b = d.windows.at[j].w.bounds;
+        if !remove(inout d, a.window) { return false; }
+        if !b.same(a.reflow) { d.apps.at[i].preferred = b; }
+        d.apps.at[i].window = 0;
+        d.apps.at[i].view = 0;
+        d.apps.at[i].reflow = zero();
+    }
+    d.apps.at[i].closing = 0;
+    return true;
+}
+
+pub fn reopen(inout d: Desktop, id: u64) -> u64 can(Alloc) {
+    let i = app_index(d, id) ?? return 0;
+    let a = d.apps.at[i];
+    if a.window != 0 { return 0; }
+    let b = if a.role == 2 { a.preferred } else { d.p.screen.fit(a.preferred, d.title()) };
+    if b.empty() { return 0; }
+    let v = new_view(inout d);
+    if v == 0 { return 0; }
+    let w = add(inout d, b, (a.color & 255) as u8);
+    if w == 0 || !focus(inout d, w) { return 0; }
+    d.apps.at[i].view = v;
+    d.apps.at[i].window = w;
+    d.apps.at[i].reflow = b;
+    return v;
+}
+
+pub fn reflow(inout d: Desktop, width: u32, height: u32) -> bool can(Alloc) {
+    let screen = rect(0, 0, width, height);
+    if screen.area(32).empty() { return false; }
+    for i in 0usize..d.apps.len() {
+        let a = d.apps.at[i];
+        if a.window == 0 || a.role == 2 { continue; }
+        let j = d.index(a.window) ?? return false;
+        let w = d.windows.at[j].w;
+        let pref = if w.full() || a.pending || a.reflow.same(w.bounds) { a.preferred } else { w.bounds };
+        let b = if w.full() { screen } else { screen.fit(pref, 32) };
+        if b.empty() { return false; }
+        d.apps.at[i].preferred = pref;
+        d.apps.at[i].reflow = b;
+        d.apps.at[i].pending = d.p.presented;
+    }
+    let list = [screen];
+    if !configure(inout d, list[..], false, true) { return false; }
+    if !d.p.presented {
+        for i in 0usize..d.apps.len() {
+            let a = d.apps.at[i];
+            if a.window == 0 || a.role == 2 { continue; }
+            let j = d.index(a.window) ?? return false;
+            let w = d.windows.at[j].w;
+            if !w.full() && !w.bounds.same(a.reflow) && !set_bounds(inout d, a.window, a.reflow) { return false; }
+        }
+    }
+    return true;
+}
+
+pub fn placement(inout d: Desktop, id: u64, b: Rect, mode: u32) -> bool can(Alloc) {
+    let i = app_index(d, id) ?? return false;
+    let a = d.apps.at[i];
+    if a.closing != 0 { return false; }
+    let j = d.index(a.window) ?? return false;
+    let w = d.windows.at[j].w;
+    if mode == 1 {
+        if !b.same(a.reflow) || (!(w.full() && b.same(w.bounds)) && !set_bounds(inout d, a.window, b)) { return false; }
+    } else {
+        if mode == 0 && (!d.p.screen.fit(b, d.title()).same(b) || !set_bounds(inout d, a.window, b)) { return false; }
+        d.apps.at[i].preferred = if mode == 0 { b } else { w.bounds };
+        d.apps.at[i].reflow = zero();
+    }
+    d.apps.at[i].pending = false;
+    return true;
+}
+
+fn center(r: Rect, vertical: bool) -> i64 {
+    if vertical { return 2 * (r.y as i64) + (r.height as i64); }
+    return 2 * (r.x as i64) + (r.width as i64);
+}
+
+pub fn direction(d: Desktop, vertical: bool, forward: bool) -> u64 {
+    var origin = d.outputs.at[active_output(d)].area(32);
+    if let Some(i) = d.index(d.p.focus) { if d.visible(i) { origin = d.windows.at[i].w.bounds; } }
+    if origin.empty() { return 0; }
+    var app = 0u64;
+    var best = i64.MAX;
+    var tie = i32.MAX;
+    var n = d.order.len();
+    while n > 0 {
+        n -= 1;
+        let i = d.order.at[n];
+        let id = d.windows.at[i].key();
+        if id == d.p.focus || !d.visible(i) { continue; }
+        let j = live_index(d, id) ?? continue;
+        let a = d.apps.at[j];
+        if a.role == 2 || a.closing != 0 { continue; }
+        let b = d.windows.at[i].w.bounds;
+        let along = center(b, vertical) - center(origin, vertical);
+        let ahead = if forward { along } else { -along };
+        if ahead <= 0 { continue; }
+        let across = center(b, !vertical) - center(origin, !vertical);
+        let score = ahead + 2 * (if across < 0 { -across } else { across });
+        let x = d.outputs.at[d.output(b)].x;
+        if score < best || (score == best && x < tie) {
+            best = score;
+            tie = x;
+            app = a.id;
+        }
+    }
+    return app;
+}

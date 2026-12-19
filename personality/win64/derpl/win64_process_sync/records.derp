@@ -1,0 +1,144 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq_ascii_ci };
+import model.{ WpsResult, pair, fail, ARG, OOM, min };
+
+pub fn copy_out(src: Slice[u8], out: MutSlice[u8]) -> WpsResult {
+    if out.len() < src.len() {
+        return WpsResult { value: src.len() as u64, error: 122, ..default };
+    }
+    for i in 0usize..src.len() { out[i] = src[i]; }
+    return pair(src.len() as u64, 0);
+}
+
+fn space(c: u8) -> bool { return c == 32 || (c >= 9 && c <= 13); }
+
+fn trim(s: Slice[u8]) -> Slice[u8] {
+    var i = 0usize;
+    var j = s.len();
+    while i < j && space(s[i]) { i += 1; }
+    while j > i && space(s[j - 1]) { j -= 1; }
+    return s[i..j];
+}
+
+pub fn parse(app: Slice[u8], cmd: Slice[u8], exe: MutSlice[u8], line: MutSlice[u8]) -> WpsResult {
+    let a = trim(app);
+    let c = trim(cmd);
+    var start = 0usize;
+    var end = 0usize;
+    var quote = false;
+    if a.len() == 0 {
+        if c.len() == 0 { return fail(ARG); }
+        if c[0] == 34 {
+            start = 1;
+            end = 1;
+            while end < c.len() && c[end] != 34 { end += 1; }
+        }
+        else {
+            while end < c.len() && !space(c[end]) { end += 1; }
+        }
+        if start == end { return fail(ARG); }
+    } else if c.len() == 0 && a[0] != 34 {
+        for i in 0usize..a.len() {
+            if a[i] == 32 { quote = true; }
+        }
+    }
+    let x = if a.len() == 0 { end - start } else { a.len() };
+    let y = if c.len() != 0 { c.len() } else if quote { x + 2 } else { x };
+    if exe.len() < x || line.len() < y {
+        return WpsResult { value: x as u64, extra: y as u64, error: 122, ..default };
+    }
+    for i in 0usize..x {
+        exe[i] = if a.len() == 0 { c[start + i] } else { a[i] };
+    }
+    if c.len() > 0 {
+        for i in 0usize..c.len() { line[i] = c[i]; }
+    }
+    else {
+        let off = if quote { 1usize } else { 0usize };
+        if quote {
+            line[0] = 34;
+            line[y - 1] = 34;
+        }
+        for i in 0usize..x { line[off + i] = a[i]; }
+    }
+    return pair(x as u64, y as u64);
+}
+
+pub fn section_key(s: Slice[u8], inout out: Vec[u8]) -> u32 can(Alloc) {
+    if s.len() == 0 { return 0; }
+    var start = 0usize;
+    while start < s.len() && s[start] == 92 { start += 1; }
+    if start == s.len() { return ARG; }
+    let t = s[start..];
+    let global = t.len() >= 7 && slice_eq_ascii_ci(t[..7], "global\\");
+    let local = t.len() >= 6 && slice_eq_ascii_ci(t[..6], "local\\");
+    if (global && t.len() == 7) || (local && t.len() == 6) { return ARG; }
+    if !global && !local { try out.extend_from_slice("local\\") else |e| return OOM; }
+    for i in 0usize..t.len() {
+        let b = t[i];
+        if b == 0 { return ARG; }
+        try out.push(if b >= 65 && b <= 90 { b + 32 } else { b }) else |e| return OOM;
+    }
+    return 0;
+}
+
+pub linear struct Extent { pub id: u64, pub offset: u64, pub data: Vec[u8] }
+
+impl Extent {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Extent { id: _, offset: _, data } = move self;
+        (move data).dispose();
+    }
+}
+
+pub fn grow(inout v: Vec[u8], size: usize) -> bool can(Alloc) {
+    if size <= v.len() {
+        v.truncate(size);
+        return true;
+    }
+    try v.reserve(size - v.len()) else |e| return false;
+    while v.len() < size { try v.push(0) else |e| return false; }
+    return true;
+}
+
+pub fn word(out: MutSlice[u8], i: usize, v: u64, n: usize) {
+    for j in 0usize..n { out[i + j] = (v >> ((j * 8) as u32)) as u8; }
+}
+
+pub fn win_path(src: Slice[u8], native: bool, leaf: bool, out: MutSlice[u8]) -> WpsResult {
+    let drive = src.len() >= 2 && src[1] == 58;
+    if native && drive && src[0] != 67 { return fail(50); }
+    var start = 0usize;
+    if leaf {
+        for j in 0usize..src.len() {
+            if src[j] == 47 || src[j] == 92 { start = j + 1; }
+        }
+    }
+    else if drive { start = 2; }
+    let slash = !leaf && !drive && (src.len() == 0 || (src[0] != 47 && src[0] != 92));
+    let dev = "\\Device\\HarddiskVolume1";
+    var prefix = if native { dev.len() } else { 2usize };
+    if leaf { prefix = 0; }
+    let n = prefix + (if slash { 1usize } else { 0usize }) + src.len() - start;
+    if out.len() <= n {
+        return WpsResult { value: (n + 1) as u64, error: 122, ..default };
+    }
+    if !leaf {
+        if native {
+            for i in 0usize..dev.len() { out[i] = dev[i]; }
+        } else {
+            out[0] = if drive { src[0] } else { 67u8 };
+            out[1] = 58;
+        }
+    }
+    if slash {
+        out[prefix] = 92;
+        prefix += 1;
+    }
+    for i in start..src.len() {
+        out[prefix + i - start] = if src[i] == 47 { 92u8 } else { src[i] };
+    }
+    out[n] = 0;
+    return pair(n as u64, 0);
+}

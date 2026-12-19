@@ -2,16 +2,61 @@
 //! binding, disjoint 2 MiB-aligned VA slices inside the shared CR3, per-process
 //! Win32 handle tables with inheritance and cross-process `DuplicateHandle`,
 //! and zero-copy shared-CR3 IPC (anonymous/named pipes and shared sections).
-#![forbid(unsafe_code)]
+use crate::derpl_ffi::process_sync::*;
+#[cfg(test)]
+use alloc::vec;
 
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+// Each independently owned table has its own process in the shared session.
+#[derive(Default)]
+pub(crate) struct EngineProcess(u32);
+
+impl EngineProcess {
+    pub(crate) const fn new() -> Self {
+        Self(0)
+    }
+
+    pub(crate) fn start(&mut self) -> Result<u32, u32> {
+        self.start_child(0)
+    }
+    fn start_child(&mut self, parent: u32) -> Result<u32, u32> {
+        if self.0 == 0 {
+            static NEXT: AtomicU32 = AtomicU32::new(0x8000_0000);
+            loop {
+                let pid = NEXT.fetch_add(1, Ordering::Relaxed);
+                let r = wps_process_create(pid, parent, false);
+                match r.error {
+                    0 => {
+                        self.0 = pid;
+                        break;
+                    }
+                    87 => continue,
+                    e => return Err(e),
+                }
+            }
+        }
+        Ok(self.0)
+    }
+    pub(crate) fn pid(&self) -> u32 {
+        self.0
+    }
+}
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            wps_process_exit(self.0, 0);
+            let result = wps_reap(self.0);
+            debug_assert_eq!(result.error, 0);
+        }
+    }
+}
+
+pub(crate) fn unique_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 48);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Maximum concurrent Win64 processes hosted inside the shared CR3.
 pub const MAX_PROCESSES: usize = 64;
@@ -93,10 +138,7 @@ const _: () = {
     assert!(DEFAULT_VA_SLICE_BASE >= OWNED_WINDOW_START);
     assert!(DEFAULT_VA_SLICE_BASE % VA_SLICE_ALIGN == 0);
     assert!(DEFAULT_VA_SLICE_SIZE % VA_SLICE_ALIGN == 0);
-    assert!(
-        DEFAULT_VA_SLICE_BASE + (MAX_PROCESSES as u64) * DEFAULT_VA_SLICE_SIZE
-            == OWNED_WINDOW_END
-    );
+    assert!(DEFAULT_VA_SLICE_BASE + (MAX_PROCESSES as u64) * DEFAULT_VA_SLICE_SIZE == OWNED_WINDOW_END);
     assert!(OWNED_WINDOW_END <= MAX_USER_VA);
 };
 
@@ -144,11 +186,7 @@ impl ProcessId {
     /// Reconstructs a `ProcessId` from a raw `u32`, rejecting malformed values.
     #[inline]
     pub const fn from_raw(raw: u32) -> Option<Self> {
-        if raw == 0 || (raw & 0x3) != 0 || (raw >> 8) < MIN_PID_GENERATION {
-            None
-        } else {
-            Some(Self(raw))
-        }
+        if raw == 0 || (raw & 0x3) != 0 || (raw >> 8) < MIN_PID_GENERATION { None } else { Some(Self(raw)) }
     }
 
     /// Raw Win32 `DWORD` PID value.
@@ -177,9 +215,7 @@ struct CpuPidCell {
 
 impl CpuPidCell {
     const fn new() -> Self {
-        Self {
-            pid: AtomicU32::new(0),
-        }
+        Self { pid: AtomicU32::new(0) }
     }
 }
 
@@ -200,9 +236,7 @@ impl Default for PerCpuCurrentPid {
 
 impl PerCpuCurrentPid {
     pub const fn new() -> Self {
-        Self {
-            cells: [const { CpuPidCell::new() }; MAX_CPUS],
-        }
+        Self { cells: [const { CpuPidCell::new() }; MAX_CPUS] }
     }
 
     #[inline]
@@ -331,12 +365,7 @@ struct VaSliceSlot {
 
 impl VaSliceSlot {
     const fn new() -> Self {
-        Self {
-            in_use: false,
-            ever_used: false,
-            generation: 0,
-            released_at_tlb_epoch: 0,
-        }
+        Self { in_use: false, ever_used: false, generation: 0, released_at_tlb_epoch: 0 }
     }
 }
 
@@ -377,10 +406,7 @@ impl VaSlicePool {
 
     /// Creates a pool over a custom 2 MiB-aligned `[base, base + 64 * slice_size)` window.
     pub fn with_range(base: u64, slice_size: u64) -> Option<Self> {
-        if slice_size == 0
-            || (base % VA_SLICE_ALIGN) != 0
-            || (slice_size % VA_SLICE_ALIGN) != 0
-        {
+        if slice_size == 0 || (base % VA_SLICE_ALIGN) != 0 || (slice_size % VA_SLICE_ALIGN) != 0 {
             return None;
         }
         let total = slice_size.checked_mul(MAX_PROCESSES as u64)?;
@@ -692,11 +718,10 @@ pub struct DuplicateHandleResult {
     pub refcount_delta: i32,
 }
 
-/// Per-process Win32 handle table with O(1) allocation/lookup and exact-number
-/// handle inheritance for `CreateProcess(..., bInheritHandles = TRUE)`.
+/// Entries remain addressable by reference while the session assigns handles.
 pub struct ProcessHandleTable {
     entries: Vec<Option<HandleEntry>>,
-    free_slots: Vec<usize>,
+    process: EngineProcess,
     live_count: usize,
 }
 
@@ -708,11 +733,7 @@ impl Default for ProcessHandleTable {
 
 impl ProcessHandleTable {
     pub const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            free_slots: Vec::new(),
-            live_count: 0,
-        }
+        Self { entries: Vec::new(), process: EngineProcess::new(), live_count: 0 }
     }
 
     #[inline]
@@ -748,7 +769,6 @@ impl ProcessHandleTable {
         self.live_count == 0
     }
 
-    /// Allocates a handle in O(1) time.
     pub fn insert(
         &mut self,
         object_id: KernelObjectId,
@@ -759,25 +779,25 @@ impl ProcessHandleTable {
         if self.live_count >= MAX_HANDLES_PER_PROCESS {
             return Err(ProcessError::HandleTableFull);
         }
-        let entry = HandleEntry {
-            object_id,
-            kind,
-            rights,
-            flags: HandleFlags(flags.0 & HandleFlags::VALID_MASK),
-        };
-        let slot = if let Some(reused) = self.free_slots.pop() {
-            self.entries[reused] = Some(entry);
-            reused
-        } else {
-            let next = self.entries.len();
-            if next >= MAX_HANDLES_PER_PROCESS {
-                return Err(ProcessError::HandleTableFull);
-            }
-            self.entries.push(Some(entry));
-            next
-        };
+        let entry =
+            HandleEntry { object_id, kind, rights, flags: HandleFlags(flags.0 & HandleFlags::VALID_MASK) };
+        let pid = self.process.start().map_err(|_| ProcessError::HandleTableFull)?;
+        let r = wps_handle_insert(pid, object_id.0, pid, rights.0, flags.0);
+        self.record(r, entry)
+    }
+    fn record(&mut self, r: WpsResult, entry: HandleEntry) -> Result<u64, ProcessError> {
+        match r.error {
+            0 => (),
+            5 => return Err(ProcessError::HandleProtected),
+            _ => return Err(ProcessError::HandleTableFull),
+        }
+        let slot = Self::handle_to_slot(r.value).ok_or(ProcessError::InvalidHandle)?;
+        if self.entries.len() <= slot {
+            self.entries.resize(slot + 1, None);
+        }
+        self.entries[slot] = Some(entry);
         self.live_count += 1;
-        Self::slot_to_handle(slot).ok_or(ProcessError::HandleTableFull)
+        Ok(r.value)
     }
 
     /// O(1) handle lookup.
@@ -807,40 +827,47 @@ impl ProcessHandleTable {
         mask: HandleFlags,
         flags: HandleFlags,
     ) -> Result<(), ProcessError> {
+        let pid = self.process.pid();
         let entry = self.get_mut(handle).ok_or(ProcessError::InvalidHandle)?;
-        let m = mask.0 & HandleFlags::VALID_MASK;
-        let f = flags.0 & HandleFlags::VALID_MASK;
-        entry.flags = HandleFlags((entry.flags.0 & !m) | (f & m));
+        let r = wps_handle_flags(pid, handle, 3, (entry.flags.0 & !mask.0) | (flags.0 & mask.0));
+        if r.error != 0 {
+            return Err(ProcessError::InvalidHandle);
+        }
+        entry.flags = HandleFlags(r.value as u32);
         Ok(())
     }
 
-    /// Implements `CloseHandle`, enforcing `HANDLE_FLAG_PROTECT_FROM_CLOSE`.
     pub fn close(&mut self, handle: u64) -> Result<HandleEntry, ProcessError> {
-        if is_pseudo_handle(handle) {
-            return Err(ProcessError::InvalidHandle);
+        let flags = self.get_flags(handle).ok_or(ProcessError::InvalidHandle)?;
+        let pid = self.process.pid();
+        wps_handle_flags(pid, handle, 3, flags.0);
+        match wps_close(pid, handle).error {
+            0 => self.forget(handle),
+            5 => Err(ProcessError::HandleProtected),
+            _ => Err(ProcessError::InvalidHandle),
         }
+    }
+    fn forget(&mut self, handle: u64) -> Result<HandleEntry, ProcessError> {
         let slot = Self::handle_to_slot(handle).ok_or(ProcessError::InvalidHandle)?;
-        let cell = self.entries.get_mut(slot).ok_or(ProcessError::InvalidHandle)?;
-        let Some(existing) = cell.as_ref() else {
-            return Err(ProcessError::InvalidHandle);
-        };
-        if existing.flags.is_protected_from_close() {
-            return Err(ProcessError::HandleProtected);
-        }
-        let removed = cell.take().ok_or(ProcessError::InvalidHandle)?;
-        self.free_slots.push(slot);
+        let entry = self.entries[slot].take().ok_or(ProcessError::InvalidHandle)?;
         self.live_count -= 1;
-        Ok(removed)
+        Ok(entry)
     }
 
     /// Force-closes all handles during process teardown (ignoring `PROTECT_FROM_CLOSE`),
     /// returning every `(KernelObjectId, ObjectKind)` whose refcount must be decremented.
     pub fn close_all_force(&mut self) -> Vec<(KernelObjectId, ObjectKind)> {
+        let pid = self.process.pid();
+        if pid != 0 && wps_process_state(pid).flags == 0 {
+            for (h, _) in self.iter() {
+                wps_handle_flags(pid, h, 2, 0);
+                wps_close(pid, h);
+            }
+        }
         let mut closed = Vec::with_capacity(self.live_count);
         for entry in self.entries.drain(..).flatten() {
             closed.push((entry.object_id, entry.kind));
         }
-        self.free_slots.clear();
         self.live_count = 0;
         closed
     }
@@ -856,49 +883,26 @@ impl ProcessHandleTable {
         &self,
         child: &mut ProcessHandleTable,
     ) -> Result<Vec<(KernelObjectId, ObjectKind)>, ProcessError> {
-        let mut to_copy: Vec<(usize, HandleEntry)> = Vec::new();
-        let mut max_slot = 0usize;
-        for (slot, maybe) in self.entries.iter().enumerate() {
-            if let Some(entry) = maybe {
-                if entry.flags.is_inheritable() {
-                    if child.entries.get(slot).is_some_and(Option::is_some) {
-                        return Err(ProcessError::HandleCollision);
-                    }
-                    max_slot = max_slot.max(slot);
-                    to_copy.push((slot, *entry));
-                }
-            }
-        }
-        if to_copy.is_empty() {
+        if self.is_empty() {
             return Ok(Vec::new());
         }
-        if child.live_count + to_copy.len() > MAX_HANDLES_PER_PROCESS
-            || max_slot >= MAX_HANDLES_PER_PROCESS
-        {
-            return Err(ProcessError::HandleTableFull);
+        let pid = self.process.pid();
+        let target = child.process.start().map_err(|_| ProcessError::HandleTableFull)?;
+        for (h, entry) in self.iter() {
+            wps_handle_flags(pid, h, 3, entry.flags.0);
         }
-
-        let needed_len = max_slot + 1;
-        if child.entries.len() < needed_len {
-            let old_len = child.entries.len();
-            child.entries.resize(needed_len, None);
-            for gap in old_len..needed_len {
-                child.free_slots.push(gap);
-            }
+        let r = wps_inherit(pid, target, false, &[]);
+        match r.error {
+            183 => return Err(ProcessError::HandleCollision),
+            0 => (),
+            _ => return Err(ProcessError::HandleTableFull),
         }
-
-        let mut inherited_objects = Vec::with_capacity(to_copy.len());
-        for (slot, entry) in to_copy {
-            child.entries[slot] = Some(entry);
-            child.live_count += 1;
-            inherited_objects.push((entry.object_id, entry.kind));
+        let mut inherited = Vec::with_capacity(r.value as usize);
+        for (h, entry) in self.iter().filter(|(_, e)| e.flags.is_inheritable()) {
+            child.record(WpsResult { value: h, ..Default::default() }, *entry)?;
+            inherited.push((entry.object_id, entry.kind));
         }
-        // Remove newly occupied slots from `child.free_slots`.
-        child
-            .free_slots
-            .retain(|&slot| child.entries.get(slot).is_some_and(Option::is_none));
-
-        Ok(inherited_objects)
+        Ok(inherited)
     }
 
     /// Iterates over all `(handle_value, &HandleEntry)` pairs currently open.
@@ -925,45 +929,7 @@ impl ProcessHandleTable {
         options: u32,
         current_tid: Option<u64>,
     ) -> Result<DuplicateHandleResult, ProcessError> {
-        let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
-        let same_access = (options & DUPLICATE_SAME_ACCESS) != 0;
-
-        let (src_entry, is_pseudo) =
-            resolve_source_entry(src, src_pid, src_handle, current_tid)?;
-
-        if close_source && !is_pseudo && src_entry.flags.is_protected_from_close() {
-            return Err(ProcessError::HandleProtected);
-        }
-
-        let new_rights = if same_access {
-            src_entry.rights
-        } else {
-            desired_access
-        };
-        let new_flags = if inherit {
-            HandleFlags::INHERIT
-        } else {
-            HandleFlags::NONE
-        };
-
-        let new_handle = dst.insert(src_entry.object_id, src_entry.kind, new_rights, new_flags)?;
-
-        let closed_source = if close_source && !is_pseudo {
-            let _ = src.close(src_handle)?;
-            true
-        } else {
-            false
-        };
-
-        Ok(DuplicateHandleResult {
-            handle: new_handle,
-            object_id: src_entry.object_id,
-            kind: src_entry.kind,
-            rights: new_rights,
-            flags: new_flags,
-            closed_source,
-            refcount_delta: if closed_source { 0 } else { 1 },
-        })
+        src.duplicate_to(Some(dst), src_pid, src_handle, desired_access, inherit, options, current_tid)
     }
 
     /// Duplicates a handle within the same process handle table.
@@ -976,44 +942,59 @@ impl ProcessHandleTable {
         options: u32,
         current_tid: Option<u64>,
     ) -> Result<DuplicateHandleResult, ProcessError> {
-        let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
-        let same_access = (options & DUPLICATE_SAME_ACCESS) != 0;
-
-        let (src_entry, is_pseudo) =
-            resolve_source_entry(self, owner_pid, src_handle, current_tid)?;
-
-        if close_source && !is_pseudo && src_entry.flags.is_protected_from_close() {
-            return Err(ProcessError::HandleProtected);
+        self.duplicate_to(None, owner_pid, src_handle, desired_access, inherit, options, current_tid)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn duplicate_to(
+        &mut self,
+        dst: Option<&mut Self>,
+        owner: ProcessId,
+        h: u64,
+        desired: HandleRights,
+        inherit: bool,
+        options: u32,
+        tid: Option<u64>,
+    ) -> Result<DuplicateHandleResult, ProcessError> {
+        let (mut entry, pseudo) = resolve_source_entry(self, owner, h, tid)?;
+        let closed_source = !pseudo && options & DUPLICATE_CLOSE_SOURCE != 0;
+        let pid = self.process.pid();
+        if !pseudo {
+            wps_handle_flags(pid, h, 3, entry.flags.0);
         }
-
-        let new_rights = if same_access {
-            src_entry.rights
+        entry.flags = HandleFlags(inherit as u32);
+        if options & DUPLICATE_SAME_ACCESS == 0 {
+            entry.rights = desired;
+        }
+        let target = dst.unwrap_or(&mut *self);
+        if target.len() >= MAX_HANDLES_PER_PROCESS {
+            return Err(ProcessError::HandleTableFull);
+        }
+        let handle = if pseudo {
+            target.insert(entry.object_id, entry.kind, entry.rights, entry.flags)?
         } else {
-            desired_access
+            let target_pid = target.process.start().map_err(|_| ProcessError::HandleTableFull)?;
+            let r = wps_duplicate(
+                pid,
+                h,
+                target_pid,
+                0,
+                entry.rights.0,
+                inherit,
+                options & DUPLICATE_CLOSE_SOURCE,
+            );
+            target.record(r, entry)?
         };
-        let new_flags = if inherit {
-            HandleFlags::INHERIT
-        } else {
-            HandleFlags::NONE
-        };
-
-        let new_handle = self.insert(src_entry.object_id, src_entry.kind, new_rights, new_flags)?;
-
-        let closed_source = if close_source && !is_pseudo {
-            let _ = self.close(src_handle)?;
-            true
-        } else {
-            false
-        };
-
+        if closed_source {
+            self.forget(h)?;
+        }
         Ok(DuplicateHandleResult {
-            handle: new_handle,
-            object_id: src_entry.object_id,
-            kind: src_entry.kind,
-            rights: new_rights,
-            flags: new_flags,
+            handle,
+            object_id: entry.object_id,
+            kind: entry.kind,
+            rights: entry.rights,
+            flags: entry.flags,
             closed_source,
-            refcount_delta: if closed_source { 0 } else { 1 },
+            refcount_delta: i32::from(!closed_source),
         })
     }
 }
@@ -1065,22 +1046,14 @@ pub struct StdHandles {
 
 impl Default for StdHandles {
     fn default() -> Self {
-        Self {
-            stdin: INVALID_HANDLE_VALUE,
-            stdout: INVALID_HANDLE_VALUE,
-            stderr: INVALID_HANDLE_VALUE,
-        }
+        Self { stdin: INVALID_HANDLE_VALUE, stdout: INVALID_HANDLE_VALUE, stderr: INVALID_HANDLE_VALUE }
     }
 }
 
 impl StdHandles {
     #[inline]
     pub const fn new(stdin: u64, stdout: u64, stderr: u64) -> Self {
-        Self {
-            stdin,
-            stdout,
-            stderr,
-        }
+        Self { stdin, stdout, stderr }
     }
 
     #[inline]
@@ -1129,9 +1102,6 @@ pub struct ProcessRecord {
     /// Bitmask of CPUs currently executing at least one thread of THIS process.
     pub cpu_mask: AtomicU64,
     cpu_thread_counts: [AtomicU32; MAX_CPUS],
-    /// Sticky bitmask of CPUs that have executed this process since the last
-    /// full TLB invalidation (for sound `Shootdown::flush_masked` calls).
-    tlb_resident_mask: AtomicU64,
     pub image_path: String,
     pub command_line: String,
     pub cwd: String,
@@ -1151,7 +1121,6 @@ impl ProcessRecord {
             va_slice,
             cpu_mask: AtomicU64::new(0),
             cpu_thread_counts: [const { AtomicU32::new(0) }; MAX_CPUS],
-            tlb_resident_mask: AtomicU64::new(0),
             image_path: spec.image_path,
             command_line: spec.command_line,
             cwd: spec.cwd,
@@ -1187,6 +1156,9 @@ impl ProcessRecord {
         if !self.is_running() {
             return Err(ProcessError::AlreadyExited);
         }
+        if wps_process_exit(self.handles.process.pid(), code).error != 0 {
+            return Err(ProcessError::AlreadyExited);
+        }
         self.state = ProcessState::Exited(code);
         let next = self.exit_generation.fetch_add(1, Ordering::AcqRel) + 1;
         Ok(next)
@@ -1204,7 +1176,7 @@ impl ProcessRecord {
         let bit = 1u64 << cpu;
         self.cpu_thread_counts[cpu].fetch_add(1, Ordering::SeqCst);
         let prev = self.cpu_mask.fetch_or(bit, Ordering::SeqCst);
-        self.tlb_resident_mask.fetch_or(bit, Ordering::SeqCst);
+        wps_cpu(self.handles.process.pid(), cpu as u32, 1);
         (prev & bit) == 0
     }
 
@@ -1223,13 +1195,11 @@ impl ProcessRecord {
             if cur == 0 {
                 return false;
             }
-            if counter
-                .compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
+            if counter.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                 break cur;
             }
         };
+        wps_cpu(self.handles.process.pid(), cpu as u32, 2);
         if prev_count != 1 {
             return false;
         }
@@ -1246,9 +1216,7 @@ impl ProcessRecord {
     /// Returns the number of active threads of this process currently on `cpu`.
     #[inline]
     pub fn active_threads_on_cpu(&self, cpu: usize) -> u32 {
-        self.cpu_thread_counts
-            .get(cpu)
-            .map_or(0, |c| c.load(Ordering::Acquire))
+        self.cpu_thread_counts.get(cpu).map_or(0, |c| c.load(Ordering::Acquire))
     }
 
     /// Exact mask of CPUs currently running threads of this process.
@@ -1268,63 +1236,32 @@ impl ProcessRecord {
     /// slice/frame reuse unless per-slice isolation is enforced.
     #[inline]
     pub fn shootdown_mask(&self) -> u64 {
-        self.cpu_mask.load(Ordering::SeqCst) | self.tlb_resident_mask.load(Ordering::SeqCst)
+        let r = wps_cpu(self.handles.process.pid(), 0, 0);
+        self.active_cpu_mask() | r.extra
     }
 
-    /// Records that `cpu` performed a local TLB flush while no thread of this
-    /// process is active on `cpu`, allowing `cpu` to be dropped from
-    /// `shootdown_mask()`.
     pub fn note_cpu_tlb_flushed(&self, cpu: usize) {
-        if cpu >= MAX_CPUS {
-            return;
-        }
-        if self.cpu_thread_counts[cpu].load(Ordering::SeqCst) == 0 {
-            let bit = 1u64 << cpu;
-            self.tlb_resident_mask.fetch_and(!bit, Ordering::SeqCst);
-            if self.cpu_thread_counts[cpu].load(Ordering::SeqCst) > 0 {
-                self.tlb_resident_mask.fetch_or(bit, Ordering::SeqCst);
-            }
+        if cpu < MAX_CPUS {
+            wps_cpu(self.handles.process.pid(), cpu as u32, 3);
         }
     }
-
-    /// Clears bits in `tlb_resident_mask` that were flushed by `flushed_mask`
-    /// and are not currently active in `cpu_mask`, without clobbering any CPU
-    /// that concurrently entered this process during the shootdown.
-    pub fn reset_tlb_resident_to_active(&self, flushed_mask: u64) {
-        loop {
-            let cur = self.tlb_resident_mask.load(Ordering::SeqCst);
-            let active = self.cpu_mask.load(Ordering::SeqCst);
-            let next = (cur & !flushed_mask) | active;
-            if self
-                .tlb_resident_mask
-                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                break;
-            }
+    pub fn reset_tlb_resident_to_active(&self, mut flushed_mask: u64) {
+        while flushed_mask != 0 {
+            self.note_cpu_tlb_flushed(flushed_mask.trailing_zeros() as usize);
+            flushed_mask &= flushed_mask - 1;
         }
-        // Dekker re-check so any CPU that entered right before the CAS stays set.
-        let active_after = self.cpu_mask.load(Ordering::SeqCst);
-        self.tlb_resident_mask.fetch_or(active_after, Ordering::SeqCst);
     }
 
     /// ASCII case-insensitive environment variable lookup (Windows semantics).
     pub fn env_get(&self, key: &str) -> Option<&str> {
-        self.environment
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.as_str())
+        self.environment.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
     }
 
     /// ASCII case-insensitive environment variable insert/update.
     pub fn env_set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
-        if let Some((_, v)) = self
-            .environment
-            .iter_mut()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-        {
+        if let Some((_, v)) = self.environment.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
             *v = value;
         } else {
             self.environment.push((key, value));
@@ -1333,11 +1270,7 @@ impl ProcessRecord {
 
     /// ASCII case-insensitive environment variable removal.
     pub fn env_remove(&mut self, key: &str) -> bool {
-        if let Some(pos) = self
-            .environment
-            .iter()
-            .position(|(k, _)| k.eq_ignore_ascii_case(key))
-        {
+        if let Some(pos) = self.environment.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
             self.environment.swap_remove(pos);
             true
         } else {
@@ -1411,18 +1344,12 @@ pub struct ProcessSlot {
 
 impl ProcessSlot {
     const fn new() -> Self {
-        Self {
-            generation: MIN_PID_GENERATION - 1,
-            record: None,
-        }
+        Self { generation: MIN_PID_GENERATION - 1, record: None }
     }
 
     fn next_generation(&mut self) -> u32 {
-        let next = if self.generation >= MAX_PID_GENERATION {
-            MIN_PID_GENERATION
-        } else {
-            self.generation + 1
-        };
+        let next =
+            if self.generation >= MAX_PID_GENERATION { MIN_PID_GENERATION } else { self.generation + 1 };
         self.generation = next;
         next
     }
@@ -1448,12 +1375,7 @@ impl ProcessTable {
     }
 
     pub const fn with_va_pool(va_pool: VaSlicePool) -> Self {
-        Self {
-            slots: [const { ProcessSlot::new() }; MAX_PROCESSES],
-            va_pool,
-            live_count: 0,
-            next_scan: 0,
-        }
+        Self { slots: [const { ProcessSlot::new() }; MAX_PROCESSES], va_pool, live_count: 0, next_scan: 0 }
     }
 
     #[inline]
@@ -1462,11 +1384,7 @@ impl ProcessTable {
     }
 
     pub fn running_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter_map(|s| s.record.as_deref())
-            .filter(|r| r.is_running())
-            .count()
+        self.slots.iter().filter_map(|s| s.record.as_deref()).filter(|r| r.is_running()).count()
     }
 
     #[inline]
@@ -1489,63 +1407,41 @@ impl ProcessTable {
             return Err(ProcessError::ProcessTableFull);
         }
 
-        // Validate parent before allocating any resources.
-        if let Some(parent_pid) = spec.parent_pid {
-            if self.get(parent_pid).is_none() {
-                return Err(ProcessError::InvalidPid);
-            }
-        }
+        let parent = spec
+            .parent_pid
+            .map(|pid| self.get(pid).map(|p| p.handles.process.pid()).ok_or(ProcessError::InvalidPid))
+            .transpose()?
+            .unwrap_or(0);
+        let idx = (0..MAX_PROCESSES)
+            .map(|offset| (self.next_scan + offset) % MAX_PROCESSES)
+            .find(|&i| self.slots[i].record.is_none())
+            .ok_or(ProcessError::ProcessTableFull)?;
+        let va_slice = self.va_pool.allocate().ok_or(ProcessError::VaSpaceExhausted)?;
 
-        let mut free_idx = None;
-        for offset in 0..MAX_PROCESSES {
-            let idx = (self.next_scan + offset) % MAX_PROCESSES;
-            if self.slots[idx].record.is_none() {
-                free_idx = Some(idx);
-                break;
-            }
-        }
-        let idx = free_idx.ok_or(ProcessError::ProcessTableFull)?;
-
-        let va_slice = self
-            .va_pool
-            .allocate()
-            .ok_or(ProcessError::VaSpaceExhausted)?;
-
-        let inherit_handles = spec.inherit_handles;
-        let parent_pid = spec.parent_pid;
+        let inherit_from = spec.parent_pid.filter(|_| spec.inherit_handles);
         let generation = self.slots[idx].next_generation();
         let pid = ProcessId::from_parts(idx, generation);
         let mut record = Box::new(ProcessRecord::new(pid, va_slice, spec));
-
-        let inherited_objects = if inherit_handles {
-            if let Some(ppid) = parent_pid {
-                let Some(parent) = self.get(ppid) else {
-                    let _ = self.va_pool.release(va_slice);
-                    return Err(ProcessError::InvalidPid);
-                };
-                match parent.handles.inherit_into(&mut record.handles) {
-                    Ok(objs) => objs,
-                    Err(err) => {
-                        let _ = self.va_pool.release(va_slice);
-                        return Err(err);
-                    }
+        let inherited_objects = record
+            .handles
+            .process
+            .start_child(parent)
+            .map_err(|e| if e == 5 { ProcessError::InvalidPid } else { ProcessError::ProcessTableFull })
+            .and_then(|_| match inherit_from {
+                Some(id) => {
+                    self.get(id).ok_or(ProcessError::InvalidPid)?.handles.inherit_into(&mut record.handles)
                 }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+                None => Ok(Vec::new()),
+            })
+            .inspect_err(|_| {
+                let _ = self.va_pool.release(va_slice);
+            })?;
 
         self.slots[idx].record = Some(record);
         self.live_count += 1;
         self.next_scan = (idx + 1) % MAX_PROCESSES;
 
-        Ok(SpawnOutcome {
-            pid,
-            va_slice,
-            inherited_objects,
-        })
+        Ok(SpawnOutcome { pid, va_slice, inherited_objects })
     }
 
     /// O(1) lookup by generation-tagged `ProcessId`.
@@ -1582,16 +1478,17 @@ impl ProcessTable {
         let proc_rec = self.get_mut(pid).ok_or(ProcessError::InvalidPid)?;
         let exit_generation = proc_rec.mark_exited(exit_code)?;
         let closed_objects = proc_rec.handles.close_all_force();
-        Ok(ProcessExitOutcome {
-            exit_generation,
-            closed_objects,
-        })
+        Ok(ProcessExitOutcome { exit_generation, closed_objects })
     }
 
     /// Implements `GetExitCodeProcess` (`STILL_ACTIVE` while running).
     pub fn get_exit_code(&self, pid: ProcessId) -> Result<u32, ProcessError> {
         let proc_rec = self.get(pid).ok_or(ProcessError::InvalidPid)?;
-        Ok(proc_rec.exit_code())
+        let r = wps_exit_code(proc_rec.handles.process.pid(), CURRENT_PROCESS_HANDLE, 0);
+        if r.error != 0 {
+            return Err(ProcessError::InvalidPid);
+        }
+        Ok(r.value as u32)
     }
 
     /// Reaps an exited process, releasing its slot, `VaSlice`, and open handles.
@@ -1617,12 +1514,7 @@ impl ProcessTable {
         let _ = self.va_pool.release(va_slice);
         let closed_objects = record.handles.close_all_force();
 
-        Ok(ReapedProcess {
-            pid,
-            exit_code,
-            va_slice,
-            closed_objects,
-        })
+        Ok(ReapedProcess { pid, exit_code, va_slice, closed_objects })
     }
 
     /// Implements cross-process and intra-process Win32 `DuplicateHandle`.
@@ -1638,15 +1530,7 @@ impl ProcessTable {
         inherit: bool,
         options: u32,
     ) -> Result<DuplicateHandleResult, ProcessError> {
-        self.duplicate_handle_for_thread(
-            src_pid,
-            src_handle,
-            dst_pid,
-            desired_access,
-            inherit,
-            options,
-            None,
-        )
+        self.duplicate_handle_for_thread(src_pid, src_handle, dst_pid, desired_access, inherit, options, None)
     }
 
     /// Variant of `duplicate_handle` supplying the caller's thread ID so
@@ -1674,57 +1558,22 @@ impl ProcessTable {
             );
         }
 
-        // Validate both endpoints exist before mutating either table.
-        let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
-        let same_access = (options & DUPLICATE_SAME_ACCESS) != 0;
-
-        let (src_entry, is_pseudo) = {
-            let src_proc = self.get(src_pid).ok_or(ProcessError::InvalidPid)?;
-            resolve_source_entry(&src_proc.handles, src_pid, src_handle, current_tid)?
-        };
-        if self.get(dst_pid).is_none() {
-            return Err(ProcessError::InvalidPid);
-        }
-
-        if close_source && !is_pseudo && src_entry.flags.is_protected_from_close() {
-            return Err(ProcessError::HandleProtected);
-        }
-
-        let new_rights = if same_access {
-            src_entry.rights
-        } else {
-            desired_access
-        };
-        let new_flags = if inherit {
-            HandleFlags::INHERIT
-        } else {
-            HandleFlags::NONE
-        };
-
-        let new_handle = {
-            let dst_proc = self.get_mut(dst_pid).ok_or(ProcessError::InvalidPid)?;
-            dst_proc
-                .handles
-                .insert(src_entry.object_id, src_entry.kind, new_rights, new_flags)?
-        };
-
-        let closed_source = if close_source && !is_pseudo {
-            let src_proc = self.get_mut(src_pid).ok_or(ProcessError::InvalidPid)?;
-            let _ = src_proc.handles.close(src_handle)?;
-            true
-        } else {
-            false
-        };
-
-        Ok(DuplicateHandleResult {
-            handle: new_handle,
-            object_id: src_entry.object_id,
-            kind: src_entry.kind,
-            rights: new_rights,
-            flags: new_flags,
-            closed_source,
-            refcount_delta: if closed_source { 0 } else { 1 },
-        })
+        let [src, dst] = self
+            .slots
+            .get_disjoint_mut([src_pid.slot_index(), dst_pid.slot_index()])
+            .map_err(|_| ProcessError::InvalidPid)?;
+        let src = src.record.as_mut().filter(|r| r.pid == src_pid).ok_or(ProcessError::InvalidPid)?;
+        let dst = dst.record.as_mut().filter(|r| r.pid == dst_pid).ok_or(ProcessError::InvalidPid)?;
+        ProcessHandleTable::duplicate_between(
+            &mut src.handles,
+            src_pid,
+            src_handle,
+            &mut dst.handles,
+            desired_access,
+            inherit,
+            options,
+            current_tid,
+        )
     }
 
     /// Iterates over all live (running or exited-unreaped) processes.
@@ -1742,155 +1591,68 @@ impl ProcessTable {
 // Zero-copy SASOS IPC: Anonymous & Named Pipes
 // ---------------------------------------------------------------------------
 
-/// Ring-buffer pipe channel with reader/writer reference counts.
 pub struct PipeChannel {
-    buf: Vec<u8>,
-    head: usize,
-    len: usize,
+    pipes: PipeTable,
+    pair: AnonymousPipePair,
+    capacity: usize,
     pub readers: u32,
     pub writers: u32,
     read_generation: u64,
     write_generation: u64,
 }
-
 impl PipeChannel {
-    /// Creates a new pipe ring buffer with `capacity` bytes and `readers = 1, writers = 1`.
     pub fn new(capacity: usize) -> Result<Self, PipeError> {
         Self::with_counts(capacity, 1, 1)
     }
-
-    /// Creates a pipe ring buffer with explicit initial `readers` and `writers` counts.
     pub fn with_counts(capacity: usize, readers: u32, writers: u32) -> Result<Self, PipeError> {
-        if capacity == 0 || capacity > MAX_PIPE_CAPACITY {
-            return Err(PipeError::InvalidCapacity);
-        }
-        Ok(Self {
-            buf: vec![0u8; capacity],
-            head: 0,
-            len: 0,
-            readers,
-            writers,
-            read_generation: 0,
-            write_generation: 0,
-        })
+        let mut pipes = PipeTable::new();
+        let pair = pipes.create_anonymous_pipe(Some(capacity))?;
+        Ok(Self { pipes, pair, capacity, readers, writers, read_generation: 0, write_generation: 0 })
     }
-
-    #[inline]
     pub fn capacity(&self) -> usize {
-        self.buf.len()
+        self.capacity
     }
-
-    #[inline]
     pub fn available(&self) -> usize {
-        self.len
+        self.pipes.available(self.pair.read_object).unwrap_or(0)
     }
-
-    #[inline]
     pub fn free_space(&self) -> usize {
-        self.buf.len() - self.len
+        self.capacity - self.available()
     }
-
-    #[inline]
     pub fn read_generation(&self) -> u64 {
         self.read_generation
     }
-
-    #[inline]
     pub fn write_generation(&self) -> u64 {
         self.write_generation
     }
-
-    #[inline]
     pub fn is_orphaned(&self) -> bool {
         self.readers == 0 && self.writers == 0
     }
-
-    /// Reads up to `dst.len()` bytes from the ring buffer.
-    ///
-    /// Returns:
-    /// - `Ok(n)` with bytes copied into `dst[..n]`
-    /// - `Err(PipeError::Eof)` when empty and `writers == 0`
-    /// - `Err(PipeError::WouldBlock)` when empty and `writers > 0`
     pub fn read(&mut self, dst: &mut [u8]) -> Result<usize, PipeError> {
-        if dst.is_empty() {
-            return if self.len == 0 && self.writers == 0 {
-                Err(PipeError::Eof)
-            } else {
-                Ok(0)
-            };
+        if self.writers == 0 && self.available() == 0 {
+            return Err(PipeError::Eof);
         }
-        if self.len == 0 {
-            return if self.writers == 0 {
-                Err(PipeError::Eof)
-            } else {
-                Err(PipeError::WouldBlock)
-            };
+        let n = self.pipes.read(self.pair.read_object, dst)?;
+        if n > 0 {
+            self.read_generation = self.read_generation.wrapping_add(1);
         }
-        let n = self.len.min(dst.len());
-        let cap = self.buf.len();
-        let first = n.min(cap - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        if n > first {
-            dst[first..n].copy_from_slice(&self.buf[..n - first]);
-        }
-        self.head = (self.head + n) % cap;
-        self.len -= n;
-        self.read_generation = self.read_generation.wrapping_add(1);
         Ok(n)
     }
-
-    /// Copies up to `dst.len()` buffered bytes without advancing the read cursor.
-    ///
-    /// Returns `Ok(n)` when data is buffered, `Err(PipeError::Eof)` when empty
-    /// with no writers, or `Err(PipeError::WouldBlock)` when empty with active writers.
     pub fn peek(&self, dst: &mut [u8]) -> Result<usize, PipeError> {
-        if self.len == 0 {
-            return if self.writers == 0 {
-                Err(PipeError::Eof)
-            } else {
-                Err(PipeError::WouldBlock)
-            };
+        if self.writers == 0 && self.available() == 0 {
+            return Err(PipeError::Eof);
         }
-        let n = self.len.min(dst.len());
-        let cap = self.buf.len();
-        let first = n.min(cap - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        if n > first {
-            dst[first..n].copy_from_slice(&self.buf[..n - first]);
-        }
-        Ok(n)
+        self.pipes.peek(self.pair.read_object, dst)
     }
-
-    /// Writes up to `src.len()` bytes into the ring buffer.
-    ///
-    /// Returns:
-    /// - `Err(PipeError::BrokenPipe)` when `readers == 0`
-    /// - `Err(PipeError::WouldBlock)` when buffer is full and `readers > 0`
-    /// - `Ok(n)` with bytes written
     pub fn write(&mut self, src: &[u8]) -> Result<usize, PipeError> {
         if self.readers == 0 {
             return Err(PipeError::BrokenPipe);
         }
-        if src.is_empty() {
-            return Ok(0);
+        let n = self.pipes.write(self.pair.write_object, src)?;
+        if n > 0 {
+            self.write_generation = self.write_generation.wrapping_add(1);
         }
-        let space = self.buf.len() - self.len;
-        if space == 0 {
-            return Err(PipeError::WouldBlock);
-        }
-        let n = space.min(src.len());
-        let cap = self.buf.len();
-        let tail = (self.head + self.len) % cap;
-        let first = n.min(cap - tail);
-        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
-        if n > first {
-            self.buf[..n - first].copy_from_slice(&src[first..n]);
-        }
-        self.len += n;
-        self.write_generation = self.write_generation.wrapping_add(1);
         Ok(n)
     }
-
     /// Increments the reader handle reference count.
     #[inline]
     pub fn add_reader(&mut self) {
@@ -1924,10 +1686,7 @@ pub fn normalize_pipe_name(raw: &str) -> Result<String, PipeError> {
     if raw.is_empty() || raw.bytes().any(|b| b == 0) {
         return Err(PipeError::InvalidName);
     }
-    let lower: String = raw
-        .chars()
-        .map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() })
-        .collect();
+    let lower: String = raw.chars().map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() }).collect();
     let suffix = lower
         .strip_prefix(r"\\.\pipe\")
         .or_else(|| lower.strip_prefix(r"\\?\pipe\"))
@@ -1970,114 +1729,79 @@ pub struct NamedPipeClientHandle {
     pub server_pid: ProcessId,
 }
 
-struct AnonymousPipe {
-    read_object: KernelObjectId,
-    write_object: KernelObjectId,
-    channel: PipeChannel,
+struct Endpoint {
+    instance: u64,
+    handles: Vec<u64>,
+    client: bool,
 }
-
-struct NamedPipeInstance {
-    canonical_name: String,
-    state: NamedPipeState,
-    server_pid: ProcessId,
-    client_pid: Option<ProcessId>,
-    server_object: KernelObjectId,
-    client_object: Option<KernelObjectId>,
-    server_refs: u32,
-    client_refs: u32,
-    server_to_client: PipeChannel,
-    client_to_server: PipeChannel,
+struct Instance {
+    server: Option<ProcessId>,
+    client: Option<ProcessId>,
 }
-
-struct NamedPipeGroup {
-    max_instances: u32,
-    instances: Vec<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PipeEndpoint {
-    AnonymousRead(u64),
-    AnonymousWrite(u64),
-    NamedServer(u64),
-    NamedClient(u64),
-}
-
-/// Registry for anonymous pipes and multi-instance Windows named pipes
-/// (`\\.\pipe\<name>`).
 pub struct PipeTable {
-    next_seq: u64,
-    next_pipe_id: u64,
-    anonymous: BTreeMap<u64, AnonymousPipe>,
-    named_instances: BTreeMap<u64, NamedPipeInstance>,
-    named_groups: BTreeMap<String, NamedPipeGroup>,
-    endpoints: BTreeMap<KernelObjectId, PipeEndpoint>,
+    process: EngineProcess,
+    endpoints: BTreeMap<KernelObjectId, Endpoint>,
+    instances: BTreeMap<u64, Instance>,
 }
-
 impl Default for PipeTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
+pub(crate) fn pipe_error(error: u32, read: bool) -> PipeError {
+    match error {
+        109 if read => PipeError::Eof,
+        109 => PipeError::BrokenPipe,
+        2 => PipeError::NotFound,
+        231 => PipeError::NoInstances,
+        123 => PipeError::InvalidName,
+        233 | 536 => PipeError::NotConnected,
+        997 | 996 => PipeError::WouldBlock,
+        8 => PipeError::LimitExceeded,
+        _ => PipeError::InvalidPipe,
+    }
+}
+fn capacity(n: Option<usize>) -> Result<u32, PipeError> {
+    match n.unwrap_or(DEFAULT_PIPE_CAPACITY) {
+        n @ 1..=MAX_PIPE_CAPACITY => Ok(n as u32),
+        _ => Err(PipeError::InvalidCapacity),
+    }
+}
 impl PipeTable {
     pub const fn new() -> Self {
-        Self {
-            next_seq: 1,
-            next_pipe_id: 1,
-            anonymous: BTreeMap::new(),
-            named_instances: BTreeMap::new(),
-            named_groups: BTreeMap::new(),
-            endpoints: BTreeMap::new(),
-        }
+        Self { process: EngineProcess::new(), endpoints: BTreeMap::new(), instances: BTreeMap::new() }
     }
-
-    fn alloc_object_id(&mut self) -> KernelObjectId {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        KernelObjectId::for_pipe(seq)
+    fn start(&mut self) -> Result<u32, PipeError> {
+        self.process.start().map_err(|e| pipe_error(e, false))
     }
-
-    fn alloc_pipe_id(&mut self) -> u64 {
-        let id = self.next_pipe_id;
-        self.next_pipe_id = self.next_pipe_id.wrapping_add(1).max(1);
+    fn endpoint(&mut self, instance: u64, h: u64, client: bool) -> KernelObjectId {
+        let id = KernelObjectId::for_pipe(unique_id());
+        self.endpoints.insert(id, Endpoint { instance, handles: alloc::vec![h], client });
         id
     }
-
-    /// Creates a unidirectional anonymous pipe (`CreatePipe`).
-    pub fn create_anonymous_pipe(
-        &mut self,
-        capacity: Option<usize>,
-    ) -> Result<AnonymousPipePair, PipeError> {
-        let cap = capacity.unwrap_or(DEFAULT_PIPE_CAPACITY);
-        let channel = PipeChannel::new(cap)?;
-        let pipe_id = self.alloc_pipe_id();
-        let read_object = self.alloc_object_id();
-        let write_object = self.alloc_object_id();
-
-        self.anonymous.insert(
-            pipe_id,
-            AnonymousPipe {
-                read_object,
-                write_object,
-                channel,
-            },
-        );
-        self.endpoints
-            .insert(read_object, PipeEndpoint::AnonymousRead(pipe_id));
-        self.endpoints
-            .insert(write_object, PipeEndpoint::AnonymousWrite(pipe_id));
-
+    pub(crate) fn binding(&self, id: KernelObjectId) -> Result<(u32, u64), PipeError> {
+        let e = self.endpoints.get(&id).ok_or(PipeError::InvalidPipe)?;
+        Ok((self.process.pid(), e.handles[0]))
+    }
+    pub fn create_anonymous_pipe(&mut self, size: Option<usize>) -> Result<AnonymousPipePair, PipeError> {
+        let n = capacity(size)?;
+        let pid = self.start()?;
+        let r = wps_pipe_create(pid, &[], 1, 0, 1, n, n, 0);
+        if r.error != 0 {
+            return Err(pipe_error(r.error, false));
+        }
+        let pipe_id = wps_handle_info(pid, r.value, 0).value;
+        self.instances.insert(pipe_id, Instance { server: None, client: None });
         Ok(AnonymousPipePair {
             pipe_id,
-            read_object,
-            write_object,
+            read_object: self.endpoint(pipe_id, r.value, false),
+            write_object: self.endpoint(pipe_id, r.extra, true),
         })
     }
-
-    /// Creates a listening server instance for `\\.\pipe\<name>` (`CreateNamedPipeW`).
-    ///
-    /// Supports multiple concurrent instances up to `max_instances`
-    /// (`PIPE_UNLIMITED_INSTANCES = 255` permits up to 255 instances).
+    fn name(&self, canonical: &str) -> String {
+        alloc::format!(r"\\.\pipe\{}:{}", self.process.pid(), canonical)
+    }
     pub fn create_named_pipe(
         &mut self,
         raw_name: &str,
@@ -2086,495 +1810,178 @@ impl PipeTable {
         out_capacity: Option<usize>,
         in_capacity: Option<usize>,
     ) -> Result<NamedPipeServerHandle, PipeError> {
-        if max_instances == 0 || max_instances > PIPE_UNLIMITED_INSTANCES {
+        if !(1..=PIPE_UNLIMITED_INSTANCES).contains(&max_instances) {
             return Err(PipeError::LimitExceeded);
         }
-        let canonical = normalize_pipe_name(raw_name)?;
-        if let Some(group) = self.named_groups.get(&canonical) {
-            if group.instances.len() >= group.max_instances as usize {
-                return Err(PipeError::LimitExceeded);
-            }
-        }
-        let out_cap = out_capacity.unwrap_or(DEFAULT_PIPE_CAPACITY);
-        let in_cap = in_capacity.unwrap_or(DEFAULT_PIPE_CAPACITY);
-        // Server holds write end of `server_to_client` and read end of `client_to_server`.
-        let server_to_client = PipeChannel::with_counts(out_cap, 0, 1)?;
-        let client_to_server = PipeChannel::with_counts(in_cap, 1, 0)?;
-
-        let instance_id = self.alloc_pipe_id();
-        let server_object = self.alloc_object_id();
-
-        self.named_instances.insert(
-            instance_id,
-            NamedPipeInstance {
-                canonical_name: canonical.clone(),
-                state: NamedPipeState::Listening,
-                server_pid,
-                client_pid: None,
-                server_object,
-                client_object: None,
-                server_refs: 1,
-                client_refs: 0,
-                server_to_client,
-                client_to_server,
-            },
+        let canonical_name = normalize_pipe_name(raw_name)?;
+        let pid = self.start()?;
+        let r = wps_pipe_create(
+            pid,
+            self.name(&canonical_name).as_bytes(),
+            3,
+            0,
+            max_instances,
+            capacity(in_capacity)?,
+            capacity(out_capacity)?,
+            0,
         );
-        self.endpoints
-            .insert(server_object, PipeEndpoint::NamedServer(instance_id));
-
-        let group = self
-            .named_groups
-            .entry(canonical.clone())
-            .or_insert_with(|| NamedPipeGroup {
-                max_instances,
-                instances: Vec::new(),
-            });
-        group.instances.push(instance_id);
-
+        if r.error == 231 {
+            return Err(PipeError::LimitExceeded);
+        }
+        if r.error != 0 {
+            return Err(pipe_error(r.error, false));
+        }
+        self.instances.insert(r.extra, Instance { server: Some(server_pid), client: None });
         Ok(NamedPipeServerHandle {
-            instance_id,
-            server_object,
-            canonical_name: canonical,
+            instance_id: r.extra,
+            server_object: self.endpoint(r.extra, r.value, false),
+            canonical_name,
         })
     }
-
-    /// Connects a client to the first listening instance of `\\.\pipe\<name>`
-    /// (`CreateFileW` on a named pipe).
     pub fn connect_named_pipe(
         &mut self,
         raw_name: &str,
         client_pid: ProcessId,
     ) -> Result<NamedPipeClientHandle, PipeError> {
-        let canonical = normalize_pipe_name(raw_name)?;
-        let group = self
-            .named_groups
-            .get(&canonical)
-            .ok_or(PipeError::NotFound)?;
-
-        let listening_id = group
-            .instances
-            .iter()
-            .copied()
-            .find(|id| {
-                self.named_instances
-                    .get(id)
-                    .is_some_and(|inst| inst.state == NamedPipeState::Listening)
-            })
-            .ok_or(PipeError::NoInstances)?;
-
-        let client_object = self.alloc_object_id();
-        let inst = self
-            .named_instances
-            .get_mut(&listening_id)
-            .ok_or(PipeError::InvalidPipe)?;
-        inst.state = NamedPipeState::Connected;
-        inst.client_pid = Some(client_pid);
-        inst.client_object = Some(client_object);
-        inst.client_refs = 1;
-        inst.server_to_client.add_reader();
-        inst.client_to_server.add_writer();
-        let server_pid = inst.server_pid;
-
-        self.endpoints
-            .insert(client_object, PipeEndpoint::NamedClient(listening_id));
-
+        let name = self.name(&normalize_pipe_name(raw_name)?);
+        let r = wps_pipe_open(self.process.pid(), name.as_bytes(), 0xc0000000, 0, false);
+        if r.error != 0 {
+            return Err(pipe_error(r.error, false));
+        }
+        let instance = self.instances.get_mut(&r.extra).ok_or(PipeError::InvalidPipe)?;
+        let server_pid = instance.server.ok_or(PipeError::InvalidPipe)?;
+        instance.client = Some(client_pid);
         Ok(NamedPipeClientHandle {
-            instance_id: listening_id,
-            client_object,
+            instance_id: r.extra,
+            client_object: self.endpoint(r.extra, r.value, true),
             server_pid,
         })
     }
-
-    /// Implements Win32 `DisconnectNamedPipe` on a server endpoint: severs any
-    /// connected client and transitions the server instance to `Disconnected`
-    /// so it can be reused via `reconnect_named_pipe`.
     pub fn disconnect_named_pipe(&mut self, server_object: KernelObjectId) -> Result<(), PipeError> {
-        let endpoint = *self.endpoints.get(&server_object).ok_or(PipeError::InvalidPipe)?;
-        let PipeEndpoint::NamedServer(id) = endpoint else {
-            return Err(PipeError::InvalidPipe);
-        };
-        let old_client = {
-            let inst = self
-                .named_instances
-                .get_mut(&id)
-                .ok_or(PipeError::InvalidPipe)?;
-            inst.state = NamedPipeState::Disconnected;
-            inst.client_pid = None;
-            let client_obj = inst.client_object.take();
-            inst.client_refs = 0;
-            inst.server_to_client.readers = 0;
-            inst.client_to_server.writers = 0;
-            client_obj
-        };
-        if let Some(client_obj) = old_client {
-            self.endpoints.remove(&client_obj);
+        let (pid, h) = self.binding(server_object)?;
+        let r = wps_pipe_connect(pid, h, true);
+        if !matches!(r.error, 0 | 233) {
+            return Err(pipe_error(r.error, false));
         }
+        let instance = self.endpoints[&server_object].instance;
+        self.instances.get_mut(&instance).unwrap().client = None;
+        self.endpoints.retain(|_, e| {
+            if e.instance != instance || !e.client {
+                return true;
+            }
+            for &h in &e.handles {
+                wps_close(pid, h);
+            }
+            false
+        });
         Ok(())
     }
-
-    /// Transitions a disconnected named pipe server instance back to `Listening`
-    /// with fresh ring buffers so a subsequent client can connect to the same
-    /// server handle (Win32 `ConnectNamedPipe` after `DisconnectNamedPipe`).
     pub fn reconnect_named_pipe(&mut self, server_object: KernelObjectId) -> Result<(), PipeError> {
-        let endpoint = *self.endpoints.get(&server_object).ok_or(PipeError::InvalidPipe)?;
-        let PipeEndpoint::NamedServer(id) = endpoint else {
-            return Err(PipeError::InvalidPipe);
-        };
-        let inst = self
-            .named_instances
-            .get_mut(&id)
-            .ok_or(PipeError::InvalidPipe)?;
-        if inst.state == NamedPipeState::Connected {
-            return Err(PipeError::NoInstances);
+        let (pid, h) = self.binding(server_object)?;
+        match wps_pipe_connect(pid, h, false).error {
+            997 => {
+                let id = self.endpoints[&server_object].instance;
+                self.instances.get_mut(&id).unwrap().client = None;
+                Ok(())
+            }
+            535 => Err(PipeError::NoInstances),
+            e => Err(pipe_error(e, false)),
         }
-        let out_cap = inst.server_to_client.capacity();
-        let in_cap = inst.client_to_server.capacity();
-        let refs = inst.server_refs.max(1);
-        inst.server_to_client = PipeChannel::with_counts(out_cap, 0, refs)?;
-        inst.client_to_server = PipeChannel::with_counts(in_cap, refs, 0)?;
-        inst.client_pid = None;
-        inst.client_object = None;
-        inst.client_refs = 0;
-        inst.state = NamedPipeState::Listening;
-        Ok(())
     }
-
-    /// Returns whether at least one listening instance exists for `raw_name`
-    /// (`WaitNamedPipeW` readiness check).
     pub fn has_listening_instance(&self, raw_name: &str) -> Result<bool, PipeError> {
-        let canonical = normalize_pipe_name(raw_name)?;
-        let group = self
-            .named_groups
-            .get(&canonical)
-            .ok_or(PipeError::NotFound)?;
-        Ok(group.instances.iter().any(|id| {
-            self.named_instances
-                .get(id)
-                .is_some_and(|inst| inst.state == NamedPipeState::Listening)
-        }))
+        let name = self.name(&normalize_pipe_name(raw_name)?);
+        match wps_pipe_open(self.process.pid(), name.as_bytes(), 0, 0, true).error {
+            0 => Ok(true),
+            231 => Ok(false),
+            e => Err(pipe_error(e, false)),
+        }
     }
-
-    /// Reads bytes from an anonymous read endpoint or a connected named pipe endpoint.
     pub fn read(&mut self, object_id: KernelObjectId, dst: &mut [u8]) -> Result<usize, PipeError> {
-        let endpoint = *self.endpoints.get(&object_id).ok_or(PipeError::InvalidPipe)?;
-        match endpoint {
-            PipeEndpoint::AnonymousRead(id) => self
-                .anonymous
-                .get_mut(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .channel
-                .read(dst),
-            PipeEndpoint::AnonymousWrite(_) => Err(PipeError::InvalidPipe),
-            PipeEndpoint::NamedServer(id) => {
-                let inst = self
-                    .named_instances
-                    .get_mut(&id)
-                    .ok_or(PipeError::InvalidPipe)?;
-                if inst.state == NamedPipeState::Listening {
-                    return Err(PipeError::NotConnected);
-                }
-                inst.client_to_server.read(dst)
-            }
-            PipeEndpoint::NamedClient(id) => self
-                .named_instances
-                .get_mut(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .server_to_client
-                .read(dst),
-        }
+        let (pid, h) = self.binding(object_id)?;
+        let r = wps_pipe_read(pid, h, dst, false);
+        if r.error == 0 { Ok(r.value as usize) } else { Err(pipe_error(r.error, true)) }
     }
-
-    /// Peeks buffered bytes without consuming them (`PeekNamedPipe`).
     pub fn peek(&self, object_id: KernelObjectId, dst: &mut [u8]) -> Result<usize, PipeError> {
-        let endpoint = *self.endpoints.get(&object_id).ok_or(PipeError::InvalidPipe)?;
-        match endpoint {
-            PipeEndpoint::AnonymousRead(id) => self
-                .anonymous
-                .get(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .channel
-                .peek(dst),
-            PipeEndpoint::AnonymousWrite(_) => Err(PipeError::InvalidPipe),
-            PipeEndpoint::NamedServer(id) => {
-                let inst = self
-                    .named_instances
-                    .get(&id)
-                    .ok_or(PipeError::InvalidPipe)?;
-                if inst.state == NamedPipeState::Listening {
-                    return Err(PipeError::NotConnected);
-                }
-                inst.client_to_server.peek(dst)
-            }
-            PipeEndpoint::NamedClient(id) => self
-                .named_instances
-                .get(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .server_to_client
-                .peek(dst),
+        let (pid, h) = self.binding(object_id)?;
+        let r = wps_pipe_read(pid, h, dst, true);
+        if r.error != 0 {
+            return Err(pipe_error(r.error, true));
         }
+        if r.extra == 0 {
+            return Err(if wps_pipe_info(pid, h, &mut []).value == 3 {
+                PipeError::Eof
+            } else {
+                PipeError::WouldBlock
+            });
+        }
+        Ok(r.value as usize)
     }
-
-    /// Returns total unread bytes available on a readable pipe endpoint.
     pub fn available(&self, object_id: KernelObjectId) -> Result<usize, PipeError> {
-        let endpoint = *self.endpoints.get(&object_id).ok_or(PipeError::InvalidPipe)?;
-        match endpoint {
-            PipeEndpoint::AnonymousRead(id) => Ok(self
-                .anonymous
-                .get(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .channel
-                .available()),
-            PipeEndpoint::AnonymousWrite(_) => Err(PipeError::InvalidPipe),
-            PipeEndpoint::NamedServer(id) => Ok(self
-                .named_instances
-                .get(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .client_to_server
-                .available()),
-            PipeEndpoint::NamedClient(id) => Ok(self
-                .named_instances
-                .get(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .server_to_client
-                .available()),
+        let (pid, h) = self.binding(object_id)?;
+        let mut info = [0; 6];
+        let r = wps_pipe_info(pid, h, &mut info);
+        if r.error != 0 || (r.extra == 1 && info[2] == 0) {
+            return Err(PipeError::InvalidPipe);
         }
+        Ok(info[4 + r.extra as usize] as usize)
     }
-
-    /// Writes bytes to an anonymous write endpoint or a connected named pipe endpoint.
     pub fn write(&mut self, object_id: KernelObjectId, src: &[u8]) -> Result<usize, PipeError> {
-        let endpoint = *self.endpoints.get(&object_id).ok_or(PipeError::InvalidPipe)?;
-        match endpoint {
-            PipeEndpoint::AnonymousWrite(id) => self
-                .anonymous
-                .get_mut(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .channel
-                .write(src),
-            PipeEndpoint::AnonymousRead(_) => Err(PipeError::InvalidPipe),
-            PipeEndpoint::NamedServer(id) => {
-                let inst = self
-                    .named_instances
-                    .get_mut(&id)
-                    .ok_or(PipeError::InvalidPipe)?;
-                if inst.state == NamedPipeState::Listening {
-                    return Err(PipeError::NotConnected);
-                }
-                inst.server_to_client.write(src)
-            }
-            PipeEndpoint::NamedClient(id) => self
-                .named_instances
-                .get_mut(&id)
-                .ok_or(PipeError::InvalidPipe)?
-                .client_to_server
-                .write(src),
-        }
+        let (pid, h) = self.binding(object_id)?;
+        let r = wps_pipe_write(pid, h, src);
+        if r.error == 0 { Ok(r.value as usize) } else { Err(pipe_error(r.error, false)) }
     }
-
-    /// Increments endpoint refcounts when a pipe handle is inherited or duplicated.
     pub fn add_ref(&mut self, object_id: KernelObjectId) -> Result<(), PipeError> {
-        let endpoint = *self.endpoints.get(&object_id).ok_or(PipeError::InvalidPipe)?;
-        match endpoint {
-            PipeEndpoint::AnonymousRead(id) => {
-                self.anonymous
-                    .get_mut(&id)
-                    .ok_or(PipeError::InvalidPipe)?
-                    .channel
-                    .add_reader();
-            }
-            PipeEndpoint::AnonymousWrite(id) => {
-                self.anonymous
-                    .get_mut(&id)
-                    .ok_or(PipeError::InvalidPipe)?
-                    .channel
-                    .add_writer();
-            }
-            PipeEndpoint::NamedServer(id) => {
-                let inst = self
-                    .named_instances
-                    .get_mut(&id)
-                    .ok_or(PipeError::InvalidPipe)?;
-                inst.server_refs = inst.server_refs.saturating_add(1);
-                inst.server_to_client.add_writer();
-                inst.client_to_server.add_reader();
-            }
-            PipeEndpoint::NamedClient(id) => {
-                let inst = self
-                    .named_instances
-                    .get_mut(&id)
-                    .ok_or(PipeError::InvalidPipe)?;
-                inst.client_refs = inst.client_refs.saturating_add(1);
-                inst.server_to_client.add_reader();
-                inst.client_to_server.add_writer();
-            }
+        let (pid, h) = self.binding(object_id)?;
+        let r = wps_duplicate(pid, h, pid, 0, 0, false, 2);
+        if r.error != 0 {
+            return Err(pipe_error(r.error, false));
         }
+        self.endpoints.get_mut(&object_id).unwrap().handles.push(r.value);
         Ok(())
     }
-
-    /// Closes one handle reference to a pipe endpoint.
-    ///
-    /// Returns `Ok(true)` if the underlying pipe/instance was fully reclaimed.
     pub fn close(&mut self, object_id: KernelObjectId) -> Result<bool, PipeError> {
-        let endpoint = *self.endpoints.get(&object_id).ok_or(PipeError::InvalidPipe)?;
-        match endpoint {
-            PipeEndpoint::AnonymousRead(id) => {
-                let (readers_zero, orphaned, read_obj, write_obj) = {
-                    let pipe = self.anonymous.get_mut(&id).ok_or(PipeError::InvalidPipe)?;
-                    let orphaned = pipe.channel.close_read();
-                    (
-                        pipe.channel.readers == 0,
-                        orphaned,
-                        pipe.read_object,
-                        pipe.write_object,
-                    )
-                };
-                if readers_zero {
-                    self.endpoints.remove(&read_obj);
-                }
-                if orphaned {
-                    self.endpoints.remove(&write_obj);
-                    self.anonymous.remove(&id);
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            PipeEndpoint::AnonymousWrite(id) => {
-                let (writers_zero, orphaned, read_obj, write_obj) = {
-                    let pipe = self.anonymous.get_mut(&id).ok_or(PipeError::InvalidPipe)?;
-                    let orphaned = pipe.channel.close_write();
-                    (
-                        pipe.channel.writers == 0,
-                        orphaned,
-                        pipe.read_object,
-                        pipe.write_object,
-                    )
-                };
-                if writers_zero {
-                    self.endpoints.remove(&write_obj);
-                }
-                if orphaned {
-                    self.endpoints.remove(&read_obj);
-                    self.anonymous.remove(&id);
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            PipeEndpoint::NamedServer(id) => {
-                let (remove_endpoint, remove_instance, name) = {
-                    let inst = self
-                        .named_instances
-                        .get_mut(&id)
-                        .ok_or(PipeError::InvalidPipe)?;
-                    inst.server_refs = inst.server_refs.saturating_sub(1);
-                    let _ = inst.server_to_client.close_write();
-                    let _ = inst.client_to_server.close_read();
-                    if inst.server_refs == 0 {
-                        inst.state = NamedPipeState::Disconnected;
-                        (true, inst.client_refs == 0, Some(inst.canonical_name.clone()))
-                    } else {
-                        (false, false, None)
-                    }
-                };
-                if remove_endpoint {
-                    self.endpoints.remove(&object_id);
-                }
-                if remove_instance {
-                    self.reclaim_named_instance(id, name.as_deref());
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            PipeEndpoint::NamedClient(id) => {
-                let (remove_endpoint, remove_instance, name) = {
-                    let inst = self
-                        .named_instances
-                        .get_mut(&id)
-                        .ok_or(PipeError::InvalidPipe)?;
-                    inst.client_refs = inst.client_refs.saturating_sub(1);
-                    let _ = inst.server_to_client.close_read();
-                    let _ = inst.client_to_server.close_write();
-                    if inst.client_refs == 0 {
-                        inst.state = NamedPipeState::Disconnected;
-                        (true, inst.server_refs == 0, Some(inst.canonical_name.clone()))
-                    } else {
-                        (false, false, None)
-                    }
-                };
-                if remove_endpoint {
-                    self.endpoints.remove(&object_id);
-                }
-                if remove_instance {
-                    self.reclaim_named_instance(id, name.as_deref());
-                    return Ok(true);
-                }
-                Ok(false)
-            }
+        let e = self.endpoints.get_mut(&object_id).ok_or(PipeError::InvalidPipe)?;
+        let id = e.instance;
+        let h = *e.handles.last().unwrap();
+        let r = wps_close(self.process.pid(), h);
+        if r.error != 0 {
+            return Err(pipe_error(r.error, false));
         }
+        e.handles.pop();
+        if !e.handles.is_empty() {
+            return Ok(false);
+        }
+        self.endpoints.remove(&object_id);
+        if self.endpoints.values().any(|e| e.instance == id) {
+            return Ok(false);
+        }
+        self.instances.remove(&id);
+        Ok(true)
     }
-
-    fn reclaim_named_instance(&mut self, instance_id: u64, name: Option<&str>) {
-        if let Some(inst) = self.named_instances.remove(&instance_id) {
-            self.endpoints.remove(&inst.server_object);
-            if let Some(client_obj) = inst.client_object {
-                self.endpoints.remove(&client_obj);
-            }
-        }
-        if let Some(name) = name {
-            if let Some(group) = self.named_groups.get_mut(name) {
-                group.instances.retain(|&id| id != instance_id);
-                if group.instances.is_empty() {
-                    self.named_groups.remove(name);
-                }
-            }
-        }
-    }
-
-    /// Implements `GetNamedPipeServerProcessId`.
     pub fn named_pipe_server_pid(&self, object_id: KernelObjectId) -> Option<ProcessId> {
-        match self.endpoints.get(&object_id)? {
-            PipeEndpoint::NamedServer(id) | PipeEndpoint::NamedClient(id) => {
-                self.named_instances.get(id).map(|inst| inst.server_pid)
-            }
-            _ => None,
-        }
+        self.instances.get(&self.endpoints.get(&object_id)?.instance)?.server
     }
-
-    /// Implements `GetNamedPipeClientProcessId`.
     pub fn named_pipe_client_pid(&self, object_id: KernelObjectId) -> Option<ProcessId> {
-        match self.endpoints.get(&object_id)? {
-            PipeEndpoint::NamedServer(id) | PipeEndpoint::NamedClient(id) => {
-                self.named_instances.get(id).and_then(|inst| inst.client_pid)
-            }
-            _ => None,
-        }
+        self.instances.get(&self.endpoints.get(&object_id)?.instance)?.client
     }
-
-    /// Returns the state of a named pipe endpoint.
     pub fn named_pipe_state(&self, object_id: KernelObjectId) -> Option<NamedPipeState> {
-        match self.endpoints.get(&object_id)? {
-            PipeEndpoint::NamedServer(id) | PipeEndpoint::NamedClient(id) => {
-                self.named_instances.get(id).map(|inst| inst.state)
-            }
+        self.named_pipe_server_pid(object_id)?;
+        let (pid, h) = self.binding(object_id).ok()?;
+        match wps_pipe_info(pid, h, &mut []).value {
+            1 => Some(NamedPipeState::Listening),
+            2 => Some(NamedPipeState::Connected),
+            3 | 4 => Some(NamedPipeState::Disconnected),
             _ => None,
         }
     }
-
-    #[inline]
     pub fn anonymous_count(&self) -> usize {
-        self.anonymous.len()
+        self.instances.values().filter(|i| i.server.is_none()).count()
     }
-
-    #[inline]
     pub fn named_instance_count(&self) -> usize {
-        self.named_instances.len()
+        self.instances.len() - self.anonymous_count()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Zero-copy SASOS IPC: Shared Memory Sections
-// ---------------------------------------------------------------------------
-
-/// Normalizes a Win32 section name (`Local\Foo`, `Global\Foo`, or unprefixed
-/// `Foo` -> `local\foo`) with ASCII case-insensitive matching.
 pub fn normalize_section_name(raw: &str) -> Result<String, SectionError> {
     if raw.is_empty() || raw.bytes().any(|b| b == 0) {
         return Err(SectionError::InvalidName);
@@ -2653,242 +2060,180 @@ pub struct MappedSectionView {
 
 /// Registry of named and unnamed shared memory section objects.
 pub struct SectionTable {
-    next_seq: u64,
-    sections: BTreeMap<KernelObjectId, SectionDescriptor>,
-    by_name: BTreeMap<String, KernelObjectId>,
+    process: EngineProcess,
+    sections: BTreeMap<KernelObjectId, Section>,
 }
-
+struct Section {
+    desc: SectionDescriptor,
+    handles: Vec<u64>,
+    // Unmap is keyed by (pid, address). Distinct sections may share a base.
+    mapping: Option<(EngineProcess, u64)>,
+    views: Vec<u64>,
+}
 impl Default for SectionTable {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl SectionTable {
     pub const fn new() -> Self {
-        Self {
-            next_seq: 1,
-            sections: BTreeMap::new(),
-            by_name: BTreeMap::new(),
-        }
+        Self { process: EngineProcess::new(), sections: BTreeMap::new() }
     }
-
-    fn alloc_object_id(&mut self) -> KernelObjectId {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        KernelObjectId::for_section(seq)
-    }
-
-    #[inline]
     pub fn len(&self) -> usize {
         self.sections.len()
     }
-
-    #[inline]
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
     }
-
-    /// Creates a new section or opens an existing named section (`CreateFileMappingW`).
+    fn bind(
+        &mut self,
+        name: Option<&str>,
+        size: u64,
+        base: u64,
+        protect: u32,
+        open: bool,
+    ) -> Result<(KernelObjectId, u64), SectionError> {
+        let pid = self.process.start().map_err(|_| SectionError::LimitExceeded)?;
+        let key = name.map(|s| alloc::format!("{pid}:{s}")).unwrap_or_default();
+        let r = wps_section(pid, key.as_bytes(), size, base, protect, open, 5, 0);
+        match r.error {
+            0 | 183 => Ok((KernelObjectId::for_section(r.extra), r.value)),
+            2 => Err(SectionError::NotFound),
+            87 => Err(SectionError::InvalidSize),
+            _ => Err(SectionError::LimitExceeded),
+        }
+    }
     pub fn create(&mut self, spec: CreateSectionSpec) -> Result<CreateSectionResult, SectionError> {
-        let canonical = match spec.name.as_deref() {
-            Some(raw) => Some(normalize_section_name(raw)?),
-            None => None,
-        };
-
-        if let Some(ref key) = canonical {
-            if let Some(&existing_id) = self.by_name.get(key) {
-                let desc = self
-                    .sections
-                    .get_mut(&existing_id)
-                    .ok_or(SectionError::InvalidSection)?;
-                desc.refcount = desc
-                    .refcount
-                    .checked_add(1)
-                    .ok_or(SectionError::LimitExceeded)?;
-                return Ok(CreateSectionResult {
-                    id: existing_id,
-                    already_exists: true,
-                    backing_va: desc.backing_va,
-                    size: desc.size,
-                });
-            }
-        }
-
-        if spec.size == 0 {
-            return Err(SectionError::InvalidSize);
-        }
-
-        let id = self.alloc_object_id();
-        let desc = SectionDescriptor {
-            id,
-            name: canonical.clone(),
-            backing_va: spec.backing_va,
-            size: spec.size,
-            file_path: spec.file_path,
-            protect: spec.protect,
-            refcount: 1,
-            active_views: 0,
-        };
-        if let Some(key) = canonical {
-            self.by_name.insert(key, id);
-        }
-        self.sections.insert(id, desc);
-
+        let name = spec.name.as_deref().map(normalize_section_name).transpose()?;
+        let (id, h) = self.bind(name.as_deref(), spec.size, spec.backing_va, spec.protect, false)?;
+        let section = self.sections.entry(id).or_insert_with(|| Section {
+            desc: SectionDescriptor {
+                id,
+                name,
+                backing_va: spec.backing_va,
+                size: spec.size,
+                file_path: spec.file_path,
+                protect: spec.protect,
+                refcount: 0,
+                active_views: 0,
+            },
+            handles: Vec::new(),
+            mapping: None,
+            views: Vec::new(),
+        });
+        section.attach(h);
+        let desc = &section.desc;
         Ok(CreateSectionResult {
             id,
-            already_exists: false,
-            backing_va: spec.backing_va,
-            size: spec.size,
+            already_exists: desc.refcount > 1,
+            backing_va: desc.backing_va,
+            size: desc.size,
         })
     }
-
-    /// Opens an existing named section (`OpenFileMappingW`), incrementing its refcount.
     pub fn open(&mut self, raw_name: &str) -> Result<KernelObjectId, SectionError> {
-        let canonical = normalize_section_name(raw_name)?;
-        let &id = self.by_name.get(&canonical).ok_or(SectionError::NotFound)?;
-        let desc = self
-            .sections
-            .get_mut(&id)
-            .ok_or(SectionError::InvalidSection)?;
-        desc.refcount = desc
-            .refcount
-            .checked_add(1)
-            .ok_or(SectionError::LimitExceeded)?;
+        let name = normalize_section_name(raw_name)?;
+        let (id, h) = self.bind(Some(&name), 0, 0, 0, true)?;
+        self.section(id)?.attach(h);
         Ok(id)
     }
-
-    /// Look up section metadata without changing its refcount.
-    #[inline]
     pub fn get(&self, id: KernelObjectId) -> Option<&SectionDescriptor> {
-        self.sections.get(&id)
+        self.sections.get(&id).map(|s| &s.desc)
     }
-
-    /// Updates `backing_va` after the kernel commits the shared backing mapping.
-    pub fn set_backing_va(
-        &mut self,
-        id: KernelObjectId,
-        backing_va: u64,
-    ) -> Result<(), SectionError> {
-        let desc = self
-            .sections
-            .get_mut(&id)
-            .ok_or(SectionError::InvalidSection)?;
-        desc.backing_va = backing_va;
+    fn section(&mut self, id: KernelObjectId) -> Result<&mut Section, SectionError> {
+        self.sections.get_mut(&id).ok_or(SectionError::InvalidSection)
+    }
+    pub fn set_backing_va(&mut self, id: KernelObjectId, backing_va: u64) -> Result<(), SectionError> {
+        self.section(id)?.desc.backing_va = backing_va;
         Ok(())
     }
-
-    /// Increments refcount when a section handle is duplicated or inherited.
     pub fn add_ref(&mut self, id: KernelObjectId) -> Result<u32, SectionError> {
-        let desc = self
-            .sections
-            .get_mut(&id)
-            .ok_or(SectionError::InvalidSection)?;
-        desc.refcount = desc
-            .refcount
-            .checked_add(1)
-            .ok_or(SectionError::LimitExceeded)?;
-        Ok(desc.refcount)
+        let pid = self.process.pid();
+        let s = self.section(id)?;
+        let (source, h) = match &s.mapping {
+            Some((owner, h)) => (owner.pid(), *h),
+            None => (pid, s.handle()?),
+        };
+        let r = wps_duplicate(source, h, pid, 0, 0, false, 2);
+        if r.error != 0 {
+            return Err(SectionError::LimitExceeded);
+        }
+        s.attach(r.value);
+        Ok(s.desc.refcount)
     }
-
-    /// Maps a zero-copy view into the shared CR3 (`MapViewOfFile`).
-    ///
-    /// `length == 0` maps from `offset` to the end of the section, matching Win32.
     pub fn map_view(
         &mut self,
         id: KernelObjectId,
         offset: u64,
         length: u64,
     ) -> Result<MappedSectionView, SectionError> {
-        let desc = self
-            .sections
-            .get_mut(&id)
-            .ok_or(SectionError::InvalidSection)?;
-        if offset >= desc.size {
-            return Err(SectionError::InvalidRange);
-        }
-        let actual_len = if length == 0 {
-            desc.size - offset
-        } else {
-            let end = offset.checked_add(length).ok_or(SectionError::InvalidRange)?;
-            if end > desc.size {
-                return Err(SectionError::InvalidRange);
+        let pid = self.process.pid();
+        let s = self.section(id)?;
+        let view_va = s.desc.backing_va.checked_add(offset).ok_or(SectionError::InvalidRange)?;
+        if s.mapping.is_none() {
+            let mut owner = EngineProcess::new();
+            let target = owner.start().map_err(|_| SectionError::LimitExceeded)?;
+            let alias = wps_duplicate(pid, s.handle()?, target, 0, 0, false, 2);
+            if alias.error != 0 {
+                return Err(SectionError::LimitExceeded);
             }
-            length
-        };
-        let view_va = desc
-            .backing_va
-            .checked_add(offset)
-            .ok_or(SectionError::InvalidRange)?;
-        desc.refcount = desc
-            .refcount
-            .checked_add(1)
-            .ok_or(SectionError::LimitExceeded)?;
-        desc.active_views = desc
-            .active_views
-            .checked_add(1)
-            .ok_or(SectionError::LimitExceeded)?;
-        Ok(MappedSectionView {
-            section_id: id,
-            view_va,
-            offset,
-            length: actual_len,
-            protect: desc.protect,
-        })
+            s.mapping = Some((owner, alias.value));
+        }
+        let (owner, h) = s.mapping.as_ref().unwrap();
+        let r = wps_map_view(owner.pid(), *h, offset, length, 4);
+        if r.error != 0 {
+            if s.views.is_empty() {
+                s.mapping = None;
+            }
+            return Err(if r.error == 8 { SectionError::LimitExceeded } else { SectionError::InvalidRange });
+        }
+        s.views.push(r.value);
+        s.refresh();
+        Ok(MappedSectionView { section_id: id, view_va, offset, length: r.extra, protect: s.desc.protect })
     }
-
-    /// Unmaps a previously mapped view (`UnmapViewOfFile`), returning
-    /// `Ok(Some(dropped))` if the last reference was dropped and the kernel
-    /// should reclaim `backing_va`.
-    pub fn unmap_view(
-        &mut self,
-        id: KernelObjectId,
-    ) -> Result<Option<SectionDescriptor>, SectionError> {
-        let desc = self
-            .sections
-            .get_mut(&id)
-            .ok_or(SectionError::InvalidSection)?;
-        if desc.active_views == 0 {
+    pub fn unmap_view(&mut self, id: KernelObjectId) -> Result<Option<SectionDescriptor>, SectionError> {
+        let s = self.section(id)?;
+        let pid = s.mapping.as_ref().ok_or(SectionError::InvalidSection)?.0.pid();
+        let base = *s.views.last().ok_or(SectionError::InvalidSection)?;
+        if wps_unmap(pid, base).error != 0 {
             return Err(SectionError::InvalidSection);
         }
-        desc.active_views -= 1;
-        self.release(id)
+        s.views.pop();
+        if s.views.is_empty() {
+            s.mapping = None;
+        }
+        self.collect(id)
     }
-
-    /// Releases one handle or view reference. When `refcount` hits zero, the
-    /// section and its name registration are removed and the dropped descriptor
-    /// is returned so the kernel can retire its backing memory.
-    pub fn release(
-        &mut self,
-        id: KernelObjectId,
-    ) -> Result<Option<SectionDescriptor>, SectionError> {
-        let should_remove = {
-            let desc = self
-                .sections
-                .get_mut(&id)
-                .ok_or(SectionError::InvalidSection)?;
-            desc.refcount = desc.refcount.saturating_sub(1);
-            desc.refcount == 0
-        };
-        if !should_remove {
+    pub fn release(&mut self, id: KernelObjectId) -> Result<Option<SectionDescriptor>, SectionError> {
+        let pid = self.process.pid();
+        let s = self.section(id)?;
+        if wps_close(pid, s.handle()?).error != 0 {
+            return Err(SectionError::InvalidSection);
+        }
+        s.handles.pop();
+        self.collect(id)
+    }
+    fn collect(&mut self, id: KernelObjectId) -> Result<Option<SectionDescriptor>, SectionError> {
+        let s = self.section(id)?;
+        s.refresh();
+        if s.desc.refcount != 0 {
             return Ok(None);
         }
-        let removed = self
-            .sections
-            .remove(&id)
-            .ok_or(SectionError::InvalidSection)?;
-        if let Some(ref key) = removed.name {
-            if self.by_name.get(key) == Some(&id) {
-                self.by_name.remove(key);
-            }
-        }
-        Ok(Some(removed))
+        Ok(self.sections.remove(&id).map(|s| s.desc))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests (100% no_std + alloc, zero unsafe)
-// ---------------------------------------------------------------------------
+impl Section {
+    fn handle(&self) -> Result<u64, SectionError> {
+        self.handles.last().copied().ok_or(SectionError::InvalidSection)
+    }
+    fn attach(&mut self, h: u64) {
+        self.handles.push(h);
+        self.refresh();
+    }
+    fn refresh(&mut self) {
+        self.desc.refcount = (self.handles.len() + self.views.len()) as u32;
+        self.desc.active_views = self.views.len() as u32;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3042,14 +2387,8 @@ mod tests {
     #[test]
     fn per_process_cpu_mask_disjoint_across_concurrent_processes() {
         let mut table = ProcessTable::new();
-        let parent = table
-            .spawn(SpawnSpec::new("firefox.exe", "firefox.exe"))
-            .unwrap()
-            .pid;
-        let content = table
-            .spawn(SpawnSpec::new("firefox.exe", "-contentproc"))
-            .unwrap()
-            .pid;
+        let parent = table.spawn(SpawnSpec::new("firefox.exe", "firefox.exe")).unwrap().pid;
+        let content = table.spawn(SpawnSpec::new("firefox.exe", "-contentproc")).unwrap().pid;
 
         // Parent runs two threads on CPU 1 and one thread on CPU 2.
         {
@@ -3100,10 +2439,7 @@ mod tests {
     #[test]
     fn handle_inheritance_and_cross_process_duplicate_handle() {
         let mut table = ProcessTable::new();
-        let parent = table
-            .spawn(SpawnSpec::new("parent.exe", "parent.exe"))
-            .unwrap()
-            .pid;
+        let parent = table.spawn(SpawnSpec::new("parent.exe", "parent.exe")).unwrap().pid;
 
         let obj_file = KernelObjectId::from_raw(0x0500_0000_0000_0001);
         let obj_pipe_r = KernelObjectId::from_raw(0x0300_0000_0000_0002);
@@ -3113,21 +2449,11 @@ mod tests {
             let p = table.get_mut(parent).unwrap();
             let h1 = p
                 .handles
-                .insert(
-                    obj_file,
-                    ObjectKind::File,
-                    HandleRights::GENERIC_READ,
-                    HandleFlags::NONE,
-                )
+                .insert(obj_file, ObjectKind::File, HandleRights::GENERIC_READ, HandleFlags::NONE)
                 .unwrap();
             let h2 = p
                 .handles
-                .insert(
-                    obj_pipe_r,
-                    ObjectKind::PipeRead,
-                    HandleRights::GENERIC_READ,
-                    HandleFlags::INHERIT,
-                )
+                .insert(obj_pipe_r, ObjectKind::PipeRead, HandleRights::GENERIC_READ, HandleFlags::INHERIT)
                 .unwrap();
             let h3 = p
                 .handles
@@ -3150,10 +2476,7 @@ mod tests {
         let child = child_out.pid;
         assert_eq!(
             child_out.inherited_objects,
-            vec![
-                (obj_pipe_r, ObjectKind::PipeRead),
-                (obj_event, ObjectKind::Event),
-            ]
+            vec![(obj_pipe_r, ObjectKind::PipeRead), (obj_event, ObjectKind::Event),]
         );
         {
             let c = table.get(child).unwrap();
@@ -3176,10 +2499,7 @@ mod tests {
         assert_eq!(reused_gap, h_file);
 
         // PROTECT_FROM_CLOSE blocks CloseHandle AND DUPLICATE_CLOSE_SOURCE.
-        assert_eq!(
-            table.get_mut(parent).unwrap().handles.close(h_event),
-            Err(ProcessError::HandleProtected)
-        );
+        assert_eq!(table.get_mut(parent).unwrap().handles.close(h_event), Err(ProcessError::HandleProtected));
         assert_eq!(
             table.duplicate_handle(
                 parent,
@@ -3209,10 +2529,7 @@ mod tests {
         assert_eq!(dup.rights, HandleRights::GENERIC_READ);
         assert!(dup.flags.is_inheritable());
         assert!(table.get(parent).unwrap().handles.get(h_file).is_none());
-        assert_eq!(
-            table.get(child).unwrap().handles.get(dup.handle).unwrap().object_id,
-            obj_file
-        );
+        assert_eq!(table.get(child).unwrap().handles.get(dup.handle).unwrap().object_id, obj_file);
 
         // Cross-process DuplicateHandle on GetCurrentProcess() pseudo-handle.
         let proc_dup = table
@@ -3283,35 +2600,22 @@ mod tests {
         let server_pid = ProcessId::from_parts(0, 4);
         let client_pid = ProcessId::from_parts(1, 4);
 
-        let srv1 = pipes
-            .create_named_pipe(r"\\.\pipe\Firefox.IPC.1", server_pid, 2, Some(64), Some(64))
-            .unwrap();
-        let srv2 = pipes
-            .create_named_pipe(r"\\.\PIPE\firefox.ipc.1", server_pid, 2, Some(64), Some(64))
-            .unwrap();
+        let srv1 =
+            pipes.create_named_pipe(r"\\.\pipe\Firefox.IPC.1", server_pid, 2, Some(64), Some(64)).unwrap();
+        let srv2 =
+            pipes.create_named_pipe(r"\\.\PIPE\firefox.ipc.1", server_pid, 2, Some(64), Some(64)).unwrap();
         // Third instance exceeds max_instances = 2.
         assert_eq!(
             pipes.create_named_pipe(r"\\.\pipe\firefox.ipc.1", server_pid, 2, None, None),
             Err(PipeError::LimitExceeded)
         );
-        assert_eq!(
-            pipes.read(srv1.server_object, &mut buf),
-            Err(PipeError::NotConnected)
-        );
+        assert_eq!(pipes.read(srv1.server_object, &mut buf), Err(PipeError::NotConnected));
 
         // Client connects using mixed-case path.
-        let cli1 = pipes
-            .connect_named_pipe(r"\\.\PiPe\FIREFOX.ipc.1", client_pid)
-            .unwrap();
+        let cli1 = pipes.connect_named_pipe(r"\\.\PiPe\FIREFOX.ipc.1", client_pid).unwrap();
         assert_eq!(cli1.server_pid, server_pid);
-        assert_eq!(
-            pipes.named_pipe_server_pid(cli1.client_object),
-            Some(server_pid)
-        );
-        assert_eq!(
-            pipes.named_pipe_client_pid(srv1.server_object),
-            Some(client_pid)
-        );
+        assert_eq!(pipes.named_pipe_server_pid(cli1.client_object), Some(server_pid));
+        assert_eq!(pipes.named_pipe_client_pid(srv1.server_object), Some(client_pid));
 
         // Full-duplex exchange between server and client.
         assert_eq!(pipes.write(srv1.server_object, b"hello-child"), Ok(11));
@@ -3323,9 +2627,7 @@ mod tests {
         assert_eq!(&rbuf[..12], b"hello-parent");
 
         // Second client connects to second listening instance; third gets NoInstances.
-        let cli2 = pipes
-            .connect_named_pipe(r"//./pipe/firefox.ipc.1", client_pid)
-            .unwrap();
+        let cli2 = pipes.connect_named_pipe(r"//./pipe/firefox.ipc.1", client_pid).unwrap();
         assert_eq!(
             pipes.connect_named_pipe(r"\\.\pipe\firefox.ipc.1", client_pid),
             Err(PipeError::NoInstances)
@@ -3333,18 +2635,41 @@ mod tests {
 
         // Cleanup reclaims instances only when both ends close.
         assert!(!pipes.close(cli1.client_object).unwrap());
-        assert_eq!(
-            pipes.read(srv1.server_object, &mut rbuf),
-            Err(PipeError::Eof)
-        );
+        assert_eq!(pipes.read(srv1.server_object, &mut rbuf), Err(PipeError::Eof));
         assert!(pipes.close(srv1.server_object).unwrap());
         assert!(!pipes.close(srv2.server_object).unwrap());
         assert!(pipes.close(cli2.client_object).unwrap());
         assert_eq!(pipes.named_instance_count(), 0);
-        assert_eq!(
-            pipes.connect_named_pipe(r"\\.\pipe\firefox.ipc.1", client_pid),
-            Err(PipeError::NotFound)
-        );
+        assert_eq!(pipes.connect_named_pipe(r"\\.\pipe\firefox.ipc.1", client_pid), Err(PipeError::NotFound));
+    }
+
+    #[test]
+    fn sections_with_equal_view_addresses_retire_independently() {
+        let mut table = SectionTable::new();
+        let mut map = |name: &str| {
+            let id = table
+                .create(CreateSectionSpec {
+                    name: Some(name.into()),
+                    backing_va: 0,
+                    size: 4096,
+                    file_path: None,
+                    protect: 4,
+                })
+                .unwrap()
+                .id;
+            table.map_view(id, 0, 0).unwrap();
+            assert!(table.release(id).unwrap().is_none());
+            id
+        };
+        let a = map("first");
+        let b = map("second");
+        assert!(table.unmap_view(b).unwrap().is_some());
+        assert_eq!(table.open("second"), Err(SectionError::NotFound));
+        assert_eq!(table.add_ref(a), Ok(2));
+        assert_eq!(table.open("first"), Ok(a));
+        table.release(a).unwrap();
+        table.release(a).unwrap();
+        assert!(table.unmap_view(a).unwrap().is_some());
     }
 
     #[test]
@@ -3409,10 +2734,7 @@ mod tests {
         assert!(sections.release(global.id).unwrap().is_none());
         assert_eq!(sections.get(global.id).unwrap().refcount, 1);
 
-        let dropped = sections
-            .unmap_view(global.id)
-            .unwrap()
-            .expect("last ref dropped on unmap");
+        let dropped = sections.unmap_view(global.id).unwrap().expect("last ref dropped on unmap");
         assert_eq!(dropped.id, global.id);
         assert_eq!(dropped.backing_va, 0x0000_0500_1000_0000);
         assert_eq!(sections.open(r"Global\MyShm"), Err(SectionError::NotFound));
@@ -3426,10 +2748,7 @@ mod tests {
     #[test]
     fn handle_flags_thread_pseudo_dup_std_handles_and_env() {
         let mut table = ProcessTable::new();
-        let pid = table
-            .spawn(SpawnSpec::new("postgres.exe", "postgres.exe -D data"))
-            .unwrap()
-            .pid;
+        let pid = table.spawn(SpawnSpec::new("postgres.exe", "postgres.exe -D data")).unwrap().pid;
 
         let h_sem = {
             let p = table.get_mut(pid).unwrap();
@@ -3453,14 +2772,10 @@ mod tests {
                     HandleFlags::NONE,
                 )
                 .unwrap();
-            p.handles
-                .set_flags(h, HandleFlags::PROTECT_FROM_CLOSE, HandleFlags::PROTECT_FROM_CLOSE)
-                .unwrap();
+            p.handles.set_flags(h, HandleFlags::PROTECT_FROM_CLOSE, HandleFlags::PROTECT_FROM_CLOSE).unwrap();
             assert_eq!(p.handles.get_flags(h), Some(HandleFlags::PROTECT_FROM_CLOSE));
             assert_eq!(p.handles.close(h), Err(ProcessError::HandleProtected));
-            p.handles
-                .set_flags(h, HandleFlags::PROTECT_FROM_CLOSE, HandleFlags::NONE)
-                .unwrap();
+            p.handles.set_flags(h, HandleFlags::PROTECT_FROM_CLOSE, HandleFlags::NONE).unwrap();
             h
         };
 
@@ -3512,63 +2827,39 @@ mod tests {
         assert_eq!(pipes.read(anon.read_object, &mut buf), Ok(8));
         assert_eq!(&buf[..8], b"msg1msg2");
         assert!(!pipes.close(anon.read_object).unwrap());
-        assert_eq!(
-            pipes.write(anon.write_object, b"late"),
-            Err(PipeError::BrokenPipe)
-        );
+        assert_eq!(pipes.write(anon.write_object, b"late"), Err(PipeError::BrokenPipe));
         assert!(pipes.close(anon.write_object).unwrap());
 
         // Named pipe: client writes then closes; server drains buffered bytes before Eof.
         let srv_pid = ProcessId::from_parts(2, 4);
         let cli_pid = ProcessId::from_parts(3, 4);
-        let srv = pipes
-            .create_named_pipe(r"\\.\pipe\steam.ipc", srv_pid, 4, Some(64), Some(64))
-            .unwrap();
+        let srv = pipes.create_named_pipe(r"\\.\pipe\steam.ipc", srv_pid, 4, Some(64), Some(64)).unwrap();
         assert_eq!(pipes.has_listening_instance(r"\\.\pipe\STEAM.IPC"), Ok(true));
-        let cli = pipes
-            .connect_named_pipe(r"\\.\pipe\steam.ipc", cli_pid)
-            .unwrap();
+        let cli = pipes.connect_named_pipe(r"\\.\pipe\steam.ipc", cli_pid).unwrap();
         assert_eq!(pipes.has_listening_instance(r"\\.\pipe\steam.ipc"), Ok(false));
 
         assert_eq!(pipes.write(cli.client_object, b"final-packet"), Ok(12));
         assert!(!pipes.close(cli.client_object).unwrap());
-        assert_eq!(
-            pipes.named_pipe_state(srv.server_object),
-            Some(NamedPipeState::Disconnected)
-        );
+        assert_eq!(pipes.named_pipe_state(srv.server_object), Some(NamedPipeState::Disconnected));
         assert_eq!(pipes.read(srv.server_object, &mut buf), Ok(12));
         assert_eq!(&buf[..12], b"final-packet");
         assert_eq!(pipes.read(srv.server_object, &mut buf), Err(PipeError::Eof));
-        assert_eq!(
-            pipes.write(srv.server_object, b"reply"),
-            Err(PipeError::BrokenPipe)
-        );
+        assert_eq!(pipes.write(srv.server_object, b"reply"), Err(PipeError::BrokenPipe));
         assert!(pipes.close(srv.server_object).unwrap());
         assert_eq!(pipes.named_instance_count(), 0);
 
         // Single-instance reusable named pipe server: DisconnectNamedPipe + reconnect.
-        let srv_reuse = pipes
-            .create_named_pipe(r"\\.\pipe\pg.reuse", srv_pid, 1, Some(64), Some(64))
-            .unwrap();
-        let c1 = pipes
-            .connect_named_pipe(r"\\.\pipe\pg.reuse", cli_pid)
-            .unwrap();
+        let srv_reuse =
+            pipes.create_named_pipe(r"\\.\pipe\pg.reuse", srv_pid, 1, Some(64), Some(64)).unwrap();
+        let c1 = pipes.connect_named_pipe(r"\\.\pipe\pg.reuse", cli_pid).unwrap();
         assert_eq!(pipes.write(c1.client_object, b"req1"), Ok(4));
         assert_eq!(pipes.read(srv_reuse.server_object, &mut buf), Ok(4));
         assert_eq!(&buf[..4], b"req1");
         pipes.disconnect_named_pipe(srv_reuse.server_object).unwrap();
-        assert_eq!(
-            pipes.named_pipe_state(srv_reuse.server_object),
-            Some(NamedPipeState::Disconnected)
-        );
+        assert_eq!(pipes.named_pipe_state(srv_reuse.server_object), Some(NamedPipeState::Disconnected));
         pipes.reconnect_named_pipe(srv_reuse.server_object).unwrap();
-        assert_eq!(
-            pipes.named_pipe_state(srv_reuse.server_object),
-            Some(NamedPipeState::Listening)
-        );
-        let c2 = pipes
-            .connect_named_pipe(r"\\.\pipe\pg.reuse", cli_pid)
-            .unwrap();
+        assert_eq!(pipes.named_pipe_state(srv_reuse.server_object), Some(NamedPipeState::Listening));
+        let c2 = pipes.connect_named_pipe(r"\\.\pipe\pg.reuse", cli_pid).unwrap();
         assert_eq!(pipes.write(c2.client_object, b"req2"), Ok(4));
         assert_eq!(pipes.read(srv_reuse.server_object, &mut buf), Ok(4));
         assert_eq!(&buf[..4], b"req2");
@@ -3582,44 +2873,54 @@ mod tests {
 /// the guest tid until retirement, never the reusable host worker.
 #[derive(Default)]
 pub struct ChildThreads {
-    owners: BTreeMap<u64, u32>,
-    stopping: alloc::collections::BTreeSet<u64>,
+    processes: BTreeMap<u32, EngineProcess>,
+    threads: BTreeMap<u64, (u32, u64)>,
 }
-
+impl Drop for ChildThreads {
+    fn drop(&mut self) {
+        for &(_, id) in self.threads.values() {
+            wps_thread_exit(id, 0);
+        }
+    }
+}
 impl ChildThreads {
     pub fn register(&mut self, pid: u32, tid: u64) {
-        self.owners.insert(tid, pid);
+        if self.threads.contains_key(&tid) {
+            self.retire(tid);
+        }
+        let Ok(owner) = self.processes.entry(pid).or_default().start() else { return };
+        let id = unique_id();
+        let r = wps_thread_create(owner, owner, id, 0, false);
+        if r.error == 0 {
+            wps_close(owner, r.value);
+            self.threads.insert(tid, (pid, id));
+        }
     }
-
     pub fn stop(&mut self, pid: u32) -> Vec<u64> {
-        let mut wake = Vec::new();
-        for (&tid, &owner) in &self.owners {
-            if owner == pid && self.stopping.insert(tid) {
-                wake.push(tid);
-            }
+        let Some(p) = self.processes.get(&pid) else { return Vec::new() };
+        if wps_process_exit(p.pid(), 0).error != 0 {
+            return Vec::new();
         }
-        wake
+        self.threads.iter().filter_map(|(&tid, &(owner, _))| (pid == owner).then_some(tid)).collect()
     }
-
     pub fn live_threads(&self, pid: u32) -> usize {
-        self.owners.values().filter(|&&owner| owner == pid).count()
+        self.processes.get(&pid).map_or(0, |p| wps_live_threads(p.pid()).value as usize)
     }
-
     pub fn cancelled(&self, tid: u64) -> bool {
-        self.stopping.contains(&tid)
+        self.threads.get(&tid).is_some_and(|&(_, id)| wps_thread_snapshot(id, &mut []).flags & 1 != 0)
     }
-
     pub fn has_cancellations(&self) -> bool {
-        !self.stopping.is_empty()
+        self.threads.keys().any(|&tid| self.cancelled(tid))
     }
-
     pub fn retire(&mut self, tid: u64) -> Option<u32> {
-        let pid = self.owners.remove(&tid)?;
-        if self.stopping.remove(&tid) && !self.owners.values().any(|&owner| owner == pid) {
-            Some(pid)
-        } else {
-            None
+        let (pid, id) = self.threads.remove(&tid)?;
+        wps_thread_exit(id, 0);
+        let state = wps_process_state(self.processes[&pid].pid());
+        if state.value != 0 {
+            return None;
         }
+        self.processes.remove(&pid);
+        (state.flags == 2).then_some(pid)
     }
 }
 

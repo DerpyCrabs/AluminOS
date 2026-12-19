@@ -1,0 +1,6 @@
+import pool.{ Growth };
+
+// DL2001
+fn forge() -> Growth {
+    return Growth { base: 4096usize, bytes: 4096usize, demand: false };
+}

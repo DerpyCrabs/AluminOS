@@ -1,0 +1,18 @@
+import leases.{ ThreadLease, StackLease, TlsLease };
+
+// DL2001
+@max_stack(4096)
+fn forge() -> TlsLease {
+    return TlsLease { id: 1u64 };
+}
+
+@max_stack(4096)
+fn forge_stack() -> StackLease {
+    return StackLease { id: 1u64, recyclable: true };
+}
+
+@max_stack(4096)
+fn forge_thread(own t: ThreadLease) -> ThreadLease {
+    let ThreadLease { state, stack, tls } = move t;
+    return ThreadLease { state: state, stack: move stack, tls: move tls };
+}

@@ -1,0 +1,6 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wws_reset };
+static OWNER: OrderedMutex[u32, 1] = OrderedMutex::[u32, 1].new(0u32);
+
+// DL4005
+fn reenter() can(Alloc, LockLevel <= 1) { OWNER.with::[()](|inout value| { wws_reset(); }); }

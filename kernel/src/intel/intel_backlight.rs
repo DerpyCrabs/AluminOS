@@ -1,47 +1,22 @@
-//! Intel Display 14/20/30 eDP DDI A AUX backlight & OLED luminance controller.
-//!
-//! Enforces a safe minimum 5-nit default on VESA eDP 1.4b+/1.5 luminance OLED
-//! panels (such as ThinkPad X1 Carbon Gen 14's 2880x1800 OLED on Panther Lake)
-//! so static boot/desktop imagery never risks burn-in.
+//! DDI A AUX luminance and PWM control for eDP panels.
 #![forbid(unsafe_code)]
 
+use super::{intel_display_power as power, intel_guc_upload::Bus};
+use crate::derpl_bridge::intel_display_ctrl as idc;
 use aluminos_display::displayport::{
-    self, BacklightProtocol, DEFAULT_OLED_NITS, EdpBacklightCaps, ReadError,
+    BacklightProtocol, DEFAULT_OLED_NITS, EdpBacklightCaps, ReadError,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::intel_guc_upload::Bus;
-
-const DC_STATE_EN: u32 = 0x45504;
-const DC_MASK: u32 = (1 << 30) | 0xb;
-const PWR_WELL_CTL2: u32 = 0x45404;
-const PW1_REQUEST: u32 = 1 << 1;
-const PW1_STATE: u32 = 1 << 0;
-const PP_STATUS: u32 = 0xc7200;
-const PP_ON: u32 = 1 << 31;
-const PP_CONTROL: u32 = 0xc7204;
-const EDP_FORCE_VDD: u32 = 1 << 3;
-const DDI_AUX_CTL_A_XE1: u32 = 0x64010;
-const DDI_AUX_CTL_A_XE2: u32 = 0x16fa10;
-const BUSY: u32 = 1 << 31;
-const DONE: u32 = 1 << 30;
-const TIMEOUT: u32 = 1 << 28;
-const RECEIVE_ERROR: u32 = 1 << 25;
-const POWER_REQUEST: u32 = 1 << 19;
-const POWER_STATUS: u32 = 1 << 18;
-
-pub const fn aux_ctl_for(pci_id: u16) -> u32 {
-    if pci_id == 0xb080 {
-        DDI_AUX_CTL_A_XE2
-    } else {
-        DDI_AUX_CTL_A_XE1
-    }
+pub fn aux_ctl_for(pci_id: u16) -> u32 {
+    idc::idc_aux_ctl(pci_id)
 }
 
-static BACKLIGHT_AVAILABLE: AtomicBool = AtomicBool::new(false);
-static CURRENT_NITS: AtomicU32 = AtomicU32::new(DEFAULT_OLED_NITS);
-static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
-static BACKLIGHT_GENERATION: AtomicU32 = AtomicU32::new(0);
+// The owner may complete a write while an input interrupt queues the next step.
+// Publish the request, flags and generation in one compare-and-exchange.
+static LIGHT: AtomicU64 = AtomicU64::new(DEFAULT_OLED_NITS as u64);
+const AVAILABLE: u64 = 1 << 30;
+const PENDING: u64 = 1 << 31;
 static STEP_UP_COUNT: AtomicU32 = AtomicU32::new(0);
 static STEP_DOWN_COUNT: AtomicU32 = AtomicU32::new(0);
 static APPLY_OK_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -58,45 +33,78 @@ pub fn diagnostics() -> (u32, u32, u32, u32, u32) {
     )
 }
 
+fn unpack(word: u64) -> idc::Light {
+    idc::Light {
+        nits: (word & (AVAILABLE - 1)) as u32,
+        generation: (word >> 32) as u32,
+        available: word & AVAILABLE != 0,
+        pending: word & PENDING != 0,
+        ..Default::default()
+    }
+}
+
+fn light() -> idc::Light {
+    unpack(LIGHT.load(Ordering::Acquire))
+}
+
+fn transition(event: u32, value: u32) -> idc::Light {
+    let mut word = LIGHT.load(Ordering::Acquire);
+    loop {
+        let before = unpack(word);
+        let mut next = idc::idc_light_state(before, event, value);
+        if matches!(event, 4 | 6) && before.pending {
+            next.nits = before.nits;
+        }
+        let packed = u64::from(next.nits)
+            | (u64::from(next.generation) << 32)
+            | (u64::from(next.available) * AVAILABLE)
+            | (u64::from(next.pending) * PENDING);
+        match LIGHT.compare_exchange_weak(word, packed, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Counters enter each transition at zero so the result is a delta.
+                if next.up != 0 {
+                    STEP_UP_COUNT.fetch_add(next.up, Ordering::Relaxed);
+                }
+                if next.down != 0 {
+                    STEP_DOWN_COUNT.fetch_add(next.down, Ordering::Relaxed);
+                }
+                if next.ok != 0 {
+                    APPLY_OK_COUNT.fetch_add(next.ok, Ordering::Relaxed);
+                }
+                if next.failed != 0 {
+                    APPLY_ERR_COUNT.fetch_add(next.failed, Ordering::Relaxed);
+                }
+                if next.ok != 0 || next.failed != 0 {
+                    LAST_ERR_CODE.store(next.last, Ordering::Release);
+                }
+                return before;
+            }
+            Err(observed) => word = observed,
+        }
+    }
+}
+
 pub fn mark_available(nits: u32) {
-    CURRENT_NITS.store(
-        nits.clamp(displayport::OLED_MIN_NITS, displayport::OLED_MAX_NITS),
-        Ordering::Release,
-    );
-    BACKLIGHT_AVAILABLE.store(true, Ordering::Release);
+    transition(0, nits);
 }
-
 pub fn request_step(up: bool) {
-    if up {
-        STEP_UP_COUNT.fetch_add(1, Ordering::Relaxed);
-    } else {
-        STEP_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
-    }
-    let _ = CURRENT_NITS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        Some(displayport::step_oled_nits(cur, up))
-    });
-    PENDING_APPLY.store(true, Ordering::Release);
-    BACKLIGHT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    transition(if up { 1 } else { 2 }, 0);
 }
-
 pub fn generation() -> u32 {
-    BACKLIGHT_GENERATION.load(Ordering::Acquire)
+    light().generation
 }
-
 pub fn percent() -> u8 {
-    let nits = current_nits();
-    let steps = displayport::OLED_STEPS_NITS;
-    let idx = steps.iter().position(|&s| s >= nits).unwrap_or(steps.len() - 1);
-    if idx == 0 {
-        return 5;
-    }
-    let max_idx = steps.len().saturating_sub(1).max(1);
-    ((idx * 100 + max_idx / 2) / max_idx).min(100) as u8
+    idc::idc_percent(current_nits()) as u8
 }
-
 pub fn has_pending() -> bool {
-    BACKLIGHT_AVAILABLE.load(Ordering::Acquire)
-        && PENDING_APPLY.load(Ordering::Acquire)
+    let s = light();
+    s.available && s.pending
+}
+pub fn is_available() -> bool {
+    light().available
+}
+pub fn current_nits() -> u32 {
+    light().nits
 }
 
 pub fn observe_event(event: aluminos_input::Event) {
@@ -134,361 +142,302 @@ pub struct BacklightInfo {
     pub applied_millinits: u32,
 }
 
-pub fn is_available() -> bool {
-    BACKLIGHT_AVAILABLE.load(Ordering::Acquire)
-}
-
-pub fn current_nits() -> u32 {
-    CURRENT_NITS.load(Ordering::Acquire)
-}
-
-fn wait_until<B: Bus>(
-    bus: &mut B,
-    mut ready: impl FnMut(&mut B) -> Result<bool, Error<B::Fault>>,
-    timeout_ns: u64,
-) -> Result<(), Error<B::Fault>> {
+fn panel_wait<B: Bus>(bus: &mut B, i: u32, reg: u32) -> Result<(), Error<B::Fault>> {
     let start = bus.now_ns();
-    for _ in 0..1_000_000 {
-        if ready(bus)? {
-            return Ok(());
+    let poll = bus.now_ns();
+    let mut attempt = 0;
+    loop {
+        let v = if reg != 0 {
+            bus.read(reg).map_err(Error::Io)?
+        } else {
+            0
+        };
+        let now = bus.now_ns();
+        match idc::idc_panel_wait(
+            i,
+            attempt,
+            v,
+            now.wrapping_sub(start),
+            now.wrapping_sub(poll),
+        ) {
+            0 => return Ok(()),
+            u32::MAX => bus.relax(),
+            2 => return Err(Error::Unavailable(reg)),
+            _ => return Err(Error::Timeout),
         }
-        if bus.now_ns().wrapping_sub(start) >= timeout_ns {
-            break;
-        }
-        bus.relax();
+        attempt += 1;
     }
-    Err(Error::Timeout)
 }
 
-fn delay_us<B: Bus>(bus: &mut B, us: u64) -> Result<(), Error<B::Fault>> {
-    let start = bus.now_ns();
-    let target = us * 1000;
-    wait_until(
-        bus,
-        |b| Ok(b.now_ns().wrapping_sub(start) >= target),
-        target + 2_000_000,
-    )
-}
-
-/// Temporarily wake Display DC5/DC6, eDP AUX VDD (if panel power is off), and
-/// DDI A AUX power for bounded AUX transactions.
 fn with_aux_a_power<B: Bus, T>(
     bus: &mut B,
-    aux_ctl: u32,
+    ctl: u32,
     operation: impl FnOnce(&mut B) -> Result<T, Error<B::Fault>>,
 ) -> Result<T, Error<B::Fault>> {
-    let dc_before = bus.read(DC_STATE_EN).map_err(Error::Io)?;
-    if dc_before == u32::MAX {
-        return Err(Error::Unavailable(DC_STATE_EN));
-    }
-    let cleared_dc = dc_before & DC_MASK != 0;
-    if cleared_dc {
-        let target = dc_before & !DC_MASK;
-        bus.write(DC_STATE_EN, target).map_err(Error::Io)?;
-        let mut stable = 0u32;
-        for _ in 0..100 {
-            let v = bus.read(DC_STATE_EN).map_err(Error::Io)?;
-            if v == u32::MAX {
-                return Err(Error::Unavailable(DC_STATE_EN));
-            }
-            if v & DC_MASK == 0 {
-                stable += 1;
-                if stable >= 7 {
-                    break;
+    let mut s = idc::AuxPower {
+        ctl,
+        dc: 0,
+        pw: u32::MAX,
+        status: u32::MAX,
+        panel: u32::MAX,
+        before: u32::MAX,
+        current: u32::MAX,
+    };
+    let result = (|| {
+        for i in 0..=13 {
+            let a = idc::idc_aux_power(s, i);
+            match a.op {
+                idc::SKIP => (),
+                idc::WRITE => bus.write(a.reg, a.value).map_err(Error::Io)?,
+                idc::STABLE => power::stable(bus, a, true).map_err(|e| match e {
+                    power::Error::Io(e) => Error::Io(e),
+                    power::Error::Unavailable(r) => Error::Unavailable(r),
+                    _ => Error::Timeout,
+                })?,
+                idc::WAIT | idc::DELAY => {
+                    let _ = panel_wait(bus, i, a.reg);
                 }
-            } else {
-                stable = 0;
-                bus.write(DC_STATE_EN, target).map_err(Error::Io)?;
-            }
-            bus.relax();
-        }
-        if stable < 7 {
-            return Err(Error::Timeout);
-        }
-    }
-
-    let pw_before = bus.read(PWR_WELL_CTL2).map_err(Error::Io)?;
-    let acquired_pw1 = pw_before != u32::MAX && pw_before & PW1_STATE == 0;
-    if acquired_pw1 {
-        bus.write(PWR_WELL_CTL2, pw_before | PW1_REQUEST)
-            .map_err(Error::Io)?;
-        let _ = wait_until(
-            bus,
-            |b| {
-                let v = b.read(PWR_WELL_CTL2).map_err(Error::Io)?;
-                Ok(v != u32::MAX && v & PW1_STATE != 0)
-            },
-            10_000_000,
-        );
-    }
-
-    // If eDP panel power is currently off (e.g. after Linux xe unbind in VFIO),
-    // force AUX VDD only (without enabling backlight) so DPCD AUX can respond.
-    let pp_status = bus.read(PP_STATUS).map_err(Error::Io)?;
-    let pp_ctrl_before = bus.read(PP_CONTROL).map_err(Error::Io)?;
-    let forced_vdd = pp_status != u32::MAX
-        && pp_ctrl_before != u32::MAX
-        && (pp_status & PP_ON == 0)
-        && (pp_ctrl_before & EDP_FORCE_VDD == 0);
-    if forced_vdd {
-        bus.write(PP_CONTROL, pp_ctrl_before | EDP_FORCE_VDD)
-            .map_err(Error::Io)?;
-        let _ = bus.read(PP_CONTROL);
-        // Panel T1+T3 VDD-to-AUX settle (~200 ms max on eDP panels; bounded 120 ms).
-        let _ = delay_us(bus, 120_000);
-    }
-
-    let ctl_before = bus.read(aux_ctl).map_err(Error::Io)?;
-    if ctl_before == u32::MAX {
-        if forced_vdd {
-            let _ = bus.write(PP_CONTROL, pp_ctrl_before);
-        }
-        if acquired_pw1 {
-            let _ = bus.write(PWR_WELL_CTL2, pw_before);
-        }
-        if cleared_dc {
-            let _ = bus.write(DC_STATE_EN, dc_before);
-        }
-        return Err(Error::Unavailable(aux_ctl));
-    }
-    let acquired_aux_power = ctl_before & POWER_REQUEST == 0;
-    if acquired_aux_power {
-        bus.write(aux_ctl, ctl_before | POWER_REQUEST)
-            .map_err(Error::Io)?;
-        // Display 14/20/30: wait for POWER_STATUS (bit 18), or bounded 600us settle.
-        let start = bus.now_ns();
-        let _ = wait_until(
-            bus,
-            |b| {
-                let v = b.read(aux_ctl).map_err(Error::Io)?;
-                if v == u32::MAX {
-                    return Err(Error::Unavailable(aux_ctl));
+                idc::READ | idc::RAW => {
+                    let read = bus.read(a.reg);
+                    if i == 9 {
+                        continue;
+                    }
+                    let value = read.map_err(Error::Io)?;
+                    if a.op == idc::READ && value == u32::MAX {
+                        return Err(Error::Unavailable(a.reg));
+                    }
+                    match i {
+                        0 => s.dc = value,
+                        3 => s.pw = value,
+                        6 => s.status = value,
+                        7 => s.panel = value,
+                        11 => s.before = value,
+                        _ => unreachable!(),
+                    }
                 }
-                Ok(v & POWER_STATUS != 0 || b.now_ns().wrapping_sub(start) >= 600_000)
-            },
-            2_000_000,
-        );
-    }
-
-    let result = operation(bus);
-
-    if acquired_aux_power {
-        if let Ok(cur) = bus.read(aux_ctl) {
-            if cur != u32::MAX && cur & BUSY == 0 {
-                let _ = bus.write(aux_ctl, cur & !POWER_REQUEST);
+                _ => return Err(Error::Unavailable(ctl)),
             }
         }
-    }
-    if forced_vdd {
-        let _ = bus.write(PP_CONTROL, pp_ctrl_before);
-    }
-    if acquired_pw1 {
-        let _ = bus.write(PWR_WELL_CTL2, pw_before);
-    }
-    if cleared_dc {
-        let _ = bus.write(DC_STATE_EN, dc_before);
+        operation(bus)
+    })();
+    for i in 14..=18 {
+        let a = idc::idc_aux_power(s, i);
+        match a.op {
+            idc::RAW => s.current = bus.read(a.reg).unwrap_or(u32::MAX),
+            idc::WRITE => {
+                let _ = bus.write(a.reg, a.value);
+            }
+            _ => (),
+        }
     }
     result
 }
 
-/// One raw DDI A AUX transaction on `aux_ctl` (`0x64010` on Display 14, `0x16fa10` on Display 20/30).
+fn status<B: Bus>(bus: &mut B, ctl: u32, mut phase: u32) -> Result<u32, Error<B::Fault>> {
+    let mut start = if phase == 0 { 0 } else { bus.now_ns() };
+    let mut attempt = 0;
+    loop {
+        let v = bus.read(ctl).map_err(Error::Io)?;
+        let elapsed = if phase == 0 {
+            0
+        } else {
+            bus.now_ns().wrapping_sub(start)
+        };
+        let a = idc::idc_aux_status(phase, ctl, v, attempt, elapsed);
+        match a.op {
+            idc::END => return Ok(v),
+            idc::WRITE => {
+                bus.write(a.reg, a.value).map_err(Error::Io)?;
+                return Ok(v);
+            }
+            idc::SKIP if phase == 0 => {
+                phase = 1;
+                start = bus.now_ns();
+            }
+            idc::SKIP => {
+                bus.relax();
+                attempt += 1;
+            }
+            _ => {
+                return Err(match a.value {
+                    2 => Error::Unavailable(a.extra),
+                    3 => Error::Busy,
+                    _ => Error::Timeout,
+                });
+            }
+        }
+    }
+}
+
 pub fn aux_a_exchange_at<B: Bus>(
     bus: &mut B,
     aux_ctl: u32,
     send: &[u8],
     recv: &mut [u8],
 ) -> Result<usize, Error<B::Fault>> {
-    if !(1..=20).contains(&send.len()) || !(1..=20).contains(&recv.len()) {
-        return Err(Error::Size);
-    }
-    let mut before = bus.read(aux_ctl).map_err(Error::Io)?;
-    if before == u32::MAX || before & POWER_REQUEST == 0 {
-        return Err(Error::Unavailable(before));
-    }
-    if before & BUSY != 0 {
-        let wait_start = bus.now_ns();
-        for _ in 0..100_000 {
-            before = bus.read(aux_ctl).map_err(Error::Io)?;
-            if before == u32::MAX {
-                return Err(Error::Unavailable(aux_ctl));
+    let mut tx = idc::Packet {
+        len: send.len().try_into().map_err(|_| Error::Size)?,
+        ..Default::default()
+    };
+    tx.bytes
+        .get_mut(..send.len())
+        .ok_or(Error::Size)?
+        .copy_from_slice(send);
+    let capacity = recv.len().try_into().map_err(|_| Error::Size)?;
+    let mut rx = idc::Packet {
+        len: capacity,
+        ..Default::default()
+    };
+    let mut completion = 0;
+    let mut i = 0;
+    loop {
+        let a = idc::idc_exchange(aux_ctl, tx, capacity, completion, i);
+        match a.op {
+            idc::ERROR if a.value == 4 => return Err(Error::Size),
+            idc::ERROR => return Err(Error::Status(a.extra)),
+            idc::WRITE => {
+                if i == 0 {
+                    status(bus, aux_ctl, 0)?;
+                }
+                bus.write(a.reg, a.value).map_err(Error::Io)?;
+                if i == 5 {
+                    completion = status(bus, aux_ctl, 2)?;
+                }
             }
-            if before & BUSY == 0 {
-                break;
+            idc::RAW => rx = idc::idc_receive(rx, i - 6, bus.read(a.reg).map_err(Error::Io)?),
+            idc::END => {
+                let n = a.value as usize;
+                recv[..n].copy_from_slice(&rx.bytes[..n]);
+                return Ok(n);
             }
-            if bus.now_ns().wrapping_sub(wait_start) >= 10_000_000 {
-                return Err(Error::Busy);
-            }
-            bus.relax();
+            idc::SKIP => (),
+            _ => return Err(Error::Size),
         }
-        if before & BUSY != 0 {
-            return Err(Error::Busy);
-        }
+        i += 1;
     }
-    for (i, chunk) in send.chunks(4).enumerate() {
-        let mut word = [0u8; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        bus.write(aux_ctl + 4 + 4 * i as u32, u32::from_be_bytes(word))
-            .map_err(Error::Io)?;
-    }
-    let clear = DONE | TIMEOUT | RECEIVE_ERROR;
-    bus.write(
-        aux_ctl,
-        BUSY | clear
-            | POWER_REQUEST
-            | (3 << 26)
-            | ((send.len() as u32) << 20)
-            | (17 << 5)
-            | 31,
-    )
-    .map_err(Error::Io)?;
-    let start = bus.now_ns();
-    for _ in 0..100_000 {
-        let status = bus.read(aux_ctl).map_err(Error::Io)?;
-        if status == u32::MAX {
-            return Err(Error::Unavailable(aux_ctl));
-        }
-        if status & BUSY == 0 {
-            bus.write(aux_ctl, status | clear).map_err(Error::Io)?;
-            if status & clear != DONE {
-                return Err(Error::Status(status));
-            }
-            let n = ((status >> 20) & 31) as usize;
-            if n == 0 || n > recv.len() {
-                return Err(Error::Size);
-            }
-            for (i, chunk) in recv[..n].chunks_mut(4).enumerate() {
-                let word = bus
-                    .read(aux_ctl + 4 + 4 * i as u32)
-                    .map_err(Error::Io)?
-                    .to_be_bytes();
-                chunk.copy_from_slice(&word[..chunk.len()]);
-            }
-            return Ok(n);
-        }
-        if bus.now_ns().wrapping_sub(start) >= 10_000_000 {
-            break;
-        }
-        bus.relax();
-    }
-    Err(Error::Timeout)
 }
 
-fn with_defer_retry<B: Bus, T>(
+fn dpcd<B: Bus>(bus: &mut B, ctl: u32, a: idc::Action) -> Result<u32, Error<B::Fault>> {
+    let tx = idc::idc_packet(a);
+    let mut rx = idc::Packet::default();
+    let writing = a.op == idc::DPCD_WRITE;
+    let capacity = if writing { 2 } else { a.extra as usize + 1 };
+    rx.len = aux_a_exchange_at(
+        bus,
+        ctl,
+        &tx.bytes[..tx.len as usize],
+        &mut rx.bytes[..capacity],
+    )? as u32;
+    let fault = match idc::idc_reply(rx, a.extra, writing) {
+        0 => return Ok(u32::from_le_bytes(rx.bytes[1..5].try_into().unwrap())),
+        1 => ReadError::Bounds,
+        3 => ReadError::Nack,
+        4 => ReadError::Defer,
+        _ => ReadError::InvalidReply,
+    };
+    Err(Error::Reply(fault))
+}
+
+fn brightness<B: Bus>(
     bus: &mut B,
-    mut op: impl FnMut(&mut B) -> Result<T, ReadError<Error<B::Fault>>>,
-) -> Result<T, Error<B::Fault>> {
-    for _ in 0..7 {
-        match op(bus) {
-            Ok(v) => return Ok(v),
-            Err(ReadError::Defer) => delay_us(bus, 400)?,
-            Err(ReadError::Transport(e)) => return Err(e),
-            Err(ReadError::Bounds) => return Err(Error::Reply(ReadError::Bounds)),
-            Err(ReadError::Nack) => return Err(Error::Reply(ReadError::Nack)),
-            Err(ReadError::InvalidReply) => return Err(Error::Reply(ReadError::InvalidReply)),
+    ctl: u32,
+    nits: Option<u32>,
+) -> Result<BacklightInfo, Error<B::Fault>> {
+    let mut b = idc::Brightness {
+        initial: nits.is_none(),
+        nits: nits.unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut previous = None;
+    let mut i = 0;
+    let mut attempt = 0;
+    let mut applied = None;
+    let mut protocol = None;
+    loop {
+        let a = idc::idc_brightness(b, i);
+        match a.op {
+            idc::END => {
+                return Ok(BacklightInfo {
+                    caps: EdpBacklightCaps {
+                        rev: b.caps.rev,
+                        general_cap1: b.caps.general_cap1,
+                        adjust_cap: b.caps.adjust_cap,
+                        general_cap2: b.caps.general_cap2,
+                    },
+                    protocol: protocol.ok_or(Error::UnsupportedPanel)?,
+                    previous_millinits: previous,
+                    applied_millinits: applied.unwrap_or(a.value),
+                });
+            }
+            idc::SKIP => (),
+            idc::DPCD_READ | idc::DPCD_WRITE => {
+                let mut result = dpcd(bus, ctl, a);
+                if matches!(result, Err(Error::Reply(ReadError::Defer))) {
+                    let retry = idc::idc_retry(i, attempt);
+                    result = match panel_wait(bus, i, 0) {
+                        Ok(()) if retry.op == idc::DELAY && retry.extra != u32::MAX => {
+                            i = retry.extra;
+                            attempt += 1;
+                            continue;
+                        }
+                        Ok(()) => Err(Error::Timeout),
+                        Err(e) => Err(e),
+                    };
+                }
+                if i == 1 {
+                    previous = result.ok();
+                    b.previous = previous.unwrap_or_default();
+                } else {
+                    let v = result?;
+                    match i {
+                        0 => {
+                            let [rev, general_cap1, adjust_cap, general_cap2] = v.to_le_bytes();
+                            b.caps = idc::EdpBacklightCaps {
+                                rev,
+                                general_cap1,
+                                adjust_cap,
+                                general_cap2,
+                            };
+                        }
+                        2 => b.mode = v as u8,
+                        4 => {
+                            protocol = Some(match a.extra {
+                                3 => BacklightProtocol::LuminanceMillinits,
+                                2 => BacklightProtocol::AuxPwm16,
+                                _ => BacklightProtocol::AuxPwm8,
+                            })
+                        }
+                        5 => applied = Some(v),
+                        _ => (),
+                    }
+                }
+            }
+            _ => return Err(Error::UnsupportedPanel),
         }
+        if i < 2 {
+            attempt = 0;
+        }
+        i += 1;
     }
-    Err(Error::Timeout)
 }
 
-/// Probe the eDP panel over DDI A AUX and immediately program minimum safe
-/// brightness (5 nits = 5000 millinits for OLED luminance panels).
 pub fn enforce_default_edp_backlight_at<B: Bus>(
     bus: &mut B,
     aux_ctl: u32,
 ) -> Result<BacklightInfo, Error<B::Fault>> {
-    let info = with_aux_a_power(bus, aux_ctl, |bus| {
-        let caps = with_defer_retry(bus, |b| {
-            displayport::read_edp_backlight_caps(|tx, rx| aux_a_exchange_at(b, aux_ctl, tx, rx))
-        })?
-        .ok_or(Error::UnsupportedPanel)?;
-        let protocol = caps.protocol().ok_or(Error::UnsupportedPanel)?;
-        match protocol {
-            BacklightProtocol::LuminanceMillinits => {
-                let previous = with_defer_retry(bus, |b| {
-                    displayport::read_edp_luminance_millinits(|tx, rx| {
-                        aux_a_exchange_at(b, aux_ctl, tx, rx)
-                    })
-                })
-                .ok();
-                let target_millinits = match previous {
-                    Some(prev)
-                        if prev >= 5_000
-                            && prev <= displayport::OLED_MAX_NITS * 1000 =>
-                    {
-                        prev
-                    }
-                    _ => DEFAULT_OLED_NITS * 1000,
-                };
-                let applied = with_defer_retry(bus, |b| {
-                    displayport::write_edp_luminance_millinits(target_millinits, |tx, rx| {
-                        aux_a_exchange_at(b, aux_ctl, tx, rx)
-                    })
-                })?;
-                Ok(BacklightInfo {
-                    caps,
-                    protocol,
-                    previous_millinits: previous,
-                    applied_millinits: applied,
-                })
-            }
-            BacklightProtocol::AuxPwm16 | BacklightProtocol::AuxPwm8 => {
-                // Safe dim minimum (~2% PWM) for non-luminance AUX panels.
-                with_defer_retry(bus, |b| {
-                    displayport::write_edp_aux_brightness(protocol, 1310, |tx, rx| {
-                        aux_a_exchange_at(b, aux_ctl, tx, rx)
-                    })
-                })?;
-                Ok(BacklightInfo {
-                    caps,
-                    protocol,
-                    previous_millinits: None,
-                    applied_millinits: DEFAULT_OLED_NITS * 1000,
-                })
-            }
-        }
-    })?;
-    BACKLIGHT_AVAILABLE.store(true, Ordering::Release);
-    CURRENT_NITS.store((info.applied_millinits / 1000).max(displayport::OLED_MIN_NITS), Ordering::Release);
+    let info = with_aux_a_power(bus, aux_ctl, |bus| brightness(bus, aux_ctl, None))?;
+    transition(6, info.applied_millinits);
     Ok(info)
 }
 
-/// Set eDP panel brightness to `nits` (clamped safely to `OLED_MIN_NITS..=OLED_MAX_NITS`).
 pub fn set_edp_backlight_nits_at<B: Bus>(
     bus: &mut B,
     aux_ctl: u32,
     nits: u32,
 ) -> Result<u32, Error<B::Fault>> {
-    let clamped_nits = nits.clamp(displayport::OLED_MIN_NITS, displayport::OLED_MAX_NITS);
-    let applied_nits = with_aux_a_power(bus, aux_ctl, |bus| {
-        let caps = with_defer_retry(bus, |b| {
-            displayport::read_edp_backlight_caps(|tx, rx| aux_a_exchange_at(b, aux_ctl, tx, rx))
-        })?
-        .ok_or(Error::UnsupportedPanel)?;
-        let protocol = caps.protocol().ok_or(Error::UnsupportedPanel)?;
-        match protocol {
-            BacklightProtocol::LuminanceMillinits => {
-                let applied_mn = with_defer_retry(bus, |b| {
-                    displayport::write_edp_luminance_millinits(clamped_nits * 1000, |tx, rx| {
-                        aux_a_exchange_at(b, aux_ctl, tx, rx)
-                    })
-                })?;
-                Ok(applied_mn / 1000)
-            }
-            BacklightProtocol::AuxPwm16 | BacklightProtocol::AuxPwm8 => {
-                let span = displayport::OLED_MAX_NITS - displayport::OLED_MIN_NITS;
-                let frac = ((u64::from(clamped_nits - displayport::OLED_MIN_NITS) * 65535) / u64::from(span)) as u16;
-                with_defer_retry(bus, |b| {
-                    displayport::write_edp_aux_brightness(protocol, frac.max(1310), |tx, rx| {
-                        aux_a_exchange_at(b, aux_ctl, tx, rx)
-                    })
-                })?;
-                Ok(clamped_nits)
-            }
-        }
-    })?;
-    BACKLIGHT_AVAILABLE.store(true, Ordering::Release);
-    CURRENT_NITS.store(applied_nits.max(displayport::OLED_MIN_NITS), Ordering::Release);
-    Ok(applied_nits)
+    let info = with_aux_a_power(bus, aux_ctl, |bus| brightness(bus, aux_ctl, Some(nits)))?;
+    transition(6, info.applied_millinits);
+    Ok(info.applied_millinits / 1000)
 }
 
 #[cfg(not(test))]
@@ -579,10 +528,11 @@ pub fn service_pending(
     device: &crate::pci_device::Device<'_>,
     host: &crate::acpi_host::BootstrapHost,
 ) {
-    if !PENDING_APPLY.swap(false, Ordering::AcqRel) {
+    let request = transition(3, 0);
+    if !request.pending {
         return;
     }
-    let target = current_nits();
+    let target = request.nits;
     let Ok(id_word) = device.config_read(0, aluminos_acpi::host::Width::U32) else {
         return;
     };
@@ -595,14 +545,12 @@ pub fn service_pending(
         set_edp_backlight_nits_at(bus, aux_ctl, target)
     }) {
         Ok(applied) => {
-            APPLY_OK_COUNT.fetch_add(1, Ordering::Relaxed);
-            LAST_ERR_CODE.store(0, Ordering::Release);
+            transition(4, applied * 1000);
             crate::application_runtime::log_line(format_args!(
                 "AluminOS: Intel eDP backlight updated nits={applied}"
             ));
         }
         Err(error) => {
-            APPLY_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
             let code = match &error {
                 Error::Io(_) => 1,
                 Error::Unavailable(_) => 2,
@@ -613,10 +561,150 @@ pub fn service_pending(
                 Error::UnsupportedPanel => 6,
                 Error::Reply(_) => 7,
             };
-            LAST_ERR_CODE.store(code, Ordering::Release);
+            transition(5, code);
             crate::application_runtime::log_line(format_args!(
                 "AluminOS: Intel eDP backlight failed target={target} err={error:?}"
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aluminos_input::{Event, Key, KeyState, MediaKey};
+    use std::collections::VecDeque;
+
+    const CTL: u32 = 0x16fa10;
+    const POWER: u32 = 1 << 19;
+
+    struct Panel {
+        replies: VecDeque<Vec<u8>>,
+        requests: Vec<Vec<u8>>,
+        data: [u8; 20],
+        ctl: u32,
+        now: u64,
+    }
+
+    impl Panel {
+        fn new(replies: &[&[u8]]) -> Self {
+            Self {
+                replies: replies.iter().map(|r| r.to_vec()).collect(),
+                requests: vec![],
+                data: [0; 20],
+                ctl: 0,
+                now: 0,
+            }
+        }
+    }
+
+    impl Bus for Panel {
+        type Fault = ();
+        fn read(&mut self, reg: u32) -> Result<u32, ()> {
+            Ok(match reg {
+                CTL => self.ctl,
+                0x45404 => 1,
+                0xc7200 => 1 << 31,
+                0x45504 | 0xc7204 => 0,
+                _ => {
+                    let i = (reg - CTL - 4) as usize;
+                    u32::from_be_bytes(self.data[i..i + 4].try_into().unwrap())
+                }
+            })
+        }
+        fn write(&mut self, reg: u32, value: u32) -> Result<(), ()> {
+            if reg == CTL {
+                if value >> 31 != 0 {
+                    self.requests
+                        .push(self.data[..((value >> 20) & 31) as usize].to_vec());
+                    let reply = self.replies.pop_front().unwrap();
+                    self.data[..reply.len()].copy_from_slice(&reply);
+                    self.ctl = POWER | (1 << 30) | ((reply.len() as u32) << 20);
+                } else {
+                    self.ctl = value & POWER;
+                }
+            } else {
+                let i = (reg - CTL - 4) as usize;
+                self.data[i..i + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            Ok(())
+        }
+        fn now_ns(&mut self) -> u64 {
+            self.now += 100_000;
+            self.now
+        }
+        fn relax(&mut self) {}
+        fn publish(&mut self) {}
+    }
+
+    #[test]
+    fn brightness_preserves_luminance_retries_writes_and_queues_keys() {
+        assert_eq!(aux_ctl_for(0xb080), CTL);
+        assert_eq!(aux_ctl_for(0x7d55), 0x64010);
+        let mut bus = Panel::new(&[
+            &[0, 5, 0, 0, 16],
+            &[0, 0x98, 0x3a, 0],
+            &[0, 0x40],
+            &[0],
+            &[0x20],
+            &[0, 0xc2],
+            &[0],
+            &[0, 0x98, 0x3a, 0],
+        ]);
+        let info = enforce_default_edp_backlight_at(&mut bus, CTL).unwrap();
+        assert_eq!(info.protocol, BacklightProtocol::LuminanceMillinits);
+        assert_eq!(info.previous_millinits, Some(15_000));
+        assert_eq!(info.applied_millinits, 15_000);
+        assert_eq!(bus.requests[3], [0x80, 7, 0x21, 0, 0xc2]);
+        assert_eq!(bus.requests[4], [0x80, 7, 0x34, 2, 0x98, 0x3a, 0]);
+        assert_eq!(bus.requests[5], bus.requests[2]);
+        assert_eq!(bus.requests[6], bus.requests[4]);
+        assert_eq!(bus.ctl, 0);
+        assert!(is_available());
+        for (cap, expected) in [(6, &[0xff, 0xff][..]), (2, &[0xff][..])] {
+            let mut bus = Panel::new(&[&[0, 4, 1, cap, 0], &[0, 2], &[0]]);
+            assert_eq!(set_edp_backlight_nits_at(&mut bus, CTL, 1000), Ok(496));
+            assert_eq!(&bus.requests[2][4..], expected);
+            assert_eq!(bus.ctl, 0);
+        }
+        mark_available(0);
+        assert_eq!((current_nits(), percent()), (5, 5));
+        let generation_before = generation();
+        for state in [KeyState::Pressed, KeyState::Repeat, KeyState::Released] {
+            observe_event(Event::Key {
+                key: Key::Media(MediaKey::BrightnessUp),
+                state,
+            });
+        }
+        assert_eq!(generation(), generation_before + 2);
+        assert_eq!(transition(3, 0).nits, 30);
+        assert!(!has_pending());
+        request_step(false);
+        transition(4, 30_000);
+        assert!(has_pending());
+        assert_eq!((current_nits(), percent()), (15, 10));
+        assert_eq!(diagnostics(), (2, 1, 1, 0, 0));
+        transition(3, 0);
+    }
+
+    #[test]
+    fn failed_aux_requests_restore_power_and_bound_defer() {
+        let mut bus = Panel::new(&[&[0x20][..]; 7]);
+        assert_eq!(
+            enforce_default_edp_backlight_at(&mut bus, CTL),
+            Err(Error::Timeout)
+        );
+        assert_eq!(bus.requests.len(), 7);
+        assert_eq!(bus.ctl, 0);
+        let mut bus = Panel::new(&[&[0, 0, 1, 6, 16]]);
+        assert_eq!(
+            enforce_default_edp_backlight_at(&mut bus, CTL),
+            Err(Error::UnsupportedPanel)
+        );
+        assert_eq!(bus.ctl, 0);
+        assert_eq!(
+            aux_a_exchange_at(&mut bus, CTL, &[], &mut [0]),
+            Err(Error::Size)
+        );
     }
 }

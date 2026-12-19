@@ -1,0 +1,24 @@
+// Native DerpUI. See vendor/derp-ui/src/tokens.css and ui/LICENSE.
+// Values use Rune's straight sRGB 0xRRGGBBAA, distances use logical pixels.
+pub const BG: u32 = 0x1c1c1fffu32;
+// color-mix(in srgb, var(--derp-bg) 74%, black)
+pub const TASKBAR: u32 = 0x151517ffu32;
+pub const SUBTLE: u32 = 0x8b8b95ffu32;
+pub const PANEL: u32 = 0x252529ffu32;
+pub const RAISED: u32 = 0x303036ffu32;
+pub const HOVER: u32 = 0x3a3a41ffu32;
+pub const PRESS: u32 = 0x44444dffu32;
+pub const TEXT: u32 = 0xf1f1f4ffu32;
+pub const MUTED: u32 = 0xb4b4bdffu32;
+pub const LINE: u32 = 0xffffff1au32;
+pub const EDGE: u32 = 0xffffff33u32;
+pub const ACCENT: u32 = 0x68b9ffffu32;
+pub const ACCENT_INK: u32 = 0x101720ffu32;
+pub const ERROR: u32 = 0xf28b8bffu32;
+pub const ERROR_SOFT: u32 = 0xf28b8b2eu32;
+
+pub const SURFACE_RADIUS: f32 = 14.0;
+pub const INSET: f32 = 6.0;
+pub const ITEM_RADIUS: f32 = SURFACE_RADIUS - INSET;
+pub const CONTROL_RADIUS: f32 = 6.0;
+pub const CONTROL_NS: u64 = 130_000_000u64;

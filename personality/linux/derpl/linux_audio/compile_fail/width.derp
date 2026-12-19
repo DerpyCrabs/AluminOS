@@ -1,0 +1,4 @@
+import mixer.{ laud_mix_f32 };
+
+// DL2002
+fn wrong_width(out: MutSlice[i16]) -> u32 { return laud_mix_f32(out, 1); }

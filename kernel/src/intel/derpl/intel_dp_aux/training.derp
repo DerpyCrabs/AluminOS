@@ -1,0 +1,217 @@
+import common.{ Bus, Route, Fault, CONFIG, CR, ON, ADDRESS, UNAVAILABLE, SIZE, BUSY, fail, done, read, checked, write, update, wait_bits, pause, low, high };
+import wire.{ packet, native, send, request };
+import link.{ TrainingPlan, Training, plan, advance, setting, stream_m_n };
+import connection.{ Connection, Mode, selected };
+import phy.{ levels, program, lfps };
+
+fn pattern(io: Bus, ctl: u32, aux: u32, value: u32) -> Result[(), Fault]
+ensures(match result { Ok(_) => value <= 3u32 || value == 7u32, Err(_) => true, }) {
+    let hw = match value { 0u32 => 3u32, 1u32 => 0u32, 2u32 => 1u32, 3u32 => 4u32, 7u32 => 5u32, _ => { return Err(fail(CONFIG)); }, };
+    let v = try read(io, ctl);
+    if v == u32.MAX || (v & ON) == 0u32 { return Err(fail(CONFIG)); }
+    try write(io, ctl, (v & ~0x700u32) | (hw << 8u32));
+    let scramble = if value >= 1u32 && value <= 3u32 { 32u32 } else { 0u32 };
+    return send(io, aux, 0x102, 1, value | scramble, true);
+}
+
+fn phases(io: Bus, r: Route, ctl: u32, p: TrainingPlan) -> Result[(), Fault] {
+    var s = Training { ..default };
+    for i in 0usize..25usize {
+        if s.attempt == 0u32 { try pattern(io, ctl, r.aux, s.pattern); }
+        try levels(io, r, s.swing, s.emphasis);
+        let value = setting(s.swing, s.emphasis);
+        try send(io, r.aux, 0x103, 4, value *% 0x01010101u32, true);
+        let us = if s.pattern == 1u32 { p.recovery_us } else { p.equalization_us };
+        try pause(io, (us as u64) * 1000u64, true);
+        let status = try request(io, r.aux, 0x202, packet(6, 0), false, 1);
+        s = advance(s, p.pattern, 4, status);
+        if s.error != 0u32 { return Err(fail(s.error)); }
+        if s.pattern == 0u32 { return Ok(()); }
+    }
+    return Err(fail(CR));
+}
+
+fn run(io: Bus, c: Connection, ctl: u32) -> Result[(), Fault] {
+    let r = c.route;
+    let p = plan(c.caps, c.rates, r.edp);
+    if p.error != 0u32 { return Err(fail(p.error)); }
+    let l = selected(c);
+    if l.lanes != 4u32 || c.maximum < 4u32 { return Err(fail(CONFIG)); }
+    try send(io, r.aux, 0x107, 2, if r.display30 && r.edp { 0x180u32 } else { 256u32 }, true);
+    if p.rate_index < 8u32 { try send(io, r.aux, 0x115, 1, p.rate_index, true); }
+    try send(io, r.aux, 0x100, 2, l.rate | (if p.enhanced { 0x8400u32 } else { 0x400u32 }), true);
+    let result = phases(io, r, ctl, p);
+    let stop = pattern(io, ctl, r.aux, 0);
+    return match result { Err(e) => Err(e), Ok(_) => stop, };
+}
+
+fn power(io: Bus, b: u32, state: u32) -> Result[(), Fault] {
+    try update(io, b +% 4u32, 0xff0000, state *% 0x110000u32);
+    try wait_bits(io, b +% 64u32, ON, 0, 1000000);
+    try wait_bits(io, b +% 68u32, ON, 0, 1000000);
+    try update(io, b +% 4u32, 0x3000000, 0x3000000);
+    return wait_bits(io, b +% 4u32, 0x3000000, 0, 1000000);
+}
+
+pub fn start_clock(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => c.clock, Err(_) => true, }) {
+    let l = selected(c);
+    if c.maximum != 4u32 || l.lanes != 4u32 { return Err(fail(ADDRESS)); }
+    let r = c.route;
+    let b = r.base;
+    let clk = b +% 96u32;
+    try wait_bits(io, r.ddi, ON, 0, 0);
+    if !r.edp { try wait_bits(io, b, 64, 64, 0); }
+    try wait_bits(io, clk, 0xff000000, 0, 0);
+    try wait_bits(io, 0x46070, 0xc0000000, 0xc0000000, 0);
+    c.clock = true;
+    if r.display30 {
+        let v = try read(io, 0x46070);
+        let cdclk = high(173, (v & 255u32) * 384u32 / 20u32);
+        let params = ((cdclk & 2047u32) << 20u32) | (low(l.rate *% 27u32, 2047) << 8u32) | 2u32;
+        let before = done(wait_bits(io, 0x45234, ON, 0, 10000000));
+        try write(io, 0x45230, 0xc81011);
+        try write(io, 0x45234, params);
+        try write(io, 0x45234, params | ON);
+        let after = done(wait_bits(io, 0x45234, ON, 0, 10000000));
+    }
+    try update(io, b +% 88u32, 0xffffff, 0xa000);
+    try update(io, b +% 92u32, 0xffffff, 0xa000);
+    try update(io, b, 65536, r.reversal);
+    try update(io, clk, r.clk_mask, if r.reversed { 0x8500u32 } else { 0x8400u32 });
+    try wait_bits(io, b, 0x1000000, 0x1000000, 1000000);
+    try update(io, b +% 4u32, 0xc0000000, 0xc0000000);
+    try wait_bits(io, b +% 4u32, 0x30000000, 0x30000000, 1000000);
+    try update(io, clk, 0x22000000, r.ref_req);
+    try wait_bits(io, clk, 0x11000000, r.ref_req >> 1u32, 1000000);
+    try power(io, b, 2);
+    try update(io, b +% 4u32, 240, 32);
+    try update(io, b +% 8u32, 0xff0f, 0);
+    try update(io, b +% 4u32, 0xc0000000, 0);
+    try wait_bits(io, b +% 4u32, 0x30000000, 0, 15000000);
+    try power(io, b, 2);
+    try program(io, r, l.rate);
+    try write(io, r.ddi +% 48u32, l.rate *% 27000u32);
+    try update(io, clk, 0x88000000, r.pll_req);
+    return wait_bits(io, clk, 0x44000000, r.pll_req >> 1u32, 3200000);
+}
+
+pub fn stop_clock(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => !c.clock, Err(_) => true, }) {
+    if !c.clock { return Ok(()); }
+    let r = c.route;
+    let b = r.base;
+    let clk = b +% 96u32;
+    try wait_bits(io, r.ddi, ON, 0, 0);
+    try update(io, b +% 4u32, 0xc0000000, 0);
+    try wait_bits(io, b +% 4u32, 0x30000000, 0, 15000000);
+    try power(io, b, 9);
+    try update(io, clk, 0xaa000000, 0);
+    try write(io, r.ddi +% 48u32, 0);
+    try wait_bits(io, clk, 0x55000000, 0, 3200000);
+    try update(io, clk, r.clk_mask, 0);
+    c.clock = false;
+    return Ok(());
+}
+
+pub fn validate(c: Connection, m: Mode) -> Result[(), Fault] {
+    let l = selected(c);
+    if l.rate == 0u32 { return Err(fail(UNAVAILABLE)); }
+    let a = stream_m_n(l, m.hz, 8);
+    let b = m.ratios;
+    if a.data_m == 0u32 || a.data_m != b.data_m || a.data_n != b.data_n || a.link_m != b.link_m || a.link_n != b.link_n ||
+    m.width == 0u32 || m.width >= m.hs || m.hs >= m.he || m.he > m.htotal || m.htotal > 65536u32 ||
+    m.height == 0u32 || m.height >= m.vs || m.vs >= m.ve || m.ve > m.vtotal || m.vtotal > 65536u32 { return Err(fail(SIZE)); }
+    return Ok(());
+}
+
+fn pair(a: u32, b: u32) -> u32 { return (a -% 1u32) | ((b -% 1u32) << 16u32); }
+
+pub fn prepare(io: Bus, inout c: Connection, o: u32, m: Mode) -> Result[(), Fault]
+ensures(match result { Ok(_) => c.vrr == c.route.display30, Err(_) => true, }) {
+    try validate(c, m);
+    let r = c.route;
+    let conf = try checked(io, 0x70008u32 +% o);
+    if (conf & 0xc0000000u32) != 0u32 { return Err(fail(BUSY)); }
+    let func = try checked(io, 0x60400u32 +% o);
+    if (func & ON) != 0u32 { return Err(fail(BUSY)); }
+    let clk = try checked(io, r.base +% 96u32);
+    if (clk & (r.pll_req >> 1u32)) == 0u32 { return Err(fail(UNAVAILABLE)); }
+    try write(io, 0x46140u32 + o / 1024u32, r.clk_sel);
+    let ht = pair(m.width, m.htotal);
+    let regs = [0x6007cu32, 0x60028u32, 0x60000u32, 0x60004u32, 0x60008u32, 0x6000cu32, 0x60010u32, 0x60014u32, 0x6001cu32, 0x60030u32, 0x60034u32, 0x60040u32, 0x60044u32];
+    let vals = [0u32, 0u32, ht, ht, pair(m.hs, m.he), pair(m.height, m.vtotal), pair(1, m.vtotal), pair(m.vs, m.ve), pair(m.height, m.width), m.ratios.data_m, m.ratios.data_n, m.ratios.link_m, m.ratios.link_n];
+    for i in 0usize..13usize { try write(io, regs[i] +% o, vals[i]); }
+    if r.display30 {
+        let total = saturating_sub(m.vtotal, 1u32);
+        let start = saturating_sub(m.vtotal, m.vs);
+        let end = saturating_sub(m.vtotal, m.ve);
+        let blank = saturating_sub(m.vtotal, m.height);
+        let ctx = if blank > 2u32 { 1u32 } else { 0u32 };
+        try write(io, 0x6007cu32 +% o, ctx);
+        try write(io, 0x60434u32 +% o, total);
+        try write(io, 0x60424u32 +% o, total);
+        try write(io, 0x60438u32 +% o, total);
+        try write(io, 0x60078u32 +% o, (end << 16u32) | start);
+        try write(io, 0x60204u32 +% o, start);
+        c.guard = low(saturating_sub(blank, ctx), 58);
+    }
+    c.vrr = r.display30;
+    try write(io, 0x60410u32 +% o, 33);
+    let flags = (if m.hpos { 65536u32 } else { 0u32 }) | (if m.vpos { 131072u32 } else { 0u32 });
+    return write(io, 0x60400u32 +% o, r.ddi_sel | 0x2000000u32 | flags | ((selected(c).lanes -% 1u32) << 1u32));
+}
+
+fn well(io: Bus, inout c: Connection, mask: u32, fuse: u32) -> Result[(), Fault] {
+    let v = try read(io, 0x45404);
+    if v == u32.MAX { return Err(fail(CONFIG)); }
+    if (v & mask) == 0u32 {
+        try update(io, 0x45404, 0, mask);
+        c.requests |= mask;
+    }
+    try wait_bits(io, 0x45404, mask >> 1u32, mask >> 1u32, 10000000);
+    return wait_bits(io, 0x42000, fuse, fuse, 10000000);
+}
+
+pub fn train_stream(io: Bus, inout c: Connection, o: u32, m: Mode) -> Result[(), Fault]
+ensures(match result { Ok(_) => c.trained, Err(_) => true, }) {
+    if selected(c).rate == 0u32 { return Err(fail(CONFIG)); }
+    let ctl = 0x60540u32 +% o;
+    let r = c.route;
+    if !r.edp { try well(io, inout c, 8, 0x2000000); }
+    if o != 0u32 { try well(io, inout c, 8192, 0x100000); }
+    try wait_bits(io, 0x46140u32 + o / 1024u32, 0xf0000000, 0, 0);
+    try wait_bits(io, ctl, ON, 0, 0);
+    try wait_bits(io, 0x70008u32 +% o, 0xc0000000, 0, 0);
+    try wait_bits(io, r.d2d, 0x30000000, 0, 0);
+    try start_clock(io, inout c);
+    c.bound = true;
+    c.offset = o;
+    try prepare(io, inout c, o, m);
+    if c.caps.bytes[0] >= 17u8 {
+        try send(io, r.aux, 0x600, 1, 1, true);
+        try pause(io, 1000000, true);
+    }
+    let enhanced = if (c.caps.bytes[2] & 128u8) != 0u8 { 0x40000u32 } else { 0u32 };
+    try write(io, ctl, ON | enhanced);
+    try wait_bits(io, ctl, ON, ON, 0);
+    try update(io, r.d2d, 0x20000000, 0x20000000);
+    try wait_bits(io, r.d2d, 0x10000000, 0x10000000, 100000);
+    try levels(io, r, 0, 0);
+    try update(io, r.base, 0xd080e, 6u32 | r.reversal);
+    try update(io, r.ddi, 0x800d000e, 0x80000006u32 | r.reversal);
+    try wait_bits(io, r.base, 128, 0, 10000000);
+    if r.display30 && r.edp && o == 0u32 {
+        if let Ok(p) = native(io, r.aux, 0xb0, packet(2, 0), false) {
+            if (p.bytes[0] & 5u8) == 5u8 {
+                try write(io, r.base +% 44u32, 0x80f00069);
+                try write(io, r.base +% 48u32, 0x03131313);
+                try lfps(io, r);
+                let enabled = done(send(io, r.aux, 0x1b0, 1, 1, false));
+            }
+        }
+    }
+    try run(io, c, ctl);
+    c.trained = true;
+    return Ok(());
+}

@@ -1,0 +1,4 @@
+import abi_pack.{ Frame };
+
+// DL3101
+fn abandon(own frame: Frame) {}

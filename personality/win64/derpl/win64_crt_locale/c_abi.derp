@@ -1,0 +1,156 @@
+import address.{ address, transfer };
+import math32.{ math };
+import process.{ locked, split, retire };
+import std.alloc.vec.{ Vec };
+import strings.{ classify, strings, memory };
+import order.{ order };
+import locale.{ locale };
+import parse.{ parse, scan };
+import printf.{ Slot, print };
+import buffer.{ Reply, ok, fail };
+import codec.{ convert, mapping, compare };
+
+// Input spans include any terminator to be converted. Mode bit 0 selects UTF-16 input,
+// bit 1 selects the legacy UTF-8 wrappers. Extra reports default character use.
+@export("C")
+pub fn wcrt_convert(mode: u32, cp: u32, flags: u32, subst: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return convert(mode, cp, flags, subst, src, dst);
+}
+// Mode bit 0 selects wide characters, bit 1 selects terminated input.
+@export("C")
+pub fn wcrt_map(mode: u32, flags: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return mapping(mode, flags, src, dst);
+}
+@export("C")
+pub fn wcrt_compare(flags: u32, a: Slice[u8], b: Slice[u8]) -> Reply can(Alloc) { return compare(flags, a, b); }
+// Bit 0 selects a wide format. Bit 1 selects a wide result. Mode 7 is _vsnwprintf.
+// Bit 3 selects the Microsoft wide string conventions for %s and %S.
+// Modes 4/5 describe arguments without reading string pointers. Each little-endian
+// u32 is zero for a scalar or the string read limit in units, bit 31 for UTF-16.
+// Pass the raw slots for dynamic precision. The guest adapter applies its own
+// read limits (4096 units in the CRT) before attaching validated string spans.
+@export("C")
+pub fn wcrt_format(mode: u32, fmt: Slice[u8], args: Slice[Slot], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return print(mode, fmt, args, dst);
+}
+// 0/1 strtoll/strtoull, 2/3 strtod/strtof, 4/5 wide integers, 6 atoi.
+// Return the bit pattern and consumed units in extra. Narrow to 32 bits for long and int.
+@export("C")
+pub fn wcrt_parse(kind: u32, base: u32, src: Slice[u8]) -> Reply { return parse(kind, base, src); }
+@export("C")
+pub fn wcrt_scan(src: Slice[u8], fmt: Slice[u8], args: Slice[Slot]) -> Reply { return scan(src, fmt, args); }
+// 0/1 info A/W, 2 types, 3/4 number/currency, 5/6 geography, 7 LCID to name,
+// 8/9 name to LCID/resolve, 10 display, 11 user object, 12 connectivity,
+// 13 CPINFO, 14 page ID, 15/16 ACP/OEM, 17 LCID, 18 C, 19 strerror, 20 lconv.
+@export("C")
+pub fn wcrt_locale(op: u32, kind: u32, arg: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return locale(op, kind, arg, src, dst);
+}
+// 0 wctype, 1..8 descriptor tests, 9/10 lower/upper. Bit 8 rejects non-ASCII.
+@export("C")
+pub fn wcrt_class(op: u32, c: u32, name: Slice[u8]) -> u32 { return classify(op, c, name); }
+// Add 256 for wide input. 0 length, 1..3 compare/plain, folded, memory,
+// 4..7 first/last/memory/substring, 8/9 cspn/spn, 10..13 copy/ncopy/ncat/xfrm,
+// 14 ultoa, 15..18 mbrlen/mbrtowc/mbsrtowcs/wcrtomb, 19 time, 20 cwd.
+// Searches return unit offsets or usize.MAX. An unlimited count is usize.MAX.
+@export("C")
+pub fn wcrt_string(op: u32, n: usize, val: u32, a: Slice[u8], b: Slice[u8], dst: MutSlice[u8]) -> Reply {
+    return strings(op, n, val, a, b, dst);
+}
+// 0 malloc, 1 calloc, 2 realloc, 3 free, 4 aligned, 5 copy/move, 6 set, 7 duplicate.
+@export("C")
+pub fn wcrt_memory(op: u32, p: *mut u8, src: *u8, n: usize, arg: usize) -> *mut u8 can(Alloc) {
+    return memory(op, p, src, n, arg);
+}
+@export("C")
+pub fn wcrt_order(search: u32, a: MutSlice[u8], width: usize, ctx: usize, cmp: fn(usize, usize, usize) -> i32) -> usize {
+    return order(search != 0, a, width, ctx, cmp);
+}
+
+// 0..2 errno address/read/set, 3/4 seed/rand, 5 store supplied entropy,
+// 6 initialize onexit table, 7/8 register/return function, 9 pop by table,
+// 10/11 last initializer set/get, 12 exit, 13 abort, 14 longjmp, 15 query.
+// Addresses from errno remain valid until retirement after guest threads join.
+@export("C")
+pub fn wcrt_state(pid: u32, op: u32, key: u64, value: u64, dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(pid, fail(12), |inout p| { return p.state(op, key, value, dst); });
+}
+// 0 lookup (valid until mutation), 1 set, 2 remove, 3 split command into NUL-terminated
+// arguments, 4/5 first/subsequent token within the same mutable buffer.
+@export("C")
+pub fn wcrt_text(pid: u32, op: u32, cookie: u64, key: Slice[u8], value: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    if op == 3 { return split(key, dst); }
+    return locked(pid, fail(12), |inout p| {
+            if op == 4 || op == 5 { return p.tokenize(cookie, op == 4, key, dst); }
+            return p.env(op, key, value);
+        });
+}
+// Empty mode selects _open flags. The host resolves the path and provides existing bytes.
+@export("C")
+pub fn wcrt_open(pid: u32, path: Slice[u8], mode: Slice[u8], flags: u32, exists: u32, src: Slice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(pid, fail(12), |inout p| {
+            let r = p.streams.open(path, mode, flags, exists != 0, src);
+            if r.error != 0 { p.error(r.error); }
+            return r;
+        });
+}
+// 0 read, 1 write, 2 seek, 3 tell, 4 eof, 5 ungetc, 6 gets, 7 stat, 8 getc,
+// 9 ungetwc, 10 getwc, 11 putc, 12 putwc, 13 puts, 14 _write, 15 _lseeki64,
+// 16/17 fread/fwrite (arg is item size, spans cover the total), 18 iob,
+// 19 fileno, 20 fdopen, 21 osfhandle, 22 setmode/setvbuf. Extra 1 routes to stdout.
+@export("C")
+pub fn wcrt_io(pid: u32, id: u64, op: u32, arg: i64, origin: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc, LockLevel <= 1) {
+    return locked(pid, fail(12), |inout p| { return p.streams.io(id, op, arg, origin, src, dst); });
+}
+@export("C")
+pub fn wcrt_flush(pid: u32, id: u64, close: u32, ctx: usize, save: fn(usize, *u8, usize, *u8, usize) -> i32 can(Block, LockLevel <= 5)) -> u32 can(Alloc, Block, LockLevel <= 5) {
+    var path = Vec::[u8].new(); var data = Vec::[u8].new();
+    defer (move path).dispose(); defer (move data).dispose();
+    let error = locked(pid, 12u32, |inout p| { return p.streams.flush(id, close != 0, inout path, inout data); });
+    if error != 0 { return error; }
+    if path.len() != 0 && (fn_addr(save) == 0 || save(ctx, path.as_ptr(), path.len(), data.as_ptr(), data.len()) == 0) {
+        return locked(pid, 5u32, |inout p| { p.error(5); return 5u32; });
+    }
+    return 0;
+}
+@export("C")
+pub fn wcrt_retire(pid: u32, ctx: usize, save: fn(usize, *u8, usize, *u8, usize) -> i32 can(Block, LockLevel <= 5)) -> u32 can(Alloc, Block, LockLevel <= 5) {
+    return retire(pid, ctx, save);
+}
+// 0 parse IPv4, 1 wide address, 2/3 numeric host/service, 4 disconnect, 5 ioctl.
+@export("C")
+pub fn wcrt_address(op: u32, arg: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    return address(op, arg, src, dst);
+}
+@export("C")
+pub fn wcrt_buffers(receive: u32, parts: Slice[Slot], ctx: usize, io: fn(usize, *mut u8, usize) -> i32 can(Block)) -> Reply can(Alloc, Block) {
+    return transfer(receive != 0, parts, ctx, io);
+}
+// IEEE binary32 bits. 0 max, 1 min, 2 power, 3 round, 4 lround.
+@export("C")
+pub fn wcrt_math(op: u32, x: u32, y: u32) -> u32 { return math(op, x, y); }
+
+// 0 _initterm, 1 _initterm_e, 2 drain an onexit table. An initializer error
+// keeps its address available for diagnostics. Never call guest code while locked.
+@export("C")
+pub fn wcrt_callbacks(pid: u32, op: u32, key: u64, entries: Slice[u64], ctx: usize,
+    call: fn(usize, u64) -> i32 can(Alloc, Block, LockLevel <= 5)) -> Reply can(Alloc, Block, LockLevel <= 5) {
+    if op > 2 || fn_addr(call) == 0 { return fail(22); }
+    var empty = [0u8; 1];
+    if op == 2 {
+        loop {
+            let hook = wcrt_state(pid, 9, key, 0, empty.as_mut_slice()[..0]);
+            if hook.error != 0 || hook.value == 0 { return hook; }
+            let _ = call(ctx, hook.value);
+        }
+    }
+    for i in 0usize..entries.len() {
+        let address = entries[i];
+        if address == 0 { continue; }
+        let status = wcrt_state(pid, 10, 0, address, empty.as_mut_slice()[..0]);
+        if status.error != 0 { return status; }
+        let rc = call(ctx, address);
+        if op == 1 && rc != 0 { return ok(rc as usize); }
+    }
+    return wcrt_state(pid, 10, 0, 0, empty.as_mut_slice()[..0]);
+}

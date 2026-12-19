@@ -1,0 +1,182 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq };
+import sid.{ Sid, binary, valid, integrity_rid, word, put32 };
+
+pub fn short(s: Slice[u8], i: usize) -> usize {
+    return s[i] as usize | ((s[i + 1] as usize) << 8);
+}
+fn put16(s: MutSlice[u8], i: usize, n: usize) {
+    s[i] = n as u8;
+    s[i + 1] = (n >> 8) as u8;
+}
+pub fn validate_ace(kind: u32, flags: u32, mask: u32, principal: Slice[u8]) -> Result[(), u32] {
+    ensure(valid(principal), 1337u32);
+    ensure((kind == 0 || kind == 1 || kind == 17) && flags <= 31, 87u32);
+    if kind == 17 {
+        try integrity_rid(principal) else |e| return Err(87u32);
+        ensure(mask <= 7, 87u32);
+    }
+    return Ok(());
+}
+pub fn ace(inout out: StrBuf, kind: u32, flags: u32, mask: u32, principal: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    try validate_ace(kind, flags, mask, principal);
+    var head = [0u8; 8];
+    head[0] = kind as u8;
+    head[1] = flags as u8;
+    head[2] = (principal.len() + 8) as u8;
+    put32(head.as_mut_slice(), 4, mask);
+    out.append(head[..]);
+    out.append(principal);
+    ensure(!out.failed(), 8u32);
+    return Ok(());
+}
+pub struct Records { pub used: usize, pub count: usize }
+fn records(s: Slice[u8], limit: usize) -> Result[Records, u32] {
+    var at = 0usize;
+    var n = 0usize;
+    while at < s.len() && n < limit {
+        ensure(s.len() - at >= 4, 1336u32);
+        let size = short(s, at + 2);
+        ensure(size >= 4 && size % 4 == 0 && size <= s.len() - at, 1336u32);
+        at += size;
+        n += 1;
+    }
+    ensure(limit == usize.MAX || n == limit, 1336u32);
+    return Ok(Records { used: at, count: n });
+}
+pub fn entries(acl: Slice[u8]) -> Result[Records, u32] {
+    ensure(acl.len() >= 8 && acl.len() % 4 == 0 && acl[0] >= 2 && acl[0] <= 4 && short(acl, 2) == acl.len(), 1336u32);
+    let r = try records(acl[8..], short(acl, 4));
+    return Ok(Records { used: r.used + 8, count: r.count });
+}
+pub fn insert_aces(acl: MutSlice[u8], revision: u32, index: u32, extra: Slice[u8]) -> Result[(), u32] {
+    let current = try entries(acl[..]);
+    ensure(revision >= acl[0] as u32 && revision <= 4, 1306u32);
+    let additions = try records(extra, usize.MAX);
+    ensure(additions.count != 0, 87u32);
+    ensure(extra.len() <= acl.len() - current.used, 1344u32);
+    var at = 8usize;
+    for i in 0usize..current.count {
+        if i >= index as usize { break; }
+        at += short(acl[..], at + 2);
+    }
+    var end = current.used;
+    while end > at {
+        end -= 1;
+        acl[end + extra.len()] = acl[end];
+    }
+    for i in 0usize..extra.len() { acl[at + i] = extra[i]; }
+    put16(acl[..], 4, current.count + additions.count);
+    acl[0] = revision as u8;
+    return Ok(());
+}
+pub fn begin_acl(revision: u8) -> Result[StrBuf, u32] can(Alloc) {
+    var head = [0u8; 8];
+    head[0] = revision;
+    let out = try StrBuf.from_slice(head[..]) else |e| return Err(8u32);
+    return Ok(move out);
+}
+pub fn finish_acl(inout out: StrBuf, count: usize) -> Result[(), u32] {
+    ensure(!out.failed(), 8u32);
+    let size = out.len();
+    ensure(size <= 65535, 1344u32);
+    put16(out.as_mut_slice(), 2, size);
+    put16(out.as_mut_slice(), 4, count);
+    return Ok(());
+}
+pub struct Change { pub mode: u32, pub mask: u32, pub flags: u32, pub principal: Sid }
+struct Rule { kind: u8, flags: u8, mask: u32, principal: Sid }
+fn same(r: Rule, id: Sid) -> bool {
+    return (r.flags & 16) == 0 && slice_eq(r.principal.bytes(), id.bytes());
+}
+fn apply(inout rules: Vec[Rule], c: Change) -> Result[(), u32] can(Alloc) {
+    ensure(c.mode >= 1 && c.mode <= 4, 50u32);
+    if c.mode == 2 || c.mode == 4 {
+        rules.retain(|r| { return !same(r, c.principal); });
+        if c.mode == 4 { return Ok(()); }
+    }
+    ensure(c.flags <= 15, 87u32);
+    let kind = if c.mode == 3 { 1u8 } else { 0u8 };
+    var at = if kind == 1 { 0usize } else { rules.len() };
+    for i in 0usize..rules.len() {
+        let r = rules.at[i];
+        if same(r, c.principal) && r.kind == kind && r.flags == c.flags as u8 {
+            rules.at[i].mask |= c.mask;
+            return Ok(());
+        }
+        if i < at && (r.kind == 0 || (r.flags & 16) != 0) { at = i; }
+    }
+    let item = Rule { kind: kind, flags: c.flags as u8, mask: c.mask, principal: c.principal };
+    var j = rules.len();
+    try rules.push(item) else |e| return Err(8u32);
+    while j > at {
+        let prev = rules.at[j - 1];
+        rules.at[j] = prev;
+        j -= 1;
+    }
+    rules.at[at] = item;
+    return Ok(());
+}
+pub fn merge_acl(prior: Option[Slice[u8]], changes: Slice[Change]) -> Result[StrBuf, u32] can(Alloc) {
+    var rules = Vec::[Rule].new();
+    defer (move rules).dispose();
+    var revision = 2u8;
+    if let Some(acl) = prior {
+        let info = try entries(acl);
+        revision = acl[0];
+        var at = 8usize;
+        while at < info.used {
+            let size = short(acl, at + 2);
+            let a = acl[at..at + size];
+            ensure(a[0] <= 1 && size >= 16, 50u32);
+            let id = try binary(a[8..]) else |e| return Err(50u32);
+            try rules.push(Rule { kind: a[0], flags: a[1], mask: word(a, 4), principal: id }) else |e| return Err(8u32);
+            at += size;
+        }
+    }
+    for i in 0usize..changes.len() { try apply(inout rules, changes[i]); }
+    var out = try begin_acl(revision);
+    errdefer (move out).dispose();
+    for i in 0usize..rules.len() {
+        let r = rules.at[i];
+        let start = out.len();
+        try ace(inout out, r.kind as u32, 0, r.mask, r.principal.bytes());
+        out.as_mut_slice()[start + 1] = r.flags;
+        ensure(out.len() <= 65535, 1344u32);
+    }
+    try finish_acl(inout out, rules.len());
+    return Ok(move out);
+}
+// An empty result means that the child receives the session default.
+pub fn inherit_dacl(parent: Slice[u8], directory: bool) -> Result[StrBuf, u32] can(Alloc) {
+    let info = try entries(parent);
+    var child = try begin_acl(parent[0]);
+    errdefer (move child).dispose();
+    var at = 8usize;
+    var n = 0usize;
+    while at < info.used {
+        let size = short(parent, at + 2);
+        let a = parent[at..at + size];
+        at += size;
+        let f = a[1];
+        var flags = 16u8;
+        if directory && (f & 2) != 0 {
+            if (f & 4) == 0 { flags |= f & 3; }
+        } else if directory && (f & 5) == 1 { flags |= 9; }
+        else if directory || (f & 1) == 0 { continue; }
+        child.write_byte(a[0]);
+        child.write_byte(flags);
+        child.append(a[2..]);
+        n += 1;
+    }
+    try finish_acl(inout child, n);
+    if n == 0 { child.clear(); }
+    return Ok(move child);
+}
+pub fn validate_fields(ty: u32, fields: u32, setting: bool) -> Result[(), u32] {
+    ensure((ty == 1 || ty == 6) && (fields & ~0xa0000017u32) == 0, 50u32);
+    let protection = fields & 0xa0000000;
+    ensure(fields != 0 && (protection == 0 || (setting && (fields & 4) != 0 && protection != 0xa0000000)), 87u32);
+    return Ok(());
+}

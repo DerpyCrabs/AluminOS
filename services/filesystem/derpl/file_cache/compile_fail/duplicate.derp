@@ -1,0 +1,6 @@
+import clean.{ FolioPin };
+// DL3102
+fn duplicate(own held: FolioPin, consume: fn(own FolioPin)) {
+    consume(move held);
+    consume(move held);
+}

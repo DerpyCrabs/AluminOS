@@ -1,0 +1,74 @@
+pub const ON: u32 = 0x80000000u32;
+pub const ACTIVE: u32 = 1u32;
+pub const ADDRESS: u32 = 2u32;
+pub const CLOCK: u32 = 3u32;
+pub const RESPONSE: u32 = 4u32;
+pub const READBACK: u32 = 5u32;
+pub const UNAVAILABLE: u32 = 6u32;
+pub const TIMEOUT: u32 = 7u32;
+pub const CORE_CLOCK: u32 = 8u32;
+pub const SURFACE: u32 = 9u32;
+
+// Execute in order. Advance only after success, retaining saved reads for
+// later steps. CHECK and WAIT use masked equality, UPDATE clears mask then
+// sets value. With VERIFY, write first and check the masked readback.
+// READ rejects all ones, RAW does not. WAIT.extra is a deadline in ns.
+pub const END: u32 = 0u32;
+pub const SKIP: u32 = 1u32;
+pub const ERROR: u32 = 2u32;
+pub const WRITE: u32 = 3u32;
+pub const UPDATE: u32 = 4u32;
+pub const CHECK: u32 = 5u32;
+pub const WAIT: u32 = 6u32;
+pub const VERIFY: u32 = 7u32;
+pub const READ: u32 = 8u32;
+pub const RAW: u32 = 9u32;
+pub const FRAME: u32 = 10u32;
+pub const PIN: u32 = 11u32;
+pub const ACK: u32 = 12u32;
+pub const STABLE: u32 = 13u32;
+pub const DELAY: u32 = 14u32;
+pub const STATE: u32 = 15u32;
+pub const BYTE_READ: u32 = 16u32;
+pub const BYTE_WRITE: u32 = 17u32;
+pub const BYTE_UPDATE: u32 = 18u32;
+pub const BYTE_VERIFY: u32 = 19u32;
+pub const DPCD_READ: u32 = 20u32;
+pub const DPCD_WRITE: u32 = 21u32;
+
+@repr(C)
+pub struct Action {
+    pub op: u32 = 0u32, pub reg: u32 = 0u32, pub mask: u32 = 0u32,
+    pub value: u32 = 0u32, pub extra: u32 = 0u32,
+}
+pub fn end() -> Action ensures(result.op == END && result.reg == 0u32) { return Action { ..default }; }
+pub fn skip() -> Action
+ensures(result.op == SKIP && result.reg == 0u32) { return Action { op: SKIP, ..default }; }
+pub fn error(code: u32) -> Action ensures(result.op == ERROR && result.value == code && result.reg == 0u32) { return Action { op: ERROR, value: code, ..default }; }
+pub fn write(reg: u32, v: u32) -> Action
+ensures(result.op == WRITE && result.reg == reg && result.value == v) { return Action { op: WRITE, reg: reg, value: v, ..default }; }
+pub fn read(reg: u32) -> Action
+ensures(result.op == READ && result.reg == reg) { return Action { op: READ, reg: reg, ..default }; }
+pub fn raw(reg: u32) -> Action
+ensures(result.op == RAW && result.reg == reg) { return Action { op: RAW, reg: reg, ..default }; }
+pub fn update(reg: u32, mask: u32, v: u32) -> Action
+ensures(result.op == UPDATE && result.reg == reg && result.mask == mask && result.value == v) { return Action { op: UPDATE, reg: reg, mask: mask, value: v, ..default }; }
+pub fn check(reg: u32, mask: u32, v: u32, code: u32) -> Action
+ensures(result.op == CHECK && result.reg == reg && result.mask == mask && result.value == v && result.extra == code) { return Action { op: CHECK, reg: reg, mask: mask, value: v, extra: code }; }
+pub fn verify_word(reg: u32, mask: u32, v: u32) -> Action
+ensures(result.op == VERIFY && result.reg == reg && result.mask == mask && result.value == v) { return Action { op: VERIFY, reg: reg, mask: mask, value: v, ..default }; }
+pub fn wait(reg: u32, mask: u32, v: u32, ns: u32) -> Action
+ensures(result.op == WAIT && result.reg == reg && result.mask == mask && result.value == v && result.extra == ns) { return Action { op: WAIT, reg: reg, mask: mask, value: v, extra: ns }; }
+
+pub fn low(a: u32, b: u32) -> u32 ensures(result <= a && result <= b) { return if a < b { a } else { b }; }
+pub fn high(a: u32, b: u32) -> u32 ensures(result >= a && result >= b) { return if a > b { a } else { b }; }
+
+// Sample the clock before MMIO. A matching last sample wins at the deadline.
+pub fn poll(a: Action, attempt: u32, start: u64, previous: u64, now: u64, observed: u32) -> u32
+ensures(result != 0u32 || (observed != u32.MAX && (observed & a.mask) == a.value)) {
+    if now < previous { return CLOCK; }
+    if observed == u32.MAX { return UNAVAILABLE; }
+    if (observed & a.mask) == a.value { return 0u32; }
+    if attempt >= 99999u32 || now -% start >= (a.extra as u64) { return TIMEOUT; }
+    return u32.MAX;
+}

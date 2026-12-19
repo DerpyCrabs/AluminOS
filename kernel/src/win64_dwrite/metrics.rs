@@ -1,83 +1,110 @@
-//! Design-unit data from the packaged OpenType faces.
-#[derive(Clone, Copy)]
-pub(super) struct Metrics {
-    pub words: [u16; 24],
-    pub weight: u32,
-    pub style: u32,
+#![forbid(unsafe_code)]
+//! Register packaged fonts and marshal design metrics for guest faces.
+use super::*;
+
+pub(super) fn shape(m: aluminos_font::GlyphMetrics) -> dw::Shape {
+    dw::Shape {
+        left: m.left,
+        top: m.top,
+        width: m.width as u32,
+        height: m.height as u32,
+        advance: m.advance,
+    }
 }
 
-impl Metrics {
-    pub fn read(data: &[u8], tables: &[(u32, u32, u32)]) -> Option<Self> {
-        let table = |tag: &[u8; 4]| {
-            let &(_, offset, len) = tables.iter().find(|t| t.0 == u32::from_le_bytes(*tag))?;
-            data.get(offset as usize..offset as usize + len as usize)
-        };
-        let head = table(b"head")?;
-        let os = table(b"OS/2")?;
-        let hhea = table(b"hhea")?;
-        let post = table(b"post")?;
-        let word =
-            |bytes: &[u8], i| Some(u16::from_be_bytes(bytes.get(i..i + 2)?.try_into().ok()?));
-        let flags = word(os, 62)?;
-        let typo = flags & 128 != 0;
-        let (ascent, descent, gap) = if typo {
-            (word(os, 68)?, word(os, 70)?.wrapping_neg(), word(os, 72)?)
-        } else {
-            let a = word(os, 74)?;
-            let d = word(os, 76)?;
-            let height = i32::from(word(hhea, 4)? as i16) - i32::from(word(hhea, 6)? as i16)
-                + i32::from(word(hhea, 8)? as i16);
-            (a, d, (height - i32::from(a) - i32::from(d)).max(0) as u16)
-        };
-        // DWRITE_FONT_METRICS1 starts with the ten words of DWRITE_FONT_METRICS.
-        let words = [
-            word(head, 18)?,
-            ascent,
-            descent,
-            gap,
-            word(os, 88)?,
-            word(os, 86)?,
-            word(post, 8)?,
-            word(post, 10)?,
-            word(os, 28)?,
-            word(os, 26)?,
-            word(head, 36)?,
-            word(head, 42)?,
-            word(head, 40)?,
-            word(head, 38)?,
-            word(os, 14)?,
-            word(os, 16)?.wrapping_neg(),
-            word(os, 10)?,
-            word(os, 12)?,
-            word(os, 22)?,
-            word(os, 24)?,
-            word(os, 18)?,
-            word(os, 20)?,
-            typo as u16,
-            0,
-        ];
-        Some(Self {
-            words,
-            weight: word(os, 4)?.into(),
-            style: if flags & 1 != 0 { 2 } else { 0 },
+fn load(resource: &str, path: &str, names: &[&str]) -> Option<Arc<aluminos_font::Font>> {
+    let bytes = crate::win64_runtime::read_ext4_file_opt(resource)?;
+    let mut info = dw::FontInfo::default();
+    if dw::read_font(&bytes, &mut info) != S_OK {
+        return None;
+    }
+    let font = aluminos_font::Font::parse(&bytes).ok()?;
+    // The catalog takes the parser's sorted cmap and outline bounds at one em.
+    let glyphs: Vec<_> = (0..info.glyph_count)
+        .map(|id| font.glyph_metrics(id as u16, f32::from(info.words[0])).map(shape))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let map: Vec<_> = (0..=char::MAX as u32)
+        .filter_map(|code| {
+            let glyph = font.glyph_index(char::from_u32(code)?);
+            (glyph != 0).then_some(dw::Mapping { code, glyph })
         })
+        .collect();
+    let mut path = utf16(path);
+    path.push(0);
+    let guest = rt::alloc(bytes.len(), false);
+    if guest == 0 {
+        return None;
     }
+    let key = rt::alloc(path.len() * 2, false);
+    if key == 0 {
+        rt::free(guest);
+        return None;
+    }
+    copy(guest, &bytes);
+    copy(key, &path);
+    path.pop();
+    let pid = rt::pid();
+    let file = dw::add_file(pid, &bytes, guest, key, &path, &utf16(resource), &map, &glyphs);
+    if file.status != S_OK {
+        rt::free(guest);
+        rt::free(key);
+        return None;
+    }
+    for name in names {
+        dw::add_alias(pid, file.count, &utf16(name));
+    }
+    Some(Arc::new(font))
+}
 
-    pub fn name(self) -> &'static str {
-        match (self.weight >= 600, self.style != 0) {
-            (false, false) => "Regular",
-            (true, false) => "Bold",
-            (false, true) => "Italic",
-            (true, true) => "Bold Italic",
-        }
+pub(super) fn load_fonts() -> Vec<Arc<aluminos_font::Font>> {
+    let mut fonts = Vec::new();
+    macro_rules! load {
+        ($family:literal, $style:literal, $names:expr) => {
+            fonts.extend(load(
+                concat!("/res/fonts/Liberation", $family, "-", $style, ".ttf"),
+                concat!(r"C:\res\fonts\Liberation", $family, "-", $style, ".ttf"),
+                $names,
+            ))
+        };
     }
+    macro_rules! load_style {
+        ($style:literal) => {
+            load!("Sans", $style, &["Arial", "Segoe UI", "Liberation Sans"]);
+            load!("Serif", $style, &["Times New Roman", "Liberation Serif"]);
+            load!("Mono", $style, &["Courier New", "Liberation Mono"]);
+        };
+    }
+    load_style!("Regular");
+    load_style!("Bold");
+    load_style!("Italic");
+    load_style!("BoldItalic");
+    fonts
+}
 
-    pub fn rank(self, weight: u32, style: u32) -> (bool, u32) {
-        (
-            (self.style != 0) != (style != 0),
-            self.weight.abs_diff(weight),
-        )
+pub(super) fn face_metrics(this: u64) -> Option<dw::FontInfo> {
+    let mut info = dw::FontInfo::default();
+    let result = dw::font_info(rt::pid(), obj_tag(this) as usize, &mut info);
+    (result.status == S_OK).then_some(info)
+}
+
+pub(super) fn write_font_metrics(this: u64, out: u64) {
+    if let Some(m) = face_metrics(this) {
+        copy(out, &m.words[..10]);
     }
+}
+
+pub(super) fn design(face: u64, glyphs: u64, count: u32, out: u64) -> i32 {
+    if count > 65536 || (count != 0 && out == 0) || get::<u64>(face) != Some(tables().vt_face) {
+        return E_INVALIDARG;
+    }
+    let Some(ids) = read_array(glyphs, count) else { return E_INVALIDARG };
+    let mut values = vec![dw::Design::default(); ids.len()];
+    let hr = dw::design_metrics(rt::pid(), obj_tag(face) as usize, &ids, &mut values);
+    if hr == S_OK && !values.is_empty() {
+        copy(out, &values);
+    }
+    hr
 }
 
 #[cfg(test)]
@@ -85,13 +112,18 @@ mod tests {
     use super::*;
     #[test]
     fn metrics_follow_tables() {
-        let mut bytes = [0u8; 200];
-        let tables = [
-            (u32::from_le_bytes(*b"head"), 0, 44),
-            (u32::from_le_bytes(*b"hhea"), 44, 10),
-            (u32::from_le_bytes(*b"post"), 54, 12),
-            (u32::from_le_bytes(*b"OS/2"), 66, 90),
-        ];
+        let mut bytes = [0u8; 240];
+        bytes[4..6].copy_from_slice(&4u16.to_be_bytes());
+        for (i, (tag, offset, len)) in
+            [(b"head", 0u32, 44u32), (b"hhea", 44, 10), (b"post", 54, 12), (b"OS/2", 66, 90)]
+                .into_iter()
+                .enumerate()
+        {
+            let at = 12 + 16 * i;
+            bytes[at..at + 4].copy_from_slice(tag);
+            bytes[at + 8..at + 12].copy_from_slice(&(80 + offset).to_be_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&len.to_be_bytes());
+        }
         for (i, n) in [
             (18, 1000i16),
             (48, 810),
@@ -103,12 +135,12 @@ mod tests {
             (152, 450),
             (154, 660),
         ] {
-            bytes[i..i + 2].copy_from_slice(&n.to_be_bytes());
+            bytes[80 + i..82 + i].copy_from_slice(&n.to_be_bytes());
         }
-        let m = Metrics::read(&bytes, &tables).unwrap();
+        let mut m = dw::FontInfo::default();
+        assert_eq!(dw::read_font(&bytes, &mut m), S_OK);
         assert_eq!(&m.words[..6], &[1000, 800, 200, 30, 660, 450]);
-        assert_eq!(m.name(), "Bold Italic");
-        assert!(m.rank(700, 1) < m.rank(400, 0));
-        assert!(Metrics::read(&bytes[..100], &tables).is_none());
+        assert_eq!((m.weight, m.style), (700, 2));
+        assert_eq!(dw::read_font(&bytes[..100], &mut m), dw::FILE_FORMAT);
     }
 }

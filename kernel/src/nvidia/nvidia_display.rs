@@ -2,6 +2,7 @@
 //! These records grant no register, connector, routing or memory ownership.
 #![forbid(unsafe_code)]
 extern crate alloc;
+use crate::derpl_bridge::nvidia_gpu_ctrl as ctrl;
 #[path="nvidia_dp.rs"]
 pub mod dp;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -192,25 +193,17 @@ pub fn assigned_sor(p:&[u8],display:u32,excluded:u8)->Result<u32,Error> {
     selected.ok_or(Error::Resources)
 }
 
-/// A 4 KiB coherent RAM pushbuffer, with an exact extent and no global hash entry.
-pub fn push_context(memory:u32)->Result<[u8;32],Error> {
-    if memory==0 {return Err(Error::Identity);}
-    let mut p=[0;32];p[4..8].copy_from_slice(&(1u32<<29).to_le_bytes());
-    p[8..12].copy_from_slice(&memory.to_le_bytes());p[24..32].copy_from_slice(&4095u64.to_le_bytes());Ok(p)
+fn descriptor<const N:usize>(ring:u32,value:u64)->Result<[u8;N],Error> {
+    let mut out=[0;N];
+    match ctrl::nvctrl_descriptor(ring,value,&mut out) {
+        0=>Ok(out),
+        _ if value==0 && matches!(N,32|40)=>Err(Error::Identity),
+        _=>Err(Error::Resources),
+    }
 }
-pub fn core_channel(context:u32)->Result<[u8;40],Error> {
-    if context==0 {return Err(Error::Identity);}
-    let mut p=[0;40];p[4..8].copy_from_slice(&context.to_le_bytes());Ok(p)
-}
-/// Firmware's physical display-channel descriptor, separate from RM handles.
-/// Single-subdevice C67D, contiguous 4 KiB coherent system-memory pushbuffer.
-pub fn core_pushbuffer(address:u64)->Result<[u8;56],Error> {
-    if address==0 || address&4095!=0 || address.checked_add(4096).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
-    let mut p=[0;56];p[..4].copy_from_slice(&1u32.to_le_bytes());
-    p[8..16].copy_from_slice(&address.to_le_bytes());p[16..24].copy_from_slice(&4095u64.to_le_bytes());
-    p[24..28].copy_from_slice(&1u32.to_le_bytes());p[28..32].copy_from_slice(&0xc67du32.to_le_bytes());
-    p[36]=1;p[40..44].copy_from_slice(&3u32.to_le_bytes());Ok(p)
-}
+pub fn push_context(memory:u32)->Result<[u8;32],Error> {descriptor(32,memory.into())}
+pub fn core_channel(context:u32)->Result<[u8;40],Error> {descriptor(32,context.into())}
+pub fn core_pushbuffer(address:u64)->Result<[u8;56],Error> {descriptor(32,address)}
 
 /// Select our sole GPU and two protocol NOPs; no modeset side effects.
 pub const CORE_PROBE:[u32;3]=[0x60000001,0,0];
@@ -228,14 +221,20 @@ pub fn drain_ring<E>(read:impl FnMut()->Result<u32,E>,now:impl FnMut()->u64,
 }
 fn drain_pointer<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u64,
     target:u32,timeout:u64,budget:u32,ring:bool)->Result<(),DrainError<E>> {
-    if (!ring && target==0) || target>=4096 || target&3!=0 {return Err(DrainError::Pointer);}
-    let start=now();let mut previous=start;
-    for _ in 0..budget {
+    // Validate the target before touching MMIO.
+    if ctrl::nvctrl_drain(target,target,ring,0,0,0,timeout,1)!=0 {return Err(DrainError::Pointer);}
+    let start=now();
+    let mut previous=start;
+    for left in (1..=budget).rev() {
         let get=read().map_err(DrainError::Read)?;
-        if get&3!=0 || get>=4096 || (!ring && get>target) {return Err(DrainError::Pointer);}
-        if get==target {return Ok(());}
-        let time=now();if time<previous {return Err(DrainError::Clock);}previous=time;
-        if time-start>=timeout {return Err(DrainError::Timeout);}
+        let time=if get==target {previous} else {now()};
+        match ctrl::nvctrl_drain(target,get,ring,start,previous,time,timeout,left) {
+            0=>return Ok(()),
+            ctrl::BUSY=>previous=time,
+            ctrl::CLOCK=>return Err(DrainError::Clock),
+            ctrl::TIMEOUT=>return Err(DrainError::Timeout),
+            _=>return Err(DrainError::Pointer),
+        }
         core::hint::spin_loop();
     }
     Err(DrainError::Timeout)
@@ -244,14 +243,14 @@ fn drain_pointer<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u
 /// One core UPDATE, no head/window interlocks yet. Offset is a 16-byte
 /// completion slot in the separately owned notifier page.
 pub fn core_update(notifier:u32,offset:u32)->Result<[u32;11],Error> {
-    if notifier==0 {return Err(Error::Identity);}
-    if offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
-    Ok([0x60000001,0x40208,notifier,0x4020c,0x1000|offset,
-        0x40218,0,0x4021c,0,0x40200,1])
+    interlocked_update(notifier,offset,0)
 }
 /// Convert the hardware notifier state to the bounded completion wait domain.
 pub fn completion_progress(word:u32)->Result<u32,Error> {
-    match word>>30 {0|1=>Ok(0),2=>Ok(4),_=>Err(Error::Resources)}
+    match ctrl::nvctrl_progress(word,2) {
+        u32::MAX=>Err(Error::Resources),
+        value=>Ok(value),
+    }
 }
 
 /// NVIDIA nvkms-sync.c guarantees the hardware never writes low timestamp 1.
@@ -265,10 +264,11 @@ pub const WINDOW_NOTIFIER_PENDING:[u32;4]=[0,0,1,u32::MAX];
 /// after BEGUN/FINISHED, and only for a slot armed with WINDOW_NOTIFIER_PENDING.
 /// Both limbs must replace their sentinels; re-reading rejects torn snapshots.
 pub fn window_timestamp<E>(mut read:impl FnMut(usize)->Result<u32,E>)->Result<Option<u64>,E> {
-    let low=read(8)?;let high=read(12)?;
-    if low==WINDOW_NOTIFIER_PENDING[2] || high>0x1fffffff {return Ok(None);}
-    if low!=read(8)? || high!=read(12)? {return Ok(None);}
-    Ok(Some(u64::from(low)|(u64::from(high)<<32)))
+    let low=read(8)?;
+    let high=read(12)?;
+    if ctrl::nvctrl_stamp(low,high,low,high)==u64::MAX {return Ok(None);}
+    let stamp=ctrl::nvctrl_stamp(low,high,read(8)?,read(12)?);
+    Ok((stamp!=u64::MAX).then_some(stamp))
 }
 
 /// Status and timestamp are separately published. Only a newer stamp may
@@ -299,61 +299,58 @@ impl InstanceEntry {
         Ok(())
     }
 }
-/// Plan an insertion without touching any live entry. The owner serializes
-/// planning and publication and retains the backing through display retirement.
+impl From<Binding> for ctrl::Binding {
+    fn from(b:Binding)->Self {
+        Self {client:b.client,handle:b.handle,channel:b.channel.into(),address:b.address,bytes:b.bytes as u64,
+            video:b.memory==Memory::VideoRam,tiled:b.layout==Layout::BlockLinear}
+    }
+}
+fn bind(out:&mut [u8],bindings:&[ctrl::Binding],initialize:bool)->Result<ctrl::Insertion,Error> {
+    let p=ctrl::nvctrl_bind(out,bindings,initialize);
+    match p.error {
+        0=>Ok(p),
+        ctrl::SEQUENCE=>Err(Error::Identity),
+        _=>Err(Error::Resources),
+    }
+}
+/// Plan on a private shadow so a failed submission cannot modify a live entry.
 pub fn instance_entry(table:&[u8],b:Binding)->Result<InstanceEntry,Error> {
     if table.len()!=INSTANCE_BYTES {return Err(Error::Length);}
-    if b.handle==0 || b.channel>=128 || b.address==0 || b.address&4095!=0 || b.bytes==0 || b.bytes%4096!=0
-        || b.address.checked_add(b.bytes as u64).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
-    for i in 0..1024 {
-        let data=word(table,i*8+4);
-        if word(table,i*8)==b.handle && data&0x3fff==b.client&0x3fff && data>>25==u32::from(b.channel) {
-            return Err(Error::Identity);
-        }
-    }
-    let hash=((b.handle&1023)^((b.handle>>10)&1023)^((b.handle>>20)&1023)
-        ^((b.client&255)<<2 | b.handle>>30)^((u32::from(b.channel)&15)<<6 | (b.client>>8)&63)
-        ^(u32::from(b.channel)>>4)) as usize;
-    let slot=(0..1024).map(|j|(hash+j)&1023).find(|j|word(table,j*8)==0).ok_or(Error::Resources)?;
-    let offset=(0x2000..INSTANCE_BYTES).step_by(32).find(|&o|table[o..o+32].iter().all(|&v|v==0)).ok_or(Error::Resources)?;
-    let limit=b.address+b.bytes as u64-1;
-    let flags=(match b.memory {Memory::CoherentRam=>7,Memory::VideoRam=>5}) | if b.layout==Layout::BlockLinear {1<<20} else {0};
-    Ok(InstanceEntry {object_offset:offset,object:[flags,(b.address>>8) as u32,(b.address>>40) as u32,
-        (limit>>8) as u32,(limit>>40) as u32,0,0,0],hash_offset:slot*8,
-        hash:[b.handle,(b.client&0x3fff)|(((offset>>5) as u32)<<14)|(u32::from(b.channel)<<25)]})
+    let mut shadow=alloc::vec::Vec::new();
+    shadow.try_reserve_exact(table.len()).map_err(|_|Error::Resources)?;
+    shadow.extend_from_slice(table);
+    let p=bind(&mut shadow,&[b.into()],false)?;
+    Ok(InstanceEntry {object_offset:p.object,object:core::array::from_fn(|i|word(&shadow,p.object+4*i)),
+        hash_offset:p.hash,hash:core::array::from_fn(|i|word(&shadow,p.hash+4*i))})
 }
-/// Build the C67D hardware hash/object table before publishing its owned RAM.
-/// Values are hardware descriptors, independent of the RM object's namespace.
 pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
     if out.len()!=INSTANCE_BYTES || bindings.len()>1024 {return Err(Error::Length);}
-    out.fill(0);
-    for &binding in bindings {instance_entry(out,binding)?.apply(out)?;}
+    bind(out,&[],true)?;
+    for &b in bindings {bind(out,&[b.into()],false)?;}
     Ok(())
 }
-pub fn instance_memory(address:u64)->Result<[u8;24],Error> {
-    if address==0 || address&65535!=0 || address.checked_add(INSTANCE_BYTES as u64).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
-    let mut p=[0;24];p[..8].copy_from_slice(&address.to_le_bytes());
-    p[8..16].copy_from_slice(&(INSTANCE_BYTES as u64).to_le_bytes());
-    p[16..20].copy_from_slice(&1u32.to_le_bytes());p[20..24].copy_from_slice(&1u32.to_le_bytes());Ok(p)
+pub fn instance_memory(address:u64)->Result<[u8;24],Error> {descriptor(32,address)}
+
+fn timing(t:aluminos_display::edid::Timing)->ctrl::Timing {
+    ctrl::Timing {width:t.width,height:t.height,ht:t.htotal,vt:t.vtotal,hs:t.hsync_start,he:t.hsync_end,
+        vs:t.vsync_start,ve:t.vsync_end,hz:t.pixel_clock_hz,
+        positive:u32::from(t.hsync_positive)|(u32::from(t.vsync_positive)<<1)}
+}
+
+fn pairs<const N:usize>(kind:u32,t:ctrl::Timing,limit:u32,head:u32,display:u32,window:u32,
+    surface:ctrl::Surface,context:u32)->Result<[(u32,u32);N],Error> {
+    let mut words=[[0;2];N];
+    let count=ctrl::nvctrl_methods(kind,t,limit,head,display,window,surface,context,words.as_flattened_mut());
+    if count as usize!=N*2 {return Err(Error::Resources);}
+    Ok(words.map(|[method,value]|(method,value)))
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Raster {pub timing:aluminos_display::edid::Timing,pub size:u32,pub sync_end:u32,pub blank_end:u32,pub blank_start:u32,pub idle:u32}
 impl Raster {
     pub fn checked(t:aluminos_display::edid::Timing,clock_limit:u32)->Result<Self,Error> {
-        if t.pixel_clock_hz==0 || t.pixel_clock_hz>clock_limit || t.pixel_clock_hz>0x7fffffff
-            || t.width==0 || t.height==0 || t.width>8192 || t.height>8192
-            || t.width>=t.hsync_start || t.hsync_start>=t.hsync_end || t.hsync_end>=t.htotal || t.htotal>32767
-            || t.height>=t.vsync_start || t.vsync_start>=t.vsync_end || t.vsync_end>=t.vtotal || t.vtotal>32767 {
-            return Err(Error::Resources);
-        }
-        let pack=|x:u32,y:u32|x|(y<<16);
-        let hb=t.htotal-t.hsync_start;let vb=t.vtotal-t.vsync_start;
-        if vb<2 {return Err(Error::Resources);}
-        Ok(Self {timing:t,size:pack(t.htotal,t.vtotal),
-            sync_end:pack(t.hsync_end-t.hsync_start-1,t.vsync_end-t.vsync_start-1),
-            blank_end:pack(hb-1,vb-1),blank_start:pack(t.width+hb-1,t.height+vb-1),
-            idle:pack(vb,t.vsync_start-t.height)})
+        let m=pairs::<10>(0,timing(t),clock_limit,0,0,0,ctrl::Surface::default(),0)?;
+        Ok(Self {timing:t,size:m[0].1,sync_end:m[1].1,blank_end:m[2].1,blank_start:m[3].1,idle:m[4].1})
     }
     /// Conservative RGB 8-bit TMDS policy. DP needs bandwidth/link training
     /// validation before it can enter this mode-setting path.
@@ -400,12 +397,7 @@ impl Raster {
     }
     /// Methods for the selected head, excluding activation, routing and UPDATE.
     pub fn methods(self,head:u32)->Result<[(u32,u32);10],Error> {
-        if head>=8 {return Err(Error::Resources);}
-        let base=head*0x400;
-        Ok([(0x2064+base,self.size),(0x2068+base,self.sync_end),(0x206c+base,self.blank_end),
-            (0x2070+base,self.blank_start),(0x2218+base,self.idle),
-            (0x200c+base,self.timing.pixel_clock_hz),(0x201c+base,0),(0x2028+base,self.timing.pixel_clock_hz),
-            (0x22d0+base,0),(0x2364+base,0)])
+        pairs(0,timing(self.timing),u32::MAX,head,0,0,ctrl::Surface::default(),0)
     }
 }
 
@@ -413,11 +405,12 @@ impl Raster {
 pub struct Surface {pub width:u32,pub height:u32,pub pitch:u32,pub bytes:usize}
 impl Surface {
     pub fn new(width:u32,height:u32)->Result<Self,Error> {
-        if width==0 || height==0 || width>8192 || height>8192 {return Err(Error::Resources);}
-        let pitch=(width*4+63)&!63;
-        if pitch/64>8191 {return Err(Error::Resources);}
-        let bytes=((u64::from(pitch)*u64::from(height)+4095)&!4095) as usize;
-        Ok(Self {width,height,pitch,bytes})
+        let bytes=ctrl::nvctrl_extent(width,height);
+        if bytes==0 {return Err(Error::Resources);}
+        Ok(Self {width,height,pitch:(width*4+63)&!63,bytes:bytes as usize})
+    }
+    fn descriptor(self)->ctrl::Surface {
+        ctrl::Surface {width:self.width,height:self.height,pitch:self.pitch,bytes:self.bytes as u64,..Default::default()}
     }
     #[cfg(test)]
     pub fn paint(self,out:&mut [u8])->Result<(),Error> {self.paint_frame(out,false)}
@@ -432,9 +425,7 @@ impl Surface {
         Ok(())
     }
     pub fn methods(self,context:u32)->Result<[(u32,u32);7],Error> {
-        if context==0 {return Err(Error::Identity);}
-        Ok([(0x224,self.width|(self.height<<16)),(0x228,0),(0x230,self.pitch/64),
-            (0x22c,0xcf),(0x240,context),(0x260,0),(0x308,0)])
+        surface_methods(self.descriptor(),context)
     }
 }
 /// Uncompressed, single-sample BGRA8 TuringColor2D layout supplied by NIL.
@@ -443,37 +434,31 @@ impl Surface {
 pub struct BlockLinearSurface {width:u32,height:u32,row_bytes:u32,block_height:u8,bytes:u64}
 impl BlockLinearSurface {
     pub fn new(width:u32,height:u32,row_bytes:u32,block_height:u8,bytes:u64)->Result<Self,Error> {
-        if width==0 || height==0 || width>8192 || height>8192 || block_height>5
-            || row_bytes<width*4 || row_bytes&63!=0 || row_bytes/64>8191 {
-            return Err(Error::Resources);
-        }
-        // TuringColor2D GOBs are 64 bytes by 8 rows, with no X/Z blocks.
-        let rows=8u64<<block_height;
-        let padded_rows=(u64::from(height)+rows-1)&!(rows-1);
-        let alignment=4096u64.max(512u64<<block_height);
-        let minimum=(u64::from(row_bytes)*padded_rows+alignment-1)&!(alignment-1);
-        if bytes<minimum || bytes%alignment!=0 {return Err(Error::Resources);}
-        Ok(Self {width,height,row_bytes,block_height,bytes})
+        let surface=Self {width,height,row_bytes,block_height,bytes};
+        surface.methods(1)?;
+        Ok(surface)
+    }
+    fn descriptor(self)->ctrl::Surface {
+        ctrl::Surface {width:self.width,height:self.height,pitch:self.row_bytes,block:self.block_height.into(),bytes:self.bytes,tiled:1}
     }
     #[cfg(test)]
     pub fn bytes(self)->u64 {self.bytes}
     pub fn methods(self,context:u32)->Result<[(u32,u32);7],Error> {
-        if context==0 {return Err(Error::Identity);}
-        // C67E has no SET_STORAGE layout bit: the context DMA selects it.
-        // Pitch is a count of 64-byte-wide blocks, not bytes per block row.
-        Ok([(0x224,self.width|(self.height<<16)),(0x228,u32::from(self.block_height)),
-            (0x230,self.row_bytes/64),(0x22c,0xcf),(0x240,context),(0x260,0),(0x308,0)])
+        surface_methods(self.descriptor(),context)
     }
 }
 
+fn surface_methods(surface:ctrl::Surface,context:u32)->Result<[(u32,u32);7],Error> {
+    if context==0 {return Err(Error::Identity);}
+    pairs(4,ctrl::Timing::default(),0,0,0,0,surface,context)
+}
 pub fn window_channel(context:u32,window:u32)->Result<[u8;40],Error> {
     if window>=32 {return Err(Error::Resources);}
-    let mut p=core_channel(context)?;p[..4].copy_from_slice(&window.to_le_bytes());Ok(p)
+    descriptor(window,context.into())
 }
 pub fn window_pushbuffer(address:u64,window:u32)->Result<[u8;56],Error> {
     if window>=32 {return Err(Error::Resources);}
-    let mut p=core_pushbuffer(address)?;p[28..32].copy_from_slice(&0xc67eu32.to_le_bytes());
-    p[32..36].copy_from_slice(&window.to_le_bytes());Ok(p)
+    descriptor(window,address)
 }
 
 #[derive(Clone,Copy,Debug)]
@@ -481,35 +466,27 @@ pub struct ModeUse {pub head:u32,pub window:u32,pub raster:Raster}
 /// R615 IMP request for 1:1 RGB scanout, without cursor, LUTs, DSC or rotation.
 /// Arrays are packed by count; head/window indices remain hardware identities.
 pub fn mode_possible(modes:&[ModeUse])->Result<[u8;2048],Error> {
-    if modes.len()>8 {return Err(Error::Resources);}
-    let mut p=[0;2048];p[4]=modes.len() as u8;p[5]=modes.len() as u8;
-    let set=|p:&mut [u8],at:usize,value:u32|p[at..at+4].copy_from_slice(&value.to_le_bytes());
-    let mut heads=0u32;let mut windows=0u32;
-    for (i,m) in modes.iter().enumerate() {
-        if m.head>=8 || m.window>=32 || heads&(1<<m.head)!=0 || windows&(1<<m.window)!=0 {return Err(Error::Resources);}
-        heads|=1<<m.head;windows|=1<<m.window;
-        if Raster::checked(m.raster.timing,u32::MAX)?!=m.raster || m.raster.timing.pixel_clock_hz%1000!=0 {return Err(Error::Resources);}
-        let h=8+i*92;let r=m.raster;p[h]=m.head as u8;
-        for (o,v) in [(4,r.timing.pixel_clock_hz/1000),(8,r.size&65535),(12,r.size>>16),
-            (16,r.blank_start&65535),(20,r.blank_start>>16),(24,r.blank_end&65535),(28,r.blank_end>>16),
-            (44,0x10),(52,0x10),(56,1024),(60,1024),(68,r.idle)] {set(&mut p,h+o,v);}
-        p[h+64]=2;
-        let w=744+i*36;
-        for (o,v) in [(0,m.window),(4,m.head),(8,4),(16,r.timing.width),(20,1024),(24,1024)] {set(&mut p,w+o,v);}
-        p[w+28]=2;p[w+33]=1; // two vertical taps, pitch-only surface
+    let mut wire=[ctrl::Mode::default();8];
+    let wire=wire.get_mut(..modes.len()).ok_or(Error::Resources)?;
+    for (out,m) in wire.iter_mut().zip(modes) {
+        if Raster::checked(m.raster.timing,u32::MAX)?!=m.raster {return Err(Error::Resources);}
+        *out=ctrl::Mode {t:timing(m.raster.timing),head:m.head,window:m.window,..Default::default()};
     }
-    set(&mut p,1896,2); // request the minimum required dGPU performance state
-    Ok(p)
+    let mut request=[0;2048];
+    if ctrl::nvctrl_imp(wire,&mut request,&[]).error!=0 {return Err(Error::Resources);}
+    Ok(request)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ModePerformance {pub virtual_state:u32,pub pstate:u32}
 pub fn mode_possible_result(p:&[u8],request:&[u8;2048])->Result<ModePerformance,Error> {
-    if p.len()!=2048 {return Err(Error::Length);}
-    if p[..1904]!=request[..1904] {return Err(Error::Identity);}
-    if p[1904]!=1 {return Err(Error::Resources);}
-    // Zero is a valid v-state/P0. Bandwidth and hub-clock outputs are
-    // Tegra-only and must not gate a discrete GPU mode.
-    Ok(ModePerformance {virtual_state:word(p,1916),pstate:word(p,1920)})
+    if p.len()!=request.len() {return Err(Error::Length);}
+    let mut shadow=*request;
+    let result=ctrl::nvctrl_imp(&[],&mut shadow,p);
+    match result.error {
+        0=>Ok(ModePerformance {virtual_state:result.virtual_state,pstate:result.pstate}),
+        ctrl::SEQUENCE=>Err(Error::Identity),
+        _=>Err(Error::Resources),
+    }
 }
 
 impl Raster {
@@ -518,45 +495,36 @@ impl Raster {
     pub fn primary_head(self,head:u32,display:u32)->Result<[(u32,u32);17],Error> {
         if head>=8 || display.count_ones()!=1 {return Err(Error::Identity);}
         if Self::checked(self.timing,u32::MAX)?!=self {return Err(Error::Resources);}
-        let size=self.timing.width|(self.timing.height<<16);
-        let output=1|(u32::from(!self.timing.hsync_positive)<<2)
-            |(u32::from(!self.timing.vsync_positive)<<3)|(4<<4)|(0x3f<<26);
-        let mut methods=[(0x2000,0),(0x2004,output),(0x2008,0),(0x2014,0x11),
-            (0x2020,display),(0x2024,0),(0x2048,0),(0x204c,size),(0x2058,size),
-            (0x205c,0),(0x209c,0xcf),(0x2240,0),(0x2288,0),(0x229c,0),
-            (0x2030,1<<12),(0x2034,0),(0x202c,1024|(1024<<16))];
-        for (m,_) in &mut methods {*m+=head*0x400;}
-        Ok(methods)
+        pairs(1,timing(self.timing),u32::MAX,head,display,0,ctrl::Surface::default(),0)
     }
     pub fn primary_usage(self,window:u32)->Result<[(u32,u32);3],Error> {
-        if window>=32 || Self::checked(self.timing,u32::MAX)?!=self {return Err(Error::Resources);}
-        Ok([(0x1004+window*0x80,4),(0x100c+window*0x80,1024|(1024<<16)),
-            (0x1010+window*0x80,self.timing.width|(1<<20))])
+        if Self::checked(self.timing,u32::MAX)?!=self {return Err(Error::Resources);}
+        pairs(2,timing(self.timing),u32::MAX,0,0,window,ctrl::Surface::default(),0)
     }
 }
 impl Surface {
     /// Unscaled integer RGB with identity FMT, no pre-composition LUT/CSC,
     /// and the hardware's direct composition bypass. One surface per head.
     pub fn primary_window(self)->Result<[(u32,u32);27],Error> {
-        if Self::new(self.width,self.height)?!=self {return Err(Error::Resources);}
-        let size=self.width|(self.height<<16);
-        let mut methods=[(0x290,0),(0x294,0),(0x298,size),(0x2a4,size),
-            (0x2a8,0x11),(0x2ec,1<<16),(0x33c,0),(0x444,0),(0x528,0),
-            (0x45c,0),(0x4a0,0),(0x4bc,0),(0x53c,0),(0x580,0),(0x59c,0),
-            (0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0)];
-        // FMT is a 3x4 signed 5.16 matrix, not an implicit RGB conversion.
-        for i in 0..12 {methods[15+i]=(0x400+i as u32*4,if i==0 || i==5 || i==10 {1<<16} else {0});}
-        Ok(methods)
+        pairs(3,ctrl::Timing::default(),0,0,0,0,self.descriptor(),0)
     }
 }
 
 pub fn routed_output(sor:u32,head:u32,protocol:u32,enabled:bool)->Result<(u32,u32),Error> {
-    if sor>=4 || head>=8 || ![1,2,5,8,9].contains(&protocol) {return Err(Error::Resources);}
-    Ok((0x300+sor*32,if enabled {(1<<head)|(protocol<<8)} else {0}))
+    let mut out=[0;2];
+    if ctrl::nvctrl_route(sor,head,protocol,enabled,&mut out)!=2 {return Err(Error::Resources);}
+    Ok((out[0],out[1]))
 }
-pub fn window_update(windows:u32)->[u32;6] {[(1<<18)|0x370,1,(1<<18)|0x374,windows,(1<<18)|0x200,1]}
+pub fn window_update(windows:u32)->[u32;6] {
+    let mut out=[0;6];
+    assert_eq!(ctrl::nvctrl_update(false,0,0,windows,&mut out),6);
+    out
+}
 pub fn interlocked_update(notifier:u32,offset:u32,windows:u32)->Result<[u32;11],Error> {
-    let mut words=core_update(notifier,offset)?;words[8]=windows;Ok(words)
+    if notifier==0 {return Err(Error::Identity);}
+    let mut out=[0;11];
+    if ctrl::nvctrl_update(true,notifier,offset,windows,&mut out)!=11 {return Err(Error::Resources);}
+    Ok(out)
 }
 pub fn hdmi_enable(display:u32,enabled:bool)->Result<[u8;12],Error> {
     if display.count_ones()!=1 {return Err(Error::Identity);}
@@ -610,10 +578,9 @@ pub fn eld_audio(display:u32,eld:Option<&[u8]>,rate:u32,entry:u32)->Result<[u8;1
 pub enum PresentMode {Fifo,Immediate}
 pub fn presentation_progress(word:u32)->Result<u32,Error> {presentation_progress_mode(word,PresentMode::Fifo)}
 pub fn presentation_progress_mode(word:u32,mode:PresentMode)->Result<u32,Error> {
-    match word >> 30 {
-        0 => Ok(0),
-        1 | 2 if mode == PresentMode::Immediate || word & (1 << 9) == 0 => Ok(4),
-        _ => Err(Error::PresentationStatus { mode, word }),
+    match ctrl::nvctrl_progress(word,mode as u32) {
+        u32::MAX=>Err(Error::PresentationStatus {mode,word}),
+        value=>Ok(value),
     }
 }
 
@@ -660,17 +627,14 @@ impl VramPool {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct PushReservation {pub start:usize,pub put:usize,pub jump:Option<usize>}
 pub fn reserve_push(put:usize,get:usize,words:usize,bytes:usize)->Result<Option<PushReservation>,Error> {
-    // Keep one word for JUMP and the documented five-word pusher chase gap.
-    if !(32..=65536).contains(&bytes) || bytes&3!=0 || put&3!=0 || get&3!=0 || put>bytes-4 || get>bytes-4
-        || words==0 || words>(bytes-24)/4 {return Err(Error::Resources);}
-    let length=words*4;
-    if put<get {
-        return Ok((put+length+20<get).then_some(PushReservation {start:put,put:put+length,jump:None}));
+    let narrow=|n:usize|u32::try_from(n).map_err(|_|Error::Resources);
+    let p=ctrl::nvctrl_plan(narrow(put)?,narrow(get)?,narrow(words)?,narrow(bytes)?);
+    match p.status {
+        0=>Ok(Some(PushReservation {start:p.start as usize,put:p.put as usize,
+            jump:(p.jump!=u32::MAX).then_some(p.jump as usize)})),
+        ctrl::BUSY=>Ok(None),
+        _=>Err(Error::Resources),
     }
-    if put+length<=bytes-4 {
-        return Ok(Some(PushReservation {start:put,put:put+length,jump:None}));
-    }
-    Ok((length+20<get).then_some(PushReservation {start:0,put:length,jump:Some(put)}))
 }
 
 /// A page flip on an already configured window. No core or other-output
@@ -682,35 +646,23 @@ pub fn present_window(surface:Surface,context:u32,notifier:u32,offset:u32,window
     present_window_mode(surface,context,notifier,offset,window,PresentMode::Fifo)
 }
 pub fn present_window_mode(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
-    if Surface::new(surface.width,surface.height)?!=surface || context==0 || notifier==0
-        || window>=32 || offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
-    present_surface_methods(surface.methods(context)?,notifier,offset,window,mode)
+    flip(surface.descriptor(),context,notifier,offset,window,mode as u32)
 }
 pub fn present_blocklinear_mode(surface:BlockLinearSurface,context:u32,notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
-    present_surface_methods(surface.methods(context)?,notifier,offset,window,mode)
+    if context==0 {return Err(Error::Identity);}
+    flip(surface.descriptor(),context,notifier,offset,window,mode as u32)
 }
-fn present_surface_methods(methods:[(u32,u32);7],notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
-    if notifier==0 || window>=32 || offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
-    let mut words=[0;25];words[0]=0x60000001;
-    for (i,(method,value)) in methods.into_iter().enumerate() {
-        words[1+i*2]=(1<<18)|method;
-        // C37E SET_PRESENT_CONTROL: interval[3:0], begin mode[6:4].
-        // Immediate changes the scanout at once; it still requires a real
-        // BEGUN notifier before the previous display allocation can be reused.
-        words[2+i*2]=if method==0x308 {match mode {PresentMode::Fifo=>1,PresentMode::Immediate=>1<<4}} else {value};
-    }
-    words[15..].copy_from_slice(&[(1<<18)|0x21c,notifier,(1<<18)|0x220,offset,
-        (1<<18)|0x370,0,(1<<18)|0x374,1<<window,(1<<18)|0x200,1]);
-    Ok(words)
+fn flip(surface:ctrl::Surface,context:u32,notifier:u32,offset:u32,window:u32,mode:u32)->Result<[u32;25],Error> {
+    let mut out=[0;25];
+    if ctrl::nvctrl_flip(surface,context,notifier,offset,window,mode,&mut out)!=25 {return Err(Error::Resources);}
+    Ok(out)
 }
 
 /// Same non-tearing window update, requesting a channel-awaken interrupt.
 /// The caller must own and service the display interrupt source before use.
 #[cfg(test)]
 pub fn present_window_awaken(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32)->Result<[u32;25],Error> {
-    let mut words=present_window(surface,context,notifier,offset,window)?;
-    words[18]|=1; // NVC57E SET_NOTIFIER_CONTROL.MODE = WRITE_AWAKEN.
-    Ok(words)
+    flip(surface.descriptor(),context,notifier,offset,window,2)
 }
 
 impl Surface {
@@ -782,4 +734,14 @@ impl PerformanceDemand {
         self.expires_at=Some(expires);
         Ok(())
     }
+}
+
+#[test]
+fn display_ring_does_not_truncate_host_offsets() {
+    if let Some(high)=1usize.checked_shl(32) {
+        for (put,get,words,bytes) in [(high,0,1,256),(0,high,1,256),(0,0,high+1,256),(0,0,1,high+256)] {
+            assert_eq!(reserve_push(put,get,words,bytes),Err(Error::Resources));
+        }
+    }
+    assert_eq!(drain(||panic!("invalid target"),||0,4096,1,0),Err(DrainError::<()>::Pointer));
 }

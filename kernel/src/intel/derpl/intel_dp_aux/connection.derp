@@ -1,0 +1,157 @@
+import common.{ Bus, Route, Fault, ON, POWER, ABSENT, UNAVAILABLE, BUSY, TIMEOUT, DEFER, CONFIG, fail, read, checked, write, now, relax, delay, pause };
+import wire.{ Packet, packet, native, request };
+import link.{ Link, Ratios, link };
+import panel.{ Light, clamp_panel };
+
+@repr(C)
+pub struct Mode {
+    pub width: u32 = 0u32, pub height: u32 = 0u32, pub hz: u32 = 0u32,
+    pub htotal: u32 = 0u32, pub hs: u32 = 0u32, pub he: u32 = 0u32,
+    pub vtotal: u32 = 0u32, pub vs: u32 = 0u32, pub ve: u32 = 0u32,
+    pub hpos: bool = false, pub vpos: bool = false, pub ratios: Ratios,
+}
+@repr(C)
+pub struct Surface {
+    pub width: u32 = 0u32, pub height: u32 = 0u32, pub pitch: u32 = 0u32,
+    pub tiled: bool = false, pub rgbx: bool = false, pub immediate: bool = false,
+}
+@repr(C)
+pub struct Cursor { pub x: i32 = 0i32, pub y: i32 = 0i32, pub visible: bool = false }
+
+pub struct Connection {
+    pub route: Route, pub caps: Packet, pub rates: Packet,
+    pub maximum: u32 = 0u32, pub aux_power: bool = false, pub phy: bool = false, pub ddi_power: bool = false,
+    pub requests: u32 = 0u32, pub clock: bool = false, pub bound: bool = false, pub offset: u32 = 0u32,
+    pub trained: bool = false, pub requested: bool = false, pub running: bool = false,
+    pub guard: u32 = 0u32, pub vrr: bool = false, pub armed: bool = false, pub scaled: bool = false,
+    pub replay: bool = false, pub paused: bool = false, pub cursor: Cursor,
+    pub cursor_set: bool = false, pub surface: Surface, pub format_set: bool = false,
+    pub light: Light,
+}
+
+pub fn selected(c: Connection) -> Link { return link(c.caps.bytes[1] as u32, c.caps.bytes[2] as u32, c.maximum); }
+
+pub fn release(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => !c.clock && c.requests == 0u32 && !c.aux_power && !c.phy && !c.ddi_power, Err(_) => true, }) {
+    if c.clock || c.requests != 0u32 { return Err(fail(BUSY)); }
+    if c.aux_power {
+        let v = try checked(io, c.route.aux);
+        if (v & ON) != 0u32 { return Err(fail(BUSY)); }
+        try write(io, c.route.aux, v & ~POWER);
+        c.aux_power = false;
+    }
+    if c.phy {
+        let v = try checked(io, c.route.base);
+        try write(io, c.route.base, v & ~64u32);
+        c.phy = false;
+    }
+    if c.ddi_power {
+        let v = try checked(io, c.route.base);
+        try write(io, c.route.base, v & ~32u32);
+        c.ddi_power = false;
+    }
+    return Ok(());
+}
+
+fn ready(io: Bus, r: Route) -> Result[(), Fault] {
+    let start = now(io);
+    let deadline = if r.edp { 1000000000u64 } else { 500000000u64 };
+    for i in 0usize..1000000usize {
+        if r.edp {
+            let v = try checked(io, 0xc7200);
+            if (v & 0xb0000000u32) == ON { return Ok(()); }
+        } else {
+            let status = try read(io, 0x161500u32 +% r.index *% 4u32);
+            let buffer = try read(io, r.base);
+            if status == u32.MAX || buffer == u32.MAX { return Err(fail(UNAVAILABLE)); }
+            if (status & 4u32) != 0u32 && (buffer & 16u32) != 0u32 { return Ok(()); }
+        }
+        if now(io) -% start >= deadline { break; }
+        relax(io);
+    }
+    return Err(fail(TIMEOUT));
+}
+
+fn wiring(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => c.maximum == 2u32 || c.maximum == 4u32, Err(_) => true, }) {
+    let r = c.route;
+    if r.index >= 4u32 { return Err(fail(CONFIG)); }
+    if r.legacy {
+        let ctl = try checked(io, 0xc4034);
+        let enable = 8u32 << (4u32 * r.index);
+        if (ctl & enable) == 0u32 {
+            try write(io, 0xc4034, (ctl & ~0x3333u32) | enable);
+            let posted = try read(io, 0xc4034);
+        }
+    }
+    let pica = try checked(io, 0x16fe50);
+    let alt = 65536u32 << r.index;
+    let fixed = (pica & alt) == 0u32;
+    let hpd = if fixed { 0x1000000u32 << r.index } else { alt };
+    if fixed {
+        if !r.legacy { return Err(fail(ABSENT)); }
+        let pch = try checked(io, 0xc4000);
+        if (pch & hpd) == 0u32 { return Err(fail(ABSENT)); }
+    }
+    let initial = try checked(io, r.base);
+    if (initial & 32u32) == 0u32 {
+        try write(io, r.base, initial | 32u32);
+        c.ddi_power = true;
+    }
+    try ready(io, r);
+    let buffer = try read(io, r.base);
+    if (buffer & 64u32) == 0u32 {
+        try write(io, r.base, buffer | 64u32);
+        c.phy = true;
+    }
+    let live = try checked(io, if fixed { 0xc4000u32 } else { 0x16fe50u32 });
+    if (live & hpd) == 0u32 { return Err(fail(ABSENT)); }
+    c.maximum = 4u32;
+    if !fixed {
+        let pins = try checked(io, if r.index < 2u32 { 0x163880u32 } else { 0x16e880u32 });
+        let pin = (pins >> (4u32 * (r.index & 1u32))) & 15u32;
+        if pin == 4u32 { c.maximum = 2u32; }
+        else if pin != 3u32 && pin != 5u32 { return Err(fail(UNAVAILABLE)); }
+    }
+    return Ok(());
+}
+
+pub fn connect(io: Bus, inout c: Connection, known: bool, nits: u32) -> Result[(), Fault]
+ensures(match result { Ok(_) => c.maximum == 2u32 || c.maximum == 4u32, Err(_) => true, }) {
+    let r = c.route;
+    if r.edp {
+        let pp = try checked(io, 0xc7200);
+        if (pp & ON) == 0u32 {
+            let ctrl = try checked(io, 0xc7204);
+            try write(io, 0xc7204, (ctrl & ~4u32) | 3u32);
+            try ready(io, r);
+            try delay(io, 150000000);
+        }
+        c.maximum = 4u32;
+    } else { try wiring(io, inout c); }
+    let v = try checked(io, r.aux);
+    if (v & ON) != 0u32 { return Err(fail(UNAVAILABLE)); }
+    if (v & POWER) == 0u32 {
+        try write(io, r.aux, v | POWER);
+        c.aux_power = true;
+        if r.edp { try delay(io, 600000); } else { try pause(io, 600000, false); }
+    }
+    let block = packet(16, 0);
+    c.caps = try request(io, r.aux, 0, block, false, if r.edp { 3u32 } else { 2u32 });
+    if r.edp {
+        if c.caps.bytes[0] >= 18u8 && (c.caps.bytes[14] & 128u8) != 0u8 {
+            for i in 0usize..7usize {
+                match native(io, r.aux, 0x2200, block, false) {
+                    Ok(ext) => {
+                        if ext.bytes[0] >= c.caps.bytes[0] && ext.bytes[1] != 0u8 { c.caps = ext; }
+                        break;
+                    },
+                    Err(e) => { if e.code != DEFER { break; } try delay(io, 400000); },
+                }
+            }
+        }
+        if let Ok(table) = native(io, r.aux, 0x10, block, false) { c.rates = table; }
+        c.light = clamp_panel(io, r.aux, false, known, nits);
+    }
+    return Ok(());
+}

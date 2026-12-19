@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 //! Optional admission checks for the serialized writable mount. The disk
 //! bitmaps, checksums and journal overlay remain authoritative.
-extern crate alloc;
-use crate::Error;
-use alloc::vec::Vec;
+use crate::{Error, e4m_ffi as ffi};
 
 pub type ExtentRun = (u64, u64, u64, bool);
 
@@ -39,72 +37,59 @@ impl Claim {
             journal.claims.reserve(hooks, self)
         } else {
             // The first commit opens the journal and can never be deferred.
+            ffi::check(ffi::e4m_validate_claim(self.into()))?;
             self.reserve(hooks)
         }
     }
 
-    fn group(self) -> u32 {
-        match self {
-            Self::Blocks(group, _, _) | Self::Inode(group, _) => group,
-        }
-    }
-
     fn reserve(self, hooks: &JournalExtentHooks) -> Result<(), Error> {
-        // The owner binds up to sixteen distinct real groups to slots 0..16.
-        // Never fold disk group numbers modulo the slot count.
         match self {
-            Self::Blocks(group, first, len) if len > 0 && first < 32768 && len <= 32768 - first => {
-                (hooks.reserve_blocks)(group, first, len)
-            }
-            Self::Inode(group, index) if index < 32768 => (hooks.reserve_inode)(group, index),
-            _ => Err(Error::Corrupt),
+            Self::Blocks(group, first, len) => (hooks.reserve_blocks)(group, first, len),
+            Self::Inode(group, index) => (hooks.reserve_inode)(group, index),
+        }
+    }
+}
+impl From<Claim> for ffi::Claim {
+    fn from(claim: Claim) -> Self {
+        match claim {
+            Claim::Blocks(group, first, len) => Self {
+                group,
+                first,
+                len,
+                inode: false,
+            },
+            Claim::Inode(group, first) => Self {
+                group,
+                first,
+                len: 0,
+                inode: true,
+            },
         }
     }
 }
 
-/// A recoverable failure can discard one operation while earlier deferred
-/// operations still own reservations. Replay only their accepted prefix after
-/// the owner's all-or-nothing rollback.
 #[derive(Default)]
-pub(crate) struct Claims {
-    entries: Vec<Claim>,
-    accepted: usize,
-}
-
+pub(crate) struct Claims(ffi::Ledger);
 impl Claims {
-    pub(crate) fn reserve(&mut self, hooks: &JournalExtentHooks, claim: Claim) -> Result<(), Error> {
-        self.entries
-            .try_reserve(1)
-            .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
-        claim.reserve(hooks)?;
-        self.entries.push(claim);
-        Ok(())
+    pub(crate) fn reserve(
+        &mut self,
+        hooks: &JournalExtentHooks,
+        claim: Claim,
+    ) -> Result<(), Error> {
+        self.0.reserve(claim.into())?;
+        let result = claim.reserve(hooks);
+        self.0.reserved(result.is_ok());
+        result
     }
-
     pub(crate) fn defer(&mut self) {
-        self.accepted = self.entries.len();
+        self.0.defer();
+        debug_assert!(self.distinct_groups() <= 16);
     }
-
     pub(crate) fn distinct_groups(&self) -> usize {
-        let mut seen = [0u32; 16];
-        let mut count = 0usize;
-        for claim in &self.entries[..self.accepted] {
-            let group = claim.group();
-            if !seen[..count].contains(&group) {
-                if count == seen.len() {
-                    return seen.len();
-                }
-                seen[count] = group;
-                count += 1;
-            }
-        }
-        count
+        self.0.account(0, 0).groups
     }
-
     pub(crate) fn needs_flush(&self, additional_claims: usize, additional_groups: usize) -> bool {
-        self.accepted != 0
-            && (additional_claims > 64usize.saturating_sub(self.accepted)
-                || additional_groups > 16usize.saturating_sub(self.distinct_groups()))
+        self.0.account(additional_claims, additional_groups).flush
     }
 
     pub(crate) fn rollback(
@@ -119,12 +104,19 @@ impl Claims {
     }
 
     fn restore(&mut self, hooks: &JournalExtentHooks) -> Result<(), Error> {
-        if self.accepted == self.entries.len() {
+        let account = self.0.account(0, 0);
+        if account.accepted == account.count {
             return Ok(());
         }
         (hooks.rollback_allocations)()?;
-        self.entries.truncate(self.accepted);
-        for claim in &self.entries {
+        self.0.rollback()?;
+        for i in 0..account.accepted {
+            let c = self.0.replay(i);
+            let claim = if c.inode {
+                Claim::Inode(c.group, c.first)
+            } else {
+                Claim::Blocks(c.group, c.first, c.len)
+            };
             claim.reserve(hooks)?;
         }
         Ok(())
@@ -132,49 +124,22 @@ impl Claims {
 }
 
 #[derive(Default)]
-pub(crate) struct Runs {
-    entries: [ExtentRun; 16],
-    count: usize,
-}
-
+pub(crate) struct Runs(ffi::Ledger);
 impl Runs {
-    /// Decode a complete leaf after the ext4 codec has validated its shape.
-    /// Oversized trees continue through the full disk validators alone.
     pub(crate) fn add_leaf(&mut self, data: &[u8]) -> Result<(), Error> {
-        let count = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
-        let start = self.count;
-        self.count += count;
-        if self.count > self.entries.len() {
-            return Ok(());
-        }
-        let bytes = data.get(12..12 + count * 12).ok_or(Error::Corrupt)?;
-        for (run, entry) in self.entries[start..self.count]
-            .iter_mut()
-            .zip(bytes.chunks_exact(12))
-        {
-            let logical = u32::from_le_bytes(entry[..4].try_into().unwrap());
-            let encoded = u16::from_le_bytes(entry[4..6].try_into().unwrap());
-            let high = u16::from_le_bytes(entry[6..8].try_into().unwrap());
-            let low = u32::from_le_bytes(entry[8..].try_into().unwrap());
-            let unwritten = encoded > 32768;
-            let len = if unwritten { encoded - 32768 } else { encoded };
-            *run = (
-                logical.into(),
-                u64::from(high) << 32 | u64::from(low),
-                len.into(),
-                unwritten,
-            );
-        }
-        Ok(())
+        self.0.leaf(data)
     }
-
     pub(crate) fn validate(
         &self,
         hooks: &JournalExtentHooks,
         keep: Option<u64>,
     ) -> Result<(), Error> {
-        if let Some(runs) = self.entries.get(..self.count) {
-            (hooks.validate_extents)(runs, keep)?;
+        if let Some(view) = self.0.runs() {
+            let mut entries = [ExtentRun::default(); 16];
+            for (dst, run) in entries.iter_mut().zip(view) {
+                *dst = (run.logical, run.physical, run.len, run.unwritten);
+            }
+            (hooks.validate_extents)(&entries[..view.len()], keep)?;
         }
         Ok(())
     }

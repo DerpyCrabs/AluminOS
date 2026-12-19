@@ -1,0 +1,71 @@
+import state.{ wat_retire };
+import com.{ wat_guid_id };
+import shell.{ wat_known_folder };
+import extended.{ wat_period };
+import sysapi.{ wat_nt_system };
+import routes.{ wat_route };
+import locale.{ wat_locale_info };
+import resources.{ wat_resource };
+
+@export("C")
+pub fn wat_unicode(bytes: Slice[u8], mask: u32, inout result: u32) -> bool {
+    var flags = if bytes.len() % 2 != 0 { 0x200u32 } else { 0u32 };
+    var lo = 0usize;
+    var hi = 0usize;
+    var prev_a = 0i32;
+    var prev_b = 0i32;
+    let count = min(bytes.len() / 2, 256usize);
+    for i in 0usize..count {
+        let a = bytes[2 * i] as i32;
+        let b = bytes[2 * i + 1] as i32;
+        let word = a | (b << 8);
+        if i == 0 && word == 0xfeff { flags |= 8; }
+        if i == 0 && word == 0xfffe { flags |= 0x80; }
+        if word == 0xffff || word == 0x0a0d || (word == 0 && i + 1 != count) { flags |= 0x100; }
+        if a == 0 || b == 0 { flags |= 0x1000; }
+        if b == 0 && (a == 9 || a == 10 || a == 13 || a == 32) { flags |= 4; }
+        if a == 0 && (b == 9 || b == 10 || b == 13 || b == 32) { flags |= 0x40; }
+        lo += (max(a, prev_a) - min(a, prev_a)) as usize;
+        hi += (max(b, prev_b) - min(b, prev_b)) as usize;
+        prev_a = a; prev_b = b;
+    }
+    if hi == 0 && lo != 0 { flags |= 1; }
+    if lo == 0 && hi != 0 { flags |= 16; }
+    if hi * 3 < lo { flags |= 2; }
+    if lo * 3 < hi { flags |= 32; }
+    result = flags & mask;
+    return result & 0x0ff0 == 0 && result & 0xf00f != 0;
+}
+
+@export("C")
+pub fn wat_winmain_offset(cmd: Slice[u16]) -> usize {
+    var quoted = false;
+    var i = 0usize;
+    while i < cmd.len() && (quoted || cmd[i] > 32) {
+        if cmd[i] == 34 { quoted = !quoted; }
+        i += 1;
+    }
+    while i < cmd.len() && cmd[i] <= 32 { i += 1; }
+    return i;
+}
+
+fn fold_unit(v: u16, flags: u32) -> u16 {
+    if flags & 1 != 0 && v >= 65 && v <= 90 { return v + 32; }
+    return v;
+}
+
+@export("C")
+pub fn wat_find_nls(flags: u32, text: Slice[u16], part: Slice[u16]) -> i32 {
+    if part.len() == 0 || part.len() > text.len() { return -1; }
+    let last = text.len() - part.len();
+    for k in 0usize..last + 1 {
+        let i = if flags & 0xa00000 != 0 { last - k } else { k };
+        if flags & 0x300000 != 0 && k > 0 { break; }
+        var same = true;
+        for j in 0usize..part.len() {
+            if fold_unit(text[i + j], flags) != fold_unit(part[j], flags) { same = false; break; }
+        }
+        if same { return i as i32; }
+    }
+    return -1;
+}

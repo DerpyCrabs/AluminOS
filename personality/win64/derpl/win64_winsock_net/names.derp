@@ -1,0 +1,371 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.text.{ slice_eq_ascii_ci, trim_unicode, is_valid_utf8 };
+import state.{ World, WwsRequest };
+import overlap.{ submit, cancel };
+import wire.{ units, WwsResult, err, ok, need, copy, ptr, word, le, zero, write, parse4, parse6, render,
+    decimal, ip4, address, pack, swap16, sa_len, min, LOCAL };
+
+fn service_record(name: Slice[u8], s: u16, proto: Slice[u8], base: u64, b: MutSlice[u8]) -> WwsResult {
+    if base == 0 && b.len() == 0 { return ok(s as u64); }
+    if b.len() < 64 || base > u64.MAX - 64 { return need(64, 10014); }
+    zero(b, 64);
+    ptr(b, 0, base + 40);
+    ptr(b, 8, base + 32);
+    ptr(b, 16, base + 56);
+    le(b, 24, swap16(s) as u64, 2);
+    copy(b, 40, name); copy(b, 56, proto); return ok(s as u64);
+}
+pub fn service(name: Slice[u8], s: u16, proto: Slice[u8], base: u64, b: MutSlice[u8]) -> WwsResult {
+    let tcp = proto.len() == 0 || slice_eq_ascii_ci(proto, "tcp");
+    let udp = proto.len() == 0 || slice_eq_ascii_ci(proto, "udp");
+    if tcp && ((name.len() == 0 && s == 80) || slice_eq_ascii_ci(name, "http") || slice_eq_ascii_ci(name, "ws")) {
+        return service_record("http", 80, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 443) || slice_eq_ascii_ci(name, "https") || slice_eq_ascii_ci(name, "wss")) {
+        return service_record("https", 443, "tcp", base, b);
+    }
+    if udp && ((name.len() == 0 && s == 443) || slice_eq_ascii_ci(name, "https") || slice_eq_ascii_ci(name, "wss")) {
+        return service_record("https", 443, "udp", base, b);
+    }
+    if udp && ((name.len() == 0 && s == 53) || slice_eq_ascii_ci(name, "domain") || slice_eq_ascii_ci(name, "dns")) {
+        return service_record("domain", 53, "udp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 53) || slice_eq_ascii_ci(name, "domain") || slice_eq_ascii_ci(name, "dns")) {
+        return service_record("domain", 53, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 21) || slice_eq_ascii_ci(name, "ftp")) {
+        return service_record("ftp", 21, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 22) || slice_eq_ascii_ci(name, "ssh")) {
+        return service_record("ssh", 22, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 25) || slice_eq_ascii_ci(name, "smtp")) {
+        return service_record("smtp", 25, "tcp", base, b);
+    }
+    if udp && ((name.len() == 0 && s == 123) || slice_eq_ascii_ci(name, "ntp")) {
+        return service_record("ntp", 123, "udp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 6667) || slice_eq_ascii_ci(name, "irc")) {
+        return service_record("irc", 6667, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 3306) || slice_eq_ascii_ci(name, "mysql")) {
+        return service_record("mysql", 3306, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 5432) || slice_eq_ascii_ci(name, "postgresql") || slice_eq_ascii_ci(name, "postgres")) {
+        return service_record("postgresql", 5432, "tcp", base, b);
+    }
+    if tcp && ((name.len() == 0 && s == 6379) || slice_eq_ascii_ci(name, "redis")) {
+        return service_record("redis", 6379, "tcp", base, b);
+    }
+    return err(11004);
+}
+pub fn parse_service(text: Slice[u8], numeric: bool) -> WwsResult {
+    if text.len() == 0 { return ok(0); }
+    let n = decimal(text);
+    if n <= 65535 { return ok(n); }
+    var scratch = [0u8; 1];
+    if !numeric {
+        let r = service(text, 0, "", 0, scratch.as_mut_slice()[..0]);
+        if r.error == 0 { return r; }
+    }
+    return err(10109);
+}
+pub fn lookup(name: Slice[u8], ips: Slice[u32], nla: bool, flags: u32, base: u64, b: MutSlice[u8]) -> WwsResult {
+    let count = if (flags & 256) != 0 { ips.len() } else { 0usize };
+    let blob = nla && (flags & 512) != 0;
+    let label = (flags & 16) != 0;
+    if count > 0xffffffffusize / 56 || name.len() > 0x7ffffff0 { return err(10014); }
+    let first = 120 + count * 40;
+    let at = first + count * 16;
+    let text = if blob { at + 42 } else { at };
+    if label && !is_valid_utf8(name) { return err(10014); }
+    let n = if label { text + 2 * (units(name) + 1) } else { text };
+    if b.len() < n || base > u64.MAX - n as u64 || base == 0 { return need(n, 10014); }
+    zero(b, n); word(b, 0, 120); word(b, 40, if nla { 15u32 } else { 12u32 });
+    if count > 0 {
+        word(b, 88, count as u32); ptr(b, 96, base + 120);
+        for i in 0usize..count {
+            let j = first + i * 16;
+            let field = 120 + i * 40 + (if nla { 0usize } else { 16usize });
+            ptr(b, field, base + j as u64);
+            word(b, field + 8, 16);
+            address(b[j..], 2, ips[i], 0);
+        }
+    }
+    if blob {
+        ptr(b, 112, base + at as u64);
+        word(b, at, 25);
+        ptr(b, at + 8, base + at as u64 + 16);
+        word(b, at + 16, 1);
+        word(b, at + 20, 25);
+        word(b, at + 28, 6);
+        copy(b, at + 36, "eth0");
+    }
+    if label { ptr(b, 8, base + text as u64); write(b, text, name, true); }
+    return ok(n as u64);
+}
+// Query kinds select ADDRINFO, HOSTENT, DNS namespace and NLA respectively.
+@repr(C)
+pub struct WwsHints {
+    pub kind: u32 = 0, pub flags: u32 = 0, pub family: u32 = 0, pub socket_type: u32 = 0, pub protocol: u32 = 0,
+    pub wide: bool = false, pub node_null: bool = false, pub service_null: bool = false
+}
+linear struct Query {
+    id: u64, pid: u32, hints: WwsHints, service: u16, host: Vec[u8], ips: Vec[u32], ip6: [u8; 16],
+    generation: u64, code: u32, consumed: bool, deadline: u64, server: u32, started: bool, cancelled: bool
+}
+impl Query {
+    pub fn dispose(own self) can(Alloc) {
+        let Query { id: _, pid: _, hints: _, service: _, host, ips, ip6: _, generation: _, code: _, consumed: _, deadline: _, server: _, started: _, cancelled: _ } = move self;
+        (move host).dispose(); (move ips).dispose();
+    }
+    fn label(inout self, name: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let short = name[..min(name.len(), 255)];
+        self.host.clear();
+        if is_valid_utf8(short) { try self.host.extend_from_slice(short) else |e| return Err(10055u32); }
+        return Ok(());
+    }
+    fn add(inout self, ip: u32) -> Result[(), u32] can(Alloc) {
+        try self.ips.push(ip) else |e| return Err(10055u32);
+        return Ok(());
+    }
+    fn resolve(inout self, w: World, node: Slice[u8], svc: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let h = self.hints;
+        ensure(h.kind <= 3, 10109u32);
+        ensure(is_valid_utf8(node) && is_valid_utf8(svc), 10014u32);
+        if h.kind == 3 { return Ok(()); }
+        if h.kind == 0 {
+            ensure(!h.node_null || !h.service_null, 11001u32);
+            ensure(h.family == 0 || h.family == 2 || h.family == 23, 10047u32);
+            if (h.socket_type == 0 || h.socket_type == 1) && (h.protocol == 0 || h.protocol == 6) {
+                self.hints.socket_type = 1; self.hints.protocol = 6;
+            } else if (h.socket_type == 0 || h.socket_type == 2) && (h.protocol == 0 || h.protocol == 17) {
+                self.hints.socket_type = 2; self.hints.protocol = 17;
+            } else { return Err(10044u32); }
+            if !h.service_null {
+                let s = parse_service(svc, (h.flags & 8) != 0);
+                if s.error != 0 { return Err(s.error); }
+                self.service = s.value as u16;
+            }
+            if node.len() == 0 || h.node_null {
+                let passive = (h.flags & 1) != 0;
+                if h.family == 23 { if !passive { self.ip6[15] = 1; } }
+                else { self.hints.family = 2; try self.add(if passive { 0u32 } else { LOCAL }); }
+                return Ok(());
+            }
+            if parse6(node, self.ip6.as_mut_slice()) {
+                ensure(h.family != 2, 11001u32); self.hints.family = 23;
+                var text = [0u8; 48];
+                let result = render(23, self.ip6[..], 0, false, text.as_mut_slice(), 10014);
+                try self.label(text[..result.value as usize - 1]); return Ok(());
+            }
+            if h.family == 23 {
+                ensure((h.flags & 4) == 0 && slice_eq_ascii_ci(node, "localhost"), 11001u32);
+                self.ip6[15] = 1; try self.label("localhost"); return Ok(());
+            }
+            if (h.flags & 4) != 0 { ensure(parse4(node, false) <= 0xffffffff, 11001u32); }
+        }
+        self.hints.family = 2;
+        let name = trim_unicode(node);
+        if h.kind == 2 && h.node_null { return Err(10014u32); }
+        if h.kind == 1 && h.node_null {
+            try self.label("AluminOS");
+            return self.add(if w.config.present { w.config.ip } else { LOCAL });
+        }
+        ensure(name.len() != 0, 11001u32);
+        let x = parse4(name, false);
+        if x <= 0xffffffff { try self.label(name); return self.add(x as u32); }
+        if slice_eq_ascii_ci(name, "localhost") || slice_eq_ascii_ci(name, "localhost.") {
+            try self.label("localhost"); return self.add(LOCAL);
+        }
+        if slice_eq_ascii_ci(name, "aluminos") {
+            try self.label("AluminOS");
+            return self.add(if w.config.present { w.config.ip } else { LOCAL });
+        }
+        ensure(w.online, 11001u32);
+        try self.host.extend_from_slice(name) else |e| return Err(10055u32);
+        self.code = 997; return Ok(());
+    }
+    fn hostent(self, base: u64, b: MutSlice[u8]) -> WwsResult {
+        if base == 0 || b.len() < 512 || base > u64.MAX - 512 { return need(512, 10014); }
+        zero(b, 512);
+        ptr(b, 0, base + 32);
+        ptr(b, 8, base + 288);
+        word(b, 16, 0x40002);
+        ptr(b, 24, base + 296);
+        copy(b, 32, self.host.as_slice());
+        for i in 0usize..min(16, self.ips.len()) {
+            ptr(b, 296 + i * 8, base + 432 + (i * 4) as u64);
+            ip4(b, 432 + i * 4, self.ips.at[i]);
+        }
+        return ok(512);
+    }
+    fn addrinfo(self, base: u64, b: MutSlice[u8]) -> WwsResult {
+        let h = self.hints;
+        let count = if h.family == 23 { 1usize } else { min(self.ips.len(), 16) };
+        let canon = (h.flags & 2) != 0 && self.host.len() != 0;
+        let extra = if canon { (self.host.len() + 1) * (if h.wide { 2usize } else { 1usize }) } else { 0usize };
+        let padded = (extra + 7) & (~7usize);
+        let n = 80 * count + (if count > 1 { padded } else { extra });
+        if base == 0 || b.len() < n || base > u64.MAX - n as u64 { return need(n, 10014); }
+        zero(b, n);
+        var at = 0usize;
+        for i in 0usize..count {
+            let here = base + at as u64;
+            word(b, at, h.flags);
+            word(b, at + 4, h.family);
+            word(b, at + 8, h.socket_type);
+            word(b, at + 12, h.protocol);
+            ptr(b, at + 16, sa_len(h.family) as u64); ptr(b, at + 32, here + 48);
+            if h.family == 23 { let _ = pack(23, self.ip6[..], self.service, 0, 0, b[at + 48..at + 76]); }
+            else { address(b[at + 48..], 2, self.ips.at[i], self.service); }
+            if i == 0 && canon { ptr(b, at + 24, here + 80); write(b, at + 80, self.host.as_slice(), h.wide); }
+            let next = at + 80 + (if i == 0 { padded } else { 0usize });
+            if i + 1 < count { ptr(b, at + 40, base + next as u64); }
+            at = next;
+        }
+        return ok(n as u64);
+    }
+}
+@repr(C)
+pub struct WwsDns { pub id: u64 = 0, pub pid: u32 = 0, pub server: u32 = 0, pub length: usize = 0, pub cancel: bool = false, pub started: bool = false }
+struct Block { pid: u32, tid: u32, kind: u32, base: u64 }
+pub linear struct Directory { queries: LinearVec[Query], next: u64, blocks: Vec[Block] }
+impl Directory {
+    pub fn new() -> Directory { return Directory { queries: LinearVec::[Query].new(), blocks: Vec::[Block].new(), next: 0x4e000000 }; }
+    pub fn dispose(own self) can(Alloc) { let Directory { queries, blocks, next: _ } = move self; (move queries).dispose(); (move blocks).dispose(); }
+    // Each ADDRINFO chain uses one guest allocation. Thread-local records are reused.
+    pub fn block(inout self, pid: u32, tid: u32, kind: u32, base: u64) -> WwsResult can(Alloc) {
+        if kind > 3 { return err(87); }
+        let n = match kind { 0 => 80u64, 1 => 512u64, 2 => 64u64, _ => 16u64 };
+        for i in 0usize..self.blocks.len() {
+            let slot = self.blocks.at[i];
+            if slot.pid != pid { continue; }
+            if kind != 0 && slot.tid == tid && slot.kind == kind { return ok(slot.base); }
+            if base != 0 && slot.base == base { return err(87); }
+        }
+        if base == 0 { return WwsResult { value: n, error: 122 }; }
+        if base < 65536 || base > u64.MAX - n { return err(10014); }
+        try self.blocks.push(Block { pid: pid, tid: tid, kind: kind, base: base }) else |e| return err(10055);
+        return ok(base);
+    }
+    pub fn free_chain(inout self, pid: u32, head: u64) -> u64 {
+        for i in 0usize..self.blocks.len() {
+            let slot = self.blocks.at[i];
+            if slot.pid == pid && slot.kind == 0 && slot.base == head { let _ = self.blocks.remove(i); return head; }
+        }
+        return 0;
+    }
+    pub fn clear_blocks(inout self, pid: u32, tid: u32) {
+        var i = self.blocks.len();
+        while i > 0 {
+            i -= 1; let slot = self.blocks.at[i];
+            if slot.pid == pid && (tid == 0 || (slot.kind != 0 && slot.tid == tid)) { let _ = self.blocks.remove(i); }
+        }
+    }
+    pub fn active(self) -> bool {
+        for i in 0usize..self.queries.len() {
+            let q = self.queries.at[i];
+            if q.cancelled || q.code == 997 { return true; }
+        }
+        return false;
+    }
+    fn index(self, pid: u32, id: u64) -> Option[usize] {
+        for i in 0usize..self.queries.len() { if self.queries.at[i].pid == pid && self.queries.at[i].id == id { return Some(i); } }
+        return None;
+    }
+    fn remove(inout self, i: usize) can(Alloc) { if let Some(q) = self.queries.remove(i) { (move q).dispose(); } }
+    pub fn begin(inout self, w: World, pid: u32, h: WwsHints, node: Slice[u8], svc: Slice[u8], now: u64) -> WwsResult can(Alloc) {
+        if self.next == u64.MAX { return err(10055); }
+        let id = self.next;
+        var q = Query { id: id, pid: pid, hints: h, service: 0, host: Vec::[u8].new(), ips: Vec::[u32].new(), ip6: [0u8; 16], generation: w.generation,
+            code: 0, consumed: false, deadline: saturating_add(now, 10000u64), server: w.config.dns, started: false, cancelled: false };
+        if let Err(e) = q.resolve(w, node, svc) { (move q).dispose(); return err(e); }
+        let code = q.code;
+        try self.queries.push_or_dispose(move q) else |e| return err(10055);
+        self.next += 1; return WwsResult { value: id, error: code };
+    }
+    pub fn poll(inout self, after: u64, now: u64, b: MutSlice[u8]) -> WwsDns {
+        for i in 0usize..self.queries.len() {
+            let q = inout self.queries.at[i];
+            if q.id <= after { continue; }
+            if q.code == 997 && now >= q.deadline { q.code = 11002; q.cancelled = q.started; }
+            if q.code != 997 && !q.cancelled { continue; }
+            var d = WwsDns { id: q.id, pid: q.pid, server: q.server, cancel: q.cancelled, started: q.started, length: q.host.len() };
+            if b.len() < q.host.len() { d.id = 0; return d; }
+            copy(b, 0, q.host.as_slice()); q.started = true; return d;
+        }
+        return WwsDns { ..default };
+    }
+    pub fn answer(inout self, pid: u32, id: u64, alias: Slice[u8], ips: Slice[u32], code: u32) -> WwsResult can(Alloc) {
+        let Some(i) = self.index(pid, id) else { return err(6); };
+        if self.queries.at[i].cancelled {
+            if self.queries.at[i].consumed { self.remove(i); } else { self.queries.at[i].cancelled = false; }
+            return ok(0);
+        }
+        let q = inout self.queries.at[i];
+        if q.code != 997 { return err(10022); }
+        if code == 10035 { q.started = false; return err(997); }
+        if code != 0 || ips.len() == 0 { q.code = if code == 10060 || code == 11002 { 11002u32 } else { 11001u32 }; return ok(0); }
+        try q.ips.reserve(ips.len()) else |e| return err(10055);
+        if alias.len() > 0 { try q.label(alias) else |e| return err(e); }
+        else if q.host.len() > 255 { q.host.truncate(255); }
+        if !is_valid_utf8(q.host.as_slice()) { q.host.clear(); }
+        try q.ips.extend_from_slice(ips) else |e| return err(10055);
+        q.code = 0; return ok(0);
+    }
+    pub fn result(inout self, w: World, pid: u32, id: u64, flags: u32, base: u64, b: MutSlice[u8]) -> WwsResult can(Alloc) {
+        let Some(i) = self.index(pid, id) else { return err(6); };
+        if self.queries.at[i].consumed { return err(10110); }
+        if self.queries.at[i].code != 0 { return err(self.queries.at[i].code); }
+        if self.queries.at[i].hints.kind == 0 {
+            let r = self.queries.at[i].addrinfo(base, b);
+            if r.error != 0 { return r; }
+            let a = self.block(pid, 0, 0, base);
+            if a.error != 0 { return a; }
+            return r;
+        }
+        let q = inout self.queries.at[i];
+        if q.hints.kind == 1 { return q.hostent(base, b); }
+        let f = q.hints.flags | flags;
+        var r = err(10110);
+        if q.hints.kind == 3 {
+            if !w.config.present { return r; }
+            let ips = [w.config.ip]; r = lookup("eth0", ips[..], true, f, base, b);
+        } else { r = lookup(q.host.as_slice(), q.ips.as_slice()[..min(16, q.ips.len())], false, f, base, b); }
+        if r.error == 0 { q.consumed = true; }
+        return r;
+    }
+    pub fn watch(inout self, inout w: World, r: WwsRequest, code: u32, mode: u32) -> WwsResult can(Alloc) {
+        if code != 0x88000019 || mode != 2 || r.kind != 7 { return err(10045); }
+        let Some(i) = self.index(r.pid, r.socket) else { return err(6); };
+        if self.queries.at[i].hints.kind != 3 { return err(10022); }
+        let g = self.queries.at[i].generation;
+        let result = submit(inout w, r, "", "", "", g);
+        if result.value != 0 { self.queries.at[i].generation = w.generation; }
+        return result;
+    }
+    pub fn changed(inout self, w: World) {
+        for i in 0usize..w.ops.len() {
+            let op = w.ops.at[i]; if op.done || op.r.kind != 7 { continue; }
+            if let Some(j) = self.index(op.r.pid, op.r.socket) { self.queries.at[j].generation = w.generation; }
+        }
+    }
+    pub fn end(inout self, inout w: World, pid: u32, id: u64) -> WwsResult can(Alloc) {
+        let Some(i) = self.index(pid, id) else { return err(6); };
+        if self.queries.at[i].hints.kind == 3 { let _ = cancel(inout w, pid, id, 0, 0, false, false); }
+        if self.queries.at[i].started && (self.queries.at[i].code == 997 || self.queries.at[i].cancelled) {
+            self.queries.at[i].cancelled = true; self.queries.at[i].consumed = true;
+        } else { self.remove(i); }
+        return ok(0);
+    }
+    pub fn retire(inout self, inout w: World, pid: u32) can(Alloc) {
+        self.clear_blocks(pid, 0);
+        var i = self.queries.len();
+        while i > 0 {
+            i -= 1;
+            if self.queries.at[i].pid != pid { continue; }
+            let id = self.queries.at[i].id; let _ = self.end(inout w, pid, id);
+        }
+    }
+}

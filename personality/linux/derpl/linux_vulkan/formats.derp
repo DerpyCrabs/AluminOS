@@ -1,0 +1,47 @@
+pub const NV12: u32 = 1000156003;
+const AR: u32 = 0x34325241;
+const XR: u32 = 0x34325258;
+@export("C")
+pub fn lvk_vk_to_drm(vk_format: u32) -> u32 {
+    if vk_format == 44 || vk_format == 50 { return AR; }
+    if vk_format == 37 || vk_format == 43 { return 0x34324241; }
+    if vk_format == NV12 { return 0x3231564e; }
+    return 0;
+}
+@export("C")
+pub fn lvk_image_matches(w: u32, h: u32, vk_fmt: u32, req_w: u32, req_h: u32, req_drm: u32) -> bool {
+    let drm = lvk_vk_to_drm(vk_fmt);
+    return w == req_w && h == req_h && drm != 0 && (drm == req_drm || (drm == AR && req_drm == XR));
+}
+@export("C")
+pub fn lvk_bgra(format: u32, pixels: MutSlice[u8]) {
+    if format == 37 || format == 43 {
+        for i in 0usize..(pixels.len() / 4) {
+            let j = i * 4;
+            let r = pixels[j]; pixels[j] = pixels[j + 2]; pixels[j + 2] = r;
+        }
+    }
+}
+fn channel(c: i32) -> u8 { return min(255i32, max(0i32, (c + 128) >> 8)) as u8; }
+@export("C")
+pub fn lvk_nv12_to_bgra(y: Slice[u8], uv: Slice[u8], width: u32, height: u32, y_stride: u32, uv_stride: u32, dst: MutSlice[u8]) -> bool {
+    let w = width as usize; let h = height as usize;
+    let ys = y_stride as usize; let us = uv_stride as usize;
+    let chroma = (w + 1) & ~1usize;
+    if w == 0 || h == 0 || ys < w || us < chroma || w * h > usize.MAX / 4 || dst.len() != w * h * 4 ||
+    y.len() < (h - 1) * ys + w || uv.len() < ((h - 1) / 2) * us + chroma { return false; }
+    for row in 0usize..h {
+        for col in 0usize..w {
+            let j = row / 2 * us + (col & ~1usize);
+            let luma = 298i32 * ((y[row * ys + col] as i32) - 16);
+            let u = (uv[j] as i32) - 128;
+            let v = (uv[j + 1] as i32) - 128;
+            let p = (row * w + col) * 4;
+            dst[p] = channel(luma + 516 * u);
+            dst[p + 1] = channel(luma - 100 * u - 208 * v);
+            dst[p + 2] = channel(luma + 409 * v);
+            dst[p + 3] = 255;
+        }
+    }
+    return true;
+}

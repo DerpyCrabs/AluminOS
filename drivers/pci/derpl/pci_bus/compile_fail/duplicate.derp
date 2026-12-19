@@ -1,0 +1,7 @@
+import ownership.{ BarLease };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own bar: BarLease) -> (BarLease, BarLease) {
+    return (move bar, move bar);
+}

@@ -38,12 +38,14 @@ mod hda_device {
   pub fn write(&mut self,samples:&[i16])->Result<bool,Fault>{assert!(self.playing);assert!(samples.iter().all(|s|*s==33) || samples.iter().all(|s|*s==0));self.samples+=samples.len() as u64;Ok(true)}
  }
 }
+mod derpl_bridge;
 #[path="@ROOT@/kernel/src/audio_session.rs"]mod audio_session;
 #[path="@ROOT@/kernel/src/native_hda.rs"]mod native_hda;
 fn admission()->Option<ThreadId>{let id=THREAD.load(Ordering::Relaxed);(id!=1).then_some(ThreadId(id))}
 fn report(args:core::fmt::Arguments<'_>){assert!(args.to_string().contains("submitted=1024"));REPORTS.fetch_add(1,Ordering::Relaxed);}
 #[test]fn native_application_audio_without_browser_runtime(){
  use native_hda::*;
+ derpl_bridge::audio_mixer::volume_reset();
  assert_eq!(aluminos_hda_v1_home(),-1);
  let retirement=install(hda_device::Device{samples:0,playing:false},admission,report).unwrap();
  assert_eq!(aluminos_hda_v1_home(),1);

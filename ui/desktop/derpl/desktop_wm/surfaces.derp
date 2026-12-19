@@ -1,0 +1,214 @@
+import geometry.{ Rect, low, rect, zero };
+import launch.{ copy };
+import regions.{ damage, occlude };
+import state.{ Control, Desktop, Layer, Surface };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+
+pub fn blank() -> Layer { return Layer { key: 0, bounds: zero(), image: Surface { ..default } }; }
+fn fits(s: Surface, b: Rect) -> bool { return s.token != 0 && s.width == b.width && s.height == b.height; }
+fn same(s: Surface, t: Surface) -> bool {
+    return s.token != 0 && t.token != 0 && s.gpu == t.gpu && s.width == t.width && s.height == t.height && (!s.gpu || s.bgra == t.bgra);
+}
+
+fn present(inout d: Desktop, i: usize) can(Alloc) {
+    let w = d.windows.at[i].w;
+    if w.held != 0 && w.current && (w.image.token == 0 || fits(w.image, w.body(d.title()))) {
+        d.windows.at[i].release_frame();
+        d.invalidate(w.bounds.shadow());
+    }
+}
+
+fn append(inout parts: Vec[Rect], r: Rect) -> bool can(Alloc) {
+    if !r.empty() {
+        try parts.push(r) else |e| return false;
+    }
+    return true;
+}
+
+fn dirty(inout d: Desktop, i: usize, inout parts: Vec[Rect]) -> bool can(Alloc) {
+    if !d.visible(i) || parts.is_empty() { return true; }
+    if !occlude(d, i, inout parts) { return false; }
+    damage(inout d, parts);
+    return true;
+}
+
+fn changes(inout d: Desktop, i: usize, b: Rect, partial: bool, image: Surface, list: Slice[Rect]) -> bool can(Alloc) {
+    if !d.visible(i) { return true; }
+    var parts = Vec::[Rect].new();
+    defer (move parts).dispose();
+    if !partial { if !append(inout parts, b.clip(d.p.screen)) { return false; } }
+    else {
+        let local = rect(0, 0, low(b.width, image.width), low(b.height, image.height));
+        for j in 0usize..list.len() {
+            var c = list[j].clip(local);
+            if c.empty() { continue; }
+            c.x = saturating_add(b.x, c.x);
+            c.y = saturating_add(b.y, c.y);
+            if !append(inout parts, c.clip(d.p.screen)) { return false; }
+        }
+    }
+    return dirty(inout d, i, inout parts);
+}
+
+pub fn request(inout d: Desktop, id: u64, view: u64, generation: u64, b: Rect) -> bool {
+    let i = d.index(id) ?? return false;
+    d.windows.at[i].w.managed = 2;
+    d.windows.at[i].w.wanted = view;
+    d.windows.at[i].w.serial = generation;
+    d.windows.at[i].w.request = b;
+    return true;
+}
+
+pub fn decorate(inout d: Desktop, id: u64, view: u64, generation: u64, image: Surface, controls: Slice[Control]) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let b = w.bounds;
+    if w.client || !fits(image, b) || image.height < d.title() || (w.resize && (image.width < 12 || image.height < 12)) { return false; }
+    if w.managed != 0 && (w.managed != 2 || w.wanted != view || w.serial != generation || !w.request.size(b)) { return false; }
+    if w.chrome && w.view == view && (generation < w.generation || (generation == w.generation && !w.current)) { return false; }
+    let end = 105 + (d.groups.at[w.group].count as u64);
+    for j in 0usize..controls.len() {
+        let c = controls[j];
+        if c.action < 100 || c.action >= end || c.bounds.empty() || !rect(0, 0, b.width, b.height).covers(c.bounds) { return false; }
+    }
+    if !w.full() {
+        var parts = Vec::[Rect].new();
+        defer (move parts).dispose();
+        if !w.chrome { if !append(inout parts, b.shadow().clip(d.p.screen)) { return false; } }
+        else {
+            if !append(inout parts, rect(b.x, b.y, b.width, d.title()).clip(d.p.screen)) { return false; }
+            if w.resize && !append(inout parts, rect(saturating_add(b.x, (b.width - 12) as i32), saturating_add(b.y, (b.height - 12) as i32), 12, 12).clip(d.p.screen)) { return false; }
+        }
+        try d.windows.at[i].controls.reserve(controls.len()) else |e| return false;
+        if !dirty(inout d, i, inout parts) { return false; }
+        if !w.chrome { d.p.dirty = true; }
+    } else {
+        try d.windows.at[i].controls.reserve(controls.len()) else |e| return false;
+    }
+    d.windows.at[i].controls.clear();
+    let _ = d.windows.at[i].controls.extend_from_slice(controls);
+    d.windows.at[i].w.editor = zero();
+    d.windows.at[i].w.title = Surface { ..default };
+    d.windows.at[i].w.chrome = true;
+    d.windows.at[i].w.current = true;
+    d.windows.at[i].w.view = view;
+    d.windows.at[i].w.generation = generation;
+    d.windows.at[i].w.strip = image;
+    present(inout d, i);
+    return true;
+}
+
+pub fn title_image(inout d: Desktop, id: u64, image: Surface) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let b = w.bounds;
+    if image.token == 0 || image.gpu || image.width > saturating_sub(b.width, 96) || image.height > 24 { return false; }
+    if w.framed() {
+        var parts = Vec::[Rect].new();
+        defer (move parts).dispose();
+        if !append(inout parts, rect(b.x, b.y, b.width, d.title()).clip(d.p.screen)) || !dirty(inout d, i, inout parts) { return false; }
+    }
+    d.windows.at[i].w.editor = rect(48, 6, image.width, image.height);
+    d.windows.at[i].w.title = image;
+    return true;
+}
+
+// Zero token clears the client. A supplied change list refers to local pixels.
+// A sequenced GPU update needs the exact predecessor or a full repaint.
+pub fn body(inout d: Desktop,
+    id: u64,
+    image: Surface,
+    configure: u64,
+    previous: u64,
+    publication: u64,
+    partial: bool,
+    list: Slice[Rect]) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let contiguous = (previous == 0 && publication == 0) || (previous != 0 && previous == w.publication);
+    if !changes(inout d, i, w.body(d.title()), partial && contiguous && same(w.image, image), image, list) { return false; }
+    d.windows.at[i].w.image = image;
+    if image.token != 0 {
+        d.windows.at[i].w.configure = configure;
+        d.windows.at[i].w.publication = if image.gpu { publication } else { 0u64 };
+        present(inout d, i);
+    }
+    return true;
+}
+
+pub fn browser(inout d: Desktop,
+    id: u64,
+    layout: u64,
+    configure: u64,
+    image: Surface,
+    panes: Slice[Layer],
+    partial: bool,
+    list: Slice[Rect]) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let b = w.body(d.title());
+    if (w.browser && layout < w.layout) || !fits(image, b) { return false; }
+    for j in 0usize..panes.len() {
+        let p = panes[j];
+        if p.key == 0 || p.bounds.empty() || !rect(0, 0, b.width, b.height).covers(p.bounds) || !fits(p.image, p.bounds) { return false; }
+        for k in 0usize..j { if panes[k].key == p.key { return false; } }
+    }
+    let next = try copy::[Layer](panes) else |e| return false;
+    if !changes(inout d, i, b, partial && w.browser && w.layout == layout, image, list) {
+        (move next).dispose();
+        return false;
+    }
+    let old = replace(inout d.windows.at[i].panes, move next);
+    (move old).dispose();
+    d.windows.at[i].w.browser = true;
+    d.windows.at[i].w.layout = layout;
+    d.windows.at[i].w.image = image;
+    d.windows.at[i].w.configure = configure;
+    present(inout d, i);
+    return true;
+}
+
+fn shift(b: Rect, r: Rect) -> Rect { return rect(saturating_add(b.x, r.x), saturating_add(b.y, r.y), r.width, r.height); }
+
+pub fn child(inout d: Desktop, id: u64, layer: Layer, quiet: bool, partial: bool, list: Slice[Rect]) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let b = d.windows.at[i].w.body(d.title());
+    let image = layer.image;
+    if quiet && layer.key == 0 {
+        d.windows.at[i].w.image = image;
+        return true;
+    }
+    var j = 0usize;
+    let n = d.windows.at[i].children.len();
+    while j < n && d.windows.at[i].children.at[j].key != layer.key { j += 1; }
+    if quiet {
+        if j < n {
+            d.windows.at[i].children.at[j].image = image; }
+        return true;
+    }
+    if image.token == 0 && j == n { return true; }
+    if image.token != 0 && (layer.key == 0 || layer.bounds.empty() || !image.gpu) { return false; }
+    if j == n {
+        try d.windows.at[i].children.reserve(1) else |e| return false;
+    }
+    let old = d.windows.at[i].children.get_or(j, blank());
+    let screen = shift(b, layer.bounds);
+    let clip = b.clip(d.p.screen);
+    var parts = Vec::[Rect].new();
+    defer (move parts).dispose();
+    if partial && same(old.image, image) && old.bounds.same(layer.bounds) {
+        let extent = rect(0, 0, low(image.width, screen.width), low(image.height, screen.height));
+        for k in 0usize..list.len() { if !append(inout parts, shift(screen, list[k].clip(extent)).clip(clip)) { return false; } }
+    } else {
+        if !append(inout parts, shift(b, old.bounds).clip(clip)) || (image.token != 0 && !append(inout parts, screen.clip(clip))) { return false; }
+    }
+    if !dirty(inout d, i, inout parts) { return false; }
+    if image.token == 0 {
+        let _ = d.windows.at[i].children.remove(j);
+    }
+    else if j < n { d.windows.at[i].children.at[j] = layer; } else {
+        let _ = d.windows.at[i].children.push(layer);
+    }
+    return true;
+}

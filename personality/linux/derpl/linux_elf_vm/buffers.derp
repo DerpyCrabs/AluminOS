@@ -1,0 +1,46 @@
+import std.core.text.{ is_valid_utf8 };
+import uapi.{ EINVAL, ERANGE };
+
+// All spans borrow distinct, live kernel buffers for the duration of a call.
+pub fn fits(addr: usize, n: usize, width: usize) -> bool {
+    return n == 0 || (addr != 0 && n <= (isize.MAX as usize) / width && n <= (usize.MAX - addr) / width);
+}
+@repr(C)
+pub struct LevmBytes { pub data: *u8, pub len: usize }
+impl LevmBytes {
+    pub fn bytes(self) -> Result[Slice[u8], i64] {
+        if self.len == 0 { return Ok(""); }
+        ensure(fits(self.data as usize, self.len, 1), EINVAL);
+        return Ok(trust(RawPtr) { slice_from_raw(self.data, self.len) });
+    }
+    pub fn text(self) -> Result[Slice[u8], i64] {
+        let s = try self.bytes();
+        ensure(is_valid_utf8(s), EINVAL);
+        return Ok(s);
+    }
+}
+// len is the required byte count even on ERANGE. No implicit NUL.
+@repr(C)
+pub struct LevmBuffer { pub data: *mut u8, pub capacity: usize, pub len: usize }
+impl LevmBuffer {
+    pub fn space(inout self, n: usize) -> Result[MutSlice[u8], i64] {
+        self.len = n;
+        ensure(n <= self.capacity, ERANGE);
+        ensure(fits(self.data as usize, n, 1), EINVAL);
+        return Ok(trust(RawPtr) { mut_slice_from_raw(self.data, n) });
+    }
+    pub fn send(inout self, s: Slice[u8]) -> Result[(), i64] {
+        var dst = try self.space(s.len());
+        copy(inout dst, 0, s);
+        return Ok(());
+    }
+}
+pub fn copy(inout dst: MutSlice[u8], at: usize, src: Slice[u8]) {
+    for i in 0usize..src.len() { dst[at + i] = src[i]; }
+}
+pub fn put(inout dst: MutSlice[u8], at: usize, n: u64) {
+    for i in 0usize..8usize { dst[at + i] = (n >> (i * 8)) as u8; }
+}
+pub fn le16(b: Slice[u8], i: usize) -> u16 { return (b[i] as u16) | ((b[i + 1] as u16) << 8); }
+pub fn le32(b: Slice[u8], i: usize) -> u32 { return (le16(b, i) as u32) | ((le16(b, i + 2) as u32) << 16); }
+pub fn le64(b: Slice[u8], i: usize) -> u64 { return (le32(b, i) as u64) | ((le32(b, i + 4) as u64) << 32); }

@@ -1,0 +1,180 @@
+import geometry.{ tile };
+import groups.{ detach, merge, select, transfer };
+import pool.{ input };
+import state.{ Desktop, DesktopOwner, Label, Place, Route, Rule };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr, replace };
+import std.core.text.{ is_valid_utf8, slice_contains, slice_ends_with, slice_eq, slice_eq_ascii_ci };
+import std.core.text.{ slice_rfind_byte, slice_starts_with, slice_sub, trim_unicode };
+import windows.{ minimize, opening, scale, set_bounds, show, workspace };
+
+@repr(C)
+pub struct Bytes { pub ptr: *u8, pub len: usize }
+impl Bytes {
+    pub fn get(self) -> Option[Slice[u8]] { return input::[u8](self.ptr, self.len); }
+    fn absent(self) -> bool { return (self.ptr as usize) == 0; }
+}
+
+pub fn copy[T](s: Slice[T]) -> Result[Vec[T], MemErr] can(Alloc) {
+    var v = Vec::[T].new();
+    errdefer (move v).dispose();
+    try v.extend_from_slice(s);
+    return Ok(move v);
+}
+
+fn clean(s: Slice[u8]) -> bool {
+    if !is_valid_utf8(s) || s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        if s[i] < 32 || s[i] == 127 || (s[i] == 194 && s[i + 1] < 160) { return false; }
+    }
+    return true;
+}
+
+fn relative(s: Slice[u8]) -> bool {
+    if s.len() > 4096 || !clean(s) { return false; }
+    var start = 0usize;
+    for i in 0usize..(s.len() + 1) {
+        if i == s.len() || s[i] == 47 {
+            let segment = slice_sub(s, start, i);
+            if i == start || slice_eq(segment, ".") || slice_eq(segment, "..") { return false; }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+fn valid_media(s: Slice[u8]) -> bool {
+    if s.len() == 0 || s.len() > 64 || s[0] == 45 { return false; }
+    for i in 0usize..s.len() { if (s[i] < 97 || s[i] > 122) && s[i] != 45 { return false; } }
+    return true;
+}
+
+@repr(C)
+pub struct Query { pub source: Place, pub app: Bytes, pub path: Bytes, pub media: Bytes }
+fn build(q: Query, a: Slice[u8], p: Slice[u8], m: Slice[u8], r: Route) -> Result[Rule, MemErr] can(Alloc) {
+    let app = try copy::[u8](a);
+    errdefer (move app).dispose();
+    let path = try copy::[u8](p);
+    errdefer (move path).dispose();
+    let media = try copy::[u8](m);
+    return Ok(Rule { source: q.source, app: move app, directory: move path, media: move media, route: r });
+}
+
+pub fn set_rule(inout owner: DesktopOwner, q: Query, r: Route) -> bool can(Alloc) {
+    if !owner.desk.valid(q.source) || !owner.desk.valid(r.to) || r.zone > 7 { return false; }
+    let a = q.app.get() ?? return false;
+    let p = q.path.get() ?? return false;
+    let m = q.media.get() ?? return false;
+    if !slice_eq(a, "media") && (a.len() <= 8 || a.len() > 255 || !slice_ends_with(a, ".desktop") || !clean(a) || slice_contains(a, "/")) { return false; }
+    if (!q.path.absent() && !relative(p)) || (!q.media.absent() && !valid_media(m)) { return false; }
+    for i in 0usize..owner.rules.len() {
+        if owner.rules.at[i].source.same(q.source) && slice_eq(owner.rules.at[i].app.as_slice(), a)
+        && slice_eq(owner.rules.at[i].directory.as_slice(), p) && slice_eq(owner.rules.at[i].media.as_slice(), m) {
+            owner.rules.at[i].route = r;
+            return true;
+        }
+    }
+    if owner.rules.len() >= 1024 { return false; }
+    let rule = try build(q, a, p, m, r) else |e| return false;
+    try owner.rules.push_or_dispose(move rule) else |e| return false;
+    return true;
+}
+
+pub fn no_route() -> Route { return Route { to: Place { ..default }, ..default }; }
+pub fn resolve(owner: DesktopOwner, q: Query) -> Route {
+    let a = q.app.get() ?? return no_route();
+    let p = q.path.get() ?? return no_route();
+    let m = q.media.get() ?? return no_route();
+    if p.len() > 0 && !relative(p) { return no_route(); }
+    var best = no_route();
+    var score = 0usize;
+    for i in 0usize..owner.rules.len() {
+        if !owner.rules.at[i].source.same(q.source) || !slice_eq(owner.rules.at[i].app.as_slice(), a) { continue; }
+        let length = owner.rules.at[i].directory.len();
+        let typed = owner.rules.at[i].media.len() > 0;
+        if typed && !slice_eq(owner.rules.at[i].media.as_slice(), m) { continue; }
+        if length > 0 && (!slice_starts_with(p, owner.rules.at[i].directory.as_slice()) || (p.len() > length && p[length] != 47)) { continue; }
+        let value = length * 2 + (if typed { 1usize } else { 0usize });
+        if value >= score { best = owner.rules.at[i].route; score = value; }
+    }
+    return best;
+}
+
+pub fn route(inout d: Desktop, id: u64, r: Route) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let group = d.groups.at[d.windows.at[i].w.group];
+    if group.count > 1 && group.id != r.group && !detach(inout d, id) { return false; }
+    let source = d.groups.at[d.windows.at[i].w.group].id;
+    if !workspace(inout d, r.to) || !transfer(inout d, source, r.to) { return false; }
+    if r.group != 0 && r.group != source {
+        for k in 0usize..d.order.len() {
+            let j = d.order.at[k];
+            let w = d.windows.at[j].w;
+            if d.visible(j) && d.groups.at[w.group].id == r.group && d.output(w.bounds) == r.to.output {
+                let target = d.windows.at[j].key();
+                if !merge(inout d, id, target) { return false; }
+                break;
+            }
+        }
+    }
+    if !select(inout d, id) { return false; }
+    if r.zone != 0 && d.mode(r.to) == 0 {
+        let b = tile(d.outputs.at[r.to.output].area(32), r.zone, 8) ?? return false;
+        return set_bounds(inout d, id, b);
+    }
+    return true;
+}
+
+fn wallpaper(s: Slice[u8]) -> bool {
+    if slice_contains(s, "/") && !slice_starts_with(s, "/") && !slice_starts_with(s, "~/") { return false; }
+    let i = slice_rfind_byte(s, 46) ?? return false;
+    let ext = slice_sub(s, i + 1, s.len());
+    return slice_eq_ascii_ci(ext, "webp") || slice_eq_ascii_ci(ext, "png") || slice_eq_ascii_ci(ext, "jpg")
+    || slice_eq_ascii_ci(ext, "jpeg") || slice_eq_ascii_ci(ext, "avif");
+}
+
+pub fn label(d: Desktop, a: Place, wall: bool) -> Option[usize] {
+    for i in 0usize..d.labels.len() { if d.labels.at[i].place.same(a) && d.labels.at[i].wallpaper == wall { return Some(i); } }
+    return None;
+}
+
+fn name(inout d: Desktop, a: Place, wall: bool, b: Bytes) -> bool can(Alloc) {
+    let s = b.get() ?? return false;
+    if !d.valid(a) || !is_valid_utf8(s) { return false; }
+    let value = if wall { s } else { trim_unicode(s) };
+    if !clean(value) || (wall && !wallpaper(value)) { return false; }
+    let text = try copy::[u8](value) else |e| return false;
+    if let Some(i) = label(d, a, wall) {
+        let old = replace(inout d.labels.at[i].text, move text);
+        (move old).dispose();
+        return true;
+    }
+    try d.labels.push_or_dispose(Label { place: a, wallpaper: wall, text: move text }) else |e| return false;
+    return true;
+}
+
+// Rename, wallpaper, switch, opening, show desktop, select, minimize,
+// merge, detach, transfer, scale. Text is borrowed for this call.
+@repr(C)
+pub struct Command { pub kind: u32, pub id: u64, pub other: u64, pub place: Place, pub value: u32, pub text: Bytes }
+fn apply(inout d: Desktop, c: Command) -> bool can(Alloc) {
+    var a = c.place;
+    if c.kind < 2 { return name(inout d, a, c.kind == 1, c.text); }
+    if c.kind == 2 { return workspace(inout d, a); }
+    if c.kind == 3 {
+        if a.slot == 0 { a.slot = d.space(a.output).active; }
+        return opening(inout d, a, c.value);
+    }
+    if c.kind == 4 { return show(inout d, a.output); }
+    if c.kind == 5 { return select(inout d, c.id); }
+    if c.kind == 6 { return minimize(inout d, c.id); }
+    if c.kind == 7 { return merge(inout d, c.id, c.other); }
+    if c.kind == 8 { return detach(inout d, c.id); }
+    if c.kind == 9 { return transfer(inout d, c.id, a); }
+    return c.kind == 10 && scale(inout d, c.value);
+}
+
+pub fn batch(inout d: Desktop, list: Slice[Command]) -> bool can(Alloc) {
+    for i in 0usize..list.len() { if !apply(inout d, list[i]) { return false; } }
+    return true;
+}

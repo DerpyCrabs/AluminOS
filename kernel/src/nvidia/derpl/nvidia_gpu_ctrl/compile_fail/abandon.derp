@@ -1,0 +1,3 @@
+import display.{ Reservation };
+// DL3101
+fn abandon(own r: Reservation) {}

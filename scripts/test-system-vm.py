@@ -4,9 +4,9 @@ import unittest
 import json
 import tempfile
 import time
-from system_interaction import button_center, COLORS, exercise, verify_movie_audio
+from system_interaction import button_center, COLORS, exercise
 from runtime_diagnostics import verify_terminal
-from system_vm import capture_interactive_stacks, finish_run, offline_desktop, finish_desktop_volume, wait_for_interactive_shutdown, interactive_session, staged_identity, validate_shutdown, check_guest, primary_browser_ready
+from system_vm import capture_interactive_stacks, finish_run, offline_desktop, finish_desktop_volume, wait_for_interactive_shutdown, interactive_session, staged_identity, validate_shutdown, check_guest, desktop_ready
 
 
 def scanout(color=None, bounds=(200, 300, 240, 100)):
@@ -115,24 +115,12 @@ class Interaction(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'image mismatch'):
                 staged_identity(esp, receipt)
 
-    def test_startup_reports_packaged_shell_navigation_failure(self):
-        navigation = 'AluminOS: current-browser title=resource://ladybird/desktop/index.html#output=1\n'
-        error = 'AluminOS: current-browser title=Can’t reach ladybird\n'
-        opened = 'AluminOS: browser-native primary-browser open status=0\n'
-        self.assertFalse(primary_browser_ready(navigation))
-        with self.assertRaisesRegex(RuntimeError, 'desktop resource'):
-            primary_browser_ready(navigation + error)
-        self.assertTrue(primary_browser_ready(navigation + opened + error))
-
-    def test_movie_requires_four_seconds_of_the_stereo_fixture(self):
-        import math
-        channel = [round(8192 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000)] * 4
-        opposite = [-value for value in channel]
-        result = verify_movie_audio(channel, opposite)
-        self.assertEqual(result['matching_100ms_windows'], 40)
-        for left, right in ((channel[:24000], opposite[:24000]), (channel, channel)):
-            with self.assertRaises(ValueError):
-                verify_movie_audio(left, right)
+    def test_startup_requires_a_presented_desktop(self):
+        shell = 'AluminOS: browser-native shell-start status=0'
+        presented = 'AluminOS: desktop-presented frame=1 width=1024 height=768 popups=0'
+        self.assertFalse(desktop_ready(shell))
+        self.assertFalse(desktop_ready(presented))
+        self.assertTrue(desktop_ready(shell+'\n'+presented))
 
     def test_negative_boot_requires_exact_reason_and_native_exit_code(self):
         for diagnostic, reason in [
@@ -167,33 +155,38 @@ class Interaction(unittest.TestCase):
         joined = 'AluminOS: CXX entry=0 constructors=2 tls=32 thread=3 returned=true'
         verdict = 'AluminOS: TEST PASS'
         good = '\n'.join((clean, joined, verdict))
-        for mode in ('cxx-ext4', 'git-ext4', 'profile-ext4'):
+        for mode in ('cxx-ext4',):
             for arch, status in (('aarch64', 0), ('x86_64', 33)):
                 self.assertEqual(verify_terminal(good, mode, arch, status)['diagnostic'],mode)
                 for bad in (good.replace(clean,''), good.replace(joined,''), good+'\n'+clean,
                             '\n'.join((joined,clean,verdict)), good+'\nAluminOS: TEST FAIL'):
                     with self.assertRaises(ValueError): verify_terminal(bad,mode,arch,status)
 
-    def test_interaction_requires_pointer_then_keyboard_and_authenticated_result(self):
+    def test_interaction_requires_pointer_then_keyboard_and_changed_pixels(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            (directory/'https').mkdir()
-            nonce = 'a'*32
             calls = []
             class Qmp:
                 def call(self, command, arguments):
                     calls.append((command, arguments))
-                    if len(calls) == 5:
-                        (directory/'https/system-runner-result.json').write_text(json.dumps(dict(nonce=nonce, clicks=2)))
-            result = exercise(Qmp(), lambda: scanout(COLORS[0 if len(calls)==0 else 1 if len(calls)==3 else 2]), directory,
-                              nonce, time.monotonic()+5)
+            def progress():
+                frame = 1 if not calls else 2 if len(calls)==3 else 3
+                return f'desktop-launcher x=16 y=752\ndesktop-presented frame={frame} width=1024 height=768 popups={int(frame==2)}'
+            def capture():
+                return (1024, 768, bytes(1024*768*3) if len(calls)==3 else bytes(range(255))*(1024*768*3//255)+bytes(1024*768*3%255))
+            result = exercise(Qmp(), capture, directory, time.monotonic()+2, progress)
+            with self.assertRaises(TimeoutError):
+                calls.clear()
+                exercise(Qmp(), lambda:(1024,768,bytes(range(255))*(1024*768*3//255)+bytes(1024*768*3%255)), directory, time.monotonic()+.2, progress)
+            calls.clear()
+            self.assertTrue(exercise(Qmp(), None, directory, time.monotonic()+2, progress)["verified"])
             self.assertTrue(result['verified'])
             self.assertEqual([call[0] for call in calls], ['input-send-event']*5)
             pointer = calls[0][1]['events']
             self.assertEqual([event['type'] for event in pointer], ['abs', 'abs'])
             self.assertEqual([calls[i][1]['events'][0]['data']['down'] for i in (1,2)], [True, False])
             keyboard = calls[3][1]['events'] + calls[4][1]['events']
-            self.assertEqual([event['data']['key']['data'] for event in keyboard], ['spc', 'spc'])
+            self.assertEqual([event['data']['key']['data'] for event in keyboard], ['esc', 'esc'])
             self.assertEqual(len(list(directory.glob('interaction-*.ppm'))), 3)
 
     def test_requires_actual_colored_area_and_tracks_moved_window(self):
@@ -215,7 +208,6 @@ class Interaction(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'guest failure'):
                 check_guest('shell-start status=0\n'+failure)
         check_guest('shell-start status=0')
-        check_guest('AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=1-progress terminal=returned-to-pthread joins=4\n')
         for codes in ((0, None), (None, 1)):
             with self.assertRaises(RuntimeError): check_guest('', *codes)
 

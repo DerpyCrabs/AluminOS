@@ -1,0 +1,6 @@
+import state.{ RetainedFrame };
+// DL3102
+fn duplicate(own f: RetainedFrame) {
+    (move f).dispose();
+    (move f).dispose();
+}

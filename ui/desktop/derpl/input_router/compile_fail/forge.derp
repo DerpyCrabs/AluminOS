@@ -1,0 +1,5 @@
+import c_abi.{ CaptureToken };
+
+// DL2001 Capture targets are private.
+@max_stack(4096)
+fn forge() -> CaptureToken { return CaptureToken { surface: 1u64, view: false, window: 0u64 }; }

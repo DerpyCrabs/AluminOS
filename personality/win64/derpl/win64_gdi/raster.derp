@@ -1,0 +1,395 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+import pixels.{
+    Draw, Extent, axis, pixels, magnitude, needs_source, apply_rop, blend, BLACK, INVALID,
+    bgra32_to_colorref, colorref_to_bgra32
+};
+import region.{ Rect, Region, Point, hi, lo, clamp };
+import dib.{ Surface };
+import state.{ GdiState, BRUSH };
+
+pub const RASTER: u32 = 0;
+pub const KEY: u32 = 1;
+pub const ALPHA: u32 = 2;
+fn mix(kind: u32, op: u32, d: u32, s: u32, p: u32, scaled: bool) -> u32 {
+    if kind == KEY { return if bgra32_to_colorref(s) == (op & 0xffffff) { d } else { s | BLACK }; }
+    if kind == ALPHA {
+        let opacity = (op >> 16) & 255;
+        let alpha = if (op >> 24) == 1 { ((s >> 24) * opacity + 127) / 255 } else { opacity };
+        return blend(d, s, opacity, alpha);
+    }
+    let value = apply_rop(op, d, s, p);
+    if scaled { return value | BLACK; }
+    return value;
+}
+pub fn fill_rect(inout dst: Surface, area: Rect, color: u32) {
+    let r = area.intersect(dst.bounds());
+    let p = colorref_to_bgra32(color);
+    if r.right <= r.left || r.bottom <= r.top { return; }
+    let stride = dst.w as usize;
+    let data = dst.data.as_mut_slice();
+    if r.left == 0 && (r.right as usize) == stride {
+        let span = data[(r.top as usize) * stride..(r.bottom as usize) * stride];
+        for i in 0usize..span.len() { span[i] = p; }
+        return;
+    }
+    for y in r.top..r.bottom {
+        let start = (y as usize) * stride;
+        for i in start + (r.left as usize)..start + (r.right as usize) { data[i] = p; }
+    }
+}
+pub fn fill_clipped(inout dst: Surface, draw: Draw, clip: Region, r: Rect, color: u32) {
+    if !draw.clipped { fill_rect(inout dst, r, color); return; }
+    for i in 0usize..clip.boxes.len() { fill_rect(inout dst, r.intersect(clip.boxes.at[i]), color); }
+}
+pub fn pixel(inout g: GdiState, dc: u64, x: i32, y: i32, write: bool, color: u32) -> u32 {
+    let i = g.dc(dc) ?? return INVALID;
+    let k = g.target(i) ?? return INVALID;
+    let draw = g.draw(i);
+    let u = saturating_add(x, draw.origin.x);
+    let v = saturating_add(y, draw.origin.y);
+    if !draw.allows(g.dcs.at[i].clip, u, v) { return INVALID; }
+    if u < 0 || v < 0 || u >= g.surfaces.at[k].surface.w || v >= g.surfaces.at[k].surface.h { return INVALID; }
+    let at = g.surfaces.at[k].surface.index(u, v);
+    if write {
+        g.surfaces.at[k].surface.data.at[at] = colorref_to_bgra32(color);
+        g.surfaces.at[k].touch();
+    }
+    return bgra32_to_colorref(g.surfaces.at[k].surface.data.at[at]);
+}
+pub fn fill(inout g: GdiState, dc: u64, r: Rect, h: u64, mode: u32) -> bool {
+    let i = g.dc(dc) ?? return false;
+    let k = g.target(i) ?? return false;
+    let draw = g.draw(i);
+    let color = g.brush(i, h);
+    if mode != 2 && color == INVALID { return g.kind(h) == BRUSH; }
+    let area = r.offset(draw.origin) ?? return false;
+    if mode == 0 {
+        fill_clipped(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, area, color);
+    } else {
+        let visible = area.intersect(g.surfaces.at[k].surface.bounds());
+        for y in visible.top..visible.bottom {
+            for x in visible.left..visible.right {
+                if mode == 1 && x != area.left && x + 1 != area.right && y != area.top && y + 1 != area.bottom { continue; }
+                if !draw.allows(g.dcs.at[i].clip, x, y) { continue; }
+                let at = g.surfaces.at[k].surface.index(x, y);
+                let old = g.surfaces.at[k].surface.data.at[at];
+                g.surfaces.at[k].surface.data.at[at] = if mode == 2 { (~old) | BLACK } else { colorref_to_bgra32(color) };
+            }
+        }
+    }
+    g.surfaces.at[k].touch();
+    return true;
+}
+// Equal positive extents can walk backwards without allocating a snapshot.
+pub fn blit_rect_self(inout dst: Surface, draw: Draw, clip: Region, d: Extent, s: Extent, op: u32) {
+    let r = pixels(axis(d.x, d.w), axis(d.y, d.h), dst.w, dst.h);
+    if r.empty() { return; }
+    let pat = draw.pattern();
+    for j in 0i32..r.bottom - r.top {
+        let y = if d.y > s.y { r.bottom - 1 - j } else { r.top + j };
+        let v = (s.y as i64) + (y as i64) - (d.y as i64);
+        if v < 0 || v >= (dst.h as i64) { continue; }
+        for i in 0i32..r.right - r.left {
+            let x = if d.y == s.y && d.x > s.x { r.right - 1 - i } else { r.left + i };
+            let u = (s.x as i64) + (x as i64) - (d.x as i64);
+            if u < 0 || u >= (dst.w as i64) || !draw.allows(clip, x, y) { continue; }
+            let src = dst.index(u as i32, v as i32);
+            let at = dst.index(x, y);
+            dst.data.at[at] = apply_rop(op, dst.data.at[at], dst.data.at[src], pat);
+        }
+    }
+}
+pub fn blit_rect(inout dst: Surface, draw: Draw, clip: Region, d: Extent, data: Slice[u32], w: i32, h: i32, s: Extent, rop: u32) {
+    let r = pixels(axis(d.x, d.w), axis(d.y, d.h), dst.w, dst.h);
+    let pat = draw.pattern();
+    let source = needs_source(rop);
+    for y in r.top..r.bottom {
+        let v = (s.y as i64) + (y as i64) - (d.y as i64);
+        if source && (v < 0 || v >= (h as i64)) { continue; }
+        for x in r.left..r.right {
+            if !draw.allows(clip, x, y) { continue; }
+            var sample = 0u32;
+            if source {
+                let u = (s.x as i64) + (x as i64) - (d.x as i64);
+                if u < 0 || u >= (w as i64) { continue; }
+                sample = data[(v as usize) * (w as usize) + (u as usize)];
+            }
+            let at = dst.index(x, y);
+            dst.data.at[at] = apply_rop(rop, dst.data.at[at], sample, pat);
+        }
+    }
+}
+pub fn stretch_blit_rect(inout dst: Surface, draw: Draw, clip: Region, d: Extent, data: Slice[u32], w: i32, h: i32, s: Extent, kind: u32, op: u32, flip: bool) {
+    let plain = d.w == s.w && d.h == s.h && d.w > 0 && d.h > 0 && !flip;
+    if kind == RASTER && (plain || !needs_source(op)) { blit_rect(inout dst, draw, clip, d, data, w, h, s, op); return; }
+    if s.w == 0 || s.h == 0 { return; }
+    let dx = axis(d.x, d.w);
+    let dy = axis(d.y, d.h);
+    let sx = axis(s.x, s.w);
+    let sy = axis(s.y, s.h);
+    let area = pixels(dx, dy, dst.w, dst.h);
+    let pat = draw.pattern();
+    for y in area.top..area.bottom {
+        let v = dy.map(y, sy, flip);
+        if v < 0 || v >= (h as i64) { continue; }
+        for x in area.left..area.right {
+            if !draw.allows(clip, x, y) { continue; }
+            let u = dx.map(x, sx, false);
+            if u < 0 || u >= (w as i64) { continue; }
+            let sample = data[(v as usize) * (w as usize) + (u as usize)];
+            let at = dst.index(x, y);
+            dst.data.at[at] = mix(kind, op, dst.data.at[at], sample, pat, !plain);
+        }
+    }
+}
+pub fn transfer(inout g: GdiState, dc: u64, dest: Extent, source: u64, src: Extent, kind: u32, op: u32) -> bool can(Alloc) {
+    if kind > ALPHA || (kind == ALPHA && (op & 0xfe00ffff) != 0) { return false; }
+    let i = g.dc(dc) ?? return false;
+    let k = g.target(i) ?? return false;
+    let draw = g.draw(i);
+    let d = draw.shift(dest);
+    if kind == RASTER && !needs_source(op) {
+        let none = Vec::[u32].new();
+        defer (move none).dispose();
+        blit_rect(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, d, none.as_slice(), 0, 0, src, op);
+    } else {
+        let j = g.dc(source) ?? return false;
+        let n = g.target(j) ?? return false;
+        let s = g.draw(j).shift(src);
+        let w = g.surfaces.at[n].surface.w;
+        let h = g.surfaces.at[n].surface.h;
+        if kind != RASTER {
+            if d.w <= 0 || d.h <= 0 || s.w <= 0 || s.h <= 0 || s.x < 0 || s.y < 0 || s.x > w - s.w || s.y > h - s.h { return false; }
+            let m = g.surfaces.at[n].surface.meta;
+            if kind == ALPHA && (op >> 24) == 1 && m.bits_ptr != 0 && m.format.bpp != 32 { return false; }
+        }
+        if n == k && kind == RASTER && d.w == s.w && d.h == s.h && d.w > 0 && d.h > 0 {
+            blit_rect_self(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, d, s, op);
+        } else if n == k {
+            let copy = try g.surfaces.at[n].surface.data.clone() else |e| return false;
+            defer (move copy).dispose();
+            stretch_blit_rect(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, d, copy.as_slice(), w, h, s, kind, op, false);
+        } else {
+            let data = replace(inout g.surfaces.at[n].surface.data, Vec::[u32].new());
+            stretch_blit_rect(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, d, data.as_slice(), w, h, s, kind, op, false);
+            let empty = replace(inout g.surfaces.at[n].surface.data, move data);
+            (move empty).dispose();
+        }
+    }
+    g.surfaces.at[k].touch();
+    return true;
+}
+fn plot(inout dst: Surface, draw: Draw, clip: Region, x: i32, y: i32, c: u32) {
+    if !draw.allows(clip, x, y) { return; }
+    let at = dst.index(x, y);
+    let p = colorref_to_bgra32(c);
+    let rop = (((draw.rop2 - 1) as u32) * 17) << 16;
+    dst.data.at[at] = apply_rop(rop, dst.data.at[at], p, 0);
+}
+fn sign(n: i64) -> i64 { return if n < 0 { -1i64 } else { 1i64 }; }
+fn segment(inout dst: Surface, draw: Draw, clip: Region, a: Point, b: Point) {
+    let dx = (b.x as i64) - (a.x as i64);
+    let dy = (b.y as i64) - (a.y as i64);
+    let steep = magnitude(dy) > magnitude(dx);
+    let du = if steep { dy } else { dx };
+    let dv = if steep { dx } else { dy };
+    if du == 0 || draw.width == 0 { return; }
+    let ax = (a.x as i64) + (draw.origin.x as i64);
+    let ay = (a.y as i64) + (draw.origin.y as i64);
+    let u = if steep { ay } else { ax };
+    let v = if steep { ax } else { ay };
+    let limit = (if steep { dst.h } else { dst.w }) as i64;
+    let across = if steep { dst.w } else { dst.h };
+    let start = if du > 0 { -u } else { u - limit + 1 };
+    let stop = if du > 0 { limit - u } else { u + 1 };
+    let first = if start > 0 { start } else { 0i64 };
+    let end = if stop < magnitude(du) { stop } else { magnitude(du) };
+    let width = draw.width as i64;
+    for step in first..end {
+        let col = (u + step * sign(du)) as i32;
+        let t = ((step as u64) * (magnitude(dv) as u64) + (magnitude(du) as u64) / 2) / (magnitude(du) as u64);
+        let row0 = v + sign(dv) * (t as i64) - width / 2;
+        for row in hi(0, clamp(row0))..lo(across, clamp(row0 + width)) {
+            if steep { plot(inout dst, draw, clip, row, col, draw.ink); } else { plot(inout dst, draw, clip, col, row, draw.ink); }
+        }
+    }
+}
+pub fn polyline(inout dst: Surface, draw: Draw, clip: Region, points: Slice[Point], closed: bool) {
+    for i in 1usize..points.len() { segment(inout dst, draw, clip, points[i - 1], points[i]); }
+    if closed && points.len() > 1 { segment(inout dst, draw, clip, points[points.len() - 1], points[0]); }
+}
+pub fn line_to(inout g: GdiState, dc: u64, p: Point) -> bool {
+    let i = g.dc(dc) ?? return false;
+    let k = g.target(i) ?? return false;
+    let draw = g.draw(i);
+    let a = g.dcs.at[i].props.pos;
+    if draw.width != 0 {
+        segment(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, a, p);
+        g.surfaces.at[k].touch();
+    }
+    g.dcs.at[i].props.pos = p;
+    return true;
+}
+
+// Signed edge magnitudes fit the area of the enclosing coordinate box.
+struct Edge { neg: bool, n: u64 }
+fn cross(ax: i64, ay: i64, bx: i64, by: i64) -> Edge {
+    let p = (magnitude(ax) as u64) * (magnitude(by) as u64);
+    let q = (magnitude(ay) as u64) * (magnitude(bx) as u64);
+    let a = (ax < 0) != (by < 0);
+    let b = (ay < 0) != (bx < 0);
+    if a != b { return Edge { neg: a, n: p + q }; }
+    if p >= q { return Edge { neg: a, n: p - q }; }
+    return Edge { neg: !a, n: q - p };
+}
+struct Wide { upper: u64, lower: u64 }
+fn product(a: u64, b: u64) -> Wide {
+    let x = a & 0xffffffff;
+    let y = b & 0xffffffff;
+    let p = x * y;
+    let m = (a >> 32) * y + (p >> 32);
+    let n = x * (b >> 32) + (m & 0xffffffff);
+    return Wide { upper: (a >> 32) * (b >> 32) + (m >> 32) + (n >> 32), lower: (n << 32) | (p & 0xffffffff) };
+}
+fn plus(a: Wide, b: Wide) -> Wide {
+    let n = a.lower +% b.lower;
+    let carry = if n < a.lower { 1u64 } else { 0u64 };
+    return Wide { upper: a.upper + b.upper + carry, lower: n };
+}
+fn le(a: Wide, b: Wide) -> bool { return a.upper < b.upper || (a.upper == b.upper && a.lower <= b.lower); }
+fn interpolate(a: u16, b: u16, c: u16, wa: u64, wb: u64, wc: u64, area: u64) -> u32 {
+    let r = (a >> 8) as u64;
+    let s = (b >> 8) as u64;
+    let t = (c >> 8) as u64;
+    if area <= u64.MAX / 255 { return ((wa * r + wb * s + wc * t) / area) as u32; }
+    let sum = plus(product(wa, r), plus(product(wb, s), product(wc, t)));
+    var q = 0u64;
+    for i in 0u32..8u32 {
+        let guess = q | (128u64 >> i);
+        if le(product(guess, area), sum) { q = guess; }
+    }
+    return q as u32;
+}
+@repr(C)
+pub struct TriVertex {
+    pub x: i32 = 0, pub y: i32 = 0, pub red: u16 = 0, pub green: u16 = 0, pub blue: u16 = 0, pub alpha: u16 = 0,
+}
+fn gradient_item(inout dst: Surface, draw: Draw, clip: Region, a: TriVertex, b: TriVertex, c: TriVertex, mode: u32) {
+    let ox = draw.origin.x as i64;
+    let oy = draw.origin.y as i64;
+    let ax = (a.x as i64) + ox;
+    let ay = (a.y as i64) + oy;
+    let bx = (b.x as i64) - (a.x as i64);
+    let by = (b.y as i64) - (a.y as i64);
+    let cx = (c.x as i64) - (a.x as i64);
+    let cy = (c.y as i64) - (a.y as i64);
+    let span = if mode == 0 { bx } else { by };
+    let area = if mode == 2 { cross(bx, by, cx, cy) } else { Edge { neg: span < 0, n: magnitude(span) as u64 } };
+    if area.n == 0 { return; }
+    let x0 = hi(0, saturating_add(lo(a.x, lo(b.x, c.x)), draw.origin.x));
+    let y0 = hi(0, saturating_add(lo(a.y, lo(b.y, c.y)), draw.origin.y));
+    let x1 = lo(dst.w, saturating_add(hi(a.x, hi(b.x, c.x)), draw.origin.x));
+    let y1 = lo(dst.h, saturating_add(hi(a.y, hi(b.y, c.y)), draw.origin.y));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if !draw.allows(clip, x, y) { continue; }
+            let dx = (x as i64) - ax;
+            let dy = (y as i64) - ay;
+            var wb = magnitude(if mode == 0 { dx } else { dy }) as u64;
+            var wc = 0u64;
+            if mode == 2 {
+                let u = cross(dx, dy, cx, cy);
+                let v = cross(bx, by, dx, dy);
+                if (u.n != 0 && u.neg != area.neg) || (v.n != 0 && v.neg != area.neg) { continue; }
+                wb = u.n; wc = v.n;
+            }
+            if wb > area.n || wc > area.n - wb { continue; }
+            let wa = area.n - wb - wc;
+            let r = interpolate(a.red, b.red, c.red, wa, wb, wc, area.n);
+            let green = interpolate(a.green, b.green, c.green, wa, wb, wc, area.n);
+            let blue = interpolate(a.blue, b.blue, c.blue, wa, wb, wc, area.n);
+            let at = dst.index(x, y);
+            dst.data.at[at] = BLACK | (r << 16) | (green << 8) | blue;
+        }
+    }
+}
+pub fn gradient_fill(inout dst: Surface, draw: Draw, clip: Region, vertices: Slice[TriVertex], mesh: Slice[u32], mode: u32) -> bool {
+    let size = if mode == 2 { 3usize } else { 2usize };
+    if mode > 2 || mesh.len() == 0 || mesh.len() % size != 0 { return false; }
+    for i in 0usize..mesh.len() { if (mesh[i] as usize) >= vertices.len() { return false; } }
+    for j in 0usize..mesh.len() / size {
+        let i = j * size;
+        gradient_item(inout dst, draw, clip, vertices[mesh[i] as usize], vertices[mesh[i + 1] as usize], vertices[mesh[i + size - 1] as usize], mode);
+    }
+    return true;
+}
+fn inside_round(r: Rect, x: i32, y: i32, dw: i64, dh: i64, inset: i64) -> bool {
+    let width = (r.right as i64) - (r.left as i64) - 2 * inset;
+    let height = (r.bottom as i64) - (r.top as i64) - 2 * inset;
+    let u = (x as i64) - (r.left as i64) - inset;
+    let v = (y as i64) - (r.top as i64) - inset;
+    if u < 0 || v < 0 || u >= width || v >= height { return false; }
+    let w = dw - 2 * inset;
+    let h = dh - 2 * inset;
+    if w <= 0 || h <= 0 { return true; }
+    let dx = magnitude(2 * u + 1 - width) - (width - w);
+    let dy = magnitude(2 * v + 1 - height) - (height - h);
+    if dx <= 0 || dy <= 0 { return true; }
+    let xx = (dx as u64) * (dx as u64);
+    let yy = (dy as u64) * (dy as u64);
+    let ww = (w as u64) * (w as u64);
+    let hh = (h as u64) * (h as u64);
+    return le(product(xx, hh), product(ww, hh - yy));
+}
+pub fn shape(inout dst: Surface, draw: Draw, clip: Region, area: Rect, curve: Point, oval: bool) -> bool {
+    let r = area.normalized().offset(draw.origin) ?? return false;
+    let visible = r.intersect(dst.bounds());
+    let w = (r.right as i64) - (r.left as i64);
+    let h = (r.bottom as i64) - (r.top as i64);
+    let rx = magnitude(curve.x as i64);
+    let ry = magnitude(curve.y as i64);
+    let dw = if oval || rx > w { w } else { rx };
+    let dh = if oval || ry > h { h } else { ry };
+    for y in visible.top..visible.bottom {
+        for x in visible.left..visible.right {
+            if !inside_round(r, x, y, dw, dh, 0) { continue; }
+            if draw.width > 0 && !inside_round(r, x, y, dw, dh, draw.width as i64) { plot(inout dst, draw, clip, x, y, draw.ink); }
+            else if draw.pat != INVALID { plot(inout dst, draw, clip, x, y, draw.pat); }
+        }
+    }
+    return true;
+}
+pub fn polygon(inout dst: Surface, draw: Draw, clip: Region, points: Slice[Point]) {
+    if points.len() < 3 { return; }
+    if draw.pat != INVALID {
+        var left = points[0].x;
+        var top = points[0].y;
+        var right = left;
+        var bottom = top;
+        for i in 1usize..points.len() {
+            let p = points[i];
+            left = lo(left, p.x); top = lo(top, p.y); right = hi(right, p.x); bottom = hi(bottom, p.y);
+        }
+        let ox = draw.origin.x;
+        let oy = draw.origin.y;
+        for y in hi(0, saturating_add(top, oy))..lo(dst.h, saturating_add(bottom, oy)) {
+            let v = (y as i64) - (oy as i64);
+            for x in hi(0, saturating_add(left, ox))..lo(dst.w, saturating_add(right, ox)) {
+                let u = (x as i64) - (ox as i64);
+                var a = points[points.len() - 1];
+                var odd = false;
+                for i in 0usize..points.len() {
+                    let b = points[i];
+                    if ((a.y as i64) > v) != ((b.y as i64) > v) {
+                        let edge = cross((b.x as i64) - (a.x as i64), (b.y as i64) - (a.y as i64), u - (a.x as i64), v - (a.y as i64));
+                        if edge.n != 0 && edge.neg == (b.y < a.y) { odd = !odd; }
+                    }
+                    a = b;
+                }
+                if odd { plot(inout dst, draw, clip, x, y, draw.pat); }
+            }
+        }
+    }
+    polyline(inout dst, draw, clip, points, true);
+}

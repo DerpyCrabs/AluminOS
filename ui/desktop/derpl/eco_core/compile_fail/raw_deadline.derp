@@ -1,0 +1,7 @@
+import eco_clock.{ CommitTiming };
+
+// DL2002: a raw timestamp cannot bypass the nanosecond type at the timer boundary.
+@max_stack(4096)
+fn schedule(inout timing: CommitTiming, millis: u64) -> bool {
+    return timing.watch_timer(1u64, 2u64, millis, 0u32);
+}

@@ -130,6 +130,15 @@ impl<H: Host> Homes<H> {
 
 }
 
+// The host fixtures retain pinned scheduler addresses for the process lifetime.
+// End their domain when the last test home registry is torn down.
+#[cfg(test)]
+impl<H: Host> Drop for Homes<H> {
+    fn drop(&mut self) {
+        self.domain.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

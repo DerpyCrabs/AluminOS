@@ -1,0 +1,385 @@
+import std.core.int128.{ U128 };
+import entity.{ ScEntity, ScPriority, CRITICAL, FAIR, IDLE, MISFIT, bit, priority, delta, vslice, mobile, boosted, hot, effective, refresh };
+import pelt.{ update, fits, estimate, dequeue };
+import topology.{ ScCpu };
+
+pub const LIMIT: usize = 4096usize;
+const BUDGET: u32 = 950000u32;
+const WINDOW: u64 = 1000000u64;
+
+// Only indices move during selection. A CPU can receive the entire domain.
+pub struct Index { pub slot: u16 = 0u16 }
+pub struct Queue {
+    pub order: [Index; LIMIT], pub len: usize = 0usize, pub current: usize = LIMIT, pub parked: usize = 0usize,
+    pub minimum: u64 = 0u64, pub window: u64 = 0u64, pub used: u32 = 0u32,
+    pub combined: bool = false, pub start: u64 = 0u64, pub due: u64 = 0u64, pub ticks: u64 = 0u64,
+}
+
+pub struct Entities { pub items: [ScEntity; LIMIT] }
+
+pub fn at(q: Queue, i: usize) -> usize
+ensures(result < LIMIT) {
+    if i >= LIMIT { return 0usize; }
+    return (q.order[i].slot & 4095) as usize;
+}
+
+pub fn length(q: Queue) -> usize
+ensures(result <= LIMIT) {
+    return if q.len < LIMIT { q.len } else { LIMIT };
+}
+
+struct Sum { weighted: U128, weight: u64 = 0u64, least: u64 = u64.MAX, found: bool = false }
+
+fn add(inout s: Sum, e: ScEntity) {
+    if e.class_id != FAIR { return; }
+    s.found = true;
+    if e.vruntime < s.least { s.least = e.vruntime; }
+    s.weight = s.weight +% (e.weight as u64);
+    s.weighted = s.weighted.wrapping_add(U128.mul_u64(e.vruntime, e.weight as u64));
+}
+
+fn sum(q: Queue, a: Entities) -> Sum {
+    var s = Sum { weighted: U128.zero(), ..default };
+    if q.current < LIMIT { add(inout s, a.items[q.current]); }
+    for i in 0usize..length(q) { add(inout s, a.items[at(q, i)]); }
+    return s;
+}
+
+fn eligible(s: Sum, v: u64) -> bool {
+    return U128.mul_u64(v, s.weight).le(s.weighted);
+}
+
+pub fn average(q: Queue, a: Entities) -> u64 {
+    let s = sum(q, a);
+    if s.weight == 0 { return q.minimum; }
+    if s.weighted.hi == 0 { return s.weighted.lo / s.weight; }
+    if let Some(v) = s.weighted.div_u64(s.weight) { return v.lo; }
+    return q.minimum;
+}
+
+fn advance_min(inout q: Queue, a: Entities) {
+    let s = sum(q, a);
+    if s.found && s.least > q.minimum { q.minimum = s.least; }
+}
+
+fn bound(slice: u64, sleep: bool) -> u64
+ensures(result >= 3000000 && result <= 9223372036854775807u64) {
+    let cap = if sleep { slice } else { saturating_add(slice, slice) };
+    if cap < 3000000 { return 3000000u64; }
+    if cap > 9223372036854775807u64 { return 9223372036854775807u64; }
+    return cap;
+}
+
+pub fn lag(avg: u64, v: u64, slice: u64, sleep: bool) -> i64
+ensures(!sleep || result >= 0)
+ensures(avg < v || result >= 0)
+ensures(avg > v || result <= 0)
+ensures(result >= -9223372036854775807i64) {
+    let limit = bound(slice, sleep);
+    if avg >= v {
+        let d = avg - v;
+        return (if d > limit { limit } else { d }) as i64;
+    }
+    if sleep { return 0i64; }
+    let d = v - avg;
+    return -((if d > limit { limit } else { d }) as i64);
+}
+
+fn place(avg: u64, credit: i64, slice: u64) -> u64
+ensures(if credit < 0 { result >= avg } else { result <= avg }) {
+    let limit = bound(slice, false);
+    if credit < 0 {
+        let d = (-(credit + 1)) as u64 + 1;
+        return saturating_add(avg, if d > limit { limit } else { d });
+    }
+    let d = credit as u64;
+    return saturating_sub(avg, if d > limit { limit } else { d });
+}
+
+pub fn enqueue(inout q: Queue, inout a: Entities, slot: usize, wake: bool) -> bool
+ensures(!result || (q.len > 0 && q.len <= LIMIT && slot < LIMIT)) {
+    if slot >= LIMIT || q.len >= LIMIT || q.parked >= LIMIT - q.len || slot == q.current { return false; }
+    var e = a.items[slot];
+    if e.class_id == FAIR {
+        let slice = vslice(e);
+        if wake { e.vruntime = place(average(q, a), e.vlag, slice); }
+        if wake || e.deadline <= e.vruntime { e.deadline = saturating_add(e.vruntime, slice); }
+        a.items[slot] = e;
+    }
+    q.order[q.len] = Index { slot: slot as u16 };
+    q.len += 1;
+    advance_min(inout q, a);
+    return true;
+}
+
+fn reset_window(inout q: Queue, now: u64) {
+    if saturating_sub(now, q.window) >= WINDOW { q.window = now; q.used = 0; }
+}
+
+fn choose(q: Queue, a: Entities) -> usize
+ensures(result <= LIMIT) {
+    let s = sum(q, a);
+    let n = length(q);
+    var best = LIMIT;
+    var rank = 5u8;
+    var key = 0u64;
+    var i = 0usize;
+    while i < n invariant(n <= LIMIT && i <= n && best <= LIMIT) decreases(n - i) {
+        let e = a.items[at(q, i)];
+        if e.class_id == CRITICAL && q.used < BUDGET { return i; }
+        var r = 4u8;
+        var k = 0u64;
+        if e.class_id == FAIR {
+            if eligible(s, e.vruntime) { r = 1; k = e.deadline; }
+            else { r = 2; k = e.vruntime; }
+        } else if e.class_id == IDLE { r = 3; }
+        if r < rank || (r == rank && k < key) { rank = r; key = k; best = i; }
+        i += 1;
+    }
+    return best;
+}
+
+fn erase(inout q: Queue, pos: usize, stable: bool) {
+    let n = length(q);
+    if pos >= n { return; }
+    let last = n - 1;
+    if stable {
+        var i = pos;
+        while i < last invariant(i <= last && last < LIMIT) decreases(last - i) {
+            q.order[i] = q.order[i + 1];
+            i += 1;
+        }
+    } else { q.order[pos] = q.order[last]; }
+    q.len = last;
+}
+
+fn restart(inout q: Queue, e: ScEntity) {
+    q.start = e.vruntime;
+    q.due = e.deadline;
+    q.ticks = 0;
+}
+
+// With combined charges, the timer projects each tick and switch-out
+// rounds the full interval once. Larger queues always scan all candidates.
+pub fn pick(inout q: Queue, a: Entities, now: u64, combined: bool) -> usize
+ensures(result == LIMIT || (result < LIMIT && q.current == result)) {
+    if q.current != LIMIT { return LIMIT; }
+    reset_window(inout q, now);
+    let pos = choose(q, a);
+    if pos >= length(q) { return LIMIT; }
+    let slot = at(q, pos);
+    let e = a.items[slot];
+    q.combined = combined && q.len <= 256;
+    let stable = q.combined || e.class_id != FAIR;
+    erase(inout q, pos, stable);
+    q.current = slot;
+    restart(inout q, e);
+    return slot;
+}
+
+pub fn find(q: Queue, slot: usize) -> usize
+ensures(result <= LIMIT) {
+    let n = length(q);
+    for i in 0usize..n { if at(q, i) == slot { return i; } }
+    return LIMIT;
+}
+
+pub fn steal_pos(q: Queue, a: Entities, thief: usize, prefer: bool, now: u64) -> usize
+ensures(result <= LIMIT && (thief < 64 || result == LIMIT)) {
+    if thief >= 64 { return LIMIT; }
+    let n = length(q);
+    var best = LIMIT;
+    var rank = 4u8;
+    var due = 0u64;
+    var i = 0usize;
+    while i < n invariant(n <= LIMIT && i <= n && best <= LIMIT) decreases(n - i) {
+        let e = a.items[at(q, i)];
+        if mobile(e) && (e.allowed & bit(thief)) != 0 {
+            var r = if hot(e, now) { 3u8 } else { 2u8 };
+            if (e.flags & MISFIT) != 0 { r = if prefer { 0u8 } else { 1u8 }; }
+            if r < rank || (r == rank && e.deadline < due) { rank = r; due = e.deadline; best = i; }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+pub fn remove(inout q: Queue, inout a: Entities, pos: usize) -> usize
+ensures(result <= LIMIT) {
+    if pos >= length(q) { return LIMIT; }
+    let slot = at(q, pos);
+    let e = a.items[slot];
+    if e.class_id == FAIR { a.items[slot].vlag = lag(average(q, a), e.vruntime, vslice(e), false); }
+    erase(inout q, pos, false);
+    advance_min(inout q, a);
+    return slot;
+}
+
+fn outranks(e: ScEntity, c: ScEntity, s: Sum, now: u64) -> bool
+ensures(e.class_id >= c.class_id || result)
+ensures(e.class_id <= c.class_id || !result) {
+    if e.class_id != c.class_id { return e.class_id < c.class_id; }
+    if e.class_id != FAIR { return false; }
+    if boosted(e, now) && !boosted(c, now) { return true; }
+    return e.deadline < c.deadline && eligible(s, e.vruntime);
+}
+
+pub fn preempts(q: Queue, a: Entities, e: ScEntity, now: u64) -> bool {
+    if q.current >= LIMIT { return false; }
+    return outranks(e, a.items[q.current], sum(q, a), now);
+}
+
+pub fn any_preempt(q: Queue, a: Entities, now: u64) -> bool {
+    if q.current >= LIMIT { return false; }
+    let c = a.items[q.current];
+    let s = sum(q, a);
+    for i in 0usize..length(q) {
+        if outranks(a.items[at(q, i)], c, s, now) { return true; }
+    }
+    return false;
+}
+
+pub fn reprioritize(inout q: Queue, inout a: Entities, slot: usize, p: ScPriority) {
+    if slot >= LIMIT { return; }
+    let old_class = a.items[slot].class_id;
+    var e = priority(a.items[slot], p);
+    if e.class_id == FAIR {
+        if old_class != FAIR { e.vruntime = average(q, a); }
+        e.deadline = saturating_add(e.vruntime, vslice(e));
+    }
+    if q.current == slot { restart(inout q, e); }
+    a.items[slot] = e;
+    advance_min(inout q, a);
+}
+
+fn relinquish(inout q: Queue, a: Entities, entity: ScEntity, now: u64) -> ScEntity
+requires(q.current == LIMIT)
+ensures(q.current == LIMIT) {
+    if entity.class_id == CRITICAL && q.len > 0 { q.window = now; q.used = BUDGET; }
+    if entity.class_id != FAIR { return entity; }
+    var found = false;
+    var peer = u64.MAX;
+    for i in 0usize..length(q) {
+        let other = a.items[at(q, i)];
+        if other.class_id == FAIR {
+            found = true;
+            if other.deadline < peer { peer = other.deadline; }
+        }
+    }
+    if !found { return entity; }
+    var e = entity;
+    let avg = average(q, a);
+    if e.vruntime < avg { e.vruntime = avg; }
+    e.deadline = saturating_add(e.vruntime, vslice(e));
+    if e.deadline <= peer { e.deadline = saturating_add(peer, 1u64); }
+    return e;
+}
+
+@repr(C)
+pub struct ScTime { pub now: u64, pub elapsed: u64, pub cap: u16 = 1024u16, pub freq: u16 = 1024u16 }
+
+// Combined dispatch charges saturate the scaled product. Standalone
+// ticks take the low limb after shifting, including for very long gaps.
+fn charge(elapsed: u64, e: ScEntity, combined: bool) -> u64 {
+    if !combined { return delta(elapsed, e.weight, e.inv_weight); }
+    let v = U128.mul_u64(elapsed, e.inv_weight as u64).shr(22);
+    return if v.hi == 0 { v.lo } else { u64.MAX };
+}
+
+pub fn account(inout q: Queue, inout a: Entities, time: ScTime, final_step: bool) -> bool {
+    let slot = q.current;
+    if slot >= LIMIT { return false; }
+    let now = time.now;
+    let dt = time.elapsed;
+    var e = a.items[slot];
+    if dt != 0 || !final_step {
+        let before = e.slice_ns;
+        e = refresh(e, now);
+        if before != e.slice_ns { restart(inout q, e); }
+        e.util = update(e.util, now, true, time.cap, time.freq);
+        e.last_ran_ns = now;
+        if !fits(estimate(e.util), time.cap) || (time.cap < 1024 && !fits(effective(e, now), time.cap)) {
+            e.flags = e.flags | MISFIT;
+        } else { e.flags = e.flags & 251; }
+    }
+    var need = false;
+    if e.class_id == CRITICAL {
+        if dt != 0 || !final_step {
+            reset_window(inout q, now);
+            let d = if dt > 4294967295u64 { u32.MAX } else { dt as u32 };
+            q.used = saturating_add(q.used, d);
+            need = q.used >= BUDGET && q.len != 0;
+        }
+    } else if e.class_id == FAIR && (!final_step || dt > 0 || q.combined) {
+        q.ticks = saturating_add(q.ticks, dt);
+        let full = final_step && q.combined;
+        let elapsed = if full { q.ticks } else { dt };
+        if full { e.vruntime = q.start; e.deadline = q.due; }
+        e.vruntime = saturating_add(e.vruntime, charge(elapsed, e, full));
+        if e.vruntime >= e.deadline {
+            e.deadline = saturating_add(e.vruntime, vslice(e));
+            need = q.len != 0;
+        }
+    }
+    a.items[slot] = e;
+    advance_min(inout q, a);
+    return need || any_preempt(q, a, now);
+}
+
+pub fn finish(inout q: Queue, inout a: Entities, time: ScTime, sleep: bool, yielded: bool) -> usize
+ensures(result == LIMIT || (result < LIMIT && q.current == LIMIT)) {
+    let slot = q.current;
+    if slot >= LIMIT { return LIMIT; }
+    let _ = account(inout q, inout a, time, true);
+    var e = a.items[slot];
+    if e.class_id == FAIR { e.vlag = lag(average(q, a), e.vruntime, vslice(e), sleep); }
+    q.current = LIMIT;
+    if sleep { e.util = dequeue(e.util); }
+    advance_min(inout q, a);
+    if yielded && !sleep { e = relinquish(inout q, a, e, time.now); }
+    a.items[slot] = e;
+    return slot;
+}
+
+pub fn remaining(q: Queue, a: Entities, solo: u64) -> u64
+ensures(q.current < LIMIT && q.len != 0 || result == solo) {
+    if q.current >= LIMIT || q.len == 0 { return solo; }
+    let c = a.items[q.current];
+    if c.class_id == CRITICAL {
+        let rem = saturating_sub(BUDGET, q.used);
+        return if rem < 100000 { 100000u64 } else { rem as u64 };
+    }
+    if c.class_id == IDLE { return 500000u64; }
+    if c.vruntime >= c.deadline { return 250000u64; }
+    let wall = U128.mul_u64(c.deadline - c.vruntime, c.weight as u64).shr(10).lo;
+    if wall < 250000 { return 250000u64; }
+    return if wall > solo { solo } else { wall };
+}
+
+pub fn snapshot(q: Queue, a: Entities, info: ScCpu, now: u64) -> ScCpu {
+    var c = info;
+    c.idle = q.current >= LIMIT && q.len == 0;
+    c.class_id = IDLE;
+    c.boosted = false;
+    c.running = 0;
+    c.queued_mig = 0;
+    c.util_sum = 0;
+    c.misfit_util = 0;
+    if q.current < LIMIT {
+        let e = a.items[q.current];
+        c.running = 1;
+        c.class_id = e.class_id;
+        c.boosted = boosted(e, now);
+        c.util_sum = effective(e, now);
+        if mobile(e) && (e.flags & MISFIT) != 0 { c.misfit_util = c.util_sum; }
+    }
+    for i in 0usize..length(q) {
+        let e = a.items[at(q, i)];
+        c.running = saturating_add(c.running, 1u8);
+        if mobile(e) { c.queued_mig = saturating_add(c.queued_mig, 1u8); }
+        c.util_sum = saturating_add(c.util_sum, effective(e, now));
+    }
+    return c;
+}
+
+pub fn is_eligible(q: Queue, a: Entities, v: u64) -> bool { return eligible(sum(q, a), v); }

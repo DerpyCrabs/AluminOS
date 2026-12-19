@@ -1,0 +1,160 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+import common.{ OK, FAIL, INVALID, NOT_IMPL, finite, high, low };
+import fonts.{ Shape };
+
+@repr(C)
+pub struct Params {
+    pub gamma: f32 = 1.8, pub contrast: f32 = 0.5, pub level: f32 = 1.0, pub geometry: u32 = 1, pub mode: u32 = 0,
+}
+impl Params {
+    pub fn valid(self) -> bool {
+        return self.gamma > 0.0 && self.gamma <= 256.0 && finite(self.contrast) && self.contrast >= 0.0 &&
+        self.level >= 0.0 && self.level <= 1.0 && self.geometry <= 2 && self.mode <= 6;
+    }
+}
+@repr(C)
+pub struct Matrix {
+    pub a: f32 = 1.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 1.0, pub dx: f32 = 0.0, pub dy: f32 = 0.0,
+}
+impl Matrix {
+    pub fn valid(self) -> bool { return finite(self.a) && finite(self.b) && finite(self.c) && finite(self.d) && finite(self.dx) && finite(self.dy); }
+    pub fn scale(self) -> f32 {
+        if self.b == 0.0 && self.c == 0.0 && self.a == self.d && self.a > 0.0 { return self.a; }
+        return 1.0;
+    }
+}
+@repr(C)
+pub struct Bitmap { pub dc: u64 = 0, pub dib: u64 = 0, pub width: u32 = 0, pub height: u32 = 0, pub ppd: f32 = 1.0, pub xf: Matrix }
+@repr(C)
+pub struct Rect { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+@repr(C)
+pub struct Paint { pub status: i32, pub bounds: Rect }
+pub fn empty(status: i32) -> Paint { return Paint { status: status, bounds: Rect { ..default } }; }
+@repr(C)
+pub struct Origin {
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub em: f32 = 0.0, pub color: u32 = 0, pub bidi: u32 = 0,
+    pub sideways: u32 = 0, pub explicit_advances: u32 = 0, pub lcd: u32 = 0,
+}
+@repr(C)
+pub struct Sample {
+    pub shape: Shape, pub offset: usize = 0, pub advance: f32 = 0.0, pub ox: f32 = 0.0, pub oy: f32 = 0.0,
+}
+struct Ink { x: f32, y: f32, width: usize, height: usize, offset: usize }
+pub fn rounded(x: f32) -> i32 {
+    if x >= 2147483648.0 { return i32.MAX; }
+    if x <= -2147483648.0 { return i32.MIN; }
+    return if x < 0.0 { (x - 0.5) as i32 } else { (x + 0.5) as i32 };
+}
+fn extent(origin: f32, u: f32, v: f32, limit: u32) -> (i32, i32) {
+    let a = origin + low(u, 0.0) + low(v, 0.0);
+    let b = origin + high(u, 0.0) + high(v, 0.0);
+    if !(a < (limit as f32) && b + 1.0 > 0.0) { return (0i32, 0i32); }
+    let start = high(0.0, a) as i32;
+    let end = if b + 1.0 >= (limit as f32) { limit as i32 } else { (b + 1.0) as i32 };
+    return (start, end);
+}
+fn blend(pixel: u32, color: u32, mask: Slice[u8], at: usize, lcd: u32) -> u32 {
+    var result = 0xff000000u32;
+    var ink = 0u32;
+    for k in 0u32..3u32 {
+        let shift = 8 * k;
+        let fg = (color >> (16 - shift)) & 255;
+        let bg = (pixel >> shift) & 255;
+        let channel = if lcd == 0 { 0u32 } else if lcd == 1 { 2 - k } else { k };
+        let alpha = mask[at + (channel as usize)] as u32;
+        ink |= alpha;
+        result |= ((fg * alpha + bg * (255 - alpha) + 127) / 255) << shift;
+    }
+    return if ink == 0 { pixel } else { result };
+}
+pub linear struct Target { pub info: Bitmap, pub pixels: Vec[u32] }
+impl Target {
+    pub fn new() -> Target { return Target { info: Bitmap { xf: Matrix { ..default }, ..default }, pixels: Vec::[u32].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Target { info: _, pixels } = move self;
+        (move pixels).dispose();
+    }
+    pub fn resize(inout self, dib: u64, width: u32, height: u32) -> i32 can(Alloc) {
+        let w = if width == 0 { 1u32 } else { width };
+        let h = if height == 0 { 1u32 } else { height };
+        if w > 0x7fffffff || h > 0x7fffffff { return FAIL; }
+        let count = (w as usize) * (h as usize);
+        let fresh = try Vec::[u32].filled(count, 0xff000000) else |e| return FAIL;
+        let prev = replace(inout self.pixels, move fresh);
+        (move prev).dispose();
+        self.info.dib = dib; self.info.width = w; self.info.height = h;
+        return OK;
+    }
+    pub fn px(self, em: f32) -> f32 { return em * self.info.ppd * self.info.xf.scale(); }
+    pub fn draw(inout self, run: Origin, samples: Slice[Sample], mask: Slice[u8]) -> Paint can(Alloc) {
+        if run.sideways != 0 { return empty(NOT_IMPL); }
+        let px = self.px(run.em);
+        if !(px > 0.0 && px <= 1024.0) || run.lcd > 2 || samples.len() > 65536 { return empty(INVALID); }
+        let xf = self.info.xf;
+        let scale = xf.scale();
+        let ppd = self.info.ppd;
+        let rtl = (run.bidi & 1) != 0;
+        var pen = run.x;
+        var budget = 16777216usize;
+        var ink = Vec::[Ink].new();
+        defer (move ink).dispose();
+        let channels = if run.lcd == 0 { 1usize } else { 3usize };
+        // Finish validating and placing the whole run before changing a pixel.
+        for i in 0usize..samples.len() {
+            let item = samples[i];
+            let m = item.shape;
+            let advance = if run.explicit_advances == 0 { m.advance / (scale * ppd) } else { item.advance };
+            if rtl { pen -= advance; }
+            let ox = if rtl { -item.ox } else { item.ox };
+            let u = pen + ox;
+            let v = run.y - item.oy;
+            let left = (xf.a * u + xf.c * v + xf.dx) * ppd;
+            let top = (xf.b * u + xf.d * v + xf.dy) * ppd;
+            if !finite(advance) || !finite(left) || !finite(top) { return empty(INVALID); }
+            if !rtl { pen += advance; }
+            if m.width == 0 || m.height == 0 { continue; }
+            let area = (m.width as usize) * (m.height as usize);
+            if area > budget { return empty(INVALID); }
+            if area > 1048576 { return empty(FAIL); }
+            budget -= area;
+            if item.offset > mask.len() || area * channels > mask.len() - item.offset { return empty(INVALID); }
+            let x = (rounded(left) as f32) + (xf.a * (m.left as f32) + xf.c * (m.top as f32)) / scale;
+            let y = (rounded(top) as f32) + (xf.b * (m.left as f32) + xf.d * (m.top as f32)) / scale;
+            try ink.push(Ink { x: x, y: y, width: m.width as usize, height: m.height as usize, offset: item.offset }) else |e| return empty(FAIL);
+        }
+        let a = xf.a / scale;
+        let b = xf.b / scale;
+        let c = xf.c / scale;
+        let d = xf.d / scale;
+        let det = a * d - b * c;
+        if det == 0.0 || !finite(det) { return empty(OK); }
+        var bounds = Rect { left: i32.MAX, top: i32.MAX, ..default };
+        for i in 0usize..ink.len() {
+            let g = ink.at[i];
+            let w = g.width as f32;
+            let h = g.height as f32;
+            let (left, right) = extent(g.x, a * w, c * h, self.info.width);
+            let (top, bottom) = extent(g.y, b * w, d * h, self.info.height);
+            for y in top..bottom {
+                for x in left..right {
+                    let u = (x as f32) + 0.5 - g.x;
+                    let v = (y as f32) + 0.5 - g.y;
+                    let col = (d * u - c * v) / det;
+                    let row = (a * v - b * u) / det;
+                    if !(col >= 0.0 && row >= 0.0 && col < w && row < h) { continue; }
+                    let source = g.offset + ((row as usize) * g.width + (col as usize)) * channels;
+                    if mask[source] == 0 && (channels == 1 || (mask[source + 1] == 0 && mask[source + 2] == 0)) { continue; }
+                    let at = (y as usize) * (self.info.width as usize) + (x as usize);
+                    self.pixels.at[at] = blend(self.pixels.at[at], run.color, mask, source, run.lcd);
+                    if x < bounds.left { bounds.left = x; }
+                    if y < bounds.top { bounds.top = y; }
+                    if x >= bounds.right { bounds.right = x + 1; }
+                    if y >= bounds.bottom { bounds.bottom = y + 1; }
+                }
+            }
+        }
+        if bounds.right == 0 { return empty(OK); }
+        return Paint { status: OK, bounds: bounds };
+    }
+}

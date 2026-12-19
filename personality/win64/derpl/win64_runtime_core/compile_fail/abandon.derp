@@ -1,0 +1,4 @@
+import c_abi.{ Runtime };
+
+// DL3101
+fn abandon(own runtime: Runtime) {}

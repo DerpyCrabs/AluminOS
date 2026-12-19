@@ -1,0 +1,13 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ kh_close };
+import pool.{ empty };
+
+static HELD: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005
+fn reenter() -> bool can(LockLevel <= 2) {
+    return HELD.with::[bool](|inout n| {
+            var s = empty();
+            return kh_close(inout s);
+        });
+}

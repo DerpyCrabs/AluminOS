@@ -1,0 +1,145 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import common.{ OK, INVALID, HvResult, fail, ok };
+import memory.{ Memory, empty, release, HvRegion, add, region, range, translate };
+import io.{ Bus, bus, close_bus, dispatch };
+import virtio.{ Device, Drain, scratch, HvEvent, device, read_reg, write_reg, resume, detach, bad };
+import virtqueue.{ HvDesc, HvChain, walk };
+
+pub linear struct Vm { id: u64, legacy: Bus, block: Device, console: Device }
+enum Owner { Empty, Live(Vm) }
+linear struct Slot { owner: Owner, serial: u64, map: Memory, disk: Drain, tty: Drain }
+
+fn fresh() -> Slot
+ensures(result.serial == 0u64) { return Slot { owner: Owner.Empty, serial: 0u64, map: empty(), disk: scratch(), tty: scratch() }; }
+
+static POOL: [StaticIrqLinearOrderedMutex[Slot, 2]; 8] = [
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+    StaticIrqLinearOrderedMutex::[Slot, 2].new(fresh()),
+];
+
+fn slot(id: u64) -> usize
+ensures(result < 8usize && result == ((id & 7u64) as usize)) { return (id & 7u64) as usize; }
+
+fn valid(s: Slot, id: u64) -> bool
+ensures(result == (match s.owner { Owner.Empty => false, Owner.Live(v) => v.id == id })) {
+    return match s.owner { Owner.Empty => false, Owner.Live(v) => v.id == id };
+}
+
+fn claim(inout s: Slot, i: usize, sectors: u64) -> u64
+ensures(result == 0u64 || (slot(result) == i && result >= 8u64)) {
+    if i >= 8usize || s.serial > u64.MAX - 15u64 || slot(s.serial) != 0usize { return 0u64; }
+    let id = s.serial + 8u64 + (i as u64);
+    let owner = inout s.owner;
+    match move owner {
+        Owner.Live(v) => { owner = Owner.Live(move v); return 0u64; },
+        Owner.Empty => {
+            owner = Owner.Live(Vm { id: id, legacy: bus(), block: device(2u32, sectors), console: device(3u32, 0u64) });
+        },
+    }
+    s.serial += 8u64;
+    return id;
+}
+
+pub fn open(sectors: u64) -> u64 can(LockLevel <= 2) {
+    for i in 0usize..8usize {
+        let id = POOL[i].with::[u64](|inout s| claim(inout s, i, sectors));
+        if id != 0u64 { return id; }
+    }
+    return 0u64;
+}
+
+fn destroy(inout s: Slot, id: u64) -> u32
+ensures(result == INVALID || (result == OK && (match s.owner { Owner.Empty => true, _ => false }))) {
+    if !valid(s, id) { return INVALID; }
+    release(inout s.map);
+    let owner = inout s.owner;
+    match move owner {
+        Owner.Empty => { owner = Owner.Empty; return INVALID; },
+        Owner.Live(v) => {
+            let Vm { id: _, legacy, block, console } = move v;
+            close_bus(move legacy);
+            detach(move block, inout s.disk);
+            detach(move console, inout s.tty);
+            owner = Owner.Empty;
+            return OK;
+        },
+    }
+}
+
+pub fn close(id: u64) -> u32 can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[u32](|inout s| destroy(inout s, id));
+}
+
+pub fn insert(id: u64, r: HvRegion) -> u32 can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[u32](|inout s| {
+            if !valid(s, id) { return INVALID; }
+            return add(inout s.map, r);
+        });
+}
+
+pub fn lookup(id: u64, i: usize) -> HvRegion can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvRegion](|inout s| {
+            if !valid(s, id) { return HvRegion { gpa: 0u64, size: 0u64, hpa: 0u64, readonly: false }; }
+            return region(s.map, i);
+        });
+}
+
+pub fn check_range(id: u64, at: u64, n: u64, write: bool, single: bool) -> HvResult can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvResult](|inout s| {
+            if !valid(s, id) { return fail(INVALID); }
+            if single { return translate(s.map, at); }
+            return range(s.map, at, n, write);
+        });
+}
+
+pub fn chain(id: u64, table: Slice[HvDesc], head: u16, out: MutSlice[u16]) -> HvChain can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvChain](|inout s| {
+            if !valid(s, id) { return HvChain { status: INVALID, ..default }; }
+            return walk(s.map, table, head, out);
+        });
+}
+
+pub fn legacy_io(id: u64, op: u32, addr: u32, width: u32, value: u64) -> HvResult can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvResult](|inout s| {
+            if let Owner.Live(v) = inout s.owner {
+                if v.id == id { return dispatch(inout v.legacy, op, addr, width, value); }
+            }
+            return fail(INVALID);
+        });
+}
+
+pub fn mmio_read(id: u64, dev: u32, addr: u32) -> HvResult can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvResult](|inout s| {
+            if let Owner.Live(v) = s.owner {
+                if v.id == id && dev == 2u32 { return ok(read_reg(v.block, addr) as u64); }
+                if v.id == id && dev == 3u32 { return ok(read_reg(v.console, addr) as u64); }
+            }
+            return fail(INVALID);
+        });
+}
+
+pub fn mmio_write(id: u64, dev: u32, addr: u32, value: u32) -> HvEvent can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvEvent](|inout s| {
+            if let Owner.Live(v) = inout s.owner {
+                if v.id == id && dev == 2u32 { return write_reg(inout v.block, inout s.disk, addr, value); }
+                if v.id == id && dev == 3u32 { return write_reg(inout v.console, inout s.tty, addr, value); }
+            }
+            return bad(INVALID);
+        });
+}
+
+pub fn complete(id: u64, dev: u32, code: u32, amount: u64, buf: MutSlice[u8]) -> HvEvent can(LockLevel <= 2) {
+    return POOL[slot(id)].with::[HvEvent](|inout s| {
+            if let Owner.Live(v) = inout s.owner {
+                if v.id == id && dev == 2u32 { return resume(inout v.block, inout s.disk, code, amount, buf); }
+                if v.id == id && dev == 3u32 { return resume(inout v.console, inout s.tty, code, amount, buf); }
+            }
+            return bad(INVALID);
+        });
+}

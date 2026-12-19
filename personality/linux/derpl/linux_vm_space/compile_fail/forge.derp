@@ -1,0 +1,6 @@
+import fault.{ LazyFaultPlan, LvmFault };
+
+// DL2001
+fn forge(f: LvmFault) -> LazyFaultPlan {
+    return LazyFaultPlan { value: f };
+}

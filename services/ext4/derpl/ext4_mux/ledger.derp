@@ -1,0 +1,185 @@
+import common.{ Bytes, OK, STATE, RESOURCES, CORRUPT };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+@repr(C)
+pub struct Claim { pub group: u32 = 0, pub first: u32 = 0, pub len: u32 = 0, pub inode: bool = false }
+@repr(C)
+pub struct Account { pub count: usize = 0, pub accepted: usize = 0, pub groups: usize = 0, pub flush: bool = false }
+@repr(C)
+pub struct Run { pub logical: u64 = 0, pub physical: u64 = 0, pub len: u64 = 0, pub unwritten: bool = false }
+struct Ledger {
+    claims: Vec[Claim], accepted: usize = 0, pending: bool = false, tid: u64 = 0, phase: u32 = 0,
+    runs: *mut Run, count: usize = 0
+}
+@export("C")
+pub fn e4m_ledger_new() -> *mut u8 can(Alloc) {
+    let p = alloc_typed::[Ledger](1);
+    if p as usize == 0 { return null_mut::[u8](); }
+    let r = alloc_typed::[Run](16);
+    if r as usize == 0 { free_typed::[Ledger](p); return null_mut::[u8](); }
+    trust(RawPtr) { *p = Ledger { claims: Vec::[Claim].new(), runs: r, ..default }; }
+    return p as *mut u8;
+}
+@export("C")
+pub fn e4m_ledger_destroy(h: *mut u8) can(Alloc) {
+    if h as usize == 0 { return; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        let Ledger { claims, accepted: _, pending: _, tid: _, phase: _, runs, count: _ } = move *p;
+        (move claims).dispose(); free_typed::[Run](runs); free_typed::[Ledger](p);
+    }
+}
+@export("C")
+pub fn e4m_validate_claim(c: Claim) -> u32 {
+    if c.first >= 32768 || (!c.inode && (c.len == 0 || c.len > 32768 - c.first)) { return CORRUPT; }
+    return OK;
+}
+// Stage storage before invoking the reservation hook. A failed hook
+// discards just the staged claim, preserving the previous accepted prefix.
+@export("C")
+pub fn e4m_reserve(h: *mut u8, c: Claim) -> u32 can(Alloc) {
+    if h as usize == 0 { return STATE; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if (*p).pending { return STATE; }
+        if e4m_validate_claim(c) != OK { return CORRUPT; }
+        try (*p).claims.push(c) else |err| return RESOURCES;
+        (*p).pending = true;
+        return OK;
+    }
+}
+@export("C")
+pub fn e4m_reserved(h: *mut u8, error: u32) -> u32 {
+    if h as usize == 0 { return STATE; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if !(*p).pending { return STATE; }
+        (*p).pending = false;
+        if error != OK { let _ = (*p).claims.pop(); }
+    }
+    return error;
+}
+@export("C")
+pub fn e4m_account(h: *mut u8, claims: usize, groups: usize) -> Account {
+    var a = Account { ..default };
+    if h as usize == 0 { return a; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        a.accepted = (*p).accepted;
+        a.count = (*p).claims.len();
+        if (*p).pending { a.count -= 1; }
+        var seen = [0u32; 16];
+        for i in 0usize..a.accepted {
+            let g = (*p).claims.at[i].group;
+            var known = false;
+            for j in 0usize..a.groups { if seen[j] == g { known = true; break; } }
+            if !known { seen[a.groups] = g; a.groups += 1; if a.groups == 16 { break; } }
+        }
+        a.flush = a.accepted != 0 && (claims > 64 - min(64usize, a.accepted) || groups > 16 - a.groups);
+    }
+    return a;
+}
+@export("C")
+pub fn e4m_defer(h: *mut u8) -> u32 {
+    if h as usize == 0 { return STATE; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if (*p).pending { return STATE; }
+        (*p).accepted = (*p).claims.len(); return OK;
+    }
+}
+// When count differs from accepted, run rollback_allocations first.
+// On success replay all accepted claims in order, stopping at first error.
+@export("C")
+pub fn e4m_rollback(h: *mut u8, error: u32) -> u32 {
+    if h as usize == 0 { return STATE; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if (*p).pending { return STATE; }
+        if (*p).accepted == (*p).claims.len() { return OK; }
+        if error == OK { (*p).claims.truncate((*p).accepted); }
+        return error;
+    }
+}
+@export("C")
+pub fn e4m_replay(h: *mut u8, i: usize) -> Claim {
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if h as usize == 0 || i >= (*p).accepted { return Claim { ..default }; }
+        return (*p).claims.at[i];
+    }
+}
+@export("C")
+pub const BEGIN: u32 = 1;
+@export("C")
+pub const BODY: u32 = 2;
+@export("C")
+pub const COMMIT: u32 = 3;
+@export("C")
+pub const CHECKPOINT: u32 = 4;
+@export("C")
+pub const ABORT: u32 = 5;
+pub linear struct Transaction { ledger: *mut Ledger, id: u64 }
+impl Transaction {
+    fn advance(own self, phase: u32) {
+        let Transaction { ledger, id } = move self;
+        trust(RawPtr) {
+            (*ledger).phase = phase; (*ledger).tid = id;
+            if phase == COMMIT || phase == ABORT {
+                (*ledger).claims.clear(); (*ledger).accepted = 0; (*ledger).pending = false;
+            }
+            if phase == CHECKPOINT || phase == ABORT { (*ledger).phase = 0; (*ledger).tid = 0; }
+        }
+    }
+}
+// Drive transitions from durable completions. An abort does not invoke
+// allocation rollback or synthesize missing durability events.
+@export("C")
+pub fn e4m_transaction(h: *mut u8, event: u32, id: u64) -> u32 {
+    if h as usize == 0 || event < BEGIN || event > ABORT { return STATE; }
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if event != ABORT && ((*p).pending || (*p).phase + 1 != event || (event != BEGIN && (*p).tid != id)) { return STATE; }
+        let tx = Transaction { ledger: p, id: id };
+        (move tx).advance(event); return OK;
+    }
+}
+fn le16(s: Slice[u8], i: usize) -> u64 { return (s[i] as u64) | ((s[i + 1] as u64) << 8); }
+fn le32(s: Slice[u8], i: usize) -> u64 { return le16(s, i) | (le16(s, i + 2) << 16); }
+@export("C")
+pub fn e4m_leaf(h: *mut u8, data: Bytes, reset: bool) -> u32 {
+    if h as usize == 0 { return STATE; }
+    if !data.valid() || data.len < 4 { return CORRUPT; }
+    let s = data.slice();
+    let n = le16(s, 2) as usize;
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if reset { (*p).count = 0; }
+        let start = (*p).count;
+        (*p).count = min(17usize, start + n);
+        if (*p).count > 16 { return OK; }
+        if data.len < 12 + n * 12 { (*p).count = 17; return CORRUPT; }
+        for j in 0usize..n {
+            let i = 12 + j * 12;
+            let encoded = le16(s, i + 4);
+            let unwritten = encoded > 32768;
+            *ptr_add((*p).runs, start + j) = Run {
+                logical: le32(s, i), physical: (le16(s, i + 6) << 32) | le32(s, i + 8),
+                len: if unwritten { encoded - 32768 } else { encoded }, unwritten: unwritten
+            };
+        }
+    }
+    return OK;
+}
+@repr(C)
+pub struct Runs { pub ptr: *Run, pub count: usize }
+// A null view skips optional validation for the entire tree. A non-null
+// empty view still calls the validator with the caller's original keep.
+@export("C")
+pub fn e4m_runs(h: *mut u8) -> Runs {
+    trust(RawPtr) {
+        let p = h as *mut Ledger;
+        if h as usize == 0 || (*p).count > 16 { return Runs { ptr: null_ptr::[Run](), count: 0 }; }
+        return Runs { ptr: (*p).runs as *Run, count: (*p).count };
+    }
+}

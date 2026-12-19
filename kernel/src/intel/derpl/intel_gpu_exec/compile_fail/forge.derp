@@ -1,0 +1,5 @@
+import tree.{ TablePool };
+// DL2001
+fn forge() -> TablePool {
+    return TablePool { first: 1, end: 8192, next: 1, free: 0 };
+}

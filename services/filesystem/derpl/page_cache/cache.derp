@@ -252,7 +252,7 @@ pub fn inspect(key: u64, run: usize, inout plan: Plan) -> i32 can(LockLevel <= 5
         });
 }
 
-linear struct FlushTicket { key: u64 }
+pub linear struct FlushTicket { key: u64 }
 
 fn begin_flushing(key: u64) -> Result[FlushTicket, i32] can(LockLevel <= 5) {
     if key == 0u64 { return Err(INVALID); }

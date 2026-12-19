@@ -1,0 +1,141 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import common.{ Index, bounded, compare, bytes };
+
+// Slot zero is invalid. The first stub starts at the configured base.
+@repr(C)
+pub struct WrcThunk {
+    pub dll: u32 = 0, pub api: u32 = 0, pub ordinal: u32 = 0, pub slot: u32 = 0,
+    pub target: u64 = 0, pub stub: u64 = 0
+}
+
+linear struct Entry { record: WrcThunk, name: Vec[u8] }
+impl Entry {
+    pub fn dispose(own self) can(Alloc) {
+        let Entry { record: _, name } = move self;
+        (move name).dispose();
+    }
+}
+
+fn key(dll: u32, n: u32) -> u64 { return ((dll as u64) << 32) | (n as u64); }
+fn miss() -> WrcThunk { return WrcThunk { ..default }; }
+
+pub linear struct Dispatch {
+    base: u64, stride: u64, limit: u32, slots: LinearVec[Entry], names: Vec[usize],
+    ids: Index, targets: Index, ordinals: Index, aliases: Index
+}
+
+impl Dispatch {
+    pub fn new() -> Dispatch {
+        return Dispatch { base: 0, stride: 0, limit: 0, slots: LinearVec::[Entry].new(), names: Vec::[usize].new(),
+            ids: Index.new(), targets: Index.new(), ordinals: Index.new(), aliases: Index.new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Dispatch { base: _, stride: _, limit: _, slots, names, ids, targets, ordinals, aliases } = move self;
+        (move slots).dispose(); (move names).dispose(); (move ids).dispose(); (move targets).dispose();
+        (move ordinals).dispose(); (move aliases).dispose();
+    }
+    pub fn gate(inout self, dll: u32, base: u64, target: u64, ordinal: u32, name: Slice[u8]) -> u64 can(Alloc) {
+        if self.base == 0 && !self.thunk_init(base + 4096, 8, 3584) { return 0; }
+        if self.base != base + 4096 { return 0; }
+        let prior = self.thunk_target(target);
+        if prior.slot != 0 { return prior.stub; }
+        return self.thunk_bind(dll, (self.slots.len() as u32) + 1, ordinal, target, name).stub;
+    }
+    pub fn thunk_init(inout self, base: u64, stride: u64, limit: u32) -> bool {
+        let span = checked_mul(stride, limit as u64) ?? return false;
+        if self.base != 0 || !bounded(base, span) { return false; }
+        self.base = base; self.stride = stride; self.limit = limit;
+        return true;
+    }
+    fn canonical(self, dll: u32) -> u32 {
+        return (self.aliases.get(dll as u64) ?? (dll as u64)) as u32;
+    }
+    // Install immutable API set edges before binding the first symbol.
+    pub fn thunk_forward(inout self, dll: u32, host: u32) -> bool can(Alloc) {
+        if dll == 0 || host == 0 || self.slots.len() != 0 || self.aliases.get(dll as u64) != None { return false; }
+        let target = self.canonical(host);
+        if target == 0 || target == dll { return false; }
+        try self.aliases.insert(dll as u64, target as u64) else |e| return false;
+        self.aliases.redirect(dll as u64, target as u64);
+        return true;
+    }
+    fn position(self, dll: u32, name: Slice[u8]) -> usize {
+        var lo = 0usize;
+        var hi = self.names.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let index = self.names.as_slice()[mid];
+            let owner = self.slots.at[index].record.dll;
+            if owner < dll || (owner == dll && compare(self.slots.at[index].name.as_slice(), name, false) < 0) {
+                lo = mid + 1;
+            } else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn thunk_name(self, dll: u32, name: Slice[u8]) -> WrcThunk {
+        let owner = self.canonical(dll);
+        let index = self.names.get(self.position(owner, name)) ?? return miss();
+        if self.slots.at[index].record.dll != owner || compare(self.slots.at[index].name.as_slice(), name, false) != 0 { return miss(); }
+        return self.slots.at[index].record;
+    }
+    pub fn thunk_slot(self, slot: u32) -> WrcThunk {
+        if slot == 0 || (slot as usize) > self.slots.len() { return miss(); }
+        return self.slots.at[(slot as usize) - 1].record;
+    }
+    pub fn thunk_address(self, address: u64) -> WrcThunk {
+        if address < self.base || self.stride == 0 { return miss(); }
+        let offset = address - self.base;
+        let index = offset / self.stride;
+        if index >= (self.slots.len() as u64) || offset % self.stride != 0 { return miss(); }
+        return self.slots.at[index as usize].record;
+    }
+    // Several APIs may share the same target. Return the earliest binding.
+    pub fn thunk_target(self, target: u64) -> WrcThunk {
+        return self.thunk_slot((self.targets.get(target) ?? 0u64) as u32);
+    }
+    pub fn thunk_id(self, dll: u32, n: u32, ordinal: bool) -> WrcThunk {
+        let k = key(self.canonical(dll), n);
+        let id = if ordinal { self.ordinals.get(k) } else { self.ids.get(k) };
+        return self.thunk_slot((id ?? 0u64) as u32);
+    }
+    pub fn thunk_bind(inout self, dll: u32, api: u32, ordinal: u32, target: u64, name: Slice[u8]) -> WrcThunk can(Alloc) {
+        let owner = self.canonical(dll);
+        if owner == 0 || target == 0 || ordinal > 65535 || name.len() > 4096 || (name.len() == 0 && ordinal == 0 && api == 0) { return miss(); }
+        let prior = if name.len() != 0 { self.thunk_name(owner, name) } else if ordinal != 0 { self.thunk_id(owner, ordinal, true) } else { self.thunk_id(owner, api, false) };
+        if prior.slot != 0 {
+            if prior.api == api && prior.ordinal == ordinal && prior.target == target { return prior; }
+            return miss();
+        }
+        let i = self.slots.len();
+        if i >= (self.limit as usize) || self.thunk_id(owner, ordinal, true).slot != 0 || self.thunk_id(owner, api, false).slot != 0 { return miss(); }
+        let id = (i as u32) + 1;
+        let record = WrcThunk { dll: owner, api: api, ordinal: ordinal, target: target, slot: id, stub: self.base + (i as u64) * self.stride };
+        try self.names.reserve(1) else |e| return miss();
+        try self.slots.reserve(1) else |e| return miss();
+        let data = bytes(name) ?? return miss();
+        try self.slots.push_or_dispose(Entry { record: record, name: move data }) else |e| return miss();
+        if api != 0 {
+            try self.ids.insert(key(owner, api), id as u64) else |e| { self.undo(record); return miss(); };
+        }
+        if ordinal != 0 {
+            try self.ordinals.insert(key(owner, ordinal), id as u64) else |e| { self.undo(record); return miss(); };
+        }
+        if self.targets.get(target) == None {
+            try self.targets.insert(target, id as u64) else |e| { self.undo(record); return miss(); };
+        }
+        if name.len() != 0 {
+            let pos = self.position(owner, name);
+            var j = self.names.len();
+            try self.names.push(i) else |e| { self.undo(record); return miss(); };
+            while j > pos { let prev = self.names.as_slice()[j - 1]; self.names.as_mut_slice()[j] = prev; j -= 1; }
+            self.names.as_mut_slice()[pos] = i;
+        }
+        return record;
+    }
+    fn undo(inout self, r: WrcThunk) can(Alloc) {
+        if self.targets.get(r.target) == Some(r.slot as u64) { let _ = self.targets.remove(r.target); }
+        let _ = self.ids.remove(key(r.dll, r.api));
+        let _ = self.ordinals.remove(key(r.dll, r.ordinal));
+        if let Some(entry) = self.slots.pop() { (move entry).dispose(); }
+    }
+}

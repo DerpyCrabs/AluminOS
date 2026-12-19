@@ -1,0 +1,303 @@
+import wire.{ get, put, clear, copy };
+import std.core.text.{ slice_find_byte, slice_eq };
+
+@repr(C)
+pub struct LrcExec {
+    pub top: u64, pub machine: u32 = 62, pub phdr: u64 = 0, pub phent: u64 = 56, pub phnum: u64 = 0,
+    pub entry: u64 = 0, pub interp_base: u64 = 0, pub vdso: u64 = 0, pub hwcap: u64 = 0,
+    pub uid: u32 = 1000, pub euid: u32 = 1000, pub gid: u32 = 1000, pub egid: u32 = 1000, pub secure: u32 = 0,
+}
+
+// Both lists are concatenated C strings. Empty arguments are significant.
+fn count_strings(s: Slice[u8]) -> Result[usize, i64] {
+    if s.len() > 2097152 { return Err(-7); }
+    var start = 0usize;
+    var n = 0usize;
+    for i in 0usize..s.len() {
+        if i - start >= 131072 { return Err(-7); }
+        if s[i] == 0 { n += 1; start = i + 1; }
+    }
+    if start != s.len() { return Err(-22); }
+    return Ok(n);
+}
+fn pointers(out: MutSlice[u8], pos: usize, s: Slice[u8], va: u64) {
+    var p = pos;
+    for i in 0usize..s.len() {
+        if i == 0 || s[i - 1] == 0 { put(out, p, va + (i as u64), 8); p += 8; }
+    }
+}
+pub linear struct Frame { sp: u64, first: u64, rand: u64, exe: u64, argc: usize, envc: usize }
+fn measure(s: LrcExec, argv: Slice[u8], envp: Slice[u8], name: Slice[u8]) -> Result[Frame, i64] {
+    if s.machine != 62 && s.machine != 183 { return Err(-8); }
+    if name.len() >= 131072 { return Err(-7); }
+    if let Some(i) = slice_find_byte(name, 0) { return Err(-22); }
+    let argc = try count_strings(argv);
+    let envc = try count_strings(envp);
+    let top = s.top & ~15u64;
+    let tail = name.len() + (if s.machine == 62 { 8usize } else { 9usize });
+    let args = argv.len() + envp.len();
+    let table = ((argc + envc + 41) * 8) as u64;
+    if args + tail + (table as usize) > 2097152 { return Err(-7); }
+    if top < (args + tail + 16) as u64 { return Err(-75); }
+    let exe = top - (tail as u64);
+    let first = exe - (args as u64);
+    let rand = (first & ~15u64) - 16;
+    if rand < table { return Err(-75); }
+    return Ok(Frame { sp: (rand - table) & ~15u64, first: first, rand: rand, exe: exe, argc: argc, envc: envc });
+}
+
+// An empty destination queries the byte count. layout receives SP, auxv offset,
+// auxv length and envp offset. No partial frame is published on error.
+@export("C")
+pub fn lrc_stack(s: LrcExec, argv: Slice[u8], envp: Slice[u8], name: Slice[u8], random: Slice[u8], out: MutSlice[u8], layout: MutSlice[u64]) -> i64 {
+    if layout.len() < 4 || random.len() != 16 { return -22; }
+    let frame = try measure(s, argv, envp, name) else |e| return e;
+    let Frame { sp, first, rand, exe, argc, envc } = move frame;
+    let size = ((s.top & ~15u64) - sp) as usize;
+    let env = (argc + 2) * 8;
+    let pos = (argc + envc + 3) * 8;
+    if out.len() != 0 && !clear(out, size) { return -12; }
+    layout[0] = sp; layout[1] = pos as u64; layout[2] = 304; layout[3] = env as u64;
+    if out.len() == 0 { return size as i64; }
+    put(out, 0, argc as u64, 8);
+    pointers(out, 8, argv, first);
+    pointers(out, env, envp, first + (argv.len() as u64));
+    let platform = exe + (name.len() as u64) + 1;
+    let secure = if s.secure != 0 || s.uid != s.euid || s.gid != s.egid { 1u64 } else { 0u64 };
+    let aux = [33u64, s.vdso, 3u64, s.phdr, 4u64, s.phent, 5u64, s.phnum, 6u64, 4096u64, 7u64, s.interp_base, 8u64, 0u64, 9u64, s.entry,
+        11u64, s.uid as u64, 12u64, s.euid as u64, 13u64, s.gid as u64, 14u64, s.egid as u64, 15u64, platform, 16u64, s.hwcap,
+        17u64, 100u64, 23u64, secure, 25u64, rand, 31u64, exe];
+    for i in 0usize..36usize { put(out, pos + i * 8, aux[i], 8); }
+    copy(out, (rand - sp) as usize, random);
+    copy(out, (first - sp) as usize, argv);
+    copy(out, (first - sp) as usize + argv.len(), envp);
+    copy(out, (exe - sp) as usize, name);
+    copy(out, (platform - sp) as usize, if s.machine == 62 { "x86_64" } else { "aarch64" });
+    return size as i64;
+}
+
+const EINVAL: i64 = -22;
+const EFAULT: i64 = -14;
+fn device(out: MutSlice[u8], pos: usize, dev: u64) {
+    put(out, pos, ((dev >> 8) & 4095) | ((dev >> 32) & 0xfffff000), 4);
+    put(out, pos + 4, (dev & 255) | ((dev >> 12) & 0xffffff00), 4);
+}
+@repr(C)
+pub struct LrcStat {
+    pub dev: u64 = 2, pub ino: u64 = 1, pub links: u64 = 1, pub mode: u32 = 0x21b6,
+    pub uid: u32 = 1000, pub gid: u32 = 1000, pub rdev: u64 = 0, pub size: i64 = 0,
+    pub blksize: u64 = 4096, pub blocks: i64 = 0,
+    pub atime: i64 = 0, pub ansec: u32 = 0, pub mtime: i64 = 0, pub mnsec: u32 = 0,
+    pub ctime: i64 = 0, pub cnsec: u32 = 0,
+}
+fn timestamp(out: MutSlice[u8], pos: usize, sec: i64, ns: u32) {
+    put(out, pos, sec as u64, 8); put(out, pos + 8, ns as u64, 4);
+}
+// Layout 0 is x86_64, 1 is aarch64 and 2 is statx on both.
+fn pack(st: LrcStat, layout: u32, out: MutSlice[u8]) -> i64 {
+    if layout > 2 { return EINVAL; }
+    let n = if layout == 0 { 144usize } else if layout == 1 { 128usize } else { 256usize };
+    if out.len() < n { return EFAULT; }
+    for i in 0usize..n { out[i] = 0; }
+    if layout == 2 {
+        put(out, 0, 0x7ff, 4); put(out, 4, st.blksize, 4);
+        put(out, 16, st.links, 4); put(out, 20, st.uid as u64, 4); put(out, 24, st.gid as u64, 4);
+        put(out, 28, st.mode as u64, 2); put(out, 32, st.ino, 8);
+        if st.size > 0 { put(out, 40, st.size as u64, 8); }
+        if st.blocks > 0 { put(out, 48, st.blocks as u64, 8); }
+        timestamp(out, 64, st.atime, st.ansec); timestamp(out, 80, st.ctime, st.cnsec);
+        timestamp(out, 96, st.ctime, st.cnsec); timestamp(out, 112, st.mtime, st.mnsec);
+        device(out, 128, st.rdev); device(out, 136, st.dev);
+        put(out, 144, 1, 8);
+        return 0;
+    }
+    put(out, 0, st.dev, 8); put(out, 8, st.ino, 8);
+    if layout == 0 {
+        put(out, 16, st.links, 8); put(out, 24, st.mode as u64, 4);
+        put(out, 28, st.uid as u64, 4); put(out, 32, st.gid as u64, 4);
+        put(out, 40, st.rdev, 8); put(out, 56, st.blksize, 8);
+    } else {
+        put(out, 16, st.mode as u64, 4); put(out, 20, st.links, 4);
+        put(out, 24, st.uid as u64, 4); put(out, 28, st.gid as u64, 4);
+        put(out, 32, st.rdev, 8); put(out, 56, st.blksize, 4);
+    }
+    put(out, 48, st.size as u64, 8); put(out, 64, st.blocks as u64, 8);
+    timestamp(out, 72, st.atime, st.ansec); timestamp(out, 88, st.mtime, st.mnsec);
+    timestamp(out, 104, st.ctime, st.cnsec);
+    return 0;
+}
+
+pub const TMPFS_DEV: u64 = 0x20;
+pub const TMPFS_MAGIC: u64 = 0x01021994;
+pub const PROC_MAGIC: u64 = 0x9fa0;
+pub const EXT4_MAGIC: u64 = 0xef53;
+
+// Both 64-bit ABIs use eleven words followed by four spare words.
+// Capacity figures describe the guest volume, with no storage charged to proc.
+@export("C")
+pub fn lrc_statfs(magic: u64, out: MutSlice[u8]) -> i64 {
+    if out.len() < 120 { return EFAULT; }
+    for i in 0usize..120usize { out[i] = 0; }
+    put(out, 0, magic, 8);
+    put(out, 8, 4096, 8);
+    if magic != PROC_MAGIC {
+        let blocks = if magic == TMPFS_MAGIC { 4096000u64 } else { 33554432u64 };
+        let free = blocks * 3 / 4;
+        put(out, 16, blocks, 8);
+        put(out, 24, free, 8);
+        put(out, 32, free, 8);
+        put(out, 40, blocks, 8);
+        put(out, 48, blocks * 15 / 16, 8);
+    }
+    put(out, 56, magic, 8);
+    put(out, 64, 255, 8);
+    put(out, 72, 4096, 8);
+    // ST_VALID, plus NOSUID/NODEV for tmpfs and NOEXEC for proc.
+    let flags = if magic == PROC_MAGIC { 0x2eu64 } else if magic == TMPFS_MAGIC { 0x26u64 } else { 0x20u64 };
+    put(out, 80, flags, 8);
+    return 0;
+}
+@export("C")
+pub fn lrc_stat(machine: u32, st: LrcStat, out: MutSlice[u8]) -> i64 {
+    if machine != 62 && machine != 183 { return -22; }
+    if machine == 183 && (st.links > 0xffffffff || st.blksize > 0x7fffffff) { return -75; }
+    return pack(st, if machine == 62 { 0 } else { 1 }, out);
+}
+@export("C")
+pub fn lrc_statx(st: LrcStat, out: MutSlice[u8]) -> i64 {
+    if st.links > 0xffffffff || st.blksize > 0xffffffff { return -75; }
+    return pack(st, 2, out);
+}
+@export("C")
+pub fn lrc_uname(machine: u32, out: MutSlice[u8]) -> i64 {
+    if machine != 62 && machine != 183 { return -22; }
+    if !clear(out, 390) { return -14; }
+    copy(out, 0, "Linux"); copy(out, 65, "aluminos"); copy(out, 130, "6.12.0-aluminos");
+    copy(out, 195, "#1 SMP PREEMPT_DYNAMIC AluminOS");
+    copy(out, 260, if machine == 62 { "x86_64" } else { "aarch64" }); copy(out, 325, "(none)");
+    return 0;
+}
+@export("C")
+pub fn lrc_sysinfo(uptime: u64, loads: Slice[u64], total: u64, free_bytes: u64, procs: u32, out: MutSlice[u8]) -> i64 {
+    if loads.len() < 3 || free_bytes > total { return -22; }
+    if !clear(out, 112) { return -14; }
+    put(out, 0, uptime, 8);
+    for i in 0usize..3usize { put(out, 8 + i * 8, loads[i], 8); }
+    put(out, 32, total, 8); put(out, 40, free_bytes, 8);
+    put(out, 80, min(procs, 65535u32) as u64, 2); put(out, 104, 1, 4); return 0;
+}
+fn timestamp_ns(out: MutSlice[u8], pos: usize, ns: u64, micro: bool) {
+    put(out, pos, ns / 1000000000, 8);
+    let rem = ns % 1000000000;
+    put(out, pos + 8, if micro { rem / 1000 } else { rem }, 8);
+}
+@export("C")
+pub fn lrc_time(ns: u64, micro: bool, out: MutSlice[u8]) -> i64 {
+    if out.len() < 16 { return -14; }
+    timestamp_ns(out, 0, ns, micro); return 0;
+}
+@export("C")
+pub fn lrc_timeout(src: Slice[u8], micro: bool, out: MutSlice[u64]) -> i64 {
+    if src.len() < 16 || out.len() == 0 { return -14; }
+    let sec = get(src, 0, 8);
+    let part = get(src, 8, 8);
+    let factor = if micro { 1000u64 } else { 1u64 };
+    if sec > i64.MAX as u64 || part >= 1000000000 / factor { return -22; }
+    if sec > (u64.MAX - part * factor) / 1000000000 { return -75; }
+    out[0] = sec * 1000000000 + part * factor; return 0;
+}
+@export("C")
+pub fn lrc_rusage(user_ns: u64, sys_ns: u64, counters: Slice[u64], out: MutSlice[u8]) -> i64 {
+    if counters.len() > 14 { return -22; }
+    if !clear(out, 144) { return -14; }
+    timestamp_ns(out, 0, user_ns, true); timestamp_ns(out, 16, sys_ns, true);
+    for i in 0usize..counters.len() { put(out, 32 + i * 8, counters[i], 8); }
+    return 0;
+}
+@export("C")
+pub fn lrc_termios(iflag: u32, oflag: u32, cflag: u32, lflag: u32, line: u8, cc: Slice[u8], out: MutSlice[u8]) -> i64 {
+    if cc.len() > 19 { return -22; }
+    if !clear(out, 36) { return -14; }
+    put(out, 0, iflag as u64, 4); put(out, 4, oflag as u64, 4);
+    put(out, 8, cflag as u64, 4); put(out, 12, lflag as u64, 4);
+    out[16] = line; copy(out, 17, cc); return 0;
+}
+@export("C")
+pub fn lrc_winsize(rows: u16, cols: u16, x: u16, y: u16, out: MutSlice[u8]) -> i64 {
+    if out.len() < 8 { return -14; }
+    put(out, 0, rows as u64, 2); put(out, 2, cols as u64, 2);
+    put(out, 4, x as u64, 2); put(out, 6, y as u64, 2); return 0;
+}
+
+// Launch receives extra arguments without argv[0]. execve already supplies
+// argv[0] unless its vector is empty.
+@export("C")
+pub fn lrc_argv(exe: Slice[u8], args: Slice[u8], launch: bool, out: MutSlice[u8]) -> i64 {
+    let count = try count_strings(args) else |e| return e;
+    if exe.len() == 0 || exe.len() >= 131072 { return -22; }
+    if let Some(i) = slice_find_byte(exe, 0) { return -22; }
+    let prefix = if launch || count == 0 { exe.len() + 1 } else { 0usize };
+    let n = prefix + args.len();
+    if n > 2097152 { return -7; }
+    if out.len() == 0 { return n as i64; }
+    if out.len() < n { return -12; }
+    if prefix != 0 { copy(out, 0, exe); out[exe.len()] = 0; }
+    copy(out, prefix, args); return n as i64;
+}
+fn env_index(current: Slice[u8], entry: Slice[u8]) -> usize {
+    let k = match slice_find_byte(entry, '=') { Some(v) => v, None => return current.len() };
+    var p = 0usize;
+    while p < current.len() {
+        let n = match slice_find_byte(current[p..], 0) { Some(v) => v, None => return current.len() };
+        if n > k && slice_eq(current[p..p + k + 1], entry[..k + 1]) { return p; }
+        p += n + 1;
+    }
+    return current.len();
+}
+// A destination sized for defaults plus all overrides always suffices.
+// Return the final packed length, keeping the first occurrence of each key in place.
+@export("C")
+pub fn lrc_launch_env(extra: Slice[u8], out: MutSlice[u8]) -> i64 {
+    let defaults = "PATH=/native/linux/bin:/usr/bin:/bin\0HOME=/native/linux/home\0TMPDIR=/native/linux/tmp\0TERM=xterm-256color\0LANG=C.UTF-8\0LC_ALL=C.UTF-8\0LD_LIBRARY_PATH=/native/linux/usr/lib:/native/linux/lib64\0GIT_PAGER=cat\0PAGER=cat\0";
+    let count = try count_strings(extra) else |e| return e;
+    if count > 4096 { return -7; }
+    let max_size = defaults.len() + extra.len();
+    if out.len() == 0 { return max_size as i64; }
+    if out.len() < max_size { return -12; }
+    copy(out, 0, defaults);
+    var used = defaults.len();
+    var start = 0usize;
+    for i in 0usize..extra.len() {
+        if extra[i] != 0 { continue; }
+        let entry = extra[start..i + 1];
+        let p = env_index(out[..used], entry);
+        let old = match slice_find_byte(out[p..used], 0) { Some(v) => v + 1, None => 0usize };
+        if old < entry.len() {
+            var j = used;
+            while j > p + old { j -= 1; out[j + entry.len() - old] = out[j]; }
+        } else if old > entry.len() {
+            for j in (p + old)..used { out[j - old + entry.len()] = out[j]; }
+        }
+        copy(out, p, entry);
+        used = used - old + entry.len(); start = i + 1;
+    }
+    return used as i64;
+}
+@export("C")
+pub fn lrc_sigaction(handler: u64, flags: u64, restorer: u64, mask: u64, out: MutSlice[u8]) -> i64 {
+    if out.len() < 32 { return -14; }
+    put(out, 0, handler, 8); put(out, 8, flags, 8); put(out, 16, restorer, 8); put(out, 24, mask, 8); return 0;
+}
+@export("C")
+pub fn lrc_siginfo(sig: u32, code: i32, pid: u32, uid: u32, status: i32, user_ticks: u64, sys_ticks: u64, out: MutSlice[u8]) -> i64 {
+    if sig > 64 { return -22; }
+    if !clear(out, 128) { return -14; }
+    put(out, 0, sig as u64, 4); put(out, 8, code as u64, 4); put(out, 16, pid as u64, 4); put(out, 20, uid as u64, 4);
+    if sig == 17 { put(out, 24, status as u64, 4); put(out, 32, user_ticks, 8); put(out, 40, sys_ticks, 8); }
+    return 0;
+}
+@export("C")
+pub fn lrc_sigaltstack(addr: u64, flags: u32, size: u64, out: MutSlice[u8]) -> i64 {
+    if !clear(out, 24) { return -14; }
+    put(out, 0, addr, 8); put(out, 8, flags as u64, 4); put(out, 16, size, 8); return 0;
+}

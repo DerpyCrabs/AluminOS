@@ -1,0 +1,604 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+
+pub const OK: u32 = 0u32;
+pub const BUSY: u32 = 1u32;
+pub const DEVICE: u32 = 2u32;
+pub const INVALID: u32 = 3u32;
+pub const EMPTY: u32 = 4u32;
+
+@repr(C)
+pub struct AmFrame { pub left: i16 = 0i16, pub right: i16 = 0i16 }
+@repr(C)
+pub struct AmPcm { pub frames: [AmFrame; 1024] }
+@repr(C)
+pub struct AmClock {
+    pub status: u32 = OK, pub playing: bool = false, pub writable: bool = false,
+    pub completed: u64 = 0u64, pub submitted: u64 = 0u64, pub writable_frames: usize = 0usize,
+}
+@repr(C)
+pub struct AmBusStats {
+    pub status: u32 = OK, pub channels: usize = 0usize, pub capacity: usize = 0usize, pub frames: usize = 0usize,
+    pub next_token: u64 = 0u64, pub idle: bool = true, pub playing: bool = false,
+    pub pending: u64 = 0u64, pub queued: usize = 0usize,
+}
+@repr(C)
+pub struct AmWriteResult { pub status: u32, pub accepted: usize = 0usize }
+@repr(C)
+pub struct AmStageResult {
+    pub status: u32, pub receipt: u64 = 0u64, pub frames: usize = 0usize, pub nonzero_samples: usize = 0usize,
+}
+
+pub linear struct ChannelHandle { owner: u64, token: u64 }
+enum Lease { Free, Open(ChannelHandle) }
+
+struct Client {
+    playing: bool = false, epoch: u64 = 0u64, submitted: u64 = 0u64, completed: u64 = 0u64,
+    gain: u8 = 100u8, muted: bool = false, head: usize = 0usize, used: usize = 0usize,
+}
+
+struct Span { token: u64 = 0u64, epoch: u64 = 0u64, count: usize = 0usize }
+pub linear struct PeriodReceipt { id: u64, spans: [Span; 8] }
+
+// A zero ticket marks a vacant receipt. Only the stage pins unread frames.
+linear struct Bus {
+    channels: usize = 0usize, capacity: usize = 0usize, frames: usize = 0usize,
+    next_token: u64 = 0u64, serial: u64 = 0u64,
+    leases: [Lease; 8], clients: [Client; 8], stage: PeriodReceipt, slots: [PeriodReceipt; 4],
+    ring: [AmFrame; 32768], output: [AmFrame; 1024],
+    rendered: bool = false, master: u8 = 0u8, nonzero: usize = 0usize,
+}
+
+static BUSES: [StaticIrqLinearOrderedMutex[Bus, 2]; 4] = [
+    StaticIrqLinearOrderedMutex::[Bus, 2].new(Bus {
+        leases: [Lease.Free; 8], clients: [Client { gain: 0u8, ..default }; 8],
+        stage: PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] }, slots: [
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+    ],
+        ring: [AmFrame { ..default }; 32768], output: [AmFrame { ..default }; 1024], ..default
+    }),
+    StaticIrqLinearOrderedMutex::[Bus, 2].new(Bus {
+        leases: [Lease.Free; 8], clients: [Client { gain: 0u8, ..default }; 8],
+        stage: PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] }, slots: [
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+    ],
+        ring: [AmFrame { ..default }; 32768], output: [AmFrame { ..default }; 1024], ..default
+    }),
+    StaticIrqLinearOrderedMutex::[Bus, 2].new(Bus {
+        leases: [Lease.Free; 8], clients: [Client { gain: 0u8, ..default }; 8],
+        stage: PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] }, slots: [
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+    ],
+        ring: [AmFrame { ..default }; 32768], output: [AmFrame { ..default }; 1024], ..default
+    }),
+    StaticIrqLinearOrderedMutex::[Bus, 2].new(Bus {
+        leases: [Lease.Free; 8], clients: [Client { gain: 0u8, ..default }; 8],
+        stage: PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] }, slots: [
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+        PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] },
+    ],
+        ring: [AmFrame { ..default }; 32768], output: [AmFrame { ..default }; 1024], ..default
+    }),
+];
+
+@max_stack(4096)
+fn stats(b: Bus) -> AmBusStats
+ensures(result.pending == b.stage.id && result.next_token == b.next_token && result.queued <= 4usize) {
+    var s = AmBusStats { channels: b.channels, capacity: b.capacity, frames: b.frames, next_token: b.next_token, ..default };
+    for i in 0usize..8usize {
+        if let Lease.Open(_) = b.leases[i] { s.idle = false; }
+        if b.clients[i].playing { s.playing = true; }
+    }
+    s.pending = b.stage.id;
+    var k = 0usize;
+    while k < 4usize
+    invariant(k <= 4usize && s.queued <= k)
+    decreases(4usize - k) {
+        if b.slots[k].id != 0u64 { s.queued += 1usize; }
+        k += 1usize;
+    }
+    return s;
+}
+
+@max_stack(4096)
+pub fn bus_stats(bus: usize) -> AmBusStats can(LockLevel <= 2) {
+    if bus >= 4usize { return AmBusStats { status: DEVICE, ..default }; }
+    return BUSES[bus].with::[AmBusStats](|inout b| stats(b));
+}
+
+@max_stack(4096)
+pub fn configure(bus: usize, channels: usize, capacity: usize, frames: usize) -> u32 can(LockLevel <= 2) {
+    if bus >= 4usize || channels == 0usize || channels > 8usize || capacity == 0usize || capacity > 4096usize ||
+    (capacity & (capacity - 1usize)) != 0usize || frames == 0usize || frames > 1024usize || frames > capacity { return INVALID; }
+    return BUSES[bus].with::[u32](|inout b| {
+            let s = stats(b);
+            if !s.idle || s.pending != 0u64 || s.queued != 0usize { return BUSY; }
+            if b.next_token == 0u64 { b.next_token = 1u64; }
+            b.channels = channels;
+            b.capacity = capacity;
+            b.frames = frames;
+            return OK;
+        });
+}
+
+@max_stack(4096)
+fn lookup(b: Bus, owner: u64, token: u64) -> usize
+ensures(result <= 8usize)
+ensures(result == 8usize || (owner != 0u64 && token != 0u64 && result < b.channels)) {
+    if token == 0u64 || owner == 0u64 { return 8usize; }
+    for i in 0usize..8usize {
+        if i >= b.channels { break; }
+        if let Lease.Open(h) = b.leases[i] {
+            if h.token == token && h.owner == owner { return i; }
+        }
+    }
+    return 8usize;
+}
+
+@max_stack(4096)
+pub fn open_channel(bus: usize, owner: u64) -> u64 can(LockLevel <= 2) {
+    if bus >= 4usize { return 0u64; }
+    return BUSES[bus].with::[u64](|inout b| open(inout b, owner));
+}
+
+@max_stack(4096)
+fn open(inout b: Bus, owner: u64) -> u64
+ensures(result == 0u64 || (owner != 0u64 && result < u64.MAX && b.next_token == result + 1u64)) {
+    let token = b.next_token;
+    if owner == 0u64 || token == 0u64 || token == u64.MAX { return 0u64; }
+    for i in 0usize..8usize {
+        if i >= b.channels { break; }
+        let slot = inout b.leases[i];
+        match move slot {
+            Lease.Open(h) => { slot = Lease.Open(move h); },
+            Lease.Free => {
+                slot = Lease.Open(ChannelHandle { owner: owner, token: token });
+                b.next_token = token + 1u64;
+                b.clients[i] = Client { ..default };
+                return token;
+            },
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+pub fn begin(bus: usize, owner: u64, token: u64) -> u32 can(LockLevel <= 2) {
+    if bus >= 4usize { return DEVICE; }
+    return BUSES[bus].with::[u32](|inout b| {
+            let i = lookup(b, owner, token);
+            if i >= 8usize { return DEVICE; }
+            let c = b.clients[i];
+            if c.playing { return OK; }
+            if c.epoch == u64.MAX { return DEVICE; }
+            b.clients[i] = restart(c);
+            return OK;
+        });
+}
+
+@max_stack(4096)
+fn restart(c: Client) -> Client
+requires(!c.playing && c.epoch < u64.MAX)
+ensures(result.playing && result.epoch == c.epoch + 1u64 && result.completed == 0u64 && result.submitted == 0u64)
+ensures(result.used == c.used && result.gain == c.gain && result.muted == c.muted) {
+    var started = c;
+    started.epoch += 1u64;
+    started.submitted = 0u64;
+    started.completed = 0u64;
+    started.playing = true;
+    return started;
+}
+
+@max_stack(4096)
+fn cancel(inout slot: PeriodReceipt)
+ensures(slot.id == 0u64) {
+    let PeriodReceipt { id: _, spans: _ } = move slot;
+    slot = PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] };
+}
+
+// Stopping a producer invalidates the entire unsubmitted mix.
+@max_stack(4096)
+pub fn stop(bus: usize, owner: u64, token: u64, close: bool) -> u32 can(LockLevel <= 2) {
+    if bus >= 4usize { return DEVICE; }
+    return BUSES[bus].with::[u32](|inout b| discard_input(inout b, owner, token, close));
+}
+
+@max_stack(4096)
+fn discard_input(inout b: Bus, owner: u64, token: u64, close: bool) -> u32
+ensures(result != OK || (b.stage.id == 0u64 && owner != 0u64 && token != 0u64)) {
+    let i = lookup(b, owner, token);
+    if i >= 8usize { return DEVICE; }
+    cancel(inout b.stage);
+    b.clients[i].playing = false;
+    b.clients[i].used = 0usize;
+    b.clients[i].head = 0usize;
+    if close {
+        let slot = inout b.leases[i];
+        match move slot {
+            Lease.Free => { slot = Lease.Free; return DEVICE; },
+            Lease.Open(h) => {
+                let ChannelHandle { owner: _, token: _ } = move h;
+                slot = Lease.Free;
+            },
+        }
+        b.clients[i] = Client { ..default };
+    }
+    return OK;
+}
+
+@max_stack(4096)
+pub fn set_channel_level(bus: usize, owner: u64, token: u64, gain: Option[u8], muted: Option[bool]) -> u32 can(LockLevel <= 2) {
+    if bus >= 4usize { return DEVICE; }
+    return BUSES[bus].with::[u32](|inout b| {
+            let i = lookup(b, owner, token);
+            if i >= 8usize { return DEVICE; }
+            if let Some(g) = gain {
+                var level = g;
+                if level > 100u8 { level = 100u8; }
+                if b.clients[i].gain != level { b.rendered = false; }
+                b.clients[i].gain = level;
+            }
+            if let Some(m) = muted {
+                if b.clients[i].muted != m { b.rendered = false; }
+                b.clients[i].muted = m;
+            }
+            return OK;
+        });
+}
+
+@max_stack(4096)
+fn clock_of(c: Client, capacity: usize, frames: usize) -> AmClock
+requires(c.used <= capacity)
+ensures(result.writable_frames == capacity - c.used)
+ensures(result.writable == (c.playing && capacity - c.used >= frames))
+ensures(result.completed == c.completed && result.submitted == c.submitted && result.playing == c.playing) {
+    let room = capacity - c.used;
+    return AmClock { playing: c.playing, writable: c.playing && room >= frames, completed: c.completed,
+        submitted: c.submitted, writable_frames: room, ..default };
+}
+
+@max_stack(4096)
+pub fn clock(bus: usize, owner: u64, token: u64) -> AmClock can(LockLevel <= 2) {
+    if bus >= 4usize { return AmClock { status: DEVICE, ..default }; }
+    return BUSES[bus].with::[AmClock](|inout b| {
+            let i = lookup(b, owner, token);
+            if i >= 8usize || b.clients[i].used > b.capacity { return AmClock { status: DEVICE, ..default }; }
+            return clock_of(b.clients[i], b.capacity, b.frames);
+        });
+}
+
+@max_stack(4096)
+fn advance(head: usize, count: usize, cap: usize) -> usize
+requires(head < cap && count <= cap)
+ensures(result < cap)
+ensures(count < cap - head || result == count - (cap - head))
+ensures(count >= cap - head || result == head + count) {
+    let tail = cap - head;
+    if count >= tail { return count - tail; }
+    return head + count;
+}
+
+@max_stack(4096)
+fn prefix(readable: usize, frames: usize) -> usize
+ensures(result <= frames && result <= readable)
+ensures(result == frames || result == readable) {
+    if readable < frames { return readable; }
+    return frames;
+}
+
+@max_stack(4096)
+fn publish(c: Client, count: usize, cap: usize) -> Client
+requires(c.used <= cap && count <= cap - c.used && (count as u64) <= u64.MAX - c.submitted)
+ensures(result.used == c.used + count && result.used <= cap && result.head == c.head)
+ensures(result.submitted == c.submitted + (count as u64) && result.completed == c.completed) {
+    var next = c;
+    next.used += count;
+    next.submitted += count as u64;
+    return next;
+}
+
+@max_stack(4096)
+fn write(inout b: Bus, i: usize, pcm: AmPcm, count: usize, whole: bool) -> AmWriteResult
+requires(i < 8usize)
+ensures(result.accepted <= count && (result.status == OK || result.accepted == 0usize))
+ensures(!whole || result.status != OK || result.accepted == count) {
+    let c = b.clients[i];
+    let cap = b.capacity;
+    if !c.playing || c.head >= cap || c.used > cap || cap > 4096usize { return AmWriteResult { status: DEVICE, ..default }; }
+    if count > 1024usize || (whole && count != b.frames) { return AmWriteResult { status: INVALID, ..default }; }
+    let n = prefix(cap - c.used, count);
+    if whole && n < count { return AmWriteResult { status: BUSY, ..default }; }
+    if (n as u64) > u64.MAX - c.submitted { return AmWriteResult { status: DEVICE, ..default }; }
+    let tail = advance(c.head, c.used, cap);
+    for j in 0usize..n {
+        b.ring[i * 4096usize + advance(tail, j, cap)] = pcm.frames[j];
+    }
+    b.clients[i] = publish(c, n, cap);
+    return AmWriteResult { status: OK, accepted: n };
+}
+
+@max_stack(4096)
+pub fn write_frames(bus: usize, owner: u64, token: u64, pcm: AmPcm, count: usize, whole: bool) -> AmWriteResult can(LockLevel <= 2) {
+    if bus >= 4usize { return AmWriteResult { status: DEVICE, ..default }; }
+    return BUSES[bus].with::[AmWriteResult](|inout b| {
+            let i = lookup(b, owner, token);
+            if i >= 8usize { return AmWriteResult { status: DEVICE, ..default }; }
+            return write(inout b, i, pcm, count, whole);
+        });
+}
+
+@max_stack(4096)
+fn clamp(scaled: i64) -> i16
+ensures(scaled <= 32767i64 || result == 32767i16)
+ensures(scaled >= -32768i64 || result == i16.MIN)
+ensures(scaled < -32768i64 || scaled > 32767i64 || (result as i64) == scaled) {
+    if scaled > 32767i64 { return 32767i16; }
+    if scaled < -32768i64 { return i16.MIN; }
+    return scaled as i16;
+}
+
+@max_stack(4096)
+fn scale(sample: i32, gain: u8) -> i16
+ensures((result as i32) >= -32768i32 && (result as i32) <= 32767i32) {
+    var g = gain;
+    if g > 100u8 { g = 100u8; }
+    return clamp((sample as i64) * (g as i64) / 100i64);
+}
+
+@max_stack(4096)
+pub fn output_frame(left: i32, right: i32, master: u8) -> AmFrame
+ensures((result.left as i32) >= -32768i32 && (result.left as i32) <= 32767i32)
+ensures((result.right as i32) >= -32768i32 && (result.right as i32) <= 32767i32) {
+    return AmFrame { left: scale(left, master), right: scale(right, master) };
+}
+
+@max_stack(4096)
+fn channel_sample(sample: i16, gain: u8) -> i32
+ensures(result >= -32768i32 && result <= 32767i32) {
+    var g = gain;
+    if g > 100u8 { g = 100u8; }
+    return (sample as i32) * (g as i32) / 100i32;
+}
+
+@max_stack(4096)
+fn mixed(b: Bus, j: usize, master: u8) -> AmFrame
+ensures(master != 0u8 || (result.left == 0i16 && result.right == 0i16)) {
+    if master == 0u8 { return AmFrame { ..default }; }
+    var left = 0i32;
+    var right = 0i32;
+    let cap = b.capacity;
+    var i = 0usize;
+    while i < 8usize
+    invariant(i <= 8usize)
+    invariant(left >= -32768i32 * (i as i32) && left <= 32767i32 * (i as i32))
+    invariant(right >= -32768i32 * (i as i32) && right <= 32767i32 * (i as i32))
+    decreases(8usize - i) {
+        let c = b.clients[i];
+        if j < b.stage.spans[i].count && !c.muted && c.head < cap && j < cap && cap <= 4096usize {
+            let sample = b.ring[i * 4096usize + advance(c.head, j, cap)];
+            left += channel_sample(sample.left, c.gain);
+            right += channel_sample(sample.right, c.gain);
+        }
+        i += 1usize;
+    }
+    return output_frame(left, right, master);
+}
+
+@max_stack(4096)
+fn install(inout stage: PeriodReceipt, id: u64, spans: [Span; 8])
+requires(stage.id == 0u64 && id != 0u64)
+ensures(stage.id == id) {
+    let PeriodReceipt { id: _, spans: _ } = move stage;
+    stage = PeriodReceipt { id: id, spans: spans };
+}
+
+// Retrying retains the ticket and the original source spans.
+@max_stack(4096)
+fn ticket(pending: u64, serial: u64, bus: usize) -> u64
+requires(bus < 4usize)
+ensures(pending == 0u64 || result == pending)
+ensures(pending != 0u64 || result == 0u64 || result > serial)
+ensures(pending != 0u64 || result == 0u64 || result == serial + 4u64 + (bus as u64)) {
+    if pending != 0u64 { return pending; }
+    if serial > u64.MAX - 7u64 { return 0u64; }
+    return serial + 4u64 + (bus as u64);
+}
+
+@max_stack(4096)
+fn snapshot(inout b: Bus, bus: usize) -> u32
+requires(bus < 4usize)
+ensures(result == OK || result == DEVICE || result == EMPTY || result == BUSY)
+ensures(result != OK || b.stage.id != 0u64) {
+    let pending = b.stage.id;
+    let id = ticket(pending, b.serial, bus);
+    if id == 0u64 { return DEVICE; }
+    if pending != 0u64 { return OK; }
+    var spans = [Span { ..default }; 8];
+    var any = false;
+    for i in 0usize..8usize {
+        if let Lease.Open(h) = b.leases[i] {
+            let c = b.clients[i];
+            let count = prefix(c.used, b.frames);
+            spans[i] = Span { token: h.token, epoch: c.epoch, count: count };
+            if count > 0usize { any = true; }
+        }
+    }
+    if !any { return EMPTY; }
+    if stats(b).queued == 4usize { return BUSY; }
+    install(inout b.stage, id, spans);
+    b.serial = id - (bus as u64);
+    b.rendered = false;
+    return OK;
+}
+
+@max_stack(4096)
+fn render(inout b: Bus, master: u8, inout pcm: AmPcm) -> AmStageResult
+ensures(result.status != OK || (result.receipt != 0u64 && result.receipt == b.stage.id &&
+    result.frames == b.frames && result.frames <= 1024usize && result.nonzero_samples <= result.frames * 2usize)) {
+    if b.frames > 1024usize { return AmStageResult { status: DEVICE, ..default }; }
+    if b.stage.id != 0u64 {
+        let redo = !b.rendered || b.master != master;
+        var nonzero = 0usize;
+        var j = 0usize;
+        while j < b.frames
+        invariant(j <= b.frames && b.frames <= 1024usize && nonzero <= 2usize * j)
+        decreases(1024usize - j) {
+            if redo {
+                let frame = mixed(b, j, master);
+                b.output[j] = frame;
+                if frame.left != 0i16 { nonzero += 1usize; }
+                if frame.right != 0i16 { nonzero += 1usize; }
+            }
+            pcm.frames[j] = b.output[j];
+            j += 1usize;
+        }
+        if redo {
+            b.nonzero = nonzero;
+            b.master = master;
+            b.rendered = true;
+        }
+        if b.nonzero > b.frames * 2usize { return AmStageResult { status: DEVICE, ..default }; }
+        return AmStageResult { status: OK, receipt: b.stage.id, frames: b.frames, nonzero_samples: b.nonzero };
+    }
+    return AmStageResult { status: DEVICE, ..default };
+}
+
+@max_stack(4096)
+pub fn stage_period(bus: usize, master: u8, inout pcm: AmPcm) -> AmStageResult can(LockLevel <= 2) {
+    if bus >= 4usize { return AmStageResult { status: DEVICE, ..default }; }
+    return BUSES[bus].with::[AmStageResult](|inout b| {
+            let status = snapshot(inout b, bus);
+            if status != OK { return AmStageResult { status: status, ..default }; }
+            return render(inout b, master, inout pcm);
+        });
+}
+
+@max_stack(4096)
+fn release(c: Client, count: usize, cap: usize) -> Client
+requires(c.head < cap && c.used <= cap && count <= c.used)
+ensures(result.used == c.used - count && result.used <= cap && result.head < cap)
+ensures(result.submitted == c.submitted && result.completed == c.completed) {
+    var next = c;
+    next.head = advance(c.head, count, cap);
+    next.used = c.used - count;
+    return next;
+}
+
+@max_stack(4096)
+fn credit(c: Client, token: u64, span: Span) -> u64
+ensures(result >= c.completed)
+ensures(result == c.completed || (c.playing && token == span.token && c.epoch == span.epoch &&
+    result == c.completed + (span.count as u64) && result <= c.submitted)) {
+    if !c.playing || token != span.token || c.epoch != span.epoch { return c.completed; }
+    if c.completed > c.submitted || (span.count as u64) > c.submitted - c.completed { return c.completed; }
+    return c.completed + (span.count as u64);
+}
+
+@max_stack(4096)
+fn find(b: Bus, id: u64) -> usize
+ensures(result <= 5usize && (id != 0u64 || result == 5usize))
+ensures((result == 4usize) == (id != 0u64 && b.stage.id == id)) {
+    if id == 0u64 { return 5usize; }
+    if b.stage.id == id { return 4usize; }
+    for k in 0usize..4usize {
+        if b.slots[k].id == id { return k; }
+    }
+    return 5usize;
+}
+
+@max_stack(4096)
+fn enqueue(inout stage: PeriodReceipt, inout target: PeriodReceipt, id: u64)
+requires(stage.id == id && target.id == 0u64 && id != 0u64)
+ensures(stage.id == 0u64 && target.id == id) {
+    let saved = move stage;
+    stage = move target;
+    target = move saved;
+}
+
+// Device acceptance frees the ring before the playback clock advances.
+@max_stack(4096)
+fn accept(inout b: Bus, id: u64) -> u32
+ensures(result != OK || (b.stage.id == 0u64 && id != 0u64)) {
+    if find(b, id) != 4usize { return DEVICE; }
+    for k in 0usize..4usize {
+        if b.slots[k].id == 0u64 {
+            let status = consume(inout b.clients, b.stage, b.capacity, b.frames);
+            if status != OK { return status; }
+            enqueue(inout b.stage, inout b.slots[k], id);
+            return OK;
+        }
+    }
+    return BUSY;
+}
+
+@max_stack(4096)
+fn consume(inout clients: [Client; 8], stage: PeriodReceipt, cap: usize, frames: usize) -> u32
+ensures(result == OK || result == DEVICE)
+ensures(result != OK || stage.id != 0u64) {
+    if stage.id == 0u64 { return DEVICE; }
+    var next = clients;
+    for i in 0usize..8usize {
+        let c = clients[i];
+        let n = stage.spans[i].count;
+        if c.head >= cap || c.used > cap || n > c.used || n > frames { return DEVICE; }
+        next[i] = release(c, n, cap);
+    }
+    clients = next;
+    return OK;
+}
+
+@max_stack(4096)
+pub fn commit_period(bus: usize, id: u64) -> u32 can(LockLevel <= 2) {
+    if bus >= 4usize { return DEVICE; }
+    return BUSES[bus].with::[u32](|inout b| {
+            return accept(inout b, id);
+        });
+}
+
+@max_stack(4096)
+pub fn finish(bus: usize, id: u64, completed: bool) -> u32 can(LockLevel <= 2) {
+    if bus >= 4usize { return DEVICE; }
+    return BUSES[bus].with::[u32](|inout b| finish_receipt(inout b, id, completed));
+}
+
+@max_stack(4096)
+fn finish_receipt(inout b: Bus, id: u64, completed: bool) -> u32
+ensures(result == OK || result == DEVICE)
+ensures(result != OK || (id != 0u64 && b.stage.id != id)) {
+    let k = find(b, id);
+    if k >= 5usize { return DEVICE; }
+    if k == 4usize {
+        if completed {
+            let status = consume(inout b.clients, b.stage, b.capacity, b.frames);
+            if status != OK { return status; }
+        }
+        return retire(inout b.clients, b.leases, inout b.stage, id, completed);
+    }
+    return retire(inout b.clients, b.leases, inout b.slots[k], id, completed);
+}
+
+@max_stack(4096)
+fn retire(inout clients: [Client; 8], leases: [Lease; 8], inout receipt: PeriodReceipt, id: u64, completed: bool) -> u32
+ensures(result != OK || (receipt.id == 0u64 && id != 0u64))
+ensures(result == OK || result == DEVICE) {
+    if id == 0u64 || receipt.id != id { return DEVICE; }
+    if completed {
+        for i in 0usize..8usize {
+            if let Lease.Open(h) = leases[i] {
+                clients[i].completed = credit(clients[i], h.token, receipt.spans[i]);
+            }
+        }
+    }
+    cancel(inout receipt);
+    return OK;
+}

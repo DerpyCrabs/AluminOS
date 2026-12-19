@@ -104,6 +104,13 @@ pub(super) fn pending(owner: usize) -> Option<(DeviceId, Mode, u64)> {
     })
 }
 
+pub(crate) fn camera_frame(token: u64) -> Option<(u16, u16, Vec<u8>)> {
+    session(token, |s| {
+        (s.mode.encoding == Encoding::Yuy2)
+            .then(|| (s.mode.width, s.mode.height, core::mem::take(&mut s.frame)))
+    }).flatten()
+}
+
 pub(super) fn active(token: u64) -> bool { session(token, |_| ()).is_some() }
 pub(super) fn publish(token: u64, frame: &mut Vec<u8>, stamp: u64) {
     session(token, |s| { core::mem::swap(frame, &mut s.frame); s.stamp = stamp; });

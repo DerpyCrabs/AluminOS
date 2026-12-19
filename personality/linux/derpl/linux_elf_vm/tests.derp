@@ -1,0 +1,312 @@
+import std.core.text.{ slice_eq };
+import c_abi.{ levm_elf, levm_relocate, levm_lookup, levm_stack, levm_resolve, levm_rewrite, levm_classify, levm_image_paths, levm_dirent, levm_dns_query, levm_dns_response, levm_open, levm_errno, levm_create, levm_reset, levm_destroy, levm_mmap, levm_munmap, levm_mprotect, levm_mremap, levm_count, levm_find, levm_area, levm_brk };
+import vm.{ LevmBounds, LevmArea };
+import buffers.{ LevmBuffer, LevmBytes, le16, le64 };
+import elf.{ LevmImage, LevmSegment, TRUNCATED, BAD_MAGIC, BAD_CLASS, BAD_ENDIAN, BAD_MACHINE, BAD_TYPE, BAD_TABLE, NO_LOAD, BAD_SEGMENT, BAD_INTERP, OVERFLOW };
+import stack.{ LevmStack };
+import path.{ LevmLink, LevmImages };
+import abi.{ LevmQuestion };
+import uapi.{ ESRCH, ENOENT, EACCES, ENOMEM, EINVAL, ERANGE, ELOOP, EEXIST, EOVERFLOW, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_FIXED_NOREPLACE };
+
+fn bytes(s: Slice[u8]) -> LevmBytes {
+    return LevmBytes { data: if s.len() == 0 { null_mut::[u8]() as *u8 } else { trust(RawPtr) { raw_ptr(s[0]) } }, len: s.len() };
+}
+fn output(s: MutSlice[u8]) -> LevmBuffer {
+    return LevmBuffer { data: trust(RawPtr) { raw_mut(inout s[0]) }, capacity: s.len(), len: 0 };
+}
+fn image() -> LevmImage {
+    return LevmImage { e_type: 0, machine: 0, phentsize: 0, phnum: 0, entry: 0, phoff: 0,
+        min_vaddr: 0, max_vaddr: 0, span: 0, phdr: 0, dynamic: 0, has_phdr: false, has_dynamic: false, stack_exec: false,
+        count: 0, interp_offset: 0, interp_len: 0, tls_offset: 0, tls_vaddr: 0, tls_filesz: 0, tls_memsz: 0, tls_align: 0, has_tls: false };
+}
+fn segment() -> LevmSegment {
+    return LevmSegment { vaddr: 0, map_start: 0, map_end: 0, file_offset: 0, file_size: 0, mem_size: 0, flags: 0, align: 0 };
+}
+fn pie() -> [u8; 384] {
+    var b = [0u8; 384];
+    b[0] = 127; b[1] = 'E'; b[2] = 'L'; b[3] = 'F'; b[4] = 2; b[5] = 1; b[6] = 1;
+    b[16] = 3; b[18] = 62; b[25] = 0x11; b[32] = 64; b[54] = 56; b[56] = 5;
+    b[64] = 1; b[68] = 5; b[81] = 16; b[97] = 16; b[105] = 17;
+    b[120] = 3; b[128] = 94; b[129] = 1; b[152] = 4;
+    b[350] = '/'; b[351] = 'l'; b[352] = 'd';
+    b[176] = 2; b[193] = 32;
+    b[232] = 0x51; b[233] = 0xe5; b[234] = 0x74; b[235] = 0x64; b[236] = 1;
+    b[288] = 7; b[320] = 4; b[328] = 8; b[336] = 8;
+    return b;
+}
+fn parse(s: Slice[u8], full: u64) -> i64 can(Alloc) {
+    var img = image();
+    var seg = segment();
+    return levm_elf(bytes(s), full, true, inout img, trust(RawPtr) { raw_mut(inout seg) }, 1);
+}
+@test
+fn pie_streaming_and_bias() can(Alloc, Panic) {
+    let b = pie();
+    var img = image();
+    var seg = segment();
+    assert_eq(levm_elf(bytes(b[..]), 4096, true, inout img, null_mut::[LevmSegment](), 0), ERANGE);
+    assert_eq(img.count, 1usize);
+    assert_eq(levm_elf(bytes(b[..]), 4096, true, inout img, trust(RawPtr) { raw_mut(inout seg) }, 1), 0i64);
+    assert(img.stack_exec && img.has_tls && img.has_dynamic && img.has_phdr);
+    assert_eq(img.machine, 62u16);
+    assert_eq(img.dynamic, 8192u64);
+    assert_eq(img.phdr, 4160u64);
+    assert_eq(img.interp_offset, 350usize);
+    assert_eq(img.interp_len, 3usize);
+    assert_eq(img.span, 8192u64);
+    assert_eq(seg.map_end, 12288u64);
+    let r = levm_relocate(img, 0x400000);
+    assert(r.pie && r.has_entry && r.has_phdr);
+    assert_eq(r.entry, 0x400100u64);
+    assert(!levm_relocate(img, 0).has_bias);
+    assert(!levm_relocate(img, u64.MAX).has_entry);
+    assert_eq(parse(b[..], 384), BAD_SEGMENT);
+}
+@test
+fn aarch64_exec_and_dyn() can(Alloc, Panic) {
+    var b = pie();
+    b[18] = 183;
+    var img = image();
+    var seg = segment();
+    for ty in 2usize..4usize {
+        b[16] = ty as u8;
+        assert_eq(levm_elf(bytes(b[..]), 4096, true, inout img, trust(RawPtr) { raw_mut(inout seg) }, 1), 0i64);
+        assert_eq(img.machine, 183u16);
+        assert_eq(img.e_type, ty as u16);
+        assert_eq(levm_relocate(img, 4096).pie, ty == 3);
+    }
+    b[19] = 1;
+    assert_eq(parse(b[..], 4096), BAD_MACHINE);
+    b[19] = 0; b[18] = 40;
+    assert_eq(parse(b[..], 4096), BAD_MACHINE);
+}
+@test
+fn malformed_headers() can(Alloc, Panic) {
+    var b = pie();
+    assert_eq(parse(b[..63], 4096), TRUNCATED);
+    assert_eq(parse(b[..], 383), TRUNCATED);
+    b[0] = 0; assert_eq(parse(b[..], 4096), BAD_MAGIC);
+    b[0] = 127; b[4] = 1; assert_eq(parse(b[..], 4096), BAD_CLASS);
+    b[4] = 2; b[5] = 2; assert_eq(parse(b[..], 4096), BAD_ENDIAN);
+    b[5] = 1; b[16] = 1; assert_eq(parse(b[..], 4096), BAD_TYPE);
+    b[16] = 2; b[18] = 0; assert_eq(parse(b[..], 4096), BAD_MACHINE);
+    b[18] = 62; b[54] = 55; assert_eq(parse(b[..], 4096), BAD_TABLE);
+    b[54] = 56; b[105] = 0; assert_eq(parse(b[..], 4096), NO_LOAD);
+    for i in 32usize..40usize { b[i] = 255; }
+    assert_eq(parse(b[..], 4096), OVERFLOW);
+}
+@test
+fn bounded_templates_and_interp() can(Alloc, Panic) {
+    var b = pie();
+    b[350] = 0; assert_eq(parse(b[..], 4096), BAD_INTERP);
+    b[350] = 255; assert_eq(parse(b[..], 4096), BAD_INTERP);
+    b[350] = '/'; b[336] = 3; assert_eq(parse(b[..], 4096), BAD_SEGMENT);
+    var img = image();
+    assert_eq(levm_elf(bytes(b[..]), 4096, false, inout img, null_mut::[LevmSegment](), 0), ERANGE);
+    for i in 80usize..88usize { b[i] = 255; }
+    assert_eq(parse(b[..], 4096), OVERFLOW);
+}
+@test
+fn defined_symbol() can(Panic) {
+    var sym = [0u8; 48];
+    sym[8] = 99; sym[30] = 2; sym[32] = 42;
+    assert_eq(levm_lookup(bytes(sym[..]), bytes("environ"), 24, bytes("environ")), 42u64);
+    assert_eq(levm_lookup(bytes(sym[..]), bytes("environ"), 23, bytes("environ")), 0u64);
+}
+@test
+fn initial_stack() can(Panic) {
+    let args = [bytes("prog"), bytes("-c")];
+    let env = bytes("X=1");
+    var spec = LevmStack { top: 0x10007, argv: trust(RawPtr) { raw_ptr(args[0]) }, argc: 2,
+        envp: trust(RawPtr) { raw_ptr(env) }, envc: 1, execfn: args[0], phdr: 77, phent: 56, phnum: 2, entry: 42, interp_base: 0, random: [9u8; 16], hwcap: 5 };
+    var data = [0xaau8; 512];
+    var out = output(data.as_mut_slice());
+    var sp = 0u64;
+    assert_eq(levm_stack(spec, inout out, inout sp), 0i64);
+    assert_eq(sp % 16, 0u64);
+    assert_eq(sp + (out.len as u64), 65536u64);
+    assert_eq(le64(data[..], 0), 2u64);
+    let off = (le64(data[..], 8) - sp) as usize;
+    assert(slice_eq(data[off..off + 4], "prog"));
+    assert_eq(data[off + 4], 0u8);
+    assert_eq(le64(data[..], 24), 0u64);
+    assert_eq(le64(data[..], 40), 0u64);
+    assert_eq(le64(data[..], 48), 3u64);
+    assert_eq(le64(data[..], 56), 77u64);
+    assert_eq(data[(le64(data[..], 296) - sp) as usize], 9u8);
+    out.capacity = 1;
+    assert_eq(levm_stack(spec, inout out, inout sp), ERANGE);
+    spec.top = 200;
+    assert_eq(levm_stack(spec, inout out, inout sp), EOVERFLOW);
+}
+@test
+fn root_and_links() can(Alloc, Panic) {
+    var data = [0u8; 80];
+    var out = output(data.as_mut_slice());
+    let link = LevmLink { path: bytes("/a/b"), target: bytes("../c/d") };
+    let p = trust(RawPtr) { raw_ptr(link) };
+    assert_eq(levm_resolve(bytes("/a"), bytes("./b//../x"), p, 1, true, inout out), 0i64);
+    assert(slice_eq(data[..out.len], "/c/x"));
+    assert_eq(levm_resolve(bytes("/a"), bytes("b"), p, 1, false, inout out), 0i64);
+    assert(slice_eq(data[..out.len], "/a/b"));
+    assert_eq(levm_resolve(bytes("/a"), bytes("../../.."), p, 1, true, inout out), 0i64);
+    assert(slice_eq(data[..out.len], "/"));
+    let cycle = LevmLink { path: bytes("/a"), target: bytes("/a") };
+    assert_eq(levm_resolve(bytes("/"), bytes("/a"), trust(RawPtr) { raw_ptr(cycle) }, 1, true, inout out), ELOOP);
+}
+@test
+fn virtual_and_overlay() can(Panic) {
+    var data = [0u8; 80];
+    var out = output(data.as_mut_slice());
+    assert_eq(levm_rewrite(bytes("/lib64/ld"), true, inout out), 0i64);
+    assert(slice_eq(data[..out.len], "/native/linux/lib64/ld"));
+    assert_eq(levm_rewrite(bytes("/lib64x"), true, inout out), ENOENT);
+    assert_eq(levm_rewrite(bytes("/usr/tmp/file"), false, inout out), 0i64);
+    assert(slice_eq(data[..out.len], "/native/linux/tmp/file"));
+    assert_eq(levm_classify(bytes("/proc/self/fd/-4")).value, -4i64);
+    assert_eq(levm_classify(bytes("/sys/devices/system/cpu/cpu22/topology/core_id")).kind, 24u32);
+    assert_eq(levm_classify(bytes("/dev/fd/2147483648")).kind, 0u32);
+    var img = LevmImages { kernel_len: 0, initrd: 0, initrd_len: 0, disk: 0, disk_len: 0 };
+    assert(levm_image_paths(bytes("/kernel\0none\0/disk"), inout img));
+    assert_eq(img.disk_len, 5usize);
+    assert(!levm_image_paths(bytes("relative"), inout img));
+}
+@test
+fn dns_and_dirent() can(Panic) {
+    var data = [0xaau8; 80];
+    var out = output(data.as_mut_slice());
+    var q = LevmQuestion { txid: 0, qtype: 0, qclass: 0, end: 0 };
+    let pkt = bytes("\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\x03com\0\0\x01\0\x01");
+    assert_eq(levm_dns_query(pkt, inout q, inout out), 0i64);
+    assert(slice_eq(data[..out.len], "a.com"));
+    assert_eq(levm_dns_response(pkt, q.end, q.qtype, bytes("ABCD"), false, inout out), 0i64);
+    assert_eq(out.len, q.end + 16);
+    assert_eq(data[7], 1u8);
+    assert_eq(levm_dirent(44, -2, 8, bytes("hello.rs"), inout out), 0i64);
+    assert_eq(le16(data[..], 16), 32u16);
+    assert_eq(data[31], 0u8);
+    assert_eq(levm_errno(24), ELOOP);
+    assert(levm_open(0x80041, 0x1ff, 0x12).cloexec);
+}
+fn bounds() -> LevmBounds { return LevmBounds { low: 4096, high: 0x80000000, brk_base: 0x10000, brk_limit: 0x20000 }; }
+fn blank() -> LevmArea { return LevmArea { start: 0, end: 0, prot: 0, flags: 0, offset: 0, file: 0 }; }
+const ANON: u32 = MAP_ANONYMOUS | MAP_PRIVATE;
+
+@test
+fn vm_process_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    for i in 1u64..101u64 {
+        assert_eq(levm_create(i, bounds()), 0i64);
+        assert_eq(levm_create(i, bounds()), EEXIST);
+        assert_eq(levm_mmap(i, 0, 1, 1, ANON, 0, 0), 4096i64);
+    }
+    assert_eq(levm_destroy(2), 0i64);
+    assert_eq(levm_destroy(2), ESRCH);
+    assert_eq(levm_count(100), 1i64);
+    assert_eq(levm_create(2, bounds()), 0i64);
+    assert_eq(levm_count(2), 0i64);
+    levm_reset();
+    assert_eq(levm_count(1), ESRCH);
+    levm_reset();
+}
+@test
+fn vm_split_merge_and_offsets() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(levm_create(201, bounds()), 0i64);
+    assert_eq(levm_mmap(201, 0, 0x5000, 3, MAP_PRIVATE, 91, 0x2000), 4096i64);
+    assert_eq(levm_mprotect(201, 0x2000, 0x3000, 5), 0i64);
+    assert_eq(levm_count(201), 3i64);
+    var a = blank();
+    assert_eq(levm_area(201, 2, inout a), 0i64);
+    assert_eq(a.offset, 0x6000u64);
+    assert_eq(levm_mprotect(201, 0x2001, 0x2fff, 3), 0i64);
+    assert_eq(levm_count(201), 1i64);
+    assert_eq(levm_munmap(201, 0x3000, 1), 0i64);
+    assert_eq(levm_count(201), 2i64);
+    assert_eq(levm_mprotect(201, 0x1000, 0x5000, 1), ENOMEM);
+    assert_eq(levm_find(201, 0x4000, inout a), 0i64);
+    assert_eq(a.prot, 3u32);
+    assert_eq(a.offset, 0x5000u64);
+    assert_eq(levm_mmap(201, 0, 4096, 3, MAP_PRIVATE, 91, 0x4000), 0x3000i64);
+    assert_eq(levm_count(201), 1i64);
+    assert_eq(levm_destroy(201), 0i64);
+}
+@test
+fn vm_fixed_hint_wx_and_brk() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(levm_create(202, bounds()), 0i64);
+    assert_eq(levm_mmap(202, 0x4001, 0x3000, 3, ANON, 0, 0), 0x4000i64);
+    assert_eq(levm_mmap(202, 0x4000, 1, 3, ANON, 0, 0), 4096i64);
+    assert_eq(levm_mmap(202, 0x5000, 1, 1, ANON | MAP_FIXED_NOREPLACE, 0, 0), EEXIST);
+    assert_eq(levm_mmap(202, 0x5000, 1, 1, ANON | MAP_FIXED, 0, 0), 0x5000i64);
+    assert_eq(levm_count(202), 4i64);
+    assert_eq(levm_mmap(202, 0, 4096, 7, ANON, 0, 0), EACCES);
+    assert_eq(levm_mprotect(202, 0x4000, 4096, 6), EACCES);
+    assert_eq(levm_munmap(202, 4097, 1), EINVAL);
+    assert_eq(levm_mmap(202, 0, u64.MAX, 1, ANON, 0, 0), ENOMEM);
+    assert_eq(levm_mmap(202, 0, 1, 1, MAP_PRIVATE, 7, 0xfffffffffffff000), EOVERFLOW);
+    assert_eq(levm_brk(202, 0), 0x10000i64);
+    assert_eq(levm_brk(202, 0x12345), 0x12345i64);
+    assert_eq(levm_brk(202, 0x20001), 0x12345i64);
+    assert_eq(levm_mmap(202, 0x10000, 1, 1, ANON | MAP_FIXED, 0, 0), ENOMEM);
+    assert_eq(levm_mmap(202, 0, 0x20000, 1, ANON, 0, 0), 0x20000i64);
+    assert_eq(levm_destroy(202), 0i64);
+}
+@test
+fn vm_remap_and_shrink() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(levm_create(203, bounds()), 0i64);
+    assert_eq(levm_mmap(203, 0, 4096, 1, MAP_PRIVATE, 42, 4096), 4096i64);
+    assert_eq(levm_mremap(203, 4096, 4096, 8192, 0, 0), 4096i64);
+    assert_eq(levm_mmap(203, 12288, 1, 1, ANON, 0, 0), 12288i64);
+    assert_eq(levm_mremap(203, 4096, 8192, 12288, 0, 0), ENOMEM);
+    assert_eq(levm_mremap(203, 4096, 8192, 12288, 3, 8192), EINVAL);
+    assert_eq(levm_mremap(203, 4096, 8192, 12288, 3, 12288), 12288i64);
+    var a = blank();
+    assert_eq(levm_find(203, 4096, inout a), ENOENT);
+    assert_eq(levm_find(203, 12288, inout a), 0i64);
+    assert_eq(a.file, 42u64);
+    assert_eq(a.offset, 4096u64);
+    assert_eq(levm_mremap(203, 12288, 12288, 1, 0, 0), 12288i64);
+    assert_eq(levm_find(203, 16384, inout a), ENOENT);
+    assert_eq(levm_destroy(203), 0i64);
+}
+@test
+fn vm_tree_growth_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(levm_create(204, bounds()), 0i64);
+    for pass in 0usize..2usize {
+        for i in 0u64..2048u64 {
+            let at = 0x20000 + i * 4096;
+            assert_eq(levm_mmap(204, at, 4096, (i % 2) as u32, ANON | MAP_FIXED, 0, 0), at as i64);
+        }
+        assert_eq(levm_count(204), 2048i64);
+        assert_eq(levm_mprotect(204, 0x20000, 0x800000, 1), 0i64);
+        assert_eq(levm_count(204), 1i64);
+        assert_eq(levm_munmap(204, 0x20000, 0x800000), 0i64);
+    }
+    assert_eq(levm_destroy(204), 0i64);
+}
+@test
+fn vm_failed_move_and_hint_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    let limited = LevmBounds { low: 4096, high: 0x6000, brk_base: 0, brk_limit: 0 };
+    assert_eq(levm_create(205, limited), 0i64);
+    assert_eq(levm_mmap(205, 0, 4096, 1, ANON, 0, 0), 4096i64);
+    assert_eq(levm_mmap(205, 0, 4096, 3, ANON, 0, 0), 8192i64);
+    assert_eq(levm_mremap(205, 4096, 4096, 16384, 1, 0), ENOMEM);
+    assert_eq(levm_count(205), 2i64);
+    assert_eq(levm_mremap(205, 4096, 4096, 12288, 1, 0), 12288i64);
+    assert_eq(levm_mmap(205, 0, 4096, 3, ANON, 0, 0), 4096i64);
+    assert_eq(levm_count(205), 2i64);
+    assert_eq(levm_destroy(205), 0i64);
+}
+@test
+fn file_boundaries_and_trim() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(levm_create(206, bounds()), 0i64);
+    assert_eq(levm_mmap(206, 0, 8192, 1, MAP_PRIVATE, 1, 0), 4096i64);
+    assert_eq(levm_mmap(206, 0, 4096, 1, MAP_PRIVATE, 2, 8192), 12288i64);
+    assert_eq(levm_mmap(206, 0, 8192, 1, MAP_PRIVATE, 2, 8192), 16384i64);
+    assert_eq(levm_count(206), 3i64);
+    assert_eq(levm_munmap(206, 8192, 12288), 0i64);
+    var a = blank();
+    assert_eq(levm_count(206), 2i64);
+    assert_eq(levm_area(206, 1, inout a), 0i64);
+    assert_eq(a.start, 20480u64);
+    assert_eq(a.offset, 12288u64);
+    assert_eq(levm_destroy(206), 0i64);
+}

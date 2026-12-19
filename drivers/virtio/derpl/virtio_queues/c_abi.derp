@@ -1,0 +1,100 @@
+import jobs.{ profile_layout, initial, VqJob, VqSelection, VqDone, VqReply };
+import device.{ job, response, deferred };
+import layout.{ VqLayout, layout };
+import ring.{ VqState, VqRequest, VqPlan, VqResult, open, close, state, buffer, begin, applied, complete };
+import pci.{ VqIo };
+import handshake.{ VqCommand };
+import device.{ device_open, device_close, command, answer, input_byte };
+
+// Status zero is success. Codes 1..10 follow Error declaration order.
+// 11 rejects an invalid handle or sequence. Each handle has one exclusive
+// caller. Preserve the DMA owner through all failures until reset succeeds.
+@export("C")
+pub fn vq_layout(n: u32, large: u32, stride: u64, small: u64) -> VqLayout {
+    return layout(n, large, stride, small);
+}
+
+// Use the selected device profile and queue index for driver layouts.
+// Before configuration, post each initial request with a nonzero op.
+@export("C")
+pub fn vq_profile(profile: u32, index: u32, n: u32) -> VqLayout { return profile_layout(profile, index, n); }
+
+@export("C")
+pub fn vq_initial(profile: u32, index: u32, head: u32) -> VqRequest { return initial(profile, index, head); }
+
+// Zero means invalid allocation or no available slot. Begin with INIT.
+@export("C")
+pub fn vq_open(l: VqLayout, base: u64, bytes: u64) -> u64 can(LockLevel <= 2) {
+    return open(l, base, bytes);
+}
+
+// Only unbound queues can close directly. Device reset closes bound queues.
+@export("C")
+pub fn vq_close(id: u64) -> u32 can(LockLevel <= 2) { return close(id, 0u64); }
+
+@export("C")
+pub fn vq_state(id: u64) -> VqState can(LockLevel <= 2) { return state(id, 0u64); }
+
+// Width zero selects an aligned payload range. MAX rejects the access.
+@export("C")
+pub fn vq_buffer(id: u64, slot: u32, off: u64, len: u64, width: u32) -> u64 can(LockLevel <= 2) {
+    return buffer(id, slot, off, len, width);
+}
+
+// INIT(1) stores value at slot. DIRECT(2) and CHAIN(3) store the descriptor(s)
+// then value at slot, publish, then next at addr. POP(4) reads addr, acquires.
+// ARM(5) and SUPPRESS(6) store value at slot and issue a full notification
+// barrier. ARM then reads addr and acquires. All ring index accesses are u16.
+@export("C")
+pub fn vq_begin(id: u64, request: VqRequest) -> VqPlan can(LockLevel <= 2) { return begin(id, request); }
+
+// Return the observed index for POP and ARM. Report any failed operation once.
+// A pending POP requires two u32 reads at at and at + 4 before completion.
+@export("C")
+pub fn vq_applied(id: u64, seq: u64, ok: bool, idx: u32) -> VqResult can(LockLevel <= 2) {
+    return applied(id, seq, ok, idx);
+}
+
+@export("C")
+pub fn vq_complete(id: u64, seq: u64, ok: bool, head: u32, len: u32) -> VqResult can(LockLevel <= 2) {
+    return complete(id, seq, ok, head, len);
+}
+
+// Profile is the expected modern PCI device ID. Zero indicates failure.
+@export("C")
+pub fn vq_device_open(profile: u32) -> u64 can(LockLevel <= 3) { return device_open(profile); }
+
+@export("C")
+pub fn vq_device_close(id: u64) -> u32 can(LockLevel <= 3) { return device_close(id); }
+
+// Commands 1 discover, 2 initialize(arg attempts, translated), 3 size(index,
+// arg limit), 4 configure(index, arg queue handle), 5 finish, 6 notify(index),
+// 7 reset(arg attempts), 8 fail, 9 route(arg vector), 10 status, 11 generation,
+// 12 ISR, 13 config(index width, arg offset), 14 clear GPU event, 15 health
+// (arg generation), 16 input config(index select, arg subselect).
+@export("C")
+pub fn vq_command(id: u64, cmd: VqCommand) -> VqIo can(LockLevel <= 3) { return command(id, cmd); }
+
+// Run each action in pci.derp once. Stop on action zero and check status.
+// Initialize returns negotiated low features. Reset success invalidates all
+// bound handles and permits reclaim while the device remains quiescent.
+@export("C")
+pub fn vq_answer(id: u64, seq: u64, ok: bool, v: u64) -> VqIo can(LockLevel <= 3) { return answer(id, seq, ok, v); }
+
+@export("C")
+pub fn vq_input_byte(id: u64, i: usize) -> u32 can(LockLevel <= 3) { return input_byte(id, i); }
+
+// Block code 0/1/4 selects read/write/flush, status 12 means read-only.
+// GPU and sound use wire command codes and total request bytes. Network
+// uses frame bytes and more for batching. Apply the request on success.
+@export("C")
+pub fn vq_job(id: u64, j: VqJob) -> VqSelection can(LockLevel <= 3) { return job(id, j); }
+
+// After POP, pass the completion ticket and acquired status fields exactly
+// once, before the next POP. Refill after copying a received frame or event.
+// On empty POP pass ticket zero. Check health when requested before accepting further work.
+@export("C")
+pub fn vq_reply(id: u64, r: VqReply) -> VqDone can(LockLevel <= 3) { return response(id, r); }
+
+@export("C")
+pub fn vq_deferred(id: u64) -> bool can(LockLevel <= 3) { return deferred(id); }

@@ -1,0 +1,204 @@
+// IDs are nonzero. A known view with ID zero is the shell itself.
+// Resize generations use configure. Wheel kinds 4 and 6 encode discrete and precise deltas.
+@repr(C)
+pub struct RouterCommand {
+    pub tag: u32 = 0,
+    pub target: u64 = 0,
+    pub configure: u64 = 0,
+    pub kind: u32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub dx: i32 = 0,
+    pub dy: i32 = 0,
+    pub button: u32 = 0,
+    pub buttons: u32 = 0,
+    pub modifiers: u32 = 0,
+    pub key: u32 = 0,
+    pub label: u32 = 0,
+    pub state: u32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub active: bool = false,
+}
+
+@repr(C)
+pub struct RouterCommandBatch {
+    // Five releases, two leaves, eight modifier pairs and two focus changes.
+    pub commands: [RouterCommand; 25],
+    pub count: usize = 0,
+    pub filter: u32 = 0,
+    pub reset_pointer: bool = false,
+    pub changed: bool = false,
+    pub consumed: bool = false,
+    pub failed: bool = false,
+}
+
+@repr(C)
+pub struct RouterEvent {
+    // Key labels carry the US scalar, function number or media index. Buttons use bits 1 through 16 and contact uses 32.
+    pub tag: u32 = 0,
+    pub key: u32 = 0,
+    pub label: u32 = 0,
+    pub state: u32 = 0,
+    pub button: u32 = 0,
+    pub down: bool = false,
+    pub vertical: bool = false,
+    pub delta: i32 = 0,
+}
+
+@repr(C)
+pub struct RouterBounds {
+    pub valid: bool = false,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub configure: u64 = 0,
+}
+
+// Geometry after Desktop.batch. Surface bounds follow the selected capture or hit.
+@repr(C)
+pub struct RouterDesktop {
+    // owner_live refers to the menu that owns the current Escape or Tab edge.
+    pub primary: u64 = 0,
+    pub focused: u64 = 0,
+    pub popup: u64 = 0,
+    pub popup_hit: u64 = 0,
+    pub menu: bool = false,
+    pub owner_live: bool = false,
+    pub restore_surface_live: bool = false,
+    pub restore_window_live: bool = false,
+    pub pointer: bool = false,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub capture: u64 = 0,
+    pub decoration: u64 = 0,
+    pub action: u64 = 0,
+    pub interactive: bool = false,
+    pub waiting: bool = false,
+    pub window: u64 = 0,
+    pub capture_live: bool = false,
+    pub surface: RouterBounds,
+    pub hit: RouterBounds,
+    pub captured: RouterBounds,
+    pub previous: RouterBounds,
+    pub content: RouterBounds,
+    pub before: RouterBounds,
+}
+
+@repr(C)
+pub struct WindowSwitch {
+    pub physical: u16 = 0,
+    pub muted: u16 = 0,
+    pub captured: bool = false,
+    pub cycling: bool = false,
+    pub cancelled: bool = false,
+    pub reset_pending: bool = false,
+    pub external_pending: bool = false,
+    pub tab: u8 = 0,
+    pub escape: u8 = 0,
+    pub position: usize = 0,
+    pub origin: u64 = 0,
+    pub preview: u64 = 0,
+}
+
+@repr(C)
+pub struct RouterSeatSnapshot {
+    pub surface_focus: u64 = 0,
+    pub view_focus_known: bool = false,
+    pub view_focus: u64 = 0,
+    pub focused: bool = true,
+    pub shell_mode: bool = false,
+    pub popup_restore: bool = false,
+    pub restore_surface: u64 = 0,
+    pub restore_window: u64 = 0,
+    pub popup_button: u32 = 0,
+    pub popup_dismiss_key: u32 = 0,
+    pub menu_navigation_owners: [u64; 2] = [0u64; 2],
+    pub surface_capture: u64 = 0,
+    pub surface_inside: u64 = 0,
+    pub view_capture: bool = false,
+    pub captured_window: u64 = 0,
+    pub view_inside: bool = false,
+    pub inside_window: u64 = 0,
+    pub buttons: u32 = 0,
+    pub inside: bool = false,
+    pub system_primary: bool = false,
+    pub held: u16 = 0,
+    pub caps: bool = false,
+    pub num: bool = false,
+    pub scroll: bool = false,
+    pub modifier_views: [u64; 8] = [0u64; 8],
+    pub modifier_surfaces: [u64; 8] = [0u64; 8],
+    pub modifier_known: u16 = 0,
+    pub navigation_keys: u32 = 0,
+    pub output_suspended: bool = false,
+    pub switching: WindowSwitch,
+}
+
+@export("C")
+pub const SURFACE_POINTER: u32 = 1;
+@export("C")
+pub const SURFACE_FOCUS: u32 = 2;
+@export("C")
+pub const SURFACE_KEY: u32 = 3;
+@export("C")
+pub const VIEW_RESIZE: u32 = 4;
+@export("C")
+pub const VIEW_FOCUS: u32 = 5;
+@export("C")
+pub const VIEW_POINTER: u32 = 6;
+@export("C")
+pub const VIEW_KEY: u32 = 7;
+@export("C")
+pub const FOCUS: u32 = 8;
+@export("C")
+pub const RESIZE: u32 = 9;
+@export("C")
+pub const POINTER: u32 = 10;
+@export("C")
+pub const KEY: u32 = 11;
+@export("C")
+pub const WHEEL: u32 = 12;
+
+@export("C")
+pub const KEY_EVENT: u32 = 0;
+@export("C")
+pub const BUTTON: u32 = 1;
+@export("C")
+pub const ABSOLUTE: u32 = 2;
+@export("C")
+pub const RELATIVE: u32 = 3;
+@export("C")
+pub const SCROLL: u32 = 4;
+@export("C")
+pub const PRECISE: u32 = 5;
+@export("C")
+pub const PEN: u32 = 6;
+@export("C")
+pub const RESYNC: u32 = 7;
+@export("C")
+pub const PRESS: u32 = 0;
+@export("C")
+pub const RELEASE: u32 = 1;
+@export("C")
+pub const REPEAT: u32 = 2;
+
+@max_stack(4096)
+pub fn begin(inout out: RouterCommandBatch)
+ensures(out.count == 0usize) {
+    out.count = 0usize;
+    out.filter = 0u32;
+    out.reset_pointer = false;
+    out.changed = false;
+    out.consumed = false;
+    out.failed = false;
+}
+
+@max_stack(4096)
+pub fn append(inout out: RouterCommandBatch, c: RouterCommand, n: usize)
+requires(out.count == n && n < 25usize)
+ensures(out.count == n + 1usize) {
+    out.commands[n] = c;
+    out.count = n + 1usize;
+}

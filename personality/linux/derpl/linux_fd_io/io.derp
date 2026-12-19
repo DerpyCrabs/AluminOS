@@ -1,0 +1,120 @@
+import tables.{ State };
+import resources.{ Description, EVENT, TIMER, MEM, READER, WRITER, PAIR, INPUT, OUTPUT, ERROR, MAXVAL, DIR, VIRTUAL, NULLDEV, ZERO, RANDOM, REGULAR, EXTERNAL };
+import wire.{ EBADF, EFAULT, EAGAIN, ENOMEM, EMFILE, EINVAL, NONE, NONBLOCK, CLOEXEC, put, get, copy };
+
+pub fn pair(inout s: State, t: usize, flags: u32, capacity: usize, duplex: bool, out: MutSlice[u64]) -> i64 can(Alloc) {
+    if (flags & ~(CLOEXEC | NONBLOCK)) != 0 { return EINVAL; }
+    if out.len() < 2 { return EFAULT; }
+    if s.tables.at[t].slots.len() + 2 > s.tables.at[t].limit as usize { return EMFILE; }
+    let size = if capacity == 0 { 65536usize } else { capacity };
+    let clo = (flags & CLOEXEC) != 0;
+    let status = flags & NONBLOCK;
+    var a = Description.new(if duplex { PAIR } else { READER }, status | (if duplex { 2u32 } else { 0u32 }));
+    if a.pipe.init(size) < 0 { (move a).dispose(); return ENOMEM; }
+    let first = s.install(t, move a, clo);
+    if first < 0 { return first; }
+    var b = Description.new(if duplex { PAIR } else { WRITER }, status | (if duplex { 2u32 } else { 1u32 }));
+    if duplex && b.pipe.init(size) < 0 { (move b).dispose(); let _ = s.close(t, first as i32); return ENOMEM; }
+    let second = s.install(t, move b, clo);
+    if second < 0 { let _ = s.close(t, first as i32); return second; }
+    let x = s.lookup(t, first as i32); let y = s.lookup(t, second as i32);
+    s.files.at[x].value = size as u64; s.files.at[y].value = size as u64;
+    s.files.at[x].pipe.peer = y; s.files.at[y].pipe.peer = x;
+    s.refresh(x, 0); s.refresh(y, 0);
+    out[0] = first as u64; out[1] = second as u64;
+    return 0;
+}
+
+fn read_at(bytes: Slice[u8], pos: usize, out: MutSlice[u8]) -> i64 {
+    if pos >= bytes.len() { return 0; }
+    let n = min(bytes.len() - pos, out.len());
+    copy(out, 0, bytes[pos..pos + n]);
+    return n as i64;
+}
+
+// Offset -1 selects the shared position. The caller supplies system entropy.
+pub fn read(inout s: State, f: usize, offset: i64, now: u64, entropy: Slice[u8], out: MutSlice[u8]) -> i64 {
+    let k = s.files.at[f].kind;
+    if offset < -1 { return EINVAL; }
+    if k == EVENT || k == TIMER {
+        if out.len() < 8 { return EINVAL; }
+        let v = s.files.at[f].value;
+        if v == 0 || (k == TIMER && now < v) { return s.files.at[f].blocked(); }
+        var n = 1u64;
+        if k == EVENT {
+            if !s.files.at[f].semaphore { n = v; }
+            s.files.at[f].value = v - n; s.refresh(f, 4);
+        } else {
+            let period = s.files.at[f].interval;
+            if period != 0 { n += (now - v) / period; }
+            let next = s.files.at[f].next_after(now);
+            s.files.at[f].value = next; s.publish(f, 0);
+        }
+        put(out, 0, n, 8); s.changed(); return 8;
+    }
+    if out.len() == 0 || k == INPUT || k == NULLDEV { return 0; }
+    if k == DIR { return -21; }
+    if k == ZERO { for i in 0usize..out.len() { out[i] = 0; } return out.len() as i64; }
+    if k == RANDOM {
+        let n = min(65536usize, min(out.len(), entropy.len()));
+        if n == 0 { return -5; }
+        copy(out, 0, entropy[..n]); return n as i64;
+    }
+    if k == READER || k == PAIR {
+        if offset != -1 { return -29; }
+        let n = s.files.at[f].pipe.read(out);
+        if n == EAGAIN { return s.files.at[f].blocked(); }
+        if n > 0 {
+            let peer = s.files.at[f].pipe.peer;
+            s.refresh(f, 0); if peer != NONE { s.refresh(peer, 0); } s.changed();
+        }
+        return n;
+    }
+    if k == MEM || k == VIRTUAL {
+        let pos = if offset == -1 { s.files.at[f].pos } else { offset as usize };
+        let n = if k == MEM { read_at(s.files.at[f].mem.data.as_slice(), pos, out) }
+        else { read_at(s.files.at[f].bytes.as_slice(), pos, out) };
+        if offset == -1 { s.files.at[f].pos += n as usize; }
+        return n;
+    }
+    if k == EXTERNAL || k == REGULAR { return -38; }
+    return EBADF;
+}
+
+pub fn write(inout s: State, t: usize, pid: i32, f: usize, offset: i64, src: Slice[u8]) -> i64 can(Alloc) {
+    let k = s.files.at[f].kind;
+    if offset < -1 { return EINVAL; }
+    if k == EVENT {
+        if src.len() != 8 { return EINVAL; }
+        let add = get(src, 0, 8);
+        if add == u64.MAX { return EINVAL; }
+        if add > MAXVAL - s.files.at[f].value { return s.files.at[f].blocked(); }
+        s.files.at[f].value += add; s.refresh(f, 1); s.changed(); return 8;
+    }
+    if src.len() == 0 || k == NULLDEV || k == ZERO { return src.len() as i64; }
+    if k == DIR { return -21; }
+    if k == OUTPUT || k == ERROR {
+        let i = s.tables.at[t].client(pid);
+        if k == OUTPUT { return s.tables.at[t].clients.at[i].stdout.push(src); }
+        return s.tables.at[t].clients.at[i].stderr.push(src);
+    }
+    if k == WRITER || k == PAIR {
+        if offset != -1 { return -29; }
+        let peer = s.files.at[f].pipe.peer;
+        if peer == NONE { return -32; }
+        let n = s.files.at[peer].pipe.write(src);
+        if n == EAGAIN { return s.files.at[f].blocked(); }
+        s.refresh(f, 0); s.refresh(peer, 0); s.changed();
+        return n;
+    }
+    if k == MEM {
+        var pos = s.files.at[f].pos;
+        if offset >= 0 { pos = offset as usize; }
+        else if (s.files.at[f].flags & 0x400) != 0 { pos = s.files.at[f].size(); }
+        let n = s.files.at[f].mem.write(pos, src);
+        if n > 0 && offset == -1 { s.files.at[f].pos = pos + (n as usize); }
+        return n;
+    }
+    if k == EXTERNAL || k == REGULAR { return -38; }
+    return EBADF;
+}

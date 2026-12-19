@@ -1,0 +1,230 @@
+import std.core.storage.{ replace };
+import std.alloc.vec.{ Vec };
+import abi.{ Host, PAGE, HUGE, GUARD, RW, RX, RWX, OOM, INVALID, ADDRESS, PROTECT, DECOMMIT, ZERO, physical, down };
+
+// An unused tail in a recycled lazy reservation shares its chunk with live pages.
+const TAIL: u32 = 512;
+struct Span { lo: u64, hi: u64, access: u32, dynamic: bool }
+impl Span {
+    fn logical(self) -> u32 {
+        if self.access == TAIL { return 0; }
+        if self.dynamic { return RWX | (self.access & GUARD); }
+        return self.access;
+    }
+}
+fn append(inout dst: Vec[Span], lo: u64, hi: u64, access: u32, dynamic: bool) can(Alloc) {
+    if lo >= hi { return; }
+    let n = dst.len();
+    if n > 0 {
+        let last = dst.as_slice()[n - 1];
+        if last.access == access && last.dynamic == dynamic && last.hi == lo {
+            dst.as_mut_slice()[n - 1].hi = hi;
+            return;
+        }
+    }
+    let _ = dst.push(Span { lo: lo, hi: hi, access: access, dynamic: dynamic });
+}
+pub linear struct Reservation {
+    pub base: u64, pub size: u64, pub initial: u32, pub kind: u32, pub charged: u64,
+    pub lazy: bool, retained: bool, pub reusable: bool, pub slab: bool, pub cached: bool, pub dirty: u64, pub stamp: u64,
+    spans: Vec[Span], chunks: Vec[u64], bits: Vec[u64],
+}
+impl Reservation {
+    pub fn new(base: u64, size: u64, initial: u32, kind: u32, n: u64, lazy: bool, reusable: bool, slab: bool) -> Result[Reservation, u32] can(Alloc) {
+        let spans = try Vec::[Span].with_capacity(2) else |e| return Err(OOM);
+        let words = if lazy { ((size - 1) / (64 * HUGE) + 1) as usize } else { 0usize };
+        let bits = try Vec::[u64].filled(words, 0) else |e| { (move spans).dispose(); return Err(OOM); };
+        var r = Reservation { base: base, size: size, initial: initial, kind: kind, charged: 0,
+            lazy: lazy, retained: reusable && !lazy, reusable: reusable, slab: slab, cached: false, dirty: 0, stamp: 0, spans: move spans, chunks: Vec::[u64].new(), bits: move bits };
+        r.reset(n, initial);
+        return Ok(move r);
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Reservation { base: _, size: _, initial: _, kind: _, charged: _, lazy: _, retained: _, reusable: _, slab: _, cached: _, dirty: _, stamp: _, spans, chunks, bits } = move self;
+        (move spans).dispose();
+        (move chunks).dispose(); (move bits).dispose();
+    }
+    pub fn reset(inout self, n: u64, p: u32) can(Alloc) {
+        self.spans.clear();
+        let dyn = (p & 255) == RWX;
+        append(inout self.spans, 0, n, if dyn { RW | (p & GUARD) } else { p }, dyn);
+        append(inout self.spans, n, self.size, if self.lazy { TAIL } else { 0u32 }, false);
+        self.initial = p;
+        self.charged = n;
+        self.cached = false;
+        self.dirty = max(self.dirty, n);
+    }
+    fn index(self, off: u64) -> usize {
+        var lo = 0usize;
+        var hi = self.spans.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.spans.as_slice()[mid].hi <= off { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn state(self, off: u64) -> (u64, u64, u32) {
+        let s = self.spans.as_slice()[self.index(off)];
+        return (s.lo, s.hi, s.logical());
+    }
+    pub fn count(self) -> usize { return self.spans.len(); }
+    pub fn cost(self) -> u64 {
+        if self.lazy { return (self.chunks.len() as u64) * HUGE; }
+        return self.size;
+    }
+    fn present(self, pos: u64) -> bool {
+        let c = pos / HUGE;
+        return (self.bits.as_slice()[(c / 64) as usize] & (1u64 << ((c % 64) as u32))) != 0;
+    }
+    fn toggle(inout self, pos: u64) {
+        let c = pos / HUGE;
+        let i = (c / 64) as usize;
+        let word = self.bits.as_slice()[i];
+        self.bits.as_mut_slice()[i] = word ^ (1u64 << ((c % 64) as u32));
+    }
+    pub fn scrub(inout self, host: Host, one: bool) -> bool {
+        while self.dirty > 0 {
+            var lo = self.dirty - min(self.dirty, HUGE);
+            var hi = self.dirty;
+            if self.lazy {
+                lo = down(self.dirty - 1, HUGE);
+                while !self.present(lo) {
+                    if lo == 0 { self.dirty = 0; return true; }
+                    let word = self.bits.as_slice()[(lo / (64 * HUGE)) as usize];
+                    if word == 0 {
+                        let head = down(lo, 64 * HUGE);
+                        if head == 0 { self.dirty = 0; return true; }
+                        lo = head - HUGE;
+                    } else { lo -= HUGE; }
+                }
+                hi = min(lo + HUGE, self.size);
+            }
+            if !host.done(ZERO, self.base + lo, hi - lo) { return false; }
+            self.dirty = lo;
+            if one { break; }
+        }
+        return true;
+    }
+    fn rollback(inout self, host: Host, keep: usize) {
+        while self.chunks.len() > keep {
+            if let Some(pos) = self.chunks.pop() { self.toggle(pos); let _ = host.done(DECOMMIT, self.base + pos, min(HUGE, self.size - pos)); }
+        }
+    }
+    pub fn materialize(inout self, host: Host, lo: u64, hi: u64, huge: bool) -> bool can(Alloc) {
+        if !self.lazy { return true; }
+        let keep = self.chunks.len();
+        var pos = down(lo, HUGE);
+        while pos < hi {
+            if !self.present(pos) {
+                try self.chunks.reserve(1) else |e| { self.rollback(host, keep); return false; }
+                if !host.map(self.base + pos, min(HUGE, self.size - pos), RW, huge) {
+                    self.rollback(host, keep);
+                    return false;
+                }
+                let _ = self.chunks.push(pos); self.toggle(pos);
+            }
+            pos += HUGE;
+        }
+        return true;
+    }
+    // Stage both boundary splits before changing any PTE. A zero access denotes a hole.
+    pub fn edit(inout self, host: Host, lo: u64, hi: u64, p: u32, protect: bool, budget: u64, forced: u32) -> Result[u32, u32] can(Alloc) {
+        ensure(lo < hi && hi <= self.size, ADDRESS);
+        ensure(!self.slab || p == RW || p == 0, INVALID);
+        let first = self.index(lo);
+        let old = self.spans.as_slice()[first].logical();
+        var covered = 0u64;
+        for i in first..self.spans.len() {
+            let s = self.spans.as_slice()[i];
+            if s.lo >= hi { break; }
+            if s.logical() != 0 { covered += min(hi, s.hi) - max(lo, s.lo); }
+        }
+        ensure(!protect || covered == hi - lo, ADDRESS);
+        if p == 0 && covered == 0 { return Ok(old); }
+        let added = hi - lo - covered;
+        ensure(p == 0 || added <= budget, OOM);
+        var next = try Vec::[Span].with_capacity(self.spans.len() + 2) else |e| return Err(OOM);
+        let keep = self.chunks.len();
+        if !self.materialize(host, lo, hi, !protect && p == RW) { (move next).dispose(); return Err(OOM); }
+        if p == 0 && covered != 0 && !self.slab && !self.retained && !host.done(DECOMMIT, self.base + lo, hi - lo) {
+            self.rollback(host, keep);
+            (move next).dispose();
+            return Err(OOM);
+        }
+        let dyn = (p & 255) == RWX;
+        for i in 0usize..self.spans.len() {
+            let s = self.spans.as_slice()[i];
+            if s.hi <= lo || s.lo >= hi { append(inout next, s.lo, s.hi, s.access, s.dynamic); continue; }
+            let a = max(lo, s.lo);
+            let b = min(hi, s.hi);
+            append(inout next, s.lo, a, s.access, s.dynamic);
+            var target = p;
+            if dyn {
+                target = RW | (p & GUARD);
+                if forced != 0 { target = forced; }
+                else if protect && (s.access & 255) == RX { target = RX | (p & GUARD); }
+            }
+            var success = true;
+            if (self.retained || s.access == TAIL) && s.logical() == 0 && p != 0 {
+                success = host.call(PROTECT, self.base + a, b - a, RW as u64, 1, 0) != 0;
+                if success {
+                    success = host.done(ZERO, self.base + a, b - a);
+                    if success && physical(target) != RW {
+                        success = host.call(PROTECT, self.base + a, b - a, physical(target) as u64, 1, 0) != 0;
+                    }
+                    if !success { let _ = host.call(PROTECT, self.base + a, b - a, 1, 1, 0); }
+                }
+            } else if self.retained && p == 0 && s.access != 0 {
+                success = host.call(PROTECT, self.base + a, b - a, 1, 1, 0) != 0;
+            } else if p != 0 && s.access == 0 {
+                if self.slab { success = host.done(ZERO, self.base + a, b - a); }
+                else { success = host.map(self.base + a, b - a, physical(target), target == RW); }
+            } else if p != 0 && physical(target) != physical(s.access) {
+                success = host.call(PROTECT, self.base + a, b - a, physical(target) as u64, 1, 0) != 0;
+            }
+            if !success {
+                for j in first..i {
+                    let prev = self.spans.as_slice()[j];
+                    let start = max(lo, prev.lo);
+                    if prev.logical() == 0 {
+                        if self.retained || prev.access == TAIL { let _ = host.call(PROTECT, self.base + start, prev.hi - start, 1, 1, 0); }
+                        else if !self.slab { let _ = host.done(DECOMMIT, self.base + start, prev.hi - start); }
+                    } else {
+                        let _ = host.call(PROTECT, self.base + start, prev.hi - start, physical(prev.access) as u64, 1, 0);
+                    }
+                }
+                self.rollback(host, keep);
+                (move next).dispose();
+                return Err(OOM);
+            }
+            append(inout next, a, b, target, dyn);
+            append(inout next, b, s.hi, s.access, s.dynamic);
+        }
+        let previous = replace(inout self.spans, move next); (move previous).dispose();
+        if p == 0 { self.charged -= covered; } else { self.charged += added; }
+        if p != RW || forced != 0 { self.reusable = false; }
+        self.dirty = max(self.dirty, hi);
+        return Ok(old);
+    }
+    pub fn fault(inout self, host: Host, off: u64, code: u32, guest: bool) -> u32 can(Alloc) {
+        let s = self.spans.as_slice()[self.index(off)];
+        let at = down(off, PAGE);
+        if s.logical() == 0 { return 0; }
+        if (s.access & GUARD) != 0 {
+            let _ = try self.edit(host, at, at + PAGE, s.logical() & 255, true, 0, s.access & 255) else |e| return 0;
+            return 0x80000001;
+        }
+        let write = (code & 2) != 0;
+        let exec = (code & 16) != 0;
+        if s.dynamic && guest && (code & 0xffffffec) == 0 && write != exec {
+            let target = if exec { RX } else { RW };
+            if s.access != target {
+                let _ = try self.edit(host, at, at + PAGE, RWX, true, 0, target) else |e| return 0;
+            }
+            return 1;
+        }
+        if !self.lazy || s.access == 1 || (write && s.access != RW) || (exec && s.access != RX) { return 0; }
+        if self.materialize(host, at, at + PAGE, true) { return 1; }
+        return 0;
+    }
+}

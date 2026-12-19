@@ -1,0 +1,5 @@
+import state.{ WindowSlot };
+// DL3102
+fn duplicate(own slot: WindowSlot, consume: fn(own WindowSlot)) {
+    consume(move slot); consume(move slot);
+}

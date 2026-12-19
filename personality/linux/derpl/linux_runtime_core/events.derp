@@ -1,0 +1,181 @@
+import wire.{ get, put, copy, clear };
+import abi_pack.{ lrc_timeout };
+
+// bits indexed by descriptor. u64.MAX denotes a closed descriptor.
+@export("C")
+pub fn lrc_poll(entries: MutSlice[u8], bits: Slice[u64], limit: usize) -> i64 {
+    if entries.len() % 8 != 0 || entries.len() / 8 > limit { return -22; }
+    var count = 0i64;
+    for i in 0usize..(entries.len() / 8) {
+        let p = i * 8;
+        let fd = get(entries, p, 4) as i32;
+        var ready = 0u64;
+        if fd >= 0 {
+            let idx = fd as usize;
+            if idx >= bits.len() || bits[idx] == u64.MAX { ready = 32; }
+            else {
+                ready = bits[idx];
+                if (ready & 1) != 0 { ready |= 64; }
+                if (ready & 4) != 0 { ready |= 256; }
+                ready &= get(entries, p + 4, 2) | 24;
+            }
+        }
+        put(entries, p + 6, ready, 2);
+        if ready != 0 { count += 1; }
+    }
+    return count;
+}
+fn filter(set: MutSlice[u64], p: usize, bit: u64, ready: u64) -> i64 {
+    if set.len() == 0 || (set[p] & bit) == 0 { return 0; }
+    if ready != 0 { return 1; }
+    set[p] &= ~bit; return 0;
+}
+@export("C")
+pub fn lrc_select(n: usize, limit: usize, bits: Slice[u64], r: MutSlice[u64], w: MutSlice[u64], x: MutSlice[u64]) -> i64 {
+    if n > limit || n > 0x7fffffff { return -22; }
+    let words = (n + 63) / 64;
+    if (r.len() != 0 && r.len() < words) || (w.len() != 0 && w.len() < words) || (x.len() != 0 && x.len() < words) { return -14; }
+    var count = 0i64;
+    for pass in 0usize..2usize {
+        for fd in 0usize..n {
+            let p = fd / 64;
+            let bit = 1u64 << (fd % 64);
+            if (r.len() == 0 || (r[p] & bit) == 0) && (w.len() == 0 || (w[p] & bit) == 0) && (x.len() == 0 || (x[p] & bit) == 0) { continue; }
+            if fd >= bits.len() || bits[fd] == u64.MAX { return -9; }
+            if pass == 0 { continue; }
+            count += filter(r, p, bit, bits[fd] & 0x59);
+            count += filter(w, p, bit, bits[fd] & 0x10c);
+            count += filter(x, p, bit, bits[fd] & 2);
+        }
+    }
+    return count;
+}
+// Empty timeout denotes a null timespec/timeval. A negative millisecond
+// argument or absent timeout produces the infinite deadline.
+@export("C")
+pub fn lrc_deadline(nr: u64, now: u64, ms: i32, timeout: Slice[u8], mask_size: usize, out: MutSlice[u64]) -> i64 {
+    if out.len() == 0 { return -14; }
+    if mask_size != 0 && mask_size != 8 { return -22; }
+    var ns = u64.MAX;
+    if nr == 7 || nr == 232 || nr == 281 {
+        if ms >= 0 { ns = (ms as u64) * 1000000; }
+    } else if nr == 23 || nr == 270 || nr == 271 || nr == 441 {
+        if timeout.len() != 0 {
+            var value = [0u64; 1];
+            let rc = lrc_timeout(timeout, nr == 23, value.as_mut_slice());
+            if rc < 0 { return rc; }
+            ns = value[0];
+        }
+    } else { return -22; }
+    out[0] = now + min(ns, u64.MAX - now); return 0;
+}
+@export("C")
+pub fn lrc_epoll_event(machine: u32, src: Slice[u8], out: MutSlice[u64]) -> i64 {
+    let stride = match machine { 62 => 12usize, 183 => 16usize, _ => return -22 };
+    if src.len() < stride || out.len() < 2 { return -14; }
+    out[0] = get(src, 0, 4); out[1] = get(src, stride - 8, 8); return stride as i64;
+}
+@export("C")
+pub fn lrc_ioctl(req: u64, flags: u32, value: i32, out: MutSlice[u8]) -> i64 {
+    if req == 0x5450 || req == 0x5451 { return if req == 0x5451 { 1 } else { 0 }; }
+    if req == 0x5421 { return if value == 0 { (flags & ~2048u32) as i64 } else { (flags | 2048) as i64 }; }
+    if req == 0x541b {
+        if out.len() < 4 { return -14; }
+        put(out, 0, value as u64, 4); return 0;
+    }
+    return -25;
+}
+
+// Watch slots are pairs of stable object ID and mask, with one-based wd.
+@export("C")
+pub fn lrc_inotify_watch(table: MutSlice[u64], object: u64, mask: u32, directory: bool) -> i64 {
+    if table.len() % 2 != 0 || object == 0 || (mask & 4095) == 0 || (mask & 0x48fff000) != 0 || (mask & 0x30000000) == 0x30000000 { return -22; }
+    if (mask & 0x01000000) != 0 && !directory { return -20; }
+    var slot = table.len();
+    let bits = (mask & 0x84000fff) as u64;
+    for i in 0usize..(table.len() / 2) {
+        let p = 2 * i;
+        if table[p] == 0 && slot == table.len() { slot = p; }
+        if table[p] != object { continue; }
+        if (mask & 0x10000000) != 0 { return -17; }
+        table[p + 1] = if (mask & 0x20000000) != 0 { table[p + 1] | bits } else { bits };
+        return (i + 1) as i64;
+    }
+    if slot == table.len() { return -28; }
+    table[slot] = object; table[slot + 1] = bits; return (slot / 2 + 1) as i64;
+}
+@export("C")
+pub fn lrc_inotify_event(table: MutSlice[u64], wd: u32, mask: u32, cookie: u32, name: Slice[u8], out: MutSlice[u8]) -> i64 {
+    if wd == 0 || wd as usize > table.len() / 2 || name.len() > 255 { return -22; }
+    let p = ((wd as usize) - 1) * 2;
+    if table[p] == 0 { return -22; }
+    for i in 0usize..name.len() { if name[i] == 0 || name[i] == '/' { return -22; } }
+    let events = (mask & 4095) & (table[p + 1] as u32);
+    let remove = (mask & 0x8000) != 0;
+    if !remove && events == 0 && (mask & 0x2000) == 0 { return 0; }
+    let end = remove || (table[p + 1] & 0x80000000) != 0 || (events & 1024) != 0 || (mask & 0x2000) != 0;
+    let size = if name.len() == 0 { 0usize } else { (name.len() + 16) & ~15usize };
+    let used = if remove { 0usize } else { 16 + size };
+    let n = if end { used + 16 } else { used };
+    if !clear(out, n) { return -22; }
+    if !remove {
+        put(out, 0, wd as u64, 4); put(out, 4, (events | (mask & 0x40002000)) as u64, 4);
+        put(out, 8, cookie as u64, 4); put(out, 12, size as u64, 4); copy(out, 16, name);
+    }
+    if end {
+        put(out, used, wd as u64, 4); put(out, used + 4, 0x8000, 4);
+        table[p] = 0; table[p + 1] = 0;
+    }
+    return n as i64;
+}
+// Word zero is the signal mask. The remaining 64 four-word records
+// retain one pending standard signal per number until a successful read.
+@export("C")
+pub fn lrc_signalfd(state: MutSlice[u64], mask: u64, size: usize, flags: u32) -> i64 {
+    if size != 8 || (flags & ~0x80800u32) != 0 { return -22; }
+    if state.len() < 257 { return -12; }
+    state[0] = mask & ~0x40100u64; return 0;
+}
+@export("C")
+pub fn lrc_signal_pending(state: MutSlice[u64], sig: u32, pid: u32, uid: u32, code: i32, value: u64) -> i64 {
+    if state.len() < 257 || sig == 0 || sig > 64 { return -22; }
+    if (state[0] & (1u64 << (sig - 1))) == 0 { return 0; }
+    let p = 1 + ((sig - 1) as usize) * 4;
+    if state[p] != 0 { return if sig >= 32 { -11 } else { 1 }; }
+    state[p] = 1; state[p + 1] = (pid as u64) | ((uid as u64) << 32);
+    state[p + 2] = code as u64; state[p + 3] = value; return 1;
+}
+@export("C")
+pub fn lrc_signalfd_read(state: MutSlice[u64], out: MutSlice[u8]) -> i64 {
+    if state.len() < 257 || out.len() < 128 { return -22; }
+    var n = 0usize;
+    for i in 0usize..64usize {
+        let p = 1 + 4 * i;
+        if state[p] == 0 || (state[0] & (1u64 << i)) == 0 { continue; }
+        if out.len() - n < 128 { break; }
+        let _ = clear(out[n..], 128);
+        put(out, n, (i + 1) as u64, 4); put(out, n + 8, state[p + 2], 4);
+        put(out, n + 12, state[p + 1], 8); put(out, n + 44, state[p + 3], 4); put(out, n + 48, state[p + 3], 8);
+        state[p] = 0; n += 128;
+    }
+    return if n == 0 { -11 } else { n as i64 };
+}
+@export("C")
+pub fn lrc_pidfd_open(state: MutSlice[u64], pid: i32, generation: u64, flags: u32) -> i64 {
+    if pid <= 0 || (flags & ~2048u32) != 0 { return -22; }
+    if generation == 0 { return -3; }
+    if state.len() < 4 { return -12; }
+    state[0] = pid as u64; state[1] = generation; state[2] = 0; state[3] = 0; return 0;
+}
+// Events 0,1,2,3 are poll, exit, reap and send_signal. A successful send
+// returns the live target pid for delivery by the thread engine.
+@export("C")
+pub fn lrc_pidfd_event(state: MutSlice[u64], generation: u64, event: u32, value: u32) -> i64 {
+    if state.len() < 4 || state[0] == 0 { return -9; }
+    if event == 0 { return match state[2] { 0 => 0i64, 1 => 1i64, _ => 17i64 }; }
+    if generation != state[1] || state[2] >= 2 { return -3; }
+    if event == 1 && state[2] == 0 { state[2] = 1; state[3] = value as u64; return 0; }
+    if event == 2 && state[2] == 1 { state[2] = 2; return 0; }
+    if event == 3 && value <= 64 { return if state[2] == 0 { state[0] as i64 } else { -3 }; }
+    return -22;
+}

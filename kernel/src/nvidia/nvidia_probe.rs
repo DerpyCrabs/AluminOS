@@ -1463,7 +1463,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,device_handle,vaspace_handle,root)?;
         }
-        if let Some(channel)=gr_channel {gr_completions+=1;gr_channels.push(channel);}
+        if let Some(mut channel)=gr_channel {channel.finish_probe()?;gr_completions+=1;gr_channels.push(channel);}
         if fault {
             if fault_events!=1 {return Err(Error::FaultRecovery {events:fault_events});}
             verify_fault_data(&transfer_buffer)?;

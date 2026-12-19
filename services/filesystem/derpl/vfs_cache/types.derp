@@ -1,0 +1,145 @@
+import std.alloc.mem.{ alloc_typed, free_typed, copy_bytes, move_bytes };
+import std.alloc.vec.{ Vec };
+
+@export("C")
+pub const REGULAR: u32 = 1;
+@export("C")
+pub const DIRECTORY: u32 = 2;
+@export("C")
+pub const SYMLINK: u32 = 7;
+@export("C")
+pub const POSITIVE: u32 = 1;
+@export("C")
+pub const NEGATIVE: u32 = 2;
+@export("C")
+pub const MISS: u32 = 0;
+@export("C")
+pub const NOT_DIRECTORY: u32 = 3;
+@export("C")
+pub const DENIED: u32 = 4;
+@export("C")
+pub const VIRTUAL: u32 = 0x80000000;
+@export("C")
+pub const MAX_PENDING_NODES: usize = 4096;
+@export("C")
+pub const MAX_NAME_BYTES: usize = 255;
+@export("C")
+pub const MAX_PATH_BYTES: usize = 4096;
+@export("C")
+pub const NUM_SHARDS: usize = 64;
+pub const INLINE: usize = 23;
+
+pub fn fits[T](p: usize, n: usize) -> bool {
+    let size = size_of::[T]();
+    return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
+}
+@repr(C)
+pub struct Bytes { pub ptr: *u8, pub len: usize = 0 }
+impl Bytes {
+    pub fn valid(self) -> bool { return fits::[u8](self.ptr as usize, self.len); }
+    pub fn slice(self) -> Slice[u8] { return trust(RawPtr) { slice_from_raw(self.ptr, self.len) }; }
+    pub fn part(self, start: usize, end: usize) -> Bytes {
+        return Bytes { ptr: trust(RawPtr) { ptr_add(self.ptr, start) }, len: end - start };
+    }
+    pub fn dot(self) -> bool { return self.len == 1 && self.slice()[0] == 46; }
+    pub fn dots(self) -> bool { return self.len == 2 && self.slice()[0] == 46 && self.slice()[1] == 46; }
+    pub fn component(self) -> bool {
+        if self.len == 0 || self.len > MAX_NAME_BYTES || !self.valid() || self.dot() || self.dots() { return false; }
+        for b in self.slice() { if b == 0 || b == 47 { return false; } }
+        return true;
+    }
+    pub fn compare(self, b: Bytes) -> i32 {
+        let x = self.slice();
+        let y = b.slice();
+        for i in 0usize..min(self.len, b.len) {
+            if x[i] != y[i] { return (x[i] as i32) - (y[i] as i32); }
+        }
+        if self.len == b.len { return 0; }
+        return if self.len < b.len { -1i32 } else { 1i32 };
+    }
+    pub fn hash(self, seed: u64) -> u64 {
+        var h = seed;
+        for b in self.slice() { h = (h ^ (b as u64)) *% 1099511628211u64; }
+        return h;
+    }
+}
+pub const SEED: u64 = 0xcbf29ce484222325;
+pub fn shard(m: u64, ino: u32, name: Bytes) -> usize {
+    let h = ((SEED ^ m) *% 1099511628211u64 ^ (ino as u64)) *% 1099511628211u64;
+    let v = name.hash(h);
+    return ((v ^ (v >> 32)) & 63) as usize;
+}
+
+// A name belongs to one table row, pending node or immutable listing.
+// Temporary views borrow its storage until that owner moves or is released.
+pub struct CompactName {
+    short: [u8; 23] = [0u8; 23], heap: *mut u8, pub len: usize = 0
+}
+impl CompactName {
+    pub fn make(b: Bytes) -> Option[CompactName] can(Alloc) {
+        if !b.valid() { return None; }
+        var n = CompactName { heap: null_mut::[u8](), len: b.len, ..default };
+        if b.len > INLINE {
+            n.heap = alloc_typed::[u8](b.len);
+            if n.heap as usize == 0 { return None; }
+            trust(RawPtr) { copy_bytes(n.heap, b.ptr, b.len); }
+        } else {
+            let src = b.slice();
+            for i in 0usize..b.len { n.short[i] = src[i]; }
+        }
+        return Some(n);
+    }
+    pub fn view(self) -> Bytes {
+        if self.len > INLINE { return Bytes { ptr: self.heap as *u8, len: self.len }; }
+        return Bytes { ptr: trust(RawPtr) { raw_ptr(self.short[0]) }, len: self.len };
+    }
+    pub fn release(self) can(Alloc) { if self.len > INLINE { free_typed::[u8](self.heap); } }
+}
+
+@repr(C)
+pub struct Timestamp { pub seconds: i64 = 0, pub nanoseconds: u32 = 0 }
+@repr(C)
+pub struct Metadata {
+    pub inode: u32 = 0, pub generation: u32 = 0, pub mode: u16 = 0, pub uid: u32 = 0, pub gid: u32 = 0, pub links: u32 = 0,
+    pub size: u64 = 0, pub sectors: u64 = 0, pub accessed: Timestamp, pub modified: Timestamp,
+    pub changed: Timestamp, pub created: Timestamp, pub has_created: bool = false
+}
+impl Metadata {
+    pub fn kind(self) -> u32 {
+        return match self.mode & 0xf000 { 0x4000 => DIRECTORY, 0x8000 => REGULAR, 0xa000 => SYMLINK, _ => 0 };
+    }
+    pub fn permits(self, uid: u32, gid: u32, bits: u16) -> bool {
+        let shift = if uid == self.uid { 6u16 } else if gid == self.gid { 3u16 } else { 0u16 };
+        return ((self.mode >> shift) & bits) == bits;
+    }
+}
+@repr(C)
+pub struct Hit {
+    pub meta: Metadata, pub meta_gen: u64 = 0, pub file_gen: u64 = 0, pub stat_valid: bool = false, pub found: bool = false
+}
+@repr(C)
+pub struct Dentry {
+    pub status: u32 = 0, pub inode: u32 = 0, pub kind: u32 = 0, pub followed: bool = false, pub ns: u64 = 0, pub uid: u32 = 0, pub gid: u32 = 0
+}
+@repr(C)
+pub struct Entry { pub inode: u32 = 0, pub kind: u32 = 0, pub name: Bytes }
+pub fn positive(ino: u32, k: u32) -> Dentry { return Dentry { status: POSITIVE, inode: ino, kind: k, ..default }; }
+pub fn valid_kind(k: u32) -> bool { return k == REGULAR || k == DIRECTORY || k == SYMLINK; }
+pub fn insert[T](inout rows: Vec[T], i: usize, item: T) -> bool can(Alloc) {
+    let end = rows.len();
+    if i > end { return false; }
+    try rows.push(item) else |e| return false;
+    if i < end {
+        // push established capacity for the whole suffix, including its
+        // new last element. Shift in one overlapping move.
+        let ptr = rows.as_mut_ptr();
+        trust(RawPtr) {
+            move_bytes(ptr_add(ptr, i + 1) as *mut u8, ptr_add(ptr, i) as *u8, (end - i) * size_of::[T]());
+        }
+        rows.at[i] = item;
+    }
+    return true;
+}
+pub fn empty() -> Bytes { return Bytes { ptr: null_ptr::[u8](), len: 0 }; }
+pub fn absent() -> Hit { return Hit { meta: blank(), ..default }; }
+pub fn blank() -> Metadata { let t = Timestamp { ..default }; return Metadata { accessed: t, modified: t, changed: t, created: t, ..default }; }

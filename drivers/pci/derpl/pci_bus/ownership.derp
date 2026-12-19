@@ -1,0 +1,410 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import registers.{ PciReply, PciIo, INVALID, DENIED, UNKNOWN, checked, status, read };
+import bars.{ bounds, subregion };
+import reset.{ suspend_pm_d3hot };
+import capabilities.{ PciMsiLayout, PciMsixLayout, PciBarLengths, prepare_msi, activate_msi, disable_msi,
+    prepare_msix, activate_msix, translation_off, admit_bus_master };
+
+@repr(C)
+pub struct PciClaimResult {
+    pub status: u32 = 0u32, pub owner: u32 = 0u32,
+    pub start: u64 = 0u64, pub owner_start: u64 = 0u64, pub owner_end: u64 = 0u64, pub device: bool = false,
+}
+
+@repr(C)
+pub struct PciSpan { pub start: u64 = 0u64, pub end: u64 = 0u64, pub device: bool = false }
+@repr(C)
+pub struct PciExclusions { pub ctx: u64, pub count: u32, pub get: fn(u64, u32) -> PciSpan }
+@repr(C)
+pub struct PciBorrow {
+    pub owner: u32, pub index: u32, pub offset: u64, pub bytes: u64, pub max_pages: u64, pub wc: bool,
+}
+
+pub linear struct DeviceClaim { bdf: u32, ecam: u64 }
+pub linear struct BarLease { tag: u64, offset: u64, bytes: u64, wc: bool }
+pub linear struct MsiLease { tag: u64, layout: PciMsiLayout, service: bool, active: bool }
+pub linear struct MsixLease { tag: u64, layout: PciMsixLayout, active: bool }
+enum Device { Free, Claimed(DeviceClaim) }
+enum Borrow { Free, Held(BarLease) }
+enum Route { Free, Single(MsiLease), Table(MsixLease) }
+struct Resource { start: u64 = 0u64, end: u64 = 0u64, prefetch: bool = false }
+struct State { failed: bool = false, memory: bool = false, frozen: bool = false }
+linear struct Host {
+    poisoned: bool, last: u64, count: usize, claims: [Device; 256], states: [State; 256],
+    bars: [Resource; 1536], borrowed: [Borrow; 1536], routes: [Route; 256],
+}
+
+static HOST: StaticIrqLinearOrderedMutex[Host, 2] = StaticIrqLinearOrderedMutex::[Host, 2].new(Host {
+        poisoned: false, last: 0u64, count: 0usize, claims: [Device.Free; 256], states: [State { ..default }; 256],
+        bars: [Resource { ..default }; 1536], borrowed: [Borrow.Free; 1536], routes: [Route.Free; 256],
+    });
+
+@max_stack(4096)
+fn witness(start: u64, lo: u64, hi: u64, device: bool) -> PciClaimResult
+ensures(result.status == DENIED && result.start == start && result.owner_start == lo && result.owner_end == hi && result.device == device) {
+    return PciClaimResult { status: DENIED, start: start, owner_start: lo, owner_end: hi, device: device, ..default };
+}
+
+@max_stack(4096)
+fn conflict(h: Host, start: u64, end: u64, excluded: PciExclusions) -> PciClaimResult
+ensures(result.status != DENIED || (result.start == start && result.owner_start < end && start < result.owner_end)) {
+    for i in 0usize..256usize {
+        if i >= h.count { break; }
+        if let Device.Claimed(d) = h.claims[i] {
+            if d.ecam > u64.MAX - 4096u64 { return PciClaimResult { status: INVALID, ..default }; }
+            let top = d.ecam + 4096u64;
+            if start < top && d.ecam < end { return witness(start, d.ecam, top, true); }
+        }
+        for j in 0usize..6usize {
+            let b = h.bars[i * 6usize + j];
+            if start < b.end && b.start < end { return witness(start, b.start, b.end, true); }
+        }
+    }
+    let get = excluded.get;
+    for k in 0u32..excluded.count {
+        let span = get(excluded.ctx, k);
+        if span.end <= span.start { return PciClaimResult { status: INVALID, ..default }; }
+        if start < span.end && span.start < end { return witness(start, span.start, span.end, span.device); }
+    }
+    return PciClaimResult { ..default };
+}
+
+// BDF packs segment, bus, device and function from most to least significant.
+@max_stack(4096)
+fn insert(inout h: Host, bdf: u32, ecam: u64, excluded: PciExclusions) -> PciClaimResult
+ensures(result.status != 0u32 || (!h.poisoned && result.owner > 0u32 && result.owner <= 256u32 &&
+    h.count == (result.owner as usize) && (ecam & 4095u64) == 0u64 && ecam <= u64.MAX - 4096u64)) {
+    if h.poisoned { return PciClaimResult { status: DENIED, ..default }; }
+    if (ecam & 4095u64) != 0u64 || ecam > u64.MAX - 4096u64 { return PciClaimResult { status: INVALID, ..default }; }
+    let hit = conflict(h, ecam, ecam + 4096u64, excluded);
+    if hit.status != 0u32 { return hit; }
+    for j in 0usize..256usize {
+        if j >= h.count { break; }
+        if let Device.Claimed(d) = h.claims[j] {
+            if d.bdf == bdf { return PciClaimResult { status: DENIED, ..default }; }
+        }
+    }
+    let i = h.count;
+    if i >= 256usize { return PciClaimResult { status: 2u32, ..default }; }
+    let slot = inout h.claims[i];
+    match move slot {
+        Device.Claimed(d) => { slot = Device.Claimed(move d); return PciClaimResult { status: DENIED, ..default }; },
+        Device.Free => { slot = Device.Claimed(DeviceClaim { bdf: bdf, ecam: ecam }); },
+    }
+    h.count = i + 1usize;
+    return PciClaimResult { owner: (i as u32) + 1u32, ..default };
+}
+
+@max_stack(4096)
+pub fn claim(bdf: u32, ecam: u64, excluded: PciExclusions) -> PciClaimResult can(LockLevel <= 2) {
+    return HOST.with::[PciClaimResult](|inout h| insert(inout h, bdf, ecam, excluded));
+}
+
+@max_stack(4096)
+fn index_of(h: Host, owner: u32) -> usize
+ensures(result == 256usize || (result < 256usize && result < h.count && owner == (result as u32) + 1u32 && !h.poisoned)) {
+    if h.poisoned || owner == 0u32 || owner > 256u32 { return 256usize; }
+    let i = (owner - 1u32) as usize;
+    if i >= h.count || h.states[i].failed || h.states[i].frozen { return 256usize; }
+    return i;
+}
+
+@max_stack(4096)
+pub fn reserve_bar(owner: u32, index: u32, start: u64, bytes: u64, prefetch: bool, excluded: PciExclusions) -> PciClaimResult can(LockLevel <= 2) {
+    return HOST.with::[PciClaimResult](|inout h| {
+            let i = index_of(h, owner);
+            if i >= 256usize || h.states[i].memory { return PciClaimResult { status: DENIED, ..default }; }
+            if index >= 6u32 || bytes == 0u64 || bytes > u64.MAX - start { return PciClaimResult { status: INVALID, ..default }; }
+            let k = i * 6usize + (index as usize);
+            if h.bars[k].end != 0u64 { return PciClaimResult { status: DENIED, ..default }; }
+            let hit = conflict(h, start, start + bytes, excluded);
+            if hit.status != 0u32 { return hit; }
+            h.bars[k] = Resource { start: start, end: start + bytes, prefetch: prefetch };
+            return PciClaimResult { owner: owner, ..default };
+        });
+}
+
+@max_stack(4096)
+fn borrow_bar(inout h: Host, r: PciBorrow) -> PciReply
+ensures(result.status != 0u32 || (result.value != 0u64 && result.value == h.last && r.index < 6u32 && !h.poisoned &&
+    r.bytes != 0u64 && (!r.wc || ((r.offset | r.bytes) & 4095u64) == 0u64))) {
+    let i = index_of(h, r.owner);
+    if i >= 256usize || r.index >= 6u32 || h.last == u64.MAX { return PciReply { status: DENIED, ..default }; }
+    let k = i * 6usize + (r.index as usize);
+    let b = h.bars[k];
+    if b.end <= b.start { return PciReply { status: INVALID, ..default }; }
+    if r.wc && (!h.states[i].memory || !b.prefetch || ((b.start | r.offset | r.bytes) & 4095u64) != 0u64) { return PciReply { status: DENIED, ..default }; }
+    let addr = subregion(b.start, b.end - b.start, r.offset, r.bytes);
+    if addr.status != 0u32 { return addr; }
+    if r.bytes > u64.MAX - addr.value || addr.value + r.bytes > u64.MAX - 4095u64 { return PciReply { status: INVALID, ..default }; }
+    let top = (addr.value + r.bytes + 4095u64) >> 12u64;
+    let first = addr.value >> 12u64;
+    if top < first || (!r.wc && top - first > r.max_pages) { return PciReply { status: UNKNOWN, ..default }; }
+    let slot = inout h.borrowed[k];
+    match move slot {
+        Borrow.Held(borrowed) => { slot = Borrow.Held(move borrowed); return PciReply { status: DENIED, ..default }; },
+        Borrow.Free => {
+            h.last += 1u64;
+            slot = Borrow.Held(BarLease { tag: h.last, offset: r.offset, bytes: r.bytes, wc: r.wc });
+            return PciReply { value: h.last, ..default };
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn bar_window(r: PciBorrow) -> PciReply can(LockLevel <= 2) {
+    return HOST.with::[PciReply](|inout h| borrow_bar(inout h, r));
+}
+
+@max_stack(4096)
+pub fn bar_access(owner: u32, index: u32, tag: u64, offset: u64, bytes: u64) -> PciReply can(LockLevel <= 2) {
+    return HOST.with::[PciReply](|inout h| {
+            let i = index_of(h, owner);
+            if i < 256usize && index < 6u32 && h.states[i].memory {
+                if let Borrow.Held(b) = h.borrowed[i * 6usize + (index as usize)] {
+                    if tag == b.tag {
+                        if !b.wc && !bounds(b.bytes, offset, bytes) { return PciReply { status: INVALID, ..default }; }
+                        return subregion(b.offset, b.bytes, offset, bytes);
+                    }
+                }
+            }
+            return PciReply { status: DENIED, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn release_bar(owner: u32, index: u32, tag: u64) -> bool can(LockLevel <= 2) {
+    return HOST.with::[bool](|inout h| {
+            if owner == 0u32 || owner > 256u32 || index >= 6u32 { return false; }
+            let i = (owner - 1u32) as usize;
+            if h.states[i].frozen { return false; }
+            let slot = inout h.borrowed[i * 6usize + (index as usize)];
+            match move slot {
+                Borrow.Free => { slot = Borrow.Free; return false; },
+                Borrow.Held(b) => {
+                    if b.tag != tag { slot = Borrow.Held(move b); return false; }
+                    let BarLease { tag: _, offset: _, bytes: _, wc: _ } = move b;
+                    slot = Borrow.Free;
+                    return true;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn poisoned() -> bool can(LockLevel <= 2) {
+    return HOST.with::[bool](|inout h| h.poisoned);
+}
+
+@max_stack(4096)
+fn quarantine(inout h: Host, i: usize, io: PciIo, cmd: u32) -> u32
+requires(i < 256usize)
+ensures(h.states[i].failed && (result == 0u32 || h.poisoned)) {
+    h.states[i].failed = true;
+    let code = status(checked(io, 4, 2, cmd & ~7u32));
+    if code != 0u32 { h.poisoned = true; }
+    return code;
+}
+
+@max_stack(4096)
+pub fn quarantine_decode(owner: u32, io: PciIo, cmd: u32) -> u32 can(LockLevel <= 2) {
+    return HOST.with::[u32](|inout h| {
+            if owner == 0u32 || owner > 256u32 || (owner as usize) > h.count { return DENIED; }
+            return quarantine(inout h, (owner - 1u32) as usize, io, cmd);
+        });
+}
+
+@max_stack(4096)
+pub fn enable(owner: u32, io: PciIo, master: bool, domain_matches: bool) -> u32 can(LockLevel <= 2) {
+    return HOST.with::[u32](|inout h| {
+            let i = index_of(h, owner);
+            if i >= 256usize || (master && !domain_matches) { return DENIED; }
+            let initial = match read(io, 4, 2) { Ok(v) => v, Err(e) => { return e; }, };
+            if (initial & 4u32) != 0u32 { return DENIED; }
+            let off = translation_off(io);
+            if off != 0u32 { return off; }
+            if master {
+                var held = false;
+                for j in 0usize..6usize {
+                    if let Borrow.Held(b) = h.borrowed[i * 6usize + j] {
+                        if b.wc { return DENIED; }
+                        held = true;
+                    }
+                }
+                if !held { return DENIED; }
+            }
+            let cmd = match read(io, 4, 2) { Ok(v) => v, Err(e) => { return e; }, };
+            let next = if master { cmd } else { (cmd & ~5u32) | 2u32 };
+            let code = if master { status(admit_bus_master(io)) } else { status(checked(io, 4, 2, next)) };
+            if code != 0u32 { let cleanup = quarantine(inout h, i, io, next); return code; }
+            h.states[i].memory = true;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn runtime_transfer(owner: u32, cpu_zero: bool) -> bool can(LockLevel <= 2) {
+    return HOST.with::[bool](|inout h| {
+            let i = index_of(h, owner);
+            if !cpu_zero || i >= 256usize || !h.states[i].memory { return false; }
+            var held = false;
+            for j in 0usize..6usize {
+                let k = i * 6usize + j;
+                let bar = h.bars[k];
+                if bar.end == 0u64 { continue; }
+                if let Borrow.Held(b) = h.borrowed[k] {
+                    if b.wc || b.offset != 0u64 || bar.start >= bar.end || b.bytes != bar.end - bar.start { return false; }
+                    held = true;
+                } else { return false; }
+            }
+            if !held { return false; }
+            h.states[i].frozen = true;
+            return true;
+        });
+}
+
+@repr(C)
+pub struct PciIrqContext {
+    pub owner: u32, pub cpu_zero: bool, pub masked: bool, pub idle: bool,
+    pub domain_matches: bool, pub direct: bool, pub service: bool,
+}
+@repr(C)
+pub struct PciIrqResult {
+    pub tag: u64 = 0u64, pub status: u32 = 0u32,
+    pub table: PciMsixLayout,
+}
+
+@max_stack(4096)
+fn begin_route(inout h: Host, io: PciIo, c: PciIrqContext, msix: bool) -> PciIrqResult
+ensures(result.status != 0u32 || (result.tag == h.last && result.tag != 0u64 && c.cpu_zero && !h.poisoned)) {
+    let i = index_of(h, c.owner);
+    if i >= 256usize || !c.cpu_zero || h.last == u64.MAX { return PciIrqResult { table: PciMsixLayout { ..default }, status: DENIED, ..default }; }
+    if msix || c.service {
+        if !c.masked { return PciIrqResult { table: PciMsixLayout { ..default }, status: DENIED, ..default }; }
+    } else {
+        if !c.domain_matches || !c.direct || !c.idle { return PciIrqResult { table: PciMsixLayout { ..default }, status: DENIED, ..default }; }
+        if let Device.Claimed(d) = h.claims[i] {
+            if d.bdf > 65535u32 { return PciIrqResult { table: PciMsixLayout { ..default }, status: DENIED, ..default }; }
+        }
+    }
+    let slot = inout h.routes[i];
+    match move slot {
+        Route.Single(m) => { slot = Route.Single(move m); return PciIrqResult { table: PciMsixLayout { ..default }, status: DENIED, ..default }; },
+        Route.Table(t) => { slot = Route.Table(move t); return PciIrqResult { table: PciMsixLayout { ..default }, status: DENIED, ..default }; },
+        Route.Free => {
+            if msix {
+                var bars = PciBarLengths { bytes: [0u64; 6] };
+                for j in 0usize..6usize {
+                    let k = i * 6usize + j;
+                    let r = h.bars[k];
+                    if let Borrow.Held(b) = h.borrowed[k] {
+                        if !b.wc && b.offset == 0u64 && r.end > r.start && b.bytes == r.end - r.start { bars.bytes[j] = b.bytes; }
+                    }
+                }
+                let layout = prepare_msix(io, bars);
+                if layout.status != 0u32 { h.states[i].failed = true; slot = Route.Free; return PciIrqResult { table: PciMsixLayout { ..default }, status: layout.status, ..default }; }
+                h.last += 1u64;
+                slot = Route.Table(MsixLease { tag: h.last, layout: layout, active: false });
+                return PciIrqResult { tag: h.last, table: layout, ..default };
+            }
+            let l = prepare_msi(io);
+            if l.status != 0u32 { slot = Route.Free; return PciIrqResult { table: PciMsixLayout { ..default }, status: l.status, ..default }; }
+            h.last += 1u64;
+            slot = Route.Single(MsiLease { tag: h.last, layout: l, service: c.service, active: false });
+            return PciIrqResult { table: PciMsixLayout { ..default }, tag: h.last, ..default };
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn prepare_route(io: PciIo, c: PciIrqContext, msix: bool) -> PciIrqResult can(LockLevel <= 2) {
+    return HOST.with::[PciIrqResult](|inout h| begin_route(inout h, io, c, msix));
+}
+
+@max_stack(4096)
+pub fn activate_route(io: PciIo, c: PciIrqContext, tag: u64, address: u64, data: u32) -> u32 can(LockLevel <= 2) {
+    return HOST.with::[u32](|inout h| {
+            let i = index_of(h, c.owner);
+            if i >= 256usize || !c.cpu_zero { return DENIED; }
+            let slot = inout h.routes[i];
+            match move slot {
+                Route.Free => { slot = Route.Free; return DENIED; },
+                Route.Single(lease) => {
+                    var m = move lease;
+                    if m.tag != tag || m.active || m.service != c.service || (m.service && !c.masked) { slot = Route.Single(move m); return DENIED; }
+                    let code = status(activate_msi(io, m.layout, address, data));
+                    m.active = code == 0u32;
+                    if code != 0u32 { h.states[i].failed = true; }
+                    slot = Route.Single(move m);
+                    return code;
+                },
+                Route.Table(lease) => {
+                    var t = move lease;
+                    if t.tag != tag || t.active || !c.masked { slot = Route.Table(move t); return DENIED; }
+                    let code = status(activate_msix(io, t.layout));
+                    t.active = code == 0u32;
+                    if code != 0u32 { h.states[i].failed = true; }
+                    slot = Route.Table(move t);
+                    return code;
+                },
+            }
+        });
+}
+
+// A pending single-message allocation may be cancelled before programming.
+@max_stack(4096)
+pub fn release_msi(io: PciIo, c: PciIrqContext, tag: u64, cancel: bool) -> u32 can(LockLevel <= 2) {
+    return HOST.with::[u32](|inout h| {
+            let i = index_of(h, c.owner);
+            if i >= 256usize || !c.cpu_zero { return DENIED; }
+            let slot = inout h.routes[i];
+            match move slot {
+                Route.Free => { slot = Route.Free; return DENIED; },
+                Route.Table(t) => { slot = Route.Table(move t); return DENIED; },
+                Route.Single(m) => {
+                    if m.tag != tag || m.active == cancel || m.service != c.service { slot = Route.Single(move m); return DENIED; }
+                    if m.active {
+                        let code = status(disable_msi(io, m.layout));
+                        if code != 0u32 { h.states[i].failed = true; slot = Route.Single(move m); return code; }
+                    }
+                    let MsiLease { tag: _, layout: _, service: _, active: _ } = move m;
+                    slot = Route.Free;
+                    return 0u32;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn config_read(owner: u32, io: PciIo, offset: u64, width: u64) -> PciReply can(LockLevel <= 2) {
+    return HOST.with::[PciReply](|inout h| {
+            if width > 4u64 || !bounds(4096, offset, width) { return PciReply { status: INVALID, ..default }; }
+            if index_of(h, owner) >= 256usize { return PciReply { status: DENIED, ..default }; }
+            return match read(io, offset as u32, width as u32) {
+                Ok(v) => PciReply { value: v as u64, ..default }, Err(e) => PciReply { status: e, ..default },
+            };
+        });
+}
+
+@max_stack(4096)
+pub fn bar_bytes(owner: u32, index: u32) -> PciReply can(LockLevel <= 2) {
+    return HOST.with::[PciReply](|inout h| {
+            let i = index_of(h, owner);
+            if i >= 256usize { return PciReply { status: DENIED, ..default }; }
+            if index >= 6u32 { return PciReply { status: INVALID, ..default }; }
+            let b = h.bars[i * 6usize + (index as usize)];
+            if b.end <= b.start { return PciReply { status: INVALID, ..default }; }
+            return PciReply { value: b.end - b.start, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn suspend(owner: u32, io: PciIo) -> PciReply can(LockLevel <= 2) {
+    return HOST.with::[PciReply](|inout h| {
+            let i = index_of(h, owner);
+            if i >= 256usize { return PciReply { status: DENIED, ..default }; }
+            let r = suspend_pm_d3hot(io);
+            if r.status == 0u32 && r.value != 0u64 { h.states[i].memory = false; }
+            return r;
+        });
+}

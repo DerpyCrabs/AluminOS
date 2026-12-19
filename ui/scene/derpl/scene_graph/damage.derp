@@ -1,0 +1,199 @@
+import geometry.{ Rect, Area, area };
+import std.alloc.vec.{ Vec };
+
+// Kinds are clean, partial, full. A clipped full-height row range remains partial.
+@repr(C)
+pub struct Rows { pub kind: u32 = 0, pub first: u32 = 0, pub end: u32 = 0 }
+impl Rows {
+    pub fn include(self, b: Rows) -> Rows {
+        if self.kind == 2 || b.kind == 0 { return self; }
+        if self.kind == 0 || b.kind == 2 { return b; }
+        return Rows { kind: 1, first: min(self.first, b.first), end: max(self.end, b.end) };
+    }
+    pub fn range(self, h: u32) -> Rows {
+        if self.kind == 2 && h > 0 { return Rows { kind: 1, end: h, ..default }; }
+        if self.kind == 1 && self.first < self.end && self.end <= h { return self; }
+        return Rows { ..default };
+    }
+}
+pub fn clipped(view: Rect, change: Rect) -> Area {
+    return view.at(0, 0).intersect(change.at(0, 0)).local(view.x as i64, view.y as i64);
+}
+pub fn rows(a: Area) -> Rows {
+    if a.empty() { return Rows { ..default }; }
+    return Rows { kind: 1, first: a.y, end: a.bottom() };
+}
+
+// The fixed wire representation belongs to the display queue. CPU repaint
+// uses an independent, growable sweep and never widens the supplied union.
+@repr(C)
+pub struct Region { pub full: u32 = 0, pub len: u32 = 0, pub rects: [Area; 16] }
+pub fn clean() -> Region { return Region { rects: [Area { ..default }; 16], ..default }; }
+
+// Both damage and opaque coverage require the same swap removal order.
+// Return the surviving prefix and the pending rectangle, if any.
+pub fn coalesce(items: MutSlice[Area], inout count: usize, incoming: Area) -> Option[Area] {
+    var r = incoming;
+    loop {
+        for j in 0usize..count { if items[j].contains(r) { return None; } }
+        var i = 0usize;
+        var again = false;
+        while i < count {
+            let a = items[i];
+            if r.contains(a) {
+                count -= 1;
+                items[i] = items[count];
+                continue;
+            }
+            if let Some(joined) = r.merge(a) {
+                r = joined;
+                count -= 1;
+                items[i] = items[count];
+                again = true;
+                break;
+            }
+            i += 1;
+        }
+        if !again { return Some(r); }
+    }
+}
+impl Region {
+    pub fn count(self) -> usize { return min(self.len as usize, 16usize); }
+    pub fn add(inout self, a: Area) {
+        if a.empty() || self.full != 0 { return; }
+        var n = self.count();
+        let pending = coalesce(self.rects.as_mut_slice(), inout n, a);
+        self.len = n as u32;
+        let r = pending ?? return;
+        if n < 16 {
+            self.rects[n] = r;
+            self.len += 1;
+            return;
+        }
+        // Least additional clean pixels, stable first-pair tie breaking.
+        var best = u64.MAX;
+        var left = 0usize;
+        var right = n;
+        var merged = r;
+        for i in 0usize..n {
+            for j in (i + 1)..(n + 1) {
+                let x = self.rects[i];
+                let y = if j == n { r } else { self.rects[j] };
+                let box_area = x.union_box(y);
+                let cost = saturating_sub(saturating_sub(box_area.pixels(), x.pixels()), y.pixels() - x.intersect(y).pixels());
+                if cost < best { best = cost; left = i; right = j; merged = box_area; }
+            }
+        }
+        self.rects[left] = merged;
+        if right < n { self.rects[right] = r; }
+    }
+    pub fn include(inout self, b: Region) {
+        if b.full != 0 { self.full = 1; self.len = 0; return; }
+        for i in 0usize..b.count() { self.add(b.rects[i]); }
+    }
+    pub fn bounding_rows(self, h: u32) -> Rows {
+        var result = Rows { ..default };
+        if h == 0 { return result; }
+        if self.full != 0 { return Rows { kind: 2, ..default }; }
+        for i in 0usize..self.count() {
+            let a = self.rects[i];
+            let end = min(a.bottom(), h);
+            if a.y < end { result = result.include(Rows { kind: 1, first: a.y, end: end }); }
+        }
+        return result;
+    }
+    pub fn bounding_rect(self, w: u32, h: u32) -> Area {
+        let screen = area(0, 0, w, h);
+        var result = Area { ..default };
+        if screen.empty() { return result; }
+        if self.full != 0 { return screen; }
+        for i in 0usize..self.count() {
+            let a = self.rects[i].intersect(screen);
+            if !a.empty() { result = if result.empty() { a } else { result.union_box(a) }; }
+        }
+        return result;
+    }
+    pub fn disjoint(self, w: u32, h: u32, inout out: Vec[Area]) -> bool can(Alloc) {
+        let screen = area(0, 0, w, h);
+        if screen.empty() { return true; }
+        if self.full != 0 { try out.push(screen) else |e| return false; return true; }
+        var batch = DamageBatch.new();
+        defer (move batch).dispose();
+        var overlap = false;
+        for i in 0usize..self.count() {
+            let a = self.rects[i].intersect(screen);
+            if a.empty() { continue; }
+            if a.contains(screen) { try out.push(screen) else |e| return false; return true; }
+            for j in 0usize..batch.areas.len() {
+                if !a.intersect(batch.areas.at[j]).empty() { overlap = true; }
+            }
+            try batch.areas.push(a) else |e| return false;
+        }
+        if !overlap {
+            try out.extend_from_slice(batch.areas.as_slice()) else |e| return false;
+            return true;
+        }
+        return batch.sweep(inout out, true, self.bounding_rect(w, h));
+    }
+}
+
+pub linear struct DamageBatch { areas: Vec[Area] }
+impl DamageBatch {
+    pub fn new() -> DamageBatch { return DamageBatch { areas: Vec::[Area].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let DamageBatch { areas } = move self;
+        (move areas).dispose();
+    }
+    pub fn push(inout self, a: Area) -> bool can(Alloc) {
+        if !a.empty() { try self.areas.push(a) else |e| return false; }
+        return true;
+    }
+    pub fn finish(own self, inout out: Vec[Area]) -> bool can(Alloc) {
+        var batch = move self;
+        defer (move batch).dispose();
+        return batch.sweep(inout out, false, Area { ..default });
+    }
+    fn sweep(inout self, inout out: Vec[Area], bounded: bool, bbox: Area) -> bool can(Alloc) {
+        var edges = Vec::[u32].new();
+        defer (move edges).dispose();
+        for i in 0usize..self.areas.len() {
+            let a = self.areas.at[i];
+            try edges.push(a.y) else |e| return false;
+            try edges.push(a.bottom()) else |e| return false;
+        }
+        edges.sort_by(|a, b| { return a < b; });
+        self.areas.sort_by(|a, b| { return a.x < b.x || (a.x == b.x && a.width < b.width); });
+        for i in 1usize..edges.len() {
+            let y = edges.at[i - 1];
+            let end = edges.at[i];
+            if y == end { continue; }
+            var run = Area { ..default };
+            for j in 0usize..self.areas.len() {
+                let a = self.areas.at[j];
+                if a.y > y || a.bottom() < end { continue; }
+                if !run.empty() && a.x <= run.right() {
+                    run.width = max(a.right(), run.right()) - run.x;
+                } else {
+                    if !append_span(inout out, run, bounded) { return false; }
+                    run = area(a.x, y, a.width, end - y);
+                }
+            }
+            if !append_span(inout out, run, bounded) { return false; }
+            if bounded && out.len() > 64 {
+                out.clear();
+                try out.push(bbox) else |e| return false;
+                return true;
+            }
+        }
+        return true;
+    }
+}
+fn append_span(inout out: Vec[Area], a: Area, bounded: bool) -> bool can(Alloc) {
+    if a.empty() { return true; }
+    if bounded && out.len() > 0 {
+        let i = out.len() - 1;
+        let previous = out.at[i]; if let Some(joined) = previous.merge(a) { out.at[i] = joined; return true; }
+    }
+    try out.push(a) else |e| return false;
+    return true;
+}

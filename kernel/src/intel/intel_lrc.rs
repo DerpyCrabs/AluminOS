@@ -210,6 +210,7 @@ pub fn completion_commands(address:u64,value:u32)->Result<[u32;8],Error>{
 /// Xe-LPG batch dispatch, including the predicate restore/disable workaround.
 /// The batch is PPGTT; the retained workaround helper is GGTT. Completion
 /// follows return from both batches, with no CPU fabrication of the receipt.
+#[allow(dead_code)]
 pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
     if batch==0 || batch&7!=0 || batch>=1u64<<48{return Err(Error::Address);}
     if address>=1u64<<32{return Err(Error::Address);}
@@ -241,6 +242,7 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
 /// cache drain (`0x101010a1`) because ANV emits exact Vulkan barrier flushes
 /// inside its command buffers. Cross-client switches and unbinds emit
 /// `cache_flush_packet` to drain all caches before ownership changes.
+#[allow(dead_code)]
 pub fn pipelined_batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
     let mut words=batch_commands(batch,address,value)?;
     words[18..30].fill(0);
@@ -250,6 +252,7 @@ pub fn pipelined_batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40
 /// Standalone full GPU cache drain (`Wa_14016712196` + `0x101010a1`) followed
 /// by a post-sync receipt write and user interrupt. Issued once at cross-client
 /// switch or unbind boundaries after pipelined batches.
+#[allow(dead_code)]
 pub fn cache_flush_packet(address:u64,value:u64)->Result<[u32;40],Error>{
     let mut words=retirement_packet(address,value)?;
     words[18..24].copy_from_slice(&[0x7a000004,1,0,0,0,0]);
@@ -258,6 +261,7 @@ pub fn cache_flush_packet(address:u64,value:u64)->Result<[u32;40],Error>{
 }
 
 /// Signal a receipt after an ordered prefix that already drained its batch caches.
+#[allow(dead_code)]
 pub fn retirement_packet(address:u64,value:u64)->Result<[u32;40],Error>{
     if address>=1u64<<32{return Err(Error::Address);}
     let mut completion=completion_commands(address,value as u32)?;

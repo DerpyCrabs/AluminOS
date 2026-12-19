@@ -1,0 +1,698 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import timeline.{ open, publish, retire, reject, status, acknowledge };
+
+// A level-2 transaction may inspect a level-1 GPU timeline. Neither lock
+// spans a Rust callback, a wait for a fence, or a browser_session operation.
+@export("C")
+pub const DW_DESKTOP: u8 = 0u8;
+@export("C")
+pub const DW_REQUESTED: u8 = 1u8;
+@export("C")
+pub const DW_EXCLUSIVE: u8 = 2u8;
+@export("C")
+pub const DW_RESTORING: u8 = 3u8;
+
+// The single boot-lifetime scanout lease moves through four phases. A
+// snapshot carries its generation but cannot authorize a transition alone.
+pub linear struct ScanoutLease { state: Claim }
+
+@repr(C)
+pub struct Claim { pub phase: u8, pub generation: u64 }
+
+pub linear struct WindowLease { id: u64 }
+enum Window { Empty, Live(WindowLease) }
+pub linear struct ReceiptLease { sequence: u64, chain: usize, receipt: u64 }
+enum Flight { Empty, Taken(ReceiptLease) }
+
+@repr(C)
+pub struct Frame {
+    pub sequence: u64 = 0, pub due: u64 = 0, pub input_ns: u64 = 0,
+    pub left: u32 = 0, pub top: u32 = 0, pub right: u32 = 0, pub bottom: u32 = 0,
+}
+
+@repr(C)
+pub struct Client {
+    pub live: bool = false,
+    pub parent: u64 = 0,
+    pub hidden: bool = false,
+    pub relative_on_map: bool = false,
+    pub buttons: u32 = 0,
+    pub input_ns: u64 = 0,
+    pub pending: bool = false,
+    pub chain: usize = 0,
+    pub receipt: u64 = 0,
+}
+
+@repr(C)
+pub struct Entry {
+    pub id: u64 = 0, pub next: usize = 0, pub parent: u64 = 0,
+    pub ready: u64 = 0, pub retired: bool = false,
+}
+
+// The browser session admits at most 128 native surfaces and 128 producers.
+// Its handles are never reused. Destroying a live lease is the close-once gate.
+const N: usize = 128usize;
+linear struct Session {
+    scanout: ScanoutLease,
+    resume: bool,
+    stopping: bool,
+    windows: [Window; N],
+    clients: [Client; N],
+    close: [bool; N],
+    flights: [Flight; N],
+    frames: [Frame; N],
+    committed: [bool; N],
+    acknowledged: [bool; N],
+    shell: bool,
+    relative: bool,
+    epoch: u64,
+    drained: u64,
+    application: u64,
+    tickets: [u64; N],
+    count: usize,
+}
+
+static SESSION: StaticIrqLinearOrderedMutex[Session, 2] = StaticIrqLinearOrderedMutex::[Session, 2].new(Session {
+        scanout: ScanoutLease { state: Claim { phase: DW_DESKTOP, generation: 0u64 } }, resume: false, stopping: false,
+        windows: [Window.Empty; 128], clients: [Client { ..default }; 128], close: [false; 128],
+        flights: [Flight.Empty; 128], frames: [Frame { ..default }; 128], committed: [false; 128], acknowledged: [false; 128],
+        shell: false, relative: false, epoch: 0u64, drained: 0u64,
+        application: 0u64, tickets: [0u64; 128], count: 0usize,
+    });
+
+@max_stack(4096)
+@export("C")
+pub fn dw_scanout() -> Claim can(LockLevel <= 2) {
+    return SESSION.with::[Claim](|inout s| { return s.scanout.state; });
+}
+
+@max_stack(4096)
+fn request(inout l: Claim, before: Claim)
+requires(l.phase == before.phase && l.generation == before.generation)
+ensures(before.phase != DW_DESKTOP || before.generation == u64.MAX ||
+    (l.phase == DW_REQUESTED && l.generation == before.generation + 1u64 && l.generation > before.generation))
+ensures((before.phase == DW_DESKTOP && before.generation < u64.MAX) ||
+    (l.phase == before.phase && l.generation == before.generation)) {
+    if l.phase == DW_DESKTOP && l.generation != u64.MAX {
+        l.generation += 1u64;
+        l.phase = DW_REQUESTED;
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_claim() -> Claim can(LockLevel <= 2) {
+    return SESSION.with::[Claim](|inout s| {
+            if s.stopping { return Claim { phase: DW_DESKTOP, generation: 0u64 }; }
+            let before = s.scanout.state;
+            request(inout s.scanout.state, before);
+            return s.scanout.state;
+        });
+}
+
+// A stale deadline or retirement callback cannot affect a later claimant.
+@max_stack(4096)
+fn resolve(inout l: Claim, before: Claim, generation: u64, grant: bool, stopping: bool) -> bool
+requires(l.phase == before.phase && l.generation == before.generation)
+ensures(result == (!stopping && generation != 0u64 && generation == before.generation && before.phase == DW_REQUESTED))
+ensures(l.generation == before.generation)
+ensures(result || l.phase == before.phase)
+ensures(!result || l.phase == (if grant { DW_EXCLUSIVE } else { DW_DESKTOP }))
+ensures(before.phase != DW_EXCLUSIVE || (!result && l.phase == DW_EXCLUSIVE)) {
+    if stopping || generation == 0u64 || generation != l.generation || l.phase != DW_REQUESTED { return false; }
+    l.phase = if grant { DW_EXCLUSIVE } else { DW_DESKTOP };
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_resolve(generation: u64, grant: bool) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let before = s.scanout.state;
+            return resolve(inout s.scanout.state, before, generation, grant, s.stopping);
+        });
+}
+
+@max_stack(4096)
+fn release(inout l: Claim, before: Claim, shutdown: bool) -> bool
+requires(l.phase == before.phase && l.generation == before.generation)
+ensures(result == (!shutdown && before.phase == DW_EXCLUSIVE))
+ensures(l.generation == before.generation)
+ensures(!result || l.phase == DW_RESTORING)
+ensures(before.phase != DW_REQUESTED || l.phase == DW_DESKTOP)
+ensures(result || before.phase == DW_REQUESTED || l.phase == before.phase) {
+    if l.phase == DW_REQUESTED { l.phase = DW_DESKTOP; }
+    else if !shutdown && l.phase == DW_EXCLUSIVE { l.phase = DW_RESTORING; return true; }
+    return false;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_release() -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| { let before = s.scanout.state; return release(inout s.scanout.state, before, false); });
+}
+
+// Queue restoration only after Rust has drained fullscreen input and hidden
+// the direct surface. The compositor must restore before admitting a new claim.
+@max_stack(4096)
+@export("C")
+pub fn dw_queue_resume() can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| { if s.scanout.state.phase == DW_RESTORING { s.resume = true; } });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_resume_pending(take: bool) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let ready = s.resume;
+            if take { s.resume = false; }
+            return ready;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_restored() can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            if s.scanout.state.phase == DW_RESTORING { s.scanout.state.phase = DW_DESKTOP; }
+        });
+}
+
+@max_stack(4096)
+fn find(s: Session, id: u64) -> usize
+ensures(result == N || (result < N && (match s.windows[result] { Window.Empty => false, Window.Live(w) => w.id == id }))) {
+    for i in 0usize..N {
+        if let Window.Live(w) = s.windows[i] {
+            if w.id == id { return i; }
+        }
+    }
+    return N;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_register(id: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            if id == 0u64 || s.stopping || find(s, id) < N { return false; }
+            for i in 0usize..N {
+                let slot = inout s.windows[i];
+                match move slot {
+                    Window.Empty => {
+                        slot = Window.Live(WindowLease { id: id });
+                        s.clients[i] = Client { live: true, ..default };
+                        s.close[i] = false;
+                        return true;
+                    },
+                    Window.Live(w) => { slot = Window.Live(move w); },
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+fn consume(inout slot: Flight)
+ensures(match slot { Flight.Empty => true, Flight.Taken(l) => false }) {
+    if let Flight.Taken(l) = move slot {
+        let ReceiptLease { sequence: _, chain: _, receipt: _ } = move l;
+    }
+    slot = Flight.Empty;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_unregister(id: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, id);
+            if i >= N { return false; }
+            let slot = inout s.windows[i];
+            if let Window.Live(w) = move slot { let WindowLease { id: _ } = move w; }
+            slot = Window.Empty;
+            consume(inout s.flights[i]);
+            s.close[i] = false;
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_client(id: u64) -> Client can(LockLevel <= 2) {
+    return SESSION.with::[Client](|inout s| {
+            let i = find(s, id);
+            if i >= N { return Client { ..default }; }
+            return s.clients[i];
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_visible(id: u64, show: bool) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, id);
+            if i >= N { return false; }
+            let c = inout s.clients[i];
+            let changed = c.hidden == show;
+            c.hidden = !show;
+            if !show { c.relative_on_map = false; }
+            return changed;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_parent(id: u64, parent: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N { s.clients[i].parent = parent; }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_shell(active: bool) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| { s.shell = active; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_focus(focus: u64) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            if s.stopping || s.shell || find(s, focus) >= N { return 0u64; }
+            return focus;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_relative() -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| { return s.relative; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_grab(captured: bool) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| { s.relative = captured && !s.stopping; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_defer_grab(id: u64, enabled: bool) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N { s.clients[i].relative_on_map = enabled && !s.clients[i].hidden; }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_take_grab(id: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, id);
+            if i >= N || !s.clients[i].relative_on_map { return false; }
+            s.clients[i].relative_on_map = false;
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_buttons(id: u64, buttons: u32) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N { s.clients[i].buttons = buttons; }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_lose_input(id: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N {
+                s.clients[i].relative_on_map = false;
+                s.clients[i].buttons = 0u32;
+                s.clients[i].input_ns = 0u64;
+            }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_input_time(id: u64, ns: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N && (ns == 0u64 || s.clients[i].input_ns == 0u64) { s.clients[i].input_ns = ns; }
+        });
+}
+
+@max_stack(4096)
+fn bump(inout s: Session) {
+    s.epoch = if s.epoch == u64.MAX { 0u64 } else { s.epoch + 1u64 };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_input() can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| { bump(inout s); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_epoch() -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| { return s.epoch; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_pending_input() -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| { return s.epoch != s.drained; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_drained(epoch: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| { s.drained = epoch; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_request_close(id: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N { s.close[i] = true; bump(inout s); }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_take_close(id: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, id);
+            if i >= N { return false; }
+            let requested = s.close[i];
+            s.close[i] = false;
+            return requested;
+        });
+}
+
+// A queued (0,0) software paint is distinct from an empty queue. A new
+// pending paint may coexist with the immutable previously submitted frame.
+@max_stack(4096)
+@export("C")
+pub fn dw_pending(id: u64, pending: bool, chain: usize, receipt: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            let i = find(s, id);
+            if i < N {
+                s.clients[i].pending = pending;
+                s.clients[i].chain = chain;
+                s.clients[i].receipt = receipt;
+            }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_submit(id: u64, frame: Frame) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, id);
+            if i >= N || s.stopping || !s.clients[i].pending || frame.sequence == 0u64 { return false; }
+            let c = s.clients[i];
+            let slot = inout s.flights[i];
+            match move slot {
+                Flight.Taken(l) => { slot = Flight.Taken(move l); return false; },
+                Flight.Empty => {
+                    slot = Flight.Taken(ReceiptLease { sequence: frame.sequence, chain: c.chain, receipt: c.receipt });
+                    s.frames[i] = frame;
+                    s.committed[i] = false;
+                    s.acknowledged[i] = false;
+                    s.clients[i].pending = false;
+                    return true;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_retry(id: u64, chain: usize, receipt: u64) -> Frame can(LockLevel <= 2) {
+    return SESSION.with::[Frame](|inout s| {
+            let i = find(s, id);
+            if i < N && !s.committed[i] {
+                if let Flight.Taken(l) = s.flights[i] {
+                    if l.chain == chain && l.receipt == receipt { return s.frames[i]; }
+                }
+            }
+            return Frame { ..default };
+        });
+}
+
+// A commit can only relabel the software placeholder with its own sequence.
+// A GPU commit must preserve the exact producer receipt.
+@max_stack(4096)
+fn commit(l: ReceiptLease, chain: usize, receipt: u64, committed: bool) -> u64
+requires(l.sequence != 0u64)
+ensures(result == 0u64 || (!committed && chain == l.chain && receipt == l.receipt))
+ensures(result == 0u64 || (chain == 0usize && result == l.sequence) || (chain != 0usize && result == l.receipt))
+ensures(committed || chain != l.chain || receipt != l.receipt || result != 0u64 || (chain != 0usize && receipt == 0u64)) {
+    if committed || chain != l.chain || receipt != l.receipt { return 0u64; }
+    return if chain == 0usize { l.sequence } else { receipt };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_commit(id: u64, chain: usize, receipt: u64) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            let i = find(s, id);
+            if i >= N { return 0u64; }
+            let slot = inout s.flights[i];
+            match move slot {
+                Flight.Empty => { slot = Flight.Empty; return 0u64; },
+                Flight.Taken(l) => {
+                    var lease = move l;
+                    var token = 0u64;
+                    if lease.sequence != 0u64 { token = commit(lease, chain, receipt, s.committed[i]); }
+                    if token != 0u64 {
+                        lease.receipt = token;
+                        s.committed[i] = true;
+                    }
+                    slot = Flight.Taken(move lease);
+                    return token;
+                },
+            }
+        });
+}
+
+@repr(C)
+pub struct Match { pub id: u64 = 0, pub sequence: u64 = 0 }
+
+@max_stack(4096)
+@export("C")
+pub fn dw_match(chain: usize, receipt: u64) -> Match can(LockLevel <= 2) {
+    if receipt == 0u64 { return Match { ..default }; }
+    return SESSION.with::[Match](|inout s| {
+            for i in 0usize..N {
+                if let Flight.Taken(l) = s.flights[i] {
+                    if l.chain == chain && l.receipt == receipt {
+                        if let Window.Live(w) = s.windows[i] { return Match { id: w.id, sequence: l.sequence }; }
+                    }
+                }
+            }
+            return Match { ..default };
+        });
+}
+
+@max_stack(4096)
+fn finish(inout slot: Flight, sequence: u64, before: u64) -> bool
+requires(sequence != 0u64)
+requires(before == (match slot { Flight.Empty => 0u64, Flight.Taken(l) => l.sequence }))
+ensures(result == (before == sequence))
+ensures(!result || (match slot { Flight.Empty => true, Flight.Taken(l) => false }))
+ensures(result || (match slot { Flight.Empty => 0u64, Flight.Taken(l) => l.sequence }) == before) {
+    if let Flight.Taken(l) = slot {
+        if l.sequence == sequence { consume(inout slot); return true; }
+    }
+    return false;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_finish(id: u64, sequence: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, id);
+            if i >= N { return false; }
+            if sequence == 0u64 { return false; }
+            let before = match s.flights[i] { Flight.Empty => 0u64, Flight.Taken(l) => l.sequence };
+            return finish(inout s.flights[i], sequence, before);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_next(cursor: usize, observe: bool) -> Entry can(LockLevel <= 2) {
+    return SESSION.with::[Entry](|inout s| {
+            for i in cursor..N {
+                if let Window.Live(w) = s.windows[i] {
+                    let c = s.clients[i];
+                    var e = Entry { id: w.id, next: i + 1usize, parent: c.parent, ..default };
+                    if observe {
+                        if let Flight.Taken(l) = s.flights[i] {
+                            if s.committed[i] {
+                                let ready = if l.chain == 0usize { s.acknowledged[i] } else { status(l.chain, l.receipt) != 1i32 };
+                                if ready { e.ready = l.sequence; }
+                            }
+                        }
+                        e.retired = c.pending && c.chain != 0usize && status(c.chain, c.receipt) != 1i32;
+                    }
+                    return e;
+                }
+            }
+            return Entry { ..default };
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_chain_open() -> usize can(LockLevel <= 1) { return open(); }
+
+@max_stack(4096)
+@export("C")
+pub fn dw_publish(id: u64, chain: usize) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            if s.stopping || find(s, id) >= N { return 0u64; }
+            return publish(chain);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_retire(chain: usize) can(LockLevel <= 1) { retire(chain); }
+
+@max_stack(4096)
+@export("C")
+pub fn dw_reject(chain: usize) can(LockLevel <= 1) { reject(chain); }
+
+@max_stack(4096)
+@export("C")
+pub fn dw_status(chain: usize, receipt: u64) -> i32 can(LockLevel <= 1) { return status(chain, receipt); }
+
+@max_stack(4096)
+@export("C")
+pub fn dw_presented(chain: usize, receipt: u64) can(LockLevel <= 2) {
+    if chain != 0usize { acknowledge(chain, receipt); return; }
+    SESSION.with::[()](|inout s| {
+            for i in 0usize..N {
+                if let Flight.Taken(l) = s.flights[i] {
+                    if s.committed[i] && l.chain == 0usize && l.receipt == receipt {
+                        s.acknowledged[i] = true;
+                        return;
+                    }
+                }
+            }
+        });
+}
+
+// A nonempty stack with no published application is installing. An empty
+// stack with a published application is tearing down. Neither admits a start.
+@max_stack(4096)
+@export("C")
+pub fn dw_sdl_start(ticket: u64, application: u32, retired: bool) -> u8 can(LockLevel <= 2) {
+    return SESSION.with::[u8](|inout s| {
+            let n = s.count;
+            if ticket == 0u64 || application == 0u32 || s.stopping || n >= N { return 0u8; }
+            if n == 0usize {
+                if s.application != 0u64 || !retired { return 0u8; }
+            } else if application != 5u32 || (s.application & 255u64) != 5u64 { return 0u8; }
+            for i in 0usize..n {
+                if s.tickets[i] == ticket { return 0u8; }
+            }
+            s.tickets[n] = ticket;
+            s.count = n + 1usize;
+            return if n == 0usize { 1u8 } else { 2u8 };
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_sdl_installed(tagged: u64) can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            if s.count == 1usize && s.application == 0u64 { s.application = tagged; }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_application() -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| { return s.application; });
+}
+
+@repr(C)
+pub struct Stop { pub ticket: u64 = 0, pub last: bool = false }
+
+@max_stack(4096)
+@export("C")
+pub fn dw_sdl_stop() -> Stop can(LockLevel <= 2) {
+    return SESSION.with::[Stop](|inout s| {
+            if s.count == 0usize || s.count > N || s.application == 0u64 { return Stop { ..default }; }
+            let i = s.count - 1usize;
+            let ticket = s.tickets[i];
+            s.tickets[i] = 0u64;
+            s.count = i;
+            return Stop { ticket: ticket, last: i == 0usize };
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_sdl_stopped() can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| { if s.count == 0usize { s.application = 0u64; } });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_stopping() -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| { return s.stopping; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_shutdown() can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            s.stopping = true;
+            let before = s.scanout.state;
+            let _ = release(inout s.scanout.state, before, true);
+        });
+}
+
+// The witness is arbitrary. No window, receipt or producer in any slot
+// can survive a successful retirement scan, even if a count were stale.
+@max_stack(4096)
+fn drained(s: Session, witness: usize, joined: bool, retired: bool, pending: bool) -> bool
+requires(witness < N)
+ensures(!result || (s.stopping && joined && retired && !pending && s.count == 0usize && s.application == 0u64 && !s.resume))
+ensures(!result || s.scanout.state.phase == DW_DESKTOP)
+ensures(!result || s.tickets[witness] == 0u64)
+ensures(!result || (match s.windows[witness] { Window.Empty => true, Window.Live(w) => false }))
+ensures(!result || (match s.flights[witness] { Flight.Empty => true, Flight.Taken(l) => false })) {
+    if !s.stopping || !joined || !retired || pending || s.resume || s.count != 0usize || s.application != 0u64 { return false; }
+    if s.scanout.state.phase != DW_DESKTOP { return false; }
+    var i = 0usize;
+    let limit = N;
+    while i < limit
+    invariant(i <= limit && limit == N)
+    invariant(i <= witness || s.tickets[witness] == 0u64)
+    invariant(i <= witness || (match s.windows[witness] { Window.Empty => true, Window.Live(w) => false }))
+    invariant(i <= witness || (match s.flights[witness] { Flight.Empty => true, Flight.Taken(l) => false }))
+    decreases(limit - i) {
+        if s.tickets[i] != 0u64 { return false; }
+        if let Window.Live(w) = s.windows[i] { return false; }
+        if let Flight.Taken(l) = s.flights[i] { return false; }
+        i += 1usize;
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn dw_can_retire(joined: bool, retired: bool, pending: bool) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| { return drained(s, 0usize, joined, retired, pending); });
+}

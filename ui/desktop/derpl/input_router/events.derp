@@ -1,0 +1,157 @@
+import model.{
+    RouterSeatSnapshot, RouterDesktop, RouterCommandBatch, RouterEvent, KEY_EVENT, BUTTON, ABSOLUTE,
+    RELATIVE, SCROLL, PRECISE, RESYNC, PRESS, RELEASE, begin, append,
+};
+import keys.{ US, ESCAPE, TAB, modifiers, update_key, key_command };
+import seat.{ focus_view, reconcile_popup, release_pointer };
+import pointer.{ route_pointer };
+
+@export("C")
+pub const DISMISS: u32 = 1;
+@export("C")
+pub const CANCEL_GESTURE: u32 = 2;
+@export("C")
+pub const SNAP: u32 = 3;
+
+@max_stack(4096)
+pub fn before_event(s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent) -> u32 {
+    if s.output_suspended { return 0u32; }
+    if e.tag == BUTTON && s.popup_button != e.button {
+        if e.down && d.menu && (!d.pointer || d.popup_hit == 0u64) { return DISMISS; }
+        if s.shell_mode && e.button == 1u32 && !e.down { return SNAP; }
+    }
+    if e.tag == KEY_EVENT && s.shell_mode && e.key == ESCAPE && s.popup_dismiss_key != ESCAPE && e.state == PRESS { return CANCEL_GESTURE; }
+    return 0u32;
+}
+
+// Only run after a successful desktop action. An unconsumed event goes to Desktop.batch.
+@max_stack(4096)
+pub fn consume(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, action: u32, cancelled: bool, inout out: RouterCommandBatch)
+ensures(out.count <= 9usize) {
+    begin(inout out);
+    if s.output_suspended {
+        out.consumed = true;
+        return;
+    }
+    if e.tag == BUTTON && s.popup_button != 0u32 && e.button == s.popup_button {
+        if !e.down { s.popup_button = 0u32; }
+    } else if action == DISMISS {
+        release_pointer(inout s, inout out, 0usize);
+        s.popup_button = e.button;
+    } else if e.tag == KEY_EVENT && s.popup_dismiss_key != 0u32 && s.popup_dismiss_key == e.key {
+        if e.state == RELEASE { s.popup_dismiss_key = 0u32; }
+    } else if action == CANCEL_GESTURE && cancelled {
+        focus_view(inout s, d.focused, d.primary, true, inout out, 0usize);
+        s.popup_dismiss_key = ESCAPE;
+    } else if s.shell_mode && e.tag == KEY_EVENT && (e.key == ESCAPE || e.key == TAB) {
+        let i = if e.key == TAB { 1usize } else { 0usize };
+        if e.state == PRESS { s.menu_navigation_owners[i] = d.popup; }
+        let owner = s.menu_navigation_owners[i];
+        if e.state == RELEASE { s.menu_navigation_owners[i] = 0u64; }
+        if owner == 0u64 { return; }
+        if d.owner_live { append(inout out, key_command(true, owner, 0u64, e.key, e.label, e.state, modifiers(s)), 0usize); }
+    } else { return; }
+    let n = out.count;
+    reconcile_popup(inout s, d, inout out, n);
+    out.consumed = true;
+}
+
+@max_stack(4096)
+pub fn after_event(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch)
+ensures(out.count <= 12usize) {
+    begin(inout out);
+    if s.output_suspended { return; }
+    if e.tag == KEY_EVENT {
+        update_key(inout s, e.key, e.state);
+        let mods = modifiers(s);
+        if s.shell_mode && e.key == US && e.label == 108u32 && e.state == PRESS && (mods & 28u32) == 4u32 && d.focused != 0u64 {
+            focus_view(inout s, d.focused, d.primary, true, inout out, 0usize);
+        }
+        if s.shell_mode || s.focused {
+            let surface = if s.shell_mode { s.surface_focus } else { 0u64 };
+            let n = out.count;
+            append(inout out, key_command(s.shell_mode, surface, s.view_focus, e.key, e.label, e.state, mods), n);
+        }
+    } else if e.tag >= BUTTON && e.tag <= PRECISE { route_pointer(inout s, d, e, inout out); }
+    else if e.tag == RESYNC { out.failed = true; }
+}
+
+@repr(C)
+pub struct RouterBatches { pub motion: bool = false,
+    pub observed: bool = false,
+    pub oldest: u64 = 0 }
+
+@repr(C)
+pub struct RouterRange {
+    pub nonempty: bool = false,
+    pub motion: bool = true,
+    pub redraw: bool = false,
+    pub lost: bool = false,
+}
+
+@max_stack(4096)
+pub fn scan(inout range: RouterRange, tag: u32) {
+    range.motion = (!range.nonempty || range.motion) && (tag == ABSOLUTE || tag == RELATIVE);
+    range.nonempty = true;
+    range.redraw = range.redraw || (tag != KEY_EVENT && tag != SCROLL && tag != PRECISE);
+    range.lost = range.lost || tag == RESYNC;
+}
+
+@max_stack(4096)
+pub fn batch(inout b: RouterBatches, r: RouterRange, timed: bool, ns: u64) -> bool
+ensures(b.motion == (r.nonempty && r.motion))
+ensures(!(timed && r.nonempty) || (b.observed && b.oldest <= ns)) {
+    if timed && r.nonempty {
+        if !b.observed || ns < b.oldest { b.oldest = ns; }
+        b.observed = true;
+    }
+    let previous = b.motion;
+    b.motion = r.nonempty && r.motion;
+    return previous && b.motion;
+}
+
+@repr(C)
+pub struct RouterAdmission {
+    pub reserve: usize = 0,
+    pub registered: bool = false,
+    pub skip: bool = false,
+    pub failed: bool = false,
+}
+
+@max_stack(4096)
+pub fn admission(s: RouterSeatSnapshot, registered: bool, lost: bool, n: usize) -> RouterAdmission
+ensures(!s.output_suspended || result.skip) {
+    if s.output_suspended { return RouterAdmission { skip: true, ..default }; }
+    let shell = registered && s.shell_mode;
+    let scale = if shell { 40usize } else { 8usize };
+    let extra = if shell { 24usize } else { 4usize };
+    if (!shell && lost) || n > (usize.MAX - extra) / scale { return RouterAdmission { failed: true, ..default }; }
+    return RouterAdmission { registered: shell, reserve: n * scale + extra, ..default };
+}
+
+// Registered passes flush ordinary ranges. Ordinary passes flush motion ranges.
+@repr(C)
+pub struct RouterStep {
+    pub first: usize = 0,
+    pub end: usize = 0,
+    pub process: bool = false,
+    pub failed: bool = false,
+}
+
+@max_stack(4096)
+pub fn step(start: usize, index: usize, length: usize, boundary: bool) -> RouterStep
+ensures(result.first <= result.end && result.end <= length)
+ensures(!result.process || (boundary && index < length && result.end == index))
+ensures(start > index || index > length || result.first == start) {
+    if start > index || index > length { return RouterStep { failed: true, ..default }; }
+    let flush = boundary || index == length;
+    return RouterStep { first: start, end: if flush { index } else { start }, process: boundary && index < length, ..default };
+}
+
+@max_stack(4096)
+pub fn advance_range(r: RouterStep, registered: bool, consumed: bool) -> usize
+ensures(result >= r.end)
+ensures(!r.process || !registered || consumed || result == r.end) {
+    if r.process && (!registered || consumed) && r.end < usize.MAX { return r.end + 1usize; }
+    return r.end;
+}

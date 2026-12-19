@@ -1,0 +1,43 @@
+import rune.{ Frame, UiStyle, UiError };
+import shell.lucide.{ Glyph };
+import shell.window_icon.{ tinted_symbol };
+import ui.theme.{ TEXT, MUTED };
+import std.core.text.{ slice_starts_with, slice_ends_with };
+import shell.service_controls.{ service_button };
+import shell.panel_model.{ network_icon };
+import ui.controls.{ service_title_begin, service_title_end, inline_message, password_field };
+import model.{ Model, Entry, act, EcoAction, WIFI_CONNECT, WIFI_SCAN };
+
+pub fn prompt(entry: Entry) -> bool {
+    let b = entry.bytes[..entry.len];
+    if b.len() < 25 || !slice_starts_with(b, "Password: ") || !slice_ends_with(b, "  Enter to join") { return false; }
+    for c in b[10usize..b.len() - 15usize] { if c != 42u8 { return false; } }
+    return true;
+}
+pub fn network(f: Frame, inout m: Model, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let scale = m.scale;
+    let state = if m.status.wifi_connected != 0 { "Wi-Fi" } else if m.status.network_online != 0 { "Ethernet" } else { "Offline" };
+    try service_title_begin(f, width);
+    try tinted_symbol(f, network_icon(m.status), 16.0, scale, TEXT);
+    try service_title_end(f, "Network", state);
+    let scan = try m.bind(act(WIFI_SCAN, 0));
+    try service_button(f, scan, width, scale, m.interaction, "Scan again", "Scan again", Some(Glyph.Refresh), None, false, false);
+    if m.wifi.is_empty() { return inline_message(f, width, "No networks found", MUTED); }
+    for i in 0usize..m.wifi.len() {
+        let item = m.wifi.as_slice()[i];
+        let name = item.bytes[..item.len];
+        if i == 0 && m.wifi.len() == 1 && prompt(item) {
+            // Only masked bytes cross the ABI. Rust retains the secret and handles Enter.
+            let field = try m.target();
+            try f.begin_styled(UiStyle { width: width, gap: 12.0, pad_x: 8.0, pad_y: 8.0, ..default });
+            try password_field(f, field, width - 16.0, "Wi-Fi password", name[10usize..item.len - 15usize], false, scale);
+            f.focus(field);
+            try inline_message(f, width - 16.0, "Enter to join", MUTED);
+            return f.end();
+        }
+        let target = try m.row(EcoAction { kind: WIFI_CONNECT, arg0: item.id, arg1: i as u64, ..default }, i);
+        try service_button(f, target, width, scale, m.interaction, name, name, Some(Glyph.Wifi), Some(false), false, false);
+        if m.input.keyboard && i == m.input.selected { f.focus(target); f.reveal(target); }
+    }
+    return Ok(());
+}

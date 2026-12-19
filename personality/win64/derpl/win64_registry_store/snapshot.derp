@@ -1,0 +1,173 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.bytes.{ ByteReader };
+import std.core.text.{ is_valid_utf8, slice_find_byte, slice_eq };
+import std.core.storage.{ replace };
+import codec.{ Value, copy, put32 };
+import tree.{ Store, NIL, root, hive };
+import defaults.{ dns };
+
+fn blob(inout out: StrBuf, s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    ensure(s.len() <= 0xffffffff, 8u32);
+    put32(inout out, s.len() as u32);
+    out.append(s);
+    ensure(!out.failed(), 8u32);
+    return Ok(());
+}
+fn write_value(inout out: StrBuf, v: Value) -> Result[(), u32] can(Alloc) {
+    try blob(inout out, v.name.as_slice());
+    out.write_byte(v.tag);
+    let data = v.data.as_slice();
+    if v.tag == 4 || v.tag == 6 { out.append(data); }
+    else if v.tag == 5 {
+        var count = 0usize;
+        for i in 0usize..data.len() { if data[i] == 0 { count += 1; } }
+        ensure(count <= 0xffffffff, 8u32);
+        put32(inout out, count as u32);
+        var start = 0usize;
+        for i in 0usize..data.len() {
+            if data[i] == 0 { try blob(inout out, data[start..i]); start = i + 1; }
+        }
+    } else {
+        if v.tag == 7 { put32(inout out, v.kind); }
+        try blob(inout out, data);
+    }
+    return Ok(());
+}
+pub fn save(s: Store, inout out: StrBuf) -> Result[(), u32] can(Alloc) {
+    out.append("ALRG");
+    put32(inout out, 1);
+    put32(inout out, 5);
+    for r in 0usize..5usize {
+        put32(inout out, hive(r) as u32);
+        var i = r;
+        while i != NIL {
+            let n = s.nodes.at[i];
+            try blob(inout out, n.name.as_slice());
+            try blob(inout out, n.class_name.as_slice());
+            put32(inout out, (n.time & 0xffffffff) as u32);
+            put32(inout out, (n.time >> 32) as u32);
+            ensure(n.values.len() <= 0xffffffff && n.count <= 0xffffffff, 8u32);
+            put32(inout out, n.values.len() as u32);
+            for j in 0usize..n.values.len() { try write_value(inout out, n.values.at[j]); }
+            put32(inout out, n.count as u32);
+            if n.first != NIL { i = n.first; continue; }
+            while i != NIL && s.nodes.at[i].next == NIL { i = s.nodes.at[i].parent; }
+            if i != NIL { i = s.nodes.at[i].next; }
+        }
+    }
+    ensure(!out.failed(), 8u32);
+    return Ok(());
+}
+// Invalid images return ERROR_BADDB. The active store changes only after validation.
+fn word(inout rd: ByteReader) -> Result[u32, u32] {
+    let v = try rd.read_u32_le() else |e| return Err(1009u32);
+    return Ok(v);
+}
+fn take(inout rd: ByteReader, n: usize) -> Result[Slice[u8], u32] {
+    let v = try rd.read_bytes(n) else |e| return Err(1009u32);
+    return Ok(v);
+}
+fn string(inout rd: ByteReader) -> Result[Slice[u8], u32] {
+    let n = try word(inout rd);
+    let v = try take(inout rd, n as usize);
+    ensure(is_valid_utf8(v), 1009u32);
+    return Ok(v);
+}
+fn read_value(inout rd: ByteReader) -> Result[Value, u32] can(Alloc) {
+    let key = try copy(try string(inout rd));
+    errdefer (move key).dispose();
+    let tag = try rd.read_u8() else |e| return Err(1009u32);
+    ensure(tag <= 7, 1009u32);
+    var kind = tag as u32;
+    var data = StrBuf.new();
+    errdefer (move data).dispose();
+    if tag == 5 {
+        kind = 7;
+        let count = try word(inout rd);
+        for j in 0u32..count {
+            let part = try string(inout rd);
+            ensure(slice_find_byte(part, 0) == None, 1009u32);
+            data.append(part);
+            data.write_byte(0);
+        }
+    } else if tag == 1 || tag == 2 { data.append(try string(inout rd)); }
+    else {
+        if tag == 6 { kind = 11; }
+        if tag == 7 { kind = try word(inout rd); }
+        let len = if tag == 4 { 4u32 } else if tag == 6 { 8u32 } else { try word(inout rd) };
+        data.append(try take(inout rd, len as usize));
+    }
+    ensure(!data.failed(), 8u32);
+    return Ok(Value { name: move key, tag: tag, kind: kind, data: move data });
+}
+struct Frame { node: usize, left: u32 }
+fn read_node(inout s: Store, inout rd: ByteReader, r: usize, p: usize) -> Result[Frame, u32] can(Alloc) {
+    let label = try copy(try string(inout rd));
+    defer (move label).dispose();
+    let name = label.as_slice();
+    let class_buf = try copy(try string(inout rd));
+    defer (move class_buf).dispose();
+    let cls = class_buf.as_slice();
+    let time = try rd.read_u64_le() else |e| return Err(1009u32);
+    var i = r;
+    if p == NIL {
+        let key = try copy(name);
+        let old = replace(inout s.nodes.at[i].name, move key);
+        (move old).dispose();
+        let c = try copy(cls);
+        let prior = replace(inout s.nodes.at[i].class_name, move c);
+        (move prior).dispose();
+        s.nodes.at[i].time = time;
+    } else {
+        ensure(name.len() != 0 && slice_find_byte(name, '\\') == None && s.child(p, name) == NIL, 1009u32);
+        i = try s.insert(p, name, cls, time);
+    }
+    let count = try word(inout rd);
+    for j in 0u32..count {
+        let v = try read_value(inout rd);
+        try s.nodes.at[i].put(move v);
+    }
+    return Ok(Frame { node: i, left: try word(inout rd) });
+}
+pub fn restore(inout s: Store, data: Slice[u8], server: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    ensure(s.idle() && s.saved == s.epoch, 170u32);
+    ensure(s.epoch < u64.MAX, 8u32);
+    var rd = ByteReader.new(data);
+    ensure(slice_eq(try take(inout rd, 4), "ALRG") && (try word(inout rd)) == 1, 1009u32);
+    let count = try word(inout rd);
+    var next = try Store.new(s.id, s.split);
+    errdefer (move next).dispose();
+    var stack = Vec::[Frame].new();
+    defer (move stack).dispose();
+    var seen = 0u32;
+    for j in 0u32..count {
+        let r = root((try word(inout rd)) as u64);
+        ensure(r != NIL, 1009u32);
+        let bit = 1u32 << (r as u32);
+        ensure((seen & bit) == 0, 1009u32);
+        seen |= bit;
+        let first = try read_node(inout next, inout rd, r, NIL);
+        try stack.push(first) else |e| return Err(8u32);
+        while !stack.is_empty() {
+            let index = stack.len() - 1;
+            let f = stack.as_slice()[index];
+            if f.left == 0 { let _ = stack.pop(); continue; }
+            stack.as_mut_slice()[index].left -= 1;
+            let child = try read_node(inout next, inout rd, r, f.node);
+            try stack.push(child) else |e| return Err(8u32);
+        }
+    }
+    ensure(rd.remaining().len() == 0, 1009u32);
+    next.epoch = s.epoch + 1;
+    next.saved = next.epoch;
+    if server.len() != 0 { try dns(inout next, server); }
+    var buf = StrBuf.new();
+    defer (move buf).dispose();
+    try save(next, inout buf);
+    if slice_eq(buf.as_slice(), data) { next.saved = next.epoch; }
+    else { next.saved = s.epoch; }
+    let old = replace(inout s, move next);
+    (move old).dispose();
+    return Ok(());
+}

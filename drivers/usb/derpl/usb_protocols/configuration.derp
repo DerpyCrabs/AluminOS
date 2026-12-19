@@ -1,0 +1,160 @@
+import wire.{ le, fits, BOUNDS, DESC, UNSUP };
+
+@repr(C)
+pub struct UsbConfig { pub error: u32 = 0u32, pub records: usize = 0usize, pub value: u8 = 0u8,
+    pub attributes: u8 = 0u8, pub power: u8 = 0u8, pub interfaces: u16 = 0u16, pub associations: u16 = 0u16 }
+
+// One entry per descriptor after the header. Offset and length identify
+// the original bytes. Owner is the interface descriptor offset or zero.
+// Extra descriptors retain the most recent endpoint address (zero if none).
+@repr(C)
+pub struct UsbRecord {
+    pub offset: u16 = 0u16, pub owner: u16 = 0u16, pub length: u8 = 0u8, pub kind: u8 = 0u8,
+    pub number: u8 = 0u8, pub alternate: u8 = 0u8, pub count: u8 = 0u8, pub class: u8 = 0u8,
+    pub subclass: u8 = 0u8, pub protocol: u8 = 0u8, pub address: u8 = 0u8, pub context: u8 = 0u8,
+    pub attributes: u8 = 0u8, pub transfer: u8 = 0u8, pub packet: u16 = 0u16,
+    pub transactions: u8 = 0u8, pub interval: u8 = 0u8, pub refresh: u8 = 0u8, pub sync_address: u8 = 0u8,
+    pub companion: bool = false, pub burst: u8 = 0u8, pub flags: u8 = 0u8, pub bytes_per_interval: u16 = 0u16,
+}
+
+fn endpoint(d: Slice[u8], alt: u8) -> UsbRecord
+ensures(result.context <= 31u8 && (result.address == 0u8 || (result.packet <= 1024u16 && result.transactions >= 1u8 && result.transactions <= 3u8 && result.context >= 2u8))) {
+    let bad = UsbRecord { ..default };
+    if (d.len() != 7 && d.len() != 9) || (d[2] & 0x70) != 0 || (d[2] & 15) == 0 { return bad; }
+    let raw = le(d, 4);
+    let kind = d[3] & 3;
+    let extra = ((raw >> 11) & 3) as u8;
+    let packet = raw & 2047;
+    let periodic = kind == 1 || kind == 3;
+    if raw >= 8192 || extra == 3 || (packet == 0 && !(kind == 1 && alt == 0 && raw == 0)) || packet > 1024 ||
+    (extra != 0 && !periodic) || (periodic && d[6] == 0) { return bad; }
+    return UsbRecord { address: d[2], context: (d[2] & 15) * 2 + (d[2] >> 7), transfer: kind, attributes: d[3],
+        packet: packet, transactions: extra + 1, interval: d[6], refresh: if d.len() == 9 { d[7] } else { 0u8 },
+        sync_address: if d.len() == 9 { d[8] } else { 0u8 }, ..default };
+}
+
+fn attach(ep: UsbRecord, d: Slice[u8]) -> UsbRecord
+ensures(!result.companion || (result.burst <= 15u8 && ep.transactions == 1u8 && d.len() == 6usize)) {
+    let bad = UsbRecord { ..default };
+    if d.len() != 6 || ep.companion || d[2] > 15 || ep.transactions != 1 { return bad; }
+    let f = d[3];
+    let bytes = le(d, 4);
+    if (ep.transfer == 2 && (f > 16 || bytes != 0)) || (ep.transfer == 3 && f != 0) || (ep.transfer == 1 && f > 2)
+    || (ep.transfer == 0 && (d[2] != 0 || f != 0 || bytes != 0)) { return bad; }
+    if ep.transfer == 1 || ep.transfer == 3 {
+        let limit = (ep.packet as u32) * ((d[2] as u32) + 1) * ((f as u32) + 1);
+        if bytes == 0 || bytes as u32 > limit { return bad; }
+    }
+    var r = ep;
+    r.companion = true;
+    r.burst = d[2];
+    r.flags = f;
+    r.bytes_per_interval = bytes;
+    return r;
+}
+
+// An empty destination validates and sizes. Read records only on success.
+pub fn usb_config(b: Slice[u8], out: MutSlice[UsbRecord]) -> UsbConfig
+ensures(result.error != 0u32 || result.value != 0u8)
+ensures(result.error != 0u32 || result.interfaces >= 1u16)
+ensures(result.interfaces <= 256u16)
+ensures(out.len() == 0usize || result.records <= out.len()) {
+    let bad = UsbConfig { error: DESC, ..default };
+    if b.len() < 9 || b.len() > 65535 || b[0] != 9 || b[1] != 2 || le(b, 2) as usize != b.len()
+    || b[4] == 0 || (b[7] & 0x9f) != 0x80 { return bad; }
+    let value = b[5];
+    if value == 0 { return bad; }
+    var at = 9usize;
+    var left = 0u8;
+    var seen = 0u32;
+    var owners = [0u16; 32];
+    var defaults = [false; 256];
+    var ids = [0u16; 256];
+    var claimed = [false; 256];
+    var overlap = false;
+    var ni = 0usize;
+    var na = 0usize;
+    var nd = 0usize;
+    var count = 0usize;
+    var extras = 0usize;
+    var owner = 0u16;
+    var number = 0u8;
+    var alt = 0u8;
+    var ep = UsbRecord { ..default };
+    var adjacent = false;
+    while at < b.len()
+    invariant(at <= b.len() && count <= at && ni <= 256usize && na <= 256usize && nd <= 256usize && (out.len() == 0usize || count <= out.len())) {
+        let len = b[at] as usize;
+        if len < 2 || !fits(at, len, b.len()) { return bad; }
+        let d = b[at..at + len];
+        let k = d[1];
+        var r = UsbRecord { ..default };
+        if k == 4 {
+            if len != 9 || d[4] > 30 || ni >= 256 || left != 0 { return bad; }
+            number = d[2];
+            alt = d[3];
+            let key = le(d, 2);
+            for j in 0usize..ni { if ids[j] == key { return bad; } }
+            ids[ni] = key;
+            ni += 1;
+            if alt == 0 {
+                defaults[number as usize] = true;
+                if nd >= 256 { return bad; }
+                nd += 1;
+            }
+            owner = at as u16;
+            left = d[4];
+            extras = 0;
+            seen = 0;
+            ep = UsbRecord { ..default };
+            r = UsbRecord { number: number, alternate: alt, count: left, class: d[5], subclass: d[6], protocol: d[7], ..default };
+        } else if k == 5 {
+            if owner == 0 || left == 0 { return bad; }
+            ep = endpoint(d, alt);
+            if ep.address == 0 { return bad; }
+            let i = ep.context as usize;
+            let mask = 1u32 << (ep.context as u32);
+            let id = (number as u16) + 1;
+            if (seen & mask) != 0 || (owners[i] != 0 && owners[i] != id) { return bad; }
+            seen |= mask;
+            owners[i] = id;
+            ep.offset = at as u16; ep.length = len as u8; ep.kind = 5; ep.owner = owner;
+            left -= 1;
+            r = ep;
+        } else if k == 48 {
+            if !adjacent || count == 0 { return bad; }
+            ep = attach(ep, d);
+            if !ep.companion { return bad; }
+            r = ep;
+        } else if k == 11 {
+            if len != 8 || d[3] == 0 || (d[2] as usize) + (d[3] as usize) > 256 || na >= 256 { return bad; }
+            na += 1;
+            for j in (d[2] as usize)..((d[2] as usize) + (d[3] as usize)) {
+                if claimed[j] { overlap = true; }
+                claimed[j] = true;
+            }
+            r = UsbRecord { number: d[2], count: d[3], class: d[4], subclass: d[5], protocol: d[6], ..default };
+        } else {
+            if k == 1 || k == 2 || owner == 0 { return bad; }
+            if extras >= 256 { return UsbConfig { error: UNSUP, ..default }; }
+            extras += 1;
+            r.address = ep.address;
+        }
+        r.kind = k;
+        r.offset = at as u16;
+        r.length = len as u8;
+        if k != 11 { r.owner = owner; }
+        if out.len() != 0 {
+            if count >= out.len() { return UsbConfig { error: BOUNDS, ..default }; }
+            if k == 48 && count != 0 { out[count - 1] = ep; }
+            out[count] = r;
+        }
+        count += 1;
+        at += len;
+        adjacent = k == 5;
+    }
+    if ni == 0 || left != 0 || nd != b[4] as usize || overlap { return bad; }
+    for j in 0usize..ni { if !defaults[(ids[j] & 255) as usize] { return bad; } }
+    for j in 0usize..256usize { if claimed[j] && !defaults[j] { return bad; } }
+    return UsbConfig { value: value, attributes: b[7], power: b[8], records: count, interfaces: ni as u16, associations: na as u16, ..default };
+}

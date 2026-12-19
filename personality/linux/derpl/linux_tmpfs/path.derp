@@ -1,0 +1,203 @@
+import std.alloc.str.{ StrBuf };
+import index.{ NONE };
+import inodes.{ Namespace, S_IFLNK, S_IFDIR, ENOMEM, ENOENT, ENOTDIR, ELOOP, EXDEV };
+
+pub const MAX_SYMLINK_DEPTH: usize = 32;
+
+fn matches(path: Slice[u8], prefix: Slice[u8]) -> bool {
+    if path.len() < prefix.len() { return false; }
+    for i in 0usize..prefix.len() { if path[i] != prefix[i] { return false; } }
+    return path.len() == prefix.len() || path[prefix.len()] == '/';
+}
+
+pub struct Range { pub start: usize, pub end: usize }
+pub fn strip_tmpfs_prefix(path: Slice[u8]) -> Option[Range] {
+    let n = if matches(path, "/tmp") { 4usize }
+    else if matches(path, "/var/tmp") || matches(path, "/usr/tmp") { 8usize }
+    else if matches(path, "/native/linux/tmp") { 17usize }
+    else { return None; };
+    var end = path.len();
+    while end > n && path[end - 1] == '/' { end -= 1; }
+    return Some(Range { start: if end == n { n } else { n + 1 }, end: end });
+}
+
+pub struct Location {
+    pub parent: usize,
+    pub slot: usize,
+    pub entry: usize,
+    pub special: bool,
+}
+pub enum Resolution { Local(Location), ExternalTarget }
+
+// Each active frame retains a suffix of the input or an immutable symlink.
+struct Frame { source: usize, pos: usize }
+fn skip(s: Slice[u8], pos: usize) -> usize {
+    var p = pos;
+    while p < s.len() && s[p] == '/' { p += 1; }
+    return p;
+}
+fn component(s: Slice[u8], start: usize) -> usize {
+    var p = start;
+    while p < s.len() && s[p] != '/' { p += 1; }
+    return p;
+}
+fn dots(s: Slice[u8]) -> bool {
+    return (s.len() == 1 || (s.len() == 2 && s[1] == '.')) && s[0] == '.';
+}
+// Match mount components after redundant separators and dot components.
+struct Mount { start: usize, parent: usize }
+fn prefix_end(path: Slice[u8], prefix: Slice[u8]) -> usize {
+    var p = 0usize;
+    for i in 0usize..prefix.len() {
+        if prefix[i] == '/' {
+            if p == path.len() || path[p] != '/' { return NONE; }
+            p = skip(path, p);
+            while p + 1 < path.len() && path[p] == '.' && path[p + 1] == '/' { p = skip(path, p + 1); }
+        } else {
+            if p == path.len() || path[p] != prefix[i] { return NONE; }
+            p += 1;
+        }
+    }
+    if p < path.len() && path[p] != '/' { return NONE; }
+    return p;
+}
+fn mount(path: Slice[u8]) -> Option[Mount] {
+    let tmp = prefix_end(path, "/tmp");
+    if tmp != NONE { return Some(Mount { start: tmp, parent: 0 }); }
+    let var_tmp = prefix_end(path, "/var/tmp");
+    if var_tmp != NONE { return Some(Mount { start: var_tmp, parent: 1 }); }
+    let usr_tmp = prefix_end(path, "/usr/tmp");
+    if usr_tmp != NONE { return Some(Mount { start: usr_tmp, parent: 2 }); }
+    let native = prefix_end(path, "/native/linux/tmp");
+    if native != NONE { return Some(Mount { start: native, parent: 3 }); }
+    return None;
+}
+fn append_path(inout text: StrBuf, path: Slice[u8]) can(Alloc) {
+    var p = skip(path, 0);
+    while p < path.len() {
+        let end = component(path, p);
+        let name = path[p..end];
+        p = skip(path, end);
+        if dots(name) {
+            if name.len() == 2 {
+                var n = text.len();
+                while n > 1 && text.as_slice()[n - 1] != '/' { n -= 1; }
+                if n > 1 { n -= 1; }
+                text.truncate(n);
+            }
+        } else {
+            if text.len() > 1 { text.write_byte('/'); }
+            text.append(name);
+        }
+    }
+}
+
+fn outside(fs: Namespace, inout text: StrBuf, base: Slice[u8], path: Slice[u8], frames: Slice[Frame]) -> Result[Resolution, i64] can(Alloc) {
+    text.clear();
+    text.write_byte('/');
+    append_path(inout text, base);
+    var n = frames.len();
+    while n > 0 {
+        n -= 1;
+        let f = frames[n];
+        if n == 0 { append_path(inout text, path[f.pos..]); }
+        else { append_path(inout text, link_text(fs, f.source)[f.pos..]); }
+    }
+    if text.failed() { return Err(ENOMEM); }
+    return Ok(Resolution.ExternalTarget);
+}
+
+// Slot zero is the permanent root. Missing leaves may be created by the caller.
+pub fn walk(fs: Namespace, path: Slice[u8], follow_last: bool, capture: bool, inout text: StrBuf) -> Result[Resolution, i64] can(Alloc) {
+    var frames = [Frame { source: 0, pos: 0 }; 33];
+    var mount_parent = 0usize;
+    var start = 0usize;
+    if path.len() > 0 && path[0] == '/' {
+        let rel = match mount(path) { Some(r) => r, None => return outside(fs, inout text, path, path, frames[..0]) };
+        start = rel.start;
+        mount_parent = rel.parent;
+    }
+    frames[0].pos = skip(path, start);
+    var level = 0usize;
+    var depth = 0usize;
+    var cur = 0usize;
+    while true {
+        let f = frames[level];
+        let bytes = if level == 0 { path } else { link_text(fs, f.source) };
+        if f.pos == bytes.len() {
+            if level == 0 { break; }
+            level -= 1;
+            continue;
+        }
+        if fs.nodes.items.at[cur].kind() != S_IFDIR { return Err(ENOTDIR); }
+        let end = component(bytes, f.pos);
+        let name = bytes[f.pos..end];
+        frames[level].pos = skip(bytes, end);
+        var last = frames[level].pos == bytes.len();
+        if last {
+            for i in 0usize..level {
+                let len = if i == 0 { path.len() } else { fs.nodes.items.at[frames[i].source].target.len() };
+                if frames[i].pos < len { last = false; break; }
+            }
+        }
+        if dots(name) {
+            if name.len() == 2 {
+                if cur == 0 && level > 0 {
+                    let parent = if mount_parent == 1 { "/var" } else if mount_parent == 2 { "/usr" }
+                    else if mount_parent == 3 { "/native/linux" } else { "/" };
+                    return outside(fs, inout text, parent, path, frames[..level + 1]);
+                }
+                cur = fs.nodes.find(fs.nodes.items.at[cur].parent);
+            }
+            if last { return Ok(Resolution.Local(Location { parent: cur, slot: cur, entry: NONE, special: true })); }
+            continue;
+        }
+        let d = fs.nodes.items.at[cur].entry(name);
+        if d == NONE {
+            if !last || !capture { return Err(ENOENT); }
+            try text.push_slice(name) else |e| return Err(ENOMEM);
+            return Ok(Resolution.Local(Location { parent: cur, slot: NONE, entry: NONE, special: false }));
+        }
+        let child = fs.nodes.find(fs.nodes.items.at[cur].children.items.at[d].ino);
+        if fs.nodes.items.at[child].kind() == S_IFLNK && (!last || follow_last) {
+            if depth == MAX_SYMLINK_DEPTH { return Err(ELOOP); }
+            depth += 1;
+            let target = link_text(fs, child);
+            if target.len() == 0 { return Err(ENOENT); }
+            var pos = 0usize;
+            if target[0] == '/' {
+                let rel = match mount(target) {
+                    Some(r) => r, None => return outside(fs, inout text, target, path, frames[..level + 1]),
+                };
+                cur = 0;
+                mount_parent = rel.parent;
+                pos = rel.start;
+            }
+            level += 1;
+            frames[level] = Frame { source: child, pos: skip(target, pos) };
+            continue;
+        }
+        if last { return Ok(Resolution.Local(Location { parent: cur, slot: child, entry: d, special: false })); }
+        cur = child;
+    }
+    return Ok(Resolution.Local(Location { parent: cur, slot: cur, entry: NONE, special: false }));
+}
+
+pub fn resolve(fs: Namespace, path: Slice[u8], follow_last: bool, capture: bool, inout text: StrBuf) -> Result[Location, i64] can(Alloc) {
+    return match try walk(fs, path, follow_last, capture, inout text) {
+        Resolution.Local(loc) => Ok(loc),
+        Resolution.ExternalTarget => Err(EXDEV),
+    };
+}
+
+pub fn lookup(fs: Namespace, path: Slice[u8], follow_last: bool, inout text: StrBuf) -> Result[usize, i64] can(Alloc) {
+    let loc = try resolve(fs, path, follow_last, false, inout text);
+    return Ok(loc.slot);
+}
+
+fn link_text(fs: Namespace, i: usize) -> Slice[u8] {
+    // The immutable namespace keeps the target allocation live for this walk.
+    let ptr = fs.nodes.items.at[i].target.as_ptr();
+    let len = fs.nodes.items.at[i].target.len();
+    return trust(RawPtr) { slice_from_raw(ptr, len) };
+}

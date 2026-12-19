@@ -6,6 +6,7 @@ use crate::win64_extended::{get, put};
 use crate::win64_runtime::cp2077 as rt;
 use crate::win64_sync_once as ports;
 use alloc::vec::Vec;
+use aluminos_win64::derpl_ffi::process_sync::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PENDING: u64 = 0x103;
@@ -17,7 +18,10 @@ static FINISH_DROPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn describe(out: &mut impl core::fmt::Write) {
     let rejected = BEGIN_REJECTED.load(Ordering::Relaxed);
     let dropped = FINISH_DROPPED.load(Ordering::Relaxed);
-    let _ = writeln!(out, "win64-overlapped begin_rejected={rejected} finish_dropped={dropped}");
+    let _ = writeln!(
+        out,
+        "win64-overlapped begin_rejected={rejected} finish_dropped={dropped}"
+    );
 }
 
 #[derive(Default)]
@@ -35,13 +39,16 @@ pub struct Completion {
     pid: u32,
     over: u64,
     event: u64,
-    skip_success: bool,
-    port: Option<(u64, u64)>,
+    ticket: u64,
+    queue: Option<u64>,
 }
 
 impl Completion {
     pub fn begin(pid: u32, handle: u64, modes: u8, over: u64) -> Result<Self, u32> {
-        if over < 0x10000 || over.checked_add(32).is_none() || !rt::is_overlapped_writable(pid, over, 32) {
+        if over < 0x10000
+            || over.checked_add(32).is_none()
+            || !rt::is_overlapped_writable(pid, over, 32)
+        {
             let n = BEGIN_REJECTED.fetch_add(1, Ordering::Relaxed);
             if n < 16 {
                 crate::application_runtime::log_line(format_args!(
@@ -54,19 +61,37 @@ impl Completion {
         if event & !1 != 0 && !rt::reset_event(event & !1) {
             return Err(6);
         }
-        let port = ports::association(pid, handle);
+        let queue = ports::association(pid, handle).map(|q| q.0);
+        if modes != 0 && queue.is_some() {
+            let r = wps_io_modes(pid, handle, modes.into());
+            if r.error != 0 {
+                return Err(r.error);
+            }
+        }
+        let r = wps_io_begin(pid, rt::full_tid(), handle, over, event & 1, true);
+        if r.error != 0 {
+            return Err(r.error);
+        }
         put(over + 8, 0u64);
-        put(over, PENDING);
+        put(over, r.extra);
         Ok(Self {
             pid,
             over,
             event,
-            skip_success: modes & 1 != 0,
-            port,
+            ticket: r.value,
+            queue,
         })
     }
-
     pub fn finish(self, result: Result<usize, u32>, immediate: bool, wake: &mut WakeList) {
+        let n = result.unwrap_or(0) as u32;
+        let error = result.err().unwrap_or(0);
+        if wps_io_finish(self.pid, self.ticket, error, n, immediate).error != 0 {
+            return;
+        }
+        let r = wps_io_claim(self.pid, self.ticket, &mut [], &mut []);
+        if r.error != 0 {
+            return;
+        }
         if !rt::is_overlapped_writable(self.pid, self.over, 16) {
             let n = FINISH_DROPPED.fetch_add(1, Ordering::Relaxed);
             if n < 16 {
@@ -75,22 +100,16 @@ impl Completion {
                     self.pid, self.over
                 ));
             }
+            wps_io_publish(self.pid, self.ticket, false);
             return;
         }
-        let n = result.unwrap_or(0);
-        let error = result.err().unwrap_or(0);
-        let status: u64 = match error {
-            0 => 0,
-            CANCELLED => 0xc0000120,
-            6 => 0xc0000008,
-            233 => 0xc00000b0,
-            10040 => 0x80000005, // WSAEMSGSIZE / STATUS_BUFFER_OVERFLOW
-            10054 => 0xc000020d,
-            10053 => 0xc0000241,
-            _ => 0xc000014b,
-        };
-        put(self.over + 8, n as u64);
-        put(self.over, status);
+        put(self.over + 8, r.extra);
+        put(self.over, r.value);
+        if wps_io_publish(self.pid, self.ticket, true).error != 0 {
+            wps_io_publish(self.pid, self.ticket, false);
+            FINISH_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if immediate && error != 0 {
             return;
         }
@@ -98,11 +117,9 @@ impl Completion {
             wake.0.push((self.pid, self.event & !1));
         }
         if self.event & 1 == 0
-            && !(immediate && self.skip_success)
-            && let Some((id, key)) = self.port
-            && let Some((owner, signal)) = ports::enqueue(id, n as u32, key, self.over, error)
+            && let Some(q) = self.queue.and_then(ports::queue_wake)
         {
-            wake.0.push((owner, signal));
+            wake.0.push(q);
         }
     }
 }

@@ -1,0 +1,153 @@
+import common.{ ON, low, high };
+
+@repr(C)
+pub struct MemoryTiming {
+    pub lp01: u32, pub lp23: u32, pub lp45: u32, pub block: u32,
+    pub width: u32, pub htotal: u32, pub hz: u32, pub tiled: bool, pub allocation: u32,
+}
+
+@repr(C)
+pub struct PlaneWatermarks {
+    pub levels: [u32; 6], pub sagv: u32 = 0u32, pub sagv_trans: u32 = 0u32, pub trans: u32 = 0u32,
+}
+
+fn latency(a: u32, b: u32, c: u32, i: usize) -> u32
+ensures(result <= 8197u32) {
+    let pair = if i < 2usize { a } else if i < 4usize { b } else { c };
+    let raw = (pair >> (16u32 * ((i as u32) & 1u32))) & 8191u32;
+    if (a & 8191u32) == 0u32 && (i == 0usize || raw != 0u32) { return raw + 6u32; }
+    return raw;
+}
+
+// Package latency includes levels after a gap, unlike the enabled plane levels.
+pub fn pkg_c_latency(a: u32, b: u32, c: u32) -> u32 ensures(result <= 8191u32) {
+    var peak = 0u32;
+    for i in 0usize..6usize { peak = high(peak, latency(a, b, c, i)); }
+    return low(8191, saturating_add(peak, 4u32));
+}
+
+pub fn ceil(n: u64, d: u64) -> u64 {
+    if n == 0u64 || d == 0u64 { return 0u64; }
+    return (n - 1u64) / d + 1u64;
+}
+
+pub fn watermark(m: MemoryTiming, delay: u32) -> u32
+ensures(result == 0u32 || (result & 0x80000000u32) != 0u32) {
+    if m.hz == 0u32 || m.width == 0u32 || m.width > 65536u32 || m.htotal == 0u32 || m.htotal > 65536u32 || delay == 0u32 { return 0u32; }
+    let period = (m.htotal as u64) * 1000000u64;
+    let clocks = (delay as u64) * (m.hz as u64);
+    var lines = ceil(clocks, period);
+    if lines > 8191u64 { return 0u32; }
+    var blocks = 0u64;
+    if m.tiled {
+        if lines < 4u64 { lines = 4u64; }
+        let group = ((m.width as u64) + 31u64) / 32u64 + 1u64;
+        blocks = (lines * group + 3u64) / 4u64 + 1u64;
+        if ((lines + 3u64) / 4u64 + 1u64) * group > (m.allocation as u64) { return 0u32; }
+    } else {
+        let row = ((m.width as u64) + 127u64) / 128u64 + 1u64;
+        if clocks >= period {
+            blocks = lines * row + 1u64;
+        } else {
+            let selected = clocks * 4u64 + 512000000u64;
+            blocks = (selected + 511999999u64) / 512000000u64 + 1u64;
+            if blocks < row { blocks = row; }
+            lines = ceil(selected, 512000000u64 * row);
+        }
+        if blocks > 8191u64 || blocks + (blocks + 9u64) / 10u64 > (m.allocation as u64) { return 0u32; }
+    }
+    if lines > 8191u64 || blocks > 8191u64 { return 0u32; }
+    return ON | ((lines as u32) << 14u32) | (blocks as u32);
+}
+
+fn transition(m: MemoryTiming, wm: u32) -> u32
+ensures(result == 0u32 || (result & 0x80000000u32) != 0u32) {
+    if wm == 0u32 || m.width > 65536u32 { return 0u32; }
+    let minimum = if m.tiled { 2u32 * ((m.width + 31u32) / 32u32 + 1u32) } else { 0u32 };
+    let selected = saturating_sub(wm & 8191u32, 1u32);
+    let blocks = saturating_add(high(selected, minimum), 15u32);
+    return if blocks < m.allocation { ON | blocks } else { 0u32 };
+}
+
+// Zero WM0 denotes a rejected plan, including an unrepresentable SAGV delay.
+pub fn compute_lp_watermarks(m: MemoryTiming) -> PlaneWatermarks
+ensures(result.sagv == 0u32 || m.block != 0u32) {
+    let zero = 0u32;
+    let empty = PlaneWatermarks { levels: [zero; 6], ..default };
+    let base = latency(m.lp01, m.lp23, m.lp45, 0);
+    let first = watermark(m, base);
+    if first == 0u32 { return empty; }
+    var w = empty;
+    if m.block != 0u32 {
+        w.sagv = watermark(m, saturating_add(base, m.block));
+        if w.sagv == 0u32 { return empty; }
+    }
+    w.trans = transition(m, first);
+    w.sagv_trans = transition(m, w.sagv);
+    w.levels[0] = first;
+    var prev = first;
+    for i in 1usize..6usize {
+        let next = watermark(m, latency(m.lp01, m.lp23, m.lp45, i));
+        if next == 0u32 { break; }
+        let b = high(next & 8191u32, prev & 8191u32);
+        let l = high((next >> 14u32) & 8191u32, (prev >> 14u32) & 8191u32);
+        if b > 8191u32 || l > 8191u32 { break; }
+        if (m.tiled && b >= m.allocation) || (!m.tiled && b + (b + 9u32) / 10u32 > m.allocation) { break; }
+        prev = ON | (l << 14u32) | b;
+        w.levels[i] = prev;
+    }
+    return w;
+}
+
+fn reserve(blocks: u32, allocation: u32) -> u32 {
+    let b = blocks & 8191u32;
+    return low(b + (b + 9u32) / 10u32 + 1u32, allocation);
+}
+pub fn ddb(w: PlaneWatermarks, allocation: u32) -> u32
+ensures((result & 0x80000000u32) != 0u32) {
+    let minimum = reserve(w.levels[0], allocation);
+    var interim = minimum;
+    for i in 0usize..6usize {
+        if (w.levels[i] & ON) != 0u32 { interim = high(minimum, reserve(w.levels[i], allocation)); }
+    }
+    return ON | ((minimum & 4095u32) << 16u32) | (interim & 4095u32);
+}
+
+@repr(C)
+pub struct Rect { pub x: u32 = 0u32, pub y: u32 = 0u32, pub width: u32 = 0u32, pub height: u32 = 0u32 }
+@repr(C)
+pub struct Damage { pub full: bool, pub count: u32, pub rects: [Rect; 16] }
+@repr(C)
+pub struct Psr2SelectiveUpdate {
+    pub start: u32 = 0u32, pub end: u32 = 0u32, pub plane: Rect, pub full: bool = false,
+}
+
+// A zero end means no fetch. Clip each rectangle before taking the union.
+pub fn psr2(d: Damage, width: u32, height: u32) -> Psr2SelectiveUpdate
+ensures(result.end == 0u32 || (result.start < result.end && result.end <= height && (result.start & 3u32) == 0u32)) {
+    let empty = Psr2SelectiveUpdate { plane: Rect { ..default }, ..default };
+    if width == 0u32 || height == 0u32 { return empty; }
+    if d.full { return Psr2SelectiveUpdate { end: height, plane: Rect { width: width, height: height, ..default }, full: true, ..default }; }
+    if d.count > 16u32 { return empty; }
+    var left = width;
+    var top = height;
+    var right = 0u32;
+    var bottom = 0u32;
+    for i in 0usize..16usize {
+        if i >= (d.count as usize) { break; }
+        let r = d.rects[i];
+        let x1 = low(width, saturating_add(r.x, r.width));
+        let y1 = low(height, saturating_add(r.y, r.height));
+        if x1 <= r.x || y1 <= r.y { continue; }
+        left = low(left, r.x);
+        top = low(top, r.y);
+        right = high(right, x1);
+        bottom = high(bottom, y1);
+    }
+    if left >= right || top >= bottom || top >= height { return empty; }
+    let y = top & ~3u32;
+    let aligned = low(saturating_add(bottom, 3u32), height) & ~3u32;
+    let end = if aligned <= y { height } else { aligned };
+    let rect = Rect { x: left, y: y, width: right - left, height: end - y };
+    return Psr2SelectiveUpdate { start: y, end: end, plane: rect, full: y == 0u32 && end == height && left == 0u32 && right == width };
+}

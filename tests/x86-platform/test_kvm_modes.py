@@ -20,7 +20,7 @@ class ImageBoundary(unittest.TestCase):
         self.invocation = self.root/'invocation'
         fat = self.invocation/'build/x86_64/browser-gpu/fat'
         (fat/'EFI/BOOT').mkdir(parents=True)
-        for name in ('kernel', 'limine.conf', 'boot-time', 'https-root.der', 'https-nonce', 'browser-resources.tar', 'EFI/BOOT/BOOTX64.EFI'):
+        for name in ('kernel', 'limine.conf', 'boot-time', 'https-root.der', 'https-nonce', 'EFI/BOOT/BOOTX64.EFI'):
             (fat/name).write_bytes(b'fixture')
         shutil.copyfile(mode.ROOT/'board/qemu-q35/browser-gpu-launch-contract.txt', fat/'launch-contract')
         https = fat.parent/'https'

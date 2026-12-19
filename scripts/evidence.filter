@@ -5,7 +5,6 @@
 - lib/***
 - build/***
 - source
-- browser-inputs/***
 - cxx-inputs/***
 - desktop-media-inputs/***
 + */

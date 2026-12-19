@@ -1,0 +1,119 @@
+const IDLE: u32 = 0u32;
+const RESOLVING: u32 = 1u32;
+const CONNECTING: u32 = 2u32;
+const CLOSING: u32 = 3u32;
+
+const START: u32 = 1u32;
+const LOOKUP: u32 = 2u32;
+const CONNECT: u32 = 3u32;
+const STATE: u32 = 4u32;
+const CLOSE: u32 = 5u32;
+
+@repr(C)
+pub struct NpProbe {
+    pub lease: u64 = 0u64, pub configured: bool = false,
+    pub phase: u32 = 0u32, pub handle: u64 = 0u64, pub deadline: u64 = 0u64,
+    pub reachable: u32 = 0u32, pub action: u32 = 0u32, pub cleanup: u32 = 0u32,
+    pub retired: u64 = 0u64, pub wake: u64 = 0u64,
+}
+
+// Each query or connection has exactly one disposition per transition.
+// A resolved query is consumed by the lookup itself.
+pub linear struct Probe { phase: u32, handle: u64 }
+
+fn take(inout p: NpProbe) -> Probe
+ensures(p.phase == IDLE && p.handle == 0u64) {
+    let owner = Probe { phase: p.phase, handle: p.handle };
+    p.phase = IDLE;
+    p.handle = 0;
+    return move owner;
+}
+
+fn retain(inout p: NpProbe, own owner: Probe) {
+    let Probe { phase, handle } = move owner;
+    p.phase = phase;
+    p.handle = handle;
+}
+
+fn release(inout p: NpProbe, own owner: Probe) {
+    let Probe { phase, handle } = move owner;
+    if phase == IDLE { return; }
+    p.cleanup = if phase == RESOLVING { 1u32 } else { 2u32 };
+    p.retired = handle;
+}
+
+fn complete(inout p: NpProbe, now: u64, ok: bool)
+ensures(p.phase == IDLE && p.action == 0u32 && p.wake == p.deadline)
+ensures(p.reachable == (if ok { 2u32 } else { 1u32 })) {
+    let active = take(inout p);
+    release(inout p, move active);
+    p.reachable = if ok { 2u32 } else { 1u32 };
+    p.deadline = saturating_add(now, if ok { 30000u64 } else { 5000u64 });
+    p.wake = p.deadline;
+    p.action = 0;
+}
+
+fn begin(inout p: NpProbe, configured: bool, lease: u64, now: u64)
+ensures(p.configured == configured && (!configured || p.lease == lease))
+ensures(configured || p.action == 0u32)
+ensures(p.action <= STATE) {
+    if p.configured != configured || (configured && p.lease != lease) {
+        let active = take(inout p);
+        release(inout p, move active);
+        p.configured = configured;
+        p.lease = lease;
+        p.reachable = 0;
+        p.deadline = now;
+    }
+    p.action = 0;
+    if !configured { return; }
+    p.wake = p.deadline;
+    if p.phase == IDLE {
+        if now >= p.deadline { p.action = START; }
+    } else if p.phase == RESOLVING { p.action = LOOKUP; }
+    else { p.action = STATE; }
+}
+
+fn advance(inout p: NpProbe, now: u64, phase: u32, id: u64)
+ensures(p.handle == id && p.phase == phase && p.wake == now && p.action == 0u32) {
+    retain(inout p, Probe { phase: phase, handle: id });
+    p.deadline = saturating_add(now, if phase == CLOSING { 1000u64 } else { 5000u64 });
+    p.wake = now;
+    p.action = 0;
+}
+
+fn waiting(phase: u32, status: u32, now: u64, deadline: u64) -> bool
+ensures(!result || now < deadline)
+ensures(result == (now < deadline && ((phase == CLOSING && status == 4u32) || (phase != CLOSING && status == 2u32)))) {
+    if now >= deadline { return false; }
+    return if phase == CLOSING { status == 4u32 } else { status == 2u32 };
+}
+
+pub fn step(state: NpProbe, configured: bool, lease: u64, now: u64, status: u32, id: u64) -> NpProbe {
+    var p = state;
+    p.cleanup = 0;
+    p.retired = 0;
+    if status == 0 {
+        begin(inout p, configured, lease, now);
+    } else if p.action == START || p.action == CONNECT {
+        if status == 1 { advance(inout p, now, if p.action == START { RESOLVING } else { CONNECTING }, id); }
+        else { complete(inout p, now, false); }
+    } else if p.action == LOOKUP && status == 1 {
+        let Probe { phase: _, handle: _ } = take(inout p);
+        p.action = CONNECT;
+    } else if p.action == CLOSE {
+        if status == 1 {
+            let Probe { phase: _, handle } = take(inout p);
+            advance(inout p, now, CLOSING, handle);
+        } else { complete(inout p, now, true); }
+    } else if p.action == STATE && p.phase == CONNECTING && status == 1 {
+        p.reachable = 2;
+        p.action = CLOSE;
+    } else if p.action == LOOKUP || p.action == STATE {
+        if waiting(p.phase, status, now, p.deadline) {
+            p.action = 0;
+            p.wake = p.deadline;
+        } else { complete(inout p, now, p.phase == CLOSING); }
+    }
+    return p;
+}

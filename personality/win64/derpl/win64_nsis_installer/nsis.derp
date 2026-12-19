@@ -1,0 +1,186 @@
+import std.alloc.vec.{ Vec };
+import std.alloc.map.{ StrSet };
+import std.core.text.{ slice_contains_ascii_ci };
+import storage.{ Archive, Stream, Span, Entry, dword, add, put, store, SHORT, HEADER, MAGIC, OOM, FILE, SECTION, DIR, OUTDIR, LINK, REGISTRY, UNINSTALL };
+import pe.{ header };
+import strings.{ filename, steam_name, Variables, decode, relative, assign };
+import payload.{ unpack, common, blob, uninstaller };
+
+const CREATEDIR: usize = 11;
+const EXTRACTFILE: usize = 20;
+const ASSIGNVAR: usize = 25;
+const CREATESHORTCUT: usize = 45;
+const WRITEUNINSTALLER: usize = 62;
+
+fn operand(s: Slice[u8], idx: usize, vars: Variables, inout pool: Vec[u8]) -> Result[Span, u32] can(Alloc) {
+    var text = Vec::[u8].new();
+    defer (move text).dispose();
+    try decode(s, idx, vars, inout text);
+    return store(inout pool, text.as_slice());
+}
+
+fn sections(h: Slice[u8], s: Slice[u8], vars: Variables, inout a: Archive, inout active: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    let count = dword(h, 16);
+    if count == 0 { return Ok(()); }
+    let start = dword(h, 12);
+    let end = dword(h, 20);
+    if start > end || (end - start) % count != 0 || (end - start) / count < 24 { return Err(HEADER); }
+    let stride = (end - start) / count;
+    let entries = dword(h, 24);
+    try active.reserve(entries) else |e| return Err(OOM);
+    for i in 0usize..entries { try put(inout active, 0); }
+    for i in 0usize..count {
+        let p = start + i * stride;
+        var item = Entry.new(SECTION);
+        item.name = try operand(s, dword(h, p), vars, inout a.pool);
+        item.flags = dword(h, p + 8) as u32;
+        item.offset = dword(h, p + 12);
+        let len = dword(h, p + 16);
+        item.value = len as u64;
+        try a.push(item);
+        if (item.flags & 7) != 1 { continue; }
+        if item.offset + len > entries { return Err(HEADER); }
+        for j in item.offset..item.offset + len { active.at[j] = 1; }
+    }
+    return Ok(());
+}
+
+fn action(op: usize, e: Slice[u8], s: Slice[u8], data: Slice[u8], whole: bool, inout out: Stream, inout vars: Variables, inout a: Archive) -> Result[(), u32] can(Alloc) {
+    let x = dword(e, 4);
+    let y = dword(e, 8);
+    let z = dword(e, 12);
+    var text = Vec::[u8].new();
+    defer (move text).dispose();
+    if op == ASSIGNVAR {
+        try decode(s, y, vars, inout text);
+        return assign(inout vars, x, text.as_slice(), s, z, dword(e, 16));
+    }
+    if op == CREATEDIR {
+        try decode(s, x, vars, inout text);
+        if y != 0 { try vars.set(22, text.as_slice()); }
+        if text.len() == 0 || slice_contains_ascii_ci(text.as_slice(), "$pluginsdir") { return Ok(()); }
+        let path = try relative(text.as_slice());
+        return a.record(if y != 0 { OUTDIR } else { DIR }, path, "");
+    }
+    if op == CREATESHORTCUT {
+        try decode(s, x, vars, inout text);
+        var item = Entry.new(LINK);
+        item.name = try store(inout a.pool, try relative(text.as_slice()));
+        item.data = try operand(s, y, vars, inout a.pool);
+        item.extra = try operand(s, z, vars, inout a.pool);
+        item.aux = try operand(s, dword(e, 16), vars, inout a.pool);
+        item.flags = dword(e, 20) as u32;
+        return a.push(item);
+    }
+    if op >= 50 && op <= 53 {
+        var item = Entry.new(REGISTRY);
+        item.flags = op as u32;
+        item.value = if op < 52 { x as u64 } else { y as u64 };
+        item.offset = if op == 50 { dword(e, 16) } else { dword(e, 20) };
+        item.name = try operand(s, if op < 52 { y } else { z }, vars, inout a.pool);
+        item.data = try operand(s, if op < 52 { z } else { dword(e, 16) }, vars, inout a.pool);
+        item.aux = try store(inout a.pool, e[4..28]);
+        if op == 51 {
+            if item.offset == 3 {
+                out.bytes.clear();
+                let _ = try blob(data, dword(e, 16), whole, inout out);
+                out.limit -= out.bytes.len();
+                item.extra = try store(inout a.pool, out.bytes.as_slice());
+            } else { item.extra = try operand(s, dword(e, 16), vars, inout a.pool); }
+        }
+        return a.push(item);
+    }
+    return Ok(());
+}
+fn script_path(s: Slice[u8], idx: usize, vars: Variables, file: bool, inout name: Vec[u8]) -> Result[bool, u32] can(Alloc) {
+    var part = Vec::[u8].new();
+    defer (move part).dispose();
+    try decode(s, idx, vars, inout part);
+    if part.len() == 0 { return Ok(false); }
+    name.clear();
+    let dir = vars.get(22);
+    if file && dir.len() != 0 && part.at[0] != 47 {
+        try add(inout name, dir);
+        try put(inout name, 47);
+    }
+    try add(inout name, part.as_slice());
+    if slice_contains_ascii_ci(name.as_slice(), "$pluginsdir") { return Ok(false); }
+    let path = try relative(name.as_slice());
+    let skip = name.len() - path.len();
+    if skip != 0 {
+        for j in skip..name.len() { name.at[j - skip] = name.at[j]; }
+        name.truncate(name.len() - skip);
+    }
+    return Ok(true);
+}
+
+fn entries(stub: Slice[u8], h: Slice[u8], data: Slice[u8], whole: bool, max: usize, script: bool, inout a: Archive) -> Result[(), u32] can(Alloc) {
+    if !common(h) { return Err(HEADER); }
+    let start = dword(h, 28);
+    let end = dword(h, 36);
+    let s = h[start..if end > start && end <= h.len() { end } else { h.len() }];
+    var seen = StrSet.new();
+    defer (move seen).dispose();
+    var vars = Variables.new();
+    defer (move vars).dispose();
+    var active = Vec::[u8].new();
+    defer (move active).dispose();
+    if script { try vars.load(h); try sections(h, s, vars, inout a, inout active); }
+    var name = Vec::[u8].new();
+    defer (move name).dispose();
+    var out = Stream.new(max);
+    defer (move out).dispose();
+    var steam = 0u32;
+    for i in 0usize..dword(h, 24) {
+        if active.len() != 0 && active.at[i] == 0 { continue; }
+        let p = dword(h, 20) + i * 28;
+        let e = h[p..p + 28];
+        let op = dword(e, 0);
+        let file = op == EXTRACTFILE;
+        if !file && !(script && op == WRITEUNINSTALLER) {
+            if script { try action(op, e, s, data, whole, inout out, inout vars, inout a); }
+            continue;
+        }
+        let k = if file { 8usize } else { 4usize };
+        let idx = dword(e, k);
+        let pos = dword(e, k + 4);
+        if script {
+            if !(try script_path(s, idx, vars, file, inout name)) { continue; }
+        } else if !(try filename(s, idx, inout name)) { continue; }
+        let len = name.len();
+        try add(inout name, e[k + 4..k + 8]);
+        let fresh = try seen.insert(name.as_slice()) else |err| return Err(OOM);
+        if !fresh { continue; }
+        name.truncate(len);
+        out.bytes.clear();
+        if file {
+            let _ = try blob(data, pos, whole, inout out);
+            steam |= steam_name(name.as_slice());
+        } else { try uninstaller(stub, data, pos, dword(e, 12), whole, inout out); }
+        out.limit -= out.bytes.len();
+        var item = Entry.new(if file { FILE } else { UNINSTALL });
+        item.offset = pos;
+        item.flags = if file { dword(e, 4) as u32 } else { 0u32 };
+        item.name = try store(inout a.pool, name.as_slice());
+        item.data = try store(inout a.pool, out.bytes.as_slice());
+        try a.push(item);
+    }
+    a.steam = steam == 3;
+    return Ok(());
+}
+
+pub fn extract(src: Slice[u8], max: usize, script: bool, inout a: Archive) -> Result[(), u32] can(Alloc) {
+    let p = header(src) ?? return Err(MAGIC);
+    if p + 28 > src.len() { return Err(SHORT); }
+    let n = dword(src, p + 20);
+    let size = dword(src, p + 24);
+    if n < 68 || size < 28 { return Err(HEADER); }
+    let end = if size > src.len() - p { src.len() } else { p + size };
+    let raw = src[p + 28..end];
+    var stream = Stream.new(max);
+    defer (move stream).dispose();
+    let split = try unpack(raw, n, inout stream);
+    let bytes = stream.bytes.as_slice();
+    if split == 0 { return entries(src[..p], bytes[4..4 + n], bytes[4 + n..], true, max, script, inout a); }
+    return entries(src[..p], bytes, raw[split..], false, max, script, inout a);
+}

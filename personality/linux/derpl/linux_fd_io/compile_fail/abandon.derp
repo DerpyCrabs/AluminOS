@@ -1,0 +1,4 @@
+import resources.{ Description };
+
+// DL3101
+fn abandon(own file: Description) {}

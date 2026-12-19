@@ -1,3 +1,4 @@
+import sys
 import importlib.util
 import io
 import tarfile
@@ -8,6 +9,7 @@ import json
 import tempfile
 from unittest.mock import patch, Mock
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tests/desktop-ux"))
 spec = importlib.util.spec_from_file_location('vfio', Path(__file__).with_name('vfio-gpu.py'))
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
@@ -88,7 +90,7 @@ class RuntimeKind(unittest.TestCase):
             self.assertEqual(v.browser_gpu_marker([line]).group(1),backend)
 
     def test_runtime_reports_preserve_device_and_application_identity(self):
-        for mode,expected in [('intel','intel-offscreen-runtime'),('game','vkquake-timedemo'),
+        for mode,expected in [('intel','intel-offscreen-runtime'),
                               ('mesa','nvidia-mesa-runtime'),('browser','nvidia-browser-startup'),
                               ('retained','nvidia-retained-display'),('compute','nvidia-native-dma'),
                               (True,'nvidia-native-dma'),(False,'vfio-assignment-only')]:
@@ -178,7 +180,7 @@ class BrowserCycles(unittest.TestCase):
                 directory=Path(temporary)
                 (directory/'serial.log').write_text(serial)
                 (directory/'gpu-startup-scanout.json').write_text('{}')
-                for name in ('usb-hotplug','usb-typing','usb-leds'):
+                for name in ('usb-hotplug','usb-typing','usb-leds','interaction'):
                     (directory/(name+'.json')).write_text('{"verified":true}')
                 volume=Mock(read_diagnostic=False,profile=False,image_identity={'source_digest':'current'})
                 with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'),patch.object(v,'validate_browser_gpu_stop',return_value=True),patch.object(usb_input,'enabled',return_value=True),patch.object(usb_input,'verify_storage',return_value=None),patch.object(usb_input,'pointer_model',return_value='usb-mouse'):
@@ -212,46 +214,29 @@ class BrowserCycles(unittest.TestCase):
             (directory/'serial.log').write_text(prefix)
             self.assertEqual(chronology.read(),prefix)
             chronology.read()
-            tail='AluminOS: OWNED-MEMORY roots=1\nAluminOS: boot-startup stage=network-ready ns=1\nAluminOS: boot-startup stage=graphics-probed ns=2\nCreating pipelines\ntimedemo-timing-end\nAluminOS: native-application shutdown=verified\n'
+            tail='AluminOS: OWNED-MEMORY roots=1\nAluminOS: boot-startup stage=network-ready ns=1\nAluminOS: boot-startup stage=graphics-probed ns=2\nAluminOS: native-application shutdown=verified\n'
             (directory/'serial.log').write_text(prefix+tail)
             self.assertEqual(chronology.read(),prefix+tail)
             chronology.read();chronology.mark('qmp-cont-requested')
             records=[json.loads(line) for line in (directory/'serial-events.jsonl').read_text().splitlines()]
             self.assertEqual([row['event'] for row in records],
                              ['qmp-cont-requested','kernel-entry','kernel-takeover','boot-network-ready','boot-graphics-probed',
-                              'game-pipelines','timedemo-complete','application-shutdown'])
+                              'application-shutdown'])
             self.assertEqual([row['elapsed_ns'] for row in records],
                              sorted(row['elapsed_ns'] for row in records))
             self.assertTrue(all(row['unix_ns']>0 and 'serial' not in row for row in records))
 
-    def test_chronology_records_guest_engine_revision(self):
+    def test_chronology_records_shell_start_once(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             chronology = v.SerialChronology(directory)
-            revision = '1234567890' * 4
-            line = f'AluminOS: current-browser engine={revision} network=kernel presentation=gpu web-owner=dedicated'
+            line = 'AluminOS: browser-native shell-start status=0'
             chronology.observe(line[:-4])
             chronology.observe(line)
             chronology.observe(line)
-            record = json.loads((directory/'serial-events.jsonl').read_text())
-            self.assertEqual((record['event'], record['revision'], record['presentation']),
-                             ('browser-engine', revision, 'gpu'))
+            self.assertEqual(json.loads((directory/'serial-events.jsonl').read_text())['event'], 'shell-ready')
 
-    def test_timedemo_quits_without_interactive_work(self):
-        qmp=Mock();read=Mock();hold=Mock()
-        with patch('input_check.exercise') as exercise,patch('input_check.send_command') as command:
-            v.finish_game(qmp,read,Path('/unused'),False,hold)
-            exercise.assert_not_called();hold.assert_not_called();read.assert_not_called()
-            command.assert_called_once_with(qmp,'quit')
-
-    def test_failed_interactive_check_still_requests_shutdown(self):
-        qmp=Mock();hold=Mock()
-        with patch('input_check.exercise',side_effect=RuntimeError('input failed')),patch('input_check.send_command') as command:
-            with self.assertRaisesRegex(RuntimeError,'input failed'):
-                v.finish_game(qmp,Mock(),Path('/unused'),True,hold)
-            hold.assert_not_called();command.assert_called_once_with(qmp,'quit')
-
-    def test_successful_game_publishes_without_full_gpu_coverage_claim(self):
+    def test_successful_cycle_publishes_without_full_gpu_coverage_claim(self):
         volume=Mock()
         outcomes=[dict(success=True,gpu_rendering_verified=False,gpu_presentation_verified=False)]
         self.assertFalse(v.gpu_cycles_verified(outcomes,expected=1))
@@ -279,30 +264,6 @@ class BrowserCycles(unittest.TestCase):
         for args in [(False,False,1),(True,True,2),(True,False,0),(True,False,3),(True,False,True)]:
             with self.subTest(args=args),self.assertRaises(ValueError):v.gpu_cycle_count(*args)
 
-
-class BlockTraceArguments(unittest.TestCase):
-    def test_only_native_game_timing_selects_block_tracing(self):
-        from types import SimpleNamespace
-        with tempfile.TemporaryDirectory() as temp:
-            directory=Path(temp)
-            for volume in [None, SimpleNamespace(game=False,gpu_timing=False),
-                           SimpleNamespace(game=False,gpu_timing=True),
-                           SimpleNamespace(game=True,gpu_timing=False)]:
-                with self.subTest(volume=volume):
-                    self.assertEqual(v.qemu_block_trace_arguments(directory,volume),[])
-                    self.assertEqual(list(directory.iterdir()),[])
-
-    def test_diagnostic_writes_exact_events_and_invocation_paths(self):
-        from types import SimpleNamespace
-        with tempfile.TemporaryDirectory() as temp:
-            directory=Path(temp)/'cycle-1';directory.mkdir()
-            args=v.qemu_block_trace_arguments(directory,SimpleNamespace(game=True,gpu_timing=True))
-            self.assertEqual(args,['-msg','timestamp=on','-trace',f'events={directory}/qemu-block-events,file={directory}/qemu-block.trace'])
-            self.assertEqual((directory/'qemu-block-events').read_text().splitlines(),
-                ['virtio_blk_handle_read','virtio_blk_rw_complete','virtio_blk_req_complete'])
-            self.assertEqual(list(directory.iterdir()),[directory/'qemu-block-events'])
-
-
 class AssignmentTests(unittest.TestCase):
     def test_physical_gpu_selection_never_assigns_intel_and_nvidia_together(self):
         import os
@@ -320,15 +281,6 @@ class AssignmentTests(unittest.TestCase):
                     self.assertIn('host='+v.GPU+',',physical[0]);self.assertIn('host='+v.AUDIO+',',physical[1])
                     self.assertFalse(any('host=0000:00:02.0,' in d for d in physical))
 
-    def test_basic_browser_exits_only_after_motion_input_and_optional_shutdown(self):
-        import sys
-        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
-        with patch('scanout_drag.inspect') as motion, patch.object(v,'validate_browser_input') as inputs, patch.object(v,'validate_browser_gpu_stop') as shutdown:
-            self.assertTrue(v.basic_browser_complete('boot\ninput',[],{},5))
-            for validator,error in [(motion,ValueError('not returned')), (inputs,RuntimeError('missing release')), (shutdown,RuntimeError('not retired'))]:
-                validator.side_effect=error
-                self.assertFalse(v.basic_browser_complete('boot\ninput',[],{},5))
-                validator.side_effect=None
     def test_native_status_only_tolerates_qmp_disconnect_after_process_exit(self):
         proc, qmp = Mock(), Mock()
         qmp.call.return_value = {'running': True}
@@ -358,15 +310,6 @@ class AssignmentTests(unittest.TestCase):
                         [hdmi,dp.replace('400006608','0')],[hdmi,dp.replace('8333471','true')]]:
             with self.assertRaises(RuntimeError):v.validate_display_cadence(lines+records)
 
-    def test_current_presentation_requires_unique_gpu_owner_lifecycle(self):
-        prefix = ('current-presentation: webcontent-ipc=verified compositor=verified '
-                  'native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined backing=')
-        good = prefix+'gpu'
-        self.assertTrue(v.validate_current_presentation(good))
-        for bad in ('', good.replace(prefix+'gpu', ''), good+'\n'+prefix+'gpu',
-                    good.replace('backing=gpu', 'backing=cpu'), good.replace('pixels=verified', 'pixels=skipped')):
-            with self.assertRaises(RuntimeError): v.validate_current_presentation(bad)
-
     def test_failure_snapshot_captures_secondary_cpu_stacks(self):
         qmp=Mock()
         qmp.call.side_effect=['RSP=00004000 RBP=00005000','secondary stack','secondary frame']
@@ -392,64 +335,9 @@ class AssignmentTests(unittest.TestCase):
         v.capture_failure_stacks(qmp, state)
         self.assertEqual(state['stack-rbp'], {'error': 'unmapped address'})
 
-    @staticmethod
-    def video_snapshot_markers():
-        sample='AluminOS: SKIA video decode=ffmpeg-snapshot sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
-        lifetime='AluminOS: SKIA video snapshots=8 bounded=1 decoder-close=survived reuse=1 cross-thread-release=1 cpu-upload=0 copy-submit-wait=0'
-        decoder_sample=sample.replace('decode=ffmpeg-snapshot ', 'decode=ladybird-decoder ')
-        decoder='AluminOS: VIDEO decoder=Ladybird-native owner=dispatched frames=9 seek=8 backpressure=verified wake=verified close=retained pool=released'
-        return '\n'.join([sample]*8+[lifetime]+[decoder_sample]*8+[decoder])
-
-    def test_video_sampling_requires_pixels_lease_and_finished_skia(self):
-        marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
-        hardware=marker
-        marker += '\n'+marker.replace('decode=nvdec ', 'decode=ffmpeg-nvdec ')
-        marker += '\n'+self.video_snapshot_markers()
-        finished='AluminOS: SKIA backend=ganesh-vulkan'
-        self.assertTrue(v.validate_skia_video_result(marker+'\n'+finished))
-        for bad in (hardware+'\n'+finished,marker.splitlines()[1]+'\n'+finished,finished,marker,marker+'\n'+marker+'\n'+finished,
-                    finished+'\n'+marker,marker.replace('upload=0','upload=1')+'\n'+finished,
-                    marker.replace('lease=released','lease=pending')+'\n'+finished,
-                    marker.replace('reuse=1','reuse=0')+'\n'+finished,
-                    marker.replace('cross-thread-release=1','cross-thread-release=0')+'\n'+finished,
-                    marker.replace('decode=ffmpeg-snapshot','decode=omitted',1)+'\n'+finished,
-                    marker.replace('backpressure=verified','backpressure=missing')+'\n'+finished,
-                    marker.replace('decode=ladybird-decoder','decode=missing',1)+'\n'+finished):
-            with self.assertRaises(RuntimeError): v.validate_skia_video_result(bad)
-
-    def test_skia_requires_unique_render_and_reclamation_receipt(self):
-        good='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
-        self.assertTrue(v.validate_skia_result(good))
-        current = good.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)
-        self.assertTrue(v.validate_skia_result(current))
-        for bad in [current+'\n'+good, current.replace('uploads=0','uploads=1'),
-                    current.replace('version=148','version=unknown')]:
-            with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
-        for bad in ['',good+'\n'+good,good.replace('verified=1','verified=0'),good.replace('allocator-live=0','allocator-live=1'),good.replace('uploads=0','uploads=1'),good.replace('releases=2','releases=0'),good.replace('frames=3','frames=1'),good.replace('readback=final-scanout','readback=diagnostic')]:
-            with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
-
-    def test_native_backing_requires_pixels_and_retained_resize(self):
-        marker='AluminOS: SKIA backend=ganesh-vulkan version=148 pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize native-backing=retained'
-        backing='current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
-        self.assertTrue(v.validate_skia_result(marker+'\n'+backing))
-        leased = marker + ' native-presentation=leased'
-        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified'
-        imported = 'current-gpu-import: native-presentation=leased consumer=scene final-scanout=verified release=after-consumer'
-        self.assertTrue(v.validate_skia_result(leased+'\n'+backing+'\n'+receipt+'\n'+imported))
-        for invalid in ['', imported+'\n'+imported, imported.replace('final-scanout=verified', 'final-scanout=failed')]:
-            with self.assertRaises(RuntimeError):v.validate_skia_result(leased+'\n'+backing+'\n'+receipt+'\n'+invalid)
-        for invalid in ['', receipt+'\n'+receipt, receipt.replace('rejection=verified', 'rejection=failed')]:
-            with self.assertRaises(RuntimeError):v.validate_skia_result(leased+'\n'+backing+'\n'+invalid+'\n'+imported)
-        for bad in [marker, marker+'\n'+backing+'\n'+backing,
-                    marker+'\n'+backing.replace('shared-cpu-images=0','shared-cpu-images=2'),
-                    marker+'\n'+backing.replace('resize-retention=verified','resize-retention=failed')]:
-            with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
-
     def test_native_terminal_assertion_does_not_wait_for_timeout(self):
         self.assertEqual(v.native_guest_failure('boot\nVERIFICATION FAILED: wrapper at Function.h:145\r\n'),
                          'VERIFICATION FAILED: wrapper at Function.h:145')
-        fatal='../prepared-current/skia/src/gpu/vk/VulkanUtilsPriv.cpp:331: fatal error: "Vulkan 1.1 is required"'
-        self.assertEqual(v.native_guest_failure('boot\n'+fatal+'\r\n'),fatal)
         panic='AluminOS: kernel panic at kernel.rs:42: rejected device access'
         self.assertEqual(v.native_guest_failure(panic+'\n'),panic)
         for prefix in ('', 'AluminOS: '):
@@ -517,22 +405,6 @@ class AssignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'damaged volume'):
                     v.run_cycle(out,90,None,'browser',None,1,root_volume=volume)
             self.assertFalse(json.loads((out/'outcome.json').read_text())['success'])
-
-    def test_skia_gate_controls_cycle_outcome(self):
-        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
-        marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
-        video='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
-        video += '\n'+video.replace('decode=nvdec ', 'decode=ffmpeg-nvdec ')
-        video += '\n'+self.video_snapshot_markers()
-        for text,accepted in [('',False),(marker,False),(video+'\n'+marker,True)]:
-            out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
-            with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
-                if accepted:v.run_cycle(out,180,native_probe='mesa',require_skia=True)
-                else:
-                    with self.assertRaises(RuntimeError):v.run_cycle(out,180,native_probe='mesa',require_skia=True)
-            result=json.loads((out/'outcome.json').read_text())
-            self.assertEqual(result['success'],accepted)
-            self.assertEqual(result.get('gpu_video_sampling_verified',False),accepted)
 
     def test_observation_motion_repeats_and_returns_to_origin(self):
         import sys
@@ -639,24 +511,6 @@ class AssignmentTests(unittest.TestCase):
                                   SimpleNamespace(call=call),lambda:[])
         self.assertFalse((out/'observation-ended.json').exists())
 
-    def test_game_observation_keeps_vm_running_and_restores_console(self):
-        from types import SimpleNamespace
-        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests'
-        parent.mkdir(parents=True,exist_ok=True)
-        out=Path(tempfile.mkdtemp(dir=parent));calls=[]
-        def call(command,args=None):
-            calls.append((command,args))
-            if command=='input-send-event' and args['events'][0]['type']=='rel':
-                self.assertTrue((out/'observation-ready.json').exists())
-                (out/'observation-release').touch()
-            return {'running':True}
-        with patch.object(v.time,'sleep'):
-            v.hold_game_observation(out,SimpleNamespace(pid=123,poll=lambda:None),SimpleNamespace(call=call))
-        self.assertFalse(any(c in ('quit','cont','stop') for c,_ in calls))
-        keys=[a['events'][0]['data']['down'] for c,a in calls if c=='input-send-event' and a['events'][0]['type']=='key']
-        self.assertEqual(keys,[True,False,True,False])
-        self.assertFalse(json.loads((out/'observation-ended.json').read_text())['physical_visual_verified'])
-
     def test_affinity_uses_stopped_owned_qmp_identities(self):
         from types import SimpleNamespace
         class Qmp:
@@ -672,7 +526,7 @@ class AssignmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):v.pin_owned_qemu(SimpleNamespace(pid=55),Qmp(),'invalid',Path('/tmp/run'))
             apply.assert_not_called()
 
-    def test_scheduler_admission_requires_paused_owned_child(self):
+    def test_affinity_requires_paused_owned_child(self):
         from types import SimpleNamespace
         proc=SimpleNamespace(pid=55,args=['/pinned/qemu-system-x86_64'])
         class Qmp:
@@ -680,26 +534,10 @@ class AssignmentTests(unittest.TestCase):
             def call(self,name):
                 assert name=='query-status'
                 return {'running':self.running,'status':'running' if self.running else 'prelaunch'}
-        with patch.object(v,'normalize_scheduler') as apply:
+        with patch.object(v,'apply_affinity') as apply:
             with self.assertRaises(RuntimeError):
-                v.normalize_owned_qemu_scheduler(proc,Qmp(True),Path('/tmp/run'))
+                v.pin_owned_qemu(proc,Qmp(True),'1,2:3',Path('/tmp/run'))
             apply.assert_not_called()
-
-    def test_benchmark_starts_normal_scheduler_before_qemu_threads(self):
-        from types import SimpleNamespace
-        args=['/pinned/qemu-system-x86_64','-S','-machine','q35']
-        launch=v.qemu_launch_command(args,benchmark=True)
-        self.assertEqual(launch,['/usr/bin/chrt','--other','0',*args])
-        self.assertEqual(args,['/pinned/qemu-system-x86_64','-S','-machine','q35'])
-        self.assertEqual(v.qemu_launch_command(args),args)
-        proc=SimpleNamespace(pid=55,args=launch)
-        class Qmp:
-            def call(self,name):
-                assert name=='query-status'
-                return {'running':False,'status':'prelaunch'}
-        with patch.object(v,'normalize_scheduler') as apply:
-            v.normalize_owned_qemu_scheduler(proc,Qmp(),Path('/tmp/run'))
-            apply.assert_called_once_with(55,v.os.getpid(),args[0],Path('/tmp/run/host-scheduling.json'))
 
     def test_shared_native_linux_ram_preallocation_preserves_machine_contract(self):
         base=v.base_arguments(Path('/tmp/run'),Path('/tmp/qmp.sock'))
@@ -727,46 +565,13 @@ class AssignmentTests(unittest.TestCase):
                              (message.replace('-22','-12'),inventory),(message.splitlines()[0],inventory)]:
             with self.assertRaises(RuntimeError): v.classify_peer_dma(text,devices)
 
-    def test_browser_input_requires_completed_motion_and_both_key_edges(self):
-        prefix='AluminOS: browser-native input-dispatch command='
-        pointer=prefix+'ViewPointer { window: Some(WindowId(NodeId(3))), kind: 2, x: 1408, y: 852, button: 0, buttons: 0, modifiers: 0 } result=Ok(Completed)'
-        pressed=prefix+'ViewKey { window: Some(WindowId(NodeId(3))), key: LeftShift, state: Pressed, modifiers: 1 } result=Ok(Completed)'
-        released=pressed.replace('Pressed','Released').replace('modifiers: 1','modifiers: 0')
-        good='\n'.join([pointer,pressed,released])
-        v.validate_browser_input(good)
-        for bad in [good.replace(pointer,''),good.replace(pressed,''),good.replace(released,''),
-                    good.replace('Ok(Completed)','Ok(Busy)'), '\n'.join([pointer,released,pressed])]:
-            with self.assertRaises(RuntimeError): v.validate_browser_input(bad)
-        from scanout_drag import point_events
-        for extent,x in [((1920,1080),30),((4480,1600),2040)]:
-            layout=dict(output=extent,focused=2,windows={1:(0,0,320,240),2:(x,100,800,600)})
-            events=v.browser_input_events(layout)
-            self.assertEqual(events[:2],point_events(x+399,399,extent))
-        self.assertEqual([e['data']['axis'] for e in events[:2]],['x','y'])
-        self.assertTrue(all(0<=e['data']['value']<=32767 for e in events[:2]))
-        self.assertEqual([e['data']['down'] for e in events[2:]],[True,False])
-
-    def test_browser_placement_finishes_before_first_input(self):
-        for pinning in (None,'0,2,4,6:8'):
-            calls=[]
-            qmp=Mock()
-            qmp.call.side_effect=lambda command,*args:calls.append(command)
-            with tempfile.TemporaryDirectory() as temporary, patch.object(v,'pin_owned_qemu',side_effect=lambda *args:calls.append('affinity')):
-                directory=Path(temporary)
-                v.inject_browser_input(Mock(),qmp,pinning,directory,123,dict(output=(1920,1280),focused=1,windows={1:(10,10,800,600)}))
-                self.assertEqual(calls,(['stop','affinity','cont'] if pinning else [])+['input-send-event']*3)
-                self.assertEqual(json.loads((directory/'input-injection.json').read_text())['serial_offset'],123)
-
     def test_browser_requires_shell_pixels_and_subsequent_presentation(self):
         proof='AluminOS: browser-native shell-overlay view=2 source=1234567890abcdef output=1234567890abcdef samples=512 nonuniform=true regions=[(0, 0, 640, 480)]'
         present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=2457600'
-        prefix='AluminOS: LAUNCH contract=verified\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-native shell-start status=0\n'
-        revision = (Path(__file__).resolve().parents[1]/'toolchains/cxx/current/source.lock').read_text().split()[2].rsplit('/', 1)[1]
-        engine = f'AluminOS: current-browser engine={revision} network=kernel presentation=cpu web-owner=dedicated\n'
-        prefix += engine
+        prefix='AluminOS: LAUNCH contract=verified\nAluminOS: browser-native shell-start status=0\n'
         good=prefix+proof+'\n'+present+'\n'
         v.validate_browser_startup(good)
-        for bad in [good.replace(engine,''), good.replace(revision,'0'*40), prefix, prefix+present+'\n'+proof, good.replace('nonuniform=true','nonuniform=false'),
+        for bad in [good.replace('shell-start status=0','shell-start status=1'), prefix, prefix+present+'\n'+proof, good.replace('nonuniform=true','nonuniform=false'),
                     good.replace('output=1234567890abcdef','output=0000000000000000'),
                     good.replace('view=2','view=1'),good.replace('scanout-copy-bytes=2457600','scanout-copy-bytes=0'),
                     good+'AluminOS: TEST FAIL\n',good+'panic: presentation failed\n',good+prefix]:
@@ -789,10 +594,7 @@ class AssignmentTests(unittest.TestCase):
             self.assertFalse(v.gpu_cycles_verified(rows))
 
     def test_gpu_browser_requires_actual_shell_scanout_verification(self):
-        prefix='AluminOS: LAUNCH contract=verified\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-native shell-start status=0\n'
-        revision = (Path(__file__).resolve().parents[1]/'toolchains/cxx/current/source.lock').read_text().split()[2].rsplit('/', 1)[1]
-        engine = f'AluminOS: current-browser engine={revision} network=kernel presentation=gpu web-owner=dedicated\n'
-        prefix += engine
+        prefix='AluminOS: LAUNCH contract=verified\nAluminOS: browser-native shell-start status=0\n'
         backend='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none'
         proof='AluminOS: browser-native gpu-native-capture frame=1 virtual=0x1000 width=640 height=480 pitch=2560 bytes=1228800 hash=1234567890abcdef'
         present='AluminOS: browser-native gpu-composition stamp=1234 upload-bytes=0 textures=3 draws=7 cpu-compose=0'
@@ -827,21 +629,6 @@ class AssignmentTests(unittest.TestCase):
                     rows+['AluminOS: browser-native gpu-stop-qualification enabled']]:
             with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_gpu_stop('\n'.join(bad))
 
-    def test_skia_release_precedes_native_device_shutdown(self):
-        start='AluminOS: SKIA browser-backend started'
-        release='AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed'
-        markers=['AluminOS: browser-native gpu-stop-qualification enabled',start,
-                 'AluminOS: browser-native gpu-stop-qualification requested',release,
-                 'AluminOS: browser-native gpu-compositor stopped buffers=8 bytes=4096 pending=0',
-                 'AluminOS: browser-native gpu-stop-qualification completed owner=alive']
-        good='\n'.join(markers)
-        self.assertTrue(v.validate_browser_gpu_stop(good))
-        for bad in [good.replace(release,''),good+'\n'+release,good+'\n'+start,
-                    good.replace('allocator-live=0','allocator-live=4096'),
-                    '\n'.join([markers[0],start,release,markers[2],*markers[4:]]),
-                    '\n'.join([*markers[:3],markers[4],release,markers[5]])]:
-            with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
-
     def test_verified_root_adoption_preserves_original_and_publication_identity(self):
         from types import SimpleNamespace
         v.sys.path.insert(0,str(Path(v.__file__).resolve().parents[1]/'toolchains/ext4'))
@@ -851,11 +638,10 @@ class AssignmentTests(unittest.TestCase):
                 with path.open('wb') as stream:
                     stream.write(payload);stream.truncate(134217728)
             volume=v.SystemVolume.__new__(v.SystemVolume)
-            volume.fault_sequence=None
             volume.path=original;volume.identity=volume._identity()
             volume.root=Path(v.__file__).resolve().parents[1]
             volume.boot_path=root/'disk';volume.manifest=root/'manifest'
-            volume.profile=volume.game=volume.read_diagnostic=False
+            volume.profile=volume.read_diagnostic=False
             volume.desktop_media_origin=None
             volume.files={};volume.digest='digest';volume.verified=False
             volume.arguments=lambda:None
@@ -875,13 +661,12 @@ class AssignmentTests(unittest.TestCase):
     def test_browser_volume_reuses_one_owned_disk_and_rejects_substitution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);esp=root/'esp';esp.mkdir()
-            with tarfile.open(esp/'browser-resources.tar','w') as archive:
-                item=tarfile.TarInfo('res/a');item.size=1
-                archive.addfile(item,io.BytesIO(b'x'))
+            (esp/'res').mkdir()
+            (esp/'res/a').write_bytes(b'x')
             import hashlib
-            digest = hashlib.sha256((esp/'browser-resources.tar').read_bytes()).hexdigest()
+            digest = hashlib.sha256((esp/'res/a').read_bytes()).hexdigest()
             (root/'build.json').write_text(json.dumps(dict(source_digest='current',
-                files={'browser-resources.tar': digest})))
+                files={'res/a': digest})))
             def create(*args):
                 with Path(args[-1]).open('xb') as file:file.truncate(134217728)
             with patch.object(v,'run',side_effect=create) as launch:
@@ -908,7 +693,7 @@ class AssignmentTests(unittest.TestCase):
             with replacement.open('xb') as image:image.truncate(134217728)
             replacement.replace(volume.path)
             with self.assertRaises(RuntimeError):volume.arguments()
-            volume.path.unlink();volume.path.symlink_to(esp/'browser-resources.tar')
+            volume.path.unlink();volume.path.symlink_to(esp/'res/a')
             with self.assertRaises(RuntimeError):volume.arguments()
 
     def test_desktop_control_is_scoped_to_vm_and_forwarded_on_loopback(self):
@@ -954,8 +739,7 @@ class AssignmentTests(unittest.TestCase):
             (esp/'launch-contract').write_text(contract)
             config='timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n'
             modules=[('launch-contract','aluminos-launch-v3'),('boot-time','aluminos-time-v1'),
-                ('https-root.der','aluminos-https-root-v1'),('https-nonce','aluminos-https-nonce-v1'),
-                ('browser-resources.tar','aluminos-browser-resources-v1')]
+                ('https-root.der','aluminos-https-root-v1'),('https-nonce','aluminos-https-nonce-v1')]
             for name,marker in modules:
                 config+=f'    module_path: boot():/{name}\n    module_string: {marker}\n'
                 if name!='launch-contract': (esp/name).write_bytes(b'fixture')
@@ -1000,14 +784,7 @@ class AssignmentTests(unittest.TestCase):
             (esp/'kernel').unlink(); (esp/'kernel').symlink_to(esp/'https-root.der')
             with self.assertRaisesRegex(RuntimeError,'symlinks'): v.validate_native_esp(esp,root,True)
             (esp/'kernel').unlink(); (esp/'kernel').write_bytes(b'kernel')
-            # Mesa uses the same pinned VFIO/network machine, with no browser archive.
-            (esp/'browser-resources.tar').unlink()
-            mesa_config=config.replace('    module_path: boot():/browser-resources.tar\n    module_string: aluminos-browser-resources-v1\n','')+'    resolution: 1024x768x32\n'
-            (esp/'limine.conf').write_text(mesa_config)
             self.assertEqual(len(v.validate_native_esp(esp,root,mesa=True)),7)
-            with self.assertRaisesRegex(RuntimeError,'boot configuration'):v.validate_native_esp(esp,root,True)
-            (esp/'browser-resources.tar').write_bytes(b'fixture')
-            (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
 
     def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
         gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout'
@@ -1059,22 +836,13 @@ class AssignmentTests(unittest.TestCase):
             with self.subTest(text=text),self.assertRaises(RuntimeError):v.validate_mesa_result(33,text)
         with self.assertRaises(RuntimeError):v.validate_mesa_result(35,good)
 
-    def test_direct_game_requires_complete_receipt_retirement(self):
-        row=lambda sent,retired:f'AluminOS: WSI direct-scanout submitted={sent} retired={retired} image-copies=0 teardown=verified'
-        good=row(1,1)+'\n'+row(1000,1000)
-        result=v.validate_game_direct(good,969)
-        self.assertEqual(result,{'connections':2,'submitted':1001,'retired':1001,'image_copies':0})
-        self.assertIsNone(v.validate_game_direct('',969))
-        for bad in [row(1000,999),row(10,10),good.replace('image-copies=0','image-copies=1'),good.replace('teardown=verified','teardown=failed')]:
-            with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_game_direct(bad,969)
-
-    def test_foreign_input_reports_guest_failure_before_waiting_for_qmp(self):
+    def test_input_fails_before_waiting_for_qmp(self):
         from runtime_diagnostics import exercise_input
         from time import monotonic
         qmp=Mock()
         with patch('runtime_diagnostics.subprocess.check_output', return_value=b'[]'):
-            with self.assertRaisesRegex(ValueError,'SMP-FOREIGN error="input baseline"'):
-                exercise_input(qmp,'input',lambda:'AluminOS: SMP-FOREIGN error="input baseline"\n',monotonic()+1)
+            with self.assertRaisesRegex(ValueError,'TEST FAIL'):
+                exercise_input(qmp,'input',lambda:'AluminOS: TEST FAIL\n',monotonic()+1)
         qmp.call.assert_not_called()
 
     def test_input_diagnostic_waits_for_pointer_settled_before_keyboard_events(self):
@@ -1120,27 +888,28 @@ class AssignmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             esp=Path(directory)
             (esp/'limine.conf').write_text('kernel\n')
-            for application, diagnostic in [('vkquake','owner-ledger'),('browser','bad')]:
+            for application, diagnostic in [('intel-offscreen','threads'),('browser','bad')]:
                 with self.assertRaises(ValueError): v.stage_diagnostic(esp,application,diagnostic)
-            v.stage_diagnostic(esp,'browser','owner-ledger')
-            self.assertEqual((esp/'diagnostic-request').read_bytes(),b'owner-ledger\n')
+            v.stage_diagnostic(esp,'browser','threads')
+            self.assertEqual((esp/'diagnostic-request').read_bytes(),b'threads\n')
             self.assertEqual((esp/'limine.conf').read_text(),'kernel\n'+v.DIAGNOSTIC_MODULE)
-            with self.assertRaises(ValueError): v.stage_diagnostic(esp,'browser','owner-ledger')
-            with self.assertRaises(ValueError): v.validate_diagnostic('AluminOS: OWNER-LEDGER PASS','owner-ledger')
+            with self.assertRaises(ValueError): v.stage_diagnostic(esp,'browser','threads')
+            with self.assertRaises(ValueError): v.validate_diagnostic('AluminOS: THREADS incomplete','threads')
 
     def test_runtime_application_request_never_replaces_kernel_or_resources(self):
         with tempfile.TemporaryDirectory() as tmp:
             esp=Path(tmp)
             (esp/'kernel').write_bytes(b'one complete system')
-            (esp/'browser-resources.tar').write_bytes(b'resources for both sessions')
+            (esp/'res').mkdir()
+            (esp/'res/a').write_bytes(b'resources for both sessions')
             base='timeout: 0\n/AluminOS\n    path: boot():/kernel\n'
             (esp/'limine.conf').write_text(base)
             with self.assertRaises(ValueError):v.stage_application_request(esp,'other')
             self.assertFalse((esp/'application-request').exists())
-            v.stage_application_request(esp,'vkquake')
+            v.stage_application_request(esp,'intel-offscreen')
             self.assertEqual((esp/'kernel').read_bytes(),b'one complete system')
-            self.assertEqual((esp/'browser-resources.tar').read_bytes(),b'resources for both sessions')
-            self.assertEqual((esp/'application-request').read_bytes(),b'vkquake\n')
+            self.assertEqual((esp/'res/a').read_bytes(),b'resources for both sessions')
+            self.assertEqual((esp/'application-request').read_bytes(),b'intel-offscreen\n')
             self.assertEqual((esp/'limine.conf').read_text(),base+v.APPLICATION_MODULE)
             with self.assertRaises(ValueError):v.stage_application_request(esp,'browser')
 
@@ -1497,6 +1266,8 @@ class AssignmentTests(unittest.TestCase):
             result = subprocess.run(['bash', script, 'vfio', *args], capture_output=True)
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertNotIn(b'Runner:', result.stdout)
+            if '--case' in args:
+                self.assertIn(b'Unknown argument: --case', result.stderr)
 
     def test_failed_cycle_retains_failure_outcome(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(v, 'vm', side_effect=RuntimeError('QMP timeout')):
@@ -1515,24 +1286,6 @@ class AssignmentTests(unittest.TestCase):
                 v.run_cycle(directory, 1)
             self.assertFalse(json.loads((directory/'outcome.json').read_text())['success'])
 
-
-class RuntimeBrowserUrl(unittest.TestCase):
-    def test_url_changes_launch_request_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);(root/'limine.conf').write_text('boot\n')
-            (root/'kernel').write_bytes(b'one system kernel')
-            v.stage_browser_url(root,'https://aluminos.test/browser')
-            self.assertEqual((root/'kernel').read_bytes(),b'one system kernel')
-            self.assertEqual((root/'browser-url').read_bytes(),b'https://aluminos.test/browser')
-            self.assertTrue((root/'limine.conf').read_text().endswith(v.BROWSER_URL_MODULE))
-            with self.assertRaises(ValueError):v.stage_browser_url(root,'https://example.com/')
-    def test_malformed_url_never_creates_request(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);(root/'limine.conf').write_text('boot\n')
-            for url in ['', 'file:///etc/passwd', 'https://a/\n', 'https://a/\0', 'https://a/'+'a'*2048]:
-                with self.assertRaises(ValueError):v.stage_browser_url(root,url)
-                self.assertFalse((root/'browser-url').exists())
-            self.assertEqual((root/'limine.conf').read_text(),'boot\n')
 
 if __name__ == '__main__':
     unittest.main()

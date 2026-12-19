@@ -1,0 +1,5 @@
+[package]
+name = "input"
+version = "0.2.0"
+entry = "input.derp"
+test = "input_tests.derp"

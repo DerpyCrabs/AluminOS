@@ -1,16 +1,10 @@
-//! Pure-Rust Win64 hierarchical read/write Registry engine.
-//!
-//! Provides a `#![no_std]` + `alloc` in-memory Windows Registry tree supporting
-//! predefined root hives, case-insensitive hierarchical keys and values, open
-//! handle tracking, UTF-16LE and ANSI value encoding/decoding, `RegGetValue`
-//! `RRF_RT_*` filtering with `REG_EXPAND_SZ` environment expansion, and
-//! deterministic binary serialization for ext4 persistence.
+//! Win64 registry handles, typed values and snapshot buffers.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+use crate::derpl_ffi::registry_store::{safe as ffi, *};
 use alloc::{
-    collections::BTreeMap,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -67,11 +61,6 @@ pub const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
 
 /// Default FILETIME timestamp used for pre-populated keys (2023-01-01T00:00:00Z).
 pub const DEFAULT_FILETIME: u64 = 0x01D9_1DA7_8E8C_0000;
-
-const FIRST_DYNAMIC_HANDLE: u64 = 0x4400_0001;
-const SERIALIZE_MAGIC: &[u8; 4] = b"ALRG";
-const SERIALIZE_VERSION: u32 = 1;
-const MAX_SERIALIZE_DEPTH: usize = 128;
 
 /// Predefined Windows registry root hives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -534,68 +523,42 @@ pub enum DeserializeError {
     TrailingData,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct KeyNode {
-    name: String,
-    class_name: String,
-    last_write: u64,
-    subkeys: BTreeMap<String, KeyNode>,
-    values: BTreeMap<String, (String, RegValue)>,
-}
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const PID: u32 = 1;
+const ERROR_KEY_DELETED: u32 = 1018;
 
-impl KeyNode {
-    fn new(name: String, class_name: String, last_write: u64) -> Self {
-        Self {
-            name,
-            class_name,
-            last_write,
-            subkeys: BTreeMap::new(),
-            values: BTreeMap::new(),
-        }
-    }
-
-    fn get_descendant(&self, path: &[String]) -> Option<&KeyNode> {
-        let mut cur = self;
-        for seg in path {
-            cur = cur.subkeys.get(seg)?;
-        }
-        Some(cur)
-    }
-
-    fn get_descendant_mut(&mut self, path: &[String]) -> Option<&mut KeyNode> {
-        let mut cur = self;
-        for seg in path {
-            cur = cur.subkeys.get_mut(seg)?;
-        }
-        Some(cur)
+fn status(error: u32) -> Result<(), u32> {
+    match error {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_KEY_DELETED => Err(ERROR_FILE_NOT_FOUND),
+        code => Err(code),
     }
 }
 
-#[derive(Clone, Debug)]
-struct OpenHandle {
-    root: RootHive,
-    /// Lowercased normalized path components from `root`.
-    path: Vec<String>,
+fn bytes(name: Option<&str>) -> &[u8] {
+    name.unwrap_or_default().as_bytes()
 }
 
-#[derive(Clone, Debug)]
-struct Watch {
-    handle: u64,
-    hive: RootHive,
-    path: Vec<String>,
-    subtree: bool,
-    filter: u32,
-    event: u64,
+fn read_value(read: impl Fn(Option<&mut [u8]>) -> WrgData) -> Result<EncodedValue, u32> {
+    let size = read(None);
+    status(size.error)?;
+    let mut bytes = vec![0; size.size];
+    let data = read(Some(&mut bytes));
+    status(data.error)?;
+    Ok(EncodedValue {
+        kind: data.kind,
+        bytes,
+    })
 }
 
-/// Hierarchical read/write Windows Registry engine.
-#[derive(Clone, Debug)]
+fn wide_buffer(units: usize) -> Vec<u8> {
+    vec![0; (units + 1) * 2]
+}
+
+#[derive(Debug)]
 pub struct Registry {
-    roots: BTreeMap<RootHive, KeyNode>,
-    handles: BTreeMap<u64, OpenHandle>,
-    next_handle: u64,
-    watches: Vec<Watch>,
-    ready: Vec<u64>,
+    store: u64,
+    handles: usize,
 }
 
 impl Default for Registry {
@@ -604,342 +567,84 @@ impl Default for Registry {
     }
 }
 
+impl Clone for Registry {
+    fn clone(&self) -> Self {
+        Self::deserialize(&self.serialize()).expect("registry snapshot")
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        wrg_retire_process(self.store, PID);
+        while wrg_pop_signal_event(self.store) != 0 {}
+        let destroyed = wrg_destroy(self.store);
+        debug_assert!(destroyed);
+    }
+}
+
 impl Registry {
-    /// Creates an empty registry containing the five predefined root hives.
+    fn profile(profile: u32) -> Self {
+        let store = ffi::wrg_new(profile, false, b"");
+        assert_ne!(store, 0, "registry allocation failed");
+        Self { store, handles: 0 }
+    }
+
+    fn key(&self, hkey: u64) -> WrgKey {
+        WrgKey {
+            store: self.store,
+            pid: PID,
+            hkey,
+        }
+    }
+
     pub fn new() -> Self {
-        let mut roots = BTreeMap::new();
-        for hive in RootHive::ALL {
-            roots.insert(
-                hive,
-                KeyNode::new(String::new(), String::new(), DEFAULT_FILETIME),
-            );
-        }
-        Self {
-            roots,
-            handles: BTreeMap::new(),
-            next_handle: FIRST_DYNAMIC_HANDLE,
-            watches: Vec::new(),
-            ready: Vec::new(),
-        }
+        Self::profile(0)
     }
 
-    /// Creates a registry pre-populated with realistic Windows 10 22H2
-    /// (build 19045) keys and values.
     pub fn with_default_windows10() -> Self {
-        let mut reg = Self::new();
-        reg.populate_windows10_defaults(DEFAULT_FILETIME);
-        reg
+        Self::profile(1)
     }
 
-    /// Also used when loading snapshots created before DNS keys were seeded.
     pub fn ensure_dns_defaults(&mut self, server: &str) {
-        let path = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
-        let Ok((key, _)) = self.create_key(HKEY_LOCAL_MACHINE, Some(path), None, DEFAULT_FILETIME) else { return };
-        for (name, value) in [
-            ("NameServer", server), ("DhcpNameServer", server),
-            ("Domain", ""), ("SearchList", ""),
-            ("DataBasePath", r"C:\Windows\System32\drivers\etc"),
-        ] {
-            if self.query_value(key, Some(name)).is_err() {
-                let _ = self.set_value(key, Some(name), RegValue::Sz(value.to_string()), DEFAULT_FILETIME);
-            }
-        }
-        let _ = self.close_key(key);
-        for path in [
-            r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces",
-            r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
-            r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
-            r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-        ] {
-            if let Ok((key, _)) = self.create_key(HKEY_LOCAL_MACHINE, Some(path), None, DEFAULT_FILETIME) {
-                let _ = self.close_key(key);
-            }
-        }
+        let _ = ffi::wrg_ensure_dns(self.store, server.as_bytes());
     }
 
-    pub fn watch_key(&mut self, handle: u64, subtree: bool, filter: u32, event: u64) -> Result<(), u32> {
-        if filter & 15 == 0 || filter & !0x1000_000f != 0 {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        self.get_node(handle)?;
-        let (hive, path) = self.resolve_handle(handle)?;
-        self.watches.push(Watch { handle, hive, path, subtree, filter, event });
-        Ok(())
+    pub fn watch_key(
+        &mut self,
+        handle: u64,
+        subtree: bool,
+        filter: u32,
+        event: u64,
+    ) -> Result<(), u32> {
+        status(wrg_watch(self.key(handle), subtree, filter, event))
     }
 
     pub fn take_notifications(&mut self) -> Vec<u64> {
-        core::mem::take(&mut self.ready)
+        core::iter::from_fn(|| {
+            let pin = wrg_pop_signal_event(self.store);
+            (pin != 0).then_some(pin)
+        })
+        .collect()
     }
 
-    fn notify(&mut self, hive: RootHive, path: &[String], filter: u32) {
-        self.watches.retain(|w| {
-            if w.hive == hive && (w.path == path || (w.subtree && path.starts_with(&w.path)))
-                && w.filter & filter != 0 {
-                self.ready.push(w.event);
-                return false;
-            }
-            true
-        });
-    }
-
-    fn notify_write(&mut self, handle: u64) {
-        if !self.watches.is_empty() && let Ok((hive, path)) = self.resolve_handle(handle) {
-            self.notify(hive, &path, 4);
-        }
-    }
-
-    fn populate_windows10_defaults(&mut self, now: u64) {
-        // HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion
-        self.seed_values(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            now,
-            &[
-                ("ProductName", RegValue::Sz("Windows 10 Pro".to_string())),
-                ("CurrentVersion", RegValue::Sz("6.3".to_string())),
-                ("CurrentMajorVersionNumber", RegValue::Dword(10)),
-                ("CurrentMinorVersionNumber", RegValue::Dword(0)),
-                ("CurrentBuild", RegValue::Sz("19045".to_string())),
-                ("CurrentBuildNumber", RegValue::Sz("19045".to_string())),
-                ("ReleaseId", RegValue::Sz("2009".to_string())),
-                ("DisplayVersion", RegValue::Sz("22H2".to_string())),
-                ("EditionID", RegValue::Sz("Professional".to_string())),
-                ("SystemRoot", RegValue::Sz(r"C:\Windows".to_string())),
-                ("PathName", RegValue::Sz(r"C:\Windows".to_string())),
-                ("InstallationType", RegValue::Sz("Client".to_string())),
-                ("RegisteredOwner", RegValue::Sz("AluminOS".to_string())),
-                ("UBR", RegValue::Dword(4529)),
-            ],
-        );
-
-        // HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0
-        self.seed_values(
-            HKEY_LOCAL_MACHINE,
-            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            now,
-            &[
-                (
-                    "ProcessorNameString",
-                    RegValue::Sz("Intel(R) Core(TM) Ultra Processor".to_string()),
-                ),
-                (
-                    "VendorIdentifier",
-                    RegValue::Sz("GenuineIntel".to_string()),
-                ),
-                ("~MHz", RegValue::Dword(3600)),
-                (
-                    "Identifier",
-                    RegValue::Sz("Intel64 Family 6 Model 170 Stepping 4".to_string()),
-                ),
-            ],
-        );
-
-        // HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment
-        self.seed_values(
-            HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            now,
-            &[
-                ("TEMP", RegValue::ExpandSz(r"C:\Windows\Temp".to_string())),
-                ("TMP", RegValue::ExpandSz(r"C:\Windows\Temp".to_string())),
-                (
-                    "PATH",
-                    RegValue::ExpandSz(
-                        r"C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem".to_string(),
-                    ),
-                ),
-                (
-                    "ComSpec",
-                    RegValue::ExpandSz(r"C:\Windows\system32\cmd.exe".to_string()),
-                ),
-                ("OS", RegValue::Sz("Windows_NT".to_string())),
-                (
-                    "PATHEXT",
-                    RegValue::Sz(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".to_string()),
-                ),
-                ("SystemRoot", RegValue::Sz(r"C:\Windows".to_string())),
-                ("windir", RegValue::ExpandSz(r"C:\Windows".to_string())),
-            ],
-        );
-
-        // HKCU\Environment
-        self.seed_values(
-            HKEY_CURRENT_USER,
-            "Environment",
-            now,
-            &[
-                (
-                    "TEMP",
-                    RegValue::ExpandSz(r"C:\Users\AluminOS\AppData\Local\Temp".to_string()),
-                ),
-                (
-                    "TMP",
-                    RegValue::ExpandSz(r"C:\Users\AluminOS\AppData\Local\Temp".to_string()),
-                ),
-                (
-                    "PATH",
-                    RegValue::ExpandSz(
-                        r"C:\Users\AluminOS\AppData\Local\Microsoft\WindowsApps".to_string(),
-                    ),
-                ),
-            ],
-        );
-
-        // HKLM\SOFTWARE\Microsoft\DirectX
-        self.seed_values(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\DirectX",
-            now,
-            &[
-                ("Version", RegValue::Sz("4.09.00.0904".to_string())),
-                (
-                    "InstalledVersion",
-                    RegValue::Binary(vec![0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00]),
-                ),
-            ],
-        );
-
-        // HKLM\SOFTWARE\Khronos\Vulkan\Drivers
-        self.seed_values(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Khronos\Vulkan\Drivers",
-            now,
-            &[(r"C:\Windows\System32\aluminos_icd.json", RegValue::Dword(0))],
-        );
-
-        // HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders
-        self.seed_values(
-            HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
-            now,
-            &[
-                (
-                    "Personal",
-                    RegValue::Sz(r"C:\Users\AluminOS\Documents".to_string()),
-                ),
-                (
-                    "AppData",
-                    RegValue::Sz(r"C:\Users\AluminOS\AppData\Roaming".to_string()),
-                ),
-                (
-                    "Local AppData",
-                    RegValue::Sz(r"C:\Users\AluminOS\AppData\Local".to_string()),
-                ),
-                (
-                    "Desktop",
-                    RegValue::Sz(r"C:\Users\AluminOS\Desktop".to_string()),
-                ),
-            ],
-        );
-
-        // HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders
-        self.seed_values(
-            HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
-            now,
-            &[
-                (
-                    "Personal",
-                    RegValue::ExpandSz(r"C:\Users\AluminOS\Documents".to_string()),
-                ),
-                (
-                    "AppData",
-                    RegValue::ExpandSz(r"C:\Users\AluminOS\AppData\Roaming".to_string()),
-                ),
-                (
-                    "Local AppData",
-                    RegValue::ExpandSz(r"C:\Users\AluminOS\AppData\Local".to_string()),
-                ),
-                (
-                    "Desktop",
-                    RegValue::ExpandSz(r"C:\Users\AluminOS\Desktop".to_string()),
-                ),
-            ],
-        );
-    }
-
-    fn seed_values(&mut self, root_hkey: u64, subkey: &str, now: u64, values: &[(&str, RegValue)]) {
-        if let Ok((hkey, _)) = self.create_key(root_hkey, Some(subkey), None, now) {
-            for (name, val) in values {
-                let _ = self.set_value(hkey, Some(name), val.clone(), now);
-            }
-            let _ = self.close_key(hkey);
-        }
-    }
-
-    /// Number of currently open dynamic handles (excludes predefined roots).
     pub fn open_handle_count(&self) -> usize {
-        self.handles.len()
-    }
-
-    /// Returns `true` if `handle` is either a predefined root or an open dynamic handle.
-    pub fn is_valid_handle(&self, handle: u64) -> bool {
-        RootHive::from_hkey(handle).is_some() || self.handles.contains_key(&handle)
-    }
-
-    fn resolve_handle(&self, handle: u64) -> Result<(RootHive, Vec<String>), u32> {
-        if let Some(hive) = RootHive::from_hkey(handle) {
-            return Ok((hive, Vec::new()));
-        }
         self.handles
-            .get(&handle)
-            .map(|entry| (entry.root, entry.path.clone()))
-            .ok_or(ERROR_INVALID_HANDLE)
     }
 
-    fn get_node(&self, handle: u64) -> Result<&KeyNode, u32> {
-        let (hive, path) = self.resolve_handle(handle)?;
-        let root = self.roots.get(&hive).ok_or(ERROR_INVALID_HANDLE)?;
-        root.get_descendant(&path).ok_or(ERROR_FILE_NOT_FOUND)
+    pub fn is_valid_handle(&self, handle: u64) -> bool {
+        matches!(
+            wrg_resolve(self.key(handle), 0).error,
+            ERROR_SUCCESS | ERROR_KEY_DELETED
+        )
     }
 
-    fn get_node_mut(&mut self, handle: u64) -> Result<&mut KeyNode, u32> {
-        let (hive, path) = self.resolve_handle(handle)?;
-        let root = self.roots.get_mut(&hive).ok_or(ERROR_INVALID_HANDLE)?;
-        root.get_descendant_mut(&path).ok_or(ERROR_FILE_NOT_FOUND)
-    }
-
-    fn allocate_handle(&mut self, root: RootHive, path: Vec<String>) -> u64 {
-        let mut candidate = self.next_handle;
-        while candidate == 0
-            || is_predefined_hkey(candidate)
-            || self.handles.contains_key(&candidate)
-        {
-            candidate = candidate.wrapping_add(1);
-            if candidate < FIRST_DYNAMIC_HANDLE {
-                candidate = FIRST_DYNAMIC_HANDLE;
-            }
-        }
-        self.next_handle = candidate.wrapping_add(1);
-        if self.next_handle < FIRST_DYNAMIC_HANDLE {
-            self.next_handle = FIRST_DYNAMIC_HANDLE;
-        }
-        self.handles.insert(candidate, OpenHandle { root, path });
-        candidate
-    }
-
-    /// Opens an existing key (or reopens `parent` if `subkey` is `None` or empty).
     pub fn open_key(&mut self, parent: u64, subkey: Option<&str>) -> Result<u64, u32> {
-        let (hive, mut full_path) = self.resolve_handle(parent)?;
-        if let Some(sub) = subkey {
-            for seg in split_subkey_segments(sub) {
-                full_path.push(seg.to_ascii_lowercase());
-            }
-        }
-        let exists = self
-            .roots
-            .get(&hive)
-            .and_then(|root| root.get_descendant(&full_path))
-            .is_some();
-        if !exists {
-            return Err(ERROR_FILE_NOT_FOUND);
-        }
-        Ok(self.allocate_handle(hive, full_path))
+        let opened = ffi::wrg_open_key(self.key(parent), bytes(subkey), MAXIMUM_ALLOWED);
+        status(opened.error)?;
+        self.handles += 1;
+        Ok(opened.hkey)
     }
 
-    /// Opens an existing key or creates it (along with any missing intermediate
-    /// subkeys). Returns `(handle, disposition)` where `disposition` is
-    /// `REG_CREATED_NEW_KEY` or `REG_OPENED_EXISTING_KEY`.
     pub fn create_key(
         &mut self,
         parent: u64,
@@ -947,95 +652,40 @@ impl Registry {
         class_name: Option<&str>,
         now: u64,
     ) -> Result<(u64, u32), u32> {
-        let (hive, mut full_path) = self.resolve_handle(parent)?;
-        let root = self.roots.get_mut(&hive).ok_or(ERROR_INVALID_HANDLE)?;
-        let mut cur = root
-            .get_descendant_mut(&full_path)
-            .ok_or(ERROR_FILE_NOT_FOUND)?;
-
-        let segments: Vec<&str> = subkey.map(split_subkey_segments).unwrap_or_default();
-        let mut first_created = None;
-        let seg_count = segments.len();
-
-        for (idx, raw_seg) in segments.into_iter().enumerate() {
-            let key_lower = raw_seg.to_ascii_lowercase();
-            full_path.push(key_lower.clone());
-            if !cur.subkeys.contains_key(&key_lower) {
-                let cls = if idx + 1 == seg_count {
-                    class_name.unwrap_or("").to_string()
-                } else {
-                    String::new()
-                };
-                cur.last_write = now;
-                cur.subkeys
-                    .insert(key_lower.clone(), KeyNode::new(raw_seg.to_string(), cls, now));
-                first_created.get_or_insert(full_path.len() - 1);
-            }
-            cur = cur.subkeys.get_mut(&key_lower).ok_or(ERROR_FILE_NOT_FOUND)?;
-        }
-
-        if let Some(depth) = first_created {
-            self.notify(hive, &full_path[..depth], 1);
-        }
-        let handle = self.allocate_handle(hive, full_path);
-        let disposition = if first_created.is_some() {
-            REG_CREATED_NEW_KEY
-        } else {
-            REG_OPENED_EXISTING_KEY
-        };
-        Ok((handle, disposition))
+        let opened = ffi::wrg_create_key(
+            self.key(parent),
+            bytes(subkey),
+            bytes(class_name),
+            MAXIMUM_ALLOWED,
+            now,
+        );
+        status(opened.error)?;
+        self.handles += 1;
+        Ok((opened.hkey, opened.disposition))
     }
 
-    /// Closes an open key handle. Closing a predefined root handle succeeds as a no-op.
     pub fn close_key(&mut self, handle: u64) -> Result<(), u32> {
-        if handle == 0 {
-            return Err(ERROR_INVALID_HANDLE);
+        status(wrg_close_key(self.key(handle)))?;
+        if wrg_is_registry_handle(handle) {
+            self.handles -= 1;
         }
-        if is_predefined_hkey(handle) {
-            return Ok(());
-        }
-        if self.handles.remove(&handle).is_some() {
-            self.watches.retain(|w| {
-                if w.handle == handle { self.ready.push(w.event); }
-                w.handle != handle
-            });
-            Ok(())
-        } else {
-            Err(ERROR_INVALID_HANDLE)
-        }
+        Ok(())
     }
 
-    /// Queries a value directly on `handle`. `None` or `Some("")` queries the default value.
     pub fn query_value(&self, handle: u64, name: Option<&str>) -> Result<RegValue, u32> {
-        let node = self.get_node(handle)?;
-        let lookup = normalize_value_name(name);
-        node.values
-            .get(&lookup)
-            .map(|(_, value)| value.clone())
-            .ok_or(ERROR_FILE_NOT_FOUND)
+        let value = self.query_value_encoded(handle, name, true)?;
+        Ok(RegValue::decode_utf16(value.kind, &value.bytes))
     }
 
-    /// Queries a value and encodes it into Win64 UTF-16 (`wide = true`) or ANSI
-    /// (`wide = false`) bytes.
     pub fn query_value_encoded(
         &self,
         handle: u64,
         name: Option<&str>,
         wide: bool,
     ) -> Result<EncodedValue, u32> {
-        let value = self.query_value(handle, name)?;
-        let kind = value.kind();
-        let bytes = if wide {
-            value.encode_utf16()
-        } else {
-            value.encode_ansi()
-        };
-        Ok(EncodedValue { kind, bytes })
+        read_value(|out| ffi::wrg_query_value(self.key(handle), bytes(name), wide, out))
     }
 
-    /// Implements `RegGetValue` semantics: optional subkey navigation, `RRF_RT_*`
-    /// type restriction filtering, and automatic `%VAR%` expansion for
-    /// `REG_EXPAND_SZ` unless `RRF_NOEXPAND` is set.
     pub fn get_value(
         &self,
         handle: u64,
@@ -1043,109 +693,10 @@ impl Registry {
         name: Option<&str>,
         flags: u32,
     ) -> Result<RegValue, u32> {
-        let (hive, mut full_path) = self.resolve_handle(handle)?;
-        if let Some(sub) = subkey {
-            for seg in split_subkey_segments(sub) {
-                full_path.push(seg.to_ascii_lowercase());
-            }
-        }
-        let node = self
-            .roots
-            .get(&hive)
-            .and_then(|root| root.get_descendant(&full_path))
-            .ok_or(ERROR_FILE_NOT_FOUND)?;
-        let lookup = normalize_value_name(name);
-        let (_, value) = node.values.get(&lookup).ok_or(ERROR_FILE_NOT_FOUND)?;
-
-        let rt_mask = flags & RRF_RT_ANY;
-        let effective_mask = if rt_mask == 0 { RRF_RT_ANY } else { rt_mask };
-        let no_expand = (flags & RRF_NOEXPAND) != 0;
-
-        match value {
-            RegValue::None(_) => {
-                if (effective_mask & RRF_RT_REG_NONE) != 0 {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::Sz(_) => {
-                if (effective_mask & RRF_RT_REG_SZ) != 0 {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::ExpandSz(raw) => {
-                if no_expand {
-                    if (effective_mask & RRF_RT_REG_EXPAND_SZ) != 0 {
-                        Ok(value.clone())
-                    } else {
-                        Err(ERROR_UNSUPPORTED_TYPE)
-                    }
-                } else if (effective_mask & RRF_RT_REG_SZ) != 0 {
-                    let expanded = self.expand_env_vars(raw);
-                    Ok(RegValue::Sz(expanded))
-                } else if (effective_mask & RRF_RT_REG_EXPAND_SZ) != 0 {
-                    // Windows rejects RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND
-                    // when RRF_RT_REG_SZ is not also permitted.
-                    Err(ERROR_INVALID_PARAMETER)
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::Binary(bytes) => {
-                if effective_mask == RRF_RT_DWORD {
-                    if bytes.len() == 4 {
-                        Ok(value.clone())
-                    } else {
-                        Err(ERROR_UNSUPPORTED_TYPE)
-                    }
-                } else if effective_mask == RRF_RT_QWORD {
-                    if bytes.len() == 8 {
-                        Ok(value.clone())
-                    } else {
-                        Err(ERROR_UNSUPPORTED_TYPE)
-                    }
-                } else if (effective_mask & RRF_RT_REG_BINARY) != 0 {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::Dword(_) => {
-                if (effective_mask & RRF_RT_REG_DWORD) != 0 {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::MultiSz(_) => {
-                if (effective_mask & RRF_RT_REG_MULTI_SZ) != 0 {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::Qword(_) => {
-                if (effective_mask & RRF_RT_REG_QWORD) != 0 {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-            RegValue::Other { .. } => {
-                if effective_mask == RRF_RT_ANY {
-                    Ok(value.clone())
-                } else {
-                    Err(ERROR_UNSUPPORTED_TYPE)
-                }
-            }
-        }
+        let value = self.get_value_encoded(handle, subkey, name, flags, true)?;
+        Ok(RegValue::decode_utf16(value.kind, &value.bytes))
     }
 
-    /// Combines `get_value` with UTF-16 (`wide = true`) or ANSI (`wide = false`)
-    /// byte encoding.
     pub fn get_value_encoded(
         &self,
         handle: u64,
@@ -1154,17 +705,18 @@ impl Registry {
         flags: u32,
         wide: bool,
     ) -> Result<EncodedValue, u32> {
-        let value = self.get_value(handle, subkey, name, flags)?;
-        let kind = value.kind();
-        let bytes = if wide {
-            value.encode_utf16()
-        } else {
-            value.encode_ansi()
-        };
-        Ok(EncodedValue { kind, bytes })
+        read_value(|out| {
+            ffi::wrg_get_value(
+                self.key(handle),
+                bytes(subkey),
+                bytes(name),
+                flags,
+                wide,
+                out,
+            )
+        })
     }
 
-    /// Sets (inserts or overwrites) a value on `handle`.
     pub fn set_value(
         &mut self,
         handle: u64,
@@ -1172,474 +724,212 @@ impl Registry {
         value: RegValue,
         now: u64,
     ) -> Result<(), u32> {
-        let node = self.get_node_mut(handle)?;
-        let orig = name.unwrap_or("").to_string();
-        let lookup = orig.to_ascii_lowercase();
-        node.values.insert(lookup, (orig, value));
-        node.last_write = now;
-        self.notify_write(handle);
-        Ok(())
+        status(ffi::wrg_set_value(
+            self.key(handle),
+            bytes(name),
+            value.kind(),
+            &value.encode_utf16(),
+            true,
+            now,
+        ))
     }
 
-    /// Deletes a named (or default) value from `handle`.
-    pub fn delete_value(
-        &mut self,
-        handle: u64,
-        name: Option<&str>,
-        now: u64,
-    ) -> Result<(), u32> {
-        let node = self.get_node_mut(handle)?;
-        let lookup = normalize_value_name(name);
-        if node.values.remove(&lookup).is_some() {
-            node.last_write = now;
-            self.notify_write(handle);
-            Ok(())
-        } else {
-            Err(ERROR_FILE_NOT_FOUND)
-        }
+    pub fn delete_value(&mut self, handle: u64, name: Option<&str>, now: u64) -> Result<(), u32> {
+        status(ffi::wrg_delete_value(self.key(handle), bytes(name), now))
     }
 
-    /// Deletes a leaf subkey relative to `handle`. Matches Windows `RegDeleteKey`
-    /// semantics: returns `ERROR_ACCESS_DENIED` if the target key has subkeys.
     pub fn delete_key(&mut self, handle: u64, subkey: &str, now: u64) -> Result<(), u32> {
-        let segments = split_subkey_segments(subkey);
-        if segments.is_empty() {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        let (hive, mut parent_path) = self.resolve_handle(handle)?;
-        for seg in &segments[..segments.len() - 1] {
-            parent_path.push(seg.to_ascii_lowercase());
-        }
-        let target_key = segments[segments.len() - 1].to_ascii_lowercase();
-        let root = self.roots.get_mut(&hive).ok_or(ERROR_INVALID_HANDLE)?;
-        let parent_node = root
-            .get_descendant_mut(&parent_path)
-            .ok_or(ERROR_FILE_NOT_FOUND)?;
-        let Some(target_node) = parent_node.subkeys.get(&target_key) else {
-            return Err(ERROR_FILE_NOT_FOUND);
-        };
-        if !target_node.subkeys.is_empty() {
-            return Err(ERROR_ACCESS_DENIED);
-        }
-        parent_node.subkeys.remove(&target_key);
-        parent_node.last_write = now;
-        self.notify(hive, &parent_path, 1);
-        parent_path.push(target_key);
-        self.watches.retain(|w| {
-            if w.hive == hive && w.path == parent_path {
-                self.ready.push(w.event);
-                return false;
-            }
-            true
-        });
-        Ok(())
+        status(ffi::wrg_delete_key(
+            self.key(handle),
+            subkey.as_bytes(),
+            0,
+            0,
+            now,
+        ))
     }
 
     pub fn delete_open_key(&mut self, handle: u64, now: u64) -> Result<(), u32> {
-        let (root, path) = self.resolve_handle(handle)?;
-        if path.is_empty() { return Err(ERROR_ACCESS_DENIED); }
-        self.delete_key(root.to_hkey(), &path.join("\\"), now)
+        status(wrg_delete_open_key(self.key(handle), now))
     }
 
-    /// Enumerates the `index`-th subkey of `handle`.
     pub fn enum_key(&self, handle: u64, index: u32) -> Result<EnumKeyEntry, u32> {
-        let node = self.get_node(handle)?;
-        let (_, child) = node
-            .subkeys
-            .iter()
-            .nth(index as usize)
-            .ok_or(ERROR_NO_MORE_ITEMS)?;
+        let key = self.key(handle);
+        let size = ffi::wrg_enum_key(key, index, true, Some(&mut []), None);
+        if size.error != ERROR_MORE_DATA {
+            status(size.error)?;
+        }
+        let mut name = wide_buffer(size.name_len);
+        let mut class = wide_buffer(size.class_len);
+        let info = ffi::wrg_enum_key(key, index, true, Some(&mut name), Some(&mut class));
+        status(info.error)?;
         Ok(EnumKeyEntry {
-            name: child.name.clone(),
-            class_name: child.class_name.clone(),
-            last_write: child.last_write,
+            name: decode_utf16_sz(&name),
+            class_name: decode_utf16_sz(&class),
+            last_write: info.last_write,
         })
     }
 
-    /// Enumerates the `index`-th value of `handle`.
     pub fn enum_value(&self, handle: u64, index: u32) -> Result<EnumValueEntry, u32> {
-        let node = self.get_node(handle)?;
-        let (_, (orig_name, value)) = node
-            .values
-            .iter()
-            .nth(index as usize)
-            .ok_or(ERROR_NO_MORE_ITEMS)?;
+        let key = self.key(handle);
+        let size = ffi::wrg_enum_value(key, index, true, Some(&mut []), None);
+        if size.error != ERROR_MORE_DATA {
+            status(size.error)?;
+        }
+        let mut name = wide_buffer(size.name_len);
+        let mut data = vec![0; size.size];
+        let value = ffi::wrg_enum_value(key, index, true, Some(&mut name), Some(&mut data));
+        status(value.error)?;
         Ok(EnumValueEntry {
-            name: orig_name.clone(),
-            value: value.clone(),
+            name: decode_utf16_sz(&name),
+            value: RegValue::decode_utf16(value.kind, &data),
         })
     }
 
-    /// Returns summary metadata for `handle` (backing `RegQueryInfoKeyA/W`).
     pub fn query_info_key(&self, handle: u64) -> Result<KeyInfo, u32> {
-        let node = self.get_node(handle)?;
-        let mut max_subkey_len_utf16 = 0u32;
-        let mut max_subkey_len_ansi = 0u32;
-        let mut max_class_len_utf16 = 0u32;
-        let mut max_class_len_ansi = 0u32;
-        for child in node.subkeys.values() {
-            max_subkey_len_utf16 =
-                max_subkey_len_utf16.max(child.name.encode_utf16().count() as u32);
-            max_subkey_len_ansi = max_subkey_len_ansi.max(ansi_char_len(&child.name) as u32);
-            max_class_len_utf16 =
-                max_class_len_utf16.max(child.class_name.encode_utf16().count() as u32);
-            max_class_len_ansi = max_class_len_ansi.max(ansi_char_len(&child.class_name) as u32);
-        }
-
-        let mut max_value_name_len_utf16 = 0u32;
-        let mut max_value_name_len_ansi = 0u32;
-        let mut max_value_len_utf16 = 0u32;
-        let mut max_value_len_ansi = 0u32;
-        for (orig_name, value) in node.values.values() {
-            max_value_name_len_utf16 =
-                max_value_name_len_utf16.max(orig_name.encode_utf16().count() as u32);
-            max_value_name_len_ansi =
-                max_value_name_len_ansi.max(ansi_char_len(orig_name) as u32);
-            max_value_len_utf16 = max_value_len_utf16.max(value.encoded_len_utf16() as u32);
-            max_value_len_ansi = max_value_len_ansi.max(value.encoded_len_ansi() as u32);
-        }
-
+        let key = self.key(handle);
+        let ansi = ffi::wrg_query_info_key(key, false, None);
+        status(ansi.error)?;
+        let mut class = wide_buffer(ansi.class_len * 2);
+        let wide = ffi::wrg_query_info_key(key, true, Some(&mut class));
+        status(wide.error)?;
         Ok(KeyInfo {
-            class_name: node.class_name.clone(),
-            subkey_count: node.subkeys.len() as u32,
-            max_subkey_len_utf16,
-            max_subkey_len_ansi,
-            max_class_len_utf16,
-            max_class_len_ansi,
-            value_count: node.values.len() as u32,
-            max_value_name_len_utf16,
-            max_value_name_len_ansi,
-            max_value_len_utf16,
-            max_value_len_ansi,
-            last_write: node.last_write,
+            class_name: decode_utf16_sz(&class),
+            subkey_count: wide.subkeys as u32,
+            max_subkey_len_utf16: wide.max_subkey as u32,
+            max_subkey_len_ansi: ansi.max_subkey as u32,
+            max_class_len_utf16: wide.max_class as u32,
+            max_class_len_ansi: ansi.max_class as u32,
+            value_count: wide.values as u32,
+            max_value_name_len_utf16: wide.max_value_name as u32,
+            max_value_name_len_ansi: ansi.max_value_name as u32,
+            max_value_len_utf16: wide.max_value_len as u32,
+            max_value_len_ansi: ansi.max_value_len as u32,
+            last_write: wide.last_write,
         })
     }
 
-    /// Expands `%VAR%` placeholders using `HKCU\Environment` first and then
-    /// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`.
-    /// Unknown `%VAR%` sequences are preserved verbatim.
     pub fn expand_env_vars(&self, input: &str) -> String {
-        let bytes = input.as_bytes();
-        let mut out = String::with_capacity(input.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                if let Some(rel_end) = input[i + 1..].find('%') {
-                    let var_name = &input[i + 1..i + 1 + rel_end];
-                    if !var_name.is_empty() {
-                        if let Some(val) = self.lookup_env_var(var_name) {
-                            out.push_str(val);
-                            i += rel_end + 2;
-                            continue;
+        read_value(|out| ffi::wrg_expand_env(self.store, input.as_bytes(), out))
+            .ok()
+            .and_then(|v| String::from_utf8(v.bytes).ok())
+            .unwrap_or_else(|| input.to_string())
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let size = ffi::wrg_snapshot(self.store, None);
+        assert_eq!(size.error, ERROR_SUCCESS);
+        let mut data = vec![0; size.size];
+        let snapshot = ffi::wrg_snapshot(self.store, Some(&mut data));
+        assert_eq!(snapshot.error, ERROR_SUCCESS);
+        data
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, DeserializeError> {
+        let reg = Self::new();
+        match ffi::wrg_restore(reg.store, bytes, b"") {
+            ERROR_SUCCESS => Ok(reg),
+            1009 => Err(DeserializeError::from_rejected_snapshot(bytes)),
+            _ => Err(DeserializeError::InvalidRoot),
+        }
+    }
+}
+
+// ERROR_BADDB covers several distinct errors in the public snapshot API.
+// Only inspect rejected input, without constructing keys or decoding values.
+impl DeserializeError {
+    pub fn from_rejected_snapshot(mut input: &[u8]) -> Self {
+        use DeserializeError::*;
+        fn word(input: &mut &[u8]) -> Result<u32, DeserializeError> {
+            Ok(u32::from_le_bytes(
+                input
+                    .split_off(..4)
+                    .ok_or(UnexpectedEof)?
+                    .try_into()
+                    .unwrap(),
+            ))
+        }
+        fn blob(input: &mut &[u8], text: bool) -> Result<(), DeserializeError> {
+            let n = word(input)? as usize;
+            let bytes = input.split_off(..n).ok_or(UnexpectedEof)?;
+            if text && core::str::from_utf8(bytes).is_err() {
+                return Err(InvalidUtf8);
+            }
+            Ok(())
+        }
+        let mut inspect = || -> Result<(), DeserializeError> {
+            if input.split_off(..4).ok_or(UnexpectedEof)? != b"ALRG" {
+                return Err(InvalidMagic);
+            }
+            if word(&mut input)? != 1 {
+                return Err(UnsupportedVersion);
+            }
+            for _ in 0..word(&mut input)? {
+                if !is_predefined_hkey(word(&mut input)? as u64) {
+                    return Err(InvalidRoot);
+                }
+                let mut remaining = 1u64;
+                while remaining != 0 {
+                    blob(&mut input, true)?;
+                    blob(&mut input, true)?;
+                    input.split_off(..8).ok_or(UnexpectedEof)?;
+                    for _ in 0..word(&mut input)? {
+                        blob(&mut input, true)?;
+                        let tag = *input.split_off_first().ok_or(UnexpectedEof)?;
+                        match tag {
+                            0..=3 | 7 => {
+                                if tag == 7 {
+                                    word(&mut input)?;
+                                }
+                                blob(&mut input, matches!(tag, 1 | 2))?;
+                            }
+                            4 | 6 => {
+                                input
+                                    .split_off(..if tag == 4 { 4 } else { 8 })
+                                    .ok_or(UnexpectedEof)?;
+                            }
+                            5 => {
+                                for _ in 0..word(&mut input)? {
+                                    blob(&mut input, true)?;
+                                }
+                            }
+                            _ => return Err(InvalidValueKind),
                         }
                     }
-                    out.push('%');
-                    out.push_str(var_name);
-                    out.push('%');
-                    i += rel_end + 2;
-                    continue;
+                    remaining = remaining - 1 + u64::from(word(&mut input)?);
                 }
             }
-            if let Some(ch) = input[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
+            if !input.is_empty() {
+                return Err(TrailingData);
             }
-        }
-        out
+            Ok(())
+        };
+        inspect().err().unwrap_or(InvalidRoot)
     }
-
-    fn lookup_env_var(&self, name: &str) -> Option<&str> {
-        let key = name.to_ascii_lowercase();
-        let hkcu_env = [String::from("environment")];
-        if let Some(node) = self
-            .roots
-            .get(&RootHive::CurrentUser)
-            .and_then(|r| r.get_descendant(&hkcu_env))
-        {
-            if let Some((_, val)) = node.values.get(&key) {
-                if let Some(text) = val.as_str() {
-                    return Some(text);
-                }
-            }
-        }
-        let hklm_env = [
-            String::from("system"),
-            String::from("currentcontrolset"),
-            String::from("control"),
-            String::from("session manager"),
-            String::from("environment"),
-        ];
-        if let Some(node) = self
-            .roots
-            .get(&RootHive::LocalMachine)
-            .and_then(|r| r.get_descendant(&hklm_env))
-        {
-            if let Some((_, val)) = node.values.get(&key) {
-                if let Some(text) = val.as_str() {
-                    return Some(text);
-                }
-            }
-        }
-        None
-    }
-
-    /// Serializes the entire registry key/value tree into a deterministic binary
-    /// representation suitable for persistence to ext4. Open handle state is
-    /// process-ephemeral and is not serialized.
-    pub fn serialize(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(SERIALIZE_MAGIC);
-        write_u32(&mut out, SERIALIZE_VERSION);
-        write_u32(&mut out, self.roots.len() as u32);
-        for (&hive, node) in &self.roots {
-            write_u32(&mut out, hive.to_hkey() as u32);
-            serialize_node(&mut out, node);
-        }
-        out
-    }
-
-    /// Deserializes a registry tree previously produced by `Registry::serialize`.
-    pub fn deserialize(bytes: &[u8]) -> Result<Self, DeserializeError> {
-        let mut reader = SliceReader::new(bytes);
-        let magic = reader.read_bytes(4)?;
-        if magic != SERIALIZE_MAGIC {
-            return Err(DeserializeError::InvalidMagic);
-        }
-        let version = reader.read_u32()?;
-        if version != SERIALIZE_VERSION {
-            return Err(DeserializeError::UnsupportedVersion);
-        }
-        let root_count = reader.read_u32()? as usize;
-        let mut reg = Self::new();
-        for _ in 0..root_count {
-            let root_id = reader.read_u32()? as u64;
-            let hive = RootHive::from_hkey(root_id).ok_or(DeserializeError::InvalidRoot)?;
-            let node = deserialize_node(&mut reader, 0)?;
-            reg.roots.insert(hive, node);
-        }
-        if !reader.is_empty() {
-            return Err(DeserializeError::TrailingData);
-        }
-        Ok(reg)
-    }
-}
-
-fn split_subkey_segments(subkey: &str) -> Vec<&str> {
-    subkey
-        .split('\\')
-        .filter(|seg| !seg.is_empty())
-        .collect()
-}
-
-fn normalize_value_name(name: Option<&str>) -> String {
-    name.unwrap_or("").to_ascii_lowercase()
-}
-
-// Binary serialization helpers (deterministic, little-endian, 0 unsafe).
-
-const TAG_NONE: u8 = 0;
-const TAG_SZ: u8 = 1;
-const TAG_EXPAND_SZ: u8 = 2;
-const TAG_BINARY: u8 = 3;
-const TAG_DWORD: u8 = 4;
-const TAG_MULTI_SZ: u8 = 5;
-const TAG_QWORD: u8 = 6;
-const TAG_OTHER: u8 = 7;
-
-fn write_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    write_u32(out, bytes.len() as u32);
-    out.extend_from_slice(bytes);
-}
-
-fn write_str(out: &mut Vec<u8>, text: &str) {
-    write_bytes(out, text.as_bytes());
-}
-
-fn serialize_value(out: &mut Vec<u8>, value: &RegValue) {
-    match value {
-        RegValue::None(b) => {
-            out.push(TAG_NONE);
-            write_bytes(out, b);
-        }
-        RegValue::Sz(s) => {
-            out.push(TAG_SZ);
-            write_str(out, s);
-        }
-        RegValue::ExpandSz(s) => {
-            out.push(TAG_EXPAND_SZ);
-            write_str(out, s);
-        }
-        RegValue::Binary(b) => {
-            out.push(TAG_BINARY);
-            write_bytes(out, b);
-        }
-        RegValue::Dword(v) => {
-            out.push(TAG_DWORD);
-            write_u32(out, *v);
-        }
-        RegValue::MultiSz(items) => {
-            out.push(TAG_MULTI_SZ);
-            write_u32(out, items.len() as u32);
-            for item in items {
-                write_str(out, item);
-            }
-        }
-        RegValue::Qword(v) => {
-            out.push(TAG_QWORD);
-            write_u64(out, *v);
-        }
-        RegValue::Other { kind, data } => {
-            out.push(TAG_OTHER);
-            write_u32(out, *kind);
-            write_bytes(out, data);
-        }
-    }
-}
-
-fn serialize_node(out: &mut Vec<u8>, node: &KeyNode) {
-    write_str(out, &node.name);
-    write_str(out, &node.class_name);
-    write_u64(out, node.last_write);
-    write_u32(out, node.values.len() as u32);
-    for (orig_name, value) in node.values.values() {
-        write_str(out, orig_name);
-        serialize_value(out, value);
-    }
-    write_u32(out, node.subkeys.len() as u32);
-    for child in node.subkeys.values() {
-        serialize_node(out, child);
-    }
-}
-
-struct SliceReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SliceReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pos == self.data.len()
-    }
-
-    fn read_u8(&mut self) -> Result<u8, DeserializeError> {
-        let byte = *self.data.get(self.pos).ok_or(DeserializeError::UnexpectedEof)?;
-        self.pos += 1;
-        Ok(byte)
-    }
-
-    fn read_u32(&mut self) -> Result<u32, DeserializeError> {
-        let bytes = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, DeserializeError> {
-        let bytes = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], DeserializeError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(DeserializeError::UnexpectedEof)?;
-        if end > self.data.len() {
-            return Err(DeserializeError::UnexpectedEof);
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_len_bytes(&mut self) -> Result<Vec<u8>, DeserializeError> {
-        let len = self.read_u32()? as usize;
-        Ok(self.read_bytes(len)?.to_vec())
-    }
-
-    fn read_string(&mut self) -> Result<String, DeserializeError> {
-        let len = self.read_u32()? as usize;
-        let bytes = self.read_bytes(len)?;
-        let text = core::str::from_utf8(bytes).map_err(|_| DeserializeError::InvalidUtf8)?;
-        Ok(text.to_string())
-    }
-}
-
-fn deserialize_value(reader: &mut SliceReader<'_>) -> Result<RegValue, DeserializeError> {
-    let tag = reader.read_u8()?;
-    match tag {
-        TAG_NONE => Ok(RegValue::None(reader.read_len_bytes()?)),
-        TAG_SZ => Ok(RegValue::Sz(reader.read_string()?)),
-        TAG_EXPAND_SZ => Ok(RegValue::ExpandSz(reader.read_string()?)),
-        TAG_BINARY => Ok(RegValue::Binary(reader.read_len_bytes()?)),
-        TAG_DWORD => Ok(RegValue::Dword(reader.read_u32()?)),
-        TAG_MULTI_SZ => {
-            let count = reader.read_u32()? as usize;
-            let mut items = Vec::with_capacity(count.min(1024));
-            for _ in 0..count {
-                items.push(reader.read_string()?);
-            }
-            Ok(RegValue::MultiSz(items))
-        }
-        TAG_QWORD => Ok(RegValue::Qword(reader.read_u64()?)),
-        TAG_OTHER => {
-            let kind = reader.read_u32()?;
-            let data = reader.read_len_bytes()?;
-            Ok(RegValue::Other { kind, data })
-        }
-        _ => Err(DeserializeError::InvalidValueKind),
-    }
-}
-
-fn deserialize_node(
-    reader: &mut SliceReader<'_>,
-    depth: usize,
-) -> Result<KeyNode, DeserializeError> {
-    if depth > MAX_SERIALIZE_DEPTH {
-        return Err(DeserializeError::NestingTooDeep);
-    }
-    let name = reader.read_string()?;
-    let class_name = reader.read_string()?;
-    let last_write = reader.read_u64()?;
-    let value_count = reader.read_u32()? as usize;
-    let mut values = BTreeMap::new();
-    for _ in 0..value_count {
-        let orig_name = reader.read_string()?;
-        let val = deserialize_value(reader)?;
-        values.insert(orig_name.to_ascii_lowercase(), (orig_name, val));
-    }
-    let subkey_count = reader.read_u32()? as usize;
-    let mut subkeys = BTreeMap::new();
-    for _ in 0..subkey_count {
-        let child = deserialize_node(reader, depth + 1)?;
-        subkeys.insert(child.name.to_ascii_lowercase(), child);
-    }
-    Ok(KeyNode {
-        name,
-        class_name,
-        last_write,
-        subkeys,
-        values,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_isolate_handles_and_watches() {
+        let mut original = Registry::new();
+        let (h, _) = original
+            .create_key(HKEY_CURRENT_USER, Some("Saved"), None, 1)
+            .unwrap();
+        original.watch_key(h, false, 4, 17).unwrap();
+        let mut other = original.clone();
+        assert_eq!(other.open_handle_count(), 0);
+        assert_eq!(other.query_value(h, None), Err(ERROR_INVALID_HANDLE));
+        let copy = other.open_key(HKEY_CURRENT_USER, Some("Saved")).unwrap();
+        other.set_value(copy, None, RegValue::Dword(5), 2).unwrap();
+        assert!(original.take_notifications().is_empty());
+        assert_eq!(original.query_value(h, None), Err(ERROR_FILE_NOT_FOUND));
+        let store = original.store;
+        drop(original);
+        assert!(!wrg_destroy(store));
+        assert_eq!(other.query_value(copy, None), Ok(RegValue::Dword(5)));
+    }
 
     #[test]
     fn dns_defaults_upgrade_snapshots_without_overwriting_configuration() {
@@ -1648,15 +938,25 @@ mod tests {
         let mut r = Registry::deserialize(&r.serialize()).unwrap();
         r.ensure_dns_defaults("192.0.2.1");
         assert_eq!(r.open_handle_count(), 0);
-        let key = r.open_key(HKEY_LOCAL_MACHINE, Some(r"System\CurrentControlSet\Services\Tcpip\Parameters")).unwrap();
-        assert_eq!(r.query_value(key, Some("NameServer")).unwrap().as_str(), Some("10.0.2.3"));
+        let key = r
+            .open_key(
+                HKEY_LOCAL_MACHINE,
+                Some(r"System\CurrentControlSet\Services\Tcpip\Parameters"),
+            )
+            .unwrap();
+        assert_eq!(
+            r.query_value(key, Some("NameServer")).unwrap().as_str(),
+            Some("10.0.2.3")
+        );
         assert!(r.open_key(key, Some("Interfaces")).is_ok());
     }
 
     #[test]
     fn watches_follow_key_identity_filters_subtrees_and_close_once() {
         let mut r = Registry::new();
-        let (key, _) = r.create_key(HKEY_CURRENT_USER, Some("Test"), None, 1).unwrap();
+        let (key, _) = r
+            .create_key(HKEY_CURRENT_USER, Some("Test"), None, 1)
+            .unwrap();
         let alias = r.open_key(HKEY_CURRENT_USER, Some("test")).unwrap();
         assert_eq!(r.watch_key(key, false, 16, 1), Err(ERROR_INVALID_PARAMETER));
         r.watch_key(key, false, 1, 10).unwrap();
@@ -1750,25 +1050,33 @@ mod tests {
         );
 
         // Environment, DirectX, Vulkan, Shell Folders
-        assert!(reg
-            .get_value(
+        assert!(
+            reg.get_value(
                 HKEY_LOCAL_MACHINE,
                 Some(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
                 Some("PATH"),
                 RRF_RT_ANY,
             )
-            .is_ok());
-        assert!(reg
-            .get_value(HKEY_CURRENT_USER, Some("Environment"), Some("TEMP"), RRF_RT_ANY)
-            .is_ok());
-        assert!(reg
-            .get_value(
+            .is_ok()
+        );
+        assert!(
+            reg.get_value(
+                HKEY_CURRENT_USER,
+                Some("Environment"),
+                Some("TEMP"),
+                RRF_RT_ANY
+            )
+            .is_ok()
+        );
+        assert!(
+            reg.get_value(
                 HKEY_LOCAL_MACHINE,
                 Some(r"SOFTWARE\Microsoft\DirectX"),
                 Some("Version"),
                 RRF_RT_REG_SZ,
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             reg.get_value(
                 HKEY_LOCAL_MACHINE,
@@ -1849,7 +1157,9 @@ mod tests {
         .unwrap();
 
         // Create two child subkeys
-        let (c1, _) = reg.create_key(h_app, Some("Alpha"), Some("ClsA"), 1020).unwrap();
+        let (c1, _) = reg
+            .create_key(h_app, Some("Alpha"), Some("ClsA"), 1020)
+            .unwrap();
         let (c2, _) = reg.create_key(h_app, Some("Beta"), None, 1021).unwrap();
         reg.close_key(c1).unwrap();
         reg.close_key(c2).unwrap();
@@ -1945,8 +1255,13 @@ mod tests {
         );
 
         // Overwrite value with different casing updates existing entry (no duplicate)
-        reg.set_value(h, Some("displayversion"), RegValue::Sz("23H2".to_string()), 2000)
-            .unwrap();
+        reg.set_value(
+            h,
+            Some("displayversion"),
+            RegValue::Sz("23H2".to_string()),
+            2000,
+        )
+        .unwrap();
         assert_eq!(
             reg.query_value(h, Some("DisplayVersion")),
             Ok(RegValue::Sz("23H2".to_string()))
@@ -2223,10 +1538,19 @@ mod tests {
         }
 
         // Invalid handles and unknown env var preservation
-        assert_eq!(reg.open_key(0xDEAD_BEEF, Some("Sub")), Err(ERROR_INVALID_HANDLE));
-        assert_eq!(reg.query_value(0xDEAD_BEEF, Some("V")), Err(ERROR_INVALID_HANDLE));
+        assert_eq!(
+            reg.open_key(0xDEAD_BEEF, Some("Sub")),
+            Err(ERROR_INVALID_HANDLE)
+        );
+        assert_eq!(
+            reg.query_value(0xDEAD_BEEF, Some("V")),
+            Err(ERROR_INVALID_HANDLE)
+        );
         assert_eq!(reg.close_key(0), Err(ERROR_INVALID_HANDLE));
-        assert_eq!(reg.expand_env_vars("%UNKNOWN_VAR%\\bin"), "%UNKNOWN_VAR%\\bin");
+        assert_eq!(
+            reg.expand_env_vars("%UNKNOWN_VAR%\\bin"),
+            "%UNKNOWN_VAR%\\bin"
+        );
     }
 
     #[test]
@@ -2258,10 +1582,16 @@ pub fn native_key_path(root: u64, name: &str) -> Option<(u64, &str)> {
         (r"\Registry\Machine", HKEY_LOCAL_MACHINE),
         (r"\Registry\User", HKEY_USERS),
     ] {
-        if let Some(first) = name.get(..prefix.len()) && first.eq_ignore_ascii_case(prefix) {
+        if let Some(first) = name.get(..prefix.len())
+            && first.eq_ignore_ascii_case(prefix)
+        {
             let tail = &name[prefix.len()..];
-            if tail.is_empty() { return Some((hive, "")); }
-            if let Some(subkey) = tail.strip_prefix('\\') { return Some((hive, subkey)); }
+            if tail.is_empty() {
+                return Some((hive, ""));
+            }
+            if let Some(subkey) = tail.strip_prefix('\\') {
+                return Some((hive, subkey));
+            }
         }
     }
     None
@@ -2272,12 +1602,20 @@ fn native_and_win32_registry_handles_share_the_same_tree() {
     let mut reg = Registry::with_default_windows10();
     let (root, path) = native_key_path(0, r"\REGISTRY\Machine\Software\Example").unwrap();
     let (created, _) = reg.create_key(root, Some(path), None, 1).unwrap();
-    let opened = reg.open_key(HKEY_LOCAL_MACHINE, Some(r"Software\Example")).unwrap();
-    assert_eq!(native_key_path(0, CURRENT_USER_PATH), Some((HKEY_CURRENT_USER, "")));
+    let opened = reg
+        .open_key(HKEY_LOCAL_MACHINE, Some(r"Software\Example"))
+        .unwrap();
+    assert_eq!(
+        native_key_path(0, CURRENT_USER_PATH),
+        Some((HKEY_CURRENT_USER, ""))
+    );
     assert_eq!(native_key_path(0, r"\Registry\MachineExtra"), None);
     assert_eq!(native_key_path(opened, "Child"), Some((opened, "Child")));
     assert_eq!(native_key_path(opened, r"\Child"), None);
-    assert_eq!(reg.delete_open_key(HKEY_LOCAL_MACHINE, 2), Err(ERROR_ACCESS_DENIED));
+    assert_eq!(
+        reg.delete_open_key(HKEY_LOCAL_MACHINE, 2),
+        Err(ERROR_ACCESS_DENIED)
+    );
     reg.delete_open_key(created, 3).unwrap();
     assert!(reg.open_key(root, Some(path)).is_err());
     reg.close_key(created).unwrap();

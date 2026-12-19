@@ -1,0 +1,136 @@
+import topology.{ ScCpu, ScTopology, NONE };
+import entity.{ ScEntity, bit, boosted, effective, CRITICAL };
+import pelt.{ fits };
+
+fn cap(c: ScCpu) -> u16
+ensures(result == (if c.cap_cur == 0 { c.capacity } else { c.cap_cur })) {
+    return if c.cap_cur == 0 { c.capacity } else { c.cap_cur };
+}
+
+fn flag(b: bool) -> u64 { return if b { 1u64 } else { 0u64 }; }
+
+fn locality(c: ScCpu, table: Slice[ScCpu], prev: usize, waker: usize) -> u64
+ensures(result <= 4) {
+    if prev < table.len() {
+        let p = table[prev];
+        if p.cpu == c.cpu { return 4u64; }
+        if p.l2 == c.l2 { return 3u64; }
+        if p.l3 == c.l3 { return 2u64; }
+    }
+    return flag(waker < table.len() && table[waker].l3 == c.l3);
+}
+
+// Scores are lexicographic. Higher wins, equal scores keep the first CPU.
+// Bits 48 and above order the placement passes independently of load.
+fn score(c: ScCpu, same: bool, interactive: bool, pack: bool, util: u16, required: u16, loc: u64) -> u64 {
+    let rank = c.rank as u64;
+    let room = (65535u16 - c.util_sum) as u64;
+    let load = (255u8 - c.running) as u64;
+    let capacity = cap(c);
+    if interactive {
+        if c.idle { return (4u64 << 48) | ((c.tier as u64) << 17) | (rank << 1) | flag(same); }
+        if same && c.tier == 3 && c.running <= 1 { return 3u64 << 48; }
+        return (flag(c.tier == 3) << 48) | (load << 33) | (room << 17) | (flag(same) << 16) | rank;
+    }
+    if pack && c.tier == 1 && c.idle && c.running == 0 && saturating_add(c.util_sum, util) <= capacity {
+        return (4u64 << 48) | (room << 1) | flag(same);
+    }
+    let sized = capacity >= required;
+    if c.idle {
+        let preference = if sized { loc & 7 } else { 0u64 };
+        return (2u64 << 48) | (flag(sized) << 48) | ((capacity as u64) << 19) | (rank << 3) | preference;
+    }
+    return (flag(sized) << 48) | (load << 32) | (room << 16) | rank;
+}
+
+fn count(t: ScTopology, cells: Slice[ScCpu]) -> usize
+ensures(result <= 64 && result <= cells.len() && result <= t.count) {
+    let n = if t.count < cells.len() { t.count } else { cells.len() };
+    return if n < 64 { n } else { 64usize };
+}
+
+pub fn select(e: ScEntity, t: ScTopology, cells: Slice[ScCpu], waker: usize, now: u64) -> usize
+ensures(result == NONE || (result < cells.len() && result < t.count && result < 64)) {
+    let n = count(t, cells);
+    let allowed = e.allowed & t.online;
+    let util = effective(e, now);
+    let interactive = boosted(e, now) || e.class_id == CRITICAL;
+    var smallest = u16.MAX;
+    var largest = 0u16;
+    for i in 0usize..n {
+        if (allowed & bit(i)) != 0 {
+            let v = cap(cells[i]);
+            if v > largest { largest = v; }
+            if v < smallest && fits(util, v) { smallest = v; }
+        }
+    }
+    let required = if smallest == u16.MAX { largest } else { smallest };
+    let prev = e.last_cpu as usize;
+    var best = NONE;
+    var key = 0u64;
+    var i = 0usize;
+    while i < n invariant(n <= cells.len() && n <= t.count && n <= 64 && i <= n && (best == NONE || best < i)) decreases(n - i) {
+        if (allowed & bit(i)) != 0 {
+            let c = cells[i];
+            let loc = locality(c, cells[..n], prev, waker);
+            let k = score(c, i == prev, interactive, t.hybrid && util < 100, util, required, loc);
+            if best == NONE || k > key { key = k; best = i; }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+@repr(C)
+pub struct ScVictim { pub cpu: usize = NONE, pub pull: bool = false, pub prefer_misfit: bool = false }
+
+pub fn victim(thief: usize, t: ScTopology, cells: Slice[ScCpu]) -> ScVictim
+ensures(result.cpu == NONE || (result.cpu < cells.len() && result.cpu != thief && result.cpu < 64))
+ensures(!result.pull || !result.prefer_misfit) {
+    let n = count(t, cells);
+    if thief >= n { return ScVictim { ..default }; }
+    let dst = cells[thief];
+    let capacity = cap(dst);
+    var choice = ScVictim { ..default };
+    var key = 0u64;
+    var i = 0usize;
+    while i < n invariant(n <= cells.len() && n <= 64 && i <= n &&
+        (choice.cpu == NONE || (choice.cpu < i && choice.cpu != thief)) && (!choice.pull || !choice.prefer_misfit)) decreases(n - i) {
+        if i != thief {
+            let c = cells[i];
+            let v = cap(c);
+            let misfit = v < capacity && c.misfit_util != 0;
+            if c.queued_mig > 0 {
+                let k = (1u64 << 32) | (flag(misfit) << 25) | (flag(c.l3 == dst.l3) << 24) |
+                ((c.queued_mig as u64) << 16) | (c.util_sum as u64);
+                if k > key { key = k; choice = ScVictim { cpu: i, prefer_misfit: misfit, ..default }; }
+            } else if !c.idle && misfit && (fits(c.misfit_util, capacity) || capacity == t.maximum) {
+                let k = ((c.misfit_util as u64) << 16) | ((65535u16 - v) as u64);
+                if k > key { key = k; choice = ScVictim { cpu: i, pull: true, ..default }; }
+            }
+        }
+        i += 1;
+    }
+    return choice;
+}
+
+// Kicks rank idle peers by architectural capacity. Pulls prefer an idle
+// requester, then current capacity and ITMT. Both exclude the source.
+pub fn peer(src: usize, allowed: u64, faster: bool, idle_only: bool, cells: Slice[ScCpu]) -> usize
+ensures(result == NONE || (result < cells.len() && result != src && result < 64)) {
+    if src >= cells.len() { return NONE; }
+    let n = if cells.len() < 64 { cells.len() } else { 64usize };
+    var best = NONE;
+    var key = 0u64;
+    var i = 0usize;
+    while i < n invariant(n <= cells.len() && n <= 64 && i <= n && (best == NONE || (best < i && best != src))) decreases(n - i) {
+        let c = cells[i];
+        if i != src && (allowed & bit(i)) != 0 && (c.idle || !idle_only) && (!faster || c.cap_cur > cells[src].cap_cur) {
+            let v = if faster { c.cap_cur } else { c.capacity };
+            let k = (flag(c.idle) << 32) | ((v as u64) << 16) | (c.rank as u64);
+            if best == NONE || k > key { key = k; best = i; }
+        }
+        i += 1;
+    }
+    return best;
+}

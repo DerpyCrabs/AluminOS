@@ -1,0 +1,788 @@
+import bytes.{ eq };
+import std.core.text.{ slice_eq_ascii_ci };
+pub fn leaf(s: Slice[u8]) -> Slice[u8] { var i = s.len(); while i > 0 && s[i - 1] != 47 && s[i - 1] != 92 { i -= 1; } return s[i..]; }
+pub fn starts(s: Slice[u8], prefix: Slice[u8]) -> bool { return s.len() >= prefix.len() && slice_eq_ascii_ci(s[..prefix.len()], prefix); }
+pub fn suffix(s: Slice[u8]) -> bool { return s.len() >= 4 && slice_eq_ascii_ci(s[s.len() - 4..], ".dll"); }
+pub fn canonical(s: Slice[u8]) -> Slice[u8] {
+    let b = leaf(s); let k = if suffix(b) || (b.len() >= 4 && slice_eq_ascii_ci(b[b.len() - 4..], ".drv")) { b[..b.len() - 4] } else { b };
+    if starts(k, "api-ms-win-base-util-") { return "advapi32"; }
+    if starts(k, "api-ms-win-core-shlwapi-") { return "shlwapi"; }
+    if starts(k, "api-ms-win-core-localregistry-") { return "advapi32"; }
+    if starts(k, "api-ms-win-core-registry-") { return "advapi32"; }
+    if starts(k, "api-ms-win-core-version-") { return "version"; }
+    if starts(k, "api-ms-win-core-com-") { return "ole32"; }
+    if starts(k, "api-ms-win-core-winrt-") { return "ole32"; }
+    if starts(k, "api-ms-win-security-") { return "advapi32"; }
+    if starts(k, "api-ms-win-eventing-") { return "advapi32"; }
+    if starts(k, "api-ms-win-service-") { return "advapi32"; }
+    if starts(k, "api-ms-win-devices-config-") { return "cfgmgr32"; }
+    if starts(k, "api-ms-win-appmodel-runtime-") { return "kernel32"; }
+    if starts(k, "api-ms-win-core-") { return "kernel32"; }
+    if starts(k, "api-ms-win-downlevel-kernel32-") { return "kernel32"; }
+    if starts(k, "api-ms-win-downlevel-advapi32-") { return "advapi32"; }
+    if starts(k, "api-ms-win-downlevel-ole32-") { return "ole32"; }
+    if starts(k, "api-ms-win-downlevel-shell32-") { return "shell32"; }
+    if starts(k, "api-ms-win-downlevel-shlwapi-") { return "shlwapi"; }
+    if starts(k, "api-ms-win-downlevel-user32-") { return "user32"; }
+    if starts(k, "api-ms-win-downlevel-version-") { return "version"; }
+    if starts(k, "api-ms-win-downlevel-normaliz-") { return "normaliz"; }
+    if starts(k, "api-ms-win-rtcore-ntuser-") { return "user32"; }
+    if starts(k, "ext-ms-win-ntuser-") { return "user32"; }
+    if starts(k, "api-ms-win-power-base-") { return "powrprof"; }
+    if starts(k, "api-ms-win-power-setting-") { return "powrprof"; }
+    if starts(k, "api-ms-win-shcore-") { return "shcore"; }
+    if starts(k, "api-ms-win-crt-") { return "ucrtbase"; }
+    if slice_eq_ascii_ci(k, "kernelbase") { return "kernel32"; }
+    if slice_eq_ascii_ci(k, "cryptbase") { return "advapi32"; }
+    if slice_eq_ascii_ci(k, "combase") { return "ole32"; }
+    if slice_eq_ascii_ci(k, "msvcrt") { return "ucrtbase"; }
+    if slice_eq_ascii_ci(k, "wsock32") { return "ws2_32"; }
+    if slice_eq_ascii_ci(k, "xinput1_3") { return "xinput9_1_0"; }
+    if slice_eq_ascii_ci(k, "xinput1_4") { return "xinput9_1_0"; }
+    return k; }
+pub fn module_name(i: usize) -> Slice[u8] { return match i {
+        1 => "kernel32.dll",
+        2 => "ntdll.dll",
+        3 => "user32.dll",
+        4 => "gdi32.dll",
+        5 => "winmm.dll",
+        6 => "advapi32.dll",
+        7 => "bcrypt.dll",
+        8 => "vulkan-1.dll",
+        9 => "ucrtbase.dll",
+        10 => "setupapi.dll",
+        11 => "version.dll",
+        12 => "api-ms-win-core-path-l1-1-0.dll",
+        13 => "shell32.dll",
+        14 => "shlwapi.dll",
+        15 => "xinput9_1_0.dll",
+        16 => "ole32.dll",
+        17 => "oleaut32.dll",
+        18 => "powrprof.dll",
+        19 => "ws2_32.dll",
+        20 => "hid.dll",
+        21 => "dbghelp.dll",
+        22 => "cfgmgr32.dll",
+        23 => "crypt32.dll",
+        24 => "iphlpapi.dll",
+        25 => "mswsock.dll",
+        26 => "normaliz.dll",
+        27 => "wininet.dll",
+        28 => "wldap32.dll",
+        29 => "secur32.dll",
+        30 => "security.dll",
+        31 => "winhttp.dll",
+        32 => "userenv.dll",
+        33 => "rpcrt4.dll",
+        34 => "psapi.dll",
+        35 => "dwmapi.dll",
+        36 => "shcore.dll",
+        37 => "imm32.dll",
+        38 => "uxtheme.dll",
+        39 => "dxcore.dll",
+        40 => "wintrust.dll",
+        41 => "wtsapi32.dll",
+        42 => "avrt.dll",
+        43 => "bcryptprimitives.dll",
+        44 => "propsys.dll",
+        45 => "ktmw32.dll",
+        46 => "windowscodecs.dll",
+        47 => "dwrite.dll",
+        48 => "dnsapi.dll",
+        49 => "dhcpcsvc.dll",
+        50 => "urlmon.dll",
+        51 => "netapi32.dll",
+        52 => "oleacc.dll",
+        53 => "uiautomationcore.dll",
+        54 => "ncrypt.dll",
+        55 => "credui.dll",
+        56 => "winspool.drv",
+        57 => "comdlg32.dll",
+        58 => "comctl32.dll",
+        59 => "imagehlp.dll",
+        60 => "msimg32.dll",
+        61 => "opengl32.dll",
+        62 => "usp10.dll",
+        63 => "msdmo.dll",
+        64 => "wevtapi.dll",
+        65 => "dxgi.dll",
+        66 => "d3d11.dll",
+        _ => "" }; }
+pub fn module(s: Slice[u8], sw: bool) -> usize {
+    let k = canonical(s); let b = leaf(s);
+    if slice_eq_ascii_ci(b, "api-ms-win-core-path-l1-1-0") || eq(b, "api-ms-win-core-path-l1-1-0.dll") || (b.len() >= 4 && (eq(b[b.len() - 4..], ".dll") || eq(b[b.len() - 4..], ".DLL")) && slice_eq_ascii_ci(b[..b.len() - 4], "api-ms-win-core-path-l1-1-0")) { return 12; }
+    for i in 1usize..(if sw { 67usize } else { 65usize }) { let n = module_name(i); if slice_eq_ascii_ci(k, n[..n.len() - 4]) { return i; } } return 0; }
+pub fn ordinal(k: Slice[u8], o: usize) -> Slice[u8] {
+    if o == 345 && slice_eq_ascii_ci(k, "comctl32") { return "LoadIconMetric"; }
+    if o == 381 && slice_eq_ascii_ci(k, "comctl32") { return "LoadIconWithScaleDown"; }
+    if o == 410 && slice_eq_ascii_ci(k, "comctl32") { return "SetWindowSubclass"; }
+    if o == 413 && slice_eq_ascii_ci(k, "comctl32") { return "DefSubclassProc"; }
+    if o == 170 && slice_eq_ascii_ci(k, "shcore") { return "PathIsNetworkPathW"; }
+    if o == 190 && slice_eq_ascii_ci(k, "shell32") { return "ILCreateFromPathW"; }
+    if o == 155 && slice_eq_ascii_ci(k, "shell32") { return "ILFree"; }
+    if o == 680 && slice_eq_ascii_ci(k, "shell32") { return "IsUserAnAdmin"; }
+    if o == 437 && slice_eq_ascii_ci(k, "shlwapi") { return "IsOS"; }
+    if o == 112 && slice_eq_ascii_ci(k, "ws2_32") { return "WSASetLastError"; }
+    if o == 57 && slice_eq_ascii_ci(k, "ws2_32") { return "gethostname"; }
+    if o == 1 && slice_eq_ascii_ci(k, "ws2_32") { return "accept"; }
+    if o == 2 && slice_eq_ascii_ci(k, "ws2_32") { return "bind"; }
+    if o == 3 && slice_eq_ascii_ci(k, "ws2_32") { return "closesocket"; }
+    if o == 4 && slice_eq_ascii_ci(k, "ws2_32") { return "connect"; }
+    if o == 5 && slice_eq_ascii_ci(k, "ws2_32") { return "getpeername"; }
+    if o == 6 && slice_eq_ascii_ci(k, "ws2_32") { return "getsockname"; }
+    if o == 7 && slice_eq_ascii_ci(k, "ws2_32") { return "getsockopt"; }
+    if o == 8 && slice_eq_ascii_ci(k, "ws2_32") { return "htonl"; }
+    if o == 9 && slice_eq_ascii_ci(k, "ws2_32") { return "htons"; }
+    if o == 10 && slice_eq_ascii_ci(k, "ws2_32") { return "ioctlsocket"; }
+    if o == 11 && slice_eq_ascii_ci(k, "ws2_32") { return "inet_addr"; }
+    if o == 12 && slice_eq_ascii_ci(k, "ws2_32") { return "inet_ntoa"; }
+    if o == 13 && slice_eq_ascii_ci(k, "ws2_32") { return "listen"; }
+    if o == 14 && slice_eq_ascii_ci(k, "ws2_32") { return "ntohl"; }
+    if o == 15 && slice_eq_ascii_ci(k, "ws2_32") { return "ntohs"; }
+    if o == 16 && slice_eq_ascii_ci(k, "ws2_32") { return "recv"; }
+    if o == 17 && slice_eq_ascii_ci(k, "ws2_32") { return "recvfrom"; }
+    if o == 18 && slice_eq_ascii_ci(k, "ws2_32") { return "select"; }
+    if o == 19 && slice_eq_ascii_ci(k, "ws2_32") { return "send"; }
+    if o == 20 && slice_eq_ascii_ci(k, "ws2_32") { return "sendto"; }
+    if o == 21 && slice_eq_ascii_ci(k, "ws2_32") { return "setsockopt"; }
+    if o == 22 && slice_eq_ascii_ci(k, "ws2_32") { return "shutdown"; }
+    if o == 23 && slice_eq_ascii_ci(k, "ws2_32") { return "socket"; }
+    if o == 51 && slice_eq_ascii_ci(k, "ws2_32") { return "gethostbyaddr"; }
+    if o == 52 && slice_eq_ascii_ci(k, "ws2_32") { return "gethostbyname"; }
+    if o == 53 && slice_eq_ascii_ci(k, "ws2_32") { return "getprotobyname"; }
+    if o == 54 && slice_eq_ascii_ci(k, "ws2_32") { return "getprotobynumber"; }
+    if o == 111 && slice_eq_ascii_ci(k, "ws2_32") { return "WSAGetLastError"; }
+    if o == 103 && slice_eq_ascii_ci(k, "ws2_32") { return "WSAAsyncGetHostByName"; }
+    if o == 108 && slice_eq_ascii_ci(k, "ws2_32") { return "WSACancelAsyncRequest"; }
+    if o == 115 && slice_eq_ascii_ci(k, "ws2_32") { return "WSAStartup"; }
+    if o == 116 && slice_eq_ascii_ci(k, "ws2_32") { return "WSACleanup"; }
+    if o == 151 && slice_eq_ascii_ci(k, "ws2_32") { return "__WSAFDIsSet"; }
+    if o == 55 && slice_eq_ascii_ci(k, "ws2_32") { return "getservbyname"; }
+    if o == 56 && slice_eq_ascii_ci(k, "ws2_32") { return "getservbyport"; }
+    if o == 2 && slice_eq_ascii_ci(k, "oleaut32") { return "SysAllocString"; }
+    if o == 4 && slice_eq_ascii_ci(k, "oleaut32") { return "SysAllocStringLen"; }
+    if o == 6 && slice_eq_ascii_ci(k, "oleaut32") { return "SysFreeString"; }
+    if o == 7 && slice_eq_ascii_ci(k, "oleaut32") { return "SysStringLen"; }
+    if o == 8 && slice_eq_ascii_ci(k, "oleaut32") { return "VariantInit"; }
+    if o == 9 && slice_eq_ascii_ci(k, "oleaut32") { return "VariantClear"; }
+    if o == 10 && slice_eq_ascii_ci(k, "oleaut32") { return "VariantCopy"; }
+    if o == 12 && slice_eq_ascii_ci(k, "oleaut32") { return "VariantChangeType"; }
+    if o == 15 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayCreate"; }
+    if o == 16 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayDestroy"; }
+    if o == 17 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayGetDim"; }
+    if o == 19 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayGetUBound"; }
+    if o == 20 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayGetLBound"; }
+    if o == 23 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayAccessData"; }
+    if o == 24 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayUnaccessData"; }
+    if o == 26 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayPutElement"; }
+    if o == 77 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayGetVartype"; }
+    if o == 149 && slice_eq_ascii_ci(k, "oleaut32") { return "SysStringByteLen"; }
+    if o == 150 && slice_eq_ascii_ci(k, "oleaut32") { return "SysAllocStringByteLen"; }
+    if o == 161 && slice_eq_ascii_ci(k, "oleaut32") { return "LoadTypeLib"; }
+    if o == 162 && slice_eq_ascii_ci(k, "oleaut32") { return "LoadRegTypeLib"; }
+    if o == 185 && slice_eq_ascii_ci(k, "oleaut32") { return "VariantTimeToSystemTime"; }
+    if o == 200 && slice_eq_ascii_ci(k, "oleaut32") { return "GetErrorInfo"; }
+    if o == 201 && slice_eq_ascii_ci(k, "oleaut32") { return "SetErrorInfo"; }
+    if o == 277 && slice_eq_ascii_ci(k, "oleaut32") { return "VarUI4FromStr"; }
+    if o == 313 && slice_eq_ascii_ci(k, "oleaut32") { return "VarBstrCat"; }
+    if o == 314 && slice_eq_ascii_ci(k, "oleaut32") { return "VarBstrCmp"; }
+    if o == 411 && slice_eq_ascii_ci(k, "oleaut32") { return "SafeArrayCreateVector"; }
+    if o == 143 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_init"; }
+    if o == 200 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_memfree"; }
+    if o == 211 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_set_option"; }
+    if o == 217 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_sslinit"; }
+    if o == 22 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_err2string"; }
+    if o == 26 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_first_entry"; }
+    if o == 27 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_next_entry"; }
+    if o == 30 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_get_dn"; }
+    if o == 301 && slice_eq_ascii_ci(k, "wldap32") { return "ber_free"; }
+    if o == 32 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_first_attribute"; }
+    if o == 33 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_next_attribute"; }
+    if o == 35 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_get_values_len"; }
+    if o == 41 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_msgfree"; }
+    if o == 45 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_bind_s"; }
+    if o == 46 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_unbind_s"; }
+    if o == 50 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_search_s"; }
+    if o == 60 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_simple_bind_s"; }
+    if o == 79 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_value_free_len"; }
+    if o == 13 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_unbind"; }
+    if o == 16 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_bind"; }
+    if o == 36 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_result"; }
+    if o == 51 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_search_st"; }
+    if o == 88 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_start_tls_sA"; }
+    if o == 136 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_get_option"; }
+    if o == 330 && slice_eq_ascii_ci(k, "wldap32") { return "ldap_sasl_bind_sA"; }
+    if o == 203 && slice_eq_ascii_ci(k, "winspool") { return "GetDefaultPrinterW"; }
+    if o == 1 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundCreate"; }
+    if o == 2 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundEnumerateA"; }
+    if o == 3 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundEnumerateW"; }
+    if o == 6 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundCaptureCreate"; }
+    if o == 7 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundCaptureEnumerateA"; }
+    if o == 8 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundCaptureEnumerateW"; }
+    if o == 9 && slice_eq_ascii_ci(k, "dsound") { return "GetDeviceID"; }
+    if o == 10 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundFullDuplexCreate"; }
+    if o == 11 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundCreate8"; }
+    if o == 12 && slice_eq_ascii_ci(k, "dsound") { return "DirectSoundCaptureCreate8"; }
+    if o == 1141 && slice_eq_ascii_ci(k, "ws2_32") { return "AcceptEx"; }
+    if o == 1142 && slice_eq_ascii_ci(k, "ws2_32") { return "GetAcceptExSockaddrs"; }
+    return ""; }
+// Each row is sorted by the export spelling before the optional '='.
+// Bounds stay on word boundaries even for aliases of different lengths.
+fn search(list: Slice[u8], name: Slice[u8]) -> Slice[u8] {
+    if name.len() == 0 || list.len() == 0 || name[0] < list[0] { return ""; }
+    var lo = 0usize;
+    var hi = list.len();
+    while lo < hi {
+        var first = lo + (hi - lo) / 2;
+        while first > lo && list[first - 1] != 32 { first -= 1; }
+        var end = first;
+        while end < hi && list[end] != 32 && list[end] != 61 { end += 1; }
+        var i = 0usize;
+        while i < name.len() && first + i < end && name[i] == list[first + i] { i += 1; }
+        if i == name.len() && first + i == end {
+            if end == hi || list[end] != 61 { return list[first..end]; }
+            let value = end + 1;
+            end = value;
+            while end < hi && list[end] != 32 { end += 1; }
+            return list[value..end];
+        }
+        if i == name.len() || (first + i < end && name[i] < list[first + i]) {
+            hi = first;
+        } else {
+            while end < hi && list[end] != 32 { end += 1; }
+            lo = end + 1;
+        }
+    }
+    return "";
+}
+pub fn identity(ty: usize, k: Slice[u8], name: Slice[u8]) -> Slice[u8] {
+    if ty == 5 {
+        if slice_eq_ascii_ci(k, "kernel32") {
+            let item = search("DelayLoadFailureHook FindNLSString FindResourceExW LocalLock LocalSize LocalUnlock ResolveDelayLoadedAPI", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "ole32") {
+            let item = search("CoWaitForMultipleHandles RoGetMatchingRestrictedErrorInfo SetRestrictedErrorInfo", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "shcore") {
+            let item = search("SHStrDupW", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "shlwapi") {
+            let item = search("PathIsFileSpecW", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "advapi32") {
+            let item = search("DecryptFileW DuplicateEncryptionInfoFile IsTextUnicode", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "comctl32") {
+            let item = search("CreateStatusWindowW DefSubclassProc ImageList_Create ImageList_Destroy ImageList_Draw ImageList_GetIconSize ImageList_ReplaceIcon ImageList_SetBkColor LoadIconMetric LoadIconWithScaleDown SetWindowSubclass", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "gdi32") {
+            let item = search("EnumFontsW GetTextFaceW LPtoDP SetAbortProc SetViewportExtEx SetWindowExtEx", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "user32") {
+            let item = search("CheckDlgButton CheckRadioButton CreateDialogIndirectParamW DrawFocusRect DrawTextExW GetDlgCtrlID GetSubMenu IsDlgButtonChecked LoadMenuW SetScrollPos SystemParametersInfoForDpi", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "comdlg32") {
+            let item = search("ChooseFontW FindTextW GetFileTitleW PageSetupDlgW ReplaceTextW", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "propsys") {
+            let item = search("PSGetPropertyDescriptionListFromString PropVariantToStringVectorAlloc", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "shell32") {
+            let item = search("ShellAboutW", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "urlmon") {
+            let item = search("FindMimeFromData", name);
+            if item.len() != 0 { return item; }
+        }
+        if slice_eq_ascii_ci(k, "winspool") {
+            let item = search("GetPrinterDriverW", name);
+            if item.len() != 0 { return item; }
+        }
+    }
+    if ty == 1 && slice_eq_ascii_ci(k, "advapi32") {
+        let row0 = search("AllocateLocallyUniqueId RegCloseKey RegNotifyChangeKeyValue RegOpenKeyA RegOpenKeyExA RegOpenKeyExW RegQueryValueExA RegQueryValueExW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "api-ms-win-core-path-l1-1-0") {
+        let row0 = search("PathCchCombineEx PathCchRemoveFileSpec", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "bcrypt") {
+        let row0 = search("BCryptGenRandom", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "gdi32") {
+        let row0 = search("CreateCompatibleDC D3DKMTCloseAdapter D3DKMTCreateDCFromMemory D3DKMTCreateDevice D3DKMTCreateKeyedMutex2 D3DKMTDestroyAllocation D3DKMTDestroyDCFromMemory D3DKMTDestroyDevice D3DKMTDestroyKeyedMutex", name); if row0.len() != 0 { return row0; }
+        let row1 = search("D3DKMTDestroySynchronizationObject D3DKMTEscape D3DKMTOpenAdapterFromLuid D3DKMTOpenKeyedMutex D3DKMTOpenResource2 D3DKMTOpenResourceFromNtHandle D3DKMTOpenSyncObjectFromNtHandle D3DKMTOpenSynchronizationObject", name); if row1.len() != 0 { return row1; }
+        let row2 = search("D3DKMTQueryResourceInfo D3DKMTQueryResourceInfoFromNtHandle D3DKMTShareObjects DeleteDC GetDeviceCaps GetStockObject", name); if row2.len() != 0 { return row2; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "kernel32") {
+        let row0 = search("AcquireSRWLockExclusive AcquireSRWLockShared AddVectoredExceptionHandler CloseHandle CompareStringW CreateDirectoryA CreateDirectoryW CreateEventA CreateEventW CreateFileA CreateFileMappingA CreateFileMappingW CreateFileW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CreateMutexA CreateMutexW CreateSemaphoreA CreateSemaphoreW CreateThread DecodePointer DeleteCriticalSection DeleteFileA DeleteFileW DeviceIoControl DuplicateHandle EncodePointer EnterCriticalSection ExitProcess", name); if row1.len() != 0 { return row1; }
+        let row2 = search("ExitThread FindClose FindFirstFileA FindNextFileA FindResourceW FlushFileBuffers FormatMessageA FormatMessageW FreeLibrary FreeLibraryAndExitThread GetACP GetCPInfo GetCommandLineA GetCommandLineW GetConsoleMode", name); if row2.len() != 0 { return row2; }
+        let row3 = search("GetCurrentDirectoryA GetCurrentDirectoryW GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId GetEnvironmentVariableA GetEnvironmentVariableW GetExitCodeThread GetFileAttributesA GetFileAttributesW", name); if row3.len() != 0 { return row3; }
+        let row4 = search("GetFileSize GetFileSizeEx GetFileType GetFullPathNameA GetFullPathNameW GetHandleInformation GetLastError GetModuleFileNameA GetModuleFileNameW GetModuleHandleA GetModuleHandleExA GetModuleHandleExW GetModuleHandleW", name); if row4.len() != 0 { return row4; }
+        let row5 = search("GetNativeSystemInfo GetProcAddress GetProcessAffinityMask GetProcessHeap GetStartupInfoW GetStdHandle GetStringTypeW GetSystemDirectoryA GetSystemDirectoryW GetSystemInfo GetSystemTimeAsFileTime", name); if row5.len() != 0 { return row5; }
+        let row6 = search("GetSystemTimePreciseAsFileTime GetTempFileNameW GetTempPathW GetThreadContext GetThreadPriority GetTickCount GetTickCount64 GlobalMemoryStatusEx HeapAlloc HeapCreate HeapDestroy HeapFree HeapReAlloc HeapSize", name); if row6.len() != 0 { return row6; }
+        let row7 = search("InitOnceExecuteOnce InitializeConditionVariable InitializeCriticalSection InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx InitializeSRWLock IsDebuggerPresent IsProcessorFeaturePresent IsValidCodePage", name); if row7.len() != 0 { return row7; }
+        let row8 = search("LCMapStringW LeaveCriticalSection LoadLibraryA LoadLibraryExA LoadLibraryExW LoadLibraryW LoadResource LocalFree LockResource MapViewOfFile MoveFileA MoveFileW MultiByteToWideChar NtDelayExecution", name); if row8.len() != 0 { return row8; }
+        let row9 = search("NtQueryInformationProcess NtQueryTimerResolution NtSetTimerResolution OpenProcess OutputDebugStringA OutputDebugStringW ProcessIdToSessionId PulseEvent QueryFullProcessImageNameW QueryPerformanceCounter", name); if row9.len() != 0 { return row9; }
+        let row10 = search("QueryPerformanceFrequency RaiseException ReadFile ReleaseMutex ReleaseSRWLockExclusive ReleaseSRWLockShared ReleaseSemaphore RemoveVectoredExceptionHandler ReplaceFileA ResetEvent ResumeThread RtlCaptureContext", name); if row10.len() != 0 { return row10; }
+        let row11 = search("RtlDllShutdownInProgress RtlLookupFunctionEntry RtlUnwindEx RtlVirtualUnwind SetConsoleMode SetCurrentDirectoryA SetEndOfFile SetEnvironmentVariableA SetEvent SetFilePointer SetFilePointerEx SetLastError", name); if row11.len() != 0 { return row11; }
+        let row12 = search("SetProcessAffinityMask SetThreadContext SetThreadDescription SetThreadPriority SetUnhandledExceptionFilter Sleep SleepConditionVariableCS SleepConditionVariableSRW SuspendThread SwitchToThread TlsAlloc TlsFree TlsGetValue", name); if row12.len() != 0 { return row12; }
+        let row13 = search("TlsSetValue TryAcquireSRWLockExclusive TryAcquireSRWLockShared TryEnterCriticalSection UnhandledExceptionFilter UnmapViewOfFile VirtualAlloc VirtualFree VirtualProtect VirtualQuery WaitForMultipleObjects", name); if row13.len() != 0 { return row13; }
+        let row14 = search("WaitForMultipleObjectsEx WaitForSingleObject WaitForSingleObjectEx WaitOnAddress WakeAllConditionVariable WakeByAddressAll WakeByAddressSingle WakeConditionVariable WideCharToMultiByte WriteConsoleA WriteFile", name); if row14.len() != 0 { return row14; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "ntdll") {
+        let row0 = search("NtDelayExecution NtQueryInformationProcess NtQueryTimerResolution NtSetTimerResolution RtlCaptureContext RtlDllShutdownInProgress RtlLookupFunctionEntry RtlUnwindEx RtlVirtualUnwind", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "setupapi") {
+        let row0 = search("SetupDiEnumDeviceInterfaces SetupDiGetClassDevsW SetupDiGetDeviceInterfaceDetailW SetupDiOpenDevRegKey", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "user32") {
+        let row0 = search("AdjustWindowRect AdjustWindowRectEx AdjustWindowRectExForDpi ChangeDisplaySettingsExW ClientToScreen ClipCursor CreateWindowExA CreateWindowExW DefWindowProcA DefWindowProcW DestroyWindow DispatchMessageA DispatchMessageW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("DisplayConfigGetDeviceInfo EnumDisplayMonitors EnumDisplaySettingsA EnumDisplaySettingsW GetActiveWindow GetAsyncKeyState GetClientRect GetCursorPos GetDC GetDisplayConfigBufferSizes GetFocus GetForegroundWindow", name); if row1.len() != 0 { return row1; }
+        let row2 = search("GetKeyState GetMenu GetMessageA GetMessageW GetMonitorInfoA GetMonitorInfoW GetRawInputData GetSystemMetrics GetWindowLongPtrA GetWindowLongPtrW GetWindowLongW GetWindowRect IsWindow LoadCursorA LoadCursorW LoadIconA", name); if row2.len() != 0 { return row2; }
+        let row3 = search("LoadIconW MessageBoxA MessageBoxW MonitorFromPoint MonitorFromWindow MoveWindow OffsetRect PeekMessageA PeekMessageW PostMessageA PostMessageW PostQuitMessage QueryDisplayConfig RegisterClassA RegisterClassExA", name); if row3.len() != 0 { return row3; }
+        let row4 = search("RegisterClassExW RegisterClassW RegisterRawInputDevices ReleaseCapture ReleaseDC ScreenToClient SetCapture SetCursor SetCursorPos SetFocus SetProcessDPIAware SetProcessDpiAwarenessContext SetRect SetWindowLongPtrA", name); if row4.len() != 0 { return row4; }
+        let row5 = search("SetWindowLongPtrW SetWindowLongW SetWindowPos SetWindowTextA SetWindowTextW ShowCursor ShowWindow TranslateMessage UnregisterClassA UnregisterClassW UpdateWindow", name); if row5.len() != 0 { return row5; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "version") {
+        let row0 = search("GetFileVersionInfoA GetFileVersionInfoSizeA VerQueryValueA VerQueryValueW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "vulkan-1") {
+        let row0 = search("vkCreateInstance=VkCreateInstance vkCreateWin32SurfaceKHR=VkCreateWin32SurfaceKHR vkEnumerateInstanceExtensionProperties=VkEnumerateInstanceExtensionProperties vkGetDeviceProcAddr=VkGetDeviceProcAddr", name); if row0.len() != 0 { return row0; }
+        let row1 = search("vkGetInstanceProcAddr=VkGetInstanceProcAddr vkGetPhysicalDeviceWin32PresentationSupportKHR=VkGetPhysicalDeviceWin32PresentationSupportKHR", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 1 && slice_eq_ascii_ci(k, "winmm") {
+        let row0 = search("timeBeginPeriod=TimeBeginPeriod timeEndPeriod=TimeEndPeriod timeGetTime=TimeGetTime", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "advapi32") {
+        let row0 = search("AccessCheck AddAccessAllowedAceEx AddAce BuildTrusteeWithSidW CheckTokenMembership CloseEventLog CloseServiceHandle ControlService ConvertSidToStringSidA ConvertSidToStringSidW ConvertStringSidToSidA", name); if row0.len() != 0 { return row0; }
+        let row1 = search("ConvertStringSidToSidW CopySid CreatePrivateObjectSecurityEx CreateProcessAsUserA CreateProcessAsUserW CreateRestrictedToken CreateWellKnownSid CredDeleteA CredDeleteW CredFree CredReadA CredReadW CredWriteA CredWriteW", name); if row1.len() != 0 { return row1; }
+        let row2 = search("CryptAcquireContextA CryptAcquireContextW CryptCreateHash CryptDecrypt CryptDestroyHash CryptDestroyKey CryptEncrypt CryptEnumProvidersW CryptExportKey CryptGenRandom CryptGetHashParam CryptGetProvParam CryptGetUserKey", name); if row2.len() != 0 { return row2; }
+        let row3 = search("CryptHashData CryptImportKey CryptReleaseContext CryptSetHashParam CryptSignHashW DeregisterEventSource DestroyPrivateObjectSecurity DuplicateToken DuplicateTokenEx EnumDynamicTimeZoneInformation EnumerateTraceGuidsEx", name); if row3.len() != 0 { return row3; }
+        let row4 = search("EqualSid EventActivityIdControl EventEnabled EventRegister EventSetInformation EventUnregister EventWrite EventWriteEx EventWriteString EventWriteTransfer GetAce GetAclInformation", name); if row4.len() != 0 { return row4; }
+        let row5 = search("GetDynamicTimeZoneInformationEffectiveYears GetFileSecurityW GetNamedSecurityInfoW GetSecurityDescriptorDacl GetTraceLoggerHandle GetUserNameA GetUserNameW ImpersonateSelf IsValidSid LogonUserW LookupAccountNameW", name); if row5.len() != 0 { return row5; }
+        let row6 = search("LookupAccountSidA LsaNtStatusToWinError OpenEventLogA OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW QueryServiceConfigW QueryServiceStatus QueryServiceStatusEx ReadEventLogW RegCreateKeyA RegCreateKeyTransactedW", name); if row6.len() != 0 { return row6; }
+        let row7 = search("RegDeleteKeyValueW RegDeleteTreeA RegDeleteTreeW RegDeleteValueA RegEnumKeyExA RegGetValueA RegGetValueW RegQueryInfoKeyA RegRenameKey RegSetKeyValueW RegisterEventSourceA RegisterEventSourceW RegisterTraceGuidsW", name); if row7.len() != 0 { return row7; }
+        let row8 = search("ReportEventA ReportEventW RevertToSelf SetEntriesInAclW SetNamedSecurityInfoW SetThreadToken SetTokenInformation StartServiceA StartServiceW TraceEvent UnregisterTraceGuids", name); if row8.len() != 0 { return row8; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "avrt") {
+        let row0 = search("AvRevertMmThreadCharacteristics AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvSetMmThreadPriority", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "bcrypt") {
+        let row0 = search("BCryptCloseAlgorithmProvider BCryptCreateHash BCryptDecrypt BCryptDeriveKey BCryptDestroyHash BCryptDestroyKey BCryptDestroySecret BCryptEncrypt BCryptExportKey BCryptFinalizeKeyPair BCryptFinishHash BCryptGenerateKeyPair", name); if row0.len() != 0 { return row0; }
+        let row1 = search("BCryptGenerateSymmetricKey BCryptGetProperty BCryptHashData BCryptImportKeyPair BCryptOpenAlgorithmProvider BCryptSecretAgreement BCryptSetProperty BCryptSignHash BCryptVerifySignature", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "bcryptprimitives") {
+        let row0 = search("ProcessPrng", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "cfgmgr32") {
+        let row0 = search("CM_Get_DevNode_PropertyW CM_Get_Device_IDA CM_Get_Device_ID_ListW CM_Get_Device_ID_List_SizeW CM_Get_Device_Interface_List_SizeW CM_Get_Parent CM_Locate_DevNodeW CM_MapCrToWin32Err CM_Register_Notification", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CM_Unregister_Notification", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "comctl32") {
+        let row0 = search("InitCommonControlsEx", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "comdlg32") {
+        let row0 = search("ChooseColorW CommDlgExtendedError GetOpenFileNameW GetSaveFileNameW PrintDlgExW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "credui") {
+        let row0 = search("CredUIPromptForWindowsCredentialsW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "crypt32") {
+        let row0 = search("CertAddCertificateContextToStore CertCloseStore CertCreateCertificateChainEngine CertCreateCertificateContext CertCreateSelfSignCertificate CertDuplicateCertificateContext CertEnumCertificatesInStore", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CertFindCertificateInStore CertFindExtension CertFreeCertificateChain CertFreeCertificateChainEngine CertFreeCertificateContext CertGetCertificateChain CertGetCertificateContextProperty CertGetEnhancedKeyUsage", name); if row1.len() != 0 { return row1; }
+        let row2 = search("CertGetIntendedKeyUsage CertGetNameStringA CertGetNameStringW CertOpenStore CertOpenSystemStoreA CertOpenSystemStoreW CertSetCertificateContextProperty CertStrToNameA CertVerifyCertificateChainPolicy CryptBinaryToStringA", name); if row2.len() != 0 { return row2; }
+        let row3 = search("CryptDecodeObjectEx CryptEncodeObjectEx CryptHashCertificate2 CryptMsgClose CryptMsgGetParam CryptProtectData CryptQueryObject CryptStringToBinaryA CryptStringToBinaryW CryptUnprotectData PFXImportCertStore", name); if row3.len() != 0 { return row3; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dbghelp") {
+        let row0 = search("EnumerateLoadedModules64 MiniDumpWriteDump SymCleanup SymFromAddr SymGetLineFromAddr64 SymGetSymFromAddr64 SymInitialize SymSetOptions", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dhcpcsvc") {
+        let row0 = search("DhcpRequestParams", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dnsapi") {
+        let row0 = search("DnsFree DnsQuery_A DnsQuery_W DnsRecordListFree", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dsound") {
+        let row0 = search("DirectSoundCaptureCreate DirectSoundCaptureCreate8 DirectSoundCaptureEnumerateA DirectSoundCaptureEnumerateW DirectSoundCreate DirectSoundCreate8 DirectSoundEnumerateA DirectSoundEnumerateW DirectSoundFullDuplexCreate", name); if row0.len() != 0 { return row0; }
+        let row1 = search("GetDeviceID", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dwmapi") {
+        let row0 = search("DwmExtendFrameIntoClientArea DwmFlush DwmGetCompositionTimingInfo DwmGetWindowAttribute DwmInvalidateIconicBitmaps DwmIsCompositionEnabled DwmSetIconicLivePreviewBitmap DwmSetIconicThumbnail DwmSetWindowAttribute", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dwrite") {
+        let row0 = search("DWriteCreateFactory", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "dxcore") {
+        let row0 = search("DXCoreCreateAdapterFactory", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "gdi32") {
+        let row0 = search("AbortDoc AddFontMemResourceEx AddFontResourceA AddFontResourceExA BeginPath ChoosePixelFormat CloseFigure CombineRgn CreateBitmap CreateDCW CreateDIBitmap CreateFontA CreateFontIndirectA CreateFontIndirectW CreateFontW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CreateICW CreateRectRgn CreateRectRgnIndirect CreateRoundRectRgn DescribePixelFormat EndDoc EndPage EndPath EnumFontFamiliesExA EqualRgn ExcludeClipRect ExtCreatePen ExtCreateRegion ExtEscape ExtSelectClipRgn ExtTextOutA", name); if row1.len() != 0 { return row1; }
+        let row2 = search("ExtTextOutW FillPath GdiAlphaBlend GdiFlush GdiTransparentBlt GetBitmapBits GetCharABCWidthsW GetCharWidth32A GetClipBox GetClipRgn GetDIBits GetFontData GetFontUnicodeRanges GetGlyphIndicesW GetGlyphOutlineW", name); if row2.len() != 0 { return row2; }
+        let row3 = search("GetGraphicsMode GetICMProfileW GetOutlineTextMetricsA GetPixelFormat GetRandomRgn GetRegionData GetRgnBox GetTextExtentPoint32A GetTextExtentPoint32W GetTextMetricsA GetTextMetricsW GetViewportOrgEx GetWorldTransform", name); if row3.len() != 0 { return row3; }
+        let row4 = search("IntersectClipRect LineTo ModifyWorldTransform MoveToEx OffsetRgn PolyBezierTo PolyDraw Polygon Polyline PtInRegion RectInRegion Rectangle RemoveFontMemResourceEx RemoveFontResourceA RestoreDC RoundRect SaveDC", name); if row4.len() != 0 { return row4; }
+        let row5 = search("SelectClipPath SelectClipRgn SetBkMode SetBrushOrgEx SetDCBrushColor SetDCPenColor SetGraphicsMode SetMapMode SetMiterLimit SetPixelFormat SetPolyFillMode SetRectRgn SetStretchBltMode SetTextAlign SetTextColor", name); if row5.len() != 0 { return row5; }
+        let row6 = search("SetViewportOrgEx SetWorldTransform StartDocW StartPage StrokeAndFillPath StrokePath SwapBuffers TextOutW WidenPath", name); if row6.len() != 0 { return row6; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "hid") {
+        let row0 = search("HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_GetHidGuid HidD_GetManufacturerString HidD_GetPreparsedData HidD_GetProductString HidD_GetSerialNumberString HidD_SetFeature HidP_GetButtonCaps HidP_GetCaps", name); if row0.len() != 0 { return row0; }
+        let row1 = search("HidP_GetData HidP_GetValueCaps HidP_MaxDataListLength HidP_SetUsageValue HidP_SetUsages", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "imagehlp") {
+        let row0 = search("ImageAddCertificate ImageEnumerateCertificates ImageRemoveCertificate", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "imm32") {
+        let row0 = search("ImmAssociateContext ImmAssociateContextEx ImmCreateContext ImmDestroyContext ImmGetCandidateListCountW ImmGetCandidateListW ImmGetCompositionFontW ImmGetCompositionStringA ImmGetCompositionStringW ImmGetContext", name); if row0.len() != 0 { return row0; }
+        let row1 = search("ImmGetConversionStatus ImmGetDefaultIMEWnd ImmGetDescriptionW ImmGetIMEFileNameA ImmGetIMEFileNameW ImmGetOpenStatus ImmGetProperty ImmNotifyIME ImmReleaseContext ImmSetCandidateWindow ImmSetCompositionFontW", name); if row1.len() != 0 { return row1; }
+        let row2 = search("ImmSetCompositionStringW ImmSetCompositionWindow ImmSetConversionStatus ImmSetOpenStatus", name); if row2.len() != 0 { return row2; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "iphlpapi") {
+        let row0 = search("CancelMibChangeNotify2 ConvertInterfaceGuidToLuid FreeMibTable GetBestInterface GetBestInterfaceEx GetExtendedTcpTable GetIfEntry2 GetIpInterfaceTable IcmpCloseHandle IcmpCreateFile IcmpSendEcho NotifyAddrChange", name); if row0.len() != 0 { return row0; }
+        let row1 = search("NotifyIpInterfaceChange if_indextoname", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "kernel32") {
+        let row0 = search("AllocConsole AppPolicyGetProcessTerminationMethod AreFileApisANSI AttachConsole Beep CallNamedPipeA CancelIo CancelIoEx CancelWaitableTimer ChangeTimerQueueTimer CloseThreadpool CloseThreadpoolTimer CloseThreadpoolWait", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CloseThreadpoolWork CompareFileTime CompareStringEx ConvertFiberToThread ConvertThreadToFiber CopyFileExW CopyFileW CreateDirectoryExW CreateEventExA CreateEventExW CreateFiber CreateFiberEx CreateHardLinkA", name); if row1.len() != 0 { return row1; }
+        let row2 = search("CreateHardLinkW CreateIoCompletionPort CreateJobObjectA CreateMemoryResourceNotification CreateMutexExW CreatePipe CreateProcessA CreateProcessW CreateRemoteThread CreateSemaphoreExW CreateSymbolicLinkW CreateThreadpool", name); if row2.len() != 0 { return row2; }
+        let row3 = search("CreateThreadpoolTimer CreateThreadpoolWait CreateThreadpoolWork CreateTimerQueue CreateTimerQueueTimer CreateToolhelp32Snapshot CreateWaitableTimerA CreateWaitableTimerExA CreateWaitableTimerW DebugActiveProcess", name); if row3.len() != 0 { return row3; }
+        let row4 = search("DebugActiveProcessStop DeleteFiber DeleteFileTransactedW DeleteTimerQueueTimer DeleteVolumeMountPointW DisableThreadLibraryCalls DisconnectNamedPipe EnterSynchronizationBarrier EnumResourceLanguagesA EnumResourceNamesW", name); if row4.len() != 0 { return row4; }
+        let row5 = search("EnumSystemLocalesA EnumSystemLocalesEx EnumSystemLocalesW ExpandEnvironmentStringsA FileTimeToLocalFileTime FileTimeToSystemTime FindCloseChangeNotification FindFirstChangeNotificationA FindFirstChangeNotificationW", name); if row5.len() != 0 { return row5; }
+        let row6 = search("FindFirstFileExW FindFirstFileW FindNextChangeNotification FindNextFileW FlsAlloc FlsFree FlsGetValue FlsGetValue2 FlsSetValue FlushInstructionCache FlushProcessWriteBuffers FoldStringW FreeEnvironmentStringsA", name); if row6.len() != 0 { return row6; }
+        let row7 = search("FreeEnvironmentStringsW FreeLibraryWhenCallbackReturns GetApplicationRestartSettings GetBinaryTypeW GetComputerNameExA GetComputerNameExW GetComputerNameW GetConsoleCP GetConsoleOutputCP GetConsoleWindow", name); if row7.len() != 0 { return row7; }
+        let row8 = search("GetCurrencyFormatEx GetCurrentApplicationUserModelId GetCurrentPackageFamilyName GetCurrentPackageFullName GetCurrentProcessorNumber GetDateFormatA GetDateFormatEx GetDateFormatW GetDiskFreeSpaceExW GetDiskFreeSpaceW", name); if row8.len() != 0 { return row8; }
+        let row9 = search("GetDllDirectoryW GetDriveTypeA GetDriveTypeW GetDynamicTimeZoneInformation GetEnvironmentStrings GetEnvironmentStringsW GetErrorMode GetExitCodeProcess GetFileAttributesExA GetFileAttributesExW GetFileInformationByHandle", name); if row9.len() != 0 { return row9; }
+        let row10 = search("GetFileInformationByHandleEx GetFileTime GetFinalPathNameByHandleA GetFinalPathNameByHandleW GetGeoInfoW GetLocalTime GetLocaleInfoA GetLocaleInfoEx GetLocaleInfoW GetLogicalDriveStringsA GetLogicalDrives", name); if row10.len() != 0 { return row10; }
+        let row11 = search("GetLogicalProcessorInformation GetLogicalProcessorInformationEx GetNLSVersionEx GetNamedPipeClientProcessId GetNamedPipeServerProcessId GetNumaNodeProcessorMaskEx GetNumaProcessorNode GetNumaProcessorNodeEx", name); if row11.len() != 0 { return row11; }
+        let row12 = search("GetNumberFormatEx GetNumberOfConsoleInputEvents GetOEMCP GetOverlappedResult GetOverlappedResultEx GetPerformanceInfo GetPhysicallyInstalledSystemMemory GetPrivateProfileIntW GetPrivateProfileStringA", name); if row12.len() != 0 { return row12; }
+        let row13 = search("GetPrivateProfileStringW GetProcessHandleCount GetProcessHeaps GetProcessId GetProcessIdOfThread GetProcessMitigationPolicy GetProductInfo GetQueuedCompletionStatus GetQueuedCompletionStatusEx GetShortPathNameA", name); if row13.len() != 0 { return row13; }
+        let row14 = search("GetStartupInfoA GetStringTypeA GetStringTypeExA GetSystemCpuSetInformation GetSystemTime GetSystemTimeAdjustment GetSystemTimes GetSystemWindowsDirectoryW GetTempFileNameA GetTempPathA GetThreadDescription", name); if row14.len() != 0 { return row14; }
+        let row15 = search("GetThreadIdealProcessorEx GetThreadLocale GetThreadUILanguage GetTimeFormatA GetTimeFormatEx GetTimeFormatW GetTimeZoneInformation GetTimeZoneInformationForYear GetUserDefaultLCID GetUserDefaultLangID", name); if row15.len() != 0 { return row15; }
+        let row16 = search("GetUserDefaultLocaleName GetUserGeoID GetUserPreferredUILanguages GetVolumeInformationA GetVolumeInformationW GetVolumeNameForVolumeMountPointW GetWindowsDirectoryA GetWindowsDirectoryW GlobalAlloc GlobalFree GlobalLock", name); if row16.len() != 0 { return row16; }
+        let row17 = search("GlobalMemoryStatus GlobalReAlloc GlobalSize GlobalUnlock HeapCompact HeapLock HeapQueryInformation HeapSetInformation HeapUnlock HeapValidate HeapWalk InitOnceBeginInitialize InitOnceComplete InitializeSListHead", name); if row17.len() != 0 { return row17; }
+        let row18 = search("InitializeSynchronizationBarrier InterlockedFlushSList InterlockedPopEntrySList InterlockedPushEntrySList IsBadReadPtr IsBadWritePtr IsDBCSLeadByteEx IsProcessInJob IsValidLocale IsWow64Process IsWow64Process2", name); if row18.len() != 0 { return row18; }
+        let row19 = search("K32EnumProcessModules K32EnumProcesses K32GetMappedFileNameW K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleFileNameExA K32GetModuleFileNameExW K32GetModuleInformation K32GetPerformanceInfo", name); if row19.len() != 0 { return row19; }
+        let row20 = search("K32GetProcessImageFileNameW K32GetProcessMemoryInfo K32QueryWorkingSet LCIDToLocaleName LCMapStringA LCMapStringEx LocalAlloc LocalReAlloc LocaleNameToLCID LockFileEx MapViewOfFileEx Module32First Module32Next MoveFileExW", name); if row20.len() != 0 { return row20; }
+        let row21 = search("MoveFileTransactedW MulDiv OpenEventA OpenFileMappingA OpenFileMappingW OpenSemaphoreA OpenSemaphoreW OpenThread PathCchCanonicalize PeekConsoleInputA PeekNamedPipe PostQueuedCompletionStatus PowerClearRequest", name); if row21.len() != 0 { return row21; }
+        let row22 = search("PowerCreateRequest PowerSetRequest PrefetchVirtualMemory QueryDepthSList QueryDosDeviceW QueryFullProcessImageNameA QueryInformationJobObject QueryInterruptTime QueryInterruptTimePrecise QueryMemoryResourceNotification", name); if row22.len() != 0 { return row22; }
+        let row23 = search("QueryProcessCycleTime QueryThreadCycleTime QueryUnbiasedInterruptTime QueryUnbiasedInterruptTimePrecise QueueUserAPC RaiseFailFastException ReadConsoleA ReadConsoleInputA ReadConsoleInputW ReadConsoleW ReadFileEx", name); if row23.len() != 0 { return row23; }
+        let row24 = search("ReadProcessMemory RegisterApplicationRestart RemoveDirectoryA RemoveDirectoryW ReplaceFileW ResolveLocaleName RtlAddFunctionTable RtlCaptureStackBackTrace RtlCompareMemory RtlDeleteFunctionTable RtlPcToFileHeader", name); if row24.len() != 0 { return row24; }
+        let row25 = search("RtlUnwind SetCommState SetCommTimeouts SetConsoleCtrlHandler SetConsoleScreenBufferSize SetConsoleTextAttribute SetConsoleTitleA SetConsoleWindowInfo SetCriticalSectionSpinCount SetCurrentDirectoryW", name); if row25.len() != 0 { return row25; }
+        let row26 = search("SetDefaultDllDirectories SetDllDirectoryW SetEnvironmentVariableW SetErrorMode SetFileAttributesA SetFileAttributesW SetFileInformationByHandle SetFileTime SetHandleCount SetHandleInformation SetLocalTime", name); if row26.len() != 0 { return row26; }
+        let row27 = search("SetProcessDEPPolicy SetProcessMitigationPolicy SetProcessShutdownParameters SetSearchPathMode SetStdHandle SetSystemPowerState SetSystemTime SetThreadAffinityMask SetThreadErrorMode SetThreadIdealProcessor", name); if row27.len() != 0 { return row27; }
+        let row28 = search("SetThreadInformation SetThreadSelectedCpuSets SetThreadStackGuarantee SetThreadpoolThreadMaximum SetThreadpoolThreadMinimum SetThreadpoolTimer SetThreadpoolWait SetWaitableTimer SignalObjectAndWait SleepEx", name); if row28.len() != 0 { return row28; }
+        let row29 = search("SubmitThreadpoolWork SwitchToFiber SystemTimeToFileTime SystemTimeToTzSpecificLocalTime TerminateJobObject TerminateProcess TerminateThread Thread32First Thread32Next TransactNamedPipe TrySubmitThreadpoolCallback", name); if row29.len() != 0 { return row29; }
+        let row30 = search("TzSpecificLocalTimeToSystemTime UnlockFileEx UnregisterApplicationRestart VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW VirtualAllocEx VirtualFreeEx VirtualLock VirtualProtectEx VirtualQueryEx VirtualUnlock", name); if row30.len() != 0 { return row30; }
+        let row31 = search("WTSGetActiveConsoleSessionId WaitForThreadpoolTimerCallbacks WaitForThreadpoolWaitCallbacks WaitForThreadpoolWorkCallbacks WaitNamedPipeA WerRegisterRuntimeExceptionModule WerUnregisterRuntimeExceptionModule", name); if row31.len() != 0 { return row31; }
+        let row32 = search("Wow64DisableWow64FsRedirection Wow64RevertWow64FsRedirection WriteConsoleW WriteFileEx WritePrivateProfileStringW WriteProcessMemory lstrcatW lstrcmpA lstrcmpiW lstrcpyW lstrcpynW lstrlenW", name); if row32.len() != 0 { return row32; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "ktmw32") {
+        let row0 = search("CommitTransaction CreateTransaction", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "msdmo") {
+        let row0 = search("MoFreeMediaType MoInitMediaType", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "msimg32") {
+        let row0 = search("AlphaBlend GradientFill TransparentBlt", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "mswsock") {
+        let row0 = search("AcceptEx GetAcceptExSockaddrs", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "ncrypt") {
+        let row0 = search("NCryptCreatePersistedKey NCryptDeleteKey NCryptExportKey NCryptFinalizeKey NCryptFreeObject NCryptImportKey NCryptOpenStorageProvider NCryptSetProperty NCryptSignHash", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "netapi32") {
+        let row0 = search("NetApiBufferFree NetUserGetInfo", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "normaliz") {
+        let row0 = search("IdnToAscii", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "ntdll") {
+        let row0 = search("NtAllocateVirtualMemory NtCancelIoFileEx NtClose NtDeviceIoControlFile NtDuplicateObject NtFlushBuffersFileEx NtFlushInstructionCache NtFreeVirtualMemory NtMapViewOfSection NtOpenDirectoryObject NtOpenFile", name); if row0.len() != 0 { return row0; }
+        let row1 = search("NtProtectVirtualMemory NtQueryDirectoryFile NtQueryDirectoryFileEx NtQueryDirectoryObject NtQueryInformationThread NtQueryObject NtQueryPerformanceCounter NtQuerySection NtQuerySystemInformation NtQueryVirtualMemory", name); if row1.len() != 0 { return row1; }
+        let row2 = search("NtReadFile NtReadVirtualMemory NtSetInformationProcess NtSetInformationThread NtUnmapViewOfSection NtWriteFile NtYieldExecution RtlAcquireSRWLockExclusive RtlAcquireSRWLockShared RtlAddGrowableFunctionTable", name); if row2.len() != 0 { return row2; }
+        let row3 = search("RtlAllocateHeap RtlAnsiStringToUnicodeString RtlCompareMemory RtlCompareUnicodeString RtlDosPathNameToNtPathName_U_WithStatus RtlDuplicateUnicodeString RtlEqualUnicodeString RtlFreeHeap RtlFreeUnicodeString", name); if row3.len() != 0 { return row3; }
+        let row4 = search("RtlGetLastNtStatus RtlGetLastWin32Error RtlGetNtVersionNumbers RtlGetUnloadEventTraceEx RtlInitAnsiString RtlInitUnicodeString RtlQueryPerformanceCounter RtlReAllocateHeap RtlReleaseSRWLockExclusive", name); if row4.len() != 0 { return row4; }
+        let row5 = search("RtlReleaseSRWLockShared RtlRunOnceExecuteOnce RtlRunOnceInitialize RtlSetLastWin32Error RtlSleepConditionVariableSRW RtlUTF8ToUnicodeN RtlUnwind RtlWakeAllConditionVariable", name); if row5.len() != 0 { return row5; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "ole32") {
+        let row0 = search("CLSIDFromString CoAllowSetForegroundWindow CoCreateFreeThreadedMarshaler CoCreateGuid CoCreateInstance CoGetApartmentType CoGetCallerTID CoGetInterfaceAndReleaseStream CoGetMalloc CoIncrementMTAUsage CoInitializeEx", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CoInitializeSecurity CoMarshalInterThreadInterfaceInStream CoRegisterChannelHook CoRegisterMessageFilter CoSetProxyBlanket CoTaskMemAlloc CoTaskMemFree CoTaskMemRealloc CoUninitialize CreateBindCtx CreateStreamOnHGlobal", name); if row1.len() != 0 { return row1; }
+        let row2 = search("DoDragDrop GetRestrictedErrorInfo IIDFromString OleDuplicateData OleFlushClipboard OleGetClipboard OleInitialize OleQueryLinkFromData OleSetClipboard OleUninitialize PropVariantClear PropVariantCopy RegisterDragDrop", name); if row2.len() != 0 { return row2; }
+        let row3 = search("ReleaseStgMedium RevokeDragDrop RoActivateInstance RoGetActivationFactory RoGetAgileReference RoGetBufferMarshaler RoInitialize RoSetErrorReportingFlags RoUninitialize StgCreateStorageEx StringFromCLSID StringFromGUID2", name); if row3.len() != 0 { return row3; }
+        let row4 = search("StringFromIID WindowsCompareStringOrdinal WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsDuplicateString WindowsGetStringRawBuffer", name); if row4.len() != 0 { return row4; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "oleacc") {
+        let row0 = search("CreateStdAccessibleObject LresultFromObject", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "oleaut32") {
+        let row0 = search("GetErrorInfo LoadRegTypeLib LoadTypeLib SafeArrayAccessData SafeArrayCreate SafeArrayCreateVector SafeArrayDestroy SafeArrayGetDim SafeArrayGetLBound SafeArrayGetUBound SafeArrayGetVartype SafeArrayPutElement", name); if row0.len() != 0 { return row0; }
+        let row1 = search("SafeArrayUnaccessData SetErrorInfo SysAllocString SysAllocStringByteLen SysAllocStringLen SysFreeString SysStringByteLen SysStringLen VarBstrCat VarBstrCmp VarUI4FromStr VariantChangeType VariantClear VariantCopy", name); if row1.len() != 0 { return row1; }
+        let row2 = search("VariantInit VariantTimeToSystemTime", name); if row2.len() != 0 { return row2; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "opengl32") {
+        let row0 = search("glBegin glBindTexture glBlendFunc glClear glColor4fv glColor4ub glDeleteTextures glDisable glDisableClientState glEnable glEnd glGenTextures glGetIntegerv glGetString glIsTexture glLineWidth glLoadIdentity glMatrixMode", name); if row0.len() != 0 { return row0; }
+        let row1 = search("glOrtho glPixelStorei glRenderMode glScissor glShadeModel glTexCoord2f glTexEnvf glTexImage2D glTexParameterf glTexParameteri glTexSubImage2D glTranslatef glVertex2f glViewport wglCreateContext wglDeleteContext", name); if row1.len() != 0 { return row1; }
+        let row2 = search("wglGetCurrentContext wglGetCurrentDC wglGetProcAddress wglMakeCurrent wglShareLists", name); if row2.len() != 0 { return row2; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "powrprof") {
+        let row0 = search("CallNtPowerInformation", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "propsys") {
+        let row0 = search("PSCreateMemoryPropertyStore PSStringFromPropertyKey PropVariantToString VariantCompare", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "psapi") {
+        let row0 = search("EnumProcessModules=K32EnumProcessModules EnumProcesses=K32EnumProcesses GetMappedFileNameW=K32GetMappedFileNameW GetModuleBaseNameA=K32GetModuleBaseNameA GetModuleBaseNameW=K32GetModuleBaseNameW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("GetModuleFileNameExA=K32GetModuleFileNameExA GetModuleFileNameExW=K32GetModuleFileNameExW GetModuleInformation=K32GetModuleInformation GetPerformanceInfo=K32GetPerformanceInfo", name); if row1.len() != 0 { return row1; }
+        let row2 = search("GetProcessImageFileNameW=K32GetProcessImageFileNameW GetProcessMemoryInfo=K32GetProcessMemoryInfo K32EnumProcessModules K32EnumProcesses K32GetMappedFileNameW K32GetModuleBaseNameA K32GetModuleBaseNameW", name); if row2.len() != 0 { return row2; }
+        let row3 = search("K32GetModuleFileNameExA K32GetModuleFileNameExW K32GetModuleInformation K32GetPerformanceInfo K32GetProcessImageFileNameW K32GetProcessMemoryInfo", name); if row3.len() != 0 { return row3; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "rpcrt4") {
+        let row0 = search("RpcStringFreeW UuidFromStringW UuidToStringW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "secur32") {
+        let row0 = search("AcceptSecurityContext AcquireCredentialsHandleA ApplyControlToken CompleteAuthToken DecryptMessage DeleteSecurityContext EncryptMessage FreeContextBuffer FreeCredentialsHandle GetUserNameExW InitSecurityInterfaceW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("InitializeSecurityContextA LsaConnectUntrusted LsaDeregisterLogonProcess LsaFreeReturnBuffer LsaLogonUser QueryContextAttributesA QuerySecurityContextToken SetContextAttributesA TranslateNameA", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "setupapi") {
+        let row0 = search("CM_Get_Device_ID_ListW CM_Get_Device_ID_List_SizeW CM_Locate_DevNodeA CM_Locate_DevNodeW SetupDiClassGuidsFromNameA SetupDiDestroyDeviceInfoList SetupDiEnumDeviceInfo SetupDiGetClassDevsExW SetupDiGetDeviceInstanceIdA", name); if row0.len() != 0 { return row0; }
+        let row1 = search("SetupDiGetDevicePropertyW SetupDiGetDeviceRegistryPropertyA SetupDiGetDeviceRegistryPropertyW SetupGetInfDriverStoreLocationW", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "shcore") {
+        let row0 = search("GetDpiForMonitor GetProcessDpiAwareness GetScaleFactorForMonitor SetProcessDpiAwareness", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "shell32") {
+        let row0 = search("CommandLineToArgvW DragAcceptFiles DragFinish DragQueryFileA DragQueryFileW ExtractIconExA GetCurrentProcessExplicitAppUserModelID ILCreateFromPathW ILFree IsUserAnAdmin SHAddToRecentDocs SHAppBarMessage SHChangeNotify", name); if row0.len() != 0 { return row0; }
+        let row1 = search("SHCreateItemFromParsingName SHGetFileInfoW SHGetFolderPathW SHGetKnownFolderItem SHGetKnownFolderPath SHGetMalloc SHGetPathFromIDListW SHGetPropertyStoreForWindow SHGetSpecialFolderLocation SHGetSpecialFolderPathA", name); if row1.len() != 0 { return row1; }
+        let row2 = search("SHGetSpecialFolderPathW SHGetStockIconInfo SHOpenFolderAndSelectItems SHOpenWithDialog SHParseDisplayName SHQueryUserNotificationState SetCurrentProcessExplicitAppUserModelID ShellExecuteA ShellExecuteExA ShellExecuteExW", name); if row2.len() != 0 { return row2; }
+        let row3 = search("ShellExecuteW Shell_NotifyIconW", name); if row3.len() != 0 { return row3; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "shlwapi") {
+        let row0 = search("AssocQueryStringW IsOS PathAppendW PathCanonicalizeW PathCombineW PathFileExistsW PathFindExtensionW PathFindFileNameW PathIsNetworkPathW PathMatchSpecW PathRemoveExtensionW PathRemoveFileSpecW PathUnExpandEnvStringsW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("SHDeleteKeyA SHDeleteKeyW StrStrIW", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "uiautomationcore") {
+        let row0 = search("UiaClientsAreListening UiaDisconnectAllProviders UiaGetReservedMixedAttributeValue UiaGetReservedNotSupportedValue UiaHostProviderFromHwnd UiaRaiseAutomationEvent UiaRaiseAutomationPropertyChangedEvent", name); if row0.len() != 0 { return row0; }
+        let row1 = search("UiaRaiseNotificationEvent UiaRaiseStructureChangedEvent UiaReturnRawElementProvider", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "urlmon") {
+        let row0 = search("CoInternetParseUrl CreateUri", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "user32") {
+        let row0 = search("ActivateKeyboardLayout AddClipboardFormatListener AllowSetForegroundWindow AnimateWindow AreDpiAwarenessContextsEqual AttachThreadInput BeginPaint BringWindowToTop BroadcastSystemMessageW CallNextHookEx CallWindowProcA", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CallWindowProcW ChangeDisplaySettingsExA ChangeDisplaySettingsW CharLowerBuffW CharLowerW CharNextW CharUpperBuffW CharUpperW CheckMenuItem CloseClipboard CloseDesktop CloseGestureInfoHandle CloseTouchInputHandle", name); if row1.len() != 0 { return row1; }
+        let row2 = search("CloseWindowStation CopyIcon CopyImage CopyRect CreateCaret CreateDesktopW CreateDialogIndirectParamA CreateDialogParamW CreateIconFromResource CreateIconFromResourceEx CreateIconIndirect CreatePopupMenu", name); if row2.len() != 0 { return row2; }
+        let row3 = search("CreateSyntheticPointerDevice CreateWindowStationW DeleteMenu DestroyAcceleratorTable DestroyCaret DestroyCursor DestroyIcon DestroyMenu DialogBoxIndirectParamA DialogBoxIndirectParamW DialogBoxParamA DialogBoxParamW", name); if row3.len() != 0 { return row3; }
+        let row4 = search("DisableProcessWindowsGhosting DisplayConfigSetDeviceInfo DrawIconEx DrawStateW DrawTextW EmptyClipboard EnableMenuItem EnableMouseInPointer EnableNonClientDpiScaling EnableWindow EndDialog EndPaint EnumChildWindows", name); if row4.len() != 0 { return row4; }
+        let row5 = search("EnumClipboardFormats EnumDesktopWindows EnumDisplayDevicesA EnumDisplayDevicesW EnumDisplaySettingsExW EnumThreadWindows EnumWindows EqualRect ExitWindowsEx FillRect FindWindowA FindWindowExW FindWindowW FlashWindow", name); if row5.len() != 0 { return row5; }
+        let row6 = search("FlashWindowEx GetAncestor GetAutoRotationState GetAwarenessFromDpiAwarenessContext GetCapture GetCaretBlinkTime GetClassInfoExW GetClassInfoW GetClassLongPtrA GetClassLongPtrW GetClassNameA GetClassNameW GetClassWord", name); if row6.len() != 0 { return row6; }
+        let row7 = search("GetClipCursor GetClipboardData GetClipboardFormatNameA GetClipboardFormatNameW GetClipboardSequenceNumber GetCursor GetCursorInfo GetDesktopWindow GetDlgItem GetDlgItemInt GetDlgItemTextW GetDoubleClickTime", name); if row7.len() != 0 { return row7; }
+        let row8 = search("GetDpiForWindow GetGUIThreadInfo GetGestureInfo GetIconInfo GetKeyNameTextA GetKeyNameTextW GetKeyboardLayout GetKeyboardLayoutList GetKeyboardLayoutNameA GetKeyboardLayoutNameW GetKeyboardState GetLastInputInfo", name); if row8.len() != 0 { return row8; }
+        let row9 = search("GetLayeredWindowAttributes GetMenuItemInfoW GetMessageExtraInfo GetMessagePos GetMessageTime GetOpenClipboardWindow GetParent GetPointerDevice GetPointerDeviceRects GetPointerDevices GetPointerFrameTouchInfo", name); if row9.len() != 0 { return row9; }
+        let row10 = search("GetPointerInfo GetPointerPenInfo GetPointerPenInfoHistory GetPointerTouchInfo GetPointerTouchInfoHistory GetPointerType GetProcessWindowStation GetPropW GetQueueStatus GetRawInputBuffer GetRawInputDeviceInfoA", name); if row10.len() != 0 { return row10; }
+        let row11 = search("GetRawInputDeviceInfoW GetRawInputDeviceList GetShellWindow GetSysColor GetSysColorBrush GetSystemMenu GetSystemMetricsForDpi GetThreadDesktop GetThreadDpiAwarenessContext GetTopWindow GetTouchInputInfo GetUpdateRect", name); if row11.len() != 0 { return row11; }
+        let row12 = search("GetUserObjectInformationA GetUserObjectInformationW GetWindow GetWindowDisplayAffinity GetWindowDpiAwarenessContext GetWindowInfo GetWindowLongA GetWindowPlacement GetWindowRgn GetWindowTextA GetWindowTextLengthA", name); if row12.len() != 0 { return row12; }
+        let row13 = search("GetWindowTextLengthW GetWindowTextW GetWindowThreadProcessId InSendMessage InSendMessageEx InflateRect InitializeTouchInjection InjectSyntheticPointerInput InjectTouchInput InsertMenuItemW InsertMenuW IntersectRect", name); if row13.len() != 0 { return row13; }
+        let row14 = search("InvalidateRect IsChild IsClipboardFormatAvailable IsDialogMessageW IsGUIThread IsIconic IsMouseInPointerEnabled IsProcessDPIAware IsRectEmpty IsValidDpiAwarenessContext IsWindowEnabled IsWindowUnicode IsWindowVisible", name); if row14.len() != 0 { return row14; }
+        let row15 = search("IsZoomed KillTimer LoadAcceleratorsW LoadCursorFromFileW LoadImageA LoadImageW LoadKeyboardLayoutA LoadStringA LoadStringW LookupIconIdFromDirectoryEx MapDialogRect MapVirtualKeyA MapVirtualKeyExA MapVirtualKeyExW", name); if row15.len() != 0 { return row15; }
+        let row16 = search("MapVirtualKeyW MapWindowPoints MessageBeep MessageBoxIndirectA MonitorFromRect MsgWaitForMultipleObjects MsgWaitForMultipleObjectsEx NotifyWinEvent OpenClipboard OpenDesktopA OpenInputDesktop PostThreadMessageA", name); if row16.len() != 0 { return row16; }
+        let row17 = search("PostThreadMessageW PrintWindow PtInRect RedrawWindow RegisterClipboardFormatW RegisterDeviceNotificationA RegisterDeviceNotificationW RegisterHotKey RegisterPointerDeviceNotifications RegisterPowerSettingNotification", name); if row17.len() != 0 { return row17; }
+        let row18 = search("RegisterTouchWindow RegisterWindowMessageA RegisterWindowMessageW RemoveClipboardFormatListener RemovePropW ReplyMessage SendDlgItemMessageW SendInput SendMessageA SendMessageTimeoutA SendMessageTimeoutW SendMessageW", name); if row18.len() != 0 { return row18; }
+        let row19 = search("SendNotifyMessageA SendNotifyMessageW SetActiveWindow SetCaretPos SetClassLongPtrA SetClassLongPtrW SetClipboardData SetCoalescableTimer SetDlgItemInt SetDlgItemTextA SetDlgItemTextW SetForegroundWindow SetGestureConfig", name); if row19.len() != 0 { return row19; }
+        let row20 = search("SetKeyboardState SetLayeredWindowAttributes SetMenuItemInfoW SetParent SetProcessWindowStation SetPropW SetRectEmpty SetSysColors SetThreadDesktop SetThreadDpiAwarenessContext SetTimer SetWinEventHook", name); if row20.len() != 0 { return row20; }
+        let row21 = search("SetWindowDisplayAffinity SetWindowLongA SetWindowPlacement SetWindowRgn SetWindowsHookExW ShowCaret ShutdownBlockReasonCreate SystemParametersInfoA SystemParametersInfoW ToUnicode ToUnicodeEx TrackMouseEvent", name); if row21.len() != 0 { return row21; }
+        let row22 = search("TrackPopupMenu TranslateAcceleratorW UnhookWinEvent UnhookWindowsHookEx UnionRect UnloadKeyboardLayout UnregisterDeviceNotification UnregisterHotKey UnregisterPowerSettingNotification UpdateLayeredWindow ValidateRect", name); if row22.len() != 0 { return row22; }
+        let row23 = search("VkKeyScanExA VkKeyScanExW WaitForInputIdle WindowFromDC WindowFromPoint keybd_event wsprintfW", name); if row23.len() != 0 { return row23; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "usp10") {
+        let row0 = search("ScriptFreeCache ScriptItemize ScriptPlace ScriptShape", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "uxtheme") {
+        let row0 = search("BeginPanningFeedback CloseThemeData EndPanningFeedback GetThemeColor IsAppThemed IsThemeActive OpenThemeData SetWindowTheme UpdatePanningFeedback", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "windowscodecs") {
+        let row0 = search("WICConvertBitmapSource", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "wininet") {
+        let row0 = search("HttpAddRequestHeadersW HttpOpenRequestW HttpQueryInfoW HttpSendRequestW InternetCloseHandle InternetConnectW InternetCrackUrlW InternetGetConnectedState InternetGetConnectedStateExW InternetOpenW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("InternetQueryDataAvailable InternetQueryOptionW InternetReadFile InternetSetOptionW", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "winmm") {
+        let row0 = search("PlaySoundW mixerClose mixerGetControlDetailsA mixerGetDevCapsA mixerGetID mixerGetLineControlsA mixerGetLineInfoA mixerOpen mixerSetControlDetails timeGetDevCaps timeKillEvent timeSetEvent waveInAddBuffer waveInClose", name); if row0.len() != 0 { return row0; }
+        let row1 = search("waveInGetDevCapsA waveInGetDevCapsW waveInMessage waveInOpen waveInPrepareHeader waveInReset waveInStart waveInUnprepareHeader waveOutMessage", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "winspool") {
+        let row0 = search("ClosePrinter DeviceCapabilitiesW DocumentPropertiesW EnumPrintersW GetDefaultPrinterW OpenPrinterW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "wintrust") {
+        let row0 = search("WTHelperProvDataFromStateData WinVerifyTrust", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "wldap32") {
+        let row0 = search("ber_free ldap_bind ldap_bind_s ldap_err2string ldap_first_attribute ldap_first_entry ldap_get_dn ldap_get_option ldap_get_values_len ldap_init ldap_memfree ldap_msgfree ldap_next_attribute ldap_next_entry ldap_result", name); if row0.len() != 0 { return row0; }
+        let row1 = search("ldap_sasl_bind_sA ldap_search_s ldap_search_st ldap_set_option ldap_simple_bind_s ldap_sslinit ldap_start_tls_sA ldap_unbind ldap_unbind_s ldap_value_free_len", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "ws2_32") {
+        let row0 = search("FreeAddrInfoExW GetAddrInfoExCancel GetAddrInfoExW WSAAccept WSAAddressToStringW WSAAsyncGetHostByName WSACancelAsyncRequest WSACleanup WSACloseEvent WSAConnect WSACreateEvent WSADuplicateSocketA WSAEnumNetworkEvents", name); if row0.len() != 0 { return row0; }
+        let row1 = search("WSAEventSelect WSAGetLastError WSAIoctl WSARecv WSARecvFrom WSASend WSASendDisconnect WSASendMsg WSASendTo WSASetLastError WSASocketA WSASocketW WSAStartup WSAStringToAddressW WSCEnumProtocols WSCGetProviderInfo", name); if row1.len() != 0 { return row1; }
+        let row2 = search("WSCGetProviderPath __WSAFDIsSet accept bind closesocket connect freeaddrinfo getaddrinfo gethostbyaddr gethostbyname gethostname getnameinfo getpeername getprotobyname getprotobynumber getservbyname getservbyport", name); if row2.len() != 0 { return row2; }
+        let row3 = search("getsockname getsockopt htonl htons inet_addr inet_ntoa inet_ntop inet_pton ioctlsocket listen ntohl ntohs recv recvfrom select send sendto setsockopt shutdown socket", name); if row3.len() != 0 { return row3; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "wtsapi32") {
+        let row0 = search("WTSEnumerateSessionsW WTSFreeMemory WTSQuerySessionInformationA WTSQuerySessionInformationW WTSRegisterSessionNotification WTSUnRegisterSessionNotification", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 2 && slice_eq_ascii_ci(k, "xinput9_1_0") {
+        let row0 = search("XInputEnable XInputGetBatteryInformation XInputGetCapabilities XInputGetDSoundAudioDeviceGuids XInputGetKeystroke XInputGetState XInputSetState", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "advapi32") {
+        let row0 = search("AddAccessAllowedAce AddMandatoryAce AdjustTokenPrivileges AllocateAndInitializeSid ConvertStringSecurityDescriptorToSecurityDescriptorW CreateServiceW DeleteService FreeSid GetLengthSid GetSecurityDescriptorControl", name); if row0.len() != 0 { return row0; }
+        let row1 = search("GetSecurityDescriptorGroup GetSecurityDescriptorOwner GetSecurityDescriptorSacl GetSecurityInfo GetSidSubAuthority GetSidSubAuthorityCount GetTokenInformation InitializeAcl InitializeSecurityDescriptor IsValidAcl", name); if row1.len() != 0 { return row1; }
+        let row2 = search("IsValidSecurityDescriptor LookupPrivilegeValueA LookupPrivilegeValueW MapGenericMask OpenProcessToken OpenThreadToken RegConnectRegistryW RegCreateKeyExA RegCreateKeyExW RegCreateKeyW RegDeleteKeyExW RegDeleteKeyW", name); if row2.len() != 0 { return row2; }
+        let row3 = search("RegDeleteValueW RegDisablePredefinedCache RegEnumKeyExW RegEnumValueA RegEnumValueW RegFlushKey RegLoadKeyW RegQueryInfoKeyW RegSaveKeyW RegSetValueExA RegSetValueExW SetEntriesInAclA SetSecurityDescriptorDacl", name); if row3.len() != 0 { return row3; }
+        let row4 = search("SetSecurityDescriptorGroup SetSecurityDescriptorOwner SetSecurityInfo", name); if row4.len() != 0 { return row4; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "crypt32") {
+        let row0 = search("CertControlStore CertVerifyTimeValidity", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "gdi32") {
+        let row0 = search("CreateDCA", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "iphlpapi") {
+        let row0 = search("GetAdaptersAddresses GetAdaptersInfo GetIfEntry", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "kernel32") {
+        let row0 = search("AssignProcessToJobObject CancelSynchronousIo CompareStringA CompareStringOrdinal ConnectNamedPipe ConvertThreadToFiberEx CopyFile2 CopyFileA CreateFile2 CreateJobObjectW CreateNamedPipeA CreateNamedPipeW", name); if row0.len() != 0 { return row0; }
+        let row1 = search("CreateSemaphoreExA CreateWaitableTimerExW DebugBreak DeleteProcThreadAttributeList ExpandEnvironmentStringsW FillConsoleOutputAttribute FillConsoleOutputCharacterW FindFirstFileExA FindFirstVolumeW FindNextVolumeW", name); if row1.len() != 0 { return row1; }
+        let row2 = search("FindResourceA FindVolumeClose FlushViewOfFile GenerateConsoleCtrlEvent GetActiveProcessorCount GetActiveProcessorGroupCount GetCommState GetCommTimeouts GetComputerNameA GetConsoleCursorInfo GetConsoleScreenBufferInfo", name); if row2.len() != 0 { return row2; }
+        let row3 = search("GetConsoleTitleW GetCurrentThreadStackLimits GetDiskFreeSpaceA GetDiskFreeSpaceExA GetFirmwareType GetLargePageMinimum GetLogicalDriveStringsW GetLongPathNameW GetMaximumProcessorCount GetMaximumProcessorGroupCount", name); if row3.len() != 0 { return row3; }
+        let row4 = search("GetNamedPipeHandleStateA GetNamedPipeHandleStateW GetNumaHighestNodeNumber GetNumaNodeProcessorMask GetPriorityClass GetProcessGroupAffinity GetProcessIoCounters GetProcessTimes GetShortPathNameW GetSystemDefaultLCID", name); if row4.len() != 0 { return row4; }
+        let row5 = search("GetSystemPowerStatus GetThreadGroupAffinity GetThreadId GetThreadPreferredUILanguages GetThreadTimes GetUserDefaultUILanguage GetVersion GetVersionExA GetVersionExW GetVolumePathNameW GetVolumePathNamesForVolumeNameW", name); if row5.len() != 0 { return row5; }
+        let row6 = search("InitializeProcThreadAttributeList IsThreadAFiber K32EnumProcessModulesEx LocalFileTimeToFileTime LockFile MoveFileExA NeedCurrentDirectoryForExePathW OpenEventW OpenMutexA OpenMutexW OpenProcessToken PathCchSkipRoot", name); if row6.len() != 0 { return row6; }
+        let row7 = search("Process32First Process32FirstW Process32Next Process32NextW PssCaptureSnapshot PssFreeSnapshot PssQuerySnapshot PurgeComm QueueUserWorkItem ReOpenFile ReadDirectoryChangesW RegisterWaitForSingleObject SearchPathA", name); if row7.len() != 0 { return row7; }
+        let row8 = search("SearchPathW SetConsoleCursorInfo SetConsoleCursorPosition SetConsoleTitleW SetDllDirectoryA SetFileCompletionNotificationModes SetInformationJobObject SetNamedPipeHandleState SetPriorityClass SetProcessInformation", name); if row8.len() != 0 { return row8; }
+        let row9 = search("SetThreadExecutionState SetThreadGroupAffinity SetWaitableTimerEx SizeofResource UnlockFile UnregisterWait UnregisterWaitEx UpdateProcThreadAttribute WaitNamedPipeW WriteConsoleInputW lstrcmpiA lstrlenA", name); if row9.len() != 0 { return row9; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "ntdll") {
+        let row0 = search("NtCreateKey NtDeleteKey NtOpenKeyEx NtQueryValueKey NtSetValueKey RtlFormatCurrentUserKeyPath RtlGetVersion RtlNtStatusToDosError", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "ole32") {
+        let row0 = search("CoInitialize OleRun", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "powrprof") {
+        let row0 = search("PowerGetActiveScheme PowerReadFriendlyName", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "psapi") {
+        let row0 = search("EnumProcessModulesEx=K32EnumProcessModulesEx K32EnumProcessModulesEx", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "rpcrt4") {
+        let row0 = search("RpcStringFreeA UuidCreate UuidToStringA", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "setupapi") {
+        let row0 = search("CM_Get_Child CM_Get_DevNode_Registry_PropertyW CM_Get_DevNode_Status CM_Get_Device_IDW CM_Get_Sibling CM_Open_DevNode_Key SetupDiGetClassDevsA SetupDiGetDeviceInterfaceDetailA", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "shell32") {
+        let row0 = search("SHFileOperationW SHGetFolderPathA", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "shlwapi") {
+        let row0 = search("PathAppendA", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "user32") {
+        let row0 = search("wsprintfA", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "userenv") {
+        let row0 = search("CreateEnvironmentBlock DestroyEnvironmentBlock GetProfileType GetUserProfileDirectoryW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "version") {
+        let row0 = search("GetFileVersionInfoSizeW GetFileVersionInfoW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "winhttp") {
+        let row0 = search("WinHttpAddRequestHeaders WinHttpCloseHandle WinHttpConnect WinHttpCrackUrl WinHttpDetectAutoProxyConfigUrl WinHttpGetDefaultProxyConfiguration WinHttpGetIEProxyConfigForCurrentUser WinHttpGetProxyForUrl WinHttpOpen", name); if row0.len() != 0 { return row0; }
+        let row1 = search("WinHttpOpenRequest WinHttpQueryDataAvailable WinHttpQueryHeaders WinHttpReadData WinHttpReceiveResponse WinHttpSendRequest WinHttpSetOption WinHttpWriteData", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 3 && slice_eq_ascii_ci(k, "ws2_32") {
+        let row0 = search("WSADuplicateSocketW WSAGetOverlappedResult", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 4 && slice_eq_ascii_ci(k, "ucrtbase") {
+        let row0 = search("___mb_cur_max_func=MbCurMaxFunc __acrt_iob_func=AcrtIobFunc __intrinsic_setjmp=IntrinsicSetjmp __stdio_common_vfprintf=StdioCommonVfprintf __stdio_common_vfwprintf=StdioCommonVfwprintf", name); if row0.len() != 0 { return row0; }
+        let row1 = search("__stdio_common_vsprintf=StdioCommonVsprintf _aligned_free=AlignedFree _aligned_malloc=AlignedMalloc _assert=Assert _beginthreadex=Beginthreadex _close=Close _endthreadex=Endthreadex _errno=Errno", name); if row1.len() != 0 { return row1; }
+        let row2 = search("_execute_onexit_table=ExecuteOnexitTable _exit=Exit _fdopen=Fdopen _fileno=Fileno _fseeki64=Fseeki64 _fstat64=Fstat64 _ftelli64=Ftelli64 _get_osfhandle=GetOsfhandle _initialize_onexit_table=InitializeOnexitTable", name); if row2.len() != 0 { return row2; }
+        let row3 = search("_initterm=Initterm _initterm_e=InittermE _lock_file=LockFile _lseeki64=Lseeki64 _open=Open _read=Read _register_onexit_function=RegisterOnexitFunction _setmode=Setmode _strdup=Strdup _unlock_file=UnlockFile", name); if row3.len() != 0 { return row3; }
+        let row4 = search("_wcsicmp=Wcsicmp _wfopen=Wfopen _wfopen_s=WfopenS _write=Write abort=Abort calloc=Calloc fclose=Fclose fflush=Fflush fgets=Fgets fmaxf=Fmaxf fminf=Fminf fopen=Fopen fputc=Fputc fputs=Fputs fputwc=Fputwc fread=Fread", name); if row4.len() != 0 { return row4; }
+        let row5 = search("free=Free fseek=Fseek ftell=Ftell fwrite=Fwrite getc=Getc getenv=Getenv getwc=Getwc isalnum=Isalnum isalpha=Isalpha isdigit=Isdigit isprint=Isprint isspace=Isspace iswctype=Iswctype isxdigit=Isxdigit localeconv=Localeconv", name); if row5.len() != 0 { return row5; }
+        let row6 = search("longjmp=Longjmp lroundf=Lroundf malloc=Malloc mbrlen=Mbrlen mbrtowc=Mbrtowc mbsrtowcs=Mbsrtowcs memchr=Memchr memcmp=Memcmp memcpy=Memcpy memmove=Memmove memset=Memset powf=Powf putc=Putc putwc=Putwc qsort=Qsort", name); if row6.len() != 0 { return row6; }
+        let row7 = search("rand_s=RandS realloc=Realloc rewind=Rewind roundf=Roundf setlocale=Setlocale setvbuf=Setvbuf strchr=Strchr strcmp=Strcmp strcoll=Strcoll strcpy=Strcpy strerror=Strerror strftime=Strftime strlen=Strlen strncat=Strncat", name); if row7.len() != 0 { return row7; }
+        let row8 = search("strncmp=Strncmp strncpy=Strncpy strnlen=Strnlen strrchr=Strrchr strstr=Strstr strtol=Strtol strtoll=Strtoll strtoul=Strtoul strtoull=Strtoull strxfrm=Strxfrm tolower=Tolower towlower=Towlower towupper=Towupper", name); if row8.len() != 0 { return row8; }
+        let row9 = search("ungetc=Ungetc ungetwc=Ungetwc wcrtomb=Wcrtomb wcscmp=Wcscmp wcscoll=Wcscoll wcsftime=Wcsftime wcslen=Wcslen wcsnlen=Wcsnlen wcsxfrm=Wcsxfrm wctype=Wctype", name); if row9.len() != 0 { return row9; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "d3d11") {
+        let row0 = search("D3D11CreateDevice=win32_no_device D3D11CreateDeviceAndSwapChain=win32_no_swap_chain", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "dxgi") {
+        let row0 = search("CreateDXGIFactory=win32_no_factory CreateDXGIFactory1=win32_no_factory CreateDXGIFactory2=win32_no_factory2", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "gdi32") {
+        let row0 = search("BitBlt CreateCompatibleBitmap CreateCompatibleDC CreateDIBSection CreatePen CreateSolidBrush DeleteDC DeleteObject GdiFlush GetCurrentObject GetDIBits GetDeviceCaps GetObjectA GetObjectType GetObjectW GetPixel", name); if row0.len() != 0 { return row0; }
+        let row1 = search("GetStockObject PatBlt SelectObject SetBkColor SetBkMode SetDIBits SetDIBitsToDevice SetPixel SetTextColor StretchBlt StretchDIBits", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "gdi32full") {
+        let row0 = search("BitBlt CreateCompatibleBitmap CreateCompatibleDC CreateDIBSection CreatePen CreateSolidBrush DeleteDC DeleteObject GdiFlush GetCurrentObject GetDIBits GetDeviceCaps GetObjectA GetObjectType GetObjectW GetPixel", name); if row0.len() != 0 { return row0; }
+        let row1 = search("GetStockObject PatBlt SelectObject SetBkColor SetBkMode SetDIBits SetDIBitsToDevice SetPixel SetTextColor StretchBlt StretchDIBits", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "iphlpapi") {
+        let row0 = search("CancelIPChangeNotify GetAdaptersInfo GetNetworkParams NotifyAddrChange if_nametoindex", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "kernel32") {
+        let row0 = search("AddDllDirectory AppPolicyGetThreadInitializationType EnumSystemLocalesEx GetCurrentPackageId IsValidLocaleName RemoveDllDirectory SetDefaultDllDirectories", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "secur32") {
+        let row0 = search("InitSecurityInterfaceA InitSecurityInterfaceW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "security") {
+        let row0 = search("InitSecurityInterfaceA InitSecurityInterfaceW", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "ucrtbase") {
+        if name.len() > 3 && eq(name[..3], "_o_") { return identity(ty, k, name[3..]); }
+        let alias0 = search("__std_exception_destroy=crt_zero _c_exit=crt_zero _callnewh=crt_zero _configthreadlocale=crt_zero _configure_wide_argv=crt_zero _initialize_wide_environment=crt_zero _register_thread_local_exe_atexit_callback=crt_zero _seh_filter_exe=crt_zero _set_app_type=crt_zero _set_fmode=crt_zero _set_new_mode=crt_zero", name); if alias0.len() != 0 { return alias0; }
+        let alias1 = search("_CxxThrowException=crt_abort _invalid_parameter_noinfo=crt_abort _purecall=crt_abort terminate=crt_abort", name); if alias1.len() != 0 { return alias1; }
+        let alias2 = search("_crt_atexit=crt_atexit", name); if alias2.len() != 0 { return alias2; }
+        let alias3 = search("_cexit=crt_cexit", name); if alias3.len() != 0 { return alias3; }
+        let alias4 = search("__p__commode=crt_commode", name); if alias4.len() != 0 { return alias4; }
+        let alias5 = search("_get_wide_winmain_command_line=crt_winmain_args", name); if alias5.len() != 0 { return alias5; }
+        let alias6 = search("__stdio_common_vswprintf=crt_vswprintf", name); if alias6.len() != 0 { return alias6; }
+        let alias7 = search("wcsrchr=crt_wcsrchr", name); if alias7.len() != 0 { return alias7; }
+        let alias8 = search("_wtol=crt_wtol", name); if alias8.len() != 0 { return alias8; }
+        let alias9 = search("iswdigit=crt_iswdigit", name); if alias9.len() != 0 { return alias9; }
+        let alias10 = search("__std_exception_copy=crt_exception_copy", name); if alias10.len() != 0 { return alias10; }
+        let alias11 = search("__CxxFrameHandler3=crt_continue_search", name); if alias11.len() != 0 { return alias11; }
+        let alias12 = search("__current_exception=crt_current_exception __current_exception_context=crt_exception_context", name); if alias12.len() != 0 { return alias12; }
+        let row0 = search("__C_specific_handler=msvcrt_c_specific_handler ___lc_codepage_func=msvcrt_lc_codepage_func __dllonexit=msvcrt_dllonexit __iob_func=msvcrt_iob_func __mb_cur_max=MSVCRT_MB_CUR_MAX _amsg_exit=msvcrt_amsg_exit", name); if row0.len() != 0 { return row0; }
+        let row1 = search("_getcwd=msvcrt_getcwd _lock=crt_noop_1 _onexit=msvcrt_onexit _putenv=msvcrt_putenv _setjmp=crt_setjmp _stricmp=msvcrt_stricmp _ultoa=msvcrt_ultoa _unlock=crt_noop_1 _vsnprintf=msvcrt_vsnprintf", name); if row1.len() != 0 { return row1; }
+        let row2 = search("_vsnprintf_s=msvcrt_vsnprintf_s _vsnwprintf=msvcrt_vsnwprintf bsearch=msvcrt_bsearch exit=crt_exit feof=msvcrt_feof fprintf=msvcrt_fprintf fwprintf=msvcrt_fwprintf printf=msvcrt_printf putenv=msvcrt_putenv", name); if row2.len() != 0 { return row2; }
+        let row3 = search("signal=msvcrt_signal sprintf=msvcrt_sprintf strcspn=msvcrt_strcspn vfprintf=msvcrt_vfprintf vsnprintf=msvcrt_vsnprintf vsnprintf_s=msvcrt_vsnprintf_s vsprintf=msvcrt_vsprintf vsprintf_s=msvcrt_vsprintf_s", name); if row3.len() != 0 { return row3; }
+        let row4 = search("wcschr=msvcrt_wcschr", name); if row4.len() != 0 { return row4; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "user32") {
+        let row0 = search("BeginPaint EndPaint FillRect GetDC GetDCEx GetWindowDC InvalidateRect ReleaseDC UpdateWindow ValidateRect", name); if row0.len() != 0 { return row0; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "winmm") {
+        let row0 = search("waveOutClose waveOutGetDevCapsA waveOutGetDevCapsW waveOutGetNumDevs waveOutGetPosition waveOutGetVolume waveOutOpen waveOutPause waveOutPrepareHeader waveOutReset waveOutRestart waveOutSetVolume waveOutUnprepareHeader", name); if row0.len() != 0 { return row0; }
+        let row1 = search("waveOutWrite", name); if row1.len() != 0 { return row1; }
+        return ""; }
+    if ty == 5 && slice_eq_ascii_ci(k, "ws2_32") {
+        let row0 = search("FreeAddrInfoA=freeaddrinfo FreeAddrInfoW GetAddrInfoA=getaddrinfo GetAddrInfoW GetNameInfoW InetNtopA=inet_ntop InetNtopW InetPtonA=inet_pton InetPtonW WSAAccept WSAAddressToStringW WSACleanup WSACloseEvent WSAConnect", name); if row0.len() != 0 { return row0; }
+        let row1 = search("WSACreateEvent WSADuplicateSocketA WSADuplicateSocketW WSAEnumNetworkEvents WSAEventSelect WSAGetLastError WSAGetOverlappedResult WSAIoctl WSALookupServiceBeginW WSALookupServiceEnd WSALookupServiceNextW WSANSPIoctl", name); if row1.len() != 0 { return row1; }
+        let row2 = search("WSAPoll WSARecv WSARecvFrom WSAResetEvent WSASend WSASendDisconnect WSASendMsg WSASendTo WSASetEvent WSASetLastError WSASocketA WSASocketW WSAStartup WSAStringToAddressW WSAWaitForMultipleEvents __WSAFDIsSet accept bind", name); if row2.len() != 0 { return row2; }
+        let row3 = search("closesocket connect freeaddrinfo getaddrinfo gethostbyaddr gethostbyname gethostname getnameinfo getpeername getservbyname getservbyport getsockname getsockopt htonl htons inet_addr inet_ntoa inet_ntop inet_pton", name); if row3.len() != 0 { return row3; }
+        let row4 = search("ioctlsocket listen ntohl ntohs recv recvfrom select send sendto setsockopt shutdown socket", name); if row4.len() != 0 { return row4; }
+        return ""; }
+    return ""; }

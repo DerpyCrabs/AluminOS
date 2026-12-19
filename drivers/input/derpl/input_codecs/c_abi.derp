@@ -1,0 +1,66 @@
+import hid.{ IcLive, decode, absolute };
+import layout.{ IcLayout, layout, bits };
+import i2c.{ IcDescriptor, IcTouch, descriptor, command, touch };
+import events.{ IcEvent, usage };
+import ps2.{ IcKeyboard, IcMouse, feed, mouse };
+
+// All state belongs to the caller. Zero initialization also resets each device.
+@export("C")
+pub fn ic_key(inout k: IcKeyboard, set: u8, byte: u8) -> IcEvent can(LockLevel <= 2) {
+    return feed(inout k, set, byte);
+}
+
+@export("C")
+pub fn ic_mouse(inout m: IcMouse, id: u8, byte: u8, out: MutSlice[IcEvent]) -> usize {
+    return mouse(inout m, id, byte, out);
+}
+
+@export("C")
+pub fn ic_usage(u: u16) -> u16 { return usage(u); }
+
+@export("C")
+pub fn ic_8042(fadt: Slice[u8]) -> bool
+ensures(!result || fadt.len() >= 111) {
+    return fadt.len() >= 111 && fadt[8] >= 2 && (fadt[109] & 2) != 0;
+}
+
+// Bits 0..2 are keyboard, absolute and relative. Bit 3 denotes desktop readiness.
+@export("C")
+pub fn ic_capabilities(a: u8, b: u8) -> u8
+ensures((result & 7) == ((a | b) & 7))
+ensures(((result & 8) != 0) == ((result & 1) != 0 && (result & 6) != 0)) {
+    let caps = (a | b) & 7;
+    if (caps & 1) != 0 && (caps & 6) != 0 { return caps | 8; }
+    return caps;
+}
+
+// A zero length indicates an invalid descriptor.
+@export("C")
+pub fn ic_descriptor(data: Slice[u8]) -> IcDescriptor { return descriptor(data); }
+
+@export("C")
+pub fn ic_command(d: IcDescriptor, op: u8, id: u8, value: u8, out: MutSlice[u8]) -> usize {
+    return command(d, op, id, value, out);
+}
+
+// Sensel IDs 2 and 3. Set framed for a two-byte inclusive length prefix.
+@export("C")
+pub fn ic_touch(inout t: IcTouch, data: Slice[u8], framed: bool, out: MutSlice[IcEvent]) -> usize {
+    return touch(inout t, data, framed, out);
+}
+
+// Select ID zero for unnumbered devices. Up to 32 data fields and five fingers.
+@export("C")
+pub fn ic_layout(data: Slice[u8], id: u8, inout l: IcLayout) -> bool { return layout(data, id, inout l); }
+
+@export("C")
+pub fn ic_bits(data: Slice[u8], offset: u16, width: u8) -> u32 { return bits(data, offset, width); }
+
+@export("C")
+pub fn ic_absolute(v: i32, low: i32, high: i32) -> u16 { return absolute(v, low, high); }
+
+// Use one state per layout. Malformed samples leave all state unchanged.
+@export("C")
+pub fn ic_decode(inout s: IcLive, inout l: IcLayout, data: Slice[u8], out: MutSlice[IcEvent]) -> usize {
+    return decode(inout s, l, data, out);
+}

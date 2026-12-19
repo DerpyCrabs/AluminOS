@@ -1,0 +1,115 @@
+import std.alloc.vec.{ LinearVec };
+import std.core.sync.{ LinearOrderedMutex };
+import desktop.{ Desktop };
+import windows.{ Info, MESSAGE, DESKTOP };
+import geometry.{ Point };
+import queue.{ Msg, Filter };
+
+linear struct Manager { id: u64, desktop: Desktop }
+impl Manager {
+    pub fn dispose(own self) can(Alloc) {
+        let Manager { id: _, desktop } = move self;
+        (move desktop).dispose();
+    }
+}
+
+linear struct Managers { next: u64, entries: LinearVec[Manager] }
+
+impl Managers {
+    fn new() -> Managers { return Managers { next: 1, entries: LinearVec::[Manager].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Managers { next: _, entries } = move self;
+        (move entries).dispose();
+    }
+    fn find(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.entries.len() {
+            if self.entries.at[i].id == id { return Some(i); }
+        }
+        return None;
+    }
+}
+
+static MANAGERS: LinearOrderedMutex[Managers, 1] = LinearOrderedMutex::[Managers, 1].new(Managers.new());
+
+pub fn acquire() -> u64 can(Alloc, LockLevel <= 1) {
+    return MANAGERS.with::[u64](|inout m| {
+            let id = m.next;
+            if id == u64.MAX { return 0; }
+            try m.entries.push_or_dispose(Manager { id: id, desktop: Desktop.new() }) else |e| return 0;
+            m.next += 1;
+            return id;
+        });
+}
+
+pub fn release(id: u64) can(Alloc, LockLevel <= 1) {
+    MANAGERS.with::[()](|inout m| {
+            if let Some(i) = m.find(id) {
+                if let Some(entry) = m.entries.swap_remove(i) { (move entry).dispose(); }
+            }
+        });
+}
+
+pub fn access[T](id: u64, failure: T, f: inout scoped fn(inout Desktop) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return MANAGERS.with::[T](|inout m| {
+            let i = m.find(id) ?? return failure;
+            return f(inout m.entries.at[i].desktop);
+        });
+}
+
+pub fn sync_info(inout d: Desktop, info: Info) -> bool can(Alloc) {
+    let i = d.windows.index(info.hwnd) ?? return false;
+    let old = d.windows.items.at[i].info;
+    if info.pid != old.pid || info.bounds.width < 0 || info.bounds.height < 0 { return false; }
+    var w = info;
+    let link = if info.link() == DESKTOP { 0u64 } else { info.link() };
+    if !d.windows.valid(info.hwnd, link, true, false) { return false; }
+    if w.native != old.native && w.native != 0 && !d.windows.available(w.native) { return false; }
+    if !d.ensure_queue(w.pid, w.tid) { return false; }
+    let structural = w.style & 0x40000000 != 0 || link == MESSAGE;
+    w.parent = if structural { link } else { 0u64 };
+    w.owner = if structural { 0u64 } else { link };
+    w.listener = old.listener;
+    w.affinity = old.affinity;
+    d.windows.items.at[i].info = w;
+    return true;
+}
+
+pub fn pending(d: Desktop, tid: u64) -> bool {
+    for i in 0usize..d.windows.items.len() {
+        let w = d.windows.items.at[i].info;
+        if d.windows.items.at[i].children_dirty && w.shown() && (tid == 0 || w.tid == tid) { return true; }
+    }
+    for i in 0usize..d.queues.len() {
+        if (tid == 0 || d.queues.at[i].tid == tid || d.queues.at[i].tid == u64.MAX) && d.queues.at[i].pending() { return true; }
+    }
+    return false;
+}
+
+pub fn peek(inout d: Desktop, tid: u64, filter: Filter, cursor: Point, inout out: Msg) -> bool {
+    d.cursor.pos = cursor;
+    for i in 0usize..d.queues.len() {
+        let t = d.queues.at[i].tid;
+        if tid != 0 && t != tid && t != u64.MAX { continue; }
+        if d.peek(t, filter, 0, inout out) { return true; }
+    }
+    return false;
+}
+
+pub fn retire_records(inout d: Desktop, pid: u32, tid: u64) can(Alloc) {
+    if pid != 0 {
+        var i = d.windows.classes.len();
+        while i > 0 {
+            i -= 1;
+            if d.windows.classes.at[i].owner() == pid {
+                if let Some(c) = d.windows.classes.swap_remove(i) { (move c).dispose(); }
+            }
+        }
+    }
+    if tid == 0 { return; }
+    for i in 0usize..d.windows.items.len() {
+        if d.windows.items.at[i].info.tid == tid { d.windows.items.at[i].paint.clear(); }
+    }
+    if let Some(i) = d.queue(tid) {
+        if let Some(q) = d.queues.swap_remove(i) { (move q).dispose(); }
+    }
+}

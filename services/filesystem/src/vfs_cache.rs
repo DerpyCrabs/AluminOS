@@ -1,30 +1,13 @@
 #![forbid(unsafe_code)]
-//! Parallel 64-way sharded VFS dentry cache, inode metadata cache, and
-//! directory listing cache.
-//!
-//! Designed for lock-free/shared-read-lock scaling across SMP client CPUs:
-//! - `DcacheShard` caches positive and negative `(mount, parent_inode, name)`
-//!   lookups with bounded per-shard LRU capacity and generation-guarded inserts
-//!   (`put_if_gen`) so slow backend lookups racing with create/unlink/rename can
-//!   never install stale entries.
-//! - `IcacheShard` caches full inode metadata keyed by `(mount, inode)` so
-//!   hardlinks and renames share one coherent identity, with `stat_valid`
-//!   separation so directory mtime/link mutations keep traversal `uid/gid/mode`
-//!   warm until `chmod` invalidates the inode.
-//! - `DirCacheShard` caches immutable `Arc<[CachedDirEntry]>` directory
-//!   snapshots under a bounded global byte budget with deterministic LRU
-//!   eviction.
-extern crate alloc;
+//! VFS cache values, lifecycle and path lookup.
 
-use crate::page_cache::{VIRTUAL_INODE_BIT, is_virtual_inode};
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::borrow::Borrow;
-use core::cmp::Ordering as CmpOrdering;
-use core::hash::{Hash, Hasher};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::vfs_ffi as ffi;
+pub use crate::vfs_ffi::SharedCache;
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use core::{
+    cmp::Ordering as CmpOrdering,
+    hash::{Hash, Hasher},
+};
 
 /// Number of independent cache shards across dcache, icache, and dircache.
 pub const NUM_SHARDS: usize = 64;
@@ -175,51 +158,7 @@ impl EntryKind {
 /// FNV-1a 64-bit shard hash for `(mount, parent_inode, name)`.
 #[inline]
 pub fn dcache_shard_index(mount: u64, parent_inode: u32, name: &[u8]) -> usize {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    h ^= mount;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    h ^= u64::from(parent_inode);
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    for &b in name {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    ((h ^ (h >> 32)) as usize) & (NUM_SHARDS - 1)
-}
-
-/// Borrowable key view enabling zero-allocation lookups in `BTreeMap<DcacheKey, _>`.
-trait DcacheKeyRef {
-    fn mount(&self) -> u64;
-    fn parent_inode(&self) -> u32;
-    fn name(&self) -> &[u8];
-}
-
-impl PartialEq for dyn DcacheKeyRef + '_ {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.mount() == other.mount()
-            && self.parent_inode() == other.parent_inode()
-            && self.name() == other.name()
-    }
-}
-
-impl Eq for dyn DcacheKeyRef + '_ {}
-
-impl PartialOrd for dyn DcacheKeyRef + '_ {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for dyn DcacheKeyRef + '_ {
-    #[inline]
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.mount()
-            .cmp(&other.mount())
-            .then_with(|| self.parent_inode().cmp(&other.parent_inode()))
-            .then_with(|| self.name().cmp(other.name()))
-    }
+    ffi::shard(mount, parent_inode, name)
 }
 
 /// Owned dentry cache key: `(mount, parent_inode, name)`.
@@ -237,21 +176,6 @@ impl DcacheKey {
     }
 }
 
-impl DcacheKeyRef for DcacheKey {
-    #[inline]
-    fn mount(&self) -> u64 {
-        self.mount
-    }
-    #[inline]
-    fn parent_inode(&self) -> u32 {
-        self.parent_inode
-    }
-    #[inline]
-    fn name(&self) -> &[u8] {
-        self.name.as_bytes()
-    }
-}
-
 impl PartialOrd for DcacheKey {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
@@ -266,34 +190,6 @@ impl Ord for DcacheKey {
             .cmp(&other.mount)
             .then_with(|| self.parent_inode.cmp(&other.parent_inode))
             .then_with(|| self.name.as_bytes().cmp(other.name.as_bytes()))
-    }
-}
-
-impl<'a> Borrow<dyn DcacheKeyRef + 'a> for DcacheKey {
-    #[inline]
-    fn borrow(&self) -> &(dyn DcacheKeyRef + 'a) {
-        self
-    }
-}
-
-struct LookupDcacheKey<'a> {
-    mount: u64,
-    parent_inode: u32,
-    name: &'a [u8],
-}
-
-impl DcacheKeyRef for LookupDcacheKey<'_> {
-    #[inline]
-    fn mount(&self) -> u64 {
-        self.mount
-    }
-    #[inline]
-    fn parent_inode(&self) -> u32 {
-        self.parent_inode
-    }
-    #[inline]
-    fn name(&self) -> &[u8] {
-        self.name
     }
 }
 
@@ -322,270 +218,12 @@ pub enum DcacheValue {
     FollowedNegative { ns_gen: u64, uid: u32, gid: u32 },
 }
 
-impl DcacheValue {
-    #[inline]
-    const fn is_authoritative(self) -> bool {
-        matches!(self, Self::Positive { .. } | Self::Negative)
-    }
-}
-
 /// Result of querying a single `(mount, parent_inode, name)` in `DcacheShard`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DcacheLookup {
     HitPositive { inode: u32, kind: EntryKind },
     HitNegative,
     Miss,
-}
-
-struct DcacheSlot {
-    value: DcacheValue,
-    lru_tick: AtomicU64,
-}
-
-/// One shard of the 64-way dentry cache.
-///
-/// Read lookups take `&self` so callers can hold a shared `RwLock::read()` across
-/// all CPUs concurrently. Hot-entry LRU updates avoid atomic writes whenever the
-/// slot is already the most recently used entry in the shard.
-pub struct DcacheShard {
-    entries: BTreeMap<DcacheKey, DcacheSlot>,
-    clock: AtomicU64,
-    capacity: usize,
-}
-
-impl Default for DcacheShard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DcacheShard {
-    pub const fn new() -> Self {
-        Self::with_capacity(DEFAULT_DCACHE_SHARD_CAP)
-    }
-
-    pub const fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            clock: AtomicU64::new(0),
-            capacity,
-        }
-    }
-
-    #[inline]
-    fn touch(&self, slot: &DcacheSlot) {
-        let target = self.clock.load(Ordering::Relaxed) | 1;
-        if slot.lru_tick.load(Ordering::Relaxed) != target {
-            slot.lru_tick.store(target, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn next_write_tick(&self) -> u64 {
-        self.clock.fetch_add(2, Ordering::Relaxed).wrapping_add(2)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Look up `(mount, parent_inode, name)` under a shared read lock.
-    pub fn get(
-        &self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-        follow: bool,
-        uid: u32,
-        gid: u32,
-        current_ns_gen: u64,
-    ) -> DcacheLookup {
-        self.get_lazy_gen(mount, parent_inode, name, follow, uid, gid, || current_ns_gen).0
-    }
-
-    /// Like `get`, lazily reading `namespace_gen` only when the matched slot is
-    /// a `Followed*` symlink entry (avoiding shared `NAMESPACE_GEN` cache-line
-    /// reads on normal positive/negative hits) and returning `true` in `.1` if a
-    /// `Followed*` symlink entry was used.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_lazy_gen(
-        &self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-        follow: bool,
-        uid: u32,
-        gid: u32,
-        get_ns_gen: impl FnOnce() -> u64,
-    ) -> (DcacheLookup, bool) {
-        let key = LookupDcacheKey {
-            mount,
-            parent_inode,
-            name,
-        };
-        let Some(slot) = self.entries.get(&key as &dyn DcacheKeyRef) else {
-            return (DcacheLookup::Miss, false);
-        };
-        match slot.value {
-            DcacheValue::Positive { inode, kind } => {
-                self.touch(slot);
-                (DcacheLookup::HitPositive { inode, kind }, false)
-            }
-            DcacheValue::Negative => {
-                self.touch(slot);
-                (DcacheLookup::HitNegative, false)
-            }
-            DcacheValue::FollowedPositive {
-                inode,
-                kind,
-                ns_gen,
-                uid: e_uid,
-                gid: e_gid,
-            } => {
-                if follow && e_uid == uid && e_gid == gid && ns_gen == get_ns_gen() {
-                    self.touch(slot);
-                    (DcacheLookup::HitPositive { inode, kind }, true)
-                } else {
-                    (DcacheLookup::Miss, false)
-                }
-            }
-            DcacheValue::FollowedNegative {
-                ns_gen,
-                uid: e_uid,
-                gid: e_gid,
-            } => {
-                if follow && e_uid == uid && e_gid == gid && ns_gen == get_ns_gen() {
-                    self.touch(slot);
-                    (DcacheLookup::HitNegative, true)
-                } else {
-                    (DcacheLookup::Miss, false)
-                }
-            }
-        }
-    }
-
-    /// Inspect authoritative state of `(mount, parent_inode, name)` without touching LRU:
-    /// - `Some(Some(inode))` => authoritative positive entry with known inode
-    /// - `Some(None)` => authoritative negative entry (known absent)
-    /// - `None` => miss or non-authoritative followed entry
-    pub fn peek_authoritative(
-        &self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-    ) -> Option<Option<u32>> {
-        self.peek_authoritative_kind(mount, parent_inode, name)
-            .map(|opt| opt.map(|(ino, _)| ino))
-    }
-
-    pub fn peek_authoritative_kind(
-        &self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-    ) -> Option<Option<(u32, EntryKind)>> {
-        let key = LookupDcacheKey {
-            mount,
-            parent_inode,
-            name,
-        };
-        let slot = self.entries.get(&key as &dyn DcacheKeyRef)?;
-        match slot.value {
-            DcacheValue::Positive { inode, kind } => Some(Some((inode, kind))),
-            DcacheValue::Negative => Some(None),
-            DcacheValue::FollowedPositive { .. } | DcacheValue::FollowedNegative { .. } => None,
-        }
-    }
-
-    /// Insert or update a dentry only if `expected_gen == current_gen`.
-    /// Never downgrades an authoritative entry to a `Followed*` entry.
-    pub fn put_if_gen(
-        &mut self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-        value: DcacheValue,
-        expected_gen: u64,
-        current_gen: u64,
-    ) -> bool {
-        if expected_gen != current_gen
-            || self.capacity == 0
-            || name.is_empty()
-            || name.len() > MAX_NAME_BYTES
-            || name == b"."
-            || name == b".."
-        {
-            return false;
-        }
-        let lookup = LookupDcacheKey {
-            mount,
-            parent_inode,
-            name,
-        };
-        if let Some(existing) = self.entries.get_mut(&lookup as &dyn DcacheKeyRef) {
-            if existing.value.is_authoritative() && !value.is_authoritative() {
-                return false;
-            }
-            let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            existing.value = value;
-            existing.lru_tick.store(tick, Ordering::Relaxed);
-            return true;
-        }
-        if self.entries.len() >= self.capacity {
-            self.evict_one();
-        }
-        let Some(owned_name) = CompactName::try_from_bytes(name) else {
-            return false;
-        };
-        let tick = self.next_write_tick();
-        self.entries.insert(
-            DcacheKey {
-                mount,
-                parent_inode,
-                name: owned_name,
-            },
-            DcacheSlot {
-                value,
-                lru_tick: AtomicU64::new(tick),
-            },
-        );
-        true
-    }
-
-    fn evict_one(&mut self) -> bool {
-        let victim = self
-            .entries
-            .iter()
-            .min_by_key(|(_, slot)| slot.lru_tick.load(Ordering::Relaxed))
-            .map(|(k, _)| k.clone());
-        if let Some(key) = victim {
-            self.entries.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Remove a single dentry `(mount, parent_inode, name)`.
-    pub fn invalidate(&mut self, mount: u64, parent_inode: u32, name: &[u8]) -> bool {
-        let lookup = LookupDcacheKey {
-            mount,
-            parent_inode,
-            name,
-        };
-        self.entries.remove(&lookup as &dyn DcacheKeyRef).is_some()
-    }
-
-    /// Remove all entries belonging to `mount`.
-    pub fn invalidate_mount(&mut self, mount: u64) {
-        self.entries.retain(|k, _| k.mount != mount);
-    }
 }
 
 /// Timestamp mirror matching `aluminos_ext4::Timestamp`.
@@ -669,224 +307,6 @@ pub struct IcacheHit {
     pub stat_valid: bool,
 }
 
-struct IcacheSlot {
-    meta: CachedMetadata,
-    meta_gen: AtomicU64,
-    epoch: u64,
-    file_cache_gen: u64,
-    stat_valid: AtomicBool,
-    lru_tick: AtomicU64,
-}
-
-/// One shard of the 64-way inode metadata cache.
-pub struct IcacheShard {
-    entries: BTreeMap<VfsInodeKey, IcacheSlot>,
-    clock: AtomicU64,
-    capacity: usize,
-}
-
-impl Default for IcacheShard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl IcacheShard {
-    pub const fn new() -> Self {
-        Self::with_capacity(DEFAULT_ICACHE_SHARD_CAP)
-    }
-
-    pub const fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            clock: AtomicU64::new(0),
-            capacity,
-        }
-    }
-
-    #[inline]
-    fn touch(&self, slot: &IcacheSlot) {
-        let target = self.clock.load(Ordering::Relaxed) | 1;
-        if slot.lru_tick.load(Ordering::Relaxed) != target {
-            slot.lru_tick.store(target, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn next_write_tick(&self) -> u64 {
-        self.clock.fetch_add(2, Ordering::Relaxed).wrapping_add(2)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Look up inode metadata under a shared read lock.
-    pub fn get(&self, key: VfsInodeKey, current_epoch: u64) -> Option<IcacheHit> {
-        let slot = self.entries.get(&key)?;
-        if slot.epoch != current_epoch {
-            return None;
-        }
-        self.touch(slot);
-        Some(IcacheHit {
-            meta: slot.meta,
-            meta_gen: slot.meta_gen.load(Ordering::Acquire),
-            file_cache_gen: slot.file_cache_gen,
-            stat_valid: slot.stat_valid.load(Ordering::Acquire),
-        })
-    }
-
-    /// Insert or refresh inode metadata only if neither `namespace_gen` nor
-    /// `icache_epoch` changed while the backend query was in flight.
-    #[allow(clippy::too_many_arguments)]
-    pub fn put_if_gen(
-        &mut self,
-        key: VfsInodeKey,
-        meta: CachedMetadata,
-        file_cache_gen: u64,
-        expected_ns_gen: u64,
-        current_ns_gen: u64,
-        expected_epoch: u64,
-        current_epoch: u64,
-    ) -> bool {
-        if expected_ns_gen != current_ns_gen
-            || expected_epoch != current_epoch
-            || self.capacity == 0
-        {
-            return false;
-        }
-        let tick = self.next_write_tick();
-        if let Some(existing) = self.entries.get_mut(&key) {
-            existing.meta = meta;
-            existing.meta_gen.fetch_add(1, Ordering::Relaxed);
-            existing.epoch = current_epoch;
-            existing.file_cache_gen = file_cache_gen;
-            existing.stat_valid.store(true, Ordering::Release);
-            existing.lru_tick.store(tick, Ordering::Relaxed);
-            return true;
-        }
-        if self.entries.len() >= self.capacity {
-            self.evict_one();
-        }
-        self.entries.insert(
-            key,
-            IcacheSlot {
-                meta,
-                meta_gen: AtomicU64::new(1),
-                epoch: current_epoch,
-                file_cache_gen,
-                stat_valid: AtomicBool::new(true),
-                lru_tick: AtomicU64::new(tick),
-            },
-        );
-        true
-    }
-
-    fn evict_one(&mut self) -> bool {
-        let victim = self
-            .entries
-            .iter()
-            .min_by_key(|(_, slot)| slot.lru_tick.load(Ordering::Relaxed))
-            .map(|(&k, _)| k);
-        if let Some(key) = victim {
-            self.entries.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Completely remove an inode from this shard (chmod, unlink, truncate, etc.).
-    pub fn invalidate(&mut self, key: VfsInodeKey) -> bool {
-        self.entries.remove(&key).is_some()
-    }
-
-    /// Shared-read-lock fast path for marking a cached parent directory's stat
-    /// fields stale without taking an exclusive write lock on the shard.
-    /// Returns `Some(changed_or_present)` if handled under `&self`, or `None` if
-    /// the entry exists as a non-directory and must be removed under `&mut self`.
-    pub fn invalidate_dir_stat_shared(&self, key: VfsInodeKey) -> Option<bool> {
-        let Some(slot) = self.entries.get(&key) else {
-            return Some(false);
-        };
-        if slot.meta.kind() == Some(EntryKind::Directory) {
-            if slot.stat_valid.load(Ordering::Relaxed) {
-                slot.stat_valid.store(false, Ordering::Release);
-                slot.meta_gen.fetch_add(1, Ordering::Relaxed);
-            }
-            Some(true)
-        } else {
-            None
-        }
-    }
-
-    /// Mark a parent directory's stat fields stale (child created/removed) while
-    /// preserving its `uid/gid/mode` for intermediate path traversal.
-    pub fn invalidate_dir_stat(&mut self, key: VfsInodeKey) -> bool {
-        if let Some(slot) = self.entries.get_mut(&key) {
-            if slot.meta.kind() == Some(EntryKind::Directory) {
-                if slot.stat_valid.load(Ordering::Relaxed) {
-                    slot.stat_valid.store(false, Ordering::Release);
-                    slot.meta_gen.fetch_add(1, Ordering::Relaxed);
-                }
-                return true;
-            }
-            self.entries.remove(&key);
-            return true;
-        }
-        false
-    }
-
-    /// Update a cached inode's size in place (e.g. after write/truncate).
-    pub fn update_size(&mut self, key: VfsInodeKey, new_size: u64) -> bool {
-        if let Some(slot) = self.entries.get_mut(&key) {
-            slot.meta.size = new_size;
-            slot.meta_gen.fetch_add(1, Ordering::Relaxed);
-            let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            slot.lru_tick.store(tick, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Refresh a cached inode's committed size and `file_cache_gen` after a
-    /// clean writeback completion without bumping the global `icache_epoch`.
-    pub fn update_after_writeback(
-        &mut self,
-        key: VfsInodeKey,
-        new_size: u64,
-        new_file_cache_gen: u64,
-        current_epoch: u64,
-    ) -> bool {
-        if let Some(slot) = self.entries.get_mut(&key) {
-            if slot.epoch != current_epoch {
-                self.entries.remove(&key);
-                return false;
-            }
-            slot.meta.size = new_size;
-            slot.file_cache_gen = new_file_cache_gen;
-            slot.meta_gen.fetch_add(1, Ordering::Relaxed);
-            let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            slot.lru_tick.store(tick, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Remove all entries belonging to `mount`.
-    pub fn invalidate_mount(&mut self, mount: u64) {
-        self.entries.retain(|k, _| k.mount != mount);
-    }
-}
-
 /// Compact owned directory entry stored inside `Arc<[CachedDirEntry]>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedDirEntry {
@@ -899,235 +319,6 @@ impl CachedDirEntry {
     #[inline]
     pub fn estimated_bytes(&self) -> usize {
         core::mem::size_of::<Self>() + self.name.heap_bytes()
-    }
-}
-
-struct DirCacheSlot {
-    entries: Arc<[CachedDirEntry]>,
-    bytes: usize,
-    lru_tick: AtomicU64,
-}
-
-/// One shard of the 64-way directory listing cache.
-pub struct DirCacheShard {
-    entries: BTreeMap<VfsInodeKey, DirCacheSlot>,
-    bytes: usize,
-    clock: AtomicU64,
-}
-
-impl Default for DirCacheShard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DirCacheShard {
-    pub const fn new() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            bytes: 0,
-            clock: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
-    fn touch(&self, slot: &DirCacheSlot) {
-        let target = self.clock.load(Ordering::Relaxed) | 1;
-        if slot.lru_tick.load(Ordering::Relaxed) != target {
-            slot.lru_tick.store(target, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn next_write_tick(&self) -> u64 {
-        self.clock.fetch_add(2, Ordering::Relaxed).wrapping_add(2)
-    }
-
-    #[inline]
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Zero-copy shared directory snapshot lookup under a shared read lock.
-    pub fn get(&self, key: VfsInodeKey) -> Option<Arc<[CachedDirEntry]>> {
-        let slot = self.entries.get(&key)?;
-        self.touch(slot);
-        Some(Arc::clone(&slot.entries))
-    }
-
-    /// Estimate memory footprint of a cached directory listing slice.
-    pub fn slice_bytes(entries: &[CachedDirEntry]) -> usize {
-        let mut total = core::mem::size_of::<DirCacheSlot>() + 32;
-        for e in entries {
-            total = total.saturating_add(e.estimated_bytes());
-        }
-        total
-    }
-
-    /// Insert a directory listing snapshot if `expected_ns_gen == current_ns_gen`.
-    /// Returns the signed change in cached bytes for global budget tracking.
-    pub fn put_if_gen(
-        &mut self,
-        key: VfsInodeKey,
-        entries: Arc<[CachedDirEntry]>,
-        expected_ns_gen: u64,
-        current_ns_gen: u64,
-        max_single_bytes: usize,
-    ) -> isize {
-        if expected_ns_gen != current_ns_gen || max_single_bytes == 0 {
-            return 0;
-        }
-        let new_bytes = Self::slice_bytes(&entries);
-        if new_bytes > max_single_bytes {
-            return 0;
-        }
-        let tick = self.next_write_tick();
-        let old_bytes = self
-            .entries
-            .insert(
-                key,
-                DirCacheSlot {
-                    entries,
-                    bytes: new_bytes,
-                    lru_tick: AtomicU64::new(tick),
-                },
-            )
-            .map_or(0, |old| old.bytes);
-        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-        new_bytes as isize - old_bytes as isize
-    }
-
-    /// Invalidate a directory listing, returning freed bytes.
-    pub fn invalidate(&mut self, key: VfsInodeKey) -> usize {
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-            old.bytes
-        } else {
-            0
-        }
-    }
-
-    /// Update an already-cached directory snapshot in place by appending or
-    /// updating `entry` (keeps small/medium directories authoritatively warm
-    /// across creates instead of discarding the snapshot). Falls back to
-    /// invalidation if the snapshot exceeds 512 entries or allocation fails.
-    pub fn insert_entry(&mut self, key: VfsInodeKey, entry: CachedDirEntry) -> isize {
-        const MAX_INPLACE_ENTRIES: usize = 512;
-        let Some(slot) = self.entries.get(&key) else {
-            return 0;
-        };
-        if slot.entries.len() >= MAX_INPLACE_ENTRIES {
-            return -(self.invalidate(key) as isize);
-        }
-        let mut next = Vec::new();
-        if next.try_reserve_exact(slot.entries.len() + 1).is_err() {
-            return -(self.invalidate(key) as isize);
-        }
-        let mut replaced = false;
-        for existing in slot.entries.iter() {
-            if existing.name.as_bytes() == entry.name.as_bytes() {
-                next.push(entry.clone());
-                replaced = true;
-            } else {
-                next.push(existing.clone());
-            }
-        }
-        if !replaced {
-            next.push(entry);
-        }
-        let arc: Arc<[CachedDirEntry]> = Arc::from(next);
-        let new_bytes = Self::slice_bytes(&arc);
-        let tick = self.next_write_tick();
-        let old_bytes = self
-            .entries
-            .insert(
-                key,
-                DirCacheSlot {
-                    entries: arc,
-                    bytes: new_bytes,
-                    lru_tick: AtomicU64::new(tick),
-                },
-            )
-            .map_or(0, |old| old.bytes);
-        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-        new_bytes as isize - old_bytes as isize
-    }
-
-    /// Update an already-cached directory snapshot in place by removing `name`.
-    pub fn remove_entry(&mut self, key: VfsInodeKey, name: &[u8]) -> isize {
-        let Some(slot) = self.entries.get(&key) else {
-            return 0;
-        };
-        if !slot.entries.iter().any(|e| e.name.as_bytes() == name) {
-            return 0;
-        }
-        let mut next = Vec::new();
-        if next
-            .try_reserve_exact(slot.entries.len().saturating_sub(1))
-            .is_err()
-        {
-            return -(self.invalidate(key) as isize);
-        }
-        for existing in slot.entries.iter() {
-            if existing.name.as_bytes() != name {
-                next.push(existing.clone());
-            }
-        }
-        let arc: Arc<[CachedDirEntry]> = Arc::from(next);
-        let new_bytes = Self::slice_bytes(&arc);
-        let tick = self.next_write_tick();
-        let old_bytes = self
-            .entries
-            .insert(
-                key,
-                DirCacheSlot {
-                    entries: arc,
-                    bytes: new_bytes,
-                    lru_tick: AtomicU64::new(tick),
-                },
-            )
-            .map_or(0, |old| old.bytes);
-        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-        new_bytes as isize - old_bytes as isize
-    }
-
-    /// Evict the least recently used directory listing in this shard, returning freed bytes.
-    pub fn evict_one(&mut self) -> usize {
-        let victim = self
-            .entries
-            .iter()
-            .min_by_key(|(_, slot)| slot.lru_tick.load(Ordering::Relaxed))
-            .map(|(&k, _)| k);
-        if let Some(key) = victim {
-            self.invalidate(key)
-        } else {
-            0
-        }
-    }
-
-    /// Remove all directory listings belonging to `mount`, returning freed bytes.
-    pub fn invalidate_mount(&mut self, mount: u64) -> usize {
-        let mut removed = 0usize;
-        self.entries.retain(|k, slot| {
-            if k.mount == mount {
-                removed = removed.saturating_add(slot.bytes);
-                false
-            } else {
-                true
-            }
-        });
-        self.bytes = self.bytes.saturating_sub(removed);
-        removed
     }
 }
 
@@ -1162,11 +353,7 @@ fn validate_walk_path(path: &str, absolute: bool) -> Option<&str> {
         }
         let rest = &path[1..];
         for comp in rest.split('/') {
-            if comp.is_empty()
-                || comp.len() > MAX_NAME_BYTES
-                || comp == "."
-                || comp == ".."
-            {
+            if comp.is_empty() || comp.len() > MAX_NAME_BYTES || comp == "." || comp == ".." {
                 return None;
             }
         }
@@ -1500,9 +687,7 @@ where
         }
 
         let dir_hit = icache_lookup(VfsInodeKey::new(mount, cur_inode))?;
-        if dir_hit.meta.kind() != Some(EntryKind::Directory)
-            || !dir_hit.meta.permits(uid, gid, 1)
-        {
+        if dir_hit.meta.kind() != Some(EntryKind::Directory) || !dir_hit.meta.permits(uid, gid, 1) {
             return None;
         }
         if comp == "." {
@@ -1544,332 +729,6 @@ impl Default for VfsCacheConfig {
             icache_shard_cap: DEFAULT_ICACHE_SHARD_CAP,
             dircache_max_bytes: DEFAULT_DIRCACHE_MAX_BYTES,
         }
-    }
-}
-
-/// Standalone 64-shard VFS cache aggregating dcache, icache, and dircache.
-pub struct VfsCache {
-    dcache: [DcacheShard; NUM_SHARDS],
-    icache: [IcacheShard; NUM_SHARDS],
-    dircache: [DirCacheShard; NUM_SHARDS],
-    namespace_gen: AtomicU64,
-    icache_epoch: AtomicU64,
-    dircache_bytes: AtomicUsize,
-    dircache_max_bytes: usize,
-    dircache_evict_cursor: AtomicUsize,
-}
-
-impl Default for VfsCache {
-    fn default() -> Self {
-        Self::new(VfsCacheConfig::default())
-    }
-}
-
-impl VfsCache {
-    pub fn new(config: VfsCacheConfig) -> Self {
-        Self {
-            dcache: core::array::from_fn(|_| DcacheShard::with_capacity(config.dcache_shard_cap)),
-            icache: core::array::from_fn(|_| IcacheShard::with_capacity(config.icache_shard_cap)),
-            dircache: core::array::from_fn(|_| DirCacheShard::new()),
-            namespace_gen: AtomicU64::new(1),
-            icache_epoch: AtomicU64::new(1),
-            dircache_bytes: AtomicUsize::new(0),
-            dircache_max_bytes: config.dircache_max_bytes,
-            dircache_evict_cursor: AtomicUsize::new(0),
-        }
-    }
-
-    #[inline]
-    pub fn namespace_gen(&self) -> u64 {
-        self.namespace_gen.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn bump_namespace_gen(&self) -> u64 {
-        self.namespace_gen.fetch_add(1, Ordering::AcqRel)
-    }
-
-    #[inline]
-    pub fn icache_epoch(&self) -> u64 {
-        self.icache_epoch.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn bump_icache_epoch(&self) -> u64 {
-        self.icache_epoch.fetch_add(1, Ordering::AcqRel)
-    }
-
-    #[inline]
-    pub fn dircache_bytes(&self) -> usize {
-        self.dircache_bytes.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    fn apply_dir_delta(&self, delta: isize) {
-        if delta > 0 {
-            self.dircache_bytes
-                .fetch_add(delta as usize, Ordering::Relaxed);
-        } else if delta < 0 {
-            let sub = (-delta) as usize;
-            let _ = self
-                .dircache_bytes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(sub))
-                });
-        }
-    }
-
-    fn evict_dircache_if_needed(&mut self) {
-        let mut empty_streak = 0usize;
-        while self.dircache_bytes.load(Ordering::Relaxed) > self.dircache_max_bytes
-            && empty_streak < NUM_SHARDS
-        {
-            let idx =
-                self.dircache_evict_cursor.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
-            let freed = self.dircache[idx].evict_one();
-            if freed == 0 {
-                empty_streak += 1;
-            } else {
-                empty_streak = 0;
-                self.apply_dir_delta(-(freed as isize));
-            }
-        }
-    }
-
-    pub fn get_dentry(
-        &self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-        follow: bool,
-        uid: u32,
-        gid: u32,
-    ) -> DcacheLookup {
-        let idx = dcache_shard_index(mount, parent_inode, name);
-        self.dcache[idx].get(
-            mount,
-            parent_inode,
-            name,
-            follow,
-            uid,
-            gid,
-            self.namespace_gen(),
-        )
-    }
-
-    pub fn put_dentry_if_gen(
-        &mut self,
-        mount: u64,
-        parent_inode: u32,
-        name: &[u8],
-        value: DcacheValue,
-        expected_gen: u64,
-    ) -> bool {
-        let idx = dcache_shard_index(mount, parent_inode, name);
-        let cur_gen = self.namespace_gen();
-        self.dcache[idx].put_if_gen(mount, parent_inode, name, value, expected_gen, cur_gen)
-    }
-
-    pub fn invalidate_dentry(&mut self, mount: u64, parent_inode: u32, name: &[u8]) -> bool {
-        let idx = dcache_shard_index(mount, parent_inode, name);
-        self.dcache[idx].invalidate(mount, parent_inode, name)
-    }
-
-    pub fn get_inode(&self, mount: u64, inode: u32) -> Option<IcacheHit> {
-        let key = VfsInodeKey::new(mount, inode);
-        self.icache[key.shard_index()].get(key, self.icache_epoch())
-    }
-
-    pub fn put_inode_if_gen(
-        &mut self,
-        mount: u64,
-        meta: CachedMetadata,
-        file_cache_gen: u64,
-        expected_ns_gen: u64,
-        expected_epoch: u64,
-    ) -> bool {
-        let key = VfsInodeKey::new(mount, meta.inode);
-        let cur_ns = self.namespace_gen();
-        let cur_ep = self.icache_epoch();
-        self.icache[key.shard_index()].put_if_gen(
-            key,
-            meta,
-            file_cache_gen,
-            expected_ns_gen,
-            cur_ns,
-            expected_epoch,
-            cur_ep,
-        )
-    }
-
-    pub fn invalidate_inode(&mut self, mount: u64, inode: u32) -> bool {
-        let key = VfsInodeKey::new(mount, inode);
-        self.icache[key.shard_index()].invalidate(key)
-    }
-
-    pub fn invalidate_dir_stat(&mut self, mount: u64, inode: u32) -> bool {
-        let key = VfsInodeKey::new(mount, inode);
-        self.icache[key.shard_index()].invalidate_dir_stat(key)
-    }
-
-    pub fn update_size(&mut self, mount: u64, inode: u32, new_size: u64) -> bool {
-        let key = VfsInodeKey::new(mount, inode);
-        self.icache[key.shard_index()].update_size(key, new_size)
-    }
-
-    pub fn get_dir(&self, mount: u64, dir_inode: u32) -> Option<Arc<[CachedDirEntry]>> {
-        let key = VfsInodeKey::new(mount, dir_inode);
-        self.dircache[key.shard_index()].get(key)
-    }
-
-    pub fn put_dir_if_gen(
-        &mut self,
-        mount: u64,
-        dir_inode: u32,
-        entries: Arc<[CachedDirEntry]>,
-        expected_ns_gen: u64,
-    ) -> bool {
-        let key = VfsInodeKey::new(mount, dir_inode);
-        let cur_ns = self.namespace_gen();
-        let max_bytes = self.dircache_max_bytes;
-        let delta = self.dircache[key.shard_index()].put_if_gen(
-            key,
-            entries,
-            expected_ns_gen,
-            cur_ns,
-            max_bytes,
-        );
-        self.apply_dir_delta(delta);
-        if delta > 0 {
-            self.evict_dircache_if_needed();
-        }
-        delta != 0
-    }
-
-    pub fn invalidate_dir(&mut self, mount: u64, dir_inode: u32) -> usize {
-        let key = VfsInodeKey::new(mount, dir_inode);
-        let freed = self.dircache[key.shard_index()].invalidate(key);
-        if freed > 0 {
-            self.apply_dir_delta(-(freed as isize));
-        }
-        freed
-    }
-
-    /// Resolve a full path across shards with DAC checks.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve_path(
-        &self,
-        mount: u64,
-        start_inode: u32,
-        path: &str,
-        absolute: bool,
-        follow_links: bool,
-        uid: u32,
-        gid: u32,
-    ) -> ResolveOutcome {
-        let ns_gen = self.namespace_gen();
-        let epoch = self.icache_epoch();
-        resolve_path_with(
-            mount,
-            start_inode,
-            path,
-            absolute,
-            follow_links,
-            uid,
-            gid,
-            ns_gen,
-            |m, p, name, fol, u, g, gen_now| {
-                self.dcache[dcache_shard_index(m, p, name)].get(m, p, name, fol, u, g, gen_now)
-            },
-            |key| self.icache[key.shard_index()].get(key, epoch),
-        )
-    }
-
-    /// Targeted invalidation on create/mkdir/symlink in `parent_inode`.
-    pub fn on_create(&mut self, mount: u64, parent_inode: u32, name: &[u8], new_inode: Option<u32>) {
-        self.bump_namespace_gen();
-        self.invalidate_dentry(mount, parent_inode, name);
-        self.invalidate_dir(mount, parent_inode);
-        self.invalidate_dir_stat(mount, parent_inode);
-        if let Some(ino) = new_inode {
-            self.invalidate_inode(mount, ino);
-        }
-    }
-
-    /// Targeted invalidation on remove/unlink/rmdir in `parent_inode`.
-    pub fn on_remove(&mut self, mount: u64, parent_inode: u32, name: &[u8]) {
-        let state = self.dcache[dcache_shard_index(mount, parent_inode, name)]
-            .peek_authoritative(mount, parent_inode, name);
-        self.bump_namespace_gen();
-        self.invalidate_dentry(mount, parent_inode, name);
-        self.invalidate_dir(mount, parent_inode);
-        self.invalidate_dir_stat(mount, parent_inode);
-        match state {
-            Some(Some(child_inode)) => {
-                self.invalidate_inode(mount, child_inode);
-            }
-            Some(None) => {}
-            None => {
-                self.bump_icache_epoch();
-            }
-        }
-    }
-
-    /// Targeted invalidation on rename from `(src_parent, old_name)` to `(dst_parent, new_name)`.
-    pub fn on_rename(
-        &mut self,
-        mount: u64,
-        src_parent: u32,
-        old_name: &[u8],
-        dst_parent: u32,
-        new_name: &[u8],
-    ) {
-        let old_state = self.dcache[dcache_shard_index(mount, src_parent, old_name)]
-            .peek_authoritative(mount, src_parent, old_name);
-        let new_state = self.dcache[dcache_shard_index(mount, dst_parent, new_name)]
-            .peek_authoritative(mount, dst_parent, new_name);
-        self.bump_namespace_gen();
-        self.invalidate_dentry(mount, src_parent, old_name);
-        self.invalidate_dentry(mount, dst_parent, new_name);
-        self.invalidate_dir(mount, src_parent);
-        if dst_parent != src_parent {
-            self.invalidate_dir(mount, dst_parent);
-        }
-        self.invalidate_dir_stat(mount, src_parent);
-        if dst_parent != src_parent {
-            self.invalidate_dir_stat(mount, dst_parent);
-        }
-        match (old_state, new_state) {
-            (Some(old_opt), Some(new_opt)) => {
-                if let Some(ino) = old_opt {
-                    self.invalidate_inode(mount, ino);
-                }
-                if let Some(ino) = new_opt {
-                    self.invalidate_inode(mount, ino);
-                }
-            }
-            _ => {
-                self.bump_icache_epoch();
-            }
-        }
-    }
-
-    /// Targeted invalidation on chmod of `inode`.
-    pub fn on_chmod(&mut self, mount: u64, inode: u32) {
-        self.bump_namespace_gen();
-        self.invalidate_inode(mount, inode);
-    }
-
-    pub fn dcache_total_entries(&self) -> usize {
-        self.dcache.iter().map(|s| s.len()).sum()
-    }
-
-    pub fn icache_total_entries(&self) -> usize {
-        self.icache.iter().map(|s| s.len()).sum()
-    }
-
-    pub fn dircache_total_entries(&self) -> usize {
-        self.dircache.iter().map(|s| s.len()).sum()
     }
 }
 
@@ -1920,9 +779,7 @@ impl PendingNode {
     pub fn to_cached_metadata(&self) -> CachedMetadata {
         let (links, size, sectors) = match self.kind {
             EntryKind::Directory => (2u32.saturating_add(self.subdir_count), 4096u64, 8u64),
-            EntryKind::Regular | EntryKind::Symlink => {
-                (if self.unlinked { 0 } else { 1 }, 0, 0)
-            }
+            EntryKind::Regular | EntryKind::Symlink => (if self.unlinked { 0 } else { 1 }, 0, 0),
         };
         CachedMetadata {
             inode: self.vino,
@@ -1987,104 +844,861 @@ pub struct MaterializedCommit {
     pub kind: EntryKind,
 }
 
-/// Deferred VFS write-back namespace table holding newly created files and
-/// directories in RAM prior to background or explicit (`fsync`/complex op/shutdown)
-/// ext4 materialization.
-///
-/// Ephemeral `mkdir`/`create`/`write`/`unlink`/`rmdir` lifecycles collapse
-/// completely in RAM with zero disk/IPC traffic, while surviving nodes flush in
-/// strict topological (parent-before-child) order on the 5-second writeback timer,
-/// memory/capacity pressure, `fsync`, complex namespace operations, or clean shutdown.
-pub struct PendingNamespace {
-    nodes: BTreeMap<(u64, u32), PendingNode>,
-    children: BTreeMap<(u64, u32), BTreeMap<CompactName, u32>>,
-    redirects: BTreeMap<(u64, u32), u32>,
-    next_vino: u32,
+impl EntryKind {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Regular => ffi::REGULAR,
+            Self::Directory => ffi::DIRECTORY,
+            Self::Symlink => ffi::SYMLINK,
+        }
+    }
+
+    pub(crate) fn decode(code: u32) -> Self {
+        Self::from_ext4_file_type(code as u8).expect("invalid VFS entry kind")
+    }
 }
 
-impl Default for PendingNamespace {
-    fn default() -> Self {
-        Self::new()
+impl From<CachedTimestamp> for ffi::Timestamp {
+    fn from(t: CachedTimestamp) -> Self {
+        Self {
+            seconds: t.seconds,
+            nanoseconds: t.nanoseconds,
+        }
     }
+}
+
+impl From<ffi::Timestamp> for CachedTimestamp {
+    fn from(t: ffi::Timestamp) -> Self {
+        Self {
+            seconds: t.seconds,
+            nanoseconds: t.nanoseconds,
+        }
+    }
+}
+
+impl From<CachedMetadata> for ffi::Metadata {
+    fn from(m: CachedMetadata) -> Self {
+        Self {
+            inode: m.inode,
+            generation: m.generation,
+            mode: m.mode,
+            uid: m.uid,
+            gid: m.gid,
+            links: m.links,
+            size: m.size,
+            sectors: m.sectors,
+            accessed: m.accessed.into(),
+            modified: m.modified.into(),
+            changed: m.changed.into(),
+            created: m.created.unwrap_or_default().into(),
+            has_created: m.created.is_some(),
+        }
+    }
+}
+
+impl From<ffi::Metadata> for CachedMetadata {
+    fn from(m: ffi::Metadata) -> Self {
+        Self {
+            inode: m.inode,
+            generation: m.generation,
+            mode: m.mode,
+            uid: m.uid,
+            gid: m.gid,
+            links: m.links,
+            size: m.size,
+            sectors: m.sectors,
+            accessed: m.accessed.into(),
+            modified: m.modified.into(),
+            changed: m.changed.into(),
+            created: m.has_created.then(|| m.created.into()),
+        }
+    }
+}
+
+impl From<ffi::Hit> for IcacheHit {
+    fn from(h: ffi::Hit) -> Self {
+        Self {
+            meta: h.meta.into(),
+            meta_gen: h.meta_gen,
+            file_cache_gen: h.file_gen,
+            stat_valid: h.stat_valid,
+        }
+    }
+}
+
+impl From<DcacheValue> for ffi::Dentry {
+    fn from(v: DcacheValue) -> Self {
+        use DcacheValue::*;
+        let mut d = Self::default();
+        match v {
+            Positive { inode, kind } | FollowedPositive { inode, kind, .. } => {
+                d.status = ffi::POSITIVE;
+                d.inode = inode;
+                d.kind = kind.code();
+            }
+            Negative | FollowedNegative { .. } => d.status = ffi::NEGATIVE,
+        }
+        if let FollowedPositive {
+            ns_gen, uid, gid, ..
+        }
+        | FollowedNegative { ns_gen, uid, gid } = v
+        {
+            d.followed = true;
+            d.ns = ns_gen;
+            d.uid = uid;
+            d.gid = gid;
+        }
+        d
+    }
+}
+
+impl From<ffi::Dentry> for DcacheLookup {
+    fn from(d: ffi::Dentry) -> Self {
+        match d.status {
+            ffi::POSITIVE => Self::HitPositive {
+                inode: d.inode,
+                kind: EntryKind::decode(d.kind),
+            },
+            ffi::NEGATIVE => Self::HitNegative,
+            _ => Self::Miss,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Lookup<'a> {
+    pub mount: u64,
+    pub start: u32,
+    pub path: &'a str,
+    pub absolute: bool,
+    pub follow: bool,
+    pub uid: u32,
+    pub gid: u32,
+    pub cpu: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatCacheProof {
+    pub dir_ep: u64,
+    pub d_shard: usize,
+    pub d_seq: u64,
+    pub i_shard: usize,
+    pub i_seq: u64,
+}
+
+impl From<StatCacheProof> for ffi::Proof {
+    fn from(p: StatCacheProof) -> Self {
+        Self {
+            valid: true,
+            tree: p.dir_ep,
+            d_shard: p.d_shard,
+            d_seq: p.d_seq,
+            i_shard: p.i_shard,
+            i_seq: p.i_seq,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Prepared(ffi::Prep);
+
+#[derive(Default)]
+pub(crate) struct Mutation<'a> {
+    pub op: u32,
+    pub mount: u64,
+    pub parent: u32,
+    pub name: &'a [u8],
+    pub dst_parent: u32,
+    pub dst_name: &'a [u8],
+    pub inode: Option<u32>,
+    pub other: u32,
+    pub kind: Option<EntryKind>,
+    pub known_regular: bool,
+    pub files: [bool; 2],
+}
+
+pub struct PendingChange<'a> {
+    pub mount: u64,
+    pub parent: u32,
+    pub meta: CachedMetadata,
+    pub name: &'a [u8],
+    pub kind: EntryKind,
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub now: u64,
+    pub ts: CachedTimestamp,
+    pub open: bool,
+    pub exclusive: bool,
+}
+
+impl SharedCache {
+    fn new(config: VfsCacheConfig) -> Self {
+        Self::configured(ffi::Config {
+            dentries: config.dcache_shard_cap,
+            inodes: config.icache_shard_cap,
+            dir_bytes: config.dircache_max_bytes,
+            kernel: false,
+        })
+    }
+
+    pub fn namespace_gen(&self) -> u64 {
+        self.counter(ffi::NS)
+    }
+    pub fn icache_epoch(&self) -> u64 {
+        self.counter(ffi::IC)
+    }
+    pub fn dir_tree_epoch(&self) -> u64 {
+        self.counter(ffi::TREE)
+    }
+    pub fn writeback_seq(&self) -> u64 {
+        self.counter(ffi::WB)
+    }
+    pub fn pending_count(&self) -> usize {
+        self.counter(ffi::NODES) as usize
+    }
+
+    pub fn resolve(
+        &self,
+        q: Lookup<'_>,
+        traverse: bool,
+    ) -> (ResolveOutcome, Option<StatCacheProof>) {
+        let r = self.walk(q, traverse, false);
+        let outcome = match r.status {
+            ffi::POSITIVE => ResolveOutcome::Hit(r.hit.into()),
+            ffi::NEGATIVE => ResolveOutcome::NotFound,
+            ffi::NOT_DIRECTORY => ResolveOutcome::NotDirectory,
+            ffi::DENIED => ResolveOutcome::Denied,
+            _ => ResolveOutcome::Miss,
+        };
+        let p = r.proof;
+        (
+            outcome,
+            p.valid.then_some(StatCacheProof {
+                dir_ep: p.tree,
+                d_shard: p.d_shard,
+                d_seq: p.d_seq,
+                i_shard: p.i_shard,
+                i_seq: p.i_seq,
+            }),
+        )
+    }
+
+    pub fn resolve_parent<'a>(&self, q: Lookup<'a>) -> Option<(u32, &'a str)> {
+        let r = self.walk(q, false, true);
+        if r.status != ffi::POSITIVE {
+            return None;
+        }
+        Some((r.parent, q.path.get(r.leaf..)?))
+    }
+
+    pub fn fast_stat(&self, q: Lookup<'_>, sequences: &[u64]) -> Option<Option<CachedMetadata>> {
+        let stat = self.fast_get(q, sequences);
+        match stat.status {
+            ffi::POSITIVE => Some(Some(stat.meta.into())),
+            ffi::NEGATIVE => Some(None),
+            _ => None,
+        }
+    }
+
+    pub fn cache_stat(
+        &self,
+        q: Lookup<'_>,
+        proof: StatCacheProof,
+        meta: Option<CachedMetadata>,
+        fc_shard: usize,
+        fc_seq: u64,
+        wb: u64,
+        current_fc: u64,
+    ) -> bool {
+        self.fast_put(
+            q,
+            ffi::FastStat {
+                status: if meta.is_some() {
+                    ffi::POSITIVE
+                } else {
+                    ffi::NEGATIVE
+                },
+                meta: meta.map(Into::into).unwrap_or_default(),
+                proof: proof.into(),
+                fc_shard,
+                fc_seq,
+                wb,
+            },
+            current_fc,
+        )
+    }
+
+    pub fn get_inode(&self, mount: u64, inode: u32, cpu: usize) -> Option<IcacheHit> {
+        let h = self.iget(mount, inode, cpu);
+        h.found.then(|| h.into())
+    }
+
+    pub fn put_inode(
+        &self,
+        mount: u64,
+        meta: CachedMetadata,
+        fc: u64,
+        ns: u64,
+        epoch: u64,
+    ) -> bool {
+        self.iput(mount, meta.into(), fc, ns, epoch)
+    }
+
+    pub fn put_dentry(
+        &self,
+        mount: u64,
+        parent: u32,
+        name: &[u8],
+        value: DcacheValue,
+        ns: u64,
+    ) -> bool {
+        self.dput(mount, parent, name, value.into(), ns)
+    }
+
+    pub fn invalidate_dentry(&self, mount: u64, parent: u32, name: &[u8]) -> bool {
+        self.invalidate(ffi::DCACHE, mount, parent, name) != 0
+    }
+
+    pub fn invalidate_inode(&self, mount: u64, inode: u32) -> bool {
+        self.invalidate(ffi::ICACHE, mount, inode, &[]) != 0
+    }
+
+    pub fn invalidate_dir_stat(&self, mount: u64, inode: u32) -> bool {
+        self.update(mount, inode, ffi::STALE, 0, 0)
+    }
+
+    pub fn update_size(&self, mount: u64, inode: u32, size: u64) -> bool {
+        self.update(mount, inode, ffi::SIZE, size, 0)
+    }
+
+    pub fn writeback(&self, mount: u64, inode: u32, size: Option<u64>, fc: u64) -> bool {
+        self.update(
+            mount,
+            inode,
+            if size.is_some() {
+                ffi::WRITEBACK
+            } else {
+                ffi::DROP
+            },
+            size.unwrap_or(0),
+            fc,
+        )
+    }
+
+    pub fn get_dir(&self, mount: u64, inode: u32, cpu: usize) -> Option<Arc<[CachedDirEntry]>> {
+        Some(self.directory(mount, inode, cpu)?.entries().into())
+    }
+
+    pub fn put_dir(&self, mount: u64, inode: u32, entries: &[CachedDirEntry], ns: u64) -> isize {
+        ffi::Snapshot::new(entries).map_or(0, |s| self.publish(mount, inode, &s, ns))
+    }
+
+    pub fn invalidate_dir(&self, mount: u64, inode: u32) -> usize {
+        self.invalidate(ffi::DIRCACHE, mount, inode, &[])
+    }
+
+    pub fn prepare(
+        &self,
+        mount: u64,
+        parent: u32,
+        name: &[u8],
+        dst: Option<(u32, &[u8])>,
+    ) -> Prepared {
+        Prepared(self.prepare_raw(mount, parent, name, dst))
+    }
+
+    pub fn create(
+        &self,
+        mount: u64,
+        parent: u32,
+        name: &[u8],
+        inode: Option<u32>,
+        kind: Option<EntryKind>,
+    ) {
+        self.mutate(
+            Mutation {
+                op: ffi::CREATE,
+                mount,
+                parent,
+                name,
+                inode,
+                kind,
+                ..Default::default()
+            },
+            ffi::Prep::default(),
+        );
+    }
+
+    pub fn remove(&self, mount: u64, parent: u32, name: &[u8], inode: u32, prep: Prepared) {
+        self.mutate(
+            Mutation {
+                op: ffi::REMOVE,
+                mount,
+                parent,
+                name,
+                inode: Some(inode),
+                ..Default::default()
+            },
+            prep.0,
+        );
+    }
+
+    pub fn link(&self, mount: u64, parent: u32, name: &[u8], inode: u32, prep: Prepared) {
+        self.mutate(
+            Mutation {
+                op: ffi::LINK,
+                mount,
+                parent,
+                name,
+                inode: Some(inode),
+                ..Default::default()
+            },
+            prep.0,
+        );
+    }
+
+    pub fn rename(
+        &self,
+        mount: u64,
+        src: (u32, &[u8]),
+        dst: (u32, &[u8]),
+        inodes: [u32; 2],
+        prep: Prepared,
+        known_regular: bool,
+        files: [bool; 2],
+    ) {
+        self.mutate(
+            Mutation {
+                op: ffi::RENAME,
+                mount,
+                parent: src.0,
+                name: src.1,
+                dst_parent: dst.0,
+                dst_name: dst.1,
+                inode: Some(inodes[0]),
+                other: inodes[1],
+                known_regular,
+                files,
+                kind: None,
+            },
+            prep.0,
+        );
+    }
+
+    pub fn chmod(&self, mount: u64, inode: u32) {
+        self.mutate(
+            Mutation {
+                op: ffi::CHMOD,
+                mount,
+                inode: Some(inode),
+                ..Default::default()
+            },
+            ffi::Prep::default(),
+        );
+    }
+
+    pub fn lookup_child(&self, mount: u64, parent: u32, name: &[u8]) -> Option<(u32, EntryKind)> {
+        let d = self.pending_lookup(mount, parent, name);
+        (d.status == ffi::POSITIVE).then(|| (d.inode, EntryKind::decode(d.kind)))
+    }
+
+    pub fn get_meta(&self, mount: u64, vino: u32) -> Option<CachedMetadata> {
+        let h = self.pending_meta(mount, vino);
+        h.found.then(|| h.meta.into())
+    }
+
+    pub fn on_open(&self, mount: u64, vino: u32) -> bool {
+        self.pending_handle(mount, vino, 1)
+    }
+    pub fn on_close(&self, mount: u64, vino: u32) -> bool {
+        self.pending_handle(mount, vino, 2)
+    }
+    pub fn reap_unlinked(&self, mount: u64, vino: u32) -> bool {
+        self.pending_handle(mount, vino, 3)
+    }
+
+    pub fn try_create(
+        &self,
+        request: PendingChange<'_>,
+    ) -> Option<Result<CachedMetadata, VfsPendingError>> {
+        let c = self.change(request, false);
+        pending_result(c.error, || c.meta.into())
+    }
+
+    pub fn try_remove(
+        &self,
+        request: PendingChange<'_>,
+    ) -> Option<Result<RemovedVirtual, VfsPendingError>> {
+        let c = self.change(request, true);
+        pending_result(c.error, || RemovedVirtual {
+            vino: c.meta.inode,
+            kind: CachedMetadata::from(c.meta).kind().unwrap(),
+            discard_cache_now: c.discard,
+        })
+    }
+
+    pub fn begin_target(&self, mount: u64, vino: u32) -> MaterializeTarget {
+        let step = self.begin(mount, vino, false, 0, 0, false);
+        match step.status {
+            ffi::ALREADY => MaterializeTarget::AlreadyMaterialized(step.real),
+            ffi::WAIT => MaterializeTarget::BusyWait,
+            ffi::STEP => MaterializeTarget::Step(step.into()),
+            _ => MaterializeTarget::UnlinkedOrMissing,
+        }
+    }
+
+    pub fn begin_next(
+        &self,
+        mount: u64,
+        now: u64,
+        expiry: u64,
+        force: bool,
+    ) -> Option<MaterializeStep> {
+        let step = self.begin(mount, 0, true, now, expiry, force);
+        (step.status == ffi::STEP).then(|| step.into())
+    }
+
+    pub fn abort(&self, mount: u64, vino: u32) {
+        self.finish(mount, vino, ffi::ABORT, ffi::Metadata::default(), 0);
+    }
+
+    pub fn discard(&self, mount: u64, vino: u32) -> Option<MaterializedCommit> {
+        committed(self.finish(mount, vino, ffi::DISCARD, ffi::Metadata::default(), 0))
+    }
+
+    pub fn commit(
+        &self,
+        mount: u64,
+        vino: u32,
+        meta: CachedMetadata,
+        fc: u64,
+    ) -> Option<MaterializedCommit> {
+        committed(self.finish(mount, vino, ffi::COMMIT, meta.into(), fc))
+    }
+}
+
+fn pending_result<T>(code: u32, value: impl FnOnce() -> T) -> Option<Result<T, VfsPendingError>> {
+    use VfsPendingError::*;
+    Some(Err(match code {
+        0 => return Some(Ok(value())),
+        ffi::BACKEND => return None,
+        ffi::EXISTS => AlreadyExists,
+        ffi::MISSING => NotFound,
+        ffi::NOT_DIR => NotDirectory,
+        ffi::IS_DIR => IsDirectory,
+        ffi::NOT_EMPTY => NotEmpty,
+        ffi::ACCESS => Denied,
+        ffi::INVALID => InvalidName,
+        ffi::FULL => CapacityFull,
+        ffi::BUSY => BusyMaterializing,
+        ffi::OPEN_DIRECTORY => OpenDirectory,
+        _ => panic!("invalid VFS change result"),
+    }))
+}
+
+impl From<ffi::MaterializeStep> for MaterializeStep {
+    fn from(s: ffi::MaterializeStep) -> Self {
+        Self {
+            mount: s.mount,
+            vino: s.vino,
+            parent_real_ino: s.parent,
+            name: CompactName::from_bytes(&s.name[..s.len]),
+            kind: EntryKind::decode(s.kind),
+            mode: s.mode,
+            uid: s.uid,
+            gid: s.gid,
+            ts: s.ts.into(),
+        }
+    }
+}
+
+fn committed(s: ffi::MaterializeStep) -> Option<MaterializedCommit> {
+    (s.status == ffi::STEP).then(|| MaterializedCommit {
+        parent_ino: s.parent,
+        name: CompactName::from_bytes(&s.name[..s.len]),
+        kind: EntryKind::decode(s.kind),
+    })
+}
+
+/// Keep the caller's Arc while the native snapshot remains current.
+struct DirectoryView {
+    id: usize,
+    entries: Arc<[CachedDirEntry]>,
+}
+
+pub struct VfsCache {
+    cache: SharedCache,
+    views: BTreeMap<VfsInodeKey, DirectoryView>,
+}
+
+impl Default for VfsCache {
+    fn default() -> Self {
+        Self::new(VfsCacheConfig::default())
+    }
+}
+
+impl VfsCache {
+    pub fn new(config: VfsCacheConfig) -> Self {
+        Self {
+            cache: SharedCache::new(config),
+            views: BTreeMap::new(),
+        }
+    }
+
+    pub fn namespace_gen(&self) -> u64 {
+        self.cache.namespace_gen()
+    }
+
+    pub fn bump_namespace_gen(&self) -> u64 {
+        self.cache.bump(1)
+    }
+
+    pub fn icache_epoch(&self) -> u64 {
+        self.cache.icache_epoch()
+    }
+
+    pub fn bump_icache_epoch(&self) -> u64 {
+        self.cache.bump(2)
+    }
+
+    pub fn dircache_bytes(&self) -> usize {
+        self.cache.counter(ffi::BYTES) as usize
+    }
+
+    pub fn get_dentry(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        follow: bool,
+        uid: u32,
+        gid: u32,
+    ) -> DcacheLookup {
+        self.cache
+            .dget(mount, parent_inode, name, follow, uid, gid, false)
+            .into()
+    }
+
+    pub fn put_dentry_if_gen(
+        &mut self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        value: DcacheValue,
+        expected_gen: u64,
+    ) -> bool {
+        self.cache
+            .put_dentry(mount, parent_inode, name, value, expected_gen)
+    }
+
+    pub fn invalidate_dentry(&mut self, mount: u64, parent_inode: u32, name: &[u8]) -> bool {
+        self.cache.invalidate_dentry(mount, parent_inode, name)
+    }
+
+    pub fn get_inode(&self, mount: u64, inode: u32) -> Option<IcacheHit> {
+        self.cache.get_inode(mount, inode, 0)
+    }
+
+    pub fn put_inode_if_gen(
+        &mut self,
+        mount: u64,
+        meta: CachedMetadata,
+        file_cache_gen: u64,
+        expected_ns_gen: u64,
+        expected_epoch: u64,
+    ) -> bool {
+        self.cache
+            .put_inode(mount, meta, file_cache_gen, expected_ns_gen, expected_epoch)
+    }
+
+    pub fn invalidate_inode(&mut self, mount: u64, inode: u32) -> bool {
+        self.cache.invalidate_inode(mount, inode)
+    }
+
+    pub fn invalidate_dir_stat(&mut self, mount: u64, inode: u32) -> bool {
+        self.cache.invalidate_dir_stat(mount, inode)
+    }
+
+    pub fn update_size(&mut self, mount: u64, inode: u32, new_size: u64) -> bool {
+        self.cache.update_size(mount, inode, new_size)
+    }
+
+    pub fn get_dir(&self, mount: u64, dir_inode: u32) -> Option<Arc<[CachedDirEntry]>> {
+        let snapshot = self.cache.directory(mount, dir_inode, 0)?;
+        if let Some(view) = self.views.get(&VfsInodeKey::new(mount, dir_inode))
+            && view.id == snapshot.id()
+        {
+            return Some(view.entries.clone());
+        }
+        Some(snapshot.entries().into())
+    }
+
+    pub fn put_dir_if_gen(
+        &mut self,
+        mount: u64,
+        dir_inode: u32,
+        entries: Arc<[CachedDirEntry]>,
+        expected_ns_gen: u64,
+    ) -> bool {
+        self.publish(VfsInodeKey::new(mount, dir_inode), entries, expected_ns_gen) != 0
+    }
+
+    pub fn invalidate_dir(&mut self, mount: u64, dir_inode: u32) -> usize {
+        self.views.remove(&VfsInodeKey::new(mount, dir_inode));
+        self.cache.invalidate_dir(mount, dir_inode)
+    }
+
+    pub fn resolve_path(
+        &self,
+        mount: u64,
+        start_inode: u32,
+        path: &str,
+        absolute: bool,
+        follow_links: bool,
+        uid: u32,
+        gid: u32,
+    ) -> ResolveOutcome {
+        self.cache
+            .resolve(
+                Lookup {
+                    mount,
+                    start: start_inode,
+                    path,
+                    absolute,
+                    follow: follow_links,
+                    uid,
+                    gid,
+                    cpu: 0,
+                },
+                false,
+            )
+            .0
+    }
+
+    pub fn on_create(
+        &mut self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        new_inode: Option<u32>,
+    ) {
+        self.cache
+            .create(mount, parent_inode, name, new_inode, None);
+        self.views.remove(&VfsInodeKey::new(mount, parent_inode));
+    }
+
+    pub fn on_remove(&mut self, mount: u64, parent_inode: u32, name: &[u8]) {
+        let prep = self.cache.prepare(mount, parent_inode, name, None);
+        self.cache.remove(mount, parent_inode, name, 0, prep);
+        self.views.remove(&VfsInodeKey::new(mount, parent_inode));
+    }
+
+    pub fn on_rename(
+        &mut self,
+        mount: u64,
+        src_parent: u32,
+        old_name: &[u8],
+        dst_parent: u32,
+        new_name: &[u8],
+    ) {
+        let dst = (dst_parent, new_name);
+        let prep = self.cache.prepare(mount, src_parent, old_name, Some(dst));
+        self.cache.rename(
+            mount,
+            (src_parent, old_name),
+            dst,
+            [0; 2],
+            prep,
+            false,
+            [false; 2],
+        );
+        self.views.remove(&VfsInodeKey::new(mount, src_parent));
+        self.views.remove(&VfsInodeKey::new(mount, dst_parent));
+    }
+
+    pub fn on_chmod(&mut self, mount: u64, inode: u32) {
+        self.cache.chmod(mount, inode);
+    }
+
+    pub fn dcache_total_entries(&self) -> usize {
+        self.cache.count(ffi::DCACHE)
+    }
+
+    pub fn icache_total_entries(&self) -> usize {
+        self.cache.count(ffi::ICACHE)
+    }
+
+    pub fn dircache_total_entries(&self) -> usize {
+        self.cache.count(ffi::DIRCACHE)
+    }
+
+    fn publish(&mut self, key: VfsInodeKey, entries: Arc<[CachedDirEntry]>, ns: u64) -> isize {
+        let Some(snapshot) = ffi::Snapshot::new(&entries) else {
+            return 0;
+        };
+        let cursor = self.cache.counter(ffi::CURSOR);
+        let delta = self.cache.publish(key.mount, key.inode, &snapshot, ns);
+        let trimmed = cursor != self.cache.counter(ffi::CURSOR);
+        if trimmed {
+            // Eviction can retire views on any shard.
+            self.views.clear();
+        }
+        if (!trimmed && delta != 0)
+            || self
+                .cache
+                .directory(key.mount, key.inode, 0)
+                .is_some_and(|s| s.id() == snapshot.id())
+        {
+            self.views.insert(
+                key,
+                DirectoryView {
+                    id: snapshot.id(),
+                    entries,
+                },
+            );
+        }
+        delta
+    }
+}
+
+#[derive(Default)]
+pub struct PendingNamespace {
+    cache: Option<SharedCache>,
 }
 
 impl PendingNamespace {
+    fn cache(&mut self) -> &SharedCache {
+        self.cache
+            .get_or_insert_with(|| SharedCache::new(VfsCacheConfig::default()))
+    }
+
     pub const fn new() -> Self {
-        Self {
-            nodes: BTreeMap::new(),
-            children: BTreeMap::new(),
-            redirects: BTreeMap::new(),
-            next_vino: VIRTUAL_INODE_BIT | 1,
-        }
+        Self { cache: None }
     }
 
-    #[inline]
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.cache.as_ref().map_or(0, SharedCache::pending_count)
     }
 
-    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.len() == 0
     }
 
-    /// Returns `true` if any live (non-unlinked) virtual node exists for `mount`.
     pub fn has_linked_nodes(&self, mount: Option<u64>) -> bool {
-        self.nodes
-            .values()
-            .any(|n| !n.unlinked && mount.is_none_or(|m| n.mount == m))
+        self.oldest_created_ns(mount).is_some()
     }
 
-    /// Returns the oldest `created_ns` among live (non-unlinked) virtual nodes.
     pub fn oldest_created_ns(&self, mount: Option<u64>) -> Option<u64> {
-        self.nodes
-            .values()
-            .filter(|n| !n.unlinked && mount.is_none_or(|m| n.mount == m))
-            .map(|n| n.created_ns)
-            .min()
+        self.cache.as_ref()?.oldest_created_ns(mount)
     }
 
-    /// Follow `redirects` if `inode` is a virtual inode that has already been
-    /// materialized to a real ext4 inode.
-    #[inline]
     pub fn resolve_live_inode(&self, mount: u64, inode: u32) -> u32 {
-        if !is_virtual_inode(inode) {
-            return inode;
-        }
-        self.redirects.get(&(mount, inode)).copied().unwrap_or(inode)
+        self.cache
+            .as_ref()
+            .map_or(inode, |c| c.resolve_live_inode(mount, inode))
     }
 
-    fn alloc_vino(&mut self, mount: u64) -> u32 {
-        loop {
-            let candidate = self.next_vino;
-            let next_low = (candidate & !VIRTUAL_INODE_BIT).wrapping_add(1);
-            self.next_vino = VIRTUAL_INODE_BIT | if next_low == 0 { 1 } else { next_low };
-            if !self.nodes.contains_key(&(mount, candidate))
-                && !self.redirects.contains_key(&(mount, candidate))
-            {
-                return candidate;
-            }
-        }
-    }
-
-    fn validate_component(name: &[u8]) -> Result<CompactName, VfsPendingError> {
-        if name.is_empty()
-            || name.len() > MAX_NAME_BYTES
-            || name == b"."
-            || name == b".."
-            || name.contains(&0)
-            || name.contains(&b'/')
-        {
-            return Err(VfsPendingError::InvalidName);
-        }
-        CompactName::try_from_bytes(name).ok_or(VfsPendingError::CapacityFull)
-    }
-
-    /// Create a virtual regular file or directory under `parent_ino`.
-    /// Caller MUST have already verified that `name` does not exist on disk
-    /// (automatic when `is_virtual_inode(parent_ino)`, or via authoritative
-    /// `DIRCACHE`/`DCACHE` negative proof when `parent_ino` is real).
-    #[allow(clippy::too_many_arguments)]
     pub fn create_virtual(
         &mut self,
         mount: u64,
@@ -2099,167 +1713,61 @@ impl PendingNamespace {
         ts: CachedTimestamp,
         open_on_create: bool,
     ) -> Result<CachedMetadata, VfsPendingError> {
-        if self.nodes.len() >= MAX_PENDING_NODES {
-            return Err(VfsPendingError::CapacityFull);
-        }
-        let compact = Self::validate_component(name)?;
-        let parent_ino = self.resolve_live_inode(mount, parent_ino);
-        if parent_meta.kind() != Some(EntryKind::Directory) {
-            return Err(VfsPendingError::NotDirectory);
-        }
-        if !parent_meta.permits(uid, gid, 3) {
-            return Err(VfsPendingError::Denied);
-        }
-        if is_virtual_inode(parent_ino) {
-            let Some(pnode) = self.nodes.get(&(mount, parent_ino)) else {
-                return Err(VfsPendingError::NotFound);
-            };
-            if pnode.unlinked {
-                return Err(VfsPendingError::NotFound);
-            }
-        }
-        if self
-            .children
-            .get(&(mount, parent_ino))
-            .is_some_and(|m| m.contains_key(&compact))
-        {
-            return Err(VfsPendingError::AlreadyExists);
-        }
-
-        let sgid = (parent_meta.mode & 0o2000) != 0;
-        let effective_gid = if sgid { parent_meta.gid } else { gid };
-        let type_bits = match kind {
-            EntryKind::Regular => 0o100000u16,
-            EntryKind::Directory => 0o040000u16,
-            EntryKind::Symlink => 0o120000u16,
-        };
-        let extra_sgid = if kind == EntryKind::Directory && sgid {
-            0o2000u16
-        } else {
-            0u16
-        };
-        let mode = type_bits | (perm_bits & 0o7777) | extra_sgid;
-        let vino = self.alloc_vino(mount);
-
-        let node = PendingNode {
-            mount,
-            vino,
-            parent_ino,
-            name: compact.clone(),
-            kind,
-            mode,
-            uid,
-            gid: effective_gid,
-            created_ns: now_ns,
-            ts,
-            open_handles: if open_on_create { 1 } else { 0 },
-            unlinked: false,
-            child_count: 0,
-            subdir_count: 0,
-            materializing: false,
-        };
-        let meta = node.to_cached_metadata();
-        self.nodes.insert((mount, vino), node);
-        self.children
-            .entry((mount, parent_ino))
-            .or_default()
-            .insert(compact, vino);
-        if is_virtual_inode(parent_ino) {
-            if let Some(parent_node) = self.nodes.get_mut(&(mount, parent_ino)) {
-                parent_node.child_count = parent_node.child_count.saturating_add(1);
-                if kind == EntryKind::Directory {
-                    parent_node.subdir_count = parent_node.subdir_count.saturating_add(1);
-                }
-                parent_node.ts = ts;
-            }
-        }
-        Ok(meta)
+        self.cache()
+            .try_create(PendingChange {
+                mount,
+                parent: parent_ino,
+                meta: parent_meta,
+                name,
+                kind,
+                perm: perm_bits,
+                uid,
+                gid,
+                now: now_ns,
+                ts,
+                open: open_on_create,
+                exclusive: false,
+            })
+            .expect("standalone namespace")
     }
 
-    /// Look up a virtual child of `parent_ino` by component name.
-    pub fn lookup_child(&self, mount: u64, parent_ino: u32, name: &[u8]) -> Option<(u32, EntryKind)> {
-        let parent_ino = self.resolve_live_inode(mount, parent_ino);
-        let compact = CompactName::try_from_bytes(name)?;
-        let &vino = self.children.get(&(mount, parent_ino))?.get(&compact)?;
-        let node = self.nodes.get(&(mount, vino))?;
-        Some((vino, node.kind))
+    pub fn lookup_child(
+        &self,
+        mount: u64,
+        parent_ino: u32,
+        name: &[u8],
+    ) -> Option<(u32, EntryKind)> {
+        self.cache.as_ref()?.lookup_child(mount, parent_ino, name)
     }
 
-    /// Return synthesized metadata for a virtual inode.
     pub fn get_meta(&self, mount: u64, vino: u32) -> Option<CachedMetadata> {
-        self.nodes
-            .get(&(mount, vino))
-            .map(PendingNode::to_cached_metadata)
+        self.cache.as_ref()?.get_meta(mount, vino)
     }
 
-    /// Collect all live virtual children of `parent_ino` (real or virtual).
     pub fn list_children(&self, mount: u64, parent_ino: u32) -> Vec<CachedDirEntry> {
-        let parent_ino = self.resolve_live_inode(mount, parent_ino);
-        let Some(map) = self.children.get(&(mount, parent_ino)) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(map.len());
-        for (name, &vino) in map {
-            if let Some(node) = self.nodes.get(&(mount, vino)) {
-                out.push(CachedDirEntry {
-                    inode: vino,
-                    kind: node.kind,
-                    name: name.clone(),
-                });
-            }
-        }
-        out
+        self.cache
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.list_children(mount, parent_ino))
     }
 
-    /// Returns `true` if `parent_ino` (real or virtual) currently has any pending
-    /// virtual children.
     pub fn has_children(&self, mount: u64, parent_ino: u32) -> bool {
-        let parent_ino = self.resolve_live_inode(mount, parent_ino);
-        self.children
-            .get(&(mount, parent_ino))
-            .is_some_and(|m| !m.is_empty())
+        self.cache
+            .as_ref()
+            .is_some_and(|c| c.has_children(mount, parent_ino))
     }
 
-    /// Increment open-handle count on a virtual inode.
     pub fn on_open(&mut self, mount: u64, vino: u32) -> bool {
-        if let Some(node) = self.nodes.get_mut(&(mount, vino)) {
-            node.open_handles = node.open_handles.saturating_add(1);
-            true
-        } else {
-            false
-        }
+        self.cache().on_open(mount, vino)
     }
 
-    /// Decrement open-handle count on a virtual inode. Returns `true` when an
-    /// unlinked virtual node's final handle closed and the node was freed.
     pub fn on_close(&mut self, mount: u64, vino: u32) -> bool {
-        let Some(node) = self.nodes.get_mut(&(mount, vino)) else {
-            return false;
-        };
-        node.open_handles = node.open_handles.saturating_sub(1);
-        if node.unlinked && node.open_handles == 0 {
-            self.nodes.remove(&(mount, vino));
-            true
-        } else {
-            false
-        }
+        self.cache().on_close(mount, vino)
     }
 
-    /// Reap an unlinked virtual regular file whose final external (`file_cache`)
-    /// open handle just closed.
     pub fn reap_unlinked(&mut self, mount: u64, vino: u32) -> bool {
-        if let Some(node) = self.nodes.get(&(mount, vino)) {
-            if node.unlinked && node.open_handles == 0 {
-                self.nodes.remove(&(mount, vino));
-                return true;
-            }
-        }
-        false
+        self.cache().reap_unlinked(mount, vino)
     }
 
-    /// Unlink (`directory == false`) or rmdir (`directory == true`) a virtual
-    /// child directly in RAM.
-    #[allow(clippy::too_many_arguments)]
     pub fn remove_virtual(
         &mut self,
         mount: u64,
@@ -2271,13 +1779,19 @@ impl PendingNamespace {
         gid: u32,
         ts: CachedTimestamp,
     ) -> Result<RemovedVirtual, VfsPendingError> {
-        self.remove_virtual_ex(mount, parent_ino, parent_meta, name, directory, uid, gid, ts, false)
+        self.remove_virtual_ex(
+            mount,
+            parent_ino,
+            parent_meta,
+            name,
+            directory,
+            uid,
+            gid,
+            ts,
+            false,
+        )
     }
 
-    /// Variant of `remove_virtual` that accepts an external open-handle check
-    /// (from 64-way sharded `file_cache`) so regular-file open/close never
-    /// contends on the namespace write lock.
-    #[allow(clippy::too_many_arguments)]
     pub fn remove_virtual_ex(
         &mut self,
         mount: u64,
@@ -2290,127 +1804,36 @@ impl PendingNamespace {
         ts: CachedTimestamp,
         external_open_handles: bool,
     ) -> Result<RemovedVirtual, VfsPendingError> {
-        let compact = Self::validate_component(name)?;
-        let parent_ino = self.resolve_live_inode(mount, parent_ino);
-        if parent_meta.kind() != Some(EntryKind::Directory) {
-            return Err(VfsPendingError::NotDirectory);
-        }
-        if !parent_meta.permits(uid, gid, 3) {
-            return Err(VfsPendingError::Denied);
-        }
-        let Some(&vino) = self
-            .children
-            .get(&(mount, parent_ino))
-            .and_then(|m| m.get(&compact))
-        else {
-            return Err(VfsPendingError::NotFound);
-        };
-        let Some(child) = self.nodes.get(&(mount, vino)) else {
-            return Err(VfsPendingError::NotFound);
-        };
-        if (parent_meta.mode & 0o1000) != 0 && uid != parent_meta.uid && uid != child.uid {
-            return Err(VfsPendingError::Denied);
-        }
-        if child.materializing {
-            return Err(VfsPendingError::BusyMaterializing);
-        }
-        match (directory, child.kind) {
-            (true, EntryKind::Directory) => {
-                if child.child_count > 0 {
-                    return Err(VfsPendingError::NotEmpty);
-                }
-            }
-            (true, _) => return Err(VfsPendingError::NotDirectory),
-            (false, EntryKind::Directory) => return Err(VfsPendingError::IsDirectory),
-            (false, _) => {}
-        }
-
-        let child_kind = child.kind;
-        let retain_open = child.open_handles > 0
-            || (child_kind == EntryKind::Regular && external_open_handles);
-        if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
-            map.remove(&compact);
-            if map.is_empty() {
-                self.children.remove(&(mount, parent_ino));
-            }
-        }
-        if is_virtual_inode(parent_ino) {
-            if let Some(pnode) = self.nodes.get_mut(&(mount, parent_ino)) {
-                pnode.child_count = pnode.child_count.saturating_sub(1);
-                if child_kind == EntryKind::Directory {
-                    pnode.subdir_count = pnode.subdir_count.saturating_sub(1);
-                }
-                pnode.ts = ts;
-            }
-        }
-        if retain_open {
-            if let Some(cnode) = self.nodes.get_mut(&(mount, vino)) {
-                cnode.unlinked = true;
-            }
-            Ok(RemovedVirtual {
-                vino,
-                kind: child_kind,
-                discard_cache_now: false,
+        self.cache()
+            .try_remove(PendingChange {
+                mount,
+                parent: parent_ino,
+                meta: parent_meta,
+                name,
+                kind: if directory {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::Regular
+                },
+                perm: 0,
+                uid,
+                gid,
+                now: 0,
+                ts,
+                open: external_open_handles,
+                exclusive: false,
             })
-        } else {
-            self.nodes.remove(&(mount, vino));
-            self.children.remove(&(mount, vino));
-            Ok(RemovedVirtual {
-                vino,
-                kind: child_kind,
-                discard_cache_now: true,
-            })
-        }
+            .expect("standalone namespace")
     }
 
-    /// Claim the topmost unmaterialized ancestor of `target_vino` (whose parent
-    /// is already a real ext4 inode) for top-down materialization.
     pub fn begin_materialize_step_for_target(
         &mut self,
         mount: u64,
         target_vino: u32,
     ) -> MaterializeTarget {
-        if !is_virtual_inode(target_vino) {
-            return MaterializeTarget::AlreadyMaterialized(target_vino);
-        }
-        if let Some(&real_ino) = self.redirects.get(&(mount, target_vino)) {
-            return MaterializeTarget::AlreadyMaterialized(real_ino);
-        }
-        let mut cur = target_vino;
-        for _ in 0..=MAX_PENDING_NODES {
-            let Some(node) = self.nodes.get(&(mount, cur)) else {
-                return MaterializeTarget::UnlinkedOrMissing;
-            };
-            if node.unlinked {
-                return MaterializeTarget::UnlinkedOrMissing;
-            }
-            let parent = self.resolve_live_inode(mount, node.parent_ino);
-            if !is_virtual_inode(parent) {
-                let node_mut = self.nodes.get_mut(&(mount, cur)).unwrap();
-                node_mut.parent_ino = parent;
-                if node_mut.materializing {
-                    return MaterializeTarget::BusyWait;
-                }
-                node_mut.materializing = true;
-                return MaterializeTarget::Step(MaterializeStep {
-                    mount,
-                    vino: node_mut.vino,
-                    parent_real_ino: parent,
-                    name: node_mut.name.clone(),
-                    kind: node_mut.kind,
-                    mode: node_mut.mode,
-                    uid: node_mut.uid,
-                    gid: node_mut.gid,
-                    ts: node_mut.ts,
-                });
-            }
-            cur = parent;
-        }
-        MaterializeTarget::UnlinkedOrMissing
+        self.cache().begin_target(mount, target_vino)
     }
 
-    /// Claim the oldest eligible root pending node (whose parent is already a
-    /// real ext4 inode) for background or shutdown materialization.
     pub fn begin_next_eligible_step(
         &mut self,
         mount: u64,
@@ -2418,135 +1841,533 @@ impl PendingNamespace {
         expire_ns: u64,
         force_all: bool,
     ) -> Option<MaterializeStep> {
-        let pressure = self.nodes.len() >= (MAX_PENDING_NODES * 3) / 4;
-        let candidate = self
-            .nodes
-            .values()
-            .filter(|n| {
-                n.mount == mount
-                    && !n.unlinked
-                    && !n.materializing
-                    && !is_virtual_inode(self.resolve_live_inode(mount, n.parent_ino))
-                    && (force_all
-                        || pressure
-                        || now_ns.saturating_sub(n.created_ns) >= expire_ns)
-            })
-            .min_by_key(|n| (n.created_ns, n.vino))
-            .map(|n| n.vino)?;
-        let parent_real = self.resolve_live_inode(mount, self.nodes[&(mount, candidate)].parent_ino);
-        let node = self.nodes.get_mut(&(mount, candidate))?;
-        node.parent_ino = parent_real;
-        node.materializing = true;
-        Some(MaterializeStep {
-            mount,
-            vino: node.vino,
-            parent_real_ino: parent_real,
-            name: node.name.clone(),
-            kind: node.kind,
-            mode: node.mode,
-            uid: node.uid,
-            gid: node.gid,
-            ts: node.ts,
-        })
+        self.cache().begin_next(mount, now_ns, expire_ns, force_all)
     }
 
-    /// Release the `materializing` claim if ext4 creation failed transiently.
     pub fn abort_materializing(&mut self, mount: u64, vino: u32) {
-        if let Some(node) = self.nodes.get_mut(&(mount, vino)) {
-            node.materializing = false;
-        }
+        self.cache().abort(mount, vino);
     }
 
-    /// Permanently discard an unmaterializable virtual inode (e.g., `Unsupported`
-    /// in an ext4 htree directory) and any virtual descendants so the background
-    /// materializer never enters an infinite retry loop.
     pub fn discard_unmaterializable(
         &mut self,
         mount: u64,
         vino: u32,
     ) -> Option<MaterializedCommit> {
-        let node = self.nodes.remove(&(mount, vino))?;
-        let parent_ino = self.resolve_live_inode(mount, node.parent_ino);
-        if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
-            map.remove(&node.name);
-            if map.is_empty() {
-                self.children.remove(&(mount, parent_ino));
-            }
-        }
-        let mut stack = alloc::vec::Vec::new();
-        if let Some(sub) = self.children.remove(&(mount, vino)) {
-            for &child in sub.values() {
-                stack.push(child);
-            }
-        }
-        while let Some(child_vino) = stack.pop() {
-            self.nodes.remove(&(mount, child_vino));
-            if let Some(sub) = self.children.remove(&(mount, child_vino)) {
-                for &grandchild in sub.values() {
-                    stack.push(grandchild);
-                }
-            }
-        }
-        Some(MaterializedCommit {
-            parent_ino,
-            name: node.name,
-            kind: node.kind,
-        })
+        self.cache().discard(mount, vino)
     }
 
-    /// Finalize materialization of `vino` into on-disk `real_ino`:
-    /// removes `vino` from `nodes`, installs `vino -> real_ino` redirect, and
-    /// reparents any virtual children of `vino` directly onto `real_ino`.
     pub fn commit_materialized(
         &mut self,
         mount: u64,
         vino: u32,
         real_ino: u32,
     ) -> Option<MaterializedCommit> {
-        let node = self.nodes.remove(&(mount, vino))?;
-        let parent_ino = self.resolve_live_inode(mount, node.parent_ino);
-        if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
-            map.remove(&node.name);
-            if map.is_empty() {
-                self.children.remove(&(mount, parent_ino));
-            }
-        }
-        const MAX_REDIRECTS: usize = 4096;
-        if self.redirects.len() >= MAX_REDIRECTS && !self.redirects.contains_key(&(mount, vino)) {
-            if let Some(&oldest) = self.redirects.keys().next() {
-                self.redirects.remove(&oldest);
-            }
-        }
-        self.redirects.insert((mount, vino), real_ino);
+        committed(self.cache().finish(
+            mount,
+            vino,
+            ffi::COMMIT,
+            ffi::Metadata {
+                inode: real_ino,
+                ..Default::default()
+            },
+            0,
+        ))
+    }
+}
 
-        if let Some(subchildren) = self.children.remove(&(mount, vino)) {
-            for &child_vino in subchildren.values() {
-                if let Some(child) = self.nodes.get_mut(&(mount, child_vino)) {
-                    child.parent_ino = real_ino;
-                }
-            }
-            if !subchildren.is_empty() {
-                let target_map = self.children.entry((mount, real_ino)).or_default();
-                for (cname, cvino) in subchildren {
-                    target_map.insert(cname, cvino);
-                }
-            }
-        }
+// The standalone shard interfaces accept keys from any native shard, with
+// one capacity and caller-supplied generations across that entire key set.
+// Only those interfaces need a shared eviction order. Values live in the ABI.
+use core::sync::atomic::{AtomicU64, Ordering};
 
-        Some(MaterializedCommit {
-            parent_ino,
-            name: node.name,
-            kind: node.kind,
+struct Access<K, V> {
+    key: K,
+    view: V,
+    tick: AtomicU64,
+}
+
+struct Shard<K, V = u64> {
+    cache: Option<SharedCache>,
+    capacity: usize,
+    writes: u64,
+    order: Vec<Access<K, V>>,
+}
+
+impl<K: Eq, V> Shard<K, V> {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            cache: None,
+            capacity,
+            writes: 0,
+            order: Vec::new(),
+        }
+    }
+
+    fn cache(&mut self) -> &SharedCache {
+        self.cache.get_or_insert_with(|| {
+            SharedCache::configured(ffi::Config {
+                dentries: usize::MAX,
+                inodes: usize::MAX,
+                dir_bytes: usize::MAX,
+                kernel: false,
+            })
         })
+    }
+
+    fn touch(&self, row: &Access<K, V>) {
+        row.tick.store(self.writes | 1, Ordering::Relaxed);
+    }
+
+    fn record(&mut self, key: K, view: V) -> Option<K> {
+        self.writes = self.writes.wrapping_add(2);
+        let row = Access {
+            key,
+            view,
+            tick: AtomicU64::new(self.writes),
+        };
+        if let Some(old) = self.order.iter_mut().find(|r| r.key == row.key) {
+            *old = row;
+            return None;
+        }
+        let victim = if self.order.len() == self.capacity {
+            self.oldest()
+        } else {
+            None
+        };
+        self.order.push(row);
+        victim
+    }
+
+    fn oldest(&mut self) -> Option<K> {
+        let (i, _) = self
+            .order
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| r.tick.load(Ordering::Relaxed))?;
+        Some(self.order.remove(i).key)
+    }
+}
+
+pub struct DcacheShard(Shard<DcacheKey>);
+impl Default for DcacheShard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DcacheShard {
+    pub const fn new() -> Self {
+        Self::with_capacity(DEFAULT_DCACHE_SHARD_CAP)
+    }
+
+    pub const fn with_capacity(capacity: usize) -> Self {
+        Self(Shard::new(capacity))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        follow: bool,
+        uid: u32,
+        gid: u32,
+        current_ns_gen: u64,
+    ) -> DcacheLookup {
+        self.get_lazy_gen(mount, parent_inode, name, follow, uid, gid, || {
+            current_ns_gen
+        })
+        .0
+    }
+
+    pub fn get_lazy_gen(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        follow: bool,
+        uid: u32,
+        gid: u32,
+        get_ns_gen: impl FnOnce() -> u64,
+    ) -> (DcacheLookup, bool) {
+        let Some(cache) = &self.0.cache else {
+            return (DcacheLookup::Miss, false);
+        };
+        let hit = cache.dget(mount, parent_inode, name, follow, uid, gid, false);
+        if hit.status == 0 {
+            return (DcacheLookup::Miss, false);
+        }
+        let row = self
+            .0
+            .order
+            .iter()
+            .find(|r| {
+                r.key.mount == mount
+                    && r.key.parent_inode == parent_inode
+                    && r.key.name.as_bytes() == name
+            })
+            .unwrap();
+        if hit.followed && get_ns_gen() != row.view {
+            return (DcacheLookup::Miss, false);
+        }
+        self.0.touch(row);
+        (hit.into(), hit.followed)
+    }
+
+    pub fn peek_authoritative(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+    ) -> Option<Option<u32>> {
+        self.peek_authoritative_kind(mount, parent_inode, name)
+            .map(|opt| opt.map(|(ino, _)| ino))
+    }
+
+    pub fn peek_authoritative_kind(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+    ) -> Option<Option<(u32, EntryKind)>> {
+        match self
+            .0
+            .cache
+            .as_ref()?
+            .dget(mount, parent_inode, name, false, 0, 0, true)
+            .into()
+        {
+            DcacheLookup::HitPositive { inode, kind } => Some(Some((inode, kind))),
+            DcacheLookup::HitNegative => Some(None),
+            DcacheLookup::Miss => None,
+        }
+    }
+
+    pub fn put_if_gen(
+        &mut self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        value: DcacheValue,
+        expected_gen: u64,
+        current_gen: u64,
+    ) -> bool {
+        if expected_gen != current_gen || self.0.capacity == 0 {
+            return false;
+        }
+        let cache = self.0.cache();
+        let mut d = ffi::Dentry::from(value);
+        let generation = d.ns;
+        d.ns = cache.namespace_gen();
+        if !cache.dput(mount, parent_inode, name, d, d.ns) {
+            return false;
+        }
+        let key = DcacheKey {
+            mount,
+            parent_inode,
+            name: CompactName::from_bytes(name),
+        };
+        if let Some(old) = self.0.record(key, generation) {
+            self.0
+                .cache()
+                .invalidate_dentry(old.mount, old.parent_inode, old.name.as_bytes());
+        }
+        true
+    }
+
+    pub fn invalidate(&mut self, mount: u64, parent_inode: u32, name: &[u8]) -> bool {
+        self.0.order.retain(|r| {
+            r.key.mount != mount
+                || r.key.parent_inode != parent_inode
+                || r.key.name.as_bytes() != name
+        });
+        self.0.cache().invalidate_dentry(mount, parent_inode, name)
+    }
+
+    pub fn invalidate_mount(&mut self, mount: u64) {
+        let Some(cache) = &self.0.cache else { return };
+        // A whole-cache mount flush also expires followed names on other mounts.
+        self.0.order.retain(|r| {
+            if r.key.mount != mount {
+                return true;
+            }
+            cache.invalidate_dentry(mount, r.key.parent_inode, r.key.name.as_bytes());
+            false
+        });
+    }
+}
+
+pub struct IcacheShard(Shard<VfsInodeKey>);
+impl Default for IcacheShard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IcacheShard {
+    pub const fn new() -> Self {
+        Self::with_capacity(DEFAULT_ICACHE_SHARD_CAP)
+    }
+
+    pub const fn with_capacity(capacity: usize) -> Self {
+        Self(Shard::new(capacity))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, key: VfsInodeKey, current_epoch: u64) -> Option<IcacheHit> {
+        let row = self
+            .0
+            .order
+            .iter()
+            .find(|r| r.key == key && r.view == current_epoch)?;
+        let hit = self.0.cache.as_ref()?.get_inode(key.mount, key.inode, 0)?;
+        self.0.touch(row);
+        Some(hit)
+    }
+
+    pub fn put_if_gen(
+        &mut self,
+        key: VfsInodeKey,
+        meta: CachedMetadata,
+        file_cache_gen: u64,
+        expected_ns_gen: u64,
+        current_ns_gen: u64,
+        expected_epoch: u64,
+        current_epoch: u64,
+    ) -> bool {
+        if expected_ns_gen != current_ns_gen
+            || expected_epoch != current_epoch
+            || self.0.capacity == 0
+            || meta.inode != key.inode
+        {
+            return false;
+        }
+        let cache = self.0.cache();
+        if !cache.put_inode(
+            key.mount,
+            meta,
+            file_cache_gen,
+            cache.namespace_gen(),
+            cache.icache_epoch(),
+        ) {
+            return false;
+        }
+        if let Some(old) = self.0.record(key, current_epoch) {
+            self.0.cache().invalidate_inode(old.mount, old.inode);
+        }
+        true
+    }
+
+    pub fn invalidate(&mut self, key: VfsInodeKey) -> bool {
+        self.0.order.retain(|r| r.key != key);
+        self.0.cache().invalidate_inode(key.mount, key.inode)
+    }
+
+    pub fn invalidate_dir_stat_shared(&self, key: VfsInodeKey) -> Option<bool> {
+        let Some(cache) = &self.0.cache else {
+            return Some(false);
+        };
+        let Some(hit) = cache.get_inode(key.mount, key.inode, 0) else {
+            return Some(false);
+        };
+        (hit.meta.kind() == Some(EntryKind::Directory))
+            .then(|| cache.invalidate_dir_stat(key.mount, key.inode))
+    }
+
+    pub fn invalidate_dir_stat(&mut self, key: VfsInodeKey) -> bool {
+        self.invalidate_dir_stat_shared(key)
+            .unwrap_or_else(|| self.invalidate(key))
+    }
+
+    pub fn update_size(&mut self, key: VfsInodeKey, new_size: u64) -> bool {
+        let Some(row) = self.0.order.iter().find(|r| r.key == key) else {
+            return false;
+        };
+        self.0.touch(row);
+        self.0.cache().update_size(key.mount, key.inode, new_size)
+    }
+
+    pub fn update_after_writeback(
+        &mut self,
+        key: VfsInodeKey,
+        new_size: u64,
+        new_file_cache_gen: u64,
+        current_epoch: u64,
+    ) -> bool {
+        if self.get(key, current_epoch).is_none() {
+            self.invalidate(key);
+            return false;
+        }
+        self.0
+            .cache()
+            .writeback(key.mount, key.inode, Some(new_size), new_file_cache_gen)
+    }
+
+    pub fn invalidate_mount(&mut self, mount: u64) {
+        self.0.order.retain(|r| r.key.mount != mount);
+        self.0.cache().invalidate_mount(mount);
+    }
+}
+
+pub struct DirCacheShard(Shard<VfsInodeKey, DirectoryView>);
+impl Default for DirCacheShard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirCacheShard {
+    pub const fn new() -> Self {
+        Self(Shard::new(usize::MAX))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0
+            .cache
+            .as_ref()
+            .map_or(0, |c| c.counter(ffi::BYTES) as usize)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, key: VfsInodeKey) -> Option<Arc<[CachedDirEntry]>> {
+        let row = self.0.order.iter().find(|r| r.key == key)?;
+        let current = self.0.cache.as_ref()?.directory(key.mount, key.inode, 0)?;
+        self.0.touch(row);
+        (current.id() == row.view.id).then(|| row.view.entries.clone())
+    }
+
+    pub fn slice_bytes(entries: &[CachedDirEntry]) -> usize {
+        entries
+            .iter()
+            .fold(64usize, |n, e| n.saturating_add(e.estimated_bytes()))
+    }
+
+    pub fn put_if_gen(
+        &mut self,
+        key: VfsInodeKey,
+        entries: Arc<[CachedDirEntry]>,
+        expected_ns_gen: u64,
+        current_ns_gen: u64,
+        max_single_bytes: usize,
+    ) -> isize {
+        if expected_ns_gen != current_ns_gen || Self::slice_bytes(&entries) > max_single_bytes {
+            return 0;
+        }
+        let cache = self.0.cache();
+        let Some(snapshot) = ffi::Snapshot::new(&entries) else {
+            return 0;
+        };
+        let delta = cache.publish(key.mount, key.inode, &snapshot, cache.namespace_gen());
+        if delta != 0
+            || cache
+                .directory(key.mount, key.inode, 0)
+                .is_some_and(|s| s.id() == snapshot.id())
+        {
+            self.0.record(
+                key,
+                DirectoryView {
+                    id: snapshot.id(),
+                    entries,
+                },
+            );
+        }
+        delta
+    }
+
+    pub fn invalidate(&mut self, key: VfsInodeKey) -> usize {
+        self.0.order.retain(|r| r.key != key);
+        self.0.cache().invalidate_dir(key.mount, key.inode)
+    }
+
+    pub fn insert_entry(&mut self, key: VfsInodeKey, entry: CachedDirEntry) -> isize {
+        self.edit(key, &entry, false)
+    }
+
+    pub fn remove_entry(&mut self, key: VfsInodeKey, name: &[u8]) -> isize {
+        self.edit(
+            key,
+            &CachedDirEntry {
+                inode: 0,
+                kind: EntryKind::Regular,
+                name: CompactName::from_bytes(name),
+            },
+            true,
+        )
+    }
+
+    pub fn evict_one(&mut self) -> usize {
+        let Some(key) = self.0.oldest() else { return 0 };
+        self.0.cache().invalidate_dir(key.mount, key.inode)
+    }
+
+    pub fn invalidate_mount(&mut self, mount: u64) -> usize {
+        let before = self.bytes();
+        self.0.order.retain(|r| r.key.mount != mount);
+        self.0.cache().invalidate_mount(mount);
+        before - self.bytes()
+    }
+
+    fn edit(&mut self, key: VfsInodeKey, entry: &CachedDirEntry, remove: bool) -> isize {
+        let cache = self.0.cache();
+        let delta = cache.edit(key.mount, key.inode, entry, remove);
+        if let Some(snapshot) = cache.directory(key.mount, key.inode, 0) {
+            if !self
+                .0
+                .order
+                .iter()
+                .any(|r| r.key == key && r.view.id == snapshot.id())
+            {
+                self.0.record(
+                    key,
+                    DirectoryView {
+                        id: snapshot.id(),
+                        entries: snapshot.entries().into(),
+                    },
+                );
+            }
+        } else {
+            self.0.order.retain(|r| r.key != key);
+        }
+        delta
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page_cache::is_virtual_inode;
     use alloc::format;
 
-    fn make_meta(inode: u32, mode: u16, uid: u32, gid: u32, size: u64, links: u32) -> CachedMetadata {
+    fn make_meta(
+        inode: u32,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        size: u64,
+        links: u32,
+    ) -> CachedMetadata {
         CachedMetadata {
             inode,
             generation: 1,
@@ -2556,9 +2377,18 @@ mod tests {
             links,
             size,
             sectors: size.div_ceil(512),
-            accessed: CachedTimestamp { seconds: 100, nanoseconds: 0 },
-            modified: CachedTimestamp { seconds: 100, nanoseconds: 0 },
-            changed: CachedTimestamp { seconds: 100, nanoseconds: 0 },
+            accessed: CachedTimestamp {
+                seconds: 100,
+                nanoseconds: 0,
+            },
+            modified: CachedTimestamp {
+                seconds: 100,
+                nanoseconds: 0,
+            },
+            changed: CachedTimestamp {
+                seconds: 100,
+                nanoseconds: 0,
+            },
             created: None,
         }
     }
@@ -2576,6 +2406,163 @@ mod tests {
     }
 
     #[test]
+    fn standalone_mount_flush_and_snapshot_refresh_are_local() {
+        let mut names = DcacheShard::new();
+        let followed = DcacheValue::FollowedNegative {
+            ns_gen: 12,
+            uid: 3,
+            gid: 4,
+        };
+        for mount in [1, 2] {
+            assert!(names.put_if_gen(mount, 2, b"x", followed, 12, 12));
+        }
+        names.invalidate_mount(1);
+        assert_eq!(names.get(1, 2, b"x", true, 3, 4, 12), DcacheLookup::Miss);
+        assert_eq!(
+            names.get(2, 2, b"x", true, 3, 4, 12),
+            DcacheLookup::HitNegative
+        );
+        assert_eq!(names.get(2, 2, b"x", true, 3, 4, 13), DcacheLookup::Miss);
+
+        let key = VfsInodeKey::new(1, 2);
+        let mut dirs = DirCacheShard::new();
+        let old: Arc<[CachedDirEntry]> = Arc::from([CachedDirEntry {
+            inode: 10,
+            name: CompactName::from_bytes(b"x"),
+            kind: EntryKind::Regular,
+        }]);
+        assert!(dirs.put_if_gen(key, old.clone(), 12, 12, 512) > 0);
+        assert!(Arc::ptr_eq(&old, &dirs.get(key).unwrap()));
+        assert_eq!(
+            dirs.insert_entry(
+                key,
+                CachedDirEntry {
+                    inode: 11,
+                    ..old[0].clone()
+                }
+            ),
+            0
+        );
+        assert_eq!(dirs.get(key).unwrap()[0].inode, 11);
+        assert_eq!(old[0].inode, 10);
+        assert!(dirs.remove_entry(key, b"x") < 0);
+        assert!(dirs.get(key).unwrap().is_empty());
+        assert_eq!(dirs.evict_one(), 64);
+        assert!(dirs.is_empty());
+    }
+
+    #[test]
+    fn shared_stat_proofs_check_cpu_and_file_sequences() {
+        let c = SharedCache::kernel(32 << 20);
+        let mut file = file_meta(20, 0o644, 17, 1);
+        file.created = Some(CachedTimestamp {
+            seconds: -12,
+            nanoseconds: 345,
+        });
+        for meta in [dir_meta(2, 0o755), dir_meta(10, 0o755), file] {
+            assert!(c.put_inode(1, meta, 3, 1, 1));
+        }
+        assert!(c.put_dentry(
+            1,
+            2,
+            b"a",
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Directory
+            },
+            1
+        ));
+        assert!(c.put_dentry(
+            1,
+            10,
+            b"f",
+            DcacheValue::Positive {
+                inode: 20,
+                kind: EntryKind::Regular
+            },
+            1
+        ));
+        let q = Lookup {
+            mount: 1,
+            start: 2,
+            path: "/a/f",
+            absolute: true,
+            follow: true,
+            uid: 1000,
+            gid: 1000,
+            cpu: 7,
+        };
+        assert!(c.resolve(q, false).1.is_none());
+        let proof = c.resolve(q, false).1.unwrap();
+        assert_eq!(c.resolve_parent(q), Some((10, "f")));
+        assert!(!c.cache_stat(q, proof, Some(file), 1, 9, 1, 10));
+        assert!(c.cache_stat(q, proof, Some(file), 1, 9, 1, 9));
+        assert_eq!(c.fast_stat(Lookup { cpu: 6, ..q }, &[0, 9]), None);
+        assert_eq!(c.fast_stat(q, &[0, 9]), Some(Some(file)));
+        assert_eq!(c.fast_stat(q, &[0, 10]), None);
+        assert!(c.writeback(1, 20, Some(99), 4));
+        assert_eq!(c.writeback_seq(), 2);
+        assert!(!c.cache_stat(q, proof, Some(file), 1, 9, 1, 9));
+    }
+
+    #[test]
+    fn shared_pending_commit_merges_and_redirects() {
+        let c = SharedCache::kernel(32 << 20);
+        let root = dir_meta(2, 0o755);
+        let request = || PendingChange {
+            mount: 1,
+            parent: 2,
+            meta: root,
+            name: b"directory-with-a-long-component",
+            kind: EntryKind::Directory,
+            perm: 0o755,
+            uid: 1000,
+            gid: 1000,
+            now: 44,
+            ts: root.created.unwrap_or(root.modified),
+            open: false,
+            exclusive: true,
+        };
+        assert_eq!(c.try_create(request()), None);
+        assert!(c.put_dir(1, 2, &[], 1) > 0);
+        let virtual_dir = c.try_create(request()).unwrap().unwrap();
+        let merged = c.get_dir(1, 2, 0).unwrap();
+        assert_eq!(merged[0].inode, virtual_dir.inode);
+        assert_eq!(c.oldest_created_ns(None), Some(44));
+        let step = c.begin_next(1, 45, 99, true).unwrap();
+        assert_eq!(step.name.as_bytes(), request().name);
+        assert_eq!(c.begin_target(1, step.vino), MaterializeTarget::BusyWait);
+        let real = dir_meta(42, 0o755);
+        c.commit(1, step.vino, real, 9).unwrap();
+        assert_eq!(c.pending_count(), 0);
+        assert_eq!(c.resolve_live_inode(1, step.vino), 42);
+        assert_eq!(c.get_inode(1, 42, 0).unwrap().file_cache_gen, 9);
+        assert_eq!(c.get_dir(1, 2, 0).unwrap()[0].inode, 42);
+        assert!(c.get_dir(1, 42, 0).unwrap().is_empty());
+        assert_eq!(
+            c.try_create(request()),
+            Some(Err(VfsPendingError::AlreadyExists))
+        );
+        assert_eq!(merged[0].inode, virtual_dir.inode);
+    }
+
+    #[test]
+    fn snapshot_pages_pin_names_across_cache_teardown() {
+        let c = SharedCache::kernel(32 << 20);
+        let entries: Vec<_> = (0..70)
+            .map(|inode| CachedDirEntry {
+                inode,
+                kind: EntryKind::Regular,
+                name: CompactName::from_bytes(format!("file-{inode}").as_bytes()),
+            })
+            .collect();
+        assert!(c.put_dir(1, 2, &entries, 1) > 0);
+        let snapshot = c.directory(1, 2, 0).unwrap();
+        drop(c);
+        assert_eq!(snapshot.entries(), entries);
+    }
+
+    #[test]
     fn v1_positive_negative_dentry_and_multi_component_path_walk() {
         let mut cache = VfsCache::default();
         let ns = cache.namespace_gen();
@@ -2587,9 +2574,36 @@ mod tests {
         assert!(cache.put_inode_if_gen(1, dir_meta(20, 0o755), 0, ns, ep));
         assert!(cache.put_inode_if_gen(1, file_meta(30, 0o644, 1234, 1), 0, ns, ep));
 
-        assert!(cache.put_dentry_if_gen(1, 2, b"a", DcacheValue::Positive { inode: 10, kind: EntryKind::Directory }, ns));
-        assert!(cache.put_dentry_if_gen(1, 10, b"b", DcacheValue::Positive { inode: 20, kind: EntryKind::Directory }, ns));
-        assert!(cache.put_dentry_if_gen(1, 20, b"c", DcacheValue::Positive { inode: 30, kind: EntryKind::Regular }, ns));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            2,
+            b"a",
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Directory
+            },
+            ns
+        ));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            10,
+            b"b",
+            DcacheValue::Positive {
+                inode: 20,
+                kind: EntryKind::Directory
+            },
+            ns
+        ));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            20,
+            b"c",
+            DcacheValue::Positive {
+                inode: 30,
+                kind: EntryKind::Regular
+            },
+            ns
+        ));
         assert!(cache.put_dentry_if_gen(1, 20, b"missing.dll", DcacheValue::Negative, ns));
 
         // Positive multi-component hit.
@@ -2643,7 +2657,10 @@ mod tests {
 
         // Slow lookup's stale Negative dentry MUST be rejected!
         assert!(!cache.put_dentry_if_gen(1, 2, b"race.txt", DcacheValue::Negative, stale_ns));
-        assert_eq!(cache.get_dentry(1, 2, b"race.txt", true, 1000, 1000), DcacheLookup::Miss);
+        assert_eq!(
+            cache.get_dentry(1, 2, b"race.txt", true, 1000, 1000),
+            DcacheLookup::Miss
+        );
 
         // Stale icache fill with old namespace_gen MUST also be rejected!
         assert!(!cache.put_inode_if_gen(1, file_meta(50, 0o644, 10, 1), 0, stale_ns, stale_ep));
@@ -2665,13 +2682,19 @@ mod tests {
             1,
             2,
             b"race.txt",
-            DcacheValue::Positive { inode: 50, kind: EntryKind::Regular },
+            DcacheValue::Positive {
+                inode: 50,
+                kind: EntryKind::Regular
+            },
             fresh_ns,
         ));
         assert!(cache.put_inode_if_gen(1, file_meta(50, 0o644, 42, 1), 0, fresh_ns, fresh_ep));
         assert_eq!(
             cache.get_dentry(1, 2, b"race.txt", true, 1000, 1000),
-            DcacheLookup::HitPositive { inode: 50, kind: EntryKind::Regular }
+            DcacheLookup::HitPositive {
+                inode: 50,
+                kind: EntryKind::Regular
+            }
         );
     }
 
@@ -2688,10 +2711,46 @@ mod tests {
         assert!(cache.put_inode_if_gen(1, file_meta(100, 0o644, 5, 1), 0, ns, ep));
         assert!(cache.put_inode_if_gen(1, file_meta(101, 0o644, 7, 1), 0, ns, ep));
 
-        assert!(cache.put_dentry_if_gen(1, 2, b"dir_a", DcacheValue::Positive { inode: 10, kind: EntryKind::Directory }, ns));
-        assert!(cache.put_dentry_if_gen(1, 2, b"dir_b", DcacheValue::Positive { inode: 11, kind: EntryKind::Directory }, ns));
-        assert!(cache.put_dentry_if_gen(1, 10, b"f1", DcacheValue::Positive { inode: 100, kind: EntryKind::Regular }, ns));
-        assert!(cache.put_dentry_if_gen(1, 11, b"keep", DcacheValue::Positive { inode: 101, kind: EntryKind::Regular }, ns));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            2,
+            b"dir_a",
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Directory
+            },
+            ns
+        ));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            2,
+            b"dir_b",
+            DcacheValue::Positive {
+                inode: 11,
+                kind: EntryKind::Directory
+            },
+            ns
+        ));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            10,
+            b"f1",
+            DcacheValue::Positive {
+                inode: 100,
+                kind: EntryKind::Regular
+            },
+            ns
+        ));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            11,
+            b"keep",
+            DcacheValue::Positive {
+                inode: 101,
+                kind: EntryKind::Regular
+            },
+            ns
+        ));
         assert!(cache.put_dentry_if_gen(1, 10, b"f2", DcacheValue::Negative, ns));
 
         let dir_a_snap: Arc<[CachedDirEntry]> = Arc::from([CachedDirEntry {
@@ -2711,11 +2770,20 @@ mod tests {
         cache.on_rename(1, 10, b"f1", 10, b"f2");
 
         // dir_a entries and dircache invalidated; dir_a stat invalidated while traversal stays warm.
-        assert_eq!(cache.get_dentry(1, 10, b"f1", true, 1000, 1000), DcacheLookup::Miss);
-        assert_eq!(cache.get_dentry(1, 10, b"f2", true, 1000, 1000), DcacheLookup::Miss);
+        assert_eq!(
+            cache.get_dentry(1, 10, b"f1", true, 1000, 1000),
+            DcacheLookup::Miss
+        );
+        assert_eq!(
+            cache.get_dentry(1, 10, b"f2", true, 1000, 1000),
+            DcacheLookup::Miss
+        );
         assert!(cache.get_dir(1, 10).is_none());
         assert!(cache.get_inode(1, 100).is_none());
-        assert_eq!(cache.resolve_path(1, 2, "/dir_a", true, true, 1000, 1000), ResolveOutcome::Miss);
+        assert_eq!(
+            cache.resolve_path(1, 2, "/dir_a", true, true, 1000, 1000),
+            ResolveOutcome::Miss
+        );
 
         // Unrelated /dir_b dentry, icache, AND dircache remain 100% hot!
         assert!(cache.get_dir(1, 11).is_some());
@@ -2726,13 +2794,19 @@ mod tests {
 
         // Unlink /dir_b/keep invalidates only /dir_b/keep, inode 101, and dir_b listing.
         cache.on_remove(1, 11, b"keep");
-        assert_eq!(cache.get_dentry(1, 11, b"keep", true, 1000, 1000), DcacheLookup::Miss);
+        assert_eq!(
+            cache.get_dentry(1, 11, b"keep", true, 1000, 1000),
+            DcacheLookup::Miss
+        );
         assert!(cache.get_inode(1, 101).is_none());
         assert!(cache.get_dir(1, 11).is_none());
         // Root / and /dir_b dentry are still warm.
         assert_eq!(
             cache.get_dentry(1, 2, b"dir_b", true, 1000, 1000),
-            DcacheLookup::HitPositive { inode: 11, kind: EntryKind::Directory }
+            DcacheLookup::HitPositive {
+                inode: 11,
+                kind: EntryKind::Directory
+            }
         );
     }
 
@@ -2745,8 +2819,26 @@ mod tests {
         assert!(cache.put_inode_if_gen(1, dir_meta(2, 0o755), 0, ns, ep));
         assert!(cache.put_inode_if_gen(1, file_meta(77, 0o644, 100, 2), 0, ns, ep));
         // Two paths point to the exact same inode 77.
-        assert!(cache.put_dentry_if_gen(1, 2, b"link_a", DcacheValue::Positive { inode: 77, kind: EntryKind::Regular }, ns));
-        assert!(cache.put_dentry_if_gen(1, 2, b"link_b", DcacheValue::Positive { inode: 77, kind: EntryKind::Regular }, ns));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            2,
+            b"link_a",
+            DcacheValue::Positive {
+                inode: 77,
+                kind: EntryKind::Regular
+            },
+            ns
+        ));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            2,
+            b"link_b",
+            DcacheValue::Positive {
+                inode: 77,
+                kind: EntryKind::Regular
+            },
+            ns
+        ));
 
         // Update size via `(mount, inode)` identity.
         assert!(cache.update_size(1, 77, 4096));
@@ -2763,8 +2855,14 @@ mod tests {
 
         // Invalidating inode 77 invalidates BOTH hardlink paths simultaneously.
         assert!(cache.invalidate_inode(1, 77));
-        assert_eq!(cache.resolve_path(1, 2, "/link_a", true, true, 1000, 1000), ResolveOutcome::Miss);
-        assert_eq!(cache.resolve_path(1, 2, "/link_b", true, true, 1000, 1000), ResolveOutcome::Miss);
+        assert_eq!(
+            cache.resolve_path(1, 2, "/link_a", true, true, 1000, 1000),
+            ResolveOutcome::Miss
+        );
+        assert_eq!(
+            cache.resolve_path(1, 2, "/link_b", true, true, 1000, 1000),
+            ResolveOutcome::Miss
+        );
     }
 
     #[test]
@@ -2773,8 +2871,16 @@ mod tests {
         let ns = cache.namespace_gen();
 
         let entries: Arc<[CachedDirEntry]> = Arc::from([
-            CachedDirEntry { inode: 2, kind: EntryKind::Directory, name: CompactName::from_bytes(b".") },
-            CachedDirEntry { inode: 2, kind: EntryKind::Directory, name: CompactName::from_bytes(b"..") },
+            CachedDirEntry {
+                inode: 2,
+                kind: EntryKind::Directory,
+                name: CompactName::from_bytes(b"."),
+            },
+            CachedDirEntry {
+                inode: 2,
+                kind: EntryKind::Directory,
+                name: CompactName::from_bytes(b".."),
+            },
             CachedDirEntry {
                 inode: 42,
                 kind: EntryKind::Regular,
@@ -2789,7 +2895,10 @@ mod tests {
         assert!(Arc::ptr_eq(&snap1, &snap2));
         assert!(Arc::ptr_eq(&entries, &snap1));
         assert_eq!(snap1.len(), 3);
-        assert_eq!(snap1[2].name.as_bytes(), b"very_long_filename_exceeding_inline_cap_23.txt");
+        assert_eq!(
+            snap1[2].name.as_bytes(),
+            b"very_long_filename_exceeding_inline_cap_23.txt"
+        );
 
         // Parent mutation invalidates dircache while existing snapshots stay valid.
         cache.on_create(1, 2, b"new_child", Some(99));
@@ -2802,31 +2911,97 @@ mod tests {
     fn v6_bounded_lru_eviction_enforces_memory_caps_deterministically() {
         // Test single-shard deterministic LRU on dcache and icache directly.
         let mut dshard = DcacheShard::with_capacity(2);
-        assert!(dshard.put_if_gen(1, 2, b"a", DcacheValue::Positive { inode: 10, kind: EntryKind::Regular }, 1, 1));
-        assert!(dshard.put_if_gen(1, 2, b"b", DcacheValue::Positive { inode: 11, kind: EntryKind::Regular }, 1, 1));
+        assert!(dshard.put_if_gen(
+            1,
+            2,
+            b"a",
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Regular
+            },
+            1,
+            1
+        ));
+        assert!(dshard.put_if_gen(
+            1,
+            2,
+            b"b",
+            DcacheValue::Positive {
+                inode: 11,
+                kind: EntryKind::Regular
+            },
+            1,
+            1
+        ));
         // Touch "a" so "b" becomes LRU.
         assert_eq!(
             dshard.get(1, 2, b"a", true, 1000, 1000, 1),
-            DcacheLookup::HitPositive { inode: 10, kind: EntryKind::Regular }
+            DcacheLookup::HitPositive {
+                inode: 10,
+                kind: EntryKind::Regular
+            }
         );
         // Inserting "c" must deterministically evict "b", keeping "a" and "c".
-        assert!(dshard.put_if_gen(1, 2, b"c", DcacheValue::Positive { inode: 12, kind: EntryKind::Regular }, 1, 1));
+        assert!(dshard.put_if_gen(
+            1,
+            2,
+            b"c",
+            DcacheValue::Positive {
+                inode: 12,
+                kind: EntryKind::Regular
+            },
+            1,
+            1
+        ));
         assert_eq!(dshard.len(), 2);
-        assert_eq!(dshard.get(1, 2, b"b", true, 1000, 1000, 1), DcacheLookup::Miss);
+        assert_eq!(
+            dshard.get(1, 2, b"b", true, 1000, 1000, 1),
+            DcacheLookup::Miss
+        );
         assert_eq!(
             dshard.get(1, 2, b"a", true, 1000, 1000, 1),
-            DcacheLookup::HitPositive { inode: 10, kind: EntryKind::Regular }
+            DcacheLookup::HitPositive {
+                inode: 10,
+                kind: EntryKind::Regular
+            }
         );
         assert_eq!(
             dshard.get(1, 2, b"c", true, 1000, 1000, 1),
-            DcacheLookup::HitPositive { inode: 12, kind: EntryKind::Regular }
+            DcacheLookup::HitPositive {
+                inode: 12,
+                kind: EntryKind::Regular
+            }
         );
 
         let mut ishard = IcacheShard::with_capacity(2);
-        assert!(ishard.put_if_gen(VfsInodeKey::new(1, 1), file_meta(1, 0o644, 1, 1), 0, 1, 1, 1, 1));
-        assert!(ishard.put_if_gen(VfsInodeKey::new(1, 2), file_meta(2, 0o644, 2, 1), 0, 1, 1, 1, 1));
+        assert!(ishard.put_if_gen(
+            VfsInodeKey::new(1, 1),
+            file_meta(1, 0o644, 1, 1),
+            0,
+            1,
+            1,
+            1,
+            1
+        ));
+        assert!(ishard.put_if_gen(
+            VfsInodeKey::new(1, 2),
+            file_meta(2, 0o644, 2, 1),
+            0,
+            1,
+            1,
+            1,
+            1
+        ));
         assert!(ishard.get(VfsInodeKey::new(1, 1), 1).is_some());
-        assert!(ishard.put_if_gen(VfsInodeKey::new(1, 3), file_meta(3, 0o644, 3, 1), 0, 1, 1, 1, 1));
+        assert!(ishard.put_if_gen(
+            VfsInodeKey::new(1, 3),
+            file_meta(3, 0o644, 3, 1),
+            0,
+            1,
+            1,
+            1,
+            1
+        ));
         assert_eq!(ishard.len(), 2);
         assert!(ishard.get(VfsInodeKey::new(1, 2), 1).is_none());
         assert!(ishard.get(VfsInodeKey::new(1, 1), 1).is_some());
@@ -2878,7 +3053,10 @@ mod tests {
             1,
             2,
             b"soft",
-            DcacheValue::Positive { inode: 49, kind: EntryKind::Symlink },
+            DcacheValue::Positive {
+                inode: 49,
+                kind: EntryKind::Symlink
+            },
             ns,
         ));
 
@@ -3002,7 +3180,10 @@ mod tests {
             1,
             2,
             b"d0",
-            DcacheValue::Positive { inode: 10, kind: EntryKind::Directory },
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Directory
+            },
             ns
         ));
 
@@ -3022,8 +3203,8 @@ mod tests {
             1000,
             1000,
             ns2,
-            |m, p, n, fol, u, g, gn| cache.dcache[dcache_shard_index(m, p, n)].get(m, p, n, fol, u, g, gn),
-            |k| cache.icache[k.shard_index()].get(k, cache.icache_epoch()),
+            |m, p, n, fol, u, g, _| cache.get_dentry(m, p, n, fol, u, g),
+            |k| cache.get_inode(k.mount, k.inode),
         );
         assert!(matches!(trav, ResolveOutcome::Hit(h) if h.meta.inode == 10 && !h.stat_valid));
 
@@ -3031,7 +3212,7 @@ mod tests {
         let ep_before = cache.icache_epoch();
         let fkey = VfsInodeKey::new(1, 20);
         assert!(cache.put_inode_if_gen(1, file, 1, ns2, ep_before));
-        assert!(cache.icache[fkey.shard_index()].update_after_writeback(fkey, 512, 2, ep_before));
+        assert!(cache.cache.writeback(fkey.mount, fkey.inode, Some(512), 2));
         assert_eq!(cache.icache_epoch(), ep_before);
         let hit = cache.get_inode(1, 20).unwrap();
         assert_eq!(hit.meta.size, 512);
@@ -3041,46 +3222,139 @@ mod tests {
     #[test]
     fn pending_namespace_lifecycle_dac_unlinked_open_and_topological_materialization() {
         let mut ns = PendingNamespace::new();
-        let ts = CachedTimestamp { seconds: 1000, nanoseconds: 0 };
+        let ts = CachedTimestamp {
+            seconds: 1000,
+            nanoseconds: 0,
+        };
         let real_root = make_meta(2, 0x4000 | 0o755, 1000, 1000, 4096, 2);
         let ro_root = make_meta(3, 0x4000 | 0o555, 1000, 1000, 4096, 2);
         let sgid_sticky_root = make_meta(4, 0x4000 | 0o3777, 0, 2000, 4096, 2);
 
         // DAC: non-writable parent denies create.
         assert_eq!(
-            ns.create_virtual(1, 3, ro_root, b"nope", EntryKind::Regular, 0o644, 1000, 1000, 10, ts, false),
+            ns.create_virtual(
+                1,
+                3,
+                ro_root,
+                b"nope",
+                EntryKind::Regular,
+                0o644,
+                1000,
+                1000,
+                10,
+                ts,
+                false
+            ),
             Err(VfsPendingError::Denied)
         );
 
         // SGID + sticky bit inheritance and removal restriction.
         let sticky_child = ns
-            .create_virtual(1, 4, sgid_sticky_root, b"owned_by_1000", EntryKind::Regular, 0o644, 1000, 1000, 20, ts, false)
+            .create_virtual(
+                1,
+                4,
+                sgid_sticky_root,
+                b"owned_by_1000",
+                EntryKind::Regular,
+                0o644,
+                1000,
+                1000,
+                20,
+                ts,
+                false,
+            )
             .unwrap();
         assert_eq!(sticky_child.gid, 2000);
         assert_eq!(
-            ns.remove_virtual(1, 4, sgid_sticky_root, b"owned_by_1000", false, 1001, 1001, ts),
+            ns.remove_virtual(
+                1,
+                4,
+                sgid_sticky_root,
+                b"owned_by_1000",
+                false,
+                1001,
+                1001,
+                ts
+            ),
             Err(VfsPendingError::Denied)
         );
         let rem = ns
-            .remove_virtual(1, 4, sgid_sticky_root, b"owned_by_1000", false, 1000, 1000, ts)
+            .remove_virtual(
+                1,
+                4,
+                sgid_sticky_root,
+                b"owned_by_1000",
+                false,
+                1000,
+                1000,
+                ts,
+            )
             .unwrap();
         assert!(rem.discard_cache_now);
         assert!(ns.is_empty());
 
         // Create nested virtual dir d0 -> virtual file f0 + ephemeral open file f_open.
         let d0 = ns
-            .create_virtual(1, 2, real_root, b"d0", EntryKind::Directory, 0o755, 1000, 1000, 100, ts, false)
+            .create_virtual(
+                1,
+                2,
+                real_root,
+                b"d0",
+                EntryKind::Directory,
+                0o755,
+                1000,
+                1000,
+                100,
+                ts,
+                false,
+            )
             .unwrap();
         assert!(is_virtual_inode(d0.inode));
         assert_eq!(
-            ns.create_virtual(1, 2, real_root, b"d0", EntryKind::Directory, 0o755, 1000, 1000, 101, ts, false),
+            ns.create_virtual(
+                1,
+                2,
+                real_root,
+                b"d0",
+                EntryKind::Directory,
+                0o755,
+                1000,
+                1000,
+                101,
+                ts,
+                false
+            ),
             Err(VfsPendingError::AlreadyExists)
         );
         let f0 = ns
-            .create_virtual(1, d0.inode, d0, b"f0", EntryKind::Regular, 0o644, 1000, 1000, 200, ts, false)
+            .create_virtual(
+                1,
+                d0.inode,
+                d0,
+                b"f0",
+                EntryKind::Regular,
+                0o644,
+                1000,
+                1000,
+                200,
+                ts,
+                false,
+            )
             .unwrap();
         let f_open = ns
-            .create_virtual(1, d0.inode, d0, b"f_open", EntryKind::Regular, 0o644, 1000, 1000, 210, ts, true)
+            .create_virtual(
+                1,
+                d0.inode,
+                d0,
+                b"f_open",
+                EntryKind::Regular,
+                0o644,
+                1000,
+                1000,
+                210,
+                ts,
+                true,
+            )
             .unwrap();
 
         // Non-empty rmdir fails; unlink of directory fails; rmdir of file fails.
@@ -3109,7 +3383,8 @@ mod tests {
         assert!(ns.get_meta(1, f_open.inode).is_none());
 
         // Topological materialization of f0 must yield parent d0 first.
-        let MaterializeTarget::Step(step_d0) = ns.begin_materialize_step_for_target(1, f0.inode) else {
+        let MaterializeTarget::Step(step_d0) = ns.begin_materialize_step_for_target(1, f0.inode)
+        else {
             panic!("expected parent d0 step first");
         };
         assert_eq!(step_d0.vino, d0.inode);
@@ -3128,7 +3403,8 @@ mod tests {
         assert_eq!(ns.resolve_live_inode(1, d0.inode), 100);
 
         // Next step yields f0 directly under reparented real inode 100.
-        let MaterializeTarget::Step(step_f0) = ns.begin_materialize_step_for_target(1, f0.inode) else {
+        let MaterializeTarget::Step(step_f0) = ns.begin_materialize_step_for_target(1, f0.inode)
+        else {
             panic!("expected child f0 step next");
         };
         assert_eq!(step_f0.vino, f0.inode);
@@ -3145,9 +3421,38 @@ mod tests {
     #[test]
     fn read_hits_do_not_advance_shard_clock_while_preserving_lru() {
         let mut shard = DcacheShard::with_capacity(2);
-        assert!(shard.put_if_gen(1, 2, b"a", DcacheValue::Positive { inode: 10, kind: EntryKind::Regular }, 1, 1));
-        assert!(shard.put_if_gen(1, 2, b"b", DcacheValue::Positive { inode: 11, kind: EntryKind::Regular }, 1, 1));
-        let clock_after_inserts = shard.clock.load(Ordering::Relaxed);
+        assert!(shard.put_if_gen(
+            1,
+            2,
+            b"a",
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Regular
+            },
+            1,
+            1
+        ));
+        assert!(shard.put_if_gen(
+            1,
+            2,
+            b"b",
+            DcacheValue::Positive {
+                inode: 11,
+                kind: EntryKind::Regular
+            },
+            1,
+            1
+        ));
+        let clock_after_inserts = shard.0.writes;
+        let sequence = || {
+            shard
+                .0
+                .cache
+                .as_ref()
+                .unwrap()
+                .sequence(dcache_shard_index(1, 2, b"a"))
+        };
+        let before = sequence();
         for _ in 0..32 {
             assert!(matches!(
                 shard.get(1, 2, b"a", true, 0, 0, 1),
@@ -3155,12 +3460,29 @@ mod tests {
             ));
         }
         // Read hits must never mutate the shared shard clock counter.
-        assert_eq!(shard.clock.load(Ordering::Relaxed), clock_after_inserts);
+        assert_eq!(shard.0.writes, clock_after_inserts);
+        assert_eq!(sequence(), before);
         // Yet "a" was touched since the last insert, so inserting "c" must still evict "b".
-        assert!(shard.put_if_gen(1, 2, b"c", DcacheValue::Positive { inode: 12, kind: EntryKind::Regular }, 1, 1));
-        assert!(matches!(shard.get(1, 2, b"a", true, 0, 0, 1), DcacheLookup::HitPositive { inode: 10, .. }));
+        assert!(shard.put_if_gen(
+            1,
+            2,
+            b"c",
+            DcacheValue::Positive {
+                inode: 12,
+                kind: EntryKind::Regular
+            },
+            1,
+            1
+        ));
+        assert!(matches!(
+            shard.get(1, 2, b"a", true, 0, 0, 1),
+            DcacheLookup::HitPositive { inode: 10, .. }
+        ));
         assert_eq!(shard.get(1, 2, b"b", true, 0, 0, 1), DcacheLookup::Miss);
-        assert!(matches!(shard.get(1, 2, b"c", true, 0, 0, 1), DcacheLookup::HitPositive { inode: 12, .. }));
+        assert!(matches!(
+            shard.get(1, 2, b"c", true, 0, 0, 1),
+            DcacheLookup::HitPositive { inode: 12, .. }
+        ));
     }
 
     #[test]
@@ -3170,28 +3492,87 @@ mod tests {
         ic.put_if_gen(VfsInodeKey::new(1, 2), dir_meta(2, 0o755), 0, 1, 1, 1, 1);
         ic.put_if_gen(VfsInodeKey::new(1, 10), dir_meta(10, 0o755), 0, 1, 1, 1, 1);
         ic.put_if_gen(VfsInodeKey::new(1, 20), dir_meta(20, 0o755), 0, 1, 1, 1, 1);
-        ic.put_if_gen(VfsInodeKey::new(1, 30), file_meta(30, 0o644, 64, 1), 0, 1, 1, 1, 1);
-        dc.put_if_gen(1, 2, b"native", DcacheValue::Positive { inode: 10, kind: EntryKind::Directory }, 1, 1);
-        dc.put_if_gen(1, 10, b"work", DcacheValue::Positive { inode: 20, kind: EntryKind::Directory }, 1, 1);
-        dc.put_if_gen(1, 20, b"main.rs", DcacheValue::Positive { inode: 30, kind: EntryKind::Regular }, 1, 1);
+        ic.put_if_gen(
+            VfsInodeKey::new(1, 30),
+            file_meta(30, 0o644, 64, 1),
+            0,
+            1,
+            1,
+            1,
+            1,
+        );
+        dc.put_if_gen(
+            1,
+            2,
+            b"native",
+            DcacheValue::Positive {
+                inode: 10,
+                kind: EntryKind::Directory,
+            },
+            1,
+            1,
+        );
+        dc.put_if_gen(
+            1,
+            10,
+            b"work",
+            DcacheValue::Positive {
+                inode: 20,
+                kind: EntryKind::Directory,
+            },
+            1,
+            1,
+        );
+        dc.put_if_gen(
+            1,
+            20,
+            b"main.rs",
+            DcacheValue::Positive {
+                inode: 30,
+                kind: EntryKind::Regular,
+            },
+            1,
+            1,
+        );
 
         let full = "/native/work/main.rs";
         let mut seen = alloc::vec::Vec::new();
         let out = resolve_path_with_dir_hook(
-            1, 2, full, true, true, 1000, 1000, 1, true, false,
+            1,
+            2,
+            full,
+            true,
+            true,
+            1000,
+            1000,
+            1,
+            true,
+            false,
             |m, p, n, f, u, g, ns_gen| dc.get(m, p, n, f, u, g, ns_gen),
             |k| ic.get(k, 1),
             |plen, ino, is_last| seen.push((&full[..plen], ino, is_last)),
         );
         assert!(matches!(out, ResolveOutcome::Hit(h) if h.meta.inode == 30));
-        assert_eq!(seen, alloc::vec![("/native", 10, false), ("/native/work", 20, true)]);
+        assert_eq!(
+            seen,
+            alloc::vec![("/native", 10, false), ("/native/work", 20, true)]
+        );
 
         // Resuming from verified ancestor "/native" (inode 10) must skip icache[10].
         let mut ic_calls = alloc::vec::Vec::new();
         let mut seen2 = alloc::vec::Vec::new();
         let sub = &full["/native".len() + 1..];
         let out2 = resolve_path_with_dir_hook(
-            1, 10, sub, false, true, 1000, 1000, 1, true, true,
+            1,
+            10,
+            sub,
+            false,
+            true,
+            1000,
+            1000,
+            1,
+            true,
+            true,
             |m, p, n, f, u, g, ns_gen| dc.get(m, p, n, f, u, g, ns_gen),
             |k| {
                 ic_calls.push(k.inode);
@@ -3218,7 +3599,10 @@ mod tests {
                 1000,
                 1000,
                 10,
-                CachedTimestamp { seconds: 100, nanoseconds: 0 },
+                CachedTimestamp {
+                    seconds: 100,
+                    nanoseconds: 0,
+                },
                 true,
             )
             .expect("create virtual file");

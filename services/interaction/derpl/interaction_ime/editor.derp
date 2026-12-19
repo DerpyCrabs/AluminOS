@@ -1,0 +1,279 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ trim_unicode };
+import common.{ Reply, result, ok, fail, send, boundary, previous, next, STALE, BOUNDARY, INVALID, CAPACITY };
+import session.{ Session, Transaction, PREEDIT, COMMIT, CANCEL, INSERT, BACK, COPY, PASTE, DEAD, OTHER };
+
+pub const LEFT: u32 = 0x110006u32;
+pub const RIGHT: u32 = 0x110007u32;
+pub const HOME: u32 = 0x110008u32;
+pub const END: u32 = 0x110009u32;
+pub const DELETE: u32 = 0x11000au32;
+// Four consecutive left/right pairs for shift, control, alt and meta.
+pub const SHIFT: u32 = 0x11000bu32;
+pub const CAPS: u32 = 0x110013u32;
+pub const RESYNC: u32 = 0x110014u32;
+pub const POINTER: u32 = 0x110015u32;
+
+pub struct Seat { held: u32, caps: bool, caps_down: bool, space_down: bool }
+impl Seat {
+    pub fn new() -> Seat { return Seat { held: 0, caps: false, caps_down: false, space_down: false }; }
+    pub fn modifiers(self) -> u32 {
+        var m = if self.caps { 16u32 } else { 0u32 };
+        for i in 0u32..4u32 {
+            if (self.held & (3u32 << (2u32 * i))) != 0 { m |= 1u32 << i; }
+        }
+        return m;
+    }
+    // Update even without focus and before validating a stale editor.
+    pub fn observe(inout self, key: u32, state: u32) -> bool {
+        if key == RESYNC {
+            self.held = 0;
+            self.caps = false;
+            self.caps_down = false;
+            self.space_down = false;
+            return false;
+        }
+        if key >= SHIFT && key < CAPS {
+            let bit = 1u32 << (key - SHIFT);
+            if state == 1 { self.held &= ~bit; } else { self.held |= bit; }
+        }
+        if key == CAPS {
+            if state == 0 && !self.caps_down { self.caps = !self.caps; }
+            self.caps_down = state != 1;
+        }
+        let fresh = key == 32 && state == 0 && !self.space_down;
+        if key == 32 { self.space_down = state != 1; }
+        return fresh;
+    }
+}
+
+struct Range { start: usize, end: usize }
+pub linear struct Editor {
+    pub id: usize, pub client: usize, generation: usize,
+    text: Vec[u8], caret: usize, anchor: usize, preedit: StrBuf, captured: Range,
+}
+impl Editor {
+    pub fn new(id: usize, client: usize, s: Slice[u8]) -> Result[Editor, u32] can(Alloc) {
+        var text = Vec::[u8].new();
+        try text.extend_from_slice(s) else |e| { (move text).dispose(); return Err(CAPACITY); }
+        return Ok(Editor { id: id, client: client, generation: 0, text: move text, caret: s.len(), anchor: s.len(),
+                preedit: StrBuf.new(), captured: Range { start: 0, end: 0 } });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Editor { id: _, client: _, generation: _, text, caret: _, anchor: _, preedit, captured: _ } = move self;
+        (move text).dispose();
+        (move preedit).dispose();
+    }
+    pub fn attach(inout self, generation: usize) {
+        self.generation = generation;
+        self.preedit.clear();
+    }
+    pub fn valid(inout self, system: Session) -> bool {
+        if system.current(self.client, self.generation) { return true; }
+        self.attach(0);
+        return false;
+    }
+    fn selection(self) -> Range {
+        if self.anchor <= self.caret { return Range { start: self.anchor, end: self.caret }; }
+        return Range { start: self.caret, end: self.anchor };
+    }
+    // Document with anchor/caret, transient text with captured range,
+    // selected text with ordered bounds, or session with client and seat.
+    pub fn display(self, field: u32, mods: u32, dst: MutSlice[u8]) -> Reply {
+        if field == 3 { return result(self.generation, self.client, 0, mods); }
+        if field == 0 {
+            var r = send(dst, self.text.as_slice());
+            r.a = self.anchor;
+            r.b = self.caret;
+            return r;
+        }
+        if field == 1 {
+            if self.preedit.is_empty() { return ok(0); }
+            var r = send(dst, self.preedit.as_slice());
+            r.kind = PREEDIT;
+            r.a = self.captured.start;
+            r.b = self.captured.end;
+            return r;
+        }
+        if field == 2 {
+            let sel = self.selection();
+            var r = send(dst, self.text.as_slice()[sel.start..sel.end]);
+            r.a = sel.start;
+            r.b = sel.end;
+            return r;
+        }
+        return fail(INVALID);
+    }
+    // Move the suffix in the overlap-safe direction. The incoming bytes
+    // belong to a separate transaction, never to the document allocation.
+    fn replace(inout self, span: Range, s: Slice[u8]) -> Reply can(Alloc) {
+        let n = self.text.len();
+        if span.start > span.end || !boundary(self.text.as_slice(), span.start) || !boundary(self.text.as_slice(), span.end) {
+            return fail(BOUNDARY);
+        }
+        let removed = span.end - span.start;
+        if s.len() > removed {
+            let growth = s.len() - removed;
+            try self.text.extend_from_slice(s[..growth]) else |e| return fail(CAPACITY);
+            var i = n;
+            while i > span.end {
+                i -= 1;
+                let b = self.text.as_slice()[i];
+                self.text.as_mut_slice()[i + growth] = b;
+            }
+        } else if s.len() < removed {
+            let delta = removed - s.len();
+            for i in span.end..n {
+                let b = self.text.as_slice()[i];
+                self.text.as_mut_slice()[i - delta] = b;
+            }
+            self.text.truncate(n - delta);
+        }
+        for i in 0usize..s.len() { self.text.as_mut_slice()[span.start + i] = s[i]; }
+        self.caret = span.start + s.len();
+        self.anchor = self.caret;
+        return ok(0);
+    }
+    // Consume the batch exactly once. Reserve both writes before applying
+    // either half of a commit followed by punctuation or a new accent.
+    fn apply(inout self, own tx: Transaction) -> Reply can(Alloc) {
+        defer (move tx).dispose();
+        var growth = 0usize;
+        for i in 0usize..2 {
+            let kind = tx.kind(i);
+            let n = tx.text(i).len();
+            if kind == PREEDIT && n > self.preedit.len() {
+                let extra = n - self.preedit.len();
+                try self.preedit.reserve(extra) else |e| return fail(CAPACITY);
+            }
+            if kind == COMMIT || kind == INSERT {
+                var removed = 0usize;
+                if i == 0 || tx.kind(0) == CANCEL {
+                    let span = if kind == COMMIT && !self.preedit.is_empty() { self.captured } else { self.selection() };
+                    removed = span.end - span.start;
+                }
+                if n > removed {
+                    let extra = n - removed;
+                    if extra > usize.MAX - growth { return fail(CAPACITY); }
+                    growth += extra;
+                }
+            }
+        }
+        if growth != 0 { try self.text.reserve(growth) else |e| return fail(CAPACITY); }
+        for i in 0usize..2 {
+            let kind = tx.kind(i);
+            if kind == 0 { break; }
+            var span = self.selection();
+            let bytes = tx.text(i);
+            if kind == PREEDIT {
+                if self.preedit.is_empty() { self.captured = span; }
+                self.preedit.clear();
+                self.preedit.append(bytes);
+            } else if kind == CANCEL { self.preedit.clear(); }
+            else {
+                if kind == COMMIT && !self.preedit.is_empty() { span = self.captured; }
+                if kind == BACK && span.start == span.end { span.start = previous(self.text.as_slice(), span.start); }
+                let r = self.replace(span, bytes);
+                if r.error != 0 { return r; }
+                if kind == COMMIT { self.preedit.clear(); }
+            }
+        }
+        return ok(0);
+    }
+    fn action(inout self, inout system: Session, op: u32, code: u32, state: u32, mods: u32) -> Reply can(Alloc) {
+        var tx = Transaction.new();
+        let r = system.dispatch(self.client, self.generation, op, code, state, mods, "", inout tx);
+        if r.error != 0 { (move tx).dispose(); return r; }
+        let request = tx.kind(0);
+        if request >= COPY {
+            let span = self.selection();
+            if span.start == span.end && request != PASTE { (move tx).dispose(); return ok(0); }
+            let cmd = system.dispatch(self.client, self.generation, request - COPY + 4, 0, 0, 0,
+                self.text.as_slice()[span.start..span.end], inout tx);
+            if cmd.error != 0 { (move tx).dispose(); return cmd; }
+        }
+        return self.apply(move tx);
+    }
+    fn select(inout self, inout system: Session, anchor: usize, caret: usize) -> Reply can(Alloc) {
+        if !boundary(self.text.as_slice(), anchor) || !boundary(self.text.as_slice(), caret) { return fail(BOUNDARY); }
+        let r = self.action(inout system, 2, 0, 0, 0);
+        if r.error != 0 { return r; }
+        self.anchor = anchor;
+        self.caret = caret;
+        return ok(0);
+    }
+    // Explicit word navigation uses Unicode whitespace as the separator.
+    // Forward skips the current word and following space, backward mirrors it.
+    fn word(self, forward: bool) -> usize {
+        let s = self.text.as_slice();
+        var i = self.caret;
+        var second = false;
+        while (forward && i < s.len()) || (!forward && i > 0) {
+            let start = if forward { i } else { previous(s, i) };
+            let end = if forward { next(s, i) } else { i };
+            let space = trim_unicode(s[start..end]).len() == 0;
+            if space == forward { second = true; }
+            else if second { break; }
+            i = if forward { end } else { start };
+        }
+        return i;
+    }
+    pub fn edit(inout self, inout system: Session, op: u32, a: usize, b: usize) -> Reply can(Alloc) {
+        if !self.valid(system) { return fail(STALE); }
+        if op == 0 { return self.select(inout system, a, b); }
+        if op == 1 && a > 1 { return fail(INVALID); }
+        if op >= 1 && op <= 3 { return self.action(inout system, op, a as u32, 0, 0); }
+        if op == 4 || op == 5 {
+            let target = self.word(op == 5);
+            return self.select(inout system, if a != 0 { self.anchor } else { target }, target);
+        }
+        return fail(INVALID);
+    }
+    pub fn choose(inout self, inout system: Session, page: usize, size: usize, index: usize, accept: bool, dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if !self.valid(system) { return fail(STALE); }
+        var tx = Transaction.new();
+        let r = system.choose(self.client, self.generation, page, size, index, accept, dst, inout tx);
+        if r.error == 0 && r.kind == COMMIT {
+            let applied = self.apply(move tx);
+            if applied.error != 0 { return applied; }
+        } else { (move tx).dispose(); }
+        return r;
+    }
+    pub fn handle(inout self, inout system: Session, key: u32, state: u32, mods: u32, fresh: bool) -> Reply can(Alloc) {
+        if key == POINTER { return ok(0); }
+        if !self.valid(system) { return fail(STALE); }
+        if key == RESYNC { return self.action(inout system, 2, 0, 0, 0); }
+        if (mods & 15) == 2 && key == 32 {
+            if fresh {
+                let method = 1u32 - system.status().kind;
+                return self.action(inout system, 1, method, 0, 0);
+            }
+            return ok(0);
+        }
+        if state != 1 && (mods & 14) == 2 && key == 97 {
+            let n = self.text.len();
+            return self.select(inout system, 0, n);
+        }
+        if state != 1 && (mods & 14) == 0 {
+            var span = self.selection();
+            let shift = (mods & 1) != 0;
+            if key >= LEFT && key <= END {
+                let collapse = !shift && span.start != span.end;
+                var target = 0usize;
+                if key == LEFT { target = if collapse { span.start } else { previous(self.text.as_slice(), self.caret) }; }
+                if key == RIGHT { target = if collapse { span.end } else { next(self.text.as_slice(), self.caret) }; }
+                if key == END { target = self.text.len(); }
+                return self.select(inout system, if shift { self.anchor } else { target }, target);
+            }
+            if key == DELETE {
+                let r = self.action(inout system, 2, 0, 0, 0);
+                if r.error != 0 { return r; }
+                if span.start == span.end { span.end = next(self.text.as_slice(), span.end); }
+                return self.replace(span, "");
+            }
+        }
+        let logical = if key == DEAD || key > OTHER { OTHER } else { key };
+        return self.action(inout system, 0, logical, state, mods);
+    }
+}

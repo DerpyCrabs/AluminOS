@@ -1,0 +1,794 @@
+import interfaces.{ kind };
+import sfnt.{ FontInfo, Table, read, FILE_FORMAT };
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+import common.{ Count, OK, INVALID, FAIL, NO_INTERFACE, NOT_IMPL, finite, count, error, write_string };
+import state.{ Registry, Process, Handle, Life, Feature, Registration, CustomFile, FORMAT, LAYOUT, PARAMS, BITMAP, TYPOGRAPHY, FILE, STRINGS, ANALYSIS };
+import style.{ Format, Settings, Property, RefPlan, FAMILY, LOCALE };
+import fonts.{ Selection, Mapping, Shape, Design, Fragment };
+import layout.{ Metrics, LineMetrics, Cluster, Location, Hit, DrawSize, Run };
+import bitmap.{ Bitmap, Matrix, Params, Rect, Paint, Origin, Sample, empty };
+
+// Pointers borrow aligned, disjoint host buffers only for the duration of a call.
+// Guest addresses and COM identities are opaque integers. No call invokes guest code.
+fn fits[T](p: usize, n: usize) -> bool {
+    let size = size_of::[T]();
+    return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
+}
+fn input[T](p: *T, n: usize) -> Option[Slice[T]] {
+    if !fits::[T](p as usize, n) { return None; }
+    return trust(RawPtr) { Some(slice_from_raw(p, n)) };
+}
+fn output[T](p: *mut T, n: usize) -> Option[MutSlice[T]] {
+    if !fits::[T](p as usize, n) { return None; }
+    return trust(RawPtr) { Some(mut_slice_from_raw(p, n)) };
+}
+@repr(C)
+pub struct Wide { pub ptr: *u16, pub len: usize }
+impl Wide { fn read(self) -> Option[Slice[u16]] { return input::[u16](self.ptr, self.len); } }
+
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked[T](pid: u32, create: bool, failure: T, f: inout scoped fn(inout Process) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return STATE.with::[T](|inout address| {
+            if address == 0 {
+                if !create { return failure; }
+                let ptr = alloc_typed::[Registry](1usize);
+                if ptr_is_null(ptr as *mut u8) { return failure; }
+                trust(RawPtr) { *ptr = Registry.new(); }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut Registry };
+            let index = trust(RawPtr) { (*p).get(pid, create) } ?? return failure;
+            return trust(RawPtr) { f(inout (*p).processes.at[index]) };
+        });
+}
+@export("C")
+pub fn wdw_retire(pid: u32) can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return (); }
+            let p = trust(RawPtr) { address as *mut Registry };
+            let i = trust(RawPtr) { (*p).get(pid, false) } ?? return ();
+            if let Some(item) = trust(RawPtr) { (*p).processes.swap_remove(i) } { (move item).dispose(); }
+            return ();
+        });
+}
+@export("C")
+pub fn wdw_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout address| {
+            if address == 0 { return (); }
+            let p = trust(RawPtr) { address as *mut Registry };
+            let r = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[Registry](p);
+            (move r).dispose();
+            return ();
+        });
+}
+@export("C")
+pub fn wdw_life(pid: u32, id: u64) -> Life can(Alloc, LockLevel <= 1) {
+    let bad = Life { status: INVALID, ..default };
+    return locked::[Life](pid, false, bad, |inout p| {
+            let i = p.find(id, 0) ?? return bad;
+            return p.objects.at[i].life;
+        });
+}
+@export("C")
+pub fn wdw_query(pid: u32, id: u64, kind: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| { return p.query(id, kind); });
+}
+@export("C")
+pub fn wdw_addref(pid: u32, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](pid, false, 0, |inout p| {
+            let i = p.find(id, 0) ?? return 0u32;
+            return p.objects.at[i].addref();
+        });
+}
+@export("C")
+pub fn wdw_release(pid: u32, id: u64, revision: u64) -> Life can(Alloc, LockLevel <= 1) {
+    return locked::[Life](pid, false, Life { status: INVALID, ..default }, |inout p| { return p.release(id, revision); });
+}
+@export("C")
+pub fn wdw_create_format(pid: u32, id: u64, f: Format, family: Wide, locale: Wide) -> i32 can(Alloc, LockLevel <= 1) {
+    if ptr_is_null(family.ptr as *mut u8) { return INVALID; }
+    let a = family.read() ?? return INVALID;
+    let b = locale.read() ?? return INVALID;
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            var item = Handle.new(id, FORMAT);
+            let hr = item.text.init(f, a, b);
+            return p.insert(move item, hr);
+        });
+}
+@export("C")
+pub fn wdw_create_layout(pid: u32, id: u64, fmt: u64, units: Wide, width: f32, height: f32, dpi: f32, m11: f32, mode: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    let text = units.read() ?? return INVALID;
+    let scale: f32 = if mode == 0 { 1.0 } else if m11 < 0.0 { dpi * -m11 } else { dpi * m11 };
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(fmt, FORMAT) ?? return INVALID;
+            var item = Handle.new(id, LAYOUT);
+            let hr = item.text.layout(p.objects.at[i].text, text, width, height, scale, mode);
+            return p.insert(move item, hr);
+        });
+}
+@export("C")
+pub fn wdw_get_settings(pid: u32, id: u64, dest: *mut Settings) -> i32 can(Alloc, LockLevel <= 1) {
+    var out = output::[Settings](dest, 1) ?? return INVALID;
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, FORMAT) ?? return INVALID;
+            out[0] = p.objects.at[i].text.settings;
+            return OK;
+        });
+}
+// With a nonzero revision the caller can retain new guest references outside
+// the lock and discard them on a stale commit. Zero selects an unconditional edit.
+@export("C")
+pub fn wdw_set_settings(pid: u32, id: u64, revision: u64, cfg: Settings) -> i32 can(Alloc, LockLevel <= 1) {
+    if !cfg.valid() { return INVALID; }
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, FORMAT) ?? return INVALID;
+            if revision != 0 && p.objects.at[i].life.revision != revision { return FAIL; }
+            p.objects.at[i].text.settings = cfg;
+            p.changed(i);
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_set_range(pid: u32, id: u64, revision: u64, start: u32, length: u32, key: u32, value: u64, text: Wide) -> i32 can(Alloc, LockLevel <= 1) {
+    if (key == FAMILY || key == LOCALE) && ptr_is_null(text.ptr as *mut u8) { return INVALID; }
+    let s = text.read() ?? return INVALID;
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, FORMAT) ?? return INVALID;
+            if revision != 0 && p.objects.at[i].life.revision != revision { return FAIL; }
+            let hr = p.objects.at[i].text.change(start, length, key, value, s);
+            if hr == OK { p.changed(i); }
+            return hr;
+        });
+}
+@export("C")
+pub fn wdw_get_range(pid: u32, id: u64, pos: u32, key: u32, base: bool, dest: *mut u16, cap: usize) -> Property can(Alloc, LockLevel <= 1) {
+    let bad = Property { status: INVALID, ..default };
+    var out = output::[u16](dest, cap) ?? return bad;
+    return locked::[Property](pid, false, bad, |inout p| {
+            let i = p.find(id, FORMAT) ?? return bad;
+            var result = p.objects.at[i].text.property(pos, key, base);
+            if key == FAMILY || key == LOCALE {
+                let r = write_string(p.objects.at[i].text.name(result.value as usize), out);
+                result.value = r.count as u64;
+                if dest as usize != 0 { result.status = r.status; }
+            }
+            return result;
+        });
+}
+@export("C")
+pub fn wdw_references(pid: u32, id: u64, revision: u64, effects: bool, dest: *mut u64, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    var out = output::[u64](dest, cap) ?? return error(INVALID);
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, FORMAT) ?? return error(INVALID);
+            if revision != 0 && p.objects.at[i].life.revision != revision { return error(FAIL); }
+            var list = Vec::[u64].new();
+            defer (move list).dispose();
+            if !p.objects.at[i].text.refs(inout list, effects) { return error(FAIL); }
+            for j in 0usize..list.len() { if j >= cap { break; } out[j] = list.at[j]; }
+            return count(list.len(), cap);
+        });
+}
+@export("C")
+pub fn wdw_text_metrics(pid: u32, id: u64, dest: *mut Metrics) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let out = output::[Metrics](dest, 1) ?? return INVALID;
+            let i = p.find(id, FORMAT) ?? return INVALID;
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr == OK { out[0] = p.objects.at[i].cache.metrics; }
+            return hr;
+        });
+}
+@export("C")
+pub fn wdw_min_width(pid: u32, id: u64, dest: *mut f32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let out = output::[f32](dest, 1) ?? return INVALID;
+            let i = p.find(id, FORMAT) ?? return INVALID;
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr == OK { out[0] = p.objects.at[i].cache.minimum; }
+            return hr;
+        });
+}
+@export("C")
+pub fn wdw_line_metrics(pid: u32, id: u64, dest: *mut LineMetrics, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, FORMAT) ?? return error(INVALID);
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr != OK { return error(hr); }
+            let out = output::[LineMetrics](dest, if dest as usize == 0 { 0usize } else { cap }) ?? return error(INVALID);
+            var r = p.objects.at[i].cache.lines(out);
+            if dest as usize == 0 && cap != 0 && r.count != 0 { r.status = INVALID; }
+            return r;
+        });
+}
+@export("C")
+pub fn wdw_clusters(pid: u32, id: u64, dest: *mut Cluster, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, FORMAT) ?? return error(INVALID);
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr != OK { return error(hr); }
+            let out = output::[Cluster](dest, if dest as usize == 0 { 0usize } else { cap }) ?? return error(INVALID);
+            var r = p.objects.at[i].cache.clusters(out);
+            if dest as usize == 0 && cap != 0 && r.count != 0 { r.status = INVALID; }
+            return r;
+        });
+}
+@export("C")
+pub fn wdw_hit_range(pid: u32, id: u64, pos: u32, length: u32, ox: f32, oy: f32, dest: *mut Hit, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, FORMAT) ?? return error(INVALID);
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr != OK { return error(hr); }
+            let out = output::[Hit](dest, if dest as usize == 0 { 0usize } else { cap }) ?? return error(INVALID);
+            var r = p.objects.at[i].cache.range(pos, length, ox, oy, out);
+            if dest as usize == 0 && cap != 0 && r.count != 0 { r.status = INVALID; }
+            return r;
+        });
+}
+@export("C")
+pub fn wdw_hit_point(pid: u32, id: u64, x: f32, y: f32) -> Location can(Alloc, LockLevel <= 1) {
+    return locked::[Location](pid, false, Location { status: INVALID, hit: Hit { ..default }, ..default }, |inout p| {
+            let i = p.find(id, FORMAT) ?? return Location { status: INVALID, hit: Hit { ..default }, ..default };
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr != OK { return Location { status: hr, hit: Hit { ..default }, ..default }; }
+            return p.objects.at[i].cache.locate(true, x, y, 0, false);
+        });
+}
+@export("C")
+pub fn wdw_hit_position(pid: u32, id: u64, pos: u32, trailing: bool) -> Location can(Alloc, LockLevel <= 1) {
+    return locked::[Location](pid, false, Location { status: INVALID, hit: Hit { ..default }, ..default }, |inout p| {
+            let i = p.find(id, FORMAT) ?? return Location { status: INVALID, hit: Hit { ..default }, ..default };
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr != OK { return Location { status: hr, hit: Hit { ..default }, ..default }; }
+            return p.objects.at[i].cache.locate(false, 0.0, 0.0, pos, trailing);
+        });
+}
+@export("C")
+pub fn wdw_draw(pid: u32, id: u64, revision: u64, ox: f32, oy: f32, buffers: DrawBuffers) -> DrawSize can(Alloc, LockLevel <= 1) {
+    return locked::[DrawSize](pid, false, DrawSize { status: INVALID, ..default }, |inout p| {
+            let bad = DrawSize { status: INVALID, ..default };
+            let i = p.find(id, FORMAT) ?? return bad;
+            if revision != 0 && p.objects.at[i].life.revision != revision { return DrawSize { status: FAIL, ..default }; }
+            let hr = p.objects.at[i].measure(p.fonts);
+            if hr != OK { return DrawSize { status: hr, ..default }; }
+            var buf = buffers;
+            let runs = output::[Run](buf.runs, buf.run_count) ?? return bad;
+            let ids = output::[u16](buf.ids, buf.glyph_count) ?? return bad;
+            let advances = output::[f32](buf.advances, buf.glyph_count) ?? return bad;
+            let map = output::[u16](buf.map, buf.units) ?? return bad;
+            let strings = output::[u16](buf.strings, buf.string_count) ?? return bad;
+            return p.objects.at[i].cache.draw(p.objects.at[i].text, ox, oy, runs, ids, advances, map, strings);
+        });
+}
+@export("C")
+pub fn wdw_create_bitmap(pid: u32, id: u64, dc: u64, dib: u64, w: u32, h: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            if dc == 0 || dib == 0 { return FAIL; }
+            var obj = Handle.new(id, BITMAP);
+            obj.target.info.dc = dc;
+            let hr = obj.target.resize(dib, w, h);
+            return p.insert(move obj, hr);
+        });
+}
+@export("C")
+pub fn wdw_resize(pid: u32, id: u64, dib: u64, w: u32, h: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, BITMAP) ?? return INVALID;
+            if dib == 0 { return FAIL; }
+            let hr = p.objects.at[i].target.resize(dib, w, h);
+            if hr == OK { p.changed(i); }
+            return hr;
+        });
+}
+@export("C")
+pub fn wdw_get_bitmap(pid: u32, id: u64, dest: *mut Bitmap) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, BITMAP) ?? return INVALID;
+            let out = output::[Bitmap](dest, 1) ?? return INVALID;
+            out[0] = p.objects.at[i].target.info;
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_set_ppd(pid: u32, id: u64, ppd: f32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, BITMAP) ?? return INVALID;
+            if !finite(ppd) || ppd <= 0.0 { return INVALID; }
+            p.objects.at[i].target.info.ppd = ppd;
+            p.changed(i);
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_set_transform(pid: u32, id: u64, matrix: *Matrix) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, BITMAP) ?? return INVALID;
+            var xf = Matrix { ..default };
+            if matrix as usize != 0 { let src = input::[Matrix](matrix, 1) ?? return INVALID; xf = src[0]; }
+            if !xf.valid() { return INVALID; }
+            p.objects.at[i].target.info.xf = xf;
+            p.changed(i);
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_sync_pixels(pid: u32, id: u64, src: *u32, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, BITMAP) ?? return INVALID;
+            let pixels = input::[u32](src, n) ?? return INVALID;
+            if n != p.objects.at[i].target.pixels.len() { return INVALID; }
+            for j in 0usize..n { p.objects.at[i].target.pixels.at[j] = pixels[j]; }
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_pixels(pid: u32, id: u64, dest: *mut u32, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, BITMAP) ?? return error(INVALID);
+            let out = output::[u32](dest, cap) ?? return error(INVALID);
+            let n = p.objects.at[i].target.pixels.len();
+            if cap >= n { for j in 0usize..n { out[j] = p.objects.at[i].target.pixels.at[j]; } }
+            return count(n, cap);
+        });
+}
+@export("C")
+pub fn wdw_raster_size(pid: u32, id: u64, em: f32) -> f32 can(Alloc, LockLevel <= 1) {
+    return locked::[f32](pid, false, 0.0, |inout p| {
+            let i = p.find(id, BITMAP) ?? return 0.0;
+            return p.objects.at[i].target.px(em);
+        });
+}
+@export("C")
+pub fn wdw_draw_glyphs(pid: u32, id: u64, revision: u64, run: Origin, samples: *Sample, n: usize, mask: *u8, bytes: usize) -> Paint can(Alloc, LockLevel <= 1) {
+    return locked::[Paint](pid, false, empty(INVALID), |inout p| {
+            let i = p.find(id, BITMAP) ?? return empty(INVALID);
+            if revision != 0 && revision != p.objects.at[i].life.revision { return empty(FAIL); }
+            if run.sideways != 0 { return empty(NOT_IMPL); }
+            if samples as usize == 0 { return empty(INVALID); }
+            let glyphs = input::[Sample](samples, n) ?? return empty(INVALID);
+            let data = input::[u8](mask, bytes) ?? return empty(INVALID);
+            return p.objects.at[i].target.draw(run, glyphs, data);
+        });
+}
+@export("C")
+pub fn wdw_create_params(pid: u32, id: u64, custom: *Params) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            var params = Params { ..default };
+            if custom as usize != 0 { let src = input::[Params](custom, 1) ?? return INVALID; params = src[0]; }
+            if !params.valid() { return INVALID; }
+            var item = Handle.new(id, PARAMS);
+            item.params = params;
+            return p.insert(move item, OK);
+        });
+}
+@export("C")
+pub fn wdw_params(pid: u32, id: u64, dest: *mut Params) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, PARAMS) ?? return INVALID;
+            let out = output::[Params](dest, 1) ?? return INVALID;
+            out[0] = p.objects.at[i].params;
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_recommended_mode(pid: u32, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](pid, false, 4, |inout p| {
+            let i = p.find(id, PARAMS) ?? return 4u32;
+            let mode = p.objects.at[i].params.mode;
+            return if mode == 0 { 4u32 } else { mode };
+        });
+}
+@export("C")
+pub fn wdw_create_typography(pid: u32, id: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            return p.insert(Handle.new(id, TYPOGRAPHY), OK);
+        });
+}
+@export("C")
+pub fn wdw_add_feature(pid: u32, id: u64, feature: Feature) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, TYPOGRAPHY) ?? return INVALID;
+            try p.objects.at[i].features.push(feature) else |e| return FAIL;
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_feature(pid: u32, id: u64, index: usize, dest: *mut Feature) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, TYPOGRAPHY) ?? return error(INVALID);
+            let n = p.objects.at[i].features.len();
+            if index != usize.MAX {
+                let f = p.objects.at[i].features.get(index) ?? return error(INVALID);
+                let out = output::[Feature](dest, 1) ?? return error(INVALID);
+                out[0] = f;
+            }
+            return Count { count: n, ..default };
+        });
+}
+
+// A size query uses zero capacities. On success, strings starts with the
+// layout text, followed by counted locales. Run.pos indexes text and map,
+// Run.first indexes ids and advances, and Run.locale indexes strings.
+@repr(C)
+pub struct DrawBuffers {
+    pub runs: *mut Run, pub run_count: usize, pub ids: *mut u16, pub advances: *mut f32, pub glyph_count: usize,
+    pub map: *mut u16, pub units: usize, pub strings: *mut u16, pub string_count: usize,
+}
+@export("C")
+pub fn wdw_overhang(dest: *mut f32) -> i32 {
+    let out = output::[f32](dest, 4) ?? return INVALID;
+    for i in 0usize..4usize { out[i] = 0.0; }
+    return OK;
+}
+@export("C")
+pub fn wdw_add_file(pid: u32, data: *u8, bytes: usize, guest: u64, key: u64, path: Wide, resource: Wide, map: *Mapping, n: usize, glyphs: *Shape, glyph_count: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, true, error(FAIL), |inout p| {
+            let a = path.read() ?? return error(INVALID);
+            let b = resource.read() ?? return error(INVALID);
+            let codes = input::[Mapping](map, n) ?? return error(INVALID);
+            let shapes = input::[Shape](glyphs, glyph_count) ?? return error(INVALID);
+            let font = input::[u8](data, bytes) ?? return error(INVALID);
+            return p.fonts.add_file(font, guest, key, a, b, codes, shapes);
+        });
+}
+@export("C")
+pub fn wdw_add_alias(pid: u32, file: usize, name: Wide) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let s = name.read() ?? return error(INVALID);
+            return p.fonts.alias(file, s);
+        });
+}
+@export("C")
+pub fn wdw_create_collection(pid: u32, id: u64, faces: *usize, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            let ids = input::[usize](faces, n) ?? return INVALID;
+            return p.fonts.subset(id, ids);
+        });
+}
+// usize.MAX selects a count query for nth or family enumeration for first.
+// Otherwise first identifies the face that heads a family's font list.
+@export("C")
+pub fn wdw_families(pid: u32, collection: u64, name: Wide, nth: usize, first: usize) -> Selection can(Alloc, LockLevel <= 1) {
+    return locked::[Selection](pid, false, Selection { status: INVALID, ..default }, |inout p| {
+            let key = name.read() ?? return Selection { status: INVALID, ..default };
+            return p.fonts.families(collection, key, nth, first);
+        });
+}
+@export("C")
+pub fn wdw_match_font(pid: u32, collection: u64, family: Wide, weight: u32, style: u32, stretch: u32, first: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(FAIL), |inout p| {
+            let name = family.read() ?? return error(INVALID);
+            let i = p.fonts.best(collection, name, weight, style, first, None) ?? return error(FAIL);
+            return Count { count: i, ..default };
+        });
+}
+@export("C")
+pub fn wdw_map_characters(pid: u32, text: Wide, family: Wide, weight: u32, style: u32) -> Selection can(Alloc, LockLevel <= 1) {
+    return locked::[Selection](pid, false, Selection { status: INVALID, ..default }, |inout p| {
+            let units = text.read() ?? return Selection { status: INVALID, ..default };
+            let name = family.read() ?? return Selection { status: INVALID, ..default };
+            return p.fonts.fallback(units, name, weight, style);
+        });
+}
+@export("C")
+pub fn wdw_find_path(pid: u32, path: Wide, fallback: usize, resource: bool, last: bool) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](pid, false, fallback, |inout p| {
+            let name = path.read() ?? return fallback;
+            return p.fonts.path_index(name, fallback, resource, last);
+        });
+}
+@export("C")
+pub fn wdw_font_info(pid: u32, face: usize, dest: *mut FontInfo) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            if face >= p.fonts.faces.len() { return error(INVALID); }
+            let out = output::[FontInfo](dest, 1) ?? return error(INVALID);
+            out[0] = p.fonts.info(face);
+            return Count { count: p.fonts.faces.at[face].file, ..default };
+        });
+}
+@export("C")
+pub fn wdw_guest_face(pid: u32, face: usize, candidate: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](pid, false, 0, |inout p| {
+            if face >= p.fonts.faces.len() { return 0u64; }
+            if p.fonts.faces.at[face].guest == 0 { p.fonts.faces.at[face].guest = candidate; }
+            return p.fonts.faces.at[face].guest;
+        });
+}
+@export("C")
+pub fn wdw_font_name(pid: u32, face: usize, info: u32, dest: *mut u16, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let out = output::[u16](dest, cap) ?? return error(INVALID);
+            return p.fonts.label(face, info, out);
+        });
+}
+@export("C")
+pub fn wdw_table(pid: u32, face: usize, tag: u32) -> Fragment can(Alloc, LockLevel <= 1) {
+    return locked::[Fragment](pid, false, Fragment { ..default }, |inout p| {
+            if face >= p.fonts.faces.len() { return Fragment { ..default }; }
+            return p.fonts.files.at[p.fonts.faces.at[face].file].table(tag);
+        });
+}
+@export("C")
+pub fn wdw_fragment(pid: u32, face: usize, offset: u64, length: u64) -> Fragment can(Alloc, LockLevel <= 1) {
+    return locked::[Fragment](pid, false, Fragment { status: FAIL, ..default }, |inout p| {
+            if face >= p.fonts.faces.len() { return Fragment { status: FAIL, ..default }; }
+            return p.fonts.files.at[p.fonts.faces.at[face].file].fragment(offset, length);
+        });
+}
+@export("C")
+pub fn wdw_glyph_indices(pid: u32, face: usize, codes: *u32, dest: *mut u16, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, FAIL, |inout p| {
+            let src = input::[u32](codes, n) ?? return INVALID;
+            let out = output::[u16](dest, n) ?? return INVALID;
+            if face >= p.fonts.faces.len() { return FAIL; }
+            let k = p.fonts.faces.at[face].file;
+            for i in 0usize..n { out[i] = p.fonts.files.at[k].index(src[i]); }
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_glyph_advances(pid: u32, face: usize, em: f32, ids: *u16, dest: *mut f32, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let src = input::[u16](ids, n) ?? return INVALID;
+            let out = output::[f32](dest, n) ?? return INVALID;
+            if face >= p.fonts.faces.len() || !(em > 0.0 && em <= 16384.0) { return INVALID; }
+            let k = p.fonts.faces.at[face].file;
+            let limit = p.fonts.info(face).glyph_count;
+            for i in 0usize..n {
+                if (src[i] as u32) >= limit { return INVALID; }
+                out[i] = p.fonts.files.at[k].advance(src[i], em);
+            }
+            return OK;
+        });
+}
+@export("C")
+pub fn wdw_design_metrics(pid: u32, face: usize, ids: *u16, dest: *mut Design, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let src = input::[u16](ids, n) ?? return INVALID;
+            let out = output::[Design](dest, n) ?? return INVALID;
+            if face >= p.fonts.faces.len() { return INVALID; }
+            return p.fonts.files.at[p.fonts.faces.at[face].file].design(src, out);
+        });
+}
+@export("C")
+pub fn wdw_registration(pid: u32, key: Registration, action: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            return p.registration(key, action);
+        });
+}
+@export("C")
+pub fn wdw_custom_file(pid: u32, id: u64, file: CustomFile) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            if file.loader == 0 || file.key == 0 || file.size == 0 || file.size > 65536 || file.face >= p.fonts.faces.len() { return INVALID; }
+            var obj = Handle.new(id, FILE);
+            obj.file = file;
+            return p.insert(move obj, OK);
+        });
+}
+@export("C")
+pub fn wdw_get_custom_file(pid: u32, id: u64) -> CustomFile can(Alloc, LockLevel <= 1) {
+    return locked::[CustomFile](pid, false, CustomFile { ..default }, |inout p| {
+            let i = p.find(id, FILE) ?? return CustomFile { ..default };
+            return p.objects.at[i].file;
+        });
+}
+@export("C")
+pub fn wdw_create_strings(pid: u32, id: u64, text: Wide) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            let s = text.read() ?? return INVALID;
+            var item = Handle.new(id, STRINGS);
+            try item.text.units.extend_from_slice(s) else |e| { (move item).dispose(); return FAIL; };
+            return p.insert(move item, OK);
+        });
+}
+@export("C")
+pub fn wdw_localized(pid: u32, id: u64, locale: bool, dest: *mut u16, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            let i = p.find(id, STRINGS) ?? return error(INVALID);
+            let out = output::[u16](dest, cap) ?? return error(INVALID);
+            let lang = [101u16, 110u16, 45u16, 85u16, 83u16];
+            if locale { return Count { count: write_string(lang[..], out).count, ..default }; }
+            return Count { count: write_string(p.objects.at[i].text.units.as_slice(), out).count, ..default };
+        });
+}
+
+@export("C")
+pub fn wdw_create_analysis(pid: u32, id: u64, run: Origin, ppd: f32, xf: Matrix, mode: u32, aa: u32, samples: *Sample, n: usize, mask: *u8, bytes: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            let src = input::[Sample](samples, n) ?? return INVALID;
+            let coverage = input::[u8](mask, bytes) ?? return INVALID;
+            var item = Handle.new(id, ANALYSIS);
+            let hr = item.analysis.init(run, ppd, xf, mode, aa, src, coverage);
+            return p.insert(move item, hr);
+        });
+}
+@export("C")
+pub fn wdw_alpha_bounds(pid: u32, id: u64, kind: u32) -> Paint can(Alloc, LockLevel <= 1) {
+    return locked::[Paint](pid, false, empty(INVALID), |inout p| {
+            let i = p.find(id, ANALYSIS) ?? return empty(INVALID);
+            if kind > 1 { return empty(INVALID); }
+            if p.objects.at[i].analysis.kind != kind { return empty(OK); }
+            return Paint { status: OK, bounds: p.objects.at[i].analysis.bounds };
+        });
+}
+@export("C")
+pub fn wdw_alpha_texture(pid: u32, id: u64, kind: u32, rect: Rect, dest: *mut u8, cap: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            let i = p.find(id, ANALYSIS) ?? return INVALID;
+            let present = dest as usize != 0;
+            let out = output::[u8](dest, cap) ?? return INVALID;
+            return p.objects.at[i].analysis.texture(kind, rect, out, present);
+        });
+}
+
+@repr(C)
+pub struct Filter { pub property: u32, pub value: Wide }
+@export("C")
+pub fn wdw_create_font_set(pid: u32, id: u64, collection: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, true, FAIL, |inout p| {
+            return p.fonts.make_set(id, collection);
+        });
+}
+@export("C")
+pub fn wdw_font_set(pid: u32, id: u64, nth: usize, face: usize) -> Selection can(Alloc, LockLevel <= 1) {
+    return locked::[Selection](pid, false, Selection { status: INVALID, ..default }, |inout p| {
+            return p.fonts.set_info(id, nth, face);
+        });
+}
+@export("C")
+pub fn wdw_match_set(pid: u32, id: u64, source: u64, family: Wide, weight: u32, style: u32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            if family.ptr as usize == 0 { return INVALID; }
+            let name = family.read() ?? return INVALID;
+            return p.fonts.match_set(id, source, name, weight, style);
+        });
+}
+@export("C")
+pub fn wdw_filter_set(pid: u32, id: u64, source: u64, props: *Filter, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, INVALID, |inout p| {
+            if n > 64 || p.fonts.collection(source) == None { return INVALID; }
+            let filters = input::[Filter](props, n) ?? return INVALID;
+            for k in 0usize..n {
+                if filters[k].value.ptr as usize == 0 || !fits::[u16](filters[k].value.ptr as usize, filters[k].value.len) { return INVALID; }
+            }
+            var ids = Vec::[usize].new();
+            defer (move ids).dispose();
+            for i in 0usize..p.fonts.faces.len() {
+                if !p.fonts.contains(source, i) { continue; }
+                var keep = true;
+                for k in 0usize..n {
+                    let text = filters[k].value.read() ?? return INVALID;
+                    let yes = try p.fonts.matches(i, filters[k].property, text) else |e| return e;
+                    if !yes { keep = false; break; }
+                }
+                if keep { try ids.push(i) else |e| return FAIL; }
+            }
+            return p.fonts.subset(id, ids.as_slice());
+        });
+}
+@export("C")
+pub fn wdw_font_from_face(pid: u32, collection: u64, face: usize) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, FAIL, |inout p| {
+            return if p.fonts.contains(collection, face) { OK } else { FAIL };
+        });
+}
+@export("C")
+pub fn wdw_alias_indices(pid: u32, file: usize, dest: *mut usize, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            if file >= p.fonts.files.len() { return error(INVALID); }
+            let out = output::[usize](dest, cap) ?? return error(INVALID);
+            var n = 0usize;
+            for i in 0usize..p.fonts.faces.len() {
+                if p.fonts.faces.at[i].file == file {
+                    if n < cap { out[n] = i; }
+                    n += 1;
+                }
+            }
+            return count(n, cap);
+        });
+}
+
+// Retain the requested identity, commit the setter with the returned revision,
+// then release the listed identities. A failed commit undoes only the retain.
+@export("C")
+pub fn wdw_plan_references(pid: u32, id: u64, key: u32, start: u32, length: u32, value: u64, dest: *mut u64, cap: usize) -> RefPlan can(Alloc, LockLevel <= 1) {
+    return locked::[RefPlan](pid, false, RefPlan { status: INVALID, ..default }, |inout p| {
+            let i = p.find(id, FORMAT) ?? return RefPlan { status: INVALID, ..default };
+            let out = output::[u64](dest, cap) ?? return RefPlan { status: INVALID, ..default };
+            return p.objects.at[i].text.plan(p.objects.at[i].life.revision, key, start, length, value, out);
+        });
+}
+@export("C")
+pub fn wdw_has_character(pid: u32, face: usize, code: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](pid, false, false, |inout p| {
+            if face >= p.fonts.faces.len() { return false; }
+            return p.fonts.files.at[p.fonts.faces.at[face].file].index(code) != 0;
+        });
+}
+@export("C")
+pub fn wdw_glyph_count(pid: u32, face: usize) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](pid, false, 512, |inout p| {
+            if face >= p.fonts.faces.len() { return 512u32; }
+            return p.fonts.info(face).glyph_count;
+        });
+}
+@export("C")
+pub fn wdw_bind_family(pid: u32, id: u64, collection: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](pid, false, FAIL, |inout p| {
+            return p.fonts.bind(id, collection);
+        });
+}
+@export("C")
+pub fn wdw_family_source(pid: u32, id: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](pid, false, 0, |inout p| {
+            return p.fonts.source(id);
+        });
+}
+@export("C")
+pub fn wdw_reference_from_path(pid: u32, path: Wide, index: u32, simulations: u32) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            if index != 0 || simulations != 0 || path.ptr as usize == 0 { return error(INVALID); }
+            let name = path.read() ?? return error(INVALID);
+            let i = p.fonts.path_index(name, usize.MAX, false, true);
+            if i == usize.MAX { return error(0x80070002u32 as i32); }
+            return Count { count: i, ..default };
+        });
+}
+
+@export("C")
+pub fn wdw_read_font(data: *u8, n: usize, dest: *mut FontInfo) -> i32 can(Alloc) {
+    let bytes = input::[u8](data, n) ?? return INVALID;
+    let out = output::[FontInfo](dest, 1) ?? return INVALID;
+    var tables = Vec::[Table].new();
+    defer (move tables).dispose();
+    out[0] = try read(bytes, inout tables) else |e| return e;
+    return OK;
+}
+// Check the guest request before copying the input across the address space.
+// The backing store itself can grow to the full UTF-16 position range.
+@export("C")
+pub fn wdw_layout_request(address: u64, units: u32) -> i32 {
+    if units > 1048576 || (address == 0 && units != 0) { return INVALID; }
+    return OK;
+}
+@export("C")
+pub fn wdw_stream_size(pid: u32, bytes: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(FILE_FORMAT), |inout p| {
+            return p.fonts.stream_size(bytes);
+        });
+}
+@export("C")
+pub fn wdw_match_stream(pid: u32, data: *u8, bytes: usize) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(FILE_FORMAT), |inout p| {
+            let src = input::[u8](data, bytes) ?? return error(FILE_FORMAT);
+            return p.fonts.stream(src);
+        });
+}
+@export("C")
+pub fn wdw_reference_from_file(pid: u32, face: usize, index: u32, simulations: u32) -> Count can(Alloc, LockLevel <= 1) {
+    return locked::[Count](pid, false, error(INVALID), |inout p| {
+            if index != 0 || simulations != 0 || face >= p.fonts.faces.len() { return error(INVALID); }
+            return Count { count: face, ..default };
+        });
+}
+
+// For immutable objects the vtable chooses the class. For live handles,
+// pass the result of wdw_iid to wdw_query for the atomic check and AddRef.
+@export("C")
+pub fn wdw_iid(low: u64, high: u64) -> u32 {
+    return kind(low, high);
+}
+@export("C")
+pub fn wdw_check_iid(class_id: u32, low: u64, high: u64) -> i32 {
+    let requested = kind(low, high);
+    if class_id == 0 || class_id > 20 { return INVALID; }
+    if requested == 0 || requested == class_id || (requested == FORMAT && class_id == LAYOUT) { return OK; }
+    return NO_INTERFACE;
+}
+@export("C")
+pub fn wdw_number_substitution(method: u32) -> i32 {
+    return if method == 2 { OK } else { NOT_IMPL };
+}

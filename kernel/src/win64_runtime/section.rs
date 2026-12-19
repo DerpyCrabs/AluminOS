@@ -2,6 +2,7 @@
 //! view has a distinct VA and keeps only the runs that it actually maps.
 use super::*;
 use crate::frame_owner::ledger::{self, Extent, View};
+use aluminos_win64::derpl_ffi::vm_memory::wvm_view_range;
 
 pub(super) struct Section {
     pub(super) len: usize,
@@ -63,13 +64,12 @@ impl Section {
         bytes: usize,
         view: SectionView,
     ) -> Result<u64, u32> {
-        if offset % 65536 != 0 {
-            return Err(1132);
+        let window = wvm_view_range(self.len as u64, offset, bytes as u64);
+        if window.error != 0 {
+            return Err(window.error);
         }
-        let range = mapping_view_range(self.len, offset, bytes).ok_or(87u32)?;
-        let len = (range.len() as u64)
-            .checked_next_multiple_of(PAGE_BYTES)
-            .ok_or(87u32)?;
+        let len = window.extra;
+        let requested_end = offset + window.value;
         let end = offset.checked_add(len).ok_or(87u32)?;
         let env = HOST_ENV.get().ok_or(8u32)?;
         let pid = win32_get_current_process_id();
@@ -82,7 +82,7 @@ impl Section {
         let res = env.host.reserve_owned(len, align).map_err(|_| 8u32)?;
         let base = res.address();
         let mut mapped = Self {
-            len: range.len(),
+            len: window.value as usize,
             chunks: Vec::new(),
             view: Some(View::new(env.host, res, pid)),
         };
@@ -103,7 +103,7 @@ impl Section {
             }
             let at = offset.max(*start);
             let count = end.min(start + chunk.backing().bytes()) - at;
-            let requested = (range.end as u64 - at).min(count);
+            let requested = (requested_end - at).min(count);
             let source = at - start;
             let dest = at - offset;
             let (run, source) = if view == SectionView::Copy {
@@ -140,7 +140,7 @@ impl Section {
         env.host
             .commit_shared_owned_batch(lease.owner(), specs)
             .map_err(|_| 8u32)?;
-        if view == SectionView::Copy && !crate::win64_jobs::view(base, range.len()) {
+        if view == SectionView::Copy && !crate::win64_jobs::view(base, window.value as usize) {
             return Err(8);
         }
         insert_view(MappedView {

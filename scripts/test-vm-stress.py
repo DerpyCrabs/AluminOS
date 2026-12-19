@@ -16,8 +16,8 @@ class VmStressTests(unittest.TestCase):
         self.assertTrue(any(c.id == "smp-scheduler" for c in smp))
         self.assertTrue(all(c.suite == "smp" for c in smp))
 
-        explicit = vm_stress.select_cases("all", "smp-scheduler,ext4-replay,browser-seeded")
-        self.assertEqual([c.id for c in explicit], ["smp-scheduler", "ext4-replay", "browser-seeded"])
+        explicit = vm_stress.select_cases("all", "smp-scheduler,ext4-replay,desktop-seeded")
+        self.assertEqual([c.id for c in explicit], ["smp-scheduler", "ext4-replay", "desktop-seeded"])
 
         with self.assertRaises(ValueError):
             vm_stress.select_cases("all", "nonexistent-case")
@@ -27,8 +27,8 @@ class VmStressTests(unittest.TestCase):
         self.assertEqual(vm_stress.parse_seeds("11,0x2a,99", 2), [11, 42, 99])
 
     def test_build_command_seeded_and_diagnostic(self):
-        seeded = vm_stress.CASE_MAP["browser-seeded"]
-        cmd, env = vm_stress.build_command(seeded, "spark-3", "aarch64", 240, 1337, 29405)
+        seeded = vm_stress.CASE_MAP["desktop-seeded"]
+        cmd, env = vm_stress.build_command(seeded, "spark-3", 240, 1337, 29405)
         self.assertEqual(env, {})
         self.assertIn("--machine", cmd)
         self.assertIn("spark-3", cmd)
@@ -38,26 +38,18 @@ class VmStressTests(unittest.TestCase):
         self.assertIn("1337", cmd)
 
         ext4_diag = vm_stress.CASE_MAP["ext4-read-diagnostic"]
-        cmd2, env2 = vm_stress.build_command(ext4_diag, "spark-3", "aarch64", 180, None, 29406)
+        cmd2, env2 = vm_stress.build_command(ext4_diag, "spark-3", 180, None, 29406)
         self.assertEqual(env2, {"ALUMINOS_EXT4_READ_DIAGNOSTIC": "1"})
         self.assertNotIn("--stress-seed", cmd2)
 
-    def test_x86_only_boot_cases_skipped_on_spark3(self):
-        for case_id in ("boot-reboot", "boot-recovery", "boot-watchdog"):
-            self.assertEqual(vm_stress.CASE_MAP[case_id].arches, ("x86_64",))
-        with tempfile.TemporaryDirectory() as tmp:
-            out = pathlib.Path(tmp) / "stress-out"
-            rc = vm_stress.main([
-                "--machine", "spark-3",
-                "--cases", "boot-reboot,boot-recovery,boot-watchdog",
-                "--iterations", "1",
-                "--output-dir", str(out),
-            ])
-            self.assertEqual(rc, 0)
-            summary = json.loads((out / "summary.json").read_text())
-            self.assertEqual(summary["skipped"], 3)
-            self.assertEqual(summary["failed"], 0)
-            self.assertEqual(summary["passed"], 0)
+    def test_all_stress_commands_run_the_system_image(self):
+        for workload in vm_stress.CASES:
+            cmd, _ = vm_stress.build_command(workload, "mind", 120, 42, 29400)
+            self.assertEqual(cmd[1:6], ["run", "--machine", "mind", "--timeout", "120"])
+            self.assertNotIn("--case", cmd)
+        for retired in ("boot-reboot", "boot-recovery", "boot-watchdog"):
+            with self.assertRaises(ValueError):
+                vm_stress.select_cases("all", retired)
 
     def test_preserve_failure_artifacts_and_render_markdown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +92,7 @@ class VmStressTests(unittest.TestCase):
                     "failure_capture_dir": str(cap),
                     "failure_line": "guest panic at foo.rs:42",
                     "outcome": {"root_verified": False},
-                    "reproducer": "ALUMINOS_DIAGNOSTIC=smp-scheduler scripts/remote.sh run --machine spark-3 --case browser --timeout 120",
+                    "reproducer": "ALUMINOS_DIAGNOSTIC=smp-scheduler scripts/remote.sh run --machine spark-3 --timeout 120",
                 }],
             })
             self.assertIn("smp-scheduler", md)

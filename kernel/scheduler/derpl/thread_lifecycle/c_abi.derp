@@ -1,0 +1,100 @@
+import leases.{ Action, ThreadView, StackReceipt, prepare, replace_stack, view, update, take_promotion, take_stack, pop_stack, claim_tls, retire };
+
+// Admit native IDs in scheduler issuance order. Supply unique backing IDs.
+// Only contiguous 2 MiB floor stacks are recyclable. Zero mask disables promotion.
+@export("C")
+@max_stack(4096)
+pub fn thl_prepare(tid: u64, home: usize, stack: u64, tls: u64, promote: u64, recyclable: bool) -> bool can(LockLevel <= 2) {
+    return prepare(tid, home, stack, tls, promote, recyclable);
+}
+
+// Replace a prepared thread's initial stack with a non-recyclable backing.
+// On success, the caller owns `old_stack` for immediate unmapping.
+@export("C")
+@max_stack(4096)
+pub fn thl_replace_stack(tid: u64, old_stack: u64, new_stack: u64) -> bool can(LockLevel <= 2) {
+    return replace_stack(tid, old_stack, new_stack);
+}
+
+// Zero tid means absent. A nonzero promote_pending is the one-shot allowed CPU mask.
+@export("C")
+@max_stack(4096)
+pub fn thl_view(tid: u64) -> ThreadView can(LockLevel <= 2) {
+    return view(tid);
+}
+
+// Publish metadata before remote submission. Local spawn also installs its handle.
+@export("C")
+@max_stack(4096)
+pub fn thl_publish(tid: u64) -> bool can(LockLevel <= 2) {
+    return update(tid, Action.Publish, 0usize, 0u64);
+}
+
+// Cancel an unstarted preparation, then use the normal stack and TLS release paths.
+@export("C")
+@max_stack(4096)
+pub fn thl_abort(tid: u64) -> bool can(LockLevel <= 2) {
+    return update(tid, Action.Abort, 0usize, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn thl_install_handle(tid: u64, home: usize) -> bool can(LockLevel <= 2) {
+    return update(tid, Action.Install, home, 0u64);
+}
+
+// Only the current child can consume its startup promotion. Zero means no change.
+@export("C")
+@max_stack(4096)
+pub fn thl_promote(current: u64, home: usize) -> u64 can(LockLevel <= 2) {
+    return take_promotion(current, home);
+}
+
+// After scheduler.is_exited on the lifecycle home. A notification alone is insufficient.
+@export("C")
+@max_stack(4096)
+pub fn thl_exit(tid: u64, home: usize) -> bool can(LockLevel <= 2) {
+    return update(tid, Action.Exit, home, 0u64);
+}
+
+// After try_join removed all saved contexts and registrations.
+@export("C")
+@max_stack(4096)
+pub fn thl_retire_handle(tid: u64, home: usize) -> bool can(LockLevel <= 2) {
+    return update(tid, Action.Join, home, 0u64);
+}
+
+// Libc relinquishes its last reference independently of scheduler retirement.
+@export("C")
+@max_stack(4096)
+pub fn thl_release(tid: u64, caller: u64, detached: bool) -> bool can(LockLevel <= 2) {
+    return update(tid, if detached { Action.Detach } else { Action.Release }, 0usize, caller);
+}
+
+// Zero id means denied. Only unmap a nonzero id if recycled is false.
+@export("C")
+@max_stack(4096)
+pub fn thl_take_stack(tid: u64, home: usize) -> StackReceipt can(LockLevel <= 2) {
+    return take_stack(tid, home);
+}
+
+// Transfer a cached stack for reuse or pressure-driven unmapping.
+@export("C")
+@max_stack(4096)
+pub fn thl_pop_stack() -> u64 can(LockLevel <= 2) {
+    return pop_stack();
+}
+
+// After stack disposal, authorize native TLS destruction once. Zero means denied.
+@export("C")
+@max_stack(4096)
+pub fn thl_claim_tls(tid: u64, home: usize) -> u64 can(LockLevel <= 2) {
+    return claim_tls(tid, home);
+}
+
+// Publish removal only after native destruction of the claimed TLS block.
+@export("C")
+@max_stack(4096)
+pub fn thl_retire(tid: u64, home: usize, tls: u64) -> bool can(LockLevel <= 2) {
+    return retire(tid, home, tls);
+}

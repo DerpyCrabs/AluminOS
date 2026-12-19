@@ -1,0 +1,143 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+
+pub const D: usize = 0;
+pub const I: usize = 64;
+pub const DIR: usize = 128;
+pub const PENDING: usize = 192;
+pub const CPU: usize = 193;
+const COUNT: usize = 257;
+@export("C")
+pub const NS: usize = 0;
+@export("C")
+pub const IC: usize = 1;
+@export("C")
+pub const TREE: usize = 2;
+@export("C")
+pub const WB: usize = 3;
+@export("C")
+pub const BYTES: usize = 4;
+@export("C")
+pub const CURSOR: usize = 5;
+@export("C")
+pub const NODES: usize = 6;
+
+@export("C")
+pub const DEFAULT_DCACHE_SHARD_CAP: usize = 2048;
+@export("C")
+pub const DEFAULT_ICACHE_SHARD_CAP: usize = 1024;
+@export("C")
+pub const DEFAULT_DIRCACHE_MAX_BYTES: usize = 33554432;
+// Zero capacity disables the corresponding table. Foreign callers should
+// pass explicit capacities, including when using the defaults above.
+@repr(C)
+pub struct Config {
+    pub dentries: usize = 2048, pub inodes: usize = 1024, pub dir_bytes: usize = 33554432,
+    pub kernel: bool = false
+}
+@align(64)
+struct Gate {
+    lock: SpinMutex[usize], seq: AtomicU64, stats: [AtomicU64; 7]
+}
+@align(64)
+struct Counter { value: AtomicU64 }
+struct Cache {
+    config: Config, gates: *mut Gate, counters: [Counter; 7], clock: SpinMutex[usize]
+}
+// The ABI transfers ownership once to its caller. Reset and destroy require
+// exclusive access. Ordinary calls borrow a live handle with local IRQs masked.
+pub linear struct CacheOwner { address: usize }
+impl CacheOwner {
+    pub fn new(cfg: Config) -> CacheOwner can(Alloc) {
+        let p = alloc_typed::[Cache](1);
+        if p as usize == 0 { return CacheOwner { address: 0 }; }
+        let gates = alloc_typed::[Gate](COUNT);
+        if gates as usize == 0 { free_typed::[Cache](p); return CacheOwner { address: 0 }; }
+        trust(RawPtr) {
+            *p = Cache { config: cfg, gates: gates, counters: [Counter { value: AtomicU64.new(0) }; 7], clock: SpinMutex::[usize].new(0) };
+            for i in 0usize..COUNT {
+                *ptr_add(gates, i) = Gate { lock: SpinMutex::[usize].new(0), seq: AtomicU64.new(1), stats: [AtomicU64.new(0); 7] };
+            }
+        }
+        reset_counters(p as usize);
+        return CacheOwner { address: p as usize };
+    }
+    pub fn publish(own self) -> usize { let CacheOwner { address } = move self; return address; }
+    pub fn dispose(own self) can(Alloc) {
+        let CacheOwner { address } = move self;
+        if address != 0 {
+            let p = trust(RawPtr) { address as *mut Cache };
+            free_typed::[Gate](trust(RawPtr) { (*p).gates });
+            free_typed::[Cache](p);
+        }
+    }
+}
+// Only the ABI teardown path consumes a published handle.
+pub fn dispose_empty(handle: *mut u8) can(Alloc) {
+    let owner = CacheOwner { address: handle as usize };
+    (move owner).dispose();
+}
+fn ptr(id: usize) -> *Cache { return trust(RawPtr) { id as *Cache }; }
+fn gate(id: usize, index: usize) -> *Gate { return trust(RawPtr) { ptr_add((*ptr(id)).gates, index) as *Gate }; }
+pub fn config(id: usize) -> Config { return trust(RawPtr) { (*ptr(id)).config }; }
+pub fn counter(id: usize, k: usize) -> u64 { return trust(RawPtr) { (*ptr(id)).counters[k].value.load(Ordering.Acquire) }; }
+pub fn set_count(id: usize, k: usize, n: u64) { trust(RawPtr) { (*ptr(id)).counters[k].value.store(n, Ordering.Release); } }
+pub fn add(id: usize, k: usize, n: u64) -> u64 { return trust(RawPtr) { (*ptr(id)).counters[k].value.fetch_add(n, Ordering.AcqRel) }; }
+pub fn reset_counters(id: usize) {
+    for k in 0usize..7usize { set_count(id, k, if k <= WB { 1u64 } else { 0u64 }); }
+    for i in 0usize..COUNT {
+        trust(RawPtr) {
+            (*gate(id, i)).seq.store(1, Ordering.Release);
+            for k in 0usize..7usize { (*gate(id, i)).stats[k].store(0, Ordering.Relaxed); }
+        }
+    }
+}
+// Journal epochs advance as a group. Check exhaustion before changing any
+// counter. The clock never calls a shard, even when invoked by a writer.
+pub fn bump(id: usize, mask: u32) -> u64 {
+    if mask == 8 { return add(id, WB, 1); }
+    if mask == 0 || mask > 7 { return 0; }
+    // A standalone VfsCache uses ordinary wrapping atomic increments.
+    if (mask == 1 || mask == 2) && !config(id).kernel { return add(id, trailing_zeros(mask) as usize, 1); }
+    return trust(RawPtr) { (*ptr(id)).clock.with::[u64](|inout unused| {
+                let first = trailing_zeros(mask) as usize;
+                let prev = counter(id, first);
+                for k in 0usize..3usize {
+                    if (mask & (1u32 << k)) != 0 && counter(id, k) == u64.MAX { return prev; }
+                }
+                for j in 0usize..3usize {
+                    let k = 2usize - j;
+                    if (mask & (1u32 << k)) != 0 { set_count(id, k, counter(id, k) + 1); }
+                }
+                return prev;
+            }) };
+}
+pub fn seq(id: usize, index: usize) -> u64 { return trust(RawPtr) { (*gate(id, index)).seq.load(Ordering.Acquire) }; }
+pub fn record(id: usize, cpu: usize, k: usize) { trust(RawPtr) { let _ = (*gate(id, CPU + (cpu & 63))).stats[k].fetch_add(1, Ordering.Relaxed); } }
+pub fn total(id: usize, k: usize) -> u64 {
+    var n = 0u64;
+    for i in CPU..COUNT { n = n +% trust(RawPtr) { (*gate(id, i)).stats[k].load(Ordering.Relaxed) }; }
+    return n;
+}
+
+// The guard binds sequence publication to the locked interval. Its address
+// slot holds the lazily allocated, table-specific state.
+pub linear struct ShardGuard { slot: *mut usize, owner: usize, index: usize }
+impl ShardGuard {
+    pub fn changed(self) {
+        trust(RawPtr) { let _ = (*gate(self.owner, self.index)).seq.fetch_add(1, Ordering.Release); }
+    }
+    pub fn close(own self, write: bool) {
+        if write { self.changed(); }
+        let ShardGuard { slot: _, owner: _, index: _ } = move self;
+    }
+    pub fn data(self) -> usize { return trust(RawPtr) { *self.slot }; }
+    pub fn set(self, n: usize) { trust(RawPtr) { *self.slot = n; } }
+}
+pub fn access[R](id: usize, index: usize, write: bool, f: inout scoped fn(ShardGuard) -> R can(Alloc)) -> R can(Alloc, LockLevel <= 1) {
+    return trust(RawPtr) { (*gate(id, index)).lock.with::[R](|inout address| {
+                let guard = ShardGuard { slot: trust(RawPtr) { raw_mut(inout address) }, owner: id, index: index };
+                defer (move guard).close(write);
+                return f(guard);
+            }) };
+}

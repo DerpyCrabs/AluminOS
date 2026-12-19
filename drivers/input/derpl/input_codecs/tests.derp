@@ -1,0 +1,275 @@
+import c_abi.{ ic_key, ic_mouse, ic_8042, ic_capabilities, ic_descriptor, ic_command, ic_touch, ic_layout, ic_bits, ic_decode, ic_absolute, ic_usage };
+import ps2.{ IcKeyboard, IcMouse };
+import events.{ IcEvent, KEY, BUTTON, RELATIVE, SCROLL, PRECISE };
+import i2c.{ IcPoint, IcTouch, SENSEL_VENDOR, SENSEL_PRODUCT };
+import hid.{ IcLive, resolution };
+import layout.{ empty, signed };
+
+fn check_event(e: IcEvent, kind: u16, code: u16, value: i32) can(Panic) {
+    assert_eq(e.kind, kind);
+    assert_eq(e.code, code);
+    assert_eq(e.value, value);
+}
+
+fn live() -> IcLive { return IcLive { keys: [0u16; 32], ..default }; }
+
+@test
+fn keyboard_edges_and_prefixes() can(Panic, LockLevel <= 2) {
+    var k = IcKeyboard { held: [0u64; 4], ..default };
+    check_event(ic_key(inout k, 1, 0x1e), KEY, 97, 0);
+    check_event(ic_key(inout k, 1, 0x1e), KEY, 97, 2);
+    check_event(ic_key(inout k, 1, 0x9e), KEY, 97, 1);
+    assert_eq(ic_key(inout k, 1, 0x9e).kind, 0u16);
+    let seq = "\xe1\x1d\x45\xe1\x9d\xc5\xe0\x2a\xe0\xaa\xfa";
+    for i in 0usize..seq.len() { assert_eq(ic_key(inout k, 1, seq[i]).kind, 0u16); }
+    check_event(ic_key(inout k, 1, 0x48), KEY, 0x110, 0);
+    check_event(ic_key(inout k, 1, 0x48), KEY, 0x110, 0);
+    assert_eq(ic_key(inout k, 1, 0xe0).kind, 0u16);
+    check_event(ic_key(inout k, 1, 0xc8), KEY, 0x110, 1);
+    assert_eq(ic_key(inout k, 1, 0xe0).kind, 0u16);
+    check_event(ic_key(inout k, 1, 0x30), KEY, 0x300, 0);
+}
+
+@test
+fn set_two_pause_break_and_extended_release() can(Panic, LockLevel <= 2) {
+    var k = IcKeyboard { held: [0u64; 4], ..default };
+    let seq = "\xe1\x14\x77\xe1\xf0\x14\xf0\x77\xe0\x12\xe0";
+    for i in 0usize..seq.len() { assert_eq(ic_key(inout k, 2, seq[i]).kind, 0u16); }
+    check_event(ic_key(inout k, 2, 0x75), KEY, 0x110, 0);
+    assert_eq(ic_key(inout k, 2, 0xe0).kind, 0u16);
+    assert_eq(ic_key(inout k, 2, 0xf0).kind, 0u16);
+    check_event(ic_key(inout k, 2, 0x75), KEY, 0x110, 1);
+    check_event(ic_key(inout k, 2, 0x1c), KEY, 97, 0);
+    check_event(ic_key(inout k, 2, 0x1c), KEY, 97, 2);
+    assert_eq(ic_key(inout k, 2, 0xf0).kind, 0u16);
+    check_event(ic_key(inout k, 2, 0x1c), KEY, 97, 1);
+    check_event(ic_key(inout k, 2, 0x83), KEY, 0x207, 0);
+}
+
+@test
+fn packet_sync_ninth_bit_overflow_and_wheel() can(Panic) {
+    var m = IcMouse { ..default };
+    var out = [IcEvent { ..default }; 8];
+    let seq = "\x00\x01\x07\x19\x02";
+    for i in 0usize..seq.len() { assert_eq(ic_mouse(inout m, 0, seq[i], out.as_mut_slice()), 0usize); }
+    assert_eq(ic_mouse(inout m, 0, 200, out.as_mut_slice()), 3usize);
+    check_event(out[0], BUTTON, 0, 1);
+    check_event(out[1], RELATIVE, 0, -254);
+    check_event(out[2], RELATIVE, 1, -200);
+    assert_eq(ic_mouse(inout m, 0, 0xc8, out.as_mut_slice()), 0usize);
+    assert_eq(ic_mouse(inout m, 0, 0xff, out.as_mut_slice()), 0usize);
+    assert_eq(ic_mouse(inout m, 0, 9, out.as_mut_slice()), 1usize);
+    check_event(out[0], BUTTON, 0, 0);
+    let next = "\x28\x00\xff";
+    for i in 0usize..3usize { assert_eq(ic_mouse(inout m, 4, next[i], out.as_mut_slice()), 0usize); }
+    assert_eq(ic_mouse(inout m, 4, 0x3f, out.as_mut_slice()), 4usize);
+    check_event(out[0], BUTTON, 3, 1);
+    check_event(out[1], BUTTON, 4, 1);
+    check_event(out[2], RELATIVE, 1, 1);
+    check_event(out[3], SCROLL, 1, -1);
+    for i in 0usize..3usize { assert_eq(ic_mouse(inout m, 3, next[i], out.as_mut_slice()), 0usize); }
+    assert_eq(ic_mouse(inout m, 3, 0x80, out.as_mut_slice()), 4usize);
+    check_event(out[3], SCROLL, 1, -128);
+}
+
+@test
+fn fadt_and_capabilities() can(Panic) {
+    var f = [0u8; 111];
+    f[109] = 2;
+    assert(!ic_8042(f[..]));
+    f[8] = 2;
+    assert(!ic_8042(f[..110]));
+    assert(ic_8042(f[..]));
+    assert_eq(ic_capabilities(1, 0), 1u8);
+    assert_eq(ic_capabilities(1, 4), 13u8);
+    assert_eq(ic_capabilities(2, 1), 11u8);
+}
+
+@test
+fn descriptor_and_commands() can(Panic) {
+    var raw: [u8; 30] = [30, 0, 0, 1, 48, 2, 2, 0, 3, 0, 64, 0, 0, 0, 0, 0, 5, 0, 6, 0, 47, 44, 53, 0, 0, 0, 0, 0, 0, 0];
+    let d = ic_descriptor(raw[..]);
+    assert_eq(d.vendor, SENSEL_VENDOR);
+    assert_eq(d.product, SENSEL_PRODUCT);
+    assert_eq(d.layout_length, 560u16);
+    assert_eq(ic_descriptor(raw[..29]).length, 0u16);
+    raw[10] = 2;
+    assert_eq(ic_descriptor(raw[..]).length, 0u16);
+    raw[11] = 4;
+    assert_eq(ic_descriptor(raw[..]).length, 0u16);
+    raw[10] = 0;
+    assert_eq(ic_descriptor(raw[..]).max_input, 1024u16);
+    raw[3] = 2;
+    assert_eq(ic_descriptor(raw[..]).length, 0u16);
+    var buf = [0u8; 10];
+    assert_eq(ic_command(d, 1, 0, 0, buf.as_mut_slice()), 4usize);
+    assert_eq(buf[3], 1u8);
+    assert_eq(ic_command(d, 8, 0, 0, buf.as_mut_slice()), 4usize);
+    assert_eq(buf[3], 8u8);
+    assert_eq(ic_command(d, 2, 0, 0, buf.as_mut_slice()), 0usize);
+    assert_eq(ic_command(d, 2, 15, 0, buf.as_mut_slice()), 0usize);
+    assert_eq(ic_command(d, 2, 11, 0, buf.as_mut_slice()), 6usize);
+    assert_eq(buf[2], 0x3bu8);
+    assert_eq(ic_command(d, 3, 4, 3, buf.as_mut_slice()[..9]), 0usize);
+    assert_eq(ic_command(d, 3, 4, 3, buf.as_mut_slice()), 10usize);
+    let bytes = "\x05\x00\x34\x03\x06\x00\x04\x00\x04\x03";
+    for i in 0usize..10usize { assert_eq(buf[i], bytes[i]); }
+}
+
+@test
+fn mouse_frames_and_truncation() can(Panic) {
+    var t = IcTouch { points: [IcPoint { ..default }; 5], ..default };
+    var out = [IcEvent { ..default }; 8];
+    assert_eq(ic_touch(inout t, "\0\0\x02\x01\x05\xfd", true, out.as_mut_slice()), 0usize);
+    assert_eq(ic_touch(inout t, "\x07\0\x02\x01\x05\xfd", true, out.as_mut_slice()), 0usize);
+    assert_eq(ic_touch(inout t, "\x06\0\x02\x01\x05\xfd", true, out.as_mut_slice()), 3usize);
+    check_event(out[0], BUTTON, 0, 1);
+    check_event(out[1], RELATIVE, 0, 5);
+    check_event(out[2], RELATIVE, 1, -3);
+    assert_eq(ic_touch(inout t, "\x02\x1f\0\0", false, out.as_mut_slice()[..1]), 1usize);
+    check_event(out[0], BUTTON, 1, 1);
+    assert_eq(ic_touch(inout t, "\x02\x1f\0\0", false, out.as_mut_slice()), 0usize);
+}
+
+@test
+fn pad_remainders_slot_swap_and_stale_tail() can(Panic) {
+    var t = IcTouch { points: [IcPoint { ..default }; 5], ..default };
+    var out = [IcEvent { ..default }; 8];
+    var p = [0u8; 30];
+    p[0] = 3;
+    p[1] = 7;
+    p[2] = 100;
+    p[6] = 11;
+    p[28] = 1;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 0usize);
+    p[2] = 99;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 0usize);
+    p[2] = 98;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 1usize);
+    check_event(out[0], RELATIVE, 0, -1);
+    p[28] = 2;
+    p[29] = 1;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 1usize);
+    check_event(out[0], BUTTON, 1, 1);
+    p[1] = 11;
+    p[6] = 7;
+    p[2] = 10;
+    p[7] = 108;
+    p[4] = 21;
+    p[9] = 20;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 2usize);
+    check_event(out[0], PRECISE, 1, -20);
+    check_event(out[1], PRECISE, 0, -10);
+    p[28] = 1;
+    p[29] = 0;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 1usize);
+    check_event(out[0], BUTTON, 1, 0);
+    p[29] = 1;
+    p[2] = 20;
+    assert_eq(ic_touch(inout t, p[..], false, out.as_mut_slice()), 2usize);
+    check_event(out[0], BUTTON, 0, 1);
+    check_event(out[1], RELATIVE, 0, 5);
+}
+
+@test
+fn bit_ranges_and_normalization() can(Panic) {
+    assert_eq(ic_bits("\x80\xab\x03", 7, 11), 0x757u32);
+    assert_eq(ic_bits("\xff\xff\xff\xff", 0, 32), u32.MAX);
+    assert_eq(ic_bits("\xff", 1, 8), 0u32);
+    assert_eq(ic_bits("\xff", 0, 33), 0u32);
+    assert_eq(signed(0x800, 12), -2048i32);
+    assert_eq(signed(0x80000000, 32), i32.MIN);
+    assert_eq(ic_absolute(0, -100, 100), 32767u16);
+    assert_eq(ic_absolute(0, i32.MIN, i32.MAX), 32767u16);
+    assert_eq(ic_absolute(90, 0, 80), 65535u16);
+    assert_eq(ic_absolute(-5, 0, 80), 0u16);
+    assert_eq(ic_usage(58), 0x201u16);
+}
+
+@test
+fn mouse_layout_offsets_and_drag_edges() can(Panic) {
+    let d: [u8; 52] = [
+        5, 1, 9, 2, 161, 1, 9, 1, 161, 0, 5, 9, 25, 1, 41, 3, 21, 0, 37, 1, 149, 3, 117, 1, 129, 2,
+        149, 1, 117, 5, 129, 1, 5, 1, 9, 48, 9, 49, 9, 56, 21, 129, 37, 127, 117, 8, 149, 3, 129, 6, 192, 192,
+    ];
+    var l = empty(0);
+    for i in 0usize..52usize { assert(!ic_layout(d[..i], 0, inout l)); }
+    assert(ic_layout(d[..], 0, inout l));
+    assert_eq(l.bits, 32u16);
+    assert_eq(l.fields[3].offset, 8u16);
+    assert_eq(l.fields[3].low, -127i32);
+    var s = live();
+    var out = [IcEvent { ..default }; 8];
+    assert_eq(ic_decode(inout s, inout l, "\x01\xff\x02\x01", out.as_mut_slice()), 4usize);
+    check_event(out[0], RELATIVE, 0, -1);
+    check_event(out[1], RELATIVE, 1, 2);
+    check_event(out[2], SCROLL, 1, -1);
+    check_event(out[3], BUTTON, 0, 1);
+    assert_eq(ic_decode(inout s, inout l, "\0\0", out.as_mut_slice()), 0usize);
+    assert_eq(ic_decode(inout s, inout l, "\0\x04\0\0", out.as_mut_slice()), 2usize);
+    check_event(out[0], RELATIVE, 0, 4);
+    check_event(out[1], BUTTON, 0, 0);
+}
+
+@test
+fn usage_array_modifiers_aliases_and_rollover() can(Panic) {
+    let d: [u8; 39] = [
+        5, 1, 9, 6, 161, 1, 5, 7, 25, 224, 41, 231, 21, 0, 37, 1, 117, 1, 149, 8, 129, 2,
+        117, 8, 149, 1, 129, 1, 25, 0, 41, 255, 37, 255, 149, 6, 129, 0, 192,
+    ];
+    var l = empty(0);
+    assert(ic_layout(d[..], 0, inout l));
+    assert_eq(l.caps, 1u8);
+    var s = live();
+    var out = [IcEvent { ..default }; 8];
+    assert_eq(ic_decode(inout s, inout l, "\x02\0\x04\x04\x28\x58\0\0", out.as_mut_slice()), 3usize);
+    check_event(out[0], KEY, 0x105, 0);
+    check_event(out[1], KEY, 97, 0);
+    check_event(out[2], KEY, 0x104, 0);
+    assert_eq(ic_decode(inout s, inout l, "\0\0\x01\0\0\0\0\0", out.as_mut_slice()), 0usize);
+    assert_eq(ic_decode(inout s, inout l, "\0\0\x58\0\0\0\0\0", out.as_mut_slice()), 2usize);
+    check_event(out[0], KEY, 0x105, 1);
+    check_event(out[1], KEY, 97, 1);
+    assert_eq(ic_decode(inout s, inout l, "\0\0\0\0\0\0\0\0", out.as_mut_slice()), 1usize);
+    check_event(out[0], KEY, 0x104, 1);
+}
+
+@test
+fn digitizer_bounds_and_independent_ids() can(Panic) {
+    let d: [u8; 74] = [
+        5, 13, 9, 5, 161, 1, 133, 4, 9, 34, 161, 2,
+        21, 0, 37, 1, 9, 71, 9, 66, 149, 2, 117, 1, 129, 2,
+        149, 1, 117, 6, 37, 63, 9, 81, 129, 2,
+        5, 1, 38, 0, 10, 117, 16, 85, 14, 101, 17, 9, 48, 53, 0, 70, 65, 5, 129, 2,
+        70, 32, 3, 38, 64, 6, 9, 49, 129, 2, 192,
+        164, 133, 7, 129, 1, 180, 192,
+    ];
+    var l = empty(0);
+    assert(ic_layout(d[..], 4, inout l));
+    assert_eq(l.bits, 48u16);
+    assert_eq(l.fingers, 1u8);
+    assert_eq(resolution(l.fields[3]), 19u32);
+    assert_eq(resolution(l.fields[4]), 20u32);
+    var s = live();
+    var out = [IcEvent { ..default }; 4];
+    assert_eq(ic_decode(inout s, inout l, "\x04\x03\x64\0\x10\0", out.as_mut_slice()), 0usize);
+    assert_eq(ic_decode(inout s, inout l, "\x07\x03\x80\0\x10\0", out.as_mut_slice()), 0usize);
+    assert_eq(ic_decode(inout s, inout l, "\x04\x03\xff\xff\x10\0", out.as_mut_slice()), 0usize);
+    assert_eq(ic_decode(inout s, inout l, "\x04\x03\x67\0\x0f\0", out.as_mut_slice()), 2usize);
+    check_event(out[0], RELATIVE, 0, 3);
+    check_event(out[1], RELATIVE, 1, -1);
+    assert(!ic_layout(d[..], 7, inout l));
+    assert_eq(l.count, 0u8);
+}
+
+@test
+fn malformed_items_and_nesting() can(Panic) {
+    var l = empty(0);
+    assert(!ic_layout("\xfe\0\0", 0, inout l));
+    assert(!ic_layout("\x85\0", 0, inout l));
+    assert(!ic_layout("\x75\x21", 0, inout l));
+    assert(!ic_layout("\xc0", 0, inout l));
+    assert(!ic_layout("\xb4", 0, inout l));
+    assert(!ic_layout("\xa4\xa4\xa4\xa4\xa4", 0, inout l));
+    assert(!ic_layout("\x75\x20\x96\xff\xff\x81\x01", 0, inout l));
+}

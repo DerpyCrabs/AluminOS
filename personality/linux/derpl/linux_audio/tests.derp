@@ -1,0 +1,274 @@
+import std.core.float.{ f32_to_bits };
+import c_abi.{ laud_open, laud_close, laud_pcm, laud_ioctl, laud_io, laud_poll, laud_mmap, laud_capture, laud_pulse_packet, laud_pulse_event };
+import pulse.{ laud_pulse_size };
+import mixer.{ laud_mix_frames, laud_mix_f32, laud_pending, get, put };
+
+fn call(id: u32, op: u32, b: MutSlice[u8]) -> i32 can(LockLevel <= 1) {
+    var none = [0u8; 1];
+    return laud_ioctl(id, op, 0, b, none.as_mut_slice(), 1234);
+}
+fn word(inout b: MutSlice[u8], pos: usize, v: u32) { put(inout b, pos, v as u64, 4); }
+fn params(inout b: MutSlice[u8], fmt: u32, ch: u32, rate: u32) {
+    word(inout b, 4, 8); word(inout b, 36, 1u32 << fmt); word(inout b, 68, 1);
+    for j in 0usize..12usize { word(inout b, 264 + 12 * j, u32.MAX); }
+    for k in [0usize, 4usize] {
+        word(inout b, 284 + k, ch);
+        word(inout b, 296 + k, rate);
+        word(inout b, 320 + k, 2);
+        word(inout b, 368 + k, 8);
+    }
+}
+fn setup(path: Slice[u8], fmt: u32, ch: u32, rate: u32) -> u32 can(LockLevel <= 1, Panic) {
+    var hw = [0u8; 608];
+    let id = laud_open(path, 0) as u32;
+    var b = hw.as_mut_slice();
+    params(inout b, fmt, ch, rate);
+    assert_eq(call(id, 0xc2604110, b[..]), 0i32);
+    assert_eq(get(b[..], 528, 4), rate as u64);
+    assert_eq(call(id, 0xc2604111, b[..]), 0i32);
+    var sw = [0u8; 136];
+    sw[4] = 1; sw[16] = 1; sw[32] = 1;
+    assert_eq(call(id, 0xc0884113, sw.as_mut_slice()), 0i32);
+    assert_eq(get(sw[..], 64, 8), 0x4000000000000000u64);
+    assert_eq(call(id, 0x4140, b[..]), 0i32);
+    return id;
+}
+fn pcm(fmt: u32, ch: u32, rate: u32) -> u32 can(LockLevel <= 1, Panic) {
+    return setup("/dev/snd/pcmC0D0p", fmt, ch, rate);
+}
+@test
+fn pcm_lifecycle() can(LockLevel <= 1, Panic) {
+    let id = pcm(2, 2, 48000);
+    var arg = [0u8; 288];
+    var data = [1u8, 0u8, 255u8, 255u8, 2u8, 0u8, 3u8, 0u8];
+    var out = [0i16; 4];
+    let cfg = laud_pcm(id);
+    assert(cfg.frame_bytes == 4 && cfg.capacity == 8 && cfg.state == 2 && !laud_pending());
+    assert_eq(laud_poll(id, 0), 4u32);
+    arg[16] = 2;
+    assert_eq(laud_ioctl(id, 0x40184150, 0, arg.as_mut_slice(), data.as_mut_slice(), 0), 0i32);
+    assert(laud_pending());
+    assert_eq(get(arg[..], 0, 8), 2u64);
+    assert_eq(call(id, 0x80084121, arg.as_mut_slice()), 0i32);
+    assert_eq(get(arg[..], 0, 8), 2u64);
+    assert_eq(laud_ioctl(id, 0x40044145, 1, arg.as_mut_slice(), data.as_mut_slice(), 0), 0i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 1), 1u32); assert(out[0] == 0);
+    assert_eq(call(id, 0x40044145, arg.as_mut_slice()), 0i32);
+    assert_eq(call(id, 0x4144, arg.as_mut_slice()), -11i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 2), 2u32);
+    assert(out[0] == 1 && out[1] == -1 && out[2] == 2 && out[3] == 3);
+    assert_eq(call(id, 0x4144, arg.as_mut_slice()), 0i32);
+    assert_eq(call(id, 0x4140, arg.as_mut_slice()), 0i32);
+    assert_eq(laud_io(id, false, data.as_mut_slice(), 0), 8i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 2), 2u32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 1), 1u32);
+    assert_eq(laud_poll(id, 0), 8u32);
+    assert_eq(laud_io(id, false, data.as_mut_slice(), 0), -32i32);
+    assert_eq(call(id, 0x80984120, arg.as_mut_slice()), 0i32);
+    assert(arg[0] == 4 && arg[40] == 2 && arg[48] == 2);
+    assert_eq(call(id, 0x4140, arg.as_mut_slice()), 0i32);
+    assert_eq(call(id, 0x4112, arg.as_mut_slice()), 0i32);
+    assert_eq(laud_close(id), 0i32);
+}
+@test
+fn sync_and_capture() can(LockLevel <= 1, Panic) {
+    let id = pcm(2, 2, 48000);
+    var arg = [0u8; 136]; var page = [0u8; 32]; var out = [0i16; 4];
+    page[0] = 99; arg[72] = 2;
+    assert_eq(laud_ioctl(id, 0xc0884123, 0, arg.as_mut_slice(), page.as_mut_slice(), 0), 0i32);
+    assert_eq(call(id, 0x4142, arg.as_mut_slice()), 0i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 2), 2u32); assert(out[0] == 99);
+    assert_eq(laud_mmap(id, arg.as_mut_slice(), page.as_mut_slice(), 10), 0i32);
+    assert(arg[0] == 3 && arg[8] == 2 && page[0] == 2);
+    assert_eq(laud_close(id), 0i32);
+    let mic = setup("/dev/snd/pcmC0D0c", 2, 2, 48000);
+    assert_eq(call(mic, 0x4142, arg.as_mut_slice()), 0i32);
+    assert_eq(laud_capture(mic, page[..8]), 2i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 1), 1u32);
+    assert_eq(laud_poll(mic, 0), 1u32);
+    var xfer = [0u8; 24]; xfer[16] = 2;
+    assert_eq(laud_ioctl(mic, 0x80184151, 0, xfer.as_mut_slice(), arg.as_mut_slice(), 0), 0i32);
+    assert(xfer[0] == 2 && arg[0] == 2);
+    assert_eq(laud_close(mic), 0i32);
+}
+@test
+fn clipping_and_phase() can(LockLevel <= 1, Panic) {
+    let a = pcm(14, 2, 48000);
+    let b = pcm(10, 2, 48000);
+    var fa = [0u8, 0u8, 64u8, 63u8, 0u8, 0u8, 64u8, 191u8];
+    var fb = [0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 192u8];
+    var out = [0i16; 6];
+    assert_eq(laud_io(a, false, fa.as_mut_slice(), 0), 8i32);
+    assert_eq(laud_io(b, false, fb.as_mut_slice(), 0), 8i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 1), 1u32);
+    assert(out[0] == i16.MAX && out[1] == i16.MIN);
+    assert_eq(laud_close(a), 0i32);
+    assert_eq(laud_io(b, false, fb.as_mut_slice(), 0), 8i32);
+    var floats: [f32; 2] = [0.0; 2];
+    assert_eq(laud_mix_f32(floats.as_mut_slice(), 1), 1u32);
+    assert(f32_to_bits(floats[0]) == 0x3f000000 && f32_to_bits(floats[1]) == 0xbf000000);
+    assert_eq(laud_close(b), 0i32);
+    let c = pcm(2, 1, 44100);
+    var ramp = [0u8, 0u8, 64u8, 6u8];
+    assert_eq(laud_io(c, false, ramp.as_mut_slice(), 0), 4i32);
+    assert_eq(laud_mix_frames(out.as_mut_slice(), 3), 3u32);
+    assert(out[0] == 0 && out[2] == 1470 && out[3] == 1470 && out[4] == 1600);
+    assert_eq(laud_close(c), 0i32);
+}
+@test
+fn controls_and_timer() can(LockLevel <= 1, Panic) {
+    let id = laud_open("/dev/snd/controlC0", 0) as u32;
+    var arg = [0u8; 1224]; var data = [0u8; 64];
+    arg[4] = 1;
+    assert_eq(laud_ioctl(id, 0xc0505510, 0, arg.as_mut_slice(), data.as_mut_slice(), 0), 0i32);
+    assert(arg[8] == 1 && arg[12] == 1 && data[0] == 1);
+    arg[0] = 1;
+    assert_eq(call(id, 0xc1105511, arg.as_mut_slice()), 0i32);
+    assert(arg[64] == 2 && arg[88] == 100);
+    assert_eq(call(id, 0xc4c85512, arg.as_mut_slice()), 0i32);
+    arg[72] = 101;
+    assert_eq(call(id, 0xc4c85513, arg.as_mut_slice()), -22i32);
+    arg[72] = 50;
+    assert_eq(call(id, 0xc4c85513, arg.as_mut_slice()), 0i32);
+    arg[72] = 0;
+    assert_eq(call(id, 0xc4c85512, arg.as_mut_slice()), 0i32);
+    assert(arg[72] == 50 && arg[80] == 100);
+    arg[72] = 100;
+    assert_eq(call(id, 0xc4c85513, arg.as_mut_slice()), 0i32);
+    assert_eq(laud_close(id), 0i32);
+    let timer = laud_open("/dev/snd/timer", 0) as u32;
+    assert_eq(call(timer, 0x54a0, arg.as_mut_slice()), 0i32);
+    assert_eq(laud_poll(timer, 2001234), 1u32);
+    assert_eq(laud_io(timer, true, data.as_mut_slice(), 2001234), 8i32);
+    assert_eq(get(data[..], 4, 4), 2u64);
+    assert_eq(laud_close(timer), 0i32);
+}
+fn net(inout b: MutSlice[u8], pos: usize, n: u32) {
+    for k in 0usize..4usize { b[pos + k] = (n >> (24 - 8 * k) as u32) as u8; }
+}
+fn number(inout b: MutSlice[u8], pos: usize, n: u32) { b[pos] = 76; net(inout b, pos + 1, n); }
+fn command(inout b: MutSlice[u8], n: usize, cmd: u32) {
+    for k in 0usize..n { b[k] = 0; }
+    net(inout b, 0, (n - 20) as u32); net(inout b, 4, u32.MAX);
+    number(inout b, 20, cmd); number(inout b, 25, 77);
+}
+fn auth(id: u32) can(LockLevel <= 1, Panic) {
+    var input = [0u8; 296]; var out = [0u8; 128];
+    var b = input.as_mut_slice();
+    command(inout b, 30, 20);
+    assert_eq(laud_pulse_packet(id, b[..30], out.as_mut_slice(), 0), 35i32);
+    assert(out[24] == 0 && out[34] == 1);
+    command(inout b, 296, 8); number(inout b, 30, 0xc0000023); b[35] = 120; net(inout b, 36, 256);
+    assert_eq(laud_pulse_packet(id, b[..], out.as_mut_slice(), 0), 35i32);
+    assert(out[24] == 2 && out[29] == 77 && out[34] == 13);
+    command(inout b, 32, 9); b[30] = 80; b[31] = 78;
+    assert_eq(laud_pulse_packet(id, b[..32], out.as_mut_slice(), 0), 35i32);
+    command(inout b, 30, 20);
+    assert_eq(laud_pulse_packet(id, b[..30], out.as_mut_slice(), 0), 83i32);
+    assert(out[30] == 116 && out[31] == 65);
+    command(inout b, 30, 22);
+    assert_eq(laud_pulse_packet(id, b[..30], out.as_mut_slice(), 0), 122i32);
+}
+fn create(id: u32) -> u32 can(LockLevel <= 1, Panic) {
+    var input = [0u8; 94]; var out = [0u8; 128];
+    var b = input.as_mut_slice();
+    command(inout b, 94, 3);
+    b[30] = 97; b[31] = 3; b[32] = 2; net(inout b, 33, 48000);
+    b[37] = 109; b[38] = 2; b[39] = 1; b[40] = 2;
+    number(inout b, 41, u32.MAX); b[46] = 78;
+    number(inout b, 47, 8); b[52] = 49;
+    number(inout b, 53, 8); number(inout b, 58, 0); number(inout b, 63, 4); number(inout b, 68, 0);
+    b[73] = 118; b[74] = 2; net(inout b, 75, 65536); net(inout b, 79, 65536);
+    for k in 83usize..92usize { b[k] = 48; }
+    b[92] = 80; b[93] = 78;
+    assert_eq(laud_pulse_packet(id, b[..], out.as_mut_slice(), 0), 100i32);
+    assert(out[24] == 2 && out[44] == 8);
+    return (out[31] as u32 << 24) | (out[32] as u32 << 16) | (out[33] as u32 << 8) | out[34] as u32;
+}
+@test
+fn pulse_playback_and_drain() can(LockLevel <= 1, Panic) {
+    let id = laud_open("/run/user/0/pulse/native", 0) as u32;
+    auth(id);
+    let stream = create(id);
+    var input = [0u8; 64]; var out = [0u8; 128]; var samples = [0i16; 4];
+    var b = input.as_mut_slice();
+    net(inout b, 0, 8); net(inout b, 4, stream);
+    b[20] = 80; b[22] = 12; b[24] = 16;
+    assert_eq(laud_pulse_packet(id, b[..28], out.as_mut_slice(), 0), 0i32);
+    assert_eq(laud_pulse_packet(id, b[..28], out.as_mut_slice(), 0), -11i32);
+    assert_eq(laud_mix_frames(samples.as_mut_slice(), 1), 1u32); assert(samples[0] == 0);
+    command(inout b, 45, 37); number(inout b, 30, stream);
+    b[35] = 118; b[36] = 2; net(inout b, 37, 32768); net(inout b, 41, 65536);
+    assert_eq(laud_pulse_packet(id, b[..45], out.as_mut_slice(), 0), 30i32);
+    command(inout b, 36, 41); number(inout b, 30, stream); b[35] = 48;
+    assert_eq(laud_pulse_packet(id, b[..36], out.as_mut_slice(), 0), 30i32);
+    assert_eq(laud_mix_frames(samples.as_mut_slice(), 1), 1u32);
+    assert(samples[0] == 10 && samples[1] == 12);
+    assert_eq(laud_pulse_event(id, out.as_mut_slice()), 40i32);
+    assert(out[24] == 61 && out[39] == 4);
+    assert_eq(laud_pulse_event(id, out.as_mut_slice()), 0i32);
+    command(inout b, 44, 14); number(inout b, 30, stream); b[35] = 84;
+    assert_eq(laud_pulse_packet(id, b[..44], out.as_mut_slice(), 0), 103i32);
+    command(inout b, 35, 12); number(inout b, 30, stream);
+    assert_eq(laud_pulse_packet(id, b[..35], out.as_mut_slice(), 0), 0i32);
+    assert_eq(laud_pulse_event(id, out.as_mut_slice()), 0i32);
+    assert_eq(laud_mix_frames(samples.as_mut_slice(), 1), 1u32);
+    assert(samples[0] == 2);
+    assert(!laud_pending());
+    assert_eq(laud_pulse_event(id, out.as_mut_slice()), 30i32);
+    assert(out[24] == 2 && out[29] == 77);
+    b[24] = 42; assert_eq(laud_pulse_packet(id, b[..35], out.as_mut_slice(), 0), 30i32);
+    b[24] = 4; assert_eq(laud_pulse_packet(id, b[..35], out.as_mut_slice(), 0), 30i32);
+    assert_eq(laud_close(id), 0i32);
+}
+@test
+fn bounds_and_exhaustion() can(LockLevel <= 1, Panic) {
+    assert_eq(laud_open("/run/user/0/pulse/native", 1000), -13i32);
+    assert_eq(laud_open("/dev/snd/missing", 0), -2i32);
+    var ids = [0u32; 16];
+    for j in 0usize..16usize { ids[j] = laud_open("/dev/snd/pcmC0D0p", 0) as u32; }
+    assert_eq(laud_open("/dev/snd/timer", 0), -24i32);
+    var short = [0u8; 32]; var mono = [0i16; 1];
+    assert_eq(laud_mix_frames(mono.as_mut_slice(), u32.MAX), 0u32);
+    assert_eq(call(ids[0], 0xc2604110, short.as_mut_slice()), -14i32);
+    var hw = [0u8; 608]; var b = hw.as_mut_slice();
+    params(inout b, 2, 2, 46000);
+    assert_eq(call(ids[0], 0xc2604110, b[..]), -22i32);
+    for j in 0usize..16usize { assert_eq(laud_close(ids[j]), 0i32); }
+    assert_eq(laud_close(ids[0]), -9i32);
+    let id = laud_open("/run/user/0/pulse/native", 0) as u32;
+    command(inout b, 30, 8);
+    assert_eq(laud_pulse_size(b[..19]), 0i32);
+    assert_eq(laud_pulse_size(b[..20]), 30i32);
+    assert_eq(laud_pulse_packet(id, b[..29], short.as_mut_slice(), 0), -11i32);
+    assert_eq(laud_pulse_packet(id, b[..30], short.as_mut_slice(), 0), -28i32);
+    b[0] = 255; assert_eq(laud_pulse_size(b[..]), -71i32);
+    assert_eq(laud_close(id), 0i32);
+}
+@test
+fn mixed_clients_and_isolation() can(LockLevel <= 1, Panic) {
+    let id = laud_open("/run/user/0/pulse/native", 0) as u32;
+    auth(id);
+    let stream = create(id);
+    let other = laud_open("/run/user/0/pulse/native", 0) as u32;
+    auth(other);
+    let device = pcm(2, 1, 48000);
+    var input = [0u8; 36]; var out = [0u8; 128]; var samples = [0i16; 4];
+    var b = input.as_mut_slice();
+    net(inout b, 0, 8); net(inout b, 4, stream);
+    b[20] = 100; b[22] = 50;
+    assert_eq(laud_pulse_packet(other, b[..28], out.as_mut_slice(), 0), -9i32);
+    assert_eq(laud_pulse_packet(id, b[..28], out.as_mut_slice(), 0), 0i32);
+    command(inout b, 36, 41); number(inout b, 30, stream); b[35] = 48;
+    assert_eq(laud_pulse_packet(id, b[..36], out.as_mut_slice(), 0), 30i32);
+    var mono = [0u8; 16]; mono[0] = 10;
+    assert_eq(laud_io(device, false, mono.as_mut_slice(), 0), 16i32);
+    assert_eq(laud_poll(device, 0), 0u32);
+    assert_eq(laud_mix_frames(samples.as_mut_slice(), 1), 1u32);
+    assert(samples[0] == 110 && samples[1] == 60);
+    assert_eq(laud_poll(device, 0), 4u32);
+    assert_eq(laud_close(id), 0i32);
+    assert_eq(laud_close(other), 0i32);
+    assert_eq(laud_close(device), 0i32);
+    assert(!laud_pending());
+}

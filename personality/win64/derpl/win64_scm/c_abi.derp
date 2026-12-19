@@ -1,3 +1,4 @@
+import std.kernel.alloc.{ LinearSlabPool };
 import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
 import model.{
     ERR_INVALID_HANDLE, ERR_NOT_ENOUGH_MEMORY, ERR_INVALID_PARAMETER, ERR_INSUFFICIENT_BUFFER,
@@ -56,11 +57,6 @@ pub linear struct HandleLease {
     service_id: u32,
 }
 
-enum HandleSlot {
-    Empty,
-    Live(HandleLease),
-}
-
 struct ServiceEntry {
     exists: bool = false,
     running: bool = false,
@@ -71,13 +67,17 @@ const EMPTY_ENTRY: ServiceEntry = ServiceEntry { exists: false, running: false }
 
 struct ScmTable {
     next: u64,
-    handles: [HandleSlot; MAX_HANDLES],
+    // Derp 0.26 cannot evaluate the slab constructor loop in a static.
+    // Four lazy slabs keep construction below the 4 KiB frame limit.
+    handles: [Option[LinearSlabPool[HandleLease, 32]]; 4],
+    available: u32,
     services: [ServiceEntry; MAX_SERVICES],
 }
 
 static TABLE: StaticIrqLinearOrderedMutex[ScmTable, 1] = StaticIrqLinearOrderedMutex::[ScmTable, 1].new(ScmTable {
         next: HANDLE_BASE,
-        handles: [HandleSlot.Empty; MAX_HANDLES],
+        handles: [None; 4],
+        available: 0xfu32,
         services: [
         STEAM_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY,
         EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY,
@@ -91,39 +91,56 @@ fn retire_lease(own lease: HandleLease) {
     let HandleLease { handle: _, kind: _, service_id: _ } = move lease;
 }
 
+struct HandleInfo {
+    slot: usize = MAX_HANDLES,
+    kind: u32 = 0u32,
+    service_id: u32 = 0u32,
+}
+
+// SCM handles are monotonic, independent of the recycled slab index.
 @max_stack(4096)
-fn is_live_manager(t: ScmTable, handle: u64) -> bool {
-    if handle < HANDLE_BASE {
-        return false;
-    }
-    for i in 0usize..MAX_HANDLES {
-        if let HandleSlot.Live(x) = t.handles[i] {
-            if x.handle == handle && x.kind == HANDLE_MANAGER {
-                return true;
+fn lookup_handle(t: ScmTable, handle: u64) -> HandleInfo
+ensures(result.slot <= MAX_HANDLES) {
+    if handle < HANDLE_BASE { return HandleInfo { ..default }; }
+    for group in 0usize..4usize {
+        if let Some(pool) = t.handles[group] {
+            for i in 0usize..32usize {
+                let slot = group * 32usize + i;
+                if let Some(info) = pool.with::[HandleInfo](i, |x| {
+                        if x.handle != handle { return HandleInfo { ..default }; }
+                        return HandleInfo { slot: slot, kind: x.kind, service_id: x.service_id };
+                    }) {
+                    if info.slot < MAX_HANDLES { return info; }
+                }
             }
         }
     }
-    return false;
+    return HandleInfo { ..default };
 }
 
 @max_stack(4096)
 fn lookup_service_id(t: ScmTable, handle: u64) -> u32
 ensures(result == 0u32 || (result >= 1u32 && result <= 16u32)) {
-    if handle < HANDLE_BASE {
-        return 0u32;
-    }
-    for i in 0usize..MAX_HANDLES {
-        if let HandleSlot.Live(x) = t.handles[i] {
-            if x.handle == handle && x.kind == HANDLE_SERVICE {
-                let idx = service_index(x.service_id);
-                if idx < MAX_SERVICES && t.services[idx].exists {
-                    return x.service_id;
-                }
-                return 0u32;
-            }
-        }
+    let info = lookup_handle(t, handle);
+    let idx = service_index(info.service_id);
+    if info.kind == HANDLE_SERVICE && idx < MAX_SERVICES && t.services[idx].exists {
+        return info.service_id;
     }
     return 0u32;
+}
+
+@max_stack(4096)
+fn release_handle(inout t: ScmTable, slot: usize) -> bool {
+    if slot >= MAX_HANDLES { return false; }
+    let group = slot / 32usize;
+    if let Some(pool) = inout t.handles[group] {
+        if let Some(lease) = pool.free(slot % 32usize) {
+            retire_lease(move lease);
+            t.available |= 1u32 << (group as u32);
+            return true;
+        }
+    }
+    return false;
 }
 
 @max_stack(4096)
@@ -140,16 +157,25 @@ ensures(result == 0u64 || result >= HANDLE_BASE) {
     if h == 0u64 {
         return 0u64;
     }
-    for i in 0usize..MAX_HANDLES {
-        let slot = inout t.handles[i];
+    let group = trailing_zeros(t.available) as usize;
+    if group >= 4usize { return 0u64; }
+    if let None = t.handles[group] {
+        let slot = inout t.handles[group];
         match move slot {
-            HandleSlot.Empty => {
-                slot = HandleSlot.Live(HandleLease { handle: h, kind: kind, service_id: service_id });
+            None => { slot = Some(LinearSlabPool::[HandleLease, 32].new()); },
+            Some(pool) => { slot = Some(move pool); },
+        }
+    }
+    if let Some(handles) = inout t.handles[group] {
+        match handles.alloc(HandleLease { handle: h, kind: kind, service_id: service_id }) {
+            Ok(_) => {
+                if handles.is_full() { t.available &= ~(1u32 << (group as u32)); }
                 t.next = h + 1u64;
                 return h;
             },
-            HandleSlot.Live(x) => {
-                slot = HandleSlot.Live(move x);
+            Err(lease) => {
+                retire_lease(move lease);
+                return 0u64;
             },
         }
     }
@@ -168,7 +194,7 @@ pub fn wscm_open_manager() -> u64 can(LockLevel <= 1) {
 @export("C")
 pub fn wscm_open_service(manager: u64, service_id: u32, inout out_handle: u64) -> u32 can(LockLevel <= 1) {
     return TABLE.with::[u32](|inout t| {
-            if !is_live_manager(t, manager) {
+            if lookup_handle(t, manager).kind != HANDLE_MANAGER {
                 return ERR_INVALID_HANDLE;
             }
             let idx = service_index(service_id);
@@ -188,26 +214,8 @@ pub fn wscm_open_service(manager: u64, service_id: u32, inout out_handle: u64) -
 @export("C")
 pub fn wscm_close_handle(handle: u64) -> u32 can(LockLevel <= 1) {
     return TABLE.with::[u32](|inout t| {
-            if handle < HANDLE_BASE {
-                return ERR_INVALID_HANDLE;
-            }
-            for i in 0usize..MAX_HANDLES {
-                let slot = inout t.handles[i];
-                match move slot {
-                    HandleSlot.Empty => {
-                        slot = HandleSlot.Empty;
-                    },
-                    HandleSlot.Live(x) => {
-                        if x.handle == handle {
-                            retire_lease(move x);
-                            slot = HandleSlot.Empty;
-                            return 0u32;
-                        }
-                        slot = HandleSlot.Live(move x);
-                    },
-                }
-            }
-            return ERR_INVALID_HANDLE;
+            let info = lookup_handle(t, handle);
+            return if release_handle(inout t, info.slot) { 0u32 } else { ERR_INVALID_HANDLE };
         });
 }
 
@@ -299,16 +307,7 @@ pub fn wscm_set_running(handle: u64, running: bool) -> u32 can(LockLevel <= 1) {
 pub fn wscm_reset() can(LockLevel <= 1) {
     let _ = TABLE.with::[u32](|inout t| {
             for i in 0usize..MAX_HANDLES {
-                let slot = inout t.handles[i];
-                match move slot {
-                    HandleSlot.Empty => {
-                        slot = HandleSlot.Empty;
-                    },
-                    HandleSlot.Live(x) => {
-                        retire_lease(move x);
-                        slot = HandleSlot.Empty;
-                    },
-                }
+                let _ = release_handle(inout t, i);
             }
             for j in 0usize..MAX_SERVICES {
                 t.services[j] = EMPTY_ENTRY;

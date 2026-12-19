@@ -1,0 +1,522 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.text.{ slice_eq, slice_find, slice_starts_with, slice_ends_with };
+import std.core.net.{ IpAddr };
+import common.{ Field, ci, Reply, result, ok, fail, yes, send, copied, digit, before, line_end, INVALID, LIMIT, INCOMPLETE };
+import request.{ dns, route, serialize };
+
+pub const CAPACITY: u32 = 1u32;
+pub const EXHAUSTED: u32 = 2u32;
+pub const INVALID_ROUTE: u32 = 3u32;
+pub const INVALID_LIMITS: u32 = 4u32;
+pub const INVALID_TIME: u32 = 5u32;
+pub const TIMEOUT: u32 = 6u32;
+pub const CANCELLED: u32 = 7u32;
+pub const HTTP: u32 = 8u32;
+pub const NETWORK: u32 = 9u32;
+pub const TLS: u32 = 10u32;
+pub const WOULD_BLOCK: u32 = 11u32;
+pub const NET_CLOSED: u32 = 12u32;
+pub const TLS_CLOSED: u32 = 13u32;
+pub const TRUNCATED: u32 = 14u32;
+const WAIT: u32 = 1u32;
+const RESOLVE: u32 = 2u32;
+const FIXED: u32 = 3u32;
+const DECIDE: u32 = 4u32;
+const APPROVED: u32 = 5u32;
+const CONNECTED: u32 = 6u32;
+
+// IPv4 numbers use network order. Flags select queued admission (1),
+// destination approval (2), TLS (4), fixed route (8), proxy (16),
+// persistent request (32) and cross-origin field filtering (64).
+@repr(C)
+pub struct Admission {
+    pub now: usize, pub timeout: u32, pub polls: u32, pub flags: u32,
+    pub address: u32, pub dns_server: u32, pub service: u16, pub proxy_service: u16,
+    pub start_error: u32,
+}
+fn valid_ip(a: u32) -> bool {
+    let high = a >> 24u32;
+    return high > 0 && high != 127 && high < 224;
+}
+fn ipv4(s: Slice[u8]) -> Option[u32] {
+    if let Some(ip) = IpAddr.parse(s) {
+        if let IpAddr.V4(b) = ip {
+            return Some((b[0] as u32 << 24u32) | (b[1] as u32 << 16u32) | (b[2] as u32 << 8u32) | b[3] as u32);
+        }
+    }
+    return None;
+}
+fn without_dot(s: Slice[u8]) -> Slice[u8] {
+    if slice_ends_with(s, ".") { return s[..s.len() - 1]; }
+    return s;
+}
+pub fn needs_dns(name: Slice[u8], plain_or_proxy: bool) -> bool {
+    if !plain_or_proxy { return true; }
+    var n = name.len();
+    while n > 0 && name[n - 1] == '.' { n -= 1; }
+    return ipv4(name[..n]) == None;
+}
+fn tunnel(inout out: StrBuf, host: Slice[u8], service: u16) can(Alloc) {
+    out.clear();
+    out.append("CONNECT ");
+    out.append(host);
+    out.write_byte(':');
+    out.write_u64(service as u64);
+    out.append(" HTTP/1.1\r\nHost: ");
+    out.append(host);
+    out.write_byte(':');
+    out.write_u64(service as u64);
+    out.append("\r\n\r\n");
+}
+fn target(address: u32, inout buf: StrBuf) can(Alloc) {
+    for i in 0u32..4 {
+        if i != 0 { buf.write_byte('.'); }
+        buf.write_u64(((address >> ((3u32 - i) * 8u32)) & 255) as u64);
+    }
+}
+pub linear struct Session {
+    wire: StrBuf, offset: usize, offered: usize, persistent: bool, head: bool,
+    id: usize, stream: usize, phase: u32, initial: u32, due: usize, polls: u32,
+    paused: bool, policy: bool, secure: bool, handshaking: bool, activated: bool,
+    replay: bool, sent: bool, started: bool, retried: bool, progress: usize,
+    address: u32, alternatives: Vec[u32], next: usize, peer: bool, peer_address: u32,
+    peer_dns: bool, service: u16, authority: StrBuf, connect: StrBuf, reply: StrBuf, established: bool,
+}
+impl Session {
+    pub fn dispose(own self) can(Alloc) {
+        let Session { wire, offset: _, offered: _, persistent: _, head: _, id: _, stream: _, phase: _, initial: _, due: _, polls: _, paused: _, policy: _, secure: _, handshaking: _, activated: _, replay: _, sent: _, started: _, retried: _, progress: _, address: _, alternatives, next: _, peer: _, peer_address: _, peer_dns: _, service: _, authority, connect, reply, established: _ } = move self;
+        (move wire).dispose();
+        (move alternatives).dispose();
+        (move authority).dispose();
+        (move connect).dispose();
+        (move reply).dispose();
+    }
+    fn new(id: usize, a: Admission, name: Slice[u8], authority: Slice[u8], method: Slice[u8], proxy: Slice[u8], path: Slice[u8], fields: Slice[Field], data: Slice[u8], body: Slice[u8]) -> Result[Session, u32] can(Alloc) {
+        let policy = (a.flags & 2) != 0;
+        let secure = (a.flags & 4) != 0;
+        let fixed = (a.flags & 8) != 0;
+        let proxied = (a.flags & 16) != 0;
+        if !fixed { ensure(a.service != 0, INVALID_ROUTE); }
+        ensure(route(name, authority), INVALID_ROUTE);
+        var wire = StrBuf.new();
+        errdefer (move wire).dispose();
+        let flags = 1u32 | ((a.flags >> 4u32) & 6);
+        let built = serialize(method, path, authority, fields, data, body, flags, inout wire);
+        ensure(built.error == 0, HTTP);
+        ensure(a.now <= 4611686018427387usize, NETWORK);
+        var address = a.address;
+        var resolve = !fixed;
+        var peer_dns = false;
+        var peer_address = 0u32;
+        var connect = StrBuf.new();
+        errdefer (move connect).dispose();
+        if fixed {
+            ensure(a.service != 0 && valid_ip(address), NETWORK);
+        } else {
+            ensure(a.service != 0 && (!proxied || a.proxy_service != 0), INVALID_ROUTE);
+            let host = without_dot(if proxied { proxy } else { name });
+            var numeric = proxied || policy || !secure;
+            for i in 0usize..host.len() { if host[i] != '.' && !digit(host[i]) { numeric = false; break; } }
+            if numeric {
+                if let Some(ip) = ipv4(host) { address = ip; resolve = false; }
+                else { return Err(INVALID_ROUTE); }
+            } else { ensure(valid_ip(a.dns_server), NETWORK); }
+            ensure(host.len() <= 253 && dns(host, false), NETWORK);
+            if proxied {
+                tunnel(inout connect, name, a.service);
+                ensure(!connect.failed(), CAPACITY);
+                if policy {
+                    peer_dns = resolve;
+                    peer_address = address;
+                    if let Some(ip) = ipv4(name) { address = ip; resolve = false; }
+                    else { resolve = true; }
+                }
+            }
+        }
+        let phase = if resolve { RESOLVE } else if policy { FIXED } else { CONNECTED };
+        let due = if a.timeout == 0 { 0usize } else { a.now + a.timeout as usize };
+        let bound = try StrBuf.from_slice(authority) else |e| return Err(CAPACITY);
+        return Ok(Session { wire: move wire, offset: 0, offered: 0, persistent: (flags & 2) != 0, head: slice_eq(method, "HEAD"), id: id, stream: 0, phase: phase, initial: phase, due: due, polls: a.polls, paused: false, policy: policy,
+                secure: secure, handshaking: secure, activated: false, replay: slice_eq(method, "GET") || slice_eq(method, "HEAD"),
+                sent: false, started: false, retried: false, progress: a.now, address: address, alternatives: Vec::[u32].new(), next: 0,
+                peer: policy && proxied, peer_address: peer_address, peer_dns: peer_dns, service: a.service,
+                authority: move bound, connect: move connect, reply: StrBuf.new(), established: false });
+    }
+    fn alternate(self) -> usize {
+        if self.phase != CONNECTED || !self.handshaking || self.next >= self.alternatives.len() { return 0; }
+        return checked_add(self.progress, 3000usize) ?? usize.MAX;
+    }
+    fn retry(inout self, error: u32, now: usize) -> bool {
+        let more = self.next < self.alternatives.len();
+        if error != TIMEOUT {
+            if error != NET_CLOSED && error != TLS_CLOSED && error != TRUNCATED { return false; }
+            if self.phase != CONNECTED || self.started || self.sent && !self.replay || self.retried && !more { return false; }
+        } else if self.alternate() == 0 || self.alternate() > now { return false; }
+        self.retried = true;
+        self.stream = 0;
+        self.offset = 0;
+        self.offered = 0;
+        self.sent = false;
+        self.activated = false;
+        self.handshaking = self.secure;
+        self.progress = now;
+        self.established = false;
+        self.reply.clear();
+        if more {
+            self.address = self.alternatives.as_slice()[self.next];
+            self.next += 1;
+        }
+        return true;
+    }
+    fn approve(inout self, now: usize) -> Reply can(Alloc) {
+        if self.phase != APPROVED { return fail(INVALID_ROUTE); }
+        self.phase = CONNECTED;
+        if self.peer {
+            var host = StrBuf.new();
+            defer (move host).dispose();
+            target(self.address, inout host);
+            tunnel(inout self.connect, host.as_slice(), self.service);
+            if host.failed() || self.connect.failed() { return fail(CAPACITY); }
+            self.peer = false;
+            self.alternatives.clear();
+            self.next = 0;
+            self.address = self.peer_address;
+            if self.peer_dns { self.phase = RESOLVE; }
+        }
+        self.progress = now;
+        return result(self.id, self.address as usize, self.phase);
+    }
+    pub fn resolve(inout self, addresses: Slice[u32], now: usize) -> Reply can(Alloc) {
+        if self.phase == FIXED { self.phase = DECIDE; }
+        else if self.phase == RESOLVE {
+            if addresses.len() == 0 { return fail(NETWORK); }
+            self.address = addresses[0];
+            self.progress = now;
+            try self.alternatives.extend_from_slice(addresses[1..]) else |e| return fail(CAPACITY);
+            self.phase = if self.policy { DECIDE } else { CONNECTED };
+        } else { return fail(INVALID_ROUTE); }
+        return result(self.id, self.address as usize, self.phase);
+    }
+    pub fn proxy(inout self, read: bool, input: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if self.phase != CONNECTED || self.connect.is_empty() { return fail(INVALID); }
+        if !read { return copied(dst, self.connect); }
+        if self.established { return ok(1); }
+        if self.reply.len() == 16384 || input.len() > 16384 - self.reply.len() { return fail(LIMIT); }
+        self.reply.append(input);
+        if self.reply.failed() { return fail(LIMIT); }
+        let s = self.reply.as_slice();
+        if let Some(end) = slice_find(s, "\r\n\r\n") {
+            if end + 4 != s.len() || !slice_starts_with(s, "HTTP/1.1 ") && !slice_starts_with(s, "HTTP/1.0 ") { return fail(INVALID); }
+            let status = before(s[9..line_end(s)], ' ');
+            if status.len() != 3 || status[0] != '2' || !digit(status[1]) || !digit(status[2]) { return fail(INVALID); }
+            self.established = true;
+            self.reply.clear();
+            return ok(1);
+        }
+        return ok(0);
+    }
+    // Check the stream identity before touching replay state. A response
+    // byte, including one in a rejected batch, permanently disables replay.
+    pub fn incoming(inout self, stream: usize, n: usize, now: usize) -> Reply {
+        if self.stream != stream || self.phase != CONNECTED || self.paused { return ok(0); }
+        if n != 0 {
+            self.started = true;
+            self.progress = now;
+            if !self.sent { return fail(INVALID); }
+        }
+        return ok(1);
+    }
+    // Acknowledge only plaintext accepted by TCP or TLS. The caller sizes
+    // dst to its current write credit. kind 1 writes, 2 reads, 3 drives TLS,
+    // 4 advances CONNECT, 5 flushes ciphertext, 6 drains decoded content.
+    // State flags: connecting, failed, pending ciphertext, drain, TLS read
+    // finished this step. The network owns the encrypted output bytes.
+    pub fn io(inout self, accepted: usize, state: u32, dst: MutSlice[u8]) -> Reply {
+        if self.phase != CONNECTED { return ok(0); }
+        if accepted > self.offered { return fail(HTTP); }
+        self.offset += accepted;
+        self.offered = 0;
+        if accepted != 0 { self.sent = true; }
+        if (state & 8) != 0 { return result(0, 0, if self.paused { 0u32 } else { 6u32 }); }
+        if (state & 2) != 0 { return fail(NET_CLOSED); }
+        if (state & 4) != 0 { return result(0, 0, 5); }
+        if self.paused || (state & 1) != 0 { return ok(0); }
+        if !self.connect.is_empty() && !self.established { return result(0, 16384 - self.reply.len(), 4); }
+        if self.secure && (self.handshaking || (state & 16) == 0) { return result(0, 0, 3); }
+        let left = self.wire.len() - self.offset;
+        if left == 0 { return result(0, if self.secure { 0usize } else { 16384usize }, 2); }
+        let n = if left > dst.len() { dst.len() } else { left };
+        for i in 0usize..n { dst[i] = self.wire.as_slice()[self.offset + i]; }
+        self.offered = n;
+        return result(n, left, 1);
+    }
+    // Snapshot, pause, resume, allow, start approved peer, note write,
+    // authenticated byte, wire progress, TLS activation, TLS ready,
+    // resumption eligibility and alternate wake.
+    pub fn update(inout self, action: u32, now: usize) -> Reply can(Alloc) {
+        if action == 0 { return result(self.id, self.address as usize, self.phase); }
+        if action == 1 || action == 2 { self.paused = action == 1; return ok(1); }
+        if action == 3 {
+            if self.phase != DECIDE { return ok(0); }
+            self.phase = APPROVED;
+            self.policy = false;
+            return ok(1);
+        }
+        if action == 4 { return self.approve(now); }
+        if action == 10 { return yes(!self.secure || !self.activated); }
+        if action == 11 { return ok(self.alternate()); }
+        if action == 12 { return yes(self.paused); }
+        if self.phase != CONNECTED { return ok(0); }
+        if action == 5 { self.sent = true; self.offset = self.wire.len(); self.offered = 0; }
+        else if action == 6 {
+            self.started = true;
+            if self.secure && !self.sent { return fail(HTTP); }
+        } else if action == 7 { self.progress = now; }
+        else if action == 8 { self.activated = true; }
+        else if action == 9 { self.handshaking = false; self.activated = true; }
+        else { return ok(0); }
+        return ok(1);
+    }
+}
+
+// An idle socket belongs to the same manager and caller security partition.
+// Proxy tunnels require a separate origin binding and are never cached.
+linear struct Idle {
+    token: usize, partition: usize, address: u32, service: u16, secure: bool, authority: StrBuf,
+}
+impl Idle {
+    pub fn dispose(own self) can(Alloc) {
+        let Idle { token: _, partition: _, address: _, service: _, secure: _, authority } = move self;
+        (move authority).dispose();
+    }
+}
+pub linear struct Manager {
+    idle: LinearVec[Idle],
+    sessions: LinearVec[Session], waiting: LinearVec[Session], clock: usize, next: usize, bounded: bool,
+    notices: Vec[Reply], first: usize,
+}
+impl Manager {
+    pub fn new(bounded: bool) -> Manager {
+        return Manager { idle: LinearVec::[Idle].new(), sessions: LinearVec::[Session].new(), waiting: LinearVec::[Session].new(), clock: 0,
+            next: 1, bounded: bounded, notices: Vec::[Reply].new(), first: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Manager { idle, sessions, waiting, clock: _, next: _, bounded: _, notices, first: _ } = move self;
+        (move idle).dispose();
+        (move sessions).dispose();
+        (move waiting).dispose();
+        (move notices).dispose();
+    }
+    pub fn stream_flags(self, id: usize) -> u32 {
+        for i in 0usize..self.sessions.len() {
+            if self.sessions.at[i].id == id {
+                var flags = 2u32;
+                if self.sessions.at[i].head { flags |= 1; }
+                if self.sessions.at[i].persistent { flags |= 4; }
+                return flags;
+            }
+        }
+        return 0;
+    }
+    pub fn bind(inout self, id: usize, stream: usize) -> bool {
+        for i in 0usize..self.sessions.len() {
+            if self.sessions.at[i].id == id && self.sessions.at[i].stream == 0 && !self.sessions.at[i].started {
+                self.sessions.at[i].stream = stream;
+                return true;
+            }
+        }
+        return false;
+    }
+    // A successful handoff finishes this session with phase zero: the
+    // caller retains the socket until checkout or an idle release notice.
+    pub fn recycle(inout self, id: usize, stream: usize, partition: usize, token: usize) -> Reply can(Alloc) {
+        if token == 0 || partition == 0 { return ok(0); }
+        for j in 0usize..self.idle.len() { if self.idle.at[j].token == token { return ok(0); } }
+        for i in 0usize..self.sessions.len() {
+            if self.sessions.at[i].id != id { continue; }
+            if !self.sessions.at[i].persistent || self.sessions.at[i].offset != self.sessions.at[i].wire.len() || self.sessions.at[i].stream != stream || self.sessions.at[i].phase != CONNECTED || !self.sessions.at[i].connect.is_empty() || !self.sessions.at[i].sent || !self.sessions.at[i].started { return ok(0); }
+            try self.notices.reserve(self.info().value + self.idle.len() + 1) else |e| return fail(CAPACITY);
+            let name = try self.sessions.at[i].authority.clone() else |e| return fail(CAPACITY);
+            let idle = Idle { token: token, partition: partition, address: self.sessions.at[i].address, service: self.sessions.at[i].service,
+                secure: self.sessions.at[i].secure, authority: move name };
+            try self.idle.push_or_dispose(move idle) else |e| return fail(CAPACITY);
+            if let Some(s) = self.sessions.remove(i) { (move s).dispose(); }
+            let _ = self.notices.push(result(id, 0, 1));
+            return ok(1);
+        }
+        return ok(0);
+    }
+    pub fn checkout(inout self, id: usize, partition: usize) -> Reply can(Alloc) {
+        for i in 0usize..self.sessions.len() {
+            if self.sessions.at[i].id != id { continue; }
+            if !self.sessions.at[i].persistent || self.sessions.at[i].phase != CONNECTED || !self.sessions.at[i].connect.is_empty() || self.sessions.at[i].sent || self.sessions.at[i].activated || self.sessions.at[i].retried { return ok(0); }
+            for j in 0usize..self.idle.len() {
+                if self.idle.at[j].partition != partition || self.idle.at[j].secure != self.sessions.at[i].secure
+                || self.idle.at[j].service != self.sessions.at[i].service || self.idle.at[j].address != self.sessions.at[i].address
+                || !ci(self.idle.at[j].authority.as_slice(), self.sessions.at[i].authority.as_slice()) { continue; }
+                let token = self.idle.at[j].token;
+                if let Some(idle) = self.idle.remove(j) { (move idle).dispose(); }
+                self.sessions.at[i].activated = true;
+                self.sessions.at[i].handshaking = false;
+                return ok(token);
+            }
+        }
+        return ok(0);
+    }
+    fn full(self) -> bool { return self.bounded && self.sessions.len() >= 32; }
+    pub fn info(self) -> Reply { return result(self.sessions.len() + self.waiting.len(), self.waiting.len(), 0); }
+    pub fn start(inout self, a: Admission, name: Slice[u8], authority: Slice[u8], method: Slice[u8], proxy: Slice[u8], path: Slice[u8], fields: Slice[Field], data: Slice[u8], body: Slice[u8]) -> Reply can(Alloc) {
+        let queue = (a.flags & 1) != 0;
+        let active = self.info().value;
+        if self.bounded && active >= (if queue { 256usize } else { 32usize }) { return fail(CAPACITY); }
+        if self.next == usize.MAX { return fail(EXHAUSTED); }
+        if a.now < self.clock { return fail(INVALID_TIME); }
+        if (a.timeout == 0) != (a.polls == 0) { return fail(INVALID_LIMITS); }
+        if a.now > usize.MAX - a.timeout as usize { return fail(INVALID_TIME); }
+        try self.sessions.reserve(self.waiting.len() + 1) else |e| return fail(CAPACITY);
+        try self.waiting.reserve(1) else |e| return fail(CAPACITY);
+        try self.notices.reserve(active + self.idle.len() + 1) else |e| return fail(CAPACITY);
+        var s = try Session.new(self.next, a, name, authority, method, proxy, path, fields, data, body) else |e| return fail(e);
+        let wait = queue && (self.full() || !self.waiting.is_empty() || a.start_error == WOULD_BLOCK);
+        if !wait && a.start_error != 0 { (move s).dispose(); return fail(a.start_error); }
+        if wait { s.phase = WAIT; }
+        let r = result(s.id, s.address as usize, s.phase);
+        if wait { try self.waiting.push_or_dispose(move s) else |e| return fail(CAPACITY); }
+        else { try self.sessions.push_or_dispose(move s) else |e| return fail(CAPACITY); }
+        self.clock = a.now;
+        self.next += 1;
+        return r;
+    }
+    pub fn visit(inout self, id: usize, f: inout scoped fn(inout Session) -> Reply can(Alloc)) -> Reply can(Alloc) {
+        for i in 0usize..self.sessions.len() { if self.sessions.at[i].id == id { return f(inout self.sessions.at[i]); } }
+        for i in 0usize..self.waiting.len() { if self.waiting.at[i].id == id { return f(inout self.waiting.at[i]); } }
+        return ok(0);
+    }
+    // Notice kind 1 finishes a request, 2 retries the same ID. detail
+    // carries the previous phase for release, or the next peer on retry.
+    // Retry releases the prior parser binding. Drop the old parser and
+    // bind a new one. Kind 3 releases an idle socket by token.
+    pub fn take(inout self) -> Reply {
+        if self.first == self.notices.len() { return ok(0); }
+        let r = self.notices.as_slice()[self.first];
+        self.first += 1;
+        if self.first == self.notices.len() { self.first = 0; self.notices.clear(); }
+        return r;
+    }
+    fn retire(inout self, own s: Session, error: u32) can(Alloc) {
+        var r = result(s.id, s.phase as usize, 1);
+        r.error = error;
+        let _ = self.notices.push(r);
+        (move s).dispose();
+    }
+    pub fn finish(inout self, id: usize, error: u32) -> Reply can(Alloc) {
+        for i in 0usize..self.sessions.len() {
+            if self.sessions.at[i].id == id {
+                if error == NET_CLOSED || error == TLS_CLOSED || error == TRUNCATED {
+                    try self.notices.reserve(self.info().value + self.idle.len() + 1) else |e| return fail(CAPACITY);
+                }
+                var retry = false;
+                if error != TIMEOUT { retry = self.sessions.at[i].retry(error, self.clock); }
+                if retry {
+                    var r = result(id, self.sessions.at[i].address as usize, 2);
+                    r.error = error;
+                    let _ = self.notices.push(r);
+                    return ok(2);
+                }
+                if let Some(s) = self.sessions.remove(i) { self.retire(move s, error); }
+                return ok(1);
+            }
+        }
+        for i in 0usize..self.waiting.len() {
+            if self.waiting.at[i].id == id {
+                if let Some(s) = self.waiting.remove(i) { self.retire(move s, error); }
+                return ok(1);
+            }
+        }
+        return ok(0);
+    }
+    pub fn shutdown(inout self, error: u32) -> Reply can(Alloc) {
+        let n = self.info().value;
+        while let Some(idle) = self.idle.pop() {
+            let _ = self.notices.push(result(idle.token, 0, 3));
+            (move idle).dispose();
+        }
+        while let Some(s) = self.waiting.remove(0) { self.retire(move s, error); }
+        while let Some(s) = self.sessions.remove(0) { self.retire(move s, error); }
+        return ok(n);
+    }
+    // I/O readiness bits correspond to writable tunnel, pending decoded
+    // output, plain request write, readable socket, writable ciphertext.
+    // Use usize.MAX for no scheduled network deadline. Masks follow active
+    // session order, obtainable through the indexed snapshot.
+    pub fn active(self, i: usize) -> Reply {
+        if i >= self.sessions.len() { return ok(0); }
+        return result(self.sessions.at[i].id, self.sessions.at[i].address as usize, self.sessions.at[i].phase);
+    }
+    pub fn wake(self, now: usize, network: usize, readiness: Slice[u32]) -> Reply {
+        if now < self.clock { return fail(INVALID_TIME); }
+        if !self.waiting.is_empty() && !self.full() { return ok(now); }
+        var when = network;
+        for i in 0usize..self.sessions.len() {
+            let phase = self.sessions.at[i].phase;
+            if phase == FIXED || phase == APPROVED { return ok(now); }
+            if phase != CONNECTED { continue; }
+            let mask = if i < readiness.len() { readiness[i] } else { 0u32 };
+            if (mask & 16) != 0 || (mask & 4) != 0 && !self.sessions.at[i].secure || !self.sessions.at[i].paused && (mask & 11) != 0 { return ok(now); }
+            let alt = self.sessions.at[i].alternate();
+            if alt != 0 && alt < when { when = alt; }
+        }
+        return ok(if when < now { now } else { when });
+    }
+    // Age waiting work first. Promote only after the caller has advanced
+    // the active connections and released completions.
+    pub fn tick(inout self, now: usize, fault: u32) -> Reply can(Alloc) {
+        if now < self.clock { return self.shutdown(INVALID_TIME); }
+        self.clock = now;
+        if fault != 0 { return self.shutdown(fault); }
+        var i = 0usize;
+        while i < self.waiting.len() {
+            let due = self.waiting.at[i].due;
+            if due != 0 && (now >= due || self.waiting.at[i].polls == 0) {
+                if let Some(s) = self.waiting.remove(i) { self.retire(move s, TIMEOUT); }
+            } else {
+                if due != 0 { self.waiting.at[i].polls -= 1; }
+                i += 1;
+            }
+        }
+        i = 0;
+        while i < self.sessions.len() {
+            let due = self.sessions.at[i].due;
+            if due != 0 && (now >= due || self.sessions.at[i].polls == 0) {
+                if let Some(s) = self.sessions.remove(i) { self.retire(move s, TIMEOUT); }
+                continue;
+            }
+            let alt = self.sessions.at[i].alternate();
+            if alt != 0 && alt <= now {
+                try self.notices.reserve(self.info().value + self.idle.len() + 1) else |e| return fail(CAPACITY);
+                let _ = self.sessions.at[i].retry(TIMEOUT, now);
+                var r = result(self.sessions.at[i].id, self.sessions.at[i].address as usize, 2);
+                r.error = TIMEOUT;
+                let _ = self.notices.push(r);
+            } else if due != 0 { self.sessions.at[i].polls -= 1; }
+            i += 1;
+        }
+        return self.info();
+    }
+    pub fn promote(inout self, peek: bool, error: u32) -> Reply can(Alloc) {
+        if self.full() || self.waiting.is_empty() { return ok(0); }
+        let r = result(self.waiting.at[0].id, self.waiting.at[0].address as usize, self.waiting.at[0].initial);
+        if peek { return r; }
+        if error == WOULD_BLOCK { return ok(0); }
+        if let Some(item) = self.waiting.remove(0) {
+            var s = move item;
+            if error != 0 { self.retire(move s, error); }
+            else {
+                s.phase = s.initial;
+                try self.sessions.push_or_dispose(move s) else |e| return fail(CAPACITY);
+            }
+        }
+        return r;
+    }
+}

@@ -1,0 +1,15 @@
+import input.{ keysym_to_utf8, keysym_from_name };
+import std.core.text.{ slice_eq };
+@test
+fn shell_keys() can(Ffi, Panic) {
+    var buf = [0u8; 8];
+    assert(keysym_from_name("Return", false) == 0xff0du32);
+    assert(keysym_from_name("escape", true) == 0xff1bu32);
+    assert(keysym_from_name("F12", false) == 0xffc9u32);
+    assert(keysym_from_name("a", false) == 97u32 && keysym_from_name("A", false) == 65u32);
+    assert(keysym_to_utf8(0xff51u32, buf.as_mut_slice()) == 0usize);
+    assert(keysym_to_utf8(0x06d1u32, buf.as_mut_slice()) == 2usize && slice_eq(buf[..3usize], "я\0"));
+    let sym = keysym_from_name("U1F600", false);
+    assert(keysym_to_utf8(sym, buf.as_mut_slice()[..4usize]) == 0usize);
+    assert(keysym_to_utf8(sym, buf.as_mut_slice()) == 4usize && slice_eq(buf[..5usize], "😀\0"));
+}

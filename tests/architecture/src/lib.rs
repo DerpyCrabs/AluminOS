@@ -79,6 +79,19 @@ pub mod context_tests;
 #[cfg(test)]
 #[path = "../../../kernel/src/pci_device.rs"]
 pub mod pci_device;
+pub mod derpl_bridge {
+    pub mod input_router {
+        include!(concat!(env!("OUT_DIR"), "/router.rs"));
+    }
+    include!(concat!(env!("OUT_DIR"), "/pci_bus_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/boot_tables_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/kernel_heap_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/audio_mixer_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/intel_dp_aux_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/intel_display_ctrl_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/intel_gpu_exec_bridge.rs"));
+    include!(concat!(env!("OUT_DIR"), "/nvidia_gpu_ctrl_bridge.rs"));
+}
 #[cfg(test)]
 mod input_handoff_tests;
 

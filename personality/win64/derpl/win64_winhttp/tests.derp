@@ -1,0 +1,436 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq, slice_contains };
+import handles.{ HandleTable, FIRST };
+import url_headers.{ Headers, parse_header_block, merge_request_headers, normalize_service, normalize_authority, normalize_object_path, crack_url, query_response_header, status_reason, is_managed_http_header };
+import c_abi.{ WhttpField, WhttpResult, WhttpPrepared, WhttpPoll,
+    whttp_reset, whttp_shutdown, whttp_open_session, whttp_open_connection, whttp_open_request,
+    whttp_send_request, whttp_add_request_headers, whttp_prepare_request, whttp_prepare_pending_send,
+    whttp_write_data, whttp_store_response, whttp_available_bytes, whttp_read_data, whttp_mark_received,
+    whttp_query_headers, whttp_close, whttp_parent, whttp_set_option, whttp_set_user_agent,
+    whttp_redirect_download, whttp_follow_redirect, whttp_crack_url, whttp_read_wide_counted,
+    whttp_proxy_config, whttp_detect_auto_proxy, whttp_poll, whttp_worker_error, whttp_deadline,
+    whttp_submit_timeout, whttp_fetch_https };
+
+fn value(r: WhttpResult) -> u64 can(Panic) { assert_eq(r.error, 0u32); return r.value; }
+fn request(verb: Slice[u8], path: Slice[u8]) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    whttp_reset();
+    let session = value(whttp_open_session(""));
+    assert_eq(session, FIRST);
+    let conn = value(whttp_open_connection(session, " update.example ", 443));
+    return value(whttp_open_request(conn, verb, path, 0x800000));
+}
+fn pair_of(k: Slice[u8], v: Slice[u8]) -> WhttpField { return WhttpField { name: k.len(), value: v.len() }; }
+fn redirect(h: u64, code: u16, location: Slice[u8], hops: usize) -> WhttpResult can(Alloc, LockLevel <= 1) {
+    let pair = [pair_of("LoCation", location)];
+    var data = StrBuf.new();
+    defer (move data).dispose();
+    data.append("LoCation");
+    data.append(location);
+    return whttp_redirect_download(h, code, pair[..], data.as_slice(), hops);
+}
+fn prepared(h: u64, dst: MutSlice[u8]) -> WhttpPrepared can(Alloc, Panic, LockLevel <= 1) {
+    var scratch = [0u8; 1];
+    let probe = whttp_prepare_request(h, scratch.as_mut_slice()[..0]);
+    assert_eq(probe.error, 122u32);
+    let p = whttp_prepare_request(h, dst);
+    assert_eq(p.error, 0u32);
+    assert_eq(p.required, probe.required);
+    return p;
+}
+fn check_path(p: WhttpPrepared, b: Slice[u8], expected: Slice[u8]) can(Panic) {
+    let start = p.host + p.authority + p.method;
+    assert(slice_eq(b[start..start + p.path], expected));
+}
+@test
+fn download_redirects_preserve_queries_and_strip_private_headers_across_origins() can(Alloc, Panic, LockLevel <= 1) {
+    let h = request("", "/a/b/file?old");
+    defer whttp_shutdown();
+    var b = [0u8; 512];
+    let private = "Cookie: private\r\nAuthorization: private\r\nX-Key: private\nAccept: */*\nRange: bytes=0-\nIf-Range: tag";
+    assert_eq(value(whttp_send_request(h, private, "", 0)), 1u64);
+    assert_eq(value(redirect(h, 302, "../pkg?x=1#fragment", 0)), 1u64);
+    let first = prepared(h, b.as_mut_slice());
+    check_path(first, b[..], "/a/pkg?x=1");
+    assert(slice_contains(b[..first.required], "Cookie: private"));
+    assert_eq(value(redirect(h, 307, "//cdn.example:8443/pkg", 1)), 1u64);
+    let next = prepared(h, b.as_mut_slice());
+    assert(slice_eq(b[next.host..next.host + next.authority], "cdn.example:8443"));
+    assert(!slice_contains(b[..next.required], "private"));
+    assert(slice_contains(b[..next.required], "Accept: */*\r\nRange: bytes=0-\r\nIf-Range: tag\r\nUser-Agent: AluminOS-WinHTTP/1.0"));
+    assert_eq(value(redirect(h, 308, "?new=2", 2)), 1u64);
+    let last = prepared(h, b.as_mut_slice());
+    check_path(last, b[..], "/pkg?new=2");
+    assert_eq(redirect(h, 301, "http://cdn.example/", 3).error, 12156u32);
+    assert_eq(redirect(h, 302, "/loop", 10).error, 12156u32);
+    assert_eq(value(whttp_send_request(h, "", "", 0)), 1u64);
+    let fresh = prepared(h, b.as_mut_slice());
+    check_path(fresh, b[..], "/a/b/file?old");
+    assert(slice_contains(b[..fresh.required], "Authorization: private"));
+}
+@test
+fn cookie_enumeration_ends_after_last_field() can(Alloc, Panic, LockLevel <= 1) {
+    var scratch = [0u8; 1];
+    let h = request("", "");
+    defer whttp_shutdown();
+    let fields = [pair_of("Set-Cookie", "a=1; Expires=Wed, 01 Jan 2031"), pair_of("set-cookie", "b=2")];
+    assert_eq(whttp_store_response(h, 200, fields[..], "Set-Cookiea=1; Expires=Wed, 01 Jan 2031set-cookieb=2", "").error, 0u32);
+    let probe = whttp_query_headers(h, 43, "", 1, scratch.as_mut_slice()[..0]);
+    assert_eq(probe.error, 122u32);
+    assert_eq(probe.index, 1u32);
+    assert_eq(probe.value, 8u64);
+    var b = [0u8; 8];
+    let r = whttp_query_headers(h, 43, "", 1, b.as_mut_slice());
+    assert_eq(value(r), 6u64);
+    assert_eq(r.index, 2u32);
+    assert(slice_eq(b[..], "b\0=\x002\0\0\0"));
+    let end = whttp_query_headers(h, 65535, "SET-cookie", 2, scratch.as_mut_slice()[..0]);
+    assert_eq(end.error, 12150u32);
+    assert_eq(end.index, 2u32);
+}
+@test
+fn url_components() can(Alloc, Panic) {
+    let u = try crack_url("  HttPs://abc:8443/p?x#f  ") else |e| panic("url");
+    defer (move u).dispose();
+    assert(u.scheme.eq_slice("https") && u.host.eq_slice("abc") && u.secure);
+    assert(u.url_path.eq_slice("/p") && u.extra_info.eq_slice("?x#f"));
+    assert_eq(u.service, 8443u16);
+    assert_eq(normalize_service(0, true), 443u16);
+    assert_eq(normalize_service(0, false), 80u16);
+    let a = try normalize_authority("a", 8080, false) else |e| panic("authority");
+    defer (move a).dispose();
+    assert(a.eq_slice("a:8080"));
+    let p = try normalize_object_path(" https://a/a b/é?q=%20#fragment ") else |e| panic("path");
+    defer (move p).dispose();
+    assert(p.eq_slice("/a%20b/%C3%A9?q=%20"));
+}
+fn bad_url(s: Slice[u8], expected: u32) can(Alloc, Panic) {
+    match crack_url(s) {
+        Ok(u) => { (move u).dispose(); panic("accepted"); },
+        Err(e) => assert_eq(e, expected),
+    }
+}
+@test
+fn url_errors() can(Alloc, Panic) {
+    bad_url("ftp://a", 12006);
+    bad_url("http://", 12005);
+    bad_url("http://:80", 12005);
+    bad_url("https://a:0/", 12005);
+    bad_url("http://a:65536", 12005);
+    bad_url("http://a:1x", 12005);
+}
+
+@test
+fn hierarchy_and_options() can(Alloc, Panic, LockLevel <= 1) {
+    whttp_reset();
+    defer whttp_shutdown();
+    let s = value(whttp_open_session("  test "));
+    assert_eq(whttp_open_connection(0, " ", 0).error, 87u32);
+    assert_eq(whttp_open_request(s, "", "", 0).error, 12018u32);
+    assert_eq(whttp_set_option(0, 3, 0).error, 0u32);
+    assert_eq(whttp_set_option(123, 123, 0).error, 0u32);
+    assert_eq(whttp_set_option(123, 3, 0).error, 6u32);
+    assert_eq(whttp_set_option(s, 2, 40000).error, 0u32);
+    assert_eq(whttp_set_option(s, 31, 0x1234).error, 0u32);
+    let c = value(whttp_open_connection(s, "a", 0));
+    assert_eq(whttp_set_option(c, 3, 999999).error, 0u32);
+    assert_eq(whttp_set_user_agent(c, " other ").error, 0u32);
+    let h = value(whttp_open_request(c, " post ", "test", 0));
+    assert_eq(value(whttp_parent(h)), c);
+    assert_eq(value(whttp_parent(c)), s);
+    assert_eq(whttp_close(c).error, 0u32);
+    assert_eq(whttp_close(c).error, 6u32);
+    assert_eq(whttp_close(s).error, 0u32);
+    assert_eq(whttp_set_option(h, 6, 1).error, 0u32);
+    assert_eq(whttp_set_option(h, 5, 0).error, 0u32);
+    assert_eq(value(whttp_prepare_pending_send(h)), 1u64);
+    var b = [0u8; 100];
+    let p = prepared(h, b.as_mut_slice());
+    assert_eq(p.service, 80u16);
+    assert_eq(p.timeout_ms, 120000u32);
+    assert_eq(p.security_flags, 0x1234u32);
+    assert(slice_eq(b[..p.required], "aaPOST/testUser-Agent: other\r\n"));
+    whttp_reset();
+    assert_eq(whttp_close(h).error, 6u32);
+    assert_eq(value(whttp_open_session("")), FIRST);
+    whttp_shutdown();
+}
+@test
+fn upload_and_stream() can(Alloc, Panic, LockLevel <= 1) {
+    var scratch = [0u8; 1];
+    let no_fields = [WhttpField { name: 0, value: 0 }];
+    let h = request("POST", "upload");
+    defer whttp_shutdown();
+    assert_eq(whttp_available_bytes(h).error, 12019u32);
+    assert_eq(whttp_mark_received(h).error, 12019u32);
+    assert_eq(whttp_query_headers(h, 19, "", 0, scratch.as_mut_slice()[..0]).error, 12019u32);
+    assert_eq(value(whttp_send_request(h, "X: one", "a\0", 5)), 0u64);
+    assert_eq(whttp_prepare_request(h, scratch.as_mut_slice()[..0]).error, 12019u32);
+    assert_eq(value(whttp_write_data(h, "bcd")), 3u64);
+    assert_eq(value(whttp_prepare_pending_send(h)), 1u64);
+    var b = [0u8; 128];
+    let p = prepared(h, b.as_mut_slice());
+    assert(slice_eq(b[p.required - 5..p.required], "a\0bcd"));
+    assert_eq(value(whttp_query_headers(h, 0xa0000005, "", 0, b.as_mut_slice())), 4u64);
+    assert_eq(b[0], 5u8);
+    assert_eq(whttp_store_response(h, 206, no_fields[..0], "", "a\0bc").error, 0u32);
+    assert_eq(value(whttp_prepare_pending_send(h)), 0u64);
+    assert_eq(value(whttp_available_bytes(h)), 4u64);
+    assert_eq(whttp_mark_received(h).error, 0u32);
+    assert_eq(value(whttp_read_data(h, scratch.as_mut_slice()[..0])), 0u64);
+    var two = [0u8; 2];
+    assert_eq(value(whttp_read_data(h, two.as_mut_slice())), 2u64);
+    assert(slice_eq(two[..], "a\0"));
+    assert_eq(value(whttp_available_bytes(h)), 2u64);
+    assert_eq(value(whttp_read_data(h, b.as_mut_slice())), 2u64);
+    assert(slice_eq(b[..2], "bc"));
+    assert_eq(value(whttp_read_data(h, b.as_mut_slice())), 0u64);
+    assert_eq(value(whttp_send_request(h, "", "", 0)), 1u64);
+    assert_eq(whttp_available_bytes(h).error, 12019u32);
+}
+@test
+fn modifiers_and_filtering() can(Alloc, Panic) {
+    var fields = Headers.new();
+    defer (move fields).dispose();
+    assert(merge_request_headers(inout fields, "foo: hi\r\nfoo: a\té\x01\nBad Name: bad\nHost: a\nX: 1", 0) == Ok(()));
+    assert_eq(fields.fields.len(), 2usize);
+    assert(fields.fields.at[0].value.eq_slice("a\t"));
+    assert(merge_request_headers(inout fields, "Foo: two", 0x10000000) == Err(12155u32));
+    assert(merge_request_headers(inout fields, "Foo: two", 0x40000000) == Ok(()));
+    assert(merge_request_headers(inout fields, "fOo: 3", 0x01000000) == Ok(()));
+    assert(fields.fields.at[0].value.eq_slice("a\t, two; 3"));
+    assert(merge_request_headers(inout fields, "X:", 0x80000000) == Ok(()));
+    assert_eq(fields.fields.len(), 1usize);
+    assert(merge_request_headers(inout fields, "Y: missing", 0x80000000) == Err(12150u32));
+    assert(merge_request_headers(inout fields, "Y: new", 0xa0000000) == Ok(()));
+    assert(merge_request_headers(inout fields, "y: other", 0x20000000) == Ok(()));
+    assert(merge_request_headers(inout fields, "Y: changed", 0x80000000) == Ok(()));
+    assert(fields.fields.at[1].value.eq_slice("changed"));
+    assert(fields.fields.at[2].value.eq_slice("other"));
+    assert(is_managed_http_header("HOST") && is_managed_http_header("Connection") && is_managed_http_header("Accept-Encoding"));
+    assert(is_managed_http_header("content-length") && is_managed_http_header("Transfer-Encoding") && is_managed_http_header("Upgrade"));
+    assert(is_managed_http_header("TRAILER") && is_managed_http_header("tE") && !is_managed_http_header("X"));
+}
+@test
+fn joined_and_indexed_queries() can(Alloc, Panic) {
+    let f = try parse_header_block(" a : hi:2\r\n A: b\ninvalid\n : no\nContent-Length: many\n") else |e| panic("parse");
+    defer (move f).dispose();
+    assert_eq(f.fields.len(), 3usize);
+    let joined = try query_response_header(200, f, 8, 65535, " a ", None) else |e| panic("joined");
+    defer (move joined).dispose();
+    assert(joined.text.eq_slice("hi:2, b"));
+    let n = try query_response_header(200, f, 8, 0x20000005, "", None) else |e| panic("length");
+    defer (move n).dispose();
+    assert(n.number == Some(8u32));
+    match query_response_header(200, f, 8, 0x20000005, "", Some(0u32)) {
+        Ok(v) => { (move v).dispose(); panic("number"); },
+        Err(e) => assert_eq(e, 87u32),
+    }
+    let raw = try query_response_header(201, f, 0, 21, "", None) else |e| panic("raw");
+    defer (move raw).dispose();
+    assert(raw.text.eq_slice("HTTP/1.1 201 Created\0a: hi:2\0A: b\0Content-Length: many\0\0"));
+    let crlf = try query_response_header(404, f, 0, 22, "", None) else |e| panic("crlf");
+    defer (move crlf).dispose();
+    assert(crlf.text.eq_slice("HTTP/1.1 404 Not Found\r\na: hi:2\r\nA: b\r\nContent-Length: many\r\n\r\n"));
+    assert(slice_eq(status_reason(599), "OK"));
+}
+@test
+fn numeric_and_wide_queries() can(Alloc, Panic, LockLevel <= 1) {
+    var scratch = [0u8; 1];
+    let h = request("", "");
+    defer whttp_shutdown();
+    let fields = [pair_of("X", "+4294967295"), pair_of("X", "4294967296"), pair_of("Server", "é🦀")];
+    assert_eq(whttp_store_response(h, 503, fields[..], "X+4294967295X4294967296Serveré🦀", "").error, 0u32);
+    var b = [0u8; 8];
+    assert_eq(value(whttp_query_headers(h, 0x2000ffff, "x", 0, b.as_mut_slice())), 4u64);
+    assert_eq(b[3], 255u8);
+    assert_eq(whttp_query_headers(h, 0x2000ffff, "x", 1, b.as_mut_slice()).error, 87u32);
+    assert_eq(whttp_query_headers(h, 65535, " ", 0, b.as_mut_slice()).error, 87u32);
+    assert_eq(whttp_query_headers(h, 17, "", 0, b.as_mut_slice()).error, 12150u32);
+    assert_eq(whttp_query_headers(h, 19, "", 1, b.as_mut_slice()).error, 12150u32);
+    let small = whttp_query_headers(h, 0x20000013, "", 0, scratch.as_mut_slice()[..0]);
+    assert_eq(small.value, 4u64);
+    assert_eq(small.error, 122u32);
+    assert_eq(value(whttp_query_headers(h, 0x20000013, "", 0, b.as_mut_slice())), 4u64);
+    assert_eq(b[0], 247u8);
+    assert_eq(b[1], 1u8);
+    assert_eq(value(whttp_query_headers(h, 37, "", 0, b.as_mut_slice())), 6u64);
+    let expected: [u8; 8] = [233, 0, 62, 216, 128, 221, 0, 0];
+    assert(slice_eq(b[..], expected[..]));
+}
+@test
+fn redirect_methods_and_policy() can(Alloc, Panic, LockLevel <= 1) {
+    let codes: [u16; 5] = [301, 302, 303, 307, 308];
+    defer whttp_shutdown();
+    for i in 0usize..codes.len() {
+        let h = request("post", "/a");
+        assert_eq(value(whttp_send_request(h, "", "data", 4)), 1u64);
+        assert_eq(value(redirect(h, codes[i], "/b", 0)), 0u64);
+        assert_eq(value(whttp_follow_redirect(h, codes[i], "/b", 0)), 1u64);
+        var b = [0u8; 200];
+        let p = prepared(h, b.as_mut_slice());
+        if i < 3 { assert_eq(p.body, 0usize); assert(slice_contains(b[..p.required], "GET/b")); }
+        else { assert_eq(p.body, 4usize); assert(slice_contains(b[..p.required], "POST/b")); }
+    }
+    let h = request("HEAD", "/a/b/c");
+    assert_eq(value(redirect(h, 303, "../d/./x/..", 0)), 1u64);
+    var b = [0u8; 200];
+    let p = prepared(h, b.as_mut_slice());
+    assert(slice_contains(b[..p.required], "HEAD/a/d/"));
+    assert_eq(value(redirect(h, 200, "/x", 0)), 0u64);
+    assert_eq(value(redirect(h, 302, "#ignore", 0)), 0u64);
+    assert_eq(redirect(h, 302, "a\\b", 0).error, 12156u32);
+    assert_eq(redirect(h, 302, "a\r\nb", 0).error, 12156u32);
+    assert_eq(redirect(h, 302, "//user@x/a", 0).error, 12156u32);
+    assert_eq(redirect(h, 302, "//a b/", 0).error, 12156u32);
+    assert_eq(redirect(h, 302, "ftp://x", 0).error, 12006u32);
+    assert_eq(whttp_set_option(h, 88, 0).error, 0u32);
+    assert_eq(value(redirect(h, 302, "/a", 0)), 0u64);
+    assert_eq(whttp_set_option(h, 88, 2).error, 0u32);
+    assert_eq(value(redirect(h, 302, "http://host/z", 0)), 1u64);
+}
+@test
+fn wide_components_and_counted_text() can(Alloc, Panic) {
+    var host = [0u16; 3];
+    var scheme = [0u16; 1];
+    var user = [0u16; 1];
+    var password = [0u16; 1];
+    var path = [0u16; 1];
+    var extra = [0u16; 1];
+    let r = whttp_crack_url("https://example/🦀?x", 104, scheme.as_mut_slice()[..0], host.as_mut_slice(), user.as_mut_slice()[..0], password.as_mut_slice()[..0], path.as_mut_slice()[..0], extra.as_mut_slice()[..0]);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.scheme, 5u32);
+    assert_eq(r.service, 443u16);
+    assert_eq(r.host, 2u32);
+    assert_eq(host[0], 101u16);
+    assert_eq(host[1], 120u16);
+    assert_eq(host[2], 0u16);
+    assert_eq(r.path, 3u32);
+    assert_eq(r.extra, 2u32);
+    assert_eq(whttp_crack_url("http://x", 103, scheme.as_mut_slice()[..0], host.as_mut_slice(), user.as_mut_slice()[..0], password.as_mut_slice()[..0], path.as_mut_slice()[..0], extra.as_mut_slice()[..0]).error, 87u32);
+    let s: [u16; 6] = [65, 0xd83e, 0xdd80, 0xdc00, 0, 77];
+    var b = [0u8; 12];
+    assert_eq(value(whttp_read_wide_counted(s[..], u32.MAX, b.as_mut_slice())), 8u64);
+    assert(slice_eq(b[..8], "A🦀�"));
+    assert_eq(value(whttp_read_wide_counted(s[..], 1, b.as_mut_slice())), 1u64);
+    assert_eq(whttp_read_wide_counted(s[..4], u32.MAX, b.as_mut_slice()).error, 87u32);
+}
+@test
+fn proxy_defaults_and_bad_spans() can(Alloc, Panic, LockLevel <= 1) {
+    var scratch = [0u8; 1];
+    let no_fields = [WhttpField { name: 0, value: 0 }];
+    var b = [9u8; 32];
+    assert_eq(value(whttp_proxy_config(b.as_mut_slice(), false, false)), 24u64);
+    assert_eq(b[0], 1u8);
+    assert_eq(b[23], 0u8);
+    assert_eq(b[24], 9u8);
+    assert_eq(value(whttp_proxy_config(b.as_mut_slice(), true, false)), 32u64);
+    assert_eq(b[0], 0u8);
+    assert_eq(whttp_proxy_config(scratch.as_mut_slice()[..0], false, true).error, 12180u32);
+    assert_eq(whttp_proxy_config(scratch.as_mut_slice()[..0], false, false).error, 87u32);
+    assert_eq(whttp_detect_auto_proxy(b.as_mut_slice()).error, 12180u32);
+    let h = request("", "");
+    defer whttp_shutdown();
+    let bad = [255u8; 1];
+    assert_eq(whttp_add_request_headers(h, bad[..], 0).error, 87u32);
+    let broken = [WhttpField { name: usize.MAX, value: 1 }];
+    assert_eq(whttp_store_response(h, 200, broken[..], "x", "").error, 87u32);
+    assert_eq(whttp_store_response(999, 200, no_fields[..0], "", "abc").error, 6u32);
+}
+@test
+fn worker_polling_and_fetch() can(Alloc, Panic, LockLevel <= 1) {
+    let no_fields = [WhttpField { name: 0, value: 0 }];
+    whttp_reset();
+    defer whttp_shutdown();
+    let errors: [u32; 7] = [0, 12029, 12007, 12002, 12175, 12005, 12152];
+    for i in 0usize..errors.len() { assert_eq(whttp_worker_error(i as u32), errors[i]); }
+    assert_eq(value(whttp_submit_timeout(true, false, false, 1)), 5000u64);
+    assert_eq(whttp_submit_timeout(true, true, false, 1).error, 12175u32);
+    assert_eq(whttp_submit_timeout(false, true, true, 1).error, 12029u32);
+    assert_eq(whttp_deadline(10, 100, true), 10000000010u64);
+    assert_eq(whttp_deadline(u64.MAX - 1, 20000, false), u64.MAX);
+    let h = value(whttp_fetch_https("a", "/file", 100));
+    var b = [0u8; 128];
+    let p = prepared(h, b.as_mut_slice());
+    assert(slice_eq(b[..p.required], "aaGET/fileUser-Agent: Valve/Steam HTTP Client 1.0\r\nAccept: */*\r\n"));
+
+    var event = WhttpPoll { now_ns: 1, deadline_ns: 2, hops: 0, status: 0, channel: true, exiting: false, finished: false, complete: false, fetch: false, worker_error: 0 };
+    assert_eq(whttp_poll(h, event, no_fields[..0], "", "").sleep_ms, 2u32);
+    event.exiting = true;
+    let cancelled = whttp_poll(h, event, no_fields[..0], "", "");
+    assert(cancelled.abandon && cancelled.error == 12017);
+    event.exiting = false;
+    event.finished = true;
+    assert_eq(whttp_poll(h, event, no_fields[..0], "", "").error, 12029u32);
+    event.finished = false;
+    event.now_ns = 2;
+    let timeout = whttp_poll(h, event, no_fields[..0], "", "");
+    assert(timeout.abandon && timeout.error == 12002);
+    event.fetch = true;
+    event.complete = true;
+    event.status = 302;
+    let loc = [pair_of("location", "/next")];
+    assert_eq(whttp_poll(h, event, loc[..], "location/next", "").error, 12002u32);
+    event.now_ns = 1;
+    let next = whttp_poll(h, event, loc[..], "location/next", "");
+    assert(next.submit && next.hops == 1);
+    event.status = 404;
+    assert_eq(whttp_poll(h, event, no_fields[..0], "", "").error, 12152u32);
+    event.status = 200;
+    assert_eq(whttp_poll(h, event, no_fields[..0], "", "yes").error, 0u32);
+    assert_eq(value(whttp_available_bytes(h)), 3u64);
+}
+@test
+fn table_growth_and_clear() can(Alloc, Panic) {
+    var table = HandleTable.new();
+    defer (move table).dispose();
+    for i in 0u64..4097u64 { assert(table.open_session("x") == Ok(FIRST + i)); }
+    assert(table.close(FIRST + 2048) == Ok(()));
+    assert(table.parent(FIRST + 4096) == Ok(0u64));
+    table.clear();
+    assert(table.open_session("") == Ok(FIRST));
+    table.reset();
+    assert(table.parent(FIRST) == Err(6u32));
+}
+@test
+fn dynamic_fields_paths_and_body() can(Alloc, Panic, LockLevel <= 1) {
+    var scratch = [0u8; 1];
+    let no_fields = [WhttpField { name: 0, value: 0 }];
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    for i in 0usize..1025usize {
+        text.append("X-");
+        text.write_u64(i as u64);
+        text.append(": value\n");
+    }
+    let h = request("", "");
+    defer whttp_shutdown();
+    assert_eq(whttp_add_request_headers(h, text.as_slice(), 0).error, 0u32);
+    assert_eq(whttp_query_headers(h, 0x8000ffff, "X-1024", 0, scratch.as_mut_slice()[..0]).value, 12u64);
+    text.clear();
+    for i in 0usize..65537usize { text.append("abcdefghijklmnop"); }
+    assert(!text.failed());
+    let path = try normalize_object_path(text.as_slice()) else |e| panic("path");
+    defer (move path).dispose();
+    assert_eq(path.len(), text.len() + 1);
+    assert_eq(whttp_store_response(h, 200, no_fields[..0], "", text.as_slice()).error, 0u32);
+    assert_eq(value(whttp_available_bytes(h)), text.len() as u64);
+}
+@test
+fn field_boundaries_and_request_queries() can(Alloc, Panic, LockLevel <= 1) {
+    let h = request("", "/");
+    defer whttp_shutdown();
+    var b = [0u8; 96];
+    let lengths = [WhttpField { name: 1, value: 1 }];
+    assert_eq(whttp_store_response(h, 200, lengths[..], "é", "").error, 87u32);
+    assert_eq(whttp_store_response(h, 200, lengths[..], "abc", "").error, 87u32);
+    assert_eq(whttp_store_response(h, 200, lengths[..], "a", "").error, 87u32);
+    assert_eq(whttp_add_request_headers(h, "X: one\nX: two", 0x20000000).error, 0u32);
+    let r = whttp_query_headers(h, 0x8000ffff, "x", 1, b.as_mut_slice());
+    assert_eq(value(r), 6u64);
+    assert_eq(r.index, 2u32);
+    assert(slice_eq(b[..8], "t\0w\0o\0\0\0"));
+    assert_eq(whttp_store_response(h, 200, lengths[..], "ab", "").error, 0u32);
+    let raw = whttp_query_headers(h, 21, "", 0, b.as_mut_slice());
+    assert_eq(value(raw), 42u64);
+    assert(slice_eq(b[40..44], "\0\0\0\0"));
+}

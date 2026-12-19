@@ -1,0 +1,310 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_find_byte };
+import codec.{ Value, compare, copy };
+
+pub const NIL: usize = usize.MAX;
+pub const BASE: u64 = 0x574b00000000u64;
+pub const TIME: u64 = 0x01d91da78e8c0000u64;
+pub const HKCR: u64 = 0x80000000u64;
+pub const HKCU: u64 = 0x80000001u64;
+pub const HKLM: u64 = 0x80000002u64;
+pub const HKU: u64 = 0x80000003u64;
+pub const HKCC: u64 = 0x80000005u64;
+pub const ALL: u32 = 0xf003fu32;
+pub const TREE: u32 = 0x1000bu32;
+pub fn hive(i: usize) -> u64 { return if i == 4 { HKCC } else { HKCR + (i as u64) }; }
+pub fn root(h: u64) -> usize {
+    let a = if (h >> 32) == 0xffffffff { h & 0xffffffff } else { h };
+    if a == HKCC { return 4usize; }
+    if a >= HKCR && a <= HKU { return (a - HKCR) as usize; }
+    return NIL;
+}
+pub fn skip(s: Slice[u8], start: usize) -> usize {
+    var i = start;
+    while i < s.len() && s[i] == '\\' { i += 1; }
+    return i;
+}
+pub fn part_end(s: Slice[u8], start: usize) -> usize {
+    return start + (slice_find_byte(s[start..], '\\') ?? (s.len() - start));
+}
+
+pub linear struct Node {
+    pub name: StrBuf, pub class_name: StrBuf, pub time: u64,
+    pub parent: usize, pub first: usize, pub next: usize, pub count: usize,
+    pub values: LinearVec[Value],
+}
+impl Node {
+    fn empty() -> Node {
+        return Node { name: StrBuf.new(), class_name: StrBuf.new(), time: TIME, parent: NIL, first: NIL, next: NIL, count: 0, values: LinearVec::[Value].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Node { name, class_name, time: _, parent: _, first: _, next: _, count: _, values } = move self;
+        (move name).dispose();
+        (move class_name).dispose();
+        (move values).dispose();
+    }
+    fn lower(self, name: Slice[u8]) -> usize {
+        var lo = 0usize;
+        var hi = self.values.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if compare(self.values.at[mid].name.as_slice(), name) < 0 { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        return lo;
+    }
+    pub fn find(self, name: Slice[u8]) -> usize {
+        let i = self.lower(name);
+        if i < self.values.len() && compare(self.values.at[i].name.as_slice(), name) == 0 { return i; }
+        return NIL;
+    }
+    pub fn put(inout self, own item: Value) -> Result[(), u32] can(Alloc) {
+        let i = self.lower(item.name.as_slice());
+        if i < self.values.len() && compare(self.values.at[i].name.as_slice(), item.name.as_slice()) == 0 {
+            let old = replace(inout self.values.at[i], move item);
+            (move old).dispose();
+            return Ok(());
+        }
+        try self.values.reserve(1) else |e| { (move item).dispose(); return Err(8u32); };
+        var carry = move item;
+        for j in i..self.values.len() {
+            carry = replace(inout self.values.at[j], move carry);
+        }
+        try self.values.push_or_dispose(move carry) else |e| return Err(8u32);
+        return Ok(());
+    }
+}
+
+pub linear struct KeyHandle { pid: u32, hkey: u64, node: usize, access: u32, view: u32 }
+impl KeyHandle {
+    pub fn dispose(own self) {
+        let KeyHandle { pid: _, hkey: _, node: _, access: _, view: _ } = move self;
+    }
+}
+pub struct Binding { pub node: usize, pub access: u32, pub view: u32, pub slot: usize, pub hkey: u64 }
+struct Watch { pid: u32, hkey: u64, node: usize, subtree: bool, filter: u32, event: u64, ready: bool }
+pub linear struct Mutation { epoch: u64, node: usize, change: u32, removed: usize }
+impl Mutation {
+    pub fn cancel(own self) {
+        let Mutation { epoch: _, node: _, change: _, removed: _ } = move self;
+    }
+}
+pub linear struct Store {
+    pub id: u64, pub split: bool, pub nodes: LinearVec[Node], free: usize,
+    handles: LinearVec[KeyHandle], watches: Vec[Watch],
+    pub epoch: u64, pub saved: u64,
+}
+impl Store {
+    pub fn new(id: u64, split: bool) -> Result[Store, u32] can(Alloc) {
+        var nodes = LinearVec::[Node].new();
+        errdefer (move nodes).dispose();
+        for i in 0usize..5usize {
+            try nodes.push_or_dispose(Node.empty()) else |e| return Err(8u32);
+        }
+        return Ok(Store { id: id, split: split, nodes: move nodes, free: NIL, handles: LinearVec::[KeyHandle].new(), watches: Vec::[Watch].new(), epoch: 0, saved: 0 });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Store { id: _, split: _, nodes, free: _, handles, watches, epoch: _, saved: _ } = move self;
+        (move nodes).dispose();
+        (move handles).dispose();
+        (move watches).dispose();
+    }
+    pub fn idle(self) -> bool { return self.handles.is_empty() && self.watches.is_empty(); }
+    pub fn resolve(self, pid: u32, h: u64, need: u32) -> Result[Binding, u32] {
+        let b = try self.lookup(pid, h);
+        ensure(b.node != NIL, 1018u32);
+        ensure((b.access & need) == need, 5u32);
+        return Ok(b);
+    }
+    fn lookup(self, pid: u32, h: u64) -> Result[Binding, u32] {
+        ensure(pid != 0, 6u32);
+        let r = root(h);
+        if r != NIL { return Ok(Binding { node: r, access: ALL, view: 0, slot: NIL, hkey: hive(r) }); }
+        for i in 0usize..self.handles.len() {
+            let k = self.handles.at[i];
+            if k.hkey == h && k.pid == pid { return Ok(Binding { node: k.node, access: k.access, view: k.view, slot: i, hkey: h }); }
+        }
+        return Err(6u32);
+    }
+    pub fn reserve_handle(inout self) -> Result[(), u32] can(Alloc) {
+        try self.handles.reserve(1) else |e| return Err(8u32);
+        return Ok(());
+    }
+    pub fn grant(inout self, pid: u32, h: u64, node: usize, access: u32, view: u32) -> Result[(), u32] can(Alloc) {
+        try self.handles.push_or_dispose(KeyHandle { pid: pid, hkey: h, node: node, access: access, view: view }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    fn closing(inout self, pid: u32, h: u64) {
+        for i in 0usize..self.watches.len() {
+            let w = inout self.watches.as_mut_slice()[i];
+            if w.pid == pid && (h == 0 || w.hkey == h) { w.ready = true; }
+        }
+    }
+    pub fn close(inout self, pid: u32, h: u64) -> Result[(), u32] {
+        let b = try self.lookup(pid, h);
+        self.closing(pid, b.hkey);
+        if let Some(k) = self.handles.swap_remove(b.slot) { (move k).dispose(); }
+        return Ok(());
+    }
+    pub fn retire(inout self, pid: u32) -> usize {
+        self.closing(pid, 0);
+        let n = self.handles.len();
+        var i = n;
+        while i > 0 {
+            i -= 1;
+            if self.handles.at[i].pid == pid {
+                if let Some(k) = self.handles.swap_remove(i) { (move k).dispose(); }
+            }
+        }
+        return n - self.handles.len();
+    }
+    pub fn watch(inout self, pid: u32, h: u64, subtree: bool, filter: u32, event: u64) -> Result[(), u32] can(Alloc) {
+        ensure(event != 0, 6u32);
+        let b = try self.resolve(pid, h, 16);
+        ensure((filter & 15) != 0 && (filter & ~0x1000000fu32) == 0, 87u32);
+        try self.watches.push(Watch { pid: pid, hkey: b.hkey, node: b.node, subtree: subtree, filter: filter, event: event, ready: false }) else |e| return Err(8u32);
+        return Ok(());
+    }
+    pub fn pop(inout self) -> u64 {
+        for i in 0usize..self.watches.len() {
+            if self.watches.as_slice()[i].ready {
+                let w = self.watches.remove(i) ?? return 0u64;
+                return w.event;
+            }
+        }
+        return 0u64;
+    }
+    pub fn under(self, node: usize, ancestor: usize) -> bool {
+        var i = node;
+        while i != NIL {
+            if i == ancestor { return true; }
+            i = self.nodes.at[i].parent;
+        }
+        return false;
+    }
+    pub fn begin(self, node: usize, change: u32, removed: usize) -> Result[Mutation, u32] {
+        ensure(self.epoch < u64.MAX, 8u32);
+        return Ok(Mutation { epoch: self.epoch + 1, node: node, change: change, removed: removed });
+    }
+    pub fn commit(inout self, own tx: Mutation) {
+        let Mutation { epoch, node, change, removed } = move tx;
+        self.epoch = epoch;
+        for i in 0usize..self.watches.len() {
+            let w = self.watches.as_slice()[i];
+            if w.ready { continue; }
+            if (removed != NIL && self.under(w.node, removed)) ||
+            ((w.filter & change) != 0 && (w.node == node || (w.subtree && self.under(node, w.node)))) {
+                self.watches.as_mut_slice()[i].ready = true;
+            }
+        }
+    }
+    pub fn child(self, p: usize, name: Slice[u8]) -> usize {
+        var i = self.nodes.at[p].first;
+        while i != NIL {
+            let order = compare(self.nodes.at[i].name.as_slice(), name);
+            if order == 0 { return i; }
+            if order > 0 { break; }
+            i = self.nodes.at[i].next;
+        }
+        return NIL;
+    }
+    fn link(inout self, p: usize, i: usize) {
+        var prev = NIL;
+        var cur = self.nodes.at[p].first;
+        while cur != NIL && compare(self.nodes.at[cur].name.as_slice(), self.nodes.at[i].name.as_slice()) < 0 {
+            prev = cur;
+            cur = self.nodes.at[cur].next;
+        }
+        self.nodes.at[i].next = cur;
+        if prev == NIL { self.nodes.at[p].first = i; }
+        else { self.nodes.at[prev].next = i; }
+        self.nodes.at[p].count += 1;
+    }
+    fn unlink(inout self, p: usize, i: usize) {
+        var cur = self.nodes.at[p].first;
+        let next = self.nodes.at[i].next;
+        if cur == i { self.nodes.at[p].first = next; }
+        else {
+            while self.nodes.at[cur].next != i { cur = self.nodes.at[cur].next; }
+            self.nodes.at[cur].next = next;
+        }
+        self.nodes.at[p].count -= 1;
+    }
+    pub fn insert(inout self, p: usize, name: Slice[u8], class_name: Slice[u8], now: u64) -> Result[usize, u32] can(Alloc) {
+        let key = try copy(name);
+        let cls = try copy(class_name) else |e| { (move key).dispose(); return Err(e); };
+        let n = Node { name: move key, class_name: move cls, time: now, parent: p, first: NIL, next: NIL, count: 0, values: LinearVec::[Value].new() };
+        var i = self.free;
+        if i == NIL {
+            i = self.nodes.len();
+            try self.nodes.push_or_dispose(move n) else |e| return Err(8u32);
+        } else {
+            self.free = self.nodes.at[i].next;
+            let old = replace(inout self.nodes.at[i], move n);
+            (move old).dispose();
+        }
+        if p != NIL { self.link(p, i); }
+        return Ok(i);
+    }
+    pub fn rename(inout self, i: usize, name: Slice[u8], now: u64) -> Result[(), u32] can(Alloc) {
+        ensure(name.len() != 0 && slice_find_byte(name, '\\') == None, 87u32);
+        ensure(i >= 5, 5u32);
+        let p = self.nodes.at[i].parent;
+        let other = self.child(p, name);
+        if other == i { return Ok(()); }
+        ensure(other == NIL, 183u32);
+        let tx = try self.begin(p, 1, NIL);
+        let key = try copy(name) else |e| { (move tx).cancel(); return Err(e); };
+        self.unlink(p, i);
+        let old = replace(inout self.nodes.at[i].name, move key);
+        (move old).dispose();
+        self.link(p, i);
+        self.nodes.at[p].time = now;
+        self.commit(move tx);
+        return Ok(());
+    }
+    // Detach aliases before recycling slots. Walk postorder without recursion.
+    pub fn erase(inout self, i: usize, recursive: bool, now: u64) -> Result[(), u32] can(Alloc) {
+        ensure(i >= 5 && (recursive || self.nodes.at[i].first == NIL), 5u32);
+        let p = self.nodes.at[i].parent;
+        let tx = try self.begin(p, 1, i);
+        self.commit(move tx);
+        for j in 0usize..self.handles.len() {
+            if self.under(self.handles.at[j].node, i) { self.handles.at[j].node = NIL; }
+        }
+        self.unlink(p, i);
+        self.nodes.at[p].time = now;
+        var cur = i;
+        while true {
+            let child = self.nodes.at[cur].first;
+            if child != NIL {
+                self.nodes.at[cur].first = self.nodes.at[child].next;
+                cur = child;
+                continue;
+            }
+            let old = replace(inout self.nodes.at[cur], Node.empty());
+            let parent = old.parent;
+            (move old).dispose();
+            self.nodes.at[cur].next = self.free;
+            self.free = cur;
+            if cur == i { break; }
+            cur = parent;
+        }
+        return Ok(());
+    }
+    pub fn clear(inout self, i: usize, now: u64) -> Result[(), u32] can(Alloc) {
+        while self.nodes.at[i].first != NIL {
+            let child = self.nodes.at[i].first;
+            try self.erase(child, true, now);
+        }
+        if !self.nodes.at[i].values.is_empty() {
+            let tx = try self.begin(i, 4, NIL);
+            self.nodes.at[i].values.clear();
+            self.nodes.at[i].time = now;
+            self.commit(move tx);
+        }
+        return Ok(());
+    }
+}

@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ pc_discard };
+
+static HELD: IrqOrderedMutex[u32, 1] = IrqOrderedMutex::[u32, 1].new(0u32);
+
+// DL4005
+@max_stack(4096)
+fn reenter() -> i32 can(LockLevel <= 5) {
+    return HELD.with::[i32](|inout n| pc_discard(1u64));
+}

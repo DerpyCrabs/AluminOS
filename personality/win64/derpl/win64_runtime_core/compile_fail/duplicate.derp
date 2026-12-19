@@ -1,0 +1,7 @@
+import heap.{ Memory };
+
+// DL3102
+fn duplicate(own heap: Memory, consume: fn(own Memory)) {
+    consume(move heap);
+    consume(move heap);
+}

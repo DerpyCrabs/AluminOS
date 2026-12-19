@@ -1,0 +1,173 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import model.{
+    RouterCommand, SURFACE_POINTER, SURFACE_FOCUS, SURFACE_KEY, VIEW_RESIZE, VIEW_FOCUS,
+    VIEW_POINTER, VIEW_KEY, FOCUS, RESIZE, POINTER, KEY, WHEEL, RELEASE,
+};
+
+@export("C")
+pub const COMPLETED: u32 = 0;
+@export("C")
+pub const REJECTED: u32 = 1;
+@export("C")
+pub const BUSY: u32 = 2;
+@export("C")
+pub const ERROR: u32 = 3;
+
+@repr(C)
+pub struct RouterDeliveryResult {
+    pub dispatch: u32 = 0,
+    pub status: u32 = 0,
+    pub retire_head: bool = false,
+}
+
+@max_stack(4096)
+pub fn disposition(status: u32) -> RouterDeliveryResult
+ensures(result.status == status)
+ensures(result.retire_head == (status == 0u32 || status == 1u32 || status == 4u32 || status == 13u32))
+ensures((result.dispatch == BUSY) == (status == 12u32)) {
+    if status == 0u32 { return RouterDeliveryResult { dispatch: COMPLETED, retire_head: true, ..default }; }
+    if status == 1u32 || status == 4u32 || status == 13u32 { return RouterDeliveryResult { dispatch: REJECTED, status: status, retire_head: true }; }
+    return RouterDeliveryResult { dispatch: if status == 12u32 { BUSY } else { ERROR }, status: status, ..default };
+}
+
+@max_stack(4096)
+pub fn view_disposition(tag: u32, status: u32) -> RouterDeliveryResult
+ensures(result.status == status)
+ensures(!(tag == RESIZE || tag == VIEW_RESIZE) || result.retire_head == (status == 0u32)) {
+    if status == 7u32 && tag >= FOCUS && tag <= WHEEL { return RouterDeliveryResult { dispatch: BUSY, status: status, ..default }; }
+    if tag == VIEW_RESIZE && status == 12u32 { return RouterDeliveryResult { dispatch: BUSY, status: status, ..default }; }
+    if (tag == VIEW_RESIZE || tag == RESIZE) && status != 0u32 { return RouterDeliveryResult { dispatch: ERROR, status: status, ..default }; }
+    return disposition(status);
+}
+
+@max_stack(4096)
+pub fn pointer_matches_configure(kind: u32, configure: u64, applied: u64) -> bool
+ensures(result == (configure == applied || kind == 1u32 || kind == 3u32 || kind > 6u32)) {
+    return kind == 1u32 || kind == 3u32 || kind > 6u32 || configure == applied;
+}
+
+@max_stack(4096)
+pub fn can_coalesce_move(length: usize, a: RouterCommand, b: RouterCommand) -> bool
+ensures(!result || (length > 1usize && a.tag == b.tag && a.target == b.target && a.kind == 2u32 && b.kind == 2u32 && a.modifiers == b.modifiers && a.buttons == b.buttons)) {
+    return length > 1usize && (a.tag == SURFACE_POINTER || a.tag == VIEW_POINTER) && a.tag == b.tag && a.kind == 2u32 && b.kind == 2u32 && a.target == b.target && a.buttons == b.buttons && a.modifiers == b.modifiers;
+}
+
+// Apply the filter to the pending queue before appending the batch and current resizes.
+@max_stack(4096)
+pub fn retain_command(filter: u32, c: RouterCommand) -> bool
+ensures(filter != 0u32 || result)
+ensures(!(filter == 1u32 || filter == 3u32) || !(c.tag == POINTER || c.tag == VIEW_POINTER || c.tag == SURFACE_POINTER) || result == (c.kind == 1u32)) {
+    if filter == 0u32 { return true; }
+    let pointer = c.tag == POINTER || c.tag == VIEW_POINTER || c.tag == SURFACE_POINTER;
+    if pointer { return (filter == 1u32 || filter == 3u32) && c.kind == 1u32; }
+    if filter == 1u32 {
+        return c.tag == SURFACE_FOCUS || c.tag == VIEW_FOCUS || c.tag == FOCUS || ((c.tag == SURFACE_KEY || c.tag == VIEW_KEY || c.tag == KEY) && c.state == RELEASE);
+    }
+    return c.tag != VIEW_RESIZE && c.tag != RESIZE && c.tag != WHEEL;
+}
+
+pub linear struct InflightDelivery { ticket: u64, ordinal: u32, stopped: bool }
+enum Slot { Idle, Running(InflightDelivery) }
+linear struct Delivery { last: u64, retry: bool, slot: Slot }
+static OWNER: StaticIrqLinearOrderedMutex[Delivery, 1] = StaticIrqLinearOrderedMutex::[Delivery, 1].new(Delivery { last: 0u64, retry: false, slot: Slot.Idle });
+
+@max_stack(4096)
+pub fn reserve(has_work: bool) -> u64 can(LockLevel <= 1) {
+    return OWNER.with::[u64](|inout d| {
+            if !has_work {
+                d.retry = false;
+                return 0u64;
+            }
+            if d.last == u64.MAX { return 0u64; }
+            let slot = inout d.slot;
+            match move slot {
+                Slot.Running(r) => {
+                    slot = Slot.Running(move r);
+                    return 0u64;
+                },
+                Slot.Idle => {
+                    d.last += 1u64;
+                    slot = Slot.Running(InflightDelivery { ticket: d.last, ordinal: 0u32, stopped: false });
+                    return d.last;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn retry_delay_ms() -> u64 can(LockLevel <= 1) {
+    return OWNER.with::[u64](|inout d| { return if d.retry { 1u64 } else { 0u64 }; });
+}
+
+@max_stack(4096)
+fn advance(inout r: InflightDelivery, ticket: u64, index: u32, dispatch: u32) -> bool
+ensures(!result || (r.ticket == ticket && r.ordinal == index + 1u32 && r.ordinal <= 8u32))
+ensures(!result || r.stopped == (dispatch == BUSY || index == 7u32)) {
+    if r.ticket != ticket || r.ordinal != index || index >= 8u32 || r.stopped || dispatch > BUSY { return false; }
+    r.ordinal = index + 1u32;
+    r.stopped = dispatch == BUSY || r.ordinal == 8u32;
+    return true;
+}
+
+@max_stack(4096)
+pub fn observe(ticket: u64, index: u32, dispatch: u32) -> bool can(LockLevel <= 1) {
+    return OWNER.with::[bool](|inout d| {
+            let slot = inout d.slot;
+            match move slot {
+                Slot.Idle => {
+                    slot = Slot.Idle;
+                    return false;
+                },
+                Slot.Running(l) => {
+                    var r = move l;
+                    let ok = advance(inout r, ticket, index, dispatch);
+                    if ok {
+                        d.retry = dispatch == BUSY;
+                    } slot = Slot.Running(move r);
+                    return ok;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn retire(ticket: u64) -> bool can(LockLevel <= 1) {
+    return OWNER.with::[bool](|inout d| {
+            let slot = inout d.slot;
+            match move slot {
+                Slot.Idle => {
+                    slot = Slot.Idle;
+                    return false;
+                },
+                Slot.Running(l) => {
+                    if l.ticket != ticket {
+                        slot = Slot.Running(move l);
+                        return false;
+                    }
+                    let InflightDelivery { ticket: _, ordinal: _, stopped: _ } = move l;
+                    slot = Slot.Idle;
+                    return true;
+                },
+            }
+        });
+}
+
+// An owner may dispatch the next queue head only at this ordinal.
+@max_stack(4096)
+pub fn drain_next(ticket: u64, index: u32) -> bool can(LockLevel <= 1) {
+    return OWNER.with::[bool](|inout d| {
+            if let Slot.Running(r) = d.slot {
+                return r.ticket == ticket && r.ordinal == index && index < 8u32 && !r.stopped;
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+pub fn reset_delivery() -> bool can(LockLevel <= 1) {
+    return OWNER.with::[bool](|inout d| {
+            if let Slot.Running(r) = d.slot { return false; }
+            d.retry = false;
+            return true;
+        });
+}

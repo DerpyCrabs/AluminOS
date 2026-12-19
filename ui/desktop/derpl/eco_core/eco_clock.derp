@@ -1,0 +1,571 @@
+// Freestanding, zero-allocation vblank cadence, render-lead phase adaptation,
+// deadline scheduling, and FIFO/commit-timing barrier tracking.
+
+pub distinct type Ns = u64;
+
+pub const NS_PER_MS: u64 = 1_000_000u64;
+pub const NS_PER_SEC: u64 = 1_000_000_000u64;
+pub const LATE_RESET_NS: u64 = 250_000_000u64;
+pub const PHASE_WINDOW_SAMPLES: u8 = 8u8;
+pub const MAX_TIMED_SURFACES: usize = 32usize;
+pub const MAX_FIFO_SURFACES: usize = 32usize;
+
+pub fn ns_new(raw: u64) -> Ns {
+    return Ns(raw);
+}
+
+pub fn ns_raw(v: Ns) -> u64 {
+    return v.0;
+}
+
+pub fn ns_from_ms(ms: u64) -> Ns {
+    return Ns(saturating_mul(ms, NS_PER_MS));
+}
+
+pub fn ns_saturating_sub(a: Ns, b: Ns) -> Ns {
+    return Ns(saturating_sub(a.0, b.0));
+}
+
+pub fn ns_saturating_add(a: Ns, b: Ns) -> Ns {
+    return Ns(saturating_add(a.0, b.0));
+}
+
+pub fn period_ns_for_refresh(refresh_millihz: i32) -> Ns {
+    let clamped: i32 = max(refresh_millihz, 1i32);
+    return Ns(1_000_000_000_000u64 / (clamped as u64));
+}
+
+@repr(C)
+pub struct RenderPhase {
+    pub samples: u8,
+    pub least_lead_ns: u64,
+    pub advance_left_ns: u64,
+}
+
+pub fn render_phase_default() -> RenderPhase {
+    return RenderPhase {
+        samples: 0u8,
+        least_lead_ns: 0u64,
+        advance_left_ns: 0u64,
+    };
+}
+
+@repr(C)
+pub struct FrameClock {
+    pub refresh_millihz: i32,
+    pub next_ns: u64,
+    pub next_render_ns: u64,
+    pub render_deferred: bool,
+    pub render_lead_ns: u64,
+    pub phase: RenderPhase,
+    pub available: bool,
+    pub waiting: bool,
+}
+
+pub fn frame_clock_new(refresh_millihz: i32) -> FrameClock {
+    let clamped: i32 = max(refresh_millihz, 1i32);
+    return FrameClock {
+        refresh_millihz: clamped,
+        next_ns: 0u64,
+        next_render_ns: 0u64,
+        render_deferred: false,
+        render_lead_ns: 0u64,
+        phase: render_phase_default(),
+        available: false,
+        waiting: false,
+    };
+}
+
+impl FrameClock {
+    pub fn period_ns(self) -> Ns {
+        return period_ns_for_refresh(self.refresh_millihz);
+    }
+
+    pub fn next_slot(self, now: Ns) -> Ns {
+        let period: u64 = period_ns_for_refresh(self.refresh_millihz).0;
+        let now_u: u64 = now.0;
+        let phase: u64 = now_u % period;
+        return Ns(saturating_add(now_u, period - phase));
+    }
+
+    pub fn begin(inout self, now: Ns, ready: bool, presented: bool) {
+        if !ready {
+            return;
+        }
+        self.available = presented || now.0 >= self.next_ns;
+        self.waiting = false;
+    }
+
+    // A pending callback or repaint must not wait out the previous mode's period.
+    pub fn retime(inout self, new_refresh_millihz: i32) {
+        self.refresh_millihz = max(new_refresh_millihz, 1i32);
+        self.next_ns = 0u64;
+        self.next_render_ns = 0u64;
+        self.render_lead_ns = 0u64;
+        self.phase = render_phase_default();
+    }
+
+    pub fn sleep(inout self) {
+        self.waiting = false;
+        self.render_deferred = false;
+    }
+
+    pub fn timeout(self, now: Ns, can_render: bool, virtual_output: bool) -> Option[Ns] {
+        let has_cb: bool = (can_render || virtual_output) && self.waiting;
+        let has_rd: bool = can_render && self.render_deferred;
+        if !has_cb && !has_rd {
+            return None;
+        }
+        var due: u64 = u64.MAX;
+        if has_cb && self.next_ns < due {
+            due = self.next_ns;
+        }
+        if has_rd && self.next_render_ns < due {
+            due = self.next_render_ns;
+        }
+        return Some(Ns(saturating_sub(due, now.0)));
+    }
+
+    pub fn render_due(inout self, now: Ns, changed: bool) -> bool {
+        let dirty: bool = changed || self.render_deferred;
+        let deadline: u64 = self.next_render_ns;
+        let now_u: u64 = now.0;
+        let due: bool = now_u >= deadline;
+        if changed && !self.render_deferred {
+            self.render_lead_ns = saturating_sub(deadline, now_u);
+        }
+        self.render_deferred = dirty && !due;
+        return dirty && due;
+    }
+
+    pub fn has_deferred(self) -> bool {
+        return self.render_deferred;
+    }
+
+    pub fn take_deferred(inout self) -> bool {
+        let prev: bool = self.render_deferred;
+        self.render_deferred = false;
+        return prev;
+    }
+
+    pub fn submitted(inout self, now: Ns) {
+        let period: u64 = period_ns_for_refresh(self.refresh_millihz).0;
+        let now_u: u64 = now.0;
+        let due: u64 = self.next_render_ns;
+        let late: u64 = saturating_sub(now_u, due);
+        let lead: u64 = self.render_lead_ns;
+        self.render_lead_ns = 0u64;
+
+        // Align a newly active virtual output with its first damage. An isolated
+        // late submission still advances the existing cadence past missed slots.
+        if due == 0u64 || late >= LATE_RESET_NS {
+            self.phase = RenderPhase {
+                samples: 0u8,
+                least_lead_ns: 0u64,
+                advance_left_ns: period,
+            };
+            self.next_render_ns = saturating_add(now_u, period);
+            return;
+        }
+
+        let offset: u64 = late % period;
+        var next: u64 = saturating_sub(saturating_add(now_u, period), offset);
+        var ph: RenderPhase = self.phase;
+        let quarter: u64 = period / 4u64;
+
+        if lead <= quarter || late >= period {
+            ph.samples = 0u8;
+        } else {
+            ph.least_lead_ns = if ph.samples == 0u8 {
+                lead
+            } else {
+                min(lead, ph.least_lead_ns)
+            };
+            ph.samples = ph.samples + 1u8;
+            if ph.samples == PHASE_WINDOW_SAMPLES {
+                // Adjust only after sustained early damage, leaving room for ingress jitter.
+                // At most one period of advance is available per active burst.
+                let want: u64 = saturating_sub(ph.least_lead_ns, quarter);
+                let advance: u64 = min(want, ph.advance_left_ns);
+                let headroom: u64 = saturating_sub(next, now_u);
+                let step: u64 = min(advance, headroom);
+                next = saturating_sub(next, step);
+                ph.advance_left_ns = saturating_sub(ph.advance_left_ns, advance);
+                ph.samples = 0u8;
+            }
+        }
+        self.phase = ph;
+        self.next_render_ns = next;
+    }
+
+    // Returns true if this output should emit frame callbacks for the surface now.
+    pub fn primary_request_callback(inout self, has_callbacks: bool, now: Ns) -> bool {
+        if !has_callbacks {
+            return false;
+        }
+        if !self.available {
+            self.waiting = true;
+            return false;
+        }
+        if now.0 >= self.next_ns {
+            self.next_ns = self.next_slot(now).0;
+        }
+        return true;
+    }
+}
+
+// =========================================================================
+// Commit Timing & FIFO Readiness Scheduler
+// =========================================================================
+
+@repr(C)
+pub struct TimerEntry {
+    pub active: bool,
+    pub surface_id: u64,
+    pub client_id: u64,
+    pub deadline_ns: u64,
+    pub output_id: u32,
+}
+
+pub fn timer_entry_empty() -> TimerEntry {
+    return TimerEntry {
+        active: false,
+        surface_id: 0u64,
+        client_id: 0u64,
+        deadline_ns: 0u64,
+        output_id: 0u32,
+    };
+}
+
+@repr(C)
+pub struct FifoLatch {
+    pub active: bool,
+    pub surface_id: u64,
+    pub client_id: u64,
+    pub generation: u64,
+    pub applied_ns: u64,
+    pub has_release: bool,
+    pub release_ns: u64,
+    pub signaled: bool,
+}
+
+pub fn fifo_latch_empty() -> FifoLatch {
+    return FifoLatch {
+        active: false,
+        surface_id: 0u64,
+        client_id: 0u64,
+        generation: 0u64,
+        applied_ns: 0u64,
+        has_release: false,
+        release_ns: 0u64,
+        signaled: false,
+    };
+}
+
+@repr(C)
+pub struct OutputTiming {
+    pub output_id: u32,
+    pub refresh_millihz: i32,
+    pub awake: bool,
+    pub shows_surface: bool,
+    pub timing_generation: u64,
+    pub presentation_floor_ns: u64,
+    pub next_latch_ns: u64,
+}
+
+@repr(C)
+pub struct CommitTiming {
+    pub timers: [TimerEntry; 32],
+    pub fifos: [FifoLatch; 32],
+    pub has_next_timer: bool,
+    pub next_timer_ns: u64,
+    pub generation: u64,
+    pub resumed_count: u32,
+}
+
+pub fn commit_timing_new() -> CommitTiming {
+    return CommitTiming {
+        timers: [timer_entry_empty(); 32],
+        fifos: [fifo_latch_empty(); 32],
+        has_next_timer: false,
+        next_timer_ns: 0u64,
+        generation: 0u64,
+        resumed_count: 0u32,
+    };
+}
+
+// Compute the wake-up timestamp before a commit-timing deadline, matching
+// commit_timing.rs lines 167-174 (half-refresh prepare lead, quarter-refresh retry).
+pub fn compute_timer_wakeup(deadline: Ns, now: Ns, min_refresh_millihz: i32) -> Ns {
+    let deadline_u: u64 = deadline.0;
+    let now_u: u64 = now.0;
+    let lead: u64 = if min_refresh_millihz > 0i32 {
+        500_000_000_000u64 / (min_refresh_millihz as u64)
+    } else {
+        0u64
+    };
+    let prepare: u64 = saturating_sub(deadline_u, lead);
+    let retry: u64 = saturating_sub(deadline_u, lead / 2u64);
+    if prepare > now_u {
+        return Ns(prepare);
+    }
+    if retry > now_u {
+        return Ns(retry);
+    }
+    return Ns(deadline_u);
+}
+
+impl CommitTiming {
+    pub fn watch_timer(
+        inout self,
+        surface_id: u64,
+        client_id: u64,
+        deadline: Ns,
+        output_id: u32,
+    ) -> bool {
+        var i: usize = 0usize;
+        while i < MAX_TIMED_SURFACES {
+            if self.timers[i].active && self.timers[i].surface_id == surface_id {
+                self.timers[i].client_id = client_id;
+                self.timers[i].deadline_ns = deadline.0;
+                self.timers[i].output_id = output_id;
+                return true;
+            }
+            i = i + 1usize;
+        }
+        i = 0usize;
+        while i < MAX_TIMED_SURFACES {
+            if !self.timers[i].active {
+                self.timers[i] = TimerEntry {
+                    active: true,
+                    surface_id: surface_id,
+                    client_id: client_id,
+                    deadline_ns: deadline.0,
+                    output_id: output_id,
+                };
+                return true;
+            }
+            i = i + 1usize;
+        }
+        return false;
+    }
+
+    pub fn apply_fifo(inout self, surface_id: u64, client_id: u64, now: Ns) -> bool {
+        self.generation = self.generation + 1u64;
+        var i: usize = 0usize;
+        while i < MAX_FIFO_SURFACES {
+            if self.fifos[i].active && self.fifos[i].surface_id == surface_id {
+                self.resumed_count = self.resumed_count + 1u32;
+                self.fifos[i] = FifoLatch {
+                    active: true,
+                    surface_id: surface_id,
+                    client_id: client_id,
+                    generation: self.generation,
+                    applied_ns: now.0,
+                    has_release: false,
+                    release_ns: 0u64,
+                    signaled: false,
+                };
+                return true;
+            }
+            i = i + 1usize;
+        }
+        i = 0usize;
+        while i < MAX_FIFO_SURFACES {
+            if !self.fifos[i].active {
+                self.fifos[i] = FifoLatch {
+                    active: true,
+                    surface_id: surface_id,
+                    client_id: client_id,
+                    generation: self.generation,
+                    applied_ns: now.0,
+                    has_release: false,
+                    release_ns: 0u64,
+                    signaled: false,
+                };
+                return true;
+            }
+            i = i + 1usize;
+        }
+        return false;
+    }
+
+    pub fn destroy_surface(inout self, surface_id: u64) -> u32 {
+        var released: u32 = 0u32;
+        var i: usize = 0usize;
+        while i < MAX_TIMED_SURFACES {
+            if self.timers[i].active && self.timers[i].surface_id == surface_id {
+                self.timers[i].active = false;
+                released = released + 1u32;
+                self.resumed_count = self.resumed_count + 1u32;
+            }
+            i = i + 1usize;
+        }
+        i = 0usize;
+        while i < MAX_FIFO_SURFACES {
+            if self.fifos[i].active && self.fifos[i].surface_id == surface_id {
+                self.fifos[i].active = false;
+                self.fifos[i].signaled = true;
+                released = released + 1u32;
+                self.resumed_count = self.resumed_count + 1u32;
+            }
+            i = i + 1usize;
+        }
+        return released;
+    }
+
+    pub fn advance_timers(inout self, now: Ns, outputs: Slice[OutputTiming]) -> u32 {
+        self.has_next_timer = false;
+        self.next_timer_ns = 0u64;
+        let now_u: u64 = now.0;
+        let out_len: usize = outputs.len();
+        var resumed: u32 = 0u32;
+
+        var i: usize = 0usize;
+        while i < MAX_TIMED_SURFACES {
+            if self.timers[i].active {
+                let entry: TimerEntry = self.timers[i];
+                var has_floor: bool = false;
+                var floor: u64 = u64.MAX;
+                var max_refresh: i32 = 0i32;
+
+                var j: usize = 0usize;
+                while j < out_len {
+                    let o: OutputTiming = outputs[j];
+                    if entry.output_id == 0u32 || entry.output_id == o.output_id {
+                        if !has_floor || o.presentation_floor_ns < floor {
+                            floor = o.presentation_floor_ns;
+                            has_floor = true;
+                        }
+                        if o.refresh_millihz > max_refresh {
+                            max_refresh = o.refresh_millihz;
+                        }
+                    }
+                    j = j + 1usize;
+                }
+                let effective_floor: u64 = if has_floor { floor } else { now_u };
+
+                if entry.deadline_ns <= effective_floor {
+                    self.timers[i].active = false;
+                    resumed = resumed + 1u32;
+                    self.resumed_count = self.resumed_count + 1u32;
+                } else {
+                    let wake: u64 = compute_timer_wakeup(
+                        Ns(entry.deadline_ns),
+                        now,
+                        max_refresh,
+                    ).0;
+                    if !self.has_next_timer || wake < self.next_timer_ns {
+                        self.has_next_timer = true;
+                        self.next_timer_ns = wake;
+                    }
+                }
+            }
+            i = i + 1usize;
+        }
+        return resumed;
+    }
+
+    pub fn advance_fifos(inout self, now: Ns, outputs: Slice[OutputTiming]) -> u32 {
+        let now_u: u64 = now.0;
+        let out_len: usize = outputs.len();
+        var resumed: u32 = 0u32;
+
+        var i: usize = 0usize;
+        while i < MAX_FIFO_SURFACES {
+            if self.fifos[i].active {
+                var outstanding: bool = false;
+                var visible: bool = false;
+                var has_latest: bool = false;
+                var latest: u64 = 0u64;
+
+                var j: usize = 0usize;
+                while j < out_len {
+                    let o: OutputTiming = outputs[j];
+                    if o.awake {
+                        if o.timing_generation < self.fifos[i].generation {
+                            outstanding = true;
+                        } else if o.shows_surface {
+                            visible = true;
+                            let latch: u64 = o.next_latch_ns;
+                            if !has_latest || latch > latest {
+                                latest = latch;
+                                has_latest = true;
+                            }
+                        }
+                    }
+                    j = j + 1usize;
+                }
+
+                if !outstanding && !self.fifos[i].has_release && has_latest {
+                    self.fifos[i].has_release = true;
+                    self.fifos[i].release_ns = latest;
+                }
+
+                let still_waiting: bool = !self.fifos[i].signaled
+                && (outstanding || (visible && (!self.fifos[i].has_release || self.fifos[i].release_ns > now_u)));
+
+                if !still_waiting {
+                    self.fifos[i].active = false;
+                    self.fifos[i].signaled = true;
+                    resumed = resumed + 1u32;
+                    self.resumed_count = self.resumed_count + 1u32;
+                }
+            }
+            i = i + 1usize;
+        }
+        return resumed;
+    }
+
+    pub fn timeout(self, now: Ns) -> Option[Ns] {
+        var found: bool = false;
+        var first: u64 = u64.MAX;
+        if self.has_next_timer {
+            found = true;
+            first = self.next_timer_ns;
+        }
+        var i: usize = 0usize;
+        while i < MAX_FIFO_SURFACES {
+            if self.fifos[i].active && self.fifos[i].has_release {
+                if !found || self.fifos[i].release_ns < first {
+                    found = true;
+                    first = self.fifos[i].release_ns;
+                }
+            }
+            i = i + 1usize;
+        }
+        if !found {
+            return None;
+        }
+        return Some(Ns(saturating_sub(first, now.0)));
+    }
+}
+
+// Synchronous virtual outputs share one presentation slot for repaint,
+// presentation feedback and callbacks. Physical outputs wake on a CRTC event.
+impl FrameClock {
+    pub fn virtual_slot(inout self, now: Ns, refresh: i32, pending: bool, dirty: bool) -> bool {
+        let hz = if refresh > 0i32 { refresh } else { 60000i32 };
+        if hz != self.refresh_millihz { self.retime(hz); }
+        if !pending && !dirty {
+            self.sleep();
+            self.next_ns = 0u64;
+            self.next_render_ns = 0u64;
+            self.render_lead_ns = 0u64;
+            self.phase = render_phase_default();
+            return false;
+        }
+        if self.next_ns == 0u64 {
+            self.next_ns = saturating_add(now.0, self.period_ns().0);
+        }
+        self.next_render_ns = self.next_ns;
+        self.waiting = pending;
+        let repaint = self.render_due(now, dirty);
+        let due = match self.timeout(now, true, true) { Some(t) => t.0 == 0u64, None => false };
+        if !repaint && !due { return false; }
+        self.submitted(now);
+        self.next_ns = self.next_render_ns;
+        self.waiting = false;
+        return true;
+    }
+}

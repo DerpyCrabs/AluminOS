@@ -1,0 +1,879 @@
+// Address slices contain Win64 bytes. Input text is UTF-8. Wide output is UTF-16LE.
+// WwsResult carries a return value or required length and the Win32 error.
+// A nonzero submission ticket owns its reservation through claim, writes and flush.
+// Time arguments use monotonic milliseconds unless a function names other units.
+import std.core.sync.{ LinearOrderedMutex };
+import std.core.storage.{ replace };
+import wire.{ WwsResult, err, ok, need, copy, read, get, zero, sa_len, min, text_out, stringify, swap16,
+    swap32, pton, render, parse_address, pack, parse4, format4 };
+import state.{ WwsRequest, WwsCompletion, context, startup, bind_socket, listen_socket, sockname, snapshot,
+    CONNECTED, CONNECTING, FAILED };
+import tables.{ WwsAdapter, WwsRow, adapters, info, params, ip_rows, route, tcp };
+import events.{ new_event, event, wait_events, select_event, enumerate, poll, contains, select_sets };
+import data.{ connect, accept, send, recv, shutdown };
+import options.{ set_option, get_option, ioctl };
+import native.{ WwsAction, next_socket, register, listener, incoming, update, tick, feed, outbound, sent,
+    action, ack };
+import names.{ WwsHints, WwsDns, service, parse_service, lookup };
+import overlap.{ required_queue, submit, progress, cancel, close, cleanup, pinned, buffers, claim, flush,
+    status, error_of };
+import boundary.{ Registry, WwsWrite, configure, associate, modes, result, message, write_action, wait_io,
+    nameinfo, name_provider, get_accept, completion_entries };
+
+static HUB: LinearOrderedMutex[Registry, 1] = LinearOrderedMutex::[Registry, 1].new(Registry.new());
+
+@export("C")
+pub fn wws_reset() can(Alloc, LockLevel <= 1) {
+    HUB.with::[()](|inout t| {
+            let old = replace(inout t, Registry.new()); (move old).dispose();
+        });
+}
+
+@export("C")
+pub fn wws_startup(pid: u32, version: u16, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return startup(inout t.w, pid, version, out); });
+}
+
+@export("C")
+pub fn wws_cleanup(pid: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let r = context(inout t.w, pid, 0, 3, 0);
+            return err(r.error);
+        });
+}
+
+@export("C")
+pub fn wws_startup_refs(pid: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return context(inout t.w, pid, 0, 0, 0); });
+}
+
+@export("C")
+pub fn wws_last_error(pid: u32, tid: u32, set: bool, code: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if tid == 0 { return err(87); }
+            return context(inout t.w, pid, tid, if set { 1u32 } else { 0u32 }, code);
+        });
+}
+
+@export("C")
+pub fn wws_socket(pid: u32, af: u32, kind: u32, proto: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return t.w.create(pid, af, kind, proto); });
+}
+
+@export("C")
+pub fn wws_is_socket(pid: u32, h: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return HUB.with::[bool](|inout t| { return t.w.find(pid, h) != None; });
+}
+
+@export("C")
+pub fn wws_bind(pid: u32, h: u64, sa: Slice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = bind_socket(inout t.w, pid, h, sa);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_listen(pid: u32, h: u64, backlog: i32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = listen_socket(inout t.w, pid, h, backlog);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_connect(pid: u32, h: u64, sa: Slice[u8], now: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = connect(inout t.w, pid, h, sa, now);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_connect_result(pid: u32, h: u64, now: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            tick(inout t.w, now);
+            progress(inout t.w);
+            let Some(i) = t.w.find(pid, h) else { return err(10038); };
+            let m = t.w.sockets.at[i].m;
+            if m.phase == CONNECTED { return ok(0); }
+            if m.phase == CONNECTING { return err(997); }
+            return err(if m.phase == FAILED { m.reason } else { 10061u32 });
+        });
+}
+
+@export("C")
+pub fn wws_accept(pid: u32, h: u64, sa: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = accept(inout t.w, pid, h, sa);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_shutdown(pid: u32, h: u64, how: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = shutdown(inout t.w, pid, h, how);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_closesocket(pid: u32, h: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = close(inout t.w, pid, h);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_getsockname(pid: u32, h: u64, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return sockname(t.w, pid, h, false, out); });
+}
+
+@export("C")
+pub fn wws_getpeername(pid: u32, h: u64, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return sockname(t.w, pid, h, true, out); });
+}
+
+@export("C")
+pub fn wws_send(pid: u32, h: u64, bytes: Slice[u8], dst: Slice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = send(inout t.w, pid, h, bytes, dst);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_recv(pid: u32, h: u64, bytes: MutSlice[u8], flags: u32, src: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = recv(inout t.w, pid, h, bytes, flags, src);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_wait_io(pid: u32, h: u64, sending: bool, start: u64, now: u64, partial: usize) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return wait_io(t.w, pid, h, sending, start, now, partial); });
+}
+
+@export("C")
+pub fn wws_setsockopt(pid: u32, h: u64, level: u32, key: u32, b: Slice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = set_option(inout t.w, pid, h, level, key, b);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_getsockopt(pid: u32, h: u64, level: u32, key: u32, b: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return get_option(inout t.w, pid, h, level, key, b); });
+}
+
+@export("C")
+pub fn wws_ioctlsocket(pid: u32, h: u64, cmd: u32, input: Slice[u8], out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let f = [0u64];
+            return ioctl(inout t.w, pid, h, cmd, input, 0, out, f[..0], true);
+        });
+}
+
+@export("C")
+pub fn wws_wsa_ioctl(pid: u32, h: u64, cmd: u32, input: Slice[u8], base: u64, out: MutSlice[u8], functions: Slice[u64]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return ioctl(inout t.w, pid, h, cmd, input, base, out, functions, false); });
+}
+
+@export("C")
+pub fn wws_create_event(pid: u32, handle: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return new_event(inout t.w, pid, handle); });
+}
+
+@export("C")
+pub fn wws_set_event(pid: u32, h: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return event(inout t.w, pid, h, 1); });
+}
+
+@export("C")
+pub fn wws_reset_event(pid: u32, h: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return event(inout t.w, pid, h, 2); });
+}
+
+@export("C")
+pub fn wws_close_event(pid: u32, h: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return event(inout t.w, pid, h, 3); });
+}
+
+@export("C")
+pub fn wws_event_state(pid: u32, h: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return event(inout t.w, pid, h, 0); });
+}
+
+@export("C")
+pub fn wws_wait_events(pid: u32, ids: Slice[u64], all: bool, expired: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return wait_events(t.w, pid, ids, all, expired); });
+}
+
+@export("C")
+pub fn wws_event_select(pid: u32, h: u64, id: u64, mask: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return select_event(inout t.w, pid, h, id, mask); });
+}
+
+@export("C")
+pub fn wws_enum_network_events(pid: u32, h: u64, id: u64, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return enumerate(inout t.w, pid, h, id, out); });
+}
+
+@export("C")
+pub fn wws_select(pid: u32, r: MutSlice[u8], s: MutSlice[u8], x: MutSlice[u8], expired: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return select_sets(t.w, pid, r, s, x, expired); });
+}
+
+@export("C")
+pub fn wws_poll(pid: u32, entries: MutSlice[u8], expired: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return poll(t.w, pid, entries, expired); });
+}
+
+@export("C")
+pub fn wws_fd_is_set(set: Slice[u8], h: u64) -> bool {
+    return contains(set, h);
+}
+
+@export("C")
+pub fn wws_timeval(seconds: i32, micros: i32) -> WwsResult {
+    if seconds < 0 || micros < 0 || micros >= 1000000 { return err(10022); } return ok(seconds as u64 * 1000000 + micros as u64);
+}
+
+// Addresses and service numbers
+
+@export("C")
+pub fn wws_htons(x: u16) -> u16 {
+    return swap16(x);
+}
+
+@export("C")
+pub fn wws_ntohs(x: u16) -> u16 {
+    return swap16(x);
+}
+
+@export("C")
+pub fn wws_htonl(x: u32) -> u32 {
+    return swap32(x);
+}
+
+@export("C")
+pub fn wws_ntohl(x: u32) -> u32 {
+    return swap32(x);
+}
+
+@export("C")
+pub fn wws_inet_addr(s: Slice[u8]) -> u32 {
+    let v = parse4(s, true);
+    if v > 0xffffffff { return u32.MAX; } return swap32(v as u32);
+}
+
+@export("C")
+pub fn wws_inet_ntoa(x: u32, out: MutSlice[u8]) -> WwsResult {
+    var b = [0u8; 16];
+    let n = format4(b.as_mut_slice(), swap32(x));
+    return text_out(b[..n], false, out, 10014);
+}
+
+@export("C")
+pub fn wws_inet_pton(af: u32, text: Slice[u8], out: MutSlice[u8]) -> WwsResult {
+    return pton(af, text, out);
+}
+
+@export("C")
+pub fn wws_inet_ntop(af: u32, x: Slice[u8], wide: bool, out: MutSlice[u8]) -> WwsResult {
+    return render(af, x, 0, wide, out, 10022);
+}
+
+@export("C")
+pub fn wws_string_to_address(af: u32, text: Slice[u8], out: MutSlice[u8]) -> WwsResult {
+    return parse_address(af, text, out);
+}
+
+@export("C")
+pub fn wws_address_to_string(sa: Slice[u8], wide: bool, out: MutSlice[u8]) -> WwsResult {
+    return stringify(sa, wide, true, out);
+}
+
+@export("C")
+pub fn wws_sockaddr(af: u32, bytes: Slice[u8], service: u16, flow: u32, scope: u32, out: MutSlice[u8]) -> WwsResult {
+    return pack(af, bytes, service, flow, scope, out);
+}
+
+@export("C")
+pub fn wws_getnameinfo(sa: Slice[u8], wide: bool, host: MutSlice[u8], svc: MutSlice[u8]) -> WwsResult {
+    return nameinfo(sa, wide, host, svc);
+}
+
+@export("C")
+pub fn wws_gethostname(out: MutSlice[u8]) -> WwsResult {
+    return text_out("AluminOS", false, out, 10014);
+}
+
+@export("C")
+pub fn wws_gethostbyaddr() -> WwsResult {
+    return err(11001);
+}
+
+@export("C")
+pub fn wws_service(name: Slice[u8], s: u16, proto: Slice[u8], base: u64, out: MutSlice[u8]) -> WwsResult {
+    return service(name, s, proto, base, out);
+}
+
+@export("C")
+pub fn wws_parse_service(text: Slice[u8], numeric: bool) -> WwsResult {
+    return parse_service(text, numeric);
+}
+
+// IP Helper and namespace queries
+
+@export("C")
+pub fn wws_configure(a: WwsAdapter, online: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = configure(inout t, a, online);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_generation() -> u64 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u64](|inout t| { return t.w.generation; });
+}
+
+@export("C")
+pub fn wws_adapter() -> WwsAdapter can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsAdapter](|inout t| { return t.w.config; });
+}
+
+@export("C")
+pub fn wws_get_adapters_addresses(af: u32, flags: u32, reserved: u64, base: u64, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return adapters(t.w.config, af, flags, reserved, base, out); });
+}
+
+@export("C")
+pub fn wws_get_adapters_info(out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return info(t.w.config, out); });
+}
+
+@export("C")
+pub fn wws_get_network_params(base: u64, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return params(t.w.config, base, out); });
+}
+
+@export("C")
+pub fn wws_get_ip_addr_table(order: bool, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return ip_rows(t.w.config, order, out); });
+}
+
+@export("C")
+pub fn wws_get_best_route(dest: u32, src: u32, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return route(t.w.config, swap32(dest), swap32(src), out); });
+}
+
+@export("C")
+pub fn wws_get_extended_tcp_table(af: u32, cls: u32, order: bool, reserved: u32, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return snapshot(t.w, af, cls, order, false, reserved, out); });
+}
+
+@export("C")
+pub fn wws_get_tcp_table2(order: bool, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return snapshot(t.w, 2, 5, order, true, 0, out); });
+}
+
+@export("C")
+pub fn wws_encode_tcp(af: u32, cls: u32, order: bool, rows: Slice[WwsRow], out: MutSlice[u8]) -> WwsResult can(Alloc) {
+    return tcp(af, cls, order, false, rows, out);
+}
+
+@export("C")
+pub fn wws_lookup_result(name: Slice[u8], ips: Slice[u32], nla: bool, flags: u32, base: u64, out: MutSlice[u8]) -> WwsResult {
+    return lookup(name, ips, nla, flags, base, out);
+}
+
+@export("C")
+pub fn wws_lookup_provider(ns: u32, cls: Slice[u8], has_name: bool, size: u32) -> WwsResult {
+    return name_provider(ns, cls, has_name, size);
+}
+
+@export("C")
+pub fn wws_resolve_begin(pid: u32, hints: WwsHints, name: Slice[u8], svc: Slice[u8], now: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return t.names.begin(t.w, pid, hints, name, svc, now); });
+}
+
+@export("C")
+pub fn wws_dns_poll(after: u64, now: u64, out: MutSlice[u8]) -> WwsDns can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsDns](|inout t| { return t.names.poll(after, now, out); });
+}
+
+@export("C")
+pub fn wws_dns_answer(pid: u32, id: u64, alias: Slice[u8], ips: Slice[u32], code: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return t.names.answer(pid, id, alias, ips, code); });
+}
+
+@export("C")
+pub fn wws_resolve_next(pid: u32, id: u64, flags: u32, base: u64, out: MutSlice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return t.names.result(t.w, pid, id, flags, base, out); });
+}
+
+@export("C")
+pub fn wws_resolve_end(pid: u32, id: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = t.names.end(inout t.w, pid, id);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_nsp_ioctl(r: WwsRequest, code: u32, mode: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = t.names.watch(inout t.w, r, code, mode);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_notify_addr_change(pid: u32, tid: u32, over: u64, event: u64, generation: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = submit(inout t.w, WwsRequest { pid: pid, tid: tid, socket: 0, over: over, event: event, kind: 6, ..default }, "", "", "", generation);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_cancel_ip_change(pid: u32, over: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if over == 0 { return err(1168); }
+            return cancel(inout t.w, pid, 0, over, 0, false, false);
+        });
+}
+
+// Operation kinds 1..5 are AcceptEx, ConnectEx, send, receive and address change.
+
+@export("C")
+pub fn wws_associate(pid: u32, h: u64, q: u64, key: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return associate(inout t.w, pid, h, q, key); });
+}
+
+@export("C")
+pub fn wws_notification_modes(pid: u32, h: u64, flags: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return modes(inout t.w, pid, h, flags); });
+}
+
+@export("C")
+pub fn wws_wsabufs(bufs: Slice[u8], sending: bool) -> WwsResult {
+    return buffers(bufs, sending);
+}
+
+@export("C")
+pub fn wws_wsamsg(b: Slice[u8], base: u64, inout r: WwsRequest) -> WwsResult {
+    return message(b, base, inout r);
+}
+
+@export("C")
+pub fn wws_required_queue(r: WwsRequest) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return required_queue(t.w, r); });
+}
+@export("C")
+pub fn wws_submit(r: WwsRequest, dst: Slice[u8], bytes: Slice[u8], spans: Slice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if r.kind > 5 || r.kind == 0 { return err(10022); } let g = t.w.generation;
+            let v = submit(inout t.w, r, dst, bytes, spans, g);
+            progress(inout t.w);
+            return v;
+        });
+}
+
+@export("C")
+pub fn wws_range_pinned(pid: u32, address: u64, n: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return HUB.with::[bool](|inout t| { return pinned(t.w, pid, address, n); });
+}
+
+@export("C")
+pub fn wws_claim(pid: u32, ticket: u64, out: MutSlice[u8]) -> WwsCompletion can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsCompletion](|inout t| { return claim(inout t.w, pid, ticket, out); });
+}
+
+@export("C")
+pub fn wws_write_action(ticket: u64, index: usize) -> WwsWrite can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsWrite](|inout t| { return write_action(t.w, ticket, index); });
+}
+
+@export("C")
+pub fn wws_flush(ticket: u64, success: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return flush(inout t.w, ticket, success); });
+}
+
+@export("C")
+pub fn wws_cancel(pid: u32, h: u64, over: u64, tid: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if t.w.find(pid, h) == None { return err(6); } let v = cancel(inout t.w, pid, h, over, tid, false, false);
+            progress(inout t.w);
+            return v;
+        });
+}
+
+@export("C")
+pub fn wws_overlapped_result(pid: u32, h: u64, over: u64, internal: u64, high: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return result(t.w, pid, h, over, internal, high); });
+}
+
+@export("C")
+pub fn wws_nt_status(code: u32) -> u64 {
+    return status(code);
+}
+
+@export("C")
+pub fn wws_status_error(v: u64) -> u32 {
+    return error_of(v);
+}
+
+@export("C")
+pub fn wws_get_accept_ex_sockaddrs(b: Slice[u8], base: u64, receive: u32, local: u32, remote: u32, out: MutSlice[u8]) -> WwsResult {
+    return get_accept(b, base, receive, local, remote, out);
+}
+
+@export("C")
+pub fn wws_completion_entries(items: Slice[u64], apc: bool, out: MutSlice[u8]) -> WwsResult {
+    return completion_entries(items, apc, out);
+}
+
+@export("C")
+pub fn wws_retire_thread(pid: u32, tid: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if tid == 0 { return ok(0); } t.names.clear_blocks(pid, tid);
+            let r = cleanup(inout t.w, pid, tid);
+            progress(inout t.w);
+            return r;
+        });
+}
+
+@export("C")
+pub fn wws_retire_process(pid: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let r = cleanup(inout t.w, pid, 0);
+            t.names.retire(inout t.w, pid);
+            progress(inout t.w);
+            return r;
+        });
+}
+
+// Network owner actions
+
+@export("C")
+pub fn wws_native_next(after: u64) -> WwsAction can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsAction](|inout t| { return next_socket(t.w, after); });
+}
+
+@export("C")
+pub fn wws_native_register(h: u64, token: u64, ip: u32, s: u16) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return register(inout t.w, h, token, ip, s); });
+}
+
+@export("C")
+pub fn wws_native_listener(at: usize) -> WwsAction can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsAction](|inout t| { return listener(t.w, at); });
+}
+
+@export("C")
+pub fn wws_native_incoming(h: u64, token: u64, ip: u32, s: u16, valid: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = incoming(inout t.w, h, token, ip, s, valid);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_native_update(h: u64, token: u64, phase: u32, code: u32, writable: bool, eof: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = update(inout t.w, h, token, phase, code, writable, eof);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_native_receive(h: u64, token: u64, ip: u32, s: u16, bytes: Slice[u8]) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = feed(inout t.w, h, token, ip, s, bytes);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_native_outbound(token: u64, out: MutSlice[u8]) -> WwsAction can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsAction](|inout t| { return outbound(t.w, token, out); });
+}
+
+@export("C")
+pub fn wws_native_sent(h: u64, token: u64, n: usize, fin: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let response = sent(inout t.w, h, token, n, fin);
+            progress(inout t.w);
+            return response;
+        });
+}
+
+@export("C")
+pub fn wws_native_action(now: u64, out: MutSlice[u8]) -> WwsAction can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsAction](|inout t| { return action(inout t.w, now, out); });
+}
+
+@export("C")
+pub fn wws_native_ack(ticket: u64, now: u64, success: bool, drained: bool, n: usize) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| { return ack(inout t.w, ticket, now, success, drained, n); });
+}
+
+@export("C")
+pub fn wws_tick(now: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            tick(inout t.w, now);
+            progress(inout t.w);
+            return ok(t.w.native.len() as u64);
+        });
+}
+
+// Shell and provider results
+
+@export("C")
+pub fn wws_path_is_network(path: Slice[u8]) -> bool {
+    return path.len() >= 2 && path[0] == 92 && path[1] == 92;
+}
+
+@export("C")
+pub fn wws_notify_ip_interface_change() -> WwsResult {
+    return ok(0x4b000001);
+}
+
+@export("C")
+pub fn wws_cancel_mib_change_notify2() -> WwsResult {
+    return ok(0);
+}
+
+@export("C")
+pub fn wws_free_mib_table(mem: u64) -> u64 {
+    return mem;
+}
+
+@export("C")
+pub fn wws_get_best_interface_ex() -> WwsResult {
+    return ok(1);
+}
+
+@export("C")
+pub fn wws_get_ip_interface_table(out: MutSlice[u8]) -> WwsResult {
+    if out.len() < 16 { return need(16, 8); } zero(out, 16); return ok(16);
+}
+
+@export("C")
+pub fn wws_if_indextoname(out: MutSlice[u8]) -> WwsResult {
+    return text_out("eth0", false, out, 10014);
+}
+
+@export("C")
+pub fn wws_internet_connected_state() -> WwsResult {
+    return ok(2);
+}
+
+@export("C")
+pub fn wws_internet_query_option() -> WwsResult {
+    return err(50);
+}
+
+@export("C")
+pub fn wws_wsc_enum_protocols() -> WwsResult {
+    return ok(0);
+}
+
+@export("C")
+pub fn wws_wsc_provider_info() -> WwsResult {
+    return err(10022);
+}
+
+@export("C")
+pub fn wws_wsc_provider_path() -> WwsResult {
+    return err(10022);
+}
+
+@export("C")
+pub fn wws_duplicate_socket() -> WwsResult {
+    return err(10045);
+}
+
+@export("C")
+pub fn wws_dns_query() -> WwsResult {
+    return err(9003);
+}
+
+@export("C")
+pub fn wws_dns_free() -> WwsResult {
+    return ok(0);
+}
+
+@export("C")
+pub fn wws_dhcp_request_params() -> WwsResult {
+    return err(2);
+}
+
+@export("C")
+pub fn wws_co_internet_parse_url() -> WwsResult {
+    return err(0x80004001);
+}
+
+@export("C")
+pub fn wws_create_uri() -> WwsResult {
+    return err(0x80004001);
+}
+
+@export("C")
+pub fn wws_net_api_buffer_free() -> WwsResult {
+    return ok(0);
+}
+
+@export("C")
+pub fn wws_net_user_get_info() -> WwsResult {
+    return err(2221);
+}
+
+@export("C")
+pub fn wws_computer_name(wide: bool, out: MutSlice[u8]) -> WwsResult {
+    let r = text_out("ALUMINOS", wide, out, if wide { 111u32 } else { 234u32 });
+    if r.error != 0 { return r; } return ok(8);
+}
+
+@repr(C)
+pub struct WwsSignal { pub pid: u32 = 0, pub handle: u64 = 0, pub set: bool = false }
+
+// Drain after guest writes and outside any host event lock.
+@export("C")
+pub fn wws_next_signal() -> WwsSignal can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsSignal](|inout t| {
+            for i in 0usize..t.w.events.len() {
+                let e = inout t.w.events.at[i];
+                if !e.dirty { continue; }
+                e.dirty = false;
+                return WwsSignal { pid: e.pid, handle: e.id, set: e.signalled };
+            }
+            return WwsSignal { ..default };
+        });
+}
+
+@export("C")
+pub fn wws_freeaddrinfo(pid: u32, head: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u64](|inout t| { return t.names.free_chain(pid, head); });
+}
+
+// Kinds 1, 2 and 3 select HOSTENT, SERVENT and the current thread's IPv4 text.
+@export("C")
+pub fn wws_thread_buffer(pid: u32, tid: u32, kind: u32, base: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if kind == 0 || tid == 0 { return err(87); }
+            return t.names.block(pid, tid, kind, base);
+        });
+}
+
+@export("C")
+pub fn wws_has_pending_network_work() -> bool can(Alloc, LockLevel <= 1) {
+    return HUB.with::[bool](|inout t| {
+            return t.w.native.len() != 0 || t.names.active() || next_socket(t.w, 0).id != 0;
+        });
+}
+
+@export("C")
+pub fn wws_address_changed() -> u64 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u64](|inout t| {
+            t.w.generation += 1;
+            t.names.changed(t.w);
+            progress(inout t.w);
+            return t.w.generation;
+        });
+}
+
+@export("C")
+pub fn wws_wait_addr_change(generation: u64, exiting: bool) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if t.w.generation != generation { return ok(0); }
+            return err(if exiting { 995u32 } else { 997u32 });
+        });
+}
+
+@export("C")
+pub fn wws_disconnect_ex(pid: u32, h: u64) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            let v = shutdown(inout t.w, pid, h, 2);
+            progress(inout t.w);
+            if v.error != 0 { return v; }
+            return ok(1);
+        });
+}
+
+@export("C")
+pub fn wws_ioctl_overlapped(r: WwsRequest, code: u32) -> WwsResult can(Alloc, LockLevel <= 1) {
+    return HUB.with::[WwsResult](|inout t| {
+            if code != 0x28000017 || r.callback != 0 { return err(10045); }
+            if r.kind != 5 { return err(10022); }
+            let g = t.w.generation;
+            let v = submit(inout t.w, r, "", "", "", g);
+            progress(inout t.w);
+            return v;
+        });
+}
+
+// One WSABUF slice of a flat synchronous transfer.
+@export("C")
+pub fn wws_buffer_action(spans: Slice[u8], index: usize, bytes: usize) -> WwsWrite {
+    if spans.len() % 16 != 0 || index >= spans.len() / 16 || bytes > 4194304 { return WwsWrite { ..default }; }
+    var at = 0usize;
+    for i in 0usize..index { at += min(bytes - at, get(spans, i * 16) as usize); }
+    let n = min(bytes - at, get(spans, index * 16) as usize);
+    return WwsWrite { destination: read(spans, index * 16 + 8, 8), offset: at, length: n, ..default };
+}
+
+@repr(C)
+pub struct WwsAddress {
+    pub family: u32 = 0, pub service: u16 = 0, pub flow: u32 = 0, pub scope: u32 = 0, pub error: u32 = 0
+}
+@export("C")
+pub fn wws_unpack_sockaddr(sa: Slice[u8], out: MutSlice[u8]) -> WwsAddress {
+    if sa.len() < 2 { return WwsAddress { error: 10014, ..default }; }
+    let af = read(sa, 0, 2) as u32;
+    if af != 2 && af != 23 { return WwsAddress { error: 10047, ..default }; }
+    if sa.len() < sa_len(af) || out.len() < (if af == 2 { 4usize } else { 16usize }) { return WwsAddress { error: 10014, ..default }; }
+    var a = WwsAddress { family: af, service: swap16(read(sa, 2, 2) as u16), ..default };
+    if af == 2 { copy(out, 0, sa[4..8]); }
+    else { a.flow = get(sa, 4); a.scope = get(sa, 24); copy(out, 0, sa[8..24]); }
+    return a;
+}
+
+@export("C")
+pub fn wws_native_error(kind: u32) -> u32 {
+    // Endpoint, configuration, backpressure, capacity, exhaustion, close, DNS timeout, name and DNS failure.
+    return match kind {
+        0 => 0u32, 1 | 2 => 10049u32, 3 => 10035u32, 4 | 5 => 10055u32, 6 => 10054u32,
+        7 => 10060u32, 8 | 9 => 11001u32, _ => 10061u32,
+    };
+}
+
+@export("C")
+pub fn wws_dns_record_list_free() -> WwsResult { return ok(0); }
+
+@export("C")
+pub fn wws_shell_send_msg() -> i32 { return -1; }
+

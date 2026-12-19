@@ -1,124 +1,58 @@
-use alloc::vec::Vec;
-
-struct Slot<T> {
-    value: T,
-    references: usize,
-}
+use crate::{
+    derpl_ffi::{process_sync::*, vm_memory::wvm_view_mode},
+    process::{EngineProcess, unique_id},
+};
+use alloc::collections::BTreeMap;
 
 pub struct HandleTable<T> {
-    handles: Vec<Option<usize>>,
-    objects: Vec<Option<Slot<T>>>,
-    free_handles: Vec<usize>,
-    free_objects: Vec<usize>,
+    process: EngineProcess,
+    objects: BTreeMap<u64, T>,
 }
-
 impl<T> Default for HandleTable<T> {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl<T> HandleTable<T> {
     pub const fn new() -> Self {
-        Self {
-            handles: Vec::new(),
-            objects: Vec::new(),
-            free_handles: Vec::new(),
-            free_objects: Vec::new(),
-        }
+        Self { process: EngineProcess::new(), objects: BTreeMap::new() }
     }
-
-    fn bind(&mut self, id: usize) -> Option<u64> {
-        let index = self
-            .free_handles
-            .last()
-            .copied()
-            .unwrap_or(self.handles.len());
-        let handle = u64::try_from(index)
-            .ok()?
-            .checked_mul(4)?
-            .checked_add(0x100)?;
-        if self.free_handles.pop().is_some() {
-            self.handles[index] = Some(id);
-        } else {
-            self.handles.push(Some(id));
-        }
-        Some(handle)
-    }
-
     pub fn insert(&mut self, value: T) -> Option<u64> {
-        let id = self
-            .free_objects
-            .last()
-            .copied()
-            .unwrap_or(self.objects.len());
-        let handle = self.bind(id)?;
-        let slot = Some(Slot {
-            value,
-            references: 1,
-        });
-        if self.free_objects.pop().is_some() {
-            self.objects[id] = slot;
-        } else {
-            self.objects.push(slot);
-        }
-        Some(handle)
-    }
-
-    fn index(handle: u64) -> Option<usize> {
-        if handle % 4 != 0 {
+        let pid = self.process.start().ok()?;
+        let key = unique_id();
+        let r = wps_handle_insert(pid, key, 0, 0, 0);
+        if r.error != 0 {
             return None;
         }
-        usize::try_from(handle.checked_sub(0x100)? / 4).ok()
+        self.objects.insert(key, value);
+        Some(r.value)
     }
-
-    pub(crate) fn id(&self, handle: u64) -> Option<usize> {
-        *self.handles.get(Self::index(handle)?)?
+    fn key(&self, h: u64) -> Option<u64> {
+        if self.process.pid() == 0 || h >= u64::MAX - 1 {
+            return None;
+        }
+        let r = wps_handle_info(self.process.pid(), h, 0);
+        (r.error == 0).then_some(r.value)
     }
-
     pub fn get(&self, handle: u64) -> Option<&T> {
-        Some(&self.objects[self.id(handle)?].as_ref()?.value)
+        self.objects.get(&self.key(handle)?)
     }
     pub fn get_mut(&mut self, handle: u64) -> Option<&mut T> {
-        let id = self.id(handle)?;
-        Some(&mut self.objects[id].as_mut()?.value)
+        let key = self.key(handle)?;
+        self.objects.get_mut(&key)
     }
     pub fn duplicate(&mut self, handle: u64) -> Option<u64> {
-        self.duplicate_object(self.id(handle)?)
+        self.key(handle)?;
+        let pid = self.process.pid();
+        let r = wps_duplicate(pid, handle, pid, 0, 0, false, 2);
+        (r.error == 0).then_some(r.value)
     }
-    pub(crate) fn duplicate_object(&mut self, id: usize) -> Option<u64> {
-        self.objects.get(id)?.as_ref()?.references.checked_add(1)?;
-        let duplicate = self.bind(id)?;
-        self.objects[id].as_mut()?.references += 1;
-        Some(duplicate)
-    }
-
-    /// Closes the handle. Only the last reference returns the owned value.
     pub fn remove(&mut self, handle: u64) -> Option<T> {
-        let index = Self::index(handle)?;
-        let id = self.handles.get_mut(index)?.take()?;
-        self.free_handles.push(index);
-        let slot = self.objects[id].as_mut()?;
-        slot.references -= 1;
-        if slot.references != 0 {
+        let r = wps_close(self.process.pid(), handle);
+        if r.error != 0 || r.flags == 0 {
             return None;
         }
-        self.free_objects.push(id);
-        Some(self.objects[id].take()?.value)
-    }
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.objects
-            .iter_mut()
-            .flatten()
-            .map(|slot| &mut slot.value)
-    }
-    pub(crate) fn iter_handles(&self) -> impl Iterator<Item = (u64, &T)> {
-        self.handles.iter().enumerate().filter_map(|(index, id)| {
-            let id = (*id)?;
-            let slot = self.objects.get(id)?.as_ref()?;
-            let handle = (index as u64).checked_mul(4)?.checked_add(0x100)?;
-            Some((handle, &slot.value))
-        })
+        self.objects.remove(&r.value)
     }
 }
 
@@ -132,7 +66,11 @@ pub struct MappingGrant {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SectionView { Read, Copy, Write }
+pub enum SectionView {
+    Read,
+    Copy,
+    Write,
+}
 
 impl MappingGrant {
     pub fn access(self) -> u32 {
@@ -145,11 +83,8 @@ impl MappingGrant {
     const ALL: u32 = 0xf001f;
 
     pub fn create(protection: u32, inherit: bool) -> Self {
-        let maximum = if matches!(protection & 0xff, 0x04 | 0x40) {
-            Self::ALL
-        } else {
-            Self::ALL & !Self::WRITE
-        };
+        let maximum =
+            if matches!(protection & 0xff, 0x04 | 0x40) { Self::ALL } else { Self::ALL & !Self::WRITE };
         Self { maximum, granted: maximum, inherit }
     }
 
@@ -167,14 +102,15 @@ impl MappingGrant {
         self.inherit && list.is_none_or(|handles| handles.contains(&handle))
     }
 
-    pub fn can_query(self) -> bool { self.granted & Self::QUERY != 0 }
+    pub fn can_query(self) -> bool {
+        self.granted & Self::QUERY != 0
+    }
 
     pub fn view(self, access: u32) -> Option<SectionView> {
-        let readable = self.granted & (Self::READ | Self::WRITE) != 0;
-        match access {
-            1 if readable => Some(SectionView::Copy),
-            4 if readable => Some(SectionView::Read),
-            2 | 6 | Self::ALL if self.granted & Self::WRITE != 0 => Some(SectionView::Write),
+        match wvm_view_mode(self.granted, access) {
+            1 => Some(SectionView::Copy),
+            4 => Some(SectionView::Read),
+            2 => Some(SectionView::Write),
             _ => None,
         }
     }

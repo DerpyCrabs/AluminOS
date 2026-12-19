@@ -1,0 +1,6 @@
+import ps2.{ Decoder };
+
+// DL3102
+fn duplicate(own decoder: Decoder) -> (Decoder, Decoder) {
+    return (move decoder, move decoder);
+}

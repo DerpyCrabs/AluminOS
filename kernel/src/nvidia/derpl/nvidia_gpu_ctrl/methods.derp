@@ -1,0 +1,120 @@
+@repr(C)
+pub struct Surface {
+    pub width: u32, pub height: u32, pub pitch: u32, pub block: u32, pub bytes: u64, pub tiled: u32,
+}
+
+fn geometry(w: u32, h: u32) -> bool
+ensures(result == (w > 0 && w <= 8192 && h > 0 && h <= 8192)) {
+    return w > 0 && w <= 8192 && h > 0 && h <= 8192;
+}
+@export("C")
+pub fn nvctrl_extent(width: u32, height: u32) -> u64
+ensures(result == 0 || (result & 4095) == 0) {
+    if !geometry(width, height) { return 0; }
+    let pitch = ((width * 4 + 63) & 0xffffffc0) as u64;
+    return (pitch * (height as u64) + 4095) & ~4095u64;
+}
+fn surface(s: Surface) -> bool
+ensures(!result || (s.width > 0 && s.width <= 8192 && s.height > 0 && s.height <= 8192 && s.block <= 5 && s.tiled <= 1 && (s.pitch & 63) == 0)) {
+    if !geometry(s.width, s.height) { return false; }
+    if s.tiled == 0 { return s.block == 0 && s.pitch == ((s.width * 4 + 63) & 0xffffffc0) && s.bytes == nvctrl_extent(s.width, s.height); }
+    if s.tiled != 1 || s.block > 5 || s.pitch < s.width * 4 || (s.pitch & 63) != 0 || s.pitch >= 524288 { return false; }
+    let rows = 8u64 << (s.block as u64);
+    let mask = rows - 1;
+    let padded = ((s.height as u64) + mask) & ~mask;
+    let align = if s.block < 3 { 4096u64 } else { 512u64 << (s.block as u64) };
+    return (s.bytes & (align - 1)) == 0 && s.bytes >= (s.pitch as u64) * padded;
+}
+
+fn write(out: MutSlice[u32], words: Slice[u32]) -> u32 ensures(result == 0 || (result == (words.len() as u32) && out.len() >= words.len())) {
+    if out.len() < words.len() { return 0; }
+    for i in 0usize..words.len() { out[i] = words[i]; }
+    return words.len() as u32;
+}
+
+// Mode 0 FIFO, 1 immediate, 2/3 request awaken for FIFO/immediate. A zero count leaves the buffer intact.
+@export("C")
+pub fn nvctrl_flip(s: Surface, context: u32, notifier: u32, offset: u32, window: u32, mode: u32, out: MutSlice[u32]) -> u32
+ensures(result == 0 || (result == 25 && window < 32 && offset <= 4080 && context != 0 && notifier != 0 && (offset & 15) == 0)) {
+    if !surface(s) || context == 0 || notifier == 0 || window >= 32 || offset > 4080 || (offset & 15) != 0 || mode > 3 { return 0; }
+    let control = if (mode & 1) != 0 { 16u32 } else { 1u32 };
+    let slot = if mode >= 2 { offset | 1 } else { offset };
+    let words = [0x60000001u32, 0x40224u32, s.width | (s.height << 16u32), 0x40228u32, s.block, 0x40230u32, s.pitch / 64u32,
+        0x4022cu32, 0xcfu32, 0x40240u32, context, 0x40260u32, 0u32, 0x40308u32, control, 0x4021cu32, notifier, 0x40220u32, slot,
+        0x40370u32, 0u32, 0x40374u32, 1u32 << window, 0x40200u32, 1u32];
+    return write(out, words[..]);
+}
+
+@export("C")
+pub fn nvctrl_update(core: bool, notifier: u32, offset: u32, windows: u32, out: MutSlice[u32]) -> u32
+ensures(result == 0 || ((result as usize) <= out.len() && ((!core && result == 6) || (core && result == 11 && notifier != 0 && offset <= 4080 && (offset & 15) == 0)))) {
+    if !core {
+        let words = [0x40370u32, 1u32, 0x40374u32, windows, 0x40200u32, 1u32];
+        return write(out, words[..]);
+    }
+    if notifier == 0 || (offset & 15) != 0 || offset > 4080 { return 0; }
+    let words = [0x60000001u32, 0x40208u32, notifier, 0x4020cu32, 0x1000u32 | offset, 0x40218u32, 0u32, 0x4021cu32, windows, 0x40200u32, 1u32];
+    return write(out, words[..]);
+}
+
+@repr(C)
+pub struct Timing {
+    pub width: u32, pub height: u32, pub ht: u32, pub vt: u32, pub hs: u32, pub he: u32, pub vs: u32, pub ve: u32,
+    pub hz: u32, pub positive: u32,
+}
+pub fn timing(t: Timing, limit: u32) -> bool
+ensures(!result || (t.width < t.hs && t.hs < t.he && t.he < t.ht && t.ht <= 32767 &&
+    t.height < t.vs && t.vs < t.ve && t.ve < t.vt && t.vt <= 32767)) {
+    return t.hz != 0 && t.hz <= limit && t.hz <= 0x7fffffff && geometry(t.width, t.height) &&
+    t.width < t.hs && t.hs < t.he && t.he < t.ht && t.ht <= 32767 && t.height < t.vs && t.vs < t.ve && t.ve < t.vt && t.vt <= 32767;
+}
+fn pair(x: u32, y: u32) -> u32
+ensures(result == (x | (y << 16))) { return x | (y << 16); }
+
+// Raw method/value pairs. Select timing, primary head, usage, primary window, or surface.
+@export("C")
+pub fn nvctrl_methods(kind: u32, t: Timing, limit: u32, head: u32, display: u32, window: u32, s: Surface, context: u32, out: MutSlice[u32]) -> u32
+ensures(result == 0 || ((result as usize) <= out.len() && ((kind == 0 && result == 20) || (kind == 1 && result == 34) || (kind == 2 && result == 6) || (kind == 3 && result == 54) || (kind == 4 && result == 14)))) {
+    if kind == 3 || kind == 4 {
+        if !surface(s) { return 0; }
+        let size = pair(s.width, s.height);
+        if kind == 4 {
+            if context == 0 { return 0; }
+            let m = [0x224u32, size, 0x228u32, s.block, 0x230u32, s.pitch / 64u32, 0x22cu32, 0xcfu32, 0x240u32, context, 0x260u32, 0u32, 0x308u32, 0u32];
+            return write(out, m[..]);
+        }
+        let m = [0x290u32, 0u32, 0x294u32, 0u32, 0x298u32, size, 0x2a4u32, size, 0x2a8u32, 17u32, 0x2ecu32, 65536u32, 0x33cu32, 0u32, 0x444u32, 0u32, 0x528u32, 0u32, 0x45cu32, 0u32, 0x4a0u32, 0u32, 0x4bcu32, 0u32, 0x53cu32, 0u32, 0x580u32, 0u32, 0x59cu32, 0u32,
+            0x400u32, 65536u32, 0x404u32, 0u32, 0x408u32, 0u32, 0x40cu32, 0u32, 0x410u32, 0u32, 0x414u32, 65536u32, 0x418u32, 0u32, 0x41cu32, 0u32, 0x420u32, 0u32, 0x424u32, 0u32, 0x428u32, 65536u32, 0x42cu32, 0u32];
+        return write(out, m[..]);
+    }
+    if !timing(t, limit) { return 0; }
+    if kind == 2 {
+        if window >= 32 { return 0; }
+        let b = window * 128;
+        let m = [b + 0x1004u32, 4u32, b + 0x100cu32, 0x4000400u32, b + 0x1010u32, t.width | 0x100000u32];
+        return write(out, m[..]);
+    }
+    if head >= 8 { return 0; }
+    let b = head * 1024;
+    if kind == 0 {
+        let x = t.ht - t.hs;
+        let y = t.vt - t.vs;
+        let m = [b + 0x2064u32, pair(t.ht, t.vt), b + 0x2068u32, pair(t.he - t.hs - 1u32, t.ve - t.vs - 1u32),
+            b + 0x206cu32, pair(x - 1u32, y - 1u32), b + 0x2070u32, pair(t.width + x - 1u32, t.height + y - 1u32), b + 0x2218u32, pair(y, t.vs - t.height),
+            b + 0x200cu32, t.hz, b + 0x201cu32, 0u32, b + 0x2028u32, t.hz, b + 0x22d0u32, 0u32, b + 0x2364u32, 0u32];
+        return write(out, m[..]);
+    }
+    if kind != 1 || display == 0 || (display & (display - 1)) != 0 { return 0; }
+    let size = pair(t.width, t.height);
+    let m = [b + 0x2000u32, 0u32, b + 0x2004u32, 0xfc000041u32 | ((~t.positive & 3u32) << 2u32), b + 0x2008u32, 0u32, b + 0x2014u32, 17u32,
+        b + 0x2020u32, display, b + 0x2024u32, 0u32, b + 0x2048u32, 0u32, b + 0x204cu32, size, b + 0x2058u32, size, b + 0x205cu32, 0u32, b + 0x209cu32, 0xcfu32,
+        b + 0x2240u32, 0u32, b + 0x2288u32, 0u32, b + 0x229cu32, 0u32, b + 0x2030u32, 4096u32, b + 0x2034u32, 0u32, b + 0x202cu32, 0x4000400u32];
+    return write(out, m[..]);
+}
+@export("C")
+pub fn nvctrl_route(sor: u32, head: u32, protocol: u32, enabled: bool, out: MutSlice[u32]) -> u32
+ensures(result == 0 || (result == 2 && out.len() >= 2 && sor < 4 && head < 8)) {
+    if sor >= 4 || head >= 8 || (protocol != 1 && protocol != 2 && protocol != 5 && protocol != 8 && protocol != 9) { return 0; }
+    let m = [0x300u32 + sor * 32u32, if enabled { (1u32 << head) | (protocol << 8u32) } else { 0u32 }];
+    return write(out, m[..]);
+}

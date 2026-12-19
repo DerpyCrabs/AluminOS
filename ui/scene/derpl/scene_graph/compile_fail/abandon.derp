@@ -1,0 +1,3 @@
+import tree.{ SceneOwner };
+// DL3101
+fn abandon(own scene: SceneOwner) {}

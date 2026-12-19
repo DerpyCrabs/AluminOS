@@ -1,0 +1,128 @@
+import methods.{ Timing, Surface, timing, nvctrl_methods, nvctrl_route, nvctrl_extent, nvctrl_update };
+import wire.{ zero, r, w, BOUNDS, PACKET, SEQUENCE };
+
+@repr(C)
+pub struct Mode { pub t: Timing, pub head: u32, pub window: u32, pub display: u32, pub sor: u32, pub protocol: u32 }
+
+fn mask(modes: Slice[Mode], khz: bool) -> u64
+ensures(result == u64.MAX || (modes.len() <= 8 && result <= 0xffffffff)) {
+    if modes.len() > 8 { return u64.MAX; }
+    var heads = 0u32; var windows = 0u32;
+    for i in 0usize..modes.len() {
+        let m = modes[i];
+        if m.head >= 8 || m.window >= 32 || !timing(m.t, u32.MAX) || (khz && m.t.hz % 1000 != 0) { return u64.MAX; }
+        let h = 1u32 << m.head; let v = 1u32 << m.window;
+        if (heads & h) != 0 || (windows & v) != 0 { return u64.MAX; }
+        heads |= h; windows |= v;
+    }
+    return windows as u64;
+}
+
+@repr(C)
+pub struct Performance { pub error: u32 = 0, pub virtual_state: u32 = 0, pub pstate: u32 = 0 }
+// Empty response builds the IMP request. On acknowledgement match every identity byte.
+@export("C")
+pub fn nvctrl_imp(modes: Slice[Mode], request: MutSlice[u8], response: Slice[u8]) -> Performance
+ensures(result.error != 0 || (request.len() == 2048 && (response.len() == 0 || response.len() == 2048))) {
+    if request.len() != 2048 { return Performance { error: BOUNDS, ..default }; }
+    if response.len() != 0 {
+        if response.len() != 2048 { return Performance { error: BOUNDS, ..default }; }
+        for i in 0usize..1904usize { if request[i] != response[i] { return Performance { error: SEQUENCE, ..default }; } }
+        if response[1904] != 1 { return Performance { error: PACKET, ..default }; }
+        return Performance { virtual_state: r(response, 1916), pstate: r(response, 1920), ..default };
+    }
+    if mask(modes, true) == u64.MAX { return Performance { error: BOUNDS, ..default }; }
+    zero(request); request[4] = modes.len() as u8; request[5] = modes.len() as u8;
+    for i in 0usize..modes.len() {
+        let m = modes[i]; let t = m.t;
+        if !timing(t, u32.MAX) { return Performance { error: BOUNDS, ..default }; }
+        let h = 8usize + i * 92; let a = 744usize + i * 36;
+        let x = t.ht - t.hs; let y = t.vt - t.vs;
+        request[h] = m.head as u8;
+        w(request, h + 4, t.hz / 1000); w(request, h + 8, t.ht); w(request, h + 12, t.vt);
+        w(request, h + 16, t.width + x - 1); w(request, h + 20, t.height + y - 1); w(request, h + 24, x - 1); w(request, h + 28, y - 1);
+        w(request, h + 44, 16); w(request, h + 52, 16); w(request, h + 56, 1024); w(request, h + 60, 1024);
+        request[h + 64] = 2; w(request, h + 68, y | ((t.vs - t.height) << 16));
+        w(request, a, m.window); w(request, a + 4, m.head); w(request, a + 8, 4); w(request, a + 16, t.width);
+        w(request, a + 20, 1024); w(request, a + 24, 1024); request[a + 28] = 2; request[a + 33] = 1;
+    }
+    w(request, 1896, 2); return Performance { ..default };
+}
+
+fn pairs(kind: u32, m: Mode, context: u32, out: MutSlice[u32]) -> usize
+ensures(result <= out.len() && result <= 54) {
+    let s = Surface { width: m.t.width, height: m.t.height, pitch: ((m.t.width *% 4 +% 63) & 0xffffffc0), block: 0, bytes: nvctrl_extent(m.t.width, m.t.height), tiled: 0 };
+    let n = nvctrl_methods(kind, m.t, u32.MAX, m.head, m.display, m.window, s, context, out) as usize;
+    for i in 0usize..(n / 2) { out[i * 2] |= 0x40000; }
+    return n;
+}
+fn planes(m: Mode, context: u32, out: MutSlice[u32]) -> bool
+requires(out.len() >= 69) {
+    out[0] = 0x60000001;
+    return pairs(4, m, context, out[1..]) == 14 && pairs(3, m, context, out[15..]) == 54;
+}
+
+fn core(phase: u32, modes: Slice[Mode], notifier: u32, windows: u32, out: MutSlice[u32]) -> usize
+requires(phase <= 5 && modes.len() <= 8)
+ensures(result <= out.len() && result <= 75) {
+    let stride = if phase == 2 { 8usize } else { 2usize };
+    for i in 0usize..modes.len() {
+        let m = modes[i];
+        let at = i * stride;
+        if at + 2 > out.len() { return 0; }
+        if phase == 0 {
+            if m.window >= 32 { return 0; }
+            out[at] = 0x41000 + m.window * 128; out[at + 1] = m.head;
+        } else {
+            if nvctrl_route(m.sor, m.head, m.protocol, phase < 5, out[at..]) != 2 { return 0; }
+            out[at] |= 0x40000;
+            if phase == 2 && pairs(2, m, 0, out[at + 2..]) != 6 { return 0; }
+        }
+    }
+    let at = modes.len() * stride;
+    if at > 64 || at + 11 > out.len() { return 0; }
+    let interlock = if phase >= 2 && phase <= 4 { windows } else { 0u32 };
+    if nvctrl_update(true, notifier, 32 + phase * 16, interlock, out[at..]) != 11 { return 0; }
+    return at + 11;
+}
+
+// Setup 6 timing/head, 7 usage and 8 initial window take a window selector.
+// Commit 0 assign, 1 route, 2/3 flip, 4 clear, 5 disable. Submit core (32)
+// first, then each interlocked window. Drain and check all notifiers before advancing.
+// Output is scratch. A zero count forbids publication.
+@export("C")
+pub fn nvctrl_modeset(phase: u32, modes: Slice[Mode], ring: u32, notifier: u32, out: MutSlice[u32]) -> usize
+ensures(result <= out.len() && result <= 79 && (result == 0 || (phase <= 8 && ring <= 32 && modes.len() >= 1 && modes.len() <= 8))) {
+    let windows = mask(modes, false);
+    if windows == u64.MAX || modes.len() == 0 || modes.len() > 8 || phase > 8 || ring > 32 { return 0; }
+    if ring == 32 {
+        if phase > 5 { return 0; }
+        return core(phase, modes, notifier, windows as u32, out);
+    }
+    for i in 0usize..modes.len() {
+        let m = modes[i];
+        if m.window == ring {
+            if phase == 6 {
+                if out.len() < 54 || pairs(0, m, 0, out) != 20 || pairs(1, m, 0, out[20..]) != 34 { return 0; }
+                return 54;
+            }
+            if phase == 7 { return pairs(2, m, 0, out); }
+            let context = 0xc2000000u32 + ring;
+            if phase == 8 {
+                if out.len() < 69 || !planes(m, context, out) { return 0; }
+                return 69;
+            }
+            if phase < 2 || phase > 4 || notifier == 0 { return 0; }
+            let at = if phase == 4 { 13usize } else { 69usize };
+            if out.len() < at + 10 { return 0; }
+            if phase == 4 {
+                out[0] = 0x60000001;
+                for j in 0usize..6usize { out[1usize + j * 2] = 0x40240 + (j as u32) * 4; out[2usize + j * 2] = 0; }
+            } else if !planes(m, context + (phase - 2) * 256, out) { return 0; }
+            out[at] = 0x4021c; out[at + 1] = notifier; out[at + 2] = 0x40220; out[at + 3] = 256 + ring * 64 + (phase - 2) * 16;
+            if nvctrl_update(false, 0, 0, windows as u32, out[at + 4..]) != 6 { return 0; }
+            return at + 10;
+        }
+    }
+    return 0;
+}

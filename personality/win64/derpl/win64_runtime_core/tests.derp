@@ -1,0 +1,522 @@
+import module_seh.{ WrcModule };
+import c_abi.{
+    wrc_section_handles, wrc_view_buffer, wrc_handles, wrc_launch_address, wrc_thread_owner, wrc_fls_next, wrc_seh_trim,
+    wrc_thunk_gate, wrc_thunk_clear, wrc_thunk_target, wrc_context_save, wrc_context_read,
+    wrc_create, wrc_retire, wrc_reset, wrc_launch_exit,
+    wrc_thread_exit, wrc_thunk_init, wrc_thunk_forward, wrc_thunk_name,
+    wrc_thunk_slot, wrc_thunk_address, wrc_thunk_id, wrc_thunk_bind,
+    wrc_thread_create, wrc_thread_bind, wrc_thread_info, wrc_thread_by_teb,
+    wrc_thread_errors, wrc_thread_policy, wrc_thread_suspend, wrc_apc_queue,
+    wrc_apc_wait, wrc_fiber_info, wrc_fiber_revert, wrc_fiber_convert, wrc_fiber_create,
+    wrc_fiber_switch, wrc_slot_alloc, wrc_slot_get, wrc_slot_set,
+    wrc_slot_free, wrc_fls_take, wrc_fiber_delete, wrc_thread_reap,
+    wrc_heap_create, wrc_process_heap, wrc_heap_info, wrc_heap_destroy,
+    wrc_heap_alloc, wrc_heap_block, wrc_heap_size, wrc_heap_validate,
+    wrc_heap_compact, wrc_heap_free, wrc_heap_realloc, wrc_heap_finish,
+    wrc_mem_alloc, wrc_mem_info, wrc_mem_lock, wrc_mem_free,
+    wrc_section_create, wrc_section_open, wrc_section_info, wrc_section_close,
+    wrc_view_map, wrc_view_query, wrc_view_unmap, wrc_section_drain,
+    wrc_module_at, wrc_module_pc, wrc_module_name, wrc_module_path,
+    wrc_module_add, wrc_module_attach, wrc_module_retain, wrc_module_release,
+    wrc_function_add, wrc_function_delete, wrc_function_lookup, wrc_handler_add,
+    wrc_handler_remove, wrc_handler_snapshot, wrc_seh_filter, wrc_seh_push,
+    wrc_seh_parent, wrc_seh_pop, wrc_atom_lookup, wrc_atom_name,
+    wrc_atom_delete, wrc_window_bind, wrc_window_info, wrc_window_proc,
+    wrc_window_resume, wrc_dialog_end, wrc_window_release, wrc_dc_bind,
+    wrc_dc_release, wrc_caret_create, wrc_caret_update, wrc_caret_destroy,
+    wrc_hook_add, wrc_hook_next, wrc_hook_remove, wrc_gui_retire,
+    wrc_pump_record, wrc_graphics_info, wrc_graphics_add, wrc_graphics_surface,
+    wrc_graphics_drop, wrc_launch_bind, wrc_launch_info, wrc_std_handle,
+    wrc_launch_store, wrc_env_address, wrc_launch_read, wrc_console_info,
+    wrc_console_resize, wrc_console_mode, wrc_console_cursor, wrc_console_write,
+    wrc_console_read, wrc_console_post, wrc_console_take, wrc_handle_info,
+    wrc_handle_bind, wrc_handle_duplicate, wrc_handle_flags, wrc_handle_signal,
+    wrc_handle_wait, wrc_timer_target, wrc_handle_close, wrc_handle_first,
+};
+
+fn begin() can(Alloc, Panic, LockLevel <= 1) {
+    wrc_reset();
+    assert(wrc_create(1, 0));
+    assert(wrc_create(2, 1));
+    assert(!wrc_create(1, 0));
+}
+
+@test
+fn slots_and_dll_chains() can(Alloc, Panic, LockLevel <= 1) {
+    wrc_thunk_clear();
+    defer wrc_thunk_clear();
+    assert(wrc_thunk_gate(2, 131072, 450, 0, "One") == 135168);
+    assert(wrc_thunk_gate(2, 131072, 450, 2, "") == 135168);
+    assert(wrc_thunk_gate(2, 131072, 451, 0, "Two") == 135176);
+    assert(wrc_thunk_gate(1, 65536, 450, 0, "One") == 69632);
+    assert(wrc_thunk_gate(2, 65536, 450, 0, "One") == 0);
+    begin();
+    defer wrc_reset();
+    assert(!wrc_thunk_init(1, u64.MAX, 1, 1));
+    assert(!wrc_thunk_init(1, 1, u64.MAX, 2));
+    assert(wrc_thunk_init(1, 4096, 16, 3));
+    assert(wrc_thunk_forward(1, 3, 2));
+    assert(wrc_thunk_forward(1, 2, 1));
+    assert(!wrc_thunk_forward(1, 1, 3));
+    let a = wrc_thunk_bind(1, 3, 11, 2, 101, "Zed");
+    assert(a.slot == 1 && a.dll == 1 && a.stub == 4096);
+    assert(wrc_thunk_bind(1, 1, 11, 2, 101, "Zed").slot == 1);
+    assert(wrc_thunk_bind(1, 1, 11, 4, 103, "Bad").slot == 0);
+    assert(wrc_thunk_bind(1, 2, 9, 1, 102, "Alpha").slot == 2);
+    assert(wrc_thunk_bind(1, 2, 0, 9, 103, "").slot == 3);
+    assert(wrc_thunk_bind(1, 2, 8, 8, 104, "Full").slot == 0);
+    assert(wrc_thunk_name(1, 3, "Alpha").target == 102);
+    assert(wrc_thunk_name(1, 2, "zed").slot == 0);
+    assert(wrc_thunk_name(1, 1, "Zed").slot == 1);
+    assert(wrc_thunk_id(1, 1, 9, true).slot == 3);
+    assert(wrc_thunk_id(1, 1, 9, false).slot == 2);
+    assert(wrc_thunk_address(1, 4112).target == 102);
+    assert(wrc_thunk_target(1, 102).stub == 4112);
+    assert(wrc_thunk_target(1, 0).slot == 0);
+    assert(wrc_thunk_address(1, 4113).slot == 0);
+    assert(wrc_thunk_address(1, u64.MAX).slot == 0);
+    assert(wrc_thunk_slot(1, 3).stub == 4128);
+    assert(wrc_thunk_slot(2, 3).slot == 0);
+}
+
+@test
+fn tls_expansion_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_thread_create(1, 8, 45, false).error == 0);
+    assert(wrc_thread_create(1, 9, 46, false).error == 0);
+    for i in 0u64..1088u64 { assert(wrc_slot_alloc(1, false, 0).value == i); }
+    assert(wrc_slot_alloc(1, false, 0).error == 259);
+    assert(wrc_slot_set(1, 8, 1088, false, 1).error == 87);
+    assert(wrc_slot_set(1, 8, 1087, false, 2).error == 0);
+    assert(wrc_slot_get(1, 9, 1087, false).value == 0);
+    assert(wrc_slot_get(1, 8, 1087, false).value == 2);
+    assert(wrc_slot_free(1, 1087, false).error == 0);
+    assert(wrc_slot_free(1, 1087, false).error == 87);
+    assert(wrc_slot_alloc(1, false, 0).value == 1087);
+    assert(wrc_slot_get(1, 8, 1087, false).value == 0);
+    assert(wrc_slot_alloc(2, false, 0).value == 0);
+    for i in 0u64..128u64 { assert(wrc_slot_alloc(1, true, i).value == i); }
+    assert(wrc_slot_alloc(1, true, 1).error == 259);
+    assert(wrc_slot_get(1, 8, 128, true).error == 87);
+}
+
+@test
+fn fiber_cleanup_and_tls_isolation() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_thread_create(1, 7, 90, true).value == 7);
+    assert(wrc_thread_bind(1, 7, 200, 300, 400, 500));
+    assert(wrc_thread_by_teb(1, 200).expansion == 300);
+    assert(wrc_thread_suspend(1, 7, true).value == 1);
+    assert(wrc_thread_policy(1, 7, -2, 2, 3).value == 3);
+    assert(wrc_thread_policy(1, 7, 0, 8, 3).error == 87);
+    assert(wrc_thread_info(1, 7).priority == -2);
+    assert(wrc_thread_errors(1, 7, 87, 3221225477, 42, 7));
+    assert(wrc_thread_errors(1, 7, 0, 0, 0, 1));
+    assert(wrc_thread_info(1, 7).status == 3221225477);
+    assert(wrc_slot_alloc(1, true, 91).error == 0);
+    assert(wrc_slot_alloc(1, false, 0).error == 0);
+    assert(wrc_slot_set(1, 7, 0, true, 12).error == 0);
+    assert(wrc_slot_set(1, 7, 0, false, 13).error == 0);
+    assert(wrc_fiber_convert(1, 7, 10, 9, 8).value == 10);
+    assert(wrc_fiber_convert(1, 7, 11, 9, 8).error == 1280);
+    assert(wrc_fiber_revert(1, 7).value == 10);
+    assert(wrc_fiber_revert(1, 7).error == 1281);
+    assert(wrc_slot_get(1, 7, 0, true).value == 12);
+    assert(wrc_fiber_convert(1, 7, 10, 9, 8).value == 10);
+    assert(wrc_fiber_create(1, 11, 55, 66, 77, 500, 700).value == 11);
+    assert(wrc_fiber_switch(1, 7, 11, 88).value == 77);
+    assert(wrc_fiber_info(1, 10).context == 88);
+    assert(wrc_thread_info(1, 7).low == 500);
+    assert(wrc_slot_get(1, 7, 0, false).value == 13);
+    assert(wrc_slot_get(1, 7, 0, true).value == 0);
+    assert(wrc_slot_set(1, 7, 0, true, 14).error == 0);
+    assert(wrc_fiber_delete(1, 11).error == 170);
+    assert(wrc_fiber_switch(1, 7, 10, 99).value == 88);
+    assert(wrc_slot_get(1, 7, 0, true).value == 12);
+    assert(wrc_fiber_delete(1, 11).value == 500);
+    let work = wrc_fls_take(1);
+    assert(work.value == 91 && work.extra == 14);
+    assert(wrc_thread_exit(1, 7, 53).value == 200);
+    assert(wrc_fls_take(1).extra == 12);
+    assert(wrc_fls_take(1).value == 0);
+    assert(wrc_thread_info(1, 7).code == 53);
+    assert(wrc_thread_reap(1, 7));
+    assert(wrc_thread_info(1, 7).tid == 0);
+}
+
+@test
+fn alertable_fifo_and_exit() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_thread_create(1, 21, 0, false).error == 0);
+    assert(wrc_apc_wait(1, 21, true).value == 0);
+    assert(wrc_apc_queue(1, 21, 100, 1).value == 21);
+    assert(wrc_apc_queue(1, 21, 200, 2).value == 0);
+    assert(wrc_apc_wait(1, 21, false).value == 0);
+    assert(wrc_apc_wait(1, 21, true).extra == 1);
+    assert(wrc_apc_wait(1, 21, true).extra == 2);
+    assert(wrc_handle_bind(2, 100, 1, 4, 21, 0x100000, 0).error == 0);
+    assert(wrc_thread_exit(1, 21, 33).error == 0);
+    assert(wrc_handle_wait(2, 100).extra == 33);
+    assert(wrc_apc_queue(1, 21, 300, 3).error == 6);
+}
+
+@test
+fn heap_movement_and_rollback() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    let h = wrc_heap_create(1, 4096, 256, true, true).value;
+    assert(h == 0x10000001 && wrc_process_heap(1) == h);
+    assert(wrc_heap_destroy(1, h).error == 5);
+    assert(wrc_heap_create(1, 4128, 256, false, false).error == 487);
+    let a = wrc_heap_alloc(1, h, 17, 8).value;
+    let b = wrc_heap_alloc(1, h, 16, 0).value;
+    assert(a == 4096 && b == 4128);
+    assert(wrc_heap_block(1, h, a).capacity == 32);
+    assert(wrc_heap_alloc(1, h, u64.MAX, 0).error == 8);
+    assert(wrc_heap_realloc(1, h, a, 512, 0).error == 8);
+    assert(wrc_heap_realloc(1, h, a, 64, 16).error == 8);
+    assert(wrc_heap_size(1, h, a) == 17);
+    let m = wrc_heap_realloc(1, h, a, 64, 8);
+    assert(m.flags == 1 && m.extra == 17 && m.value == 4144);
+    assert(wrc_heap_free(1, h, a).error == 170);
+    assert(!wrc_heap_finish(1, h, m.value, a, true));
+    assert(wrc_heap_finish(1, h, a, m.value, false));
+    assert(wrc_heap_info(1, h).used == 48);
+    assert(wrc_heap_realloc(1, h, a, 64, 0).value == m.value);
+    assert(wrc_heap_finish(1, h, a, m.value, true));
+    assert(wrc_heap_size(1, h, a) == u64.MAX);
+    assert(wrc_heap_alloc(1, h, 0, 0).value == a);
+    assert(wrc_heap_free(1, h, a).error == 0);
+    assert(wrc_heap_free(1, h, a).error == 87);
+    assert(wrc_heap_free(1, h, b).error == 0);
+    assert(wrc_heap_realloc(1, h, m.value, 32, 8).value == m.value);
+    assert(wrc_heap_validate(1, h, 0));
+    assert(!wrc_heap_validate(1, h, m.value + 1));
+    assert(wrc_heap_free(1, h, m.value).error == 0);
+    assert(wrc_heap_compact(1, h).value == 256);
+    let other = wrc_heap_create(1, 8192, 4096, false, true).value;
+    assert(wrc_heap_alloc(1, other, 257, 0).extra == 320);
+    assert(wrc_heap_destroy(1, other).value == 8192);
+}
+
+@test
+fn movable_and_fixed_objects() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    let heap = wrc_heap_create(1, 4096, 512, true, false).value;
+    let m = wrc_mem_alloc(1, false, 24, 66);
+    let fixed = wrc_mem_alloc(1, true, 32, 0);
+    assert(fixed.value == fixed.extra && m.value != m.extra);
+    assert(wrc_mem_lock(1, false, m.value, false).value == m.extra);
+    assert(wrc_mem_free(1, false, m.value).error == 170);
+    assert(wrc_mem_lock(1, false, m.value, true).extra == 0);
+    assert(wrc_mem_lock(1, false, m.value, true).error == 158);
+    let fresh = wrc_heap_realloc(1, heap, m.extra, 120, 0);
+    assert(wrc_heap_finish(1, heap, m.extra, fresh.value, true));
+    assert(wrc_mem_info(1, false, m.value).address == fresh.value);
+    assert(wrc_mem_free(1, true, m.value).error == 6);
+    assert(wrc_mem_free(1, false, m.value).extra == 120);
+    assert(wrc_mem_free(1, true, fixed.value).extra == 32);
+}
+
+@test
+fn view_outlives_aliases() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_section_create(1, 50, 5, 111, 65537, 2, 2).error == 5);
+    assert(wrc_section_create(1, 50, 5, 111, 65537, 4, 6).error == 0);
+    assert(wrc_section_open(2, 51, 5, 4).error == 0);
+    assert(wrc_section_info(1, 50).handles == 2);
+    assert(wrc_view_map(2, 51, 4096, 0, 0, 2, 1).error == 5);
+    assert(wrc_view_map(2, 51, 4096, 1, 0, 4, 1).error == 1132);
+    assert(wrc_view_map(2, 51, 4096, 65536, 2, 4, 1).error == 87);
+    assert(wrc_view_map(2, 51, 4096, 65536, 0, 4, 9).value == 1);
+    assert(wrc_view_map(2, 51, 4096, 0, 1, 1, 10).error == 487);
+    assert(wrc_view_query(2, 8191).offset == 65536);
+    assert(wrc_view_query(2, 8192).id == 0);
+    assert(wrc_section_info(1, 50).views == 1);
+    assert(wrc_section_close(1, 50).value == 0);
+    assert(wrc_section_drain(2).value == 9);
+    assert(wrc_section_close(2, 51).value == 111);
+    assert(wrc_section_create(1, 50, 5, 112, 4096, 4, 6).error == 0);
+    var aliases = [0u64; 1];
+    assert(wrc_section_handles(1, aliases.as_mut_slice()) == 1 && aliases[0] == 50);
+    assert(wrc_view_buffer(1, 50, 4123, 0, 40, 4, 4).value == 40);
+    assert(wrc_view_buffer(1, 50, 4123, 0, 40, 4, 5).value == 40);
+    assert(wrc_view_unmap(1, 4123).value == 4);
+    assert(wrc_view_unmap(1, 4123).value == 5);
+    assert(wrc_view_map(1, 50, 8192, 0, 0, 6, 13).extra == 4096);
+    assert(wrc_section_close(1, 50).value == 0);
+    assert(!wrc_retire(1));
+    assert(wrc_view_unmap(1, 8193).error == 487);
+    assert(wrc_view_unmap(1, 8192).extra == 112);
+    assert(wrc_retire(1));
+}
+
+@test
+fn image_ranges_and_pins() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    var m = WrcModule { base: 4096, size: 4096, entry: 4200, pdata: 4088, pdata_size: 12, tls_index: 0, ..default };
+    assert(wrc_module_add(1, m, "App", "C:/App").error == 193);
+    m.pdata = 1024;
+    assert(wrc_module_add(1, m, "App", "C:/App").value == 4096);
+    assert(wrc_module_add(1, m, "Alias", "C:/Alias").error == 183);
+    assert(wrc_module_attach(1, 4096));
+    assert(!wrc_module_attach(1, 4096));
+    assert(wrc_module_at(1, 0).init_done);
+    assert(wrc_module_name(1, "aPP").entry == 4200);
+    assert(wrc_module_pc(1, 8191).base == 4096);
+    assert(wrc_module_pc(1, 8192).base == 0);
+    var out = [0u8; 3];
+    assert(wrc_module_path(1, 4096, true, out.as_mut_slice()).error == 122);
+    assert(wrc_module_path(1, 4096, false, out.as_mut_slice()).value == 3);
+    assert(out[0] == 65);
+    assert(wrc_module_retain(1, 4096, false).extra == 2);
+    assert(wrc_module_release(1, 4096).value == 1);
+    assert(wrc_module_release(1, 4096).extra == 4200);
+    assert(wrc_module_pc(1, 4096).base == 0);
+    assert(wrc_module_add(1, m, "App", "C:/App").error == 0);
+    assert(wrc_module_retain(1, 4096, true).extra == 2);
+    assert(wrc_module_release(1, 4096).value == 1);
+    assert(wrc_module_release(1, 4096).value == 1);
+}
+
+@test
+fn runtime_functions_and_dispatch_frames() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    var data = [0u8; 24];
+    data[0] = 4; data[4] = 10; data[12] = 9; data[16] = 20;
+    assert(wrc_function_add(1, 8000, 4000, data.as_slice()).error == 87);
+    data[12] = 12;
+    assert(wrc_function_add(1, 8000, 4000, data.as_slice()).error == 0);
+    assert(wrc_function_add(1, 8000, 4000, data.as_slice()).error == 183);
+    assert(wrc_function_lookup(1, 4010).error == 1168);
+    assert(wrc_function_lookup(1, 4012).value == 8012);
+    assert(wrc_function_lookup(1, 4020).error == 1168);
+    assert(wrc_function_delete(1, 8000));
+    assert(wrc_function_lookup(1, 4012).error == 1168);
+    var ctx = [0u8; 1232];
+    var dest = [0u8; 1232];
+    ctx[152] = 90;
+    assert(wrc_seh_push(1, 5, ctx.as_slice()).value == 90);
+    ctx[152] = 60;
+    assert(wrc_seh_push(1, 6, ctx.as_slice()).value == 60);
+    assert(wrc_seh_push(1, 5, ctx.as_slice()).value == 60);
+    assert(wrc_seh_parent(1, 5, 65, 10, 100, false, dest.as_mut_slice()).value == 90);
+    assert(wrc_seh_parent(1, 5, 40, 10, 100, true, data.as_mut_slice()).error == 122);
+    assert(wrc_seh_parent(1, 5, 40, 10, 100, true, dest.as_mut_slice()).value == 60);
+    assert(dest[152] == 60);
+    assert(wrc_seh_pop(1, 5, true) == 1);
+    assert(wrc_seh_pop(1, 6, false) == 1);
+}
+
+@test
+fn handler_order_and_bounds() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    let id = wrc_handler_add(1, false, false, 11);
+    assert(id != 0 && wrc_handler_add(1, false, true, 22) != 0);
+    assert(wrc_handler_add(1, true, false, 33) != 0);
+    var short = [99u64; 1];
+    assert(wrc_handler_snapshot(1, false, short.as_mut_slice()).error == 122);
+    assert(short[0] == 99);
+    var dst = [0u64; 2];
+    assert(wrc_handler_snapshot(1, false, dst.as_mut_slice()).value == 2);
+    assert(dst[0] == 22 && dst[1] == 11);
+    assert(!wrc_handler_remove(1, true, id));
+    assert(wrc_handler_remove(1, false, id));
+    assert(wrc_handler_snapshot(1, true, dst.as_mut_slice()).value == 1);
+    assert(dst[0] == 33);
+    for i in 1u64..64u64 { assert(wrc_handler_add(1, false, false, i) != 0); }
+    assert(wrc_handler_add(1, false, false, 91) == 0);
+    assert(wrc_seh_filter(1, 123, true) == 0);
+    assert(wrc_seh_filter(1, 456, true) == 123);
+    assert(wrc_seh_filter(1, 0, false) == 456);
+}
+
+@test
+fn callbacks_survive_reentry() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    let g = wrc_window_bind(1, 99, 7, 70, 100, 101).value;
+    assert(wrc_window_resume(1, 99, g));
+    assert(wrc_window_proc(1, 99, 102).value == 100);
+    assert(!wrc_window_resume(1, 99, g));
+    let before = wrc_window_info(1, 99);
+    assert(wrc_dc_bind(1, 99, 7, 5));
+    assert(!wrc_dc_release(1, 99, 8, 5));
+    assert(wrc_caret_create(1, 7, 99, 0, 1, 16));
+    assert(wrc_caret_update(1, 7, 99, true, 8, 9, 1).visibility == 0);
+    assert(wrc_dialog_end(1, 99, 32));
+    assert(!wrc_window_resume(1, 99, before.generation));
+    assert(wrc_window_release(1, 99).result == 32);
+    assert(!wrc_dc_release(1, 99, 7, 5));
+    assert(!wrc_caret_destroy(1, 7));
+    assert(wrc_window_bind(1, 99, 7, 71, 102, 0).value != g);
+    assert(!wrc_window_resume(1, 99, before.generation));
+    let a = wrc_hook_add(1, 0, 4, 91, 0, 500);
+    let b = wrc_hook_add(1, 7, 4, 92, 20, 40);
+    assert(wrc_hook_next(1, 7, 4, 30, 0).value == 92);
+    assert(wrc_hook_next(1, 8, 4, 30, 0).extra == a);
+    assert(wrc_hook_remove(1, b));
+    assert(wrc_hook_next(1, 7, 4, 30, b).value == 91);
+    assert(wrc_pump_record(1, 1, 7, 4, 99, 275, 111).callback == 111);
+    assert(wrc_pump_record(1, 2, 7, 1, 0, 0, 0).dispatched == 0);
+    assert(wrc_gui_retire(1, 7));
+}
+
+@test
+fn atoms_and_graphics_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    let id = wrc_atom_lookup("One", true);
+    assert(id == 0xc000 && wrc_atom_lookup("ONE", true) == id);
+    assert(wrc_atom_delete(id));
+    var name = [0u8; 3];
+    assert(wrc_atom_name(id, name.as_mut_slice()).value == 3);
+    assert(name[0] == 79 && name[1] == 110);
+    assert(wrc_atom_delete(id));
+    assert(wrc_atom_lookup("One", false) == 0);
+    assert(!wrc_graphics_add(1, 3, 200, 100, 0));
+    assert(wrc_graphics_add(1, 1, 100, 0, 0));
+    assert(wrc_graphics_add(1, 3, 200, 100, 0));
+    assert(wrc_graphics_add(1, 3, 200, 100, 0));
+    assert(wrc_graphics_add(1, 2, 300, 100, 123));
+    assert(wrc_graphics_surface(1, 123));
+    assert(wrc_graphics_add(1, 4, 400, 200, 0));
+    assert(wrc_graphics_info(1, 4, 0).parent == 200);
+    assert(wrc_graphics_drop(1, 4, 400, false).id == 400);
+    assert(wrc_graphics_drop(1, 3, 200, false).refs == 1);
+    assert(wrc_graphics_drop(1, 3, 0, true).refs == 0);
+    assert(wrc_graphics_drop(1, 2, 0, true).native == 123);
+    assert(!wrc_graphics_surface(1, 123));
+}
+
+@test
+fn child_and_handle_routes() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_launch_bind(2, 100, 200, 300, 400));
+    assert(wrc_launch_info(2).parent == 1);
+    assert(wrc_handle_bind(1, 50, 2, 5, 2, 0x100000, 0).value == 50);
+    assert(wrc_handle_wait(1, 50).value == 258);
+    assert(wrc_handle_duplicate(1, 50, 1, 51, 0x100001, false, true).error == 5);
+    assert(wrc_handle_duplicate(1, 50, 1, 51, 0x100000, true, true).error == 0);
+    assert(wrc_handle_info(1, 50).kind == 0);
+    assert(wrc_handle_flags(1, 51, 2, 2));
+    assert(wrc_handle_close(1, 51, false).error == 5);
+    assert(wrc_launch_exit(2, 259));
+    assert(!wrc_launch_exit(2, 55));
+    assert(wrc_retire(2));
+    assert(wrc_handle_wait(1, 51).value == 0);
+    assert(wrc_handle_wait(1, 51).extra == 259);
+    assert(wrc_handle_signal(2, 5, 2, 42) == 0);
+    assert(wrc_handle_first(1).handle == 51);
+    assert(wrc_handle_close(1, 51, true).flags == 1);
+    assert(wrc_handle_bind(1, 10, 1, 13, 10, 2, 0).error == 0);
+    assert(wrc_handle_duplicate(1, 10, 1, 11, 2, false, false).error == 0);
+    assert(wrc_handle_close(1, 10, false).flags == 0);
+    assert(wrc_timer_target(1, 10).handle == 11);
+    assert(wrc_handle_close(1, 11, false).flags == 1);
+    assert(wrc_retire(1));
+}
+
+@test
+fn immutable_launch_data() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    var data = [0u8; 104];
+    data[0] = 104;
+    assert(wrc_launch_store(1, 3, 100, data.as_slice()).error == 0);
+    assert(wrc_launch_store(1, 4, 101, data.as_slice()).error == 0);
+    assert(wrc_launch_store(1, 4, 102, data.as_slice()).error == 183);
+    assert(wrc_launch_store(1, 1, 200, "bad").error == 87);
+    assert(wrc_launch_store(1, 2, 201, "a").error == 87);
+    var cmd = [65u8, 0u8, 0u8, 0u8];
+    assert(wrc_launch_store(1, 2, 201, cmd.as_slice()).error == 0);
+    assert(wrc_launch_read(1, 2, data.as_mut_slice()).extra == 201);
+    assert(data[0] == 65 && data[3] == 0);
+    assert(wrc_launch_store(1, 7, 301, cmd.as_slice()).extra == 1);
+    assert(wrc_launch_store(1, 7, 302, cmd.as_slice()).value == 301);
+    assert(wrc_env_address(1, cmd.as_slice()) == 301);
+    assert(wrc_env_address(2, cmd.as_slice()) == 0);
+    assert(wrc_std_handle(1, -11, true, 888).value == 888);
+    assert(wrc_std_handle(2, -11, false, 0).value == 4097);
+}
+
+@test
+fn console_character_cells_and_fifo() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_console_resize(1, 3, 2).value == 6);
+    assert(wrc_console_resize(1, u32.MAX, u32.MAX).error == 87);
+    assert(wrc_console_mode(1, 4097, true, 3, 437).extra == 437);
+    assert(wrc_console_mode(1, 4098, false, 0, 0).value == 3);
+    assert(wrc_console_mode(1, 42, false, 0, 0).error == 6);
+    assert(wrc_console_cursor(1, 0, 0, 15));
+    let msg = [65u8, 0u8, 66u8, 0u8, 67u8, 0u8, 68u8, 0u8, 69u8, 0u8, 70u8, 0u8];
+    assert(wrc_console_write(1, msg.as_slice()).value == 6);
+    var out = [0u64; 3];
+    assert(wrc_console_read(1, 0, out.as_mut_slice()).value == 3);
+    assert(out[0] == 0xf0044 && out[2] == 0xf0046);
+    assert(wrc_console_read(1, usize.MAX, out.as_mut_slice()).error == 87);
+    let event = [9u64, 18u64, 27u64];
+    assert(wrc_console_post(1, event.as_slice()).value == 1);
+    assert(wrc_console_take(1, true, out.as_mut_slice()).value == 1);
+    assert(wrc_console_info(1).pending == 1);
+    assert(wrc_console_take(1, false, out.as_mut_slice()).value == 1);
+    assert(out[1] == 18 && out[2] == 27);
+    assert(wrc_console_take(1, false, out.as_mut_slice()).value == 0);
+}
+
+@test
+fn context_and_process_lifetimes() can(Alloc, Panic, LockLevel <= 1) {
+    begin();
+    defer wrc_reset();
+    assert(wrc_create(15, 1));
+    assert(wrc_create(3, 1));
+    assert(wrc_handle_bind(1, 30, 2, 5, 2, 0x100000, 0).error == 0);
+    assert(wrc_launch_exit(2, 7));
+    assert(wrc_retire(2));
+    assert(!wrc_create(2, 0));
+    assert(wrc_handle_duplicate(1, 30, 2, 31, 0, false, false).error == 6);
+    assert(wrc_section_create(2, 1, 1, 1, 4096, 2, 4).error == 6);
+    assert(wrc_handle_close(1, 30, false).flags == 1);
+    assert(wrc_create(2, 0));
+    assert(wrc_launch_info(3).pid == 3 && wrc_launch_info(15).pid == 15);
+    assert(wrc_thread_create(3, 7, 0, false).error == 0);
+    assert(wrc_thread_owner(7) == 3);
+    var ids = [0u64; 1];
+    assert(wrc_handles(3, ids.as_mut_slice()) == 0);
+    assert(wrc_launch_store(3, 1, 123, "x\0").error == 0);
+    assert(wrc_launch_address(3, 1) == 123);
+    assert(wrc_slot_alloc(3, true, 66).value == 0);
+    assert(wrc_slot_set(3, 7, 0, true, 88).error == 0);
+    assert(wrc_fls_next(3, 7).extra == 88);
+    assert(wrc_fls_next(3, 7).value == 0);
+    assert(wrc_thread_bind(3, 7, 200, 0, 400, 500));
+    var data = [0u8; 1232];
+    data[248] = 123;
+    assert(wrc_context_save(3, 7, data.as_slice()).error == 0);
+    assert(wrc_seh_push(3, 200, data.as_slice()).error == 0);
+    assert(wrc_seh_trim(3, 200, 1, 0) == 1);
+    assert(wrc_seh_trim(3, 200, 0, 0) == 0);
+    assert(wrc_context_save(3, 7, "bad").error == 87);
+    data[248] = 0;
+    assert(wrc_context_read(3, 7, data.as_mut_slice()).value == 1232);
+    assert(data[248] == 123);
+    assert(wrc_fiber_convert(3, 7, 9, 0, 18).error == 0);
+    assert(wrc_fiber_create(3, 10, 5, 6, 7, 500, 700).error == 0);
+    assert(wrc_fiber_switch(3, 7, 10, 99).value == 7);
+    assert(wrc_context_read(3, 7, data.as_mut_slice()).error == 1168);
+    assert(wrc_slot_get(3, 7, 0, false).error == 87);
+    assert(wrc_thread_info(3, 7).last_error == 87);
+    assert(wrc_slot_alloc(3, false, 0).error == 0);
+    assert(wrc_slot_get(3, 7, 0, false).error == 0);
+    assert(wrc_thread_info(3, 7).last_error == 0);
+}

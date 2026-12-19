@@ -1,0 +1,258 @@
+import std.alloc.vec.{ Vec };
+import geometry.{ Area, Rect, Bounds, area, bounds, band };
+import damage.{ coalesce };
+import surface.{ Image, Assets, blank, NONE, GPU };
+import tree.{ SceneOwner, Entry };
+
+@repr(C)
+pub struct Draw {
+    pub node: u64 = NONE, pub slot: usize = 0, pub isolation: u64 = 0, pub opacity: u8 = 255,
+    pub destination: Area, pub kind: u32 = 1, pub color: u32 = 0, pub image: Image, pub sx: u32 = 0, pub sy: u32 = 0,
+}
+@repr(C)
+pub struct Info {
+    pub node: u64 = NONE, pub slot: usize = 0, pub width: u32 = 0, pub height: u32 = 0, pub format: u32 = 0, pub kind: u32 = 0,
+}
+struct Task { id: u64, x: i64, y: i64, clip: Bounds }
+struct Paint { origin: Bounds, isolation: u64, opacity: u8 }
+impl Paint {
+    fn solid(self, inout draws: Vec[Draw], id: u64, color: u32, a: Bounds) -> bool can(Alloc) {
+        if a.empty() || color >> 24 == 0 { return true; }
+        let dst = a.local(self.origin.l, self.origin.t);
+        try draws.push(Draw { node: id, destination: dst, color: color, image: blank(), isolation: self.isolation, opacity: self.opacity, ..default }) else |e| return false;
+        return true;
+    }
+    fn shadows(self, inout draws: Vec[Draw], e: Entry, x: i64, y: i64, inherited: Bounds) -> bool can(Alloc) {
+        let c = e.node.clip;
+        let alpha = [24u32, 16u32, 10u32, 6u32];
+        var spread = 4u32;
+        while spread != 0 {
+            let w = saturating_add(c.width, spread * 2);
+            let h = saturating_add(c.height, spread * 2);
+            let radius = saturating_add(e.radius, spread as u8);
+            let left = x + (c.x as i64) - (spread as i64);
+            let top = y + (c.y as i64) - (spread as i64) + 2;
+            var row = 0u32;
+            while row < h {
+                let b = band(w, h, radius, row);
+                let a = bounds(left + (b.x as i64), top + ((b.y as i32) as i64), b.width, b.height);
+                if !self.solid(inout draws, e.id, alpha[(spread - 1) as usize] << 24, a.intersect(inherited)) { return false; }
+                row += b.height;
+            }
+            spread -= 1;
+        }
+        return true;
+    }
+    fn visit(self, scene: SceneOwner, assets: Assets, inout draws: Vec[Draw], inout stack: Vec[Task], e: Entry, x: i64, y: i64, clip: Bounds) -> bool can(Alloc) {
+        if clip.empty() { return true; }
+        let n = e.node;
+        if n.kind == 1 {
+            if !self.solid(inout draws, e.id, n.color, clip.intersect(bounds(x, y, n.width, n.height))) { return false; }
+        } else if n.kind >= 2 {
+            let i = assets.batch(n.image) ?? return false;
+            for j in 0usize..assets.batches.at[i].leaves.len() {
+                let leaf = assets.batches.at[i].leaves.at[j];
+                let im = leaf.image;
+                let left = saturating_add(x, leaf.x as i64);
+                let top = saturating_add(y, leaf.y as i64);
+                let a = clip.intersect(bounds(left, top, im.region.width, im.region.height));
+                if a.empty() { continue; }
+                let kind = if im.domain == 0 { 2u32 } else { GPU };
+                try draws.push(Draw { node: e.id, slot: j, destination: a.local(self.origin.l, self.origin.t), kind: kind, image: im,
+                        sx: (a.l - left) as u32, sy: (a.t - top) as u32, isolation: self.isolation, opacity: self.opacity, ..default }) else |err| return false;
+            }
+        }
+        var child = e.last;
+        while child != NONE {
+            try stack.push(Task { id: child, x: x, y: y, clip: clip }) else |err| return false;
+            child = scene.get(child).prev;
+        }
+        return true;
+    }
+}
+
+// One traversal supplies both CPU and device draws. Children are queued per
+// band, so parent paint precedes descendants and sibling order stays stable.
+pub fn traverse(scene: SceneOwner, assets: Assets, view: Rect, inout draws: Vec[Draw]) -> bool can(Alloc) {
+    var stack = Vec::[Task].new();
+    defer (move stack).dispose();
+    let screen = view.at(0, 0);
+    var root = scene.first;
+    while root != NONE {
+        let r = scene.get(root);
+        root = r.next;
+        if r.opacity == 0 { continue; }
+        let paint = Paint { origin: screen, isolation: if r.opacity == 255 { 0u64 } else { r.id + 1 }, opacity: r.opacity };
+        try stack.push(Task { id: r.id, x: 0, y: 0, clip: screen }) else |err| return false;
+        while !stack.is_empty() {
+            let t = stack.pop() ?? return false;
+            let e = scene.get(t.id);
+            let n = e.node;
+            let x = saturating_add(t.x, n.x as i64);
+            let y = saturating_add(t.y, n.y as i64);
+            let c = n.clip;
+            if n.clipped != 0 && (c.width == 0 || c.height == 0) { continue; }
+            if e.held != NONE {
+                try stack.push(Task { id: e.held, x: x, y: y, clip: t.clip }) else |err| return false;
+                continue;
+            }
+            var clip = t.clip;
+            if n.clipped != 0 {
+                if e.shadow != 0 && !paint.shadows(inout draws, e, x, y, clip) { return false; }
+                clip = clip.intersect(c.at(x, y));
+            }
+            if clip.empty() { continue; }
+            if e.radius == 0 || n.clipped == 0 {
+                if !paint.visit(scene, assets, inout draws, inout stack, e, x, y, clip) { return false; }
+            } else {
+                var row = 0u32;
+                while row < c.height {
+                    let b = band(c.width, c.height, e.radius, row);
+                    let left = saturating_add(x, (c.x as i64) + (b.x as i64));
+                    let top = saturating_add(y, (c.y as i64) + ((b.y as i32) as i64));
+                    let a = clip.intersect(bounds(left, top, b.width, b.height));
+                    if !paint.visit(scene, assets, inout draws, inout stack, e, x, y, a) { return false; }
+                    row += b.height;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn subtract(p: Area, cover: Area, inout out: Vec[Area]) can(Alloc) {
+    let a = p.intersect(cover);
+    if a.empty() { let _ = out.push(p); return; }
+    if a.y > p.y { let _ = out.push(area(p.x, p.y, p.width, a.y - p.y)); }
+    if a.bottom() < p.bottom() { let _ = out.push(area(p.x, a.bottom(), p.width, p.bottom() - a.bottom())); }
+    if a.x > p.x { let _ = out.push(area(p.x, a.y, a.x - p.x, a.height)); }
+    if a.right() < p.right() { let _ = out.push(area(a.right(), a.y, p.right() - a.right(), a.height)); }
+}
+fn bbox(pieces: Vec[Area]) -> Area {
+    var result = pieces.at[0];
+    for i in 1usize..pieces.len() { result = result.union_box(pieces.at[i]); }
+    return result;
+}
+fn cover(inout list: Vec[Area], a: Area, limit: usize) can(Alloc) {
+    var count = list.len();
+    let pending = coalesce(list.as_mut_slice(), inout count, a);
+    list.truncate(count);
+    if let Some(r) = pending { if count < limit { let _ = list.push(r); } }
+}
+// Per-draw coverage budgets are conservative. Exhaustion can retain extra
+// pixels but must never add a false occluder or split an emitted draw.
+fn visible(a: Area, global: Vec[Area], local: Vec[Area], inout pieces: Vec[Area], inout next: Vec[Area]) -> Area can(Alloc) {
+    pieces.clear();
+    let _ = pieces.push(a);
+    for j in 0usize..(global.len() + local.len()) {
+        let occ = if j < global.len() { global.at[j] } else { local.at[j - global.len()] };
+        next.clear();
+        for k in 0usize..pieces.len() { subtract(pieces.at[k], occ, inout next); }
+        if next.is_empty() { return Area { ..default }; }
+        pieces.clear();
+        if next.len() > 12 { let _ = pieces.push(bbox(next)); }
+        else { let _ = pieces.extend_from_slice(next.as_slice()); }
+    }
+    return bbox(pieces);
+}
+fn cull(inout draws: Vec[Draw]) -> bool can(Alloc) {
+    if draws.len() <= 1 { return true; }
+    var global = try Vec::[Area].with_capacity(128) else |err| return false;
+    defer (move global).dispose();
+    var local = try Vec::[Area].with_capacity(32) else |err| return false;
+    defer (move local).dispose();
+    var pieces = try Vec::[Area].with_capacity(12) else |err| return false;
+    defer (move pieces).dispose();
+    // Subtracting a rectangle creates at most four pieces per input.
+    var next = try Vec::[Area].with_capacity(48) else |err| return false;
+    defer (move next).dispose();
+    var active = 0u64;
+    var i = draws.len();
+    var start = i;
+    while i != 0 {
+        i -= 1;
+        var d = draws.at[i];
+        if active != d.isolation { active = d.isolation; local.clear(); }
+        let orig = d.destination;
+        let crop = visible(orig, global, local, inout pieces, inout next);
+        if !crop.empty() {
+            if d.kind != 1 { d.sx += crop.x - orig.x; d.sy += crop.y - orig.y; }
+            d.destination = crop;
+            start -= 1;
+            draws.at[start] = d;
+        }
+        if (d.kind == 1 && d.color >> 24 == 255) || d.image.opaque != 0 {
+            if active == 0 { cover(inout global, orig, 128); }
+            else { cover(inout local, orig, 32); }
+        }
+    }
+    let count = draws.len() - start;
+    if start > 0 {
+        for j in 0usize..count { draws.at[j] = draws.at[start + j]; }
+        draws.truncate(count);
+    }
+    return true;
+}
+
+pub linear struct FrameTransaction { draws: Vec[Draw], images: Vec[Info], view: Rect }
+pub linear struct Packet { pub handle: u64, pub draws: Vec[Draw], images: Vec[Info], pub view: Rect }
+impl FrameTransaction {
+    pub fn new(view: Rect) -> FrameTransaction {
+        return FrameTransaction { draws: Vec::[Draw].new(), images: Vec::[Info].new(), view: view };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let FrameTransaction { draws, images, view: _ } = move self;
+        (move draws).dispose();
+        (move images).dispose();
+    }
+    pub fn build(inout self, scene: SceneOwner, assets: Assets, optimize: bool) -> bool can(Alloc) {
+        for i in 0usize..scene.entries.len() {
+            let e = scene.entries.at[i];
+            if e.node.image == 0 { continue; }
+            let k = assets.batch(e.node.image) ?? return false;
+            for j in 0usize..assets.batches.at[k].leaves.len() {
+                let im = assets.batches.at[k].leaves.at[j].image;
+                let kind = if im.domain == 0 { 2u32 } else { GPU };
+                try self.images.push(Info { node: e.id, slot: j, width: im.region.width, height: im.region.height, format: im.format, kind: kind }) else |err| return false;
+            }
+        }
+        if !traverse(scene, assets, self.view, inout self.draws) { return false; }
+        return !optimize || cull(inout self.draws);
+    }
+    pub fn commit(own self, id: u64, inout assets: Assets) -> Packet {
+        let FrameTransaction { draws, images, view } = move self;
+        for i in 0usize..draws.len() { assets.retain(draws.at[i].image.publication); }
+        return Packet { handle: id, draws: move draws, images: move images, view: view };
+    }
+}
+impl Packet {
+    pub fn dispose(own self) can(Alloc) {
+        let Packet { handle: _, draws, images, view: _ } = move self;
+        (move draws).dispose();
+        (move images).dispose();
+    }
+    pub fn destroy(own self, inout assets: Assets) can(Alloc) {
+        for i in 0usize..self.draws.len() { assets.retire(self.draws.at[i].image.publication); }
+        (move self).dispose();
+    }
+    pub fn info(self, id: u64, slot: usize) -> Info {
+        var lo = 0usize;
+        var hi = self.images.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let a = self.images.at[mid];
+            if a.node == id && a.slot == slot { return a; }
+            if a.node < id || (a.node == id && a.slot < slot) { lo = mid + 1; } else { hi = mid; }
+        }
+        return Info { ..default };
+    }
+    pub fn scanout(self, content: u64) -> bool {
+        if self.draws.len() != 1 { return false; }
+        let d = self.draws.at[0];
+        let r = d.image.region;
+        let a = d.destination;
+        return d.kind == GPU && d.node == content && d.isolation == 0 && d.image.opaque != 0 &&
+        d.sx == 0 && d.sy == 0 && r.x == 0 && r.y == 0 && r.width == self.view.width && r.height == self.view.height &&
+        a.x == 0 && a.y == 0 && a.width == r.width && a.height == r.height;
+    }
+}

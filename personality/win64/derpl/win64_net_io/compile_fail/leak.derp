@@ -1,0 +1,5 @@
+import ports.{ PendingIo };
+
+// DL3101. Each reservation must be published or rolled back.
+@max_stack(4096)
+fn leak(own io: PendingIo) {}

@@ -1,0 +1,160 @@
+import types.{ Entry, Bytes, Metadata, Dentry, Hit, empty, positive, POSITIVE, NEGATIVE, REGULAR, DIRECTORY, VIRTUAL };
+import owner.{ D, I, DIR, IC, NS, NODES, config, counter, bump, record };
+import listing.{ release, make, contains };
+import pending.{ Request, Change, MaterializeStep, failure, lookup, metadata, children, live, change, finish, BACKEND, EXISTS, STEP, COMMIT, ABORT };
+import shards.{ iget, iput, dget, dput, snapshot, publish, invalidate, update, STALE };
+
+pub fn inode(id: usize, m: u64, v: u32, ep: u64, overlay: bool) -> Hit can(Alloc, LockLevel <= 1) {
+    let h = iget(id, m, v, ep);
+    if h.found || !overlay || v < VIRTUAL { return h; }
+    let n = metadata(id, m, v);
+    if n.found { return n; }
+    let real = live(id, m, v);
+    if real < VIRTUAL { return iget(id, m, real, ep); }
+    return h;
+}
+pub fn child(id: usize, m: u64, parent: u32, name: Bytes, follow: bool, u: u32, g: u32, pending: bool) -> Dentry can(Alloc, LockLevel <= 1) {
+    let d = dget(id, m, parent, name, follow, u, g, false);
+    if d.status != 0 || !pending { return d; }
+    let n = lookup(id, m, parent, name, true);
+    if n.status != 0 { return n; }
+    if n.inode != parent { return dget(id, m, n.inode, name, follow, u, g, false); }
+    return d;
+}
+pub fn directory(id: usize, m: u64, v: u32, cpu: usize) -> usize can(Alloc, LockLevel <= 1) {
+    if !config(id).kernel { return snapshot(id, m, v); }
+    let real = live(id, m, v);
+    if real >= VIRTUAL { record(id, cpu, 5); return children(id, m, real, 0, false); }
+    let base = snapshot(id, m, real);
+    if base == 0 { record(id, cpu, 6); return 0; }
+    record(id, cpu, 5);
+    if counter(id, NODES) == 0 { return base; }
+    let merged = children(id, m, real, base, false);
+    release(base);
+    return merged;
+}
+fn proof(id: usize, r: Request) -> u32 can(Alloc, LockLevel <= 1) {
+    let snap = snapshot(id, r.mount, r.parent);
+    if snap != 0 {
+        let exists = contains(snap, r.name);
+        release(snap);
+        return if exists { POSITIVE } else { NEGATIVE };
+    }
+    return dget(id, r.mount, r.parent, r.name, false, 0, 0, true).status;
+}
+pub fn mutate_pending(id: usize, input: Request, remove: bool) -> Change can(Alloc, LockLevel <= 1) {
+    if !config(id).kernel { return change(id, input, remove, false, 0); }
+    let ns = counter(id, NS);
+    var r = input;
+    if !r.name.valid() { return failure(BACKEND); }
+    r.parent = live(id, r.mount, r.parent);
+    if !remove && r.parent < VIRTUAL {
+        let state = proof(id, r);
+        if state == POSITIVE && r.exclusive { return failure(EXISTS); }
+        if state != NEGATIVE { return failure(BACKEND); }
+    }
+    let c = change(id, r, remove, true, ns);
+    if c.error != 0 { return c; }
+    if remove {
+        let _ = invalidate(id, D, r.mount, r.parent, r.name);
+        if r.parent != input.parent { let _ = invalidate(id, D, r.mount, input.parent, r.name); }
+        let _ = invalidate(id, I, r.mount, c.meta.inode, empty());
+    } else {
+        let _ = iput(id, r.mount, c.meta, 0, c.ns, c.epoch);
+        let _ = dput(id, r.mount, r.parent, r.name, positive(c.meta.inode, r.kind), c.ns);
+    }
+    if r.parent < VIRTUAL { let _ = update(id, r.mount, r.parent, STALE, 0, 0); }
+    return c;
+}
+pub fn complete(id: usize, m: u64, v: u32, op: u32, meta: Metadata, fc: u64) -> MaterializeStep can(Alloc, LockLevel <= 1) {
+    let s = finish(id, m, v, op, meta.inode);
+    if !config(id).kernel || op == ABORT || s.status != STEP { return s; }
+    let _ = bump(id, 1);
+    if s.kind != REGULAR { let _ = bump(id, 4); }
+    let _ = invalidate(id, I, m, v, empty());
+    let _ = invalidate(id, D, m, s.parent, s.bytes());
+    let e = Entry { inode: meta.inode, kind: s.kind, name: s.bytes() };
+    if op == COMMIT { let _ = publish(id, m, s.parent, 0, 0, e, false); }
+    let _ = update(id, m, s.parent, STALE, 0, 0);
+    if op == COMMIT {
+        let ns = counter(id, NS);
+        let _ = iput(id, m, meta, fc, ns, counter(id, IC));
+        let _ = dput(id, m, s.parent, s.bytes(), positive(meta.inode, s.kind), ns);
+        if s.kind == DIRECTORY {
+            let snap = make(0);
+            if snap != 0 { let _ = publish(id, m, meta.inode, snap, ns, e, false); release(snap); }
+        }
+    }
+    return s;
+}
+
+@repr(C)
+pub struct Prep { pub ns: u64, pub src: Dentry, pub dst: Dentry }
+pub fn prepare(id: usize, m: u64, a: u32, x: Bytes, b: u32, y: Bytes, rename: bool) -> Prep can(Alloc, LockLevel <= 1) {
+    let ns = counter(id, NS);
+    let peek = !rename || !config(id).kernel;
+    let src = dget(id, m, a, x, false, 0, 0, peek);
+    let dst = if rename { dget(id, m, b, y, false, 0, 0, peek) } else { Dentry { ..default } };
+    return Prep { ns: ns, src: src, dst: dst };
+}
+@export("C")
+pub const CREATE: u32 = 1;
+@export("C")
+pub const REMOVE: u32 = 2;
+@export("C")
+pub const RENAME: u32 = 3;
+@export("C")
+pub const LINK: u32 = 4;
+@export("C")
+pub const CHMOD: u32 = 5;
+@repr(C)
+pub struct Mutation {
+    pub op: u32, pub mount: u64, pub parent: u32, pub name: Bytes, pub dst_parent: u32 = 0, pub dst_name: Bytes,
+    pub inode: u32 = 0, pub other: u32 = 0, pub kind: u32 = 0, pub has_inode: bool = false,
+    pub known_regular: bool = false, pub src_file: bool = false, pub dst_file: bool = false
+}
+fn regular(id: usize, m: u64, ino: u32, file: bool) -> bool can(Alloc, LockLevel <= 1) {
+    if ino == 0 { return false; }
+    let hit = iget(id, m, ino, counter(id, IC));
+    return if hit.found { hit.meta.kind() == REGULAR } else { file };
+}
+pub fn mutate(id: usize, r: Mutation, p: Prep) can(Alloc, LockLevel <= 1) {
+    if r.op < CREATE || r.op > CHMOD || !r.name.valid() || !r.dst_name.valid() { return; }
+    let m = r.mount;
+    let kernel = config(id).kernel;
+    let fresh = bump(id, 1) == p.ns;
+    if r.op == CHMOD {
+        if kernel { let _ = bump(id, 4); }
+        let _ = invalidate(id, I, m, r.inode, empty());
+        return;
+    }
+    if r.op == RENAME && kernel {
+        let src = r.known_regular || (fresh && p.src.status == POSITIVE && p.src.kind == REGULAR) || regular(id, m, r.inode, r.src_file);
+        let dst = r.known_regular || r.other == 0 || (fresh && (p.dst.status == NEGATIVE || (p.dst.status == POSITIVE && p.dst.kind == REGULAR))) || regular(id, m, r.other, r.dst_file);
+        if !src || !dst { let _ = bump(id, 4); }
+    }
+    let _ = invalidate(id, D, m, r.parent, r.name);
+    if r.op == RENAME { let _ = invalidate(id, D, m, r.dst_parent, r.dst_name); }
+    if (r.op == CREATE && r.kind != 0) || (r.op == REMOVE && kernel) {
+        let e = Entry { inode: r.inode, kind: r.kind, name: r.name };
+        let _ = publish(id, m, r.parent, 0, 0, e, r.op == REMOVE);
+    } else { let _ = invalidate(id, DIR, m, r.parent, empty()); }
+    if r.op == RENAME && r.parent != r.dst_parent { let _ = invalidate(id, DIR, m, r.dst_parent, empty()); }
+    let _ = update(id, m, r.parent, STALE, 0, 0);
+    if r.op == RENAME && r.parent != r.dst_parent { let _ = update(id, m, r.dst_parent, STALE, 0, 0); }
+    if r.op == CREATE {
+        if r.has_inode || r.kind != 0 { let _ = invalidate(id, I, m, r.inode, empty()); }
+        return;
+    }
+    if r.inode != 0 {
+        let _ = invalidate(id, I, m, r.inode, empty());
+        if r.op == RENAME && r.other != 0 && r.other != r.inode { let _ = invalidate(id, I, m, r.other, empty()); }
+        return;
+    }
+    if !fresh || p.src.status == 0 || (r.op == LINK && p.src.status != POSITIVE) || (r.op == RENAME && p.dst.status == 0) {
+        let _ = bump(id, if kernel { 6u32 } else { 2u32 });
+        return;
+    }
+    if p.src.status == POSITIVE { let _ = invalidate(id, I, m, p.src.inode, empty()); }
+    if r.op == RENAME && p.dst.status == POSITIVE { let _ = invalidate(id, I, m, p.dst.inode, empty()); }
+}

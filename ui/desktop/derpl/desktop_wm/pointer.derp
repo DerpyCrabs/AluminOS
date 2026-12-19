@@ -1,0 +1,291 @@
+import geometry.{ Point, distance, edge, limit, low, nearest, point, rect, tile };
+import groups.{ detach, merge, select, tab, transfer };
+import popup.{ hit, sync };
+import state.{ Desktop, Gesture, Place, idle };
+import windows.{ focus, reset, set_bounds, workspace };
+
+@repr(C)
+pub struct Hit { pub window: u64 = 0, pub view: u64 = 0, pub action: u64 = 0, pub local: Point, pub popup: u64 = 0, pub shell: bool = false }
+pub fn shell_hit(d: Desktop, p: Point) -> bool {
+    for i in 0usize..d.windows.len() {
+        let w = d.windows.at[i].w;
+        if w.full() && w.bounds.has(p) && d.visible(i) { return false; }
+    }
+    if d.p.presented {
+        for i in 0usize..d.active.len() { if d.active.at[i].has(p) { return true; } }
+    }
+    else {
+        for i in 0usize..d.measured.len() { if d.measured.at[i].has(p) { return true; } }
+    }
+    return false;
+}
+
+pub fn pick(d: Desktop, p: Point) -> Hit {
+    var result = Hit { local: p, popup: hit(d, p), shell: shell_hit(d, p), ..default };
+    var n = d.order.len();
+    while n > 0 {
+        n -= 1;
+        let i = d.order.at[n];
+        let w = d.windows.at[i].w;
+        if !d.visible(i) || !w.hit(p) { continue; }
+        result.window = d.windows.at[i].key();
+        result.local = point(p.x - w.bounds.x, p.y - w.bounds.y);
+        if w.current && w.framed() && w.held == 0 && !result.shell {
+            var j = d.windows.at[i].controls.len();
+            while j > 0 {
+                j -= 1;
+                let c = d.windows.at[i].controls.at[j];
+                if c.bounds.has(result.local) {
+                    result.view = w.view;
+                    result.action = c.action;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    return result;
+}
+
+fn press(inout d: Desktop, down: bool) can(Alloc) {
+    if !down { d.p.primary = false; d.release(); return; }
+    if d.p.primary { return; }
+    d.p.primary = true;
+    let p = d.pointer();
+    if p.x < 0 { return; }
+    let h = pick(d, p);
+    if h.popup != 0 { d.release(); return; }
+    if h.shell || h.window == 0 {
+        // The panel handles the complete press and release gesture.
+        // A second launcher request here would toggle it closed on release.
+        d.p.focus = 0;
+        d.release();
+        return;
+    }
+    let i = d.index(h.window) ?? return;
+    if d.windows.at[i].w.held != 0 { return; }
+    if d.p.focus != h.window || d.order.at[d.order.len() - 1] != i { if !focus(inout d, h.window) { return; } }
+    let member = if h.action >= 105 { tab(d, d.windows.at[i].w.group, (h.action - 105) as usize) } else { 0u64 };
+    if member != 0 && member != h.window && !select(inout d, member) { return; }
+    let j = d.order.at[d.order.len() - 1];
+    let w = d.windows.at[j].w;
+    if w.full() { return; }
+    let b = w.bounds;
+    let local = point(p.x - b.x, p.y - b.y);
+    var g = idle();
+    g.id = d.windows.at[j].key();
+    g.original = b;
+    if w.framed() && local.y < (d.title() as i32) && !(h.action >= 102 && h.action <= 104) && !w.editor_rect().has(p) {
+        g.start = local; if member != 0 { g.previous = h.window; }
+    } else if w.resize && local.x >= (b.width as i32) - 12 && local.y >= (b.height as i32) - 12 { g.start = p;
+        g.resize = true;
+    }
+    else { return; }
+    d.grab.install(g);
+}
+
+fn extent(size: u32, a: i32, b: i32, max: u32) -> u32 {
+    return limit((size as i64) + (a as i64) - (b as i64), low(64, max) as i64, max as i64) as u32;
+}
+
+fn motion(inout d: Desktop, old: Point) can(Alloc) {
+    let p = d.pointer();
+    if p.x < 0 { return; }
+    let g = d.grab.get();
+    let s = d.p.screen;
+    if let Some(i) = d.index(g.id) {
+        let w = d.windows.at[i].w;
+        var b = w.bounds;
+        if g.resize {
+            b.width = extent(g.original.width, p.x, g.start.x, saturating_sub(s.width, b.x as u32));
+            b.height = extent(g.original.height, p.y, g.start.y, saturating_sub(s.height, b.y as u32));
+        } else {
+            let height = if w.resize || w.client { b.height } else { d.title() };
+            b.x = limit((p.x as i64) - (g.start.x as i64), 0, saturating_sub(s.width, b.width) as i64) as i32;
+            b.y = limit((p.y as i64) - (g.start.y as i64), 0, saturating_sub(s.height, height) as i64) as i32;
+        }
+        if !b.same(w.bounds) {
+            d.p.dirty = false;
+            d.edit(i, b);
+            if w.styled() {
+                d.invalidate(w.bounds.shadow());
+                d.invalidate(b.shadow());
+                if !g.resize { d.windows.at[i].w.moving = true; }
+            }
+            else {
+                d.invalidate(w.bounds);
+                d.invalidate(b);
+            }
+        }
+    }
+    if !d.p.plane && (p.x != old.x || p.y != old.y) {
+        if old.x >= 0 { d.invalidate(rect(old.x, old.y, 16, 24)); }
+        d.invalidate(rect(p.x, p.y, 16, 24));
+    }
+    sync(inout d);
+}
+
+// Absolute X/Y, relative X/Y, primary, resynchronize, pixel X/Y.
+@repr(C)
+pub struct Input { pub kind: u32, pub value: i32 }
+pub fn process_input(inout d: Desktop, events: Slice[Input]) can(Alloc) {
+    var old = d.pointer();
+    var pending = false;
+    let s = d.p.screen;
+    for i in 0usize..events.len() {
+        let e = events[i];
+        if e.kind > 7 { continue; }
+        if e.kind == 5 {
+            reset(inout d);
+            old = d.pointer();
+            pending = false;
+            continue;
+        }
+        if e.kind == 4 {
+            if pending {
+                motion(inout d, old);
+                old = d.pointer();
+                pending = false;
+            }
+            press(inout d, e.value != 0);
+            continue;
+        }
+        let x = e.kind % 2 == 0;
+        let max = (if x { s.width } else { s.height }) - 1;
+        var pos = limit(e.value as i64, 0, max as i64) as i32;
+        if e.kind < 2 { pos = ((limit(e.value as i64, 0, 65535) * (max as i64) + 32767) / 65535) as i32; }
+        else if e.kind < 4 {
+            if d.p.axes.x < 0 { d.p.axes.x = (s.width / 2) as i32; }
+            if d.p.axes.y < 0 { d.p.axes.y = (s.height / 2) as i32; }
+            let current = if x { d.p.axes.x } else { d.p.axes.y };
+            pos = limit((current as i64) + (e.value as i64), 0, max as i64) as i32;
+        }
+        if x { d.p.axes.x = pos; } else { d.p.axes.y = pos; } pending = true;
+    }
+    if pending { motion(inout d, old); }
+}
+
+pub fn cancel(inout d: Desktop) -> bool can(Alloc) {
+    let g = d.grab.get();
+    let i = d.index(g.id) ?? return false;
+    let r = d.windows.at[i].w.bounds;
+    if !r.same(g.original) {
+        d.p.dirty = false;
+        d.group_damage(r);
+        d.edit(i, g.original);
+        d.group_damage(g.original);
+        sync(inout d);
+    }
+    if g.previous != 0 && g.previous != g.id && !select(inout d, g.previous) { return false; }
+    d.release();
+    return true;
+}
+
+fn button(d: Desktop, p: Point) -> Place {
+    for i in 0usize..d.controls.len() {
+        let c = d.controls.at[i];
+        if c.action < 65536 || !c.bounds.has(p) { continue; }
+        let key = c.action - 65536;
+        let a = Place { output: (key >> 8) as usize, slot: (key & 255) as u8 };
+        if d.valid(a) { return a; }
+    }
+    return Place { ..default };
+}
+
+pub fn hover(inout d: Desktop, now: u64) -> bool can(Alloc) {
+    var g = d.grab.get();
+    let i = d.index(g.id) ?? return false;
+    let p = d.pointer();
+    var a = Place { ..default };
+    if !g.resize && !d.windows.at[i].w.bounds.same(g.original) && p.x >= 0 && shell_hit(d, p) {
+        let dest = button(d, p);
+        if dest.slot != d.space(dest.output).active { a = dest; }
+    }
+    if !g.hover.same(a) {
+        g.hover = a;
+        g.deadline = if a.slot == 0 { 0u64 } else { saturating_add(now, 1800000000) };
+        d.grab.install(g);
+    }
+    if a.slot == 0 || now < g.deadline || !workspace(inout d, a) { return false; }
+    g.visited = true;
+    g.hover = Place { ..default };
+    g.deadline = 0;
+    d.grab.install(g);
+    return true;
+}
+
+fn finish(inout d: Desktop, g: Gesture, p: Point) -> bool can(Alloc) {
+    if shell_hit(d, p) {
+        let a = button(d, p);
+        if a.slot == 0 { return true; }
+        let i = d.index(g.id) ?? return false;
+        let id = d.groups.at[d.windows.at[i].w.group].id;
+        return set_bounds(inout d, g.id, g.original) && transfer(inout d, id, a);
+    }
+    var n = d.order.len();
+    while n > 0 {
+        n -= 1;
+        let i = d.order.at[n];
+        let w = d.windows.at[i].w;
+        let id = d.windows.at[i].key();
+        if id != g.id && w.framed() && d.visible(i) && w.hit(p) {
+            if p.y - w.bounds.y < (d.title() as i32) { return merge(inout d, g.id, id); }
+            break;
+        }
+    }
+    let area = d.outputs.at[nearest(d.outputs, p).output].area(d.title());
+    if area.empty() { return false; }
+    if let Some(r) = tile(area, edge(area, p), 8) { if r.width > 0 && r.height > d.title() { return set_bounds(inout d, g.id, r); } }
+    return true;
+}
+
+pub fn snap(inout d: Desktop) -> bool can(Alloc) {
+    let g = d.grab.get();
+    if g.resize || g.id == 0 { return true; }
+    let i = d.index(g.id) ?? return false;
+    let w = d.windows.at[i].w;
+    let b = w.bounds;
+    let p = d.pointer();
+    if b.same(g.original) || p.x < 0 { return true; }
+    let split = g.previous != 0 && d.groups.at[w.group].count > 1;
+    if g.visited {
+        let from = d.output(g.original);
+        let visited = d.space(from).active;
+        let shell = shell_hit(d, p);
+        var to = button(d, p);
+        if to.slot == 0 {
+            let o = nearest(d.outputs, p).output;
+            to = Place { output: o, slot: d.space(o).active };
+        }
+        if !workspace(inout d, Place { output: from, slot: w.space }) || !set_bounds(inout d, g.id, g.original) { return false; }
+        if split && !detach(inout d, g.id) { return false; }
+        if !workspace(inout d, Place { output: from, slot: visited }) { return false; }
+        let group = d.groups.at[d.windows.at[i].w.group].id;
+        if !transfer(inout d, group, to) { return false; }
+        if shell { return true; }
+        if d.mode(to) == 0 {
+            let fitted = d.p.screen.fit(b, d.title());
+            if !set_bounds(inout d, g.id, fitted) { return false; }
+        }
+    } else if split {
+        if !set_bounds(inout d, g.id, g.original) { return false; }
+        if distance(b.x, g.original.x) < 6 && distance(b.y, g.original.y) < 6 { return true; }
+        if !detach(inout d, g.id) || !set_bounds(inout d, g.id, b) { return false; }
+    }
+    return finish(inout d, g, p);
+}
+
+pub fn begin(inout d: Desktop, id: u64) -> bool can(Alloc) {
+    if !d.p.primary || d.grab.get().id != 0 { return false; }
+    let p = d.pointer();
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    if !d.visible(i) || w.full() || !w.hit(p) { return false; }
+    if d.order.at[d.order.len() - 1] != i || d.p.focus != id { if !focus(inout d, id) { return false; } }
+    var g = idle();
+    g.id = id;
+    g.original = w.bounds;
+    g.start = point(p.x - w.bounds.x, p.y - w.bounds.y);
+    d.grab.install(g);
+    return true;
+}

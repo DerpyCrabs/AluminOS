@@ -123,24 +123,10 @@ def ensure_host_compiler(here, sdk, jobs):
 
 def select_sdk(target, requested=None):
     default = target / 'current-sdk'
-    legacy = target / 'ladybird-upgrade/current-sdk'
     sdk = (requested or default).resolve()
     if any(c.isspace() for c in str(sdk)):
         raise ValueError('SDK path must not contain whitespace')
-    if requested is None and legacy.is_dir() and not legacy.is_symlink() and not default.is_symlink():
-        # Older runners keep their populated SDK at the legacy path. Only an
-        # empty bootstrap directory can be replaced without losing artifacts.
-        if default.is_dir() and not any(default.iterdir()):
-            default.rmdir()
-        if not default.exists():
-            default.symlink_to(legacy, target_is_directory=True)
-            return legacy.resolve()
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    if legacy.resolve() != sdk and (legacy.exists() or legacy.is_symlink()):
-        raise ValueError(f'Conflicting SDK at {legacy}')
     sdk.mkdir(parents=True, exist_ok=True)
-    if legacy.resolve() != sdk:
-        legacy.symlink_to(sdk, target_is_directory=True)
     return sdk
 
 
@@ -171,7 +157,7 @@ def main():
     prepare(here, sdk, run)
     run('python3', here / 'runtime-prepare.py')
     for script, stage in [('native.sh', 'headers'), ('runtime.sh', 'libc'),
-                          ('runtime.sh', 'builtins'), ('native.sh', 'runtimes'), ('native.sh', 'deps')]:
+                          ('runtime.sh', 'builtins'), ('native.sh', 'runtimes')]:
         run('bash', here / script, stage, arch)
     build_dependencies(here, sdk, run)
     # No completion stamp until every required stage has actually succeeded.

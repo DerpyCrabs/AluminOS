@@ -1,0 +1,190 @@
+import c_abi.{ thl_prepare, thl_replace_stack, thl_view, thl_publish, thl_abort, thl_install_handle, thl_promote, thl_exit, thl_retire_handle, thl_release, thl_take_stack, thl_pop_stack, thl_claim_tls, thl_retire };
+
+fn quarantined(tid: u64, home: usize, tls: u64) can(Panic, LockLevel <= 2) {
+    assert_eq(thl_take_stack(tid, home).id, 0u64);
+    assert_eq(thl_claim_tls(tid, home), 0u64);
+    assert(!thl_retire(tid, home, tls));
+    assert_eq(thl_view(tid).tid, tid);
+}
+
+@test
+fn remote_detach_before_handle() can(Panic, LockLevel <= 2) {
+    assert(!thl_prepare(0, 0, 1, 2, 0, false));
+    assert(!thl_prepare(1, 64, 1, 2, 0, false));
+    assert(!thl_prepare(1, 1, 0, 2, 0, false));
+    assert(!thl_prepare(1, 1, 1, 0, 0, false));
+    assert(!thl_prepare(1, 1, 2, 2, 0, false));
+    assert(!thl_prepare(2147483648, 1, 1, 2, 0, false));
+    assert(thl_prepare(1, 3, 10, 11, 14, true));
+    assert(!thl_prepare(1, 3, 20, 21, 0, false));
+    assert(!thl_prepare(2, 1, 10, 21, 0, false));
+    assert(!thl_prepare(2, 1, 20, 11, 0, false));
+    assert(!thl_prepare(2, 1, 11, 10, 0, false));
+    let before = thl_view(1);
+    assert(before.prepared && !before.live && !before.exited && !before.has_handle);
+    assert_eq(before.home, 3usize);
+    assert_eq(before.promote_pending, 14u64);
+    assert(!thl_release(1, 1, true));
+    assert(!thl_install_handle(1, 3));
+    assert_eq(thl_promote(1, 3), 0u64);
+    quarantined(1, 3, 11);
+    assert(thl_publish(1));
+    assert(!thl_publish(1));
+    assert(!thl_abort(1));
+    assert(thl_view(1).live && !thl_view(1).has_handle);
+    assert(!thl_exit(1, 3));
+    assert(!thl_retire_handle(1, 3));
+    assert(!thl_release(1, 1, false));
+    assert(thl_release(1, 1, true));
+    assert(!thl_release(1, 1, true));
+    quarantined(1, 3, 11);
+    assert_eq(thl_promote(1, 2), 0u64);
+    assert_eq(thl_promote(1, 3), 14u64);
+    assert_eq(thl_promote(1, 3), 0u64);
+    assert(!thl_install_handle(1, 2));
+    assert(thl_install_handle(1, 3));
+    assert(!thl_install_handle(1, 3));
+    assert(thl_view(1).released && thl_view(1).has_handle);
+    assert(!thl_retire_handle(1, 3));
+    quarantined(1, 3, 11);
+    assert(!thl_exit(1, 0));
+    assert(thl_exit(1, 3));
+    assert(!thl_exit(1, 3));
+    let exited = thl_view(1);
+    assert(exited.exited && !exited.live && exited.has_handle);
+    quarantined(1, 3, 11);
+    assert_eq(thl_pop_stack(), 0u64);
+    assert(!thl_retire_handle(1, 2));
+    assert(thl_retire_handle(1, 3));
+    assert(!thl_retire_handle(1, 3));
+    quarantined(1, 0, 11);
+    assert_eq(thl_claim_tls(1, 3), 0u64);
+    let returned = thl_take_stack(1, 3);
+    assert(returned.recycled && returned.id == 10u64);
+    assert_eq(thl_take_stack(1, 3).id, 0u64);
+    assert(!thl_prepare(2, 3, 10, 22, 0, true));
+    assert(!thl_retire(1, 3, 11));
+    assert_eq(thl_claim_tls(1, 2), 0u64);
+    assert_eq(thl_claim_tls(1, 3), 11u64);
+    assert(thl_view(1).reclaiming);
+    assert_eq(thl_claim_tls(1, 3), 0u64);
+    assert(!thl_prepare(2, 3, 20, 11, 0, false));
+    assert(!thl_retire(1, 3, 12));
+    assert(!thl_retire(1, 2, 11));
+    assert(thl_retire(1, 3, 11));
+    assert_eq(thl_view(1).tid, 0u64);
+    assert(!thl_retire(1, 3, 11));
+    assert_eq(thl_pop_stack(), 10u64);
+    assert_eq(thl_pop_stack(), 0u64);
+    assert(!thl_prepare(1, 3, 10, 11, 0, true));
+}
+
+@test
+fn join_before_libc_release_and_reuse() can(Panic, LockLevel <= 2) {
+    assert(thl_prepare(2, 0, 10, 11, 0, false));
+    assert(!thl_publish(1));
+    assert(thl_publish(2));
+    assert(thl_install_handle(2, 0));
+    assert(thl_exit(2, 0));
+    assert(thl_retire_handle(2, 0));
+    let stack = thl_take_stack(2, 0);
+    assert(stack.id == 10u64 && !stack.recycled);
+    assert_eq(thl_pop_stack(), 0u64);
+    quarantined(2, 0, 11);
+    assert(!thl_release(2, 2, false));
+    assert(thl_release(2, 3, false));
+    assert(!thl_release(2, 3, true));
+    assert_eq(thl_claim_tls(2, 0), 11u64);
+    assert(!thl_retire(1, 0, 11));
+    assert(thl_retire(2, 0, 11));
+}
+
+@test
+fn abort_and_cache_pressure() can(Panic, LockLevel <= 2) {
+    for id in 3u64..36u64 {
+        assert(thl_prepare(id, 63, id, 100, 0, true));
+        assert(thl_abort(id));
+        assert(!thl_abort(id));
+        assert(!thl_publish(id));
+        let stack = thl_take_stack(id, 63);
+        assert_eq(stack.id, id);
+        assert_eq(stack.recycled, id < 35u64);
+        assert_eq(thl_claim_tls(id, 63), 100u64);
+        assert(thl_retire(id, 63, 100));
+    }
+    for i in 0u64..32u64 { assert_eq(thl_pop_stack(), 34u64 - i); }
+    assert_eq(thl_pop_stack(), 0u64);
+}
+
+@test
+fn full_registry_and_out_of_order_retirement() can(Panic, LockLevel <= 2) {
+    for id in 100u64..1124u64 {
+        assert(thl_prepare(id, 1, id, id + 2000u64, 0, false));
+    }
+    assert(!thl_prepare(1124, 1, 1124, 3124, 0, false));
+    for n in 0u64..1024u64 {
+        let id = 1123u64 - n;
+        assert(thl_abort(id));
+        assert_eq(thl_take_stack(id, 1).id, id);
+        assert_eq(thl_claim_tls(id, 1), id + 2000u64);
+        assert(thl_retire(id, 1, id + 2000u64));
+    }
+    assert(thl_prepare(1124, 1, 1124, 3124, 0, false));
+    assert(thl_abort(1124));
+    assert_eq(thl_take_stack(1124, 1).id, 1124u64);
+    assert_eq(thl_claim_tls(1124, 1), 3124u64);
+    assert(thl_retire(1124, 1, 3124));
+}
+
+// Same 16 launches x 36 children as the detached records regression.
+@test
+fn detached_home_reuse() can(Panic, LockLevel <= 2) {
+    for launch in 0u64..16u64 {
+        let start = 1200u64 + launch * 36u64;
+        for i in 0u64..36u64 {
+            let id = start + i;
+            let home = 1usize + (i % 3u64) as usize;
+            assert(thl_prepare(id, home, i + 1u64, i + 101u64, 0, false));
+            assert(thl_publish(id));
+            assert(thl_install_handle(id, home));
+            if (launch + i) % 2u64 == 0u64 { assert(thl_release(id, id, true)); }
+        }
+        for i in 0u64..36u64 {
+            let id = start + i;
+            let home = 1usize + (i % 3u64) as usize;
+            assert(thl_exit(id, home));
+            quarantined(id, home, i + 101u64);
+            assert(thl_retire_handle(id, home));
+            assert_eq(thl_take_stack(id, home).id, i + 1u64);
+            if !thl_view(id).released {
+                assert_eq(thl_claim_tls(id, home), 0u64);
+                assert(thl_release(id, id, true));
+            }
+            assert_eq(thl_claim_tls(id, home), i + 101u64);
+            assert(thl_retire(id, home, i + 101u64));
+            assert(!thl_retire(id, home, i + 101u64));
+        }
+    }
+}
+
+@test
+fn replace_prepared_stack_releases_old_and_disables_recycle() can(Panic, LockLevel <= 2) {
+    assert(thl_prepare(2900, 2, 500, 501, 0, true));
+    assert(!thl_replace_stack(2900, 0, 502));
+    assert(!thl_replace_stack(2900, 500, 0));
+    assert(!thl_replace_stack(2900, 500, 500));
+    assert(!thl_replace_stack(2900, 500, 501));
+    assert(!thl_replace_stack(2900, 499, 502));
+    assert(thl_replace_stack(2900, 500, 502));
+    assert(!thl_replace_stack(2900, 500, 503));
+    assert(thl_publish(2900));
+    assert(!thl_replace_stack(2900, 502, 504));
+    assert(thl_install_handle(2900, 2));
+    assert(thl_exit(2900, 2));
+    assert(thl_retire_handle(2900, 2));
+    let receipt = thl_take_stack(2900, 2);
+    assert(receipt.id == 502u64 && !receipt.recycled);
+    assert(thl_release(2900, 2900, true));
+    assert_eq(thl_claim_tls(2900, 2), 501u64);
+    assert(thl_retire(2900, 2, 501));
+}

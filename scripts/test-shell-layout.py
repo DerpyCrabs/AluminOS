@@ -61,7 +61,7 @@ def main():
   source=original/relative
   if source.is_symlink() or not stat.S_ISREG(source.lstat().st_mode) or sha(source)!=digest:raise ValueError('original FAT input changed')
   destination=fat/relative;destination.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,destination);hashes[name]=digest
- assert set(hashes)=={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','boot-time','https-root.der','https-nonce','browser-resources.tar'}
+ assert set(hashes)=={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','boot-time','https-root.der','https-nonce'}
  if (fat/'launch-contract').read_bytes()!=(ROOT/'board/qemu-virt/browser-desktop-media-launch-contract.txt').read_bytes():raise ValueError('combined profile required')
  contract=dict(line.split('=',1) for line in (fat/'launch-contract').read_text().splitlines() if '=' in line)
  if expected!=contract['qemu-sha256']:raise ValueError('QEMU differs from closed combined pin')

@@ -1,0 +1,6 @@
+import wifi.{ Pending };
+
+// DL3102
+fn duplicate(own pending: Pending) -> (Pending, Pending) {
+    return (move pending, move pending);
+}

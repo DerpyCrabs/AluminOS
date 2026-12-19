@@ -1,0 +1,1064 @@
+import text.{
+    Glyph, Metrics, TextResult, failed, decode, text_anchor, draw_text, outline, metrics, enumerate,
+    extent_of
+};
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+import state.{ GdiState, GdiObject, DeleteObjectOutcome, stock, window_id, PEN, BRUSH };
+import region.{ Rect, Region, Point, rect, point, sweep, hi };
+import pixels.{ Draw, Extent, extent, INVALID, BLACK, PATCOPY, needs_source };
+import dib.{
+    Surface, DibFormat, DibSectionMeta, bitmap_stride, dib_row_stride, validate_surface_dims,
+    default_bitfields_for_bpp, convert_bgra32_row_to_dib, convert_dib_row_to_bgra32,
+    get_dibits_from_surface, set_dibits_to_surface, stretch_dibits_to_surface
+};
+import font.{ font, indirect, put32, get32, image_size };
+import raster.{ transfer, fill, pixel, line_to, polyline, polygon, shape, gradient_fill, TriVertex };
+
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+fn locked[T](failure: T, f: inout scoped fn(inout GdiState) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return STATE.with::[T](|inout address| {
+            if address == 0 {
+                var s = GdiState.new();
+                if !s.init() { (move s).dispose(); return failure; }
+                let ptr = alloc_typed::[GdiState](1usize);
+                if ptr_is_null(ptr as *mut u8) { (move s).dispose(); return failure; }
+                trust(RawPtr) { *ptr = move s; }
+                address = ptr as usize;
+            }
+            let p = trust(RawPtr) { address as *mut GdiState };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+// All buffers borrow host memory for one call. Guest addresses remain opaque.
+fn fits[T](p: usize, n: usize) -> bool {
+    let size = size_of::[T]();
+    return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
+}
+fn input[T](p: *T, n: usize) -> Option[Slice[T]] {
+    if !fits::[T](p as usize, n) { return None; }
+    return trust(RawPtr) { Some(slice_from_raw(p, n)) };
+}
+fn output[T](p: *mut T, n: usize) -> Option[MutSlice[T]] {
+    if !fits::[T](p as usize, n) { return None; }
+    return trust(RawPtr) { Some(mut_slice_from_raw(p, n)) };
+}
+@repr(C)
+pub struct Bytes { pub ptr: *u8, pub len: usize }
+@repr(C)
+pub struct Buffer { pub ptr: *mut u8, pub len: usize }
+@repr(C)
+pub struct Palette { pub ptr: *u32, pub len: usize }
+impl Bytes { fn read(self) -> Option[Slice[u8]] { return input::[u8](self.ptr, self.len); } }
+impl Palette { fn read(self) -> Option[Slice[u32]] { return input::[u32](self.ptr, self.len); } }
+@repr(C)
+pub struct BoxResult { pub status: i32 = 0, pub area: Rect }
+fn no_box() -> BoxResult { return BoxResult { area: Rect { ..default }, ..default }; }
+@repr(C)
+pub struct PointResult { pub status: i32 = 0, pub value: Point }
+fn no_point() -> PointResult { return PointResult { value: point(0, 0), ..default }; }
+@repr(C)
+pub struct Snapshot { pub hwnd: u64 = 0, pub width: i32 = 0, pub height: i32 = 0, pub generation: u64 = 0, pub bytes: usize = 0, pub copied: u32 = 0 }
+@repr(C)
+pub struct Paint { pub hdc: u64, pub erase: i32, pub area: Rect, pub restore: i32, pub update: i32, pub reserved: [u8; 32], pub pad: u32 }
+
+fn drain(ptr: *mut u64, cap: usize, discard: bool) -> usize can(Alloc, LockLevel <= 1) {
+    return STATE.with::[usize](|inout address| {
+            if address == 0 { return 0usize; }
+            let p = trust(RawPtr) { address as *mut GdiState };
+            var n = 0usize;
+            if !discard {
+                let out = output::[u64](ptr, cap) ?? return usize.MAX;
+                let len = trust(RawPtr) { (*p).surfaces.len() };
+                for i in 0usize..len {
+                    let bits = trust(RawPtr) { (*p).surfaces.at[i].surface.meta.bits_ptr };
+                    if bits != 0 { n += 1; }
+                }
+                if cap < n { return n; }
+                var j = 0usize;
+                for i in 0usize..len {
+                    let bits = trust(RawPtr) { (*p).surfaces.at[i].surface.meta.bits_ptr };
+                    if bits != 0 { out[j] = bits; j += 1; }
+                }
+            }
+            let s = trust(RawPtr) { move *p };
+            address = 0;
+            free_typed::[GdiState](p);
+            (move s).dispose();
+            return n;
+        });
+}
+// A short buffer returns the required pointer count and leaves state intact.
+@export("C")
+pub fn wgdi_reset_and_drain_dib_pointers(ptr: *mut u64, cap: usize) -> usize can(Alloc, LockLevel <= 1) { return drain(ptr, cap, false); }
+@export("C")
+pub fn wgdi_reset() can(Alloc, LockLevel <= 1) { let _ = drain(null_mut::[u64](), 0, true); }
+@export("C")
+pub fn wgdi_shutdown() can(Alloc, LockLevel <= 1) { wgdi_reset(); }
+@export("C")
+pub fn wgdi_get_stock_object(index: i32) -> u64 { return stock(index); }
+@export("C")
+pub fn wgdi_get_dc(hwnd: u64, w: i32, h: i32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { return g.acquire(hwnd, w, h, false, false); });
+}
+@export("C")
+pub fn wgdi_get_window_dc(hwnd: u64, w: i32, h: i32) -> u64 can(Alloc, LockLevel <= 1) { return wgdi_get_dc(hwnd, w, h); }
+@export("C")
+pub fn wgdi_get_dc_ex(hwnd: u64, w: i32, h: i32, region: u64, flags: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| {
+            let dc = g.acquire(hwnd, w, h, false, false);
+            if dc != 0 && region != 0 && (flags & 0xc0) != 0 {
+                let mode = if (flags & 0x80) != 0 { 1i32 } else { 4i32 };
+                if g.select_clip(dc, region, mode) == 0 { let _ = g.delete_dc(dc); return 0; }
+            }
+            return dc;
+        });
+}
+@export("C")
+pub fn wgdi_begin_paint(hwnd: u64, w: i32, h: i32) -> Paint can(Alloc, LockLevel <= 1) {
+    let dc = locked::[u64](0, |inout g| { return g.acquire(hwnd, w, h, false, true); });
+    return Paint { hdc: dc, erase: 0, area: Rect { ..default }, restore: 0, update: 0, reserved: [0u8; 32], pad: 0 };
+}
+@export("C")
+pub fn wgdi_end_paint(hwnd: u64, dc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return g.release(hwnd, dc, true); });
+}
+@export("C")
+pub fn wgdi_release_dc(hwnd: u64, dc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return g.release(hwnd, dc, false); });
+}
+@export("C")
+pub fn wgdi_create_compatible_dc(reference: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { return g.acquire(0, 0, 0, true, false); });
+}
+@export("C")
+pub fn wgdi_delete_dc(dc: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return g.delete_dc(dc); });
+}
+@export("C")
+pub fn wgdi_save_dc(dc: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| { let i = g.dc(dc) ?? return 0; return g.dcs.at[i].save(); });
+}
+@export("C")
+pub fn wgdi_restore_dc(dc: u64, level: i32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { let i = g.dc(dc) ?? return false; return g.dcs.at[i].restore(level); });
+}
+@export("C")
+pub fn wgdi_ensure_window_surface(hwnd: u64, w: i32, h: i32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return g.ensure_window_surface(window_id(hwnd), w, h); });
+}
+@export("C")
+pub fn wgdi_window_from_dc(dc: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { return g.window_from_dc(dc); });
+}
+@export("C")
+pub fn wgdi_present_target(dc: u64, include_paint: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            if !include_paint && g.dcs.at[i].paint { return 0; }
+            return g.dcs.at[i].hwnd;
+        });
+}
+@export("C")
+pub fn wgdi_forget_window(hwnd: u64) can(Alloc, LockLevel <= 1) {
+    let _ = locked::[bool](false, |inout g| { g.forget_window(window_id(hwnd)); return true; });
+}
+@export("C")
+pub fn wgdi_window_surface_drawn(hwnd: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { let k = g.find(window_id(hwnd), false) ?? return false; return g.surfaces.at[k].drawn; });
+}
+@export("C")
+pub fn wgdi_drawn_bytes(hwnd: u64) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout g| {
+            let k = g.find(window_id(hwnd), false) ?? return 0;
+            if !g.surfaces.at[k].drawn { return 0; }
+            return g.surfaces.at[k].surface.data.len() * 4;
+        });
+}
+fn opaque_pixels(dst: *mut u32, pixels: Slice[u32]) -> bool {
+    let words = output::[u32](dst, pixels.len()) ?? return false;
+    for i in 0usize..pixels.len() { words[i] = pixels[i] | BLACK; }
+    return true;
+}
+
+@export("C")
+pub fn wgdi_snapshot_window_surface(hwnd: u64, buf: Buffer) -> Snapshot can(Alloc, LockLevel <= 1) {
+    return locked::[Snapshot](Snapshot { ..default }, |inout g| {
+            let k = g.find(window_id(hwnd), false) ?? return Snapshot { ..default };
+            let count = g.surfaces.at[k].surface.data.len();
+            var result = Snapshot { hwnd: hwnd, width: g.surfaces.at[k].surface.w, height: g.surfaces.at[k].surface.h, generation: g.surfaces.at[k].generation, bytes: count * 4, ..default };
+            if buf.len < result.bytes { return result; }
+            var raw = buf.ptr;
+            if !opaque_pixels(raw as *mut u32, g.surfaces.at[k].surface.data.as_slice()) {
+                let out = output::[u8](raw, buf.len) ?? return result;
+                for i in 0usize..count { put32(out, i * 4, g.surfaces.at[k].surface.data.at[i] | BLACK); }
+            }
+            result.copied = 1;
+            return result;
+        });
+}
+@export("C")
+pub fn wgdi_select_object(dc: u64, h: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { return g.select(dc, h); });
+}
+@export("C")
+pub fn wgdi_delete_object(h: u64) -> DeleteObjectOutcome can(Alloc, LockLevel <= 1) {
+    return locked::[DeleteObjectOutcome](DeleteObjectOutcome { ..default }, |inout g| { return g.delete_object(h); });
+}
+@export("C")
+pub fn wgdi_get_object_type(h: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](0, |inout g| { return g.kind(h); });
+}
+@export("C")
+pub fn wgdi_get_current_object(dc: u64, kind: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { let i = g.dc(dc) ?? return 0; return g.dcs.at[i].props.current(kind); });
+}
+@export("C")
+pub fn wgdi_get_object(h: u64, wide: bool, buf: Buffer) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout g| { var raw = buf.ptr; let out = output::[u8](raw, buf.len) ?? return 0; return g.get_object(h, wide, out); });
+}
+@export("C")
+pub fn wgdi_create_brush_indirect(style: u32, color: u32, hatch: u64) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { var o = GdiObject.new(BRUSH); o.style = style; o.color = color & 0xffffff; o.hatch = hatch; return g.add(move o); });
+}
+@export("C")
+pub fn wgdi_create_solid_brush(color: u32) -> u64 can(Alloc, LockLevel <= 1) { return wgdi_create_brush_indirect(0, color, 0); }
+@export("C")
+pub fn wgdi_create_pen(style: i32, width: i32, color: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { var o = GdiObject.new(PEN); o.style = style as u32; o.color = color & 0xffffff; o.width = hi(0, width); return g.add(move o); });
+}
+@export("C")
+pub fn wgdi_create_pen_indirect(style: u32, width: Point, color: u32) -> u64 can(Alloc, LockLevel <= 1) { return wgdi_create_pen(style as i32, width.x, color); }
+@export("C")
+pub fn wgdi_create_font(height: i32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| { return g.add_font(font(height, "Arial")); });
+}
+@export("C")
+pub fn wgdi_create_font_info(height: i32, weight: i32, italic: bool, underline: bool, strikeout: bool, charset: u8, name: Bytes) -> u64 can(Alloc, LockLevel <= 1) {
+    let face = name.read() ?? return 0;
+    var f = font(height, face);
+    f.weight = weight;
+    f.flags = (charset as u32) << 24;
+    if italic { f.flags |= 1; }
+    if underline { f.flags |= 256; }
+    if strikeout { f.flags |= 65536; }
+    return locked::[u64](0, |inout g| { return g.add_font(f); });
+}
+@export("C")
+pub fn wgdi_create_font_indirect(buf: Bytes, wide: bool) -> u64 can(Alloc, LockLevel <= 1) {
+    let bytes = buf.read() ?? return 0;
+    let f = indirect(bytes, wide) ?? return 0;
+    return locked::[u64](0, |inout g| { return g.add_font(f); });
+}
+@export("C")
+pub fn wgdi_font_size(dc: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| { let i = g.dc(dc) ?? return 0; let j = g.object(g.dcs.at[i].props.face) ?? return 0; return g.objects.at[j].face.px; });
+}
+@export("C")
+pub fn wgdi_get_device_caps(dc: u64, index: i32, w: i32, h: i32, dpi: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| { return g.caps(dc, index, w, h, dpi); });
+}
+@export("C")
+pub fn wgdi_get_bk_color(dc: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            return g.dcs.at[i].props.bg;
+        });
+}
+@export("C")
+pub fn wgdi_set_bk_color(dc: u64, value: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            let prev = g.dcs.at[i].props.bg;
+            g.dcs.at[i].props.bg = value & 0xffffff;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_text_color(dc: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            return g.dcs.at[i].props.text;
+        });
+}
+@export("C")
+pub fn wgdi_set_text_color(dc: u64, value: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            let prev = g.dcs.at[i].props.text;
+            g.dcs.at[i].props.text = value & 0xffffff;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_dc_brush_color(dc: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            return g.dcs.at[i].props.dc_brush;
+        });
+}
+@export("C")
+pub fn wgdi_set_dc_brush_color(dc: u64, value: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            let prev = g.dcs.at[i].props.dc_brush;
+            g.dcs.at[i].props.dc_brush = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_dc_pen_color(dc: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            return g.dcs.at[i].props.dc_pen;
+        });
+}
+@export("C")
+pub fn wgdi_set_dc_pen_color(dc: u64, value: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            let prev = g.dcs.at[i].props.dc_pen;
+            g.dcs.at[i].props.dc_pen = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_text_align(dc: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            return g.dcs.at[i].props.align;
+        });
+}
+@export("C")
+pub fn wgdi_set_text_align(dc: u64, value: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| {
+            let i = g.dc(dc) ?? return INVALID;
+            let prev = g.dcs.at[i].props.align;
+            g.dcs.at[i].props.align = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_bk_mode(dc: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            return g.dcs.at[i].props.mode;
+        });
+}
+@export("C")
+pub fn wgdi_set_bk_mode(dc: u64, value: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    if value < 1 || value > 2 { return 0; }
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let prev = g.dcs.at[i].props.mode;
+            g.dcs.at[i].props.mode = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_map_mode(dc: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            return g.dcs.at[i].props.map;
+        });
+}
+@export("C")
+pub fn wgdi_set_map_mode(dc: u64, value: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    if value < 1 || value > 8 { return 0; }
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let prev = g.dcs.at[i].props.map;
+            g.dcs.at[i].props.map = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_rop2(dc: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            return g.dcs.at[i].props.rop2;
+        });
+}
+@export("C")
+pub fn wgdi_set_rop2(dc: u64, value: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    if value < 1 || value > 16 { return 0; }
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let prev = g.dcs.at[i].props.rop2;
+            g.dcs.at[i].props.rop2 = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_stretch_blt_mode(dc: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            return g.dcs.at[i].props.stretch;
+        });
+}
+@export("C")
+pub fn wgdi_set_stretch_blt_mode(dc: u64, value: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    if value < 1 || value > 4 { return 0; }
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let prev = g.dcs.at[i].props.stretch;
+            g.dcs.at[i].props.stretch = value;
+            return prev;
+        });
+}
+@export("C")
+pub fn wgdi_get_view_org_ex(dc: u64) -> PointResult can(Alloc, LockLevel <= 1) {
+    return locked::[PointResult](no_point(), |inout g| {
+            let i = g.dc(dc) ?? return no_point();
+            return PointResult { status: 1, value: g.dcs.at[i].props.view };
+        });
+}
+@export("C")
+pub fn wgdi_set_view_org_ex(dc: u64, x: i32, y: i32) -> PointResult can(Alloc, LockLevel <= 1) {
+    return locked::[PointResult](no_point(), |inout g| {
+            let i = g.dc(dc) ?? return no_point();
+            let prev = g.dcs.at[i].props.view;
+            g.dcs.at[i].props.view = point(x, y);
+            return PointResult { status: 1, value: prev };
+        });
+}
+@export("C")
+pub fn wgdi_get_window_org_ex(dc: u64) -> PointResult can(Alloc, LockLevel <= 1) {
+    return locked::[PointResult](no_point(), |inout g| {
+            let i = g.dc(dc) ?? return no_point();
+            return PointResult { status: 1, value: g.dcs.at[i].props.window };
+        });
+}
+@export("C")
+pub fn wgdi_set_window_org_ex(dc: u64, x: i32, y: i32) -> PointResult can(Alloc, LockLevel <= 1) {
+    return locked::[PointResult](no_point(), |inout g| {
+            let i = g.dc(dc) ?? return no_point();
+            let prev = g.dcs.at[i].props.window;
+            g.dcs.at[i].props.window = point(x, y);
+            return PointResult { status: 1, value: prev };
+        });
+}
+@export("C")
+pub fn wgdi_get_current_position(dc: u64) -> PointResult can(Alloc, LockLevel <= 1) {
+    return locked::[PointResult](no_point(), |inout g| {
+            let i = g.dc(dc) ?? return no_point();
+            return PointResult { status: 1, value: g.dcs.at[i].props.pos };
+        });
+}
+@export("C")
+pub fn wgdi_move_to(dc: u64, x: i32, y: i32) -> PointResult can(Alloc, LockLevel <= 1) {
+    return locked::[PointResult](no_point(), |inout g| {
+            let i = g.dc(dc) ?? return no_point();
+            let prev = g.dcs.at[i].props.pos;
+            g.dcs.at[i].props.pos = point(x, y);
+            return PointResult { status: 1, value: prev };
+        });
+}
+
+@export("C")
+pub fn wgdi_create_rect_rgn(r: Rect) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| {
+            var value = Region.new();
+            if !value.set_rect(r) { (move value).dispose(); return 0; }
+            return g.add_region(move value);
+        });
+}
+@export("C")
+pub fn wgdi_ext_create_region(ptr: *Rect, count: usize) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| {
+            let boxes = input::[Rect](ptr, count) ?? return 0;
+            let r = try sweep(boxes, boxes[..0], 2) else |e| return 0;
+            return g.add_region(move r);
+        });
+}
+@export("C")
+pub fn wgdi_set_rect_rgn(h: u64, r: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { let i = g.rgn(h) ?? return false; return g.objects.at[i].region.set_rect(r); });
+}
+@export("C")
+pub fn wgdi_get_rgn_box(h: u64) -> BoxResult can(Alloc, LockLevel <= 1) {
+    return locked::[BoxResult](no_box(), |inout g| {
+            let i = g.rgn(h) ?? return no_box();
+            return BoxResult { status: g.objects.at[i].region.complexity(), area: g.objects.at[i].region.bounds() };
+        });
+}
+@export("C")
+pub fn wgdi_equal_rgn(a: u64, b: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { let i = g.rgn(a) ?? return false; let j = g.rgn(b) ?? return false; return g.objects.at[i].region.equal(g.objects.at[j].region); });
+}
+@export("C")
+pub fn wgdi_offset_rgn(h: u64, x: i32, y: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| { let i = g.rgn(h) ?? return 0; return g.objects.at[i].region.offset(point(x, y)); });
+}
+@export("C")
+pub fn wgdi_combine_rgn(dst: u64, a: u64, b: u64, mode: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let k = g.rgn(dst) ?? return 0;
+            let i = g.rgn(a) ?? return 0;
+            let j = g.rgn(if mode == 5 { a } else { b }) ?? return 0;
+            let r = try g.objects.at[i].region.combine(g.objects.at[j].region, mode) else |e| return 0;
+            let status = r.complexity();
+            g.objects.at[k].region.assign(move r);
+            return status;
+        });
+}
+@export("C")
+pub fn wgdi_pt_in_region(h: u64, x: i32, y: i32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { let i = g.rgn(h) ?? return false; return g.objects.at[i].region.contains(x, y); });
+}
+@export("C")
+pub fn wgdi_rect_in_region(h: u64, r: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { let i = g.rgn(h) ?? return false; return g.objects.at[i].region.overlaps(r); });
+}
+fn write_rect(out: MutSlice[u8], i: usize, r: Rect) {
+    put32(out, i, r.left as u32); put32(out, i + 4, r.top as u32); put32(out, i + 8, r.right as u32); put32(out, i + 12, r.bottom as u32);
+}
+@export("C")
+pub fn wgdi_get_region_data(h: u64, buf: Buffer) -> usize can(Alloc, LockLevel <= 1) {
+    return locked::[usize](0, |inout g| {
+            let i = g.rgn(h) ?? return 0;
+            let n = g.objects.at[i].region.boxes.len();
+            if n > ((u32.MAX as usize) - 32) / 16 { return 0; }
+            let size = 32 + n * 16;
+            if buf.len == 0 { return size; }
+            if buf.len < size { return 0; }
+            var p = buf.ptr;
+            let out = output::[u8](p, size) ?? return 0;
+            put32(out, 0, 32); put32(out, 4, 1); put32(out, 8, n as u32); put32(out, 12, (size - 32) as u32);
+            write_rect(out, 16, g.objects.at[i].region.bounds());
+            for j in 0usize..n { write_rect(out, 32 + j * 16, g.objects.at[i].region.boxes.at[j]); }
+            return size;
+        });
+}
+@export("C")
+pub fn wgdi_ext_select_clip_rgn(dc: u64, h: u64, mode: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| { return g.select_clip(dc, h, mode); });
+}
+@export("C")
+pub fn wgdi_select_clip_rgn(dc: u64, h: u64) -> i32 can(Alloc, LockLevel <= 1) { return wgdi_ext_select_clip_rgn(dc, h, 5); }
+fn clip_rect(dc: u64, r: Rect, mode: i32) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let k = g.target(i) ?? return 0;
+            var shape = Region.new();
+            defer (move shape).dispose();
+            if !r.empty() {
+                let area = r.offset(g.dcs.at[i].props.origin()) ?? return 0;
+                if !shape.set_rect(area) { return 0; }
+            }
+            let bounds = g.surfaces.at[k].surface.bounds();
+            return g.dcs.at[i].set_clip(shape, mode, bounds, false);
+        });
+}
+@export("C")
+pub fn wgdi_intersect_clip_rect(dc: u64, r: Rect) -> i32 can(Alloc, LockLevel <= 1) { return clip_rect(dc, r, 1); }
+@export("C")
+pub fn wgdi_exclude_clip_rect(dc: u64, r: Rect) -> i32 can(Alloc, LockLevel <= 1) { return clip_rect(dc, r, 4); }
+@export("C")
+pub fn wgdi_get_clip_box(dc: u64) -> BoxResult can(Alloc, LockLevel <= 1) {
+    return locked::[BoxResult](no_box(), |inout g| {
+            let i = g.dc(dc) ?? return no_box();
+            let k = g.target(i) ?? return no_box();
+            let props = g.dcs.at[i].props;
+            let origin = props.origin();
+            if origin.x == i32.MIN || origin.y == i32.MIN { return no_box(); }
+            var r = Region.new();
+            defer (move r).dispose();
+            if !r.set_rect(g.surfaces.at[k].surface.bounds()) { return no_box(); }
+            if props.clipped {
+                let v = try r.combine(g.dcs.at[i].clip, 1) else |e| return no_box();
+                r.assign(move v);
+            }
+            if r.offset(point(-origin.x, -origin.y)) == 0 { return no_box(); }
+            return BoxResult { status: r.complexity(), area: r.bounds() };
+        });
+}
+@export("C")
+pub fn wgdi_get_clip_rgn(dc: u64, h: u64) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](-1, |inout g| {
+            let i = g.dc(dc) ?? return -1;
+            let j = g.rgn(h) ?? return -1;
+            if !g.dcs.at[i].props.clipped { return 0; }
+            let r = try g.dcs.at[i].clip.copy() else |e| return -1;
+            g.objects.at[j].region.assign(move r);
+            return 1;
+        });
+}
+@export("C")
+pub fn wgdi_validate_surface_dims(w: i32, h: i32) -> usize {
+    return validate_surface_dims(w, h);
+}
+@export("C")
+pub fn wgdi_dib_row_stride(w: u32, bpp: u32) -> usize {
+    return dib_row_stride(w, bpp);
+}
+@export("C")
+pub fn wgdi_bitmap_stride(w: i32, bpp: u32) -> usize {
+    return bitmap_stride(w, bpp);
+}
+@export("C")
+pub fn wgdi_default_bitfields_for_bpp(bpp: u32) -> DibFormat {
+    return default_bitfields_for_bpp(bpp);
+}
+@export("C")
+pub fn wgdi_create_bitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: Bytes) -> u64 can(Alloc, LockLevel <= 1) {
+    if planes != 1 || (bits.len == 0 && !ptr_is_null(bits.ptr)) { return 0; }
+    return locked::[u64](0, |inout g| {
+            let raw = bits.read() ?? return 0;
+            var s = Surface.empty();
+            if !s.bitmap(w, h, bpp, raw) { (move s).dispose(); return 0; }
+            return g.add_bitmap(move s);
+        });
+}
+@export("C")
+pub fn wgdi_create_compatible_bitmap(dc: u64, w: i32, h: i32) -> u64 can(Alloc, LockLevel <= 1) {
+    return wgdi_create_bitmap(w, h, 1, 32, Bytes { ptr: null_ptr::[u8](), len: 0 });
+}
+@export("C")
+pub fn wgdi_create_dib_section(f: DibFormat, bits_ptr: u64, palette: Palette) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| {
+            let pal = palette.read() ?? return 0;
+            var s = Surface.empty();
+            if !s.section(f, bits_ptr, pal) { (move s).dispose(); return 0; }
+            return g.add_bitmap(move s);
+        });
+}
+@export("C")
+pub fn wgdi_create_dibitmap(w: i32, h: i32, init: u32, usage: u32, f: DibFormat, bits: Bytes, palette: Palette) -> u64 can(Alloc, LockLevel <= 1) {
+    if (init & 4) == 0 { return wgdi_create_compatible_bitmap(0, w, h); }
+    if usage != 0 || w != f.width || h != f.rows() || !f.valid() || bits.len / f.stride() < (h as usize) { return 0; }
+    return locked::[u64](0, |inout g| {
+            let pal = palette.read() ?? return 0;
+            let raw = bits.read() ?? return 0;
+            var s = Surface.empty();
+            let clip = Region.new();
+            defer (move clip).dispose();
+            if !s.resize(w, h) || set_dibits_to_surface(inout s, Draw { origin: point(0, 0), ..default }, clip, extent(0, 0, w, h), 0, 0, 0, h as u32, raw, f, pal) != h {
+                (move s).dispose(); return 0;
+            }
+            return g.add_bitmap(move s);
+        });
+}
+@export("C")
+pub fn wgdi_copy_bitmap(h: u64, cx: i32, cy: i32) -> u64 can(Alloc, LockLevel <= 1) {
+    return locked::[u64](0, |inout g| {
+            let k = g.find(h, true) ?? return 0;
+            let w = g.surfaces.at[k].surface.w;
+            let rows = g.surfaces.at[k].surface.h;
+            let dw = if cx > 0 { cx } else { w };
+            let dh = if cy > 0 { cy } else { rows };
+            var s = Surface.empty();
+            if !s.resize(dw, dh) { (move s).dispose(); return 0; }
+            for y in 0i32..dh {
+                let v = (((y as i64) * (rows as i64)) / (dh as i64)) as i32;
+                for x in 0i32..dw {
+                    let u = (((x as i64) * (w as i64)) / (dw as i64)) as i32;
+                    let at = s.index(x, y);
+                    let src = g.surfaces.at[k].surface.index(u, v);
+                    s.data.at[at] = g.surfaces.at[k].surface.data.at[src];
+                }
+            }
+            return g.add_bitmap(move s);
+        });
+}
+@export("C")
+pub fn wgdi_dib_meta(h: u64) -> DibSectionMeta can(Alloc, LockLevel <= 1) {
+    let empty = DibSectionMeta { format: DibFormat { ..default }, ..default };
+    return locked::[DibSectionMeta](empty, |inout g| {
+            let k = g.find(h, true) ?? return empty;
+            return g.surfaces.at[k].surface.meta;
+        });
+}
+@export("C")
+pub fn wgdi_sync_from_dib(h: u64, bits: Bytes, alpha: bool) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let k = g.find(h, true) ?? return false;
+            let raw = bits.read() ?? return false;
+            return g.surfaces.at[k].surface.read_rows(raw, alpha, false);
+        });
+}
+@export("C")
+pub fn wgdi_sync_to_dib(h: u64, buf: Buffer) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let k = g.find(h, true) ?? return false;
+            var p = buf.ptr;
+            let out = output::[u8](p, buf.len) ?? return false;
+            return g.surfaces.at[k].surface.write_rows(out);
+        });
+}
+@export("C")
+pub fn wgdi_get_dibits(h: u64, start: u32, count: u32, buf: Buffer, f: DibFormat, palette: Palette) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let k = g.find(h, true) ?? return 0;
+            let pal = palette.read() ?? return 0;
+            var p = buf.ptr;
+            let out = output::[u8](p, buf.len) ?? return 0;
+            return get_dibits_from_surface(g.surfaces.at[k].surface, start, count, out, f, pal);
+        });
+}
+@export("C")
+pub fn wgdi_query_dibits(h: u64, top_down: bool, bpp: u32) -> DibSectionMeta can(Alloc, LockLevel <= 1) {
+    var m = wgdi_dib_meta(h);
+    if m.format.width <= 0 { return m; }
+    let height = m.format.rows();
+    let depth = if bpp == 0 { m.format.bpp } else { bpp };
+    if depth > 65535 { return DibSectionMeta { format: DibFormat { ..default }, ..default }; }
+    m.format = DibFormat { width: m.format.width, height: if top_down { -height } else { height }, bpp: depth, ..default };
+    m.stride = m.format.stride();
+    m.byte_len = saturating_mul(m.stride, height as usize);
+    m.bits_ptr = 0;
+    m.colors = 0;
+    return m;
+}
+@export("C")
+pub fn wgdi_set_dibits(h: u64, start: u32, count: u32, bits: Bytes, f: DibFormat, palette: Palette) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let k = g.find(h, true) ?? return 0;
+            let pal = palette.read() ?? return 0;
+            let raw = bits.read() ?? return 0;
+            let clip = Region.new();
+            defer (move clip).dispose();
+            let d = extent(0, 0, g.surfaces.at[k].surface.w, g.surfaces.at[k].surface.h);
+            return set_dibits_to_surface(inout g.surfaces.at[k].surface, Draw { origin: point(0, 0), ..default }, clip, d, 0, 0, start, count, raw, f, pal);
+        });
+}
+@export("C")
+pub fn wgdi_set_dibits_to_device(dc: u64, d: Extent, x: i32, y: i32, start: u32, count: u32, bits: Bytes, f: DibFormat, palette: Palette) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let k = g.target(i) ?? return 0;
+            let draw = g.draw(i);
+            let pal = palette.read() ?? return 0;
+            let raw = bits.read() ?? return 0;
+            let n = set_dibits_to_surface(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, d, x, y, start, count, raw, f, pal);
+            if n > 0 { g.surfaces.at[k].touch(); }
+            return n;
+        });
+}
+@export("C")
+pub fn wgdi_stretch_dibits(dc: u64, d: Extent, s: Extent, rop: u32, bits: Bytes, f: DibFormat, palette: Palette) -> i32 can(Alloc, LockLevel <= 1) {
+    return locked::[i32](0, |inout g| {
+            let i = g.dc(dc) ?? return 0;
+            let k = g.target(i) ?? return 0;
+            let draw = g.draw(i);
+            let pal = palette.read() ?? return 0;
+            let raw = bits.read() ?? return 0;
+            let n = stretch_dibits_to_surface(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, d, s, raw, f, pal, rop);
+            if n > 0 { g.surfaces.at[k].touch(); }
+            return n;
+        });
+}
+@export("C")
+pub fn wgdi_fill_rect(dc: u64, r: Rect, brush: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return fill(inout g, dc, r, brush, 0); });
+}
+@export("C")
+pub fn wgdi_frame_rect(dc: u64, r: Rect, brush: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return fill(inout g, dc, r, brush, 1); });
+}
+@export("C")
+pub fn wgdi_invert_rect(dc: u64, r: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return fill(inout g, dc, r, 0, 2); });
+}
+@export("C")
+pub fn wgdi_stretch_blt(dc: u64, d: Extent, source: u64, s: Extent, rop: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return transfer(inout g, dc, d, source, s, 0, rop); });
+}
+@export("C")
+pub fn wgdi_transparent_blt(dc: u64, d: Extent, source: u64, s: Extent, key: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return transfer(inout g, dc, d, source, s, 1, key); });
+}
+@export("C")
+pub fn wgdi_alpha_blend(dc: u64, d: Extent, source: u64, s: Extent, blend: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return transfer(inout g, dc, d, source, s, 2, blend); });
+}
+@export("C")
+pub fn wgdi_bit_blt(dc: u64, d: Extent, source: u64, x: i32, y: i32, rop: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return wgdi_stretch_blt(dc, d, source, extent(x, y, d.w, d.h), rop);
+}
+@export("C")
+pub fn wgdi_pat_blt(dc: u64, d: Extent, rop: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return wgdi_stretch_blt(dc, d, 0, Extent { ..default }, if needs_source(rop) { PATCOPY } else { rop });
+}
+@export("C")
+pub fn wgdi_set_pixel(dc: u64, x: i32, y: i32, color: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| { return pixel(inout g, dc, x, y, true, color); });
+}
+@export("C")
+pub fn wgdi_get_pixel(dc: u64, x: i32, y: i32) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked::[u32](INVALID, |inout g| { return pixel(inout g, dc, x, y, false, 0); });
+}
+@export("C")
+pub fn wgdi_line_to(dc: u64, x: i32, y: i32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| { return line_to(inout g, dc, point(x, y)); });
+}
+@export("C")
+pub fn wgdi_rectangle(dc: u64, r: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let i = g.dc(dc) ?? return false;
+            let k = g.target(i) ?? return false;
+            let draw = g.draw(i);
+            if !shape(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, r, point(0, 0), false) { return false; }
+            g.surfaces.at[k].touch();
+            return true;
+        });
+}
+@export("C")
+pub fn wgdi_round_rect(dc: u64, r: Rect, curve: Point) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let i = g.dc(dc) ?? return false;
+            let k = g.target(i) ?? return false;
+            let draw = g.draw(i);
+            if !shape(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, r, curve, false) { return false; }
+            g.surfaces.at[k].touch();
+            return true;
+        });
+}
+@export("C")
+pub fn wgdi_ellipse(dc: u64, r: Rect) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let i = g.dc(dc) ?? return false;
+            let k = g.target(i) ?? return false;
+            let draw = g.draw(i);
+            if !shape(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, r, point(0, 0), true) { return false; }
+            g.surfaces.at[k].touch();
+            return true;
+        });
+}
+@export("C")
+pub fn wgdi_polygon(dc: u64, pts: *Point, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let i = g.dc(dc) ?? return false;
+            let k = g.target(i) ?? return false;
+            let draw = g.draw(i);
+            if n < 3 { return false; }
+            let p = input::[Point](pts, n) ?? return false;
+
+            polygon(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, p);
+            g.surfaces.at[k].touch();
+            return true;
+        });
+}
+@export("C")
+pub fn wgdi_polyline(dc: u64, pts: *Point, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let i = g.dc(dc) ?? return false;
+            let k = g.target(i) ?? return false;
+            let draw = g.draw(i);
+            if n < 2 { return false; }
+            let p = input::[Point](pts, n) ?? return false;
+            if draw.width == 0 { return true; }
+            polyline(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, p, false);
+            g.surfaces.at[k].touch();
+            return true;
+        });
+}
+@export("C")
+pub fn wgdi_gradient_fill(dc: u64, vertices: *TriVertex, n: usize, mesh: *u32, count: usize, mode: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return locked::[bool](false, |inout g| {
+            let i = g.dc(dc) ?? return false;
+            let k = g.target(i) ?? return false;
+            let draw = g.draw(i);
+            let v = input::[TriVertex](vertices, n) ?? return false;
+            let indices = input::[u32](mesh, count) ?? return false;
+            if !gradient_fill(inout g.surfaces.at[k].surface, draw, g.dcs.at[i].clip, v, indices, mode) { return false; }
+            g.surfaces.at[k].touch();
+            return true;
+        });
+}
+
+@repr(C)
+pub struct TextRun { pub glyphs: *Glyph, pub count: usize, pub mask: Bytes, pub dx: *i32, pub units: usize }
+@export("C")
+pub fn wgdi_text_anchor(align: u32, inout pos: Point, xy: Point, width: i32) -> Point { return text_anchor(align, inout pos, xy, width); }
+@export("C")
+pub fn wgdi_decode_ansi(buf: Bytes, dst: *mut u32, cap: usize) -> usize {
+    let raw = buf.read() ?? return usize.MAX;
+    let out = output::[u32](dst, cap) ?? return usize.MAX;
+    for i in 0usize..raw.len() {
+        if i >= cap { break; }
+        out[i] = raw[i] as u32;
+    }
+    return raw.len();
+}
+@export("C")
+pub fn wgdi_decode_units(ptr: *u16, n: usize, indexed: bool, dst: *mut u32, cap: usize) -> usize {
+    let units = input::[u16](ptr, n) ?? return usize.MAX;
+    let out = output::[u32](dst, cap) ?? return usize.MAX;
+    return decode(units, indexed, out);
+}
+@export("C")
+pub fn wgdi_draw_text(dc: u64, m: Metrics, run: TextRun, xy: Point, area: Rect, flags: u32, formatted: bool) -> TextResult can(Alloc, LockLevel <= 1) {
+    return locked::[TextResult](failed(), |inout g| {
+            let glyphs = input::[Glyph](run.glyphs, run.count) ?? return failed();
+            let mask = run.mask.read() ?? return failed();
+            let dx = input::[i32](run.dx, run.units) ?? return failed();
+            return draw_text(inout g, dc, m, glyphs, mask, dx, xy, area, flags, formatted);
+        });
+}
+@export("C")
+pub fn wgdi_text_extent(m: Metrics, ptr: *Glyph, n: usize) -> Point {
+    let glyphs = input::[Glyph](ptr, n) ?? return point(0, 0);
+    return extent_of(glyphs, m);
+}
+@export("C")
+pub fn wgdi_text_metrics(m: Metrics, wide: bool, buf: Buffer) -> bool {
+    var p = buf.ptr;
+    let out = output::[u8](p, buf.len) ?? return false;
+    return metrics(m, wide, 0, out);
+}
+@export("C")
+pub fn wgdi_enum_font(m: Metrics, filter: Bytes, index: u32, buf: Buffer) -> bool {
+    var p = buf.ptr;
+    let out = output::[u8](p, buf.len) ?? return false;
+    let lf = filter.read() ?? return false;
+    return enumerate(m, lf, index, out);
+}
+@export("C")
+pub fn wgdi_glyph_outline(g: Glyph, fmt: u32, coverage: Bytes, buf: Buffer) -> u32 {
+    var p = buf.ptr;
+    let out = output::[u8](p, buf.len) ?? return INVALID;
+    let mask = coverage.read() ?? return INVALID;
+    return outline(g, fmt, mask, out);
+}
+@export("C")
+pub fn wgdi_glyph_metrics(g: Glyph, buf: Buffer) -> bool {
+    if buf.len < 20 { return false; }
+    var p = buf.ptr;
+    let out = output::[u8](p, buf.len) ?? return false;
+    put32(out, 0, g.width as u32); put32(out, 4, g.height as u32);
+    put32(out, 8, g.left as u32); put32(out, 12, (0i32 -% g.top) as u32); put32(out, 16, g.advance as u32);
+    return true;
+}
+@export("C")
+pub fn wgdi_glyph_indices(ptr: *Glyph, n: usize, flags: u32, dst: *mut u16) -> u32 {
+    if n > (u32.MAX as usize) { return INVALID; }
+    let glyphs = input::[Glyph](ptr, n) ?? return INVALID;
+    let out = output::[u16](dst, n) ?? return INVALID;
+    for i in 0usize..n {
+        let id = glyphs[i].id;
+        out[i] = if id == 0 && (flags & 1) != 0 { 65535u16 } else { id as u16 };
+    }
+    return n as u32;
+}
+@export("C")
+pub fn wgdi_char_widths(ptr: *Glyph, n: usize, abc: bool, dst: *mut i32, cap: usize) -> bool {
+    let glyphs = input::[Glyph](ptr, n) ?? return false;
+    let out = output::[i32](dst, cap) ?? return false;
+    let size = if abc { 3usize } else { 1usize };
+    if cap / size < n { return false; }
+    for i in 0usize..n {
+        let g = glyphs[i];
+        if abc { out[3 * i] = g.a; out[3 * i + 1] = g.b; out[3 * i + 2] = g.c; } else { out[i] = g.advance; }
+    }
+    return true;
+}
+@export("C")
+pub fn wgdi_decode_row(bits: Bytes, dst: *mut u32, n: usize, f: DibFormat, palette: Palette) -> bool {
+    let src = bits.read() ?? return false;
+    let out = output::[u32](dst, n) ?? return false;
+    let pal = palette.read() ?? return false;
+    return convert_dib_row_to_bgra32(src, out, f, pal, false, false);
+}
+@export("C")
+pub fn wgdi_encode_row(ptr: *u32, n: usize, buf: Buffer, f: DibFormat, palette: Palette) -> bool {
+    let src = input::[u32](ptr, n) ?? return false;
+    var p = buf.ptr;
+    let out = output::[u8](p, buf.len) ?? return false;
+    let pal = palette.read() ?? return false;
+    return convert_bgra32_row_to_dib(src, out, f, pal);
+}
+
+// BITMAPINFOHEADER is followed by masks at byte 40 or RGBQUADs at biSize.
+@export("C")
+pub fn wgdi_bitmap_info(header: Bytes) -> DibSectionMeta {
+    let empty = DibSectionMeta { format: DibFormat { ..default }, ..default };
+    let raw = header.read() ?? return empty;
+    if raw.len() < 40 || get32(raw, 0) < 40 { return empty; }
+    let bpp = get32(raw, 12) >> 16;
+    var f = default_bitfields_for_bpp(bpp);
+    f.width = get32(raw, 4) as i32;
+    f.height = get32(raw, 8) as i32;
+    f.compression = get32(raw, 16);
+    if f.compression == 3 {
+        f.red = if raw.len() >= 44 { get32(raw, 40) } else { 0u32 };
+        f.green = if raw.len() >= 48 { get32(raw, 44) } else { 0u32 };
+        f.blue = if raw.len() >= 52 { get32(raw, 48) } else { 0u32 };
+    }
+    var colors = 0usize;
+    if bpp >= 1 && bpp <= 8 {
+        let max = 1usize << bpp;
+        let used = get32(raw, 32) as usize;
+        colors = if used == 0 || used > max { max } else { used };
+    }
+    var result = DibSectionMeta { format: f, colors: colors, ..default };
+    if f.valid() { result.stride = f.stride(); result.byte_len = result.stride * (f.rows() as usize); }
+    return result;
+}
+@export("C")
+pub fn wgdi_query_bitmap_header(h: u64, header: Buffer) -> bool can(Alloc, LockLevel <= 1) {
+    if header.len < 40 { return false; }
+    var p = header.ptr;
+    let out = output::[u8](p, header.len) ?? return false;
+    let bpp = (out[14] as u32) | ((out[15] as u32) << 8);
+    let meta = wgdi_query_dibits(h, (out[11] & 128) != 0, bpp);
+    if meta.format.width <= 0 { return false; }
+    put32(out, 4, meta.format.width as u32);
+    put32(out, 8, meta.format.height as u32);
+    put32(out, 12, 1 | (meta.format.bpp << 16));
+    put32(out, 16, 0);
+    put32(out, 20, image_size(meta.byte_len));
+    return true;
+}
+@repr(C)
+pub struct SelectedDib { pub bitmap: u64, pub meta: DibSectionMeta }
+@export("C")
+pub fn wgdi_dc_dib_meta(dc: u64) -> SelectedDib can(Alloc, LockLevel <= 1) {
+    let empty = SelectedDib { bitmap: 0, meta: DibSectionMeta { format: DibFormat { ..default }, ..default } };
+    return locked::[SelectedDib](empty, |inout g| {
+            let i = g.dc(dc) ?? return empty;
+            let k = g.target(i) ?? return empty;
+            let m = g.surfaces.at[k].surface.meta;
+            if m.bits_ptr == 0 { return empty; }
+            return SelectedDib { bitmap: g.dcs.at[i].props.bitmap, meta: m };
+        });
+}
+@export("C")
+pub fn wgdi_region_from_data(transform: u64, buf: Bytes) -> u64 can(Alloc, LockLevel <= 1) {
+    let raw = buf.read() ?? return 0;
+    if transform != 0 || raw.len() < 32 || get32(raw, 0) != 32 || get32(raw, 4) != 1 { return 0; }
+    let n = get32(raw, 8) as usize;
+    if n > (raw.len() - 32) / 16 { return 0; }
+    var boxes = try Vec::[Rect].with_capacity(n) else |e| return 0;
+    defer (move boxes).dispose();
+    for i in 0usize..n {
+        let off = 32 + 16 * i;
+        let r = rect(get32(raw, off) as i32, get32(raw, off + 4) as i32, get32(raw, off + 8) as i32, get32(raw, off + 12) as i32);
+        try boxes.push(r) else |e| return 0;
+    }
+    return wgdi_ext_create_region(boxes.as_ptr(), n);
+}
+@export("C")
+pub fn wgdi_window_size(bounds: Rect, physical: Point) -> Point {
+    let w = saturating_sub(bounds.right, bounds.left);
+    let h = saturating_sub(bounds.bottom, bounds.top);
+    if w > 0 && h > 0 { return point(w, h); }
+    return point(if physical.x > 0 { physical.x } else { 1280i32 }, if physical.y > 0 { physical.y } else { 720i32 });
+}
+// The caller dispatches the returned message outside the state lock.
+@export("C")
+pub fn wgdi_paint_message(owner: u64, tid: u64, proc: u64, teb: u64, visible: bool, dirty: bool, erase: bool) -> u32 {
+    if owner == 0 || owner != tid || proc == 0 || teb == 0 || !dirty { return 0; }
+    if erase { return 0x14; }
+    return if visible { 15u32 } else { 0u32 };
+}
+@export("C")
+pub fn wgdi_apply_damage(ps: Paint, area: Rect, erase: bool, handled: bool) -> Paint {
+    var result = ps;
+    result.area = area;
+    result.erase = if erase && !handled { 1i32 } else { 0i32 };
+    return result;
+}
+@export("C")
+pub fn wgdi_flush() -> bool { return true; }

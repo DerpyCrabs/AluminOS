@@ -1,0 +1,274 @@
+import types.{ Key, Size, Rows, FOLIO, MIB, some_size, smaller, copy, fits, zero_bytes };
+import owner.{ Inode, Run, Shard, node, bank, seed, pooled, access, account, before, record };
+import clean.{ invalidate, lookup };
+import pool.{ allocate, heap, release, frame, data };
+
+pub struct Snapshot { pub owner: usize, pub runs: Rows[Run], pub trim: Size, pub key: Key }
+pub fn snapshot(addr: usize) -> *mut Snapshot { return trust(RawPtr) { addr as *mut Snapshot }; }
+fn inflight(e: *mut Inode) -> Rows[Run] {
+    trust(RawPtr) {
+        if (*e).flight == 0 || (*e).invalid { return Rows::[Run].empty(); }
+        return (*snapshot((*e).flight)).runs;
+    }
+}
+pub fn lower(rows: Rows[Run], start: u64) -> usize {
+    var lo = 0usize;
+    var hi = rows.len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if rows.get(mid).start < start { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+pub fn first_overlap(rows: Rows[Run], start: u64) -> usize {
+    let i = lower(rows, start);
+    if i != 0 && rows.get(i - 1).end() > start { return i - 1; }
+    return i;
+}
+fn through(rows: Rows[Run], start: u64) -> u64 {
+    let i = first_overlap(rows, start);
+    if i < rows.len && rows.get(i).start <= start { return rows.get(i).end(); }
+    return start;
+}
+fn covered(e: *mut Inode, offset: u64, end: u64) -> bool {
+    let flight = inflight(e);
+    let dirty = trust(RawPtr) { (*e).dirty };
+    var cursor = offset;
+    while cursor < end {
+        let next = max(through(flight, cursor), through(dirty, cursor));
+        if next <= cursor { return false; }
+        cursor = next;
+    }
+    return true;
+}
+pub fn prefix(e: *mut Inode, n: u64) -> bool {
+    if n == 0 { return true; }
+    if n > 16777216 || e as usize == 0 { return false; }
+    if trust(RawPtr) { (*e).whole.len } >= (n as usize) { return true; }
+    var off = 0usize;
+    while off < (n as usize) {
+        let r = lookup(e, (off / FOLIO) as u64, false);
+        if r as usize == 0 || trust(RawPtr) { (*r).len } < min(FOLIO, (n as usize) - off) {
+            return n <= 65536 && covered(e, 0, n);
+        }
+        off += FOLIO;
+    }
+    return true;
+}
+fn apply(rows: Rows[Run], offset: u64, dst: usize, n: usize) {
+    let end = saturating_add(offset, n as u64);
+    for i in first_overlap(rows, offset)..rows.len {
+        let r = rows.get(i);
+        if r.start >= end { break; }
+        let lo = max(offset, r.start);
+        let hi = min(end, r.end());
+        if hi > lo { copy(dst + ((lo - offset) as usize), data(r.b) + ((lo - r.start) as usize), (hi - lo) as usize); }
+    }
+}
+fn overlay(e: *mut Inode, offset: u64, dst: usize, n: usize) {
+    apply(inflight(e), offset, dst, n);
+    apply(trust(RawPtr) { (*e).dirty }, offset, dst, n);
+}
+@repr(C)
+pub struct Read {
+    pub bytes: usize = 0, pub generation: u64 = 0, pub size: Size,
+    pub hit: bool = false, pub pending: bool = false, pub cacheable: bool = false
+}
+pub fn read(id: usize, cpu: usize, key: Key, offset: u64, dst: usize, n: usize, miss: bool, got: usize, gen: u64) -> Read can(Alloc, LockLevel <= 1) {
+    let empty = Read { size: Size { ..default }, ..default };
+    if id == 0 || !fits::[u8](dst, n) || got > n { return empty; }
+    let result = access::[Read](id, key, false, |s, k| {
+            var res = empty;
+            trust(RawPtr) {
+                let e = node((*s).find(k));
+                if e as usize == 0 {
+                    if miss { res.bytes = got; res.cacheable = gen == 0; }
+                    return res;
+                }
+                res.generation = (*e).generation;
+                res.size = (*e).size;
+                res.pending = (*e).pending();
+                let want = if res.size.known { min(n, saturating_sub(res.size.value, offset) as usize) } else { n };
+                if miss {
+                    res.bytes = if res.size.known { want } else { got };
+                    if res.bytes > got { zero_bytes(dst + got, res.bytes - got); }
+                    res.cacheable = !res.pending && !(*e).unlinked && res.generation == gen;
+                } else if want == 0 {
+                    res.hit = true;
+                } else if (want as u64) <= u64.MAX - offset && covered(e, offset, offset + (want as u64)) {
+                    res.hit = true; res.bytes = want;
+                } else if (*e).whole.b != 0 {
+                    (*e).whole.touched.store(1, Ordering.Relaxed);
+                    let len = (*e).whole.len;
+                    res.hit = true;
+                    if !res.size.known || offset >= (len as u64) { res.size = some_size(len as u64); }
+                    if offset < (len as u64) {
+                        res.bytes = min(want, len - (offset as usize));
+                        copy(dst, data((*e).whole.b) + (offset as usize), res.bytes);
+                    }
+                } else {
+                    var idx = offset / 65536;
+                    var rel = (offset % 65536) as usize;
+                    while res.bytes < want {
+                        let r = lookup(e, idx, false);
+                        if r as usize == 0 { break; }
+                        res.hit = true;
+                        if rel >= (*r).len {
+                            if want > FOLIO - rel { (*r).touched.store(1, Ordering.Relaxed); }
+                            break;
+                        }
+                        (*r).touched.store(1, Ordering.Relaxed);
+                        let take = min(want - res.bytes, (*r).len - rel);
+                        copy(dst + res.bytes, data((*r).b) + rel, take);
+                        res.bytes += take;
+                        if (*r).len < FOLIO { break; }
+                        idx += 1; rel = 0;
+                    }
+                }
+                if res.pending && res.bytes != 0 { overlay(e, offset, dst, res.bytes); }
+            }
+            return res;
+        });
+    if !miss { record(id, cpu, if !result.hit { 2usize } else if result.pending { 1usize } else { 0usize }, 1); }
+    return result;
+}
+fn large(p: usize, cpu: usize, s: *mut Shard, fallback: usize) -> usize can(Alloc) {
+    let pages = allocate(p, cpu, MIB, false);
+    if pages != 0 { return pages; }
+    let b = pooled(s);
+    if b != 0 { return b; }
+    return heap(p, fallback);
+}
+// Reserve and populate new storage before removing any older dirty bytes.
+fn stage(p: usize, cpu: usize, s: *mut Shard, e: *mut Inode, offset: u64, src: usize, n: usize) -> bool can(Alloc) {
+    let end = saturating_add(offset, n as u64);
+    let rows = trust(RawPtr) { (*e).dirty };
+    let lo = first_overlap(rows, offset);
+    let hi = lower(rows, end);
+    if hi == lo && lo > 0 {
+        let prev = rows.at(lo - 1);
+        trust(RawPtr) {
+            let len = (*prev).len;
+            if (*prev).end() == offset && len + n <= MIB {
+                if frame((*prev).b).bytes < len + n {
+                    let cap = if n < FOLIO && len < FOLIO { max(FOLIO, len + n) } else { MIB };
+                    var b = if cap == MIB { large(p, cpu, s, cap) } else { heap(p, cap) };
+                    if b == 0 { b = heap(p, len + n); }
+                    if b == 0 { return false; }
+                    copy(data(b), data((*prev).b), len);
+                    release(p, cpu, (*prev).b);
+                    (*prev).b = b;
+                }
+                copy(data((*prev).b) + len, src, n);
+                (*prev).len += n; (*e).dirty_bytes += n;
+                return true;
+            }
+        }
+    }
+    var start = offset;
+    var b = 0usize;
+    if lo < hi {
+        start = min(offset, rows.get(lo).start);
+        if lo + 1 == hi && start == rows.get(lo).start && (offset - start) as usize <= saturating_sub(rows.get(lo).len, n) && n <= rows.get(lo).len {
+            copy(data(rows.get(lo).b) + ((offset - start) as usize), src, n);
+            return true;
+        }
+        // A span ending at the address-space boundary can still carry
+        // bytes past its saturated logical end. Size storage by byte count.
+        let last = rows.get(hi - 1);
+        let merged = max(saturating_add((offset - start) as usize, n), saturating_add((last.start - start) as usize, last.len));
+        b = heap(p, merged);
+        if b == 0 { return false; }
+        for i in lo..hi {
+            let r = rows.get(i);
+            copy(data(b) + ((r.start - start) as usize), data(r.b), r.len);
+            release(p, cpu, r.b);
+            trust(RawPtr) { (*e).dirty_bytes -= r.len; }
+        }
+        trust(RawPtr) { (*e).dirty.erase(lo, hi - lo); }
+    } else {
+        if !trust(RawPtr) { (*e).dirty.reserve(rows.len + 1) } { return false; }
+        if n >= FOLIO && n <= MIB { b = large(p, cpu, s, if offset >= (n as u64) && rows.len > 0 { MIB } else { n }); }
+        if b == 0 { b = heap(p, n); }
+        if b == 0 { return false; }
+    }
+    let len = if hi > lo { frame(b).bytes } else { n };
+    copy(data(b) + ((offset - start) as usize), src, n);
+    trust(RawPtr) {
+        (*e).dirty.insert(lo, Run { start: start, b: b, len: len });
+        (*e).dirty_bytes += len;
+    }
+    return true;
+}
+@export("C")
+pub const POSITIONAL: u32 = 0;
+@export("C")
+pub const IF_KNOWN: u32 = 1;
+@export("C")
+pub const APPEND: u32 = 2;
+@repr(C)
+pub struct Write {
+    pub mode: u32 = 0, pub offset: u64 = 0, pub disk_size: u64 = 0, pub limit: u64 = 0xffffffffffffffff,
+    pub now: u64 = 0, pub secs: u64 = 0, pub nanos: u32 = 0
+}
+@repr(C)
+pub struct Written { pub ok: bool = false, pub wake: bool = false, pub next: u64 = 0 }
+pub fn write(id: usize, cpu: usize, key: Key, w: Write, src: usize, n: usize) -> Written can(Alloc, LockLevel <= 1) {
+    if id == 0 || w.mode > APPEND || !fits::[u8](src, n) { return Written { ..default }; }
+    return access::[Written](id, key, true, |s, k| {
+            let failed = Written { ..default };
+            trust(RawPtr) {
+                let e = node(if w.mode == IF_KNOWN { (*s).find(k) } else { (*s).ensure_entry(k) });
+                if e as usize == 0 || (w.mode == IF_KNOWN && !(*e).size.known) { return failed; }
+                seed(id, s);
+                let tick = (*s).advance();
+                let size = if (*e).size.known { (*e).size.value } else { w.disk_size };
+                let off = if w.mode == APPEND { size } else { w.offset };
+                if w.mode == APPEND && (n as u64) > u64.MAX - off { return failed; }
+                let end = saturating_add(off, n as u64);
+                if w.mode == APPEND && end > w.limit { return failed; }
+                let old = before(e);
+                if n > 0 {
+                    if !stage(bank(id), cpu, s, e, off, src, n) { return failed; }
+                    if w.secs != 0 || w.nanos != 0 { (*e).secs = w.secs; (*e).nanos = w.nanos; }
+                    (*e).next_gen();
+                    invalidate(bank(id), cpu, e, off, end, false);
+                    (*e).size = some_size(max(size, end));
+                    if !(*e).first.known { (*e).first = some_size(w.now); }
+                }
+                (*e).tick = tick;
+                (*s).invalidate();
+                return Written { ok: true, wake: account(id, e, old, true), next: end };
+            }
+        });
+}
+pub fn resize(p: usize, cpu: usize, e: *mut Inode, size: u64, now: u64, committed: bool) can(Alloc) {
+    invalidate(p, cpu, e, if committed { 0u64 } else { size }, 0, true);
+    trust(RawPtr) {
+        (*e).next_gen();
+        let rows = (*e).dirty;
+        let i = lower(rows, size);
+        for j in i..rows.len {
+            let r = rows.get(j);
+            (*e).dirty_bytes -= r.len;
+            release(p, cpu, r.b);
+        }
+        (*e).dirty.len = i;
+        if i > 0 {
+            let r = rows.at(i - 1);
+            if (*r).end() > size {
+                let keep = (size - (*r).start) as usize;
+                (*e).dirty_bytes -= (*r).len - keep;
+                (*r).len = keep;
+            }
+        }
+        (*e).size = some_size(size);
+        if committed {
+            (*e).trim.known = false;
+            if i == 0 { (*e).retry = false; (*e).first.known = false; (*e).size.known = false; }
+        } else {
+            (*e).trim = smaller((*e).trim, some_size(size));
+            if !(*e).first.known { (*e).first = some_size(now); }
+        }
+    }
+}

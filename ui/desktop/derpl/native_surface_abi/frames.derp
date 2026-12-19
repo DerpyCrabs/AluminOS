@@ -1,0 +1,399 @@
+import state.{ State, NsaFrame, NsaRect, Timeline, RetainedFrame, Slot, no_frame };
+import seat.{ prepare, transition };
+
+pub fn chain_open(inout s: State, key: u64, id: u64, surface: u64) -> u64 can(Alloc) {
+    let i = s.live(key, id) ?? return 0;
+    if s.windows.at[i].w.surface != surface || s.runtime.backend == 1 { return 0; }
+    let chain = s.mint();
+    if chain == 0 { return 0; }
+    try s.chains.push(Timeline { key: chain, id: id, ..default }) else |e| return 0;
+    return chain;
+}
+
+pub fn status(s: State, chain: u64, receipt: u64) -> i32 {
+    let i = s.chain(chain) ?? return -1000001004;
+    let c = s.chains.at[i];
+    if c.rejected || c.retiring || c.last == 0 { return -1000001004; }
+    return if receipt <= c.done { 0i32 } else { 1i32 };
+}
+
+pub fn signal(inout s: State, key: u64, chain: u64, value: u64) -> bool {
+    if !s.owns(key) { return false; }
+    let i = s.chain(chain) ?? return false;
+    if s.chains.at[i].signalled >= value { return false; }
+    s.chains.at[i].signalled = value;
+    return true;
+}
+
+pub fn clip(s: State, b: NsaRect, width: u32, height: u32) -> NsaRect {
+    return clipped(b, width, height);
+}
+
+fn clipped(b: NsaRect, width: u32, height: u32) -> NsaRect {
+    let x = max(0i32, b.x);
+    let y = max(0i32, b.y);
+    let r = min(width as i64, b.x as i64 + b.width as i64);
+    let d = min(height as i64, b.y as i64 + b.height as i64);
+    if r <= x as i64 || d <= y as i64 { return NsaRect { ..default }; }
+    return NsaRect { x: x, y: y, width: (r - x as i64) as u32, height: (d - y as i64) as u32 };
+}
+
+fn unite(a: NsaRect, b: NsaRect) -> NsaRect {
+    if !a.valid() { return b; } if !b.valid() { return a; }
+    let x = min(a.x, b.x);
+    let y = min(a.y, b.y);
+    let r = max(a.x as u64 + a.width as u64, b.x as u64 + b.width as u64);
+    let d = max(a.y as u64 + a.height as u64, b.y as u64 + b.height as u64);
+    return NsaRect { x: x, y: y, width: (r - x as u64) as u32, height: (d - y as u64) as u32 };
+}
+
+fn locate(s: State, token: u64) -> Option[usize] {
+    for i in 0usize..s.frames.len() { if s.frames.at[i].f.token == token { return Some(i); } }
+    return None;
+}
+
+// Each region is x, y, width, height, layer. Zero regions means full damage.
+// A slot names the producer's image lease and remains busy through fence retirement.
+pub fn publish(
+    inout s: State, key: u64, id: u64, surface: u64, chain: u64, receipt: u64, slot: u64,
+    wait_value: u64, mailbox: bool, configure: u64, image: NsaRect, regions: Slice[u64]
+) -> u64 can(Alloc) {
+    let i = s.live(key, id) ?? return 0;
+    let w = s.windows.at[i].w;
+    if surface != w.surface || slot == 0 || !image.valid() || regions.len() % 5 != 0 || configure != w.configure || (configure != 0 && configure != w.applied) {
+        return 0;
+    }
+    if configure != 0 && (image.width != w.request.width || image.height != w.request.height) {
+        return 0;
+    }
+    if chain == 0 {
+        if receipt != 0 || mailbox || wait_value != 0 || !regions.is_empty() { return 0; }
+    } else {
+        let j = s.chain(chain) ?? return 0;
+        let c = s.chains.at[j];
+        if c.id != id || c.retiring || c.rejected || c.last >= receipt { return 0; }
+    }
+    let index = s.slot(slot) ?? return 0;
+    let backing = s.slots.at[index];
+    if backing.id != id || backing.chain != chain || backing.writer != 0 || backing.busy != 0 {
+        return 0;
+    }
+    let n = regions.len() / 5;
+    var area = NsaRect { ..default };
+    var count = 0u32;
+    if n <= 64 {
+        for j in 0usize..n {
+            let k = j * 5;
+            if regions[k + 4] != 0 || regions[k + 2] > u32.MAX as u64 || regions[k + 3] > u32.MAX as u64 {
+                return 0;
+            }
+            let r = NsaRect { x: regions[k] as i32, y: regions[k + 1] as i32, width: regions[k + 2] as u32, height: regions[k + 3] as u32 };
+            area = unite(area, clipped(r, image.width, image.height));
+        }
+        count = n as u32;
+    }
+    let size = s.frames.len();
+    var displace = false;
+    if size > 0 {
+        let tail = s.frames.at[size - 1].f;
+        displace = tail.phase == 0 && tail.sequence == 0 && tail.id == id && tail.chain == chain && (chain == 0 ||
+            (tail.mailbox && mailbox));
+        if !s.edits.is_empty() && s.edits.at[s.edits.len() - 1].token > tail.token {
+            displace = false;
+        }
+        if displace {
+            if count == 0 || tail.regions == 0 || count + tail.regions > 64 || tail.image.width != image.width || tail.image.height != image.height {
+                count = 0;
+            }
+            else {
+                if !tail.clipped_empty { area = unite(tail.damage, area); }
+                count += tail.regions;
+            }
+        }
+    }
+    let clipped_empty = !area.valid();
+    if count == 0 || clipped_empty {
+        area = NsaRect { width: image.width, height: image.height, ..default };
+    }
+    let token = s.mint();
+    if token == 0 { return 0; }
+    let f = NsaFrame { token: token, id: id, surface: surface, slot: slot, chain: chain, receipt: receipt, wait_value: wait_value,
+        mailbox: mailbox, configure: configure, image: image, damage: area, regions: count, clipped_empty: clipped_empty, fence_done: chain == 0, ..default };
+    try s.frames.push_or_dispose(RetainedFrame.new(f)) else |e| return 0;
+    s.slots.at[index].busy = token;
+    if displace { s.frames.at[size - 1].f.phase = 3; }
+    if let Some(j) = s.chain(chain) { s.chains.at[j].last = receipt; }
+    return token;
+}
+
+pub fn frame(s: State, token: u64) -> NsaFrame {
+    let j = locate(s, token) ?? return no_frame();
+    return s.frames.at[j].f;
+}
+
+fn blocked(s: State, i: usize, f: NsaFrame) -> bool {
+    for j in 0usize..i {
+        let a = s.frames.at[j].f;
+        if a.id == f.id && a.phase < 3 { return true; }
+    }
+    for j in 0usize..s.edits.len() {
+        let e = s.edits.at[j].token;
+        if e < f.token && s.edits.at[j].id == f.id { return true; }
+    }
+    return false;
+}
+
+fn ack(inout s: State, f: NsaFrame) {
+    if let Some(j) = s.chain(f.chain) {
+        let c = inout s.chains.at[j];
+        if !c.rejected && !c.retiring { c.done = max(c.done, f.receipt); }
+    }
+}
+
+// Phases 0 queued, 1 reserved, 2 adopted, 3 complete or skipped.
+// An unavailable output or semaphore stalls just the head for this window.
+pub fn take(inout s: State, key: u64, now: u64, blocked_outputs: Slice[u64]) -> NsaFrame {
+    if !s.owns(key) || s.runtime.scanout == 3 { return no_frame(); }
+    for j in 0usize..s.frames.len() {
+        var f = s.frames.at[j].f;
+        if f.phase != 0 || blocked(s, j, f) { continue; }
+        let i = s.index(f.id) ?? continue;
+        let w = s.windows.at[i].w;
+        var drop_frame = w.closed || s.runtime.stopping || w.hidden || f.configure != w.configure ||
+        (f.chain == 0 && (w.chain != 0 || w.parent != 0));
+        var screen = w.screen;
+        if w.parent != 0 {
+            if let Some(p) = s.index(w.parent) {
+                let parent = s.windows.at[p].w;
+                screen = parent.screen;
+                if !parent.mapped { drop_frame = true; }
+            } else { drop_frame = true; }
+        }
+        if let Some(k) = s.chain(f.chain) {
+            let c = s.chains.at[k];
+            if c.retiring || c.rejected { drop_frame = true; }
+            if !drop_frame && c.signalled < f.wait_value { continue; }
+        }
+        if drop_frame {
+            f.phase = 3;
+            s.frames.at[j].f = f;
+            ack(inout s, f);
+            return f;
+        }
+        if f.mailbox {
+            var busy = false;
+            for output in blocked_outputs { if output == screen as u64 { busy = true; } }
+            if busy { continue; }
+        }
+
+        if f.sequence == 0 {
+            f.paced = !w.minimized && w.workspace == s.shell.workspace;
+            if f.paced && now < w.input_ns { continue; }
+            let sequence = s.mint();
+            if sequence == 0 { return no_frame(); }
+            f.sequence = sequence;
+            if f.paced {
+                f.due = max(w.due, now);
+                f.input_ns = w.input_ns;
+                s.windows.at[i].w.input_ns = 0;
+            }
+            if f.chain == 0 { f.receipt = sequence; }
+            s.frames.at[j].f = f;
+        }
+        if now < f.due || now < f.input_ns { continue; }
+        f.phase = 1;
+        f.mailbox = false;
+        f.submitted = now;
+        s.frames.at[j].f = f;
+        return f;
+    }
+    return no_frame();
+}
+
+// Busy preserves the exact sequence and image. A hard failure poisons only its chain.
+pub fn commit(inout s: State, key: u64, token: u64, result: i32) -> bool can(Alloc) {
+    if !s.owns(key) { return false; }
+    let j = locate(s, token) ?? return false;
+    let f = s.frames.at[j].f;
+    if f.phase != 1 { return false; }
+    let i = s.index(f.id) ?? return false;
+    let w = s.windows.at[i].w;
+    var cancelled = w.closed || s.runtime.stopping || w.configure != f.configure || w.hidden;
+    if w.parent != 0 {
+        if let Some(parent) = s.index(w.parent) {
+            if !s.windows.at[parent].w.mapped { cancelled = true; }
+        } else { cancelled = true; }
+    }
+    if let Some(k) = s.chain(f.chain) {
+        if s.chains.at[k].retiring || s.chains.at[k].rejected { cancelled = true; }
+        if result < 0 { s.chains.at[k].rejected = true; }
+    }
+    if cancelled || result < 0 || result == 2 {
+        s.frames.at[j].f.phase = 3;
+        ack(inout s, f);
+        return true;
+    }
+    if result == 1 { s.frames.at[j].f.phase = 0; return true; }
+    if result != 0 { return false; }
+    let raise = !w.mapped && w.parent == 0 && !w.minimized && w.workspace == s.shell.workspace;
+    if raise && !prepare(inout s) { return false; }
+    var updated = w;
+    updated.chain = f.chain;
+    updated.mapped = true;
+    if f.configure != 0 { updated.configure = 0; }
+    if w.parent == 0 && !w.fullscreen {
+        if f.configure != 0 {
+            updated.bounds = w.request;
+            if f.chain == 0 { s.windows.at[i].last_paint = f.image; }
+        }
+        else if f.chain == 0 {
+            if !f.image.same(s.windows.at[i].last_paint) {
+                updated.bounds = f.image;
+                s.windows.at[i].last_paint = f.image;
+            }
+        } else {
+            updated.bounds.width = f.image.width;
+            updated.bounds.height = f.image.height;
+        }
+        updated.windowed = updated.bounds;
+    }
+    if raise { updated.raised = f.sequence; }
+    s.windows.at[i].w = updated;
+    s.frames.at[j].f.phase = 2;
+    if !w.mapped || !updated.bounds.same(w.bounds) {
+        s.shell.revision = saturating_add(s.shell.revision, 1);
+    }
+    if raise { transition(inout s, w.id); }
+    return true;
+}
+
+pub fn complete(inout s: State, key: u64, chain: u64, receipt: u64, displayed: bool, now: u64) -> bool {
+    if !s.owns(key) || receipt == 0 { return false; }
+    for j in 0usize..s.frames.len() {
+        let f = s.frames.at[j].f;
+        if f.phase != 2 || f.chain != chain || f.receipt != receipt || now < f.submitted {
+            continue;
+        }
+        let i = s.index(f.id) ?? return false;
+        var w = s.windows.at[i].w;
+        if f.paced { w.due = saturating_add(now, w.period - ((now - f.due) % w.period)); }
+        if displayed {
+            w.presented = saturating_add(w.presented, 1);
+            w.body_epoch = f.sequence;
+            if f.input_ns != 0 {
+                w.sampled = saturating_add(w.sampled, 1);
+                w.latency = now - f.input_ns;
+            }
+        }
+        s.windows.at[i].w = w;
+        s.frames.at[j].f.phase = 3;
+        ack(inout s, f);
+        return true;
+    }
+    return false;
+}
+
+pub fn pending_release(s: State, key: u64, after: u64) -> NsaFrame {
+    if s.owns(key) {
+        for j in 0usize..s.frames.len() {
+            let f = s.frames.at[j].f;
+            if f.token > after && f.phase == 3 && !f.released { return f; }
+        }
+    }
+    return no_frame();
+}
+
+// Presentation release and the device fence may arrive in either order.
+pub fn retire_frame(inout s: State, key: u64, token: u64, release: bool, fence: bool) -> bool {
+    if !s.owns(key) || (!release && !fence) { return false; }
+    let j = locate(s, token) ?? return false;
+    var f = s.frames.at[j].f;
+    if !s.frames.at[j].authenticated(token) { return false; }
+    if (release && (f.phase != 3 || f.released)) || (fence && f.fence_done) { return false; }
+    f.released = f.released || release;
+    f.fence_done = f.fence_done || fence;
+    if f.released && f.fence_done {
+        let slot = s.slot(f.slot) ?? return false;
+        if s.slots.at[slot].busy != token { return false; }
+        s.slots.at[slot].busy = 0;
+        if let Some(item) = s.frames.remove(j) { (move item).dispose(); }
+    } else {
+        s.frames.at[j].f = f;
+    }
+    return true;
+}
+
+pub fn chain_retire(inout s: State, key: u64, id: u64, chain: u64) -> bool {
+    if !s.owns(key) { return false; }
+    let i = s.chain(chain) ?? return false;
+    if s.chains.at[i].id != id || s.chains.at[i].retiring { return false; }
+    s.chains.at[i].retiring = true;
+    for j in 0usize..s.frames.len() {
+        let f = inout s.frames.at[j].f;
+        if f.chain == chain && f.phase == 0 { f.phase = 3; }
+    }
+    return true;
+}
+
+pub fn chain_finish(inout s: State, key: u64, id: u64, chain: u64, snapshot_ok: bool) -> bool {
+    if !s.owns(key) { return false; }
+    let i = s.chain(chain) ?? return false;
+    if s.chains.at[i].id != id || !s.chains.at[i].retiring { return false; }
+    let j = s.index(id) ?? return false;
+    for slot in s.slots.as_slice() { if slot.chain == chain { return false; } }
+    if s.windows.at[j].w.chain == chain {
+        if !snapshot_ok && !s.windows.at[j].w.closed { return false; }
+        s.windows.at[j].w.chain = 0;
+    }
+
+    let _ = s.chains.swap_remove(i);
+    return true;
+}
+
+// The producer is an opaque backing identity. Only its minted handle can enter a frame.
+// Writers may finish during shutdown but may never start after admission closes.
+pub fn slot_create(
+    inout s: State, key: u64, id: u64, surface: u64, chain: u64, producer: u64, writer: u64
+) -> u64 can(Alloc) {
+    let i = s.live(key, id) ?? return 0;
+    if producer == 0 || s.windows.at[i].w.surface != surface { return 0; }
+    if chain != 0 {
+        let j = s.chain(chain) ?? return 0;
+        let c = s.chains.at[j];
+        if c.id != id || c.retiring || c.rejected { return 0; }
+    }
+    for slot in s.slots.as_slice() {
+        if slot.chain == chain && slot.producer == producer { return 0; }
+    }
+    let handle = s.mint();
+    if handle == 0 { return 0; }
+    try s.slots.push(Slot { id: id, chain: chain, handle: handle, producer: producer, writer: writer, ..default }) else |e| return 0;
+    return handle;
+}
+
+pub fn slot_writer(inout s: State, key: u64, handle: u64, writer: u64, begin: bool) -> bool {
+    if writer == 0 || !s.owns(key) { return false; }
+    let i = s.slot(handle) ?? return false;
+    let slot = s.slots.at[i];
+    if begin {
+        if slot.busy != 0 || slot.writer != 0 || s.live(key, slot.id) == None { return false; }
+        if let Some(j) = s.chain(slot.chain) {
+            let c = s.chains.at[j];
+            if c.rejected || c.retiring { return false; }
+        }
+        s.slots.at[i].writer = writer;
+    } else {
+        if slot.writer != writer { return false; }
+        s.slots.at[i].writer = 0;
+    }
+    return true;
+}
+
+pub fn slot_destroy(inout s: State, key: u64, id: u64, handle: u64) -> u64 {
+    if !s.owns(key) { return 0; }
+    let i = s.slot(handle) ?? return 0;
+    let slot = s.slots.at[i];
+    if slot.id != id || slot.busy != 0 || slot.writer != 0 { return 0; }
+    let _ = s.slots.swap_remove(i);
+    return slot.producer;
+}

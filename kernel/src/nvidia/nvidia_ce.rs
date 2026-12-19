@@ -100,6 +100,7 @@ pub fn scrub_physical(class_engine:u32,subchannel:u32,destination:u64,bytes:u64)
 
 /// Release all earlier copies on a selected subchannel without performing an
 /// extra data transfer. SYS flush makes the one-word fence visible to the CPU.
+#[allow(dead_code)]
 pub fn release(class_engine:u32,subchannel:u32,address:u64,value:u32)->Result<[u32;8],Error> {
     if class_engine&65535!=0xc7b5 || class_engine>>16>=31 || subchannel>7 {return Err(Error::Class);}
     if address==0 || address&3!=0 || address.checked_add(4).is_none_or(|end|end>1<<49) {return Err(Error::Address);}

@@ -1,0 +1,197 @@
+import geometry.{ Rect, low, rect };
+import launch.{ Bytes };
+import regions.{ visible, write_rects };
+import state.{ Desktop, Surface };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq, slice_sub };
+
+@repr(C)
+pub struct Slot { pub last: u64 = 0, pub frame: u64 = 0, pub ready: bool = false, pub closed: bool = false }
+
+@repr(C)
+pub struct Handoff { pub slot: Slot, pub sequence: u64 = 0, pub frame: u64 = 0, pub returned: bool = false, pub accepted: bool = false }
+// Submit, take, close. Caller releases returned frames after leaving its lock.
+pub fn handoff(slot: Slot, op: u32, sequence: u64, frame: u64) -> Handoff {
+    if op > 2 || (op == 0 && (slot.closed || sequence <= slot.last)) {
+        return Handoff { slot: slot, sequence: sequence, frame: frame, returned: true, ..default };
+    }
+    let next = if op == 0 { Slot { last: sequence, frame: frame, ready: true, ..default } }
+    else { Slot { last: slot.last, closed: op == 2 || slot.closed, ..default } };
+    return Handoff { slot: next, sequence: slot.last, frame: slot.frame, returned: slot.ready, accepted: true };
+}
+
+@repr(C)
+pub struct Proof { pub source: u64 = 0, pub output: u64 = 0, pub samples: u32 = 0, pub nonuniform: bool = false }
+pub fn valid(s: Surface, bytes: Slice[u8]) -> bool {
+    if s.gpu || s.width == 0 || s.height == 0 { return false; }
+    let row = (s.width as usize) * 4;
+    return s.stride >= row && bytes.len() >= row && (s.height as usize) - 1 <= (bytes.len() - row) / s.stride;
+}
+
+fn rgb(s: Surface, bytes: Slice[u8], x: u32, y: u32, opaque: bool) -> Option[u32] {
+    if x >= s.width || y >= s.height { return None; }
+    let i = (y as usize) * s.stride + (x as usize) * 4;
+    if opaque && bytes[i + 3] != 255 { return None; }
+    let a = bytes[i] as u32;
+    let b = (bytes[i + 1] as u32) << 8;
+    let c = bytes[i + 2] as u32;
+    if s.bgra { return Some(c | b | (a << 16)); }
+    return Some(a | b | (c << 16));
+}
+
+fn hash(seed: u64, value: u32, n: usize) -> u64 {
+    var h = seed;
+    var v = value;
+    for i in 0usize..n {
+        h = (h ^ ((v & 255) as u64)) *% 0x100000001b3;
+        v = v >> 8;
+    }
+    return h;
+}
+
+fn sample(seed: u64, x: u32, y: u32, p: u32) -> u64 { return hash(hash(hash(seed, x, 4), y, 4), p, 3); }
+
+pub fn attest(d: Desktop, id: u64, token: u64, src: Bytes, frame: Surface, dst: Bytes) -> Proof can(Alloc) {
+    let bad = Proof { ..default };
+    var image = d.p.shell;
+    var body = d.p.screen;
+    if id != 0 {
+        let i = d.index(id) ?? return bad;
+        let w = d.windows.at[i].w;
+        image = w.image;
+        body = w.body(d.title());
+    }
+    if token == 0 || token != image.token { return bad; }
+    let a = src.get() ?? return bad;
+    let b = dst.get() ?? return bad;
+    if !valid(image, a) || !valid(frame, b) { return bad; }
+    var parts = Vec::[Rect].new();
+    defer (move parts).dispose();
+    if !visible(d, id, true, inout parts) || parts.is_empty() || parts.len() > ((u32.MAX / 64) as usize) { return bad; }
+    var proof = Proof { source: 0xcbf29ce484222325, output: 0xcbf29ce484222325, ..default };
+    var first = 0u32;
+    for i in 0usize..parts.len() {
+        let r = parts.at[i];
+        if r.x < body.x || r.y < body.y { return bad; }
+        for sy in 0u64..8u64 {
+            for sx in 0u64..8u64 {
+                let x = checked_add(r.x as u32, (sx * (r.width as u64) / 8) as u32) ?? return bad;
+                let y = checked_add(r.y as u32, (sy * (r.height as u64) / 8) as u32) ?? return bad;
+                let p = rgb(image, a, x - (body.x as u32), y - (body.y as u32), true) ?? return bad;
+                let q = rgb(frame, b, x, y, false) ?? return bad;
+                if proof.samples == 0 { first = p; } else if first != p { proof.nonuniform = true; }
+                proof.source = sample(proof.source, x, y, p);
+                proof.output = sample(proof.output, x, y, q);
+                proof.samples += 1;
+            }
+        }
+    }
+    return proof;
+}
+
+fn changed(old: Surface, a: Slice[u8], image: Surface, b: Slice[u8], tile: Rect) -> bool {
+    let x = (tile.x as usize) * 4;
+    let width = (tile.width as usize) * 4;
+    for row in 0usize..(tile.height as usize) {
+        let y = (tile.y as usize) + row;
+        let i = y * old.stride + x;
+        let j = y * image.stride + x;
+        if !slice_eq(slice_sub(a, i, i + width), slice_sub(b, j, j + width)) { return true; }
+    }
+    return false;
+}
+
+// Adjacent changed tiles form horizontal runs. Match each run against the
+// preceding row only. Extending an earlier run preserves first-pixel order.
+pub fn cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes, out: *mut Rect, n: usize) -> usize can(Alloc) {
+    let b = current.get() ?? return usize.MAX;
+    if !valid(image, b) { return usize.MAX; }
+    if old.token == 0 || old.gpu || old.width != image.width || old.height != image.height || old.bgra != image.bgra {
+        let all = [rect(0, 0, image.width, image.height)];
+        return write_rects(all[..], out, n);
+    }
+    let a = previous.get() ?? return usize.MAX;
+    if !valid(old, a) { return usize.MAX; }
+    if old.stride == image.stride && previous.ptr == current.ptr { return 0; }
+    var runs = Vec::[Rect].new();
+    defer (move runs).dispose();
+    var last = Vec::[usize].new();
+    defer (move last).dispose();
+    var next = Vec::[usize].new();
+    defer (move next).dispose();
+    var y = 0u32;
+    while y < image.height {
+        let height = low(32, image.height - y);
+        var x = 0u32;
+        var start = u32.MAX;
+        var j = 0usize;
+        while x < image.width {
+            let width = low(32, image.width - x);
+            let dirty = changed(old, a, image, b, rect(x as i32, y as i32, width, height));
+            if dirty && start == u32.MAX { start = x; }
+            if start != u32.MAX && (!dirty || x + width == image.width) {
+                let end = if dirty { x + width } else { x };
+                while j < last.len() && runs.at[last.at[j]].x < (start as i32) { j += 1; }
+                var index = runs.len();
+                if j < last.len() && runs.at[last.at[j]].x == start as i32 && runs.at[last.at[j]].width == end - start {
+                    index = last.at[j];
+                    runs.at[index].height += height;
+                } else {
+                    try runs.push(rect(start as i32, y as i32, end - start, height)) else |e| return usize.MAX;
+                }
+                try next.push(index) else |e| return usize.MAX;
+                start = u32.MAX;
+            }
+            x += width;
+        }
+        last.clear();
+        try last.extend_from_slice(next.as_slice()) else |e| return usize.MAX;
+        next.clear();
+        y += height;
+    }
+    return write_rects(runs.as_slice(), out, n);
+}
+
+// The caller owns both allocations. Transfer only active pixels, preserving
+// the image format, geometry and stride while leaving damage untouched.
+pub fn snapshot(inout d: Desktop, id: u64, token: u64, next: u64, src: Bytes, dst: *mut u8, n: usize) -> usize {
+    let i = d.index(id) ?? return usize.MAX;
+    let s = d.windows.at[i].w.image;
+    if s.token == 0 || s.gpu { return 0; }
+    let need = checked_mul(s.height as usize, s.stride) ?? return usize.MAX;
+    if (dst as usize) == 0 || n < need { return need; }
+    let a = src.get() ?? return usize.MAX;
+    let address = dst as usize;
+    if token != s.token || next == 0 || next == token || !valid(s, a) || address > usize.MAX - need { return usize.MAX; }
+    if address < (src.ptr as usize) + src.len && (src.ptr as usize) < address + need { return usize.MAX; }
+    for y in 0usize..(s.height as usize) {
+        let start = y * s.stride;
+        for x in 0usize..((s.width as usize) * 4) { trust(RawPtr) { *((address + start + x) as *mut u8) = a[start + x]; } }
+    }
+    d.windows.at[i].w.image.token = next;
+    return need;
+}
+
+pub fn outside(d: Desktop, frame: Rect, b: Rect, out: *mut Rect, n: usize) -> usize {
+    let screen = d.p.screen;
+    if frame.width < screen.width || frame.height < screen.height || !screen.covers(b) { return usize.MAX; }
+    let right = b.right() as u32;
+    let bottom = b.bottom() as u32;
+    let parts = [rect(0, 0, screen.width, b.y as u32), rect(0, b.y, b.x as u32, b.height),
+        rect(right as i32, b.y, screen.width - right, b.height), rect(0, bottom as i32, screen.width, screen.height - bottom)];
+    return write_rects(parts[..], out, n);
+}
+
+pub fn cursor(x: u32, y: u32) -> u32 {
+    if y >= 24 || x >= 16 { return 0; }
+    let rows = ["X", "XX", "XOX", "XOOX", "XOOOX", "XOOOOX", "XOOOOOX", "XOOOOOOX",
+        "XOOOOOOOX", "XOOOOOOOOX", "XOOOOOOOOOX", "XOOOOOOOOOOX", "XOOOOOOOOOOOX",
+        "XOOOOOOOOOOOOX", "XOOOOXXXXXXXXXX", "XOOOXOOX", "XOOX XOOX", "XOX  XOOX",
+        "XX    XOOX", "X     XOOX", "       XOOX", "       XOOX", "        XX", ""];
+    let row = rows[y as usize];
+    if (x as usize) >= row.len() { return 0; }
+    let c = row[x as usize];
+    if c == 88 { return 0xff000000; }
+    if c == 79 { return u32.MAX; }
+    return 0;
+}

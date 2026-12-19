@@ -11,7 +11,7 @@ COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "kee
 POWER_PROFILES = {"power-saver": 0, "balanced": 1, "performance": 2}
 
 
-APPLICATIONS = {"derpbird": 1, "ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4, "win64": 5, "linux-vm": 6, "ext4-stress": 7, "linux": 8}
+APPLICATIONS = {"derpbird": 1, "ladybird": 1, "derp": 2, "camera": 4, "win64": 5, "linux-vm": 6, "ext4-stress": 7, "linux": 8}
 
 
 # USB HID keyboard page, unshifted US labels.
@@ -64,7 +64,7 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         if command == "launch":
             if arguments:
                 browser_url = APPLICATIONS.get(application) == APPLICATIONS["derpbird"] and len(arguments) == 1 and arguments[0].startswith("https://")
-                if (application not in ("vkquake", "win64", "linux-vm", "linux") and not browser_url) or len(arguments) > 29 or any("\0" in arg for arg in arguments):
+                if (application not in ("win64", "linux-vm", "linux") and not browser_url) or len(arguments) > 29 or any("\0" in arg for arg in arguments):
                     raise ValueError("invalid launch arguments")
                 argv = b"".join(arg.encode() + b"\0" for arg in arguments)
                 if len(argv) > 4096:

@@ -1,0 +1,128 @@
+import std.core.text.{ is_valid_utf8 };
+import buffers.{ LevmBuffer, copy, put };
+import uapi.{ LinuxStat, LinuxStatx, LinuxStatxTimestamp, LinuxUtsname, S_IFREG, S_IFDIR, S_IFLNK, S_IFCHR, STATX_BASIC_STATS,
+    O_ACCMODE, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC,
+    EINVAL, ENOENT, EACCES, ENOMEM, EMFILE, EBUSY, EINTR, ETIMEDOUT, EAGAIN, ENOTDIR, EISDIR, EROFS, EEXIST,
+    ESPIPE, ENOTTY, ENAMETOOLONG, EOVERFLOW, EIO, ENOSYS, EBADF, ENOSPC, ENOTEMPTY, ELOOP };
+
+// Native Error declaration order, starting at Invalid = 0.
+pub fn errno(code: u32) -> i64 {
+    let errors = [EINVAL, ENOENT, EACCES, EACCES, ENOMEM, EMFILE, EBUSY, EINTR, ETIMEDOUT, EAGAIN, ENOTDIR, EISDIR, EROFS, EEXIST,
+        ESPIPE, ENOTTY, ENAMETOOLONG, EOVERFLOW, EIO, ENOSYS, EBADF, ENOSPC, ENOTEMPTY, ELOOP, ELOOP];
+    if code >= 25 { return EINVAL; }
+    return errors[code as usize];
+}
+
+@repr(C)
+pub struct LevmOpen {
+    pub access: u32, pub permissions: u32, pub status: u32, pub create: bool, pub exclusive: bool,
+    pub truncate: bool, pub directory: bool, pub follow: bool, pub cloexec: bool,
+}
+pub fn options(flags: u32, mode: u32, mask: u32) -> LevmOpen {
+    let acc = flags & O_ACCMODE;
+    let access = if acc == O_WRONLY || acc == O_RDWR { acc } else { 0u32 };
+    var perms = mode & (~mask) & 0x1ff;
+    if (flags & O_CREAT) == 0 || access != O_WRONLY { perms |= 0x100; }
+    if access != 0 { perms |= 0x80; }
+    return LevmOpen { access: access, permissions: perms, status: flags & (~O_CLOEXEC), create: (flags & O_CREAT) != 0,
+        exclusive: (flags & O_EXCL) != 0, truncate: (flags & O_TRUNC) != 0, directory: (flags & O_DIRECTORY) != 0,
+        follow: (flags & O_NOFOLLOW) == 0, cloexec: (flags & O_CLOEXEC) != 0 };
+}
+
+// kind follows native FileKind. Without stored metadata mode is an effective RWX triple.
+@repr(C)
+pub struct LevmMeta {
+    pub storage: u64, pub object: u64, pub links: u64, pub length: u64, pub sectors: u64,
+    pub kind: u32, pub mode: u32, pub owner: u32, pub group: u32, pub stored: bool,
+    pub accessed: LinuxStatxTimestamp, pub modified: LinuxStatxTimestamp, pub changed: LinuxStatxTimestamp,
+}
+pub fn stat(m: LevmMeta) -> LinuxStat {
+    let ty = match m.kind { 0 => S_IFREG, 1 => S_IFDIR, 4 => S_IFLNK, _ => S_IFCHR };
+    var perms = m.mode & 0xfff;
+    if !m.stored {
+        perms = (m.mode & 7) * 73;
+        if ty == S_IFDIR { perms |= 73; }
+    }
+    let blocks = if m.stored { m.sectors } else { m.length / 512 + (if m.length % 512 != 0 { 1u64 } else { 0u64 }) };
+    return LinuxStat { st_dev: max(m.storage, 1u64), st_ino: max(m.object, 1u64), st_nlink: max(m.links, 1u64), st_mode: ty | perms,
+        st_uid: if m.stored && m.owner != 0 { m.owner } else { 1000u32 }, st_gid: if m.stored && m.group != 0 { m.group } else { 1000u32 },
+        __pad0: 0, st_rdev: 0, st_size: m.length as i64, st_blksize: 4096, st_blocks: blocks as i64,
+        st_atime: m.accessed.tv_sec, st_atime_nsec: m.accessed.tv_nsec as i64,
+        st_mtime: m.modified.tv_sec, st_mtime_nsec: m.modified.tv_nsec as i64,
+        st_ctime: m.changed.tv_sec, st_ctime_nsec: m.changed.tv_nsec as i64, __unused: [0i64; 3] };
+}
+fn stamp(sec: i64, ns: i64) -> LinuxStatxTimestamp { return LinuxStatxTimestamp { tv_sec: sec, tv_nsec: ns as u32, __reserved: 0 }; }
+pub fn statx(st: LinuxStat) -> LinuxStatx {
+    let c = stamp(st.st_ctime, st.st_ctime_nsec);
+    return LinuxStatx { stx_mask: STATX_BASIC_STATS, stx_blksize: st.st_blksize as u32, stx_attributes: 0, stx_nlink: st.st_nlink as u32,
+        stx_uid: st.st_uid, stx_gid: st.st_gid, stx_mode: st.st_mode as u16, __spare0: [0u16; 1], stx_ino: st.st_ino,
+        stx_size: max(0i64, st.st_size) as u64, stx_blocks: max(0i64, st.st_blocks) as u64, stx_attributes_mask: 0,
+        stx_atime: stamp(st.st_atime, st.st_atime_nsec), stx_btime: c, stx_ctime: c, stx_mtime: stamp(st.st_mtime, st.st_mtime_nsec),
+        stx_rdev_major: 0, stx_rdev_minor: 0, stx_dev_major: 0, stx_dev_minor: st.st_dev as u32, stx_mnt_id: 1,
+        stx_dio_mem_align: 0, stx_dio_offset_align: 0, __spare3: [0u64; 12] };
+}
+fn field(s: Slice[u8]) -> [u8; 65] {
+    var buf = [0u8; 65];
+    for i in 0usize..min(s.len(), 64usize) { buf[i] = s[i]; }
+    return buf;
+}
+pub fn uname() -> LinuxUtsname {
+    return LinuxUtsname { sysname: field("Linux"), nodename: field("aluminos"), release: field("6.12.0-aluminos"),
+        version: field("#1 SMP PREEMPT_DYNAMIC AluminOS"), machine: field("x86_64"), domainname: field("(none)") };
+}
+pub fn dirent(inout out: LevmBuffer, ino: u64, off: i64, ty: u8, name: Slice[u8]) -> Result[(), i64] {
+    let n = (name.len() + 27) & (~7usize);
+    ensure(n <= 65535, EOVERFLOW);
+    var dst = try out.space(n);
+    put(inout dst, 0, ino);
+    put(inout dst, 8, off as u64);
+    dst[16] = n as u8;
+    dst[17] = (n >> 8) as u8;
+    dst[18] = ty;
+    copy(inout dst, 19, name);
+    for i in (19usize + name.len())..n { dst[i] = 0; }
+    return Ok(());
+}
+@repr(C)
+pub struct LevmQuestion { pub txid: u16, pub qtype: u16, pub qclass: u16, pub end: usize }
+fn be16(b: Slice[u8], i: usize) -> u16 { return ((b[i] as u16) << 8) | (b[i + 1] as u16); }
+pub fn question(b: Slice[u8], inout out: LevmBuffer) -> Result[LevmQuestion, i64] {
+    ensure(b.len() >= 12 && be16(b, 4) != 0, EINVAL);
+    var pos = 12usize;
+    while pos < b.len() {
+        let n = b[pos] as usize;
+        pos += 1;
+        if n == 0 { break; }
+        ensure(n < 64 && n <= b.len() - pos && is_valid_utf8(b[pos..pos + n]), EINVAL);
+        pos += n;
+    }
+    ensure(pos + 4 <= b.len() && pos > 13, EINVAL);
+    let q = LevmQuestion { txid: be16(b, 0), qtype: be16(b, pos), qclass: be16(b, pos + 2), end: pos + 4 };
+    var dst = try out.space(pos - 14);
+    var at = 12usize;
+    while at < pos - 1 {
+        let n = b[at] as usize;
+        if at != 12 { dst[at - 13] = '.'; }
+        copy(inout dst, at - 12, b[at + 1..at + 1 + n]);
+        at += 1 + n;
+    }
+    return Ok(q);
+}
+pub fn answer(b: Slice[u8], end: usize, ty: u16, ips: Slice[u8], nx: bool, inout out: LevmBuffer) -> Result[(), i64] {
+    out.len = 0;
+    if end < 12 || end > b.len() { return Ok(()); }
+    ensure(ips.len() % 4 == 0, EINVAL);
+    let n = if ty == 1 && !nx { min(ips.len() / 4, 8usize) } else { 0usize };
+    var dst = try out.space(end + n * 16);
+    copy(inout dst, 0, b[..end]);
+    dst[2] = 0x81;
+    dst[3] = if nx { 0x83u8 } else { 0x80u8 };
+    for i in 6usize..12usize { dst[i] = 0; }
+    dst[7] = n as u8;
+    let rr = [0xc0u8, 12u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 60u8, 0u8, 4u8];
+    for i in 0usize..n {
+        copy(inout dst, end + i * 16, rr[..]);
+        copy(inout dst, end + i * 16 + 12, ips[i * 4..i * 4 + 4]);
+    }
+    return Ok(());
+}

@@ -4,6 +4,7 @@ import argparse,json,pathlib,platform,subprocess,time
 if platform.node() != 'spark-acb5':
  raise RuntimeError('Linux page-load matrix runs only on spark-3')
 p=argparse.ArgumentParser();p.add_argument('--root',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--tls-fixture',type=pathlib.Path,required=True)
+p.add_argument('--fixture-server', type=pathlib.Path, required=True)
 p.add_argument('--page',choices=['all','speedometer','google'],default='all')
 p.add_argument('--trials',type=int,choices=range(1,11),default=10)
 a=p.parse_args()
@@ -12,7 +13,7 @@ fixture=out/'linux-fixture';fixture.mkdir()
 qmp=pathlib.Path('/home/crab/Projects/AluminOS-smp-evidence/qmp.py')
 state=json.loads(subprocess.check_output(['python3',str(qmp),'query-status']))
 assert state['status']=='paused',state
-argv=['python3',str(r/'toolchains/speedometer-2.0/server.py'),'/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0',str(a.tls_fixture.resolve()),str(fixture),'--blank-page']
+argv=['python3',str(a.fixture_server.resolve()),'/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0',str(a.tls_fixture.resolve()),str(fixture),'--blank-page']
 with (fixture/'server.log').open('w') as log:
  server=subprocess.Popen(argv,stdout=log,stderr=subprocess.STDOUT)
  (fixture/'process.json').write_text(json.dumps({'pid':server.pid,'argv':argv},indent=2)+'\n')

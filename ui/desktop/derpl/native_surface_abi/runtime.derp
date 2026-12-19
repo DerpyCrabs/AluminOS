@@ -1,0 +1,388 @@
+import state.{ State, NsaRuntime, NsaOutput, NsaRect, Claim, Screen, Ref, Refresh };
+import seat.{ prepare, transition };
+import std.core.storage.{ replace };
+
+pub fn runtime(s: State) -> NsaRuntime { return s.runtime; }
+pub fn services(inout s: State, key: u64, clock_ready: bool) -> bool {
+    if !clock_ready || key == 0 || s.runtime.services != 0 { return false; }
+    s.runtime.services = key;
+    return true;
+}
+
+pub fn console_enter(inout s: State) -> u64 {
+    if s.runtime.services == 0 || s.runtime.console != 0 { return 0; }
+    let token = s.mint();
+    s.runtime.console = token;
+    return token;
+}
+
+pub fn console_leave(inout s: State, token: u64) -> bool {
+    if token == 0 || token != s.runtime.console { return false; }
+    s.runtime.console = 0;
+    return true;
+}
+
+// Stages 0..2 are idle, entering and between events. Larger stamps are dispatch times.
+pub fn foreground(inout s: State, stage: u32, stamp: u64) -> u64 {
+    let before = s.runtime.foreground;
+    if stage == 1 || stage == 2 { s.runtime.foreground = stage as u64; }
+    else if stage == 3 { s.runtime.foreground = max(3u64, stamp); }
+    else if stage == 4 { s.runtime.foreground = u64.MAX; }
+    return before;
+}
+
+pub fn wait_end(inout s: State, previous: u64, elapsed: u64) -> bool {
+    if s.runtime.foreground != u64.MAX { return false; }
+    s.runtime.waited = s.runtime.waited +% elapsed;
+    s.runtime.foreground = if previous >= 3 { saturating_add(previous, elapsed) } else { previous };
+    return true;
+}
+
+pub fn dispatch_ms(s: State, now_ms: u64) -> u64 {
+    let t = s.runtime.foreground;
+    if t < 3 || t == u64.MAX { return 0; }
+    return saturating_sub(now_ms, t / 1000000);
+}
+
+pub fn display(inout s: State, index: usize, mode: NsaOutput) -> bool can(Alloc) {
+    if !mode.bounds.valid() || index > s.screens.len() || mode.workspace == 0 || mode.workspace > mode.count || mode.count > 255 || s.shell.layout == u64.MAX {
+        return false;
+    }
+    if index == s.screens.len() {
+        try s.screens.push(Screen { mode: mode, claim: Claim { ..default } }) else |e| return false;
+    } else {
+        if s.screens.at[index].claim.users != 0 || s.shell.refresh_request != 0 {
+            return false;
+        }
+        if s.screens.at[index].mode.id != mode.id {
+            var j = s.rates.len();
+            while j > 0 {
+                j -= 1;
+                if s.rates.at[j].screen == index { let _ = s.rates.remove(j); }
+            }
+        }
+        s.screens.at[index].mode = mode;
+        for i in 0usize..s.windows.len() {
+            let w = inout s.windows.at[i].w;
+            if w.screen != index { continue; }
+            w.period = mode.period();
+            if w.fullscreen { w.bounds = mode.bounds; }
+        }
+    }
+    s.shell.layout += 1;
+    s.shell.revision = saturating_add(s.shell.revision, 1);
+    return true;
+}
+
+pub fn output(s: State, index: usize) -> NsaOutput {
+    if index < s.screens.len() { return s.screens.at[index].mode; }
+    return NsaOutput { bounds: NsaRect { ..default }, workspace: 0, count: 0, ..default };
+}
+
+// A first ticket reserves installation. Win64 (5) and Linux (8) can share a desktop session.
+fn shared_desktop_app(application: u64) -> bool {
+    let app = application & 255;
+    return app == 5 || app == 8;
+}
+
+pub fn launch(inout s: State, ticket: u64, application: u32, source: u64, software: bool) -> u32 can(Alloc) {
+    if ticket == 0 || application == 0 || application > 255 || source > (u64.MAX >> 8) || s.runtime.shutdown || s.runtime.stopping || (software && !shared_desktop_app(application as u64)) {
+        return 0;
+    }
+    for t in s.tickets.as_slice() { if t == ticket { return 0; } }
+    let first = s.tickets.is_empty();
+    if first {
+        if s.runtime.provider != 0 || s.runtime.starting != 0 { return 0; }
+    } else if !shared_desktop_app(application as u64) || !shared_desktop_app(s.runtime.application) {
+        return 0;
+    }
+    try s.tickets.push(ticket) else |e| return 0;
+    if first { s.runtime.starting = (source << 8) | application as u64; return 1; }
+    return 2;
+}
+
+pub fn launch_cancel(inout s: State, ticket: u64) -> bool {
+    if s.runtime.starting == 0 || s.tickets.get_or(0, 0) != ticket || ticket == 0 {
+        return false;
+    }
+    let _ = s.tickets.pop();
+    s.runtime.starting = 0;
+    return true;
+}
+
+// Backends 1 software, 2 NVIDIA, 3 Intel.
+pub fn install(inout s: State, owner: u64, backend: u32, desktop: bool) -> u64 {
+    if owner == 0 || backend < 1 || backend > 3 || s.runtime.provider != 0 || s.runtime.shutdown || s.screens.is_empty() {
+        return 0;
+    }
+    if backend == 1 && (!desktop || (s.runtime.starting != 0 && !shared_desktop_app(s.runtime.starting))) {
+        return 0;
+    }
+    let key = s.mint();
+    if key == 0 { return 0; }
+    if !s.install(key) { return 0; }
+    s.runtime.owner = owner;
+    s.runtime.desktop = desktop;
+    s.runtime.backend = backend;
+    s.runtime.application = s.runtime.starting;
+    s.runtime.starting = 0;
+    return key;
+}
+
+pub fn gpu_acquire(inout s: State, key: u64) -> u64 {
+    if !s.admit(key) || s.runtime.backend != 2 || s.runtime.gpu != 0 { return 0; }
+    let lease = s.mint();
+    s.runtime.gpu = lease;
+    return lease;
+}
+
+pub fn gpu_release(inout s: State, key: u64, lease: u64) -> bool {
+    if !s.owns(key) || lease == 0 || lease != s.runtime.gpu { return false; }
+    s.runtime.gpu = 0;
+    return true;
+}
+
+pub fn retain(inout s: State, key: u64, id: u64, surface: u64) -> u64 can(Alloc) {
+    let i = s.live(key, id) ?? return 0;
+    let w = s.windows.at[i].w;
+    if w.surface != surface || s.runtime.backend == 1 { return 0; }
+    let t = s.mint();
+    if t == 0 { return 0; }
+    try s.refs.push(Ref { token: t, id: id, screen: w.screen, ..default }) else |e| return 0;
+    return t;
+}
+
+pub fn release(inout s: State, key: u64, token: u64) -> bool {
+    if !s.owns(key) { return false; }
+    for i in 0usize..s.refs.len() {
+        let r = s.refs.at[i];
+        if r.token == token && !r.connection { let _ = s.refs.swap_remove(i); return true; }
+    }
+    return false;
+}
+
+pub fn connect(inout s: State, key: u64, id: u64, surface: u64, device: u64, aspect_fit: bool) -> u64 can(Alloc) {
+    let i = s.live(key, id) ?? return 0;
+    let w = s.windows.at[i].w;
+    if w.surface != surface || device == 0 || s.runtime.backend == 1 { return 0; }
+    let screen = s.screens.at[w.screen];
+    let c = screen.claim;
+    let b = screen.mode.bounds;
+    if !s.runtime.desktop && (w.bounds.width != b.width || w.bounds.height != b.height) {
+        return 0;
+    }
+    let exclusive = !s.runtime.desktop || ((w.fullscreen || w.scaled) && screen.mode.direct && aspect_fit);
+    if c.releasing || c.users == u64.MAX || (c.users > 0 && (exclusive != (c.window != 0) || (exclusive && (c.window != id || c.device != device)))) {
+        return 0;
+    }
+    let t = s.mint();
+    if t == 0 { return 0; }
+    try s.refs.push(Ref { token: t, id: id, screen: w.screen, connection: true, ..default }) else |e| return 0;
+    let claim = inout s.screens.at[w.screen].claim;
+    if exclusive { claim.window = id; claim.device = device; }
+    claim.users += 1;
+    return t;
+}
+
+// Failure leaves the connection pinned. Two requests the last-user callback.
+pub fn disconnect(inout s: State, key: u64, token: u64, ok: bool) -> u32 {
+    if !ok || !s.owns(key) { return 0; }
+    for i in 0usize..s.refs.len() {
+        let r = s.refs.at[i];
+        if r.token != token || !r.connection || r.disconnecting { continue; }
+        let c = inout s.screens.at[r.screen].claim;
+        if c.users == 1 { c.releasing = true; s.refs.at[i].disconnecting = true; return 2; }
+        c.users -= 1;
+        let _ = s.refs.swap_remove(i);
+        return 1;
+    }
+    return 0;
+}
+
+pub fn disconnected(inout s: State, key: u64, token: u64) -> bool {
+    if !s.owns(key) { return false; }
+    for i in 0usize..s.refs.len() {
+        let r = s.refs.at[i];
+        if r.token == token && r.disconnecting {
+            s.screens.at[r.screen].claim = Claim { ..default };
+            let _ = s.refs.swap_remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn scanout_request(inout s: State, key: u64, now: u64) -> u64 {
+    if !s.admit(key) || s.runtime.scanout == 3 { return 0; }
+    if s.runtime.scanout == 0 {
+        let generation = s.mint();
+        if generation == 0 { return 0; }
+        s.runtime.generation = generation;
+        s.runtime.scanout = 1;
+        s.runtime.deadline = saturating_add(now, 2000000000);
+    }
+    return s.runtime.generation;
+}
+
+pub fn scanout_resolve(inout s: State, generation: u64, grant: bool) -> bool {
+    if s.runtime.generation != generation || s.runtime.scanout != 1 || s.runtime.stopping {
+        return false;
+    }
+    s.runtime.scanout = if grant { 2u32 } else { 0u32 };
+    return true;
+}
+
+pub fn scanout_release(inout s: State, generation: u64) -> bool can(Alloc) {
+    if s.runtime.generation != generation { return false; }
+    if s.runtime.scanout == 1 { s.runtime.scanout = 0; return false; }
+    if s.runtime.scanout != 2 || !prepare(inout s) { return false; }
+    let id = s.shell.focus;
+    if id != 0 {
+        for i in 0usize..s.windows.len() {
+            let w = s.windows.at[i].w;
+            if w.id == id || w.parent == id { s.windows.at[i].w.mapped = false; }
+        }
+        transition(inout s, 0);
+    }
+    s.runtime.scanout = 3;
+    return true;
+}
+
+pub fn restored(inout s: State, generation: u64) -> bool {
+    if s.runtime.generation != generation || s.runtime.scanout != 3 { return false; }
+    s.runtime.scanout = 0;
+    return true;
+}
+
+pub fn flip(inout s: State, key: u64, accepted: bool) -> u64 {
+    if !accepted || !s.owns(key) || s.runtime.direct_frames == u64.MAX { return 0; }
+    s.runtime.direct_frames += 1;
+    return s.runtime.direct_frames;
+}
+
+pub fn stop_ticket(inout s: State, key: u64) -> u64 {
+    if !s.owns(key) { return 0; }
+    let ticket = s.tickets.pop() ?? return 0;
+    if s.tickets.is_empty() { let _ = stop(inout s, key, false); }
+    return ticket;
+}
+
+pub fn stop(inout s: State, key: u64, terminal: bool) -> bool {
+    if !s.owns(key) { return false; }
+    s.runtime.stopping = true;
+    s.runtime.shutdown = s.runtime.shutdown || terminal || !s.runtime.desktop;
+    if s.runtime.scanout == 1 { s.runtime.scanout = 0; }
+    return true;
+}
+
+pub fn can_detach(s: State, key: u64) -> bool {
+    return s.owns(key) && s.runtime.stopping && s.runtime.gpu == 0 && s.runtime.scanout == 0 && s.refs.is_empty() && s.tickets.is_empty()
+    && s.windows.is_empty() && s.chains.is_empty() && s.slots.is_empty() && s.frames.is_empty();
+}
+
+pub fn uninstall(inout s: State, key: u64, joined: bool, reclaimed: bool) -> bool {
+    if !joined || !reclaimed || !can_detach(s, key) { return false; }
+    s.detach();
+    return true;
+}
+
+pub fn teardown(inout s: State) -> bool can(Alloc) {
+    if s.runtime.provider != 0 || s.runtime.console != 0 || !s.tickets.is_empty() || !s.closes.is_empty() {
+        return false;
+    }
+    let last = s.last;
+    let old = replace(inout s, State.new(last));
+    (move old).dispose();
+    return true;
+}
+
+pub fn refresh_choices(inout s: State, screen: usize, values: Slice[u64]) -> bool can(Alloc) {
+    if screen >= s.screens.len() || s.shell.refresh_request != 0 { return false; }
+    for v in values { if v == 0 || v > u32.MAX as u64 { return false; } }
+    try s.rates.reserve(values.len()) else |err| return false;
+    var j = s.rates.len();
+    while j > 0 { j -= 1; if s.rates.at[j].screen == screen { let _ = s.rates.remove(j); } }
+    for v in values { let _ = s.rates.push(Refresh { screen: screen, rate: v as u32 }); }
+    return true;
+}
+
+pub fn refresh_option(s: State, screen: usize, index: usize) -> u32 {
+    var n = 0usize;
+    for r in s.rates.as_slice() {
+        if r.screen == screen { if n == index { return r.rate; } n += 1; }
+    }
+    return 0;
+}
+
+pub fn refresh_select(inout s: State, screen: usize, rate: u32) -> bool {
+    if s.shell.refresh_request != 0 || screen >= s.screens.len() || screen > u32.MAX as usize {
+        return false;
+    }
+    for r in s.rates.as_slice() {
+        if r.screen == screen && r.rate == rate {
+            if rate != s.screens.at[screen].mode.refresh {
+                s.shell.refresh_request = ((screen as u64) << 32) | rate as u64;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn refresh_finish(inout s: State, request: u64, applied: bool) -> bool {
+    if request == 0 || s.shell.refresh_request != request { return false; }
+    s.shell.refresh_request = 0;
+    if applied {
+        let screen = (request >> 32) as usize;
+        let rate = request as u32;
+        s.screens.at[screen].mode.refresh = rate;
+        for i in 0usize..s.windows.len() {
+            if s.windows.at[i].w.screen == screen {
+                s.windows.at[i].w.period = 1000000000000u64 / rate as u64;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn scanout_timeout(inout s: State, generation: u64, now: u64) -> bool {
+    if now < s.runtime.deadline { return false; }
+    return scanout_resolve(inout s, generation, false);
+}
+
+// Probe codes match the scalar native ABI. Zero permits a call on the device owner.
+pub fn surface_probe(s: State, key: u64, id: u64, surface: u64) -> i32 {
+    let i = s.live(key, id) ?? return -1000000000;
+    if s.windows.at[i].w.surface != surface { return -1000000000; }
+    return if s.runtime.backend == 1 { -9i32 } else { 0i32 };
+}
+
+pub fn present_modes(s: State, key: u64, id: u64, aspect_fit: bool) -> u32 {
+    let i = s.live(key, id) ?? return 0;
+    let w = s.windows.at[i].w;
+    let screen = s.screens.at[w.screen].mode;
+    if s.runtime.backend == 1 { return 0; }
+    let direct = s.runtime.desktop && (w.fullscreen || w.scaled) && screen.direct && aspect_fit;
+    var flags = if direct || screen.immediate { 1u32 } else { 0u32 };
+    if s.runtime.desktop && !direct { flags |= 2; }
+    return flags;
+}
+
+pub fn flip_deadline(s: State, began: u64, now: u64, immediate: bool) -> u64 {
+    let step = if immediate { 2000000u64 } else { 9000000u64 };
+    return min(saturating_add(now, step), saturating_add(began, 75000000));
+}
+
+pub fn console_bytes(s: State, token: u64, bytes: Slice[u8], out: MutSlice[u8]) -> usize {
+    if token == 0 || token != s.runtime.console { return 0; }
+    var length = bytes.len();
+    for b in bytes { if b == 10 { length = saturating_add(length, 1); } }
+    if out.len() < length { return length; }
+    var i = 0usize;
+    for b in bytes {
+        if b == 10 { out[i] = 13; i += 1; }
+        out[i] = b;
+        i += 1;
+    }
+    return length;
+}

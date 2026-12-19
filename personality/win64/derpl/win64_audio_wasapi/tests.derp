@@ -1,0 +1,408 @@
+import hub.{ Clock };
+import c_abi.{ wau_pump, wau_active, wau_render_request };
+import c_abi.{ wau_create, wau_iid, wau_query, wau_addref, wau_release };
+import c_abi.{ wau_endpoints, wau_count, wau_item, wau_default_endpoint, wau_property_key };
+import c_abi.{ wau_property_value, wau_activate, wau_service, wau_session, wau_parse };
+import c_abi.{ wau_mix_format, wau_negotiate, wau_geometry, wau_shared_period, wau_initialize };
+import c_abi.{ wau_start, wau_stop, wau_reset, wau_state, wau_set_event };
+import c_abi.{ wau_get_buffer, wau_release_buffer, wau_master, wau_mute, wau_channel };
+import c_abi.{ wau_channels, wau_convert, wau_float, wau_sample, wau_wave_caps };
+import c_abi.{ wau_wave_open, wau_wave_prepare, wau_wave_write, wau_wave_reset, wau_wave_pause };
+import c_abi.{ wau_wave_restart, wau_wave_close, wau_wave_flags, wau_wave_ack, wau_wave_position };
+import c_abi.{ wau_wave_volume, wau_done_flags, wau_callback, wau_delivered, wau_event };
+import c_abi.{ wau_pace, wau_complete, wau_mix, wau_retire, wau_time_get_time };
+import formats.{ put, read, ARG, POINTER, UNINIT, BAD_FORMAT, NO_IID, ORDER, PENDING, OOM };
+import interfaces.{ CLIENT, RENDER, CLOCK, SIMPLE, CHANNEL, SESSION, ENDPOINT, ENUMERATOR };
+import wave.{ Header, OPEN, CLOSE, DONE, BUSY, BAD_HANDLE };
+import samples.{ Phase, ONE };
+import stream.{ Rate };
+
+fn pcm(rate: u32, ch: u32, bits: u32) -> [u8; 18] {
+    var data = [0u8; 18];
+    data[0] = 1; data[2] = ch as u8; data[14] = bits as u8;
+    put(data.as_mut_slice(), 4, 4, rate as u64);
+    return data;
+}
+fn setup(pid: u32, flags: u32) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    let c = wau_activate(pid, CLIENT, 123);
+    assert_eq(c.status, 0u32);
+    let f = pcm(48000, 2, 16);
+    assert_eq(wau_initialize(pid, c.value, 0, flags, 0, 0, f[..], 456), 0u32);
+    return c.value;
+}
+fn header(key: u64, n: u32) -> Header { return Header { key: key, owner: 88, data: 1, bytes: n, flags: 0x41, size: 48 }; }
+fn sink(ctx: usize, p: *i16, n: usize) -> u32 { return ctx as u32; }
+@test
+fn identity_and_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(wau_iid(0x4cd48e677ed4ee07, 0x42ad87597a2b1a8c), CLIENT);
+    assert_eq(wau_iid(0x4cd48e677ed4ee07, 0x42ad87597a2b1a8d), u32.MAX);
+    let e = wau_create(1, 1, 0, 100);
+    assert_eq(e.kind, ENUMERATOR);
+    assert_eq(wau_query(1, e.value, 0, 0), e);
+    assert_eq(wau_query(1, e.value, CLOCK, 0).status, NO_IID);
+    assert_eq(wau_addref(1, e.value), 3u32);
+    assert_eq(wau_release(1, e.value).kind, 2u32);
+    let c = setup(1, 0);
+    let session = wau_service(1, c, SESSION, 71).value;
+    assert_eq(wau_session(1, session, 14).value, 1u64);
+    assert_eq(wau_session(1, session, 15).status, 1u32);
+    assert_eq(wau_release(1, c).extra, 0u64);
+    assert_eq(wau_state(1, session, 0).rate, 48000u32);
+    let r = wau_release(1, session);
+    assert(r.extra == 456 && r.value == 71);
+    assert_eq(wau_retire(1), 0u32);
+}
+@test
+fn device_and_properties() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(wau_default_endpoint(2, 1, 0, 1).status, 0x80070490u32);
+    let list = wau_endpoints(2, 2, 1, 1);
+    assert_eq(wau_count(2, list.value), 1u32);
+    assert_eq(wau_item(2, list.value, 1, 10).status, ARG);
+    let d = wau_item(2, list.value, 0, 10);
+    assert_eq(wau_query(2, d.value, ENDPOINT, 11).extra, 11u64);
+    var key = [0u8; 20];
+    for i in 0usize..4usize {
+        assert_eq(wau_property_key(i as u32, key.as_mut_slice()), 0u32);
+        assert_eq(wau_property_value(key[..]).value, if i == 3 { 65u64 } else { 31u64 });
+    }
+    assert_eq(wau_retire(2), 0u32);
+}
+@test
+fn format_negotiation() can(Panic) {
+    var mix = [0u8; 40];
+    assert_eq(wau_mix_format(mix.as_mut_slice()), 0u32);
+    assert_eq(wau_parse(mix[..]).stride, 8u32);
+    mix[39] = 0;
+    var closest = [0u8; 40];
+    assert_eq(wau_negotiate(0, mix[..], true, closest.as_mut_slice()), 1u32);
+    assert_eq(wau_parse(closest[..]).tag, 3u32);
+    assert_eq(wau_negotiate(1, mix[..], true, closest.as_mut_slice()), ARG);
+    assert_eq(wau_negotiate(1, mix[..], false, closest.as_mut_slice()), BAD_FORMAT);
+    assert_eq(wau_parse(mix[..18]).status, POINTER);
+    assert_eq(wau_geometry(closest[..], 0, 10000000).capacity, 96000u32);
+    assert_eq(wau_geometry(closest[..], 0, 10000209).status, 0x88890020u32);
+    let f = pcm(44100, 1, 24);
+    let t = wau_shared_period(f[..], 145);
+    assert_eq(wau_geometry(f[..], t.value as i64, t.extra as i64).period, 145u32);
+}
+@test
+fn render_retry_and_zero() can(Alloc, Panic, LockLevel <= 1) {
+    let c = wau_activate(3, CLIENT, 10).value;
+    assert_eq(wau_service(3, c, RENDER, 77).status, UNINIT);
+    let f = pcm(48000, 2, 16);
+    assert_eq(wau_initialize(3, c, 0, 0, 0, 0, f[..], 0), OOM);
+    assert_eq(wau_initialize(3, c, 0, 0, 0, 0, f[..], 5), 0u32);
+    assert_eq(wau_initialize(3, c, 0, 0, 0, 0, f[..], 5), 0x88890002u32);
+    let r = wau_service(3, c, RENDER, 77).value;
+    let a = wau_get_buffer(3, r, 9, 0);
+    assert_eq(wau_get_buffer(3, r, 9, 1).status, ORDER);
+    assert_eq(wau_reset(3, c), PENDING);
+    assert_eq(wau_release_buffer(3, r, 9, a.extra, 0, 0, ""), 0u32);
+    let b = wau_get_buffer(3, r, 9, 3);
+    assert_eq(wau_release_buffer(3, r, 9, a.extra, 1, 0, ""), ORDER);
+    assert_eq(wau_release_buffer(3, r, 8, b.extra, 1, 0, ""), ORDER);
+    assert_eq(wau_release_buffer(3, r, 9, b.extra, 4, 0, ""), 0x88890009u32);
+    assert_eq(wau_release_buffer(3, r, 9, b.extra, 2, 0, ""), POINTER);
+    assert_eq(wau_release_buffer(3, r, 9, b.extra, 2, 2, ""), 0u32);
+    assert_eq(wau_get_buffer(3, r, 9, 1919).status, 0x88890006u32);
+    assert_eq(wau_state(3, c, 0).padding, 2u32);
+    assert_eq(wau_reset(3, c), 0u32);
+    assert_eq(wau_retire(3), 0u32);
+}
+@test
+fn receipt_clock_and_rejection() can(Alloc, Panic, LockLevel <= 1) {
+    let c = setup(4, 0);
+    let r = wau_service(4, c, RENDER, 11).value;
+    let k = wau_service(4, c, CLOCK, 12).value;
+    let a = wau_get_buffer(4, r, 1, 3);
+    assert_eq(wau_release_buffer(4, r, 1, a.extra, 3, 2, ""), 0u32);
+    assert_eq(wau_start(4, c, 1, true).status, 0u32);
+    assert_eq(wau_mix(2, 2, 1, sink), 1u32);
+    assert_eq(wau_state(4, k, 100).padding, 3u32);
+    assert_eq(wau_mix(2, 2, 0, sink), 0u32);
+    assert_eq(wau_state(4, k, 100).pending, 2u64);
+    assert_eq(wau_stop(4, c), PENDING);
+    wau_complete(1);
+    assert_eq(wau_state(4, k, 200).position, 0u64);
+    wau_complete(2);
+    assert_eq(wau_state(4, k, 300).position, 2u64);
+    assert_eq(wau_stop(4, c), 0u32);
+    assert_eq(wau_reset(4, c), 0u32);
+    assert_eq(wau_state(4, k, 400).position, 0u64);
+    assert_eq(wau_retire(4), 0u32);
+}
+@test
+fn event_and_wall_clock() can(Alloc, Panic, LockLevel <= 1) {
+    let c = setup(5, 0x40000);
+    let r = wau_service(5, c, RENDER, 111).value;
+    let a = wau_get_buffer(5, r, 1, 480);
+    assert_eq(wau_release_buffer(5, r, 1, a.extra, 480, 2, ""), 0u32);
+    assert_eq(wau_start(5, c, 100, true).status, 0x88890014u32);
+    assert_eq(wau_set_event(5, c, 22), 0u32);
+    assert_eq(wau_start(5, c, 100, false).status, OOM);
+    let n = wau_start(5, c, 100, true);
+    assert_eq(n.callback, 22u64);
+    assert_eq(wau_retire(5), PENDING);
+    assert_eq(wau_delivered(n), 0u32);
+    wau_pace(5000100);
+    let s = wau_state(5, c, 5000100);
+    assert(s.position == 240 && s.qpc == 50001 && s.padding == 240);
+    assert_eq(wau_reset(5, c), 0x88890005u32);
+    let e = wau_event(10000100);
+    assert_eq(e.callback, 22u64);
+    assert_eq(wau_event(10000100).callback, 0u64);
+    assert_eq(wau_delivered(e), 0u32);
+    assert_eq(wau_retire(5), 0u32);
+}
+@test
+fn levels_and_mute() can(Alloc, Panic, LockLevel <= 1) {
+    let c = setup(6, 0);
+    let v = wau_service(6, c, SIMPLE, 14).value;
+    let ch = wau_service(6, c, CHANNEL, 15).value;
+    assert_eq(wau_master(6, v, 0x7fc00000), ARG);
+    assert_eq(wau_master(6, v, 0x3f000000), 0u32);
+    assert_eq(wau_channel(6, ch, 2, true, ONE).status, ARG);
+    var volumes = [0x3e800000u32, 0x40000000u32];
+    assert_eq(wau_channels(6, ch, true, volumes.as_mut_slice()), ARG);
+    assert_eq(wau_channels(6, ch, false, volumes.as_mut_slice()), 0u32);
+    assert(volumes[0] == 0x3e800000 && volumes[1] == ONE);
+    assert_eq(wau_mute(6, v, -1), 0u32);
+    let r = wau_service(6, c, RENDER, 16).value;
+    let a = wau_get_buffer(6, r, 7, 10);
+    assert_eq(wau_release_buffer(6, r, 7, a.extra, 10, 0, ""), 0u32);
+    assert_eq(wau_state(6, c, 0).mute, 1u32);
+    assert_eq(wau_retire(6), 0u32);
+}
+@test
+fn sample_formats() can(Panic) {
+    let bytes: [u8; 6] = [0u8, 0, 64, 0, 0, 192];
+    let f = pcm(48000, 2, 24);
+    var dst = [0i16; 2];
+    let n = wau_convert(f[..], bytes[..], ONE, ONE, Phase { ..default }, dst.as_mut_slice());
+    assert_eq(n.frames, 1usize);
+    assert(dst[0] == 16384 && dst[1] == -16384);
+    var bits = [0u32; 2];
+    assert_eq(wau_float(f[..], bytes[..], ONE, 0x3f000000, bits.as_mut_slice()).value, 1u64);
+    assert(bits[0] == 0x3f000000 && bits[1] == 0xbe800000);
+    assert_eq(wau_sample(0x7f800000), 0i16);
+    assert_eq(wau_sample(0xbf800000), i16.MIN);
+    let native = pcm(48000, 2, 16);
+    let raw: [u8; 4] = [0u8, 128, 255, 127];
+    assert_eq(wau_convert(native[..], raw[..], ONE, 0x3f000000, Phase { ..default }, dst.as_mut_slice()).frames, 1usize);
+    assert(dst[0] == i16.MIN && dst[1] == 16383);
+}
+@test
+fn fractional_chunks() can(Panic) {
+    let f = pcm(44100, 1, 8);
+    let data = [192u8; 441];
+    var dst = [0i16; 980];
+    let a = wau_convert(f[..], data[..], ONE, ONE, Phase { ..default }, dst.as_mut_slice());
+    let b = wau_convert(f[..], data[..], ONE, ONE, a, dst.as_mut_slice());
+    assert(a.frames + b.frames == 959 && dst[0] == 16384);
+    var rate = Rate { ..default };
+    var accum = [[0i64; 2]; 37];
+    let src = [[10i16, -10i16]; 1];
+    var n = 0usize;
+    for i in 0usize..100usize {
+        n += rate.demand(37, 44100);
+        rate = rate.mix(44100, src[..], accum.as_mut_slice());
+    }
+    assert_eq(n, 3399usize);
+}
+@test
+fn wave_callbacks() can(Alloc, Panic, LockLevel <= 1) {
+    let f = pcm(48000, 2, 16);
+    let o = wau_wave_open(7, 0, f[..], 21, 22, 0x30000, 88, true);
+    assert_eq(o.message, OPEN);
+    let id = o.handle;
+    assert_eq(wau_wave_close(7, id, 88).status, BUSY);
+    assert_eq(wau_delivered(o), 0u32);
+    let a = header(200, 4);
+    let b = header(100, 4);
+    assert_eq(wau_wave_write(7, id, a, "abcd", 100, true).status, 34u32);
+    assert_eq(wau_wave_prepare(7, id, a, true).value, 0x42u64);
+    assert_eq(wau_wave_prepare(7, id, b, true).status, 0u32);
+    assert_eq(wau_wave_write(7, id, a, "abcd", 100, true).value, 0x52u64);
+    assert_eq(wau_wave_write(7, id, a, "abcd", 100, true).status, BUSY);
+    assert_eq(wau_wave_write(7, id, b, "efgh", 100, true).status, 0u32);
+    assert_eq(wau_wave_close(7, id, 88).status, BUSY);
+    assert_eq(wau_wave_reset(7, id), 0u32);
+    assert_eq(wau_wave_reset(7, id), 0u32);
+    let first = wau_wave_flags();
+    assert_eq(first.key, 200u64);
+    assert_eq(wau_done_flags(0x52), 0x43u32);
+    assert_eq(wau_wave_ack(first, true), 0u32);
+    let second = wau_wave_flags();
+    assert_eq(second.key, 100u64);
+    assert_eq(wau_wave_ack(second, true), 0u32);
+    assert_eq(wau_callback(7, 0).message, 0u32);
+    let one = wau_callback(7, 88);
+    assert(one.key == 200 && one.message == DONE);
+    assert_eq(wau_callback(7, 88).message, 0u32);
+    assert_eq(wau_wave_prepare(7, id, header(200, 4), false).value, 0x41u64);
+    assert_eq(wau_delivered(one), 0u32);
+    let two = wau_callback(7, 88);
+    assert_eq(two.key, 100u64);
+    assert_eq(wau_delivered(two), 0u32);
+    let close = wau_wave_close(7, id, 88);
+    assert_eq(close.message, CLOSE);
+    assert_eq(wau_wave_close(7, id, 88).status, BAD_HANDLE);
+    assert_eq(wau_delivered(close), 0u32);
+    assert_eq(wau_retire(7), 0u32);
+}
+@test
+fn wave_clock_volume() can(Alloc, Panic, LockLevel <= 1) {
+    let f = pcm(48000, 2, 16);
+    let id = wau_wave_open(8, 0, f[..], 0, 0, 0, 0, true).handle;
+    let h = header(101, 1920);
+    let pcm_data = [0u8; 1920];
+    assert_eq(wau_wave_volume(8, id, true, 0x8000ffff).status, 0u32);
+    assert_eq(wau_wave_volume(8, id, false, 0).value, 0x8000ffffu64);
+    assert_eq(wau_wave_prepare(8, id, h, true).status, 0u32);
+    assert_eq(wau_wave_write(8, id, h, pcm_data[..], 100, true).status, 0u32);
+    wau_pace(5000100);
+    assert_eq(wau_wave_pause(8, id), 0u32);
+    wau_pace(20000100);
+    assert_eq(wau_wave_position(8, id, 2, 12).value, 240u64);
+    assert_eq(wau_wave_restart(8, id, 20000100, true), 0u32);
+    wau_pace(25000100);
+    assert_eq(wau_wave_position(8, id, 1, 12).value, 10u64);
+    assert_eq(wau_wave_position(8, id, 0, 12).value, 1920u64);
+    assert_eq(wau_wave_ack(wau_wave_flags(), true), 0u32);
+    assert_eq(wau_wave_close(8, id, 0).status, 0u32);
+    assert_eq(wau_retire(8), 0u32);
+}
+@test
+fn dynamic_pid_cleanup() can(Alloc, Panic, LockLevel <= 1) {
+    let other = setup(10, 0);
+    let f = pcm(48000, 2, 16);
+    for i in 0usize..40usize {
+        let c = setup(9, 0);
+        let r = wau_service(9, c, RENDER, 7).value;
+        assert_eq(wau_get_buffer(9, r, 1, 0).status, 0u32);
+        let id = wau_wave_open(9, 0, f[..], 0, 0, 0, 0, true).handle;
+        for j in 1usize..42usize {
+            assert_eq(wau_wave_prepare(9, id, header(j as u64, 0), true).status, 0u32);
+        }
+    }
+    assert_eq(wau_addref(9, other), 0u32);
+    assert_eq(wau_retire(9), 0u32);
+    assert_eq(wau_state(10, other, 1).phase, 1u32);
+    assert_eq(wau_retire(10), 0u32);
+    assert_eq(wau_state(10, other, 1).status, POINTER);
+}
+@test
+fn caps_and_tick_wrap() can(Panic) {
+    var buf = [0u8; 84];
+    assert_eq(wau_wave_caps(u64.MAX, true, buf.as_mut_slice()), 0u32);
+    assert_eq(read(buf[..], 72, 4), 0xfffffu64);
+    assert_eq(wau_time_get_time(4294967299000000), 3u32);
+}
+
+@test
+fn fault_tail_and_pacing() can(Alloc, Panic, LockLevel <= 1) {
+    let c = setup(20, 0);
+    let r = wau_service(20, c, RENDER, 70).value;
+    let a = wau_get_buffer(20, r, 1, 960);
+    let readback = wau_render_request(20, r, 1, 960, 2);
+    assert(readback.extra == a.extra && readback.kind == 0 && readback.value == 456);
+    assert_eq(wau_release_buffer(20, r, 1, a.extra, 960, 2, ""), 0u32);
+    assert_eq(wau_start(20, c, 10, true).status, 0u32);
+    assert(wau_active());
+    let first = Clock { now: 100, period: 480, writable: 1, ..default };
+    assert_eq(wau_pump(first, 0, sink).extra, 480u64);
+    let full = Clock { now: 200, next: 960, period: 480, writable: 1, ..default };
+    assert_eq(wau_pump(full, 0, sink).extra, 0u64);
+    let fault = Clock { now: 300, next: 480, period: 480, status: 2, ..default };
+    assert_eq(wau_pump(fault, 0, sink).kind, 1u32);
+    assert_eq(wau_pump(Clock { now: 5000300, ..default }, 0, sink).kind, 0u32);
+    assert_eq(wau_state(20, c, 0).position, 0u64);
+    assert_eq(wau_pump(Clock { now: 10000300, ..default }, 0, sink).kind, 0u32);
+    assert_eq(wau_state(20, c, 0).position, 480u64);
+    assert_eq(wau_pump(Clock { now: 15000300, ..default }, 0, sink).kind, 0u32);
+    assert_eq(wau_state(20, c, 0).position, 720u64);
+    assert_eq(wau_retire(20), 0u32);
+}
+@test
+fn flag_writer_and_event_callback() can(Alloc, Panic, LockLevel <= 1) {
+    let f = pcm(48000, 1, 8);
+    let o = wau_wave_open(21, 0, f[..], 8, 0, 0x50000, 0, true);
+    assert_eq(wau_delivered(o), 0u32);
+    let h = header(100, 0);
+    assert_eq(wau_wave_prepare(21, o.handle, h, true).status, 0u32);
+    assert_eq(wau_wave_write(21, o.handle, h, "", 1, true).status, 0u32);
+    wau_complete(0);
+    let claim = wau_wave_flags();
+    assert_eq(claim.key, 100u64);
+    assert_eq(wau_wave_flags().key, 0u64);
+    assert_eq(wau_retire(21), PENDING);
+    assert_eq(wau_wave_ack(claim, true), 0u32);
+    let n = wau_callback(0, 0);
+    assert(n.message == DONE && n.callback == 8);
+    assert_eq(wau_wave_prepare(21, o.handle, h, false).status, BUSY);
+    assert_eq(wau_delivered(n), 0u32);
+    assert_eq(wau_retire(21), 0u32);
+}
+
+@test
+fn wave_limits_and_header_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    let f = pcm(48000, 2, 16);
+    assert_eq(wau_wave_open(22, 0, f[..], 0, 0, 1, 1, false).handle, 0u64);
+    let id = wau_wave_open(22, 0, f[..], 0, 0, 0, 1, true).handle;
+    let a = header(1, 4);
+    let b = header(2, 4);
+    assert_eq(wau_wave_prepare(22, id, a, true).status, 0u32);
+    assert_eq(wau_wave_prepare(22, id, b, true).status, 0u32);
+    assert_eq(wau_wave_write(22, id, header(2, 8), "12345678", 10, true).status, 11u32);
+    assert_eq(wau_wave_write(22, id, header(2, 3), "123", 10, true).status, 11u32);
+    assert_eq(wau_wave_write(22, id, b, "1234", 10, true).status, 0u32);
+    assert_eq(wau_wave_prepare(22, id, b, false).status, BUSY);
+    assert_eq(wau_wave_prepare(22, id, a, false).status, 0u32);
+    assert_eq(wau_mix(1, 1, 0, sink), 0u32);
+    assert_eq(wau_wave_reset(22, id), BUSY);
+    wau_complete(1);
+    assert_eq(wau_wave_reset(22, id), 0u32);
+    let n = wau_wave_flags();
+    assert_eq(n.key, 2u64);
+    assert_eq(wau_wave_ack(n, false), 0u32);
+    assert_eq(wau_wave_write(22, id, b, "abcd", 100, true).status, 0u32);
+    assert_eq(wau_retire(22), 0u32);
+}
+@test
+fn render_wrap_and_underrun() can(Alloc, Panic, LockLevel <= 1) {
+    let c = setup(23, 0);
+    let r = wau_service(23, c, RENDER, 77).value;
+    let l = wau_get_buffer(23, r, 1, 1919);
+    assert_eq(wau_release_buffer(23, r, 1, l.extra, 1919, 2, ""), 0u32);
+    assert_eq(wau_start(23, c, 10, true).status, 0u32);
+    assert_eq(wau_mix(1918, 1918, 0, sink), 0u32);
+    let next = wau_get_buffer(23, r, 1, 2);
+    assert_eq(wau_release_buffer(23, r, 1, next.extra, 2, 0, "12345678"), 0u32);
+    assert_eq(wau_mix(1923, 5, 0, sink), 0u32);
+    assert_eq(wau_release(23, c).value, 123u64);
+    wau_complete(1923);
+    let state = wau_state(23, r, 1);
+    assert(state.position == 1921 && state.underruns == 1 && state.padding == 0);
+    assert_eq(wau_release(23, r).extra, 456u64);
+    assert_eq(wau_retire(23), 0u32);
+}
+@test
+fn final_release_blocks_revival() can(Alloc, Panic, LockLevel <= 1) {
+    let c = setup(24, 0);
+    let r = wau_service(24, c, RENDER, 77).value;
+    let a = wau_get_buffer(24, r, 1, 1);
+    assert_eq(wau_release_buffer(24, r, 1, a.extra, 1, 2, ""), 0u32);
+    assert_eq(wau_start(24, c, 10, true).status, 0u32);
+    assert_eq(wau_release(24, r).value, 77u64);
+    assert_eq(wau_mix(1, 1, 0, sink), 0u32);
+    assert_eq(wau_release(24, c).status, PENDING);
+    assert_eq(wau_query(24, c, CLIENT, 0).status, NO_IID);
+    assert_eq(wau_addref(24, c), 0u32);
+    assert_eq(wau_service(24, c, CLOCK, 78).status, POINTER);
+    assert_eq(wau_mix(2, 1, 0, sink), 1u32);
+    wau_complete(1);
+    let done = wau_release(24, c);
+    assert(done.status == 0 && done.value == 123 && done.extra == 456);
+    assert_eq(wau_release(24, c).value, 0u64);
+    assert_eq(wau_retire(24), 0u32);
+}

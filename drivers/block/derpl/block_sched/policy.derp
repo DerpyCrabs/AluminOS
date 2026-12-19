@@ -1,0 +1,136 @@
+pub const MAX_QUEUED: usize = 256usize;
+pub const DEMAND: usize = 0usize;
+pub const SYNC: usize = 1usize;
+pub const ASYNC: usize = 2usize;
+pub const SPECULATIVE: usize = 3usize;
+
+pub const OK: u32 = 0u32;
+pub const BOUNDS: u32 = 1u32;
+pub const BUSY: u32 = 2u32;
+pub const READ_ONLY: u32 = 3u32;
+pub const DEVICE: u32 = 4u32;
+pub const TIMEOUT: u32 = 5u32;
+pub const UNAVAILABLE: u32 = 6u32;
+pub const RESOURCES: u32 = 7u32;
+pub const INVALID: u32 = 8u32;
+
+pub const READ: u32 = 0u32;
+pub const WRITE: u32 = 1u32;
+pub const FLUSH: u32 = 2u32;
+pub const DIRECT: u32 = 3u32;
+pub const FUA: u32 = 4u32;
+
+@repr(C)
+pub struct BsPolicy {
+    pub total_tags: usize = 0usize, pub demand_reserve: usize = 0usize, pub sync_cap: usize = 0usize,
+    pub async_min: usize = 0usize, pub async_max: usize = 0usize, pub spec_min: usize = 0usize,
+    pub spec_max: usize = 0usize, pub demand_target_ns: u64 = 0u64,
+}
+
+@repr(C)
+pub struct BsRequest {
+    pub op: u32 = READ, pub sector: u64 = 0u64, pub bytes: u64 = 0u64,
+    pub capacity: u64 = 0u64, pub max_transfer: u32 = 0u32, pub read_only: bool = false,
+    pub direct: bool = false, pub fua: bool = false, pub flush: bool = false,
+}
+
+pub fn minimum(a: usize, b: usize) -> usize
+ensures(result == (if a < b { a } else { b })) {
+    if a < b { return a; }
+    return b;
+}
+
+pub fn maximum(a: usize, b: usize) -> usize
+ensures(result == (if a > b { a } else { b })) {
+    if a > b { return a; }
+    return b;
+}
+
+pub fn profile(depth: usize) -> BsPolicy
+ensures(result.total_tags == maximum(depth, 1usize))
+ensures(result.demand_reserve < result.total_tags && result.sync_cap <= result.total_tags)
+ensures(result.async_min <= result.async_max && result.spec_min <= result.spec_max)
+ensures(result.async_max <= 48usize && result.spec_max <= 48usize) {
+    let n = maximum(depth, 1usize);
+    if n >= 48usize {
+        let cap = minimum(n / 2usize, 48usize);
+        return BsPolicy { total_tags: n, demand_reserve: minimum(n / 12usize, 16usize), sync_cap: n / 2usize,
+            async_min: 4usize, async_max: cap, spec_min: 4usize, spec_max: cap, demand_target_ns: 1000000u64 };
+    }
+    if n >= 16usize {
+        return BsPolicy { total_tags: n, demand_reserve: 2usize, sync_cap: 8usize,
+            async_min: 1usize, async_max: 4usize, spec_min: 0usize, spec_max: 2usize, demand_target_ns: 4000000u64 };
+    }
+    return BsPolicy { total_tags: n, demand_reserve: minimum(n / 4usize, 2usize), sync_cap: n,
+        async_min: 1usize, async_max: maximum(n / 2usize, 1usize), spec_min: 0usize,
+        spec_max: maximum(n / 4usize, 1usize), demand_target_ns: 4000000u64 };
+}
+
+pub fn validate(r: BsRequest) -> u32
+ensures(result != OK || r.op <= FUA)
+ensures(result != OK || r.op == FLUSH || (r.bytes > 0u64 && r.bytes % 512u64 == 0u64 &&
+    r.bytes / 512u64 <= (r.max_transfer as u64) && r.sector <= r.capacity && r.bytes / 512u64 <= r.capacity - r.sector)) {
+    if r.op > FUA { return INVALID; }
+    if r.op == FLUSH { return if r.flush { OK } else { UNAVAILABLE }; }
+    if (r.op == DIRECT && !r.direct) || (r.op == FUA && !r.fua) { return UNAVAILABLE; }
+    if (r.op == WRITE || r.op == FUA) && r.read_only { return READ_ONLY; }
+    let count = r.bytes / 512u64;
+    if r.bytes % 512u64 != 0u64 || count == 0u64 || count > (r.max_transfer as u64) ||
+    r.sector > r.capacity || count > r.capacity - r.sector { return BOUNDS; }
+    return OK;
+}
+
+pub fn elapsed(now: u64, start: u64) -> u64
+ensures(result == (if now >= start { now - start } else { 0u64 })) {
+    if now < start { return 0u64; }
+    return now - start;
+}
+
+pub fn increment(n: u64) -> u64
+ensures(result >= n && (n == u64.MAX || result == n + 1u64)) {
+    if n == u64.MAX { return n; }
+    return n + 1u64;
+}
+
+pub fn priority(base: usize, waited: u64) -> usize
+requires(base < 4usize)
+ensures(result <= base && base - result <= 1usize)
+ensures((result < base) == ((base == ASYNC && waited >= 250000000u64) || (base == SPECULATIVE && waited >= 500000000u64))) {
+    if base == ASYNC && waited >= 250000000u64 { return SYNC; }
+    if base == SPECULATIVE && waited >= 500000000u64 { return ASYNC; }
+    return base;
+}
+
+pub fn credit(p: BsPolicy, live: usize, effective: usize, used: usize, backlog: usize, async_cap: usize, spec_cap: usize) -> bool
+requires(effective < 4usize)
+ensures(!result || live < p.total_tags)
+ensures(live != 0usize || result == (p.total_tags > 0usize))
+ensures(effective != DEMAND || result == (live < p.total_tags))
+ensures(!result || live == 0usize || effective == DEMAND || p.total_tags <= p.demand_reserve ||
+    live < p.total_tags - p.demand_reserve)
+ensures(!result || live == 0usize || effective != SYNC || used < p.sync_cap)
+ensures(!result || live == 0usize || effective != ASYNC || used < async_cap)
+ensures(!result || live == 0usize || effective != SPECULATIVE || (backlog <= 8usize && used < spec_cap)) {
+    if live >= p.total_tags { return false; }
+    if live == 0usize || effective == DEMAND { return true; }
+    if p.total_tags > p.demand_reserve && live >= p.total_tags - p.demand_reserve { return false; }
+    if effective == SYNC { return used < p.sync_cap; }
+    if effective == ASYNC { return used < async_cap; }
+    return backlog <= 8usize && used < spec_cap;
+}
+
+// Accepted half-open ranges have already passed the capacity check.
+pub struct Range {
+    pub seq: u64, pub kind: u32, pub first: u64, pub end: u64,
+}
+
+pub fn blocks(a: Range, b: Range, live: bool) -> bool
+ensures(a.kind != FLUSH || result == ((live || a.seq < b.seq) && b.kind != READ))
+ensures(b.kind != FLUSH || a.kind == FLUSH || result == (a.kind == WRITE && a.seq < b.seq))
+ensures(a.kind == FLUSH || b.kind == FLUSH ||
+    result == (a.first < b.end && b.first < a.end && (live || (a.seq < b.seq && (a.kind == WRITE || b.kind == WRITE))))) {
+    if !live && a.seq >= b.seq { return false; }
+    if a.kind == FLUSH { return b.kind != READ; }
+    if b.kind == FLUSH { return a.kind == WRITE && a.seq < b.seq; }
+    return (live || a.kind == WRITE || b.kind == WRITE) && a.first < b.end && b.first < a.end;
+}

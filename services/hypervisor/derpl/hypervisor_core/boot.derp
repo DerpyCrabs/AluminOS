@@ -1,0 +1,234 @@
+import common.{ OK, TRUNCATED, MAGIC, PROTOCOL, PAYLOAD, E820, LAYOUT, COMMAND, INVALID, power, get, put };
+
+const LOW: u64 = 0x9fc00u64;
+const MIB: u64 = 0x100000u64;
+const CMD: u64 = 0x20000u64;
+const ROOT: u64 = 0x10000u64;
+const PARAMS: u64 = 0x7000u64;
+const RSDP: u64 = 0xf0000u64;
+
+@repr(C)
+pub struct HvImage {
+    pub status: u32 = OK, pub protocol: u64 = 0u64, pub setup: u64 = 0u64,
+    pub offset: u64 = 0u64, pub init: u64 = 0u64, pub alignment: u64 = 0u64,
+    pub flags: u64 = 0u64, pub relocatable: bool = false,
+}
+
+fn error(code: u32) -> HvImage
+ensures(result.status == code) { return HvImage { status: code, ..default }; }
+
+// Protocol determines whether init (>= 020a) and flags (>= 020c) exist.
+pub fn parse(b: Slice[u8], strict: bool) -> HvImage
+ensures(result.status != OK || (result.protocol >= 0x206u64 && result.setup > 0u64 &&
+    result.offset < (b.len() as u64) && result.offset == (result.setup + 1u64) * 512u64 &&
+    (!strict || (result.protocol >= 0x20du64 && (result.flags & 1u64) != 0u64)))) {
+    if b.len() < 512usize { return error(TRUNCATED); }
+    if get(b, 510usize, 2usize) != 0xaa55u64 { return error(MAGIC); }
+    if b.len() < 0x206usize { return error(TRUNCATED); }
+    if get(b, 0x202usize, 4usize) != 0x53726448u64 { return error(MAGIC); }
+    if b.len() < 0x208usize { return error(TRUNCATED); }
+    let version = get(b, 0x206usize, 2usize);
+    if version < 0x206u64 { return error(PROTOCOL); }
+    if b.len() < 0x234usize || (version >= 0x20au64 && b.len() < 0x264usize) { return error(TRUNCATED); }
+    let setup = if b[0x1f1] == 0u8 { 4u64 } else { b[0x1f1] as u64 };
+    let offset = (setup + 1u64) * 512u64;
+    let flags = if version >= 0x20cu64 { get(b, 0x236usize, 2usize) } else { 0u64 };
+    if offset >= (b.len() as u64) || b.len() <= 0x234usize { return error(PAYLOAD); }
+    if strict {
+        if version < 0x20du64 || (flags & 1u64) == 0u64 { return error(PROTOCOL); }
+        if (b[0x211] & 1u8) == 0u8 || b[0x200] != 0xebu8 || b[0x201] < 0x66u8 ||
+        (b.len() as u64) - offset <= 512u64 { return error(PAYLOAD); }
+    }
+    let size = if version >= 0x20au64 { get(b, 0x260usize, 4usize) } else { 0u64 };
+    return HvImage { protocol: version, setup: setup, offset: offset, init: size, alignment: get(b, 0x230usize, 4usize),
+        flags: flags, relocatable: b[0x234] != 0u8, ..default };
+}
+
+@repr(C)
+pub struct HvE820 { pub address: u64, pub size: u64, pub kind: u32 }
+
+fn zero(b: MutSlice[u8], n: usize) {
+    if n <= b.len() { for i in 0usize..n { b[i] = 0u8; } }
+}
+
+pub fn params(b: Slice[u8], cmd: u32, rd: u32, n: u32, regions: Slice[HvE820], page: MutSlice[u8]) -> u32
+ensures(result != OK || (regions.len() <= 128usize && page.len() >= 4096usize)) {
+    if regions.len() > 128usize { return E820; }
+    let info = parse(b, false);
+    if info.status != OK { return info.status; }
+    if page.len() < 4096usize || b.len() < 0x271usize { return INVALID; }
+    for i in 0usize..regions.len() {
+        let r = regions[i];
+        if r.size > u64.MAX - r.address { return E820; }
+    }
+    zero(page, 4096usize);
+    let end = 0x202usize + (b[0x201] as usize);
+    for i in 0x1f1usize..0x271usize { if i < end { page[i] = b[i]; } }
+    page[0x210] = 255u8;
+    page[0x211] &= 127u8;
+    put(page, 0x218usize, 4usize, rd as u64);
+    put(page, 0x21cusize, 4usize, n as u64);
+    put(page, 0x228usize, 4usize, cmd as u64);
+    page[0x1e8] = regions.len() as u8;
+    for i in 0usize..regions.len() {
+        let pos = 0x2d0usize + i * 20usize;
+        put(page, pos, 8usize, regions[i].address);
+        put(page, pos + 8usize, 8usize, regions[i].size);
+        put(page, pos + 16usize, 4usize, regions[i].kind as u64);
+    }
+    return OK;
+}
+
+@repr(C)
+pub struct HvBoot { pub ram: u64, pub base: u32, pub rd: u32, pub rd_len: u64 }
+
+@repr(C)
+pub struct HvEntry {
+    pub status: u32 = OK, pub rip: u64 = 0u64, pub rsi: u64 = PARAMS, pub rsp: u64 = 0x9000u64,
+    pub rflags: u64 = 2u64, pub cr0: u64 = 0x80000033u64, pub cr3: u64 = ROOT,
+    pub cr4: u64 = 32u64, pub efer: u64 = 0x500u64, pub gdtr_base: u64 = 0x6000u64,
+    pub gdtr_limit: u16 = 31u16, pub cs: u16 = 16u16, pub ds: u16 = 24u16, pub es: u16 = 24u16, pub ss: u16 = 24u16,
+}
+
+fn validate(c: HvBoot, b: Slice[u8], cmd: Slice[u8], info: HvImage) -> u32
+ensures(result != OK || (c.ram <= 0x100000000u64 && c.ram >= MIB && (c.base as u64) >= MIB &&
+    c.rd_len <= 0xffffffffu64 && (cmd.len() as u64) < LOW - CMD && info.offset < (b.len() as u64))) {
+    if info.status != OK { return info.status; }
+    let base = c.base as u64;
+    if c.ram > 0x100000000u64 || base < MIB || base > c.ram || info.init > c.ram - base ||
+    info.offset >= (b.len() as u64) || info.init < (b.len() as u64) - info.offset { return LAYOUT; }
+    if info.relocatable {
+        if !power(info.alignment) || info.alignment == 0u64 || base % info.alignment != 0u64 { return LAYOUT; }
+    } else if base != get(b, 0x214usize, 4usize) { return LAYOUT; }
+    if (cmd.len() as u64) > get(b, 0x238usize, 4usize) || (cmd.len() as u64) >= LOW - CMD { return COMMAND; }
+    for i in 0usize..cmd.len() { if cmd[i] == 0u8 { return COMMAND; } }
+    if c.rd_len > 0xffffffffu64 { return LAYOUT; }
+    if c.rd_len > 0u64 {
+        let rd = c.rd as u64;
+        let end = rd + c.rd_len;
+        if rd < MIB || end > c.ram || end - 1u64 > get(b, 0x22cusize, 4usize) ||
+        (rd < base + info.init && end > base) { return LAYOUT; }
+    }
+    return OK;
+}
+
+pub fn prepare(c: HvBoot, b: Slice[u8], cmd: Slice[u8]) -> HvEntry
+ensures(result.status != OK || (result.rip == (c.base as u64) + 512u64 && result.rsi == PARAMS && result.cr3 == ROOT)) {
+    let code = validate(c, b, cmd, parse(b, true));
+    if code != OK { return HvEntry { status: code, ..default }; }
+    return HvEntry { rip: (c.base as u64) + 512u64, ..default };
+}
+
+fn checksum(b: MutSlice[u8], n: usize, pos: usize) {
+    if n > b.len() || pos >= n { return; }
+    var sum = 0u8;
+    for i in 0usize..n { sum = sum -% b[i]; }
+    b[pos] = sum;
+}
+
+fn acpi(b: MutSlice[u8], signature: u64, n: usize) {
+    put(b, 0usize, 4usize, signature);
+    put(b, 4usize, 4usize, n as u64);
+    put(b, 8usize, 1usize, 1u64);
+    put(b, 10usize, 6usize, 0x4e494d554c41u64);
+    put(b, 16usize, 8usize, 0x204d5658554e494cu64);
+    checksum(b, n, 9usize);
+}
+
+// A step is one GuestMemory operation. Stop on the first backing error.
+// Sources 0..5 denote done, writable check, scratch page, command, image
+// payload and initrd. Keep inputs stable until the sequence finishes.
+@repr(C)
+pub struct HvWrite {
+    pub status: u32 = OK, pub source: u32 = 0u32, pub address: u64 = 0u64,
+    pub length: u64 = 0u64, pub offset: u64 = 0u64,
+}
+
+fn action(src: u32, a: u64, n: u64) -> HvWrite
+ensures(result.source == src && result.address == a && result.length == n && result.status == OK) {
+    return HvWrite { source: src, address: a, length: n, ..default };
+}
+
+fn firmware(i: u64, p: MutSlice[u8]) -> HvWrite
+ensures(result.status == OK && result.source == 2u32 && result.length <= 116u64 && result.address >= RSDP && result.address < MIB) {
+    if i == 0u64 {
+        put(p, 0usize, 8usize, 0x2052545020445352u64);
+        put(p, 9usize, 6usize, 0x4e494d554c41u64);
+        put(p, 16usize, 4usize, RSDP + 64u64);
+        checksum(p, 20usize, 8usize);
+        return action(2u32, RSDP, 20u64);
+    }
+    if i == 1u64 {
+        put(p, 36usize, 4usize, RSDP + 128u64);
+        acpi(p, 0x54445352u64, 40usize);
+        return action(2u32, RSDP + 64u64, 40u64);
+    }
+    if i == 2u64 {
+        put(p, 36usize, 4usize, RSDP + 256u64);
+        put(p, 40usize, 4usize, RSDP + 320u64);
+        put(p, 46usize, 1usize, 9u64);
+        put(p, 56usize, 4usize, 0x600u64);
+        put(p, 64usize, 4usize, 0x604u64);
+        put(p, 76usize, 4usize, 0x608u64);
+        put(p, 88usize, 4usize, 0x04000204u64);
+        acpi(p, 0x50434146u64, 116usize);
+        return action(2u32, RSDP + 128u64, 116u64);
+    }
+    if i == 3u64 {
+        put(p, 0usize, 8usize, 0x4053434146u64);
+        return action(2u32, RSDP + 256u64, 64u64);
+    }
+    put(p, 36usize, 8usize, 0x0204125f35535f08u64);
+    acpi(p, 0x54445344u64, 46usize);
+    return action(2u32, RSDP + 320u64, 46u64);
+}
+
+pub fn step(c: HvBoot, b: Slice[u8], cmd: Slice[u8], seq: u32, p: MutSlice[u8]) -> HvWrite
+ensures(result.source <= 5u32 && (result.source != 2u32 || result.length <= 4096u64) && (result.status == OK || result.source == 0u32)) {
+    let info = parse(b, true);
+    let code = validate(c, b, cmd, info);
+    if code != OK { return HvWrite { status: code, ..default }; }
+    if p.len() < 4096usize { return HvWrite { status: INVALID, ..default }; }
+    let base = c.base as u64;
+    if seq == 0u32 { return action(1u32, 0u64, LOW); }
+    if seq == 1u32 { return action(1u32, base, info.init); }
+    if seq == 2u32 && c.rd_len != 0u64 { return action(1u32, c.rd as u64, c.rd_len); }
+    let i = (seq as u64) - (if c.rd_len == 0u64 { 2u64 } else { 3u64 });
+    zero(p, 4096usize);
+    if i < 5u64 { return firmware(i, p); }
+    if i == 5u64 {
+        let regions = [HvE820 { address: 0u64, size: LOW, kind: 1u32 },
+            HvE820 { address: LOW, size: MIB - LOW, kind: 2u32 },
+            HvE820 { address: MIB, size: c.ram - MIB, kind: 1u32 }];
+        let status = params(b, CMD as u32, c.rd, c.rd_len as u32, regions[..], p);
+        if status != OK { return HvWrite { status: status, ..default }; }
+        put(p, 0x214usize, 4usize, base);
+        put(p, 0x70usize, 8usize, RSDP);
+        return action(2u32, PARAMS, 4096u64);
+    }
+    if i == 6u64 { return action(3u32, CMD, cmd.len() as u64); }
+    if i == 7u64 { return action(2u32, CMD + (cmd.len() as u64), 1u64); }
+    if i == 8u64 { put(p, 0usize, 8usize, ROOT + 4099u64); return action(2u32, ROOT, 4096u64); }
+    let dirs = (c.ram + 0x3fffffffu64) >> 30u64;
+    if i == 9u64 {
+        for j in 0u64..dirs { put(p, (j * 8u64) as usize, 8usize, ROOT + 8195u64 + j * 4096u64); }
+        return action(2u32, ROOT + 4096u64, 4096u64);
+    }
+    let d = i - 10u64;
+    if d < dirs {
+        for j in 0u64..512u64 {
+            let addr = (d * 512u64 + j) << 21u64;
+            if addr < c.ram { put(p, (j * 8u64) as usize, 8usize, addr | 0x83u64); }
+        }
+        return action(2u32, ROOT + 8192u64 + d * 4096u64, 4096u64);
+    }
+    let k = d - dirs;
+    if k < 4u64 {
+        if k == 2u64 { put(p, 0usize, 8usize, 0x00af9b000000ffffu64); }
+        if k == 3u64 { put(p, 0usize, 8usize, 0x00cf93000000ffffu64); }
+        return action(2u32, 0x6000u64 + k * 8u64, 8u64);
+    }
+    if k == 4u64 { return HvWrite { source: 4u32, address: base, length: (b.len() as u64) - info.offset, offset: info.offset, ..default }; }
+    if k == 5u64 && c.rd_len != 0u64 { return action(5u32, c.rd as u64, c.rd_len); }
+    return HvWrite { ..default };
+}

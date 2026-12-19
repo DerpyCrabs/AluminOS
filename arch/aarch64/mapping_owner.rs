@@ -15,8 +15,11 @@ mod bounds;
 pub(super) use bounds::{WINDOW_START, WINDOW_END};
 #[cfg(not(test))]
 pub use bounds::MAX_PAGES;
+// Final TTBR0 starts with the UART at DEVICE_VA. Keep fixed images below it.
+pub(super) const LOW_WINDOW_START: u64 = 0x0020_0000;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
-    range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
+    (range.start().get() < DEVICE_VA && LOW_WINDOW_START < range.end().get())
+        || (range.start().get() < WINDOW_END && WINDOW_START < range.end().get())
 }
 const CHUNK_PAGES: u64 = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +59,38 @@ pub use hardware::OwnedMapping;
 mod reserved;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReservationAccess { NoAccess, ReadOnly, ReadWrite, ReadExecute }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedKind { Immutable, Data }
+impl SharedKind {
+    fn permits(self, access: ReservationAccess) -> bool {
+        match self {
+            Self::Immutable => access != ReservationAccess::ReadWrite,
+            Self::Data => access != ReservationAccess::ReadExecute,
+        }
+    }
+}
+#[test]
+fn shared_data_allows_writable_and_read_only_aliases_without_execution() {
+    use ReservationAccess::*;
+    for kind in [SharedKind::Immutable, SharedKind::Data] {
+        assert!(kind.permits(ReadOnly));
+        assert!(kind.permits(NoAccess));
+    }
+    assert!(SharedKind::Data.permits(ReadWrite));
+    assert!(!SharedKind::Data.permits(ReadExecute));
+    assert!(!SharedKind::Immutable.permits(ReadWrite));
+    assert!(SharedKind::Immutable.permits(ReadExecute));
+}
+#[cfg(not(test))]
+pub(crate) use reserved::Backing;
 #[cfg(not(test))]
 pub use reserved::{OwnedReservation, RetiredReservation, SharedPhysExtent};
+#[cfg(not(test))]
+enum Change {
+    View(Option<Permissions>),
+    Reserved { access: Option<Permissions>, hhdm: u64 },
+    Map { hhdm: u64 },
+}
 #[cfg(not(test))]
 mod hardware {
 use super::*;
@@ -191,7 +224,7 @@ impl Active {
             unsafe {
                 self.change_owned(
                     owner.mapping(offset, owner.access)?,
-                    Some(access.permissions()),
+                    Change::View(Some(access.permissions())),
                 )
             }?;
         }
@@ -208,7 +241,7 @@ impl Active {
         for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: no safe access views exist; successful change includes completed ARM BBM
             // invalidation and actual-root verification before the next chunk/release.
-            unsafe { self.change_owned(owner.mapping(offset, owner.access)?, None) }?;
+            unsafe { self.change_owned(owner.mapping(offset, owner.access)?, Change::View(None)) }?;
         }
         // Every chunk completed ARM invalidation and actual-root inspection.
         // Check the entire reservation, including guards, before making any VA
@@ -236,8 +269,8 @@ impl Active {
     #[inline(never)]
     pub(super) unsafe fn change_owned(
         &mut self,
-        original: Mapping,
-        access: Option<Permissions>,
+        mapping: Mapping,
+        change: Change,
     ) -> Result<(), &'static str> {
         // This entry is private to authentic OwnedMapping methods: no safe
         // numeric caller can request removal/protection of kernel mappings.
@@ -246,17 +279,36 @@ impl Active {
             return Err("ARM owned change controls/root changed");
         }
         format_display(before, self.display.is_some())?;
+        const W: usize = boot_store::OWNED_EXTENSION_WRITES;
+        let range = mapping.virtual_range();
         let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
-        tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
         let allocated = tables.report().table_pages;
-        let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
-            .map_err(|_| "ARM owned change preflight rejected")?;
+        let (plan, access) = match change {
+            Change::Map { hhdm } => {
+                boot_store::owned_remap_allowed_bounded::<W>(self.retained, mapping)?;
+                (tables.prepare_owned_remap::<W>(mapping, hhdm), Some(mapping.permissions()))
+            }
+            Change::Reserved { access, hhdm } => {
+                tables.isolate_owned_intention(mapping).map_err(|_| "owned subrange identity mismatch")?;
+                (tables.prepare_owned_change::<W>(mapping, access, Some(hhdm)), access)
+            }
+            Change::View(access) => {
+                tables.isolate_owned_intention(mapping).map_err(|_| "owned subrange identity mismatch")?;
+                (tables.prepare_change::<W>(mapping, access), access)
+            }
+        };
+        let plan = plan.map_err(|_| "ARM owned change preflight rejected")?;
         // SAFETY: same admitted exclusive arena, locally masked PE. Exact old
         // leaves are broken/invalidated before replacement; no other writes.
         let published = unsafe { plan.publish(|writes| {
             use aluminos_memory::tables::{ExtensionWrite, TableError};
-            const W: usize = boot_store::OWNED_EXTENSION_WRITES;
             if writes.len() > W { return Err(TableError::Capacity); }
+            if matches!(change, Change::Map { .. }) {
+                asm!("dsb ishst", options(nostack, preserves_flags));
+                let made = self.publication.publish_bounded::<W>(writes, allocated);
+                invalidate_mapping(range);
+                return made;
+            }
             let mut phase = [ExtensionWrite { table: aluminos_memory::tables::TableId(0), table_address: PhysAddr::new(0), slot: 0, expected: 0, value: 0 }; W];
             for (dst, src) in phase.iter_mut().zip(writes) {
                 *dst = ExtensionWrite { value: 0, ..*src };
@@ -267,7 +319,7 @@ impl Active {
             // Execution, stack, vectors and arena remain in unchanged high RAM.
             {
                 let broken = self.publication.replace_bounded::<W>(&phase[..writes.len()], allocated, 0);
-                invalidate_mapping(original.virtual_range());
+                invalidate_mapping(range);
                 broken?;
                 let mut count = 0;
                 for src in writes {
@@ -277,8 +329,20 @@ impl Active {
                     }
                 }
                 let made = self.publication.publish_bounded::<W>(&phase[..count], allocated);
-                invalidate_mapping(original.virtual_range());
+                invalidate_mapping(range);
                 made
+            }
+        }).inspect(|_| {
+            if access.is_some_and(Permissions::executable) {
+                // All leaves are readable and verified. Complete data cleans to
+                // PoU before discarding stale instructions on all sharing CPUs.
+                let ctr: u64;
+                asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack, preserves_flags));
+                let line = 4usize << ((ctr >> 16) & 15);
+                for va in (range.start().get()..range.end().get()).step_by(line) {
+                    asm!("dc cvau, {}", in(reg) va, options(nostack, preserves_flags));
+                }
+                asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags));
             }
         }) };
         let report = match published {

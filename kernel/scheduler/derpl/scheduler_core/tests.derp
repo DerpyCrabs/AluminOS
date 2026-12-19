@@ -1,0 +1,463 @@
+import entity.{ ScPriority, FAIR, IDLE, CRITICAL, BOOST_SLICE, SOLO_SLICE, mobile, effective };
+import eevdf.{ ScTime, lag };
+import topology.{ ScCpu, pack, unpack };
+import wait.{ ScPark, OK, BUSY, FULL, WOKEN, TIMEOUT, CHANGED, INVALID, CANCELLED, RETRY };
+import c_abi.{ ScConfig, sc_open, sc_close, sc_entity, sc_register, sc_release, sc_enqueue, sc_snapshot, sc_epoch,
+    sc_util, sc_update, sc_delta, sc_priority, sc_win32, sc_boost, sc_task, sc_queue, sc_pick, sc_tick, sc_finish,
+    sc_remove, sc_change, sc_topology, sc_select, sc_victim, sc_migration, sc_affinity, sc_steal, sc_foreground,
+    sc_spawn, sc_join, sc_collect, sc_eligible, sc_kick, sc_stats, sc_observe, sc_park, sc_wake, sc_poll, sc_deadline, sc_zombie, sc_preempt, sc_defer,
+    DETACH, SLEEP, REQUEUE, YIELD, EXIT };
+
+fn open(combined: bool) -> u64 can(Panic, LockLevel <= 2) {
+    let ranks = [852u16, 288u16];
+    let cfg = ScConfig { cpus: 2, capacity: 4096, per_home: 4096, combined: combined };
+    let id = sc_open(cfg, ranks[..]);
+    assert(id > 0);
+    return id;
+}
+
+fn time(now: u64, elapsed: u64) -> ScTime {
+    return ScTime { now: now, elapsed: elapsed, ..default };
+}
+
+fn add(id: u64, tid: u64, cpu: usize, class_id: u8, nice: i8) can(Panic, LockLevel <= 2) {
+    let e = sc_priority(sc_entity(cpu, true, 3, 0), ScPriority { class_id: class_id, nice: nice });
+    assert_eq(sc_register(id, tid, e), OK);
+    assert_eq(sc_enqueue(id, tid, cpu, cpu, 0, false).status, OK);
+}
+
+fn drain(id: u64, n: usize) can(Panic, LockLevel <= 2) {
+    for i in 0usize..n {
+        let tid = (i as u64) +% 1;
+        let t = sc_task(id, tid, 0);
+        if t.state == 2 { assert_eq(sc_remove(id, tid, 0).tid, tid); }
+        assert(sc_release(id, tid, t.entity.lifecycle_home as usize, t.state == 5));
+    }
+    assert(sc_close(id));
+}
+
+@test
+fn admission_and_home_reservations() can(Panic, LockLevel <= 2) {
+    let ranks = [852u16, 288u16];
+    let cfg = ScConfig { cpus: 2, capacity: 4, per_home: 1, ..default };
+    let id = sc_open(cfg, ranks[..]);
+    let other = open(false);
+    assert(id != other);
+    assert_eq(sc_open(cfg, ranks[..]), 0u64);
+    assert(sc_snapshot(id, 0).idle);
+    let e = sc_entity(0, true, 3, 0);
+    assert_eq(sc_register(id, 1, e), OK);
+    assert_eq(sc_register(id, 1, e), BUSY);
+    assert(!sc_close(id));
+    assert(sc_migration(id, true));
+    assert_eq(sc_enqueue(id, 1, 0, 0, 0, true).status, OK);
+    assert_eq(sc_steal(id, 1, 64, false, 1).tid, 1u64);
+    assert_eq(sc_register(id, 2, e), FULL);
+    let p = sc_pick(id, 1, 3);
+    assert(p.migrated);
+    assert_eq(sc_steal(id, 0, 1, false, 4).tid, 0u64);
+    assert_eq(sc_finish(id, 1, p.ticket, time(10, 7), EXIT, 77).notify, 1u64);
+    assert_eq(sc_zombie(id, 0), 1u64);
+    assert_eq(sc_task(id, 1, 99).exit_code, 77u64);
+    assert_eq(sc_task(id, 1, 99).runtime, 7u64);
+    assert(!sc_release(id, 1, 1, true));
+    assert(sc_release(id, 1, 0, true));
+    assert(!sc_release(id, 1, 0, true));
+    assert_eq(sc_register(id, 2, e), OK);
+    assert(sc_release(id, 2, 0, false));
+    assert(sc_close(id));
+    let fresh = open(false);
+    assert(fresh != id);
+    assert(!sc_close(id));
+    assert(sc_close(fresh));
+    assert(sc_close(other));
+}
+
+@test
+fn pelt_decay_fractional_bursts_and_dequeue() can(Panic) {
+    let initial = sc_util(0, 0);
+    let burst = sc_update(initial, 200000, true, 1024, 1024, false);
+    assert_eq(burst.util_avg, 45u16);
+    assert_eq(burst.sub_ms_ns, 0u32);
+    let rise = sc_update(initial, 4000000, true, 1024, 1024, true);
+    assert_eq(rise.util_avg, 647u16);
+    assert_eq(rise.ewma_dequeue, 404u16);
+    assert_eq(sc_update(rise, 36000000, false, 1024, 1024, false).util_avg, 238u16);
+    let busy = sc_update(initial, 40000000, true, 384, 512, false);
+    assert_eq(busy.util_avg, 192u16);
+    let short = sc_update(busy, 40500000, false, 0, 0, false);
+    assert_eq(short.util_avg, 189u16);
+    assert_eq(short.sub_ms_ns, 500000u32);
+    assert_eq(sc_update(short, 39999999, false, 0, 0, false).util_avg, 189u16);
+    assert_eq(sc_update(short, u64.MAX, false, 0, 0, false).util_avg, 0u16);
+    assert_eq(sc_util(65535, 1).util_avg, 1024u16);
+}
+
+@test
+fn exact_virtual_time_and_sleep_credit() can(Panic, LockLevel <= 2) {
+    assert_eq(sc_delta(u64.MAX, 1024, 0), u64.MAX);
+    assert_eq(sc_delta(3000000, 15, 286331153), 204799999u64);
+    assert_eq(sc_win32(15).class_id, CRITICAL);
+    assert_eq(sc_win32(-2).nice, 10i8);
+    assert_eq(sc_win32(-3).class_id, IDLE);
+    assert_eq(lag(0, u64.MAX, 3000000, false), -6000000i64);
+    assert_eq(lag(0, u64.MAX, 3000000, true), 0i64);
+    assert_eq(lag(u64.MAX, 0, 3000000, true), 3000000i64);
+    let id = open(false);
+    var e = sc_entity(0, false, 0, 0);
+    e.vruntime = u64.MAX - 100;
+    assert_eq(sc_register(id, 1, e), OK);
+    assert_eq(sc_enqueue(id, 1, 0, 0, 0, false).status, OK);
+    e.vruntime = u64.MAX;
+    assert_eq(sc_register(id, 2, e), OK);
+    assert_eq(sc_enqueue(id, 2, 0, 0, 0, false).status, OK);
+    assert_eq(sc_queue(id, 0, 0, SOLO_SLICE).average, u64.MAX - 50);
+    let x = sc_pick(id, 0, 0);
+    assert_eq(x.tid, 1u64);
+    assert_eq(sc_finish(id, 0, x.ticket, time(0, 0), SLEEP, 0).status, OK);
+    assert_eq(sc_task(id, 1, 0).entity.vlag, 50i64);
+    assert_eq(sc_enqueue(id, 1, 0, 0, 0, true).status, OK);
+    assert_eq(sc_task(id, 1, 0).entity.vruntime, u64.MAX - 50);
+    assert_eq(sc_task(id, 1, 0).entity.deadline, u64.MAX);
+    drain(id, 2);
+}
+
+@test
+fn weighted_service_and_tick_rounding() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    add(id, 1, 0, FAIR, -5);
+    add(id, 2, 0, FAIR, 5);
+    var high = 0usize;
+    for i in 0usize..1200usize {
+        let now = (i as u64) * 500000;
+        let x = sc_pick(id, 0, now);
+        if x.tid == 1 { high += 1; }
+        assert_eq(sc_tick(id, 0, x.ticket, time(now + 500000, 500000)).status, OK);
+        assert_eq(sc_finish(id, 0, x.ticket, time(now + 500000, 0), REQUEUE, 0).status, OK);
+    }
+    assert(high >= 1060 && high <= 1108);
+    drain(id, 2);
+    let pair = open(true);
+    add(pair, 1, 0, FAIR, -5);
+    let p = sc_pick(pair, 0, 0);
+    assert_eq(sc_tick(pair, 0, p.ticket, time(3, 3)).status, OK);
+    assert_eq(sc_finish(pair, 0, p.ticket, time(7, 4), DETACH, 0).status, OK);
+    assert_eq(sc_task(pair, 1, 7).entity.vruntime, sc_delta(7, 3121, 1376151));
+    assert_eq(sc_finish(pair, 0, p.ticket, time(8, 1), DETACH, 0).status, INVALID);
+    drain(pair, 1);
+}
+
+@test
+fn ties_budget_and_priority() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    add(id, 1, 0, FAIR, 0);
+    add(id, 2, 0, FAIR, 0);
+    add(id, 3, 0, FAIR, 0);
+    let x = sc_pick(id, 0, 0);
+    assert_eq(x.tid, 1u64);
+    assert_eq(sc_queue(id, 0, 0, SOLO_SLICE).remaining, 3000000u64);
+    assert_eq(sc_finish(id, 0, x.ticket, time(0, 0), YIELD, 0).status, OK);
+    assert_eq(sc_task(id, 1, 0).entity.deadline, 3000001u64);
+    let y = sc_pick(id, 0, 0);
+    assert_eq(y.tid, 3u64);
+    assert(sc_change(id, 2, ScPriority { class_id: CRITICAL, nice: 0 }, 0).preempt);
+    assert_eq(sc_finish(id, 0, y.ticket, time(0, 0), REQUEUE, 0).status, OK);
+    let z = sc_pick(id, 0, 0);
+    assert_eq(z.tid, 2u64);
+    assert(sc_tick(id, 0, z.ticket, time(950000, 950000)).preempt);
+    assert_eq(sc_finish(id, 0, z.ticket, time(950000, 0), REQUEUE, 0).status, OK);
+    let f = sc_pick(id, 0, 950000);
+    assert(f.tid != 2);
+    assert_eq(sc_finish(id, 0, f.ticket, time(1000000, 50000), REQUEUE, 0).status, OK);
+    let c = sc_pick(id, 0, 1000000);
+    assert_eq(c.tid, 2u64);
+    assert_eq(sc_finish(id, 0, c.ticket, time(1002000, 2000), YIELD, 0).status, OK);
+    let next = sc_pick(id, 0, 1002000);
+    assert(next.tid != 2);
+    assert_eq(sc_finish(id, 0, next.ticket, time(1002000, 0), DETACH, 0).status, OK);
+    drain(id, 3);
+}
+
+@test
+fn concentrated_ready_set() can(Panic, LockLevel <= 2) {
+    let id = open(true);
+    for i in 0usize..257usize { add(id, (i as u64) + 1, 0, FAIR, 0); }
+    assert_eq(sc_change(id, 257, ScPriority { class_id: CRITICAL, nice: 0 }, 0).status, OK);
+    let p = sc_pick(id, 0, 0);
+    assert_eq(p.tid, 257u64);
+    assert_eq(sc_snapshot(id, 0).running, 255u8);
+    assert_eq(sc_snapshot(id, 0).util_sum, 65535u16);
+    assert_eq(sc_finish(id, 0, p.ticket, time(0, 0), DETACH, 0).status, OK);
+    for i in 0usize..256usize {
+        let x = sc_pick(id, 0, 0);
+        assert_eq(x.tid, (i as u64) + 1);
+        assert_eq(sc_finish(id, 0, x.ticket, time(0, 0), DETACH, 0).status, OK);
+    }
+    drain(id, 257);
+}
+
+@test
+fn hybrid_packing_boost_and_victims() can(Panic) {
+    var ranks = [574u16; 16];
+    for i in 0usize..6usize { ranks[i] = 850; }
+    ranks[2] = 852;
+    ranks[3] = 852;
+    ranks[14] = 281;
+    ranks[15] = 281;
+    var table = [ScCpu { ..default }; 16];
+    let topo = sc_topology(16, ranks[..], table.as_mut_slice());
+    assert(topo.hybrid);
+    assert_eq(table[14].capacity, 258u16);
+    var e = sc_entity(14, true, u64.MAX, 0);
+    assert_eq(sc_select(e, topo, table[..], 0, 0), 2usize);
+    e.util = sc_util(4, 0);
+    assert_eq(sc_select(e, topo, table[..], 0, 0), 14usize);
+    let b = sc_boost(e, 900, 100000000, 0);
+    assert_eq(b.slice_ns, BOOST_SLICE);
+    assert_eq(effective(b, 1), 900u16);
+    assert_eq(sc_select(b, topo, table[..], 0, 1), 2usize);
+    assert_eq(sc_select(b, topo, table[..], 0, 100000000), 14usize);
+    table[14].idle = false;
+    table[15].idle = false;
+    table[14].misfit_util = 512;
+    assert_eq(sc_select(e, topo, table[..], 0, 1), 2usize);
+    let v = sc_victim(2, topo, table[..]);
+    assert(v.pull && v.cpu == 14);
+    table[14].queued_mig = 1;
+    table[1].queued_mig = 8;
+    let q = sc_victim(2, topo, table[..]);
+    assert(!q.pull && q.cpu == 14 && q.prefer_misfit);
+    let saved = pack(table[14]);
+    assert_eq(pack(unpack(saved, 258)), saved);
+    e.allowed = 0;
+    assert_eq(sc_select(e, topo, table[..], 0, 0), 64usize);
+}
+
+@test
+fn guards_pulls_and_foreground() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    add(id, 1, 1, FAIR, 0);
+    let p = sc_pick(id, 1, 0);
+    assert_eq(sc_affinity(id, 1, p.ticket, 0, 1, 0).status, INVALID);
+    assert(sc_migration(id, true));
+    assert_eq(sc_affinity(id, 1, p.ticket, 1, 0, 0).status, OK);
+    assert_eq(sc_affinity(id, 1, p.ticket, 1, 0, 0).status, OK);
+    assert_eq(sc_finish(id, 1, p.ticket, time(1, 1), SLEEP, 0).status, OK);
+    assert(!mobile(sc_task(id, 1, 1).entity));
+    assert_eq(sc_enqueue(id, 1, 1, 1, 1, true).status, OK);
+    assert_eq(sc_steal(id, 0, 1, true, 1).tid, 0u64);
+    let x = sc_pick(id, 1, 2);
+    assert_eq(sc_affinity(id, 1, x.ticket, 2, 0, 2).status, OK);
+    assert_eq(sc_affinity(id, 1, x.ticket, 2, 0, 2).status, OK);
+    assert_eq(sc_affinity(id, 1, x.ticket, 2, 0, 2).status, INVALID);
+    assert_eq(sc_deadline(id, 1, 2, SOLO_SLICE).at, 1000002u64);
+    assert_eq(sc_affinity(id, 1, x.ticket, 0, 2, 2).status, OK);
+    let step = ScTime { now: 16000002, elapsed: 16000000, cap: 330, ..default };
+    assert_eq(sc_tick(id, 1, x.ticket, step).status, OK);
+    assert(sc_snapshot(id, 1).misfit_util > 0);
+    assert_eq(sc_steal(id, 0, 64, false, 16000002).notify, 0u64);
+    assert_eq(sc_affinity(id, 1, x.ticket, 0, 3, 16000002).status, OK);
+    assert_eq(sc_steal(id, 0, 64, false, 16000002).notify, 2u64);
+    assert_eq(sc_queue(id, 1, 16000002, SOLO_SLICE).pull, 1u64);
+    assert(sc_foreground(id, 900, 100000000));
+    assert_eq(sc_finish(id, 1, x.ticket, time(16000002, 0), REQUEUE, 0).cpu, 0usize);
+    assert_eq(sc_task(id, 1, 16000002).entity.boost_floor, 900u16);
+    drain(id, 1);
+}
+
+@test
+fn park_any_fifo_race_cancel_and_timeout() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    let e = sc_entity(0, true, 3, 0);
+    for i in 1usize..4usize { assert_eq(sc_register(id, i as u64, e), OK); }
+    let keys = [10u64, 20u64, 20u64];
+    var p = ScPark { observed: sc_observe(id), now: 5, timed: true, deadline: 5, unchanged: false };
+    assert_eq(sc_park(id, 1, 0, keys[..], p).status, CHANGED);
+    p.unchanged = true;
+    assert_eq(sc_park(id, 1, 0, keys[..], p).status, TIMEOUT);
+    p.deadline = 10;
+    assert_eq(sc_wake(id, 20, 1, false).count, 0usize);
+    assert_eq(sc_park(id, 1, 0, keys[..], p).status, RETRY);
+    p.observed = sc_observe(id);
+    let c = sc_park(id, 3, 1, keys[..], p);
+    let a = sc_park(id, 1, 1, keys[..], p);
+    let b = sc_park(id, 2, 0, keys[..], p);
+    assert(c.status == OK && a.status == OK && b.status == OK);
+    assert_eq(sc_park(id, 3, 1, keys[..], p).status, BUSY);
+    assert_eq(sc_enqueue(id, 3, 1, 1, 6, true).status, BUSY);
+    assert(!sc_release(id, 3, 0, false));
+    assert_eq(sc_deadline(id, 1, 6, SOLO_SLICE).at, 10u64);
+    assert_eq(sc_wake(id, 20, 0, false).count, 0usize);
+    let w = sc_wake(id, 20, 2, false);
+    assert_eq(w.count, 2usize);
+    assert_eq(w.notify, 2u64);
+    assert_eq(sc_epoch(id, 1), 1u64);
+    assert_eq(sc_poll(id, 3, 0, c.generation, 10, true, false).status, INVALID);
+    assert_eq(sc_poll(id, 3, 1, c.generation, 10, true, false).status, WOKEN);
+    assert_eq(sc_poll(id, 1, 1, a.generation, 10, false, false).status, WOKEN);
+    assert_eq(sc_poll(id, 1, 1, a.generation, 10, true, false).status, OK);
+    assert_eq(sc_poll(id, 2, 0, b.generation, 10, false, false).status, OK);
+    assert_eq(sc_poll(id, 2, 0, b.generation, 10, true, false).status, TIMEOUT);
+    assert_eq(sc_wake(id, 10, 3, false).count, 0usize);
+    p.observed = sc_observe(id);
+    p.timed = false;
+    let again = sc_park(id, 2, 0, keys[..], p);
+    assert(again.generation > b.generation);
+    assert_eq(sc_poll(id, 2, 0, b.generation, 11, false, true).status, INVALID);
+    assert_eq(sc_poll(id, 2, 0, again.generation, 11, false, true).status, CANCELLED);
+    assert_eq(sc_wake(id, 20, 3, false).count, 0usize);
+    drain(id, 3);
+}
+
+@test
+fn wake_between_registration_and_switch_out() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    add(id, 1, 0, FAIR, 0);
+    let x = sc_pick(id, 0, 0);
+    let keys = [99u64];
+    let wait = sc_park(id, 1, 0, keys[..], ScPark { observed: sc_observe(id), now: 1, ..default });
+    assert_eq(wait.status, OK);
+    assert_eq(sc_wake(id, 99, 1, true).notify, 1u64);
+    assert_eq(sc_poll(id, 1, 0, wait.generation, 2, false, false).status, BUSY);
+    assert_eq(sc_finish(id, 0, x.ticket, time(4000000, 4000000), SLEEP, 0).status, OK);
+    let out = sc_poll(id, 1, 0, wait.generation, 4000001, false, false);
+    assert(out.fork_reset && out.status == WOKEN);
+    assert_eq(sc_task(id, 1, 4000001).entity.util.util_avg, 512u16);
+    assert_eq(sc_enqueue(id, 1, 64, 0, 4000001, true).status, OK);
+    drain(id, 1);
+}
+
+@test
+fn coalesced_irq_and_task_local_tail() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    for i in 0usize..100usize { let _ = sc_kick(id, 1, false); }
+    assert_eq(sc_stats(id).coalesced, 99u64);
+    assert_eq(sc_epoch(id, 1), 1u64);
+    assert_eq(sc_kick(id, 1, true), 0u64);
+    assert_eq(sc_kick(id, 1, false), 2u64);
+    add(id, 1, 0, FAIR, 0);
+    let x = sc_pick(id, 0, 0);
+    assert_eq(sc_preempt(id, 0, x.ticket, false, true, false), 0u32);
+    assert_eq(sc_preempt(id, 0, x.ticket, true, false, false), 1u32);
+    assert(sc_defer(id, 0));
+    assert_eq(sc_preempt(id, 0, x.ticket, true, false, false), 2u32);
+    assert_eq(sc_preempt(id, 0, x.ticket, true, true, false), 0u32);
+    assert_eq(sc_preempt(id, 0, x.ticket, true, false, true), 3u32);
+    assert_eq(sc_preempt(id, 0, x.ticket, true, false, false), 2u32);
+    assert_eq(sc_preempt(id, 0, x.ticket, true, false, true), 0u32);
+    assert_eq(sc_finish(id, 0, x.ticket, time(0, 0), DETACH, 0).status, OK);
+    drain(id, 1);
+}
+
+@test
+fn spawn_collect_and_timer() can(Panic, LockLevel <= 2) {
+    let id = open(false);
+    assert_eq(sc_spawn(id, 1, 0, true, 4, 0).status, FULL);
+    assert_eq(sc_spawn(id, 1, 0, true, 2, 0).cpu, 1usize);
+    assert_eq(sc_snapshot(id, 1).tier, 1u8);
+    assert(sc_eligible(id, 1, 0));
+    assert(!sc_eligible(id, 1, 1));
+    let p = sc_pick(id, 1, 10);
+    assert(p.migrated);
+    assert_eq(sc_stats(id).migrations, 0u64);
+    let keys = [7u64];
+    let cond = ScPark { observed: sc_observe(id), now: 10, timed: true, deadline: 20, ..default };
+    assert_eq(sc_park(id, 1, 1, keys[..], cond).status, OK);
+    assert_eq(sc_finish(id, 1, p.ticket, time(11, 1), SLEEP, 0).status, OK);
+    assert_eq(sc_spawn(id, 2, 1, false, 0, 12).status, OK);
+    let peer = sc_pick(id, 1, 12);
+    assert_eq(sc_deadline(id, 1, 12, SOLO_SLICE).at, 20u64);
+    assert_eq(sc_deadline(id, 1, 25, SOLO_SLICE).at, 25u64);
+    assert(sc_collect(id, 1, 25, false).preempt);
+    assert_eq(sc_task(id, 1, 25).state, 4u32);
+    assert_eq(sc_collect(id, 1, 25, true).woken, 1usize);
+    assert_eq(sc_task(id, 1, 25).wake, TIMEOUT);
+    assert_eq(sc_finish(id, 1, peer.ticket, time(25, 13), DETACH, 0).status, OK);
+    assert_eq(sc_wake(id, 7, 1, false).count, 0usize);
+    assert(sc_migration(id, true));
+    let x = sc_pick(id, 1, 26);
+    assert_eq(sc_affinity(id, 1, x.ticket, 0, 3, 26).status, OK);
+    let next = ScPark { observed: sc_observe(id), now: 26, ..default };
+    assert_eq(sc_park(id, 1, 1, keys[..], next).status, OK);
+    assert_eq(sc_wake(id, 7, 1, true).notify, 2u64);
+    assert_eq(sc_collect(id, 1, 27, true).woken, 0usize);
+    assert_eq(sc_finish(id, 1, x.ticket, time(27, 1), SLEEP, 0).status, OK);
+    assert_eq(sc_collect(id, 1, 28, false).woken, 1usize);
+    assert_eq(sc_task(id, 1, 28).cpu, 0usize);
+    assert_eq(sc_task(id, 1, 28).wake, WOKEN);
+    assert_eq(sc_task(id, 1, 28).entity.util.last_update_ns, 28u64);
+    drain(id, 2);
+}
+
+@test
+fn collection_order_and_expired_publication() can(Panic, LockLevel <= 2) {
+    let id = open(true);
+    for j in 1usize..5usize {
+        assert_eq(sc_register(id, j as u64, sc_entity(0, j != 4, if j == 4 { 0u64 } else { 3u64 }, 0)), OK);
+    }
+    let ids = [2u64, 1u64, 3u64, 4u64];
+    let keys = [100u64];
+    let p = ScPark { now: 0, timed: true, deadline: 9, observed: sc_observe(id), ..default };
+    for j in 0usize..4usize { assert_eq(sc_park(id, ids[j], 0, keys[..], p).status, OK); }
+    assert_eq(sc_wake(id, 100, 4, false).count, 4usize);
+    assert_eq(sc_deadline(id, 0, 7, SOLO_SLICE).at, 9u64);
+    let irq = sc_collect(id, 0, 9, false);
+    assert(irq.preempt && irq.woken == 0);
+    assert_eq(sc_collect(id, 0, 9, true).woken, 4usize);
+    let expected = [4u64, 2u64, 3u64, 1u64];
+    for j in 0usize..4usize {
+        let x = sc_pick(id, 0, 9);
+        assert_eq(x.tid, expected[j]);
+        assert_eq(sc_task(id, x.tid, 9).wake, WOKEN);
+        assert_eq(sc_finish(id, 0, x.ticket, time(9, 0), EXIT, 0).notify, 0u64);
+    }
+    assert(!sc_deadline(id, 0, 10, SOLO_SLICE).valid);
+    drain(id, 4);
+}
+
+@test
+fn remote_exit_drains_once_and_pins_joiner() can(Panic, LockLevel <= 2) {
+    let id = open(true);
+    assert_eq(sc_spawn(id, 1, 0, true, 3, 0).status, OK);
+    assert_eq(sc_spawn(id, 2, 0, true, 2, 0).cpu, 1usize);
+    assert(sc_migration(id, true));
+    let a = sc_pick(id, 0, 0);
+    let b = sc_pick(id, 1, 0);
+    assert_eq(sc_join(id, 0, a.ticket, 1).status, BUSY);
+    assert_eq(sc_join(id, 0, a.ticket, 2).status, OK);
+    assert_eq(sc_wake(id, 2, 1, false).count, 0usize);
+    assert_eq(sc_finish(id, 0, a.ticket, time(1, 1), SLEEP, 0).status, OK);
+    assert_eq(sc_finish(id, 1, b.ticket, time(2, 2), EXIT, 77).notify, 1u64);
+    assert_eq(sc_queue(id, 0, 2, SOLO_SLICE).zombies, 1usize);
+    assert_eq(sc_zombie(id, 0), 2u64);
+    assert_eq(sc_zombie(id, 0), 0u64);
+    assert_eq(sc_queue(id, 0, 2, SOLO_SLICE).zombies, 0usize);
+    assert_eq(sc_task(id, 2, 2).state, 5u32);
+    assert_eq(sc_collect(id, 0, 2, true).woken, 1usize);
+    assert_eq(sc_steal(id, 1, 0, false, 2).tid, 0u64);
+    let next = sc_pick(id, 0, 3);
+    assert_eq(next.tid, 1u64);
+    assert(!mobile(sc_task(id, 1, 3).entity));
+    let done = sc_join(id, 0, next.ticket, 2);
+    assert_eq(done.status, WOKEN);
+    assert_eq(done.code, 77u64);
+    assert(mobile(sc_task(id, 1, 3).entity));
+    assert_eq(sc_join(id, 0, next.ticket, 2).status, INVALID);
+    assert_eq(sc_finish(id, 0, next.ticket, time(4, 1), DETACH, 0).status, OK);
+    drain(id, 1);
+}
+
+@test
+fn irq_observes_kick_once_and_combined_charge_saturates() can(Panic, LockLevel <= 2) {
+    let id = open(true);
+    add(id, 1, 0, FAIR, 19);
+    let p = sc_pick(id, 0, 0);
+    assert_eq(sc_kick(id, 0, false), 1u64);
+    assert(sc_collect(id, 0, 1, false).preempt);
+    assert(!sc_collect(id, 0, 1, false).preempt);
+    assert_eq(sc_finish(id, 0, p.ticket, time(u64.MAX, u64.MAX), DETACH, 0).status, OK);
+    let e = sc_task(id, 1, u64.MAX).entity;
+    assert_eq(e.vruntime, u64.MAX);
+    assert_eq(e.deadline, u64.MAX);
+    drain(id, 1);
+}

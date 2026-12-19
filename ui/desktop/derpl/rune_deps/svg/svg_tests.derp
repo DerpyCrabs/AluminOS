@@ -1,0 +1,241 @@
+import svg.{ with_rendered_bgra };
+
+// The shell has these capabilities and writes back into the callback slice.
+fn sample(doc: Slice[u8], x: usize, y: usize) -> u32 can(Alloc, Ffi) {
+    var pixel = 0u32;
+    let ok = with_rendered_bgra(doc, 16i32, 16i32, 0.0, 0.0, 16.0, 16.0, |p, stride| {
+            if stride != 64usize || p.len() != 1024usize { return false; }
+            let i = y * stride + x * 4usize;
+            pixel = (p[i] as u32) | ((p[i + 1usize] as u32) << 8u32) |
+            ((p[i + 2usize] as u32) << 16u32) | ((p[i + 3usize] as u32) << 24u32);
+            p[i] = 0u8;
+            return true;
+        });
+    return if ok { pixel } else { 1u32 };
+}
+
+fn mask(doc: Slice[u8]) -> u32 can(Alloc) {
+    var hash = 0u32;
+    let ok = with_rendered_bgra(doc, 16i32, 16i32, 0.0, 0.0, 16.0, 16.0, |p, stride| {
+            for i in 0usize..256usize { hash = hash *% 31u32 +% (p[i * 4usize + 3usize] as u32); }
+            return stride == 64usize;
+        });
+    return if ok { hash } else { 0u32 };
+}
+
+@test
+fn bgra_premultiplied() can(Alloc, Ffi, Panic) {
+    let doc = "<?xml version=\"1.0\"?><svg width=\"8\" height=\"8\"><!-- ink --><rect width='8' height='8' fill='#ff8040' fill-opacity='.5'/></svg>";
+    assert(sample(doc, 15usize, 15usize) == 0x80804020u32);
+}
+
+@test
+fn viewport_meet_inset_and_origin() can(Alloc, Panic) {
+    let doc = "<svg viewBox='-2 5 4 2'><rect x='-2' y='5' width='4' height='2'/></svg>";
+    assert(with_rendered_bgra(doc, 12i32, 11i32, 2.0, 1.0, 8.0, 8.0, |p, stride| {
+            if stride != 48usize || p.len() != 528usize { return false; }
+            for y in 0usize..11usize {
+                for x in 0usize..12usize {
+                    let inside = x >= 2usize && x < 10usize && y >= 3usize && y < 7usize;
+                    if p[y * stride + x * 4usize + 3usize] != (if inside { 255u8 } else { 0u8 }) { return false; }
+                }
+            }
+            return true;
+        }));
+}
+
+@test
+fn tab_face_stretches() can(Alloc, Ffi, Panic) {
+    let doc = "<svg viewBox='0 0 8 4' preserveAspectRatio='none'><path fill='#abc' d='M0 4V2Q0 0 2 0H6q2 0 2 2v2Z'/></svg>";
+    assert(sample(doc, 8usize, 0usize) == 0xffaabbccu32);
+    assert(sample(doc, 0usize, 0usize) == 0u32);
+}
+
+@test
+fn inherited_ink_and_overrides() can(Alloc, Ffi, Panic) {
+    let doc = "<svg fill='currentColor'><g color='red'><rect width='8' height='16'/><g fill='white'><rect x='3' width='2' height='16'/></g></g><rect x='8' width='8' height='16'/></svg>";
+    assert(sample(doc, 1usize, 2usize) == 0xffff0000u32);
+    assert(sample(doc, 4usize, 2usize) == 0xffffffffu32);
+    assert(sample(doc, 9usize, 2usize) == 0xffb4b4bdu32);
+}
+
+@test
+fn group_alpha_is_applied_once() can(Alloc, Ffi, Panic) {
+    let doc = "<svg opacity='.5'><g opacity='50%'><rect width='12' height='16' fill='red'/><rect x='4' width='12' height='16' fill='blue'/></g></svg>";
+    assert(sample(doc, 2usize, 3usize) == 0x40400000u32);
+    assert(sample(doc, 5usize, 3usize) == 0x40000040u32);
+}
+
+@test
+fn source_over_in_document_order() can(Alloc, Ffi, Panic) {
+    let doc = "<svg><rect width='16' height='16' fill='red' opacity='.5'/><circle cx='8' cy='8' r='6' fill='blue' fill-opacity='.5'/></svg>";
+    assert(sample(doc, 8usize, 8usize) == 0xc0400080u32);
+    assert(sample(doc, 0usize, 0usize) == 0x80800000u32);
+}
+
+@test
+fn ellipse_and_rounded_rect() can(Alloc, Ffi, Panic) {
+    let doc = "<svg><ellipse cx='8' cy='4' rx='7' ry='2'/><rect y='8' width='16' height='8' ry='4' fill='red'/></svg>";
+    assert(sample(doc, 2usize, 4usize) == 0xff000000u32);
+    assert(sample(doc, 8usize, 6usize) == 0u32);
+    assert(sample(doc, 0usize, 8usize) == 0u32);
+    assert(sample(doc, 8usize, 8usize) == 0xffff0000u32);
+    assert(sample(doc, 0usize, 12usize) > 0u32);
+}
+
+@test
+fn polyline_is_open_polygon_is_closed() can(Alloc, Ffi, Panic) {
+    let doc = "<svg fill='none' stroke='black' stroke-width='2'><polyline points='1,1 7,1 7,7'/><polygon points='9 9,15 9,15 15'/></svg>";
+    assert(sample(doc, 3usize, 3usize) == 0u32);
+    assert(sample(doc, 11usize, 11usize) > 0u32);
+    assert(sample(doc, 4usize, 1usize) == 0xff000000u32);
+}
+
+@test
+fn repeated_coordinates_and_nonzero_winding() can(Alloc, Ffi, Panic) {
+    let doc = "<svg><path d='M1,1 15,1V15H1Z m3 3v8h8v-8z'/></svg>";
+    assert(sample(doc, 2usize, 6usize) == 0xff000000u32);
+    assert(sample(doc, 5usize, 6usize) == 0u32);
+    assert(mask(doc) == mask("<svg><path d='m1 1 14 0 0 14-14 0zM4 4L4 12l8 0 0-8z'/></svg>"));
+}
+
+@test
+fn signs_decimals_and_exponents() can(Alloc, Panic) {
+    let doc = "<svg><path d='M.5.5L1.55e1+.5l-7.5 14.5Z'/></svg>";
+    assert(mask(doc) != 0u32);
+    assert(mask(doc) == mask("<svg><polygon points='0.5,0.5 15.5,0.5 8,15'/></svg>"));
+}
+
+@test
+fn cubic_smooth_absolute_relative() can(Alloc, Panic) {
+    let smooth = "<svg><path d='M0 8c0-6 4-6 4 0S8 14 8 8s4-6 4 0S16 14 16 8'/></svg>";
+    let explicit = "<svg><path d='M0 8C0 2 4 2 4 8C4 14 8 14 8 8C8 2 12 2 12 8C12 14 16 14 16 8'/></svg>";
+    assert(mask(smooth) != 0u32);
+    assert(mask(smooth) == mask(explicit));
+}
+
+@test
+fn quadratic_smooth_absolute_relative() can(Alloc, Panic) {
+    let smooth = "<svg><path d='M0 8Q2 0 4 8T8 8t4 0 4 0'/></svg>";
+    let explicit = "<svg><path d='M0 8q2-8 4 0 2 8 4 0 2-8 4 0 2 8 4 0'/></svg>";
+    assert(mask(smooth) != 0u32);
+    assert(mask(smooth) == mask(explicit));
+}
+
+@test
+fn arcs_compact_flags_and_radii_correction() can(Alloc, Ffi, Panic) {
+    let doc = "<svg><path d='M2 8a1 1 0 0112 0A6 6 0 0 1 2 8Z'/></svg>";
+    assert(sample(doc, 8usize, 3usize) == 0xff000000u32);
+    assert(sample(doc, 8usize, 12usize) == 0xff000000u32);
+    assert(sample(doc, 1usize, 8usize) == 0u32);
+    assert(mask(doc) == mask("<svg><path d='M2 8A6 6 0 0 0 14 8a6 6 0 00-12 0Z'/></svg>"));
+}
+
+@test
+fn large_arc_and_rotated_ellipse() can(Alloc, Ffi, Panic) {
+    let large = "<svg><path d='M8 2A6 6 0 1 0 14 8Z'/></svg>";
+    let small = "<svg><path d='M8 2A6 6 0 0 1 14 8Z'/></svg>";
+    assert(sample(large, 8usize, 8usize) == 0xff000000u32);
+    assert(sample(small, 8usize, 8usize) == 0u32);
+    let rotated = "<svg><path d='M6 8A6 2 90 0 1 10 8a6 2 90 0 1-4 0Z'/></svg>";
+    assert(sample(rotated, 8usize, 4usize) == 0xff000000u32);
+    assert(sample(rotated, 4usize, 8usize) == 0u32);
+}
+
+@test
+fn round_cap_dots_and_antialiasing() can(Alloc, Ffi, Panic) {
+    let doc = "<svg stroke='black' stroke-width='2' stroke-linecap='round'><path d='M8 15h.01M8 4h0'/></svg>";
+    let dot = sample(doc, 7usize, 14usize) >> 24u32;
+    assert(dot > 190u32 && dot < 210u32);
+    assert(sample(doc, 7usize, 3usize) >> 24u32 == dot);
+    assert(sample(doc, 6usize, 14usize) == 0u32);
+}
+
+@test
+fn line_caps_and_stroke_opacity() can(Alloc, Ffi, Panic) {
+    let doc = "<svg fill='none' stroke='white' stroke-width='4' stroke-opacity='.5'><line x1='4' y1='3' x2='12' y2='3'/><path d='M4 8H12' stroke-linecap='square'/><path d='M4 13H12' stroke-linecap='round'/></svg>";
+    assert(sample(doc, 3usize, 3usize) == 0u32);
+    assert(sample(doc, 2usize, 6usize) == 0x80808080u32);
+    let corner = sample(doc, 2usize, 11usize) >> 24u32;
+    assert(corner > 0u32 && corner < 128u32);
+    assert(sample(doc, 4usize, 13usize) == 0x80808080u32);
+}
+
+@test
+fn joins_use_outer_corner() can(Alloc, Ffi, Panic) {
+    let doc = "<svg fill='none' stroke='red' stroke-width='6'><path d='M1 4H5V9'/><path d='M8 4H12V9' stroke-linejoin='bevel'/><path d='M1 12H5V15' stroke-linejoin='round'/></svg>";
+    assert(sample(doc, 7usize, 1usize) == 0xffff0000u32);
+    assert(sample(doc, 14usize, 1usize) == 0u32);
+    let corner = sample(doc, 7usize, 9usize) >> 24u32;
+    assert(corner > 0u32 && corner < 255u32);
+}
+
+@test
+fn invalid_input_and_callback_rejection() can(Alloc, Panic) {
+    var calls = 0usize;
+    let docs = ["", "<g/>", "<svg>", "<svg><g></svg>", "<svg viewBox='0 0 0 2'/>", "<svg><path d='M0'/></svg>", "<svg><path d='M2 3A2 1 0 29 5 5'/></svg>"];
+    for doc in docs {
+        assert(!with_rendered_bgra(doc, 1i32, 1i32, 0.0, 0.0, 1.0, 1.0, |pixels, stride| { calls += 1usize; return true; }));
+    }
+    assert(calls == 0usize);
+    assert(!with_rendered_bgra("<svg/>", 1i32, 1i32, 0.0, 0.0, 1.0, 1.0, |pixels, stride| { calls += 1usize; return false; }));
+    assert(calls == 1usize);
+}
+
+@test
+fn rotate_around_center() can(Alloc, Panic) {
+    let rotated = "<svg><rect x='2' y='3' width='4' height='2' transform='rotate(90 8 8)'/></svg>";
+    assert(mask(rotated) == mask("<svg><rect x='11' y='2' width='2' height='4'/></svg>"));
+    let line = "<svg stroke='red' stroke-width='2'><line transform='translate(12) rotate(90)' x1='2' y1='3' x2='8' y2='3'/></svg>";
+    assert(mask(line) == mask("<svg><path d='M9 2V8' stroke='red' stroke-width='2'/></svg>"));
+}
+
+@test
+fn nested_transforms_and_siblings() can(Alloc, Panic) {
+    let doc = "<svg><g transform='translate(2, 1)'><g transform='scale(2)'><polygon transform='translate(1 2)' points='0,0 4,0 4,2'/></g><rect width='2' height='2'/></g><circle cx='12' cy='12' r='2'/></svg>";
+    let flat = "<svg><path d='M4 5H12V9Z M2 1H4V3H2Z'/><circle cx='12' cy='12' r='2'/></svg>";
+    assert(mask(doc) == mask(flat));
+    assert(mask(doc) == mask("<svg><polygon transform='translate(2,1),scale(2) translate(1,2)' points='0,0 4,0 4,2'/><rect x='2' y='1' width='2' height='2'/><circle cx='12' cy='12' r='2'/></svg>"));
+}
+
+@test
+fn affine_strokes_and_ellipses() can(Alloc, Ffi, Panic) {
+    let doc = "<svg><polyline transform='matrix(-2 0 0 1 16 0)' points='2 4 6 4' stroke='blue' stroke-width='4' stroke-linecap='round'/></svg>";
+    let scaled = "<svg><path transform='scale(2 1)' d='M2 4H6' stroke='blue' stroke-width='4' stroke-linecap='round'/></svg>";
+    assert(mask(doc) == mask(scaled));
+    assert(sample(doc, 1, 4) == 0xff0000ffu32);
+    assert(sample(doc, 5, 4) == 0xff0000ffu32);
+    assert(sample(doc, 5, 6) == 0u32);
+    let shear = "<svg><ellipse transform='matrix(1 0 1 1 0 0)' cx='2' cy='6' rx='2' ry='5'/></svg>";
+    assert(sample(shear, 11, 9) == 0xff000000u32);
+    assert(sample(shear, 8, 9) == 0u32);
+    assert(mask("<svg><circle transform='scale(0)' cx='4' cy='4' r='2'/></svg>") == 0u32);
+    assert(sample("<svg><g transform='rotate(10 4)'/></svg>", 0, 0) == 1u32);
+}
+
+@extern("C") fn fopen(path: *u8, mode: *u8) -> *mut u8;
+@extern("C") fn fread(dst: *mut u8, size: usize, count: usize, file: *mut u8) -> usize;
+@extern("C") fn fclose(file: *mut u8) -> i32;
+
+@test
+fn derpbird_icon() can(Alloc, Ffi, Panic) {
+    let file = fopen(c_literal("../../../../../resources/icons/derpbird.svg"), c_literal("rb"));
+    assert(!ptr_is_null(file));
+    defer { let _ = fclose(file); }
+    var bytes = [0u8; 4096];
+    let n = fread(trust(RawPtr) { raw_mut(inout bytes[0]) }, 1, bytes.len(), file);
+    assert(n > 0 && n < bytes.len());
+    assert(with_rendered_bgra(bytes[..n], 64, 64, 0.0, 0.0, 64.0, 64.0, |p, stride| {
+            var covered = 0usize;
+            for i in 0usize..4096usize {
+                if p[i * 4usize + 3usize] > 0 { covered += 1usize; }
+            }
+            let eye = 17usize * stride + 30usize * 4usize;
+            let body = 35usize * stride + 38usize * 4usize;
+            let shadow = 55usize * stride + 32usize * 4usize;
+            return covered > 1000 && covered < 2500 &&
+            p[eye] == 0x33 && p[eye + 1] == 0x20 && p[eye + 2] == 0x15 &&
+            p[body] == 0x80 && p[body + 1] == 0xdc && p[body + 2] == 0xf6 &&
+            p[shadow] == 0xff && p[shadow + 1] == 0xc6 && p[shadow + 2] == 0xad;
+        }));
+}

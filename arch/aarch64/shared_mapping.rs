@@ -1,6 +1,6 @@
 //! Serialized table ownership with CPU-local execution guards (ADR0116).
 //! No Host/Runtime reference or mutable table reference leaves this adapter.
-use super::{Active, State, capture, capture_runtime, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
+use super::{Active, State, capture, capture_runtime, owned::{Access, Backing, Layout, OwnedMapping, OwnedReservation, ReservationAccess, RetiredReservation}};
 use crate::frame_owner::{Frames, Pages};
 use core::{arch::asm, marker::PhantomData};
 #[path="../../kernel/src/shared_mappings.rs"]
@@ -63,21 +63,28 @@ impl LocalMapping<'_> {
     pub(crate) fn reserve(&mut self, bytes: u64, alignment: u64) -> Result<OwnedReservation, &'static str> {
         self.transaction(|active| active.reserve_owned_inner(bytes, alignment))?
     }
-    pub(crate) fn commit(&mut self, owner: &mut OwnedReservation, offset: u64, mut pages: Pages<'static>) -> Result<(), &'static str> {
-        owner.prepare_commit(offset, pages.range().page_count() * 4096)?;
-        let needed = crate::boot_store::worst_case_tables(pages.range().page_count());
+    pub(crate) fn reserve_at(&mut self, address: u64, bytes: u64) -> Result<OwnedReservation, &'static str> {
+        self.transaction(|active| active.reserve_owned_at_inner(address, bytes))?
+    }
+    pub(crate) fn commit(&mut self, owner: &mut OwnedReservation, offset: u64, mut backing: Backing,
+        access: ReservationAccess) -> Result<(), &'static str> {
+        if access == ReservationAccess::NoAccess || !backing.permits(access) {
+            return Err("invalid initial backing access");
+        }
+        owner.prepare_commit(offset, backing.bytes())?;
+        let needed = crate::boot_store::worst_case_tables(backing.bytes() / aluminos_memory::PAGE_SIZE);
         let shared = self.shared;
         for _ in 0..8 {
             self.ensure_table_capacity(needed)?;
-            let mut slot = Some(pages);
+            let mut slot = Some(backing);
             let result = self.transaction_checked(|err: &(&'static str, bool)| err.1, |active| {
                 if active.table_headroom() < needed {
                     return Err(("table capacity retry", false));
                 }
-                let pages = slot.take().ok_or(("missing pages", true))?;
+                let backing = slot.take().ok_or(("missing pages", true))?;
                 // SAFETY: current authenticated table transaction; prepared exclusive
-                // capability and consumed initialized Pages, with no new byte alias.
-                let res = unsafe { active.commit_owned_inner(owner, offset, pages) }
+                // capability and retained private or access-checked shared backing.
+                let res = unsafe { active.commit_owned_inner(owner, offset, backing, access) }
                     .map_err(|error| (error, true));
                 shared.owner.set_table_pages(active.report().table_pages);
                 res
@@ -87,7 +94,7 @@ impl LocalMapping<'_> {
                 Err(owner::Error::Poisoned) => return Err("shared mapping poisoned"),
                 Err(owner::Error::Operation((_, false))) => {
                     if let Some(returned) = slot.take() {
-                        pages = returned;
+                        backing = returned;
                         continue;
                     }
                     return Err("table capacity exhausted");
@@ -97,12 +104,24 @@ impl LocalMapping<'_> {
         }
         Err("table capacity retries exhausted")
     }
+    pub(crate) fn protect_reservation(&mut self, owner: &mut OwnedReservation, offset: u64,
+        bytes: u64, access: ReservationAccess) -> Result<(), &'static str> {
+        owner.prepare_protect(offset, bytes, access)?;
+        self.change_reservation(owner, offset, bytes, access, |_, _| Ok(()))
+    }
     pub(crate) fn decommit(&mut self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, &'static str> {
         let retired = owner.prepare_decommit(offset, bytes)?;
+        self.change_reservation(owner, offset, bytes, ReservationAccess::NoAccess, |active, owner| {
+            active.decommit_owned_inner(owner, offset, bytes, retired)
+        })
+    }
+    fn change_reservation<R>(&mut self, owner: &mut OwnedReservation, offset: u64, bytes: u64,
+        access: ReservationAccess, finish: impl FnOnce(&mut Active, &mut OwnedReservation) -> Result<R, &'static str>)
+        -> Result<R, &'static str> {
         self.transaction(|active| {
-            // SAFETY: authenticated table transaction; backing partitions and
-            // retirement metadata are prepared before publication locks.
-            unsafe { active.decommit_owned_inner(owner, offset, bytes, retired) }
+            // SAFETY: authenticated transaction, exclusive owner and prepared partitions.
+            unsafe { active.protect_reservation_inner(owner, offset, bytes, access) }?;
+            finish(active, owner)
         })
     }
     pub(crate) fn retire(&mut self, owner: OwnedReservation) -> Result<RetiredReservation, &'static str> {

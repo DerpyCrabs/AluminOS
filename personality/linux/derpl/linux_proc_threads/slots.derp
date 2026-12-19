@@ -1,0 +1,95 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import errno.{ EFAULT };
+
+pub const STARTING: u32 = 0;
+pub const ACTIVE: u32 = 1;
+pub const PAUSED: u32 = 2;
+pub const DETACHED: u32 = 3;
+pub const FUTEX: u32 = 1;
+pub const CHILD: u32 = 2;
+pub const IO: u32 = 3;
+pub const SLEEP: u32 = 4;
+pub const VFORK: u32 = 5;
+
+pub struct Context {
+    pub fs: u64 = 0, pub original: u64 = 0, pub enter: u64 = 0,
+    pub lo: u64 = 0, pub hi: u64 = 0, pub clear_tid: u64 = 0,
+    pub robust: u64 = 0, pub robust_len: u64 = 0,
+}
+pub struct Park {
+    pub kind: u32 = 0, pub ticket: u64 = 0, pub addr: u64 = 0, pub notified: bool = false,
+}
+pub fn initial_name() -> [u8; 16] {
+    let text: Slice[u8] = "linux";
+    var name = [0u8; 16];
+    for i in 0usize..text.len() { name[i] = text[i]; }
+    return name;
+}
+pub linear struct ThreadSlot {
+    pub tid: i32, pub pid: i32, pub phase: u32, pub context: Context, pub park: Park,
+    pub mask: u64, pub pending: u64, pub calls: u64, pub last: u64, pub worker: u64,
+    pub name: [u8; 16], pub pdeathsig: u32, pub no_new_privs: bool,
+    pub rules: Vec[u64], pub strict: bool, pub filter: usize, sealed: bool,
+}
+impl ThreadSlot {
+    pub fn new(tid: i32, pid: i32, ctx: Context, mask: u64, worker: u64) -> ThreadSlot {
+        return ThreadSlot { tid: tid, pid: pid, phase: if worker == 0 { ACTIVE } else { STARTING },
+            context: ctx, park: Park { ..default }, mask: mask, pending: 0, calls: 0,
+            last: u64.MAX, worker: worker, name: initial_name(),
+            pdeathsig: 0, no_new_privs: false, rules: Vec::[u64].new(), strict: false, filter: 0, sealed: true };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let ThreadSlot { tid: _, pid: _, phase: _, context: _, park: _, mask: _, pending: _,
+            calls: _, last: _, worker: _, name: _, pdeathsig: _, no_new_privs: _, strict: _, filter: _, rules, sealed: _ } = move self;
+        (move rules).dispose();
+    }
+    pub fn interrupt(self) -> bool { return (self.pending & ~self.mask) != 0; }
+    pub fn consume(inout self) -> bool {
+        if !self.interrupt() { return false; }
+        self.pending &= self.mask;
+        return true;
+    }
+    pub fn notify(inout self) {
+        if self.park.kind != 0 && self.park.kind != VFORK { self.park.notified = true; }
+    }
+    pub fn snapshot(self, out: MutSlice[u64]) -> i64 {
+        if out.len() < 18 { return EFAULT; }
+        let c = self.context;
+        out[0] = self.pid as u64; out[1] = self.phase as u64;
+        out[2] = c.fs; out[3] = c.original; out[4] = c.enter;
+        out[5] = c.lo; out[6] = c.hi; out[7] = c.clear_tid;
+        out[8] = self.calls; out[9] = self.last;
+        out[10] = self.mask; out[11] = self.pending;
+        out[12] = self.park.kind as u64; out[13] = self.park.ticket;
+        out[14] = c.robust; out[15] = c.robust_len;
+        out[16] = self.worker; out[17] = self.park.addr;
+        return 0;
+    }
+}
+
+// Modes select current TID, syscall stack, preemption stack, or fault owner PID.
+pub fn lookup(slots: LinearVec[ThreadSlot], fs: u64, sp: u64, mode: u32) -> u64 {
+    if mode > 3 { return 0; }
+    let kernel = mode == 1 || mode == 2;
+    var best = 0u64;
+    var rank = 0u32;
+    var count = 0usize;
+    for i in 0usize..slots.len() {
+        let phase = slots.at[i].phase;
+        if phase != ACTIVE && phase != PAUSED { continue; }
+        let c = slots.at[i].context;
+        if mode >= 2 && c.enter > 4194304 && sp >= c.enter - 4194304 && sp <= saturating_add(c.enter, 8192u64) {
+            return if mode == 3 { slots.at[i].pid as u64 } else { 0 };
+        }
+        if phase != ACTIVE || (kernel && c.enter <= 4096) { continue; }
+        count += 1;
+        let tls = fs != 0 && c.fs == fs;
+        let stack = c.lo != 0 && sp >= c.lo && sp <= c.hi;
+        let score = 1u32 + (if tls { 2u32 } else { 0u32 }) + (if stack { 1u32 } else { 0u32 });
+        if score <= rank { continue; }
+        rank = score;
+        best = if kernel { (c.enter - 64) & ~15u64 } else if mode == 3 { slots.at[i].pid as u64 } else { slots.at[i].tid as u64 };
+    }
+    if rank == 1 && (mode >= 2 || count != 1) { return 0; }
+    return best;
+}

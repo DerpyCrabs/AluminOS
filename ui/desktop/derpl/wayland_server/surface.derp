@@ -1,0 +1,308 @@
+import state.{ Client, Image, Rect };
+import wire.{ Kind, Request };
+import crop.{ latch };
+import shell.{ suggest, cycle };
+
+pub fn shm(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if m.kind == Kind.Buffer {
+        if m.image.planes != 0 { return c.remove(i); }
+        for j in 0usize..c.objects.len() {
+            let v = c.objects.at[j].m;
+            if v.kind == Kind.Surface && v.image.token == m.key { c.objects.at[j].m.image = Image { ..default }; c.objects.at[j].m.attached = false; }
+        }
+        return c.remove(i);
+    }
+    if r.op == 1 { return c.remove(i); }
+    if m.kind == Kind.Shm {
+        let f = c.pending_fd() ?? return c.bad();
+        var fd = c.rights.as_slice()[f];
+        if r.c as i32 <= 0 { return c.fail(m.id, 1, "invalid pool size"); }
+        if r.c as u64 > fd.extent { return c.fail(m.id, 2, "short file"); }
+        let p = c.add(r.a, Kind.Pool, m.version, 0) ?? return false;
+        fd.owner = c.objects.at[p].m.key;
+        c.rights.set(f, fd);
+        c.objects.at[p].m.image.fd = fd.fd;
+        c.objects.at[p].m.extent = r.c as u64;
+        return true;
+    }
+    if r.op == 2 {
+        if r.a as i32 <= 0 || r.a as u64 <= m.extent { return c.fail(m.id, 1, "pool must grow"); }
+        for j in 0usize..c.rights.len() {
+            let fd = c.rights.as_slice()[j];
+            if fd.owner == m.key && fd.extent >= r.a as u64 { c.objects.at[i].m.extent = r.a as u64; return true; }
+        }
+        return c.fail(m.id, 2, "short file");
+    }
+    if r.f > 1 { return c.fail(m.id, 0, "unknown pixel format"); }
+    if r.b as i32 < 0 || r.c as i32 <= 0 || r.d as i32 <= 0 || r.e as i32 <= 0 || (r.c as u64) * 4 > r.e as u64 || (r.b as u64) + (r.e as u64) * (r.d as u64) > m.extent {
+        return c.fail(m.id, 1, "invalid image range");
+    }
+    let b = c.add(r.a, Kind.Buffer, 1, m.key) ?? return false;
+    let token = c.objects.at[b].m.key;
+    c.objects.at[b].m.image = Image { token: token, pool: m.key, fd: m.image.fd, offset: r.b, width: r.c, height: r.d, stride: r.e, format: r.f, ..default };
+    return true;
+}
+
+fn barrier(c: Client, s: usize) -> u64 {
+    var i = s;
+    var wait = 0u64;
+    while true {
+        let m = c.objects.at[i].m;
+        if m.view.role != Kind.Subsurface || m.role == 0 { break; }
+        if m.sync { wait = m.view.parent; }
+        i = c.index(m.view.parent) ?? break;
+    }
+    return wait;
+}
+
+// Keep already submitted records ahead of the newly unlocked subtree.
+// Removing before appending guarantees that capacity is sufficient.
+fn publish(inout c: Client, parent: u64, group: u64) can(Alloc) {
+    var j = 0usize;
+    let n = c.commits.len();
+    for k in 0usize..n {
+        if c.commits.at[j].wait != parent { j += 1; continue; }
+        var t = c.commits.remove(j) ?? return;
+        t.wait = 0;
+        t.group = group;
+        let _ = c.commits.push_or_dispose(move t);
+    }
+}
+
+pub fn sub(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if m.kind == Kind.Subcompositor {
+        if r.op == 0 { return c.remove(i); }
+        let s = c.lookup(r.b, Kind.Surface) ?? return c.bad();
+        let p = c.lookup(r.c, Kind.Surface) ?? return c.bad();
+        let v = c.objects.at[s].m;
+        let parent = c.objects.at[p].m.key;
+        if cycle(c, v.key, parent) || v.xdg != 0 || v.role != 0 || (v.view.role != Kind.Surface && v.view.role != Kind.Subsurface) { return c.fail(m.id, 0, "bad subsurface"); }
+        let j = c.add(r.a, Kind.Subsurface, 1, v.key) ?? return false;
+        c.objects.at[s].m.role = c.objects.at[j].m.key;
+        c.objects.at[s].m.view.role = Kind.Subsurface;
+        c.objects.at[s].m.view.parent = parent;
+        c.objects.at[s].m.view.sibling = parent;
+        c.objects.at[s].m.sync = true;
+        return true;
+    }
+    if r.op == 0 {
+        if let Some(s) = c.index(m.link) {
+            let group = c.next + 1;
+            for k in 0usize..c.commits.len() {
+                if c.commits.at[k].surface == m.link && c.commits.at[k].wait != 0 {
+                    c.commits.at[k].wait = u64.MAX;
+                }
+            }
+            publish(inout c, u64.MAX, group);
+            c.objects.at[s].m.role = 0;
+            c.objects.at[s].m.view.parent = 0;
+            c.objects.at[s].m.view.mapped = false;
+            if !c.enqueue(s, 1, 0, 0) { return false; }
+        }
+        return c.remove(i);
+    }
+    let s = c.index(m.link) ?? return true;
+    let v = c.objects.at[s].m;
+    if r.op == 1 { c.objects.at[i].m.view.x = r.a as i32; c.objects.at[i].m.view.y = r.b as i32; c.objects.at[i].m.used = true; }
+    if r.op == 2 || r.op == 3 {
+        let j = c.lookup(r.a, Kind.Surface) ?? return c.bad();
+        let sibling = c.objects.at[j].m;
+        if sibling.key == v.key || (sibling.key != v.view.parent && (sibling.view.role != Kind.Subsurface || sibling.view.parent != v.view.parent)) { return c.fail(m.id, 0, "bad sibling"); }
+        c.objects.at[i].m.view.sibling = sibling.key;
+        c.objects.at[i].m.view.above = r.op == 2;
+        c.objects.at[i].m.used = true;
+    }
+    if r.op >= 4 {
+        c.objects.at[s].m.sync = r.op == 4;
+        if r.op == 5 {
+            for j in 0usize..c.commits.len() {
+                let key = c.commits.at[j].surface;
+                if c.commits.at[j].wait != 0 {
+                    if let Some(child) = c.index(key) { let wait = barrier(c, child); c.commits.at[j].wait = if wait == 0 { u64.MAX } else { wait }; }
+                }
+            }
+        }
+        if r.op == 5 { publish(inout c, u64.MAX, c.next); }
+    }
+    return true;
+}
+
+fn layout(inout c: Client, parent: u64, wait: u64) -> bool can(Alloc) {
+    for s in 0usize..c.objects.len() {
+        let m = c.objects.at[s].m;
+        if m.kind != Kind.Surface || m.view.role != Kind.Subsurface || m.view.parent != parent { continue; }
+        let j = c.index(m.role) ?? continue;
+        let sub = c.objects.at[j].m;
+        if !sub.used { continue; }
+        c.objects.at[s].m.view.x = sub.view.x;
+        c.objects.at[s].m.view.y = sub.view.y;
+        if sub.view.sibling != 0 { c.objects.at[s].m.view.sibling = sub.view.sibling; c.objects.at[s].m.view.above = sub.view.above; }
+        c.objects.at[j].m.used = false;
+        if !c.enqueue(s, 9, 0, wait) { return false; }
+    }
+    return true;
+}
+
+fn commit(inout c: Client, i: usize) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    let image = if m.attached { m.image } else { m.current };
+    if image.width % m.view.scale != 0 || image.height % m.view.scale != 0 { return c.fail(m.id, 2, "scale does not divide image"); }
+    if let Some(x) = c.index(m.xdg) {
+        let id = c.objects.at[x].m.id;
+        if m.role == 0 { return c.fail(id, 1, "missing role"); }
+        if m.view.role == Kind.Popup {
+            let popup = c.index(m.role) ?? return c.bad();
+            if c.objects.at[popup].m.dismissed { return true; }
+            let parent = c.index(m.view.parent) ?? return c.bad();
+            let mapped = c.objects.at[parent].m.view.mapped;
+            if !mapped && image.token != 0 {
+                let b = c.index(c.objects.at[x].m.base) ?? return c.bad();
+                let base = c.objects.at[b].m.id;
+                return c.fail(base, 3, "unmapped parent");
+            }
+        }
+        if image.token != 0 && m.view.ack == 0 { return c.fail(id, 3, "unconfigured buffer"); }
+        if (m.view.maxw != 0 && m.view.minw > m.view.maxw) || (m.view.maxh != 0 && m.view.minh > m.view.maxh) {
+            let t = c.index(m.role) ?? return c.bad();
+            let top = c.objects.at[t].m.id;
+            return c.fail(top, 2, "invalid limits");
+        }
+        if !m.initial && !suggest(inout c, i) { return false; }
+        if m.view.mapped && image.token == 0 {
+            c.objects.at[x].serials.clear();
+            c.objects.at[i].m.view.ack = 0;
+            c.objects.at[i].m.initial = false;
+        }
+    }
+    if !latch(inout c, i, image) { return false; }
+    let mapped = image.token != 0;
+    if mapped != m.view.mapped {
+        for j in 0usize..c.objects.len() {
+            let o = c.objects.at[j].m;
+            if o.kind == Kind.Output { c.output.one(m.id, if mapped { 0u32 } else { 1u32 }, o.id); }
+        }
+    }
+    c.objects.at[i].m.view.mapped = mapped;
+    let wait = barrier(c, i);
+    let group = c.next + 1;
+    if wait == 0 { publish(inout c, m.key, group); }
+    let start = c.commits.len();
+    if !layout(inout c, m.key, wait) || !c.enqueue(i, 0, if m.attached { 1u32 } else { 0u32 }, wait) { return false; }
+    for j in start..c.commits.len() { c.commits.at[j].group = group; }
+    c.objects.at[i].m.current = image;
+    c.objects.at[i].m.attached = false;
+    c.objects.at[i].m.image = Image { ..default };
+    c.objects.at[i].m.view.dx = 0;
+    c.objects.at[i].m.view.dy = 0;
+    c.objects.at[i].rects.retain(|a| { return a.kind >= 2; });
+    return true;
+}
+
+pub fn surface(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if r.op == 0 {
+        if m.kind == Kind.Surface {
+            if m.xdg != 0 || m.role != 0 { return c.fail(m.id, 4, "live shell object"); }
+            if c.pointer == m.id { c.pointer = 0; c.press = 0; }
+            if c.keyboard == m.id { c.keyboard = 0; }
+            publish(inout c, m.key, c.next + 1);
+            if !c.enqueue(i, 2, 0, 0) { return false; }
+            var j = 0usize;
+            while j < c.objects.len() {
+                let cb = c.objects.at[j].m;
+                if cb.kind == Kind.Callback && cb.link == m.key && cb.base == 0 { if !c.remove(j) { return false; } continue; }
+                j += 1;
+            }
+            let at = c.index(m.key) ?? return c.bad();
+            return c.remove(at);
+        }
+        return c.remove(i);
+    }
+    if m.kind == Kind.Region || r.op == 2 || r.op == 9 {
+        if r.c as i32 <= 0 || r.d as i32 <= 0 { return true; }
+        let area = Rect { x: r.a as i32, y: r.b as i32, w: r.c as i32, h: r.d as i32, kind: if r.op == 9 { 1u32 } else { 0u32 }, subtract: m.kind == Kind.Region && r.op == 2 };
+        try c.objects.at[i].rects.push(area) else |e| return c.oom();
+    } else if r.op == 1 {
+        var image = Image { ..default };
+        if r.a != 0 && m.xdg != 0 && !m.initial {
+            let x = c.index(m.xdg) ?? return c.bad();
+            let id = c.objects.at[x].m.id;
+            return c.fail(id, 3, "attach before configure");
+        }
+        if r.a != 0 { let b = c.lookup(r.a, Kind.Buffer) ?? return c.bad(); image = c.objects.at[b].m.image; }
+        c.objects.at[i].m.attached = true;
+        c.objects.at[i].m.image = image;
+        c.objects.at[i].m.view.dx = r.b as i32;
+        c.objects.at[i].m.view.dy = r.c as i32;
+    } else if r.op == 3 { let _ = c.add(r.a, Kind.Callback, 1, m.key) ?? return false;
+        try c.objects.at[i].frames.push(r.a) else |e| return c.oom();
+    }
+    else if r.op == 4 || r.op == 5 {
+        let k = r.op - 2;
+        c.objects.at[i].rects.retain(|a| { return a.kind != k; });
+        if k == 3 { c.objects.at[i].m.view.infinite = r.a == 0; }
+        if r.a != 0 {
+            let j = c.lookup(r.a, Kind.Region) ?? return c.bad();
+            let count = c.objects.at[j].rects.len();
+            for n in 0usize..count {
+                var a = c.objects.at[j].rects.as_slice()[n];
+                a.kind = k;
+                try c.objects.at[i].rects.push(a) else |e| return c.oom();
+            }
+        }
+    } else if r.op == 6 { return commit(inout c, i);
+    }
+    else if r.op == 7 { if r.a > 7 { return c.fail(m.id, 1, "invalid transform"); } c.objects.at[i].m.view.transform = r.a; }
+    else if r.op == 8 { if r.a as i32 <= 0 { return c.fail(m.id, 0, "invalid scale"); } c.objects.at[i].m.view.scale = r.a; }
+    return true;
+}
+
+fn callbacks(inout c: Client, j: usize, time: u32) -> bool can(Alloc) {
+    let surface = c.commits.at[j].surface;
+    let n = c.commits.at[j].frames.len();
+    for k in 0usize..n {
+        let id = c.commits.at[j].frames.as_slice()[k];
+        if let Some(slot) = c.lookup(id, Kind.Callback) {
+            let cb = c.objects.at[slot].m;
+            if cb.link == surface {
+                c.output.one(id, 0, time);
+                if !c.remove(slot) { return false; }
+            }
+        }
+    }
+    c.commits.at[j].frames.clear();
+    return true;
+}
+
+pub fn finish(inout c: Client, number: u64, time: u32, hold: bool) -> bool can(Alloc) {
+    var first = true;
+    for j in 0usize..c.commits.len() {
+        if c.commits.at[j].wait != 0 { continue; }
+        let drawn = c.commits.at[j].drawn;
+        if c.commits.at[j].number != number {
+            if !drawn { first = false; }
+            continue;
+        }
+        if !drawn && !first { return false; }
+        if hold {
+            if drawn || c.commits.at[j].lease.read().token == 0 { return false; }
+            c.commits.at[j].drawn = true;
+            return callbacks(inout c, j, time);
+        }
+        let token = c.commits.at[j].lease.read().token;
+        if let Some(b) = c.index(token) {
+            c.objects.at[b].m.busy -= 1;
+            let m = c.objects.at[b].m;
+            if m.busy == 0 {
+                if m.id == 0 { c.erase(b); } else { c.output.empty(m.id, 0); }
+            }
+        }
+        let ok = drawn || callbacks(inout c, j, time);
+        let t = c.commits.remove(j) ?? return false;
+        (move t).dispose();
+        return ok;
+    }
+    return false;
+}

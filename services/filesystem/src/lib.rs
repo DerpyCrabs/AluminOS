@@ -1,14 +1,17 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![feature(allocator_ext)]
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
 pub mod archive;
+#[doc(hidden)]
+pub mod fc_ffi;
 pub mod folio_pool;
 pub mod locks;
 pub mod page_cache;
 pub mod resource;
 pub mod vfs_cache;
+mod vfs_ffi;
 pub mod xarray;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};

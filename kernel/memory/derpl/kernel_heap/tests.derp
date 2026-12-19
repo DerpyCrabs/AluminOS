@@ -1,0 +1,271 @@
+import c_abi.{ kh_init, kh_enable, kh_prepare, kh_grow, kh_growth_bytes, kh_stats, kh_can_allocate,
+    kh_alloc, kh_dealloc, kh_realloc, kh_retire, kh_close };
+import geometry.{ KhImage, KhLayout, ARENA, CLASS, PAGE, LIMIT, OK, IMAGE, TAKEN, INVALID, CAPACITY, OVERLAP, NOT_READY, METADATA };
+import pool.{ empty };
+import bitmap.{ FIXED, BOOT, CACHE };
+
+const A: usize = 0x10001000usize;
+const B: usize = 0x40000000usize;
+const G: usize = 0x50000000usize;
+
+fn image(base: usize) -> KhImage {
+    return KhImage { start: base, bytes: 0x1200000, arena: base, slabs: base + ARENA, low: base, high: base + 0x1200000usize };
+}
+
+fn layout(bytes: usize, alignment: usize, cpu: usize) -> KhLayout {
+    return KhLayout { bytes: bytes, alignment: alignment, cpu: cpu };
+}
+
+@test
+fn initialization_and_limits() can(Panic, LockLevel <= 2) {
+    var m = [0usize; FIXED];
+    var s = empty();
+    let page = layout(PAGE, PAGE, 0);
+    assert(!kh_can_allocate(s, m[..], page));
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), page), 0usize);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G, PAGE, false), NOT_READY);
+    var bad = image(A);
+    bad.low += 1usize;
+    assert_eq(kh_init(inout s, m.as_mut_slice(), bad), IMAGE);
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), TAKEN);
+    assert_eq(kh_stats(s).capacity, 0usize);
+    assert(kh_close(inout s));
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), A + ARENA, PAGE, false), OVERLAP);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G, PAGE, false), METADATA);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G, LIMIT, false), CAPACITY);
+    assert_eq(kh_growth_bytes(0), 0usize);
+    assert_eq(kh_growth_bytes(1), PAGE);
+    assert_eq(kh_growth_bytes(4097), 8192usize);
+    assert_eq(kh_growth_bytes(0x7ffffffffffff000usize), 0x7ffffffffffff000usize);
+    assert_eq(kh_growth_bytes(0x7ffffffffffff001usize), 0usize);
+    assert_eq(kh_growth_bytes(usize.MAX), 0usize);
+    assert_eq(kh_prepare(0, PAGE, 0).status, INVALID);
+    assert_eq(kh_prepare(1, PAGE, 0).status, INVALID);
+    assert_eq(kh_prepare(PAGE, 4095, 0).status, INVALID);
+    assert_eq(kh_prepare(usize.MAX - 4095usize, PAGE, 0).status, INVALID);
+    assert_eq(kh_prepare(PAGE, PAGE, LIMIT - PAGE).status, OK);
+    assert_eq(kh_prepare(PAGE, PAGE, usize.MAX).status, CAPACITY);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), layout(16, 3, 0)), 0usize);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), layout(usize.MAX, 1, 0)), 0usize);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), layout(ARENA + 1usize, 1, 0)), 0usize);
+    assert_eq(kh_stats(s).used, 0usize);
+}
+
+@test
+fn independent_pools_and_checked_runs() can(Panic, LockLevel <= 2) {
+    var m = [0usize; FIXED];
+    var n = [0usize; FIXED];
+    var s = empty();
+    var t = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    assert_eq(kh_init(inout t, n.as_mut_slice(), image(B)), OK);
+    let tiny = layout(0, 1, 0);
+    let p = kh_alloc(inout s, m.as_mut_slice(), tiny);
+    assert_eq(p, A);
+    assert_eq(kh_stats(s).used, 16usize);
+    assert_eq(kh_stats(t).used, 0usize);
+    assert(!kh_close(inout s));
+    assert(!kh_dealloc(inout t, n.as_mut_slice(), p, tiny));
+    let q = kh_alloc(inout s, m.as_mut_slice(), layout(48, 16, 0));
+    assert_eq(q, p + 16usize);
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), p, layout(64, 1, 0)));
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), q, layout(16, 1, 0)));
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), q + 16usize, layout(32, 1, 0)));
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), A + ARENA - 16usize, layout(32, 1, 0)));
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), usize.MAX, tiny));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), p, tiny));
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), p, tiny));
+    m[BOOT + 4usize] = 0usize;
+    assert(!kh_dealloc(inout s, m.as_mut_slice(), q, layout(48, 16, 0)));
+    assert_eq(kh_stats(s).used, 48usize);
+    m[BOOT + 4usize] = 14usize;
+    assert(kh_dealloc(inout s, m.as_mut_slice(), q, layout(48, 16, 0)));
+    for k in 0usize..23usize {
+        let align = 1usize << k;
+        let l = layout(37, align, 0);
+        let r = kh_alloc(inout s, m.as_mut_slice(), l);
+        assert(r != 0usize && r % align == 0usize);
+        let moved = kh_realloc(inout s, m.as_mut_slice(), r, l, 200);
+        assert_eq(moved.copy_bytes, 37usize);
+        assert(moved.address != r && moved.address % align == 0usize);
+        assert(kh_dealloc(inout s, m.as_mut_slice(), r, l));
+        assert(kh_dealloc(inout s, m.as_mut_slice(), moved.address, layout(200, align, 0)));
+    }
+    assert(kh_close(inout s));
+    assert_eq(kh_alloc(inout t, n.as_mut_slice(), tiny), B);
+}
+
+@test
+fn fragmented_fit_and_recovery() can(Panic, LockLevel <= 2) {
+    var m = [0usize; 50000];
+    var s = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    let quarter = layout(ARENA / 4usize, PAGE, 0);
+    let half = layout(ARENA / 2usize, PAGE, 0);
+    var a = [0usize; 4];
+    for i in 0usize..4usize {
+        a[i] = kh_alloc(inout s, m.as_mut_slice(), quarter);
+        assert_eq(a[i], A + i * quarter.bytes);
+    }
+    assert(kh_dealloc(inout s, m.as_mut_slice(), a[0], quarter));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), a[2], quarter));
+    for i in 0usize..3usize {
+        assert(!kh_can_allocate(s, m[..], half));
+        assert(kh_can_allocate(s, m[..], quarter));
+        assert_eq(kh_stats(s).used, half.bytes);
+    }
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), half), 0usize);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G, half.bytes, true), OK);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), half), G);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G + PAGE, PAGE, false), OVERLAP);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), B, PAGE, false), OK);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), G, half));
+    assert_eq(kh_stats(s).capacity, ARENA + PAGE);
+    assert_eq(kh_retire(inout s, m.as_mut_slice()), G);
+    assert_eq(kh_retire(inout s, m.as_mut_slice()), 0usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), a[1], quarter));
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), half), A);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A, half));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), a[3], quarter));
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), layout(ARENA, PAGE, 0)), A);
+    let l = layout(128, 64, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), l), B);
+    assert_eq(kh_realloc(inout s, m.as_mut_slice(), B, l, 8192).address, 0usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), B, l));
+}
+
+@test
+fn fonts_and_newest_region_first() can(Panic, LockLevel <= 2) {
+    var m = [0usize; 235000];
+    var s = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    let font = layout(19011464, PAGE, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), font), 0usize);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), B, 33554432, false), OK);
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G, 33554432, false), OK);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), font), G);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), font), B);
+    assert_eq(kh_stats(s).used, 38022944usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), B, font));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), G, font));
+    assert_eq(kh_stats(s).used, 0usize);
+}
+
+@test
+fn slab_homes_and_fallback() can(Panic, LockLevel <= 2) {
+    var m = [0usize; FIXED];
+    var s = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    assert(!kh_enable(inout s, 65));
+    assert(kh_enable(inout s, 64));
+    assert(!kh_enable(inout s, 1));
+    assert_eq(kh_stats(s).capacity, ARENA + 64usize * 9usize * CLASS);
+    for c in 0usize..9usize {
+        let size = 16usize << c;
+        let l = layout(size - 1usize, 1, 63);
+        let p = kh_alloc(inout s, m.as_mut_slice(), l);
+        assert_eq(p, A + ARENA + (63usize * 9usize + c) * CLASS);
+        assert_eq(kh_stats(s).used, size);
+        assert(!kh_dealloc(inout s, m.as_mut_slice(), p + 1usize, l));
+        assert(kh_dealloc(inout s, m.as_mut_slice(), p, layout(l.bytes, 1, 0)));
+        assert(!kh_dealloc(inout s, m.as_mut_slice(), p, l));
+    }
+    let page = layout(3000, PAGE, 0);
+    for k in 0usize..4usize {
+        assert_eq(kh_alloc(inout s, m.as_mut_slice(), page), A + ARENA + 8usize * CLASS + k * PAGE);
+    }
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), page), A);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), layout(1, 1, 64)), A + 3008usize);
+}
+
+@test
+fn medium_refill_spill_and_pressure_drain() can(Panic, LockLevel <= 2) {
+    var m = [0usize; FIXED];
+    var s = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    let tiny = layout(16, 16, 0);
+    let early = layout(8192, 16, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), tiny), A);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), early), A + 16usize);
+    assert(kh_enable(inout s, 4));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A + 16usize, early));
+    assert_eq(kh_stats(s).cached, 0usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A, tiny));
+    for c in 0usize..4usize {
+        let bytes = 8192usize << c;
+        let l = layout(bytes, 16, c);
+        let p = kh_alloc(inout s, m.as_mut_slice(), l);
+        assert(p != 0usize && p % PAGE == 0usize);
+        assert_eq(kh_stats(s).used, bytes);
+        assert(kh_dealloc(inout s, m.as_mut_slice(), p, l));
+        assert(!kh_dealloc(inout s, m.as_mut_slice(), p, l));
+        assert_eq(kh_alloc(inout s, m.as_mut_slice(), l), p);
+        assert(kh_dealloc(inout s, m.as_mut_slice(), p, l));
+    }
+    var a = [0usize; 16];
+    let l = layout(65536, PAGE, 0);
+    for i in 0usize..16usize {
+        a[i] = kh_alloc(inout s, m.as_mut_slice(), l);
+        assert(a[i] != 0usize);
+    }
+    for i in 0usize..16usize { assert(kh_dealloc(inout s, m.as_mut_slice(), a[i], l)); }
+    assert_eq(kh_stats(s).used, 0usize);
+    assert(kh_stats(s).cached > 0usize);
+    let whole = layout(ARENA, PAGE, 0);
+    assert(!kh_can_allocate(s, m[..], whole));
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), whole), A);
+    assert_eq(kh_stats(s).cached, 0usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A, whole));
+}
+
+@test
+fn cached_growth_retires_only_after_drain() can(Panic, LockLevel <= 2) {
+    var m = [0usize; 36000];
+    var s = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    let whole = layout(ARENA, PAGE, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), whole), A);
+    assert(kh_enable(inout s, 2));
+    assert_eq(kh_grow(inout s, m.as_mut_slice(), G, 32768, true), OK);
+    let l = layout(8192, PAGE, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), l), G);
+    assert_eq(kh_stats(s).cached, 24576usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), G, layout(8192, PAGE, 1)));
+    assert_eq(kh_stats(s).pending, 0usize);
+    assert_eq(kh_stats(s).capacity, ARENA + 18usize * CLASS + 32768usize);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), whole), 0usize);
+    assert_eq(kh_stats(s).cached, 0usize);
+    assert_eq(kh_stats(s).pending, 1usize);
+    assert_eq(kh_stats(s).capacity, ARENA + 18usize * CLASS);
+    assert_eq(kh_retire(inout s, m.as_mut_slice()), G);
+    assert_eq(kh_stats(s).words, FIXED);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A, whole));
+}
+
+@test
+fn exact_alignment_fallback_and_invalid_magazine() can(Panic, LockLevel <= 2) {
+    var m = [0usize; FIXED];
+    var s = empty();
+    assert_eq(kh_init(inout s, m.as_mut_slice(), image(A)), OK);
+    let spacer = layout(16, 16, 0);
+    let early = layout(8192, 16, 0);
+    let rest = layout(ARENA - 8208usize, 16, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), spacer), A);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), early), A + 16usize);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), rest), A + 8208usize);
+    assert(kh_enable(inout s, 2));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A + 16usize, early));
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), early), A + 16usize);
+    assert_eq(kh_stats(s).cached, 0usize);
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A + 16usize, early));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A + 8208usize, rest));
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A, spacer));
+    let large = layout(16384, PAGE, 0);
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), large), A);
+    m[CACHE] = A + 8192usize;
+    assert_eq(kh_alloc(inout s, m.as_mut_slice(), early), 0usize);
+    assert_eq(kh_stats(s).used, 16384usize);
+    m[CACHE] = 0usize;
+    assert(kh_dealloc(inout s, m.as_mut_slice(), A, large));
+}

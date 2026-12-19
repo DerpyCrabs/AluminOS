@@ -1,0 +1,119 @@
+import wire.{ write, clear, wide, put64 };
+
+// Eight independent GF(256) lanes. No secret-indexed lookup tables.
+const ONES: u64 = 0x0101010101010101u64;
+fn twice(x: u64) -> u64 { return ((x & (ONES * 127)) << 1) ^ (((x >> 7) & ONES) * 27); }
+fn multiply(x: u64, y: u64) -> u64 {
+    var a = x;
+    var z = 0u64;
+    for i in 0u64..8u64 { z ^= a & (((y >> i) & ONES) * 255); a = twice(a); }
+    return z;
+}
+fn rotate(x: u64, n: u64) -> u64
+requires(n >= 1u64 && n < 8u64) {
+    let mask = ONES * ((1u64 << n) - 1);
+    return ((x << n) & ~mask) | ((x >> (8u64 - n)) & mask);
+}
+fn substitute(x: u64, inverse: bool) -> u64 {
+    var a = x;
+    if inverse { a = rotate(x, 1) ^ rotate(x, 3) ^ rotate(x, 6) ^ (ONES * 5); }
+    let b = multiply(a, a);
+    let c = multiply(b, a);
+    let d = multiply(c, c);
+    let e = multiply(d, d);
+    let f = multiply(c, e);
+    var g = f;
+    for i in 0usize..4usize { g = multiply(g, g); }
+    let z = multiply(multiply(g, e), b);
+    if inverse { return z; }
+    return z ^ rotate(z, 1) ^ rotate(z, 2) ^ rotate(z, 3) ^ rotate(z, 4) ^ (ONES * 99);
+}
+fn xtime(x: u8) -> u8 { return twice(x as u64) as u8; }
+fn mix(inout block: [u8; 16]) {
+    for j in 0usize..4usize {
+        let i = j * 4;
+        let x = xtime(xtime(block[i] ^ block[i + 2]));
+        let y = xtime(xtime(block[i + 1] ^ block[i + 3]));
+        block[i] ^= x; block[i + 2] ^= x; block[i + 1] ^= y; block[i + 3] ^= y;
+        let a = block[i]; let b = block[i + 1]; let c = block[i + 2]; let d = block[i + 3];
+        let t = a ^ b ^ c ^ d;
+        block[i] ^= t ^ xtime(a ^ b);
+        block[i + 1] ^= t ^ xtime(b ^ c);
+        block[i + 2] ^= t ^ xtime(c ^ d);
+        block[i + 3] ^= t ^ xtime(d ^ a);
+    }
+}
+
+fn schedule(key: Slice[u8]) -> [u8; 176]
+requires(key.len() == 16usize) {
+    var keys = [0u8; 176];
+    write(keys.as_mut_slice(), 0, key);
+    var rc = 1u8;
+    for r in 1usize..11usize {
+        let start = 16usize * r;
+        var word = 0u64;
+        for j in 0usize..4usize {
+            word |= (keys[start - 4 + (j + 1) % 4] as u64) << ((j * 8) as u64);
+        }
+        word = substitute(word, false) ^ rc as u64;
+        rc = xtime(rc);
+        for j in 0usize..4usize {
+            keys[start + j] = keys[start - 16 + j] ^ ((word >> ((j * 8) as u64)) & 255) as u8;
+        }
+        for j in 4usize..16usize { keys[start + j] = keys[start - 16 + j] ^ keys[start + j - 4]; }
+    }
+    return keys;
+}
+
+fn decrypt(keys: Slice[u8], inout b: [u8; 16])
+requires(keys.len() == 176usize) {
+    for i in 0usize..16usize { b[i] ^= keys[160 + i]; }
+    for r in 1usize..11usize {
+        let prior = b;
+        for half in 0usize..2usize {
+            var x = 0u64;
+            for j in 0usize..8usize {
+                let i = half * 8 + j;
+                x |= (prior[(i + 12 * (i % 4)) % 16] as u64) << ((8 * j) as u64);
+            }
+            let s = substitute(x, true);
+            for j in 0usize..8usize {
+                let i = half * 8 + j;
+                b[i] = ((s >> ((8 * j) as u64)) & 255) as u8 ^ keys[(10usize - r) * 16 + i];
+            }
+        }
+        if r != 10 { mix(inout b); }
+    }
+}
+
+pub fn valid_size(n: usize) -> bool
+ensures(result == (n >= 24usize && n <= 520usize && n % 8usize == 0usize)) {
+    return n >= 24 && n <= 520 && n % 8 == 0;
+}
+
+// RFC 3394. The accumulator authenticates the entire unwrapped key data.
+pub fn unwrap(kek: Slice[u8], encrypted: Slice[u8], out: MutSlice[u8]) -> bool
+ensures(!result || (kek.len() == 16usize && valid_size(encrypted.len()) && out.len() == encrypted.len() - 8usize)) {
+    if kek.len() != 16 || !valid_size(encrypted.len()) || out.len() != encrypted.len() - 8 { return false; }
+    var keys = schedule(kek);
+    var block = [0u8; 16];
+    var a = wide(encrypted, 0);
+    write(out, 0, encrypted[8..]);
+    let n = out.len() / 8;
+    var t = 6usize * n;
+    while t > 0
+    invariant(t <= 384usize)
+    decreases(t) {
+        let pos = (t - 1) % n * 8;
+        put64(block.as_mut_slice(), 0, a ^ t as u64);
+        write(block.as_mut_slice(), 8, out[pos..pos + 8]);
+        decrypt(keys[..], inout block);
+        a = wide(block[..], 0);
+        write(out, pos, block[8..]);
+        t -= 1;
+    }
+    clear(keys.as_mut_slice());
+    clear(block.as_mut_slice());
+    if a != 0xa6a6a6a6a6a6a6a6u64 { clear(out); return false; }
+    return true;
+}

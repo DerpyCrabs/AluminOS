@@ -1,0 +1,329 @@
+import mixer.{ Stream, CAP, PCM, CTL, TIMER, CAPTURE, OPEN, SETUP, PREPARED, RUNNING, RECORD, PAUSED, XRUN, DRAINING,
+    state, change, reset, queued, played, written, get, put, stride, width, master, set_master, push, capture_read };
+
+fn u(b: Slice[u8], p: usize) -> u32 { return get(b, p, 4) as u32; }
+fn w(inout b: MutSlice[u8], p: usize, v: u32) { put(inout b, p, v as u64, 4); }
+fn clear(inout b: MutSlice[u8], n: usize) { for j in 0usize..n { b[j] = 0; } }
+fn text(inout b: MutSlice[u8], p: usize, v: Slice[u8]) { for j in 0usize..v.len() { b[p + j] = v[j]; } }
+fn stamp(inout b: MutSlice[u8], p: usize, ns: u64) {
+    put(inout b, p, ns / 1000000000, 8);
+    put(inout b, p + 8, ns % 1000000000, 8);
+}
+fn info(inout b: MutSlice[u8], capture: bool) {
+    clear(inout b, 288);
+    if capture { w(inout b, 8, 1); }
+    text(inout b, 16, "AluminOS");
+    text(inout b, 80, "AluminOS PCM");
+    text(inout b, 160, "PCM 0");
+    w(inout b, 200, 1);
+    w(inout b, 204, 1);
+}
+// ALSA hw_params has three 256-bit masks and twelve intervals at offset 260.
+fn interval(inout b: MutSlice[u8], k: usize, low: u32, high: u32) -> bool {
+    let p = 260 + 12 * k;
+    let flags = u(b[..], p + 8);
+    let lo = max(low, saturating_add(u(b[..], p), flags & 1));
+    let hi = min(high, saturating_sub(u(b[..], p + 4), (flags >> 1) & 1));
+    if lo > hi || (flags & 8) != 0 { return false; }
+    w(inout b, p, lo);
+    w(inout b, p + 4, hi);
+    w(inout b, p + 8, 4);
+    return true;
+}
+fn lo(b: Slice[u8], k: usize) -> u32 { return u(b, 260 + 12 * k); }
+fn hi(b: Slice[u8], k: usize) -> u32 { return u(b, 264 + 12 * k); }
+fn mask(inout b: MutSlice[u8], p: usize, bits: u32) -> bool {
+    let v = u(b[..], p) & bits;
+    w(inout b, p, v);
+    for j in p + 4..p + 32 { b[j] = 0; }
+    return v != 0;
+}
+fn usec(n: u32, rate: u32) -> u32 { return (n as u64 * 1000000 / rate as u64) as u32; }
+fn frames_at(us: u32, rate: u32) -> u32 { return ((us as u64 * rate as u64 + 999999) / 1000000) as u32; }
+fn refine(inout b: MutSlice[u8], capture: bool) -> bool {
+    if !mask(inout b, 4, if capture { 8u32 } else { 9u32 }) || !mask(inout b, 36, 0x4404) || !mask(inout b, 68, 1) { return false; }
+    if !interval(inout b, 2, 1, 2) || !interval(inout b, 3, 44100, 48000) { return false; }
+    let low_rate = if lo(b[..], 3) > 44100 { 48000u32 } else { 44100u32 };
+    let high_rate = if hi(b[..], 3) < 48000 { 44100u32 } else { 48000u32 };
+    if !interval(inout b, 3, low_rate, high_rate) { return false; }
+    var formats = 0u32;
+    var low_bits = 64u32;
+    var high_bits = 0u32;
+    var low_frame = 64u32;
+    var high_frame = 0u32;
+    var low_ch = 2u32;
+    var high_ch = 0u32;
+    for ch in lo(b[..], 2)..hi(b[..], 2) + 1 {
+        for bits in [16u32, 32u32] {
+            let m = u(b[..], 36) & (if bits == 16 { 4u32 } else { 0x4400u32 });
+            let frame = bits * ch;
+            if m == 0 || bits < lo(b[..], 0) || bits > hi(b[..], 0) || frame < lo(b[..], 1) || frame > hi(b[..], 1) { continue; }
+            formats |= m;
+            low_bits = min(bits, low_bits); high_bits = max(bits, high_bits);
+            low_frame = min(frame, low_frame); high_frame = max(frame, high_frame);
+            low_ch = min(ch, low_ch); high_ch = max(ch, high_ch);
+        }
+    }
+    if !mask(inout b, 36, formats) || !interval(inout b, 0, low_bits, high_bits) ||
+    !interval(inout b, 1, low_frame, high_frame) || !interval(inout b, 2, low_ch, high_ch) { return false; }
+    let small = low_frame / 8;
+    let large = high_frame / 8;
+    if !interval(inout b, 7, 1, CAP) || !interval(inout b, 11, 0, 0) { return false; }
+    for k in [5usize, 9usize] {
+        let lower = max(frames_at(lo(b[..], k - 1), low_rate), (saturating_add(lo(b[..], k + 1), large - 1)) / large);
+        let upper = min(saturating_sub(frames_at(saturating_add(hi(b[..], k - 1), 1u32), high_rate), 1u32), hi(b[..], k + 1) / small);
+        if !interval(inout b, k, max(1u32, lower), min(CAP, upper)) { return false; }
+    }
+    if !interval(inout b, 5, max(1u32, lo(b[..], 9) / hi(b[..], 7)), hi(b[..], 9) / lo(b[..], 7)) { return false; }
+    if !interval(inout b, 9, lo(b[..], 5) * lo(b[..], 7), hi(b[..], 5) * hi(b[..], 7)) { return false; }
+    if !interval(inout b, 7, max(1u32, lo(b[..], 9) / hi(b[..], 5)), hi(b[..], 9) / lo(b[..], 5)) { return false; }
+    for k in [5usize, 9usize] {
+        let a = lo(b[..], k);
+        let z = hi(b[..], k);
+        if !interval(inout b, k - 1, usec(a, high_rate), usec(z, low_rate)) || !interval(inout b, k + 1, a * small, z * large) { return false; }
+    }
+    w(inout b, 512, 0); w(inout b, 516, 0xfff07);
+    w(inout b, 520, if capture { 0x80100u32 } else { 0x80123u32 });
+    w(inout b, 524, if low_bits == high_bits { low_bits } else { 0u32 });
+    w(inout b, 528, if low_rate == high_rate { low_rate } else { 0u32 });
+    w(inout b, 532, if low_rate == high_rate { 1u32 } else { 0u32 });
+    put(inout b, 536, 0, 8);
+    return true;
+}
+fn hardware(i: usize, inout s: Stream, inout b: MutSlice[u8], apply: bool) -> i32 {
+    if apply && state(i) > PREPARED { return -77; }
+    if !refine(inout b, s.kind == CAPTURE) { return -22; }
+    if !apply { return 0; }
+    let fmt = u(b[..], 36);
+    if (fmt & (fmt - 1)) != 0 || u(b[..], 4) == 9 { return -22; }
+    for k in [2usize, 3usize, 5usize, 9usize] { if lo(b[..], k) != hi(b[..], k) { return -22; } }
+    s.fmt = if fmt == 4 { 2u32 } else if fmt == 1024 { 10u32 } else { 14u32 };
+    s.channels = lo(b[..], 2);
+    s.rate = lo(b[..], 3);
+    s.period = lo(b[..], 5);
+    s.capacity = lo(b[..], 9);
+    s.boundary = s.capacity as u64;
+    while s.boundary <= (0x7fffffffffffffff - s.capacity as u64) / 2 { s.boundary *= 2; }
+    s.avail = s.period as u64;
+    s.start = 1;
+    reset(i, SETUP, s.rate);
+    return 0;
+}
+fn ctl_id(inout b: MutSlice[u8]) {
+    clear(inout b, 64);
+    w(inout b, 0, 1); w(inout b, 4, 2);
+    text(inout b, 16, "Master Playback Volume");
+}
+fn control(op: u32, inout b: MutSlice[u8], inout data: MutSlice[u8]) -> i32 {
+    if op == 0x80045500 { w(inout b, 0, 0x2000a); return 0; }
+    if op == 0x81785501 {
+        clear(inout b, 376);
+        for at in [8usize, 24usize, 40usize, 72usize, 168usize] { text(inout b, at, "AluminOS"); }
+        return 0;
+    }
+    if op == 0x80045530 { w(inout b, 0, if u(b[..], 0) == u32.MAX { 0u32 } else { u32.MAX }); return 0; }
+    if op == 0xc1205531 {
+        if u(b[..], 0) != 0 || u(b[..], 8) > 1 { return -2; }
+        let capture = u(b[..], 8) == 1;
+        info(inout b, capture);
+        return 0;
+    }
+    if op == 0x40045532 || op == 0xc0045516 { return 0; }
+    if op == 0xc0505510 {
+        let list = u(b[..], 0) == 0 && u(b[..], 4) != 0;
+        if list {
+            if data.len() < 64 { return -14; }
+            ctl_id(inout data);
+        }
+        w(inout b, 8, if list { 1u32 } else { 0u32 });
+        w(inout b, 12, 1);
+        return 0;
+    }
+    if op != 0xc1105511 && op != 0xc4c85512 && op != 0xc4c85513 { return -25; }
+    if u(b[..], 0) == 0 {
+        var id = [0u8; 64];
+        var tmp = id.as_mut_slice();
+        ctl_id(inout tmp);
+        for j in 4usize..64usize { if b[j] != tmp[j] { return -2; } }
+    } else if u(b[..], 0) != 1 { return -2; }
+    ctl_id(inout b);
+    if op == 0xc1105511 {
+        for j in 64usize..272usize { b[j] = 0; }
+        w(inout b, 64, 2); w(inout b, 68, 3); w(inout b, 72, 2);
+        put(inout b, 88, 100, 8); put(inout b, 96, 1, 8);
+    } else if op == 0xc4c85512 {
+        let v = master();
+        put(inout b, 72, v & 0xffffffff, 8); put(inout b, 80, v >> 32, 8);
+    } else {
+        let l = get(b[..], 72, 8);
+        let r = get(b[..], 80, 8);
+        if l > 100 || r > 100 { return -22; }
+        set_master(l | (r << 32));
+    }
+    return 0;
+}
+fn elapsed(s: Stream, now: u64) -> u64 {
+    if !s.active { return 0; }
+    return saturating_sub(now, s.trigger) / 1000000 / max(1u64, s.ticks);
+}
+fn timer(inout s: Stream, op: u32, inout b: MutSlice[u8], now: u64) -> i32 {
+    if op == 0x80045400 { w(inout b, 0, 0x20008); }
+    else if op == 0xc0145401 {
+        let first = u(b[..], 0) == u32.MAX;
+        clear(inout b, 20); w(inout b, 0, if first { 1u32 } else { u32.MAX }); w(inout b, 8, u32.MAX);
+    } else if op == 0x40045402 || op == 0x400454a4 { s.extended = u(b[..], 0) != 0; }
+    else if op == 0x40345410 { if u(b[..], 0) != 1 || u(b[..], 12) != 0 { return -19; } }
+    else if op == 0x80e85411 {
+        clear(inout b, 232); w(inout b, 4, u32.MAX); text(inout b, 8, "system"); text(inout b, 72, "AluminOS timer"); put(inout b, 160, 1000000, 8);
+    } else if op == 0x40505412 {
+        if u(b[..], 4) == 0 { return -22; }
+        s.ticks = u(b[..], 4) as u64; s.periodic = (u(b[..], 0) & 1) != 0;
+    } else if op == 0x80605414 {
+        clear(inout b, 96); stamp(inout b, 0, now); w(inout b, 16, 1000000);
+        if elapsed(s, now) != 0 { w(inout b, 28, 1); }
+    } else if op == 0x54a0 || op == 0x54a2 { s.trigger = now; s.active = true; }
+    else if op == 0x54a1 || op == 0x54a3 { s.active = false; }
+    else { return -25; }
+    return 0;
+}
+pub fn timer_read(inout s: Stream, now: u64, inout b: MutSlice[u8]) -> i32 {
+    let n = if s.extended { 32usize } else { 8usize };
+    if b.len() < n { return -22; }
+    let count = elapsed(s, now);
+    if count == 0 { return -11; }
+    let ticks = min(count * max(1u64, s.ticks), 0xffffffff);
+    s.trigger += ticks * 1000000;
+    s.active = s.periodic;
+    clear(inout b, n);
+    if s.extended { w(inout b, 0, 1); stamp(inout b, 8, s.trigger); w(inout b, 24, ticks as u32); }
+    else { w(inout b, 0, 1000000); w(inout b, 4, ticks as u32); }
+    return n as i32;
+}
+fn app(i: usize, s: Stream) -> u64 { return (if s.kind == CAPTURE { played(i) } else { written(i) }) % s.boundary; }
+fn hw(i: usize, s: Stream) -> u64 { return (if s.kind == CAPTURE { written(i) } else { played(i) }) % s.boundary; }
+fn available(i: usize, s: Stream) -> u32 {
+    let q = queued(i);
+    return if s.kind == CAPTURE { q } else { s.capacity - q };
+}
+pub fn poll(i: usize, s: Stream, now: u64) -> u32 {
+    if s.kind == TIMER { return if elapsed(s, now) > 0 { 1u32 } else { 0u32 }; }
+    if s.kind == CTL { return 0; }
+    let st = state(i);
+    if st == XRUN || st < PREPARED { return 8; }
+    if st == DRAINING || available(i, s) as u64 < s.avail { return 0; }
+    return if s.kind == CAPTURE { 1u32 } else { 4u32 };
+}
+pub fn pages(i: usize, s: Stream, now: u64, inout b: MutSlice[u8], inout c: MutSlice[u8]) -> i32 {
+    if b.len() < 56 || c.len() < 16 { return -14; }
+    clear(inout b, 56);
+    w(inout b, 0, state(i)); put(inout b, 8, hw(i, s), 8); stamp(inout b, 16, now);
+    put(inout c, 0, app(i, s), 8); put(inout c, 8, s.avail, 8);
+    return 0;
+}
+fn sync(i: usize, inout s: Stream, now: u64, inout b: MutSlice[u8], data: Slice[u8]) -> i32 {
+    let flags = u(b[..], 0);
+    if (flags & 2) == 0 {
+        let dest = get(b[..], 72, 8);
+        let old = app(i, s);
+        if dest >= s.boundary { return -22; }
+        let count = (dest + s.boundary - old) % s.boundary;
+        if count > available(i, s) as u64 { return -22; }
+        if count != 0 {
+            let step = stride(s) as usize;
+            if s.kind != PCM || data.len() < s.capacity as usize * step { return -14; }
+            let start = (old % s.capacity as u64) as usize;
+            let first = min(count as u32, s.capacity - start as u32);
+            let a = push(i, s, data[start * step..], first);
+            let z = push(i, s, data, count as u32 - first);
+            if a + z != count as u32 { return -11; }
+        }
+    }
+    if (flags & 4) == 0 { s.avail = max(1u64, get(b[..], 80, 8)); }
+    for j in 8usize..136usize { b[j] = 0; }
+    w(inout b, 8, state(i)); put(inout b, 16, hw(i, s), 8); stamp(inout b, 24, now);
+    put(inout b, 72, app(i, s), 8); put(inout b, 80, s.avail, 8);
+    return 0;
+}
+pub fn transfer(i: usize, inout s: Stream, read_side: bool, frames: u64, inout data: MutSlice[u8], now: u64) -> i32 {
+    if read_side != (s.kind == CAPTURE) { return -9; }
+    let st = state(i);
+    if st == XRUN { return -32; }
+    if st != PREPARED && st != RUNNING && st != PAUSED { return -77; }
+    if frames == 0 { return 0; }
+    let n = min(frames, available(i, s) as u64) as u32;
+    if data.len() / stride(s) as usize < n as usize { return -14; }
+    if read_side && st == PREPARED { s.trigger = now; change(i, RECORD); }
+    if n == 0 { return -11; }
+    if read_side { return capture_read(i, s, inout data, n) as i32; }
+    let done = push(i, s, data[..], n);
+    if st == PREPARED && queued(i) as u64 >= s.start { s.trigger = now; change(i, RUNNING); }
+    return done as i32;
+}
+pub fn ioctl(i: usize, inout s: Stream, op: u32, scalar: u64, inout b: MutSlice[u8], inout data: MutSlice[u8], now: u64) -> i32 {
+    if op != 0x40044145 && b.len() < ((op >> 16) & 0x3fff) as usize { return -14; }
+    if s.kind == CTL { return control(op, inout b, inout data); }
+    if s.kind == TIMER { return timer(inout s, op, inout b, now); }
+    let st = state(i);
+    if op == 0x80044100 { w(inout b, 0, 0x20012); return 0; }
+    if op == 0x81204101 { info(inout b, s.kind == CAPTURE); return 0; }
+    if op == 0x40044104 { return 0; }
+    if op == 0x40044102 || op == 0x40044103 {
+        let mode = u(b[..], 0);
+        if mode > 2 || (op == 0x40044102 && mode > 1) { return -22; }
+        s.timestamp = mode; return 0;
+    }
+    if op == 0xc2604110 || op == 0xc2604111 { return hardware(i, inout s, inout b, op == 0xc2604111); }
+    if op == 0x4112 { if st > PREPARED { return -77; } reset(i, OPEN, s.rate); return 0; }
+    if op == 0x80984120 || op == 0xc0984124 {
+        clear(inout b, 152); w(inout b, 0, st); stamp(inout b, 8, s.trigger); stamp(inout b, 24, now);
+        put(inout b, 40, app(i, s), 8); put(inout b, 48, hw(i, s), 8); put(inout b, 56, queued(i) as u64, 8);
+        put(inout b, 64, available(i, s) as u64, 8); put(inout b, 72, available(i, s) as u64, 8);
+        return 0;
+    }
+    if op == 0xc0884123 { return sync(i, inout s, now, inout b, data[..]); }
+    if st == OPEN { return -77; }
+    if op == 0xc0884113 {
+        if u(b[..], 0) > 1 || u(b[..], 4) != 1 { return -22; }
+        if u(b[..], 72) >= 0x2000c {
+            let mode = u(b[..], 76);
+            if mode > 2 { return -22; }
+            s.timestamp = mode;
+        }
+        s.avail = max(1u64, get(b[..], 16, 8)); s.start = get(b[..], 32, 8);
+        put(inout b, 64, s.boundary, 8); return 0;
+    }
+    if op == 0x80184132 {
+        let c = u(b[..], 0);
+        if c >= s.channels { return -22; }
+        put(inout b, 8, 0, 8); w(inout b, 16, c * width(s) * 8); w(inout b, 20, stride(s) * 8); return 0;
+    }
+    if op == 0x4140 || op == 0x4141 {
+        if op == 0x4140 && (st == RUNNING || st == PAUSED) { return -77; }
+        reset(i, if op == 0x4140 { PREPARED } else if s.kind == CAPTURE && st == RUNNING { RECORD } else { st }, s.rate); return 0;
+    }
+    if op == 0x4143 { reset(i, SETUP, s.rate); return 0; }
+    if op == 0x40184150 || op == 0x80184151 {
+        let result = transfer(i, inout s, op == 0x80184151, get(b[..], 16, 8), inout data, now);
+        put(inout b, 0, result as i64 as u64, 8);
+        return min(0i32, result);
+    }
+    if st == XRUN { return -32; }
+    if op == 0x80084121 { put(inout b, 0, queued(i) as u64, 8); return 0; }
+    if op == 0x4122 { return 0; }
+    if op == 0x4142 {
+        if st != PREPARED { return -77; }
+        if s.kind == PCM && queued(i) == 0 { return -32; }
+        s.trigger = now; change(i, if s.kind == CAPTURE { RECORD } else { RUNNING }); return 0;
+    }
+    if op == 0x4144 {
+        if s.kind == CAPTURE || queued(i) == 0 { change(i, SETUP); return 0; }
+        if st == PAUSED { return -77; }
+        change(i, DRAINING); return -11;
+    }
+    if op == 0x40044145 {
+        if scalar == 1 && st == RUNNING { change(i, PAUSED); return 0; }
+        if scalar == 0 && st == PAUSED { change(i, if s.kind == CAPTURE { RECORD } else { RUNNING }); return 0; }
+        return -77;
+    }
+    return -25;
+}

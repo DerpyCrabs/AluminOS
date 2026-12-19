@@ -1,0 +1,444 @@
+import slots.{ ThreadSlot, initial_name };
+import errno.{ EINVAL, ENOSYS, EFAULT, ENOMEM };
+import std.alloc.vec.{ Vec };
+
+// ELF machine numbers. Canonical numbers follow the x86-64 syscall frame.
+pub const AMD64: u32 = 62;
+pub const ARM64: u32 = 183;
+pub const RT_SIGACTION: u64 = 13;
+pub const RT_SIGPROCMASK: u64 = 14;
+pub const RT_SIGRETURN: u64 = 15;
+pub const SCHED_YIELD: u64 = 24;
+pub const NANOSLEEP: u64 = 35;
+pub const GETPID: u64 = 39;
+pub const CLONE: u64 = 56;
+pub const FORK: u64 = 57;
+pub const VFORK: u64 = 58;
+pub const EXECVE: u64 = 59;
+pub const EXIT: u64 = 60;
+pub const WAIT4: u64 = 61;
+pub const KILL: u64 = 62;
+pub const UMASK: u64 = 95;
+pub const GETRLIMIT: u64 = 97;
+pub const GETRUSAGE: u64 = 98;
+pub const SYSINFO: u64 = 99;
+pub const GETUID: u64 = 102;
+pub const GETGID: u64 = 104;
+pub const SETUID: u64 = 105;
+pub const SETGID: u64 = 106;
+pub const GETEUID: u64 = 107;
+pub const GETEGID: u64 = 108;
+pub const SETPGID: u64 = 109;
+pub const GETPPID: u64 = 110;
+pub const GETPGRP: u64 = 111;
+pub const SETSID: u64 = 112;
+pub const GETGROUPS: u64 = 115;
+pub const GETRESUID: u64 = 118;
+pub const GETRESGID: u64 = 120;
+pub const GETPGID: u64 = 121;
+pub const GETSID: u64 = 124;
+pub const RT_SIGPENDING: u64 = 127;
+pub const RT_SIGTIMEDWAIT: u64 = 128;
+pub const RT_SIGSUSPEND: u64 = 130;
+pub const SIGALTSTACK: u64 = 131;
+pub const GETPRIORITY: u64 = 140;
+pub const SETPRIORITY: u64 = 141;
+pub const SCHED_GETPARAM: u64 = 143;
+pub const SCHED_GETSCHEDULER: u64 = 145;
+pub const SCHED_GET_PRIORITY_MAX: u64 = 146;
+pub const SCHED_GET_PRIORITY_MIN: u64 = 147;
+pub const PRCTL: u64 = 157;
+pub const ARCH_PRCTL: u64 = 158;
+pub const SETRLIMIT: u64 = 160;
+pub const GETTID: u64 = 186;
+pub const TKILL: u64 = 200;
+pub const FUTEX: u64 = 202;
+pub const SCHED_SETAFFINITY: u64 = 203;
+pub const SCHED_GETAFFINITY: u64 = 204;
+pub const SET_TID_ADDRESS: u64 = 218;
+pub const CLOCK_NANOSLEEP: u64 = 230;
+pub const EXIT_GROUP: u64 = 231;
+pub const TGKILL: u64 = 234;
+pub const WAITID: u64 = 247;
+pub const SET_ROBUST_LIST: u64 = 273;
+pub const GET_ROBUST_LIST: u64 = 274;
+pub const SIGNALFD: u64 = 282;
+pub const SIGNALFD4: u64 = 289;
+pub const PRLIMIT64: u64 = 302;
+pub const GETCPU: u64 = 309;
+pub const RSEQ: u64 = 334;
+pub const CLONE3: u64 = 435;
+pub fn normalize(machine: u32, nr: u64) -> i64 {
+    if machine == AMD64 {
+        return match nr {
+            13 => RT_SIGACTION as i64,
+            14 => RT_SIGPROCMASK as i64,
+            15 => RT_SIGRETURN as i64,
+            24 => SCHED_YIELD as i64,
+            35 => NANOSLEEP as i64,
+            39 => GETPID as i64,
+            56 => CLONE as i64,
+            57 => FORK as i64,
+            58 => VFORK as i64,
+            59 => EXECVE as i64,
+            60 => EXIT as i64,
+            61 => WAIT4 as i64,
+            62 => KILL as i64,
+            95 => UMASK as i64,
+            97 => GETRLIMIT as i64,
+            98 => GETRUSAGE as i64,
+            99 => SYSINFO as i64,
+            102 => GETUID as i64,
+            104 => GETGID as i64,
+            105 => SETUID as i64,
+            106 => SETGID as i64,
+            107 => GETEUID as i64,
+            108 => GETEGID as i64,
+            109 => SETPGID as i64,
+            110 => GETPPID as i64,
+            111 => GETPGRP as i64,
+            112 => SETSID as i64,
+            115 => GETGROUPS as i64,
+            118 => GETRESUID as i64,
+            120 => GETRESGID as i64,
+            121 => GETPGID as i64,
+            124 => GETSID as i64,
+            127 => RT_SIGPENDING as i64,
+            128 => RT_SIGTIMEDWAIT as i64,
+            130 => RT_SIGSUSPEND as i64,
+            131 => SIGALTSTACK as i64,
+            140 => GETPRIORITY as i64,
+            141 => SETPRIORITY as i64,
+            143 => SCHED_GETPARAM as i64,
+            145 => SCHED_GETSCHEDULER as i64,
+            146 => SCHED_GET_PRIORITY_MAX as i64,
+            147 => SCHED_GET_PRIORITY_MIN as i64,
+            157 => PRCTL as i64,
+            158 => ARCH_PRCTL as i64,
+            160 => SETRLIMIT as i64,
+            186 => GETTID as i64,
+            200 => TKILL as i64,
+            202 => FUTEX as i64,
+            203 => SCHED_SETAFFINITY as i64,
+            204 => SCHED_GETAFFINITY as i64,
+            218 => SET_TID_ADDRESS as i64,
+            230 => CLOCK_NANOSLEEP as i64,
+            231 => EXIT_GROUP as i64,
+            234 => TGKILL as i64,
+            247 => WAITID as i64,
+            273 => SET_ROBUST_LIST as i64,
+            274 => GET_ROBUST_LIST as i64,
+            282 => SIGNALFD as i64,
+            289 => SIGNALFD4 as i64,
+            302 => PRLIMIT64 as i64,
+            309 => GETCPU as i64,
+            334 => RSEQ as i64,
+            435 => CLONE3 as i64,
+            _ => ENOSYS,
+        };
+    }
+    if machine != ARM64 { return ENOSYS; }
+    return match nr {
+        17 => 79i64, // getcwd
+        19 => 290i64, // eventfd2
+        20 => 291i64, // epoll_create1
+        21 => 233i64, // epoll_ctl
+        22 => 281i64, // epoll_pwait
+        23 => 32i64, // dup
+        24 => 292i64, // dup3
+        25 => 72i64, // fcntl
+        26 => 294i64, // inotify_init1
+        27 => 254i64, // inotify_add_watch
+        28 => 255i64, // inotify_rm_watch
+        29 => 16i64, // ioctl
+        32 => 73i64, // flock
+        34 => 258i64, // mkdirat
+        35 => 263i64, // unlinkat
+        36 => 266i64, // symlinkat
+        37 => 265i64, // linkat
+        38 => 264i64, // renameat
+        43 => 137i64, // statfs
+        44 => 138i64, // fstatfs
+        45 => 76i64, // truncate
+        46 => 77i64, // ftruncate
+        47 => 285i64, // fallocate
+        48 => 269i64, // faccessat
+        49 => 80i64, // chdir
+        50 => 81i64, // fchdir
+        52 => 91i64, // fchmod
+        53 => 268i64, // fchmodat
+        54 => 260i64, // fchownat
+        55 => 93i64, // fchown
+        56 => 257i64, // openat
+        57 => 3i64, // close
+        59 => 293i64, // pipe2
+        61 => 217i64, // getdents64
+        62 => 8i64, // lseek
+        63 => 0i64, // read
+        64 => 1i64, // write
+        65 => 19i64, // readv
+        66 => 20i64, // writev
+        67 => 17i64, // pread64
+        68 => 18i64, // pwrite64
+        69 => 295i64, // preadv
+        70 => 296i64, // pwritev
+        71 => 40i64, // sendfile
+        72 => 270i64, // pselect6
+        73 => 271i64, // ppoll
+        74 => SIGNALFD4 as i64,
+        76 => 275i64, // splice
+        78 => 267i64, // readlinkat
+        79 => 262i64, // newfstatat
+        80 => 5i64, // fstat
+        81 => 162i64, // sync
+        82 => 74i64, // fsync
+        83 => 75i64, // fdatasync
+        85 => 283i64, // timerfd_create
+        86 => 286i64, // timerfd_settime
+        87 => 287i64, // timerfd_gettime
+        88 => 280i64, // utimensat
+        93 => EXIT as i64,
+        94 => EXIT_GROUP as i64,
+        95 => WAITID as i64,
+        96 => SET_TID_ADDRESS as i64,
+        98 => FUTEX as i64,
+        99 => SET_ROBUST_LIST as i64,
+        100 => GET_ROBUST_LIST as i64,
+        101 => NANOSLEEP as i64,
+        113 => 228i64, // clock_gettime
+        114 => 229i64, // clock_getres
+        115 => CLOCK_NANOSLEEP as i64,
+        120 => SCHED_GETSCHEDULER as i64,
+        121 => SCHED_GETPARAM as i64,
+        122 => SCHED_SETAFFINITY as i64,
+        123 => SCHED_GETAFFINITY as i64,
+        124 => SCHED_YIELD as i64,
+        125 => SCHED_GET_PRIORITY_MAX as i64,
+        126 => SCHED_GET_PRIORITY_MIN as i64,
+        129 => KILL as i64,
+        130 => TKILL as i64,
+        131 => TGKILL as i64,
+        132 => SIGALTSTACK as i64,
+        133 => RT_SIGSUSPEND as i64,
+        134 => RT_SIGACTION as i64,
+        135 => RT_SIGPROCMASK as i64,
+        136 => RT_SIGPENDING as i64,
+        137 => RT_SIGTIMEDWAIT as i64,
+        139 => RT_SIGRETURN as i64,
+        140 => SETPRIORITY as i64,
+        141 => GETPRIORITY as i64,
+        144 => SETGID as i64,
+        146 => SETUID as i64,
+        148 => GETRESUID as i64,
+        150 => GETRESGID as i64,
+        153 => 100i64, // times
+        154 => SETPGID as i64,
+        155 => GETPGID as i64,
+        156 => GETSID as i64,
+        157 => SETSID as i64,
+        158 => GETGROUPS as i64,
+        160 => 63i64, // uname
+        163 => GETRLIMIT as i64,
+        164 => SETRLIMIT as i64,
+        165 => GETRUSAGE as i64,
+        166 => UMASK as i64,
+        167 => PRCTL as i64,
+        168 => GETCPU as i64,
+        169 => 96i64, // gettimeofday
+        172 => GETPID as i64,
+        173 => GETPPID as i64,
+        174 => GETUID as i64,
+        175 => GETEUID as i64,
+        176 => GETGID as i64,
+        177 => GETEGID as i64,
+        178 => GETTID as i64,
+        179 => SYSINFO as i64,
+        198 => 41i64, // socket
+        199 => 53i64, // socketpair
+        200 => 49i64, // bind
+        201 => 50i64, // listen
+        202 => 43i64, // accept
+        203 => 42i64, // connect
+        204 => 51i64, // getsockname
+        205 => 52i64, // getpeername
+        206 => 44i64, // sendto
+        207 => 45i64, // recvfrom
+        208 => 54i64, // setsockopt
+        209 => 55i64, // getsockopt
+        210 => 48i64, // shutdown
+        211 => 46i64, // sendmsg
+        212 => 47i64, // recvmsg
+        213 => 187i64, // readahead
+        214 => 12i64, // brk
+        215 => 11i64, // munmap
+        216 => 25i64, // mremap
+        220 => CLONE as i64,
+        221 => EXECVE as i64,
+        222 => 9i64, // mmap
+        223 => 221i64, // fadvise64
+        226 => 10i64, // mprotect
+        227 => 26i64, // msync
+        228 => 149i64, // mlock
+        229 => 150i64, // munlock
+        232 => 27i64, // mincore
+        233 => 28i64, // madvise
+        242 => 288i64, // accept4
+        260 => WAIT4 as i64,
+        261 => PRLIMIT64 as i64,
+        267 => 306i64, // syncfs
+        276 => 316i64, // renameat2
+        277 => 317i64, // seccomp
+        278 => 318i64, // getrandom
+        279 => 319i64, // memfd_create
+        285 => 326i64, // copy_file_range
+        286 => 327i64, // preadv2
+        287 => 328i64, // pwritev2
+        291 => 332i64, // statx
+        293 => RSEQ as i64,
+        424 => 424i64, // pidfd_send_signal
+        425 => 425i64, // io_uring_setup
+        426 => 426i64, // io_uring_enter
+        427 => 427i64, // io_uring_register
+        435 => CLONE3 as i64,
+        436 => 436i64, // close_range
+        437 => 437i64, // openat2
+        439 => 439i64, // faccessat2
+        441 => 441i64, // epoll_pwait2
+        444 => 444i64, 445 => 445i64, 446 => 446i64,
+        _ => ENOSYS,
+    };
+}
+
+pub struct Action { pub sig: u32, pub handler: u64, pub flags: u64, pub restorer: u64, pub mask: u64 }
+
+pub fn bit(sig: u32) -> u64 {
+    if sig == 0 || sig > 64 { return 0; }
+    return 1u64 << (sig - 1);
+}
+pub fn sigaction(inout actions: Vec[Action], sig: u32, set: bool, input: Slice[u64], old: MutSlice[u64]) -> i64 can(Alloc) {
+    var i = 0usize;
+    while i < actions.len() && actions.as_slice()[i].sig != sig { i += 1; }
+    if old.len() != 0 {
+        if old.len() < 4 { return EFAULT; }
+        if i < actions.len() {
+            let a = actions.as_slice()[i];
+            old[0] = a.handler; old[1] = a.flags; old[2] = a.restorer; old[3] = a.mask;
+        } else { for j in 0usize..4usize { old[j] = 0; } }
+    }
+    if set {
+        if input.len() < 4 { return EFAULT; }
+        let a = Action { sig: sig, handler: input[0], flags: input[1], restorer: input[2], mask: input[3] };
+        if i < actions.len() { actions.as_mut_slice()[i] = a; }
+        else { try actions.push(a) else |e| return ENOMEM; }
+    }
+    return 0;
+}
+pub fn interrupts(actions: Vec[Action], sig: u32) -> bool {
+    if sig == 10 || sig == 12 || sig == 14 { return true; }
+    for i in 0usize..actions.len() {
+        let a = actions.as_slice()[i];
+        if a.sig == sig { return a.handler > 1 && (a.flags & 0x10000000) == 0; }
+    }
+    return false;
+}
+pub fn sigmask(inout slot: ThreadSlot, how: i32, set: bool, input: Slice[u64], old: MutSlice[u64]) -> i64 {
+    if old.len() > 0 { old[0] = slot.mask; }
+    if !set { return 0; }
+    if input.len() == 0 { return EFAULT; }
+    let prev = slot.mask;
+    slot.mask = match how { 0 => prev | input[0], 1 => prev & ~input[0], 2 => input[0], _ => return EINVAL };
+    if slot.interrupt() { slot.notify(); }
+    return 0;
+}
+
+fn limits(resource: u32, out: MutSlice[u64]) -> i64 {
+    if out.len() < 2 { return EFAULT; }
+    out[0] = match resource { 7 => 256u64, 3 => 8388608u64, _ => u64.MAX };
+    out[1] = if resource == 7 { 256 } else { u64.MAX };
+    return 0;
+}
+pub const PR_SET_PDEATHSIG: u64 = 1;
+pub const PR_GET_PDEATHSIG: u64 = 2;
+pub const PR_GET_DUMPABLE: u64 = 3;
+pub const PR_SET_DUMPABLE: u64 = 4;
+pub const PR_SET_NAME: u64 = 15;
+pub const PR_GET_NAME: u64 = 16;
+pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
+pub const PR_GET_NO_NEW_PRIVS: u64 = 39;
+pub fn prctl(option: u64, out: MutSlice[u8]) -> i64 {
+    if option == PR_GET_DUMPABLE { return 1; }
+    if option == PR_GET_NAME {
+        if out.len() < 6 { return EFAULT; }
+        let name = initial_name();
+        for i in 0usize..6usize { out[i] = name[i]; }
+    }
+    return 0;
+}
+pub fn task_prctl(inout slot: ThreadSlot, inout dumpable: u32, option: u64, arg: u64, data: MutSlice[u8]) -> i64 {
+    if option == PR_SET_PDEATHSIG {
+        if arg > 64 { return EINVAL; }
+        slot.pdeathsig = arg as u32;
+    } else if option == PR_GET_PDEATHSIG {
+        if data.len() < 4 { return EFAULT; }
+        for i in 0usize..4usize { data[i] = (slot.pdeathsig >> (i * 8)) as u8; }
+    } else if option == PR_GET_DUMPABLE { return dumpable as i64; }
+    else if option == PR_SET_DUMPABLE {
+        if arg > 1 { return EINVAL; }
+        dumpable = arg as u32;
+    } else if option == PR_SET_NAME {
+        if data.len() == 0 { return EFAULT; }
+        var name = [0u8; 16];
+        for i in 0usize..min(15usize, data.len()) {
+            if data[i] == 0 { break; }
+            name[i] = data[i];
+        }
+        slot.name = name;
+    } else if option == PR_GET_NAME {
+        if data.len() < 16 { return EFAULT; }
+        for i in 0usize..16usize { data[i] = slot.name[i]; }
+    } else if option == PR_SET_NO_NEW_PRIVS {
+        if arg != 1 { return EINVAL; }
+        slot.no_new_privs = true;
+    } else if option == PR_GET_NO_NEW_PRIVS {
+        if arg != 0 { return EINVAL; }
+        return if slot.no_new_privs { 1 } else { 0 };
+    } else { return EINVAL; }
+    return 0;
+}
+pub fn control(inout slot: ThreadSlot, parent: i32, inout mask: u64, nr: u64, a: u64, b: u64, out: MutSlice[u64]) -> i64 {
+    if nr == GETPID || nr == GETPGRP || nr == GETPGID || nr == GETSID { return slot.pid as i64; }
+    if nr == GETPPID { return parent as i64; }
+    if nr == GETTID { return slot.tid as i64; }
+    if nr == GETUID || nr == GETEUID || nr == GETGID || nr == GETEGID { return 1000; }
+    if nr == SETUID || nr == SETGID || nr == SETPGID || nr == SETSID || nr == GETGROUPS || nr == SETRLIMIT || nr == SCHED_SETAFFINITY || nr == SCHED_YIELD { return 0; }
+    if nr == GETRESUID || nr == GETRESGID {
+        for i in 0usize..min(3usize, out.len()) { out[i] = 1000; }
+        return 0;
+    }
+    if nr == UMASK { let old = mask; mask = a & 511; return old as i64; }
+    if nr == GETRLIMIT { return limits(a as u32, out); }
+    if nr == PRLIMIT64 {
+        if out.len() == 0 { return 0; }
+        return limits(b as u32, out);
+    }
+    if nr == GETRUSAGE {
+        if out.len() < 18 { return EFAULT; }
+        for i in 0usize..18usize { out[i] = 0; }
+        return 0;
+    }
+    if nr == SIGALTSTACK {
+        if out.len() >= 3 { out[0] = 0; out[1] = 2; out[2] = 0; }
+        return 0;
+    }
+    if nr == SET_TID_ADDRESS { slot.context.clear_tid = a; return slot.tid as i64; }
+    if nr == SET_ROBUST_LIST { slot.context.robust = a; slot.context.robust_len = b; return 0; }
+    if nr == GET_ROBUST_LIST { return 0; }
+    if nr == ARCH_PRCTL {
+        if a == 0x1002 { slot.context.fs = b; return 0; }
+        if a != 0x1003 { return EINVAL; }
+        if out.len() == 0 { return EFAULT; }
+        out[0] = slot.context.fs;
+        return 0;
+    }
+    return ENOSYS;
+}

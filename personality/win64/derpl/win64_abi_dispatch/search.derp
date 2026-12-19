@@ -1,0 +1,169 @@
+import indices.{ word, identity };
+import spelling.{ spelling };
+import std.core.text.{ ascii_to_lower };
+
+pub linear struct Lookup { first: usize, limit: usize }
+
+fn range_for(first: usize, limit: usize) -> Lookup {
+    return Lookup { first, limit };
+}
+
+fn compare(input: Slice[u8], key: Slice[u8], fold: bool) -> i32 {
+    for i in 0usize..input.len() {
+        if i >= key.len() { return 1; }
+        let b = if fold { ascii_to_lower(input[i]) } else { input[i] };
+        if b < key[i] { return -1; }
+        if b > key[i] { return 1; }
+    }
+    return if input.len() < key.len() { -1i32 } else { 0i32 };
+}
+
+pub fn resolve(own query: Lookup, input: Slice[u8], fold: bool) -> i32 {
+    let Lookup { first, limit } = move query;
+    if first > limit || input.len() == 0 { return -1; }
+    var lo = first;
+    var hi = limit;
+    while lo < hi invariant(lo <= hi && hi <= limit) decreases(hi - lo) {
+        let mid = lo + (hi - lo) / 2;
+        let order = compare(input, spelling(word(mid)), fold);
+        if order == 0 { return identity(mid); }
+        if order < 0 { hi = mid; } else { lo = mid + 1; }
+    }
+    return -1;
+}
+
+pub fn arity() -> Lookup { return range_for(0, 148); }
+pub fn core(id: i32) -> Lookup {
+    return match id {
+        0 => range_for(148, 156), // advapi32
+        1 => range_for(156, 158), // api-ms-win-core-path-l1-1-0
+        3 => range_for(158, 159), // bcrypt
+        21 => range_for(159, 182), // gdi32
+        26 => range_for(182, 365), // kernel32
+        36 => range_for(365, 374), // ntdll
+        46 => range_for(374, 378), // setupapi
+        53 => range_for(378, 459), // user32
+        57 => range_for(459, 463), // version
+        58 => range_for(463, 469), // vulkan-1
+        63 => range_for(469, 472), // winmm
+        _ => range_for(0, 0),
+    };
+}
+pub fn crt() -> Lookup { return range_for(472, 587); }
+pub fn device() -> Lookup { return range_for(587, 722); }
+pub fn extended(id: i32) -> Lookup {
+    return match id {
+        0 => range_for(722, 831), // advapi32
+        2 => range_for(831, 835), // avrt
+        3 => range_for(835, 856), // bcrypt
+        4 => range_for(856, 857), // bcryptprimitives
+        5 => range_for(857, 867), // cfgmgr32
+        7 => range_for(867, 868), // comctl32
+        8 => range_for(868, 873), // comdlg32
+        9 => range_for(873, 874), // credui
+        10 => range_for(874, 910), // crypt32
+        13 => range_for(910, 918), // dbghelp
+        14 => range_for(918, 919), // dhcpcsvc
+        15 => range_for(919, 923), // dnsapi
+        16 => range_for(923, 933), // dsound
+        17 => range_for(933, 942), // dwmapi
+        18 => range_for(942, 943), // dwrite
+        19 => range_for(943, 944), // dxcore
+        21 => range_for(944, 1044), // gdi32
+        22 => range_for(1044, 1060), // hid
+        23 => range_for(1060, 1063), // imagehlp
+        24 => range_for(1063, 1088), // imm32
+        25 => range_for(1088, 1102), // iphlpapi
+        26 => range_for(1102, 1459), // kernel32
+        28 => range_for(1459, 1461), // ktmw32
+        29 => range_for(1461, 1463), // msdmo
+        30 => range_for(1463, 1466), // msimg32
+        32 => range_for(1466, 1468), // mswsock
+        33 => range_for(1468, 1477), // ncrypt
+        34 => range_for(1477, 1479), // netapi32
+        35 => range_for(1479, 1480), // normaliz
+        36 => range_for(1480, 1537), // ntdll
+        37 => range_for(1537, 1591), // ole32
+        38 => range_for(1591, 1593), // oleacc
+        39 => range_for(1593, 1621), // oleaut32
+        40 => range_for(1621, 1660), // opengl32
+        41 => range_for(1660, 1661), // powrprof
+        42 => range_for(1661, 1665), // propsys
+        43 => range_for(1665, 1687), // psapi
+        44 => range_for(1687, 1690), // rpcrt4
+        45 => range_for(1690, 1710), // secur32
+        46 => range_for(1710, 1723), // setupapi
+        47 => range_for(1723, 1727), // shcore
+        48 => range_for(1727, 1762), // shell32
+        49 => range_for(1762, 1778), // shlwapi
+        51 => range_for(1778, 1788), // uiautomationcore
+        52 => range_for(1788, 1790), // urlmon
+        53 => range_for(1790, 2075), // user32
+        55 => range_for(2075, 2079), // usp10
+        56 => range_for(2079, 2088), // uxtheme
+        60 => range_for(2088, 2089), // windowscodecs
+        62 => range_for(2089, 2103), // wininet
+        63 => range_for(2103, 2126), // winmm
+        64 => range_for(2126, 2132), // winspool
+        65 => range_for(2132, 2134), // wintrust
+        66 => range_for(2134, 2159), // wldap32
+        67 => range_for(2159, 2225), // ws2_32
+        69 => range_for(2225, 2231), // wtsapi32
+        72 => range_for(2231, 2238), // xinput9_1_0
+        _ => range_for(0, 0),
+    };
+}
+pub fn feature() -> Lookup { return range_for(2238, 2284); }
+pub fn forward() -> Lookup { return range_for(2284, 2295); }
+pub fn graphics(id: i32) -> Lookup {
+    return match id {
+        12 => range_for(2295, 2297), // d3d11
+        20 => range_for(2297, 2300), // dxgi
+        _ => range_for(0, 0),
+    };
+}
+pub fn library() -> Lookup { return range_for(2300, 2373); }
+pub fn special() -> Lookup { return range_for(2373, 2400); }
+pub fn system(id: i32) -> Lookup {
+    return match id {
+        0 => range_for(2400, 2448), // advapi32
+        10 => range_for(2448, 2450), // crypt32
+        21 => range_for(2450, 2451), // gdi32
+        25 => range_for(2451, 2454), // iphlpapi
+        26 => range_for(2454, 2565), // kernel32
+        36 => range_for(2565, 2573), // ntdll
+        37 => range_for(2573, 2575), // ole32
+        41 => range_for(2575, 2577), // powrprof
+        43 => range_for(2577, 2579), // psapi
+        44 => range_for(2579, 2582), // rpcrt4
+        46 => range_for(2582, 2590), // setupapi
+        48 => range_for(2590, 2592), // shell32
+        49 => range_for(2592, 2593), // shlwapi
+        53 => range_for(2593, 2594), // user32
+        54 => range_for(2594, 2598), // userenv
+        57 => range_for(2598, 2600), // version
+        61 => range_for(2600, 2617), // winhttp
+        67 => range_for(2617, 2619), // ws2_32
+        _ => range_for(0, 0),
+    };
+}
+pub fn unavailable(id: i32) -> Lookup {
+    return match id {
+        10 => range_for(2619, 2630), // crypt32
+        13 => range_for(2630, 2635), // dbghelp
+        14 => range_for(2635, 2636), // dhcpcsvc
+        25 => range_for(2636, 2640), // iphlpapi
+        26 => range_for(2640, 2654), // kernel32
+        41 => range_for(2654, 2657), // powrprof
+        45 => range_for(2657, 2661), // secur32
+        53 => range_for(2661, 2663), // user32
+        54 => range_for(2663, 2669), // userenv
+        59 => range_for(2669, 2674), // wevtapi
+        61 => range_for(2674, 2680), // winhttp
+        63 => range_for(2680, 2699), // winmm
+        64 => range_for(2699, 2701), // winspool
+        65 => range_for(2701, 2709), // wintrust
+        67 => range_for(2709, 2711), // ws2_32
+        _ => range_for(0, 0),
+    };
+}

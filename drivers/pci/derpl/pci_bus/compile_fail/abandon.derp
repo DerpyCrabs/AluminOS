@@ -1,0 +1,5 @@
+import ownership.{ DeviceClaim };
+
+// DL3101
+@max_stack(4096)
+fn abandon(own claim: DeviceClaim) {}

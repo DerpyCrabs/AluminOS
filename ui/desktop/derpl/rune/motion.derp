@@ -1,0 +1,144 @@
+import std.core.math.{ TAU, exp_f64, sin_f64, cos_f64, sqrt_f64, abs_f64, floor_f64 };
+import std.core.float.{ is_finite };
+
+pub struct SpringConfig { duration: f64, bounce: f64 }
+impl SpringConfig {
+    pub fn new(duration: f64, bounce: f64) -> Option[SpringConfig] {
+        if duration >= 0.000001 && duration < 10000.0 && bounce > -1.0 && bounce < 1.0 {
+            return Some(SpringConfig { duration: duration, bounce: bounce });
+        }
+        return None;
+    }
+    pub fn text_color() -> SpringConfig { return SpringConfig { duration: 0.15, bounce: 0.0 }; }
+    pub fn control() -> SpringConfig { return SpringConfig { duration: 0.25, bounce: 0.0 }; }
+    pub fn smooth() -> SpringConfig { return SpringConfig { duration: 0.5, bounce: 0.0 }; }
+    pub fn snappy() -> SpringConfig { return SpringConfig { duration: 0.5, bounce: 0.15 }; }
+    pub fn bouncy() -> SpringConfig { return SpringConfig { duration: 0.5, bounce: 0.3 }; }
+}
+
+pub struct Spring { pub config: SpringConfig, pub value: f64, pub velocity: f64 = 0.0, target: f64, pub active: bool = false }
+impl Spring {
+    pub fn new(config: SpringConfig, x: f64) -> Spring { return Spring { config: config, value: x, target: x, ..default }; }
+    pub fn retarget(inout self, x: f64) {
+        if is_finite(x) { self.target = x;
+            self.active = self.value != x || self.velocity != 0.0; }
+    }
+    // Bound the invisible tail in physical pixels for control transitions.
+    // The general solver keeps its tighter, unit-independent thresholds.
+    pub fn settle_pixels(inout self, scale: f32) {
+        if abs_f64(self.target - self.value) * (scale as f64) < 0.05 && abs_f64(self.velocity) * (scale as f64) < 1.0 {
+            let _ = self.step(0.0, true);
+        }
+    }
+    pub fn step(inout self, dt: f64, reduced: bool) -> f64 {
+        if reduced { self.value = self.target;
+            self.velocity = 0.0;
+            self.active = false; }
+        if !self.active || dt <= 0.0 || !is_finite(dt) { return self.value; }
+        let w = TAU / self.config.duration;
+        let b = self.config.bounce;
+        let z = if b >= 0.0 { 1.0 - b } else { 1.0 / (1.0 + b) };
+        let x = self.value - self.target;
+        let v = self.velocity;
+        let a = z * w;
+        var y = 0.0;
+        var u = 0.0;
+        if abs_f64(z - 1.0) < 0.000000001 {
+            let e = exp_f64(-w * dt);
+            if e > 0.0 {
+                let k = (v + w * x) * dt;
+                y = e * (x + k); u = e * (v - w * k);
+            }
+        } else if z < 1.0 {
+            let d = w * sqrt_f64(1.0 - z * z);
+            let e = exp_f64(-a * dt);
+            if e > 0.0 {
+                let c = cos_f64(d * dt);
+                let s = sin_f64(d * dt) / d;
+                y = e * (x * c + (v + a * x) * s);
+                u = e * (v * c - (a * v + w * w * x) * s);
+            }
+        } else {
+            // Use the product of the roots to avoid cancellation for large damping.
+            let fast = -w * (z + sqrt_f64(z * z - 1.0));
+            let slow = w * w / fast;
+            let h = (v - slow * x) / (fast - slow);
+            let p = (x - h) * exp_f64(slow * dt);
+            let q = h * exp_f64(fast * dt);
+            y = p + q;
+            u = slow * p + fast * q;
+        }
+        if abs_f64(y) < 0.0001 && abs_f64(u) < 0.001 { y = 0.0;
+            u = 0.0;
+            self.active = false; }
+        self.velocity = u;
+        self.value = self.target + y;
+        return self.value;
+    }
+}
+pub enum Jump { Start, End, Both, Neither }
+pub struct Stop { pub time: f64, pub value: f64 }
+pub struct Sample { pub value: f64, pub slope: f64 }
+@view
+pub enum Easing { Linear, CubicBezier(f64, f64, f64, f64), Steps(u32, Jump), Piecewise(Slice[Stop]) }
+fn unit(t: f64) -> f64 { return if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }; }
+fn cubic(a: f64, b: f64, t: f64) -> Sample {
+    let s = 1.0 - t;
+    return Sample { value: 3.0 * s * t * (s * a + t * b) + t * t * t, slope: 3.0 * (s * s * a + 2.0 * s * t * (b - a) + t * t * (1.0 - b)) };
+}
+
+// When both derivatives vanish, the first nonzero coefficient determines
+// the tangent. In particular cubic(0,0,1,1) keeps unit velocity at both ends.
+fn endpoint_slope(x: f64, y: f64, next_x: f64, next_y: f64) -> f64 {
+    if x > 0.0 { return y / x; }
+    if y != 0.0 { return if y > 0.0 { 1000.0 } else { -1000.0 }; }
+    if next_x > 0.0 { return next_y / next_x; }
+    if next_y == 0.0 { return 1.0; }
+    return if next_y > 0.0 { 1000.0 } else { -1000.0 };
+}
+
+pub fn sample(curve: Easing, time: f64) -> Sample {
+    let x = unit(time);
+    match curve {
+        Easing.Linear => return Sample { value: x, slope: 1.0 },
+        Easing.Steps(count, jump) => {
+            let n = if count == 0u32 { 1.0 } else { count as f64 };
+            var k = floor_f64(x * n);
+            if jump == Jump.Start || jump == Jump.Both { k += 1.0; }
+            let d = if jump == Jump.Both { n + 1.0 } else if jump == Jump.Neither && n > 1.0 { n - 1.0 } else { n };
+            return Sample { value: unit(k / d), slope: 0.0 };
+        },
+        Easing.Piecewise(stops) => {
+            if stops.len() == 0usize { return Sample { value: x, slope: 1.0 }; }
+            var prev = stops[0usize];
+            if x < prev.time { return Sample { value: prev.value, slope: 0.0 }; }
+            for next in stops {
+                if next.time > x {
+                    let m = (next.value - prev.value) / (next.time - prev.time);
+                    return Sample { value: prev.value + m * (x - prev.time), slope: m };
+                }
+                prev = next;
+            }
+            return Sample { value: prev.value, slope: 0.0 };
+        },
+        Easing.CubicBezier(a, b, c, d) => {
+            if x == 0.0 { return Sample { value: x, slope: endpoint_slope(unit(a), b, unit(c), d) }; }
+            if x == 1.0 { return Sample { value: x, slope: endpoint_slope(1.0 - unit(c), 1.0 - d, 1.0 - unit(a), 1.0 - b) }; }
+            if a == b && c == d && a == unit(a) && c == unit(c) { return Sample { value: x, slope: 1.0 }; }
+            var lo = 0.0;
+            var hi = 1.0;
+            var t = x;
+            for i in 0usize..32usize {
+                let p = cubic(unit(a), unit(c), t);
+                let err = p.value - x;
+                if abs_f64(err) < 0.00000000001 { break; }
+                if err > 0.0 { hi = t; } else { lo = t; }
+                let next = if p.slope > 0.00000001 { t - err / p.slope } else { lo };
+                t = if next > lo && next < hi { next } else { (lo + hi) * 0.5 };
+            }
+            let dx = cubic(unit(a), unit(c), t).slope;
+            let py = cubic(b, d, t);
+            return Sample { value: py.value, slope: if dx > 0.0 { py.slope / dx } else { 0.0 } };
+        },
+    }
+}

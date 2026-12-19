@@ -188,7 +188,7 @@ PRESETS = {
     "selfhost-kernel": (
         "--cwd", "/native/linux/work/AluminOS",
         "--env", "RUSTC=/native/linux/rust/bin/rustc",
-        "--env", "ALUMINOS_BROWSER_INPUTS=/native/linux/work/AluminOS-inputs/browser-inputs",
+        "--env", "ALUMINOS_SDK_DIR=/native/linux/work/AluminOS/target/current-sdk",
         "--env", "ALUMINOS_MESA_WORK=/native/linux/work/AluminOS-inputs/mesa",
         "--env", "CC=/native/linux/bin/clang",
         "--env", "AR=/native/linux/bin/llvm-ar",

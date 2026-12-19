@@ -1,0 +1,5 @@
+import c_abi.{ SeatHandle };
+
+// DL3101 A seat must be consumed.
+@max_stack(4096)
+fn abandon(own seat: SeatHandle) {}

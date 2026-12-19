@@ -1,0 +1,422 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.storage.{ replace };
+import std.core.text.{ trim_unicode, slice_eq, slice_eq_ascii_ci, slice_starts_with, slice_ends_with, slice_find_byte, slice_rfind_byte };
+import url_headers.{ Headers, HeaderQueryResult, CrackedUrl, crack_url, normalize_authority, normalize_service, normalize_object_path, before, bytes, merge_request_headers, validate_query, query_response_header, DEFAULT_TIMEOUT_MS, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_REQUEST_HEADERS, ERROR_WINHTTP_INCORRECT_HANDLE_STATE, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, ERROR_WINHTTP_OUT_OF_HANDLES, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_WINHTTP_REDIRECT_FAILED };
+
+pub const FIRST: u64 = 0x47000001u64;
+const SESSION: u32 = 1u32;
+const CONNECTION: u32 = 2u32;
+const REQUEST: u32 = 3u32;
+
+@repr(C)
+pub struct WhttpOptions {
+    pub resolve: u32, pub connect: u32, pub send: u32, pub receive: u32,
+    pub timeout_ms: u32, pub redirect_policy: u32, pub security_flags: u32,
+}
+fn defaults() -> WhttpOptions {
+    return WhttpOptions {
+        resolve: DEFAULT_TIMEOUT_MS, connect: DEFAULT_TIMEOUT_MS, send: DEFAULT_TIMEOUT_MS,
+        receive: DEFAULT_TIMEOUT_MS, timeout_ms: DEFAULT_TIMEOUT_MS, redirect_policy: 1, security_flags: 0,
+    };
+}
+pub linear struct PreparedRequest {
+    pub host: StrBuf, pub authority: StrBuf, pub service: u16, pub secure: bool,
+    pub method: StrBuf, pub path: StrBuf, pub headers: Headers, pub body: StrBuf, pub options: WhttpOptions,
+}
+impl PreparedRequest {
+    fn empty() -> PreparedRequest {
+        return PreparedRequest {
+            host: StrBuf.new(), authority: StrBuf.new(), service: 0, secure: false, method: StrBuf.new(),
+            path: StrBuf.new(), headers: Headers.new(), body: StrBuf.new(), options: defaults(),
+        };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let PreparedRequest { host, authority, service: _, secure: _, method, path, headers, body, options: _ } = move self;
+        (move host).dispose();
+        (move authority).dispose();
+        (move method).dispose();
+        (move path).dispose();
+        (move headers).dispose();
+        (move body).dispose();
+    }
+    fn prepare(self, agent: Slice[u8]) -> Result[PreparedRequest, u32] can(Alloc) {
+        let authority = try normalize_authority(self.host.as_slice(), self.service, self.secure);
+        errdefer (move authority).dispose();
+        let host = try bytes(self.host.as_slice());
+        errdefer (move host).dispose();
+        let method = try bytes(self.method.as_slice());
+        errdefer (move method).dispose();
+        let path = try bytes(self.path.as_slice());
+        errdefer (move path).dispose();
+        let headers = try self.headers.with_agent(agent);
+        errdefer (move headers).dispose();
+        let body = try bytes(self.body.as_slice());
+        return Ok(PreparedRequest {
+                host: move host, authority: move authority, service: self.service, secure: self.secure,
+                method: move method, path: move path, headers: move headers, body: move body, options: self.options,
+            });
+    }
+}
+fn resolved(req: PreparedRequest, location: Slice[u8]) -> Result[CrackedUrl, u32] can(Alloc) {
+    var url = StrBuf.new();
+    defer (move url).dispose();
+    let scheme: Slice[u8] = if req.secure { "https" } else { "http" };
+    if slice_starts_with(location, "//") {
+        url.append(scheme);
+        url.write_byte(':');
+    } else if slice_find_byte(before(before(location, '/'), '?'), ':') == None {
+        url.append(scheme);
+        url.append("://");
+        url.append(req.authority.as_slice());
+        let path = before(req.path.as_slice(), '?');
+        if location[0] == '?' { url.append(path); }
+        else if location[0] != '/' {
+            if let Some(i) = slice_rfind_byte(path, '/') { url.append(path[..i + 1]); }
+        }
+    }
+    url.append(location);
+    ensure(!url.failed(), 8u32);
+    return crack_url(url.as_slice());
+}
+fn redirect_path(target: CrackedUrl) -> Result[StrBuf, u32] can(Alloc) {
+    let path = target.url_path.as_slice();
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    var start = 1usize;
+    while start <= path.len() {
+        let part = before(path[start..], '/');
+        start += part.len() + 1;
+        if slice_eq(part, ".") { continue; }
+        if slice_eq(part, "..") {
+            let at = slice_rfind_byte(out.as_slice(), '/') ?? 0usize;
+            out.truncate(at);
+        } else {
+            out.write_byte('/');
+            out.append(part);
+        }
+    }
+    if out.is_empty() || slice_ends_with(path, "/.") || slice_ends_with(path, "/..") { out.write_byte('/'); }
+    out.append(target.extra_info.as_slice());
+    ensure(!out.failed(), 8u32);
+    return normalize_object_path(out.as_slice());
+}
+pub fn follow_redirect(inout req: PreparedRequest, status: u16, raw: Slice[u8], hops: usize) -> Result[bool, u32] can(Alloc) {
+    if req.options.redirect_policy == 0 || (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) { return Ok(false); }
+    let location = before(trim_unicode(raw), '#');
+    if location.len() == 0 { return Ok(false); }
+    ensure(hops < 10, ERROR_WINHTTP_REDIRECT_FAILED);
+    for i in 0usize..location.len() {
+        let b = location[i];
+        ensure(b != 13 && b != 10 && b != '\\' && b != 0, ERROR_WINHTTP_REDIRECT_FAILED);
+    }
+    let target = try resolved(req, location);
+    defer (move target).dispose();
+    ensure(!req.secure || target.secure || req.options.redirect_policy == 2, ERROR_WINHTTP_REDIRECT_FAILED);
+    for i in 0usize..target.host.len() {
+        let b = target.host.as_slice()[i];
+        ensure(b != '@' && b > 32, ERROR_WINHTTP_REDIRECT_FAILED);
+    }
+    let changed = target.secure != req.secure || target.service != req.service || !slice_eq_ascii_ci(target.host.as_slice(), req.host.as_slice());
+    let rewrite = (status == 303 && !req.method.eq_slice("HEAD")) || ((status == 301 || status == 302) && req.method.eq_slice("POST"));
+    let path = try redirect_path(target);
+    errdefer (move path).dispose();
+    let host = try bytes(target.host.as_slice());
+    errdefer (move host).dispose();
+    let authority = try normalize_authority(host.as_slice(), target.service, target.secure);
+    errdefer (move authority).dispose();
+    let headers = try req.headers.copy(changed);
+    errdefer (move headers).dispose();
+    if rewrite {
+        let method = try bytes("GET");
+        let prior = replace(inout req.method, move method);
+        (move prior).dispose();
+        req.body.clear();
+    }
+    let old_host = replace(inout req.host, move host);
+    let old_path = replace(inout req.path, move path);
+    let old_authority = replace(inout req.authority, move authority);
+    let old_headers = replace(inout req.headers, move headers);
+    (move old_host).dispose();
+    (move old_path).dispose();
+    (move old_authority).dispose();
+    (move old_headers).dispose();
+    req.service = target.service;
+    req.secure = target.secure;
+    return Ok(true);
+}
+
+linear struct StoredResponse {
+    status: u16, headers: Headers, body: StrBuf, read_offset: usize, received: bool,
+}
+impl StoredResponse {
+    fn empty() -> StoredResponse {
+        return StoredResponse { status: 0, headers: Headers.new(), body: StrBuf.new(), read_offset: 0, received: false };
+    }
+    fn dispose(own self) can(Alloc) {
+        let StoredResponse { status: _, headers, body, read_offset: _, received: _ } = move self;
+        (move headers).dispose();
+        (move body).dispose();
+    }
+}
+pub linear struct HandleEntry {
+    id: u64, parent: u64, kind: u32, agent: StrBuf, original: PreparedRequest,
+    active: PreparedRequest, redirected: bool, sent: bool, response: StoredResponse,
+}
+impl HandleEntry {
+    fn create(id: u64, parent: u64, kind: u32, agent: Slice[u8]) -> Result[HandleEntry, u32] can(Alloc) {
+        let ua = try bytes(agent);
+        return Ok(HandleEntry {
+                id: id, parent: parent, kind: kind, agent: move ua, original: PreparedRequest.empty(),
+                active: PreparedRequest.empty(), redirected: false, sent: false, response: StoredResponse.empty(),
+            });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let HandleEntry { id: _, parent: _, kind: _, agent, original, active, redirected: _, sent: _, response } = move self;
+        (move agent).dispose();
+        (move original).dispose();
+        (move active).dispose();
+        (move response).dispose();
+    }
+    fn activate(inout self, own next: PreparedRequest, redirected: bool) can(Alloc) {
+        let prior = replace(inout self.active, move next);
+        (move prior).dispose();
+        self.redirected = redirected;
+    }
+    fn prepare(inout self) -> Result[(), u32] can(Alloc) {
+        let next = try self.original.prepare(self.agent.as_slice());
+        self.activate(move next, false);
+        return Ok(());
+    }
+    fn redirect(inout self, status: u16, location: Slice[u8], hops: usize, download: bool) -> Result[bool, u32] can(Alloc) {
+        if download && ((!self.original.method.eq_slice("GET") && !self.original.method.eq_slice("HEAD")) || !self.original.body.is_empty()) { return Ok(false); }
+        if !self.redirected { try self.prepare(); }
+        self.redirected = false;
+        let followed = try follow_redirect(inout self.active, status, location, hops);
+        self.redirected = followed;
+        return Ok(followed);
+    }
+    fn query(self, level: u32, custom: Slice[u8], index: Option[u32]) -> Result[HeaderQueryResult, u32] can(Alloc) {
+        if (level & WINHTTP_QUERY_FLAG_REQUEST_HEADERS) != 0 {
+            let fields = try self.original.headers.with_agent(self.agent.as_slice());
+            defer (move fields).dispose();
+            return query_response_header(0, fields, self.original.body.len(), level, custom, index);
+        }
+        ensure(self.sent, ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        return query_response_header(self.response.status, self.response.headers, self.response.body.len(), level, custom, index);
+    }
+}
+pub linear struct HandleTable { next: u64, entries: LinearVec[HandleEntry] }
+impl HandleTable {
+    pub fn new() -> HandleTable { return HandleTable { next: FIRST, entries: LinearVec::[HandleEntry].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let HandleTable { next: _, entries } = move self;
+        (move entries).dispose();
+    }
+    pub fn clear(inout self) can(Alloc) {
+        self.entries.clear();
+        self.next = FIRST;
+    }
+    pub fn reset(inout self) can(Alloc) {
+        let prior = replace(inout self, HandleTable.new());
+        (move prior).dispose();
+    }
+    fn lookup(self, h: u64, kind: u32) -> Result[usize, u32] {
+        var lo = 0usize;
+        var hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let id = self.entries.at[mid].id;
+            if id < h { lo = mid + 1; }
+            else if id > h { hi = mid; }
+            else {
+                ensure(kind == 0 || self.entries.at[mid].kind == kind, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+                return Ok(mid);
+            }
+        }
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    fn insert(inout self, own item: HandleEntry) -> Result[u64, u32] can(Alloc) {
+        let id = self.next;
+        if id == u64.MAX { (move item).dispose(); return Err(ERROR_WINHTTP_OUT_OF_HANDLES); }
+        try self.entries.push_or_dispose(move item) else |e| return Err(8u32);
+        self.next += 1;
+        return Ok(id);
+    }
+    pub fn close(inout self, h: u64) -> Result[(), u32] can(Alloc) {
+        let i = try self.lookup(h, 0);
+        if let Some(item) = self.entries.remove(i) { (move item).dispose(); }
+        return Ok(());
+    }
+    pub fn open_session(inout self, agent: Slice[u8]) -> Result[u64, u32] can(Alloc) {
+        let ua = trim_unicode(agent);
+        let item = try HandleEntry.create(self.next, 0, SESSION, if ua.len() == 0 { "AluminOS-WinHTTP/1.0" } else { ua });
+        return self.insert(move item);
+    }
+    pub fn open_connection(inout self, session: u64, name: Slice[u8], service: u16) -> Result[u64, u32] can(Alloc) {
+        let host = trim_unicode(name);
+        ensure(host.len() != 0, ERROR_INVALID_PARAMETER);
+        let i = try self.lookup(session, SESSION);
+        var item = try HandleEntry.create(self.next, session, CONNECTION, self.entries.at[i].agent.as_slice());
+        item.original.host.append(host);
+        if item.original.host.failed() { (move item).dispose(); return Err(8u32); }
+        item.original.service = service;
+        item.original.options = self.entries.at[i].original.options;
+        return self.insert(move item);
+    }
+    pub fn open_request(inout self, connection: u64, verb: Slice[u8], object_name: Slice[u8], flags: u32) -> Result[u64, u32] can(Alloc) {
+        let i = try self.lookup(connection, CONNECTION);
+        let service = self.entries.at[i].original.service;
+        let secure = (flags & WINHTTP_FLAG_SECURE) != 0 || service == 443;
+        let method = trim_unicode(verb);
+        var item = try HandleEntry.create(self.next, connection, REQUEST, self.entries.at[i].agent.as_slice());
+        item.original.options = self.entries.at[i].original.options;
+        item.original.secure = secure;
+        item.original.service = normalize_service(service, secure);
+        item.original.host.append(self.entries.at[i].original.host.as_slice());
+        if item.original.host.failed() { (move item).dispose(); return Err(8u32); }
+        try item.original.method.push_ascii_upper(if method.len() == 0 { "GET" } else { method }) else |e| { (move item).dispose(); return Err(8u32); };
+        let path = try normalize_object_path(object_name) else |e| { (move item).dispose(); return Err(e); };
+        let empty = replace(inout item.original.path, move path);
+        (move empty).dispose();
+        return self.insert(move item);
+    }
+    pub fn fetch_https(inout self, host: Slice[u8], path: Slice[u8], timeout_ms: u32) -> Result[u64, u32] can(Alloc) {
+        var item = try HandleEntry.create(self.next, 0, REQUEST, "Valve/Steam HTTP Client 1.0");
+        item.original.host.append(host);
+        item.original.path.append(path);
+        item.original.method.append("GET");
+        item.original.service = 443;
+        item.original.secure = true;
+        item.original.options.timeout_ms = timeout_ms;
+        if item.original.host.failed() || item.original.path.failed() || item.original.method.failed() {
+            (move item).dispose();
+            return Err(8u32);
+        }
+        try item.original.headers.add("User-Agent", item.agent.as_slice()) else |e| { (move item).dispose(); return Err(e); };
+        try item.original.headers.add("Accept", "*/*") else |e| { (move item).dispose(); return Err(e); };
+        try item.prepare() else |e| { (move item).dispose(); return Err(e); };
+        return self.insert(move item);
+    }
+    pub fn parent(self, h: u64) -> Result[u64, u32] {
+        let i = try self.lookup(h, 0);
+        return Ok(self.entries.at[i].parent);
+    }
+    pub fn options(self, h: u64) -> Result[WhttpOptions, u32] {
+        let i = try self.lookup(h, 0);
+        return Ok(self.entries.at[i].original.options);
+    }
+    pub fn set_agent(inout self, h: u64, agent: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let i = try self.lookup(h, 0);
+        let ua = try bytes(trim_unicode(agent));
+        let prior = replace(inout self.entries.at[i].agent, move ua);
+        (move prior).dispose();
+        return Ok(());
+    }
+    pub fn set_option(inout self, h: u64, option: u32, value: u32) -> Result[(), u32] {
+        if h == 0 || (option != 2 && option != 3 && option != 5 && option != 6 && option != 31 && option != 88) { return Ok(()); }
+        let i = try self.lookup(h, 0);
+        var opts = self.entries.at[i].original.options;
+        if option == 88 {
+            ensure(value <= 2, ERROR_INVALID_PARAMETER);
+            opts.redirect_policy = value;
+        } else if option == 31 { opts.security_flags = value; }
+        else {
+            var ms = value;
+            if ms == 0 { ms = DEFAULT_TIMEOUT_MS; }
+            else if ms < 1000 { ms = 1000; }
+            else if ms > 120000 { ms = 120000; }
+            if option == 2 { opts.resolve = ms; }
+            if option == 3 { opts.connect = ms; }
+            if option == 5 { opts.send = ms; }
+            if option == 6 { opts.receive = ms; }
+            if ms > opts.timeout_ms { opts.timeout_ms = ms; }
+        }
+        self.entries.at[i].original.options = opts;
+        return Ok(());
+    }
+    pub fn add_request_headers(inout self, h: u64, raw: Slice[u8], flags: u32) -> Result[(), u32] can(Alloc) {
+        let i = try self.lookup(h, REQUEST);
+        return merge_request_headers(inout self.entries.at[i].original.headers, raw, flags);
+    }
+    pub fn send_request(inout self, h: u64, extra: Slice[u8], body: Slice[u8], total: u32) -> Result[bool, u32] can(Alloc) {
+        let i = try self.lookup(h, REQUEST);
+        let chunk = try bytes(body);
+        errdefer (move chunk).dispose();
+        try merge_request_headers(inout self.entries.at[i].original.headers, extra, 0);
+        let prior = replace(inout self.entries.at[i].original.body, move chunk);
+        (move prior).dispose();
+        let response = replace(inout self.entries.at[i].response, StoredResponse.empty());
+        (move response).dispose();
+        self.entries.at[i].sent = false;
+        self.entries.at[i].activate(PreparedRequest.empty(), false);
+        if body.len() < total as usize { return Ok(false); }
+        try self.entries.at[i].prepare();
+        return Ok(true);
+    }
+    pub fn write_data(inout self, h: u64, chunk: Slice[u8]) -> Result[usize, u32] can(Alloc) {
+        let i = try self.lookup(h, REQUEST);
+        try self.entries.at[i].original.body.push_slice(chunk) else |e| return Err(8u32);
+        return Ok(chunk.len());
+    }
+    pub fn prepare_pending_send(inout self, h: u64) -> Result[bool, u32] can(Alloc) {
+        let i = try self.lookup(h, REQUEST);
+        if self.entries.at[i].sent { return Ok(false); }
+        try self.entries.at[i].prepare();
+        return Ok(true);
+    }
+    pub fn prepare_request(self, h: u64) -> Result[PreparedRequest, u32] can(Alloc) {
+        let i = try self.lookup(h, REQUEST);
+        return self.entries.at[i].original.prepare(self.entries.at[i].agent.as_slice());
+    }
+    pub fn prepared[R](self, h: u64, f: inout scoped fn(PreparedRequest) -> R) -> Result[R, u32] {
+        let i = try self.lookup(h, REQUEST);
+        ensure(!self.entries.at[i].active.host.is_empty(), ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        return Ok(f(self.entries.at[i].active));
+    }
+    pub fn redirect(inout self, h: u64, status: u16, location: Slice[u8], hops: usize, download: bool) -> Result[bool, u32] can(Alloc) {
+        let i = try self.lookup(h, REQUEST);
+        return self.entries.at[i].redirect(status, location, hops, download);
+    }
+    pub fn redirect_download(inout self, h: u64, status: u16, fields: Headers, hops: usize) -> Result[bool, u32] can(Alloc) {
+        if let Some(i) = fields.find("location", 0) { return self.redirect(h, status, fields.fields.at[i].value.as_slice(), hops, true); }
+        return self.redirect(h, status, "", hops, true);
+    }
+    pub fn store_response(inout self, h: u64, status: u16, own fields: Headers, body: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        errdefer (move fields).dispose();
+        let i = try self.lookup(h, REQUEST);
+        let data = try bytes(body);
+        let response = StoredResponse { status: status, headers: move fields, body: move data, read_offset: 0, received: false };
+        let prior = replace(inout self.entries.at[i].response, move response);
+        (move prior).dispose();
+        self.entries.at[i].activate(PreparedRequest.empty(), false);
+        self.entries.at[i].sent = true;
+        return Ok(());
+    }
+    pub fn mark_received(inout self, h: u64) -> Result[(), u32] {
+        let i = try self.lookup(h, REQUEST);
+        ensure(self.entries.at[i].sent, ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        self.entries.at[i].response.received = true;
+        return Ok(());
+    }
+    pub fn query_headers(self, h: u64, level: u32, custom: Slice[u8], index: Option[u32]) -> Result[HeaderQueryResult, u32] can(Alloc) {
+        if let Some(n) = index { try validate_query(level, custom, n); }
+        let i = try self.lookup(h, REQUEST);
+        return self.entries.at[i].query(level, custom, index);
+    }
+    pub fn available_bytes(self, h: u64) -> Result[usize, u32] {
+        let i = try self.lookup(h, REQUEST);
+        ensure(self.entries.at[i].sent, ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        return Ok(self.entries.at[i].response.body.len() - self.entries.at[i].response.read_offset);
+    }
+    pub fn read_data(inout self, h: u64, dst: MutSlice[u8]) -> Result[usize, u32] {
+        let i = try self.lookup(h, REQUEST);
+        ensure(self.entries.at[i].sent, ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        let start = self.entries.at[i].response.read_offset;
+        let remaining = self.entries.at[i].response.body.len() - start;
+        let n = if remaining < dst.len() { remaining } else { dst.len() };
+        for j in 0usize..n { dst[j] = self.entries.at[i].response.body.as_slice()[start + j]; }
+        self.entries.at[i].response.read_offset += n;
+        return Ok(n);
+    }
+}

@@ -1,0 +1,262 @@
+import std.alloc.vec.{ Vec };
+import state.{ World, Meta, Chunk, accepts, FRESH, BOUND, LISTEN, CONNECTING, CONNECTED, FAILED, CLOSED };
+import events.{ depth, writing, window, arm };
+import wire.{ Endpoint, WwsResult, err, ok, need, copy, decode, LOCAL, min, sa_len, address };
+
+fn local(ip: u32) -> bool { return ip == 0 || (ip >> 24) == 127; }
+fn matches(m: Meta, d: Endpoint) -> bool {
+    return m.local.service == d.service && accepts(m, d.v4) &&
+    (m.local.ip == 0 || m.local.ip == LOCAL || m.local.ip == d.ip);
+}
+pub fn fail(inout m: Meta, code: u32) {
+    m.refused = m.phase == CONNECTING;
+    m.reason = code;
+    m.options.failure = code;
+    m.phase = FAILED;
+    m.writable = false;
+    m.deadline = 0;
+}
+pub fn deadline(now: u64, ms: u32) -> u64 {
+    if ms == 0 { return u64.MAX; }
+    return saturating_add(now, ms as u64);
+}
+pub fn connect_to(inout w: World, i: usize, d: Endpoint, now: u64, async_io: bool) -> WwsResult can(Alloc) {
+    let m = w.sockets.at[i].m;
+    if d.service == 0 { return err(10049); }
+    if w.reserved(m.id) { return err(10022); }
+    let near = local(d.ip);
+    if m.udp {
+        if !near && !w.online { return err(10051); }
+        if m.phase == FAILED || m.phase == CLOSED { return err(10022); }
+        let c = inout w.sockets.at[i].m;
+        c.remote = d; c.phase = CONNECTED;
+        if !near { c.native = true; if c.local.ip == 0 { c.local.ip = w.config.ip; } }
+        return ok(0);
+    }
+    if m.phase == CONNECTED { return err(10056); }
+    if m.phase == CONNECTING { return err(10037); }
+    if m.phase == FAILED { return err(m.reason); }
+    if m.phase == CLOSED || m.phase == LISTEN { return err(10022); }
+    if !near {
+        if !w.online { return err(10051); }
+        let c = inout w.sockets.at[i].m;
+        c.remote = d; c.phase = CONNECTING; c.native = true;
+        if c.local.ip == 0 { c.local.ip = w.config.ip; }
+        if !async_io && !c.options.nonblock { c.deadline = deadline(now, if c.options.send_ms == 0 { 15000u32 } else { c.options.send_ms }); }
+        return err(if c.options.nonblock && !async_io { 10035u32 } else { 997u32 });
+    }
+    var dst = d;
+    if dst.ip == 0 { dst.ip = LOCAL; }
+    for j in 0usize..w.sockets.len() {
+        let l = w.sockets.at[j].m;
+        if l.phase != LISTEN || !matches(l, dst) { continue; }
+        var s = m.local.service;
+        if s == 0 { s = w.allocate(false); if s == 0 { return err(10048); } }
+        if w.pending(l.id) >= l.backlog { return err(10061); }
+        let opened = w.create(l.pid, l.af, 1, 6);
+        if opened.error != 0 { return opened; }
+        let last = w.sockets.len() - 1;
+        let src = Endpoint { ip: LOCAL, service: s, v4: d.v4 };
+        {
+            let child = inout w.sockets.at[last].m;
+            child.phase = CONNECTED;
+            child.listener = l.id;
+            child.queued = true;
+            child.peer = m.id;
+            child.local = Endpoint { ip: LOCAL, service: dst.service, v4: d.v4 };
+            child.remote = src;
+            child.options.only = l.options.only; child.options.fast = l.options.fast;
+            child.options.nonblock = l.options.nonblock;
+            child.options.ip = l.options.ip;
+        }
+        let c = inout w.sockets.at[i].m;
+        c.phase = CONNECTED; c.peer = opened.value; c.remote = dst; c.local = src;
+        return ok(0);
+    }
+    return err(10061);
+}
+pub fn connect(inout w: World, pid: u32, h: u64, sa: Slice[u8], now: u64) -> WwsResult can(Alloc) {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    let d = try decode(sa, m.af, m.options.only) else |e| return err(e);
+    return connect_to(inout w, i, d, now, false);
+}
+pub fn accepted(inout w: World, l: Meta, target: u64) -> WwsResult can(Alloc) {
+    for pass in 0usize..2usize {
+        for i in 0usize..w.sockets.len() {
+            let q = w.sockets.at[i].m;
+            if !q.queued || q.listener != l.id || q.native != (pass == 1) { continue; }
+            if target == 0 {
+                let m = inout w.sockets.at[i].m;
+                m.options.nonblock = l.options.nonblock;
+                m.options.fast = l.options.fast;
+                m.queued = false;
+                return ok(q.id);
+            }
+            let Some(j) = w.find(l.pid, target) else { return err(10038); };
+            let t = w.sockets.at[j].m;
+            if t.phase != FRESH || t.udp || t.af != l.af { return err(10022); }
+            var m = q;
+            m.id = t.id;
+            m.options = t.options;
+            m.selection = t.selection;
+            m.queued = false;
+            m.modes = t.modes; m.queue = t.queue; m.key = t.key;
+            w.sockets.at[j].m = m;
+            if let Some(k) = w.index(q.peer) { w.sockets.at[k].m.peer = target; }
+            for k in 0usize..w.chunks.len() { if w.chunks.at[k].id == q.id { w.chunks.at[k].id = target; } }
+            for k in 0usize..w.native.len() { if w.native.at[k].id == q.id { w.native.at[k].id = target; } }
+            if let Some(v) = w.sockets.remove(i) { (move v).dispose(); }
+            return ok(target);
+        }
+    }
+    return err(10035);
+}
+pub fn accept(inout w: World, pid: u32, h: u64, out: MutSlice[u8]) -> WwsResult can(Alloc) {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let l = w.sockets.at[i].m;
+    if l.phase != LISTEN { return err(10022); }
+    let r = accepted(inout w, l, 0); arm(inout w, h, 8);
+    if r.error == 0 && out.len() >= sa_len(l.af) {
+        if let Some(j) = w.find(pid, r.value) {
+            let ep = w.sockets.at[j].m.remote;
+            address(out, l.af, ep.ip, ep.service);
+        }
+    }
+    return r;
+}
+pub fn enqueue(inout w: World, id: u64, tx: bool, d: Endpoint, b: Slice[u8]) -> WwsResult can(Alloc) {
+    var data = Vec::[u8].new();
+    if let Err(e) = data.extend_from_slice(b) { (move data).dispose(); return err(10055); }
+    try w.chunks.push_or_dispose(Chunk { id: id, transmit: tx, addr: d, data: move data, offset: 0 }) else |e| return err(10055);
+    return ok(b.len() as u64);
+}
+pub fn stage(inout w: World, i: usize, b: Slice[u8], explicit: bool, d: Endpoint) -> WwsResult can(Alloc) {
+    let m = w.sockets.at[i].m;
+    if m.options.stop_tx { return err(10058); }
+    if m.phase == FAILED { return err(m.reason); }
+    if m.phase == CLOSED { return err(10054); }
+    if m.phase == CONNECTING { return err(10035); }
+    if m.udp {
+        if b.len() > 65507 { return err(10040); }
+        if !explicit && m.phase != CONNECTED { return err(10039); }
+        let ep = if explicit { d } else { m.remote };
+        if ep.service == 0 { return err(10049); }
+        let near = local(ep.ip);
+        if !near && !w.online { return err(10051); }
+        var src = m.local.service;
+        if near && src == 0 {
+            src = w.allocate(true); if src == 0 { return err(10048); }
+            w.sockets.at[i].m.local = Endpoint { ip: LOCAL, service: src, v4: ep.v4 };
+        }
+        if m.phase == FRESH { w.sockets.at[i].m.phase = BOUND; }
+        if !near {
+            if depth(w, m.id, true, true) >= 64 { return err(10035); }
+            w.sockets.at[i].m.native = true;
+            if m.local.ip == 0 { w.sockets.at[i].m.local.ip = w.config.ip; }
+            return enqueue(inout w, m.id, true, ep, b);
+        }
+        for j in 0usize..w.sockets.len() {
+            let r = w.sockets.at[j].m;
+            if !r.udp || !matches(r, ep) { continue; }
+            if r.phase == CONNECTED && (r.remote.service != src || r.remote.ip != LOCAL) { continue; }
+            if depth(w, r.id, false, true) >= 64 { break; }
+            return enqueue(inout w, r.id, false, Endpoint { ip: LOCAL, service: src, v4: ep.v4 }, b);
+        }
+        return ok(b.len() as u64);
+    }
+    if m.phase != CONNECTED { return err(10057); }
+    if !m.native {
+        let Some(j) = w.index(m.peer) else { return err(10054); };
+        if w.sockets.at[j].m.options.stop_rx { return err(10054); }
+    }
+    let id = if m.native { m.id } else { m.peer };
+    let queued = depth(w, id, m.native, false);
+    if b.len() == 0 { return ok(0); }
+    let limit = window(m);
+    if queued >= limit { return err(10035); }
+    return enqueue(inout w, id, m.native, m.remote, b[..min(limit - queued, b.len())]);
+}
+pub fn send(inout w: World, pid: u32, h: u64, b: Slice[u8], sa: Slice[u8]) -> WwsResult can(Alloc) {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    var ep = Endpoint { ..default };
+    if sa.len() != 0 { ep = try decode(sa, m.af, m.options.only) else |e| return err(e); }
+    if b.len() > 4194304 { return err(10040); }
+    var r = err(10035);
+    if !writing(w, h, w.ops.len()) { r = stage(inout w, i, b, sa.len() != 0, ep); }
+    if r.error == 10035 && m.options.nonblock { arm(inout w, h, 2); }
+    return r;
+}
+pub fn consume(inout w: World, id: u64, tx: bool, udp: bool, n: usize) can(Alloc) {
+    var i = 0usize; var left = n;
+    while i < w.chunks.len() && (left > 0 || udp) {
+        if w.chunks.at[i].id != id || w.chunks.at[i].transmit != tx { i += 1; continue; }
+        let size = w.chunks.at[i].data.len() - w.chunks.at[i].offset;
+        if !udp && size > left { w.chunks.at[i].offset += left; break; }
+        if let Some(c) = w.chunks.remove(i) { (move c).dispose(); }
+        if udp { break; }
+        left -= size;
+    }
+}
+pub fn drain_bytes(w: World, id: u64, tx: bool, udp: bool, b: MutSlice[u8], inout from: Endpoint) -> WwsResult {
+    var n = 0usize;
+    for i in 0usize..w.chunks.len() {
+        let c = w.chunks.at[i];
+        if c.id != id || c.transmit != tx { continue; }
+        let size = c.data.len() - c.offset;
+        let take = min(size, b.len() - n);
+        copy(b, n, c.data.as_slice()[c.offset..c.offset + take]); n += take;
+        if udp { from = c.addr; return need(n, if take < size { 10040u32 } else { 0u32 }); }
+        if n == b.len() { break; }
+    }
+    if n == 0 { return err(10035); }
+    return ok(n as u64);
+}
+pub fn receive(inout w: World, i: usize, b: MutSlice[u8], flags: u32, inout from: Endpoint, over: bool) -> WwsResult can(Alloc) {
+    let m = w.sockets.at[i].m;
+    if m.options.stop_rx { return err(10058); }
+    if m.udp && m.phase == FAILED { return err(m.reason); }
+    if m.udp && !m.native && m.local.service != 0 && (m.local.ip >> 24) != 127 && w.online { w.sockets.at[i].m.native = true; }
+    from = m.remote;
+    if !m.udp && over && b.len() == 0 && depth(w, m.id, false, false) > 0 { return ok(0); }
+    let r = drain_bytes(w, m.id, false, m.udp, b, inout from);
+    if r.error == 10035 {
+        if !m.udp {
+            if m.eof || m.phase == CLOSED { return ok(0); }
+            if m.phase == FAILED { return err(m.reason); }
+            if m.phase != CONNECTED && m.phase != CONNECTING { return err(10057); }
+        }
+        return r;
+    }
+    if (flags & 2) == 0 { consume(inout w, m.id, false, m.udp, r.value as usize); }
+    return r;
+}
+pub fn recv(inout w: World, pid: u32, h: u64, b: MutSlice[u8], flags: u32, sa: MutSlice[u8]) -> WwsResult can(Alloc) {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    var from = Endpoint { ..default };
+    let n = min(b.len(), 4194304);
+    let r = receive(inout w, i, b[..n], flags, inout from, false);
+    arm(inout w, h, 1);
+    if r.error == 0 && sa.len() != 0 {
+        if sa.len() < sa_len(m.af) { return need(sa_len(m.af), 10014); }
+        address(sa, m.af, from.ip, from.service);
+    }
+    if !m.udp && !m.options.nonblock && !m.eof && (flags & 10) == 8 && r.error == 0 && r.value < n as u64 {
+        return need(r.value as usize, 997);
+    }
+    return r;
+}
+pub fn shutdown(inout w: World, pid: u32, h: u64, how: u32) -> WwsResult {
+    let Some(i) = w.find(pid, h) else { return err(10038); };
+    if how > 2 { return err(10022); }
+    if how != 1 { w.sockets.at[i].m.options.stop_rx = true; }
+    if how > 0 {
+        let m = w.sockets.at[i].m;
+        w.sockets.at[i].m.options.stop_tx = true;
+        if m.native && !m.udp { w.sockets.at[i].m.fin = true; }
+        if let Some(j) = w.index(m.peer) { w.sockets.at[j].m.eof = true; }
+    }
+    return ok(0);
+}

@@ -1,0 +1,95 @@
+import std.core.text.{ ascii_to_lower, parse_hex_u64, slice_eq };
+import keysyms.{ names, offsets, legacy };
+pub const XKB_STATE_MODS_DEPRESSED: u32 = 1u32;
+pub const XKB_STATE_MODS_LATCHED: u32 = 2u32;
+pub const XKB_STATE_MODS_LOCKED: u32 = 4u32;
+pub const XKB_STATE_MODS_EFFECTIVE: u32 = 8u32;
+pub const XKB_STATE_LAYOUT_DEPRESSED: u32 = 16u32;
+pub const XKB_STATE_LAYOUT_LATCHED: u32 = 32u32;
+pub const XKB_STATE_LAYOUT_LOCKED: u32 = 64u32;
+pub const XKB_STATE_LAYOUT_EFFECTIVE: u32 = 128u32;
+pub const XKB_KEYSYM_NO_FLAGS: u32 = 0u32;
+pub const XKB_KEYSYM_CASE_INSENSITIVE: u32 = 1u32;
+
+pub const XKB_COMPOSE_NOTHING: i32 = 0i32;
+pub const XKB_COMPOSE_COMPOSING: i32 = 1i32;
+pub const XKB_COMPOSE_COMPOSED: i32 = 2i32;
+pub const XKB_COMPOSE_CANCELLED: i32 = 3i32;
+pub const XKB_COMPOSE_FEED_ACCEPTED: i32 = 1i32;
+
+fn compare(a: Slice[u8], b: Slice[u8]) -> i32 {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return 1i32; }
+        let d = ascii_to_lower(a[i]) as i32 - ascii_to_lower(b[i]) as i32;
+        if d != 0i32 { return d; }
+    }
+    return if a.len() < b.len() { -1i32 } else { 0i32 };
+}
+
+pub fn keysym_from_name(name: Slice[u8], case_insensitive: bool) -> u32 can(Ffi) {
+    if name.len() == 0usize || name.len() > 128usize { return 0u32; }
+    let pool = names();
+    let rows = offsets();
+    var lo = 0usize;
+    var hi = rows.len() - 1usize;
+    var found = 0u32;
+    while lo < hi {
+        let i = (lo + hi) / 2usize;
+        let s = pool[(rows[i] >> 32u64) as usize..(rows[i + 1usize] >> 32u64) as usize];
+        let cmp = compare(name, s);
+        if cmp == 0i32 {
+            let code = (rows[i] & 0xffffffffu64) as u32;
+            if case_insensitive { found = code; } else if slice_eq(name, s) { return code; }
+            if !case_insensitive {
+                var j = 0usize;
+                while j < s.len() && s[j] == name[j] { j += 1usize; }
+                if name[j] < s[j] { hi = i; continue; }
+            }
+        }
+        if cmp < 0i32 { hi = i; } else { lo = i + 1usize; }
+    }
+    if found != 0u32 { return found; }
+    if name[0] == 'U' || (case_insensitive && name[0] == 'u') {
+        let cp = parse_hex_u64(name[1usize..]) ?? return 0u32;
+        if cp < 32u64 || (cp >= 127u64 && cp < 160u64) || cp > 0x10ffffu64 || (cp >= 0xd800u64 && cp <= 0xdfffu64) { return 0u32; }
+        return if cp <= 255u64 { cp as u32 } else { 0x1000000u32 | cp as u32 };
+    }
+    if name.len() > 2usize && name[0] == '0' && name[1] == 'x' {
+        let sym = parse_hex_u64(name) ?? return 0u32;
+        if sym <= 0x1fffffffu64 { return sym as u32; }
+    }
+    return 0u32;
+}
+
+fn codepoint(sym: u32) -> u32 {
+    if (sym >= 32u32 && sym <= 126u32) || (sym >= 160u32 && sym <= 255u32) { return sym; }
+    if sym >= 0x1000100u32 && sym <= 0x110ffffu32 { return sym & 0xffffffu32; }
+    let rows = legacy();
+    var lo = 0usize;
+    var hi = rows.len();
+    while lo < hi {
+        let i = (lo + hi) / 2usize;
+        let key = (rows[i] >> 32u64) as u32;
+        if key == sym { return (rows[i] & 0xffffffffu64) as u32; }
+        if key < sym { lo = i + 1usize; } else { hi = i; }
+    }
+    return 0u32;
+}
+
+// Return the number of encoded bytes excluding the trailing NUL.
+pub fn keysym_to_utf8(keysym: u32, dst: MutSlice[u8]) -> usize can(Ffi) {
+    var cp = codepoint(keysym);
+    if cp == 0u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return 0usize; }
+    let n = if cp < 128u32 { 1usize } else if cp < 2048u32 { 2usize } else if cp < 65536u32 { 3usize } else { 4usize };
+    if dst.len() <= n { return 0usize; }
+    dst[n] = 0u8;
+    var i = n - 1usize;
+    while i > 0usize {
+        dst[i] = (128u32 | (cp & 63u32)) as u8;
+        cp = cp >> 6u32;
+        i -= 1usize;
+    }
+    let prefix = [0u32, 0u32, 192u32, 224u32, 240u32];
+    dst[0] = (prefix[n] | cp) as u8;
+    return n;
+}

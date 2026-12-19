@@ -6,44 +6,37 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use aluminos_win64::derpl_ffi::window_desktop::{self as wd, safe};
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 use aluminos_win64::security::Token;
-use aluminos_win64::window::{INPUT_DESKTOP, SESSION_SID, WINDOW_STATION, object_descriptor};
+use aluminos_win64::window::{INPUT_DESKTOP, SESSION_SID, WINDOW_STATION};
 use spin::Mutex;
 
 use crate::arch::win64::win64_fn;
 use crate::derpl_bridge::{
-    WUO_DESKTOP_ALL, WUO_READ_CONTROL, WUO_STATION_ALL, WUO_WRITE_DAC, WUO_WRITE_OWNER,
+    WUO_DESKTOP_ALL, WUO_READ_CONTROL, WUO_STATION_ALL,
     wuo_close, wuo_commit_create, wuo_expand_access, wuo_probe_create, wuo_query_handle, wuo_reset,
-    wuo_retire_process, wuo_select, wuo_station, wut_due_status, wut_has_active, wut_kill_timer,
-    wut_peek_due, wut_reset, wut_retire_timers, wut_set_timer,
+    wuo_retire_process, wuo_select, wuo_station,
 };
 use crate::win64_extended::{copy, fail, get, kernel, put, wide, write_text};
 use crate::win64_runtime::cp2077 as rt;
 
-struct UserObjectMeta {
-    name: String,
-    dacl: Vec<u8>,
+// Keep handle and security metadata commits atomic across the two engines.
+static OBJECTS: Mutex<()> = Mutex::new(());
+
+fn status(error: u32) -> Result<(), u32> {
+    if error == 0 { Ok(()) } else { Err(error) }
 }
 
-static USER_OBJECT_META: Mutex<BTreeMap<u64, UserObjectMeta>> = Mutex::new(BTreeMap::new());
-static NEXT_WIN_MSG: AtomicU32 = AtomicU32::new(0xC000);
-static REGISTERED_MSGS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
-static WINDOW_PROPS: Mutex<BTreeMap<(u64, String), u64>> = Mutex::new(BTreeMap::new());
-static NEXT_GDI_HANDLE: AtomicU32 = AtomicU32::new(0x5200_0001);
-
-fn user_object_name_hash(name: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.bytes() {
-        h ^= u64::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+fn security(id: u64, rights: u32, fields: u32) -> Result<Vec<u8>, u32> {
+    let mut needed = 0;
+    let error = safe::wwd_object_security(id, rights, fields, &mut [], &mut needed);
+    if error != 122 { return Err(error); }
+    let mut bytes = alloc::vec![0; needed];
+    status(safe::wwd_object_security(id, rights, fields, &mut bytes, &mut needed))?;
+    Ok(bytes)
 }
 
 pub(crate) fn user_object_station(pid: u32) -> u64 {
@@ -51,47 +44,38 @@ pub(crate) fn user_object_station(pid: u32) -> u64 {
 }
 
 pub(crate) fn retire_user_objects(pid: u32) {
-    let mut meta = USER_OBJECT_META.lock();
+    let _objects = OBJECTS.lock();
     let res = wuo_retire_process(pid);
     let count = (res.retired_count as usize).min(res.retired_objects.len());
     for i in 0..count {
-        meta.remove(&res.retired_objects[i]);
+        wd::wwd_object_forget(res.retired_objects[i]);
     }
 }
 
 pub(crate) fn user_object_info(pid: u32, h: u64) -> Result<(bool, String), u32> {
-    match h {
-        WINDOW_STATION => Ok((false, String::from("WinSta0"))),
-        INPUT_DESKTOP => Ok((true, String::from("Default"))),
+    let _objects = OBJECTS.lock();
+    let (desktop, id) = match h {
+        WINDOW_STATION => (false, 0),
+        INPUT_DESKTOP => (true, 0),
         _ => {
-            let meta = USER_OBJECT_META.lock();
             let info = wuo_query_handle(pid, h);
-            if info.error != 0 {
-                return Err(info.error);
-            }
-            let name = meta
-                .get(&info.object_id)
-                .map(|m| m.name.clone())
-                .unwrap_or_default();
-            Ok((info.desktop, name))
+            status(info.error)?;
+            (info.desktop, info.object_id)
         }
-    }
+    };
+    let mut bytes = [0; 1024];
+    let n = safe::wwd_object_name(h, id, &mut bytes);
+    Ok((desktop, String::from_utf8_lossy(&bytes[..n]).into_owned()))
 }
 
 pub(crate) fn user_object_descriptor(pid: u32, h: u64, fields: u32) -> Result<Vec<u8>, u32> {
     if matches!(h, WINDOW_STATION | INPUT_DESKTOP) {
         return aluminos_win64::window::user_object_descriptor(h, fields);
     }
-    let meta = USER_OBJECT_META.lock();
+    let _objects = OBJECTS.lock();
     let info = wuo_query_handle(pid, h);
-    if info.error != 0 {
-        return Err(info.error);
-    }
-    if info.granted & WUO_READ_CONTROL == 0 {
-        return Err(5);
-    }
-    let obj = meta.get(&info.object_id).ok_or(6u32)?;
-    object_descriptor(&obj.dacl, fields)
+    status(info.error)?;
+    security(info.object_id, info.granted, fields)
 }
 
 pub(crate) fn user_object_set_security(
@@ -100,30 +84,14 @@ pub(crate) fn user_object_set_security(
     owner: Option<[u8; 12]>,
     dacl: Option<Vec<u8>>,
 ) -> Result<(), u32> {
-    if matches!(h, WINDOW_STATION | INPUT_DESKTOP) {
-        return Err(5);
-    }
-    let mut meta = USER_OBJECT_META.lock();
+    if matches!(h, WINDOW_STATION | INPUT_DESKTOP) { return Err(5); }
+    let _objects = OBJECTS.lock();
     let info = wuo_query_handle(pid, h);
-    if info.error != 0 {
-        return Err(info.error);
-    }
-    if let Some(sid) = owner {
-        if info.granted & WUO_WRITE_OWNER == 0 {
-            return Err(5);
-        }
-        if sid != SESSION_SID {
-            return Err(1307);
-        }
-    }
-    if let Some(acl) = dacl {
-        if info.granted & WUO_WRITE_DAC == 0 {
-            return Err(5);
-        }
-        let merged = aluminos_win64::security::merge_acl(Some(&acl), &[])?;
-        meta.get_mut(&info.object_id).ok_or(6u32)?.dacl = merged;
-    }
-    Ok(())
+    status(info.error)?;
+    let owner = owner.as_ref().map_or(&[][..], |v| v.as_slice());
+    let merged = dacl.as_deref().map(|acl| aluminos_win64::security::merge_acl(Some(acl), &[])).transpose()?;
+    status(safe::wwd_set_object_security(h, info.object_id, info.granted, owner,
+        merged.as_deref().unwrap_or_default(), merged.is_some()))
 }
 
 fn user_object_create(
@@ -135,35 +103,28 @@ fn user_object_create(
     dacl: Vec<u8>,
     token: &Token,
 ) -> Result<u64, u32> {
-    let mut meta = USER_OBJECT_META.lock();
-    if desktop && wuo_station(pid, WINDOW_STATION) == WINDOW_STATION
-        && name.as_ref().is_some_and(|s| s.eq_ignore_ascii_case("Default"))
-    {
-        return Err(5);
-    }
-    let (resolved_name, has_name, initial_hash) = match name {
-        Some(s) if !s.is_empty() && !s.contains('\\') && s.encode_utf16().count() < 256 => {
-            if !desktop && s.eq_ignore_ascii_case("WinSta0") {
-                return Err(5);
-            }
-            let hash = user_object_name_hash(&s);
-            (Some(s), true, hash)
-        }
-        None if !desktop => (None, false, 0),
-        _ => return Err(123),
-    };
-    let probe = wuo_probe_create(pid, desktop, initial_hash, has_name, exclusive, WINDOW_STATION);
-    if probe.error != 0 {
-        return Err(probe.error);
-    }
-    let final_name = resolved_name
-        .unwrap_or_else(|| format!("Service-{pid:x}-{:x}", probe.next_handle));
-    let final_hash = if has_name { initial_hash } else { user_object_name_hash(&final_name) };
-    let acl_slice: &[u8] = if probe.existing_object != 0 {
-        meta.get(&probe.existing_object)
-            .map_or(dacl.as_slice(), |m| m.dacl.as_slice())
+    let _objects = OBJECTS.lock();
+    let station = user_object_station(pid);
+    let mut hash = 0;
+    if let Some(s) = &name {
+        status(safe::wwd_object_name_hash(s.as_bytes(), desktop, station, &mut hash))?;
+    } else if desktop { return Err(123); }
+    let probe = wuo_probe_create(pid, desktop, hash, name.is_some(), exclusive, WINDOW_STATION);
+    status(probe.error)?;
+    let mut service = [0; 34];
+    let bytes = if let Some(s) = &name {
+        s.as_bytes()
     } else {
+        let n = safe::wwd_service_station_name(pid, probe.next_handle, &mut service);
+        status(safe::wwd_object_name_hash(&service[..n], false, station, &mut hash))?;
+        &service[..n]
+    };
+    let existing;
+    let acl_slice = if probe.existing_object == 0 {
         dacl.as_slice()
+    } else {
+        existing = security(probe.existing_object, WUO_READ_CONTROL, 4)?;
+        &existing[44..]
     };
     let all = if desktop { WUO_DESKTOP_ALL } else { WUO_STATION_ALL };
     let generic = [0x8000_0000, 0x4000_0000, 0x2000_0000, 0x1000_0000]
@@ -173,7 +134,7 @@ fn user_object_create(
     let committed = wuo_commit_create(
         pid,
         desktop,
-        final_hash,
+        hash,
         exclusive,
         access,
         permitted,
@@ -184,23 +145,24 @@ fn user_object_create(
         return Err(committed.error);
     }
     if committed.created_new {
-        meta.insert(
-            committed.object_id,
-            UserObjectMeta { name: final_name, dacl },
-        );
+        let error = safe::wwd_object_commit(committed.object_id, bytes, &dacl);
+        if error != 0 {
+            wuo_close(pid, committed.handle, desktop, WINDOW_STATION);
+            return Err(error);
+        }
     }
     Ok(committed.handle)
 }
 
 fn user_object_close(pid: u32, h: u64, desktop: bool) -> Result<(), u32> {
-    let mut meta = USER_OBJECT_META.lock();
+    let _objects = OBJECTS.lock();
     let res = wuo_close(pid, h, desktop, WINDOW_STATION);
     if res.error != 0 {
         return Err(res.error);
     }
     let count = (res.retired_count as usize).min(res.retired_objects.len());
     for i in 0..count {
-        meta.remove(&res.retired_objects[i]);
+        wd::wwd_object_forget(res.retired_objects[i]);
     }
     Ok(())
 }
@@ -208,37 +170,28 @@ fn user_object_close(pid: u32, h: u64, desktop: bool) -> Result<(), u32> {
 /// Clear process-scoped window properties, registered message atoms, timers,
 /// and extended GDI handles between Win64 process runs.
 pub fn reset() {
-    USER_OBJECT_META.lock().clear();
+    let _objects = OBJECTS.lock();
     wuo_reset();
-    NEXT_WIN_MSG.store(0xC000, Ordering::Relaxed);
-    REGISTERED_MSGS.lock().clear();
-    WINDOW_PROPS.lock().clear();
-    NEXT_GDI_HANDLE.store(0x5200_0001, Ordering::Relaxed);
-    wut_reset();
+    wd::wwd_reset();
 }
 
 #[inline]
 pub(crate) fn register_message(name: Option<String>) -> u32 {
     let Some(name) = name.filter(|s| !s.is_empty()) else { return fail(87); };
-    let mut map = REGISTERED_MSGS.lock();
-    if let Some(&id) = map.get(&name) { return id; }
-    let id = NEXT_WIN_MSG.load(Ordering::Relaxed);
-    if id > 0xffff { return fail(8); }
-    NEXT_WIN_MSG.store(id + 1, Ordering::Relaxed);
-    map.insert(name, id);
-    id
+    match safe::wwd_register_message(name.as_bytes()) {
+        0 => fail(8),
+        id => id,
+    }
 }
 
-pub fn has_active_timers() -> bool {
-    wut_has_active()
-}
+pub fn has_active_timers() -> bool { wd::wwd_has_timers() }
 
 /// Check whether any `SetTimer` timer owned by `caller_tid` is due at `now_ns`.
 /// Returns `(any_due, any_unseen)` and marks due timers as seen when `mark_seen`
 /// is true (matching Win32 `GetQueueStatus` HIWORD vs LOWORD semantics).
 pub fn due_timer_status(caller_tid: u64, now_ns: u64, mark_seen: bool) -> (bool, bool) {
-    let status = wut_due_status(caller_tid, now_ns, mark_seen);
-    (status.any_due, status.any_unseen)
+    let bits = wd::wwd_timer_status(caller_tid, now_ns, mark_seen);
+    (bits >> 16 != 0, bits & 16 != 0)
 }
 
 /// Synthesize one due `WM_TIMER` for `caller_tid` (optionally filtered by
@@ -250,41 +203,69 @@ pub fn peek_due_timer(
     now_ns: u64,
     remove: bool,
 ) -> Option<(u64, u64, u64)> {
-    let hit = wut_peek_due(caller_tid, hwnd_filter, now_ns, remove);
-    hit.found.then_some((hit.hwnd, hit.id, hit.cb))
+    let mut msg = wd::Msg::default();
+    wd::wwd_peek_timer(caller_tid, hwnd_filter, now_ns, remove, &mut msg)
+        .then_some((msg.hwnd, msg.wparam, msg.lparam))
 }
 
-pub(crate) fn retire_timers(hwnd: Option<u64>, tid: u64) {
-    if let Some(h) = hwnd {
-        WINDOW_PROPS.lock().retain(|(owner, _), _| *owner != h);
-    }
-    wut_retire_timers(hwnd.is_some(), hwnd.unwrap_or(0), tid);
-}
+pub(crate) fn retire_timers(hwnd: Option<u64>, tid: u64) { wd::wwd_retire_timers(hwnd.unwrap_or(0), tid); }
 
 pub(crate) fn set_timer(hwnd: u64, id: u64, elapse: u32, cb: u64, tolerance: u32) -> u64 {
-    let owner_tid = rt::full_tid();
-    if !rt::user_queue() { return u64::from(fail(8)); }
-    if hwnd != 0 && !rt::owns_window(hwnd, owner_tid) {
-        return u64::from(fail(1400));
-    }
-    let mut out_id = 0u64;
-    let err = wut_set_timer(owner_tid, hwnd, id, elapse, cb, tolerance, rt::now_ns(), &mut out_id);
-    if err != 0 {
-        return u64::from(fail(err));
-    }
-    out_id
+    let mut result = 0;
+    let error = wd::wwd_set_timer(rt::pid(), rt::full_tid(), hwnd, id, elapse, cb, tolerance, rt::now_ns(), &mut result);
+    if error != 0 { return u64::from(fail(error)); }
+    result
 }
 
-fn alloc_gdi_handle() -> u64 {
-    u64::from(NEXT_GDI_HANDLE.fetch_add(1, Ordering::Relaxed))
+fn alloc_gdi_handle() -> u64 { wd::wwd_create_icon_indirect() }
+
+pub(crate) fn find_window(parent: u64, after: u64, class: u64, title: u64, unicode: bool) -> u64 {
+    let read = if unicode { wide } else { crate::win64_extended::ansi };
+    let atom = u16::try_from(class).unwrap_or(0);
+    let name = (class > 0xffff).then(|| read(class)).flatten();
+    let text = (title != 0).then(|| read(title)).flatten();
+    if (class > 0xffff && name.is_none()) || (title != 0 && text.is_none()) { return 0; }
+    safe::wwd_find_window(parent, after, atom, name.as_deref().unwrap_or_default().as_bytes(),
+        text.as_deref().unwrap_or_default().as_bytes(), text.is_some())
 }
 
-fn prop_key(name: u64) -> String {
-    if name < 0x10000 {
-        alloc::format!("#{name}")
+pub(crate) fn class_record(name: u64, dst: u64, extended: bool) -> u32 {
+    if dst == 0 { return fail(87); }
+    let info = if name <= 0xffff {
+        safe::wwd_class_info(rt::pid(), name as u16, &[])
     } else {
-        wide(name).unwrap_or_default().to_ascii_lowercase()
+        let Some(text) = wide(name) else { return fail(1411) };
+        safe::wwd_class_info(rt::pid(), 0, text.as_bytes())
+    };
+    let mut wc = [0; 80];
+    let error = safe::wwd_class_record(info, name, extended, &mut wc);
+    if error != 0 { return fail(error); }
+    copy(dst, &wc[..if extended { 80 } else { 72 }]);
+    u32::from(info.atom)
+}
+
+pub(crate) fn enumerate(parent: u64, tid: u64, cb: u64, lparam: u64) -> u32 {
+    if cb == 0 { return fail(87); }
+    let teb = rt::callback_teb();
+    let mut bytes = Vec::new();
+    loop {
+        let count = safe::wwd_enum_windows(parent, tid, &mut bytes);
+        if count <= bytes.len() / 8 {
+            bytes.truncate(count * 8);
+            break;
+        }
+        bytes.resize(count * 8, 0);
     }
+    u32::from(bytes.chunks_exact(8).all(|entry| {
+        let h = u64::from_le_bytes(entry.try_into().unwrap());
+        !wd::wwd_is_window(h) || crate::win64_extended::callback(cb, [h, lparam], teb) != 0
+    }))
+}
+
+fn output_thread() -> u64 {
+    let (width, height) = rt::physical_output_size();
+    wd::wwd_set_output(wd::Size { width, height }, wd::wwd_dpi_for_monitor());
+    rt::full_tid()
 }
 
 macro_rules! kwin64_fn {
@@ -298,33 +279,14 @@ macro_rules! kwin64_fn {
 }
 
 win64_fn! {
-pub(crate) fn MonitorFromRect(rect: u64, flags: u32) -> u64 {
-    kernel(|teb| get(rect).map_or(0, |r| primary_monitor(r, flags, teb)))
-}
-pub(crate) fn MonitorFromPoint(point: u64, flags: u32) -> u64 {
-    let (x, y) = (point as i32, (point >> 32) as i32);
-    kernel(|teb| primary_monitor([x, y, x.saturating_add(1), y.saturating_add(1)], flags, teb))
-}
-pub(crate) fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 {
-    kernel(|teb| {
-        let mut r = aluminos_win64::window::WinRect::default();
-        if rt::rect(hwnd, &mut r) == 0 { return primary_monitor([0; 4], flags, teb); }
-        let ptr = core::ptr::from_mut(&mut r) as u64;
-        if rt::translate(hwnd, 0, ptr, 2).is_none() { return primary_monitor([0; 4], flags, teb); }
-        let r = [
-            crate::win64_runtime::scale_physical_to_thread(r.left, teb),
-            crate::win64_runtime::scale_physical_to_thread(r.top, teb),
-            crate::win64_runtime::scale_physical_to_thread(r.right, teb),
-            crate::win64_runtime::scale_physical_to_thread(r.bottom, teb),
-        ];
-        primary_monitor(r, flags, teb)
-    })
-}
+pub(crate) fn MonitorFromRect(rect: u64, flags: u32) -> u64 { kernel(|_| get(rect).map_or(0, |r| wd::wwd_monitor_from_rect(output_thread(), r, flags))) }
+pub(crate) fn MonitorFromPoint(point: u64, flags: u32) -> u64 { kernel(|_| wd::wwd_monitor_from_point(output_thread(), wd::Point { x: point as i32, y: (point >> 32) as i32 }, flags)) }
+pub(crate) fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 { kernel(|_| wd::wwd_monitor_from_window(output_thread(), hwnd, flags)) }
 pub(crate) fn GetMonitorInfoW(monitor: u64, info: u64) -> u32 {
-    kernel(|teb| monitor_info(monitor, info, true, teb))
+    kernel(|_| monitor_info(monitor, info, true))
 }
 pub(crate) fn GetMonitorInfoA(monitor: u64, info: u64) -> u32 {
-    kernel(|teb| monitor_info(monitor, info, false, teb))
+    kernel(|_| monitor_info(monitor, info, false))
 }
 fn MsgWaitForMultipleObjects(count: u32, handles: u64, wait_all: u32, timeout_ms: u32, wake_mask: u32) -> u32 {
     rt::exit_if_cancelled();
@@ -340,35 +302,24 @@ fn MsgWaitForMultipleObjectsEx(count: u32, handles: u64, timeout_ms: u32, wake_m
     res
 }
 fn SystemParametersInfoA(action: u32, _ui_param: u32, pv_param: u64, _win_ini: u32) -> u32 {
-    match action {
-        0x0030 => kernel(|teb| { // SPI_GETWORKAREA
-            let (w, h) = crate::win64_runtime::thread_output_size(teb);
-            if pv_param != 0 { put(pv_param, [0i32, 0, w as i32, h as i32]); }
-            1
-        }),
-        0x0068 => { // SPI_GETWHEELSCROLLLINES
-            if pv_param != 0 { put(pv_param, 3u32); }
-            1
-        }
-        0x006C => { // SPI_GETWHEELSCROLLCHARS
-            if pv_param != 0 { put(pv_param, 3u32); }
-            1
-        }
-        _ => 0,
-    }
+    kernel(|_| {
+        let mut data = [0; 16];
+        if pv_param == 0 || !safe::wwd_system_parameters_info(output_thread(), action, &mut data) { return 0; }
+        copy(pv_param, &data[..if action == 48 { 16 } else { 4 }]);
+        1
+    })
 }
 }
 
-fn write_window_name(text:Option<String>,buf:u64,max:i32)->i32 {
-    if buf==0 || max<=0 {return 0;}
-    let Some(text)=text else {put(buf,0u16);return fail(1400) as i32;};
-    let mut count=0;
-    for unit in text.encode_utf16().take(max as usize-1) {
-        put(buf+2*count,unit);
-        count+=1;
-    }
-    put(buf+2*count,0u16);
-    count as i32
+fn write_window_name(hwnd: u64, class: bool, buf: u64, max: i32) -> i32 {
+    if buf == 0 || max <= 0 { return 0; }
+    let mut error = 0;
+    let len = safe::wwd_window_text_w(hwnd, class, &mut [], &mut error);
+    let mut bytes = alloc::vec![0; 2 * (len + 1).min(max as usize)];
+    let n = safe::wwd_window_text_w(hwnd, class, &mut bytes, &mut error);
+    copy(buf, &bytes[..2 * (n + 1)]);
+    if error != 0 { return fail(error) as i32; }
+    n as i32
 }
 
 // Preserve ordered ACEs, including explicit denials for restricted tokens.
@@ -411,28 +362,13 @@ fn create_user_object(desktop: bool, name: u64, flags: u32, access: u32, sa: u64
     result.unwrap_or_else(|code| u64::from(fail(code)))
 }
 
-fn primary_monitor([left, top, right, bottom]: [i32; 4], flags: u32, teb: u64) -> u64 {
-    let (width, height) = crate::win64_runtime::thread_output_size(teb);
-    let intersects = left < right && top < bottom && right > 0 && bottom > 0
-        && left < width as i32 && top < height as i32;
-    u64::from(intersects || matches!(flags, 1 | 2))
-}
-
-fn monitor_info(monitor: u64, info: u64, unicode: bool, teb: u64) -> u32 {
-    if monitor != 1 { return fail(1461); }
-    let size = get::<u32>(info).unwrap_or(0);
-    if size != 40 && size != (if unicode { 104 } else { 72 }) { return fail(87); }
-    let (w, h) = crate::win64_runtime::thread_output_size(teb);
-    let rect = [0i32, 0, w as i32, h as i32];
-    put(info + 4, rect);
-    put(info + 20, rect);
-    put(info + 36, 1u32);
-    if size > 40 {
-        let device = r"\\.\DISPLAY1";
-        if unicode { write_text(device, info + 40, 32); }
-        else { crate::win64_extended::write_ansi(device, info + 40, 32); }
-    }
-    1
+fn monitor_info(monitor: u64, info: u64, unicode: bool) -> u32 {
+    let size = get::<u32>(info).unwrap_or(0) as usize;
+    let mut data = [0; 104];
+    let Some(record) = data.get_mut(..size) else { return fail(87) };
+    let error = safe::wwd_get_monitor_info(output_thread(), monitor, unicode, record);
+    if error != 0 { return fail(error); }
+    u32::from(copy(info, record))
 }
 
 kwin64_fn! {
@@ -453,100 +389,52 @@ fn SetProcessWindowStation(h: u64) -> u32 {
 fn CloseWindowStation(h: u64) -> u32 {
     user_object_close(rt::pid(), h, false).map_or_else(fail, |_| 1)
 }
-fn GetSysColor(index: i32) -> u32 {
-    match index {
-        0 => 0x00C8_C8C8,  // COLOR_SCROLLBAR
-        1 => 0x003A_6EA5,  // COLOR_BACKGROUND
-        2 => 0x00D1_B499,  // COLOR_ACTIVECAPTION
-        3 => 0x00DB_CD99,  // COLOR_INACTIVECAPTION
-        4 => 0x00F0_F0F0,  // COLOR_MENU
-        5 => 0x00FF_FFFF,  // COLOR_WINDOW
-        6 => 0x0064_6464,  // COLOR_WINDOWFRAME
-        7 => 0x0000_0000,  // COLOR_MENUTEXT
-        8 => 0x0000_0000,  // COLOR_WINDOWTEXT
-        9 => 0x0000_0000,  // COLOR_CAPTIONTEXT
-        13 => 0x00D7_7800, // COLOR_HIGHLIGHT
-        14 => 0x00FF_FFFF, // COLOR_HIGHLIGHTTEXT
-        15 => 0x00F0_F0F0, // COLOR_BTNFACE
-        16 => 0x00A0_A0A0, // COLOR_BTNSHADOW
-        17 => 0x006D_6D6D, // COLOR_GRAYTEXT
-        18 => 0x0000_0000, // COLOR_BTNTEXT
-        20 => 0x00FF_FFFF, // COLOR_BTNHIGHLIGHT
-        23 => 0x0000_0000, // COLOR_INFOTEXT
-        24 => 0x00E1_FFFF, // COLOR_INFOBK
-        26 => 0x00CC_6600, // COLOR_HOTLIGHT
-        _ => 0x00F0_F0F0,
-    }
-}
-fn SetSysColors(_count: i32, _elems: u64, _rgb: u64) -> u32 { 1 }
+fn GetSysColor(index: i32) -> u32 { wd::wwd_sys_color(index) }
+fn SetSysColors(_count: i32, _elems: u64, _rgb: u64) -> u32 { wd::wwd_set_sys_colors() }
 fn RegisterWindowMessageW(name: u64) -> u32 {
     kernel(|_| register_message(wide(name)))
 }
 fn GetPropW(hwnd: u64, name: u64) -> u64 {
-    WINDOW_PROPS.lock().get(&(hwnd, prop_key(name))).copied().unwrap_or(0)
+    if name < 65536 { return wd::wwd_atom_prop(hwnd, name as u16, 0, 0); }
+    wide(name).map_or(0, |key| safe::wwd_get_prop(hwnd, key.as_bytes()))
 }
 fn SetPropW(hwnd: u64, name: u64, data: u64) -> u32 {
-    WINDOW_PROPS.lock().insert((hwnd, prop_key(name)), data);
-    1
+    if name < 65536 { return wd::wwd_atom_prop(hwnd, name as u16, 1, data) as u32; }
+    wide(name).map_or(0, |key| u32::from(safe::wwd_set_prop(hwnd, key.as_bytes(), data)))
 }
 fn RemovePropW(hwnd: u64, name: u64) -> u64 {
-    WINDOW_PROPS.lock().remove(&(hwnd, prop_key(name))).unwrap_or(0)
+    if name < 65536 { return wd::wwd_atom_prop(hwnd, name as u16, 2, 0); }
+    wide(name).map_or(0, |key| safe::wwd_remove_prop(hwnd, key.as_bytes()))
 }
-fn GetDoubleClickTime() -> u32 { 500 }
-fn GetCaretBlinkTime() -> u32 { 530 }
-fn GetMessageTime() -> i32 { (rt::now_ns() / 1_000_000) as i32 }
-fn GetMessageExtraInfo() -> i64 { 0 }
+fn GetDoubleClickTime() -> u32 { wd::wwd_get_double_click_time() }
+fn GetCaretBlinkTime() -> u32 { wd::wwd_get_caret_blink_time() }
+fn GetMessageTime() -> i32 { wd::wwd_message_time(rt::now_ns()) }
+fn GetMessageExtraInfo() -> i64 { wd::wwd_get_message_extra_info() }
 fn GetLastInputInfo(info: u64) -> u32 {
-    if info == 0 { return fail(87); }
-    put(info + 4, (rt::now_ns() / 1_000_000) as u32);
-    1
+    let Some(mut data) = get::<[u8; 8]>(info) else { return fail(87) };
+    let error = safe::wwd_get_last_input_info(rt::now_ns(), &mut data);
+    if error != 0 { return fail(error); }
+    u32::from(put(info, data))
 }
 fn GetQueueStatus(flags: u32) -> u32 {
     kernel(|_| rt::queue_status(flags))
 }
 fn IsGUIThread(convert: u32) -> u32 {
-    kernel(|_| u32::from(if convert != 0 { rt::user_queue() } else {
-        crate::derpl_bridge::ww_has_queue(rt::pid(), rt::full_tid())
-    }))
+    let (pid, tid) = (rt::pid(), rt::full_tid());
+    u32::from(if convert != 0 { wd::wwd_ensure_queue(pid, tid) } else { wd::wwd_has_queue(pid, tid) })
 }
-fn InSendMessage() -> u32 { 0 }
-fn InSendMessageEx(_res: u64) -> u32 { 0 }
-fn ReplyMessage(_res: i64) -> u32 { 0 }
-fn EqualRect(a: u64, b: u64) -> u32 {
-    if a == 0 || b == 0 { return 0; }
-    let ra = get::<[i32; 4]>(a).unwrap_or([0; 4]);
-    let rb = get::<[i32; 4]>(b).unwrap_or([0; 4]);
-    u32::from(ra == rb)
-}
-fn InflateRect(r: u64, dx: i32, dy: i32) -> u32 {
-    if r == 0 { return 0; }
-    let mut rc = get::<[i32; 4]>(r).unwrap_or([0; 4]);
-    rc[0] = rc[0].saturating_sub(dx);
-    rc[1] = rc[1].saturating_sub(dy);
-    rc[2] = rc[2].saturating_add(dx);
-    rc[3] = rc[3].saturating_add(dy);
-    put(r, rc);
-    1
-}
-fn IsRectEmpty(r: u64) -> u32 {
-    if r == 0 { return 1; }
-    let rc = get::<[i32; 4]>(r).unwrap_or([0; 4]);
-    u32::from(rc[2] <= rc[0] || rc[3] <= rc[1])
-}
-fn SetRectEmpty(r: u64) -> u32 {
-    if r == 0 { return 0; }
-    put(r, [0i32; 4]);
-    1
-}
-fn PtInRect(r: u64, pt: u64) -> u32 {
-    if r == 0 { return 0; }
-    let rc = get::<[i32; 4]>(r).unwrap_or([0; 4]);
-    let x = (pt & 0xFFFF_FFFF) as i32;
-    let y = (pt >> 32) as i32;
-    u32::from(x >= rc[0] && x < rc[2] && y >= rc[1] && y < rc[3])
-}
+fn InSendMessage() -> u32 { wd::wwd_in_send_message() }
+fn InSendMessageEx(_res: u64) -> u32 { wd::wwd_in_send_message_ex() }
+fn ReplyMessage(_res: i64) -> u32 { wd::wwd_reply_message() }
+fn EqualRect(a: u64, b: u64) -> u32 { get(a).zip(get(b)).map_or(0, |(a,b)| u32::from(wd::wwd_equal_rect(a, b))) }
+fn InflateRect(r: u64, dx: i32, dy: i32) -> u32 { get(r).map_or(0, |v| u32::from(put(r, wd::wwd_inflate_rect(v, dx, dy)))) }
+fn IsRectEmpty(r: u64) -> u32 { u32::from(get(r).is_none_or(|v| wd::wwd_empty_rect(v))) }
+fn SetRectEmpty(r: u64) -> u32 { u32::from(put(r, wd::Rect::default())) }
+fn PtInRect(r: u64, pt: u64) -> u32 { u32::from(get(r).is_some_and(|v| wd::wwd_contains(v, wd::Point { x: pt as i32, y: (pt >> 32) as i32 }))) }
 pub(crate) fn GetWindow(hwnd: u64, command: u32) -> u64 {
-    kernel(|_| rt::related_window(hwnd, command)).unwrap_or_else(|e| u64::from(fail(e)))
+    if !wd::wwd_is_window(hwnd) { return u64::from(fail(1400)); }
+    if command > 5 { return u64::from(fail(87)); }
+    wd::wwd_related_window(hwnd, command)
 }
 fn CharLowerW(s:u64)->u64 { crate::win64_extended::case_string(s,false) }
 fn wsprintfW(dst: u64, fmt: u64) -> i32 {
@@ -555,89 +443,75 @@ fn wsprintfW(dst: u64, fmt: u64) -> i32 {
     let _ = write_text(&s, dst, 1024);
     s.encode_utf16().count() as i32
 }
-fn GetKeyboardLayout(_tid: u32) -> u64 { 0x0409_0409 }
+fn GetKeyboardLayout(_tid: u32) -> u64 { wd::wwd_keyboard_layout() }
 fn GetKeyboardLayoutList(max: i32, list: u64) -> i32 {
-    if max > 0 && list != 0 { put(list, 0x0409_0409u64); }
+    if max > 0 && list != 0 { put(list, wd::wwd_keyboard_layout()); }
     1
 }
 fn GetKeyboardLayoutNameA(buf: u64) -> u32 {
-    if buf != 0 { copy(buf, b"00000409\0"); }
-    1
+    let mut bytes = [0; 9];
+    let n = safe::wwd_keyboard_layout_name(false, &mut bytes);
+    u32::from(copy(buf, &bytes[..n]))
 }
 fn GetKeyboardLayoutNameW(buf: u64) -> u32 {
-    if buf != 0 { let _ = write_text("00000409", buf, 16); }
-    1
+    let mut bytes = [0; 18];
+    let n = safe::wwd_keyboard_layout_name(true, &mut bytes);
+    u32::from(copy(buf, &bytes[..n]))
 }
-fn ActivateKeyboardLayout(hkl: u64, _flags: u32) -> u64 { hkl }
-fn LoadKeyboardLayoutA(_name: u64, _flags: u32) -> u64 { 0x0409_0409 }
-fn UnloadKeyboardLayout(_hkl: u64) -> u32 { 1 }
+fn ActivateKeyboardLayout(hkl: u64, _flags: u32) -> u64 { wd::wwd_activate_keyboard_layout(hkl) }
+fn LoadKeyboardLayoutA(_name: u64, _flags: u32) -> u64 { wd::wwd_keyboard_layout() }
+fn UnloadKeyboardLayout(_hkl: u64) -> u32 { wd::wwd_unload_keyboard_layout() }
 fn GetKeyboardState(buf: u64) -> u32 {
-    if buf != 0 { copy(buf, &[0u8; 256]); }
-    1
+    let mut bytes = [0; 256];
+    u32::from(wd::wwd_keyboard_snapshot(&mut bytes) && copy(buf, &bytes))
 }
-fn SetKeyboardState(_buf: u64) -> u32 { 1 }
-fn MapVirtualKeyExW(code: u32, _map_type: u32, _hkl: u64) -> u32 { code }
-fn ToUnicodeEx(_vk: u32, _scan: u32, _state: u64, _buf: u64, _cch: i32, _flags: u32, _hkl: u64) -> i32 { 0 }
+fn SetKeyboardState(_buf: u64) -> u32 { get::<[u8; 256]>(_buf).map_or(0, |bytes| u32::from(wd::wwd_set_keyboard_state(&bytes))) }
+fn MapVirtualKeyExW(code: u32, _map_type: u32, _hkl: u64) -> u32 { wd::wwd_map_virtual_key_ex_w(code) }
+fn ToUnicodeEx(_vk: u32, _scan: u32, _state: u64, _buf: u64, _cch: i32, _flags: u32, _hkl: u64) -> i32 {
+    let ch = wd::wwd_to_unicode(_vk);
+    i32::from(_cch > 0 && ch != 0 && put(_buf, ch))
+}
 fn EnumDisplaySettingsExW(_dev: u64, _mode: u32, dm: u64, _flags: u32) -> u32 {
-    if dm == 0 { return 0; }
-    let (w, h) = rt::physical_output_size();
-    put(dm + 168, 32u32); // dmBitsPerPel
-    put(dm + 172, w);     // dmPelsWidth
-    put(dm + 176, h);     // dmPelsHeight
-    put(dm + 184, 60u32); // dmDisplayFrequency
-    1
+    output_thread();
+    let mut data = [0; 188];
+    if dm == 0 || dm.checked_add(188).is_none() || !safe::wwd_enum_display_settings_w(_mode, &mut data, true) { return 0; }
+    u32::from(copy(dm + 168, &data[168..180]) && copy(dm + 184, &data[184..]))
 }
 fn GetWindowPlacement(_hwnd: u64, wp: u64) -> u32 {
-    if wp == 0 { return 0; }
-    let (w, h) = rt::physical_output_size();
-    put(wp, 44u32);
-    put(wp + 4, 0u32);
-    put(wp + 8, 1u32); // SW_SHOWNORMAL
-    put(wp + 28, [0i32, 0, w as i32, h as i32]);
-    1
+    output_thread();
+    let mut record = [0; 44];
+    if wp == 0 || wp.checked_add(44).is_none() || !safe::wwd_get_window_placement(&mut record) { return 0; }
+    u32::from(copy(wp, &record[..12]) && copy(wp + 28, &record[28..]))
 }
-fn SetWindowPlacement(_hwnd: u64, _wp: u64) -> u32 { 1 }
+fn SetWindowPlacement(_hwnd: u64, _wp: u64) -> u32 { wd::wwd_set_window_placement() }
 fn GetCursorInfo(ci: u64) -> u32 {
-    if ci == 0 { return 0; }
-    let pos = rt::cursor();
-    put(ci + 4, 1u32); // CURSOR_SHOWING
-    put(ci + 8, 1u64); // non-null HCURSOR
-    put(ci + 16, [pos.x, pos.y]);
-    1
+    let mut record = [0; 24];
+    u32::from(ci != 0 && ci.checked_add(24).is_some() && safe::wwd_get_cursor_info(&mut record) && copy(ci + 4, &record[4..]))
 }
 fn GetAutoRotationState(state: u64) -> u32 {
-    if state != 0 { put(state, 0x0000_0040u32); } // AR_NOT_SUPPORTED
+    put(state, wd::wwd_auto_rotation_state());
     1
 }
 fn SetTimer(hwnd: u64, id: u64, elapse: u32, cb: u64) -> u64 {
     kernel(|_| set_timer(hwnd, id, elapse, cb, 0))
 }
 fn KillTimer(hwnd: u64, id: u64) -> u32 {
-    u32::from(wut_kill_timer(rt::full_tid(), hwnd, id))
+    u32::from(wd::wwd_kill_timer(rt::full_tid(), hwnd, id))
 }
 fn GetWindowTextW(hwnd:u64,buf:u64,max:i32)->i32 {
-    kernel(|_|write_window_name(rt::window_title(hwnd),buf,max))
+    if kernel(|_| wd::wwd_control_info(hwnd,0,0,0,0).kind == 1) {
+        return crate::win64_extended::SendMessageW(hwnd,13,max.max(0) as u64,buf) as i32;
+    }
+    write_window_name(hwnd, false, buf, max)
 }
 fn GetWindowTextLengthW(hwnd:u64)->i32 {
-    kernel(|_|rt::window_title(hwnd).map_or(0,|s|s.encode_utf16().count() as i32))
-}
-fn GetClassNameW(hwnd:u64,buf:u64,max:i32)->i32 {
-    kernel(|_|write_window_name(rt::window_class(hwnd),buf,max))
-}
-fn GetClassInfoW(_inst: u64, name: u64, wc: u64) -> u32 {
-    if wc == 0 {
-        return fail(87);
+    if kernel(|_| wd::wwd_control_info(hwnd,0,0,0,0).kind == 1) {
+        return crate::win64_extended::SendMessageW(hwnd,14,0,0) as i32;
     }
-    let Some((atom, style, wnd_proc, instance)) = kernel(|_| rt::class_info(name, true)) else {
-        return fail(1411); // ERROR_CLASS_DOES_NOT_EXIST
-    };
-    copy(wc, &[0u8; 72]);
-    put(wc, style);
-    put(wc + 0x08, wnd_proc);
-    put(wc + 0x18, instance);
-    put(wc + 0x40, name);
-    u32::from(atom)
+    safe::wwd_window_text_w(hwnd, false, &mut [], &mut 0) as i32
 }
+fn GetClassNameW(hwnd:u64,buf:u64,max:i32)->i32 { write_window_name(hwnd, true, buf, max) }
+fn GetClassInfoW(_inst: u64, name: u64, wc: u64) -> u32 { class_record(name, wc, false) }
 pub(crate) fn UnregisterClassA(name: u64, _inst: u64) -> u32 {
     match kernel(|_| rt::unregister_class(name, false)) {
         Ok(()) => 1,
@@ -650,221 +524,103 @@ pub(crate) fn UnregisterClassW(name: u64, _inst: u64) -> u32 {
         Err(code) => fail(code),
     }
 }
-fn GetClassLongPtrW(_hwnd: u64, _idx: i32) -> u64 { 0 }
-fn SetClassLongPtrW(_hwnd: u64, _idx: i32, _val: u64) -> u64 { 0 }
-fn GetClassWord(_hwnd: u64, _idx: i32) -> u16 { 0 }
-fn GetAncestor(hwnd: u64, flags: u32) -> u64 { kernel(|_| rt::ancestor(hwnd, flags)) }
-fn EnableWindow(hwnd: u64, enable: u32) -> u32 {
-    let old = rt::window_long(hwnd, -16);
-    let new = if enable == 0 { old | 0x0800_0000 } else { old & !0x0800_0000 };
-    if new != old { rt::set_window_long_ptr(hwnd, -16, new); }
-    u32::from(old & 0x0800_0000 != 0)
-}
-fn IsWindowEnabled(hwnd: u64) -> u32 {
-    u32::from(rt::window_exists(hwnd) != 0 && rt::window_long(hwnd, -16) & 0x0800_0000 == 0)
-}
-fn IsIconic(_hwnd: u64) -> u32 { 0 }
-fn IsChild(parent: u64, child: u64) -> u32 { kernel(|_| u32::from(rt::child_of(parent, child))) }
-fn BringWindowToTop(hwnd: u64) -> u32 { kernel(|_| rt::raise_window(hwnd)) }
-fn AnimateWindow(_hwnd: u64, _time: u32, _flags: u32) -> u32 { 1 }
-fn BroadcastSystemMessageW(_flags: u32, _info: u64, _msg: u32, _w: u64, _l: u64) -> i32 { 1 }
-fn CallNextHookEx(_hhk: u64, _code: i32, _w: u64, _l: u64) -> i64 { 0 }
+fn GetClassLongPtrW(_hwnd: u64, _idx: i32) -> u64 { wd::wwd_class_long(_hwnd, _idx, false, 0) }
+fn SetClassLongPtrW(_hwnd: u64, _idx: i32, _val: u64) -> u64 { wd::wwd_class_long(_hwnd, _idx, true, _val) }
+fn GetClassWord(_hwnd: u64, _idx: i32) -> u16 { wd::wwd_class_long(_hwnd, _idx, false, 0) as u16 }
+fn GetAncestor(hwnd: u64, flags: u32) -> u64 { wd::wwd_ancestor(hwnd, flags) }
+fn EnableWindow(hwnd: u64, enable: u32) -> u32 { u32::from(wd::wwd_enable_window(hwnd, enable != 0)) }
+fn IsWindowEnabled(hwnd: u64) -> u32 { u32::from(wd::wwd_is_window_enabled(hwnd)) }
+fn IsIconic(_hwnd: u64) -> u32 { wd::wwd_is_iconic() }
+fn IsChild(parent: u64, child: u64) -> u32 { u32::from(wd::wwd_is_child(parent, child)) }
+fn BringWindowToTop(hwnd: u64) -> u32 { u32::from(wd::wwd_set_z_order(hwnd, 0)) }
+fn AnimateWindow(_hwnd: u64, _time: u32, _flags: u32) -> u32 { wd::wwd_animate_window() }
+fn BroadcastSystemMessageW(_flags: u32, _info: u64, _msg: u32, _w: u64, _l: u64) -> i32 { wd::wwd_broadcast_system_message_w() }
+fn CallNextHookEx(_hhk: u64, _code: i32, _w: u64, _l: u64) -> i64 { wd::wwd_call_next_hook_ex() }
 fn CloseDesktop(h: u64) -> u32 {
     user_object_close(rt::pid(), h, true).map_or_else(fail, |_| 1)
 }
-fn CloseGestureInfoHandle(_h: u64) -> u32 { 1 }
-fn CloseTouchInputHandle(_h: u64) -> u32 { 1 }
-fn CreateCaret(_hwnd: u64, _hbmp: u64, _w: i32, _h: i32) -> u32 { 1 }
-fn DestroyCaret() -> u32 { 1 }
-fn SetCaretPos(_x: i32, _y: i32) -> u32 { 1 }
-fn ShowCaret(_hwnd: u64) -> u32 { 1 }
-fn CreateIconIndirect(_info: u64) -> u64 { alloc_gdi_handle() }
-fn DestroyIcon(_h: u64) -> u32 { 1 }
+fn CloseGestureInfoHandle(_h: u64) -> u32 { wd::wwd_close_gesture_info_handle() }
+fn CloseTouchInputHandle(_h: u64) -> u32 { wd::wwd_close_touch_input_handle() }
+fn CreateCaret(_hwnd: u64, _hbmp: u64, _w: i32, _h: i32) -> u32 { wd::wwd_create_caret() }
+fn DestroyCaret() -> u32 { wd::wwd_destroy_caret() }
+fn SetCaretPos(_x: i32, _y: i32) -> u32 { wd::wwd_set_caret_pos() }
+fn ShowCaret(_hwnd: u64) -> u32 { wd::wwd_show_caret() }
+fn CreateIconIndirect(_info: u64) -> u64 { wd::wwd_create_icon_indirect() }
+fn DestroyIcon(_h: u64) -> u32 { wd::wwd_destroy_icon() }
 fn GetIconInfo(_h: u64, info: u64) -> u32 {
-    if info != 0 { copy(info, &[0u8; 32]); }
-    0
+    let mut bytes = [0; 32];
+    let result = wd::wwd_get_icon_info(&mut bytes);
+    copy(info, &bytes);
+    result
 }
-fn LoadImageW(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
-fn CreateSyntheticPointerDevice(_ty: u32, _max: u32, _mode: u32) -> u64 { 0 }
-fn InjectSyntheticPointerInput(_dev: u64, _info: u64, _cnt: u32) -> u32 { 0 }
-fn EnumChildWindows(parent: u64, cb: u64, lparam: u64) -> u32 {
-    if cb == 0 { return fail(87); }
-    let teb = rt::callback_teb();
-    u32::from(rt::enum_windows(parent, None).into_iter().all(|h|
-        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0))
+fn LoadImageW(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 {
+    if _inst != 0 && _name != 0 && _flags & 16 == 0 {
+        let resource = crate::win64_extended::FindResourceW(_inst, _name, match _ty { 0 => 2, 1 => 14, _ => 12 });
+        if resource != 0 { return resource; }
+    }
+    wd::wwd_load_image_w()
 }
-fn EnumThreadWindows(tid: u32, cb: u64, lparam: u64) -> u32 {
-    if cb == 0 { return fail(87); }
-    let teb = rt::callback_teb();
-    u32::from(rt::enum_windows(0, Some(tid)).into_iter().all(|h|
-        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0))
-}
+fn CreateSyntheticPointerDevice(_ty: u32, _max: u32, _mode: u32) -> u64 { wd::wwd_create_synthetic_pointer_device() }
+fn InjectSyntheticPointerInput(_dev: u64, _info: u64, _cnt: u32) -> u32 { wd::wwd_inject_synthetic_pointer_input() }
+fn EnumChildWindows(parent: u64, cb: u64, lparam: u64) -> u32 { enumerate(parent, 0, cb, lparam) }
+fn EnumThreadWindows(tid: u32, cb: u64, lparam: u64) -> u32 { enumerate(0, u64::from(tid), cb, lparam) }
 fn FindWindowW(class:u64,title:u64)->u64 { FindWindowExW(0,0,class,title) }
-fn FindWindowExW(parent:u64,after:u64,class:u64,title:u64)->u64 { kernel(|_|rt::find_window(parent,after,class,title,true)) }
-fn FlashWindowEx(_info: u64) -> u32 { 0 }
-fn GetCapture() -> u64 { kernel(|_| rt::capture()) }
-fn GetClipboardFormatNameW(_fmt: u32, _buf: u64, _max: i32) -> i32 { 0 }
-fn GetClipboardSequenceNumber() -> u32 { 1 }
-fn GetOpenClipboardWindow() -> u64 { 0 }
-fn GetDlgItem(_dlg: u64, _id: i32) -> u64 { 0 }
+fn FindWindowExW(parent:u64,after:u64,class:u64,title:u64)->u64 { find_window(parent, after, class, title, true) }
+fn FlashWindowEx(_info: u64) -> u32 { wd::wwd_flash_window_ex() }
+fn GetCapture() -> u64 { wd::wwd_input().capture }
+fn GetClipboardFormatNameW(_fmt: u32, _buf: u64, _max: i32) -> i32 { wd::wwd_get_clipboard_format_name_w() }
+fn GetClipboardSequenceNumber() -> u32 { wd::wwd_get_clipboard_sequence_number() }
+fn GetOpenClipboardWindow() -> u64 { wd::wwd_get_open_clipboard_window() }
+fn GetDlgItem(_dlg: u64, _id: i32) -> u64 { wd::wwd_get_dlg_item() }
 fn GetGUIThreadInfo(tid: u32, info: u64) -> u32 {
     if get::<u32>(info) != Some(72) || info.checked_add(72).is_none() { return fail(87); }
-    let Some(handles) = kernel(|_| rt::gui_thread_input(tid)) else { return fail(1444) };
+    let mut handles = wd::Input::default();
+    let error = wd::wwd_gui_thread_info(u64::from(tid), &mut handles);
+    if error != 0 { return fail(error); }
     put(info + 4, 0u32);
-    copy(info + 8, &handles);
-    copy(info + 32, &[0u8; 40]);
+    put(info + 8, handles);
+    put(info + 32, [0u8; 40]);
     1
 }
-fn GetGestureInfo(_h: u64, _info: u64) -> u32 { 0 }
-fn SetGestureConfig(_hwnd: u64, _res: u32, _cnt: u32, _cfg: u64, _cb: u32) -> u32 { 1 }
-fn GetLayeredWindowAttributes(_hwnd: u64, _key: u64, _alpha: u64, _flags: u64) -> u32 { 0 }
-fn UpdateLayeredWindow(_hwnd: u64, _dst: u64, _pt_dst: u64, _sz: u64, _src: u64, _pt_src: u64, _key: u32, _blend: u64, _flags: u32) -> u32 { 1 }
-fn GetPointerFrameTouchInfo(_id: u32, _cnt: u64, _info: u64) -> u32 { 0 }
-fn GetPointerDevices(count: u64, _devices: u64) -> u32 {
-    // Mouse events arrive via raw input. No digitizers are enumerated yet.
-    if count == 0 { return fail(87); }
-    put(count, 0u32);
-    1
-}
-fn GetPointerDevice(_device: u64, _info: u64) -> u32 { fail(6) }
-fn GetPointerDeviceRects(_device: u64, _pointer: u64, _display: u64) -> u32 { fail(6) }
-fn GetPointerPenInfo(_id: u32, _info: u64) -> u32 { fail(232) }
-fn GetPointerPenInfoHistory(_id: u32, _count: u64, _info: u64) -> u32 { fail(232) }
-fn GetPointerTouchInfo(_id: u32, _info: u64) -> u32 { fail(232) }
-fn GetPointerTouchInfoHistory(_id: u32, _count: u64, _info: u64) -> u32 { fail(232) }
+fn GetGestureInfo(_h: u64, _info: u64) -> u32 { wd::wwd_get_gesture_info() }
+fn SetGestureConfig(_hwnd: u64, _res: u32, _cnt: u32, _cfg: u64, _cb: u32) -> u32 { wd::wwd_set_gesture_config() }
+fn GetLayeredWindowAttributes(_hwnd: u64, _key: u64, _alpha: u64, _flags: u64) -> u32 { wd::wwd_get_layered_window_attributes() }
+fn UpdateLayeredWindow(_hwnd: u64, _dst: u64, _pt_dst: u64, _sz: u64, _src: u64, _pt_src: u64, _key: u32, _blend: u64, _flags: u32) -> u32 { wd::wwd_update_layered_window() }
+fn GetPointerFrameTouchInfo(_id: u32, _cnt: u64, _info: u64) -> u32 { wd::wwd_get_pointer_frame_touch_info() }
+fn GetPointerDevices(count: u64, _devices: u64) -> u32 { if put(count, wd::wwd_pointer_device_count()) { 1 } else { fail(87) } }
+fn GetPointerDevice(_device: u64, _info: u64) -> u32 { fail(wd::wwd_pointer_error(true)) }
+fn GetPointerDeviceRects(_device: u64, _pointer: u64, _display: u64) -> u32 { fail(wd::wwd_pointer_error(true)) }
+fn GetPointerPenInfo(_id: u32, _info: u64) -> u32 { fail(wd::wwd_pointer_error(false)) }
+fn GetPointerPenInfoHistory(_id: u32, _count: u64, _info: u64) -> u32 { fail(wd::wwd_pointer_error(false)) }
+fn GetPointerTouchInfo(_id: u32, _info: u64) -> u32 { fail(wd::wwd_pointer_error(false)) }
+fn GetPointerTouchInfoHistory(_id: u32, _count: u64, _info: u64) -> u32 { fail(wd::wwd_pointer_error(false)) }
 fn GetPointerType(id: u32, ty: u64) -> u32 {
-    if id == aluminos_win64::window::POINTER_ID_MOUSE && ty != 0 {
-        put(ty, aluminos_win64::window::PT_MOUSE);
-        1
-    } else {
-        fail(87)
-    }
+    let mut kind = 0;
+    let error = wd::wwd_get_pointer_type(id, &mut kind);
+    if error != 0 || !put(ty, kind) { return fail(87); }
+    1
 }
 fn EnableMouseInPointer(enable: i32) -> u32 {
-    rt::enable_mouse_in_pointer(enable != 0)
+    u32::from(wd::wwd_enable_mouse_in_pointer(enable != 0))
 }
-fn IsMouseInPointerEnabled() -> u32 {
-    rt::mouse_in_pointer_enabled()
-}
+fn IsMouseInPointerEnabled() -> u32 { u32::from(wd::wwd_cursor().pointer) }
 fn GetKeyNameTextW(lparam: i32, buf: u64, size: i32) -> i32 {
-    if buf == 0 || size <= 0 {
-        return 0;
-    }
-    let scan = ((lparam as u32) >> 16) & 0xff;
-    let label = match scan {
-        0x01 => "Esc",
-        0x0e => "Backspace",
-        0x0f => "Tab",
-        0x1c => "Enter",
-        0x1d => "Ctrl",
-        0x2a => "Shift",
-        0x36 => "Right Shift",
-        0x38 => "Alt",
-        0x39 => "Space",
-        0x3a => "Caps Lock",
-        0x3b => "F1",
-        0x3c => "F2",
-        0x3d => "F3",
-        0x3e => "F4",
-        0x3f => "F5",
-        0x40 => "F6",
-        0x41 => "F7",
-        0x42 => "F8",
-        0x43 => "F9",
-        0x44 => "F10",
-        0x57 => "F11",
-        0x58 => "F12",
-        _ => "",
-    };
-    let text = if !label.is_empty() {
-        String::from(label)
-    } else {
-        format!("Key{scan:02X}")
-    };
-    let written = write_text(&text, buf, size as u32);
-    if written > 0 { (written - 1) as i32 } else { 0 }
+    let mut bytes = [0; 32];
+    let n = safe::wwd_key_name_w(lparam as u32, &mut bytes);
+    if size <= n as i32 || !copy(buf, &bytes[..2 * (n + 1)]) { return 0; }
+    n as i32
 }
 fn raw_input_device_info(dev: u64, cmd: u32, data: u64, size: u64, wide: bool) -> u32 {
-    const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
-    const RIDI_DEVICENAME: u32 = 0x2000_0007;
-    const RIDI_DEVICEINFO: u32 = 0x2000_000b;
-    const RAW_MOUSE_HANDLE: u64 = 0x1001;
-    const RAW_KBD_HANDLE: u64 = 0x1002;
-    if size == 0 {
-        return fail(87).wrapping_sub(1);
-    }
-    let Some(cap) = get::<u32>(size) else {
-        return u32::MAX;
-    };
-    let is_mouse = dev == RAW_MOUSE_HANDLE;
-    let is_kbd = dev == RAW_KBD_HANDLE;
-    if !is_mouse && !is_kbd {
-        return u32::MAX;
-    }
-    match cmd {
-        RIDI_PREPARSEDDATA => {
-            put(size, 0u32);
-            0
-        }
-        RIDI_DEVICENAME => {
-            let name = if is_mouse {
-                r"\\?\HID#VID_0000&PID_0001#AluminOSMouse"
-            } else {
-                r"\\?\HID#VID_0000&PID_0002#AluminOSKeyboard"
-            };
-            let needed = (name.len() + 1) as u32;
-            if data == 0 {
-                put(size, needed);
-                return 0;
-            }
-            if cap < needed {
-                put(size, needed);
-                return u32::MAX;
-            }
-            if wide {
-                write_text(name, data, cap);
-            } else {
-                crate::win64_extended::write_ansi(name, data, cap);
-            }
-            put(size, needed);
-            needed
-        }
-        RIDI_DEVICEINFO => {
-            // sizeof(RID_DEVICE_INFO) == 32 bytes on Win64.
-            const INFO_BYTES: u32 = 32;
-            if data == 0 {
-                put(size, INFO_BYTES);
-                return 0;
-            }
-            if cap < INFO_BYTES {
-                put(size, INFO_BYTES);
-                return u32::MAX;
-            }
-            let mut buf = [0u8; 32];
-            buf[0..4].copy_from_slice(&INFO_BYTES.to_le_bytes());
-            if is_mouse {
-                // dwType = RIM_TYPEMOUSE (0), dwId=1, dwNumberOfButtons=5, dwSampleRate=1000, fHasHorizontalWheel=1
-                buf[4..8].copy_from_slice(&0u32.to_le_bytes());
-                buf[8..12].copy_from_slice(&1u32.to_le_bytes());
-                buf[12..16].copy_from_slice(&5u32.to_le_bytes());
-                buf[16..20].copy_from_slice(&1000u32.to_le_bytes());
-                buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-            } else {
-                // dwType = RIM_TYPEKEYBOARD (1), dwType=4, dwSubType=0, dwKeyboardMode=1, dwNumberOfFunctionKeys=12, dwNumberOfIndicators=3, dwNumberOfKeysTotal=104
-                buf[4..8].copy_from_slice(&1u32.to_le_bytes());
-                buf[8..12].copy_from_slice(&4u32.to_le_bytes());
-                buf[12..16].copy_from_slice(&0u32.to_le_bytes());
-                buf[16..20].copy_from_slice(&1u32.to_le_bytes());
-                buf[20..24].copy_from_slice(&12u32.to_le_bytes());
-                buf[24..28].copy_from_slice(&3u32.to_le_bytes());
-                buf[28..32].copy_from_slice(&104u32.to_le_bytes());
-            }
-            crate::win64_extended::copy(data, &buf);
-            put(size, INFO_BYTES);
-            INFO_BYTES
-        }
-        _ => u32::MAX,
-    }
+    let Some(cap) = get::<u32>(size) else { fail(87); return u32::MAX };
+    let mut record = [0; 128];
+    let mut needed = 0;
+    let result = safe::wwd_raw_device_info(dev, cmd, wide, &mut record, &mut needed);
+    if result == u32::MAX { fail(87); return result; }
+    put(size, needed);
+    if data == 0 { return 0; }
+    if cap < needed { fail(122); return u32::MAX; }
+    let stride = if wide && cmd == 0x20000007 { 2 } else { 1 };
+    if copy(data, &record[..needed as usize * stride]) { result } else { fail(87); u32::MAX }
 }
 fn GetRawInputDeviceInfoA(dev: u64, cmd: u32, data: u64, size: u64) -> u32 {
     raw_input_device_info(dev, cmd, data, size, false)
@@ -873,64 +629,51 @@ fn GetRawInputDeviceInfoW(dev: u64, cmd: u32, data: u64, size: u64) -> u32 {
     raw_input_device_info(dev, cmd, data, size, true)
 }
 fn GetRawInputDeviceList(list: u64, num: u64, cb: u32) -> u32 {
-    // sizeof(RAWINPUTDEVICELIST) == 16 on Win64: { HANDLE hDevice (8B); DWORD dwType (4B); pad (4B) }
-    if num == 0 || cb != 16 {
-        return fail(87).wrapping_sub(1);
-    }
-    const COUNT: u32 = 2;
-    if list == 0 {
-        put(num, COUNT);
-        return 0;
-    }
-    let cap = get::<u32>(num).unwrap_or(0);
-    if cap < COUNT {
-        put(num, COUNT);
-        let _ = fail(122); // ERROR_INSUFFICIENT_BUFFER
-        return u32::MAX;
-    }
-    // Entry 0: RIM_TYPEMOUSE (0) — matches RawInputPacket::encode hDevice
-    put(list, 0x1001u64);
-    put(list + 8, 0u32);
-    put(list + 12, 0u32);
-    // Entry 1: RIM_TYPEKEYBOARD (1) — matches RawInputPacket::encode hDevice
-    put(list + 16, 0x1002u64);
-    put(list + 24, 1u32);
-    put(list + 28, 0u32);
-    put(num, COUNT);
-    COUNT
+    let Some(cap) = get::<u32>(num) else { fail(87); return u32::MAX };
+    let mut bytes = [0; 32];
+    let mut count = 0;
+    let result = safe::wwd_raw_device_list(cb, &mut bytes, &mut count);
+    if result == u32::MAX { fail(87); return result; }
+    put(num, count);
+    if list == 0 { return 0; }
+    if cap < count { fail(122); return u32::MAX; }
+    if copy(list, &bytes) { result } else { fail(87); u32::MAX }
 }
-fn GetSystemMenu(_hwnd: u64, _revert: u32) -> u64 { 0 }
-fn SetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: u32, _info: u64) -> u32 { 0 }
-fn TrackPopupMenu(_menu: u64, _flags: u32, _x: i32, _y: i32, _res: i32, _hwnd: u64, _rect: u64) -> u32 { 0 }
-fn GetThreadDesktop(_tid: u32) -> u64 { aluminos_win64::window::INPUT_DESKTOP }
-fn SetThreadDesktop(h: u64) -> u32 {
-    if h == INPUT_DESKTOP && user_object_station(rt::pid()) == WINDOW_STATION { 1 }
-    else { fail(50) }
-}
+fn GetSystemMenu(_hwnd: u64, _revert: u32) -> u64 { wd::wwd_get_system_menu() }
+fn SetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: u32, _info: u64) -> u32 { wd::wwd_set_menu_item_info_w() }
+fn TrackPopupMenu(_menu: u64, _flags: u32, _x: i32, _y: i32, _res: i32, _hwnd: u64, _rect: u64) -> u32 { wd::wwd_track_popup_menu() }
+fn GetThreadDesktop(_tid: u32) -> u64 { wd::wwd_get_thread_desktop() }
+fn SetThreadDesktop(h: u64) -> u32 { match wd::wwd_set_thread_desktop(h, user_object_station(rt::pid())) { 0 => 1, e => fail(e) } }
 fn OpenInputDesktop(flags: u32, inherit: u32, access: u32) -> u64 {
-    if flags != 0 || inherit != 0 || access & !0x0202_00c3 != 0
-        || user_object_station(rt::pid()) != WINDOW_STATION { return u64::from(fail(5)); }
-    INPUT_DESKTOP
+    match wd::wwd_open_input_desktop(flags, inherit, access, user_object_station(rt::pid())) {
+        0 => u64::from(fail(5)), h => h,
+    }
 }
-fn GetTouchInputInfo(_h: u64, _cnt: u32, _inputs: u64, _cb: i32) -> u32 { 0 }
-fn RegisterPointerDeviceNotifications(hwnd: u64, _notify_range: i32) -> u32 {
-    // The native input path does not deliver digitizer arrival/range events.
-    if rt::window_exists(hwnd) == 0 { fail(1400) } else { fail(50) }
-}
-fn RegisterTouchWindow(_hwnd: u64, _flags: u32) -> u32 { 1 }
+fn GetTouchInputInfo(_h: u64, _cnt: u32, _inputs: u64, _cb: i32) -> u32 { wd::wwd_get_touch_input_info() }
+fn RegisterPointerDeviceNotifications(hwnd: u64, _notify_range: i32) -> u32 { fail(wd::wwd_register_pointer_device_notifications(hwnd)) }
+fn RegisterTouchWindow(_hwnd: u64, _flags: u32) -> u32 { wd::wwd_register_touch_window() }
 fn GetUpdateRect(hwnd: u64, rect: u64, _erase: u32) -> u32 {
-    let damage = rt::update_rect(hwnd, false);
-    if rect != 0 && !put(rect, damage.unwrap_or_default().0) { return fail(87); }
-    u32::from(damage.is_some())
+    let damage = wd::wwd_update_rect(hwnd, false);
+    if rect != 0 && !put(rect, damage.area) { return fail(87); }
+    u32::from(!wd::wwd_empty_rect(damage.area))
 }
-fn GetWindowRgn(_hwnd: u64, _hrgn: u64) -> i32 { 0 }
+fn GetWindowRgn(_hwnd: u64, _hrgn: u64) -> i32 { wd::wwd_get_window_rgn() }
 fn MapWindowPoints(from:u64,to:u64,pts:u64,count:u32)->i32 {
-    kernel(|_|rt::translate(from,to,pts,count)).map_or_else(||fail(87) as i32,
-        |delta| i32::from(delta.x as u16) | (i32::from(delta.y as u16)<<16))
+    let mut delta = wd::Point::default();
+    if pts == 0 || count == 0 || pts.checked_add(u64::from(count) * 8).is_none()
+        || !wd::wwd_translation(from, to, &mut delta) { return fail(87) as i32; }
+    for i in 0..u64::from(count) {
+        let addr = pts + i * 8;
+        let Some(mut pt) = get::<wd::Point>(addr) else { return fail(87) as i32; };
+        pt.x = pt.x.wrapping_add(delta.x);
+        pt.y = pt.y.wrapping_add(delta.y);
+        if !put(addr, pt) { return fail(87) as i32; }
+    }
+    i32::from(delta.x as u16) | (i32::from(delta.y as u16) << 16)
 }
-fn MessageBeep(_ty: u32) -> u32 { 1 }
-fn NotifyWinEvent(_evt: u32, _hwnd: u64, _id_obj: i32, _id_child: i32) {}
-fn PrintWindow(_hwnd: u64, _hdc: u64, _flags: u32) -> u32 { 0 }
+fn MessageBeep(_ty: u32) -> u32 { wd::wwd_message_beep() }
+fn NotifyWinEvent(_evt: u32, _hwnd: u64, _id_obj: i32, _id_child: i32) { wd::wwd_notify_win_event() }
+fn PrintWindow(_hwnd: u64, _hdc: u64, _flags: u32) -> u32 { wd::wwd_print_window() }
 fn RedrawWindow(hwnd: u64, rc: u64, rgn: u64, flags: u32) -> u32 {
     if rgn != 0 { return fail(50); }
     let rect = if rc == 0 { None } else { get(rc) };
@@ -938,33 +681,34 @@ fn RedrawWindow(hwnd: u64, rc: u64, rgn: u64, flags: u32) -> u32 {
     if flags & 1 != 0 && !rt::invalidate(hwnd, rect, flags & 4 != 0) { return fail(1400); }
     if flags & 8 != 0 && !rt::validate(hwnd, rect) { return fail(1400); }
     if flags & 0x100 != 0 { return crate::win64_gdi::update_window(hwnd, rt::callback_teb()) as u32; }
-    rt::window_exists(hwnd) as u32
+    if flags & 0x200 != 0 { crate::win64_gdi::flush_children(hwnd, rt::full_tid()); }
+    u32::from(wd::wwd_is_window(hwnd))
 }
-fn RegisterPowerSettingNotification(_rec: u64, _guid: u64, _flags: u32) -> u64 { 0x5100_0002 }
-fn UnregisterPowerSettingNotification(_h: u64) -> u32 { 1 }
-fn SendInput(_cnt: u32, _inputs: u64, _cb: i32) -> u32 { 0 }
+fn RegisterPowerSettingNotification(_rec: u64, _guid: u64, _flags: u32) -> u64 { wd::wwd_register_power_setting_notification() }
+fn UnregisterPowerSettingNotification(_h: u64) -> u32 { wd::wwd_unregister_power_setting_notification() }
+fn SendInput(_cnt: u32, _inputs: u64, _cb: i32) -> u32 { wd::wwd_send_input() }
 fn SendMessageTimeoutW(_hwnd: u64, _msg: u32, _w: u64, _l: u64, _flags: u32, _to: u32, res: u64) -> u64 {
-    if res != 0 { put(res, 0u64); }
-    1
+    let mut result = 0;
+    let ok = wd::wwd_send_message_timeout(&mut result);
+    put(res, result);
+    u64::from(ok)
 }
-fn SendNotifyMessageW(_hwnd: u64, _msg: u32, _w: u64, _l: u64) -> u32 { 1 }
+fn SendNotifyMessageW(_hwnd: u64, _msg: u32, _w: u64, _l: u64) -> u32 { u32::from(wd::wwd_send_notify_message()) }
 fn SetParent(child: u64, new_parent: u64) -> u64 {
     kernel(|_| match rt::set_parent(child, new_parent) {
         Some(prev) => { rt::error(0); prev }
         None => { fail(1400); 0 }
     })
 }
-fn SetWinEventHook(_min: u32, _max: u32, _hmod: u64, _proc: u64, _pid: u32, _tid: u32, _flags: u32) -> u64 { 0x5100_0003 }
-fn UnhookWinEvent(_h: u64) -> u32 { 1 }
-fn SetWindowsHookExW(_id: i32, _proc: u64, _hmod: u64, _tid: u32) -> u64 { 0x5100_0004 }
-fn UnhookWindowsHookEx(_h: u64) -> u32 { 1 }
-fn WindowFromPoint(pt: u64) -> u64 {
-    kernel(|_| rt::window_from_point(pt as i32, (pt >> 32) as i32))
-}
+fn SetWinEventHook(_min: u32, _max: u32, _hmod: u64, _proc: u64, _pid: u32, _tid: u32, _flags: u32) -> u64 { wd::wwd_set_win_event_hook() }
+fn UnhookWinEvent(_h: u64) -> u32 { wd::wwd_unhook_win_event() }
+fn SetWindowsHookExW(_id: i32, _proc: u64, _hmod: u64, _tid: u32) -> u64 { wd::wwd_set_windows_hook_ex_w() }
+fn UnhookWindowsHookEx(_h: u64) -> u32 { wd::wwd_unhook_windows_hook_ex() }
+fn WindowFromPoint(pt: u64) -> u64 { wd::wwd_window_from_point(wd::Point { x: pt as i32, y: (pt >> 32) as i32 }) }
 
 // --- gdi32.dll ---
-fn CreateDCW(_driver: u64, _dev: u64, _port: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
-fn CreateICW(_driver: u64, _dev: u64, _port: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
+fn CreateDCW(_driver: u64, _dev: u64, _device_name: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
+fn CreateICW(_driver: u64, _dev: u64, _device_name: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
 fn CreateFontIndirectA(lf: u64) -> u64 {
     kernel(|_| {
         let Some(font) = get::<aluminos_win64::gdi::LOGFONTA>(lf) else { return 0 };

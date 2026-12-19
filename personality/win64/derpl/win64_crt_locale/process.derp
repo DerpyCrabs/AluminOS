@@ -1,0 +1,196 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+import std.core.text.{ slice_eq };
+import buffer.{ Reply, Writer, ok, fail, length, store };
+import streams.{ Streams };
+import strings.{ member };
+
+linear struct Variable { key: Vec[u8], value: Vec[u8] }
+impl Variable {
+    pub fn dispose(own self) can(Alloc) {
+        let Variable { key, value } = move self;
+        (move key).dispose(); (move value).dispose();
+    }
+}
+@repr(C)
+struct Cells { error: i32 = 0, mode: i32 = 0, exception: u64 = 0, context: u64 = 0 }
+struct Hook { table: u64, callback: u64 }
+pub linear struct Process {
+    pub pid: u32, pub streams: Streams, errno: *mut Cells, seed: u32,
+    hooks: Vec[Hook], vars: LinearVec[Variable], last: u64, status: u32, exiting: bool,
+    token: usize, source: u64,
+}
+impl Process {
+    fn new(pid: u32, errno: *mut Cells) -> Process {
+        return Process { pid: pid, streams: Streams.new(), errno: errno, seed: 1,
+            hooks: Vec::[Hook].new(), vars: LinearVec::[Variable].new(), last: 0, status: 0, exiting: false,
+            token: 0, source: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Process { pid: _, streams, errno, seed: _, hooks, vars, last: _, status: _, exiting: _, token: _, source: _ } = move self;
+        free_typed::[Cells](errno);
+        (move streams).dispose(); (move hooks).dispose(); (move vars).dispose();
+    }
+    pub fn error(inout self, code: u32) { trust(RawPtr) { (*self.errno).error = code as i32; } }
+    pub fn state(inout self, op: u32, key: u64, value: u64, dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if op == 0 { return ok(self.errno as usize); }
+        if op == 16 { return ok(self.errno as usize + 4); }
+        if op == 17 { return ok(self.errno as usize + 8); }
+        if op == 18 { return ok(self.errno as usize + 16); }
+        if op == 1 { return ok(trust(RawPtr) { (*self.errno).error } as usize); }
+        if op == 2 { self.error((value & 0xffffffff) as u32); return ok(0); }
+        if op == 3 { self.seed = (value & 0xffffffff) as u32; return ok(0); }
+        if op == 4 {
+            self.seed = (((self.seed as u64) * 214013 + 2531011) & 0xffffffff) as u32;
+            return ok(((self.seed >> 16) & 32767) as usize);
+        }
+        if op == 5 {
+            if dst.len() < 4 { return fail(22); }
+            store(dst, 0, value, 4); return ok(0);
+        }
+        if op == 6 {
+            if dst.len() != 0 && dst.len() < 24 { return fail(22); }
+            for i in 0usize..min(24usize, dst.len()) { dst[i] = 0; }
+            var i = self.hooks.len();
+            while i > 0 { i -= 1; if self.hooks.as_slice()[i].table == key { let _ = self.hooks.remove(i); } }
+            return ok(0);
+        }
+        if op == 7 || op == 8 {
+            if value != 0 { try self.hooks.push(Hook { table: key, callback: value }) else |e| return fail(12); }
+            return ok(if op == 7 { 0usize } else { value as usize });
+        }
+        if op == 9 {
+            var i = self.hooks.len();
+            while i != 0 {
+                i -= 1;
+                if self.hooks.as_slice()[i].table == key {
+                    if let Some(h) = self.hooks.remove(i) { return ok(h.callback as usize); }
+                }
+            }
+            return ok(0);
+        }
+        if op == 10 { self.last = value; return ok(0); }
+        if op == 11 { return ok(self.last as usize); }
+        if op >= 12 && op <= 14 {
+            self.exiting = true; self.status = (value & 0xffffffff) as u32;
+            if op == 13 { self.status = 3; }
+            if op == 14 && self.status == 0 { self.status = 1; }
+        }
+        if op >= 12 && op <= 15 {
+            return Reply { value: self.status as u64, extra: if self.exiting { 1u32 } else { 0u32 }, ..default };
+        }
+        return fail(22);
+    }
+    pub fn env(inout self, op: u32, key: Slice[u8], value: Slice[u8]) -> Reply can(Alloc) {
+        var index = self.vars.len();
+        for i in 0usize..self.vars.len() {
+            if slice_eq(self.vars.at[i].key.as_slice(), key) { index = i; break; }
+        }
+        if op == 0 {
+            if index == self.vars.len() { return ok(0); }
+            return ok(self.vars.at[index].value.as_ptr() as usize);
+        }
+        if op == 1 {
+            var entry = Variable { key: Vec::[u8].new(), value: Vec::[u8].new() };
+            try entry.key.extend_from_slice(key) else |e| { (move entry).dispose(); return fail(12); }
+            try entry.value.extend_from_slice(value) else |e| { (move entry).dispose(); return fail(12); }
+            try entry.value.push(0) else |e| { (move entry).dispose(); return fail(12); }
+            let old = self.vars.len();
+            try self.vars.push_or_dispose(move entry) else |e| return fail(12);
+            if index == old { return ok(0); }
+        } else if op != 2 { return fail(22); }
+        if let Some(v) = self.vars.swap_remove(index) { (move v).dispose(); }
+        return ok(0);
+    }
+    // A cookie identifies caller-owned storage, never a borrowed slice held across calls.
+    pub fn tokenize(inout self, cookie: u64, reset: bool, set: Slice[u8], data: MutSlice[u8]) -> Reply {
+        if reset { self.source = cookie; self.token = 0; }
+        if self.source == 0 || self.source != cookie { return ok(usize.MAX); }
+        var i = self.token;
+        while i < data.len() && data[i] != 0 && member(set, data[i]) { i += 1; }
+        if i >= data.len() || data[i] == 0 { self.source = 0; return ok(usize.MAX); }
+        let start = i;
+        while i < data.len() && data[i] != 0 && !member(set, data[i]) { i += 1; }
+        if i < data.len() && data[i] != 0 { data[i] = 0; self.token = i + 1; }
+        else { self.source = 0; }
+        return ok(start);
+    }
+}
+pub fn split(line: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    var w = Writer.new(); var i = 0usize; let n = length(line, false); var argc = 0u32;
+    while i < n {
+        while i < n && (line[i] == 32 || line[i] == 9) { i += 1; }
+        if i == n { break; }
+        var quoted = false;
+        while i < n {
+            var slashes = 0usize;
+            while i < n && line[i] == 92 { slashes += 1; i += 1; }
+            if i < n && line[i] == 34 {
+                w.fill(92, slashes / 2); i += 1;
+                if slashes % 2 != 0 { w.add(34); }
+                else if quoted && i < n && line[i] == 34 { w.add(34); i += 1; }
+                else { quoted = !quoted; }
+            } else {
+                w.fill(92, slashes);
+                if i == n || (!quoted && (line[i] == 32 || line[i] == 9)) { break; }
+                w.add(line[i]); i += 1;
+            }
+        }
+        w.add(0); argc += 1;
+    }
+    var r = (move w).finish(dst, false); r.extra = argc; return r;
+}
+
+static STATE: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+pub fn locked[T](pid: u32, failure: T, f: inout scoped fn(inout Process) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
+    return STATE.with::[T](|inout address| {
+            if address == 0 {
+                let ptr = alloc_typed::[LinearVec[Process]](1);
+                if ptr_is_null(ptr as *mut u8) { return failure; }
+                trust(RawPtr) { *ptr = LinearVec::[Process].new(); }
+                address = ptr as usize;
+            }
+            let ptr = trust(RawPtr) { address as *mut LinearVec[Process] };
+            trust(RawPtr) {
+                let n = (*ptr).len();
+                for i in 0usize..n {
+                    if (*ptr).at[i].pid == pid { return f(inout (*ptr).at[i]); }
+                }
+                let errno = alloc_typed::[Cells](1);
+                if ptr_is_null(errno as *mut u8) { return failure; }
+                * errno = Cells { ..default };
+                try (*ptr).push_or_dispose(Process.new(pid, errno)) else |e| return failure;
+                return f(inout (*ptr).at[n]);
+            }
+        });
+}
+// Transfer the detached owner out of the registry before invoking host code.
+pub fn retire(pid: u32, ctx: usize, save: fn(usize, *u8, usize, *u8, usize) -> i32 can(Block, LockLevel <= 5)) -> u32 can(Alloc, Block, LockLevel <= 5) {
+    var result = 0u32;
+    var detached = Streams.new();
+    STATE.with::[()](|inout address| {
+            if address == 0 { return (); }
+            let ptr = trust(RawPtr) { address as *mut LinearVec[Process] };
+            trust(RawPtr) {
+                for i in 0usize..(*ptr).len() {
+                    if (*ptr).at[i].pid != pid { continue; }
+                    if let Some(p) = (*ptr).swap_remove(i) {
+                        let Process { pid: _, streams, errno, seed: _, hooks, vars, last: _, status: _, exiting: _, token: _, source: _ } = move p;
+                        (move detached).dispose(); detached = move streams;
+                        free_typed::[Cells](errno); (move hooks).dispose(); (move vars).dispose();
+                    }
+                    break;
+                }
+                if (*ptr).len() == 0 {
+                    let v = move *ptr; address = 0; free_typed::[LinearVec[Process]](ptr); (move v).dispose();
+                }
+            }
+            return ();
+        });
+    for i in 0usize..detached.files.len() {
+        if !detached.files.at[i].dirty || detached.files.at[i].path.len() == 0 { continue; }
+        if fn_addr(save) == 0 || save(ctx, detached.files.at[i].path.as_ptr(), detached.files.at[i].path.len(), detached.files.at[i].data.as_ptr(), detached.files.at[i].data.len()) == 0 { result = 5; }
+    }
+    (move detached).dispose(); return result;
+}

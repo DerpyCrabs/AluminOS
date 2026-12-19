@@ -1,0 +1,854 @@
+import c_abi.{ wpe_cache_slot, WpeSlot, wpe_private_mask, wpe_preload_kind, wpe_unwind_sparse, wpe_patch_mapped, wpe_proc, wpe_dispatch, wpe_disposition, wpe_exception, wpe_prepare, wpe_slot, wpe_protections, wpe_preload, wpe_ldr, wpe_command_line, wpe_scope, wpe_stage, wpe_complete, wpe_create, wpe_retire, wpe_destroy, wpe_begin, wpe_fail, wpe_attributes, wpe_get_dir, wpe_add_dir, wpe_remove_dir, wpe_set_dir, wpe_search, wpe_bind, wpe_resolve, wpe_parent, wpe_teb, wpe_builtin, wpe_version, wpe_fixed };
+import seh.{ WpeStep, WpeDispatch, next_scope, WpeFunction, unwind, unwind_info, walk };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_contains, slice_starts_with };
+import bytes.{ WpeIn, WpeBuf, put, copy, q, d, w, z, eq, BOUNDS, INVALID, MISSING, UNSUP };
+import pe.{ WpeRange, Directory, parse, find_rva };
+import mapping.{ relocate, patch, bound };
+import builtin.{ synthesize, api, forwarded, translated };
+import catalog.{ module, ordinal, canonical, identity };
+import loader.{ Loader, LOADING };
+import version.{ build, query };
+import startup.{ update, validate, verify, teb, peb, apartment, awareness };
+import fixed.{ WpeFixed };
+
+fn input(s: Slice[u8]) -> WpeIn {
+    if s.len() == 0 {
+        return WpeIn { data: null_ptr::[u8](), len: 0 };
+    }
+    return WpeIn { data: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+
+fn output(s: MutSlice[u8]) -> WpeBuf {
+    if s.len() == 0 {
+        return WpeBuf { data: null_mut::[u8](), cap: 0, len: 0 };
+    }
+    return WpeBuf { data: trust(RawPtr) { raw_mut(inout s[0]) }, cap: s.len(), len: s.len() };
+}
+
+fn image() -> Vec[u8] can(Alloc, Panic) {
+    var v = try Vec::[u8].filled(65536, 0) else |e| panic("allocation");
+    synthesize(v.as_mut_slice(), 0x10000);
+    return move v;
+}
+
+fn symbols(b: MutSlice[u8]) {
+    put(b, 0x108, 4, 0x8000);
+    put(b, 0x10c, 4, 128);
+    put(b, 0x8010, 4, 7);
+    put(b, 0x8014, 4, 3);
+    put(b, 0x8018, 4, 1);
+    put(b, 0x801c, 4, 0x8028);
+    put(b, 0x8020, 4, 0x8034);
+    put(b, 0x8024, 4, 0x8038);
+    put(b, 0x8028, 4, 0x1000);
+    put(b, 0x802c, 4, 0x1008);
+    put(b, 0x8030, 4, 0x8040);
+    put(b, 0x8034, 4, 0x8050);
+    copy(b, 0x8040, "KERNEL32.Sleep");
+    copy(b, 0x8050, "Named");
+}
+
+fn thunks(b: MutSlice[u8], delay: bool) {
+    let p = if delay { 0x8170usize } else { 0x8100usize };
+    let dir = if delay { 0x170usize } else { 0x110usize };
+    put(b, dir, 4, p as u64);
+    put(b, dir + 4, 4, if delay { 64u64 } else { 40u64 });
+    if delay {
+        put(b, p, 4, 1);
+        put(b, p + 4, 4, 0x8140);
+        put(b, p + 12, 4, 0x81c0);
+        put(b, p + 16, 4, 0x8150);
+    } else {
+        put(b, p, 4, 0x8150);
+        put(b, p + 12, 4, 0x8140);
+        put(b, p + 16, 4, 0x81c0);
+    }
+    copy(b, 0x8140, "X.dll");
+    put(b, 0x8150, 8, 0x81e0);
+    put(b, 0x8158, 8, 0x8000000000000008);
+    copy(b, 0x81e2, "Named");
+}
+
+@test
+fn header_limits() can(Alloc, Panic) {
+    var v = image();
+    defer (move v).dispose();
+    let b = v.as_mut_slice();
+    for i in 0usize..512usize {
+        if let Ok(p) = parse(b[..i]) { panic("short header"); }
+    }
+    put(b, 0x98, 2, 0x10b);
+    if let Err(e) = parse(b[..]) { assert_eq(e, UNSUP); } else { panic("magic"); }
+    put(b, 0x98, 2, 0x20b);
+    put(b, 0xb8, 4, 3);
+    if let Err(e) = parse(b[..]) { assert_eq(e, INVALID); } else { panic("alignment"); }
+    put(b, 0xb8, 4, 4096);
+    put(b, 0x108, 4, 0xffffffff);
+    put(b, 0x10c, 4, 1);
+    if let Err(e) = parse(b[..]) { assert_eq(e, BOUNDS); } else { panic("size"); }
+}
+
+@test
+fn builtins() can(Alloc, Panic) {
+    let v = image();
+    defer (move v).dispose();
+    let b = v.as_slice();
+    let pe = try parse(b) else |e| panic("headers");
+    assert_eq(pe.section(b, 0).access, 2usize);
+    assert_eq(pe.section(b, 1).access, 1usize);
+    for i in 0usize..3584usize {
+        let p = 4096 + 8 * i;
+        assert_eq(w(b, p), 0x25ffusize);
+        assert_eq(p + 6 + d(b, p + 2), 32768 + 8 * i);
+        assert_eq(q(b, 32768 + 8 * i), 0u64);
+    }
+    assert_eq(translated(0x7fff00020000, 0x7fff00010000, 0x100000), 0x110000u64);
+}
+
+@test
+fn aliases_and_holes() can(Alloc, Panic) {
+    var v = image();
+    defer (move v).dispose();
+    let b = v.as_mut_slice();
+    symbols(b);
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    let p = try dir.scan(b[..]) else |e| panic("table");
+    assert_eq(dir.entries.len(), 3usize);
+    assert(dir.entries.as_slice()[2].forward);
+    assert(find_rva(b[..], p.directory(b[..], 0), "Named", usize.MAX) == Ok(4096usize));
+    put(b, 0x8028, 4, 0);
+    if let Err(e) = parse(b[..]) { assert_eq(e, INVALID); } else { panic("named hole"); }
+    put(b, 0x8028, 4, 4096);
+    put(b, 0x8038, 2, 3);
+    if let Err(e) = parse(b[..]) { assert_eq(e, INVALID); } else { panic("ordinal"); }
+}
+
+@test
+fn atomic_fixup() can(Panic) {
+    var a = [0u8; 64];
+    let b = a.as_mut_slice();
+    let dir = WpeRange { at: 0, size: 12 };
+    put(b, 4, 4, 12);
+    put(b, 8, 2, 0xa020);
+    put(b, 10, 2, 0xf030);
+    put(b, 32, 8, 1);
+    assert(relocate(b, dir, 10) == Err(UNSUP));
+    assert_eq(q(b[..], 32), 1u64);
+    put(b, 10, 2, 0x3008);
+    assert(relocate(b, dir, 10) == Err(INVALID));
+    put(b, 10, 2, 0x3030);
+    assert(relocate(b, dir, u64.MAX) == Ok(2usize));
+    assert_eq(q(b[..], 32), 0u64);
+    assert_eq(d(b[..], 48), 0xffffffffusize);
+}
+
+@test
+fn delayed_and_normal() can(Alloc, Panic) {
+    var v = image();
+    defer (move v).dispose();
+    let b = v.as_mut_slice();
+    thunks(b, false);
+    thunks(b, true);
+    let p = try parse(b[..]) else |e| panic("parse");
+    var data = [0u8; 16];
+    put(data.as_mut_slice(), 0, 8, 101);
+    put(data.as_mut_slice(), 8, 8, 102);
+    for i in 0usize..2usize {
+        let r = p.directory(b[..], if i == 0 { 1usize } else { 13usize });
+        put(b, 0x81c0, 8, 99);
+        assert(patch(p, b, r, i != 0, false, data[..8]) == Err(MISSING));
+        assert_eq(q(b[..], 0x81c0), 99u64);
+        assert(patch(p, b, r, i != 0, false, data[..]) == Ok(2usize));
+        assert_eq(q(b[..], 0x81c8), 102u64);
+    }
+    put(b, 0x8170, 4, 0);
+    assert(patch(p, b, p.directory(b[..], 13), true, false, data[..]) == Err(UNSUP));
+}
+
+@test
+fn bound_records() can(Panic) {
+    var a = [0u8; 40];
+    let b = a.as_mut_slice();
+    put(b, 0, 4, 123);
+    put(b, 4, 2, 24);
+    put(b, 6, 2, 1);
+    put(b, 12, 2, 30);
+    copy(b, 24, "a.dll");
+    copy(b, 30, "b.dll");
+    let child = try bound(b[..], 1) else |e| panic("bound");
+    assert_eq(child.parent, 0usize);
+    assert_eq(child.name, 30usize);
+    if let Ok(v) = bound(b[..16], 1) { panic("missing name"); }
+}
+
+@test
+fn numeric_resources() can(Alloc, Panic) {
+    var v = image();
+    defer (move v).dispose();
+    let b = v.as_mut_slice();
+    put(b, 0x118, 4, 0x8000);
+    put(b, 0x11c, 4, 88);
+    for i in 0usize..3usize {
+        let p = 0x8000 + i * 24;
+        put(b, p + 14, 2, 1);
+        put(b, p + 16, 4, if i == 0 { 16u64 } else { 1u64 });
+        put(b, p + 20, 4, if i == 2 { 72u64 } else { 0x80000018u64 + 24 * (i as u64) });
+    }
+    put(b, 0x8048, 4, 0x8100);
+    put(b, 0x804c, 4, 5);
+    let p = try parse(b[..]) else |e| panic("image");
+    let r = try p.resource(b[..], 16, 1) else |e| panic("resource");
+    assert_eq(r.at, 0x8100usize);
+    put(b, 0x804c, 4, 65535);
+    if let Ok(bad) = p.resource(b[..], 16, 1) { panic("leaf"); }
+}
+
+@test
+fn prolog_and_rollback() can(Alloc, Panic) {
+    let b = [1u8, 8u8, 4u8, 0u8, 8u8, 17u8, 0u8, 1u8, 0u8, 0u8, 1u8, 48u8];
+    let f = WpeFunction { begin: 0, end: 32, info: 0 };
+    var ctx = [0u8; 1232];
+    var slots = [0u8; 256];
+    var stack = [0u8; 16];
+    put(ctx.as_mut_slice(), 248, 8, 1);
+    put(ctx.as_mut_slice(), 152, 8, 256);
+    put(stack.as_mut_slice(), 0, 8, 86);
+    put(stack.as_mut_slice(), 8, 8, 88);
+    if let Ok(s) = unwind(b[..], 0, f, ctx.as_mut_slice(), 256, stack[..8], slots.as_mut_slice()) { panic("short stack"); }
+    assert_eq(q(ctx[..], 152), 256u64);
+    assert_eq(q(ctx[..], 144), 0u64);
+    let step = try unwind(b[..], 0, f, ctx.as_mut_slice(), 256, stack[..], slots.as_mut_slice()) else |e| panic("unwind");
+    assert_eq(step.ip, 88u64);
+    assert_eq(step.prolog, 1usize);
+    assert_eq(q(ctx[..], 144), 86u64);
+    assert_eq(q(slots[..], 152), 256u64);
+}
+
+@test
+fn chained_cycle() can(Alloc, Panic) {
+    var b = [0u8; 48];
+    b[0] = 33;
+    b[12] = 16;
+    b[16] = 33;
+    var ctx = [0u8; 1232];
+    var saved = [0u8; 256];
+    let f = WpeFunction { begin: 0, end: 32, info: 0 };
+    if let Err(e) = unwind(b[..], 0, f, ctx.as_mut_slice(), 0, "", saved.as_mut_slice()) { assert_eq(e, INVALID); } else { panic("cycle"); }
+    b[16] = 26;
+    b[20] = 44;
+    b[24] = 1;
+    let u = try unwind_info(b[..], 16) else |e| panic("scope");
+    assert_eq(u.scopes, 1usize);
+    assert_eq(u.handler, 44usize);
+    let step = try unwind(b[..], 0, f, ctx.as_mut_slice(), 0, b[..], saved.as_mut_slice()) else |e| panic("chain");
+    assert_eq(step.flags, 3usize);
+}
+
+@test
+fn leaf_and_parent() can(Alloc, Panic) {
+    var frames = [0u8; 2464];
+    put(frames.as_mut_slice(), 152, 8, 0x9000);
+    put(frames.as_mut_slice(), 1384, 8, 0x8000);
+    var idx = 0usize;
+    assert_eq(wpe_parent(input(frames[..]), 0x7000, 0x1000, 0xa000, inout idx), 0u32);
+    assert_eq(idx, 1usize);
+    assert_eq(wpe_parent(input(frames[..]), 0x8000, 0x1000, 0xa000, inout idx), 0u32);
+    assert_eq(idx, 0usize);
+    let stack = [2u8; 8];
+    assert(walk("abcd", 0, "", frames.as_mut_slice(), 0x9000, stack[..]) == Ok(()));
+    assert_eq(q(frames[..], 152), 0x9008u64);
+}
+
+@test
+fn versions() can(Alloc, Panic) {
+    var b = Vec::[u8].new();
+    defer (move b).dispose();
+    assert(build(inout b, "hello.dll") == Ok(()));
+    let root = try query(b.as_slice(), "") else |e| panic("root");
+    assert_eq(root.size, 52usize);
+    let v = try query(b.as_slice(), "\\StringFileInfo\\040904B0\\OriginalFilename") else |e| panic("name");
+    assert(v.text);
+    assert_eq(v.size, 20usize);
+    for i in 0usize..b.len() {
+        if let Ok(v) = query(b.as_slice()[..i], "") { panic("truncation"); }
+    }
+    var wanted = [0u8; 32];
+    put(wanted.as_mut_slice(), 4, 4, 6);
+    assert(verify(wanted[..], 3, 27) == Ok(true));
+    assert(verify(wanted[..], 64, 2u64 << 18) == Err(87u32));
+}
+
+@test
+fn attributes_rollback() can(Panic) {
+    var a = [0u8; 64];
+    var out = output(a.as_mut_slice());
+    assert_eq(wpe_attributes(inout out, 2), 0u32);
+    assert(update(a.as_mut_slice(), 0x2000e, 4, 1, 0) == Ok(()));
+    assert(update(a.as_mut_slice(), 0x2000e, 4, 0, 0) == Err(183u32));
+    assert(update(a.as_mut_slice(), 0x20007, 16, 0, 1) == Err(50u32));
+    assert_eq(d(a[..], 8), 2usize);
+    assert(update(a.as_mut_slice(), 0x2000d, 16, 65536, 0) == Ok(()));
+    assert(update(a.as_mut_slice(), 0x20002, 8, 65536, 0) == Err(87u32));
+    a[0] = 0;
+    assert(validate(a[..]) == Err(87u32));
+}
+
+@test
+fn process_layout() can(Panic) {
+    var a = [0u8; 8192];
+    let b = a.as_mut_slice();
+    teb(b, 1, 2, 3, 4, 5, 6);
+    assert_eq(q(b[..], 0x1478), 4u64);
+    assert_eq(d(b[..], 0x1880), 0xffffffffusize);
+    assert_eq(apartment(b, 1), 0u32);
+    assert_eq(apartment(b, 1), 1u32);
+    assert_eq(apartment(b, 0), 0x80010106u32);
+    assert_eq(apartment(b, 2), 0u32);
+    assert_eq(apartment(b, 2), 0u32);
+    assert_eq(apartment(b, 3), u32.MAX);
+    assert_eq(awareness(-5), 0i32);
+    peb(b, 123, 8);
+    assert_eq(q(b[..], 16), 123u64);
+    assert_eq(q(b[..], 0x430), 4098u64);
+}
+
+@test
+fn buffer_bounds() can(Alloc, Panic) {
+    var a = [0xaau8; 39];
+    var out = output(a.as_mut_slice());
+    assert_eq(wpe_teb(inout out, 1, 2, 3, 4, 5, 6), BOUNDS);
+    assert_eq(out.len, 8192usize);
+    assert_eq(wpe_builtin(inout out, 0), BOUNDS);
+    assert_eq(wpe_version(input("x"), inout out), BOUNDS);
+    for i in 0usize..a.len() { assert_eq(a[i], 0xaau8); }
+    let bad = WpeIn { data: null_ptr::[u8](), len: 1 };
+    if let Ok(x) = bad.bytes() { panic("null"); }
+}
+
+@test
+fn identities() can(Panic) {
+    var k = 0usize;
+    assert(eq(api("KernelBase.dll", "GetTempPath2W", inout k), "GetTempPathW"));
+    assert(eq(api("kernel32.dll", "sleep", inout k), ""));
+    assert(eq(api("kernel32.dll", "AcquireSRWLockExclusive", inout k), "AcquireSRWLockExclusive"));
+    assert(eq(api("kernel32.dll", "WaitForSingleObject", inout k), "WaitForSingleObject"));
+    assert(eq(api("kernel32.dll", "WaitForSingleObjectEx", inout k), "WaitForSingleObjectEx"));
+    assert(eq(api("kernel32.dll", "WaitForSingleObj", inout k), ""));
+    assert(eq(identity(5, "ucrtbase", "_purecall"), "crt_abort"));
+    assert(eq(identity(5, "kernel32", "LocalSize"), "LocalSize"));
+    assert(eq(ordinal("ws2_32", 9), "htons"));
+    assert(eq(forwarded("ntdll", "RtlVirtualUnwind"), "kernel32.dll"));
+    assert_eq(module("cryptbase.dll", false), 6usize);
+    assert_eq(module("D3D11.dll", false), 0usize);
+    assert_eq(module("D3D11.dll", true), 66usize);
+    assert(eq(canonical("api-ms-win-crt-runtime-l1-1-0.dll"), "ucrtbase"));
+    var f = WpeFixed { value: 0, error: 0, winsock: false, arity: 0 };
+    assert(wpe_fixed(input("accept"), inout f));
+    assert_eq(f.error, 10050u32);
+    assert(f.winsock);
+}
+
+@test
+fn instance_retirement() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(wpe_create(71), 0u32);
+    assert_eq(wpe_create(71), 183u32);
+    assert_eq(wpe_create(72), 0u32);
+    var addr = 0u64;
+    let dll = input("Example.dll");
+    let name = input("Name");
+    assert_eq(wpe_bind(71, 8, dll, name, usize.MAX, 456), 0u32);
+    assert_eq(wpe_resolve(71, 8, 0, dll, name, usize.MAX, inout addr), 0u32);
+    assert_eq(addr, 456u64);
+    assert_eq(wpe_resolve(72, 8, 0, dll, name, usize.MAX, inout addr), 127u32);
+    assert_eq(wpe_retire(71, 8), 0u32);
+    assert_eq(wpe_resolve(71, 8, 0, dll, name, usize.MAX, inout addr), 127u32);
+    assert_eq(wpe_destroy(72), 0u32);
+    assert_eq(wpe_destroy(71), 0u32);
+    assert_eq(wpe_destroy(71), MISSING);
+}
+
+@test
+fn recursive_load() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(wpe_create(9), 0u32);
+    var addr = 0u64;
+    assert_eq(wpe_begin(9, 1, input("C:\\dir\\a"), 17, 0, inout addr), 0u32);
+    assert_eq(wpe_begin(9, 1, input("A.dll"), 17, 0, inout addr), 126u32);
+    assert_eq(wpe_begin(9, 2, input("a"), 17, 0, inout addr), 0u32);
+    assert_eq(wpe_fail(9, 1, input("a")), 126u32);
+    assert_eq(wpe_begin(9, 1, input("a"), 18, 0, inout addr), 126u32);
+    assert_eq(wpe_retire(9, 1), 0u32);
+    assert_eq(wpe_begin(9, 1, input("a"), 17, 0, inout addr), 0u32);
+    assert_eq(wpe_begin(9, 2, input("a"), 17, 0, inout addr), 126u32);
+    assert_eq(wpe_destroy(9), 0u32);
+}
+
+@test
+fn search_order() can(Alloc, Panic, LockLevel <= 1) {
+    assert_eq(wpe_create(10), 0u32);
+    var data = [0u8; 2048];
+    var out = output(data.as_mut_slice());
+    let cwd = input("C:\\work");
+    let exe = input("/app");
+    let empty = input("");
+    assert_eq(wpe_set_dir(10, 1, input("..\\set"), cwd, false), 0u32);
+    assert_eq(wpe_get_dir(10, 1, inout out), 0u32);
+    assert(eq(data[..out.len], "/set"));
+    var c = 0u64;
+    assert_eq(wpe_add_dir(10, 1, input("/older"), cwd, inout c), 0u32);
+    assert_eq(c, 256u64);
+    for i in 0usize..150usize { assert_eq(wpe_add_dir(10, 1, input("/new"), cwd, inout c), 0u32);
+    }
+    assert_eq(wpe_remove_dir(10, 2, c), MISSING);
+    assert_eq(wpe_remove_dir(10, 1, c), 0u32);
+    assert_eq(wpe_search(10, 1, input("Lib"), exe, cwd, input("/new; \"C:\\bin\""), 0, inout out), 0u32);
+    let first = try z(data[..out.len], 0) else |e| panic("first");
+    assert(eq(first, "/app/Lib"));
+    let second = try z(data[..out.len], 9) else |e| panic("second");
+    assert(eq(second, "/set/Lib"));
+    let third = try z(data[..out.len], 18) else |e| panic("third");
+    assert(eq(third, "/new/Lib"));
+    assert(slice_contains(data[..out.len], "/older/lib.dll"));
+    assert(slice_contains(data[..out.len], "/bin/Lib.dll"));
+    assert_eq(wpe_search(10, 1, input("dxgi.dll"), exe, cwd, empty, 0x800, inout out), 0u32);
+    assert(slice_starts_with(data[..out.len], "/native/win64/dlls/dxgi.dll"));
+    assert(!slice_contains(data[..out.len], "/app"));
+    assert_eq(wpe_retire(10, 1), 0u32);
+    assert_eq(wpe_get_dir(10, 1, inout out), MISSING);
+    assert_eq(wpe_destroy(10), 0u32);
+}
+
+@test
+fn loader_lifecycle() can(Alloc, Panic) {
+    var l = Loader.new(1);
+    defer (move l).dispose();
+    var file = image();
+    defer (move file).dispose();
+    symbols(file.as_mut_slice());
+    put(file.as_mut_slice(), 0xa8, 4, 0x1000);
+    var mapped = image();
+    defer (move mapped).dispose();
+    var out = output(mapped.as_mut_slice());
+    var addr = 0u64;
+    assert(l.bind(1, "kernel32.dll", "Sleep", usize.MAX, 678) == Ok(()));
+    assert(l.begin(1, "A.dll", 10, 0, inout addr) == Ok(()));
+    assert(l.stage(1, "a.dll", "/a.dll", file.as_slice(), 65536, 10, false, 0, inout out) == Ok(()));
+    assert(l.resolve(1, 11, "a", "Named", usize.MAX, 0) == Err(MISSING));
+    assert(l.resolve(1, 10, "a", "Named", usize.MAX, 0) == Ok(0x11000u64));
+    assert(l.resolve(1, 10, "a", "", 8, 0) == Ok(0x11008u64));
+    assert(l.resolve(1, 10, "a", "", 9, 0) == Ok(678u64));
+    assert(l.complete(1, 65536, 11, true) == Err(87u32));
+    assert(l.complete(1, 65536, 10, false) == Err(1114u32));
+    assert_eq(l.modules.len(), 0usize);
+    assert(l.begin(1, "A", 10, 0, inout addr) == Ok(()));
+    assert(l.stage(1, "A", "/a.dll", file.as_slice(), 65536, 10, false, 0, inout out) == Ok(()));
+    assert(l.complete(1, 65536, 10, true) == Ok(()));
+    assert(l.begin(1, "a", 11, 0, inout addr) == Ok(()));
+    assert_eq(addr, 65536u64);
+    var pending = false;
+    assert(l.release(1, addr, false, inout pending) == Ok(()));
+    assert(!pending);
+    assert(l.release(1, addr, false, inout pending) == Ok(()));
+    assert(pending);
+    assert(l.release(1, addr, true, inout pending) == Ok(()));
+    assert(l.modules.is_empty());
+}
+
+@test
+fn deferred_tls() can(Alloc, Panic) {
+    var l = Loader.new(2);
+    defer (move l).dispose();
+    var file = image();
+    defer (move file).dispose();
+    let b = file.as_mut_slice();
+    put(b, 0x150, 4, 0x8000);
+    put(b, 0x154, 4, 40);
+    put(b, 0x8000, 8, 0x18040);
+    put(b, 0x8008, 8, 0x18044);
+    put(b, 0x8010, 8, 0x18048);
+    put(b, 0x8018, 8, 0x18050);
+    put(b, 0x8020, 4, 20);
+    copy(b, 0x8040, "init");
+    put(b, 0x8050, 8, 0x18000);
+    var mapped = image();
+    defer (move mapped).dispose();
+    var out = output(mapped.as_mut_slice());
+    assert(l.stage(1, "x", "x", b[..], 65536, 0, false, 0, inout out) == Err(INVALID));
+    assert(l.modules.is_empty());
+    put(b, 0x8050, 8, 0x11000);
+    assert(l.stage(1, "x", "x", b[..], 65536, 0, false, 0, inout out) == Ok(()));
+    assert_eq(d(mapped.as_slice(), 0x8048), 1usize);
+    assert(!l.modules.at[0].meta.attached);
+    var a = [0xaau8; 32];
+    var dest = output(a.as_mut_slice());
+    assert(l.modules.at[0].block(inout dest) == Ok(()));
+    assert_eq(dest.len, 24usize);
+    assert(eq(a[..4], "init"));
+    assert_eq(a[23], 0u8);
+    assert_eq(a[24], 0xaau8);
+    assert(l.complete(1, 65536, 6, true) == Ok(()));
+    assert(l.stage(2, "app.exe", "app.exe", b[..], 65536, 0, true, 0, inout out) == Ok(()));
+    assert_eq(d(mapped.as_slice(), 0x8048), 0usize);
+}
+
+@test
+fn gate_reuse() can(Alloc, Panic) {
+    var l = Loader.new(1);
+    defer (move l).dispose();
+    var b = image();
+    defer (move b).dispose();
+    var out = output(b.as_mut_slice());
+    assert(l.gate(65536, 87, inout out) == Ok(0x11000u64));
+    assert(l.gate(65536, 87, inout out) == Ok(0x11000u64));
+    assert(l.gate(65536, 88, inout out) == Ok(0x11008u64));
+    assert_eq(q(b.as_slice(), 32776), 88u64);
+}
+
+@test
+fn oom_preserves_owner() can(Alloc, Panic) {
+    var l = Loader.new(1);
+    defer (move l).dispose();
+    var addr = 0u64;
+    assert(l.begin(1, "stage", 1, 0, inout addr) == Ok(()));
+    if let Ok(v) = l.modules.reserve(usize.MAX) { panic("oversize"); }
+    assert_eq(l.modules.len(), 1usize);
+    assert_eq(l.modules.at[0].meta.state, LOADING);
+    l.retire(1);
+    assert(l.modules.is_empty());
+}
+
+@test
+fn bound_validation() can(Alloc, Panic) {
+    var l = Loader.new(1);
+    defer (move l).dispose();
+    var file = image();
+    defer (move file).dispose();
+    symbols(file.as_mut_slice());
+    var mapped = image();
+    defer (move mapped).dispose();
+    var out = output(mapped.as_mut_slice());
+    assert(l.stage(1, "a.dll", "a", file.as_slice(), 65536, 0, false, 0, inout out) == Ok(()));
+    var table = [0u8; 32];
+    let t = table.as_mut_slice();
+    put(t, 4, 2, 16);
+    copy(t, 16, "A.dll");
+    assert(l.bound_target(1, 0, t[..], 0, 0x11000) == Ok(0x11000u64));
+    assert(l.bound_target(1, 0, t[..], 0, 0x11001) == Err(MISSING));
+    put(t, 0, 4, 1);
+    assert(l.bound_target(1, 0, t[..], 0, 0x11000) == Err(MISSING));
+}
+
+@test
+fn dependency_plan() can(Alloc, Panic) {
+    var file = image();
+    defer (move file).dispose();
+    thunks(file.as_mut_slice(), false);
+    var tmp = [0u8; 16];
+    var out = output(tmp.as_mut_slice());
+    let b = input(file.as_slice());
+    assert_eq(wpe_preload(b, 0, false, inout out), 0u32);
+    assert_eq(out.len, 6usize);
+    assert(eq(tmp[..5], "X.dll"));
+    assert_eq(wpe_preload(b, 2, false, inout out), 0u32);
+    assert_eq(out.len, 0usize);
+    var align = 0usize;
+    assert_eq(wpe_protections(b, 65536, inout out, inout align), 0u32);
+    assert_eq(align, 65536usize);
+    assert_eq(tmp[0], 0u8);
+    assert_eq(tmp[1], 2u8);
+    assert_eq(tmp[8], 1u8);
+}
+
+@test
+fn scopes_and_cleanup() can(Panic) {
+    var data = [0u8; 48];
+    let b = data.as_mut_slice();
+    b[0] = 9;
+    put(b, 4, 4, 9);
+    put(b, 8, 4, 2);
+    for i in 0usize..2usize {
+        let p = 12 + i * 16;
+        put(b, p, 4, 20);
+        put(b, p + 4, 4, 30);
+        put(b, p + 8, 4, 40 + i as u64);
+    }
+    put(b, 24, 4, 90);
+    var cursor = 0usize;
+    let scope = try next_scope(b[..], 0, 25, 0, false, inout cursor) else |e| panic("filter");
+    assert_eq(scope.jump, 90usize);
+    let cleanup = try next_scope(b[..], 0, 25, 0, true, inout cursor) else |e| panic("cleanup");
+    assert_eq(cleanup.handler, 41usize);
+    cursor = 0;
+    if let Ok(s) = next_scope(b[..], 0, 25, 26, true, inout cursor) { panic("inside"); }
+}
+
+@test
+fn fields_and_arguments() can(Alloc, Panic) {
+    var buf = [0u8; 64];
+    var out = output(buf.as_mut_slice());
+    var addr = 0u64;
+    assert_eq(wpe_slot(0x10000, 0x30000, 0, 64, inout addr), 0u32);
+    assert_eq(addr, 0x30000u64);
+    assert_eq(wpe_slot(0x10000, 0x30000, 2, 127, inout addr), 0u32);
+    assert_eq(addr, 0x11f98u64);
+    assert_eq(wpe_slot(0x10000, 0x30000, 2, 128, inout addr), 87u32);
+    assert_eq(wpe_ldr(inout out, 4096, input("")), 0u32);
+    assert_eq(q(buf[..], 56), 4144u64);
+    var args = [97u8, 0u8, 98u8, 32u8, 99u8, 92u8, 0u8];
+    assert_eq(wpe_command_line(input(args[..]), inout out), 0u32);
+    assert(eq(buf[..out.len], "a \"b c\\\\\""));
+}
+
+@test
+fn scoped_dependency() can(Alloc, Panic, LockLevel <= 1) {
+    var file = image();
+    defer (move file).dispose();
+    var mapped = image();
+    defer (move mapped).dispose();
+    var out = output(mapped.as_mut_slice());
+    var addr = 0u64;
+    let name = input("Ö.dll");
+    let path = input("/other/Ö.dll");
+    let exe = input("/app");
+    assert_eq(wpe_create(93), 0u32);
+    assert_eq(wpe_begin(93, 1, name, 77, 0, inout addr), 0u32);
+    assert_eq(wpe_begin(93, 1, name, 77, 0, inout addr), 126u32);
+    assert_eq(wpe_scope(93, 1, name, path, exe), 0u32);
+    assert_eq(wpe_stage(93, 1, name, path, input(file.as_slice()), 65536, 77, false, 0, inout out), 0u32);
+    var small = [0u8; 1024];
+    var paths = output(small.as_mut_slice());
+    assert_eq(wpe_search(93, 1, input("b.dll"), exe, exe, input(""), 0, inout paths), 0u32);
+    assert(slice_contains(small[..paths.len], "/other/b.dll"));
+    assert_eq(wpe_search(93, 1, input("b.dll"), exe, exe, input(""), 0x100, inout paths), 0u32);
+    assert_eq(paths.len, 13usize);
+    assert(eq(small[..12], "/other/b.dll"));
+    assert_eq(wpe_complete(93, 1, 65536, 77, true), 0u32);
+    assert_eq(wpe_search(93, 1, input("b.dll"), exe, exe, input(""), 0, inout paths), 0u32);
+    assert(!slice_contains(small[..paths.len], "/other/b.dll"));
+    assert_eq(wpe_destroy(93), 0u32);
+}
+
+@test
+fn prebound_iat() can(Alloc, Panic) {
+    var l = Loader.new(4);
+    defer (move l).dispose();
+    var dep = image();
+    defer (move dep).dispose();
+    symbols(dep.as_mut_slice());
+    put(dep.as_mut_slice(), 0x88, 4, 0x4433);
+    var dst = image();
+    defer (move dst).dispose();
+    var out = output(dst.as_mut_slice());
+    assert(l.stage(1, "X.dll", "X.dll", dep.as_slice(), 65536, 0, false, 0, inout out) == Ok(()));
+    var app = image();
+    defer (move app).dispose();
+    let b = app.as_mut_slice();
+    thunks(b, false);
+    put(b, 0xb0, 8, 131072);
+    put(b, 0x8100, 4, 0);
+    put(b, 0x8104, 4, 0xffffffff);
+    put(b, 0x81c0, 8, 0x11000);
+    put(b, 0x160, 4, 0x8200);
+    put(b, 0x164, 4, 32);
+    put(b, 0x8204, 2, 16);
+    copy(b, 0x8210, "X.dll");
+    put(b, 0x8200, 4, 0x4444);
+    assert(l.stage(1, "app.exe", "app.exe", b[..], 131072, 0, true, 0, inout out) == Err(MISSING));
+    put(b, 0x8200, 4, 0x4433);
+    assert(l.stage(1, "app.exe", "app.exe", b[..], 131072, 0, true, 0, inout out) == Ok(()));
+    assert_eq(q(dst.as_slice(), 0x81c0), 0x11000u64);
+}
+
+@test
+fn worker_order() can(Alloc, Panic) {
+    var l = Loader.new(1);
+    defer (move l).dispose();
+    var v = image();
+    defer (move v).dispose();
+    var dst = image();
+    defer (move dst).dispose();
+    var out = output(dst.as_mut_slice());
+    let b = v.as_mut_slice();
+    put(b, 0x150, 4, 0x8000);
+    put(b, 0x154, 4, 40);
+    for n in 1usize..3usize {
+        let addr = (n as u64) * 65536;
+        put(b, 0xb0, 8, addr);
+        put(b, 0x8010, 8, addr + 0x8048);
+        put(b, 0x8018, 8, addr + 0x8050);
+        put(b, 0x8050, 8, addr + 0x1000);
+        put(b, 0x8058, 8, addr + 0x1008);
+        assert(l.stage(2, if n == 1 { "a" } else { "b" }, "", b[..], addr, 0, false, 0, inout out) == Ok(()));
+    }
+    var base = 0u64;
+    assert(l.worker_callback(2, 2, 0, inout base) == Ok(0x11000u64));
+    assert_eq(base, 65536u64);
+    assert(l.worker_callback(2, 3, 0, inout base) == Ok(0x21008u64));
+    assert_eq(base, 131072u64);
+    assert(l.worker_callback(2, 0, 3, inout base) == Ok(0x11000u64));
+    assert(l.worker_callback(2, 2, 4, inout base) == Err(MISSING));
+}
+
+@test
+fn linked_thunks() can(Alloc, Panic) {
+    var l = Loader.new(11);
+    defer (move l).dispose();
+    var file = image();
+    defer (move file).dispose();
+    var dst = image();
+    defer (move dst).dispose();
+    var out = output(dst.as_mut_slice());
+    let b = file.as_mut_slice();
+    thunks(b, false);
+    thunks(b, true);
+    assert(l.bind(42, "x.dll", "Named", usize.MAX, 301) == Ok(()));
+    assert(l.stage(42, "app", "app", b[..], 65536, 0, true, 0, inout out) == Err(MISSING));
+    assert_eq(q(dst.as_slice(), 0x81c0), 0u64);
+    assert(l.bind(42, "x.dll", "", 8, 302) == Ok(()));
+    assert(l.stage(42, "app", "app", b[..], 65536, 0, true, 0, inout out) == Ok(()));
+    assert_eq(q(dst.as_slice(), 0x81c0), 301u64);
+    assert_eq(q(dst.as_slice(), 0x81c8), 302u64);
+    assert(l.bind(42, "x.dll", "Named", usize.MAX, 303) == Ok(()));
+    let p = try parse(b[..]) else |e| panic("parse");
+    assert(l.link(42, 0, p, dst.as_mut_slice(), p.directory(b[..], 13), p.directory(b[..], 11), true, false) == Ok(()));
+    assert_eq(q(dst.as_slice(), 0x81c0), 303u64);
+}
+
+@test
+fn overlapping_map() can(Alloc, Panic) {
+    var file = image();
+    defer (move file).dispose();
+    let raw = input(file.as_slice());
+    var out = output(file.as_mut_slice());
+    var entry = 0u64;
+    assert_eq(wpe_prepare(raw, 65536, 0, input(""), inout out, inout entry), INVALID);
+    assert_eq(w(file.as_slice(), 0), 0x5a4dusize);
+}
+
+@test
+fn builtin_proc() can(Alloc, Panic, LockLevel <= 1) {
+    var addr = 0u64;
+    assert_eq(wpe_create(34), 0u32);
+    assert_eq(wpe_bind(34, 2, input("kernel32.dll"), input("RtlVirtualUnwind"), usize.MAX, 456), 0u32);
+    assert_eq(wpe_proc(34, 2, 0, 0x7fff00020000, input("RtlVirtualUnwind"), usize.MAX, inout addr), 0u32);
+    assert_eq(addr, 456u64);
+    assert_eq(wpe_proc(34, 3, 0, 0x7fff00020000, input("RtlVirtualUnwind"), usize.MAX, inout addr), 127u32);
+    assert_eq(wpe_destroy(34), 0u32);
+}
+
+@test
+fn exception_dispatch() can(Panic) {
+    var raw = [0u8; 152];
+    var ptrs = [0u8; 16];
+    var record = output(raw.as_mut_slice());
+    var pair = output(ptrs.as_mut_slice());
+    assert_eq(wpe_exception(inout record, inout pair, 0x2000, 0x3000, 0xc0000005, 0, 0x1234, input("12345678")), 0u32);
+    assert_eq(q(ptrs[..], 8), 0x3000u64);
+    assert_eq(d(raw[..], 24), 1usize);
+    assert_eq(q(raw[..], 16), 0x1234u64);
+    var dc = WpeDispatch { pc: 0x1234, base: 0x1000, function_entry: 0, frame: 0, target: 0, context: 0x3000, handler: 0, data: 0, history: 0, scope: 1, fill: 0 };
+    var step = WpeStep { ip: 123, frame: 0x2100, flags: 3, prolog: 0, handler: 0x500, data: 0x450 };
+    assert_eq(wpe_dispatch(inout dc, step, 1), 0u32);
+    assert_eq(dc.handler, 0x1500u64);
+    assert_eq(dc.data, 0x1450u64);
+    assert_eq(dc.frame, 0x2100u64);
+    var flags = 0u32;
+    assert_eq(wpe_disposition(dc, 0, inout flags), 1u32);
+    flags = 1;
+    assert_eq(wpe_disposition(dc, 0, inout flags), 0u32);
+    assert_eq(wpe_disposition(dc, 3, inout flags), 2u32);
+    flags = 2;
+    assert_eq(wpe_disposition(dc, 3, inout flags), 3u32);
+    assert_eq(flags, 66u32);
+    step.prolog = 1;
+    assert_eq(wpe_dispatch(inout dc, step, 2), 0u32);
+    assert_eq(dc.handler, 0u64);
+}
+
+@test
+fn large_scope_table() can(Panic) {
+    var data = [0u8; 4124];
+    let b = data.as_mut_slice();
+    b[0] = 9;
+    put(b, 8, 4, 257);
+    put(b, 4112, 4, 100);
+    put(b, 4116, 4, 12);
+    put(b, 4120, 4, 30);
+    var cursor = 0usize;
+    let item = try next_scope(b[..], 0, 50, 0, false, inout cursor) else |e| panic("entry");
+    assert_eq(item.jump, 30usize);
+    assert_eq(cursor, 257usize);
+}
+
+@test
+fn mapped_without_headers() can(Alloc, Panic) {
+    var v = image();
+    defer (move v).dispose();
+    let b = v.as_mut_slice();
+    thunks(b, false);
+    put(b, 0, 2, 0);
+    let dir = WpeRange { at: 0x8100, size: 40 };
+    var addresses = [0u8; 16];
+    put(addresses.as_mut_slice(), 0, 8, 41);
+    put(addresses.as_mut_slice(), 8, 8, 42);
+    var count = 0usize;
+    assert_eq(wpe_patch_mapped(b, dir, addresses[..8], inout count), MISSING);
+    assert_eq(q(b[..], 0x81c0), 0u64);
+    assert_eq(wpe_patch_mapped(b, dir, addresses[..], inout count), 0u32);
+    assert_eq(count, 2usize);
+    assert_eq(q(b[..], 0x81c0), 41u64);
+    assert_eq(q(b[..], 0x81c8), 42u64);
+}
+
+@test
+fn sparse_reads_commit_together() can(Alloc, Panic) {
+    let b = [1u8, 8u8, 4u8, 0u8, 8u8, 17u8, 0u8, 0u8, 0u8, 1u8, 1u8, 48u8];
+    let f = WpeFunction { begin: 0, end: 32, info: 0 };
+    var ctx = [0u8; 1232];
+    var slots = [0u8; 256];
+    var words = [0u8; 16];
+    put(ctx.as_mut_slice(), 248, 8, 9);
+    put(ctx.as_mut_slice(), 152, 8, 256);
+    put(words.as_mut_slice(), 0, 8, 86);
+    put(words.as_mut_slice(), 8, 8, 88);
+    var step = WpeStep { ip: 0, frame: 0, flags: 0, prolog: 0, handler: 0, data: 0 };
+    var addr = 0u64;
+    for i in 0usize..2usize {
+        assert_eq(wpe_unwind_sparse(b[..], 0, f, ctx.as_mut_slice(), words[..i * 8], slots.as_mut_slice(), inout step, inout addr), 6u32);
+        assert_eq(addr, 0x1000100u64 + (i as u64) * 8);
+        assert_eq(q(ctx[..], 152), 256u64);
+        assert_eq(q(ctx[..], 144), 0u64);
+    }
+    assert_eq(wpe_unwind_sparse(b[..], 0, f, ctx.as_mut_slice(), words[..], slots.as_mut_slice(), inout step, inout addr), 0u32);
+    assert_eq(step.ip, 88u64);
+    assert_eq(q(ctx[..], 144), 86u64);
+}
+
+@test
+fn private_cpu_and_static_dependencies() can(Panic) {
+    assert_eq(wpe_private_mask(0, 0, 0, false), 1u64);
+    assert_eq(wpe_private_mask(63, 63, 0, false), 0x8000000000000000u64);
+    assert_eq(wpe_private_mask(2, 2, 4, false), 4u64);
+    assert_eq(wpe_private_mask(2, 2, 5, false), u64.MAX);
+    assert_eq(wpe_private_mask(2, 2, 4, true), u64.MAX);
+    assert_eq(wpe_private_mask(2, 4, 0, false), u64.MAX);
+    assert_eq(wpe_private_mask(64, 64, 0, false), u64.MAX);
+    var crt = false;
+    assert_eq(wpe_preload_kind("api-ms-win-crt-heap-l1-1-0.dll", false, inout crt), 2u32);
+    assert_eq(wpe_preload_kind("API-MS-WIN-CRT-stdio-l1-1-0.DLL", false, inout crt), 0u32);
+    assert_eq(wpe_preload_kind("ucrtbase.dll", false, inout crt), 0u32);
+    assert_eq(wpe_preload_kind("library.dll", false, inout crt), 1u32);
+    assert_eq(wpe_preload_kind("kernel32.dll", false, inout crt), 0u32);
+}
+
+@test
+fn image_slots_follow_recent_use() can(Panic) {
+    var slots = [WpeSlot { ..default }; 2];
+    let a = wpe_cache_slot("a", 16, slots.as_mut_slice());
+    let b = wpe_cache_slot("b", 16, slots.as_mut_slice());
+    assert(a != b);
+    assert_eq(wpe_cache_slot("a", 16, slots.as_mut_slice()), a);
+    assert_eq(wpe_cache_slot("c", 16, slots.as_mut_slice()), b);
+    assert_eq(wpe_cache_slot("a", 8388609, slots.as_mut_slice()), usize.MAX);
+}

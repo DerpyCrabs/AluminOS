@@ -48,6 +48,7 @@ pub struct Active {
     owned_ranges: owned_ranges::Arena<128>,
     huge_owned_ranges: owned_ranges::Arena<128>,
     tainted_4k_ranges: owned_ranges::Arena<128>,
+    sparse_ranges: owned_ranges::Arena<16>,
     low_owned_ranges: owned_ranges::Arena<16>,
     deferred_retire: alloc::vec::Vec<owned::OwnedReservation>,
     deferred_retire_pages: u64,
@@ -71,6 +72,7 @@ impl Active {
         self.owned_ranges.enable_memory_backed()?;
         self.huge_owned_ranges.enable_memory_backed()?;
         self.tainted_4k_ranges.enable_memory_backed()?;
+        self.sparse_ranges.enable_memory_backed()?;
         self.low_owned_ranges.enable_memory_backed()?;
         self.deferred_retire.try_reserve(320).map_err(|_| "deferred retire capacity")?;
         Ok(())
@@ -721,6 +723,7 @@ pub unsafe fn takeover(
         owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::HUGE_WINDOW_START),
         huge_owned_ranges: owned_ranges::Arena::new(owned::HUGE_WINDOW_START, owned::WINDOW_END),
         tainted_4k_ranges: owned_ranges::Arena::new_holes_only(owned::HUGE_WINDOW_START, owned::WINDOW_END),
+        sparse_ranges: owned_ranges::Arena::new_holes_only(owned::HUGE_WINDOW_START, owned::WINDOW_END),
         low_owned_ranges: owned_ranges::Arena::new(owned::LOW_WINDOW_START, owned::LOW_WINDOW_END),
         deferred_retire: alloc::vec::Vec::new(),
         deferred_retire_pages: 0,

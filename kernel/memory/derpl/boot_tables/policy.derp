@@ -1,0 +1,161 @@
+import types.{ BtSpan, BtMapping, BtWindow, BtExtent, BtWrite, BtReply, BtManifestRegion, OK, GEOMETRY, BOUND, COVERAGE, DEVICE_ALIAS, WC_ALIAS,
+    DMA_BOOT_ONLY, FRAMEBUFFER, WINDOW, EXCLUDED, KIND, MISMATCH, DESCRIPTOR, ALLOCATION, CAPACITY, NORMAL, DEVICE, DEVICE_WC, DMA_WC, BOOT_FB, RW,
+    OWNED_WRITES, EXTENSION_WRITES, overlaps, valid, span, success, fail };
+import manifest.{ geometry };
+
+fn budget(m: BtMapping, bound: usize) -> bool
+ensures(result == (bound > 0usize && bound <= OWNED_WRITES && m.permissions == RW && (m.pages <= (bound as u64) ||
+    (bound >= 4usize && m.kind == NORMAL && m.pages == 512u64 && m.virtual_start % 2097152u64 == 0u64 && m.physical_start % 2097152u64 == 0u64)))) {
+    let block = m.kind == NORMAL && m.pages == 512u64 && m.virtual_start % 2097152u64 == 0u64 && m.physical_start % 2097152u64 == 0u64;
+    return bound != 0usize && bound <= OWNED_WRITES && m.permissions == RW && (m.pages <= (bound as u64) || (block && bound >= 4usize));
+}
+
+fn window_allows(windows: Slice[BtWindow], s: BtSpan, kind: u32) -> bool
+ensures(result || windows.len() != 0usize) {
+    if windows.len() == 0usize { return true; }
+    var allowed = false;
+    for i in 0usize..windows.len() {
+        let w = windows[i];
+        if !valid(w.span) || w.kind > BOOT_FB { return false; }
+        if w.kind == kind && w.span.start <= s.start && s.end <= w.span.end { allowed = true; }
+    }
+    return allowed;
+}
+
+fn advance(retained: Slice[BtManifestRegion], cursor: u64) -> u64
+ensures(result >= cursor) {
+    var end = cursor;
+    let n = retained.len();
+    var i = 0usize;
+    while i < retained.len()
+    invariant(i <= retained.len() && end >= cursor)
+    decreases(n - i) {
+        let m = retained[i].mapping;
+        let s = span(m.physical_start, m.pages);
+        if m.kind == NORMAL && m.permissions == RW && s.start <= cursor && s.end > end { end = s.end; }
+        i += 1usize;
+    }
+    return end;
+}
+
+fn covered(retained: Slice[BtManifestRegion], s: BtSpan) -> bool
+requires(s.start < s.end)
+ensures(!result || retained.len() > 0usize) {
+    if retained.len() == 0usize { return false; }
+    var cursor = s.start;
+    let limit = s.end;
+    while cursor < s.end
+    invariant(cursor >= s.start && cursor <= s.end)
+    decreases(limit - cursor) {
+        let next = advance(retained, cursor);
+        if next <= cursor { return false; }
+        cursor = if next < s.end { next } else { s.end };
+    }
+    return true;
+}
+
+// The empty window list selects retained-manifest admission alone.
+pub fn extension_allowed_bounded(retained: Slice[BtManifestRegion], windows: Slice[BtWindow], m: BtMapping, bound: usize) -> u32
+ensures(result != OK || (m.kind <= DEVICE_WC && m.permissions == RW && m.pages > 0u64 && bound > 0usize && bound <= OWNED_WRITES)) {
+    if !geometry(m) { return GEOMETRY; }
+    if !budget(m, bound) { return BOUND; }
+    if m.kind == DMA_WC { return DMA_BOOT_ONLY; }
+    if m.kind == BOOT_FB { return FRAMEBUFFER; }
+    let s = span(m.physical_start, m.pages);
+    if s.start >= s.end { return GEOMETRY; }
+    if !window_allows(windows, s, m.kind) { return WINDOW; }
+    if m.kind == NORMAL {
+        if !covered(retained, s) { return COVERAGE; }
+        return OK;
+    }
+    for i in 0usize..retained.len() {
+        let p = retained[i].mapping;
+        if overlaps(s, span(p.physical_start, p.pages)) {
+            if m.kind == DEVICE_WC { return WC_ALIAS; }
+            if p.kind != DEVICE { return DEVICE_ALIAS; }
+        }
+    }
+    return OK;
+}
+
+pub fn extension_allowed(retained: Slice[BtManifestRegion], windows: Slice[BtWindow], m: BtMapping) -> u32 {
+    return extension_allowed_bounded(retained, windows, m, EXTENSION_WRITES);
+}
+
+pub fn hits(e: BtExtent, p: BtSpan, v: BtSpan) -> bool {
+    return overlaps(p, span(e.physical_start, e.pages as u64)) || overlaps(v, span(e.virtual_start, e.pages as u64));
+}
+
+pub fn owned_remap_allowed_bounded(retained: Slice[BtManifestRegion], windows: Slice[BtWindow], m: BtMapping, bound: usize,
+    image: BtExtent, table_overlap: bool) -> u32
+ensures(result != OK || (m.kind == NORMAL && m.pages > 0u64 && bound > 0usize && bound <= OWNED_WRITES)) {
+    if m.kind != NORMAL { return KIND; }
+    if !geometry(m) { return GEOMETRY; }
+    var backing = m;
+    backing.permissions = RW;
+    let code = extension_allowed_bounded(retained, windows, backing, bound);
+    if code != OK { return code; }
+    let p = span(m.physical_start, m.pages);
+    let v = span(m.virtual_start, m.pages);
+    if hits(image, p, v) || table_overlap { return EXCLUDED; }
+    for i in 0usize..retained.len() {
+        let entry = retained[i];
+        let r = entry.mapping;
+        if overlaps(v, span(r.virtual_start, r.pages)) || (entry.excluded && overlaps(p, span(r.physical_start, r.pages))) { return EXCLUDED; }
+    }
+    return OK;
+}
+
+// Descriptor offsets count 64-bit words within one extent.
+fn word_offset(base: u64, pages: usize, allocated: usize, w: BtWrite) -> BtReply
+ensures(result.status != OK || (allocated <= pages && w.table < allocated && w.table <= 4503599627370495usize && w.slot < 512usize && base % 4096u64 == 0u64 &&
+    w.table_address >= base && w.table_address - base == (w.table as u64) * 4096u64 && result.value == w.table * 512usize + w.slot)) {
+    if allocated > pages || w.table >= allocated || w.slot >= 512usize || base % 4096u64 != 0u64 ||
+    w.table > 4503599627370495usize { return fail(ALLOCATION); }
+    let bytes = (w.table as u64) * 4096u64;
+    if base > u64.MAX - bytes || base + bytes != w.table_address { return fail(ALLOCATION); }
+    return success(w.table * 512usize + w.slot);
+}
+
+pub fn descriptor(w: BtWrite, change: bool, hardware: u64) -> u32
+ensures(result != OK || (if change { w.expected != 0u64 && ((w.observed ^ w.expected) & ~hardware) == 0u64 } else {
+        w.expected == 0u64 && w.observed == 0u64 && (w.value & 1u64) != 0u64 })) {
+    if change {
+        if w.expected == 0u64 { return DESCRIPTOR; }
+        if ((w.observed ^ w.expected) & ~hardware) != 0u64 { return MISMATCH; }
+    } else if w.expected != 0u64 || w.observed != 0u64 || (w.value & 1u64) == 0u64 { return MISMATCH; }
+    return OK;
+}
+
+pub fn publication_offset(base: u64, pages: usize, allocated: usize, w: BtWrite) -> BtReply
+ensures(result.status != OK || (allocated <= pages && w.table < allocated && w.table <= 4503599627370495usize && w.slot < 512usize &&
+    w.expected == 0u64 && w.observed == 0u64 && (w.value & 1u64) != 0u64 && result.value == w.table * 512usize + w.slot)) {
+    let offset = word_offset(base, pages, allocated, w);
+    if offset.status != OK { return offset; }
+    let code = descriptor(w, false, 0u64);
+    if code != OK { return fail(code); }
+    return offset;
+}
+
+pub fn change_value(value: u64, latest: u64, hardware: u64) -> u64
+ensures((value == 0u64 && result == 0u64) || (value != 0u64 && result == (value | (latest & hardware)))) {
+    if value == 0u64 { return 0u64; }
+    return value | (latest & hardware);
+}
+
+pub fn duplicate(writes: Slice[BtWrite], i: usize, inout sorted: bool) -> bool
+requires(i < writes.len())
+ensures(!result || i > 0usize) {
+    if i == 0usize { return false; }
+    let w = writes[i];
+    let prev = writes[i - 1usize];
+    if prev.table == w.table && prev.slot == w.slot { return true; }
+    if w.table < prev.table || (w.table == prev.table && w.slot < prev.slot) { sorted = false; }
+    if !sorted {
+        for j in 0usize..i {
+            if writes[j].table == w.table && writes[j].slot == w.slot { return true; }
+        }
+    }
+    return false;
+}
+

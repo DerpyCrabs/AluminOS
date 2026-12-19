@@ -1,0 +1,5 @@
+import tree.{ KeyHandle };
+// DL2001
+fn forge() -> KeyHandle {
+    return KeyHandle { pid: 1, hkey: 0x574b00000001, node: 0, access: 1, view: 0 };
+}

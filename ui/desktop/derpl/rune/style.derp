@@ -1,0 +1,86 @@
+import scene.{ Edges, CornerRadii, ColorRgba, GradientSpec, ShadowSpec };
+import std.core.float.{ is_finite };
+pub fn valid_size(x: f32) -> bool { return x >= 0.0 && is_finite(x as f64); }
+// Percent is a fraction of the parent content box (1.0 is 100%).
+pub enum Length { Auto, Px(f32), Percent(f32) }
+pub enum Align { Start, Center, End, Between, Around, Evenly, Stretch, Baseline }
+pub enum Display { Flex, Grid, Block }
+pub enum Track { Px(f32), Fr(f32), Auto, MinMax(f32, f32), FitContent(f32) }
+pub enum Template { Single(Track), Repeat(usize, Track) }
+pub fn edges(x: f32, y: f32) -> Edges { return Edges { left: x, right: x, top: y, bottom: y }; }
+pub fn corners(r: f32) -> CornerRadii { return CornerRadii { top_left: r, top_right: r, bottom_left: r, bottom_right: r }; }
+pub struct ResolvedStyle {
+    pub width: Length, pub height: Length, pub basis: Length,
+    pub min_width: f32 = 0.0, pub max_width: f32 = 3.4e38,
+    pub min_height: f32 = 0.0, pub max_height: f32 = 3.4e38,
+    pub aspect_ratio: f32 = 0.0,
+    // Auto margins absorb positive main-axis space before justification.
+    pub auto_start: bool = false, pub auto_end: bool = false,
+    pub padding: Edges, pub margin: Edges, pub radii: CornerRadii,
+    pub scrollbar: Option[ColorRgba] = None,
+    pub overlay_scrollbar: bool = false,
+    pub focus_ring: Option[ColorRgba] = None,
+    pub shadow_on_focus: bool = false, pub placeholder: Option[ColorRgba] = None,
+    pub focus_width: f32 = 2.0,
+    pub border_width: f32 = 0.0, pub border: ColorRgba, pub fill: ColorRgba, pub color: ColorRgba,
+    pub ellipsis: bool = false, pub strikethrough: bool = false,
+    pub font_size: f32 = 13.0, pub line_height: f32 = 0.0, pub italic: bool = false, pub tabular_nums: bool = false, pub shadow: Option[ShadowSpec] = None, pub gradient: Option[GradientSpec] = None,
+    pub clip: bool = false, pub absolute: bool = false, pub left: f32 = 0.0, pub top: f32 = 0.0,
+    pub display: Display, pub row: bool = false, pub reverse: bool = false, pub wrap: bool = false, pub wrap_reverse: bool = false,
+    pub grow: f32 = 0.0, pub shrink: f32 = 0.0, pub gap: f32 = 0.0,
+    pub align_items: Align, pub align_self: Option[Align] = None, pub align_content: Align, pub justify: Align,
+    pub grid_columns: usize = 0usize,
+    pub column_flow: bool = false, pub dense: bool = false, pub column: i32 = 0i32, pub line: i32 = 0i32,
+    pub column_span: usize = 1usize, pub row_span: usize = 1usize, pub implicit_column: Track, pub implicit_row: Track,
+}
+
+impl ResolvedStyle {
+    pub fn base() -> ResolvedStyle {
+        let clear = ColorRgba.from_srgb(0u32);
+        return ResolvedStyle { width: Length.Auto, height: Length.Auto, basis: Length.Auto,
+            padding: edges(0.0, 0.0), margin: edges(0.0, 0.0), radii: corners(0.0),
+            border: clear, fill: clear, color: dark().text, display: Display.Flex, align_items: Align.Stretch,
+            align_content: Align.Stretch, justify: Align.Start, implicit_column: Track.Auto, implicit_row: Track.Auto, ..default };
+    }
+    pub fn set_grow(inout self, g: f32) -> bool {
+        if !valid_size(g) { return false; }
+        self.grow = g; self.shrink = 1.0; self.basis = Length.Px(0.0); return true;
+    }
+}
+
+pub struct Theme { pub bg: ColorRgba, pub card: ColorRgba, pub text: ColorRgba, pub secondary: ColorRgba,
+    pub control_off: ColorRgba, pub border: ColorRgba, pub focus_ring: ColorRgba }
+fn cube(x: f32) -> f32 { return x * x * x; }
+// All four neutral tokens share a hue of 265 degrees.
+fn neutral(light: f32, chroma: f32) -> ColorRgba {
+    let a: f32 = -0.08715574 * chroma;
+    let b: f32 = -0.9961947 * chroma;
+    return lab(light, a, b); }
+fn lab(light: f32, a: f32, b: f32) -> ColorRgba {
+    let l = cube(light + 0.39633778 * a + 0.21580376 * b);
+    let m = cube(light - 0.10556135 * a - 0.06385417 * b);
+    let s = cube(light - 0.08948418 * a - 1.29148555 * b);
+    return ColorRgba { r: 4.0767417 * l - 3.3077116 * m + 0.23096993 * s,
+        g: -1.268438 * l + 2.6097574 * m - 0.3413194 * s,
+        b: -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s, a: 1.0 };
+}
+
+// Both neutral inks share a hue, so interpolating lightness and chroma
+// here follows a straight line in Oklab, including mid-transition reversals.
+pub fn tab_ink(amount: f32) -> ColorRgba {
+    return neutral(0.72 + 0.235 * amount, 0.008 - 0.005 * amount);
+}
+
+const DARK_THEME: Theme = Theme {
+    bg: ColorRgba { r: 0.00594327133, g: 0.00635250937, b: 0.00724439137, a: 1.0 },
+    card: ColorRgba { r: 0.0117237093, g: 0.0125282537, b: 0.0142813344, a: 1.0 },
+    text: ColorRgba { r: 0.863126934, g: 0.871498942, b: 0.888788283, a: 1.0 },
+    secondary: ColorRgba { r: 0.361401021, g: 0.373965204, b: 0.400520056, a: 1.0 },
+    control_off: ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 0.085 },
+    border: ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 },
+    focus_ring: ColorRgba { r: 0.0556706488, g: 0.286938906, b: 0.933536112, a: 1.0 },
+};
+
+pub fn dark() -> Theme {
+    return DARK_THEME;
+}

@@ -1,0 +1,115 @@
+import sha1.{ pbkdf2 };
+import wire.{ write, clear };
+import std.core.text.{ is_valid_utf8, slice_eq, slice_find_byte, slice_starts_with, trim_unicode };
+
+pub fn digit(c: u8) -> u8
+ensures(result <= 15u8 || result == 255u8)
+ensures((result != 255u8) == ((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8))) {
+    if c >= '0' && c <= '9' { return c - 48; }
+    if c >= 'A' && c <= 'F' { return c - 55; }
+    if c >= 'a' && c <= 'f' { return c - 87; }
+    return 255;
+}
+
+fn decode(data: Slice[u8], out: MutSlice[u8]) -> bool {
+    if data.len() != 64 || out.len() != 32 { return false; }
+    for i in 0usize..32usize {
+        let a = digit(data[i * 2]);
+        let b = digit(data[i * 2 + 1]);
+        if a > 15 || b > 15 { clear(out); return false; }
+        out[i] = a * 16 + b;
+    }
+    return true;
+}
+
+pub fn derive(ssid: Slice[u8], password: Slice[u8], pmk: MutSlice[u8]) -> u32
+ensures(result <= 3u32)
+ensures((result == 1u32) == (ssid.len() == 0usize || ssid.len() > 32usize))
+ensures(result != 0u32 || (pmk.len() == 32usize && password.len() >= 8usize && password.len() <= 64usize)) {
+    if ssid.len() == 0 || ssid.len() > 32 { return 1; }
+    if pmk.len() != 32 { return 3; }
+    if password.len() == 64 { return if decode(password, pmk) { 0u32 } else { 2u32 }; }
+    if password.len() < 8 || password.len() > 63 { return 2; }
+    for i in 0usize..password.len() {
+        if password[i] < 32 || password[i] > 126 { return 2; }
+    }
+    return if pbkdf2(password, ssid, 4096, pmk) { 0u32 } else { 2u32 };
+}
+
+pub fn save(pmk: Slice[u8], auto_connect: bool, out: MutSlice[u8]) -> usize {
+    let head: Slice[u8] = "[Security]\nPreSharedKey=";
+    let tail: Slice[u8] = "\n\n[Settings]\nAutoConnect=";
+    let hex: Slice[u8] = "0123456789abcdef";
+    let end = head.len() + 64 + tail.len();
+    let n = end + (if auto_connect { 5usize } else { 6usize });
+    if pmk.len() != 32 || out.len() < n { return 0; }
+    write(out, 0, head);
+    for i in 0usize..32usize {
+        out[head.len() + i * 2] = hex[(pmk[i] >> 4) as usize];
+        out[head.len() + i * 2 + 1] = hex[(pmk[i] & 15) as usize];
+    }
+    write(out, head.len() + 64, tail);
+    if auto_connect { write(out, end, "true\n"); } else { write(out, end, "false\n"); }
+    return n;
+}
+
+@repr(C)
+pub struct NpProfile { pub length: usize = 0usize, pub auto_connect: bool = true }
+enum Section { Other, Network, Security, Settings }
+
+pub fn load(data: Slice[u8], ssid: Slice[u8], config: bool, name: MutSlice[u8], pmk: MutSlice[u8]) -> NpProfile {
+    let bad = NpProfile { ..default };
+    if !is_valid_utf8(data) || name.len() < 32 || pmk.len() != 32 { return bad; }
+    var section = Section.Other;
+    var start = 0usize;
+    var length = 0usize;
+    var auto_seen = false;
+    var enabled = true;
+    var key = [0u8; 64];
+    var found = false;
+    var pos = 0usize;
+    while pos < data.len() {
+        let begin = pos;
+        while pos < data.len() && data[pos] != '\n' { pos += 1; }
+        var end = pos;
+        if pos < data.len() {
+            if end > begin && data[end - 1] == '\r' { end -= 1; }
+            pos += 1;
+        }
+        let raw = data[begin..end];
+        let line = trim_unicode(raw);
+        if line.len() == 0 || line[0] == '#' || line[0] == ';' { continue; }
+        if line[0] == '[' {
+            if line[line.len() - 1] != ']' { return bad; }
+            section = Section.Other;
+            if slice_eq(line, "[Network]") { section = Section.Network; }
+            if slice_eq(line, "[Security]") { section = Section.Security; }
+            if slice_eq(line, "[Settings]") { section = Section.Settings; }
+            continue;
+        }
+        if config && section == Section.Network && slice_starts_with(raw, "SSID=") {
+            if length != 0 || raw.len() <= 5 || raw.len() > 37 { return bad; }
+            start = begin + 5;
+            length = raw.len() - 5;
+        }
+        let eq = match slice_find_byte(line, '=') { Some(i) => i, None => { return bad; } };
+        let field = trim_unicode(line[..eq]);
+        let value = trim_unicode(line[eq + 1..]);
+        if section == Section.Security && slice_eq(field, "PreSharedKey") {
+            if found || value.len() != 64 { return bad; }
+            found = true;
+            write(key.as_mut_slice(), 0, value);
+        }
+        if section == Section.Settings && slice_eq(field, "AutoConnect") {
+            if auto_seen { return bad; }
+            auto_seen = true;
+            enabled = slice_eq(value, "true");
+            if !enabled && !slice_eq(value, "false") { return bad; }
+        }
+    }
+    if !config { length = ssid.len(); }
+    if length == 0 || length > 32 || !found || !decode(key[..], pmk) { return bad; }
+    clear(name);
+    if config { write(name, 0, data[start..start + length]); } else { write(name, 0, ssid); }
+    return NpProfile { length: length, auto_connect: enabled };
+}

@@ -1,0 +1,210 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.storage.{ replace };
+import common.{ Field, Reply, result, ok, fail, send };
+import frames.{ Decoder, encode, overhead };
+import handshake.{ BAD_FRAME, BAD_HANDSHAKE, TOO_LARGE, CLOSED, ENTROPY, DENIED, TIMEOUT, IO_ERROR, TLS_ERROR };
+
+const DECIDING: u32 = 1u32;
+const CONNECTING: u32 = 2u32;
+const OPEN: u32 = 3u32;
+const CLOSING: u32 = 4u32;
+const FIN: u32 = 5u32;
+const FAILED: u32 = 6u32;
+const ABORTED: u32 = 7u32;
+const DONE: u32 = 8u32;
+const RAW: u32 = 0u32;
+
+fn deadline(now: usize, timeout: usize) -> usize {
+    if timeout > usize.MAX - now { return usize.MAX; }
+    return now + timeout;
+}
+fn fresh(keys: Slice[u32]) -> Result[u32, u32] {
+    for i in 0usize..keys.len() {
+        if i == 4 { break; }
+        if keys[i] != 0 { return Ok(keys[i]); }
+    }
+    return Err(ENTROPY);
+}
+// A live owner buffers complete masked frames. A priority control can
+// overtake a frame only before its first byte has been written.
+pub linear struct Connection {
+    decoder: Decoder, phase: u32, limit: usize, budget: usize, retained: usize,
+    timeout: usize, due: usize, queue: LinearVec[StrBuf], offset: usize,
+    priority: StrBuf, deferred: StrBuf, active: StrBuf, peer: bool, error: u32, secure: bool,
+}
+impl Connection {
+    pub fn new(limit: usize, key: Slice[u8], lengths: Slice[usize], names: Slice[u8]) -> Result[Connection, u32] can(Alloc) {
+        let decoder = try Decoder.new(limit, key.len() != 0, key, lengths, names);
+        return Ok(Connection { decoder: move decoder, phase: RAW, limit: limit, budget: 0, retained: 0, timeout: 0, due: 0,
+                queue: LinearVec::[StrBuf].new(), offset: 0, priority: StrBuf.new(), deferred: StrBuf.new(), active: StrBuf.new(), peer: false, error: 0, secure: false });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Connection { decoder, phase: _, limit: _, budget: _, retained: _, timeout: _, due: _, queue, offset: _, priority, deferred, active, peer: _, error: _, secure: _ } = move self;
+        (move decoder).dispose();
+        (move queue).dispose();
+        (move priority).dispose();
+        (move deferred).dispose();
+        (move active).dispose();
+    }
+    pub fn begin(inout self, path: Slice[u8], authority: Slice[u8], origin_value: Slice[u8], with_origin: bool, fields: Slice[Field], data: Slice[u8], secure: bool, budget: usize, timeout: usize, now: usize) -> Reply can(Alloc) {
+        if self.phase != RAW || timeout == 0 { return fail(BAD_HANDSHAKE); }
+        var bytes = StrBuf.new();
+        try self.decoder.build(path, authority, origin_value, with_origin, fields, data, inout bytes) else |e| {
+            (move bytes).dispose();
+            return fail(e);
+        };
+        let old = replace(inout self.active, move bytes);
+        (move old).dispose();
+        self.phase = DECIDING;
+        self.timeout = timeout;
+        self.secure = secure;
+        self.budget = budget;
+        self.due = deadline(now, timeout);
+        return ok(self.due);
+    }
+    pub fn abort(inout self, error: u32) can(Alloc) {
+        if self.phase >= FAILED { return; }
+        self.phase = FAILED;
+        self.error = error;
+        self.queue.clear();
+        self.active.release_storage();
+        self.priority.release_storage();
+        self.deferred.release_storage();
+        self.retained = 0;
+    }
+    pub fn decide(inout self, allowed: bool) -> Reply can(Alloc) {
+        if self.phase != DECIDING { return fail(BAD_HANDSHAKE); }
+        if allowed { self.phase = CONNECTING; } else { self.abort(DENIED); }
+        return ok(0);
+    }
+    pub fn payload(self, dst: MutSlice[u8]) -> Reply { return self.decoder.read(dst); }
+    fn closing(inout self, now: usize) {
+        self.phase = CLOSING;
+        self.due = deadline(now, self.timeout);
+    }
+    pub fn command(inout self, op: u8, data: Slice[u8], keys: Slice[u32], now: usize) -> Reply can(Alloc) {
+        if self.phase != OPEN { return fail(CLOSED); }
+        if op != 1 && op != 2 && op != 8 { return fail(BAD_FRAME); }
+        let left = self.budget - self.retained;
+        if op != 8 && (data.len() > self.limit || data.len() > left || overhead(data.len()) > left - data.len()) { return fail(TOO_LARGE); }
+        let mask = try fresh(keys) else |e| return fail(e);
+        let bytes = try encode(op, true, data, mask) else |e| return fail(e);
+        let n = bytes.len();
+        try self.queue.push_or_dispose(move bytes) else |e| return fail(TOO_LARGE);
+        if op == 8 { self.closing(now); } else { self.retained += n; }
+        return ok(n);
+    }
+    fn control(inout self, op: u8, keys: Slice[u32], now: usize) -> Result[(), u32] can(Alloc) {
+        if op == 8 {
+            self.peer = true;
+            if self.phase == CLOSING { return Ok(()); }
+        }
+        let mask = try fresh(keys);
+        let frame = try encode(if op == 8 { 8u8 } else { 10u8 }, true, self.decoder.payload(), mask);
+        if op == 8 {
+            self.queue.clear();
+            self.deferred.clear();
+            if self.offset == 0 { self.active.clear(); }
+            self.closing(now);
+        }
+        let old = replace(inout self.priority, move frame);
+        (move old).dispose();
+        return Ok(());
+    }
+    pub fn next(inout self, input: Slice[u8], keys: Slice[u32], now: usize) -> Reply can(Alloc) {
+        if self.phase == RAW { return self.decoder.next(input); }
+        if self.phase == DECIDING || self.phase >= FIN || self.peer { return fail(CLOSED); }
+        if self.phase == CONNECTING && !self.active.is_empty() && input.len() > 0 {
+            self.abort(BAD_HANDSHAKE);
+            return fail(BAD_HANDSHAKE);
+        }
+        var r = self.decoder.next(input);
+        if r.error != 0 { self.abort(r.error); return r; }
+        if r.kind == 101 { self.phase = OPEN; self.due = 0; }
+        if r.kind == 8 || r.kind == 9 {
+            try self.control(r.kind as u8, keys, now) else |e| {
+                self.abort(e);
+                r.error = e;
+                return r;
+            };
+        }
+        return r;
+    }
+    // Acknowledge the preceding write before borrowing the next prefix.
+    // Selection may change on a zero-byte write (another Ping arrived).
+    pub fn output(inout self, sent: usize, dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if self.phase < CONNECTING || self.phase >= FIN { return fail(CLOSED); }
+        if sent > self.active.len() - self.offset { return fail(BAD_FRAME); }
+        self.offset += sent;
+        if self.offset == self.active.len() && self.offset != 0 {
+            if self.phase != CONNECTING && (self.active.as_slice()[0] & 8) == 0 { self.retained -= self.active.len(); }
+            self.active.clear();
+            self.offset = 0;
+        }
+        if self.offset == 0 && !self.priority.is_empty() {
+            let frame = replace(inout self.priority, StrBuf.new());
+            let old = replace(inout self.active, move frame);
+            if !old.is_empty() && old.as_slice()[0] != 138 {
+                let prior = replace(inout self.deferred, move old);
+                (move prior).dispose();
+            } else { (move old).dispose(); }
+        }
+        if self.active.is_empty() && !self.deferred.is_empty() {
+            let frame = replace(inout self.deferred, StrBuf.new());
+            let prior = replace(inout self.active, move frame);
+            (move prior).dispose();
+        }
+        if self.active.is_empty() {
+            if let Some(frame) = self.queue.remove(0) {
+                let old = replace(inout self.active, move frame);
+                (move old).dispose();
+            }
+        }
+        let left = self.active.len() - self.offset;
+        var n = left;
+        if n > dst.len() { n = dst.len(); }
+        for i in 0usize..n { dst[i] = self.active.as_slice()[self.offset + i]; }
+        return result(n, left, 0);
+    }
+    // Readiness bits: 1 setup ready, 2 disconnected, 4 readable,
+    // 8 writable, 16 pending ciphertext, 32 tunnel write, 64 setup
+    // incomplete, 128 pending event. kind zero means no scheduled wake.
+    pub fn wake(self, now: usize, mask: u32) -> Reply {
+        if self.phase == RAW || self.phase >= FAILED { return ok(0); }
+        let frames = !self.active.is_empty() || !self.deferred.is_empty() || !self.priority.is_empty() || !self.queue.is_empty();
+        let drained = (mask & 16) == 0;
+        let reads = (mask & 4) != 0 && self.phase != FIN && drained;
+        let writes = (mask & 8) != 0 && (!drained || (mask & 32) != 0 || frames && (mask & 64) == 0);
+        let closing = self.peer && !frames && drained && self.phase != FIN;
+        if (mask & 128) == 0 && ((mask & 1) != 0 || self.phase >= CONNECTING && ((mask & 2) != 0 || reads || writes || closing)) {
+            return result(now, 0, 1);
+        }
+        if self.due == 0 { return ok(0); }
+        return result(self.due, 0, 1);
+    }
+    // Poll after all pending I/O has drained. Action 1 requests TLS close,
+    // 2 TCP FIN, 3 error, 4 abnormal close, 5 clean close. Supply the
+    // preceding action as ack, and signal TCP closed with ack 3.
+    pub fn poll(inout self, now: usize, ack: u32, error: u32) -> Reply can(Alloc) {
+        if self.phase == RAW { return fail(BAD_HANDSHAKE); }
+        if self.due != 0 && now >= self.due { self.abort(TIMEOUT); }
+        if error != 0 { self.abort(error); }
+        if self.phase == FAILED { self.phase = ABORTED; return result(self.error as usize, 0, 3); }
+        if self.phase == ABORTED { self.phase = DONE; return result(1006, 0, 4); }
+        if self.phase == DONE { return fail(CLOSED); }
+        if self.phase == FIN {
+            if ack == 3 {
+                self.phase = DONE;
+                let data = self.decoder.payload();
+                let code = if data.len() >= 2 { data[0] as usize * 256 + data[1] as usize } else { 1005usize };
+                return result(code, data.len(), 5);
+            }
+        } else if self.peer && self.queue.is_empty() && self.active.is_empty() && self.priority.is_empty() && self.deferred.is_empty() {
+            if ack == 1 && self.secure { self.secure = false; }
+            else if ack == 2 && !self.secure { self.phase = FIN; }
+            else { return result(self.due, 0, if self.secure { 1u32 } else { 2u32 }); }
+        }
+        return result(self.due, self.retained, 0);
+    }
+}

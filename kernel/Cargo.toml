@@ -14,8 +14,6 @@ warnings = "deny"
 
 [dependencies]
 aluminos-hypervisor = { path = "../services/hypervisor" }
-derpbird-core = { path = "../apps/derpbird" }
-derpbird-webui = { path = "../personality/derpbird-webui" }
 aluminos-win64 = { path = "../personality/win64" }
 aluminos-linux = { path = "../personality/linux" }
 hmac = { version = "0.12", default-features = false }
@@ -58,13 +56,10 @@ aluminos-net = { path = "../drivers/net" }
 aluminos-network = { path = "../services/network" }
 aluminos-tls = { path = "../services/tls" }
 
-aluminos-libc-thread-runtime = { path = "../personality/libc/thread-runtime", features = ["smp-probe"] }
-aluminos-browser-runtime = { path = "../personality/browser-runtime" }
-aluminos-browser-services = { path = "../personality/browser-services" }
+aluminos-libc-thread-runtime = { path = "../personality/libc/thread-runtime" }
 aluminos-http = { path = "../services/http" }
 rustls = { version = "=0.23.46", default-features = false }
 
-aluminos-browser-interaction = { path = "../personality/browser-interaction" }
 
 aluminos-executor = { path = "../services/executor" }
 

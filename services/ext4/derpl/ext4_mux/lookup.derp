@@ -1,0 +1,180 @@
+import common.{ Bytes, empty, OK, CORRUPT, STATE };
+import std.alloc.mem.{ alloc_typed, free_typed };
+const LIMIT: usize = 4096;
+const BUCKETS: usize = 1024;
+// FIFO keys survive invalidation. Evicting a stale key removes the current
+// binding for that key, including a later reinsertion. Values live only in
+// the hash chains. The two tables have independent capacity and order.
+struct Row {
+    parent: u32, name: Bytes, value: Bytes, target: u32, positive: bool,
+    chain: usize = 0, later: usize = 0
+}
+struct Table { buckets: *mut usize, head: usize = 0, tail: usize = 0, count: usize = 0 }
+struct Cache { names: Table, inodes: Table, authority: Bytes }
+fn row(id: usize) -> *mut Row { return trust(RawPtr) { id as *mut Row }; }
+fn hash(parent: u32, name: Bytes) -> usize {
+    var h = (parent as u64) *% 1099511628211u64;
+    if name.len != 0 { for b in name.slice() { h = (h ^ (b as u64)) *% 1099511628211u64; } }
+    return ((h ^ (h >> 32)) as usize) % BUCKETS;
+}
+impl Table {
+    fn find(self, parent: u32, name: Bytes) -> usize {
+        trust(RawPtr) {
+            var id = *ptr_add(self.buckets, hash(parent, name));
+            while id != 0 {
+                let r = row(id);
+                if (*r).parent == parent && (*r).name.equal(name) { return id; }
+                id = (*r).chain;
+            }
+        }
+        return 0;
+    }
+    fn invalidate(inout self, parent: u32, name: Bytes, children: bool) can(Alloc) {
+        let start = if children { 0usize } else { hash(parent, name) };
+        let end = if children { BUCKETS } else { start + 1 };
+        trust(RawPtr) {
+            for i in start..end {
+                var link = ptr_add(self.buckets, i);
+                while *link != 0 {
+                    let r = row(*link);
+                    if (*r).parent == parent && (children || (*r).name.equal(name)) {
+                        *link = (*r).chain; (*r).value.release(); (*r).value = empty();
+                        self.count -= 1;
+                        if !children { return; }
+                    } else { link = raw_mut(inout (*r).chain); }
+                }
+            }
+        }
+    }
+    fn clear(inout self) can(Alloc) {
+        trust(RawPtr) {
+            while self.head != 0 {
+                let r = row(self.head);
+                self.head = (*r).later;
+                (*r).name.release(); (*r).value.release(); free_typed::[Row](r);
+            }
+            for i in 0usize..BUCKETS { *ptr_add(self.buckets, i) = 0; }
+            self.tail = 0; self.count = 0;
+        }
+    }
+    fn put(inout self, parent: u32, name: Bytes, value: Bytes, target: u32, positive: bool) can(Alloc) {
+        let old = self.find(parent, name);
+        trust(RawPtr) {
+            if old != 0 {
+                if value.ptr as usize != 0 {
+                    let r = row(old);
+                    (*r).value.release(); (*r).value = value;
+                }
+                return;
+            }
+            let r = alloc_typed::[Row](1);
+            if r as usize == 0 { value.release(); return; }
+            let key = if name.len == 0 { empty() } else { name.copy() };
+            if name.len != 0 && key.ptr as usize == 0 { free_typed::[Row](r); value.release(); return; }
+            while self.count >= LIMIT {
+                let first = row(self.head);
+                self.head = (*first).later;
+                self.invalidate((*first).parent, (*first).name, false);
+                (*first).name.release(); free_typed::[Row](first);
+            }
+            let bucket = ptr_add(self.buckets, hash(parent, key));
+            *r = Row { parent: parent, name: key, value: value, target: target, positive: positive, chain: *bucket, ..default };
+            *bucket = r as usize;
+            if self.head == 0 { self.head = r as usize; } else { (*row(self.tail)).later = r as usize; }
+            self.tail = r as usize; self.count += 1;
+        }
+    }
+}
+@export("C")
+pub fn e4m_cache_new() -> *mut u8 can(Alloc) {
+    let c = alloc_typed::[Cache](1);
+    if c as usize == 0 { return null_mut::[u8](); }
+    let b = alloc_typed::[usize](2 * BUCKETS);
+    if b as usize == 0 { free_typed::[Cache](c); return null_mut::[u8](); }
+    trust(RawPtr) {
+        for i in 0usize..2 * BUCKETS { *ptr_add(b, i) = 0; }
+        * c = Cache { names: Table { buckets: b, ..default }, inodes: Table { buckets: ptr_add(b, BUCKETS), ..default }, authority: empty() };
+    }
+    return c as *mut u8;
+}
+@export("C")
+pub fn e4m_cache_clear(h: *mut u8) can(Alloc) {
+    if h as usize == 0 { return; }
+    trust(RawPtr) {
+        let p = h as *mut Cache;
+        (*p).names.clear(); (*p).inodes.clear(); (*p).authority.release(); (*p).authority = empty();
+    }
+}
+@export("C")
+pub fn e4m_cache_destroy(h: *mut u8) can(Alloc) {
+    if h as usize == 0 { return; }
+    e4m_cache_clear(h);
+    trust(RawPtr) {
+        let p = h as *mut Cache;
+        free_typed::[usize]((*p).names.buckets); free_typed::[Cache](p);
+    }
+}
+@export("C")
+pub fn e4m_authority(h: *mut u8, data: Bytes, committed: bool) -> u32 can(Alloc) {
+    if h as usize == 0 || !data.valid() { return STATE; }
+    trust(RawPtr) {
+        let p = h as *mut Cache;
+        let old = (*p).authority;
+        if !committed && old.ptr as usize != 0 { return if old.equal(data) { OK } else { CORRUPT }; }
+        let copy = data.copy();
+        if copy.ptr as usize != 0 { old.release(); (*p).authority = copy; }
+        return OK;
+    }
+}
+@repr(C)
+pub struct Lookup { pub found: bool = false, pub positive: bool = false, pub target: u32 = 0 }
+@export("C")
+pub fn e4m_lookup(h: *mut u8, parent: u32, name: Bytes) -> Lookup {
+    if h as usize != 0 && name.valid() && name.len <= 255 {
+        trust(RawPtr) {
+            let id = (*(h as *mut Cache)).names.find(parent, name);
+            if id != 0 { let r = row(id); return Lookup { found: true, positive: (*r).positive, target: (*r).target }; }
+        }
+    }
+    return Lookup { ..default };
+}
+@export("C")
+pub fn e4m_insert(h: *mut u8, parent: u32, name: Bytes, target: u32, positive: bool) can(Alloc) {
+    if h as usize != 0 && name.valid() && name.len <= 255 {
+        trust(RawPtr) { (*(h as *mut Cache)).names.put(parent, name, empty(), target, positive); }
+    }
+}
+@export("C")
+pub fn e4m_remember_inode(h: *mut u8, inode: u32, data: Bytes) can(Alloc) {
+    if h as usize == 0 { return; }
+    let copy = data.copy();
+    if copy.ptr as usize != 0 { trust(RawPtr) { (*(h as *mut Cache)).inodes.put(inode, empty(), copy, 0, false); } }
+}
+@repr(C)
+pub struct Snapshot { pub inode: Bytes, pub authority: Bytes }
+// Borrowed until the next mutation. The caller copies both views before
+// yielding the exclusive session or retaining them across invalidation.
+@export("C")
+pub fn e4m_inode(h: *mut u8, inode: u32, initial: bool) -> Snapshot {
+    let miss = Snapshot { inode: empty(), authority: empty() };
+    if h as usize == 0 { return miss; }
+    trust(RawPtr) {
+        let p = h as *mut Cache;
+        if initial && (*p).authority.ptr as usize == 0 { return miss; }
+        let id = (*p).inodes.find(inode, empty());
+        if id == 0 { return miss; }
+        return Snapshot { inode: (*row(id)).value, authority: (*p).authority };
+    }
+}
+@export("C")
+pub fn e4m_invalidate(h: *mut u8, parent: u32, name: Bytes, inode: bool) can(Alloc) {
+    if h as usize == 0 || (!inode && !name.valid()) { return; }
+    let hit = if inode { Lookup { ..default } } else { e4m_lookup(h, parent, name) };
+    trust(RawPtr) {
+        let p = h as *mut Cache;
+        (*p).authority.release(); (*p).authority = empty();
+        (*p).inodes.invalidate(parent, empty(), false);
+        if hit.positive { (*p).inodes.invalidate(hit.target, empty(), false); }
+        if inode || hit.found { (*p).names.invalidate(parent, name, inode); }
+    }
+}

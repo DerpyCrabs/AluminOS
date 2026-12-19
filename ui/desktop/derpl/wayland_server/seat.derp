@@ -1,0 +1,116 @@
+import state.{ Client };
+import wire.{ Kind, Request };
+
+pub fn output(inout c: Client, id: u32, v: u32) can(Alloc) {
+    c.output.begin(id, 0);
+    for j in 0usize..5usize { c.output.uint(0); }
+    c.output.string("AluminOS");
+    c.output.string("Desktop");
+    c.output.uint(0);
+    c.output.end();
+    c.output.begin(id, 1);
+    c.output.uint(3);
+    c.output.uint(c.screen.width);
+    c.output.uint(c.screen.height);
+    c.output.uint(60000);
+    c.output.end();
+    if v >= 2 { c.output.one(id, 3, c.screen.scale); c.output.empty(id, 2); }
+}
+
+pub fn seat(inout c: Client, i: usize, r: Request) -> bool can(Alloc) {
+    let m = c.objects.at[i].m;
+    if m.kind == Kind.Seat {
+        if r.op == 3 { return c.remove(i); }
+        if r.op == 2 { return c.fail(m.id, 0, "no touch device"); }
+        let kind = if r.op == 0 { Kind.Pointer } else { Kind.Keyboard };
+        let _ = c.add(r.a, kind, m.version, m.key) ?? return false;
+        if r.op == 1 {
+            c.output.begin(r.a, 0);
+            c.output.uint(1);
+            c.output.uint(c.screen.size);
+            c.output.finish(c.screen.keymap, false);
+            if m.version >= 4 { c.output.two(r.a, 5, 25, 400); }
+        }
+        return true;
+    }
+    if m.kind != Kind.Pointer || r.op == 1 { return c.remove(i); }
+    if r.a != c.enter || c.pointer == 0 { return true; }
+    if r.b == 0 { let s = c.lookup(c.pointer, Kind.Surface) ?? return false; return c.enqueue(s, 3, 0, 0); }
+    let s = c.lookup(r.b, Kind.Surface) ?? return c.bad();
+    let v = c.objects.at[s].m;
+    if v.xdg != 0 || v.role != 0 || (v.view.role != Kind.Surface && v.view.role != Kind.Cursor) { return c.fail(m.id, 0, "cursor role conflict"); }
+    c.objects.at[s].m.view.role = Kind.Cursor;
+    c.objects.at[s].m.view.x = r.c as i32;
+    c.objects.at[s].m.view.y = r.d as i32;
+    return c.enqueue(s, 3, r.b, 0);
+}
+
+pub fn pointer(inout c: Client, op: u32, surface: u32, time: u32, a: u32, b: u32) -> u32 can(Alloc) {
+    if c.dead || op > 4 || (op == 0 && !c.has(surface, Kind.Surface)) || (op != 0 && (c.pointer == 0 || c.pointer != surface)) || (op == 3 && b > 1) || (op == 4 && a > 1) { return 0; }
+    let old = c.pointer;
+    let serial = c.serial();
+    if op == 0 { c.pointer = surface; c.enter = serial; }
+    if op == 1 { c.pointer = 0; c.press = 0; }
+    if op == 3 { c.press = if b == 1 { serial } else { 0u32 }; c.last_input = serial; }
+    for j in 0usize..c.objects.len() {
+        let m = c.objects.at[j].m;
+        if m.kind != Kind.Pointer { continue; }
+        if op == 0 && old != 0 { c.output.two(m.id, 1, serial, old); }
+        c.output.begin(m.id, op);
+        if op == 0 || op == 1 || op == 3 { c.output.uint(serial); }
+        if op <= 1 { c.output.uint(surface); } else { c.output.uint(time); }
+        if op != 1 { c.output.uint(a); c.output.uint(b); }
+        c.output.end();
+        if m.version >= 5 { c.output.empty(m.id, 5); }
+    }
+    return serial;
+}
+
+pub fn focus(inout c: Client, surface: u32, keys: Slice[u64]) -> u32 can(Alloc) {
+    if c.dead || keys.len() > (65535usize - 20) / 4 { return 0; }
+    if surface != 0 {
+        let i = c.lookup(surface, Kind.Surface) ?? return 0u32;
+        let role = c.objects.at[i].m.view.role;
+        if role == Kind.Subsurface || role == Kind.Cursor { return 0; }
+    }
+    c.key_press = 0;
+    let old = c.keyboard;
+    let serial = c.serial();
+    c.keyboard = surface;
+    c.last_input = serial;
+    for j in 0usize..c.objects.len() {
+        let m = c.objects.at[j].m;
+        if m.kind == Kind.Device { c.objects.at[j].m.base = 0; }
+        if m.kind != Kind.Keyboard { continue; }
+        if old != 0 { c.output.two(m.id, 2, serial, old); }
+        if surface != 0 {
+            c.output.begin(m.id, 1);
+            c.output.uint(serial);
+            c.output.uint(surface);
+            c.output.uint((keys.len() * 4) as u32);
+            for k in 0usize..keys.len() { c.output.uint(keys[k] as u32); }
+            c.output.end();
+            c.output.begin(m.id, 4);
+            c.output.uint(serial);
+            for k in 0usize..4usize { c.output.uint(0); } c.output.end();
+        }
+    }
+    return serial;
+}
+
+pub fn keyboard(inout c: Client, op: u32, a: u32, b: u32, d: u32, e: u32) -> u32 can(Alloc) {
+    if c.dead || c.keyboard == 0 || (op != 3 && op != 4) || (op == 3 && d > 1) { return 0; }
+    let serial = c.serial();
+    if op == 3 { c.last_input = serial; c.key_press = if d == 1 { serial } else { 0u32 }; }
+    for j in 0usize..c.objects.len() {
+        let m = c.objects.at[j].m;
+        if m.kind != Kind.Keyboard { continue; }
+        c.output.begin(m.id, op);
+        c.output.uint(serial);
+        c.output.uint(a);
+        c.output.uint(b);
+        c.output.uint(d);
+        if op == 4 { c.output.uint(e); } c.output.end();
+    }
+    return serial;
+}

@@ -1,24 +1,76 @@
-//! Region handles and DC clipping. Selected and saved clips own their geometry.
-use super::{RECT, copy, get, kernel, put, win64_fn, with_gdi};
-use alloc::vec::Vec;
-use aluminos_win64::gdi::{Region,HdcEntry};
+//! Region handles, clipping and DC coordinates.
+use super::{DIB_IO, Rect, copy, draw_dc, gdi, get, guest_bytes, kernel, put, win64_fn};
+use alloc::vec;
 
-fn create(rect:RECT)->u64 {
-    Region::rect(rect).map_or(0,|r|with_gdi(|g|g.create_region(r)))
+fn write_box(result: gdi::BoxResult, out: u64) -> i32 {
+    if result.status != 0 && put(out, result.area) {
+        result.status
+    } else {
+        0
+    }
 }
 
-fn write_box(region:&Region,out:u64)->i32 {
-    if put(out,region.bounds().unwrap_or_default()){region.complexity()}else{0}
+fn write_point(result: gdi::PointResult, out: u64, optional: bool) -> i32 {
+    i32::from(result.status != 0 && ((optional && out == 0) || put(out, result.value)))
 }
 
-fn intersect(hdc:u64,r:RECT,mode:i32)->i32{
-    with_gdi(|g|{
-        let dc=g.dcs.get(&hdc)?;
-        let region=if r.left>=r.right||r.top>=r.bottom{Region::default()}else{
-            Region::rect(r.offset(dc.origin.0,dc.origin.1)?)?
+fn paint(dc: u64, region: u64, brush: Option<u64>) -> bool {
+    let size = gdi::get_region_data(region, &mut []);
+    if size < 32 {
+        return false;
+    }
+    let mut data = vec![0; size];
+    if gdi::get_region_data(region, &mut data) != size {
+        return false;
+    }
+    // Canonical rectangles are disjoint, including for inversion.
+    data[32..].chunks_exact(16).all(|bytes| {
+        let coord = |i: usize| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let area = Rect {
+            left: coord(0),
+            top: coord(4),
+            right: coord(8),
+            bottom: coord(12),
         };
-        g.clip(hdc,Some(region),mode)
-    }).unwrap_or(0)
+        match brush {
+            Some(h) => gdi::fill_rect(dc, area, h),
+            None => gdi::invert_rect(dc, area),
+        }
+    })
+}
+
+// Intersect shifted copies in doubling steps to inset even nonrectangular regions.
+fn inset(inner: u64, shifted: u64, dx: i32, dy: i32, radius: i32) -> bool {
+    let mut covered = 0;
+    while covered < radius {
+        let step = (radius - covered).min(covered + 1);
+        for sign in [-1, 1] {
+            if gdi::combine_rgn(shifted, inner, 0, gdi::RGN_COPY) == 0
+                || gdi::offset_rgn(shifted, sign * dx * step, sign * dy * step) == 0
+                || gdi::combine_rgn(inner, inner, shifted, gdi::RGN_AND) == 0
+            {
+                return false;
+            }
+        }
+        covered += step;
+    }
+    true
+}
+
+fn frame(dc: u64, region: u64, brush: u64, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let inner = gdi::create_rect_rgn(Rect::default());
+    let tmp = gdi::create_rect_rgn(Rect::default());
+    let ok = gdi::combine_rgn(inner, region, 0, gdi::RGN_COPY) != 0
+        && inset(inner, tmp, 1, 0, w)
+        && inset(inner, tmp, 0, 1, h)
+        && gdi::combine_rgn(tmp, region, inner, gdi::RGN_DIFF) != 0
+        && paint(dc, tmp, Some(brush));
+    gdi::delete_object(tmp);
+    gdi::delete_object(inner);
+    ok
 }
 
 macro_rules! region_api {
@@ -30,100 +82,69 @@ macro_rules! region_api {
 }
 
 region_api! {
-fn CreateRectRgn(left:i32,top:i32,right:i32,bottom:i32)->u64{
-    create(RECT{left,top,right,bottom})
+fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> u64 {
+    gdi::create_rect_rgn(Rect { left, top, right, bottom })
 }
-fn CreateRectRgnIndirect(ptr:u64)->u64{get::<RECT>(ptr).map_or(0,create)}
-fn SetRectRgn(h:u64,left:i32,top:i32,right:i32,bottom:i32)->i32{
-    let Some(r)=Region::rect(RECT{left,top,right,bottom}) else{return 0};
-    with_gdi(|g|g.regions.get_mut(&h).map_or(0,|old|{*old=r;1}))
+fn CreateRectRgnIndirect(ptr: u64) -> u64 { get(ptr).map_or(0, |r| gdi::create_rect_rgn(r)) }
+fn SetRectRgn(h: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+    i32::from(gdi::set_rect_rgn(h, Rect { left, top, right, bottom }))
 }
-fn GetRgnBox(h:u64,out:u64)->i32{
-    with_gdi(|g|g.regions.get(&h).map_or(0,|r|write_box(r,out)))
+fn GetRgnBox(h: u64, out: u64) -> i32 { write_box(gdi::get_rgn_box(h), out) }
+fn EqualRgn(a: u64, b: u64) -> i32 { i32::from(gdi::equal_rgn(a, b)) }
+fn OffsetRgn(h: u64, x: i32, y: i32) -> i32 { gdi::offset_rgn(h, x, y) }
+fn CombineRgn(dst: u64, a: u64, b: u64, mode: i32) -> i32 { gdi::combine_rgn(dst, a, b, mode) }
+fn PtInRegion(h: u64, x: i32, y: i32) -> i32 { i32::from(gdi::pt_in_region(h, x, y)) }
+fn RectInRegion(h: u64, ptr: u64) -> i32 {
+    i32::from(get(ptr).is_some_and(|r| gdi::rect_in_region(h, r)))
 }
-fn EqualRgn(a:u64,b:u64)->i32{
-    with_gdi(|g|i32::from(g.regions.get(&a).is_some_and(|r|Some(r)==g.regions.get(&b))))
+fn GetRegionData(h: u64, cap: u32, out: u64) -> u32 {
+    let size = gdi::get_region_data(h, &mut []);
+    if out == 0 { return size as u32; }
+    if size == 0 || size > cap as usize || out.checked_add(size as u64).is_none() { return 0; }
+    let mut data = vec![0; size];
+    if gdi::get_region_data(h, &mut data) == size && copy(out, &data) { size as u32 } else { 0 }
 }
-fn OffsetRgn(h:u64,x:i32,y:i32)->i32{
-    with_gdi(|g|g.regions.get_mut(&h)?.offset(x,y)).unwrap_or(0)
+fn ExtCreateRegion(transform: u64, size: u32, ptr: u64) -> u64 {
+    if transform != 0 || size < 32 || ptr.checked_add(u64::from(size)).is_none() { return 0; }
+    let Some([32, 1, count, _]) = get::<[u32; 4]>(ptr) else { return 0 };
+    if count > 65536 || count > (size - 32) / 16 { return 0; }
+    let Some(data) = guest_bytes(ptr, 32 + count as usize * 16) else { return 0 };
+    gdi::region_from_data(transform, &data)
 }
-fn CombineRgn(dst:u64,a:u64,b:u64,mode:i32)->i32{
-    with_gdi(|g|g.combine_region(dst,a,b,mode).unwrap_or(0))
+fn SelectClipRgn(dc: u64, h: u64) -> i32 { gdi::select_clip_rgn(dc, h) }
+fn ExtSelectClipRgn(dc: u64, h: u64, mode: i32) -> i32 { gdi::ext_select_clip_rgn(dc, h, mode) }
+fn IntersectClipRect(dc: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+    gdi::intersect_clip_rect(dc, Rect { left, top, right, bottom })
 }
-fn PtInRegion(h:u64,x:i32,y:i32)->i32{
-    with_gdi(|g|i32::from(g.regions.get(&h).is_some_and(|r|r.contains(x,y))))
+fn ExcludeClipRect(dc: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+    gdi::exclude_clip_rect(dc, Rect { left, top, right, bottom })
 }
-fn RectInRegion(h:u64,ptr:u64)->i32{
-    let Some(rect)=get::<RECT>(ptr) else{return 0};
-    with_gdi(|g|i32::from(g.regions.get(&h).is_some_and(|r|r.rectangles().iter().any(|p|p.intersect(rect).is_some()))))
+fn GetClipBox(dc: u64, out: u64) -> i32 { write_box(gdi::get_clip_box(dc), out) }
+fn GetClipRgn(dc: u64, h: u64) -> i32 { gdi::get_clip_rgn(dc, h) }
+fn SaveDC(dc: u64) -> i32 { gdi::save_dc(dc) }
+fn RestoreDC(dc: u64, level: i32) -> i32 {
+    let _io = DIB_IO.lock();
+    i32::from(gdi::restore_dc(dc, level))
 }
-fn GetRegionData(h:u64,cap:u32,out:u64)->u32{
-    with_gdi(|g|{
-        let Some(r)=g.regions.get(&h) else{return 0};
-        let count=r.rectangles().len() as u32;
-        let size=32+count*16;
-        if out==0{return size}
-        if cap<size || out.checked_add(u64::from(size)).is_none(){return 0}
-        if !put(out,[32u32,1,count,size-32]) || !put(out+16,r.bounds().unwrap_or_default())
-            || !copy(out+32,r.rectangles()){return 0}
-        size
-    })
+fn GetViewportOrgEx(dc: u64, out: u64) -> i32 { write_point(gdi::get_view_org_ex(dc), out, false) }
+fn SetViewportOrgEx(dc: u64, x: i32, y: i32, out: u64) -> i32 {
+    write_point(gdi::set_view_org_ex(dc, x, y), out, true)
 }
-fn ExtCreateRegion(transform:u64,size:u32,ptr:u64)->u64{
-    if transform!=0 || size<32 || ptr.checked_add(u64::from(size)).is_none(){return 0}
-    let Some([32,1,count,_])=get::<[u32;4]>(ptr) else{return 0};
-    if count>65536 || count>(size-32)/16{return 0}
-    let mut rects=Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let Some(r)=get::<RECT>(ptr+32+16*u64::from(i)) else{return 0};
-        rects.push(r);
-    }
-    Region::from_rects(&rects).map_or(0,|r|with_gdi(|g|g.create_region(r)))
+fn GetWindowOrgEx(dc: u64, out: u64) -> i32 { write_point(gdi::get_window_org_ex(dc), out, false) }
+fn SetWindowOrgEx(dc: u64, x: i32, y: i32, out: u64) -> i32 {
+    write_point(gdi::set_window_org_ex(dc, x, y), out, true)
 }
-fn SelectClipRgn(hdc:u64,h:u64)->i32{with_gdi(|g|g.select_clip_region(hdc,h,5).unwrap_or(0))}
-fn ExtSelectClipRgn(hdc:u64,h:u64,mode:i32)->i32{with_gdi(|g|g.select_clip_region(hdc,h,mode).unwrap_or(0))}
-fn IntersectClipRect(hdc:u64,left:i32,top:i32,right:i32,bottom:i32)->i32{
-    intersect(hdc,RECT{left,top,right,bottom},1)
+fn GetCurrentPositionEx(dc: u64, out: u64) -> i32 {
+    write_point(gdi::get_current_position(dc), out, false)
 }
-fn ExcludeClipRect(hdc:u64,left:i32,top:i32,right:i32,bottom:i32)->i32{
-    intersect(hdc,RECT{left,top,right,bottom},4)
+fn SetDCBrushColor(dc: u64, color: u32) -> u32 { gdi::set_dc_brush_color(dc, color) }
+fn SetDCPenColor(dc: u64, color: u32) -> u32 { gdi::set_dc_pen_color(dc, color) }
+fn FillRgn(dc: u64, h: u64, brush: u64) -> i32 { draw_dc(dc, |_| paint(dc, h, Some(brush))) }
+fn PaintRgn(dc: u64, h: u64) -> i32 {
+    draw_dc(dc, |_| paint(dc, h, Some(gdi::get_current_object(dc, gdi::BRUSH))))
 }
-fn GetClipBox(hdc:u64,out:u64)->i32{
-    with_gdi(|g|{
-        let dc=g.dcs.get(&hdc)?;
-        let mut r=g.visible_region(hdc)?;
-        r.offset(dc.origin.0.checked_neg()?,dc.origin.1.checked_neg()?)?;
-        Some(write_box(&r,out))
-    }).unwrap_or(0)
-}
-fn GetClipRgn(hdc:u64,h:u64)->i32{
-    with_gdi(|g|{
-        let Some(dc)=g.dcs.get(&hdc) else{return -1};
-        let Some(dst)=g.regions.get_mut(&h) else{return -1};
-        let Some(clip)=&dc.clip else{return 0};
-        *dst=clip.clone();
-        1
-    })
-}
-fn SaveDC(hdc:u64)->i32{with_gdi(|g|g.dcs.get_mut(&hdc).map_or(0,HdcEntry::save))}
-fn RestoreDC(hdc:u64,level:i32)->i32{
-    with_gdi(|g|i32::from(g.dcs.get_mut(&hdc).is_some_and(|dc|dc.restore(level))))
-}
-fn GetViewportOrgEx(hdc:u64,out:u64)->i32{
-    with_gdi(|g|i32::from(g.dcs.get(&hdc).is_some_and(|dc|put(out,[dc.origin.0,dc.origin.1]))))
-}
-fn SetViewportOrgEx(hdc:u64,x:i32,y:i32,out:u64)->i32{
-    with_gdi(|g|{
-        let Some(dc)=g.dcs.get_mut(&hdc) else{return 0};
-        if out!=0{put(out,[dc.origin.0,dc.origin.1]);}
-        dc.origin=(x,y);
-        1
-    })
-}
-fn SetDCBrushColor(hdc:u64,color:u32)->u32{
-    with_gdi(|g|g.dcs.get_mut(&hdc).map_or(u32::MAX,|dc|core::mem::replace(&mut dc.dc_brush_color,color)))
-}
-fn SetDCPenColor(hdc:u64,color:u32)->u32{
-    with_gdi(|g|g.dcs.get_mut(&hdc).map_or(u32::MAX,|dc|core::mem::replace(&mut dc.dc_pen_color,color)))
+fn InvertRgn(dc: u64, h: u64) -> i32 { draw_dc(dc, |_| paint(dc, h, None)) }
+fn FrameRgn(dc: u64, h: u64, brush: u64, w: i32, height: i32) -> i32 {
+    draw_dc(dc, |_| frame(dc, h, brush, w, height))
 }
 }

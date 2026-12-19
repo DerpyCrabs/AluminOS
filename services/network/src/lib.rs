@@ -1,8 +1,11 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Memory-backed direct-call IPv4/TCP service. Requires an allocator and periodic polling.
 extern crate alloc;
+// Keep the existing Cargo dependencies explicit while net_ffi handles the protocols.
+use {aes_kw as _, hmac as _, pbkdf2 as _, sha1 as _};
 mod adapter;
+mod net_ffi;
 mod tcp_state;
 pub use tcp_state::{TcpInput, TcpReport, TcpStateMachine};
 use tcp_state::{Lifecycle, TimeWait};
@@ -463,7 +466,7 @@ impl Network {
         self.time(now_ms)?;
         let index = self.dns_entries.iter().position(|q| q.id == id).ok_or(Error::InvalidQuery)?;
         let query = &mut self.dns_entries[index];
-        let result = if now_ms >= query.deadline { Err(Error::DnsTimeout) }
+        let result = if now_ms >= query.deadline() { Err(Error::DnsTimeout) }
             else if let Some(result) = query.result.take() { result.map(Some) }
             else { return Ok(None); };
         self.retire_dns(index);
@@ -648,7 +651,7 @@ impl Network {
             return Ok(Some(now_ms));
         }
         Ok(self.interface.poll_at(now, &self.sockets)
-            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.tcp_wake()).chain(self.dns_entries.iter().filter_map(dns_answer::Query::next_wake)).chain(self.service_at).chain(self.time_client.as_ref().map(|client| client.next_ms)).min())
+            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.tcp_wake()).chain(self.dns_entries.iter().filter_map(dns_answer::Query::next_wake)).chain(self.service_at).chain(self.time_client.as_ref().map(sntp::Client::next_ms)).min())
     }
     /// All-or-nothing local enqueue, not a delivery acknowledgement. Failure retains ownership.
     pub fn write(&mut self, id: Connection, bytes: Vec<u8>) -> Result<(), WriteError> {

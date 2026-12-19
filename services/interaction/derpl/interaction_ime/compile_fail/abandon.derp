@@ -1,0 +1,3 @@
+import session.{ Session };
+// DL3101
+fn abandon(own session: Session) {}

@@ -1,0 +1,190 @@
+import std.core.text.{ slice_eq, slice_find_byte, slice_starts_with };
+import wire.{ copy, get, put };
+
+pub fn under(s: Slice[u8], base: Slice[u8]) -> bool {
+    return slice_starts_with(s, base) && (s.len() == base.len() || s[base.len()] == '/');
+}
+@export("C")
+pub fn lrc_path_kind(s: Slice[u8]) -> u32 {
+    if under(s, "/proc") { return 1; }
+    if under(s, "/sys") { return 2; }
+    if under(s, "/tmp") || under(s, "/native/linux/tmp") || under(s, "/var/tmp") || under(s, "/usr/tmp") || under(s, "/dev/shm") || under(s, "/run/user/0") { return 4; }
+    if under(s, "/dev") { return 3; }
+    if under(s, "/native/linux") { return 5; }
+    return 0;
+}
+fn clean(s: Slice[u8]) -> bool {
+    if s.len() == 0 || s[0] != '/' { return false; }
+    if s.len() == 1 { return true; }
+    var start = 1usize;
+    for i in 1usize..(s.len() + 1) {
+        if i < s.len() && s[i] == 0 { return false; }
+        if i == s.len() || s[i] == '/' {
+            if i == start || i - start > 255 || slice_eq(s[start..i], ".") || slice_eq(s[start..i], "..") { return false; }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+@export("C")
+pub fn lrc_parent_len(s: Slice[u8]) -> usize {
+    var n = s.len();
+    while n > 1 && s[n - 1] != '/' { n -= 1; }
+    return if n > 1 { n - 1 } else { n };
+}
+@export("C")
+pub fn lrc_directory_required(raw: Slice[u8]) -> bool {
+    if raw.len() == 0 { return false; }
+    let tail = raw[lrc_parent_len(raw)..];
+    return raw[raw.len() - 1] == '/' || slice_eq(tail, "/.") || slice_eq(tail, "/..") || slice_eq(raw, ".") || slice_eq(raw, "..") || slice_eq(raw, "/.") || slice_eq(raw, "/..");
+}
+
+// A snapshot contains alternating NUL-terminated absolute guest names and targets.
+// Resolve each component before consuming '..'. Absolute targets restart at guest /.
+fn lookup(links: Slice[u8], name: Slice[u8]) -> Result[Slice[u8], i64] {
+    var i = 0usize;
+    while i < links.len() {
+        let n = match slice_find_byte(links[i..], 0) { Some(v) => v, None => return Err(-22) };
+        let j = i + n + 1;
+        let m = match slice_find_byte(links[j..], 0) { Some(v) => v, None => return Err(-22) };
+        if m == 0 { return Err(-2); }
+        if slice_eq(links[i..i + n], name) { return Ok(links[j..j + m]); }
+        i = j + m + 1;
+    }
+    return Ok(links[..0]);
+}
+@export("C")
+pub fn lrc_resolve(root: Slice[u8], cwd: Slice[u8], dirfd: i32, dir: Slice[u8], raw: Slice[u8], links: Slice[u8], follow: bool, out: MutSlice[u8]) -> i64 {
+    if raw.len() == 0 { return -2; }
+    if raw.len() >= 4096 || root.len() >= 4096 { return -36; }
+    if !clean(root) { return -22; }
+    if let Some(i) = slice_find_byte(raw, 0) { return -22; }
+    let base = if raw[0] == '/' { "/" } else if dirfd == -100 { cwd } else { dir };
+    if raw[0] != '/' && dirfd != -100 && (dirfd < 0 || dir.len() == 0) { return -9; }
+    if base.len() >= 4096 { return -36; }
+    if !clean(base) { return -20; }
+    var name = [0u8; 4096];
+    copy(name.as_mut_slice(), 0, base);
+    var n = base.len();
+    var pending = [0u8; 4096];
+    var pos = 4096usize - raw.len();
+    copy(pending.as_mut_slice(), pos, raw);
+    var hops = 0u32;
+    while pos < 4096 {
+        if pending[pos] == '/' { pos += 1; continue; }
+        let start = pos;
+        while pos < 4096 && pending[pos] != '/' { pos += 1; }
+        let count = pos - start;
+        if count > 255 { return -36; }
+        if slice_eq(pending[start..pos], ".") { continue; }
+        if slice_eq(pending[start..pos], "..") { n = lrc_parent_len(name[..n]); continue; }
+        let parent = n;
+        if n > 1 { n += 1; }
+        if n + count >= 4096 { return -36; }
+        if n > 1 { name[n - 1] = '/'; }
+        copy(name.as_mut_slice(), n, pending[start..pos]);
+        n += count;
+        if links.len() == 0 || (!follow && pos == 4096) { continue; }
+        let target = try lookup(links, name[..n]) else |e| return e;
+        if target.len() == 0 { continue; }
+        if hops >= 40 { return -40; }
+        hops += 1;
+        if target.len() >= pos { return -36; }
+        pos -= target.len();
+        copy(pending.as_mut_slice(), pos, target);
+        n = if target[0] == '/' { 1usize } else { parent };
+    }
+    let prefix = if root.len() == 1 { 0usize } else { root.len() };
+    if prefix > 0 && n == 1 { n = 0; }
+    if prefix + n >= 4096 { return -36; }
+    if prefix + n > out.len() { return -34; }
+    copy(out, 0, root[..prefix]); copy(out, prefix, name[..n]);
+    return (prefix + n) as i64;
+}
+
+// The root and mount names must already be canonical. Apply the longest mount.
+@export("C")
+pub fn lrc_mount(path: Slice[u8], mounts: Slice[u8], out: MutSlice[u8]) -> i64 {
+    if path.len() >= 4096 { return -36; }
+    if !clean(path) { return -22; }
+    var len = path.len();
+    while len > 0 {
+        let target = try lookup(mounts, path[..len]) else |e| return e;
+        if target.len() != 0 {
+            if !clean(target) { return -22; }
+            var off = if len == 1 && path.len() > 1 { 0usize } else { len };
+            if target.len() == 1 && off < path.len() { off += 1; }
+            let size = target.len() + (path.len() - off);
+            if size >= 4096 { return -36; }
+            if size > out.len() { return -34; }
+            copy(out, 0, target); copy(out, target.len(), path[off..]); return size as i64;
+        }
+        if len == 1 { break; }
+        len = lrc_parent_len(path[..len]);
+    }
+    if out.len() < path.len() { return -34; }
+    copy(out, 0, path); return path.len() as i64;
+}
+@export("C")
+pub fn lrc_overlay(s: Slice[u8], missing: bool, create: bool, out: MutSlice[u8]) -> i64 {
+    if !clean(s) { return -22; }
+    var start = 0usize;
+    var size = 0usize;
+    let runtime = under(s, "/dev/shm") || under(s, "/run/user/0");
+    if missing {
+        if create || !(under(s, "/lib64") || under(s, "/lib") || under(s, "/usr/lib64") || under(s, "/usr/lib") || under(s, "/etc") || under(s, "/bin") || under(s, "/usr/bin") || under(s, "/usr/share")) { return -2; }
+        size = 13;
+    } else if runtime && !slice_eq(s, "/dev/shm") && !slice_eq(s, "/run/user/0") { size = 17; }
+    else if under(s, "/var/tmp") || under(s, "/usr/tmp") { size = 13; start = 4; }
+    else if under(s, "/tmp") { size = 13; }
+    let prefix = "/native/linux/tmp";
+    let len = size + s.len() - start;
+    if len >= 4096 { return -36; }
+    if len > out.len() { return -34; }
+    copy(out, 0, prefix[..size]); copy(out, size, s[start..]); return len as i64;
+}
+@export("C")
+pub fn lrc_ino_hash(s: Slice[u8]) -> u64 {
+    var hash = 0xcbf29ce484222325u64;
+    for i in 0usize..s.len() { hash = (hash ^ (s[i] as u64)) *% 0x100000001b3; }
+    return hash;
+}
+
+// Process-local aliases are packed [size, hash, inode, name bytes] records.
+// Never use a hash alone to identify a pathname. The first word counts
+// occupied bytes. Increment the second on both insertion and invalidation.
+@export("C")
+pub fn lrc_stable_ino(table: MutSlice[u8], name: Slice[u8], ino: u64, forget: bool, result: MutSlice[u64]) -> i64 {
+    if table.len() < 16 { return -12; }
+    if result.len() < 1 || name.len() >= 4096 || !clean(name) { return -22; }
+    let used = get(table, 0, 8) as usize;
+    if used != 0 && (used < 16 || used > table.len()) { return -22; }
+    let end = max(16usize, used);
+    let version = get(table, 8, 8);
+    let hash = lrc_ino_hash(name);
+    var pos = 16usize;
+    while pos < end {
+        if end - pos < 24 { return -22; }
+        let n = get(table, pos, 8) as usize;
+        if n < 24 || n > end - pos { return -22; }
+        if get(table, pos + 8, 8) == hash && slice_eq(table[pos + 24..pos + n], name) {
+            let previous = get(table, pos + 16, 8);
+            if forget {
+                for j in (pos + n)..end { table[j - n] = table[j]; }
+                put(table, 0, (end - n) as u64, 8); put(table, 8, version +% 1, 8);
+            } else if ino >= 0x80000000 && previous != ino {
+                put(table, pos + 16, ino, 8); put(table, 8, version +% 1, 8);
+            }
+            result[0] = if !forget && ino < 0x80000000 { previous } else { ino };
+            return 0;
+        }
+        pos += n;
+    }
+    if !forget && ino >= 0x80000000 {
+        let n = 24 + name.len();
+        if table.len() - end < n { return -12; }
+        put(table, end, n as u64, 8); put(table, end + 8, hash, 8); put(table, end + 16, ino, 8);
+        copy(table, end + 24, name); put(table, 0, (end + n) as u64, 8); put(table, 8, version +% 1, 8);
+    }
+    result[0] = ino; return 0;
+}

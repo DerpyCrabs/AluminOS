@@ -1,0 +1,205 @@
+import std.alloc.vec.{ Vec };
+import geometry.{ Rect };
+import surface.{ Assets, Issued, issued, failed, NONE, OK, INVALID_NODE, NO_SPACE, EXHAUSTED, INVALID_HANDLE };
+
+// Kinds 0..5 denote group, straight RGBA solid (red in low byte), CPU image,
+// GPU image, CPU batch, GPU batch. A prepared batch commits without allocation.
+@repr(C)
+pub struct Node {
+    pub x: i32 = 0, pub y: i32 = 0, pub clipped: u32 = 0, pub clip: Rect,
+    pub kind: u32 = 0, pub width: u32 = 0, pub height: u32 = 0, pub color: u32 = 0, pub image: u64 = 0,
+}
+pub fn group() -> Node { return Node { clip: Rect { ..default }, ..default }; }
+@repr(C)
+pub struct Entry {
+    pub node: Node, pub id: u64 = NONE, pub parent: u64 = NONE, pub first: u64 = NONE, pub last: u64 = NONE,
+    pub prev: u64 = NONE, pub next: u64 = NONE, pub held: u64 = NONE,
+    pub radius: u8 = 0, pub opacity: u8 = 255, pub shadow: u8 = 0,
+}
+pub fn absent() -> Entry { return Entry { node: group(), ..default }; }
+
+// Sorted live IDs give logarithmic lookup. Sibling links are IDs, so vector
+// growth and compaction never invalidate ordering or a held presentation.
+pub linear struct SceneOwner {
+    pub handle: u64, next: u64, pub first: u64, last: u64, pub entries: Vec[Entry],
+}
+impl SceneOwner {
+    pub fn new(handle: u64) -> SceneOwner {
+        return SceneOwner { handle: handle, next: 0, first: NONE, last: NONE, entries: Vec::[Entry].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let SceneOwner { handle: _, next: _, first: _, last: _, entries } = move self;
+        (move entries).dispose();
+    }
+    pub fn destroy(own self, inout assets: Assets) can(Alloc) {
+        for i in 0usize..self.entries.len() {
+            let id = self.entries.at[i].node.image;
+            if id != 0 { let _ = assets.drop_batch(id, false); }
+        }
+        (move self).dispose();
+    }
+    pub fn clone_as(self, handle: u64, inout assets: Assets) -> Option[SceneOwner] can(Alloc) {
+        let entries = try self.entries.clone() else |e| return None;
+        for i in 0usize..entries.len() {
+            let node = entries.at[i].node;
+            let _ = assets.acquire(node.image, node.kind, false);
+        }
+        return Some(SceneOwner { handle: handle, next: self.next, first: self.first, last: self.last, entries: move entries });
+    }
+    pub fn index(self, id: u64) -> Option[usize] {
+        var lo = 0usize;
+        var hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entries.at[mid].id < id { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < self.entries.len() && self.entries.at[lo].id == id { return Some(lo); }
+        return None;
+    }
+    pub fn get(self, id: u64) -> Entry {
+        let i = self.index(id) ?? return absent();
+        return self.entries.at[i];
+    }
+    fn detach(inout self, e: Entry) {
+        if let Some(i) = self.index(e.prev) { self.entries.at[i].next = e.next; }
+        else if let Some(p) = self.index(e.parent) { self.entries.at[p].first = e.next; }
+        else { self.first = e.next; }
+        if let Some(i) = self.index(e.next) { self.entries.at[i].prev = e.prev; }
+        else if let Some(p) = self.index(e.parent) { self.entries.at[p].last = e.prev; }
+        else { self.last = e.prev; }
+    }
+    fn append(inout self, i: usize) {
+        let e = self.entries.at[i];
+        var prev = self.last;
+        if let Some(p) = self.index(e.parent) {
+            prev = self.entries.at[p].last;
+            self.entries.at[p].last = e.id;
+            if prev == NONE { self.entries.at[p].first = e.id; }
+        } else {
+            self.last = e.id;
+            if prev == NONE { self.first = e.id; }
+        }
+        if let Some(j) = self.index(prev) { self.entries.at[j].next = e.id; }
+        self.entries.at[i].prev = prev;
+        self.entries.at[i].next = NONE;
+    }
+    pub fn insert(inout self, parent: u64, node: Node, inout assets: Assets) -> Issued can(Alloc) {
+        if parent != NONE && self.get(parent).id == NONE { return failed(INVALID_NODE); }
+        if self.next == NONE { return failed(EXHAUSTED); }
+        try self.entries.reserve(1) else |e| return failed(NO_SPACE);
+        if !assets.acquire(node.image, node.kind, true) { return failed(INVALID_HANDLE); }
+        let id = self.next;
+        let i = self.entries.len();
+        let _ = self.entries.push(Entry { id: id, parent: parent, node: node, ..default });
+        self.append(i);
+        self.next += 1;
+        return issued(id);
+    }
+    pub fn update(inout self, id: u64, node: Node, inout assets: Assets) -> u32 can(Alloc) {
+        let i = self.index(id) ?? return INVALID_NODE;
+        let old = self.entries.at[i].node.image;
+        // A geometry edit may reuse this node's own lease after its producer
+        // has dropped the independent handle.
+        if !assets.acquire(node.image, node.kind, node.image != old) { return INVALID_HANDLE; }
+        self.entries.at[i].node = node;
+        if old != 0 { let _ = assets.drop_batch(old, false); }
+        return OK;
+    }
+    pub fn style(inout self, id: u64, radius: u8, shadow: bool) -> u32 {
+        let i = self.index(id) ?? return INVALID_NODE;
+        self.entries.at[i].radius = radius;
+        self.entries.at[i].shadow = if shadow { 1u8 } else { 0u8 };
+        return OK;
+    }
+    pub fn set_opacity(inout self, id: u64, opacity: u8) -> u32 {
+        let i = self.index(id) ?? return INVALID_NODE;
+        if self.entries.at[i].parent != NONE { return INVALID_NODE; }
+        self.entries.at[i].opacity = opacity;
+        return OK;
+    }
+    pub fn raise(inout self, id: u64) -> u32 {
+        let i = self.index(id) ?? return INVALID_NODE;
+        let e = self.entries.at[i];
+        if e.next != NONE { self.detach(e); self.append(i); }
+        return OK;
+    }
+    pub fn remove(inout self, id: u64, inout assets: Assets) -> u32 can(Alloc) {
+        let i = self.index(id) ?? return INVALID_NODE;
+        let e = self.entries.at[i];
+        self.detach(e);
+        if let Some(p) = self.index(e.parent) {
+            if self.entries.at[p].held == id { self.entries.at[p].held = NONE; }
+        }
+        // Parents always precede their children. Mark before moving any slots.
+        var j = i;
+        while j < self.entries.len() {
+            let parent = self.entries.at[j].parent;
+            if j == i || (parent != NONE && self.get(parent).parent == parent) {
+                let key = self.entries.at[j].node.image;
+                if key != 0 { let _ = assets.drop_batch(key, false); }
+                self.entries.at[j].parent = self.entries.at[j].id;
+            }
+            j += 1;
+        }
+        var keep = i;
+        j = i;
+        while j < self.entries.len() {
+            let item = self.entries.at[j];
+            if item.parent != item.id { self.entries.at[keep] = item; keep += 1; }
+            j += 1;
+        }
+        self.entries.truncate(keep);
+        return OK;
+    }
+    pub fn release(inout self, root: u64, inout assets: Assets) -> u32 can(Alloc) {
+        let i = self.index(root) ?? return INVALID_NODE;
+        let held = self.entries.at[i].held;
+        if held != NONE { return self.remove(held, inout assets); }
+        return OK;
+    }
+    pub fn hold(inout self, root: u64, source: u64, inout assets: Assets) -> u32 can(Alloc) {
+        if self.get(root).id == NONE { return INVALID_NODE; }
+        let original = self.get(source);
+        if original.id == NONE { return INVALID_NODE; }
+        let base = if original.held == NONE { source } else { original.held };
+        var pending = Vec::[CopyTask].new();
+        defer (move pending).dispose();
+        var copies = Vec::[Entry].new();
+        defer (move copies).dispose();
+        try pending.push(CopyTask { from: base, parent: root }) else |e| return NO_SPACE;
+        var next = self.next;
+        while !pending.is_empty() {
+            let task = pending.pop() ?? return INVALID_NODE;
+            let e = self.get(task.from);
+            if e.id == NONE { return INVALID_NODE; }
+            if next == NONE { return EXHAUSTED; }
+            var n = e.node;
+            if copies.is_empty() { n.x = 0; n.y = 0; }
+            try copies.push(Entry { node: n, id: next, parent: task.parent, radius: e.radius, shadow: e.shadow, ..default }) else |err| return NO_SPACE;
+            var child = e.last;
+            while child != NONE {
+                try pending.push(CopyTask { from: child, parent: next }) else |err| return NO_SPACE;
+                child = self.get(child).prev;
+            }
+            next += 1;
+        }
+        // Reserve and pin the entire snapshot before retiring the prior one:
+        // the source may itself be the currently held subtree.
+        try self.entries.reserve(copies.len()) else |err| return NO_SPACE;
+        for j in 0usize..copies.len() {
+            let n = copies.at[j].node;
+            let _ = assets.acquire(n.image, n.kind, false);
+        }
+        let _ = self.release(root, inout assets);
+        for j in 0usize..copies.len() {
+            let i = self.entries.len();
+            let _ = self.entries.push(copies.at[j]);
+            self.append(i);
+        }
+        let p = self.index(root) ?? return INVALID_NODE;
+        self.entries.at[p].held = self.next;
+        self.next = next;
+        return OK;
+    }
+}
+struct CopyTask { from: u64, parent: u64 }

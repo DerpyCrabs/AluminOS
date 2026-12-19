@@ -1,0 +1,89 @@
+import buffer.{ Writer };
+
+// A binary64 magnitude is an integer times 2^e. For negative e multiply by
+// 5^-e and move the decimal point. Even (2^53-1)*5^1074 has only 767 digits.
+struct Decimal { digits: [u8; 768], n: usize, exponent: i32 }
+impl Decimal {
+    fn exact(bits: u64) -> Decimal {
+        var d = Decimal { digits: [0u8; 768], n: 0, exponent: 0 };
+        let bias = (bits >> 52) as i32;
+        var mantissa = bits & 0xfffffffffffff;
+        if bias != 0 { mantissa += 0x10000000000000; }
+        if mantissa == 0 { d.n = 1; return d; }
+        var e = max(1i32, bias) - 1075;
+        while e < 0 && (mantissa & 1) == 0 { mantissa = mantissa >> 1; e += 1; }
+        while mantissa != 0 {
+            d.digits[d.n] = (mantissa % 10) as u8; d.n += 1; mantissa /= 10;
+        }
+        let frac = min(e, 0i32);
+        while e != 0 {
+            var factor = 1u32;
+            while e > 0 && factor < 10000000 { factor *= 2; e -= 1; }
+            while e < 0 && factor < 10000000 { factor *= 5; e += 1; }
+            var carry = 0u32;
+            for i in 0usize..d.n {
+                let v = (d.digits[i] as u32) * factor + carry;
+                d.digits[i] = (v % 10) as u8; carry = v / 10;
+            }
+            while carry > 0 { d.digits[d.n] = (carry % 10) as u8; d.n += 1; carry /= 10; }
+        }
+        d.exponent = (d.n as i32) - 1 + frac;
+        return d;
+    }
+    fn at(self, i: i32) -> u8 {
+        if i < 0 || i >= self.n as i32 { return 0; }
+        return self.digits[self.n - 1 - (i as usize)];
+    }
+    fn round(inout self, keep: i32) {
+        if keep >= self.n as i32 { return; }
+        let first = self.at(keep);
+        var up = first > 5 || (first == 5 && (self.at(keep - 1) & 1) != 0);
+        if first == 5 {
+            for j in 0usize..(self.n - 1 - (keep as usize)) { if self.digits[j] != 0 { up = true; break; } }
+        }
+        if keep <= 0 {
+            self.n = 1; self.digits[0] = if up { 1u8 } else { 0u8 };
+            self.exponent = if up { self.exponent + 1 } else { 0i32 }; return;
+        }
+        let cutoff = self.n - (keep as usize);
+        for j in 0usize..cutoff { self.digits[j] = 0; }
+        if !up { return; }
+        for j in cutoff..self.n {
+            if self.digits[j] != 9 { self.digits[j] += 1; return; }
+            self.digits[j] = 0;
+        }
+        self.n = 1; self.digits[0] = 1; self.exponent += 1;
+    }
+}
+pub fn floating(inout w: Writer, bits: u64, conv: u8, precision: usize, alt: bool) can(Alloc) {
+    let upper = conv < 97; let kind = conv | 32;
+    if (bits >> 52) == 2047 {
+        if (bits & 0xfffffffffffff) != 0 { w.append(if upper { "NAN" } else { "nan" }); }
+        else { w.append(if upper { "INF" } else { "inf" }); }
+        return;
+    }
+    var d = Decimal.exact(bits);
+    var places = precision as i32;
+    var sci = kind == 'e';
+    if kind == 'g' {
+        let sig = max(1i32, places);
+        d.round(sig);
+        sci = d.exponent < -4 || d.exponent >= sig;
+        places = if sci { sig - 1 } else { sig - 1 - d.exponent };
+    } else { d.round(places + 1 + (if sci { 0i32 } else { d.exponent })); }
+    let point = if sci { 0i32 } else { d.exponent };
+    if kind == 'g' && !alt {
+        places = min(places, max(0i32, (d.n as i32) - 1 - point));
+        while places > 0 && d.at(point + places) == 0 { places -= 1; }
+    }
+    var pos = max(0i32, point);
+    while pos >= 0 { w.add(48 + d.at(point - pos)); pos -= 1; }
+    if places != 0 || alt { w.add(46); }
+    for i in 0i32..places { w.add(48 + d.at(point + 1 + i)); }
+    if sci {
+        w.add(if upper { 69u8 } else { 101u8 });
+        let neg = d.exponent < 0;
+        w.add(if neg { 45u8 } else { 43u8 });
+        w.number((if neg { -d.exponent } else { d.exponent }) as u64, 10, false, 2);
+    }
+}

@@ -1,0 +1,111 @@
+import controller.{ HdaRequest, HdaIo, claim, quarantine, codecs, start_request, continue_request };
+import route.{ HdaPath, HdaRoute, HdaProgram, HdaPacket, select_route, program, stereo };
+import graph.{ HdaWidget, HdaScan, HdaQuery, HdaList, kind, digital, connected, discover, connections };
+import pcm.{ HdaLayout, HdaDescriptor, HdaClock, HdaPosition, HdaRefill, WIRE, byte_count, validate, descriptor, clock_reset, observe, refill, check_played, available, publish };
+import wire.{ HdaWord, HdaRings, HdaEvent, command, VERB, reset, submit, response, next_response };
+
+@export("C")
+pub fn hda_command(codec: u8, node: u8, payload: u32) -> HdaWord { return command(codec, node, payload); }
+
+@export("C")
+pub fn hda_verb8(codec: u8, node: u8, verb: u16, value: u8) -> HdaWord {
+    if verb > 0xfffu16 { return HdaWord { status: VERB, ..default }; }
+    return command(codec, node, ((verb as u32) << 8u32) | (value as u32));
+}
+
+@export("C")
+pub fn hda_verb16(codec: u8, node: u8, verb: u8, value: u16) -> HdaWord {
+    if verb > 15u8 { return HdaWord { status: VERB, ..default }; }
+    return command(codec, node, ((verb as u32) << 16u32) | (value as u32));
+}
+
+@export("C")
+pub fn hda_parameter(codec: u8, node: u8, id: u8) -> HdaWord { return command(codec, node, 0xf0000u32 | (id as u32)); }
+
+@export("C")
+pub fn hda_reset(inout r: HdaRings, corb: u16, rirb: u16) -> u32 { return reset(inout r, corb, rirb); }
+
+@export("C")
+pub fn hda_submit(inout r: HdaRings, rp: u16, word: u32) -> HdaWord { return submit(inout r, rp, word); }
+
+@export("C")
+pub fn hda_fail(inout r: HdaRings) { r.cmd_failed = true; }
+
+@export("C")
+pub fn hda_response(inout r: HdaRings, value: u32, ext: u32) -> HdaEvent { return response(inout r, value, ext); }
+
+@export("C")
+pub fn hda_next(inout r: HdaRings, wp: u16, overrun: bool) -> HdaWord { return next_response(inout r, wp, overrun); }
+
+@export("C")
+pub fn hda_format() -> u16 { return WIRE; }
+
+@export("C")
+pub fn hda_bytes(l: HdaLayout) -> HdaWord { return byte_count(l); }
+
+@export("C")
+pub fn hda_validate(l: HdaLayout, wide: bool) -> HdaWord { return validate(l, wide); }
+
+@export("C")
+pub fn hda_descriptor(l: HdaLayout, index: u16, inout desc: HdaDescriptor) -> u32 { return descriptor(l, index, inout desc); }
+
+@export("C")
+pub fn hda_clock_reset(inout c: HdaClock, bytes: u32, fifo: u32, now: u64, granularity: u32) -> u32 {
+    return clock_reset(inout c, bytes, fifo, now, granularity);
+}
+
+@export("C")
+pub fn hda_observe(inout c: HdaClock, position: u32, now: u64) -> HdaPosition { return observe(inout c, position, now); }
+
+@export("C")
+pub fn hda_refill(inout r: HdaRefill, bytes: u32, periods: u16, fifo: u32) -> u32 { return refill(inout r, bytes, periods, fifo); }
+
+@export("C")
+pub fn hda_check(r: HdaRefill, played: u64) -> u32 { return check_played(r, played); }
+
+@export("C")
+pub fn hda_available(r: HdaRefill, played: u64) -> HdaWord { return available(r, played); }
+
+@export("C")
+pub fn hda_publish(inout r: HdaRefill, played: u64) -> u32 { return publish(inout r, played); }
+
+@export("C")
+pub fn hda_kind(w: HdaWidget) -> u8 { return kind(w); }
+
+@export("C")
+pub fn hda_digital(w: HdaWidget) -> bool { return digital(w); }
+
+@export("C")
+pub fn hda_connected(w: HdaWidget) -> bool { return connected(w); }
+
+@export("C")
+pub fn hda_discover(inout s: HdaScan, codec: u8, reply: u32) -> HdaQuery { return discover(inout s, codec, reply); }
+
+@export("C")
+pub fn hda_connections(inout l: HdaList, w: HdaWidget, reply: u32) -> HdaQuery { return connections(inout l, w, reply); }
+
+@export("C")
+pub fn hda_route(inout p: HdaPath, reply: u32) -> HdaQuery { return select_route(inout p, reply); }
+
+@export("C")
+pub fn hda_program(inout s: HdaProgram, r: HdaRoute, reply: u32) -> HdaQuery { return program(inout s, r, reply); }
+
+@export("C")
+pub fn hda_stereo() -> HdaPacket { return stereo(); }
+
+@export("C")
+pub fn hda_claim(corb: u64, rirb: u64, self_clear: bool) -> u64 can(LockLevel <= 2) {
+    return claim(corb, rirb, self_clear);
+}
+
+@export("C")
+pub fn hda_quarantine(id: u64) -> bool can(LockLevel <= 2) { return quarantine(id); }
+
+@export("C")
+pub fn hda_codecs(id: u64) -> u16 can(LockLevel <= 2) { return codecs(id); }
+
+@export("C")
+pub fn hda_begin(id: u64, req: HdaRequest) -> HdaIo can(LockLevel <= 2) { return start_request(id, req); }
+
+@export("C")
+pub fn hda_step(id: u64, a: HdaIo) -> HdaIo can(LockLevel <= 2) { return continue_request(id, a); }

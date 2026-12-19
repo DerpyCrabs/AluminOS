@@ -1,0 +1,59 @@
+// Status numbers 1 through 8 follow the R615 decoder error order.
+pub const BOUNDS: u32 = 1;
+pub const ADDRESS: u32 = 2;
+pub const HEADER: u32 = 3;
+pub const COUNTER: u32 = 4;
+pub const PACKET: u32 = 5;
+pub const SEQUENCE: u32 = 6;
+pub const TIMEOUT: u32 = 7;
+pub const CLOCK: u32 = 8;
+pub const BUSY: u32 = 9;
+pub const FAULT: u32 = 10;
+pub const LIMIT: u64 = 0x10000000000;
+
+pub fn dma(base: u64, n: u64) -> bool
+ensures(result == (base != 0 && (base & 4095) == 0 && n > 0 && base <= LIMIT && n <= LIMIT - base)) {
+    return base != 0 && (base & 4095) == 0 && n > 0 && base <= LIMIT && n <= LIMIT - base;
+}
+
+pub fn r(b: Slice[u8], i: usize) -> u32
+requires(b.len() >= 4 && i <= b.len() - 4) {
+    return (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24);
+}
+pub fn q(b: Slice[u8], i: usize) -> u64
+requires(b.len() >= 8 && i <= b.len() - 8) {
+    return (r(b, i) as u64) | ((r(b, i + 4) as u64) << 32);
+}
+pub fn w(b: MutSlice[u8], i: usize, v: u32)
+requires(b.len() >= 4 && i <= b.len() - 4) {
+    b[i] = v as u8; b[i + 1] = (v >> 8) as u8; b[i + 2] = (v >> 16) as u8; b[i + 3] = (v >> 24) as u8;
+}
+pub fn put(b: MutSlice[u8], i: usize, v: u64)
+requires(b.len() >= 8 && i <= b.len() - 8) {
+    w(b, i, v as u32); w(b, i + 4, (v >> 32) as u32);
+}
+pub fn zero(b: MutSlice[u8]) { for i in 0usize..b.len() { b[i] = 0; } }
+pub fn blank(b: Slice[u8]) -> bool
+ensures(result || b.len() != 0) { for i in 0usize..b.len() { if b[i] != 0 { return false; } } return true; }
+pub fn copy(dst: MutSlice[u8], at: usize, src: Slice[u8])
+requires(at <= dst.len() && src.len() <= dst.len() - at) {
+    for i in 0usize..src.len() { dst[at + i] = src[i]; }
+}
+
+// Observe clock ordering before accepting a match, and a match before elapsed time.
+pub struct Timer { pub started: u64, pub previous: u64, pub remaining: u32 }
+pub fn timer(now: u64, budget: u32) -> Timer
+ensures(result.started == now && result.previous == now && result.remaining == budget) {
+    return Timer { started: now, previous: now, remaining: budget };
+}
+pub fn sample(inout t: Timer, now: u64, done: bool, timeout: u64) -> u32
+ensures(result != 0 || done)
+ensures(result != BUSY || !done) {
+    if now < t.previous || now < t.started { return CLOCK; }
+    t.previous = now;
+    if t.remaining == 0 { return TIMEOUT; }
+    t.remaining -= 1;
+    if done { return 0; }
+    if t.remaining == 0 || now - t.started >= timeout { return TIMEOUT; }
+    return BUSY;
+}

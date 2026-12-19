@@ -1,0 +1,294 @@
+import std.alloc.mem.{ alloc_typed, free_typed };
+import types.{ Key, Size, Generation, Rows, PAGE, FOLIO, MIB, smaller, copy, fits };
+import owner.{ Policy, Inode, Shard, Run, Clean, node, shard, publish, access, bank, add, get, delta, account, before, policy, recycle, any_dirty, DIRTY, CLEAN, FLIGHT, PLANS, WRITTEN, SCAN };
+import ranges.{ Snapshot, snapshot, lower, first_overlap };
+import clean.{ install, enforce, View };
+import pool.{ pool, data, frame, copied, release, heap, physical, retain };
+
+@export("C")
+pub const IDLE: u32 = 0;
+@export("C")
+pub const ORPHAN: u32 = 1;
+@export("C")
+pub const WAIT: u32 = 2;
+@export("C")
+pub const FLUSH: u32 = 3;
+@export("C")
+pub const NO_MEMORY: u32 = 4;
+@repr(C)
+pub struct Plan {
+    pub status: u32 = 0, pub token: usize = 0, pub key: Key, pub ext: Generation,
+    pub pre_truncate: Size, pub final_size: Size, pub runs: usize = 0,
+    pub bytes: usize = 0, pub secs: u64 = 0, pub nanos: u32 = 0
+}
+pub fn decision(status: u32) -> Plan {
+    return Plan { status: status, key: Key { ..default }, ext: Generation { ..default },
+        pre_truncate: Size { ..default }, final_size: Size { ..default }, ..default };
+}
+@repr(C)
+pub struct Segment { pub offset: u64 = 0, pub view: View }
+// Run views borrow the batch. A caller needing a longer lifetime clones
+// the view before completion.
+pub fn segment(id: usize, token: usize, i: usize) -> Segment {
+    trust(RawPtr) {
+        if id == 0 || token == 0 || (*snapshot(token)).owner != id || i >= (*snapshot(token)).runs.len { return Segment { view: View { ..default }, ..default }; }
+        let r = (*snapshot(token)).runs.get(i);
+        let f = frame(r.b);
+        return Segment { offset: r.start, view: View { token: r.b, data: f.data, phys: f.phys, capacity: f.bytes, len: r.len, ..default } };
+    }
+}
+fn discard_rows(p: usize, cpu: usize, rows: Rows[Run]) can(Alloc) {
+    for i in 0usize..rows.len { release(p, cpu, rows.get(i).b); }
+    rows.release_storage();
+}
+pub linear struct WritebackBatch { address: usize }
+impl WritebackBatch {
+    fn publish(own self) -> usize { let WritebackBatch { address } = move self; return address; }
+    fn finish(own self, id: usize, cpu: usize, s: *mut Shard, reuse: bool) can(Alloc) {
+        let WritebackBatch { address } = move self;
+        let snap = snapshot(address);
+        let rows = trust(RawPtr) { (*snap).runs };
+        for i in 0usize..rows.len {
+            let b = rows.get(i).b;
+            if !reuse || !recycle(id, s, b) { release(bank(id), cpu, b); }
+        }
+        rows.release_storage();
+        free_typed::[Snapshot](snap);
+    }
+}
+// Construct a complete immutable snapshot before detaching the prefix.
+// A failed allocation leaves all extents and truncation intent untouched.
+fn extract(id: usize, cpu: usize, e: *mut Inode, cap: usize) -> Plan can(Alloc) {
+    if e as usize == 0 { return decision(IDLE); }
+    trust(RawPtr) {
+        if (*e).flight != 0 { return decision(WAIT); }
+        if (*e).unlinked { return decision(ORPHAN); }
+        if !(*e).changed() { return decision(IDLE); }
+        let snap = alloc_typed::[Snapshot](1);
+        if snap as usize == 0 { return decision(NO_MEMORY); }
+        * snap = Snapshot { owner: id, runs: Rows::[Run].empty(), trim: (*e).trim, key: (*e).key };
+        let rows = (*e).dirty;
+        var i = 0usize;
+        var taken = 0usize;
+        var tail = 0usize;
+        let p = bank(id);
+        while i < rows.len && taken < cap {
+            let r = rows.get(i);
+            if r.len > cap - taken && taken != 0 { break; }
+            if !(*snap).runs.reserve((*snap).runs.len + 1) {
+                discard_rows(p, cpu, (*snap).runs); free_typed::[Snapshot](snap); return decision(NO_MEMORY);
+            }
+            var len = min(cap, r.len);
+            var j = i + 1;
+            var b = 0usize;
+            if r.len > cap {
+                tail = copied(p, data(r.b) + cap, r.len - cap);
+                if tail != 0 { b = copied(p, data(r.b), cap); }
+            } else {
+                while !physical(r.b) && j < rows.len && len < MIB && len < cap - taken {
+                    let next = rows.get(j);
+                    if next.start != saturating_add(r.start, len as u64) || physical(next.b) || next.len > cap - taken - len || next.len > MIB - len { break; }
+                    len += next.len; j += 1;
+                }
+                if j == i + 1 { b = retain(r.b); }
+                else {
+                    b = heap(p, len);
+                    if b != 0 {
+                        for t in i..j {
+                            let part = rows.get(t);
+                            copy(data(b) + ((part.start - r.start) as usize), data(part.b), part.len);
+                        }
+                    }
+                }
+            }
+            if b == 0 {
+                release(p, cpu, tail); discard_rows(p, cpu, (*snap).runs); free_typed::[Snapshot](snap); return decision(NO_MEMORY);
+            }
+            (*snap).runs.insert((*snap).runs.len, Run { start: r.start, b: b, len: len });
+            taken += len; i = j;
+        }
+        let old = before(e);
+        for j in 0usize..i { release(p, cpu, rows.get(j).b); }
+        if tail != 0 {
+            let r = rows.get(0);
+            *rows.at(0) = Run { start: r.start + (cap as u64), len: r.len - cap, b: tail };
+        } else if i > 0 { (*e).dirty.erase(0, i); }
+        (*e).dirty_bytes -= taken;
+        let batch = WritebackBatch { address: snap as usize };
+        (*e).flight = (move batch).publish();
+        (*e).invalid = false;
+        (*e).trim = Size { ..default };
+        var plan = Plan { status: FLUSH, key: (*e).key, token: (*e).flight, ext: (*e).ext, pre_truncate: (*snap).trim,
+            final_size: Size { ..default }, runs: (*snap).runs.len, bytes: taken, secs: (*e).secs, nanos: (*e).nanos };
+        if (*e).dirty.len == 0 { plan.final_size = (*e).size; (*e).first.known = false; }
+        let _ = add(id, FLIGHT, 1);
+        let _ = account(id, e, old, false);
+        let _ = add(id, PLANS, 1); let _ = add(id, WRITTEN, taken);
+        return plan;
+    }
+}
+pub fn step(id: usize, cpu: usize, key: Key) -> Plan can(Alloc, LockLevel <= 1) {
+    if id == 0 { return decision(IDLE); }
+    let limit = policy(id).pass;
+    return access::[Plan](id, key, true, |s, k| { return extract(id, cpu, node(trust(RawPtr) { (*s).find(k) }), limit); });
+}
+fn eligible(e: *mut Inode, now: u64, expiry: u64, force: bool) -> bool {
+    return trust(RawPtr) { !(*e).key.virtual_inode() && (*e).flight == 0 && !(*e).unlinked && !(*e).retry && (*e).changed()
+        && (force || ((*e).first.known && saturating_sub(now, (*e).first.value) >= expiry)) };
+}
+pub fn needed(id: usize, mount: u64, now: u64, failed: bool) -> bool {
+    if id == 0 || (!failed && !any_dirty(id)) { return false; }
+    let pol = if failed { Policy { ..default } } else { policy(id) };
+    if !failed && get(id, DIRTY) >= pol.background { return true; }
+    for i in 0usize..64usize {
+        let s = shard(id, i);
+        let g = trust(RawPtr) { (*s).lock.read() };
+        defer (move g).unlock();
+        trust(RawPtr) {
+            for j in 0usize..(*s).entries.len {
+                let e = node((*s).entries.get(j).addr);
+                if failed {
+                    if (*e).key.mount == mount && !(*e).unlinked && (*e).retry { return true; }
+                } else if eligible(e, now, pol.expire, false) { return true; }
+            }
+        }
+    }
+    return false;
+}
+fn select_plan(id: usize, cpu: usize, mount: u64, now: u64, expiry: u64, force: bool, cap: usize) -> Plan can(Alloc) {
+    for step_index in 0usize..64usize {
+        let s = shard(id, add(id, SCAN, 1));
+        let g = trust(RawPtr) { (*s).lock.write() };
+        defer (move g).unlock();
+        defer publish(s);
+        var best = null_mut::[Inode]();
+        var age = u64.MAX;
+        var tick = u64.MAX;
+        trust(RawPtr) {
+            for i in 0usize..(*s).entries.len {
+                let e = node((*s).entries.get(i).addr);
+                if (*e).key.mount != mount || !eligible(e, now, expiry, force) { continue; }
+                let t = if (*e).first.known { (*e).first.value } else { u64.MAX };
+                if best as usize == 0 || t < age || (t == age && (*e).tick < tick) { best = e; age = t; tick = (*e).tick; }
+            }
+        }
+        if best as usize != 0 { return extract(id, cpu, best, cap); }
+    }
+    return decision(IDLE);
+}
+pub fn batch(id: usize, cpu: usize, mount: u64, now: u64, force: bool, out: *mut Plan, n: usize, bytes: usize) -> usize can(Alloc, LockLevel <= 1) {
+    if id == 0 || n == 0 || !fits::[Plan](out as usize, n) || (!force && !any_dirty(id)) { return 0; }
+    let pol = policy(id);
+    let active = get(id, DIRTY) >= pol.background;
+    var left = max(bytes, PAGE);
+    var count = 0usize;
+    while count < n && left >= PAGE {
+        let plan = select_plan(id, cpu, mount, now, pol.expire, force || active, min(left, pol.pass));
+        if plan.status != FLUSH { break; }
+        trust(RawPtr) { *ptr_add(out, count) = plan; }
+        left -= plan.bytes; count += 1;
+    }
+    return count;
+}
+// Reinsert only holes left by newer writes. Allocate the hole list first
+// so a failed attempt can retry completion with the same live token.
+fn restore(p: usize, cpu: usize, e: *mut Inode, snap: *mut Snapshot) -> bool can(Alloc) {
+    var holes = Rows::[Run].empty();
+    trust(RawPtr) {
+        let rows = (*e).dirty;
+        for i in 0usize..(*snap).runs.len {
+            let r = (*snap).runs.get(i);
+            let end = if (*e).trim.known { min((*e).trim.value, r.end()) } else { r.end() };
+            var cursor = r.start;
+            while cursor < end {
+                let j = first_overlap(rows, cursor);
+                var stop = end;
+                if j < rows.len {
+                    let next = rows.get(j);
+                    if next.start <= cursor { cursor = next.end(); continue; }
+                    stop = min(end, next.start);
+                }
+                if !holes.reserve(holes.len + 1) { discard_rows(p, cpu, holes); return false; }
+                let n = (stop - cursor) as usize;
+                let b = copied(p, data(r.b) + ((cursor - r.start) as usize), n);
+                if b == 0 { discard_rows(p, cpu, holes); return false; }
+                holes.insert(holes.len, Run { start: cursor, len: n, b: b });
+                cursor = stop;
+            }
+        }
+        if !(*e).dirty.reserve(rows.len + holes.len) { discard_rows(p, cpu, holes); return false; }
+        for i in 0usize..holes.len {
+            let r = holes.get(i);
+            (*e).dirty.insert(lower((*e).dirty, r.start), r);
+            (*e).dirty_bytes += r.len;
+        }
+        holes.release_storage();
+        (*e).trim = smaller((*e).trim, (*snap).trim);
+        (*e).retry = (*e).changed();
+    }
+    return true;
+}
+fn promote(p: usize, cpu: usize, e: *mut Inode, rows: Rows[Run], tick: u64) can(Alloc) {
+    for i in 0usize..rows.len {
+        let r = rows.get(i);
+        if r.start % 65536 != 0 || r.len == 0 || r.len > FOLIO { continue; }
+        if r.len < FOLIO && !trust(RawPtr) { (*e).size.known && (*e).size.value == r.end() } { continue; }
+        let b = retain(r.b);
+        if b == 0 { continue; }
+        let item = Clean { b: b, index: r.start / 65536, len: r.len, tick: tick, touched: AtomicU64.new(0) };
+        if !install(p, cpu, e, move item, false) { release(p, cpu, b); }
+    }
+}
+@repr(C)
+pub struct Completion { pub done: bool = false, pub committed: Size, pub generation: u64 = 0, pub grew: bool = false }
+fn complete_locked(id: usize, cpu: usize, s: *mut Shard, k: Key, token: usize, error: u32, allow: bool, reuse: bool) -> Completion can(Alloc) {
+    let p = bank(id);
+    let snap = snapshot(token);
+    var result = Completion { committed: Size { ..default }, ..default };
+    trust(RawPtr) {
+        let tick = (*s).advance();
+        let e = node((*s).find(k));
+        if e as usize != 0 && (*e).flight == token {
+            let old = before(e);
+            if !(*e).invalid {
+                if error != 0 || (*e).unlinked {
+                    if !restore(p, cpu, e, snap) { return result; }
+                    if error != 0 { (*e).errseq = (*e).errseq +% 1; (*e).error = error; }
+                } else {
+                    (*e).retry = false;
+                    if !(*e).changed() {
+                        result.committed = (*e).size;
+                        if allow { promote(p, cpu, e, (*snap).runs, tick); }
+                    }
+                }
+            }
+            (*e).flight = 0; (*e).invalid = false;
+            if !(*e).changed() {
+                (*e).first.known = false;
+                if !(*e).unlinked { (*e).size = Size { ..default }; }
+            }
+            let _ = account(id, e, old, false);
+            result.grew = (*e).clean_bytes > old.clean;
+            if (*e).empty() { (*s).remove(p, cpu, (*s).position(k)); }
+            else { (*e).tick = tick; result.generation = (*e).generation; }
+        }
+        let h = (*pool(p)).hooks;
+        let notify = h.complete;
+        notify(h.ctx, k, result.committed, result.generation);
+    }
+    let owned = WritebackBatch { address: token };
+    (move owned).finish(id, cpu, s, reuse);
+    result.done = true;
+    return result;
+}
+pub fn finish(id: usize, cpu: usize, token: usize, error: u32, reuse: bool) -> Completion can(Alloc, LockLevel <= 1) {
+    if id == 0 || token == 0 || trust(RawPtr) { (*snapshot(token)).owner } != id { return Completion { committed: Size { ..default }, ..default }; }
+    let key = trust(RawPtr) { (*snapshot(token)).key };
+    let allow = get(id, CLEAN) < policy(id).clean;
+    let result = access::[Completion](id, key, true, |s, k| {
+            return complete_locked(id, cpu, s, k, token, error, allow, reuse);
+        });
+    if result.done { let _ = delta(id, FLIGHT, 1, 0); }
+    if result.grew { enforce(id, cpu, false); }
+    return result;
+}

@@ -1,0 +1,301 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import wire.{ Address, UNIX, INET, INET6, STREAM, DGRAM, SEQPACKET, FLAGS, INVALID, BADFD, AGAIN, NOMEM, NOTCONN, REFUSED, decode, encode, ipv4, local, same, parse };
+import queue.{ Ledger };
+import socket.{ Socket, Cred };
+import dns.{ send };
+
+struct Binding { addr: Address, id: u64 }
+pub linear struct Table {
+    pub sockets: LinearVec[Socket], names: Vec[Binding], pub book: Ledger,
+    last: u64, next: u64, pub ip: u32,
+}
+impl Table {
+    pub fn new() -> Table {
+        return Table { sockets: LinearVec::[Socket].new(), names: Vec::[Binding].new(), book: Ledger.new(), last: 0, next: 1, ip: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Table { sockets, names, book, last: _, next: _, ip: _ } = move self;
+        (move sockets).dispose();
+        (move names).dispose();
+        (move book).dispose();
+    }
+    fn find(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.sockets.len() { if self.sockets.at[i].id == id { return Some(i); } }
+        return None;
+    }
+    pub fn lookup(self, id: u64) -> Option[usize] {
+        let i = self.find(id) ?? return None;
+        if self.sockets.at[i].pending { return None; }
+        return Some(i);
+    }
+    fn binding(self, addr: Address) -> Option[usize] {
+        for i in 0usize..self.names.len() { if same(self.names.at[i].addr, addr) { return Some(i); } }
+        return None;
+    }
+    fn resolve(self, addr: Address, kind: u32) -> Result[usize, i64] {
+        if addr.family != UNIX { return Err(-97); }
+        if addr.length == 0 { return Err(INVALID); }
+        let k = self.binding(addr) ?? return Err(if addr.bytes[0] == 0 { REFUSED } else { -2i64 });
+        let i = self.find(self.names.at[k].id) ?? return Err(REFUSED);
+        if self.sockets.at[i].kind != kind { return Err(-91); }
+        return Ok(i);
+    }
+    pub fn open(inout self, family: u32, ty: u32, who: Cred) -> i64 can(Alloc) {
+        if family != UNIX && family != INET && family != INET6 { return -97; }
+        let kind = ty & 15;
+        if kind != STREAM && kind != DGRAM && (family != UNIX || kind != SEQPACKET) { return -93; }
+        if family == UNIX && (ty & ~(FLAGS | 15u32)) != 0 { return INVALID; }
+        if self.last >= i64.MAX as u64 || self.next > i64.MAX as u64 { return -75; }
+        let id = self.last + 1;
+        let s = Socket.new(id, family, ty, who, self.next, self.ip);
+        try self.sockets.push_or_dispose(move s) else |e| return NOMEM;
+        self.last = id;
+        if family != UNIX { self.next += 1; }
+        return id as i64;
+    }
+    pub fn pair(inout self, family: u32, ty: u32, who: Cred, ids: MutSlice[u64]) -> i64 can(Alloc) {
+        if family != UNIX { return -97; }
+        if ids.len() < 2 { return INVALID; }
+        try self.sockets.reserve(2) else |e| return NOMEM;
+        let i = self.sockets.len();
+        let a = self.open(UNIX, ty, who);
+        if a < 0 { return a; }
+        let b = self.open(UNIX, ty, who);
+        if b < 0 { self.drop_one(i); return b; }
+        for j in i..i + 2 {
+            let s = inout self.sockets.at[j];
+            s.attach(if j == i { b as u64 } else { a as u64 }, local(UNIX), who);
+            s.paired = true;
+            if s.kind == STREAM { s.opts.snd = 65536; s.opts.rcv = 65536; }
+        }
+        ids[0] = a as u64;
+        ids[1] = b as u64;
+        return 0;
+    }
+    pub fn bind(inout self, i: usize, raw: Slice[u8]) -> i64 can(Alloc) {
+        if self.sockets.at[i].family != UNIX { return 0; }
+        if self.sockets.at[i].addr.length != 0 { return INVALID; }
+        var a = try decode(raw) else |e| return e;
+        if a.family != UNIX { return -97; }
+        if a.length == 0 {
+            a.length = 6;
+            for k in 0usize..1048576usize {
+                let key = ((self.last as usize) + k) & 0xfffff;
+                for j in 0usize..5usize {
+                    let digit = ((key >> ((4 * j) as usize)) & 15) as u8;
+                    a.bytes[5 - j] = if digit < 10 { '0' + digit } else { 'a' + digit - 10 };
+                }
+                if self.binding(a) == None { break; }
+            }
+        }
+        if self.binding(a) != None { return -98; }
+        try self.names.push(Binding { addr: a, id: self.sockets.at[i].id }) else |e| return NOMEM;
+        self.sockets.at[i].addr = a;
+        return 0;
+    }
+    pub fn unlink(inout self, raw: Slice[u8]) -> i64 {
+        let a = try decode(raw) else |e| return e;
+        if a.family != UNIX || a.length == 0 || a.bytes[0] == 0 { return INVALID; }
+        let i = self.binding(a) ?? return -2;
+        let _ = self.names.swap_remove(i);
+        return 0;
+    }
+    pub fn listen(inout self, i: usize, backlog: i32, who: Cred) -> i64 {
+        let s = inout self.sockets.at[i];
+        if s.family != UNIX || s.kind == DGRAM { return -95; }
+        if s.addr.length == 0 || s.peer != 0 { return INVALID; }
+        s.owner = who;
+        s.listener.active = true;
+        s.listener.backlog = max(1usize, max(0i32, backlog) as usize);
+        return 0;
+    }
+    pub fn connect(inout self, i: usize, raw: Slice[u8], who: Cred) -> i64 can(Alloc) {
+        let family = self.sockets.at[i].family;
+        let kind = self.sockets.at[i].kind;
+        if family == UNIX && kind == DGRAM && raw.len() >= 2 && raw[0] == 0 && raw[1] == 0 {
+            self.sockets.at[i].attach(0, local(UNIX), Cred { ..default });
+            return 0;
+        }
+        if family == INET && raw.len() < 16 { return INVALID; }
+        let a = try decode(raw) else |e| return e;
+        if a.family != family { return -97; }
+        if family != UNIX {
+            let s = inout self.sockets.at[i];
+            if kind == DGRAM { s.dest = a; return 0; }
+            let status = s.tcp.begin();
+            if status == -115 { s.dest = a; s.error = 0; }
+            return status;
+        }
+        let j = try self.resolve(a, kind) else |e| return e;
+        let server = self.sockets.at[j].owner;
+        let client = self.sockets.at[i].id;
+        if kind == DGRAM {
+            let other = self.sockets.at[j].id;
+            if self.sockets.at[j].peer != 0 && self.sockets.at[j].peer != client { return -1; }
+            self.sockets.at[i].attach(other, a, Cred { ..default });
+            return 0;
+        }
+        if self.sockets.at[i].peer != 0 { return -106; }
+        if self.sockets.at[i].listener.active { return INVALID; }
+        if !self.sockets.at[j].listener.active || self.sockets.at[j].rd { return REFUSED; }
+        if self.sockets.at[j].listener.queue.len() >= self.sockets.at[j].listener.backlog { return AGAIN; }
+        try self.sockets.at[j].listener.queue.reserve(1) else |e| return NOMEM;
+        let child = self.open(UNIX, kind, server);
+        if child < 0 { return child; }
+        let k = self.sockets.len() - 1;
+        let source = self.sockets.at[i].addr;
+        let opts = self.sockets.at[j].opts;
+        self.sockets.at[k].addr = a;
+        self.sockets.at[k].opts = opts;
+        self.sockets.at[k].pending = true;
+        self.sockets.at[k].attach(client, source, who);
+        self.sockets.at[i].attach(child as u64, a, server);
+        let _ = self.sockets.at[j].listener.queue.push(child as u64);
+        return 0;
+    }
+    pub fn accept(inout self, i: usize, flags: u32) -> i64 {
+        if (flags & ~FLAGS) != 0 || !self.sockets.at[i].listener.active { return INVALID; }
+        let child = self.sockets.at[i].listener.queue.remove(0) ?? return AGAIN;
+        let k = self.find(child) ?? return REFUSED;
+        self.sockets.at[k].pending = false;
+        self.sockets.at[k].flags = flags;
+        return child as i64;
+    }
+    pub fn name(self, i: usize, remote: bool, dst: MutSlice[u8]) -> i64 {
+        let s = self.sockets.at[i];
+        if remote {
+            if s.family == UNIX && s.peer == 0 { return NOTCONN; }
+            if s.family != UNIX && s.kind == STREAM && s.dest.service == 0 { return NOTCONN; }
+            return encode(s.dest, dst);
+        }
+        if s.family == INET && s.kind == STREAM && self.ip != 0 {
+            if s.addr.bytes[0] == 0 && s.addr.bytes[1] == 0 && s.addr.bytes[2] == 0 && s.addr.bytes[3] == 0 {
+                return encode(ipv4(self.ip, s.addr.service), dst);
+            }
+        }
+        return encode(s.addr, dst);
+    }
+    fn room(self, i: usize, j: usize) -> usize {
+        let high = min(self.sockets.at[i].opts.snd, self.sockets.at[j].opts.rcv);
+        return high - min(high, self.sockets.at[j].rx.size);
+    }
+    pub fn poll(self, i: usize) -> i64 {
+        let s = self.sockets.at[i];
+        if s.family != UNIX && s.kind == STREAM { return s.tcp.poll(!s.rx.empty(), s.opts.snd); }
+        var bits = if s.rx.empty() { 0i64 } else { 1i64 };
+        if s.family != UNIX { return bits | 4; }
+        if s.rd || s.eof { bits |= 0x2001; }
+        if s.gone || ((s.rd || s.eof) && (s.wr || s.broken)) { bits |= 16; }
+        if s.listener.active {
+            if !s.listener.queue.is_empty() { bits |= 1; }
+            return bits;
+        }
+        // An established Unix socket remains writable for poll after shutdown.
+        // The pipe pair reports a write error when its reader disappears.
+        if s.error != 0 { bits |= 8; }
+        if s.gone && s.paired && s.kind == STREAM { return bits | 8; }
+        if s.kind != DGRAM && s.peer == 0 { return bits | 20; }
+        if s.gone || s.wr || s.broken { return bits | 4; }
+        if let Some(j) = self.find(s.peer) {
+            if self.room(i, j) > 0 { bits |= 4; }
+        } else if s.kind == DGRAM { bits |= 4; }
+        return bits;
+    }
+    pub fn write(inout self, i: usize, data: Slice[u8], raw: Slice[u8], control: Slice[u8], ids: Slice[u64]) -> i64 can(Alloc) {
+        let family = self.sockets.at[i].family;
+        let kind = self.sockets.at[i].kind;
+        if family != UNIX {
+            if ids.len() != 0 { return -95; }
+            let s = inout self.sockets.at[i];
+            if kind == STREAM { return s.tcp.send(data, s.opts.snd); }
+            if raw.len() > 0 {
+                if let Ok(a) = decode(raw) { if a.family == family { s.dest = a; } }
+            }
+            return send(data, s.dest, inout self.next, inout s.queries, inout s.rx, inout self.book);
+        }
+        var none = [0u64; 0];
+        let count = parse(control, none.as_mut_slice());
+        if count < 0 { return count; }
+        if count as usize != ids.len() { return BADFD; }
+        if self.sockets.at[i].wr { return -32; }
+        let peer = self.sockets.at[i].peer;
+        var j = 0usize;
+        if kind == DGRAM && raw.len() != 0 {
+            let a = try decode(raw) else |e| return e;
+            j = try self.resolve(a, kind) else |e| return e;
+        } else {
+            if peer == 0 { return if kind == DGRAM { -89i64 } else { NOTCONN }; }
+            j = self.find(peer) ?? return if kind == DGRAM { REFUSED } else { -32i64 };
+        }
+        if self.sockets.at[j].rd { return -32; }
+        if self.sockets.at[j].peer != 0 && self.sockets.at[j].peer != self.sockets.at[i].id { return -1; }
+        let packet = kind != STREAM;
+        if packet && data.len() > min(self.sockets.at[i].opts.snd, self.sockets.at[j].opts.rcv) { return -90; }
+        let room = self.room(i, j);
+        if room == 0 || (packet && data.len() > room) { return AGAIN; }
+        var source = self.sockets.at[i].addr;
+        if source.length == 0 { source.family = 0; }
+        let n = min(room, data.len());
+        return self.sockets.at[j].rx.push(data[..n], source, ids, packet, inout self.book);
+    }
+    pub fn shutdown(inout self, i: usize, how: u32) -> i64 can(Alloc) {
+        if self.sockets.at[i].family != UNIX {
+            if self.sockets.at[i].kind == STREAM { self.sockets.at[i].tcp.finish = true; }
+            return 0;
+        }
+        if how > 2 { return INVALID; }
+        let read = how != 1;
+        let write = how != 0;
+        if read { self.sockets.at[i].rd = true; }
+        if write { self.sockets.at[i].wr = true; }
+        if self.sockets.at[i].kind != DGRAM {
+            let peer = self.sockets.at[i].peer;
+            if let Some(j) = self.find(peer) {
+                if read { self.sockets.at[j].broken = true; }
+                if write { self.sockets.at[j].eof = true; }
+            }
+        }
+        return 0;
+    }
+    fn drop_one(inout self, i: usize) can(Alloc) {
+        if let Some(item) = self.sockets.swap_remove(i) {
+            var s = move item;
+            s.rx.clear(inout self.book);
+            if let Some(k) = self.binding(s.addr) {
+                if self.names.at[k].id == s.id {
+                    if s.addr.bytes[0] == 0 { let _ = self.names.swap_remove(k); }
+                    else { self.names.at[k].id = 0; }
+                }
+            }
+            if let Some(j) = self.find(s.peer) {
+                if s.kind != DGRAM && self.sockets.at[j].peer == s.id {
+                    self.sockets.at[j].broken = true;
+                    self.sockets.at[j].eof = true;
+                    self.sockets.at[j].gone = true;
+                }
+            }
+            (move s).dispose();
+        }
+    }
+    pub fn close(inout self, id: u64) -> i64 can(Alloc) {
+        var i = self.lookup(id) ?? return BADFD;
+        while !self.sockets.at[i].listener.queue.is_empty() {
+            let child = self.sockets.at[i].listener.queue.pop() ?? break;
+            if let Some(k) = self.find(child) { self.drop_one(k); }
+            i = self.find(id) ?? return BADFD;
+        }
+        self.drop_one(i);
+        return 0;
+    }
+    pub fn teardown(inout self, ids: MutSlice[u64]) -> i64 can(Alloc) {
+        if ids.len() < self.book.count() { return -28; }
+        while self.sockets.len() != 0 { self.drop_one(self.sockets.len() - 1); }
+        let n = self.book.drain(ids);
+        let last = self.last;
+        let old = move self;
+        self = Table.new();
+        self.last = last;
+        (move old).dispose();
+        return n as i64;
+    }
+}

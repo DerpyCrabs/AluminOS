@@ -1,0 +1,231 @@
+import std.alloc.vec.{ Vec };
+// The caller chooses the byte budget before allocating an output surface.
+@extern("C") fn WebPGetInfo(data: *u8, n: usize, w: *mut i32, h: *mut i32) -> i32;
+@extern("C") fn WebPDecodeRGBAInto(data: *u8, n: usize, dst: *mut u8, size: usize, stride: i32) -> *mut u8;
+pub struct Dimensions { pub width: u32, pub height: u32, pub bytes: usize }
+pub enum ImageErr { Invalid, Limit, ShortBuffer, Allocation, Encode }
+
+pub fn webp_info(data: Slice[u8], limit: usize) -> Result[Dimensions, ImageErr] can(Ffi) {
+    ensure(data.len() != 0usize, ImageErr.Invalid);
+    var w = 0i32;
+    var h = 0i32;
+    let rc = trust(RawPtr) { WebPGetInfo(raw_ptr(data[0]), data.len(), raw_mut(inout w), raw_mut(inout h)) };
+    ensure(rc != 0i32 && w > 0i32 && h > 0i32, ImageErr.Invalid);
+    ensure(w <= i32.MAX / 4i32, ImageErr.Limit);
+    let stride = (w * 4i32) as usize;
+    ensure((h as usize) <= limit / stride, ImageErr.Limit);
+    return Ok(Dimensions { width: w as u32, height: h as u32, bytes: stride * (h as usize) });
+}
+
+// Failure may leave partially decoded pixels. Publish only after Ok.
+pub fn webp_rgba(data: Slice[u8], dst: MutSlice[u8]) -> Result[Dimensions, ImageErr] can(Ffi, Alloc) {
+    let info = try webp_info(data, usize.MAX);
+    ensure(dst.len() >= info.bytes, ImageErr.ShortBuffer);
+    let out = trust(RawPtr) {
+        WebPDecodeRGBAInto(raw_ptr(data[0]), data.len(), raw_mut(inout dst[0]), info.bytes, (info.width * 4u32) as i32)
+    };
+    ensure(!ptr_is_null(out), ImageErr.Invalid);
+    return Ok(info);
+}
+
+// Tightly packed, straight-alpha RGBA8. Owned decodes cap pixel storage
+// at 256 MiB before allocating. JPEG ignores alpha and decodes opaque.
+pub linear struct Image { pub width: u32, pub height: u32, pub pixels: Vec[u8] }
+impl Image {
+    pub fn dispose(own self) can(Alloc) {
+        let Image { width: _, height: _, pixels } = move self;
+        (move pixels).dispose();
+    }
+}
+
+const MAX_BYTES: usize = 268435456usize;
+fn packed_size(w: u32, h: u32, channels: usize) -> Result[usize, ImageErr] {
+    ensure(w != 0u32 && h != 0u32, ImageErr.Invalid);
+    ensure((w as usize) <= MAX_BYTES / channels / (h as usize), ImageErr.Limit);
+    return Ok((w as usize) * (h as usize) * channels);
+}
+
+fn allocate(w: u32, h: u32) -> Result[Image, ImageErr] can(Alloc) {
+    let n = try packed_size(w, h, 4usize);
+    let pixels = try Vec::[u8].filled(n, 0u8) else |e| return Err(ImageErr.Allocation);
+    return Ok(Image { width: w, height: h, pixels: move pixels });
+}
+
+// libpng16 simplified API confines all longjmp handling to libpng.
+const PNG_FORMAT_RGBA: u32 = 3u32;
+@repr(C)
+struct PngImage {
+    opaque: *mut u8, version: u32, width: u32, height: u32, format: u32,
+    flags: u32, entries: u32, status: u32, message: [u8; 64],
+}
+fn png(w: u32, h: u32) -> PngImage {
+    return PngImage { opaque: null_mut::[u8](), version: 1u32, width: w, height: h,
+        format: PNG_FORMAT_RGBA, flags: 0u32, entries: 0u32, status: 0u32, message: [0u8; 64] };
+}
+@extern("C") fn png_image_free(image: *mut PngImage);
+@extern("C") fn png_image_begin_read_from_memory(image: *mut PngImage, src: *u8, n: usize) -> i32;
+@extern("C") fn png_image_finish_read(image: *mut PngImage, bg: *u8, dst: *mut u8, stride: i32, map: *mut u8) -> i32;
+
+pub fn png_decode(data: Slice[u8]) -> Result[Image, ImageErr] can(Ffi, Alloc) {
+    ensure(data.len() > 0usize, ImageErr.Invalid);
+    var header = png(0u32, 0u32);
+    let p = trust(RawPtr) { raw_mut(inout header) };
+    defer png_image_free(p);
+    ensure(png_image_begin_read_from_memory(p, trust(RawPtr) { raw_ptr(data[0]) }, data.len()) != 0i32, ImageErr.Invalid);
+    header.format = PNG_FORMAT_RGBA;
+    var image = try allocate(header.width, header.height);
+    errdefer (move image).dispose();
+    ensure(png_image_finish_read(p, null_ptr::[u8](), image.pixels.as_mut_ptr(), 0i32, null_mut::[u8]()) != 0i32, ImageErr.Invalid);
+    return Ok(move image);
+}
+
+pub fn webp_decode(data: Slice[u8]) -> Result[Image, ImageErr] can(Alloc, Ffi) {
+    let info = try webp_info(data, MAX_BYTES);
+    var image = try allocate(info.width, info.height);
+    errdefer (move image).dispose();
+    let _ = try webp_rgba(data, image.pixels.as_mut_slice());
+    return Ok(move image);
+}
+
+@view
+pub struct ImageView { pub width: u32, pub height: u32, pub stride: usize, pub pixels: Slice[u8] }
+
+impl ImageView {
+    pub fn validate(self) -> Result[(), ImageErr] {
+        let _ = try packed_size(self.width, self.height, 4usize);
+        let row = (self.width as usize) * 4usize;
+        ensure(self.stride >= row && self.pixels.len() >= row, ImageErr.ShortBuffer);
+        ensure((self.height as usize) - 1usize <= (self.pixels.len() - row) / self.stride, ImageErr.ShortBuffer);
+        return Ok(());
+    }
+}
+
+import std.core.math.{ sin_f64, PI };
+
+// Separable Lanczos3. Widen support during reduction and accumulate
+// premultiplied samples so hidden RGB cannot bleed into visible edges.
+struct Kernel { first: usize, end: usize, center: f64, radius: f64 }
+fn kernel(i: usize, src: usize, dst: usize) -> Kernel {
+    let scale = (src as f64) / (dst as f64);
+    let center = ((i as f64) + 0.5) * scale - 0.5;
+    let radius = if scale > 1.0 { scale } else { 1.0 };
+    let support = 3.0 * radius;
+    let first = if center > support { (center - support) as usize } else { 0usize };
+    let end = ((center + support) as usize) + 1usize;
+    return Kernel { first: first, end: if end < src { end } else { src }, center: center, radius: radius };
+}
+fn weight(k: Kernel, i: usize) -> f64 {
+    let d = (i as f64) - k.center;
+    let distance = if d < 0.0 { -d } else { d };
+    let x = distance / k.radius;
+    if x == 0.0 { return 1.0; }
+    if x >= 3.0 || x == 1.0 || x == 2.0 { return 0.0; }
+    let a = PI * x;
+    return 3.0 * sin_f64(a) * sin_f64(a / 3.0) / (a * a);
+}
+fn channel(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8; }
+    if v >= 255.0 { return 255u8; }
+    return (v + 0.5) as u8;
+}
+
+fn accumulate(inout pixel: [f64; 4], pixels: Slice[u8], base: usize, f: f64) {
+    let alpha = f * (pixels[base + 3usize] as f64);
+    for c in 0usize..3usize { pixel[c] += alpha * (pixels[base + c] as f64); }
+    pixel[3] += alpha;
+}
+
+fn store_pixel(inout dst: MutSlice[u8], base: usize, pixel: [f64; 4], total: f64) {
+    let alpha = channel(pixel[3] / total);
+    if alpha > 0u8 {
+        for c in 0usize..3usize { dst[base + c] = channel(pixel[c] / pixel[3]); }
+    }
+    dst[base + 3usize] = alpha;
+}
+
+struct TapSpan { first: usize, count: usize, offset: usize, total: f64 }
+fn build_taps(src: usize, dst: usize, inout spans: Vec[TapSpan], inout weights: Vec[f64]) -> Result[(), ImageErr] can(Alloc) {
+    try spans.reserve(dst) else |e| return Err(ImageErr.Allocation);
+    for i in 0usize..dst {
+        let k = kernel(i, src, dst);
+        let off = weights.len();
+        var total = 0.0;
+        for j in k.first..k.end {
+            let f = weight(k, j);
+            total += f;
+            try weights.push(f) else |e| return Err(ImageErr.Allocation);
+        }
+        try spans.push(TapSpan { first: k.first, count: k.end - k.first, offset: off, total: total }) else |e| return Err(ImageErr.Allocation);
+    }
+    return Ok(());
+}
+
+pub fn resize_rgba(src: ImageView, dst_w: u32, dst_h: u32) -> Result[Image, ImageErr] can(Alloc) {
+    try src.validate();
+    var image = try allocate(dst_w, dst_h);
+    errdefer (move image).dispose();
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    // Filter the shrinking axis first to bound intermediate storage.
+    let horizontal = w * sh <= h * sw;
+    let inner = if horizontal { w } else { h };
+    let outer = if horizontal { h } else { w };
+    let a = if horizontal { sw } else { sh };
+    let b = if horizontal { sh } else { sw };
+    var tmp = try Vec::[[f64; 4]].filled(inner * b, [0.0; 4]) else |e| return Err(ImageErr.Allocation);
+    defer (move tmp).dispose();
+    var inner_spans = Vec::[TapSpan].new();
+    defer (move inner_spans).dispose();
+    var inner_weights = Vec::[f64].new();
+    defer (move inner_weights).dispose();
+    try build_taps(a, inner, inout inner_spans, inout inner_weights);
+    var outer_spans = Vec::[TapSpan].new();
+    defer (move outer_spans).dispose();
+    var outer_weights = Vec::[f64].new();
+    defer (move outer_weights).dispose();
+    try build_taps(b, outer, inout outer_spans, inout outer_weights);
+    let is_slice = inner_spans.as_slice();
+    let iw_slice = inner_weights.as_slice();
+    let os_slice = outer_spans.as_slice();
+    let ow_slice = outer_weights.as_slice();
+    let tmp_mut = tmp.as_mut_slice();
+    for y in 0usize..b {
+        for x in 0usize..inner {
+            let sp = is_slice[x];
+            var pixel = [0.0; 4];
+            for t in 0usize..sp.count {
+                let j = sp.first + t;
+                let base = if horizontal { y * src.stride + j * 4usize } else { j * src.stride + y * 4usize };
+                accumulate(inout pixel, src.pixels, base, iw_slice[sp.offset + t]);
+            }
+            for c in 0usize..4usize { pixel[c] = pixel[c] / sp.total; }
+            tmp_mut[y * inner + x] = pixel;
+        }
+    }
+    let tmp_slice = tmp.as_slice();
+    var dst = image.pixels.as_mut_slice();
+    for y in 0usize..outer {
+        let sp = os_slice[y];
+        for x in 0usize..inner {
+            var pixel = [0.0; 4];
+            for t in 0usize..sp.count {
+                let j = sp.first + t;
+                let f = ow_slice[sp.offset + t];
+                let sample = tmp_slice[j * inner + x];
+                for c in 0usize..4usize { pixel[c] += f * sample[c]; }
+            }
+            let base = 4usize * (if horizontal { y * w + x } else { x * w + y });
+            store_pixel(inout dst, base, pixel, sp.total);
+        }
+    }
+    return Ok(move image);
+}
+
+pub fn webp_decode_rgba(data: Slice[u8]) -> Result[Image, ImageErr] can(Alloc, Ffi) {
+    return webp_decode(data);
+}
+pub fn png_decode_rgba(data: Slice[u8]) -> Result[Image, ImageErr] can(Alloc, Ffi) {
+    return png_decode(data);
+}

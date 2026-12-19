@@ -1,0 +1,319 @@
+import std.core.storage.{ replace };
+import common.{ bytes, copy_out, WrcResult, ok, pair, fail };
+import std.alloc.vec.{ Vec, LinearVec };
+
+@repr(C)
+pub struct WrcThread {
+    pub tid: u64 = 0, pub teb: u64 = 0, pub expansion: u64 = 0, pub start: u64 = 0,
+    pub low: u64 = 0, pub high: u64 = 0, pub affinity: u64 = 0, pub priority: i32 = 0,
+    pub suspended: u32 = 0, pub code: u32 = 259, pub exited: bool = false,
+    pub last_error: u32 = 0, pub status: u32 = 0, pub socket_error: i32 = 0,
+    pub fiber: u64 = 0, pub alertable: bool = false
+}
+
+@repr(C)
+pub struct WrcFiber {
+    pub id: u64 = 0, pub start: u64 = 0, pub param: u64 = 0, pub context: u64 = 0,
+    pub low: u64 = 0, pub high: u64 = 0, pub running: u64 = 0, pub primary: bool = false
+}
+
+struct Slot { live: bool, callback: u64 }
+struct Cell { tid: u64, fiber: u64, index: usize, value: u64 }
+struct Work { tid: u64, callback: u64, value: u64 }
+linear struct Worker { state: WrcThread, context: Vec[u8], apcs: Vec[Work] }
+impl Worker {
+    pub fn dispose(own self) can(Alloc) {
+        let Worker { state: _, context, apcs } = move self;
+        (move context).dispose(); (move apcs).dispose();
+    }
+}
+
+const TLS: usize = 1088usize;
+const FLS: usize = 128usize;
+fn index_of(slot: u32, fls: bool) -> Option[usize] {
+    if fls {
+        if (slot as usize) >= FLS { return None; }
+        return Some(TLS + (slot as usize));
+    }
+    if (slot as usize) >= TLS { return None; }
+    return Some(slot as usize);
+}
+
+pub linear struct Threads {
+    workers: LinearVec[Worker], fibers: Vec[WrcFiber], slots: Vec[Slot], cells: Vec[Cell], cleanup: Vec[Work]
+}
+
+impl Threads {
+    pub fn new() -> Threads {
+        return Threads { workers: LinearVec::[Worker].new(), fibers: Vec::[WrcFiber].new(), slots: Vec::[Slot].new(),
+            cells: Vec::[Cell].new(), cleanup: Vec::[Work].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Threads { workers, fibers, slots, cells, cleanup } = move self;
+        (move workers).dispose(); (move fibers).dispose(); (move slots).dispose();
+        (move cells).dispose(); (move cleanup).dispose();
+    }
+    fn worker(self, tid: u64) -> Option[usize] {
+        for i in 0usize..self.workers.len() { if self.workers.at[i].state.tid == tid { return Some(i); } }
+        return None;
+    }
+    fn live(self, tid: u64) -> Option[usize] {
+        let i = self.worker(tid) ?? return None;
+        if self.workers.at[i].state.exited { return None; }
+        return Some(i);
+    }
+    pub fn thread_create(inout self, tid: u64, start: u64, suspended: bool) -> WrcResult can(Alloc) {
+        if tid == 0 || self.worker(tid) != None { return fail(87); }
+        let state = WrcThread { tid: tid, start: start, suspended: if suspended { 1u32 } else { 0u32 }, ..default };
+        try self.workers.push_or_dispose(Worker { state: state, context: Vec::[u8].new(), apcs: Vec::[Work].new() }) else |e| return fail(8);
+        return ok(tid);
+    }
+    pub fn thread_bind(inout self, tid: u64, teb: u64, expansion: u64, low: u64, high: u64) -> bool {
+        let i = self.live(tid) ?? return false;
+        if low >= high || teb == 0 || teb > u64.MAX - 8192 || expansion > u64.MAX - 8192 { return false; }
+        for j in 0usize..self.workers.len() {
+            let w = self.workers.at[j].state;
+            if j != i && !w.exited && w.teb == teb { return false; }
+        }
+        self.workers.at[i].context.clear();
+        let t = inout self.workers.at[i].state;
+        t.teb = teb; t.expansion = expansion; t.low = low; t.high = high;
+        return true;
+    }
+    // Keep an exact CONTEXT snapshot. Switching stacks invalidates it.
+    pub fn context_save(inout self, tid: u64, data: Slice[u8]) -> WrcResult can(Alloc) {
+        let i = self.live(tid) ?? return fail(6);
+        if data.len() != 1232 { return fail(87); }
+        let snapshot = bytes(data) ?? return fail(8);
+        let worker = inout self.workers.at[i];
+        let old = replace(inout worker.context, move snapshot);
+        (move old).dispose();
+        return ok(1);
+    }
+    pub fn context_read(self, tid: u64, out: MutSlice[u8]) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        if self.workers.at[i].context.len() == 0 { return fail(1168); }
+        return copy_out(self.workers.at[i].context.as_slice(), out);
+    }
+    pub fn thread_info(self, tid: u64) -> WrcThread {
+        let i = self.worker(tid) ?? return WrcThread { ..default };
+        return self.workers.at[i].state;
+    }
+    pub fn thread_by_teb(self, teb: u64) -> WrcThread {
+        for j in 0usize..self.workers.len() {
+            let w = self.workers.at[j].state;
+            if !w.exited && teb != 0 && w.teb == teb { return w; }
+        }
+        return WrcThread { ..default };
+    }
+    pub fn thread_errors(inout self, tid: u64, error: u32, status: u32, socket: i32, mask: u32) -> bool {
+        let i = self.live(tid) ?? return false;
+        let t = inout self.workers.at[i].state;
+        if mask & 1 != 0 { t.last_error = error; }
+        if mask & 2 != 0 { t.status = status; }
+        if mask & 4 != 0 { t.socket_error = socket; }
+        return true;
+    }
+    pub fn thread_policy(inout self, tid: u64, priority: i32, mask: u64, available: u64) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        if (mask & ~available) != 0 { return fail(87); }
+        let t = inout self.workers.at[i].state;
+        let old = pair(if t.affinity == 0 { available } else { t.affinity }, (t.priority as u32) as u64);
+        t.priority = priority;
+        if mask != 0 { t.affinity = mask & available; }
+        return old;
+    }
+    pub fn thread_suspend(inout self, tid: u64, resume: bool) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        let t = inout self.workers.at[i].state;
+        let prior = t.suspended;
+        if resume { if prior != 0 { t.suspended -= 1; } }
+        else if prior == 127 { return fail(298); }
+        else { t.suspended += 1; }
+        return pair(prior as u64, t.suspended as u64);
+    }
+    pub fn apc_queue(inout self, tid: u64, callback: u64, value: u64) -> WrcResult can(Alloc) {
+        let i = self.live(tid) ?? return fail(6);
+        if callback == 0 { return fail(87); }
+        try self.workers.at[i].apcs.push(Work { tid: tid, callback: callback, value: value }) else |e| return fail(8);
+        let wake = self.workers.at[i].state.alertable && self.workers.at[i].apcs.len() == 1;
+        return ok(if wake { tid } else { 0u64 });
+    }
+    // Enter or cancel a wait atomically with observing the FIFO.
+    pub fn apc_wait(inout self, tid: u64, alertable: bool) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        { let item = inout self.workers.at[i]; item.state.alertable = alertable; }
+        if !alertable { return ok(0); }
+        let w = self.workers.at[i].apcs.remove(0) ?? return ok(0);
+        { let item = inout self.workers.at[i]; item.state.alertable = false; }
+        return pair(w.callback, w.value);
+    }
+    fn fiber_index(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.fibers.len() { if self.fibers.as_slice()[i].id == id { return Some(i); } }
+        return None;
+    }
+    pub fn fiber_info(self, id: u64) -> WrcFiber {
+        let i = self.fiber_index(id) ?? return WrcFiber { ..default };
+        return self.fibers.as_slice()[i];
+    }
+    pub fn fiber_convert(inout self, tid: u64, id: u64, param: u64, context: u64) -> WrcResult can(Alloc) {
+        let i = self.live(tid) ?? return fail(6);
+        let t = self.workers.at[i].state;
+        if t.fiber != 0 { return fail(1280); }
+        if id == 0 || t.teb == 0 || self.fiber_index(id) != None { return fail(87); }
+        try self.fibers.push(WrcFiber { id: id, running: tid, primary: true, param: param, context: context, low: t.low, high: t.high, ..default }) else |e| return fail(8);
+        { let item = inout self.workers.at[i]; item.state.fiber = id; }
+        for j in 0usize..self.cells.len() {
+            let c = inout self.cells.as_mut_slice()[j];
+            if c.index >= TLS && c.tid == tid && c.fiber == 0 { c.fiber = id; }
+        }
+        return ok(id);
+    }
+    pub fn fiber_revert(inout self, tid: u64) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        let id = self.workers.at[i].state.fiber;
+        let j = self.fiber_index(id) ?? return fail(1281);
+        if !self.fibers.as_slice()[j].primary { return fail(87); }
+        for k in 0usize..self.cells.len() {
+            let c = inout self.cells.as_mut_slice()[k];
+            if c.index >= TLS && c.fiber == id { c.fiber = 0; c.tid = tid; }
+        }
+        let _ = self.fibers.swap_remove(j);
+        { let item = inout self.workers.at[i]; item.state.fiber = 0; }
+        return ok(id);
+    }
+    pub fn fiber_create(inout self, id: u64, start: u64, param: u64, context: u64, low: u64, high: u64) -> WrcResult can(Alloc) {
+        if id == 0 || start == 0 || low >= high || self.fiber_index(id) != None { return fail(87); }
+        try self.fibers.push(WrcFiber { id: id, start: start, param: param, context: context, low: low, high: high, ..default }) else |e| return fail(8);
+        return ok(id);
+    }
+    pub fn fiber_switch(inout self, tid: u64, id: u64, saved: u64) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        let src = self.fiber_index(self.workers.at[i].state.fiber) ?? return fail(1281);
+        let dst = self.fiber_index(id) ?? return fail(87);
+        let target = self.fibers.as_slice()[dst];
+        if target.running != 0 { return fail(170); }
+        { let item = inout self.fibers.as_mut_slice()[src]; item.context = saved; item.running = 0; }
+        { let item = inout self.fibers.as_mut_slice()[dst]; item.running = tid; }
+        self.workers.at[i].context.clear();
+        let t = inout self.workers.at[i].state;
+        t.fiber = id; t.low = target.low; t.high = target.high;
+        return pair(target.context, target.start);
+    }
+    pub fn slot_alloc(inout self, fls: bool, callback: u64) -> WrcResult can(Alloc) {
+        if !fls && callback != 0 { return fail(87); }
+        let base = if fls { TLS } else { 0usize };
+        let limit = if fls { FLS } else { TLS };
+        if self.slots.len() == 0 {
+            try self.slots.reserve(TLS + FLS) else |e| return fail(8);
+            for j in 0usize..(TLS + FLS) { try self.slots.push(Slot { live: false, callback: 0 }) else |e| { self.slots.clear(); return fail(8); }; }
+        }
+        for j in 0usize..limit {
+            if !self.slots.as_slice()[base + j].live {
+                self.slots.as_mut_slice()[base + j] = Slot { live: true, callback: callback };
+                return ok(j as u64);
+            }
+        }
+        return fail(259);
+    }
+    fn location(self, tid: u64, slot: u32, fls: bool) -> Option[Cell] {
+        let i = self.live(tid) ?? return None;
+        let index = index_of(slot, fls) ?? return None;
+        let desc = self.slots.get(index) ?? return None;
+        if !desc.live { return None; }
+        return Some(Cell { tid: tid, fiber: if fls { self.workers.at[i].state.fiber } else { 0u64 }, index: index, value: 0 });
+    }
+    fn cell(self, key: Cell) -> Option[usize] {
+        for j in 0usize..self.cells.len() {
+            let c = self.cells.as_slice()[j];
+            if c.index == key.index && c.fiber == key.fiber && (c.fiber != 0 || c.tid == key.tid) { return Some(j); }
+        }
+        return None;
+    }
+    pub fn slot_get(inout self, tid: u64, slot: u32, fls: bool) -> WrcResult {
+        let owner = self.live(tid) ?? return fail(6);
+        let location = self.location(tid, slot, fls);
+        { let w = inout self.workers.at[owner]; w.state.last_error = if location == None { 87u32 } else { 0u32 }; }
+        let key = location ?? return fail(87);
+        let i = self.cell(key) ?? return ok(0);
+        return ok(self.cells.as_slice()[i].value);
+    }
+    pub fn slot_set(inout self, tid: u64, slot: u32, fls: bool, value: u64) -> WrcResult can(Alloc) {
+        var c = self.location(tid, slot, fls) ?? return fail(87);
+        c.value = value;
+        if let Some(i) = self.cell(c) {
+            if value == 0 { let _ = self.cells.swap_remove(i); } else { self.cells.as_mut_slice()[i] = c; }
+        } else if value != 0 { try self.cells.push(c) else |e| return fail(8); }
+        return ok(1);
+    }
+    // Stage every callback before unlinking a slot, fiber or thread.
+    fn release(inout self, index: usize, tid: u64, fiber: u64) -> bool can(Alloc) {
+        let old = self.cleanup.len();
+        for j in 0usize..self.cells.len() {
+            let c = self.cells.as_slice()[j];
+            if !matches_cell(c, index, tid, fiber) { continue; }
+            let cb = self.slots.as_slice()[c.index].callback;
+            if cb != 0 {
+                try self.cleanup.push(Work { tid: tid, callback: cb, value: c.value }) else |e| { self.cleanup.truncate(old); return false; };
+            }
+        }
+        self.cells.retain(|c| { return !matches_cell(c, index, tid, fiber); });
+        return true;
+    }
+    pub fn slot_free(inout self, slot: u32, fls: bool) -> WrcResult can(Alloc) {
+        let index = index_of(slot, fls) ?? return fail(87);
+        let desc = self.slots.get(index) ?? return fail(87);
+        if !desc.live { return fail(87); }
+        if !self.release(index, 0, 0) { return fail(8); }
+        { let item = inout self.slots.as_mut_slice()[index]; item.live = false; }
+        return ok(desc.callback);
+    }
+    // Detach one callback before calling guest code. Other threads keep their cells.
+    pub fn fls_next(inout self, tid: u64) -> WrcResult {
+        let i = self.live(tid) ?? return fail(6);
+        let id = self.workers.at[i].state.fiber;
+        for j in 0usize..self.cells.len() {
+            let c = self.cells.as_slice()[j];
+            if c.index < TLS || !matches_cell(c, usize.MAX, tid, id) { continue; }
+            let cb = self.slots.as_slice()[c.index].callback;
+            if cb == 0 { continue; }
+            let _ = self.cells.swap_remove(j);
+            return pair(cb, c.value);
+        }
+        return ok(0);
+    }
+    pub fn fls_take(inout self) -> WrcResult {
+        let w = self.cleanup.remove(0) ?? return ok(0);
+        return pair(w.callback, w.value);
+    }
+    pub fn fiber_delete(inout self, id: u64) -> WrcResult can(Alloc) {
+        let i = self.fiber_index(id) ?? return fail(87);
+        let f = self.fibers.as_slice()[i];
+        if f.running != 0 { return fail(170); }
+        if !self.release(usize.MAX, 0, id) { return fail(8); }
+        let _ = self.fibers.swap_remove(i);
+        return pair(f.low, f.high);
+    }
+    pub fn thread_exit(inout self, tid: u64, code: u32) -> WrcResult can(Alloc) {
+        let i = self.live(tid) ?? return fail(6);
+        let id = self.workers.at[i].state.fiber;
+        if !self.release(usize.MAX, tid, id) { return fail(8); }
+        if let Some(j) = self.fiber_index(id) { let _ = self.fibers.swap_remove(j); }
+        self.workers.at[i].apcs.clear();
+        let t = inout self.workers.at[i].state;
+        t.exited = true; t.code = code; t.alertable = false; t.fiber = 0;
+        return ok(t.teb);
+    }
+    pub fn thread_reap(inout self, tid: u64) -> bool can(Alloc) {
+        let i = self.worker(tid) ?? return false;
+        if !self.workers.at[i].state.exited { return false; }
+        if let Some(w) = self.workers.swap_remove(i) { (move w).dispose(); }
+        return true;
+    }
+}
+
+fn matches_cell(c: Cell, index: usize, tid: u64, fiber: u64) -> bool {
+    if index != usize.MAX { return c.index == index; }
+    if c.fiber != 0 { return c.fiber == fiber; }
+    return c.tid == tid;
+}

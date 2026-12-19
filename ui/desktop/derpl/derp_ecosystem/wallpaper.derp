@@ -1,0 +1,75 @@
+import image.{ Image, ImageView, webp_decode, resize_rgba };
+import std.alloc.vec.{ LinearVec };
+import std.core.storage.{ replace };
+import std.alloc.mem.{ copy_bytes };
+import model.{ EcoOutputInfo };
+import rune.{ UiError };
+
+pub fn blit(dst: MutSlice[u8], stride: usize, x: usize, y: usize, w: usize, h: usize, src: Slice[u8], step: usize) -> Result[(), UiError] {
+    ensure(w > 0 && h > 0 && x + w <= stride && (y + h) * stride * 4usize <= dst.len() && step >= w && h * step * 4usize <= src.len(), UiError.Invalid);
+    for row in 0usize..h {
+        let start = ((row + y) * stride + x) * 4usize;
+        trust(RawPtr) { copy_bytes(raw_mut(inout dst[start]), raw_ptr(src[row * step * 4usize]), w * 4usize); }
+    }
+    return Ok(());
+}
+
+// Restrict the source view to the centered cover crop before Lanczos3
+// filtering. Extremely wide/tall output pairs need no oversized intermediate.
+fn cover(src: Image, w: u32, h: u32) -> Result[Image, UiError] can(Alloc) {
+    var cw = src.width;
+    var ch = src.height;
+    if cw as u64 * h as u64 > ch as u64 * w as u64 {
+        cw = ((ch as u64 * w as u64 + h as u64 / 2u64) / h as u64) as u32;
+        if cw == 0 { cw = 1; }
+    } else {
+        ch = ((cw as u64 * h as u64 + w as u64 / 2u64) / w as u64) as u32;
+        if ch == 0 { ch = 1; }
+    }
+    let stride = src.width as usize * 4usize;
+    let offset = (src.height - ch) as usize / 2usize * stride + (src.width - cw) as usize / 2usize * 4usize;
+    var out = try resize_rgba(ImageView { width: cw, height: ch, stride: stride, pixels: src.pixels.as_slice()[offset..] }, w, h) else |e| return Err(UiError.Native);
+    let b = out.pixels.as_mut_slice();
+    for i in 0usize..(b.len() / 4usize) {
+        let k = i * 4usize;
+        let a = b[k + 3usize] as u32;
+        let r = b[k];
+        b[k] = ((b[k + 2usize] as u32 * a + 127u32) / 255u32) as u8;
+        b[k + 1usize] = ((b[k + 1usize] as u32 * a + 127u32) / 255u32) as u8;
+        b[k + 2usize] = ((r as u32 * a + 127u32) / 255u32) as u8;
+    }
+    return Ok(move out);
+}
+pub linear struct Wallpaper { source: Option[Image], cache: LinearVec[Image] }
+impl Wallpaper {
+    pub fn new() -> Wallpaper { return Wallpaper { source: None, cache: LinearVec::[Image].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Wallpaper { source, cache } = move self;
+        if let Some(img) = move source { (move img).dispose(); }
+        (move cache).dispose();
+    }
+    pub fn loaded(self) -> bool { if let Some(_) = self.source { return true; } return false; }
+    pub fn set(inout self, bytes: Slice[u8]) -> bool can(Alloc, Ffi) {
+        let img = match webp_decode(bytes) { Ok(v) => move v, Err(_) => return false };
+        if let Some(old) = replace(inout self.source, Some(move img)) { (move old).dispose(); }
+        self.cache.clear();
+        return true;
+    }
+    pub fn paint(inout self, dst: MutSlice[u8], stride: usize, out: EcoOutputInfo) -> Result[(), UiError] can(Alloc) {
+        let w = out.width;
+        let h = out.height;
+        var index = 0usize;
+        while index < self.cache.len() && (self.cache.at[index].width != w || self.cache.at[index].height != h) { index += 1usize; }
+        if index == self.cache.len() {
+            if let Some(img) = self.source {
+                let next = try cover(img, w, h);
+                if index >= 8 {
+                    if let Some(old) = self.cache.remove(0) { (move old).dispose(); }
+                    index -= 1usize;
+                }
+                try self.cache.push_or_dispose(move next) else |e| return Err(UiError.Native);
+            } else { return Ok(()); }
+        }
+        return blit(dst, stride, out.x as usize, out.y as usize, w as usize, h as usize, self.cache.at[index].pixels.as_slice(), w as usize);
+    }
+}

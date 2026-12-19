@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use aluminos_win64::derpl_ffi::window_desktop::{self as wd, safe};
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
@@ -20,11 +21,9 @@ use crate::win64_extended::{
 };
 use crate::win64_runtime::cp2077 as rt;
 
-static NEXT_MENU_HANDLE: AtomicU64 = AtomicU64::new(0x5500_0001);
 static NEXT_FONT_HANDLE: AtomicU64 = AtomicU64::new(0x5600_0001);
 static NEXT_CERT_STORE: AtomicU64 = AtomicU64::new(0x5800_0001);
 static NEXT_TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
-static CLASS_LONG_PTRS: Mutex<BTreeMap<(u64, i32), u64>> = Mutex::new(BTreeMap::new());
 
 #[repr(C)]
 struct Win32QueryServiceConfigW {
@@ -124,7 +123,6 @@ pub(crate) fn reset_process_state() {
     state.stores.clear();
     state.contexts.clear();
     state.chains.clear();
-    CLASS_LONG_PTRS.lock().clear();
 }
 
 fn cert_alloc_context(enc_type: u32, der: &[u8], store: u64) -> u64 {
@@ -198,7 +196,6 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_MORE_FILES: u32 = 18;
-const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const S_OK: i32 = 0;
 const MMSYSERR_NODRIVER: u32 = 6;
@@ -270,6 +267,59 @@ fn read_ini_value(teb: u64, path: &str, section: &str, key: &str) -> Option<Stri
         }
     }
     None
+}
+
+fn desktop_read_access(pid: u32, desk: u64) -> u32 {
+    let info = crate::derpl_bridge::wuo_query_handle(pid, desk);
+    wd::wwd_desktop_read_access(desk, info.error == 0, info.desktop, info.granted)
+}
+
+#[test]
+fn desktop_enumeration_checks_type_owner_and_read_rights() {
+    use aluminos_win64::window::{INPUT_DESKTOP, WINDOW_STATION};
+    let pid = 7501;
+    let create = |desktop, name, rights| {
+        let obj = crate::derpl_bridge::wuo_commit_create(
+            pid, desktop, name, false, rights, 3, true, WINDOW_STATION,
+        );
+        assert_eq!(obj.error, 0);
+        obj.handle
+    };
+    let allowed = create(true, 101, 3);
+    let restricted = create(true, 102, 2);
+    let station = create(false, 103, 3);
+    for desk in [0, INPUT_DESKTOP, wd::wwd_open_desktop_a(), allowed] {
+        assert_eq!(desktop_read_access(pid, desk), 0);
+    }
+    assert_eq!(desktop_read_access(pid, restricted), 5);
+    assert_eq!(desktop_read_access(pid, station), 6);
+    assert_eq!(desktop_read_access(pid + 1, allowed), 6);
+    crate::derpl_bridge::wuo_retire_process(pid);
+    assert_eq!(desktop_read_access(pid, allowed), 6);
+}
+
+fn variant(dst: u64, src: u64, change: bool, vt: u16) -> i32 {
+    let Some(input) = get::<[u8; 24]>(src) else { return E_INVALIDARG };
+    let mut output = [0; 24];
+    let result = safe::wwd_variant_copy(&input, &mut output, change, vt);
+    if result == 0 && !put(dst, output) { return E_INVALIDARG; }
+    result as i32
+}
+
+fn change_display(mode: u64, flags: u32, wide: bool) -> i32 {
+    let mut size = wd::Size::default();
+    let mut fields = 0;
+    if mode != 0 {
+        let offset = if wide { 72 } else { 40 };
+        let Some(address) = mode.checked_add(offset) else { return -2 };
+        fields = get(address).unwrap_or(0);
+        if fields & 0x180000 != 0 {
+            let Some(address) = mode.checked_add(if wide { 172 } else { 108 }) else { return -2 };
+            let Some(value) = get(address) else { return -2 };
+            size = value;
+        }
+    }
+    wd::wwd_change_display_settings(mode == 0, fields, size, flags)
 }
 
 win64_fn! {
@@ -1283,9 +1333,7 @@ fn RtlGetUnloadEventTraceEx(element_size: u64, element_count: u64, event_trace: 
 // shell32.dll / oleaut32.dll / comctl32.dll / imagehlp.dll / iphlpapi.dll / setupapi.dll
 // ---------------------------------------------------------------------------
 
-fn IsUserAnAdmin() -> i32 {
-    0
-}
+fn IsUserAnAdmin() -> i32 { wd::wwd_is_user_an_admin() }
 
 fn DragAcceptFiles(_hwnd: u64, _accept: i32) {}
 
@@ -1304,42 +1352,22 @@ fn ExtractIconExA(
 }
 
 fn SHGetMalloc(out_ptr: u64) -> i32 {
-    if out_ptr != 0 { put(out_ptr, 0u64); }
-    E_NOTIMPL
+    let mut object = 0;
+    let result = wd::wwd_sh_get_malloc(&mut object);
+    put(out_ptr, object);
+    result as i32
 }
 
 fn ShellExecuteExA(_info: u64) -> i32 {
-    fail(ERROR_NOT_SUPPORTED);
-    0
+    let mut error = 0;
+    let ok = wd::wwd_shell_execute_ex(false, &mut error);
+    if !ok { fail(error); }
+    i32::from(ok)
 }
 
-fn VariantCopy(dst: u64, src: u64) -> i32 {
-    if dst == 0 || src == 0 {
-        return E_INVALIDARG;
-    }
-    if dst == src {
-        return S_OK;
-    }
-    let mut raw = [0u8; 24];
-    if !read_bytes(src, &mut raw) {
-        return E_INVALIDARG;
-    }
-    copy(dst, &raw);
-    S_OK
-}
+fn VariantCopy(dst: u64, src: u64) -> i32 { variant(dst, src, false, 0) }
 
-fn VariantChangeType(dst: u64, src: u64, _flags: u16, vt: u16) -> i32 {
-    if dst == 0 || src == 0 {
-        return E_INVALIDARG;
-    }
-    let src_vt = get::<u16>(src).unwrap_or(0);
-    if src_vt == vt {
-        return VariantCopy(dst, src);
-    }
-    put(dst, [0u8; 24]);
-    put(dst, vt);
-    S_OK
-}
+fn VariantChangeType(dst: u64, src: u64, _flags: u16, vt: u16) -> i32 { variant(dst, src, true, vt) }
 
 fn SysStringByteLen(bstr: u64) -> u32 {
     if bstr < 4 {
@@ -1348,9 +1376,7 @@ fn SysStringByteLen(bstr: u64) -> u32 {
     get::<u32>(bstr - 4).unwrap_or(0)
 }
 
-fn InitCommonControlsEx(_icc: u64) -> i32 {
-    1
-}
+fn InitCommonControlsEx(_icc: u64) -> i32 { wd::wwd_init_common_controls_ex() }
 
 fn ImageAddCertificate(_file: u64, _cert: u64, _idx: u64) -> i32 {
     fail(ERROR_NOT_SUPPORTED);
@@ -1470,170 +1496,130 @@ fn SetupDiGetDeviceRegistryPropertyA(
 // user32.dll
 // ---------------------------------------------------------------------------
 
-fn AllowSetForegroundWindow(_pid: u32) -> i32 { 1 }
-fn AttachThreadInput(_attach: u32, _attach_to: u32, _flag: i32) -> i32 { 1 }
-fn ChangeDisplaySettingsExA(_dev: u64, _mode: u64, _hwnd: u64, _flags: u32, _param: u64) -> i32 { 0 }
-fn ChangeDisplaySettingsW(_mode: u64, _flags: u32) -> i32 { 0 }
-fn CreateDialogParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { 0 }
-fn IsDialogMessageW(_dlg: u64, _msg: u64) -> i32 { 0 }
+fn AllowSetForegroundWindow(_pid: u32) -> i32 { wd::wwd_allow_set_foreground_window() }
+fn AttachThreadInput(_attach: u32, _attach_to: u32, _flag: i32) -> i32 { wd::wwd_attach_thread_input() }
+fn ChangeDisplaySettingsExA(_dev: u64, _mode: u64, _hwnd: u64, _flags: u32, _param: u64) -> i32 { kernel(|_| change_display(_mode, _flags, false)) }
+fn ChangeDisplaySettingsW(_mode: u64, _flags: u32) -> i32 { kernel(|_| change_display(_mode, _flags, true)) }
+fn CreateDialogParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { wd::wwd_create_dialog_param_w() }
+fn IsDialogMessageW(_dlg: u64, _msg: u64) -> i32 { wd::wwd_is_dialog_message_w() }
 fn GetDlgItemTextW(_dlg: u64, _id: i32, out: u64, max: i32) -> u32 {
-    if out != 0 && max > 0 { put(out, 0u16); }
-    0
+    let mut first = 0;
+    let result = wd::wwd_get_dlg_item_text(&mut first);
+    if max > 0 { put(out, first); }
+    result
 }
-fn InsertMenuItemW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { 1 }
+fn InsertMenuItemW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { wd::wwd_insert_menu_item_w() }
 fn DrawStateW(
     _hdc: u64, _hbr: u64, _cb: u64, _ldata: i64, _wdata: u64,
     _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32,
-) -> i32 { 1 }
-fn GetSysColorBrush(index: i32) -> u64 {
-    0x4B00_0000u64 | (u64::from((index as u32) & 0xFF) << 4)
-}
-fn LoadCursorFromFileW(_path: u64) -> u64 { 0x5500_7F00 }
+) -> i32 { wd::wwd_draw_state_w() }
+fn GetSysColorBrush(index: i32) -> u64 { wd::wwd_sys_color_brush(index) }
+fn LoadCursorFromFileW(_path: u64) -> u64 { wd::wwd_load_cursor_from_file_w() }
 fn LoadAcceleratorsW(_inst: u64, _name: u64) -> u64 {
-    crate::derpl_bridge::wue_accel_create(1)
+    let resource = crate::win64_extended::FindResourceW(_inst, _name, 9);
+    if resource != 0 { return resource; }
+    kernel(|_| wd::wwd_load_accelerators(rt::pid()))
 }
-fn DestroyAcceleratorTable(haccel: u64) -> i32 {
-    i32::from(crate::derpl_bridge::wue_accel_destroy(haccel))
-}
-fn TranslateAcceleratorW(_hwnd: u64, haccel: u64, _msg: u64) -> i32 {
-    let _ = crate::derpl_bridge::wue_accel_valid(haccel);
-    0
-}
-fn RegisterHotKey(hwnd: u64, id: i32, mods: u32, vk: u32) -> i32 {
-    let pid = rt::pid();
-    let err = crate::derpl_bridge::wue_hotkey_register(pid, hwnd, id, mods, vk);
-    if err == 0 { 1 } else { fail(err); 0 }
-}
-fn UnregisterHotKey(hwnd: u64, id: i32) -> i32 {
-    let pid = rt::pid();
-    if crate::derpl_bridge::wue_hotkey_unregister(pid, hwnd, id) { 1 } else { fail(1419); 0 }
-}
-fn AddClipboardFormatListener(hwnd: u64) -> i32 {
-    if crate::derpl_bridge::wue_clip_add(hwnd) { 1 } else { fail(87); 0 }
-}
-fn RemoveClipboardFormatListener(hwnd: u64) -> i32 {
-    if crate::derpl_bridge::wue_clip_remove(hwnd) { 1 } else { fail(87); 0 }
-}
-fn SetWindowDisplayAffinity(hwnd: u64, affinity: u32) -> i32 {
-    if crate::derpl_bridge::wue_affinity_set(hwnd, affinity) { 1 } else { fail(87); 0 }
-}
+fn DestroyAcceleratorTable(haccel: u64) -> i32 { kernel(|_| i32::from(wd::wwd_destroy_accelerator_table(rt::pid(), haccel))) }
+fn TranslateAcceleratorW(_hwnd: u64, _haccel: u64, _msg: u64) -> i32 { wd::wwd_translate_accelerator_w() }
+fn RegisterHotKey(hwnd: u64, id: i32, mods: u32, vk: u32) -> i32 { kernel(|_| match wd::wwd_hotkey(rt::pid(), hwnd, id, mods, vk, true) { 0 => 1, e => fail(e) as i32 }) }
+fn UnregisterHotKey(hwnd: u64, id: i32) -> i32 { kernel(|_| match wd::wwd_hotkey(rt::pid(), hwnd, id, 0, 0, false) { 0 => 1, e => fail(e) as i32 }) }
+fn AddClipboardFormatListener(hwnd: u64) -> i32 { kernel(|_| if wd::wwd_clipboard_listener(hwnd, true) { 1 } else { fail(87) as i32 }) }
+fn RemoveClipboardFormatListener(hwnd: u64) -> i32 { kernel(|_| if wd::wwd_clipboard_listener(hwnd, false) { 1 } else { fail(87) as i32 }) }
+fn SetWindowDisplayAffinity(hwnd: u64, affinity: u32) -> i32 { kernel(|_| if wd::wwd_set_display_affinity(hwnd, affinity) { 1 } else { fail(87) as i32 }) }
 fn GetWindowDisplayAffinity(hwnd: u64, out_affinity: u64) -> i32 {
-    if hwnd == 0 || out_affinity == 0 {
-        fail(87);
-        return 0;
-    }
-    put(out_affinity, crate::derpl_bridge::wue_affinity_get(hwnd));
-    1
+    kernel(|_| {
+        let info = wd::wwd_info(hwnd);
+        if info.hwnd == 0 || !put(out_affinity, info.affinity) { return fail(87) as i32; }
+        1
+    })
 }
-fn CheckMenuItem(_menu: u64, _id: u32, _check: u32) -> u32 { 0 }
-fn CreateDialogIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { 0 }
-fn CreateIconFromResource(_bits: u64, _size: u32, _icon: i32, _ver: u32) -> u64 { 0x5500_00F0 }
-fn CreateIconFromResourceEx(_bits: u64, _size: u32, _icon: i32, _ver: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0x5500_00F1 }
-fn LookupIconIdFromDirectoryEx(_bits: u64, _icon: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { 0 }
-fn CreatePopupMenu() -> u64 { NEXT_MENU_HANDLE.fetch_add(1, Ordering::Relaxed) }
-fn DeleteMenu(_menu: u64, _pos: u32, _flags: u32) -> i32 { 1 }
-fn DestroyCursor(_cur: u64) -> i32 { 1 }
-fn DestroyMenu(_menu: u64) -> i32 { 1 }
-fn DialogBoxIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
-fn DialogBoxIndirectParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
-fn DialogBoxParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
-fn DisplayConfigSetDeviceInfo(_pkt: u64) -> i32 { ERROR_NOT_SUPPORTED as i32 }
+fn CheckMenuItem(_menu: u64, _id: u32, _check: u32) -> u32 { wd::wwd_check_menu_item() }
+fn CreateDialogIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { wd::wwd_create_dialog_indirect_param_a() }
+fn CreateIconFromResource(_bits: u64, _size: u32, _icon: i32, _ver: u32) -> u64 { wd::wwd_create_icon_from_resource() }
+fn CreateIconFromResourceEx(_bits: u64, _size: u32, _icon: i32, _ver: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { wd::wwd_create_icon_from_resource_ex() }
+fn LookupIconIdFromDirectoryEx(_bits: u64, _icon: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { wd::wwd_lookup_icon_id_from_directory_ex() }
+fn CreatePopupMenu() -> u64 { kernel(|_| wd::wwd_create_popup_menu(rt::pid())) }
+fn DeleteMenu(_menu: u64, _pos: u32, _flags: u32) -> i32 { wd::wwd_delete_menu() }
+fn DestroyCursor(_cur: u64) -> i32 { wd::wwd_destroy_cursor() }
+fn DestroyMenu(_menu: u64) -> i32 { kernel(|_| i32::from(wd::wwd_destroy_menu(rt::pid(), _menu))) }
+fn DialogBoxIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { wd::wwd_dialog_box_indirect_param_a() }
+fn DialogBoxIndirectParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { wd::wwd_dialog_box_indirect_param_w() }
+fn DialogBoxParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { wd::wwd_dialog_box_param_a() }
+fn DisplayConfigSetDeviceInfo(_pkt: u64) -> i32 { wd::wwd_display_config_set_device_info() }
 
 fn DrawTextW(hdc: u64, text: u64, count: i32, rect: u64, format: u32) -> i32 {
     kernel(|_| crate::win64_gdi::text::draw_text(hdc, text, count, rect, format))
 }
 
-fn EnableMenuItem(_menu: u64, _id: u32, _enable: u32) -> i32 { 0 }
-fn EndDialog(_dlg: u64, _res: i64) -> i32 { 1 }
-fn EnumClipboardFormats(_fmt: u32) -> u32 { 0 }
-fn EnumDesktopWindows(_desk: u64, _cb: u64, _lparam: u64) -> i32 { 1 }
-fn ExitWindowsEx(_flags: u32, _reason: u32) -> i32 { 0 }
-
-fn GetClassInfoExW(_inst: u64, class_name: u64, out_wc: u64) -> i32 {
-    if out_wc == 0 {
-        fail(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let Some((atom, style, wnd_proc, instance)) = kernel(|_| rt::class_info(class_name, true)) else {
-        fail(1411); // ERROR_CLASS_DOES_NOT_EXIST
-        return 0;
-    };
-    copy(out_wc, &[0u8; 80]);
-    put(out_wc, 80u32);
-    put(out_wc + 0x04, style);
-    put(out_wc + 0x08, wnd_proc);
-    put(out_wc + 0x18, instance);
-    put(out_wc + 0x40, class_name);
-    i32::from(atom)
+fn EnableMenuItem(_menu: u64, _id: u32, _enable: u32) -> i32 { wd::wwd_enable_menu_item() }
+fn EndDialog(_dlg: u64, _res: i64) -> i32 { wd::wwd_end_dialog() }
+fn EnumClipboardFormats(_fmt: u32) -> u32 { wd::wwd_enum_clipboard_formats() }
+fn EnumDesktopWindows(desk: u64, _cb: u64, _lparam: u64) -> i32 {
+    kernel(|_| {
+        let error = desktop_read_access(rt::pid(), desk);
+        if error != 0 { return fail(error) as i32; }
+        crate::win64_user_gdi_ext::enumerate(0, 0, _cb, _lparam) as i32
+    })
 }
+fn ExitWindowsEx(_flags: u32, _reason: u32) -> i32 { wd::wwd_exit_windows_ex() }
 
-fn GetClassLongPtrA(hwnd: u64, idx: i32) -> u64 {
-    kernel(|_| CLASS_LONG_PTRS.lock().get(&(hwnd, idx)).copied().unwrap_or(0))
-}
+fn GetClassInfoExW(_inst: u64, class_name: u64, out_wc: u64) -> i32 { kernel(|_| crate::win64_user_gdi_ext::class_record(class_name, out_wc, true) as i32) }
 
-fn SetClassLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 {
-    kernel(|_| CLASS_LONG_PTRS.lock().insert((hwnd, idx), val).unwrap_or(0))
-}
+fn GetClassLongPtrA(hwnd: u64, idx: i32) -> u64 { kernel(|_| wd::wwd_class_long(hwnd, idx, false, 0)) }
+
+fn SetClassLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 { kernel(|_| wd::wwd_class_long(hwnd, idx, true, val)) }
 
 fn GetClassNameA(hwnd:u64, out:u64, cap:i32)->i32 {
-    if cap<=0 {return 0;}
-    kernel(|_|rt::window_class(hwnd).map_or(0,|name|write_ansi_capped(out,cap as usize,&name) as i32))
+    if cap <= 0 || out == 0 { return 0; }
+    kernel(|_| {
+        let count = safe::wwd_window_text(hwnd, true, &mut []);
+        let mut name = vec![0; (count + 1).min(cap as usize)];
+        let n = safe::wwd_window_text(hwnd, true, &mut name);
+        if copy(out, &name[..=n]) { n as i32 } else { 0 }
+    })
 }
 
-fn GetClipCursor(rect_ptr: u64) -> i32 {
-    if rect_ptr == 0 {
-        return 0;
-    }
-    put(rect_ptr, [0i32, 0, 1920, 1080]);
-    1
-}
+fn GetClipCursor(rect_ptr: u64) -> i32 { kernel(|_| i32::from(put(rect_ptr, wd::wwd_cursor().clip))) }
 
-fn GetClipboardFormatNameA(_fmt: u32, _out: u64, _max: i32) -> i32 { 0 }
+fn GetClipboardFormatNameA(_fmt: u32, _out: u64, _max: i32) -> i32 { wd::wwd_get_clipboard_format_name_a() }
 
 fn GetDlgItemInt(_dlg: u64, _id: i32, translated: u64, _signed: i32) -> u32 {
-    if translated != 0 { put(translated, 0i32); }
-    0
+    let mut value = 0;
+    let result = wd::wwd_get_dlg_item_int(&mut value);
+    put(translated, value);
+    result
 }
 
-fn GetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { 0 }
+fn GetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { wd::wwd_get_menu_item_info_w() }
 fn GetRawInputBuffer(data: u64, size_ptr: u64, hdr_size: u32) -> u32 {
     rt::raw_input_buffer(data, size_ptr, hdr_size)
 }
-fn GetShellWindow() -> u64 { 0 }
+fn GetShellWindow() -> u64 { wd::wwd_get_shell_window() }
 
 fn GetWindowInfo(hwnd: u64, info_ptr: u64) -> i32 {
-    rt::window_info(hwnd, info_ptr)
+    kernel(|_| {
+        let mut info = [0; 60];
+        i32::from(safe::wwd_get_window_info(rt::full_tid(), hwnd, &mut info) && put(info_ptr, info))
+    })
 }
 
-fn GetWindowTextLengthA(hwnd:u64)->i32 { kernel(|_|rt::window_title(hwnd).map_or(0,|t|t.len() as i32)) }
-fn InitializeTouchInjection(_max: u32, _mode: u32) -> i32 { 0 }
-fn InjectTouchInput(_count: u32, _contacts: u64) -> i32 { 0 }
-fn InsertMenuW(_menu: u64, _pos: u32, _flags: u32, _id: u64, _item: u64) -> i32 { 1 }
-fn IsProcessDPIAware() -> i32 {
-    i32::from(matches!(crate::win64_shell_net::process_dpi_context(), -2 | -3 | -4))
-}
-fn IsWindowUnicode(_hwnd: u64) -> i32 { 1 }
-fn IsZoomed(_hwnd: u64) -> i32 { 0 }
-fn MapDialogRect(_dlg: u64, _rect: u64) -> i32 { 1 }
+fn GetWindowTextLengthA(hwnd:u64)->i32 { kernel(|_| safe::wwd_window_text(hwnd, false, &mut []) as i32) }
+fn InitializeTouchInjection(_max: u32, _mode: u32) -> i32 { wd::wwd_initialize_touch_injection() }
+fn InjectTouchInput(_count: u32, _contacts: u64) -> i32 { wd::wwd_inject_touch_input() }
+fn InsertMenuW(_menu: u64, _pos: u32, _flags: u32, _id: u64, _item: u64) -> i32 { wd::wwd_insert_menu_w() }
+fn IsProcessDPIAware() -> i32 { i32::from(wd::wwd_dpi_awareness(crate::win64_shell_net::process_dpi_context()) > 0) }
+fn IsWindowUnicode(_hwnd: u64) -> i32 { wd::wwd_is_window_unicode() }
+fn IsZoomed(_hwnd: u64) -> i32 { wd::wwd_is_zoomed() }
+fn MapDialogRect(_dlg: u64, _rect: u64) -> i32 { wd::wwd_map_dialog_rect() }
 
-fn MapVirtualKeyA(code: u32, map_type: u32) -> u32 {
-    match map_type {
-        2 => {
-            if (0x30..=0x39).contains(&code) || (0x41..=0x5A).contains(&code) || code == 0x20 {
-                code
-            } else {
-                0
-            }
-        }
-        _ => code & 0xFF,
-    }
-}
+fn MapVirtualKeyA(code: u32, map_type: u32) -> u32 { wd::wwd_map_virtual_key_a(code, map_type) }
 
 fn MapVirtualKeyExA(code: u32, map_type: u32, _hkl: u64) -> u32 {
     MapVirtualKeyA(code, map_type)
 }
 
-fn OpenDesktopA(_name: u64, _flags: u32, _inherit: i32, _access: u32) -> u64 { 0x5500_00E0 }
+fn OpenDesktopA(_name: u64, _flags: u32, _inherit: i32, _access: u32) -> u64 { wd::wwd_open_desktop_a() }
 fn PostThreadMessageA(tid: u32, msg: u32, wp: u64, lp: u64) -> i32 {
     rt::post_thread_message(tid, msg, wp, lp)
 }
@@ -1656,16 +1642,18 @@ fn SendMessageTimeoutA(
     _timeout: u32,
     result_out: u64,
 ) -> i64 {
-    if result_out != 0 { put(result_out, 0u64); }
-    1
+    let mut result = 0;
+    let ok = wd::wwd_send_message_timeout(&mut result);
+    put(result_out, result);
+    i64::from(ok)
 }
 
-fn SendNotifyMessageA(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i32 { 1 }
-fn SetActiveWindow(hwnd: u64) -> u64 { hwnd }
-fn SetDlgItemInt(_dlg: u64, _id: i32, _val: u32, _signed: i32) -> i32 { 1 }
-fn SetDlgItemTextA(_dlg: u64, _id: i32, _text: u64) -> i32 { 1 }
-fn SetLayeredWindowAttributes(_hwnd: u64, _key: u32, _alpha: u8, _flags: u32) -> i32 { 1 }
-fn SetWindowRgn(_hwnd: u64, _rgn: u64, _redraw: i32) -> i32 { 1 }
+fn SendNotifyMessageA(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i32 { i32::from(wd::wwd_send_notify_message()) }
+fn SetActiveWindow(hwnd: u64) -> u64 { kernel(|_| wd::wwd_set_active_window(hwnd)) }
+fn SetDlgItemInt(_dlg: u64, _id: i32, _val: u32, _signed: i32) -> i32 { wd::wwd_set_dlg_item_int() }
+fn SetDlgItemTextA(_dlg: u64, _id: i32, _text: u64) -> i32 { wd::wwd_set_dlg_item_text_a() }
+fn SetLayeredWindowAttributes(_hwnd: u64, _key: u32, _alpha: u8, _flags: u32) -> i32 { wd::wwd_set_layered_window_attributes() }
+fn SetWindowRgn(_hwnd: u64, _rgn: u64, _redraw: i32) -> i32 { wd::wwd_set_window_rgn() }
 
 fn ToUnicode(
     vkey: u32,
@@ -1675,53 +1663,19 @@ fn ToUnicode(
     out_cch: i32,
     _flags: u32,
 ) -> i32 {
-    if out_buf == 0 || out_cch <= 0 {
-        return 0;
-    }
-    if (0x20..=0x7E).contains(&vkey) {
-        put(out_buf, vkey as u16);
-        1
-    } else {
-        0
-    }
+    let ch = wd::wwd_to_unicode(vkey);
+    i32::from(out_cch > 0 && ch != 0 && put(out_buf, ch))
 }
 
 fn UnionRect(dst_ptr: u64, src1_ptr: u64, src2_ptr: u64) -> i32 {
-    if dst_ptr == 0 || src1_ptr == 0 || src2_ptr == 0 {
-        return 0;
-    }
-    let Some(r1) = get::<[i32; 4]>(src1_ptr) else { return 0 };
-    let Some(r2) = get::<[i32; 4]>(src2_ptr) else { return 0 };
-    let e1 = r1[0] >= r1[2] || r1[1] >= r1[3];
-    let e2 = r2[0] >= r2[2] || r2[1] >= r2[3];
-    if e1 && e2 {
-        put(dst_ptr, [0i32; 4]);
-        return 0;
-    }
-    let u = if e1 {
-        r2
-    } else if e2 {
-        r1
-    } else {
-        [r1[0].min(r2[0]), r1[1].min(r2[1]), r1[2].max(r2[2]), r1[3].max(r2[3])]
-    };
-    put(dst_ptr, u);
-    1
+    let (Some(a), Some(b)) = (get(src1_ptr), get(src2_ptr)) else { return 0 };
+    let area = wd::wwd_union_rect(a, b);
+    i32::from(put(dst_ptr, area) && !wd::wwd_empty_rect(area))
 }
 
-fn VkKeyScanExA(ch: u8, _hkl: u64) -> i16 {
-    if ch.is_ascii_lowercase() {
-        (ch - b'a' + b'A') as i16
-    } else if ch.is_ascii_uppercase() {
-        (0x0100 | u16::from(ch)) as i16
-    } else if ch.is_ascii_digit() || ch == b' ' {
-        ch as i16
-    } else {
-        -1
-    }
-}
+fn VkKeyScanExA(ch: u8, _hkl: u64) -> i16 { wd::wwd_vk_key_scan_a(ch) }
 
-fn keybd_event(_vk: u8, _scan: u8, _flags: u32, _extra: u64) {}
+fn keybd_event(_vk: u8, _scan: u8, _flags: u32, _extra: u64) { kernel(|_| wd::wwd_keybd_event(_vk, _flags)) }
 
 // ---------------------------------------------------------------------------
 // gdi32.dll
@@ -1797,18 +1751,14 @@ fn TextOutW(hdc: u64, x: i32, y: i32, text: u64, count: i32) -> i32 {
 // imm32.dll
 // ---------------------------------------------------------------------------
 
-fn ImmGetCandidateListW(_himc: u64, _idx: u32, _buf: u64, _len: u32) -> u32 { 0 }
+fn ImmGetCandidateListW(_himc: u64, _idx: u32, _buf: u64, _len: u32) -> u32 { wd::wwd_imm_get_candidate_list_w() }
 
 fn ImmGetIMEFileNameA(_hkl: u64, out_ptr: u64, len: u32) -> u32 {
-    if out_ptr != 0 && len > 0 {
-        put(out_ptr, 0u8);
-    }
-    0
+    if len > 0 { put(out_ptr, 0u8); }
+    wd::wwd_imm_get_ime_file_name_a()
 }
 
-fn ImmSetCompositionStringW(_himc: u64, _idx: u32, _comp: u64, _comp_len: u32, _read: u64, _read_len: u32) -> i32 {
-    0
-}
+fn ImmSetCompositionStringW(_himc: u64, _idx: u32, _comp: u64, _comp_len: u32, _read: u64, _read_len: u32) -> i32 { wd::wwd_imm_set_composition_string_w() }
 
 // ---------------------------------------------------------------------------
 // winmm.dll (mixer* / waveIn* / waveOutMessage)

@@ -1,0 +1,41 @@
+import rune.{ Frame, UiError, UiStyle };
+import ui.controls.{ POPUP_PAD, popup };
+import shell.launcher.{ launcher };
+import shell.service_menu.views.{ clipboard_rows, keyboard, power_menu, time_menu, group_actions };
+import shell.network.{ network };
+import shell.mixer.{ channel };
+import shell.overlay.{ level };
+import shell.notice.{ card };
+import model.{ Model, MENU_AUDIO_OSD, MENU_TOAST, MENU_LAUNCHER, MENU_SYSTEM, MENU_NETWORK, MENU_AUDIO, MENU_CLIPBOARD, MENU_KEYBOARD, MENU_TASK, MENU_CLOCK };
+
+pub fn draw(frame: Frame, inout m: Model) -> Result[(), UiError] can(Alloc, Ffi) {
+    let page = m.input.menu;
+    if page == MENU_AUDIO_OSD { return level(m, frame); }
+    if page == MENU_TOAST { return card(frame, inout m); }
+    let width = m.width - 2.0 * POPUP_PAD;
+    ensure(width > 84.0, UiError.Invalid);
+    let scroll = try m.target();
+    m.scroll = Some(scroll);
+    m.content = Some(scroll);
+    try frame.begin_styled(UiStyle { ..default });
+    let limit: f32 = if page == MENU_CLIPBOARD && m.height > 434.0 { 434.0 } else { m.height };
+    var style = popup(m.width, limit, 1.0);
+    if page == MENU_LAUNCHER {
+        style.pad_x = 1.0;
+        style.pad_y = 1.0;
+        style.scrollbar_rgba = None;
+        style.height = if limit < 526.0 { limit } else { 526.0 };
+    }
+    try frame.scroll_begin(scroll, style);
+    if page == MENU_LAUNCHER { try launcher(frame, inout m, m.width - 2.0, style.height - 2.0); }
+    else if page == MENU_AUDIO { try channel(frame, inout m, width); }
+    else if page == MENU_SYSTEM { try power_menu(frame, inout m, width); }
+    else if page == MENU_NETWORK { try network(frame, inout m, width); }
+    else if page == MENU_CLOCK { try time_menu(frame, inout m, width); }
+    else if page == MENU_CLIPBOARD { try clipboard_rows(frame, inout m, width); }
+    else if page == MENU_KEYBOARD { try keyboard(frame, inout m, width); }
+    else if page == MENU_TASK { try group_actions(frame, inout m, width); }
+    else { return Err(UiError.Invalid); }
+    try frame.scroll_end();
+    return frame.end();
+}

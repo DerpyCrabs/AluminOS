@@ -1,0 +1,323 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+import state.{ World, Operation, WwsRequest, WwsCompletion, FRESH, BOUND, LISTEN, CONNECTED, CONNECTING };
+import wire.{ Endpoint, WwsResult, err, ok, copy, decode, read, get, sa_len, address, min };
+import data.{ stage, receive, accepted, connect_to, fail };
+import events.{ writing, arm, refresh };
+import native.{ remove_socket };
+
+pub fn status(code: u32) -> u64 {
+    return match code {
+        0 => 0u64, 995 => 0xc0000120u64, 6 => 0xc0000008u64, 233 => 0xc00000b0u64,
+        10040 => 0x80000005u64, 10054 => 0xc000020du64, 10053 => 0xc0000241u64,
+        _ => if code <= 65535 { 0xc0070000u64 | (code as u64) } else { 0xc000014bu64 },
+    };
+}
+pub fn error_of(v: u64) -> u32 {
+    return match v {
+        0 => 0u32, 259 => 996u32, 0xc0000120 => 995u32, 0xc0000008 => 6u32, 0xc00000b0 => 233u32,
+        0x80000005 => 10040u32, 0xc000020d => 10054u32, 0xc0000241 => 10053u32,
+        _ => if (v >> 16) == 0xc007 { (v & 65535) as u32 } else { 10054u32 },
+    };
+}
+fn valid(p: u64, n: u64) -> bool { return n == 0 || (p >= 65536 && p <= u64.MAX - n); }
+pub fn buffers(b: Slice[u8], sending: bool) -> WwsResult {
+    if b.len() % 16 != 0 || b.len() > 16384 || (!sending && b.len() == 0) { return err(10022); }
+    var n = 0usize;
+    for i in 0usize..(b.len() / 16) {
+        let size = get(b, i * 16) as usize;
+        let take = if sending { size } else { min(size, 4194304 - n) };
+        if !valid(read(b, i * 16 + 8, 8), take as u64) { return err(10014); }
+        n += take;
+        if n > 4194304 { return err(10040); }
+    }
+    return ok(n as u64);
+}
+fn intersects(p: u64, n: u64, a: u64, end: u64) -> bool { return n != 0 && p < end && a < saturating_add(p, n); }
+pub fn pinned(w: World, pid: u32, p: u64, n: u64) -> bool {
+    if n == 0 { return false; }
+    let end = saturating_add(p, n);
+    for i in 0usize..w.ops.len() {
+        let op = w.ops.at[i]; let r = op.r;
+        if r.pid != pid || op.result.retired { continue; }
+        if intersects(r.over, 32, p, end) { return true; }
+        if r.kind == 1 && intersects(r.output, r.length as u64 + r.local as u64 + r.remote as u64, p, end) { return true; }
+        if r.kind == 4 {
+            if r.message != 0 && (intersects(r.message + 32, 4, p, end) || intersects(r.message + 48, 4, p, end)) { return true; }
+            if r.sender != 0 && (intersects(r.sender, (op.data.len() - r.length as usize) as u64, p, end) || intersects(r.sender_len, 4, p, end)) { return true; }
+            let b = op.spans.as_slice(); var left = r.length as usize;
+            if b.len() == 0 && intersects(r.output, left as u64, p, end) { return true; }
+            for j in 0usize..(b.len() / 16) {
+                let take = min(left, get(b, j * 16) as usize);
+                if intersects(read(b, j * 16 + 8, 8), take as u64, p, end) { return true; }
+                left -= take;
+            }
+        }
+    }
+    return false;
+}
+fn finish(inout w: World, i: usize, r: WwsResult, immediate: bool, retired: bool) {
+    w.seq += 1;
+    let op = inout w.ops.at[i]; op.done = true; op.order = w.seq;
+    let c = inout op.result;
+    c.error = r.error;
+    c.status = status(r.error);
+    c.retired = retired;
+    c.immediate = immediate;
+    if r.error == 0 { c.bytes = r.value as u32; }
+    if !retired && (r.error == 0 || r.error == 10040) {
+        if op.r.kind == 1 || (op.r.kind == 4 && op.r.sender != 0) { c.size = op.data.len(); }
+        else if op.r.kind == 4 { c.size = r.value as usize; }
+    }
+    if immediate && r.error != 0 { c.event = 0; }
+    if (op.r.event & 1) != 0 || (immediate && (r.error != 0 || op.skip)) { c.queue = 0; }
+}
+fn transfer(inout w: World, k: usize, inout data: Vec[u8]) -> WwsResult can(Alloc) {
+    let r = w.ops.at[k].r;
+    if r.kind >= 5 {
+        if w.ops.at[k].generation == w.generation { return err(997); }
+        return ok(0);
+    }
+    let Some(i) = w.find(r.pid, r.socket) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if r.kind == 2 || r.kind == 3 {
+        if writing(w, m.id, k) { return err(997); }
+        let start = w.ops.at[k].sent;
+        let d = w.ops.at[k].dest;
+        let explicit = w.ops.at[k].explicit;
+        let result = stage(inout w, i, data.as_slice()[start..], explicit, d);
+        if result.error != 0 { return result; }
+        w.ops.at[k].sent += result.value as usize;
+        if w.ops.at[k].sent != data.len() { return err(997); }
+        return ok(data.len() as u64);
+    }
+    var from = Endpoint { ..default };
+    let n = r.length as usize;
+    if r.kind == 1 {
+        if !w.ops.at[k].attached {
+            let a = accepted(inout w, m, r.target);
+            if a.error != 0 { return a; }
+            w.ops.at[k].attached = true;
+        }
+        let Some(j) = w.find(r.pid, r.target) else { return err(10038); };
+        let child = w.sockets.at[j].m;
+        var got = ok(0);
+        if n != 0 { got = receive(inout w, j, data.as_mut_slice()[..n], 0, inout from, true); }
+        if got.error == 0 {
+            address(data.as_mut_slice()[n..], child.af, child.local.ip, child.local.service);
+            address(data.as_mut_slice()[n + sa_len(child.af)..], child.af, child.remote.ip, child.remote.service);
+        }
+        return got;
+    }
+    let got = receive(inout w, i, data.as_mut_slice()[..n], r.flags, inout from, true);
+    if r.sender != 0 && (got.error == 0 || got.error == 10040) { address(data.as_mut_slice()[n..], m.af, from.ip, from.service); }
+    return got;
+}
+fn attempt(inout w: World, k: usize, immediate: bool) -> bool can(Alloc) {
+    let start = w.ops.at[k].sent;
+    var data = replace(inout w.ops.at[k].data, Vec::[u8].new());
+    let r = transfer(inout w, k, inout data);
+    let empty = replace(inout w.ops.at[k].data, move data); (move empty).dispose();
+    if r.error == 997 || r.error == 10035 { return start != w.ops.at[k].sent; }
+    finish(inout w, k, r, immediate, false); return true;
+}
+pub fn progress(inout w: World) can(Alloc) {
+    var again = true;
+    while again {
+        again = false;
+        for i in 0usize..w.ops.len() {
+            if w.ops.at[i].done { continue; } if attempt(inout w, i, false) { again = true; }
+        }
+    }
+    refresh(inout w);
+}
+// Reserve the shared queue before admitting any request that can post a packet.
+// A failed admission leaves the reservation with the caller.
+pub fn required_queue(w: World, r: WwsRequest) -> WwsResult {
+    if r.kind == 6 || r.kind == 7 { return ok(0); }
+    let Some(i) = w.find(r.pid, r.socket) else { return err(10038); };
+    return ok(if (r.event & 1) != 0 { 0u64 } else { w.sockets.at[i].m.queue });
+}
+fn admit(inout w: World, r: WwsRequest, d: Endpoint, explicit: bool, bytes: Slice[u8], spans: Slice[u8], size: usize, generation: u64) -> Result[u64, u32] can(Alloc) {
+    ensure(valid(r.over, 32), 87u32);
+    ensure(r.callback == 0, 10045u32);
+    ensure(r.kind >= 1 && r.kind <= 7 && (r.kind == 1) == (r.target != 0), 10022u32);
+    for k in 0usize..w.ops.len() {
+        let old = w.ops.at[k].r;
+        ensure(r.reservation == 0 || old.reservation != r.reservation || r.reserved_queue != old.reserved_queue, 10022u32);
+        if old.pid != r.pid || w.ops.at[k].result.retired { continue; }
+        ensure(old.over != r.over, if r.kind == 6 { 87u32 } else { 10022u32 });
+        if w.ops.at[k].done { continue; }
+        ensure(r.socket == 0 || old.target != r.socket, 10022u32);
+        ensure(r.target == 0 || (r.target != old.socket && r.target != old.target), 10022u32);
+        ensure(r.kind != 7 || old.socket != r.socket, 10022u32);
+    }
+    let event = r.event & (~1u64);
+    if event != 0 {
+        let Some(j) = w.event_index(r.pid, event) else { return Err(6u32); };
+        ensure(!w.events.at[j].closed, 6u32);
+    }
+    let q = required_queue(w, r);
+    ensure(q.error == 0, q.error);
+    ensure(q.value == r.reserved_queue && (q.value == 0) == (r.reservation == 0), 10055u32);
+    try w.ops.reserve(1) else |e| return Err(10055u32);
+    var data = try Vec::[u8].filled(size, 0u8) else |e| return Err(10055u32);
+    errdefer (move data).dispose();
+    if bytes.len() > 0 { copy(data.as_mut_slice(), 0, bytes); }
+    var list = Vec::[u8].new();
+    errdefer (move list).dispose();
+    try list.extend_from_slice(spans) else |e| return Err(10055u32);
+    ensure(w.seq < u64.MAX - 1, 10055u32);
+    w.seq += 1;
+    let ticket = w.seq;
+    var c = WwsCompletion { ticket: ticket, pid: r.pid, tid: r.tid, socket: r.socket, over: r.over, event: event, status: 259, reservation: r.reservation, ..default };
+    var skip = false;
+    if let Some(j) = w.find(r.pid, r.socket) {
+        let m = w.sockets.at[j].m;
+        c.queue = m.queue;
+        c.key = m.key;
+        skip = (m.modes & 1) != 0;
+    }
+    let op = Operation { r: r, result: c, data: move data, dest: d, explicit: explicit, spans: move list, sent: 0, attached: false, generation: generation, done: false, skip: skip, claimed: false, order: 0 };
+    try w.ops.push_or_dispose(move op) else |e| return Err(10055u32);
+    if let Some(j) = w.event_index(r.pid, event) { w.events.at[j].refs += 1; let _ = w.signal(r.pid, event, false); }
+    return Ok(ticket);
+}
+// Admission returns a ticket even for an immediately completed request.
+pub fn submit(inout w: World, request: WwsRequest, sa: Slice[u8], payload: Slice[u8], spans: Slice[u8], generation: u64) -> WwsResult can(Alloc) {
+    var r = request;
+    var size = 0usize; var d = Endpoint { ..default };
+    if r.kind <= 5 {
+        let Some(i) = w.find(r.pid, r.socket) else { return err(10038); };
+        let m = w.sockets.at[i].m;
+        if r.kind == 1 {
+            let Some(j) = w.find(r.pid, r.target) else { return err(10038); };
+            let t = w.sockets.at[j].m;
+            let minimum = sa_len(m.af) + 16;
+            if t.phase != FRESH || t.udp || t.af != m.af || m.phase != LISTEN || r.local as usize < minimum || r.remote as usize < minimum || r.length > 4194304 { return err(10022); }
+            size = r.length as usize + 2 * sa_len(m.af);
+            if !valid(r.output, r.length as u64 + r.local as u64 + r.remote as u64) { return err(10014); }
+        }
+        if r.kind == 2 && (m.udp || m.phase != BOUND) { return err(10022); }
+        if r.kind == 3 || r.kind == 4 {
+            if !m.udp && m.phase != CONNECTED && m.phase != CONNECTING { return err(10057); }
+            if r.kind == 4 && m.udp && m.phase == FRESH { return err(10022); }
+        }
+        if r.kind == 2 || r.kind == 3 {
+            if sa.len() != 0 || r.kind == 2 { d = try decode(sa, m.af, m.options.only) else |e| return err(e); }
+            if payload.len() > 4194304 { return err(10040); }
+            if spans.len() > 0 {
+                let v = buffers(spans, true); if v.error != 0 { return v; }
+                if v.value != payload.len() as u64 { return err(10014); }
+            }
+            size = payload.len(); r.length = size as u32;
+        }
+        if r.kind == 4 {
+            if (r.flags & (~2u32)) != 0 { return err(10045); }
+            if spans.len() > 0 {
+                let v = buffers(spans, false);
+                if v.error != 0 { return v; }
+                r.length = v.value as u32;
+            } else if !valid(r.output, r.length as u64) { return err(10014); }
+            if r.length > 4194304 { return err(10022); }
+            if r.message != 0 && !valid(r.message, 56) { return err(10014); }
+            size = r.length as usize;
+            if !m.udp { r.sender = 0; }
+            if r.sender != 0 {
+                if !valid(r.sender, sa_len(m.af) as u64) || !valid(r.sender_len, 4) { return err(10014); }
+                size += sa_len(m.af);
+            }
+        }
+    }
+    if r.kind >= 5 && r.length != 0 { return err(10022); }
+    if r.kind != 2 && r.kind != 3 && payload.len() != 0 { return err(10022); }
+    let ticket = try admit(inout w, r, d, sa.len() != 0 && r.kind == 3, payload, spans, size, generation) else |e| return err(e);
+    let k = w.ops.len() - 1;
+    if r.kind == 2 {
+        if let Some(i) = w.find(r.pid, r.socket) {
+            let rc = connect_to(inout w, i, d, 0, true);
+            if rc.error != 0 && rc.error != 997 {
+                w.sockets.at[i].m.phase = CONNECTING;
+                fail(inout w.sockets.at[i].m, rc.error);
+                finish(inout w, k, rc, true, false);
+            }
+        }
+    }
+    if !w.ops.at[k].done { let _ = attempt(inout w, k, true); }
+    if r.kind == 1 { arm(inout w, r.socket, 8); }
+    if r.kind == 4 { arm(inout w, r.socket, 1); }
+    if !w.ops.at[k].done || r.kind >= 6 { return WwsResult { value: ticket, error: 997 }; }
+    return WwsResult { value: ticket, error: w.ops.at[k].result.error };
+}
+pub fn cancel(inout w: World, pid: u32, h: u64, over: u64, tid: u32, closing: bool, retiring: bool) -> WwsResult {
+    var n = 0u64;
+    for i in 0usize..w.ops.len() {
+        let r = w.ops.at[i].r;
+        if r.pid != pid || (tid != 0 && tid != r.tid) || (over != 0 && over != r.over) { continue; }
+        if !retiring && r.socket != h && !(closing && r.target == h) { continue; }
+        if w.ops.at[i].done {
+            if retiring { w.ops.at[i].result.retired = true; w.ops.at[i].result.size = 0; }
+            continue;
+        }
+        finish(inout w, i, err(995), false, retiring); n += 1;
+    }
+    if n == 0 && tid == 0 && !retiring && !closing { return err(1168); }
+    return ok(n);
+}
+pub fn close(inout w: World, pid: u32, h: u64) -> WwsResult can(Alloc) {
+    if w.find(pid, h) == None { return err(10038); }
+    let _ = cancel(inout w, pid, h, 0, 0, true, false);
+    remove_socket(inout w, h); return ok(0);
+}
+pub fn cleanup(inout w: World, pid: u32, tid: u32) -> WwsResult can(Alloc) {
+    let r = cancel(inout w, pid, 0, 0, tid, false, true);
+    for j in 0usize..w.ops.len() {
+        let op = inout w.ops.at[j];
+        if op.r.pid != pid || !op.result.retired { continue; }
+        if tid == 0 { op.r.event = 0; op.result.event = 0; }
+        let data = replace(inout op.data, Vec::[u8].new());
+        let spans = replace(inout op.spans, Vec::[u8].new());
+        (move data).dispose();
+        (move spans).dispose();
+    }
+    var k = w.contexts.len();
+    while k > 0 { k -= 1; if w.contexts.at[k].pid == pid && (tid == 0 || tid == w.contexts.at[k].tid) { let _ = w.contexts.remove(k); } }
+    if tid != 0 { return r; }
+    var i = 0usize;
+    while i < w.sockets.len() {
+        let m = w.sockets.at[i].m;
+        if m.pid == pid { remove_socket(inout w, m.id); i = 0; } else { i += 1; }
+    }
+    i = w.events.len();
+    while i > 0 {
+        i -= 1;
+        if w.events.at[i].pid == pid { if let Some(v) = w.events.remove(i) { (move v).dispose(); } }
+    }
+    return r;
+}
+pub fn claim(inout w: World, pid: u32, ticket: u64, out: MutSlice[u8]) -> WwsCompletion {
+    var pos = w.ops.len(); var best = u64.MAX;
+    for i in 0usize..w.ops.len() {
+        let op = w.ops.at[i];
+        if op.done && !op.claimed && op.order < best && (pid == 0 || op.r.pid == pid) && (ticket == 0 || op.result.ticket == ticket) { pos = i; best = op.order; }
+    }
+    if pos == w.ops.len() { return WwsCompletion { ..default }; }
+    let op = inout w.ops.at[pos];
+    let c = op.result;
+    if out.len() < c.size { return WwsCompletion { size: c.size, error: 10014, ..default }; }
+    if c.size > 0 { copy(out, 0, op.data.as_slice()[..c.size]); }
+    op.claimed = true; return c;
+}
+pub fn flush(inout w: World, ticket: u64, success: bool) -> WwsResult can(Alloc) {
+    for i in 0usize..w.ops.len() {
+        if w.ops.at[i].result.ticket != ticket || !w.ops.at[i].claimed { continue; }
+        if !success { w.ops.at[i].claimed = false; return ok(0); }
+        let c = w.ops.at[i].result;
+        let event = w.ops.at[i].r.event & (~1u64);
+        if c.event != 0 { let _ = w.signal(c.pid, c.event, true); }
+        w.release(c.pid, event);
+        if let Some(op) = w.ops.remove(i) { (move op).dispose(); }
+        return ok(0);
+    }
+    return err(1168);
+}

@@ -2,7 +2,8 @@
 //! selecting an entry point cannot instantiate another libc or thread registry.
 use crate::{acpi_host::BootstrapHost, arch, board, frame_owner::Frames};
 use alloc::boxed::Box;
-use core::{cell::UnsafeCell, fmt::Write, ptr, sync::atomic::{AtomicBool,AtomicPtr,Ordering}};
+use aluminos_desktop::native_abi_ffi::*;
+use core::{cell::UnsafeCell, fmt::Write, ptr, sync::atomic::{AtomicPtr,Ordering}};
 
 pub(crate) const INITIAL_STACK_PAGES:u64=4096;
 pub(crate) type Runtime=aluminos_libc_native_runtime::activation::Runtime<crate::personality_backend::Backend,128,8192,512>;
@@ -47,7 +48,6 @@ pub(crate) struct Services {
     pub(crate) clock:board::network::SystemClock,
     pub(crate) psci:aluminos_acpi::Psci,
     console:UnsafeCell<board::Console>,
-    console_busy:AtomicBool,
 }
 static SERVICES:AtomicPtr<Services>=AtomicPtr::new(ptr::null_mut());
 pub(crate) fn services()->Option<&'static Services> {
@@ -61,28 +61,47 @@ pub(crate) fn install(host:&'static BootstrapHost,frames:&'static Frames,
     if services().is_some(){return Err("native boot services already installed");}
     let seconds=config.unix_seconds(0).map_err(|_|"native boot time")?;
     let clock=board::network::SystemClock::start(seconds,host,frames).ok_or("native clock")?;
-    let service=Box::into_raw(Box::new(Services{host,frames,clock,psci,console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
-    if SERVICES.compare_exchange(ptr::null_mut(),service,Ordering::Release,Ordering::Relaxed).is_err() {
-        // SAFETY: failed publication left this allocation exclusively owned here.
-        unsafe {drop(Box::from_raw(service));}
+    let mut service=Box::new(Services{host,frames,clock,psci,console:UnsafeCell::new(console)});
+    if !nsa_services(ptr::from_mut(&mut *service) as u64, true) {
         return Err("native boot services already installed");
     }
+    SERVICES.store(Box::into_raw(service), Ordering::Release);
     Ok(())
 }
-pub(crate) fn console_is_busy()->bool {
-    services().is_some_and(|s| s.console_busy.load(Ordering::Acquire))
-}
-pub(crate) fn with_console(f:impl FnOnce(&mut board::Console))->bool {
+pub(crate) fn console_is_busy()->bool { nsa_runtime().console != 0 }
+fn console_write(f: impl FnOnce(&mut board::Console, u64)) -> bool {
     arch::runtime::with_local_interrupts_masked(|| {
         let Some(s)=services() else{return false;};
-        if s.console_busy.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err(){return false;}
-        // SAFETY: the atomic excludes every console borrow; local masking prevents
-        // a successor from waiting on a preempted writer. Closures cannot schedule.
-        f(unsafe {&mut *s.console.get()});
-        s.console_busy.store(false,Ordering::Release);
+        let token = nsa_console_enter();
+        if token == 0 { return false; }
+        // SAFETY: the unique console token excludes every other writer.
+        f(unsafe {&mut *s.console.get()}, token);
+        assert!(nsa_console_leave(token));
         true
     })
 }
+pub(crate) fn with_console(f:impl FnOnce(&mut board::Console))->bool {
+    console_write(|console, _| f(console))
+}
+
+pub(crate) fn launch(application: u32, source: u64, software: bool) -> u32 {
+    let ticket = crate::derpl_bridge::bs_producer_start();
+    if ticket == 0 { return 0; }
+    let result = nsa_launch(ticket, application, source, software);
+    if result == 1 && crate::desktop_window::stopping() && nsa_launch_cancel(ticket) {
+        join(ticket);
+        return 0;
+    }
+    if result == 0 { join(ticket); }
+    result
+}
+
+pub(crate) fn join(ticket: u64) {
+    if crate::derpl_bridge::bs_producer_join(ticket) {
+        crate::browser_owner::shell_owner().notify_compositor();
+    }
+}
+
 #[track_caller]
 pub(crate) fn fatal(reason:&str)->! {
     crate::boot_journal::record_reason(format_args!("native runtime fatal: {reason}"));
@@ -100,10 +119,14 @@ pub(crate) fn fatal(reason:&str)->! {
 pub(crate) fn output(bytes:&[u8]) {
     if services().is_none(){fatal("console-before-install");}
     let mut failed=false;
-    while !with_console(|console| {
-        for &byte in bytes {
-            if byte==b'\n' && console.put(b'\r').is_err(){failed=true;break;}
-            if console.put(byte).is_err(){failed=true;break;}
+    while !console_write(|console, token| {
+        let mut buffer = [0; 256];
+        for chunk in bytes.chunks(buffer.len() / 2) {
+            let len = nsa_console_bytes(token, chunk, &mut buffer);
+            if buffer[..len].iter().any(|&byte| console.put(byte).is_err()) {
+                failed = true;
+                break;
+            }
         }
     }) {core::hint::spin_loop();}
     if failed{fatal("console-write");}
@@ -127,29 +150,17 @@ pub(crate) fn record(args:core::fmt::Arguments<'_>){
     output(alloc::format!("AluminOS: browser-native {args}\n").as_bytes());
 }
 
-// Observed by the network owner without taking a lock on the application.
-static FOREGROUND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static FOREGROUND_WAIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(crate) fn foreground_wait_total() -> u64 {
-    FOREGROUND_WAIT_NS.load(core::sync::atomic::Ordering::Relaxed)
-}
-pub(crate) fn foreground_wait_begin() -> u64 {
-    FOREGROUND.swap(u64::MAX, core::sync::atomic::Ordering::AcqRel)
-}
-pub(crate) fn foreground_wait_end(previous: u64, elapsed: u64) {
-    FOREGROUND_WAIT_NS.fetch_add(elapsed, core::sync::atomic::Ordering::Relaxed);
-    let resumed = if previous >= 3 { previous.saturating_add(elapsed) } else { previous };
-    FOREGROUND.store(resumed, core::sync::atomic::Ordering::Release);
-}
-pub(crate) fn foreground_entering() { FOREGROUND.store(1, core::sync::atomic::Ordering::Release); }
-pub(crate) fn foreground_pumping(start_ns: u64) { FOREGROUND.store(start_ns.max(3), core::sync::atomic::Ordering::Release); }
-pub(crate) fn foreground_returned() { FOREGROUND.store(2, core::sync::atomic::Ordering::Release); }
+pub(crate) fn foreground_wait_begin() -> u64 { nsa_foreground(4, 0) }
+pub(crate) fn foreground_wait_end(previous: u64, elapsed: u64) { nsa_wait_end(previous, elapsed); }
+pub(crate) fn foreground_entering() { nsa_foreground(1, 0); }
+pub(crate) fn foreground_pumping(start_ns: u64) { nsa_foreground(3, start_ns); }
+pub(crate) fn foreground_returned() { nsa_foreground(2, 0); }
 pub(crate) fn foreground_status(now_ms: u64) -> (&'static str, u64) {
-    match FOREGROUND.load(core::sync::atomic::Ordering::Acquire) {
+    match nsa_runtime().foreground {
         u64::MAX => ("waiting", 0),
         0 => ("not-started", 0),
         1 => ("starting", 0),
         2 => ("between-events", 0),
-        ns => ("dispatching", now_ms.saturating_sub(ns / 1_000_000)),
+        _ => ("dispatching", nsa_dispatch_ms(now_ms)),
     }
 }

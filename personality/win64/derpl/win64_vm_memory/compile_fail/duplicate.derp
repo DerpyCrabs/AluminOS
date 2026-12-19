@@ -1,0 +1,3 @@
+import sections.{ View };
+// DL3102
+fn duplicate(own v: View) -> (View, View) { return (move v, move v); }

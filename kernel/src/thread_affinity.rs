@@ -3,10 +3,12 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Placement { homes: [u8; 64], count: usize }
 impl Placement {
+    #[cfg(test)]
     /// Default policy: share the owner on one CPU, otherwise exclude it.
     pub(crate) fn new(cpus: usize, owner: usize) -> Option<Self> {
         Self::excluding(cpus, &[owner], owner)
     }
+    #[cfg(test)]
     /// Caller policy, independent of service names or fixed CPU roles. When all
     /// homes are reserved, cooperative execution may share the explicit fallback.
     /// The 64-bit ceiling matches WaitDomain; it is not the actual CPU count.
@@ -112,7 +114,7 @@ pub(crate) fn background_service_home(
 
 /// Pick a dedicated high-tier L3-backed CPU for storage/NVMe IRQ service,
 /// distinct from `owner` (CPU 0 compositor) and from no-L3 LP-E cores (tier 1,
-/// where `WebContent` and `net/http` run). Selects the lowest-ranked core of
+/// used for background services). Selects the lowest-ranked core of
 /// the highest performance tier (e.g. non-favored P-core CPU 5 on 16-core
 /// Mind), leaving favored P-cores free for foreground compute while avoiding
 /// slow E-core/LP-E IRQ wakeup latency, falling back to `2` (or `1` if
@@ -198,6 +200,7 @@ impl Creation {
     pub(crate) fn exchange_migratable(&mut self, cfg: Option<(u64, u32)>) -> Option<(u64, u32)> {
         core::mem::replace(&mut self.migratable, cfg)
     }
+    #[cfg(test)]
     pub(crate) fn arm_promote(&mut self, home: usize, wide_allowed: u64) {
         self.promote = (wide_allowed != 0).then_some((home, wide_allowed));
     }
@@ -274,7 +277,7 @@ mod tests {
         assert_eq!(super::background_service_home(16, 0, 1, rank), 15);
         assert_eq!(super::background_service_home(4, 0, 0, |_| 2u16 << 8), 2);
         assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
-        // Storage/NVMe IRQ home picks lowest-ranked non-favored P-core (5), separate from favored P-cores (2, 3), WebContent (14), and net (15).
+        // Storage/NVMe IRQ home picks lowest-ranked non-favored P-core (5), separate from favored P-cores (2, 3), and background services (14, 15).
         assert_eq!(super::io_service_home(16, 0, rank), 5);
         assert_eq!(super::io_service_home(4, 0, |_| 2u16 << 8), 2);
         assert_eq!(super::io_service_home(4, 2, |_| 2u16 << 8), 1);

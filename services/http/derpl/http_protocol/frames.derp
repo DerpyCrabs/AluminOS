@@ -1,0 +1,185 @@
+import std.alloc.str.{ StrBuf };
+import std.core.storage.{ replace };
+import std.core.text.{ is_valid_utf8, slice_ends_with };
+import common.{ Field, Reply, result, ok, fail, send };
+import handshake.{ BAD_FRAME, BAD_HANDSHAKE, CLOSED, BAD_TEXT, TOO_LARGE, MAX_HEAD, valid_key, accept_key, protocols, validate, write_upgrade };
+
+fn opcode(op: u8) -> bool { return op <= 2 || op >= 8 && op <= 10; }
+fn close_code(data: Slice[u8]) -> Result[usize, u32] {
+    if data.len() == 0 { return Ok(0usize); }
+    ensure(data.len() >= 2, BAD_FRAME);
+    let code = (data[0] as usize) * 256 + data[1] as usize;
+    ensure(code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code <= 4999, BAD_FRAME);
+    ensure(is_valid_utf8(data[2..]), BAD_TEXT);
+    return Ok(code);
+}
+pub fn overhead(n: usize) -> usize {
+    if n <= 125 { return 6; }
+    if n <= 65535 { return 8; }
+    return 14;
+}
+fn mask_byte(mask: u32, i: usize) -> u8 { return ((mask >> ((3usize - i % 4) as u32 * 8u32)) & 255) as u8; }
+// Mask is in network order. The primitive encoder permits the all-zero
+// test vector. Live connections require fresh nonzero entropy.
+pub fn encode(op: u8, fin: bool, data: Slice[u8], mask: u32) -> Result[StrBuf, u32] can(Alloc) {
+    let n = data.len();
+    ensure(opcode(op) && (op < 8 || fin && n <= 125), BAD_FRAME);
+    ensure(n <= 16777216, TOO_LARGE);
+    if op == 8 { let _ = try close_code(data); }
+    if op == 1 && fin { ensure(is_valid_utf8(data), BAD_TEXT); }
+    var out = try StrBuf.with_capacity(n + 14) else |e| return Err(TOO_LARGE);
+    errdefer (move out).dispose();
+    out.write_byte(if fin { op | 128u8 } else { op });
+    let count = overhead(n) - 6;
+    if count == 0 { out.write_byte(128u8 | n as u8); }
+    else {
+        out.write_byte(if count == 2 { 254u8 } else { 255u8 });
+        for i in 0usize..count { out.write_byte(((n >> ((count - i - 1) as u32 * 8u32)) & 255) as u8); }
+    }
+    for i in 0usize..4 { out.write_byte(mask_byte(mask, i)); }
+    for i in 0usize..n { out.write_byte(data[i] ^ mask_byte(mask, i)); }
+    ensure(!out.failed(), TOO_LARGE);
+    return Ok(move out);
+}
+
+pub linear struct Decoder {
+    limit: usize, header: [u8; 10], used: usize, remaining: usize, fragment: u8,
+    message: StrBuf, control: StrBuf, event: StrBuf, code: usize, terminal: u32,
+    handshake: bool, nonce: [u8; 24], expected: [u8; 28], requested: StrBuf, head: StrBuf,
+}
+impl Decoder {
+    pub fn new(limit: usize, handshake: bool, key: Slice[u8], lengths: Slice[usize], names: Slice[u8]) -> Result[Decoder, u32] can(Alloc) {
+        var list = StrBuf.new();
+        errdefer (move list).dispose();
+        var nonce = [0u8; 24];
+        var expected = [0u8; 28];
+        if handshake {
+            ensure(valid_key(key), BAD_HANDSHAKE);
+            try protocols(lengths, names, inout list);
+            for i in 0usize..24 { nonce[i] = key[i]; }
+            expected = accept_key(key);
+        }
+        return Ok(Decoder { limit: limit, header: [0u8; 10], used: 0, remaining: 0, fragment: 0, message: StrBuf.new(), control: StrBuf.new(), event: StrBuf.new(), code: 0, terminal: 0, handshake: handshake, nonce: nonce, expected: expected, requested: move list, head: StrBuf.new() });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Decoder { limit: _, header: _, used: _, remaining: _, fragment: _, message, control, event, code: _, terminal: _, handshake: _, nonce: _, expected: _, requested, head } = move self;
+        (move message).dispose();
+        (move control).dispose();
+        (move event).dispose();
+        (move requested).dispose();
+        (move head).dispose();
+    }
+    pub fn build(self, path: Slice[u8], authority: Slice[u8], origin: Slice[u8], with_origin: bool, fields: Slice[Field], data: Slice[u8], inout out: StrBuf) -> Result[(), u32] can(Alloc) {
+        ensure(self.handshake && self.head.is_empty() && self.terminal == 0, BAD_HANDSHAKE);
+        return write_upgrade(path, authority, origin, with_origin, self.nonce[..], self.requested.as_slice(), fields, data, inout out);
+    }
+    pub fn payload(self) -> Slice[u8] { return self.event.as_slice(); }
+    pub fn read(self, dst: MutSlice[u8]) -> Reply {
+        var r = send(dst, self.event.as_slice());
+        r.detail = self.code;
+        return r;
+    }
+    fn start(inout self, input: Slice[u8], inout i: usize) -> Result[bool, u32] can(Alloc) {
+        while self.used < 2 && i < input.len() {
+            self.header[self.used] = input[i];
+            i += 1;
+            self.used += 1;
+        }
+        if self.used < 2 { return Ok(false); }
+        let first = self.header[0];
+        let op = first & 15u8;
+        let marker = self.header[1];
+        ensure(opcode(op) && (first & 112) == 0 && marker < 128, BAD_FRAME);
+        if op >= 8 { ensure(first >= 128 && marker <= 125, BAD_FRAME); }
+        else { ensure((op == 0) == (self.fragment != 0), BAD_FRAME); }
+        let need = if marker == 126 { 4usize } else if marker == 127 { 10usize } else { 2usize };
+        while self.used < need && i < input.len() {
+            self.header[self.used] = input[i];
+            i += 1;
+            self.used += 1;
+        }
+        if self.used < need { return Ok(false); }
+        var n = marker as usize;
+        if need != 2 {
+            n = 0;
+            for k in 2usize..need { n = (n << 8u32) | self.header[k] as usize; }
+            ensure(need == 4 && n >= 126 || need == 10 && n >= 65536 && self.header[2] < 128, BAD_FRAME);
+        }
+        ensure(op >= 8 || n <= self.limit - self.message.len(), TOO_LARGE);
+        self.remaining = n;
+        self.used = 0;
+        return Ok(true);
+    }
+    fn consume(inout self, input: Slice[u8], inout i: usize) -> Result[u32, u32] can(Alloc) {
+        if self.handshake {
+            while i < input.len() {
+                self.head.write_byte(input[i]);
+                ensure(!self.head.failed(), TOO_LARGE);
+                i += 1;
+                if slice_ends_with(self.head.as_slice(), "\r\n\r\n") {
+                    try validate(self.head.as_slice()[..self.head.len() - 4], self.expected[..], self.requested.as_slice(), [0usize][..0], false, inout self.event);
+                    self.handshake = false;
+                    self.head.release_storage();
+                    self.requested.release_storage();
+                    return Ok(101u32);
+                }
+                ensure(self.head.len() < MAX_HEAD, TOO_LARGE);
+            }
+            return Ok(0u32);
+        }
+        while true {
+            if self.remaining == 0 {
+                let ready = try self.start(input, inout i);
+                if !ready { return Ok(0u32); }
+            }
+            let op = self.header[0] & 15u8;
+            var n = input.len() - i;
+            if n > self.remaining { n = self.remaining; }
+            if op >= 8 {
+                self.control.append(input[i..i + n]);
+                ensure(!self.control.failed(), TOO_LARGE);
+            } else {
+                self.message.append(input[i..i + n]);
+                ensure(!self.message.failed(), TOO_LARGE);
+            }
+            i += n;
+            self.remaining -= n;
+            if self.remaining != 0 { return Ok(0u32); }
+            if op >= 8 {
+                if op == 8 {
+                    self.code = try close_code(self.control.as_slice());
+                    self.message.release_storage();
+                    self.terminal = CLOSED;
+                }
+                let bytes = replace(inout self.control, StrBuf.new());
+                let prior = replace(inout self.event, move bytes);
+                (move prior).dispose();
+                return Ok(op as u32);
+            }
+            let kind = if op == 0 { self.fragment } else { op };
+            if self.header[0] < 128 { self.fragment = kind; continue; }
+            self.fragment = 0;
+            ensure(kind != 1 || is_valid_utf8(self.message.as_slice()), BAD_TEXT);
+            let bytes = replace(inout self.message, StrBuf.new());
+            let prior = replace(inout self.event, move bytes);
+            (move prior).dispose();
+            return Ok(kind as u32);
+        }
+        return Ok(0u32);
+    }
+    // Consume through exactly one event. value is the byte count even on
+    // errors, detail the payload size. Close retains its original code bytes.
+    pub fn next(inout self, input: Slice[u8]) -> Reply can(Alloc) {
+        if self.terminal != 0 { return fail(self.terminal); }
+        self.event.clear();
+        self.code = 0;
+        var used = 0usize;
+        let kind = try self.consume(input, inout used) else |e| {
+            self.terminal = e;
+            var r = fail(e);
+            r.value = used;
+            return r;
+        };
+        return result(used, self.event.len(), kind);
+    }
+}

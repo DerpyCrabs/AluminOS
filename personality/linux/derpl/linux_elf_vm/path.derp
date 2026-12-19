@@ -1,0 +1,166 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq, slice_starts_with, slice_find_byte, parse_i64, parse_u64, is_valid_utf8 };
+import uapi.{ ENOENT, ENOMEM, ELOOP, EINVAL };
+import buffers.{ LevmBytes, LevmBuffer, fits };
+
+@repr(C)
+pub struct LevmLink { pub path: LevmBytes, pub target: LevmBytes }
+@repr(C)
+pub struct LevmVirtual { pub kind: u32, pub value: i64 }
+fn tag(k: u32) -> LevmVirtual { return LevmVirtual { kind: k, value: 0 }; }
+
+// Zero means ordinary. Other tags follow VirtualPath declaration order starting at one.
+pub fn classify(s: Slice[u8]) -> LevmVirtual {
+    if slice_eq(s, "/dev/null") { return tag(1); }
+    if slice_eq(s, "/dev/zero") { return tag(2); }
+    if slice_eq(s, "/dev/urandom") || slice_eq(s, "/dev/random") { return tag(3); }
+    if slice_eq(s, "/dev/tty") || slice_eq(s, "/dev/console") { return tag(4); }
+    if slice_eq(s, "/proc/self/exe") { return tag(5); }
+    if slice_eq(s, "/proc/self/maps") { return tag(6); }
+    if slice_eq(s, "/proc/self/stat") { return tag(7); }
+    if slice_eq(s, "/proc/self/status") { return tag(8); }
+    if slice_eq(s, "/proc/self/cmdline") { return tag(9); }
+    if slice_eq(s, "/proc/self/limits") { return tag(10); }
+    if slice_eq(s, "/proc/cpuinfo") { return tag(12); }
+    if slice_eq(s, "/proc/meminfo") { return tag(13); }
+    if slice_eq(s, "/proc/stat") { return tag(14); }
+    if slice_eq(s, "/proc/uptime") { return tag(15); }
+    if slice_eq(s, "/proc/sys/vm/overcommit_memory") { return tag(16); }
+    if slice_eq(s, "/proc/sys/vm/max_map_count") { return tag(17); }
+    if slice_eq(s, "/sys/devices/system/cpu") { return tag(18); }
+    if slice_eq(s, "/sys/devices/system/cpu/online") { return tag(19); }
+    if slice_eq(s, "/sys/devices/system/cpu/possible") { return tag(20); }
+    if slice_eq(s, "/sys/devices/system/cpu/present") { return tag(21); }
+    if slice_eq(s, "/etc/resolv.conf") { return tag(28); }
+    if slice_eq(s, "/etc/nsswitch.conf") { return tag(29); }
+    if slice_eq(s, "/etc/hosts") { return tag(30); }
+    if slice_starts_with(s, "/proc/self/fd/") || slice_starts_with(s, "/dev/fd/") {
+        let start = if s[1] == 'p' { 14usize } else { 8usize };
+        if let Some(fd) = parse_i64(s[start..]) {
+            if fd >= -2147483648i64 && fd <= 2147483647 { return LevmVirtual { kind: 11, value: fd }; }
+        }
+    }
+    let prefix = "/sys/devices/system/cpu/cpu";
+    if slice_starts_with(s, prefix) {
+        let tail = s[prefix.len()..];
+        let end = match slice_find_byte(tail, '/') { Some(i) => i, None => tail.len() };
+        let cpu = match parse_u64(tail[..end]) { Some(v) => v, None => return tag(0) };
+        if cpu > 0xffffffff { return tag(0); }
+        let rest = tail[end..];
+        let kind = if rest.len() == 0 { 22u32 }
+        else if slice_eq(rest, "/topology") { 23u32 }
+        else if slice_eq(rest, "/topology/core_id") { 24u32 }
+        else if slice_eq(rest, "/topology/physical_package_id") { 25u32 }
+        else if slice_eq(rest, "/topology/thread_siblings_list") { 26u32 }
+        else if slice_eq(rest, "/topology/core_siblings_list") { 27u32 }
+        else { return tag(0); };
+        return LevmVirtual { kind: kind, value: cpu as i64 };
+    }
+    return tag(0);
+}
+fn under(s: Slice[u8], prefix: Slice[u8]) -> bool {
+    return slice_starts_with(s, prefix) && (s.len() == prefix.len() || s[prefix.len()] == '/');
+}
+pub fn rewrite(s: Slice[u8], overlay: bool, inout out: LevmBuffer) -> Result[(), i64] {
+    var from = 0usize;
+    if overlay {
+        ensure(under(s, "/lib64") || under(s, "/lib") || under(s, "/usr/lib64") || under(s, "/usr/lib") ||
+            under(s, "/etc") || under(s, "/bin") || under(s, "/usr/bin") || under(s, "/usr/share"), ENOENT);
+    } else if under(s, "/var/tmp") || under(s, "/usr/tmp") { from = 4; }
+    else { ensure(under(s, "/tmp"), ENOENT); }
+    let base = "/native/linux";
+    var dst = try out.space(base.len() + s.len() - from);
+    for i in 0usize..base.len() { dst[i] = base[i]; }
+    for i in from..s.len() { dst[base.len() + i - from] = s[i]; }
+    return Ok(());
+}
+fn append(inout path: StrBuf, name: Slice[u8]) -> Result[(), i64] can(Alloc) {
+    if name.len() == 0 || slice_eq(name, ".") { return Ok(()); }
+    if slice_eq(name, "..") {
+        var n = path.len();
+        while n > 1 && path.as_slice()[n - 1] != '/' { n -= 1; }
+        if n > 1 { n -= 1; }
+        path.truncate(n);
+    } else {
+        if path.len() > 1 { path.write_byte('/'); }
+        path.append(name);
+    }
+    ensure(!path.failed(), ENOMEM);
+    return Ok(());
+}
+fn part(s: Slice[u8], inout pos: usize) -> Slice[u8] {
+    let start = pos;
+    while pos < s.len() && s[pos] != '/' { pos += 1; }
+    let end = pos;
+    while pos < s.len() && s[pos] == '/' { pos += 1; }
+    return s[start..end];
+}
+struct Frame { source: LevmBytes, pos: usize }
+// Base is the resolved cwd or directory descriptor. Links use absolute names in
+// the guest namespace. Keep suffixes pending so '..' follows link expansion.
+pub fn resolve(base: LevmBytes, raw: LevmBytes, links: *LevmLink, count: usize, follow: bool, inout out: LevmBuffer) -> Result[(), i64] can(Alloc) {
+    let s = try raw.text();
+    ensure(fits(links as usize, count, size_of::[LevmLink]()) && ((links as usize) & 7) == 0, EINVAL);
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    path.write_byte('/');
+    ensure(!path.failed(), ENOMEM);
+    if s.len() == 0 || s[0] != '/' {
+        let cwd = try base.text();
+        var i = 0usize;
+        while i < cwd.len() { try append(inout path, part(cwd, inout i)); }
+    }
+    var pending = Vec::[Frame].new();
+    defer (move pending).dispose();
+    var cur = Frame { source: raw, pos: 0 };
+    var hops = 0usize;
+    while true {
+        let bytes = try cur.source.bytes();
+        if cur.pos == bytes.len() {
+            cur = match pending.pop() { Some(f) => f, None => break };
+            continue;
+        }
+        let name = part(bytes, inout cur.pos);
+        let parent = path.len();
+        try append(inout path, name);
+        if count == 0 || name.len() == 0 || slice_eq(name, ".") || slice_eq(name, "..") { continue; }
+        if !follow && pending.is_empty() && cur.pos == bytes.len() { continue; }
+        let table = trust(RawPtr) { slice_from_raw(links, count) };
+        for i in 0usize..count {
+            if !path.eq_slice(try table[i].path.text()) { continue; }
+            ensure(hops < 32, ELOOP);
+            hops += 1;
+            let target = try table[i].target.text();
+            ensure(target.len() != 0, ENOENT);
+            if cur.pos < bytes.len() { try pending.push(cur) else |e| return Err(ENOMEM); }
+            path.truncate(if target[0] == '/' { 1usize } else { parent });
+            cur = Frame { source: table[i].target, pos: 0 };
+            break;
+        }
+    }
+    return out.send(path.as_slice());
+}
+
+@repr(C)
+pub struct LevmImages { pub kernel_len: usize, pub initrd: usize, pub initrd_len: usize, pub disk: usize, pub disk_len: usize }
+pub fn images(args: Slice[u8]) -> Option[LevmImages] {
+    var n = args.len();
+    if n > 0 && args[n - 1] == 0 { n -= 1; }
+    var result = LevmImages { kernel_len: 0, initrd: 0, initrd_len: 0, disk: 0, disk_len: 0 };
+    var start = 0usize;
+    for i in 0usize..3usize {
+        let tail = args[start..n];
+        let len = match slice_find_byte(tail, 0) { Some(j) => j, None => tail.len() };
+        let item = tail[..len];
+        if i != 1 || !slice_eq(item, "none") {
+            if len == 0 || item[0] != '/' || !is_valid_utf8(item) { return None; }
+            if i == 0 { result.kernel_len = len; }
+            else if i == 1 { result.initrd = start; result.initrd_len = len; }
+            else { result.disk = start; result.disk_len = len; }
+        }
+        if len == tail.len() { return Some(result); }
+        start += len + 1;
+    }
+    return None;
+}

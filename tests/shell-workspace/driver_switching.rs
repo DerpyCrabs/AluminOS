@@ -1,5 +1,6 @@
 //! The actual virtio device/ring/decode feeds actual registered Seat policy.
 extern crate alloc;
+use aluminos_platform_tests::derpl_bridge;
 #[path="../../kernel/src/browser_input.rs"]
 mod routing;
 #[path="../../drivers/virtio/tests/support/mod.rs"]

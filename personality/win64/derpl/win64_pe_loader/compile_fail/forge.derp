@@ -1,0 +1,4 @@
+import seh.{ Session };
+import std.alloc.vec.{ Vec };
+// DL2001
+fn forge() -> Session { return Session { seen: Vec::[usize].new() }; }

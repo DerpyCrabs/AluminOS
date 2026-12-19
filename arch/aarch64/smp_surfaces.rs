@@ -1,7 +1,10 @@
-//! Exercise the actual foreign surface registry using admitted CPU identities.
+//! Exercise shared surface ownership with admitted CPU identities.
+#[path = "surface_registry.rs"]
+mod registry;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::{native_surfaces::{Registry, WriteView, Layout, Prepared, Error}, arch::smp_frames::{barrier, ROUNDS}};
+use registry::{Registry, WriteView, Layout, Prepared, Error};
+use crate::arch::smp_frames::{barrier, ROUNDS};
 use aluminos_scene::SurfaceError;
 static REGISTRY: spin::Mutex<Option<Arc<Registry<usize>>>> = spin::Mutex::new(None);
 static ADDRESSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

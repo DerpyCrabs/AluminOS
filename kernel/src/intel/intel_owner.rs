@@ -7,6 +7,7 @@ use crate::derpl_bridge::{self as bridge,ImVa};
 use alloc::{rc::Rc,vec::Vec};
 use core::ffi::c_void;
 const OK:i32=0;const INVALID:i32=1;const NOMEM:i32=2;const BUSY:i32=3;const LOST:i32=4;
+const ZERO_OWNER:u64=u64::MAX;
 static DIAG_STAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_PREFIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -507,7 +508,7 @@ impl<'a> Provider<'a>{
         if self.lost || !self.memory.ledger.running() {return Err(LOST);}
         let source = producer.records.iter().find(|r| r.token == token && r.writable).ok_or(INVALID)?;
         let token = self.next_token;
-        if token == 0 {return Err(NOMEM);}
+        if token == 0 || token == ZERO_OWNER {return Err(NOMEM);}
         self.records.try_reserve(1).map_err(|_| NOMEM)?;
         self.records.push(Record {token, pat:source.pat, buffer:source.buffer.clone(),
             writable:false, address:None, tag:source.tag,va:[None;2],scanout:None,scanout_dpt:None});
@@ -516,10 +517,6 @@ impl<'a> Provider<'a>{
     }
     pub fn scanout_address(&self,address:u64)->Option<u32> {
         self.records.iter().find(|r|r.address==Some(address))?.scanout.map(|v|v.base as u32)
-    }
-    pub fn scanout_cpu_range(&self,address:u64)->Option<(usize,usize)> {
-        let record=self.records.iter().find(|r|r.address==Some(address))?;
-        Some((record.buffer.virtual_base(), record.buffer.len()))
     }
     pub fn service_backlight(&self) {
         crate::intel_backlight::service_pending(self.device, self.host);
@@ -926,7 +923,7 @@ unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allo
 fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Record>,
     align_2m_fallbacks:&mut u64,bytes:u64,pat:u8,out:&mut core::mem::MaybeUninit<Allocation>)->i32 {
     if bytes==0 || bytes%4096!=0 || bytes>isize::MAX as u64{return INVALID;}
-    if *next_token==0{return NOMEM;}
+    if *next_token==0 || *next_token==ZERO_OWNER{return NOMEM;}
     if records.try_reserve(1).is_err(){return NOMEM;}
     let pages_count = bytes / 4096;
     let align_pages = if pages_count >= 512 { 512 } else { 1 };
@@ -977,7 +974,7 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost || !p.memory.ledger.running(){return LOST;}
-    match unsafe { release_record(&p.memory.ledger,&mut p.records,token) } {
+    match unsafe { release_record(&p.memory.ledger,p.vm,&mut p.records,token) } {
         Ok((removed, moved_from, pat, bytes, reclaimed)) => {
             batch_cache_on_swap_remove(&mut p.batch_cache, removed, moved_from);
             if reclaimed {
@@ -989,9 +986,13 @@ unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     }
 }
 
-unsafe fn release_record(ledger:&Ledger,records: &mut Vec<Record>, token: u64) -> Result<(usize, usize, u8, u64, bool), i32> {
+unsafe fn release_record(ledger:&Ledger,vm:usize,records: &mut Vec<Record>, token: u64) -> Result<(usize, usize, u8, u64, bool), i32> {
     let Some(index)=records.iter().position(|r|r.token==token) else {return Err(INVALID);};
-    if records[index].address.is_some(){return Err(BUSY);}
+    if records[index].address.is_some() || records[index].scanout.is_some(){return Err(BUSY);}
+    // Both unbind paths already fenced the PPGTT and require the scanout to
+    // be untracked after GGTT invalidation. Sweep residual reservations before
+    // losing the token, even if an imported alias keeps the BO tag alive.
+    if !ledger.drain_owner(vm,token) || !ledger.drain_owner(0,token){return Err(LOST);}
     if Rc::strong_count(&records[index].buffer)==1 && !ledger.reclaim(records[index].tag){return Err(LOST);}
     let record=records.swap_remove(index);
     let moved_from=records.len();
@@ -1174,11 +1175,14 @@ unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,instal
         page_dma:p.zero_page.as_ref().unwrap().address().get()})}else{None};
     let mappings=match p.mappings(None){Ok(m)=>m,Err(e)=>return e};
     let lease=if install {
-        let Some(v)=p.memory.ledger.claim(p.vm,u64::MAX,address,bytes) else{return NOMEM};
+        let Some(v)=p.memory.ledger.claim(p.vm,ZERO_OWNER,address,bytes) else{return NOMEM};
         v
     } else if let Some(v)=p.zero_va {v} else{return INVALID};
     let result=p.rebuild_tree(&mappings,zero);
     if result!=LOST && (result==OK)!=install && !bridge::im_va_release(lease,true){
+        return p.fail(HostError::Denied.into());
+    }
+    if result==OK && !install && !p.memory.ledger.drain_owner(p.vm,ZERO_OWNER) {
         return p.fail(HostError::Denied.into());
     }
     if result==OK {p.zero=zero;p.zero_va=install.then_some(lease);}
@@ -1660,7 +1664,7 @@ macro_rules! client_operations {
                     if s.active==client.id {return super::release(s.provider,token);}
                     let provider = &mut *s.provider.cast::<Provider<'_>>();
                     if provider.lost || !provider.memory.ledger.running() {return LOST;}
-                    match release_record(&provider.memory.ledger,&mut s.inactive.records,token) {
+                    match release_record(&provider.memory.ledger,3-provider.vm,&mut s.inactive.records,token) {
                         Ok((_, _, pat, bytes, reclaimed)) => {
                             if reclaimed {
                                 sub_pat_bytes(&mut provider.pat0_bytes, &mut provider.pat1_bytes, &mut provider.pat3_bytes, pat, bytes);

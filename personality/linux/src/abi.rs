@@ -525,19 +525,14 @@ pub struct LinuxUtsname {
 
 impl LinuxUtsname {
     pub fn aluminos() -> Self {
-        fn field(s: &[u8]) -> [u8; 65] {
-            let mut out = [0u8; 65];
-            let n = s.len().min(64);
-            out[..n].copy_from_slice(&s[..n]);
-            out
-        }
+        let name = crate::levm_ffi::uname();
         Self {
-            sysname: field(b"Linux"),
-            nodename: field(b"aluminos"),
-            release: field(b"6.12.0-aluminos"),
-            version: field(b"#1 SMP PREEMPT_DYNAMIC AluminOS"),
-            machine: field(b"x86_64"),
-            domainname: field(b"(none)"),
+            sysname: name.sysname,
+            nodename: name.nodename,
+            release: name.release,
+            version: name.version,
+            machine: name.machine,
+            domainname: name.domainname,
         }
     }
 }
@@ -689,85 +684,21 @@ pub struct LinuxMsgHdr {
 /// Parse the query transaction ID, QNAME, QTYPE, QCLASS, and question-section end
 /// offset from a standard RFC 1035 DNS UDP query packet.
 pub fn parse_dns_query(pkt: &[u8]) -> Option<(u16, alloc::string::String, u16, u16, usize)> {
-    if pkt.len() < 12 {
-        return None;
-    }
-    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    if qdcount == 0 {
-        return None;
-    }
-    let mut pos = 12usize;
-    let mut name = alloc::string::String::new();
-    while pos < pkt.len() {
-        let len = pkt[pos] as usize;
-        pos += 1;
-        if len == 0 {
-            break;
-        }
-        if (len & 0xc0) != 0 || pos + len > pkt.len() {
-            return None;
-        }
-        if !name.is_empty() {
-            name.push('.');
-        }
-        let label = core::str::from_utf8(&pkt[pos..pos + len]).ok()?;
-        name.push_str(label);
-        pos += len;
-    }
-    if pos + 4 > pkt.len() || name.is_empty() {
-        return None;
-    }
-    let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
-    let qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
-    Some((txid, name, qtype, qclass, pos + 4))
+    let (q, name) = crate::levm_ffi::dns_query(pkt)?;
+    Some((q.txid, name, q.qtype, q.qclass, q.end))
 }
 
 /// Build an RFC 1035 DNS UDP response packet echoing the original question section
 /// and attaching IPv4 `A` records (`addrs`) when `qtype == 1` (A), or an empty
 /// NOERROR/NXDOMAIN response otherwise.
 pub fn build_dns_response(query: &[u8], q_end: usize, qtype: u16, addrs: &[[u8; 4]], nxdomain: bool) -> alloc::vec::Vec<u8> {
-    let mut out = alloc::vec::Vec::with_capacity(q_end + addrs.len() * 16);
-    if query.len() < q_end || q_end < 12 {
-        return out;
-    }
-    out.extend_from_slice(&query[..q_end]);
-    // QR=1, RD copied from query, RA=1, RCODE = 3 (NXDOMAIN) or 0 (NOERROR).
-    out[2] = 0x81 | (query[2] & 0x01);
-    out[3] = 0x80 | if nxdomain { 3 } else { 0 };
-    let answers: &[[u8; 4]] = if qtype == 1 && !nxdomain { addrs } else { &[] };
-    let ancount = answers.len().min(8) as u16;
-    out[6..8].copy_from_slice(&ancount.to_be_bytes());
-    out[8..10].copy_from_slice(&0u16.to_be_bytes());
-    out[10..12].copy_from_slice(&0u16.to_be_bytes());
-    for ip in &answers[..usize::from(ancount)] {
-        out.extend_from_slice(&[0xc0, 0x0c]); // pointer to QNAME at offset 12
-        out.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
-        out.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
-        out.extend_from_slice(&60u32.to_be_bytes()); // TTL 60s
-        out.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH 4
-        out.extend_from_slice(ip);
-    }
-    out
+    crate::levm_ffi::dns_response(query, q_end, qtype, addrs, nxdomain)
 }
 
 /// Write a single `linux_dirent64` record into `dst` and return bytes written,
 /// or `None` if `dst` is too small.
 pub fn encode_dirent64(dst: &mut [u8], ino: u64, next_off: i64, d_type: u8, name: &[u8]) -> Option<usize> {
-    let raw_len = 19usize.checked_add(name.len())?.checked_add(1)?;
-    let reclen = (raw_len + 7) & !7;
-    if dst.len() < reclen || reclen > u16::MAX as usize {
-        return None;
-    }
-    dst[0..8].copy_from_slice(&ino.to_le_bytes());
-    dst[8..16].copy_from_slice(&next_off.to_le_bytes());
-    dst[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-    dst[18] = d_type;
-    dst[19..19 + name.len()].copy_from_slice(name);
-    for b in &mut dst[19 + name.len()..reclen] {
-        *b = 0;
-    }
-    Some(reclen)
+    crate::levm_ffi::dirent(dst, ino, next_off, d_type, name)
 }
 
 #[cfg(test)]
@@ -802,6 +733,14 @@ mod tests {
     }
 
     #[test]
+    fn uname_fields_are_terminated_and_padded() {
+        let name = LinuxUtsname::aluminos();
+        assert_eq!(&name.sysname[..6], b"Linux\0");
+        assert_eq!(&name.machine[..7], b"x86_64\0");
+        assert!(name.machine[7..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn dns_query_and_response_roundtrip() {
         let mut q = alloc::vec![
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -817,11 +756,18 @@ mod tests {
         let resp = build_dns_response(&q, qend, qtype, &[[8, 6, 112, 0]], false);
         assert_eq!(resp.len(), qend + 16);
         assert_eq!(&resp[resp.len() - 4..], &[8, 6, 112, 0]);
+        assert_eq!(parse_dns_query(&q[..qend - 1]), None);
+        assert!(build_dns_response(&q, usize::MAX, 1, &[], false).is_empty());
+        let nx = build_dns_response(&q, qend, qtype, &[[1; 4]], true);
+        assert_eq!(nx.len(), qend);
+        assert_eq!(nx[3], 0x83);
     }
 
     #[test]
     fn encode_dirent64_alignment() {
         let mut buf = [0xAAu8; 64];
+        assert_eq!(encode_dirent64(&mut buf[..31], 42, 1, DT_REG, b"hello.rs"), None);
+        assert_eq!(buf, [0xAA; 64]);
         let n = encode_dirent64(&mut buf, 42, 1, DT_REG, b"hello.rs").unwrap();
         assert_eq!(n, 32);
         assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap()), 42);

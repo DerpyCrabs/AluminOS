@@ -15,7 +15,7 @@ unsafe extern "C" {
 }
 
 pub(crate) fn run(scheduler: &'static NativeScheduler,
-    mut gpu:Option<crate::nvidia_probe::RetainedDisplay>,skia:bool) {
+    mut gpu:Option<crate::nvidia_probe::RetainedDisplay>) {
     if let Some(device)=gpu.as_mut() {
         crate::mesa_gpu::initialize(device).expect("Mesa retained GR create");
     }
@@ -71,7 +71,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
         }
         gpu.qualify_render_compressed().expect("Mesa raw-compressed VRAM ownership");
         crate::mesa_gpu::qualify(&mut gpu);
-        crate::mesa_gpu::qualify_desktop(&mut gpu,skia);
+        crate::mesa_gpu::qualify_desktop(&mut gpu);
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
         assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
         crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout\n");

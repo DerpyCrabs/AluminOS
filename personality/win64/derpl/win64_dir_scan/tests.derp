@@ -77,6 +77,33 @@ fn constants_and_model_helpers() can(Panic) {
 
 @test
 @max_stack(4096)
+fn first_use_and_lowest_slot_reuse_within_one_slab() can(LockLevel <= 1, Panic) {
+    // Exercise the static table before any reset can change its free list.
+    let a = wds_open_find(2u32, 0u32, false);
+    let b = wds_open_find(3u32, 0u32, false);
+    let c = wds_open_or_restart_dir(7u64, 4u32, false, false);
+    assert(a.ok && b.ok && c.ok);
+    assert(wds_close(a.handle).closed);
+    assert(wds_close_owner(7u64).closed);
+
+    // LIFO slab order is now the reverse of public slot order.
+    let d = wds_open_or_restart_dir(8u64, 5u32, true, false);
+    let e = wds_open_find(6u32, 1u32, false);
+    assert(d.ok && e.ok);
+    assert_eq(d.slot, a.slot);
+    assert_eq(e.slot, c.slot);
+    assert(!wds_close(a.handle).closed && !wds_close(c.handle).closed);
+    assert(wds_advance(d.handle, 4u32));
+    assert_eq(wds_peek(d.handle).index, 4u32);
+    assert_eq(wds_peek(b.handle).total, 3u32);
+    assert_eq(wds_peek(e.handle).index, 1u32);
+    assert_eq(wds_close_owner(8u64).slot, d.slot);
+    assert_eq(wds_active_count(), 2u32);
+    wds_reset();
+}
+
+@test
+@max_stack(4096)
 fn find_lifecycle_bounds_and_stale_rejection() can(LockLevel <= 1, Panic) {
     wds_reset();
     assert_eq(wds_active_count(), 0u32);

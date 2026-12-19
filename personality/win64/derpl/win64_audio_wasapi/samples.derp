@@ -1,0 +1,170 @@
+import formats.{ Format, read, ARG };
+
+// Binary32 sample and gain values cross the ABI as their exact bit patterns.
+pub const ONE: u32 = 0x3f800000;
+const HALF: u32 = 0x3f000000;
+const ROOT: u32 = 0x3f3504f3;
+const SIGN: u32 = 0x80000000;
+const INF: u32 = 0x7f800000;
+const MAG: u32 = 0x7fffffff;
+
+pub fn level(x: u32) -> bool { return x <= ONE || x == SIGN; }
+fn exponent(x: u32) -> i32 { return max(1i32, ((x & MAG) >> 23) as i32) - 150; }
+fn mantissa(x: u32) -> u64 {
+    let fraction = (x & 0x7fffff) as u64;
+    if (x & INF) == 0 { return fraction; }
+    return fraction | 0x800000;
+}
+
+// Round magnitude * 2^power once, including at the boundary of the subnormal range.
+fn pack(sign: u32, magnitude: u64, power: i32) -> u32 {
+    if magnitude == 0 { return sign; }
+    let top = 63i32 - leading_zeros(magnitude) as i32;
+    let shift = max(top - 23, -149 - power);
+    if shift >= 64 { return sign; }
+    var m = magnitude;
+    if shift > 0 {
+        let half = 1u64 << (shift - 1) as u64;
+        let rem = m & (half * 2 - 1);
+        m = m >> shift as u64;
+        if rem > half || (rem == half && (m & 1) != 0) { m += 1; }
+    } else { m = m << (-shift) as u64; }
+    let exp = power + shift + 149;
+    if exp >= 254 { return sign | INF; }
+    return sign | ((exp as u32 << 23) + m as u32);
+}
+pub fn mul(a: u32, b: u32) -> u32 {
+    if a == ONE { return b; }
+    if b == ONE { return a; }
+    let sign = (a ^ b) & SIGN;
+    if (a & MAG) >= INF || (b & MAG) >= INF {
+        if (a & MAG) > INF || (b & MAG) > INF || (a & MAG) == 0 || (b & MAG) == 0 { return 0x7fc00000; }
+        return sign | INF;
+    }
+    return pack(sign, mantissa(a) * mantissa(b), exponent(a) + exponent(b));
+}
+fn add(a: u32, b: u32) -> u32 {
+    let swap = (a & MAG) < (b & MAG);
+    let big = if swap { b } else { a };
+    let small = if swap { a } else { b };
+    if (big & MAG) >= INF {
+        if (big & MAG) == INF && (big ^ small) == SIGN { return 0x7fc00000; }
+        return big;
+    }
+    let shift = exponent(big) - exponent(small);
+    if shift > 32 { return big; }
+    let x = mantissa(big) << shift as u64;
+    let y = mantissa(small);
+    if ((big ^ small) & SIGN) == 0 { return pack(big & SIGN, x + y, exponent(small)); }
+    if x == y { return 0; }
+    return pack(big & SIGN, x - y, exponent(small));
+}
+pub fn wave_gain(word: u32) -> u32 {
+    let scaled = (word & 65535) as u64 << 47;
+    let sticky = if scaled % 65535 != 0 { 1u64 } else { 0u64 };
+    return pack(0, (scaled / 65535) | sticky, -47);
+}
+fn truncate(x: u32) -> i32 {
+    let shift = -exponent(x);
+    if shift >= 64 { return 0; }
+    let n = (mantissa(x) >> shift as u64) as i32;
+    return if (x & SIGN) != 0 { -n } else { n };
+}
+pub fn quantize(x: u32) -> i16 {
+    if (x & MAG) >= INF { return 0; }
+    if (x & MAG) >= ONE { return if (x & SIGN) != 0 { i16.MIN } else { i16.MAX }; }
+    return truncate(add(mul(x, 0x46fffe00), HALF | (x & SIGN))) as i16;
+}
+fn decode(f: Format, data: Slice[u8], offset: usize) -> u32 {
+    let raw = read(data, offset, f.width as usize) as u32;
+    if f.tag == 3 { return if (raw & MAG) >= INF { 0u32 } else { raw }; }
+    let bias = 1u32 << (f.width * 8 - 1);
+    let n = if f.width == 1 { raw } else { raw ^ bias };
+    let power = 1i32 - f.width as i32 * 8;
+    if n < bias { return pack(SIGN, (bias - n) as u64, power); }
+    return pack(0, (n - bias) as u64, power);
+}
+fn fold(s: [u32; 8], n: usize, ch: usize) -> u32 {
+    if n == 1 { return s[0]; }
+    var v = s[ch];
+    if n == 2 { return v; }
+    if n != 4 { v = add(v, mul(s[2], ROOT)); }
+    if n >= 6 { v = add(v, mul(s[3], HALF)); }
+    if n == 7 { v = add(v, mul(s[4], HALF)); }
+    if n == 8 { v = add(v, mul(add(s[4 + ch], s[6 + ch]), ROOT)); }
+    else if n >= 4 { v = add(v, mul(s[n - 2 + ch], ROOT)); }
+    if (v & MAG) > ONE && (v & MAG) <= INF { return (v & SIGN) | ONE; }
+    return v;
+}
+pub fn stereo(f: Format, data: Slice[u8], at: usize) -> [u32; 2] {
+    var s = [0u32; 8];
+    let n = f.channels as usize;
+    for i in 0usize..n { s[i] = decode(f, data, at + i * f.width as usize); }
+    return [fold(s, n, 0), fold(s, n, 1)];
+}
+pub fn frame(f: Format, data: Slice[u8], at: usize, gain: [u32; 2]) -> [i16; 2] {
+    if f.width == 2 && f.channels == 2 {
+        let direct = gain[0] >= ONE - 16 && gain[1] >= ONE - 16 && gain[0] <= ONE && gain[1] <= ONE;
+        var pair = [0i16; 2];
+        for i in 0usize..2usize {
+            let raw = read(data, at + i * 2, 2) as u16 as i16;
+            if direct { pair[i] = raw; }
+            else {
+                let x = decode(f, data, at + i * 2);
+                pair[i] = truncate(mul(mul(x, gain[i]), 0x47000000)) as i16;
+            }
+        }
+        return pair;
+    }
+    let x = stereo(f, data, at);
+    return [quantize(mul(x[0], gain[0])), quantize(mul(x[1], gain[1]))];
+}
+@repr(C)
+pub struct Phase {
+    pub fraction: u64 = 0, pub left: u32 = 0, pub right: u32 = 0,
+    pub frames: usize = 0, pub status: u32 = 0,
+}
+pub fn convert(f: Format, data: Slice[u8], gain: [u32; 2], prev: Phase, dst: MutSlice[i16]) -> Phase {
+    var out = prev;
+    out.frames = 0;
+    out.status = f.status;
+    if f.status != 0 { return out; }
+    if !level(gain[0]) || !level(gain[1]) { out.status = ARG; return out; }
+    let stride = f.stride as usize;
+    let n = data.len() / stride;
+    if n == 0 { return out; }
+    if f.rate == 48000 {
+        if dst.len() / 2 < n { out.status = ARG; return out; }
+        for i in 0usize..n {
+            let v = frame(f, data, i * stride, gain);
+            dst[2 * i] = v[0]; dst[2 * i + 1] = v[1];
+        }
+        out.frames = n;
+        return out;
+    }
+    let step = (f.rate as u64 << 32) / 48000;
+    let start = if prev.fraction == 0 { 1u64 << 32 } else { prev.fraction };
+    if start > (4u64 << 32) { out.status = ARG; return out; }
+    // Track the whole index separately so a long slice cannot wrap the phase.
+    var i = (start >> 32) as usize;
+    var fraction = start & 0xffffffff;
+    while i < n || (i == n && fraction == 0) {
+        if out.frames >= dst.len() / 2 { out.status = ARG; out.frames = 0; return out; }
+        let t = pack(0, fraction, -32);
+        var a = [prev.left, prev.right];
+        if i != 0 { a = stereo(f, data, (i - 1) * stride); }
+        var b = a;
+        if i < n { b = stereo(f, data, i * stride); }
+        for ch in 0usize..2usize {
+            let v = add(a[ch], mul(add(b[ch], a[ch] ^ SIGN), t));
+            dst[out.frames * 2 + ch] = quantize(mul(v, gain[ch]));
+        }
+        out.frames += 1;
+        fraction += step;
+        i += (fraction >> 32) as usize;
+        fraction &= 0xffffffff;
+    }
+    let last = stereo(f, data, (n - 1) * stride);
+    out.fraction = ((i - n) as u64 << 32) | fraction; out.left = last[0]; out.right = last[1];
+    return out;
+}

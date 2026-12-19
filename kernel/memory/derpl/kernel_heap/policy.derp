@@ -1,0 +1,132 @@
+import geometry.{ KhLayout, UNIT, PAGE, SLABS, HOMES, NONE, medium, rounded, valid_layout };
+import bitmap.{ CACHE, BOOT, FIXED, FREE, LIVE, CACHED };
+import pool.{ KhState, HeapOwner, active };
+import blocks.{ has_small, slab, free_small, transfer, reserve, can_fit, cached };
+
+fn first_slot(cpu: usize, class: usize) -> usize
+requires(cpu < HOMES && class < 4usize)
+ensures(result == CACHE + cpu * 32usize + class * 8usize && result <= BOOT - 8usize) {
+    return CACHE + cpu * 32usize + class * 8usize;
+}
+
+enum Lookup { Empty, Corrupt, Hit(usize) }
+
+fn pop(inout h: HeapOwner, m: MutSlice[usize], first: usize, bytes: usize) -> Lookup
+requires(first <= BOOT - 8usize && m.len() >= BOOT)
+ensures(match result { Lookup.Hit(p) => p != 0usize && p % PAGE == 0usize, _ => true }) {
+    for k in 0usize..8usize {
+        let i = first + 7usize - k;
+        let p = m[i];
+        if p != 0usize {
+            if p % PAGE != 0usize || !transfer(inout h, m, p, bytes, CACHED, LIVE) { return Lookup.Corrupt; }
+            m[i] = 0usize;
+            return Lookup.Hit(p);
+        }
+    }
+    return Lookup.Empty;
+}
+
+// Spill the four lowest slots on overflow. A pressure drain visits every
+// home and class, even if the request would bypass all magazines.
+fn flush(inout h: HeapOwner, m: MutSlice[usize], first: usize, end: usize) -> bool
+requires(first >= CACHE && first <= end && end <= BOOT && m.len() >= BOOT) {
+    var drained = false;
+    for i in first..end {
+        let p = m[i];
+        if p != 0usize {
+            let bytes = 8192usize << (((i - CACHE) / 8usize) % 4usize);
+            if p % PAGE == 0usize && transfer(inout h, m, p, bytes, CACHED, FREE) {
+                m[i] = 0usize;
+                drained = true;
+            }
+        }
+    }
+    return drained;
+}
+
+fn drain(inout h: HeapOwner, m: MutSlice[usize]) -> bool
+ensures(!result || m.len() >= BOOT) {
+    let n = h.state.online;
+    if n > HOMES || m.len() < BOOT || h.state.cached == 0usize { return false; }
+    return flush(inout h, m, CACHE, CACHE + n * 32usize);
+}
+
+fn alignment(l: KhLayout) -> usize
+ensures(result >= UNIT && result >= l.alignment && (result == UNIT || result == l.alignment)) {
+    return if l.alignment < UNIT { UNIT } else { l.alignment };
+}
+
+pub fn possible(s: KhState, m: Slice[usize], l: KhLayout) -> bool
+ensures(!result || (s.words >= FIXED && s.words <= m.len())) {
+    if !active(s) || s.words < FIXED || s.words > m.len() || !valid_layout(l) { return false; }
+    if has_small(s, m, l) { return true; }
+    let class = medium(l, s.online);
+    if class != NONE {
+        for home in 0usize..s.online {
+            let first = first_slot(home, class);
+            for i in first..first + 8usize {
+                if m[i] != 0usize && cached(s, m, m[i], l.bytes) { return true; }
+            }
+        }
+    }
+    return can_fit(s, m, rounded(l.bytes), alignment(l));
+}
+
+pub fn allocate(inout h: HeapOwner, m: MutSlice[usize], l: KhLayout) -> usize
+ensures(result == 0usize || (l.alignment != 0usize && m.len() >= FIXED)) {
+    if !valid_layout(l) || m.len() < FIXED { return 0usize; }
+    let tiny = slab(inout h, m, l);
+    if tiny != 0usize { return tiny; }
+    let bytes = rounded(l.bytes);
+    let align = alignment(l);
+    let c = medium(l, h.state.online);
+    if c == NONE {
+        let p = reserve(inout h, m, bytes, align, LIVE);
+        if p != 0usize || !drain(inout h, m) { return p; }
+        return reserve(inout h, m, bytes, align, LIVE);
+    }
+    let first = first_slot(l.cpu, c);
+    match pop(inout h, m, first, bytes) {
+        Lookup.Corrupt => { return 0usize; },
+        Lookup.Hit(p) => { return p; },
+        Lookup.Empty => {},
+    }
+    let primary = reserve(inout h, m, bytes, PAGE, LIVE);
+    if primary != 0usize {
+        for i in first..first + 3usize {
+            if m[i] != 0usize { break; }
+            let extra = reserve(inout h, m, bytes, PAGE, CACHED);
+            if extra == 0usize { break; }
+            m[i] = extra;
+        }
+        return primary;
+    }
+    if drain(inout h, m) {
+        let retry = reserve(inout h, m, bytes, PAGE, LIVE);
+        if retry != 0usize { return retry; }
+    }
+    if align < PAGE { return reserve(inout h, m, bytes, align, LIVE); }
+    return 0usize;
+}
+
+pub fn release(inout h: HeapOwner, m: MutSlice[usize], p: usize, l: KhLayout) -> bool
+ensures(!result || (p != 0usize && l.alignment != 0usize && p % l.alignment == 0usize)) {
+    if !valid_layout(l) || l.alignment == 0usize || p == 0usize || p % l.alignment != 0usize || m.len() < FIXED { return false; }
+    let start = h.state.slabs;
+    if p >= start && p - start < SLABS { return free_small(inout h, m, p, l); }
+    let c = medium(l, h.state.online);
+    let bytes = rounded(l.bytes);
+    if c != NONE && p % PAGE == 0usize {
+        let first = first_slot(l.cpu, c);
+        for i in first..first + 8usize {
+            if m[i] == 0usize {
+                if !transfer(inout h, m, p, bytes, LIVE, CACHED) { return false; }
+                m[i] = p;
+                return true;
+            }
+        }
+        if !transfer(inout h, m, p, bytes, LIVE, FREE) { return false; }
+        return flush(inout h, m, first, first + 4usize);
+    }
+    return transfer(inout h, m, p, bytes, LIVE, FREE);
+}

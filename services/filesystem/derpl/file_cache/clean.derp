@@ -1,0 +1,227 @@
+import types.{ Key, Rows, FOLIO, MIB, fits, Frame };
+import owner.{ Inode, Clean, Shard, blank, bank, node, shard, publish, get, set, add, delta, policy, access, record, CLEAN, WHOLE, HEAP, USED, EVICT, EVICT_WHOLE };
+import pool.{ retain, release, pool, frame, copied, external, belongs, allocate, adopt };
+
+pub fn locate(rows: Rows[Clean], index: u64) -> usize {
+    var lo = 0usize;
+    var hi = rows.len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if trust(RawPtr) { (*rows.at(mid)).index } < index { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+pub fn lookup(e: *mut Inode, index: u64, whole: bool) -> *mut Clean {
+    trust(RawPtr) {
+        if whole {
+            if (*e).whole.b == 0 { return null_mut::[Clean](); }
+            return raw_mut(inout (*e).whole);
+        }
+        let rows = (*e).clean;
+        let i = locate(rows, index);
+        if i >= rows.len || (*rows.at(i)).index != index { return null_mut::[Clean](); }
+        return rows.at(i);
+    }
+}
+pub fn invalidate(p: usize, cpu: usize, e: *mut Inode, start: u64, end: u64, tail: bool) can(Alloc) {
+    trust(RawPtr) {
+        if (*e).whole.b != 0 {
+            (*e).clean_bytes -= (*e).whole.len;
+            release(p, cpu, (*e).whole.b);
+            (*e).whole = blank();
+        }
+        if !tail && end <= start { return; }
+        let rows = (*e).clean;
+        let lo = locate(rows, start / (FOLIO as u64));
+        let hi = if tail { rows.len } else { locate(rows, (end - 1) / (FOLIO as u64) + 1) };
+        for i in lo..hi {
+            let r = rows.get(i);
+            (*e).clean_bytes -= r.len;
+            release(p, cpu, r.b);
+        }
+        if hi != lo { (*e).clean.erase(lo, hi - lo); }
+    }
+}
+// Success transfers exactly one reference, including equal-sized updates.
+pub fn install(p: usize, cpu: usize, e: *mut Inode, own item: Clean, whole: bool) -> bool can(Alloc) {
+    trust(RawPtr) {
+        let len = item.len; var old_b = 0usize; var old_len = 0usize;
+        if whole { old_b = (*e).whole.b; old_len = (*e).whole.len; (*e).whole = move item; }
+        else {
+            let i = locate((*e).clean, item.index);
+            if i < (*e).clean.len && (*e).clean.get(i).index == item.index {
+                let previous = (*e).clean.get(i); old_b = previous.b; old_len = previous.len;
+                (*e).clean.erase(i, 1);
+            } else if !(*e).clean.reserve((*e).clean.len + 1) { return false; }
+            (*e).clean.insert(i, item);
+        }
+        (*e).clean_bytes = (*e).clean_bytes - old_len + len;
+        release(p, cpu, old_b);
+    }
+    return true;
+}
+fn victim(p: usize, cpu: usize, s: *mut Shard, whole: bool) -> usize can(Alloc) {
+    var best = null_mut::[Clean]();
+    var inode = 0usize;
+    var slot = 0usize;
+    trust(RawPtr) {
+        for i in 0usize..(*s).entries.len {
+            let e = node((*s).entries.get(i).addr);
+            let n = if whole { 1usize } else { (*e).clean.len + 1 };
+            for j in 0usize..n {
+                let r = if j == 0 { raw_mut(inout (*e).whole) } else { (*e).clean.at(j - 1) };
+                if (*r).b == 0 { continue; }
+                if best as usize != 0 {
+                    let a = (*r).touched.load(Ordering.Relaxed);
+                    let b = (*best).touched.load(Ordering.Relaxed);
+                    if a > b || (a == b && (*r).tick >= (*best).tick) { continue; }
+                }
+                best = r; inode = i; slot = j;
+            }
+        }
+        if best as usize == 0 { return 0; }
+        let e = node((*s).entries.get(inode).addr);
+        let len = (*best).len;
+        release(p, cpu, (*best).b);
+        if slot == 0 { (*e).whole = blank(); } else { (*e).clean.erase(slot - 1, 1); }
+        (*e).clean_bytes -= len;
+        if (*e).empty() { (*s).remove(p, cpu, inode); }
+        return len;
+    }
+}
+pub fn evict(id: usize, cpu: usize, whole: bool, pressure: bool, target: usize) -> usize can(Alloc) {
+    let cursor = if whole { EVICT_WHOLE } else { EVICT };
+    let k = if whole { WHOLE } else { CLEAN };
+    if pressure && (target == 0 || get(id, CLEAN) == 0) { return 0; }
+    var freed = 0usize;
+    var misses = 0usize;
+    var steps = 0usize;
+    while misses < 64 {
+        if pressure {
+            if steps == 4096 || freed >= target { break; }
+        } else if get(id, k) <= target { break; }
+        steps += 1;
+        misses += 1;
+        let s = shard(id, add(id, cursor, 1));
+        let g = if pressure { match trust(RawPtr) { (*s).lock.try_write() } { Some(v) => move v, None => continue } } else { trust(RawPtr) { (*s).lock.write() } };
+        let bytes = victim(bank(id), cpu, s, whole);
+        publish(s);
+        (move g).unlock();
+        if bytes != 0 {
+            misses = 0;
+            freed = saturating_add(freed, bytes);
+            let _ = delta(id, CLEAN, bytes, 0);
+            if whole { let _ = delta(id, WHOLE, bytes, 0); }
+        }
+    }
+    if whole && misses == 64 { set(id, WHOLE, 0); }
+    return freed;
+}
+pub fn enforce(id: usize, cpu: usize, whole: bool) can(Alloc) {
+    if whole && get(id, WHOLE) > 48 * MIB { let _ = evict(id, cpu, true, false, 32 * MIB); }
+    let pol = policy(id);
+    if get(id, CLEAN) > pol.clean { let _ = evict(id, cpu, false, false, pol.target); }
+}
+@repr(C)
+pub struct View {
+    pub token: usize = 0, pub data: usize = 0, pub len: usize = 0, pub capacity: usize = 0,
+    pub phys: u64 = 0, pub generation: u64 = 0
+}
+pub linear struct FolioPin { block: usize }
+impl FolioPin {
+    pub fn publish(own self, p: usize, n: usize, generation: u64) -> View {
+        let FolioPin { block } = move self;
+        if block == 0 { return View { ..default }; }
+        let f = frame(block);
+        trust(RawPtr) { let _ = (*pool(p)).pins.fetch_add(1, Ordering.AcqRel); }
+        return View { token: block, data: f.data, len: n, capacity: f.bytes, phys: f.phys, generation: generation };
+    }
+    fn consume(own self, p: usize, cpu: usize) can(Alloc) {
+        let FolioPin { block } = move self;
+        if block != 0 {
+            release(p, cpu, block);
+            trust(RawPtr) { let _ = (*pool(p)).pins.fetch_sub(1, Ordering.AcqRel); }
+        }
+    }
+}
+pub fn new_pin(p: usize, cpu: usize, size: usize, zero: bool) -> FolioPin can(Alloc) {
+    return FolioPin { block: allocate(p, cpu, size, zero) };
+}
+pub fn host_pin(p: usize, f: Frame) -> FolioPin can(Alloc) {
+    return FolioPin { block: adopt(p, f) };
+}
+pub fn clone_pin(p: usize, v: View) -> FolioPin {
+    if !belongs(p, v.token) || v.len > frame(v.token).bytes { return FolioPin { block: 0 }; }
+    return FolioPin { block: retain(v.token) };
+}
+pub fn unpin(p: usize, cpu: usize, b: usize) can(Alloc) {
+    if !belongs(p, b) { return; }
+    let owned = FolioPin { block: b };
+    (move owned).consume(p, cpu);
+}
+pub fn borrow(id: usize, cpu: usize, key: Key, index: u64, whole: bool, out: *mut View, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+    if id == 0 || n == 0 || (whole && n != 1) || !fits::[View](out as usize, n) { return 0; }
+    let count = access::[usize](id, key, false, |s, k| {
+            trust(RawPtr) {
+                let e = node((*s).find(k));
+                if e as usize == 0 || (*e).pending() || (*e).unlinked { return 0usize; }
+                for i in 0usize..n {
+                    let r = lookup(e, saturating_add(index, i as u64), whole);
+                    if r as usize == 0 { return i; }
+                    let b = retain((*r).b);
+                    if b == 0 { return i; }
+                    (*r).touched.store(1, Ordering.Relaxed);
+                    let held = FolioPin { block: b };
+                    *ptr_add(out, i) = (move held).publish(bank(id), (*r).len, (*e).generation);
+                }
+            }
+            return n;
+        });
+    if count > 0 { record(id, cpu, 0, count); }
+    return count;
+}
+struct Fill { n: usize = 0, grew: bool = false }
+// Single heap inputs are copied. A batch transfers pins only after the
+// generation check. Empty slots are skipped and consumed slots are cleared.
+pub fn fill(id: usize, cpu: usize, key: Key, index: u64, gen: u64, whole: bool, views: *mut View, n: usize, batch: bool) -> usize can(Alloc, LockLevel <= 1) {
+    if id == 0 || !fits::[View](views as usize, n) || (!batch && n != 1) || (whole && n != 1) { return 0; }
+    let cap = if whole { 8 * MIB } else { FOLIO };
+    if !batch {
+        let v = trust(RawPtr) { *views };
+        if v.token != 0 && !belongs(bank(id), v.token) { return 0; }
+        if v.token == 0 && !fits::[u8](v.data, v.len) { return 0; }
+        if (whole || v.token == 0 || (external(v.token) && frame(v.token).phys == 0)) && saturating_add(get(id, USED), v.len) > (get(id, HEAP) / 8) * 5 { return 0; }
+    }
+    let result = access::[Fill](id, key, true, |s, k| {
+            var res = Fill { ..default };
+            trust(RawPtr) {
+                if n == 0 || (!batch && (*views).len > cap) { return res; }
+                let tick = (*s).advance();
+                let e = node((*s).ensure_entry(k));
+                if e as usize == 0 || (*e).generation != gen || (*e).pending() || (*e).unlinked { return res; }
+                let old = (*e).clean_bytes;
+                let p = bank(id);
+                for i in 0usize..n {
+                    let slot = ptr_add(views, i);
+                    let v = *slot;
+                    if batch && !belongs(p, v.token) { continue; }
+                    var b = 0usize;
+                    if v.len <= cap {
+                        if v.token == 0 { b = copied(p, v.data, v.len); }
+                        else if v.len <= frame(v.token).bytes { b = retain(v.token); }
+                    }
+                    if batch { *slot = View { ..default }; unpin(p, cpu, v.token); }
+                    if b == 0 { continue; }
+                    let item = Clean { index: saturating_add(index, i as u64), b: b, len: v.len, tick: tick, touched: AtomicU64.new(0) };
+                    if install(p, cpu, e, move item, whole) { res.n += 1; (*e).tick = tick; }
+                    else { release(p, cpu, b); }
+                }
+                let _ = delta(id, CLEAN, old, (*e).clean_bytes);
+                if whole { let _ = delta(id, WHOLE, old, (*e).clean_bytes); }
+                res.grew = (*e).clean_bytes > old;
+            }
+            return res;
+        });
+    if result.grew { enforce(id, cpu, whole); }
+    return result.n;
+}

@@ -1,0 +1,4 @@
+import inodes.{ OpenHandle };
+
+// DL2001
+fn forge() -> OpenHandle { return OpenHandle { id: 1, ino: 1 }; }

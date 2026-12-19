@@ -1,0 +1,475 @@
+import c_abi.{ idpa_clamp_panel, idpa_poll_linear, idpa_route, idpa_link, idpa_stream_m_n, idpa_advance, idpa_plan, idpa_setting, idpa_reply, idpa_control, idpa_header, idpa_exchange, idpa_dpcd, idpa_edid_block, idpa_protocol, idpa_brightness, idpa_brightness_mode, idpa_step_nits, idpa_luminance, idpa_compute_lp_watermarks, idpa_pkg_c_latency, idpa_psr2, idpa_acquire, idpa_execute, idpa_inspect };
+import common.{ Bus, Sample, ON, POWER, UNAVAILABLE, SIZE, BUSY, STATUS, NACK, DEFER, TIMEOUT, INVALID, ACTIVE, EQ, CR, INTERVAL };
+import wire.{ packet, le };
+import link.{ Training };
+import connection.{ Mode, Surface, Cursor };
+import ownership.{ Command, TRAIN, START, STOP, RELEASE, ARM, RETIRE, RETIME, SYMBOLS };
+import panel.{ EdpBacklightCaps, PWM8, PWM16, NITS };
+import watermarks.{ MemoryTiming, Damage, Rect };
+
+@test
+fn wiring_and_lane_limits() can(Panic) {
+    let tc = idpa_route(13, 0x70, true, false, false);
+    assert_eq(tc.base, 0x16f200u32);
+    assert_eq(tc.aux, 0x16f410u32);
+    assert(tc.legacy && !tc.edp && tc.d2d == tc.base);
+    assert_eq(idpa_route(13, 0, false, false, false).base, 0u32);
+    assert_eq(idpa_route(14, 0x60, false, false, false).base, 0u32);
+    assert_eq(idpa_route(10, 0x40, false, false, false).base, 0u32);
+    let p = idpa_route(10, 0x40, true, true, true);
+    assert(p.edp && !p.legacy && p.reversed);
+    assert_eq(p.d2d, 0x64000u32);
+    assert_eq(p.aux, 0x16fa10u32);
+    assert_eq(p.pll_req, 0x8000000u32);
+    assert_eq(p.ref_req, 0x2000000u32);
+    assert_eq(idpa_link(20, 0xc4, 2).lanes, 2u32);
+    assert_eq(idpa_link(20, 3, 2).lanes, 0u32);
+    assert_eq(idpa_link(21, 4, 4).rate, 0u32);
+    let l = idpa_link(30, 4, 4);
+    assert_eq(idpa_stream_m_n(l, 1080000000, 8).data_n, 8388608u32);
+    assert_eq(idpa_stream_m_n(l, 1080000001, 8).data_n, 0u32);
+}
+
+@test
+fn aux_lengths_and_codes() can(Panic) {
+    assert_eq(idpa_header(0x202, 6, false), 0x90020205u32);
+    assert_eq(idpa_header(0xffff0, 16, true), 0x8ffff00fu32);
+    assert_eq(idpa_header(0xffff1, 16, true), 0u32);
+    assert_eq(idpa_header(0, 0, false), 0u32);
+    assert_eq(idpa_control(4), 0xde48023fu32);
+    assert_eq(idpa_control(21), 0u32);
+    assert_eq(idpa_reply(packet(1, 0x11), 2, false), NACK);
+    assert_eq(idpa_reply(packet(1, 0x20), 2, true), DEFER);
+    assert_eq(idpa_reply(packet(1, 0), 2, false), INVALID);
+    assert_eq(idpa_reply(packet(2, 0x200), 2, true), 0u32);
+    assert_eq(idpa_reply(packet(2, 0x100), 2, true), INVALID);
+    assert_eq(idpa_reply(packet(3, 0x20), 2, true), INVALID);
+}
+
+@test
+fn training_intervals_and_rate_table() can(Panic) {
+    var caps = packet(16, 0x80c41e14);
+    caps.bytes[14] = 132u8;
+    var table = packet(16, 0);
+    table.bytes[6] = 0x34u8;
+    table.bytes[7] = 0x9eu8;
+    let p = idpa_plan(caps, table, true);
+    assert_eq(p.rate_index, 3u32);
+    assert_eq(p.recovery_us, 100u32);
+    assert_eq(p.equalization_us, 16000u32);
+    assert_eq(p.pattern, 7u32);
+    caps.bytes[0] = 18u8;
+    caps.bytes[3] = 0u8;
+    assert_eq(idpa_plan(caps, table, false).pattern, 3u32);
+    assert_eq(idpa_plan(caps, table, false).recovery_us, 16000u32);
+    caps.bytes[2] = 4u8;
+    caps.bytes[14] = 0u8;
+    assert_eq(idpa_plan(caps, table, false).pattern, 2u32);
+    assert_eq(idpa_plan(caps, table, false).equalization_us, 400u32);
+    caps.bytes[14] = 5u8;
+    assert_eq(idpa_plan(caps, table, false).error, INTERVAL);
+}
+
+@test
+fn recovery_drive_and_equalization() can(Panic) {
+    let first = Training { ..default };
+    var status = packet(6, 0);
+    status.bytes[4] = 3u8;
+    status.bytes[5] = 0x80u8;
+    let limited = idpa_advance(first, 7, 4, status);
+    assert_eq(limited.swing, 1u32);
+    assert_eq(limited.emphasis, 2u32);
+    assert_eq(idpa_setting(1, 2), 21u32);
+    assert_eq(idpa_setting(0, 3), 60u32);
+    let eq = idpa_advance(limited, 7, 4, packet(6, 0x1111));
+    assert_eq(eq.pattern, 7u32);
+    assert_eq(eq.swing, 1u32);
+    let ok = idpa_advance(eq, 7, 4, packet(6, 0x17777));
+    assert_eq(ok.pattern, 0u32);
+    assert_eq(ok.error, 0u32);
+    assert_eq(idpa_advance(eq, 7, 4, packet(6, 0x17707)).error, CR);
+    var s = eq;
+    for i in 0usize..5usize { s = idpa_advance(s, 7, 4, packet(6, 0x7777)); }
+    assert_eq(s.error, EQ);
+    s = first;
+    for i in 0usize..5usize { s = idpa_advance(s, 2, 4, packet(6, 0)); }
+    assert_eq(s.error, CR);
+    status.bytes[5] = 0u8;
+    let maximum = idpa_advance(first, 2, 4, status);
+    assert_eq(maximum.swing, 3u32);
+    assert_eq(idpa_advance(maximum, 2, 4, status).error, CR);
+    s = first;
+    for i in 0usize..20usize {
+        status.bytes[4] = ((i + 1usize) % 2usize) as u8;
+        assert_eq(s.error, 0u32);
+        s = idpa_advance(s, 2, 4, status);
+    }
+    assert_eq(s.error, CR);
+}
+
+@test
+fn oled_and_pwm() can(Panic) {
+    var c = EdpBacklightCaps { rev: 6u8, general_cap1: 0x9bu8, adjust_cap: 0x86u8, general_cap2: 0xf4u8 };
+    assert_eq(idpa_protocol(c), NITS);
+    c.general_cap2 = 0u8;
+    assert_eq(idpa_protocol(c), PWM16);
+    c.adjust_cap = 2u8;
+    assert_eq(idpa_protocol(c), PWM8);
+    c.rev = 255u8;
+    assert_eq(idpa_protocol(c), 0u32);
+    assert_eq(idpa_luminance(0), 5000u32);
+    assert_eq(idpa_luminance(u32.MAX), 496000u32);
+    assert_eq(idpa_brightness_mode(0x39, true), 0xbau8);
+    assert_eq(idpa_brightness_mode(0x83, false), 0x82u8);
+    assert_eq(le(idpa_brightness(NITS, 65535)), 496000u32);
+    assert_eq(le(idpa_brightness(NITS, 0)), 5000u32);
+    assert_eq(le(idpa_brightness(PWM16, 0x1234)), 0x3412u32);
+    assert_eq(le(idpa_brightness(PWM8, 0x1234)), 0x12u32);
+    assert_eq(idpa_step_nits(15, false), 5u32);
+    assert_eq(idpa_step_nits(15, true), 30u32);
+}
+
+@test
+fn memory_levels_and_gaps() can(Panic) {
+    var m = MemoryTiming { lp01: 0x620000u32, lp23: 0x870073u32, lp45: 0x870087u32, block: 12u32, width: 2880u32, htotal: 3080u32, hz: 709633000u32, tiled: true, allocation: 2003u32 };
+    assert_eq(idpa_pkg_c_latency(m.lp01, m.lp23, m.lp45), 145u32);
+    assert_eq(idpa_pkg_c_latency(0x100004, 0, 0), 20u32);
+    assert_eq(idpa_pkg_c_latency(0, 0, 0xffff), 8191u32);
+    let w = idpa_compute_lp_watermarks(m);
+    assert_eq(w.levels[0], 0x8001005cu32);
+    assert(w.sagv > w.levels[0] && w.sagv_trans != 0u32 && w.trans != 0u32);
+    for i in 1usize..6usize { assert(w.levels[i] >= w.levels[i - 1usize]); }
+    m.tiled = false;
+    m.lp23 = 0u32;
+    m.block = 0u32;
+    let gap = idpa_compute_lp_watermarks(m);
+    assert_eq(gap.levels[5], 0u32);
+    assert_eq(gap.sagv, 0u32);
+    m.block = u32.MAX;
+    assert_eq(idpa_compute_lp_watermarks(m).levels[0], 0u32);
+    m.allocation = 1u32;
+    assert_eq(idpa_compute_lp_watermarks(m).levels[0], 0u32);
+}
+
+@test
+fn clipping_union_and_short_tail() can(Panic) {
+    let empty = Rect { ..default };
+    var d = Damage { full: false, count: 0u32, rects: [empty; 16] };
+    assert_eq(idpa_psr2(d, 2880, 1920).end, 0u32);
+    d.full = true;
+    assert(idpa_psr2(d, 2880, 1919).full);
+    assert_eq(idpa_psr2(d, 0, 1920).end, 0u32);
+    d.full = false;
+    d.rects[0] = Rect { x: 100u32, y: 13u32, width: 40u32, height: 10u32 };
+    d.count = 1u32;
+    let s = idpa_psr2(d, 2880, 1920);
+    assert_eq(s.start, 12u32);
+    assert_eq(s.end, 24u32);
+    assert_eq(s.plane.height, 12u32);
+    d.rects[1] = Rect { x: 25u32, y: 16u32, width: u32.MAX, height: u32.MAX };
+    d.count = 2u32;
+    let union = idpa_psr2(d, 200, 31);
+    assert_eq(union.plane.width, 175u32);
+    assert_eq(union.end, 28u32);
+    d.rects[0].y = 30u32;
+    d.count = 1u32;
+    assert_eq(idpa_psr2(d, 200, 31).end, 31u32);
+    assert_eq(idpa_psr2(d, 50, 31).end, 0u32);
+}
+
+static REGS: [AtomicU32; 32768] = [AtomicU32.new(0u32); 32768];
+static TICKS: AtomicU64 = AtomicU64.new(0u64);
+static CALLS: AtomicU32 = AtomicU32.new(0u32);
+static LAST: AtomicU32 = AtomicU32.new(0u32);
+static DATA: AtomicU32 = AtomicU32.new(0u32);
+
+fn put(reg: u32, v: u32) { REGS[((reg >> 2u32) & 32767u32) as usize].store(v, Ordering.Release); }
+fn get(reg: u32) -> u32 { return REGS[((reg >> 2u32) & 32767u32) as usize].load(Ordering.Acquire); }
+
+fn response(scenario: u64, ctl: u32) {
+    let count = CALLS.fetch_add(1u32, Ordering.AcqRel);
+    let header = get(ctl +% 4u32);
+    LAST.store(header, Ordering.Release);
+    DATA.store(get(ctl +% 8u32), Ordering.Release);
+    for i in 1u32..6u32 { put(ctl +% (i * 4u32), 0); }
+    var len = 1u32;
+    var word = 0u32;
+    if scenario == 1u64 || (scenario == 2u64 && count < 6u32) { word = 0x20000000u32; }
+    else if scenario == 3u64 { put(ctl, ON | POWER); return; }
+    else if scenario == 4u64 { put(ctl, POWER | 0x10000000u32); return; }
+    else if scenario == 5u64 && header == 0x5000500fu32 { word = 0x40000000u32; }
+    else if scenario == 6u64 && count == 0u32 { word = 0x80000000u32; }
+    else if header == 0x9000b001u32 { len = 3u32; word = 0x00072000u32; }
+    else if header == 0x8001b001u32 { put(0x7b04, DATA.load(Ordering.Acquire)); }
+    else if header == 0x80011600u32 { put(0x7b08, DATA.load(Ordering.Acquire)); }
+    else if header == 0x80010701u32 { put(0x7b0c, DATA.load(Ordering.Acquire)); }
+    else if header == 0x90070003u32 {
+        len = 5u32;
+        word = if scenario == 9u64 { 0x00069b86u32 } else { 0x00069f86u32 };
+        put(ctl +% 8u32, 0xf4000000);
+    } else if header == 0x90072100u32 { len = 2u32; word = 0x00390000u32; }
+    else if header == 0x90072000u32 { len = 2u32; word = 0x00a00000u32; }
+    else if header == 0x80072100u32 { put(0x7210, DATA.load(Ordering.Acquire)); }
+    else if header == 0x80072000u32 { put(0x7b00, DATA.load(Ordering.Acquire)); }
+    else if header == 0x80073402u32 { put(0x7340, DATA.load(Ordering.Acquire)); }
+    else if header == 0x90073402u32 { len = 4u32; word = get(0x7340) >> 8u32; }
+    else if header == 0x9000000fu32 {
+        len = 17u32;
+        word = 0x001214c4u32;
+        if scenario == 7u64 || scenario == 11u64 { word = 0x001200c4u32; put(ctl +% 16u32, 128); }
+    } else if header == 0x9022000fu32 {
+        len = 17u32;
+        word = if scenario == 11u64 { 0x00111ec4u32 } else { 0x00141ec4u32 };
+    } else if header == 0x90020205u32 {
+        len = 7u32;
+        if scenario != 8u64 { word = 0x00777701u32; }
+    } else if header == 0x5000500fu32 { len = 17u32; }
+    else if header == 0x90021007u32 { len = 9u32; word = 0x00018000u32; put(ctl +% 8u32, 0x000180ff); put(ctl +% 12u32, 0xff000000); }
+    put(ctl +% 4u32, word);
+    put(ctl, POWER | 0x40000000u32 | (len << 20u32));
+}
+
+fn access(scenario: u64, op: u32, reg: u32, value: u32) -> Sample {
+    if op == 2u32 { return Sample { value: TICKS.fetch_add(100000u64, Ordering.AcqRel), ..default }; }
+    if op == 0u32 {
+        if (reg == 0x71040u32 || reg == 0x70040u32) && get(reg -% 56u32) == 0xc0000000u32 {
+            put(reg, get(reg) +% 1u32);
+            put(reg +% 8u32, get(reg +% 8u32) +% 8334u32);
+        }
+        return Sample { value: get(reg) as u64, ..default };
+    }
+    if op == 1u32 {
+        put(reg, value);
+        if (reg == 0x16f410u32 || reg == 0x16fa10u32) && (value & ON) != 0u32 { response(scenario, reg); }
+        if reg == 0xc7204u32 { put(0xc7200, (value & 1u32) << 31u32); }
+        if reg == 0x45234u32 { put(reg, value & ~ON); }
+        if reg == 0x64000u32 {
+            put(reg, (value & ~0x10000000u32) | ((value & 0x20000000u32) >> 1u32));
+            put(0x16fa00, (get(0x16fa00) & ~128u32) | (if (value & ON) == 0u32 { 128u32 } else { 0u32 }));
+        }
+        if reg == 0x71008u32 || reg == 0x70008u32 { put(reg, (value & ~0x40000000u32) | ((value & ON) >> 1u32)); }
+        if reg == 0x45404u32 { put(reg, (value & ~0x1004u32) | ((value & 0x2008u32) >> 1u32)); }
+        if reg == 0x16f200u32 { put(reg, (value & ~0x10000000u32) | ((value & 0x20000000u32) >> 1u32)); }
+        if reg == 0x64300u32 { put(0x16f200, (get(0x16f200) & ~128u32) | (if (value & ON) == 0u32 { 128u32 } else { 0u32 })); }
+        if reg == 0x16f204u32 || reg == 0x16fa04u32 { put(reg, (value & ~0x33000000u32) | ((value & 0xc0000000u32) >> 2u32)); }
+        if reg == 0x16f260u32 || reg == 0x16fa60u32 { put(reg, (value & ~0x55000000u32) | ((value & 0xaa000000u32) >> 1u32)); }
+        if reg == 0x16f240u32 || reg == 0x16f244u32 || reg == 0x16fa40u32 || reg == 0x16fa44u32 {
+            put(reg, 0);
+            if (value & ON) != 0u32 {
+                let cmd = (value >> 27u32) & 15u32;
+                put(reg +% 8u32, ON | (if cmd == 3u32 { 4u32 } else if cmd == 2u32 { 5u32 } else { 0u32 }) << 27u32);
+            }
+        }
+    }
+    return Sample { ..default };
+}
+
+fn fresh(id: u64) -> Bus {
+    CALLS.store(0u32, Ordering.Release);
+    put(0x16f410, POWER);
+    return Bus { ctx: id, access: access };
+}
+
+@test
+fn aux_retry_packing_and_stop() can(Panic) {
+    let ctl = 0x16f410u32;
+    let data = packet(16, 0);
+    let expired = idpa_dpcd(fresh(1), ctl, 0, data, false, true);
+    assert_eq(expired.error.code, TIMEOUT);
+    assert_eq(CALLS.load(Ordering.Acquire), 7u32);
+    let caps = idpa_dpcd(fresh(2), ctl, 0, data, false, true);
+    assert_eq(caps.error.code, 0u32);
+    assert_eq(CALLS.load(Ordering.Acquire), 7u32);
+    assert_eq(le(caps.data), 0xc41412u32);
+    assert_eq(idpa_exchange(fresh(3), ctl, data, 1).error.code, TIMEOUT);
+    assert_eq(idpa_exchange(fresh(4), ctl, data, 1).error.code, STATUS);
+    let io = fresh(0);
+    assert_eq(idpa_dpcd(io, ctl, 0x734, packet(3, 5000), true, false).error.code, 0u32);
+    assert_eq(LAST.load(Ordering.Acquire), 0x80073402u32);
+    assert_eq(DATA.load(Ordering.Acquire), 0x88130000u32);
+    assert_eq(idpa_edid_block(io, ctl, 16).error.code, SIZE);
+    assert_eq(idpa_edid_block(fresh(5), ctl, 2).error.code, STATUS);
+    assert_eq(LAST.load(Ordering.Acquire), 0x10005000u32);
+    assert_eq(CALLS.load(Ordering.Acquire), 4u32);
+    assert_eq(idpa_edid_block(fresh(6), ctl, 2).error.code, 0u32);
+    assert_eq(CALLS.load(Ordering.Acquire), 12u32);
+}
+
+fn command(op: u32) -> Command {
+    let m = Mode { width: 1920u32, height: 1280u32, htotal: 2050u32, hs: 1968u32, he: 2000u32,
+        vtotal: 1340u32, vs: 1283u32, ve: 1289u32, hz: 164820000u32, hpos: true,
+        ratios: idpa_stream_m_n(idpa_link(20, 4, 4), 164820000, 8), ..default };
+    return Command { op: op, pipe: 1u32, mode: m, address: 0x1000000u32,
+        surface: Surface { width: 1920u32, height: 1280u32, pitch: 7680u32, ..default },
+        cursor: Cursor { ..default }, known: true, nits: 5u32 };
+}
+
+@test
+fn extended_caps_and_retry_bounds() can(Panic, LockLevel <= 2) {
+    put(0xc7200, ON);
+    put(0x16fa10, 0);
+    let io = fresh(7);
+    let a = idpa_acquire(io, 10, 64, false, true, true, true, 5);
+    assert_eq(a.error.code, 0u32);
+    assert_eq(a.link.rate, 30u32);
+    assert_eq(idpa_execute(io, a.key, command(RELEASE)).state.error.code, 0u32);
+    let fallback = idpa_acquire(fresh(11), 10, 64, false, true, false, true, 5);
+    assert_eq(fallback.caps.bytes[0], 18u8);
+    assert_eq(fallback.link.rate, 0u32);
+    assert_eq(idpa_execute(io, fallback.key, command(RELEASE)).state.error.code, 0u32);
+    let b = idpa_acquire(fresh(4), 10, 64, false, true, false, true, 5);
+    assert_eq(b.error.code, TIMEOUT);
+    assert_eq(CALLS.load(Ordering.Acquire), 30u32);
+    assert_eq(get(0x16fa10) & POWER, 0u32);
+}
+
+@test
+fn acquire_train_frame_stop_and_reuse() can(Panic, LockLevel <= 2) {
+    let io = fresh(0);
+    put(0x16f410, 0);
+    put(0x16fe50, 65536);
+    put(0x161500, 4);
+    put(0x16f200, 0x1000010);
+    put(0x46070, 0xc0000000);
+    put(0x42000, 0x2100000);
+    put(0x163880, 0);
+    assert_eq(idpa_acquire(io, 13, 112, false, false, false, false, 0).error.code, UNAVAILABLE);
+    assert_eq(get(0x16f200) & 96u32, 0u32);
+    put(0x163880, 4);
+    let shared = idpa_acquire(io, 13, 112, false, false, false, false, 0);
+    assert_eq(shared.link.lanes, 2u32);
+    assert_eq(idpa_execute(io, shared.key, command(RELEASE)).state.key, 0u64);
+    put(0x163880, 3);
+    let a = idpa_acquire(io, 13, 112, false, false, false, false, 0);
+    assert(a.key != 0u64 && a.key != shared.key);
+    assert_eq(idpa_inspect(shared.key).error.code, BUSY);
+    assert_eq(idpa_acquire(io, 15, 112, false, false, false, false, 0).error.code, BUSY);
+    assert_eq(idpa_acquire(io, 13, 96, false, false, false, false, 0).error.code, BUSY);
+    assert_eq(idpa_execute(io, a.key, command(START)).state.error.code, ACTIVE);
+    let failed = idpa_execute(Bus { ctx: 8u64, access: access }, a.key, command(TRAIN));
+    assert_eq(failed.state.error.code, CR);
+    assert_eq(get(0x61540), 0x80040300u32);
+    assert_eq(idpa_execute(io, a.key, command(RELEASE)).state.error.code, BUSY);
+    assert_eq(idpa_execute(io, a.key, command(STOP)).state.error.code, 0u32);
+    let trained = idpa_execute(io, a.key, command(TRAIN));
+    assert(trained.state.trained && !trained.state.running);
+    assert_eq(idpa_execute(io, a.key, command(TRAIN)).state.error.code, BUSY);
+    let started = idpa_execute(io, a.key, command(START));
+    assert_eq(started.value, 8334u64);
+    assert(started.state.running);
+    let syms = idpa_execute(io, a.key, command(SYMBOLS));
+    assert_eq(syms.symbols[0], 1u32);
+    assert_eq(syms.symbols[1], u32.MAX);
+    assert_eq(syms.symbols[3], 32767u32);
+    assert(idpa_execute(io, a.key, command(ARM)).state.armed);
+    assert_eq(get(0x7119c), 0x1000000u32);
+    var bad = command(RETIME);
+    bad.mode.ratios.data_m = 0u32;
+    assert_eq(idpa_execute(io, a.key, bad).state.error.code, SIZE);
+    assert(idpa_inspect(a.key).armed);
+    assert(!idpa_execute(io, a.key, command(RETIRE)).state.armed);
+    assert(idpa_inspect(a.key).running);
+    let stopped = idpa_execute(io, a.key, command(STOP));
+    assert(!stopped.state.running && !stopped.state.clock && stopped.state.requests == 0u32);
+    put(0x16f410, ON | POWER);
+    assert_eq(idpa_execute(io, a.key, command(RELEASE)).state.error.code, BUSY);
+    put(0x16f410, POWER);
+    assert_eq(idpa_execute(io, a.key, command(RELEASE)).state.key, 0u64);
+    assert_eq(get(0x16f200) & 96u32, 0u32);
+    assert_eq(get(0x16f410) & POWER, 0u32);
+    assert_eq(idpa_inspect(a.key).error.code, BUSY);
+    put(0x16fe50, 0);
+    put(0xc4000, 0x1000000);
+    put(0xc4034, 0x8030);
+    put(0x163880, 0);
+    let fixed = idpa_acquire(io, 13, 112, true, false, false, false, 0);
+    assert_eq(fixed.link.lanes, 4u32);
+    assert_eq(get(0xc4034), 0x8008u32);
+    assert_eq(idpa_execute(io, fixed.key, command(RELEASE)).state.error.code, 0u32);
+}
+
+@test
+fn pin_enable_and_aux_enable() can(Panic) {
+    put(0x7b00, 0);
+    put(0x7340, 0x88130000);
+    let pin = idpa_clamp_panel(fresh(9), 0x16f410, true, false, 0);
+    assert(pin.valid && pin.applied == 5000u32);
+    assert_eq(get(0x7210), 0xba000000u32);
+    assert_eq(get(0x7b00), 0u32);
+    let aux = idpa_clamp_panel(fresh(10), 0x16f410, true, true, u32.MAX);
+    assert(aux.valid && aux.applied == 496000u32);
+    assert_eq(get(0x7b00), 0xa1000000u32);
+    put(0x7340, 0xff000000);
+    let fallback = idpa_clamp_panel(fresh(9), 0x16f410, false, false, 0);
+    assert_eq(fallback.applied, 5000u32);
+}
+
+@test
+fn live_address_is_pipe_specific() can(Panic) {
+    let io = fresh(0);
+    put(0x701ac, 0x2000000);
+    put(0x711ac, 0x1000000);
+    put(0x71048, 5);
+    put(0x44070, 5);
+    assert(!idpa_poll_linear(io, 1, 0x2000000, false).ready);
+    put(0x711ac, 0x2000001);
+    assert(idpa_poll_linear(io, 1, 0x2000000, false).ready);
+}
+
+@test
+fn reversed_edp_replay_pause_and_resume() can(Panic, LockLevel <= 2) {
+    let io = fresh(9);
+    put(0xc7200, 0);
+    put(0xc7204, 0x74);
+    put(0x16fa00, 0x1000080);
+    put(0x16fa10, 0);
+    put(0x46070, 0xc0000013);
+    put(0x45780, 0x00620000);
+    put(0x45784, 0x00870073);
+    put(0x45788, 0x00870087);
+    put(0x4578c, 1);
+    put(0x7b00, 0);
+    let a = idpa_acquire(io, 10, 64, false, true, true, true, 5);
+    assert_eq(a.error.code, 0u32);
+    assert_eq(a.light.applied, 5000u32);
+    assert_eq(get(0xc7204) & 7u32, 3u32);
+    var cmd = command(TRAIN);
+    cmd.pipe = 0u32;
+    let trained = idpa_execute(io, a.key, cmd);
+    assert_eq(trained.state.error.code, 0u32);
+    assert_eq(get(0x16fa60) & 0xff008500u32, 0x0f008500u32);
+    assert_eq(get(0x64000) & 0xb001000eu32, 0xb0010006u32);
+    assert_eq(get(0x7b0c), 0x80010000u32);
+    assert_eq(get(0x16fa2c), 0x80f00069u32);
+    assert_eq(get(0xc7204) & 4u32, 0u32);
+    cmd.op = START;
+    assert_eq(idpa_execute(io, a.key, cmd).value, 8334u64);
+    assert_eq(get(0x7b00), 0u32);
+    assert_eq(get(0xc7204) & 4u32, 4u32);
+    assert_eq(get(0x60420), 0xa000003au32);
+    cmd.op = ARM;
+    assert(idpa_execute(io, a.key, cmd).state.replay);
+    assert_eq(get(0x7b04), 0xfb020000u32);
+    assert_eq(get(0x7b08), 0x07000000u32);
+    assert_eq(get(0x46460), 145u32);
+    assert_eq(get(0x60910), 0x800004ffu32);
+    assert_eq(get(0x70898), 0x04ff077fu32);
+    assert_eq(get(0x60a70), 0xc0010000u32);
+    cmd.surface.tiled = true;
+    cmd.surface.immediate = true;
+    let paused = idpa_execute(io, a.key, cmd);
+    assert(paused.state.paused && !paused.state.replay);
+    assert_eq(get(0x70188), 64u32);
+    assert_eq(get(0x600a0), 0u32);
+    cmd.surface.tiled = false;
+    assert(idpa_execute(io, a.key, cmd).state.replay);
+    assert_eq(get(0x600a0), 0x40000000u32);
+    cmd.op = STOP;
+    assert_eq(idpa_execute(io, a.key, cmd).state.error.code, 0u32);
+    assert_eq(get(0xc7204) & 5u32, 0u32);
+    assert_eq(get(0x7b04), 0u32);
+    assert_eq(get(0x7b08), 0u32);
+    assert_eq(get(0x60910), 0u32);
+    assert_eq(get(0x60a70), 0u32);
+    assert_eq(idpa_execute(io, a.key, command(RELEASE)).state.error.code, 0u32);
+}

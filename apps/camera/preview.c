@@ -1,83 +1,47 @@
 // SPDX-License-Identifier: MIT
-#include <SDL3/SDL.h>
+#include "camera.h"
+#include <stdlib.h>
+#include <time.h>
 
-// The caller owns SDL initialization and the selected camera ID.
-bool camera_preview(SDL_CameraID id)
+bool camera_preview(uint64_t id)
 {
-    int count = 0;
-    SDL_CameraSpec **modes = SDL_GetCameraSupportedFormats(id, &count);
-    SDL_Camera *camera = NULL;
-    // Prefer fluid motion, then the resolution closest to the preview window.
-    const SDL_CameraSpec *best = NULL;
-    Sint64 best_distance = 0;
-    for (int i = 0; i < count; ++i) {
-        const SDL_CameraSpec *m = modes[i];
-        if (m->format != SDL_PIXELFORMAT_YUY2 || m->framerate_denominator <= 0) continue;
-        Sint64 distance = SDL_abs(m->width - 800) + SDL_abs(m->height - 600);
-        Sint64 rate_delta = best ? (Sint64)m->framerate_numerator * best->framerate_denominator -
-            (Sint64)best->framerate_numerator * m->framerate_denominator : 0;
-        if (!best || rate_delta > 0 || (rate_delta == 0 && distance < best_distance)) {
-            best = m;
-            best_distance = distance;
+    uint32_t best = 0, interval = 0;
+    int distance = 0;
+    for (uint32_t i = 0;; ++i) {
+        CameraMode mode = aluminos_camera_v1_mode(id, i);
+        if (!mode.encoding) break;
+        if (mode.encoding != CAMERA_YUY2 || !mode.interval_100ns) continue;
+        int d = abs((int)mode.width - 800) + abs((int)mode.height - 600);
+        if (!interval || mode.interval_100ns < interval || (mode.interval_100ns == interval && d < distance)) {
+            best = i;
+            interval = mode.interval_100ns;
+            distance = d;
         }
     }
-    Uint64 frame_interval_ms = 16;
-    if (best) {
-        if (best->framerate_numerator > 0)
-            frame_interval_ms = SDL_max(1, (Uint64)1000 * best->framerate_denominator / best->framerate_numerator);
-        camera = SDL_OpenCamera(id, best);
-    }
-    SDL_free(modes);
-    if (!camera)
-        return SDL_SetError("Could not open a YUY2 camera stream");
+    if (!interval) return false;
+    uint64_t token = aluminos_camera_v1_open(id, best);
+    if (!token) return false;
 
-    SDL_Window *window = SDL_CreateWindow("Camera", 800, 600, SDL_WINDOW_RESIZABLE | SDL_WINDOW_VULKAN);
-    SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, "vulkan") : NULL;
-    SDL_Texture *texture = NULL;
-    bool ok = renderer != NULL;
-    bool first_frame = true;
-    while (ok) {
-#ifdef __aluminos__
-        extern bool camera_stop_requested(void);
-        if (camera_stop_requested()) break;
-#endif
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                event.window.windowID == SDL_GetWindowID(window)))
-                goto done;
-            if ((event.type == SDL_EVENT_CAMERA_DEVICE_REMOVED || event.type == SDL_EVENT_CAMERA_DEVICE_DENIED) &&
-                event.cdevice.which == id) {
-                ok = SDL_SetError("Camera disconnected or access denied");
-                goto done;
-            }
+    Geometry bounds = {0, 0, 800, 600};
+    uint64_t window = aluminos_window_v1_create("Camera", &bounds);
+    bool ok = window && aluminos_window_v1_visible(window, 1);
+    uint32_t ms = interval / 10000;
+    struct timespec delay = {0, (ms < 1 ? 1 : ms > 32 ? 32 : ms) * 1000000L};
+    while (ok && !camera_stop_requested()) {
+        WindowEvent event;
+        int status;
+        while ((status = aluminos_window_v1_poll(&event)) > 0) {
+            if (event.window != window) continue;
+            if (event.kind == WINDOW_CLOSE) goto done;
+            if (event.kind == WINDOW_GEOMETRY) bounds = event.geometry;
         }
-        SDL_Surface *frame = SDL_AcquireCameraFrame(camera, NULL);
-        if (!frame) {
-            // Leave events queued for the handlers above. Shutdown also sets an atomic flag.
-            SDL_WaitEventTimeout(NULL, (Sint32)SDL_min(frame_interval_ms, 32));
-            continue;
-        }
-        if (!texture) {
-            texture = SDL_CreateTexture(renderer, frame->format, SDL_TEXTUREACCESS_STREAMING, frame->w, frame->h);
-            ok = texture && SDL_SetRenderLogicalPresentation(renderer, frame->w, frame->h,
-                                                              SDL_LOGICAL_PRESENTATION_LETTERBOX);
-        }
-        ok = ok && SDL_UpdateTexture(texture, NULL, frame->pixels, frame->pitch);
-        SDL_ReleaseCameraFrame(camera, frame);
-        ok = ok && SDL_RenderClear(renderer) && SDL_RenderTexture(renderer, texture, NULL, NULL) &&
-             SDL_RenderPresent(renderer);
-        if (ok && first_frame) {
-            SDL_Log("Camera preview started on %s", SDL_GetRendererName(renderer));
-            first_frame = false;
-        }
+        if (status < 0) { ok = false; break; }
+        int result = aluminos_camera_present(token, window, bounds);
+        if (result < 0) ok = false;
+        if (!result) nanosleep(&delay, NULL);
     }
-done: ;
-    char error[256];
-    if (!ok) SDL_strlcpy(error, SDL_GetError(), sizeof(error));
-    if (texture) SDL_DestroyTexture(texture);
-    if (renderer) SDL_DestroyRenderer(renderer);
-    if (window) SDL_DestroyWindow(window);
-    SDL_CloseCamera(camera);
-    return ok || SDL_SetError("%s", error);
+done:
+    if (window) aluminos_window_v1_destroy(window);
+    aluminos_camera_v1_close(token);
+    return ok;
 }

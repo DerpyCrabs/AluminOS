@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wps_close };
+static PEER: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+// DL4005
+fn reenter() -> u32 can(Alloc, LockLevel <= 1) {
+    return PEER.with::[u32](|inout h| { return wps_close(1, h).error; });
+}

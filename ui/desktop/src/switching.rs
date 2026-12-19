@@ -3,14 +3,13 @@
 //! The seat owns delivered key state. On `capture_started` it must release its
 //! delivered Alt/Shift edges before queuing `focus`, then consume captured
 //! edges. `restore_modifiers` requests fresh presses on the current target.
-use alloc::vec::Vec;
+use crate::dwm_ffi as ffi;
+use crate::{Desktop, Error, WindowId, shell::Registry};
 use aluminos_input::{Event, Key, KeyState};
-use crate::{Desktop, Error, WindowId, shell::{AppWindowId, Registry, WindowRole}};
 
 pub const SHIFT: u16 = 3;
 pub const ALT: u16 = 48;
 pub const PARTICIPANTS: u16 = SHIFT | ALT;
-const OTHER_MODIFIERS: u16 = 4 | 8 | 64 | 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -24,245 +23,253 @@ pub struct Outcome {
     pub failure: Option<Error>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Candidate { app: AppWindowId, window: WindowId }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Edge { #[default] Up, Forwarded, Owned }
-
 #[derive(Default)]
 pub struct WindowSwitch {
-    physical: u16,
-    muted: u16,
+    owner: Option<ffi::Owner>,
     captured: bool,
     cycling: bool,
-    cancelled: bool,
-    reset_pending: bool,
-    external_pending: bool,
-    tab: Edge,
-    escape: Edge,
-    candidates: Vec<Candidate>,
-    position: Option<usize>,
-    origin: Option<Candidate>,
-    preview: Option<WindowId>,
+    pending_reset: bool,
+    rejected_tab: bool,
 }
-
 fn modifier(key: Key) -> u16 {
     match key {
-        Key::LeftShift => 1, Key::RightShift => 2,
-        Key::LeftControl => 4, Key::RightControl => 8,
-        Key::LeftAlt => 16, Key::RightAlt => 32,
-        Key::LeftMeta => 64, Key::RightMeta => 128, _ => 0,
+        Key::LeftShift => 1,
+        Key::RightShift => 2,
+        Key::LeftControl => 4,
+        Key::RightControl => 8,
+        Key::LeftAlt => 16,
+        Key::RightAlt => 32,
+        Key::LeftMeta => 64,
+        Key::RightMeta => 128,
+        _ => 0,
     }
 }
 
 impl WindowSwitch {
-    pub fn new() -> Self { Self::default() }
-    pub fn capturing(&self) -> bool { self.captured }
-    pub fn active(&self) -> bool { self.cycling }
-    /// A composition/UI focus transition must cancel a held gesture without
-    /// the next key restoring focus over the newly authoritative seat target.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn capturing(&self) -> bool {
+        self.captured
+    }
+    pub fn active(&self) -> bool {
+        self.cycling
+    }
+
     pub fn external_focus(&mut self) {
-        self.external_pending |= self.cycling || self.reset_pending;
-    }
-
-    pub fn reconcile(&mut self, registry:&mut Registry, desktop:&mut Desktop) -> Outcome {
-        let mut result=Outcome::default();
-        if self.reset_pending {
-            let external=self.external_pending || desktop.focused()!=self.preview;
-            self.finish(registry,desktop,true,external,&mut result);
-            if self.external_pending {result.focus=None;}
-            self.reset_pending=false;
+        if let Some(owner) = &self.owner {
+            ffi::dwm_switch(owner.0, 260, 0);
         }
-        if self.external_pending || (self.cycling && desktop.focused()!=self.preview) {
-            if self.cycling {self.finish(registry,desktop,false,true,&mut result);}
-            if self.external_pending {result.focus=None;}
-            self.cancelled=true;self.external_pending=false;
-        }
-        result
     }
-
-
-    fn eligible(registry: &Registry, desktop: &Desktop, candidate: Candidate) -> bool {
-        registry.live().any(|(app, _, window, role, closing)|
-            app == candidate.app && window == candidate.window && !closing
-                && role != WindowRole::Shell && desktop.input_bounds(window).is_some())
-    }
-
-    fn snapshot(&mut self, registry: &Registry, desktop: &Desktop,
-        reserve: impl FnOnce(&mut Vec<Candidate>, usize) -> Result<(), Error>) -> Result<(), Error> {
-        let eligible = || registry.ordered_live(desktop).rev()
-            .map(|(app, _, window, _, _)| Candidate { app, window });
-        let mut candidates = Vec::new();
-        reserve(&mut candidates, eligible().count())?;
-        candidates.extend(eligible());
-        let position = candidates.iter().position(|item| Some(item.window) == desktop.focused());
-        self.origin = position.map(|index| candidates[index]).filter(|candidate|Self::eligible(registry,desktop,*candidate));
-        self.position = position;
-        self.candidates = candidates;
-        self.cycling = true;
-        self.preview = desktop.focused();
-        Ok(())
-    }
-
-    fn advance(&mut self, registry: &mut Registry, desktop: &mut Desktop, reverse: bool)
-        -> Result<Option<WindowId>, Error> {
-        let count = self.candidates.len();
-        // At most the original snapshot length, including retired/closing gaps.
-        for distance in 1..=count {
-            let index = match self.position {
-                Some(index) if reverse => (index + count - distance) % count,
-                Some(index) => (index + distance) % count,
-                None if reverse => count - distance,
-                None => distance - 1,
-            };
-            let candidate = self.candidates[index];
-            if !Self::eligible(registry, desktop, candidate) { continue; }
-            registry.focus(desktop, candidate.app)?;
-            self.position = Some(index);
-            self.preview = Some(candidate.window);
-            return Ok(Some(candidate.window));
-        }
-        Ok(None)
-    }
-
-    fn clear_snapshot(&mut self) {
-        self.candidates.clear(); self.position = None; self.origin = None; self.preview=None; self.cycling = false;
-    }
-
-    fn finish(&mut self, registry:&mut Registry, desktop:&mut Desktop, cancel:bool, external:bool, result:&mut Outcome) {
-        let current=desktop.focused();
-        let selected=if cancel {self.origin} else {self.candidates.iter().copied().find(|c|Some(c.window)==current)};
-        let selected=selected.filter(|c|Self::eligible(registry,desktop,*c))
-            .or_else(||self.origin.filter(|c|Self::eligible(registry,desktop,*c)))
-            .or_else(||self.candidates.iter().copied().find(|c|Self::eligible(registry,desktop,*c)));
-        // Restore order and the selected final focus in one prepared Desktop
-        // transaction; a second fallible raise could otherwise split cancel.
-        let target=(if external {current} else {selected.map(|c|c.window)}).filter(|&window|desktop.input_bounds(window).is_some());
-        match desktop.restore_switch_order(self.candidates.iter().map(|c|c.window),target) {
-            Ok(changed)=>{result.changed|=changed;if target.is_some(){result.focus=desktop.focused();}},
-            Err(error)=>result.failure=Some(error),
-        }
-        self.clear_snapshot();
-    }
-
-    /// Caller first releases delivered input state on output/loss transitions.
-    /// Owned Tab/Escape releases and old physical modifier releases stay muted,
-    /// so a late hardware release cannot appear in a new target without a press.
     pub fn reset(&mut self) {
-        self.muted |= self.physical; self.physical = 0; self.captured = false;
-        self.reset_pending|=self.cycling;self.cycling=false;self.cancelled=false;
+        if let Some(owner) = &self.owner {
+            ffi::dwm_switch(owner.0, 262, 0);
+        }
+        self.pending_reset |= self.cycling;
+        self.captured = false;
+        self.cycling = false;
     }
-
-    pub fn event(&mut self, registry: &mut Registry, desktop: &mut Desktop, event: Event) -> Outcome {
-        self.event_with_reserve(registry, desktop, event, |items, count|
-            items.try_reserve_exact(count).map_err(|_| Error::NoSpace))
+    pub fn reconcile(&mut self, registry: &mut Registry, desktop: &mut Desktop) -> Outcome {
+        self.dispatch(registry, desktop, 261, 0, |a, b| ffi::dwm_copy(a, b))
     }
-
-    fn event_with_reserve(&mut self, registry: &mut Registry, desktop: &mut Desktop, event: Event,
-        reserve: impl FnOnce(&mut Vec<Candidate>, usize) -> Result<(), Error>) -> Outcome {
-        let mut result = self.reconcile(registry,desktop);
-        let Event::Key { key, state } = event else {
-            if matches!(event, Event::Resynchronize) { self.reset(); }
-            else if self.cycling {self.finish(registry,desktop,false,false,&mut result);self.cancelled=true;}
-            return result;
+    pub fn event(
+        &mut self,
+        registry: &mut Registry,
+        desktop: &mut Desktop,
+        event: Event,
+    ) -> Outcome {
+        self.event_with_copy(registry, desktop, event, |a, b| ffi::dwm_copy(a, b))
+    }
+    fn event_with_copy(
+        &mut self,
+        registry: &mut Registry,
+        desktop: &mut Desktop,
+        event: Event,
+        copy: impl FnOnce(u64, u64) -> bool,
+    ) -> Outcome {
+        let (key, state) = match event {
+            Event::Key { key, state } => {
+                let code = match key {
+                    Key::Tab => 256,
+                    Key::Escape => 257,
+                    _ => u32::from(modifier(key)),
+                };
+                (
+                    code,
+                    match state {
+                        KeyState::Pressed => 1,
+                        KeyState::Released => 0,
+                        KeyState::Repeat => 2,
+                    },
+                )
+            }
+            Event::Resynchronize => (259, 0),
+            _ => (258, 0),
         };
-        let bit = modifier(key);
-        if bit != 0 {
-            if self.muted & bit != 0 {
-                if state != KeyState::Pressed {
-                    if state == KeyState::Released {
-                        self.muted &= !bit;
-                        if self.physical & ALT == 0 && self.muted & ALT == 0 {self.cancelled=false;}
-                    }
-                    result.consumed = true; return result;
-                }
-                self.muted &= !bit;
+        if key == 256 && self.rejected_tab {
+            if state == 0 {
+                self.rejected_tab = false
             }
-            if state == KeyState::Released { self.physical &= !bit; }
-            else { self.physical |= bit; }
-            if bit & ALT != 0 && self.physical & ALT == 0 {self.cancelled=false;}
-            if self.captured && bit & PARTICIPANTS != 0 {
-                result.consumed = true;
-                if self.physical & ALT == 0 {
-                    if self.cycling {self.finish(registry,desktop,false,false,&mut result);}
-                    self.captured = false;self.cancelled=false;
-                    result.restore_modifiers = self.physical & SHIFT;
-                }
-                return result;
-            }
-            if self.captured {
-                if self.cycling {self.finish(registry,desktop,false,false,&mut result);}
-                self.captured = false;self.cancelled=true;
-                result.restore_modifiers = self.physical & PARTICIPANTS;
-            }
-            return result;
+            return Outcome {
+                consumed: true,
+                ..Default::default()
+            };
         }
-        if key == Key::Tab {
-            if state == KeyState::Released {
-                result.consumed = self.tab == Edge::Owned; self.tab = Edge::Up; return result;
-            }
-            if self.tab == Edge::Forwarded || self.physical & ALT == 0
-                || self.physical & OTHER_MODIFIERS != 0 || self.escape == Edge::Forwarded || self.cancelled {
-                if self.tab != Edge::Owned { self.tab = Edge::Forwarded; }
-                result.consumed = self.tab == Edge::Owned || self.captured;
-                if result.consumed {self.tab=Edge::Owned;}
-                return result;
-            }
-            self.tab = Edge::Owned; result.consumed = true;
-            if !self.cycling {
-                if let Err(error) = self.snapshot(registry, desktop, reserve) {
-                    result.failure = Some(error); return result;
+        self.dispatch(registry, desktop, key, state, copy)
+    }
+    fn dispatch(
+        &mut self,
+        registry: &mut Registry,
+        desktop: &mut Desktop,
+        key: u32,
+        state: u32,
+        copy: impl FnOnce(u64, u64) -> bool,
+    ) -> Outcome {
+        // The gesture owns key edges and the frozen cycle order. It reads
+        // live windows only when starting, advancing or finishing a cycle.
+        let mut outcome = Outcome::default();
+        let change = (|| {
+            let h = match &self.owner {
+                Some(owner) => owner.0,
+                None => self.owner.insert(ffi::Owner::new(1, 1, 1)?).0,
+            };
+            if self.cycling || self.pending_reset || (key == 256 && state != 0) {
+                registry.bind(desktop)?;
+                if !copy(desktop.handle, h) {
+                    return Err(Error::NoSpace);
                 }
             }
-            result.capture_started = !self.captured;
-            self.captured = true;
-            let before = desktop.focused();
-            match self.advance(registry, desktop, self.physical & SHIFT != 0) {
-                Ok(focus) => {result.focus = focus;result.changed|=focus.is_some();},
-                Err(error) => {
-                    result.failure = Some(error);
-                    if desktop.focused() != before { result.focus = desktop.focused(); }
-                }
+            let r = ffi::dwm_switch(h, key, state);
+            self.pending_reset = key == 259 && self.cycling;
+            self.captured = r.captured;
+            self.cycling = r.cycling;
+            outcome.consumed = r.consumed;
+            outcome.capture_started = r.started;
+            outcome.restore_modifiers = r.modifiers as u16;
+            if r.failed {
+                return Err(Error::NoSpace);
             }
-            return result;
+            if r.changed {
+                desktop.commit_state(h)?;
+                desktop.sync_windows()?;
+            }
+            outcome.changed = r.changed;
+            outcome.focus = crate::window(r.focus);
+            Ok(())
+        })();
+        if let Err(e) = change {
+            if key == 256 && state != 0 && !outcome.consumed {
+                self.rejected_tab = true;
+                outcome.consumed = true;
+            }
+            outcome.failure = Some(e);
         }
-        if key == Key::Escape {
-            if state == KeyState::Released {
-                result.consumed = self.escape == Edge::Owned; self.escape = Edge::Up; return result;
-            }
-            if self.escape == Edge::Owned { result.consumed = true; return result; }
-            if self.captured && self.escape != Edge::Forwarded {
-                self.escape = Edge::Owned; result.consumed = true;
-                if self.cycling {self.finish(registry,desktop,true,false,&mut result);}
-                self.cancelled=true;
-                return result;
-            }
-            self.escape = Edge::Forwarded;
-        }
-        result
+        outcome
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aluminos_scene::{Rect, Color};
-    use aluminos_input::{InputSink,Axis,Button};
+    use crate::shell::WindowRole;
+    use alloc::vec::Vec;
+    use aluminos_input::{Axis, Button, InputSink};
+    use aluminos_scene::{Color, Rect};
     #[test]
     fn allocation_failure_consumes_only_tab_pair_without_focus_or_modifier_capture() {
-        let mut desktop = Desktop::new(640,480).unwrap(); let mut registry = Registry::new(1);
-        registry.create(&mut desktop,WindowRole::Browser,Rect{x:0,y:40,width:320,height:200},Color::rgba(1,2,3,255)).unwrap();
-        registry.create(&mut desktop,WindowRole::Browser,Rect{x:0,y:40,width:320,height:200},Color::rgba(4,5,6,255)).unwrap();
-        desktop.batch(&[Event::Absolute{axis:Axis::X,position:1025},Event::Absolute{axis:Axis::Y,position:8209},Event::Button{button:Button::Primary,pressed:true}]);
-        let capture=desktop.pointer_capture();assert!(capture.is_some());
-        let order=desktop.ordered_window_ids().collect::<Vec<_>>();
-        let original=desktop.focused();let mut gesture=WindowSwitch::new();
-        gesture.event(&mut registry,&mut desktop,Event::Key{key:Key::LeftAlt,state:KeyState::Pressed});
-        let result=gesture.event_with_reserve(&mut registry,&mut desktop,Event::Key{key:Key::Tab,state:KeyState::Pressed},|_,_|Err(Error::NoSpace));
-        assert_eq!(result.failure,Some(Error::NoSpace));assert!(result.consumed);assert!(!result.capture_started);
-        assert_eq!(desktop.focused(),original);assert!(!gesture.capturing());
-        assert_eq!(desktop.pointer_capture(),capture);assert_eq!(desktop.ordered_window_ids().collect::<Vec<_>>(),order);
-        assert!(gesture.event(&mut registry,&mut desktop,Event::Key{key:Key::Tab,state:KeyState::Released}).consumed);
-        assert!(!gesture.event(&mut registry,&mut desktop,Event::Key{key:Key::LeftAlt,state:KeyState::Released}).consumed);
+        let mut desktop = Desktop::new(640, 480).unwrap();
+        let mut registry = Registry::new(1);
+        registry
+            .create(
+                &mut desktop,
+                WindowRole::Browser,
+                Rect {
+                    x: 0,
+                    y: 40,
+                    width: 320,
+                    height: 200,
+                },
+                Color::rgba(1, 2, 3, 255),
+            )
+            .unwrap();
+        registry
+            .create(
+                &mut desktop,
+                WindowRole::Browser,
+                Rect {
+                    x: 0,
+                    y: 40,
+                    width: 320,
+                    height: 200,
+                },
+                Color::rgba(4, 5, 6, 255),
+            )
+            .unwrap();
+        desktop.batch(&[
+            Event::Absolute {
+                axis: Axis::X,
+                position: 1025,
+            },
+            Event::Absolute {
+                axis: Axis::Y,
+                position: 8209,
+            },
+            Event::Button {
+                button: Button::Primary,
+                pressed: true,
+            },
+        ]);
+        let capture = desktop.pointer_capture();
+        assert!(capture.is_some());
+        let order = desktop.ordered_window_ids().collect::<Vec<_>>();
+        let original = desktop.focused();
+        let mut gesture = WindowSwitch::new();
+        gesture.event(
+            &mut registry,
+            &mut desktop,
+            Event::Key {
+                key: Key::LeftAlt,
+                state: KeyState::Pressed,
+            },
+        );
+        let result = gesture.event_with_copy(
+            &mut registry,
+            &mut desktop,
+            Event::Key {
+                key: Key::Tab,
+                state: KeyState::Pressed,
+            },
+            |_, _| false,
+        );
+        assert_eq!(result.failure, Some(Error::NoSpace));
+        assert!(result.consumed);
+        assert!(!result.capture_started);
+        assert_eq!(desktop.focused(), original);
+        assert!(!gesture.capturing());
+        assert_eq!(desktop.pointer_capture(), capture);
+        assert_eq!(desktop.ordered_window_ids().collect::<Vec<_>>(), order);
+        assert!(
+            gesture
+                .event(
+                    &mut registry,
+                    &mut desktop,
+                    Event::Key {
+                        key: Key::Tab,
+                        state: KeyState::Released
+                    }
+                )
+                .consumed
+        );
+        assert!(
+            !gesture
+                .event(
+                    &mut registry,
+                    &mut desktop,
+                    Event::Key {
+                        key: Key::LeftAlt,
+                        state: KeyState::Released
+                    }
+                )
+                .consumed
+        );
     }
 }

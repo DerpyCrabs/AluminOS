@@ -21,11 +21,6 @@ pub(crate) struct Failed;
 fn current() -> Option<&'static Boundary> {
     BOUNDARIES.get(arch::runtime::current_cpu_index()?)
 }
-pub(crate) fn unwinding() -> bool {
-    arch::runtime::with_local_interrupts_masked(|| {
-        current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0 && b.panicking.load(Ordering::Acquire))
-    })
-}
 pub(crate) fn active() -> bool {
     arch::runtime::with_local_interrupts_masked(|| {
         current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0)

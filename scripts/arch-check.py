@@ -127,6 +127,9 @@ def check(root):
     root_cargo = root / 'Cargo.toml'
     root_manifest = tomllib.loads(root_cargo.read_text()) if root_cargo.is_file() else {}
     workspace_deps = root_manifest.get('workspace', {}).get('dependencies', {})
+    for layer in policy["layer"]:
+        if not (root / layer["path"]).is_dir():
+            errors.append(f"{layer['path']}: stale architecture layer")
     files = []
     for base, directories, names in os.walk(root, followlinks=False):
         if pathlib.Path(base) == root:

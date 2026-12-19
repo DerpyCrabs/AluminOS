@@ -79,10 +79,6 @@ class MachineConfiguration(unittest.TestCase):
             launch.reset_mock()
             with self.assertRaises(ValueError):m.run_system(configuration('spark-3'),'browser',30)
             launch.assert_not_called()
-            m.run_system(configuration('mind'),'vkquake',30)
-            command=launch.call_args.args[0]
-            self.assertIn('--game-assets',command)
-            self.assertIn('ALUMINOS_INTEL_GPU=1',command)
 
     def test_interactive_intel_preserves_only_requested_vm_options(self):
         from machine_config import configuration
@@ -99,22 +95,11 @@ class MachineConfiguration(unittest.TestCase):
             for name, value in options.items():
                 self.assertIn(f'{name}={value}', command)
 
-    def test_intel_offscreen_is_an_explicit_runtime_application(self):
-        from machine_config import configuration
-        with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'},clear=True),patch.object(m.subprocess,'run') as launch:
-            m.run_system(configuration('mind'),'intel-offscreen',30)
-            self.assertIn('--intel-offscreen',launch.call_args.args[0])
-            self.assertNotIn('--browser',launch.call_args.args[0])
-        with patch.dict(os.environ,{},clear=True),patch.object(m.subprocess,'run') as launch:
-            with self.assertRaises(ValueError):m.run_system(configuration('mind'),'intel-offscreen',30)
-            launch.assert_not_called()
-
     def test_remote_intel_runtime_selector_reaches_timeout_admission_without_launch(self):
         script=Path(__file__).with_name('remote.sh')
         result=subprocess.run(['bash',str(script),'run','--machine','mind','--gpu','intel',
-                               '--case','intel-offscreen','--timeout','301'],capture_output=True,text=True)
+                               '--timeout','301'],capture_output=True,text=True)
         self.assertEqual(result.returncode,2)
-        self.assertNotIn('Invalid image case',result.stderr)
         self.assertIn('300',result.stderr)
 
     def test_usb_pointer_selection_survives_privileged_runner(self):
@@ -171,7 +156,7 @@ class MachineConfiguration(unittest.TestCase):
             run_virtual.assert_called_once_with(m.ROOT, config, 'browser', 45, None, usb_image=False, stress_seed=None)
             physical.assert_not_called()
 
-    def test_physical_run_preserves_device_contract_and_runtime_selection(self):
+    def test_vfio_run_preserves_machine_esp_and_timeout(self):
         from machine_config import configuration
         with patch.dict(os.environ, {}, clear=True), patch.object(m, 'MACHINE', 'mind'), patch.object(m.subprocess, 'run') as launch:
             m.run_system(configuration('mind'), 'browser', 45)
@@ -179,10 +164,6 @@ class MachineConfiguration(unittest.TestCase):
             self.assertIn('--browser', argv)
             self.assertEqual(argv[argv.index('--esp')+1], str(m.ROOT/'target/system/mind/fat'))
             self.assertEqual(argv[argv.index('--seconds')+1], '45')
-            m.run_system(configuration('mind'), 'vkquake', 60)
-            argv = launch.call_args.args[0]
-            self.assertNotIn('--browser', argv)
-            self.assertIn('--game-assets', argv)
 
     def test_architecture_and_graphics_are_inventory_data(self):
         from machine_config import configuration

@@ -1,0 +1,503 @@
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.alloc.vec.{ Vec };
+import owner.{ PENDING, NS, IC, NODES, access, ShardGuard, counter, set_count, bump };
+import types.{ CompactName, Bytes, Dentry, Entry, Metadata, Timestamp, Hit, blank, absent, positive, insert, valid_kind, REGULAR, DIRECTORY, SYMLINK, VIRTUAL, MAX_PENDING_NODES };
+import listing.{ length, make, read, append, retain, release };
+
+@export("C")
+pub const EXISTS: u32 = 1;
+@export("C")
+pub const MISSING: u32 = 2;
+@export("C")
+pub const NOT_DIR: u32 = 3;
+@export("C")
+pub const IS_DIR: u32 = 4;
+@export("C")
+pub const NOT_EMPTY: u32 = 5;
+@export("C")
+pub const ACCESS: u32 = 6;
+@export("C")
+pub const INVALID: u32 = 7;
+@export("C")
+pub const FULL: u32 = 8;
+@export("C")
+pub const BUSY: u32 = 9;
+@export("C")
+pub const OPEN_DIRECTORY: u32 = 10;
+@export("C")
+pub const BACKEND: u32 = 11;
+@export("C")
+pub const ALREADY: u32 = 1;
+@export("C")
+pub const GONE: u32 = 2;
+@export("C")
+pub const WAIT: u32 = 3;
+@export("C")
+pub const STEP: u32 = 4;
+@export("C")
+pub const ABORT: u32 = 0;
+@export("C")
+pub const COMMIT: u32 = 1;
+@export("C")
+pub const DISCARD: u32 = 2;
+
+// For create, open requests an initial handle. For remove, open is the
+// external regular-file handle probe. Before dropping file data, the
+// caller must repeat that probe after a successful unlink.
+@repr(C)
+pub struct Request {
+    pub mount: u64 = 0, pub parent: u32 = 0, pub meta: Metadata, pub name: Bytes, pub kind: u32 = 1, pub perm: u16 = 0,
+    pub uid: u32 = 0, pub gid: u32 = 0, pub now: u64 = 0, pub ts: Timestamp, pub open: bool = false, pub exclusive: bool = false
+}
+@repr(C)
+pub struct Change {
+    pub error: u32 = 0, pub meta: Metadata, pub parent: u32 = 0, pub discard: bool = false, pub ns: u64 = 0, pub epoch: u64 = 0
+}
+pub fn failure(code: u32) -> Change { return Change { error: code, meta: blank(), ..default }; }
+@repr(C)
+pub struct MaterializeStep {
+    pub status: u32 = 0, pub mount: u64 = 0, pub vino: u32 = 0, pub parent: u32 = 0, pub real: u32 = 0, pub kind: u32 = 0,
+    pub mode: u16 = 0, pub uid: u32 = 0, pub gid: u32 = 0, pub ts: Timestamp, pub len: usize = 0, pub name: [u8; 255] = [0u8; 255]
+}
+impl MaterializeStep {
+    pub fn bytes(self) -> Bytes { return Bytes { ptr: trust(RawPtr) { raw_ptr(self.name[0]) }, len: self.len }; }
+}
+pub fn target(code: u32, real: u32) -> MaterializeStep {
+    return MaterializeStep { status: code, real: real, ts: Timestamp { ..default }, ..default };
+}
+struct Node {
+    mount: u64, vino: u32, parent: u32, name: CompactName, kind: u32, mode: u16, uid: u32, gid: u32, created: u64, ts: Timestamp,
+    handles: u32 = 0, unlinked: bool = false, children: u32 = 0, subdirs: u32 = 0, claimed: bool = false, discard: bool = false
+}
+impl Node {
+    fn meta(self) -> Metadata {
+        var v = Metadata { inode: self.vino, generation: 1, mode: self.mode, uid: self.uid, gid: self.gid, accessed: self.ts, modified: self.ts, changed: self.ts, created: self.ts, has_created: true, ..default };
+        if self.kind == DIRECTORY { v.links = saturating_add(2u32, self.subdirs); v.size = 4096; v.sectors = 8; }
+        else if !self.unlinked { v.links = 1; }
+        return v;
+    }
+    fn step(self) -> MaterializeStep {
+        var s = MaterializeStep { status: STEP, mount: self.mount, vino: self.vino, parent: self.parent, kind: self.kind, mode: self.mode, uid: self.uid, gid: self.gid, ts: self.ts, len: self.name.len, ..default };
+        let b = self.name.view().slice();
+        for i in 0usize..b.len() { s.name[i] = b[i]; }
+        return s;
+    }
+}
+// The name index borrows heap bytes from its node. Erase the index first.
+struct Child { mount: u64, parent: u32, name: CompactName, vino: u32, kind: u32 }
+struct Redirect { mount: u64, vino: u32, real: u32 }
+linear struct Namespace { nodes: Vec[Node], children: Vec[Child], links: Vec[Redirect], next: u32 }
+fn state(g: ShardGuard, init: bool) -> *mut Namespace can(Alloc) {
+    if init && g.data() == 0 {
+        let p = alloc_typed::[Namespace](1);
+        if p as usize != 0 {
+            trust(RawPtr) { *p = Namespace { nodes: Vec::[Node].new(), children: Vec::[Child].new(), links: Vec::[Redirect].new(), next: VIRTUAL | 1 }; }
+            g.set(p as usize);
+        }
+    }
+    return trust(RawPtr) { g.data() as *mut Namespace };
+}
+pub fn clear_pending(id: usize) can(Alloc, LockLevel <= 1) {
+    let _ = access::[bool](id, PENDING, true, |g| {
+            let p = state(g, false);
+            if p as usize == 0 { return false; }
+            let Namespace { nodes, children, links, next: _ } = trust(RawPtr) { move *p };
+            (move children).dispose();
+            (move links).dispose();
+            for i in 0usize..nodes.len() { nodes.at[i].name.release(); }
+            (move nodes).dispose();
+            free_typed::[Namespace](p);
+            g.set(0);
+            return true;
+        });
+}
+impl Namespace {
+    fn position(self, m: u64, v: u32) -> usize {
+        var lo = 0usize;
+        var hi = self.nodes.len();
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            let n = self.nodes.at[i];
+            if n.mount < m || (n.mount == m && n.vino < v) { lo = i + 1; } else { hi = i; }
+        }
+        return lo;
+    }
+    fn find(self, m: u64, v: u32) -> Option[usize] {
+        let i = self.position(m, v);
+        if i < self.nodes.len() && self.nodes.at[i].mount == m && self.nodes.at[i].vino == v { return Some(i); }
+        return None;
+    }
+    fn link_pos(self, m: u64, v: u32) -> usize {
+        var lo = 0usize;
+        var hi = self.links.len();
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            let n = self.links.at[i];
+            if n.mount < m || (n.mount == m && n.vino < v) { lo = i + 1; } else { hi = i; }
+        }
+        return lo;
+    }
+    fn live(self, m: u64, v: u32) -> u32 {
+        if v < VIRTUAL { return v; }
+        let i = self.link_pos(m, v);
+        if i < self.links.len() && self.links.at[i].mount == m && self.links.at[i].vino == v { return self.links.at[i].real; }
+        return v;
+    }
+    fn child_pos(self, m: u64, parent: u32, name: Bytes) -> usize {
+        var lo = 0usize;
+        var hi = self.children.len();
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            let c = self.children.at[i];
+            if c.mount < m || (c.mount == m && (c.parent < parent || (c.parent == parent && c.name.view().compare(name) < 0))) { lo = i + 1; } else { hi = i; }
+        }
+        return lo;
+    }
+    fn child(self, m: u64, parent: u32, name: Bytes) -> Option[usize] {
+        let i = self.child_pos(m, parent, name);
+        if i >= self.children.len() { return None; }
+        let c = self.children.at[i];
+        if c.mount == m && c.parent == parent && c.name.view().compare(name) == 0 { return Some(i); }
+        return None;
+    }
+    fn allocate(inout self, m: u64) -> u32 {
+        loop {
+            let v = self.next;
+            self.next = VIRTUAL | ((v & 0x7fffffff) + 1);
+            if self.live(m, v) == v && self.find(m, v) == None { return v; }
+        }
+    }
+    fn parent_change(inout self, m: u64, parent: u32, kind: u32, ts: Timestamp, add: bool) {
+        if parent < VIRTUAL { return; }
+        let i = self.find(m, parent) ?? return;
+        var n = self.nodes.at[i];
+        n.ts = ts;
+        if add { n.children = saturating_add(n.children, 1u32); if kind == DIRECTORY { n.subdirs = saturating_add(n.subdirs, 1u32); } }
+        else { n.children = saturating_sub(n.children, 1u32); if kind == DIRECTORY { n.subdirs = saturating_sub(n.subdirs, 1u32); } }
+        self.nodes.at[i] = n;
+    }
+    fn create(inout self, r: Request, parent: u32) -> Change can(Alloc) {
+        if parent >= VIRTUAL {
+            let i = self.find(r.mount, parent) ?? return failure(MISSING);
+            if self.nodes.at[i].unlinked { return failure(MISSING); }
+        }
+        if let Some(_) = self.child(r.mount, parent, r.name) { return failure(EXISTS); }
+        try self.nodes.reserve(1) else |e| return failure(FULL);
+        try self.children.reserve(1) else |e| return failure(FULL);
+        // Keep enough room for every live claim to commit after disk I/O.
+        if self.links.len() + self.nodes.len() < MAX_PENDING_NODES {
+            try self.links.reserve(self.nodes.len() + 1) else |e| return failure(FULL);
+        } else if self.links.cap() < MAX_PENDING_NODES {
+            try self.links.reserve(MAX_PENDING_NODES - self.links.len()) else |e| return failure(FULL);
+        }
+        let name = CompactName.make(r.name) ?? return failure(FULL);
+        let sgid = (r.meta.mode & 0x400) != 0;
+        var mode = if r.kind == DIRECTORY { 0x4000u16 } else if r.kind == REGULAR { 0x8000u16 } else { 0xa000u16 };
+        if sgid && r.kind == DIRECTORY { mode |= 0x400; }
+        let vino = self.allocate(r.mount);
+        let n = Node { mount: r.mount, vino: vino, parent: parent, name: name, kind: r.kind, mode: mode | (r.perm & 0xfff), uid: r.uid, gid: if sgid { r.meta.gid } else { r.gid }, created: r.now, ts: r.ts, handles: if r.open { 1u32 } else { 0u32 }, ..default };
+        let i = self.position(r.mount, vino);
+        let j = self.child_pos(r.mount, parent, r.name);
+        let _ = insert::[Node](inout self.nodes, i, n);
+        let _ = insert::[Child](inout self.children, j, Child { mount: r.mount, parent: parent, name: name, vino: vino, kind: r.kind });
+        self.parent_change(r.mount, parent, r.kind, r.ts, true);
+        return Change { meta: n.meta(), parent: parent, ..default };
+    }
+    fn remove(inout self, r: Request, parent: u32) -> Change can(Alloc) {
+        let j = self.child(r.mount, parent, r.name) ?? return failure(MISSING);
+        let i = self.find(r.mount, self.children.at[j].vino) ?? return failure(MISSING);
+        let n = self.nodes.at[i];
+        if (r.meta.mode & 0x200) != 0 && r.uid != r.meta.uid && r.uid != n.uid { return failure(ACCESS); }
+        if n.claimed { return failure(BUSY); }
+        if r.kind == DIRECTORY {
+            if n.kind != DIRECTORY { return failure(NOT_DIR); }
+            if n.children != 0 { return failure(NOT_EMPTY); }
+        } else if n.kind == DIRECTORY { return failure(IS_DIR); }
+        let keep = n.handles != 0 || (n.kind == REGULAR && r.open);
+        let _ = self.children.remove(j);
+        self.parent_change(r.mount, parent, n.kind, r.ts, false);
+        if keep { self.nodes.at[i].unlinked = true; }
+        else {
+            let _ = self.nodes.remove(i);
+            // The caller can supply a cached parent mode. Retire any
+            // associated name index even when that mode was stale.
+            if n.children != 0 {
+                let first = self.child_pos(r.mount, n.vino, Bytes { ptr: null_ptr::[u8](), len: 0 });
+                while first < self.children.len() && self.children.at[first].mount == r.mount && self.children.at[first].parent == n.vino {
+                    let _ = self.children.remove(first);
+                }
+            }
+            n.name.release();
+        }
+        return Change { meta: n.meta(), parent: parent, discard: !keep, ..default };
+    }
+    fn change(inout self, r: Request, remove: bool, kernel: bool) -> Change can(Alloc) {
+        if !remove && self.nodes.len() >= MAX_PENDING_NODES { return failure(FULL); }
+        let parent = self.live(r.mount, r.parent);
+        if kernel && remove && self.child(r.mount, parent, r.name) == None { return failure(BACKEND); }
+        if !r.name.component() || !valid_kind(r.kind) { return failure(INVALID); }
+        if r.meta.kind() != DIRECTORY { return failure(NOT_DIR); }
+        if !r.meta.permits(r.uid, r.gid, 3) { return failure(ACCESS); }
+        if remove { return self.remove(r, parent); }
+        return self.create(r, parent);
+    }
+}
+pub fn change(id: usize, r: Request, remove: bool, kernel: bool, ns: u64) -> Change can(Alloc, LockLevel <= 1) {
+    if !r.name.valid() { return failure(INVALID); }
+    return access::[Change](id, PENDING, true, |g| {
+            let p = state(g, true);
+            if p as usize == 0 { return failure(if kernel { BACKEND } else { FULL }); }
+            if kernel && !remove && r.parent < VIRTUAL && counter(id, NS) != ns { return failure(BACKEND); }
+            var c = trust(RawPtr) { (*p).change(r, remove, kernel) };
+            if kernel && ((!remove && c.error == FULL) || (remove && c.error == MISSING)) { return failure(BACKEND); }
+            if c.error == 0 {
+                set_count(id, NODES, trust(RawPtr) { (*p).nodes.len() as u64 });
+                if kernel && remove {
+                    let _ = bump(id, 1);
+                    if c.meta.kind() != REGULAR { let _ = bump(id, 4); }
+                }
+                c.ns = counter(id, NS);
+                c.epoch = counter(id, IC);
+            }
+            return c;
+        });
+}
+pub fn live(id: usize, m: u64, v: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    if v < VIRTUAL { return v; }
+    return access::[u32](id, PENDING, false, |g| {
+            let p = state(g, false);
+            if p as usize == 0 { return v; }
+            return trust(RawPtr) { (*p).live(m, v) };
+        });
+}
+pub fn lookup(id: usize, m: u64, parent: u32, name: Bytes, negative: bool) -> Dentry can(Alloc, LockLevel <= 1) {
+    return access::[Dentry](id, PENDING, false, |g| {
+            let p = state(g, false);
+            if p as usize == 0 || !name.valid() { return Dentry { ..default }; }
+            trust(RawPtr) {
+                let real = (*p).live(m, parent);
+                if let Some(i) = (*p).child(m, real, name) {
+                    let c = (*p).children.at[i];
+                    return positive(c.vino, c.kind);
+                }
+                if negative && real >= VIRTUAL { return Dentry { status: 2, ..default }; }
+                return Dentry { inode: real, ..default };
+            }
+        });
+}
+pub fn metadata(id: usize, m: u64, v: u32) -> Hit can(Alloc, LockLevel <= 1) {
+    return access::[Hit](id, PENDING, false, |g| {
+            let p = state(g, false);
+            if p as usize == 0 { return absent(); }
+            trust(RawPtr) {
+                let i = (*p).find(m, v) ?? return absent();
+                return Hit { meta: (*p).nodes.at[i].meta(), stat_valid: true, found: true, ..default };
+            }
+        });
+}
+pub fn handle(id: usize, m: u64, v: u32, op: u32) -> bool can(Alloc, LockLevel <= 1) {
+    return access::[bool](id, PENDING, true, |g| {
+            let p = state(g, false);
+            if p as usize == 0 { return false; }
+            trust(RawPtr) {
+                let i = (*p).find(m, v) ?? return false;
+                let n = (*p).nodes.at[i];
+                if op == 1 { (*p).nodes.at[i].handles = saturating_add(n.handles, 1u32); return true; }
+                if op == 2 { (*p).nodes.at[i].handles = saturating_sub(n.handles, 1u32); }
+                if n.unlinked && (*p).nodes.at[i].handles == 0 {
+                    let _ = (*p).nodes.remove(i);
+                    n.name.release();
+                    set_count(id, NODES, (*p).nodes.len() as u64);
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+@repr(C)
+pub struct Age { pub found: bool = false, pub created: u64 = 0 }
+pub fn oldest(id: usize, m: u64, all: bool) -> Age can(Alloc, LockLevel <= 1) {
+    return access::[Age](id, PENDING, false, |g| {
+            var result = Age { ..default };
+            let p = state(g, false);
+            if p as usize == 0 { return result; }
+            trust(RawPtr) {
+                for i in 0usize..(*p).nodes.len() {
+                    let n = (*p).nodes.at[i];
+                    if !n.unlinked && (all || n.mount == m) && (!result.found || n.created < result.created) {
+                        result = Age { found: true, created: n.created };
+                    }
+                }
+            }
+            return result;
+        });
+}
+pub fn children(id: usize, m: u64, parent: u32, base: usize, probe: bool) -> usize can(Alloc, LockLevel <= 1) {
+    return access::[usize](id, PENDING, false, |g| {
+            let p = state(g, false);
+            let base_len = length(base);
+            trust(RawPtr) {
+                var first = 0usize;
+                var end = 0usize;
+                if p as usize != 0 {
+                    let real = (*p).live(m, parent);
+                    first = (*p).child_pos(m, real, Bytes { ptr: null_ptr::[u8](), len: 0 });
+                    end = first;
+                    while end < (*p).children.len() && (*p).children.at[end].mount == m && (*p).children.at[end].parent == real { end += 1; }
+                }
+                if probe { return end - first; }
+                if first == end && base != 0 { return retain(base); }
+                let next = make(base_len + (end - first));
+                if next == 0 { return 0usize; }
+                for i in 0usize..base_len { if !append(next, read(base, i)) { release(next); return 0usize; } }
+                for i in first..end {
+                    let c = (*p).children.at[i];
+                    if !append(next, Entry { inode: c.vino, kind: c.kind, name: c.name.view() }) { release(next); return 0usize; }
+                }
+                return next;
+            }
+        });
+}
+
+// A claim is transferred to the namespace before returning the step. No
+// borrowed memory or lock survives the call to the disk owner.
+pub linear struct Materialization { index: usize }
+impl Materialization {
+    fn publish(own self, inout ns: Namespace, parent: u32) -> MaterializeStep {
+        let Materialization { index } = move self;
+        ns.nodes.at[index].parent = parent;
+        if ns.nodes.at[index].claimed { return target(WAIT, 0); }
+        ns.nodes.at[index].claimed = true;
+        return ns.nodes.at[index].step();
+    }
+    fn finish(own self, inout ns: Namespace, op: u32, real: u32) -> MaterializeStep can(Alloc) {
+        let Materialization { index } = move self;
+        let n = ns.nodes.at[index];
+        var s = n.step();
+        if op == ABORT { ns.nodes.at[index].claimed = false; return s; }
+        s.parent = ns.live(n.mount, n.parent);
+        if let Some(j) = ns.child(n.mount, s.parent, n.name.view()) { let _ = ns.children.remove(j); }
+        if op == DISCARD {
+            // Thread the work stack through doomed nodes. No recursion or
+            // allocation, even for a chain spanning the entire namespace.
+            ns.nodes.at[index].discard = true;
+            ns.nodes.at[index].parent = 0;
+            var head = n.vino;
+            while head != 0 {
+                let current = head;
+                let k = ns.find(n.mount, current) ?? break;
+                head = ns.nodes.at[k].parent;
+                var j = ns.child_pos(n.mount, current, Bytes { ptr: null_ptr::[u8](), len: 0 });
+                while j < ns.children.len() {
+                    let c = ns.children.at[j];
+                    if c.mount != n.mount || c.parent != current { break; }
+                    if let Some(x) = ns.find(n.mount, c.vino) {
+                        ns.nodes.at[x].discard = true;
+                        ns.nodes.at[x].parent = head;
+                        head = c.vino;
+                    }
+                    j += 1;
+                }
+            }
+            var kept = 0usize;
+            for j in 0usize..ns.children.len() {
+                let c = ns.children.at[j];
+                if c.mount == n.mount && c.parent >= VIRTUAL {
+                    if let Some(k) = ns.find(n.mount, c.parent) {
+                        if ns.nodes.at[k].discard { continue; }
+                    }
+                }
+                ns.children.at[kept] = c;
+                kept += 1;
+            }
+            ns.children.truncate(kept);
+            kept = 0;
+            for j in 0usize..ns.nodes.len() {
+                let row = ns.nodes.at[j];
+                if row.discard { row.name.release(); continue; }
+                ns.nodes.at[kept] = row;
+                kept += 1;
+            }
+            ns.nodes.truncate(kept);
+            return s;
+        }
+        let _ = ns.nodes.remove(index);
+        n.name.release();
+        if ns.links.len() >= MAX_PENDING_NODES { let _ = ns.links.remove(0); }
+        let at = ns.link_pos(n.mount, n.vino);
+        let _ = insert::[Redirect](inout ns.links, at, Redirect { mount: n.mount, vino: n.vino, real: real });
+        // The destination may already have children. Preserve name order
+        // and give the moved child precedence on a collision.
+        loop {
+            let j = ns.child_pos(n.mount, n.vino, Bytes { ptr: null_ptr::[u8](), len: 0 });
+            if j >= ns.children.len() { break; }
+            var c = ns.children.at[j];
+            if c.parent != n.vino || c.mount != n.mount { break; }
+            let _ = ns.children.remove(j);
+            c.parent = real;
+            if let Some(k) = ns.find(n.mount, c.vino) { ns.nodes.at[k].parent = real; }
+            if let Some(k) = ns.child(n.mount, real, c.name.view()) { let _ = ns.children.remove(k); }
+            let dest = ns.child_pos(n.mount, real, c.name.view());
+            let _ = insert::[Child](inout ns.children, dest, c);
+        }
+        s.real = real;
+        return s;
+    }
+}
+impl Namespace {
+    fn claim(inout self, m: u64, v: u32) -> MaterializeStep {
+        let real = self.live(m, v);
+        if real < VIRTUAL { return target(ALREADY, real); }
+        var cur = v;
+        for depth in 0usize..(MAX_PENDING_NODES + 1) {
+            let i = self.find(m, cur) ?? return target(GONE, 0);
+            let n = self.nodes.at[i];
+            if n.unlinked { return target(GONE, 0); }
+            let parent = self.live(m, n.parent);
+            if parent < VIRTUAL {
+                let tx = Materialization { index: i };
+                return (move tx).publish(inout self, parent);
+            }
+            cur = parent;
+        }
+        return target(GONE, 0);
+    }
+    fn next_step(inout self, m: u64, now: u64, expiry: u64, force: bool) -> MaterializeStep {
+        let pressure = self.nodes.len() >= MAX_PENDING_NODES * 3 / 4;
+        var best = self.nodes.len();
+        for i in 0usize..self.nodes.len() {
+            let n = self.nodes.at[i];
+            if n.mount != m || n.unlinked || n.claimed || self.live(m, n.parent) >= VIRTUAL { continue; }
+            if !force && !pressure && saturating_sub(now, n.created) < expiry { continue; }
+            if best == self.nodes.len() || n.created < self.nodes.at[best].created { best = i; }
+        }
+        if best == self.nodes.len() { return target(GONE, 0); }
+        let v = self.nodes.at[best].vino;
+        return self.claim(m, v);
+    }
+}
+pub fn begin(id: usize, m: u64, v: u32, next: bool, now: u64, expiry: u64, force: bool) -> MaterializeStep can(Alloc, LockLevel <= 1) {
+    if !next && v < VIRTUAL { return target(ALREADY, v); }
+    return access::[MaterializeStep](id, PENDING, true, |g| {
+            let p = state(g, false);
+            if p as usize == 0 { return target(GONE, 0); }
+            trust(RawPtr) {
+                if next { return (*p).next_step(m, now, expiry, force); }
+                return (*p).claim(m, v);
+            }
+        });
+}
+pub fn finish(id: usize, m: u64, v: u32, op: u32, real: u32) -> MaterializeStep can(Alloc, LockLevel <= 1) {
+    if op > DISCARD || (op == COMMIT && real >= VIRTUAL) { return target(GONE, 0); }
+    return access::[MaterializeStep](id, PENDING, true, |g| {
+            let p = state(g, false);
+            if p as usize == 0 { return target(GONE, 0); }
+            trust(RawPtr) {
+                let i = (*p).find(m, v) ?? return target(GONE, 0);
+                let tx = Materialization { index: i };
+                let s = (move tx).finish(inout *p, op, real);
+                set_count(id, NODES, (*p).nodes.len() as u64);
+                return s;
+            }
+        });
+}

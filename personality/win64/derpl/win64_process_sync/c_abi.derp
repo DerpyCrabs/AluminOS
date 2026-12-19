@@ -1,0 +1,775 @@
+import std.core.sync.{ SpinMutex };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import engine.{ Session, Serials };
+import model.{ WpsResult, fail };
+// No guest or scheduler callback runs under this lock. The address belongs
+// exclusively to STATE until reset moves the session out for destruction.
+
+struct Root { address: usize, ids: Serials }
+static STATE: SpinMutex[Root] = SpinMutex::[Root].new(Root { address: 0, ids: Serials { ..default } });
+
+fn locked(f: inout scoped fn(inout Session) -> WpsResult can(Alloc)) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return STATE.with::[WpsResult](|inout root| {
+            if root.address == 0 {
+                let ptr = alloc_typed::[Session](1usize);
+                if ptr_is_null(ptr as *mut u8) { return fail(8); }
+                var fresh = Session.new();
+                fresh.resume_ids(root.ids);
+                trust(RawPtr) { *ptr = move fresh; }
+                root.address = ptr as usize;
+            }
+            let p = trust(RawPtr) { root.address as *mut Session };
+            return trust(RawPtr) { f(inout *p) };
+        });
+}
+
+@export("C")
+pub fn wps_reset() can(Alloc, LockLevel <= 1) {
+    STATE.with::[()](|inout root| {
+            if root.address == 0 { return; }
+            let p = trust(RawPtr) { root.address as *mut Session };
+            let table = trust(RawPtr) { move *p };
+            root.ids = table.counters();
+            root.address = 0;
+            free_typed::[Session](p);
+            (move table).dispose();
+        });
+}
+
+// Runtime processes use the kernel handle ranges. Other processes use local slots starting at 0x100.
+@export("C")
+pub fn wps_process_create(pid: u32, parent: u32, runtime: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.process_create(pid, parent, runtime); });
+}
+
+@export("C")
+pub fn wps_open_process(pid: u32, target: u32, mask: u32, flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.open_process(pid, target, mask, flags); });
+}
+
+// The caller owns the external object. Close returns its key, class and a final reference flag.
+@export("C")
+pub fn wps_handle_insert(pid: u32, key: u64, class: u32, access: u32, flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.handle_insert(pid, key, class, access, flags); });
+}
+
+@export("C")
+pub fn wps_handle_info(pid: u32, h: u64, tid: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.handle_info(pid, h, tid); });
+}
+
+@export("C")
+pub fn wps_handle_flags(pid: u32, h: u64, mask: u32, flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.handle_flags(pid, h, mask, flags); });
+}
+
+@export("C")
+pub fn wps_duplicate(pid: u32, h: u64, dst: u32, tid: u64, mask: u32, inherit: bool,
+    options: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.duplicate(pid, h, dst, tid, mask, inherit, options); });
+}
+
+@export("C")
+pub fn wps_inherit(parent: u32, child: u32, filtered: bool, list: Slice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.inherit(parent, child, filtered, list); });
+}
+
+@export("C")
+pub fn wps_close(pid: u32, h: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.close(pid, h); });
+}
+
+@export("C")
+pub fn wps_sync_create(pid: u32, kind: u32, tid: u64, initial: u32, maximum: u32, manual: bool, mask: u32,
+    flags: u32, name: Slice[u8], open: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.sync_create(pid, kind, tid, initial, maximum, manual, mask, flags, name, open); });
+}
+
+@export("C")
+pub fn wps_sync_state(pid: u32, h: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.sync_state(pid, h); });
+}
+
+// Drain after releasing the session lock. A flag of two selects a worker slot, otherwise value is a TID.
+@export("C")
+pub fn wps_take_wake() -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.take_wake(); });
+}
+
+// A pending wait returns 258 and a nonzero ticket. A zero ticket means the timeout is final.
+@export("C")
+pub fn wps_wait(pid: u32, tid: u64, handles: Slice[u64], all: bool, ms: u32, now: u64) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.wait(pid, tid, handles, all, ms, now); });
+}
+
+// Pass the original ticket. A committed grant wins over concurrent timeout or cancellation.
+@export("C")
+pub fn wps_finish_wait(pid: u32, tid: u64, ticket: u64, now: u64, cancel: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.finish_wait(pid, tid, ticket, now, cancel); });
+}
+
+@export("C")
+pub fn wps_event(pid: u32, h: u64, action: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.event(pid, h, action); });
+}
+
+@export("C")
+pub fn wps_release_mutex(pid: u32, h: u64, tid: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.release_mutex(pid, h, tid); });
+}
+
+@export("C")
+pub fn wps_release_semaphore(pid: u32, h: u64, n: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.release_semaphore(pid, h, n); });
+}
+
+@export("C")
+pub fn wps_srw_acquire(pid: u32, tid: u64, va: u64, exclusive: bool, block: bool,
+    recursive: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.srw_acquire(pid, tid, va, exclusive, block, recursive); });
+}
+
+@export("C")
+pub fn wps_srw_release(pid: u32, tid: u64, va: u64, exclusive: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.srw_release(pid, tid, va, exclusive); });
+}
+
+@export("C")
+pub fn wps_cv_sleep(pid: u32, tid: u64, va: u64, lock: u64, exclusive: bool, ms: u32,
+    now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.cv_sleep(pid, tid, va, lock, exclusive, ms, now); });
+}
+
+@export("C")
+pub fn wps_address_wait(pid: u32, tid: u64, va: u64, size: u32, actual: u64, expected: u64, ms: u32,
+    now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.address_wait(pid, tid, va, size, actual, expected, ms, now); });
+}
+
+// Queue kinds two, three and four select condition variables, addresses and initialization words.
+@export("C")
+pub fn wps_wake(pid: u32, kind: u32, va: u64, all: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.wake(pid, kind, va, all); });
+}
+
+@export("C")
+pub fn wps_once_begin(pid: u32, tid: u64, va: u64, raw: u64, flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.once_begin(pid, tid, va, raw, flags); });
+}
+
+@export("C")
+pub fn wps_once_complete(pid: u32, va: u64, raw: u64, flags: u32, ctx: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.once_complete(pid, va, raw, flags, ctx); });
+}
+
+@export("C")
+pub fn wps_thread_create(pid: u32, creator: u32, tid: u64, entry: u64, suspended: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_create(pid, creator, tid, entry, suspended); });
+}
+
+@export("C")
+pub fn wps_open_thread(pid: u32, tid: u64, mask: u32, inherit: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.open_thread(pid, tid, mask, inherit); });
+}
+
+@export("C")
+pub fn wps_exit_code(pid: u32, h: u64, current: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.exit_code(pid, h, current); });
+}
+
+@export("C")
+pub fn wps_suspend(pid: u32, h: u64, current: u64, resume: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.suspend(pid, h, current, resume); });
+}
+
+@export("C")
+pub fn wps_thread_bind(tid: u64, teb: u64, low: u64, high: u64, rsp: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_bind(tid, teb, low, high, rsp); });
+}
+
+@export("C")
+pub fn wps_thread_snapshot(tid: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_snapshot(tid, out); });
+}
+
+@export("C")
+pub fn wps_thread_policy(pid: u32, h: u64, current: u64, priority: u32, mask: u64,
+    available: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_policy(pid, h, current, priority, mask, available); });
+}
+
+@export("C")
+pub fn wps_park(tid: u64, observed: u64, rsp: u64, enter: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.park(tid, observed, rsp, enter); });
+}
+
+@export("C")
+pub fn wps_live_threads(pid: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.live_threads(pid); });
+}
+
+@export("C")
+pub fn wps_worker_submit(creator: u32, pid: u32, home: u32, entry: u64, arg: u64, requested: u64, flags: u32,
+    main: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.worker_submit(creator, pid, home, entry, arg, requested, flags, main); });
+}
+
+@export("C")
+pub fn wps_worker_claim(home: u32, slot: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.worker_claim(home, slot, out); });
+}
+
+// Keep the registration ID until cancellation. The callback worker uses it to claim and finish each invocation.
+@export("C")
+pub fn wps_register_wait(pid: u32, h: u64, cb: u64, ctx: u64, ms: u32, flags: u32,
+    now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.register_wait(pid, h, cb, ctx, ms, flags, now); });
+}
+
+@export("C")
+pub fn wps_wait_callback(pid: u32, h: u64, tid: u64, now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.wait_callback(pid, h, tid, now); });
+}
+
+@export("C")
+pub fn wps_callback_done(pid: u32, h: u64, tid: u64, now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.callback_done(pid, h, tid, now); });
+}
+
+@export("C")
+pub fn wps_unregister_wait(pid: u32, h: u64, tid: u64, completion: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.unregister_wait(pid, h, tid, completion); });
+}
+
+@export("C")
+pub fn wps_thread_exit(tid: u64, code: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_exit(tid, code); });
+}
+
+@export("C")
+pub fn wps_process_exit(pid: u32, code: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.process_exit(pid, code); });
+}
+
+@export("C")
+pub fn wps_reap(pid: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.reap(pid); });
+}
+
+@export("C")
+pub fn wps_cq_create(pid: u32, h: u64, existing: u64, key: u64, concurrency: u32) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.cq_create(pid, h, existing, key, concurrency); });
+}
+
+@export("C")
+pub fn wps_cq_post(pid: u32, h: u64, n: u32, key: u64, over: u64, error: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.cq_post(pid, h, n, key, over, error); });
+}
+
+@export("C")
+pub fn wps_cq_get(pid: u32, h: u64, tid: u64, ms: u32, now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.cq_get(pid, h, tid, ms, now); });
+}
+
+@export("C")
+pub fn wps_io_modes(pid: u32, h: u64, modes: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_modes(pid, h, modes); });
+}
+
+// Write the returned pending status and zero byte count before submitting the ticket.
+@export("C")
+pub fn wps_io_begin(pid: u32, tid: u64, h: u64, over: u64, event: u64, writable: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.io_begin(pid, tid, h, over, event, writable); });
+}
+
+@export("C")
+pub fn wps_io_finish(pid: u32, ticket: u64, error: u32, n: u32, immediate: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.io_finish(pid, ticket, error, n, immediate); });
+}
+
+@export("C")
+pub fn wps_io_next(pid: u32, tid: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_next(pid, tid); });
+}
+
+// A claim pins both guest ranges. Write data, count and status in order, then call wps_io_publish.
+@export("C")
+pub fn wps_io_claim(pid: u32, ticket: u64, out: MutSlice[u8], addresses: MutSlice[u64]) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.io_claim(pid, ticket, out, addresses); });
+}
+
+// Only a successful guest write permits notification. Allocation failure leaves the ticket claimed.
+@export("C")
+pub fn wps_io_publish(pid: u32, ticket: u64, written: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_publish(pid, ticket, written); });
+}
+
+@export("C")
+pub fn wps_io_cancel(pid: u32, h: u64, tid: u64, over: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_cancel(pid, h, tid, over); });
+}
+
+@export("C")
+pub fn wps_address_recheck(pid: u32, tid: u64, ticket: u64, unchanged: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.address_recheck(pid, tid, ticket, unchanged); });
+}
+
+@export("C")
+pub fn wps_job_create(pid: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_create(pid); });
+}
+
+@export("C")
+pub fn wps_job_limits(pid: u32, h: u64, flags: u32, limit: u32, per: u64, total: u64) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.job_limits(pid, h, flags, limit, per, total); });
+}
+
+@export("C")
+pub fn wps_job_query(pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_query(pid, h, out); });
+}
+
+@export("C")
+pub fn wps_job_contains(pid: u32, h: u64, target: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_contains(pid, h, target); });
+}
+
+@export("C")
+pub fn wps_job_associate(pid: u32, h: u64, cq: u64, key: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_associate(pid, h, cq, key); });
+}
+
+@export("C")
+pub fn wps_job_join(owner: u32, pid: u32, inherit: bool, handles: Slice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_join(owner, pid, inherit, handles); });
+}
+
+@export("C")
+pub fn wps_job_members(pid: u32, h: u64, out: MutSlice[u32]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_members(pid, h, out); });
+}
+
+@export("C")
+pub fn wps_job_terminate(pid: u32, h: u64, code: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.job_terminate(pid, h, code); });
+}
+
+@export("C")
+pub fn wps_charge_reserve(pid: u32, kind: u32, key: u64, bytes: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.charge_reserve(pid, kind, key, bytes); });
+}
+
+@export("C")
+pub fn wps_charge_publish(pid: u32, ticket: u64, key: u64, commit: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.charge_publish(pid, ticket, key, commit); });
+}
+
+@export("C")
+pub fn wps_charge_release(pid: u32, kind: u32, key: u64, bytes: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.charge_release(pid, kind, key, bytes); });
+}
+
+@export("C")
+pub fn wps_pipe_create(pid: u32, name: Slice[u8], direction: u32, mode: u32, limit: u32, rx: u32, tx: u32,
+    flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_create(pid, name, direction, mode, limit, rx, tx, flags); });
+}
+
+@export("C")
+pub fn wps_pipe_open(pid: u32, name: Slice[u8], access: u32, flags: u32, probe: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_open(pid, name, access, flags, probe); });
+}
+
+@export("C")
+pub fn wps_pipe_connect(pid: u32, h: u64, disconnect: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_connect(pid, h, disconnect); });
+}
+
+@export("C")
+pub fn wps_pipe_mode(pid: u32, h: u64, mode: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_mode(pid, h, mode); });
+}
+
+@export("C")
+pub fn wps_pipe_info(pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_info(pid, h, out); });
+}
+
+@export("C")
+pub fn wps_pipe_read(pid: u32, h: u64, dst: MutSlice[u8], peek: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_read(pid, h, dst, peek); });
+}
+
+@export("C")
+pub fn wps_pipe_write(pid: u32, h: u64, src: Slice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_write(pid, h, src); });
+}
+
+// Operations one through four are read, write, connect and transact. Only write input is captured.
+@export("C")
+pub fn wps_pipe_submit(pid: u32, ticket: u64, op: u32, src: Slice[u8], dest: u64, n: u32) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.pipe_submit(pid, ticket, op, src, dest, n); });
+}
+
+@export("C")
+pub fn wps_parse_command(app: Slice[u8], cmd: Slice[u8], exe: MutSlice[u8],
+    line: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.parse_command(app, cmd, exe, line); });
+}
+
+@export("C")
+pub fn wps_process_target(pid: u32, h: u64, access: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.process_target(pid, h, access); });
+}
+
+@export("C")
+pub fn wps_duplicate_between(pid: u32, source: u64, h: u64, target: u64, tid: u64, mask: u32, inherit: bool,
+    options: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.duplicate_between(pid, source, h, target, tid, mask, inherit, options); });
+}
+
+@export("C")
+pub fn wps_terminate(pid: u32, h: u64, code: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.terminate(pid, h, code); });
+}
+
+@export("C")
+pub fn wps_standard(pid: u32, kind: u32, set: bool, h: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.standard(pid, kind, set, h); });
+}
+
+@export("C")
+pub fn wps_process_init(pid: u32, image: u64, peb: u64, token: u64, deny_children: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.process_init(pid, image, peb, token, deny_children); });
+}
+
+@export("C")
+pub fn wps_dpi(pid: u32, set: bool, value: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.dpi(pid, set, value); });
+}
+
+@export("C")
+pub fn wps_process_info(pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.process_info(pid, h, out); });
+}
+
+// Kinds one through five are image, command line, directory, environment and module path.
+@export("C")
+pub fn wps_metadata_set(pid: u32, kind: u32, key: Slice[u8], value: Slice[u8],
+    remove: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.metadata_set(pid, kind, key, value, remove); });
+}
+
+@export("C")
+pub fn wps_metadata_get(pid: u32, kind: u32, key: Slice[u8], out: MutSlice[u8]) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.metadata_get(pid, kind, key, out); });
+}
+
+@export("C")
+pub fn wps_snapshot(pid: u32, flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.snapshot(pid, flags); });
+}
+
+@export("C")
+pub fn wps_snapshot_next(pid: u32, h: u64, first: bool, out: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.snapshot_next(pid, h, first, out); });
+}
+
+@export("C")
+pub fn wps_enumerate(out: MutSlice[u32]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.enumerate(out); });
+}
+
+@export("C")
+pub fn wps_spawn(parent: u32, runtime: bool, inherit: bool, filtered: bool, list: Slice[u64],
+    jobs: Slice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.spawn(parent, runtime, inherit, filtered, list, jobs); });
+}
+
+@export("C")
+pub fn wps_cpu(pid: u32, index: u32, action: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.cpu(pid, index, action); });
+}
+
+@export("C")
+pub fn wps_va_allocate(pid: u32, base: u64, size: u64, end: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.va_allocate(pid, base, size, end); });
+}
+
+@export("C")
+pub fn wps_va_release(pid: u32, gen: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.va_release(pid, gen); });
+}
+
+@export("C")
+pub fn wps_barrier(completed: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.barrier(completed); });
+}
+
+@export("C")
+pub fn wps_section(pid: u32, name: Slice[u8], size: u64, base: u64, protect: u32, open: bool, access: u32,
+    flags: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.section(pid, name, size, base, protect, open, access, flags); });
+}
+
+@export("C")
+pub fn wps_section_query(pid: u32, h: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.section_query(pid, h); });
+}
+
+@export("C")
+pub fn wps_map_view(pid: u32, h: u64, offset: u64, length: u64, access: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.map_view(pid, h, offset, length, access); });
+}
+
+@export("C")
+pub fn wps_unmap(pid: u32, base: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.unmap(pid, base); });
+}
+
+@export("C")
+pub fn wps_file_open(pid: u32, path: Slice[u8], size: u64, access: u32, flags: u32,
+    ram: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.file_open(pid, path, size, access, flags, ram); });
+}
+
+@export("C")
+pub fn wps_file_position(pid: u32, h: u64, offset: u64, set: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.file_position(pid, h, offset, set); });
+}
+
+@export("C")
+pub fn wps_file_write(pid: u32, h: u64, offset: u64, src: Slice[u8], truncate: bool) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.file_write(pid, h, offset, src, truncate); });
+}
+
+@export("C")
+pub fn wps_file_read(pid: u32, h: u64, offset: u64, dst: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.file_read(pid, h, offset, dst); });
+}
+
+@export("C")
+pub fn wps_dirty_run(pid: u32, h: u64, dst: MutSlice[u8], remove: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.dirty_run(pid, h, dst, remove); });
+}
+
+@export("C")
+pub fn wps_image_begin(pid: u32, base: u64, restricted: bool, kind: u32, pin: u64, low: bool,
+    control_end: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_begin(pid, base, restricted, kind, pin, low, control_end); });
+}
+
+@export("C")
+pub fn wps_image_layout(pid: u32, ansi: u64, units: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_layout(pid, ansi, units); });
+}
+
+// Sections contain RVA, virtual size, file offset and raw size. Relocations are DIR64 RVAs.
+// Each IAT pair contains a slot RVA and a guest address from wps_image_bind.
+@export("C")
+pub fn wps_image_map(pid: u32, index: usize, preferred: u64, dynamic: bool, file: Slice[u8],
+    sections: Slice[u32], reloc: Slice[u32], iat: Slice[u64], dst: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_map(pid, index, preferred, dynamic, file, sections, reloc, iat, dst); });
+}
+
+@export("C")
+pub fn wps_image_tls(pid: u32, index: usize, slot: u64, template: Slice[u8], zero: u64,
+    dst: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_tls(pid, index, slot, template, zero, dst); });
+}
+
+@export("C")
+pub fn wps_image_return(pid: u32, index: usize, rip: u64, rax: u64,
+    out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_return(pid, index, rip, rax, out); });
+}
+
+@export("C")
+pub fn wps_image_add(pid: u32, name: Slice[u8], dll: bool, size: u64, tls: u64, entry: u64,
+    headers: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_add(pid, name, dll, size, tls, entry, headers); });
+}
+
+@export("C")
+pub fn wps_image_protect(pid: u32, index: usize, start: u64, n: u64, mode: u32) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.image_protect(pid, index, start, n, mode); });
+}
+
+@export("C")
+pub fn wps_image_define(pid: u32, index: usize, name: Slice[u8], ordinal: u32, rva: u64,
+    forward: Slice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_define(pid, index, name, ordinal, rva, forward); });
+}
+
+@export("C")
+pub fn wps_image_bind(pid: u32, from: usize, dll: Slice[u8], name: Slice[u8],
+    ordinal: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_bind(pid, from, dll, name, ordinal); });
+}
+
+@export("C")
+pub fn wps_image_callback(pid: u32, index: usize, rva: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_callback(pid, index, rva); });
+}
+
+@export("C")
+pub fn wps_image_decode(pid: u32, rip: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_decode(pid, rip); });
+}
+
+// The register slice holds RSP, GS, RCX, RDX and R8. Extra distinguishes main, TLS callback and DLL entry.
+@export("C")
+pub fn wps_image_next(pid: u32, index: usize, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_next(pid, index, out); });
+}
+
+// The image is already mapped at its assigned offsets. Page values zero, one, three and five mean absent, read, data and code.
+@export("C")
+pub fn wps_image_emit(pid: u32, tid: u64, cmd: Slice[u8], wide: Slice[u16], dst: MutSlice[u8],
+    pages: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_emit(pid, tid, cmd, wide, dst, pages); });
+}
+
+// Flags request exit, last error update or a counter write for values one, two or three.
+@export("C")
+pub fn wps_image_invoke(pid: u32, rip: u64, tid: u64, arg: u64, now: u64, last: u32,
+    writable: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_invoke(pid, rip, tid, arg, now, last, writable); });
+}
+
+// Pass the live initialization word so ownership and waiter admission change together.
+@export("C")
+pub fn wps_once_update(pid: u32, tid: u64, va: u64, word: MutSlice[u64], flags: u32, complete: bool,
+    ctx: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.once_update(pid, tid, va, word, flags, complete, ctx); });
+}
+
+@export("C")
+pub fn wps_timer_create(pid: u32, manual: bool, flags: u32, name: Slice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.timer_create(pid, manual, flags, name); });
+}
+
+@export("C")
+pub fn wps_timer_set(pid: u32, h: u64, tid: u64, raw: i64, now: u64, filetime: u64, period: u32, routine: u64,
+    arg: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.timer_set(pid, h, tid, raw, now, filetime, period, routine, arg); });
+}
+
+@export("C")
+pub fn wps_timers_due(now: u64, filetime: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.timers_due(now, filetime); });
+}
+
+@export("C")
+pub fn wps_timer_apc(pid: u32, tid: u64, teb: u64, args: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.timer_apc(pid, tid, teb, args); });
+}
+
+// Kinds one through three select work, timers and waits. A generation identifies each arm.
+@export("C")
+pub fn wps_pool_create(pid: u32, kind: u32, cb: u64, ctx: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool_create(pid, kind, cb, ctx); });
+}
+
+@export("C")
+pub fn wps_pool_submit(pid: u32, h: u64, handle: u64, due: u64, period: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool_submit(pid, h, handle, due, period); });
+}
+
+@export("C")
+pub fn wps_pool_claim(pid: u32, h: u64, tid: u64, gen: u64, now: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool_claim(pid, h, tid, gen, now); });
+}
+
+@export("C")
+pub fn wps_pool_finish(pid: u32, h: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.pool_finish(pid, h); });
+}
+
+@export("C")
+pub fn wps_timer_state(pid: u32, h: u64, cancel: bool, close: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.timer_state(pid, h, cancel, close); });
+}
+
+@export("C")
+pub fn wps_io_status(pid: u32, h: u64, over: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_status(pid, h, over); });
+}
+
+@export("C")
+pub fn wps_io_pinned(pid: u32, base: u64, size: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_pinned(pid, base, size); });
+}
+
+@export("C")
+pub fn wps_io_retire(pid: u32, tid: u64) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.io_retire(pid, tid); });
+}
+
+@export("C")
+pub fn wps_worker_abort(creator: u32, h: u64, tid: u64, code: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.worker_abort(creator, h, tid, code); });
+}
+
+@export("C")
+pub fn wps_worker_drain(home: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.worker_drain(home); });
+}
+
+@export("C")
+pub fn wps_nt_query(pid: u32, h: u64, class: u32, mask: u64, out: MutSlice[u64]) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.nt_query(pid, h, class, mask, out); });
+}
+
+@export("C")
+pub fn wps_handle_activity(pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.handle_activity(pid, h, out); });
+}
+
+@export("C")
+pub fn wps_association(pid: u32, h: u64, forget: bool) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.association(pid, h, forget); });
+}
+
+@export("C")
+pub fn wps_cq_batch(pid: u32, h: u64, out: MutSlice[u64]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.cq_batch(pid, h, out); });
+}
+
+@export("C")
+pub fn wps_thread_context(pid: u32, h: u64, tid: u64, current_rsp: u64, flags: u32,
+    out: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.thread_context(pid, h, tid, current_rsp, flags, out); });
+}
+
+@export("C")
+pub fn wps_image_path(pid: u32, h: u64, module: u64, native: bool, leaf: bool,
+    out: MutSlice[u8]) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.image_path(pid, h, module, native, leaf, out); });
+}
+
+@export("C")
+pub fn wps_process_state(pid: u32) -> WpsResult can(Alloc, LockLevel <= 1) {
+    return locked(|inout s| { return s.process_state(pid); });
+}
+
+@export("C")
+pub fn wps_signal_wait(pid: u32, tid: u64, h: u64, target: u64, ms: u32, now: u64) -> WpsResult can(Alloc,
+    LockLevel <= 1) {
+    return locked(|inout s| { return s.signal_wait(pid, tid, h, target, ms, now); });
+}

@@ -67,6 +67,29 @@ fn exported_constants_match_win32_abi() can(Panic) {
 
 @test
 @max_stack(4096)
+fn first_use_and_recycling_across_slab_boundaries() can(LockLevel <= 1, Panic) {
+    let manager = wscm_open_manager();
+    assert_eq(manager, WSCM_HANDLE_BASE);
+    for i in 1usize..WSCM_MAX_HANDLES {
+        assert_eq(wscm_open_manager(), manager + (i as u64));
+    }
+    assert_eq(wscm_open_manager(), 0u64);
+    assert_eq(wscm_close_handle(manager + 31u64), 0u32);
+    assert_eq(wscm_close_handle(manager + 32u64), 0u32);
+    assert_eq(wscm_close_handle(manager + 127u64), 0u32);
+    for i in 0usize..3usize {
+        var service = 0u64;
+        assert_eq(wscm_open_service(manager, WSCM_STEAM_SERVICE_ID, inout service), 0u32);
+        assert_eq(service, manager + 128u64 + (i as u64));
+        assert_eq(wscm_service_id(service), WSCM_STEAM_SERVICE_ID);
+    }
+    assert_eq(wscm_open_manager(), 0u64);
+    assert_eq(wscm_close_handle(manager + 32u64), WSCM_ERR_INVALID_HANDLE);
+    wscm_reset();
+}
+
+@test
+@max_stack(4096)
 fn typed_handles_and_independent_lifetimes() can(LockLevel <= 1, Panic) {
     wscm_reset();
     let m = wscm_open_manager();

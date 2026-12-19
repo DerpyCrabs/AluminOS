@@ -1,0 +1,89 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq };
+import der.{ span, bytes };
+import digest.{ Digest, SHA256, SHA384, SHA512, size, hash };
+import math.{ read, cmp, encode, mont };
+
+static PREFIX: [u8; 19] = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32];
+fn pkcs(encoded: Slice[u8], id: u32, digest: Slice[u8]) -> bool {
+    var prefix = PREFIX;
+    prefix[1] = (17usize + digest.len()) as u8;
+    prefix[14] = (id - SHA256 + 1) as u8;
+    prefix[18] = digest.len() as u8;
+    let sep = encoded.len() - digest.len() - 20;
+    if encoded[0] != 0 || encoded[1] != 1 || encoded[sep] != 0 { return false; }
+    for i in 2usize..sep { if encoded[i] != 255 { return false; } }
+    return slice_eq(encoded[sep + 1..sep + 20], prefix[..]) && slice_eq(encoded[sep + 20..], digest);
+}
+fn pss(em: MutSlice[u8], unused: u32, id: u32, digest: Slice[u8]) -> bool {
+    let n = digest.len();
+    let end = em.len() - 1;
+    let len = end - n;
+    let mask = (255u32 >> unused) as u8;
+    if em[end] != 188 || (em[0] & ~mask) != 0 { return false; }
+    var pos = 0usize;
+    while pos < len {
+        var d = Digest.new(id);
+        d.update(em[len..end]);
+        let counter: [u8; 4] = [0, 0, 0, (pos / n) as u8];
+        d.update(counter[..]);
+        let block = d.finish();
+        for j in 0usize..n { if pos < len { em[pos] ^= block[j]; pos += 1; } }
+    }
+    em[0] &= mask;
+    for i in 0usize..(len - n - 1) { if em[i] != 0 { return false; } }
+    if em[len - n - 1] != 1 { return false; }
+    var d = Digest.new(id);
+    let zero = [0u8; 8];
+    d.update(zero[..]); d.update(digest); d.update(em[len - n..len]);
+    return slice_eq(d.finish()[..n], em[len..end]);
+}
+fn limbs(k: usize) -> Result[Vec[u32], u32] can(Alloc) {
+    return Ok(try Vec::[u32].filled(k, 0) else |e| return Err(260u32));
+}
+pub fn rsa_verify(key: Slice[u8], signature: Slice[u8], msg: Slice[u8], id: u32, use_pss: bool) -> Result[(), u32] can(Alloc) {
+    var seq = try span(key).single(key, 48);
+    let modulus = try seq.uint(key);
+    let exponent = try seq.uint(key);
+    let n = modulus.len();
+    ensure(seq.done() && n >= 256 && n <= 1024 && exponent.len() <= 5 && signature.len() == n, 260u32);
+    ensure((key[modulus.end - 1] & 1) != 0 && (n > 256 || key[modulus.start] >= 128), 260u32);
+    var e = 0u64;
+    for i in exponent.start..exponent.end { e = e * 256 + key[i] as u64; }
+    ensure(e >= 3 && e <= 0x1ffffffff && (e & 1) != 0, 260u32);
+    let k = (n + 3) / 4;
+    var m = try limbs(k); defer (move m).dispose();
+    var base = try limbs(k); defer (move base).dispose();
+    var y = try limbs(k); defer (move y).dispose();
+    var tmp = try limbs(k); defer (move tmp).dispose();
+    read(bytes(key, modulus), m.as_mut_slice());
+    read(signature, base.as_mut_slice());
+    ensure(cmp(base.as_slice(), m.as_slice()) < 0, 260u32);
+    encode(base.as_mut_slice(), m.as_slice());
+    y.as_mut_slice()[0] = 1;
+    while e != 0 {
+        if (e & 1) != 0 {
+            mont(y.as_slice(), base.as_slice(), m.as_slice(), tmp.as_mut_slice());
+            for i in 0usize..k { y.as_mut_slice()[i] = tmp.as_slice()[i]; }
+        }
+        e = e >> 1;
+        if e != 0 {
+            mont(base.as_slice(), base.as_slice(), m.as_slice(), tmp.as_mut_slice());
+            for i in 0usize..k { base.as_mut_slice()[i] = tmp.as_slice()[i]; }
+        }
+    }
+    var encoded = try Vec::[u8].filled(n, 0) else |err| return Err(260u32);
+    defer (move encoded).dispose();
+    for i in 0usize..n {
+        encoded.as_mut_slice()[n - 1 - i] = ((y.as_slice()[i / 4] >> ((i % 4 * 8) as u32)) & 255) as u8;
+    }
+    let d = hash(id, msg);
+    if use_pss {
+        var unused = 1u32;
+        while unused < 8 && (key[modulus.start] as u32 >> (8u32 - unused)) == 0 { unused += 1; }
+        if unused == 8 {
+            ensure(encoded.as_slice()[0] == 0 && pss(encoded.as_mut_slice()[1..], 0, id, d[..size(id)]), 260u32);
+        } else { ensure(pss(encoded.as_mut_slice(), unused, id, d[..size(id)]), 260u32); }
+    } else { ensure(pkcs(encoded.as_slice(), id, d[..size(id)]), 260u32); }
+    return Ok(());
+}

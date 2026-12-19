@@ -1,0 +1,275 @@
+import mixer.{ Book, Stream, N, CAP, PULSE, PAUSED, resume, reset, volume, stride, state, written, played, queued, push };
+
+// Native protocol v13, inline memblocks. Peer credentials are checked at accept.
+const CONTROL: u32 = 0xffffffff;
+const AUTH: u32 = 8;
+const NAME: u32 = 9;
+const CREATE: u32 = 3;
+const DELETE: u32 = 4;
+const DRAIN: u32 = 12;
+const LATENCY: u32 = 14;
+const SERVER: u32 = 20;
+const SINK: u32 = 21;
+const SINKS: u32 = 22;
+const VOLUME: u32 = 37;
+const CORK: u32 = 41;
+const FLUSH: u32 = 42;
+const REQUEST: u32 = 61;
+
+fn be(b: Slice[u8], pos: usize) -> u32 {
+    return (b[pos] as u32 << 24) | (b[pos + 1] as u32 << 16) | (b[pos + 2] as u32 << 8) | b[pos + 3] as u32;
+}
+@export("C")
+pub fn laud_pulse_size(b: Slice[u8]) -> i32 {
+    if b.len() < 20 { return 0; }
+    let size = be(b, 0);
+    if size == 0 || size > 16777216 || be(b, 8) != 0 || be(b, 12) != 0 || be(b, 16) != 0 { return -71; }
+    return size as i32 + 20;
+}
+
+@view
+struct Tags { b: Slice[u8], pos: usize, bad: bool }
+impl Tags {
+    fn byte(inout self) -> u8 {
+        if self.pos >= self.b.len() { self.bad = true; return 0; }
+        self.pos += 1;
+        return self.b[self.pos - 1];
+    }
+    fn expect(inout self, tag: u8) { if self.byte() != tag { self.bad = true; } }
+    fn raw(inout self) -> u32 {
+        if self.b.len() - self.pos < 4 { self.bad = true; return 0; }
+        self.pos += 4; return be(self.b, self.pos - 4);
+    }
+    fn number(inout self) -> u32 { self.expect(76); return self.raw(); }
+    fn flag(inout self) -> bool {
+        let v = self.byte();
+        if v != 48 && v != 49 { self.bad = true; }
+        return v == 49;
+    }
+    fn string(inout self) -> bool {
+        let tag = self.byte();
+        if tag == 78 { return false; }
+        if tag != 116 { self.bad = true; return false; }
+        while self.byte() != 0 {}
+        return true;
+    }
+    fn blob(inout self, n: u32) {
+        self.expect(120);
+        if self.raw() != n || n as usize > self.b.len() - self.pos { self.bad = true; return; }
+        self.pos += n as usize;
+    }
+    fn props(inout self) {
+        self.expect(80);
+        while !self.bad && self.string() {
+            let n = self.number();
+            self.blob(n);
+        }
+    }
+    fn gains(inout self) -> [u32; 2] {
+        self.expect(118);
+        let channels = self.byte();
+        if channels != 1 && channels != 2 { self.bad = true; }
+        let a = linear_gain(self.raw());
+        let b = if channels == 2 { linear_gain(self.raw()) } else { a };
+        return [a, b];
+    }
+    fn done(self) -> bool { return !self.bad && self.pos == self.b.len(); }
+}
+fn linear_gain(raw: u32) -> u32 {
+    let v = min(raw, 262144u32) as u64;
+    return (v * v * v >> 32) as u32;
+}
+@view
+struct Reply { dst: MutSlice[u8], pos: usize }
+impl Reply {
+    fn byte(inout self, v: u8) { self.dst[self.pos] = v; self.pos += 1; }
+    fn raw(inout self, v: u32) {
+        self.byte((v >> 24) as u8); self.byte((v >> 16) as u8); self.byte((v >> 8) as u8); self.byte(v as u8);
+    }
+    fn number(inout self, v: u32) { self.byte(76); self.raw(v); }
+    fn wide(inout self, tag: u8, v: u64) { self.byte(tag); self.raw((v >> 32) as u32); self.raw(v as u32); }
+    fn string(inout self, v: Slice[u8]) {
+        self.byte(116);
+        for j in 0usize..v.len() { self.byte(v[j]); }
+        self.byte(0);
+    }
+    fn spec(inout self, fmt: u8, channels: u8, rate: u32) {
+        self.byte(97); self.byte(fmt); self.byte(channels); self.raw(rate);
+    }
+    fn map(inout self, channels: u8) {
+        self.byte(109); self.byte(channels);
+        if channels == 2 { self.byte(1); self.byte(2); } else { self.byte(0); }
+    }
+    fn begin(inout self, cmd: u32, tag: u32) {
+        self.pos = 4;
+        self.raw(CONTROL); self.raw(0); self.raw(0); self.raw(0);
+        self.number(cmd); self.number(tag);
+    }
+    fn finish(inout self) -> i32 {
+        let n = self.pos;
+        self.pos = 0;
+        self.raw((n - 20) as u32);
+        return n as i32;
+    }
+    fn error(inout self, tag: u32, code: u32) -> i32 {
+        self.begin(0, tag); self.number(code); return self.finish();
+    }
+    fn server(inout self) {
+        self.string("AluminOS"); self.string("13"); self.string("root"); self.string("localhost");
+        self.spec(3, 2, 48000); self.string("default"); self.byte(78); self.number(1);
+    }
+    fn sink(inout self) {
+        self.number(0); self.string("default"); self.string("AluminOS");
+        self.spec(3, 2, 48000); self.map(2); self.number(CONTROL);
+        self.byte(118); self.byte(2); self.raw(65536); self.raw(65536); self.byte(48);
+        self.number(CONTROL); self.byte(78); self.wide(85, 0); self.string("AluminOS"); self.number(0);
+        self.byte(80); self.byte(78); self.wide(85, 0);
+    }
+}
+fn create(inout book: Book, id: u32, tag: u32, inout t: Tags, inout r: Reply) -> i32 {
+    t.expect(97);
+    let fmt = t.byte();
+    let channels = t.byte();
+    let rate = t.raw();
+    t.expect(109); t.expect(channels);
+    if channels == 2 { t.expect(1); t.expect(2); } else { t.expect(0); }
+    let sink = t.number();
+    let named = t.string();
+    let limit = t.number();
+    let cork = t.flag();
+    let target = t.number();
+    let prebuf = t.number();
+    let minimum = t.number();
+    let sync_id = t.number();
+    let gain = t.gains();
+    for j in 0usize..7usize { let option = t.flag(); }
+    let muted = t.flag();
+    let latency = t.flag();
+    t.props();
+    if !t.done() || (channels != 1 && channels != 2) || (rate != 44100 && rate != 48000) ||
+    (fmt != 3 && fmt != 5 && fmt != 7) || (sink != CONTROL && (sink != 0 || named)) { return r.error(tag, 3); }
+    let i = book.add(PULSE, id);
+    if i == N { return r.error(tag, 12); }
+    var s = book.slots[i];
+    s.fmt = if fmt == 3 { 2u32 } else if fmt == 5 { 14u32 } else { 10u32 };
+    s.channels = channels as u32; s.rate = rate;
+    let step = stride(s);
+    let max_frames = max(1u32, min(CAP, limit / step));
+    s.capacity = max(1u32, min(max_frames, target / step));
+    s.period = max(1u32, min(s.capacity / 4, minimum / step));
+    s.credit = s.capacity * step;
+    book.slots[i] = s;
+    reset(i, PAUSED, rate);
+    if muted { volume(i, 0, 0); } else { volume(i, gain[0], gain[1]); }
+    resume(i, cork);
+    r.number(s.id); r.number(s.id); r.number(s.credit);
+    r.number(max_frames * step); r.number(s.credit); r.number(min(prebuf / step, s.capacity) * step); r.number(s.period * step);
+    r.spec(fmt, channels, rate); r.map(channels); r.number(0); r.string("default"); r.byte(48); r.wide(85, 0);
+    return r.finish();
+}
+fn memblock(inout book: Book, id: u32, channel: u32, data: Slice[u8]) -> i32 {
+    let i = book.index(channel);
+    if i == N || book.slots[i].owner != id { return -9; }
+    let s = book.slots[i];
+    let step = stride(s);
+    if data.len() % step as usize != 0 { return -22; }
+    let frames = data.len() as u32 / step;
+    if frames > s.capacity - queued(i) { return -11; }
+    if push(i, s, data, frames) != frames { return -11; }
+    book.slots[i].credit = saturating_sub(s.credit, data.len() as u32);
+    return 0;
+}
+pub fn packet(inout book: Book, client: usize, b: Slice[u8], out: MutSlice[u8], now_us: u64) -> i32 {
+    let size = laud_pulse_size(b);
+    if size < 0 { return size; }
+    if size == 0 || size as usize > b.len() { return -11; }
+    if size as usize != b.len() { return -71; }
+    let id = book.slots[client].id;
+    let channel = be(b, 4);
+    if channel != CONTROL {
+        if !book.slots[client].auth { return -13; }
+        return memblock(inout book, id, channel, b[20..]);
+    }
+    if out.len() < 128 { return -28; }
+    var t = Tags { b: b, pos: 20, bad: false };
+    let cmd = t.number();
+    let tag = t.number();
+    if t.bad { return -71; }
+    var r = Reply { dst: out[..], pos: 0 };
+    r.begin(2, tag);
+    if cmd == AUTH {
+        let version = t.number() & 0xffff;
+        t.blob(256);
+        if !t.done() || version < 13 { return r.error(tag, 17); }
+        book.slots[client].auth = true;
+        r.number(13);
+    } else if !book.slots[client].auth { return r.error(tag, 1); }
+    else if cmd == NAME { t.props(); r.number(id); }
+    else if cmd == SERVER { r.server(); }
+    else if cmd == SINK || cmd == SINKS {
+        if cmd == SINK {
+            let index = t.number();
+            let named = t.string();
+            if index != CONTROL && index != 0 { return r.error(tag, 5); }
+        }
+        r.sink();
+    } else if cmd == 10 { let named = t.string(); r.number(0); }
+    else if cmd == 35 { let mask = t.number(); }
+    else if cmd == CREATE { return create(inout book, id, tag, inout t, inout r); }
+    else {
+        let i = book.index(t.number());
+        if i == N || book.slots[i].owner != id { return r.error(tag, 5); }
+        let s = book.slots[i];
+        if cmd == CORK {
+            let cork = t.flag();
+            if t.done() { resume(i, cork); }
+        } else if cmd == VOLUME {
+            let gain = t.gains();
+            if t.done() { volume(i, gain[0], gain[1]); }
+        } else if cmd == LATENCY {
+            t.expect(84);
+            let sec = t.raw();
+            let us = t.raw();
+            let step = stride(s) as u64;
+            let a = written(i) * step;
+            let z = played(i) * step;
+            r.wide(85, 0); r.wide(85, 0);
+            r.byte(if state(i) != PAUSED && a > z { 49u8 } else { 48u8 });
+            r.byte(84); r.raw(sec); r.raw(us);
+            r.byte(84); r.raw((now_us / 1000000) as u32); r.raw((now_us % 1000000) as u32);
+            r.wide(114, a); r.wide(114, z); r.wide(82, 0); r.wide(82, z);
+        } else if !t.done() { return r.error(tag, 3); }
+        else if cmd == FLUSH {
+            let cork = state(i) == PAUSED;
+            reset(i, PAUSED, s.rate); resume(i, cork);
+        } else if cmd == DELETE { book.remove(i); }
+        else if cmd == DRAIN {
+            if s.pending { return r.error(tag, 15); }
+            if queued(i) != 0 { book.slots[i].pending = true; book.slots[i].drain = tag; return 0; }
+        } else if cmd == 43 { resume(i, false); }
+        else { return r.error(tag, 19); }
+    }
+    if !t.done() { return r.error(tag, 3); }
+    return r.finish();
+}
+pub fn event(inout book: Book, id: u32, out: MutSlice[u8]) -> i32 {
+    if out.len() < 40 { return -28; }
+    var r = Reply { dst: out[..], pos: 0 };
+    for i in 0usize..N {
+        let s = book.slots[i];
+        if s.owner != id { continue; }
+        let n = queued(i);
+        if s.pending {
+            if n != 0 { continue; }
+            book.slots[i].pending = false;
+            r.begin(2, s.drain); return r.finish();
+        }
+        let missing = saturating_sub((s.capacity - n) * stride(s), s.credit);
+        if missing >= s.period * stride(s) {
+            book.slots[i].credit += missing;
+            r.begin(REQUEST, CONTROL); r.number(s.id); r.number(missing);
+            return r.finish();
+        }
+    }
+    return 0;
+}

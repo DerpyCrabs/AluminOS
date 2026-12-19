@@ -1,0 +1,7 @@
+import handles.{ Entry };
+import aes.{ Secret };
+// DL3102
+fn duplicate(own key: Entry[Secret], consume: fn(own Entry[Secret])) {
+    consume(move key);
+    consume(move key);
+}

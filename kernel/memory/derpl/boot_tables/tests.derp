@@ -1,0 +1,489 @@
+import c_abi.{ bt_physical_range, bt_hhdm_ram_mapping, bt_prepare, bt_take, bt_handoff, bt_retain_manifest, bt_stats, bt_worst_case_tables,
+    bt_worst_case_tables_for_mapping, bt_low_watermark, bt_chunk_pages, bt_recoverable, bt_buffer_capacity, bt_swap_buffer, bt_valid_extent,
+    bt_attach_extent, bt_allocate_table_id, bt_adopt_prefix, bt_lookup, bt_extension_allowed, bt_extension_allowed_bounded,
+    bt_retained_extension, bt_owned_remap_allowed_bounded, bt_publication_offset, bt_publish_bounded, bt_change_bounded, bt_change_value };
+import types.{ BtSpan, BtImage, BtRegion, BtWindow, BtExtent, BtWrite, BtMapping, BtManifestRegion, OK, TAKEN, IMAGE_RANGE, STORAGE, CAPACITY, ALLOCATION,
+    MISMATCH, DESCRIPTOR, GEOMETRY, BOUND, COVERAGE, DEVICE_ALIAS, WC_ALIAS, DMA_BOOT_ONLY, FRAMEBUFFER, KIND, EXCLUDED, OVERLAP, SHARED,
+    SYMBOLS, WINDOW, CACHE_ALIAS, EXEC_ALIAS, WRITE_ALIAS, NORMAL, DEVICE, DEVICE_WC, DMA_WC, BOOT_FB, RO, RW, RX,
+    USABLE, BOOTLOADER, IMAGE, FIRMWARE, FIRMWARE_SHARED, RESERVED };
+import store.{ BtRecord, empty_record, prepare_chunk, detach, reattach, cancel_chunk };
+import growth.{ arena, next_total, allocate_table_id };
+import manifest.{ validate_manifest };
+
+const DIRECT: u64 = 0xffff800000000000u64;
+const LINK: u64 = 0xffffffff80000000u64;
+
+fn image() -> BtImage {
+    return BtImage { physical: 0x4000, virtual_start: LINK, virtual_end: LINK + 16384u64 };
+}
+
+fn section_bounds() -> [u64; 5] {
+    return [LINK, LINK + 4096u64, LINK + 8192u64, LINK + 12288u64, LINK + 16384u64];
+}
+
+fn region(start: u64, length: u64, kind: u32) -> BtRegion {
+    return BtRegion { start: start, length: length, kind: kind };
+}
+
+fn range(start: u64, end: u64) -> BtSpan { return BtSpan { start: start, end: end }; }
+
+fn mapping(va: u64, pa: u64, pages: u64, kind: u32) -> BtMapping {
+    return BtMapping { virtual_start: va, physical_start: pa, pages: pages, kind: kind, permissions: RW };
+}
+
+fn entry(m: BtMapping) -> BtManifestRegion { return BtManifestRegion { mapping: m, ..default }; }
+
+fn extent(id: usize, n: usize, pa: u64, va: u64) -> BtExtent {
+    return BtExtent { id_start: id, pages: n, physical_start: pa, virtual_start: va };
+}
+
+fn write(id: usize, pa: u64, slot: usize) -> BtWrite {
+    return BtWrite { table: id, table_address: pa, slot: slot, expected: 0, observed: 0, value: 0x3003 };
+}
+
+@test
+fn translation_and_direct_ranges() can(Panic) {
+    let i = image();
+    assert_eq(bt_physical_range(i, range(LINK, i.virtual_end)).end, 0x8000u64);
+    assert_eq(bt_physical_range(i, range(LINK + 4096u64, i.virtual_end)).start, 0x5000u64);
+    assert_eq(bt_physical_range(i, range(LINK - 4096u64, i.virtual_end)).end, 0u64);
+    assert_eq(bt_physical_range(i, range(LINK, i.virtual_end + 4096u64)).end, 0u64);
+    assert_eq(bt_physical_range(i, range(LINK, LINK)).end, 0u64);
+    var bad = i;
+    bad.physical = u64.MAX - 4095u64;
+    assert_eq(bt_physical_range(bad, range(LINK, i.virtual_end)).end, 0u64);
+    assert_eq(bt_physical_range(bad, range(LINK + 4096u64, i.virtual_end)).end, 0u64);
+    let s = range(0x10000, 0x30000);
+    let m = bt_hhdm_ram_mapping(s, DIRECT);
+    assert_eq(m.virtual_start, DIRECT + 0x10000u64);
+    assert_eq(m.pages, 32u64);
+    assert_eq(m.permissions, RW);
+    assert_eq(m.kind, NORMAL);
+    assert_eq(bt_hhdm_ram_mapping(s, 1).pages, 0u64);
+    assert_eq(bt_hhdm_ram_mapping(s, u64.MAX - 4095u64).pages, 0u64);
+    assert_eq(bt_hhdm_ram_mapping(s, u64.MAX - 0x1ffffu64).pages, 0u64);
+}
+
+@test
+fn image_padding_modules_holes_and_alias_permissions() can(Panic) {
+    let inputs = [region(0x1000, 0x2000, USABLE), region(0x3000, 0x6000, IMAGE), region(0xa000, 4096, IMAGE),
+        region(0xb000, 4096, FIRMWARE), region(0xc000, 4096, RESERVED), region(0xd000, 4096, BOOTLOADER)];
+    var outbuf = [entry(BtMapping { ..default }); 16];
+    let sections = section_bounds();
+    let r = bt_prepare(image(), sections[..], DIRECT, inputs[..], range(0, 0), outbuf.as_mut_slice());
+    assert_eq(r.status, OK);
+    assert_eq(r.value, 11usize);
+    assert_eq(outbuf[0].mapping.permissions, RW);
+    assert_eq(outbuf[1].mapping.permissions, RX);
+    assert_eq(outbuf[2].mapping.permissions, RO);
+    assert_eq(outbuf[3].mapping.permissions, RW);
+    assert_eq(outbuf[4].mapping.pages, 2u64);
+    assert_eq(outbuf[5].mapping.virtual_start, DIRECT + 0x4000u64);
+    assert_eq(outbuf[6].mapping.permissions, RO);
+    assert_eq(outbuf[7].mapping.permissions, RO);
+    assert_eq(outbuf[8].mapping.permissions, RW);
+    assert_eq(outbuf[9].mapping.permissions, RO);
+    assert_eq(outbuf[10].mapping.physical_start, 0xd000u64);
+    for j in 0usize..r.value {
+        let m = outbuf[j].mapping;
+        assert_eq(m.kind, NORMAL);
+        assert(m.physical_start != 0x3000u64 && m.physical_start != 0x8000u64 && m.physical_start != 0xa000u64 && m.physical_start != 0xc000u64);
+    }
+    assert_eq(validate_manifest(outbuf[..r.value]), OK);
+}
+
+@test
+fn image_layout_classification_and_capacity() can(Panic) {
+    var sections = section_bounds();
+    var dst = [entry(BtMapping { ..default }); 16];
+    var inputs = [region(0x4000, 0x4000, IMAGE), region(0x4000, 0x4000, IMAGE)];
+    let none = range(0, 0);
+    assert_eq(bt_prepare(image(), sections[..4], DIRECT, inputs[..1], none, dst.as_mut_slice()).status, SYMBOLS);
+    sections[1] += 1u64;
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..1], none, dst.as_mut_slice()).status, IMAGE_RANGE);
+    sections = section_bounds();
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..], none, dst.as_mut_slice()).status, OVERLAP);
+    assert_eq(bt_prepare(image(), sections[..], u64.MAX - 4095u64, inputs[..1], none, dst.as_mut_slice()).status, GEOMETRY);
+    assert_eq(bt_prepare(image(), sections[..], LINK - 0x4000u64, inputs[..1], none, dst.as_mut_slice()).status, OVERLAP);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..1], none, dst.as_mut_slice()[..4]).status, CAPACITY);
+    inputs[0] = region(0x4001, 0x4000, IMAGE);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..1], none, dst.as_mut_slice()).status, GEOMETRY);
+    inputs[0] = region(0x4000, 0x3000, IMAGE);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..1], none, dst.as_mut_slice()).status, COVERAGE);
+    for kind in 0u32..6u32 {
+        if kind != IMAGE {
+            inputs[0] = region(0x4000, 0x4000, kind);
+            assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..1], none, dst.as_mut_slice()).status, IMAGE_RANGE);
+        }
+    }
+    inputs[0] = region(0x6000, 0x2000, IMAGE);
+    inputs[1] = region(0x4000, 0x2000, IMAGE);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..], none, dst.as_mut_slice()).status, OK);
+}
+
+@test
+fn normalized_region_limit() can(Panic) {
+    var inputs = [region(0x3000, 0x6000, IMAGE); 255];
+    for i in 1usize..255usize { inputs[i] = region(0x10000u64 + (i as u64) * 4096u64, 4096, RESERVED); }
+    var dst = [entry(BtMapping { ..default }); 8];
+    let sections = section_bounds();
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..254], range(0, 0), dst.as_mut_slice()).status, OK);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..], range(0, 0), dst.as_mut_slice()).status, CAPACITY);
+}
+
+@test
+fn shared_firmware_complete_and_exclusive() can(Panic) {
+    let sections = section_bounds();
+    let shared = range(0x11000, 0x12000);
+    var inputs = [region(0x4000, 0x4000, IMAGE), region(0x10000, 0x3000, FIRMWARE), region(0x11000, 4096, FIRMWARE)];
+    var dst = [entry(BtMapping { ..default }); 16];
+    let r = bt_prepare(image(), sections[..], DIRECT, inputs[..2], shared, dst.as_mut_slice());
+    assert_eq(r.status, OK);
+    assert_eq(r.value, 11usize);
+    assert_eq(dst[8].mapping.permissions, RO);
+    assert_eq(dst[9].mapping.permissions, RW);
+    assert_eq(dst[9].mapping.physical_start, shared.start);
+    assert_eq(dst[10].mapping.permissions, RO);
+    assert(dst[9].excluded);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..], shared, dst.as_mut_slice()).status, OVERLAP);
+    for kind in 0u32..6u32 {
+        if kind != FIRMWARE {
+            inputs[1].kind = kind;
+            assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..2], shared, dst.as_mut_slice()).status, SHARED);
+        }
+    }
+    inputs[1] = region(0x10000, 4096, FIRMWARE);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..2], shared, dst.as_mut_slice()).status, SHARED);
+    inputs[1] = region(0x10000, 8192, FIRMWARE);
+    assert_eq(bt_prepare(image(), sections[..], DIRECT, inputs[..2], range(0x11000, 0x13000), dst.as_mut_slice()).status, SHARED);
+}
+
+@test
+fn growth_budget_boundaries() can(Panic) {
+    assert_eq(bt_worst_case_tables(0), 5usize);
+    assert_eq(bt_worst_case_tables(262144), 518usize);
+    assert_eq(bt_worst_case_tables_for_mapping(262144, false), 518usize);
+    assert_eq(bt_worst_case_tables_for_mapping(262144, true), 5usize);
+    assert_eq(bt_worst_case_tables_for_mapping(512, true), 5usize);
+    assert_eq(bt_worst_case_tables_for_mapping(512, false), 6usize);
+    assert_eq(bt_worst_case_tables_for_mapping(513u64 * 512u64, true), 6usize);
+    assert_eq(bt_worst_case_tables_for_mapping(524288u64 * 512u64, true), 1030usize);
+    assert_eq(bt_worst_case_tables_for_mapping(1, true), bt_worst_case_tables(1));
+    assert_eq(bt_worst_case_tables_for_mapping(511, true), bt_worst_case_tables(511));
+    assert_eq(bt_worst_case_tables_for_mapping(513, true), bt_worst_case_tables(513));
+    assert_eq(bt_worst_case_tables(u64.MAX), 36099303202095109usize);
+    assert_eq(bt_low_watermark(), 64usize);
+    let sequence = [256usize, 64usize, 16usize, 4usize, 1usize, 0usize];
+    for i in 0usize..6usize { assert_eq(bt_chunk_pages(i), sequence[i]); }
+}
+
+@test
+fn growth_recovery_is_exact() can(Panic) {
+    assert(bt_recoverable("table chunk frame allocation"));
+    assert(bt_recoverable("table extent buffer allocation"));
+    assert(bt_recoverable("table capacity growth exhausted"));
+    assert(bt_recoverable("table capacity retries exhausted"));
+    assert(!bt_recoverable("table capacity exhausted"));
+    assert(!bt_recoverable("x86 mapping owner poisoned"));
+    assert(!bt_recoverable("ARM mapping owner poisoned"));
+    assert(!bt_recoverable("shared mapping poisoned"));
+    assert(!bt_recoverable("x86 publication failed; owner poisoned"));
+    assert(!bt_recoverable("ARM extension publication failed; owner poisoned"));
+    assert(!bt_recoverable("x86 table extent attach"));
+    assert(!bt_recoverable("ARM table extent attach failed"));
+    assert(!bt_recoverable(""));
+}
+
+@test
+fn extent_checks_lease_recovery_and_exhaustion() can(Panic) {
+    let e = extent(4096, 4, 0x30000000, 0x40000000);
+    let Some(token) = prepare_chunk(e) else { assert(false); return; };
+    let lease = detach(move token);
+    let chunk = reattach(move lease);
+    let again = detach(move chunk);
+    let recovered = cancel_chunk(reattach(move again));
+    assert_eq(recovered.physical_start, 0x30000000u64);
+    assert_eq(recovered.pages, 4usize);
+    assert_eq(recovered.virtual_start, e.virtual_start);
+    assert_eq(recovered.physical_start + (recovered.pages as u64) * 4096u64, 0x30004000u64);
+    assert(!bt_valid_extent(extent(0, 0, 4096, 4096)));
+    assert(!bt_valid_extent(extent(0, 1, 1, 4096)));
+    assert(!bt_valid_extent(extent(0, 1, 0, 0)));
+    assert(!bt_valid_extent(extent(0, 1, 0, 4097)));
+    assert(!bt_valid_extent(extent(0, 1, u64.MAX - 4095u64, 4096)));
+    assert(!bt_valid_extent(extent(0, 1, 0, u64.MAX - 4095u64)));
+    assert(!bt_valid_extent(extent(0, 2251799813685248usize, 0, 4096)));
+    assert_eq(next_total(extent(usize.MAX, 1, 0, 4096), usize.MAX).status, ALLOCATION);
+    var used = usize.MAX - 1usize;
+    assert_eq(allocate_table_id(inout used, usize.MAX).value, usize.MAX - 1usize);
+    assert_eq(allocate_table_id(inout used, usize.MAX).status, CAPACITY);
+    assert_eq(used, usize.MAX);
+}
+
+@test
+fn image_arena_checks() can(Panic) {
+    let i = image();
+    assert_eq(arena(i, LINK + 4096u64, 3).physical_start, 0x5000u64);
+    assert_eq(arena(i, LINK, 5).pages, 0usize);
+    assert_eq(arena(i, LINK - 4096u64, 1).pages, 0usize);
+    assert_eq(arena(i, LINK + 1u64, 1).pages, 0usize);
+    assert_eq(arena(i, u64.MAX - 4095u64, 1).pages, 0usize);
+    var bad = i;
+    bad.physical = 1u64;
+    assert_eq(arena(bad, LINK, 1).pages, 0usize);
+    bad.physical = u64.MAX - 4095u64;
+    assert_eq(arena(bad, LINK, 1).pages, 0usize);
+}
+
+fn window() -> BtWindow { return BtWindow { span: range(0x100000, 0x104000), kind: NORMAL }; }
+
+@test
+fn retained_admission_and_windows() can(Panic) {
+    var retained = [entry(mapping(DIRECT + 0x102000u64, 0x102000, 2, NORMAL)), entry(mapping(DIRECT + 0x100000u64, 0x100000, 2, NORMAL))];
+    var windows = [window()];
+    var m = mapping(0x400000, 0x101000, 2, NORMAL);
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], m), OK);
+    assert_eq(bt_extension_allowed(retained[..], windows[..], m), OK);
+    windows[0].span.start = 0x102000u64;
+    assert_eq(bt_extension_allowed(retained[..], windows[..], m), WINDOW);
+    windows[0] = window();
+    windows[0].kind = DEVICE;
+    assert_eq(bt_extension_allowed(retained[..], windows[..], m), WINDOW);
+    windows[0].kind = NORMAL;
+    windows[0].span.start += 1u64;
+    assert_eq(bt_extension_allowed(retained[..], windows[..], m), WINDOW);
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], mapping(0x400000, 0x103000, 2, NORMAL)), COVERAGE);
+    retained[0].mapping.permissions = RO;
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], m), COVERAGE);
+    m.permissions = RX;
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], m), BOUND);
+    m.permissions = RO;
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], m), BOUND);
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], mapping(0x400000, 0x100000, 65, NORMAL)), BOUND);
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], mapping(0x400000, 0x100000, 0, NORMAL)), GEOMETRY);
+    assert_eq(bt_extension_allowed(retained[..], windows[..0], mapping(1, 0x100000, 1, NORMAL)), GEOMETRY);
+}
+
+@test
+fn device_cache_policy() can(Panic) {
+    var retained = [entry(mapping(DIRECT, 0x100000, 2, NORMAL))];
+    let w = [window()];
+    var m = mapping(0x400000, 0x100000, 1, DEVICE);
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), DEVICE_ALIAS);
+    assert_eq(bt_extension_allowed(retained[..], w[..0], mapping(0x400000, 0x200000, 1, DEVICE)), OK);
+    retained[0].mapping.kind = BOOT_FB;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), DEVICE_ALIAS);
+    retained[0].mapping.kind = DEVICE;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), OK);
+    m.kind = DEVICE_WC;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), WC_ALIAS);
+    m.physical_start = 0x102000u64;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), OK);
+    m.kind = DMA_WC;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), DMA_BOOT_ONLY);
+    m.kind = BOOT_FB;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), FRAMEBUFFER);
+}
+
+@test
+fn huge_block_budget_is_exact() can(Panic) {
+    let retained = [entry(mapping(DIRECT, 0, 2048, NORMAL))];
+    let w = [window()];
+    var m = mapping(0x400000, 0x200000, 512, NORMAL);
+    assert_eq(bt_extension_allowed_bounded(retained[..], w[..0], m, 0), BOUND);
+    assert_eq(bt_extension_allowed_bounded(retained[..], w[..0], m, 3), BOUND);
+    assert_eq(bt_extension_allowed_bounded(retained[..], w[..0], m, 4), OK);
+    assert_eq(bt_extension_allowed_bounded(retained[..], w[..0], m, 521), BOUND);
+    m.virtual_start += 4096u64;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), BOUND);
+    m.virtual_start = 0x400000u64;
+    m.physical_start += 4096u64;
+    assert_eq(bt_extension_allowed(retained[..], w[..0], m), BOUND);
+    m.pages = 513u64;
+    assert_eq(bt_extension_allowed_bounded(retained[..], w[..0], m, 520), OK);
+    assert_eq(bt_extension_allowed_bounded(retained[..], w[..0], m, 512), BOUND);
+}
+
+@test
+fn manifest_rejects_virtual_and_physical_aliases() can(Panic) {
+    var r = [entry(mapping(0, 0x100000, 2, NORMAL)), entry(mapping(4096, 0x200000, 1, NORMAL))];
+    assert_eq(validate_manifest(r[..]), OVERLAP);
+    r[1].mapping = mapping(8192, 0x101000, 2, DEVICE);
+    assert_eq(validate_manifest(r[..]), CACHE_ALIAS);
+    r[1].mapping.kind = NORMAL;
+    r[1].mapping.permissions = RX;
+    assert_eq(validate_manifest(r[..]), EXEC_ALIAS);
+    r[1].mapping.permissions = RO;
+    assert_eq(validate_manifest(r[..]), WRITE_ALIAS);
+    r[0].mapping.permissions = RX;
+    assert_eq(validate_manifest(r[..]), OK);
+    r[0].mapping.kind = DEVICE;
+    assert_eq(validate_manifest(r[..]), GEOMETRY);
+}
+
+@test
+fn publication_identity_and_descriptor_bits() can(Panic) {
+    let w = write(2, 0x12000, 511);
+    assert_eq(bt_publication_offset(0x10000, 512, 4, w).value, 1535usize);
+    assert_eq(bt_publication_offset(0x10000, 2, 4, w).status, ALLOCATION);
+    assert_eq(bt_publication_offset(0x10001, 512, 4, w).status, ALLOCATION);
+    assert_eq(bt_publication_offset(u64.MAX - 4095u64, 512, 4, w).status, ALLOCATION);
+    assert_eq(bt_publication_offset(0, usize.MAX, usize.MAX, write(4503599627370496usize, 0, 0)).status, ALLOCATION);
+    assert_eq(bt_publication_offset(0x10000, 512, 4, write(4, 0x14000, 511)).status, ALLOCATION);
+    assert_eq(bt_publication_offset(0x10000, 512, 4, write(2, 0x13000, 511)).status, ALLOCATION);
+    assert_eq(bt_publication_offset(0x10000, 512, 4, write(2, 0x12000, 512)).status, ALLOCATION);
+    var bad = w;
+    bad.expected = 1u64;
+    assert_eq(bt_publication_offset(0x10000, 512, 4, bad).status, MISMATCH);
+    bad = w;
+    bad.value = 0u64;
+    assert_eq(bt_publication_offset(0x10000, 512, 4, bad).status, MISMATCH);
+    bad = w;
+    bad.observed = 1u64;
+    assert_eq(bt_publication_offset(0x10000, 512, 4, bad).status, MISMATCH);
+    assert_eq(bt_change_value(0, 0x3063, 0x60), 0u64);
+    assert_eq(bt_change_value(0x5003, 0x3063, 0x60), 0x5063u64);
+}
+
+fn exercise_journal(transition: bool, records: Slice[BtRecord], pa: u64) can(Panic, LockLevel <= 2) {
+    let first = write(0, pa, 0);
+    var writes = [first, write(0, pa, 512), write(0, pa, 3)];
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 64), ALLOCATION);
+    writes[1].slot = 1usize;
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 0), CAPACITY);
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 2), CAPACITY);
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 521), CAPACITY);
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 64), OK);
+    writes[2] = first;
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 64), DESCRIPTOR);
+    writes[2] = writes[1];
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 64), DESCRIPTOR);
+    writes[0].slot = 7usize;
+    writes[2].slot = 0usize;
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 64), OK);
+    writes[2].observed = first.value;
+    assert_eq(bt_publish_bounded(transition, records, 1, writes[..], 64), MISMATCH);
+    assert_eq(bt_change_bounded(transition, records, 1, writes[..], 64, 0), DESCRIPTOR);
+    writes[2].expected = first.value;
+    writes[2].value = 0u64;
+    assert_eq(bt_change_bounded(transition, records, 1, writes[2..], 64, 0), OK);
+    writes[2].observed = first.value | 0x60u64;
+    assert_eq(bt_change_bounded(transition, records, 1, writes[2..], 64, 0), MISMATCH);
+    assert_eq(bt_change_bounded(transition, records, 1, writes[2..], 520, 0x60), OK);
+    writes[0] = writes[2];
+    writes[1] = writes[2];
+    assert_eq(bt_change_bounded(transition, records, 1, writes[..], 520, 0x60), DESCRIPTOR);
+}
+
+fn exercise_growth(records: MutSlice[BtRecord], peer: Slice[BtRecord]) can(Panic, LockLevel <= 2) {
+    let e = extent(4096, 4, 0x20000000, 0x30000000);
+    assert_eq(bt_buffer_capacity(6, 4, 8, 7), 4usize);
+    assert_eq(bt_attach_extent(false, records[..0], peer, e).status, CAPACITY);
+    assert_eq(bt_attach_extent(false, records, peer, extent(4097, 4, 0x20000000, 0x30000000)).status, ALLOCATION);
+    assert_eq(bt_attach_extent(false, records, peer, extent(4096, 4, 0x100000, 0x30000000)).status, ALLOCATION);
+    assert_eq(bt_attach_extent(false, records, peer, extent(4096, 4, 0x20000000, LINK)).status, ALLOCATION);
+    assert_eq(bt_stats(false).pages, 4096usize);
+    assert_eq(bt_attach_extent(false, records, peer, e).value, 4100usize);
+    assert_eq(bt_attach_extent(false, records, peer, e).status, ALLOCATION);
+    assert_eq(bt_attach_extent(false, records, peer, extent(4100, 1, 0x20003000, 0x40000000)).status, ALLOCATION);
+    assert_eq(bt_attach_extent(false, records, peer, extent(4100, 1, 0x40000000, 0x30003000)).status, ALLOCATION);
+    assert_eq(bt_attach_extent(false, records, peer, extent(4100, 2, 0x20004000, 0x30004000)).value, 4102usize);
+    assert_eq(bt_lookup(false, records, 4098, 7).slot_address, 0x30002038u64);
+    let found = bt_lookup(false, records, 4098, 7);
+    assert_eq(found.physical_addr, 0x20002000u64);
+    assert_eq(found.virtual_offset, 8192usize);
+    assert_eq(found.extent_idx, 1usize);
+    assert_eq(found.local_page_idx, 2usize);
+    assert_eq(bt_lookup(false, records, 4101, 511).extent_idx, 2usize);
+    assert_eq(bt_lookup(false, records, 4102, 0).status, STORAGE);
+    assert_eq(bt_lookup(false, records[..1], 4098, 0).status, STORAGE);
+    assert(!bt_adopt_prefix(false, 4103));
+    assert(bt_adopt_prefix(false, 4101));
+    assert_eq(bt_allocate_table_id(false).value, 4101usize);
+    assert_eq(bt_allocate_table_id(false).status, CAPACITY);
+    assert(!bt_adopt_prefix(false, 4100));
+    let writes = [write(4098, 0x20002000, 7), write(4101, 0x20005000, 511)];
+    assert_eq(bt_publish_bounded(false, records, 4102, writes[..], 64), OK);
+    assert_eq(bt_publish_bounded(false, records, 4101, writes[..], 64), ALLOCATION);
+    assert_eq(bt_publish_bounded(false, records, 4103, writes[..], 64), ALLOCATION);
+    let bad = [write(4098, 0x20003000, 7)];
+    assert_eq(bt_publish_bounded(false, records, 4102, bad[..], 64), ALLOCATION);
+}
+
+fn exercise_remap(records: Slice[BtRecord], peer: Slice[BtRecord]) can(Panic, LockLevel <= 2) {
+    let windows = [window()];
+    var m = mapping(0x400000, 0x20000000, 1, NORMAL);
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), EXCLUDED);
+    m.physical_start = 0x100000u64;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), EXCLUDED);
+    m.physical_start = 0x22000000u64;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), EXCLUDED);
+    m.physical_start = 0x20006000u64;
+    m.permissions = RO;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), OK);
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..], m, 64), WINDOW);
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 0), BOUND);
+    m.virtual_start = LINK;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), EXCLUDED);
+    m.virtual_start = 0x30001000u64;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), EXCLUDED);
+    m.virtual_start = 1u64;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), GEOMETRY);
+    m.kind = DEVICE;
+    assert_eq(bt_owned_remap_allowed_bounded(false, records, peer, windows[..0], m, 64), KIND);
+}
+
+// Both permanent owners share this test so execution order cannot reset either gate.
+@test
+fn one_shot_owners_retention_and_publication() can(Panic, LockLevel <= 2) {
+    let i = BtImage { physical: 0x100000, virtual_start: LINK, virtual_end: LINK + 0x1008000u64 };
+    var records = [empty_record(); 2];
+    var peer = [empty_record(); 1];
+    let w = [window()];
+    let writes = [write(0, i.physical, 511)];
+    assert(!bt_handoff(false));
+    assert_eq(bt_allocate_table_id(false).status, STORAGE);
+    assert_eq(bt_take(false, i, LINK), OK);
+    assert_eq(bt_take(false, i, LINK), TAKEN);
+    assert_eq(bt_lookup(false, records[..0], 0, 511).slot_address, LINK + 4088u64);
+    assert_eq(bt_lookup(false, records[..0], 0, 512).status, STORAGE);
+    assert_eq(bt_lookup(false, records[..0], 4096, 0).status, STORAGE);
+    assert_eq(bt_allocate_table_id(false).value, 0usize);
+    assert_eq(bt_publish_bounded(false, records[..0], 1, writes[..], 64), STORAGE);
+    assert(bt_handoff(false));
+    assert(!bt_handoff(false));
+    assert(bt_stats(false).ready);
+    assert_eq(bt_publish_bounded(false, records[..0], 2, writes[..], 64), ALLOCATION);
+    let old = mapping(0, 0x400000, 1, NORMAL);
+    var retained = [entry(old), entry(mapping(DIRECT, 0x20000000, 8, NORMAL)), entry(mapping(LINK, 0x100000, 1, NORMAL)),
+        entry(mapping(0x800000, 0x22000000, 1, NORMAL))];
+    retained[3].excluded = true;
+    assert_eq(bt_retained_extension(false, w[..0], old, 64), STORAGE);
+    assert_eq(bt_retain_manifest(false, retained[..]), OK);
+    retained[0].mapping.permissions = RO;
+    assert_eq(bt_retain_manifest(false, retained[..]), STORAGE);
+    assert_eq(bt_retained_extension(false, w[..0], old, 64), OK);
+    exercise_journal(false, records[..0], i.physical);
+    assert_eq(bt_take(true, i, LINK + 0x1000000u64), OK);
+    assert_eq(bt_take(true, i, LINK), TAKEN);
+    assert_eq(bt_stats(true).pages, 8usize);
+    assert_eq(bt_lookup(true, peer[..0], 7, 511).slot_address, i.virtual_end - 8u64);
+    assert_eq(bt_lookup(true, peer[..0], 8, 0).status, STORAGE);
+    assert(bt_handoff(true));
+    assert(bt_adopt_prefix(true, 8));
+    exercise_journal(true, peer[..0], 0x1100000);
+    let invalid = [entry(old), entry(old)];
+    assert_eq(bt_retain_manifest(true, invalid[..]), OVERLAP);
+    assert_eq(bt_retain_manifest(true, retained[..1]), STORAGE);
+    assert(!bt_stats(true).retained);
+    exercise_growth(records.as_mut_slice(), peer[..0]);
+    exercise_remap(records[..], peer[..0]);
+    assert(!bt_swap_buffer(records[..], peer.as_mut_slice()));
+    var bigger = [empty_record(); 4];
+    assert(bt_swap_buffer(records[..], bigger.as_mut_slice()));
+    assert_eq(bt_lookup(false, bigger[..2], 4101, 511).physical_addr, 0x20005000u64);
+    assert_eq(bt_attach_extent(true, peer.as_mut_slice(), records[..], extent(8, 1, 0x20000000, 0x50000000)).status, ALLOCATION);
+    assert_eq(bt_attach_extent(true, peer.as_mut_slice(), records[..], extent(8, 1, 0x20006000, 0x50000000)).status, OK);
+    assert_eq(bt_owned_remap_allowed_bounded(false, records[..], peer[..], w[..0], mapping(0x400000, 0x20006000, 1, NORMAL), 64), EXCLUDED);
+    assert_eq(bt_take(false, i, LINK), TAKEN);
+}

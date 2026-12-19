@@ -1,0 +1,117 @@
+import wire.{ LIMIT, BOUNDS, BUSY, FAULT };
+pub const GRAPHICS: u32 = 0xc797;
+pub const COMPUTE: u32 = 0xc7c0;
+pub const COPY: u32 = 0xc7b5;
+pub fn engine(value: u32, id: u32) -> bool
+ensures(result == ((value & 65535) == id && (value >> 16) < 31)) { return (value & 65535) == id && (value >> 16) < 31; }
+
+// Flags bit 0 continues a method, bit 1 disables prefetch.
+@repr(C)
+pub struct Push { pub address: u64, pub bytes: u32, pub flags: u32 }
+fn valid(p: Push) -> bool
+ensures(!result || (p.address != 0 && p.bytes != 0 && p.address + (p.bytes as u64) <= LIMIT && ((p.address | (p.bytes as u64)) & 3) == 0 && p.bytes < 0x800000)) {
+    return p.flags < 4 && p.address != 0 && p.bytes != 0 && p.bytes < 0x800000 &&
+    (p.address & 3) == 0 && (p.bytes & 3) == 0 && p.address <= LIMIT - (p.bytes as u64);
+}
+fn entry(p: Push) -> u64
+ensures((result & 0xffffffff) == (p.address & 0xffffffff))
+ensures(((result >> 42) & 0x1fffff) == (((p.bytes as u64) >> 2) & 0x1fffff)) {
+    return (p.address & 0xffffffffff) | (((p.bytes as u64) >> 2) << 42) | (((p.flags as u64) & 2) << 62);
+}
+@export("C")
+pub fn nvctrl_fifo(put: u32, pushes: Slice[Push], completion: Push, out: MutSlice[u64]) -> u32
+ensures(result == u32.MAX || (result < 512 && result == ((put + (out.len() as u32)) % 512) && out.len() <= 511)) {
+    if put >= 512 || pushes.len() > 510 || out.len() != pushes.len() + 1 || !valid(completion) || (completion.flags & 1) != 0 { return u32.MAX; }
+    for i in 0usize..pushes.len() {
+        if !valid(pushes[i]) || (i + 1 == pushes.len() && (pushes[i].flags & 1) != 0) { return u32.MAX; }
+    }
+    for i in 0usize..pushes.len() { out[i] = entry(pushes[i]); }
+    out[pushes.len()] = entry(completion);
+    return (put + (out.len() as u32)) % 512;
+}
+@export("C")
+pub fn nvctrl_capacity(produced: u64, retired: u64, entries: u32) -> u32
+ensures((result == 0) == (retired <= produced && produced - retired <= 511 && entries > 0 && (entries as u64) <= 511u64 - (produced - retired))) {
+    if entries == 0 || entries > 511 || retired > produced || produced - retired > 511 { return BOUNDS; }
+    if (entries as u64) > 511u64 - (produced - retired) { return BUSY; }
+    return 0;
+}
+@export("C")
+pub fn nvctrl_passed(produced: u64, retired: u64, boundary: u64, get: u32) -> u32
+ensures(result != 0 || (retired <= boundary && boundary <= produced && produced - retired <= 511 && get < 512 &&
+    ((get as u64) + 512 - retired % 512) % 512 >= boundary - retired && ((get as u64) + 512 - retired % 512) % 512 <= produced - retired)) {
+    if get >= 512 || retired > boundary || boundary > produced || produced - retired > 511 { return BOUNDS; }
+    let distance = ((get as u64) + 512 - retired % 512) % 512;
+    if distance > produced - retired { return BOUNDS; }
+    return if distance >= boundary - retired { 0u32 } else { BUSY };
+}
+
+fn append(out: MutSlice[u32], at: usize, words: Slice[u32]) -> usize
+requires(at <= out.len() && words.len() <= out.len() - at)
+ensures(result == at + words.len()) {
+    for i in 0usize..words.len() { out[at + i] = words[i]; }
+    return at + words.len();
+}
+
+@repr(C)
+pub struct Engines { pub main: u32 = 0, pub compute: u32 = 0, pub copy: u32 = 0, pub wake: bool = false }
+fn graphics(out: MutSlice[u32], e: Engines, addr: u64, v: u32) -> usize
+requires(out.len() >= 40 && addr <= LIMIT - 4 && (!e.wake || addr <= LIMIT - 12) && (e.copy == 0 || addr <= LIMIT - 12) && (e.compute == 0 || addr <= LIMIT - 8))
+ensures(result >= 7 && result <= 40) {
+    var at = 0usize;
+    let hi = (addr >> 32) as u32;
+    let lo = addr as u32;
+    if e.copy != 0 {
+        let a = addr + 8;
+        let ce = [0x20018000u32, e.copy, 0x20038090u32, (a >> 32) as u32, a as u32, v, 0x200180c0u32, 12u32];
+        at = append(out, at, ce[..]);
+    }
+    if e.compute != 0 {
+        let a = addr + 4;
+        let comp = [0x20012000u32, e.compute, 0x20052056u32, v, 0u32, a as u32, (a >> 32) as u32, 8u32];
+        at = append(out, at, comp[..]);
+    }
+    let gr = [0x20010000u32, e.main, 0x200406c0u32, hi, lo, v, 0x1000f010u32];
+    at = append(out, at, gr[..]);
+    if e.wake {
+        at = acquire(out, at, addr, v);
+        if e.compute != 0 { at = acquire(out, at, addr + 4, v); }
+        if e.copy != 0 { at = acquire(out, at, addr + 8, v); }
+        let irq = [0x20010008u32, 0u32];
+
+        at = append(out, at, irq[..]);
+    }
+    return at;
+}
+
+// Completion storage is a private 256-byte slot. No SET_OBJECT on later compute batches.
+@export("C")
+pub fn nvctrl_tail(e: Engines, initial: bool, qmd: u64, addr: u64, v: u32, out: MutSlice[u32]) -> usize
+ensures(result <= 40) {
+    if addr == 0 || (addr & 3) != 0 || addr > LIMIT - 4 || out.len() < 40 { return 0; }
+    if engine(e.main, GRAPHICS) {
+        if (e.copy != 0 && !engine(e.copy, COPY)) || (e.compute != 0 && !engine(e.compute, COMPUTE)) ||
+        (e.wake && v == 0) || qmd != 0 || ((e.wake || e.copy != 0) && addr > LIMIT - 12) || (e.compute != 0 && addr > LIMIT - 8) { return 0; }
+        return graphics(out, e, addr, v);
+    }
+    if !engine(e.main, COMPUTE) || e.compute != 0 || e.copy != 0 || e.wake || qmd > LIMIT - 256 || (qmd & 255) != 0 { return 0; }
+    var at = 0usize;
+    if initial {
+        let init = [0x20012000u32, e.main, 0x200220a8u32, 4096u32, 0u32, 0x200221ecu32, 4097u32, 0u32,
+            0x200120a6u32, 0u32, 0x20012509u32, 0u32, 0x20012091u32, 0u32];
+        at = append(out, at, init[..]);
+    }
+    if qmd != 0 {
+        let dispatch = [0x200120adu32, (qmd >> 8) as u32, 0x800320b0u32];
+        at = append(out, at, dispatch[..]);
+    }
+    let end = [0x20012044u32, 0u32, 0x20052056u32, v, 0u32, addr as u32, (addr >> 32) as u32, 8u32];
+    return append(out, at, end[..]);
+}
+
+fn acquire(out: MutSlice[u32], at: usize, addr: u64, v: u32) -> usize
+requires(out.len() >= 40 && at <= 33)
+ensures(result == at + 5) {
+    let words = [0x20040004u32, (addr >> 32) as u32, addr as u32, v, 1u32];
+    return append(out, at, words[..]);
+}

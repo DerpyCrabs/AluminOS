@@ -1,0 +1,186 @@
+import std.core.sync.{ LinearOrderedMutex };
+import registry.{ Registry, LvmKey, LvmEntry };
+import space.{ Space };
+import model.{ LvmBounds, LvmMap, LvmRun, LvmEffect, FLUSH, MEMFD, RANGE, MISSING, BUSY, INVALID, RO, NOREPLACE, PRIVATE };
+import fault.{ LvmFault };
+
+static ROOT: LinearOrderedMutex[Registry, 1] = LinearOrderedMutex::[Registry, 1].new(Registry.new());
+
+fn locked(body: inout scoped fn(inout Registry) -> i64 can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return ROOT.with::[i64](|inout reg| {
+            let rc = body(inout reg);
+            if reg.empty() {
+                let old = replace::[Registry](inout reg, Registry.new());
+                (move old).dispose();
+            }
+            return rc;
+        });
+}
+fn process(pid: u64, body: inout scoped fn(inout Space) -> i64 can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| {
+            let i = match reg.index(pid) { Some(v) => v, None => return -3 };
+            return body(inout reg.spaces.at[i]);
+        });
+}
+fn edit(pid: u64, body: inout scoped fn(inout Space) -> Result[u64, i64] can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { return s.edit(body); });
+}
+@export("C")
+pub fn lvm_create(pid: u64, b: LvmBounds, cpus: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| { return reg.create(pid, b, cpus); });
+}
+@export("C")
+pub fn lvm_note_cpus(pid: u64, mask: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { s.cpus |= mask; return 0; });
+}
+@export("C")
+pub fn lvm_reservations(pid: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { if s.pending { return BUSY; } return s.count() as i64; });
+}
+// Flush writable views with lvm_msync before exit. A pool limit of zero returns every ID.
+@export("C")
+pub fn lvm_destroy(pid: u64, pool_limit: usize, ids: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| { return reg.destroy(pid, pool_limit, ids); });
+}
+@export("C")
+pub fn lvm_count(pid: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { return s.live.len() as i64; });
+}
+@export("C")
+pub fn lvm_run(pid: u64, index: usize, inout out: LvmRun) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| {
+            out = match s.live.get(index) { Some(a) => a, None => return MISSING };
+            return 0;
+        });
+}
+@export("C")
+pub fn lvm_find(pid: u64, addr: u64, inout out: LvmRun) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| {
+            out = match s.lookup(addr) { Some(a) => a, None => return MISSING };
+            return 0;
+        });
+}
+// Each successful edit (including queries through brk or fault) awaits exactly one finish.
+// Walk effects until ENOENT. Keep the old reservations alive through the last copy.
+// On failure undo physical work and reject the edit. The live intervals stay unchanged.
+@export("C")
+pub fn lvm_effect(pid: u64, index: usize, inout out: LvmEffect) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| {
+            if !s.pending { return INVALID; }
+            out = match s.effects.get(index) { Some(a) => a, None => return MISSING };
+            return 0;
+        });
+}
+@export("C")
+pub fn lvm_finish(pid: u64, success: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { return s.finish(success); });
+}
+@export("C")
+pub fn lvm_mmap(pid: u64, m: LvmMap) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.mmap(m); });
+}
+@export("C")
+pub fn lvm_munmap(pid: u64, addr: u64, len: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.unmap(addr, len); });
+}
+@export("C")
+pub fn lvm_mprotect(pid: u64, addr: u64, len: u64, prot: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.protect(addr, len, prot); });
+}
+@export("C")
+pub fn lvm_mremap(pid: u64, addr: u64, old: u64, size: u64, flags: u32, dest: u64, new_id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.remap(addr, old, size, flags, dest, new_id); });
+}
+@export("C")
+pub fn lvm_brk(pid: u64, addr: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.brk(addr); });
+}
+@export("C")
+pub fn lvm_break_value(pid: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { return s.brk_value() as i64; });
+}
+@export("C")
+pub fn lvm_madvise(pid: u64, addr: u64, len: u64, advice: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.advise(addr, len, advice); });
+}
+@export("C")
+pub fn lvm_msync(pid: u64, addr: u64, len: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.sync(addr, len); });
+}
+// Page budget bounds a single allocation. File aliases need no new pages.
+@export("C")
+pub fn lvm_fault(pid: u64, addr: u64, chunks: Slice[u64], pages: u64, inout out: LvmFault) -> i64 can(Alloc, LockLevel <= 1) {
+    let result = ROOT.try_with::[i64](|inout reg| {
+            let i = match reg.index(pid) { Some(v) => v, None => return -3 };
+            return reg.spaces.at[i].edit(|inout s| { return s.fault(addr, chunks, pages, inout out); });
+        });
+    return result ?? BUSY;
+}
+@export("C")
+pub fn lvm_stack(pid: u64, base: u64, id: u64, recycled: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.stack(base, id, recycled); });
+}
+@export("C")
+pub fn lvm_stack_take(mask: u64, inout out: LvmEntry) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| { return reg.take(mask, inout out); });
+}
+@export("C")
+pub fn lvm_cache_publish(key: LvmKey, value: LvmEntry) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| { return reg.publish(key, value); });
+}
+@export("C")
+pub fn lvm_cache_lookup(key: LvmKey, inout out: LvmEntry) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| { return reg.lookup(key, inout out); });
+}
+@export("C")
+pub fn lvm_cache_evict(ino: u64, ids: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| { return reg.evict(ino, ids); });
+}
+@export("C")
+pub fn lvm_attach_ro(pid: u64, key: LvmKey) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(|inout reg| {
+            if key.kind != RO { return INVALID; }
+            var v = LvmEntry { ..default };
+            let rc = reg.lookup(key, inout v);
+            if rc != 0 { return rc; }
+            let i = match reg.index(pid) { Some(n) => n, None => return -3 };
+            let m = LvmMap { addr: v.base, len: key.len, id: v.id, object: key.ino, offset: key.offset, file_len: key.file_len,
+                prot: 1, flags: PRIVATE | NOREPLACE, kind: RO };
+            return reg.spaces.at[i].edit(|inout s| { return s.mmap(m); });
+        });
+}
+@export("C")
+pub fn lvm_munmap_budget(pid: u64, addr: u64, len: u64, total: u64, free: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.unmap_budget(addr, len, total, free); });
+}
+@export("C")
+pub fn lvm_drain(pid: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.drain(); });
+}
+@export("C")
+pub fn lvm_reclaim(pid: u64, addr: u64, len: u64, dirty: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return edit(pid, |inout s| { return s.reclaim(addr, len, dirty); });
+}
+@export("C")
+pub fn lvm_stack_bounds(pid: u64, sp: u64, fallback: u64, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s| { return s.stack_bounds(sp, fallback, out); });
+}
+// A private page receives zeros after EOF, including when its entire range is past EOF.
+@export("C")
+pub fn lvm_fill(src: Slice[u8], offset: u64, dst: MutSlice[u8]) -> usize {
+    let start = min(offset, src.len() as u64) as usize;
+    let n = min(dst.len(), src.len() - start);
+    for i in 0usize..n { dst[i] = src[start + i]; }
+    for i in n..dst.len() { dst[i] = 0; }
+    return n;
+}
+// A concurrent truncate can shorten the object between planning and writeback.
+@export("C")
+pub fn lvm_flush_memfd(e: LvmEffect, src: Slice[u8], dst: MutSlice[u8]) -> i64 {
+    if e.op != FLUSH || e.kind != MEMFD { return INVALID; }
+    let start = min(e.offset, dst.len() as u64) as usize;
+    let n = min(e.len, (dst.len() - start) as u64) as usize;
+    if n > src.len() { return RANGE; }
+    for i in 0usize..n { dst[start + i] = src[i]; }
+    return n as i64;
+}

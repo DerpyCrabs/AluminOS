@@ -1,0 +1,64 @@
+// DerpUI CommandPalette, Input (bare), CommandPaletteHint and Kbd.
+// Keep the search and key hints outside the independently scrolling list.
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, CornerRadii, Edges };
+import std.core.registration.{ Target };
+import ui.theme.{ TEXT, MUTED, SUBTLE, ACCENT, LINE, EDGE, RAISED, BG, ITEM_RADIUS, CONTROL_RADIUS, INSET };
+
+pub const HEADER: f32 = 40.0;
+pub const FOOTER: f32 = 36.0;
+
+pub fn divider(f: Frame, width: f32, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, height: 1.0, bg_rgba: color, ..default });
+    return f.end();
+}
+pub fn search_begin(f: Frame, width: f32, left: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.begin_styled(UiStyle { dir: 1u8, align: 1u8, height: HEADER - 1.0, width: width, pad_x: left, gap: 8.0, ..default });
+}
+pub fn search_end(f: Frame, width: f32, field_width: f32, entry: Target, name: Slice[u8], text: Slice[u8], placeholder: Slice[u8], active: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.named_input(entry, name, text, placeholder, None, UiStyle { width: field_width, height: 22.0, font_size: 14.0, padding: Some(Edges { left: 0.0, right: 0.0, top: if text.len() == 0usize { 0.0 } else { 2.0 }, bottom: 0.0 }),
+            align: 1u8, line_height: 20.0, fg_rgba: TEXT, placeholder_rgba: Some(SUBTLE), focus_rgba: Some(0u32), ..default });
+    try f.end();
+    return divider(f, width, if active { ACCENT } else { LINE });
+}
+pub fn list_begin(f: Frame, scroll: Target, width: f32, height: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.scroll_begin(scroll, UiStyle { width: width, height: height, scrollbar_rgba: Some(0xffffff80u32), overlay_scrollbar: true, ..default });
+    return f.begin_styled(UiStyle { width: width, pad_x: INSET, pad_y: INSET, gap: 2.0, ..default });
+}
+pub fn section(f: Frame, label: Slice[u8], first: bool, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, pad_x: 8.0, height: if first { 24.0 } else { 28.0 }, ..default });
+    if !first {
+        try f.begin_styled(UiStyle { height: 2.0, ..default });
+        try f.end();
+        try divider(f, width - 16.0, LINE);
+    }
+    try f.label_styled(label, UiStyle { padding: Some(Edges { top: if first { 3.0 } else { 4.0 }, bottom: 0.0, left: if first { 2.0 } else { 0.0 }, right: 0.0 }),
+            font_size: 12.0, line_height: 22.0, font_weight: Some(FontWeight.Medium), fg_rgba: MUTED, ..default });
+    return f.end();
+}
+pub fn option_begin(f: Frame, t: Target, name: Slice[u8], width: f32, height: f32, fill: u32, disabled: bool, footer: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { dir: 1u8, width: width, height: height, align: 1u8, pad_x: 10.0, gap: 10.0,
+        radius: if footer { CONTROL_RADIUS } else { ITEM_RADIUS }, focus_width: 1.0, focus_rgba: Some(if footer { ACCENT } else { 0u32 }), bg_rgba: fill, ..default };
+    if disabled { return f.disabled_button_begin(t, name, style); }
+    return f.button_begin(t, name, style);
+}
+fn hint(f: Frame, keys: Slice[u8], label: Slice[u8], width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { dir: 1u8, gap: 6.0, align: 1u8, ..default });
+    try f.begin_styled(UiStyle { width: width, height: 19.0, radius: 5.0, border_width: 1.0, border_rgba: EDGE,
+            bg_rgba: RAISED, align: 1u8, justify: 1u8, ..default });
+    try f.label_styled(keys, UiStyle { font_size: 10.5, line_height: 12.6, font_weight: Some(FontWeight.Medium), fg_rgba: TEXT, ..default });
+    try f.end();
+    try f.label_styled(label, UiStyle { font_size: 11.5, line_height: 15.0, fg_rgba: MUTED, ..default });
+    return f.end();
+}
+pub fn hints(f: Frame, width: f32, rows: bool, back: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try divider(f, width, LINE);
+    try f.begin_styled(UiStyle { width: width, height: FOOTER - 1.0, dir: 1u8, pad_x: 14.0, gap: 16.0, align: 1u8, bg_rgba: BG,
+            radii: Some(CornerRadii { top_left: 0.0, top_right: 0.0, bottom_left: 13.0, bottom_right: 13.0 }), ..default });
+    if rows && width >= 262.0 {
+        try hint(f, "↑ ↓", "Navigate", 31.0);
+        try hint(f, "↵", "Open", 18.0);
+    }
+    try hint(f, "Esc", if back { "Back" } else { "Close" }, 31.0);
+    return f.end();
+}

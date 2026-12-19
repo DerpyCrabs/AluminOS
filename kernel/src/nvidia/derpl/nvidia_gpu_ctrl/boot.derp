@@ -1,0 +1,108 @@
+import wire.{ dma, zero, put, w, copy, BOUNDS, ADDRESS, LIMIT };
+
+@repr(C)
+pub struct Radix { pub total: usize = 0, pub data: usize = 0, pub pages: usize = 0, pub leaves: usize = 0 }
+@export("C")
+pub fn nvctrl_radix(size: usize) -> Radix
+ensures((result.total != 0) == (size > 0 && size <= 134217728))
+ensures(result.total == 0 || (result.pages > 0 && result.pages <= 32768 && result.leaves > 0 && result.leaves <= 64 &&
+    (result.pages - 1) * 4096 < size && size <= result.pages * 4096 && (result.leaves - 1) * 512 < result.pages &&
+    result.pages <= result.leaves * 512 && result.data == (2usize + result.leaves) * 4096 && result.total == result.data + result.pages * 4096)) {
+    if size == 0 || size > 134217728 { return Radix { ..default }; }
+    let pages = (size + 4095) / 4096;
+    let leaves = (pages + 511) / 512;
+    let data = (leaves + 2) * 4096;
+    return Radix { total: data + pages * 4096, data: data, pages: pages, leaves: leaves };
+}
+
+// Root, middle, leaf pages, then the image. Validate the entire destination first.
+@export("C")
+pub fn nvctrl_image(base: u64, image: Slice[u8], out: MutSlice[u8]) -> u32
+ensures(result != 0 || (image.len() > 0 && image.len() <= 134217728 && out.len() >= 16384 && base != 0 && (base & 4095) == 0 && base + (out.len() as u64) <= LIMIT)) {
+    let plan = nvctrl_radix(image.len());
+    if plan.total == 0 || out.len() != plan.total || !dma(base, out.len() as u64) { return BOUNDS; }
+    zero(out);
+    put(out, 0, base + 4096);
+    for i in 0usize..plan.leaves { put(out, 4096usize + i * 8, base + 8192 + (i as u64) * 4096); }
+    for i in 0usize..plan.pages { put(out, 8192usize + i * 8, base + (plan.data as u64) + (i as u64) * 4096); }
+    copy(out, plan.data, image);
+    return 0;
+}
+
+@repr(C)
+pub struct Wpr {
+    pub mb: u32, pub frts: u64, pub boot_bytes: u64, pub image_bytes: u64,
+    pub radix: u64, pub loader: u64, pub loader_bytes: u64, pub code: u64, pub data: u64, pub manifest: u64, pub signature: u64,
+}
+
+// GA106 reserves the upper 256 MiB. The loader extent can differ from its padded reservation.
+@export("C")
+pub fn nvctrl_wpr(a: Wpr, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (out.len() == 256 && a.mb >= 1024 && a.mb <= 32768 && (a.frts & 0x1ffff) == 0 && a.image_bytes > 0 && a.boot_bytes > 0)) {
+    let fb = (a.mb as u64) << 20;
+    if out.len() != 256 || a.mb < 1024 || a.mb > 32768 || (a.frts & 0x1ffff) != 0 || a.frts > fb - 0x100000 || a.frts < fb - 0x10000000 ||
+    a.boot_bytes == 0 || a.boot_bytes > a.frts || a.image_bytes == 0 { return BOUNDS; }
+    let boot = (a.frts - a.boot_bytes) & ~4095u64;
+    if a.image_bytes > boot { return BOUNDS; }
+    let fw = (boot - a.image_bytes) & ~65535u64;
+    let gb = (fb + 0x3fffffff) >> 30;
+    let want = 126u64 + ((gb * 96 + 1023) >> 10);
+    let used = (fb - fw + 0xfffff) >> 20;
+    if used > 166 { return BOUNDS; }
+    let avail = 254u64 - used;
+    let size = if want < avail { want } else { avail };
+    if size < 88 || fw < (size + 2) * 1048576 { return BOUNDS; }
+    let heap = (fw - (size << 20)) & ~0xfffffu64;
+    let floor = heap - 0x200000;
+    if floor < fb - 0x10000000 || !dma(a.radix, 4096) || !dma(a.loader, a.loader_bytes) || !dma(a.signature, 4096) { return BOUNDS; }
+    let vga = a.frts + 0x100000;
+    let values = [0xdc3aae21371a60b3u64, 1u64, a.radix, a.image_bytes, a.loader, a.loader_bytes, a.code, a.data, a.manifest,
+        a.signature, 4096u64, floor, floor, 0x100000u64, heap - 0x100000, heap, (fw - heap) & ~0xfffffu64, fw, boot, a.frts, 0x100000u64, vga, fb, vga, fb - vga];
+    zero(out);
+    for i in 0usize..25usize { put(out, i * 8, values[i]); }
+    out[241] = 1; return 0;
+}
+
+@export("C")
+pub fn nvctrl_shared(base: u64, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (out.len() == 528384 && (base & 4095) == 0 && base > 0 && base <= LIMIT - 528384)) {
+    if out.len() != 528384 { return BOUNDS; }
+    if !dma(base, 528384) { return ADDRESS; }
+    zero(out);
+    for i in 0usize..129usize { put(out, i * 8, base + (i as u64) * 4096); }
+    w(out, 4096, 2); w(out, 4100, 262144); w(out, 4104, 4096); w(out, 4108, 63); w(out, 4112, 4096);
+    return 0;
+}
+@export("C")
+pub fn nvctrl_rm_args(shared: u64, monitor: u64, ucodes: u64, size: u64, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (out.len() == 184 && size != 0 && size <= 134217728 && ((shared | monitor | ucodes) & 4095) == 0)) {
+    if !dma(shared, 528384) || !dma(monitor, 4096) || !dma(ucodes, 4096) { return ADDRESS; }
+    if out.len() != 184 || size == 0 || size > 134217728 { return BOUNDS; }
+    zero(out); w(out, 0, 0x20505347); w(out, 4, 184); put(out, 8, 2);
+    put(out, 24, shared); put(out, 32, 4096); put(out, 40, 266240);
+    w(out, 48, 24); w(out, 52, 4096); w(out, 56, 65536); w(out, 60, 4); w(out, 64, 12); w(out, 68, 129);
+    put(out, 136, monitor); put(out, 144, 4096); put(out, 152, ucodes); put(out, 160, size);
+    return 0;
+}
+
+@export("C")
+pub fn nvctrl_log(base: u64, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (out.len() == 65536 && (base & 4095) == 0 && base > 0 && base <= LIMIT - 65536)) {
+    if out.len() != 65536 { return BOUNDS; }
+    if !dma(base, 65536) { return ADDRESS; }
+    zero(out); put(out, 8, base); return 0;
+}
+@export("C")
+pub fn nvctrl_libos(rm: u64, logs: Slice[u64], out: MutSlice[u8]) -> u32
+ensures(result != 0 || (out.len() == 4096 && logs.len() == 8 && rm != 0 && (rm & 4095) == 0)) {
+    if logs.len() != 8 || out.len() != 4096 { return BOUNDS; }
+    if !dma(rm, 4096) { return ADDRESS; }
+    for i in 0usize..8usize { if !dma(logs[i], 65536) { return ADDRESS; } }
+    let names = [0x4c4f47494e4954u64, 0x4c4f47494e5452u64, 0x4c4f47524du64, 0x4c4f474d4e4f43u64,
+        0x4c4f47444247u64, 0x4c4f47524f4f54u64, 0x4c4f47524d4f4eu64, 0x4c4f474b524e4cu64];
+    zero(out);
+    for i in 0usize..8usize {
+        put(out, i * 32, names[i]); put(out, i * 32 + 8, logs[i]); put(out, i * 32 + 16, 65536); w(out, i * 32 + 24, 257);
+    }
+    put(out, 256, 0x524d41524753); put(out, 264, rm); put(out, 272, 4096); w(out, 280, 257); return 0;
+}

@@ -1,0 +1,87 @@
+import std.alloc.vec.{ Vec };
+import wire.{ AGAIN, INVALID, NOTCONN, NOMEM, REFUSED };
+
+pub const CONNECTING: u32 = 1;
+pub const CONNECTED: u32 = 2;
+pub const FAILED: u32 = 3;
+pub const LIMIT: usize = 1048576;
+
+pub linear struct Tcp {
+    pub phase: u32, pub failure: i64, pub writable: bool, pub eof: bool, pub finish: bool,
+    bytes: Vec[u8], head: usize,
+}
+impl Tcp {
+    pub fn new() -> Tcp {
+        return Tcp { phase: 0, failure: 0, writable: false, eof: false, finish: false, bytes: Vec::[u8].new(), head: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Tcp { phase: _, failure: _, writable: _, eof: _, finish: _, bytes, head: _ } = move self;
+        (move bytes).dispose();
+    }
+    pub fn queued(self) -> usize { return self.bytes.len() - self.head; }
+    pub fn begin(inout self) -> i64 {
+        if self.phase == CONNECTED { return -106; }
+        if self.phase == CONNECTING { return AGAIN; }
+        self.phase = CONNECTING;
+        self.failure = 0;
+        self.eof = false;
+        self.writable = false;
+        return -115;
+    }
+    pub fn status(self) -> i64 {
+        if self.phase == FAILED { return self.failure; }
+        if self.phase == 0 { return NOTCONN; }
+        if self.phase == CONNECTING { return AGAIN; }
+        return 0;
+    }
+    pub fn poll(self, readable: bool, limit: usize) -> i64 {
+        if self.phase == FAILED { return 28; }
+        if self.phase != CONNECTED { return 0; }
+        var bits = if readable { 1i64 } else { 0i64 };
+        if self.eof { bits |= 0x2011; }
+        if self.writable && self.queued() < limit { bits |= 4; }
+        return bits;
+    }
+    // Worker events: connecting, established, closing, closed, failed,
+    // write fault, end of input. A remote FIN need not close the write side.
+    pub fn event(inout self, state: u32, ready: bool, inout error: u32) -> i64 {
+        if self.phase == 0 { return NOTCONN; }
+        if state == 1 || state == 3 { return 0; }
+        if state == 2 {
+            if self.phase == CONNECTING { self.phase = CONNECTED; error = 0; }
+            self.writable = ready;
+        } else if state == 4 || state == 5 || state == 6 {
+            self.writable = false;
+            if self.phase == CONNECTING || state == 6 {
+                self.failure = if state == 6 { -104i64 } else { REFUSED };
+                self.phase = FAILED;
+                error = (-self.failure) as u32;
+            } else { self.eof = true; }
+        } else if state == 7 { self.eof = true; }
+        else { return INVALID; }
+        return 0;
+    }
+    pub fn send(inout self, data: Slice[u8], limit: usize) -> i64 can(Alloc) {
+        if data.len() == 0 { return 0; }
+        let status = self.status();
+        if status != 0 { return status; }
+        let live = self.queued();
+        if live >= limit { return AGAIN; }
+        let n = min(data.len(), limit - live);
+        if self.head >= live && self.head > 0 {
+            for i in 0usize..live { self.bytes.at[i] = self.bytes.at[self.head + i]; }
+            self.bytes.truncate(live);
+            self.head = 0;
+        }
+        try self.bytes.extend_from_slice(data[..n]) else |e| return NOMEM;
+        return n as i64;
+    }
+    // Acknowledge only what the device accepted from the preceding window.
+    pub fn output(inout self, ack: usize, dst: MutSlice[u8]) -> i64 {
+        if ack > self.queued() || ack > 65536 { return INVALID; }
+        self.head += ack;
+        let n = min(self.queued(), min(65536usize, dst.len()));
+        for i in 0usize..n { dst[i] = self.bytes.at[self.head + i]; }
+        return n as i64;
+    }
+}

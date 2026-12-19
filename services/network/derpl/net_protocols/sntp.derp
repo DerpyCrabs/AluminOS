@@ -1,0 +1,67 @@
+import wire.{ clear, put64, unicast, wide };
+
+pub fn local_number(server: Slice[u8], seed: u64) -> u16
+ensures(result == 0u16 || result >= 49152u16) {
+    if server.len() != 4 || !unicast(server[0]) { return 0; }
+    return 49152u16 + (seed & 16383) as u16;
+}
+
+pub fn request(cookie: u64, out: MutSlice[u8]) -> bool
+ensures(result == (cookie != 0u64 && out.len() >= 48usize)) {
+    if cookie == 0 || out.len() < 48 { return false; }
+    clear(out[..48]);
+    out[0] = 0x23;
+    put64(out, 40, cookie);
+    return true;
+}
+
+fn timestamp(t: u64) -> u64
+ensures(result < 4294967296000u64) {
+    let seconds = ((t >> 32) as u32) -% 2208988800u32;
+    return (seconds as u64) * 1000 + (((t & 0xffffffffu64) * 1000) >> 32);
+}
+
+fn valid(mode: u8, stratum: u8) -> bool
+ensures(result == ((mode == 36u8 || mode == 100u8 || mode == 164u8) && stratum > 0u8 && stratum <= 15u8)) {
+    return (mode >> 6) != 3 && (mode & 63) == 36 && stratum >= 1 && stratum <= 15;
+}
+
+pub fn reply(p: Slice[u8], cookie: u64) -> u64
+ensures(result == u64.MAX || (result < 4294967296000u64 && p.len() >= 48usize && valid(p[0], p[1]))) {
+    if p.len() < 48 || !valid(p[0], p[1]) || wide(p, 24) != cookie || wide(p, 32) == 0 { return u64.MAX; }
+    let t = wide(p, 40);
+    if t == 0 { return u64.MAX; }
+    return timestamp(t);
+}
+
+@repr(C)
+pub struct NpClock {
+    pub next_ms: u64 = 0u64, pub cookie: u64 = 0u64, pub sent: u64 = 0u64,
+    pub unix_ms: u64 = 0u64, pub publish: bool = false, pub send: bool = false,
+}
+
+// Give the caller one chance to generate a nonce and enqueue a datagram.
+// A failed enqueue leaves no outstanding cookie.
+pub fn poll(clock: NpClock, now: u64, configured: bool, peer: bool, p: Slice[u8]) -> NpClock
+ensures(!result.send || (configured && result.cookie == 0u64))
+ensures(!result.publish || (peer && clock.cookie != 0u64 && now >= clock.sent && now - clock.sent <= 4000u64)) {
+    var c = clock;
+    c.publish = false;
+    c.send = false;
+    if peer && c.cookie != 0 && now >= c.sent && now - c.sent <= 4000 {
+        let unix = reply(p, c.cookie);
+        if unix < 4294967296000u64 {
+            c.unix_ms = unix + (now - c.sent) / 2;
+            c.publish = true;
+            c.cookie = 0;
+            c.next_ms = saturating_add(now, 3600000u64);
+        }
+    }
+    if now >= c.next_ms {
+        c.cookie = 0;
+        c.next_ms = saturating_add(now, 16000u64);
+        c.send = configured;
+        c.sent = now;
+    }
+    return c;
+}

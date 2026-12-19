@@ -2,7 +2,8 @@
 use crate::{
     Error, Transport, Width,
     pci::Modern,
-    queue::{Layout, SplitQueue},
+    queue::SplitQueue,
+    vq_ffi::{check, VqJob},
 };
 use aluminos_input::{
     Axis, Button, Capabilities, Event, InputSink, InputSource, Key, KeyState, Led,
@@ -93,14 +94,11 @@ pub struct Driver<T: Transport, const N: usize = 64> {
     transport: Modern<T>,
     eventq: SplitQueue<T::Memory, N>,
     statusq: SplitQueue<T::Memory, N>,
-    event_notify: u64,
-    status_notify: u64,
     config: Config,
     held: [u8; 128],
     batch: [Event; BATCH],
     batch_len: usize,
     discard: bool,
-    failed: bool,
     resync_pending: bool,
     interrupts: bool,
 }
@@ -109,11 +107,11 @@ impl<T: crate::InterruptSetup, const N: usize> Driver<T,N> {
     /// Any partial failure quarantines queues and defers input resynchronization.
     pub fn enable_interrupts(&mut self,route:&T::Route)->Result<(),Error> {
         let result=(|| {
-            if self.failed || self.interrupts {return Err(Error::Status);}
+            if self.transport.failed() || self.interrupts {return Err(Error::Status);}
             self.healthy()?;
             let vector=self.transport.prepare_interrupts(route)?;
             if self.transport.generation()?!=self.config.generation {return Err(Error::Config);}
-            self.transport.route_pair_interrupts(vector)?;
+            self.transport.route_interrupts(vector)?;
             self.transport.activate_interrupts()?;
             self.interrupts=true;
             Ok(())
@@ -128,38 +126,22 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         let result = (|| {
             transport.initialize(reset_attempts)?;
             let config = Config::read(&mut transport)?;
-            let limit = u16::try_from(N).map_err(|_| Error::Queue)?;
-            let event_size = transport.queue_size(0, limit)?;
-            let status_size = transport.queue_size(1, limit)?;
-            let layout = Layout::new(event_size, 8)?;
-            let mut eventq = SplitQueue::new(transport.allocate(layout)?, layout)?;
-            let layout = Layout::new(status_size, 8)?;
-            let mut statusq = SplitQueue::new(transport.allocate(layout)?, layout)?;
-            for id in 0..event_size {
-                eventq.submit(id, 8, true)?;
-            }
-            eventq.before_doorbell();
-            let event_notify = transport.configure_queue(0, event_size, eventq.addresses())?;
-            statusq.before_doorbell();
-            let status_notify = transport.configure_queue(1, status_size, statusq.addresses())?;
+            let mut eventq = transport.queue(0)?;
+            let statusq = transport.queue(1)?;
             transport.finish()?;
-            eventq.before_doorbell();
-            transport.notify(0, event_notify)?;
-            Ok((config, eventq, statusq, event_notify, status_notify))
+            transport.kick(0, &mut eventq)?;
+            Ok((eventq, statusq, config))
         })();
         match result {
-            Ok((config, eventq, statusq, event_notify, status_notify)) => Ok(Self {
+            Ok((eventq, statusq, config)) => Ok(Self {
                 transport,
                 eventq,
                 statusq,
-                event_notify,
-                status_notify,
                 config,
                 held: [0; 128],
                 batch: [Event::Resynchronize; BATCH],
                 batch_len: 0,
                 discard: false,
-                failed: false,
                 resync_pending: false,
                 interrupts: false,
             }),
@@ -257,17 +239,14 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         }
     }
     fn healthy(&mut self)->Result<(),Error> {
-        if self.failed || self.transport.status()?!=15 {return Err(Error::Status);}
-        let isr=if self.interrupts {0} else {self.transport.read_isr()?};
-        if isr&2!=0 || self.transport.generation()?!=self.config.generation {return Err(Error::Config);}
-        Ok(())
+        self.transport.health(self.config.generation)
     }
     /// Arm both queues, then recheck completion indexes without consuming input.
     /// A false result still requires an IRQ observation in the owner's park
     /// predicate. Backpressure suppresses notifications until pending input drains.
     pub fn prepare_wait(&mut self,arm:bool)->Result<bool,Error> {
         let result=(|| {
-            if self.failed {return Err(Error::Status);}
+            if self.transport.failed() {return Err(Error::Status);}
             if !self.interrupts {return Ok(false);}
             self.healthy()?;
             if !arm {
@@ -284,34 +263,26 @@ impl<T: Transport, const N: usize> Driver<T, N> {
     }
     fn service(&mut self, budget: usize, sink: &mut dyn InputSink) -> Result<usize, Error> {
         self.healthy()?;
-        for _ in 0..N {
-            if self.statusq.pop_used()?.is_none() {
-                break;
-            }
-        }
+        self.transport.reap(&mut self.statusq, N)?;
         let mut count = 0;
         for _ in 0..budget {
-            let Some(c) = self.eventq.pop_used()? else {
+            let Some((c, reply)) = self.transport.pop(0, &mut self.eventq)? else {
                 break;
             };
-            if c.len != 8 {
-                return Err(Error::Queue);
-            }
+            let done = self.transport.reply(reply)?;
             let kind = self.eventq.read_buffer(c.id, 0, Width::U16)? as u16;
             let code = self.eventq.read_buffer(c.id, 2, Width::U16)? as u16;
             let value = self.eventq.read_buffer(c.id, 4, Width::U32)? as u32;
             self.event(kind, code, value, sink);
-            self.eventq.submit(c.id, 8, true)?;
+            self.eventq.post(done.refill)?;
             count += 1;
         }
         if count != 0 {
-            self.eventq.before_doorbell();
-            self.transport.notify(0, self.event_notify)?;
+            self.transport.kick(0, &mut self.eventq)?;
         }
         Ok(count)
     }
     fn fail(&mut self, sink: Option<&mut dyn InputSink>) {
-        self.failed = true;
         self.lost();
         self.transport.fail();
         self.resync_pending = sink.is_none();
@@ -368,7 +339,7 @@ impl<T: Transport, const N: usize> InputSource for Driver<T, N> {
         match self.service(budget, sink) {
             Ok(n) => Ok(n),
             Err(e) => {
-                if !self.failed {
+                if !self.transport.failed() {
                     self.fail(Some(sink));
                 }
                 Err(native_error(e))
@@ -381,30 +352,25 @@ impl<T: Transport, const N: usize> InputSource for Driver<T, N> {
             Led::CapsLock => 1,
             Led::ScrollLock => 2,
         };
-        if self.failed {
+        if self.transport.failed() {
             return Err(aluminos_input::Error::Device);
         }
         if !bit(&self.config.leds, code) {
             return Err(aluminos_input::Error::Unsupported);
         }
         let result = (|| {
-            if self.transport.status()? != 15 {
-                return Err(Error::Status);
-            }
-            for _ in 0..N {
-                if self.statusq.pop_used()?.is_none() {
-                    break;
-                }
-            }
-            let id = self.statusq.free_id().ok_or(Error::Busy)?;
+            self.healthy()?;
+            self.transport.reap(&mut self.statusq, N)?;
+            let selection = self.transport.job(VqJob { index: 1, ..Default::default() });
+            check(selection.status)?;
+            let id = selection.request.head as u16;
             self.statusq.write_buffer(id, 0, Width::U16, 0x11)?;
             self.statusq
                 .write_buffer(id, 2, Width::U16, u64::from(code))?;
             self.statusq
                 .write_buffer(id, 4, Width::U32, u64::from(enabled))?;
-            self.statusq.submit(id, 8, false)?;
-            self.statusq.before_doorbell();
-            self.transport.notify(1, self.status_notify)
+            self.statusq.post(selection.request)?;
+            self.transport.kick(1, &mut self.statusq)
         })();
         if let Err(e) = result {
             if e != Error::Busy {

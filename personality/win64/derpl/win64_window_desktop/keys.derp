@@ -1,0 +1,159 @@
+@repr(C)
+pub struct Key { pub vk: u8 = 0, pub scan: u8 = 0, pub extended: bool = false }
+
+pub fn hid(code: u32) -> Key {
+    if code >= 58 && code <= 67 { return Key { vk: (code + 54) as u8, scan: (code + 1) as u8, ..default }; }
+    if code == 4 { return Key { vk: 65, scan: 0x1E, extended: false }; }
+    if code == 5 { return Key { vk: 66, scan: 0x30, extended: false }; }
+    if code == 6 { return Key { vk: 67, scan: 0x2E, extended: false }; }
+    if code == 7 { return Key { vk: 68, scan: 0x20, extended: false }; }
+    if code == 8 { return Key { vk: 69, scan: 0x12, extended: false }; }
+    if code == 9 { return Key { vk: 70, scan: 0x21, extended: false }; }
+    if code == 10 { return Key { vk: 71, scan: 0x22, extended: false }; }
+    if code == 11 { return Key { vk: 72, scan: 0x23, extended: false }; }
+    if code == 12 { return Key { vk: 73, scan: 0x17, extended: false }; }
+    if code == 13 { return Key { vk: 74, scan: 0x24, extended: false }; }
+    if code == 14 { return Key { vk: 75, scan: 0x25, extended: false }; }
+    if code == 15 { return Key { vk: 76, scan: 0x26, extended: false }; }
+    if code == 16 { return Key { vk: 77, scan: 0x32, extended: false }; }
+    if code == 17 { return Key { vk: 78, scan: 0x31, extended: false }; }
+    if code == 18 { return Key { vk: 79, scan: 0x18, extended: false }; }
+    if code == 19 { return Key { vk: 80, scan: 0x19, extended: false }; }
+    if code == 20 { return Key { vk: 81, scan: 0x10, extended: false }; }
+    if code == 21 { return Key { vk: 82, scan: 0x13, extended: false }; }
+    if code == 22 { return Key { vk: 83, scan: 0x1F, extended: false }; }
+    if code == 23 { return Key { vk: 84, scan: 0x14, extended: false }; }
+    if code == 24 { return Key { vk: 85, scan: 0x16, extended: false }; }
+    if code == 25 { return Key { vk: 86, scan: 0x2F, extended: false }; }
+    if code == 26 { return Key { vk: 87, scan: 0x11, extended: false }; }
+    if code == 27 { return Key { vk: 88, scan: 0x2D, extended: false }; }
+    if code == 28 { return Key { vk: 89, scan: 0x15, extended: false }; }
+    if code == 29 { return Key { vk: 90, scan: 0x2C, extended: false }; }
+    if code == 30 { return Key { vk: 49, scan: 0x02, extended: false }; }
+    if code == 31 { return Key { vk: 50, scan: 0x03, extended: false }; }
+    if code == 32 { return Key { vk: 51, scan: 0x04, extended: false }; }
+    if code == 33 { return Key { vk: 52, scan: 0x05, extended: false }; }
+    if code == 34 { return Key { vk: 53, scan: 0x06, extended: false }; }
+    if code == 35 { return Key { vk: 54, scan: 0x07, extended: false }; }
+    if code == 36 { return Key { vk: 55, scan: 0x08, extended: false }; }
+    if code == 37 { return Key { vk: 56, scan: 0x09, extended: false }; }
+    if code == 38 { return Key { vk: 57, scan: 0x0A, extended: false }; }
+    if code == 39 { return Key { vk: 48, scan: 0x0B, extended: false }; }
+    if code == 40 { return Key { vk: 0x0D, scan: 0x1C, extended: false }; }
+    if code == 41 { return Key { vk: 0x1B, scan: 0x01, extended: false }; }
+    if code == 42 { return Key { vk: 0x08, scan: 0x0E, extended: false }; }
+    if code == 43 { return Key { vk: 0x09, scan: 0x0F, extended: false }; }
+    if code == 44 { return Key { vk: 0x20, scan: 0x39, extended: false }; }
+    if code == 45 { return Key { vk: 0xBD, scan: 0x0C, extended: false }; }
+    if code == 46 { return Key { vk: 0xBB, scan: 0x0D, extended: false }; }
+    if code == 47 { return Key { vk: 0xDB, scan: 0x1A, extended: false }; }
+    if code == 48 { return Key { vk: 0xDD, scan: 0x1B, extended: false }; }
+    if code == 49 { return Key { vk: 0xDC, scan: 0x2B, extended: false }; }
+    if code == 51 { return Key { vk: 0xBA, scan: 0x27, extended: false }; }
+    if code == 52 { return Key { vk: 0xDE, scan: 0x28, extended: false }; }
+    if code == 53 { return Key { vk: 0xC0, scan: 0x29, extended: false }; }
+    if code == 54 { return Key { vk: 0xBC, scan: 0x33, extended: false }; }
+    if code == 55 { return Key { vk: 0xBE, scan: 0x34, extended: false }; }
+    if code == 56 { return Key { vk: 0xBF, scan: 0x35, extended: false }; }
+    if code == 57 { return Key { vk: 0x14, scan: 0x3A, extended: false }; }
+    if code == 68 { return Key { vk: 0x7A, scan: 0x57, extended: false }; }
+    if code == 69 { return Key { vk: 0x7B, scan: 0x58, extended: false }; }
+    if code == 71 { return Key { vk: 0x91, scan: 0x46, extended: false }; }
+    if code == 73 { return Key { vk: 0x2D, scan: 0x52, extended: true }; }
+    if code == 74 { return Key { vk: 0x24, scan: 0x47, extended: true }; }
+    if code == 75 { return Key { vk: 0x21, scan: 0x49, extended: true }; }
+    if code == 76 { return Key { vk: 0x2E, scan: 0x53, extended: true }; }
+    if code == 77 { return Key { vk: 0x23, scan: 0x4F, extended: true }; }
+    if code == 78 { return Key { vk: 0x22, scan: 0x51, extended: true }; }
+    if code == 79 { return Key { vk: 0x27, scan: 0x4D, extended: true }; }
+    if code == 80 { return Key { vk: 0x25, scan: 0x4B, extended: true }; }
+    if code == 81 { return Key { vk: 0x28, scan: 0x50, extended: true }; }
+    if code == 82 { return Key { vk: 0x26, scan: 0x48, extended: true }; }
+    if code == 83 { return Key { vk: 0x90, scan: 0x45, extended: false }; }
+    if code == 224 { return Key { vk: 0xA2, scan: 0x1D, extended: false }; }
+    if code == 225 { return Key { vk: 0xA0, scan: 0x2A, extended: false }; }
+    if code == 226 { return Key { vk: 0xA4, scan: 0x38, extended: false }; }
+    if code == 227 { return Key { vk: 0x5B, scan: 0x5B, extended: true }; }
+    if code == 228 { return Key { vk: 0xA3, scan: 0x1D, extended: true }; }
+    if code == 229 { return Key { vk: 0xA1, scan: 0x36, extended: false }; }
+    if code == 230 { return Key { vk: 0xA5, scan: 0x38, extended: true }; }
+    if code == 231 { return Key { vk: 0x5C, scan: 0x5C, extended: true }; }
+    return Key { ..default };
+}
+
+pub fn map_key(code: u32, mode: u32) -> u32 {
+    let keys = [0u8, 27u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 48u8,
+        45u8, 61u8, 8u8, 9u8, 81u8, 87u8, 69u8, 82u8, 84u8, 89u8, 85u8, 73u8,
+        79u8, 80u8, 91u8, 93u8, 13u8, 17u8, 65u8, 83u8, 68u8, 70u8, 71u8, 72u8,
+        74u8, 75u8, 76u8, 59u8, 39u8, 96u8, 16u8, 92u8, 90u8, 88u8, 67u8, 86u8,
+        66u8, 78u8, 77u8, 44u8, 46u8, 47u8, 16u8, 42u8, 18u8, 32u8];
+    if mode == 0 || mode == 4 {
+        for i in 0usize..58usize {
+            if (keys[i] as u32) == code { return i as u32; }
+        }
+    }
+    if (mode == 1 || mode == 3) && (code & 255) < 58 { return keys[(code & 255) as usize] as u32; }
+    if mode == 2 && code >= 48 && code <= 90 { return code; }
+    return 0;
+}
+
+pub fn lparam(scan: u8, extended: bool, down: bool, was: bool) -> u64 {
+    var lp = 1u64 | ((scan as u64) << 16);
+    if extended { lp |= 0x1000000; } if !down { lp |= 0xc0000000; } else if was { lp |= 0x40000000; }
+    return lp;
+}
+
+pub fn character(vk: u8, shift: bool, caps: bool) -> u16 {
+    if vk >= 65 && vk <= 90 {
+        if shift != caps { return vk as u16; }
+        return (vk + 32) as u16;
+    }
+    if vk == 8 || vk == 9 || vk == 13 || vk == 27 || vk == 32 { return vk as u16; }
+    if vk >= 48 && vk <= 57 {
+        let digits: Slice[u8] = ")!@#$%^&*(";
+        if shift { return digits[(vk - 48) as usize] as u16; }
+        return vk as u16;
+    }
+    let plain: Slice[u8] = ";=,-./`[\\]'";
+    let high: Slice[u8] = ":+<_>?~{|}\"";
+    var i = 0usize;
+    if vk >= 186 && vk <= 192 { i = (vk - 186) as usize; } else if vk >= 219 && vk <= 222 { i = (vk - 212) as usize; } else { return 0; }
+    if shift { return high[i] as u16; }
+    return plain[i] as u16;
+}
+
+pub struct Keyboard { pub states: [u8; 256] }
+
+impl Keyboard {
+    pub fn down(self, vk: u8) -> bool { return self.states[vk as usize] & 128 != 0; }
+
+    pub fn set(inout self, vk: u8, down: bool) {
+        let i = vk as usize;
+        var bits = self.states[i] & 1;
+        if down && !self.down(vk) && (vk == 20 || vk == 144 || vk == 145) { bits ^= 1; }
+        if down { bits |= 128; }
+        self.states[i] = bits;
+        if vk >= 160 && vk <= 165 {
+            let a = i & 254;
+            let j = 16 + (a - 160) / 2;
+            self.states[j] = (self.states[j] & 1) | ((self.states[a] | self.states[a + 1]) & 128);
+        }
+    }
+
+    pub fn modifiers(self) -> u64 {
+        let codes = [1u8, 2u8, 16u8, 17u8, 4u8, 5u8, 6u8];
+        var value = 0u64;
+        for i in 0usize..7usize {
+            if self.down(codes[i]) { value |= 1u64 << (i as u32); }
+        }
+        return value;
+    }
+
+    pub fn pointer(self) -> u64 {
+        let mk = self.modifiers();
+        let buttons = ((mk & 3) << 4) | ((mk & 112) << 2);
+        var flags = 0x2002u64 | buttons;
+        if buttons != 0 { flags |= 4; }
+        return (flags << 16) | 1;
+    }
+}

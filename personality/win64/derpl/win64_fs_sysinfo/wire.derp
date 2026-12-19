@@ -1,0 +1,132 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ is_valid_utf8 };
+@repr(C)
+pub struct WfsBytes { pub ptr: *u8, pub len: usize }
+@repr(C)
+pub struct WfsOutput { pub ptr: *mut u8, pub len: usize }
+@repr(C)
+pub struct WfsResult { pub value: u64, pub aux: u64, pub error: u32, pub flags: u32 }
+pub fn ok(v: u64) -> WfsResult { return WfsResult { value: v, aux: 0, error: 0, flags: 0 }; }
+pub fn fail(e: u32) -> WfsResult { return WfsResult { value: 0, aux: 0, error: e, flags: 0 }; }
+pub fn status(r: Result[(), u32]) -> WfsResult { return match r { Ok(_) => ok(1), Err(e) => fail(e) }; }
+pub fn scalar(r: Result[u64, u32]) -> WfsResult { return match r { Ok(v) => ok(v), Err(e) => fail(e) }; }
+pub fn dupe(s: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
+    let a = try StrBuf.from_slice(s) else |e| return Err(8u32);
+    return Ok(move a);
+}
+pub fn done(own s: StrBuf) -> Result[StrBuf, u32] can(Alloc) {
+    if s.failed() { (move s).dispose(); return Err(8u32); }
+    return Ok(move s);
+}
+pub fn fits(p: usize, n: usize) -> bool { return n == 0 || (p != 0 && n <= isize.MAX as usize && n <= usize.MAX - p); }
+impl WfsBytes {
+    pub fn bytes(self) -> Result[Slice[u8], u32] {
+        ensure(fits(self.ptr as usize, self.len), 87u32);
+        if self.len == 0 { return Ok(""); }
+        return trust(RawPtr) { Ok(slice_from_raw(self.ptr, self.len)) };
+    }
+    pub fn text(self) -> Result[Slice[u8], u32] {
+        let s = try self.bytes();
+        ensure(is_valid_utf8(s), 87u32);
+        return Ok(s);
+    }
+}
+impl WfsOutput {
+    pub fn send(self, s: Slice[u8]) -> WfsResult {
+        var r = ok(s.len() as u64);
+        if s.len() == 0 { return r; }
+        if self.len < s.len() || ptr_is_null(self.ptr) { r.error = 122; return r; }
+        if !fits(self.ptr as usize, s.len()) { return fail(87); }
+        let dst = trust(RawPtr) { mut_slice_from_raw(self.ptr, s.len()) };
+        for i in 0usize..s.len() { dst[i] = s[i]; }
+        return r;
+    }
+    pub fn buffer(self, own res: Result[StrBuf, u32]) -> WfsResult can(Alloc) {
+        let b = try move res else |e| return fail(e);
+        defer (move b).dispose();
+        return self.send(b.as_slice());
+    }
+    // Text lengths count code units. A short buffer is untouched and includes the terminator in its required length.
+    pub fn text(self, s: Slice[u8], wide: bool, include_zero: bool) -> WfsResult can(Alloc) {
+        var b = StrBuf.new();
+        defer (move b).dispose();
+        encode(inout b, s, wide);
+        b.write_byte(0);
+        if wide { b.write_byte(0); }
+        if b.failed() { return fail(8); }
+        var r = self.send(b.as_slice());
+        if wide { r.value /= 2; }
+        if r.error == 0 && !include_zero { r.value -= 1; }
+        return r;
+    }
+    pub fn string(self, own res: Result[StrBuf, u32], wide: bool, include_zero: bool) -> WfsResult can(Alloc) {
+        let b = try move res else |e| return fail(e);
+        defer (move b).dispose();
+        return self.text(b.as_slice(), wide, include_zero);
+    }
+}
+pub fn zeros(n: usize) -> Result[StrBuf, u32] can(Alloc) {
+    var b = try StrBuf.with_capacity(n) else |e| return Err(8u32);
+    for i in 0usize..n { b.write_byte(0); }
+    return done(move b);
+}
+pub fn put(inout b: StrBuf, at: usize, n: usize, v: u64) {
+    for i in 0usize..n { let _ = b.set_byte(at + i, (v >> ((8 * i) as u32)) as u8); }
+}
+pub fn read(s: Slice[u8], at: usize, n: usize) -> u64 {
+    var v = 0u64;
+    for i in 0usize..n { v |= (s[at + i] as u64) << ((8 * i) as u32); }
+    return v;
+}
+fn unit(inout b: StrBuf, v: u32) can(Alloc) {
+    b.write_byte(v as u8);
+    b.write_byte((v >> 8) as u8);
+}
+pub fn encode(inout b: StrBuf, s: Slice[u8], wide: bool) can(Alloc) {
+    if !wide { b.append(s); return; }
+    var i = 0usize;
+    while i < s.len() {
+        let lead = s[i];
+        i += 1;
+        var v = lead as u32;
+        if lead >= 128 {
+            let count = if lead < 224 { 1usize } else if lead < 240 { 2usize } else { 3usize };
+            v &= 63u32 >> (count as u32);
+            if count > s.len() - i { unit(inout b, 65533); break; }
+            for j in 0usize..count { v = (v << 6) | ((s[i + j] & 63) as u32); }
+            i += count;
+        }
+        if v >= 65536 { v -= 65536; unit(inout b, 0xd800 + (v >> 10)); v = 0xdc00 + (v & 1023); }
+        unit(inout b, v);
+    }
+}
+fn scalar_utf8(inout b: StrBuf, v: u32) can(Alloc) {
+    if v < 128 { b.write_byte(v as u8); return; }
+    if v < 2048 { b.write_byte(192 | ((v >> 6) as u8)); }
+    else {
+        if v < 65536 { b.write_byte(224 | ((v >> 12) as u8)); }
+        else { b.write_byte(240 | ((v >> 18) as u8)); b.write_byte(128 | (((v >> 12) & 63) as u8)); }
+        b.write_byte(128 | (((v >> 6) & 63) as u8));
+    }
+    b.write_byte(128 | ((v & 63) as u8));
+}
+pub fn decode(s: Slice[u8], strict: bool) -> Result[StrBuf, u32] can(Alloc) {
+    ensure(s.len() % 2 == 0, 87u32);
+    var b = StrBuf.new();
+    errdefer (move b).dispose();
+    var i = 0usize;
+    while i < s.len() {
+        var v = read(s, i, 2) as u32;
+        i += 2;
+        if v >= 0xd800 && v <= 0xdfff {
+            let w = if i < s.len() { read(s, i, 2) as u32 } else { 0u32 };
+            if v < 0xdc00 && w >= 0xdc00 && w <= 0xdfff {
+                v = 65536 + ((v - 0xd800) << 10) + (w - 0xdc00);
+                i += 2;
+            } else { ensure(!strict, 87u32); v = 65533; }
+        }
+        scalar_utf8(inout b, v);
+    }
+    ensure(!b.failed(), 8u32);
+    return Ok(move b);
+}

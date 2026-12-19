@@ -1,0 +1,483 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+import sid.{ Sid, SESSION_SID, logon_sid, well_known, integrity, integrity_rid, valid, word, put32 };
+import acl.{ ace, entries, short, begin_acl, finish_acl, validate_ace };
+
+pub const FIRST: u64 = 0x36000004u64;
+pub const END: u64 = 0x37000000u64;
+pub const ALL: u32 = 0xf01ffu32;
+pub const MAXIMUM_ALLOWED: u32 = 0x02000000u32;
+const QUERY: u32 = 8u32;
+const ASSIGN_PRIMARY: u32 = 1u32;
+const DUPLICATE: u32 = 2u32;
+const ADJUST_DEFAULT: u32 = 128u32;
+
+fn contains(ids: Slice[Sid], principal: Slice[u8]) -> bool {
+    for i in 0usize..ids.len() {
+        if slice_eq(ids[i].bytes(), principal) { return true; }
+    }
+    return false;
+}
+fn same_list(a: Slice[Sid], b: Slice[Sid]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if !slice_eq(a[i].bytes(), b[i].bytes()) { return false; }
+    }
+    return true;
+}
+pub linear struct Token {
+    installed: bool, pub kind: u32, pub level: u32, pub integrity: u32, pub restricted: bool,
+    groups: Vec[Sid], denied: Vec[Sid], restricting: Vec[Sid], pub dacl: StrBuf,
+}
+pub fn session(luid: u64) -> Result[Token, u32] can(Alloc) {
+    var groups = Vec::[Sid].new();
+    errdefer (move groups).dispose();
+    try groups.push(logon_sid(luid)) else |e| return Err(8u32);
+    let kinds: [u32; 3] = [1, 11, 27];
+    for i in 0usize..3usize { try groups.push(try well_known(kinds[i])) else |e| return Err(8u32); }
+    var dacl = try begin_acl(2);
+    errdefer (move dacl).dispose();
+    try ace(inout dacl, 0, 0, 0x10000000, SESSION_SID[..]);
+    try finish_acl(inout dacl, 1);
+    return Ok(Token { installed: false, kind: 1, level: 2, integrity: 8192, restricted: false, groups: move groups, denied: Vec::[Sid].new(), restricting: Vec::[Sid].new(), dacl: move dacl });
+}
+impl Token {
+    pub fn dispose(own self) can(Alloc) {
+        let Token { installed: _, kind: _, level: _, integrity: _, restricted: _, groups, denied, restricting, dacl } = move self;
+        (move groups).dispose();
+        (move denied).dispose();
+        (move restricting).dispose();
+        (move dacl).dispose();
+    }
+    fn copy(self) -> Result[Token, u32] can(Alloc) {
+        let groups = try self.groups.clone() else |e| return Err(8u32);
+        errdefer (move groups).dispose();
+        let denied = try self.denied.clone() else |e| return Err(8u32);
+        errdefer (move denied).dispose();
+        let restricting = try self.restricting.clone() else |e| return Err(8u32);
+        errdefer (move restricting).dispose();
+        let dacl = try self.dacl.clone() else |e| return Err(8u32);
+        return Ok(Token { installed: self.installed, kind: self.kind, level: self.level, integrity: self.integrity, restricted: self.restricted, groups: move groups, denied: move denied, restricting: move restricting, dacl: move dacl });
+    }
+    pub fn same_identity(self, other: Token) -> bool {
+        return self.kind == other.kind && self.level == other.level && self.integrity == other.integrity &&
+        self.restricted == other.restricted && slice_eq(self.dacl.as_slice(), other.dacl.as_slice()) &&
+        same_list(self.groups.as_slice(), other.groups.as_slice()) && same_list(self.denied.as_slice(), other.denied.as_slice()) &&
+        same_list(self.restricting.as_slice(), other.restricting.as_slice());
+    }
+    fn normal(self, principal: Slice[u8], deny: bool) -> bool {
+        return (slice_eq(principal, SESSION_SID[..]) || contains(self.groups.as_slice(), principal)) &&
+        (deny || !contains(self.denied.as_slice(), principal));
+    }
+    pub fn member(self, principal: Slice[u8]) -> bool {
+        return self.normal(principal, false) && (self.restricting.is_empty() || contains(self.restricting.as_slice(), principal));
+    }
+    pub fn restrict(self, flags: u32, disable: Slice[Sid], limits: Slice[Sid]) -> Result[Token, u32] can(Alloc) {
+        ensure(flags <= 1, 50u32);
+        var t = try self.copy();
+        errdefer (move t).dispose();
+        t.restricted = true;
+        for i in 0usize..disable.len() {
+            if t.normal(disable[i].bytes(), false) { try t.denied.push(disable[i]) else |e| return Err(8u32); }
+        }
+        if limits.len() != 0 {
+            if t.restricting.is_empty() {
+                try t.restricting.extend_from_slice(limits) else |e| return Err(8u32);
+            } else {
+                t.restricting.retain(|id| { return contains(limits, id.bytes()); });
+                ensure(!t.restricting.is_empty(), 5u32);
+            }
+        }
+        return Ok(move t);
+    }
+    fn set_information(inout self, class: u32, len: u32, data: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        ensure(!self.installed, 50u32);
+        if class == 6 {
+            ensure(len >= 8, 122u32);
+            let _ = try entries(data);
+            let next = try StrBuf.from_slice(data) else |e| return Err(8u32);
+            let prev = replace(inout self.dacl, move next);
+            (move prev).dispose();
+        } else if class == 25 {
+            ensure(len >= 16, 122u32);
+            let rid = try integrity_rid(data);
+            ensure(rid <= self.integrity, 5u32);
+            self.integrity = rid;
+        } else { return Err(50u32); }
+        return Ok(());
+    }
+    fn pass(self, acl: Slice[u8], end: usize, generic: [u32; 4], limited: bool) -> Result[u32, u32] {
+        var decided = 0u32;
+        var allowed = 0u32;
+        var at = 8usize;
+        while at < end {
+            let size = short(acl, at + 2);
+            let a = acl[at..at + size];
+            at += size;
+            ensure(a[0] <= 1, 50u32);
+            ensure(size >= 16 && valid(a[8..]), 1336u32);
+            if (a[1] & 8) != 0 { continue; }
+            let deny = a[0] == 1;
+            let applies = if limited { contains(self.restricting.as_slice(), a[8..]) } else { self.normal(a[8..], deny) };
+            if !applies { continue; }
+            var mask = word(a, 4);
+            for i in 0usize..4usize {
+                if (mask & (0x80000000u32 >> i as u32)) != 0 { mask |= generic[i]; }
+            }
+            if !deny { allowed |= mask & ~decided; }
+            decided |= mask;
+        }
+        return Ok(allowed & 0x0fffffff);
+    }
+    pub fn allowed(self, acl: Slice[u8], generic: [u32; 4]) -> Result[u32, u32] {
+        let info = try entries(acl);
+        let normal = try self.pass(acl, info.used, generic, false);
+        if self.restricting.is_empty() { return Ok(normal); }
+        return Ok(normal & (try self.pass(acl, info.used, generic, true)));
+    }
+    pub fn check(self, acl: Slice[u8], desired: u32, generic: [u32; 4]) -> Result[bool, u32] {
+        ensure(self.kind == 2 && self.level >= 1, 1346u32);
+        ensure((desired & MAXIMUM_ALLOWED) == 0, 50u32);
+        ensure((desired & 0xf0000000) == 0, 1360u32);
+        let mask = try self.allowed(acl, generic);
+        return Ok((mask & desired) == desired);
+    }
+    pub fn access_check(self, dacl: Slice[u8], sacl: Slice[u8], desired: u32, generic: [u32; 4]) -> Result[u32, u32] {
+        ensure(self.kind == 2 && self.level >= 1, 1346u32);
+        ensure((desired & 0xf0000000) == 0, 1360u32);
+        var mask = try self.allowed(dacl, generic);
+        if sacl.len() != 0 {
+            let info = try entries(sacl);
+            var at = 8usize;
+            while at < info.used {
+                let size = short(sacl, at + 2);
+                let a = sacl[at..at + size];
+                at += size;
+                ensure(a[0] == 17, 50u32);
+                ensure(size == 20, 1336u32);
+                let policy = word(a, 4);
+                try validate_ace(17, a[1] as u32, policy, a[8..]);
+                if (a[1] & 8) != 0 || self.integrity >= word(a, 16) { continue; }
+                if (policy & 1) != 0 { mask &= ~(generic[1] | 0xd0000u32); }
+                if (policy & 2) != 0 { mask &= ~(generic[0] | 0x20000u32); }
+                if (policy & 4) != 0 { mask &= ~generic[2]; }
+            }
+        }
+        let required = desired & ~MAXIMUM_ALLOWED;
+        ensure((mask & required) == required, 5u32);
+        if (desired & MAXIMUM_ALLOWED) != 0 {
+            mask &= ~MAXIMUM_ALLOWED;
+            ensure(mask != 0, 5u32);
+            return Ok(mask);
+        }
+        return Ok(required);
+    }
+}
+
+pub linear struct TokenHandle { pid: u32, handle: u64, grant: u32, id: u64 }
+impl TokenHandle {
+    pub fn dispose(own self) {
+        let TokenHandle { pid: _, handle: _, grant: _, id: _ } = move self;
+    }
+}
+pub linear struct TokenEntry { owner: u32, id: u64, token: Token }
+impl TokenEntry {
+    pub fn dispose(own self) can(Alloc) {
+        let TokenEntry { owner: _, id: _, token } = move self;
+        (move token).dispose();
+    }
+}
+linear struct Process { pid: u32, token: Token }
+impl Process {
+    pub fn dispose(own self) can(Alloc) {
+        let Process { pid: _, token } = move self;
+        (move token).dispose();
+    }
+}
+struct Thread { pid: u32, tid: u32, id: u64, grant: u32 }
+struct Grant { id: u64, access: u32 }
+fn grant_access(mask: u32, available: u32) -> Result[u32, u32] {
+    ensure((mask & ~(available | MAXIMUM_ALLOWED)) == 0, 5u32);
+    if (mask & MAXIMUM_ALLOWED) != 0 { return Ok(available); }
+    return Ok(mask);
+}
+pub linear struct Tokens {
+    next: u64, pub current: Token, handles: LinearVec[TokenHandle], objects: LinearVec[TokenEntry],
+    processes: LinearVec[Process], threads: Vec[Thread],
+}
+impl Tokens {
+    pub fn new(luid: u64) -> Result[Tokens, u32] can(Alloc) {
+        let current = try session(luid);
+        return Ok(Tokens { next: FIRST, current: move current, handles: LinearVec::[TokenHandle].new(), objects: LinearVec::[TokenEntry].new(), processes: LinearVec::[Process].new(), threads: Vec::[Thread].new() });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Tokens { next: _, current, handles, objects, processes, threads } = move self;
+        (move current).dispose();
+        (move handles).dispose();
+        (move objects).dispose();
+        (move processes).dispose();
+        (move threads).dispose();
+    }
+    pub fn count(self) -> usize { return self.objects.len(); }
+    fn lookup(self, pid: u32, h: u64) -> Option[usize] {
+        var lo = 0usize;
+        var hi = self.handles.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.handles.at[mid].handle < h { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < self.handles.len() && self.handles.at[lo].handle == h && self.handles.at[lo].pid == pid { return Some(lo); }
+        return None;
+    }
+    fn resolve(self, pid: u32, h: u64, desired: u32) -> Result[Grant, u32] {
+        let i = self.lookup(pid, h) ?? self.handles.len();
+        ensure(i < self.handles.len(), 6u32);
+        let grant = self.handles.at[i].grant;
+        ensure((desired & ~grant) == 0, 5u32);
+        return Ok(Grant { id: self.handles.at[i].id, access: grant });
+    }
+    fn index(self, id: u64) -> Result[usize, u32] {
+        for i in 0usize..self.objects.len() {
+            if self.objects.at[i].id == id { return Ok(i); }
+        }
+        return Err(6u32);
+    }
+    pub fn object_id(self, pid: u32, h: u64) -> Result[u64, u32] {
+        let g = try self.resolve(pid, h, 0);
+        return Ok(g.id);
+    }
+    fn get(self, pid: u32, h: u64, desired: u32) -> Result[usize, u32] {
+        let g = try self.resolve(pid, h, desired);
+        return self.index(g.id);
+    }
+    pub fn with_identity[R, cap E](self, pid: u32, f: inout scoped fn(Token) -> R can(E)) -> R can(E) {
+        for i in 0usize..self.processes.len() {
+            if self.processes.at[i].pid == pid { return f(self.processes.at[i].token); }
+        }
+        return f(self.current);
+    }
+    pub fn snapshot[R, cap E](self, pid: u32, h: u64, f: inout scoped fn(Token) -> Result[R, u32] can(E)) -> Result[R, u32] can(E) {
+        if h == u64.MAX - 3 || h == u64.MAX - 5 { return f(self.current); }
+        let i = try self.get(pid, h, QUERY);
+        return f(self.objects.at[i].token);
+    }
+    fn alias(inout self, pid: u32, id: u64, grant: u32) -> Result[u64, u32] can(Alloc) {
+        ensure(self.next < END, 8u32);
+        let h = self.next;
+        try self.handles.push_or_dispose(TokenHandle { pid: pid, handle: h, id: id, grant: grant }) else |e| return Err(8u32);
+        self.next += 4;
+        return Ok(h);
+    }
+    fn insert_owned(inout self, pid: u32, owner: u32, access: u32, own token: Token) -> Result[u64, u32] can(Alloc) {
+        if self.next >= END { (move token).dispose(); return Err(8u32); }
+        let id = self.next;
+        try self.objects.push_or_dispose(TokenEntry { owner: owner, id: id, token: move token }) else |e| return Err(8u32);
+        match self.alias(pid, id, access) {
+            Ok(h) => return Ok(h),
+            Err(e) => {
+                if let Some(item) = self.objects.pop() { (move item).dispose(); }
+                return Err(e);
+            }
+        }
+    }
+    pub fn insert(inout self, pid: u32, access: u32, own t: Token) -> Result[u64, u32] can(Alloc) {
+        let grant = try grant_access(access, ALL) else |e| { (move t).dispose(); return Err(e); };
+        return self.insert_owned(pid, pid, grant, move t);
+    }
+    pub fn open_process_token(inout self, caller: u32, target: u32, access: u32) -> Result[u64, u32] can(Alloc) {
+        let grant = try grant_access(access, if caller == target { ALL } else { QUERY });
+        var t = try self.identity_copy(target);
+        t.installed = true;
+        return self.insert_owned(caller, target, grant, move t);
+    }
+    fn identity_copy(self, pid: u32) -> Result[Token, u32] can(Alloc) {
+        for i in 0usize..self.processes.len() {
+            if self.processes.at[i].pid == pid { return self.processes.at[i].token.copy(); }
+        }
+        return self.current.copy();
+    }
+    fn duplicate_inner(inout self, src: u32, h: u64, dst: Option[u32], access: u32, same: bool) -> Result[u64, u32] can(Alloc) {
+        let Some(pid) = dst else { return Err(6u32); };
+        let g = try self.resolve(src, h, if same { 0u32 } else { access });
+        return self.alias(pid, g.id, if same { g.access } else { access });
+    }
+    pub fn duplicate(inout self, src: u32, h: u64, dst: Option[u32], access: u32, same_access: bool, close_source: bool) -> Result[u64, u32] can(Alloc) {
+        let outcome = self.duplicate_inner(src, h, dst, access, same_access);
+        if close_source { let _ = self.close(src, h); }
+        return outcome;
+    }
+    fn derive(inout self, pid: u32, h: u64, access: u32, make: scoped fn(Token) -> Result[Token, u32] can(Alloc)) -> Result[u64, u32] can(Alloc) {
+        let g = try self.resolve(pid, h, DUPLICATE);
+        let i = try self.index(g.id);
+        let owner = self.objects.at[i].owner;
+        var grant = g.access;
+        if access != 0 { grant = try grant_access(access, if owner == pid { ALL } else { g.access }); }
+        var t = try make(self.objects.at[i].token);
+        t.installed = false;
+        return self.insert_owned(pid, owner, grant, move t);
+    }
+    pub fn duplicate_token(inout self, pid: u32, h: u64, access: u32, level: u32, kind: u32) -> Result[u64, u32] can(Alloc) {
+        ensure((kind == 1 || kind == 2) && level <= 3, 87u32);
+        return self.derive(pid, h, access, |t| {
+                ensure(t.kind != 2 || (level <= t.level && (kind != 1 || t.level >= 2)), 1346u32);
+                var next = try t.copy();
+                next.kind = kind;
+                next.level = level;
+                return Ok(move next);
+            });
+    }
+    pub fn restrict(inout self, pid: u32, h: u64, flags: u32, disable: Slice[Sid], limits: Slice[Sid]) -> Result[u64, u32] can(Alloc) {
+        return self.derive(pid, h, 0, |t| { return t.restrict(flags, disable, limits); });
+    }
+    pub fn set_information(inout self, pid: u32, h: u64, class: u32, len: u32, data: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        let i = try self.get(pid, h, ADJUST_DEFAULT);
+        return self.objects.at[i].token.set_information(class, len, data);
+    }
+    pub fn primary(self, pid: u32, h: u64) -> Result[bool, u32] {
+        if h == 0 { return Ok(false); }
+        let i = try self.get(pid, h, QUERY | DUPLICATE | ASSIGN_PRIMARY);
+        ensure(self.objects.at[i].token.kind == 1, 1349u32);
+        if self.objects.at[i].token.same_identity(self.current) { return Ok(false); }
+        ensure(self.objects.at[i].token.restricted, 50u32);
+        return Ok(true);
+    }
+    pub fn install_primary(inout self, pid: u32, h: u64, child: u32) -> Result[(), u32] can(Alloc) {
+        let restricted = try self.primary(pid, h);
+        for i in 0usize..self.processes.len() { ensure(self.processes.at[i].pid != child, 87u32); }
+        if restricted {
+            let i = try self.get(pid, h, 0);
+            let t = try self.objects.at[i].token.copy();
+            try self.processes.push_or_dispose(Process { pid: child, token: move t }) else |e| return Err(8u32);
+        }
+        return Ok(());
+    }
+    fn collect(inout self, id: u64) can(Alloc) {
+        for i in 0usize..self.handles.len() { if self.handles.at[i].id == id { return; } }
+        for i in 0usize..self.threads.len() { if self.threads.at[i].id == id { return; } }
+        if let Ok(i) = self.index(id) {
+            if let Some(obj) = self.objects.swap_remove(i) { (move obj).dispose(); }
+        }
+    }
+    pub fn close(inout self, pid: u32, h: u64) -> bool can(Alloc) {
+        let Some(i) = self.lookup(pid, h) else { return false; };
+        if let Some(item) = self.handles.remove(i) {
+            let id = item.id;
+            (move item).dispose();
+            self.collect(id);
+            return true;
+        }
+        return false;
+    }
+    pub fn set_thread_token(inout self, pid: u32, tid: u32, h: u64) -> Result[(), u32] can(Alloc) {
+        var next = Thread { pid: pid, tid: tid, id: 0, grant: 0 };
+        if h != 0 {
+            let g = try self.resolve(pid, h, 4);
+            let idx = try self.index(g.id);
+            ensure(self.objects.at[idx].token.kind == 2, 1349u32);
+            next.id = g.id;
+            next.grant = g.access;
+        }
+        for i in 0usize..self.threads.len() {
+            let t = self.threads.at[i];
+            if t.pid == pid && t.tid == tid {
+                if h == 0 { let _ = self.threads.swap_remove(i); } else { self.threads.at[i] = next; }
+                self.collect(t.id);
+                return Ok(());
+            }
+        }
+        if h != 0 { try self.threads.push(next) else |e| return Err(8u32); }
+        return Ok(());
+    }
+    pub fn open_thread_token(inout self, pid: u32, tid: u32, access: u32) -> Result[u64, u32] can(Alloc) {
+        for i in 0usize..self.threads.len() {
+            let t = self.threads.at[i];
+            if t.pid == pid && t.tid == tid {
+                let idx = try self.index(t.id);
+                ensure(self.objects.at[idx].token.level != 0, 1347u32);
+                return self.alias(pid, t.id, try grant_access(access, t.grant));
+            }
+        }
+        return Err(1008u32);
+    }
+    pub fn retire(inout self, pid: u32) can(Alloc) {
+        var i = self.handles.len();
+        while i != 0 {
+            i -= 1;
+            if self.handles.at[i].pid == pid {
+                let h = self.handles.at[i].handle;
+                let _ = self.close(pid, h);
+            }
+        }
+        i = self.threads.len();
+        while i != 0 {
+            i -= 1;
+            if self.threads.at[i].pid == pid {
+                if let Some(t) = self.threads.swap_remove(i) { self.collect(t.id); }
+            }
+        }
+        for j in 0usize..self.processes.len() {
+            if self.processes.at[j].pid == pid {
+                if let Some(p) = self.processes.swap_remove(j) { (move p).dispose(); }
+                break;
+            }
+        }
+    }
+}
+
+fn append64(inout out: StrBuf, n: u64) can(Alloc) {
+    for i in 0u64..8u64 { out.write_byte((n >> (8u64 * i)) as u8); }
+}
+impl Token {
+    fn group_info(self, class: u32, base: u64, ids: Slice[Sid], inout out: StrBuf) can(Alloc) {
+        append64(inout out, ids.len() as u64);
+        var offset = 8u64 + 16u64 * ids.len() as u64;
+        for i in 0usize..ids.len() {
+            append64(inout out, base +% offset);
+            var attrs = 0u64;
+            if class != 11 {
+                attrs = if contains(self.denied.as_slice(), ids[i].bytes()) { 16u64 } else { 7u64 };
+                if slice_eq(ids[i].bytes(), self.groups.at[0].bytes()) { attrs |= 0xc0000000; }
+            }
+            append64(inout out, attrs);
+            offset += ids[i].bytes().len() as u64;
+        }
+        for i in 0usize..ids.len() { out.append(ids[i].bytes()); }
+    }
+    pub fn query_information(self, class: u32, base: u64, inout out: StrBuf) -> Result[(), u32] can(Alloc) {
+        out.clear();
+        if class == 1 || class == 4 || class == 5 || class == 25 {
+            let offset = if class == 1 || class == 25 { 16u64 } else { 8u64 };
+            append64(inout out, base +% offset);
+            if class == 25 {
+                append64(inout out, 0x60);
+                let label = integrity(self.integrity);
+                out.append(label.bytes());
+            } else {
+                if class == 1 { append64(inout out, if contains(self.denied.as_slice(), SESSION_SID[..]) { 16u64 } else { 0u64 }); }
+                out.append(SESSION_SID[..]);
+            }
+        } else if class == 2 { self.group_info(class, base, self.groups.as_slice(), inout out); }
+        else if class == 11 { self.group_info(class, base, self.restricting.as_slice(), inout out); }
+        else if class == 28 { self.group_info(class, base, self.groups.as_slice()[..1], inout out); }
+        else if class == 6 { append64(inout out, base +% 8u64); out.append(self.dacl.as_slice()); }
+        else if class == 31 { append64(inout out, 0); }
+        else {
+            var value = 0u32;
+            match class {
+                3 | 20 | 23 | 24 | 26 | 29 => {},
+                8 => { value = self.kind; },
+                9 => { ensure(self.kind == 2, 1349u32); value = self.level; },
+                12 | 18 => { value = 1; },
+                21 | 40 => { if self.restricted { value = 1; } },
+                _ => return Err(50u32),
+            }
+            var scalar = [0u8; 4];
+            put32(scalar.as_mut_slice(), 0, value);
+            out.append(scalar[..]);
+        }
+        ensure(!out.failed(), 8u32);
+        return Ok(());
+    }
+}

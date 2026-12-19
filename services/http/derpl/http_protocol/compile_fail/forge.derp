@@ -1,0 +1,7 @@
+import response.{ Stream };
+// DL2001
+fn forge() -> Stream {
+    var stream = Stream.new(1, 0);
+    stream.failed = false;
+    return move stream;
+}

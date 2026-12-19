@@ -8,18 +8,14 @@ import sys
 
 MEMORY_DIAGNOSTICS = frozenset(("capacity", "malformed-table", "write-text", "write-rodata",
                                 "execute-data", "retired-alias", "memory-post"))
-NVIDIA_DIAGNOSTICS = frozenset(("nvidia-inventory", "nvidia-retained", "nvidia-compute", "mesa-nvidia", "skia-nvidia"))
-MESA_DIAGNOSTICS = frozenset(("mesa-compiler", "mesa-nvidia", "skia-nvidia"))
+NVIDIA_DIAGNOSTICS = frozenset(("nvidia-inventory", "nvidia-retained", "nvidia-compute", "mesa-nvidia"))
+MESA_DIAGNOSTICS = frozenset(("mesa-compiler", "mesa-nvidia"))
 NEGATIVE_DIAGNOSTICS = frozenset(("component-fatal", "fail"))
-SMP_ROOT_DIAGNOSTICS = frozenset(("smp-browser-owner", "smp-http-stress"))
-SMP_HTTP_DIAGNOSTICS = frozenset(("smp-foreign", "smp-browser-owner", "smp-http-stress"))
-PROGRAM_STEPS = {"cxx-ext4": 3, "profile-ext4": 2, "git-ext4": 7}
-TERMINAL_DIAGNOSTICS = frozenset(PROGRAM_STEPS) | NVIDIA_DIAGNOSTICS | MESA_DIAGNOSTICS | NEGATIVE_DIAGNOSTICS | {"smp", "smp-memory", "smp-topology", "smp-browser-owner", "smp-http-stress", "smp-foreign", "smp-personality", "smp-scheduler", "smp-runtime", "smp-deadlines"}
+PROGRAM_STEPS = {"cxx-ext4": 3}
+TERMINAL_DIAGNOSTICS = frozenset(PROGRAM_STEPS) | NVIDIA_DIAGNOSTICS | MESA_DIAGNOSTICS | NEGATIVE_DIAGNOSTICS | {"smp", "smp-memory", "smp-topology", "smp-personality", "smp-scheduler", "smp-runtime", "smp-deadlines"}
 BLOCK_DIAGNOSTICS = frozenset(("ext4-namespace","ext4-read","ext4-replay","block", "block-ro", "block-bad-used-id", "block-short-used", "block-timeout"))
 INPUT_DIAGNOSTICS = frozenset(("input", "text"))
-BENCHMARK_DIAGNOSTICS = frozenset(('speedometer', 'deadline-trace'))
-BROWSER_AUDIO_DIAGNOSTICS = frozenset(('browser-audio', 'desktop-media', 'audio-controls'))
-BROWSER_DIAGNOSTICS = BENCHMARK_DIAGNOSTICS | BROWSER_AUDIO_DIAGNOSTICS | INPUT_DIAGNOSTICS | BLOCK_DIAGNOSTICS | TERMINAL_DIAGNOSTICS | MEMORY_DIAGNOSTICS | frozenset(("primary-idle", "primary-idle-activity", "primary-idle-legacy", "threads", "worker-panic", "idle-counters", "local-desktop", "derpbird-engine", "shell-input", "input-latency", "page-load", "gpu", "audio", "display", "smp-host", "network", "pass", "owner-ledger", "memory-compare", "mapping-benchmark", "component-restart", "compare-scanout"))
+BROWSER_DIAGNOSTICS = INPUT_DIAGNOSTICS | BLOCK_DIAGNOSTICS | TERMINAL_DIAGNOSTICS | MEMORY_DIAGNOSTICS | frozenset(("primary-idle", "primary-idle-activity", "primary-idle-legacy", "threads", "idle-counters", "local-desktop", "shell-input", "input-latency", "gpu", "audio", "display", "smp-host", "network", "pass", "memory-compare", "mapping-benchmark", "component-restart", "compare-scanout"))
 
 
 def verify_restart(text):
@@ -41,7 +37,7 @@ def verify_restart(text):
             raise ValueError('component heap usage changed')
         baseline = before
 
-def verify_terminal(serial, diagnostic, architecture, returncode, fixture=None):
+def verify_terminal(serial, diagnostic, architecture, returncode):
     if diagnostic in PROGRAM_STEPS:
         lines=serial.splitlines()
         verdict=[line for line in lines if line.startswith('AluminOS: TEST ')]
@@ -60,16 +56,13 @@ def verify_terminal(serial, diagnostic, architecture, returncode, fixture=None):
         if expected_code is None or returncode!=expected_code or lines.count(compiler)!=1 or len(entries)!=1 or [line for line in lines if line.startswith('AluminOS: TEST ')]!=['AluminOS: TEST PASS'] or not lines.index(compiler)<lines.index(entries[0])<lines.index('AluminOS: TEST PASS'):
             raise ValueError('incomplete Mesa compiler, unwind or native task retirement evidence')
         return dict(diagnostic=diagnostic,guest_exit_status=returncode)
-    if diagnostic in ('smp', 'smp-memory', 'smp-topology', 'smp-browser-owner', 'smp-http-stress', 'smp-foreign', 'smp-personality', 'smp-scheduler', 'smp-runtime', 'smp-deadlines'):
+    if diagnostic in ('smp', 'smp-memory', 'smp-topology', 'smp-personality', 'smp-scheduler', 'smp-runtime', 'smp-deadlines'):
         if returncode != {'x86_64': 33, 'aarch64': 0}.get(architecture):
             raise ValueError('SMP runtime exit status mismatch')
         if [line for line in serial.splitlines() if line.startswith('AluminOS: TEST ')] != ['AluminOS: TEST PASS']:
             raise ValueError('missing or conflicting SMP verdict')
         xtask = Path(__file__).resolve().parents[1] / 'target/debug/xtask'
         command = [xtask, 'verify-'+diagnostic, architecture]
-        if diagnostic in SMP_HTTP_DIAGNOSTICS:
-            if fixture is None: raise ValueError('missing HTTPS fixture evidence')
-            command.append(fixture)
         subprocess.run(command, input=serial, text=True, check=True)
         return dict(diagnostic=diagnostic, guest_exit_status=returncode)
     if diagnostic not in NEGATIVE_DIAGNOSTICS or architecture not in ('x86_64', 'aarch64'):
@@ -116,20 +109,13 @@ class ProgramQualification:
             subprocess.run([sys.executable,self.oracle,'--system','--prepare-system',candidate],check=True)
             self.baseline = directory/'program-baseline.raw'
             copy_owned(candidate,self.baseline)
-        if self.diagnostic == 'git-ext4':
-            subprocess.run([sys.executable,self.oracle,'--system','--git-command',candidate,str(self.step)],check=True)
         return candidate
 
     def verify(self, volume, directory):
         step = self.step
-        serial = (directory/'serial.log').read_text()
-        if self.diagnostic == 'profile-ext4':
-            phase = ('persisted','reopened')[step]
-            expected = 'current-storage: cookies=verified local-storage=verified hsts=verified profile-isolation=verified origin-isolation=verified phase='+phase
-            if serial.splitlines().count(expected)!=1: raise ValueError('missing profile persistence or isolation evidence')
         xtask = volume.root/'target/debug/xtask'
         subprocess.run([xtask,'verify-program-metrics',self.diagnostic,directory],check=True)
-        mode = {'cxx-ext4':'--sqlite','git-ext4':'--git','profile-ext4':'--profile'}[self.diagnostic]
+        mode = "--sqlite"
         subprocess.run([sys.executable,self.oracle,'--system',self.baseline,volume.path,mode,str(step)],check=True)
         self.previous = volume.path
         self.step += 1
@@ -228,8 +214,7 @@ def exercise_input(qmp, diagnostic, read_serial, deadline):
         while time.monotonic() < deadline:
             lines=read_serial().splitlines()
             for actual in reversed(lines):
-                if actual.startswith(('AluminOS: SMP-FOREIGN FAIL','AluminOS: SMP-FOREIGN error=',
-                                      'AluminOS: TEST FAIL','AluminOS: kernel panic at ')):
+                if actual.startswith(('AluminOS: TEST FAIL','AluminOS: kernel panic at ')):
                     raise ValueError(actual)
             if line in lines:
                 return
@@ -253,7 +238,3 @@ def exercise_input(qmp, diagnostic, read_serial, deadline):
         qmp.call(command['execute'], command['arguments'])
     await_line('AluminOS: TEXT result source=café 你好 destination=café 你好 composition=system clipboard=system'
                if text else 'AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220')
-
-def exercise_foreign_input(qmp, read_serial, deadline, fixture):
-    exercise_input(qmp, 'input', read_serial, deadline)
-    (fixture/'smp-input-complete').write_text('validated guest input result\n')

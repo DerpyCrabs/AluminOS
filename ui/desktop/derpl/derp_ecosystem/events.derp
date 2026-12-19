@@ -1,0 +1,120 @@
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import rune.slider.{ Slider };
+import shell.launcher.{ Choice, search, CLEAR_SEARCH };
+import shell.network.{ prompt };
+import render.{ Canvas };
+import model.{ Model, Hit, EcoAction, act, menu, TOGGLE_MENU, CLOSE_MENU, FOCUS_WINDOW, MINIMIZE_WINDOW, GROUP_TAB, SET_MIXER, WIFI_CONNECT, CLIPBOARD_RESTORE, SELECT_IM, MENU_AUDIO_OSD, MENU_TOAST, MENU_TASK, MENU_LAUNCHER, MENU_CLIPBOARD, MENU_NETWORK, MENU_KEYBOARD, PREV_MONTH, NEXT_MONTH, SCROLL_TABS };
+fn append_scalar(inout out: StrBuf, cp: u32) can(Alloc) {
+    if cp < 128u32 { out.write_byte(cp as u8); return; }
+    if cp < 2048u32 { out.write_byte((192u32 | (cp >> 6u32)) as u8); }
+    else {
+        if cp < 65536u32 { out.write_byte((224u32 | (cp >> 12u32)) as u8); }
+        else {
+            out.write_byte((240u32 | (cp >> 18u32)) as u8);
+            out.write_byte((128u32 | ((cp >> 12u32) & 63u32)) as u8);
+        }
+        out.write_byte((128u32 | ((cp >> 6u32) & 63u32)) as u8);
+    }
+    out.write_byte((128u32 | (cp & 63u32)) as u8);
+}
+pub fn key(inout m: Model, view: u64, code: u32, pressed: bool, modifiers: u32, scalar: u32) -> EcoAction can(Alloc, Ffi) {
+    let none = EcoAction { ..default };
+    let kind = m.input.menu;
+    if !pressed || kind == 0 || (view != m.input.popup && view != 2) { return none; }
+    if code == 27 { return act(CLOSE_MENU, 0); }
+    m.input.keyboard = true;
+    if kind == MENU_LAUNCHER && code != 13 && code != 38 && code != 40 {
+        if code == 8 && m.query.len() != 0 {
+            var pos = m.query.len() - 1usize;
+            while pos > 0 && (m.query.as_slice()[pos] & 192u8) == 128u8 { pos -= 1usize; }
+            m.query.truncate(pos);
+        } else if (modifiers & 11u32) == 0 && scalar >= 32 && scalar != 127 && scalar <= 1114111 && (scalar < 55296 || scalar > 57343) && m.query.len() <= 1020 {
+            append_scalar(inout m.query, scalar);
+        } else { return none; }
+        m.input.selected = 0;
+        return none;
+    }
+    var hits = Vec::[Choice].new();
+    defer (move hits).dispose();
+    var n = 0usize;
+    if kind == MENU_LAUNCHER {
+        if let Err(_) = search(m, inout hits) { return none; }
+        n = hits.len();
+    } else if kind == MENU_NETWORK {
+        if m.wifi.len() == 1 && prompt(m.wifi.as_slice()[0]) { return none; }
+        n = m.wifi.len();
+    } else if kind == MENU_CLIPBOARD { n = m.clips.len(); }
+    else if kind == MENU_KEYBOARD { n = 2; }
+    if n == 0 { return none; }
+    if m.input.selected >= n { m.input.selected = 0; }
+    let i = m.input.selected;
+    if code == 38 { m.input.selected = (i + n - 1usize) % n; }
+    if code == 40 { m.input.selected = (i + 1usize) % n; }
+    if code == 13 {
+        if kind == MENU_LAUNCHER { return hits.as_slice()[i].action; }
+        if kind == MENU_NETWORK { return EcoAction { kind: WIFI_CONNECT, arg0: m.wifi.as_slice()[i].id, arg1: i as u64, ..default }; }
+        if kind == MENU_CLIPBOARD { return act(CLIPBOARD_RESTORE, m.clips.as_slice()[i].id); }
+        if kind == MENU_KEYBOARD { return act(SELECT_IM, i as u64); }
+    }
+    return none;
+}
+fn slide(h: Hit, x: i32) -> EcoAction {
+    let slider = Slider { value: 0.0, maximum: 100.0, step: 1.0, thumb_size: 12.0, ..default };
+    return EcoAction { kind: SET_MIXER, arg1: slider.at(h.logical, x as f32 / h.scale) as u64, ..default };
+}
+pub fn pointer(inout m: Model, c: Canvas, view: u64, kind: u32, x: i32, y: i32, button: u32) -> EcoAction {
+    let none = EcoAction { ..default };
+    if kind == 3 {
+        if m.input.view == view { m.input.view = 0; m.input.pressed = None; m.input.button = 0; }
+        return none;
+    }
+    m.input.view = view; m.input.x = x; m.input.y = y;
+    let hit: Option[Hit] = if c.failed { None } else { c.hit(view, x, y) };
+    m.input.hover = hit;
+    if kind == 0 {
+        m.input.pressed = hit; m.input.button = button;
+        if let Some(h) = hit {
+            if h.binding.slider && button == 1 { return slide(h, x); }
+        } else if m.input.menu != 0 && view != m.input.popup && m.input.menu != MENU_AUDIO_OSD && m.input.menu != MENU_TOAST { return act(CLOSE_MENU, 0); }
+        return none;
+    }
+    if kind == 2 {
+        if let Some(h) = m.input.pressed {
+            if h.view == view && h.binding.slider && m.input.button == 1 { return slide(h, x); }
+        }
+        if let Some(h) = hit {
+            if h.binding.row != usize.MAX { m.input.selected = h.binding.row; m.input.keyboard = false; }
+        }
+        return none;
+    }
+    if kind != 1 || button != m.input.button { return none; }
+    let held = m.input.pressed;
+    m.input.pressed = None; m.input.button = 0;
+    let before = held ?? return none;
+    if before.view != view { return none; }
+    if before.binding.slider && button == 1 { return slide(before, x); }
+    let h = hit ?? return none;
+    var action = h.binding.action;
+    if before.binding.action != action || before.owner != h.owner { return none; }
+    if button == 2 && (action.kind == FOCUS_WINDOW || action.kind == MINIMIZE_WINDOW || action.kind == GROUP_TAB) {
+        return EcoAction { kind: TOGGLE_MENU, arg0: MENU_TASK as u64, arg1: if action.kind == GROUP_TAB { action.arg1 } else { action.arg0 }, arg2: h.box.x as u32, arg3: h.box.y as u32 };
+    }
+    if button == 4 && action.kind == GROUP_TAB { action.arg2 = 1; return action; }
+    if button != 1 { return none; }
+    if action.kind == TOGGLE_MENU && action.arg0 == m.input.menu as u64 { return act(CLOSE_MENU, 0); }
+    if action.kind == CLEAR_SEARCH { m.query.clear(); m.input.selected = 0; return none; }
+    if action.kind == PREV_MONTH || action.kind == NEXT_MONTH {
+        if action.kind == PREV_MONTH && m.input.month > -100000 { m.input.month -= 1i32; }
+        if action.kind == NEXT_MONTH && m.input.month < 100000 { m.input.month += 1i32; }
+        return none;
+    }
+    if action.kind == SCROLL_TABS {
+        if m.rail.owner == h.owner {
+            if action.arg0 == 0 { m.rail.scroll = if m.rail.scroll > 118 { m.rail.scroll - 118i32 } else { 0i32 }; }
+            else { m.rail.scroll += 118i32; }
+        }
+        return none;
+    }
+    return action;
+}

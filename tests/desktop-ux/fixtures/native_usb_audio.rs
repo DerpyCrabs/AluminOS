@@ -6,7 +6,7 @@ pub trait Thread { fn yield_now(&self); }
 
 extern crate self as aluminos_acpi;
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
-pub struct Mutex<T>(std::sync::Mutex<T>);impl<T> Mutex<T>{pub const fn new(v:T)->Self{Self(std::sync::Mutex::new(v))}pub fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}}
+pub struct Mutex<T>(std::sync::Mutex<T>);impl<T> Mutex<T>{pub const fn new(v:T)->Self{Self(std::sync::Mutex::new(v))}pub fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}pub fn try_lock(&self)->Option<std::sync::MutexGuard<'_,T>>{self.0.try_lock().ok()}}
 pub struct Once<T>(std::sync::OnceLock<T>);impl<T> Once<T>{pub const fn new()->Self{Self(std::sync::OnceLock::new())}pub fn get(&self)->Option<&T>{self.0.get()}pub fn call_once(&self,f:impl FnOnce()->T)->&T{self.0.get_or_init(f)}}
 #[path="@ROOT@/drivers/audio/src/lib.rs"]mod audio_api;pub use audio_api::*;
 pub mod host{pub trait Host{fn now_ns(&self)->u64;}}
@@ -59,11 +59,13 @@ mod usb_audio{
   fn poll_period(&mut self)->Result<Option<Completion>,Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"poll under session lock");self.prepare_wait()?;if self.pending>0 && RECEIPT.swap(false,Ordering::Relaxed){self.pending-=1;Ok(Some(Completion{frames:480,latency_frames:0}))}else{Ok(None)}}
  }
 }
+mod derpl_bridge;
 #[path="@ROOT@/kernel/src/audio_session.rs"]mod audio_session;
 #[path="@ROOT@/kernel/src/native_usb_audio.rs"]mod native_usb_audio;
 fn admission()->Option<native_hda::ThreadId>{let id=THREAD.load(Ordering::Relaxed);(id!=1).then_some(native_hda::ThreadId(id))}
 #[test]fn worker_authority_wait_boundaries_and_completion_clock(){
  use native_usb_audio::*;
+ derpl_bridge::audio_mixer::volume_reset();
  assert_eq!(aluminos_usb_audio_v1_home(),-1);install(admission);assert_eq!(aluminos_usb_audio_v1_home(),1);assert_eq!(aluminos_usb_audio_v1_open(),0);
  THREAD.store(2,Ordering::Relaxed);assert_eq!(aluminos_usb_audio_v1_open(),0);CPU.store(1,Ordering::Relaxed);
  ACTIVE.store(true,Ordering::Relaxed);assert_eq!(aluminos_usb_audio_v1_open(),0);ACTIVE.store(false,Ordering::Relaxed);

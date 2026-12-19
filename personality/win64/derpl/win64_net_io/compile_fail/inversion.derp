@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wnio_destroy };
+
+static LOW: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(30u64);
+
+// DL4005. The rank-2 port table cannot be locked under rank 1.
+@max_stack(4096)
+fn invert() -> u32 can(LockLevel <= 2) {
+    return LOW.with::[u32](|inout id| { return wnio_destroy(id); });
+}

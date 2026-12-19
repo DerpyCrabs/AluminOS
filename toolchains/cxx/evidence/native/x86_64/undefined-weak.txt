@@ -1,2 +1,0 @@
-__cxa_thread_atexit_impl
-ak_assertion_handler

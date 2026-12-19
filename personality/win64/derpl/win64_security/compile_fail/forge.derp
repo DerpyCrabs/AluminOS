@@ -1,0 +1,5 @@
+import tokens.{ TokenHandle };
+// DL2001
+fn forge() -> TokenHandle {
+    return TokenHandle { pid: 1, handle: 0x36000004, grant: 0xf01ff, id: 0x36000004 };
+}

@@ -1,0 +1,179 @@
+import std.core.registration.{ Target };
+import rune.{ Event };
+import rune.motion.{ Easing, sample as curve };
+import ui.theme.{ CONTROL_NS, PANEL, HOVER, PRESS };
+
+pub fn ease(elapsed: u64, duration: u64) -> f32 {
+    if elapsed >= duration { return 1.0; }
+    return curve(Easing.CubicBezier(0.2, 0.8, 0.2, 1.0), elapsed as f64 / duration as f64).value as f32;
+}
+
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    var color = 0u32;
+    for i in 0u32..4u32 {
+        let shift = i * 8u32;
+        let x = ((a >> shift) & 255u32) as f32;
+        let y = ((b >> shift) & 255u32) as f32;
+        color = color | (((x + (y - x) * t + 0.5) as u32) << shift);
+    }
+    return color;
+}
+
+// src/chrome.css transitions both the fill and label. Retarget from
+// the last painted colour when another input arrives during the fade.
+pub struct Fade {
+    initialized: bool = false, since: u64 = 0u64, from: u32 = 0u32, to: u32 = 0u32, current: u32 = 0u32,
+}
+impl Fade {
+    pub fn new() -> Fade { return Fade { ..default }; }
+    pub fn sample(inout self, goal: u32, now: u64, reduced: bool, inout animating: bool) -> u32 {
+        if !self.initialized {
+            self.initialized = true;
+            self.since = 0u64;
+            self.from = goal;
+            self.to = goal;
+            self.current = goal;
+            return self.current;
+        }
+        if self.to != goal {
+            self.since = now;
+            self.from = self.current;
+            self.to = goal;
+        }
+        let elapsed = if now > self.since { now - self.since } else { 0u64 };
+        if reduced || self.since == 0u64 || elapsed >= CONTROL_NS {
+            self.since = 0u64;
+            self.current = goal;
+        } else {
+            let t = ease(elapsed, CONTROL_NS);
+            self.current = blend(self.from, self.to, t);
+            animating = true;
+        }
+        return self.current;
+    }
+}
+
+// One pointer per embedded surface. Focus stays with Rune, independently
+// of hover. A drag leaving the pressed target removes the pressed fill.
+pub struct Interaction {
+    pub hover: u64 = 0u64, previous: u64 = 0u64, pressed: u64 = 0u64,
+    start: u64 = 0u64, amount: f32 = 1.0, prev_from: f32 = 0.0,
+}
+impl Interaction {
+    pub fn new() -> Interaction { return Interaction { ..default }; }
+    fn point(inout self, id: u64, now: u64) -> bool {
+        if self.hover == id { return false; }
+        self.prev_from = if self.hover == 0u64 { 0.0 } else { self.amount };
+        self.previous = self.hover;
+        self.hover = id;
+        self.start = now;
+        self.amount = 0.0;
+        return true;
+    }
+    pub fn update(inout self, event: Event, now: u64) -> bool {
+        match event {
+            Event.PointerDown(id, 0u32, _, _) => {
+                self.pressed = id;
+                let _ = self.point(id, now);
+                return true;
+            },
+            Event.PointerUp(id, 0u32, _, _) => {
+                self.pressed = 0u64;
+                let _ = self.point(id, now);
+                return true;
+            },
+            Event.Hover(id, _, _) => return self.point(id, now),
+            Event.PointerLeave => return self.point(0u64, now),
+            Event.PointerCancel => {
+                self.pressed = 0u64;
+                let _ = self.point(0u64, now);
+                return true;
+            },
+            _ => return false,
+        }
+    }
+    pub fn advance(inout self, now: u64, reduced: bool) -> bool {
+        if self.amount >= 1.0 { return false; }
+        self.amount = if reduced { 1.0 } else { ease(now - self.start, CONTROL_NS) };
+        return self.amount < 1.0;
+    }
+    pub fn background(self, t: Target) -> u32 {
+        return self.fade(t, PANEL, HOVER);
+    }
+    pub fn fade(self, t: Target, base: u32, highlight: u32) -> u32 {
+        if self.hover == t.id() {
+            if self.pressed == self.hover && highlight == HOVER { return PRESS; }
+            return blend(base, highlight, self.amount);
+        }
+        if self.previous == t.id() && self.amount < 1.0 && self.prev_from > 0.0 {
+            return blend(base, highlight, self.prev_from * (1.0 - self.amount));
+        }
+        return 0u32;
+    }
+}
+
+// panel/menu-navigation.ts animates the whole content layer together.
+// A service menu has an opaque, uniform background. Compose the translated
+// layer over that colour inside its inset with subpixel interpolation.
+// The border and rounded corners stay stationary.
+pub struct PageMotion {
+    start: u64 = 0u64, returning: bool = false,
+}
+impl PageMotion {
+    pub fn new() -> PageMotion { return PageMotion { ..default }; }
+    pub fn begin(inout self, back: bool, now: u64, reduced: bool) {
+        self.start = if reduced { 0u64 } else { now };
+        self.returning = back;
+    }
+    pub fn progress(inout self, now: u64, reduced: bool) -> f32 {
+        if self.start == 0u64 { return 1.0; }
+        let elapsed = now - self.start;
+        if reduced || elapsed >= 120000000u64 { self.start = 0u64; return 1.0; }
+        return curve(Easing.CubicBezier(0.0, 0.0, 0.58, 1.0), elapsed as f64 / 120000000.0).value as f32;
+    }
+    pub fn composite(self, source: Slice[u32], dst: MutSlice[u32], w: usize, h: usize, scale: f32, t: f32) {
+        let inset = (6.0 as f32 * scale + 0.5) as usize;
+        if inset == 0usize || w <= 2usize * inset || h <= 2usize * inset || dst.len() < w * h || source.len() < w * h { return; }
+        if t >= 1.0 {
+            for i in 0usize..(w * h) { dst[i] = source[i]; }
+            return;
+        }
+        // Keep stationary outer border & rounded corners valid across double-buffered banks.
+        for y in 0usize..inset {
+            let row = y * w;
+            for x in 0usize..w { dst[row + x] = source[row + x]; }
+        }
+        for y in (h - inset)..h {
+            let row = y * w;
+            for x in 0usize..w { dst[row + x] = source[row + x]; }
+        }
+        let shift = (1.0 as f32 - t) * 2.0 * scale;
+        let whole = shift as usize;
+        let frac = ((shift - whole as f32) * 256.0) as u32;
+        let opacity = ((0.65 as f32 + t * 0.35) * 256.0 + 0.5) as u32;
+        let bg = (PANEL >> 8u32) | 0xff000000u32;
+        let last = w - inset - 1usize;
+        for y in inset..(h - inset) {
+            let row = y * w;
+            for x in 0usize..inset { dst[row + x] = source[row + x]; }
+            for x in (w - inset)..w { dst[row + x] = source[row + x]; }
+            for k in inset..(w - inset) {
+                let x = if self.returning { k } else { last - (k - inset) };
+                let room = if self.returning { last - x } else { x - inset };
+                if room < whole { dst[row + x] = bg; continue; }
+                let src = if self.returning { row + x + whole } else { row + x - whole };
+                let a = source[src];
+                let b = if room == whole { bg } else if self.returning { source[src + 1usize] } else { source[src - 1usize] };
+                if a == bg && b == bg { dst[row + x] = bg; continue; }
+                dst[row + x] = mix_opaque(bg, mix_opaque(a, b, frac), opacity);
+            }
+        }
+    }
+}
+
+fn mix_opaque(a: u32, b: u32, t: u32) -> u32 {
+    let inv = 256u32 - t;
+    let rb = ((a & 0x00ff00ffu32) * inv + (b & 0x00ff00ffu32) * t + 0x00800080u32) >> 8u32;
+    let g = ((a & 0x0000ff00u32) * inv + (b & 0x0000ff00u32) * t + 0x00008000u32) >> 8u32;
+    return 0xff000000u32 | (rb & 0x00ff00ffu32) | (g & 0x0000ff00u32);
+}

@@ -15,7 +15,8 @@ mod completion_event_abi;
 mod native_application;
 mod desktop_window;
 mod native_window;
-mod browser_gpu;
+mod desktop_gpu;
+use desktop_gpu as browser_gpu;
 mod completion_event;
 mod boot_memory;
 mod application;
@@ -51,26 +52,30 @@ mod network_guest;
 mod boot_store;
 mod component_runtime;
 mod thread_runtime;
+mod native_threads;
 mod personality_backend;
 mod application_runtime;
 mod cxx_guest;
 mod browser_guest;
 mod ux_trace;
-mod browser_idle_counters;
-mod browser_idle;
+mod desktop_idle_counters;
+use desktop_idle_counters as browser_idle_counters;
+mod desktop_idle;
+use desktop_idle as browser_idle;
 mod native_virtio_audio;
 mod native_hda;
 mod audio_session;
 mod copy_profile;
-mod browser_diagnostics;
+mod diagnostics;
+use diagnostics as browser_diagnostics;
 #[path="../../arch/x86_64/memory_ops.rs"]
 mod native_memory_copy;
 mod mapping_benchmark;
 mod memory_compare;
-mod owner_ledger_smoke;
 mod memory_primitives;
 mod memory_fill;
-mod browser_input;
+mod desktop_input;
+use desktop_input as browser_input;
 use application_runtime as foreign_image;
 mod thread_smoke;
 mod primary_idle;
@@ -97,16 +102,11 @@ mod nvidia;
 use intel::*;
 use nvidia::*;
 mod shutdown_chord;
-mod browser_resources;
 mod browser_owner;
-mod derpbird_controller;
-mod derpbird_frames;
 mod shell_native;
 mod executor_wake;
-mod deadline_trace;
-mod browser_services;
-mod browser_route;
-mod native_surfaces;
+mod desktop_state;
+use desktop_state as browser_services;
 mod personality_threads;
 mod thread_affinity;
 mod local_lock;
@@ -115,8 +115,6 @@ mod browser_smp;
 mod smp_runtime;
 mod smp_runtime_probe;
 mod deadline_probe;
-mod browser_smp_probe;
-mod browser_http_probe;
 mod thread_records;
 mod smp_record_probe;
 mod smp_host_probe;
@@ -124,8 +122,6 @@ mod smp_host_scheduler;
 mod smp_operation_probe;
 mod smp_request_probe;
 mod native_operation;
-mod smp_foreign;
-mod smp_network_probe;
 mod native_http;
 mod remote_control;
 macro_rules! native_address {
@@ -172,12 +168,10 @@ mod win64_installer;
 mod win64_multiprocess;
 mod linux_vm;
 mod linux_runtime;
+mod linux_vulkan;
 mod linux_tmpfs;
-mod browser_http;
-mod smp_http_probe;
-mod smp_executor_probe;
-mod smp_reservation_probe;
-mod worker_panic;
+mod http_channel;
+use http_channel as browser_http;
 mod device_smoke;
 mod input_device;
 mod ps2_device;
@@ -880,11 +874,6 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",
             namespace.roots, namespace.dma_nodes, namespace.dma_definitions, namespace.dma_coherent).expect("serial failed");
         let mut diagnostic_display=None;
-        if diagnostic == browser_diagnostics::Diagnostic::SmpForeign {
-        // SAFETY: fresh retained native Host, immutable candidate image and boot
-        // trust/time; MP preparation has not released any secondary yet.
-        unsafe { smp_foreign::run(smp_prepared,host,frames,cxx_image,launch.as_ref().expect("foreign launch proof").https(),namespace.network.take().expect("SMP native network"),namespace.inputs.take().expect("SMP native inputs"),namespace.take_display(host),console,summary.psci) }
-        }
         if matches!(diagnostic, browser_diagnostics::Diagnostic::SmpRuntime | browser_diagnostics::Diagnostic::SmpDeadlines) {
             let cpus=smp_prepared.cpu_count();
             let deadlines = diagnostic == browser_diagnostics::Diagnostic::SmpDeadlines;
@@ -1021,14 +1010,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             use browser_diagnostics::Diagnostic;
             let native=match diagnostic {
                 Diagnostic::Program(program)=>Some(cxx_guest::Application::Program(program)),
-                Diagnostic::MesaCompiler=>Some(cxx_guest::Application::Mesa{gpu:None,skia:false}),
-                Diagnostic::MesaNvidia|Diagnostic::SkiaNvidia=>Some(cxx_guest::Application::Mesa{
-                    gpu:Some(namespace.nvidia_display.take().expect("selected Mesa NVIDIA device")),skia:diagnostic==Diagnostic::SkiaNvidia}),
+                Diagnostic::MesaCompiler=>Some(cxx_guest::Application::Mesa{gpu:None}),
+                Diagnostic::MesaNvidia=>Some(cxx_guest::Application::Mesa{
+                    gpu:Some(namespace.nvidia_display.take().expect("selected Mesa NVIDIA device"))}),
                 _ if application==application::Application::IntelOffscreen=>Some(cxx_guest::Application::IntelOffscreen(namespace.intel.take().expect("selected Intel owner"))),
-                _ if application==application::Application::VkQuake=>Some(match namespace.intel.take() {
-                    Some(gpu)=>cxx_guest::Application::Intel(gpu),
-                    None=>namespace.nvidia_display.take().expect("system GPU").into(),
-                }),
                 _=>None,
             };
             if let Some(hda)=namespace.hda.take() {
@@ -1092,13 +1077,13 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // and image-owned resource token; the actual network
                 // owner transfers once. Shared boot services are already installed. No prior standalone TCP stack, foreign
                 // initialization, Host callback or mask spans this entry.
-                unsafe { browser_guest::run(host, frames, cxx_image, proof.https(), proof.browser_url(), proof.diagnostic,
+                unsafe { browser_guest::run(host, frames, cxx_image, proof.diagnostic,
                     system_root,namespace.fixture.take(),
-                    proof.resources(), namespace.network.take(),
+                    namespace.network.take(),
                     namespace.wifi.take(),
                     namespace.inputs.take().expect("browser native inputs"),
                     core::mem::take(&mut namespace.nvme),
-                    board::network::route(u64::from_le_bytes(seed)), proof.fixture_endpoint.unwrap_or_else(board::network::endpoint),
+                    board::network::route(u64::from_le_bytes(seed)),
                     physical_pages, display,
                     gpu,
                     namespace.audio.take(),

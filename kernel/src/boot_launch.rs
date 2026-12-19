@@ -9,7 +9,6 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 /// This private token cannot be constructed by application components.
 pub struct Verified {
     pub(crate) watchdog_seconds: Option<u16>,
-    pub(crate) fixture_endpoint: Option<aluminos_network::Endpoint>,
     pub(crate) journal_peer: Option<aluminos_network::Endpoint>,
     pub(crate) journal_key: Option<[u8;32]>,
     pub(crate) wifi_profile: spin::Mutex<Option<aluminos_network::wifi::PersonalProfile>>,
@@ -17,8 +16,6 @@ pub struct Verified {
     input_handoff: bool,
     pub(crate) diagnostic:crate::browser_diagnostics::Diagnostic,
     application:crate::application::Application,
-    resources: crate::browser_resources::Verified,
-    browser_url: crate::application::BrowserUrl,
     https: crate::boot_https::Config,
 }
 pub fn capture() -> Option<Verified> {
@@ -61,17 +58,6 @@ pub fn capture() -> Option<Verified> {
     };
     if requests.next().is_some(){return None;}
     if diagnostic!=crate::browser_diagnostics::Diagnostic::None && application!=crate::application::Application::Browser{return None;}
-    let browser_url={
-        let mut urls=modules.iter().filter(|m|m.cmdline()=="aluminos-browser-url-v1");
-        let value=match urls.next() {
-            Some(module)=>crate::application::BrowserUrl::parse(module.data())?,
-            None=>crate::application::BrowserUrl::parse(b"https://www.google.com/")?,
-        };
-        if urls.next().is_some(){return None;}
-        value
-    };
-
-
     let https={
         if !version_three && !version_four && !version_five && !version_six {return None;}
         let firmware=crate::BOOT_DATE.response().and_then(|r|u64::try_from(r.timestamp).ok())
@@ -79,7 +65,6 @@ pub fn capture() -> Option<Verified> {
         crate::boot_https::Config::parse(firmware.as_ref().map(|v|v.as_slice()).or_else(||unique("aluminos-time-v1"))?,
             unique("aluminos-https-root-v1")?,unique("aluminos-https-nonce-v1")?).ok()?
     };
-    let resources = crate::browser_resources::authenticate(unique("aluminos-browser-resources-v1")?)?;
     crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;
     let optional_endpoint = |name:&str| {
         let mut peers = modules.iter().filter(|m| m.cmdline()==name);
@@ -135,10 +120,7 @@ pub fn capture() -> Option<Verified> {
         watchdog_seconds,
         journal_key,
         journal_peer,
-        fixture_endpoint,
         application,diagnostic,
-        resources,
-        browser_url,
         input_handoff: (version_two || version_three || version_four || version_five || version_six) && crate::board::LAUNCH_CONTRACT
         .split(|&b|b==b'\n').any(|line|line==b"input-handoff=virtio-pci-cfg-idle-v1"),
         https,
@@ -148,7 +130,6 @@ impl Verified {
     pub(crate) fn intel_gpu(&self) -> Option<VerifiedIntelGpu> {
         crate::board::LAUNCH_CONTRACT.split(|&b| b == b'\n').any(|line| line == b"intel-gpu=8086:7d51-flr-v1").then_some(VerifiedIntelGpu(()))
     }
-    pub fn browser_url(&self)->&str {self.browser_url.as_str()}
 
     pub fn application(&self)->crate::application::Application {self.application}
 
@@ -180,7 +161,6 @@ impl Verified {
             .then_some(VerifiedGpuHandoff(()))
     }
 
-    pub fn resources(&self) -> &crate::browser_resources::Verified { &self.resources }
     pub fn network_handoff(&self)->VerifiedNetworkHandoff { VerifiedNetworkHandoff(()) }
     pub fn https(&self)->&crate::boot_https::Config { &self.https }
     pub fn usb_handoff(&self)->Option<VerifiedUsbHandoff> {

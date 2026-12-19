@@ -12,7 +12,7 @@ fn gesture(s:&mut input_guest::State){
 }
 fn text(s:&mut input_guest::State){for c in ['a','b'] {s.batch(&[key(c,KeyState::Pressed),key(c,KeyState::Released)]);}}
 #[test] fn actual_native_reports_update_final_scene_and_keyboard_evidence(){
- let mut s=input_guest::State::new().unwrap();assert!(!s.complete());gesture(&mut s);assert!(!s.complete());text(&mut s);assert!(s.complete());
+ let mut s=input_guest::State::new().unwrap();assert!(!s.complete());gesture(&mut s);assert!(s.pointer_settled());assert!(!s.complete());text(&mut s);assert!(s.complete());
  let f=s.render();let p=|x:usize,y:usize|{let o=y*f.stride()+4*x;&f.bytes()[o..o+4]};
  assert_eq!(p(700,400),[238,241,246,255]);assert_eq!(p(620,335),[0,0,0,255]);assert_eq!(p(450,300),[225,231,240,255]);
  assert_eq!(p(900,400),[24,28,38,255]);assert_eq!(p(700,550),[24,28,38,255]);assert_eq!(p(859,531),[60,86,140,255]);

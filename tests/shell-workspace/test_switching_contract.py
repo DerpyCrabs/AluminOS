@@ -24,7 +24,7 @@ class Contract(unittest.TestCase):
         boot=root/'boot';boot.mkdir();fat=boot/'fat';fat.mkdir()
         for name in switch.REQUIRED_HELPERS:
             file=root/name;file.parent.mkdir(exist_ok=True,parents=True);file.write_text('helper '+name)
-        for name in ('kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','https-root.der','https-nonce','browser-resources.tar'):
+        for name in ('kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','https-root.der','https-nonce'):
             file=fat/name;file.parent.mkdir(exist_ok=True,parents=True);file.write_text('owned '+name)
         (fat/'boot-time').write_bytes((42).to_bytes(8,'little'));(boot/'clock-prelaunch.txt').write_text('window-start=42\n')
         (boot/'command.txt').write_text('owned command');(boot/'https').mkdir();(boot/'https/fixture').write_text('owned fixture')

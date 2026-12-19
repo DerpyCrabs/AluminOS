@@ -1,0 +1,136 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq_ascii_ci };
+import tree.{ Store, Binding, NIL, ALL, HKCU, HKLM, HKU, skip, part_end };
+import codec.{ compare };
+
+pub struct Path { pub root: u64, pub offset: usize }
+pub fn native(h: u64, s: Slice[u8]) -> Result[Path, u32] {
+    if h != 0 {
+        ensure(s.len() == 0 || s[0] != '\\', 87u32);
+        return Ok(Path { root: h, offset: 0 });
+    }
+    for i in 0usize..3usize {
+        let prefix: Slice[u8] = if i == 0 { "\\Registry\\User\\S-1-5-21-1000-1000-1001" } else if i == 1 { "\\Registry\\Machine" } else { "\\Registry\\User" };
+        let n = prefix.len();
+        if s.len() >= n && slice_eq_ascii_ci(s[..n], prefix) && (s.len() == n || s[n] == '\\') {
+            return Ok(Path { root: if i == 0 { HKCU } else if i == 1 { HKLM } else { HKU }, offset: min(n + 1, s.len()) });
+        }
+    }
+    return Err(87u32);
+}
+fn mask(raw: u32, parent: u32) -> Result[u32, u32] {
+    ensure((raw & 0x300) != 0x300, 87u32);
+    var a = raw & ~0xf2000300u32;
+    if (raw & 0xa0000000) != 0 { a |= 0x20019; }
+    if (raw & 0x40000000) != 0 { a |= 0x20006; }
+    if (raw & 0x10000000) != 0 { a |= ALL; }
+    if (raw & 0x02000000) != 0 { a |= parent; }
+    ensure((a & parent) == a, 5u32);
+    return Ok(a);
+}
+pub struct Found { pub node: usize, pub created: bool, pub view: u32, pub access: u32 }
+fn edge(inout s: Store, p: usize, name: Slice[u8], class_name: Slice[u8], now: u64, create: bool) -> Result[usize, u32] can(Alloc) {
+    let i = s.child(p, name);
+    if i != NIL { return Ok(i); }
+    ensure(create, 2u32);
+    let tx = try s.begin(p, 1, NIL);
+    let key = try s.insert(p, name, class_name, now) else |e| { (move tx).cancel(); return Err(e); };
+    s.nodes.at[p].time = now;
+    s.commit(move tx);
+    return Ok(key);
+}
+
+fn com(name: Slice[u8]) -> bool {
+    return compare(name, "CLSID") == 0 || compare(name, "Interface") == 0 || compare(name, "DirectShow") == 0 || compare(name, "Media Type") == 0 || compare(name, "MediaFoundation") == 0;
+}
+fn redirect(s: Store, p: usize, name: Slice[u8]) -> bool {
+    if p == 0 { return com(name); }
+    let parent = s.nodes.at[p].parent;
+    if parent == 2 && compare(s.nodes.at[p].name.as_slice(), "Software") == 0 {
+        return compare(name, "Classes") != 0 && compare(name, "Wow6432Node") != 0 && compare(name, "Policies") != 0;
+    }
+    if parent != NIL && compare(s.nodes.at[p].name.as_slice(), "Classes") == 0 &&
+    compare(s.nodes.at[parent].name.as_slice(), "Software") == 0 {
+        let r = s.nodes.at[parent].parent;
+        return (r == 1 || r == 2) && com(name);
+    }
+    return false;
+}
+fn descend(inout s: Store, start: usize, path: Slice[u8], class_name: Slice[u8], now: u64, create: bool, access: u32, view: u32) -> Result[Found, u32] can(Alloc) {
+    var p = start;
+    var at = skip(path, 0);
+    var fresh = false;
+    while at < path.len() {
+        let end = part_end(path, at);
+        let part = path[at..end];
+        at = skip(path, end);
+        if view == 0x200 && p >= 5 && compare(s.nodes.at[p].name.as_slice(), "Wow6432Node") == 0 {
+            let base = s.nodes.at[p].parent;
+            if base >= 5 && s.nodes.at[base].parent == 2 && compare(s.nodes.at[base].name.as_slice(), "Software") == 0 && !redirect(s, base, part) { p = base; }
+        }
+        if view == 0x200 && redirect(s, p, part) {
+            p = try edge(inout s, p, "Wow6432Node", "", now, create);
+        }
+        let cls: Slice[u8] = if at == path.len() && !(view == 0x200 && p == 2 && compare(part, "Software") == 0) { class_name } else { "" };
+        let prior = s.epoch;
+        p = try edge(inout s, p, part, cls, now, create);
+        fresh = s.epoch != prior;
+    }
+    if view == 0x200 && p >= 5 && s.nodes.at[p].parent == 2 && compare(s.nodes.at[p].name.as_slice(), "Software") == 0 {
+        let prior = s.epoch;
+        p = try edge(inout s, p, "Wow6432Node", class_name, now, create);
+        fresh = fresh || s.epoch != prior;
+    }
+    return Ok(Found { node: p, created: fresh, view: view, access: access });
+}
+// Translate the logical parent on an explicit view switch, including relative opens.
+fn switched(inout s: Store, b: Binding, sub: Slice[u8], class_name: Slice[u8], now: u64, create: bool, access: u32, view: u32) -> Result[Found, u32] can(Alloc) {
+    var chain = Vec::[usize].new();
+    defer (move chain).dispose();
+    var i = b.node;
+    while i >= 5 {
+        let p = s.nodes.at[i].parent;
+        if !(b.view == 0x200 && compare(s.nodes.at[i].name.as_slice(), "Wow6432Node") == 0 &&
+            (p == 0 || redirect(s, p, "CLSID"))) {
+            try chain.push(i) else |e| return Err(8u32);
+        }
+        i = p;
+    }
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    while !chain.is_empty() {
+        let index = chain.pop() ?? return Err(6u32);
+        path.append(s.nodes.at[index].name.as_slice());
+        path.write_byte('\\');
+    }
+    path.append(sub);
+    ensure(!path.failed(), 8u32);
+    return descend(inout s, i, path.as_slice(), class_name, now, create, access, view);
+}
+pub fn walk(inout s: Store, pid: u32, h: u64, path: Slice[u8], class_name: Slice[u8], now: u64, create: bool, raw: u32) -> Result[Found, u32] can(Alloc) {
+    let parts = skip(path, 0) < path.len();
+    let need = if !parts { 0u32 } else if create { 4u32 } else { 8u32 };
+    let b = try s.resolve(pid, h, need);
+    let access = try mask(raw, b.access);
+    let view = if !s.split { 0u32 } else if (raw & 0x300) == 0 { b.view } else { raw & 0x300 };
+    if b.node >= 5 && ((view == 0x200) != (b.view == 0x200)) {
+        return switched(inout s, b, path, class_name, now, create, access, view);
+    }
+    return descend(inout s, b.node, path, class_name, now, create, access, view);
+}
+pub fn at_key(inout s: Store, pid: u32, h: u64, path: Slice[u8], need: u32, view: u32) -> Result[usize, u32] can(Alloc) {
+    if skip(path, 0) == path.len() && view == 0 { return Ok((try s.resolve(pid, h, need)).node); }
+    return Ok((try walk(inout s, pid, h, path, "", 0, false, need | view)).node);
+}
+pub fn lookup(s: Store, start: usize, path: Slice[u8]) -> usize {
+    var p = start;
+    var at = skip(path, 0);
+    while at < path.len() {
+        let end = part_end(path, at);
+        p = s.child(p, path[at..end]);
+        if p == NIL { return NIL; }
+        at = skip(path, end);
+    }
+    return p;
+}

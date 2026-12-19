@@ -8,5 +8,5 @@
   "xtask/tests/browser_speedometer.rs": "c9491aa94ad83f2abc606a2dfb4ebc47e790ce9656d3567ef2b7e30355673945",
   "scripts/remote.sh": "18cb74ad329255160bf575a45d403d9d3d680d1c8f7b1d428d42cbb27b44cd56",
   "kernel/Cargo.toml": "ee134eeb54ec95738cffb5081acfa6e97f9d6b26b51f42546d6e00809388713d",
-  "toolchains/speedometer/server.py": "77c50dc375642e081ad45aa1a1b6660dd55ede740aa382161677f7cb44ae8732"
+  "server.py": "77c50dc375642e081ad45aa1a1b6660dd55ede740aa382161677f7cb44ae8732"
 }

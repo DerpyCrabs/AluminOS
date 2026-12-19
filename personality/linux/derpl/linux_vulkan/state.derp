@@ -1,0 +1,628 @@
+import std.alloc.vec.{ Vec };
+import std.core.sync.{ LinearOrderedMutex, OrderedMutex };
+import std.core.storage.{ replace };
+import formats.{ NV12, lvk_vk_to_drm, lvk_image_matches };
+
+const NONE: usize = usize.MAX;
+const INSTANCE: u8 = 1;
+const PHYSICAL: u8 = 2;
+const DEVICE: u8 = 3;
+const QUEUE: u8 = 4;
+const COMMAND: u8 = 5;
+
+@repr(C)
+pub struct LvkObject {
+    pub handle: u64 = 0, pub instance: u64 = 0, pub device: u64 = 0, pub pool: u64 = 0,
+    pub pid: i32 = 0, pub scope: u8 = 0, pub retiring: bool = false, pub waited: bool = false,
+}
+@repr(C)
+pub struct LvkImage {
+    pub handle: u64 = 0, pub device: u64 = 0, pub memory: u64 = 0, pub offset: u64 = 0, pub stride: u64 = 0,
+    pub width: u32 = 0, pub height: u32 = 0, pub format: u32 = 0, pub usage: u32 = 0,
+    pub is_linear: bool = false, pub pins: usize = 0, pub dead: bool = false,
+}
+@repr(C)
+pub struct LvkBacking { pub owner: usize = 0, pub handle: u32 = 0, pub size: u64 = 0 }
+@repr(C)
+pub struct LvkMemory {
+    pub handle: u64 = 0, pub device: u64 = 0, pub size: u64 = 0, pub index: u32 = 0,
+    pub refs: usize = 0, pub image: u64 = 0, pub backing: LvkBacking,
+    pub mapped: u64 = 0, pub start: u64 = 0, pub length: u64 = 0,
+}
+@repr(C)
+pub struct LvkDestroyAction {
+    pub kind: u8 = 0, pub instance: u64 = 0, pub device: u64 = 0, pub handle: u64 = 0,
+}
+@repr(C)
+pub struct LvkFile {
+    pub serial: u64 = 0, pub memory: u64 = 0, pub image: u64 = 0, pub size: u64 = 0,
+    pub queue: u64 = 0, pub error: i64 = 0,
+}
+
+@repr(C)
+pub struct LvkFrame {
+    pub serial: u64 = 0, pub memory: u64 = 0, pub image: u64 = 0,
+    pub instance: u64 = 0, pub device: u64 = 0, pub alias: u64 = 0, pub allocation: u64 = 0,
+    pub client: u64 = 0, pub ticket: u64 = 0, pub time: u32 = 0, pub released: bool = false,
+}
+struct Owner { memory: u64, device: u64, refs: usize }
+struct Semaphore { handle: u64, device: u64, queue: u64 = 0, pins: usize = 0, dead: bool = false }
+struct Sync { serial: u64, sem: u64, ready: bool = false }
+pub linear struct Graph {
+    objects: Vec[LvkObject], images: Vec[LvkImage], memory: Vec[LvkMemory], owners: Vec[Owner],
+    semaphores: Vec[Semaphore], buffers: Vec[LvkFile], frames: Vec[LvkFrame], syncs: Vec[Sync], serial: u64,
+}
+impl Graph {
+    pub fn new() -> Graph {
+        return Graph { objects: Vec::[LvkObject].new(), images: Vec::[LvkImage].new(), memory: Vec::[LvkMemory].new(),
+            owners: Vec::[Owner].new(), semaphores: Vec::[Semaphore].new(), buffers: Vec::[LvkFile].new(),
+            frames: Vec::[LvkFrame].new(), syncs: Vec::[Sync].new(), serial: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Graph { objects, images, memory, owners, semaphores, buffers, frames, syncs, serial: _ } = move self;
+        (move objects).dispose(); (move images).dispose(); (move memory).dispose(); (move owners).dispose();
+        (move semaphores).dispose(); (move buffers).dispose(); (move frames).dispose(); (move syncs).dispose();
+    }
+    // Every dispatch uses this index, including commands recorded in a large pool.
+    fn lower(self, h: u64) -> usize {
+        var lo = 0usize; var hi = self.objects.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.objects.at[mid].handle < h { lo = mid + 1; } else { hi = mid; }
+        }
+        return lo;
+    }
+    fn object(self, h: u64) -> LvkObject {
+        let i = self.lower(h);
+        if i < self.objects.len() && self.objects.at[i].handle == h { return self.objects.at[i]; }
+        return LvkObject { ..default };
+    }
+    fn image(self, h: u64) -> usize {
+        for i in 0usize..self.images.len() { if self.images.at[i].handle == h { return i; } }
+        return NONE;
+    }
+    fn mem(self, h: u64) -> usize {
+        for i in 0usize..self.memory.len() { if self.memory.at[i].handle == h { return i; } }
+        return NONE;
+    }
+    fn sem(self, h: u64) -> usize {
+        for i in 0usize..self.semaphores.len() { if self.semaphores.at[i].handle == h { return i; } }
+        return NONE;
+    }
+    fn owner(self, dev: u64, mem: u64) -> usize {
+        for i in 0usize..self.owners.len() {
+            let o = self.owners.at[i];
+            if o.device == dev && o.memory == mem { return i; }
+        }
+        return NONE;
+    }
+    fn buffer(self, handle: u64) -> LvkFile {
+        for i in 0usize..self.buffers.len() { if self.buffers.at[i].serial == handle { return self.buffers.at[i]; } }
+        return LvkFile { ..default };
+    }
+    fn release(inout self, i: usize, n: usize) {
+        let m = self.mem(self.owners.at[i].memory);
+        self.memory.at[m].refs -= n;
+        self.owners.at[i].refs -= n;
+        if self.owners.at[i].refs == 0 { let _ = self.owners.swap_remove(i); }
+    }
+    fn pin(inout self, f: LvkFile) {
+        let m = self.mem(f.memory); let j = self.image(f.image);
+        self.memory.at[m].refs += 1;
+        if j != NONE { self.images.at[j].pins += 1; }
+    }
+    fn unpin(inout self, f: LvkFile) {
+        let m = self.mem(f.memory); let j = self.image(f.image);
+        self.memory.at[m].refs -= 1;
+        if j != NONE { self.images.at[j].pins -= 1; }
+    }
+    fn retire(inout self, i: usize) {
+        let obj = self.objects.at[i];
+        if obj.retiring || (obj.scope != DEVICE && obj.scope != INSTANCE) { return; }
+        self.objects.at[i].retiring = true;
+        if obj.scope != DEVICE { return; }
+        for j in 0usize..self.images.len() {
+            if self.images.at[j].device == obj.device { self.images.at[j].dead = true; }
+        }
+        for j in 0usize..self.semaphores.len() {
+            if self.semaphores.at[j].device == obj.device { self.semaphores.at[j].dead = true; }
+        }
+        var j = self.owners.len();
+        while j > 0 {
+            j -= 1;
+            let o = self.owners.at[j];
+            if o.device == obj.device { self.release(j, o.refs); }
+        }
+    }
+    fn busy(self, obj: LvkObject) -> bool {
+        if obj.scope == INSTANCE {
+            for i in 0usize..self.objects.len() {
+                let child = self.objects.at[i];
+                if child.instance == obj.instance && child.device != 0 { return true; }
+            }
+            return false;
+        }
+        for i in 0usize..self.images.len() { if self.images.at[i].device == obj.device { return true; } }
+        for i in 0usize..self.memory.len() { if self.memory.at[i].device == obj.device { return true; } }
+        for i in 0usize..self.semaphores.len() { if self.semaphores.at[i].device == obj.device { return true; } }
+        return false;
+    }
+    // The worker executes one action before asking for the next. Teardown never allocates.
+    fn collect(inout self) -> LvkDestroyAction {
+        var at = self.frames.len();
+        while at > 0 {
+            at -= 1;
+            let f = self.frames.at[at];
+            if !f.released { continue; }
+            if f.alias != 0 {
+                self.frames.at[at].alias = 0;
+                return LvkDestroyAction { kind: 2, instance: f.instance, device: f.device, handle: f.alias };
+            }
+            if f.allocation != 0 {
+                self.frames.at[at].allocation = 0;
+                return LvkDestroyAction { kind: 4, instance: f.instance, device: f.device, handle: f.allocation };
+            }
+            self.unpin(LvkFile { memory: f.memory, image: f.image, ..default });
+            let _ = self.frames.swap_remove(at);
+        }
+        for i in 0usize..self.objects.len() {
+            let o = self.objects.at[i];
+            if o.retiring && o.scope == DEVICE && !o.waited {
+                self.objects.at[i].waited = true;
+                return action(1, o, o.device);
+            }
+        }
+        for i in 0usize..self.images.len() {
+            let im = self.images.at[i];
+            if im.dead && im.pins == 0 {
+                let m = self.mem(im.memory);
+                if m != NONE && self.memory.at[m].image == im.handle { self.memory.at[m].image = 0; }
+                let _ = self.images.swap_remove(i);
+                return action(2, self.object(im.device), im.handle);
+            }
+        }
+        for i in 0usize..self.semaphores.len() {
+            let sem = self.semaphores.at[i];
+            if sem.dead && sem.pins == 0 {
+                let _ = self.semaphores.swap_remove(i);
+                return action(3, self.object(sem.device), sem.handle);
+            }
+        }
+        for i in 0usize..self.memory.len() {
+            let m = self.memory.at[i];
+            if m.refs == 0 {
+                let _ = self.memory.swap_remove(i);
+                return action(4, self.object(m.device), m.handle);
+            }
+        }
+        for i in 0usize..self.objects.len() {
+            let o = self.objects.at[i];
+            if !o.retiring || self.busy(o) { continue; }
+            var j = self.objects.len();
+            while j > 0 {
+                j -= 1;
+                let child = self.objects.at[j];
+                if (o.scope == DEVICE && child.device == o.device) || (o.scope == INSTANCE && child.instance == o.instance) {
+                    let _ = self.objects.remove(j);
+                }
+            }
+            return action(if o.scope == DEVICE { 5u8 } else { 6u8 }, o, o.handle);
+        }
+        return LvkDestroyAction { ..default };
+    }
+}
+fn action(kind: u8, obj: LvkObject, h: u64) -> LvkDestroyAction {
+    return LvkDestroyAction { kind: kind, instance: obj.instance, device: obj.device, handle: h };
+}
+static STATE: LinearOrderedMutex[Graph, 1] = LinearOrderedMutex::[Graph, 1].new(Graph.new());
+
+@export("C")
+pub fn lvk_reset() can(Alloc, LockLevel <= 1) {
+    let _ = lvk_capture_end();
+    STATE.with::[()](|inout s| {
+            let old = replace(inout s, Graph.new());
+            (move old).dispose();
+        });
+}
+@export("C")
+pub fn lvk_empty() -> bool can(LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| { return s.objects.len() == 0; });
+}
+@export("C")
+pub fn lvk_lookup(pid: i32, handle: u64) -> LvkObject can(LockLevel <= 1) {
+    return STATE.with::[LvkObject](|inout s| {
+            if handle == 0 { return LvkObject { pid: pid, ..default }; }
+            let o = s.object(handle);
+            if o.pid != pid || o.retiring || s.object(o.device).retiring || s.object(o.instance).retiring { return LvkObject { ..default }; }
+            return o;
+        });
+}
+@export("C")
+pub fn lvk_reserve(op: u8, count: usize) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            if op == 11 { try s.images.reserve(1) else |e| return false; }
+            else if op == 12 {
+                try s.memory.reserve(1) else |e| return false;
+                try s.owners.reserve(1) else |e| return false;
+            }
+            else if op == 13 { try s.semaphores.reserve(1) else |e| return false; }
+            else if op == 10 || (op >= 19 && op <= 24) { try s.objects.reserve(count) else |e| return false; }
+            return true;
+        });
+}
+@export("C")
+pub fn lvk_track(parent: LvkObject, op: u8, h: u64, pool: u64) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            if h == 0 || parent.pid <= 0 { return false; }
+            let expected = if op == 19 { 0u8 } else if op == 20 || op == 21 { INSTANCE } else if op == 10 { PHYSICAL } else { DEVICE };
+            if parent.scope != expected { return false; }
+            var obj = s.object(parent.handle);
+            if expected == 0 {
+                if parent.handle != 0 { return false; }
+                obj.pid = parent.pid;
+            } else if obj.pid != parent.pid || obj.scope != expected || obj.retiring || s.object(obj.instance).retiring { return false; }
+            obj.handle = h; obj.pool = pool;
+            if op == 19 { obj.instance = h; obj.scope = INSTANCE; }
+            else if op == 20 || op == 21 { obj.scope = PHYSICAL; }
+            else if op == 10 { obj.device = h; obj.scope = DEVICE; }
+            else if op == 22 || op == 23 { obj.scope = QUEUE; }
+            else if op == 24 { obj.scope = COMMAND; } else { return false; }
+            let i = s.lower(h);
+            var j = s.objects.len();
+            if i < j && s.objects.at[i].handle == h {
+                let old = s.objects.at[i];
+                return old.pid == obj.pid && old.scope == obj.scope && old.device == obj.device && old.instance == obj.instance && old.pool == pool && !old.retiring;
+            }
+            try s.objects.push(obj) else |e| return false;
+            while j > i { let prev = s.objects.at[j - 1]; s.objects.at[j] = prev; j -= 1; }
+            s.objects.at[i] = obj;
+            return true;
+        });
+}
+@export("C")
+pub fn lvk_drop_command(dev: u64, pool: u64, h: u64) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            if h != 0 {
+                let obj = s.object(h);
+                if obj.scope == COMMAND && obj.device == dev && obj.pool == pool {
+                    let pos = s.lower(h); let _ = s.objects.remove(pos);
+                }
+                return;
+            }
+            var i = s.objects.len();
+            while i > 0 {
+                i -= 1;
+                let o = s.objects.at[i];
+                if o.scope == COMMAND && o.device == dev && o.pool == pool { let _ = s.objects.remove(i); }
+            }
+        });
+}
+@export("C")
+pub fn lvk_finish_session() can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| { for i in 0usize..s.objects.len() { s.retire(i); } });
+}
+@export("C")
+pub fn lvk_collect_next() -> LvkDestroyAction can(LockLevel <= 1) {
+    return STATE.with::[LvkDestroyAction](|inout s| { return s.collect(); });
+}
+@export("C")
+pub fn lvk_destroy(op: u8, dev: u64, h: u64) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            if op == 14 {
+                let i = s.owner(dev, h);
+                if i != NONE { s.release(i, 1); }
+            } else if op == 15 {
+                let i = s.image(h);
+                if i != NONE && s.images.at[i].device == dev { s.images.at[i].dead = true; }
+            } else if op == 16 {
+                let i = s.sem(h);
+                if i != NONE && s.semaphores.at[i].device == dev { s.semaphores.at[i].dead = true; }
+            } else if (op == 17 || op == 18) && s.object(dev).handle != 0 { let i = s.lower(dev); s.retire(i); }
+        });
+}
+
+@export("C")
+pub fn lvk_created(dev: u64, op: u8, h: u64, info: Slice[u64], backing: LvkBacking) -> bool can(Alloc, LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            if h == 0 || s.object(dev).scope != DEVICE || s.object(dev).retiring { return false; }
+            if op == 11 {
+                if info.len() < 11 || s.image(h) != NONE { return false; }
+                let im = LvkImage { handle: h, device: dev, format: (info[3] & 0xffffffff) as u32, width: (info[3] >> 32) as u32,
+                    height: (info[4] & 0xffffffff) as u32, usage: (info[7] & 0xffffffff) as u32, is_linear: (info[6] >> 32) == 1, ..default };
+                try s.images.push(im) else |e| return false;
+            } else if op == 12 {
+                if info.len() < 4 || s.mem(h) != NONE { return false; }
+                let mem = LvkMemory { handle: h, device: dev, size: info[2], index: (info[3] & 0xffffffff) as u32, refs: 1, backing: backing, ..default };
+                try s.owners.reserve(1) else |e| return false;
+                try s.memory.push(mem) else |e| return false;
+                try s.owners.push(Owner { device: dev, memory: h, refs: 1 }) else |e| { let _ = s.memory.pop(); return false; };
+            } else if op == 13 {
+                if s.sem(h) != NONE { return false; }
+                try s.semaphores.push(Semaphore { device: dev, handle: h, ..default }) else |e| return false;
+            } else { return false; }
+            return true;
+        });
+}
+@export("C")
+pub fn lvk_image(h: u64) -> LvkImage can(LockLevel <= 1) {
+    return STATE.with::[LvkImage](|inout s| {
+            let i = s.image(h);
+            if i == NONE { return LvkImage { ..default }; }
+            return s.images.at[i];
+        });
+}
+@export("C")
+pub fn lvk_memory(h: u64) -> LvkMemory can(LockLevel <= 1) {
+    return STATE.with::[LvkMemory](|inout s| {
+            let i = s.mem(h);
+            if i == NONE { return LvkMemory { backing: LvkBacking { ..default }, ..default }; }
+            return s.memory.at[i];
+        });
+}
+@export("C")
+pub fn lvk_bind(dev: u64, h: u64, mem: u64, offset: u64, layout: Slice[u64]) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            let i = s.image(h); let m = s.mem(mem);
+            if i == NONE || m == NONE || s.images.at[i].device != dev || s.owner(dev, mem) == NONE { return; }
+            var im = s.images.at[i];
+            if im.dead || im.pins != 0 { return; }
+            im.memory = mem; im.offset = offset;
+            if im.is_linear && layout.len() >= 3 {
+                im.stride = layout[2];
+                im.offset = if layout[0] > u64.MAX - offset { u64.MAX } else { offset + layout[0] };
+            }
+            s.images.at[i] = im;
+            s.memory.at[m].image = h;
+        });
+}
+@export("C")
+pub fn lvk_map(h: u64, ptr: u64, start: u64, length: u64) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            let i = s.mem(h);
+            if i == NONE || start > s.memory.at[i].size { return; }
+            let size = s.memory.at[i].size;
+            if ptr == 0 { s.memory.at[i].mapped = 0; s.memory.at[i].start = 0; s.memory.at[i].length = 0; return; }
+            s.memory.at[i].mapped = ptr; s.memory.at[i].start = start; s.memory.at[i].length = min(size - start, length);
+        });
+}
+const BAD_HANDLE: i64 = -1000072003;
+@export("C")
+pub fn lvk_dmabuf_export(dev: u64, mem: u64, meta: MutSlice[u64]) -> LvkFile can(Alloc, LockLevel <= 1) {
+    return STATE.with::[LvkFile](|inout s| {
+            let i = s.mem(mem);
+            if i == NONE || s.owner(dev, mem) == NONE || meta.len() < 8 { return LvkFile { error: BAD_HANDLE, ..default }; }
+            let m = s.memory.at[i];
+            let j = s.image(m.image);
+            var im = LvkImage { ..default };
+            if j != NONE {
+                im = s.images.at[j];
+                if !im.is_linear { return LvkFile { error: -11, ..default }; }
+            }
+            if s.serial == u64.MAX { return LvkFile { error: -1, ..default }; }
+            let f = LvkFile { serial: s.serial + 1, memory: mem, image: im.handle, size: m.size, ..default };
+            try s.buffers.push(f) else |e| return LvkFile { error: -1, ..default };
+            s.serial = f.serial;
+            s.pin(f);
+            metadata(meta, im);
+            return f;
+        });
+}
+@export("C")
+pub fn lvk_dmabuf_import(dev: u64, key: u64, size: u64, index: u32) -> u64 can(Alloc, LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| {
+            let f = s.buffer(key);
+            if f.memory == 0 || size > f.size || s.object(dev).scope != DEVICE || s.object(dev).retiring { return 0; }
+            let m = s.mem(f.memory);
+            if m == NONE || s.memory.at[m].index != index { return 0; }
+            let o = s.owner(dev, f.memory);
+            if o == NONE {
+                try s.owners.push(Owner { device: dev, memory: f.memory, refs: 1 }) else |e| return 0;
+            } else { s.owners.at[o].refs += 1; }
+            s.memory.at[m].refs += 1;
+            return f.memory;
+        });
+}
+@export("C")
+pub fn lvk_buffer(key: u64) -> LvkFile can(LockLevel <= 1) {
+    return STATE.with::[LvkFile](|inout s| { return s.buffer(key); });
+}
+@export("C")
+pub fn lvk_pub_pin(key: u64, w: u32, h: u32, drm: u32) -> LvkFile can(Alloc, LockLevel <= 1) {
+    return STATE.with::[LvkFile](|inout s| {
+            var f = s.buffer(key);
+            let i = s.image(f.image);
+            if i == NONE || s.serial == u64.MAX { return LvkFile { ..default }; }
+            let im = s.images.at[i];
+            if !lvk_image_matches(im.width, im.height, im.format, w, h, drm) || (im.usage & 4) == 0 ||
+            im.offset != 0 || (im.format != 37 && im.format != 44) { return LvkFile { ..default }; }
+            f.serial = s.serial + 1;
+            try s.frames.push(LvkFrame { serial: f.serial, memory: f.memory, image: f.image, ..default }) else |e| return LvkFile { ..default };
+            s.serial = f.serial; s.pin(f);
+            return f;
+        });
+}
+@export("C")
+pub fn lvk_pub_unpin(key: u64) -> LvkFrame can(LockLevel <= 1) {
+    return STATE.with::[LvkFrame](|inout s| {
+            for i in 0usize..s.frames.len() {
+                if s.frames.at[i].serial == key && !s.frames.at[i].released {
+                    s.frames.at[i].released = true;
+                    return s.frames.at[i];
+                }
+            }
+            return LvkFrame { ..default };
+        });
+}
+@export("C")
+pub fn lvk_reclaim(key: u64, sync_file: bool) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            if sync_file {
+                for i in 0usize..s.syncs.len() {
+                    if s.syncs.at[i].serial == key {
+                        let j = s.sem(s.syncs.at[i].sem);
+                        s.semaphores.at[j].pins -= 1;
+                        let _ = s.syncs.swap_remove(i); return;
+                    }
+                }
+            } else {
+                for i in 0usize..s.buffers.len() {
+                    if s.buffers.at[i].serial == key {
+                        if let Some(f) = s.buffers.swap_remove(i) { s.unpin(f); }
+                        return;
+                    }
+                }
+            }
+        });
+}
+@export("C")
+pub fn lvk_sync_export(dev: u64, sem: u64) -> LvkFile can(Alloc, LockLevel <= 1) {
+    return STATE.with::[LvkFile](|inout s| {
+            let i = s.sem(sem);
+            if i == NONE || s.semaphores.at[i].device != dev || s.semaphores.at[i].dead { return LvkFile { error: BAD_HANDLE, ..default }; }
+            if s.serial == u64.MAX { return LvkFile { error: -1, ..default }; }
+            try s.syncs.push(Sync { serial: s.serial + 1, sem: sem, ..default }) else |e| return LvkFile { error: -1, ..default };
+            s.serial += 1; s.semaphores.at[i].pins += 1;
+            return LvkFile { serial: s.serial, queue: s.semaphores.at[i].queue, ..default };
+        });
+}
+@export("C")
+pub fn lvk_sync_import(dev: u64, sem: u64, key: u64, signaled: bool) -> u64 can(LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| {
+            let j = s.sem(sem);
+            if !signaled || j == NONE || s.semaphores.at[j].device != dev || s.semaphores.at[j].dead { return 0; }
+            var valid = key == 0;
+            for i in 0usize..s.syncs.len() { if s.syncs.at[i].serial == key { valid = true; break; } }
+            if !valid { return 0; }
+            for i in 0usize..s.objects.len() {
+                let o = s.objects.at[i];
+                if o.scope == QUEUE && o.device == dev { return o.handle; }
+            }
+            return 0;
+        });
+}
+@export("C")
+pub fn lvk_submit(queue: u64, sem: u64, signal: bool) -> bool can(LockLevel <= 1) {
+    return STATE.with::[bool](|inout s| {
+            let j = s.sem(sem);
+            let q = s.object(queue);
+            if j == NONE || q.scope != QUEUE || s.semaphores.at[j].device != q.device { return false; }
+            s.semaphores.at[j].queue = if signal { queue } else { 0u64 };
+            if !signal || s.semaphores.at[j].pins == 0 { return false; }
+            for i in 0usize..s.syncs.len() {
+                if s.syncs.at[i].sem == sem { s.syncs.at[i].ready = true; }
+            }
+            return true;
+        });
+}
+@export("C")
+pub fn lvk_signal_next() -> u64 can(LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| {
+            for i in 0usize..s.syncs.len() {
+                if s.syncs.at[i].ready { s.syncs.at[i].ready = false; return s.syncs.at[i].serial; }
+            }
+            return 0;
+        });
+}
+
+fn metadata(meta: MutSlice[u64], im: LvkImage) {
+    meta[0] = im.width as u64; meta[1] = im.height as u64; meta[2] = lvk_vk_to_drm(im.format) as u64;
+    meta[3] = im.stride; meta[4] = 0; meta[5] = im.offset; meta[6] = if im.format == NV12 { 2u64 } else { 1u64 }; meta[7] = im.handle;
+}
+@export("C")
+pub fn lvk_device(h: u64) -> LvkObject can(LockLevel <= 1) {
+    return STATE.with::[LvkObject](|inout s| { return s.object(h); });
+}
+@export("C")
+pub fn lvk_plane(key: u64, offset: u64, stride: u64, row: u64, height: u32, yuv: bool) -> LvkMemory can(LockLevel <= 1) {
+    let bad = LvkMemory { backing: LvkBacking { ..default }, ..default };
+    let f = lvk_buffer(key);
+    let im = lvk_image(f.image);
+    if !im.is_linear || (im.format == NV12) != yuv || lvk_vk_to_drm(im.format) == 0 { return bad; }
+    var m = lvk_memory(f.memory);
+    if row == 0 || height == 0 || row > 268435456u64 / (height as u64) || stride < row || offset > m.size ||
+    row > m.size - offset || ((height as u64) - 1) > (m.size - offset - row) / stride { return bad; }
+    let end = offset + ((height as u64) - 1) * stride + row;
+    if m.mapped != 0 && (offset < m.start || end > m.start + m.length || end - m.start > u64.MAX - m.mapped) { return bad; }
+    m.image = f.image;
+    return m;
+}
+@export("C")
+pub fn lvk_alias(key: u64, instance: u64, device: u64, alias: u64, memory: u64) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            for i in 0usize..s.frames.len() {
+                if s.frames.at[i].serial == key {
+                    s.frames.at[i].instance = instance; s.frames.at[i].device = device;
+                    s.frames.at[i].alias = alias; s.frames.at[i].allocation = memory;
+                    return;
+                }
+            }
+        });
+}
+@export("C")
+pub fn lvk_ticket(key: u64, client: u64, ticket: u64, time: u32) can(LockLevel <= 1) {
+    STATE.with::[()](|inout s| {
+            for i in 0usize..s.frames.len() {
+                if s.frames.at[i].serial == key && !s.frames.at[i].released {
+                    s.frames.at[i].client = client; s.frames.at[i].ticket = ticket; s.frames.at[i].time = time;
+                    return;
+                }
+            }
+        });
+}
+@export("C")
+pub fn lvk_nvk_backing(key: u64, image: u64) -> u64 can(LockLevel <= 1) {
+    return STATE.with::[u64](|inout s| {
+            for i in 0usize..s.frames.len() {
+                let f = s.frames.at[i];
+                if f.serial == key && !f.released && f.alias == 0 && f.image == image { return f.memory; }
+            }
+            return 0;
+        });
+}
+
+// ANV calls the allocator synchronously. Match both the worker and the page-rounded request.
+struct Capture {
+    task: u64, size: u64, source: LvkBacking, result: LvkBacking, matched: bool, multiple: bool,
+}
+fn captures(c: Capture, task: u64, size: u64) -> bool {
+    return task != 0 && task == c.task && size <= u64.MAX - 4095 && ((size + 4095) & ~4095u64) == c.size;
+}
+fn idle() -> Capture {
+    return Capture { task: 0, size: 0, source: LvkBacking { ..default }, result: LvkBacking { ..default }, matched: false, multiple: false };
+}
+static CAPTURE: OrderedMutex[Capture, 1] = OrderedMutex::[Capture, 1].new(idle());
+
+@export("C")
+pub fn lvk_capture_begin(task: u64, size: u64, source: LvkBacking) can(LockLevel <= 1) {
+    CAPTURE.with::[()](|inout c| {
+            c = idle();
+            if size > u64.MAX - 4095 { return; }
+            c.task = task; c.size = (size + 4095) & ~4095u64; c.source = source;
+        });
+}
+@export("C")
+pub fn lvk_capture_source(task: u64, size: u64) -> LvkBacking can(LockLevel <= 1) {
+    return CAPTURE.with::[LvkBacking](|inout c| {
+            if !captures(c, task, size) {
+                return LvkBacking { ..default };
+            }
+            if c.matched && c.source.owner != 0 { return LvkBacking { owner: usize.MAX, ..default }; }
+            return c.source;
+        });
+}
+@export("C")
+pub fn lvk_capture_record(task: u64, size: u64, backing: LvkBacking) can(LockLevel <= 1) {
+    CAPTURE.with::[()](|inout c| {
+            if captures(c, task, size) {
+                c.multiple = c.matched; c.matched = true; c.result = backing;
+            }
+        });
+}
+@export("C")
+pub fn lvk_capture_end() -> LvkBacking can(LockLevel <= 1) {
+    return CAPTURE.with::[LvkBacking](|inout c| {
+            let old = c; c = idle();
+            if old.multiple { return LvkBacking { ..default }; }
+            return old.result;
+        });
+}

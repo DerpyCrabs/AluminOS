@@ -1,0 +1,182 @@
+import buffer.{ Writer, Reply, fail, ok, length, digit };
+import codec.{ transcode };
+import decimal.{ floating };
+
+// Host validates pointed-to spans before entry. Format strings and %s arguments
+// may be unterminated spans. Scalar slots need no pointer.
+@repr(C)
+pub struct Slot { pub value: u64 = 0, pub data: *mut u8, pub len: usize = 0 }
+// The shared printf grammar saturates field width and precision at 2^20.
+const LIMIT: usize = 1048576;
+fn arg(args: Slice[Slot], inout k: usize) -> Slot {
+    if k >= args.len() { k += 1; return Slot { data: null_mut::[u8](), ..default }; }
+    let a = args[k]; k += 1; return a;
+}
+fn at(fmt: Slice[u8], i: usize) -> u8 { return if i < fmt.len() { fmt[i] } else { 0u8 }; }
+fn field(fmt: Slice[u8], inout i: usize, args: Slice[Slot], inout k: usize) -> i64 {
+    if at(fmt, i) == '*' {
+        i += 1; let v = arg(args, inout k).value & 0xffffffff;
+        return if v >= 2147483648 { (v as i64) - 4294967296 } else { v as i64 };
+    }
+    var n = 0i64;
+    while digit(at(fmt, i) as u32) < 10 {
+        n = min(LIMIT as i64, n * 10 + (fmt[i] as i64) - 48); i += 1;
+    }
+    return n;
+}
+pub fn modifier(fmt: Slice[u8], inout i: usize) -> u8 {
+    let c = at(fmt, i);
+    if c == 'h' || c == 'l' {
+        i += 1;
+        if at(fmt, i) == c { i += 1; return if c == 'h' { 8u8 } else { 64u8 }; }
+        return if c == 'h' { 16u8 } else { 32u8 };
+    }
+    if c == 'z' { i += 1; return 64; }
+    if c == 'I' {
+        i += 1;
+        if at(fmt, i) == '6' {
+            i += 1; if at(fmt, i) == '4' { i += 1; return 64; }
+        }
+    }
+    return 0;
+}
+fn string(inout w: Writer, a: Slot, wide: bool, cap: usize) can(Alloc) {
+    if cap == 0 { return; }
+    if ptr_is_null(a.data) { w.append("(null)"); }
+    else {
+        let stride = if wide { 2usize } else { 1usize };
+        let bytes = min(a.len / stride, cap) * stride;
+        let s = trust(RawPtr) { slice_from_raw(a.data as *u8, bytes) };
+        transcode(inout w, s[..length(s, wide) * stride], wide, false);
+    }
+    if w.data.len() > cap {
+        var end = cap;
+        while end > 0 && (w.data.as_slice()[end] & 192) == 128 { end -= 1; }
+        w.data.truncate(end);
+    }
+}
+fn sign(neg: bool, plus: bool, blank: bool) -> Slice[u8] {
+    if neg { return "-"; } if plus { return "+"; } if blank { return " "; } return "";
+}
+fn format(inout out: Writer, fmt: Slice[u8], args: Slice[Slot], plan: bool, legacy_wide: bool) can(Alloc) {
+    var i = 0usize; var k = 0usize; var body = Writer.new();
+    while i < fmt.len() && !out.failed {
+        let c = fmt[i]; i += 1;
+        if c != '%' { if !plan { out.add(c); } continue; }
+        if at(fmt, i) == '%' { i += 1; if !plan { out.add(37); } continue; }
+        var left = false; var plus = false; var blank = false; var alt = false; var zero = false;
+        loop {
+            let f = at(fmt, i);
+            if f == '-' { left = true; } else if f == '+' { plus = true; }
+            else if f == ' ' { blank = true; } else if f == '#' { alt = true; }
+            else if f == '0' { zero = true; } else { break; }
+            i += 1;
+        }
+        let width_arg = field(fmt, inout i, args, inout k);
+        if width_arg < 0 { left = true; }
+        let width = min(LIMIT, (if width_arg < 0 { -width_arg } else { width_arg }) as usize);
+        var prec = -1i64;
+        if at(fmt, i) == '.' { i += 1; prec = field(fmt, inout i, args, inout k); }
+        let specified = prec >= 0;
+        let p = min(LIMIT, max(0i64, prec) as usize);
+        let size = modifier(fmt, inout i);
+        if plan { out.fill(0, k * 4 - out.data.len()); }
+        if i >= fmt.len() { if !plan { out.add(37); } break; }
+        let conv = fmt[i]; i += 1;
+        let a = arg(args, inout k); let raw = a.value;
+        let is_string = conv == 's' || conv == 'S';
+        let wide_string = size == 32 || (size == 0 && ((conv == 'S') != legacy_wide));
+        let maximum = if specified { p } else { LIMIT };
+        if plan {
+            var word = 0u32;
+            if is_string && maximum != 0 {
+                word = maximum as u32;
+                if wide_string { word = word | 0x80000000; }
+            }
+            out.word(word & 65535); out.word(word >> 16);
+            continue;
+        }
+        var prefix: Slice[u8] = "";
+        body.data.clear();
+        let signed = conv == 'i' || conv == 'd';
+        let hex = conv == 'x' || conv == 'X' || conv == 'p';
+        if signed || hex || conv == 'u' || conv == 'o' {
+            let bits = if conv == 'p' { 64u8 } else if size == 0 { 32u8 } else { size };
+            let mask = u64.MAX >> (64u8 - bits);
+            var n = raw & mask;
+            if signed {
+                let neg = n > (mask >> 1);
+                prefix = sign(neg, plus, blank);
+                if neg { n = mask - n + 1; }
+            }
+            if alt && n != 0 && (conv == 'x' || conv == 'X') { prefix = if conv == 'x' { "0x" } else { "0X" }; }
+            let base = if hex { 16u64 } else if conv == 'o' { 8u64 } else { 10u64 };
+            if specified && p == 0 && n == 0 && conv != 'p' {
+                if alt && conv == 'o' { body.add(48); }
+            } else {
+                var digits = if conv == 'p' { max(16usize, p) } else { p };
+                if alt && conv == 'o' && n != 0 {
+                    var v = n; var count = 1usize;
+                    while v != 0 { v = v >> 3; count += 1; }
+                    digits = max(digits, count);
+                }
+                body.number(n, base, conv == 'X' || conv == 'p', digits);
+            }
+            zero = zero && !specified;
+        } else if is_string {
+            zero = false; string(inout body, a, wide_string, maximum);
+        } else if conv == 'c' { zero = false; body.scalar((raw & 255) as u32, false); }
+        else if (conv | 32) == 'f' || (conv | 32) == 'g' || (conv | 32) == 'e' {
+            let bits = raw & 0x7fffffffffffffff;
+            prefix = sign(raw != bits, plus, blank);
+            zero = zero && (bits >> 52) != 2047;
+            floating(inout body, bits, conv, if specified { p } else { 6usize }, alt);
+        } else {
+            out.add(37); out.add(conv);
+            while i < fmt.len() && (fmt[i] & 192) == 128 { out.add(fmt[i]); i += 1; }
+            continue;
+        }
+        if body.failed { out.failed = true; break; }
+        let count = body.data.len() + prefix.len();
+        let pad = width - min(width, count);
+        if !left && !zero { out.fill(32, pad); }
+        out.append(prefix);
+        if !left && zero { out.fill(48, pad); }
+        out.append(body.data.as_slice());
+        if left { out.fill(32, pad); }
+    }
+    (move body).dispose();
+}
+fn copy_result(data: Slice[u8], dst: MutSlice[u8], wide: bool, literal: bool) -> Reply {
+    let size = if wide { 2usize } else { 1usize };
+    let n = data.len() / size;
+    var copied = 0usize;
+    if dst.len() >= size {
+        copied = min(n, dst.len() / size - 1);
+        for i in 0usize..copied * size { dst[i] = data[i]; }
+        for i in 0usize..size { dst[copied * size + i] = 0; }
+    }
+    return ok(if literal { copied } else { n });
+}
+pub fn print(mode: u32, src: Slice[u8], args: Slice[Slot], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let wide = (mode & 1) != 0;
+    let stride = if wide { 2usize } else { 1usize };
+    let s = src[..length(src, wide) * stride];
+    if mode == 7 { return copy_result(s, dst, true, true); }
+    var fmt = Writer.new(); var output = Writer.new();
+    transcode(inout fmt, s, wide, false);
+    let plan = (mode & 7) == 4 || (mode & 7) == 5;
+    if !fmt.failed { format(inout output, fmt.data.as_slice(), args, plan, (mode & 9) == 9); }
+    else { output.failed = true; }
+    (move fmt).dispose();
+    if output.failed { (move output).dispose(); return fail(12); }
+    if plan { return (move output).finish(dst, false); }
+    var r = fail(12);
+    if (mode & 2) != 0 {
+        var w = Writer.new();
+        transcode(inout w, output.data.as_slice(), false, true);
+        if !w.failed { r = copy_result(w.data.as_slice(), dst, true, false); }
+        (move w).dispose();
+    } else { r = copy_result(output.data.as_slice(), dst, false, false); }
+    (move output).dispose(); return r;
+}

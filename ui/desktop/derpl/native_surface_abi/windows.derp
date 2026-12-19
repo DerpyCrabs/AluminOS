@@ -1,0 +1,224 @@
+import state.{ State, NsaRect, NsaWindow, NativeWindow, blank };
+import seat.{ prepare, reconcile, transition, purge };
+
+fn overlap(x: i32, w: u32, y: i32, h: u32) -> u64 {
+    let a = x as i64;
+    let b = y as i64;
+    return max(0i64, min(a + w as i64, b + h as i64) - max(a, b)) as u64;
+}
+
+pub fn initial_output(s: State, b: NsaRect) -> usize {
+    var best = usize.MAX;
+    var area = 0u64;
+    for i in 0usize..s.screens.len() {
+        let r = s.screens.at[i].mode.bounds;
+        let size = overlap(b.x, b.width, r.x, r.width) * overlap(b.y, b.height, r.y, r.height);
+        if best == usize.MAX || size > area { best = i; area = size; }
+    }
+    return best;
+}
+
+pub fn window_create(inout s: State, key: u64, owner: u64, b: NsaRect) -> u64 can(Alloc) {
+    if !s.admit(key) || owner != s.runtime.owner || !b.valid() || s.last > u64.MAX - 2 {
+        return 0;
+    }
+    let screen = initial_output(s, b);
+    if screen == usize.MAX { return 0; }
+    let period = s.screens.at[screen].mode.period();
+    let id = s.mint();
+    let surface = s.mint();
+    let w = NsaWindow { id: id, surface: surface, owner: owner, bounds: b, windowed: b, request: NsaRect { ..default },
+        workspace: s.shell.workspace, screen: screen, application: s.runtime.application, period: period, ..default };
+    try s.windows.push_or_dispose(NativeWindow.new(w)) else |e| return 0;
+    return id;
+}
+
+pub fn window(s: State, key: u64, id: u64) -> NsaWindow {
+    if !s.owns(key) { return blank(); }
+    let i = s.index(id) ?? return blank();
+    return s.windows.at[i].w;
+}
+
+pub fn window_at(s: State, key: u64, index: usize) -> NsaWindow {
+    if !s.owns(key) || index >= s.windows.len() { return blank(); }
+    return s.windows.at[index].w;
+}
+
+pub fn geometry(inout s: State, key: u64, id: u64, b: NsaRect) -> bool {
+    let i = s.live(key, id) ?? return false;
+    if !b.valid() { return false; }
+    let w = inout s.windows.at[i].w;
+    w.windowed = b;
+    if !w.fullscreen { w.bounds = b; }
+    return true;
+}
+
+pub fn fullscreen(inout s: State, key: u64, id: u64, index: usize, on: bool) -> bool {
+    let i = s.live(key, id) ?? return false;
+    if index >= s.screens.len() { return false; }
+    let w = inout s.windows.at[i].w;
+    if on {
+        if !s.runtime.desktop && s.screens.at[w.screen].claim.users != 0 { return false; }
+        w.screen = index;
+        w.period = s.screens.at[index].mode.period();
+        w.bounds = s.screens.at[index].mode.bounds;
+    } else {
+        w.scaled = false;
+        w.bounds = w.windowed;
+    }
+    w.fullscreen = on;
+    return true;
+}
+
+pub fn style(inout s: State, key: u64, id: u64, scaled: bool, decorated: bool) -> bool {
+    let i = s.live(key, id) ?? return false;
+    s.windows.at[i].w.scaled = scaled;
+    s.windows.at[i].w.decorated = decorated;
+    return true;
+}
+
+pub fn configure(inout s: State, key: u64, id: u64, b: NsaRect) -> u64 {
+    let i = s.live(key, id) ?? return 0;
+    if !b.valid() { return 0; }
+    let token = s.mint();
+    if token == 0 { return 0; }
+    s.windows.at[i].w.request = b;
+    s.windows.at[i].w.configure = token;
+    return token;
+}
+
+pub fn ack_configure(inout s: State, key: u64, id: u64, token: u64) -> bool {
+    let i = s.live(key, id) ?? return false;
+    let w = inout s.windows.at[i].w;
+    if token == 0 || w.configure != token || w.applied >= token { return false; }
+    w.applied = token;
+    return true;
+}
+
+pub fn visible(inout s: State, key: u64, id: u64, show: bool, direct: bool) -> bool can(Alloc) {
+    let i = s.live(key, id) ?? return false;
+    if !prepare(inout s) { return false; }
+    let z = if show && direct { s.mint() } else { 0u64 };
+    if show && direct && z == 0 { return false; }
+    s.windows.at[i].w.hidden = !show;
+    if !show {
+        s.windows.at[i].w.mapped = false;
+        s.windows.at[i].w.deferred = false;
+        s.windows.at[i].w.chain = 0;
+        for j in 0usize..s.windows.len() {
+            if s.windows.at[j].w.parent == id { s.windows.at[j].w.mapped = false; }
+        }
+        if s.shell.focus == id { reconcile(inout s); }
+    } else if direct {
+        s.windows.at[i].w.mapped = true;
+        s.windows.at[i].w.workspace = s.shell.workspace;
+        s.windows.at[i].w.raised = z;
+        transition(inout s, id);
+    }
+    return true;
+}
+
+pub fn project(inout s: State, key: u64, id: u64, space: u64, minimized: bool) -> bool can(Alloc) {
+    let i = s.live(key, id) ?? return false;
+    if (space & 255) == 0 || !prepare(inout s) { return false; }
+    s.windows.at[i].w.workspace = space;
+    s.windows.at[i].w.minimized = minimized;
+    for j in 0usize..s.windows.len() {
+        if s.windows.at[j].w.parent == id {
+            s.windows.at[j].w.workspace = space;
+            s.windows.at[j].w.minimized = minimized;
+        }
+    }
+    if s.shell.focus == id && (space != s.shell.workspace || minimized) { reconcile(inout s); }
+    return true;
+}
+
+pub fn subsurface(inout s: State, key: u64, id: u64, parent: u64, rect: NsaRect, show: bool) -> bool can(Alloc) {
+    let i = s.live(key, id) ?? return false;
+    let j = s.live(key, parent) ?? return false;
+    let p = s.windows.at[j].w;
+    if i == j || p.parent != 0 || !prepare(inout s) { return false; }
+    for k in 0usize..s.windows.len() { if s.windows.at[k].w.parent == id { return false; } }
+    var w = s.windows.at[i].w;
+    w.parent = parent;
+    w.windowed = rect;
+    w.bounds = rect;
+    w.bounds.x = saturating_add(p.bounds.x, rect.x);
+    w.bounds.y = saturating_add(p.bounds.y, rect.y);
+    w.minimized = p.minimized;
+    w.workspace = p.workspace;
+    w.hidden = !show || !rect.valid();
+    w.mapped = !w.hidden && p.mapped;
+    w.decorated = true;
+    s.windows.at[i].w = w;
+    if s.shell.focus == id { reconcile(inout s); }
+    return true;
+}
+
+// A tombstone stays addressable by release callbacks until the compositor confirms unmapping.
+pub fn destroy(inout s: State, key: u64, owner: u64, id: u64) -> bool can(Alloc) {
+    if !s.owns(key) || s.runtime.owner != owner { return false; }
+    let i = s.index(id) ?? return false;
+    if s.windows.at[i].w.closed || s.windows.at[i].w.owner != owner { return false; }
+    if !prepare(inout s) { return false; }
+    s.windows.at[i].w.closed = true;
+    s.windows.at[i].w.mapped = false;
+    for j in 0usize..s.windows.len() {
+        if s.windows.at[j].w.parent == id { s.windows.at[j].w.mapped = false; }
+    }
+    if s.shell.focus == id { reconcile(inout s); }
+    purge(inout s.events, id, true);
+    purge(inout s.held, id, true);
+    for j in 0usize..s.chains.len() {
+        if s.chains.at[j].id == id { s.chains.at[j].rejected = true; }
+    }
+    for j in 0usize..s.frames.len() {
+        let f = inout s.frames.at[j].f;
+        if f.id == id && f.phase == 0 { f.phase = 3; }
+    }
+    var j = s.edits.len();
+    while j > 0 {
+        j -= 1;
+        if s.edits.at[j].id == id {
+            if let Some(e) = s.edits.remove(j) { (move e).dispose(); }
+        }
+    }
+    j = s.layers.len();
+    while j > 0 {
+        j -= 1;
+        if s.layers.at[j].window == id {
+            if let Some(l) = s.layers.remove(j) { (move l).dispose(); }
+        }
+    }
+    return true;
+}
+
+// A short destination is a length query. Snapshotting never consumes a close request.
+pub fn pending_ids(s: State, key: u64, out: MutSlice[u64]) -> usize {
+    if !s.owns(key) { return 0; }
+    var n = 0usize;
+    for i in 0usize..s.windows.len() {
+        if s.runtime.stopping || s.windows.at[i].w.closed { n += 1; }
+    }
+    if out.len() >= n {
+        var j = 0usize;
+        for i in 0usize..s.windows.len() {
+            let w = s.windows.at[i].w;
+            if s.runtime.stopping || w.closed { out[j] = w.id; j += 1; }
+        }
+    }
+    return n;
+}
+
+pub fn retire_window(inout s: State, key: u64, id: u64, surface: u64) -> bool can(Alloc) {
+    if !s.owns(key) { return false; }
+    let i = s.index(id) ?? return false;
+    let w = s.windows.at[i].w;
+    if !w.closed || w.surface != surface { return false; }
+    for slot in s.slots.as_slice() { if slot.id == id { return false; } }
+    for r in s.refs.as_slice() { if r.id == id { return false; } }
+    for c in s.chains.as_slice() { if c.id == id { return false; } }
+    for j in 0usize..s.frames.len() { if s.frames.at[j].f.id == id { return false; } }
+    if let Some(item) = s.windows.remove(i) { (move item).dispose(); return true; }
+    return false;
+}

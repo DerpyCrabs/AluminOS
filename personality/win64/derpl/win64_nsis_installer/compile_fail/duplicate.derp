@@ -1,0 +1,6 @@
+import storage.{ Stream };
+// DL3102
+fn duplicate(own stream: Stream) can(Alloc) {
+    (move stream).dispose();
+    (move stream).dispose();
+}

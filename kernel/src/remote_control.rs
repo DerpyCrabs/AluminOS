@@ -47,13 +47,8 @@ pub(crate) fn dispatch_launch() {
     }
     let Some((app,arguments)) = LAUNCH.with(Option::take) else {return;};
     let accepted = match app {
-        1 => {
-            unsafe extern "C" { fn aluminos_desktop_launch_browser(url: *const u8, length: usize) -> bool; }
-            let url = arguments.strip_suffix(&[0]).unwrap_or(&arguments);
-            unsafe { aluminos_desktop_launch_browser(url.as_ptr(), url.len()) }
-        }
+        1 => crate::shell_native::launch_derpbird(&arguments),
         2 => crate::shell_native::aluminos_shell_open_application_v1(1) != 0,
-        3 => crate::desktop_window::launch_vkquake(&arguments),
         4 => crate::desktop_window::launch_camera(),
         5 => crate::win64_runtime::launch(&arguments),
         6 => crate::linux_vm::launch(&arguments),
@@ -333,8 +328,8 @@ impl Session {
             9 | 10 => {
                 let app=self.request[1];
                 let args=if cmd==10 {&self.request[4..body]} else {&[][..]};
-                let known=matches!(app,1..=8);
-                let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (matches!(app,3|5|6|8) && args.last()==Some(&0) &&
+                let known=matches!(app,1|2|4..=8);
+                let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (matches!(app,5|6|8) && args.last()==Some(&0) &&
                     args.iter().filter(|c| **c==0).count()<=29);
                 let mut arguments = Vec::new();
                 let reply: &[u8] = if !known || !valid {

@@ -1,0 +1,101 @@
+import std.core.text.{ is_valid_utf8, slice_find_byte };
+import std.alloc.vec.{ Vec };
+
+// PE status is the error discriminant plus one. Zero denotes success.
+pub const BOUNDS: u32 = 1;
+pub const INVALID: u32 = 2;
+pub const UNSUP: u32 = 3;
+pub const MISSING: u32 = 4;
+pub const OOM: u32 = 5;
+
+pub fn fits(at: usize, n: usize, len: usize) -> bool { return at <= len && n <= len - at; }
+
+fn valid(p: usize, n: usize) -> bool {
+    return n == 0 || (p != 0 && n <= isize.MAX as usize && n <= usize.MAX - p);
+}
+
+// Buffers are disjoint live allocations borrowed until return. Offsets refer to input bytes.
+@repr(C)
+pub struct WpeIn { pub data: *u8, pub len: usize }
+
+impl WpeIn {
+    pub fn bytes(self) -> Result[Slice[u8], u32] {
+        ensure(valid(self.data as usize, self.len), BOUNDS);
+        if self.len == 0 { return Ok(""); }
+        return Ok(trust(RawPtr) { slice_from_raw(self.data, self.len) });
+    }
+
+    pub fn text(self) -> Result[Slice[u8], u32] {
+        let s = try self.bytes();
+        ensure(is_valid_utf8(s), INVALID);
+        return Ok(s);
+    }
+}
+
+@repr(C)
+pub struct WpeBuf { pub data: *mut u8, pub cap: usize, pub len: usize }
+
+impl WpeBuf {
+    pub fn overlaps(self, src: WpeIn) -> bool {
+        if self.cap == 0 || src.len == 0 { return false; }
+        let a = self.data as usize;
+        let b = src.data as usize;
+        return if a <= b { b - a < self.cap } else { a - b < src.len };
+    }
+
+    pub fn space(inout self, n: usize) -> Result[MutSlice[u8], u32] {
+        self.len = n;
+        ensure(n <= self.cap && valid(self.data as usize, n), BOUNDS);
+        return Ok(trust(RawPtr) { mut_slice_from_raw(self.data, n) });
+    }
+
+    pub fn send(inout self, b: Slice[u8]) -> Result[(), u32] {
+        var t = try self.space(b.len());
+        copy(t, 0, b);
+        return Ok(());
+    }
+}
+
+pub fn copy(dst: MutSlice[u8], p: usize, b: Slice[u8]) {
+    for i in 0usize..b.len() { dst[p + i] = b[i]; }
+}
+
+pub fn clear(b: MutSlice[u8]) {
+    for i in 0usize..b.len() { b[i] = 0; }
+}
+
+pub fn w(b: Slice[u8], p: usize) -> usize { return (b[p] as usize) | ((b[p + 1] as usize) << 8); }
+
+pub fn d(b: Slice[u8], p: usize) -> usize { return w(b, p) | (w(b, p + 2) << 16); }
+
+pub fn q(b: Slice[u8], p: usize) -> u64 { return (d(b, p) as u64) | ((d(b, p + 4) as u64) << 32); }
+
+pub fn put(b: MutSlice[u8], p: usize, n: usize, v: u64) {
+    for i in 0usize..n { b[p + i] = (v >> (8 * i)) as u8; }
+}
+
+pub fn z(b: Slice[u8], p: usize) -> Result[Slice[u8], u32] {
+    ensure(p <= b.len(), BOUNDS);
+    let n = match slice_find_byte(b[p..], 0) { Some(l) => l, None => return Err(BOUNDS) };
+    let s = b[p..p + n];
+    ensure(is_valid_utf8(s), INVALID);
+    return Ok(s);
+}
+
+pub fn append(inout b: Vec[u8], s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    try b.extend_from_slice(s) else |e| return Err(OOM);
+    return Ok(());
+}
+
+pub fn byte(inout b: Vec[u8], v: u8) -> Result[(), u32] can(Alloc) {
+    try b.push(v) else |e| return Err(OOM);
+    return Ok(());
+}
+
+pub fn eq(a: Slice[u8], b: Slice[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}

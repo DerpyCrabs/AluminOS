@@ -1,0 +1,57 @@
+import std.core.text.{ is_valid_utf8 };
+
+// Binary sizes are in bytes. Text lengths include the terminating unit.
+@repr(C)
+pub struct WatResult { pub value: u64 = 0, pub aux: u64 = 0, pub error: u32 = 0 }
+pub fn ok(v: u64) -> WatResult { return WatResult { value: v, ..default }; }
+pub fn pair(v: u64, a: u64) -> WatResult { return WatResult { value: v, aux: a, ..default }; }
+pub fn err(e: u32) -> WatResult { return WatResult { error: e, ..default }; }
+pub fn need(n: usize, e: u32) -> WatResult { return WatResult { value: n as u64, error: e, ..default }; }
+pub fn clear(b: MutSlice[u8], n: usize) { for i in 0usize..n { b[i] = 0; } }
+pub fn copy(b: MutSlice[u8], at: usize, s: Slice[u8]) { for i in 0usize..s.len() { b[at + i] = s[i]; } }
+pub fn put(b: MutSlice[u8], at: usize, n: usize, v: u64) {
+    for i in 0usize..n { b[at + i] = ((v >> ((8 * i) as u32)) & 255) as u8; }
+}
+pub fn word(b: MutSlice[u8], at: usize, v: u32) { put(b, at, 4, v as u64); }
+pub fn read(s: Slice[u8], at: usize, n: usize) -> u64 {
+    var v = 0u64;
+    for i in 0usize..n { v |= (s[at + i] as u64) << ((8 * i) as u32); }
+    return v;
+}
+pub fn units(s: Slice[u8]) -> usize {
+    var n = 0usize;
+    for i in 0usize..s.len() {
+        if (s[i] & 192) != 128 { n += 1; }
+        if s[i] >= 240 { n += 1; }
+    }
+    return n;
+}
+// Input has passed UTF-8 validation and the caller reserved units(s) * 2 bytes.
+pub fn wide(b: MutSlice[u8], at: usize, s: Slice[u8]) {
+    var i = 0usize;
+    var p = at;
+    while i < s.len() {
+        let c = s[i]; i += 1;
+        var x = c as u64;
+        if c >= 128 {
+            let k = if c < 224 { 1usize } else if c < 240 { 2usize } else { 3usize };
+            x &= 63u64 >> (k as u32);
+            for j in 0usize..k { x = (x << 6) | ((s[i] & 63) as u64); i += 1; }
+        }
+        if x >= 65536 {
+            x -= 65536;
+            put(b, p, 2, 0xd800 + (x >> 10)); p += 2;
+            x = 0xdc00 + (x & 1023);
+        }
+        put(b, p, 2, x); p += 2;
+    }
+}
+pub fn text(s: Slice[u8], w: bool, b: MutSlice[u8]) -> WatResult {
+    if !is_valid_utf8(s) { return err(1113); }
+    let n = if w { units(s) } else { s.len() };
+    let step = if w { 2usize } else { 1usize };
+    if b.len() / step <= n { return need(n + 1, 122); }
+    if w { wide(b, 0, s); } else { copy(b, 0, s); }
+    put(b, n * step, step, 0);
+    return ok((n + 1) as u64);
+}

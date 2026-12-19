@@ -1,0 +1,515 @@
+// Includes Modifiers bitfield, XKB keysym parser ("Super+Shift+Return", "Ctrl+Alt+Tab", etc.),
+// normalization, permission checks, conflict detection, and fixed-capacity binding table.
+
+pub const MAX_HOTKEY_ENTRIES: usize = 64usize;
+pub const MAX_CLIENT_BINDINGS: usize = 16usize;
+
+// XKB keysym constants
+pub const KEY_BACKSPACE: u32 = 0xff08u32;
+pub const KEY_TAB: u32 = 0xff09u32;
+pub const KEY_RETURN: u32 = 0xff0du32;
+pub const KEY_PAUSE: u32 = 0xff13u32;
+pub const KEY_ESCAPE: u32 = 0xff1bu32;
+pub const KEY_SPACE: u32 = 0x0020u32;
+pub const KEY_HOME: u32 = 0xff50u32;
+pub const KEY_LEFT: u32 = 0xff51u32;
+pub const KEY_UP: u32 = 0xff52u32;
+pub const KEY_RIGHT: u32 = 0xff53u32;
+pub const KEY_DOWN: u32 = 0xff54u32;
+pub const KEY_PAGE_UP: u32 = 0xff55u32;
+pub const KEY_PAGE_DOWN: u32 = 0xff56u32;
+pub const KEY_END: u32 = 0xff57u32;
+pub const KEY_PRINT: u32 = 0xff61u32;
+pub const KEY_INSERT: u32 = 0xff63u32;
+pub const KEY_DELETE: u32 = 0xffffu32;
+pub const KEY_F1: u32 = 0xffbeu32;
+pub const KEY_F12: u32 = 0xffc9u32;
+pub const KEY_F24: u32 = 0xffd5u32;
+
+// Bind result status codes (mirrors hotkey.rs DenyReason)
+pub const BIND_OK: u8 = 0u8;
+pub const BIND_ERR_ALREADY_BOUND: u8 = 1u8;
+pub const BIND_ERR_NOT_PERMITTED: u8 = 2u8;
+pub const BIND_ERR_LIMIT_REACHED: u8 = 3u8;
+
+pub bitfield Modifiers(u16) {
+    ctrl: 0..1,
+    alt: 1..2,
+    shift: 2..3,
+    super_key: 3..4,
+    meta: 4..5,
+    tap: 5..6,
+}
+
+pub enum HotkeyError {
+    Empty,
+    EmptyToken,
+    UnknownToken,
+    MissingKey,
+    MultipleKeys,
+}
+
+pub fn hotkey_error_to_code(e: HotkeyError) -> i32 {
+    match e {
+        HotkeyError.Empty => return 1i32,
+        HotkeyError.EmptyToken => return 2i32,
+        HotkeyError.UnknownToken => return 3i32,
+        HotkeyError.MissingKey => return 4i32,
+        HotkeyError.MultipleKeys => return 5i32,
+    }
+}
+
+// Mirrors hotkey.rs:104-106: convert protocol wire modifier bits (< 16) to internal mask.
+// Wire layout: bit0=Shift, bit1=Ctrl, bit2=Alt, bit3=Super.
+// Internal layout: bit0=Ctrl, bit1=Alt, bit2=Shift, bit3=Super.
+pub fn wire_mask_to_internal(wire_bits: u32) -> Option[u8] {
+    if wire_bits >= 16u32 {
+        return None;
+    }
+    let m: u32 = ((wire_bits & 6u32) >> 1u32) | ((wire_bits & 1u32) << 2u32) | (wire_bits & 8u32);
+    return Some(m as u8);
+}
+
+@repr(C)
+pub struct Hotkey {
+    pub keysym: u32,
+    pub mods_raw: u16,
+    pub is_button: bool,
+}
+
+pub fn hotkey_new(keysym: u32, mods: Modifiers) -> Hotkey {
+    return Hotkey {
+        keysym: keysym,
+        mods_raw: mods.raw(),
+        is_button: false,
+    };
+}
+
+pub fn hotkey_button(button: u32, mods: Modifiers) -> Hotkey {
+    return Hotkey {
+        keysym: button,
+        mods_raw: mods.raw(),
+        is_button: true,
+    };
+}
+
+// Normalize a hotkey:
+// - folds `meta` into `super_key` (canonical Super/Logo modifier)
+// - folds uppercase ASCII keysyms 'A'..'Z' to lowercase 'a'..'z' and sets `shift`
+// - clears reserved bits above bit 5
+pub fn hotkey_normalize(hk: Hotkey) -> Hotkey {
+    var mods: Modifiers = Modifiers.from_raw(hk.mods_raw & 0x003fu16);
+    if mods.meta() != 0u16 {
+        mods = mods.with_super_key(1u16).with_meta(0u16);
+    }
+    var sym: u32 = hk.keysym;
+    if !hk.is_button && sym >= 0x41u32 && sym <= 0x5au32 {
+        sym = sym + 0x20u32;
+        mods = mods.with_shift(1u16);
+    }
+    return Hotkey {
+        keysym: sym,
+        mods_raw: mods.raw(),
+        is_button: hk.is_button,
+    };
+}
+
+// Mirrors hotkey.rs:187-218 permission policy:
+// - Button triggers: code in 0x100..=0x2ff and at least one of Ctrl/Alt/Super (mods & 11 != 0)
+// - Key triggers: non-zero keysym and (modifier-tap if allowed, or mods & 11 != 0, or F1..=F24)
+pub fn hotkey_is_permitted(hk: Hotkey, allow_tap: bool) -> bool {
+    let norm: Hotkey = hotkey_normalize(hk);
+    let base_mods: u16 = norm.mods_raw & 0x000fu16;
+    let has_non_shift_mod: bool = (base_mods & 0x000bu16) != 0u16;
+    if norm.is_button {
+        return norm.keysym >= 0x100u32 && norm.keysym <= 0x2ffu32 && has_non_shift_mod;
+    }
+    if norm.keysym == 0u32 {
+        return false;
+    }
+    let is_tap: bool = (norm.mods_raw & 0x0020u16) != 0u16;
+    if is_tap {
+        return allow_tap;
+    }
+    let is_fn_key: bool = norm.keysym >= KEY_F1 && norm.keysym <= KEY_F24;
+    return has_non_shift_mod || is_fn_key;
+}
+
+// Mirrors global_shortcuts/mod.rs:27-31 conflict semantics:
+// Two normalized hotkeys conflict if they share trigger kind, keysym, and 4-bit base modifiers.
+pub fn hotkey_conflicts(a: Hotkey, b: Hotkey) -> bool {
+    let na: Hotkey = hotkey_normalize(a);
+    let nb: Hotkey = hotkey_normalize(b);
+    if na.is_button != nb.is_button || na.keysym != nb.keysym {
+        return false;
+    }
+    return (na.mods_raw & 0x000fu16) == (nb.mods_raw & 0x000fu16);
+}
+
+// =========================================================================
+// ASCII Case-Insensitive Hotkey String Parser
+// =========================================================================
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8;
+    }
+    return b;
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8;
+}
+
+fn token_eq_ci(tok: Slice[u8], lit: Slice[u8]) -> bool {
+    let n: usize = tok.len();
+    if n != lit.len() {
+        return false;
+    }
+    var i: usize = 0usize;
+    while i < n {
+        if ascii_lower(tok[i]) != ascii_lower(lit[i]) {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    return true;
+}
+
+fn parse_modifier_token(tok: Slice[u8]) -> Option[u16] {
+    if token_eq_ci(tok, "ctrl") || token_eq_ci(tok, "control") {
+        return Some(Modifiers.zero().with_ctrl(1u16).raw());
+    }
+    if token_eq_ci(tok, "alt") || token_eq_ci(tok, "mod1") {
+        return Some(Modifiers.zero().with_alt(1u16).raw());
+    }
+    if token_eq_ci(tok, "shift") {
+        return Some(Modifiers.zero().with_shift(1u16).raw());
+    }
+    if token_eq_ci(tok, "super")
+    || token_eq_ci(tok, "logo")
+    || token_eq_ci(tok, "win")
+    || token_eq_ci(tok, "mod4")
+    {
+        return Some(Modifiers.zero().with_super_key(1u16).raw());
+    }
+    if token_eq_ci(tok, "meta") {
+        return Some(Modifiers.zero().with_meta(1u16).raw());
+    }
+    return None;
+}
+
+fn parse_fn_key(tok: Slice[u8]) -> Option[u32] {
+    let n: usize = tok.len();
+    if n < 2usize || n > 3usize {
+        return None;
+    }
+    if ascii_lower(tok[0usize]) != 102u8 { // 'f'
+        return None;
+    }
+    var num: u32 = 0u32;
+    var i: usize = 1usize;
+    while i < n {
+        let b: u8 = tok[i];
+        if b < 48u8 || b > 57u8 {
+            return None;
+        }
+        num = num * 10u32 + ((b - 48u8) as u32);
+        i = i + 1usize;
+    }
+    if num >= 1u32 && num <= 24u32 {
+        return Some(KEY_F1 + (num - 1u32));
+    }
+    return None;
+}
+
+fn parse_keysym_token(tok: Slice[u8]) -> Option[u32] {
+    let n: usize = tok.len();
+    if n == 0usize {
+        return None;
+    }
+    if n == 1usize {
+        let b: u8 = tok[0usize];
+        // Printable ASCII letters, digits, and punctuation
+        if b >= 33u8 && b <= 126u8 {
+            return Some(b as u32);
+        }
+        return None;
+    }
+    match parse_fn_key(tok) {
+        Some(f_sym) => return Some(f_sym),
+        None => {},
+    }
+    if token_eq_ci(tok, "return") || token_eq_ci(tok, "enter") {
+        return Some(KEY_RETURN);
+    }
+    if token_eq_ci(tok, "tab") {
+        return Some(KEY_TAB);
+    }
+    if token_eq_ci(tok, "backspace") {
+        return Some(KEY_BACKSPACE);
+    }
+    if token_eq_ci(tok, "escape") || token_eq_ci(tok, "esc") {
+        return Some(KEY_ESCAPE);
+    }
+    if token_eq_ci(tok, "space") {
+        return Some(KEY_SPACE);
+    }
+    if token_eq_ci(tok, "delete") || token_eq_ci(tok, "del") {
+        return Some(KEY_DELETE);
+    }
+    if token_eq_ci(tok, "insert") || token_eq_ci(tok, "ins") {
+        return Some(KEY_INSERT);
+    }
+    if token_eq_ci(tok, "home") {
+        return Some(KEY_HOME);
+    }
+    if token_eq_ci(tok, "end") {
+        return Some(KEY_END);
+    }
+    if token_eq_ci(tok, "page_up") || token_eq_ci(tok, "pageup") {
+        return Some(KEY_PAGE_UP);
+    }
+    if token_eq_ci(tok, "page_down") || token_eq_ci(tok, "pagedown") {
+        return Some(KEY_PAGE_DOWN);
+    }
+    if token_eq_ci(tok, "left") {
+        return Some(KEY_LEFT);
+    }
+    if token_eq_ci(tok, "up") {
+        return Some(KEY_UP);
+    }
+    if token_eq_ci(tok, "right") {
+        return Some(KEY_RIGHT);
+    }
+    if token_eq_ci(tok, "down") {
+        return Some(KEY_DOWN);
+    }
+    if token_eq_ci(tok, "print") {
+        return Some(KEY_PRINT);
+    }
+    if token_eq_ci(tok, "pause") {
+        return Some(KEY_PAUSE);
+    }
+    if token_eq_ci(tok, "plus") {
+        return Some(0x002bu32);
+    }
+    if token_eq_ci(tok, "minus") {
+        return Some(0x002du32);
+    }
+    if token_eq_ci(tok, "equal") {
+        return Some(0x003du32);
+    }
+    return None;
+}
+
+pub fn hotkey_parse(input: Slice[u8]) -> Result[Hotkey, HotkeyError] {
+    let total: usize = input.len();
+    if total == 0usize {
+        return Err(HotkeyError.Empty);
+    }
+
+    var mods_raw: u16 = 0u16;
+    var has_key: bool = false;
+    var keysym: u32 = 0u32;
+    var pos: usize = 0usize;
+
+    while pos <= total {
+        var end: usize = pos;
+        while end < total && input[end] != 43u8 { // '+'
+            end = end + 1usize;
+        }
+
+        // Trim leading/trailing spaces inside the token.
+        var lo: usize = pos;
+        var hi: usize = end;
+        while lo < hi && is_ascii_space(input[lo]) {
+            lo = lo + 1usize;
+        }
+        while hi > lo && is_ascii_space(input[hi - 1usize]) {
+            hi = hi - 1usize;
+        }
+        if lo == hi {
+            return Err(HotkeyError.EmptyToken);
+        }
+
+        let tok: Slice[u8] = input[lo..hi];
+        match parse_modifier_token(tok) {
+            Some(bit) => {
+                mods_raw = mods_raw | bit;
+            },
+            None => {
+                match parse_keysym_token(tok) {
+                    Some(sym) => {
+                        if has_key {
+                            return Err(HotkeyError.MultipleKeys);
+                        }
+                        has_key = true;
+                        keysym = sym;
+                    },
+                    None => return Err(HotkeyError.UnknownToken),
+                }
+            },
+        }
+
+        if end == total {
+            break;
+        }
+        pos = end + 1usize;
+    }
+
+    if !has_key {
+        return Err(HotkeyError.MissingKey);
+    }
+    return Ok(hotkey_normalize(Hotkey {
+            keysym: keysym,
+            mods_raw: mods_raw,
+            is_button: false,
+        }));
+}
+
+// =========================================================================
+// Fixed-Capacity Hotkey Binding Table (mirrors hotkey.rs bind/remove/find)
+// =========================================================================
+
+@repr(C)
+pub struct HotkeyBinding {
+    pub active: bool,
+    pub hotkey: Hotkey,
+    pub handle_id: u64,
+    pub client_id: u64,
+    pub is_modern: bool,
+}
+
+pub fn hotkey_binding_empty() -> HotkeyBinding {
+    return HotkeyBinding {
+        active: false,
+        hotkey: Hotkey {
+            keysym: 0u32,
+            mods_raw: 0u16,
+            is_button: false,
+        },
+        handle_id: 0u64,
+        client_id: 0u64,
+        is_modern: false,
+    };
+}
+
+@repr(C)
+pub struct HotkeyTable {
+    entries: [HotkeyBinding; 64],
+    pub count: usize,
+}
+
+pub fn hotkey_table_new() -> HotkeyTable {
+    return HotkeyTable {
+        entries: [hotkey_binding_empty(); 64],
+        count: 0usize,
+    };
+}
+
+impl HotkeyTable {
+    pub fn count_for_client(self, client_id: u64) -> usize {
+        var n: usize = 0usize;
+        var i: usize = 0usize;
+        while i < MAX_HOTKEY_ENTRIES {
+            if self.entries[i].active && self.entries[i].client_id == client_id {
+                n = n + 1usize;
+            }
+            i = i + 1usize;
+        }
+        return n;
+    }
+
+    pub fn conflicts_with(self, hk: Hotkey) -> bool {
+        var i: usize = 0usize;
+        while i < MAX_HOTKEY_ENTRIES {
+            if self.entries[i].active && hotkey_conflicts(self.entries[i].hotkey, hk) {
+                return true;
+            }
+            i = i + 1usize;
+        }
+        return false;
+    }
+
+    pub fn match_hotkey(self, hk: Hotkey) -> Option[u64] {
+        var i: usize = 0usize;
+        while i < MAX_HOTKEY_ENTRIES {
+            if self.entries[i].active && hotkey_conflicts(self.entries[i].hotkey, hk) {
+                return Some(self.entries[i].handle_id);
+            }
+            i = i + 1usize;
+        }
+        return None;
+    }
+
+    pub fn unbind_handle(inout self, handle_id: u64) -> bool {
+        var removed: bool = false;
+        var i: usize = 0usize;
+        while i < MAX_HOTKEY_ENTRIES {
+            if self.entries[i].active && self.entries[i].handle_id == handle_id {
+                self.entries[i].active = false;
+                self.count = self.count - 1usize;
+                removed = true;
+            }
+            i = i + 1usize;
+        }
+        return removed;
+    }
+
+    // Mirrors hotkey.rs:268-318 bind logic.
+    pub fn bind(
+        inout self,
+        handle_id: u64,
+        client_id: u64,
+        raw_hk: Hotkey,
+        is_modern: bool,
+    ) -> u8 {
+        let hk: Hotkey = hotkey_normalize(raw_hk);
+        if !hotkey_is_permitted(hk, is_modern) {
+            return BIND_ERR_NOT_PERMITTED;
+        }
+
+        // Check existing bindings for idempotency or conflict.
+        var has_existing_handle: bool = false;
+        var i: usize = 0usize;
+        while i < MAX_HOTKEY_ENTRIES {
+            if self.entries[i].active {
+                if self.entries[i].handle_id == handle_id {
+                    has_existing_handle = true;
+                    if hotkey_conflicts(self.entries[i].hotkey, hk) {
+                        return BIND_OK;
+                    }
+                } else if hotkey_conflicts(self.entries[i].hotkey, hk) {
+                    return BIND_ERR_ALREADY_BOUND;
+                }
+            }
+            i = i + 1usize;
+        }
+
+        if !has_existing_handle {
+            if self.count >= MAX_HOTKEY_ENTRIES || self.count_for_client(client_id) >= MAX_CLIENT_BINDINGS {
+                return BIND_ERR_LIMIT_REACHED;
+            }
+        } else {
+            let _ = self.unbind_handle(handle_id);
+        }
+
+        i = 0usize;
+        while i < MAX_HOTKEY_ENTRIES {
+            if !self.entries[i].active {
+                self.entries[i] = HotkeyBinding {
+                    active: true,
+                    hotkey: hk,
+                    handle_id: handle_id,
+                    client_id: client_id,
+                    is_modern: is_modern,
+                };
+                self.count = self.count + 1usize;
+                return BIND_OK;
+            }
+            i = i + 1usize;
+        }
+        return BIND_ERR_LIMIT_REACHED;
+    }
+}

@@ -1,0 +1,6 @@
+import space.{ ReservationExtent };
+
+// DL3102
+fn duplicate(own extent: ReservationExtent) -> (ReservationExtent, ReservationExtent) {
+    return (move extent, move extent);
+}

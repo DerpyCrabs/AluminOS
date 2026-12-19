@@ -1,0 +1,108 @@
+import std.alloc.vec.{ Vec };
+import spawn.{ Job };
+import errno.{ ESRCH, EAGAIN };
+
+pub const RESERVED: u32 = 1;
+pub const REGISTERED: u32 = 2;
+pub const READY: u32 = 3;
+pub const RUNNING: u32 = 4;
+pub const IDLE: u32 = 5;
+pub const STOPPING: u32 = 6;
+
+pub struct Worker {
+    pub id: u64, pub job: Job, pub phase: u32, pub fresh: bool, pub order: u64, pub notify: bool,
+}
+pub linear struct Pool {
+    pub workers: Vec[Worker], shutdown: bool, serial: u64, stamp: u64,
+}
+impl Pool {
+    pub fn new() -> Pool {
+        return Pool { workers: Vec::[Worker].new(), shutdown: false, serial: 0, stamp: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Pool { workers, shutdown: _, serial: _, stamp: _ } = move self;
+        (move workers).dispose();
+    }
+    pub fn by_id(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.workers.len() { if self.workers.as_slice()[i].id == id { return Some(i); } }
+        return None;
+    }
+    pub fn by_tid(self, tid: i32) -> Option[usize] {
+        if tid <= 1 { return None; }
+        for i in 0usize..self.workers.len() { if self.workers.as_slice()[i].job.tid == tid { return Some(i); } }
+        return None;
+    }
+    pub fn reserve(inout self, job: Job) -> Result[Worker, i64] can(Alloc) {
+        var best = 0u64;
+        var index = 0usize;
+        for i in 0usize..self.workers.len() {
+            let w = self.workers.as_slice()[i];
+            if !self.shutdown && w.phase == IDLE && w.order > best { best = w.order; index = i; }
+        }
+        if best != 0 {
+            let id = self.workers.as_slice()[index].id;
+            let w = Worker { id: id, job: job, phase: RESERVED, fresh: false, order: 0, notify: false };
+            self.workers.as_mut_slice()[index] = w;
+            return Ok(w);
+        }
+        if self.serial == u64.MAX { return Err(EAGAIN); }
+        self.serial += 1;
+        let w = Worker { id: self.serial, job: job, phase: RESERVED, fresh: true, order: 0, notify: false };
+        try self.workers.push(w) else |e| return Err(EAGAIN);
+        return Ok(w);
+    }
+    pub fn transition(inout self, i: usize, phase: u32, notify: bool) {
+        var worker = self.workers.as_slice()[i];
+        worker.phase = phase;
+        worker.notify = notify;
+        self.workers.as_mut_slice()[i] = worker;
+    }
+    pub fn spawned(inout self, i: usize, created: bool, registered: bool) {
+        if self.workers.as_slice()[i].fresh {
+            if !created { let _ = self.workers.swap_remove(i); return; }
+        }
+        if !registered { let _ = self.park(i, true); return; }
+        self.transition(i, REGISTERED, false);
+    }
+    // The limit applies only to cached idle hosts. Running jobs are never capped.
+    pub fn park(inout self, i: usize, token: bool) -> i64 {
+        var idle = 0usize;
+        for k in 0usize..self.workers.len() { if self.workers.as_slice()[k].phase == IDLE { idle += 1; } }
+        if !token || self.shutdown || idle >= 96 {
+            self.transition(i, STOPPING, true);
+            return 0;
+        }
+        self.stamp = self.stamp +% 1;
+        let id = self.workers.as_slice()[i].id;
+        self.workers.as_mut_slice()[i] = Worker { id: id, job: Job { ..default }, phase: IDLE,
+            fresh: false, order: self.stamp, notify: false };
+        return 1;
+    }
+    pub fn stop(inout self) -> i64 {
+        self.shutdown = true;
+        for i in 0usize..self.workers.len() {
+            if self.workers.as_slice()[i].phase == IDLE {
+                self.transition(i, STOPPING, true);
+            }
+        }
+        return self.workers.len() as i64;
+    }
+    pub fn start(inout self) { self.shutdown = false; }
+    pub fn leave(inout self, id: u64) -> i64 {
+        let i = self.by_id(id) ?? return ESRCH;
+        let phase = self.workers.as_slice()[i].phase;
+        if phase != IDLE && phase != STOPPING { return EAGAIN; }
+        let _ = self.workers.swap_remove(i);
+        return 0;
+    }
+    pub fn take(inout self) -> u64 {
+        for i in 0usize..self.workers.len() {
+            if self.workers.as_slice()[i].notify {
+                let worker = self.workers.as_slice()[i];
+                self.transition(i, worker.phase, false);
+                return worker.id;
+            }
+        }
+        return 0;
+    }
+}

@@ -1,0 +1,168 @@
+// Lightweight reactive state primitives with generation tracking and fine-grained invalidation.
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+
+pub const DIRTY_NONE: u32 = 0u32;
+pub const DIRTY_LAYOUT: u32 = 1u32;
+pub const DIRTY_PAINT: u32 = 2u32;
+pub const DIRTY_STYLE: u32 = 4u32;
+pub const DIRTY_ALL: u32 = 7u32;
+
+pub struct DirtyFlags {
+    pub bits: u32 = 0u32,
+}
+
+impl DirtyFlags {
+    pub fn none() -> DirtyFlags { return DirtyFlags { bits: DIRTY_NONE }; }
+    pub fn from_bits(bits: u32) -> DirtyFlags { return DirtyFlags { bits: bits & DIRTY_ALL }; }
+    pub fn is_empty(self) -> bool { return self.bits == DIRTY_NONE; }
+    pub fn has(self, mask: u32) -> bool { return (self.bits & mask) != 0u32; }
+    pub fn needs_layout(self) -> bool { return (self.bits & (DIRTY_LAYOUT | DIRTY_STYLE)) != 0u32; }
+    pub fn needs_paint(self) -> bool { return (self.bits & (DIRTY_PAINT | DIRTY_LAYOUT | DIRTY_STYLE)) != 0u32; }
+    pub fn mark(inout self, mask: u32) { self.bits = self.bits | (mask & DIRTY_ALL); }
+    pub fn clear(inout self) { self.bits = DIRTY_NONE; }
+}
+
+pub linear struct SignalStore {
+    versions: Vec[u64],
+    slot_flags: Vec[u32],
+    generation: u64,
+    dirty: DirtyFlags,
+}
+
+impl SignalStore {
+    pub fn new() -> SignalStore {
+        return SignalStore {
+            versions: Vec::[u64].new(),
+            slot_flags: Vec::[u32].new(),
+            generation: 1u64,
+            dirty: DirtyFlags.none(),
+        };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let SignalStore { versions, slot_flags, generation: _, dirty: _ } = move self;
+        (move versions).dispose();
+        (move slot_flags).dispose();
+    }
+
+    pub fn generation(self) -> u64 { return self.generation; }
+    pub fn dirty(self) -> DirtyFlags { return self.dirty; }
+    pub fn is_dirty(self, mask: u32) -> bool { return self.dirty.has(mask); }
+    pub fn mark_dirty(inout self, mask: u32) { self.dirty.mark(mask); }
+    pub fn clear_dirty(inout self) { self.dirty.clear(); }
+    pub fn len(self) -> usize { return self.versions.len(); }
+
+    pub fn register(inout self, flags: u32) -> Result[usize, MemErr] can(Alloc) {
+        let id = self.versions.len();
+        try self.versions.push(self.generation);
+        if let Err(e) = self.slot_flags.push(flags & DIRTY_ALL) {
+            let _ = self.versions.pop();
+            return Err(e);
+        }
+        return Ok(id);
+    }
+
+    pub fn version(self, id: usize) -> u64 {
+        return match self.versions.get(id) { Some(v) => v, None => 0u64 };
+    }
+
+    pub fn notify(inout self, id: usize) -> u64 {
+        self.generation += 1u64;
+        if id < self.versions.len() {
+            let _ = self.versions.set(id, self.generation);
+            let f = self.slot_flags.as_slice()[id];
+            self.dirty.mark(f);
+        } else {
+            self.dirty.mark(DIRTY_ALL);
+        }
+        return self.generation;
+    }
+
+    pub fn notify_with(inout self, id: usize, flags: u32) -> u64 {
+        self.generation += 1u64;
+        if id < self.versions.len() {
+            let _ = self.versions.set(id, self.generation);
+        }
+        self.dirty.mark(flags);
+        return self.generation;
+    }
+}
+
+pub struct Signal[T] {
+    pub id: usize,
+    value: T,
+    version: u64,
+    pub flags: u32,
+}
+
+impl[T] Signal[T] {
+    pub fn create(inout store: SignalStore, initial: T, flags: u32) -> Result[Signal[T], MemErr] can(Alloc) {
+        let id = try store.register(flags);
+        let ver = store.version(id);
+        return Ok(Signal::[T] { id: id, value: initial, version: ver, flags: flags & DIRTY_ALL });
+    }
+
+    pub fn get(self) -> T { return self.value; }
+    pub fn version(self) -> u64 { return self.version; }
+
+    pub fn set_force(inout self, inout store: SignalStore, next: T) -> u64 {
+        self.value = next;
+        self.version = store.notify_with(self.id, self.flags);
+        return self.version;
+    }
+
+    pub fn set_if_changed(inout self, inout store: SignalStore, next: T, changed: bool) -> bool {
+        if !changed { return false; }
+        self.value = next;
+        self.version = store.notify_with(self.id, self.flags);
+        return true;
+    }
+}
+
+pub fn set_i32(inout sig: Signal[i32], inout store: SignalStore, next: i32) -> bool {
+    return sig.set_if_changed(inout store, next, sig.get() != next);
+}
+
+pub fn set_u64(inout sig: Signal[u64], inout store: SignalStore, next: u64) -> bool {
+    return sig.set_if_changed(inout store, next, sig.get() != next);
+}
+
+pub fn set_f32(inout sig: Signal[f32], inout store: SignalStore, next: f32) -> bool {
+    return sig.set_if_changed(inout store, next, sig.get() != next);
+}
+
+pub fn set_bool(inout sig: Signal[bool], inout store: SignalStore, next: bool) -> bool {
+    return sig.set_if_changed(inout store, next, sig.get() != next);
+}
+
+pub struct Memo[T] {
+    value: T,
+    dep_version: u64,
+    initialized: bool,
+    pub recomputes: u64,
+}
+
+impl[T] Memo[T] {
+    pub fn new(initial: T) -> Memo[T] {
+        return Memo::[T] { value: initial, dep_version: 0u64, initialized: false, recomputes: 0u64 };
+    }
+
+    pub fn eval[cap E](inout self, dep_version: u64, compute: inout scoped fn() -> T can(E)) -> T can(E) {
+        if !self.initialized || self.dep_version != dep_version {
+            self.value = compute();
+            self.dep_version = dep_version;
+            self.initialized = true;
+            self.recomputes += 1u64;
+        }
+        return self.value;
+    }
+
+    pub fn eval_store[cap E](inout self, store: SignalStore, compute: inout scoped fn() -> T can(E)) -> T can(E) {
+        return self.eval(store.generation(), compute);
+    }
+
+    pub fn invalidate(inout self) {
+        self.initialized = false;
+    }
+}

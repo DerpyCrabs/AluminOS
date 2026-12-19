@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 //! Architecture-independent modern virtio PCI transport and split queues.
 pub mod gpu;
 pub mod sound;
@@ -7,6 +7,13 @@ pub mod input;
 pub mod net;
 pub mod pci;
 pub mod queue;
+mod vq_ffi;
+
+#[cfg(test)]
+extern crate self as aluminos_virtio;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod model;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

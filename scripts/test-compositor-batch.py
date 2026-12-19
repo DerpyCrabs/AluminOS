@@ -7,10 +7,6 @@ ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'kernel/src/browser_owner.rs').read_text()
 start=source.index('    fn composite_frame(&self,')
 method=source[start:source.index('    pub fn irq_mask(',start)]
-services=(ROOT/'kernel/src/browser_services.rs').read_text()
-start=services.index('    pub fn present_image(')
-wrapper=services[start:services.index('    /// Validate and retain a producer image',start)]
-wrapper=wrapper.replace('aluminos_scene::Image','u64').replace('alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>','Rc<Capture>')
 fixture=r'''
 #![allow(dead_code)]
 use std::cell::RefCell;
@@ -34,22 +30,23 @@ struct Lock<T>(RefCell<T>);
 impl<T> Lock<T>{fn lock(&self)->std::cell::RefMut<'_,T>{self.0.borrow_mut()}}
 struct Host;
 impl Host {fn now_ns(&self)->u64{0}}
-struct State {fail:bool}
+struct State {fail:bool,damage:bool}
 impl State {
+ fn has_output_damage(&self)->bool{self.damage}
  fn accepts_view(&self,view:u64)->bool{view!=99}
  fn adopt_image(&mut self,view:u64,image:u64,capture:Option<Rc<Capture>>)->Result<bool,()> {
   assert_eq!(capture.unwrap().view,view);note(1,view);Ok(image!=0)
  }
  fn render(&mut self){note(4,0);}
- fn present_output(&mut self,_:&(),_:&Host)->Result<(),()>{note(2,0);if self.fail{Err(())}else{Ok(())}}
+ fn present_output(&mut self,_:&Host)->Result<(),()>{note(2,0);if self.fail{Err(())}else{Ok(())}}
  fn observe_shell_scanout(&mut self,_:u64){note(3,0);}
- fn queue_output(&mut self,r:&(),h:&Host,signals:browser_services::FrameSignals)->Result<(),()> {
-  self.present_output(r,h)?;
+ fn queue_output(&mut self,h:&Host,signals:browser_services::FrameSignals)->Result<(),()> {
+  self.present_output(h)?;
+  self.damage=false;
   self.observe_shell_scanout(0);
   for (view,revision) in signals.publications {note(if revision==0 {9}else{14},view);}
   if !signals.inputs.is_empty(){note(42,0);} Ok(())
  }
-'''+wrapper+r'''
 }
 struct Owner {shell_frames:Lock<Frames>,state:RefCell<State>,surfaces:(),host:&'static Host}
 impl Owner {
@@ -61,7 +58,7 @@ impl Owner {
 }
 fn run(entries:&[(u64,u64,u64)],input:Option<bool>,fail:bool)->Vec<(u64,u64)> {
  EVENTS.with(|e|e.borrow_mut().clear());
- let owner=Owner{shell_frames:Lock(RefCell::new(Frames{ready:entries.iter().map(|&(view,image,revision)|Ready{capture:Rc::new(Capture{view}),image,revision}).collect()})),state:RefCell::new(State{fail}),surfaces:(),host:&Host};
+ let owner=Owner{shell_frames:Lock(RefCell::new(Frames{ready:entries.iter().map(|&(view,image,revision)|Ready{capture:Rc::new(Capture{view}),image,revision}).collect()})),state:RefCell::new(State{fail,damage:false}),surfaces:(),host:&Host};
  let mut frames=owner.shell_frames.lock().take_ready();
  let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owner.state(|s|
   owner.composite_frame(s,&mut frames,|_|{if input.is_some(){note(5,0);}input.map(|redraw|(123,redraw))}))));
@@ -70,10 +67,11 @@ fn run(entries:&[(u64,u64,u64)],input:Option<bool>,fail:bool)->Vec<(u64,u64)> {
  EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))
 }
 fn main(){
- let mut state=State{fail:false};
- assert!(!state.present_image(1,0,Some(Rc::new(Capture{view:1}))).unwrap());
- assert!(state.present_image(1,1,Some(Rc::new(Capture{view:1}))).unwrap());
- EVENTS.with(|e|assert_eq!(*e.borrow(),vec![(1,1),(1,1),(4,0)]));
+ let mut state=State{fail:false,damage:true};
+ let owner=Owner{shell_frames:Lock(RefCell::new(Frames{ready:vec![]})),state:RefCell::new(State{fail:false,damage:false}),surfaces:(),host:&Host};
+ assert!(owner.composite_frame(&mut state,&mut vec![],|_|None));
+ assert!(!owner.composite_frame(&mut state,&mut vec![],|_|None));
+ assert_eq!(EVENTS.with(|e|e.borrow().clone()),[(2,0),(3,0)]);
  // Latest independent surfaces share one physical commit; acknowledgement is
  // emitted only after it, in the same established reverse-drain order.
  assert_eq!(run(&[(1,1,10),(2,1,0),(3,1,20)],None,false),vec![(1,3),(1,2),(1,1),(4,0),(2,0),(3,0),(14,3),(9,2),(14,1)]);
@@ -134,6 +132,7 @@ impl Owner{
 static OWNER:Owner=Owner{compositor:AtomicU64::new(9),compositor_stop:AtomicU64::new(0),wake:Wake,compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),compositor_wait:Wait,host:Host};
 struct Services;impl Services{fn get(&self)->&'static Owner{&OWNER}}
 static SERVICES:Services=Services;
+fn shell_owner()->&'static Owner{SERVICES.get()}
 '''+tick+'\nimpl Owner {\n'+notify+'\n}\n'+r'''
 fn main(){
  let epoch=OWNER.compositor_epoch.load(Ordering::Relaxed);OWNER.notify_compositor();
@@ -191,50 +190,3 @@ fn main() {
 src=out/'display-wake.rs';src.write_text(wake_fixture)
 subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'display-wake')],check=True)
 subprocess.run([str(out/'display-wake')],check=True,cwd=out)
-
-# A CPU scanout has already presented. Only an accelerated publication waits
-# for a later compositor acknowledgement on its GPU owner.
-start=source.index('fn trace_presented(')
-trace=source[start:source.index('\n}',start)+2]
-trace_fixture=r'''
-use std::cell::RefCell;
-use std::sync::OnceLock;
-type Event=(u64,u64,u64);
-thread_local! {static EVENTS:RefCell<Vec<Event>>=RefCell::new(Vec::new());}
-fn event(tag:u64,a:u64,b:u64) {EVENTS.with_borrow_mut(|e|e.push((tag,a,b)));}
-mod ux_trace {
- pub fn frame_revision()->u64{7}
- pub fn record(ns:u64,kind:u64,view:u64,revision:u64,_:u64){
-  assert_eq!(kind,14);assert_eq!(revision,7);super::event(4,ns,view);
- }
-}
-struct State;
-impl State {
- fn gpu_publication(&mut self,view:u64,revision:u64){event(1,view,revision);}
- fn observe_shell_scanout(&mut self,ns:u64){event(3,ns,0);}
-}
-struct Owner{gpu:Option<()>}
-impl Owner{
- fn state(&self,call:impl FnOnce(&mut State)){call(&mut State);}
- fn notify_compositor(&self){event(2,0,0);}
-}
-struct Services;
-static SERVICES:Services=Services;
-impl Services{
- fn get(&self)->&'static Owner {
-  static OWNER:OnceLock<Owner>=OnceLock::new();
-  OWNER.get_or_init(||Owner{gpu:std::env::args().nth(1).map(|_|())})
- }
-}
-'''+trace+r'''
-fn main(){
- trace_presented(17,21);
- let expected=if SERVICES.get().gpu.is_some(){vec![(1,21,7),(2,0,0)]}
-              else{vec![(3,17,0),(4,17,21)]};
- EVENTS.with_borrow(|e|assert_eq!(e,&expected));
-}
-'''
-src=out/'trace-presented.rs';src.write_text(trace_fixture)
-subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'trace-presented')],check=True)
-for args in ([],['gpu']):
-    subprocess.run([str(out/'trace-presented'),*args],check=True,cwd=out)

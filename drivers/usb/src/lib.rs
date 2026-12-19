@@ -1,7 +1,8 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! USB protocol state independent of native PCI, MMIO and DMA authority.
 extern crate alloc;
+mod usbp_ffi;
 pub mod descriptors;
 pub mod configuration;
 pub mod control;

@@ -1,0 +1,353 @@
+import registers.{ PciIo, PciReply, INVALID, DENIED, MAPPING, UNKNOWN, read, write, checked, status };
+
+@repr(C)
+pub struct PciActiveTranslation {
+    pub offset: u32 = 0u32, pub capability: u32 = 0u32, pub control: u32 = 0u32, pub status: u32 = 0u32,
+}
+
+@max_stack(4096)
+fn translation_mask(id: u32) -> u32
+ensures(result == (if id == 15u32 { 0x80000000u32 } else if id == 19u32 { 1u32 } else if id == 27u32 { 65536u32 } else { 0u32 })) {
+    if id == 15u32 { return 0x80000000u32; }
+    if id == 19u32 { return 1u32; }
+    if id == 27u32 { return 0x10000u32; }
+    return 0u32;
+}
+
+@max_stack(4096)
+fn extended(io: PciIo, id: u32, lookup: bool) -> Result[PciActiveTranslation, u32]
+ensures(match result {
+        Ok(t) => t.status == 0u32 && (t.offset == 0u32 || (t.offset >= 256u32 && t.offset <= 4092u32 &&
+        (t.offset & 3u32) == 0u32 && ((lookup && t.capability == id) || (!lookup && t.offset <= 4088u32 &&
+        ((t.capability == 15u32 && (t.control & 0x80000000u32) != 0u32) ||
+        (t.capability == 19u32 && (t.control & 1u32) != 0u32) ||
+        (t.capability == 27u32 && (t.control & 65536u32) != 0u32)))))),
+        Err(e) => e != 0u32,
+    }) {
+    var seen = [false; 1024];
+    var p = 256u32;
+    for step in 0usize..960usize {
+        if p < 256u32 || p > 4092u32 || (p & 3u32) != 0u32 { return Err(INVALID); }
+        let index = (p >> 2u32) as usize;
+        if seen[index] { return Err(INVALID); }
+        seen[index] = true;
+        let h = try read(io, p, 4);
+        if h == 0u32 || h == u32.MAX { return Ok(PciActiveTranslation { ..default }); }
+        let kind = h & 65535u32;
+        if lookup && kind == id { return Ok(PciActiveTranslation { offset: p, capability: kind, ..default }); }
+        let mask = translation_mask(kind);
+        if !lookup && mask != 0u32 {
+            if p > 4088u32 { return Err(INVALID); }
+            let control = try read(io, p + 4u32, 4);
+            if (control & mask) != 0u32 { return Ok(PciActiveTranslation { offset: p, capability: kind, control: control, ..default }); }
+        }
+        p = h >> 20u32;
+        if p == 0u32 { return Ok(PciActiveTranslation { ..default }); }
+    }
+    return Err(UNKNOWN);
+}
+
+@max_stack(4096)
+pub fn active_translation(io: PciIo) -> PciActiveTranslation
+ensures(result.status != 0u32 || result.offset == 0u32 || (result.offset >= 256u32 &&
+    result.offset <= 4088u32 && (result.offset & 3u32) == 0u32 && result.control != 0u32)) {
+    return match extended(io, 0, false) { Ok(t) => t, Err(e) => PciActiveTranslation { status: e, ..default }, };
+}
+
+@max_stack(4096)
+pub fn translation_off(io: PciIo) -> u32 {
+    let t = active_translation(io);
+    if t.offset != 0u32 { return DENIED; }
+    return t.status;
+}
+
+@max_stack(4096)
+pub fn find_pcie_ext_cap(io: PciIo, id: u16) -> u32
+ensures(result == 0u32 || (result >= 256u32 && result <= 4092u32 && (result & 3u32) == 0u32)) {
+    return match extended(io, id as u32, true) { Ok(t) => t.offset, Err(_) => 0u32, };
+}
+
+@max_stack(4096)
+pub fn master_interrupts_contained(command: u32, pin: u32) -> bool
+ensures(result == ((command & 7u32) == 6u32 && ((command & 1024u32) != 0u32 || pin == 0u32))) {
+    return (command & 7u32) == 6u32 && ((command & 1024u32) != 0u32 || pin == 0u32);
+}
+
+@max_stack(4096)
+fn contained(io: PciIo, cmd: u32) -> Result[bool, u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if (cmd & 7u32) != 6u32 { return Ok(false); }
+    if (cmd & 1024u32) != 0u32 { return Ok(true); }
+    let pin = try read(io, 61, 1);
+    return Ok(master_interrupts_contained(cmd, pin));
+}
+
+@max_stack(4096)
+pub fn valid_cap(p: u32) -> bool
+ensures(result == (p >= 64u32 && p <= 252u32 && (p & 3u32) == 0u32)) {
+    return p >= 64u32 && p <= 252u32 && (p & 3u32) == 0u32;
+}
+
+@max_stack(4096)
+pub fn admit_bus_master(io: PciIo) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let cmd = try read(io, 4, 2);
+    if (cmd & 7u32) != 2u32 { return Err(DENIED); }
+    let flags = try read(io, 6, 2);
+    if (flags & 16u32) != 0u32 {
+        var p = (try read(io, 52, 4)) & 255u32;
+        var seen = [false; 256];
+        while p != 0u32 {
+            if !valid_cap(p) || seen[p as usize] { return Err(INVALID); }
+            seen[p as usize] = true;
+            let h = try read(io, p, 4);
+            if ((h & 255u32) == 5u32 && (h & 0x10000u32) != 0u32) ||
+            ((h & 255u32) == 17u32 && (h & 0x80000000u32) != 0u32) { return Err(DENIED); }
+            p = (h >> 8u32) & 255u32;
+        }
+    }
+    let requested = cmd | 0x404u32;
+    try write(io, 4, 2, requested);
+    let observed = try read(io, 4, 2);
+    if ((observed ^ requested) & ~1024u32) != 0u32 { return Err(MAPPING); }
+    let ok = try contained(io, observed);
+    if !ok { return Err(MAPPING); }
+    return Ok(());
+}
+
+@repr(C)
+pub struct PciResetClearPlan {
+    pub offsets: [u32; 48], pub controls: [u32; 48], pub count: u32 = 0u32, pub status: u32 = 0u32,
+}
+
+@max_stack(4096)
+fn clear(io: PciIo, apply: bool, inout plan: PciResetClearPlan) -> Result[(), u32]
+requires(plan.count == 0u32)
+ensures(plan.count <= 48u32) {
+    let cmd = try read(io, 4, 2);
+    if (cmd & 4u32) != 0u32 { return Err(DENIED); }
+    let flags = try read(io, 6, 2);
+    if (flags & 16u32) == 0u32 { return Ok(()); }
+    var p = try read(io, 52, 1);
+    var seen = [false; 256];
+    while p != 0u32
+    invariant(plan.count <= 48u32) {
+        if !valid_cap(p) || seen[p as usize] { return Err(INVALID); }
+        seen[p as usize] = true;
+        let kind = try read(io, p, 1);
+        let bit = if kind == 5u32 { 1u32 } else if kind == 17u32 { 32768u32 } else { 0u32 };
+        if bit != 0u32 {
+            let control = try read(io, p + 2u32, 2);
+            if (control & bit) != 0u32 {
+                let i = plan.count;
+                if i >= 48u32 { return Err(INVALID); }
+                plan.offsets[i as usize] = p;
+                plan.controls[i as usize] = control & ~bit;
+                plan.count = i + 1u32;
+                if apply { try checked(io, p + 2u32, 2, control & ~bit); }
+            }
+        }
+        p = try read(io, p + 1u32, 1);
+    }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn clear_reset_interrupts(io: PciIo, apply: bool) -> PciResetClearPlan
+ensures(result.count <= 48u32) {
+    var plan = PciResetClearPlan { offsets: [0u32; 48], controls: [0u32; 48], ..default };
+    let code = status(clear(io, apply, inout plan));
+    plan.status = code;
+    return plan;
+}
+
+@repr(C)
+pub struct PciMsiLayout { pub capability: u32 = 0u32, pub control: u32 = 0u32, pub status: u32 = 0u32 }
+@repr(C)
+pub struct PciMsixLayout {
+    pub capability: u32 = 0u32, pub control: u32 = 0u32, pub table_bar: u32 = 0u32, pub table_offset: u64 = 0u64,
+    pub entries: u32 = 0u32, pub pending_bar: u32 = 0u32, pub pending_offset: u64 = 0u64, pub status: u32 = 0u32,
+}
+@repr(C)
+pub struct PciBarLengths { pub bytes: [u64; 6] }
+struct Region { bar: u32, start: u64, bytes: u64 }
+struct Regions { items: [Region; 50], count: usize }
+
+@max_stack(4096)
+fn msi_size(control: u32) -> u32
+ensures(result == 10u32 || result == 14u32 || result == 20u32 || result == 24u32) {
+    if (control & 256u32) != 0u32 { return if (control & 128u32) != 0u32 { 24u32 } else { 20u32 }; }
+    return if (control & 128u32) != 0u32 { 14u32 } else { 10u32 };
+}
+
+@max_stack(4096)
+fn select(io: PciIo, msix: bool, inout regions: Regions) -> Result[PciMsiLayout, u32]
+ensures(match result {
+        Ok(l) => l.status == 0u32 && l.capability >= 64u32 && l.capability <= 252u32 &&
+        (l.capability & 3u32) == 0u32 && (if msix { (l.control & 32768u32) == 0u32 }
+        else { (l.control & 113u32) == 0u32 }),
+        Err(e) => e != 0u32,
+    }) {
+    let cmd = try read(io, 4, 2);
+    let ok = try contained(io, cmd);
+    if !ok { return Err(DENIED); }
+    let flags = try read(io, 6, 2);
+    if (flags & 16u32) == 0u32 { return Err(DENIED); }
+    var p = try read(io, 52, 1);
+    var seen = [false; 256];
+    var cap = 0u32;
+    while p != 0u32 {
+        if !valid_cap(p) || seen[p as usize] { return Err(INVALID); }
+        seen[p as usize] = true;
+        let kind = try read(io, p, 1);
+        if (msix && kind == 5u32) || (!msix && kind == 17u32) {
+            let control = try read(io, p + 2u32, 2);
+            let bit = if msix { 1u32 } else { 32768u32 };
+            if (control & bit) != 0u32 { return Err(DENIED); }
+        }
+        if (msix && kind == 17u32) || (!msix && kind == 5u32) {
+            if cap != 0u32 || (msix && p > 244u32) { return Err(INVALID); }
+            cap = p;
+        }
+        if msix && kind == 9u32 {
+            let size = try read(io, p + 2u32, 1);
+            let cfg = try read(io, p + 3u32, 1);
+            if cfg >= 1u32 && cfg <= 4u32 {
+                if size < 16u32 || size > 256u32 - p || regions.count >= 48usize { return Err(INVALID); }
+                let bar = try read(io, p + 4u32, 1);
+                let start = try read(io, p + 8u32, 4);
+                let bytes = try read(io, p + 12u32, 4);
+                regions.items[regions.count] = Region { bar: bar, start: start as u64, bytes: bytes as u64 };
+                regions.count += 1usize;
+            }
+        }
+        p = try read(io, p + 1u32, 1);
+    }
+    if cap == 0u32 { return Err(UNKNOWN); }
+    if !valid_cap(cap) { return Err(INVALID); }
+    let control = try read(io, cap + 2u32, 2);
+    if msix {
+        if (control & 32768u32) != 0u32 { return Err(DENIED); }
+    } else {
+        if (control & 0x71u32) != 0u32 { return Err(DENIED); }
+        let end = cap + msi_size(control);
+        if end > 256u32 { return Err(INVALID); }
+        for i in (cap + 1u32)..end { if seen[i as usize] { return Err(INVALID); } }
+    }
+    return Ok(PciMsiLayout { capability: cap, control: control, ..default });
+}
+
+@max_stack(4096)
+fn exclude(inout regions: Regions, bars: PciBarLengths, field: u32, bytes: u64) -> Result[(), u32]
+ensures(match result {
+        Ok(_) => (field & 7u32) < 6u32 && bytes <= u64.MAX - ((field & ~7u32) as u64) &&
+        ((field & ~7u32) as u64) + bytes <= bars.bytes[(field & 7u32) as usize] &&
+        regions.count > 0usize && regions.count <= 50usize,
+        Err(e) => e != 0u32,
+    }) {
+    let bar = field & 7u32;
+    let start = (field & ~7u32) as u64;
+    if bar >= 6u32 || bytes > u64.MAX - start || regions.count >= 50usize { return Err(INVALID); }
+    let end = start + bytes;
+    if end > bars.bytes[bar as usize] { return Err(INVALID); }
+    for i in 0usize..regions.count {
+        let r = regions.items[i];
+        if r.bytes > u64.MAX - r.start { return Err(INVALID); }
+        if r.bar == bar && start < r.start + r.bytes && r.start < end { return Err(DENIED); }
+    }
+    regions.items[regions.count] = Region { bar: bar, start: start, bytes: bytes };
+    regions.count += 1usize;
+    return Ok(());
+}
+
+@max_stack(4096)
+fn prepare_table(io: PciIo, bars: PciBarLengths) -> Result[PciMsixLayout, u32]
+ensures(match result {
+        Ok(t) => t.entries >= 1u32 && t.entries <= 2048u32 && t.entries == (t.control & 2047u32) + 1u32 &&
+        t.table_bar < 6u32 && t.pending_bar < 6u32 && (t.table_offset & 7u64) == 0u64 &&
+        (t.pending_offset & 7u64) == 0u64 && t.capability <= 244u32,
+        Err(e) => e != 0u32,
+    }) {
+    var regions = Regions { items: [Region { bar: 0u32, start: 0u64, bytes: 0u64 }; 50], count: 0usize };
+    let l = try select(io, true, inout regions);
+    let cap = l.capability;
+    if cap > 244u32 { return Err(INVALID); }
+    let n = (l.control & 2047u32) + 1u32;
+    let table = try read(io, cap + 4u32, 4);
+    let pending = try read(io, cap + 8u32, 4);
+    try exclude(inout regions, bars, table, (n as u64) * 16u64);
+    try exclude(inout regions, bars, pending, (((n as u64) + 63u64) / 64u64) * 8u64);
+    try checked(io, cap + 2u32, 2, l.control | 0xc000u32);
+    return Ok(PciMsixLayout { capability: cap, control: l.control, entries: n,
+            table_bar: table & 7u32, table_offset: (table & ~7u32) as u64,
+            pending_bar: pending & 7u32, pending_offset: (pending & ~7u32) as u64, ..default });
+}
+
+@max_stack(4096)
+pub fn prepare_msix(io: PciIo, bars: PciBarLengths) -> PciMsixLayout
+ensures(result.status != 0u32 || (result.table_bar < 6u32 && result.pending_bar < 6u32 &&
+    result.entries >= 1u32 && result.entries <= 2048u32)) {
+    return match prepare_table(io, bars) { Ok(l) => l, Err(e) => PciMsixLayout { status: e, ..default }, };
+}
+
+@max_stack(4096)
+pub fn activate_msix(io: PciIo, l: PciMsixLayout) -> Result[(), u32]
+ensures(match result { Ok(_) => l.capability >= 64u32 && l.capability <= 244u32 &&
+        (l.capability & 3u32) == 0u32 && l.control < 32768u32, Err(e) => e != 0u32, }) {
+    let p = l.capability;
+    if l.status != 0u32 || !valid_cap(p) || p > 244u32 || l.control >= 32768u32 { return Err(INVALID); }
+    let kind = try read(io, p, 1);
+    if kind != 17u32 { return Err(DENIED); }
+    let observed = try read(io, p + 2u32, 2);
+    if observed != (l.control | 0xc000u32) { return Err(DENIED); }
+    return checked(io, p + 2u32, 2, (l.control | 0x8000u32) & ~0x4000u32);
+}
+
+@max_stack(4096)
+pub fn prepare_msi(io: PciIo) -> PciMsiLayout
+ensures(result.status != 0u32 || (result.capability >= 64u32 && result.capability <= 252u32 &&
+    (result.capability & 3u32) == 0u32 && (result.control & 113u32) == 0u32)) {
+    var regions = Regions { items: [Region { bar: 0u32, start: 0u64, bytes: 0u64 }; 50], count: 0usize };
+    return match select(io, false, inout regions) { Ok(l) => l, Err(e) => PciMsiLayout { status: e, ..default }, };
+}
+
+@max_stack(4096)
+fn check_msi(io: PciIo, l: PciMsiLayout, enabled: bool) -> Result[(), u32]
+ensures(match result { Ok(_) => l.status == 0u32 && l.capability >= 64u32 && l.capability <= 246u32 &&
+        (l.capability & 3u32) == 0u32 && (l.control & 0xffff0071u32) == 0u32, Err(e) => e != 0u32, }) {
+    let p = l.capability;
+    if l.status != 0u32 || !valid_cap(p) || (l.control & 0xffff0071u32) != 0u32 || msi_size(l.control) > 256u32 - p { return Err(INVALID); }
+    let kind = try read(io, p, 1);
+    if kind != 5u32 { return Err(DENIED); }
+    let observed = try read(io, p + 2u32, 2);
+    let expected = if enabled { l.control | 1u32 } else { l.control };
+    if observed != expected { return Err(DENIED); }
+    return Ok(());
+}
+
+@max_stack(4096)
+pub fn activate_msi(io: PciIo, l: PciMsiLayout, address: u64, data: u32) -> Result[(), u32]
+ensures(match result { Ok(_) => (address & 3u64) == 0u64 && data <= 65535u32 &&
+        ((l.control & 128u32) != 0u32 || address <= 0xffffffffu64), Err(e) => e != 0u32, }) {
+    let wide = (l.control & 128u32) != 0u32;
+    let p = l.capability;
+    if (address & 3u64) != 0u64 || (!wide && address > 0xffffffffu64) || data > 65535u32 || p > 252u32 { return Err(INVALID); }
+    try check_msi(io, l, false);
+    try checked(io, p + 4u32, 4, address as u32);
+    if wide { try checked(io, p + 8u32, 4, (address >> 32u64) as u32); }
+    let off = if wide { p + 12u32 } else { p + 8u32 };
+    try checked(io, off, 2, data);
+    if (l.control & 256u32) != 0u32 {
+        let mask = try read(io, off + 4u32, 4);
+        try checked(io, off + 4u32, 4, mask & ~1u32);
+    }
+    return checked(io, p + 2u32, 2, l.control | 1u32);
+}
+
+@max_stack(4096)
+pub fn disable_msi(io: PciIo, l: PciMsiLayout) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if l.capability > 252u32 { return Err(INVALID); }
+    try check_msi(io, l, true);
+    return checked(io, l.capability + 2u32, 2, l.control);
+}

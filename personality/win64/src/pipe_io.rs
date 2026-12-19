@@ -1,7 +1,11 @@
 //! Overlapped byte streams. Only the issuer supplies a guest destination.
 //! Writes snapshot the submitted bytes, and completion owns its read data.
-use crate::process::{KernelObjectId, NamedPipeState, PipeError, PipeTable};
-use alloc::{collections::VecDeque, vec, vec::Vec};
+use crate::{
+    derpl_ffi::process_sync::*,
+    process::{KernelObjectId, MAX_PIPE_CAPACITY, PipeError, PipeTable, pipe_error, unique_id},
+};
+
+use alloc::vec::Vec;
 
 pub enum Operation {
     Connect,
@@ -9,110 +13,113 @@ pub enum Operation {
     Write(Vec<u8>),
 }
 
-struct Request<T> {
-    endpoint: KernelObjectId,
-    tag: T,
-    operation: Operation,
-    written: usize,
-}
-
 pub enum Transfer {
     Read(Vec<u8>),
     Sent(usize),
 }
 
-impl<T> Request<T> {
-    fn step(&mut self, pipes: &mut PipeTable) -> Result<Transfer, PipeError> {
-        match &self.operation {
-            Operation::Connect => match pipes.named_pipe_state(self.endpoint) {
-                Some(NamedPipeState::Connected) => Ok(Transfer::Sent(0)),
-                Some(NamedPipeState::Listening) => Err(PipeError::WouldBlock),
-                _ => Err(PipeError::NotConnected),
-            },
-            Operation::Read(capacity) => {
-                let ready = pipes.available(self.endpoint)?;
-                // Probe an empty endpoint with one byte to distinguish EOF.
-                let mut bytes = vec![0; (*capacity).min(ready.max(1))];
-                let count = pipes.read(self.endpoint, &mut bytes)?;
-                bytes.truncate(count);
-                Ok(Transfer::Read(bytes))
-            }
-            Operation::Write(bytes) => {
-                self.written += pipes.write(self.endpoint, &bytes[self.written..])?;
-                if self.written == bytes.len() {
-                    Ok(Transfer::Sent(self.written))
-                } else {
-                    Err(PipeError::WouldBlock)
-                }
-            }
+struct Ticket {
+    pid: u32,
+    issuer: u64,
+    id: u64,
+    read: bool,
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            wps_io_retire(self.pid, self.issuer);
         }
     }
 }
+impl Ticket {
+    fn submit(pipes: &PipeTable, endpoint: KernelObjectId, operation: Operation) -> Result<Self, PipeError> {
+        let (pid, h) = pipes.binding(endpoint)?;
+        let issuer = unique_id();
+        let r = wps_io_begin(pid, issuer, h, issuer, 0, true);
+        if r.error != 0 {
+            return Err(pipe_error(r.error, false));
+        }
+        let ticket = Self { pid, issuer, id: r.value, read: matches!(operation, Operation::Read(_)) };
+        let r = match operation {
+            Operation::Connect => wps_pipe_submit(pid, ticket.id, 3, &[], 0, 0),
+            Operation::Read(n) => {
+                wps_pipe_submit(pid, ticket.id, 1, &[], issuer, n.min(MAX_PIPE_CAPACITY) as u32)
+            }
+            Operation::Write(data) => wps_pipe_submit(pid, ticket.id, 2, &data, 0, 0),
+        };
+        if !matches!(r.error, 0 | 997) && wps_io_next(pid, issuer).value == 0 {
+            return Err(pipe_error(r.error, ticket.read));
+        }
+        Ok(ticket)
+    }
+    fn claim(&mut self) -> Option<Result<Transfer, PipeError>> {
+        let mut bytes = Vec::new();
+        let mut r = wps_io_claim(self.pid, self.id, &mut bytes, &mut []);
+        if r.error == 996 {
+            return None;
+        }
+        if r.error == 122 {
+            bytes.resize(r.value as usize, 0);
+            r = wps_io_claim(self.pid, self.id, &mut bytes, &mut []);
+        }
+        if r.error != 0 {
+            return Some(Err(pipe_error(r.error, self.read)));
+        }
+        // No guest addresses or notification objects are attached to a Rust tag.
+        wps_io_publish(self.pid, self.id, false);
+        self.id = 0;
+        Some(match r.flags {
+            0 if self.read => Ok(Transfer::Read(bytes)),
+            0 | 535 => Ok(Transfer::Sent(r.extra as usize)),
+            e => Err(pipe_error(e, self.read)),
+        })
+    }
+}
+enum Request {
+    New(KernelObjectId, Operation),
+    Pending(Ticket),
+}
 
-pub struct PendingIo<T>(VecDeque<Request<T>>);
-
+pub struct PendingIo<T>(Vec<(T, Request)>);
 impl<T> PendingIo<T> {
     pub const fn new() -> Self {
-        Self(VecDeque::new())
+        Self(Vec::new())
     }
-
     pub fn contains(&self, predicate: impl Fn(&T) -> bool) -> bool {
-        self.0.iter().any(|r| predicate(&r.tag))
+        self.0.iter().any(|(t, _)| predicate(t))
     }
-
     pub fn submit(&mut self, endpoint: KernelObjectId, tag: T, operation: Operation) {
-        self.0.push_back(Request {
-            endpoint,
-            tag,
-            operation,
-            written: 0,
-        });
+        self.0.push((tag, Request::New(endpoint, operation)));
     }
-
-    /// Revisit blocked operations after a transfer in the opposite direction.
-    /// No polling thread or scheduler wakeup is needed for an idle pipe.
     pub fn progress(
         &mut self,
         pipes: &mut PipeTable,
         mut complete: impl FnMut(T, Result<Transfer, PipeError>),
     ) {
-        loop {
-            let mut changed = false;
-            let mut blocked = alloc::collections::BTreeSet::new();
-            for _ in 0..self.0.len() {
-                let mut req = self.0.pop_front().unwrap();
-                let lane = (req.endpoint.0, matches!(req.operation, Operation::Write(_)));
-                if blocked.contains(&lane) {
-                    self.0.push_back(req);
-                    continue;
-                }
-                let before = req.written;
-                match req.step(pipes) {
-                    Err(PipeError::WouldBlock) => {
-                        blocked.insert(lane);
-                        changed |= req.written != before;
-                        self.0.push_back(req);
-                    }
-                    result => {
-                        changed = true;
-                        complete(req.tag, result);
-                    }
-                }
+        for (tag, request) in core::mem::take(&mut self.0) {
+            let ticket = match request {
+                Request::New(endpoint, op) => Ticket::submit(pipes, endpoint, op),
+                Request::Pending(t) => Ok(t),
+            };
+            match ticket {
+                Ok(t) => self.0.push((tag, Request::Pending(t))),
+                Err(e) => complete(tag, Err(e)),
             }
-            if !changed || self.0.is_empty() {
-                break;
+        }
+        let mut i = 0;
+        while i < self.0.len() {
+            let Request::Pending(ticket) = &mut self.0[i].1 else { unreachable!() };
+            if let Some(result) = ticket.claim() {
+                let (tag, _) = self.0.remove(i);
+                complete(tag, result);
+            } else {
+                i += 1;
             }
         }
     }
-
     pub fn cancel(&mut self, predicate: impl Fn(&T) -> bool, mut finish: impl FnMut(T)) {
-        for _ in 0..self.0.len() {
-            let req = self.0.pop_front().unwrap();
-            if predicate(&req.tag) {
-                finish(req.tag);
-            } else {
-                self.0.push_back(req);
-            }
+        for (tag, _) in self.0.extract_if(.., |(tag, _)| predicate(tag)) {
+            finish(tag);
         }
     }
 }
@@ -122,14 +129,25 @@ mod tests {
     use super::*;
     use crate::process::ProcessId;
     #[test]
+    fn dropping_pending_reads_leaves_the_pipe_available() {
+        let mut pipes = PipeTable::new();
+        let pair = pipes.create_anonymous_pipe(Some(4)).unwrap();
+        for _ in 0..32 {
+            let mut queue = PendingIo::new();
+            queue.submit(pair.read_object, (), Operation::Read(4));
+            queue.progress(&mut pipes, |_, _| panic!());
+        }
+        assert_eq!(pipes.write(pair.write_object, b"data"), Ok(4));
+        let mut out = [0; 4];
+        assert_eq!(pipes.read(pair.read_object, &mut out), Ok(4));
+        assert_eq!(&out, b"data");
+    }
+    #[test]
     fn connect_pending_reads_and_peer_shutdown_finish_once() {
         let mut pipes = PipeTable::new();
         let name = r"\\.\pipe\async";
         let pid = ProcessId::from_raw(0x400).unwrap();
-        let server = pipes
-            .create_named_pipe(name, pid, 1, Some(8), Some(8))
-            .unwrap()
-            .server_object;
+        let server = pipes.create_named_pipe(name, pid, 1, Some(8), Some(8)).unwrap().server_object;
         let mut queue = PendingIo::new();
         queue.submit(server, 1, Operation::Connect);
         queue.progress(&mut pipes, |_, _| panic!());
@@ -151,10 +169,7 @@ mod tests {
         });
         pipes.close(client).unwrap();
         queue.progress(&mut pipes, |id, result| {
-            assert!(matches!(
-                result,
-                Err(PipeError::Eof | PipeError::BrokenPipe)
-            ));
+            assert!(matches!(result, Err(PipeError::Eof | PipeError::BrokenPipe)));
             done.push(id);
         });
         assert_eq!(done, [1, 3, 2, 4]);
@@ -212,12 +227,9 @@ impl PipeHandle {
 
 pub fn file_rights(access: u32) -> u32 {
     let mut granted = access & 0x0fff_ffff;
-    for (generic, rights) in [
-        (0x80000000, 0x120089),
-        (0x40000000, 0x120116),
-        (0x20000000, 0x1200a0),
-        (0x10000000, 0x1f01ff),
-    ] {
+    for (generic, rights) in
+        [(0x80000000, 0x120089), (0x40000000, 0x120116), (0x20000000, 0x1200a0), (0x10000000, 0x1f01ff)]
+    {
         if access & generic != 0 {
             granted |= rights;
         }
@@ -264,10 +276,7 @@ fn parent_close_leaves_only_selected_child_endpoints_live() {
     let mut pipes = PipeTable::new();
     let pid = ProcessId::from_raw(0x400).unwrap();
     let name = r"\\.\pipe\ipc";
-    let server = pipes
-        .create_named_pipe(name, pid, 1, None, None)
-        .unwrap()
-        .server_object;
+    let server = pipes.create_named_pipe(name, pid, 1, None, None).unwrap().server_object;
     let client = pipes.connect_named_pipe(name, pid).unwrap().client_object;
     let entry = PipeHandle {
         object_id: client,
@@ -279,22 +288,10 @@ fn parent_close_leaves_only_selected_child_endpoints_live() {
     };
     let mut handles = PipeHandles::new();
     handles.insert((10, 12), entry);
-    handles.insert(
-        (10, 16),
-        PipeHandle {
-            object_id: server,
-            is_server: true,
-            ..entry
-        },
-    );
-    assert_eq!(
-        inherit(&mut pipes, &mut handles, 10, 11, Some(&[12])),
-        Ok(1)
-    );
+    handles.insert((10, 16), PipeHandle { object_id: server, is_server: true, ..entry });
+    assert_eq!(inherit(&mut pipes, &mut handles, 10, 11, Some(&[12])), Ok(1));
     assert!(!handles.contains_key(&(11, 16)));
-    pipes
-        .close(handles.remove(&(10, 12)).unwrap().object_id)
-        .unwrap();
+    pipes.close(handles.remove(&(10, 12)).unwrap().object_id).unwrap();
     pipes.write(server, b"hello").unwrap();
     let child = handles[&(11, 12)];
     let mut data = [0; 5];

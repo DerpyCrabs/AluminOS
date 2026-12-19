@@ -1,0 +1,100 @@
+import mux.{ e4m_mux_new };
+import lookup.{ e4m_cache_new };
+import ledger.{ e4m_ledger_new };
+import mailbox.{ e4m_mail };
+import readahead.{ e4m_sequential };
+import common.{ Bytes, READY, PENDING, COOPERATIVE, OK, UNAVAILABLE, STATE };
+
+@export("C")
+pub const MAX_READY_STEPS: u32 = 256;
+@export("C")
+pub const CONTINUE: u32 = 0;
+@export("C")
+pub const YIELD: u32 = 1;
+@export("C")
+pub const WAIT: u32 = 2;
+@repr(C)
+pub struct Burst { pub steps: u32 = 0, pub action: u32 = 0 }
+
+@export("C")
+pub fn e4m_after_step(steps: u32, progress: u32, published: bool) -> Burst {
+    if !published && progress == READY && steps < MAX_READY_STEPS - 1 {
+        return Burst { steps: steps + 1, action: CONTINUE };
+    }
+    return Burst { steps: 0, action: if !published && progress == PENDING { WAIT } else { YIELD } };
+}
+// Check same_home before inspecting the mailbox. After the last step the
+// caller checks its ticket once more, even when the owner could not advance.
+@export("C")
+pub fn e4m_inline_budget(same_home: bool) -> u32 { return if same_home { MAX_READY_STEPS } else { 0u32 }; }
+
+fn utf8(s: Slice[u8]) -> bool {
+    var i = 0usize;
+    while i < s.len() {
+        let c = s[i]; i += 1;
+        if c < 128 { continue; }
+        if c < 194 || c > 244 { return false; }
+        let n = if c < 224 { 1usize } else if c < 240 { 2usize } else { 3usize };
+        if n > s.len() - i { return false; }
+        if (c == 224 && s[i] < 160) || (c == 237 && s[i] >= 160) || (c == 240 && s[i] < 144) || (c == 244 && s[i] >= 144) { return false; }
+        for j in i..i + n { if s[j] < 128 || s[j] >= 192 { return false; } }
+        i += n;
+    }
+    return true;
+}
+@repr(C)
+pub struct Path { pub error: u32 = 0, pub components: usize = 0, pub basename: usize = 0 }
+// The canonical representation is the input itself. Dot components are
+// meaningful for relative lookup and must reach the inode resolver intact.
+@export("C")
+pub fn e4m_path(path: Bytes, relative: bool) -> Path {
+    let bad = Path { error: UNAVAILABLE, ..default };
+    if path.len == 0 || path.len > 4096 || !path.valid() { return bad; }
+    let s = path.slice();
+    if (s[0] == 47) == relative || !utf8(s) { return bad; }
+    var start = if relative { 0usize } else { 1usize };
+    var count = 0usize;
+    for i in start..path.len + 1 {
+        if i < path.len && s[i] == 0 { return bad; }
+        if i < path.len && s[i] != 47 { continue; }
+        let n = i - start;
+        if n == 0 || n > 255 || (!relative && s[start] == 46 && (n == 1 || (n == 2 && s[start + 1] == 46))) { return bad; }
+        count += 1;
+        if i == path.len { return Path { error: OK, components: count, basename: start }; }
+        start = i + 1;
+    }
+    return bad;
+}
+
+// Callbacks complete without suspending. The last readiness check is
+// necessary even after an unsuccessful step (another CPU may publish).
+pub fn inline_ready(same_home: bool, ready: inout scoped fn() -> bool, step: inout scoped fn() -> bool) -> bool {
+    if !same_home { return false; }
+    for i in 0u32..MAX_READY_STEPS {
+        if ready() { return true; }
+        if !step() { break; }
+    }
+    return ready();
+}
+
+@export("C")
+pub const MOUNT: u32 = 1;
+@export("C")
+pub const RESOLVE: u32 = 2;
+@export("C")
+pub const FILE: u32 = 3;
+@export("C")
+pub const TERMINAL: u32 = 4;
+@repr(C)
+pub struct PathStep { pub stage: u32, pub error: u32 = 0, pub publish: bool = false }
+// Each outer poll drives one nested operation. A resolved inode starts
+// inspection on the next poll. File events keep the inspector live until
+// End, while publishing an exclusive handle consumes the inspector.
+@export("C")
+pub fn e4m_path_step(stage: u32, ready: bool, terminal: bool, error: u32) -> PathStep {
+    if stage < MOUNT || stage >= TERMINAL { return PathStep { stage: TERMINAL, error: STATE, ..default }; }
+    if error != OK { return PathStep { stage: TERMINAL, error: error, ..default }; }
+    if !ready { return PathStep { stage: stage, ..default }; }
+    if stage < FILE { return PathStep { stage: stage + 1, ..default }; }
+    return PathStep { stage: if terminal { TERMINAL } else { FILE }, publish: true, ..default };
+}

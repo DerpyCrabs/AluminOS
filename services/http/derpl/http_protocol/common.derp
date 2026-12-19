@@ -1,0 +1,87 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_find_byte, slice_eq_ascii_ci, slice_find };
+
+// Zero is success. Codec errors follow the Rust declaration order from one.
+// 6 means retry a copy with value bytes. 7 denotes a stale owner or event.
+pub const INVALID: u32 = 1u32;
+pub const UNHANDLED: u32 = 2u32;
+pub const LIMIT: u32 = 3u32;
+pub const INCOMPLETE: u32 = 4u32;
+pub const FAILED: u32 = 5u32;
+pub const SHORT: u32 = 6u32;
+pub const MISSING: u32 = 7u32;
+@repr(C)
+pub struct Reply { pub value: usize, pub detail: usize, pub kind: u32, pub error: u32 }
+pub fn result(n: usize, detail: usize, kind: u32) -> Reply {
+    return Reply { value: n, detail: detail, kind: kind, error: 0 };
+}
+pub fn ok(n: usize) -> Reply { return result(n, 0, 0); }
+pub fn fail(e: u32) -> Reply { return Reply { value: 0, detail: 0, kind: 0, error: e }; }
+pub fn yes(b: bool) -> Reply { return ok(if b { 1usize } else { 0usize }); }
+pub fn send(dst: MutSlice[u8], bytes: Slice[u8]) -> Reply {
+    var r = ok(bytes.len());
+    if dst.len() < bytes.len() { r.error = SHORT; return r; }
+    for i in 0usize..bytes.len() { dst[i] = bytes[i]; }
+    return r;
+}
+pub fn copied(dst: MutSlice[u8], buf: StrBuf) -> Reply {
+    if buf.failed() { return fail(LIMIT); }
+    return send(dst, buf.as_slice());
+}
+pub fn ci(a: Slice[u8], b: Slice[u8]) -> bool { return slice_eq_ascii_ci(a, b); }
+pub fn has(s: Slice[u8], b: u8) -> bool { return slice_find_byte(s, b) != None; }
+pub fn digit(b: u8) -> bool { return b >= '0' && b <= '9'; }
+pub fn alpha(b: u8) -> bool { return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'; }
+pub fn hex(b: u8) -> bool { return digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'; }
+pub fn token_byte(b: u8) -> bool { return digit(b) || alpha(b) || has("!#$%&'*+-.^_`|~", b); }
+pub fn token(s: Slice[u8]) -> bool {
+    for i in 0usize..s.len() { if !token_byte(s[i]) { return false; } }
+    return s.len() != 0;
+}
+pub fn visible(b: u8) -> bool { return b >= 33 && b <= 126; }
+pub fn ws(b: u8) -> bool { return b == 9 || b == 32; }
+pub fn field_value(s: Slice[u8]) -> bool {
+    for i in 0usize..s.len() { if !visible(s[i]) && !ws(s[i]) { return false; } }
+    return true;
+}
+pub fn skip(s: Slice[u8], from: usize) -> usize {
+    var i = from;
+    while i < s.len() && ws(s[i]) { i += 1; }
+    return i;
+}
+pub fn trim(s: Slice[u8]) -> Slice[u8] {
+    let a = skip(s, 0);
+    var b = s.len();
+    while b > a && ws(s[b - 1]) { b -= 1; }
+    return s[a..b];
+}
+pub fn before(s: Slice[u8], c: u8) -> Slice[u8] { return s[..slice_find_byte(s, c) ?? s.len()]; }
+pub fn line_end(s: Slice[u8]) -> usize { return slice_find(s, "\r\n") ?? s.len(); }
+pub fn number(s: Slice[u8], base: usize) -> Result[usize, u32] {
+    ensure(s.len() != 0, INVALID);
+    var n = 0usize;
+    for i in 0usize..s.len() {
+        let c = s[i];
+        ensure(digit(c) || base == 16 && hex(c), INVALID);
+        let d = if digit(c) { c - '0' } else { (c | 32u8) - 'a' + 10u8 };
+        ensure(n <= (usize.MAX - d as usize) / base, LIMIT);
+        n = n * base + d as usize;
+    }
+    return Ok(n);
+}
+// Each descriptor consumes consecutive name and value bytes from the input.
+@repr(C)
+pub struct Field { pub name: usize, pub value: usize }
+pub fn valid_layout(items: Slice[Field], data: Slice[u8]) -> bool {
+    var left = data.len();
+    for i in 0usize..items.len() {
+        if items[i].name > left { return false; }
+        left -= items[i].name;
+        if items[i].value > left { return false; }
+        left -= items[i].value;
+    }
+    return left == 0;
+}
+pub fn reserved(k: Slice[u8]) -> bool {
+    return ci(k, "host") || ci(k, "connection") || ci(k, "content-length") || ci(k, "transfer-encoding") || ci(k, "upgrade");
+}

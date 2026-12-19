@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ lns_close };
+static GATE: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(0u64);
+// DL4005
+fn reenter() -> i64 can(Alloc, LockLevel <= 1) {
+    return GATE.with::[i64](|inout id| { return lns_close(id); });
+}

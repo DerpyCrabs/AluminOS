@@ -1,0 +1,3 @@
+import process.{ Process };
+// DL3101
+fn abandon(own p: Process) {}

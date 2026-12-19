@@ -1,0 +1,242 @@
+import common.{ UNIT, add, mul, ceil };
+import std.alloc.mem.{ alloc_typed, free_typed };
+const PAGE: u64 = 4096;
+const LIMIT: usize = 64;
+@repr(C)
+pub struct Window { pub start: u64 = 0, pub total: u64 = 0, pub marker: u64 = 0 }
+@repr(C)
+pub struct Range { pub start: u64 = 0, pub len: u64 = 0 }
+@repr(C)
+pub struct Stream { pub end: u64 = 0, pub consumed: u64 = 0 }
+@repr(C)
+pub struct Admission { pub stream: Stream, pub window: Window, pub miss: bool = false }
+@repr(C)
+pub struct Stats {
+    pub issued: u64 = 0, pub consumed: u64 = 0, pub shift: u32 = 0, pub disabled: bool = false, pub marked: bool = false
+}
+@export("C")
+pub fn e4m_maximum(sectors: u32, depth: usize, consumed: u64) -> u64 {
+    if depth >= 16 && sectors >= 256 { return if consumed >= 2 * UNIT { 16 * UNIT } else { 4 * UNIT }; }
+    return min(max(262144u64, (sectors as u64) * 1024), 524288u64) / PAGE * PAGE;
+}
+fn initial(bytes: u64, cap: u64) -> u64 {
+    let factor = if cap >= 4 * UNIT && bytes >= 65536 { 16u64 } else { 4u64 };
+    let want = mul(bytes, factor);
+    var n = 65536u64;
+    while n < want && n < cap { n = mul(n, 2); }
+    return max(PAGE, min(n, cap));
+}
+fn grow(total: u64, cap: u64) -> u64 { return min(max(PAGE, mul(total, 2)), cap); }
+fn advance(start: u64, total: u64, demand: u64, cap: u64) -> Window {
+    if cap == 0 || demand == u64.MAX { return Window { ..default }; }
+    var a = start; var n = total;
+    while add(a, n) <= demand {
+        a += n;
+        n = grow(n, cap);
+        // Once growth has saturated, skip complete windows in one step.
+        if n == cap { a += (demand - a) / n * n; }
+    }
+    let end = add(a, n);
+    if n >= UNIT && end % UNIT != 0 {
+        let grown = ceil(end, UNIT) - a;
+        let floor = end / UNIT * UNIT;
+        if grown <= cap { n = grown; }
+        else if floor > demand && floor > a { n = floor - a; }
+    }
+    return Window { start: a, total: n, marker: max(a, demand) };
+}
+@export("C")
+pub fn e4m_tail(w: Window, offset: u64, len: u64, size: u64) -> Range {
+    let start = max(w.start, ceil(min(add(offset, len), size), PAGE));
+    let end = min(add(w.start, w.total), size);
+    if end <= start { return Range { ..default }; }
+    return Range { start: start, len: end - start };
+}
+@export("C")
+pub fn e4m_sequential(stream: Stream, offset: u64, len: u64, size: u64, cap: u64) -> Admission {
+    var a = Admission { stream: stream, window: Window { ..default }, ..default };
+    if len == 0 || offset >= size { return a; }
+    let end = min(add(offset, len), size);
+    a.stream.end = end;
+    if offset != 0 && (offset != stream.end || ceil(end, PAGE) <= ceil(stream.end, PAGE)) {
+        a.stream.consumed = 0; a.miss = stream.end != 0;
+        return a;
+    }
+    a.stream.consumed = if offset == 0 { end } else { add(stream.consumed, end - offset) };
+    let start = offset / PAGE * PAGE;
+    let demand = ceil(end, PAGE);
+    a.window = advance(start, initial(min(demand - start, cap), cap), demand, cap);
+    return a;
+}
+struct Marker { inode: u32, w: Window }
+struct Efficiency {
+    inode: u32, issued: u64 = 0, used: u64 = 0, windows: u32 = 0, shift: u32 = 0, disabled: bool = false,
+    start: u64 = 0, end: u64 = 0
+}
+struct History {
+    marks: *mut Marker, count: usize = 0, records: *mut Efficiency, used: usize = 0, issued: u64 = 0, consumed: u64 = 0
+}
+@export("C")
+pub fn e4m_history_new() -> *mut u8 can(Alloc) {
+    let p = alloc_typed::[History](1);
+    if p as usize == 0 { return null_mut::[u8](); }
+    let m = alloc_typed::[Marker](LIMIT);
+    let r = alloc_typed::[Efficiency](LIMIT);
+    if m as usize == 0 || r as usize == 0 {
+        if m as usize != 0 { free_typed::[Marker](m); }
+        if r as usize != 0 { free_typed::[Efficiency](r); }
+        free_typed::[History](p); return null_mut::[u8]();
+    }
+    trust(RawPtr) { *p = History { marks: m, records: r, ..default }; }
+    return p as *mut u8;
+}
+@export("C")
+pub fn e4m_history_destroy(h: *mut u8) can(Alloc) {
+    if h as usize == 0 { return; }
+    trust(RawPtr) {
+        let p = h as *mut History;
+        free_typed::[Marker]((*p).marks); free_typed::[Efficiency]((*p).records); free_typed::[History](p);
+    }
+}
+fn record(p: *mut History, inode: u32, create: bool) -> *mut Efficiency {
+    trust(RawPtr) {
+        let r = (*p).records;
+        for i in 0usize..(*p).used { if (*ptr_add(r, i)).inode == inode { return ptr_add(r, i); } }
+        if !create { return null_mut::[Efficiency](); }
+        if (*p).used == LIMIT {
+            for j in 1usize..LIMIT { *ptr_add(r, j - 1) = *ptr_add(r, j); }
+            (*p).used -= 1;
+        }
+        let e = ptr_add(r, (*p).used);
+        *e = Efficiency { inode: inode, ..default }; (*p).used += 1;
+        return e;
+    }
+}
+fn erase(p: *mut History, i: usize) {
+    trust(RawPtr) {
+        let m = (*p).marks;
+        for j in i + 1..(*p).count { *ptr_add(m, j - 1) = *ptr_add(m, j); }
+        (*p).count -= 1;
+    }
+}
+fn trigger(p: *mut History, inode: u32, off: u64, len: u64) -> usize {
+    trust(RawPtr) {
+        for i in 0usize..(*p).count {
+            let m = *ptr_add((*p).marks, i);
+            if m.inode == inode && off / PAGE <= m.w.marker / PAGE && add(off, len) > m.w.marker { return i; }
+        }
+        return LIMIT;
+    }
+}
+@export("C")
+pub fn e4m_stats(h: *mut u8, inode: u32) -> Stats {
+    var s = Stats { ..default };
+    if h as usize == 0 { return s; }
+    trust(RawPtr) {
+        let p = h as *mut History;
+        s.issued = (*p).issued; s.consumed = (*p).consumed;
+        let e = record(p, inode, false);
+        if e as usize != 0 { s.shift = (*e).shift; s.disabled = (*e).disabled; }
+        for i in 0usize..(*p).count { if (*ptr_add((*p).marks, i)).inode == inode { s.marked = true; break; } }
+    }
+    return s;
+}
+@export("C")
+pub fn e4m_scale(w: Window, shift: u32, demand_end: u64) -> Window {
+    if shift == 0 { return w; }
+    var out = w;
+    let until = add(demand_end, PAGE);
+    out.total = max(max(w.total >> min(shift, 4u32), 16384u64), max(until, w.start) - w.start);
+    return out;
+}
+@export("C")
+pub fn e4m_history_admit(h: *mut u8, inode: u32, off: u64, len: u64, size: u64, cap: u64) -> Window {
+    let none = Window { ..default };
+    if h as usize == 0 || len == 0 || off >= size || cap == 0 { return none; }
+    trust(RawPtr) {
+        let p = h as *mut History;
+        let i = trigger(p, inode, off, len);
+        if i == LIMIT { return none; }
+        let old = (*ptr_add((*p).marks, i)).w;
+        let start = add(old.start, old.total);
+        let demand = ceil(min(add(off, len), size), PAGE);
+        var total = grow(old.total, cap);
+        let e = record(p, inode, false);
+        if e as usize != 0 {
+            if (*e).disabled { return none; }
+            total = e4m_scale(Window { start: start, total: total, ..default }, (*e).shift, demand).total;
+        }
+        let w = advance(start, total, demand, cap);
+        if e4m_tail(w, off, len, size).len == 0 { return none; }
+        return w;
+    }
+}
+@export("C")
+pub fn e4m_remember(h: *mut u8, inode: u32, w: Window) {
+    if h as usize == 0 { return; }
+    trust(RawPtr) {
+        let p = h as *mut History;
+        for i in 0usize..(*p).count {
+            let m = *ptr_add((*p).marks, i);
+            if m.inode == inode && m.w.start == w.start && m.w.total == w.total && m.w.marker == w.marker { return; }
+        }
+        if (*p).count == LIMIT { erase(p, 0); }
+        * ptr_add((*p).marks, (*p).count) = Marker { inode: inode, w: w }; (*p).count += 1;
+    }
+}
+@export("C")
+pub const CONSUME: u32 = 1;
+@export("C")
+pub const CANCEL: u32 = 2;
+@export("C")
+pub const REOPEN: u32 = 3;
+@export("C")
+pub const CLEAR: u32 = 4;
+@export("C")
+pub const DEMAND: u32 = 5;
+@export("C")
+pub const ISSUE: u32 = 6;
+@export("C")
+pub fn e4m_history(h: *mut u8, op: u32, inode: u32, off: u64, len: u64) {
+    if h as usize == 0 { return; }
+    trust(RawPtr) {
+        let p = h as *mut History;
+        if op == CLEAR { (*p).count = 0; (*p).used = 0; return; }
+        if op == CANCEL {
+            var i = (*p).count;
+            while i > 0 { i -= 1; if (*ptr_add((*p).marks, i)).inode == inode { erase(p, i); } }
+            return;
+        }
+        if op == CONSUME { let i = trigger(p, inode, off, len); if i < LIMIT { erase(p, i); } return; }
+        if op == REOPEN {
+            let old = record(p, inode, false);
+            if old as usize != 0 { *old = Efficiency { inode: inode, ..default }; }
+            return;
+        }
+        if len == 0 || (op != DEMAND && op != ISSUE) { return; }
+        let e = record(p, inode, op == ISSUE);
+        if e as usize == 0 { return; }
+        let start = off / PAGE * PAGE;
+        let end = ceil(add(off, len), PAGE);
+        if op == DEMAND {
+            let a = max(start, (*e).start); let b = min(end, (*e).end);
+            if a < b {
+                let pages = (b - a) / PAGE;
+                (*e).used = add((*e).used, pages); (*p).consumed = add((*p).consumed, pages);
+                if a != (*e).start && b == (*e).end { (*e).end = a; } else { (*e).start = b; }
+            }
+            return;
+        }
+        if (*e).windows >= 4 && (*e).issued != 0 {
+            if mul((*e).used, 4) < (*e).issued { (*e).disabled = true; }
+            else if mul((*e).used, 5) < mul((*e).issued, 2) { (*e).shift = min((*e).shift + 1, 4u32); }
+            else if mul((*e).used, 4) >= mul((*e).issued, 3) && (*e).shift != 0 { (*e).shift -= 1; }
+        }
+        let pages = (len - 1) / PAGE + 1;
+        (*p).issued = add((*p).issued, pages); (*e).issued = add((*e).issued, pages);
+        if (*e).windows != u32.MAX { (*e).windows += 1; }
+        if (*e).start < (*e).end && start <= (*e).end && end >= (*e).start {
+            (*e).start = min(start, (*e).start); (*e).end = max(end, (*e).end);
+        } else { (*e).start = start; (*e).end = end; }
+    }
+}

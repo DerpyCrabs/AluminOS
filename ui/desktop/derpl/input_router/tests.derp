@@ -1,0 +1,917 @@
+import model.{
+    RouterCommand, RouterCommandBatch, RouterBounds, RouterDesktop, RouterEvent, RouterSeatSnapshot,
+    WindowSwitch, KEY_EVENT, BUTTON, ABSOLUTE, RELATIVE, SCROLL, PRECISE, PEN, RESYNC, PRESS,
+    RELEASE, REPEAT, KEY, POINTER, WHEEL, FOCUS, RESIZE, VIEW_KEY, VIEW_POINTER, VIEW_FOCUS,
+    VIEW_RESIZE, SURFACE_KEY, SURFACE_POINTER, SURFACE_FOCUS, begin,
+};
+import keys.{
+    US, ESCAPE, TAB, ENTER, LEFT_SHIFT, LEFT_ALT, LEFT_CONTROL, RIGHT_CONTROL, LEFT_META,
+    RIGHT_META, CAPS_LOCK, NUM_LOCK, SCROLL_LOCK, LEFT, RIGHT, UP, DOWN, DELETE, FUNCTION,
+    modifiers, lock_leds, update_key,
+};
+import pointer.{ pointer };
+import events.{
+    RouterRange, RouterBatches, admission, before_event, consume, after_event, DISMISS,
+    CANCEL_GESTURE, SNAP,
+};
+import delivery.{ COMPLETED, REJECTED, BUSY, ERROR };
+import seat.{
+    suspend_output, replace_output_commands, focus_view, focus_surface, reconcile_popup,
+    retain_surfaces, navigation_changed,
+};
+import switching.{
+    RouterContext, RouterRing, NAV_CONSUMED, WORKSPACE, DIRECTION, GROUP_TAB, HISTORY, LAUNCHER,
+    SHOW_DESKTOP, RAISE, RESTORE, RESTORE_EXTERNAL, navigation, switch_event, candidate, outcome,
+    restore_focus, reconcile, resync,
+};
+import c_abi.{
+    ir_seat_new, ir_drain_next, ir_batch_step, ir_batch_advance, ir_snapshot, ir_enable_shell,
+    ir_focus_view, ir_focus_surface, ir_composition_focus, ir_after_event, ir_suspend_output,
+    ir_replace_output_commands, ir_retain_surfaces, ir_lock_leds, ir_modifiers, ir_navigation,
+    ir_navigation_complete, ir_switch_event, ir_switch_outcome, ir_switch_complete,
+    ir_registered_boundary, ir_candidate, ir_shell_redraw, ir_scan, ir_batch, ir_device_boundary,
+    ir_browser_modifiers, ir_view_key_event, ir_system_key, ir_browser_key, ir_requests_shutdown,
+    ir_requests_usb_diagnostic, ir_requests_usb_watch, ir_requests_usb_reconnect,
+    ir_requests_usb_write_watch, ir_requests_usb_timeout_probe, ir_retain_command,
+    ir_pointer_matches_configure, ir_command_matches_configure, ir_can_coalesce_move, ir_reserve,
+    ir_retry_delay_ms, ir_observe, ir_retire, ir_disposition, ir_view_disposition, ir_key_fallback,
+    ir_native_command, ir_overlay, ir_view_content_size, ir_view_content_size_with_title,
+    ir_preedit_font_size,
+};
+
+fn fresh(shell: bool) -> RouterSeatSnapshot { return RouterSeatSnapshot { shell_mode: shell, switching: WindowSwitch { ..default }, ..default }; }
+fn batch() -> RouterCommandBatch { return RouterCommandBatch { commands: [RouterCommand { ..default }; 25], ..default }; }
+fn desktop() -> RouterDesktop {
+    let b = RouterBounds { valid: true, x: 10i32, y: 72i32, width: 300u32, height: 168u32, configure: 13u64 };
+    return RouterDesktop { primary: 1u64, focused: 1u64, window: 1u64, pointer: true, x: 100i32, y: 150i32, capture_live: true,
+        surface: b, hit: b, captured: b, content: b, before: b, previous: b, ..default };
+}
+fn key(k: u32, state: u32) -> RouterEvent { return RouterEvent { tag: KEY_EVENT, key: k, state: state, ..default }; }
+fn press(label: u32) -> RouterEvent { return RouterEvent { tag: KEY_EVENT, key: US, label: label, state: PRESS, ..default }; }
+fn button(b: u32, down: bool) -> RouterEvent { return RouterEvent { tag: BUTTON, button: b, down: down, ..default }; }
+fn motion() -> RouterEvent { return RouterEvent { tag: ABSOLUTE, ..default }; }
+
+@test
+fn motion_and_device_boundaries() can(Panic) {
+    let barriers = [BUTTON, BUTTON, KEY_EVENT, SCROLL, RESYNC];
+    for i in 0usize..5usize {
+        var b = RouterBatches { ..default };
+        var xy = RouterRange { ..default };
+        ir_scan(inout xy, ABSOLUTE);
+        ir_scan(inout xy, ABSOLUTE);
+        var edge = RouterRange { ..default };
+        ir_scan(inout edge, barriers[i]);
+        assert(!ir_batch(inout b, xy, true, 200u64));
+        assert(ir_batch(inout b, xy, true, 100u64));
+        assert(!ir_batch(inout b, edge, false, 0u64));
+        assert(!ir_batch(inout b, xy, false, 0u64));
+        assert(ir_batch(inout b, xy, false, 0u64));
+        ir_device_boundary(inout b);
+        assert(!ir_batch(inout b, xy, true, 500u64));
+        assert_eq(b.oldest, 100u64);
+        assert(!ir_batch(inout b, RouterRange { ..default }, true, 0u64));
+        assert_eq(b.oldest, 100u64);
+        ir_scan(inout xy, BUTTON);
+        assert(!xy.motion);
+    }
+    var b = RouterBatches { ..default };
+    var r = RouterRange { ..default };
+    ir_scan(inout r, RELATIVE);
+    assert(!ir_batch(inout b, r, false, 0u64));
+    assert(ir_batch(inout b, r, false, 0u64));
+    ir_device_boundary(inout b);
+    assert(!ir_batch(inout b, r, false, 0u64));
+    assert(ir_shell_redraw(ABSOLUTE) && ir_shell_redraw(RESYNC) && ir_shell_redraw(PEN));
+    assert(!ir_shell_redraw(KEY_EVENT) && !ir_shell_redraw(SCROLL) && !ir_shell_redraw(PRECISE));
+}
+
+@test
+fn batch_admission() can(Panic) {
+    var s = fresh(false);
+    assert(admission(s, true, true, 4usize).failed);
+    assert_eq(admission(s, false, false, 4usize).reserve, 36usize);
+    s.shell_mode = true;
+    assert_eq(admission(s, true, true, 4usize).reserve, 184usize);
+    assert(admission(s, true, false, usize.MAX).failed);
+    s.output_suspended = true;
+    assert(admission(s, true, true, usize.MAX).skip);
+}
+
+@test
+fn lock_edges() can(Panic) {
+    var s = fresh(false);
+    let ks = [NUM_LOCK, CAPS_LOCK, SCROLL_LOCK];
+    let masks = [1u8, 3u8, 7u8];
+    for i in 0usize..3usize {
+        update_key(inout s, ks[i], PRESS);
+        assert_eq(lock_leds(s), masks[i]);
+        update_key(inout s, ks[i], REPEAT);
+        update_key(inout s, ks[i], RELEASE);
+        assert_eq(lock_leds(s), masks[i]);
+    }
+    update_key(inout s, CAPS_LOCK, PRESS);
+    assert_eq(lock_leds(s), 5u8);
+    update_key(inout s, NUM_LOCK, PRESS);
+    update_key(inout s, SCROLL_LOCK, PRESS);
+    assert_eq(lock_leds(s), 0u8);
+}
+
+@test
+fn text_and_shortcuts() can(Panic) {
+    let u = ir_view_key_event(US, 117u32, PRESS, 0u32);
+    assert_eq(u.code, 85u32);
+    assert_eq(u.down, 1u32);
+    assert_eq(u.scalar, 117u32);
+    assert_eq(u.repeat, 0u32);
+    let upper = ir_view_key_event(US, 117u32, PRESS, 1u32);
+    assert_eq(upper.scalar, 85u32);
+    assert_eq(upper.modifiers, 4u32);
+    let ctrl = ir_view_key_event(US, 117u32, PRESS, 4u32);
+    assert_eq(ctrl.modifiers, 2u32);
+    assert_eq(ctrl.scalar, 0u32);
+    assert_eq(ir_view_key_event(US, 117u32, RELEASE, 3u32).scalar, 117u32);
+    assert_eq(ir_view_key_event(US, 117u32, REPEAT, 2u32).scalar, 85u32);
+    assert_eq(ir_view_key_event(US, 49u32, REPEAT, 1u32).scalar, 33u32);
+    assert_eq(ir_view_key_event(US, 39u32, REPEAT, 1u32).scalar, 34u32);
+    assert_eq(ir_view_key_event(US, 92u32, REPEAT, 1u32).scalar, 124u32);
+    assert_eq(ir_view_key_event(US, 47u32, REPEAT, 1u32).scalar, 63u32);
+    assert_eq(ir_view_key_event(TAB, 0u32, RELEASE, 0u32).down, 0u32);
+    assert_eq(ir_system_key(ENTER), 5u32);
+    assert_eq(ir_browser_key(US, 39u32), 125u32);
+    assert_eq(ir_browser_key(FUNCTION, 12u32), 123u32);
+    assert_eq(ir_browser_key(FUNCTION, 13u32), 0u32);
+    assert_eq(ir_browser_key(RIGHT_CONTROL, 0u32), 177u32);
+    assert_eq(ir_browser_modifiers(31u32), 15u32);
+}
+
+@test
+fn system_chords() can(Panic) {
+    let tags = [KEY, VIEW_KEY, SURFACE_KEY];
+    for i in 0usize..3usize {
+        var c = RouterCommand { tag: tags[i], key: DELETE, modifiers: 12u32, ..default };
+        assert(ir_requests_shutdown(c));
+        c.state = RELEASE;
+        assert(!ir_requests_shutdown(c));
+        c.state = REPEAT;
+        assert(!ir_requests_shutdown(c));
+        c.state = PRESS;
+        c.modifiers = 0u32;
+        assert(!ir_requests_shutdown(c));
+        c.modifiers = 4u32;
+        assert(!ir_requests_shutdown(c));
+        c.modifiers = 8u32;
+        assert(!ir_requests_shutdown(c));
+        c.modifiers = 31u32;
+        c.key = FUNCTION;
+        c.label = 8u32;
+        assert(ir_requests_usb_diagnostic(c));
+        assert(!ir_requests_usb_watch(c));
+        c.label = 9u32;
+        assert(ir_requests_usb_watch(c));
+        c.label = 10u32;
+        assert(ir_requests_usb_reconnect(c));
+        c.label = 11u32;
+        assert(ir_requests_usb_write_watch(c));
+        c.label = 12u32;
+        assert(ir_requests_usb_timeout_probe(c));
+        c.state = REPEAT;
+        assert(!ir_requests_usb_timeout_probe(c));
+    }
+}
+
+@test
+fn geometry_and_editor() can(Panic) {
+    assert_eq(ir_view_content_size(60u32, 33u32).height, 1u32);
+    assert_eq(ir_view_content_size(60u32, 32u32).height, 0u32);
+    assert_eq(ir_view_content_size_with_title(1u32, 50u32, 49u32).width, 1u32);
+    assert_eq(ir_view_content_size(0u32, 100u32).width, 0u32);
+    assert_eq(ir_view_content_size(1u32, 2147483648u32).width, 0u32);
+    assert_eq(ir_view_content_size(2147483648u32, 34u32).width, 0u32);
+    assert_eq(ir_preedit_font_size(-1i32), 0u16);
+    assert_eq(ir_preedit_font_size(65535i32), 65535u16);
+    assert_eq(ir_preedit_font_size(65536i32), 0u16);
+    assert(ir_overlay(false, 0u32, 0usize, false).clear);
+    assert(ir_overlay(true, 0u32, 0usize, false).update);
+    assert_eq(ir_overlay(true, 0u32, 4097usize, true).status, 15u32);
+    assert_eq(ir_overlay(true, 0u32, 1usize, false).status, 15u32);
+    assert(ir_overlay(true, 11u32, 0usize, false).clear);
+    assert(!ir_overlay(true, 12u32, 0usize, false).observe);
+    assert(ir_key_fallback(KEY, 10u32) && ir_key_fallback(KEY, 11u32) && ir_key_fallback(KEY, 14u32));
+    assert(!ir_key_fallback(VIEW_KEY, 10u32));
+}
+
+@test
+fn stale_coordinates_and_coalescing() can(Panic) {
+    for k in 0u32..7u32 {
+        assert_eq(ir_pointer_matches_configure(k, 1u64, 2u64), k == 1u32 || k == 3u32);
+        assert(ir_pointer_matches_configure(k, 2u64, 2u64));
+    }
+    let tags = [VIEW_POINTER, SURFACE_POINTER];
+    for i in 0usize..2usize {
+        let a = RouterCommand { tag: tags[i], target: 9u64, kind: 2u32, configure: 1u64, ..default };
+        var b = a;
+        b.x = 2i32;
+        b.configure = 2u64;
+        assert(!ir_command_matches_configure(a, 2u64));
+        assert(!ir_can_coalesce_move(1usize, a, b));
+        assert(ir_can_coalesce_move(2usize, a, b));
+        b.buttons = 1u32;
+        assert(!ir_can_coalesce_move(2usize, a, b));
+        b = a;
+        b.modifiers = 2u32;
+        assert(!ir_can_coalesce_move(2usize, a, b));
+        b = a;
+        b.tag = POINTER;
+        assert(!ir_can_coalesce_move(2usize, a, b));
+        b = a;
+        b.target = 8u64;
+        assert(!ir_can_coalesce_move(2usize, a, b));
+        b = a;
+        b.kind = 1u32;
+        assert(!ir_can_coalesce_move(2usize, a, b));
+    }
+}
+
+@test
+fn queue_filters() can(Panic) {
+    for t in 1u32..13u32 {
+        var c = RouterCommand { tag: t, ..default };
+        let pointer = t == POINTER || t == VIEW_POINTER || t == SURFACE_POINTER;
+        let focus = t == FOCUS || t == VIEW_FOCUS || t == SURFACE_FOCUS;
+        let keyboard = t == KEY || t == VIEW_KEY || t == SURFACE_KEY;
+        assert(ir_retain_command(0u32, c));
+        assert_eq(ir_retain_command(1u32, c), focus);
+        assert_eq(ir_retain_command(2u32, c), focus || keyboard);
+        c.kind = 1u32;
+        c.state = RELEASE;
+        assert_eq(ir_retain_command(1u32, c), focus || keyboard || pointer);
+        assert_eq(ir_retain_command(2u32, c), focus || keyboard);
+        assert_eq(ir_retain_command(3u32, c), focus || keyboard || pointer);
+        c.kind = 3u32;
+        assert_eq(ir_retain_command(3u32, c), focus || keyboard);
+    }
+}
+
+@test
+fn status_mapping() can(Panic) {
+    assert_eq(ir_disposition(0u32).dispatch, COMPLETED);
+    assert_eq(ir_disposition(12u32).dispatch, BUSY);
+    assert_eq(ir_disposition(4u32).dispatch, REJECTED);
+    assert(ir_disposition(13u32).retire_head);
+    assert(!ir_disposition(7u32).retire_head);
+    assert_eq(ir_view_disposition(VIEW_RESIZE, 1u32).dispatch, ERROR);
+    assert_eq(ir_view_disposition(VIEW_RESIZE, 12u32).dispatch, BUSY);
+    assert_eq(ir_view_disposition(RESIZE, 12u32).dispatch, ERROR);
+    assert_eq(ir_view_disposition(RESIZE, 7u32).dispatch, BUSY);
+    for tag in 1u32..13u32 { assert_eq(ir_view_disposition(tag, 7u32).dispatch == BUSY, ir_native_command(tag)); }
+}
+
+@test
+fn reservation_drain_and_cancel() can(Panic, LockLevel <= 1) {
+    let t = ir_reserve(true);
+    assert(ir_drain_next(t, 0u32));
+    assert(t != 0u64);
+    assert_eq(ir_reserve(true), 0u64);
+    assert(!ir_observe(t, 1u32, COMPLETED));
+    assert(ir_observe(t, 0u32, REJECTED));
+    assert(!ir_observe(t, 0u32, REJECTED));
+    assert(ir_observe(t, 1u32, BUSY));
+    assert(!ir_drain_next(t, 2u32));
+    assert(!ir_observe(t, 2u32, COMPLETED));
+    assert_eq(ir_retry_delay_ms(), 1u64);
+    assert(ir_retire(t));
+    assert(!ir_retire(t));
+    assert(!ir_observe(t, 2u32, COMPLETED));
+    let u = ir_reserve(true);
+    assert(u > t);
+    assert(!ir_retire(t));
+    assert_eq(ir_retry_delay_ms(), 1u64);
+    for i in 0u32..8u32 { assert(ir_observe(u, i, COMPLETED)); }
+    assert(!ir_drain_next(u, 8u32));
+    assert(!ir_observe(u, 8u32, COMPLETED));
+    assert(ir_retire(u));
+    assert_eq(ir_retry_delay_ms(), 0u64);
+    let cancelled = ir_reserve(true);
+    assert(ir_retire(cancelled));
+    assert_eq(ir_reserve(false), 0u64);
+}
+
+@test
+fn declined_raise_and_captured_release() can(Panic) {
+    var d = desktop();
+    d.focused = 2u64;
+    var s = fresh(true);
+    var out = batch();
+    focus_view(inout s, 2u64, 1u64, true, inout out, 0usize);
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.count, 0usize);
+    assert(!s.view_capture);
+    after_event(inout s, d, button(1u32, false), inout out);
+    assert_eq(out.count, 0usize);
+    assert_eq(s.view_focus, 2u64);
+    d.focused = 1u64;
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.count, 3usize);
+    assert_eq(out.commands[2].tag, VIEW_POINTER);
+    assert_eq(out.commands[2].buttons, 1u32);
+    assert(s.view_capture);
+    assert_eq(s.captured_window, 1u64);
+    d.focused = 2u64;
+    d.window = 2u64;
+    begin(inout out);
+    focus_view(inout s, 2u64, 1u64, true, inout out, 0usize);
+    after_event(inout s, d, button(1u32, false), inout out);
+    assert_eq(out.count, 1usize);
+    assert_eq(out.commands[0].target, 1u64);
+    assert_eq(out.commands[0].kind, 1u32);
+    assert_eq(s.buttons, 0u32);
+    assert(!s.view_capture);
+}
+
+@test
+fn legacy_declined_raise_and_drag() can(Panic) {
+    var s = fresh(false);
+    var out = batch();
+    var d = desktop();
+    d.focused = 2u64;
+    pointer(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.count, 0usize);
+    pointer(inout s, d, button(1u32, false), inout out);
+    assert_eq(out.count, 0usize);
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.count, 1usize);
+    assert_eq(out.commands[0].tag, FOCUS);
+    assert_eq(s.buttons, 0u32);
+    after_event(inout s, d, button(1u32, false), inout out);
+    assert_eq(out.count, 0usize);
+    after_event(inout s, d, press(97u32), inout out);
+    assert_eq(out.count, 0usize);
+    d.focused = 1u64;
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.commands[1].tag, POINTER);
+    d.x = 500i32;
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.commands[0].kind, 2u32);
+    assert_eq(out.commands[0].buttons, 1u32);
+    after_event(inout s, d, button(1u32, false), inout out);
+    assert_eq(out.commands[0].buttons, 0u32);
+    d.x = 100i32;
+    d.content.width = 400u32;
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.commands[0].tag, RESIZE);
+    assert_eq(out.count, 2usize);
+    d.capture = 1u64;
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.commands[0].kind, 3u32);
+    assert(s.system_primary);
+    after_event(inout s, d, button(1u32, false), inout out);
+    assert(!s.system_primary);
+}
+
+@test
+fn title_transfers_focus_with_overlay() can(Panic) {
+    var d = desktop();
+    d.primary = 2u64;
+    d.capture = 1u64;
+    d.menu = false;
+    d.decoration = 40u64;
+    d.action = 100u64;
+    var s = fresh(true);
+    var out = batch();
+    focus_view(inout s, 2u64, 2u64, true, inout out, 0usize);
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(out.count, 2usize);
+    assert_eq(out.commands[1].tag, VIEW_FOCUS);
+    assert_eq(out.commands[1].target, 1u64);
+    assert(out.commands[1].active);
+    assert_eq(before_event(s, d, button(1u32, false)), SNAP);
+    d.capture = 0u64;
+    after_event(inout s, d, button(1u32, false), inout out);
+    let tab = key(TAB, PRESS);
+    consume(inout s, d, tab, 0u32, false, inout out);
+    assert(!out.consumed);
+    after_event(inout s, d, tab, inout out);
+    assert_eq(out.commands[0].tag, VIEW_KEY);
+    assert_eq(out.commands[0].target, 1u64);
+}
+
+@test
+fn menu_owns_navigation_release() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    var d = desktop();
+    focus_view(inout s, 1u64, 1u64, true, inout out, 0usize);
+    begin(inout out);
+    d.popup = 41u64;
+    d.owner_live = true;
+    reconcile_popup(inout s, d, inout out, 0usize);
+    assert_eq(s.surface_focus, 41u64);
+    assert_eq(s.restore_window, 1u64);
+    let keys = [TAB, TAB, ESCAPE];
+    let states = [PRESS, RELEASE, PRESS];
+    for i in 0usize..3usize {
+        let e = key(keys[i], states[i]);
+        consume(inout s, d, e, before_event(s, d, e), false, inout out);
+        assert(out.consumed);
+        assert_eq(out.count, 1usize);
+        assert_eq(out.commands[0].tag, SURFACE_KEY);
+        assert_eq(out.commands[0].target, 41u64);
+        assert_eq(out.commands[0].state, states[i]);
+    }
+    d.popup = 0u64;
+    d.owner_live = false;
+    d.restore_window_live = true;
+    begin(inout out);
+    reconcile_popup(inout s, d, inout out, 0usize);
+    assert_eq(out.commands[1].tag, VIEW_FOCUS);
+    assert_eq(s.view_focus, 1u64);
+    consume(inout s, d, key(ESCAPE, RELEASE), 0u32, false, inout out);
+    assert(out.consumed);
+    assert_eq(out.count, 0usize);
+}
+
+@test
+fn nested_popup_restores_decoration_and_swallows_click() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    var d = desktop();
+    focus_surface(inout s, 11u64, inout out, 0usize);
+    begin(inout out);
+    d.popup = 41u64;
+    reconcile_popup(inout s, d, inout out, 0usize);
+    d.popup = 42u64;
+    begin(inout out);
+    reconcile_popup(inout s, d, inout out, 0usize);
+    d.menu = true;
+    let down = button(2u32, true);
+    assert_eq(before_event(s, d, down), DISMISS);
+    d.popup = 0u64;
+    d.restore_surface_live = true;
+    consume(inout s, d, down, DISMISS, false, inout out);
+    assert(out.consumed);
+    assert_eq(s.surface_focus, 11u64);
+    assert_eq(s.popup_button, 2u32);
+    consume(inout s, d, button(2u32, false), 0u32, false, inout out);
+    assert(out.consumed);
+    assert_eq(s.popup_button, 0u32);
+    let esc = key(ESCAPE, PRESS);
+    assert_eq(before_event(s, d, esc), CANCEL_GESTURE);
+    consume(inout s, d, esc, CANCEL_GESTURE, true, inout out);
+    assert_eq(s.view_focus, 1u64);
+    assert(out.consumed);
+    consume(inout s, d, key(ESCAPE, RELEASE), 0u32, false, inout out);
+    assert(out.consumed);
+    assert_eq(s.popup_dismiss_key, 0u32);
+}
+
+@test
+fn leave_coordinates_and_wheels() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    var d = desktop();
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.commands[0].x, 90i32);
+    assert_eq(out.commands[0].y, 78i32);
+    d.window = 2u64;
+    d.hit.x = 80i32;
+    d.hit.configure = 14u64;
+    d.waiting = true;
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.count, 0usize);
+    d.waiting = false;
+    let fine = RouterEvent { tag: PRECISE, vertical: true, delta: -11i32, ..default };
+    after_event(inout s, d, fine, inout out);
+    assert_eq(out.count, 2usize);
+    assert_eq(out.commands[0].kind, 3u32);
+    assert_eq(out.commands[0].x, 90i32);
+    assert_eq(out.commands[0].configure, 13u64);
+    assert_eq(out.commands[1].x, 20i32);
+    assert_eq(out.commands[1].configure, 14u64);
+    assert_eq(out.commands[1].kind, 6u32);
+    assert_eq(out.commands[1].dy, -11i32);
+    d.decoration = 7u64;
+    after_event(inout s, d, fine, inout out);
+    assert_eq(out.commands[0].tag, VIEW_POINTER);
+    assert_eq(out.commands[1].tag, SURFACE_POINTER);
+    d.action = 101u64;
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.commands[0].tag, SURFACE_POINTER);
+    assert_eq(out.commands[0].kind, 3u32);
+    d.interactive = true;
+    after_event(inout s, d, button(2u32, true), inout out);
+    assert(s.view_capture);
+    assert_eq(s.captured_window, 0u64);
+    d.interactive = false;
+    after_event(inout s, d, button(2u32, false), inout out);
+    assert_eq(out.commands[0].target, 0u64);
+    var legacy = fresh(false);
+    let coarse = RouterEvent { tag: SCROLL, delta: i32.MAX, ..default };
+    after_event(inout legacy, d, coarse, inout out);
+    assert_eq(out.commands[0].tag, WHEEL);
+    assert_eq(out.commands[0].dx, i32.MAX);
+    after_event(inout legacy, d, fine, inout out);
+    assert_eq(out.commands[0].dy, -11i32);
+    assert_eq(out.commands[0].kind, 6u32);
+}
+
+@test
+fn vanished_targets_release_capture() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    var d = desktop();
+    d.decoration = 17u64;
+    after_event(inout s, d, button(1u32, true), inout out);
+    assert_eq(s.surface_capture, 17u64);
+    d.decoration = 18u64;
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.commands[0].target, 17u64);
+    retain_surfaces(inout s, false, false, false, inout out);
+    assert_eq(out.count, 3usize);
+    assert_eq(out.commands[0].kind, 1u32);
+    assert_eq(out.commands[1].kind, 3u32);
+    assert_eq(out.commands[2].tag, SURFACE_FOCUS);
+    assert(!s.view_focus_known);
+    d.decoration = 0u64;
+    after_event(inout s, d, button(1u32, true), inout out);
+    d.capture_live = false;
+    d.window = 2u64;
+    after_event(inout s, d, motion(), inout out);
+    assert_eq(out.count, 3usize);
+    assert_eq(out.commands[0].target, 1u64);
+    assert_eq(out.commands[2].target, 2u64);
+}
+
+@test
+fn suspend_releases_original_targets_once() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    let d = desktop();
+    for i in 0usize..8usize {
+        s.surface_focus = if i < 4usize { 20u64 + (i as u64) } else { 0u64 };
+        s.view_focus = i as u64;
+        update_key(inout s, LEFT_SHIFT + (i as u32), PRESS);
+    }
+    s.view_focus = 100u64;
+    update_key(inout s, RIGHT_META, REPEAT);
+    s.navigation_keys = 19u32;
+    s.surface_capture = 14u64;
+    s.surface_inside = 14u64;
+    s.view_inside = true;
+    s.inside_window = 3u64;
+    s.buttons = 31u32;
+    suspend_output(inout s, inout out);
+    assert_eq(out.count, 15usize);
+    assert_eq(out.filter, 1u32);
+    assert(s.output_suspended);
+    assert_eq(s.buttons, 0u32);
+    assert_eq(s.held, 0u16);
+    assert_eq(s.navigation_keys, 0u32);
+    let held = [30u32, 28u32, 24u32, 16u32, 0u32];
+    for i in 0usize..5usize {
+        assert_eq(out.commands[i].buttons, held[i]);
+        assert_eq(out.commands[i].target, 14u64);
+    }
+    assert_eq(out.commands[5].kind, 3u32);
+    assert_eq(out.commands[6].kind, 3u32);
+    for i in 0usize..8usize {
+        let c = out.commands[7usize + i];
+        assert_eq(c.state, RELEASE);
+        assert_eq(c.key, LEFT_SHIFT + (i as u32));
+        if i < 4usize {
+            assert_eq(c.tag, SURFACE_KEY);
+            assert_eq(c.target, 20u64 + (i as u64));
+        }
+        else {
+            assert_eq(c.tag, VIEW_KEY);
+            assert_eq(c.target, i as u64);
+        }
+    }
+    assert_eq(out.commands[14].modifiers, 0u32);
+    assert_eq(s.modifier_known, 0u16);
+    after_event(inout s, d, key(LEFT_ALT, PRESS), inout out);
+    assert_eq(out.count, 0usize);
+    assert_eq(s.held, 0u16);
+    suspend_output(inout s, inout out);
+    assert_eq(out.count, 0usize);
+    assert_eq(out.filter, 0u32);
+    replace_output_commands(inout s, inout out);
+    assert_eq(out.filter, 3u32);
+    assert(!s.output_suspended);
+    replace_output_commands(inout s, inout out);
+    assert_eq(out.filter, 2u32);
+}
+
+@test
+fn legacy_suspend_and_modifier_balance_limit() can(Panic) {
+    var s = fresh(false);
+    var out = batch();
+    update_key(inout s, LEFT_ALT, PRESS);
+    s.inside = true;
+    s.buttons = 1u32;
+    s.system_primary = true;
+    suspend_output(inout s, inout out);
+    assert_eq(out.count, 3usize);
+    assert_eq(out.commands[2].tag, KEY);
+    assert(!s.inside && !s.system_primary);
+    var a = fresh(true);
+    a.buttons = 31u32;
+    a.surface_inside = 2u64;
+    a.view_inside = true;
+    a.held = 255u16;
+    a.view_focus_known = true;
+    a.view_focus = 1u64;
+    navigation_changed(inout a, 2u64, 1u64, inout out);
+    assert_eq(out.count, 25usize);
+    assert_eq(out.commands[15].tag, VIEW_FOCUS);
+    assert_eq(out.commands[16].tag, VIEW_FOCUS);
+    assert_eq(out.commands[24].target, 2u64);
+    assert_eq(a.held, 255u16);
+}
+
+@test
+fn shortcut_bits_and_admission() can(Panic) {
+    var s = fresh(true);
+    s.held = 64u16;
+    var d = RouterContext { focused: 1u64, directional: true, group: true, count: 3usize, index: 2usize, ..default };
+    for i in 0u32..10u32 {
+        let label = if i == 9u32 { 48u32 } else { 49u32 + i };
+        let a = navigation(inout s, press(label), d);
+        assert_eq(a.bit, 1u32 << i);
+        assert_eq(a.workspace, i + 1u32);
+        assert_eq(a.action, WORKSPACE);
+    }
+    let arrows = [LEFT, RIGHT, UP, DOWN];
+    for i in 0usize..4usize {
+        let a = navigation(inout s, key(arrows[i], PRESS), d);
+        assert_eq(a.action, DIRECTION);
+        assert_eq(a.vertical, i >= 2usize);
+        assert_eq(a.forward, (i % 2usize) == 1usize);
+        assert_eq(a.bit, 1024u32 << (i as u32));
+    }
+    assert_eq(navigation(inout s, press(118u32), d).action, HISTORY);
+    assert_eq(navigation(inout s, press(107u32), d).action, LAUNCHER);
+    s.held = 65u16;
+    assert_eq(navigation(inout s, press(100u32), d).action, 0u32);
+    assert(navigation(inout s, press(49u32), d).moving);
+    d.workspace = 1u32;
+    assert_eq(navigation(inout s, press(49u32), d).action, NAV_CONSUMED);
+    s.held = 80u16;
+    let forward = navigation(inout s, key(TAB, PRESS), d);
+    assert_eq(forward.action, GROUP_TAB);
+    assert_eq(forward.tab, 0usize);
+    s.held = 81u16;
+    d.index = 0usize;
+    assert_eq(navigation(inout s, key(TAB, PRESS), d).tab, 2usize);
+    d.group = false;
+    assert(navigation(inout s, key(TAB, PRESS), d).failed);
+    s.held = 4u16;
+    assert_eq(navigation(inout s, press(107u32), d).action, 0u32);
+    d.focused = 0u64;
+    assert_eq(navigation(inout s, press(107u32), d).action, LAUNCHER);
+    d.popup = 8u64;
+    assert_eq(navigation(inout s, press(107u32), d).action, 0u32);
+}
+fn ring(w: WindowSwitch, focused: u64) -> RouterRing {
+    var r = RouterRing { admitted: true, current_live: true, ..default };
+    candidate(inout r, w, focused, 1u64, true, false, false, true);
+    candidate(inout r, w, focused, 2u64, true, true, false, true);
+    candidate(inout r, w, focused, 3u64, true, false, true, true);
+    candidate(inout r, w, focused, 4u64, false, false, false, true);
+    candidate(inout r, w, focused, 5u64, true, false, false, false);
+    candidate(inout r, w, focused, 6u64, true, false, false, true);
+    candidate(inout r, w, focused, 7u64, true, false, false, true);
+    return r;
+}
+
+@test
+fn refused_snapshot_preserves_alt_and_focus() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    let d = desktop();
+    focus_view(inout s, 1u64, 1u64, true, inout out, 0usize);
+    let alt = key(LEFT_ALT, PRESS);
+    let empty = RouterRing { ..default };
+    assert(!switch_event(inout s.switching, alt, empty, 1u64).consumed);
+    after_event(inout s, d, alt, inout out);
+    assert_eq(out.commands[0].key, LEFT_ALT);
+    assert_eq(s.held, 16u16);
+    let a = switch_event(inout s.switching, key(TAB, PRESS), empty, 1u64);
+    assert(a.refused && a.consumed && !a.started);
+    assert_eq(outcome(inout s, a, 1u64, 1u64, false, false, inout out), 0u64);
+    assert_eq(out.count, 0usize);
+    assert(!out.changed && !out.reset_pointer);
+    assert_eq(s.view_focus, 1u64);
+    assert_eq(s.held, 16u16);
+    assert(switch_event(inout s.switching, key(TAB, RELEASE), empty, 1u64).consumed);
+    let up = key(LEFT_ALT, RELEASE);
+    assert(!switch_event(inout s.switching, up, empty, 1u64).consumed);
+    after_event(inout s, d, up, inout out);
+    assert_eq(out.commands[0].target, 1u64);
+    assert_eq(out.commands[0].modifiers, 0u32);
+}
+
+@test
+fn reverse_cycle_cancel_and_shift_restore() can(Panic) {
+    var s = fresh(true);
+    var out = batch();
+    s.view_focus = 1u64;
+    s.view_focus_known = true;
+    s.held = 17u16;
+    s.switching.physical = 17u16;
+    let first = ring(s.switching, 1u64);
+    let start = switch_event(inout s.switching, key(TAB, PRESS), first, 1u64);
+    assert_eq(start.index, 7usize);
+    assert(start.started && start.consumed);
+    assert_eq(start.action, RAISE);
+    let target = outcome(inout s, start, 1u64, 7u64, true, true, inout out);
+    assert(out.reset_pointer && out.changed);
+    assert_eq(out.count, 2usize);
+    assert_eq(s.held, 0u16);
+    restore_focus(inout s, target, 1u64, start.restore, inout out);
+    assert_eq(s.view_focus, 7u64);
+    let second = ring(s.switching, 7u64);
+    let again = switch_event(inout s.switching, key(TAB, REPEAT), second, 7u64);
+    assert_eq(again.index, 6usize);
+    assert_eq(outcome(inout s, again, 7u64, 6u64, true, true, inout out), 6u64);
+    let third = ring(s.switching, 6u64);
+    let cancel = switch_event(inout s.switching, key(ESCAPE, PRESS), third, 6u64);
+    assert_eq(cancel.index, 1usize);
+    assert_eq(cancel.action, RESTORE);
+    assert(s.switching.cancelled && !s.switching.cycling);
+    assert(switch_event(inout s.switching, key(ESCAPE, RELEASE), third, 1u64).consumed);
+    let stop = switch_event(inout s.switching, key(LEFT_ALT, RELEASE), third, 1u64);
+    assert_eq(stop.restore, 1u16);
+    assert(stop.consumed && !s.switching.captured);
+    restore_focus(inout s, 1u64, 1u64, stop.restore, inout out);
+    assert_eq(s.held, 1u16);
+    assert_eq(out.commands[2].key, LEFT_SHIFT);
+}
+
+@test
+fn commit_interruption_external_focus_and_loss() can(Panic) {
+    var w = WindowSwitch { physical: 16u16, captured: true, cycling: true, position: 6usize, preview: 6u64, origin: 1u64, ..default };
+    let r = ring(w, 6u64);
+    var copy = w;
+    let committed = switch_event(inout copy, key(LEFT_ALT, RELEASE), r, 6u64);
+    assert_eq(committed.index, 6usize);
+    assert_eq(committed.action, RESTORE);
+    copy = w;
+    let interrupt = switch_event(inout copy, key(LEFT_CONTROL, PRESS), r, 6u64);
+    assert_eq(interrupt.restore, 16u16);
+    assert(!interrupt.consumed);
+    assert(copy.cancelled);
+    copy = w;
+    let click = switch_event(inout copy, button(1u32, true), r, 6u64);
+    assert_eq(click.index, 6usize);
+    assert(copy.cancelled && copy.captured);
+    copy = w;
+    copy.external_pending = true;
+    let external = reconcile(inout copy, r, 7u64);
+    assert_eq(external.action, RESTORE_EXTERNAL);
+    assert_eq(external.target, 7u64);
+    assert(external.suppress_focus);
+    let lost = switch_event(inout w, RouterEvent { tag: RESYNC, ..default }, r, 6u64);
+    assert(!lost.consumed);
+    assert(w.reset_pending);
+    assert_eq(w.muted, 16u16);
+    let cancel = reconcile(inout w, r, 6u64);
+    assert_eq(cancel.index, 1usize);
+    assert(!w.reset_pending);
+    assert(switch_event(inout w, key(LEFT_ALT, REPEAT), r, 1u64).consumed);
+    assert(switch_event(inout w, key(LEFT_ALT, RELEASE), r, 1u64).consumed);
+    assert_eq(w.muted, 0u16);
+    var s = fresh(true);
+    s.navigation_keys = 19u32;
+    s.held = 64u16;
+    s.buttons = 1u32;
+    var out = batch();
+    resync(inout s, inout out);
+    assert(out.changed);
+    assert_eq(s.navigation_keys, 0u32);
+    assert_eq(s.buttons, 0u32);
+    assert_eq(s.held, 0u16);
+}
+
+@test
+fn shell_seat_through_abi() can(Panic, LockLevel <= 2) {
+    var d = desktop();
+    var out = batch();
+    assert(ir_snapshot().focused);
+    ir_enable_shell();
+    ir_focus_view(1u64, 1u64, inout out);
+    ir_after_event(d, button(1u32, true), inout out);
+    assert(ir_snapshot().view_capture);
+    d.focused = 2u64;
+    d.window = 2u64;
+    ir_focus_view(2u64, 1u64, inout out);
+    ir_after_event(d, button(1u32, false), inout out);
+    assert_eq(out.commands[0].target, 1u64);
+    assert(!ir_snapshot().view_capture);
+    ir_focus_view(0u64, 1u64, inout out);
+    ir_composition_focus(2u64, 1u64, inout out);
+    assert_eq(out.count, 0usize);
+    ir_focus_surface(50u64, inout out);
+    ir_composition_focus(1u64, 1u64, inout out);
+    assert_eq(ir_snapshot().surface_focus, 50u64);
+    ir_after_event(d, key(LEFT_CONTROL, PRESS), inout out);
+    ir_after_event(d, press(108u32), inout out);
+    assert_eq(out.commands[2].target, 2u64);
+    assert_eq(out.commands[2].tag, VIEW_KEY);
+    assert_eq(ir_modifiers(), 4u32);
+    ir_suspend_output(inout out);
+    assert_eq(out.commands[1].target, 50u64);
+    assert_eq(out.commands[1].tag, SURFACE_KEY);
+    assert(ir_snapshot().output_suspended);
+    ir_replace_output_commands(inout out);
+    assert_eq(out.filter, 3u32);
+    assert_eq(ir_lock_leds(), 0u8);
+    d.decoration = 15u64;
+    ir_after_event(d, button(1u32, true), inout out);
+    assert_eq(ir_snapshot().surface_capture, 15u64);
+    ir_retain_surfaces(false, false, false, inout out);
+    assert_eq(out.commands[0].target, 15u64);
+    assert_eq(ir_snapshot().surface_capture, 0u64);
+    d.decoration = 0u64;
+    d.focused = 1u64;
+    ir_focus_view(1u64, 1u64, inout out);
+    for i in 0usize..2usize {
+        ir_after_event(d, key(LEFT_META, PRESS), inout out);
+        let ctx = RouterContext { focused: d.focused, ..default };
+        let show = ir_navigation(press(100u32), ctx);
+        assert_eq(show.action, SHOW_DESKTOP);
+        d.focused = if i == 0usize { 0u64 } else { 1u64 };
+        ir_navigation_complete(true, d.focused, 1u64, inout out);
+        assert(out.changed && out.consumed);
+        assert_eq(ir_snapshot().view_focus, d.focused);
+        for j in 0usize..out.count { assert(out.commands[j].tag != VIEW_KEY || out.commands[j].label != 100u32); }
+        var e = press(100u32);
+        e.state = REPEAT;
+        assert_eq(ir_navigation(e, ctx).action, NAV_CONSUMED);
+        ir_navigation_complete(true, d.focused, 1u64, inout out);
+        assert_eq(out.count, 0usize);
+        e.state = RELEASE;
+        assert_eq(ir_navigation(e, ctx).action, NAV_CONSUMED);
+        ir_navigation_complete(true, d.focused, 1u64, inout out);
+        assert_eq(ir_snapshot().navigation_keys, 0u32);
+        ir_after_event(d, key(LEFT_META, RELEASE), inout out);
+    }
+    let alt = key(LEFT_ALT, PRESS);
+    let empty = RouterRing { ..default };
+    assert(!ir_switch_event(alt, empty, 1u64, false).consumed);
+    ir_switch_outcome(1u64, 1u64, true, false, inout out);
+    ir_switch_complete(1u64, true, inout out);
+    ir_after_event(d, alt, inout out);
+    var r = RouterRing { admitted: true, ..default };
+    let w = ir_snapshot().switching;
+    ir_candidate(inout r, w, 1u64, 1u64, true, false, false, true);
+    ir_candidate(inout r, w, 1u64, 2u64, true, false, false, true);
+    let a = ir_switch_event(key(TAB, PRESS), r, 1u64, false);
+    assert_eq(a.index, 2usize);
+    assert(ir_registered_boundary(ABSOLUTE));
+    ir_switch_outcome(1u64, 2u64, true, true, inout out);
+    assert(out.reset_pointer);
+    assert_eq(out.commands[0].key, LEFT_ALT);
+    assert_eq(out.commands[0].state, RELEASE);
+    ir_switch_complete(1u64, true, inout out);
+    assert_eq(ir_snapshot().view_focus, 2u64);
+    var done = RouterRing { admitted: true, ..default };
+    let active = ir_snapshot().switching;
+    ir_candidate(inout done, active, 2u64, 1u64, true, false, false, true);
+    ir_candidate(inout done, active, 2u64, 2u64, true, false, false, true);
+    let finish = ir_switch_event(key(LEFT_ALT, RELEASE), done, 2u64, false);
+    assert_eq(finish.index, 2usize);
+    assert_eq(finish.action, RESTORE);
+    ir_switch_outcome(2u64, 2u64, true, false, inout out);
+    ir_switch_complete(1u64, true, inout out);
+    assert(!ir_registered_boundary(ABSOLUTE));
+    let ticket = ir_reserve(true);
+    ir_seat_new(inout out);
+    assert(out.failed);
+    assert(ir_retire(ticket));
+    ir_after_event(d, button(2u32, true), inout out);
+    ir_seat_new(inout out);
+    assert_eq(out.commands[0].kind, 1u32);
+    assert(!ir_snapshot().shell_mode);
+    assert(ir_snapshot().focused);
+}
+
+@test
+fn batch_range_order() can(Panic, LockLevel <= 2) {
+    let x = ir_batch_step(0usize, 0usize, 3usize, ABSOLUTE, false);
+    assert_eq(x.end, 0usize);
+    assert(!x.process);
+    let y = ir_batch_step(0usize, 1usize, 3usize, RELATIVE, false);
+    assert_eq(y.end, 0usize);
+    let down = ir_batch_step(0usize, 2usize, 3usize, BUTTON, false);
+    assert_eq(down.end, 2usize);
+    assert(down.process);
+    assert_eq(ir_batch_advance(down, false, false), 3usize);
+    let k = ir_batch_step(0usize, 1usize, 4usize, KEY_EVENT, true);
+    assert_eq(k.end, 1usize);
+    assert_eq(ir_batch_advance(k, true, false), 1usize);
+    assert_eq(ir_batch_advance(k, true, true), 2usize);
+    let tail = ir_batch_step(1usize, 4usize, 4usize, ABSOLUTE, true);
+    assert_eq(tail.first, 1usize);
+    assert_eq(tail.end, 4usize);
+    assert(!tail.process);
+}

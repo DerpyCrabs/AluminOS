@@ -1,0 +1,106 @@
+// src/library-search.ts and demos/shell/launcher.tsx. Build the folded index
+// once per catalog, then rank each query without per-candidate allocation.
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ Utf8, ascii_to_lower, slice_eq, slice_starts_with, slice_contains, trim_unicode };
+import unicode.{ normalize, Normalization, next_scalar, to_lowercase, category as unicode_category };
+
+pub fn fold(source: Slice[u8], inout out: StrBuf) -> bool can(Alloc, Ffi) {
+    let bytes = trim_unicode(source);
+    var ascii = true;
+    for b in bytes { if b >= 128u8 { ascii = false; break; } }
+    if ascii {
+        for b in bytes { out.write_byte(ascii_to_lower(b)); }
+        return !out.failed();
+    }
+    let text = Utf8.checked(bytes) ?? return false;
+    let plain = match normalize(text, Normalization.Nfkd) { Ok(v) => move v, Err(_) => return false };
+    defer (move plain).dispose();
+    let decomposed = Utf8.checked(plain.as_slice()) ?? return false;
+    let lower = match to_lowercase(decomposed) { Ok(v) => move v, Err(_) => return false };
+    defer (move lower).dispose();
+    let normalized = Utf8.checked(lower.as_slice()) ?? return false;
+    var at = 0usize;
+    while at < lower.len() {
+        let start = at;
+        let cp = next_scalar(normalized, inout at) ?? return false;
+        // UTF8PROC_CATEGORY_MN, MC, ME.
+        let category = unicode_category(cp as i32);
+        if category < 6i32 || category > 8i32 { out.append(lower.as_slice()[start..at]); }
+    }
+    return !out.failed();
+}
+
+fn next(text: Slice[u8], at: usize) -> usize {
+    var end = at + 1usize;
+    while end < text.len() && (text[end] & 192u8) == 128u8 { end += 1usize; }
+    return end;
+}
+
+fn cost(text: Slice[u8], part: Slice[u8]) -> Option[i64] {
+    if slice_starts_with(text, part) { return Some(0i64); }
+    if slice_contains(text, part) { return Some(1i64); }
+    // The browser's indexOf reports UTF-16 offsets. Preserve that cost for
+    // supplementary characters without splitting UTF-8 input at byte offsets.
+    var pos = 0usize;
+    var want = 0usize;
+    var skipped = 0i64;
+    while pos < text.len() && want < part.len() {
+        let after = next(text, pos);
+        let end = next(part, want);
+        if slice_eq(text[pos..after], part[want..end]) { want = end; }
+        else if want != 0usize { skipped += if after - pos == 4usize { 2i64 } else { 1i64 }; }
+        pos = after;
+    }
+    return if want == part.len() { Some(4i64 + skipped) } else { None };
+}
+
+fn separator(b: u8) -> bool {
+    return b == 47u8 || b == 32u8 || (b >= 9u8 && b <= 13u8);
+}
+
+pub linear struct SearchFields {
+    pub name: StrBuf,
+    secondary: StrBuf,
+}
+impl SearchFields {
+    pub fn new() -> SearchFields {
+        return SearchFields { name: StrBuf.new(), secondary: StrBuf.new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let SearchFields { name, secondary } = move self;
+        (move name).dispose();
+        (move secondary).dispose();
+    }
+    pub fn add(inout self, field: Slice[u8]) can(Alloc, Ffi) {
+        if field.len() == 0usize { return; }
+        let _ = fold(field, inout self.secondary);
+        self.secondary.write_byte(0u8);
+    }
+    pub fn score(self, needle: Slice[u8]) -> Option[i64] {
+        let label = self.name.as_slice();
+        if slice_eq(label, needle) { return Some(-2i64); }
+        if slice_starts_with(label, needle) { return Some(-1i64); }
+        let fields = self.secondary.as_slice();
+        var sum = 0i64;
+        var pos = 0usize;
+        while pos < needle.len() {
+            if separator(needle[pos]) { pos += 1usize; continue; }
+            let begin = pos;
+            while pos < needle.len() && !separator(needle[pos]) { pos += 1usize; }
+            let part = needle[begin..pos];
+            var best = cost(label, part) ?? i64.MAX;
+            var at = 0usize;
+            while best > 3i64 && at < fields.len() {
+                let start = at;
+                while at < fields.len() && fields[at] != 0u8 { at += 1usize; }
+                if let Some(value) = cost(fields[start..at], part) {
+                    if value + 3i64 < best { best = value + 3i64; }
+                }
+                at += 1usize;
+            }
+            if best == i64.MAX { return None; }
+            sum += best;
+        }
+        return Some(sum);
+    }
+}

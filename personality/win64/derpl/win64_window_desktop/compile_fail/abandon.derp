@@ -1,0 +1,3 @@
+import windows.{ Window };
+
+fn abandon(own w: Window) {}

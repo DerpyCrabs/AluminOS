@@ -1,0 +1,124 @@
+import analysis.{ Analysis };
+import std.alloc.vec.{ LinearVec, Vec };
+import common.{ OK, FAIL, INVALID, NO_INTERFACE };
+import fonts.{ Catalog };
+import style.{ Text };
+import layout.{ Cache };
+import bitmap.{ Target, Params };
+
+pub const FORMAT: u32 = 1;
+pub const LAYOUT: u32 = 2;
+pub const BITMAP: u32 = 3;
+pub const PARAMS: u32 = 4;
+pub const TYPOGRAPHY: u32 = 5;
+pub const STRINGS: u32 = 6;
+pub const FILE: u32 = 7;
+pub const ANALYSIS: u32 = 8;
+
+@repr(C)
+pub struct Feature { pub tag: u32, pub parameter: u32 }
+@repr(C)
+pub struct CustomFile { pub loader: u64 = 0, pub key: u64 = 0, pub size: u32 = 0, pub face: usize = 0 }
+@repr(C)
+pub struct Registration { pub factory: u64, pub loader: u64, pub collection: u32 }
+@repr(C)
+pub struct Life { pub status: i32 = 0, pub refs: u32 = 0, pub kind: u32 = 0, pub revision: u64 = 0 }
+pub linear struct Handle {
+    id: u64, pub life: Life, pub text: Text, pub cache: Cache, pub target: Target, pub params: Params, pub features: Vec[Feature], pub file: CustomFile, pub analysis: Analysis,
+}
+impl Handle {
+    pub fn new(id: u64, kind: u32) -> Handle {
+        return Handle { id: id, life: Life { kind: kind, refs: 1, ..default }, text: Text.new(), cache: Cache.new(), target: Target.new(),
+            params: Params { ..default }, features: Vec::[Feature].new(), file: CustomFile { ..default }, analysis: Analysis.new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Handle { id: _, life: _, text, cache, target, params: _, features, file: _, analysis } = move self;
+        (move text).dispose(); (move cache).dispose(); (move target).dispose(); (move features).dispose(); (move analysis).dispose();
+    }
+    pub fn measure(inout self, fonts: Catalog) -> i32 can(Alloc) {
+        if self.life.kind != LAYOUT && self.life.kind != FORMAT { return INVALID; }
+        return self.cache.measure(self.text, fonts);
+    }
+    pub fn addref(inout self) -> u32 {
+        if self.life.kind == PARAMS || self.life.kind == STRINGS { return 2; }
+        self.life.refs = saturating_add(self.life.refs, 1);
+        return self.life.refs;
+    }
+}
+pub linear struct Process {
+    pub pid: u32, pub objects: LinearVec[Handle], pub fonts: Catalog, loaders: Vec[Registration], serial: u64,
+}
+impl Process {
+    pub fn new(pid: u32) -> Process {
+        return Process { pid: pid, objects: LinearVec::[Handle].new(), fonts: Catalog.new(), loaders: Vec::[Registration].new(), serial: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Process { pid: _, objects, fonts, loaders, serial: _ } = move self;
+        (move objects).dispose(); (move fonts).dispose(); (move loaders).dispose();
+    }
+    pub fn find(self, id: u64, kind: u32) -> Option[usize] {
+        for i in 0usize..self.objects.len() {
+            if self.objects.at[i].id == id {
+                let k = self.objects.at[i].life.kind;
+                if kind == 0 || kind == k || (kind == FORMAT && k == LAYOUT) { return Some(i); }
+                return None;
+            }
+        }
+        return None;
+    }
+    pub fn changed(inout self, i: usize) {
+        self.serial = self.serial +% 1;
+        self.objects.at[i].life.revision = self.serial;
+        self.objects.at[i].cache.invalidate();
+    }
+    pub fn insert(inout self, own item: Handle, status: i32) -> i32 can(Alloc) {
+        if status != OK { (move item).dispose(); return status; }
+        if item.id == 0 || self.find(item.id, 0) != None { (move item).dispose(); return FAIL; }
+        let i = self.objects.len();
+        try self.objects.push_or_dispose(move item) else |e| return FAIL;
+        self.changed(i);
+        return OK;
+    }
+    pub fn query(inout self, id: u64, kind: u32) -> i32 {
+        if self.find(id, 0) == None { return INVALID; }
+        let i = self.find(id, kind) ?? return NO_INTERFACE;
+        let _ = self.objects.at[i].addref();
+        return OK;
+    }
+    pub fn release(inout self, id: u64, revision: u64) -> Life can(Alloc) {
+        let i = self.find(id, 0) ?? return Life { status: INVALID, ..default };
+        var life = self.objects.at[i].life;
+        if life.kind == PARAMS || life.kind == STRINGS { return life; }
+        if revision != 0 && life.revision != revision { life.status = FAIL; return life; }
+        life.refs -= 1;
+        if life.refs == 0 {
+            if let Some(obj) = self.objects.swap_remove(i) { (move obj).dispose(); }
+        } else { self.objects.at[i].life.refs = life.refs; }
+        return life;
+    }
+    pub fn registration(inout self, key: Registration, action: i32) -> i32 can(Alloc) {
+        if key.loader == 0 { return INVALID; }
+        for i in 0usize..self.loaders.len() {
+            if self.loaders.at[i] == key {
+                if action > 0 { return 0x88985006u32 as i32; }
+                if action < 0 { let _ = self.loaders.swap_remove(i); }
+                return OK;
+            }
+        }
+        if action <= 0 { return INVALID; }
+        try self.loaders.push(key) else |e| return FAIL;
+        return OK;
+    }
+}
+pub linear struct Registry { pub processes: LinearVec[Process] }
+impl Registry {
+    pub fn new() -> Registry { return Registry { processes: LinearVec::[Process].new() }; }
+    pub fn dispose(own self) can(Alloc) { let Registry { processes } = move self; (move processes).dispose(); }
+    pub fn get(inout self, pid: u32, create: bool) -> Option[usize] can(Alloc) {
+        for i in 0usize..self.processes.len() { if self.processes.at[i].pid == pid { return Some(i); } }
+        if !create { return None; }
+        let index = self.processes.len();
+        try self.processes.push_or_dispose(Process.new(pid)) else |e| return None;
+        return Some(index);
+    }
+}

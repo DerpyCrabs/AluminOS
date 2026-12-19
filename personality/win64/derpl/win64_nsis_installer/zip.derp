@@ -1,0 +1,90 @@
+import std.core.text.{ is_valid_utf8, slice_eq };
+import storage.{ Archive, Stream, ZIP, CRC, LIMIT, PATH, METHOD, word, dword, FILE, add };
+import deflate.{ inflate };
+
+pub fn crc32(s: Slice[u8]) -> u32 {
+    var table = [0u32; 256];
+    for i in 0usize..256usize {
+        var c = i as u32;
+        for j in 0usize..8usize { c = (c >> 1) ^ (if (c & 1) != 0 { 0xedb88320u32 } else { 0u32 }); }
+        table[i] = c;
+    }
+    var sum = u32.MAX;
+    for i in 0usize..s.len() { sum = (sum >> 8) ^ table[((sum ^ (s[i] as u32)) & 255) as usize]; }
+    return sum ^ u32.MAX;
+}
+pub fn safe(name: Slice[u8]) -> bool {
+    if name.len() == 0 || !is_valid_utf8(name) { return false; }
+    var start = 0usize;
+    for i in 0usize..name.len() + 1 {
+        if i == name.len() || name[i] == 47 {
+            if i == start || slice_eq(name[start..i], ".") || slice_eq(name[start..i], "..") { return false; }
+            start = i + 1;
+        } else if name[i] == 0 || name[i] == 92 || name[i] == 58 { return false; }
+    }
+    return true;
+}
+fn eocd(src: Slice[u8]) -> Result[usize, u32] {
+    if src.len() < 22 { return Err(ZIP); }
+    var p = src.len() - 22;
+    while src.len() - p <= 65557 {
+        if dword(src, p) == 0x06054b50 && p + 22 + word(src, p + 20) == src.len() { return Ok(p); }
+        if p == 0 { break; }
+        p -= 1;
+    }
+    return Err(ZIP);
+}
+pub fn unzip(src: Slice[u8], max: usize, inout a: Archive) -> Result[(), u32] can(Alloc) {
+    let end = try eocd(src);
+    let count = word(src, end + 10);
+    if dword(src, end + 4) != 0 || word(src, end + 8) != count { return Err(ZIP); }
+    var p = dword(src, end + 16);
+    let cd = p + dword(src, end + 12);
+    if cd > end { return Err(ZIP); }
+    var out = Stream.new(max);
+    defer (move out).dispose();
+    for i in 0usize..count {
+        if p + 46 > cd || dword(src, p) != 0x02014b50 || (src[p + 8] & 1) != 0 { return Err(ZIP); }
+        let method = word(src, p + 10);
+        let expected = dword(src, p + 16) as u32;
+        let size = dword(src, p + 20);
+        let length = dword(src, p + 24);
+        let local = dword(src, p + 42);
+        let first = p + 46;
+        let last = first + word(src, p + 28);
+        p = last + word(src, p + 30) + word(src, p + 32);
+        if p > cd { return Err(ZIP); }
+        let name = src[first..last];
+        if name.len() > 0 && name[name.len() - 1] == 47 {
+            if !safe(name[..name.len() - 1]) { return Err(PATH); }
+            if length != 0 { return Err(ZIP); }
+            continue;
+        }
+        if !safe(name) { return Err(PATH); }
+        if local + 30 > src.len() || dword(src, local) != 0x04034b50 { return Err(ZIP); }
+        let start = local + 30 + word(src, local + 26) + word(src, local + 28);
+        if start + size > src.len() { return Err(ZIP); }
+        if length > out.limit { return Err(LIMIT); }
+        let raw = src[start..start + size];
+        out.bytes.clear();
+        if method == 0 {
+            if size != length { return Err(ZIP); }
+            try add(inout out.bytes, raw);
+        } else if method == 8 {
+            try inflate(raw, inout out);
+            if out.bytes.len() != length { return Err(ZIP); }
+        } else {
+            a.actual = method as u32;
+            return Err(METHOD);
+        }
+        let actual = crc32(out.bytes.as_slice());
+        if actual != expected {
+            a.expected = expected;
+            a.actual = actual;
+            return Err(CRC);
+        }
+        try a.record(FILE, name, out.bytes.as_slice());
+        out.limit -= length;
+    }
+    return Ok(());
+}

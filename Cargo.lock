@@ -72,28 +72,6 @@ name = "aluminos-block"
 version = "0.1.0"
 
 [[package]]
-name = "aluminos-browser-interaction"
-version = "0.1.0"
-dependencies = [
- "aluminos-interaction",
-]
-
-[[package]]
-name = "aluminos-browser-runtime"
-version = "0.1.0"
-dependencies = [
- "aluminos-executor",
-]
-
-[[package]]
-name = "aluminos-browser-services"
-version = "0.1.0"
-dependencies = [
- "aluminos-http",
- "aluminos-scene",
-]
-
-[[package]]
 name = "aluminos-desktop"
 version = "0.1.0"
 dependencies = [
@@ -174,9 +152,6 @@ dependencies = [
  "aluminos-acpi",
  "aluminos-audio",
  "aluminos-block",
- "aluminos-browser-interaction",
- "aluminos-browser-runtime",
- "aluminos-browser-services",
  "aluminos-desktop",
  "aluminos-display",
  "aluminos-executor",
@@ -210,8 +185,6 @@ dependencies = [
  "aluminos-usb",
  "aluminos-virtio",
  "aluminos-win64",
- "derpbird-core",
- "derpbird-webui",
  "hmac",
  "limine",
  "rustls",
@@ -756,18 +729,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
-name = "derpbird-core"
-version = "0.1.0"
-
-[[package]]
-name = "derpbird-webui"
-version = "0.1.0"
-dependencies = [
- "derpbird-core",
- "serde_json",
-]
 
 [[package]]
 name = "digest"

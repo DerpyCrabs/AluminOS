@@ -1,0 +1,251 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import std.alloc.str.{ StrBuf };
+import wire.{ RENDER_DEV, ENXIO, EFBIG, EOPNOTSUPP, EXT4_MAGIC, TMPFS_MAGIC, EAGAIN, ENOMEM, EINVAL, EOVERFLOW, EPERM, NONE, NONBLOCK, LfdStat, put, copy, dirent };
+
+pub const INPUT: u32 = 1;
+pub const OUTPUT: u32 = 2;
+pub const ERROR: u32 = 3;
+pub const READER: u32 = 4;
+pub const WRITER: u32 = 5;
+pub const PAIR: u32 = 6;
+pub const EVENT: u32 = 7;
+pub const TIMER: u32 = 8;
+pub const EPOLL: u32 = 9;
+pub const MEM: u32 = 10;
+pub const DMABUF: u32 = 11;
+pub const SYNC_FILE: u32 = 12;
+pub const NULLDEV: u32 = 13;
+pub const ZERO: u32 = 14;
+pub const RANDOM: u32 = 15;
+pub const EXTERNAL: u32 = 16;
+pub const REGULAR: u32 = 17;
+pub const DIR: u32 = 18;
+pub const VIRTUAL: u32 = 19;
+pub const MAXVAL: u64 = 18446744073709551614;
+pub const EDGE: u32 = 0x80000000;
+pub const ONCE: u32 = 0x40000000;
+pub const EVENTS: u32 = 0x201d;
+
+pub linear struct Endpoint {
+    pub peer: usize, ring: Vec[u8], head: usize, pub used: usize,
+}
+impl Endpoint {
+    pub fn new() -> Endpoint { return Endpoint { peer: NONE, ring: Vec::[u8].new(), head: 0, used: 0 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Endpoint { peer: _, ring, head: _, used: _ } = move self;
+        (move ring).dispose();
+    }
+    pub fn init(inout self, capacity: usize) -> i64 can(Alloc) {
+        try self.ring.reserve(capacity) else |e| return ENOMEM;
+        for i in 0usize..capacity { try self.ring.push(0) else |e| return ENOMEM; }
+        return 0;
+    }
+    pub fn space(self) -> usize { return self.ring.len() - self.used; }
+    pub fn read(inout self, out: MutSlice[u8]) -> i64 {
+        if self.used == 0 { return if self.peer == NONE { 0i64 } else { EAGAIN }; }
+        let n = min(out.len(), self.used);
+        let first = min(n, self.ring.len() - self.head);
+        copy(out, 0, self.ring.as_slice()[self.head..self.head + first]);
+        copy(out, first, self.ring.as_slice()[..n - first]);
+        self.head = (self.head + n) % self.ring.len(); self.used -= n;
+        return n as i64;
+    }
+    pub fn write(inout self, src: Slice[u8]) -> i64 {
+        let n = min(self.space(), src.len());
+        if n == 0 { return EAGAIN; }
+        let tail = (self.head + self.used) % self.ring.len();
+        let first = min(n, self.ring.len() - tail);
+        copy(self.ring.as_mut_slice(), tail, src[..first]);
+        copy(self.ring.as_mut_slice(), 0, src[first..n]);
+        self.used += n;
+        return n as i64;
+    }
+}
+
+pub linear struct MemFile { pub data: Vec[u8], pub seals: u32, writers: usize }
+impl MemFile {
+    pub fn new() -> MemFile { return MemFile { data: Vec::[u8].new(), seals: 0, writers: 0 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let MemFile { data, seals: _, writers: _ } = move self;
+        (move data).dispose();
+    }
+    pub fn pin_writer(inout self) { self.writers += 1; }
+    pub fn unpin_writer(inout self) { self.writers -= 1; }
+    pub fn fill(self, offset: usize, out: MutSlice[u8]) -> i64 {
+        let bytes = self.data.as_slice();
+        let start = min(offset, bytes.len());
+        let n = min(bytes.len() - start, out.len());
+        copy(out, 0, bytes[start..start + n]);
+        for j in n..out.len() { out[j] = 0; }
+        return n as i64;
+    }
+    pub fn seal(inout self, mask: u64) -> i64 {
+        if mask > 31 { return EINVAL; }
+        if (self.seals & 1) != 0 { return EPERM; }
+        if (mask & 8) != 0 && self.writers != 0 { return -16; }
+        self.seals |= mask as u32;
+        return 0;
+    }
+    pub fn resize(inout self, n: usize) -> i64 can(Alloc) {
+        let old = self.data.len();
+        if n > isize.MAX as usize { return EINVAL; }
+        if n < old {
+            if (self.seals & 2) != 0 { return EPERM; }
+            self.data.truncate(n);
+        } else if n > old {
+            if (self.seals & 4) != 0 { return EPERM; }
+            try self.data.reserve(n - old) else |e| return ENOMEM;
+            for i in old..n { try self.data.push(0) else |e| return ENOMEM; }
+        }
+        return 0;
+    }
+    pub fn allocate(inout self, mode: u32, offset: i64, len: i64) -> i64 can(Alloc) {
+        if offset < 0 || len <= 0 { return EINVAL; }
+        if offset > i64.MAX - len { return EFBIG; }
+        if mode != 0 && mode != 1 && mode != 3 { return EOPNOTSUPP; }
+        if (self.seals & 24) != 0 { return EPERM; }
+        let end = (offset + len) as usize;
+        let size = self.data.len();
+        if mode == 3 {
+            for i in (offset as usize)..min(size, end) { self.data.at[i] = 0; }
+        } else if end > size {
+            if mode == 0 { return self.resize(end); }
+            try self.data.reserve(end - size) else |e| return ENOMEM;
+        }
+        return 0;
+    }
+    pub fn write(inout self, pos: usize, src: Slice[u8]) -> i64 can(Alloc) {
+        if (self.seals & 24) != 0 { return EPERM; }
+        if pos > (isize.MAX as usize) - src.len() { return -27; }
+        if pos + src.len() > self.data.len() {
+            let rc = self.resize(pos + src.len());
+            if rc < 0 { return rc; }
+        }
+        copy(self.data.as_mut_slice(), pos, src);
+        return src.len() as i64;
+    }
+}
+
+pub linear struct Watch {
+    pub file: usize, pub fd: i32, mask: u32, data: u64, ready: u32, pending: u32, disabled: bool,
+}
+impl Watch {
+    pub fn new(file: usize, fd: i32, mask: u32, data: u64, ready: u32) -> Watch {
+        let active = ready & (mask | 24) & EVENTS;
+        return Watch { file: file, fd: fd, mask: mask, data: data, ready: active, pending: active, disabled: false };
+    }
+    pub fn dispose(own self) {
+        let Watch { file: _, fd: _, mask: _, data: _, ready: _, pending: _, disabled: _ } = move self;
+    }
+    pub fn update(inout self, bits: u32, wake: u32) {
+        let active = bits & (self.mask | 24) & EVENTS;
+        self.pending = (self.pending | (active & (~self.ready | wake))) & active;
+        self.ready = active;
+    }
+    pub fn active(self) -> bool {
+        return !self.disabled && self.ready != 0 && ((self.mask & EDGE) == 0 || self.pending != 0);
+    }
+    pub fn deliver(inout self, out: MutSlice[u8], pos: usize, stride: usize) {
+        put(out, pos, self.ready as u64, stride - 8);
+        put(out, pos + stride - 8, self.data, 8);
+        self.pending = 0; self.disabled = (self.mask & ONCE) != 0;
+    }
+}
+
+pub linear struct Description {
+    pub identity: i64, pub kind: u32, pub flags: u32, pub refs: usize, pub pos: usize, pub ready: u32,
+    pub fs: u64, pub lock_key: u64, pub lock_mode: u32,
+    pub value: u64, pub interval: u64, pub clock: i32, pub semaphore: bool,
+    pub pipe: Endpoint, pub mem: MemFile, pub watches: LinearVec[Watch],
+    pub dma_meta: [u64; 8], pub bytes: StrBuf, pub entries: Vec[usize], pub meta: LfdStat,
+}
+impl Description {
+    pub fn new(kind: u32, flags: u32) -> Description {
+        return Description { identity: 0, kind: kind, flags: flags, refs: 1, pos: 0, ready: 0, value: 0,
+            fs: if kind == MEM { TMPFS_MAGIC } else { EXT4_MAGIC }, lock_key: 0, lock_mode: 0,
+            interval: 0, clock: 0, semaphore: false, pipe: Endpoint.new(), mem: MemFile.new(),
+            watches: LinearVec::[Watch].new(), dma_meta: [0u64; 8], bytes: StrBuf.new(), entries: Vec::[usize].new(),
+            meta: LfdStat { ..default } };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Description { identity: _, kind: _, flags: _, refs: _, pos: _, ready: _, value: _, interval: _,
+            fs: _, lock_key: _, lock_mode: _, clock: _, semaphore: _, pipe, mem, watches, dma_meta: _, bytes, entries, meta: _ } = move self;
+        (move pipe).dispose(); (move mem).dispose(); (move watches).dispose();
+        (move bytes).dispose(); (move entries).dispose();
+    }
+    pub fn blocked(self) -> i64 {
+        // A blocking call needs a scheduler wait and retry.
+        return if (self.flags & NONBLOCK) != 0 { EAGAIN } else { -512i64 };
+    }
+    pub fn next_after(self, now: u64) -> u64 {
+        if self.value == 0 || self.value > now { return self.value; }
+        if self.interval == 0 { return 0; }
+        let step = self.interval - (now - self.value) % self.interval;
+        if step > u64.MAX - now { return 0; }
+        return now + step;
+    }
+    pub fn size(self) -> usize {
+        if self.kind == MEM { return self.mem.data.len(); }
+        if self.kind == REGULAR || self.kind == DMABUF { return max(0i64, self.meta.size) as usize; }
+        if self.kind == DIR { return 0; }
+        return self.bytes.len();
+    }
+    pub fn seek(inout self, delta: i64, whence: u32) -> i64 {
+        if self.kind < MEM || self.kind == EXTERNAL || self.kind == SYNC_FILE { return -29; }
+        if self.kind == DMABUF && whence > 2 { return EINVAL; }
+        if whence == 3 || whence == 4 {
+            let size = self.size() as i64;
+            if delta < 0 || delta >= size { return ENXIO; }
+            let next = if whence == 3 { delta } else { size };
+            self.pos = next as usize;
+            return next;
+        }
+        let base = match whence { 0 => 0i64, 1 => self.pos as i64, 2 => self.size() as i64, _ => return EINVAL };
+        if delta < -base { return EINVAL; }
+        let next = base + min(delta, i64.MAX - base);
+        self.pos = next as usize;
+        return next;
+    }
+    pub fn stat(self, fd: i32) -> LfdStat {
+        var st = LfdStat { ino: 100 + (fd as u64), ..default };
+        let k = self.kind;
+        if k <= ERROR { st.ino = 9 + (k as u64); }
+        else if k >= READER && k <= PAIR {
+            st.dev = 3; st.ino = 20 + (fd as u64); st.mode = 0x1180;
+        } else if k == MEM {
+            st.dev = 4; st.ino = 200 + (fd as u64); st.mode = 0x8180; st.size = self.size() as i64;
+        } else if k == DMABUF || k == SYNC_FILE {
+            st.ino = self.identity as u64; st.mode = 0x8180;
+            if k == DMABUF { st.dev = RENDER_DEV; st.size = self.meta.size; }
+        } else if k == VIRTUAL {
+            st.dev = 4; st.ino = 40; st.mode = 0x8124; st.size = self.size() as i64;
+        } else if k == DIR || k == REGULAR || k == EXTERNAL { return self.meta; }
+        else if k >= NULLDEV && k <= RANDOM { st.ino = 30; }
+        return st;
+    }
+    pub fn add_entry(inout self, ino: u64, ty: u8, name: Slice[u8]) -> i64 can(Alloc) {
+        if self.kind != DIR { return -20; }
+        let n = (name.len() + 27) & ~7usize;
+        if n > 65535 { return EOVERFLOW; }
+        try self.bytes.reserve(n) else |e| return ENOMEM;
+        let start = self.bytes.len();
+        try self.entries.push(start) else |e| return ENOMEM;
+        for i in 0usize..n { self.bytes.write_byte(0); }
+        let _ = dirent(self.bytes.as_mut_slice(), start, ino, self.entries.len() as u64, ty, name);
+        return 0;
+    }
+    pub fn dents(inout self, out: MutSlice[u8]) -> i64 {
+        if self.kind != DIR { return -20; }
+        var written = 0usize;
+        while self.pos < self.entries.len() {
+            let start = self.entries.at[self.pos];
+            let end = self.entries.get_or(self.pos + 1, self.bytes.len());
+            if end - start > out.len() - written {
+                if written == 0 { return EINVAL; }
+                break;
+            }
+            copy(out, written, self.bytes.as_slice()[start..end]); written += end - start; self.pos += 1;
+        }
+        return written as i64;
+    }
+}

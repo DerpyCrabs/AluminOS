@@ -1,0 +1,4 @@
+import memory.{ MemorySlot, HvRegion };
+
+// DL2001
+fn forge(r: HvRegion) -> MemorySlot { return MemorySlot { region: r }; }

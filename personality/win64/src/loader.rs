@@ -1,9 +1,11 @@
+use crate::derpl_ffi::pe_loader::{self as ffi, WpePublication, safe};
 use crate::pe::*;
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug)]
 pub struct LoadedImagePlan {
-    pub exports: Option<ExportDirectory>,
+    pub exports: Option<alloc::sync::Arc<ExportDirectory>>,
     pub is_dll: bool,
     pub imports_dlls: Vec<alloc::string::String>,
     pub image: Vec<u8>,
@@ -43,45 +45,20 @@ impl LoadedImagePlan {
         let len = pe.size_of_image as usize;
         load_base.checked_add(len as u64).ok_or(PeError::Bounds)?;
         let image = dest.get_mut(..len).ok_or(PeError::Bounds)?;
-        image.fill(0);
-        let headers = pe.size_of_headers as usize;
-        image
-            .get_mut(..headers)
-            .ok_or(PeError::Bounds)?
-            .copy_from_slice(slice(pe.bytes, 0, headers)?);
-        let mut protections = Vec::new();
-        for s in &pe.sections {
-            let at = s.virtual_address as usize;
-            let size = s.raw_size as usize;
-            let span = at..at + s.virtual_size.max(s.raw_size) as usize;
-            if span.end > len
-                || span.start < headers
-                || protections
-                    .iter()
-                    .any(|(r, _): &(Range<usize>, SectionAccess)| {
-                        r.start < span.end && span.start < r.end
-                    })
-            {
-                return Err(PeError::Invalid);
-            }
-            if size > 0 {
-                image[at..at + size].copy_from_slice(slice(pe.bytes, s.raw_offset as usize, size)?)
-            }
-            protections.push((span, s.access()))
-        }
-        if load_base != pe.image_base {
-            if pe.directories[5].size != 0 {
-                apply_relocations(
-                    image,
-                    pe.directories[5],
-                    load_base.wrapping_sub(pe.image_base) as i64,
-                )?;
-            } else if (pe.file_characteristics & 0x0001) != 0
-                || (pe.dll_characteristics & 0x0040) == 0
-            {
-                return Err(PeError::Unsupported);
-            }
-        }
+        let mut entry_va = 0;
+        let mut spans = alloc::vec![ffi::WpeRange::default(); pe.sections.len()];
+        check(ffi::wpe_map(
+            pe.bytes,
+            load_base,
+            image,
+            &mut spans,
+            &mut entry_va,
+        ))?;
+        let protections = spans
+            .into_iter()
+            .zip(&pe.sections)
+            .map(|(span, s)| (span.at..span.at + span.size, s.access()))
+            .collect();
         resolve_iat(image, pe.directories[1], resolve)?;
         let tls = if pe.directories[9].size == 0 {
             None
@@ -98,11 +75,7 @@ impl LoadedImagePlan {
             exports: pe.exports.clone(),
             is_dll: pe.is_dll,
             imports_dlls: pe.imported_dll_names(),
-            entry_va: if pe.is_dll && pe.entry_rva == 0 {
-                0
-            } else {
-                load_base + pe.entry_rva as u64
-            },
+            entry_va,
             tls,
             tls_template,
             pdata: pe.directories[3].range()?,
@@ -111,12 +84,28 @@ impl LoadedImagePlan {
     }
 }
 
-/// Process-local DLL lookup inside the shared virtual address space. A failed
-/// lookup or a recursive import in one loader must not poison another process.
-#[derive(Default)]
 pub struct ModuleIndex {
-    executables: alloc::collections::BTreeMap<u64, u64>,
-    names: alloc::collections::BTreeMap<u64, alloc::collections::BTreeMap<alloc::string::String, ModuleState>>,
+    id: u64,
+}
+
+impl Default for ModuleIndex {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            match ffi::wpe_create(id) {
+                0 => return Self { id },
+                183 => continue,
+                _ => panic!("Win64 loader allocation failed"),
+            }
+        }
+    }
+}
+
+impl Drop for ModuleIndex {
+    fn drop(&mut self) {
+        ffi::wpe_destroy(self.id);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,55 +117,80 @@ pub enum ModuleState {
 }
 
 impl ModuleIndex {
+    fn set(&mut self, pid: u64, name: &str, item: WpePublication) {
+        assert_eq!(ffi::wpe_publish(self.id, pid, name.as_bytes(), item), 0);
+    }
+
     pub fn publish_executable(&mut self, pid: u64, name: &str, base: u64) {
-        self.executables.insert(pid, base);
-        self.publish(pid, name, Some(base));
+        self.set(
+            pid,
+            name,
+            WpePublication {
+                base,
+                main: true,
+                ..Default::default()
+            },
+        );
     }
 
     pub fn executable(&self, pid: u64) -> Option<u64> {
-        self.executables.get(&pid).copied()
+        self.address(pid, "", 0)
     }
 
     pub fn begin(&mut self, pid: u64, name: &str) -> Option<ModuleState> {
-        let names = self.names.entry(pid).or_default();
-        if let Some(state) = names.get(name) {
-            return Some(*state);
+        let mut m = ffi::WpeModule::default();
+        if ffi::wpe_index_begin(self.id, pid, name.as_bytes(), &mut m) != 0 {
+            return Some(ModuleState::Missing);
         }
-        names.insert(name.into(), ModuleState::Loading);
-        None
+        match m.state {
+            0 => None,
+            1 => Some(ModuleState::Loading),
+            2 => Some(ModuleState::Attaching {
+                base: m.base,
+                teb: m.teb,
+            }),
+            3 => Some(ModuleState::Loaded(m.base)),
+            _ => Some(ModuleState::Missing),
+        }
     }
 
     pub fn publish(&mut self, pid: u64, name: &str, base: Option<u64>) {
-        let state = base.map_or(ModuleState::Missing, ModuleState::Loaded);
-        self.names.entry(pid).or_default().insert(name.into(), state);
+        self.set(
+            pid,
+            name,
+            WpePublication {
+                base: base.unwrap_or(0),
+                missing: base.is_none(),
+                ..Default::default()
+            },
+        );
     }
 
     pub fn attaching(&mut self, pid: u64, name: &str, base: u64, teb: u64) {
-        self.names.entry(pid).or_default().insert(name.into(), ModuleState::Attaching { base, teb });
+        self.set(
+            pid,
+            name,
+            WpePublication {
+                base,
+                teb,
+                attaching: true,
+                ..Default::default()
+            },
+        );
     }
 
-    /// A rejected process attach can be retried by a later LoadLibrary.
     pub fn fail(&mut self, pid: u64, name: &str) -> u32 {
-        let names = self.names.entry(pid).or_default();
-        if matches!(names.get(name), Some(ModuleState::Attaching { .. })) {
-            names.remove(name);
-            return 1114; // ERROR_DLL_INIT_FAILED
-        }
-        names.insert(name.into(), ModuleState::Missing);
-        126 // ERROR_MOD_NOT_FOUND
+        ffi::wpe_index_fail(self.id, pid, name.as_bytes())
     }
 
     pub fn address(&self, pid: u64, name: &str, caller: u64) -> Option<u64> {
-        match self.names.get(&pid)?.get(name)? {
-            ModuleState::Loaded(addr) => Some(*addr),
-            ModuleState::Attaching { base, teb } if *teb == caller => Some(*base),
-            _ => None,
-        }
+        let mut base = 0;
+        (safe::wpe_handle(self.id, pid, name.as_bytes(), 0, caller, 2, &mut base) == 0)
+            .then_some(base)
     }
 
     pub fn retire_pid(&mut self, pid: u64) {
-        self.executables.remove(&pid);
-        self.names.remove(&pid);
+        ffi::wpe_retire(self.id, pid);
     }
 }
 
@@ -212,7 +226,6 @@ fn dll_instances_recursive_loads_and_lookup_failures_are_process_local() {
     assert_eq!(index.address(3, "runtime.dll", 0), None);
 }
 
-
 #[test]
 fn unnamed_module_is_the_callers_executable() {
     let mut index = ModuleIndex::default();
@@ -224,6 +237,8 @@ fn unnamed_module_is_the_callers_executable() {
     assert_eq!(index.executable(11), Some(0x20000));
     assert_eq!(index.executable(12), index.address(12, "worker.exe", 0));
     assert_eq!(index.executable(13), None);
+    index.publish_executable(11, "other.exe", 0x50000);
+    assert_eq!(index.executable(11), Some(0x50000));
 }
 
 #[test]
@@ -236,4 +251,16 @@ fn rejected_attach_revokes_recursive_lookup_and_allows_retry() {
     assert_eq!(index.address(1, "reject.dll", 101), None);
     assert_eq!(index.begin(1, "reject.dll"), None);
     assert_eq!(index.fail(1, "reject.dll"), 126);
+}
+
+#[test]
+fn loader_drop_releases_instance_and_failed_publication_is_hidden() {
+    let mut index = ModuleIndex::default();
+    let id = index.id;
+    index.publish(3, "late.dll", Some(0x10000));
+    assert_eq!(index.fail(3, "late.dll"), 126);
+    assert_eq!(index.address(3, "late.dll", 0), None);
+    assert_eq!(index.begin(3, "late.dll"), Some(ModuleState::Missing));
+    drop(index);
+    assert_eq!(ffi::wpe_retire(id, 3), 4);
 }

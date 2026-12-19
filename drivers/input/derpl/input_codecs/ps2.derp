@@ -1,0 +1,247 @@
+import events.{ IcEvent, event, buttons, motion, RELATIVE, SCROLL, KEY };
+
+fn base(scan: u8) -> u16
+ensures(result <= 0x309) {
+    return match scan {
+        0x01 => 0x101u16, // Escape
+        0x02 => 0x031u16, // Us('1')
+        0x03 => 0x032u16, // Us('2')
+        0x04 => 0x033u16, // Us('3')
+        0x05 => 0x034u16, // Us('4')
+        0x06 => 0x035u16, // Us('5')
+        0x07 => 0x036u16, // Us('6')
+        0x08 => 0x037u16, // Us('7')
+        0x09 => 0x038u16, // Us('8')
+        0x0A => 0x039u16, // Us('9')
+        0x0B => 0x030u16, // Us('0')
+        0x0C => 0x02du16, // Us('-')
+        0x0D => 0x03du16, // Us('=')
+        0x0E => 0x102u16, // Backspace
+        0x0F => 0x103u16, // Tab
+        0x10 => 0x071u16, // Us('q')
+        0x11 => 0x077u16, // Us('w')
+        0x12 => 0x065u16, // Us('e')
+        0x13 => 0x072u16, // Us('r')
+        0x14 => 0x074u16, // Us('t')
+        0x15 => 0x079u16, // Us('y')
+        0x16 => 0x075u16, // Us('u')
+        0x17 => 0x069u16, // Us('i')
+        0x18 => 0x06fu16, // Us('o')
+        0x19 => 0x070u16, // Us('p')
+        0x1A => 0x05bu16, // Us('[')
+        0x1B => 0x05du16, // Us(']')
+        0x1C => 0x104u16, // Enter
+        0x1D => 0x107u16, // LeftControl
+        0x1E => 0x061u16, // Us('a')
+        0x1F => 0x073u16, // Us('s')
+        0x20 => 0x064u16, // Us('d')
+        0x21 => 0x066u16, // Us('f')
+        0x22 => 0x067u16, // Us('g')
+        0x23 => 0x068u16, // Us('h')
+        0x24 => 0x06au16, // Us('j')
+        0x25 => 0x06bu16, // Us('k')
+        0x26 => 0x06cu16, // Us('l')
+        0x27 => 0x03bu16, // Us(';')
+        0x28 => 0x027u16, // Us('\'')
+        0x29 => 0x060u16, // Us('`')
+        0x2A => 0x105u16, // LeftShift
+        0x2B => 0x05cu16, // Us('\\')
+        0x2C => 0x07au16, // Us('z')
+        0x2D => 0x078u16, // Us('x')
+        0x2E => 0x063u16, // Us('c')
+        0x2F => 0x076u16, // Us('v')
+        0x30 => 0x062u16, // Us('b')
+        0x31 => 0x06eu16, // Us('n')
+        0x32 => 0x06du16, // Us('m')
+        0x33 => 0x02cu16, // Us(',')
+        0x34 => 0x02eu16, // Us('.')
+        0x35 => 0x02fu16, // Us('/')
+        0x36 => 0x106u16, // RightShift
+        0x37 => 0x02au16, // Us('*')
+        0x38 => 0x109u16, // LeftAlt
+        0x39 => 0x020u16, // Us(' ')
+        0x3A => 0x10du16, // CapsLock
+        0x3B => 0x201u16, // Function(1)
+        0x3C => 0x202u16, // Function(2)
+        0x3D => 0x203u16, // Function(3)
+        0x3E => 0x204u16, // Function(4)
+        0x3F => 0x205u16, // Function(5)
+        0x40 => 0x206u16, // Function(6)
+        0x41 => 0x207u16, // Function(7)
+        0x42 => 0x208u16, // Function(8)
+        0x43 => 0x209u16, // Function(9)
+        0x44 => 0x20au16, // Function(10)
+        0x45 => 0x10eu16, // NumLock
+        0x46 => 0x10fu16, // ScrollLock
+        0x47 => 0x114u16, // Home
+        0x48 => 0x110u16, // Up
+        0x49 => 0x116u16, // PageUp
+        0x4A => 0x02du16, // Us('-')
+        0x4B => 0x112u16, // Left
+        0x4D => 0x113u16, // Right
+        0x4E => 0x02bu16, // Us('+')
+        0x4F => 0x115u16, // End
+        0x50 => 0x111u16, // Down
+        0x51 => 0x117u16, // PageDown
+        0x52 => 0x118u16, // Insert
+        0x53 => 0x119u16, // Delete
+        0x57 => 0x20bu16, // Function(11)
+        0x58 => 0x20cu16, // Function(12)
+        _ => 0u16,
+    };
+}
+
+fn e0(scan: u8) -> u16
+ensures(result <= 0x309) {
+    return match scan {
+        0x10 => 0x304u16, // Media(MediaKey::PreviousTrack)
+        0x19 => 0x303u16, // Media(MediaKey::NextTrack)
+        0x1C => 0x104u16, // Enter
+        0x1D => 0x108u16, // RightControl
+        0x20 => 0x302u16, // Media(MediaKey::Mute)
+        0x22 => 0x306u16, // Media(MediaKey::PlayPause)
+        0x24 => 0x307u16, // Media(MediaKey::Stop)
+        0x2E => 0x301u16, // Media(MediaKey::VolumeDown)
+        0x30 => 0x300u16, // Media(MediaKey::VolumeUp)
+        0x35 => 0x02fu16, // Us('/')
+        0x38 => 0x10au16, // RightAlt
+        0x47 => 0x114u16, // Home
+        0x48 => 0x110u16, // Up
+        0x49 => 0x116u16, // PageUp
+        0x4B => 0x112u16, // Left
+        0x4C => 0x309u16, // Media(MediaKey::BrightnessDown)
+        0x4D => 0x113u16, // Right
+        0x4F => 0x115u16, // End
+        0x50 => 0x111u16, // Down
+        0x51 => 0x117u16, // PageDown
+        0x52 => 0x118u16, // Insert
+        0x53 => 0x119u16, // Delete
+        0x54 => 0x308u16, // Media(MediaKey::BrightnessUp)
+        0x5B => 0x10bu16, // LeftMeta
+        0x5C => 0x10cu16, // RightMeta
+        0x5E => 0x11cu16, // Power
+        0x5F => 0x11du16, // Sleep
+        0x63 => 0x11eu16, // Wake
+        _ => 0u16,
+    };
+}
+
+// Set 2 make codes translated to physical Set 1 slots before held-key lookup.
+fn translate(b: u8, ext: bool) -> u8
+ensures(result < 128) {
+    if ext {
+        return match b {
+            0x11 => 0x38u8, 0x14 => 0x1du8, 0x15 => 0x10u8, 0x1f => 0x5bu8,
+            0x21 => 0x2eu8, 0x23 => 0x20u8, 0x27 => 0x5cu8, 0x32 => 0x30u8,
+            0x34 => 0x22u8, 0x37 => 0x5eu8, 0x3b => 0x24u8, 0x3f => 0x5fu8,
+            0x4a => 0x35u8, 0x4d => 0x19u8, 0x5a => 0x1cu8, 0x5e => 0x63u8,
+            0x69 => 0x4fu8, 0x6b => 0x4bu8, 0x6c => 0x47u8, 0x70 => 0x52u8,
+            0x71 => 0x53u8, 0x72 => 0x50u8, 0x74 => 0x4du8, 0x75 => 0x48u8,
+            0x7a => 0x51u8, 0x7d => 0x49u8, _ => 0u8,
+        };
+    }
+    if b == 0x83 { return 0x41; }
+    if b >= 128 { return 0; }
+    let table: [u8; 128] = [
+        0u8, 0x43, 0, 0x3f, 0x3d, 0x3b, 0x3c, 0x58, 0, 0x44, 0x42, 0x40, 0x3e, 0x0f, 0x29, 0,
+        0, 0x38, 0x2a, 0, 0x1d, 0x10, 0x02, 0, 0, 0, 0x2c, 0x1f, 0x1e, 0x11, 0x03, 0,
+        0, 0x2e, 0x2d, 0x20, 0x12, 0x05, 0x04, 0, 0, 0x39, 0x2f, 0x21, 0x14, 0x13, 0x06, 0,
+        0, 0x31, 0x30, 0x23, 0x22, 0x15, 0x07, 0, 0, 0, 0x32, 0x24, 0x16, 0x08, 0x09, 0,
+        0, 0x33, 0x25, 0x17, 0x18, 0x0b, 0x0a, 0, 0, 0x34, 0x35, 0x26, 0x27, 0x19, 0x0c, 0,
+        0, 0, 0x28, 0, 0x1a, 0x0d, 0, 0, 0x3a, 0x36, 0x1c, 0x1b, 0, 0x2b, 0, 0,
+        0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0x4f, 0, 0x4b, 0x47, 0, 0, 0,
+        0x52, 0x53, 0x50, 0x4c, 0x4d, 0x48, 0x01, 0x45, 0x57, 0x4e, 0x51, 0x4a, 0x37, 0x49, 0x46, 0,
+    ];
+    return table[b as usize];
+}
+
+@repr(C)
+pub struct IcKeyboard {
+    pub held: [u64; 4], pub extended: bool = false, pub release: bool = false, pub skip: u8 = 0,
+}
+
+pub linear struct Decoder { state: IcKeyboard }
+
+fn step(inout decoder: Decoder, set: u8, b: u8) -> IcEvent
+ensures(result.kind == 0 || (result.kind == KEY && result.code > 0 && result.value >= 0 && result.value <= 2)) {
+    let k = inout decoder.state;
+    let none = IcEvent { ..default };
+    if set != 1 && set != 2 { return none; }
+    // Responses precede prefix handling, including AA during an E0 sequence.
+    if b == 0 || b == 0xaa || b == 0xee || b == 0xfa || b == 0xfe || b == 0xff { return none; }
+    if k.skip != 0 { k.skip -= 1; return none; }
+    let ext = k.extended;
+    if !ext && b == 0xe0 { k.extended = true; return none; }
+    if !ext && b == 0xe1 {
+        k.skip = if set == 1 { 5u8 } else { 7u8 };
+        k.release = false;
+        return none;
+    }
+    if set == 2 && b == 0xf0 { k.release = true; return none; }
+    let up = if set == 1 { (b & 128) != 0 } else { k.release };
+    k.extended = false;
+    k.release = false;
+    let code = if set == 1 { b & 127 } else { translate(b, ext) };
+    let key = if ext { e0(code) } else { base(code) };
+    if key == 0 { return none; }
+    let slot = code | ((ext as u8) << 7);
+    let word = (slot >> 6) as usize;
+    let mask = 1u64 << (slot & 63);
+    let held = (k.held[word] & mask) != 0;
+    if up {
+        if !held { return none; }
+        k.held[word] &= ~mask;
+        return event(KEY, key, 1);
+    }
+    k.held[word] |= mask;
+    return event(KEY, key, if held { 2 } else { 0 });
+}
+
+pub fn feed(inout k: IcKeyboard, set: u8, b: u8) -> IcEvent can(LockLevel <= 2)
+ensures(result.kind <= 1) {
+    var decoder = Decoder { state: k };
+    let e = step(inout decoder, set, b);
+    let Decoder { state } = move decoder;
+    k = state;
+    return e;
+}
+
+@repr(C)
+pub struct IcMouse {
+    pub phase: u8 = 0, pub flags: u8 = 0, pub x: u8 = 0, pub y: u8 = 0, pub held: u8 = 0,
+}
+
+fn delta(b: u8, negative: bool) -> i32
+ensures(result >= -256 && result <= 255)
+ensures((result < 0) == negative) {
+    return (b as i32) - (if negative { 256 } else { 0 });
+}
+
+// Device ID 0 uses three bytes, 3 adds a signed wheel, 4 adds two side buttons.
+pub fn mouse(inout m: IcMouse, id: u8, b: u8, out: MutSlice[IcEvent]) -> usize
+ensures(result <= out.len())
+ensures((id != 0 && id != 3 && id != 4) || m.phase <= 3) {
+    if id != 0 && id != 3 && id != 4 { return 0; }
+    if m.phase == 0 {
+        if (b & 8) != 0 { m.flags = b; m.phase = 1; }
+        return 0;
+    }
+    if m.phase == 1 { m.x = b; m.phase = 2; return 0; }
+    if m.phase == 2 {
+        m.y = b;
+        if id != 0 { m.phase = 3; return 0; }
+    }
+    m.phase = 0;
+    var n = 0usize;
+    let f = m.flags;
+    var down = f & 7;
+    if id == 4 { down |= (b & 48) >> 1; }
+    buttons(out, inout n, m.held, down);
+    m.held = down;
+    // Consume a complete packet on overflow, retaining unaffected axes.
+    if (f & 64) == 0 { motion(out, inout n, RELATIVE, 0, delta(m.x, (f & 16) != 0)); }
+    if (f & 128) == 0 { motion(out, inout n, RELATIVE, 1, -delta(m.y, (f & 32) != 0)); }
+    if id == 3 { motion(out, inout n, SCROLL, 1, (b as i8) as i32); }
+    if id == 4 { motion(out, inout n, SCROLL, 1, (((b << 4) as i8) >> 4) as i32); }
+    return n;
+}

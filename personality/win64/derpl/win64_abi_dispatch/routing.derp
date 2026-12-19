@@ -1,0 +1,103 @@
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+import contracts.{ contract, starts };
+import libraries.{ alias, library_name, extended_builtin, system_builtin, KERNEL32, KERNELBASE, API_MS_WIN_CORE_PATH_L1_1_0, CFGMGR32, SETUPAPI, VULKAN_1, NTDLL };
+import search.{ resolve, library, core, extended, system, forward };
+
+fn has_suffix(s: Slice[u8], suffix: Slice[u8]) -> bool {
+    return s.len() >= suffix.len() && slice_eq_ascii_ci(s[s.len() - suffix.len()..], suffix);
+}
+fn stem(dll: Slice[u8], path: bool) -> Slice[u8] {
+    var first = 0usize;
+    if path {
+        for i in 0usize..dll.len() {
+            if dll[i] == '/' || dll[i] == 92 { first = i + 1; }
+        }
+    }
+    if first > dll.len() { return ""; }
+    let base = dll[first..];
+    if base.len() >= 4 && (has_suffix(base, ".dll") || (path && has_suffix(base, ".drv"))) {
+        return base[..base.len() - 4];
+    }
+    return base;
+}
+
+fn library_id(name: Slice[u8]) -> i32 { return resolve(library(), name, true); }
+
+pub fn canonical(dll: Slice[u8]) -> Slice[u8] {
+    let base = stem(dll, true);
+    let route = contract(base);
+    if route >= 0 { return library_name(route as usize); }
+    let host = alias(library_id(base));
+    if host >= 0 { return library_name(host as usize); }
+    return base;
+}
+
+pub fn host_id(dll: Slice[u8]) -> i32 {
+    let base = stem(dll, true);
+    let route = contract(base);
+    if route >= 0 { return route; }
+    let id = library_id(base);
+    let host = alias(id);
+    return if host >= 0 { host } else { id };
+}
+
+pub fn is_crt(dll: Slice[u8]) -> bool {
+    return slice_eq_ascii_ci(dll, "ucrtbase.dll") || slice_eq_ascii_ci(dll, "msvcrt.dll") ||
+    (starts(dll, "api-ms-win-crt-") && has_suffix(dll, ".dll"));
+}
+pub fn is_vk(dll: Slice[u8]) -> bool { return slice_eq_ascii_ci(dll, "vulkan-1.dll"); }
+pub fn is_extended(dll: Slice[u8]) -> bool { return extended_builtin(library_id(stem(dll, true))); }
+pub fn is_system(dll: Slice[u8]) -> bool { return system_builtin(library_id(stem(dll, false))); }
+
+// The core table accepts the full DLL spelling and has its own path contract.
+pub fn exact_core(dll: Slice[u8], name: Slice[u8]) -> i32 {
+    if dll.len() < 4 || !has_suffix(dll, ".dll") { return -1; }
+    let base = dll[..dll.len() - 4];
+    let id = library_id(base);
+    if id == KERNELBASE || id == API_MS_WIN_CORE_PATH_L1_1_0 {
+        let path = resolve(core(API_MS_WIN_CORE_PATH_L1_1_0), name, false);
+        if path >= 0 { return path; }
+    }
+    if id == KERNELBASE || starts(dll, "api-ms-win-core-") {
+        return resolve(core(KERNEL32), name, false);
+    }
+    return resolve(core(id), name, false);
+}
+
+fn kernel_name(name: Slice[u8]) -> Slice[u8] {
+    if slice_eq(name, "GetTempPath2W") { return "GetTempPathW"; }
+    if slice_eq(name, "GetFileInformationByHandleExW") { return "GetFileInformationByHandleEx"; }
+    if slice_eq(name, "SetFileInformationByHandleW") { return "SetFileInformationByHandle"; }
+    return name;
+}
+
+@repr(C)
+pub struct WabiApi { pub category: i32, pub id: i32 }
+
+// Categories follow the Api variant order. A miss sets both fields to -1.
+pub fn lookup(dll: Slice[u8], symbol: Slice[u8]) -> WabiApi {
+    let host = canonical(dll);
+    let id = library_id(host);
+    let name = if id == KERNEL32 { kernel_name(symbol) } else { symbol };
+    var found = exact_core(dll, name);
+    if found < 0 && id >= 0 && id != VULKAN_1 && slice_eq(host, library_name(id as usize)) {
+        found = resolve(core(id), name, false);
+    }
+    if found >= 0 { return WabiApi { category: 0, id: found }; }
+    found = resolve(extended(id), name, false);
+    if found < 0 && id == CFGMGR32 { found = resolve(extended(SETUPAPI), name, false); }
+    if found >= 0 { return WabiApi { category: 1, id: found }; }
+    found = resolve(system(id), name, false);
+    if found < 0 && id == CFGMGR32 { found = resolve(system(SETUPAPI), name, false); }
+    if found >= 0 { return WabiApi { category: 2, id: found }; }
+    return WabiApi { category: -1, id: -1 };
+}
+
+pub fn forwarded(dll: Slice[u8], name: Slice[u8]) -> Slice[u8] {
+    if host_id(dll) != NTDLL { return ""; }
+    return match resolve(forward(), name, false) {
+        0 => "ucrtbase.dll",
+        1 => "kernel32.dll",
+        _ => "",
+    };
+}

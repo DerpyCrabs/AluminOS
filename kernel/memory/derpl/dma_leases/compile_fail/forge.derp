@@ -1,0 +1,7 @@
+import leases.{ DmaMappingLease };
+
+// DL2001
+@max_stack(4096)
+fn forge(m: DmaMappingLease) -> DmaMappingLease {
+    return DmaMappingLease { owner: 1u64, tag: 1u64, direction: m.direction, phase: m.phase };
+}

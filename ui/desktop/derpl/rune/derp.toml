@@ -1,0 +1,13 @@
+[package]
+name = "rune"
+version = "0.2.0"
+entry = "rune.derp"
+test = "rune_tests.derp"
+
+[dependencies]
+input = { path = "../rune_deps/input" }
+image = { path = "../rune_deps/image" }
+unicode = { path = "../rune_deps/unicode" }
+
+[build]
+libs = ["harfbuzz", "freetype", "m"]

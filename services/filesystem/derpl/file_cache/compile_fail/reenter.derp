@@ -1,0 +1,8 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ fc_epoch };
+import types.{ Key };
+static PEER: OrderedMutex[usize, 1] = OrderedMutex::[usize, 1].new(1usize);
+// DL4005
+fn reenter() -> u64 can(LockLevel <= 1) {
+    return PEER.with::[u64](|inout id| { return fc_epoch(trust(RawPtr) { id as *mut u8 }, Key { ..default }); });
+}

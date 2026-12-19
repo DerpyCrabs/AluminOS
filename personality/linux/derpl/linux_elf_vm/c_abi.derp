@@ -1,0 +1,205 @@
+import std.alloc.vec.{ LinearVec };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+import uapi.{ ESRCH, ENOMEM, EEXIST, ENOENT, LinuxStat, LinuxStatx, LinuxUtsname };
+import vm.{ Space, LevmArea, LevmBounds };
+import abi.{ LevmMeta, LevmOpen, LevmQuestion, errno, stat, statx, options, uname, dirent, question, answer };
+import path.{ LevmVirtual, LevmLink, LevmImages, resolve, rewrite, classify, images };
+import stack.{ LevmStack, StackBuilder };
+import buffers.{ LevmBytes, LevmBuffer };
+import elf.{ LoadPlan, LevmImage, LevmSegment, LevmRuntime, LevmSections, LevmSymbols, relocate, sections, symbols, lookup };
+
+// Interpreter offsets reference the input prefix. A short array still receives the image summary.
+@export("C")
+pub fn levm_elf(prefix: LevmBytes, file_len: u64, check_tls: bool, inout img: LevmImage, dst: *mut LevmSegment, capacity: usize) -> i64 can(Alloc) {
+    let b = try prefix.bytes() else |e| return e;
+    let plan = try LoadPlan.parse(b, file_len, check_tls) else |e| return e;
+    return (move plan).finish(inout img, dst, capacity);
+}
+@export("C")
+pub fn levm_relocate(img: LevmImage, base: u64) -> LevmRuntime { return relocate(img, base); }
+@export("C")
+pub fn levm_sections(prefix: LevmBytes, inout out: LevmSections) -> bool {
+    let b = try prefix.bytes() else |e| return false;
+    out = match sections(b) { Some(v) => v, None => return false };
+    return true;
+}
+@export("C")
+pub fn levm_symbols(table: LevmBytes, h: LevmSections, inout out: LevmSymbols) -> bool {
+    let b = try table.bytes() else |e| return false;
+    out = match symbols(b, h) { Some(v) => v, None => return false };
+    return true;
+}
+@export("C")
+pub fn levm_lookup(sym: LevmBytes, names: LevmBytes, stride: usize, key: LevmBytes) -> u64 {
+    return lookup(try sym.bytes() else |e| return 0, try names.bytes() else |e| return 0, stride, try key.bytes() else |e| return 0);
+}
+@export("C")
+pub fn levm_stack(spec: LevmStack, inout out: LevmBuffer, inout initial_sp: u64) -> i64 {
+    let builder = try StackBuilder.measure(spec) else |e| return e;
+    try (move builder).write(inout out, inout initial_sp) else |e| return e;
+    return 0;
+}
+@export("C")
+pub fn levm_resolve(base: LevmBytes, raw: LevmBytes, links: *LevmLink, count: usize, follow: bool, inout out: LevmBuffer) -> i64 can(Alloc) {
+    out.len = 0;
+    try resolve(base, raw, links, count, follow, inout out) else |e| return e;
+    return 0;
+}
+@export("C")
+pub fn levm_rewrite(path: LevmBytes, overlay: bool, inout out: LevmBuffer) -> i64 {
+    out.len = 0;
+    let s = try path.text() else |e| return e;
+    try rewrite(s, overlay, inout out) else |e| return e;
+    return 0;
+}
+@export("C")
+pub fn levm_classify(path: LevmBytes) -> LevmVirtual {
+    let s = try path.text() else |e| return LevmVirtual { kind: 0, value: 0 };
+    return classify(s);
+}
+@export("C")
+pub fn levm_image_paths(args: LevmBytes, inout out: LevmImages) -> bool {
+    let s = try args.bytes() else |e| return false;
+    out = match images(s) { Some(v) => v, None => return false };
+    return true;
+}
+@export("C")
+pub fn levm_errno(code: u32) -> i64 { return errno(code); }
+@export("C")
+pub fn levm_open(flags: u32, mode: u32, mask: u32) -> LevmOpen { return options(flags, mode, mask); }
+@export("C")
+pub fn levm_stat(meta: LevmMeta, inout out: LinuxStat) { out = stat(meta); }
+@export("C")
+pub fn levm_statx(st: LinuxStat, inout out: LinuxStatx) { out = statx(st); }
+@export("C")
+pub fn levm_uname(inout out: LinuxUtsname) { out = uname(); }
+@export("C")
+pub fn levm_dirent(ino: u64, off: i64, ty: u8, name: LevmBytes, inout out: LevmBuffer) -> i64 {
+    let s = try name.bytes() else |e| return e;
+    try dirent(inout out, ino, off, ty, s) else |e| return e;
+    return 0;
+}
+@export("C")
+pub fn levm_dns_query(packet: LevmBytes, inout q: LevmQuestion, inout out: LevmBuffer) -> i64 {
+    let s = try packet.bytes() else |e| return e;
+    q = try question(s, inout out) else |e| return e;
+    return 0;
+}
+@export("C")
+pub fn levm_dns_response(query: LevmBytes, end: usize, ty: u16, ips: LevmBytes, nx: bool, inout out: LevmBuffer) -> i64 {
+    let s = try query.bytes() else |e| return e;
+    let a = try ips.bytes() else |e| return e;
+    try answer(s, end, ty, a, nx, inout out) else |e| return e;
+    return 0;
+}
+
+// The mutex protects both the arena lifetime and each complete edit. No caller
+// receives a pointer into the arena. Destroying the last process frees it.
+static POOL: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+
+fn release(inout addr: usize) can(Alloc) {
+    if addr == 0 { return; }
+    let p = trust(RawPtr) { addr as *mut LinearVec[Space] };
+    let pool = trust(RawPtr) { move *p };
+    addr = 0;
+    free_typed::[LinearVec[Space]](p);
+    (move pool).dispose();
+}
+@export("C")
+pub fn levm_reset() can(Alloc, LockLevel <= 1) {
+    let addr = POOL.with::[usize](|inout slot| { let old = slot; slot = 0; return old; });
+    var old = addr;
+    release(inout old);
+}
+@export("C")
+pub fn levm_create(pid: u64, bounds: LevmBounds) -> i64 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[i64](|inout addr| {
+            let space = try Space.new(pid, bounds) else |e| return e;
+            if addr == 0 {
+                let p = alloc_typed::[LinearVec[Space]](1);
+                if ptr_is_null(p as *mut u8) { (move space).dispose(); return ENOMEM; }
+                trust(RawPtr) { *p = LinearVec::[Space].new(); }
+                addr = p as usize;
+            }
+            let p = trust(RawPtr) { addr as *mut LinearVec[Space] };
+            trust(RawPtr) {
+                for i in 0usize..(*p).len() {
+                    if (*p).at[i].pid == pid { (move space).dispose(); return EEXIST; }
+                }
+                try (*p).push_or_dispose(move space) else |e| {
+                    if (*p).is_empty() { release(inout addr); }
+                    return ENOMEM;
+                };
+            }
+            return 0;
+        });
+}
+@export("C")
+pub fn levm_destroy(pid: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[i64](|inout addr| {
+            if addr == 0 { return ESRCH; }
+            let p = trust(RawPtr) { addr as *mut LinearVec[Space] };
+            trust(RawPtr) {
+                for i in 0usize..(*p).len() {
+                    if (*p).at[i].pid != pid { continue; }
+                    if let Some(space) = (*p).swap_remove(i) { (move space).dispose(); }
+                    if (*p).is_empty() { release(inout addr); }
+                    return 0;
+                }
+            }
+            return ESRCH;
+        });
+}
+fn locked(pid: u64, body: inout scoped fn(inout Space) -> Result[u64, i64] can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[i64](|inout addr| {
+            if addr == 0 { return ESRCH; }
+            let p = trust(RawPtr) { addr as *mut LinearVec[Space] };
+            trust(RawPtr) {
+                for i in 0usize..(*p).len() {
+                    if (*p).at[i].pid == pid {
+                        return match body(inout (*p).at[i]) { Ok(v) => v as i64, Err(e) => e };
+                    }
+                }
+            }
+            return ESRCH;
+        });
+}
+@export("C")
+pub fn levm_mmap(pid: u64, hint: u64, len: u64, prot: u32, flags: u32, file: u64, offset: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| { return s.mmap(hint, len, prot, flags, file, offset); });
+}
+@export("C")
+pub fn levm_munmap(pid: u64, addr: u64, len: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| { return s.unmap(addr, len); });
+}
+@export("C")
+pub fn levm_mprotect(pid: u64, addr: u64, len: u64, prot: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| { return s.protect(addr, len, prot); });
+}
+@export("C")
+pub fn levm_mremap(pid: u64, addr: u64, old: u64, size: u64, flags: u32, dest: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| { return s.remap(addr, old, size, flags, dest); });
+}
+@export("C")
+pub fn levm_brk(pid: u64, addr: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| { return Ok(s.brk(addr)); });
+}
+@export("C")
+pub fn levm_count(pid: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| { return Ok(s.count() as u64); });
+}
+@export("C")
+pub fn levm_area(pid: u64, index: usize, inout out: LevmArea) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| {
+            out = match s.at(index) { Some(a) => a, None => return Err(ENOENT) };
+            return Ok(0);
+        });
+}
+@export("C")
+pub fn levm_find(pid: u64, addr: u64, inout out: LevmArea) -> i64 can(Alloc, LockLevel <= 1) {
+    return locked(pid, |inout s| {
+            out = match s.find(addr) { Some(a) => a, None => return Err(ENOENT) };
+            return Ok(0);
+        });
+}

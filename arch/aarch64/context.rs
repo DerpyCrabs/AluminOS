@@ -6,7 +6,9 @@ pub struct Context {
     pub fp: [u64; 8],         // ABI-preserved low halves of v8..v15
     pub fpcr: u64,
     pub fpsr: u64,
+    pub tpidr_el0: u64,
 }
+const _: () = assert!(core::mem::offset_of!(Context, tpidr_el0) == 192);
 impl Context {
     /// # Safety
     /// Stack and TLS are exclusively owned and retained through final switch.
@@ -51,6 +53,8 @@ aluminos_context_switch_arm:
     mrs x2, fpcr
     mrs x3, fpsr
     stp x2, x3, [x0, #176]
+    mrs x2, tpidr_el0
+    str x2, [x0, #192]
     ldp x19, x20, [x1, #0]
     ldp x21, x22, [x1, #16]
     ldp x23, x24, [x1, #32]
@@ -67,6 +71,9 @@ aluminos_context_switch_arm:
     ldp x2, x3, [x1, #176]
     msr fpcr, x2
     msr fpsr, x3
+    ldr x2, [x1, #192]
+    msr tpidr_el0, x2
+    isb
     ret
 .size aluminos_context_switch_arm, .-aluminos_context_switch_arm
 .global aluminos_thread_start_arm

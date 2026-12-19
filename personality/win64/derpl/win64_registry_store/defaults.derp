@@ -1,0 +1,154 @@
+import std.alloc.str.{ StrBuf };
+import tree.{ Store, NIL, TIME, ALL, HKCU, HKLM, HKCR };
+import paths.{ walk };
+import values.{ set };
+import codec.{ put32 };
+
+fn key(inout s: Store, h: u64, path: Slice[u8]) -> Result[usize, u32] can(Alloc) {
+    return Ok((try walk(inout s, 1, h, path, "", TIME, true, ALL)).node);
+}
+fn seed(inout s: Store, i: usize, name: Slice[u8], kind: u32, data: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    if s.nodes.at[i].find(name) != NIL { return Ok(()); }
+    return set(inout s, i, name, kind, data, false, TIME);
+}
+fn number(inout s: Store, i: usize, name: Slice[u8], n: u32) -> Result[(), u32] can(Alloc) {
+    var buf = StrBuf.new();
+    defer (move buf).dispose();
+    put32(inout buf, n);
+    ensure(!buf.failed(), 8u32);
+    return seed(inout s, i, name, 4, buf.as_slice());
+}
+pub fn dns(inout s: Store, server: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    let i = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters");
+    try seed(inout s, i, "NameServer", 1, server);
+    try seed(inout s, i, "DhcpNameServer", 1, server);
+    try seed(inout s, i, "Domain", 1, "");
+    try seed(inout s, i, "SearchList", 1, "");
+    try seed(inout s, i, "DataBasePath", 1, "C:\\Windows\\System32\\drivers\\etc");
+    let _ = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces");
+    let _ = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters");
+    let _ = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters");
+    let _ = try key(inout s, HKLM, "SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient");
+    return Ok(());
+}
+fn software_key(inout s: Store, view: u32, path: Slice[u8]) -> Result[usize, u32] can(Alloc) {
+    return Ok((try walk(inout s, 1, HKLM, path, "", TIME, true, ALL | view)).node);
+}
+fn software(inout s: Store, view: u32) -> Result[(), u32] can(Alloc) {
+    let cv = try software_key(inout s, view, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    try seed(inout s, cv, "ProductName", 1, "Windows 10 Pro");
+    try seed(inout s, cv, "CurrentVersion", 1, "6.3");
+    try number(inout s, cv, "CurrentMajorVersionNumber", 10);
+    try number(inout s, cv, "CurrentMinorVersionNumber", 0);
+    try seed(inout s, cv, "CurrentBuild", 1, "19045");
+    try seed(inout s, cv, "CurrentBuildNumber", 1, "19045");
+    try seed(inout s, cv, "ReleaseId", 1, "2009");
+    try seed(inout s, cv, "DisplayVersion", 1, "22H2");
+    try seed(inout s, cv, "EditionID", 1, "Professional");
+    try seed(inout s, cv, "SystemRoot", 1, "C:\\Windows");
+    try seed(inout s, cv, "PathName", 1, "C:\\Windows");
+    try seed(inout s, cv, "InstallationType", 1, "Client");
+    try seed(inout s, cv, "RegisteredOwner", 1, "AluminOS");
+    try number(inout s, cv, "UBR", 4529);
+    let dx = try software_key(inout s, view, "SOFTWARE\\Microsoft\\DirectX");
+    try seed(inout s, dx, "Version", 1, "4.09.00.0904");
+    let version: [u8; 8] = [0, 0, 0, 9, 0, 0, 0, 0];
+    try seed(inout s, dx, "InstalledVersion", 3, version[..]);
+    let vk = try software_key(inout s, view, "SOFTWARE\\Khronos\\Vulkan\\Drivers");
+    try number(inout s, vk, "C:\\Windows\\System32\\aluminos_icd.json", 0);
+    return Ok(());
+}
+pub fn windows10(inout s: Store) -> Result[(), u32] can(Alloc) {
+    try software(inout s, 0);
+    if s.split { try software(inout s, 0x200); }
+    let cpu = try key(inout s, HKLM, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+    try seed(inout s, cpu, "ProcessorNameString", 1, "Intel(R) Core(TM) Ultra Processor");
+    try seed(inout s, cpu, "VendorIdentifier", 1, "GenuineIntel");
+    try number(inout s, cpu, "~MHz", 3600);
+    try seed(inout s, cpu, "Identifier", 1, "Intel64 Family 6 Model 170 Stepping 4");
+    let env = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
+    try seed(inout s, env, "TEMP", 2, "C:\\Windows\\Temp");
+    try seed(inout s, env, "TMP", 2, "C:\\Windows\\Temp");
+    try seed(inout s, env, "PATH", 2, "C:\\Windows\\system32;C:\\Windows;C:\\Windows\\System32\\Wbem");
+    try seed(inout s, env, "ComSpec", 2, "C:\\Windows\\system32\\cmd.exe");
+    try seed(inout s, env, "OS", 1, "Windows_NT");
+    try seed(inout s, env, "PATHEXT", 1, ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
+    try seed(inout s, env, "SystemRoot", 1, "C:\\Windows");
+    try seed(inout s, env, "windir", 2, "C:\\Windows");
+    let user = try key(inout s, HKCU, "Environment");
+    try seed(inout s, user, "TEMP", 2, "C:\\Users\\AluminOS\\AppData\\Local\\Temp");
+    try seed(inout s, user, "TMP", 2, "C:\\Users\\AluminOS\\AppData\\Local\\Temp");
+    try seed(inout s, user, "PATH", 2, "C:\\Users\\AluminOS\\AppData\\Local\\Microsoft\\WindowsApps");
+    for kind in 1u32..3u32 {
+        let path: Slice[u8] = if kind == 1 { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders" } else { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders" };
+        let shell = try key(inout s, HKCU, path);
+        try seed(inout s, shell, "Personal", kind, "C:\\Users\\AluminOS\\Documents");
+        try seed(inout s, shell, "AppData", kind, "C:\\Users\\AluminOS\\AppData\\Roaming");
+        try seed(inout s, shell, "Local AppData", kind, "C:\\Users\\AluminOS\\AppData\\Local");
+        try seed(inout s, shell, "Desktop", kind, "C:\\Users\\AluminOS\\Desktop");
+    }
+    return Ok(());
+}
+
+fn com(inout s: Store, root: u64, prefix: Slice[u8], id: Slice[u8], name: Slice[u8], dll: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    path.append(prefix);
+    path.append("CLSID\\");
+    path.append(id);
+    ensure(!path.failed(), 8u32);
+    let cls = try key(inout s, root, path.as_slice());
+    try seed(inout s, cls, "", 1, name);
+    path.append("\\InprocServer32");
+    ensure(!path.failed(), 8u32);
+    let server = try key(inout s, root, path.as_slice());
+    try seed(inout s, server, "", 1, dll);
+    try seed(inout s, server, "ThreadingModel", 1, "Both");
+    return Ok(());
+}
+fn applications(inout s: Store, view: u32) -> Result[(), u32] can(Alloc) {
+    let fonts = try software_key(inout s, view, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts");
+    try seed(inout s, fonts, "Arial (TrueType)", 1, "C:\\res\\fonts\\LiberationSans-Regular.ttf");
+    try seed(inout s, fonts, "Segoe UI (TrueType)", 1, "C:\\res\\fonts\\LiberationSans-Regular.ttf");
+    try seed(inout s, fonts, "Times New Roman (TrueType)", 1, "C:\\res\\fonts\\LiberationSerif-Regular.ttf");
+    try seed(inout s, fonts, "Courier New (TrueType)", 1, "C:\\res\\fonts\\LiberationMono-Regular.ttf");
+    let sw = try software_key(inout s, view, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion");
+    try seed(inout s, sw, "ProgramFilesDir", 1, if view == 0x200 { "C:\\Program Files (x86)" } else { "C:\\Program Files" });
+    try seed(inout s, sw, "ProgramFilesDir (x86)", 1, "C:\\Program Files (x86)");
+    try seed(inout s, sw, "CommonFilesDir", 1, "C:\\Program Files\\Common Files");
+    return Ok(());
+}
+pub fn system(inout s: Store) -> Result[(), u32] can(Alloc) {
+    try applications(inout s, 0);
+    if s.split { try applications(inout s, 0x200); }
+    let cp = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage");
+    try seed(inout s, cp, "ACP", 1, "1252");
+    try seed(inout s, cp, "OEMCP", 1, "437");
+    try seed(inout s, cp, "1252", 1, "c_1252.nls");
+    let lang = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Control\\Nls\\Language");
+    try seed(inout s, lang, "Default", 1, "0409");
+    try seed(inout s, lang, "InstallLanguage", 1, "0409");
+    let locale = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale");
+    try seed(inout s, locale, "", 1, "00000409");
+    let intl = try key(inout s, HKCU, "Control Panel\\International");
+    try seed(inout s, intl, "Locale", 1, "00000409");
+    try seed(inout s, intl, "LocaleName", 1, "en-US");
+    try seed(inout s, intl, "sLanguage", 1, "ENU");
+    let dxvk = try key(inout s, HKCU, "Software\\DXVK");
+    try seed(inout s, dxvk, "DXVK_LOG_LEVEL", 1, "error");
+    try number(inout s, dxvk, "DXVK_STATE_CACHE", 0);
+    let video = try key(inout s, HKLM, "HARDWARE\\DEVICEMAP\\VIDEO");
+    try seed(inout s, video, "\\Device\\Video0", 1, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000001}\\0000");
+    let gpu = try key(inout s, HKLM, "SYSTEM\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000001}\\0000");
+    try seed(inout s, gpu, "HardwareInformation.AdapterString", 1, "AluminOS Vulkan Adapter");
+    try seed(inout s, gpu, "DriverDesc", 1, "AluminOS Vulkan Adapter");
+    try seed(inout s, gpu, "VulkanDriverName", 1, "C:\\Windows\\System32\\aluminos_icd.json");
+    for i in 0usize..4usize {
+        let h = if i < 2 { HKCR } else { HKLM };
+        let prefix: Slice[u8] = if i == 0 { "" } else if i == 1 { "Wow6432Node\\" } else if i == 2 { "SOFTWARE\\Classes\\" } else { "SOFTWARE\\Classes\\Wow6432Node\\" };
+        try com(inout s, h, prefix, "{4590F811-1D3A-11D0-891F-00AA004B2E24}", "WbemLocator", "C:\\Windows\\System32\\wbem\\wbemprox.dll");
+        try com(inout s, h, prefix, "{BCDE0395-E52F-467C-8E3D-C4579291692E}", "MMDeviceEnumerator", "C:\\Windows\\System32\\MMDevAPI.dll");
+    }
+    return Ok(());
+}
+

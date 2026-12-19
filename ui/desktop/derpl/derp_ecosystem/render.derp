@@ -1,0 +1,160 @@
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ replace };
+import std.core.time.{ Instant };
+import std.core.math.{ round_f64, ceil_f64 };
+import rune.{ Surface, Frame, UiError, Event };
+import rune.scene.{ Size, PlatformEvent };
+import model.{ Model, Hit, EcoRegion, EcoOutputInfo, TOGGLE_MENU, NO_REGION, px, scale, MENU_LAUNCHER, MENU_AUDIO, MENU_CLOCK, MENU_CLIPBOARD, MENU_KEYBOARD, MENU_TASK, MENU_AUDIO_OSD, MENU_TOAST };
+import shell.panel.view.{ panel };
+import shell.overlay.{ layout_tabs, caption };
+import shell.service_menu.draw.{ draw };
+import ui.motion.{ Interaction };
+import ui.theme.{ BG };
+import wallpaper.{ Wallpaper, blit };
+
+pub linear struct Canvas {
+    pub bytes: Vec[u8], pub w: u32 = 0, pub h: u32 = 0, pub regions: Vec[EcoRegion], pub hits: Vec[Hit], pub failed: bool = true,
+}
+impl Canvas {
+    pub fn new() -> Canvas { return Canvas { bytes: Vec::[u8].new(), regions: Vec::[EcoRegion].new(), hits: Vec::[Hit].new(), ..default }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Canvas { bytes, w: _, h: _, regions, hits, failed: _ } = move self;
+        (move bytes).dispose(); (move regions).dispose(); (move hits).dispose();
+    }
+    pub fn start(inout self, w: u32, h: u32, desktop: bool) -> Result[(), UiError] can(Alloc) {
+        self.failed = true;
+        self.regions.clear();
+        ensure(w > 0 && h > 0 && w <= 32768 && h <= 32768 && w * h <= 67108864, UiError.Invalid);
+        if w != self.w || h != self.h {
+            let buf = try Vec::[u8].filled((w * h * 4u32) as usize, 0u8) else |e| return Err(UiError.Native);
+            (replace(inout self.bytes, move buf)).dispose();
+            self.w = w; self.h = h;
+        }
+        if desktop {
+            let dst = self.bytes.as_mut_slice();
+            for i in 0usize..(dst.len() / 4usize) {
+                let k = i * 4usize;
+                dst[k] = ((BG >> 8u32) & 255u32) as u8; dst[k + 1usize] = ((BG >> 16u32) & 255u32) as u8; dst[k + 2usize] = (BG >> 24u32) as u8; dst[k + 3usize] = 255;
+            }
+        }
+        return Ok(());
+    }
+    pub fn hit(self, view: u64, x: i32, y: i32) -> Option[Hit] {
+        var pos = self.hits.len();
+        while pos > 0 {
+            pos -= 1usize;
+            let h = self.hits.as_slice()[pos];
+            let b = h.box;
+            if view == h.view && x >= b.x && y >= b.y && x < b.x + b.width as i32 && y < b.y + b.height as i32 { return Some(h); }
+        }
+        return None;
+    }
+}
+
+pub fn dispatch(inout m: Model, f: Frame, e: Event) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    match e { Event.Start => {}, _ => return Ok(()) }
+    m.bindings.clear();
+    m.interaction = Interaction.new();
+    m.scroll = None;
+    m.content = None;
+    if m.view == 2 { return panel(inout m, f); }
+    if m.owner != 0 { return caption(inout m, f); }
+    return draw(f, inout m);
+}
+fn update(inout pane: Surface[Model], inout m: Model) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    pane.reset_tree();
+    let size = Size { width: m.width, height: m.height };
+    let ev = [PlatformEvent.Resize(size, m.scale), PlatformEvent.RedrawRequested];
+    ensure(try pane.update(inout m, ev[..], "", Instant.at_ns(0)), UiError.Tree);
+    return Ok(());
+}
+fn edge(v: f32, s: f32) -> i32 { return round_f64((v * s) as f64) as i32; }
+fn min(a: i32, b: i32) -> i32 { return if a < b { a } else { b }; }
+fn max(a: i32, b: i32) -> i32 { return if a > b { a } else { b }; }
+fn collect(pane: Surface[Model], m: Model, inout dst: Canvas, area: EcoRegion) -> Result[(), UiError] can(Alloc) {
+    if area.target != NO_REGION { try dst.regions.push(area) else |e| return Err(UiError.Native); }
+    let s = m.scale;
+    for b in m.bindings.as_slice() {
+        let r = pane.target_bounds(b.target) ?? continue;
+        var left = max(0, edge(r.x, s));
+        var top = max(0, edge(r.y, s));
+        var right = min(area.width as i32, edge(r.x + r.width, s));
+        var bottom = min(area.height as i32, edge(r.y + r.height, s));
+        if let Some(t) = b.clip {
+            let clip = pane.target_bounds(t) ?? continue;
+            left = max(left, edge(clip.x, s)); top = max(top, edge(clip.y, s));
+            right = min(right, edge(clip.x + clip.width, s)); bottom = min(bottom, edge(clip.y + clip.height, s));
+        }
+        if left >= right || top >= bottom { continue; }
+        let box = EcoRegion { x: area.x + left, y: area.y + top, width: (right - left) as u32, height: (bottom - top) as u32, target: b.region };
+        if b.region != NO_REGION { try dst.regions.push(box) else |e| return Err(UiError.Native); }
+        var binding = b;
+        if binding.action.kind == TOGGLE_MENU {
+            binding.action.arg2 = box.x as u32; binding.action.arg3 = box.y as u32;
+        }
+        try dst.hits.push(Hit { view: m.view, owner: m.owner, box: box, binding: binding, logical: r, scale: s }) else |e| return Err(UiError.Native);
+    }
+    return Ok(());
+}
+pub fn paint(inout pane: Surface[Model], inout m: Model, inout dst: Canvas, area: EcoRegion, view: u64, owner: u64) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    m.scale = scale(m.status.ui_scale_pct);
+    m.width = area.width as f32 / m.scale;
+    m.height = if area.target == NO_REGION { area.height as f32 / m.scale } else { 32.0 };
+    m.owner = owner; m.view = view;
+    m.hot = None;
+    if m.input.view == view {
+        if let Some(h) = m.input.hover {
+            if h.box.x >= area.x && h.box.x < area.x + area.width as i32 { m.hot = Some(h.binding.target); }
+        }
+    }
+    if owner != 0 { try layout_tabs(inout pane, inout m); }
+    m.task_width = 164.0;
+    try update(inout pane, inout m);
+    if view == 2 && m.tasks > 0 {
+        if let Some(scroll) = m.task_scroll {
+            if let Some(r) = pane.target_bounds(scroll) {
+                let ideal = (r.width + 3.0) / m.tasks as f32 - 3.0;
+                if ideal < 164.0 {
+                    m.task_width = if ideal < 104.0 { 104.0 } else { ideal };
+                    try update(inout pane, inout m);
+                }
+            }
+        }
+    }
+    let pixels = try pane.pixels();
+    defer (move pixels).dispose();
+    try blit(dst.bytes.as_mut_slice(), dst.w as usize, area.x as usize, area.y as usize, area.width as usize, area.height as usize, pixels.bgra(), pixels.width);
+    try collect(pane, m, inout dst, area);
+    pane.presented();
+    return Ok(());
+}
+pub fn bottom(inout pane: Surface[Model], inout m: Model, inout dst: Canvas, inout wallpaper: Wallpaper, out: EcoOutputInfo) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    m.out = out;
+    let h = px(32.0, scale(m.status.ui_scale_pct));
+    ensure(out.height >= h, UiError.Invalid);
+    try wallpaper.paint(dst.bytes.as_mut_slice(), dst.w as usize, out);
+    let area = EcoRegion { x: out.x, y: out.y + (out.height - h) as i32, width: out.width, height: h, target: 0 };
+    try paint(inout pane, inout m, inout dst, area, 2, 0);
+    return Ok(());
+}
+
+// Each menu sets a nominal width and cap, then fits its measured content to the work area.
+pub fn popup_size(inout pane: Surface[Model], inout m: Model, kind: u32, pct: u32) -> u64 can(Alloc, Ffi, Block) {
+    if kind == 0 || kind > MENU_TOAST { return 0; }
+    let s = scale(pct);
+    let w = if kind == MENU_LAUNCHER { 368u32 } else if kind == MENU_AUDIO { 320u32 } else if kind == MENU_CLOCK { 264u32 } else if kind == MENU_CLIPBOARD { 360u32 } else if kind == MENU_AUDIO_OSD { 240u32 } else if kind == MENU_TOAST { 438u32 } else { 312u32 };
+    var height: f32 = if kind == MENU_LAUNCHER { 526.0 } else if kind == MENU_AUDIO_OSD { 96.0 } else if kind == MENU_TOAST { 160.0 } else if kind == MENU_TASK { 150.0 } else { 544.0 };
+    if kind >= MENU_AUDIO && kind <= MENU_KEYBOARD {
+        let saved = m.input;
+        m.input.menu = kind;
+        m.view = 0; m.owner = 0; m.width = w as f32; m.height = height; m.scale = s; m.hot = None;
+        let result = update(inout pane, inout m);
+        m.input = saved;
+        if let Err(_) = result { return 0; }
+        if let Some(t) = m.content {
+            if let Some(r) = pane.target_bounds(t) { height = ceil_f64(r.height as f64) as f32; }
+        }
+        pane.presented();
+    }
+    return (px(w as f32, s) as u64 << 32u64) | px(height, s) as u64;
+}

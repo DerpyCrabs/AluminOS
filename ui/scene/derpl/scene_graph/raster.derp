@@ -1,0 +1,217 @@
+import std.alloc.vec.{ Vec };
+import std.alloc.mem.{ copy_bytes };
+import geometry.{ Rect, Area, area, bounds };
+import damage.{ DamageBatch, clipped };
+import composition.{ Draw, traverse };
+import surface.{ Assets, Proof, Geometry, Image, GPU, OK, NO_SPACE, INVALID_FRAME, GPU_REQUIRED };
+import tree.{ SceneOwner };
+
+fn scale(c: u8, alpha: u8) -> u8 { return (((c as u32) * (alpha as u32) + 127) / 255) as u8; }
+fn over(dst: MutSlice[u8], i: usize, p: [u8; 4]) {
+    if p[3] == 0 { return; }
+    let inverse = 255u8 - p[3];
+    for k in 0usize..4usize { dst[i + k] = p[k] + scale(dst[i + k], inverse); }
+}
+fn solid(color: u32, format: u32) -> [u8; 4] {
+    let a = (color >> 24) as u8;
+    let r = scale(color as u8, a);
+    let g = scale((color >> 8) as u8, a);
+    let b = scale((color >> 16) as u8, a);
+    if format == 1 { return [b, g, r, a]; }
+    return [r, g, b, a];
+}
+fn clear(dst: MutSlice[u8], stride: usize, a: Area) {
+    for y in (a.y as usize)..(a.bottom() as usize) {
+        let start = y * stride + (a.x as usize) * 4;
+        for i in start..(start + (a.width as usize) * 4) { dst[i] = 0; }
+    }
+}
+fn paint(d: Draw, clip: Area, dst: MutSlice[u8], stride: usize, format: u32, ox: u32, oy: u32) {
+    let a = d.destination.intersect(clip);
+    if a.empty() { return; }
+    let n = (a.width as usize) * 4;
+    let dx = ((a.x - ox) as usize) * 4;
+    let dy = (a.y - oy) as usize;
+    if d.kind == 1 {
+        let p = solid(d.color, format);
+        for row in 0usize..(a.height as usize) {
+            var i = (dy + row) * stride + dx;
+            let end = i + n;
+            while i < end {
+                if p[3] == 255 {
+                    dst[i] = p[0]; dst[i + 1] = p[1]; dst[i + 2] = p[2]; dst[i + 3] = 255;
+                } else { over(dst, i, p); }
+                i += 4;
+            }
+        }
+        return;
+    }
+    let sx = ((d.sx + (a.x - d.destination.x)) as usize) * 4;
+    let sy = (d.sy + (a.y - d.destination.y)) as usize;
+    let src = d.image.bytes();
+    let swap = d.image.format != format;
+    for row in 0usize..(a.height as usize) {
+        var i = (dy + row) * stride + dx;
+        var j = (sy + row) * d.image.stride + sx;
+        if !swap && d.image.opaque != 0 {
+            trust(RawPtr) { copy_bytes(raw_mut(inout dst[i]), raw_ptr(src[j]), n); }
+            continue;
+        }
+        let end = i + n;
+        while i < end {
+            if swap { over(dst, i, [src[j + 2], src[j + 1], src[j], src[j + 3]]); }
+            else { over(dst, i, [src[j], src[j + 1], src[j + 2], src[j + 3]]); }
+            i += 4;
+            j += 4;
+        }
+    }
+}
+fn isolated(scene: SceneOwner, root: u64, clip: Area) -> Area {
+    let e = scene.get(root);
+    let c = e.node.clip;
+    if e.node.clipped == 0 { return clip; }
+    if c.width == 0 || c.height == 0 { return Area { ..default }; }
+    let spread = if e.shadow != 0 { 4u32 } else { 0u32 };
+    let x = (e.node.x as i64) + (c.x as i64) - (spread as i64);
+    let y = (e.node.y as i64) + (c.y as i64) - (spread as i64);
+    let box_area = bounds(x, y, saturating_add(c.width, spread * 2), saturating_add(c.height, spread * 2 + spread / 2));
+    return box_area.intersect(bounds(clip.x as i64, clip.y as i64, clip.width, clip.height)).local(0, 0);
+}
+fn paint_region(scene: SceneOwner, draws: Slice[Draw], clip: Area, dst: MutSlice[u8], g: Geometry, inout covered: bool) -> bool can(Alloc) {
+    var i = 0usize;
+    while i < draws.len() {
+        let d = draws[i];
+        if d.isolation == 0 {
+            if d.kind == 1 && d.color >> 24 == 255 && !clip.empty() && d.destination.contains(clip) { covered = true; }
+            paint(d, clip, dst, g.stride, g.format, 0, 0);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < draws.len() && draws[i].isolation == d.isolation { i += 1; }
+        let a = isolated(scene, d.isolation - 1, clip);
+        if a.empty() { continue; }
+        let stride = (a.width as usize) * 4;
+        var layer = try Vec::[u8].filled(stride * (a.height as usize), 0) else |err| return false;
+        defer (move layer).dispose();
+        for j in start..i { paint(draws[j], a, layer.as_mut_slice(), stride, g.format, a.x, a.y); }
+        for y in 0usize..(a.height as usize) {
+            let at = ((a.y as usize) + y) * g.stride + (a.x as usize) * 4;
+            var x = 0usize;
+            while x < stride {
+                var pixel = [0u8; 4];
+                for k in 0usize..4usize { pixel[k] = scale(layer.at[y * stride + x + k], d.opacity); }
+                over(dst, at + x, pixel);
+                x += 4;
+            }
+        }
+    }
+    return true;
+}
+// Modes 0, 1, 2 are full RGBA, replace damage, and source-over damage.
+// Reject intersecting device images before changing any destination byte.
+pub fn render(scene: SceneOwner, assets: Assets, g: Geometry, dst: MutSlice[u8], mode: u32, changes: Slice[Rect], inout proof: Proof) -> u32 can(Alloc) {
+    let n = g.size() ?? return INVALID_FRAME;
+    if mode > 2 || dst.len() != n { return INVALID_FRAME; }
+    let screen = Rect { width: g.width, height: g.height, ..default };
+    var regions = Vec::[Area].new();
+    defer (move regions).dispose();
+    if mode == 0 {
+        try regions.push(area(0, 0, g.width, g.height)) else |e| return NO_SPACE;
+    } else {
+        var batch = DamageBatch.new();
+        for i in 0usize..changes.len() {
+            if !batch.push(clipped(screen, changes[i])) { (move batch).dispose(); return NO_SPACE; }
+        }
+        if !(move batch).finish(inout regions) { return NO_SPACE; }
+        if regions.is_empty() { return OK; }
+    }
+    var draws = Vec::[Draw].new();
+    defer (move draws).dispose();
+    if !traverse(scene, assets, screen, inout draws) { return NO_SPACE; }
+    for i in 0usize..draws.len() {
+        let d = draws.at[i];
+        if d.kind == GPU {
+            for j in 0usize..regions.len() { if !d.destination.intersect(regions.at[j]).empty() { return GPU_REQUIRED; } }
+        }
+    }
+    var target = g;
+    let valid = proof.validated;
+    var opaque = proof.opaque;
+    proof.opaque = false;
+    if mode == 0 {
+        proof.validated = false;
+        target.format = 0;
+        for i in 0usize..n { dst[i] = 0; }
+    }
+    for i in 0usize..regions.len() {
+        let a = regions.at[i];
+        if mode == 1 { clear(dst, g.stride, a); }
+        var covered = false;
+        if !paint_region(scene, draws.as_slice(), a, dst, target, inout covered) { return NO_SPACE; }
+        if mode == 0 { opaque = covered; }
+        if mode == 1 && !covered { opaque = false; }
+    }
+    proof.validated = mode == 0 || valid;
+    proof.opaque = opaque;
+    return OK;
+}
+
+fn differs(old: Image, im: Image, tile: Area) -> bool {
+    let a = old.bytes();
+    let b = im.bytes();
+    for y in (tile.y as usize)..(tile.bottom() as usize) {
+        let i = y * old.stride + (tile.x as usize) * 4;
+        let j = y * im.stride + (tile.x as usize) * 4;
+        for x in 0usize..((tile.width as usize) * 4) { if a[i + x] != b[j + x] { return true; } }
+    }
+    return false;
+}
+pub fn image_damage(old: Image, im: Image, inout out: Vec[Area]) -> bool can(Alloc) {
+    let w = im.region.width;
+    let h = im.region.height;
+    if w == 0 || h == 0 { return true; }
+    if old.region.width != w || old.region.height != h || old.format != im.format {
+        try out.push(area(0, 0, w, h)) else |e| return false;
+        return true;
+    }
+    if old.publication == im.publication && old.data == im.data { return true; }
+    var y = 0u32;
+    while y < h {
+        let height = min(32u32, h - y);
+        var x = 0u32;
+        var start = w;
+        while x < w {
+            let width = min(32u32, w - x);
+            let changed = differs(old, im, area(x, y, width, height));
+            if changed && start == w { start = x; }
+            if (!changed || x + width == w) && start != w {
+                let end = if changed { x + width } else { x };
+                try out.push(area(start, y, end - start, height)) else |e| return false;
+                start = w;
+            }
+            x += width;
+        }
+        y += height;
+    }
+    out.sort_by(|a, b| {
+            return a.x < b.x || (a.x == b.x && (a.width < b.width || (a.width == b.width && a.y < b.y)));
+        });
+    var count = 0usize;
+    let n = out.len();
+    for i in 0usize..n {
+        let a = out.at[i];
+        if count > 0 {
+            let prev = out.at[count - 1];
+            if a.x == prev.x && a.width == prev.width && a.y == prev.bottom() {
+                out.at[count - 1].height += a.height;
+                continue;
+            }
+        }
+        out.at[count] = a;
+        count += 1;
+    }
+    out.truncate(count);
+    out.sort_by(|a, b| { return a.y < b.y || (a.y == b.y && a.x < b.x); });
+    return true;
+}

@@ -1,0 +1,141 @@
+import buffer.{ Reply, ok, fail, digit, space, length, unit, store, letter };
+import std.core.text.{ slice_eq, slice_find, slice_find_byte };
+import std.alloc.mem.{ alloc_bytes, free_bytes, realloc_bytes, move_bytes, allocate };
+import std.core.storage.{ Layout };
+
+fn lower(c: u32) -> u32 { return if c >= 65 && c <= 90 { c + 32 } else { c }; }
+fn upper(c: u32) -> u32 { return if c >= 97 && c <= 122 { c - 32 } else { c }; }
+pub fn classify(op: u32, c: u32, name: Slice[u8]) -> u32 {
+    if op == 0 {
+        if slice_eq(name, "alnum") { return 1; } if slice_eq(name, "alpha") { return 2; }
+        if slice_eq(name, "digit") { return 3; } if slice_eq(name, "space") { return 4; }
+        if slice_eq(name, "xdigit") { return 5; } if slice_eq(name, "lower") { return 6; }
+        if slice_eq(name, "upper") { return 7; } if slice_eq(name, "print") { return 8; }
+        return 0;
+    }
+    if op == 9 { return lower(c); } if op == 10 { return upper(c); }
+    if (op & 256) != 0 && c > 127 { return 0; }
+    let b = c & 255; let kind = op & 255;
+    let d = digit(b);
+    if (kind == 1 && d < 36) || (kind == 2 && d >= 10 && d < 36) || (kind == 3 && d < 10)
+    || (kind == 4 && space(b)) || (kind == 5 && d < 16) || (kind == 6 && upper(b) != b)
+    || (kind == 7 && lower(b) != b) || (kind == 8 && c >= 32 && c <= 126) { return 1; }
+    return 0;
+}
+pub fn member(set: Slice[u8], c: u8) -> bool { return slice_find_byte(set, c) != None; }
+fn diff(a: u32, b: u32) -> Reply {
+    if a >= b { return ok((a - b) as usize); }
+    return ok(usize.MAX - ((b - a) as usize) + 1);
+}
+pub fn strings(code: u32, n: usize, val: u32, a: Slice[u8], b: Slice[u8], dst: MutSlice[u8]) -> Reply {
+    let wide = (code & 256) != 0; let op = code & 255;
+    let stride = if wide { 2usize } else { 1usize };
+    let cap = dst.len() / stride;
+    let limit = min(n, a.len() / stride);
+    if op == 0 { return ok(length(a[..limit * stride], wide)); }
+    if op == 1 || op == 2 || op == 3 {
+        for i in 0usize..n {
+            if op == 3 && (i >= a.len() || i >= b.len()) { return fail(22); }
+            var x = unit(a, i, wide); var y = unit(b, i, wide);
+            if op == 2 { x = lower(x); y = lower(y); }
+            if x != y { return diff(x, y); }
+            if op != 3 && x == 0 { break; }
+        }
+        return ok(0);
+    }
+    if op >= 4 && op <= 6 {
+        var found = usize.MAX;
+        for i in 0usize..limit {
+            let x = unit(a, i, wide);
+            if x == (val & (if wide { 65535u32 } else { 255u32 })) {
+                found = i; if op != 5 { break; }
+            }
+            if x == 0 && op != 6 { break; }
+        }
+        return ok(found);
+    }
+    if op == 7 { return ok(slice_find(a[..length(a, false)], b[..length(b, false)]) ?? usize.MAX); }
+    if op == 8 || op == 9 {
+        let set = b[..length(b, false)]; var i = 0usize;
+        while i < a.len() && a[i] != 0 && member(set, a[i]) == (op == 9) { i += 1; }
+        return ok(i);
+    }
+    if op >= 10 && op <= 13 {
+        let start = if op == 12 { length(dst[..], wide) } else { 0usize };
+        let len = if op == 11 || op == 12 { length(a[..limit * stride], wide) } else { length(a, wide) };
+        if op == 13 && (n == 0 || cap == 0) { return ok(len); }
+        let count = if op == 13 { min(n - 1, len) } else { len };
+        let need = if op == 11 { n } else { count + 1 };
+        if start > cap || cap - start < need { return fail(34); }
+        for i in 0usize..count * stride { dst[start * stride + i] = a[i]; }
+        for i in count * stride..need * stride { dst[start * stride + i] = 0; }
+        return ok(len);
+    }
+    if op == 14 {
+        if n < 2 || n > 36 { return fail(22); }
+        var x = val as u64; var tmp = [0u8; 32]; var i = 32usize;
+        loop {
+            i -= 1; tmp[i] = letter(x % (n as u64), false); x /= n as u64;
+            if x == 0 { break; }
+        }
+        if dst.len() <= 32 - i { return fail(34); }
+        for j in i..32usize { dst[j - i] = tmp[j]; }
+        dst[32 - i] = 0; return ok(32 - i);
+    }
+    if op == 15 || op == 16 {
+        if n == 0 { return ok(if op == 16 { usize.MAX - 1 } else { 0usize }); }
+        let c = unit(a, 0, false);
+        if op == 16 && dst.len() >= 2 { store(dst, 0, c as u64, 2); }
+        return ok(if c != 0 { 1usize } else { 0usize });
+    }
+    if op == 17 {
+        let len = length(a, false);
+        if dst.len() == 0 { return ok(len); }
+        let count = min(n, len);
+        if dst.len() / 2 < min(len + 1, n) { return fail(34); }
+        for i in 0usize..count { store(dst, i * 2, a[i] as u64, 2); }
+        if count < n { store(dst, 2 * count, 0, 2); return Reply { value: count as u64, extra: 1, ..default }; }
+        return ok(count);
+    }
+    if op == 18 { if dst.len() != 0 { dst[0] = (val & 255) as u8; } return ok(1); }
+    if op == 19 { if n != 0 && cap != 0 { store(dst, 0, 0, stride); } return ok(0); }
+    if op == 20 {
+        let len = length(a, false) + 1; let need = if dst.len() == 0 { max(len, n) } else { len };
+        if dst.len() == 0 { return ok(need); }
+        if n < len || dst.len() < len { return fail(34); }
+        for i in 0usize..len - 1 { dst[i] = a[i]; } dst[len - 1] = 0; return ok(len);
+    }
+    return fail(22);
+}
+// Pointer arguments must belong to the calling process and be pinned for the call.
+// The allocation provider accepts free for both ordinary and aligned storage.
+pub fn memory(op: u32, p: *mut u8, src: *u8, n: usize, arg: usize) -> *mut u8 can(Alloc) {
+    let nil = null_mut::[u8]();
+    if op == 0 { return alloc_bytes(max(1usize, n)); }
+    if op == 1 {
+        let total = checked_mul(max(1usize, n), max(1usize, arg)) ?? return nil;
+        let q = alloc_bytes(total);
+        if !ptr_is_null(q) { trust(RawPtr) { for i in 0usize..total { *ptr_add(q, i) = 0; } } }
+        return q;
+    }
+    if op == 2 { return realloc_bytes(p, max(1usize, n)); }
+    if op == 3 { free_bytes(p); return nil; }
+    if op == 4 {
+        var align = 16usize;
+        while align < arg { align = checked_mul(align, 2usize) ?? return nil; }
+        let layout = try Layout.checked(max(1usize, n), align) else |e| return nil;
+        return try allocate(layout) else |e| return nil;
+    }
+    if op == 7 {
+        if ptr_is_null(src) { return nil; }
+        let len = checked_add(n, 1usize) ?? return nil;
+        let q = alloc_bytes(len);
+        if !ptr_is_null(q) { trust(RawPtr) { move_bytes(q, src, n); *ptr_add(q, n) = 0; } }
+        return q;
+    }
+    if !ptr_is_null(p) {
+        if op == 5 && !ptr_is_null(src) { trust(RawPtr) { move_bytes(p, src, n); } }
+        if op == 6 { trust(RawPtr) { for i in 0usize..n { *ptr_add(p, i) = (arg & 255) as u8; } } }
+    }
+    return p;
+}

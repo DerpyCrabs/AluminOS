@@ -1,0 +1,118 @@
+import std.core.text.{ slice_starts_with };
+import storage.{ Stream, add, dword, HEADER, SHORT, LIMIT, OOM, DEFLATE };
+import deflate.{ inflate, zlib };
+import lzma.{ lzma };
+import bzip.{ bzip };
+
+pub fn common(h: Slice[u8]) -> bool {
+    return h.len() >= 68 && dword(h, 20) + 28 * dword(h, 24) <= h.len() && dword(h, 28) <= h.len();
+}
+fn solid(out: Stream, n: usize) -> bool {
+    return out.bytes.len() >= 4 + n && dword(out.bytes.as_slice(), 0) == n;
+}
+fn fatal(e: u32) -> bool { return e == LIMIT || e == OOM; }
+fn raw_or_wrapped(s: Slice[u8], inout out: Stream) -> Result[(), u32] can(Alloc) {
+    try inflate(s, inout out) else |e| {
+        if e != DEFLATE { return Err(e); }
+        out.bytes.clear();
+        return zlib(s, inout out);
+    };
+    return Ok(());
+}
+fn is_bz(s: Slice[u8]) -> bool {
+    return (s.len() > 0 && s[0] == 49) || slice_starts_with(s, "BZh");
+}
+fn has_props(s: Slice[u8]) -> bool { return s.len() >= 10 && s[0] < 225 && s[5] == 0; }
+fn block(s: Slice[u8], inout out: Stream) -> Result[(), u32] can(Alloc) {
+    try raw_or_wrapped(s, inout out) else |e| {
+        if fatal(e) { return Err(e); }
+        out.bytes.clear();
+        if is_bz(s) { return bzip(s, inout out); }
+        if has_props(s) && s[0] == 93 { return lzma(s, inout out); }
+        if s.len() > 0 && s[0] == 0 && has_props(s[1..]) && s[1] == 93 { return lzma(s[1..], inout out); }
+        return Err(e);
+    };
+    return Ok(());
+}
+
+// A zero boundary means the decoded stream includes both header and files.
+// Otherwise the boundary indexes the first file block in the input.
+pub fn unpack(s: Slice[u8], n: usize, inout out: Stream) -> Result[usize, u32] can(Alloc) {
+    if s.len() < 4 { return Err(SHORT); }
+    let field = dword(s, 0);
+    if field == n && n + 4 <= s.len() && common(s[4..4 + n]) {
+        if n > out.limit { return Err(LIMIT); }
+        try add(inout out.bytes, s[4..4 + n]);
+        return Ok(4 + n);
+    }
+    for i in 0usize..2usize {
+        if (i == 0 || s[0] == 0) && has_props(s[i..]) {
+            match lzma(s[i..], inout out) {
+                Ok(_) => { if solid(out, n) { return Ok(0); } },
+                Err(e) => { if fatal(e) { return Err(e); } },
+            }
+            out.bytes.clear();
+        }
+    }
+    let len = field & 0x7fffffff;
+    if field >= 0x80000000 && len > 0 && len + 4 <= s.len() {
+        let max = out.limit;
+        if n > max { return Err(LIMIT); }
+        out.limit = n;
+        match block(s[4..4 + len], inout out) {
+            Ok(_) => { if out.bytes.len() == n && common(out.bytes.as_slice()) { return Ok(4 + len); } },
+            Err(e) => { if fatal(e) { return Err(e); } },
+        }
+        out.bytes.clear();
+        out.limit = max;
+    }
+    match raw_or_wrapped(s, inout out) {
+        Ok(_) => { if solid(out, n) { return Ok(0); } },
+        Err(e) => { if fatal(e) { return Err(e); } },
+    }
+    if is_bz(s) {
+        out.bytes.clear();
+        match bzip(s, inout out) {
+            Ok(_) => { if solid(out, n) { return Ok(0); } },
+            Err(e) => { if fatal(e) { return Err(e); } },
+        }
+    }
+    return Err(HEADER);
+}
+pub fn blob(data: Slice[u8], pos: usize, whole: bool, inout out: Stream) -> Result[usize, u32] can(Alloc) {
+    if pos + 4 > data.len() { return Err(SHORT); }
+    let length = dword(data, pos);
+    if whole && length > out.limit { return Err(LIMIT); }
+    let size = if whole { length } else { length & 0x7fffffff };
+    let end = pos + 4 + size;
+    if end > data.len() { return Err(SHORT); }
+    let raw = data[pos + 4..end];
+    if length == size {
+        if size > out.limit { return Err(LIMIT); }
+        try add(inout out.bytes, raw);
+    } else { try block(raw, inout out); }
+    return Ok(end);
+}
+pub fn uninstaller(stub: Slice[u8], data: Slice[u8], pos: usize, icons: usize, whole: bool, inout out: Stream) -> Result[(), u32] can(Alloc) {
+    if icons == 0 { let _ = try blob(data, pos, whole, inout out); return Ok(()); }
+    if stub.len() > out.limit || icons > out.limit { return Err(LIMIT); }
+    var tmp = Stream.new(icons);
+    defer (move tmp).dispose();
+    let next = try blob(data, pos, whole, inout tmp);
+    try add(inout out.bytes, stub);
+    let patches = tmp.bytes.as_slice();
+    var i = 0usize;
+    while i < patches.len() && patches[i] != 0 {
+        if i + 8 > patches.len() { return Err(SHORT); }
+        let size = dword(patches, i);
+        let start = dword(patches, i + 4);
+        i += 8;
+        if i + size > patches.len() || start + size > stub.len() { return Err(HEADER); }
+        for j in 0usize..size { out.bytes.at[start + j] = patches[i + j]; }
+        i += size;
+    }
+    tmp.bytes.clear();
+    tmp.limit = out.limit - stub.len();
+    let _ = try blob(data, next, whole, inout tmp);
+    return add(inout out.bytes, tmp.bytes.as_slice());
+}

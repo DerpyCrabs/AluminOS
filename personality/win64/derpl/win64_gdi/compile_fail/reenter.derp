@@ -1,0 +1,7 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wgdi_delete_dc };
+static PEER: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+// DL4005
+fn reenter() -> bool can(Alloc, LockLevel <= 1) {
+    return PEER.with::[bool](|inout h| { return wgdi_delete_dc(h); });
+}

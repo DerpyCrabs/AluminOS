@@ -42,12 +42,9 @@ class StressCase:
     suite: str
     description: str
     timeout: int = 120
-    action: str = "run"
-    application: str = "browser"
     env: dict[str, str] = field(default_factory=dict)
     seeded: bool = False
     journal_peer: bool = False
-    arches: tuple[str, ...] = ("aarch64", "x86_64")
     in_quick: bool = False
 
 
@@ -83,27 +80,6 @@ CASES: tuple[StressCase, ...] = (
         timeout=120,
         env={"ALUMINOS_DIAGNOSTIC": "smp-runtime"},
         in_quick=True,
-    ),
-    StressCase(
-        id="smp-foreign",
-        suite="smp",
-        description="Foreign worker context + HTTPS + QMP input concurrency",
-        timeout=180,
-        env={"ALUMINOS_DIAGNOSTIC": "smp-foreign"},
-    ),
-    StressCase(
-        id="smp-browser-owner",
-        suite="smp",
-        description="SMP browser owner + HTTPS + persistent root verification",
-        timeout=240,
-        env={"ALUMINOS_DIAGNOSTIC": "smp-browser-owner"},
-    ),
-    StressCase(
-        id="smp-http-stress",
-        suite="smp",
-        description="10,000 TLS requests + concurrent ext4 SMP read diagnostic",
-        timeout=900,
-        env={"ALUMINOS_DIAGNOSTIC": "smp-http-stress"},
     ),
     StressCase(
         id="smp-topology",
@@ -147,7 +123,7 @@ CASES: tuple[StressCase, ...] = (
     StressCase(
         id="ext4-read-diagnostic",
         suite="fs",
-        description="Shared-root dual SMP ext4 read clients + browser + clean shutdown + fsck",
+        description="Shared-root dual SMP ext4 read clients + desktop + clean shutdown + fsck",
         timeout=180,
         env={"ALUMINOS_EXT4_READ_DIAGNOSTIC": "1"},
         in_quick=True,
@@ -159,23 +135,16 @@ CASES: tuple[StressCase, ...] = (
         timeout=120,
         env={"ALUMINOS_DIAGNOSTIC": "block-timeout"},
     ),
+    # --- Compositor ---
     StressCase(
-        id="profile-ext4",
-        suite="fs",
-        description="Multi-boot persistent browser profile isolation on ext4",
-        timeout=240,
-        env={"ALUMINOS_DIAGNOSTIC": "profile-ext4"},
-    ),
-    # --- Compositor & Browser ---
-    StressCase(
-        id="browser",
+        id="desktop",
         suite="compositor",
-        description="Full desktop + DerpBird startup + interaction + Ctrl+Alt+Delete clean shutdown",
+        description="Desktop startup + interaction + Ctrl+Alt+Delete clean shutdown",
         timeout=180,
         in_quick=True,
     ),
     StressCase(
-        id="browser-seeded",
+        id="desktop-seeded",
         suite="compositor",
         description="Seeded desktop interleavings: input bursts, concurrent journal/status, foreground CPU hold, reboot",
         timeout=240,
@@ -204,13 +173,6 @@ CASES: tuple[StressCase, ...] = (
         timeout=180,
         env={"ALUMINOS_DIAGNOSTIC": "input"},
     ),
-    StressCase(
-        id="derpbird-engine",
-        suite="compositor",
-        description="DerpBird engine checks: WebContent restart, split view, download, blocking, movie audio",
-        timeout=240,
-        env={"ALUMINOS_DIAGNOSTIC": "derpbird-engine"},
-    ),
     # --- Lifecycle & Recovery ---
     StressCase(
         id="component-restart",
@@ -221,45 +183,11 @@ CASES: tuple[StressCase, ...] = (
         in_quick=True,
     ),
     StressCase(
-        id="worker-panic",
-        suite="lifecycle",
-        description="Worker panic containment and clean desktop shutdown",
-        timeout=180,
-        env={"ALUMINOS_DIAGNOSTIC": "worker-panic"},
-    ),
-    StressCase(
         id="threads",
         suite="lifecycle",
         description="Native multithreading lifecycle inside system image",
         timeout=180,
         env={"ALUMINOS_DIAGNOSTIC": "threads"},
-    ),
-    StressCase(
-        id="boot-reboot",
-        suite="lifecycle",
-        description="Pre-application network control + clean guest reboot (x86_64 Q35 virtio only)",
-        timeout=180,
-        application="boot-reboot",
-        journal_peer=True,
-        arches=("x86_64",),
-    ),
-    StressCase(
-        id="boot-recovery",
-        suite="lifecycle",
-        description="Missing-root recovery journal + reboot + force-reset (x86_64 Q35 virtio only)",
-        timeout=180,
-        application="boot-recovery",
-        journal_peer=True,
-        arches=("x86_64",),
-    ),
-    StressCase(
-        id="boot-watchdog",
-        suite="lifecycle",
-        description="Trial lease watchdog reset on link loss (x86_64 Q35 virtio only)",
-        timeout=180,
-        application="boot-watchdog",
-        journal_peer=True,
-        arches=("x86_64",),
     ),
 )
 
@@ -308,20 +236,15 @@ def parse_seeds(seeds_arg: str | None, iterations: int) -> list[int]:
 def build_command(
     case: StressCase,
     machine: str,
-    arch: str,
     timeout: int,
     seed: int | None,
     port: int,
 ) -> tuple[list[str], dict[str, str]]:
-    argv = [str(REMOTE_SH), case.action, "--machine", machine]
-    if case.action == "run":
-        argv += ["--case", case.application, "--timeout", str(timeout)]
-        if arch == "x86_64" and case.application in ("boot-reboot", "boot-recovery", "boot-watchdog"):
-            argv += ["--gpu", "virtio"]
-        if case.journal_peer:
-            argv += ["--journal-peer", f"127.0.0.1:{port}"]
-        if case.seeded and seed is not None:
-            argv += ["--stress-seed", str(seed)]
+    argv = [str(REMOTE_SH), "run", "--machine", machine, "--timeout", str(timeout)]
+    if case.journal_peer:
+        argv += ["--journal-peer", f"127.0.0.1:{port}"]
+    if case.seeded and seed is not None:
+        argv += ["--stress-seed", str(seed)]
     return argv, dict(case.env)
 
 
@@ -475,7 +398,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--machine", default="spark-3", help="Target machine from scripts/machines.json (default: spark-3)")
     parser.add_argument("--suite", choices=SUITES, default="quick", help="Stress suite to run (default: quick)")
     parser.add_argument("--cases", default=None, help="Comma-separated explicit case IDs (overrides --suite)")
@@ -493,14 +416,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list_cases:
         for c in CASES:
-            arches = ",".join(c.arches)
             flags = []
             if c.seeded:
                 flags.append("seeded")
             if c.in_quick:
                 flags.append("quick")
             flag_s = f" [{','.join(flags)}]" if flags else ""
-            print(f"{c.id:22s} suite={c.suite:10s} arch={arches:14s} timeout={c.timeout:3d}s{flag_s}  {c.description}")
+            print(f"{c.id:22s} suite={c.suite:10s} timeout={c.timeout:3d}s{flag_s}  {c.description}")
         return 0
 
     if args.iterations < 1:
@@ -540,25 +462,6 @@ def main(argv: list[str] | None = None) -> int:
     for case in selected:
         if aborted:
             break
-        if arch not in case.arches:
-            rec = {
-                "case": case.id,
-                "suite": case.suite,
-                "iteration": 0,
-                "seed": None,
-                "status": "SKIP",
-                "skip_reason": f"requires {'/'.join(case.arches)} (machine {args.machine} is {arch})",
-                "exit_code": None,
-                "wall_seconds": 0.0,
-                "reproducer": None,
-            }
-            results.append(rec)
-            print(f"[vm-stress] SKIP {case.id}: {rec['skip_reason']}", flush=True)
-            if not args.dry_run:
-                with results_jsonl.open("a") as fh:
-                    fh.write(json.dumps(rec) + "\n")
-            continue
-
         # For seeded cases with explicit --seeds, run every seed; otherwise run --iterations.
         iter_count = max(args.iterations, len(seeds)) if (case.seeded and args.seeds) else args.iterations
         for it in range(1, iter_count + 1):
@@ -567,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             port_counter += 1
             base_timeout = args.timeout_override if args.timeout_override is not None else case.timeout
             timeout = max(1, int(round(base_timeout * args.timeout_scale)))
-            cmd, env_overrides = build_command(case, args.machine, arch, timeout, seed, port)
+            cmd, env_overrides = build_command(case, args.machine, timeout, seed, port)
             reproducer = format_reproducer(cmd, env_overrides)
 
             if args.dry_run:

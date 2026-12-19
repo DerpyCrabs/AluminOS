@@ -1,0 +1,48 @@
+import wire.{ WfsResult, ok, fail };
+import std.core.text.{ slice_eq_ascii_ci };
+pub const MKDIR: u32 = 1;
+pub const UNLINK: u32 = 2;
+pub const RENAME: u32 = 3;
+pub const COPY: u32 = 4;
+pub const LINK: u32 = 5;
+pub const RMDIR: u32 = 6;
+// Flags indicate parent creation, source flush, source eviction, destination
+// eviction and truncation. Inputs are resolved VFS paths.
+pub fn plan(op: u32, src: Slice[u8], dst: Slice[u8], exists: bool, overwrite: bool) -> WfsResult {
+    if op < MKDIR || op > RMDIR || src.len() == 0 { return fail(87); }
+    var r = ok(op as u64);
+    if op == MKDIR {
+        if exists { return fail(183); }
+        r.flags = 1;
+    } else if op == UNLINK || op == RMDIR { r.flags = 4; }
+    else {
+        if dst.len() == 0 { return fail(87); }
+        if exists && (!overwrite || op == LINK) { return fail(if op == COPY { 80u32 } else { 183u32 }); }
+        if op == COPY && slice_eq_ascii_ci(src, dst) { return fail(32); }
+        r.flags = if op == RENAME { 13u32 } else if op == COPY { 27u32 } else { 3u32 };
+    }
+    return r;
+}
+// A zero count ends a read. Writes must make progress. Return the next offset,
+// remaining block bytes and action (0 finished, 1 read, 2 write).
+pub fn copy_step(total: u64, offset: u64, pending: u64, count: u64, initial: bool) -> WfsResult {
+    if offset > total || pending > total - offset || pending > 1048576 { return fail(87); }
+    let n = if total - offset > 1048576 { 1048576u64 } else { total - offset };
+    var r = ok(offset);
+    if initial {
+        if pending != 0 || count != 0 { return fail(87); }
+        r.aux = n;
+    } else if pending == 0 {
+        if count > n { return fail(87); }
+        if count == 0 { return r; }
+        r.aux = count; r.flags = 2; return r;
+    } else {
+        if count == 0 { return fail(5); }
+        if count > pending { return fail(87); }
+        r.value += count;
+        if count < pending { r.aux = pending - count; r.flags = 2; return r; }
+        r.aux = if total - r.value > 1048576 { 1048576u64 } else { total - r.value };
+    }
+    if r.aux != 0 { r.flags = 1; }
+    return r;
+}

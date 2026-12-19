@@ -1,0 +1,6 @@
+import handles.{ HandleEntry };
+// DL3102
+fn duplicate(own entry: HandleEntry, consume: fn(own HandleEntry)) {
+    consume(move entry);
+    consume(move entry);
+}

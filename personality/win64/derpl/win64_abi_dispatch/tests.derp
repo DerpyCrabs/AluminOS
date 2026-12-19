@@ -1,0 +1,171 @@
+import std.core.text.{ slice_eq };
+import c_abi.{ WabiCreateInfo, WabiWindow, WabiProperties, WabiSurface, wabi_win32, wabi_extended, wabi_system, wabi_ucrt, wabi_lookup, wabi_ordinal, wabi_unavailable, wabi_canonical_dll, wabi_is_crt_dll, wabi_is_vulkan_dll, wabi_is_cp2077_builtin_dll, wabi_is_geekbench_builtin_dll, wabi_dll_id, wabi_software_graphics, wabi_forwarded_library, wabi_vk_special, wabi_vk_int_arity, wabi_vk_feature_type, wabi_vk_feature_name, wabi_vk_feature_count, wabi_vk_device_rank, wabi_vk_device_count, wabi_vk_device_name, wabi_vk_surface_name, wabi_vk_rewrite_instance, wabi_vk_merge_instance, wabi_vk_merge_device, wabi_vk_properties, wabi_vk_create_info, wabi_vk_native_id, wabi_vk_surface_instance };
+
+@test
+fn exact_names_and_scopes() can(Panic) {
+    assert_eq(wabi_win32("KERNEL32.dLL", "GetStdHandle"), 0i32);
+    assert_eq(wabi_win32("kernel32", "Sleep"), -1i32);
+    assert_eq(wabi_win32("kernelbase.dll", "Sleep"), 40i32);
+    assert_eq(wabi_win32("ntdll.dll", "RtlCaptureContext"), 41i32);
+    assert_eq(wabi_win32("ntdll.dll", "Sleep"), -1i32);
+    assert_eq(wabi_win32("kernel32.dll", "sleep"), -1i32);
+    assert_eq(wabi_win32("kernel32.dll", "Sleep\0"), -1i32);
+    assert_eq(wabi_win32("kernel32.dll", "Slee"), -1i32);
+    assert_eq(wabi_win32("kernel32.dll", ""), -1i32);
+    assert_eq(wabi_win32("kernelbase.dll", "PathCchCombineEx"), wabi_win32("api-ms-win-core-path-l1-1-0.dll", "PathCchCombineEx"));
+    assert_eq(wabi_win32("kernel32.dll", "PathCchCombineEx"), -1i32);
+    assert_eq(wabi_win32("VULKAN-1.DLL", "vkGetPhysicalDeviceWin32PresentationSup\x70ortKHR"), 314i32);
+}
+
+@test
+fn builtin_rules_are_independent() can(Panic) {
+    assert(wabi_is_crt_dll("Api-Ms-Win-Crt-.DlL"));
+    assert(!wabi_is_crt_dll("api-ms-win-crt-test.dll.bak"));
+    assert(wabi_is_crt_dll("MsVcRt.dll"));
+    assert(wabi_is_vulkan_dll("Vulkan-1.DLL") && !wabi_is_vulkan_dll("Vulkan-1"));
+    assert(wabi_is_cp2077_builtin_dll("C:\\windows/HID.DrV"));
+    assert(!wabi_is_cp2077_builtin_dll("hid.dll.dll"));
+    assert(wabi_is_geekbench_builtin_dll("USERENV.DLL"));
+    assert(!wabi_is_geekbench_builtin_dll("userenv.drv"));
+    assert(!wabi_is_geekbench_builtin_dll("dir/userenv.dll"));
+    assert_eq(wabi_ucrt("___mb_cur_max_func"), 0i32);
+    assert_eq(wabi_ucrt("wctype"), 114i32);
+    assert_eq(wabi_ucrt("Malloc"), -1i32);
+}
+
+@test
+fn hosts_and_case_preservation() can(Panic) {
+    var buf = [99u8; 16];
+    let n = wabi_canonical_dll("dir/API-MS-WIN-CORE-LOCALREGISTRY-l1.dll", buf.as_mut_slice());
+    assert(slice_eq(buf[..n], "advapi32"));
+    assert_eq(wabi_canonical_dll("a\\MiX.DrV", buf.as_mut_slice()), 3usize);
+    assert(slice_eq(buf[..3], "MiX"));
+    assert_eq(wabi_canonical_dll("kernelbase", buf.as_mut_slice()[..2]), 8usize);
+    assert(slice_eq(buf[..3], "MiX"));
+    assert_eq(wabi_dll_id("wsock32"), wabi_dll_id("WS2_32.DlL"));
+    assert_eq(wabi_dll_id("unknown"), -1i32);
+    assert_eq(wabi_extended("api-ms-win-core-localregistry-test", "FlsFree"), -1i32);
+    assert(wabi_extended("api-ms-win-core-fibers-test", "FlsFree") >= 0);
+    assert(wabi_extended("EXT-MS-WIN-NTUSER-test", "BeginPaint") >= 0);
+    assert_eq(wabi_extended("C:/x/PSAPI.DLL", "EnumProcesses"), wabi_extended("kernel32", "K32EnumProcesses"));
+    assert_eq(wabi_system("psapi", "EnumProcessModulesEx"), wabi_system("kernelbase", "K32EnumProcessModulesEx"));
+    assert_eq(wabi_system("kernel32", "OpenProcessToken"), wabi_system("advapi32", "OpenProcessToken"));
+}
+
+@test
+fn scoped_ordinals() can(Panic) {
+    assert_eq(wabi_ordinal("WSOCK32.dll", 23), wabi_extended("ws2_32", "socket"));
+    assert_eq(wabi_ordinal("ws2_32", 1141), wabi_extended("mswsock", "AcceptEx"));
+    assert_eq(wabi_ordinal("ws2_32", 1142), wabi_extended("mswsock", "GetAcceptExSockaddrs"));
+    assert_eq(wabi_ordinal("oleaut32", 411), wabi_extended("oleaut32", "SafeArrayCreateVector"));
+    assert_eq(wabi_ordinal("winspool.drv", 203), wabi_extended("winspool", "GetDefaultPrinterW"));
+    assert_eq(wabi_ordinal("dsound", 12), wabi_extended("dsound", "DirectSoundCaptureCreate8"));
+    assert_eq(wabi_ordinal("ws2_32", 24), -1i32);
+    assert_eq(wabi_ordinal("ws2_32", 65535), -1i32);
+    assert_eq(wabi_ordinal("ws2_32.dll.dll", 1), -1i32);
+    assert_eq(wabi_ordinal("kernel32", 1), -1i32);
+}
+
+@test
+fn dispatch_order_and_optional_calls() can(Panic) {
+    assert_eq(wabi_lookup("kernel32", "GetTempPath2W").id, wabi_win32("kernel32.dll", "GetTempPathW"));
+    assert_eq(wabi_lookup("api-ms-win-devices-config-test", "CM_Get_Child").category, 2i32);
+    assert_eq(wabi_lookup("crypt32", "CryptMsgGetParam").category, 1i32);
+    assert_eq(wabi_unavailable("crypt32", "CryptMsgGetParam"), 0i32);
+    assert_eq(wabi_unavailable("winmm", "midiOutOpen"), 4i32);
+    assert_eq(wabi_unavailable("user32", "midiOutOpen"), -1i32);
+    assert_eq(wabi_lookup("unknown", "Sleep").category, -1i32);
+    assert_eq(wabi_software_graphics("Dxgi.dll", "CreateDXGIFactory1"), 0i32);
+    assert_eq(wabi_software_graphics("D3D11", "D3D11CreateDeviceAndSwapChain"), 3i32);
+    var dst = [0u8; 16];
+    let n = wabi_forwarded_library("NTDLL", "memcmp", dst.as_mut_slice());
+    assert(slice_eq(dst[..n], "ucrtbase.dll"));
+}
+
+@test
+fn vk_proc_and_feature_tables() can(Panic) {
+    assert_eq(wabi_vk_special("vkQueueSubmit2KHR"), 20i32);
+    assert_eq(wabi_vk_special("vkQueueSubmit2"), 20i32);
+    assert_eq(wabi_vk_special("vkCmdDraw"), -1i32);
+    assert_eq(wabi_vk_int_arity("vkCmdTraceRaysNV"), 12u8);
+    assert_eq(wabi_vk_int_arity("vkCmdBindVertexBuffers2EXT"), 7u8);
+    assert_eq(wabi_vk_int_arity("vkNew"), 8u8);
+    var dst = [0u8; 80];
+    assert_eq(wabi_vk_device_count(), 135usize);
+    assert_eq(wabi_vk_feature_count(), 46usize);
+    for i in 0usize..wabi_vk_device_count() {
+        let n = wabi_vk_device_name(i, dst.as_mut_slice());
+        assert_eq(wabi_vk_device_rank(dst[..n]), i as i32);
+    }
+    for i in 0usize..wabi_vk_feature_count() {
+        let n = wabi_vk_feature_name(i, dst.as_mut_slice());
+        assert(wabi_vk_feature_type(dst[..n]) != 0);
+    }
+    assert_eq(wabi_vk_feature_type("VK_EXT_descriptor_buffer"), 1000316000u32);
+    assert_eq(wabi_vk_feature_type("VK_unknown"), 0u32);
+    assert_eq(wabi_vk_feature_name(46, dst.as_mut_slice()), 0usize);
+}
+
+@test
+fn instance_order_and_filtering() can(Panic) {
+    let names = "VK_KHR_win32_surfaceaaVK_KHR_win32_surfaceVK_KHR_surfaceXdebug_re\x70ortYbb";
+    let ends = [20usize, 21usize, 22usize, 42usize, 56usize, 70usize, 71usize, 72usize];
+    var dst = [99usize; 8];
+    assert_eq(wabi_vk_rewrite_instance(names[..42], ends[..4], dst.as_mut_slice()), 3usize);
+    assert(dst[0] == 1 && dst[1] == 2 && dst[2] == 4);
+    assert_eq(wabi_vk_merge_instance(names, ends[..], 4, dst.as_mut_slice()), 4usize);
+    assert(dst[0] == 1 && dst[1] == 2 && dst[2] == 8 && dst[3] == 6);
+    assert_eq(wabi_vk_merge_instance(names, ends[..], 5, dst.as_mut_slice()), 4usize);
+    assert(dst[2] == 4 && dst[3] == 6);
+    var buf = [0u8; 20];
+    assert_eq(wabi_vk_surface_name(false, buf.as_mut_slice()), 14usize);
+    assert(slice_eq(buf[..14], "VK_KHR_surface"));
+}
+
+@test
+fn device_preference_and_address_conflict() can(Panic) {
+    let names = "aaVK_EXT_buffer_device_addressVK_KHR_buffer_device_addressVK_KHR_maintenance1VK_KHR_swapchain";
+    let ends = [1usize, 2usize, 30usize, 58usize, 77usize, 93usize];
+    var dst = [99usize; 6];
+    assert_eq(wabi_vk_merge_device(names, ends[..], 3, dst.as_mut_slice()), 4usize);
+    assert(dst[0] == 0 && dst[1] == 2 && dst[2] == 5 && dst[3] == 4);
+    assert_eq(wabi_vk_merge_device(names, ends[..], 2, dst.as_mut_slice()), 4usize);
+    assert(dst[0] == 0 && dst[1] == 5 && dst[2] == 4 && dst[3] == 3);
+}
+
+@test
+fn malformed_lists_and_short_outputs() can(Panic) {
+    var dst = [42usize; 2];
+    let ends = [1usize, 2usize];
+    assert_eq(wabi_vk_merge_device("ab", ends[..], 2, dst.as_mut_slice()[..1]), 2usize);
+    assert(dst[0] == 0 && dst[1] == 42);
+    let invalid = 0xffffffffffffffffusize;
+    let reversed = [2usize, 1usize];
+    assert_eq(wabi_vk_merge_instance("ab", reversed[..], 1, dst.as_mut_slice()), invalid);
+    assert_eq(wabi_vk_merge_instance("a", ends[..], 1, dst.as_mut_slice()), invalid);
+    assert_eq(wabi_vk_merge_device("ab", ends[..], 3, dst.as_mut_slice()), invalid);
+    assert_eq(wabi_vk_merge_device("abc", ends[..], 0, dst.as_mut_slice()), invalid);
+    assert(dst[0] == 0 && dst[1] == 42);
+}
+
+@test
+fn layouts_and_handle_resolution() can(Panic) {
+    assert_eq(size_of::[WabiProperties](), 260usize);
+    assert_eq(size_of::[WabiCreateInfo](), 40usize);
+    var p = WabiProperties { name: [1u8; 256], spec_version: 0 };
+    let long_name = [65u8; 300];
+    wabi_vk_properties(long_name[..], 5, inout p);
+    assert(p.name[254] == 65 && p.name[255] == 0 && p.spec_version == 5);
+    wabi_vk_properties("abc", 9, inout p);
+    assert(p.name[3] == 0 && p.name[254] == 0 && p.spec_version == 9);
+    var info = WabiCreateInfo { s_type: 0, pad: 1, next: 0, flags: 0, pad2: 1, hinstance: 0, hwnd: 0 };
+    wabi_vk_create_info(11, 12, 13, 0x1234567800000001, inout info);
+    assert(info.s_type == 1000009000 && info.next == 11 && info.flags == 12 && info.hinstance == 13);
+    let windows = [WabiWindow { hwnd: 1, native_id: 2 }, WabiWindow { hwnd: 0x1234567800000001, native_id: 77 }];
+    assert_eq(wabi_vk_native_id(info, windows[..]), 77u64);
+    let surfaces = [WabiSurface { instance: 14, surface: 15, native_id: 77 }];
+    assert_eq(wabi_vk_surface_instance(0, 15, 16, surfaces[..]), 14u64);
+    assert_eq(wabi_vk_surface_instance(0, 17, 16, surfaces[..]), 16u64);
+    assert_eq(wabi_vk_surface_instance(18, 15, 16, surfaces[..]), 18u64);
+    assert_eq(wabi_vk_surface_instance(18, 0, 16, surfaces[..]), 0u64);
+}

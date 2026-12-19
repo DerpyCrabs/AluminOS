@@ -1,4 +1,7 @@
-use alloc::{string::String, vec::Vec};
+use crate::derpl_ffi::pe_loader::{
+    self as ffi, WpeExport, WpeInventory, WpeRange, WpeThunk, WpeTls, safe,
+};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Range;
 #[derive(Debug, PartialEq, Eq)]
 pub enum PeError {
@@ -9,23 +12,41 @@ pub enum PeError {
     Allocation,
 }
 pub(crate) type R<T> = Result<T, PeError>;
-pub(crate) fn slice(b: &[u8], p: usize, n: usize) -> R<&[u8]> {
-    b.get(p..p.checked_add(n).ok_or(PeError::Bounds)?)
-        .ok_or(PeError::Bounds)
+
+pub(crate) fn check(status: u32) -> R<()> {
+    Err(match status {
+        0 => return Ok(()),
+        1 => PeError::Bounds,
+        3 => PeError::Unsupported,
+        4 => PeError::Unresolved,
+        5 => PeError::Allocation,
+        _ => PeError::Invalid,
+    })
 }
-pub(crate) fn word(b: &[u8], p: usize) -> R<u16> {
-    Ok(u16::from_le_bytes(slice(b, p, 2)?.try_into().unwrap()))
+
+fn buffer<T: Default + Clone>(len: usize) -> R<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| PeError::Allocation)?;
+    values.resize(len, T::default());
+    Ok(values)
 }
-pub(crate) fn long(b: &[u8], p: usize) -> R<u32> {
-    Ok(u32::from_le_bytes(slice(b, p, 4)?.try_into().unwrap()))
-}
-fn quad(b: &[u8], p: usize) -> R<u64> {
-    Ok(u64::from_le_bytes(slice(b, p, 8)?.try_into().unwrap()))
-}
-fn name(b: &[u8], p: usize) -> R<&str> {
-    let s = b.get(p..).ok_or(PeError::Bounds)?;
-    core::str::from_utf8(&s[..s.iter().position(|v| *v == 0).ok_or(PeError::Bounds)?])
+
+fn name(b: &[u8], at: usize) -> R<&str> {
+    core::ffi::CStr::from_bytes_until_nul(b.get(at..).ok_or(PeError::Bounds)?)
+        .map_err(|_| PeError::Bounds)?
+        .to_str()
         .map_err(|_| PeError::Invalid)
+}
+
+impl From<DataDirectory> for WpeRange {
+    fn from(dir: DataDirectory) -> Self {
+        Self {
+            at: dir.rva as usize,
+            size: dir.size as usize,
+        }
+    }
 }
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x20b;
@@ -36,7 +57,9 @@ pub struct DataDirectory {
 }
 impl DataDirectory {
     pub fn range(self) -> R<Range<usize>> {
-        Ok(self.rva as usize..self.rva.checked_add(self.size).ok_or(PeError::Bounds)? as usize)
+        let mut end = 0;
+        check(ffi::wpe_range_end(self.into(), &mut end))?;
+        Ok(self.rva as usize..end)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +69,7 @@ pub enum SectionAccess {
     ReadExecute,
     ReadWriteExecute,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PeSection {
     pub name: [u8; 8],
     pub virtual_address: u32,
@@ -57,10 +80,10 @@ pub struct PeSection {
 }
 impl PeSection {
     pub fn access(&self) -> SectionAccess {
-        match self.characteristics & 0xa0000000 {
-            0x80000000 => SectionAccess::ReadWrite,
-            0x20000000 => SectionAccess::ReadExecute,
-            0xa0000000 => SectionAccess::ReadWriteExecute,
+        match ffi::wpe_access(self.characteristics) {
+            1 => SectionAccess::ReadWrite,
+            2 => SectionAccess::ReadExecute,
+            3 => SectionAccess::ReadWriteExecute,
             _ => SectionAccess::ReadOnly,
         }
     }
@@ -83,28 +106,39 @@ pub struct ExportDirectory {
     pub dll_name: String,
     pub ordinal_base: u32,
     pub entries: Vec<ExportEntry>,
+    names: Vec<usize>,
 }
 
 impl ExportDirectory {
-    pub fn find_by_name(&self, name: &str) -> Option<&ExportTarget> {
-        self.entries
-            .iter()
-            .find(|e| e.name.as_deref() == Some(name))
-            .map(|e| &e.target)
+    fn indexed(mut self) -> Self {
+        self.names = (0..self.entries.len()).filter(|&i| self.entries[i].name.is_some()).collect();
+        self.names.sort_unstable_by_key(|&i| (&self.entries[i].name, i));
+        self
     }
+
+    pub fn find_by_name(&self, name: &str) -> Option<&ExportTarget> {
+        let i = self.names.partition_point(|&i| self.entries[i].name.as_deref() < Some(name));
+        let e = &self.entries[*self.names.get(i)?];
+        (e.name.as_deref() == Some(name)).then_some(&e.target)
+    }
+
     pub fn find_by_ordinal(&self, ordinal: u16) -> Option<&ExportTarget> {
-        self.entries
-            .iter()
-            .find(|e| e.ordinal == ordinal)
-            .map(|e| &e.target)
+        let i = self.entries.partition_point(|e| e.ordinal < ordinal);
+        self.entries.get(i).filter(|e| e.ordinal == ordinal).map(|e| &e.target)
     }
 }
+
 #[derive(Debug)]
 pub struct PeImage<'a> {
-    pub exports: Option<ExportDirectory>,
+    pub bytes: &'a [u8],
+    metadata: Arc<PeMetadata>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeMetadata {
+    pub exports: Option<Arc<ExportDirectory>>,
     pub is_dll: bool,
     pub imports_dlls: Vec<String>,
-    pub bytes: &'a [u8],
     pub image_base: u64,
     pub size_of_image: u32,
     pub size_of_headers: u32,
@@ -119,340 +153,160 @@ pub struct PeImage<'a> {
     pub directories: [DataDirectory; 16],
     pub sections: Vec<PeSection>,
 }
+impl core::ops::Deref for PeImage<'_> {
+    type Target = PeMetadata;
+    fn deref(&self) -> &PeMetadata { &self.metadata }
+}
+impl core::ops::DerefMut for PeImage<'_> {
+    fn deref_mut(&mut self) -> &mut PeMetadata { Arc::make_mut(&mut self.metadata) }
+}
+
+/// The backing bytes and validated directory are always retained together.
+pub struct ParsedPe {
+    bytes: Arc<Vec<u8>>,
+    metadata: Arc<PeMetadata>,
+}
+impl ParsedPe {
+    pub fn parse(bytes: Arc<Vec<u8>>) -> R<Self> {
+        let metadata = PeImage::parse(&bytes)?.metadata;
+        Ok(Self { bytes, metadata })
+    }
+    pub fn image(&self) -> PeImage<'_> {
+        PeImage { bytes: &self.bytes, metadata: self.metadata.clone() }
+    }
+    pub fn image_for<'a>(&self, bytes: &'a Arc<Vec<u8>>) -> Option<PeImage<'a>> {
+        (Arc::ptr_eq(&self.bytes, bytes) || self.bytes == *bytes)
+            .then(|| PeImage { bytes, metadata: self.metadata.clone() })
+    }
+}
+
 impl<'a> PeImage<'a> {
     pub fn parse(bytes: &'a [u8]) -> R<Self> {
-        if slice(bytes, 0, 2)? != b"MZ" {
-            return Err(PeError::Invalid);
-        }
-        let p = long(bytes, 60)? as usize;
-        if p < 64
-            || slice(bytes, p, 4)? != b"PE\0\0"
-            || word(bytes, p + 4)? != IMAGE_FILE_MACHINE_AMD64
-        {
-            return Err(PeError::Invalid);
-        }
-        let count = word(bytes, p + 6)? as usize;
-        let length = word(bytes, p + 20)? as usize;
-        let o = slice(bytes, p + 24, length)?;
-        if word(o, 0)? != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
-            return Err(PeError::Unsupported);
-        }
-        let size_of_image = long(o, 56)?;
-        let size_of_headers = long(o, 60)?;
-        let entry_rva = long(o, 16)?;
-        let section_alignment = long(o, 32)?;
-        let table = p + 24 + length;
-        if count == 0
-            || size_of_headers > size_of_image
-            || size_of_headers as usize > bytes.len()
-            || table + count * 40 > size_of_headers as usize
-            || entry_rva >= size_of_image
-            || !section_alignment.is_power_of_two()
-        {
-            return Err(PeError::Invalid);
-        }
-        let mut directories = [DataDirectory::default(); 16];
-        let dirs = slice(
-            o,
-            112,
-            (long(o, 108)? as usize)
-                .checked_mul(8)
-                .ok_or(PeError::Bounds)?,
-        )?;
-        for (i, (dst, d)) in directories.iter_mut().zip(dirs.chunks_exact(8)).enumerate() {
-            *dst = DataDirectory {
-                rva: long(d, 0)?,
-                size: long(d, 4)?,
-            };
-            if dst.size != 0
-                && (dst.rva == 0
-                    || dst.range()?.end
-                        > if i == 4 {
-                            bytes.len()
-                        } else {
-                            size_of_image as usize
-                        })
-            {
-                return Err(PeError::Bounds);
-            }
-        }
-        let mut sections = Vec::new();
-        for s in slice(bytes, table, count * 40)?.chunks_exact(40) {
-            let section = PeSection {
-                name: s[..8].try_into().unwrap(),
-                virtual_size: long(s, 8)?,
-                virtual_address: long(s, 12)?,
-                raw_size: long(s, 16)?,
-                raw_offset: long(s, 20)?,
-                characteristics: long(s, 36)?,
-            };
-            if section.raw_size > 0 {
-                slice(
-                    bytes,
-                    section.raw_offset as usize,
-                    section.raw_size as usize,
-                )?;
-            }
-            let span = section.virtual_size.max(section.raw_size);
-            if section
-                .virtual_address
-                .checked_add(span)
-                .ok_or(PeError::Bounds)?
-                > size_of_image
-                || (span > 0 && section.virtual_address < size_of_headers)
-            {
-                return Err(PeError::Bounds);
-            }
-            sections.push(section)
-        }
-        let mut pe = Self {
-            exports: None,
-            imports_dlls: Vec::new(),
-            is_dll: word(bytes, p + 22)? & 0x2000 != 0,
+        let mut info = WpeInventory::default();
+        check(ffi::wpe_inventory(
             bytes,
-            image_base: quad(o, 24)?,
-            size_of_image,
-            size_of_headers,
-            entry_rva,
-            section_alignment,
-            size_of_stack_reserve: quad(o, 72)?,
-            size_of_stack_commit: quad(o, 80)?,
-            size_of_heap_reserve: quad(o, 88)?,
-            subsystem: word(o, 68)?,
-            file_characteristics: word(bytes, p + 22)?,
-            dll_characteristics: word(o, 70)?,
-            sections,
-            directories,
+            &mut info,
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut [],
+        ))?;
+        let mut sections = buffer(info.header.sections)?;
+        let mut directories = [WpeRange::default(); 16];
+        let mut names = buffer(info.names)?;
+        let mut entries = buffer(info.entries)?;
+        check(ffi::wpe_inventory(
+            bytes,
+            &mut info,
+            &mut sections,
+            &mut directories,
+            &mut names,
+            &mut entries,
+        ))?;
+
+        let h = info.header;
+        let exports = if directories[0].size == 0 {
+            None
+        } else {
+            let string = |at| name(bytes, at).map(String::from);
+            Some(Arc::new(ExportDirectory {
+                names: Vec::new(),
+                dll_name: if info.dll == usize::MAX {
+                    String::new()
+                } else {
+                    string(info.dll)?
+                },
+                ordinal_base: info.first as u32,
+                entries: entries
+                    .into_iter()
+                    .map(|e: WpeExport| {
+                        Ok(ExportEntry {
+                            ordinal: e.ordinal as u16,
+                            name: (e.name != usize::MAX).then(|| string(e.name)).transpose()?,
+                            target: if e.target == usize::MAX {
+                                ExportTarget::Rva(e.rva as u32)
+                            } else {
+                                ExportTarget::Forwarder(string(e.target)?)
+                            },
+                        })
+                    })
+                    .collect::<R<_>>()?,
+            }.indexed()))
         };
-        pe.exports = pe.parse_exports()?;
-        pe.imports_dlls = pe.dependencies()?;
-        Ok(pe)
+        let metadata = PeMetadata {
+            exports,
+            is_dll: info.is_dll,
+            imports_dlls: names
+                .into_iter()
+                .map(|at| name(bytes, at).map(String::from))
+                .collect::<R<_>>()?,
+            image_base: h.base,
+            size_of_image: h.size as u32,
+            size_of_headers: h.headers as u32,
+            entry_rva: h.entry as u32,
+            section_alignment: h.alignment as u32,
+            size_of_stack_reserve: h.stack,
+            size_of_stack_commit: h.commit,
+            size_of_heap_reserve: h.heap,
+            subsystem: h.subsystem as u16,
+            file_characteristics: h.flags as u16,
+            dll_characteristics: h.dll_flags as u16,
+            directories: directories.map(|d| DataDirectory {
+                rva: d.at as u32,
+                size: d.size as u32,
+            }),
+            sections: sections
+                .into_iter()
+                .map(|s| PeSection {
+                    name: s.name.to_le_bytes(),
+                    virtual_address: s.rva as u32,
+                    virtual_size: s.size as u32,
+                    raw_offset: s.offset as u32,
+                    raw_size: s.raw as u32,
+                    characteristics: s.flags as u32,
+                })
+                .collect(),
+        };
+        Ok(Self { bytes, metadata: Arc::new(metadata) })
     }
 
     pub fn imported_dll_names(&self) -> Vec<String> {
         self.imports_dlls.clone()
     }
 
-    /// Inspect the file without allocating SizeOfImage or running any initializer.
     pub fn file_imports(&self, delayed: bool) -> R<Vec<ImportDescriptor<'a>>> {
-        let dir = self.directories[if delayed { 13 } else { 1 }];
-        if dir.size == 0 { return Ok(Vec::new()); }
-        let table = slice(self.raw(dir.rva)?, 0, dir.size as usize)?;
-        decode_imports(table, delayed, |rva| self.raw(rva))
+        descriptors(
+            self.bytes,
+            self.directories[if delayed { 13 } else { 1 }],
+            false,
+            delayed,
+        )
     }
 
-    /// Size the TLS block before reserving a worker's address space. The
-    /// loaded directory is checked again after relocation.
     pub fn tls_storage(&self) -> R<usize> {
-        let dir = self.directories[9];
-        if dir.size == 0 { return Ok(0); }
-        if dir.size < 40 { return Err(PeError::Invalid); }
-        let bytes = self.raw(dir.rva)?;
-        let size = quad(bytes, 8)?.checked_sub(quad(bytes, 0)?).ok_or(PeError::Invalid)?;
-        if size > u64::from(self.size_of_image) { return Err(PeError::Bounds); }
-        (size as usize).checked_add(long(bytes, 32)? as usize).ok_or(PeError::Bounds)
+        let mut size = 0;
+        check(safe::wpe_tls_size(self.bytes, &mut size))?;
+        Ok(size)
     }
 
-    // Translate an RVA to the remaining file-backed bytes of its section.
-    fn raw(&self, rva: u32) -> R<&'a [u8]> {
-        if rva < self.size_of_headers {
-            return Ok(&self.bytes[rva as usize..self.size_of_headers as usize]);
-        }
-        for s in &self.sections {
-            if let Some(offset) = rva
-                .checked_sub(s.virtual_address)
-                .filter(|v| *v < s.raw_size)
-            {
-                return slice(
-                    self.bytes,
-                    s.raw_offset as usize + offset as usize,
-                    (s.raw_size - offset) as usize,
-                );
-            }
-        }
-        Err(PeError::Bounds)
-    }
-
-    /// Find a numeric resource in a file image without mapping its sections.
-    /// The three directory levels are type, name, and language.
     pub fn resource(&self, kind: u16, name: u16) -> Option<&'a [u8]> {
-        let dir = self.directories[2];
-        let b = self.raw(dir.rva).ok()?.get(..dir.size as usize)?;
-        let mut at = 0;
-        for key in [Some(kind), Some(name), None] {
-            let named = word(b, at+12).ok()? as usize;
-            let ids = word(b, at+14).ok()? as usize;
-            let first = at+16+named*8;
-            let entries = b.get(first..first+ids*8)?;
-            let entry = entries.chunks_exact(8).find(|e| key.is_none_or(|id| {
-                e[..4] == u32::from(id).to_le_bytes()
-            }))?;
-            let next = long(entry,4).ok()?;
-            if (next >> 31 != 0) != key.is_some() { return None; }
-            at = (next & 0x7fff_ffff) as usize;
-        }
-        let size = long(b,at+4).ok()? as usize;
-        self.raw(long(b,at).ok()?).ok()?.get(..size)
-    }
-
-    fn dependencies(&self) -> R<Vec<String>> {
-        let dir = self.directories[1];
-        let mut names = Vec::<String>::new();
-        if dir.size == 0 {
-            return Ok(names);
-        }
-        for descriptor in slice(self.raw(dir.rva)?, 0, dir.size as usize)?.chunks_exact(20) {
-            if descriptor.iter().all(|v| *v == 0) {
-                return Ok(names);
-            }
-            let dll = name(self.raw(long(descriptor, 12)?)?, 0)?;
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(dll)) {
-                names.push(dll.into());
-            }
-        }
-        Err(PeError::Invalid)
-    }
-
-    fn parse_exports(&self) -> R<Option<ExportDirectory>> {
-        let dir = self.directories[0];
-        if dir.size == 0 {
-            return Ok(None);
-        }
-        if dir.size < 40 {
-            return Err(PeError::Invalid);
-        }
-        let d = self.raw(dir.rva)?;
-        let dll_rva = long(d, 12)?;
-        let dll_name = if dll_rva == 0 {
-            String::new()
-        } else {
-            name(self.raw(dll_rva)?, 0)?.into()
-        };
-        let ordinal_base = long(d, 16)?;
-        let count = long(d, 20)? as usize;
-        let named = long(d, 24)? as usize;
-        let functions = slice(self.raw(long(d, 28)?)?, 0, count * 4)?;
-        let names = slice(self.raw(long(d, 32)?)?, 0, named * 4)?;
-        let ordinals = slice(self.raw(long(d, 36)?)?, 0, named * 2)?;
-        let range = dir.range()?;
-        let mut aliases = Vec::new();
-        for i in 0..named {
-            let index = word(ordinals, i * 2)? as usize;
-            if index >= count {
-                return Err(PeError::Invalid);
-            }
-            aliases.push((index, name(self.raw(long(names, i * 4)?)?, 0)?));
-        }
-        aliases.sort_unstable_by_key(|a| a.0);
-        let mut aliases = aliases.into_iter().peekable();
-        let mut entries = Vec::new();
-        for i in 0..count {
-            let rva = long(functions, i * 4)?;
-            if rva == 0 {
-                if aliases.peek().is_some_and(|a| a.0 == i) {
-                    return Err(PeError::Invalid);
-                }
-                continue;
-            }
-            if rva >= self.size_of_image {
-                return Err(PeError::Bounds);
-            }
-            let ordinal = ordinal_base
-                .checked_add(i as u32)
-                .and_then(|v| u16::try_from(v).ok())
-                .ok_or(PeError::Bounds)?;
-            let target = if range.contains(&(rva as usize)) {
-                let raw = self.raw(rva)?;
-                ExportTarget::Forwarder(
-                    name(&raw[..raw.len().min(range.end - rva as usize)], 0)?.into(),
-                )
-            } else {
-                ExportTarget::Rva(rva)
-            };
-            if aliases.peek().is_some_and(|a| a.0 == i) {
-                while let Some((_, alias)) = aliases.next_if(|a| a.0 == i) {
-                    entries.push(ExportEntry {
-                        ordinal,
-                        name: Some(alias.into()),
-                        target: target.clone(),
-                    });
-                }
-            } else {
-                entries.push(ExportEntry {
-                    ordinal,
-                    name: None,
-                    target,
-                });
-            }
-        }
-        Ok(Some(ExportDirectory {
-            dll_name,
-            ordinal_base,
-            entries,
-        }))
+        let mut r = WpeRange::default();
+        check(safe::wpe_resource(self.bytes, kind, name, &mut r)).ok()?;
+        self.bytes.get(r.at..r.at.checked_add(r.size)?)
     }
 }
+
 pub fn apply_relocations(image: &mut [u8], dir: DataDirectory, delta: i64) -> R<usize> {
-    let dir_range = dir.range()?;
-    // Pass 1: validate every block and target bounds with zero heap allocation
-    // before mutating `image`.
-    let mut count = 0usize;
-    let mut cursor = dir_range.clone();
-    while !cursor.is_empty() {
-        let rest = image.get(cursor.clone()).ok_or(PeError::Bounds)?;
-        let page = long(rest, 0)?;
-        let len = long(rest, 4)? as usize;
-        if len < 8 || len % 2 != 0 || len > rest.len() {
-            return Err(PeError::Invalid);
-        }
-        for e in slice(rest, 8, len - 8)?.chunks_exact(2) {
-            let v = word(e, 0)?;
-            let kind = v >> 12;
-            if kind == 0 {
-                continue;
-            }
-            let at = page.checked_add((v & 4095) as u32).ok_or(PeError::Bounds)? as usize;
-            let width = match kind {
-                3 => 4,
-                10 => 8,
-                _ => return Err(PeError::Unsupported),
-            };
-            slice(image, at, width)?;
-            if at < dir_range.end && at + width > dir_range.start {
-                return Err(PeError::Invalid);
-            }
-            count += 1;
-        }
-        cursor.start += len;
-    }
-    // Pass 2: apply validated relocations in place.
-    let mut cursor = dir_range;
-    while !cursor.is_empty() {
-        let page = long(image, cursor.start)?;
-        let len = long(image, cursor.start + 4)? as usize;
-        let entries_start = cursor.start + 8;
-        let entries_end = cursor.start + len;
-        let mut off = entries_start;
-        while off + 2 <= entries_end {
-            let v = word(image, off)?;
-            off += 2;
-            let kind = v >> 12;
-            if kind == 0 {
-                continue;
-            }
-            let at = (page + (v & 4095) as u32) as usize;
-            if kind == 3 {
-                let val = long(image, at)?.wrapping_add(delta as u32);
-                image[at..at + 4].copy_from_slice(&val.to_le_bytes());
-            } else {
-                let val = quad(image, at)?.wrapping_add_signed(delta);
-                image[at..at + 8].copy_from_slice(&val.to_le_bytes());
-            }
-        }
-        cursor.start += len;
-    }
+    let mut count = 0;
+    check(safe::wpe_relocate(
+        image,
+        dir.into(),
+        delta as u64,
+        &mut count,
+    ))?;
     Ok(count)
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSymbol<'a> {
     Name(&'a str),
@@ -466,105 +320,96 @@ pub struct ImportDescriptor<'a> {
     pub symbols: Vec<ImportSymbol<'a>>,
 }
 pub fn imports(image: &[u8], dir: DataDirectory) -> R<Vec<ImportDescriptor<'_>>> {
-    if dir.size == 0 { return Ok(Vec::new()); }
-    let descriptors = decode_imports(image.get(dir.range()?).ok_or(PeError::Bounds)?, false, |rva| {
-        image.get(rva as usize..).ok_or(PeError::Bounds)
-    })?;
-    for d in &descriptors {
-        slice(image, d.first_thunk as usize, (d.symbols.len() + 1) * 8)?;
-    }
-    Ok(descriptors)
+    descriptors(image, dir, true, false)
 }
 
-fn decode_imports<'a>(
-    table: &'a [u8],
-    delayed: bool,
-    at: impl Fn(u32) -> R<&'a [u8]>,
-) -> R<Vec<ImportDescriptor<'a>>> {
-    let mut result = Vec::new();
-    for d in table.chunks_exact(if delayed { 32 } else { 20 }) {
-        if d.iter().all(|v| *v == 0) { return Ok(result); }
-        let (name_rva, original_first_thunk, first_thunk) = if delayed {
-            // ImgDelayDescr with dlattrRva. A legacy VA descriptor cannot
-            // represent a general PE32+ image and must not be read as RVAs.
-            if long(d, 0)? != 1 { return Err(PeError::Unsupported); }
-            (long(d, 4)?, long(d, 16)?, long(d, 12)?)
-        } else {
-            (long(d, 12)?, long(d, 0)?, long(d, 16)?)
-        };
-        if first_thunk == 0 || name_rva == 0 || (delayed && original_first_thunk == 0) {
-            return Err(PeError::Invalid);
-        }
-        let lookup = at(if original_first_thunk == 0 { first_thunk } else { original_first_thunk })?;
-        let mut symbols = Vec::new();
-        loop {
-            let v = quad(lookup, symbols.len() * 8)?;
-            if v == 0 { break; }
-            symbols.push(if v >> 63 != 0 {
-                ImportSymbol::Ordinal(v as u16)
-            } else {
-                let rva = u32::try_from(v).map_err(|_| PeError::Invalid)?;
-                ImportSymbol::Name(name(at(rva)?, 2)?)
-            });
-        }
-        // A file's writable IAT can be zero-fill. The actual loader must
-        // additionally check the mapped destination including the terminator.
-        result.push(ImportDescriptor {
-            dll: name(at(name_rva)?, 0)?,
-            original_first_thunk,
-            first_thunk,
-            symbols,
-        });
+fn descriptors(
+    bytes: &[u8],
+    dir: DataDirectory,
+    mapped: bool,
+    delay: bool,
+) -> R<Vec<ImportDescriptor<'_>>> {
+    let (mut count, mut total) = (0, 0);
+    check(ffi::wpe_imports(
+        bytes,
+        dir.into(),
+        mapped,
+        delay,
+        &mut [],
+        &mut [],
+        &mut count,
+        &mut total,
+    ))?;
+    if count == 0 {
+        return Ok(Vec::new());
     }
-    Err(PeError::Invalid)
+    let mut desc = buffer(count)?;
+    let mut rows = buffer(total)?;
+    check(ffi::wpe_imports(
+        bytes,
+        dir.into(),
+        mapped,
+        delay,
+        &mut desc,
+        &mut rows,
+        &mut count,
+        &mut total,
+    ))?;
+    let mut rows = rows.into_iter();
+    desc.into_iter()
+        .map(|d| {
+            Ok(ImportDescriptor {
+                dll: name(bytes, d.dll)?,
+                original_first_thunk: d.lookup as u32,
+                first_thunk: d.iat as u32,
+                symbols: rows
+                    .by_ref()
+                    .take(d.index)
+                    .map(|t: WpeThunk| {
+                        if t.ordinal == usize::MAX {
+                            Ok(ImportSymbol::Name(name(bytes, t.name)?))
+                        } else {
+                            Ok(ImportSymbol::Ordinal(t.ordinal as u16))
+                        }
+                    })
+                    .collect::<R<_>>()?,
+            })
+        })
+        .collect()
 }
+
 pub fn resolve_iat(
     image: &mut [u8],
     dir: DataDirectory,
     resolve: &mut dyn FnMut(&str, ImportSymbol<'_>) -> Option<u64>,
 ) -> R<usize> {
-    let mut writes = Vec::new();
+    let mut values = Vec::new();
     for d in imports(image, dir)? {
-        for (i, s) in d.symbols.into_iter().enumerate() {
-            writes.push((
-                d.first_thunk as usize + i * 8,
-                resolve(d.dll, s).ok_or(PeError::Unresolved)?,
-            ))
+        for symbol in d.symbols {
+            let address = resolve(d.dll, symbol).ok_or(PeError::Unresolved)?;
+            values.extend_from_slice(&address.to_le_bytes());
         }
     }
-    for &(at, v) in &writes {
-        image[at..at + 8].copy_from_slice(&v.to_le_bytes())
-    }
-    Ok(writes.len())
+    let mut count = 0;
+    check(ffi::wpe_patch_mapped(
+        image,
+        dir.into(),
+        &values,
+        &mut count,
+    ))?;
+    Ok(count)
 }
+
 pub fn find_export(image: &[u8], dir: DataDirectory, symbol: ImportSymbol<'_>) -> R<Option<u32>> {
-    if dir.size == 0 {
-        return Ok(None);
-    }
-    let d = image.get(dir.range()?).ok_or(PeError::Bounds)?;
-    let count = long(d, 20)?;
-    let index = match symbol {
-        ImportSymbol::Ordinal(n) => (n as u32).checked_sub(long(d, 16)?),
-        ImportSymbol::Name(s) => {
-            let mut found = None;
-            for i in 0..long(d, 24)? as usize {
-                if name(image, long(image, long(d, 32)? as usize + 4 * i)? as usize)? == s {
-                    found = Some(word(image, long(d, 36)? as usize + 2 * i)? as u32);
-                    break;
-                }
-            }
-            found
-        }
+    let (name, ordinal) = match symbol {
+        ImportSymbol::Name(s) => (s.as_bytes(), usize::MAX),
+        ImportSymbol::Ordinal(n) => (&[][..], usize::from(n)),
     };
-    let Some(i) = index.filter(|i| *i < count) else {
-        return Ok(None);
-    };
-    let v = long(image, long(d, 28)? as usize + 4 * i as usize)?;
-    if v as usize >= image.len() {
-        return Err(PeError::Bounds);
-    }
-    Ok((v != 0).then_some(v))
+    let mut rva = 0;
+    check(safe::wpe_find(image, dir.into(), name, ordinal, &mut rva))?;
+    Ok((rva != 0).then_some(rva as u32))
 }
+
 #[derive(Debug)]
 pub struct TlsDirectory {
     pub raw_data: Range<usize>,
@@ -574,37 +419,53 @@ pub struct TlsDirectory {
 }
 impl TlsDirectory {
     pub fn parse(image: &[u8], dir: DataDirectory, loaded_base: u64) -> R<Self> {
-        let d = image.get(dir.range()?).ok_or(PeError::Bounds)?;
-        slice(d, 0, 40)?;
-        let offset = |va: u64| {
-            usize::try_from(va.checked_sub(loaded_base).ok_or(PeError::Bounds)?)
-                .map_err(|_| PeError::Bounds)
-        };
-        let raw_data = match (quad(d, 0)?, quad(d, 8)?) {
-            (0, 0) => 0..0,
-            (a, b) => offset(a)?..offset(b)?,
-        };
-        image.get(raw_data.clone()).ok_or(PeError::Bounds)?;
-        let address_of_index = quad(d, 16)?;
-        slice(image, offset(address_of_index)?, 4)?;
-        let mut callback_vas = Vec::new();
-        let va = quad(d, 24)?;
-        if va != 0 {
-            let mut at = offset(va)?;
-            loop {
-                let v = quad(image, at)?;
-                if v == 0 {
-                    break;
-                }
-                callback_vas.push(v);
-                at += 8
-            }
-        }
+        let mut tls = WpeTls::default();
+        check(safe::wpe_tls(image, dir.into(), loaded_base, &mut tls))?;
+        let callbacks = &image[tls.callbacks..tls.callbacks + tls.count * 8];
         Ok(Self {
-            raw_data,
-            address_of_index,
-            callback_vas,
-            size_of_zero_fill: long(d, 32)?,
+            raw_data: tls.raw..tls.raw + tls.size,
+            address_of_index: tls.index,
+            callback_vas: callbacks
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .collect(),
+            size_of_zero_fill: tls.fill as u32,
         })
     }
+}
+
+#[test]
+fn mapped_iat_is_transactional_without_file_headers() {
+    let dir = DataDirectory { rva: 0, size: 40 };
+    let mut image = [0; 104];
+    image[..4].copy_from_slice(&40u32.to_le_bytes());
+    image[12..16].copy_from_slice(&64u32.to_le_bytes());
+    image[16..20].copy_from_slice(&80u32.to_le_bytes());
+    image[40..48].copy_from_slice(&0x8000000000000001u64.to_le_bytes());
+    image[48..56].copy_from_slice(&0x8000000000000002u64.to_le_bytes());
+    image[64..69].copy_from_slice(b"a.dll");
+    let before = image;
+    assert_eq!(
+        resolve_iat(&mut image, dir, &mut |_, s| (s == ImportSymbol::Ordinal(1))
+            .then_some(99)),
+        Err(PeError::Unresolved)
+    );
+    assert_eq!(image, before);
+    assert_eq!(
+        resolve_iat(&mut image, dir, &mut |dll, _| (dll == "a.dll")
+            .then_some(99)),
+        Ok(2)
+    );
+    assert_eq!(image[88..96], 99u64.to_le_bytes());
+    assert_eq!(
+        DataDirectory {
+            rva: u32::MAX,
+            size: 1
+        }
+        .range(),
+        Err(PeError::Bounds)
+    );
 }

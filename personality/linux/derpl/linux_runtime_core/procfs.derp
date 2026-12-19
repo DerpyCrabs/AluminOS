@@ -1,0 +1,344 @@
+import std.core.text.{ slice_eq, slice_find_byte, slice_starts_with, parse_u64 };
+import wire.{ put, copy, clear };
+import security.{ CRED_WORDS };
+
+@view
+struct Writer { data: MutSlice[u8], pos: usize }
+impl Writer {
+    fn text(inout self, s: Slice[u8]) {
+        if self.pos <= self.data.len() && s.len() <= self.data.len() - self.pos { copy(self.data, self.pos, s); }
+        self.pos += s.len();
+    }
+    fn byte(inout self, c: u8) {
+        if self.pos < self.data.len() { self.data[self.pos] = c; }
+        self.pos += 1;
+    }
+    fn number(inout self, value: u64, base: u64, width: usize) {
+        let digits = "0123456789abcdef";
+        var buf = [0u8; 24];
+        var i = 24usize;
+        var v = value;
+        while true {
+            i -= 1; buf[i] = digits[(v % base) as usize]; v /= base;
+            if v == 0 && 24 - i >= width { break; }
+        }
+        self.text(buf[i..]);
+    }
+    fn dec(inout self, n: u64) { self.number(n, 10, 1); }
+    fn line(inout self, n: u64) { self.dec(n); self.byte(10); }
+    fn result(self) -> i64 {
+        return if self.pos > self.data.len() && self.data.len() != 0 { -34 } else { self.pos as i64 };
+    }
+}
+@repr(C)
+pub struct LrcProc {
+    pub pid: u32 = 1, pub ppid: u32 = 0, pub threads: u32 = 1, pub cpus: u32 = 1, pub machine: u32 = 62,
+    pub uptime_ns: u64 = 0, pub idle_ns: u64 = 0, pub total_kb: u64 = 32768000, pub free_kb: u64 = 24576000,
+    pub virtual_kb: u64 = 0, pub rss_kb: u64 = 0, pub start_ticks: u64 = 1, pub user_ticks: u64 = 0, pub system_ticks: u64 = 0,
+    pub running: u32 = 1, pub tasks: u32 = 1, pub load1: u32 = 0, pub load5: u32 = 0, pub load15: u32 = 0,
+    pub fd: i32 = -1, pub flags: u32 = 0, pub offset: u64 = 0, pub inode: u64 = 0, pub mount_id: u64 = 1,
+    pub drm_vendor: u32 = 0x10de, pub drm_device: u32 = 0, pub drm_vram: u64 = 0,
+}
+@export("C")
+pub fn lrc_dirent64(ino: u64, next: u64, kind: u8, name: Slice[u8], out: MutSlice[u8]) -> i64 {
+    if name.len() == 0 || name.len() > 255 { return -22; }
+    for i in 0usize..name.len() { if name[i] == 0 || name[i] == '/' { return -22; } }
+    let size = (name.len() + 27) & ~7usize;
+    if !clear(out, size) { return -22; }
+    put(out, 0, ino, 8); put(out, 8, next, 8); put(out, 16, size as u64, 2); out[18] = kind;
+    copy(out, 19, name); return size as i64;
+}
+@export("C")
+pub fn lrc_proc_dents(task: bool, ids: Slice[u64], start: usize, out: MutSlice[u8]) -> i64 {
+    var used = 0usize;
+    var i = start;
+    while i < ids.len() + 2 {
+        var name = [0u8; 24];
+        var ino = 1u64;
+        var kind = 4u8;
+        var len = 1usize;
+        if i < 2 {
+            name[0] = '.'; name[1] = '.'; len = i + 1;
+            if i == 0 { ino = if task { 53u64 } else { 52u64 }; }
+        } else {
+            let id = ids[i - 2];
+            if id > 0x7fffffff { return -22; }
+            ino = 100 + id; kind = if task { 4u8 } else { 10u8 };
+            var w = Writer { data: name.as_mut_slice(), pos: 0 };
+            w.dec(id); len = w.pos;
+        }
+        let n = lrc_dirent64(ino, (i + 1) as u64, kind, name[..len], out[used..]);
+        if n < 0 { return if used == 0 { n } else { used as i64 }; }
+        used += n as usize; i += 1;
+    }
+    return used as i64;
+}
+fn comm(inout w: Writer, creds: Slice[u64]) {
+    for i in 0usize..15usize {
+        let c = (creds[10 + i / 8] >> ((i % 8) * 8)) as u8;
+        if c == 0 { break; }
+        w.byte(c);
+    }
+}
+fn limits(inout w: Writer, creds: Slice[u64]) {
+    w.text("Limit                     Soft Limit           Hard Limit           Units\n");
+    for i in 0usize..16usize {
+        let title = match i {
+            0 => "Max cpu time", 1 => "Max file size", 2 => "Max data size", 3 => "Max stack size",
+            4 => "Max core file size", 5 => "Max resident set", 6 => "Max processes", 7 => "Max open files",
+            8 => "Max locked memory", 9 => "Max address space", 10 => "Max file locks", 11 => "Max pending signals",
+            12 => "Max msgqueue size", 13 => "Max nice priority", 14 => "Max realtime priority", _ => "Max realtime timeout",
+        };
+        let begin = w.pos; w.text(title);
+        while w.pos - begin < 26 { w.byte(' '); }
+        for j in 0usize..2usize {
+            let v = creds[12 + i * 2 + j];
+            let p = w.pos;
+            if v == u64.MAX { w.text("unlimited"); } else { w.dec(v); }
+            while w.pos - p < 21 { w.byte(' '); }
+        }
+        w.text(match i { 0 => "seconds", 6 => "processes", 7 => "files", 10 => "locks", 11 => "signals", 13 | 14 => "", 15 => "us", _ => "bytes" });
+        w.byte(10);
+    }
+}
+fn status(inout w: Writer, c: LrcProc, state: Slice[u64]) {
+    w.text("Name:\t"); comm(inout w, state);
+    w.text("\nUmask:\t"); w.number(state[6], 8, 4);
+    w.text("\nState:\tR (running)\nTgid:\t"); w.line(c.pid as u64);
+    w.text("Pid:\t"); w.line(c.pid as u64); w.text("PPid:\t"); w.line(c.ppid as u64);
+    for r in 0usize..2usize {
+        w.text(if r == 0 { "Uid:" } else { "Gid:" });
+        for i in 0usize..4usize { w.byte(9); w.dec(state[r * 3 + (if i == 3 { 1usize } else { i })]); }
+        w.byte(10);
+    }
+    w.text("VmSize:\t"); w.dec(c.virtual_kb); w.text(" kB\nVmRSS:\t"); w.dec(c.rss_kb);
+    w.text(" kB\nThreads:\t"); w.line(c.threads as u64); w.text("NoNewPrivs:\t"); w.line(state[7]);
+}
+fn proc_stat(inout w: Writer, c: LrcProc, state: Slice[u64]) {
+    w.dec(c.pid as u64); w.text(" ("); comm(inout w, state); w.text(") R");
+    for field in 4usize..53usize {
+        w.byte(' ');
+        if field == 8 { w.text("-1"); continue; }
+        w.dec(match field {
+                4 => c.ppid as u64, 5 | 6 => c.pid as u64, 14 => c.user_ticks, 15 => c.system_ticks, 18 => 20u64,
+                20 => c.threads as u64, 22 => c.start_ticks, 23 => c.virtual_kb *% 1024, 24 => c.rss_kb / 4, 25 => state[23], _ => 0u64,
+            });
+    }
+    w.byte(10);
+}
+fn maps_text(inout w: Writer, maps: Slice[u64], extended: bool) -> i64 {
+    if maps.len() % 3 != 0 { return -22; }
+    for i in 0usize..(maps.len() / 3) {
+        let p = i * 3;
+        let lo = maps[p]; let hi = maps[p + 1];
+        if hi < lo { return -22; }
+        w.number(lo, 16, 12); w.byte('-'); w.number(hi, 16, 12);
+        w.text(match maps[p + 2] { 0 => " rw-p", 1 => " r--p", 2 => " r-xp", 3 => " rw-s", _ => " ---p" });
+        w.text(" 00000000 00:00 0\n");
+        if extended {
+            w.text("Size: "); w.dec((hi - lo) / 1024); w.text(" kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\n");
+        }
+    }
+    return w.result();
+}
+fn cpu_range(inout w: Writer, n: u32) {
+    w.byte('0'); if n > 1 { w.byte('-'); w.dec((n - 1) as u64); } w.byte(10);
+}
+fn cpu_file(inout w: Writer, path: Slice[u8], c: LrcProc) -> i64 {
+    if slice_eq(path, "online") || slice_eq(path, "present") || slice_eq(path, "possible") { cpu_range(inout w, c.cpus); }
+    else if slice_eq(path, "offline") { w.byte(10); }
+    else if slice_eq(path, "kernel_max") { w.line((c.cpus - 1) as u64); }
+    else if slice_starts_with(path, "cpu") {
+        let off = match slice_find_byte(path, '/') { Some(v) => v, None => return -2 };
+        let id = match parse_u64(path[3..off]) { Some(v) => v, None => return -2 };
+        if id >= c.cpus as u64 { return -2; }
+        let tail = path[off..];
+        if slice_eq(tail, "/online") { w.line(1); }
+        else if slice_eq(tail, "/topology/core_id") || slice_eq(tail, "/topology/thread_siblings_list") || slice_eq(tail, "/topology/core_cpus_list") { w.line(id); }
+        else if slice_eq(tail, "/topology/physical_package_id") || slice_eq(tail, "/topology/die_id") { w.line(0); }
+        else if slice_eq(tail, "/topology/core_siblings_list") || slice_eq(tail, "/topology/package_cpus_list") { cpu_range(inout w, c.cpus); }
+        else { return -2; }
+    } else { return -2; }
+    return w.result();
+}
+fn drm_file(inout w: Writer, name: Slice[u8], c: LrcProc) -> i64 {
+    let slash = match slice_find_byte(name, '/') { Some(i) => i, None => return -2 };
+    let card = slice_eq(name[..slash], "card0");
+    if !card && !slice_eq(name[..slash], "renderD128") { return -2; }
+    let rest = name[slash..];
+    if slice_eq(rest, "/dev") { w.text(if card { "226:0\n" } else { "226:128\n" }); }
+    else if slice_eq(rest, "/device/vendor") || slice_eq(rest, "/device/device") {
+        w.text("0x"); w.number((if slice_eq(rest, "/device/vendor") { c.drm_vendor } else { c.drm_device }) as u64, 16, 4); w.byte(10);
+    } else if slice_eq(rest, "/device/mem_info_vram_total") { w.line(c.drm_vram); }
+    else if slice_eq(rest, "/device/uevent") {
+        w.text("PCI_ID="); w.number(c.drm_vendor as u64, 16, 4); w.byte(':'); w.number(c.drm_device as u64, 16, 4); w.byte(10);
+    } else if slice_eq(rest, "/uevent") {
+        w.text("MAJOR=226\nMINOR="); w.line(if card { 0u64 } else { 128u64 });
+        w.text("DEVNAME=dri/"); w.text(name[..slash]); w.byte(10);
+    } else { return -2; }
+    return w.result();
+}
+fn hundredths(inout w: Writer, n: u64) { w.dec(n / 100); w.byte('.'); w.number(n % 100, 10, 2); }
+fn descriptor(inout w: Writer, path: Slice[u8], c: LrcProc, target: Slice[u8]) -> i64 {
+    let info = slice_starts_with(path, "/proc/self/fdinfo/");
+    let off = if info { 18usize } else if slice_starts_with(path, "/dev/fd/") { 8usize } else { 14usize };
+    let fd = match parse_u64(path[off..]) { Some(n) => n, None => return -2 };
+    if c.fd < 0 || fd != c.fd as u64 { return -2; }
+    if info {
+        w.text("pos:\t"); w.line(c.offset); w.text("flags:\t0"); w.number(c.flags as u64, 8, 1);
+        w.text("\nmnt_id:\t"); w.line(c.mount_id); w.text("ino:\t"); w.line(c.inode);
+    } else { w.text(target); }
+    return w.result();
+}
+
+// payload is the requested exe, cwd, root, descriptor target, argument block or auxv.
+// maps are triples of start, exclusive end and permissions. An empty out measures.
+@export("C")
+pub fn lrc_virtual(path: Slice[u8], c: LrcProc, state: Slice[u64], payload: Slice[u8], maps: Slice[u64], out: MutSlice[u8]) -> i64 {
+    if state.len() < CRED_WORDS || c.cpus == 0 || c.cpus > 4096 || c.virtual_kb > u64.MAX / 1024 { return -22; }
+    var w = Writer { data: out[..], pos: 0 };
+    if slice_eq(path, "/proc/self/status") { status(inout w, c, state); }
+    else if slice_eq(path, "/proc/self/stat") { proc_stat(inout w, c, state); }
+    else if slice_eq(path, "/proc/self/comm") { comm(inout w, state); w.byte(10); }
+    else if slice_eq(path, "/proc/self/limits") { limits(inout w, state); }
+    else if slice_eq(path, "/proc/self/oom_score_adj") {
+        let n = state[44] as i64;
+        if n < 0 { w.byte('-'); w.line(0u64 -% state[44]); } else { w.line(state[44]); }
+    } else if slice_eq(path, "/proc/self/exe") || slice_eq(path, "/proc/self/cwd") || slice_eq(path, "/proc/self/root") || slice_eq(path, "/proc/self/auxv") {
+        w.text(payload);
+    } else if slice_eq(path, "/proc/self/cmdline") {
+        w.text(payload); if payload.len() != 0 && payload[payload.len() - 1] != 0 { w.byte(0); }
+    } else if slice_eq(path, "/proc/self/maps") || slice_eq(path, "/proc/self/smaps") {
+        return maps_text(inout w, maps, slice_eq(path, "/proc/self/smaps"));
+    } else if slice_starts_with(path, "/proc/self/fd/") || slice_starts_with(path, "/proc/self/fdinfo/") || slice_starts_with(path, "/dev/fd/") {
+        return descriptor(inout w, path, c, payload);
+    } else if slice_eq(path, "/proc/self/mounts") || slice_eq(path, "/proc/mounts") {
+        w.text("rootfs / ext4 rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
+    } else if slice_eq(path, "/proc/self/mountinfo") {
+        w.text("1 0 0:1 / / rw - ext4 rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n4 1 0:32 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+    } else if slice_eq(path, "/proc/cpuinfo") {
+        for i in 0u32..c.cpus {
+            w.text("processor\t: "); w.line(i as u64);
+            if payload.len() > 0 { w.text(payload); w.byte(10); }
+            else if c.machine == 183 { w.text("CPU architecture: 8\nFeatures\t: fp asimd\n\n"); }
+            else { w.text("model name\t: AluminOS x86_64\nflags\t\t: fpu tsc sse sse2 syscall lm\n\n"); }
+        }
+    } else if slice_eq(path, "/proc/meminfo") {
+        w.text("MemTotal: "); w.dec(c.total_kb); w.text(" kB\nMemFree: "); w.dec(c.free_kb);
+        w.text(" kB\nMemAvailable: "); w.dec(c.free_kb); w.text(" kB\n");
+    } else if slice_eq(path, "/proc/stat") {
+        for i in 0u32..(c.cpus + 1) {
+            w.text("cpu"); if i != 0 { w.dec((i - 1) as u64); }
+            let div = if i == 0 { 1u64 } else { c.cpus as u64 };
+            w.byte(' '); w.dec(c.user_ticks / div); w.text(" 0 "); w.dec(c.system_ticks / div); w.byte(' ');
+            w.dec(c.idle_ns / 10000000 / div); w.text(" 0 0 0 0 0 0\n");
+        }
+        w.text("procs_running "); w.line(c.running as u64);
+    } else if slice_eq(path, "/proc/uptime") {
+        hundredths(inout w, c.uptime_ns / 10000000); w.byte(' '); hundredths(inout w, c.idle_ns / 10000000); w.byte(10);
+    } else if slice_eq(path, "/proc/loadavg") {
+        hundredths(inout w, c.load1 as u64); w.byte(' '); hundredths(inout w, c.load5 as u64); w.byte(' '); hundredths(inout w, c.load15 as u64);
+        w.byte(' '); w.dec(c.running as u64); w.byte('/'); w.dec(c.tasks as u64); w.byte(' '); w.line(c.pid as u64);
+    } else if slice_starts_with(path, "/sys/devices/system/cpu/") { return cpu_file(inout w, path[24..], c); }
+    else if slice_starts_with(path, "/sys/class/drm/") { return drm_file(inout w, path[15..], c); }
+    else if slice_eq(path, "/etc/passwd") {
+        w.text("root:x:0:0:root:/root:/bin/sh\nlinux:x:"); w.dec(state[0]); w.byte(':'); w.dec(state[3]); w.text(":Linux:/home/linux:/bin/sh\n");
+    } else if slice_eq(path, "/etc/group") { w.text("root:x:0:\nlinux:x:"); w.dec(state[3]); w.text(":linux\n"); }
+    else if slice_eq(path, "/etc/hosts") { w.text("127.0.0.1 localhost\n::1 localhost\n"); }
+    else if slice_eq(path, "/etc/resolv.conf") { w.text("nameserver 127.0.0.53\noptions attempts:2 timeout:3\n"); }
+    else if slice_eq(path, "/etc/nsswitch.conf") { w.text("hosts: files dns\n"); }
+    else if slice_eq(path, "/proc/version") { w.text("Linux version 6.12.0-aluminos #1 SMP PREEMPT_DYNAMIC AluminOS\n"); }
+    else if slice_eq(path, "/proc/filesystems") { w.text("nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\n\text4\n"); }
+    else if slice_eq(path, "/proc/sys/kernel/ostype") { w.text("Linux\n"); }
+    else if slice_eq(path, "/proc/sys/kernel/osrelease") { w.text("6.12.0-aluminos\n"); }
+    else if slice_eq(path, "/proc/sys/kernel/hostname") { w.text("aluminos\n"); }
+    else if slice_eq(path, "/proc/sys/kernel/pid_max") { w.line(4194304); }
+    else if slice_eq(path, "/proc/sys/kernel/threads-max") { w.line(512); }
+    else if slice_eq(path, "/proc/sys/kernel/randomize_va_space") { w.line(2); }
+    else if slice_eq(path, "/proc/sys/vm/overcommit_memory") { w.line(0); }
+    else if slice_eq(path, "/proc/sys/vm/max_map_count") { w.line(1048576); }
+    else if slice_eq(path, "/proc/sys/vm/mmap_min_addr") { w.line(4096); }
+    else if slice_eq(path, "/dev/stdin") { w.text("/proc/self/fd/0"); }
+    else if slice_eq(path, "/dev/stdout") { w.text("/proc/self/fd/1"); }
+    else if slice_eq(path, "/dev/stderr") { w.text("/proc/self/fd/2"); }
+    else if slice_eq(path, "/dev/null") { return 0; }
+    else if slice_eq(path, "/dev/zero") { let n = w.data.len(); let _ = clear(w.data, n); return n as i64; }
+    else if slice_eq(path, "/dev/random") || slice_eq(path, "/dev/urandom") { w.text(payload); }
+    else { return -2; }
+    return w.result();
+}
+
+// Each name starts with its directory-entry type. Dynamic suffixes are
+// generated from the same CPU count or descriptor snapshot as the file data.
+fn entries(path: Slice[u8]) -> Slice[u8] {
+    if slice_eq(path, "/proc") { return "lself\0fcpuinfo\0fmeminfo\0fuptime\0fstat\0fversion\0floadavg\0ffilesystems\0lmounts\0dsys\0"; }
+    if slice_eq(path, "/proc/self") { return "fstatus\0fstat\0fcmdline\0lexe\0fmaps\0fsmaps\0dfd\0dfdinfo\0dtask\0flimits\0fmounts\0fmountinfo\0foom_score_adj\0fcomm\0fauxv\0lcwd\0lroot\0"; }
+    if slice_eq(path, "/proc/sys") { return "dkernel\0dvm\0"; }
+    if slice_eq(path, "/proc/sys/kernel") { return "fostype\0fosrelease\0fhostname\0fpid_max\0fthreads-max\0frandomize_va_space\0"; }
+    if slice_eq(path, "/proc/sys/vm") { return "fovercommit_memory\0fmax_map_count\0fmmap_min_addr\0"; }
+    if slice_eq(path, "/dev") { return "cnull\0czero\0curandom\0crandom\0ctty\0cconsole\0caluminos-vulkan\0ddri\0dshm\0lfd\0lstdin\0lstdout\0lstderr\0"; }
+    if slice_eq(path, "/dev/dri") { return "crenderD128\0"; }
+    if slice_eq(path, "/etc") { return "fhosts\0fresolv.conf\0fnsswitch.conf\0fpasswd\0fgroup\0"; }
+    if slice_eq(path, "/sys") { return "ddevices\0dclass\0"; }
+    if slice_eq(path, "/sys/class") { return "ddrm\0"; }
+    if slice_eq(path, "/sys/class/drm") { return "lcard0\0lrenderD128\0"; }
+    if slice_eq(path, "/sys/class/drm/card0") || slice_eq(path, "/sys/class/drm/renderD128") { return "fdev\0fuevent\0ldevice\0"; }
+    if slice_eq(path, "/sys/class/drm/card0/device") || slice_eq(path, "/sys/class/drm/renderD128/device") { return "fvendor\0fdevice\0fuevent\0fmem_info_vram_total\0"; }
+    if slice_eq(path, "/sys/devices") { return "dsystem\0"; }
+    if slice_eq(path, "/sys/devices/system") { return "dcpu\0"; }
+    if slice_eq(path, "/sys/devices/system/cpu") { return "fonline\0fpossible\0fpresent\0foffline\0fkernel_max\0"; }
+    return "";
+}
+@export("C")
+pub fn lrc_virtual_dents(path: Slice[u8], cpus: u32, ids: Slice[u64], start: usize, out: MutSlice[u8]) -> i64 {
+    if slice_eq(path, "/proc/self/task") || slice_eq(path, "/proc/self/fd") || slice_eq(path, "/dev/fd") {
+        return lrc_proc_dents(slice_eq(path, "/proc/self/task"), ids, start, out);
+    }
+    if cpus == 0 || cpus > 4096 { return -22; }
+    let cpu = slice_eq(path, "/sys/devices/system/cpu");
+    let info = slice_eq(path, "/proc/self/fdinfo");
+    let extra = if cpu { cpus as usize } else if info { ids.len() } else { 0usize };
+    var names = entries(path);
+    if slice_starts_with(path, "/sys/devices/system/cpu/cpu") {
+        let tail = path[27..];
+        let n = match slice_find_byte(tail, '/') { Some(i) => i, None => tail.len() };
+        let id = match parse_u64(tail[..n]) { Some(v) => v, None => return -2 };
+        if id >= cpus as u64 { return -2; }
+        if n == tail.len() { names = "fonline\0dtopology\0"; }
+        else if slice_eq(tail[n..], "/topology") { names = "fcore_id\0fphysical_package_id\0fdie_id\0fthread_siblings_list\0fcore_siblings_list\0fcore_cpus_list\0fpackage_cpus_list\0"; }
+    }
+    if names.len() == 0 && !info { return -2; }
+    var cursor = 0usize;
+    var used = 0usize;
+    var index = 0usize;
+    var j = 0usize;
+    while index < 2 || cursor < names.len() || j < extra {
+        var name = [0u8; 64]; var len = 1usize; var kind = 4u8;
+        var inode = (index + 1) as u64;
+        if index < 2 { name[0] = '.'; name[1] = '.'; len = index + 1; }
+        else if cursor < names.len() {
+            kind = match names[cursor] { 'd' => 4u8, 'l' => 10u8, 'c' => 2u8, _ => 8u8 };
+            cursor += 1;
+            len = match slice_find_byte(names[cursor..], 0) { Some(v) => v, None => return -22 };
+            if len > 64 { return -22; }
+            copy(name.as_mut_slice(), 0, names[cursor..cursor + len]);
+            cursor += len + 1;
+            if slice_eq(name[..len], "renderD128") && kind == 2 { inode = 54; }
+            if slice_eq(name[..len], "aluminos-vulkan") { inode = 55; }
+        } else {
+            var w = Writer { data: name.as_mut_slice(), pos: 0 };
+            if cpu { w.text("cpu"); w.dec(j as u64); inode = 100 + (j as u64); }
+            else {
+                if ids[j] > 0x7fffffff { return -22; }
+                kind = 8; w.dec(ids[j]); inode = 100 + ids[j];
+            }
+            len = w.pos; j += 1;
+        }
+        index += 1;
+        if index <= start { continue; }
+        let n = lrc_dirent64(inode, index as u64, kind, name[..len], out[used..]);
+        if n < 0 { return if used == 0 { n } else { used as i64 }; }
+        used += n as usize;
+    }
+    return used as i64;
+}

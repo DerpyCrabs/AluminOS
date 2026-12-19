@@ -1,0 +1,118 @@
+import c_abi.{ dma_lease_acquire, dma_lease_clean, dma_lease_handoff, dma_lease_complete,
+    dma_lease_invalidate, dma_lease_retire, dma_lease_drain };
+import leases.{ TO_DEVICE, FROM_DEVICE, BIDIRECTIONAL };
+
+@test
+fn whole_pages_and_lines() can(Panic, LockLevel <= 2) {
+    assert_eq(dma_lease_acquire(0, 4096, 4096, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 0, 4096, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4097, 4096, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 0, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4095, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, u64.MAX - 4095u64, 4096, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4096, 0, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4096, 2, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4096, 96, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4096, 8192, 1), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4096, 64, 0), 0u64);
+    assert_eq(dma_lease_acquire(1, 4096, 4096, 64, 4), 0u64);
+    let tag = dma_lease_acquire(1, u64.MAX - 8191u64, 4096, 4096, 1);
+    assert(tag != 0u64);
+    assert(dma_lease_retire(1, tag));
+}
+
+@test
+fn holes_and_cross_owner_overlap() can(Panic, LockLevel <= 2) {
+    let a = dma_lease_acquire(1, 4096, 4096, 4, 1);
+    let b = dma_lease_acquire(2, 8192, 8192, 64, 2);
+    assert(b > a);
+    assert(dma_lease_retire(1, a));
+    assert_eq(dma_lease_acquire(1, 4096, 8192, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(2, 8192, 4096, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(3, 12288, 8192, 64, 1), 0u64);
+    assert_eq(dma_lease_acquire(3, 4096, 16384, 64, 1), 0u64);
+    let c = dma_lease_acquire(1, 16384, 4096, 64, 1);
+    assert(c > b);
+    assert(!dma_lease_retire(1, b));
+    assert(dma_lease_retire(2, b));
+    assert(dma_lease_retire(1, c));
+}
+
+@test
+fn transfer_and_replay() can(Panic, LockLevel <= 2) {
+    for direction in 1u32..4u32 {
+        let t = dma_lease_acquire(5, 4096, 4096, 64, direction);
+        assert(t > 0u64);
+        assert(!dma_lease_complete(5, t));
+        assert(!dma_lease_invalidate(5, t));
+        assert(!dma_lease_clean(6, t));
+        if direction != FROM_DEVICE {
+            assert(!dma_lease_handoff(5, t));
+            assert(dma_lease_clean(5, t));
+        }
+        assert(!dma_lease_clean(5, t));
+        assert(dma_lease_handoff(5, t));
+        assert(!dma_lease_handoff(5, t));
+        assert(!dma_lease_retire(5, t));
+        assert(!dma_lease_invalidate(5, t));
+        assert(!dma_lease_complete(6, t));
+        assert(dma_lease_complete(5, t));
+        assert(!dma_lease_complete(5, t));
+        if direction != TO_DEVICE {
+            assert(!dma_lease_retire(5, t));
+            assert(dma_lease_invalidate(5, t));
+        }
+        assert(!dma_lease_invalidate(5, t));
+        assert(!dma_lease_handoff(5, t));
+        assert(dma_lease_retire(5, t));
+        assert(!dma_lease_retire(5, t));
+        let next = dma_lease_acquire(5, 4096, 4096, 64, FROM_DEVICE);
+        assert(next > t);
+        assert(dma_lease_handoff(5, next));
+        assert(!dma_lease_complete(5, t));
+        assert(dma_lease_complete(5, next));
+        assert(dma_lease_invalidate(5, next));
+        assert(dma_lease_retire(5, next));
+    }
+}
+
+@test
+fn scoped_quiescent_drain() can(Panic, LockLevel <= 2) {
+    let a = dma_lease_acquire(4, 4096, 4096, 64, BIDIRECTIONAL);
+    let b = dma_lease_acquire(5, 8192, 4096, 64, FROM_DEVICE);
+    let c = dma_lease_acquire(4, 12288, 4096, 64, TO_DEVICE);
+    assert(dma_lease_clean(4, a));
+    assert(dma_lease_handoff(4, a));
+    assert(dma_lease_clean(4, c));
+    assert(dma_lease_handoff(4, c));
+    assert_eq(dma_lease_drain(4, false).tag, 0u64);
+    assert(!dma_lease_retire(4, a));
+    let pending = dma_lease_drain(4, true);
+    assert_eq(pending.tag, a);
+    assert(pending.needs_invalidate);
+    assert_eq(pending.base, 4096u64);
+    assert_eq(pending.end, 8192u64);
+    assert(dma_lease_drain(4, true).needs_invalidate);
+    assert(!dma_lease_complete(4, a));
+    assert(!dma_lease_retire(4, a));
+    assert_eq(dma_lease_acquire(5, 4096, 4096, 64, TO_DEVICE), 0u64);
+    assert(dma_lease_invalidate(4, a));
+    let done = dma_lease_drain(4, true);
+    assert(!done.needs_invalidate);
+    assert_eq(done.tag, a);
+    assert_eq(dma_lease_drain(4, true).tag, c);
+    assert_eq(dma_lease_drain(4, true).tag, 0u64);
+    assert(!dma_lease_retire(4, c));
+    assert(dma_lease_retire(5, b));
+}
+
+@test
+fn exhaustion_and_reuse() can(Panic, LockLevel <= 2) {
+    for i in 1u64..129u64 {
+        assert(dma_lease_acquire(7, i * 4096u64, 4096, 64, TO_DEVICE) != 0u64);
+    }
+    assert_eq(dma_lease_acquire(7, 528384, 4096, 64, TO_DEVICE), 0u64);
+    for i in 0usize..128usize { assert(dma_lease_drain(7, true).tag > 0u64); }
+    let fresh = dma_lease_acquire(7, 528384, 4096, 64, TO_DEVICE);
+    assert(dma_lease_retire(7, fresh));
+}

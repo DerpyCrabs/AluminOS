@@ -1,0 +1,155 @@
+pub const TABLE_PAGES: usize = 4096usize;
+pub const TRANSITION_PAGES: usize = 8usize;
+pub const MAP_CAPACITY: usize = 8192usize;
+pub const EXTENSION_WRITES: usize = 64usize;
+pub const OWNED_WRITES: usize = 520usize;
+pub const LOW_WATERMARK: usize = 64usize;
+
+pub const OK: u32 = 0;
+pub const TAKEN: u32 = 1;
+pub const IMAGE_RANGE: u32 = 2;
+pub const STORAGE: u32 = 3;
+pub const CAPACITY: u32 = 4;
+pub const ALLOCATION: u32 = 5;
+pub const MISMATCH: u32 = 6;
+pub const DESCRIPTOR: u32 = 7;
+pub const GEOMETRY: u32 = 8;
+pub const BOUND: u32 = 9;
+pub const COVERAGE: u32 = 10;
+pub const DEVICE_ALIAS: u32 = 11;
+pub const WC_ALIAS: u32 = 12;
+pub const DMA_BOOT_ONLY: u32 = 13;
+pub const FRAMEBUFFER: u32 = 14;
+pub const KIND: u32 = 15;
+pub const EXCLUDED: u32 = 16;
+pub const OVERLAP: u32 = 17;
+pub const SHARED: u32 = 18;
+pub const SYMBOLS: u32 = 19;
+pub const WINDOW: u32 = 20;
+pub const CACHE_ALIAS: u32 = 21;
+pub const WRITE_ALIAS: u32 = 22;
+pub const EXEC_ALIAS: u32 = 23;
+
+pub const NORMAL: u32 = 0;
+pub const DEVICE: u32 = 1;
+pub const DEVICE_WC: u32 = 2;
+pub const DMA_WC: u32 = 3;
+pub const BOOT_FB: u32 = 4;
+pub const RO: u32 = 0;
+pub const RW: u32 = 1;
+pub const RX: u32 = 2;
+
+pub const USABLE: u32 = 0;
+pub const BOOTLOADER: u32 = 1;
+pub const IMAGE: u32 = 2;
+pub const FIRMWARE: u32 = 3;
+pub const FIRMWARE_SHARED: u32 = 4;
+pub const RESERVED: u32 = 5;
+
+@repr(C)
+pub struct BtSpan { pub start: u64 = 0, pub end: u64 = 0 }
+
+@repr(C)
+pub struct BtImage { pub physical: u64, pub virtual_start: u64, pub virtual_end: u64 }
+
+@repr(C)
+pub struct BtRegion { pub start: u64, pub length: u64, pub kind: u32 }
+
+@repr(C)
+pub struct BtWindow { pub span: BtSpan, pub kind: u32 }
+
+@repr(C)
+pub struct BtMapping {
+    pub virtual_start: u64 = 0,
+    pub physical_start: u64 = 0,
+    pub pages: u64 = 0,
+    pub permissions: u32 = 0,
+    pub kind: u32 = 0,
+}
+
+@repr(C)
+pub struct BtManifestRegion {
+    pub mapping: BtMapping,
+    pub excluded: bool = false,
+}
+
+@repr(C)
+pub struct BtExtent {
+    pub id_start: usize = 0,
+    pub pages: usize = 0,
+    pub physical_start: u64 = 0,
+    pub virtual_start: u64 = 0,
+}
+
+@repr(C)
+pub struct BtReply { pub status: u32, pub value: usize = 0 }
+
+@repr(C)
+pub struct BtLookup {
+    pub status: u32,
+    pub extent_idx: usize = 0,
+    pub local_page_idx: usize = 0,
+    pub physical_addr: u64 = 0,
+    pub virtual_offset: usize = 0,
+    pub slot_address: u64 = 0,
+}
+
+@repr(C)
+pub struct BtWrite {
+    pub table: usize,
+    pub table_address: u64,
+    pub slot: usize,
+    pub expected: u64,
+    pub value: u64,
+    pub observed: u64,
+}
+
+pub fn fail(code: u32) -> BtReply
+ensures(result.status == code && result.value == 0usize) {
+    return BtReply { status: code, ..default };
+}
+
+pub fn success(n: usize) -> BtReply
+ensures(result.status == 0u32 && result.value == n) {
+    return BtReply { status: OK, value: n };
+}
+
+pub fn span(start: u64, pages: u64) -> BtSpan
+ensures(result.end == 0u64 || (result.start == start && result.end > start && result.end - start == pages * 4096u64 &&
+    start % 4096u64 == 0u64 && pages <= u64.MAX / 4096u64)) {
+    if pages == 0u64 || pages > u64.MAX / 4096u64 || start % 4096u64 != 0u64 { return BtSpan { ..default }; }
+    let bytes = pages * 4096u64;
+    if start > u64.MAX - bytes { return BtSpan { ..default }; }
+    return BtSpan { start: start, end: start + bytes };
+}
+
+pub fn valid(s: BtSpan) -> bool
+ensures(result == (s.start < s.end && s.start % 4096u64 == 0u64 && s.end % 4096u64 == 0u64)) {
+    return s.start < s.end && s.start % 4096u64 == 0u64 && s.end % 4096u64 == 0u64;
+}
+
+pub fn overlaps(a: BtSpan, b: BtSpan) -> bool
+ensures(result == (a.start < b.end && b.start < a.end)) {
+    return a.start < b.end && b.start < a.end;
+}
+
+pub fn checked_end(base: u64, length: u64) -> u64
+ensures(result == 0u64 || (result > base && result - base == length)) {
+    if length == 0u64 || base > u64.MAX - length { return 0u64; }
+    return base + length;
+}
+
+pub fn physical_range(image: BtImage, va: BtSpan) -> BtSpan
+ensures(result.end == 0u64 || (va.start >= image.virtual_start && va.end <= image.virtual_end && va.start < va.end &&
+    result.start >= image.physical && result.start - image.physical == va.start - image.virtual_start))
+ensures(result.end == 0u64 || (result.end > result.start &&
+    result.end - result.start == va.end - va.start)) {
+    if va.start < image.virtual_start || va.end > image.virtual_end || va.end <= va.start { return BtSpan { ..default }; }
+    let offset = va.start - image.virtual_start;
+    let length = va.end - va.start;
+    if image.physical > u64.MAX - offset || length % 4096u64 != 0u64 { return BtSpan { ..default }; }
+    let base = image.physical + offset;
+    let end = checked_end(base, length);
+    if base % 4096u64 != 0u64 || end == 0u64 { return BtSpan { ..default }; }
+    return BtSpan { start: base, end: end };
+}

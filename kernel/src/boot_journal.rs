@@ -1,6 +1,4 @@
 //! Bounded pre-allocation byte log. A snapshot returns the newest bytes in order.
-// A single completed vkQuake profile produces over 1 MiB before the network
-// owner gets another turn. Retain burst output without blocking the producer.
 #[cfg(not(test))]
 pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 // The early echo and one-shot snapshot retain their original protocol size.

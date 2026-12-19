@@ -1,0 +1,4 @@
+import inodes.{ InodeRecord };
+
+// DL3101
+fn abandon(own node: InodeRecord) {}

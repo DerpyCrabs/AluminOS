@@ -1,0 +1,335 @@
+import std.linux.thread.{ ThreadGroup };
+import volume.{ LOUDER, QUIETER, TOGGLE_MUTE };
+import bus.{ AmPcm, AmFrame, OK, BUSY, INVALID, DEVICE, EMPTY };
+import c_abi.{ am_volume, am_volume_reset, am_volume_adjust, am_volume_generation, am_volume_percent,
+    am_volume_set_level, am_volume_set_muted, am_worker_home, am_configure, am_bus_stats, am_open_channel,
+    am_clock, am_playing, am_writable_frames, am_begin, am_end, am_close_channel, am_set_channel_level, am_set_channel_gain, am_set_channel_mute,
+    am_write_frames, am_write_period, am_output_frame, am_stage_period, am_commit_period, am_complete_period, am_discard_period };
+
+@test
+@max_stack(4096)
+fn master_volume_restores_level_after_mute() can(Panic) {
+    am_volume_reset();
+    assert_eq(am_volume_percent(), 100u8);
+    assert(am_volume_adjust(QUIETER));
+    assert_eq(am_volume_percent(), 95u8);
+    assert(am_volume_adjust(TOGGLE_MUTE));
+    assert_eq(am_volume_percent(), 0u8);
+    assert(am_volume_adjust(TOGGLE_MUTE));
+    assert_eq(am_volume_percent(), 95u8);
+    assert(am_volume_adjust(LOUDER));
+    assert_eq(am_volume_percent(), 100u8);
+    assert_eq(am_volume_generation(), 4u32);
+}
+
+@test
+@max_stack(4096)
+fn absolute_mixer_writes_preserve_mute_and_reject_invalid_levels() can(Panic) {
+    am_volume_reset();
+    assert(am_volume_set_muted(true));
+    assert(am_volume_set_level(41u8));
+    let v = am_volume();
+    assert_eq(v.level, 41u8);
+    assert(v.muted);
+    assert_eq(v.percent, 0u8);
+    assert(!am_volume_set_level(101u8));
+    assert_eq(am_volume_generation(), 2u32);
+    assert(am_volume_set_muted(false));
+    assert_eq(am_volume_percent(), 41u8);
+}
+
+@test
+@max_stack(4096)
+fn adjustments_unmute_and_saturate() can(Panic) {
+    am_volume_reset();
+    assert_eq(am_volume_generation(), 0u32);
+    assert(am_volume_set_level(98u8));
+    assert(am_volume_set_muted(true));
+    assert(am_volume_adjust(LOUDER));
+    assert_eq(am_volume_percent(), 100u8);
+    assert(am_volume_adjust(LOUDER));
+    assert(am_volume_set_level(3u8));
+    assert(am_volume_set_muted(true));
+    assert(am_volume_adjust(QUIETER));
+    assert_eq(am_volume().level, 0u8);
+    assert(!am_volume().muted);
+    assert(!am_volume_adjust(3u8));
+    assert_eq(am_volume_generation(), 7u32);
+    assert_eq(am_worker_home(0u64), -1i32);
+    assert_eq(am_worker_home(1u64), 0i32);
+    assert_eq(am_worker_home(19u64), 4i32);
+    assert_eq(am_worker_home(u64.MAX), 63i32);
+}
+
+@max_stack(4096)
+fn start(bus: usize, owner: u64) -> u64 can(Panic, LockLevel <= 2) {
+    let token = am_open_channel(bus, owner);
+    assert(token != 0u64);
+    assert_eq(am_begin(bus, owner, token), OK);
+    return token;
+}
+
+@max_stack(4096)
+fn check_pair(frame: AmFrame, left: i16, right: i16) can(Panic) {
+    assert_eq(frame.left, left);
+    assert_eq(frame.right, right);
+}
+
+@test
+@max_stack(16384)
+fn streams_wrap_independently_and_clip_after_master_gain() can(Panic, LockLevel <= 2) {
+    assert_eq(am_configure(0usize, 2usize, 2usize, 2usize), OK);
+    let music = start(0usize, 11u64);
+    let effect = start(0usize, 12u64);
+    assert_eq(am_set_channel_gain(0usize, 12u64, effect, 50u8), OK);
+    var pcm = AmPcm { frames: [AmFrame { ..default }; 1024] };
+    for pass in 0usize..3usize {
+        for j in 0usize..3usize { pcm.frames[j] = AmFrame { left: 30000i16, right: -30000i16 }; }
+        assert_eq(am_write_frames(0usize, 11u64, music, inout pcm, 3usize).accepted, 2usize);
+        pcm.frames[0] = AmFrame { left: 20000i16, right: -20000i16 };
+        assert_eq(am_write_frames(0usize, 12u64, effect, inout pcm, 1usize).accepted, 1usize);
+        let busy = am_stage_period(0usize, 50u8, inout pcm);
+        assert_eq(busy.status, OK);
+        check_pair(pcm.frames[0], 20000i16, -20000i16);
+        pcm.frames[0] = AmFrame { left: 1i16, right: 1i16 };
+        assert_eq(am_write_frames(0usize, 11u64, music, inout pcm, 1usize).accepted, 0usize);
+        pcm.frames[0] = AmFrame { left: 100i16, right: -100i16 };
+        assert_eq(am_write_frames(0usize, 12u64, effect, inout pcm, 1usize).accepted, 1usize);
+        let retry = am_stage_period(0usize, 100u8, inout pcm);
+        assert_eq(retry.receipt, busy.receipt);
+        assert_eq(retry.nonzero_samples, 4usize);
+        check_pair(pcm.frames[0], 32767i16, i16.MIN);
+        check_pair(pcm.frames[1], 30000i16, -30000i16);
+        assert_eq(am_complete_period(0usize, retry.receipt), OK);
+        assert_eq(am_clock(0usize, 12u64, effect).writable_frames, 1usize);
+        let last = am_stage_period(0usize, 100u8, inout pcm);
+        check_pair(pcm.frames[0], 50i16, -50i16);
+        assert_eq(am_set_channel_mute(0usize, 12u64, effect, true), OK);
+        let silent = am_stage_period(0usize, 100u8, inout pcm);
+        assert_eq(silent.receipt, last.receipt);
+        assert_eq(silent.nonzero_samples, 0usize);
+        check_pair(pcm.frames[0], 0i16, 0i16);
+        check_pair(pcm.frames[1], 0i16, 0i16);
+        assert_eq(am_complete_period(0usize, silent.receipt), OK);
+        assert_eq(am_set_channel_mute(0usize, 12u64, effect, false), OK);
+        assert_eq(am_stage_period(0usize, 100u8, inout pcm).status, EMPTY);
+    }
+    check_pair(am_output_frame(40000i32, -40000i32, 100u8), 32767i16, i16.MIN);
+    check_pair(am_output_frame(i32.MAX, i32.MIN, 255u8), 32767i16, i16.MIN);
+    check_pair(am_output_frame(-7i32, 7i32, 50u8), -3i16, 3i16);
+    assert_eq(am_close_channel(0usize, 11u64, music), OK);
+    assert_eq(am_close_channel(0usize, 12u64, effect), OK);
+}
+
+@test
+@max_stack(16384)
+fn only_contributing_live_streams_advance_when_the_device_completes() can(Panic, LockLevel <= 2) {
+    assert_eq(am_configure(1usize, 2usize, 4usize, 2usize), OK);
+    let music = am_open_channel(1usize, 11u64);
+    let game = am_open_channel(1usize, 12u64);
+    assert_eq(am_begin(1usize, 12u64, music), DEVICE);
+    assert_eq(am_begin(1usize, 11u64, music), OK);
+    assert_eq(am_begin(1usize, 12u64, game), OK);
+    assert_eq(am_set_channel_level(1usize, 12u64, game, 50u8, false), OK);
+    var pcm = AmPcm { frames: [AmFrame { left: 20i16, right: -20i16 }; 1024] };
+    assert_eq(am_write_period(1usize, 11u64, music, inout pcm, 2usize), OK);
+    for j in 0usize..2usize { pcm.frames[j] = AmFrame { left: 8i16, right: -8i16 }; }
+    assert_eq(am_write_period(1usize, 12u64, game, inout pcm, 2usize), OK);
+    let first = am_stage_period(1usize, 100u8, inout pcm);
+    assert_eq(am_commit_period(1usize, first.receipt), OK);
+    for j in 0usize..2usize { check_pair(pcm.frames[j], 24i16, -24i16); }
+    assert_eq(am_clock(1usize, 11u64, music).completed, 0u64);
+    assert_eq(am_close_channel(1usize, 12u64, game), OK);
+    let fresh = start(1usize, 12u64);
+    assert(fresh > game);
+    assert_eq(am_complete_period(1usize, first.receipt), OK);
+    assert_eq(am_clock(1usize, 11u64, music).completed, 2u64);
+    assert_eq(am_clock(1usize, 12u64, fresh).completed, 0u64);
+    for j in 0usize..2usize { pcm.frames[j] = AmFrame { left: 50i16, right: -50i16 }; }
+    assert_eq(am_write_period(1usize, 11u64, music, inout pcm, 2usize), OK);
+    let second = am_stage_period(1usize, 50u8, inout pcm);
+    assert_eq(am_commit_period(1usize, second.receipt), OK);
+    for j in 0usize..2usize { check_pair(pcm.frames[j], 25i16, -25i16); }
+    assert_eq(am_end(1usize, 11u64, music), OK);
+    assert_eq(am_begin(1usize, 11u64, music), OK);
+    assert_eq(am_complete_period(1usize, second.receipt), OK);
+    assert_eq(am_clock(1usize, 11u64, music).completed, 0u64);
+    assert_eq(am_clock(1usize, 12u64, fresh).completed, 0u64);
+    assert_eq(am_close_channel(1usize, 11u64, music), OK);
+    assert_eq(am_close_channel(1usize, 12u64, fresh), OK);
+}
+
+@test
+@max_stack(16384)
+fn admission_backpressure_and_stop() can(Panic, LockLevel <= 2) {
+    assert_eq(am_configure(4usize, 8usize, 2048usize, 480usize), INVALID);
+    assert_eq(am_configure(2usize, 9usize, 2048usize, 480usize), INVALID);
+    assert_eq(am_configure(2usize, 8usize, 2000usize, 480usize), INVALID);
+    assert_eq(am_configure(2usize, 8usize, 4096usize, 1025usize), INVALID);
+    assert_eq(am_configure(2usize, 8usize, 2048usize, 480usize), OK);
+    assert_eq(am_open_channel(2usize, 0u64), 0u64);
+    var tokens = [0u64; 8];
+    for i in 0usize..8usize {
+        tokens[i] = am_open_channel(2usize, 7u64);
+        assert(tokens[i] != 0u64);
+    }
+    assert_eq(am_open_channel(2usize, 8u64), 0u64);
+    let t = tokens[0];
+    assert(!am_bus_stats(2usize).idle);
+    assert(!am_bus_stats(2usize).playing);
+    assert_eq(am_configure(2usize, 2usize, 2usize, 2usize), BUSY);
+    assert_eq(am_set_channel_gain(2usize, 7u64, t, 101u8), INVALID);
+    var pcm = AmPcm { frames: [AmFrame { left: -7i16, right: 0i16 }; 1024] };
+    assert_eq(am_write_period(2usize, 7u64, t, inout pcm, 480usize), DEVICE);
+    assert_eq(am_begin(2usize, 7u64, t), OK);
+    assert(am_bus_stats(2usize).playing);
+    assert_eq(am_write_period(2usize, 7u64, t, inout pcm, 479usize), INVALID);
+    assert_eq(am_write_frames(2usize, 7u64, t, inout pcm, 1025usize).status, INVALID);
+    for j in 0usize..4usize { assert_eq(am_write_period(2usize, 7u64, t, inout pcm, 480usize), OK); }
+    assert_eq(am_begin(2usize, 7u64, t), OK);
+    assert_eq(am_write_period(2usize, 7u64, t, inout pcm, 480usize), BUSY);
+    let full = am_clock(2usize, 7u64, t);
+    assert_eq(full.submitted, 1920u64);
+    assert(!full.writable);
+    assert_eq(full.writable_frames, 128usize);
+    assert_eq(am_write_frames(2usize, 7u64, t, inout pcm, 480usize).accepted, 128usize);
+    let first = am_stage_period(2usize, 100u8, inout pcm);
+    assert_eq(first.nonzero_samples, 480usize);
+    assert_eq(am_clock(2usize, 7u64, t).writable_frames, 0usize);
+    assert_eq(am_end(2usize, 7u64, t), OK);
+    assert_eq(am_complete_period(2usize, first.receipt), DEVICE);
+    let stopped = am_clock(2usize, 7u64, t);
+    assert(!stopped.playing);
+    assert(!stopped.writable);
+    assert_eq(stopped.submitted, 2048u64);
+    assert_eq(stopped.writable_frames, 2048usize);
+    for i in 0usize..8usize { assert_eq(am_close_channel(2usize, 7u64, tokens[i]), OK); }
+    assert(am_bus_stats(2usize).idle);
+    assert_eq(am_clock(2usize, 7u64, t).status, DEVICE);
+    assert_eq(am_close_channel(2usize, 7u64, t), DEVICE);
+}
+
+@test
+@max_stack(16384)
+fn late_stream_retry_discard_and_remix() can(Panic, LockLevel <= 2) {
+    assert_eq(am_configure(3usize, 2usize, 4usize, 2usize), OK);
+    let a = start(3usize, 1u64);
+    var pcm = AmPcm { frames: [AmFrame { left: 3i16, right: -3i16 }; 1024] };
+    assert_eq(am_write_frames(3usize, 1u64, a, inout pcm, 1usize).accepted, 1usize);
+    let first = am_stage_period(3usize, 100u8, inout pcm);
+    let b = start(3usize, 2u64);
+    for j in 0usize..2usize { pcm.frames[j] = AmFrame { left: 10i16, right: -10i16 }; }
+    assert_eq(am_write_period(3usize, 2u64, b, inout pcm, 2usize), OK);
+    let retry = am_stage_period(3usize, 100u8, inout pcm);
+    assert_eq(retry.receipt, first.receipt);
+    check_pair(pcm.frames[0], 3i16, -3i16);
+    check_pair(pcm.frames[1], 0i16, 0i16);
+    assert_eq(am_stage_period(3usize, 50u8, inout pcm).receipt, first.receipt);
+    check_pair(pcm.frames[0], 1i16, -1i16);
+    check_pair(pcm.frames[1], 0i16, 0i16);
+    assert_eq(am_discard_period(3usize, first.receipt), OK);
+    assert_eq(am_discard_period(3usize, first.receipt), DEVICE);
+    assert_eq(am_clock(3usize, 1u64, a).writable_frames, 3usize);
+    let both = am_stage_period(3usize, 100u8, inout pcm);
+    assert(both.receipt > first.receipt);
+    check_pair(pcm.frames[0], 13i16, -13i16);
+    check_pair(pcm.frames[1], 10i16, -10i16);
+    assert_eq(am_close_channel(3usize, 1u64, a), OK);
+    assert_eq(am_commit_period(3usize, both.receipt), DEVICE);
+    let alone = am_stage_period(3usize, 100u8, inout pcm);
+    check_pair(pcm.frames[0], 10i16, -10i16);
+    assert_eq(am_commit_period(3usize, alone.receipt), OK);
+    assert_eq(am_commit_period(3usize, alone.receipt), DEVICE);
+    assert_eq(am_discard_period(3usize, alone.receipt), OK);
+    assert_eq(am_complete_period(3usize, alone.receipt), DEVICE);
+    assert_eq(am_clock(3usize, 2u64, b).completed, 0u64);
+    assert_eq(am_clock(3usize, 2u64, b).writable_frames, 4usize);
+    assert_eq(am_close_channel(3usize, 2u64, b), OK);
+}
+
+@test
+@max_stack(16384)
+fn independent_hda_usb_and_virtio_queues() can(Panic, LockLevel <= 2) {
+    var pcm = AmPcm { frames: [AmFrame { left: 123i16, right: -456i16 }; 1024] };
+    var tokens = [0u64; 3];
+    var receipts = [0u64; 12];
+    for bus in 0usize..3usize {
+        var frames = 480usize;
+        var cap = 2048usize;
+        var depth = 1usize;
+        if bus == 0usize { frames = 1024usize; cap = 4096usize; depth = 4usize; }
+        if bus == 2usize { depth = 3usize; }
+        assert_eq(am_configure(bus, 8usize, cap, frames), OK);
+        let token = start(bus, 1u64);
+        tokens[bus] = token;
+        for i in 0usize..depth {
+            assert_eq(am_write_period(bus, 1u64, token, inout pcm, frames), OK);
+            let r = am_stage_period(bus, 100u8, inout pcm);
+            assert_eq(r.frames, frames);
+            assert_eq(r.nonzero_samples, frames * 2usize);
+            assert_eq(am_bus_stats(bus).pending, r.receipt);
+            assert_eq(am_commit_period(bus, r.receipt), OK);
+            assert_eq(am_bus_stats(bus).pending, 0u64);
+            assert_eq(am_clock(bus, 1u64, token).writable_frames, cap);
+            assert_eq(am_clock(bus, 1u64, token).completed, 0u64);
+            receipts[bus * 4usize + i] = r.receipt;
+        }
+        assert_eq(am_bus_stats(bus).queued, depth);
+        if depth == 4usize {
+            assert_eq(am_write_period(bus, 1u64, token, inout pcm, frames), OK);
+            assert_eq(am_stage_period(bus, 100u8, inout pcm).status, BUSY);
+        }
+    }
+    assert_eq(am_complete_period(1usize, receipts[0]), DEVICE);
+    for bus in 0usize..3usize {
+        let s = am_bus_stats(bus);
+        for i in 0usize..s.queued {
+            let id = receipts[bus * 4usize + i];
+            assert_eq(am_complete_period(bus, id), OK);
+            assert_eq(am_complete_period(bus, id), DEVICE);
+            assert_eq(am_clock(bus, 1u64, tokens[bus]).completed, ((i + 1usize) * s.frames) as u64);
+        }
+        assert_eq(am_bus_stats(bus).queued, 0usize);
+        assert_eq(am_close_channel(bus, 1u64, tokens[bus]), OK);
+    }
+}
+
+static COMPLETIONS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn compete(own receipt: u64) can(LockLevel <= 2) {
+    for i in 0usize..1000usize {
+        if !am_volume_adjust(TOGGLE_MUTE) { return; }
+    }
+    if am_complete_period(3usize, receipt) == OK {
+        let previous = COMPLETIONS.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@test
+@max_stack(16384)
+fn concurrent_adjustments_and_single_completion() can(Panic, LockLevel <= 2, Alloc, Block) {
+    am_volume_reset();
+    COMPLETIONS.store(0u32, Ordering.Release);
+    assert_eq(am_configure(3usize, 1usize, 2usize, 2usize), OK);
+    let t = start(3usize, 1u64);
+    assert(am_playing(3usize));
+    var pcm = AmPcm { frames: [AmFrame { ..default }; 1024] };
+    assert_eq(am_write_period(3usize, 1u64, t, inout pcm, 2usize), OK);
+    let stage = am_stage_period(3usize, 100u8, inout pcm);
+    assert_eq(am_writable_frames(3usize, 1u64, t), 0usize);
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        match group.start::[u64](stage.receipt, compete) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(am_volume_generation(), 4000u32);
+    assert_eq(am_volume_percent(), 100u8);
+    assert_eq(COMPLETIONS.load(Ordering.Acquire), 1u32);
+    assert_eq(am_clock(3usize, 1u64, t).completed, 2u64);
+    assert_eq(am_writable_frames(3usize, 1u64, t), 2usize);
+    assert_eq(am_close_channel(3usize, 1u64, t), OK);
+}

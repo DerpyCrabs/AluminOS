@@ -1,0 +1,169 @@
+import common.{ HvResult, fail, ok, INVALID };
+import uart.{ Uart, create, destroy, read, write, irq, space, pop, push };
+
+struct Pit {
+    reload: u16 = 0u16, mode: u8 = 0u8, low: u8 = 0u8, writing: bool = false,
+    reading: bool = false, latched: bool = false, latch: u16 = 0u16, elapsed: u16 = 0u16,
+}
+struct Pic { mask: u8 = 0u8, init: u8 = 0u8 }
+struct Legacy {
+    power: u64 = 0u64, pic: [Pic; 2], pci: [u8; 4], index: u8 = 0u8, rtc: [u8; 16],
+    pit: Pit, timer: u32 = 0u32, enable: [u8; 2],
+}
+pub linear struct Bus { serial: Uart, io: Legacy, msr: [u64; 97] }
+
+pub fn bus() -> Bus
+ensures(result.io.power == 0u64 && result.io.timer == 0u32) {
+    var values = [0u64; 97];
+    values[0] = 0xfee00900u64;
+    values[1] = 1u64;
+    values[2] = 0x508u64;
+    values[3] = 0x0007040600070406u64;
+    values[4] = 0x500u64;
+    values[35] = 0x50014u64;
+    return Bus { serial: create(), io: Legacy { pic: [Pic { ..default }; 2], pci: [0u8; 4], rtc: [0u8; 16],
+            pit: Pit { ..default }, enable: [0u8; 2], ..default }, msr: values };
+}
+
+pub fn close_bus(own b: Bus) {
+    let Bus { serial, io: _, msr: _ } = move b;
+    destroy(move serial);
+}
+
+fn msr_index(id: u32) -> usize
+ensures(result <= 97usize) {
+    if id == 0x1bu32 { return 0usize; }
+    if id == 0x1a0u32 { return 1usize; }
+    if id == 0xfeu32 { return 2usize; }
+    if id == 0x277u32 { return 3usize; }
+    if id == 0xc0000080u32 { return 4usize; }
+    if id >= 0x200u32 && id <= 0x20fu32 { return 5usize + ((id & 15u32) as usize); }
+    if id == 0x250u32 { return 21usize; }
+    if id >= 0x258u32 && id <= 0x259u32 { return 22usize + ((id & 1u32) as usize); }
+    if id >= 0x268u32 && id <= 0x26fu32 { return 24usize + ((id & 7u32) as usize); }
+    if id == 0x2ffu32 { return 96usize; }
+    if id >= 0x800u32 && id <= 0x83fu32 { return 32usize + ((id & 63u32) as usize); }
+    return 97usize;
+}
+
+fn msr(inout b: Bus, id: u32, store: bool, v: u64) -> HvResult
+ensures(!store || (id != 0xfeu32 && id != 0x802u32 && id != 0x803u32) || result.status == INVALID) {
+    if id == 0x80bu32 || (id >= 0x4b564d00u32 && id <= 0x4b564d08u32) || id == 17u32 || id == 18u32 { return ok(0u64); }
+    let i = msr_index(id);
+    if i >= 97usize || (store && (id == 0xfeu32 || id == 0x802u32 || id == 0x803u32)) { return fail(INVALID); }
+    if store { b.msr[i] = v; }
+    return ok(b.msr[i]);
+}
+
+fn advance(inout l: Legacy, ticks: u32)
+ensures(l.timer <= 0xffffffu32) {
+    l.timer = (l.timer +% (ticks *% 3u32)) & 0xffffffu32;
+    let period = if l.pit.reload == 0u16 { 65536u64 } else { l.pit.reload as u64 };
+    l.pit.elapsed = (((l.pit.elapsed as u64) + (ticks as u64)) % period) as u16;
+}
+
+fn pit_read(inout p: Pit) -> u8
+ensures(p.reading || !p.latched) {
+    let count = if p.latched { p.latch } else { p.reload -% p.elapsed };
+    let high = p.mode == 2u8 || (p.mode == 3u8 && p.reading);
+    if p.mode == 3u8 { p.reading = !p.reading; }
+    if !p.reading { p.latched = false; }
+    if high { return (count >> 8u16) as u8; }
+    return (count & 255u16) as u8;
+}
+
+fn pit_write(inout p: Pit, setup: bool, v: u8)
+ensures(!setup || v >= 64u8 || v < 16u8 || p.mode == ((v >> 4u8) & 3u8)) {
+    if setup {
+        if v >= 64u8 { return; }
+        let mode = (v >> 4u8) & 3u8;
+        if mode == 0u8 {
+            if !p.latched { p.latch = p.reload -% p.elapsed; p.latched = true; }
+        } else {
+            p.mode = mode; p.writing = false; p.reading = false; p.latched = false;
+        }
+    } else if p.mode == 3u8 && !p.writing {
+        p.low = v; p.writing = true;
+    } else {
+        p.reload = v as u16;
+        if p.mode == 2u8 || p.mode == 3u8 { p.reload = (v as u16) << 8u16; }
+        if p.mode == 3u8 { p.reload |= p.low as u16; }
+        p.elapsed = 0u16; p.writing = false;
+    }
+}
+
+fn input(inout b: Bus, a: u16) -> u8
+ensures(a != 0x604u16 || result == 1u8) {
+    if a >= 0x3f8u16 && a <= 0x3ffu16 { return read(inout b.serial, (a & 7u16) as u8); }
+    if a == 32u16 || a == 160u16 || a == 128u16 || (a >= 65u16 && a <= 67u16) { return 0u8; }
+    if a == 33u16 { return b.io.pic[0].mask; }
+    if a == 161u16 { return b.io.pic[1].mask; }
+    if a == 64u16 { return pit_read(inout b.io.pit); }
+    if a == 0x70u16 { return b.io.index; }
+    if a == 0x71u16 {
+        let n = (b.io.index & 127u8) as usize;
+        if n == 7usize || n == 8usize { return 1u8; }
+        if n == 9usize { return 36u8; }
+        if n == 13usize { return 128u8; }
+        if n < 16usize { return b.io.rtc[n]; }
+        return 0u8;
+    }
+    if a == 0x600u16 || a == 0x601u16 || a == 0x605u16 { return 0u8; }
+    if a == 0x602u16 || a == 0x603u16 { return b.io.enable[(a & 1u16) as usize]; }
+    if a == 0x604u16 { return 1u8; }
+    if a >= 0x608u16 && a <= 0x60bu16 { return ((b.io.timer >> (((a & 3u16) as u32) * 8u32)) & 255u32) as u8; }
+    if a >= 0xcf8u16 && a <= 0xcfbu16 { return b.io.pci[(a & 3u16) as usize]; }
+    return 255u8;
+}
+
+fn output(inout b: Bus, a: u16, v: u8) {
+    if a >= 0x3f8u16 && a <= 0x3ffu16 { write(inout b.serial, (a & 7u16) as u8, v); }
+    if a == 32u16 || a == 160u16 || a == 33u16 || a == 161u16 {
+        let i = if a > 128u16 { 1usize } else { 0usize };
+        if (a & 1u16) == 0u16 {
+            if (v & 16u8) != 0u8 { b.io.pic[i].init = 2u8 + (v & 1u8); }
+        } else if b.io.pic[i].init != 0u8 { b.io.pic[i].init -= 1u8; }
+        else { b.io.pic[i].mask = v; }
+    }
+    if a == 64u16 || a == 67u16 { pit_write(inout b.io.pit, a == 67u16, v); }
+    if a == 0x70u16 { b.io.index = v; }
+    if a == 0x71u16 {
+        let n = (b.io.index & 127u8) as usize;
+        if n < 16usize { b.io.rtc[n] = v; }
+    }
+    if a == 0x602u16 || a == 0x603u16 { b.io.enable[(a & 1u16) as usize] = v; }
+    if a >= 0xcf8u16 && a <= 0xcfbu16 { b.io.pci[(a & 3u16) as usize] = v; }
+}
+
+// op 0/1 read/write, 2 advance, 3 power flags, 4/5 MSR read/write,
+// 6 RX space, 7 RX enqueue, 8 TX dequeue, 9 IRQ pending.
+pub fn dispatch(inout b: Bus, op: u32, addr: u32, width: u32, v: u64) -> HvResult
+ensures(op <= 9u32 || result.status == INVALID) {
+    if op == 2u32 { advance(inout b.io, (v & 0xffffffffu64) as u32); return ok(0u64); }
+    if op == 3u32 { return ok(b.io.power); }
+    if op == 4u32 || op == 5u32 { return msr(inout b, addr, op == 5u32, v); }
+    if op == 6u32 { return ok(space(b.serial) as u64); }
+    if op == 7u32 {
+        if push(inout b.serial, (v & 255u64) as u8) { return ok(1u64); }
+        return ok(0u64);
+    }
+    if op == 8u32 { return pop(inout b.serial); }
+    if op == 9u32 { return ok(if irq(b.serial) != 1u8 { 1u64 } else { 0u64 }); }
+    if op > 1u32 || addr > 65535u32 || (width != 1u32 && width != 2u32 && width != 4u32) { return fail(INVALID); }
+    if op == 1u32 {
+        if addr == 0x604u32 && width > 1u32 && (v & 0x3c00u64) == 0x2000u64 { b.io.power |= 1u64; return ok(0u64); }
+        if addr == 0x64u32 && width == 1u32 && (v & 255u64) == 254u64 { b.io.power |= 2u64; }
+        if addr == 0xcf9u32 && width == 1u32 {
+            if (v & 4u64) != 0u64 { b.io.power |= 2u64; }
+            return ok(0u64);
+        }
+    }
+    var value = 0u64;
+    for i in 0u32..width {
+        let a = (addr as u16) +% (i as u16);
+        let shift = (i as u64) * 8u64;
+        if op == 0u32 { value |= (input(inout b, a) as u64) << shift; }
+        else { output(inout b, a, ((v >> shift) & 255u64) as u8); }
+    }
+    return ok(value);
+}

@@ -1,0 +1,8 @@
+import delivery.{ InflightDelivery };
+
+// DL3102 A receipt can only be retired once.
+@max_stack(4096)
+fn duplicate(own receipt: InflightDelivery, finish: fn(own InflightDelivery)) {
+    finish(move receipt);
+    finish(move receipt);
+}

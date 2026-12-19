@@ -1,0 +1,545 @@
+import spans.{ Mapping, ZeroRange, Scratch, VA, PAGE, LARGE, ARENA, ADDRESS, OVERLAP, CAPACITY, valid, validate, touches, mapping_error, flags, fill };
+import io.{ Sample, IO, LOST };
+
+pub const BUILD: u32 = 1;
+pub const REPLACE: u32 = 2;
+pub const REBUILD: u32 = 3;
+pub const MAP: u32 = 4;
+pub const UNMAP: u32 = 5;
+pub const SET_POOL: u32 = 6;
+pub const SET_SCRATCH: u32 = 7;
+pub const INVALIDATE: u32 = 8;
+pub const SAVE: u32 = 9;
+pub const ACTIVATE: u32 = 10;
+pub const VIEW: u32 = 11;
+
+@repr(C)
+pub struct TreeCmd {
+    pub op: u32, pub dma: u64 = 0, pub first: usize = 1, pub end: usize = 8192,
+    pub scratch: Scratch, pub zero: ZeroRange, pub span: Mapping,
+}
+// Stages 1..3 disable, publish a byte prefix and invalidate, respectively.
+@repr(C)
+pub struct UpdateIo { pub ctx: u64, pub step: fn(u64, u32, u64) -> Sample }
+@repr(C)
+pub struct TreeResult {
+    pub code: u32 = 0, pub fault: u32 = 0, pub disabled: u64 = 0, pub invalidated: u64 = 0,
+    pub used: usize = 0, pub ends: [usize; 4], pub large: u64 = 0, pub small: u64 = 0,
+    pub initialized: bool = false, pub touched: bool = false, pub activated: bool = false,
+    pub lost: bool = false, pub scratch: Scratch,
+}
+
+pub linear struct TablePool {
+    first: usize, end: usize, next: usize, free: usize,
+}
+
+pub linear struct Tree {
+    pool: TablePool, scratch: Scratch, zero: ZeroRange, shared: usize, live: bool,
+    initialized: bool, lost: bool, large: u64, small: u64, ends: [usize; 4],
+    low: [usize; 4], high: [usize; 4], pages: usize, dma: u64,
+}
+
+pub fn create() -> Tree
+ensures(!result.initialized && !result.lost && result.pool.next == 1usize && result.pool.end == 8192usize) {
+    let n = 0usize;
+    return Tree { pool: TablePool { first: 1, end: 8192, next: 1, free: 0 },
+        scratch: Scratch { ..default }, zero: ZeroRange { ..default }, shared: 0, live: true,
+        initialized: false, lost: false, large: 0, small: 0, ends: [n; 4], low: [n; 4], high: [n; 4], pages: 0, dma: 0 };
+}
+
+pub fn release(own t: Tree) {
+    let Tree { pool: pool, scratch: _, zero: _, shared: _, live: _, initialized: _, lost: _, large: _, small: _,
+        ends: _, low: _, high: _, pages: _, dma: _ } = move t;
+    let TablePool { first: _, end: _, next: _, free: _ } = move pool;
+}
+
+pub fn failed(code: u32) -> TreeResult
+ensures(result.code == code) {
+    let n = 0usize;
+    return TreeResult { code: code, ends: [n; 4], scratch: Scratch { ..default }, ..default };
+}
+
+// The persistent workspace holds the saved root, a dirty level per page,
+// then a stack of at most 4096 recycled page numbers. Page zero is never free.
+fn reset_dirty(inout t: Tree)
+ensures(t.ends[0] == 0usize && t.ends[3] == 0usize) {
+    let pages = t.pages;
+    let n = 0usize;
+    t.low = [pages; 4];
+    t.high = [n; 4];
+    t.ends = [n; 4];
+}
+
+fn mark(inout t: Tree, work: MutSlice[u64], level: u32, page: usize)
+requires(level >= 1u32 && level <= 4u32) {
+    if !t.live { return; }
+    let k = (level -% 1u32) as usize;
+    let i = 512usize +% page;
+    if k < 4usize && i < work.len() {
+        work[i] = level as u64;
+        if page < t.low[k] { t.low[k] = page; }
+        if page >= t.high[k] { t.high[k] = page +% 1usize; }
+    }
+}
+
+fn finish(inout t: Tree, work: MutSlice[u64], dirty: MutSlice[usize], commit: bool)
+ensures(commit || t.ends[3] == 0usize) {
+    var count = 0usize;
+    for k in 0usize..4usize {
+        let start = t.low[k];
+        let stop = t.high[k];
+        for p in start..stop {
+            let i = 512usize +% p;
+            if i < work.len() && work[i] == (k as u64) + 1u64 {
+                work[i] = 0u64;
+                if commit && count < dirty.len() {
+                    dirty[count] = p;
+                    count += 1usize;
+                }
+            }
+        }
+        t.ends[k] = count;
+    }
+    if !commit { reset_dirty(inout t); }
+}
+
+fn index(gpu: u64) -> usize
+ensures(result < 512usize) { return ((gpu >> 12u64) & 511u64) as usize; }
+
+fn slot(table: usize, gpu: u64, shift: u64) -> usize
+requires(shift < 64u64)
+ensures(result % 512usize == (((gpu >> shift) & 511u64) as usize)) {
+    return table *% 512usize +% (((gpu >> shift) & 511u64) as usize);
+}
+
+fn pointer(dma: u64, page: usize) -> u64
+ensures((result & 3u64) == 3u64) {
+    return (dma +% (page as u64) *% PAGE) | 3u64;
+}
+
+fn page_of(entry: u64, dma: u64) -> usize
+ensures((result as u64) <= u64.MAX / PAGE) {
+    return (((entry & ~4095u64) -% dma) / PAGE) as usize;
+}
+
+fn empty(s: Scratch, entry: u64, level: u32) -> bool
+ensures(entry != 0u64 || result)
+ensures(s.enabled || result == (entry == 0u64)) {
+    return entry == 0u64 || (s.enabled && (entry & ~4095u64) == (fill(s, level) & ~4095u64));
+}
+
+fn fill_page(a: MutSlice[u64], p: usize, value: u64) -> Result[(), u32]
+ensures(match result { Ok(_) => p < a.len() / 512usize, Err(e) => e == CAPACITY, }) {
+    if p >= a.len() / 512usize { return Err(CAPACITY); }
+    let start = p * 512usize;
+    for i in 0usize..512usize { a[start + i] = value; }
+    return Ok(());
+}
+
+fn allocate(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64], value: u64) -> Result[usize, u32]
+ensures(match result { Ok(p) => p > 0usize && p >= t.pool.first && p < t.pool.end && p < a.len() / 512usize, Err(e) => e == CAPACITY, }) {
+    var p = t.pool.next;
+    if t.pool.free != 0usize {
+        t.pool.free -= 1usize;
+        let i = 512usize +% t.pages +% t.pool.free;
+        if i >= work.len() { return Err(CAPACITY); }
+        p = work[i] as usize;
+    } else {
+        if p >= t.pool.end || p >= a.len() / 512usize { return Err(CAPACITY); }
+        t.pool.next = p + 1usize;
+    }
+    if p == 0usize || p < t.pool.first || p >= t.pool.end { return Err(CAPACITY); }
+    try fill_page(a, p, value);
+    return Ok(p);
+}
+
+fn child(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64], at: usize, level: u32) -> Result[usize, u32]
+requires(level >= 1u32 && level <= 3u32)
+ensures(match result { Ok(p) => at < a.len() && p >= t.pool.first && p < t.pool.end, Err(e) => e == CAPACITY || e == ARENA, }) {
+    if at >= a.len() { return Err(ARENA); }
+    let e = a[at];
+    if !empty(t.scratch, e, level) {
+        let p = page_of(e, t.dma);
+        if p < t.pool.first || p >= t.pool.next || p >= t.pool.end { return Err(ARENA); }
+        return Ok(p);
+    }
+    let value = fill(t.scratch, level -% 1u32);
+    let p = try allocate(inout t, a, work, value);
+    a[at] = pointer(t.dma, p);
+    mark(inout t, work, level +% 1u32, at / 512usize);
+    mark(inout t, work, level, p);
+    return Ok(p);
+}
+
+fn directory(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64], gpu: u64) -> Result[usize, u32]
+ensures(match result { Ok(_) => true, Err(e) => e == CAPACITY || e == ARENA, }) {
+    let pdp = try child(inout t, a, work, slot(0, gpu, 39), 3);
+    return child(inout t, a, work, slot(pdp, gpu, 30), 2);
+}
+
+fn chunk(first: usize, remaining: u64) -> usize
+requires(first < 512usize)
+ensures(result <= 512usize - first && (result as u64) <= remaining / PAGE)
+ensures(remaining < PAGE || result > 0usize) {
+    let n = (remaining / PAGE) as usize;
+    let room = 512usize - first;
+    return if n < room { n } else { room };
+}
+
+fn shared_table(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64]) -> Result[usize, u32]
+ensures(match result { Ok(p) => p == t.shared, Err(e) => e == CAPACITY, }) {
+    if t.shared == 0usize {
+        let value = t.zero.page_dma | 0x19u64;
+        let p = try allocate(inout t, a, work, value);
+        t.shared = p;
+        mark(inout t, work, 1, p);
+    }
+    return Ok(t.shared);
+}
+
+fn zeros(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64]) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let z = t.zero;
+    if !z.enabled { return Ok(()); }
+    var off = 0u64;
+    while off < z.bytes {
+        let gpu = z.gpu +% off;
+        let pd = try directory(inout t, a, work, gpu);
+        let at = slot(pd, gpu, 21);
+        if at >= a.len() { return Err(ARENA); }
+        let first = index(gpu);
+        let count = chunk(first, z.bytes - off);
+        if count == 0usize { return Err(ADDRESS); }
+        var p = 0usize;
+        if count == 512usize { p = try shared_table(inout t, a, work); }
+        else {
+            let value = fill(t.scratch, 0);
+            p = try allocate(inout t, a, work, value);
+            if p >= a.len() / 512usize { return Err(ARENA); }
+            try write_entries(a, p, first, count, z.page_dma | 0x19u64, 0);
+            mark(inout t, work, 1, p);
+        }
+        a[at] = pointer(t.dma, p);
+        mark(inout t, work, 2, pd);
+        off = off +% (count as u64) *% PAGE;
+    }
+    return Ok(());
+}
+
+fn write_entries(a: MutSlice[u64], p: usize, first: usize, count: usize, base: u64, step: u64) -> Result[(), u32]
+ensures(match result { Ok(_) => first < 512usize && count <= 512usize - first && p < a.len() / 512usize, Err(e) => e == ARENA, }) {
+    if first >= 512usize || count > 512usize - first || p >= a.len() / 512usize { return Err(ARENA); }
+    let start = p * 512usize + first;
+    for i in 0usize..count {
+        let at = start +% i;
+        if at >= a.len() { return Err(ARENA); }
+        a[at] = base +% (i as u64) *% step;
+    }
+    return Ok(());
+}
+
+fn can_promote(gpu: u64, physical: u64, remaining: u64, entry: u64, vacant: bool) -> bool
+ensures(!result || ((gpu | physical) % LARGE == 0u64 && remaining >= LARGE && vacant && (entry & 128u64) == 0u64)) {
+    return (gpu | physical) % LARGE == 0u64 && remaining >= LARGE && vacant && (entry & 128u64) == 0u64;
+}
+
+fn map_pages(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64], m: Mapping) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    var off = 0u64;
+    while off < m.bytes {
+        let gpu = m.gpu +% off;
+        let physical = m.dma +% off;
+        let pd = try directory(inout t, a, work, gpu);
+        let at = slot(pd, gpu, 21);
+        if at >= a.len() { return Err(ARENA); }
+        let e = a[at];
+        let vacant = empty(t.scratch, e, 1) || (t.shared != 0usize && page_of(e, t.dma) == t.shared);
+        if t.live && can_promote(gpu, physical, m.bytes - off, e, vacant) {
+            a[at] = physical | flags(m, true);
+            mark(inout t, work, 2, pd);
+            t.large = t.large +% 1u64;
+            off = off +% LARGE;
+            continue;
+        }
+        // Incremental callers supply a new VA lease. Never interpret an
+        // existing large leaf's payload address as a page-table pointer.
+        if (e & 128u64) != 0u64 { return Err(OVERLAP); }
+        var pt = try child(inout t, a, work, at, 1);
+        if pt == t.shared {
+            let private = try allocate(inout t, a, work, 0);
+            try copy_page(a, pt, private);
+            a[at] = pointer(t.dma, private);
+            mark(inout t, work, 2, pd);
+            pt = private;
+        }
+        let first = index(gpu);
+        let count = chunk(first, m.bytes - off);
+        if count == 0usize { return Err(ADDRESS); }
+        try write_entries(a, pt, first, count, physical | flags(m, false), PAGE);
+        off = off +% (count as u64) *% PAGE;
+        t.small = t.small +% (count as u64);
+        mark(inout t, work, 1, pt);
+    }
+    return Ok(());
+}
+
+fn copy_page(a: MutSlice[u64], src: usize, dst: usize) -> Result[(), u32]
+ensures(match result { Ok(_) => src < a.len() / 512usize && dst < a.len() / 512usize, Err(e) => e == ARENA, }) {
+    if src >= a.len() / 512usize || dst >= a.len() / 512usize { return Err(ARENA); }
+    for i in 0usize..512usize {
+        a[dst * 512usize + i] = a[src * 512usize + i];
+    }
+    return Ok(());
+}
+
+fn covered(z: ZeroRange, gpu: u64) -> bool
+ensures(!result || (z.enabled && (gpu & ~(LARGE - 1u64)) >= z.gpu)) {
+    let base = gpu & ~(LARGE - 1u64);
+    return z.enabled && base >= z.gpu && base +% LARGE <= z.gpu +% z.bytes;
+}
+
+fn uniform(a: MutSlice[u64], page: usize, value: u64) -> bool
+ensures(!result || page < a.len() / 512usize) {
+    if page >= a.len() / 512usize { return false; }
+    for i in 0usize..512usize {
+        if a[page * 512usize + i] != value { return false; }
+    }
+    return true;
+}
+
+fn split_flags(e: u64) -> u64
+ensures((result & 27u64) == (e & 27u64) && ((result & 128u64) << 5u64) == (e & 4096u64) && result < 256u64) {
+    return (e & 27u64) | ((e & 4096u64) >> 5u64);
+}
+
+fn subtract(n: u64, count: u64) -> u64
+ensures((n < count && result == 0u64) || (n >= count && result == n - count)) {
+    if n < count { return 0u64; }
+    return n - count;
+}
+
+fn restore(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64], at: usize, pt: usize, gpu: u64, count: usize) -> Result[(), u32]
+ensures(match result { Ok(_) => at < a.len() && pt < a.len() / 512usize, Err(e) => e == ARENA, }) {
+    if at >= a.len() || pt >= a.len() / 512usize || pt < t.pool.first || pt >= t.pool.next { return Err(ARENA); }
+    let leaf = fill(t.scratch, 0);
+    let z = t.zero;
+    let zero = z.page_dma | 0x19u64;
+    for i in 0usize..count {
+        let addr = gpu +% (i as u64) *% PAGE;
+        let pos = slot(pt, addr, 12);
+        if pos >= a.len() { return Err(ARENA); }
+        a[pos] = if z.enabled && addr >= z.gpu && addr < z.gpu +% z.bytes { zero } else { leaf };
+    }
+    t.small = subtract(t.small, count as u64);
+    let full = covered(z, gpu);
+    let collapse = pt != t.shared && (if full { t.shared != 0usize && uniform(a, pt, zero) } else { uniform(a, pt, leaf) });
+    if collapse {
+        a[at] = if full { pointer(t.dma, t.shared) } else { fill(t.scratch, 1) };
+        mark(inout t, work, 2, at / 512usize);
+        let pos = 512usize +% t.pages +% t.pool.free;
+        if t.pool.free < 4096usize && pos < work.len() {
+            work[pos] = pt as u64;
+            t.pool.free += 1usize;
+        }
+    } else { mark(inout t, work, 1, pt); }
+    return Ok(());
+}
+
+fn unmap(inout t: Tree, a: MutSlice[u64], work: MutSlice[u64], m: Mapping) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    var off = 0u64;
+    while off < m.bytes {
+        let gpu = m.gpu +% off;
+        let root = slot(0, gpu, 39);
+        if root >= a.len() { return Err(ARENA); }
+        let e0 = a[root];
+        if empty(t.scratch, e0, 3) { off = off +% 0x8000000000u64; continue; }
+        let mid = slot(page_of(e0, t.dma), gpu, 30);
+        if mid >= a.len() { return Err(ARENA); }
+        let e1 = a[mid];
+        if empty(t.scratch, e1, 2) { off = off +% 0x40000000u64; continue; }
+        let pd = page_of(e1, t.dma);
+        let at = slot(pd, gpu, 21);
+        if at >= a.len() { return Err(ARENA); }
+        let e = a[at];
+        if empty(t.scratch, e, 1) { off = off +% LARGE; continue; }
+        let first = index(gpu);
+        let count = chunk(first, m.bytes - off);
+        if count == 0usize { return Err(ADDRESS); }
+        var pt = page_of(e, t.dma);
+        if (e & 128u64) != 0u64 {
+            if count == 512usize {
+                var value = fill(t.scratch, 1);
+                if covered(t.zero, gpu) {
+                    let p = try shared_table(inout t, a, work);
+                    value = pointer(t.dma, p);
+                }
+                a[at] = value;
+                mark(inout t, work, 2, pd);
+                t.large = subtract(t.large, 1);
+                off = off +% LARGE;
+                continue;
+            }
+            pt = try allocate(inout t, a, work, 0);
+            let base = e & 0xffffffe00000u64;
+            try write_entries(a, pt, 0, 512, base | split_flags(e), PAGE);
+            a[at] = pointer(t.dma, pt);
+            mark(inout t, work, 2, pd);
+            t.large = subtract(t.large, 1);
+            t.small = t.small +% 512u64;
+        }
+        try restore(inout t, a, work, at, pt, gpu, count);
+        off = off +% (count as u64) *% PAGE;
+    }
+    return Ok(());
+}
+
+fn root(a: MutSlice[u64], work: MutSlice[u64], activate: bool) -> bool
+ensures(!result || (a.len() >= 512usize && work.len() >= 512usize)) {
+    if a.len() < 512usize || work.len() < 512usize { return false; }
+    for i in 0usize..512usize {
+        if activate { a[i] = work[i]; }
+        else { work[i] = a[i]; }
+    }
+    return true;
+}
+
+fn reset_pool(inout t: Tree)
+ensures(!t.initialized && t.pool.next == t.pool.first && t.pool.free == 0usize && t.shared == 0usize && t.large == 0u64 && t.small == 0u64) {
+    t.initialized = false;
+    t.pool.next = t.pool.first;
+    t.pool.free = 0usize;
+    t.large = 0u64;
+    t.small = 0u64;
+    t.shared = 0usize;
+}
+
+fn build(inout t: Tree, cmd: TreeCmd, a: MutSlice[u64], work: MutSlice[u64], maps: Slice[Mapping]) -> Result[(), u32]
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    let code = validate(cmd.dma, (a.len() as u64) *% 8u64, t.scratch, cmd.zero, maps);
+    if code != 0u32 { return Err(code); }
+    reset_pool(inout t);
+    t.dma = cmd.dma;
+    t.pages = a.len() / 512usize;
+    t.zero = cmd.zero;
+    reset_dirty(inout t);
+    if t.live {
+        for p in 0usize..t.pages {
+            let at = 512usize +% p;
+            if at >= work.len() { return Err(CAPACITY); }
+            work[at] = 0u64;
+        }
+    }
+    try fill_page(a, 0, fill(t.scratch, 3));
+    mark(inout t, work, 4, 0);
+    try zeros(inout t, a, work);
+    for i in 0usize..maps.len() {
+        try map_pages(inout t, a, work, maps[i]);
+    }
+    return Ok(());
+}
+
+fn publish(inout t: Tree, io: UpdateIo, used: usize, inout r: TreeResult) -> u32
+ensures((result == IO && t.lost && r.fault != 0u32) || (result == 0u32 && !t.lost)) {
+    let step = io.step;
+    t.lost = true;
+    let disable = step(io.ctx, 1, 0);
+    if disable.fault != 0u32 { r.fault = disable.fault; return IO; }
+    let written = step(io.ctx, 2, (used as u64) *% PAGE);
+    if written.fault != 0u32 { r.fault = written.fault; return IO; }
+    let invalidate = step(io.ctx, 3, 0);
+    if invalidate.fault != 0u32 { r.fault = invalidate.fault; return IO; }
+    r.disabled = disable.value;
+    r.invalidated = invalidate.value;
+    t.lost = false;
+    return 0u32;
+}
+
+fn offline(inout t: Tree, cmd: TreeCmd, a: MutSlice[u64], work: MutSlice[u64], maps: Slice[Mapping], io: UpdateIo, inout r: TreeResult) -> u32
+requires(cmd.op == BUILD || cmd.op == REPLACE)
+ensures(result != 0u32 || (r.used > 0usize && r.used <= a.len() / 512usize)) {
+    var tmp = create();
+    tmp.live = false;
+    tmp.pool.end = a.len() / 512usize;
+    let outcome = build(inout tmp, cmd, a, work, maps);
+    let used = tmp.pool.next;
+    release(move tmp);
+    if let Err(code) = outcome { return code; }
+    if used == 0usize || used > a.len() / 512usize { return CAPACITY; }
+    var code = 0u32;
+    if cmd.op == REPLACE { code = publish(inout t, io, used, inout r); }
+    else { for i in (used * 512usize)..a.len() { a[i] = 0u64; } }
+    r.used = used;
+    return code;
+}
+
+fn apply(inout t: Tree, cmd: TreeCmd, a: MutSlice[u64], maps: Slice[Mapping], work: MutSlice[u64], dirty: MutSlice[usize], io: UpdateIo, inout r: TreeResult) -> u32
+ensures(result != 0u32 || cmd.op != MAP || t.initialized) {
+    let op = cmd.op;
+    let m = cmd.span;
+    if op == VIEW { r.touched = touches(t.zero, m.gpu, m.bytes); return 0u32; }
+    if op == SET_POOL {
+        if cmd.first == 0usize { return ARENA; }
+        t.pool.first = cmd.first;
+        t.pool.end = cmd.end;
+        reset_pool(inout t);
+        return 0u32;
+    }
+    if op == SET_SCRATCH { t.scratch = cmd.scratch; t.initialized = false; return 0u32; }
+    if op == INVALIDATE { t.initialized = false; return 0u32; }
+    if op == SAVE || op == ACTIVATE {
+        if t.initialized {
+            let ok = root(a, work, op == ACTIVATE);
+            r.activated = op == ACTIVATE && ok;
+        }
+        return 0u32;
+    }
+    if op == REPLACE && t.lost { return LOST; }
+    let pages = a.len() / 512usize;
+    if pages == 0usize || a.len() % 512usize != 0usize || cmd.dma == 0u64 { return ARENA; }
+    if op == BUILD || op == REPLACE { return offline(inout t, cmd, a, work, maps, io, inout r); }
+    if op != REBUILD && (!t.initialized || t.pages != pages || cmd.dma != t.dma) { return ARENA; }
+    let free = if pages < 4096usize { pages } else { 4096usize };
+    if work.len() < 512usize + pages + free || dirty.len() < pages { return CAPACITY; }
+    if op == REBUILD {
+        if let Err(code) = build(inout t, cmd, a, work, maps) { return code; }
+    } else if op == MAP {
+        let code = mapping_error(t.dma, (a.len() as u64) *% 8u64, t.scratch, t.zero, m);
+        if code != 0u32 { return code; }
+        reset_dirty(inout t);
+        if let Err(e) = map_pages(inout t, a, work, m) {
+            // Partial staging writes are unreachable until a new full build.
+            finish(inout t, work, dirty, false);
+            t.initialized = false;
+            return e;
+        }
+        r.touched = touches(t.zero, m.gpu, m.bytes);
+    } else if op == UNMAP {
+        if !valid(m.gpu, m.bytes, VA) { return ADDRESS; }
+        reset_dirty(inout t);
+        if let Err(e) = unmap(inout t, a, work, m) {
+            finish(inout t, work, dirty, false);
+            return e;
+        }
+    } else { return ARENA; }
+    finish(inout t, work, dirty, true);
+    if op != UNMAP {
+        t.initialized = root(a, work, false);
+        if !t.initialized { return CAPACITY; }
+    }
+    return 0u32;
+}
+
+pub fn operate(inout t: Tree, cmd: TreeCmd, a: MutSlice[u64], maps: Slice[Mapping], work: MutSlice[u64], dirty: MutSlice[usize], io: UpdateIo) -> TreeResult
+ensures(result.initialized == t.initialized && result.lost == t.lost && result.large == t.large && result.small == t.small) {
+    var r = failed(0);
+    let code = apply(inout t, cmd, a, maps, work, dirty, io, inout r);
+    r.code = code;
+    r.initialized = t.initialized;
+    r.lost = t.lost;
+    r.scratch = t.scratch;
+    r.large = t.large;
+    r.small = t.small;
+    r.ends = t.ends;
+    return r;
+}

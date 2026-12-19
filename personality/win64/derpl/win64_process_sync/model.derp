@@ -1,0 +1,122 @@
+pub const EVENT: u32 = 1u32;
+pub const MUTEX: u32 = 2u32;
+pub const SEM: u32 = 3u32;
+pub const THREAD: u32 = 4u32;
+pub const PROCESS: u32 = 5u32;
+pub const FILE: u32 = 6u32;
+pub const SECTION: u32 = 7u32;
+pub const PIPE: u32 = 8u32;
+pub const JOB: u32 = 9u32;
+pub const IOCP: u32 = 10u32;
+pub const SNAPSHOT: u32 = 11u32;
+pub const EXTERNAL: u32 = 12u32;
+pub const SYNC: u32 = 0x100000u32;
+pub const BAD: u32 = 6u32;
+pub const DENIED: u32 = 5u32;
+pub const OOM: u32 = 8u32;
+pub const ARG: u32 = 87u32;
+pub const TIMEOUT: u64 = 258u64;
+pub const PENDING: u32 = 997u32;
+pub const BUSY: u32 = 170u32;
+pub const NONE: usize = usize.MAX;
+
+@repr(C)
+pub struct WpsResult {
+    pub value: u64 = 0, pub extra: u64 = 0, pub error: u32 = 0, pub flags: u32 = 0,
+}
+
+pub fn fail(e: u32) -> WpsResult {
+    return WpsResult { error: e, ..default };
+}
+
+pub fn ok(v: u64) -> WpsResult {
+    return WpsResult { value: v, ..default };
+}
+
+pub fn pair(v: u64, x: u64) -> WpsResult {
+    return WpsResult { value: v, extra: x, ..default };
+}
+
+pub fn invalid(e: u32) -> WpsResult {
+    return WpsResult { value: 0xffffffff, error: e, ..default };
+}
+
+pub fn min(a: usize, b: usize) -> usize {
+    return if a < b { a } else { b };
+}
+
+pub fn has(items: Slice[u64], key: u64) -> bool {
+    for i in 0usize..items.len() {
+        if items[i] == key { return true; }
+    }
+    return false;
+}
+
+pub fn deadline(now: u64, ms: u32) -> u64 {
+    if ms == u32.MAX { return u64.MAX; }
+    return checked_add(now, (ms as u64) * 1000000) ?? u64.MAX;
+}
+
+pub fn rights(kind: u32, mask: u32) -> u32 {
+    if kind == PROCESS {
+        return (mask & 0x1fffff) | (if (mask & 0x400) != 0 { 0x1000u32 } else { 0u32 });
+    }
+    if kind == SECTION || kind > PIPE { return mask; }
+    var r = mask & 0x0fffffff;
+    if kind == FILE || kind == PIPE {
+        if kind == FILE && (r & 0x2000000) != 0 { r = (r & ~0x2000000u32) | 0x120089; }
+        if (mask & 0x10000000) != 0 { r |= 0x1f01ff; }
+        if (mask & 0x20000000) != 0 { r |= 0x1200a0; }
+        if (mask & 0x40000000) != 0 { r |= 0x120116; }
+        if (mask & 0x80000000) != 0 { r |= 0x120089; }
+        return r;
+    }
+    let all = if kind == THREAD { 0x1fffffu32 } else if kind == MUTEX { 0x1f0001u32 } else { 0x1f0003u32 };
+    if (mask & 0x10000000) != 0 { r |= all; }
+    if (mask & 0x20000000) != 0 { r |= 0x120000; }
+    if (mask & 0x40000000) != 0 {
+        r |= if kind == MUTEX { 0x20001u32 } else { 0x20002u32 };
+    }
+    if (mask & 0x80000000) != 0 {
+        r |= if kind == THREAD { 0x20840u32 } else { 0x20001u32 };
+    }
+    return if (r & ~all) != 0 { u32.MAX } else { r };
+}
+
+pub struct Object {
+    pub external_id: u64 = 0, pub class: u32 = 0,
+    pub id: u64 = 0, pub kind: u32 = 0, pub refs: usize = 0, pub pid: u32 = 0, pub tid: u64 = 0,
+    pub owner: u64 = 0, pub count: u32 = 0, pub maximum: u32 = 0, pub manual: bool = false,
+    pub abandoned: bool = false, pub signaled: bool = false, pub code: u32 = 259,
+    pub base: u64 = 0, pub size: u64 = 0, pub offset: u64 = 0, pub protect: u32 = 0,
+    pub signals: u64 = 0, pub resets: u64 = 0, pub acquired: u64 = 0,
+}
+
+impl Object {
+
+    pub fn ready(self, tid: u64) -> bool {
+        if self.kind == MUTEX { return (self.owner == 0 || self.owner == tid) && self.count < u32.MAX; }
+        if self.kind == SEM { return self.count > 0; }
+        return self.signaled;
+    }
+
+    pub fn take(inout self, tid: u64) -> bool {
+        self.acquired = self.acquired +% 1;
+        if self.kind == EVENT && !self.manual { self.signaled = false; }
+        if self.kind == SEM { self.count -= 1; }
+        if self.kind == MUTEX {
+            let lost = self.abandoned;
+            self.abandoned = false;
+            self.owner = tid;
+            self.count += 1;
+            return lost;
+        }
+        return false;
+    }
+}
+
+pub struct Alias {
+    pub pid: u32 = 0, pub h: u64 = 0, pub id: u64 = 0, pub access: u32 = 0, pub flags: u32 = 0,
+    pub mode: u32 = 0, pub modes: u32 = 0, pub side: u32 = 0, pub generation: u64 = 0,
+    pub cq: u64 = 0, pub key: u64 = 0,
+}

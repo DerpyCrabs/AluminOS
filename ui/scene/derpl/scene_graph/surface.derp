@@ -1,0 +1,400 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import geometry.{ Area, area };
+
+pub const OK: u32 = 0;
+pub const INVALID_NODE: u32 = 1;
+pub const EXHAUSTED: u32 = 2;
+pub const INVALID_FRAME: u32 = 3;
+pub const GPU_REQUIRED: u32 = 4;
+pub const BAD_PIXEL: u32 = 5;
+pub const NO_SPACE: u32 = 6;
+pub const INVALID_SURFACE: u32 = 7;
+pub const INVALID_PHASE: u32 = 8;
+pub const READERS: u32 = 9;
+pub const CAPACITY: u32 = 10;
+pub const INVALID_HANDLE: u32 = 11;
+pub const NONE: u64 = u64.MAX;
+pub const CPU: u32 = 2;
+pub const GPU: u32 = 3;
+
+@repr(C)
+pub struct Issued { pub status: u32 = 0, pub id: u64 = 0 }
+pub fn failed(code: u32) -> Issued { return Issued { status: code, ..default }; }
+pub fn issued(id: u64) -> Issued { return Issued { id: id, ..default }; }
+
+// Monotone even after the last registry allocation has been freed. Serialized by STATE.
+static NEXT: AtomicU64 = AtomicU64.new(1u64);
+pub fn issue() -> u64 {
+    let n = NEXT.load(Ordering.Relaxed);
+    if n == NONE { return 0; }
+    NEXT.store(n + 1, Ordering.Relaxed);
+    return n;
+}
+@repr(C)
+pub struct Geometry { pub width: u32 = 0, pub height: u32 = 0, pub stride: usize = 0, pub format: u32 = 0 }
+impl Geometry {
+    pub fn size(self) -> Option[usize] {
+        if self.format > 1 || self.stride < (self.width as usize) * 4 { return None; }
+        let n = checked_mul(self.stride, self.height as usize) ?? return None;
+        if n > (isize.MAX as usize) { return None; }
+        return Some(n);
+    }
+}
+@repr(C)
+pub struct Writer { pub geometry: Geometry, pub data: *mut u8, pub length: usize, pub status: u32 = 0 }
+pub fn invalid_writer(code: u32) -> Writer {
+    return Writer { geometry: Geometry { ..default }, data: null_mut::[u8](), length: 0, status: code };
+}
+pub fn fits[T](p: usize, n: usize) -> bool {
+    let size = size_of::[T]();
+    return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
+}
+pub fn input[T](p: *T, n: usize) -> Option[Slice[T]] {
+    if !fits::[T](p as usize, n) { return None; }
+    return trust(RawPtr) { Some(slice_from_raw(p, n)) };
+}
+pub fn output[T](p: *mut T, n: usize) -> Option[MutSlice[T]] {
+    if !fits::[T](p as usize, n) { return None; }
+    return trust(RawPtr) { Some(mut_slice_from_raw(p, n)) };
+}
+// The pointer is borrowed from a live image, node, or packet. Only publication
+// and region are used for weak recovery. No caller-supplied pointer is trusted.
+@repr(C)
+pub struct Image {
+    pub publication: u64 = 0, pub domain: u64 = 0, pub serial: u64 = 0,
+    pub region: Area, pub format: u32 = 0, pub opaque: u32 = 0,
+    pub stride: usize = 0, pub data: *u8, pub length: usize = 0,
+}
+pub fn blank() -> Image { return Image { region: Area { ..default }, data: null_ptr::[u8](), ..default }; }
+impl Image {
+    pub fn bytes(self) -> Slice[u8] { return trust(RawPtr) { slice_from_raw(self.data, self.length) }; }
+    pub fn crop(self, a: Area) -> Option[Image] {
+        let r = self.region;
+        if !a.valid(r.width, r.height) { return None; }
+        if a.width == r.width && a.height == r.height { return Some(self); }
+        var im = self;
+        im.region = area(r.x + a.x, r.y + a.y, a.width, a.height);
+        if im.domain == 0 {
+            let at = (a.y as usize) * self.stride + (a.x as usize) * 4;
+            im.length = ((a.height - 1) as usize) * self.stride + (a.width as usize) * 4;
+            if at > self.length || im.length > self.length - at { return None; }
+            im.data = trust(RawPtr) { ptr_add(self.data, at) };
+            if im.opaque == 0 { im.opaque = opacity(im.bytes(), a.width, a.height, im.stride); }
+        }
+        return Some(im);
+    }
+}
+// 0 translucent, 1 opaque, 2 invalid. Padding is never part of the proof.
+pub fn opacity(bytes: Slice[u8], w: u32, h: u32, stride: usize) -> u32 {
+    var result = 1u32;
+    if w == 0 { return result; }
+    for y in 0usize..(h as usize) {
+        for x in 0usize..(w as usize) {
+            let i = y * stride + x * 4;
+            let a = bytes[i + 3];
+            if a != 255 {
+                if bytes[i] > a || bytes[i + 1] > a || bytes[i + 2] > a { return 2; }
+                result = 0;
+            }
+        }
+    }
+    return result;
+}
+struct Pool { id: u64, capacity: usize, count: usize, next: u64, serial: u64 }
+// Exclusive construction proves premultiplication. Mapping a mutable span
+// revokes both facts until the next complete render or successful publication.
+pub struct Proof { pub validated: bool = false, pub opaque: bool = false }
+linear struct Storage {
+    pool: u64, surface: u64, readers: usize, image: Image, pixels: Vec[u8], proof: Proof,
+}
+impl Storage {
+    pub fn dispose(own self) can(Alloc) {
+        let Storage { pool: _, surface: _, readers: _, image: _, proof: _, pixels } = move self;
+        (move pixels).dispose();
+    }
+}
+@repr(C)
+pub struct Placement { pub image: u64, pub x: i32 = 0, pub y: i32 = 0 }
+pub struct Leaf { pub image: Image, pub x: i32 = 0, pub y: i32 = 0 }
+pub linear struct Batch {
+    id: u64, external: bool, refs: usize, pub kind: u32, pub leaves: Vec[Leaf],
+}
+impl Batch {
+    pub fn dispose(own self) can(Alloc) {
+        let Batch { id: _, external: _, refs: _, kind: _, leaves } = move self;
+        (move leaves).dispose();
+    }
+}
+pub linear struct Assets { pools: Vec[Pool], storage: LinearVec[Storage], pub batches: LinearVec[Batch] }
+impl Assets {
+    pub fn new() -> Assets {
+        return Assets { pools: Vec::[Pool].new(), storage: LinearVec::[Storage].new(), batches: LinearVec::[Batch].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Assets { pools, storage, batches } = move self;
+        (move pools).dispose();
+        (move storage).dispose();
+        (move batches).dispose();
+    }
+    pub fn empty(self) -> bool { return self.pools.is_empty() && self.storage.is_empty() && self.batches.is_empty(); }
+    pub fn create(inout self, capacity: usize) -> Issued can(Alloc) {
+        let id = issue();
+        if id == 0 { return failed(EXHAUSTED); }
+        try self.pools.push(Pool { id: id, capacity: capacity, count: 0, next: 0, serial: 1 }) else |e| return failed(NO_SPACE);
+        return issued(id);
+    }
+    fn pool(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.pools.len() { if self.pools.at[i].id == id { return Some(i); } }
+        return None;
+    }
+    fn surface(self, pool: u64, id: u64) -> Option[usize] {
+        if pool == 0 { return None; }
+        for i in 0usize..self.storage.len() {
+            if self.storage.at[i].pool == pool && self.storage.at[i].surface == id { return Some(i); }
+        }
+        return None;
+    }
+    pub fn find(self, key: u64) -> Option[usize] {
+        if key == 0 { return None; }
+        for i in 0usize..self.storage.len() { if self.storage.at[i].image.publication == key { return Some(i); } }
+        return None;
+    }
+    fn collect(inout self, i: usize) can(Alloc) {
+        if self.storage.at[i].pool == 0 && self.storage.at[i].readers == 0 {
+            if let Some(s) = self.storage.swap_remove(i) { (move s).dispose(); }
+        }
+    }
+    pub fn drop_pool(inout self, pool: u64) -> u32 can(Alloc) {
+        let k = self.pool(pool) ?? return INVALID_HANDLE;
+        let _ = self.pools.swap_remove(k);
+        var i = self.storage.len();
+        while i > 0 {
+            i -= 1;
+            if self.storage.at[i].pool == pool { self.storage.at[i].pool = 0; self.collect(i); }
+        }
+        return OK;
+    }
+    pub fn release(inout self, pool: u64, id: u64) -> u32 can(Alloc) {
+        let k = self.pool(pool) ?? return INVALID_HANDLE;
+        let i = self.surface(pool, id) ?? return INVALID_SURFACE;
+        self.storage.at[i].pool = 0;
+        self.pools.at[k].count -= 1;
+        self.collect(i);
+        return OK;
+    }
+    pub fn allocate(inout self, pool: u64, g: Geometry, writer: bool) -> Issued can(Alloc) {
+        let k = self.pool(pool) ?? return failed(INVALID_HANDLE);
+        let p = self.pools.at[k];
+        if p.count >= p.capacity { return failed(CAPACITY); }
+        if p.next == NONE { return failed(EXHAUSTED); }
+        let n = g.size() ?? return failed(INVALID_FRAME);
+        let key = issue();
+        if key == 0 { return failed(EXHAUSTED); }
+        let pixels = try Vec::[u8].filled(n, 0) else |e| return failed(NO_SPACE);
+        var im = Image { region: area(0, 0, g.width, g.height), data: pixels.as_ptr(), length: n, stride: g.stride, format: g.format, ..default };
+        if !writer { im.publication = key; if im.region.empty() { im.opaque = 1; } }
+        try self.storage.push_or_dispose(Storage { pool: pool, surface: p.next, readers: 0, image: im, proof: Proof { validated: true, opaque: im.opaque != 0 }, pixels: move pixels }) else |e| return failed(CAPACITY);
+        self.pools.at[k].count += 1;
+        self.pools.at[k].next += 1;
+        return issued(p.next);
+    }
+    pub fn write(inout self, pool: u64, id: u64, begin: bool) -> Writer {
+        let i = self.surface(pool, id) ?? return invalid_writer(INVALID_SURFACE);
+        let im = self.storage.at[i].image;
+        if begin != (im.publication != 0) { return invalid_writer(INVALID_PHASE); }
+        if self.storage.at[i].readers != 0 { return invalid_writer(READERS); }
+        self.storage.at[i].image.publication = 0;
+        self.storage.at[i].image.opaque = 0;
+        self.storage.at[i].proof = Proof { ..default };
+        let g = Geometry { width: im.region.width, height: im.region.height, stride: im.stride, format: im.format };
+        return Writer { geometry: g, length: im.length, data: self.storage.at[i].pixels.as_mut_ptr(), ..default };
+    }
+    pub fn finish(inout self, pool: u64, id: u64, bgrx: bool) -> u32 {
+        let i = self.surface(pool, id) ?? return INVALID_SURFACE;
+        let im = self.storage.at[i].image;
+        if im.publication != 0 { return INVALID_PHASE; }
+        if bgrx && (im.format != 1 || im.region.empty() || im.stride != (im.region.width as usize) * 4) { return INVALID_FRAME; }
+        let key = issue();
+        if key == 0 { return EXHAUSTED; }
+        var proof = 1u32;
+        if bgrx {
+            for j in 0usize..(im.length / 4) { self.storage.at[i].pixels.at[j * 4 + 3] = 255; }
+        } else {
+            proof = opacity(im.bytes(), im.region.width, im.region.height, im.stride);
+            if proof == 2 { return BAD_PIXEL; }
+        }
+        self.storage.at[i].proof = Proof { validated: true, opaque: proof == 1 };
+        self.storage.at[i].image.opaque = proof;
+        self.storage.at[i].image.publication = key;
+        return OK;
+    }
+    pub fn retain(inout self, key: u64) {
+        if let Some(i) = self.find(key) { self.storage.at[i].readers += 1; }
+    }
+    pub fn retire(inout self, key: u64) can(Alloc) {
+        if let Some(i) = self.find(key) { self.storage.at[i].readers -= 1; self.collect(i); }
+    }
+    pub fn batch(self, id: u64) -> Option[usize] {
+        var lo = 0usize;
+        var hi = self.batches.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.batches.at[mid].id < id { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < self.batches.len() && self.batches.at[lo].id == id { return Some(lo); }
+        return None;
+    }
+    pub fn acquire(inout self, id: u64, kind: u32, external: bool) -> bool {
+        if kind < CPU { return id == 0; }
+        let i = self.batch(id) ?? return false;
+        if self.batches.at[i].kind != kind || (external && !self.batches.at[i].external) { return false; }
+        self.batches.at[i].refs += 1;
+        return true;
+    }
+    pub fn drop_batch(inout self, id: u64, external: bool) -> u32 can(Alloc) {
+        let i = self.batch(id) ?? return INVALID_HANDLE;
+        if external {
+            if !self.batches.at[i].external { return INVALID_HANDLE; }
+            self.batches.at[i].external = false;
+        }
+        self.batches.at[i].refs -= 1;
+        if self.batches.at[i].refs == 0 {
+            if let Some(b) = self.batches.remove(i) {
+                for j in 0usize..b.leaves.len() { self.retire(b.leaves.at[j].image.publication); }
+                (move b).dispose();
+            }
+        }
+        return OK;
+    }
+    pub fn leaf(self, id: u64, slot: usize) -> Option[Leaf] {
+        let i = self.batch(id) ?? return None;
+        return self.batches.at[i].leaves.get(slot);
+    }
+    fn save(inout self, kind: u32, own leaves: Vec[Leaf]) -> Issued can(Alloc) {
+        let id = issue();
+        if id == 0 { (move leaves).dispose(); return failed(EXHAUSTED); }
+        let i = self.batches.len();
+        try self.batches.push_or_dispose(Batch { id: id, kind: kind, external: true, refs: 1, leaves: move leaves }) else |e| return failed(NO_SPACE);
+        let count = self.batches.at[i].leaves.len(); for j in 0usize..count {
+            let key = self.batches.at[i].leaves.at[j].image.publication;
+            self.retain(key);
+        }
+        return issued(id);
+    }
+    pub fn clone_image(inout self, id: u64) -> Issued can(Alloc) {
+        let i = self.batch(id) ?? return failed(INVALID_HANDLE);
+        let kind = self.batches.at[i].kind;
+        let leaves = try self.batches.at[i].leaves.clone() else |e| return failed(NO_SPACE);
+        return self.save(kind, move leaves);
+    }
+    pub fn single(inout self, im: Image) -> Issued can(Alloc) {
+        var leaves = Vec::[Leaf].new();
+        try leaves.push(Leaf { image: im, ..default }) else |e| { (move leaves).dispose(); return failed(NO_SPACE); };
+        return self.save(if im.domain == 0 { CPU } else { GPU }, move leaves);
+    }
+    pub fn read(inout self, pool: u64, id: u64) -> Issued can(Alloc) {
+        let i = self.surface(pool, id) ?? return failed(INVALID_SURFACE);
+        let im = self.storage.at[i].image;
+        if im.publication == 0 { return failed(INVALID_PHASE); }
+        return self.single(im);
+    }
+    pub fn recover(inout self, key: u64, region: Area) -> Issued can(Alloc) {
+        let i = self.find(key) ?? return failed(INVALID_HANDLE);
+        let im = self.storage.at[i].image;
+        if im.domain != 0 { return failed(INVALID_HANDLE); }
+        if im.region.empty() && region.x == 0 && region.y == 0 && region.width == im.region.width && region.height == im.region.height { return self.single(im); }
+        let view = im.crop(region) ?? return failed(INVALID_FRAME);
+        return self.single(view);
+    }
+    pub fn prepare(inout self, kind: u32, items: Slice[Placement]) -> Issued can(Alloc) {
+        if kind != 4 && kind != 5 { return failed(INVALID_FRAME); }
+        var leaves = try Vec::[Leaf].with_capacity(items.len()) else |e| return failed(NO_SPACE);
+        for i in 0usize..items.len() {
+            let item = items[i];
+            let j = self.batch(item.image) ?? { (move leaves).dispose(); return failed(INVALID_HANDLE); };
+            if self.batches.at[j].kind != kind - 2 || !self.batches.at[j].external {
+                (move leaves).dispose();
+                return failed(INVALID_HANDLE);
+            }
+            let im = self.batches.at[j].leaves.at[0].image;
+            try leaves.push(Leaf { image: im, x: item.x, y: item.y }) else |e| { (move leaves).dispose(); return failed(NO_SPACE); };
+        }
+        return self.save(kind, move leaves);
+    }
+    pub fn gpu(inout self, domain: u64, w: u32, h: u32, format: u32, opaque: bool) -> Issued can(Alloc) {
+        let k = self.pool(domain) ?? return failed(INVALID_HANDLE);
+        if w == 0 || h == 0 || format > 1 { return failed(INVALID_FRAME); }
+        let key = issue();
+        let serial = self.pools.at[k].serial;
+        if serial == NONE || key == 0 { return failed(EXHAUSTED); }
+        var im = Image { publication: key, domain: domain, serial: serial, region: area(0, 0, w, h), format: format, data: null_ptr::[u8](), ..default };
+        if opaque { im.opaque = 1; }
+        let i = self.storage.len();
+        try self.storage.push_or_dispose(Storage { pool: 0, surface: 0, readers: 0, image: im, proof: Proof { validated: true, opaque: im.opaque != 0 }, pixels: Vec::[u8].new() }) else |e| return failed(NO_SPACE);
+        let result = self.single(im);
+        if result.status == OK { self.pools.at[k].serial += 1; } else { self.collect(i); }
+        return result;
+    }
+}
+
+impl Assets {
+    // Transfer a unique whole CPU image into a pool without moving its pixels.
+    pub fn adopt(inout self, pool: u64, id: u64) -> Issued can(Alloc) {
+        let k = self.pool(pool) ?? return failed(INVALID_HANDLE);
+        let p = self.pools.at[k];
+        if p.count >= p.capacity { return failed(CAPACITY); }
+        if p.next == NONE { return failed(EXHAUSTED); }
+        let b = self.batch(id) ?? return failed(INVALID_HANDLE);
+        if !self.batches.at[b].external || self.batches.at[b].kind != CPU { return failed(INVALID_HANDLE); }
+        let im = self.batches.at[b].leaves.at[0].image;
+        let i = self.find(im.publication) ?? return failed(INVALID_HANDLE);
+        let full = self.storage.at[i].image;
+        if self.batches.at[b].refs != 1 || self.storage.at[i].readers != 1 || self.storage.at[i].pool != 0 ||
+        im.region.width != full.region.width || im.region.height != full.region.height { return failed(READERS); }
+        self.storage.at[i].pool = pool;
+        self.storage.at[i].surface = p.next;
+        let _ = self.drop_batch(id, true);
+        self.storage.at[i].image.publication = 0;
+        self.storage.at[i].image.opaque = 0;
+        self.pools.at[k].count += 1;
+        self.pools.at[k].next += 1;
+        return issued(p.next);
+    }
+    pub fn copied(inout self, g: Geometry, bytes: Slice[u8], bgrx: bool) -> Issued can(Alloc) {
+        let n = g.size() ?? return failed(INVALID_FRAME);
+        let row = (g.width as usize) * 4;
+        if g.width == 0 || g.height == 0 || n > bytes.len() || (bgrx && (g.stride != row || n != bytes.len() || g.format != 1)) {
+            return failed(INVALID_FRAME);
+        }
+        let key = issue();
+        if key == 0 { return failed(EXHAUSTED); }
+        var pixels = try Vec::[u8].with_capacity(row * (g.height as usize)) else |e| return failed(NO_SPACE);
+        for y in 0usize..(g.height as usize) {
+            let at = y * g.stride;
+            try pixels.extend_from_slice(bytes[at..(at + row)]) else |e| { (move pixels).dispose(); return failed(NO_SPACE); };
+        }
+        if bgrx {
+            let count = pixels.len() / 4;
+            for j in 0usize..count { pixels.at[j * 4 + 3] = 255; }
+        }
+        let proof = opacity(pixels.as_slice(), g.width, g.height, row);
+        if proof == 2 { (move pixels).dispose(); return failed(BAD_PIXEL); }
+        let im = Image { publication: key, region: area(0, 0, g.width, g.height), format: g.format, opaque: proof,
+            data: pixels.as_ptr(), length: pixels.len(), stride: row, ..default };
+        let i = self.storage.len();
+        try self.storage.push_or_dispose(Storage { pool: 0, surface: 0, readers: 0, image: im, proof: Proof { validated: true, opaque: im.opaque != 0 }, pixels: move pixels }) else |e| return failed(NO_SPACE);
+        let result = self.single(im);
+        if result.status != OK { self.collect(i); }
+        return result;
+    }
+    pub fn proof(self, pool: u64, id: u64) -> Proof {
+        let i = self.surface(pool, id) ?? return Proof { ..default };
+        return self.storage.at[i].proof;
+    }
+    pub fn painted(inout self, pool: u64, id: u64, proof: Proof, rgba: bool) {
+        if let Some(i) = self.surface(pool, id) {
+            self.storage.at[i].proof = proof;
+            if rgba { self.storage.at[i].image.format = 0; }
+        }
+    }
+}

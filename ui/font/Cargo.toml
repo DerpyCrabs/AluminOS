@@ -7,3 +7,6 @@ license = "MIT"
 [dependencies]
 aluminos-scene = { path = "../scene" }
 fontdue = { version = "=0.9.5", default-features = false, features = ["hashbrown"] }
+
+[build-dependencies]
+fontdue = { version = "=0.9.5", default-features = false, features = ["hashbrown"] }

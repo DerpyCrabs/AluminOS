@@ -1,0 +1,523 @@
+import wire.{ WfsBytes, WfsOutput, WfsResult, read };
+import clock.{ WfsTime, calendar, ticks, unix_ticks, deadline };
+import files.{ WfsOpen, WfsMeta, overlap };
+import system.{ WfsMachine };
+import directory.{ WfsWatch };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq };
+import c_abi.{
+    wfs_filetime_ns,
+    wfs_access, wfs_affinity, wfs_begin_io, wfs_cache,
+    wfs_cancel, wfs_change_record, wfs_close, wfs_command_line,
+    wfs_copy_step, wfs_cpu_sets, wfs_current_dir, wfs_date_format,
+    wfs_device, wfs_disk_space, wfs_dll_change, wfs_dll_dirs,
+    wfs_drives, wfs_duplicate, wfs_environment, wfs_error_mode,
+    wfs_evict, wfs_execution_state, wfs_expand, wfs_file_info,
+    wfs_file_path, wfs_file_type, wfs_final_path, wfs_finish_io,
+    wfs_flags, wfs_flush_stdout, wfs_format_message, wfs_full_path,
+    wfs_get_variable, wfs_io_status, wfs_known_folder, wfs_lock,
+    wfs_lock_ex, wfs_logical_processors_ex, wfs_lookup_component, wfs_match,
+    wfs_memory_status, wfs_mutation_done, wfs_mutation_plan, wfs_normalize,
+    wfs_notify, wfs_nt_query_system, wfs_open, wfs_open_plan,
+    wfs_pipe_create, wfs_pipe_read, wfs_pipe_write, wfs_poll,
+    wfs_queue_io, wfs_quote_args, wfs_ram_read, wfs_ram_write,
+    wfs_rename_plan, wfs_renamed, wfs_reopen, wfs_reset,
+    wfs_resize, wfs_resolve, wfs_retire, wfs_scan_add,
+    wfs_scan_batch, wfs_scan_close, wfs_scan_next, wfs_scan_open,
+    wfs_search_candidate, wfs_seek, wfs_set_current_dir, wfs_set_environment,
+    wfs_set_info, wfs_set_variable, wfs_size, wfs_skip_root,
+    wfs_start, wfs_std_handle, wfs_stdout, wfs_system_info,
+    wfs_take_io, wfs_temp_file, wfs_thread_exit, wfs_time_zone,
+    wfs_times, wfs_unix_ns, wfs_unlock, wfs_verify_version,
+    wfs_version_ex, wfs_volume_info, wfs_watch
+};
+fn b(s: Slice[u8]) -> WfsBytes {
+    if s.len() == 0 { return WfsBytes { ptr: null_ptr::[u8](), len: 0 }; }
+    return WfsBytes { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+fn out(s: MutSlice[u8]) -> WfsOutput {
+    if s.len() == 0 { return WfsOutput { ptr: null_mut::[u8](), len: 0 }; }
+    return WfsOutput { ptr: trust(RawPtr) { raw_mut(inout s[0]) }, len: s.len() };
+}
+fn value(r: WfsResult) -> u64 can(Panic) { assert_eq(r.error, 0u32); return r.value; }
+fn eq(r: WfsResult, s: Slice[u8], expected: Slice[u8]) can(Panic) {
+    assert_eq(value(r), expected.len() as u64);
+    assert(slice_eq(s[..expected.len()], expected));
+}
+fn start() can(Alloc, Panic, LockLevel <= 1) {
+    wfs_reset();
+    assert_eq(value(wfs_start(1, b("C:\\test\\work"), b("app 1"), b("A=1\0x=alpha\0\0"), false)), 1u64);
+    assert_eq(value(wfs_start(2, b("D:\\two"), b("app 2"), b(""), false)), 1u64);
+}
+fn meta(n: u64) -> WfsMeta {
+    return WfsMeta { size: n, created: 11, accessed: 22, modified: 33, changed: 44, inode: 55, attrs: 128 };
+}
+fn opts(d: u32) -> WfsOpen { return WfsOpen { access: 0xc0000000, share: 7, disposition: d, flags: 0, inherit: false }; }
+fn open(pid: u32) -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    return value(wfs_open(pid, b("/dir/File"), opts(3), true, meta(42)));
+}
+@test
+fn path_namespaces() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 256]; let o = out(buf.as_mut_slice()[..]);
+    eq(wfs_resolve(1, b("..\\a/./z"), o), buf[..], "/test/a/z");
+    eq(wfs_resolve(2, b("a"), o), buf[..], "/two/a");
+    eq(wfs_resolve(1, b("\\??\\C:\\..\\x"), o), buf[..], "/x");
+    eq(wfs_resolve(1, b("\\\\?\\C:\\X\\Y\\.."), o), buf[..], "/X");
+    eq(wfs_resolve(1, b("\\\\.\\C:\\a"), o), buf[..], "/a");
+    eq(wfs_full_path(1, b("D:a\\..\\b/"), false, o), buf[..], "D:\\b\\");
+    eq(wfs_full_path(1, b("c:leaf"), false, o), buf[..], "C:\\test\\work\\leaf");
+    assert_eq(value(wfs_skip_root(b("\\\\?\\UNC\\srv\\sh\\x"), true)), 15u64);
+    assert_eq(wfs_skip_root(b("abc"), true).error, 87u32);
+    eq(wfs_lookup_component(b("A"), b("a\0A\0"), o), buf[..], "A");
+    eq(wfs_lookup_component(b("abc"), b("AbC\0X\0"), o), buf[..], "AbC");
+    assert_eq(value(wfs_device(b("\\\\.\\nul:"), 0)), 4099u64);
+    assert_eq(value(wfs_device(b("CON"), 0x40000000)), 4097u64);
+    assert_eq(value(wfs_device(b("C:\\x\\conin$"), 0)), 4096u64);
+    assert_eq(value(wfs_match(b("x*?.txt"), b("X01.TXT"))), 1u64);
+    assert_eq(value(wfs_match(b("*.*"), b("README"))), 1u64);
+    assert_eq(value(wfs_set_current_dir(2, b("/dir"))), 1u64);
+    eq(wfs_current_dir(2, false, o), buf[..], "C:\\dir");
+    eq(wfs_search_candidate(2, b(" ; c:\\foo; d:\\bar "), b("name"), b(".dll"), 1, false, o), buf[..], "d:\\bar\\name.dll");
+}
+@test
+fn large_paths() can(Alloc, Panic) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    for i in 0usize..20000usize { path.append("/ab"); }
+    var buf = [0u8; 1];
+    let r = wfs_normalize(b(path.as_slice()), b(""), out(buf.as_mut_slice()[..]));
+    assert_eq(r.error, 122u32); assert_eq(r.value, 60000u64);
+}
+@test
+fn environment_roundtrip() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice()[..]);
+    assert_eq(value(wfs_set_variable(1, b("X"), b("value"), false)), 1u64);
+    assert_eq(wfs_get_variable(2, b("x"), false, o).error, 203u32);
+    eq(wfs_get_variable(1, b("x"), false, o), buf[..], "value");
+    eq(wfs_environment(1, false, o), buf[..], "A=1\0X=value\0\0");
+    let r = wfs_expand(1, b("%a%/%X%/%unknown%/%%/%"), false, o);
+    eq(r, buf[..], "1/value/%unknown%/%%/%\0");
+    eq(wfs_environment(2, false, o), buf[..], "\0\0");
+    assert_eq(value(wfs_set_variable(1, b("Y"), b("🥐"), false)), 1u64);
+    assert_eq(value(wfs_get_variable(1, b("y"), true, o)), 2u64);
+    assert_eq(read(buf[..], 0, 2), 0xd83eu64);
+    let len = value(wfs_environment(1, true, o));
+    assert_eq(value(wfs_set_environment(2, b(buf[..len as usize]), true)), 1u64);
+    eq(wfs_get_variable(2, b("Y"), false, o), buf[..], "🥐");
+    assert_eq(value(wfs_set_variable(1, b("Y"), b(""), true)), 1u64);
+    assert_eq(wfs_get_variable(1, b("Y"), false, o).error, 203u32);
+    assert_eq(wfs_set_variable(1, b("bad=x"), b(""), false).error, 87u32);
+    buf[0] = 42;
+    assert_eq(wfs_get_variable(1, b("X"), false, out(buf.as_mut_slice()[..1])).value, 6u64);
+    assert_eq(buf[0], 42u8);
+}
+@test
+fn commands_and_search_dirs() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 256]; let o = out(buf.as_mut_slice()[..]);
+    eq(wfs_quote_args(b("a b\0q\"w\0D:\\file name\\\0"), false, o), buf[..], "\"a b\" \"q\\\"w\" \"D:\\file name\\\\\"");
+    eq(wfs_command_line(2, false, o), buf[..], "app 2");
+    let c = value(wfs_dll_change(1, u64.MAX, b("C:\\X"), false));
+    let _ = value(wfs_dll_change(1, 0, b("C:\\A"), false));
+    let _ = value(wfs_set_variable(1, b("Path"), b("C:\\X; C:\\Y"), false));
+    eq(wfs_dll_dirs(1, o), buf[..], "/A\0/X\0/Y\0");
+    assert_eq(wfs_dll_change(2, c, b(""), true).error, 87u32);
+    let _ = value(wfs_dll_change(1, c, b(""), true));
+    eq(wfs_dll_dirs(1, o), buf[..], "/A\0/X\0/Y\0");
+}
+@test
+fn dispositions_and_share() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    for d in 1u32..6u32 {
+        let path = b("/data");
+        let a = wfs_open(1, path, opts(d), false, meta(10));
+        if d == 3 || d == 5 { assert_eq(a.error, 2u32); }
+        else { assert_eq(value(wfs_size(1, value(a))), 0u64);
+            let _ = value(wfs_close(1, a.value, false)); }
+        let r = wfs_open(1, path, opts(d), true, meta(10));
+        if d == 1 { assert_eq(r.error, 80u32); }
+        else { assert_eq(value(wfs_size(1, value(r))), if d == 2 || d == 5 { 0u64 } else { 10u64 });
+            let _ = value(wfs_close(1, r.value, false)); }
+    }
+    var ro = opts(3); ro.access = 1; ro.share = 1;
+    let h = value(wfs_open(1, b("/X"), ro, true, meta(8)));
+    assert_eq(wfs_open_plan(2, b("/x"), opts(3), true).error, 32u32);
+    assert_eq(wfs_duplicate(1, h, 2, 2, false, false).error, 5u32);
+    assert_eq(wfs_resize(1, h, 4, false).error, 5u32);
+    assert_eq(wfs_access(0x02000000).value, 0x120089u64);
+    let _ = value(wfs_flags(1, h, 2, 2));
+    assert_eq(wfs_close(1, h, false).error, 5u32);
+    let _ = value(wfs_close(1, h, true));
+}
+@test
+fn shared_offsets_and_short_io() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    let h = open(1); let d = value(wfs_duplicate(1, h, 2, 1, false, false));
+    assert_eq(wfs_size(2, h).error, 6u32);
+    assert_eq(value(wfs_seek(1, h, -2, 2)), 40u64);
+    assert_eq(wfs_seek(1, h, -41, 1).error, 131u32);
+    assert_eq(wfs_seek(1, h, i64.MAX, 1).error, 131u32);
+    assert_eq(wfs_begin_io(2, d, true, false, 0, 9).error, 5u32);
+    let op = wfs_begin_io(2, d, false, false, 0, 10);
+    assert_eq(value(op), 40u64);
+    assert_eq(wfs_begin_io(1, h, false, false, 0, 1).error, 997u32);
+    assert_eq(value(wfs_finish_io(2, d, op.aux, 2, 0)), 2u64);
+    assert_eq(wfs_finish_io(2, d, op.aux, 2, 0).error, 87u32);
+    let wr = wfs_begin_io(1, h, true, true, 100, 10);
+    assert_eq(value(wfs_finish_io(1, h, wr.aux, 5, 0)), 5u64);
+    assert_eq(value(wfs_seek(2, d, 0, 1)), 42u64);
+    assert_eq(value(wfs_size(2, d)), 105u64);
+    assert_eq(value(wfs_resize(1, h, 0, true)), 42u64);
+    let eof = wfs_begin_io(1, h, false, false, 0, 8);
+    assert_eq(wfs_finish_io(1, h, eof.aux, 0, 0).flags, 38u32);
+    assert_eq(value(wfs_retire(1)), 1u64);
+    assert_eq(value(wfs_size(2, d)), 42u64);
+    assert_eq(value(wfs_retire(2)), 1u64);
+    assert_eq(wfs_size(2, d).error, 6u32);
+}
+@test
+fn append_and_cache() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var a = opts(3); a.access = 4;
+    let h = value(wfs_open(1, b("/x"), a, true, meta(4)));
+    let _ = value(wfs_seek(1, h, 0, 0));
+    let op = wfs_begin_io(1, h, true, true, 1, 7);
+    assert_eq(value(op), 4u64);
+    let _ = value(wfs_finish_io(1, h, op.aux, 7, 0));
+    assert_eq(value(wfs_size(1, h)), 11u64);
+    assert_eq(value(wfs_seek(1, h, 0, 1)), 0u64);
+    let _ = value(wfs_cache(1, h, true, 444));
+    assert_eq(value(wfs_evict(b("/X"))), 444u64);
+    assert_eq(value(wfs_evict(b("/X"))), 0u64);
+}
+@test
+fn private_file() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var a = opts(4); a.flags = 0x04000100;
+    let h = value(wfs_open(1, b("/ram"), a, false, meta(0)));
+    let _ = value(wfs_seek(1, h, 4, 0));
+    assert_eq(value(wfs_ram_write(1, h, false, 0, b("ab"))), 2u64);
+    var buf = [0u8; 12]; let o = out(buf.as_mut_slice()[..]);
+    eq(wfs_ram_read(1, h, true, 0, o), buf[..], "\0\0\0\0ab");
+    assert_eq(value(wfs_seek(1, h, 0, 1)), 6u64);
+    let _ = value(wfs_resize(1, h, 5, false)); let _ = value(wfs_resize(1, h, 7, false));
+    eq(wfs_ram_read(1, h, true, 4, o), buf[..], "a\0\0");
+    assert_eq(wfs_close(1, h, false).flags, 0u32);
+}
+@test
+fn ranges_and_rename() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    let x = open(1); let y = open(2);
+    assert(overlap(u64.MAX - 1, 4, u64.MAX, 2)); assert(!overlap(1, 0, 1, 1));
+    let _ = value(wfs_lock(1, x, 10, 5, false)); let _ = value(wfs_lock(2, y, 11, 8, false));
+    assert_eq(wfs_lock(1, x, 14, 1, true).error, 33u32);
+    let _ = value(wfs_unlock(1, x, 10, 5));
+    assert_eq(wfs_unlock(1, x, 10, 5).error, 158u32);
+    assert_eq(wfs_lock_ex(1, x, 12, 1, 2, 0, false, 0, 0).aux, 1u64);
+    let _ = value(wfs_renamed(1, x, b("/dir/new")));
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice()[..]);
+    eq(wfs_file_path(2, y, o), buf[..], "/dir/new");
+    assert_eq(wfs_lock(1, x, 11, 1, true).error, 33u32);
+    let _ = value(wfs_retire(2));
+    let _ = value(wfs_lock(1, x, 11, 1, true));
+    var req = [0u8; 22]; req[0] = 1; req[16] = 2; req[20] = 90;
+    eq(wfs_rename_plan(1, x, b(req[..]), true, o), buf[..], "/dir/Z");
+    let _ = value(wfs_set_info(1, x, 4, b("x")));
+    assert_eq(wfs_close(1, x, false).flags, 1u32);
+}
+@test
+fn file_layouts() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    let h = open(1);
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice()[..]);
+    assert_eq(value(wfs_file_info(1, h, 100, o)), 52u64);
+    assert_eq(read(buf[..], 28, 4), 0x414c554du64);
+    assert_eq(read(buf[..], 36, 4), 42u64);
+    assert_eq(value(wfs_file_info(1, h, 1, o)), 24u64);
+    assert_eq(read(buf[..], 0, 8), 4096u64);
+    assert_eq(value(wfs_file_info(1, h, 0, o)), 40u64);
+    assert_eq(read(buf[..], 24, 8), 44u64);
+    assert_eq(wfs_file_info(1, h, 2, out(buf.as_mut_slice()[..2])).error, 234u32);
+    eq(wfs_final_path(1, h, 0, false, o), buf[..], "\\\\?\\C:\\dir\\File");
+}
+@test
+fn calendar_boundaries() can(Alloc, Panic) {
+    assert_eq(value(wfs_filetime_ns(116444735999999999)) as i64, -100i64);
+    assert_eq(wfs_filetime_ns(0).error, 534u32);
+    let epoch = try calendar(0) else |e| panic("epoch");
+    assert_eq(epoch.year, 1601u16); assert_eq(epoch.weekday, 1u16);
+    assert_eq(value(wfs_unix_ns(-1)), 116444735999999999u64);
+    assert_eq(unix_ticks(-11644473600, 199), 1u64);
+    assert_eq(unix_ticks(-11644473601, 0), 0u64);
+    var date = WfsTime { year: 2000, month: 2, weekday: 2, day: 29, hour: 23, minute: 59, second: 59, millis: 999 };
+    let ft = try ticks(date) else |e| panic("leap");
+    let next = try calendar(ft + 10000) else |e| panic("march");
+    assert_eq(next.month, 3u16); assert_eq(next.day, 1u16);
+    var buf = [0u8; 432]; let o = out(buf.as_mut_slice());
+    eq(wfs_date_format(date, b("dddd MMMM d yyyy 'at' h:mm:ss tt"), false, false, o), buf[..], "Tuesday February 29 2000 at 11:59:59 PM\0");
+    date.year = 1900;
+    assert(ticks(date) == Err(87u32)); date.year = 2100;
+    assert(ticks(date) == Err(87u32));
+    assert_eq(deadline(5, 10, -123), 12305u64); assert_eq(deadline(5, 10, i64.MIN), u64.MAX);
+    assert_eq(value(wfs_time_zone(true, o)), 432u64);
+    assert_eq(read(buf[..], 172, 6), 0x4300540055u64);
+}
+@test
+fn hardware_records() can(Alloc, Panic) {
+    let m = WfsMachine { total: 1024, free_bytes: 256, reserved: 512, now: 9000, uptime_ns: 500000, cpus: 65 };
+    var buf = [0u8; 256]; let o = out(buf.as_mut_slice());
+    assert_eq(value(wfs_system_info(m, o)), 48u64);
+    assert_eq(read(buf[..], 24, 8), u64.MAX); assert_eq(read(buf[..], 32, 4), 65u64);
+    assert_eq(value(wfs_memory_status(m, true, o)), 64u64);
+    assert_eq(read(buf[..], 4, 4), 75u64); assert_eq(read(buf[..], 48, 8), 0x7ffffffdfe00u64);
+    assert_eq(value(wfs_nt_query_system(m, 3, o)), 48u64);
+    assert_eq(read(buf[..], 0, 8), 4000u64);
+    assert_eq(wfs_nt_query_system(m, 1, out(buf.as_mut_slice()[..4])).error, 0xc0000004u32);
+    assert_eq(wfs_nt_query_system(m, 99, o).error, 0xc0000003u32);
+    assert_eq(value(wfs_logical_processors_ex(65, 4, b(""), o)), 128u64);
+    assert_eq(read(buf[..], 8, 2), 2u64); assert_eq(read(buf[..], 120, 8), 1u64);
+    assert_eq(wfs_cpu_sets(65, o).value, 2080u64);
+    assert_eq(wfs_logical_processors_ex(65, 65535, b(""), o).value, 14320u64);
+}
+@test
+fn version_conditions() can(Alloc, Panic) {
+    var buf = [0u8; 284]; let o = out(buf.as_mut_slice());
+    assert_eq(value(wfs_version_ex(true, 284, o)), 284u64);
+    assert_eq(read(buf[..], 12, 4), 19045u64);
+    assert_eq(value(wfs_verify_version(b(buf[..]), true, 3, 27)), 1u64);
+    buf[4] = 11;
+    assert_eq(wfs_verify_version(b(buf[..]), true, 3, 27).error, 1150u32);
+    assert_eq(wfs_verify_version(b(buf[..]), true, 0, 0).error, 87u32);
+}
+@test
+fn drive_and_temp() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice());
+    assert_eq(value(wfs_drives(true, o)), 4u64); assert_eq(read(buf[..], 6, 4), 0u64);
+    eq(wfs_known_folder(0xfdd39ad0, true, false, o), buf[..], "C:\\home\\browser\\win64\\Documents");
+    eq(wfs_temp_file(1, b(""), b("abcd"), 0, false, o), buf[..], "C:\\tmp\\abc0001.tmp");
+    eq(wfs_temp_file(1, b("C:\\foo\\"), b("x"), 0x1abcd, false, o), buf[..], "C:\\foo\\xABCD.tmp");
+    assert_eq(value(wfs_disk_space(999999, 8193, false, o)), 16u64);
+    assert_eq(read(buf[..], 8, 4), 2u64);
+    var fs = [0u8; 32];
+    assert_eq(value(wfs_volume_info(false, o, out(fs.as_mut_slice()))), 0x414c554du64);
+    assert(slice_eq(fs[..4], "NTFS"));
+}
+@test
+fn process_isolation() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    let _ = value(wfs_std_handle(1, 0xfffffff5, true, 72));
+    assert_eq(value(wfs_std_handle(2, 0xfffffff5, false, 0)), 4097u64);
+    assert_eq(value(wfs_error_mode(1, true, 19)), 0u64);
+    assert_eq(value(wfs_error_mode(2, false, 0)), 0u64);
+    assert_eq(value(wfs_execution_state(1, 8)), 0x80000000u64);
+    assert_eq(value(wfs_affinity(1, 9, 0, 4, 0x21, true)), 15u64);
+    assert_eq(value(wfs_affinity(1, 9, 0, 4, 0, false)), 1u64);
+    assert_eq(value(wfs_affinity(2, 9, 0, 4, 0, false)), 15u64);
+    let _ = value(wfs_thread_exit(1, 9));
+    assert_eq(value(wfs_affinity(1, 9, 0, 4, 0, false)), 15u64);
+    var buf = [0u8; 64]; let o = out(buf.as_mut_slice());
+    let _ = value(wfs_times(1, 100, o)); let _ = value(wfs_times(1, 260, o));
+    assert_eq(read(buf[..], 16, 8), 10u64);
+    let _ = value(wfs_retire(1));
+    assert_eq(wfs_execution_state(1, 0).error, 6u32);
+    let _ = value(wfs_start(1, b(""), b(""), b(""), true));
+    eq(wfs_get_variable(1, b("temp"), false, o), buf[..], "C:\\tmp");
+    assert_eq(value(wfs_execution_state(1, 0)), 0x80000000u64);
+}
+@test
+fn console_lines() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice());
+    let _ = value(wfs_stdout(1, 4097, b("fir"), 10, b("")));
+    let _ = value(wfs_stdout(1, 4098, b("st\r\nsecond"), 20, b("")));
+    assert_eq(wfs_stdout(1, 4097, b("!"), 21000000, b("")).flags, 1u32);
+    assert_eq(wfs_flush_stdout(1, false, out(buf.as_mut_slice()[..4])).error, 122u32);
+    eq(wfs_flush_stdout(1, false, o), buf[..], "AluminOS: win64-stdout first");
+    assert_eq(value(wfs_flush_stdout(2, true, o)), 0u64);
+    eq(wfs_flush_stdout(1, true, o), buf[..], "AluminOS: win64-stdout second!");
+}
+@test
+fn iteration_payloads() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 592]; let o = out(buf.as_mut_slice());
+    let _ = value(wfs_scan_open(1, 17, 0, b("/"), b("*.txt")));
+    let _ = value(wfs_scan_add(1, 17, b("a.bin"), meta(2)));
+    let _ = value(wfs_scan_add(1, 17, b("b.TXT"), meta(3)));
+    let r = wfs_scan_next(1, 17, 0, true, true, o);
+    assert_eq(value(r), 592u64); assert_eq(r.aux, 2u64);
+    assert_eq(read(buf[..], 44, 2), 98u64); assert_eq(read(buf[..], 32, 4), 3u64);
+    assert_eq(wfs_scan_next(1, 17, 2, true, false, o).error, 18u32);
+    assert_eq(wfs_scan_close(2, 17).error, 6u32);
+    let _ = value(wfs_scan_close(1, 17));
+    var m = meta(0); m.attrs = 16;
+    let h = value(wfs_open(1, b("/dir"), opts(3), true, m));
+    let _ = value(wfs_scan_open(1, 18, h, b("/dir"), b("x*")));
+    assert_eq(wfs_scan_next(1, 18, 0, true, true, o).error, 0xc000000fu32);
+    let _ = value(wfs_close(1, h, false));
+    assert_eq(wfs_scan_next(1, 18, 0, true, false, o).error, 6u32);
+}
+@test
+fn directory_notifications() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var m = meta(0); m.attrs = 16;
+    let h = value(wfs_open(1, b("/dir"), opts(3), true, m));
+    let req = WfsWatch { handle: h, over: 65536, routine: 70000, buffer: 80000, len: 256, tid: 7, filter: 16, subtree: true };
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice());
+    let _ = value(wfs_watch(1, req, b("")));
+    assert_eq(value(wfs_notify(b("/dir2/A"), 3, 16)), 0u64);
+    assert_eq(value(wfs_notify(b("/DIR/Sub/名"), 3, 16)), 1u64);
+    let r = wfs_poll(1, h, 65536, o);
+    assert_eq(value(r), 24u64); assert_eq(r.aux, 70000u64);
+    assert_eq(read(buf[..], 12, 2), 83u64); assert_eq(read(buf[..], 20, 2), 0x540du64);
+    let _ = value(wfs_watch(1, req, b("")));
+    assert_eq(value(wfs_cancel(1, h, 0, 6)), 0u64);
+    assert_eq(value(wfs_cancel(1, h, 0, 7)), 1u64);
+    assert_eq(wfs_poll(1, h, 65536, o).error, 995u32);
+    assert_eq(value(wfs_change_record(3, b("abc"), out(buf.as_mut_slice()[..4]))), 0u64);
+}
+@test
+fn inherited_pipe() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    let p = wfs_pipe_create(1); let h = value(p);
+    let w = value(wfs_duplicate(1, p.aux, 2, 0, true, true));
+    let _ = value(wfs_close(1, p.aux, false));
+    assert_eq(value(wfs_file_type(2, w)), 3u64);
+    assert_eq(wfs_pipe_write(1, w, b("abc")).error, 6u32);
+    assert_eq(wfs_pipe_write(1, h, b("abc")).error, 5u32);
+    var buf = [0u8; 8]; let o = out(buf.as_mut_slice());
+    assert_eq(wfs_pipe_read(1, h, false, o).error, 997u32);
+    let _ = value(wfs_pipe_write(2, w, b("abc")));
+    let peek = wfs_pipe_read(1, h, true, o);
+    eq(peek, buf[..], "abc"); assert_eq(peek.aux, 3u64);
+    eq(wfs_pipe_read(1, h, false, out(buf.as_mut_slice()[..2])), buf[..], "ab");
+    let _ = value(wfs_pipe_write(2, w, b("de")));
+    let _ = value(wfs_retire(2));
+    eq(wfs_pipe_read(1, h, false, o), buf[..], "cde");
+    assert_eq(wfs_pipe_read(1, h, false, o).error, 109u32);
+    let _ = value(wfs_close(1, h, false));
+    assert_eq(wfs_file_type(1, h).error, 6u32);
+}
+@test
+fn shard_move() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var hs = [0u64; 513];
+    for i in 0usize..hs.len() { hs[i] = open(1);
+        let _ = value(wfs_seek(1, hs[i], i as i64, 0)); }
+    let a = value(wfs_duplicate(1, hs[512], 2, 0, true, false));
+    let d = value(wfs_duplicate(1, hs[512], 2, 0, true, false));
+    let _ = value(wfs_close(2, a, false));
+    for i in 0usize..256usize { let _ = value(wfs_close(1, hs[i * 2], false)); }
+    for i in 0usize..256usize {
+        assert_eq(wfs_size(1, hs[i * 2]).error, 6u32);
+        assert_eq(value(wfs_seek(1, hs[i * 2 + 1], 0, 1)), (i * 2 + 1) as u64);
+    }
+    assert_eq(value(wfs_retire(1)), 257u64);
+    assert_eq(value(wfs_seek(2, d, 0, 1)), 512u64);
+}
+@test
+fn messages() can(Alloc, Panic) {
+    var buf = [0u8; 256]; let o = out(buf.as_mut_slice());
+    eq(wfs_format_message(false, 4096, 0x80070005, 256, b(""), b(""), b(""), o), buf[..], "Access is denied.\r\n");
+    let words = b("\0\0\0\0\0\0\0\0\xff\xff\xff\xff\0\0\0\0");
+    eq(wfs_format_message(false, 1024, 0, 256, b("%1!ls!%b%2!i!%n%2!X!%%%0x"), words, b("hello\0"), o), buf[..], "hello -1\r\nFFFFFFFF%");
+    assert_eq(wfs_format_message(true, 1024, 0, 256, b("%1"), b(""), b(""), o).flags, 2u32);
+    assert_eq(wfs_format_message(false, 1024, 0, 256, b("%1!X"), words, b(""), o).error, 87u32);
+    assert_eq(wfs_format_message(true, 4096, 0xffff, 256, b(""), b(""), b(""), o).error, 317u32);
+}
+@test
+fn completion_order() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var buf = [0u8; 24]; let o = out(buf.as_mut_slice());
+    let r = wfs_io_status(false, 8, 0, 0, o);
+    assert_eq(read(buf[..], 0, 8), 0xc0000011u64);
+    assert_eq(r.flags, 38u32);
+    let _ = value(wfs_queue_io(1, 7, 99999, 70000, 0, r.flags));
+    let _ = value(wfs_queue_io(1, 7, 99998, 70032, 12, 0));
+    let _ = value(wfs_queue_io(1, 8, 99997, 70064, 4, 0));
+    assert_eq(value(wfs_take_io(2, 7, o)), 0u64);
+    assert_eq(wfs_take_io(1, 7, out(buf.as_mut_slice()[..20])).error, 122u32);
+    assert_eq(value(wfs_take_io(1, 7, o)), 99999u64);
+    assert_eq(read(buf[..], 0, 8), 38u64); assert_eq(read(buf[..], 16, 8), 70000u64);
+    assert_eq(value(wfs_take_io(1, 7, o)), 99998u64);
+    let _ = value(wfs_thread_exit(1, 8));
+    assert_eq(value(wfs_take_io(1, 8, o)), 0u64);
+}
+@test
+fn vfs_mutations() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    let h = open(1);
+    let x = b("/dir/file"); let y = b("/dir/dst");
+    let _ = value(wfs_seek(1, h, 12, 0));
+    let h2 = value(wfs_reopen(1, h, 1, 7, 0));
+    assert_eq(value(wfs_seek(1, h2, 0, 1)), 0u64);
+    assert_eq(wfs_mutation_plan(1, x, y, true, false).error, 183u32);
+    assert_eq(wfs_mutation_plan(4, x, y, true, false).error, 80u32);
+    assert_eq(value(wfs_mutation_done(5, x, y, false, 50)), 4u64);
+    let _ = value(wfs_mutation_plan(3, x, y, false, false));
+    let _ = value(wfs_mutation_done(3, x, y, false, 0));
+    var buf = [0u8; 128]; let o = out(buf.as_mut_slice());
+    eq(wfs_file_path(1, h2, o), buf[..], "/dir/dst");
+    let _ = value(wfs_reopen(1, h2, 1, 3, 0));
+    assert_eq(wfs_mutation_plan(2, y, x, false, false).error, 32u32);
+    assert_eq(wfs_copy_step(4000000, 0, 0, 0, true).aux, 1048576u64);
+    assert_eq(wfs_copy_step(10, 0, 0, 7, false).flags, 2u32);
+    assert_eq(wfs_copy_step(10, 0, 7, 3, false).aux, 4u64);
+    assert_eq(wfs_copy_step(10, 3, 4, 4, false).aux, 3u64);
+    assert_eq(wfs_copy_step(10, 7, 3, 0, false).error, 5u32);
+    assert_eq(wfs_copy_step(10, 7, 3, 3, false).flags, 0u32);
+}
+@test
+fn nt_scan_records() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var m = meta(0); m.attrs = 16;
+    let h = value(wfs_open(1, b("/d"), opts(3), true, m));
+    let _ = value(wfs_scan_open(1, 8, h, b("/d"), b("*")));
+    let _ = value(wfs_scan_add(1, 8, b("a"), meta(2)));
+    let _ = value(wfs_scan_add(1, 8, b("bc"), meta(3)));
+    var buf = [0u8; 256]; let o = out(buf.as_mut_slice());
+    let r = wfs_scan_batch(1, 8, 0, true, 12, false, o);
+    assert_eq(value(r), 32u64); assert_eq(r.aux, 2u64); assert_eq(r.flags, 2u32);
+    assert_eq(read(buf[..], 0, 4), 16u64); assert_eq(read(buf[..], 16, 4), 0u64);
+    assert_eq(wfs_scan_batch(1, 8, 0, true, 12, false, out(buf.as_mut_slice()[..12])).error, 0x80000005u32);
+    assert_eq(wfs_scan_batch(1, 8, 0, true, 12, false, out(buf.as_mut_slice()[..14])).aux, 1u64);
+    assert_eq(value(wfs_scan_batch(1, 8, 1, false, 37, true, o)), 108u64);
+    assert_eq(read(buf[..], 96, 8), 55u64);
+    assert_eq(wfs_scan_batch(1, 8, 2, false, 12, true, o).error, 0x80000006u32);
+    assert_eq(wfs_scan_batch(1, 8, 0, true, 11, true, o).error, 0xc0000003u32);
+}
+@test
+fn many_variables() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var key = StrBuf.new(); defer (move key).dispose();
+    for i in 0u64..1025u64 {
+        key.clear(); key.append("KEY"); key.write_u64(i);
+        let _ = value(wfs_set_variable(2, b(key.as_slice()), b("v"), false));
+    }
+    var buf = [0u8; 32]; let o = out(buf.as_mut_slice());
+    eq(wfs_get_variable(2, b("key1024"), false, o), buf[..], "v");
+    assert_eq(wfs_environment(2, false, o).value, 9141u64);
+    assert_eq(wfs_set_environment(2, b("\xff"), false).error, 87u32);
+    eq(wfs_get_variable(2, b("key1024"), false, o), buf[..], "v");
+}
+@test
+fn concurrent_append() can(Alloc, Panic, LockLevel <= 1) {
+    start(); defer wfs_reset();
+    var a = opts(3); a.access = 4;
+    let x = value(wfs_open(1, b("/log"), a, true, meta(8)));
+    let y = value(wfs_open(2, b("/LOG"), a, true, meta(8)));
+    let op = wfs_begin_io(1, x, true, false, 0, 7);
+    assert_eq(value(op), 8u64);
+    assert_eq(wfs_begin_io(2, y, true, false, 0, 7).error, 997u32);
+    assert_eq(wfs_resize(2, y, 1, false).error, 997u32);
+    let _ = value(wfs_finish_io(1, x, op.aux, 4, 0));
+    let second = wfs_begin_io(2, y, true, false, 0, 7);
+    assert_eq(value(second), 12u64);
+    let _ = value(wfs_finish_io(2, y, second.aux, 3, 0));
+    assert_eq(value(wfs_size(1, x)), 15u64);
+    let h = open(1);
+    let empty = wfs_begin_io(1, h, true, true, 999, 0);
+    let _ = value(wfs_finish_io(1, h, empty.aux, 0, 0));
+    assert_eq(value(wfs_size(1, h)), 42u64);
+}

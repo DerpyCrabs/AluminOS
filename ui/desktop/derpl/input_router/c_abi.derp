@@ -1,0 +1,517 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import model.{
+    RouterCommand, RouterCommandBatch, RouterEvent, RouterDesktop, RouterSeatSnapshot, WindowSwitch,
+    begin, KEY_EVENT, RESYNC, ABSOLUTE, RELATIVE, VIEW_POINTER, SURFACE_POINTER, KEY, FOCUS, WHEEL,
+};
+import keys.{
+    update_key, RouterKeyInfo, modifiers, lock_leds, browser_modifiers, system_key, browser_key,
+    view_key_event, requests_shutdown, requests_usb_diagnostic, requests_usb_watch,
+    requests_usb_reconnect, requests_usb_write_watch, requests_usb_timeout_probe,
+};
+import delivery.{
+    reset_delivery, drain_next, RouterDeliveryResult, disposition, view_disposition,
+    pointer_matches_configure, can_coalesce_move, retain_command, reserve, retry_delay_ms, observe,
+    retire,
+};
+import seat.{
+    suspend_output, replace_output_commands, output_changed, release_pointer, focus_view,
+    focus_surface, retain_surfaces, reconcile_popup, navigation_changed,
+};
+import events.{
+    RouterStep, step, advance_range, RouterRange, RouterBatches, RouterAdmission, scan, batch,
+    admission, before_event, consume, after_event,
+};
+import switching.{
+    RouterNavigation, RouterContext, RouterRing, RouterSwitchAction, navigation_bit, navigation,
+    candidate, reconcile, switch_event, outcome, restore_focus, resync,
+};
+import pointer.{ pointer, surface_target };
+
+pub linear struct CaptureToken { surface: u64, view: bool, window: u64 }
+enum Capture { Free, Held(CaptureToken) }
+pub linear struct SeatHandle {
+    state: RouterSeatSnapshot, capture: Capture,
+    shortcut: RouterNavigation, action: RouterSwitchAction, focus: u64,
+}
+static SEAT: StaticIrqLinearOrderedMutex[SeatHandle, 2] = StaticIrqLinearOrderedMutex::[SeatHandle, 2].new(SeatHandle {
+        state: RouterSeatSnapshot { switching: WindowSwitch { ..default }, ..default }, capture: Capture.Free,
+        shortcut: RouterNavigation { ..default }, action: RouterSwitchAction { ..default }, focus: 0u64,
+    });
+
+// Capture targets live in a linear slot between transactions.
+@max_stack(4096)
+fn read_capture(inout h: SeatHandle) {
+    if let Capture.Held(t) = h.capture {
+        h.state.surface_capture = t.surface;
+        h.state.view_capture = t.view;
+        h.state.captured_window = t.window;
+    }
+}
+
+@max_stack(4096)
+fn store_capture(inout h: SeatHandle) {
+    let same = match h.capture {
+        Capture.Free => !h.state.view_capture && h.state.surface_capture == 0u64,
+        Capture.Held(t) => t.surface == h.state.surface_capture && t.view == h.state.view_capture && t.window == h.state.captured_window,
+    };
+    if !same {
+        let slot = inout h.capture;
+        if let Capture.Held(t) = move slot { let CaptureToken { surface: _, view: _, window: _ } = move t; }
+        if h.state.surface_capture != 0u64 || h.state.view_capture {
+            slot = Capture.Held(CaptureToken { surface: h.state.surface_capture, view: h.state.view_capture, window: h.state.captured_window });
+        } else { slot = Capture.Free; }
+    }
+    h.state.surface_capture = 0u64;
+    h.state.view_capture = false;
+    h.state.captured_window = 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_snapshot() -> RouterSeatSnapshot can(LockLevel <= 2) {
+    return SEAT.with::[RouterSeatSnapshot](|inout h| {
+            var s = h.state;
+            if let Capture.Held(t) = h.capture {
+                s.surface_capture = t.surface;
+                s.view_capture = t.view;
+                s.captured_window = t.window;
+            }
+            return s;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_enable_shell() can(LockLevel <= 2) { SEAT.with::[()](|inout h| { h.state.shell_mode = true; }); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_modifiers() -> u32 can(LockLevel <= 2) { return SEAT.with::[u32](|inout h| { return modifiers(h.state); }); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_lock_leds() -> u8 can(LockLevel <= 2) { return SEAT.with::[u8](|inout h| { return lock_leds(h.state); }); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_release_pointer(inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            begin(inout out);
+            release_pointer(inout h.state, inout out, 0usize);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_output_changed(inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            begin(inout out);
+            output_changed(inout h.state, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_suspend_output(inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            suspend_output(inout h.state, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_replace_output_commands(inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            replace_output_commands(inout h.state, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_retain_surfaces(capture: bool, inside: bool, focused: bool, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            retain_surfaces(inout h.state, capture, inside, focused, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_after_event(d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            after_event(inout h.state, d, e, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_consume(d: RouterDesktop, e: RouterEvent, action: u32, cancelled: bool, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            consume(inout h.state, d, e, action, cancelled, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_resynchronize(inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            begin(inout out);
+            if h.state.shell_mode && !h.state.output_suspended {
+                resync(inout h.state, inout out);
+            }
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_navigation_complete(success: bool, window: u64, primary: u64, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            begin(inout out);
+            let a = h.shortcut;
+            h.shortcut = RouterNavigation { ..default };
+            if success && !a.failed {
+                if a.changes_focus { navigation_changed(inout h.state, window, primary, inout out); }
+                h.state.navigation_keys = h.state.navigation_keys | a.bit;
+                out.consumed = a.action != 0u32;
+            } else {
+                out.failed = true;
+            }
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_switch_outcome(before: u64, after: u64, success: bool, changed: bool, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            h.focus = outcome(inout h.state, h.action, before, after, success, changed, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_focus_view(window: u64, primary: u64, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            begin(inout out);
+            focus_view(inout h.state, window, primary, true, inout out, 0usize);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_focus_surface(view: u64, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            begin(inout out);
+            if view != 0u64 {
+                focus_surface(inout h.state, view, inout out, 0usize);
+        } });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_composition_focus(window: u64, primary: u64, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            begin(inout out);
+            if h.state.surface_focus == 0u64 && (!h.state.view_focus_known || h.state.view_focus != 0u64) { focus_view(inout h.state, window, primary, true, inout out, 0usize); }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_reconcile_popup(d: RouterDesktop, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            begin(inout out);
+            if !h.state.output_suspended {
+                reconcile_popup(inout h.state, d, inout out, 0usize);
+        } });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_surface_target(d: RouterDesktop, e: RouterEvent) -> u64 can(LockLevel <= 2) { return surface_target(ir_snapshot(), d, e); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_before_event(d: RouterDesktop, e: RouterEvent) -> u32 can(LockLevel <= 2) { return SEAT.with::[u32](|inout h| { return before_event(h.state, d, e); }); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_navigation_bit(key: u32, label: u32) -> u32 { return navigation_bit(key, label); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_navigation(e: RouterEvent, d: RouterContext) -> RouterNavigation can(LockLevel <= 2) {
+    return SEAT.with::[RouterNavigation](|inout h| {
+            h.shortcut = navigation(inout h.state, e, d);
+            return h.shortcut;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_candidate(inout ring: RouterRing, w: WindowSwitch, focused: u64, window: u64, same_app: bool, closing: bool, shell: bool, visible: bool) {
+    candidate(inout ring, w, focused, window, same_app, closing, shell, visible);
+}
+
+// Reconcile at batch start and after loss. Complete each action before the next event.
+@max_stack(4096)
+@export("C")
+pub fn ir_switch_event(e: RouterEvent, r: RouterRing, current: u64, reconcile_only: bool) -> RouterSwitchAction can(LockLevel <= 2) {
+    return SEAT.with::[RouterSwitchAction](|inout h| {
+            if !h.state.shell_mode || h.state.output_suspended { h.action = RouterSwitchAction { ..default }; }
+            else if reconcile_only { h.action = reconcile(inout h.state.switching, r, current); }
+            else { h.action = switch_event(inout h.state.switching, e, r, current); }
+            return h.action;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_switch_complete(primary: u64, reset_ok: bool, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            if reset_ok { restore_focus(inout h.state, h.focus, primary, h.action.restore, inout out); }
+            else {
+                begin(inout out);
+                out.failed = true;
+            }
+            h.action = RouterSwitchAction { ..default };
+            h.focus = 0u64;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_scan(inout r: RouterRange, tag: u32) { scan(inout r, tag); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_batch(inout b: RouterBatches, r: RouterRange, timed: bool, ns: u64) -> bool { return batch(inout b, r, timed, ns); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_device_boundary(inout b: RouterBatches) { b.motion = false; }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_admission(registered: bool, lost: bool, n: usize) -> RouterAdmission can(LockLevel <= 2) {
+    return SEAT.with::[RouterAdmission](|inout h| { return admission(h.state, registered, lost, n); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_registered_boundary(tag: u32) -> bool can(LockLevel <= 2) {
+    return SEAT.with::[bool](|inout h| { return tag == KEY_EVENT || tag == RESYNC || h.state.switching.captured || h.state.switching.cycling; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_motion(tag: u32) -> bool { return tag == ABSOLUTE || tag == RELATIVE; }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_shell_redraw(tag: u32) -> bool {
+    var r = RouterRange { ..default };
+    scan(inout r, tag);
+    return r.redraw;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_browser_modifiers(system: u32) -> u32 { return browser_modifiers(system); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_system_key(key: u32) -> u32 { return system_key(key); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_browser_key(key: u32, label: u32) -> u32 { return browser_key(key, label); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_view_key_event(key: u32, label: u32, state: u32, system: u32) -> RouterKeyInfo { return view_key_event(key, label, state, system); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_requests_shutdown(c: RouterCommand) -> bool { return requests_shutdown(c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_requests_usb_diagnostic(c: RouterCommand) -> bool { return requests_usb_diagnostic(c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_requests_usb_watch(c: RouterCommand) -> bool { return requests_usb_watch(c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_requests_usb_reconnect(c: RouterCommand) -> bool { return requests_usb_reconnect(c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_requests_usb_write_watch(c: RouterCommand) -> bool { return requests_usb_write_watch(c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_requests_usb_timeout_probe(c: RouterCommand) -> bool { return requests_usb_timeout_probe(c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_disposition(status: u32) -> RouterDeliveryResult { return disposition(status); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_view_disposition(tag: u32, status: u32) -> RouterDeliveryResult { return view_disposition(tag, status); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_pointer_matches_configure(kind: u32, configure: u64, applied: u64) -> bool { return pointer_matches_configure(kind, configure, applied); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_can_coalesce_move(length: usize, a: RouterCommand, b: RouterCommand) -> bool { return can_coalesce_move(length, a, b); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_retain_command(filter: u32, c: RouterCommand) -> bool { return retain_command(filter, c); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_reserve(has_work: bool) -> u64 can(LockLevel <= 1) { return reserve(has_work); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_retry_delay_ms() -> u64 can(LockLevel <= 1) { return retry_delay_ms(); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_observe(ticket: u64, index: u32, dispatch: u32) -> bool can(LockLevel <= 1) { return observe(ticket, index, dispatch); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_retire(ticket: u64) -> bool can(LockLevel <= 1) { return retire(ticket); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_command_matches_configure(c: RouterCommand, applied: u64) -> bool {
+    return (c.tag != VIEW_POINTER && c.tag != SURFACE_POINTER) || pointer_matches_configure(c.kind, c.configure, applied);
+}
+
+@repr(C)
+pub struct RouterSize { pub width: u32 = 0, pub height: u32 = 0 }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_view_content_size_with_title(width: u32, outer: u32, title: u32) -> RouterSize
+ensures((result.width != 0u32) == (width != 0u32 && width <= 2147483647u32 && outer <= 2147483647u32 && outer > title))
+ensures(result.width == 0u32 || (result.width == width && result.height == outer - title)) {
+    if width == 0u32 || width > 2147483647u32 || outer > 2147483647u32 || outer <= title { return RouterSize { ..default }; }
+    return RouterSize { width: width, height: outer - title };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_view_content_size(width: u32, outer: u32) -> RouterSize { return ir_view_content_size_with_title(width, outer, 32u32); }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_preedit_font_size(height: i32) -> u16
+ensures((result != 0u16) == (height > 0i32 && height <= 65535i32)) {
+    return if height > 0i32 && height <= 65535i32 { height as u16 } else { 0u16 };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_native_command(tag: u32) -> bool { return tag >= FOCUS && tag <= WHEEL; }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_key_fallback(tag: u32, status: u32) -> bool { return tag == KEY && (status == 10u32 || status == 11u32 || status == 14u32); }
+
+@repr(C)
+pub struct RouterOverlay { pub observe: bool = false,
+    pub clear: bool = false,
+    pub update: bool = false,
+    pub status: u32 = 0 }
+
+@max_stack(4096)
+@export("C")
+pub fn ir_overlay(active: bool, status: u32, size: usize, data: bool) -> RouterOverlay {
+    if !active || status == 11u32 || status == 14u32 { return RouterOverlay { clear: true, ..default }; }
+    if status == 12u32 { return RouterOverlay { ..default }; }
+    if status != 0u32 { return RouterOverlay { status: status, ..default }; }
+    if size > 4096usize || (size != 0usize && !data) { return RouterOverlay { observe: true, status: 15u32, ..default }; }
+    return RouterOverlay { observe: true, update: true, ..default };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_drain_next(ticket: u64, index: u32) -> bool can(LockLevel <= 1) { return drain_next(ticket, index); }
+
+// At index == length flush the tail without reading another event.
+@max_stack(4096)
+@export("C")
+pub fn ir_batch_step(start: usize, index: usize, length: usize, tag: u32, registered: bool) -> RouterStep can(LockLevel <= 2) {
+    let boundary = if registered { ir_registered_boundary(tag) } else { !ir_motion(tag) };
+    return step(start, index, length, boundary);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_batch_advance(r: RouterStep, registered: bool, consumed: bool) -> usize {
+    return advance_range(r, registered, consumed);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_pointer(d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            read_capture(inout h);
+            pointer(inout h.state, d, e, inout out);
+            store_capture(inout h);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ir_key(key: u32, state: u32) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| { if !h.state.output_suspended { update_key(inout h.state, key, state); } });
+}
+
+// Start a new owner lifetime after draining delivery. Return any final release edges.
+@max_stack(4096)
+@export("C")
+pub fn ir_seat_new(inout out: RouterCommandBatch) can(LockLevel <= 2) {
+    SEAT.with::[()](|inout h| {
+            if !reset_delivery() {
+                begin(inout out);
+                out.failed = true;
+                return;
+            }
+            read_capture(inout h);
+            suspend_output(inout h.state, inout out);
+            store_capture(inout h);
+            h.state = RouterSeatSnapshot { switching: WindowSwitch { ..default }, ..default };
+            h.action = RouterSwitchAction { ..default };
+            h.shortcut = RouterNavigation { ..default };
+            h.focus = 0u64;
+        });
+}

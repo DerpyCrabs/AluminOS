@@ -1,0 +1,1239 @@
+import bytes.{ w, append, byte, OOM, eq, BOUNDS, INVALID, MISSING, z, d, q, put, clear, copy, fits, WpeIn, WpeBuf };
+import mapping.{ protections, prepare, tls, relocate, patch, decode, bound, WpeThunk, WpeBound, WpeTls };
+import startup.{ apartment_state, command_line, teb, peb, awareness, apartment, validate, update, verify };
+import seh.{ Reads, unwind_with, walk_with, records, WpeScope, next_scope, WpeFunction, WpeStep, WpeUnwind, WpeDispatch, WpeCode, lookup, unwind_info, code, unwind, walk, dispatch };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+import std.core.text.{ slice_rfind_byte };
+import loader.{ Module, LOADED, ATTACHING, ABSENT, Loader, WpeModule, LOADING, DATA };
+import search.{ set_dir, remove_dir, candidates };
+import builtin.{ synthesize, translated, forwarded, api, contract, native };
+import catalog.{ canonical, module, module_name, identity, ordinal };
+import fixed.{ fixed, WpeFixed };
+import version.{ build, query, WpeValue };
+import pe.{ headers, Pe, Directory, WpeSection, WpeRange, find_rva, parse, WpeInfo };
+
+@export("C")
+pub fn wpe_parse(file: WpeIn, inout out: WpeInfo) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let pe = try parse(b) else |e| return e;
+    out = pe.h;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_section(file: WpeIn, i: usize, inout out: WpeSection) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let p = try parse(b) else |e| return e;
+    if i >= p.h.sections { return BOUNDS; }
+    out = p.section(b, i);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_directory(file: WpeIn, i: usize, inout out: WpeRange) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let p = try parse(b) else |e| return e;
+    if i >= 16 { return BOUNDS; }
+    out = p.directory(b, i);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_resource(file: WpeIn, kind: u16, id: u16, inout out: WpeRange) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let p = try parse(b) else |e| return e;
+    out = try p.resource(b, kind as usize, id as usize) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_dependency(file: WpeIn, i: usize, inout out: WpeBuf) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    let p = try dir.scan(b) else |e| return e;
+    if i >= dir.names.len() { return MISSING; }
+    let raw = try p.raw(b, dir.names.as_slice()[i]) else |e| return e;
+    try out.send(try z(raw, 0) else |e| return e) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_symbol(file: WpeIn, i: usize, inout ordinal: usize, inout rva: usize, inout name: WpeBuf, inout target: WpeBuf) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    let p = try dir.scan(b) else |e| return e;
+    if i >= dir.entries.len() { return MISSING; }
+    let s = dir.entries.as_slice()[i];
+    ordinal = s.ord;
+    rva = s.rva;
+    name.len = 0;
+    target.len = 0;
+    if s.name != usize.MAX {
+        let n = try p.raw(b, s.name) else |e| return e;
+        try name.send(try z(n, 0) else |e| return e) else |e| return e;
+    }
+    if s.forward {
+        let n = try p.raw(b, s.rva) else |e| return e;
+        try target.send(try z(n, 0) else |e| return e) else |e| return e;
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wpe_find(image: WpeIn, dir: WpeRange, name: WpeIn, ordinal: usize, inout rva: usize) -> u32 {
+    let b = try image.bytes() else |e| return e;
+    let s = try name.text() else |e| return e;
+    rva = try find_rva(b, dir, s, ordinal) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_tls_size(file: WpeIn, inout size: usize) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let p = try parse(b) else |e| return e;
+    size = try p.tls_size(b) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_tls(image: WpeIn, dir: WpeRange, base: u64, inout out: WpeTls) -> u32 {
+    let b = try image.bytes() else |e| return e;
+    out = try tls(b, dir, base) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_relocate(inout image: WpeBuf, dir: WpeRange, delta: u64, inout count: usize) -> u32 {
+    let size = image.len;
+    let b = try image.space(size) else |e| return e;
+    count = try relocate(b, dir, delta) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_bound(file: WpeIn, i: usize, inout out: WpeBound) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let pe = try parse(b) else |e| return e;
+    let r = pe.directory(b, 11);
+    if r.size == 0 { return MISSING; }
+    let t = try pe.part(b, r.at, r.size) else |e| return e;
+    out = try bound(t, i) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_thunk(file: WpeIn, image: WpeIn, delay: bool, descriptor: bool, index: usize, inout out: WpeThunk, inout count: usize) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    let pe = try parse(b) else |e| return e;
+    let m = try image.bytes() else |e| return e;
+    var rows = Vec::[WpeThunk].new();
+    defer (move rows).dispose();
+    var desc = Vec::[WpeThunk].new();
+    defer (move desc).dispose();
+    try decode(pe, if m.len() == 0 { b } else { m }, pe.directory(b, if delay { 13usize } else { 1usize }), m.len() != 0, delay, inout rows, inout desc) else |e| return e;
+    let list = if descriptor { desc.as_slice() } else { rows.as_slice() };
+    count = list.len();
+    if index >= count { return MISSING; }
+    out = list[index];
+    return 0;
+}
+
+@export("C")
+pub fn wpe_patch(file: WpeIn, inout image: WpeBuf, delay: bool, values: WpeIn, inout count: usize) -> u32 can(Alloc) {
+    if image.overlaps(file) || image.overlaps(values) { return INVALID; }
+    let b = try file.bytes() else |e| return e;
+    let pe = try parse(b) else |e| return e;
+    let dst = try image.space(pe.h.size) else |e| return e;
+    let v = try values.bytes() else |e| return e;
+    count = try patch(pe, dst, pe.directory(b, if delay { 13usize } else { 1usize }), delay, false, v) else |e| return e;
+    return 0;
+}
+
+// Values are little-endian addresses in descriptor and thunk order.
+@export("C")
+pub fn wpe_prepare(file: WpeIn, base: u64, flags: u32, values: WpeIn, inout image: WpeBuf, inout entry: u64) -> u32 can(Alloc) {
+    if image.overlaps(file) || image.overlaps(values) { return INVALID; }
+    let b = try file.bytes() else |e| return e;
+    let pe = try parse(b) else |e| return e;
+    let dst = try image.space(pe.h.size) else |e| return e;
+    let v = try values.bytes() else |e| return e;
+    let va = try prepare(pe, b, base, dst) else |e| return e;
+    let n = try patch(pe, dst, pe.directory(b, 1), false, (flags & 0x63) != 0, v) else |e| return e;
+    let r = pe.directory(b, 9);
+    if r.size != 0 {
+        let t = try tls(dst[..], r, base) else |e| return e;
+    }
+    entry = va;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_lookup(pdata: WpeIn, rva: u32, inout f: WpeFunction, inout index: usize) -> u32 {
+    let b = try pdata.bytes() else |e| return e;
+    index = try lookup(b, rva, inout f) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_unwind_info(image: WpeIn, rva: u32, inout out: WpeUnwind) -> u32 {
+    let b = try image.bytes() else |e| return e;
+    out = try unwind_info(b, rva as usize) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_code(image: WpeIn, rva: u32, index: usize, inout out: WpeCode) -> u32 {
+    let b = try image.bytes() else |e| return e;
+    let u = try unwind_info(b, rva as usize) else |e| return e;
+    if index >= u.codes { return MISSING; }
+    var p = (rva as usize) + 4;
+    let end = p + u.slots * 2;
+    for i in 0usize..(index + 1) { out = try code(b, inout p, end) else |e| return e; }
+    return 0;
+}
+
+@export("C")
+pub fn wpe_unwind(
+    image: WpeIn,
+    base: u64,
+    f: WpeFunction,
+    inout context: WpeBuf,
+    low: u64,
+    stack: WpeIn,
+    inout slots: WpeBuf,
+    inout step: WpeStep
+) -> u32 can(Alloc) {
+    let b = try image.bytes() else |e| return e;
+    let s = try stack.bytes() else |e| return e;
+    let ctx = try context.space(1232) else |e| return e;
+    let saved = try slots.space(256) else |e| return e;
+    step = try unwind(b, base, f, ctx, low, s, saved) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_walk(image: WpeIn, base: u64, r: WpeRange, inout context: WpeBuf, low: u64, stack: WpeIn) -> u32 can(Alloc) {
+    let b = try image.bytes() else |e| return e;
+    let s = try stack.bytes() else |e| return e;
+    if !fits(r.at, r.size, b.len()) { return BOUNDS; }
+    let ctx = try context.space(1232) else |e| return e;
+    try walk(b, base, b[r.at..r.at + r.size], ctx, low, s) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_dispatch(inout dc: WpeDispatch, step: WpeStep, want: usize) -> u32 {
+    try dispatch(inout dc, step, want) else |e| return e;
+    return 0;
+}
+
+// Return the next action. 0 advances, 1 restores, 2 resumes a collided frame, 3 invokes its handler again.
+@export("C")
+pub fn wpe_disposition(dc: WpeDispatch, result: i32, inout flags: u32) -> u32 {
+    if (flags & 2) == 0 && result == 0 && (flags & 1) == 0 { return 1; }
+    if result == 3 {
+        if (flags & 2) != 0 {
+            flags |= 64;
+            if dc.handler != 0 { return 3; }
+        }
+        if dc.context != 0 { return 2; }
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wpe_parent(frames: WpeIn, rsp: u64, low: u64, high: u64, inout index: usize) -> u32 {
+    let b = try frames.bytes() else |e| return e;
+    return parent(b, 1232, 152, rsp, low, high, inout index);
+}
+
+@export("C")
+pub fn wpe_parent_stack(pointers: Slice[u8], rsp: u64, low: u64, high: u64, inout index: usize) -> u32 {
+    return parent(pointers, 8, 0, rsp, low, high, inout index);
+}
+
+fn parent(b: Slice[u8], stride: usize, offset: usize, rsp: u64, low: u64, high: u64, inout index: usize) -> u32 {
+    if rsp < low || rsp >= high { return MISSING; }
+    var i = b.len() / stride;
+    while i != 0 {
+        i -= 1;
+        let sp = q(b, stride * i + offset);
+        if sp > rsp && sp < high {
+            index = i;
+            return 0;
+        }
+    }
+    return MISSING;
+}
+
+@export("C")
+pub fn wpe_exception(
+    inout record: WpeBuf,
+    inout pointers: WpeBuf,
+    va: u64,
+    ctx: u64,
+    status: u32,
+    flags: u32,
+    pc: u64,
+    info: WpeIn
+) -> u32 {
+    let args = try info.bytes() else |e| return e;
+    if args.len() > 120 || args.len() % 8 != 0 { return INVALID; }
+    let b = try record.space(152) else |e| return e;
+    let p = try pointers.space(16) else |e| return e;
+    clear(b);
+    put(b, 0, 4, status as u64);
+    put(b, 4, 4, flags as u64);
+    put(b, 16, 8, pc);
+    put(b, 24, 4, (args.len() / 8) as u64);
+    copy(b, 32, args);
+    put(p, 0, 8, va);
+    put(p, 8, 8, ctx);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_teb(inout out: WpeBuf, va: u64, peb_va: u64, top: u64, low: u64, pid: u64, tid: u64) -> u32 {
+    teb(try out.space(8192) else |e| return e, va, peb_va, top, low, pid, tid);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_peb(inout out: WpeBuf, base: u64, cpus: u32) -> u32 {
+    peb(try out.space(4096) else |e| return e, base, cpus);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_parameters(
+    inout out: WpeBuf,
+    va: u64,
+    ldr: u64,
+    heap: u64,
+    path: u64,
+    path_bytes: u16,
+    line: u64,
+    line_bytes: u16,
+    env: u64
+) -> u32 {
+    if va > u64.MAX - 1024 || path_bytes > 65532 || line_bytes > 65532 || ((path_bytes | line_bytes) & 1) != 0 { return 87; }
+    let b = try out.space(4096) else |e| return e;
+    put(b, 24, 8, ldr);
+    put(b, 32, 8, va + 1024);
+    put(b, 48, 8, heap);
+    put(b, 0x460, 2, path_bytes as u64);
+    put(b, 0x462, 2, (path_bytes as u64) + 2);
+    put(b, 0x468, 8, path);
+    put(b, 0x470, 2, line_bytes as u64);
+    put(b, 0x472, 2, (line_bytes as u64) + 2);
+    put(b, 0x478, 8, line);
+    put(b, 0x480, 8, env);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_dpi(thread: i32, process: i32, inout effective: i32) -> i32 {
+    effective = if awareness(thread) >= 0 { thread } else { process };
+    return awareness(effective);
+}
+
+@export("C")
+pub fn wpe_apartment(inout out: WpeBuf, op: u32) -> u32 { return apartment(try out.space(8192) else |e| return e, op); }
+
+@export("C")
+pub fn wpe_attributes(inout out: WpeBuf, capacity: u32) -> u32 {
+    if capacity == 0 || capacity > 64 { return 87; }
+    let b = try out.space(64) else |e| return e;
+    clear(b);
+    put(b, 0, 4, 0x52545441);
+    put(b, 4, 4, capacity as u64);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_update(inout out: WpeBuf, kind: usize, size: usize, a: u64, b: u64) -> u32 {
+    try update(try out.space(64) else |e| return e, kind, size, a, b) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_launch(attrs: WpeIn, inherit: bool, inout array: u64, inout count: u32, inout restricted: bool) -> u32 {
+    let b = try attrs.bytes() else |e| return e;
+    try validate(b) else |e| return e;
+    if !inherit && d(b, 12) != 0 { return 87; }
+    array = q(b, 16);
+    count = d(b, 12) as u32;
+    restricted = d(b, 24) == 1;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_job(attrs: WpeIn, i: u64, inout addr: u64) -> u32 {
+    let b = try attrs.bytes() else |e| return e;
+    try validate(b) else |e| return e;
+    if i >= q(b, 56) { return MISSING; }
+    addr = q(b, 48) + 8 * i;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_verify(wanted: WpeIn, types: u32, conditions: u64, inout matches: bool) -> u32 {
+    let b = try wanted.bytes() else |e| return e;
+    matches = try verify(b, types, conditions) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_version(name: WpeIn, inout out: WpeBuf) -> u32 can(Alloc) {
+    let s = try name.text() else |e| return e;
+    var b = Vec::[u8].new();
+    defer (move b).dispose();
+    try build(inout b, s) else |e| return e;
+    try out.send(b.as_slice()) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_query(bytes: WpeIn, path: WpeIn, inout out: WpeValue) -> u32 {
+    let b = try bytes.bytes() else |e| return e;
+    let key = try path.text() else |e| return e;
+    out = try query(b, key) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_version_resource(bytes: WpeIn, inout size: usize) -> u32 {
+    let b = try bytes.bytes() else |e| return e;
+    let v = try query(b, "") else |e| return 1812;
+    if v.size < 52 || d(b, v.start) != 0xfeef04bd { return 1812; }
+    size = v.end;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_builtin(inout image: WpeBuf, base: u64) -> u32 {
+    let b = try image.space(65536) else |e| return e;
+    synthesize(b, base);
+    return 0;
+}
+
+@export("C")
+pub fn wpe_logical(addr: u64, base: u64, to_guest: bool) -> u64 {
+    if to_guest { return translated(addr, 0x7fff00010000, base); }
+    return translated(addr, base, 0x7fff00010000);
+}
+
+@export("C")
+pub fn wpe_builtin_handle(name: WpeIn, base: u64, software: bool) -> u64 {
+    let s = try name.text() else |e| return 0;
+    let i = module(s, software);
+    if i == 0 { return 0; }
+    return wpe_logical(0x7fff00000000 + (i as u64) * 65536, base, true);
+}
+
+@export("C")
+pub fn wpe_builtin_name(addr: u64, base: u64, inout out: WpeBuf) -> u32 {
+    let h = wpe_logical(addr, base, false);
+    if h < 0x7fff00010000 || h >= 0x7fff00430000 || h % 65536 != 0 { return MISSING; }
+    try out.send(module_name(((h >> 16) & 65535) as usize)) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_fixed(name: WpeIn, inout out: WpeFixed) -> bool {
+    return fixed(try name.text() else |e| return false, inout out);
+}
+
+@export("C")
+pub fn wpe_api(dll: WpeIn, name: WpeIn, inout kind: usize, inout out: WpeBuf) -> u32 {
+    let lib = try dll.text() else |e| return e;
+    let s = try name.text() else |e| return e;
+    let result = api(lib, s, inout kind);
+    try out.send(result) else |e| return e;
+    return 0;
+}
+
+// Selectors identify the canonical library (0), forwarding library (1), ordinal (2), CRT identity (4) and native entry (5).
+@export("C")
+pub fn wpe_native(dll: WpeIn, name: WpeIn, which: usize, num: u16, inout out: WpeBuf) -> u32 {
+    let lib = try dll.text() else |e| return e;
+    let s = try name.text() else |e| return e;
+    let k = canonical(lib);
+    let result = match which { 0 => k, 1 => forwarded(lib, s), 2 => ordinal(k, num as usize), 4 => identity(4, k, s), 5 => identity(5, k, s), _ => return INVALID };
+    if result.len() == 0 { return MISSING; }
+    try out.send(result) else |e| return e;
+    return 0;
+}
+
+// Instance IDs are caller-selected. No operation holds the lock across guest execution.
+static POOL: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
+
+fn cleanup(inout addr: usize) can(Alloc) {
+    let p = trust(RawPtr) { addr as *mut LinearVec[Loader] };
+    let all = trust(RawPtr) { move *p };
+    addr = 0;
+    free_typed::[LinearVec[Loader]](p);
+    (move all).dispose();
+}
+
+@export("C")
+pub fn wpe_create(id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[u32](|inout addr| {
+            if addr == 0 {
+                let ptr = alloc_typed::[LinearVec[Loader]](1);
+                if ptr_is_null(ptr as *mut u8) { return OOM; }
+                trust(RawPtr) { *ptr = LinearVec::[Loader].new(); }
+                addr = ptr as usize;
+            }
+            let p = trust(RawPtr) { addr as *mut LinearVec[Loader] };
+            trust(RawPtr) {
+                for i in 0usize..(*p).len() {
+                    if (*p).at[i].id == id { return 183; }
+                }
+                try (*p).push_or_dispose(Loader.new(id)) else |e| {
+                    if (*p).is_empty() { cleanup(inout addr); }
+                    return OOM;
+                };
+            }
+            return 0;
+        });
+}
+
+@export("C")
+pub fn wpe_destroy(id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[u32](|inout addr| {
+            if addr == 0 { return MISSING; }
+            let p = trust(RawPtr) { addr as *mut LinearVec[Loader] };
+            trust(RawPtr) {
+                for i in 0usize..(*p).len() {
+                    if (*p).at[i].id == id {
+                        if let Some(old) = (*p).swap_remove(i) {
+                            (move old).dispose();
+                        }
+                        if (*p).is_empty() { cleanup(inout addr); }
+                        return 0;
+                    }
+                }
+            }
+            return MISSING;
+        });
+}
+
+fn locked(id: u64, body: inout scoped fn(inout Loader) -> Result[(), u32] can(Alloc)) -> u32 can(Alloc, LockLevel <= 1) {
+    return POOL.with::[u32](|inout addr| {
+            if addr == 0 { return MISSING; }
+            let p = trust(RawPtr) { addr as *mut LinearVec[Loader] };
+            trust(RawPtr) {
+                for i in 0usize..(*p).len() {
+                    if (*p).at[i].id == id {
+                        try body(inout (*p).at[i]) else |e| return e;
+                        return 0;
+                    }
+                }
+            }
+            return MISSING;
+        });
+}
+
+@export("C")
+pub fn wpe_retire(id: u64, pid: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            l.retire(pid);
+            return Ok(());
+        });
+}
+
+// A zero address reserves the name. Finish with stage and complete, or fail to cancel.
+@export("C")
+pub fn wpe_begin(id: u64, pid: u64, name: WpeIn, caller: u64, flags: u32, inout addr: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            return l.begin(pid, try name.text(), caller, flags, inout addr);
+        });
+}
+
+@export("C")
+pub fn wpe_fail(id: u64, pid: u64, name: WpeIn) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            return Err(l.fail(pid, try name.text())); });
+}
+
+// The destination stays private until successful mapping and page protection.
+@export("C")
+pub fn wpe_stage(
+    id: u64,
+    pid: u64,
+    name: WpeIn,
+    path: WpeIn,
+    file: WpeIn,
+    base: u64,
+    caller: u64,
+    main: bool,
+    flags: u32,
+    inout out: WpeBuf
+) -> u32 can(Alloc, LockLevel <= 1) {
+    if out.overlaps(file) || out.overlaps(name) || out.overlaps(path) { return INVALID; }
+    return locked(id, |inout l| {
+            return l.stage(pid, try name.text(), try path.text(), try file.bytes(), base, caller, main, flags, inout out);
+        });
+}
+
+@export("C")
+pub fn wpe_complete(id: u64, pid: u64, base: u64, caller: u64, ok: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            return l.complete(pid, base, caller, ok); });
+}
+
+// If pending, run detach callbacks before acknowledging with done.
+@export("C")
+pub fn wpe_release(id: u64, pid: u64, base: u64, done: bool, inout pending: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            return l.release(pid, base, done, inout pending); });
+}
+
+@export("C")
+pub fn wpe_module(id: u64, pid: u64, addr: u64, inout out: WpeModule) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            let i = match l.at(pid, addr) { Some(j) => j, None => return Err(126u32) };
+            out = l.modules.at[i].meta;
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_enumerate(id: u64, pid: u64, index: usize, inout out: WpeModule, inout path: WpeBuf) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            var n = 0usize;
+            for i in 0usize..l.modules.len() {
+                let m = l.modules.at[i].meta;
+                if m.pid == pid && m.base != 0 {
+                    if n == index {
+                        out = m;
+                        return path.send(l.modules.at[i].path.as_slice());
+                    } n += 1;
+                }
+            }
+            return Err(MISSING);
+        });
+}
+
+@export("C")
+pub fn wpe_handle(id: u64, pid: u64, name: WpeIn, addr: u64, caller: u64, flags: u32, inout base: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            ensure(flags <= 7 && (flags & 3) != 3, 87u32);
+            let s = try name.text();
+            var pos = l.named(pid, s);
+            if (flags & 4) != 0 { pos = l.at(pid, addr); } else if s.len() == 0 {
+                pos = None;
+                for j in 0usize..l.modules.len() {
+                    if l.modules.at[j].meta.pid == pid && l.modules.at[j].meta.main {
+                        pos = Some(j);
+                        break;
+                    }
+                }
+            }
+            let i = match pos { Some(n) => n, None => return Err(126u32) };
+            ensure((flags & 4) != 0 || l.modules.at[i].available(caller), 126u32);
+            if (flags & 1) != 0 { l.modules.at[i].meta.pinned = true; }
+            if (flags & 2) == 0 {
+                ensure(l.modules.at[i].meta.refs != u64.MAX, 8u32);
+                l.modules.at[i].meta.refs += 1;
+            }
+            base = l.modules.at[i].meta.base;
+            return Ok(());
+        });
+}
+
+// Ordinals are 0 through 65535. A larger value selects a case-sensitive name.
+@export("C")
+pub fn wpe_bind(id: u64, pid: u64, dll: WpeIn, name: WpeIn, num: usize, value: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            return l.bind(pid, try dll.text(), try name.text(), num, value);
+        });
+}
+
+@export("C")
+pub fn wpe_resolve(id: u64, pid: u64, caller: u64, dll: WpeIn, name: WpeIn, num: usize, inout addr: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            addr = try l.resolve(pid, caller, try dll.text(), try name.text(), num, 0) else |e| return Err(127u32);
+            return Ok(());
+        });
+}
+
+// Use the logical handle for builtins and the load address for ordinary images.
+@export("C")
+pub fn wpe_proc(id: u64, pid: u64, caller: u64, base: u64, name: WpeIn, num: usize, inout addr: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            let s = try name.text();
+            if base >= 0x7fff00010000 && base < 0x7fff00430000 && base % 65536 == 0 {
+                let dll = module_name(((base >> 16) & 65535) as usize);
+                if let Some(v) = l.host(pid, dll, s, num) {
+                    addr = v;
+                    return Ok(());
+                }
+                ensure(num > 65535, 127u32);
+                if let Some(i) = l.named(pid, dll) {
+                    if l.modules.at[i].available(caller) {
+                        if let Ok(v) = l.proc(i, caller, s, num, 0) {
+                            addr = v;
+                            return Ok(());
+                        }
+                    }
+                }
+                return Err(127u32);
+            }
+            let i = match l.at(pid, base) { Some(j) => j, None => return Err(126u32) };
+            ensure(l.modules.at[i].meta.base == base, 126u32);
+            if let Ok(v) = l.proc(i, caller, s, num, 0) {
+                addr = v;
+                return Ok(());
+            }
+            if num > 65535 {
+                let fallback = [1usize, 2usize, 3usize, 7usize];
+                for j in 0usize..fallback.len() {
+                    if let Some(v) = l.host(pid, module_name(fallback[j]), s, num) {
+                        addr = v;
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(127u32);
+        });
+}
+
+@export("C")
+pub fn wpe_delay(id: u64, pid: u64, caller: u64, file: WpeIn, inout image: WpeBuf) -> u32 can(Alloc, LockLevel <= 1) {
+    if image.overlaps(file) { return INVALID; }
+    return locked(id, |inout l| {
+            let b = try file.bytes();
+            let pe = try parse(b);
+            let dst = try image.space(pe.h.size);
+            return l.link(pid, caller, pe, dst, pe.directory(b, 13), pe.directory(b, 11), true, false);
+        });
+}
+
+@export("C")
+pub fn wpe_tls_block(id: u64, pid: u64, base: u64, inout out: WpeBuf) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            let i = match l.at(pid, base) { Some(n) => n, None => return Err(MISSING) };
+            return l.modules.at[i].block(inout out);
+        });
+}
+
+@export("C")
+pub fn wpe_callback(id: u64, pid: u64, base: u64, reason: u32, index: usize, inout address: u64, inout is_entry: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            let i = match l.at(pid, base) { Some(n) => n, None => return Err(MISSING) };
+            let m = l.modules.at[i].meta;
+            ensure(m.state != DATA && reason <= 3, MISSING);
+            let has_entry = m.dll && !m.main && m.entry != 0 && reason <= 1;
+            is_entry = has_entry && ((reason == 0 && index == 0) || (reason == 1 && index == m.callbacks));
+            if is_entry {
+                address = m.entry;
+                return Ok(());
+            }
+            let n = if has_entry && reason == 0 { index - 1 } else { index };
+            ensure(n < m.callbacks, MISSING);
+            let j = if reason == 3 { m.callbacks - 1 - n } else { n };
+            address = q(l.modules.at[i].calls.as_slice(), j * 8);
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_gate(id: u64, base: u64, target: u64, text_start: u64, text_end: u64, inout image: WpeBuf, inout entry: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            if target < text_start || target >= text_end { entry = target; } else { entry = try l.gate(base, target, inout image); }
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_add_dir(id: u64, pid: u64, dir: WpeIn, cwd: WpeIn, inout cookie: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            cookie = try l.add(pid, try dir.text(), try cwd.text());
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_remove_dir(id: u64, pid: u64, cookie: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            ensure(cookie != 0, 87u32);
+            return remove_dir(inout l.dirs, pid, cookie);
+        });
+}
+
+@export("C")
+pub fn wpe_set_dir(id: u64, pid: u64, dir: WpeIn, cwd: WpeIn, reset: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            if reset {
+                let r = remove_dir(inout l.dirs, pid, 0);
+                return Ok(());
+            }
+            return set_dir(inout l.dirs, pid, 0, try dir.text(), try cwd.text());
+        });
+}
+
+@export("C")
+pub fn wpe_get_dir(id: u64, pid: u64, inout out: WpeBuf) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            for i in 0usize..l.dirs.len() {
+                if l.dirs.at[i].pid == pid && l.dirs.at[i].cookie == 0 { return out.send(l.dirs.at[i].path.as_slice()); }
+            }
+            return Err(MISSING);
+        });
+}
+
+@export("C")
+pub fn wpe_scope(id: u64, pid: u64, name: WpeIn, path: WpeIn, exe: WpeIn) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            let i = match l.named(pid, try name.text()) { Some(n) => n, None => return Err(MISSING) };
+            ensure(l.modules.at[i].meta.state == LOADING && l.modules.at[i].scope == 0, 87u32);
+            let s = try path.text();
+            if let Some(n) = slice_rfind_byte(s, 47) {
+                if n > 0 && !eq(s[..n], try exe.text()) {
+                    let cookie = try l.add(pid, s[..n], "");
+                    let last = l.dirs.len() - 1;
+                    l.dirs.at[last].temporary = true;
+                    l.modules.at[i].scope = cookie;
+                }
+            }
+            return Ok(());
+        });
+}
+
+// Candidates are NUL-delimited UTF-8 paths in lookup order.
+@export("C")
+pub fn wpe_search(id: u64, pid: u64, name: WpeIn, exe: WpeIn, cwd: WpeIn, path: WpeIn, flags: u32, inout out: WpeBuf) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            var b = Vec::[u8].new();
+            defer (move b).dispose();
+            try candidates(l.dirs, pid, try name.text(), try exe.text(), try cwd.text(), try path.text(), flags, inout b);
+            return out.send(b.as_slice());
+        });
+}
+
+@export("C")
+pub fn wpe_protections(file: WpeIn, base: u64, inout out: WpeBuf, inout alignment: usize) -> u32 can(Alloc) {
+    if out.overlaps(file) { return INVALID; }
+    let b = try file.bytes() else |e| return e;
+    let p = try headers(b) else |e| return e;
+    let pages = (p.h.size + 4095) / 4096;
+    if pages > 262144 { return BOUNDS; }
+    let dst = try out.space(pages) else |e| return e;
+    try protections(p, b, base, dst) else |e| return e;
+    alignment = if pages >= 512 { 0x200000usize } else { 65536usize };
+    return 0;
+}
+
+@repr(C)
+pub struct WpeSlot { pub tag: u64 = 0, pub age: usize = 0 }
+
+// The tag selects an immutable snapshot. The caller must compare the complete
+// contents before reuse, including on a path match across process lifetimes.
+@export("C")
+pub fn wpe_cache_slot(path: Slice[u8], bytes: usize, slots: MutSlice[WpeSlot]) -> usize {
+    if slots.len() == 0 || bytes > 8388608 { return usize.MAX; }
+    var key = 2166136261u32;
+    for i in 0usize..path.len() { key = (key ^ (path[i] as u32)) *% 16777619; }
+    let tag = ((key as u64) << 32) | (bytes as u64) | 0x80000000;
+    var selected = 0usize;
+    for i in 0usize..slots.len() {
+        if slots[i].tag == tag { selected = i; break; }
+        if slots[i].tag == 0 || slots[i].age > slots[selected].age { selected = i; }
+    }
+    for i in 0usize..slots.len() { slots[i].age = saturating_add(slots[i].age, 1usize); }
+    slots[selected] = WpeSlot { tag: tag, age: 0 };
+    return selected;
+}
+
+@export("C")
+pub fn wpe_private_mask(pinned: usize, current: usize, guests: u64, workers: bool) -> u64 {
+    if pinned >= 64 || pinned != current || workers { return u64.MAX; }
+    let bit = 1u64 << pinned;
+    if (guests | bit) != bit { return u64.MAX; }
+    return bit;
+}
+
+@export("C")
+pub fn wpe_preload_kind(s: Slice[u8], software: bool, inout crt: bool) -> u32 {
+    if contract(s) {
+        if crt { return 0; }
+        crt = true;
+        return 2;
+    }
+    if native(s) || module(s, software) != 0 { return 0; }
+    return 1;
+}
+
+@export("C")
+pub fn wpe_preload(file: WpeIn, flags: u32, software: bool, inout out: WpeBuf) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    let p = try dir.scan(b) else |e| return e;
+    var list = Vec::[u8].new();
+    defer (move list).dispose();
+    var crt = false;
+    if (flags & 0x63) == 0 {
+        for i in 0usize..dir.names.len() {
+            let raw = try p.raw(b, dir.names.as_slice()[i]) else |e| return e;
+            let s = try z(raw, 0) else |e| return e;
+            let kind = wpe_preload_kind(s, software, inout crt);
+            if kind == 2 {
+                try append(inout list, "ucrtbase.dll") else |e| return e;
+            } else if kind == 1 {
+                try append(inout list, s) else |e| return e;
+            } else { continue; }
+            try byte(inout list, 0) else |e| return e;
+        }
+    }
+    try out.send(list.as_slice()) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_bound_target(id: u64, pid: u64, caller: u64, file: WpeIn, index: usize, va: u64, inout out: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            let b = try file.bytes();
+            let pe = try parse(b);
+            let r = pe.directory(b, 11);
+            ensure(r.size != 0, MISSING);
+            out = try l.bound_target(pid, caller, try pe.part(b, r.at, r.size), index, va);
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_worker_callback(id: u64, pid: u64, reason: u32, index: usize, inout base: u64, inout address: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            address = try l.worker_callback(pid, reason, index, inout base);
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_scope_next(image: WpeIn, rva: u32, pc: usize, target: usize, cleanup: bool, inout cursor: usize, inout out: WpeScope) -> u32 {
+    let b = try image.bytes() else |e| return e;
+    out = try next_scope(b, rva as usize, pc, target, cleanup, inout cursor) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_command_line(args: WpeIn, inout out: WpeBuf) -> u32 can(Alloc) {
+    let data = try args.bytes() else |e| return e;
+    var line = Vec::[u8].new();
+    defer (move line).dispose();
+    try command_line(data, inout line) else |e| return e;
+    try out.send(line.as_slice()) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_ldr(inout out: WpeBuf, va: u64, links: WpeIn) -> u32 {
+    let s = try links.bytes() else |e| return e;
+    if (s.len() != 48 && s.len() != 0) || va > u64.MAX - 64 { return BOUNDS; }
+    let b = try out.space(64) else |e| return e;
+    clear(b);
+    put(b, 0, 4, 64);
+    b[4] = 1;
+    if s.len() == 48 { copy(b, 16, s); } else {
+        for i in 1usize..4usize {
+            let addr = va + 16 * (i as u64);
+            put(b, 16 * i, 8, addr);
+            put(b, 16 * i + 8, 8, addr);
+        }
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wpe_dll_info(file: WpeIn, inout name: WpeBuf, inout ordinal_base: usize, inout entries: usize) -> u32 can(Alloc) {
+    let b = try file.bytes() else |e| return e;
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    let p = try dir.scan(b) else |e| return e;
+    let r = p.directory(b, 0);
+    if r.size == 0 { return MISSING; }
+    let raw = try p.raw(b, r.at) else |e| return e;
+    let a = d(raw, 12);
+    entries = dir.entries.len();
+    ordinal_base = d(raw, 16);
+    name.len = 0;
+    if a != 0 {
+        let n = try p.raw(b, a) else |e| return e;
+        try name.send(try z(n, 0) else |e| return e) else |e| return e;
+    }
+    return 0;
+}
+
+// Slot addresses are guest virtual addresses. Expansion storage is supplied by the caller.
+@export("C")
+pub fn wpe_slot(teb_va: u64, expansion: u64, kind: usize, index: usize, inout addr: u64) -> u32 {
+    var base = teb_va;
+    var off = 0usize;
+    if kind == 0 {
+        if index >= 1088 { return 87; }
+        if index < 64 { off = 0x1480 + index * 8; }
+        else {
+            base = expansion;
+            off = (index - 64) * 8;
+        }
+    } else if kind == 1 && index < 128 { off = 0x19a0 + index * 4; }
+    else if kind == 2 && index < 128 { off = 0x1ba0 + index * 8; }
+    else if kind == 3 && index < 32 { off = 0x1888 + index * 8; }
+    else { return 87; }
+    if base == 0 || base > u64.MAX - (off as u64) { return BOUNDS; }
+    addr = base + (off as u64);
+    return 0;
+}
+
+@repr(C)
+pub struct WpeInventory {
+    pub header: WpeInfo,
+    pub dll: usize,
+    pub first: usize,
+    pub names: usize,
+    pub entries: usize,
+    pub is_dll: bool
+}
+
+@repr(C)
+pub struct WpeExport {
+    pub ordinal: usize,
+    pub name: usize,
+    pub rva: usize,
+    pub target: usize
+}
+
+// Variable-length strings are borrowed by file offset. The initial sizing
+// call also validates all directories before the caller reserves space.
+@export("C")
+pub fn wpe_inventory(file: Slice[u8], inout out: WpeInventory, sections: MutSlice[WpeSection], dirs: MutSlice[WpeRange], names: MutSlice[usize], entries: MutSlice[WpeExport]) -> u32 can(Alloc) {
+    var dir = Directory.new();
+    defer (move dir).dispose();
+    let p = try dir.scan(file) else |e| return e;
+    out.header = p.h;
+    out.is_dll = (p.h.flags & 0x2000) != 0;
+    out.names = dir.names.len();
+    out.entries = dir.entries.len();
+    out.dll = usize.MAX;
+    out.first = 0;
+    if sections.len() == 0 { return 0; }
+    if sections.len() < p.h.sections || dirs.len() < 16 || names.len() < out.names || entries.len() < out.entries { return BOUNDS; }
+    for i in 0usize..p.h.sections { sections[i] = p.section(file, i); }
+    for i in 0usize..16usize { dirs[i] = p.directory(file, i); }
+    for i in 0usize..out.names {
+        let span = try p.span(file, dir.names.as_slice()[i]) else |e| return e;
+        names[i] = span.at;
+    }
+    if dirs[0].size != 0 {
+        let meta = try p.raw(file, dirs[0].at) else |e| return e;
+        out.first = d(meta, 16);
+        let dll = d(meta, 12);
+        if dll != 0 {
+            let span = try p.span(file, dll) else |e| return e;
+            out.dll = span.at;
+        }
+    }
+    for i in 0usize..out.entries {
+        let s = dir.entries.as_slice()[i];
+        var t = WpeExport { ordinal: s.ord, name: usize.MAX, rva: s.rva, target: usize.MAX };
+        if s.name != usize.MAX {
+            let span = try p.span(file, s.name) else |e| return e;
+            t.name = span.at;
+        }
+        if s.forward {
+            let span = try p.span(file, s.rva) else |e| return e;
+            t.target = span.at;
+        }
+        entries[i] = t;
+    }
+    return 0;
+}
+
+@export("C")
+pub fn wpe_matches(candidate: Slice[u8], named: bool, number: u16, name: Slice[u8], ordinal: usize) -> bool {
+    if ordinal <= 65535 { return number as usize == ordinal; }
+    return named && eq(candidate, name);
+}
+
+@export("C")
+pub fn wpe_access(flags: u32) -> u32 {
+    return ((flags >> 31) & 1) | ((flags >> 28) & 2);
+}
+
+@export("C")
+pub fn wpe_map(file: Slice[u8], base: u64, image: MutSlice[u8], spans: MutSlice[WpeRange], inout entry: u64) -> u32 can(Alloc) {
+    // The inventory has validated the directories. Recheck all section
+    // ranges here before using file offsets, without rebuilding symbols.
+    let pe = try headers(file) else |e| return e;
+    if spans.len() != pe.h.sections { return BOUNDS; }
+    entry = try prepare(pe, file, base, image) else |e| return e;
+    for i in 0usize..spans.len() {
+        let s = pe.section(file, i);
+        spans[i] = WpeRange { at: s.rva, size: max(s.size, s.raw) };
+    }
+    return 0;
+}
+
+// Mapped directories use image offsets directly and need no section table.
+fn mapped() -> Pe {
+    return Pe { h: WpeInfo { base: 0, size: 0, headers: 0, entry: 0, alignment: 0, stack: 0, commit: 0, heap: 0, subsystem: 0, flags: 0, dll_flags: 0, sections: 0, table: 0, dirs: 0, count: 0 } };
+}
+
+@export("C")
+pub fn wpe_imports(b: Slice[u8], dir: WpeRange, image: bool, delay: bool, desc: MutSlice[WpeThunk], rows: MutSlice[WpeThunk], inout descriptors: usize, inout symbols: usize) -> u32 can(Alloc) {
+    var pe = mapped();
+    if !image { pe = try parse(b) else |e| return e; }
+    var ds = Vec::[WpeThunk].new();
+    defer (move ds).dispose();
+    var ts = Vec::[WpeThunk].new();
+    defer (move ts).dispose();
+    try decode(pe, b, dir, image, delay, inout ts, inout ds) else |e| return e;
+    descriptors = ds.len();
+    symbols = ts.len();
+    if desc.len() == 0 && rows.len() == 0 { return 0; }
+    if desc.len() < descriptors || rows.len() < symbols { return BOUNDS; }
+    for i in 0usize..descriptors { desc[i] = ds.as_slice()[i]; }
+    for i in 0usize..symbols { rows[i] = ts.as_slice()[i]; }
+    return 0;
+}
+
+@export("C")
+pub fn wpe_patch_mapped(image: MutSlice[u8], dir: WpeRange, values: Slice[u8], inout count: usize) -> u32 can(Alloc) {
+    count = try patch(mapped(), image, dir, false, false, values) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_index_begin(id: u64, pid: u64, name: Slice[u8], inout out: WpeModule) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            if let Some(i) = l.named(pid, name) {
+                out = l.modules.at[i].meta;
+                return Ok(());
+            }
+            var addr = 0u64;
+            try l.begin(pid, name, 0, 0, inout addr);
+            out.state = 0;
+            return Ok(());
+        });
+}
+
+// The kernel owns the mapped image and schedules DllMain separately.
+@repr(C)
+pub struct WpePublication { pub base: u64, pub teb: u64, pub main: bool, pub attaching: bool, pub missing: bool }
+
+@export("C")
+pub fn wpe_publish(id: u64, pid: u64, name: Slice[u8], item: WpePublication) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            var index = l.modules.len();
+            if let Some(i) = l.named(pid, name) {
+                index = i;
+            } else {
+                let m = try Module.new(pid, name);
+                try l.modules.push_or_dispose(move m) else |e| return Err(OOM);
+            }
+            if item.main {
+                for j in 0usize..l.modules.len() {
+                    if l.modules.at[j].meta.pid == pid { l.modules.at[j].meta.main = false; }
+                }
+            }
+            var meta = l.modules.at[index].meta;
+            meta.base = item.base;
+            meta.teb = item.teb;
+            meta.state = if item.missing { ABSENT } else if item.attaching { ATTACHING } else { LOADED };
+            meta.main = item.main;
+            l.modules.at[index].meta = meta;
+            return Ok(());
+        });
+}
+
+@export("C")
+pub fn wpe_index_fail(id: u64, pid: u64, name: Slice[u8]) -> u32 can(Alloc, LockLevel <= 1) {
+    return locked(id, |inout l| {
+            if let Some(i) = l.named(pid, name) {
+                if l.modules.at[i].meta.state == LOADED {
+                    l.modules.at[i].meta.state = ABSENT;
+                }
+            } else {
+                var addr = 0u64;
+                try l.begin(pid, name, 0, 0, inout addr);
+            }
+            return Err(l.fail(pid, name));
+        });
+}
+
+@export("C")
+pub fn wpe_records(image: Slice[u8], rva: u32, codes: MutSlice[WpeCode], scopes: MutSlice[WpeScope], inout chain: WpeFunction) -> u32 {
+    try records(image, rva as usize, codes, scopes, inout chain) else |e| return e;
+    return 0;
+}
+
+@export("C")
+pub fn wpe_unwind_sparse(image: Slice[u8], base: u64, f: WpeFunction, ctx: MutSlice[u8], words: Slice[u8], slots: MutSlice[u8], inout step: WpeStep, inout address: u64) -> u32 can(Alloc) {
+    var reads = Reads { sparse: true, cursor: 0, address: 0 };
+    step = try unwind_with(inout reads, image, base, f, ctx, 0, words, slots) else |e| {
+        address = reads.address;
+        return e;
+    };
+    return 0;
+}
+
+@export("C")
+pub fn wpe_walk_sparse(image: Slice[u8], base: u64, r: WpeRange, ctx: MutSlice[u8], words: Slice[u8], inout address: u64) -> u32 can(Alloc) {
+    if !fits(r.at, r.size, image.len()) { return BOUNDS; }
+    var reads = Reads { sparse: true, cursor: 0, address: 0 };
+    try walk_with(inout reads, image, base, image[r.at..r.at + r.size], ctx, 0, words) else |e| {
+        address = reads.address;
+        return e;
+    };
+    return 0;
+}
+
+@export("C")
+pub fn wpe_apartment_state(b: MutSlice[u8], op: u32) -> u32 {
+    if b.len() < 8 { return BOUNDS; }
+    return apartment_state(b, op);
+}
+
+@export("C")
+pub fn wpe_range_end(dir: WpeRange, inout end: usize) -> u32 {
+    if !fits(dir.at, dir.size, 0xffffffff) { return BOUNDS; }
+    end = dir.at + dir.size;
+    return 0;
+}
+
+// A resource satellite may be PE32 even when its application is PE32+.
+@export("C")
+pub fn wpe_resource_image(file: Slice[u8], dst: MutSlice[u8]) -> usize {
+    if file.len() < 64 || w(file, 0) != 0x5a4d { return 0; }
+    let pe = d(file, 60);
+    if !fits(pe, 24 + 64, file.len()) || d(file, pe) != 0x4550 { return 0; }
+    let opt = pe + 24;
+    let magic = w(file, opt);
+    if magic != 0x10b && magic != 0x20b { return 0; }
+    let dir = opt + (if magic == 0x10b { 112usize } else { 128usize });
+    let table = opt + w(file, pe + 20);
+    let count = w(file, pe + 6);
+    let size = d(file, opt + 56);
+    let header = d(file, opt + 60);
+    if size > 67108864 || header > size || header > file.len() || !fits(table, count * 40, header) || !fits(dir, 8, table) { return 0; }
+    if !fits(d(file, dir), d(file, dir + 4), size) || d(file, dir + 4) < 16 { return 0; }
+    if dst.len() < size { return size; }
+    clear(dst);
+    copy(dst, 0, file[..header]);
+    for i in 0usize..count {
+        let pos = table + 40 * i;
+        let target = d(file, pos + 12);
+        let len = d(file, pos + 16);
+        let start = d(file, pos + 20);
+        if target < header || !fits(target, len, size) || !fits(start, len, file.len()) { return 0; }
+        copy(dst, target, file[start..start + len]);
+    }
+    return size;
+}

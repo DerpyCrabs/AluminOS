@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import sys
@@ -17,12 +18,17 @@ def module(name, path):
 
 
 class TargetAbi(unittest.TestCase):
-    def test_shader_builder_reuses_suitable_native_tool(self):
-        shader = module('native_shader_tools', 'toolchains/vkquake/host_tools.py')
-        env = {'PATH': '/usr/bin'}
-        with patch.object(shader.shutil, 'which', return_value='/usr/bin/spirv-opt'), patch.object(shader.subprocess, 'check_output', return_value='--canonicalize-ids'), patch.object(shader.subprocess, 'run') as build:
-            self.assertIs(shader.environment('/nonexistent', env), env)
-            build.assert_not_called()
+    def test_camera_preview(self):
+        camera = ROOT/'apps/camera'
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory)/'preview'
+            subprocess.run(['cc', '-std=c11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror',
+                            camera/'main.c', camera/'preview.c', camera/'tests/preview-idle.c',
+                            '-o', binary], check=True)
+            subprocess.run([binary], check=True, timeout=5)
+            subprocess.run(['rustc', '--edition=2024', '--test', '-Dwarnings', camera/'frame.rs',
+                            '-o', binary], check=True)
+            subprocess.run([binary], check=True, timeout=5)
 
     def test_native_compiler_cache_survives_application_and_outer_stage_changes(self):
         current = ROOT/'toolchains/cxx/current'

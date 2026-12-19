@@ -16,7 +16,41 @@ LIMIT = 32 * 1024 * 1024
 FEATURES = 'none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize'
 
 
+def desktop_resources(root):
+    files = {}
+    remaining = LIMIT
+    for name in ('res', 'licenses'):
+        folder = root/name
+        if folder.is_symlink():
+            raise ValueError('invalid asset directory')
+        for path in sorted(folder.rglob('*')):
+            key = path.relative_to(root).as_posix()
+            if path.is_symlink() or not re.fullmatch(r'[A-Za-z0-9_.+/-]+', key):
+                raise ValueError('invalid desktop asset')
+            if path.is_dir():
+                continue
+            if not path.is_file() or path.stat().st_size > remaining or len(files) >= 4096:
+                raise ValueError('desktop asset bounds')
+            files[key] = path.read_bytes()
+            remaining -= len(files[key])
+    if not files:
+        raise ValueError('missing desktop assets')
+    return files
+
+
+def desktop_digest(files):
+    digest = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        digest.update(name.encode()+b'\0'+hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
 def resources(bundle, digest):
+    if bundle.is_dir():
+        files = desktop_resources(bundle)
+        if desktop_digest(files) != digest:
+            raise ValueError('desktop asset mismatch')
+        return files
     with bundle.open('rb') as source:
         data = source.read(LIMIT + 1)
     if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != digest:

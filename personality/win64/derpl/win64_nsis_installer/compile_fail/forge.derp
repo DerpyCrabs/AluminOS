@@ -1,0 +1,6 @@
+import storage.{ Archive };
+import c_abi.{ Session };
+// DL2001
+fn forge() -> Session {
+    return Session { id: 1, archive: Archive.new() };
+}

@@ -8,10 +8,11 @@
 //! Normal shutdown returns terminal events. A failed owned operation must drop
 //! its entire Manager and use an independent supervisor for terminal publication;
 //! never call shutdown on partially mutated state after catching a panic.
-use crate::{Header, gzip::ContentResponse as Response};
+use crate::{Header, http_ffi as ffi, worker::Destination};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use aluminos_net::NetworkDevice;
 use aluminos_network::{Connection, DnsQuery, Endpoint, Network, Received, State as TcpState};
+use aluminos_network::{Error as NetError, dns_answer::DestinationAnswer};
 use aluminos_tls::{Client, EncryptedInput, Plaintext, Runtime, State as TlsState, TimeSource};
 
 /// Defaults for explicitly selected bounded-policy owners.
@@ -46,11 +47,23 @@ impl Limits {
     /// Browser operations have no OS-imposed application deadline or body quota.
     /// Explicit cancellation and genuine transport/protocol failure still retire
     /// ownership normally. Finite callers retain the existing field policy.
-    pub const fn unbounded() -> Self { Self { timeout_ms: 0, max_polls: 0, max_body: usize::MAX } }
+    pub const fn unbounded() -> Self {
+        Self {
+            timeout_ms: 0,
+            max_polls: 0,
+            max_body: usize::MAX,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
 impl RequestId {
+    pub(crate) fn from_raw(id: usize) -> Self {
+        Self(id as u64)
+    }
+    fn raw(self) -> usize {
+        self.0 as usize
+    }
     pub fn get(self) -> u64 {
         self.0
     }
@@ -70,14 +83,23 @@ pub enum Error {
 }
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Destination { id: RequestId, answer: aluminos_network::dns_answer::DestinationAnswer },
+    Destination {
+        id: RequestId,
+        answer: aluminos_network::dns_answer::DestinationAnswer,
+    },
     /// One fresh transport attempt; same request ID and original budgets.
     /// Diagnostic only, never a response or a second acceptance/completion.
-    Retrying { id: RequestId, error: Error },
+    Retrying {
+        id: RequestId,
+        error: Error,
+    },
     /// Terminal TLS error after an exactly framed authenticated HTTP response.
     /// Diagnostic only: the failed record contributes no bytes, TLS is Failed,
     /// and the connection is released. This is never another completion.
-    TlsFailure { id: RequestId, error: aluminos_tls::Error },
+    TlsFailure {
+        id: RequestId,
+        error: aluminos_tls::Error,
+    },
     Headers {
         id: RequestId,
         status: u16,
@@ -105,11 +127,16 @@ impl Ciphertext {
     }
     fn append(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
         self.bytes = self.bytes.checked_add(bytes.len()).ok_or(Error::Capacity)?;
-        let count = bytes.len() / aluminos_network::BUFFER_BYTES + usize::from(bytes.len() % aluminos_network::BUFFER_BYTES != 0);
-        self.chunks.try_reserve(count).map_err(|_| Error::Capacity)?;
+        let count = bytes.len() / aluminos_network::BUFFER_BYTES
+            + usize::from(bytes.len() % aluminos_network::BUFFER_BYTES != 0);
+        self.chunks
+            .try_reserve(count)
+            .map_err(|_| Error::Capacity)?;
         for chunk in bytes.chunks(aluminos_network::BUFFER_BYTES) {
             let mut owned = Vec::new();
-            owned.try_reserve_exact(chunk.len()).map_err(|_| Error::Capacity)?;
+            owned
+                .try_reserve_exact(chunk.len())
+                .map_err(|_| Error::Capacity)?;
             owned.extend_from_slice(chunk);
             self.chunks.push_back(owned);
         }
@@ -129,147 +156,337 @@ impl Ciphertext {
         Ok(())
     }
 }
-#[derive(Clone, Copy)]
-enum Transport {
-    Resolving { query: DnsQuery, port: u16 },
-    FixedDestination(Endpoint),
-    AwaitingDecision,
-    Approved,
-    Connected(Connection),
-    // DNS terminal results consume the query before TCP creation can fail.
-    Unbound,
-}
-// Give another DNS address a turn if TCP/TLS setup makes no progress.
-const ALTERNATE_ADDRESS_DELAY_MS: u64 = 3_000;
-struct ConnectTunnel {
-    request: Vec<u8>,
-    response: Vec<u8>,
-    sent: bool,
-    established: bool,
+
+const WAIT: u32 = 1;
+const RESOLVE: u32 = 2;
+const FIXED: u32 = 3;
+const DECIDE: u32 = 4;
+const APPROVED: u32 = 5;
+const CONNECTED: u32 = 6;
+const WOULD_BLOCK: u32 = 11;
+
+struct Target {
+    name: String,
+    authority: Vec<u8>,
+    service: u16,
+    fixed: Option<[u8; 4]>,
+    dns: [u8; 4],
+    proxy: Option<(String, u16)>,
+    secure: bool,
 }
 
-impl ConnectTunnel {
-    fn new(target: &str) -> Self {
-        Self {
-            request: alloc::format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").into_bytes(),
-            response: Vec::new(),
-            sent: false,
-            established: false,
+impl From<Destination> for Target {
+    fn from(d: Destination) -> Self {
+        let secure = !matches!(d, Destination::ResolvePlain { .. });
+        match d {
+            Destination::Resolved(route) => Self {
+                name: route.server_name,
+                authority: route.authority,
+                service: route.endpoint.port,
+                fixed: Some(route.endpoint.address),
+                dns: [0; 4],
+                proxy: None,
+                secure,
+            },
+            Destination::Resolve {
+                server_name,
+                authority,
+                port,
+                dns_server,
+            }
+            | Destination::ResolvePlain {
+                server_name,
+                authority,
+                port,
+                dns_server,
+            } => Self {
+                name: server_name,
+                authority,
+                service: port,
+                fixed: None,
+                dns: dns_server,
+                proxy: None,
+                secure,
+            },
+            Destination::HttpProxy {
+                server_name,
+                authority,
+                port,
+                dns_server,
+                proxy_host,
+                proxy_port,
+            } => Self {
+                name: server_name,
+                authority,
+                service: port,
+                fixed: None,
+                dns: dns_server,
+                proxy: Some((proxy_host, proxy_port)),
+                secure,
+            },
         }
     }
+}
 
-    fn advance(&mut self, network: &mut Network, connection: Connection) -> Result<bool, Error> {
-        if self.established { return Ok(true); }
-        if !self.sent {
-            match network.write(connection, self.request.clone()) {
-                Ok(()) => self.sent = true,
-                Err(e) if e.error == aluminos_network::Error::WouldBlock => return Ok(false),
+impl Target {
+    fn admit(
+        &self,
+        owner: usize,
+        request: &Request,
+        limits: Limits,
+        now: u64,
+        queue: bool,
+        policy: bool,
+    ) -> Result<ffi::Reply, Error> {
+        let fields = ffi::Fields::headers(&request.headers).map_err(Error::Http)?;
+        let (proxy, proxy_service) = self
+            .proxy
+            .as_ref()
+            .map_or((&[][..], 0), |(name, n)| (name.as_bytes(), *n));
+        let a = ffi::Admission {
+            now: now as usize,
+            timeout: limits.timeout_ms,
+            polls: limits.max_polls,
+            flags: queue as u32
+                | (policy as u32) << 1
+                | (self.secure as u32) << 2
+                | (self.fixed.is_some() as u32) << 3
+                | (self.proxy.is_some() as u32) << 4,
+            address: u32::from_be_bytes(self.fixed.unwrap_or_default()),
+            dns_server: u32::from_be_bytes(self.dns),
+            service: self.service,
+            proxy_service,
+            // Queued I/O starts only when the manager grants the FIFO head.
+            start_error: if queue { WOULD_BLOCK } else { 0 },
+        };
+        let r = ffi::http_manager_start(
+            owner,
+            a,
+            self.name.as_bytes(),
+            &self.authority,
+            &request.method,
+            proxy,
+            &request.path,
+            &fields.layout,
+            &fields.data,
+            &request.body,
+        );
+        Err(match r.error {
+            0 => return Ok(r),
+            1 => Error::Capacity,
+            2 => Error::Exhausted,
+            3 => Error::InvalidRoute,
+            4 => Error::InvalidLimits,
+            5 => Error::InvalidTime,
+            8 => {
+                // Admission gives the error class. Recover the exact codec error.
+                let reply = ffi::http_request(
+                    &request.method,
+                    &request.path,
+                    &self.authority,
+                    &fields.layout,
+                    &fields.data,
+                    &request.body,
+                    1,
+                    &mut [],
+                );
+                Error::Http(reply.checked().err().unwrap_or(crate::Error::Limit))
+            }
+            9 => Error::Network(if now > i64::MAX as u64 / 2000 {
+                NetError::InvalidTime
+            } else if self.fixed.is_none()
+                && self.dns[0] != 0
+                && self.dns[0] != 127
+                && self.dns[0] < 224
+            {
+                NetError::InvalidName
+            } else {
+                NetError::InvalidEndpoint
+            }),
+            _ => Error::Capacity,
+        })
+    }
+}
+
+/// A session borrows its manager identity for each operation. Only DNS and
+/// TCP resources are held here, including a partially written CONNECT.
+struct Socket {
+    target: Target,
+    query: Option<DnsQuery>,
+    connection: Option<Connection>,
+    tunnel_sent: bool,
+}
+impl Socket {
+    fn new(target: Target) -> Self {
+        Self {
+            target,
+            query: None,
+            connection: None,
+            tunnel_sent: false,
+        }
+    }
+    fn release(&mut self, net: &mut Network) {
+        if let Some(q) = self.query.take() {
+            let _ = net.cancel_resolve(q);
+        }
+        if let Some(c) = self.connection.take() {
+            let _ = net.release(c);
+        }
+    }
+    fn start(
+        &mut self,
+        net: &mut Network,
+        r: ffi::Reply,
+        origin: bool,
+        now: u64,
+    ) -> Result<(), NetError> {
+        let (name, service) = match &self.target.proxy {
+            Some((name, n)) if !origin => (name, *n),
+            _ => (&self.target.name, self.target.service),
+        };
+        match r.kind {
+            RESOLVE => self.query = Some(net.start_resolve_ipv4(self.target.dns, name, now)?),
+            CONNECTED => {
+                self.connection = Some(net.connect(
+                    Endpoint {
+                        address: (r.detail as u32).to_be_bytes(),
+                        port: service,
+                    },
+                    now,
+                )?)
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn advance(
+        &mut self,
+        net: &mut Network,
+        owner: usize,
+        r: ffi::Reply,
+        now: u64,
+    ) -> Result<Option<DestinationAnswer>, Error> {
+        let key = r.value;
+        let answer = match r.kind {
+            APPROVED => {
+                let next = ffi::http_manager_update(owner, key, 4, now as usize);
+                if next.error != 0 {
+                    return Err(Error::Capacity);
+                }
+                self.start(net, next, false, now).map_err(Error::Network)?;
+                return Ok(None);
+            }
+            FIXED => DestinationAnswer {
+                aliases: Vec::new(),
+                addresses: alloc::vec![(r.detail as u32).to_be_bytes()],
+            },
+            RESOLVE => {
+                let q = self.query.ok_or(Error::Network(NetError::InvalidQuery))?;
+                let result = net.resolve_destination(q, now);
+                if matches!(result, Ok(None)) {
+                    return Ok(None);
+                }
+                self.query = None;
+                result
+                    .map_err(Error::Network)?
+                    .ok_or(Error::Network(NetError::DnsFailed))?
+            }
+            _ => return Ok(None),
+        };
+        let addresses: Vec<_> = answer
+            .addresses
+            .iter()
+            .copied()
+            .map(u32::from_be_bytes)
+            .collect();
+        let next = ffi::http_manager_resolve(owner, key, &addresses, now as usize);
+        if next.error != 0 {
+            return Err(if next.error == 1 {
+                Error::Capacity
+            } else {
+                Error::Network(NetError::DnsFailed)
+            });
+        }
+        if next.kind == DECIDE {
+            return Ok(Some(answer));
+        }
+        self.start(net, next, false, now).map_err(Error::Network)?;
+        Ok(None)
+    }
+    fn tunnel(
+        &mut self,
+        net: &mut Network,
+        c: Connection,
+        owner: usize,
+        key: usize,
+        credit: usize,
+    ) -> Result<bool, Error> {
+        if !self.tunnel_sent {
+            let (r, bytes) = ffi::bytes(|dst| ffi::http_manager_proxy(owner, key, false, &[], dst))
+                .map_err(Error::Http)?;
+            r.checked().map_err(Error::Http)?;
+            match net.write(c, bytes) {
+                Ok(()) => self.tunnel_sent = true,
+                Err(e) if e.error == NetError::WouldBlock => return Ok(false),
                 Err(e) => return Err(Error::Network(e.error)),
             }
         }
-        let remaining = 16384 - self.response.len();
-        if remaining == 0 { return Err(Error::Http(crate::Error::Limit)); }
-        match network.receive_up_to(connection, remaining).map_err(Error::Network)? {
-            Received::Pending => return Ok(false),
-            Received::End => return Err(Error::Http(crate::Error::Incomplete)),
-            Received::Bytes(bytes) => self.response.extend_from_slice(&bytes),
+        if credit == 0 {
+            return Err(Error::Http(crate::Error::Limit));
         }
-        let Some(end) = self.response.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(false); };
-        let line_end = self.response.windows(2).position(|w| w == b"\r\n").ok_or(Error::Http(crate::Error::Invalid))?;
-        let status_line = &self.response[..line_end];
-        let status = status_line.split(|b| *b == b' ').nth(1).unwrap_or_default();
-        if end + 4 != self.response.len() || !(self.response.starts_with(b"HTTP/1.1 ") || self.response.starts_with(b"HTTP/1.0 "))
-            || status.len() != 3 || status[0] != b'2' || !status.iter().all(u8::is_ascii_digit) {
-            return Err(Error::Http(crate::Error::Invalid));
+        match net.receive_up_to(c, credit).map_err(Error::Network)? {
+            Received::End => Err(Error::Http(crate::Error::Incomplete)),
+            Received::Pending => Ok(false),
+            Received::Bytes(input) => {
+                Ok(ffi::http_manager_proxy(owner, key, true, &input, &mut [])
+                    .checked()
+                    .map_err(Error::Http)?
+                    .value
+                    != 0)
+            }
         }
-        self.established = true;
-        self.response.clear();
-        Ok(true)
     }
 }
 
-mod ws_transport;
-pub(crate) use ws_transport::WsClientSession;
-
-struct ConnectionSetup {
-    transport: Transport,
-    needs_decision: bool,
-    proxy_peer: Option<QueuedTarget>,
-    tunnel: Option<ConnectTunnel>,
-    endpoint: Option<Endpoint>,
-    alternate_addresses: VecDeque<[u8; 4]>,
-    setup_progress_ms: u64,
-}
 struct Session {
-    setup: ConnectionSetup,
     id: RequestId,
+    socket: Socket,
     tls: Option<Client>,
     pending: Ciphertext,
-    request: Vec<u8>,
-    sent: usize,
-    response: Response,
-    response_limits: (usize, bool),
-    deadline: Option<u64>,
-    polls: Option<u32>,
-    replayable: bool,
-    response_started: bool,
-    response_paused: bool,
-    retried: bool,
-}
-/// IDs are scoped to this owner and never reused, including after shutdown.
-/// Owns the network so connections cannot be mixed between stacks. Drop destroys
-/// all storage; shutdown is required to obtain terminal events for live requests.
-enum QueuedTarget {
-    Fixed(Endpoint),
-    Dns { server_name: String, dns_server: [u8; 4], port: u16 },
-}
-impl QueuedTarget {
-    fn start(&self, network: &mut Network, now_ms: u64, needs_decision: bool) -> Result<Transport, aluminos_network::Error> {
-        match self {
-            Self::Fixed(endpoint) if needs_decision => Ok(Transport::FixedDestination(*endpoint)),
-            Self::Fixed(endpoint) => network.connect(*endpoint, now_ms).map(Transport::Connected),
-            Self::Dns { server_name, dns_server, port } => network
-                .start_resolve_ipv4(*dns_server, server_name, now_ms)
-                .map(|query| Transport::Resolving { query, port: *port }),
-        }
-    }
+    body: Option<Body>,
+    limit: usize,
+    policy: bool,
 }
 
-struct Queued {
-    session: Session,
-    target: QueuedTarget,
-}
 pub struct Manager {
+    owner: ffi::Handle,
     network: Network,
     tls_cache: aluminos_tls::ClientCache,
     sessions: Vec<Session>,
-    queued: VecDeque<Queued>,
-    next: u64,
-    now: u64,
-    bounded: bool,
 }
 impl Manager {
-    pub(crate) fn network_mut(&mut self) -> &mut Network { &mut self.network }
+    pub(crate) fn network_mut(&mut self) -> &mut Network {
+        &mut self.network
+    }
     pub fn new(network: Network) -> Self {
+        Self::create(network, false)
+    }
+    pub fn new_bounded(network: Network) -> Self {
+        Self::create(network, true)
+    }
+    fn create(network: Network, bounded: bool) -> Self {
         Self {
+            owner: ffi::Handle::new(ffi::http_manager_new(bounded)),
             network,
-            tls_cache: aluminos_tls::ClientCache::default(),
+            tls_cache: Default::default(),
             sessions: Vec::new(),
-            queued: VecDeque::new(),
-            next: 1,
-            now: 0,
-            bounded: false,
         }
     }
-    /// Explicit fixed admission policy for resource-constrained callers/tests.
-    pub fn new_bounded(network: Network) -> Self {
-        let mut manager = Self::new(network);
-        manager.bounded = true;
-        manager
+    fn id(&self) -> usize {
+        self.owner.id()
     }
-    fn transport_capacity(&self) -> usize { if self.bounded { MAX_SESSIONS } else { usize::MAX } }
     pub fn active(&self) -> usize {
-        self.sessions.len() + self.queued.len()
+        ffi::http_manager_info(self.id()).value
     }
     /// Err rejects the request before acceptance (no ID or terminal event).
     /// Ok transfers ownership and guarantees one Finish through poll/cancel/shutdown.
@@ -284,7 +501,17 @@ impl Manager {
         limits: Limits,
         now_ms: u64,
     ) -> Result<RequestId, Error> {
-        self.fixed_inner(route, request, trusted_roots, time, runtime, limits, now_ms, false, false)
+        self.start_inner(
+            Destination::Resolved(route),
+            request,
+            trusted_roots,
+            time,
+            runtime,
+            limits,
+            now_ms,
+            false,
+            false,
+        )
     }
     /// Accept a caller-authenticated fixed Route into the same FIFO as
     /// queued DNS requests. No DNS query is made. TLS configuration/request validation happens
@@ -293,83 +520,27 @@ impl Manager {
     /// Handshake entropy and ticket selection occur only after TCP connects;
     /// activation failures retire the accepted request with one Finish event.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_queued(&mut self, route: Route, request: Request,
-        trusted_roots: Vec<Vec<u8>>, time: &'static dyn TimeSource,
-        runtime: &'static Runtime, limits: Limits, now_ms: u64,
+    pub fn start_queued(
+        &mut self,
+        route: Route,
+        request: Request,
+        trusted_roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now_ms: u64,
     ) -> Result<RequestId, Error> {
-        self.fixed_inner(route, request, trusted_roots, time, runtime, limits, now_ms, true, false)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn fixed_inner(&mut self, route: Route, request: Request,
-        trusted_roots: Vec<Vec<u8>>, time: &'static dyn TimeSource,
-        runtime: &'static Runtime, limits: Limits, now_ms: u64, queue: bool, needs_decision: bool,
-    ) -> Result<RequestId, Error> {
-        let deadline = self.acceptance_with_capacity(limits, now_ms,
-            if queue { MAX_QUEUED_REQUESTS } else { MAX_SESSIONS })?;
-        validate_route(&route)?;
-        let head = request.method == b"HEAD";
-        let replayable = head || request.method == b"GET";
-        let bytes = session_request(
-            &request.method,
-            &request.path,
-            &route.authority,
-            &request.headers,
-            &request.body,
-        )
-        .map_err(Error::Http)?;
-        let tls = self.tls_cache.prepare(
-            aluminos_tls::Config {
-                trusted_roots,
-                server_name: route.server_name,
-                time,
-            },
+        self.start_inner(
+            Destination::Resolved(route),
+            request,
+            trusted_roots,
+            time,
             runtime,
+            limits,
+            now_ms,
+            true,
+            false,
         )
-        .map_err(Error::Tls)?;
-        if queue && (route.endpoint.port == 0 || route.endpoint.address[0] == 0
-            || route.endpoint.address[0] == 127 || route.endpoint.address[0] >= 224) {
-            return Err(Error::Network(aluminos_network::Error::InvalidEndpoint));
-        }
-        if queue && now_ms > i64::MAX as u64 / 2000 {
-            return Err(Error::Network(aluminos_network::Error::InvalidTime));
-        }
-        let mut wait = queue && (self.sessions.len() == self.transport_capacity() || !self.queued.is_empty());
-        let transport = if wait { Transport::Unbound } else {
-            match QueuedTarget::Fixed(route.endpoint).start(&mut self.network, now_ms, needs_decision) {
-                Ok(transport) => transport,
-                Err(aluminos_network::Error::WouldBlock) if queue => { wait = true; Transport::Unbound }
-                Err(error) => return Err(Error::Network(error)),
-            }
-        };
-        self.now = now_ms;
-        let id = RequestId(self.next);
-        self.next += 1;
-        let session = Session {
-            setup: ConnectionSetup {
-                transport,
-                needs_decision, proxy_peer: None,
-                tunnel: None,
-                endpoint: Some(route.endpoint),
-                alternate_addresses: VecDeque::new(),
-                setup_progress_ms: now_ms,
-            },
-            id,
-            tls: Some(tls),
-            pending: Ciphertext::new(),
-            request: bytes,
-            sent: 0,
-            response: Response::new(limits.max_body, head),
-            response_limits: (limits.max_body, head),
-            deadline,
-            polls: (limits.max_polls != 0).then_some(limits.max_polls),
-            replayable,
-            response_started: false,
-            response_paused: false,
-            retried: false,
-        };
-        if wait { self.queued.push_back(Queued { session, target: QueuedTarget::Fixed(route.endpoint) }); }
-        else { self.sessions.push(session); }
-        Ok(id)
     }
     /// Resolve an authorized DNS hostname asynchronously through the same Network
     /// owner, then connect using that address. DNS never changes the TLS identity
@@ -390,18 +561,21 @@ impl Manager {
         limits: Limits,
         now_ms: u64,
     ) -> Result<RequestId, Error> {
-        self.resolving_inner(
-            server_name,
-            authority,
-            port,
-            dns_server,
+        self.start_inner(
+            Destination::Resolve {
+                server_name,
+                authority,
+                port,
+                dns_server,
+            },
             request,
             trusted_roots,
             time,
             runtime,
             limits,
             now_ms,
-            false, None, false, true,
+            false,
+            false,
         )
     }
     /// Accept an owned DNS request into a bounded FIFO when transport slots are
@@ -421,104 +595,92 @@ impl Manager {
         limits: Limits,
         now_ms: u64,
     ) -> Result<RequestId, Error> {
-        self.resolving_inner(
-            server_name,
-            authority,
-            port,
-            dns_server,
+        self.start_inner(
+            Destination::Resolve {
+                server_name,
+                authority,
+                port,
+                dns_server,
+            },
             request,
             trusted_roots,
             time,
             runtime,
             limits,
             now_ms,
-            true, None, false, true,
+            true,
+            false,
         )
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn start_destination(&mut self, destination: crate::worker::Destination, request: Request,
-        roots: Vec<Vec<u8>>, time: &'static dyn TimeSource, runtime: &'static Runtime,
-        limits: Limits, now_ms: u64) -> Result<RequestId, Error> {
-        self.start_destination_with_policy(destination, request, roots, time, runtime, limits, now_ms, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_destination_with_policy(&mut self, destination: crate::worker::Destination, request: Request,
-        roots: Vec<Vec<u8>>, time: &'static dyn TimeSource, runtime: &'static Runtime,
-        limits: Limits, now_ms: u64, needs_decision: bool) -> Result<RequestId, Error> {
-        use crate::worker::Destination;
-        match destination {
-            Destination::Resolved(route) => self.fixed_inner(route, request, roots, time, runtime, limits, now_ms, true, needs_decision),
-            Destination::Resolve { server_name, authority, port, dns_server } => self.resolving_inner(
-                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, None, needs_decision, true),
-            Destination::ResolvePlain { server_name, authority, port, dns_server } => self.resolving_inner(
-                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, None, needs_decision, false),
-            Destination::HttpProxy { server_name, authority, port, proxy_host, proxy_port, dns_server } => self.resolving_inner(
-                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, Some((proxy_host, proxy_port)), needs_decision, true),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn resolving_inner(
+    pub fn start_destination(
         &mut self,
-        server_name: String,
-        authority: Vec<u8>,
-        port: u16,
-        dns_server: [u8; 4],
+        destination: crate::worker::Destination,
         request: Request,
-        trusted_roots: Vec<Vec<u8>>,
+        roots: Vec<Vec<u8>>,
         time: &'static dyn TimeSource,
         runtime: &'static Runtime,
         limits: Limits,
         now_ms: u64,
-        queue: bool,
-        proxy: Option<(String, u16)>,
-        needs_decision: bool,
-        use_tls: bool,
     ) -> Result<RequestId, Error> {
-        let deadline = self.acceptance_with_capacity(
+        self.start_destination_with_policy(
+            destination,
+            request,
+            roots,
+            time,
+            runtime,
             limits,
             now_ms,
-            if queue {
-                MAX_QUEUED_REQUESTS
-            } else {
-                MAX_SESSIONS
-            },
-        )?;
-        if port == 0 {
-            return Err(Error::InvalidRoute);
-        }
-        if now_ms > i64::MAX as u64 / 2000 {
-            return Err(Error::Network(aluminos_network::Error::InvalidTime));
-        }
-        // Reuse the established authority/name validation; no endpoint is used
-        // until DNS completes. start(Route,...) retains its reviewed port mapping.
-        let route = Route {
-            server_name,
-            authority,
-            endpoint: Endpoint {
-                address: dns_server,
-                port,
-            },
-        };
-        validate_route(&route)?;
-        let head = request.method == b"HEAD";
-        let replayable = head || request.method == b"GET";
-        let bytes = session_request(
-            &request.method,
-            &request.path,
-            &route.authority,
-            &request.headers,
-            &request.body,
+            false,
         )
-        .map_err(Error::Http)?;
-        let tls = if use_tls {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_destination_with_policy(
+        &mut self,
+        destination: crate::worker::Destination,
+        request: Request,
+        roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now_ms: u64,
+        needs_decision: bool,
+    ) -> Result<RequestId, Error> {
+        self.start_inner(
+            destination,
+            request,
+            roots,
+            time,
+            runtime,
+            limits,
+            now_ms,
+            true,
+            needs_decision,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        &mut self,
+        destination: Destination,
+        request: Request,
+        roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now: u64,
+        queue: bool,
+        policy: bool,
+    ) -> Result<RequestId, Error> {
+        self.sessions.try_reserve(1).map_err(|_| Error::Capacity)?;
+        let target = Target::from(destination);
+        let tls = if target.secure {
             Some(
                 self.tls_cache
                     .prepare(
                         aluminos_tls::Config {
-                            trusted_roots,
-                            server_name: route.server_name.clone(),
+                            server_name: target.name.clone(),
+                            trusted_roots: roots,
                             time,
                         },
                         runtime,
@@ -528,188 +690,80 @@ impl Manager {
         } else {
             None
         };
-        // Validate DNS inputs even when no Network slot is available. Matches
-        // Network::start_resolve_ipv4 admission, without allocating a socket.
-        let origin = route.server_name.clone();
-        let origin_port = port;
-        let (peer, port, tunnel) = if let Some((peer, proxy_port)) = proxy {
-            if proxy_port == 0 { return Err(Error::InvalidRoute); }
-            let target = alloc::format!("{}:{}", route.server_name, port);
-            (peer, proxy_port, Some(ConnectTunnel::new(&target)))
-        } else {
-            (route.server_name, port, None)
-        };
-        let host = peer
-            .strip_suffix('.')
-            .unwrap_or(&peer);
-        let fixed_endpoint = if (tunnel.is_some() || needs_decision || !use_tls) && host.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
-            let address = host.parse::<core::net::Ipv4Addr>().map_err(|_| Error::InvalidRoute)?;
-            Some(Endpoint { address: address.octets(), port })
-        } else {
-            None
-        };
-        if fixed_endpoint.is_none() && (dns_server[0] == 0
-            || dns_server[0] == 127
-            || dns_server[0] >= 224
-            || dns_server == [255; 4])
-        {
-            return Err(Error::Network(aluminos_network::Error::InvalidEndpoint));
-        }
-        if host.is_empty()
-            || host.len() > 253
-            || !host.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && label.as_bytes()[0].is_ascii_alphanumeric()
-                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
-            return Err(Error::Network(aluminos_network::Error::InvalidName));
-        }
-        let target = match fixed_endpoint {
-            Some(endpoint) => QueuedTarget::Fixed(endpoint),
-            None => QueuedTarget::Dns { server_name: peer, dns_server, port },
-        };
-        let (target, proxy_peer) = if needs_decision && tunnel.is_some() {
-            let origin_target = match origin.parse::<core::net::Ipv4Addr>() {
-                Ok(ip) => QueuedTarget::Fixed(Endpoint { address: ip.octets(), port: origin_port }),
-                Err(_) => QueuedTarget::Dns { server_name: origin, dns_server, port: origin_port },
-            };
-            (origin_target, Some(target))
-        } else {
-            (target, None)
-        };
-        let mut wait = queue && (self.sessions.len() == self.transport_capacity() || !self.queued.is_empty());
-        let transport = if wait {
-            Transport::Unbound
-        } else {
-            match target.start(&mut self.network, now_ms, needs_decision) {
-                Ok(transport) => transport,
-                Err(aluminos_network::Error::WouldBlock) if queue => {
-                    wait = true;
-                    Transport::Unbound
-                }
-                Err(error) => return Err(Error::Network(error)),
-            }
-        };
-        self.now = now_ms;
-        let id = RequestId(self.next);
-        self.next += 1;
-        let session = Session {
-            setup: ConnectionSetup {
-                transport,
-                needs_decision, proxy_peer,
-                tunnel,
-                endpoint: fixed_endpoint,
-                alternate_addresses: VecDeque::new(),
-                setup_progress_ms: now_ms,
-            },
+        let owner = self.id();
+        let r = target.admit(owner, &request, limits, now, queue, policy)?;
+        let id = RequestId::from_raw(r.value);
+        let mut session = Session {
             id,
+            socket: Socket::new(target),
             tls,
             pending: Ciphertext::new(),
-            request: bytes,
-            sent: 0,
-            response: Response::new(limits.max_body, head),
-            response_limits: (limits.max_body, head),
-            deadline,
-            polls: (limits.max_polls != 0).then_some(limits.max_polls),
-            replayable,
-            response_started: false,
-            response_paused: false,
-            retried: false,
+            body: None,
+            limit: limits.max_body,
+            policy,
         };
-        if wait {
-            self.queued.push_back(Queued {
-                session,
-                target,
-            });
+        let initial = if r.kind == WAIT {
+            ffi::http_manager_promote(owner, true, 0)
         } else {
-            self.sessions.push(session);
+            r
+        };
+        if initial.value == r.value {
+            let result = session
+                .socket
+                .start(&mut self.network, initial, policy, now);
+            if r.kind == WAIT {
+                ffi::http_manager_promote(owner, false, start_code(&result));
+            }
+            if let Err(e) = result
+                && !(r.kind == WAIT && e == NetError::WouldBlock)
+            {
+                if r.kind != WAIT {
+                    ffi::http_manager_finish(owner, r.value, 9);
+                }
+                ffi::http_manager_take(owner);
+                return Err(Error::Network(e));
+            }
         }
+        self.sessions.push(session);
         Ok(id)
     }
-    fn acceptance_with_capacity(
-        &mut self,
-        limits: Limits,
-        now_ms: u64,
-        capacity: usize,
-    ) -> Result<Option<u64>, Error> {
-        if self.bounded && self.active() >= capacity {
-            return Err(Error::Capacity);
-        }
-        if self.next == u64::MAX {
-            return Err(Error::Exhausted);
-        }
-        if now_ms < self.now {
-            return Err(Error::InvalidTime);
-        }
-        if (limits.timeout_ms == 0) != (limits.max_polls == 0) {
-            return Err(Error::InvalidLimits);
-        }
-        let deadline = if limits.timeout_ms == 0 { None } else {
-            Some(now_ms.checked_add(u64::from(limits.timeout_ms)).ok_or(Error::InvalidTime)?)
-        };
-        // Reserve before accepting an ID or acquiring transport ownership. Also
-        // reserve space for every queued session's eventual promotion.
-        self.sessions.try_reserve(self.queued.len().checked_add(1).ok_or(Error::Capacity)?)
-            .map_err(|_| Error::Capacity)?;
-        self.queued.try_reserve(1).map_err(|_| Error::Capacity)?;
-        Ok(deadline)
-    }
-    /// Suspend response/TLS reads while preserving TCP maintenance and queued
-    /// ciphertext writes. The bounded TCP receive window backpressures the peer;
-    /// no decoded body is accumulated by polling a paused session. Existing
-    /// finite deadlines still apply. Returns false after terminal retirement.
+
     pub fn set_response_paused(&mut self, id: RequestId, paused: bool) -> bool {
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
-            session.response_paused = paused;
-            return true;
-        }
-        if let Some(queued) = self.queued.iter_mut().find(|q| q.session.id == id) {
-            queued.session.response_paused = paused;
-            return true;
-        }
-        false
+        ffi::http_manager_update(self.id(), id.raw(), if paused { 1 } else { 2 }, 0).value != 0
     }
     pub fn allow_destination(&mut self, id: RequestId) -> bool {
-        let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return false; };
-        if !matches!(session.setup.transport, Transport::AwaitingDecision) { return false; }
-        session.setup.needs_decision = false;
-        session.setup.transport = Transport::Approved;
-        true
+        ffi::http_manager_update(self.id(), id.raw(), 3, 0).value != 0
     }
-
-    /// Isolate a newly admitted request from cached TLS tickets before polling.
-    /// Used by owners whose ABI does not yet convey a network partition key.
     pub fn disable_session_resumption(&mut self, id: RequestId) -> bool {
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
-            return session
+        ffi::http_manager_update(self.id(), id.raw(), 10, 0).value != 0
+            && self
+                .session(id.raw())
                 .tls
                 .as_mut()
-                .map_or(true, |tls| tls.disable_resumption_before_handshake());
-        }
-        if let Some(queued) = self.queued.iter_mut().find(|q| q.session.id == id) {
-            return queued
-                .session
-                .tls
-                .as_mut()
-                .map_or(true, |tls| tls.disable_resumption_before_handshake());
-        }
-        false
+                .is_none_or(Client::disable_resumption_before_handshake)
+    }
+    fn index(&self, key: usize) -> usize {
+        self.sessions
+            .iter()
+            .position(|s| s.id.raw() == key)
+            .expect("manager owns socket")
+    }
+    fn session(&mut self, key: usize) -> &mut Session {
+        let i = self.index(key);
+        &mut self.sessions[i]
+    }
+    fn release(&mut self, key: usize, result: Result<(), Error>) -> Event {
+        let i = self.index(key);
+        let mut s = self.sessions.swap_remove(i);
+        s.socket.release(&mut self.network);
+        Event::Finish { id: s.id, result }
     }
     pub fn cancel(&mut self, id: RequestId) -> Option<Event> {
-        if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
-            return Some(self.finish(index, Err(Error::Cancelled)));
+        if ffi::http_manager_finish(self.id(), id.raw(), 7).value == 0 {
+            return None;
         }
-        let index = self.queued.iter().position(|q| q.session.id == id)?;
-        self.queued.remove(index);
-        Some(Event::Finish {
-            id,
-            result: Err(Error::Cancelled),
-        })
+        let r = ffi::http_manager_take(self.id());
+        Some(self.release(r.value, Err(Error::Cancelled)))
     }
     pub fn shutdown(&mut self) -> Vec<Event> {
         self.tls_cache.clear();
@@ -717,416 +771,898 @@ impl Manager {
     }
     pub(crate) fn fail_all(&mut self, error: Error) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Some(q) = self.queued.pop_front() {
-            events.push(Event::Finish {
-                id: q.session.id,
-                result: Err(error.clone()),
-            });
-        }
-        while !self.sessions.is_empty() {
-            events.push(self.finish(0, Err(error.clone())));
+        ffi::http_manager_shutdown(self.id(), error.code());
+        loop {
+            let r = ffi::http_manager_take(self.id());
+            if r.kind == 0 {
+                break;
+            }
+            if r.kind == 1 {
+                events.push(self.release(r.value, Err(error.clone())));
+            }
         }
         events
     }
-    fn finish(&mut self, index: usize, result: Result<(), Error>) -> Event {
-        let session = self.sessions.remove(index);
-        let id = session.id;
-        // Drop the one privately owned DNS query or TCP connection, including
-        // retained buffers. Frames already handed to a NIC cannot be recalled.
-        let released = match session.setup.transport {
-            Transport::Resolving { query, .. } => self.network.cancel_resolve(query),
-            Transport::Connected(connection) => self.network.release(connection),
-            Transport::Unbound | Transport::FixedDestination(_) | Transport::AwaitingDecision | Transport::Approved => Ok(()),
-        };
-        debug_assert!(released.is_ok());
-        drop(session);
-        Event::Finish { id, result }
-    }
-    /// Scheduling hint without consuming request polls or driving TLS. Local
-    /// ciphertext must be writable, not merely retained behind TCP backpressure.
+
     pub fn poll_at(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
-        if now_ms < self.now { return Err(Error::InvalidTime); }
-        if !self.queued.is_empty() && self.sessions.len() < self.transport_capacity() {
-            return Ok(Some(now_ms));
+        let owner = self.id();
+        let mut masks = Vec::new();
+        loop {
+            let r = ffi::http_manager_active(owner, masks.len());
+            if r.value == 0 {
+                break;
+            }
+            let session = &self.sessions[self.index(r.value)];
+            masks.push(session.readiness(&self.network, owner));
         }
-        for session in &self.sessions {
-            if matches!(session.setup.transport, Transport::FixedDestination(_) | Transport::Approved) { return Ok(Some(now_ms)); }
-            if !session.response_paused
-                && let (Transport::Connected(connection), Some(tunnel)) = (session.setup.transport, &session.setup.tunnel)
-                && !tunnel.sent && self.network.write_ready(connection, tunnel.request.len()).unwrap_or(true)
-            {
-                return Ok(Some(now_ms));
-            }
-            if !session.response_paused && session.response.needs_drain() { return Ok(Some(now_ms)); }
-            if let Transport::Connected(connection) = session.setup.transport
-                && session.tls.is_none()
-                && session.sent < session.request.len()
-                && session.pending.chunks.is_empty()
-                && self.network.state(connection) == Ok(TcpState::Connected)
-            {
-                return Ok(Some(now_ms));
-            }
-            if let Transport::Connected(connection) = session.setup.transport
-                && !session.response_paused && session.pending.chunks.is_empty()
-                && self.network.read_ready(connection).unwrap_or(true)
-            {
-                return Ok(Some(now_ms));
-            }
-            if let (Transport::Connected(connection), Some(bytes)) =
-                (session.setup.transport, session.pending.chunks.front()) {
-                // A stale handle requires normal step/error retirement; the
-                // hint itself never changes the request's terminal outcome.
-                if self.network.write_ready(connection, bytes.len()).unwrap_or(true) {
-                    return Ok(Some(now_ms));
-                }
-            }
-        }
-        let network_wake = self.network.poll_at(now_ms).map_err(Error::Network)?;
-        let setup_wake = self.sessions.iter().filter_map(Session::alternate_deadline).min();
-        Ok(network_wake.into_iter().chain(setup_wake).min().map(|wake| wake.max(now_ms)))
-    }
-    /// One bounded NetworkDevice pass, then at most one send/receive/TLS advance
-    /// and one application record per session. Returned events retain no borrows.
-    /// Time is real caller monotonic milliseconds. Explicit finite policies may
-    /// bound a stalled clock; unbounded browser requests never expire by poll count.
-    pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Vec<Event> {
-        match self.poll_checked(device, now_ms) {
-            Ok(events) => events,
-            Err(error) => self.fail_all(error),
-        }
-    }
-    pub(crate) fn poll_checked(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Result<Vec<Event>, Error> {
-        if now_ms < self.now {
+        let hint = ffi::http_manager_wake(owner, now_ms as usize, usize::MAX, &masks);
+        if hint.error != 0 {
             return Err(Error::InvalidTime);
         }
-        self.now = now_ms;
-        if let Err(e) = self.network.poll(device, now_ms) {
-            return Err(Error::Network(e));
+        if hint.value == now_ms as usize {
+            return Ok(Some(now_ms));
+        }
+        let net = self.network.poll_at(now_ms).map_err(Error::Network)?;
+        let when = ffi::http_manager_wake(
+            owner,
+            now_ms as usize,
+            net.unwrap_or(u64::MAX) as usize,
+            &masks,
+        )
+        .value;
+        Ok((when != usize::MAX).then_some(when as u64))
+    }
+
+    pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Vec<Event> {
+        self.poll_checked(device, now_ms)
+            .unwrap_or_else(|e| self.fail_all(e))
+    }
+
+    pub(crate) fn poll_checked(
+        &mut self,
+        device: &mut impl NetworkDevice,
+        now: u64,
+    ) -> Result<Vec<Event>, Error> {
+        let owner = self.id();
+        if ffi::http_manager_wake(owner, now as usize, usize::MAX, &[]).error != 0 {
+            return Err(Error::InvalidTime);
+        }
+        self.network.poll(device, now).map_err(Error::Network)?;
+        if ffi::http_manager_tick(owner, now as usize, 0).error != 0 {
+            return Err(Error::Capacity);
         }
         let mut events = Vec::new();
-        // Waiting consumes exactly the same initial budget as an active session.
+        self.notices(now, Some(Error::Timeout), &mut events)?;
+        let aged = events.len();
         let mut i = 0;
-        while i < self.queued.len() {
-            let s = &mut self.queued[i].session;
-            if s.deadline.is_some_and(|deadline| now_ms >= deadline) || s.polls == Some(0) {
-                let q = self.queued.remove(i).unwrap();
-                events.push(Event::Finish {
-                    id: q.session.id,
-                    result: Err(Error::Timeout),
-                });
-            } else {
-                if let Some(polls) = &mut s.polls { *polls -= 1; }
+        loop {
+            let r = ffi::http_manager_active(owner, i);
+            if r.value == 0 {
+                break;
+            }
+            let index = self.index(r.value);
+            let session = &mut self.sessions[index];
+            if events[..aged]
+                .iter()
+                .any(|e| matches!(e,Event::Retrying{id,..} if *id==session.id))
+            {
+                i += 1;
+                continue;
+            }
+            let error = match session.step(&mut self.network, owner, r, now) {
+                Ok(batch) => {
+                    events.extend(batch);
+                    if !session.body.as_ref().is_some_and(Body::complete) {
+                        i += 1;
+                        continue;
+                    }
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            let finish =
+                ffi::http_manager_finish(owner, r.value, error.as_ref().map_or(0, Error::code));
+            if finish.error != 0 {
+                return Err(Error::Capacity);
+            }
+            self.notices(now, error, &mut events)?;
+            if ffi::http_manager_active(owner, i).value == r.value {
                 i += 1;
             }
         }
-        let mut i = 0;
-        while i < self.sessions.len() {
-            let s = &mut self.sessions[i];
-            let expired = s.deadline.is_some_and(|deadline| now_ms >= deadline) || s.polls == Some(0);
-            let try_alternate = !expired && s.alternate_deadline().is_some_and(|deadline| now_ms >= deadline);
-            let result = if expired || try_alternate {
-                Err(Error::Timeout)
-            } else {
-                if let Some(polls) = &mut s.polls { *polls -= 1; }
-                s.step(&mut self.network, now_ms)
-            };
-            match result {
-                Err(e) if try_alternate || self.sessions[i].can_retry(&e) => {
-                    let s = &mut self.sessions[i];
-                    events.push(Event::Retrying { id: s.id, error: e });
-                    match s.retry(&mut self.network, now_ms) {
-                        Ok(()) => i += 1,
-                        Err(e) => events.push(self.finish(i, Err(e))),
-                    }
-                }
-                Err(e) => events.push(self.finish(i, Err(e))),
-                Ok(batch) => {
-                    let done = self.sessions[i].response.complete();
-                    events.extend(batch);
-                    if done {
-                        events.push(self.finish(i, Ok(())));
-                    } else {
-                        i += 1;
-                    }
-                }
+        loop {
+            let r = ffi::http_manager_promote(owner, true, 0);
+            if r.value == 0 {
+                break;
+            }
+            let index = self.index(r.value);
+            let session = &mut self.sessions[index];
+            let result = session
+                .socket
+                .start(&mut self.network, r, session.policy, now);
+            let code = start_code(&result);
+            let promoted = ffi::http_manager_promote(owner, false, code);
+            if promoted.error != 0 {
+                return Err(Error::Capacity);
+            }
+            if code == WOULD_BLOCK {
+                break;
+            }
+            if let Err(e) = result {
+                self.notices(now, Some(Error::Network(e)), &mut events)?;
             }
         }
-        while self.sessions.len() < self.transport_capacity() {
-            let Some(mut q) = self.queued.pop_front() else {
-                break;
-            };
-            let promoted = q.target.start(&mut self.network, now_ms, q.session.setup.needs_decision);
-            match promoted {
-                Ok(transport) => {
-                    q.session.setup.transport = transport;
-                    self.sessions.push(q.session);
+        Ok(events)
+    }
+
+    fn notices(
+        &mut self,
+        now: u64,
+        error: Option<Error>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Error> {
+        let mut failures = Vec::new();
+        loop {
+            let r = ffi::http_manager_take(self.id());
+            match r.kind {
+                0 => break,
+                1 => events.push(self.release(r.value, error.clone().map_or(Ok(()), Err))),
+                2 => {
+                    let index = self.index(r.value);
+                    let s = &mut self.sessions[index];
+                    events.push(Event::Retrying {
+                        id: s.id,
+                        error: error.clone().expect("retry cause"),
+                    });
+                    if let Err(e) = s.retry(&mut self.network, r, now) {
+                        failures.push((r.value, e));
+                    }
                 }
-                Err(aluminos_network::Error::WouldBlock) => { self.queued.push_front(q); break; }
-                Err(e) => events.push(Event::Finish {
-                    id: q.session.id,
-                    result: Err(Error::Network(e)),
-                }),
+                _ => return Err(Error::Capacity),
+            }
+        }
+        for (key, e) in failures {
+            ffi::http_manager_finish(self.id(), key, 9);
+            let r = ffi::http_manager_take(self.id());
+            events.push(self.release(r.value, Err(e)));
+        }
+        Ok(())
+    }
+}
+fn start_code(result: &Result<(), NetError>) -> u32 {
+    match result {
+        Ok(()) => 0,
+        Err(NetError::WouldBlock) => WOULD_BLOCK,
+        Err(_) => 9,
+    }
+}
+
+impl Error {
+    fn code(&self) -> u32 {
+        match self {
+            Self::Capacity => 1,
+            Self::Exhausted => 2,
+            Self::InvalidRoute => 3,
+            Self::InvalidLimits => 4,
+            Self::InvalidTime => 5,
+            Self::Timeout => 6,
+            Self::Cancelled => 7,
+            Self::Network(NetError::Closed) => 12,
+            Self::Tls(aluminos_tls::Error::Closed) => 13,
+            Self::Http(crate::Error::Incomplete) => 14,
+            Self::Http(_) => 8,
+            Self::Network(_) => 9,
+            Self::Tls(_) => 10,
+        }
+    }
+}
+
+/// Compressed bytes stay owned until the decoder has consumed the event.
+/// The stream supplies the next event index, input offset and output credit.
+struct Body {
+    stream: ffi::Handle,
+    decoder: Option<crate::gzip::Decoder>,
+    cursor: usize,
+    offset: usize,
+    compressed: Option<Vec<u8>>,
+}
+impl Body {
+    fn new(owner: usize, key: usize, limit: usize) -> Result<Self, Error> {
+        let r = ffi::http_manager_stream(owner, key, limit);
+        if r.error != 0 {
+            return Err(Error::Capacity);
+        }
+        Ok(Self {
+            stream: ffi::Handle::new(r),
+            decoder: None,
+            cursor: 0,
+            offset: 0,
+            compressed: None,
+        })
+    }
+    fn info(&self) -> ffi::Reply {
+        ffi::http_stream_info(self.stream.id())
+    }
+    fn complete(&self) -> bool {
+        self.info().kind & 17 == 1
+    }
+    fn needs_drain(&self) -> bool {
+        self.info().kind & 16 != 0
+    }
+    fn feed(
+        &mut self,
+        owner: usize,
+        id: RequestId,
+        input: &[u8],
+        now: u64,
+        status: u32,
+        terminal: Option<aluminos_tls::Error>,
+    ) -> Result<Vec<Event>, Error> {
+        let r = ffi::http_manager_feed(
+            owner,
+            id.raw(),
+            self.stream.id(),
+            input,
+            status,
+            now as usize,
+        );
+        if r.error == 8 {
+            return Err(Error::Tls(terminal.expect("TLS failure")));
+        }
+        r.checked().map_err(Error::Http)?;
+        let mut events = if r.kind & 16 != 0 {
+            self.cursor = 0;
+            self.offset = 0;
+            self.drain(id)?
+        } else {
+            deliver(id, crate::events(self.stream.id(), r).map_err(Error::Http)?)
+        };
+        if r.kind & 8 != 0 {
+            events.push(Event::TlsFailure {
+                id,
+                error: terminal.expect("TLS diagnostic"),
+            });
+        }
+        Ok(events)
+    }
+    fn drain(&mut self, id: RequestId) -> Result<Vec<Event>, Error> {
+        let stream = self.stream.id();
+        let mut events = Vec::new();
+        loop {
+            if self.compressed.is_none() {
+                match crate::event(stream, self.cursor).map_err(Error::Http)? {
+                    crate::Event::Headers { status, headers } => {
+                        self.decoder = Some(crate::gzip::Decoder::try_new().map_err(Error::Http)?);
+                        events.push(Event::Headers {
+                            id,
+                            status,
+                            headers,
+                        });
+                    }
+                    crate::Event::Body(bytes) => self.compressed = Some(bytes),
+                    crate::Event::Complete => self
+                        .decoder
+                        .as_ref()
+                        .unwrap()
+                        .finish()
+                        .map_err(Error::Http)?,
+                }
+            }
+            let (used, written, capacity) = if let Some(bytes) = &self.compressed {
+                let mut out = ffi::buffer(aluminos_tls::MAX_PLAINTEXT).map_err(Error::Http)?;
+                let capacity = out.len();
+                let (used, written) = self
+                    .decoder
+                    .as_mut()
+                    .unwrap()
+                    .read(&bytes[self.offset..], &mut out)
+                    .map_err(Error::Http)?;
+                if written != 0 {
+                    out.truncate(written);
+                    events.push(Event::Body { id, bytes: out });
+                }
+                (used, written, capacity)
+            } else {
+                (0, 0, 0)
+            };
+            let r = ffi::http_stream_drain(stream, used, written, capacity, true)
+                .checked()
+                .map_err(Error::Http)?;
+            if r.value != self.cursor {
+                self.compressed = None;
+            }
+            self.cursor = r.value;
+            self.offset = r.detail;
+            if r.kind == 0 || written != 0 {
+                break;
             }
         }
         Ok(events)
     }
 }
-fn validate_route(route: &Route) -> Result<(), Error> {
-    let authority = core::str::from_utf8(&route.authority).map_err(|_| Error::InvalidRoute)?;
-    let host = if let Some((host, port)) = authority.split_once(':') {
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().ok().is_none_or(|p| p == 0)
-        {
-            return Err(Error::InvalidRoute);
-        }
-        host
-    } else {
-        authority
-    };
-    if host.is_empty() || !host.eq_ignore_ascii_case(&route.server_name) {
-        return Err(Error::InvalidRoute);
-    }
-    Ok(())
+fn deliver(id: RequestId, events: Vec<crate::Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter_map(|e| match e {
+            crate::Event::Headers { status, headers } => Some(Event::Headers {
+                id,
+                status,
+                headers,
+            }),
+            crate::Event::Body(bytes) => Some(Event::Body { id, bytes }),
+            crate::Event::Complete => None,
+        })
+        .collect()
 }
-fn session_request(method: &[u8], path: &[u8], authority: &[u8], headers: &[Header], body: &[u8]) -> Result<Vec<u8>, crate::Error> {
-    let ranged = headers.iter().any(|h| h.name.eq_ignore_ascii_case(b"range"));
-    crate::request_with_encoding(method, path, authority, headers, body, if ranged { b"identity" } else { b"gzip" })
-}
-
 impl Session {
-    fn deliver(&self, batch: Vec<crate::Event>) -> Vec<Event> {
-        let mut events = Vec::new();
-        for event in batch {
-            match event {
-                crate::Event::Headers { status, headers } => events.push(Event::Headers {
-                    id: self.id,
-                    status,
-                    headers,
-                }),
-                crate::Event::Body(bytes) => events.push(Event::Body { id: self.id, bytes }),
-                crate::Event::Complete => (),
-            }
-        }
-        events
-    }
-    fn alternate_deadline(&self) -> Option<u64> {
-        (matches!(self.setup.transport, Transport::Connected(_))
-            && !self.setup.alternate_addresses.is_empty()
-            && self
-                .tls
-                .as_ref()
-                .is_some_and(|tls| tls.state() == TlsState::Handshaking))
-            .then(|| self.setup.setup_progress_ms.saturating_add(ALTERNATE_ADDRESS_DELAY_MS))
-    }
-    fn can_retry(&self, error: &Error) -> bool {
-        // No authenticated response byte may be discarded or replayed. Before
-        // any application write, all methods are safe; after that only GET/HEAD.
-        (!self.retried || !self.setup.alternate_addresses.is_empty()) && !self.response_started && self.setup.endpoint.is_some()
-            && matches!(self.setup.transport, Transport::Connected(_))
-            && (self.sent == 0 || self.replayable)
-            && matches!(error, Error::Network(aluminos_network::Error::Closed)
-                | Error::Tls(aluminos_tls::Error::Closed) | Error::Http(crate::Error::Incomplete))
-    }
-    fn retry(&mut self, network: &mut Network, now_ms: u64) -> Result<(), Error> {
-        self.retried = true;
-        self.setup.setup_progress_ms = now_ms;
-        let Transport::Connected(old) = self.setup.transport else { unreachable!() };
-        network.release(old).map_err(Error::Network)?;
-        self.setup.transport = Transport::Unbound;
+    fn retry(&mut self, net: &mut Network, r: ffi::Reply, now: u64) -> Result<(), Error> {
+        self.socket.release(net);
+        self.socket.tunnel_sent = false;
         self.pending = Ciphertext::new();
-        if let Some(tunnel) = &mut self.setup.tunnel {
-            tunnel.sent = false;
-            tunnel.established = false;
-            tunnel.response.clear();
-        }
+        self.body = None;
         if let Some(tls) = &mut self.tls {
             *tls = tls.fresh_connection().map_err(Error::Tls)?;
         }
-        self.response = Response::new(self.response_limits.0, self.response_limits.1);
-        self.sent = 0;
-        let mut endpoint = self.setup.endpoint.unwrap();
-        if let Some(address) = self.setup.alternate_addresses.pop_front() { endpoint.address = address; }
-        self.setup.endpoint = Some(endpoint);
-        self.setup.transport = Transport::Connected(network.connect(endpoint, now_ms)
-            .map_err(Error::Network)?);
-        // Deliberately retain deadline, remaining polls, request bytes and ID.
-        Ok(())
+        self.socket
+            .start(
+                net,
+                ffi::Reply {
+                    kind: CONNECTED,
+                    ..r
+                },
+                false,
+                now,
+            )
+            .map_err(Error::Network)
     }
-    fn step(&mut self, network: &mut Network, now_ms: u64) -> Result<Vec<Event>, Error> {
-        let connection = match self.setup.advance(network, now_ms)? {
-            SetupProgress::Pending => return Ok(Vec::new()),
-            SetupProgress::Decision(answer) => return Ok(alloc::vec![Event::Destination { id: self.id, answer }]),
-            SetupProgress::Connected(connection) => connection,
+    fn readiness(&self, net: &Network, owner: usize) -> u32 {
+        let Some(c) = self.socket.connection else {
+            return 0;
         };
-        if self.response.needs_drain() {
-            if self.response_paused { return Ok(Vec::new()); }
-            let batch = self.response.drain().map_err(Error::Http)?;
-            return Ok(self.deliver(batch));
+        let mut mask = 0;
+        if self.body.as_ref().is_some_and(Body::needs_drain) {
+            mask |= 2;
         }
-        self.pending.send_one(network, connection)?;
-        let tcp = network.state(connection).map_err(Error::Network)?;
-        if matches!(tcp, TcpState::Closed | TcpState::Failed) {
-            return Err(Error::Network(aluminos_network::Error::Closed));
-        }
-        if tcp == TcpState::Connecting || !self.pending.chunks.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.response_paused { return Ok(Vec::new()); }
-        if let Some(tunnel) = &mut self.setup.tunnel && !tunnel.advance(network, connection)? { return Ok(Vec::new()); }
-        if self.tls.is_none() {
-            if self.sent < self.request.len() {
-                let end = self
-                    .request
-                    .len()
-                    .min(self.sent + aluminos_network::BUFFER_BYTES);
-                let chunk = crate::copy(&self.request[self.sent..end]).map_err(Error::Http)?;
-                self.pending.append(chunk)?;
-                self.sent = end;
-                self.pending.send_one(network, connection)?;
-                return Ok(Vec::new());
+        if let Some(bytes) = self.pending.chunks.front() {
+            if net.write_ready(c, bytes.len()).unwrap_or(true) {
+                mask |= 16;
             }
-            let bytes = match network.receive_up_to(connection, 16384).map_err(Error::Network)? {
-                Received::Bytes(bytes) => bytes,
-                Received::Pending => Vec::new(),
-                Received::End => {
-                    self.response.eof().map_err(Error::Http)?;
-                    return Ok(Vec::new());
+        } else {
+            if net.read_ready(c).unwrap_or(true) {
+                mask |= 8;
+            }
+            let io = ffi::http_manager_io(owner, self.id.raw(), 0, 0, &mut []);
+            if net.write_ready(c, 1).unwrap_or(true) {
+                if io.kind == 4 && !self.socket.tunnel_sent {
+                    mask |= 1;
                 }
-            };
-            if !bytes.is_empty() {
-                self.setup.setup_progress_ms = now_ms;
-                self.response_started = true;
+                if io.kind == 1 {
+                    mask |= 4;
+                }
             }
-            let batch = self.response.feed(&bytes).map_err(Error::Http)?;
-            return Ok(self.deliver(batch));
         }
-        let credit = self.tls.as_ref().unwrap().input_capacity();
-        if credit == 0 { return Err(Error::Tls(aluminos_tls::Error::Capacity)); }
-        let bytes = match network.receive_up_to(connection, credit).map_err(Error::Network)? {
-            Received::Bytes(bytes) => bytes,
-            Received::Pending => Vec::new(),
-            Received::End => {
-                let tls = self.tls.as_mut().unwrap();
-                let state = tls.state();
-                tls.transport_eof().map_err(|error| {
-                    if state == TlsState::Connected && error == aluminos_tls::Error::Closed {
-                        Error::Http(crate::Error::Incomplete)
-                    } else {
-                        Error::Tls(error)
+        mask
+    }
+
+    fn step(
+        &mut self,
+        net: &mut Network,
+        owner: usize,
+        r: ffi::Reply,
+        now: u64,
+    ) -> Result<Vec<Event>, Error> {
+        let id = self.id;
+        let key = id.raw();
+        if r.kind != CONNECTED {
+            let answer = self.socket.advance(net, owner, r, now)?;
+            return Ok(answer
+                .into_iter()
+                .map(|answer| Event::Destination { id, answer })
+                .collect());
+        }
+        let c = self
+            .socket
+            .connection
+            .ok_or(Error::Network(NetError::Closed))?;
+        let draining = self.body.as_ref().is_some_and(Body::needs_drain);
+        if !draining {
+            self.pending.send_one(net, c)?;
+        }
+        let tcp = net.state(c).map_err(Error::Network)?;
+        let mut flags = match tcp {
+            TcpState::Connecting => 1,
+            TcpState::Closed | TcpState::Failed => 2,
+            _ => 0,
+        };
+        if !self.pending.chunks.is_empty() {
+            flags |= 4;
+        }
+        if draining {
+            flags |= 8;
+        }
+        let mut events = Vec::new();
+        loop {
+            let action = ffi::http_manager_io(owner, key, 0, flags, &mut []);
+            if action.error != 0 {
+                return Err(Error::Network(NetError::Closed));
+            }
+            match action.kind {
+                0 | 5 => break,
+                6 => return self.body.as_mut().unwrap().drain(id),
+                4 => {
+                    if !self.socket.tunnel(net, c, owner, key, action.detail)? {
+                        break;
                     }
-                })?;
-                self.response.eof().map_err(Error::Http)?;
-                return Ok(Vec::new());
+                }
+                1 => {
+                    let mut data = ffi::buffer(action.detail.min(aluminos_tls::MAX_PLAINTEXT))
+                        .map_err(Error::Http)?;
+                    let offered = ffi::http_manager_io(owner, key, 0, flags, &mut data);
+                    data.truncate(offered.value);
+                    let accepted = if let Some(tls) = &mut self.tls {
+                        let encrypted = tls
+                            .write(Plaintext(data))
+                            .map_err(|e| Error::Tls(e.error))?;
+                        self.pending.append(encrypted.0)?;
+                        offered.value
+                    } else {
+                        net.write_some(c, &data).map_err(Error::Network)?
+                    };
+                    let ack = ffi::http_manager_io(owner, key, accepted, flags, &mut []);
+                    if ack.error != 0 {
+                        return Err(Error::Http(crate::Error::Failed));
+                    }
+                    break;
+                }
+                2 if action.detail == 0 => break,
+                2 | 3 => {
+                    if self.body.is_none() {
+                        self.body = Some(Body::new(owner, key, self.limit)?);
+                    }
+                    let body = self.body.as_mut().unwrap();
+                    let credit = self
+                        .tls
+                        .as_ref()
+                        .map_or(action.detail, Client::input_capacity);
+                    if credit == 0 {
+                        return Err(Error::Tls(aluminos_tls::Error::Capacity));
+                    }
+                    let input = match net.receive_up_to(c, credit).map_err(Error::Network)? {
+                        Received::Pending => Vec::new(),
+                        Received::Bytes(bytes) => bytes,
+                        Received::End => {
+                            if let Some(tls) = &mut self.tls {
+                                let state = tls.state();
+                                tls.transport_eof().map_err(|error| {
+                                    if state == TlsState::Connected
+                                        && error == aluminos_tls::Error::Closed
+                                    {
+                                        Error::Http(crate::Error::Incomplete)
+                                    } else {
+                                        Error::Tls(error)
+                                    }
+                                })?;
+                            }
+                            ffi::http_stream_eof(body.stream.id())
+                                .checked()
+                                .map_err(Error::Http)?;
+                            break;
+                        }
+                    };
+                    let Some(tls) = &mut self.tls else {
+                        return body.feed(owner, id, &input, now, 0, None);
+                    };
+                    if !input.is_empty() {
+                        ffi::http_manager_update(owner, key, 7, now as usize);
+                    }
+                    let (plain, state, terminal) =
+                        match tls.advance_preserving(EncryptedInput(input)) {
+                            Ok(progress) => {
+                                self.pending.append(progress.encrypted.0)?;
+                                (progress.plaintext.0, progress.state, None)
+                            }
+                            Err(failure) => {
+                                (failure.plaintext.0, TlsState::Failed, Some(failure.error))
+                            }
+                        };
+                    ffi::http_manager_update(
+                        owner,
+                        key,
+                        if state == TlsState::Connected { 9 } else { 8 },
+                        now as usize,
+                    );
+                    let status = if terminal.is_some() {
+                        2
+                    } else {
+                        u32::from(matches!(
+                            state,
+                            TlsState::PeerClosed | TlsState::Closed | TlsState::Failed
+                        ))
+                    };
+                    events = body.feed(owner, id, &plain, now, status, terminal)?;
+                    if state != TlsState::Connected || body.info().kind & 1 != 0 {
+                        break;
+                    }
+                    flags |= 16;
+                }
+                _ => return Err(Error::Http(crate::Error::Failed)),
             }
-        };
-        if !bytes.is_empty() { self.setup.setup_progress_ms = now_ms; }
-        let (progress, terminal_error) = match self.tls.as_mut().unwrap().advance_preserving(EncryptedInput(bytes)) {
-            Ok(progress) => (progress, None),
-            Err(failure) => (aluminos_tls::Progress {
-                encrypted: aluminos_tls::EncryptedOutput(Vec::new()),
-                plaintext: failure.plaintext, state: TlsState::Failed,
-            }, Some(failure.error)),
-        };
-        self.pending.append(progress.encrypted.0)?;
-        self.response_started |= !progress.plaintext.0.is_empty();
-        if !progress.plaintext.0.is_empty() && self.sent == 0 {
-            return Err(Error::Http(crate::Error::Invalid));
-        }
-        let batch = self.response.feed(&progress.plaintext.0).map_err(Error::Http)?;
-        let mut events = self.deliver(batch);
-        if self.response.framed() {
-            // Only authenticated prefix bytes can establish exact HTTP framing.
-            // Report the terminal TLS error separately before the sole Finish;
-            // the failed connection is released and never reused.
-            if let Some(error) = terminal_error {
-                events.push(Event::TlsFailure { id: self.id, error });
-            }
-            return Ok(events);
-        }
-        if let Some(error) = terminal_error { return Err(Error::Tls(error)); }
-        if matches!(
-            progress.state,
-            TlsState::PeerClosed | TlsState::Closed | TlsState::Failed
-        ) {
-            return Err(Error::Http(crate::Error::Incomplete));
-        }
-        if progress.state == TlsState::Connected && self.sent < self.request.len() {
-            let end = self
-                .request
-                .len()
-                .min(self.sent + aluminos_tls::MAX_PLAINTEXT);
-            let encrypted = self
-                .tls
-                .as_mut()
-                .unwrap()
-                .write(Plaintext(crate::copy(&self.request[self.sent..end]).map_err(Error::Http)?))
-                .map_err(|e| Error::Tls(e.error))?;
-            self.pending.append(encrypted.0)?;
-            self.sent = end;
         }
         Ok(events)
     }
 }
 
-enum SetupProgress { Pending, Decision(aluminos_network::dns_answer::DestinationAnswer), Connected(Connection) }
-impl ConnectionSetup {
-    fn advance(&mut self, network: &mut Network, now_ms: u64) -> Result<SetupProgress, Error> {
-        match self.transport {
-            Transport::FixedDestination(endpoint) => {
-                self.endpoint = Some(endpoint);
-                self.transport = Transport::AwaitingDecision;
-                return Ok(SetupProgress::Decision( aluminos_network::dns_answer::DestinationAnswer {
-                    aliases: Vec::new(), addresses: alloc::vec![endpoint.address],
-                }));
-            }
-            Transport::AwaitingDecision => return Ok(SetupProgress::Pending),
-            Transport::Approved => {
-                let endpoint = self.endpoint.ok_or(Error::InvalidRoute)?;
-                let target = if let Some(peer) = self.proxy_peer.take() {
-                    // CONNECT the approved origin IP through the configured proxy. TLS
-                    // and HTTP retain the original server name and authority.
-                    let address = core::net::Ipv4Addr::from(endpoint.address);
-                    self.tunnel = Some(ConnectTunnel::new(&alloc::format!("{address}:{}", endpoint.port)));
-                    self.alternate_addresses.clear();
-                    self.endpoint = match &peer { QueuedTarget::Fixed(peer) => Some(*peer), _ => None };
-                    peer
-                } else {
-                    QueuedTarget::Fixed(endpoint)
-                };
-                self.transport = target.start(network, now_ms, false).map_err(Error::Network)?;
-                self.setup_progress_ms = now_ms;
-                return Ok(SetupProgress::Pending);
-            }
-            Transport::Resolving { query, port } => {
-                let result = network.resolve_destination(query, now_ms);
-                if matches!(result, Ok(None)) {
-                    return Ok(SetupProgress::Pending);
-                }
-                // Every terminal DNS result consumes its query. Record that
-                // ownership transition before a failed result/connect can exit.
-                self.transport = Transport::Unbound;
-                let answer = result
-                    .map_err(Error::Network)?
-                    .ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
-                self.setup_progress_ms = now_ms;
-                self.alternate_addresses = answer.addresses.iter().copied().collect();
-                let address = self.alternate_addresses.pop_front().ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
-                let endpoint = Endpoint { address, port };
-                if self.needs_decision {
-                    self.endpoint = Some(endpoint);
-                    self.transport = Transport::AwaitingDecision;
-                    return Ok(SetupProgress::Decision(answer));
-                }
-                let connection = network
-                    .connect(endpoint, now_ms)
-                    .map_err(Error::Network)?;
-                self.transport = Transport::Connected(connection);
-                self.endpoint = Some(endpoint);
-                return Ok(SetupProgress::Pending);
-            }
-            Transport::Connected(connection) => Ok(SetupProgress::Connected(connection)),
-            Transport::Unbound => return Err(Error::Network(aluminos_network::Error::Closed)),
+use crate::websocket::{self as ws, SessionEvent, WsError};
+use crate::worker::{WsCommand, WsEvent, WsOutput, WsWork};
+use aluminos_tls::Entropy;
+
+/// The same destination and CONNECT operations serve HTTP and WebSocket I/O.
+pub(crate) struct WsClientSession {
+    route: ffi::Handle,
+    key: usize,
+    socket: Socket,
+    tls: Option<Client>,
+    entropy: &'static dyn Entropy,
+    parser: ws::Session,
+    wire: Ciphertext,
+    peer_reason: Option<String>,
+    fin: bool,
+    pub(crate) output: VecDeque<WsOutput>,
+    pub(crate) done: bool,
+}
+impl WsClientSession {
+    pub(crate) fn new(
+        network: &mut Network,
+        work: WsWork,
+        tls_context: Option<(&'static dyn TimeSource, &'static Runtime)>,
+        entropy: &'static dyn Entropy,
+        now: u64,
+    ) -> Result<Self, WsError> {
+        let r = work.request;
+        let mut target = Target::from(work.destination);
+        target.secure = r.secure;
+        if target.fixed.is_none() && target.service != r.port
+            || !ffi::http_ws_url(
+                r.url.as_bytes(),
+                r.host.as_bytes(),
+                target.name.as_bytes(),
+                &target.authority,
+                r.path.as_bytes(),
+                r.port,
+                r.secure,
+            )
+        {
+            return Err(WsError::InvalidHandshake);
         }
+        let mut nonce = [0; 16];
+        entropy.fill(&mut nonce).map_err(|_| WsError::Entropy)?;
+        let parser = ws::Session::create(
+            &ws::encode_client_key(nonce),
+            r.protocols.iter().map(String::as_str),
+            r.limits.max_message_bytes,
+        )?;
+        let mut fields = ffi::Fields::headers(&r.headers).map_err(|_| WsError::Limit)?;
+        for h in &r.credentials {
+            fields.add(&h.name, &h.value).map_err(|_| WsError::Limit)?;
+        }
+        ws::checked(ffi::http_ws_begin(
+            parser.id(),
+            r.path.as_bytes(),
+            &target.authority,
+            r.origin.as_deref().unwrap_or_default().as_bytes(),
+            r.origin.is_some(),
+            &fields.layout,
+            &fields.data,
+            r.secure,
+            r.limits.max_outbound_bytes,
+            r.limits.handshake_timeout_ms as usize,
+            now as usize,
+        ))?;
+        let tls = if r.secure {
+            let (time, runtime) = tls_context.ok_or(WsError::Tls)?;
+            Some(
+                Client::new(
+                    aluminos_tls::Config {
+                        trusted_roots: work.roots,
+                        server_name: target.name.clone(),
+                        time,
+                    },
+                    runtime,
+                )
+                .map_err(|_| WsError::Tls)?,
+            )
+        } else {
+            None
+        };
+        let route = ffi::Handle::new(ffi::http_manager_new(false));
+        let request = Request {
+            method: b"GET".to_vec(),
+            path: r.path.into_bytes(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let initial = target
+            .admit(route.id(), &request, Limits::unbounded(), now, false, true)
+            .map_err(|_| WsError::InvalidHandshake)?;
+        let mut socket = Socket::new(target);
+        socket
+            .start(network, initial, true, now)
+            .map_err(|_| WsError::Transport)?;
+        Ok(Self {
+            route,
+            key: initial.value,
+            socket,
+            tls,
+            entropy,
+            parser,
+            wire: Ciphertext::new(),
+            peer_reason: None,
+            fin: false,
+            output: VecDeque::new(),
+            done: false,
+        })
+    }
+
+    pub(crate) fn id(&self) -> usize {
+        self.parser.id()
+    }
+    fn masks(&self) -> [u32; 4] {
+        let mut bytes = [[0; 4]; 4];
+        if self.entropy.fill(bytes.as_flattened_mut()).is_err() {
+            return [0; 4];
+        }
+        bytes.map(u32::from_be_bytes)
+    }
+
+    pub(crate) fn command(&mut self, command: WsCommand, now: u64) -> Result<(), WsError> {
+        let (op, bytes) = match command {
+            WsCommand::Send { is_text, data } => (if is_text { 1 } else { 2 }, data),
+            WsCommand::Close { code, reason } => (8, ws::close_payload(code, &reason)?),
+        };
+        ws::checked(ffi::http_ws_command(
+            self.id(),
+            op,
+            &bytes,
+            &self.masks(),
+            now as usize,
+        ))?;
+        Ok(())
+    }
+    pub(crate) fn decide(&mut self, net: &mut Network, allowed: bool) -> Result<(), WsError> {
+        let route = self.route.id();
+        if ffi::http_manager_update(route, self.key, 0, 0).kind != DECIDE {
+            return Err(WsError::InvalidHandshake);
+        }
+        ws::checked(ffi::http_ws_decide(self.id(), allowed))?;
+        if allowed {
+            ffi::http_manager_update(route, self.key, 3, 0);
+        } else {
+            self.fail(net, WsError::DestinationDenied);
+        }
+        Ok(())
+    }
+    fn emit(&mut self, event: WsEvent) {
+        self.output.push_back(WsOutput::Event(event));
+    }
+    fn close(&mut self, net: &mut Network, r: ffi::Reply) {
+        self.socket.release(net);
+        self.tls = None;
+        self.wire = Ciphertext::new();
+        self.done = true;
+        let clean = r.kind == 5;
+        let reason = if clean {
+            self.peer_reason.take().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.emit(WsEvent::Closed {
+            code: r.value as u16,
+            reason,
+            clean,
+        });
+    }
+    pub(crate) fn fail(&mut self, net: &mut Network, error: WsError) {
+        if self.done {
+            return;
+        }
+        let r = ffi::http_ws_poll(self.id(), 0, 0, error as u32 + 1);
+        self.finish_error(net, r);
+    }
+    fn finish_error(&mut self, net: &mut Network, r: ffi::Reply) {
+        self.emit(WsEvent::Error(WsError::from_code(r.value as u32)));
+        self.close(net, ffi::http_ws_poll(self.id(), 0, 0, 0));
+    }
+    pub(crate) fn poll(&mut self, net: &mut Network, now: u64) {
+        if self.done {
+            return;
+        }
+        let action = ffi::http_ws_poll(self.id(), now as usize, 0, 0);
+        if action.kind == 3 {
+            self.finish_error(net, action);
+            return;
+        }
+        if self.output.is_empty()
+            && let Err(error) = self.step(net, now, action)
+        {
+            self.fail(net, error);
+        }
+    }
+    pub(crate) fn wake(&self, net: &Network, now: u64) -> Option<u64> {
+        if self.done {
+            return None;
+        }
+        let route = self.route.id();
+        let phase = ffi::http_manager_update(route, self.key, 0, 0).kind;
+        let mut mask = u32::from(matches!(phase, FIXED | APPROVED));
+        if !self.output.is_empty() {
+            mask |= 128;
+        }
+        if let Some(c) = self.socket.connection {
+            let tunnel = ffi::http_manager_io(route, self.key, 0, 0, &mut []).kind == 4;
+            if matches!(
+                net.state(c),
+                Ok(TcpState::Closed | TcpState::Failed) | Err(_)
+            ) {
+                mask |= 2;
+            }
+            if net.read_ready(c).unwrap_or(true) {
+                mask |= 4;
+            }
+            if net
+                .write_ready(c, self.wire.chunks.front().map_or(1, Vec::len))
+                .unwrap_or(true)
+            {
+                mask |= 8;
+            }
+            if !self.wire.chunks.is_empty() {
+                mask |= 16;
+            }
+            if tunnel && !self.socket.tunnel_sent {
+                mask |= 32;
+            }
+            if tunnel
+                || self
+                    .tls
+                    .as_ref()
+                    .is_some_and(|t| t.state() != TlsState::Connected)
+            {
+                mask |= 64;
+            }
+        }
+        let r = ffi::http_ws_wake(self.id(), now as usize, mask);
+        (r.kind != 0).then_some(r.value as u64)
+    }
+
+    fn feed(&mut self, mut input: &[u8], now: u64) -> Result<(), WsError> {
+        while !input.is_empty() {
+            let masks = self.masks();
+            let Some(event) = self.parser.receive(&mut input, &masks, now as usize)? else {
+                break;
+            };
+            match event {
+                SessionEvent::Upgraded { protocol } => self.emit(WsEvent::Connected {
+                    protocol,
+                    extensions: String::new(),
+                }),
+                SessionEvent::Frame(ws::Event::Text(s)) => self.emit(WsEvent::Message {
+                    is_text: true,
+                    data: s.into_bytes(),
+                }),
+                SessionEvent::Frame(ws::Event::Binary(data)) => self.emit(WsEvent::Message {
+                    is_text: false,
+                    data,
+                }),
+                SessionEvent::Frame(ws::Event::Close { reason, .. }) => {
+                    self.peer_reason = Some(reason);
+                    break;
+                }
+                SessionEvent::Frame(ws::Event::Ping(_) | ws::Event::Pong(_)) => (),
+            }
+        }
+        Ok(())
+    }
+    fn step(&mut self, net: &mut Network, now: u64, action: ffi::Reply) -> Result<(), WsError> {
+        let route = self.route.id();
+        let state = ffi::http_manager_update(route, self.key, 0, 0);
+        if state.kind != CONNECTED {
+            if let Some(answer) = self
+                .socket
+                .advance(net, route, state, now)
+                .map_err(|_| WsError::Transport)?
+            {
+                self.output.push_back(WsOutput::Destination(answer));
+            }
+            return Ok(());
+        }
+        let c = self.socket.connection.ok_or(WsError::Transport)?;
+        let tcp = net.state(c).map_err(|_| WsError::Transport)?;
+        if tcp == TcpState::Connecting {
+            return Ok(());
+        }
+        if tcp == TcpState::Failed {
+            return Err(WsError::Transport);
+        }
+        if self.fin {
+            if tcp == TcpState::Closed {
+                let r = ws::checked(ffi::http_ws_poll(self.id(), now as usize, 3, 0))?;
+                self.close(net, r);
+            }
+            return Ok(());
+        }
+        let io = ffi::http_manager_io(route, self.key, 0, 0, &mut []);
+        if io.kind == 4
+            && !self
+                .socket
+                .tunnel(net, c, route, self.key, io.detail)
+                .map_err(|_| WsError::Transport)?
+        {
+            return Ok(());
+        }
+        self.wire.send_one(net, c).map_err(|_| WsError::Transport)?;
+        if !self.wire.chunks.is_empty() {
+            return Ok(());
+        }
+        if action.kind == 1 {
+            let mut tls = self.tls.take().ok_or(WsError::Tls)?;
+            self.wire
+                .append(tls.close().map_err(|_| WsError::Tls)?.0)
+                .map_err(|_| WsError::Limit)?;
+            ws::checked(ffi::http_ws_poll(self.id(), now as usize, 1, 0))?;
+            return Ok(());
+        }
+        if action.kind == 2 {
+            net.close(c).map_err(|_| WsError::Transport)?;
+            ws::checked(ffi::http_ws_poll(self.id(), now as usize, 2, 0))?;
+            self.fin = true;
+            return Ok(());
+        }
+        if self.peer_reason.is_none() {
+            let credit = self
+                .tls
+                .as_ref()
+                .map_or(aluminos_network::BUFFER_BYTES, Client::input_capacity);
+            let input = match net
+                .receive_up_to(c, credit)
+                .map_err(|_| WsError::Transport)?
+            {
+                Received::Bytes(b) => b,
+                Received::Pending => Vec::new(),
+                Received::End => return Err(WsError::Closed),
+            };
+            let plain = if let Some(tls) = &mut self.tls {
+                let progress = tls
+                    .advance(EncryptedInput(input))
+                    .map_err(|_| WsError::Tls)?;
+                self.wire
+                    .append(progress.encrypted.0)
+                    .map_err(|_| WsError::Limit)?;
+                if progress.state == TlsState::Handshaking {
+                    return Ok(());
+                }
+                if progress.state != TlsState::Connected && progress.plaintext.0.is_empty() {
+                    return Err(WsError::Tls);
+                }
+                progress.plaintext.0
+            } else {
+                input
+            };
+            self.feed(&plain, now)?;
+        }
+        let available = ws::checked(ffi::http_ws_output(self.id(), 0, &mut []))?.detail;
+        if available != 0 {
+            let mut bytes = ffi::buffer(available.min(aluminos_tls::MAX_PLAINTEXT))
+                .map_err(|_| WsError::Limit)?;
+            let offered = ws::checked(ffi::http_ws_output(self.id(), 0, &mut bytes))?.value;
+            bytes.truncate(offered);
+            let sent = if let Some(tls) = &mut self.tls {
+                let encrypted = tls.write(Plaintext(bytes)).map_err(|_| WsError::Tls)?;
+                self.wire.append(encrypted.0).map_err(|_| WsError::Limit)?;
+                offered
+            } else {
+                net.write_some(c, &bytes).map_err(|_| WsError::Transport)?
+            };
+            ws::checked(ffi::http_ws_output(self.id(), sent, &mut []))?;
+        }
+        Ok(())
     }
 }

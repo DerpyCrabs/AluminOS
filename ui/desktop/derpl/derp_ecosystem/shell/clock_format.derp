@@ -1,0 +1,12 @@
+import std.alloc.str.{ StrBuf };
+// The host has already applied the local UTC offset. The standard
+// DerpEcosystem panel clock uses %H:%M.
+pub fn clock(epoch: i64, inout out: StrBuf) can(Alloc) {
+    let hour = epoch / 3600i64 % 24i64;
+    let minute = epoch / 60i64 % 60i64;
+    if hour < 10 { out.append("0"); }
+    out.write_i64(hour);
+    out.append(":");
+    if minute < 10 { out.append("0"); }
+    out.write_i64(minute);
+}

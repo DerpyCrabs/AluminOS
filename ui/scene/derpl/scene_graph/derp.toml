@@ -1,0 +1,5 @@
+[package]
+name = "scene_graph"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"

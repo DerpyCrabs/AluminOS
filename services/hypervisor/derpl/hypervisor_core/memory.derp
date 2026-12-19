@@ -1,0 +1,96 @@
+import common.{ HvResult, ok, fail, OK, EMPTY, OVERFLOW, OVERLAP, UNMAPPED, READ_ONLY, FULL, INVALID };
+
+@repr(C)
+pub struct HvRegion { pub gpa: u64, pub size: u64, pub hpa: u64, pub readonly: bool }
+pub linear struct MemorySlot { region: HvRegion }
+enum Cell { Free, Owned(MemorySlot) }
+pub linear struct Memory { cells: [Cell; 256], order: [usize; 256], count: usize }
+
+pub fn empty() -> Memory
+ensures(result.count == 0usize) {
+    return Memory { cells: [Cell.Free; 256], order: [0usize; 256], count: 0usize };
+}
+
+fn clear(inout cell: Cell)
+ensures(match cell { Cell.Free => true, _ => false }) {
+    match move cell {
+        Cell.Free => {},
+        Cell.Owned(s) => { let MemorySlot { region: _ } = move s; },
+    }
+    cell = Cell.Free;
+}
+
+pub fn release(inout m: Memory)
+ensures(m.count == 0usize) {
+    for i in 0usize..256usize { clear(inout m.cells[i]); m.order[i] = 0usize; }
+    m.count = 0usize;
+}
+
+fn invalid(r: HvRegion) -> u32
+ensures((result == OK) == (r.size != 0u64 && r.size <= u64.MAX - r.gpa && r.size <= u64.MAX - r.hpa)) {
+    if r.size == 0u64 { return EMPTY; }
+    if r.size > u64.MAX - r.gpa || r.size > u64.MAX - r.hpa { return OVERFLOW; }
+    return OK;
+}
+
+pub fn region(m: Memory, i: usize) -> HvRegion
+ensures(result.size == 0u64 || i < 256usize) {
+    if i < m.count && i < 256usize {
+        let j = m.order[i];
+        if j < 256usize {
+            if let Cell.Owned(s) = m.cells[j] { return s.region; }
+        }
+    }
+    return HvRegion { gpa: 0u64, size: 0u64, hpa: 0u64, readonly: false };
+}
+
+pub fn add(inout m: Memory, r: HvRegion) -> u32
+ensures(result != OK || (m.count > 0usize && m.count <= 256usize && r.size > 0u64 && r.size <= u64.MAX - r.gpa && r.size <= u64.MAX - r.hpa)) {
+    let code = invalid(r);
+    if code != OK { return code; }
+    let count = m.count;
+    var at = count;
+    for i in 0usize..count {
+        let slot = region(m, i);
+        if invalid(slot) != OK { return INVALID; }
+        if slot.gpa >= r.gpa + r.size { at = i; break; }
+        if slot.gpa + slot.size > r.gpa { return OVERLAP; }
+    }
+    if count >= 256usize { return FULL; }
+    let cell = inout m.cells[count];
+    match move cell {
+        Cell.Free => { cell = Cell.Owned(MemorySlot { region: r }); },
+        Cell.Owned(s) => { cell = Cell.Owned(move s); return INVALID; },
+    }
+    for i in at..count { m.order[count - i + at] = m.order[count - i + at - 1usize]; }
+    m.order[at] = count;
+    m.count = count + 1usize;
+    return OK;
+}
+
+// A map accepts an empty range anywhere, unlike a contiguous byte slice.
+pub fn range(m: Memory, start: u64, n: u64, write: bool) -> HvResult
+ensures((result.status != OK || n <= u64.MAX - start) && (n != 0u64 || result.status == OK)) {
+    if n > u64.MAX - start { return fail(OVERFLOW); }
+    if n == 0u64 { return ok(0u64); }
+    var at = start;
+    var first = 0u64;
+    for i in 0usize..m.count {
+        let s = region(m, i);
+        if invalid(s) != OK || s.gpa > at { return fail(UNMAPPED); }
+        let end = s.gpa + s.size;
+        if at >= end { continue; }
+        if write && s.readonly { return fail(READ_ONLY); }
+        if at == start { first = s.hpa + (at - s.gpa); }
+        if end >= start + n { return ok(first); }
+        at = end;
+    }
+    return fail(UNMAPPED);
+}
+
+pub fn translate(m: Memory, at: u64) -> HvResult
+ensures(at != u64.MAX || result.status == UNMAPPED) {
+    if at == u64.MAX { return fail(UNMAPPED); }
+    return range(m, at, 1u64, false);
+}
+

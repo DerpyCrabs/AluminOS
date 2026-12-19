@@ -1,0 +1,218 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+
+// The native Domain authenticates the requester, RAM ownership, bus translation,
+// aperture and mask. This table tracks the original physical pages across all
+// domains, including while a completed transfer awaits cache maintenance.
+pub const TO_DEVICE: u32 = 1u32;
+pub const FROM_DEVICE: u32 = 2u32;
+pub const BIDIRECTIONAL: u32 = 3u32;
+enum Direction { ToDevice, FromDevice, Bidirectional }
+enum Phase { Cpu, Clean, Device, Invalidate, Done }
+pub enum Action { Clean, Handoff, Complete, Invalidate }
+
+pub linear struct DmaMappingLease {
+    owner: u64,
+    tag: u64,
+    direction: Direction,
+    phase: Phase,
+}
+
+enum Slot { Empty, Held(DmaMappingLease) }
+struct Range { base: u64, end: u64 }
+const CAPACITY: usize = 128usize;
+linear struct Registry { last: u64, ranges: [Range; CAPACITY], slots: [Slot; CAPACITY] }
+
+// A fixed slab permits an atomic scan for conflicts and insertion under one
+// IRQ mask. No index or mutable reference escapes the lock.
+static MAPPINGS: StaticIrqLinearOrderedMutex[Registry, 2] =
+StaticIrqLinearOrderedMutex::[Registry, 2].new(Registry { last: 0u64, ranges: [Range { base: 0u64, end: 0u64 }; 128], slots: [Slot.Empty; 128] });
+
+@repr(C)
+pub struct Drain {
+    pub tag: u64 = 0u64,
+    pub base: u64 = 0u64,
+    pub end: u64 = 0u64,
+    pub needs_invalidate: bool = false,
+}
+
+@max_stack(4096)
+fn extent(base: u64, bytes: u64, line: u64) -> u64
+ensures(result == 0u64 || (base > 0u64 && base % 4096u64 == 0u64 && bytes % 4096u64 == 0u64 &&
+    result > base && result - base == bytes && line >= 4u64 && line <= 4096u64 && (line & (line - 1u64)) == 0u64)) {
+    if base == 0u64 || base % 4096u64 != 0u64 || bytes == 0u64 || bytes % 4096u64 != 0u64 ||
+    line < 4u64 || line > 4096u64 || (line & (line - 1u64)) != 0u64 || bytes > u64.MAX - base { return 0u64; }
+    return base + bytes;
+}
+
+// Search beyond the first hole. Two adjacent half-open intervals are legal.
+@max_stack(4096)
+fn vacancy(ranges: [Range; CAPACITY], base: u64, end: u64) -> usize
+ensures(result <= CAPACITY)
+ensures(result == CAPACITY || (result < CAPACITY && ranges[result].end == 0u64)) {
+    var free = CAPACITY;
+    var i = 0usize;
+    while i < CAPACITY
+    invariant(i <= CAPACITY && free <= CAPACITY)
+    invariant(free == CAPACITY || (free < i && ranges[free].end == 0u64))
+    decreases(CAPACITY - i) {
+        let range = ranges[i];
+        if base < range.end && range.base < end { return CAPACITY; }
+        if range.end == 0u64 && free == CAPACITY { free = i; }
+        i += 1usize;
+    }
+    return free;
+}
+
+@max_stack(4096)
+fn insert(inout r: Registry, owner: u64, base: u64, end: u64, direction: Direction) -> u64
+requires(owner != 0u64 && base > 0u64 && end > base)
+ensures(result == 0u64 || result == r.last) {
+    if r.last == u64.MAX { return 0u64; }
+    let i = vacancy(r.ranges, base, end);
+    if i >= CAPACITY { return 0u64; }
+    let slot = inout r.slots[i];
+    match move slot {
+        Slot.Held(m) => { slot = Slot.Held(move m); return 0u64; },
+        Slot.Empty => {
+            r.last += 1u64;
+            r.ranges[i] = Range { base: base, end: end };
+            slot = Slot.Held(DmaMappingLease { owner: owner, tag: r.last,
+                    direction: direction, phase: Phase.Cpu });
+            return r.last;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn acquire(owner: u64, base: u64, bytes: u64, line: u64, direction: u32) -> u64 can(LockLevel <= 2) {
+    let end = extent(base, bytes, line);
+    if owner == 0u64 || end == 0u64 { return 0u64; }
+    if direction != TO_DEVICE && direction != FROM_DEVICE && direction != BIDIRECTIONAL { return 0u64; }
+    let dir = if direction == TO_DEVICE { Direction.ToDevice } else if direction == FROM_DEVICE { Direction.FromDevice } else { Direction.Bidirectional };
+    return MAPPINGS.with::[u64](|inout r| insert(inout r, owner, base, end, dir));
+}
+
+// Each tag covers one publication. A second transfer must acquire a fresh
+// generation, so even a delayed completion on the same pages cannot match.
+@max_stack(4096)
+fn advance(inout m: DmaMappingLease, action: Action) -> bool
+ensures(!result || (match action {
+        Action.Clean => m.direction != Direction.FromDevice && m.phase == Phase.Clean,
+        Action.Handoff => m.phase == Phase.Device,
+        Action.Complete => if m.direction == Direction.ToDevice { m.phase == Phase.Done } else { m.phase == Phase.Invalidate },
+        Action.Invalidate => m.direction != Direction.ToDevice && m.phase == Phase.Done,
+    })) {
+    match action {
+        Action.Clean => {
+            if m.phase != Phase.Cpu || m.direction == Direction.FromDevice { return false; }
+            m.phase = Phase.Clean;
+        },
+        Action.Handoff => {
+            let ready = if m.direction == Direction.FromDevice { Phase.Cpu } else { Phase.Clean };
+            if m.phase != ready { return false; }
+            m.phase = Phase.Device;
+        },
+        Action.Complete => {
+            if m.phase != Phase.Device { return false; }
+            m.phase = if m.direction == Direction.ToDevice { Phase.Done } else { Phase.Invalidate };
+        },
+        Action.Invalidate => {
+            if m.phase != Phase.Invalidate || m.direction == Direction.ToDevice { return false; }
+            m.phase = Phase.Done;
+        },
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn find(r: Registry, owner: u64, tag: u64) -> usize
+ensures(result == CAPACITY || (result < CAPACITY && (match r.slots[result] {
+        Slot.Empty => false, Slot.Held(m) => m.tag == tag && m.owner == owner,
+    }))) {
+    for i in 0usize..CAPACITY {
+        if let Slot.Held(m) = r.slots[i] {
+            if m.tag == tag && m.owner == owner { return i; }
+        }
+    }
+    return CAPACITY;
+}
+
+@max_stack(4096)
+pub fn transition(owner: u64, tag: u64, action: Action) -> bool can(LockLevel <= 2) {
+    return MAPPINGS.with::[bool](|inout r| {
+            let i = find(r, owner, tag);
+            if i >= CAPACITY { return false; }
+            let slot = inout r.slots[i];
+            match move slot {
+                Slot.Empty => { slot = Slot.Empty; return false; },
+                Slot.Held(lease) => {
+                    var m = move lease;
+                    let ok = advance(inout m, action);
+                    slot = Slot.Held(move m);
+                    return ok;
+                },
+            }
+        });
+}
+
+// A reset substitutes for protocol completion only. It cannot substitute for
+// invalidation. On ordinary retirement CPU/Clean means cancelled before submit.
+@max_stack(4096)
+fn consume(own m: DmaMappingLease, owner: u64, reset: bool, range: Range) -> Drain
+requires(m.owner == owner && m.phase != Phase.Invalidate)
+requires(m.phase != Phase.Device || (reset && m.direction == Direction.ToDevice))
+ensures(result.base == range.base && result.end == range.end && !result.needs_invalidate) {
+    let DmaMappingLease { owner: _, tag, direction: _, phase: _ } = move m;
+    return Drain { tag: tag, base: range.base, end: range.end, needs_invalidate: false };
+}
+
+@max_stack(4096)
+fn take(inout slot: Slot, inout range: Range, owner: u64, reset: bool) -> Drain
+ensures(result.tag == 0u64 || result.needs_invalidate || (match slot {
+        Slot.Empty => true,
+        Slot.Held(_) => false,
+    }))
+ensures(result.tag == 0u64 || result.needs_invalidate || range.end == 0u64) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return Drain { ..default }; },
+        Slot.Held(lease) => {
+            var m = move lease;
+            if m.owner != owner || (!reset && (m.phase == Phase.Device || m.phase == Phase.Invalidate)) {
+                slot = Slot.Held(move m);
+                return Drain { ..default };
+            }
+            if m.phase == Phase.Invalidate || (m.phase == Phase.Device && m.direction != Direction.ToDevice) {
+                let receipt = Drain { tag: m.tag, base: range.base, end: range.end, needs_invalidate: true };
+                m.phase = Phase.Invalidate;
+                slot = Slot.Held(move m);
+                return receipt;
+            }
+            let receipt = consume(move m, owner, reset, range);
+            range = Range { base: 0u64, end: 0u64 };
+            slot = Slot.Empty;
+            return receipt;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn retire(owner: u64, tag: u64) -> bool can(LockLevel <= 2) {
+    return MAPPINGS.with::[bool](|inout r| {
+            let i = find(r, owner, tag);
+            if i >= CAPACITY { return false; }
+            return take(inout r.slots[i], inout r.ranges[i], owner, false).tag != 0u64;
+        });
+}
+
+@max_stack(4096)
+pub fn drain(owner: u64, quiesced: bool) -> Drain can(LockLevel <= 2) {
+    if !quiesced || owner == 0u64 { return Drain { ..default }; }
+    return MAPPINGS.with::[Drain](|inout r| {
+            for i in 0usize..CAPACITY {
+                if let Slot.Held(m) = r.slots[i] {
+                    if m.owner == owner { return take(inout r.slots[i], inout r.ranges[i], owner, true); }
+                }
+            }
+            return Drain { ..default };
+        });
+}

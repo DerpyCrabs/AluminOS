@@ -1,0 +1,6 @@
+import stack.{ StackBuilder, LevmStack };
+
+// DL2001
+fn forge(s: LevmStack) -> StackBuilder {
+    return StackBuilder { spec: s, sp: 0, top: 0, first: 0, random: 0, exe: 0 };
+}

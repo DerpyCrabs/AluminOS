@@ -1,0 +1,320 @@
+import methods.{ Timing };
+import modeset.{ Mode, nvctrl_modeset, nvctrl_imp };
+import query.{ nvctrl_parameters, nvctrl_query, nvctrl_topology, nvctrl_layout };
+import instance.{ nvctrl_bind, Binding };
+import rpc.{ nvctrl_transfer };
+import display.{ nvctrl_plan, nvctrl_reserve, nvctrl_display, nvctrl_progress, nvctrl_stamp, nvctrl_drain };
+import methods.{ Surface, nvctrl_flip, nvctrl_extent };
+import boot.{ nvctrl_radix, nvctrl_image };
+import rpc.{ nvctrl_init, nvctrl_record, nvctrl_accept, nvctrl_reply, nvctrl_checksum, nvctrl_slot, Object, Control };
+import session.{ nvctrl_queue, nvctrl_boot };
+import wire.{ r, q, w, put, blank, BOUNDS, SEQUENCE, BUSY, FAULT, CLOCK, TIMEOUT, ADDRESS };
+import fifo.{ Push, Engines, nvctrl_fifo, nvctrl_capacity, nvctrl_passed, nvctrl_tail, GRAPHICS, COPY, COMPUTE };
+import memory.{ resident, Resident, Mapping, nvctrl_mapping };
+import gr.{ nvctrl_external, nvctrl_open, nvctrl_gr, nvctrl_submit, nvctrl_poll };
+
+@test
+fn chase_gap_and_jump() can(Panic) {
+    for i in 0u32..32u32 {
+        for j in 0u32..32u32 {
+            for n in 1u32..27u32 {
+                let p = nvctrl_plan(i * 4, j * 4, n, 128);
+                let wrap = i + n > 31;
+                if i < j { assert((p.status == 0) == (i + n + 5 < j)); }
+                else { assert((p.status == 0) == (!wrap || n + 5 < j)); }
+                if p.status == 0 {
+                    assert(p.put == p.start + n * 4 && p.put <= 124);
+                    if wrap { assert(p.jump == i * 4 && p.start == 0 && p.put + 20 < j * 4); }
+                    else { assert(p.jump == u32.MAX && p.start == i * 4); }
+                }
+            }
+        }
+    }
+    assert(nvctrl_plan(1, 0, 1, 128).status == BOUNDS);
+    assert(nvctrl_plan(0, 0, 0, 4096).status == BOUNDS);
+    assert(nvctrl_plan(0, 0, 1019, 4096).status == BOUNDS);
+}
+@test
+fn flip_and_notifier() can(Panic, LockLevel <= 3) {
+    let s = Surface { width: 64, height: 64, pitch: 256, block: 0, bytes: nvctrl_extent(64, 64), tiled: 0 };
+    var words = [0u32; 25];
+    assert(nvctrl_flip(s, 2, 3, 16, 31, 2, words.as_mut_slice()) == 25);
+    assert(words[18] == 17 && words[22] == 0x80000000 && words[23] == 0x40200);
+    assert(nvctrl_flip(s, 2, 3, 17, 31, 1, words.as_mut_slice()) == 0);
+    let p = nvctrl_reserve(31, 0, 25, 4096, 16, 0);
+    assert(p.status == 0 && p.ticket != 0);
+    assert(nvctrl_display(31, p.ticket + 1, 1, 0, 0, 0) == SEQUENCE);
+    assert(nvctrl_display(31, p.ticket, 1, 0, 0, 0) == 0);
+    assert(nvctrl_reserve(31, 100, 25, 4096, 0, 0).status == BUSY);
+    assert(nvctrl_display(31, p.ticket, 2, 0x40000000, nvctrl_stamp(2, 0, 3, 0), 0) == BUSY);
+    assert(nvctrl_display(31, p.ticket, 2, 0, nvctrl_stamp(2, 0, 2, 0), 1) == 0);
+    assert(nvctrl_reserve(31, 100, 25, 4096, 16, 0).status == BUSY);
+    let next = nvctrl_reserve(31, 100, 25, 4096, 0, 1);
+    assert(next.start == 100 && next.ticket != p.ticket);
+    assert(nvctrl_display(31, next.ticket, 1, 0, 0, 0) == 0);
+    assert(nvctrl_display(31, next.ticket, 2, 0x40000200, 2, 0) == BUSY);
+    assert(nvctrl_display(31, next.ticket, 2, 0x40000200, 3, 0) == 0);
+    assert(nvctrl_display(31, 0, 4, 0, 0, 0) == 0);
+    assert(nvctrl_progress(0x40000200, 0) == u32.MAX && nvctrl_progress(0x40000000, 2) == 0);
+    assert(nvctrl_drain(4, 4088, true, 0, 3, 2, 5, 3) == CLOCK);
+    assert(nvctrl_drain(4, 4088, true, 0, 3, 5, 5, 3) == TIMEOUT);
+    assert(nvctrl_drain(4, 4, true, 0, 3, 5, 5, 1) == 0);
+}
+@test
+fn three_levels_and_padding() can(Panic) {
+    let boundary = nvctrl_radix(2097153);
+    assert(boundary.pages == 513 && boundary.leaves == 2 && boundary.data == 16384);
+    assert(nvctrl_radix(2097152).leaves == 1 && nvctrl_radix(134217729).total == 0);
+    var image = [5u8; 4097];
+    var out = [0xaau8; 20480];
+    assert(nvctrl_image(7, image[..], out.as_mut_slice()) == BOUNDS && out[0] == 170);
+    assert(nvctrl_image(0x10000, image[..], out.as_mut_slice()) == 0);
+    assert(q(out[..], 0) == 0x11000 && q(out[..], 4096) == 0x12000 && q(out[..], 8192) == 0x13000 && q(out[..], 8200) == 0x14000);
+    assert(blank(out[8..4096]) && blank(out[4104..8192]) && blank(out[8208..12288]));
+    assert(out[16384] == 5 && blank(out[16385..20480]));
+}
+@test
+fn checked_continuation() can(Panic) {
+    assert(nvctrl_checksum("123456789") == 0xcbf43926);
+    assert(nvctrl_slot(55) == 0 && nvctrl_slot(57) == 58 && nvctrl_slot(4096) == 4096 && nvctrl_slot(4097) == 0);
+    let o = Object { seq: 7, client: 4, parent: 3, handle: 2, class_id: 0 };
+    let data = [0x3au8; 4001];
+    var out = [0u8; 4001];
+    var packet = [0u8; 4096];
+    var c = Control { seq: 7, client: 4, object: 3, command: 2, parameters: 4001, ..default };
+    assert(nvctrl_record(o, data[..], 0, packet.as_mut_slice()) == 0);
+    assert(r(packet[..], 4) == 4096 && r(packet[..], 36) == 76 && r(packet[..], 72) == 4001);
+    w(packet.as_mut_slice(), 40, 0);
+    let crc = nvctrl_checksum(packet[..]);
+    assert(nvctrl_accept(inout c, packet[..], out.as_mut_slice()).error == BUSY);
+    assert(c.received == 4000 && !c.terminal && out[3999] == 58 && out[4000] == 0);
+    packet[100] = 0; assert(crc != nvctrl_checksum(packet[..]));
+    assert(nvctrl_record(o, data[..], 1, packet.as_mut_slice()) == 0);
+    assert(r(packet[..], 4) == 57 && r(packet[..], 36) == 71 && r(packet[..], 48) == 8);
+    assert(nvctrl_reply(packet[..], false, 71, 7).error == SEQUENCE);
+    var bad = c; packet[48] = 9;
+    assert(nvctrl_accept(inout bad, packet[..], out.as_mut_slice()).error == SEQUENCE && bad.terminal && out[4000] == 0);
+    packet[48] = 8;
+    assert(nvctrl_accept(inout c, packet[..], out.as_mut_slice()).error == 0 && out[4000] == 58 && c.terminal);
+    assert(nvctrl_accept(inout c, packet[..], out.as_mut_slice()).error == SEQUENCE);
+}
+fn running() -> u64 can(Panic, LockLevel <= 3) {
+    assert(nvctrl_queue(1, 0, 0xfffffffe, false, false).used == 3);
+    assert(nvctrl_queue(0, 65, 64, true, false).head == 65);
+    assert(nvctrl_queue(0, 65, 64, false, false).error != 0);
+    let id = nvctrl_boot(0, 0, 0, 0x100000000, 0x80000000, "").ticket;
+    assert(id != 0 && nvctrl_boot(id, 1, 0, 0, 128, "").phase == 2);
+    var b = [0u8; 4096];
+    assert(nvctrl_boot(id, 2, 1, 0, 0, b[..]).error == BUSY);
+    w(b.as_mut_slice(), 0, 2); w(b.as_mut_slice(), 4, 262144); w(b.as_mut_slice(), 8, 4096);
+    w(b.as_mut_slice(), 12, 63); w(b.as_mut_slice(), 16, 4096);
+    assert(nvctrl_boot(id, 2, 2, 0, 0, b[..]).phase == 3);
+    assert(nvctrl_boot(id, 3, 3, 1, 0, "").offset == 270336);
+    assert(nvctrl_init(1, 2, 3, 4, b.as_mut_slice()) == 0);
+    w(b.as_mut_slice(), 4, 80); w(b.as_mut_slice(), 16, 56); w(b.as_mut_slice(), 24, 0x1010001);
+    w(b.as_mut_slice(), 28, 16); w(b.as_mut_slice(), 40, 0);
+    put(b.as_mut_slice(), 64, 0x120001020); put(b.as_mut_slice(), 72, 0x7000);
+    let state = nvctrl_boot(id, 4, 4, 0, 0, b[..]);
+    assert(state.phase == 6 && state.bar1 == 0x7000 && state.tail == 1);
+    return id;
+}
+@test
+fn boot_and_shutdown() can(Panic, LockLevel <= 3) {
+    let id = running();
+    assert(nvctrl_boot(id, 6, 5, 2, 0, "").phase == 7);
+    assert(nvctrl_boot(id, 7, 6, 0, 0, "").error == BUSY);
+    assert(nvctrl_boot(id, 7, 7, 0x80000000, 0, "").phase == 8);
+    assert(nvctrl_boot(id, 11, 8, 1, 0, "").phase == 0);
+}
+@test
+fn fifo_and_engines() can(Panic) {
+    let last = Push { address: 0x101000, bytes: 4, flags: 0 };
+    var pushes = [Push { address: 0xff00004000, bytes: 8, flags: 3 }, last];
+    var entries = [123u64; 3];
+    assert(nvctrl_fifo(511, pushes[..1], last, entries.as_mut_slice()[..2]) == u32.MAX && entries[0] == 123);
+    assert(nvctrl_fifo(511, pushes[..], last, entries.as_mut_slice()) == 2 && entries[0] == 0x800008ff00004000);
+    assert(nvctrl_capacity(511, 0, 1) == BUSY && nvctrl_capacity(512, 0, 1) == BOUNDS);
+    assert(nvctrl_passed(514, 510, 512, 1) == 0 && nvctrl_passed(514, 510, 512, 3) == BOUNDS);
+    var words = [0u32; 40];
+    let e = Engines { main: GRAPHICS, compute: COMPUTE, copy: COPY, wake: true };
+    assert(nvctrl_tail(e, false, 0, 0x223000, 5, words.as_mut_slice()) == 40);
+    assert(words[0] == 0x20018000 && words[8] == 0x20012000 && words[16] == 0x20010000 && words[38] == 0x20010008);
+    let comp = Engines { main: COMPUTE, ..default };
+    assert(nvctrl_tail(comp, true, 0, 4096, 1, words.as_mut_slice()) == 22);
+    assert(nvctrl_tail(comp, false, 0, 4096, 2, words.as_mut_slice()) == 8 && words[0] == 0x20012044);
+}
+@test
+fn receipts_and_quarantine() can(Panic, LockLevel <= 3) {
+    let id = nvctrl_open(7, GRAPHICS, 65536, 4096).id;
+    assert(id != 0 && nvctrl_gr(id, 1, COMPUTE, 0, 0).error == 0 && nvctrl_gr(id, 2, COPY, 0, 0).error == 0);
+    assert(nvctrl_gr(id, 3, GRAPHICS, 0, 0).error == 0 && nvctrl_gr(id, 4, 0, 0, 0).error == 0);
+    var words = [0u32; 40]; var entries = [0u64; 2];
+    let pushes = [Push { address: 4096, bytes: 4, flags: 0 }];
+    let ranges = [Resident { base: 4096, bytes: 4, displayed: true, kind: 0, view: 0 }];
+    let start = nvctrl_submit(id, 7, 0, pushes[..0], ranges[..], entries.as_mut_slice()[..1], words.as_mut_slice());
+    assert(start.phase == 2 && start.next == 1 && start.words == 40);
+    assert(nvctrl_gr(id, 8, 0, 0, 1).error == SEQUENCE);
+    assert(nvctrl_gr(id, 7, 1, 0, 1).phase == 3 && nvctrl_gr(id, 8, 0, 0, 2).issued == 1);
+    assert(nvctrl_poll(id, 1, true, 1, 1, 0, 1, 3).error == BUSY);
+    assert(nvctrl_poll(id, 1, true, 1, 1, 1, 1, 4).engine == 1);
+    assert(nvctrl_poll(id, 1, false, 0, 0, 0, 0, 5).error == BUSY);
+    assert(nvctrl_gr(id, 6, 0, 0, 0).error == BUSY);
+    assert(nvctrl_poll(id, 1, false, 0, 0, 0, 1, 6).retired == 1);
+    assert(nvctrl_submit(id, 7, 1, pushes[..], ranges[..], entries.as_mut_slice(), words.as_mut_slice()).error == ADDRESS);
+    assert(nvctrl_submit(id, 7, 1, pushes[..0], ranges[..], entries.as_mut_slice()[..1], words.as_mut_slice()).next == 2);
+    assert(nvctrl_gr(id, 7, 1, 0, 7).error == FAULT);
+    assert(nvctrl_gr(id, 5, 1, 0, 7).error == FAULT && nvctrl_gr(id, 10, 1, 0, 8).phase == 0);
+    assert(nvctrl_gr(id, 6, 0, 0, 0).error == SEQUENCE);
+}
+
+@test
+fn timestamp_deadline_and_failure() can(Panic, LockLevel <= 3) {
+    let p = nvctrl_reserve(1, 0, 25, 4096, 0, 0);
+    assert(nvctrl_display(1, p.ticket, 1, 0, 0, 8) == 0);
+    assert(nvctrl_display(1, p.ticket, 2, 0x40000000, u64.MAX, 2000000008) == BUSY);
+    assert(nvctrl_display(1, p.ticket, 2, 0, 1, 3000000008) == TIMEOUT);
+    assert(nvctrl_display(1, p.ticket, 2, 0x40000000, 2, 3000000009) == FAULT);
+    assert(nvctrl_display(1, p.ticket, 4, 0, 0, 0) == 0);
+}
+
+@test
+fn one_slot_grants() can(Panic) {
+    assert(nvctrl_transfer(63, 0, true, 56).error == BUSY);
+    assert(nvctrl_transfer(0, 0, false, 56).error == BUSY);
+    assert(nvctrl_transfer(64, 0, false, 56).error == 4);
+    assert(nvctrl_transfer(1, 0, false, 4097).error == BOUNDS);
+    let q = nvctrl_transfer(u32.MAX, u32.MAX, true, 57);
+    assert(q.error == 0 && q.count == 58 && q.next == 0);
+    let r = nvctrl_transfer(0, u32.MAX, false, 4096);
+    assert(r.error == 0 && r.next == 0 && r.count == 4096);
+}
+
+@test
+fn object_hash_and_duplicate() can(Panic) {
+    var table = [0u8; 65536];
+    let b = Binding { client: 1, handle: 2, channel: 3, address: 0x10000, bytes: 4096, video: true, tiled: true };
+    let items = [b];
+    let p = nvctrl_bind(table.as_mut_slice(), items[..], true);
+    assert(p.error == 0 && p.object == 8192 && r(table[..], 8192) == 0x100005 && r(table[..], p.hash) == 2);
+    assert(nvctrl_bind(table.as_mut_slice(), items[..], false).error == SEQUENCE && r(table[..], 8224) == 0);
+}
+
+@test
+fn aliases_and_mutation() can(Panic, LockLevel <= 3) {
+    let push = Push { address: 8188, bytes: 8, flags: 0 };
+    var ranges = [Resident { base: 4096, bytes: 4096, displayed: false, kind: 0, view: 1 }, Resident { base: 8192, bytes: 4096, displayed: false, kind: 0, view: 1 }];
+    assert(resident(push, ranges[..]));
+    ranges[1].view = 2; assert(!resident(push, ranges[..]));
+    ranges[1].view = 1; ranges[1].displayed = true;
+    assert(!resident(push, ranges[..]));
+    let id = nvctrl_open(23, GRAPHICS, 65536, 4096).id;
+    let pushes = [push];
+    assert(nvctrl_external(id, 23, pushes[..], ranges[..]).error == ADDRESS);
+    ranges[1].displayed = false;
+    assert(nvctrl_external(id, 23, pushes[..], ranges[..]).error == 0);
+    assert(nvctrl_gr(id, 13, 0, 0, 0).error == BUSY);
+    assert(nvctrl_gr(id, 12, 0, 0, 0).error == 0);
+    var m = Mapping { physical: 65536, bytes: 65536, alignment: 65536, handle: 2, big: true, next_kind: 8, ..default };
+    let e = nvctrl_mapping(0, m);
+    assert(e.error == 0 && e.bytes == 2097152 && e.alignment == 2097152);
+    assert(nvctrl_mapping(1, m).invalidations == 2);
+    m.referenced = true; assert(nvctrl_mapping(1, m).error == BUSY && nvctrl_mapping(2, m).error == BUSY);
+    assert(nvctrl_gr(id, 13, 0, 0, 0).error == 0 && nvctrl_gr(id, 5, 0, 0, 0).error == BUSY);
+    assert(nvctrl_gr(id, 9, 0, 0, 0).error == FAULT);
+    assert(nvctrl_gr(id, 14, 0, 0, 0).error == FAULT && nvctrl_gr(id, 10, 1, 0, 0).error == 0);
+}
+
+@test
+fn assembled_head_window_and_disable() can(Panic) {
+    let t = Timing { width: 1920, height: 1080, ht: 2200, vt: 1125, hs: 2008, he: 2052, vs: 1084, ve: 1089, hz: 148500000, positive: 3 };
+    let m = Mode { t: t, head: 1, window: 3, display: 1, sor: 2, protocol: 1 };
+    let modes = [m]; let twice = [m, m];
+    var out = [0u32; 79];
+    var imp = [0u8; 2048];
+    assert(nvctrl_imp(modes[..], imp.as_mut_slice(), "").error == 0 && r(imp[..], 12) == 148500);
+    assert(nvctrl_imp(twice[..], imp.as_mut_slice(), "").error == BOUNDS);
+    assert(nvctrl_modeset(6, modes[..], 3, 9, out.as_mut_slice()) == 54 && out[0] == 0x42464 && out[20] == 0x42400);
+    assert(nvctrl_modeset(7, modes[..], 3, 9, out.as_mut_slice()) == 6 && out[0] == 0x41184);
+    assert(nvctrl_modeset(0, modes[..], 32, 9, out.as_mut_slice()) == 13 && out[0] == 0x41180 && out[1] == 1);
+    assert(nvctrl_modeset(2, modes[..], 32, 9, out.as_mut_slice()) == 19 && out[16] == 8);
+    assert(nvctrl_modeset(2, modes[..], 3, 9, out.as_mut_slice()) == 79 && out[10] == 0xc2000003 && out[72] == 448);
+    assert(nvctrl_modeset(3, modes[..], 3, 9, out.as_mut_slice()) == 79 && out[10] == 0xc2000103 && out[72] == 464);
+    assert(nvctrl_modeset(4, modes[..], 3, 9, out.as_mut_slice()) == 23 && out[1] == 0x40240 && out[12] == 0);
+    assert(nvctrl_modeset(5, modes[..], 32, 9, out.as_mut_slice()) == 13 && out[1] == 0);
+}
+@test
+fn firmware_topology_and_partner() can(Panic) {
+    var p = [0u8; 144];
+    assert(nvctrl_parameters(0xc56f, 0, p.as_mut_slice()) == 0);
+    w(p.as_mut_slice(), 12, 3); w(p.as_mut_slice(), 16, 56); w(p.as_mut_slice(), 20, 11); w(p.as_mut_slice(), 24, 1);
+    assert(nvctrl_query(p[..], 0xc56f, 0).value == 11);
+    var b = [0u8; 528]; var name = [0u8; 68]; var out = [0u8; 64]; var masks = [0u32; 32];
+    assert(nvctrl_parameters(0, 0, b.as_mut_slice()) == 0);
+    w(b.as_mut_slice(), 8, 0x806); w(b.as_mut_slice(), 16, 2); w(b.as_mut_slice(), 24, 48);
+    name[4] = 65; masks[1] = 7;
+    let t = nvctrl_topology(name[..], b[..], 2, masks[..], out.as_mut_slice());
+    assert(t.error == 0 && t.gpc_count == 1 && t.tpc_count == 3 && t.sm == 86 && out[0] == 65);
+    assert(nvctrl_layout(8, 0x550) && !nvctrl_layout(9, 0x550) && !nvctrl_layout(8, 0x650));
+}
+
+@test
+fn full_receipt_queue_and_timeout() can(Panic, LockLevel <= 3) {
+    let id = nvctrl_open(0, GRAPHICS, 65536, 4096).id;
+    assert(nvctrl_gr(id, 3, GRAPHICS, 0, 0).error == 0 && nvctrl_gr(id, 4, 0, 0, 0).error == 0);
+    var words = [0u32; 40]; var entries = [0u64; 1];
+    let pushes = [Push { address: 4096, bytes: 4, flags: 0 }];
+    let ranges = [Resident { base: 0, bytes: 4, displayed: false, kind: 0, view: 0 }];
+    for i in 0u32..32u32 {
+        let s = nvctrl_submit(id, 0, 0, pushes[..0], ranges[..0], entries.as_mut_slice(), words.as_mut_slice());
+        assert(s.error == 0 && s.slot == i && s.next == i + 1);
+        assert(nvctrl_gr(id, 7, s.next, 0, 0).phase == 3 && nvctrl_gr(id, 8, 0, 0, 0).issued == i + 1);
+    }
+    assert(nvctrl_gr(id, 5, 0, 0, 0).error == BUSY && nvctrl_poll(id, 33, false, 0, 0, 0, 32, 1).error == BOUNDS);
+    assert(nvctrl_poll(id, 32, true, 1, 0, 0, 32, 1).engine == 1);
+    assert(nvctrl_poll(id, 32, false, 0, 0, 0, 32, 2).retired == 1);
+    assert(nvctrl_gr(id, 5, 0, 0, 0).error == 0);
+    assert(nvctrl_poll(id, 32, false, 2, 0, 0, 1, 5).error == BUSY);
+    assert(nvctrl_poll(id, 32, false, 0, 0, 0, 1, 2000000005).error == TIMEOUT);
+    assert(nvctrl_poll(id, 32, false, 0, 0, 0, 32, 2000000006).error == FAULT);
+    assert(nvctrl_gr(id, 10, 1, 0, 0).error == 0);
+}
+
+@test
+fn running_rpc_transaction() can(Panic, LockLevel <= 3) {
+    let id = running();
+    let obj = Object { seq: 2, client: 4, parent: 3, handle: 2, class_id: 0 };
+    let data = [11u8; 4001];
+    var first = [0u8; 4096]; var second = [0u8; 4096];
+    assert(nvctrl_record(obj, data[..], 0, first.as_mut_slice()) == 0);
+    assert(nvctrl_record(obj, data[..], 1, second.as_mut_slice()) == 0);
+    let a = nvctrl_boot(id, 12, 10, 1, 0, first[..]);
+    assert(a.error == 0 && a.tx == 2 && a.offset == 12288 && a.sequence == 3);
+    let b = nvctrl_boot(id, 12, 11, 1, 0, second[..]);
+    assert(b.error == 0 && b.tx == 3 && b.outstanding == 2 && b.sequence == 4);
+    assert(nvctrl_boot(id, 6, 12, 4, 0, "").error == SEQUENCE);
+    assert(nvctrl_boot(id, 13, 13, 1, 0, "").error == BUSY);
+    w(first.as_mut_slice(), 40, 0); w(first.as_mut_slice(), 44, 0);
+    let crc = 0x100000000u64 | (nvctrl_checksum(first[..]) as u64);
+    let reply = nvctrl_boot(id, 13, 14, 3, crc, first[..]);
+    assert(reply.error == 0 && reply.outstanding == 1 && reply.tail == 2);
+    let last = nvctrl_boot(id, 13, 15, 3, 0, second[..]);
+    assert(last.error == 0 && last.outstanding == 0 && last.tail == 3);
+    assert(nvctrl_boot(id, 6, 16, 4, 0, "").phase == 7);
+    assert(nvctrl_boot(id, 11, 17, 1, 0, "").phase == 0);
+}
+@test
+fn corrupt_snapshot_and_stale_sequence() can(Panic, LockLevel <= 3) {
+    for i in 0u32..2u32 {
+        let id = running();
+        let obj = Object { seq: 2, client: 4, parent: 3, handle: 2, class_id: 0 };
+        var b = [0u8; 4096];
+        assert(nvctrl_record(obj, "", 0, b.as_mut_slice()) == 0);
+        assert(nvctrl_boot(id, 12, 10, 1, 0, b[..]).error == 0);
+        w(b.as_mut_slice(), 40, 0); w(b.as_mut_slice(), 44, 0);
+        let crc = 0x100000000u64 | (nvctrl_checksum(b[..96]) as u64);
+        if i == 0 { b[65] ^= 1; } else { b[48] = 1; }
+        let res = nvctrl_boot(id, 13, 12, 2, if i == 0 { crc } else { 0u64 }, b[..]);
+        assert(res.phase == 9 && res.error == (if i == 0 { 5u32 } else { SEQUENCE }));
+        assert(nvctrl_boot(id, 11, 13, 1, 0, "").phase == 0);
+    }
+}

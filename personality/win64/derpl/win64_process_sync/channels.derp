@@ -1,0 +1,144 @@
+import std.alloc.vec.{ Vec };
+import model.{ WpsResult, ok, pair, fail, min, ARG, OOM, PENDING, DENIED, Alias };
+
+fn lower(b: u8) -> u8 {
+    if b == 92 { return 47; }
+    if b >= 65 && b <= 90 { return b + 32; }
+    return b;
+}
+
+pub fn valid_name(s: Slice[u8]) -> bool {
+    if s.len() < 10 || (s[2] != 46 && s[2] != 63) || lower(s[9]) == 47 { return false; }
+    let prefix = "//./pipe/";
+    for i in 0usize..s.len() {
+        if s[i] == 0 || (i < 9 && i != 2 && lower(s[i]) != prefix[i]) { return false; }
+    }
+    return true;
+}
+
+pub fn same_name(a: Slice[u8], b: Slice[u8]) -> bool {
+    if a.len() != b.len() || a.len() < 10 { return false; }
+    for i in 9usize..a.len() {
+        if lower(a[i]) != lower(b[i]) { return false; }
+    }
+    return true;
+}
+
+pub fn capacity(n: u32, runtime: bool) -> usize {
+    if n == 0 { return 65536; }
+    if runtime && n < 4096 { return 4096; }
+    return min(n as usize, 16777216);
+}
+
+pub linear struct Stream {
+    cap: usize, head: usize, bytes: Vec[u8], frames: Vec[usize],
+}
+
+impl Stream {
+
+    pub fn new(cap: usize) -> Stream {
+        return Stream { cap: cap, head: 0, bytes: Vec::[u8].new(), frames: Vec::[usize].new() };
+    }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Stream { cap: _, head: _, bytes, frames } = move self;
+        (move bytes).dispose();
+        (move frames).dispose();
+    }
+
+    pub fn clear(inout self) {
+        self.bytes.clear();
+        self.frames.clear();
+        self.head = 0;
+    }
+
+    pub fn available(self) -> usize { return self.bytes.len() - self.head; }
+
+    pub fn first(self) -> usize {
+        if self.frames.len() == 0 { return 0; }
+        return self.frames.as_slice()[0];
+    }
+
+    fn send(inout self, src: Slice[u8], framed: bool) -> WpsResult can(Alloc) {
+        if src.len() == 0 { return ok(0); }
+        if framed && src.len() > self.cap { return fail(ARG); }
+        let n = min(src.len(), self.cap - self.available());
+        if n == 0 || (framed && n < src.len()) { return fail(PENDING); }
+        if self.head > 0 && self.bytes.len() + n > self.cap {
+            let live = self.available();
+            for i in 0usize..live { self.bytes.as_mut_slice()[i] = self.bytes.as_slice()[self.head + i]; }
+            self.bytes.truncate(live);
+            self.head = 0;
+        }
+        if framed { try self.frames.reserve(1) else |e| return fail(OOM); }
+        try self.bytes.extend_from_slice(src[..n]) else |e| return fail(OOM);
+        if framed { try self.frames.push(n) else |e| return fail(OOM); }
+        return ok(n as u64);
+    }
+
+    fn receive(inout self, dst: MutSlice[u8], message: bool, peek: bool, broken: bool) -> WpsResult {
+        let live = self.available();
+        if live == 0 && !peek && (broken || dst.len() != 0) {
+            return fail(if broken { 109u32 } else { PENDING });
+        }
+        let frame = self.first();
+        let n = min(dst.len(), if message { frame } else { live });
+        for i in 0usize..n { dst[i] = self.bytes.as_slice()[i + self.head]; }
+        var r = pair(n as u64, live as u64);
+        if n < frame {
+            r.flags = (frame - n) as u32;
+            if message && !peek && n > 0 { r.error = 234; }
+        }
+        if peek { return r; }
+        self.head += n;
+        var left = n;
+        while left != 0 && self.frames.len() > 0 {
+            let size = self.first();
+            if left < size {
+                self.frames.as_mut_slice()[0] -= left;
+                break;
+            }
+            let _ = self.frames.remove(0);
+            left -= size;
+        }
+        if self.head == self.bytes.len() { self.clear(); }
+        return r;
+    }
+}
+
+pub linear struct Pipe {
+    pub id: u64, pub server: u32, pub client: u32, pub state: u32, pub generation: u64,
+    pub limit: u32, pub framed: bool, pub direction: u32, pub name: Vec[u8], pub incoming: Stream, pub outgoing: Stream,
+}
+
+impl Pipe {
+
+    pub fn dispose(own self) can(Alloc) {
+        let Pipe {
+            id: _, server: _, client: _, state: _, generation: _, limit: _, framed: _, direction: _, name, incoming, outgoing
+        } = move self;
+        (move name).dispose();
+        (move incoming).dispose();
+        (move outgoing).dispose();
+    }
+
+    pub fn valid(self, a: Alias) -> bool { return a.side == 0 || a.generation == self.generation; }
+
+    pub fn send(inout self, a: Alias, src: Slice[u8]) -> WpsResult can(Alloc) {
+        if !self.valid(a) || self.state == 4 { return fail(233); }
+        if (a.access & 2) == 0 { return fail(DENIED); }
+        if self.state == 3 { return fail(109); }
+        if self.state == 1 { return fail(536); }
+        if a.side == 0 { return self.outgoing.send(src, self.framed); }
+        return self.incoming.send(src, self.framed);
+    }
+
+    pub fn receive(inout self, a: Alias, dst: MutSlice[u8], peek: bool) -> WpsResult {
+        if !self.valid(a) || self.state == 4 { return fail(233); }
+        if (a.access & 1) == 0 { return fail(DENIED); }
+        if self.state == 1 { return fail(536); }
+        let message = self.framed && (peek || (a.mode & 2) != 0);
+        if a.side == 0 { return self.incoming.receive(dst, message, peek, self.state == 3); }
+        return self.outgoing.receive(dst, message, peek, self.state == 3);
+    }
+}

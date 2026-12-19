@@ -1,0 +1,102 @@
+import std.core.text.{ slice_eq, slice_contains };
+import search.{ resolve, device };
+import extensions.{ DEVICE_COUNT, device_name };
+
+pub const SURFACE: Slice[u8] = "VK_KHR_surface";
+pub const WIN32: Slice[u8] = "VK_KHR_win32_surface";
+pub const WIN32_INFO: u32 = 1000009000;
+
+@view
+struct Names { bytes: Slice[u8], ends: Slice[usize] }
+
+fn at(names: Names, i: usize) -> Slice[u8] {
+    if i >= names.ends.len() { return ""; }
+    let first = if i == 0 { 0usize } else { names.ends[i - 1] };
+    let end = names.ends[i];
+    if first > end || end > names.bytes.len() { return ""; }
+    return names.bytes[first..end];
+}
+
+fn seen(names: Names, limit: usize, key: Slice[u8]) -> bool {
+    for i in 0usize..limit {
+        if slice_eq(at(names, i), key) { return true; }
+    }
+    return false;
+}
+
+pub linear struct Plan { count: usize }
+
+impl Plan {
+    pub fn new() -> Plan { return Plan { count: 0 }; }
+
+    pub fn append(inout self, dst: MutSlice[usize], index: usize) {
+        let n = self.count;
+        if n < dst.len() { dst[n] = index; }
+        if n < 0xffffffffffffffffusize { self.count = n + 1; }
+    }
+
+    pub fn finish(own self) -> usize {
+        let Plan { count } = move self;
+        return count;
+    }
+}
+
+fn instance(names: Names, requested: usize, dst: MutSlice[usize]) -> usize {
+    var plan = Plan.new();
+    var win32 = false;
+    var surface = false;
+    for i in 0usize..requested {
+        let name = at(names, i);
+        if slice_eq(name, WIN32) {
+            win32 = true;
+        } else {
+            if slice_eq(name, SURFACE) { surface = true; }
+            plan.append(dst, i);
+        }
+    }
+    let added = win32 && !surface;
+    if added { plan.append(dst, names.ends.len()); }
+    for i in requested..names.ends.len() {
+        let name = at(names, i);
+        if slice_eq(name, WIN32) || slice_contains(name, "debug_re\x70ort") { continue; }
+        if added && slice_eq(name, SURFACE) { continue; }
+        if !seen(names, i, name) { plan.append(dst, i); }
+    }
+    return (move plan).finish();
+}
+
+fn devices(names: Names, requested: usize, dst: MutSlice[usize]) -> usize {
+    var plan = Plan.new();
+    var ext_address = false;
+    for i in 0usize..requested {
+        let name = at(names, i);
+        if slice_eq(name, "VK_EXT_buffer_device_address") { ext_address = true; }
+        if !seen(names, i, name) { plan.append(dst, i); }
+    }
+    // Store the first advertised index at each preference rank.
+    var slots = [names.ends.len(); DEVICE_COUNT];
+    for i in requested..names.ends.len() {
+        let rank = resolve(device(), at(names, i), false) as usize;
+        if rank < DEVICE_COUNT && slots[rank] == names.ends.len() { slots[rank] = i; }
+    }
+    for j in 0usize..DEVICE_COUNT {
+        if slots[j] == names.ends.len() { continue; }
+        let name = device_name(j);
+        if ext_address && slice_eq(name, "VK_KHR_buffer_device_address") { continue; }
+        if !seen(names, requested, name) { plan.append(dst, slots[j]); }
+    }
+    return (move plan).finish();
+}
+
+pub fn merge(bytes: Slice[u8], ends: Slice[usize], requested: usize, dst: MutSlice[usize], for_device: bool) -> usize {
+    if requested > ends.len() { return 0xffffffffffffffffusize; }
+    var end = 0usize;
+    for i in 0usize..ends.len() {
+        if ends[i] < end || ends[i] > bytes.len() { return 0xffffffffffffffffusize; }
+        end = ends[i];
+    }
+    if end != bytes.len() { return 0xffffffffffffffffusize; }
+    let names = Names { bytes, ends };
+    if for_device { return devices(names, requested, dst); }
+    return instance(names, requested, dst);
+}

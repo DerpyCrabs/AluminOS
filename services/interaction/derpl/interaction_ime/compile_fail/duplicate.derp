@@ -1,0 +1,6 @@
+import session.{ Transaction };
+// DL3102
+fn duplicate(own tx: Transaction, apply: fn(own Transaction)) {
+    apply(move tx);
+    apply(move tx);
+}

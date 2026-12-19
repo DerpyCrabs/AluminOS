@@ -1,0 +1,250 @@
+import state.{ World, Lease, Meta, LISTEN, CONNECTED, CONNECTING, FAILED, CLOSED };
+import data.{ fail, enqueue, consume, drain_bytes };
+import events.{ depth };
+import wire.{ WwsResult, err, ok, Endpoint, min };
+
+@repr(C)
+pub struct WwsAction {
+    pub ticket: u64 = 0, pub token: u64 = 0, pub id: u64 = 0, pub pid: u32 = 0, pub kind: u32 = 0,
+    pub ip: u32 = 0, pub service: u16 = 0, pub local: u16 = 0, pub capacity: usize = 0, pub size: usize = 0
+}
+fn discard(inout w: World, id: u64, keep_tx: bool) can(Alloc) {
+    var i = w.chunks.len();
+    while i > 0 {
+        i -= 1;
+        if w.chunks.at[i].id == id && (!keep_tx || !w.chunks.at[i].transmit) {
+            if let Some(c) = w.chunks.remove(i) { (move c).dispose(); }
+        }
+    }
+}
+pub fn retire(inout w: World, m: Meta) can(Alloc) {
+    var keep = false;
+    for i in 0usize..w.native.len() {
+        let t = inout w.native.at[i];
+        if t.id == m.id && t.kind == 1 && m.phase != LISTEN && !m.udp { keep = true; }
+        if t.id == m.id && t.kind == 0 {
+            t.kind = if m.udp { 4u32 } else { 1u32 };
+            if !m.udp && m.phase != LISTEN { keep = true; }
+        }
+    }
+    discard(inout w, m.id, keep);
+}
+fn detach(inout w: World, i: usize) can(Alloc) {
+    let m = w.sockets.at[i].m;
+    if let Some(j) = w.index(m.peer) { w.sockets.at[j].m.peer = 0; w.sockets.at[j].m.eof = true; }
+    w.release(m.pid, m.selection.event); retire(inout w, m);
+    if let Some(v) = w.sockets.remove(i) { (move v).dispose(); }
+}
+pub fn remove_socket(inout w: World, h: u64) can(Alloc) {
+    var i = w.sockets.len();
+    while i > 0 {
+        i -= 1;
+        let m = w.sockets.at[i].m;
+        if m.id == h || (m.listener == h && m.queued) { detach(inout w, i); }
+    }
+}
+fn capacity(w: World, m: Meta) -> usize {
+    if m.udp { return if depth(w, m.id, false, true) >= 64 { 0usize } else { 65507usize }; }
+    let max = if m.options.rcv < 262144 { 262144usize } else { m.options.rcv as usize };
+    let used = depth(w, m.id, false, false);
+    return if used >= max || m.eof { 0usize } else { max - used };
+}
+fn listeners(w: World, h: u64) -> usize {
+    var n = 0usize;
+    for i in 0usize..w.native.len() { if w.native.at[i].id == h && w.native.at[i].kind == 0 { n += 1; } }
+    return n;
+}
+// Iterate by descriptor. Kinds 1, 2, 3 open TCP, UDP and listener sockets.
+// Kind 4 polls an established endpoint. Kind 5 sends FIN after draining.
+pub fn next_socket(w: World, after: u64) -> WwsAction {
+    for i in 0usize..w.sockets.len() {
+        let m = w.sockets.at[i].m;
+        if m.id <= after || !m.native || m.queued || m.phase == FAILED || m.phase == CLOSED { continue; }
+        var a = WwsAction { id: m.id, pid: m.pid, token: m.token, ip: m.remote.ip, service: m.remote.service, local: m.local.service, ..default };
+        if m.phase == LISTEN {
+            if listeners(w, m.id) >= min(4, m.backlog) { continue; }
+            a.kind = 3;
+        } else if m.token == 0 { a.kind = if m.udp { 2u32 } else { 1u32 }; }
+        else {
+            a.kind = 4; a.capacity = capacity(w, m);
+            a.size = depth(w, m.id, true, m.udp);
+            if m.fin && a.size == 0 { a.kind = 5; }
+        }
+        return a;
+    }
+    return WwsAction { ..default };
+}
+pub fn register(inout w: World, h: u64, token: u64, ip: u32, s: u16) -> WwsResult can(Alloc) {
+    let Some(i) = w.index(h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if token == 0 || !m.native || m.token != 0 || m.phase == FAILED || m.phase == CLOSED { return err(10022); }
+    if m.phase == LISTEN && listeners(w, h) >= min(4, m.backlog) { return err(10055); }
+    for k in 0usize..w.native.len() { if w.native.at[k].token == token { return err(10022); } }
+    try w.native.push(Lease { id: h, token: token, ..default }) else |e| return err(10055);
+    if m.phase != LISTEN {
+        w.sockets.at[i].m.token = token;
+        if s != 0 { w.sockets.at[i].m.local.service = s; }
+        if ip != 0 { w.sockets.at[i].m.local.ip = ip; }
+        else if m.local.ip == 0 { w.sockets.at[i].m.local.ip = w.config.ip; }
+    }
+    return ok(0);
+}
+pub fn listener(w: World, at: usize) -> WwsAction {
+    for i in at..w.native.len() {
+        let t = w.native.at[i];
+        if t.kind != 0 { continue; }
+        if let Some(j) = w.index(t.id) {
+            let m = w.sockets.at[j].m;
+            if m.phase == LISTEN { return WwsAction { ticket: (i + 1) as u64, id: t.id, token: t.token, pid: m.pid, local: m.local.service, ..default }; }
+        }
+    }
+    return WwsAction { ..default };
+}
+pub fn incoming(inout w: World, h: u64, token: u64, ip: u32, s: u16, valid: bool) -> WwsResult can(Alloc) {
+    let Some(i) = w.index(h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if m.phase != LISTEN { return err(10022); }
+    for k in 0usize..w.native.len() {
+        let t = w.native.at[k];
+        if t.id != h || t.token != token || t.kind != 0 { continue; }
+        if !valid || w.pending(h) >= m.backlog { w.native.at[k].kind = 1; return err(10061); }
+        let r = w.create(m.pid, m.af, 1, 6);
+        if r.error != 0 { return r; }
+        w.native.at[k].id = r.value;
+        let j = w.sockets.len() - 1;
+        let c = inout w.sockets.at[j].m;
+        c.native = true;
+        c.writable = true;
+        c.token = token;
+        c.phase = CONNECTED;
+        c.queued = true;
+        c.listener = h;
+        c.local = m.local; if c.local.ip == 0 { c.local.ip = w.config.ip; }
+        c.remote = Endpoint { ip: ip, service: s, ..default };
+        c.options.only = m.options.only;
+        c.options.ip = m.options.ip;
+        return r;
+    }
+    return err(1168);
+}
+pub fn update(inout w: World, h: u64, token: u64, phase: u32, code: u32, writable: bool, eof: bool) -> WwsResult can(Alloc) {
+    let Some(i) = w.index(h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if !m.native || m.token != token || m.phase == LISTEN || m.phase == FAILED || m.phase == CLOSED { return err(10022); }
+    if code == 10035 { return err(997); }
+    if phase == FAILED || phase == CLOSED || code != 0 {
+        w.sockets.at[i].m.writable = false;
+        if !m.udp && !m.options.stop_rx && depth(w, h, false, false) > 0 { return err(997); }
+        if w.reserved(h) {
+            w.sockets.at[i].m.eof = true;
+            return err(997);
+        }
+        if m.phase != CONNECTING && (phase == CLOSED || m.eof) && code == 0 {
+            w.sockets.at[i].m.phase = CLOSED; w.sockets.at[i].m.eof = true;
+        } else {
+            let reason = if m.udp && m.token == 0 && m.local.service != 0 && code == 10049 { 10048u32 } else if code != 0 { code } else if m.phase == CONNECTING { 10061u32 } else { 10054u32 };
+            fail(inout w.sockets.at[i].m, reason);
+        }
+        retire(inout w, m); return ok(0);
+    }
+    if token == 0 { return err(10022); }
+    if phase == CONNECTED && m.phase == CONNECTING { w.sockets.at[i].m.phase = CONNECTED; w.sockets.at[i].m.deadline = 0; }
+    w.sockets.at[i].m.writable = writable;
+    if eof { w.sockets.at[i].m.eof = true; }
+    return ok(0);
+}
+pub fn tick(inout w: World, now: u64) can(Alloc) {
+    for i in 0usize..w.sockets.len() {
+        let m = w.sockets.at[i].m;
+        if m.phase == CONNECTING && m.deadline != 0 && now >= m.deadline {
+            fail(inout w.sockets.at[i].m, 10060); retire(inout w, m);
+        }
+    }
+}
+pub fn feed(inout w: World, h: u64, token: u64, ip: u32, s: u16, b: Slice[u8]) -> WwsResult can(Alloc) {
+    let Some(i) = w.index(h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if !m.native || token == 0 || m.token != token || m.phase == CLOSED || m.phase == FAILED { return err(10022); }
+    if m.udp && m.phase == CONNECTED && (ip != m.remote.ip || s != m.remote.service) { return ok(0); }
+    let cap = capacity(w, m);
+    if cap == 0 { return err(10035); }
+    if m.udp && b.len() > 65507 { return err(10040); }
+    if !m.udp && b.len() == 0 { return ok(0); }
+    return enqueue(inout w, h, false, Endpoint { ip: ip, service: s, ..default }, b[..min(b.len(), cap)]);
+}
+pub fn outbound(w: World, token: u64, b: MutSlice[u8]) -> WwsAction {
+    for i in 0usize..w.native.len() {
+        let t = w.native.at[i]; if t.token != token { continue; }
+        let Some(j) = w.index(t.id) else { continue; };
+        let m = w.sockets.at[j].m;
+        if t.kind != 0 || m.phase == LISTEN { continue; }
+        var d = Endpoint { ..default };
+        let n = if m.udp { b.len() } else { min(b.len(), 65536) };
+        let r = drain_bytes(w, t.id, true, m.udp, b[..n], inout d);
+        if r.error != 0 { break; }
+        return WwsAction { id: t.id, token: token, ip: d.ip, service: d.service, size: r.value as usize, kind: if m.udp { 2u32 } else { 1u32 }, ..default };
+    }
+    return WwsAction { ..default };
+}
+pub fn sent(inout w: World, h: u64, token: u64, n: usize, fin: bool) -> WwsResult can(Alloc) {
+    let Some(i) = w.index(h) else { return err(10038); };
+    let m = w.sockets.at[i].m;
+    if token == 0 || token != m.token { return err(10022); }
+    if fin {
+        if !m.fin || depth(w, h, true, false) != 0 { return err(10022); }
+        w.sockets.at[i].m.fin = false; return ok(0);
+    }
+    if !m.udp && n > depth(w, h, true, false) { return err(10022); }
+    if m.udp {
+        for k in 0usize..w.chunks.len() {
+            let c = w.chunks.at[k];
+            if c.id == h && c.transmit {
+                if c.data.len() != n { return err(10022); }
+                break;
+            }
+        }
+        if depth(w, h, true, true) == 0 { return err(10022); }
+    }
+    consume(inout w, h, true, m.udp, n); return ok(0);
+}
+// Kinds 1..4 request close, state, release and UDP close. Kind 5 drains staged bytes.
+pub fn action(inout w: World, now: u64, b: MutSlice[u8]) -> WwsAction {
+    for i in 0usize..w.native.len() {
+        let t = w.native.at[i];
+        if t.kind == 0 || t.ticket != 0 || w.seq == u64.MAX { continue; }
+        var kind = t.kind; var size = 0usize;
+        if kind == 1 && depth(w, t.id, true, false) > 0 {
+            if t.deadline == 0 { w.native.at[i].deadline = saturating_add(now, 3000u64); }
+            if now < w.native.at[i].deadline {
+                if b.len() == 0 { continue; }
+                var d = Endpoint { ..default };
+                let r = drain_bytes(w, t.id, true, false, b[..min(65536, b.len())], inout d);
+                kind = 5; size = r.value as usize;
+            }
+        }
+        w.seq += 1; w.native.at[i].ticket = w.seq; w.native.at[i].last = size as u64;
+        return WwsAction { ticket: w.seq, id: t.id, kind: kind, token: t.token, size: size, ..default };
+    }
+    return WwsAction { ..default };
+}
+pub fn ack(inout w: World, ticket: u64, now: u64, success: bool, drained: bool, n: usize) -> WwsResult can(Alloc) {
+    for i in 0usize..w.native.len() {
+        let t = w.native.at[i];
+        if t.ticket != ticket || ticket == 0 { continue; }
+        if n as u64 > t.last { return err(10022); }
+        w.native.at[i].ticket = 0;
+        if !success { return ok(0); }
+        if t.last != 0 {
+            consume(inout w, t.id, true, false, n);
+            if drained { discard(inout w, t.id, false); }
+        } else if t.kind == 1 {
+            discard(inout w, t.id, false);
+            w.native.at[i].kind = 2;
+            w.native.at[i].deadline = saturating_add(now, 3000u64);
+        } else if t.kind == 2 {
+            if drained || now >= t.deadline { w.native.at[i].kind = 3; }
+        } else { let _ = w.native.remove(i); }
+        return ok(0);
+    }
+    return err(1168);
+}

@@ -1,0 +1,4 @@
+import wsi.{ Plan };
+
+// DL3101
+fn abandon(own plan: Plan) {}

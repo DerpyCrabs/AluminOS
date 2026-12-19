@@ -1,0 +1,246 @@
+import wire.{ OK, IO, UNSUP, FAILED };
+import graph.{ HdaWidget, HdaList, HdaQuery, connections, kind, digital, ask };
+import pcm.{ WIRE };
+
+// Gains use bit 7 for presence so a real zero gain still programs the amp.
+@repr(C)
+pub struct HdaRoute {
+    pub codec: u8 = 0u8, pub pin: u8 = 0u8, pub dac: u8 = 0u8, pub selector: u8 = 0u8,
+    pub digital: bool = false, pub via: u8 = 0u8, pub select: bool = false, pub input: u8 = 0u8,
+    pub input_gain: u8 = 0u8, pub output_gain: u8 = 0u8, pub pin_gain: u8 = 0u8, pub dac_gain: u8 = 0u8,
+    pub eapd: bool = false, pub headphone: bool = false,
+}
+@repr(C)
+pub struct HdaPath {
+    pub pin: HdaWidget, pub via: HdaWidget, pub has_via: bool = false, pub dac: HdaWidget,
+    pub list: HdaList, pub phase: u8 = 0u8, pub route: HdaRoute,
+}
+
+fn index(list: HdaList, target: u8) -> usize
+ensures(result <= 256usize) {
+    for i in 0usize..256usize {
+        if i >= list.len { break; }
+        if list.nodes[i] == target { return i; }
+    }
+    return 256usize;
+}
+
+fn amp(w: HdaWidget, input: bool) -> HdaQuery
+ensures(result.action <= 1u32) {
+    let source = if (w.capabilities & 8u32) != 0u32 { w.node } else { w.group };
+    return ask(w.codec, source, if input { 0xf000du32 } else { 0xf0012u32 });
+}
+
+fn compatible(pin: HdaWidget, dac: HdaWidget) -> bool
+ensures(!result || (pin.codec == dac.codec && pin.group == dac.group && (dac.pcm & 0x20040u32) == 0x20040u32)) {
+    return kind(pin) == 4u8 && (pin.pin_caps & 16u32) != 0u32 && kind(dac) == 0u8 &&
+    digital(pin) == digital(dac) && (dac.capabilities & 1u32) != 0u32 &&
+    pin.codec == dac.codec && pin.group == dac.group && (dac.formats & 1u32) != 0u32 && (dac.pcm & 0x20040u32) == 0x20040u32;
+}
+
+pub fn select_route(inout p: HdaPath, reply: u32) -> HdaQuery
+ensures(result.action <= 1u32) {
+    let pin = p.pin;
+    let dac = p.dac;
+    let via = p.via;
+    let reject = HdaQuery { status: UNSUP, ..default };
+    let gain = ((reply & 127u32) | 128u32) as u8;
+    if p.phase == 0u8 {
+        if !compatible(pin, dac) { return reject; }
+        let q = connections(inout p.list, pin, reply);
+        if q.action != 0u32 || q.status != OK { return q; }
+        let selector = index(p.list, if p.has_via { via.node } else { dac.node });
+        if selector >= 256usize { return reject; }
+        p.route = HdaRoute { codec: pin.codec, pin: pin.node, dac: dac.node, selector: selector as u8, digital: digital(pin), ..default };
+        if p.has_via {
+            if digital(pin) || digital(via) || via.codec != pin.codec || via.group != pin.group ||
+            (kind(via) != 2u8 && kind(via) != 3u8) { return reject; }
+            p.list = HdaList { nodes: [0u8; 256], ..default };
+            p.phase = 1u8;
+        } else { p.phase = 4u8; }
+    }
+    if p.phase == 1u8 {
+        let q = connections(inout p.list, via, reply);
+        if q.action != 0u32 || q.status != OK { return q; }
+        let input = index(p.list, dac.node);
+        if input >= 256usize { return reject; }
+        p.route.via = via.node;
+        p.route.input = input as u8;
+        p.route.select = kind(via) == 3u8;
+        p.phase = 2u8;
+        if (via.capabilities & 2u32) != 0u32 { return amp(via, true); }
+    }
+    if p.phase == 2u8 {
+        if (via.capabilities & 2u32) != 0u32 {
+            if p.route.input > 15u8 { return reject; }
+            p.route.input_gain = gain;
+        }
+        p.phase = 3u8;
+        if (via.capabilities & 4u32) != 0u32 { return amp(via, false); }
+    }
+    if p.phase == 3u8 {
+        if (via.capabilities & 4u32) != 0u32 { p.route.output_gain = gain; }
+        p.phase = 4u8;
+    }
+    if p.phase == 4u8 {
+        if digital(pin) { return HdaQuery { ..default }; }
+        let device = (pin.configuration >> 20u32) & 15u32;
+        if (pin.configuration >> 30u32) == 1u32 || device > 2u32 { return reject; }
+        p.route.eapd = (pin.pin_caps & 65536u32) != 0u32;
+        p.route.headphone = device == 2u32 && (pin.pin_caps & 8u32) != 0u32;
+        p.phase = 5u8;
+        if (pin.capabilities & 4u32) != 0u32 { return amp(pin, false); }
+    }
+    if p.phase == 5u8 {
+        if (pin.capabilities & 4u32) != 0u32 { p.route.pin_gain = gain; }
+        p.phase = 6u8;
+        if (dac.capabilities & 4u32) != 0u32 { return amp(dac, false); }
+    }
+    if p.phase != 6u8 { return HdaQuery { status: FAILED, ..default }; }
+    if (dac.capabilities & 4u32) != 0u32 { p.route.dac_gain = gain; }
+    return HdaQuery { ..default };
+}
+
+@repr(C)
+pub struct HdaPacket { pub len: usize = 0usize, pub data: [u8; 32] }
+
+pub fn stereo() -> HdaPacket
+ensures(result.len == 14usize) {
+    var p = HdaPacket { len: 14usize, data: [0u8; 32] };
+    p.data[0] = 0x84u8;
+    p.data[1] = 1u8;
+    p.data[2] = 10u8;
+    p.data[3] = 0x70u8;
+    p.data[4] = 1u8;
+    return p;
+}
+
+@repr(C)
+pub struct HdaProgram {
+    pub phase: u8 = 0u8, pub index: usize = 0usize, pub size: usize = 0usize,
+    pub tag: u8 = 0u8, pub disable: bool = false, pub packet: HdaPacket,
+}
+
+fn analog(inout s: HdaProgram, r: HdaRoute, reply: u32) -> HdaQuery
+ensures(result.action <= 1u32) {
+    let c = r.codec;
+    if s.phase <= 10u8 && r.select { s.phase = 11u8; return ask(c, r.via, 0x70100u32 | (r.input as u32)); }
+    if s.phase <= 11u8 && r.input_gain != 0u8 {
+        s.phase = 12u8;
+        return ask(c, r.via, 0x37000u32 | ((r.input as u32) << 8u32) | ((r.input_gain as u32) & 127u32));
+    }
+    if s.phase <= 12u8 && r.output_gain != 0u8 {
+        s.phase = 13u8;
+        return ask(c, r.via, 0x3b000u32 | ((r.output_gain as u32) & 127u32));
+    }
+    if s.phase <= 13u8 { s.phase = 14u8; return ask(c, r.dac, 0x20000u32 | (WIRE as u32)); }
+    if s.phase == 14u8 { s.phase = 15u8; return ask(c, r.dac, 0x70600u32 | ((s.tag as u32) << 4u32)); }
+    if s.phase <= 15u8 && r.pin_gain != 0u8 { s.phase = 16u8; return ask(c, r.pin, 0x3b000u32 | ((r.pin_gain as u32) & 127u32)); }
+    if s.phase <= 16u8 && r.dac_gain != 0u8 { s.phase = 17u8; return ask(c, r.dac, 0x3b000u32 | ((r.dac_gain as u32) & 127u32)); }
+    if s.phase <= 17u8 && r.eapd { s.phase = 18u8; return ask(c, r.pin, 0xf0c00u32); }
+    if s.phase == 18u8 { s.phase = 19u8; return ask(c, r.pin, 0x70c02u32 | (reply & 255u32)); }
+    if s.phase <= 19u8 { s.phase = 20u8; return ask(c, r.pin, if r.headphone { 0x707c0u32 } else { 0x70740u32 }); }
+    return HdaQuery { ..default };
+}
+
+fn packet_byte(packet: HdaPacket, i: usize) -> u32
+ensures(result <= 255u32 && (i < packet.len || result == 0u32)) {
+    if i >= packet.len || i >= 32usize { return 0u32; }
+    return packet.data[i] as u32;
+}
+
+fn display(inout s: HdaProgram, r: HdaRoute, reply: u32) -> HdaQuery
+ensures(result.action <= 1u32)
+ensures(result.status != OK || result.action != 0u32 || (s.phase == 28u8 && (reply & 255u32) == 1u32)) {
+    let c = r.codec;
+    let pin = r.pin;
+    let dac = r.dac;
+    let tag = (s.tag as u32) << 4u32;
+    let err = HdaQuery { status: IO, ..default };
+    match s.phase {
+        10u8 => { s.phase = 11u8; return ask(c, dac, 0x72d01u32); },
+        11u8 => { s.phase = 12u8; return ask(c, dac, 0x20000u32 | (WIRE as u32)); },
+        12u8 => { s.phase = 13u8; s.index = 0usize; return ask(c, dac, 0x70600u32 | tag); },
+        13u8 => {
+            if s.index < 8usize {
+                let slot = s.index as u32;
+                s.index += 1usize;
+                let channel = if slot < 2u32 { slot } else { 15u32 };
+                return ask(c, pin, 0x73400u32 | (channel << 4u32) | slot);
+            }
+            s.phase = 14u8;
+            s.index = 0usize;
+            return ask(c, pin, 0x73000u32);
+        },
+        14u8 => {
+            if s.index < s.size {
+                let v = packet_byte(s.packet, s.index);
+                s.index += 1usize;
+                return ask(c, pin, 0x73100u32 | v);
+            }
+            s.phase = 15u8;
+            s.index = 0usize;
+            return ask(c, pin, 0x73000u32);
+        },
+        15u8 => { s.phase = 16u8; return ask(c, pin, 0xf3100u32); },
+        16u8 => {
+            if s.index >= s.size || reply != packet_byte(s.packet, s.index) { return err; }
+            s.index += 1usize;
+            if s.index < s.size { return ask(c, pin, 0xf3100u32); }
+            s.phase = 17u8;
+            return ask(c, dac, 0x70e00u32);
+        },
+        17u8 => { s.phase = 18u8; return ask(c, dac, 0x70d01u32); },
+        18u8 => { s.phase = 19u8; return ask(c, pin, 0x70740u32); },
+        19u8 => { s.phase = 20u8; return ask(c, pin, 0x73000u32); },
+        20u8 => { s.phase = 21u8; return ask(c, pin, 0x732c0u32); },
+        21u8 => { s.phase = 22u8; return ask(c, pin, 0xf0100u32); },
+        22u8 => { if reply != (r.selector as u32) { return err; } s.phase = 23u8; return ask(c, dac, 0xf2d00u32); },
+        23u8 => { if reply != 1u32 { return err; } s.phase = 24u8; return ask(c, dac, 0xf0600u32); },
+        24u8 => { if reply != tag { return err; } s.phase = 25u8; return ask(c, pin, 0xf0700u32); },
+        25u8 => { if reply != 64u32 { return err; } s.phase = 26u8; return ask(c, pin, 0xf3200u32); },
+        26u8 => { if reply != 192u32 { return err; } s.phase = 27u8; return ask(c, dac, 0xa0000u32); },
+        27u8 => { if reply != (WIRE as u32) { return err; } s.phase = 28u8; return ask(c, dac, 0xf0d00u32); },
+        28u8 => { if (reply & 255u32) != 1u32 { return err; } return HdaQuery { ..default }; },
+        _ => { return err; },
+    }
+}
+
+// Both paths silence the pin and detach the converter before selection.
+pub fn program(inout s: HdaProgram, r: HdaRoute, reply: u32) -> HdaQuery
+ensures(result.action <= 1u32) {
+    let reject = HdaQuery { status: UNSUP, ..default };
+    if s.phase == 0u8 {
+        if !s.disable {
+            if s.tag == 0u8 || s.tag > 15u8 { return reject; }
+            if r.digital {
+                if s.packet.len == 0usize || s.packet.len > 32usize { return reject; }
+                s.phase = 1u8;
+                return ask(r.codec, r.pin, 0xf0900u32);
+            }
+        }
+        s.phase = 3u8;
+    }
+    if s.phase == 1u8 {
+        if (reply & 0xc0000000u32) != 0xc0000000u32 { return reject; }
+        s.phase = 2u8;
+        return ask(r.codec, r.pin, 0xf2e00u32);
+    }
+    if s.phase == 2u8 {
+        if reply > 31u32 || (reply as usize) + 1usize < s.packet.len { return reject; }
+        s.size = (reply as usize) + 1usize;
+        s.phase = 3u8;
+    }
+    if s.phase == 3u8 && r.digital { s.phase = 4u8; return ask(r.codec, r.pin, 0x73000u32); }
+    if s.phase == 4u8 { s.phase = 5u8; return ask(r.codec, r.pin, 0x73200u32); }
+    if s.phase <= 5u8 { s.phase = 6u8; return ask(r.codec, r.pin, 0x70700u32); }
+    if s.phase == 6u8 && r.digital { s.phase = 7u8; return ask(r.codec, r.dac, 0x70d00u32); }
+    if s.phase <= 7u8 { s.phase = 8u8; return ask(r.codec, r.dac, 0x70600u32); }
+    if s.phase == 8u8 {
+        if s.disable { return HdaQuery { ..default }; }
+        s.phase = 10u8;
+        return ask(r.codec, r.pin, 0x70100u32 | (r.selector as u32));
+    }
+    if r.digital { return display(inout s, r, reply); }
+    return analog(inout s, r, reply);
+}

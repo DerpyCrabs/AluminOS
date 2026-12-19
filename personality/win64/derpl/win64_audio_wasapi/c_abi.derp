@@ -1,0 +1,463 @@
+import std.core.sync.{ LinearOrderedMutex };
+import formats.{ Format, Geometry, Reply, error, value, parse, mix_format, geometry, valid_device, caps, device_name, device_id, text, POINTER, ARG, BAD_FORMAT, NO_IID, NOT_FOUND, OOM };
+import samples.{ Phase, convert, stereo, mul, level, quantize };
+import interfaces.{ identify, property, property_value, matches_device, CLASS, UNKNOWN, ENUMERATOR, COLLECTION, DEVICE, STORE, CLIENT, RENDER, SESSION };
+import stream.{ Snapshot };
+import hub.{ Hub, Clock };
+import wave.{ Header, Notice, BAD_HANDLE, INVALID, BUSY, NOMEM, DONE, merge };
+
+static HUB: LinearOrderedMutex[Hub, 1] = LinearOrderedMutex::[Hub, 1].new(Hub.new());
+
+// Guest addresses identify allocations only. Slices borrow validated host memory.
+@export("C")
+pub fn wau_iid(lo: u64, hi: u64) -> u32 { return identify(lo, hi); }
+// Object replies carry the vtable kind, object ID and guest address in that order.
+@export("C")
+pub fn wau_create(pid: u32, cls: u32, iid: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    if cls != CLASS { return error(0x80040154); }
+    if iid != UNKNOWN && iid != ENUMERATOR { return error(NO_IID); }
+    return HUB.with::[Reply](|inout h| { return h.create(pid, ENUMERATOR, guest, 0, 0); });
+}
+@export("C")
+pub fn wau_query(pid: u32, id: u64, iid: u32, endpoint_guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| { return h.query(pid, id, iid, endpoint_guest); });
+}
+@export("C")
+pub fn wau_addref(pid: u32, id: u64) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| { return h.addref(pid, id); });
+}
+// Kind is the remaining reference count. Value and extra are guest allocations to free.
+@export("C")
+pub fn wau_release(pid: u32, id: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| { return h.release(pid, id); });
+}
+@export("C")
+pub fn wau_endpoints(pid: u32, flow: u32, mask: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    if flow > 2 { return error(ARG); }
+    let n = if flow != 1 && (mask & 1) != 0 { 1u32 } else { 0u32 };
+    return HUB.with::[Reply](|inout h| { return h.create(pid, COLLECTION, guest, n, 0); });
+}
+@export("C")
+pub fn wau_count(pid: u32, id: u64) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| { return h.collection(pid, id); });
+}
+@export("C")
+pub fn wau_item(pid: u32, id: u64, index: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            if index >= h.collection(pid, id) { return error(ARG); }
+            return h.create(pid, DEVICE, guest, 0, 0);
+        });
+}
+@export("C")
+pub fn wau_default_endpoint(pid: u32, flow: u32, role: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    if flow > 1 || role > 2 { return error(ARG); }
+    if flow == 1 { return error(NOT_FOUND); }
+    return HUB.with::[Reply](|inout h| { return h.create(pid, DEVICE, guest, 0, 0); });
+}
+@export("C")
+pub fn wau_get_device(pid: u32, id: Slice[u16], guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    if !matches_device(id) { return error(NOT_FOUND); }
+    return HUB.with::[Reply](|inout h| { return h.create(pid, DEVICE, guest, 0, 0); });
+}
+@export("C")
+pub fn wau_device_text(name: bool, dst: MutSlice[u8]) -> u32 {
+    if name { return text(dst, device_name(), true); }
+    return text(dst, device_id(), true);
+}
+@export("C")
+pub fn wau_device_state() -> u32 { return 1; }
+@export("C")
+pub fn wau_data_flow() -> u32 { return 0; }
+@export("C")
+pub fn wau_notification(client: u64) -> u32 { return if client == 0 { POINTER } else { 0u32 }; }
+@export("C")
+pub fn wau_property_store(pid: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| { return h.create(pid, STORE, guest, 0, 0); });
+}
+@export("C")
+pub fn wau_property_count() -> u32 { return 4; }
+@export("C")
+pub fn wau_property_key(index: u32, dst: MutSlice[u8]) -> u32 { return property(index, dst); }
+@export("C")
+pub fn wau_property_value(key: Slice[u8]) -> Reply { return property_value(key); }
+@export("C")
+pub fn wau_property_write(commit: bool) -> u32 { return if commit { 0u32 } else { 0x80070005u32 }; }
+@export("C")
+pub fn wau_activate(pid: u32, iid: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| { return h.activate(pid, iid, guest); });
+}
+@export("C")
+pub fn wau_service(pid: u32, id: u64, iid: u32, guest: u64) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| { return h.service(pid, id, iid, guest); });
+}
+// Session slots follow the COM vtable. Empty strings require one UTF-16 terminator.
+@export("C")
+pub fn wau_session(pid: u32, id: u64, slot: u32) -> Reply can(LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            if h.resolve(pid, id, SESSION) == None { return error(POINTER); }
+            if slot == 3 { return value(1); }
+            if slot == 4 || slot == 6 || slot == 12 || slot == 13 { return Reply { kind: 31, value: 2, ..default }; }
+            if slot == 8 { return Reply { kind: 72, ..default }; }
+            if slot == 14 { return value(pid as u64); }
+            if slot == 15 { return error(1); }
+            if slot < 3 || slot > 16 { return error(ARG); }
+            return value(0);
+        });
+}
+
+@export("C")
+pub fn wau_parse(data: Slice[u8]) -> Format { return parse(data); }
+@export("C")
+pub fn wau_mix_format(dst: MutSlice[u8]) -> u32 { return mix_format(dst); }
+@export("C")
+pub fn wau_negotiate(mode: u32, data: Slice[u8], closest: bool, dst: MutSlice[u8]) -> u32 {
+    if data.len() == 0 { return POINTER; }
+    if mode != 0 && closest { return ARG; }
+    if parse(data).status == 0 { return 0; }
+    if !closest { return BAD_FORMAT; }
+    if mix_format(dst) != 0 { return OOM; }
+    return 1;
+}
+@export("C")
+pub fn wau_device_period(normal: bool, minimum: bool) -> Reply {
+    if !normal && !minimum { return error(POINTER); }
+    return Reply { value: 100000, extra: 30000, ..default };
+}
+@export("C")
+pub fn wau_offload() -> bool { return false; }
+@export("C")
+pub fn wau_client_properties(address: u64) -> u32 { return if address == 0 { POINTER } else { 0u32 }; }
+@export("C")
+pub fn wau_limits(format_present: bool) -> Reply {
+    if !format_present { return error(POINTER); }
+    return Reply { value: 30000, extra: 20000000, ..default };
+}
+@export("C")
+pub fn wau_engine_period(data: Slice[u8]) -> Reply {
+    let f = parse(data);
+    if f.status != 0 { return error(f.status); }
+    let normal = max(64u32, f.rate / 100);
+    return Reply { kind: normal, value: max(32u32, f.rate * 3 / 1000) as u64, extra: normal as u64 * 2, ..default };
+}
+@export("C")
+pub fn wau_current_period(dst: MutSlice[u8]) -> Reply { return Reply { status: mix_format(dst), value: 480, ..default }; }
+@export("C")
+pub fn wau_shared_period(data: Slice[u8], n: u32) -> Reply {
+    let f = parse(data);
+    if f.status != 0 { return error(f.status); }
+    let period = if n == 0 { 100000u64 } else { (n as u64 * 10000000 + f.rate as u64 - 1) / f.rate as u64 };
+    return Reply { value: period * 2, extra: period, ..default };
+}
+@export("C")
+pub fn wau_geometry(data: Slice[u8], duration: i64, interval: i64) -> Geometry { return geometry(parse(data), duration, interval); }
+@export("C")
+pub fn wau_initialize(pid: u32, id: u64, mode: u32, flags: u32, duration: i64, interval: i64, data: Slice[u8], guest: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    let f = parse(data);
+    if f.status != 0 { return f.status; }
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, CLIENT) ?? return POINTER;
+            return h.streams.at[i].initialize(f, mode, flags, duration, interval, guest);
+        });
+}
+@export("C")
+pub fn wau_state(pid: u32, id: u64, now: u64) -> Snapshot can(LockLevel <= 1) {
+    return HUB.with::[Snapshot](|inout h| {
+            let i = h.resolve(pid, id, 0) ?? return Snapshot { status: POINTER, ..default };
+            return h.streams.at[i].snapshot(now);
+        });
+}
+@export("C")
+pub fn wau_start(pid: u32, id: u64, now: u64, worker: bool) -> Notice can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Notice](|inout h| {
+            let i = h.resolve(pid, id, CLIENT) ?? return Notice { status: POINTER, ..default };
+            return h.streams.at[i].start(now, worker);
+        });
+}
+// A fence awaiting receipts or event delivery returns PENDING. Yield and retry before returning to COM.
+@export("C")
+pub fn wau_stop(pid: u32, id: u64) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, CLIENT) ?? return POINTER;
+            return h.streams.at[i].stop();
+        });
+}
+@export("C")
+pub fn wau_reset(pid: u32, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, CLIENT) ?? return POINTER;
+            return h.streams.at[i].reset();
+        });
+}
+@export("C")
+pub fn wau_set_event(pid: u32, id: u64, event: u64) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, CLIENT) ?? return POINTER;
+            return h.streams.at[i].event(event);
+        });
+}
+@export("C")
+pub fn wau_get_buffer(pid: u32, id: u64, owner: u64, n: u32) -> Reply can(LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            let i = h.resolve(pid, id, RENDER) ?? return error(POINTER);
+            return h.streams.at[i].reserve(owner, n);
+        });
+}
+// Before copying, check the thread and size. Kind is the byte count, extra the publication ticket.
+@export("C")
+pub fn wau_render_request(pid: u32, id: u64, owner: u64, n: u32, flags: u32) -> Reply can(LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            let i = h.resolve(pid, id, RENDER) ?? return error(POINTER);
+            return h.streams.at[i].request(owner, n, flags);
+        });
+}
+@export("C")
+pub fn wau_release_buffer(pid: u32, id: u64, owner: u64, ticket: u64, n: u32, flags: u32, data: Slice[u8]) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, RENDER) ?? return POINTER;
+            return h.streams.at[i].publish(owner, ticket, n, flags, data);
+        });
+}
+@export("C")
+pub fn wau_master(pid: u32, id: u64, bits: u32) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, 0) ?? return POINTER;
+            return h.streams.at[i].set_volume(u32.MAX, bits);
+        });
+}
+@export("C")
+pub fn wau_mute(pid: u32, id: u64, mute: i32) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, 0) ?? return POINTER;
+            h.streams.at[i].info.mute = if mute == 0 { 0u32 } else { 1u32 }; return 0u32;
+        });
+}
+@export("C")
+pub fn wau_channel(pid: u32, id: u64, index: u32, set: bool, bits: u32) -> Reply can(LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            let i = h.resolve(pid, id, 0) ?? return error(POINTER);
+            let s = inout h.streams.at[i];
+            if index >= s.format.channels { return error(ARG); }
+            if set { return error(s.set_volume(index, bits)); }
+            return value(s.channels[index as usize] as u64);
+        });
+}
+@export("C")
+pub fn wau_channels(pid: u32, id: u64, set: bool, bits: MutSlice[u32]) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.resolve(pid, id, 0) ?? return POINTER;
+            return h.streams.at[i].all(set, bits);
+        });
+}
+@export("C")
+pub fn wau_convert(data: Slice[u8], pcm: Slice[u8], left: u32, right: u32, prev: Phase, dst: MutSlice[i16]) -> Phase {
+    return convert(parse(data), pcm, [left, right], prev, dst);
+}
+@export("C")
+pub fn wau_float(data: Slice[u8], pcm: Slice[u8], left: u32, right: u32, dst: MutSlice[u32]) -> Reply {
+    let f = parse(data);
+    if f.status != 0 { return error(f.status); }
+    let n = pcm.len() / f.stride as usize;
+    if !level(left) || !level(right) || dst.len() / 2 < n { return error(ARG); }
+    for i in 0usize..n {
+        let x = stereo(f, pcm, i * f.stride as usize);
+        dst[2 * i] = mul(x[0], left); dst[2 * i + 1] = mul(x[1], right);
+    }
+    return value(n as u64);
+}
+@export("C")
+pub fn wau_sample(bits: u32) -> i16 { return quantize(bits); }
+
+@export("C")
+pub fn wau_wave_devices() -> u32 { return 1; }
+@export("C")
+pub fn wau_wave_caps(id: u64, wide: bool, dst: MutSlice[u8]) -> u32 { return caps(id, wide, dst); }
+@export("C")
+pub fn wau_wave_open(pid: u32, device: u32, data: Slice[u8], callback: u64, instance: u64, flags: u32, owner: u64, writable: bool) -> Notice can(Alloc, LockLevel <= 1) {
+    if !valid_device(device as u64) { return Notice { status: 2, ..default }; }
+    let f = parse(data);
+    if f.status != 0 { return Notice { status: 32, ..default }; }
+    if (flags & 1) != 0 { return Notice { ..default }; }
+    if !writable { return Notice { status: INVALID, ..default }; }
+    return HUB.with::[Notice](|inout h| { return h.open(pid, f, flags, callback, instance, owner); });
+}
+@export("C")
+pub fn wau_wave_prepare(pid: u32, id: u64, header: Header, enable: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            let i = h.stream(pid, id, true) ?? return error(BAD_HANDLE);
+            return h.streams.at[i].queue.prepare(header, enable);
+        });
+}
+@export("C")
+pub fn wau_wave_write(pid: u32, id: u64, header: Header, pcm: Slice[u8], now: u64, worker: bool) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| {
+            let i = h.stream(pid, id, true) ?? return error(BAD_HANDLE);
+            if !worker { return error(NOMEM); }
+            let s = inout h.streams.at[i];
+            let first = !s.queue.active();
+            let reply = s.queue.write(header, pcm, s.format);
+            if first && reply.status == 0 { s.resume(now, true); }
+            return reply;
+        });
+}
+// Reset and pause return BUSY while the sink still owns frames. Yield and retry after retirement.
+@export("C")
+pub fn wau_wave_reset(pid: u32, id: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.stream(pid, id, true) ?? return BAD_HANDLE;
+            return h.streams.at[i].reset();
+        });
+}
+@export("C")
+pub fn wau_wave_pause(pid: u32, id: u64) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.stream(pid, id, true) ?? return BAD_HANDLE;
+            if h.streams.at[i].fence() { return BUSY; }
+            h.streams.at[i].info.phase = 3;
+            return 0u32;
+        });
+}
+@export("C")
+pub fn wau_wave_restart(pid: u32, id: u64, now: u64, worker: bool) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.stream(pid, id, true) ?? return BAD_HANDLE;
+            if !worker { return NOMEM; }
+            let s = inout h.streams.at[i];
+            if s.info.phase != 2 { s.info.phase = 2; s.resume(now, false); }
+            return 0u32;
+        });
+}
+@export("C")
+pub fn wau_wave_close(pid: u32, id: u64, owner: u64) -> Notice can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Notice](|inout h| { return h.close(pid, id, owner); });
+}
+@export("C")
+pub fn wau_wave_position(pid: u32, id: u64, request: u32, size: u32) -> Reply can(LockLevel <= 1) {
+    if size < 12 { return error(INVALID); }
+    return HUB.with::[Reply](|inout h| {
+            let i = h.stream(pid, id, true) ?? return error(BAD_HANDLE);
+            let pos = h.streams.at[i].info.position;
+            let f = h.streams.at[i].format;
+            var kind = request;
+            var n = pos;
+            if kind == 1 { n = saturating_mul(pos, 1000) / f.rate as u64; }
+            else if kind != 2 { kind = 4; n = saturating_mul(pos, f.stride as u64); }
+            return Reply { kind: kind, value: min(n, 0xffffffffu64), ..default };
+        });
+}
+// Kind one selects the system output level. Get takes a percentage, set returns one.
+@export("C")
+pub fn wau_wave_volume(pid: u32, id: u64, set: bool, v: u32) -> Reply can(LockLevel <= 1) {
+    if valid_device(id) {
+        if set {
+            let avg = ((v & 65535) + (v >> 16)) / 2;
+            return Reply { kind: 1, value: ((avg * 100 + 32767) / 65535) as u64, ..default };
+        }
+        let ch = min(100u32, v) * 65535 / 100;
+        return Reply { kind: 1, value: (ch | (ch << 16)) as u64, ..default };
+    }
+    return HUB.with::[Reply](|inout h| {
+            let i = h.stream(pid, id, true) ?? return error(BAD_HANDLE);
+            if set { h.streams.at[i].queue.volume = v; }
+            return value(h.streams.at[i].queue.volume as u64);
+        });
+}
+// Drain flag writes before dispatch. Acknowledge each claim even if guest memory is no longer writable.
+@export("C")
+pub fn wau_wave_flags() -> Notice can(LockLevel <= 1) {
+    return HUB.with::[Notice](|inout h| {
+            for i in 0usize..h.streams.len() {
+                if h.streams.at[i].wave {
+                    let n = h.streams.at[i].queue.claim();
+                    if n.key != 0 { return n; }
+                }
+            }
+            return Notice { ..default };
+        });
+}
+@export("C")
+pub fn wau_done_flags(flags: u32) -> u32 { return merge(flags, 3); }
+@export("C")
+pub fn wau_wave_ack(n: Notice, success: bool) -> u32 can(LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| {
+            let i = h.stream(n.pid, n.handle, true) ?? return BAD_HANDLE;
+            if h.streams.at[i].queue.flags().key != n.key { return INVALID; }
+            return h.streams.at[i].queue.acknowledge(n.token, success);
+        });
+}
+@export("C")
+pub fn wau_callback(pid: u32, owner: u64) -> Notice can(LockLevel <= 1) {
+    return HUB.with::[Notice](|inout h| {
+            for i in 0usize..h.streams.len() {
+                if !h.streams.at[i].wave || (owner != 0 && h.streams.at[i].pid != pid) { continue; }
+                let n = h.streams.at[i].queue.begin(DONE, owner);
+                if n.message != 0 { return n; }
+            }
+            return Notice { ..default };
+        });
+}
+@export("C")
+pub fn wau_event(now: u64) -> Notice can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Notice](|inout h| {
+            for i in 0usize..h.streams.len() {
+                let n = h.streams.at[i].due(now);
+                if n.callback != 0 || n.status != 0 { return n; }
+            }
+            return Notice { ..default };
+        });
+}
+// Finish every nonzero callback outside the guest invocation, including open and close.
+@export("C")
+pub fn wau_delivered(n: Notice) -> u32 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| { return h.finish(n); });
+}
+@export("C")
+pub fn wau_mixer_close() -> u32 { return 0; }
+@export("C")
+pub fn wau_mixer_id() -> Reply { return error(6); }
+@export("C")
+pub fn wau_mixer_open() -> u32 { return 6; }
+@export("C")
+pub fn wau_mixer_caps() -> u32 { return 6; }
+@export("C")
+pub fn wau_mixer_line_info() -> u32 { return 6; }
+@export("C")
+pub fn wau_mixer_line_controls() -> u32 { return 6; }
+@export("C")
+pub fn wau_mixer_get_control_details() -> u32 { return 6; }
+@export("C")
+pub fn wau_mixer_set_control_details() -> u32 { return 6; }
+@export("C")
+pub fn wau_time_get_time(now: u64) -> u32 { return ((now / 1000000) & 0xffffffff) as u32; }
+
+@export("C")
+pub fn wau_mix(end: u64, frames: usize, ctx: usize, submit: fn(usize, *i16, usize) -> u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| { return h.mix(end, frames, ctx, submit); });
+}
+@export("C")
+pub fn wau_complete(played: u64) can(Alloc, LockLevel <= 1) {
+    HUB.with::[()](|inout h| {
+            h.complete(played);
+            return ();
+        });
+}
+@export("C")
+pub fn wau_pace(now: u64) can(Alloc, LockLevel <= 1) {
+    HUB.with::[()](|inout h| {
+            h.pace(now);
+            return ();
+        });
+}
+@export("C")
+pub fn wau_retire(pid: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return HUB.with::[u32](|inout h| { return h.retire(pid); });
+}
+// Kind one requests sink close on fault. Kind two requests idle close and an activity recheck.
+// Value gives the next wake time. Extra is the end frame of an attempted submission.
+@export("C")
+pub fn wau_pump(clock: Clock, ctx: usize, submit: fn(usize, *i16, usize) -> u32) -> Reply can(Alloc, LockLevel <= 1) {
+    return HUB.with::[Reply](|inout h| { return h.tick(clock, ctx, submit); });
+}
+@export("C")
+pub fn wau_active() -> bool can(LockLevel <= 1) {
+    return HUB.with::[bool](|inout h| { return h.active(); });
+}

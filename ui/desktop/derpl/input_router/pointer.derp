@@ -1,0 +1,216 @@
+import model.{
+    RouterCommand, RouterCommandBatch, RouterSeatSnapshot, RouterDesktop, RouterEvent, RouterBounds,
+    append, begin, SURFACE_POINTER, VIEW_POINTER, POINTER, WHEEL, FOCUS, RESIZE, BUTTON, ABSOLUTE,
+    RELATIVE, SCROLL, PRECISE,
+};
+import keys.{ browser_modifiers, modifiers };
+import seat.{ pointer_command, release_pointer, focus_view, focus_surface };
+
+@max_stack(4096)
+fn button_bit(b: u32) -> bool { return b == 1u32 || b == 2u32 || b == 4u32 || b == 8u32 || b == 16u32; }
+
+@max_stack(4096)
+fn wheel(e: RouterEvent) -> bool { return e.tag == SCROLL || e.tag == PRECISE; }
+
+@max_stack(4096)
+fn motion(e: RouterEvent) -> bool { return e.tag == ABSOLUTE || e.tag == RELATIVE; }
+
+@max_stack(4096)
+fn at_point(tag: u32, target: u64, d: RouterDesktop, b: RouterBounds, e: RouterEvent, buttons: u32, mods: u32) -> RouterCommand {
+    var c = pointer_command(tag, target, 2u32, buttons, mods);
+    c.x = if b.valid { d.x -% b.x } else { d.x };
+    c.y = if b.valid { d.y -% b.y } else { d.y };
+    if tag == VIEW_POINTER || tag == SURFACE_POINTER { c.configure = b.configure; }
+    if e.tag == BUTTON {
+        c.button = e.button;
+        c.kind = if e.down { 0u32 } else { 1u32 };
+    }
+    if wheel(e) {
+        c.kind = if e.tag == PRECISE { 6u32 } else { 4u32 };
+        let delta = if e.tag == PRECISE { e.delta } else { saturating_mul(e.delta, 120i32) };
+        if e.vertical { c.dy = delta; } else { c.dx = delta; }
+    }
+    return c;
+}
+
+@max_stack(4096)
+fn within(c: RouterCommand, b: RouterBounds) -> bool {
+    return c.x >= 0i32 && c.y >= 0i32 && (c.x as u32) < b.width && (c.y as u32) < b.height;
+}
+
+@max_stack(4096)
+fn legacy(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 24usize)
+ensures(out.count <= base + 1usize) {
+    if !d.pointer || !d.content.valid { return; }
+    let mods = browser_modifiers(modifiers(s));
+    var c = at_point(POINTER, 0u64, d, d.content, e, s.buttons, mods);
+    if wheel(e) {
+        if !s.system_primary && within(c, d.content) {
+            c.tag = WHEEL;
+            append(inout out, c, base);
+        }
+        return;
+    }
+    if s.system_primary && (e.tag != BUTTON || e.button == 1u32) {
+        if s.inside {
+            c.kind = 3u32;
+            c.button = 0u32;
+            append(inout out, c, base);
+        }
+        s.inside = false;
+        return;
+    }
+    let inside = !s.system_primary && !d.interactive && within(c, d.content);
+    if e.tag == BUTTON {
+        if e.down && e.button == 1u32 && d.focused != d.primary { return; }
+        if !button_bit(e.button) { return; }
+        if e.down && inside { s.buttons = s.buttons | e.button; }
+        else if e.down || (s.buttons & e.button) == 0u32 { return; }
+        else { s.buttons = s.buttons & ~e.button; }
+        c.buttons = s.buttons;
+        append(inout out, c, base);
+    } else if inside || s.buttons != 0u32 { append(inout out, c, base); }
+    else if s.inside {
+        c.kind = 3u32;
+        append(inout out, c, base);
+    }
+    s.inside = inside;
+}
+
+@max_stack(4096)
+pub fn surface_target(s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent) -> u64 {
+    if s.surface_capture != 0u64 { return s.surface_capture; }
+    if d.popup_hit != 0u64 { return d.popup_hit; }
+    if s.view_capture || d.action == 101u64 { return 0u64; }
+    if (d.action == 100u64 || d.action >= 105u64) && e.tag == BUTTON && e.button == 1u32 { return 0u64; }
+    return d.decoration;
+}
+
+@max_stack(4096)
+fn surface_pointer(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, view: u64, mods: u32, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 20usize)
+ensures(out.count <= base + 5usize) {
+    if s.view_inside {
+        append(inout out, pointer_command(VIEW_POINTER, s.inside_window, 3u32, s.buttons, mods), base);
+        s.view_inside = false;
+        s.inside_window = 0u64;
+    }
+    if s.surface_inside != 0u64 && s.surface_inside != view {
+        let n = out.count;
+        append(inout out, pointer_command(SURFACE_POINTER, s.surface_inside, 3u32, s.buttons, mods), n);
+    }
+    s.surface_inside = view;
+    if !d.surface.valid {
+        s.surface_capture = 0u64;
+        return;
+    }
+    if e.tag == BUTTON {
+        if !button_bit(e.button) { return; }
+        if e.down {
+            if s.buttons == 0u32 { s.surface_capture = view; }
+            s.buttons = s.buttons | e.button;
+            if e.button == 1u32 {
+                let n = out.count;
+                focus_surface(inout s, view, inout out, n);
+            }
+        } else {
+            if (s.buttons & e.button) == 0u32 { return; }
+            s.buttons = s.buttons & ~e.button;
+        }
+        if s.buttons == 0u32 { s.surface_capture = 0u64; }
+    }
+    let n = out.count;
+    append(inout out, at_point(SURFACE_POINTER, view, d, d.surface, e, s.buttons, mods), n);
+}
+
+@max_stack(4096)
+fn view_pointer(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch, base: usize)
+requires(base == out.count && base <= 14usize)
+ensures(out.count <= base + 11usize) {
+    if !d.pointer || d.capture != 0u64 { return; }
+    let view = surface_target(s, d, e);
+    let mods = browser_modifiers(modifiers(s));
+    if view != 0u64 {
+        surface_pointer(inout s, d, e, view, mods, inout out, base);
+        return;
+    }
+    if s.surface_inside != 0u64 {
+        append(inout out, pointer_command(SURFACE_POINTER, s.surface_inside, 3u32, s.buttons, mods), base);
+        s.surface_inside = 0u64;
+    }
+    if d.popup != 0u64 { return; }
+    if !s.view_capture && !d.interactive && d.window != 0u64 && d.waiting { return; }
+    let hit = if !d.interactive && d.hit.valid && d.y >= d.hit.y { d.window } else { 0u64 };
+    if s.view_capture && s.captured_window != 0u64 && !d.capture_live {
+        let n = out.count;
+        release_pointer(inout s, inout out, n);
+    }
+    let target = if s.view_capture { s.captured_window } else { hit };
+    let bounds = if target == 0u64 { RouterBounds { ..default } } else if s.view_capture { d.captured } else { d.hit };
+    if e.tag == BUTTON {
+        if e.down && e.button == 1u32 && target != 0u64 && d.focused != target { return; }
+        if !button_bit(e.button) { return; }
+        if e.down {
+            if s.buttons == 0u32 {
+                s.view_capture = true;
+                s.captured_window = target;
+            }
+            s.buttons = s.buttons | e.button;
+            if e.button == 1u32 {
+                let n = out.count;
+                focus_view(inout s, target, d.primary, true, inout out, n);
+            }
+        } else {
+            if (s.buttons & e.button) == 0u32 { return; }
+            s.buttons = s.buttons & ~e.button;
+        }
+        if s.buttons == 0u32 {
+            s.view_capture = false;
+            s.captured_window = 0u64;
+        }
+    } else if s.view_inside && s.inside_window != target {
+        let old = if s.inside_window == 0u64 { RouterBounds { ..default } } else { d.previous };
+        var leave = at_point(VIEW_POINTER, s.inside_window, d, old, RouterEvent { tag: ABSOLUTE, ..default }, s.buttons, mods);
+        leave.kind = 3u32;
+        let n = out.count;
+        append(inout out, leave, n);
+    }
+    let n = out.count;
+    append(inout out, at_point(VIEW_POINTER, target, d, bounds, e, s.buttons, mods), n);
+    s.view_inside = true;
+    s.inside_window = target;
+}
+
+// One call follows each contiguous motion range or individual button or wheel event.
+@max_stack(4096)
+pub fn route_pointer(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch)
+requires(out.count == 0usize)
+ensures(out.count <= 12usize) {
+    if motion(e) && !s.shell_mode && d.before.valid && d.content.valid && (d.before.width != d.content.width || d.before.height != d.content.height) {
+        append(inout out, RouterCommand { tag: RESIZE, width: d.content.width, height: d.content.height, ..default }, 0usize);
+    }
+    let primary = e.tag == BUTTON && e.button == 1u32;
+    if primary && e.down { s.system_primary = if s.shell_mode { d.capture != 0u64 } else { d.capture == d.primary }; }
+    let focused = d.focused == d.primary;
+    if e.tag == BUTTON && !s.shell_mode && focused != s.focused {
+        let n = out.count;
+        append(inout out, RouterCommand { tag: FOCUS, active: focused, ..default }, n);
+        s.focused = focused;
+    }
+    let n = out.count;
+    if !s.shell_mode { legacy(inout s, d, e, inout out, n); }
+    else if primary && s.system_primary { focus_view(inout s, d.focused, d.primary, true, inout out, n); }
+    else { view_pointer(inout s, d, e, inout out, n); }
+    if primary && !e.down { s.system_primary = false; }
+}
+
+// Route an already admitted pointer update without a desktop focus transition.
+@max_stack(4096)
+pub fn pointer(inout s: RouterSeatSnapshot, d: RouterDesktop, e: RouterEvent, inout out: RouterCommandBatch)
+ensures(out.count <= 11usize) {
+    begin(inout out);
+    if s.output_suspended { return; }
+    if s.shell_mode { view_pointer(inout s, d, e, inout out, 0usize); }
+    else { legacy(inout s, d, e, inout out, 0usize); }
+}

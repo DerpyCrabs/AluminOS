@@ -1,0 +1,251 @@
+import types.{ Key, Size, Generation, some_size };
+import owner.{ Inode, Entry, Redirect, Shard, node, bank, shard, publish, access, pending, account, before, delta, DIRTY, CLEAN, INODES };
+import ranges.{ prefix, resize };
+import clean.{ invalidate };
+
+@repr(C)
+pub struct State {
+    pub generation: u64 = 0, pub size: Size, pub handles: u32 = 0, pub errseq: u32 = 0, pub error: u32 = 0,
+    pub present: bool = false, pub dirty: bool = false, pub flight: bool = false,
+    pub unlinked: bool = false, pub cached: bool = false, pub opened: bool = false
+}
+fn blank_state() -> State { return State { size: Size { ..default }, ..default }; }
+fn increment(e: *mut Inode) {
+    trust(RawPtr) {
+        var n = (*e).handles.load(Ordering.Relaxed);
+        while n < 4294967295 {
+            match (*e).handles.compare_exchange(n, n + 1, Ordering.Relaxed, Ordering.Relaxed) {
+                Ok(_) => return, Err(v) => n = v
+            }
+        }
+    }
+}
+fn matches(e: *mut Inode, ext: Generation) -> bool {
+    return !ext.known || trust(RawPtr) { (*e).ext.known && (*e).ext.value == ext.value };
+}
+pub fn epoch(id: usize, key: Key) -> u64 {
+    let s = shard(id, key.shard());
+    trust(RawPtr) {
+        if !key.virtual_inode() { return (*s).epoch.load(Ordering.Acquire); }
+        let g = (*s).lock.read();
+        defer (move g).unlock();
+        return (*shard(id, (*s).resolve(key).shard())).epoch.load(Ordering.Acquire);
+    }
+}
+@export("C")
+pub const STATE: u32 = 0;
+@export("C")
+pub const OVERLAY: u32 = 1;
+@export("C")
+pub const TRY_OPEN: u32 = 2;
+@export("C")
+pub const EFFECTIVE: u32 = 3;
+// STATE returns the raw inode and prefix probe. OVERLAY and EFFECTIVE
+// preserve the coordinator's global fast paths. TRY_OPEN fuses the overlay,
+// effective prefix check and conditional handle increment in one read lock.
+pub fn query(id: usize, key: Key, mode: u32, disk: u64, ext: Generation, expected: Size) -> State can(Alloc, LockLevel <= 1) {
+    if id == 0 || mode > EFFECTIVE { return blank_state(); }
+    if mode == OVERLAY && !key.virtual_inode() && !pending(id) && epoch(id, key) == 1 { return blank_state(); }
+    if mode == EFFECTIVE && !pending(id) { return blank_state(); }
+    return access::[State](id, key, false, |s, k| {
+            var r = blank_state();
+            trust(RawPtr) {
+                let e = node((*s).find(k));
+                if e as usize == 0 { r.cached = disk == 0; return r; }
+                r.present = true; r.generation = (*e).generation;
+                if (*e).size.known { r.size = (*e).size; }
+                r.handles = (*e).handles.load(Ordering.Relaxed) as u32;
+                r.errseq = (*e).errseq; r.error = (*e).error;
+                r.dirty = (*e).changed(); r.flight = (*e).flight != 0; r.unlinked = (*e).unlinked;
+                let busy = r.dirty || r.flight;
+                let n = if mode == TRY_OPEN && busy && r.size.known { r.size.value } else { disk };
+                r.cached = prefix(e, n);
+                if mode == TRY_OPEN && r.cached && (busy || !expected.known || expected.value == r.generation) && (key.virtual_inode() || matches(e, ext)) {
+                    increment(e);
+                    r.opened = true;
+                }
+            }
+            return r;
+        });
+}
+fn reuse(p: usize, cpu: usize, e: *mut Inode, gen: u32) can(Alloc) {
+    trust(RawPtr) {
+        (*e).next_gen();
+        (*e).clear(p, cpu);
+        (*e).unlinked = false; (*e).error = 0; (*e).errseq = 0;
+        (*e).ext = Generation { known: true, value: gen };
+    }
+}
+@repr(C)
+pub struct Opened { pub ok: bool = false, pub errseq: u32 = 0 }
+pub fn open(id: usize, cpu: usize, key: Key, gen: Generation, plain: bool) -> Opened can(Alloc, LockLevel <= 1) {
+    if id == 0 { return Opened { ..default }; }
+    let ext = if key.virtual_inode() || plain { Generation { ..default } } else { gen };
+    if !plain {
+        let fast = access::[Opened](id, key, false, |s, k| {
+                trust(RawPtr) {
+                    let e = node((*s).find(k));
+                    if e as usize == 0 || !matches(e, ext) { return Opened { ..default }; }
+                    increment(e);
+                    return Opened { ok: true, errseq: (*e).errseq };
+                }
+            });
+        if fast.ok { return fast; }
+    }
+    return access::[Opened](id, key, true, |s, k| {
+            trust(RawPtr) {
+                let e = node((*s).ensure_entry(k));
+                if e as usize == 0 { return Opened { ..default }; }
+                if ext.known && (*e).ext.known && !matches(e, ext) {
+                    let old = before(e);
+                    reuse(bank(id), cpu, e, ext.value);
+                    let _ = account(id, e, old, false);
+                    (*s).invalidate();
+                } else if ext.known { (*e).ext = ext; }
+                increment(e);
+                return Opened { ok: true, errseq: (*e).errseq };
+            }
+        });
+}
+pub fn close(id: usize, cpu: usize, key: Key) -> bool can(Alloc, LockLevel <= 1) {
+    if id == 0 { return false; }
+    let done = access::[bool](id, key, false, |s, k| {
+            trust(RawPtr) {
+                let e = node((*s).find(k));
+                if e as usize == 0 { return true; }
+                return decrement(e);
+            }
+        });
+    if done { return false; }
+    return access::[bool](id, key, true, |s, k| {
+            trust(RawPtr) {
+                let e = node((*s).find(k));
+                if e as usize == 0 { return false; }
+                let n = saturating_sub((*e).handles.load(Ordering.Relaxed), 1u64);
+                (*e).handles.store(n, Ordering.Relaxed);
+                let reap = (*e).unlinked && n == 0;
+                if reap {
+                    let old = before(e);
+                    (*e).clear(bank(id), cpu); (*e).unlinked = false;
+                    let _ = account(id, e, old, false);
+                }
+                if (*e).empty() { (*s).remove(bank(id), cpu, (*s).position(k)); }
+                return reap;
+            }
+        });
+}
+@export("C")
+pub const SEED: u32 = 0;
+@export("C")
+pub const TRUNCATE: u32 = 1;
+@export("C")
+pub const TRIM: u32 = 2;
+@export("C")
+pub const UNLINK: u32 = 3;
+@export("C")
+pub const UNLINK_GEN: u32 = 4;
+@export("C")
+pub const DISCARD: u32 = 5;
+@export("C")
+pub const NEW_INODE: u32 = 6;
+@export("C")
+pub const THROUGH: u32 = 7;
+// a is the size, expected ext4 generation, or direct-write offset.
+// b is the truncate timestamp or direct-write byte count.
+pub fn change(id: usize, cpu: usize, key: Key, op: u32, a: u64, b: u64) -> bool can(Alloc, LockLevel <= 1) {
+    if id == 0 || op > THROUGH { return false; }
+    return access::[bool](id, key, true, |s, k| {
+            let p = bank(id);
+            trust(RawPtr) {
+                let create = op == SEED || op == TRUNCATE || op == NEW_INODE || op == THROUGH;
+                let e = node(if create { (*s).ensure_entry(k) } else { (*s).find(k) });
+                if e as usize == 0 {
+                    if !create && op != UNLINK_GEN { (*s).invalidate(); }
+                    return !create;
+                }
+                if op == SEED {
+                    if !(*e).size.known && !(*e).pending() { (*e).size = some_size(a); }
+                    return true;
+                }
+                let old = before(e);
+                if op == TRUNCATE || op == TRIM {
+                    if op == TRUNCATE { (*e).tick = (*s).advance(); }
+                    resize(p, cpu, e, a, b, op == TRIM);
+                } else if op == UNLINK || op == UNLINK_GEN {
+                    if op == UNLINK_GEN && (*e).ext.known && (*e).ext.value != (a as u32) { return true; }
+                    (*e).next_gen(); (*e).unlinked = true;
+                    if (*e).handles.load(Ordering.Relaxed) == 0 { (*e).clear(p, cpu); }
+                } else if op == DISCARD {
+                    (*e).next_gen(); (*e).clear(p, cpu); (*e).unlinked = false;
+                } else if op == NEW_INODE {
+                    if !(*e).ext.known || (*e).ext.value != (a as u32) { reuse(p, cpu, e, a as u32); }
+                } else {
+                    (*e).next_gen();
+                    let end = saturating_add(a, b);
+                    invalidate(p, cpu, e, a, end, false);
+                    if (*e).size.known { (*e).size.value = max((*e).size.value, end); }
+                }
+                if op != UNLINK_GEN || old.bytes != (*e).dirty_bytes || old.clean != (*e).clean_bytes { (*s).invalidate(); }
+                let _ = account(id, e, old, false);
+                if !create && (*e).empty() { (*s).remove(p, cpu, (*s).position(k)); }
+                return true;
+            }
+        });
+}
+fn migrate(id: usize, cpu: usize, old: Key, dest: Key, gen: u32) -> bool can(Alloc) {
+    let a = shard(id, old.shard());
+    let b = shard(id, dest.shard());
+    trust(RawPtr) {
+        let pos = (*a).link_pos(old);
+        let exists = pos < (*a).links.len && (*a).links.get(pos).key.same(old);
+        if !exists && (*a).links.len < 2048 && !(*a).links.reserve((*a).links.len + 1) { return false; }
+        if !(*b).entries.reserve((*b).entries.len + 1) { return false; }
+        let addr = (*a).ensure_entry(old);
+        if addr == 0 { return false; }
+        if exists { (*a).links.erase(pos, 1); }
+        else if (*a).links.len >= 2048 { (*a).links.erase(0, 1); }
+        (*a).links.insert((*a).link_pos(old), Redirect { key: old, dest: dest });
+        (*a).entries.erase((*a).position(old), 1);
+        let stale = node((*b).find(dest));
+        if stale as usize != 0 {
+            let _ = delta(id, DIRTY, (*stale).dirty_bytes, 0);
+            let _ = delta(id, CLEAN, (*stale).clean_bytes, 0);
+            if (*stale).changed() { let _ = delta(id, INODES, 1, 0); }
+            (*b).remove(bank(id), cpu, (*b).position(dest));
+        }
+        let e = node(addr);
+        (*e).key = dest; (*e).ext = Generation { value: gen, known: true };
+        (*e).next_gen();
+        (*b).entries.insert((*b).position(dest), Entry { key: dest, addr: addr });
+        (*a).invalidate();
+        if old.shard() != dest.shard() { (*b).invalidate(); }
+    }
+    return true;
+}
+pub fn rekey(id: usize, cpu: usize, old: Key, dest: Key, gen: u32) -> bool can(Alloc, LockLevel <= 1) {
+    if id == 0 { return false; }
+    let a = shard(id, min(old.shard(), dest.shard()));
+    let b = shard(id, max(old.shard(), dest.shard()));
+    let first = trust(RawPtr) { (*a).lock.write() };
+    defer (move first).unlock();
+    defer publish(a);
+    if a as usize == b as usize { return migrate(id, cpu, old, dest, gen); }
+    let second = trust(RawPtr) { (*b).lock.write() };
+    defer (move second).unlock();
+    defer publish(b);
+    return migrate(id, cpu, old, dest, gen);
+}
+
+fn decrement(e: *mut Inode) -> bool {
+    trust(RawPtr) {
+        let stay = !(*e).unlinked && (*e).cached();
+        var n = (*e).handles.load(Ordering.Relaxed);
+        loop {
+            if n == 0 { return stay; }
+            if n == 1 && !stay { return false; }
+            match (*e).handles.compare_exchange(n, n - 1, Ordering.AcqRel, Ordering.Relaxed) {
+                Ok(_) => return true, Err(v) => n = v
+            }
+        }
+    }
+}

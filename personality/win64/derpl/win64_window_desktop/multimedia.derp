@@ -1,0 +1,115 @@
+import std.alloc.vec.{ Vec };
+import std.core.sync.{ LinearOrderedMutex };
+
+struct Period { ms: u32, count: u32 }
+struct Event { pid: u32, id: u32, flags: u32, callback: u64, interval: u64, due: u64 }
+
+@repr(C)
+pub struct Notification {
+    pub pid: u32 = 0,
+    pub handle: u64 = 0,
+    pub next: u64 = 0,
+    pub fired: bool = false
+}
+
+linear struct Multimedia {
+    next: u32,
+    periods: Vec[Period],
+    events: Vec[Event]
+}
+
+impl Multimedia {
+    fn new() -> Multimedia {
+        return Multimedia { next: 1, periods: Vec::[Period].new(), events: Vec::[Event].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Multimedia { next: _, periods, events } = move self;
+        (move periods).dispose();
+        (move events).dispose();
+    }
+    fn lookup(self, id: u32) -> Option[usize] {
+        for i in 0usize..self.events.len() {
+            if self.events.as_slice()[i].id == id { return Some(i); }
+        }
+        return None;
+    }
+}
+
+static TIMERS: LinearOrderedMutex[Multimedia, 1] = LinearOrderedMutex::[Multimedia, 1].new(Multimedia.new());
+
+pub fn reset_mm() can(Alloc, LockLevel <= 1) {
+    TIMERS.with::[()](|inout m| {
+            m.periods.clear();
+            m.events.clear();
+            m.next = 1;
+        });
+}
+
+pub fn period(ms: u32, begin: bool) -> u32 can(Alloc, LockLevel <= 1) {
+    if ms == 0 || ms > 1000 { return 97; }
+    return TIMERS.with::[u32](|inout m| {
+            for i in 0usize..m.periods.len() {
+                let p = m.periods.as_slice()[i];
+                if p.ms != ms { continue; }
+                if begin {
+                    if p.count == u32.MAX { return 97; }
+                    m.periods.as_mut_slice()[i].count += 1;
+                } else if p.count == 1 {
+                    let _ = m.periods.swap_remove(i);
+                } else {
+                    m.periods.as_mut_slice()[i].count -= 1;
+                }
+                return 0;
+            }
+            if !begin || m.periods.len() >= 32 { return 97; }
+            try m.periods.push(Period { ms: ms, count: 1 }) else |e| return 97;
+            return 0;
+        });
+}
+
+pub fn schedule(pid: u32, delay: u32, cb: u64, flags: u32, now: u64) -> u32 can(Alloc, LockLevel <= 1) {
+    if delay == 0 || delay > 1000000 || cb == 0 { return 0; }
+    let interval = (delay as u64) * 1000000;
+    return TIMERS.with::[u32](|inout m| {
+            if m.events.len() >= 64 { return 0; }
+            while m.next == 0 || m.lookup(m.next) != None { m.next = m.next +% 1; }
+            let id = m.next;
+            try m.events.push(Event { pid: pid, id: id, flags: flags, callback: cb, interval: interval, due: saturating_add(now, interval) }) else |e| return 0;
+            m.next = id +% 1;
+            return id;
+        });
+}
+
+pub fn cancel(id: u32) -> u32 can(Alloc, LockLevel <= 1) {
+    return TIMERS.with::[u32](|inout m| {
+            let i = m.lookup(id) ?? return 97;
+            let _ = m.events.swap_remove(i);
+            return 0;
+        });
+}
+
+pub fn poll(now: u64) -> Notification can(Alloc, LockLevel <= 1) {
+    return TIMERS.with::[Notification](|inout m| {
+            var result = Notification { ..default };
+            if m.events.len() == 0 { return result; }
+            var best = 0usize;
+            for i in 1usize..m.events.len() {
+                let e = m.events.as_slice()[i];
+                let b = m.events.as_slice()[best];
+                if e.due < b.due || (e.due == b.due && e.id < b.id) { best = i; }
+            }
+            let event = m.events.as_slice()[best];
+            result.next = event.due;
+            if event.due > now { return result; }
+            result.fired = true;
+            result.pid = event.pid;
+            let kind = event.flags & 48;
+            if kind == 16 || kind == 32 { result.handle = event.callback; }
+            if event.flags & 1 == 0 {
+                let _ = m.events.swap_remove(best);
+            } else {
+                m.events.as_mut_slice()[best].due = saturating_add(now, event.interval);
+            }
+            return result;
+        });
+}

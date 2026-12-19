@@ -1,0 +1,113 @@
+import common.{ Bus, Fault, ON, ACTIVE, UNAVAILABLE, fail, done, read, write, update, poll, wait_bits };
+import connection.{ Connection, Mode };
+import training.{ prepare, validate, stop_clock };
+import scanout.{ retire };
+import replay.{ wake };
+import panel.{ clamp_panel };
+
+pub fn start(io: Bus, inout c: Connection, known: bool, nits: u32) -> Result[u32, Fault]
+ensures(match result { Ok(_) => c.running && c.requested, Err(_) => true, }) {
+    if !c.bound || !c.trained { return Err(fail(ACTIVE)); }
+    let o = c.offset;
+    let modern = c.route.display30;
+    try wait_bits(io, 0x60540u32 +% o, 0x80000700, 0x80000300, 0);
+    try wait_bits(io, 0x70008u32 +% o, 0xc0000000, 0, 0);
+    try write(io, 0x70030u32 +% o, if modern { 0x800100u32 } else { 0u32 });
+    try update(io, 0x70038u32 +% o, 0, 0x40008080);
+    if !modern { try update(io, 0x7002cu32 +% o, 0xff000000, 0x14000000); }
+    let clear = [0x70034u32, 0x70080u32, 0x70088u32, 0x7017cu32, 0x70084u32,
+        0x70280u32, 0x7037cu32, 0x7029cu32, 0x70380u32, 0x7047cu32, 0x7039cu32, 0x70480u32, 0x7057cu32, 0x7049cu32, 0x70580u32, 0x7067cu32, 0x7059cu32,
+        0x68180u32, 0x68170u32, 0x68174u32, 0x68280u32, 0x68270u32, 0x68274u32, 0x701c0u32, 0x70244u32, 0x70248u32, 0x7024cu32, 0x70250u32, 0x70254u32];
+    for i in 0usize..29usize { try write(io, clear[i] +% (if i >= 17usize && i < 23usize { o / 2u32 } else { o }), 0); }
+    if modern {
+        let regs = [0x60030u32, 0x60034u32, 0x60040u32, 0x60044u32, 0x60000u32, 0x60004u32, 0x60008u32, 0x6000cu32, 0x60010u32, 0x60014u32, 0x6001cu32, 0x6007cu32, 0x60434u32, 0x60424u32, 0x60438u32, 0x60078u32, 0x60204u32, 0x60410u32];
+        for i in 0usize..18usize {
+            let reg = regs[i] +% o;
+            let v = try read(io, reg);
+            try write(io, reg, v);
+        }
+    }
+    try update(io, 0x604e0u32 +% o, 16, 32768);
+    c.requested = true;
+    try update(io, 0x60400u32 +% o, 0, ON);
+    if c.vrr {
+        try write(io, 0x60a70u32 +% o, ON);
+        try write(io, 0x60420u32 +% o, 0xa0000000u32 | (c.guard & 65535u32));
+    }
+    try update(io, 0x70008u32 +% o, 0, ON);
+    try wait_bits(io, 0x70008u32 +% o, 0xc0000000, 0xc0000000, 50000000);
+    let frame = try poll(io, 0x70040u32 +% o, 0, 0, 0);
+    try wait_bits(io, 0x70040u32 +% o, 1, (frame ^ 1u32) & 1u32, 75000000);
+    let first = try poll(io, 0x70048u32 +% o, 0, 0, 0);
+    try wait_bits(io, 0x70040u32 +% o, 1, frame & 1u32, 75000000);
+    let second = try poll(io, 0x70048u32 +% o, 0, 0, 0);
+    c.running = true;
+    if c.route.edp {
+        c.light = clamp_panel(io, c.route.aux, true, known, nits);
+        try update(io, 0xc7204, 0, 4);
+    }
+    return Ok(second -% first);
+}
+
+fn blank(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => !c.requested, Err(_) => true, }) {
+    try retire(io, inout c);
+    let o = c.offset;
+    if c.requested {
+        try wait_bits(io, 0x70180u32 +% o, ON, 0, 0);
+        try update(io, 0x70008u32 +% o, ON, 0);
+        try wait_bits(io, 0x70008u32 +% o, 0xc0000000, 0, 75000000);
+        if c.vrr {
+            try write(io, 0x60420u32 +% o, 0);
+            let idle = done(wait_bits(io, 0x6042cu32 +% o, 0x8000000, 0, 50000000));
+            try write(io, 0x60a70u32 +% o, 0);
+        }
+        try update(io, 0x60400u32 +% o, ON, 0);
+        c.running = false;
+        c.requested = false;
+    }
+    return Ok(());
+}
+
+pub fn retime(io: Bus, inout c: Connection, m: Mode, known: bool, nits: u32) -> Result[u32, Fault] {
+    if !c.bound || !c.trained { return Err(fail(UNAVAILABLE)); }
+    try validate(c, m);
+    try blank(io, inout c);
+    let o = c.offset;
+    try prepare(io, inout c, o, m);
+    return start(io, inout c, known, nits);
+}
+
+pub fn stop(io: Bus, inout c: Connection) -> Result[(), Fault]
+ensures(match result { Ok(_) => !c.clock, Err(_) => true, }) {
+    let r = c.route;
+    let held = done(wake(io, r.display30, true));
+    if r.edp { let dark = done(update(io, 0xc7204, 4, 0)); }
+    if c.bound {
+        let o = c.offset;
+        try blank(io, inout c);
+        try wait_bits(io, 0x70008u32 +% o, 0xc0000000, 0, 0);
+        try update(io, r.ddi, ON, 0);
+        try wait_bits(io, r.base, 128, 128, 10000000);
+        try update(io, 0x60540u32 +% o, ON, 0);
+        try update(io, r.d2d, 0x20000000, 0);
+        try wait_bits(io, r.d2d, 0x10000000, 0, 1000000);
+        try update(io, 0x46140u32 + o / 1024u32, 0xf0000000, 0);
+        c.bound = false;
+        c.trained = false;
+    }
+    try stop_clock(io, inout c);
+    if r.edp {
+        let panel = done(update(io, 0xc7204, 5, 0));
+        let idle = done(wait_bits(io, 0xc7200, ON, 0, 600000000));
+    }
+    let masks = [8192u32, 8u32];
+    for i in 0usize..2usize {
+        let mask = masks[i];
+        if (c.requests & mask) != 0u32 {
+            try update(io, 0x45404, mask, 0);
+            c.requests &= ~mask;
+        }
+    }
+    return Ok(());
+}

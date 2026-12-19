@@ -1,0 +1,538 @@
+import abi_pack.{ lrc_stack, lrc_statfs, lrc_stat, lrc_statx, lrc_uname, lrc_sysinfo, lrc_time, lrc_timeout, lrc_rusage, lrc_termios, lrc_winsize, lrc_argv, lrc_launch_env, lrc_sigaction, lrc_siginfo, lrc_sigaltstack };
+import bpf.{ lrc_seccomp_size, lrc_seccomp_install, lrc_seccomp_check, lrc_seccomp_action };
+import events.{ lrc_poll, lrc_select, lrc_deadline, lrc_epoll_event, lrc_ioctl, lrc_inotify_watch, lrc_inotify_event, lrc_signalfd, lrc_signal_pending, lrc_signalfd_read, lrc_pidfd_open, lrc_pidfd_event };
+import ipc.{ lrc_ipc_get, lrc_ipc_control, lrc_semop, lrc_queue_init, lrc_msgsnd, lrc_msgrcv, lrc_mq_attr, lrc_mq_setattr, lrc_mq_notify, lrc_mq_wake };
+import locks.{ lrc_flock, lrc_fcntl_lock, lrc_unlock_owner };
+import path.{ lrc_path_kind, lrc_parent_len, lrc_directory_required, lrc_resolve, lrc_mount, lrc_overlay, lrc_ino_hash, lrc_stable_ino };
+import procfs.{ lrc_dirent64, lrc_proc_dents, lrc_virtual, lrc_virtual_dents };
+import security.{ lrc_credentials, lrc_ids, lrc_prlimit, lrc_prctl, lrc_oom_score_adj, lrc_ruleset, lrc_add_rule, lrc_restrict_self, lrc_fs_access, lrc_open_rights, lrc_move_rights };
+import syscall.{ lrc_normalize, lrc_dispatch, lrc_user_range, lrc_result, lrc_iov_count, lrc_partial, lrc_at_args, lrc_copy_args, lrc_fallocate_end, lrc_note_unimplemented };
+import wire.{ get, put };
+import abi_pack.{ LrcExec, LrcStat };
+import procfs.{ LrcProc };
+import std.core.text.{ slice_eq, slice_contains };
+
+@test
+fn both_number_spaces() can(Panic) {
+    let arm = [63u64, 64u64, 56u64, 79u64, 80u64, 61u64, 72u64, 73u64, 98u64, 93u64, 220u64, 221u64, 222u64, 277u64, 291u64, 293u64, 444u64, 446u64, 198u64, 74u64, 179u64, 186u64, 190u64, 194u64, 180u64, 435u64, 441u64];
+    let amd = [0u64, 1u64, 257u64, 262u64, 5u64, 217u64, 270u64, 271u64, 202u64, 60u64, 56u64, 59u64, 9u64, 317u64, 332u64, 334u64, 444u64, 446u64, 41u64, 289u64, 99u64, 68u64, 64u64, 29u64, 240u64, 435u64, 441u64];
+    for i in 0usize..arm.len() {
+        let a = lrc_dispatch(183, arm[i]); let x = lrc_dispatch(62, amd[i]);
+        assert_eq(a.nr, amd[i] as i64); assert_eq(x.nr, a.nr);
+        assert(a.route != 0 && a.route == x.route && a.profile == x.profile);
+        assert_eq(a.audit_arch, 0xc00000b7u32); assert_eq(x.audit_arch, 0xc000003eu32);
+    }
+    assert_eq(lrc_normalize(0, 0), -38i64);
+    assert_eq(lrc_normalize(183, 244), -38i64);
+    assert_eq(lrc_normalize(62, 337), -38i64);
+    assert_eq(lrc_normalize(183, u64.MAX), -38i64);
+    assert_eq(lrc_dispatch(62, 425).route, 0u32);
+}
+@test
+fn user_bounds_and_results() can(Panic) {
+    assert(!lrc_user_range(4095, 0)); assert(lrc_user_range(4096, 1));
+    assert(lrc_user_range(0x7fffffffffff, 1)); assert(!lrc_user_range(0x7fffffffffff, 2));
+    assert(!lrc_user_range(4096, u64.MAX));
+    assert_eq(lrc_iov_count(1024, 16384), 1024i64); assert_eq(lrc_iov_count(1025, 0), -22i64);
+    assert_eq(lrc_result(0, 22), -22i64); assert_eq(lrc_result(7, 0), 7i64);
+    assert_eq(lrc_partial(6, -14), 6i64); assert_eq(lrc_partial(i64.MAX, 1), -75i64);
+}
+@test
+fn roots_and_components() can(Panic) {
+    var b = [0u8; 128];
+    assert_eq(lrc_resolve("/jail", "/a/b", -100, "", ".././c//d/", "", true, b.as_mut_slice()), 11i64);
+    assert(slice_eq(b[..11], "/jail/a/c/d"));
+    assert_eq(lrc_resolve("/jail", "/", 3, "/base", "../../x", "", true, b.as_mut_slice()), 7i64);
+    assert(slice_eq(b[..7], "/jail/x"));
+    assert_eq(lrc_resolve("/", "/", 3, "/base", "a", "", true, b.as_mut_slice()), 7i64);
+    assert(slice_eq(b[..7], "/base/a"));
+    assert_eq(lrc_resolve("/", "/", -3, "", "a", "", true, b.as_mut_slice()), -9i64);
+    assert_eq(lrc_resolve("/", "/", -3, "", "/a", "", true, b.as_mut_slice()), 2i64);
+    assert_eq(lrc_resolve("/", "/", -100, "", "", "", true, b.as_mut_slice()), -2i64);
+    assert(lrc_directory_required("foo/..")); assert(lrc_directory_required("/x/"));
+    assert_eq(lrc_path_kind("/procx"), 0u32); assert_eq(lrc_path_kind("/sys/a"), 2u32);
+    assert_eq(lrc_path_kind("/dev/dri"), 3u32); assert_eq(lrc_path_kind("/tmp/a"), 4u32);
+}
+@test
+fn symlink_walk() can(Panic) {
+    var b = [0u8; 128];
+    let links = "/a\0/b/c\0/b/c/x\0../foo\0";
+    assert_eq(lrc_resolve("/", "/", -100, "", "/a/x/f", links, true, b.as_mut_slice()), 8i64);
+    assert(slice_eq(b[..8], "/b/foo/f"));
+    assert_eq(lrc_resolve("/", "/", -100, "", "/a/..", links, true, b.as_mut_slice()), 2i64);
+    assert(slice_eq(b[..2], "/b"));
+    assert_eq(lrc_resolve("/", "/", -100, "", "/a", links, false, b.as_mut_slice()), 2i64);
+    assert(slice_eq(b[..2], "/a"));
+    assert_eq(lrc_resolve("/", "/", -100, "", "/a", "/a\0/b\0/b\0/a\0", true, b.as_mut_slice()), -40i64);
+    assert_eq(lrc_resolve("/", "/", -100, "", "/a", "/a\0/b", true, b.as_mut_slice()), -22i64);
+}
+@test
+fn mount_boundaries() can(Panic) {
+    var b = [0u8; 128];
+    let mounts = "/\0/native/linux\0/dev\0/dev\0";
+    assert_eq(lrc_mount("/bin/x", mounts, b.as_mut_slice()), 19i64);
+    assert(slice_eq(b[..19], "/native/linux/bin/x"));
+    assert_eq(lrc_mount("/dev/a", mounts, b.as_mut_slice()), 6i64);
+    assert(slice_eq(b[..6], "/dev/a"));
+    assert_eq(lrc_overlay("/var/tmp/x", false, false, b.as_mut_slice()), 19i64);
+    assert(slice_eq(b[..19], "/native/linux/tmp/x"));
+    assert_eq(lrc_overlay("/dev/shm", false, false, b.as_mut_slice()), 8i64);
+    assert_eq(lrc_overlay("/etc/x", true, true, b.as_mut_slice()), -2i64);
+    assert_eq(lrc_overlay("/usr/lib/x", true, false, b.as_mut_slice()[..2]), -34i64);
+}
+@test
+fn exact_initial_frame() can(Panic) {
+    var b = [255u8; 1024]; var meta = [0u64; 4]; let rnd = [17u8; 16];
+    let args = "/native/linux/bin/rg\0-c\0foo\0";
+    let env = "PATH=/native/linux/bin\0TERM=xterm-256color\0";
+    let s = LrcExec { top: 0x40010000000, phdr: 0x40001000040, phnum: 12, entry: 0x40001005000, interp_base: 0x40002000000, vdso: 0x4000, ..default };
+    let n = lrc_stack(s, args, env, "/native/linux/bin/rg", rnd[..], b.as_mut_slice(), meta.as_mut_slice());
+    assert(n > 0); assert_eq(meta[0] % 16, 0u64); assert_eq(meta[0] + (n as u64), s.top);
+    assert_eq(get(b[..], 0, 8), 3u64); assert_eq(meta[1], 64u64); assert_eq(meta[2], 304u64); assert_eq(meta[3], 40u64);
+    assert_eq(get(b[..], 32, 8), 0u64); assert_eq(get(b[..], 56, 8), 0u64);
+    let start = (get(b[..], 8, 8) - meta[0]) as usize; assert(slice_eq(b[start..start + args.len()], args));
+    let ep = (get(b[..], 40, 8) - meta[0]) as usize; assert(slice_eq(b[ep..ep + env.len()], env));
+    let keys = [33u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 23u64, 25u64, 31u64, 0u64];
+    for i in 0usize..keys.len() { assert_eq(get(b[..], 64 + 16 * i, 8), keys[i]); }
+    assert_eq(get(b[..], 72, 8), s.vdso); assert_eq(get(b[..], 88, 8), s.phdr);
+    let random = (get(b[..], 328, 8) - meta[0]) as usize; assert(slice_eq(b[random..random + 16], rnd[..]));
+    assert_eq(get(b[..], 360, 8), 0u64);
+}
+@test
+fn stack_errors_and_arm() can(Panic) {
+    var b = [123u8; 512]; var meta = [0u64; 4]; let rnd = [17u8; 16];
+    let s = LrcExec { top: 4096, machine: 183, euid: 0, ..default };
+    let n = lrc_stack(s, "x\0", "", "x", rnd[..], b.as_mut_slice()[..0], meta.as_mut_slice());
+    assert(n > 0); assert_eq(lrc_stack(s, "x\0", "", "x", rnd[..], b.as_mut_slice()[..12], meta.as_mut_slice()), -12i64);
+    assert_eq(b[0], 123u8);
+    assert_eq(lrc_stack(s, "x", "", "x", rnd[..], b.as_mut_slice(), meta.as_mut_slice()), -22i64);
+    assert_eq(lrc_stack(s, "x\0", "", "x", rnd[..], b.as_mut_slice(), meta.as_mut_slice()), n);
+    assert(slice_eq(b[(n as usize) - 8..n as usize], "aarch64\0"));
+    assert_eq(get(b[..], 32 + 15 * 16 + 8, 8), 1u64);
+    assert_eq(lrc_stack(LrcExec { top: 64, ..default }, "", "", "x", rnd[..], b.as_mut_slice(), meta.as_mut_slice()), -75i64);
+}
+@test
+fn stat_layouts() can(Panic) {
+    var b = [255u8; 256];
+    let st = LrcStat { ino: 0x123456789, dev: 12, mode: 0x81ed, links: 7, uid: 77, gid: 88, rdev: 0xe280, size: 1234, mtime: 923, mnsec: 99, ..default };
+    assert_eq(lrc_stat(62, st, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 16, 8), 7u64); assert_eq(get(b[..], 24, 4), 0x81edu64); assert_eq(get(b[..], 40, 8), 0xe280u64);
+    assert_eq(get(b[..], 136, 8), 0u64); assert_eq(b[144], 255u8);
+    assert_eq(lrc_stat(183, st, b.as_mut_slice()), 0i64);
+    assert_eq(get(b[..], 16, 4), 0x81edu64); assert_eq(get(b[..], 20, 4), 7u64); assert_eq(get(b[..], 24, 4), 77u64);
+    assert_eq(get(b[..], 32, 8), 0xe280u64); assert_eq(get(b[..], 88, 8), 923u64);
+    assert_eq(lrc_statx(st, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 32, 8), st.ino);
+    assert_eq(get(b[..], 112, 8), 923u64); assert_eq(get(b[..], 120, 4), 99u64);
+    assert_eq(get(b[..], 128, 4), 226u64); assert_eq(get(b[..], 132, 4), 128u64);
+    assert_eq(lrc_statx(st, b.as_mut_slice()[..255]), -14i64);
+    assert_eq(lrc_statfs(0x9fa0, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 16, 8), 0u64);
+}
+@test
+fn time_and_terminal() can(Panic) {
+    var b = [255u8; 390]; var ns = [0u64; 1];
+    assert_eq(lrc_uname(183, b.as_mut_slice()), 0i64); assert(slice_eq(b[260..268], "aarch64\0"));
+    assert_eq(lrc_time(1234567890, true, b.as_mut_slice()), 0i64);
+    assert_eq(lrc_timeout(b[..], true, ns.as_mut_slice()), 0i64); assert_eq(ns[0], 1234567000u64);
+    put(b.as_mut_slice(), 8, 1000000, 8); assert_eq(lrc_timeout(b[..], true, ns.as_mut_slice()), -22i64);
+    put(b.as_mut_slice(), 0, 1u64 << 50, 8); assert_eq(lrc_timeout(b[..], false, ns.as_mut_slice()), -75i64);
+    assert_eq(lrc_termios(1, 2, 3, 4, 5, "abc", b.as_mut_slice()), 0i64); assert_eq(b[16], 5u8); assert_eq(b[19], 99u8);
+    assert_eq(lrc_winsize(32, 100, 800, 600, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 6, 2), 600u64);
+    let loads = [1u64, 2u64, 3u64];
+    assert_eq(lrc_sysinfo(37, loads[..], 100, 30, 4, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 80, 2), 4u64);
+    assert_eq(lrc_rusage(1000003000, 0, loads[..], b.as_mut_slice()), 0i64); assert_eq(get(b[..], 8, 8), 3u64);
+}
+@test
+fn credentials_and_limits() can(Panic) {
+    var s = [0u64; 45]; var out = [0u64; 3]; var buf = [0u8; 16];
+    assert_eq(lrc_credentials(s.as_mut_slice(), 0, 0), 0i64);
+    assert_eq(lrc_ids(s.as_mut_slice(), 117, 10, 20, 30, out.as_mut_slice()), 0i64);
+    assert_eq(lrc_ids(s.as_mut_slice(), 105, 31, 0, 0, out.as_mut_slice()), -1i64);
+    assert_eq(lrc_ids(s.as_mut_slice(), 105, 30, 0, 0, out.as_mut_slice()), 0i64);
+    assert_eq(lrc_ids(s.as_mut_slice(), 118, 0, 0, 0, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 10u64); assert_eq(out[1], 30u64); assert_eq(out[2], 30u64);
+    assert_eq(lrc_ids(s.as_mut_slice(), 95, 0xffff, 0, 0, out.as_mut_slice()), 18i64); assert_eq(s[6], 511u64);
+    let request = [100u64, 128u64];
+    assert_eq(lrc_prlimit(s.as_mut_slice(), 7, request[..], out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 256u64); assert_eq(out[1], 256u64);
+    let raise = [200u64, 256u64];
+    assert_eq(lrc_prlimit(s.as_mut_slice(), 7, raise[..], out.as_mut_slice()), -1i64); assert_eq(s[27], 128u64);
+    assert_eq(lrc_prlimit(s.as_mut_slice(), 16, raise[..], out.as_mut_slice()), -22i64);
+    assert_eq(lrc_prctl(s.as_mut_slice(), 38, 1, buf.as_mut_slice()), 0i64);
+    assert_eq(lrc_prctl(s.as_mut_slice(), 38, 0, buf.as_mut_slice()), -22i64);
+    assert_eq(lrc_prctl(s.as_mut_slice(), 39, 0, buf.as_mut_slice()), 1i64);
+    assert_eq(lrc_prctl(s.as_mut_slice(), 3, 0, buf.as_mut_slice()), 0i64);
+    assert_eq(lrc_oom_score_adj(s.as_mut_slice(), -1), -13i64);
+    assert_eq(lrc_oom_score_adj(s.as_mut_slice(), 250), 0i64);
+    buf[0] = 'x'; buf[1] = 'y';
+    assert_eq(lrc_prctl(s.as_mut_slice(), 15, 0, buf.as_mut_slice()), 0i64);
+    buf[0] = 0;
+    assert_eq(lrc_prctl(s.as_mut_slice(), 16, 0, buf.as_mut_slice()), 0i64); assert(slice_eq(buf[..3], "xy\0"));
+}
+@test
+fn immutable_landlock_layers() can(Panic) {
+    var rules = [0u64; 8]; var domain = [0u64; 15]; var attr = [0u8; 9];
+    let chain = [1u64, 8u64, 2u64, 9u64];
+    assert_eq(lrc_ruleset("", 1, rules.as_mut_slice()), 1i64);
+    assert_eq(lrc_ruleset(attr[..], 0, rules.as_mut_slice()), -42i64);
+    attr[0] = 14; attr[8] = 1;
+    assert_eq(lrc_ruleset(attr[..], 0, rules.as_mut_slice()), -7i64);
+    assert_eq(lrc_ruleset(attr[..8], 0, rules.as_mut_slice()), 0i64);
+    assert_eq(lrc_add_rule(rules.as_mut_slice(), 1, 0, 2, 9, false, 8), -22i64);
+    assert_eq(lrc_add_rule(rules.as_mut_slice(), 1, 0, 2, 9, true, 4), 0i64);
+    assert_eq(lrc_restrict_self(domain.as_mut_slice(), rules[..], 0, false), -1i64);
+    assert_eq(lrc_restrict_self(domain.as_mut_slice(), rules[..], 0, true), 0i64);
+    assert_eq(lrc_add_rule(rules.as_mut_slice(), 1, 0, 1, 8, true, 2), 0i64);
+    assert_eq(lrc_add_rule(rules.as_mut_slice(), 1, 0, 1, 8, true, 2), -12i64);
+    assert_eq(lrc_fs_access(domain[..], 2, chain[..]), -13i64);
+    assert_eq(lrc_fs_access(domain[..], 4, chain[..]), 0i64);
+    assert_eq(lrc_fs_access(domain[..], 4, chain[..2]), -13i64);
+    assert_eq(lrc_fs_access(domain[..], 1, chain[..]), 0i64);
+    assert_eq(lrc_ruleset(attr[..8], 0, rules.as_mut_slice()), 0i64);
+    assert_eq(lrc_restrict_self(domain.as_mut_slice(), rules[..], 0, true), 0i64);
+    assert_eq(lrc_fs_access(domain[..], 4, chain[..]), -13i64);
+    assert_eq(lrc_open_rights(65, false, true), 258i64); assert_eq(lrc_move_rights(0x8000, true, false), -18i64);
+    domain[2] = u64.MAX; assert_eq(lrc_fs_access(domain[..], 4, chain[..]), -22i64);
+}
+fn insn(prog: MutSlice[u8], i: usize, code: u64, jt: u8, jf: u8, k: u64) {
+    let p = i * 8; put(prog, p, code, 2); prog[p + 2] = jt; prog[p + 3] = jf; put(prog, p + 4, k, 4);
+}
+@test
+fn seccomp_branches_and_precedence() can(Panic) {
+    var store = [0u8; 128]; var prog = [0u8; 48]; var args = [0u64; 6];
+    insn(prog.as_mut_slice(), 0, 0x20, 0, 0, 4);
+    insn(prog.as_mut_slice(), 1, 0x15, 0, 3, 0xc00000b7);
+    insn(prog.as_mut_slice(), 2, 0x20, 0, 0, 60);
+    insn(prog.as_mut_slice(), 3, 0x15, 0, 1, 7);
+    insn(prog.as_mut_slice(), 4, 6, 0, 0, 0x5000d);
+    insn(prog.as_mut_slice(), 5, 6, 0, 0, 0x7fff0000);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, false, prog[..]), -13i64);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice()[..48], 1, 0, true, prog[..]), -12i64);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..]), 0i64);
+    args[5] = 7u64 << 32;
+    assert_eq(lrc_seccomp_check(store[..], 0xc00000b7, 64, 0, args[..]), 0x5000du32);
+    assert_eq(lrc_seccomp_check(store[..], 0xc000003e, 1, 0, args[..]), 0x7fff0000u32);
+    insn(prog.as_mut_slice(), 0, 6, 0, 0, 0x50002);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..8]), 0i64);
+    assert_eq(lrc_seccomp_check(store[..], 0xc00000b7, 64, 0, args[..]), 0x50002u32);
+    insn(prog.as_mut_slice(), 0, 6, 0, 0, 0x80000000);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..8]), 0i64);
+    assert_eq(lrc_seccomp_check(store[..], 0xc00000b7, 64, 0, args[..]), 0x80000000u32);
+    store[16] = 0xff; assert_eq(lrc_seccomp_check(store[..], 0, 0, 0, args[..]), 0x80000000u32);
+}
+@test
+fn seccomp_invalid_paths() can(Panic) {
+    var store = [0u8; 128]; var prog = [0u8; 32];
+    let bad = [0x100, 0x28, 0x20, 0x20, 0x34, 0x64, 0x74, 2, 0x60, 5, 0x15, 0x8c, 0x94];
+    let k = [0, 0, 2, 64, 0, 32, 33, 16, 1, 3, 0, 0, 0];
+    insn(prog.as_mut_slice(), 3, 6, 0, 0, 0);
+    for i in 0usize..bad.len() {
+        insn(prog.as_mut_slice(), 0, bad[i] as u64, 0, 3, k[i] as u64);
+        assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..]), -22i64);
+    }
+    insn(prog.as_mut_slice(), 0, 0x15, 1, 0, 0);
+    insn(prog.as_mut_slice(), 1, 2, 0, 0, 7);
+    insn(prog.as_mut_slice(), 2, 0x60, 0, 0, 7);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..]), -22i64);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..31]), -22i64);
+    assert_eq(get(store[..], 0, 8), 0u64);
+    insn(prog.as_mut_slice(), 0, 0, 0, 0, 5);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..]), 0i64);
+    var result = [0u64; 1];
+    assert_eq(lrc_seccomp_action(0x5000d, result.as_mut_slice()), 1i64); assert_eq(result[0] as i64, -13i64);
+    assert_eq(lrc_seccomp_action(0x7ff00000, result.as_mut_slice()), 1i64); assert_eq(result[0] as i64, -38i64);
+    assert_eq(lrc_seccomp_action(0, result.as_mut_slice()), 2i64);
+    assert_eq(lrc_seccomp_action(0x30000, result.as_mut_slice()), 2i64); assert_eq(result[0], 159u64);
+    assert_eq(lrc_seccomp_action(0x80000000, result.as_mut_slice()), 3i64);
+    assert_eq(lrc_seccomp_action(0x7fff0000, result.as_mut_slice()), 0i64);
+}
+@test
+fn strict_and_arithmetic() can(Panic) {
+    var store = [0u8; 128]; var prog = [0u8; 32]; let args = [0u64; 6];
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 0, 0, false, ""), 0i64);
+    assert_eq(lrc_seccomp_check(store[..], 0xc000003e, 1, 0, args[..]), 0x7fff0000u32);
+    assert_eq(lrc_seccomp_check(store[..], 0xc00000b7, 1, 0, args[..]), 0u32);
+    assert_eq(lrc_seccomp_check(store[..], 0xc00000b7, 64, 0, args[..]), 0x7fff0000u32);
+    put(store.as_mut_slice(), 0, 0, 8);
+    insn(prog.as_mut_slice(), 0, 0, 0, 0, 0xffffffff);
+    insn(prog.as_mut_slice(), 1, 4, 0, 0, 0x50002);
+    insn(prog.as_mut_slice(), 2, 0x16, 0, 0, 0);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..24]), 0i64);
+    assert_eq(lrc_seccomp_check(store[..], 0xc00000b7, 64, 0, args[..]), 0x50001u32);
+}
+fn expect_file(path: Slice[u8], content: Slice[u8], payload: Slice[u8]) can(Panic) {
+    var b = [0u8; 4096]; var state = [0u64; 45];
+    assert_eq(lrc_credentials(state.as_mut_slice(), 123, 456), 0i64);
+    let ctx = LrcProc { pid: 42, ppid: 3, cpus: 4, fd: 7, uptime_ns: 1234567890, offset: 80, drm_vendor: 0x8086, machine: 183, ..default };
+    let maps = [4096u64, 12288u64, 2u64];
+    let n = lrc_virtual(path, ctx, state[..], payload, maps[..], b.as_mut_slice()[..0]);
+    assert(n > 0 && n <= 4096);
+    if n > 1 { assert_eq(lrc_virtual(path, ctx, state[..], payload, maps[..], b.as_mut_slice()[..(n as usize) - 1]), -34i64); }
+    assert_eq(lrc_virtual(path, ctx, state[..], payload, maps[..], b.as_mut_slice()), n);
+    assert(slice_contains(b[..n as usize], content));
+}
+@test
+fn process_files() can(Panic) {
+    expect_file("/proc/self/status", "Uid:\t123\t123\t123\t123", "");
+    expect_file("/proc/self/stat", "42 (linux) R 3", "");
+    expect_file("/proc/self/cmdline", "a\0b\0", "a\0b");
+    expect_file("/proc/self/exe", "/bin/x", "/bin/x");
+    expect_file("/proc/self/maps", "000000001000-000000003000 r-xp", "");
+    expect_file("/proc/self/smaps", "Size: 8 kB", "");
+    expect_file("/proc/self/fd/7", "pipe:[42]", "pipe:[42]");
+    expect_file("/proc/self/fdinfo/7", "pos:\t80", "");
+    expect_file("/proc/self/limits", "Max open files            256", "");
+    expect_file("/proc/self/mounts", "tmpfs /tmp", "");
+    expect_file("/proc/self/mountinfo", " - proc proc rw", "");
+    expect_file("/proc/self/oom_score_adj", "0\n", "");
+    expect_file("/proc/self/comm", "linux\n", "");
+    expect_file("/proc/self/auxv", "x\0y", "x\0y");
+    expect_file("/proc/self/cwd", "/usr", "/usr");
+    expect_file("/proc/self/root", "/", "/");
+}
+@test
+fn system_files() can(Panic) {
+    expect_file("/proc/cpuinfo", "CPU architecture: 8", "");
+    expect_file("/proc/meminfo", "MemTotal: 32768000 kB", "");
+    expect_file("/proc/uptime", "1.23 0.00\n", "");
+    expect_file("/proc/loadavg", "1/1 42", "");
+    expect_file("/proc/stat", "cpu3 ", "");
+    expect_file("/proc/version", "6.12.0-aluminos", "");
+    expect_file("/proc/filesystems", "ext4", "");
+    expect_file("/proc/sys/kernel/hostname", "aluminos\n", "");
+    expect_file("/proc/sys/vm/max_map_count", "1048576\n", "");
+    expect_file("/sys/devices/system/cpu/online", "0-3\n", "");
+    expect_file("/sys/devices/system/cpu/cpu2/topology/core_id", "2\n", "");
+    expect_file("/sys/class/drm/renderD128/dev", "226:128\n", "");
+    expect_file("/sys/class/drm/card0/device/vendor", "0x8086\n", "");
+    expect_file("/etc/group", "linux:x:456:linux", "");
+    expect_file("/etc/passwd", "linux:x:123:456:", "");
+    expect_file("/etc/hosts", "::1 localhost", "");
+    expect_file("/etc/resolv.conf", "nameserver 127.0.0.53", "");
+    expect_file("/dev/stdin", "/proc/self/fd/0", "");
+}
+@test
+fn directory_cookies() can(Panic) {
+    var b = [255u8; 128]; let ids = [3u64, 60000u64];
+    assert_eq(lrc_proc_dents(false, ids[..], 0, b.as_mut_slice()[..72]), 72i64);
+    assert_eq(get(b[..], 16, 2), 24u64); assert_eq(get(b[..], 56, 8), 3u64);
+    assert_eq(b[66], 10u8); assert(slice_eq(b[67..72], "3\0\0\0\0"));
+    assert_eq(lrc_proc_dents(true, ids[..], 3, b.as_mut_slice()), 32i64);
+    assert_eq(b[18], 4u8); assert_eq(get(b[..], 8, 8), 4u64); assert(slice_eq(b[19..25], "60000\0"));
+    assert_eq(lrc_proc_dents(true, ids[..], 4, b.as_mut_slice()), 0i64);
+    assert_eq(lrc_dirent64(1, 2, 4, "a", b.as_mut_slice()[..23]), -22i64);
+    assert_eq(lrc_dirent64(1, 2, 4, "a/b", b.as_mut_slice()), -22i64);
+}
+@test
+fn event_marshalling() can(Panic) {
+    var b = [0u8; 32]; var o = [0u64; 2];
+    let ready = [1u64, 4u64, u64.MAX];
+    put(b.as_mut_slice(), 4, 1, 2); put(b.as_mut_slice(), 8, 1, 4); put(b.as_mut_slice(), 12, 4, 2);
+    put(b.as_mut_slice(), 16, 2, 4); put(b.as_mut_slice(), 24, 0xffffffff, 4);
+    assert_eq(lrc_poll(b.as_mut_slice(), ready[..], 4), 3i64);
+    assert_eq(get(b[..], 6, 2), 1u64); assert_eq(get(b[..], 14, 2), 4u64); assert_eq(get(b[..], 22, 2), 32u64);
+    var r = [7u64; 1]; var w = [3u64; 1]; var x = [0u64; 1];
+    assert_eq(lrc_select(3, 8, ready[..], r.as_mut_slice(), w.as_mut_slice(), x.as_mut_slice()), -9i64); assert_eq(r[0], 7u64);
+    r[0] = 3;
+    assert_eq(lrc_select(2, 8, ready[..], r.as_mut_slice(), w.as_mut_slice(), x.as_mut_slice()), 2i64);
+    assert_eq(r[0], 1u64); assert_eq(w[0], 2u64);
+    assert_eq(lrc_deadline(7, 7, -1, "", 0, o.as_mut_slice()), 0i64); assert_eq(o[0], u64.MAX);
+    assert_eq(lrc_time(1234000, true, b.as_mut_slice()), 0i64);
+    assert_eq(lrc_deadline(23, 1, 0, b[..], 0, o.as_mut_slice()), 0i64); assert_eq(o[0], 1234001u64);
+    assert_eq(lrc_deadline(270, 2, 0, b[..], 8, o.as_mut_slice()), 0i64); assert_eq(o[0], 1236u64);
+    assert_eq(lrc_deadline(271, 2, 0, b[..], 7, o.as_mut_slice()), -22i64);
+    put(b.as_mut_slice(), 4, 0x1234567887654321, 8);
+    assert_eq(lrc_epoll_event(62, b[..], o.as_mut_slice()), 12i64); assert_eq(o[1], 0x1234567887654321u64);
+    put(b.as_mut_slice(), 8, 0x1111222233334444, 8);
+    assert_eq(lrc_epoll_event(183, b[..], o.as_mut_slice()), 16i64); assert_eq(o[1], 0x1111222233334444u64);
+    assert_eq(lrc_ioctl(0x5421, 3, 1, b.as_mut_slice()), 2051i64);
+    assert_eq(lrc_ioctl(0x541b, 0, 42, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 0, 4), 42u64);
+}
+@test
+fn one_shot_inotify() can(Panic) {
+    var watches = [0u64; 2]; var b = [255u8; 48];
+    assert_eq(lrc_inotify_watch(watches.as_mut_slice(), 7, 0x80000100, true), 1i64);
+    assert_eq(lrc_inotify_watch(watches.as_mut_slice(), 8, 1, false), -28i64);
+    assert_eq(lrc_inotify_event(watches.as_mut_slice(), 1, 4, 3, "x", b.as_mut_slice()), 0i64);
+    assert_eq(lrc_inotify_event(watches.as_mut_slice(), 1, 256, 3, "x", b.as_mut_slice()[..47]), -22i64);
+    assert_eq(lrc_inotify_event(watches.as_mut_slice(), 1, 256, 3, "x", b.as_mut_slice()), 48i64);
+    assert_eq(get(b[..], 4, 4), 256u64); assert_eq(get(b[..], 12, 4), 16u64);
+    assert_eq(get(b[..], 36, 4), 0x8000u64); assert_eq(watches[0], 0u64);
+    assert_eq(lrc_inotify_event(watches.as_mut_slice(), 1, 256, 3, "x", b.as_mut_slice()), -22i64);
+}
+@test
+fn descriptor_lifetimes() can(Panic) {
+    var s = [0u64; 257]; var b = [0u8; 256];
+    assert_eq(lrc_signalfd(s.as_mut_slice(), u64.MAX, 8, 0), 0i64);
+    assert_eq(lrc_signal_pending(s.as_mut_slice(), 9, 3, 2, 0, 0), 0i64);
+    assert_eq(lrc_signal_pending(s.as_mut_slice(), 10, 3, 2, -1, 88), 1i64);
+    assert_eq(lrc_signalfd_read(s.as_mut_slice(), b.as_mut_slice()[..127]), -22i64);
+    assert_eq(lrc_signalfd_read(s.as_mut_slice(), b.as_mut_slice()), 128i64);
+    assert_eq(get(b[..], 0, 4), 10u64); assert_eq(get(b[..], 12, 4), 3u64); assert_eq(get(b[..], 48, 8), 88u64);
+    assert_eq(lrc_signalfd_read(s.as_mut_slice(), b.as_mut_slice()), -11i64);
+    assert_eq(lrc_pidfd_open(s.as_mut_slice(), 77, 45, 0), 0i64);
+    assert_eq(lrc_pidfd_event(s.as_mut_slice(), 46, 3, 9), -3i64);
+    assert_eq(lrc_pidfd_event(s.as_mut_slice(), 45, 3, 9), 77i64);
+    assert_eq(lrc_pidfd_event(s.as_mut_slice(), 45, 1, 128), 0i64);
+    assert_eq(lrc_pidfd_event(s.as_mut_slice(), 45, 0, 0), 1i64);
+    assert_eq(lrc_pidfd_event(s.as_mut_slice(), 45, 2, 0), 0i64);
+    assert_eq(lrc_pidfd_event(s.as_mut_slice(), 45, 0, 0), 17i64);
+}
+@test
+fn flock_and_record_splits() can(Panic) {
+    var t = [0u64; 16]; var b = [0u8; 32];
+    assert_eq(lrc_flock(t.as_mut_slice(), 1, 1), 0i64); assert_eq(lrc_flock(t.as_mut_slice(), 2, 1), 0i64);
+    assert_eq(lrc_flock(t.as_mut_slice(), 3, 6), -11i64);
+    assert_eq(lrc_flock(t.as_mut_slice(), 1, 8), 0i64); assert_eq(lrc_unlock_owner(t.as_mut_slice(), 2), 0i64);
+    put(b.as_mut_slice(), 0, 1, 2); put(b.as_mut_slice(), 8, 10, 8); put(b.as_mut_slice(), 16, 100, 8);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice(), 42, 6, 0, 0, b.as_mut_slice()), 0i64);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice(), 44, 5, 0, 0, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 24, 4), 42u64);
+    put(b.as_mut_slice(), 0, 2, 2); put(b.as_mut_slice(), 8, 40, 8); put(b.as_mut_slice(), 16, 20, 8);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice()[..4], 42, 6, 0, 0, b.as_mut_slice()), -37i64); assert_eq(t[2], 110u64);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice(), 42, 6, 0, 0, b.as_mut_slice()), 0i64);
+    put(b.as_mut_slice(), 0, 1, 2);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice(), 44, 6, 0, 0, b.as_mut_slice()), 0i64);
+    put(b.as_mut_slice(), 8, 60, 8);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice(), 44, 7, 0, 0, b.as_mut_slice()), -11i64);
+    put(b.as_mut_slice(), 8, 1, 8); put(b.as_mut_slice(), 16, (-2i64) as u64, 8);
+    assert_eq(lrc_fcntl_lock(t.as_mut_slice(), 44, 6, 0, 0, b.as_mut_slice()), -22i64);
+}
+@test
+fn ipc_generation_and_batch() can(Panic) {
+    var t = [0u64; 8]; var info = [0u64; 7];
+    let id = lrc_ipc_get(t.as_mut_slice(), 3, 42, 4096, 896, 0, 1000, 1000);
+    assert(id > 0);
+    assert_eq(lrc_ipc_get(t.as_mut_slice(), 3, 42, 4096, 1536, 0, 1000, 1000), -17i64);
+    assert_eq(lrc_ipc_control(t.as_mut_slice(), id as u64, 1, 1000, 1000, info.as_mut_slice()), 0i64);
+    assert_eq(lrc_ipc_control(t.as_mut_slice(), id as u64, 3, 1000, 1000, info.as_mut_slice()), 0i64);
+    assert_eq(lrc_ipc_control(t.as_mut_slice(), id as u64, 2, 1000, 1000, info.as_mut_slice()), 1i64);
+    assert(lrc_ipc_get(t.as_mut_slice(), 1, 0, 2, 0, 0, 1000, 1000) > id);
+    assert_eq(lrc_ipc_control(t.as_mut_slice(), id as u64, 0, 1000, 1000, info.as_mut_slice()), -43i64);
+    var sem = [1u64, 0u64]; var ops = [0u8; 12];
+    put(ops.as_mut_slice(), 2, 65535, 2); put(ops.as_mut_slice(), 6, 1, 2); put(ops.as_mut_slice(), 8, 65535, 2);
+    assert_eq(lrc_semop(sem.as_mut_slice(), ops[..], info.as_mut_slice()), -11i64); assert_eq(sem[0], 1u64);
+    put(ops.as_mut_slice(), 8, 1, 2);
+    assert_eq(lrc_semop(sem.as_mut_slice(), ops[..], info.as_mut_slice()), 0i64); assert_eq(sem[0], 0u64); assert_eq(sem[1], 1u64);
+}
+@test
+fn queue_order_and_capacity() can(Panic) {
+    var q = [0u8; 128]; var out = [0u8; 64]; var tag = [0u64; 1];
+    assert_eq(lrc_queue_init(q.as_mut_slice(), 3, 8), 0i64);
+    assert_eq(lrc_msgsnd(q.as_mut_slice(), true, 1, "a"), 0i64);
+    assert_eq(lrc_msgsnd(q.as_mut_slice(), true, 5, "b"), 0i64);
+    assert_eq(lrc_msgsnd(q.as_mut_slice(), true, 5, "c"), 0i64);
+    assert_eq(lrc_msgsnd(q.as_mut_slice(), true, 4, "d"), -11i64);
+    assert_eq(lrc_mq_attr(q[..], true, out.as_mut_slice()), 0i64); assert_eq(get(out[..], 24, 8), 3u64);
+    assert_eq(lrc_msgrcv(q.as_mut_slice(), true, 0, 0, tag.as_mut_slice(), out.as_mut_slice()[..7]), -90i64);
+    assert_eq(lrc_msgrcv(q.as_mut_slice(), true, 0, 0, tag.as_mut_slice(), out.as_mut_slice()), 1i64);
+    assert_eq(out[0], 98u8); assert_eq(tag[0], 5u64);
+    assert_eq(lrc_msgrcv(q.as_mut_slice(), true, 0, 0, tag.as_mut_slice(), out.as_mut_slice()), 1i64); assert_eq(out[0], 99u8);
+    assert_eq(lrc_queue_init(q.as_mut_slice(), 3, 8), 0i64);
+    assert_eq(lrc_msgsnd(q.as_mut_slice(), false, 4, "first"), 0i64);
+    assert_eq(lrc_msgsnd(q.as_mut_slice(), false, 2, "next"), 0i64);
+    assert_eq(lrc_msgrcv(q.as_mut_slice(), false, -4, 0, tag.as_mut_slice(), out.as_mut_slice()[..2]), -7i64);
+    assert_eq(lrc_msgrcv(q.as_mut_slice(), false, -4, 4096, tag.as_mut_slice(), out.as_mut_slice()[..2]), 2i64);
+    assert_eq(tag[0], 2u64); assert(slice_eq(out[..2], "ne"));
+    assert_eq(lrc_msgrcv(q.as_mut_slice(), false, 0, 0, tag.as_mut_slice(), out.as_mut_slice()), 5i64);
+    assert(slice_eq(out[..5], "first"));
+    q[0] = 255; assert_eq(lrc_msgsnd(q.as_mut_slice(), false, 1, "x"), -22i64);
+}
+@test
+fn launch_arguments_and_environment() can(Panic) {
+    var b = [0u8; 512];
+    assert_eq(lrc_argv("/bin/x", "arg\0", true, b.as_mut_slice()), 11i64);
+    assert(slice_eq(b[..11], "/bin/x\0arg\0"));
+    assert_eq(lrc_argv("/bin/x", "alt\0", false, b.as_mut_slice()), 4i64);
+    assert(slice_eq(b[..4], "alt\0"));
+    assert_eq(lrc_argv("/bin/x", "", false, b.as_mut_slice()), 7i64);
+    assert_eq(lrc_launch_env("HOME=abc", b.as_mut_slice()), -22i64);
+    let extra = "PATH=/x\0HOME=/longdirectory/child/another\0NEW=value\0PATH=/bin\0TERM=t\0";
+    let n = lrc_launch_env(extra, b.as_mut_slice());
+    assert(n > 0);
+    assert(slice_contains(b[..n as usize], "PATH=/bin\0HOME=/longdirectory/child/another\0TMPDIR=/native/linux/tmp\0TERM=t\0LANG=C.UTF-8\0"));
+    assert(!slice_contains(b[..n as usize], "PATH=/x\0"));
+    assert(slice_eq(b[(n as usize) - 10..n as usize], "NEW=value\0"));
+}
+@test
+fn directory_snapshots() can(Panic) {
+    var b = [0u8; 1024]; let ids = [7u64, 9u64];
+    let n = lrc_virtual_dents("/proc/self", 2, ids[..], 0, b.as_mut_slice());
+    assert(n > 0); assert(slice_contains(b[..n as usize], "mountinfo\0"));
+    let m = lrc_virtual_dents("/sys/devices/system/cpu", 2, ids[..], 7, b.as_mut_slice());
+    assert(m > 0); assert(slice_contains(b[..m as usize], "cpu1\0"));
+    assert_eq(lrc_virtual_dents("/sys/devices/system/cpu/cpu2", 2, ids[..], 0, b.as_mut_slice()), -2i64);
+    let k = lrc_virtual_dents("/sys/devices/system/cpu/cpu1/topology", 2, ids[..], 2, b.as_mut_slice());
+    assert(k > 0); assert(slice_contains(b[..k as usize], "physical_package_id\0"));
+    assert_eq(lrc_virtual_dents("/proc/self/fdinfo", 2, ids[..], 3, b.as_mut_slice()), 24i64);
+    assert_eq(b[18], 8u8); assert_eq(b[19], 57u8);
+}
+@test
+fn path_alias_lifecycle() can(Panic) {
+    var b = [0u8; 80]; var out = [0u64; 1];
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/first", 0x80000007, false, out.as_mut_slice()), 0i64);
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/second", 0x80000008, false, out.as_mut_slice()), 0i64);
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/third", 0x80000009, false, out.as_mut_slice()), -12i64);
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/first", 8, false, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 0x80000007u64);
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/first", 0, true, out.as_mut_slice()), 0i64);
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/first", 8, false, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 8u64);
+    assert_eq(lrc_stable_ino(b.as_mut_slice(), "/second", 10, false, out.as_mut_slice()), 0i64);
+    assert_eq(out[0], 0x80000008u64); assert_eq(get(b[..], 8, 8), 3u64);
+}
+@test
+fn legacy_calls_and_signals() can(Panic) {
+    let a = [10u64, 11u64, 12u64, 4194305u64, 0u64, 0u64];
+    var o = [0u64; 6]; var b = [0u8; 128];
+    assert_eq(lrc_at_args(85, a[..], o.as_mut_slice()), 257i64); assert_eq(o[0] as i64, -100i64);
+    assert_eq(o[2], 577u64); assert_eq(o[3], 11u64);
+    assert_eq(lrc_at_args(82, a[..], o.as_mut_slice()), 316i64); assert_eq(o[2] as i64, -100i64); assert_eq(o[3], 11u64);
+    assert_eq(lrc_at_args(6, a[..], o.as_mut_slice()), 262i64); assert_eq(o[3], 256u64);
+    assert_eq(lrc_copy_args(40, a[..], o.as_mut_slice()), 0i64); assert_eq(o[0], 11u64); assert_eq(o[4], 4194304u64);
+    assert_eq(lrc_fallocate_end(i64.MAX, 1, 0), -27i64); assert_eq(lrc_fallocate_end(4, 4, 10), 0i64);
+    assert_eq(lrc_sigaction(1, 2, 3, 4, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 24, 8), 4u64);
+    assert_eq(lrc_siginfo(17, 1, 123, 1000, 4, 8, 7, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 16, 4), 123u64);
+    assert_eq(lrc_sigaltstack(123, 2, 1000, b.as_mut_slice()), 0i64); assert_eq(get(b[..], 8, 8), 2u64);
+    var log = [0u64; 33];
+    for i in 0u64..32u64 { assert(lrc_note_unimplemented(log.as_mut_slice(), i)); assert(!lrc_note_unimplemented(log.as_mut_slice(), i)); }
+    assert(!lrc_note_unimplemented(log.as_mut_slice(), 32));
+}
+@test
+fn forty_links_and_verifier_bounds() can(Panic) {
+    var links = [0u8; 246]; var b = [0u8; 16];
+    for i in 0usize..41usize {
+        let p = i * 6;
+        links[p] = '/'; links[p + 1] = (65 + i) as u8; links[p + 3] = '/'; links[p + 4] = (66 + i) as u8;
+    }
+    assert_eq(lrc_resolve("/", "/", -100, "", "/A", links[..240], true, b.as_mut_slice()), 2i64);
+    assert_eq(b[1], 105u8);
+    assert_eq(lrc_resolve("/", "/", -100, "", "/A", links[..], true, b.as_mut_slice()), -40i64);
+    var prog = [0u8; 32776]; var store = [0u8; 32784]; var header = [0u64; 1];
+    insn(prog.as_mut_slice(), 4095, 6, 0, 0, 0x7fff0000);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..]), -22i64);
+    assert_eq(lrc_seccomp_install(store.as_mut_slice(), 1, 0, true, prog[..32768]), 0i64);
+    put(b.as_mut_slice(), 0, 4096, 2); put(b.as_mut_slice(), 8, 42, 8);
+    assert_eq(lrc_seccomp_size(b[..], header.as_mut_slice()), 32768i64);
+    assert_eq(header[0], 42u64);
+}
+@test
+fn queue_permissions_and_notification() can(Panic) {
+    var table = [0u64; 8]; var info = [0u64; 7];
+    let id = lrc_ipc_get(table.as_mut_slice(), 4, 123, 128, 66, 416, 10, 20);
+    assert(id > 0);
+    assert_eq(lrc_ipc_get(table.as_mut_slice(), 4, 123, 0, 1, 0, 11, 20), -13i64);
+    assert_eq(lrc_ipc_get(table.as_mut_slice(), 4, 123, 0, 0, 0, 11, 20), id);
+    assert_eq(lrc_ipc_get(table.as_mut_slice(), 4, 123, 0, 0, 0, 11, 21), -13i64);
+    assert_eq(lrc_ipc_control(table.as_mut_slice(), id as u64, 3, 11, 20, info.as_mut_slice()), -1i64);
+    var reg = [0u64; 3];
+    assert_eq(lrc_mq_notify(reg.as_mut_slice(), 10, 12, 123, false), 0i64);
+    assert_eq(lrc_mq_notify(reg.as_mut_slice(), 11, 12, 456, false), -16i64);
+    assert_eq(lrc_mq_wake(reg.as_mut_slice(), 1, false, info.as_mut_slice()), 0i64);
+    assert_eq(lrc_mq_wake(reg.as_mut_slice(), 0, true, info.as_mut_slice()), 0i64);
+    assert_eq(lrc_mq_wake(reg.as_mut_slice(), 0, false, info.as_mut_slice()), 1i64);
+    assert_eq(info[0], 10u64); assert_eq(info[2], 123u64);
+    assert_eq(lrc_mq_wake(reg.as_mut_slice(), 0, false, info.as_mut_slice()), 0i64);
+    var q = [0u8; 64]; var old = [0u8; 64]; var flags = [0u64; 1];
+    assert_eq(lrc_queue_init(q.as_mut_slice(), 1, 8), 0i64);
+    assert_eq(lrc_mq_setattr(q[..], flags.as_mut_slice(), 2048, old.as_mut_slice()), 0i64);
+    assert_eq(flags[0], 2048u64); assert_eq(get(old[..], 0, 8), 0u64);
+}

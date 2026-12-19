@@ -1,0 +1,145 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import wire.{ Address, encode, frame, PEEK, CTRUNC, TRUNC, CMSG_CLOEXEC, NOMEM, INVALID };
+
+@repr(C)
+pub struct Received {
+    pub result: i64 = 0, pub flags: u32 = 0, pub name_len: usize = 0,
+    pub control_len: usize = 0, pub files: usize = 0,
+}
+pub fn result(n: i64) -> Received { return Received { result: n, ..default }; }
+
+// Reserve return space before taking any reference. Consumption, truncation,
+// and closing the last endpoint must succeed under allocation pressure.
+pub linear struct Ledger { pending: usize, released: Vec[u64] }
+impl Ledger {
+    pub fn new() -> Ledger { return Ledger { pending: 0, released: Vec::[u64].new() }; }
+    pub fn count(self) -> usize { return self.pending + self.released.len(); }
+    pub fn drain(inout self, dst: MutSlice[u64]) -> usize {
+        let n = min(dst.len(), self.released.len());
+        for i in 0usize..n { dst[i] = self.released.pop() ?? 0; }
+        return n;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Ledger { pending: _, released } = move self;
+        (move released).dispose();
+    }
+}
+
+pub linear struct Rights { files: Vec[u64] }
+impl Rights {
+    fn settle(inout self, inout book: Ledger, delivered: usize) can(Alloc) {
+        book.pending -= self.files.len();
+        for i in delivered..self.files.len() { let _ = book.released.push(self.files.at[i]); }
+        self.files.clear();
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Rights { files } = move self;
+        (move files).dispose();
+    }
+}
+linear struct Message {
+    data: Vec[u8], start: usize, source: Address, rights: Rights,
+}
+impl Message {
+    pub fn dispose(own self) can(Alloc) {
+        let Message { data, start: _, source: _, rights } = move self;
+        (move data).dispose();
+        (move rights).dispose();
+    }
+}
+pub linear struct Queue { items: LinearVec[Message], pub size: usize }
+impl Queue {
+    pub fn new() -> Queue { return Queue { items: LinearVec::[Message].new(), size: 0 }; }
+    pub fn empty(self) -> bool { return self.items.len() == 0; }
+    pub fn available(self, packet: bool) -> usize {
+        if packet && !self.empty() { return self.items.at[0].data.len(); }
+        return self.size;
+    }
+    pub fn clear(inout self, inout book: Ledger) can(Alloc) {
+        for i in 0usize..self.items.len() { self.items.at[i].rights.settle(inout book, 0); }
+        self.items.clear();
+        self.size = 0;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Queue { items, size: _ } = move self;
+        (move items).dispose();
+    }
+    pub fn push(inout self, data: Slice[u8], source: Address, ids: Slice[u64], packet: bool, inout book: Ledger) -> i64 can(Alloc) {
+        if !packet && data.len() == 0 { return if ids.len() == 0 { 0i64 } else { INVALID }; }
+        let total = checked_add(self.size, data.len()) ?? return NOMEM;
+        if !packet && ids.len() == 0 && !self.empty() {
+            let last = self.items.len() - 1;
+            if self.items.at[last].rights.files.is_empty() && self.items.at[last].start == 0 {
+                try self.items.at[last].data.extend_from_slice(data) else |e| return NOMEM;
+                self.size = total;
+                return data.len() as i64;
+            }
+        }
+        let pending = checked_add(book.pending, ids.len()) ?? return NOMEM;
+        try book.released.reserve(pending) else |e| return NOMEM;
+        try self.items.reserve(1) else |e| return NOMEM;
+        var bytes = Vec::[u8].new();
+        try bytes.extend_from_slice(data) else |e| { (move bytes).dispose(); return NOMEM; };
+        var files = Vec::[u64].new();
+        try files.extend_from_slice(ids) else |e| {
+            (move bytes).dispose();
+            (move files).dispose();
+            return NOMEM;
+        };
+        let m = Message { data: move bytes, start: 0, source: source, rights: Rights { files: move files } };
+        try self.items.push_or_dispose(move m) else |e| return NOMEM;
+        book.pending = pending;
+        self.size = total;
+        return data.len() as i64;
+    }
+
+    // Stop at the end of the first segment carrying rights. Its first byte
+    // transfers the references, even when the tail remains for a later read.
+    pub fn read(inout self, packet: bool, flags: u32, dst: MutSlice[u8], name: MutSlice[u8], control: MutSlice[u8],
+        fds: Slice[u64], ids: MutSlice[u64], inout book: Ledger) -> Received can(Alloc) {
+        var r = result(0);
+        r.flags = flags & CMSG_CLOEXEC;
+        let peek = (flags & PEEK) != 0;
+        var pos = 0usize;
+        var index = 0usize;
+        while index < self.items.len() && (packet || pos < dst.len()) {
+            var done_item = false;
+            var barrier = packet;
+            {
+                let m = inout self.items.at[index];
+                if pos == 0 && m.source.family != 0 { r.name_len = encode(m.source, name) as usize; }
+                let left = m.data.len() - m.start;
+                let n = min(left, dst.len() - pos);
+                let count = m.rights.files.len();
+                if count != 0 {
+                    let room = if control.len() < 16 { 0usize } else { (control.len() - 16) / 4 };
+                    let take = min(count, min(room, min(fds.len(), ids.len())));
+                    for j in 0usize..take {
+                        ids[j] = m.rights.files.at[j];
+                    }
+                    r.files = take;
+                    r.control_len = frame(control, fds, take);
+                    if take < count { r.flags |= CTRUNC; }
+                    if !peek { m.rights.settle(inout book, take); }
+                }
+                for j in 0usize..n { dst[pos + j] = m.data.at[m.start + j]; }
+                pos += n;
+                if packet && n < left {
+                    r.flags |= TRUNC;
+                    if (flags & TRUNC) != 0 { pos = left; }
+                }
+                if peek { index += 1; }
+                else {
+                    m.start += n;
+                    self.size -= if packet { left } else { n };
+                    done_item = packet || n == left;
+                }
+                barrier = packet || count != 0;
+            }
+            if done_item { if let Some(done) = self.items.remove(index) { (move done).dispose(); } }
+            if barrier { break; }
+        }
+        r.result = pos as i64;
+        return r;
+    }
+}

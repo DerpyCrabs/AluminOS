@@ -1,0 +1,46 @@
+// Service errors follow the public declaration order, starting at one.
+pub const STALE: u32 = 1u32;
+pub const EXHAUSTED: u32 = 2u32;
+pub const INVALID_KEY: u32 = 3u32;
+pub const UNSET: u32 = 4u32;
+pub const BOUNDARY: u32 = 5u32;
+pub const MISSING: u32 = 6u32;
+pub const INVALID: u32 = 7u32;
+pub const CAPACITY: u32 = 8u32;
+pub const SHORT: u32 = 9u32;
+
+@repr(C)
+pub struct Reply {
+    pub value: usize, pub a: usize, pub b: usize, pub kind: u32, pub error: u32,
+}
+pub fn result(value: usize, a: usize, b: usize, kind: u32) -> Reply {
+    return Reply { value: value, a: a, b: b, kind: kind, error: 0 };
+}
+pub fn ok(value: usize) -> Reply { return result(value, 0, 0, 0); }
+pub fn fail(error: u32) -> Reply { return Reply { value: 0, a: 0, b: 0, kind: 0, error: error }; }
+// A short destination receives no partial scalar. Retry with value bytes.
+pub fn send(dst: MutSlice[u8], bytes: Slice[u8]) -> Reply {
+    var r = ok(bytes.len());
+    if dst.len() < bytes.len() { r.error = SHORT; return r; }
+    for i in 0usize..bytes.len() { dst[i] = bytes[i]; }
+    return r;
+}
+pub fn boundary(s: Slice[u8], at: usize) -> bool {
+    return at == s.len() || at < s.len() && (s[at] & 192) != 128;
+}
+pub fn next(s: Slice[u8], at: usize) -> usize {
+    if at >= s.len() { return s.len(); }
+    var i = at + 1;
+    while !boundary(s, i) { i += 1; }
+    return i;
+}
+pub fn previous(s: Slice[u8], at: usize) -> usize {
+    if at == 0 { return 0; }
+    var i = at - 1;
+    while !boundary(s, i) { i -= 1; }
+    return i;
+}
+pub fn increment(n: usize) -> usize {
+    if n == usize.MAX { return n; }
+    return n + 1;
+}

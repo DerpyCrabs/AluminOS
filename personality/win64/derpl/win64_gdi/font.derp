@@ -1,0 +1,135 @@
+import pixels.{ magnitude };
+import dib.{ DibSectionMeta };
+
+pub fn put32(dst: MutSlice[u8], i: usize, v: u32) {
+    for j in 0usize..4usize { dst[i + j] = (v >> (8u32 * (j as u32))) as u8; }
+}
+pub fn get32(src: Slice[u8], i: usize) -> u32 {
+    return (src[i] as u32) | ((src[i + 1] as u32) << 8) | ((src[i + 2] as u32) << 16) | ((src[i + 3] as u32) << 24);
+}
+pub fn put64(dst: MutSlice[u8], i: usize, v: u64) {
+    put32(dst, i, v as u32);
+    put32(dst, i + 4, (v >> 32) as u32);
+}
+pub fn clear(dst: MutSlice[u8], n: usize) { for i in 0usize..n { dst[i] = 0; } }
+pub fn image_size(n: usize) -> u32 { return if n > (u32.MAX as usize) { u32.MAX } else { n as u32 }; }
+pub fn bitmap_info(m: DibSectionMeta, out: MutSlice[u8]) -> usize {
+    let n = if m.bits_ptr != 0 && out.len() >= 104 { 104usize } else { 32usize };
+    if out.len() == 0 { return n; }
+    if out.len() < n { return 0; }
+    clear(out, n);
+    let f = m.format;
+    put32(out, 4, f.width as u32);
+    put32(out, 8, f.rows() as u32);
+    put32(out, 12, m.stride as u32);
+    put32(out, 16, 1 | (f.bpp << 16));
+    put64(out, 24, m.bits_ptr);
+    if n == 104 {
+        put32(out, 32, 40);
+        put32(out, 36, f.width as u32);
+        put32(out, 40, f.height as u32);
+        put32(out, 44, 1 | (f.bpp << 16));
+        put32(out, 48, f.compression);
+        put32(out, 52, image_size(m.byte_len));
+        put32(out, 64, m.colors as u32);
+        put32(out, 72, f.red);
+        put32(out, 76, f.green);
+        put32(out, 80, f.blue);
+    }
+    return n;
+}
+pub fn scalar(units: Slice[u16], inout at: usize) -> u32 {
+    let a = units[at] as u32;
+    at += 1;
+    if a < 0xd800 || a >= 0xe000 { return a; }
+    if a < 0xdc00 && at < units.len() {
+        let b = units[at] as u32;
+        if b >= 0xdc00 && b < 0xe000 { at += 1; return 0x10000 + ((a - 0xd800) << 10) + (b - 0xdc00); }
+    }
+    return 0xfffd;
+}
+fn next_byte(bytes: Slice[u8], inout at: usize) -> u32 {
+    let a = bytes[at] as u32;
+    at += 1;
+    if a < 128 { return a; }
+    if a < 194 || a > 244 { return 0xfffd; }
+    let n = if a < 224 { 1usize } else if a < 240 { 2usize } else { 3usize };
+    var value = a & (63u32 >> (n as u32));
+    for j in 0usize..n {
+        if at == bytes.len() || (bytes[at] & 192) != 128 { return 0xfffd; }
+        let b = bytes[at] as u32;
+        if j == 0 && ((a == 224 && b < 160) || (a == 237 && b >= 160) || (a == 240 && b < 144) || (a == 244 && b >= 144)) { return 0xfffd; }
+        value = (value << 6) | (b & 63);
+        at += 1;
+    }
+    return value;
+}
+fn ansi(name: Slice[u16], dst: MutSlice[u8]) {
+    var i = 0usize;
+    var at = 0usize;
+    while i < name.len() && name[i] != 0 {
+        let c = scalar(name, inout i);
+        let n = if c < 128 { 1usize } else if c < 2048 { 2usize } else if c < 65536 { 3usize } else { 4usize };
+        if at + n >= dst.len() { break; }
+        if n == 1 { dst[at] = c as u8; } else {
+            let lead = if n == 2 { 192u32 } else if n == 3 { 224u32 } else { 240u32 };
+            dst[at] = (lead | (c >> (6u32 * ((n - 1) as u32)))) as u8;
+            for k in 1usize..n { dst[at + k] = (128 | ((c >> (6u32 * ((n - k - 1) as u32))) & 63)) as u8; }
+        }
+        at += n;
+    }
+}
+pub struct FontInfo { pub height: i32, pub px: i32, pub weight: i32, pub flags: u32, pub name: [u16; 32] }
+pub fn font(height: i32, face: Slice[u8]) -> FontInfo {
+    var px = magnitude(height as i64);
+    if height == 0 { px = 13; } else if height > 0 { px = (px * 100 + 58) / 116; }
+    if px > 65535 { px = 0; }
+    var f = FontInfo { height: height, px: px as i32, weight: 400, flags: 0, name: [0u16; 32] };
+    var at = 0usize;
+    var i = 0usize;
+    while i < face.len() && face[i] != 0 && at < 31 {
+        let cp = next_byte(face, inout i);
+        if cp >= 65536 {
+            if at >= 30 { break; }
+            f.name[at] = (0xd800 + ((cp - 65536) >> 10)) as u16;
+            at += 1;
+            f.name[at] = (0xdc00 + (cp & 1023)) as u16;
+        } else { f.name[at] = cp as u16; }
+        at += 1;
+    }
+    return f;
+}
+pub fn indirect(bytes: Slice[u8], wide: bool) -> Option[FontInfo] {
+    if bytes.len() < 60 || (wide && bytes.len() < 92) { return None; }
+    var f = font(get32(bytes, 0) as i32, if wide { "" } else { bytes[28..60] });
+    f.weight = get32(bytes, 16) as i32;
+    f.flags = (bytes[23] as u32) << 24;
+    for i in 0usize..3usize { if bytes[20 + i] != 0 { f.flags |= 1u32 << (8u32 * (i as u32)); } }
+    if wide {
+        var units = [0u16; 32];
+        for i in 0usize..32usize { units[i] = (bytes[28 + i * 2] as u16) | ((bytes[29 + i * 2] as u16) << 8); }
+        var at = 0usize;
+        while at < 31 && units[at] != 0 {
+            let old = at;
+            let c = scalar(units[..], inout at);
+            if at > 31 { break; }
+            if c < 65536 { f.name[old] = c as u16; } else { f.name[old] = units[old]; f.name[old + 1] = units[old + 1]; }
+        }
+    }
+    return Some(f);
+}
+impl FontInfo {
+    pub fn write(self, out: MutSlice[u8], wide: bool) -> usize {
+        let n = if wide { 92usize } else { 60usize };
+        if out.len() == 0 { return n; }
+        if out.len() < n { return 0; }
+        clear(out, n);
+        put32(out, 0, self.height as u32);
+        put32(out, 16, self.weight as u32);
+        put32(out, 20, self.flags);
+        if wide {
+            for i in 0usize..32usize { out[28 + i * 2] = self.name[i] as u8; out[29 + i * 2] = (self.name[i] >> 8) as u8; }
+        } else { ansi(self.name[..], out[28..60]); }
+        return n;
+    }
+}

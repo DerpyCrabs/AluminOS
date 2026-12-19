@@ -1,0 +1,268 @@
+import c_abi.{ np_dns_answer, np_dns_question, np_dns_record, np_dns_start, np_dns_retry, np_sntp_local, np_sntp_request, np_sntp_poll, np_sntp_reply, np_probe };
+import sntp.{ NpClock };
+import reachability.{ NpProbe };
+import c_abi.{ np_pmk, np_load, np_settings, np_offer, np_install, np_cancel, np_ptk };
+import sha1.{ pbkdf2 };
+import aes_kw.{ unwrap };
+import profile.{ digit };
+import wire.{ write, blank };
+import std.core.text.{ slice_eq };
+
+fn unhex(data: Slice[u8], dst: MutSlice[u8]) can(Panic) {
+    assert_eq(data.len(), 2usize * dst.len());
+    for i in 0usize..dst.len() {
+        let a = digit(data[i * 2]);
+        let b = digit(data[i * 2 + 1]);
+        assert(a < 16 && b < 16);
+        dst[i] = a * 16 + b;
+    }
+}
+
+fn hex(data: Slice[u8], expected: Slice[u8]) can(Panic) {
+    assert_eq(data.len() * 2, expected.len());
+    for i in 0usize..data.len() {
+        assert_eq(data[i], digit(expected[i * 2]) * 16 + digit(expected[i * 2 + 1]));
+    }
+}
+
+@test
+fn rfc6070() can(Panic) {
+    var out = [0u8; 25];
+    assert(pbkdf2("password", "salt", 1, out.as_mut_slice()[..20]));
+    hex(out[..20], "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+    assert(pbkdf2("password", "salt", 2, out.as_mut_slice()[..20]));
+    hex(out[..20], "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
+    assert(pbkdf2("password", "salt", 4096, out.as_mut_slice()[..20]));
+    hex(out[..20], "4b007901b765489abead49d926f721d065a429c1");
+    assert(pbkdf2("passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, out.as_mut_slice()));
+    hex(out[..], "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038");
+    assert(pbkdf2("pass\0word", "sa\0lt", 4096, out.as_mut_slice()[..16]));
+    hex(out[..16], "56fa6aa75548099dcc37d7f03425e0c3");
+}
+
+@test
+fn ieee_profile() can(Panic) {
+    var pmk = [0u8; 32];
+    assert_eq(np_pmk("IEEE", "password", pmk.as_mut_slice()), 0u32);
+    hex(pmk[..], "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
+    var data = [0u8; 160];
+    let prefix: Slice[u8] = "[Network]\nSSID=Lab \n";
+    write(data.as_mut_slice(), 0, prefix);
+    let n = prefix.len() + np_settings(pmk[..], false, data.as_mut_slice()[prefix.len()..]);
+    var name = [0u8; 32];
+    var key = [0u8; 32];
+    let saved = np_load(data[..n], "", true, name.as_mut_slice(), key.as_mut_slice());
+    assert(slice_eq(name[..saved.length], "Lab ") && !saved.auto_connect && slice_eq(pmk[..], key[..]));
+    write(data.as_mut_slice(), n, "AutoConnect=true");
+    assert_eq(np_load(data[..n + 16], "IEEE", false, name.as_mut_slice(), key.as_mut_slice()).length, 0usize);
+    assert_eq(np_pmk("", "password", key.as_mut_slice()), 1u32);
+    assert_eq(np_pmk("IEEE", "short", key.as_mut_slice()), 2u32);
+}
+
+@test
+fn rfc3394() can(Panic) {
+    var key = [0u8; 16];
+    var cipher = [0u8; 24];
+    var plain = [0u8; 16];
+    unhex("000102030405060708090a0b0c0d0e0f", key.as_mut_slice());
+    unhex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5", cipher.as_mut_slice());
+    assert(unwrap(key[..], cipher[..], plain.as_mut_slice()));
+    hex(plain[..], "00112233445566778899aabbccddeeff");
+    cipher[3] ^= 1;
+    assert(!unwrap(key[..], cipher[..], plain.as_mut_slice()) && blank(plain[..]));
+}
+
+@test
+fn exchange() can(Panic, LockLevel <= 2) {
+    var pmk = [0u8; 32];
+    assert_eq(np_pmk("IEEE", "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e", pmk.as_mut_slice()), 0u32);
+    let ap = [1u8; 6];
+    let sta = [2u8; 6];
+    let anonce = [3u8; 32];
+    let snonce = [4u8; 32];
+    var ptk = [0u8; 48];
+    assert(np_ptk(pmk[..], sta[..], ap[..], snonce[..], anonce[..], ptk.as_mut_slice()));
+    hex(ptk[..], "a7250b261433ffdcf8fa16293ca9df2ea3215fddf6e566a8f25e7852522193ecd653ed8a9cc0346173ddcecdb4df21c2");
+    var rsn = [0u8; 22];
+    unhex("30140100000fac040100000fac040100000fac020000", rsn.as_mut_slice());
+    var m1 = [0u8; 99];
+    unhex("0203005f02008a0010", m1.as_mut_slice()[..9]);
+    m1[16] = 1;
+    write(m1.as_mut_slice(), 17, anonce[..]);
+    var m2 = [0u8; 121];
+    let id = np_offer(pmk[..], m1[..], ap[..], sta[..], snonce[..], rsn[..], m2.as_mut_slice());
+    assert(id != 0);
+    hex(m2[81..97], "634e95fee75c38f75ae38d0b47be6904");
+    m1[5] ^= 1;
+    assert_eq(np_offer(pmk[..], m1[..], ap[..], sta[..], snonce[..], rsn[..], m2.as_mut_slice()), 0u64);
+    var m3 = [0u8; 155];
+    unhex("020300970213ca001000000000000000020303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000102030405060000000000000000000099c2e8d754a117064debf87cabf107920038790733a0762f6242216279ae5533c00ead7e6b84dd806fd2db0b0063f3c1b6707cc15d590648ee7f4e75ef01e739ec0902b4953682ebeda1", m3.as_mut_slice());
+    var out = [0u8; 138];
+    m3[81] ^= 1;
+    assert(!np_install(id, m3[..], rsn[..], out.as_mut_slice()));
+    m3[81] ^= 1;
+    assert(!np_install(id, m3[..], "", out.as_mut_slice()) && blank(out[..]));
+    assert(np_install(id, m3[..], rsn[..], out.as_mut_slice()));
+    hex(out[..39], "d653ed8a9cc0346173ddcecdb4df21c20b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b02010203040506");
+    hex(out[39..], "0203005f02030a00000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003fcaa2a240dbc598dd750326966f58960000");
+    assert(!np_install(id, m3[..], rsn[..], out.as_mut_slice()));
+    assert(np_cancel(id));
+    assert(!np_cancel(id));
+}
+
+@test
+fn dns_query_and_backoff() can(Panic) {
+    var bytes = [0u8; 271];
+    var bound = [0u16; 1];
+    let q = np_dns_question(123, 1, "www.google.com.", bound[..0], bytes.as_mut_slice());
+    assert_eq(q.length, 32usize);
+    hex(bytes[2..32], "010000010000000000000377777706676f6f676c6503636f6d0000010001");
+    bound[0] = q.local;
+    let other = np_dns_question(123, 1, "www.google.com", bound[..], bytes.as_mut_slice());
+    assert(q.transaction == other.transaction && q.local != other.local);
+    assert_eq(np_dns_question(123, 1, "a..b", bound[..], bytes.as_mut_slice()).length, 0usize);
+    assert_eq(np_dns_question(123, 1, "-bad.", bound[..], bytes.as_mut_slice()).length, 0usize);
+    var timer = np_dns_start(50);
+    timer = np_dns_retry(timer, 100, false, false);
+    assert_eq(timer.wake, 10050u64);
+    timer = np_dns_retry(timer, 500, true, false);
+    assert_eq(timer.wake, 1500u64);
+    let at = [1500u64, 3500u64, 7500u64];
+    for i in 0usize..3usize {
+        timer = np_dns_retry(timer, at[i], true, false);
+        assert(timer.resend);
+        timer = np_dns_retry(timer, at[i], false, true);
+        assert(!timer.resend && timer.at == 0);
+        timer = np_dns_retry(timer, at[i], true, false);
+    }
+    assert_eq(timer.wake, 10050u64);
+    assert(!np_dns_retry(timer, 10050, true, false).resend);
+}
+
+@test
+fn dns_chain() can(Panic) {
+    var p = [0u8; 120];
+    unhex("12348180000100040000000005616c696173076578616d706c650000010001", p.as_mut_slice()[..31]);
+    unhex("055f5265616cc012000100010000001e0004c0000209", p.as_mut_slice()[31..53]);
+    unhex("c01f000100010000001e0004c0000209", p.as_mut_slice()[53..69]);
+    unhex("c00c000500010000002a0002c01f", p.as_mut_slice()[69..83]);
+    unhex("c01f001c0001ffffffff001020010db8000000000000000000000001", p.as_mut_slice()[83..111]);
+    var names = [0u8; 254];
+    var ips = [0u8; 4];
+    let a = np_dns_answer(p[..111], 0x1234, "ALIAS.example...", names.as_mut_slice(), ips.as_mut_slice());
+    assert(a.status == 1 && a.aliases == 1 && a.addresses == 1);
+    assert(names[0] == 13 && slice_eq(names[1..14], "_real.example"));
+    hex(ips[..], "c0000209");
+    let r = np_dns_record(p[..111], 69);
+    assert(r.kind == 5 && r.ttl == 42 && r.end == 83);
+    let v6 = np_dns_record(p[..111], r.end);
+    assert(v6.kind == 28 && v6.ttl == u32.MAX && v6.end == 111);
+    hex(p[v6.data..v6.end], "20010db8000000000000000000000001");
+    for i in 0usize..111usize {
+        assert_eq(np_dns_answer(p[..i], 0x1234, "alias.example", names.as_mut_slice(), ips.as_mut_slice()).status, 2u32);
+    }
+    assert_eq(np_dns_answer(p[..], 0x1111, "alias.example", names.as_mut_slice(), ips.as_mut_slice()).status, 0u32);
+    assert_eq(np_dns_answer(p[..], 0x1234, "other.example", names.as_mut_slice(), ips.as_mut_slice()).status, 0u32);
+    p[82] = 12;
+    assert_eq(np_dns_answer(p[..], 0x1234, "alias.example", names.as_mut_slice(), ips.as_mut_slice()).status, 2u32);
+    p[82] = 81;
+    assert_eq(np_dns_record(p[..], 69).end, 0usize);
+    p[82] = 255;
+    assert_eq(np_dns_record(p[..], 69).end, 0usize);
+}
+
+@test
+fn sntp_era_and_cookie() can(Panic) {
+    var p = [0u8; 49];
+    let server = [1u8; 4];
+    assert_eq(np_sntp_local(server[..], 65535), 65535u16);
+    assert(!np_sntp_request(0, p.as_mut_slice()));
+    assert(np_sntp_request(123, p.as_mut_slice()));
+    assert(p[0] == 35 && p[47] == 123 && blank(p[1..47]));
+    var clock = np_sntp_poll(NpClock { ..default }, 20, true, false, "");
+    assert(clock.send && clock.next_ms == 16020);
+    clock.cookie = 123;
+    p[0] = 36;
+    p[1] = 2;
+    p[31] = 123;
+    p[39] = 7;
+    p[44] = 128;
+    p[47] = 0;
+    assert_eq(np_sntp_reply(p[..], 123), 2085978496500u64);
+    assert_eq(np_sntp_reply(p[..], 124), u64.MAX);
+    assert(!np_sntp_poll(clock, 4021, true, true, p[..]).publish);
+    assert(!np_sntp_poll(clock, 21, true, false, p[..]).publish);
+    let accepted = np_sntp_poll(clock, 4020, true, true, p[..]);
+    assert(accepted.publish && accepted.unix_ms == 2085978498500u64 && accepted.next_ms == 3604020 && accepted.cookie == 0);
+    p[0] = 228;
+    assert_eq(np_sntp_reply(p[..], 123), u64.MAX);
+    p[0] = 36;
+    p[1] = 0;
+    assert_eq(np_sntp_reply(p[..], 123), u64.MAX);
+    p[1] = 16;
+    assert_eq(np_sntp_reply(p[..], 123), u64.MAX);
+}
+
+@test
+fn reachability() can(Panic) {
+    var p = np_probe(NpProbe { ..default }, true, 1, 0, 0, 0);
+    assert_eq(p.action, 1u32);
+    p = np_probe(p, true, 1, 0, 1, 7);
+    assert(p.phase == 1 && p.deadline == 5000 && p.wake == 0);
+    p = np_probe(p, true, 2, 1, 0, 0);
+    assert(p.cleanup == 1 && p.retired == 7 && p.action == 1);
+    p = np_probe(p, true, 2, 1, 1, 8);
+    p = np_probe(p, true, 2, 3, 0, 0);
+    assert(p.action == 2 && p.handle == 8);
+    p = np_probe(p, true, 2, 3, 1, 0);
+    assert(p.action == 3 && p.cleanup == 0);
+    p = np_probe(p, true, 2, 3, 1, 9);
+    assert(p.phase == 2 && p.reachable == 0);
+    let timeout = np_probe(np_probe(p, true, 2, 5003, 0, 0), true, 2, 5003, 2, 0);
+    assert(timeout.reachable == 1 && timeout.cleanup == 2 && timeout.retired == 9 && timeout.wake == 10003);
+    p = np_probe(p, true, 2, 4, 0, 0);
+    p = np_probe(p, true, 2, 4, 1, 0);
+    assert(p.action == 5 && p.reachable == 2);
+    p = np_probe(p, true, 2, 4, 1, 0);
+    assert(p.phase == 3 && p.deadline == 1004);
+    let lost = np_probe(p, false, 0, 5, 0, 0);
+    assert(lost.cleanup == 2 && lost.retired == 9 && lost.reachable == 0 && lost.action == 0);
+    p = np_probe(np_probe(p, true, 2, 1004, 0, 0), true, 2, 1004, 4, 0);
+    assert(p.cleanup == 2 && p.reachable == 2 && p.wake == 31004);
+}
+
+@test
+fn exchange_lifetime() can(Panic, LockLevel <= 2) {
+    var frame = [0u8; 99];
+    unhex("0103005f02008a0010", frame.as_mut_slice()[..9]);
+    frame[17] = 1;
+    let key = [5u8; 32];
+    let mac = [1u8; 6];
+    let ie: [u8; 2] = [48, 0];
+    var reply = [0u8; 101];
+    var handles = [0u64; 16];
+    for i in 0usize..16usize {
+        handles[i] = np_offer(key[..], frame[..], mac[..], mac[..], key[..], ie[..], reply.as_mut_slice());
+        assert(handles[i] != 0);
+    }
+    assert_eq(np_offer(key[..], frame[..], mac[..], mac[..], key[..], ie[..], reply.as_mut_slice()), 0u64);
+    let stale = handles[7];
+    assert(np_cancel(stale));
+    handles[7] = np_offer(key[..], frame[..], mac[..], mac[..], key[..], ie[..], reply.as_mut_slice());
+    assert(handles[7] != stale && !np_cancel(stale));
+    for i in 0usize..16usize { assert(np_cancel(handles[i])); }
+}
+
+@test
+fn second_ieee_vector_and_raw_ssid() can(Panic) {
+    var pmk = [0u8; 32];
+    assert_eq(np_pmk("ThisIsASSID", "ThisIsAPassword", pmk.as_mut_slice()), 0u32);
+    hex(pmk[..], "0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af");
+    let ssid: [u8; 3] = [255, 0, 9];
+    let raw: Slice[u8] = "0DC0D6EB90555ED6419756B9A15EC3E3209B63DF707DD508D14581F8982721AF";
+    var saved = [0u8; 32];
+    assert_eq(np_pmk(ssid[..], raw, saved.as_mut_slice()), 0u32);
+    assert(slice_eq(pmk[..], saved[..]));
+    let invalid = [122u8; 64];
+    assert_eq(np_pmk(ssid[..], invalid[..], saved.as_mut_slice()), 2u32);
+}

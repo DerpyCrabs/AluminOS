@@ -116,7 +116,7 @@ class GPUObservations(unittest.TestCase):
 
     def test_native_capture_requires_shell_and_completed_gpu_output(self):
         serial=self.descriptor().splitlines()[0].replace('gpu-capture ','gpu-native-capture ')
-        shell=dict(sequence=0,guest_ns=90,kind='gpu-paint-ready',view=2,operation=1,detail=0)
+        shell=dict(sequence=0,guest_ns=90,kind='content-presented',view=2,operation=1,detail=0)
         events=[shell]+self.frame()
         d=snapshot_descriptor(serial,events);verify_snapshot(bytes(4),d)
         self.assertIn('no CPU scene oracle comparison',d['scope'])

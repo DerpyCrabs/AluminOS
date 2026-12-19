@@ -1,0 +1,140 @@
+import wire.{ WfsOutput, WfsResult, ok, fail, read, encode };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq };
+fn system_message(id: u32) -> Slice[u8] {
+    let code = if (id >> 16) == 0x8007 { id & 65535 } else { id };
+    return match code {
+        0 => "The operation completed successfully.",
+        2 => "The system cannot find the file specified.",
+        3 => "The system cannot find the path specified.",
+        5 => "Access is denied.",
+        6 => "The handle is invalid.",
+        8 => "Not enough memory resources are available to process this command.",
+        13 => "The data is invalid.",
+        14 => "Not enough storage is available to complete this operation.",
+        18 => "There are no more files.",
+        32 => "The process cannot access the file because it is being used by another process.",
+        33 => "The process cannot access the file because another process has locked a \x70ortion of the file.",
+        38 => "Reached the end of the file.",
+        50 => "The request is not sup\x70orted.",
+        80 => "The file exists.",
+        87 => "The parameter is incorrect.",
+        109 => "The pipe has been ended.",
+        112 => "There is not enough space on the disk.",
+        120 => "This function is not sup\x70orted on this system.",
+        122 => "The data area passed to a system call is too small.",
+        123 => "The filename, directory name, or volume label syntax is incorrect.",
+        126 => "The specified module could not be found.",
+        127 => "The specified procedure could not be found.",
+        183 => "Cannot create a file when that file already exists.",
+        203 => "The system could not find the environment option that was entered.",
+        234 => "More data is available.",
+        258 => "The wait operation timed out.",
+        259 => "No more data is available.",
+        267 => "The directory name is invalid.",
+        995 => "The I/O operation has been aborted because of either a thread exit or an application request.",
+        996 => "Overlapped I/O event is not in a signaled state.",
+        997 => "Overlapped I/O operation is in progress.",
+        1168 => "Element not found.",
+        1400 => "Invalid window handle.",
+        1460 => "This operation returned because the timeout period expired.",
+        10054 => "An existing connection was forcibly closed by the remote host.",
+        10060 => "A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+        10061 => "No connection could be made because the target machine actively refused it.",
+        11001 => "No such host is known.",
+        _ => ""
+    };
+}
+// Arguments are little-endian u64 words. Strings are UTF-8, indexed by a byte
+// offset into the strings buffer. Missing arguments identify the next guest read.
+fn insert(inout dst: StrBuf, index: usize, spec: Slice[u8], wide: bool, words: Slice[u8], strings: Slice[u8]) -> WfsResult can(Alloc) {
+    var need = fail(87);
+    need.aux = index as u64;
+    let at = (index - 1) * 8;
+    let present = at + 8 <= words.len();
+    let word = if present { read(words, at, 8) } else { 0u64 };
+    let n = word as u32;
+    if slice_eq(spec, "d") || slice_eq(spec, "ld") || slice_eq(spec, "i") { dst.write_i64((n as i32) as i64); }
+    else if slice_eq(spec, "u") || slice_eq(spec, "lu") { dst.write_u64(n as u64); }
+    else if slice_eq(spec, "x") { dst.write_hex_u64(n as u64); }
+    else if slice_eq(spec, "X") { dst.write_upper_hex_u64(n as u64); }
+    else {
+        let w = if slice_eq(spec, "ls") || slice_eq(spec, "ws") { true }
+        else if slice_eq(spec, "hs") { false }
+        else if slice_eq(spec, "S") { !wide }
+        else if spec.len() == 0 || slice_eq(spec, "s") { wide }
+        else { return fail(87); };
+        need.flags = if w { 2u32 } else { 1u32 };
+        if !present || word >= strings.len() as u64 || (strings[word as usize] & 192) == 128 { return need; }
+        var p = word as usize;
+        while p < strings.len() && strings[p] != 0 { p += 1; }
+        if p == strings.len() { return need; }
+        dst.append(strings[word as usize..p]);
+    }
+    if !present { return need; }
+    if dst.failed() { return fail(8); }
+    if dst.len() > 131072 { return fail(234); }
+    return ok(1);
+}
+fn render(inout dst: StrBuf, template: Slice[u8], wide: bool, words: Slice[u8], strings: Slice[u8]) -> WfsResult can(Alloc) {
+    var i = 0usize;
+    while i < template.len() {
+        let ch = template[i]; i += 1;
+        if ch != '%' { dst.write_byte(ch); continue; }
+        if i == template.len() { return fail(87); }
+        let tag = template[i]; i += 1;
+        if tag == '0' { break; }
+        if tag == 'n' { dst.append("\r\n"); }
+        else if tag == 'r' { dst.write_byte(13); }
+        else if tag == 't' { dst.write_byte(9); }
+        else if tag == 'b' { dst.write_byte(32); }
+        else if tag >= '1' && tag <= '9' {
+            var idx = (tag - '0') as usize;
+            if i < template.len() && template[i] >= '0' && template[i] <= '9' {
+                idx = 10 * idx + (template[i] - '0') as usize;
+                i += 1;
+            }
+            var begin = i; var end = i;
+            if i < template.len() && template[i] == '!' {
+                i += 1; begin = i;
+                while i < template.len() && template[i] != '!' { i += 1; }
+                if i == template.len() { return fail(87); }
+                end = i; i += 1;
+            }
+            let r = insert(inout dst, idx, template[begin..end], wide, words, strings);
+            if r.error != 0 { return r; }
+        } else { dst.write_byte(tag); }
+    }
+    return ok(1);
+}
+pub fn message(wide: bool, flags: u32, id: u32, size: u32, template: Slice[u8], words: Slice[u8], strings: Slice[u8], out: WfsOutput) -> WfsResult can(Alloc) {
+    var dst = StrBuf.new(); defer (move dst).dispose();
+    if (flags & 1024) != 0 {
+        if (flags & 0x1800) != 0 { return fail(87); }
+        if (flags & 512) != 0 { dst.append(template); }
+        else {
+            let r = render(inout dst, template, wide, words, strings);
+            if r.error != 0 { return r; }
+        }
+    } else if (flags & 4096) != 0 {
+        let s = system_message(id);
+        if s.len() == 0 { return fail(317); }
+        dst.append(s);
+        if (flags & 255) == 0 { dst.append("\r\n"); }
+    } else { return fail(87); }
+    if dst.failed() { return fail(8); }
+    var buf = StrBuf.new(); defer (move buf).dispose();
+    encode(inout buf, dst.as_slice(), wide);
+    encode(inout buf, "\0", wide);
+    if buf.failed() { return fail(8); }
+    let width = if wide { 2u64 } else { 1u64 };
+    let n = buf.len() as u64;
+    let cap = (size as u64) * width;
+    let alloc = (flags & 256) != 0;
+    if n > 65536 || (alloc && cap > 65536) { return fail(234); }
+    var r = if !alloc && cap < n { fail(122) } else { out.send(buf.as_slice()) };
+    r.aux = if alloc && cap > n { cap } else { n };
+    r.value = n / width;
+    if r.error == 0 { r.value -= 1; }
+    return r;
+}

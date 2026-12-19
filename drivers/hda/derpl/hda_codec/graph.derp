@@ -1,0 +1,184 @@
+import wire.{ OK, RESPONSE, FAILED, command };
+
+@repr(C)
+pub struct HdaWidget {
+    pub codec: u8 = 0u8, pub group: u8 = 0u8, pub node: u8 = 0u8,
+    pub capabilities: u32 = 0u32, pub pcm: u32 = 0u32, pub formats: u32 = 0u32,
+    pub pin_caps: u32 = 0u32, pub configuration: u32 = 0u32,
+}
+
+pub fn kind(w: HdaWidget) -> u8
+ensures(result <= 15u8 && (result as u32) == ((w.capabilities >> 20u32) & 15u32)) { return ((w.capabilities >> 20u32) & 15u32) as u8; }
+
+pub fn digital(w: HdaWidget) -> bool
+ensures(result == ((w.capabilities & 512u32) != 0u32)) { return (w.capabilities & 512u32) != 0u32; }
+pub fn connected(w: HdaWidget) -> bool
+ensures(result == ((w.capabilities & 256u32) != 0u32)) { return (w.capabilities & 256u32) != 0u32; }
+
+// Start each traversal with zero state. For action 1 execute word and feed
+// the reply back. For action 2 visit widget before advancing. Zero ends it.
+// A failed verb or visitor ends the walk at the caller with its exact fault.
+@repr(C)
+pub struct HdaQuery { pub status: u32 = OK, pub action: u32 = 0u32, pub word: u32 = 0u32 }
+
+pub fn ask(codec: u8, node: u8, payload: u32) -> HdaQuery
+ensures(result.action <= 1u32)
+ensures(result.status != OK || (result.action == 1u32 && (result.word >> 28u32) == (codec as u32) &&
+    ((result.word >> 20u32) & 255u32) == (node as u32) && (result.word & 0xfffffu32) == payload)) {
+    let c = command(codec, node, payload);
+    if c.status != OK { return HdaQuery { status: c.status, ..default }; }
+    return HdaQuery { action: 1u32, word: c.value, ..default };
+}
+
+@repr(C)
+pub struct HdaScan {
+    pub phase: u8 = 0u8, pub group: u16 = 0u16, pub groups_end: u16 = 0u16,
+    pub node: u16 = 0u16, pub nodes_end: u16 = 0u16, pub count: u16 = 0u16,
+    pub pcm: u32 = 0u32, pub formats: u32 = 0u32, pub widget: HdaWidget, pub occupied: [u8; 256],
+}
+
+struct Children { first: u16, end: u16, valid: bool }
+fn children(v: u32) -> Children
+ensures(!result.valid || (result.first <= result.end && result.end <= 256u16 &&
+    (result.first != 0u16 || result.end == 0u16) && (v & 0xff00ff00u32) == 0u32)) {
+    let first = ((v >> 16u32) & 255u32) as u16;
+    let count = (v & 255u32) as u16;
+    let end = first + count;
+    return Children { first: first, end: end,
+        valid: (v & 0xff00ff00u32) == 0u32 && (count == 0u16 || first != 0u16) && end <= 256u16 };
+}
+
+fn group_query(inout s: HdaScan, codec: u8) -> HdaQuery
+ensures(result.action <= 1u32) {
+    if s.group >= s.groups_end { s.phase = 12u8; return HdaQuery { ..default }; }
+    s.phase = 2u8;
+    return ask(codec, s.group as u8, 0xf0005u32);
+}
+
+fn node_query(inout s: HdaScan, codec: u8) -> HdaQuery
+ensures(result.action <= 1u32) {
+    if s.node >= s.nodes_end {
+        if s.group >= 256u16 { return HdaQuery { status: RESPONSE, ..default }; }
+        s.group += 1u16;
+        return group_query(inout s, codec);
+    }
+    let i = s.node as usize;
+    if i >= 256usize || s.occupied[i] != 0u8 { return HdaQuery { status: RESPONSE, ..default }; }
+    s.occupied[i] = 1u8;
+    s.widget = HdaWidget { codec: codec, node: s.node as u8, group: s.group as u8, ..default };
+    s.phase = 6u8;
+    return ask(codec, s.widget.node, 0xf0009u32);
+}
+
+pub fn discover(inout s: HdaScan, codec: u8, reply: u32) -> HdaQuery
+ensures(result.action <= 2u32 && (result.action != 2u32 || (s.phase == 11u8 && s.count <= 255u16))) {
+    let group = s.group as u8;
+    let node = s.node as u8;
+    match s.phase {
+        0u8 => { s.phase = 1u8; return ask(codec, 0u8, 0xf0004u32); },
+        1u8 => {
+            let g = children(reply);
+            if !g.valid { return HdaQuery { status: RESPONSE, ..default }; }
+            s.group = g.first;
+            s.groups_end = g.end;
+            for i in 0usize..256usize {
+                if i == 0usize || (i >= (g.first as usize) && i < (g.end as usize)) { s.occupied[i] = 1u8; }
+            }
+            return group_query(inout s, codec);
+        },
+        2u8 => {
+            if (reply & 255u32) != 1u32 {
+                if s.group >= 256u16 { return HdaQuery { status: RESPONSE, ..default }; }
+                s.group += 1u16;
+                return group_query(inout s, codec);
+            }
+            s.phase = 3u8;
+            return ask(codec, group, 0xf000au32);
+        },
+        3u8 => { s.pcm = reply; s.phase = 4u8; return ask(codec, group, 0xf000bu32); },
+        4u8 => { s.formats = reply; s.phase = 5u8; return ask(codec, group, 0xf0004u32); },
+        5u8 => {
+            let nodes = children(reply);
+            if !nodes.valid { return HdaQuery { status: RESPONSE, ..default }; }
+            s.node = nodes.first;
+            s.nodes_end = nodes.end;
+            return node_query(inout s, codec);
+        },
+        6u8 => {
+            s.widget.capabilities = reply;
+            let k = kind(s.widget);
+            if k <= 1u8 {
+                if (reply & 16u32) != 0u32 { s.phase = 7u8; return ask(codec, node, 0xf000au32); }
+                s.widget.pcm = s.pcm;
+                s.widget.formats = s.formats;
+            }
+            if k == 4u8 { s.phase = 9u8; return ask(codec, node, 0xf000cu32); }
+        },
+        7u8 => { s.widget.pcm = reply; s.phase = 8u8; return ask(codec, node, 0xf000bu32); },
+        8u8 => { s.widget.formats = reply; },
+        9u8 => { s.widget.pin_caps = reply; s.phase = 10u8; return ask(codec, node, 0xf1c00u32); },
+        10u8 => { s.widget.configuration = reply; },
+        11u8 => {
+            if s.node >= 256u16 { return HdaQuery { status: RESPONSE, ..default }; }
+            s.node += 1u16;
+            return node_query(inout s, codec);
+        },
+        _ => { return HdaQuery { status: FAILED, ..default }; },
+    }
+    if s.count >= 255u16 { return HdaQuery { status: RESPONSE, ..default }; }
+    s.count += 1u16;
+    s.phase = 11u8;
+    return HdaQuery { action: 2u32, ..default };
+}
+
+@repr(C)
+pub struct HdaList {
+    pub phase: u8 = 0u8, pub long: bool = false, pub count: u8 = 0u8, pub offset: u8 = 0u8,
+    pub len: usize = 0usize, pub nodes: [u8; 256],
+}
+
+fn expand(inout l: HdaList, entry: u32, flag: u32) -> bool
+requires(flag == 128u32 || flag == 32768u32)
+ensures(!result || (l.len > 0usize && l.len <= 256usize)) {
+    let node = entry & (flag - 1u32);
+    if node == 0u32 || node > 255u32 || l.len >= 256usize { return false; }
+    var first = node;
+    if (entry & flag) != 0u32 {
+        if l.len == 0usize { return false; }
+        first = (l.nodes[l.len - 1usize] as u32) + 1u32;
+        if first > node { return false; }
+    }
+    while first <= node
+    invariant((first <= node || l.len > 0usize) && first >= 1u32 && node <= 255u32 && l.len <= 256usize)
+    decreases(256u32 - first) {
+        if l.len >= 256usize { return false; }
+        l.nodes[l.len] = first as u8;
+        l.len += 1usize;
+        first += 1u32;
+    }
+    return true;
+}
+
+pub fn connections(inout l: HdaList, w: HdaWidget, reply: u32) -> HdaQuery
+ensures(result.action <= 1u32) {
+    if !connected(w) { return HdaQuery { ..default }; }
+    if l.phase == 0u8 { l.phase = 1u8; return ask(w.codec, w.node, 0xf000eu32); }
+    if l.phase == 1u8 {
+        if reply > 255u32 { return HdaQuery { status: RESPONSE, ..default }; }
+        l.long = reply >= 128u32;
+        l.count = (reply & 127u32) as u8;
+        l.phase = 2u8;
+    } else {
+        var word = reply;
+        for i in 0usize..4usize {
+            if l.offset >= l.count || (l.long && i >= 2usize) { break; }
+            let offset = l.offset;
+            let flag = if l.long { 32768u32 } else { 128u32 };
+            if !expand(inout l, word, flag) { return HdaQuery { status: RESPONSE, ..default }; }
+            word = if l.long { word >> 16u32 } else { word >> 8u32 };
+            l.offset = offset + 1u8;
+        }
+    }
+    if l.offset >= l.count { return HdaQuery { ..default }; }
+    return ask(w.codec, w.node, 0xf0200u32 | (l.offset as u32));
+}

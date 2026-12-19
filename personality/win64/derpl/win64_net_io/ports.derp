@@ -17,6 +17,8 @@ pub struct Packet {
 struct Port {
     id: u64 = 0u64,
     wake: u64 = 0u64,
+    closing: bool = false,
+    generation: u64 = 0u64,
     refs: usize = 0usize,
     reserved: usize = 0usize,
     head: usize = 0usize,
@@ -47,6 +49,7 @@ pub fn create(id: u64, wake: u64) -> u32 can(LockLevel <= 2) {
                 if p.list[i].id == 0u64 {
                     p.list[i].id = id;
                     p.list[i].wake = wake;
+                    p.list[i].closing = false;
                     return 0u32;
                 }
             }
@@ -54,14 +57,20 @@ pub fn create(id: u64, wake: u64) -> u32 can(LockLevel <= 2) {
         });
 }
 
-// Never recycle a port while a producer still references its signal or a
-// packet is undelivered. Caller must drain, then signal/close outside the lock.
+// Invalidate outstanding reservations along with queued packets. A late
+// status write must still finish, even after this slot and ID are reused.
 pub fn destroy(id: u64) -> u32 can(LockLevel <= 2) {
     return IOCP_PORTS.with::[u32](|inout p| {
             let Some(i) = find(p, id) else { return INVALID; };
             let port = inout p.list[i];
-            if port.refs != 0usize || port.reserved != 0usize || port.count != 0usize { return 170u32; }
-            port.id = 0u64;
+            if port.closing { return INVALID; }
+            port.closing = true;
+            port.wake = 0u64;
+            port.head = 0usize;
+            port.count = 0usize;
+            port.reserved = 0usize;
+            port.generation = if port.generation == u64.MAX { 0u64 } else { port.generation + 1u64 };
+            if port.refs == 0usize { port.id = 0u64; }
             return 0u32;
         });
 }
@@ -70,7 +79,7 @@ pub fn associate(id: u64) -> bool can(LockLevel <= 2) {
     return IOCP_PORTS.with::[bool](|inout p| {
             let Some(i) = find(p, id) else { return false; };
             let old = p.list[i].refs;
-            if old == usize.MAX { return false; }
+            if p.list[i].closing || old == usize.MAX { return false; }
             p.list[i].refs = old + 1usize;
             return true;
         });
@@ -79,24 +88,26 @@ pub fn associate(id: u64) -> bool can(LockLevel <= 2) {
 pub fn forget_association(id: u64) can(LockLevel <= 2) {
     IOCP_PORTS.with::[()](|inout p| {
             if let Some(i) = find(p, id) {
-                let refs = p.list[i].refs;
-                if refs > 0usize { p.list[i].refs = refs - 1usize; }
+                let port = inout p.list[i];
+                if port.refs > 0usize { port.refs -= 1usize; }
+                if port.closing && port.refs == 0usize { port.id = 0u64; }
             }
         });
 }
 
 // Capacity is charged before ownership of an OVERLAPPED changes hands.
 // No cancel, thread retirement or close can then fail due to a full port.
-pub linear struct PendingIo { index: usize }
+pub linear struct PendingIo { index: usize, generation: u64 }
 
 pub fn reserve(id: u64) -> Result[PendingIo, u32] can(LockLevel <= 2) {
-    if id == 0u64 { return Ok(PendingIo { index: PORT_COUNT }); }
+    if id == 0u64 { return Ok(PendingIo { index: PORT_COUNT, generation: 0u64 }); }
     return IOCP_PORTS.with::[Result[PendingIo, u32]](|inout p| {
             let Some(i) = find(p, id) else { return Err(INVALID); };
             let port = inout p.list[i];
+            if port.closing { return Err(INVALID); }
             if !room(port.count, port.reserved) { return Err(FULL); }
             port.reserved += 1usize;
-            return Ok(PendingIo { index: i });
+            return Ok(PendingIo { index: i, generation: port.generation });
         });
 }
 
@@ -111,13 +122,14 @@ requires(port.head < CAP && port.count < CAP) {
 // Even if a registry invariant is broken, return the obligation to the caller.
 // This path must never silently discard a completion.
 pub fn publish(own io: PendingIo, packet: Option[Packet]) -> Result[u64, PendingIo] can(LockLevel <= 2) {
-    let PendingIo { index } = move io;
+    let PendingIo { index, generation } = move io;
     if index == PORT_COUNT { return Ok(0u64); }
     return IOCP_PORTS.with::[Result[u64, PendingIo]](|inout p| {
-            if index >= PORT_COUNT { return Err(PendingIo { index: index }); }
+            if index >= PORT_COUNT { return Err(PendingIo { index: index, generation: generation }); }
             let port = inout p.list[index];
+            if generation != port.generation { return Ok(0u64); }
             if port.reserved == 0usize || port.head >= CAP || port.count >= CAP {
-                return Err(PendingIo { index: index });
+                return Err(PendingIo { index: index, generation: generation });
             }
             port.reserved -= 1usize;
             if let Some(value) = packet { return Ok(enqueue(inout port, value)); }
@@ -126,9 +138,9 @@ pub fn publish(own io: PendingIo, packet: Option[Packet]) -> Result[u64, Pending
 }
 
 pub fn rollback(own io: PendingIo) can(LockLevel <= 2) {
-    let PendingIo { index } = move io;
+    let PendingIo { index, generation } = move io;
     IOCP_PORTS.with::[()](|inout p| {
-            if index < PORT_COUNT {
+            if index < PORT_COUNT && generation == p.list[index].generation {
                 let n = p.list[index].reserved;
                 if n > 0usize { p.list[index].reserved = n - 1usize; }
             }
@@ -140,6 +152,7 @@ pub fn post(id: u64, packet: Packet, inout wake: u64) -> u32 can(LockLevel <= 2)
     return IOCP_PORTS.with::[u32](|inout p| {
             let Some(i) = find(p, id) else { return INVALID; };
             let port = inout p.list[i];
+            if port.closing { return INVALID; }
             if port.head >= CAP || !room(port.count, port.reserved) { return FULL; }
             wake = enqueue(inout port, packet);
             return 0u32;
@@ -152,6 +165,7 @@ pub fn dequeue(id: u64, inout packet: Packet, inout wake: u64) -> u32 can(LockLe
     return IOCP_PORTS.with::[u32](|inout p| {
             let Some(i) = find(p, id) else { return INVALID; };
             let port = inout p.list[i];
+            if port.closing { return INVALID; }
             if port.count == 0usize || port.head >= CAP { return EMPTY; }
             packet = port.packets[port.head];
             port.head = ring_index(port.head, 1usize);

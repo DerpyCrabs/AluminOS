@@ -1,0 +1,4 @@
+import names.{ Class, ClassInfo };
+import std.alloc.vec.{ Vec };
+
+fn forge() -> Class { return Class { menu: 0, pid: 1, info: ClassInfo { ..default }, name: Vec::[u8].new() }; }

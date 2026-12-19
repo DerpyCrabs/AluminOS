@@ -1,0 +1,4 @@
+import wire.{ timer };
+import gr.{ Submission };
+// DL2001
+fn forge() -> Submission { return Submission { serial: 1, end: 1, time: timer(0, 1), fenced: false }; }

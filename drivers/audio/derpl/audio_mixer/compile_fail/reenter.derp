@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ am_open_channel };
+
+static HELD: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(1u64);
+
+// DL4005
+@max_stack(4096)
+fn reenter() -> u64 can(LockLevel <= 2) {
+    return HELD.with::[u64](|inout owner| am_open_channel(0usize, owner));
+}

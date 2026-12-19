@@ -1,0 +1,4 @@
+import pool.{ HeapOwner };
+
+// DL3101
+fn abandon(own owner: HeapOwner) {}

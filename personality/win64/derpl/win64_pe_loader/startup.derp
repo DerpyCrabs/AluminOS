@@ -1,0 +1,184 @@
+import bytes.{ z, append, byte, clear, put, d, q, copy };
+import std.alloc.vec.{ Vec };
+
+pub fn teb(b: MutSlice[u8], va: u64, peb_va: u64, top: u64, low: u64, pid: u64, tid: u64) {
+    clear(b);
+    put(b, 0, 8, u64.MAX);
+    put(b, 8, 8, top);
+    put(b, 16, 8, low);
+    put(b, 48, 8, va);
+    put(b, 64, 8, pid);
+    put(b, 72, 8, tid);
+    put(b, 96, 8, peb_va);
+    put(b, 0x1478, 8, low);
+    put(b, 0x1880, 4, 0xffffffff);
+}
+
+pub fn peb(b: MutSlice[u8], base: u64, cpus: u32) {
+    clear(b);
+    put(b, 16, 8, base);
+    put(b, 184, 4, cpus as u64);
+    put(b, 280, 4, 10);
+    put(b, 288, 2, 19045);
+    put(b, 292, 4, 2);
+    put(b, 0x400, 4, 0x400);
+    put(b, 0x404, 4, 0x400);
+    put(b, 0x408, 4, 1);
+    for i in 0usize..3usize { put(b, 0x420 + 8 * i, 8, (0x1000 + i) as u64); }
+}
+
+pub fn awareness(mode: i32) -> i32 {
+    if mode == -1 || mode == -5 { return 0; }
+    if mode == -2 { return 1; }
+    if mode == -3 || mode == -4 { return 2; }
+    return -1;
+}
+
+pub fn apartment(b: MutSlice[u8], op: u32) -> u32 {
+    return apartment_state(b[0x1998..0x19a0], op);
+}
+
+pub fn apartment_state(b: MutSlice[u8], op: u32) -> u32 {
+    let kind = d(b[..], 0);
+    let count = d(b[..], 4);
+    if op == 2 {
+        if count != 0 { put(b, 4, 4, (count - 1) as u64); }
+        return 0;
+    }
+    if op == 3 {
+        return if count == 0 { u32.MAX } else { kind as u32 };
+    }
+    if op > 1 { return 87; }
+    if count != 0 && kind != op as usize { return 0x80010106; }
+    if count == 0xffffffff { return 0x8007000e; }
+    put(b, 0, 4, op as u64);
+    put(b, 4, 4, (count + 1) as u64);
+    return if count == 0 { 0u32 } else { 1u32 };
+}
+
+pub fn validate(b: Slice[u8]) -> Result[(), u32] {
+    ensure(b.len() >= 64 && d(b, 0) == 0x52545441, 87u32);
+    let cap = d(b, 4);
+    let mask = d(b, 8);
+    var total = 0usize;
+    for i in 0usize..5usize { total += (mask >> i) & 1; }
+    ensure(cap >= 1 && cap <= 64 && mask <= 31 && total <= cap, 87u32);
+    for i in 0usize..2usize {
+        let a = q(b, 16 + 32 * i);
+        let n = if i == 0 { d(b, 12) as u64 } else { q(b, 56) };
+        if (mask & (1usize << (4 * i))) != 0 {
+            ensure(n > 0 && n <= (if i == 0 { 65536u64 } else { 64u64 }) && a >= 65536 && a <= u64.MAX - 8 * n, 87u32);
+        } else {
+            ensure(a == 0 && n == 0, 87u32);
+        }
+    }
+    ensure(d(b, 24) <= 1 && d(b, 28) <= 1 && q(b, 32) == 0 && (q(b, 40) == 0 || q(b, 40) == 0x20000000), 50u32);
+    return Ok(());
+}
+
+pub fn update(dst: MutSlice[u8], kind: usize, size: usize, a: u64, b: u64) -> Result[(), u32] {
+    try validate(dst[..]);
+    var next = [0u8; 64];
+    let t = next.as_mut_slice();
+    copy(t, 0, dst[..64]);
+    var bit = 0usize;
+    if kind == 0x20002 || kind == 0x2000d {
+        let job = kind == 0x2000d;
+        ensure(size % 8 == 0 && size <= (if job { 512usize } else { 524288usize }), 87u32);
+        bit = if job { 16usize } else { 1usize };
+        put(t, if job { 48usize } else { 16usize }, 8, a);
+        if job { put(t, 56, 8, (size / 8) as u64); } else { put(t, 12, 4, (size / 8) as u64); }
+    } else if kind == 0x2000e || kind == 0x2001a {
+        ensure(size == 4 && a <= 0xffffffff, 87u32);
+        bit = if kind == 0x2000e { 2usize } else { 4usize };
+        put(t, 20 + bit * 2, 4, a);
+    } else if kind == 0x20007 {
+        ensure((size == 4 || size == 8 || size == 16) && (size == 16 || b == 0) && (size != 4 || a <= 0xffffffff), 87u32);
+        bit = 8;
+        put(t, 32, 8, a);
+        put(t, 40, 8, b);
+    } else { return Err(50u32); }
+    let mask = d(t[..], 8);
+    ensure((mask & bit) == 0, 183u32);
+    put(t, 8, 4, (mask | bit) as u64);
+    try validate(t[..]);
+    copy(dst, 0, t[..]);
+    return Ok(());
+}
+
+fn test_op(a: usize, b: usize, c: u64) -> bool {
+    if c == 1 { return a == b; }
+    if c == 2 { return a > b; }
+    if c == 3 { return a >= b; }
+    if c == 4 { return a < b; }
+    if c == 5 { return a <= b; }
+    if c == 6 { return (a & b) == b; }
+    return b == 0 || (a & b) != 0;
+}
+
+pub fn verify(b: Slice[u8], types: u32, cond: u64) -> Result[bool, u32] {
+    ensure(b.len() >= 32 && types != 0 && types <= 255, 87u32);
+    let v = [0usize, 10usize, 19045usize, 2usize, 0usize, 0usize, 0usize, 1usize];
+    for i in 0usize..8usize {
+        if (types & (1u32 << i)) != 0 {
+            let c = (cond >> (i * 3)) & 7;
+            ensure(if i == 6 { c >= 6 } else { c >= 1 && c <= 5 }, 87u32);
+        }
+    }
+    let order = [2usize, 3usize, 6usize, 7usize, 1usize, 0usize, 5usize, 4usize];
+    var condition = 1u64;
+    for j in 0usize..8usize {
+        let i = order[j];
+        if (types & (1u32 << i)) == 0 { continue; }
+        let c = (cond >> (i * 3)) & 7;
+        let value = d(b, i * 4);
+        if j < 4 {
+            if !test_op(v[i], value, c) { return Ok(false); }
+        } else {
+            if condition == 1 { condition = c; }
+            if v[i] != value { return Ok(test_op(v[i], value, condition)); }
+        }
+    }
+    return Ok(condition == 1 || condition == 3 || condition == 5);
+}
+
+pub fn command_line(args: Slice[u8], inout dst: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    var p = 0usize;
+    while p < args.len() {
+        let s = try z(args, p);
+        p += s.len() + 1;
+        if dst.len() != 0 {
+            try byte(inout dst, 32);
+        }
+        var quote = false;
+        for j in 0usize..s.len() {
+            if s[j] == 32 || s[j] == 9 || s[j] == 34 {
+                quote = true;
+                break;
+            }
+        }
+        if !quote {
+            try append(inout dst, s);
+            continue;
+        }
+        try byte(inout dst, 34);
+        var slashes = 0usize;
+        for j in 0usize..s.len() {
+            if s[j] == 92 {
+                slashes += 1;
+                continue;
+            }
+            let n = if s[j] == 34 { slashes * 2 + 1 } else { slashes };
+            for k in 0usize..n {
+                try byte(inout dst, 92);
+            }
+            try byte(inout dst, s[j]);
+            slashes = 0;
+        }
+        for k in 0usize..(slashes * 2) {
+            try byte(inout dst, 92);
+        }
+        try byte(inout dst, 34);
+    }
+    return Ok(());
+}

@@ -1,0 +1,123 @@
+import types.{ BtImage, BtExtent, BtLookup, BtReply, OK, ALLOCATION, STORAGE, CAPACITY, span, physical_range, success, fail };
+
+fn level(n: u64) -> u64
+ensures(result == n / 512u64 + (if n % 512u64 == 0u64 { 1u64 } else { 2u64 }))
+ensures(result >= 1u64 && result <= 36028797018963969u64) {
+    return n / 512u64 + (if n % 512u64 == 0u64 { 1u64 } else { 2u64 });
+}
+
+pub fn worst_case_tables_for_mapping(page_count: u64, huge_aligned: bool) -> usize
+ensures(result >= 3usize && result <= 108086391056891907usize) {
+    if huge_aligned && page_count >= 512u64 && page_count % 512u64 == 0u64 {
+        let l2 = level(page_count / 512u64);
+        return (l2 + level(l2) + 1u64) as usize;
+    }
+    let l3 = level(page_count);
+    let l2 = level(l3);
+    return (l3 + l2 + level(l2)) as usize;
+}
+
+pub fn worst_case_tables(page_count: u64) -> usize
+ensures(result >= 3usize && result <= 108086391056891907usize) {
+    return worst_case_tables_for_mapping(page_count, false);
+}
+
+pub fn chunk_pages(attempt: usize) -> usize
+ensures((result == 0usize) == (attempt >= 5usize) && result <= 256usize) {
+    return match attempt { 0 => 256usize, 1 => 64usize, 2 => 16usize, 3 => 4usize, 4 => 1usize, _ => 0usize };
+}
+
+pub fn recoverable(msg: Slice[u8]) -> bool {
+    return msg == "table chunk frame allocation" || msg == "table extent buffer allocation" ||
+    msg == "table capacity growth exhausted" || msg == "table capacity retries exhausted";
+}
+
+pub fn buffer_capacity(a: usize, b: usize, store: usize, publication: usize) -> usize
+ensures(result <= a && result <= b && result <= store && result <= publication)
+ensures(result == a || result == b || result == store || result == publication) {
+    var n = a;
+    if b < n { n = b; }
+    if store < n { n = store; }
+    if publication < n { n = publication; }
+    return n;
+}
+
+pub fn arena(image: BtImage, start: u64, pages: usize) -> BtExtent
+ensures(result.pages == 0usize || (result.id_start == 0usize && result.pages == pages && result.virtual_start == start &&
+    start >= image.virtual_start && result.physical_start >= image.physical && result.physical_start - image.physical == start - image.virtual_start)) {
+    let v = span(start, pages as u64);
+    if start == 0u64 || image.virtual_start % 4096u64 != 0u64 || image.physical % 4096u64 != 0u64 || v.end == 0u64 { return BtExtent { ..default }; }
+    let p = physical_range(image, v);
+    if p.end == 0u64 { return BtExtent { ..default }; }
+    return BtExtent { pages: pages, physical_start: p.start, virtual_start: start, ..default };
+}
+
+pub fn valid_extent(e: BtExtent) -> bool
+ensures(!result || (e.pages > 0usize && e.pages <= 2251799813685247usize && e.id_start <= usize.MAX - e.pages &&
+    e.virtual_start != 0u64 && e.virtual_start % 4096u64 == 0u64 && e.physical_start % 4096u64 == 0u64 &&
+    e.virtual_start <= u64.MAX - (e.pages as u64) * 4096u64 && e.physical_start <= u64.MAX - (e.pages as u64) * 4096u64)) {
+    return e.pages <= 2251799813685247usize && e.id_start <= usize.MAX - e.pages && e.virtual_start != 0u64 &&
+    span(e.physical_start, e.pages as u64).end != 0u64 && span(e.virtual_start, e.pages as u64).end != 0u64;
+}
+
+// Distances avoid forming either exclusive end, including for the full image.
+fn intersects(a: u64, n: usize, b: u64, m: usize) -> bool
+ensures(result == (n > 0usize && m > 0usize && (if a <= b { (b - a) / 4096u64 < (n as u64) } else { (a - b) / 4096u64 < (m as u64) }))) {
+    if n == 0usize || m == 0usize { return false; }
+    if a <= b { return (b - a) / 4096u64 < (n as u64); }
+    return (a - b) / 4096u64 < (m as u64);
+}
+
+pub fn conflicts(a: BtExtent, b: BtExtent) -> bool
+ensures(!result || (a.pages > 0usize && b.pages > 0usize))
+ensures(result || a.pages == 0usize || b.pages == 0usize || (if a.physical_start <= b.physical_start {
+        (b.physical_start - a.physical_start) / 4096u64 >= (a.pages as u64)
+    } else { (a.physical_start - b.physical_start) / 4096u64 >= (b.pages as u64) }))
+ensures(result || a.pages == 0usize || b.pages == 0usize || (if a.virtual_start <= b.virtual_start {
+        (b.virtual_start - a.virtual_start) / 4096u64 >= (a.pages as u64)
+    } else { (a.virtual_start - b.virtual_start) / 4096u64 >= (b.pages as u64) })) {
+    return intersects(a.physical_start, a.pages, b.physical_start, b.pages) ||
+    intersects(a.virtual_start, a.pages, b.virtual_start, b.pages);
+}
+
+pub fn allocate_table_id(inout allocated: usize, total: usize) -> BtReply
+ensures(result.status != 0u32 || (result.value < total && allocated == result.value + 1usize && allocated <= total)) {
+    if allocated >= total { return fail(CAPACITY); }
+    let id = allocated;
+    allocated += 1usize;
+    return success(id);
+}
+
+pub fn next_total(e: BtExtent, total: usize) -> BtReply
+ensures(result.status != 0u32 || (e.id_start == total && result.value > total && result.value - total == e.pages)) {
+    if e.id_start != total || !valid_extent(e) { return fail(ALLOCATION); }
+    return success(total + e.pages);
+}
+
+pub fn attach_extent(bootstrap: BtExtent, total: usize, count: usize, capacity: usize, e: BtExtent) -> BtReply
+ensures(result.status != OK || (count < capacity && total == e.id_start && result.value > total && result.value - total == e.pages)) {
+    if count >= capacity { return fail(CAPACITY); }
+    let end = next_total(e, total);
+    if end.status != OK { return end; }
+    if conflicts(bootstrap, e) { return fail(ALLOCATION); }
+    return end;
+}
+
+// Offsets count bytes from the extent base to the table. The slot address includes the word index.
+pub fn locate(e: BtExtent, index: usize, id: usize, slot: usize) -> BtLookup
+ensures(result.status != 0u32 || (slot < 512usize && id >= e.id_start && result.local_page_idx == id - e.id_start &&
+    result.local_page_idx < e.pages && result.extent_idx == index && result.virtual_offset == result.local_page_idx * 4096usize))
+ensures(result.status != 0u32 || (
+    result.physical_addr == e.physical_start + (result.virtual_offset as u64) &&
+    result.slot_address >= e.virtual_start && result.slot_address < e.virtual_start + (e.pages as u64) * 4096u64 &&
+    result.slot_address == e.virtual_start + (result.virtual_offset as u64) + (slot as u64) * 8u64)) {
+    if id < e.id_start || slot >= 512usize || !valid_extent(e) { return BtLookup { status: STORAGE, ..default }; }
+    let local = id - e.id_start;
+    if local >= e.pages { return BtLookup { status: STORAGE, ..default }; }
+    let offset = local * 4096usize;
+    let address = e.virtual_start + (offset as u64) + (slot as u64) * 8u64;
+    if address < e.virtual_start || address >= e.virtual_start + (e.pages as u64) * 4096u64 { return BtLookup { status: STORAGE, ..default }; }
+    return BtLookup { status: OK, extent_idx: index, local_page_idx: local, physical_addr: e.physical_start + (offset as u64),
+        virtual_offset: offset, slot_address: address };
+}
+

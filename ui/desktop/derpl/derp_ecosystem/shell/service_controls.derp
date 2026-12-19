@@ -1,0 +1,59 @@
+// Shared DerpUI service actions, device rows and nested menu navigation.
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Edges, FontWeight };
+import std.core.registration.{ Target };
+import shell.lucide.{ Glyph };
+import shell.window_icon.{ tinted_symbol };
+import ui.controls.{ service_item_begin, detail };
+import ui.theme.{ TEXT, MUTED, ACCENT, RAISED };
+import ui.motion.{ Interaction };
+
+pub fn service_button(f: Frame, t: Target, width: f32, scale: f32, ui: Interaction, name: Slice[u8], label: Slice[u8],
+    icon: Option[Glyph], active: Option[bool], link: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    return service_row(f, t, width, scale, ui, name, label, icon, active, link, disabled, "");
+}
+
+pub fn service_link(f: Frame, t: Target, width: f32, scale: f32, ui: Interaction, name: Slice[u8], label: Slice[u8],
+    icon: Glyph, detail: Slice[u8], disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    return service_row(f, t, width, scale, ui, name, label, Some(icon), None, true, disabled, detail);
+}
+
+fn service_row(f: Frame, t: Target, width: f32, scale: f32, ui: Interaction, name: Slice[u8], label: Slice[u8],
+    icon: Option[Glyph], active: Option[bool], link: bool, disabled: bool, hint: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let highlighted = active == Some(true);
+    let hover = if disabled { 0u32 } else { ui.background(t) };
+    try service_item_begin(f, t, label, width, if hover == 0u32 && highlighted { RAISED } else { hover }, active, disabled);
+    let ink = if disabled { 0x686871ffu32 } else { MUTED };
+    if let Some(g) = icon { try tinted_symbol(f, g, 16.0, scale, ink); }
+    let available = width - 20.0 - (if icon == None { 0.0 } else { 24.0 }) - (if highlighted || link { 22.0 } else { 0.0 });
+    try f.label_styled(name, UiStyle { flex_grow: 1.0, max_width: Some(available), ellipsis: true, fg_rgba: if disabled { 0x88888effu32 } else { TEXT },
+            font_size: 13.0, line_height: 18.0, ..default });
+    if hint.len() > 0usize {
+        try f.label_styled(hint, UiStyle { max_width: Some(available * 0.52), ellipsis: true,
+                fg_rgba: ink, font_size: 11.0, line_height: 16.5, tabular_nums: true, ..default });
+    }
+    if link || highlighted { try tinted_symbol(f, if link { Glyph.NextMenu } else { Glyph.Check }, 14.0, scale, ink); }
+    return f.end();
+}
+
+pub fn device_summary(f: Frame, width: f32, scale: f32, icon: Glyph, name: Slice[u8], state: Slice[u8], action: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, dir: 1u8, align: 1u8, gap: 8.0,
+            padding: Some(Edges { left: 8.0, right: 8.0, top: 8.0, bottom: 7.5 }), ..default });
+    try tinted_symbol(f, icon, 20.0, scale, TEXT);
+    return detail(f, width - (if action { 80.0 } else { 44.0 }), name, state);
+}
+
+pub fn subpage_header(f: Frame, width: f32, back: Target, title: Slice[u8], scale: f32, interaction: Interaction) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: width, height: 33.0, dir: 1u8, align: 1u8, gap: 8.0, pad_x: 4.0, ..default });
+    try f.button_begin(back, "Back", UiStyle { width: 24.0, height: 24.0, radius: 6.0,
+            focus_width: 1.0, focus_rgba: Some(ACCENT), align: 1u8, justify: 1u8, bg_rgba: interaction.background(back), ..default });
+    try tinted_symbol(f, Glyph.ChevronLeft, 16.0, scale, TEXT);
+    try f.end();
+    try f.label_styled(title, UiStyle { width: width - 40.0, padding: Some(Edges { top: 1.0, bottom: 0.0, left: 0.0, right: 0.0 }), ellipsis: true, font_size: 13.0, font_weight: Some(FontWeight.SemiBold), fg_rgba: TEXT, ..default });
+    try f.end();
+    try f.begin_styled(UiStyle { width: width, height: 1.0, bg_rgba: 0xffffff1au32, ..default });
+    try f.end();
+    try f.begin_styled(UiStyle { height: 4.0, ..default });
+    try f.end();
+    return Ok(());
+}

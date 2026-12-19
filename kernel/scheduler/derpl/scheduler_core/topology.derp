@@ -1,0 +1,101 @@
+pub const NONE: usize = 64usize;
+
+@repr(C)
+pub struct ScCpu {
+    pub capacity: u16 = 1024u16, pub rank: u16 = 512u16, pub tier: u8 = 2u8,
+    pub l2: u8 = 0u8, pub l3: u8 = 0u8, pub cpu: u8 = 0u8,
+    pub cap_cur: u16 = 1024u16, pub util_sum: u16 = 0u16, pub misfit_util: u16 = 0u16,
+    pub running: u8 = 0u8, pub queued_mig: u8 = 0u8, pub idle: bool = true,
+    pub class_id: u8 = 2u8, pub boosted: bool = false, pub seq: u8 = 0u8,
+}
+
+@repr(C)
+pub struct ScTopology { pub count: usize, pub online: u64, pub maximum: u16, pub hybrid: bool }
+
+pub fn online(n: usize) -> u64
+ensures(n < 64 || result == u64.MAX) {
+    if n >= 64 { return u64.MAX; }
+    return (1u64 << (n as u32)) -% 1u64;
+}
+
+fn tier(r: u16) -> u8
+ensures(result >= 1 && result <= 3) {
+    let v = (r >> 8) as u8;
+    if v < 1 { return 1u8; }
+    if v > 3 { return 3u8; }
+    return v;
+}
+
+fn raw(r: u16) -> u32
+ensures(result > 0 && result <= 255) {
+    let v = (r & 255) as u32;
+    if v > 0 { return v; }
+    let t = tier(r);
+    return if t == 3 { 100u32 } else { if t == 2 { 75u32 } else { 38u32 } };
+}
+
+fn capacity(r: u16, t: u8, hybrid: bool, peak: u32) -> u16
+ensures(result >= 64 && result <= 1024)
+ensures(hybrid && t != 3 || result == 1024) {
+    if !hybrid || t == 3 || peak == 0 { return 1024u16; }
+    var v = (raw(r) * 1024) / peak;
+    if v < 64 { v = 64; }
+    if v > 1024 { v = 1024; }
+    if t == 1 {
+        v = (v * 85) / 100;
+        if v < 64 { v = 64; }
+        if v > 420 { v = 420; }
+    }
+    return v as u16;
+}
+
+// An empty rank slice requests uniform cores with private L2.
+pub fn configure(count: usize, ranks: Slice[u16], table: MutSlice[ScCpu]) -> ScTopology
+ensures(result.count >= 1 && result.count <= 64 && result.maximum > 0 && result.maximum <= 1024) {
+    let n = if count == 0 { 1usize } else { if count > 64 { 64usize } else { count } };
+    var peak = 1u32;
+    var low = 4u8;
+    var high = 0u8;
+    for i in 0usize..n {
+        if i < ranks.len() {
+            let r = ranks[i];
+            let t = tier(r);
+            if t < low { low = t; }
+            if t > high { high = t; }
+            if raw(r) > peak { peak = raw(r); }
+        }
+    }
+    let hybrid = high > low;
+    var best = 1u16;
+    var j = 0usize;
+    while j < n invariant(j <= n && n >= 1 && n <= 64 && best >= 1 && best <= 1024) decreases(n - j) {
+        var c = ScCpu { cpu: j as u8, l2: j as u8, ..default };
+        if j < ranks.len() {
+            c.rank = ranks[j];
+            c.tier = tier(c.rank);
+            c.capacity = capacity(c.rank, c.tier, hybrid, peak);
+            c.cap_cur = c.capacity;
+            if c.tier == 2 { c.l2 = ((j / 4) as u8) | 64; }
+            if c.tier == 1 { c.l2 = 128; c.l3 = 1; }
+        }
+        if c.capacity > best { best = c.capacity; }
+        if j < table.len() { table[j] = c; }
+        j += 1;
+    }
+    return ScTopology { count: n, online: online(n), maximum: best, hybrid: hybrid };
+}
+
+pub fn pack(c: ScCpu) -> u64
+ensures((result & 255) == c.running as u64 && (result >> 56) == c.seq as u64) {
+    let flags = (if c.idle { 1u64 } else { 0u64 }) | (((c.class_id & 3) as u64) << 1) | (if c.boosted { 8u64 } else { 0u64 });
+    return (c.running as u64) | ((c.queued_mig as u64) << 8) | (flags << 16) |
+    ((c.util_sum as u64) << 24) | ((c.misfit_util as u64) << 40) | ((c.seq as u64) << 56);
+}
+
+pub fn unpack(w: u64, cap: u16) -> ScCpu
+ensures(result.class_id <= 3 && result.cap_cur == cap && result.running == (w & 255) as u8) {
+    return ScCpu { running: (w & 255) as u8, queued_mig: ((w >> 8) & 255) as u8,
+        idle: (w & 65536) != 0, class_id: ((w >> 17) & 3) as u8, boosted: (w & 524288) != 0,
+        util_sum: ((w >> 24) & 65535) as u16, misfit_util: ((w >> 40) & 65535) as u16,
+        seq: (w >> 56) as u8, cap_cur: cap, ..default };
+}

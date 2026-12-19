@@ -7,7 +7,7 @@ impl BootstrapHost {
             if s.claimed(span) || s.irq_depth != 0 { return None; }
             let lease = s.map(&self.active, physical, 4096).ok()?;
             let result = s.leases.get(lease).ok().and_then(|mapped| {
-                let mut registers = NativeConfig(mapped.pointer);
+                let mut registers = NativeConfig(mapped.pointer, None);
                 crate::arch::wall_clock::pl031_seconds(|offset| registers.read(offset, false).ok())
             });
             s.leases.remove(lease).ok()?;

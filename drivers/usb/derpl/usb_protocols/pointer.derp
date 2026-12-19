@@ -1,0 +1,253 @@
+import wire.{ BOUNDS, DESC, le };
+import input.{ UsbEvent, media, edge, event };
+import hid.{ UsbLayout, UsbField, signed };
+
+@repr(C)
+pub struct UsbPointer {
+    pub error: u32 = 0u32, pub count: usize = 0usize, pub buttons: u8 = 0u8, pub pressed: u8 = 0u8,
+    pub previous: bool = false, pub id: u32 = 0u32, pub x: i32 = 0i32, pub y: i32 = 0i32,
+    pub anchor: bool = false, pub first: u32 = 0u32, pub second: u32 = 0u32,
+    pub ax: i64 = 0i64, pub ay: i64 = 0i64
+}
+
+fn bits(f: UsbField, b: Slice[u8]) -> u32
+ensures(f.size <= 32u8 || result == 0u32) {
+    var v = 0u32;
+    if f.size > 32 { return 0; }
+    for i in 0u32..(f.size as u32) {
+        let at = (f.offset as u32) + i;
+        let j = (at / 8) as usize;
+        if j >= b.len() { return 0; }
+        v |= (((b[j] as u32) >> (at % 8)) & 1) << i;
+    }
+    return v;
+}
+
+fn value(f: UsbField, b: Slice[u8]) -> i64
+ensures(result >= -2147483648i64 && result <= 4294967295i64) {
+    let v = bits(f, b);
+    if f.min < 0 { return signed(v, f.size as u32); }
+    return v as i64;
+}
+
+fn clamp(v: i64) -> i32
+ensures((v >= -2147483648i64 && v <= 2147483647i64) || result == i32.MAX || result == i32.MIN) {
+    if v < -2147483648i64 { return i32.MIN; }
+    if v > 2147483647 { return i32.MAX; }
+    return v as i32;
+}
+
+fn motion(f: UsbField, v: i32) -> UsbEvent
+ensures(result.kind == 0u32 || (result.code <= 1u32 && result.kind >= 3u32 && result.kind <= 5u32)) {
+    if f.kind == 4 { return event(5, 0, v); }
+    if f.kind == 3 { return event(5, 1, clamp(0i64 - v as i64)); }
+    let axis = if f.kind == 1 { 0u32 } else { 1u32 };
+    if f.relative { return event(4, axis, v); }
+    if f.max <= f.min { return UsbEvent { ..default }; }
+    if v <= f.min { return event(3, axis, 0); }
+    if v >= f.max { return event(3, axis, 65535); }
+    let distance = (v as i64) - (f.min as i64);
+    let extent = (f.max as i64) - (f.min as i64);
+    if extent <= 0 || distance < 0 || distance > 4294967295 { return UsbEvent { ..default }; }
+    return event(3, axis, clamp((((distance as u64) * 65535u64) / (extent as u64)) as i64));
+}
+
+fn mouse(inout s: UsbPointer, l: UsbLayout, fs: MutSlice[UsbField], b: Slice[u8], out: MutSlice[UsbEvent]) -> u32
+ensures(result != 0u32 || b.len() >= (l.bits as usize + 7usize) / 8usize) {
+    if b.len() < ((l.bits as usize) + 7) / 8 { return DESC; }
+    for pass in 0usize..2usize {
+        for j in 0usize..fs.len() {
+            let f = fs[j];
+            if f.id != l.id || f.kind == 0 || f.kind > 5 || (f.kind == 5) != (pass == 1) { continue; }
+            let v = value(f, b);
+            if v < -2147483648i64 || v > 2147483647 { return DESC; }
+            if s.count >= out.len() { return BOUNDS; }
+            if f.kind == 5 {
+                if f.usage == 0 || f.usage > 5 { return DESC; }
+                let mask = 1u8 << ((f.usage - 1) as u8);
+                if ((s.buttons & mask) != 0) == (v != 0) { continue; }
+                s.buttons = s.buttons ^ mask;
+                out[s.count] = edge(2, f.usage as u32, v != 0);
+            } else {
+                let e = motion(f, v as i32);
+                if e.kind == 0 { return DESC; }
+                if e.kind != 3 && e.value == 0 { continue; }
+                out[s.count] = e;
+            }
+            s.count += 1;
+        }
+    }
+    return 0;
+}
+
+struct Point { id: u32 = 0u32, x: i32 = 0i32, y: i32 = 0i32, active: bool = false, bad: bool = false }
+
+fn point(id: u8, c: u16, fs: MutSlice[UsbField], b: Slice[u8]) -> Point
+ensures(!result.bad || result.active) {
+    var p = Point { ..default };
+    var confidence = true;
+    var x = UsbField { ..default };
+    var y = UsbField { ..default };
+    for j in 0usize..fs.len() {
+        let f = fs[j];
+        if f.id != id || f.contact != c { continue; }
+        if f.kind == 6 { confidence = bits(f, b) != 0; }
+        if f.kind == 7 { p.active = bits(f, b) != 0; }
+        if f.kind == 8 { p.id = bits(f, b); }
+        if f.kind == 9 { x = f; }
+        if f.kind == 10 { y = f; }
+    }
+    p.active = p.active && confidence;
+    if p.active {
+        let vx = value(x, b);
+        let vy = value(y, b);
+        if vx < x.min as i64 || vx > x.max as i64 || vy < y.min as i64 || vy > y.max as i64 { p.bad = true; }
+        p.x = clamp(vx); p.y = clamp(vy);
+    }
+    return p;
+}
+
+struct Scroll { anchor: i64, units: i32 }
+
+fn scroll(a: i32, b: i32, rx: u32, previous: i64, same: bool) -> Scroll
+ensures((same && rx != 0u32) || result.units == 0i32) {
+    // Twice the centroid in 120ths. Keep the fractional remainder in the anchor.
+    let sum = (a as i64) + (b as i64);
+    let pos = (sum << 7i64) - (sum << 3i64);
+    if !same || rx == 0 || previous < -515396075520i64 || previous > 515396075520i64 { return Scroll { anchor: pos, units: 0 }; }
+    let unit = (rx as i64) * 10;
+    let delta = pos - previous;
+    return Scroll { anchor: pos - (delta % unit), units: clamp(delta / unit) };
+}
+
+fn pad(inout s: UsbPointer, l: UsbLayout, fs: MutSlice[UsbField], b: Slice[u8], out: MutSlice[UsbEvent]) -> u32
+ensures(result != 0u32 || (l.contacts <= 128u16 && b.len() >= (l.pad_bits as usize + 7usize) / 8usize)) {
+    if b.len() < ((l.pad_bits as usize) + 7) / 8 { return DESC; }
+    if out.len() < 3 || l.contacts > 128 { return BOUNDS; }
+    var n = 0usize;
+    var a = Point { ..default };
+    var z = Point { ..default };
+    var next = Point { ..default };
+    for i in 0usize..(l.contacts as usize) invariant(n <= i) {
+        let p = point(l.pad, (i + 1) as u16, fs, b);
+        if p.bad { return DESC; }
+        if !p.active { continue; }
+        if n == 0 { a = p; }
+        if n == 1 { z = p; }
+        if n == 0 || (s.previous && s.id == p.id) { next = p; }
+        n += 1;
+    }
+    var down = false;
+    for j in 0usize..fs.len() {
+        if fs[j].id == l.pad && fs[j].kind == 11 { down = bits(fs[j], b) != 0; }
+    }
+    var count = 0usize;
+    if l.rx != 0 && l.ry != 0 && n >= 2 {
+        next.active = false;
+        if n == 2 && a.id != z.id {
+            let first = if a.id < z.id { a.id } else { z.id };
+            let second = if a.id < z.id { z.id } else { a.id };
+            let same = s.anchor && first == s.first && second == s.second;
+            let x = scroll(a.x, z.x, l.rx, s.ax, same);
+            let y = scroll(a.y, z.y, l.ry, s.ay, same);
+            s.anchor = true; s.first = first; s.second = second; s.ax = x.anchor; s.ay = y.anchor;
+            if x.units != 0 { out[count] = event(6, 0, x.units); count += 1; }
+            if y.units != 0 { out[count] = event(6, 1, y.units); count += 1; }
+        } else { s.anchor = false; }
+    } else {
+        s.anchor = false;
+        if next.active && s.previous && s.id == next.id {
+            if next.x != s.x { out[count] = event(4, 0, clamp((next.x as i64) - (s.x as i64))); count += 1; }
+            if next.y != s.y { out[count] = event(4, 1, clamp((next.y as i64) - (s.y as i64))); count += 1; }
+        }
+    }
+    s.previous = next.active; s.id = next.id; s.x = next.x; s.y = next.y;
+    if down != (s.pressed != 0) {
+        if down { s.pressed = if n == 2 { 2u8 } else if n == 3 { 3u8 } else { 1u8 }; }
+        out[count] = edge(2, s.pressed as u32, down); count += 1;
+        if !down { s.pressed = 0; }
+    }
+    s.count = count;
+    return 0;
+}
+
+fn append(inout s: UsbPointer, out: MutSlice[UsbEvent], e: UsbEvent, group: usize) -> bool
+ensures(!result || out.len() > 0usize) {
+    if s.count >= out.len() { return false; }
+    var v = e; v.group = group;
+    out[s.count] = v;
+    s.count += 1;
+    return true;
+}
+
+fn auxiliary(inout s: UsbPointer, fs: MutSlice[UsbField], b: Slice[u8], off: bool, out: MutSlice[UsbEvent]) -> u32
+ensures(result == 0u32 || result == BOUNDS || result == DESC) {
+    let id = if b.len() == 0 { 0u8 } else { b[0] };
+    if off {
+        if s.pressed != 0 && !append(inout s, out, edge(2, s.pressed as u32, false), 0) { return BOUNDS; }
+        s.pressed = 0; s.previous = false; s.anchor = false;
+    } else {
+        for j in 0usize..fs.len() {
+            let f = fs[j];
+            if f.kind == 12 && f.id == id && (f.offset as usize) / 8 >= b.len() { return DESC; }
+        }
+    }
+    for j in 0usize..fs.len() {
+        let f = fs[j];
+        if f.kind != 12 || (!off && f.id != id) { continue; }
+        let down = !off && bits(f, b) != 0;
+        if (f.held != 0) == down { continue; }
+        let code = if f.usage == 129 { 102u32 } else { 131072u32 + f.usage as u32 };
+        if !append(inout s, out, edge(1, code, down), s.count) { return BOUNDS; }
+        fs[j].held = if down { 1u16 } else { 0u16 };
+    }
+    for j in 0usize..fs.len() {
+        let f = fs[j];
+        if f.kind != 13 || (!off && f.id != id) { continue; }
+        var usage = 0u16;
+        if !off {
+            if b.len() < 3 { return DESC; }
+            usage = le(b, 1);
+            if usage as i32 > f.max { return DESC; }
+        }
+        if f.held == usage { continue; }
+        fs[j].held = usage;
+        let group = s.count;
+        for i in 0usize..2usize {
+            let v = if i == 0 { f.held } else { usage };
+            let code = media(v);
+            if code == 0 { continue; }
+            var shared = false;
+            for k in 0usize..fs.len() {
+                if k != j && fs[k].kind == 13 && fs[k].held == v { shared = true; }
+            }
+            if !shared && !append(inout s, out, edge(1, code, i != 0), group) { return BOUNDS; }
+        }
+    }
+    if off {
+        let group = s.count;
+        for i in 0u8..5u8 {
+            if (s.buttons & (1u8 << i)) != 0 && !append(inout s, out, edge(2, 1 + i as u32, false), group) { return BOUNDS; }
+        }
+        s.buttons = 0;
+    }
+    return 0;
+}
+
+// Zero initial state. Pass the original field storage. Allocate at least
+// max(16, fields + 6) events to cover all simultaneous release edges.
+pub fn usb_pointer(prev: UsbPointer, l: UsbLayout, storage: MutSlice[UsbField], b: Slice[u8], off: bool, out: MutSlice[UsbEvent]) -> UsbPointer
+ensures(result.count <= out.len()) {
+    var s = prev; s.error = BOUNDS; s.count = 0;
+    if l.error != 0 || l.fields > storage.len() || out.len() < 16 || l.fields > out.len() - 6 { return s; }
+    let fs = storage[..l.fields];
+    let id = if b.len() != 0 { b[0] } else { 0u8 };
+    var error = DESC;
+    if off { error = auxiliary(inout s, fs, b, true, out); }
+    else if l.contacts != 0 && (l.pad == 0 || l.pad == id) { error = pad(inout s, l, fs, b, out); }
+    else if l.id == 0 || (b.len() != 0 && id == l.id) { error = mouse(inout s, l, fs, b, out); }
+    else if b.len() != 0 { error = auxiliary(inout s, fs, b, false, out); }
+    if s.count > out.len() || (error != 0 && (off || l.id == 0 || id == l.id)) { s.count = 0; }
+    s.error = error;
+    return s;
+}

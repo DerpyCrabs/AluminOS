@@ -1,0 +1,159 @@
+import std.alloc.vec.{ Vec };
+import std.core.text.{ is_valid_utf8, slice_eq_ascii_ci, slice_starts_with };
+import storage.{ Archive, Entry, Span, put, store, starts, ends, OOM, VDF, PACKAGE, VERSION };
+import strings.{ utf8 };
+
+fn space(c: u8) -> bool { return c == 32 || c == 9 || c == 10 || c == 12 || c == 13; }
+fn skip(s: Slice[u8], inout p: usize) {
+    while p < s.len() {
+        if space(s[p]) { p += 1; continue; }
+        if p + 1 >= s.len() || s[p] != 47 || s[p + 1] != 47 { break; }
+        while p < s.len() && s[p] != 10 { p += 1; }
+    }
+}
+fn token(s: Slice[u8], inout p: usize, inout pool: Vec[u8]) -> Result[Span, u32] can(Alloc) {
+    if p >= s.len() || s[p] == 123 || s[p] == 125 { return Err(VDF); }
+    if s[p] != 34 {
+        let start = p;
+        while p < s.len() && !space(s[p]) && s[p] != 123 && s[p] != 125 && s[p] != 34 { p += 1; }
+        return store(inout pool, s[start..p]);
+    }
+    let base = pool.len();
+    p += 1;
+    while p < s.len() {
+        let c = s[p]; p += 1;
+        if c == 34 { return Ok(Span { begin: base, size: pool.len() - base }); }
+        if c != 92 { try put(inout pool, c); continue; }
+        if p >= s.len() { return Err(VDF); }
+        let b = s[p]; p += 1;
+        if b == 34 || b == 92 { try put(inout pool, b); }
+        else if b == 110 { try put(inout pool, 10); }
+        else if b == 116 { try put(inout pool, 9); }
+        else if b == 114 { try put(inout pool, 13); }
+        else {
+            if b >= 128 && p < s.len() && (s[p] & 192) == 128 { return Err(VDF); }
+            try put(inout pool, 92);
+            try utf8(inout pool, b as usize);
+        }
+    }
+    return Err(VDF);
+}
+
+// Each object occupies one contiguous subtree. Its end index skips all children.
+struct Node { key: Span, text: Span, object: bool, end: usize }
+fn parse(s: Slice[u8], inout pool: Vec[u8], inout nodes: Vec[Node]) -> Result[(), u32] can(Alloc) {
+    if !is_valid_utf8(s) { return Err(VDF); }
+    let bom = [239u8, 187u8, 191u8];
+    var p = if slice_starts_with(s, bom[..]) { 3usize } else { 0usize };
+    var stack = Vec::[usize].new();
+    defer (move stack).dispose();
+    while true {
+        skip(s, inout p);
+        if p == s.len() { break; }
+        if s[p] == 125 {
+            let i = stack.pop() ?? return Err(VDF);
+            nodes.at[i].end = nodes.len();
+            p += 1; continue;
+        }
+        let key = try token(s, inout p, inout pool);
+        skip(s, inout p);
+        let object = p < s.len() && s[p] == 123;
+        var text = Span { ..default };
+        let index = nodes.len();
+        if object {
+            if stack.len() >= 32 { return Err(VDF); }
+            try stack.push(index) else |e| return Err(OOM);
+            p += 1;
+        } else { text = try token(s, inout p, inout pool); }
+        try nodes.push(Node { key: key, text: text, object: object, end: index + 1 }) else |e| return Err(OOM);
+    }
+    if stack.len() != 0 || nodes.len() == 0 { return Err(VDF); }
+    return Ok(());
+}
+fn root(nodes: Slice[Node], pool: Vec[u8]) -> Span {
+    var i = 0usize;
+    var best = Span { begin: 0, size: nodes.len() };
+    while i < nodes.len() {
+        let n = nodes[i];
+        if n.object {
+            let key = n.key.read(pool);
+            let range = Span { begin: i + 1, size: n.end - i - 1 };
+            if slice_eq_ascii_ci(key, "win64") || (i == 0 && n.end == nodes.len()) { return range; }
+            if best.begin == 0 && !starts(key, "kvsign") {
+                var j = i + 1;
+                while j < n.end {
+                    if slice_eq_ascii_ci(nodes[j].key.read(pool), "version") { best = range; break; }
+                    j = nodes[j].end;
+                }
+            }
+        }
+        i = n.end;
+    }
+    return best;
+}
+fn number(s: Slice[u8]) -> Result[u64, u32] {
+    var n = 0u64;
+    let start = if s.len() > 0 && s[0] == 43 { 1usize } else { 0usize };
+    if start == s.len() { return Err(VDF); }
+    for i in start..s.len() {
+        if s[i] < 48 || s[i] > 57 { return Err(VDF); }
+        let d = (s[i] - 48) as u64;
+        if n > (u64.MAX - d) / 10 { return Err(VDF); }
+        n = n * 10 + d;
+    }
+    return Ok(n);
+}
+fn package(nodes: Slice[Node], pool: Vec[u8], i: usize) -> Result[Option[Entry], u32] {
+    let n = nodes[i];
+    var entry = Entry.new(PACKAGE);
+    entry.name = n.key;
+    var size = false;
+    var j = i + 1;
+    while j < n.end {
+        let field = nodes[j];
+        if !field.object {
+            let k = field.key.read(pool);
+            if slice_eq_ascii_ci(k, "file") { entry.data = field.text; }
+            if slice_eq_ascii_ci(k, "sha2") { entry.extra = field.text; }
+            if slice_eq_ascii_ci(k, "size") {
+                entry.value = try number(field.text.read(pool));
+                size = true;
+            }
+        }
+        j = field.end;
+    }
+    if size && entry.data.size != 0 && entry.extra.size != 0 { return Ok(Some(entry)); }
+    return Ok(None);
+}
+pub fn manifest(src: Slice[u8], inout a: Archive) -> Result[(), u32] can(Alloc) {
+    var nodes = Vec::[Node].new();
+    defer (move nodes).dispose();
+    try parse(src, inout a.pool, inout nodes);
+    let r = root(nodes.as_slice(), a.pool);
+    var i = r.begin;
+    var steam = false;
+    try a.push(Entry.new(VERSION));
+    while i < r.begin + r.size {
+        let n = nodes.at[i];
+        if !n.object {
+            if slice_eq_ascii_ci(n.key.read(a.pool), "version") { a.items.at[0].data = n.text; }
+        } else if let Some(item) = try package(nodes.as_slice(), a.pool, i) {
+            if slice_eq_ascii_ci(item.name.read(a.pool), "steam_win64") { steam = true; }
+            try a.push(item);
+        }
+        i = n.end;
+    }
+    if a.items.len() == 1 && a.items.at[0].data.size == 0 { return Err(VDF); }
+    if steam {
+        var count = 1usize;
+        for j in 1usize..a.items.len() {
+            let item = a.items.at[j];
+            if !ends(item.name.read(a.pool), "_steamchina") {
+                a.items.at[count] = item;
+                count += 1;
+            }
+        }
+        a.items.truncate(count);
+    }
+    return Ok(());
+}

@@ -1,0 +1,7 @@
+import resources.{ MemFile };
+import std.alloc.vec.{ Vec };
+
+// DL2001
+fn forge() -> MemFile {
+    return MemFile { data: Vec::[u8].new(), seals: 0, writers: 1 };
+}

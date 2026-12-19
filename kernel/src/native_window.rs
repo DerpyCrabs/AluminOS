@@ -1,22 +1,14 @@
-//! Shared SDL window ABI. A live device owner registers its implementation;
+//! Shared native window ABI. A live device owner registers its implementation;
 //! an absent provider reports unavailable, independently of CPU architecture.
+use aluminos_desktop::native_abi_ffi::*;
 use core::{ffi::{c_char,c_void},sync::atomic::{AtomicPtr,Ordering}};
 #[repr(C)] #[derive(Clone,Copy,Default)]
 pub struct Geometry {pub x:i32,pub y:i32,pub width:u32,pub height:u32}
-impl Geometry {
-    pub(crate) fn initial_output(self, outputs: impl Iterator<Item=Geometry>) -> Option<usize> {
-        let overlap = |a:i32, width:u32, b:i32, other:u32| {
-            let (a,b)=(i64::from(a),i64::from(b));
-            ((a+i64::from(width)).min(b+i64::from(other))-a.max(b)).max(0) as u64
-        };
-        let mut best=None;
-        for (index,screen) in outputs.enumerate() {
-            let area=overlap(self.x,self.width,screen.x,screen.width)
-                * overlap(self.y,self.height,screen.y,screen.height);
-            if best.is_none_or(|(_,previous)|area>previous) { best=Some((index,area)); }
-        }
-        best.map(|(index,_)|index)
-    }
+impl From<Geometry> for NsaRect {
+    fn from(g: Geometry) -> Self { Self { x:g.x, y:g.y, width:g.width, height:g.height } }
+}
+impl From<NsaRect> for Geometry {
+    fn from(r: NsaRect) -> Self { Self { x:r.x, y:r.y, width:r.width, height:r.height } }
 }
 pub(crate) struct WindowBounds {
     pub(crate) windowed: Geometry,
@@ -52,13 +44,16 @@ pub struct Provider {
 static PROVIDER:AtomicPtr<Provider>=AtomicPtr::new(core::ptr::null_mut());
 /// Register only after the owner is ready. Callbacks authenticate their caller.
 pub fn install(provider:&'static Provider)->bool {
+ if nsa_runtime().provider == 0 { return false; }
  PROVIDER.compare_exchange(core::ptr::null_mut(),core::ptr::from_ref(provider).cast_mut(),Ordering::Release,Ordering::Relaxed).is_ok()
 }
 /// Producers must have joined before removing their provider and retiring devices.
 pub fn uninstall(provider:&'static Provider)->bool {
+ if !nsa_can_detach(nsa_runtime().provider) { return false; }
  PROVIDER.compare_exchange(core::ptr::from_ref(provider).cast_mut(),core::ptr::null_mut(),Ordering::AcqRel,Ordering::Acquire).is_ok()
 }
 fn provider()->Option<&'static Provider>{
+ if nsa_runtime().stopping { return None; }
  // SAFETY: only immutable static providers can be installed; removal never frees them.
  unsafe{PROVIDER.load(Ordering::Acquire).as_ref()}
 }
@@ -88,15 +83,6 @@ dispatch!(aluminos_window_v1_vulkan_support,vulkan_support,(instance:*mut c_void
 #[cfg(test)]
 mod tests {
  use super::*;
- #[test]
- fn window_placement_uses_largest_intersection_and_stable_ties() {
-     let rect=|x|Geometry{x,y:0,width:100,height:80};
-     let screens=[rect(-100),rect(0),rect(100),rect(200)];
-     for (x,index) in [(-80,0),(50,1),(80,2),(195,3),(400,0)] {
-         assert_eq!(rect(x).initial_output(screens.into_iter()),Some(index));
-     }
-     assert_eq!(rect(0).initial_output(core::iter::empty()),None);
- }
  unsafe extern "C" fn output(index:u32,out:*mut Output)->i32 {
   if index!=2{return 0;}
   unsafe{out.write(Output{geometry:Geometry{x:10,y:20,width:800,height:600},refresh:60000})};1
@@ -140,6 +126,9 @@ mod tests {
    assert_eq!(aluminos_window_v1_surface_owner(42,core::ptr::null_mut()),-1000000000);
    assert_eq!(aluminos_window_v1_gpu_acquire(core::ptr::null_mut()),-3);
    assert_eq!(aluminos_anv_application_create(core::ptr::null(),core::ptr::null(),core::ptr::null_mut()),-3);
+   assert!(nsa_display(0, NsaOutput {bounds:NsaRect {width:800,height:600,..Default::default()},workspace:1,count:1,..Default::default()}));
+   let key=nsa_install(42,2,true);
+   assert_ne!(key,0);
    assert!(install(&DEVICE));assert!(!install(&DEVICE));
    assert_eq!(aluminos_window_v1_surface_owner(42,core::ptr::null_mut()),0);
    assert_eq!(aluminos_window_v1_gpu_acquire(core::ptr::null_mut()),0);
@@ -148,7 +137,11 @@ mod tests {
    assert_eq!(aluminos_window_v1_create(core::ptr::null(),&mut out.geometry),42);
    assert!(aluminos_window_v1_vulkan_proc(core::ptr::null_mut(),core::ptr::null()).is_some());
    assert_eq!(aluminos_window_v1_vulkan_surface(42,core::ptr::null_mut(),core::ptr::null(),&mut handle),0);assert_eq!(handle,73);
+   assert!(!uninstall(&DEVICE));
+   assert!(nsa_stop(key,false));
    assert!(uninstall(&DEVICE));assert!(!uninstall(&DEVICE));
+   assert!(nsa_uninstall(key,true,true));
+   assert!(nsa_teardown());
    assert_eq!(aluminos_window_v1_output(2,&mut out),0);
    assert_eq!(aluminos_window_v1_poll(core::ptr::null_mut()),-1);
    assert!(aluminos_window_v1_vulkan_proc(core::ptr::null_mut(),core::ptr::null()).is_none());

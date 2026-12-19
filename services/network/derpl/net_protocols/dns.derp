@@ -1,0 +1,266 @@
+import std.core.text.{ ascii_to_lower, slice_eq, slice_eq_ascii_ci };
+import wire.{ clear, put16, put64, unicast, word, write };
+import sha1.{ Hmac };
+
+struct Name { text: [u8; 253], size: usize }
+fn empty() -> Name
+ensures(result.size == 0usize) { return Name { text: [0u8; 253], size: 0 }; }
+fn same(a: Name, b: Name) -> bool { return slice_eq(a.text[..a.size], b.text[..b.size]); }
+
+fn valid(c: u8, inside: bool, extra: bool) -> bool
+ensures(c != 95u8 || result == extra)
+ensures(c != 45u8 || result == inside) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+    (inside && c == '-') || (extra && c == '_');
+}
+
+fn fits(pos: usize, n: usize, limit: usize) -> bool
+ensures(result == (pos <= limit && n <= limit - pos))
+ensures(!result || pos + n <= limit) {
+    return pos <= limit && n <= limit - pos;
+}
+
+// Return the end of the original encoding. The first pointer can refer to
+// any packet offset. Each subsequent pointer must fall in the unused prefix.
+fn hostname(p: Slice[u8], start: usize, end: usize, extra: bool, inout name: Name) -> usize
+ensures(result == 0usize || (result <= end && name.size > 0usize && name.size <= 253usize)) {
+    if end > p.len() { return 0; }
+    var pos = start;
+    var limit = end;
+    var prefix = p.len();
+    var next = 0usize;
+    name.size = 0;
+    while pos < limit
+    invariant(name.size <= 253usize && limit <= p.len() && prefix <= p.len() && (next == 0usize && limit == end || next > 0usize && next <= end)) {
+        let n = p[pos] as usize;
+        pos += 1;
+        if n == 0 {
+            if name.size == 0 { return 0; }
+            return if next == 0 { pos } else { next };
+        }
+        if n >= 192 {
+            if pos == limit { return 0; }
+            let target = ((n & 63) << 8) | p[pos] as usize;
+            if target >= prefix { return 0; }
+            if next == 0 { next = pos + 1; }
+            limit = prefix;
+            pos = target;
+            prefix = target;
+            continue;
+        }
+        if n > 63 || !fits(pos, n, limit) { return 0; }
+        if name.size != 0 {
+            if name.size >= 253 { return 0; }
+            name.text[name.size] = '.';
+            name.size += 1;
+        }
+        let base = name.size;
+        if !fits(base, n, 253) { return 0; }
+        for i in 0usize..n {
+            let c = p[pos + i];
+            if !valid(c, i != 0 && i + 1 != n, extra) { return 0; }
+            name.text[base + i] = ascii_to_lower(c);
+        }
+        name.size = base + n;
+        pos += n;
+    }
+    return 0;
+}
+
+@repr(C)
+pub struct NpRecord {
+    pub kind: u16 = 0u16, pub ttl: u32 = 0u32, pub data: usize = 0usize, pub end: usize = 0usize,
+}
+
+fn record(p: Slice[u8], start: usize, inout owner: Name) -> NpRecord
+ensures(result.end == 0usize || (result.data <= result.end && result.end <= p.len() && (result.kind != 1u16 || result.end - result.data == 4usize))) {
+    let bad = NpRecord { ..default };
+    let pos = hostname(p, start, p.len(), true, inout owner);
+    if pos == 0 || !fits(pos, 10, p.len()) || word(p, pos + 2) != 1 { return bad; }
+    let kind = word(p, pos);
+    let ttl = (word(p, pos + 4) << 16) | word(p, pos + 6);
+    let n = word(p, pos + 8);
+    let data = pos + 10;
+    if !fits(data, n, p.len()) || (kind == 1 && n != 4) { return bad; }
+    return NpRecord { kind: kind as u16, ttl: ttl as u32, data: data, end: data + n };
+}
+
+// The IPv4 resolver treats AAAA as opaque. Validate its width when requested
+// directly, and expose the wire bytes and TTL without copying address data.
+pub fn read_record(p: Slice[u8], start: usize) -> NpRecord {
+    var name = empty();
+    let r = record(p, start, inout name);
+    if r.kind == 28 && r.end - r.data != 16 { return NpRecord { ..default }; }
+    if r.kind == 5 && hostname(p, r.data, r.end, true, inout name) == 0 { return NpRecord { ..default }; }
+    return r;
+}
+
+@repr(C)
+pub struct NpAnswer { pub status: u32, pub aliases: usize = 0usize, pub addresses: usize = 0usize }
+
+fn contains(bytes: Slice[u8], n: usize, address: Slice[u8]) -> bool
+requires(n <= 256usize && bytes.len() >= n * 4usize) {
+    for i in 0usize..n {
+        if slice_eq(bytes[i * 4..i * 4 + 4], address) { return true; }
+    }
+    return false;
+}
+
+fn visited(bytes: Slice[u8], n: usize, name: Name) -> bool {
+    var pos = 0usize;
+    for i in 0usize..n {
+        let end = pos + 1 + bytes[pos] as usize;
+        if slice_eq(bytes[pos + 1..end], name.text[..name.size]) { return true; }
+        pos = end;
+    }
+    return false;
+}
+
+pub fn answer(p: Slice[u8], transaction: u16, host: Slice[u8], aliases: MutSlice[u8], addresses: MutSlice[u8]) -> NpAnswer
+ensures(result.status <= 3u32 && (result.status != 1u32 || (result.aliases <= 16usize && result.addresses > 0usize && result.addresses <= 256usize))) {
+    let pending = NpAnswer { status: 0, ..default };
+    let bad = NpAnswer { status: 2, ..default };
+    let full = NpAnswer { status: 3, ..default };
+    if p.len() < 12 { return bad; }
+    if word(p, 0) != transaction as usize || (p[2] & 0xf8) != 0x80 || word(p, 4) != 1 { return pending; }
+    var original = empty();
+    let q = hostname(p, 12, p.len(), false, inout original);
+    if q == 0 || !fits(q, 4, p.len()) || word(p, q + 2) != 1 { return bad; }
+    var size = host.len();
+    while size > 0 && host[size - 1] == '.'
+    invariant(size <= host.len())
+    decreases(size) { size -= 1; }
+    if word(p, q) != 1 || !slice_eq_ascii_ci(original.text[..original.size], host[..size]) { return pending; }
+    if (p[2] & 2) != 0 || (p[3] & 15) != 0 { return bad; }
+
+    let count = word(p, 6);
+    var current = original;
+    var used = 0usize;
+    // Scan all answers at each hop. A terminal A may precede its CNAME.
+    for depth in 0usize..17usize {
+        var total = 0usize;
+        var alias = empty();
+        var owner = empty();
+        var pos = q + 4;
+        var remaining = count;
+        while remaining != 0
+        invariant(total <= 256usize && total * 4usize <= addresses.len() && alias.size <= 253usize)
+        decreases(remaining) {
+            remaining -= 1;
+            let r = record(p, pos, inout owner);
+            if r.end == 0 { return bad; }
+            pos = r.end;
+            if !same(owner, current) { continue; }
+            if r.kind == 5 {
+                var target = empty();
+                if hostname(p, r.data, r.end, true, inout target) == 0 || (alias.size != 0 && !same(alias, target)) { return bad; }
+                alias = target;
+            } else if r.kind == 1 && unicast(p[r.data]) && !contains(addresses[..], total, p[r.data..r.end]) {
+                if total == 256 { return bad; }
+                if !fits(total * 4, 4, addresses.len()) { return full; }
+                write(addresses, total * 4, p[r.data..r.end]);
+                total += 1;
+            }
+        }
+        if alias.size == 0 {
+            if total == 0 { return bad; }
+            return NpAnswer { status: 1, aliases: depth, addresses: total };
+        }
+        if total != 0 || depth == 16 || same(original, alias) || visited(aliases[..], depth, alias) { return bad; }
+        if !fits(used, alias.size + 1, aliases.len()) { return full; }
+        aliases[used] = alias.size as u8;
+        write(aliases, used + 1, alias.text[..alias.size]);
+        used += 1 + alias.size;
+        current = alias;
+    }
+    return bad;
+}
+
+@repr(C)
+pub struct NpQuestion {
+    pub transaction: u16 = 0u16, pub local: u16 = 0u16, pub length: usize = 0usize,
+}
+
+fn local_number(start: usize, i: usize) -> u16
+requires(start <= 65535usize && i < 64511usize)
+ensures(result >= 1025u16) {
+    return (1025usize + (start + i) % 64511) as u16;
+}
+
+pub fn question(seed: u64, id: u64, host: Slice[u8], bound: Slice[u16], out: MutSlice[u8]) -> NpQuestion
+ensures(result.length == 0usize || (result.local >= 1025u16 && result.length <= out.len() && result.length <= 271usize)) {
+    let bad = NpQuestion { ..default };
+    var n = host.len();
+    if n > 0 && host[n - 1] == '.' { n -= 1; }
+    if n == 0 || n > 253 || out.len() < n + 18 { return bad; }
+    clear(out[..12]);
+    out[2] = 1;
+    out[5] = 1;
+    var start = 0usize;
+    for i in 0usize..(n + 1)
+    invariant(start <= i) {
+        if i == n || host[i] == '.' {
+            if i == start || i - start > 63 { return bad; }
+            out[12 + start] = (i - start) as u8;
+            start = i + 1;
+        } else {
+            if !valid(host[i], i != start && i + 1 < n && host[i + 1] != '.', false) { return bad; }
+            out[13 + i] = host[i];
+        }
+    }
+    out[13 + n] = 0;
+    put16(out, n + 14, 1);
+    put16(out, n + 16, 1);
+    let hash = identity(seed, id);
+    write(out, 0, hash[..2]);
+    for i in 0usize..64511usize {
+        let local = local_number(word(hash[..], 2), i);
+        var busy = false;
+        for j in 0usize..bound.len() {
+            if bound[j] == local { busy = true; break; }
+        }
+        if !busy { return NpQuestion { transaction: word(hash[..], 0) as u16, local: local, length: n + 18 }; }
+    }
+    return bad;
+}
+
+fn identity(seed: u64, id: u64) -> [u8; 20] {
+    var bytes = [0u8; 8];
+    for i in 0usize..8usize { bytes[i] = ((seed >> ((8 * i) as u64)) & 255) as u8; }
+    var mac = Hmac.new(bytes[..]);
+    mac.update("AluminOS DNS query");
+    put64(bytes.as_mut_slice(), 0, id);
+    return mac.sign(bytes[..]);
+}
+
+@repr(C)
+pub struct NpRetry {
+    pub deadline: u64, pub interval: u64 = 1000u64, pub at: u64 = 0u64,
+    pub wake: u64, pub resend: bool = false,
+}
+
+pub fn start(now: u64) -> NpRetry
+ensures(result.interval == 1000u64 && result.wake == result.deadline && !result.resend) {
+    let end = now +% 10000u64;
+    return NpRetry { deadline: end, wake: end, ..default };
+}
+
+// No timer runs until the interface consumes the queued datagram. Commit
+// backoff only on confirmed enqueue. The absolute deadline never moves.
+pub fn retry(timer: NpRetry, now: u64, empty_queue: bool, sent: bool) -> NpRetry
+ensures(result.deadline == timer.deadline && result.wake <= timer.deadline)
+ensures(!result.resend || (now < timer.deadline && empty_queue && !sent && now >= timer.at && timer.at != 0u64)) {
+    var t = timer;
+    t.resend = false;
+    if now < t.deadline {
+        if sent && timer.resend {
+            t.interval = t.interval *% 2;
+            t.at = 0;
+        } else if empty_queue && !sent {
+            if t.at == 0 { t.at = saturating_add(now, t.interval); }
+            else if now >= t.at { t.resend = true; }
+        }
+    }
+    t.wake = if t.at == 0 || t.at > t.deadline { t.deadline } else { t.at };
+    return t;
+}

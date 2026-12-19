@@ -1,0 +1,234 @@
+import std.linux.thread.{ ThreadGroup };
+import c_abi.{
+    DW_DESKTOP, DW_REQUESTED, DW_EXCLUSIVE, DW_RESTORING, Frame,
+    dw_scanout, dw_claim, dw_resolve, dw_release, dw_queue_resume, dw_resume_pending, dw_restored,
+    dw_register, dw_unregister, dw_client, dw_visible, dw_parent, dw_shell, dw_focus, dw_grab, dw_relative,
+    dw_defer_grab, dw_take_grab, dw_buttons, dw_lose_input, dw_input_time, dw_input, dw_epoch, dw_pending_input,
+    dw_drained, dw_request_close, dw_take_close, dw_pending, dw_submit, dw_retry, dw_commit, dw_match, dw_finish,
+    dw_next, dw_chain_open, dw_publish, dw_retire, dw_reject, dw_status, dw_presented, dw_sdl_start,
+    dw_sdl_installed, dw_application, dw_sdl_stop, dw_sdl_stopped, dw_stopping, dw_shutdown, dw_can_retire,
+};
+
+static GRANTED: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn grant(own generation: u64) can(LockLevel <= 2) {
+    if dw_resolve(generation, true) { let _ = GRANTED.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@max_stack(4096)
+fn scanout() can(LockLevel <= 2, Panic, Alloc, Block) {
+    assert_eq(dw_scanout().phase, DW_DESKTOP);
+    let canceled = dw_claim();
+    assert_eq(canceled.phase, DW_REQUESTED);
+    assert_eq(dw_claim().generation, canceled.generation);
+    assert(!dw_release());
+    assert_eq(dw_scanout().phase, DW_DESKTOP);
+    let timeout = dw_claim();
+    assert(dw_resolve(timeout.generation, false));
+    let claim = dw_claim();
+    assert(claim.generation > timeout.generation);
+    assert(!dw_resolve(canceled.generation, true));
+    assert(!dw_resolve(timeout.generation, false));
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        match group.start::[u64](claim.generation, grant) {
+            Ok(_) => {},
+            Err(_) => panic("scanout worker"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(GRANTED.load(Ordering.Acquire), 1u32);
+    assert_eq(dw_claim().phase, DW_EXCLUSIVE);
+    assert(!dw_resolve(claim.generation, false));
+    assert(dw_release());
+    assert(!dw_release());
+    assert_eq(dw_claim().phase, DW_RESTORING);
+    assert(!dw_resume_pending(true));
+    dw_queue_resume();
+    assert(dw_resume_pending(false));
+    assert(dw_resume_pending(true));
+    assert(!dw_resume_pending(true));
+    assert_eq(dw_scanout().phase, DW_RESTORING);
+    dw_restored();
+    assert_eq(dw_scanout().phase, DW_DESKTOP);
+}
+
+@max_stack(4096)
+fn input() can(LockLevel <= 2, Panic) {
+    assert(!dw_register(0u64));
+    assert(dw_register(1u64));
+    assert(!dw_register(1u64));
+    assert(dw_register(2u64));
+    dw_parent(2u64, 1u64);
+    let top = dw_next(0usize, false);
+    assert_eq(top.id, 1u64);
+    assert_eq(dw_next(top.next, false).parent, 1u64);
+    assert_eq(dw_focus(1u64), 1u64);
+    dw_shell(true);
+    assert_eq(dw_focus(1u64), 0u64);
+    dw_shell(false);
+    assert_eq(dw_focus(9u64), 0u64);
+    dw_defer_grab(1u64, true);
+    assert(dw_visible(1u64, false));
+    assert(!dw_take_grab(1u64));
+    assert(!dw_visible(1u64, false));
+    dw_defer_grab(1u64, true);
+    assert(!dw_take_grab(1u64));
+    assert(dw_visible(1u64, true));
+    dw_defer_grab(1u64, true);
+    assert(dw_take_grab(1u64));
+    assert(!dw_take_grab(1u64));
+    dw_grab(true);
+    assert(dw_relative());
+    dw_grab(false);
+    dw_buttons(1u64, 6u32);
+    dw_input_time(1u64, 30u64);
+    dw_input_time(1u64, 40u64);
+    assert_eq(dw_client(1u64).input_ns, 30u64);
+    dw_lose_input(1u64);
+    assert_eq(dw_client(1u64).buttons, 0u32);
+    assert_eq(dw_client(1u64).input_ns, 0u64);
+    dw_input();
+    let before = dw_epoch();
+    dw_request_close(1u64);
+    dw_request_close(1u64);
+    dw_drained(before);
+    assert(dw_pending_input());
+    assert(!dw_take_close(2u64));
+    assert(dw_take_close(1u64));
+    assert(!dw_take_close(1u64));
+    dw_drained(dw_epoch());
+    assert(!dw_pending_input());
+}
+
+@max_stack(4096)
+fn software() can(LockLevel <= 2, Panic) {
+    let frame = Frame { sequence: 10u64, due: 4u64, input_ns: 2u64, right: 12u32, ..default };
+    assert(!dw_submit(1u64, frame));
+    dw_pending(1u64, true, 0usize, 0u64);
+    assert(dw_submit(1u64, frame));
+    assert_eq(dw_retry(1u64, 0usize, 0u64).right, 12u32);
+    assert_eq(dw_match(0usize, 0u64).id, 0u64);
+    assert_eq(dw_commit(1u64, 1usize, 0u64), 0u64);
+    dw_presented(0usize, 10u64);
+    assert_eq(dw_commit(1u64, 0usize, 0u64), 10u64);
+    assert_eq(dw_commit(1u64, 0usize, 10u64), 0u64);
+    assert_eq(dw_retry(1u64, 0usize, 0u64).sequence, 0u64);
+    dw_presented(0usize, 11u64);
+    assert_eq(dw_next(0usize, true).ready, 0u64);
+    dw_presented(0usize, 10u64);
+    assert_eq(dw_next(0usize, true).ready, 10u64);
+    assert(!dw_finish(1u64, 9u64));
+    assert_eq(dw_match(0usize, 10u64).id, 1u64);
+    assert(dw_finish(1u64, 10u64));
+    assert(!dw_finish(1u64, 10u64));
+    assert_eq(dw_match(0usize, 10u64).id, 0u64);
+}
+
+@max_stack(4096)
+fn gpu() can(LockLevel <= 2, Panic) {
+    let chain = dw_chain_open();
+    let other = dw_chain_open();
+    assert(chain > 0usize && other > chain);
+    assert(dw_status(chain, 1u64) < 0i32);
+    assert_eq(dw_publish(0u64, chain), 0u64);
+    assert_eq(dw_publish(1u64, chain), 1u64);
+    assert_eq(dw_publish(2u64, other), 2u64);
+    dw_pending(1u64, true, chain, 7u64);
+    assert(dw_submit(1u64, Frame { sequence: 11u64, ..default }));
+    assert_eq(dw_retry(1u64, other, 7u64).sequence, 0u64);
+    assert_eq(dw_retry(1u64, chain, 7u64).sequence, 11u64);
+    assert_eq(dw_commit(1u64, chain, 7u64), 7u64);
+    dw_pending(1u64, true, chain, 8u64);
+    assert(!dw_submit(1u64, Frame { sequence: 12u64, ..default }));
+    dw_presented(other, 7u64);
+    assert_eq(dw_match(other, 7u64).id, 0u64);
+    assert_eq(dw_status(chain, 7u64), 1i32);
+    dw_presented(chain, 7u64);
+    dw_presented(chain, 3u64);
+    assert_eq(dw_status(chain, 7u64), 0i32);
+    assert_eq(dw_status(chain, 8u64), 1i32);
+    assert_eq(dw_next(0usize, true).ready, 11u64);
+    assert(!dw_next(0usize, true).retired);
+    assert(dw_finish(1u64, 11u64));
+    assert(dw_client(1u64).pending);
+    dw_reject(chain);
+    dw_presented(chain, 8u64);
+    assert(dw_status(chain, 7u64) < 0i32);
+    assert(dw_next(0usize, true).retired);
+    dw_pending(1u64, false, 0usize, 0u64);
+    dw_retire(chain);
+    dw_presented(chain, 9u64);
+    assert(dw_status(chain, 9u64) < 0i32);
+    assert_eq(dw_status(other, 7u64), 0i32);
+    dw_retire(other);
+    dw_pending(2u64, true, 0usize, 0u64);
+    assert(dw_submit(2u64, Frame { sequence: 12u64, ..default }));
+    assert_eq(dw_commit(2u64, 0usize, 0u64), 12u64);
+    dw_request_close(2u64);
+    assert(dw_unregister(2u64));
+    assert(!dw_unregister(2u64));
+    assert(!dw_take_close(2u64));
+    assert_eq(dw_match(0usize, 12u64).id, 0u64);
+    assert(dw_unregister(1u64));
+}
+
+@max_stack(4096)
+fn providers() can(LockLevel <= 2, Panic) {
+    assert_eq(dw_sdl_start(1u64, 5u32, false), 0u8);
+    assert_eq(dw_sdl_start(1u64, 5u32, true), 1u8);
+    assert_eq(dw_sdl_start(2u64, 5u32, false), 0u8);
+    assert_eq(dw_application(), 0u64);
+    dw_sdl_installed(261u64);
+    assert_eq(dw_sdl_start(1u64, 5u32, false), 0u8);
+    assert_eq(dw_sdl_start(2u64, 3u32, false), 0u8);
+    for i in 2u64..129u64 { assert_eq(dw_sdl_start(i, 5u32, false), 2u8); }
+    assert_eq(dw_sdl_start(129u64, 5u32, false), 0u8);
+    for i in 0u64..127u64 {
+        let stop = dw_sdl_stop();
+        assert(!stop.last);
+        assert_eq(stop.ticket, 128u64 - i);
+    }
+    let last = dw_sdl_stop();
+    assert(last.last && last.ticket == 1u64);
+    assert_eq(dw_sdl_start(130u64, 3u32, true), 0u8);
+    dw_sdl_stopped();
+    assert_eq(dw_sdl_stop().ticket, 0u64);
+    assert_eq(dw_sdl_start(131u64, 3u32, true), 1u8);
+    dw_sdl_installed(3u64);
+    assert_eq(dw_sdl_start(132u64, 5u32, true), 0u8);
+}
+
+@test
+@max_stack(4096)
+fn boot_to_shutdown() can(LockLevel <= 2, Panic, Alloc, Block) {
+    scanout();
+    input();
+    software();
+    gpu();
+    assert(!dw_can_retire(true, true, false));
+    providers();
+    for i in 3u64..131u64 { assert(dw_register(i)); }
+    assert(!dw_register(131u64));
+    let claim = dw_claim();
+    dw_shutdown();
+    dw_shutdown();
+    assert(dw_stopping());
+    assert(!dw_resolve(claim.generation, true));
+    assert_eq(dw_claim().phase, DW_DESKTOP);
+    assert_eq(dw_publish(3u64, dw_chain_open()), 0u64);
+    assert_eq(dw_focus(3u64), 0u64);
+    assert(!dw_register(132u64));
+    for i in 3u64..130u64 { assert(dw_unregister(i)); }
+    assert(!dw_can_retire(true, true, false));
+    assert(dw_sdl_stop().last);
+    dw_sdl_stopped();
+    assert(!dw_can_retire(true, true, false));
+    assert(dw_unregister(130u64));
+    assert_eq(dw_sdl_start(133u64, 5u32, true), 0u8);
+    assert(!dw_can_retire(false, true, false));
+    assert(!dw_can_retire(true, false, false));
+    assert(!dw_can_retire(true, true, true));
+    assert(dw_can_retire(true, true, false));
+}

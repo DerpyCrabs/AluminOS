@@ -26,7 +26,6 @@ for lock in ('artifacts.lock', 'native-artifacts.lock'):
 # remain in the symbol inventory. Do not build unrelated runtime components.
 trees = {
     'mlibc': 'mlibc.tar.gz',
-    'simdutf': 'simdutf.tar.gz', 'fastfloat': 'fastfloat.tar.gz',
     'llvm/cmake': 'cmake-19.1.1.src.tar.xz',
     'llvm/runtimes': 'runtimes-19.1.1.src.tar.xz',
     'llvm/libcxx': 'libcxx-19.1.1.src.tar.xz',
@@ -61,7 +60,7 @@ for name, archive in trees.items():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(Path(tmp) / top), dest)
     print(f'{archive}: SHA256 verified; tree {dest}', flush=True)
-for name, filename in [('mlibc','mlibc.patch'), ('simdutf','simdutf.patch'),
+for name, filename in [('mlibc','mlibc.patch'),
                        ('llvm/libcxx','libcxx-aluminos-locale.patch')]:
     patch = port / 'patches' / filename
     cmd = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(patch)]

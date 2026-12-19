@@ -1,0 +1,126 @@
+import common.{ HvResult, fail, ok, EMPTY };
+
+struct Registers {
+    dll: u8 = 0u8, dlm: u8 = 0u8, ier: u8 = 0u8, lcr: u8 = 0u8, mcr: u8 = 0u8, scr: u8 = 0u8,
+    fcr: u8 = 0u8, overrun: bool = false, thre: bool = false, delta: u8 = 0u8,
+    head: usize = 0usize, count: usize = 0usize, first: usize = 0usize, used: usize = 0usize,
+}
+pub linear struct Uart { r: Registers, rx: [u8; 16], tx: [u8; 4096] }
+
+pub fn create() -> Uart
+ensures(result.r.count == 0usize && result.r.used == 0usize && result.r.ier == 0u8) {
+    return Uart { r: Registers { ..default }, rx: [0u8; 16], tx: [0u8; 4096] };
+}
+
+pub fn destroy(own u: Uart) {
+    let Uart { r: _, rx: _, tx: _ } = move u;
+}
+
+pub fn space(u: Uart) -> usize
+ensures(result <= 16usize && ((u.r.fcr & 1u8) != 0u8 || result <= 1usize)) {
+    let cap = if (u.r.fcr & 1u8) != 0u8 { 16usize } else { 1usize };
+    if u.r.count >= cap { return 0usize; }
+    return cap - u.r.count;
+}
+
+pub fn push(inout u: Uart, b: u8) -> bool
+ensures((result && u.r.count > 0usize && u.r.count <= 16usize) || (!result && u.r.overrun)) {
+    if space(u) == 0usize || u.r.count >= 16usize { u.r.overrun = true; return false; }
+    u.rx[(u.r.head +% u.r.count) & 15usize] = b;
+    u.r.count += 1usize;
+    return true;
+}
+
+pub fn pop(inout u: Uart) -> HvResult
+ensures(result.status == EMPTY || result.value <= 255u64) {
+    if u.r.used == 0usize { return fail(EMPTY); }
+    let b = u.tx[u.r.first & 4095usize];
+    u.r.first = (u.r.first +% 1usize) & 4095usize;
+    u.r.used -= 1usize;
+    return ok(b as u64);
+}
+
+fn modem(m: u8) -> u8
+ensures((result & 15u8) == 0u8) {
+    if (m & 16u8) == 0u8 { return 0xb0u8; }
+    return ((m & 2u8) << 3u8) | ((m & 1u8) << 5u8) | ((m & 12u8) << 4u8);
+}
+
+pub fn irq(u: Uart) -> u8
+ensures(((u.r.ier & 4u8) != 0u8 && u.r.overrun) == (result == 6u8)) {
+    let r = u.r;
+    if (r.ier & 4u8) != 0u8 && r.overrun { return 6u8; }
+    if (r.ier & 1u8) != 0u8 && r.count != 0usize {
+        let levels = [1usize, 4usize, 8usize, 14usize];
+        if r.count >= levels[(r.fcr >> 6u8) as usize] { return 4u8; }
+        return 12u8;
+    }
+    if (r.ier & 2u8) != 0u8 && r.thre { return 2u8; }
+    if (r.ier & 8u8) != 0u8 && r.delta != 0u8 { return 0u8; }
+    return 1u8;
+}
+
+pub fn read(inout u: Uart, addr: u8) -> u8
+ensures((addr != 5u8 || !u.r.overrun) && (addr != 6u8 || u.r.delta == 0u8)) {
+    let r = u.r;
+    if (r.lcr & 128u8) != 0u8 {
+        if addr == 0u8 { return r.dll; }
+        if addr == 1u8 { return r.dlm; }
+    }
+    if addr == 0u8 {
+        if r.count == 0usize { return 0u8; }
+        u.r.head = (r.head +% 1usize) & 15usize;
+        u.r.count = r.count - 1usize;
+        return u.rx[r.head & 15usize];
+    }
+    if addr == 1u8 { return r.ier; }
+    if addr == 2u8 {
+        let cause = irq(u);
+        if cause == 2u8 { u.r.thre = false; }
+        return cause | (if (r.fcr & 1u8) != 0u8 { 192u8 } else { 0u8 });
+    }
+    if addr == 3u8 { return r.lcr; }
+    if addr == 4u8 { return r.mcr; }
+    if addr == 5u8 {
+        u.r.overrun = false;
+        return 96u8 | (if r.count > 0usize { 1u8 } else { 0u8 }) | (if r.overrun { 2u8 } else { 0u8 });
+    }
+    if addr == 6u8 { u.r.delta = 0u8; return modem(r.mcr) | r.delta; }
+    if addr == 7u8 { return r.scr; }
+    return 255u8;
+}
+
+pub fn write(inout u: Uart, addr: u8, b: u8)
+ensures((addr != 4u8 || u.r.mcr <= 31u8) && (addr != 2u8 || (u.r.fcr & 62u8) == 0u8)) {
+    if (u.r.lcr & 128u8) != 0u8 {
+        if addr == 0u8 { u.r.dll = b; return; }
+        if addr == 1u8 { u.r.dlm = b; return; }
+    }
+    if addr == 0u8 {
+        if (u.r.mcr & 16u8) != 0u8 {
+            if !push(inout u, b) { u.r.overrun = true; }
+        } else {
+            if u.r.used >= 4096usize {
+                u.r.first = (u.r.first +% 1usize) & 4095usize;
+                u.r.used = 4095usize;
+            }
+            u.tx[(u.r.first +% u.r.used) & 4095usize] = b;
+            u.r.used += 1usize;
+        }
+        u.r.thre = true;
+    } else if addr == 1u8 {
+        if (b & 2u8) != 0u8 && (u.r.ier & 2u8) == 0u8 { u.r.thre = true; }
+        u.r.ier = b & 15u8;
+    } else if addr == 2u8 {
+        if ((b ^ u.r.fcr) & 1u8) != 0u8 || (b & 2u8) != 0u8 {
+            u.r.count = 0usize; u.r.overrun = false;
+        }
+        u.r.fcr = b & 193u8;
+    } else if addr == 3u8 { u.r.lcr = b; }
+    else if addr == 4u8 {
+        let before = modem(u.r.mcr);
+        u.r.mcr = b & 31u8;
+        let after = modem(u.r.mcr);
+        u.r.delta |= (((before ^ after) & 176u8) | (before & ~after & 64u8)) >> 4u8;
+    } else if addr == 7u8 { u.r.scr = b; }
+}

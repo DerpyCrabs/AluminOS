@@ -1,0 +1,7 @@
+import lib.{ ChunkedVec };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own owner: ChunkedVec[u64]) -> (ChunkedVec[u64], ChunkedVec[u64]) {
+    return (move owner, move owner);
+}

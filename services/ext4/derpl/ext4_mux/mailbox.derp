@@ -1,0 +1,268 @@
+import common.{ OK, STATE, RESOURCES, BUSY, READY, COOPERATIVE };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.core.sync.{ SpinMutex };
+
+@export("C")
+pub const MAX_REQUESTS: usize = 32;
+@export("C")
+pub const MAX_PAYLOAD_BYTES: usize = 268435456;
+static NEXT: SpinMutex[usize] = SpinMutex::[usize].new(1usize);
+@repr(C)
+pub struct Key { pub owner: u64 = 0, pub sequence: u64 = 0 }
+impl Key {
+    fn same(self, other: Key) -> bool { return self.owner == other.owner && self.sequence == other.sequence; }
+    fn valid(self) -> bool { return self.owner != 0 && self.sequence != 0; }
+}
+@repr(C)
+pub struct Message {
+    pub ticket: Key, pub payload: usize = 0, pub meta: usize = 0, pub error: u32 = 0
+}
+pub fn blank() -> Message { return Message { ticket: Key { ..default }, ..default }; }
+@repr(C)
+pub struct MailState {
+    pub outstanding: usize = 0, pub reserved: usize = 0, pub queued: bool = false, pub temporary: bool = false
+}
+const QUEUED: u32 = 1;
+const DISPATCHED: u32 = 2;
+const FINISHED: u32 = 3;
+struct Slot { msg: Message, charge: usize = 0, state: u32 = 0 }
+struct Mailbox { identity: u64, next: u64 = 1, reserved: usize = 0, slots: *mut Slot }
+struct Gate { lock: SpinMutex[usize], slots: *mut Slot, data: *mut Mailbox }
+// A ticket owns a specific transition while the gate is held. The caller
+// receives a copyable key for compare-and-park, never a reference to a slot.
+pub linear struct Ticket { slot: *mut Slot }
+impl Ticket {
+    fn transition(own self, phase: u32, msg: Message) -> Message {
+        let Ticket { slot } = move self;
+        trust(RawPtr) { (*slot).state = phase; (*slot).msg = msg; }
+        return msg;
+    }
+    fn take(own self, boxptr: *mut Mailbox) -> Message {
+        let Ticket { slot } = move self;
+        trust(RawPtr) {
+            let msg = (*slot).msg;
+            (*boxptr).reserved -= (*slot).charge;
+            *slot = Slot { msg: blank(), ..default };
+            return msg;
+        }
+    }
+}
+@export("C")
+pub fn e4m_mail_new() -> *mut u8 can(Alloc, LockLevel <= 1) {
+    let identity = NEXT.with::[usize](|inout n| {
+            if n == usize.MAX { return 0usize; }
+            let id = n; n += 1; return id;
+        });
+    if identity == 0 { return null_mut::[u8](); }
+    let g = alloc_typed::[Gate](1);
+    if g as usize == 0 { return null_mut::[u8](); }
+    let p = alloc_typed::[Mailbox](1);
+    if p as usize == 0 { free_typed::[Gate](g); return null_mut::[u8](); }
+    let slots = alloc_typed::[Slot](MAX_REQUESTS);
+    if slots as usize == 0 { free_typed::[Mailbox](p); free_typed::[Gate](g); return null_mut::[u8](); }
+    trust(RawPtr) {
+        for i in 0usize..MAX_REQUESTS { *ptr_add(slots, i) = Slot { msg: blank(), ..default }; }
+        * p = Mailbox { identity: identity as u64, slots: slots, ..default };
+        *g = Gate { lock: SpinMutex::[usize].new(p as usize), slots: slots, data: p };
+    }
+    return g as *mut u8;
+}
+// Exclusive shutdown refuses to discard a request or published reply.
+@export("C")
+pub fn e4m_mail_destroy(h: *mut u8) -> bool can(Alloc) {
+    if h as usize == 0 { return false; }
+    trust(RawPtr) {
+        let g = h as *mut Gate;
+        for i in 0usize..MAX_REQUESTS { if (*ptr_add((*g).slots, i)).state != 0 { return false; } }
+        free_typed::[Slot]((*g).slots); free_typed::[Mailbox]((*g).data); free_typed::[Gate](g);
+    }
+    return true;
+}
+@export("C")
+pub fn e4m_mail_state(h: *mut u8, charge: usize) -> MailState can(LockLevel <= 1) {
+    if h as usize == 0 { return MailState { ..default }; }
+    return trust(RawPtr) { (*(h as *mut Gate)).lock.with::[MailState](|inout addr| {
+                trust(RawPtr) {
+                    let p = addr as *mut Mailbox;
+                    var s = MailState { reserved: (*p).reserved, ..default };
+                    for i in 0usize..MAX_REQUESTS {
+                        let phase = (*ptr_add((*p).slots, i)).state;
+                        if phase != 0 { s.outstanding += 1; }
+                        if phase == QUEUED { s.queued = true; }
+                    }
+                    s.temporary = (*p).next != 0 && charge <= MAX_PAYLOAD_BYTES && s.outstanding != 0 && (charge > MAX_PAYLOAD_BYTES - s.reserved || s.outstanding == MAX_REQUESTS);
+                    return s;
+                }
+            }) };
+}
+@export("C")
+pub const SUBMIT: u32 = 1;
+@export("C")
+pub const DISPATCH: u32 = 2;
+@export("C")
+pub const PUBLISH: u32 = 3;
+@export("C")
+pub const FAIL_NEXT: u32 = 4;
+@export("C")
+pub const PROBE: u32 = 5;
+@export("C")
+pub const TAKE: u32 = 6;
+@repr(C)
+pub struct Transfer { pub status: u32 = 0, pub present: bool = false, pub msg: Message }
+fn found(msg: Message) -> Transfer { return Transfer { present: true, msg: msg, ..default }; }
+fn absent() -> Transfer { return Transfer { msg: blank(), ..default }; }
+fn reject(code: u32, msg: Message) -> Transfer { return Transfer { status: code, msg: msg, ..default }; }
+fn transfer(p: *mut Mailbox, op: u32, msg: Message, charge: usize) -> Transfer {
+    trust(RawPtr) {
+        var oldest = null_mut::[Slot]();
+        for i in 0usize..MAX_REQUESTS {
+            let s = ptr_add((*p).slots, i);
+            let phase = (*s).state;
+            if op == SUBMIT && phase == 0 {
+                if (*p).next == 0 || charge > MAX_PAYLOAD_BYTES - (*p).reserved { return reject(RESOURCES, msg); }
+                let key = Key { owner: (*p).identity, sequence: (*p).next };
+                (*p).next = (*p).next +% 1;
+                (*p).reserved += charge; (*s).charge = charge;
+                let ticket = Ticket { slot: s };
+                let _ = (move ticket).transition(QUEUED, Message { ticket: key, payload: msg.payload, ..default });
+                return found(Message { ticket: key, ..default });
+            }
+            if phase == 0 { continue; }
+            if op == DISPATCH && phase == QUEUED {
+                if oldest as usize == 0 || (*s).msg.ticket.sequence < (*oldest).msg.ticket.sequence { oldest = s; }
+            }
+            let key = (*s).msg.ticket;
+            if op == FAIL_NEXT && phase != FINISHED {
+                let dropped = if phase == QUEUED { (*s).msg.payload } else { 0usize };
+                let ticket = Ticket { slot: s };
+                let _ = (move ticket).transition(FINISHED, Message { ticket: key, error: msg.error, ..default });
+                return found(Message { ticket: key, payload: dropped, ..default });
+            }
+            if !key.same(msg.ticket) { continue; }
+            if op == PUBLISH && phase == DISPATCHED {
+                let ticket = Ticket { slot: s };
+                let _ = (move ticket).transition(FINISHED, msg);
+                return found(Message { ticket: key, ..default });
+            }
+            if op == TAKE || op == PROBE {
+                if phase != FINISHED { return absent(); }
+                if op == PROBE { return found(Message { ticket: key, ..default }); }
+                let ticket = Ticket { slot: s };
+                return found((move ticket).take(p));
+            }
+        }
+        if op == SUBMIT { return reject(RESOURCES, msg); }
+        if op == DISPATCH || op == FAIL_NEXT {
+            if oldest as usize == 0 { return absent(); }
+            let request = (*oldest).msg;
+            let ticket = Ticket { slot: oldest };
+            let _ = (move ticket).transition(DISPATCHED, Message { ticket: request.ticket, ..default });
+            return found(request);
+        }
+        return reject(STATE, msg);
+    }
+}
+// Payload and metadata are opaque caller-owned keys. Pass Request.charge()
+// on submit. Publish and fail return the key to wake after leaving the gate.
+@export("C")
+pub fn e4m_mail(h: *mut u8, op: u32, msg: Message, charge: usize) -> Transfer can(LockLevel <= 1) {
+    if h as usize == 0 { return reject(STATE, msg); }
+    return trust(RawPtr) { (*(h as *mut Gate)).lock.with::[Transfer](|inout addr| {
+                return transfer(trust(RawPtr) { addr as *mut Mailbox }, op, msg, charge);
+            }) };
+}
+@export("C")
+pub fn e4m_lane_hint(key: Key) -> usize { return (key.sequence & 7) as usize; }
+
+// The worker has a single owner and never takes the mailbox gate. The
+// extra slot is reserved solely for owner-initiated work.
+struct Work { id: Key, msg: Message, ready: bool = false }
+fn vacant() -> Work { return Work { id: Key { ..default }, msg: blank(), ..default }; }
+fn occupied(w: Work) -> bool { return w.ready || w.id.valid(); }
+@export("C")
+pub fn e4m_worker_new(outstanding: usize) -> *mut u8 can(Alloc) {
+    if outstanding != 0 { return null_mut::[u8](); }
+    let p = alloc_typed::[Work](MAX_REQUESTS + 1);
+    if p as usize != 0 { trust(RawPtr) { for i in 0usize..MAX_REQUESTS + 1 { *ptr_add(p, i) = vacant(); } } }
+    return p as *mut u8;
+}
+@repr(C)
+pub struct WorkerState {
+    pub count: usize = 0, pub internal: bool = false, pub ready: bool = false, pub failed: bool = false,
+    pub quiescent: bool = false, pub progress: u32 = 0
+}
+@export("C")
+pub fn e4m_worker_state(h: *mut u8, failed: bool, outstanding: usize, background: bool, progress: u32) -> WorkerState {
+    var s = WorkerState { progress: progress, ..default };
+    if h as usize == 0 { return s; }
+    trust(RawPtr) {
+        for i in 0usize..MAX_REQUESTS + 1 {
+            let w = *ptr_add(h as *mut Work, i);
+            if !occupied(w) { continue; }
+            if i == MAX_REQUESTS { s.internal = true; } else { s.count += 1; }
+            if w.ready { s.ready = true; }
+        }
+    }
+    s.failed = failed && s.count == 0;
+    let idle = s.count == 0 && !s.internal && !background;
+    s.quiescent = !failed && idle && outstanding == 0;
+    if s.ready { s.progress = READY; } else if idle { s.progress = COOPERATIVE; }
+    return s;
+}
+@export("C")
+pub fn e4m_worker_destroy(h: *mut u8) -> bool can(Alloc) {
+    if h as usize == 0 { return false; }
+    let s = e4m_worker_state(h, false, 0, false, READY);
+    if s.count != 0 || s.internal { return false; }
+    free_typed::[Work](trust(RawPtr) { h as *mut Work }); return true;
+}
+@export("C")
+pub const ACCEPT: u32 = 1;
+@export("C")
+pub const INTERNAL: u32 = 2;
+@export("C")
+pub const POLL: u32 = 3;
+@export("C")
+pub const COMPLETE: u32 = 4;
+@export("C")
+pub const TAKE_INTERNAL: u32 = 5;
+// Check capacity before submitting to the owner. ACCEPT binds an owner ID
+// or queues an immediate admission error. Drain POLL before owner polling.
+@export("C")
+pub fn e4m_worker(h: *mut u8, op: u32, id: Key, msg: Message) -> Transfer {
+    if h as usize == 0 { return reject(STATE, msg); }
+    trust(RawPtr) {
+        let p = h as *mut Work;
+        let internal = ptr_add(p, MAX_REQUESTS);
+        var slot = null_mut::[Work]();
+        for i in 0usize..MAX_REQUESTS + 1 {
+            let w = ptr_add(p, i);
+            if !occupied(*w) {
+                if i < MAX_REQUESTS && slot as usize == 0 { slot = w; }
+                continue;
+            }
+            if (*w).ready && ((op == POLL && i < MAX_REQUESTS) || (op == TAKE_INTERNAL && i == MAX_REQUESTS)) {
+                let result = (*w).msg; *w = vacant(); return found(result);
+            }
+            if op == ACCEPT && (*w).msg.ticket.same(msg.ticket) { return reject(STATE, msg); }
+            if (*w).ready || !(*w).id.same(id) { continue; }
+            if op == ACCEPT || op == INTERNAL { return reject(STATE, msg); }
+            if op == COMPLETE {
+                var reply = msg; reply.ticket = (*w).msg.ticket;
+                if i == MAX_REQUESTS {
+                    reply.meta = 0; (*w).msg = reply; (*w).ready = true; return absent();
+                }
+                * w = vacant(); return found(reply);
+            }
+        }
+        if op == POLL || op == TAKE_INTERNAL { return absent(); }
+        if op == INTERNAL {
+            if occupied(*internal) || !id.valid() || msg.error != OK { return reject(STATE, msg); }
+            * internal = Work { id: id, msg: blank(), ..default }; return absent();
+        }
+        if op != ACCEPT || !msg.ticket.valid() || (msg.error == OK && !id.valid()) { return reject(STATE, msg); }
+        if slot as usize == 0 { return reject(BUSY, msg); }
+        * slot = Work { id: id, msg: Message { ticket: msg.ticket, error: msg.error, ..default }, ready: msg.error != OK };
+        return absent();
+    }
+}

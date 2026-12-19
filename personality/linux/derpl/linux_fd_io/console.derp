@@ -1,0 +1,61 @@
+import std.alloc.str.{ StrBuf, append_utf8_lossy };
+import std.core.text.{ slice_find_byte };
+import wire.{ ENOMEM, copy };
+
+pub linear struct Console {
+    partial: StrBuf, output: StrBuf, tail: StrBuf, lines: usize, skipped: usize, total: usize,
+}
+impl Console {
+    pub fn new() -> Console {
+        return Console { partial: StrBuf.new(), output: StrBuf.new(), tail: StrBuf.new(), lines: 0, skipped: 0, total: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Console { partial, output, tail, lines: _, skipped: _, total: _ } = move self;
+        (move partial).dispose(); (move output).dispose(); (move tail).dispose();
+    }
+    fn emit(inout self, trim: bool) can(Alloc) {
+        let n = self.partial.len();
+        if trim && n != 0 && self.partial.as_slice()[n - 1] == 13 { self.partial.truncate(n - 1); }
+        if self.lines < 512 {
+            self.lines += 1;
+            append_utf8_lossy(self.partial.as_slice(), inout self.output);
+            self.output.write_byte(10);
+        } else {
+            if self.skipped >= 32 {
+                if let Some(i) = slice_find_byte(self.tail.as_slice(), 10) { self.tail.discard_prefix(i + 1); }
+            }
+            self.skipped += 1;
+            append_utf8_lossy(self.partial.as_slice(), inout self.tail);
+            self.tail.write_byte(10);
+        }
+        self.partial.clear();
+    }
+    pub fn push(inout self, s: Slice[u8]) -> i64 can(Alloc) {
+        self.total = self.total +% s.len();
+        var start = 0usize;
+        for i in 0usize..s.len() {
+            if s[i] == 10 {
+                self.partial.append(s[start..i]); self.emit(true); start = i + 1;
+            }
+        }
+        self.partial.append(s[start..]);
+        if self.partial.len() >= 1024 { self.emit(false); }
+        if self.partial.failed() || self.output.failed() || self.tail.failed() { return ENOMEM; }
+        return s.len() as i64;
+    }
+    pub fn drain(inout self, flush: bool, out: MutSlice[u8]) -> i64 can(Alloc) {
+        if flush {
+            if !self.partial.is_empty() { self.emit(false); }
+            if self.skipped != 0 {
+                self.output.append("... ("); self.output.write_u64(self.skipped as u64);
+                self.output.append(" lines suppressed, "); self.output.write_u64(self.total as u64);
+                self.output.append(" total bytes)\n"); self.output.append(self.tail.as_slice());
+                self.skipped = 0; self.tail.clear();
+            }
+        }
+        if self.output.failed() { return ENOMEM; }
+        let n = min(out.len(), self.output.len());
+        copy(out, 0, self.output.as_slice()[..n]); self.output.discard_prefix(n);
+        return n as i64;
+    }
+}

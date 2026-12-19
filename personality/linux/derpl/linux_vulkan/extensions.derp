@@ -1,0 +1,85 @@
+import std.core.text.{ slice_eq };
+
+fn extension(i: usize) -> Slice[u8] {
+    return match i {
+        0 => "VK_KHR_external_memory",
+        1 => "VK_KHR_external_memory_fd",
+        2 => "VK_EXT_external_memory_dma_buf",
+        3 => "VK_EXT_image_drm_format_modifier",
+        4 => "VK_KHR_image_format_list",
+        5 => "VK_EXT_physical_device_drm",
+        6 => "VK_KHR_external_semaphore",
+        7 => "VK_KHR_external_semaphore_fd",
+        _ => ""
+    };
+}
+@export("C")
+pub fn lvk_ext_count() -> usize { return 8; }
+@export("C")
+pub fn lvk_ext_name(index: usize, out: MutSlice[u8]) -> usize {
+    let name = extension(index);
+    if out.len() < name.len() { return 0; }
+    for i in 0usize..name.len() { out[i] = name[i]; }
+    if out.len() > name.len() { out[name.len()] = 0; }
+    return name.len();
+}
+@export("C")
+pub fn lvk_ext_is_synthetic(name: Slice[u8]) -> bool {
+    for i in 0usize..lvk_ext_count() { if slice_eq(name, extension(i)) { return true; } }
+    return false;
+}
+@export("C")
+pub fn lvk_video_flag(name: Slice[u8]) -> u32 {
+    if slice_eq(name, "VK_KHR_video_decode_h264") { return 2; }
+    if slice_eq(name, "VK_KHR_video_decode_h265") { return 4; }
+    if slice_eq(name, "VK_KHR_video_decode_av1") { return 8; }
+    if slice_eq(name, "VK_KHR_video_decode_vp9") { return 16; }
+    return 0;
+}
+@export("C")
+pub fn lvk_pnext_words(stype: u32) -> u32 {
+    if stype == 1000026002 || stype == 1000147000 || stype == 1000178000 ||
+    stype == 1000207002 || stype == 1000023013 || stype == 1000338001 { return 4; }
+    if stype == 1000668001 || stype == 1000668002 || stype == 1000026000 || stype == 1000056000 ||
+    stype == 1000056001 || stype == 1000060000 || stype == 1000060008 || stype == 1000246000 ||
+    stype == 1000668005 || stype == 1000238001 || stype == 1000170000 || stype == 1000257003 ||
+    stype == 1000316010 || stype == 1000464002 || stype == 1000310000 || stype == 1000575002 ||
+    stype == 1000460014 || stype == 1000135007 || stype == 1000631003 || stype == 1000687001 ||
+    stype == 1000709002 { return 3; }
+    return 0;
+}
+
+// Classify only nodes handled by the Linux bridge. All other nodes stay in the chain.
+@export("C")
+pub fn lvk_node(op: u8, tag: u32) -> u8 {
+    if op == 2 && (tag == 1000353000 || tag == 1000358000) { return 1; }
+    if op == 3 && (tag == 1000158000 || tag == 1000158006) { return 1; }
+    if op == 4 {
+        if tag == 1000158002 { return 2; }
+        if tag == 1000071000 { return 1; }
+    }
+    if op == 34 && tag == 1000071001 { return 1; }
+    if op == 11 {
+        if tag == 1000158004 { return 2; }
+        if tag == 1000158003 { return 3; }
+        if tag == 1000072001 { return 1; }
+    }
+    if op == 12 {
+        if tag == 1000074000 { return 4; }
+        if tag == 1000072002 { return 5; }
+        if tag == 1000127001 || tag == 1000127000 { return 1; }
+    }
+    if op == 13 && tag == 1000077000 { return 1; }
+    return 0;
+}
+@export("C")
+pub fn lvk_normalize(op: u8, info: MutSlice[u64]) {
+    if op == 4 && info.len() >= 5 && (info[3] & 0xffffffff) == 1000158000 {
+        info[3] = (info[3] & 0xffffffff00000000) | 1;
+    }
+    if op == 11 && info.len() >= 11 && (info[6] >> 32) == 1000158000 {
+        let fmt = info[3] & 0xffffffff;
+        if fmt == 37 || fmt == 44 { info[7] = info[7] | 4; }
+        info[6] = (info[6] & 0xffffffff) | 0x100000000;
+    }
+}

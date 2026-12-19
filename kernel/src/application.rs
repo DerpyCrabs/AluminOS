@@ -1,9 +1,9 @@
 //! Bounded runtime session request, independent of the kernel build.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Application { Browser, VkQuake, IntelOffscreen }
+pub enum Application { Browser, IntelOffscreen }
 impl Application {
     pub fn parse(bytes:&[u8])->Option<Self> {
-        match bytes {b"browser\n"=>Some(Self::Browser),b"vkquake\n"=>Some(Self::VkQuake),b"intel-offscreen\n"=>Some(Self::IntelOffscreen),_=>None}
+        match bytes {b"browser\n"=>Some(Self::Browser),b"intel-offscreen\n"=>Some(Self::IntelOffscreen),_=>None}
     }
 }
 #[cfg(test)]
@@ -12,9 +12,8 @@ mod tests {
     #[test]
     fn session_request_is_exact_and_never_falls_back() {
         assert_eq!(Application::parse(b"browser\n"),Some(Application::Browser));
-        assert_eq!(Application::parse(b"vkquake\n"),Some(Application::VkQuake));
         assert_eq!(Application::parse(b"intel-offscreen\n"),Some(Application::IntelOffscreen));
-        for bad in [b"".as_slice(),b"vkquake",b"browser\nvkquake\n",b"vkquake\0\n",b"other\n"] {
+        for bad in [b"".as_slice(),b"intel-offscreen",b"browser\nintel-offscreen\n",b"intel-offscreen\0\n",b"other\n"] {
             assert_eq!(Application::parse(bad),None);
         }
     }

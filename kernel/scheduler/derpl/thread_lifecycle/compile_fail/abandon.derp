@@ -1,0 +1,11 @@
+import leases.{ ThreadLease, StackLease, TlsLease };
+
+// DL3101
+@max_stack(4096)
+fn abandon(own lease: ThreadLease) {}
+
+@max_stack(4096)
+fn abandon_stack(own lease: StackLease) {}
+
+@max_stack(4096)
+fn abandon_tls(own lease: TlsLease) {}

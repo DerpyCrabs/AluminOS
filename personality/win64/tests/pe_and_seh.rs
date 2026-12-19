@@ -418,7 +418,7 @@ fn isolated_loader_resolves_cycles_ordinals_and_forwarders_before_entry() {
     let mut b = PeImage::parse(&bytes).unwrap();
     b.is_dll = true;
     b.imports_dlls = vec!["A.dll".into()];
-    b.exports.as_mut().unwrap().entries[0].target = ExportTarget::Forwarder("a.#5".into());
+    std::sync::Arc::make_mut(b.exports.as_mut().unwrap()).entries[0].target = ExportTarget::Forwarder("a.#5".into());
     let mut gates = Gates::new(BASE + 0x30000);
     {
         let images = Images::new(&exe, [("a.dll", &a), ("b.dll", &b)].into_iter()).unwrap();
@@ -432,7 +432,7 @@ fn isolated_loader_resolves_cycles_ordinals_and_forwarders_before_entry() {
             direct
         );
     }
-    a.exports.as_mut().unwrap().entries[0].target = ExportTarget::Forwarder("b.Example".into());
+    std::sync::Arc::make_mut(a.exports.as_mut().unwrap()).entries[0].target = ExportTarget::Forwarder("b.Example".into());
     let images = Images::new(&exe, [("a.dll", &a), ("b.dll", &b)].into_iter()).unwrap();
     assert_eq!(images.resolve(BASE, &mut gates, "a.dll", ImportSymbol::Ordinal(5), 0), None);
     let mut truncated = fixture();
@@ -461,4 +461,28 @@ fn resource_lookup_checks_each_directory_and_the_leaf_section() {
     assert_eq!(PeImage::parse(&b).unwrap().resource(16, 1), None);
     l(&mut b, 0x914, 0x8000ffff);
     assert_eq!(PeImage::parse(&b).unwrap().resource(16, 1), None);
+}
+
+#[test]
+fn parsed_pe_shares_only_immutable_metadata() {
+    use aluminos_win64::pe::ParsedPe;
+    use std::sync::Arc;
+    let file = ParsedPe::parse(Arc::new(fixture())).unwrap();
+    let mut changed = fixture();
+    changed[0] = 0;
+    assert!(file.image_for(&Arc::new(changed)).is_none());
+    let current = Arc::new(fixture());
+    let a = file.image_for(&current).unwrap();
+    let b = file.image();
+    let exports = a.exports.as_ref().unwrap();
+    assert!(Arc::ptr_eq(exports, b.exports.as_ref().unwrap()));
+    assert_eq!(exports.find_by_name("Example"), exports.find_by_ordinal(5));
+    assert!(exports.find_by_name("Example").is_some());
+    assert_eq!(exports.find_by_name("example"), None);
+    assert_eq!(exports.find_by_ordinal(4), None);
+    let load = |base| LoadedImagePlan::prepare(&file.image(), base, &mut |_, _| Some(base)).unwrap();
+    let first = load(BASE);
+    let next = load(BASE + 0x10000);
+    assert_ne!(first.image[0x3000..0x3008], next.image[0x3000..0x3008]);
+    assert!(Arc::ptr_eq(&first.exports.unwrap(), &next.exports.unwrap()));
 }

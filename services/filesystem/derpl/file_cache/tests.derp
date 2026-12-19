@@ -1,0 +1,423 @@
+import owner.{ shard };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import types.{ Key, Size, Generation, Hooks, Frame, ptr, FOLIO, MIB, some_size, zero_bytes };
+import clean.{ View };
+import ranges.{ Write, IF_KNOWN, APPEND };
+import inode.{ STATE, OVERLAY, TRY_OPEN, EFFECTIVE, SEED, TRUNCATE, TRIM, UNLINK, UNLINK_GEN, DISCARD, NEW_INODE, THROUGH };
+import writeback.{ Plan, decision, FLUSH, WAIT, ORPHAN, IDLE };
+import c_abi.{ fc_check_errseq, fc_adopt, fc_pressure, fc_new, fc_destroy, fc_reset, fc_memory, fc_policy, fc_shard, fc_seq, fc_stats, fc_read, fc_finish_read, fc_write, fc_reclaim, fc_class, fc_valid, fc_pool_count, fc_pool_drain, fc_alloc, fc_clone, fc_unpin, fc_get, fc_put, fc_put_batch, fc_epoch, fc_query, fc_open, fc_close, fc_change, fc_rekey, fc_needed, fc_step, fc_batch, fc_run, fc_finish };
+
+fn acquire(ctx: usize, n: usize, align: usize) -> Frame can(Alloc) {
+    if n == 256 && ctx == 0 { return Frame { ..default }; }
+    let bytes = n * 4096;
+    let p = alloc_typed::[u8](bytes);
+    if p as usize == 0 { return Frame { ..default }; }
+    zero_bytes(p as usize, bytes);
+    return Frame { token: p as usize, data: p as usize, bytes: bytes, phys: (align * 4096) as u64 };
+}
+fn release_frame(ctx: usize, f: Frame) can(Alloc) { free_typed::[u8](ptr(f.data)); }
+fn complete(ctx: usize, key: Key, size: Size, generation: u64) can(Alloc) {}
+fn make_cache(ctx: usize) -> *mut u8 can(Alloc, Panic) {
+    let c = fc_new(Hooks { ctx: ctx, acquire: acquire, release: release_frame, complete: complete }, 32 * MIB, 0);
+    assert(c as usize != 0);
+    return c;
+}
+fn key(i: u32) -> Key { return Key { mount: 1, inode: i }; }
+fn ext(i: u32) -> Generation { return Generation { known: true, value: i }; }
+fn view(s: Slice[u8]) -> View { return View { data: trust(RawPtr) { raw_ptr(s[0]) as usize }, len: s.len(), ..default }; }
+fn push(c: *mut u8, k: Key, off: u64, bytes: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+    assert(fc_write(c, 0, k, Write { offset: off, now: 17, ..default }, trust(RawPtr) { raw_ptr(bytes[0]) }, bytes.len()).ok);
+}
+fn check(c: *mut u8, k: Key, offset: u64, expected: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+    var dst = [99u8; 64];
+    let r = fc_read(c, 2, k, offset, trust(RawPtr) { raw_mut(inout dst[0]) }, expected.len());
+    assert(r.hit && r.bytes == expected.len());
+    for i in 0usize..expected.len() { assert(dst[i] == expected[i]); }
+    assert(dst[expected.len()] == 99);
+}
+@test
+fn dirty_overlay_retry_and_commit() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(1);
+    push(c, k, 0, "abcdefgh");
+    assert(fc_stats(c).dirty == 8);
+    let p = fc_step(c, 0, k);
+    assert(p.status == FLUSH && p.runs == 1 && p.bytes == 8 && p.final_size.value == 8);
+    assert(fc_step(c, 0, k).status == WAIT && !fc_destroy(c));
+    push(c, k, 2, "XY");
+    check(c, k, 0, "abXYefgh");
+    assert(fc_finish(c, 0, p.token, 11, false).done);
+    assert(fc_needed(c, 1, 0, true));
+    check(c, k, 0, "abXYefgh");
+    var out = decision(IDLE);
+    assert(fc_batch(c, 0, 1, 0, true, trust(RawPtr) { raw_mut(inout out) }, 1, 0) == 0);
+    let q = fc_step(c, 0, k);
+    assert(q.runs == 1 && q.bytes == 8 && fc_run(c, q.token, 0).view.len == 8);
+    assert(fc_finish(c, 0, q.token, 0, true).committed.value == 8);
+    check(c, k, 0, "abXYefgh");
+    assert(fc_stats(c).clean == 8 && fc_stats(c).dirty == 0 && fc_stats(c).plans == 2);
+    assert(fc_check_errseq(c, k, 0).code == 11 && fc_check_errseq(c, k, 1).code == 0);
+    assert(fc_destroy(c));
+}
+@test
+fn folio_magazines_and_peers() can(Alloc, Panic) {
+    let c = make_cache(0);
+    var items = [0usize; 148];
+    for i in 0usize..148usize {
+        let v = fc_alloc(c, 2, 4096, true);
+        assert(v.capacity == 4096 && v.phys == 4096);
+        items[i] = v.token;
+    }
+    for i in 0usize..148usize { fc_unpin(c, 2, items[i]); }
+    assert(fc_pool_count(c, 4) == 148 && fc_pool_count(c, 6) == 6 && fc_pool_count(c, 8) == 32);
+    let peer = fc_alloc(c, 5, 1, false);
+    assert(fc_pool_count(c, 2) == 1 && fc_pool_count(c, 4) == 148);
+    fc_unpin(c, 5, peer.token);
+    assert(fc_pool_drain(c, true) == 116);
+    assert(fc_pool_count(c, 10) == 0 && fc_pool_count(c, 8) == 148);
+    assert(fc_destroy(c));
+}
+@test
+fn instances_generation_and_reset() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let other = make_cache(0);
+    let k = key(28);
+    let i = fc_shard(k);
+    assert(fc_seq(c, i) == 1 && fc_epoch(c, k) == 1);
+    assert(fc_open(c, 0, k, ext(1), false).ok);
+    assert(fc_seq(c, i) == 2 && fc_epoch(c, k) == 1);
+    assert(fc_open(c, 0, k, ext(1), false).ok);
+    assert(!fc_close(c, 0, k) && fc_seq(c, i) == 2);
+    push(c, k, 0, "abcd");
+    assert(fc_seq(c, i + 64) == 3 && fc_epoch(c, k) == 2);
+    assert(fc_seq(other, i) == 1 && fc_stats(other).dirty == 0);
+    assert(!fc_put(c, 0, k, 0, false, 0, view("stale")));
+    assert(fc_open(c, 0, k, ext(2), false).ok);
+    assert(fc_stats(c).dirty == 0 && fc_epoch(c, k) == 3);
+    assert(fc_reset(c) && fc_seq(c, i) == 1 && fc_epoch(c, k) == 1);
+    assert(fc_destroy(c) && fc_destroy(other));
+}
+@test
+fn read_miss_sparse_and_through() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(4);
+    var dst = [99u8; 12];
+    let d = trust(RawPtr) { raw_mut(inout dst[0]) };
+    assert(!fc_read(c, 0, k, 0, d, 8).hit);
+    push(c, k, 4, "abcd");
+    let r = fc_finish_read(c, k, 0, d, 6, 2, 0);
+    assert(r.bytes == 6 && !r.cacheable && dst[1] == 99 && dst[2] == 0 && dst[4] == 97 && dst[6] == 99);
+    assert(fc_change(c, 0, k, DISCARD, 0, 0));
+    assert(fc_put(c, 0, k, 0, true, 0, view("whole")));
+    check(c, k, 2, "ole");
+    assert(fc_read(c, 0, k, 5, d, 2).bytes == 0);
+    assert(fc_change(c, 0, k, THROUGH, 2, 1));
+    assert(!fc_read(c, 0, k, 0, d, 2).hit);
+    assert(fc_finish_read(c, k, 0, d, 4, 3, 1).cacheable);
+    assert(fc_destroy(c));
+}
+@test
+fn truncate_failed_pass_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(11);
+    push(c, k, 0, "abcdefgh");
+    let p = fc_step(c, 0, k);
+    assert(fc_change(c, 0, k, TRUNCATE, 3, 20));
+    assert(fc_change(c, 0, k, TRUNCATE, 7, 21));
+    assert(fc_finish(c, 0, p.token, 1, true).done);
+    let q = fc_step(c, 0, k);
+    assert(q.pre_truncate.known && q.pre_truncate.value == 3 && q.final_size.value == 7 && q.bytes == 3);
+    assert(fc_change(c, 0, k, NEW_INODE, 15, 0));
+    push(c, k, 0, "fresh");
+    assert(fc_change(c, 0, k, NEW_INODE, 15, 0));
+    assert(fc_finish(c, 0, q.token, 1, false).done);
+    assert(fc_query(c, k, STATE, 0, ext(0), some_size(0)).errseq == 0);
+    check(c, k, 0, "fresh");
+    assert(fc_change(c, 0, k, TRIM, 2, 0));
+    assert(fc_stats(c).dirty == 2 && !fc_step_and_finish_trim(c, k));
+    assert(fc_destroy(c));
+}
+fn fc_step_and_finish_trim(c: *mut u8, k: Key) -> bool can(Alloc, Panic, LockLevel <= 1) {
+    let last = fc_step(c, 0, k);
+    assert(fc_finish(c, 0, last.token, 0, false).done);
+    return last.pre_truncate.known;
+}
+@test
+fn orphan_last_close_and_delayed_unlink() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(44);
+    assert(fc_open(c, 0, k, ext(12), false).ok && fc_open(c, 0, k, ext(12), false).ok);
+    push(c, k, 0, "before");
+    let plan = fc_step(c, 0, k);
+    assert(fc_change(c, 0, k, UNLINK_GEN, 11, 0));
+    assert(!fc_query(c, k, STATE, 0, ext(0), some_size(0)).unlinked);
+    assert(fc_change(c, 0, k, UNLINK, 0, 0));
+    assert(fc_step(c, 0, k).status == WAIT);
+    assert(fc_finish(c, 0, plan.token, 0, false).done);
+    push(c, k, 6, "after");
+    assert(fc_step(c, 0, k).status == ORPHAN);
+    check(c, k, 0, "beforeafter");
+    assert(!fc_close(c, 0, k) && fc_close(c, 0, k));
+    assert(fc_stats(c).dirty == 0 && fc_step(c, 0, k).status == IDLE);
+    assert(fc_destroy(c));
+}
+@test
+fn append_and_overlay_open() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(10);
+    let src = ptr(view("xy").data) as *u8;
+    let known = Write { mode: IF_KNOWN, ..default };
+    assert(!fc_write(c, 0, k, known, src, 2).ok);
+    assert(fc_change(c, 0, k, SEED, 0, 0));
+    assert(!fc_query(c, k, EFFECTIVE, 0, ext(1), some_size(0)).size.known);
+    assert(fc_write(c, 0, k, known, src, 2).wake);
+    assert(!fc_write(c, 0, k, Write { mode: APPEND, limit: 3, ..default }, src, 2).ok);
+    let next = fc_write(c, 0, k, Write { mode: APPEND, secs: 88, nanos: 43, ..default }, src, 2);
+    assert(next.ok && next.next == 4 && !next.wake);
+    assert(fc_query(c, k, OVERLAY, 0, ext(1), some_size(0)).size.value == 4);
+    let probe = fc_query(c, k, TRY_OPEN, 9, Generation { ..default }, some_size(99));
+    assert(probe.opened && probe.cached && probe.dirty);
+    check(c, k, 0, "xyxy");
+    let plan = fc_step(c, 0, k);
+    assert(plan.secs == 88 && plan.nanos == 43 && plan.runs == 1);
+    assert(fc_finish(c, 0, plan.token, 0, false).done);
+    assert(!fc_query(c, k, TRY_OPEN, 4, Generation { ..default }, some_size(99)).opened);
+    assert(fc_destroy(c));
+}
+@test
+fn virtual_migration_and_eligibility() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let v = key(0x80000002);
+    let k = key(3);
+    assert(fc_open(c, 0, v, ext(0), false).ok);
+    push(c, v, 0, "virtual");
+    assert(!fc_needed(c, 1, u64.MAX, false));
+    push(c, k, 0, "discarded");
+    assert(fc_rekey(c, 0, v, k, 77));
+    assert(fc_open(c, 0, v, ext(0), false).ok);
+    check(c, v, 0, "virtual");
+    assert(fc_stats(c).dirty == 7 && fc_epoch(c, v) == fc_epoch(c, k));
+    var plan = decision(IDLE);
+    let out = trust(RawPtr) { raw_mut(inout plan) };
+    assert(fc_batch(c, 0, 2, u64.MAX, true, out, 1, 0) == 0);
+    assert(!fc_needed(c, 1, 5000000016, false) && fc_needed(c, 1, 5000000017, false));
+    assert(fc_batch(c, 0, 1, 5000000017, false, out, 1, 0) == 1);
+    assert(plan.key.same(k) && plan.ext.value == 77 && plan.bytes == 7);
+    assert(fc_finish(c, 0, plan.token, 0, false).done && fc_destroy(c));
+}
+@test
+fn batch_pin_and_eviction() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(19);
+    var a = [View { ..default }; 2];
+    let slots = trust(RawPtr) { raw_mut(inout a[0]) };
+    a[0] = fc_alloc(c, 0, FOLIO, true); a[1] = fc_alloc(c, 0, 3, true);
+    trust(RawPtr) { *ptr(a[0].data + FOLIO - 1) = 65; *ptr(a[1].data) = 66; }
+    assert(fc_put_batch(c, 1, k, 0, 1, slots, 2) == 0 && a[0].token != 0);
+    assert(fc_put_batch(c, 1, k, 0, 0, slots, 2) == 2 && a[1].token == 0);
+    check(c, k, 65535, "AB");
+    assert(fc_get(c, 0, k, 0, false, slots, 2) == 2);
+    let held = fc_clone(c, a[1]);
+    fc_unpin(c, 0, a[0].token); fc_unpin(c, 0, a[1].token);
+    assert(fc_reclaim(c, 0, FOLIO + 1) == FOLIO + 3);
+    assert(fc_stats(c).clean == 0 && !fc_reset(c) && trust(RawPtr) { *ptr(held.data) } == 66);
+    fc_unpin(c, 0, held.token);
+    assert(fc_pool_drain(c, false) == 2 && fc_destroy(c));
+}
+@test
+fn second_chance_and_budget() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(7);
+    assert(fc_put(c, 0, k, 0, false, 0, view("first")));
+    assert(fc_put(c, 0, k, 1, false, 0, view("last")));
+    check(c, k, 0, "first");
+    assert(fc_reclaim(c, 0, 1) == 4);
+    check(c, k, 0, "first");
+    fc_memory(c, 32 * MIB, 20 * MIB, 1024 * MIB);
+    assert(!fc_put(c, 0, k, 0, true, 0, view("x")));
+    assert(fc_policy(c).clean == 128 * MIB);
+    assert(fc_destroy(c));
+}
+@test
+fn classes_reuse_and_validation() can(Alloc, Panic) {
+    let c = make_cache(0);
+    assert(fc_class(0) == 4096 && fc_class(4096) == 4096 && fc_class(4097) == FOLIO);
+    assert(fc_class(FOLIO) == FOLIO && fc_class(FOLIO + 1) == 0);
+    assert(!fc_valid(0, 4096, 4096) && !fc_valid(1, FOLIO, FOLIO));
+    assert(!fc_valid(u64.MAX - 4095, 4096, 4096) && !fc_valid(4096, 8192, 4096));
+    assert(fc_valid(4096, FOLIO, FOLIO));
+    let a = fc_alloc(c, 1, FOLIO, true);
+    trust(RawPtr) { *ptr(a.data) = 88; }
+    fc_unpin(c, 1, a.token);
+    let b = fc_alloc(c, 65, FOLIO, true);
+    assert(b.data == a.data && trust(RawPtr) { *ptr(b.data) } == 0);
+    assert(fc_pool_count(c, 1) == 1 && fc_pool_count(c, 5) == 1);
+    fc_unpin(c, 1, b.token);
+    assert(fc_destroy(c));
+}
+@test
+fn split_budget_and_dma_runs() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(1);
+    let k = key(5);
+    let v = fc_alloc(c, 2, FOLIO, true);
+    for i in 0u64..16u64 {
+        assert(fc_write(c, 0, k, Write { offset: i * 65536, ..default }, ptr(v.data) as *u8, FOLIO).ok);
+    }
+    let p = fc_step(c, 0, k);
+    assert(p.bytes == MIB && p.runs == 1 && fc_run(c, p.token, 0).view.phys != 0);
+    assert(fc_finish(c, 0, p.token, 0, true).done);
+    assert(fc_write(c, 0, k, Write { ..default }, ptr(v.data) as *u8, FOLIO).ok);
+    var q = decision(IDLE);
+    assert(fc_batch(c, 0, 1, 0, true, trust(RawPtr) { raw_mut(inout q) }, 1, 1) == 1);
+    assert(q.bytes == 4096 && !q.final_size.known);
+    assert(fc_finish(c, 0, q.token, 0, true).done);
+    let tail = fc_step(c, 0, k);
+    assert(tail.bytes == FOLIO - 4096 && tail.final_size.value == 65536 && fc_run(c, tail.token, 0).offset == 4096);
+    assert(fc_finish(c, 0, tail.token, 0, true).done);
+    fc_unpin(c, 2, v.token);
+    assert(fc_destroy(c));
+}
+@test
+fn external_zero_copy_retained_after_discard() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(8);
+    let f = acquire(0, 1, 1);
+    trust(RawPtr) { *ptr(f.data) = 77; }
+    let input = fc_adopt(c, Frame { token: f.token, data: f.data, bytes: f.bytes, ..default }, 1);
+    assert(input.data == f.data && fc_put(c, 0, k, 0, true, 0, input));
+    fc_unpin(c, 0, input.token);
+    var out = View { ..default };
+    assert(fc_get(c, 0, k, 0, true, trust(RawPtr) { raw_mut(inout out) }, 1) == 1);
+    assert(fc_change(c, 0, k, DISCARD, 0, 0));
+    assert(out.data == f.data && trust(RawPtr) { *ptr(out.data) } == 77);
+    fc_unpin(c, 0, out.token);
+    assert(fc_pool_drain(c, false) == 0 && fc_destroy(c));
+}
+@test
+fn pressure_boundaries_and_last_pass_size() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    fc_memory(c, 8 * MIB, 0, 0);
+    let k = key(21);
+    let chunk = alloc_typed::[u8](MIB);
+    assert(chunk as usize != 0);
+    zero_bytes(chunk as usize, MIB);
+    for i in 0usize..16usize {
+        let w = Write { offset: (i * MIB) as u64, ..default };
+        let res = fc_write(c, 0, k, w, chunk as *u8, MIB);
+        assert(res.ok && res.wake == (i == 0 || (i + 1) % 4 == 0));
+        let state = fc_pressure(c);
+        assert(state.background == (i >= 3) && state.throttle == (i == 15));
+    }
+    free_typed::[u8](chunk);
+    for i in 0usize..4usize {
+        let plan = fc_step(c, 0, k);
+        assert(plan.runs == 4 && plan.bytes == 4 * MIB && plan.final_size.known == (i == 3));
+        assert(fc_pressure(c).pending && fc_pressure(c).dirty == (i < 3));
+        assert(fc_finish(c, 0, plan.token, 0, true).done);
+    }
+    assert(!fc_pressure(c).pending && fc_destroy(c));
+}
+@test
+fn heap_and_physical_limits() can(Alloc, Panic) {
+    let c = make_cache(0);
+    fc_memory(c, 0, 0, 0);
+    let small = fc_policy(c);
+    assert(small.clean == 16 * MIB && small.background == 4 * MIB && small.hard == 16 * MIB && small.pass == 4 * MIB);
+    fc_memory(c, usize.MAX, 0, usize.MAX);
+    let big = fc_policy(c);
+    assert(big.clean == 4096 * MIB && big.target == 3072 * MIB && big.background == 192 * MIB && big.hard == 512 * MIB && big.pass == 64 * MIB);
+    assert(fc_destroy(c));
+}
+@test
+fn mount_batch_and_zero_byte_truncate() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(27);
+    let other = Key { mount: 2, inode: 27 };
+    push(c, other, 0, "mount");
+    assert(fc_change(c, 0, k, TRUNCATE, 0, 1));
+    push(c, key(55), 0, "first");
+    push(c, key(56), 0, "second");
+    var plans = [decision(IDLE); 5];
+    let n = fc_batch(c, 0, 1, 1, true, trust(RawPtr) { raw_mut(inout plans[0]) }, 5, 8192);
+    assert(n == 3);
+    for i in 0usize..n {
+        let plan = plans[i];
+        assert(plan.key.mount == 1 && plan.status == FLUSH);
+        if plan.key.same(k) { assert(plan.pre_truncate.known && plan.runs == 0 && plan.final_size.known); }
+        assert(fc_finish(c, 0, plan.token, 0, false).done);
+    }
+    assert(fc_stats(c).dirty == 5 && fc_destroy(c));
+}
+@test
+fn unsigned_offset_and_append_limit() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(101);
+    let b = view("xy");
+    assert(!fc_write(c, 0, k, Write { mode: APPEND, disk_size: u64.MAX, ..default }, ptr(b.data) as *u8, 2).ok);
+    push(c, k, u64.MAX - 1, "xy");
+    check(c, k, u64.MAX - 1, "x");
+    let plan = fc_step(c, 0, k);
+    assert(plan.final_size.value == u64.MAX && plan.bytes == 2);
+    assert(fc_finish(c, 0, plan.token, 0, false).done);
+    assert(fc_destroy(c));
+}
+@test
+fn many_inodes_and_sparse_indexes() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    for i in 0u32..10000u32 { push(c, key(i), (i as u64) * 65536, "Q"); }
+    assert(fc_stats(c).dirty_inodes == 10000);
+    for i in 0u32..10000u32 { check(c, key(i), (i as u64) * 65536, "Q"); }
+    assert(fc_reset(c));
+    for i in 0u64..4096u64 { assert(fc_put(c, 1, key(2), i * 65537, false, 0, view("Z"))); }
+    check(c, key(2), 4095 * 65537 * 65536, "Z");
+    assert(fc_stats(c).clean == 4096 && fc_destroy(c));
+}
+@test
+fn clean_watermarks_and_independent_whole_budget() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let span = acquire(0, 2048, 1);
+    let v = fc_adopt(c, Frame { token: span.token, data: span.data, bytes: span.bytes, ..default }, span.bytes);
+    fc_memory(c, 512 * MIB, 0, 0);
+    for i in 0u32..7u32 { assert(fc_put(c, 0, key(i), 0, true, 0, v)); }
+    assert(fc_stats(c).clean == 32 * MIB);
+    fc_unpin(c, 0, v.token);
+    assert(fc_reset(c));
+    fc_memory(c, 32 * MIB, 0, 0);
+    let folio = fc_alloc(c, 1, FOLIO, true);
+    for i in 0u64..257u64 { assert(fc_put(c, 0, key(9), i, false, 0, folio)); }
+    assert(fc_stats(c).clean == 12 * MIB);
+    fc_unpin(c, 0, folio.token);
+    assert(fc_destroy(c));
+}
+@test
+fn reclaim_skips_locked_shard() can(Alloc, Panic, LockLevel <= 1) {
+    let c = make_cache(0);
+    let k = key(3);
+    assert(fc_put(c, 0, k, 0, false, 0, view("held")));
+    let idx = fc_shard(k);
+    let s = shard(c as usize, idx);
+    let seq = fc_seq(c, idx);
+    let guard = trust(RawPtr) { (*s).lock.read() };
+    let freed = fc_reclaim(c, 0, 1);
+    (move guard).unlock();
+    assert(freed == 0 && fc_seq(c, idx) == seq && fc_stats(c).clean == 4);
+    assert(fc_reclaim(c, 0, 1) == 4 && fc_seq(c, idx) == seq + 1);
+    assert(fc_destroy(c));
+}
+@test
+fn lease_ownership_is_local_to_instance() can(Alloc, Panic, LockLevel <= 1) {
+    let a = make_cache(0);
+    let b = make_cache(0);
+    let k = key(3);
+    let v = fc_alloc(a, 0, 4, true);
+    assert(fc_clone(b, v).token == 0 && !fc_put(b, 0, k, 0, false, 0, v));
+    fc_unpin(b, 0, v.token);
+    assert(!fc_reset(a));
+    fc_unpin(a, 0, v.token);
+    push(a, k, 0, "data");
+    let plan = fc_step(a, 0, k);
+    assert(!fc_finish(b, 0, plan.token, 0, false).done);
+    assert(fc_run(b, plan.token, 0).view.len == 0 && fc_run(a, plan.token, 0).view.len == 4);
+    assert(fc_finish(a, 0, plan.token, 0, false).done);
+    assert(fc_destroy(a) && fc_destroy(b));
+}

@@ -1,20 +1,39 @@
-//! Real cooperative browser owner. Immortal, once-activated, fixed owner task.
+//! Desktop services and the compositor share an immutable owner identity.
+use aluminos_scheduler::Thread;
 use crate::{
     acpi_host::BootstrapHost,
-    browser_services::{Callbacks, Inputs, State},
+    browser_services::{Inputs, State},
     thread_runtime::ClockIrq,
 };
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{collections::VecDeque, vec::Vec};
 use aluminos_input::InputSource;
 use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_executor::{Activation, Task as BrowserTask, NativeServices, Runtime};
-use aluminos_browser_services::{Frame, Request, Services};
 use aluminos_scheduler::{ThreadId, home::Access};
 use crate::executor_wake::ExecutorWake;
 use core::{
     cell::RefCell,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
+
+unsafe extern "C" {
+    fn aluminos_libc_thread_create(
+        stack: usize,
+        entry: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn pthread_join(thread: *mut c_void, out: *mut *mut c_void) -> i32;
+}
+
+extern "C" fn run_compositor(_: *mut c_void) -> *mut c_void {
+    aluminos_compositor_v1_enter();
+    shell_owner().compositor_ready.store(true, Ordering::Release);
+    while aluminos_compositor_v1_tick() != 2 {}
+    ptr::null_mut()
+}
 
 static INPUT_POLL_TICKS: AtomicU64 = AtomicU64::new(0);
 static INPUT_DEVICES_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -59,6 +78,7 @@ impl Drop for IrqMask<'_> {
     }
 }
 pub struct BrowserOwner {
+    filesystem: &'static crate::personality_backend::Backend,
     host: &'static BootstrapHost,
     frames: &'static crate::frame_owner::Frames,
     wake: ExecutorWake,
@@ -72,22 +92,19 @@ pub struct BrowserOwner {
     // 0 running, 1 stop requested, 2 resources reclaimed. Only the compositor
     // writes completion, after retiring the last submitted frame.
     compositor_stop:AtomicU64,
-    surfaces: crate::native_surfaces::Registry<ThreadId>,
-    callbacks: Callbacks,
     interaction: RefCell<aluminos_interaction::Interaction>,
     inputs: spin::Mutex<NativeSeat>,
     usb_consumer:spin::Mutex<(bool,Option<crate::usb_storage_probe::Probe>)>,
     usb_services:spin::Mutex<Vec<crate::usb_service::Running>>,
     runtime: Activation<BrowserOwner, QUEUE_CAPACITY>,
-    identity: aluminos_browser_services::Activation<BrowserOwner>,
     shell_frames:spin::Mutex<shell_frames::Frames>,
-    shell_frame:AtomicU64,
     compositor:AtomicU64,
+    compositor_thread: AtomicPtr<c_void>,
+    compositor_ready: AtomicBool,
     compositor_epoch:AtomicU64,
-    compositor_deadline:AtomicU64,
     compositor_wait:spin::Once<ExecutorWake>,
     foreground_wake:core::sync::atomic::AtomicBool,
-    last_occluded_gpu_pump:AtomicU64,
+    next_tick: AtomicU64,
 }
 struct NativeSeat {
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
@@ -97,10 +114,8 @@ struct NativeSeat {
     delivery: crate::browser_input::Delivery,
     deferred_batches:Vec<Vec<aluminos_input::Event>>,
     deferred_start:Option<u64>,
-    editor_snapshot:Option<(u64,u64,u64,u32,u32,u32,u32)>,
 }
-// SAFETY: constructor authenticates fixed foreground homes. The interaction
-// RefCell remains engine-only. State and seat are shared with the authenticated
+// The filesystem and interaction state are only accessed on the foreground owner.
 // compositor under IRQ-masked mutexes; neither lock spans foreign execution.
 // ExecutorWake resolves only the calling CPU's scheduler, never a remote Core.
 unsafe impl Sync for BrowserOwner {}
@@ -127,21 +142,13 @@ impl BrowserOwner {
         frame.controls=controls;
         let _mask=self.irq_mask();self.shell_frames.lock().submit(frame);true
     }
-    fn shell_submission(&self)->Option<alloc::sync::Arc<shell_frames::Capture>> {
-        {
-            self.assert_owner();let id=self.shell_frame.load(Ordering::Relaxed);
-            let _mask=self.irq_mask();self.shell_frames.lock().get(id)
-        }
-    }
     /// # Safety
     /// Host/Frames/scheduler/device/network/window must be the real admitted resources.
     /// Frames and their unchanged Normal WB RW/NX mappings remain retained.
-    /// Called on the registered running engine task (never dispatcher); owner is
+    /// Called on the registered foreground task (never dispatcher); owner is
     /// its authentic Thread::id. Context hook proves admitted fixed foreground homes, outside
     /// IRQ/panic and without migration. Local remains sole-CPU; Homes must
     /// authenticate every producer. All RefCell/device services remain owner-only. Hooks cannot allocate, yield or reenter.
-    /// Authenticate route, roots, wall time and entropy before transfer. Callback
-    /// addresses are authentic image-lifetime nonthrowing C++ entry points.
     /// Leak/pin this owner forever before activation; no unwinding/foreign exit
     /// across service calls. Dispatcher drives Host timers and Scheduler::run.
     pub unsafe fn new(
@@ -151,6 +158,7 @@ impl BrowserOwner {
         owner: ThreadId,
         hooks: Hooks,
         devices: alloc::vec::Vec<crate::input_device::NativeInput>,
+        filesystem: &'static crate::personality_backend::Backend,
         mut inputs: Inputs,
     ) -> Self {
         let scheduler=scheduler.into();
@@ -162,16 +170,8 @@ impl BrowserOwner {
             host,
             saved: Some(saved),
         };
-        if !crate::browser_route::valid_fixture(&inputs.route)
-            || inputs.roots.is_empty()
-            || inputs.view_id == 0
-        {
-            (hooks.fatal)()
-        }
         let wake = ExecutorWake::new(scheduler,owner).unwrap_or_else(|_| (hooks.fatal)());
-        let callbacks = inputs.callbacks;
         let runtime = Activation::new(hooks.fatal);
-        let identity = aluminos_browser_services::Activation::new(hooks.fatal);
         let output_timing = inputs.gpu.as_ref().map(|device| {
             (0..device.output_count()).map(|index| {
                 let (display,head,mode)=device.output_mode(index).unwrap_or_else(|_|(hooks.fatal)());
@@ -192,6 +192,7 @@ impl BrowserOwner {
         let result = Self {
             host,
             frames,
+            filesystem,
             wake,
             hooks,
             state: crate::local_lock::LocalLock::new(state),
@@ -200,22 +201,19 @@ impl BrowserOwner {
             output_timing,
             refresh_request:AtomicU64::new(0),
             compositor_stop:AtomicU64::new(0),
-            surfaces: crate::native_surfaces::Registry::new(),
-            callbacks,
             usb_consumer:spin::Mutex::new((false,None)),
             usb_services:spin::Mutex::new(Vec::new()),
             runtime,
-            identity,
             shell_frames:spin::Mutex::new(shell_frames::Frames::new()),
-            shell_frame:AtomicU64::new(0),
             compositor:AtomicU64::new(0),
+            compositor_thread: AtomicPtr::new(ptr::null_mut()),
+            compositor_ready: AtomicBool::new(false),
             compositor_epoch:AtomicU64::new(0),
-            compositor_deadline:AtomicU64::new(0),
             compositor_wait:spin::Once::new(),
             foreground_wake:core::sync::atomic::AtomicBool::new(false),
-            last_occluded_gpu_pump:AtomicU64::new(0),
+            next_tick: AtomicU64::new(0),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
-            inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,editor_snapshot:None}),
+            inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None}),
         };
         drop(mask);
         result
@@ -225,10 +223,6 @@ impl BrowserOwner {
     }
     pub(crate) fn cpu_time(&self, cpu: usize) -> Option<aluminos_native_services::CpuTime> {
         crate::smp_runtime::cpu_time(cpu, self.host)
-    }
-    pub(crate) fn probe_runtime(&self)->&'static OwnerRuntime{self.runtime.get()}
-    pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
-        self.state(|s| s.probe_http_retirement())
     }
     #[track_caller]
     pub fn die(&self) -> ! {
@@ -250,32 +244,33 @@ impl BrowserOwner {
     /// composition closure ends; no foreign callback is made under its borrow.
     pub(crate) fn composition_changed(&self) {
         self.assert_owner();
-        let (focused,primary,surfaces)=self.state(|s|{
+        let (focused,surfaces)=self.state(|s|{
             s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
-            s.render();s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-            (s.desktop.focused(),s.browser_window(),s.decoration_views.keys().copied().chain(s.desktop.popup_views()).collect::<alloc::vec::Vec<_>>())
+            s.render();s.present_output(self.host).unwrap_or_else(|_|self.die());
+            (s.desktop.focused(),s.decoration_views.keys().copied().chain(s.desktop.popup_views()).collect::<alloc::vec::Vec<_>>())
         });
         let _mask=self.irq_mask();let mut input=self.inputs.lock();
         let NativeSeat{routing,pending,..}=&mut *input;
         routing.retain_surfaces(&surfaces,pending);
-        routing.composition_focus(focused,primary,pending);
+        routing.composition_focus(focused,None,pending);
     }
     pub(crate) fn shell_focus_view(&self,window:aluminos_desktop::WindowId) {
         self.workspace_focus(Some(window));
     }
     pub(crate) fn workspace_focus(&self,window:Option<aluminos_desktop::WindowId>) {
-        let primary=self.state(|s|s.browser_window());
         let _mask=self.irq_mask();let mut input=self.inputs.lock();
         let NativeSeat{routing,pending,..}=&mut *input;
-        routing.focus_view(window,primary,pending);
+        routing.focus_view(window,None,pending);
+    }
+    pub(crate) fn filesystem(&self) -> &crate::personality_backend::Backend {
+        self.assert_owner();
+        self.filesystem
     }
     pub(crate) fn attach_shell(&self,view:u64) {
         self.assert_owner();
-        let resize=self.state(|s|s.attach_shell(view,&self.surfaces).unwrap_or_else(|_|self.die()));
-        let primary=self.state(|s|s.browser_window());
-        let _mask=self.irq_mask();let mut input=self.inputs.lock();
-        let NativeSeat{routing,pending,..}=&mut *input;
-        routing.enable_shell();routing.focus_view(Some(primary),primary,pending);pending.push_back(resize);
+        self.state(|s|s.attach_shell(view));
+        let _mask=self.irq_mask();
+        self.inputs.lock().routing.enable_shell();
     }
     #[track_caller]
     pub fn assert_owner(&self) {
@@ -305,15 +300,18 @@ impl BrowserOwner {
         }
         let input=input(s);
         let redraw=input.is_some_and(|(_,redraw)|redraw);
-        let progressed=!published.is_empty() || input.is_some();
-        if !published.is_empty() || redraw {
-            s.render();
+        let render=!published.is_empty() || redraw;
+        // Closing or hiding a window may have rendered the exposed desktop
+        // before this batch, with no producer left to submit another frame.
+        let present=render || s.has_output_damage();
+        if present {
+            if render {s.render();}
             if let Some((start,true))=input {crate::ux_trace::record(self.host.now_ns(),41,0,start,0);}
-            s.queue_output(&self.surfaces,self.host,crate::browser_services::FrameSignals {publications:published,inputs:input.into_iter().collect()}).unwrap_or_else(|_|self.die());
+            s.queue_output(self.host,crate::browser_services::FrameSignals {publications:published,inputs:input.into_iter().collect()}).unwrap_or_else(|_|self.die());
         } else if let Some((start,redraw))=input {
             crate::ux_trace::record(self.host.now_ns(),42,0,start,u64::from(redraw));
         }
-        progressed
+        present || input.is_some()
     }
     pub fn irq_mask(&self) -> IrqMask<'_> {
         self.check();
@@ -354,18 +352,7 @@ impl BrowserOwner {
         if !runtime.quit_requested() { self.die(); }
         runtime.dispatch_one(); // quit only destroys queued captures, never runs them
         if !runtime.retired_after_quit() { return false; }
-        self.state(|s| s.retire_http(self.immortal()))
-    }
-    fn poll_http(&self) {
-        let tasks = self.state(|s| s.native_completions(self.immortal()));
-        for task in tasks {
-            // SAFETY: owner-local capture retains its Supervisor Delivery and
-            // borrowed descriptors; reserved capacity covers every live lease.
-            if unsafe { self.runtime.get().try_enqueue_native(task) }.is_err() { self.die(); }
-        }
-    }
-    pub fn callbacks(&self) -> Callbacks {
-        self.callbacks
+        self.state(|s| s.retire_http())
     }
     /// Ensure capacity for one contiguous raster allocation before entering the registry.
     /// This is explicit desktop resource growth, never an allocator hook.
@@ -381,12 +368,53 @@ impl BrowserOwner {
     pub unsafe fn activate(&'static self, runtime: &'static OwnerRuntime) {
         self.assert_owner();
         self.runtime.install(runtime);
-        self.identity.install(self);
-        QUEUE.install(runtime);
-        SERVICES.install(self);
-        let _mask=self.irq_mask();
-        let interaction=Box::leak(Box::new(aluminos_browser_interaction::Runtime::new(self)));
-        INTERACTION.install(interaction)
+        SERVICES.call_once(|| self);
+    }
+    pub(crate) fn enter_native(&self) -> IrqMask<'_> {
+        self.assert_owner();
+        self.irq_mask()
+    }
+    pub(crate) fn with_interaction<R>(&self, f:impl FnOnce(&mut aluminos_interaction::Interaction)->R)->R {
+        self.assert_owner();
+        f(&mut self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die()))
+    }
+    fn immortal(&self)->&'static Self { shell_owner() }
+    pub(crate) fn dispatch_desktop(&self) {
+        self.next_tick.store(self.host.now_ns().saturating_add(16_000_000),Ordering::Relaxed);
+        self.runtime.get().dispatch_one();
+    }
+    pub(crate) fn start_compositor(&self) {
+        use aluminos_libc_thread_runtime::NativeServices as _;
+        self.assert_owner();
+        if self.has_gpu() {
+            let threads = crate::application_runtime::THREADS.get();
+            let home = threads.current_home().expect("GPU owner CPU");
+            let mut handle = ptr::null_mut();
+            let previous = threads.exchange_creation_home(Some(home)).expect("compositor CPU");
+            // SAFETY: libc installs TLS for Mesa. The owner lives through the sole join.
+            let rc = unsafe { aluminos_libc_thread_create(8 << 20, run_compositor, ptr::null_mut(), &mut handle) };
+            threads.exchange_creation_home(previous).expect("restore creation CPU");
+            assert_eq!(rc, 0);
+            self.compositor_thread.store(handle, Ordering::Release);
+            while !self.compositor_ready.load(Ordering::Acquire) {
+                crate::browser_guest::current_scheduler().yield_now();
+            }
+        }
+    }
+    pub(crate) fn join_compositor(&self) {
+        self.assert_owner();
+        if self.has_gpu() {
+            self.request_compositor_stop();
+            let handle = self.compositor_thread.swap(ptr::null_mut(), Ordering::AcqRel);
+            assert!(!handle.is_null());
+            // SAFETY: the foreground owner consumes the join handle exactly once.
+            assert_eq!(unsafe { pthread_join(handle, ptr::null_mut()) }, 0);
+            assert!(self.compositor_stopped());
+        } else {
+            while !self.state(|s|s.poll_pending_output().expect("display retirement")) {
+                crate::browser_smp::homes().current().unwrap().yield_now();
+            }
+        }
     }
     pub(crate) fn has_gpu(&self) -> bool { self.gpu.is_some() }
     pub(crate) fn with_gpu<T>(&self,run:impl FnOnce(&mut crate::browser_gpu::Backend)->T)->T {
@@ -416,10 +444,7 @@ impl BrowserOwner {
         // Ordinary input progress deliberately does not wait for other outputs.
         // Terminal retirement must instead finish every submitted GPU frame.
         if !self.with_gpu(|gpu|gpu.retirement_ready()).unwrap_or_else(|_|self.die()) {return false;}
-        // State carries the matching publication/input acknowledgement. Do not
-        // claim stopped while its submitted layout still awaits retirement.
         if !self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die())) {return false;}
-        if !self.with_gpu(|gpu|gpu.drain_painting()).unwrap_or_else(|_|self.die()) {return false;}
         let (buffers,bytes)=self.with_gpu(|gpu|gpu.shutdown()).unwrap_or_else(|_|self.die());
         crate::browser_guest::native_failure(format_args!("gpu-compositor stopped buffers={buffers} bytes={bytes} pending=0"));
         crate::mesa_runtime::clear_stack();
@@ -427,7 +452,6 @@ impl BrowserOwner {
         true
     }
     pub(crate) fn application_time(&self)->u64 {self.host.now_ns()}
-    pub(crate) fn application_frames(&self)->&'static crate::frame_owner::Frames {self.frames}
     pub(crate) fn import_window_image(&self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32>{
         self.with_gpu(|gpu|unsafe{gpu.import_window_image(image)})
     }
@@ -460,7 +484,6 @@ impl BrowserOwner {
         {
             Some(crate::derpl_bridge::bs_next_deadline(now, 0, 250_000_000))
         } else {
-            let visible = self.state(|s| s.has_visible_gpu_view());
             let gpu_active = self.gpu.is_some()
                 && self.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
 
@@ -485,12 +508,7 @@ impl BrowserOwner {
                 _ => Profile::Balanced,
             };
             let poll_ns = compositor_deadline::poll_interval(activity, profile);
-            let renderer_deadline = if visible {
-                self.compositor_deadline.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            Some(crate::derpl_bridge::bs_next_deadline(now, renderer_deadline, poll_ns))
+            Some(crate::derpl_bridge::bs_next_deadline(now, 0, poll_ns))
         };
         deadline
     }
@@ -528,29 +546,7 @@ impl BrowserOwner {
                 gpu_progress = true;
             }
         }
-        // Admit page work after retiring the previous composition and before
-        // input can submit the next one. Otherwise continuous window motion
-        // keeps pending=true at every producer poll and starves page raster.
-        // Only throttle when a fullscreen native window occludes every browser
-        // view (`scanout_exclusive`); visible browser views always render at
-        // native cadence while idle WebContent packs automatically onto LP-E.
-        if self.gpu.is_some() {
-            let now = self.host.now_ns();
-            let should_pump = crate::browser_guest::shutdown_requested()
-                || self.state(|s| s.has_visible_gpu_view())
-                || now.saturating_sub(self.last_occluded_gpu_pump.load(Ordering::Relaxed)) >= 250_000_000;
-            if should_pump {
-                self.last_occluded_gpu_pump.store(now, Ordering::Relaxed);
-                unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;}
-                gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};
-            }
-        }
-        if self.gpu.is_some() && let Some((image,capture,revision,damage))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
-            crate::browser_guest::native_failure(format_args!("gpu-painting import error={error}"));self.die()
-        }) {
-            gpu_progress=true;
-            self.state(|s|s.adopt_gpu_image(image,&capture,revision,damage)).unwrap_or_else(|_|self.die());
-        }
+        if self.has_gpu() { self.with_gpu(|gpu|gpu.service_display()); }
         let progressed;
         let ready=self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die()));
         if ready && self.gpu.is_none() && crate::browser_gpu::screenshot_pending() {
@@ -562,7 +558,7 @@ impl BrowserOwner {
             let mut input=self.inputs.lock();
             let mode=self.state(|s| {
                 let mode=s.poll_output(|bytes|self.ensure_heap(bytes)).unwrap_or_else(|_|self.die());
-                if mode.is_some() {s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}
+                if mode.is_some() {s.present_output(self.host).unwrap_or_else(|_|self.die());}
                 crate::desktop_window::sync_session(s);
                 (mode,s.output_suspended())
             });
@@ -572,7 +568,7 @@ impl BrowserOwner {
                 if suspended {routing.suspend_output(pending);}
                 else {routing.replace_output_commands(pending,resizes);}
             }
-            // Keep draining physical reports while DOM delivery is BUSY. The
+            // Keep draining physical reports while input delivery is BUSY. The
             // device ring is smaller than the owner queue; pausing device polls
             // here loses key/release reports during a burst.
             {
@@ -687,7 +683,6 @@ impl BrowserOwner {
                 crate::browser_guest::native_failure(format_args!("gpu-submit failed index={index} serial={serial} error={error}"));
                 self.die()
             });
-            {unsafe extern "C" {fn aluminos_gpu_renderer_activity();} unsafe {aluminos_gpu_renderer_activity();}}
             drop(frame);
             gpu_progress=true;
         }
@@ -731,9 +726,9 @@ impl BrowserOwner {
         }
     }
     fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
-        use crate::browser_input::{Command,Dispatch};
+        use crate::browser_input::Dispatch;
         // Once system shutdown starts, drain physical releases without
-        // entering DOM objects whose producers are already being joined.
+        // entering clients whose producers are already being joined.
         if crate::browser_guest::shutdown_requested() {return Ok(Dispatch::Rejected(2));}
         if crate::browser_input::requests_usb_write_watch(command) {
             let _mask=self.irq_mask();for device in &mut self.inputs.lock().devices {device.storage_write_watch();}
@@ -759,21 +754,8 @@ impl BrowserOwner {
             crate::browser_guest::request_shutdown();
             return Ok(Dispatch::Completed);
         }
-        if crate::browser_diagnostics::BrowserProfile::AudioControls.selected() {
-            let key = match command {
-                Command::Key{key,state,..} | Command::ViewKey{key,state,..} |
-                Command::SurfaceKey{key,state,..} => Some((key,state)),
-                _ => None,
-            };
-            if let Some((aluminos_input::Key::Us(key @ ('d'|'f'|'m'|'j'|'n')),state))=key {
-                if state != aluminos_input::KeyState::Pressed {return Ok(Dispatch::Completed);}
-                self.assert_owner();
-                let action=match key {'d'=>1,'f'=>2,'m'=>3,'j'=>4,'n'=>5,_=>unreachable!()};
-                return crate::native_virtio_audio::diagnostic_control(action).map(|()|Dispatch::Completed);
-            }
-        }
         if let Some(result)=crate::shell_native::dispatch(self,command) {return result;}
-        crate::browser_input::dispatch(command)
+        Ok(Dispatch::Rejected(2))
     }
     fn service_input(&self) {
         self.assert_owner();
@@ -802,74 +784,6 @@ impl BrowserOwner {
         if let Err(status)=result {
             crate::browser_guest::native_failure(format_args!("input status={status}"));self.die()
         }
-        if !crate::browser_guest::shutdown_requested() {
-            self.refresh_input_overlay();
-        }
-    }
-    pub(crate) fn active_input_view(&self)->Option<u64> {
-        let (surface,target)={let _mask=self.irq_mask();let inputs=self.inputs.lock();(inputs.routing.active_surface(),inputs.routing.active_view())};
-        // A native client has a shell registry ID for its frame, but no
-        // browser editor. Only actual frontend views own preedit snapshots.
-        self.state(|s| {
-            let view = match (surface, target) {
-                (Some(view), _) => view,
-                (None, None) => 1,
-                (None, Some(None)) => s.shell_view?,
-                (None, Some(Some(window))) => s.window_registry.live()
-                    .find(|(_, _, w, _, closing)| *w == window && !closing)?.1.0,
-            };
-            if s.window_for_view(view).is_some_and(|w| s.sdl_windows.native_id(w).is_some()) {
-                return None;
-            }
-            (surface.is_none() || s.accepts_view(view)).then_some(view)
-        })
-    }
-    pub fn refresh_input_overlay(&self) {
-        self.assert_owner();
-        crate::browser_input::overlay(self).unwrap_or_else(|status| {
-            crate::browser_guest::native_failure(format_args!("overlay status={status}"));self.die()
-        });
-    }
-    pub(crate) fn observe_editor(&self,snapshot:&crate::browser_input::Snapshot) {
-        let key=(snapshot.view_id,snapshot.editor_id,snapshot.session.generation,snapshot.focused,snapshot.selection_start,snapshot.selection_end,snapshot.composing);
-        let changed={let _mask=self.irq_mask();let mut input=self.inputs.lock();
-            if input.editor_snapshot==Some(key) {false}else{input.editor_snapshot=Some(key);true}};
-        if changed {crate::browser_guest::native_failure(format_args!("editor-snapshot view={} editor={} generation={} focused={} selection={}..{} composing={}",key.0,key.1,key.2,key.3,key.4,key.5,key.6));}
-    }
-    pub fn update_preedit(&self,snapshot:&crate::browser_input::Snapshot,bytes:&[u8])->Result<(),u32> {
-        self.state(|s| {
-            if s.update_preedit(snapshot,bytes).map_err(|_|15u32)? {
-                s.present_output(&self.surfaces,self.host).map_err(|_|8u32)?;
-                // Finite test-browser observation: acknowledge the complete
-                // authentic C++ snapshot only after actual native presentation.
-                if snapshot.focused!=0 && snapshot.composing!=0 && bytes==b"nihao" {
-                    crate::browser_guest::native_failure(format_args!("preedit=nihao presented"));
-                }
-            }
-            Ok(())
-        })
-    }
-    pub(crate) fn close_primary_browser_for_desktop(&self) {
-        self.assert_owner();
-        let changed = self.state(|s| {
-            let Some(app) = s.window_registry.app_for_view(aluminos_desktop::shell::ViewId(1)) else {
-                return None;
-            };
-            let Ok(token) = s.window_registry.begin_close(app) else { return None; };
-            let previous_focus = s.desktop.focused();
-            if !s.window_registry.finish_close(&mut s.desktop, token, true).ok()? {
-                return None;
-            }
-            s.browser_frames.remove(&1);
-            s.retire_configures();
-            s.shell_revision = s.shell_revision.checked_add(1).expect("shell revision");
-            let focus = s.desktop.focused();
-            Some((previous_focus != focus).then_some(focus))
-        });
-        if let Some(changed_focus) = changed {
-            if let Some(focus) = changed_focus { self.workspace_focus(focus); }
-            self.composition_changed();
-        }
     }
     pub(crate) fn refresh_choices(&self,index:usize)->&[u32] {
         self.output_timing.get(index).map_or(&[],|(_,_,rates)|rates.as_slice())
@@ -884,9 +798,6 @@ impl BrowserOwner {
         self.notify_compositor();
         true
     }
-    pub fn clear_preedit(&self) {
-        self.state(|s| {if s.clear_preedit(){s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}})
-    }
     pub(crate) fn output_timing(&self,index:usize)->Option<(u64,u32)> {
         self.assert_owner();
         self.output_timing.get(index).map(|(id,rate,_)|(*id,rate.load(Ordering::Acquire) as u32))
@@ -895,25 +806,6 @@ impl BrowserOwner {
         self.assert_state_context();
         let _mask = self.irq_mask();
         self.state.with(f)
-    }
-    fn surfaces<R>(&self, operation: &str, f: impl FnOnce(&crate::native_surfaces::Registry<ThreadId>) -> Result<R, crate::native_surfaces::Error>) -> R {
-        self.check();
-        let _mask = self.irq_mask();
-        f(&self.surfaces).unwrap_or_else(|error| {
-            crate::browser_guest::native_failure(format_args!("surface operation={operation} error={error:?}"));
-            self.die()
-        })
-    }
-    fn immortal(&self) -> &'static Self {
-        self.identity.get()
-    }
-    /// # Safety
-    /// Task captures obey the executor's owner/callback lifetime contract. On
-    /// Err ownership remains with the caller; no capture was run or destroyed.
-    pub(crate) unsafe fn try_enqueue(&self,task:BrowserTask)->Result<(),BrowserTask> {
-        self.assert_owner();
-        // SAFETY: forwarded unchanged from the caller; rejection retains ownership.
-        unsafe {self.runtime.get().try_enqueue(task)}
     }
     pub(crate) fn start_http_service(&self) {
         self.assert_owner();
@@ -996,7 +888,6 @@ impl BrowserOwner {
     /// Pump/drain captures before releasing C++ dependencies (owner is immortal).
     pub fn shutdown(&self) {
         self.finish_usb_consumer(true);
-        self.request_compositor_stop();
         crate::browser_smp::detach_input();
         self.state(|s| s.shutdown());
     }
@@ -1006,13 +897,9 @@ unsafe impl NativeServices for BrowserOwner {
     fn observe(&self, event: aluminos_executor::Observation) {
         crate::browser_idle::COUNTERS.observe(event);
     }
-    fn timer_trace(&self) -> bool { crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() }
-    fn timer_trace_now_ns(&self)->u64 {self.host.now_ns()}
-    fn timer_dispatched(&self, due:u64, start:u64) {
-        crate::deadline_trace::timer(due,start);
-    }
     fn should_yield(&self) -> bool {
-        self.foreground_wake.swap(false, Ordering::AcqRel)
+        self.foreground_wake.swap(false, Ordering::AcqRel) || crate::browser_guest::shutdown_requested()
+            || self.host.now_ns() >= self.next_tick.load(Ordering::Relaxed)
     }
     type Mask<'a> = IrqMask<'a>;
     fn mask(&self) -> Self::Mask<'_> {
@@ -1036,9 +923,8 @@ unsafe impl NativeServices for BrowserOwner {
     fn poll(&self) {
         crate::desktop_window::sync_clipboard(self);
         self.finish_usb_consumer(false);
-        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_http_probe::progress(0); }
         let started=self.host.now_ns();
-        self.poll_http();
+        self.state(|s|s.http_channel()).drain();
         let network_done=self.host.now_ns();
         // Only the device-backed compositor moves input service off this
         // owner. A CPU-rendered shell still drains its physical input here.
@@ -1085,13 +971,14 @@ unsafe impl NativeServices for BrowserOwner {
             if self.idle_trace() { crate::browser_idle::COUNTERS.add(crate::browser_idle_counters::Counter::InputReady,1); }
             return;
         }
+        let tick = self.next_tick.load(Ordering::Relaxed);
+        let deadline_ns = Some(deadline_ns.unwrap_or(tick).min(tick));
         let deadline=if interrupt_input {deadline_ns} else {
             let poll=self.host.now_ns().checked_add(10_000_000).unwrap_or_else(||self.die());
             Some(deadline_ns.unwrap_or(poll).min(poll))
         };
         // The shared native adapter arbitrates compare/registration with remote
         // wake under WaitDomain exclusion; no service borrow spans the switch.
-        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_smp_probe::before_wait(); }
         let wait_start = self.host.now_ns();
         if self.idle_trace() { crate::browser_idle::COUNTERS.wait_enter(wait_start,deadline); }
         let previous = crate::application_runtime::foreground_wait_begin();
@@ -1102,7 +989,6 @@ unsafe impl NativeServices for BrowserOwner {
             let outcome=match _outcome {aluminos_scheduler::WaitResult::Changed=>Outcome::Changed,aluminos_scheduler::WaitResult::Woken=>Outcome::Woken,aluminos_scheduler::WaitResult::TimedOut=>Outcome::TimedOut};
             crate::browser_idle::COUNTERS.wait_return(wait_start,self.host.now_ns(),outcome);
         }
-        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_smp_probe::after_wait(); }
     }
     fn notify(&self) {
         self.check();
@@ -1112,7 +998,6 @@ unsafe impl NativeServices for BrowserOwner {
             crate::browser_idle::COUNTERS.add(Counter::Notify,1);
             crate::browser_idle::COUNTERS.add(Counter::Awoken,_awoken as u64);
         }
-        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_smp_probe::notified(); }
     }
     #[track_caller]
     fn fatal(&self) -> ! {
@@ -1120,325 +1005,22 @@ unsafe impl NativeServices for BrowserOwner {
     }
 }
 
-unsafe impl Services for BrowserOwner {
-    unsafe fn start(&self, r: *const Request) -> u32 {
-        self.assert_owner();
-        let _ = self.runtime.get();
-        if r.is_null() {
-            return 8;
-        }
-        self.state(|s| unsafe { s.start(self, &*r, self.now_ms()) })
-    }
-    unsafe fn start_streamed(&self, request: *const Request, proxy: Option<(alloc::string::String, u16)>, policy: bool) -> u32 {
-        self.assert_owner();
-        let _ = self.runtime.get();
-        if request.is_null() { return 8; }
-        self.state(|state| unsafe { state.start_streamed(self, &*request, self.now_ms(), proxy, policy) })
-    }
-    fn start_ws(&self, copy: impl FnOnce() -> Result<(aluminos_browser_services::ParsedOrigin,
-        aluminos_http::worker::WsRequest, Option<(alloc::string::String, u16)>), aluminos_browser_services::Error>) -> u64 {
-        self.assert_owner();
-        self.state(|state| match copy() {
-            Ok((origin, request, proxy)) => state.start_ws(origin, request, proxy),
-            Err(_) => 0,
-        })
-    }
-    fn control_ws(&self, id: u64, copy: impl FnOnce() -> Result<aluminos_browser_services::WebSocketControl, aluminos_browser_services::Error>) -> u32 {
-        self.assert_owner();
-        self.state(|state| match copy() {
-            Ok(control) => state.control_ws(id, control),
-            Err(error) => error as u32,
-        })
-    }
-    fn allow_destination(&self, id: u64) -> u32 {
-        self.assert_owner();
-        self.state(|state| state.allow_destination(id))
-    }
-    fn pause_response(&self, id: u64, paused: bool) -> u32 {
-        self.assert_owner();
-        self.state(|state| state.pause_response(id, paused))
-    }
-    fn cancel(&self, id: u64) {
-        self.state(|s| s.cancel(id));
-    }
-    unsafe fn present(&self, f: Frame) {
-        self.assert_owner();
-        let _ = self.runtime.get();
-        if f.release.is_none() {
-            self.die()
-        }
-        // consume_frame releases after processor returns, including every normal
-        // rejection. No state/Host/IRQ borrow spans the foreign release callback.
-        let before = self.host.now_ns();
-        let trace_view=f.view_id;
-        let mut composed_ns=0;
-        let mut scanout_ns=0;
-        let mut published=false;
-        let shown = unsafe {
-            aluminos_browser_services::consume_frame(f, |f| {
-                // Reject malformed descriptors before acquiring more memory;
-                // the foreign owner is released by consume_frame on every exit.
-                let row=(f.width as usize).checked_mul(4).ok_or(())?;
-                let length=f.stride.checked_mul(f.height as usize).ok_or(())?;
-                let copied=row.checked_mul(f.height as usize).ok_or(())?;
-                if f.format!=1 || f.alpha_type!=1 || f.width==0 || f.height==0
-                    || f.stride<row || length>isize::MAX as usize || f.pixels.is_null()
-                    || (f.pixels as usize).checked_add(length).is_none()
-                    || !self.state(|s|s.accepts_view(f.view_id)) {return Err(());}
-                self.ensure_heap(copied)?;
-                let submission=self.shell_submission();
-                self.state(|s| {
-                    let start=self.host.now_ns();
-                    if !s.present(f,submission)? {return Ok(());}
-                    let composed=self.host.now_ns();
-                    composed_ns=composed.saturating_sub(start);
-                    let result=s.present_output(&self.surfaces,self.host).map_err(|_| ());
-                    published=result.is_ok();
-                    scanout_ns=self.host.now_ns().saturating_sub(composed);
-                    result
-                })
-            })
-        };
-        if published {trace_presented(self.host.now_ns(),trace_view);}
-        if shown.is_err() {
-            crate::browser_guest::native_failure(format_args!("presentation rejected"));
-        }
-        if crate::browser_diagnostics::verbose_diagnostics() {
-            let now = self.host.now_ns();
-            crate::browser_guest::native_failure(format_args!("presentation ok={} ns={} elapsed-ns={} compose-ns={composed_ns} scanout-ns={scanout_ns}",
-                shown.is_ok(), now, now.saturating_sub(before)));
-        }
-    }
-}
-
-fn activation_fatal() -> ! {
-    crate::component_runtime::fatal("browser-owner-activation")
-}
-aluminos_browser_runtime::export_browser_runtime!(
-    QUEUE,
-    BrowserOwner,
-    QUEUE_CAPACITY,
-    activation_fatal
-);
-aluminos_browser_services::export_browser_services!(SERVICES, BrowserOwner, activation_fatal);
-
-// SAFETY: same sole authenticated engine owner and real Host mask as the queue.
-// This exclusively borrows the persistent system Interaction, never calls C++,
-// pumps or schedules while the borrow is live.
-unsafe impl aluminos_browser_interaction::NativeServices for BrowserOwner {
-    type Mask=IrqMask<'static>;
-    fn is_owner(&self)->bool {(self.hooks.context)() && self.wake.is_owner().unwrap_or_else(|_|self.die())}
-    fn enter_native(&self)->Self::Mask {self.assert_owner();self.immortal().irq_mask()}
-    fn with_interaction<R>(&self,f:impl FnOnce(&mut aluminos_interaction::Interaction)->R)->R {
-        self.assert_owner();
-        f(&mut self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die()))
-    }
-    fn fatal(&self)->! {self.die()}
-}
-aluminos_browser_interaction::export_browser_interaction!(INTERACTION,BrowserOwner,activation_fatal);
-
-// Native surface ABI. Caller obligations are in surface-v1.h and ADR0097.
-// Context is checked on every call; only begin/create lend writable bytes and
-// only finish ends that lease. No foreign callback runs under a native borrow.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32) -> crate::native_surfaces::WriteView {
-    let owner = SERVICES.get();
-    owner.assert_owner();
-    use crate::native_surfaces::WriteView;
-    if width == 0 || height == 0 || !owner.state(|s| s.accepts_view(view)) {
-        return WriteView::UNAVAILABLE;
-    }
-    {
-        let _mask = owner.irq_mask();
-        crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
-    }
-    let layout = owner.state(|s| s.surface_layout(view,width, height));
-    // Reserve room for the complete decorated backing store before taking the
-    // registry lock. Pixel-copy paths already admit their own heap demand;
-    // zero-copy producer surfaces must do the same on initial creation/resize.
-    let (storage_width,storage_height)=layout.map(|l|(l.width,l.height)).unwrap_or((width,height));
-    let Some(bytes) = (storage_width as usize).checked_mul(storage_height as usize)
-        .and_then(|n| n.checked_mul(4)).filter(|&n| n <= aluminos_browser_services::PIXEL_ADDRESS_LIMIT)
-        else { return WriteView::UNAVAILABLE };
-    if owner.ensure_heap(bytes).is_err() { return WriteView::UNAVAILABLE; }
-    // Preserve the last visible pixels before retiring its retained reader.
-    if owner.state(|s| s.replace_backing_stores(view, |n| owner.ensure_heap(n))).is_err() {
-        return WriteView::UNAVAILABLE;
-    }
-    {
-        if let Some(layout) = layout {
-            crate::browser_guest::native_failure(format_args!("surface-layout output={}x{} body={},{} {}x{} stride={}",
-                layout.width, layout.height, layout.x, layout.y, width, height, layout.width as usize * 4));
-        }
-    }
-    let writer = owner.wake.current_id().unwrap_or_else(|_| owner.die());
-    let layout = layout.unwrap_or(crate::native_surfaces::Layout { width, height, x: 0, y: 0 });
-    let Ok(scheduler) = crate::smp_runtime::homes().current() else { return WriteView::UNAVAILABLE };
-    let prepared = crate::native_operation::run_owned(scheduler, move ||
-        crate::native_surfaces::Prepared::new(width, height, layout));
-    let Ok(Ok(prepared)) = prepared else { return WriteView::UNAVAILABLE };
-    owner.surfaces.install(view, prepared, writer).unwrap_or(WriteView::UNAVAILABLE)
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_bind(handle: u64, producer: usize) {
-    let owner = SERVICES.get();
-    owner.assert_owner();
-    owner.surfaces("bind", |s| s.bind(handle, producer, owner.wake.current_id().unwrap_or_else(|_|owner.die())));
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_begin(producer: usize) -> crate::native_surfaces::WriteView {
-    let owner = SERVICES.get();
-    owner.surfaces("begin", |s| s.begin(producer, owner.wake.current_id().unwrap_or_else(|_|owner.die())))
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_finish(handle: u64) {
-    let owner = SERVICES.get();
-    owner.surfaces("finish", |s| s.finish(handle, owner.wake.current_id().unwrap_or_else(|_|owner.die())));
-    crate::ux_trace::record(owner.host.now_ns(),8,0,handle,0);
-    if crate::browser_diagnostics::BrowserProfile::InputLatency.selected() {
-        crate::browser_guest::latency_record(format_args!("input-latency stage=paint-complete ns={} handle={handle}",owner.host.now_ns()));
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_release(handle: u64) {
-    let owner = SERVICES.get();
-    owner.surfaces("release", |s| s.release(handle));
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
-    let owner = SERVICES.get();
-    owner.assert_owner();
-    // Retain under the allocator mask and transfer directly to the scene. The
-    // producer may only reacquire after this Image is replaced/dropped.
-    let started=owner.host.now_ns();
-    let mask = owner.irq_mask();
-    let submission=owner.shell_submission();
-    let (composed,published)=owner.state(|s| {
-        if let Some((composed, copied, rectangles)) = s.present_surface(view, address, &owner.surfaces, owner.host, false)
-            .unwrap_or_else(|_| owner.die()) {
-            if crate::browser_diagnostics::verbose_diagnostics() {
-                crate::browser_guest::native_failure(format_args!("surface-scanout direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
-            }
-            return (composed,true);
-        }
-        let image = owner.surfaces("image", |s| s.image(view, address));
-        if !s.present_image(view, image,submission).unwrap_or_else(|_| owner.die()) {
-            return (started,false);
-        }
-        let composed=owner.host.now_ns();
-        s.present_output(&owner.surfaces,owner.host).unwrap_or_else(|_| owner.die());
-        (composed,true)
-    });
-    let finished=owner.host.now_ns();
-    drop(mask);
-    if published {trace_presented(owner.host.now_ns(),view);}
-    if published {
-        static COUNT: AtomicU64=AtomicU64::new(0);
-        static COMPOSE: AtomicU64=AtomicU64::new(0);
-        static SCANOUT: AtomicU64=AtomicU64::new(0);
-        let compose=COMPOSE.fetch_add(composed.saturating_sub(started),Ordering::Relaxed)+composed.saturating_sub(started);
-        let scanout=SCANOUT.fetch_add(finished.saturating_sub(composed),Ordering::Relaxed)+finished.saturating_sub(composed);
-        let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
-        if crate::browser_diagnostics::BrowserProfile::PageLoad.selected() {
-            crate::browser_guest::native_failure(format_args!("page-load-paint ns={finished} count={count}"));
-        }
-        if crate::browser_diagnostics::verbose_diagnostics() && count%64==0 { crate::browser_guest::native_failure(format_args!("native-presentation count={count} compose-total-ns={compose} scanout-total-ns={scanout}")); }
-    }
-}
-
-pub(crate) fn shell_owner()-> &'static BrowserOwner {SERVICES.get()}
-
-/// Observation-only scalar boundary used by the native shell, on its owner.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_ux_trace_v1_record(kind:u64,view:u64,operation:u64,detail:u64) {
-    let owner=SERVICES.get();owner.assert_owner();
-    if (1..=13).contains(&kind) || (15..=17).contains(&kind) || kind==22 {
-        crate::ux_trace::record(owner.host.now_ns(),kind,view,operation,detail);
-    }
-}
-
-static TRACE_PAGE_VIEWS: crate::local_lock::LocalLock<alloc::collections::BTreeMap<u64, u64>> =
-    crate::local_lock::LocalLock::new(alloc::collections::BTreeMap::new());
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_trace_page_view(page: u64, view: u64) {
-    TRACE_PAGE_VIEWS.with(|views| {
-        if view == 0 { views.remove(&page); } else { views.insert(page, view); }
-    });
-}
-
-/// User Timing belongs to the WebContent task, not the shell owner. The
-/// recorder only reads the shared monotonic clock and writes bounded scalars;
-/// it never borrows the browser model or invokes a foreign callback.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_user_timing_v1_record(page:u64,name_hash:u64) {
-    let Some(view) = TRACE_PAGE_VIEWS.with(|views| views.get(&page).copied()) else { return };
-    let owner=SERVICES.get();owner.check();
-    let now=owner.host.now_ns();
-    if crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() {
-        crate::deadline_trace::user_mark(name_hash,now);
-    }
-    crate::ux_trace::record(now,22,view,name_hash,0);
-}
-
-// Frame watermarks are carried by the compositor callback, never sampled from
-// the current model at presentation time (which could already be newer).
-fn trace_presented(ns:u64,view:u64) {
-    let owner = SERVICES.get();
-    if owner.gpu.is_some() {
-        owner.state(|s|s.gpu_publication(view,crate::ux_trace::frame_revision()));
-        owner.notify_compositor();
-        return;
-    }
-    owner.state(|s|s.observe_shell_scanout(ns));
-    let revision=crate::ux_trace::frame_revision();
-    crate::ux_trace::record(ns,if revision==0 {9} else {14},view,revision,0);
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_ux_trace_v1_revision()->u64 {
-    SERVICES.get().assert_owner();crate::ux_trace::revision()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_ux_trace_v1_enter_frame(revision:u64)->u64 {
-    SERVICES.get().assert_owner();crate::ux_trace::enter_frame(revision)
-}
-
-// Raster commands retain the exact UI layout they were recorded against.
-// These handle operations are callable by admitted rendering workers; only
-// frame entry and publication run on the authentic engine owner.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_frame_v1_capture(view:u64,width:u32,height:u32)->u64 {
-    let owner=SERVICES.get();owner.assert_owner();let _mask=owner.irq_mask();
+static SERVICES:spin::Once<&'static BrowserOwner> = spin::Once::new();
+pub(crate) fn shell_owner()->&'static BrowserOwner { SERVICES.get().copied().expect("desktop owner") }
+pub fn aluminos_shell_frame_v1_capture(view:u64,width:u32,height:u32)->u64 {
+    let owner=shell_owner();owner.assert_owner();let _mask=owner.irq_mask();
     let (configure,regions)=owner.state(|s| {
-        if let Some(parent)=s.browser_frame_parent(view) {(s.browser_frames[&parent].generation,Vec::new())}
-        else if s.decoration_views.contains_key(&view) {s.decoration_regions.get(&view).cloned().unwrap_or((u64::MAX,Vec::new()))}
+        if s.decoration_views.contains_key(&view) {s.decoration_regions.get(&view).cloned().unwrap_or((u64::MAX,Vec::new()))}
         else {(s.desktop.popup_capture_configure(view).unwrap_or_else(||s.applied_configure(view)),Vec::new())}
     });
     owner.shell_frames.lock().capture_regions(view,configure,(width,height),regions)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_frame_v1_retain(id:u64) {
-    let owner=SERVICES.get();owner.check();let _mask=owner.irq_mask();owner.shell_frames.lock().retain(id);
-}
-#[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_frame_v1_release(id:u64) {
-    let owner=SERVICES.get();owner.check();let _mask=owner.irq_mask();owner.shell_frames.lock().release(id);
+    let owner=shell_owner();owner.check();let _mask=owner.irq_mask();owner.shell_frames.lock().release(id);
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_shell_frame_v1_enter(id:u64)->u64 {
-    let owner=SERVICES.get();owner.assert_owner();owner.shell_frame.swap(id,Ordering::Relaxed)
-}
-
-/// Browser owner stops rendering services before requesting GPU retirement.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_compositor_v1_request_stop() {
-    SERVICES.get().request_compositor_stop();
-}
-
-/// Dedicated compositor entry; called once by the native pthread bootstrap.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_compositor_v1_enter() {
-    let owner=SERVICES.get();owner.check();
+fn aluminos_compositor_v1_enter() {
+    let owner=shell_owner();owner.check();
     let id=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get();
     if owner.wake.is_owner().unwrap_or_else(|_|owner.die())
         || owner.compositor.compare_exchange(0,id,Ordering::AcqRel,Ordering::Acquire).is_err() {owner.die();}
@@ -1449,13 +1031,12 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
     {
         crate::browser_guest::mesa_compiler_enter();
         let driver=owner.with_gpu(|gpu|gpu.start()).unwrap_or_else(|error|{crate::browser_guest::native_failure(format_args!("gpu-compositor-create error={error}"));owner.die()});
-        {unsafe extern "C" {fn aluminos_gpu_renderer_start();} unsafe {aluminos_gpu_renderer_start();}}
         crate::browser_guest::native_failure(format_args!("gpu-compositor backend={driver} owner=dedicated native-locks=none"));
     }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
-    let owner=SERVICES.get();owner.check();
+    let owner=shell_owner();owner.check();
     if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
     // Observe before polling: a producer publishing between the empty poll
     // and wait registration invalidates the epoch predicate under WaitDomain.
@@ -1484,25 +1065,13 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     // existing native ABI must not add a second userspace sleep afterwards.
     1
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_compositor_v1_assert_owner() {
-    let owner=SERVICES.get();owner.check();
-    if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
-}
-/// Called by the renderer on the GPU owner after pumping its Core queue.
-/// Zero clears its timer; other values are absolute native monotonic nanoseconds.
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_compositor_v1_set_deadline(deadline:u64) {
-    aluminos_compositor_v1_assert_owner();
-    SERVICES.get().compositor_deadline.store(deadline,Ordering::Relaxed);
-}
 /// # Safety
 /// The raster worker lends a completed BGRA premultiplied CPU surface, with
 /// stride*height readable bytes, until this synchronous copy returns. No C++
 /// object or borrowed pixel address escapes into the compositor's queue.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_compositor_v1_pixels(capture:u64,revision:u64,pixels:*const u8,width:u32,height:u32,stride:usize) {
-    let owner=SERVICES.get();owner.check();
+    let owner=shell_owner();owner.check();
     let _mask=owner.irq_mask();
     let capture=owner.shell_frames.lock().get(capture).unwrap_or_else(||owner.die());
     // Backing stores include resize slack. Only the captured viewport can be
@@ -1510,82 +1079,26 @@ pub unsafe extern "C" fn aluminos_compositor_v1_pixels(capture:u64,revision:u64,
     let (visible_width,visible_height)=capture.viewport;
     if visible_width==0 || visible_height==0 || visible_width>width || visible_height>height {return;}
     let (width,height)=(visible_width,visible_height);
-    let frame=Frame{view_id:capture.view,pixels,width,height,stride,format:1,alpha_type:1,owner:core::ptr::null_mut(),release:None};
     let bytes=(width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(4)).unwrap_or_else(||owner.die());
     owner.ensure_heap(bytes).unwrap_or_else(|_|owner.die());
-    // SAFETY: the trusted raster worker owns the completed surface throughout
-    // this call; copy_image checks shape, address arithmetic and pixel format.
-    let image=unsafe {aluminos_browser_services::copy_image(&frame)}.unwrap_or_else(|error| {
-        crate::browser_guest::native_failure(format_args!("frame-rejected view={} size={width}x{height} stride={stride} error={error:?} heap-used={} heap-capacity={}",capture.view,crate::HEAP.used_bytes(),crate::HEAP.capacity_bytes()));
-        owner.die()
-    });
+    let len=stride.checked_mul(height as usize).filter(|n|*n<=isize::MAX as usize).expect("raster length");
+    assert!(!pixels.is_null() && stride>=width as usize*4);
+    // SAFETY: DerpL holds the complete pixel buffer for this synchronous copy.
+    let src=unsafe {core::slice::from_raw_parts(pixels,len)};
+    let image=aluminos_scene::Frame::copy_rows(width,height,stride,
+        aluminos_scene::PixelFormat::Bgra8Premultiplied,src)
+        .and_then(|frame|frame.freeze()).expect("desktop raster");
     let displaced=owner.shell_frames.lock().publish(shell_frames::Ready{capture,image,revision});
     drop(displaced);
     owner.notify_compositor();
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_surface_v1_try_begin(producer:usize)->crate::native_surfaces::WriteView {
-    let owner=SERVICES.get();owner.check();let _mask=owner.irq_mask();
-    match owner.surfaces.begin(producer,owner.wake.current_id().unwrap_or_else(|_|owner.die())) {
-        Ok(view)=>view,
-        Err(crate::native_surfaces::Error::Surface(aluminos_scene::SurfaceError::RetainedReaders))=>
-            crate::native_surfaces::WriteView{handle:0,pixels:core::ptr::null_mut(),width:0,height:0,stride:0},
-        Err(_)=>owner.die(),
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_compositor_v1_surface(capture:u64,revision:u64,address:usize) {
-    let owner=SERVICES.get();owner.check();let _mask=owner.irq_mask();
-    let capture=owner.shell_frames.lock().get(capture).unwrap_or_else(||owner.die());
-    let image=owner.surfaces("compositor-image",|s|s.image(capture.view,address));
-    let displaced=owner.shell_frames.lock().publish(shell_frames::Ready{capture,image,revision});
-    drop(displaced);
-    owner.notify_compositor();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_enabled(view:u64)->u32 {
-    let owner=SERVICES.get();owner.state(|s|u32::from(s.gpu_view_visible(view)))
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_live(view:u64)->u32 {aluminos_gpu_v1_enabled(view)}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_notify() {SERVICES.get().notify_compositor();}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_can_record()->u32 {
-    let owner=SERVICES.get();
-    u32::from(owner.compositor_stop.load(Ordering::Acquire)==0 && owner.with_gpu(|gpu|gpu.can_record()).unwrap_or_else(|_|owner.die()))
-}
+pub extern "C" fn aluminos_gpu_v1_notify() {shell_owner().notify_compositor();}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_gpu_v1_context(out:*mut core::ffi::c_void)->u32 {
-    let owner=SERVICES.get();
+    let owner=shell_owner();
     u32::from(owner.with_gpu(|gpu|unsafe {gpu.skia_context(out)}).is_ok())
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_paint_begin(view:u64,frame:u64) {
-    let owner=SERVICES.get();
-    let task=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get();
-    owner.with_gpu(|gpu|gpu.begin_paint_observation(view,frame,task)).unwrap_or_else(|_|owner.die());
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_video_sample(view:u64,frame:u64,video:u64,timestamp:i64,duration:i64,sampled:i64,clock:i64,epoch:u64,flags:u32) {
-    let owner=SERVICES.get();
-    owner.with_gpu(|gpu|gpu.observe_video_sample(view,frame,video,timestamp,duration,sampled,clock,epoch,flags)).unwrap_or_else(|_|owner.die());
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*const crate::mesa_gpu::PublishedGpuImage,
-    previous:u64,publication:u64,x:i32,y:i32,width:i32,height:i32)->u32 {
-    let damage=crate::browser_gpu::PaintDamage { previous, publication,
-        rect:aluminos_scene::Rect{x,y,width:width.max(0) as u32,height:height.max(0) as u32} };
-    let owner=SERVICES.get();
-    let capture={let _mask=owner.irq_mask();owner.shell_frames.lock().get(id).unwrap_or_else(||owner.die())};
-    // The C++ producer lends the descriptor and transfers its one owner reference
-    // on success. Only this authenticated GPU task may consume the callbacks.
-    let image=unsafe {image.read()};
-    owner.with_gpu(|gpu|gpu.accept_painting(image,capture,revision,damage)).unwrap_or_else(|_|owner.die());
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_available()->bool { SERVICES.get().gpu.is_some() }
+pub extern "C" fn aluminos_gpu_v1_available()->bool { shell_owner().gpu.is_some() }

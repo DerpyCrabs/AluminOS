@@ -1,0 +1,2 @@
+import files.{ FileHandle };
+fn abandon(own h: FileHandle) {}

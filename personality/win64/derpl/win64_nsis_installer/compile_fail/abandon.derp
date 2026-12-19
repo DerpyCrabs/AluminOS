@@ -1,0 +1,3 @@
+import storage.{ Archive };
+// DL3101
+fn abandon(own a: Archive) {}

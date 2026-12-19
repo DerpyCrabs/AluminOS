@@ -1,0 +1,163 @@
+import std.alloc.vec.{ Vec };
+import storage.{ Stream, dword, SHORT, PROPS, LZ, OOM };
+
+// The probability vector starts with state, distance and length models.
+// The literal contexts occupy the remaining 768 * 2^(lc+lp) cells.
+const REP: usize = 192;
+const G0: usize = 204;
+const G1: usize = 216;
+const G2: usize = 228;
+const LONG: usize = 240;
+const SLOT: usize = 432;
+const SPECIAL: usize = 688;
+const ALIGN: usize = 803;
+const LEN: usize = 819;
+const REPLEN: usize = 1333;
+const LITERAL: usize = 1847;
+
+struct Range {
+    pos: usize,
+    width: u32,
+    code: u32,
+    eof: bool,
+    model: Vec[u16],
+}
+impl Range {
+    pub fn dispose(own self) can(Alloc) {
+        let Range { pos: _, width: _, code: _, eof: _, model } = move self;
+        (move model).dispose();
+    }
+    fn normalize(inout self, s: Slice[u8]) {
+        if self.width < 0x1000000 {
+            self.width = self.width << 8;
+            self.code = self.code << 8;
+            if self.pos < s.len() {
+                self.code |= s[self.pos] as u32;
+                self.pos += 1;
+            } else { self.eof = true; }
+        }
+    }
+    fn bit(inout self, s: Slice[u8], i: usize) -> usize {
+        let p = self.model.at[i] as u32;
+        let bound = (self.width >> 11) * p;
+        let high = self.code >= bound;
+        if high {
+            self.width -= bound;
+            self.code -= bound;
+            self.model.at[i] = (p - (p >> 5)) as u16;
+        } else {
+            self.width = bound;
+            self.model.at[i] = (p + ((2048u32 - p) >> 5)) as u16;
+        }
+        self.normalize(s);
+        return if high { 1usize } else { 0usize };
+    }
+    fn tree(inout self, s: Slice[u8], base: usize, n: usize, reverse: bool) -> usize {
+        var node = 1usize;
+        var reversed = 0usize;
+        for i in 0usize..n {
+            let b = self.bit(s, base + node);
+            node = node * 2 + b;
+            reversed |= b << i;
+        }
+        return if reverse { reversed } else { node - (1usize << n) };
+    }
+    fn length(inout self, s: Slice[u8], base: usize, pos: usize) -> usize {
+        if self.bit(s, base) == 0 { return 2 + self.tree(s, base + 2 + 8 * pos, 3, false); }
+        if self.bit(s, base + 1) == 0 { return 10 + self.tree(s, base + 130 + 8 * pos, 3, false); }
+        return 18 + self.tree(s, base + 258, 8, false);
+    }
+    fn distance(inout self, s: Slice[u8], len: usize) -> usize {
+        let idx = if len < 5 { len - 2 } else { 3usize };
+        let slot = self.tree(s, SLOT + idx * 64, 6, false);
+        if slot < 4 { return slot; }
+        let n = slot / 2 - 1;
+        var dist = (2usize + (slot & 1)) << n;
+        if slot < 14 { return dist + self.tree(s, SPECIAL + dist - slot, n, true); }
+        for i in 4usize..n {
+            self.width = self.width >> 1;
+            if self.code >= self.width {
+                self.code -= self.width;
+                dist |= 1usize << (n + 3 - i);
+            }
+            self.normalize(s);
+        }
+        return dist + self.tree(s, ALIGN, 4, true);
+    }
+    fn literal(inout self, s: Slice[u8], base: usize, matched: bool, prev: usize) -> u8 {
+        var node = 1usize;
+        var active = matched;
+        for i in 0usize..8usize {
+            let b = (prev >> (7 - i)) & 1;
+            let off = if active { (1 + b) * 256 } else { 0usize };
+            let v = self.bit(s, base + off + node);
+            node = node * 2 + v;
+            if v != b { active = false; }
+        }
+        return (node - 256) as u8;
+    }
+}
+pub fn lzma(src: Slice[u8], inout out: Stream) -> Result[(), u32] can(Alloc) {
+    if src.len() < 5 { return Err(SHORT); }
+    let prop = src[0] as usize;
+    if prop >= 225 { return Err(PROPS); }
+    let lc = prop % 9;
+    let lp = (prop / 9) % 5;
+    let pb = prop / 45;
+    let size = dword(src, 1);
+    let dict = if size < 4096 { 4096usize } else if size > 16777216 { 16777216usize } else { size };
+    let s = src[5..];
+    if s.len() < 5 { return Err(SHORT); }
+    if s[0] != 0 { return Err(LZ); }
+    var code = 0u32;
+    for i in 1usize..5usize { code = (code << 8) | (s[i] as u32); }
+    let probs = try Vec::[u16].filled(LITERAL + (768usize << (lc + lp)), 1024) else |e| return Err(OOM);
+    var r = Range { pos: 5, width: u32.MAX, code: code, eof: false, model: move probs };
+    defer (move r).dispose();
+    var state = 0usize;
+    var rep = [0usize; 4];
+    while !r.eof && (r.pos < s.len() || r.code != 0) {
+        let n = out.bytes.len();
+        let pos = n & ((1usize << pb) - 1);
+        let index = state * 16 + pos;
+        if r.bit(s, index) == 0 {
+            let prev = if n == 0 { 0usize } else { out.bytes.at[n - 1] as usize };
+            let ctx = ((n & ((1usize << lp) - 1)) << lc) + (prev >> (8 - lc));
+            var matched = 0usize;
+            if state >= 7 {
+                if rep[0] >= n || rep[0] >= dict { return Err(LZ); }
+                matched = out.bytes.at[n - 1 - rep[0]] as usize;
+            }
+            let b = r.literal(s, LITERAL + ctx * 768, state >= 7, matched);
+            if r.eof { break; }
+            try out.emit(b);
+            state = if state < 4 { 0usize } else if state < 10 { state - 3 } else { state - 6 };
+            continue;
+        }
+        var len = 1usize;
+        if r.bit(s, REP + state) == 1 {
+            if n == 0 { return Err(LZ); }
+            var single = false;
+            if r.bit(s, G0 + state) == 0 { single = r.bit(s, LONG + index) == 0; }
+            else {
+                var j = 1usize;
+                if r.bit(s, G1 + state) != 0 { j = 2 + r.bit(s, G2 + state); }
+                let distance = rep[j];
+                while j > 0 { rep[j] = rep[j - 1]; j -= 1; }
+                rep[0] = distance;
+            }
+            if !single { len = r.length(s, REPLEN, pos); }
+            state = if state >= 7 { 11usize } else if single { 9usize } else { 8usize };
+        } else {
+            rep[3] = rep[2]; rep[2] = rep[1]; rep[1] = rep[0];
+            len = r.length(s, LEN, pos);
+            state = if state < 7 { 7usize } else { 10usize };
+            rep[0] = r.distance(s, len);
+            if rep[0] == 0xffffffff { break; }
+        }
+        if r.eof { break; }
+        if rep[0] >= n || rep[0] >= dict { return Err(LZ); }
+        try out.copy(rep[0] + 1, len);
+    }
+    return Ok(());
+}

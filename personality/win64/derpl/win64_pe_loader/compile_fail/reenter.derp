@@ -1,0 +1,5 @@
+import std.core.sync.{ OrderedMutex };
+import c_abi.{ wpe_destroy };
+static OUTER: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+// DL4005
+fn reenter() -> u32 can(Alloc, LockLevel <= 1) { return OUTER.with::[u32](|inout id| { return wpe_destroy(id); }); }

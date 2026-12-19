@@ -1,16 +1,9 @@
 use std::{env, fs, path::PathBuf};
 mod machine_composition;
 
-pub(crate) fn optional_input_watch(path: &std::path::Path) -> &std::path::Path {
-    // Cargo treats a missing watched file as dirty on every invocation. Watch
-    // its existing parent until the optional marker appears instead.
-    if path.exists() { path } else { path.parent().expect("input parent") }
-}
-
-
-const BROWSER_RESOURCE_LIMIT: u64 = 32 * 1024 * 1024;
-
 fn main() {
+    println!("cargo:rustc-link-arg=--wrap=aluminos_desktop_nvk_backing");
+    println!("cargo:rustc-link-arg=--wrap=aluminos_anv_memory_allocate");
     machine_composition::validate(
         &env::var("TARGET").expect("Cargo target"),
         env::vars().filter_map(|(name, _)| name.strip_prefix("CARGO_FEATURE_").map(str::to_owned)),
@@ -18,116 +11,37 @@ fn main() {
     nvidia_firmware();
     intel_firmware();
     let target = env::var("TARGET").unwrap();
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+        .parent()
+        .unwrap()
+        .to_owned();
     println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
-    println!("cargo:rustc-check-cfg=cfg(aluminos_current_resources)");
-    {
-        let inputs = PathBuf::from(env::var_os("ALUMINOS_BROWSER_INPUTS")
-            .expect("native image requires frozen archive inputs"));
-        // Emitted only by the authenticated input freezer. Historical bundles
-        // predate feature requirements and retain their ARMv8-A baseline.
-        let isa_file = inputs.join("arm-isa.txt");
-        println!("cargo:rerun-if-changed={}", optional_input_watch(&isa_file).display());
-        match fs::read_to_string(&isa_file) {
-            Ok(isa) => {
-                assert_eq!(target, "aarch64-unknown-none", "ARM ISA requirement on another target");
-                match isa.as_str() {
-                    "armv8-a\n" => {},
-                    "armv8-a+lse\n" => println!("cargo:rustc-cfg=aluminos_arm_cxx_lse"),
-                    _ => panic!("unsupported frozen ARM ISA requirement"),
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => panic!("read frozen ARM ISA requirement: {error}"),
-        }
-        let current_count = inputs.join("current-engine-count.txt");
-        println!("cargo:rerun-if-changed={}", current_count.display());
-        let current_resources = inputs.join("browser-resources.tar");
-        if current_count.exists() {
-            println!("cargo:rerun-if-changed={}", current_resources.display());
-            if current_resources.exists() {
-                let size = fs::metadata(&current_resources).expect("current resource metadata").len();
-                assert!(size > 0 && size <= BROWSER_RESOURCE_LIMIT, "current resource archive bound");
-                let retained = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("current-resources.tar");
-                if retained.exists() { fs::remove_file(&retained).expect("replace current resources"); }
-                fs::copy(&current_resources, retained).expect("retain authenticated current resources");
-                println!("cargo:rustc-cfg=aluminos_current_resources");
-            }
-        }
-        assert!(current_count.exists(), "browser requires authenticated current-engine inputs");
-        let archive_count = if current_count.exists() {
-            let architecture = inputs.join("current-engine-arch.txt");
-            println!("cargo:rerun-if-changed={}", architecture.display());
-            assert_eq!(fs::read_to_string(architecture).expect("current engine target ABI").trim(),
-                       target.strip_suffix("-unknown-none").expect("bare-metal ABI"), "engine/kernel ABI mismatch");
-            let entry=inputs.join("current-engine-entry.txt");
-            println!("cargo:rerun-if-changed={}",entry.display());
-            let entry=fs::read_to_string(entry).expect("current entry kind");
-            assert_eq!(entry,"browser\n","current entry/image mismatch");
-            {
-                let presentation=inputs.join("current-engine-presentation.txt");
-                println!("cargo:rerun-if-changed={}",presentation.display());
-                let presentation=fs::read_to_string(presentation).expect("current presentation kind");
-                assert!(matches!(presentation.as_str(),"gpu\n"|"cpu\n"),"unknown current presentation ABI");
-            }
-            let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
-            assert!((1..128).contains(&count), "current engine archive count bound");
-            count
-        } else { 12 };
-        let list = inputs.join("link-inputs.txt");
-        let names = fs::read_to_string(&list).expect("native input list");
-        let names: Vec<_> = names.lines().collect();
-        assert_eq!(names.len(), archive_count + 1, "wrong native archive group and allocator bridge count");
-        for name in &names {
-            assert!(!name.is_empty() && !name.contains('/') && !name.contains('\\') && *name != "." && *name != "..", "invalid native input basename");
-            assert!(inputs.join(name).is_file(), "missing native input");
-            println!("cargo:rerun-if-changed={}", inputs.join(name).display());
-        }
-        assert!(names[..archive_count].iter().all(|name| name.ends_with(".a")));
-        assert_eq!(names[archive_count], "allocator-bridge.o");
-        assert!(names.contains(&"libAluminOSVkQuake.a"),"system package must contain vkQuake");
-        println!("cargo:rustc-link-arg=--undefined=aluminos_vkquake_entry_v1");
-        {
-            for symbol in ["aluminos_browser_entry_v1_start", "aluminos_browser_entry_v1_navigate",
-                "aluminos_browser_entry_v1_resize", "aluminos_browser_entry_v1_pump",
-                "aluminos_browser_entry_v1_key", "aluminos_browser_entry_v1_pointer",
-                "aluminos_browser_entry_v1_status", "aluminos_browser_entry_v1_close",
-                "aluminos_libc_thread_enter_v1"] {
-                println!("cargo:rustc-link-arg=--undefined={symbol}");
-            }
-            let resource = inputs.join("resources.tar");
-            let metadata = fs::metadata(&resource).expect("frozen browser resource archive");
-            assert!(metadata.len() > 0 && metadata.len() <= BROWSER_RESOURCE_LIMIT, "browser resource archive bound");
-            let retained = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("browser-resources.tar");
-            // copy preserves the frozen input's read-only mode. Rebuilds replace
-            // our own prior output instead of trying to overwrite that inode.
-            match fs::remove_file(&retained) {
-                Ok(()) => {},
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                Err(error) => panic!("replace retained browser resource: {error}"),
-            }
-            fs::copy(&resource, &retained)
-                .expect("retain browser resources in owned kernel image");
-            println!("cargo:rerun-if-changed={}", resource.display());
-        }
-        for symbol in ["aluminos_libc_tcb_layout_v1", "aluminos_libc_construct_tcb_v1", "aluminos_libc_publish_initial_tls_v1", "_ZN5mlibc9init_libcEv"] {
-            println!("cargo:rustc-link-arg=--undefined={symbol}");
-        }
-        println!("cargo:rustc-link-arg=--no-undefined");
-        assert!(current_count.exists(), "desktop requires the current Ladybird archive closure");
-        println!("cargo:rustc-link-arg=--start-group");
-        if current_count.exists() {
-            for required in ["libAluminOSCurrentGPU.a", "libAluminOSCurrentCompositor.a", "libskia.a"] {
-                assert!(names.contains(&required), "current GPU qualification requires {required}");
-            }
-        }
-        for name in &names[..archive_count] {
-            println!("cargo:rustc-link-arg={}", inputs.join(name).display());
-        }
-        println!("cargo:rustc-link-arg=--end-group");
-        println!("cargo:rustc-link-arg={}", inputs.join(names[archive_count]).display());
-        println!("cargo:rerun-if-changed={}", list.display());
+    println!("cargo:rerun-if-env-changed=ALUMINOS_SDK_DIR");
+    let sdk = env::var_os("ALUMINOS_SDK_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target/current-sdk"));
+    let abi = target.strip_suffix("-unknown-none").expect("kernel ABI");
+    let lib = sdk.join("sysroots").join(abi).join("usr/lib");
+    let runtime = sdk.join("build").join(format!("{abi}-desktop"));
+    for symbol in ["aluminos_libc_tcb_layout_v1", "aluminos_libc_construct_tcb_v1",
+                   "aluminos_libc_publish_initial_tls_v1", "aluminos_libc_thread_enter_v1",
+                   "_ZN5mlibc9init_libcEv"] {
+        println!("cargo:rustc-link-arg=--undefined={symbol}");
     }
-    println!("cargo:rerun-if-env-changed=ALUMINOS_BROWSER_INPUTS");
+    println!("cargo:rustc-link-arg=--no-undefined");
+    derpl_libs(&root, &target);
+    let link = |path: PathBuf| {
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-link-arg={}", path.display());
+    };
+    println!("cargo:rustc-link-arg=--start-group");
+    link(runtime.join("libdesktop.a"));
+    for name in ["expat", "freetype", "harfbuzz", "webp", "png16", "z", "sqlite3", "c++", "c++abi"] {
+        link(lib.join(format!("lib{name}.a")));
+    }
+    link(runtime.join("libc.a"));
+    link(lib.join(format!("aluminos/libclang_rt.builtins-{abi}.a")));
+    link(runtime.join("allocator-bridge.o"));
+    println!("cargo:rustc-link-arg=--end-group");
     let (arch, board) = match target.as_str() {
         "aarch64-unknown-none" => ("aarch64", "qemu-virt"),
         "x86_64-unknown-none" => ("x86_64", "qemu-q35"),
@@ -138,12 +52,7 @@ fn main() {
     } else {
         "|| {}"
     };
-    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-        .parent()
-        .unwrap()
-        .to_owned();
     println!("cargo:rustc-env=ALUMINOS_ARCH_DIR={}",root.join("arch").join(arch).display());
-    derpl_libs(&root, &target);
     let arch_file = root.join(format!("arch/{arch}/mod.rs"));
     let board_file = root.join(format!("board/{board}/mod.rs"));
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("platform.rs"), format!(
@@ -243,28 +152,57 @@ fn build_derpl_crate(
     root: &std::path::Path,
     out_dir: &std::path::Path,
     derp_target: &str,
-    no_sse: bool,
+    no_alloc: bool,
     name: &str,
     rel_dir: &str,
 ) {
     let pkg_dir = root.join(rel_dir);
     let cache_dir = out_dir.join(format!("derpl-{name}"));
     let archive = out_dir.join(format!("lib{name}.a"));
+    let source = cache_dir.join(format!("{name}.c"));
+    let x86 = derp_target == "x86_64-unknown-none-elf";
     let mut build = std::process::Command::new(derp);
-    build
-        .current_dir(&pkg_dir)
-        .args(["build", ".", "--freestanding", "--no-alloc", "--lib", "--release", "--target", derp_target]);
-    if no_sse {
-        build.arg("--no-sse");
+    build.current_dir(&pkg_dir).args(["build", ".", "--freestanding"]);
+    if no_alloc {
+        build.args(["--lib", "--release", "--target", derp_target, "--no-alloc"])
+            .args(x86.then_some("--no-sse"));
+    } else {
+        fs::create_dir_all(&cache_dir).expect("create DerpL build directory");
+        build.args(["--target", derp_target, "--emit-c"]);
     }
-    build.arg("--target-dir").arg(&cache_dir).arg("-o").arg(&archive);
+    build.arg("--target-dir").arg(&cache_dir).arg("-o").arg(if no_alloc { &archive } else { &source });
     let status = build.status().unwrap_or_else(|e| panic!("invoke DerpL compiler for {name}: {e}"));
-    assert!(status.success(), "DerpL freestanding build failed for {name}");
+    assert!(status.success(), "DerpL build failed for {name}");
+    if !no_alloc {
+        let patched = fs::read_to_string(&source)
+            .expect("read emitted DerpL C source")
+            .replace("DL_ASM_SYM(\"aligned_alloc\")", "DL_ASM_SYM(\"derp_aligned_alloc\")")
+            .replace("DL_ASM_SYM(\"realloc\")", "DL_ASM_SYM(\"derp_realloc\")")
+            .replace("DL_ASM_SYM(\"free\")", "DL_ASM_SYM(\"derp_free\")");
+        fs::write(&source, patched).expect("rewrite DerpL allocator symbols");
+        let object = cache_dir.join(format!("{name}.o"));
+        let status = std::process::Command::new("clang")
+            .args(["-std=c23", "-O2", "-ffreestanding"])
+            .arg(format!("--target={derp_target}"))
+            .args(if x86 { &["-mcmodel=kernel", "-mno-red-zone", "-msse2"][..] } else { &[][..] })
+            .args(["-fno-stack-protector", "-c"]).arg(&source).arg("-o").arg(&object)
+            .status().unwrap_or_else(|e| panic!("invoke clang for {name}: {e}"));
+        assert!(status.success(), "clang failed for {name}");
+        if let Err(e) = fs::remove_file(&archive) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "remove {}: {e}", archive.display());
+        }
+        let status = std::process::Command::new("ar")
+            .arg("rcs").arg(&archive).arg(&object)
+            .status().unwrap_or_else(|e| panic!("invoke ar for {name}: {e}"));
+        assert!(status.success(), "ar failed for {name}");
+    }
 
     let out_ffi = out_dir.join(format!("{name}_ffi.rs"));
     let ffi_status = std::process::Command::new(derp)
         .current_dir(&pkg_dir)
-        .args(["emit-rust-ffi", ".", "--module", "--freestanding", "--no-alloc", "--target-dir"])
+        .args(["emit-rust-ffi", ".", "--module", "--freestanding"])
+        .args(no_alloc.then_some("--no-alloc"))
+        .arg("--target-dir")
         .arg(&cache_dir)
         .arg("-o")
         .arg(&out_ffi)
@@ -274,21 +212,34 @@ fn build_derpl_crate(
 }
 
 const DERPL_CRATES: &[(&str, &str)] = &[
+    ("thread_lifecycle", "kernel/scheduler/derpl/thread_lifecycle"),
     ("scheduler_sync", "kernel/scheduler/derpl/scheduler_sync"),
     ("smp_homes", "services/executor/derpl/smp_homes"),
     ("va_folio", "kernel/memory/derpl/va_folio"),
+    ("boot_tables", "kernel/memory/derpl/boot_tables"),
+    ("kernel_heap", "kernel/memory/derpl/kernel_heap"),
+    ("dma_leases", "kernel/memory/derpl/dma_leases"),
     ("mem_frames", "kernel/memory/derpl/mem_frames"),
     ("page_cache", "services/filesystem/derpl/page_cache"),
     ("vfs_journal", "services/ext4/derpl/vfs_journal"),
     ("ext4_extent", "services/ext4/derpl/ext4_extent"),
     ("tcp_state", "services/network/derpl/tcp_state"),
+    ("pci_bus", "drivers/pci/derpl/pci_bus"),
+    ("audio_mixer", "drivers/audio/derpl/audio_mixer"),
     ("dma_rings", "drivers/nvme/derpl/dma_rings"),
     ("wifi_station", "drivers/iwlwifi/derpl/wifi_station"),
     ("usb_xhci", "drivers/usb/derpl/usb_xhci"),
     ("gpu_fence", "drivers/display/derpl/gpu_fence"),
     ("intel_mem", "kernel/src/intel/derpl/intel_mem"),
+    ("intel_dp_aux", "kernel/src/intel/derpl/intel_dp_aux"),
+    ("intel_display_ctrl", "kernel/src/intel/derpl/intel_display_ctrl"),
+    ("intel_gpu_exec", "kernel/src/intel/derpl/intel_gpu_exec"),
     ("nvidia_channel", "kernel/src/nvidia/derpl/nvidia_channel"),
+    ("nvidia_gpu_ctrl", "kernel/src/nvidia/derpl/nvidia_gpu_ctrl"),
+    ("eco_core", "ui/desktop/derpl/eco_core"),
     ("browser_session", "ui/desktop/derpl/browser_session"),
+    ("desktop_window", "ui/desktop/derpl/desktop_window"),
+    ("input_router", "ui/desktop/derpl/input_router"),
     ("linux_proc_fds", "personality/linux/derpl/linux_proc_fds"),
     ("win64_net_io", "personality/win64/derpl/win64_net_io"),
     ("win64_pipes", "personality/win64/derpl/win64_pipes"),
@@ -306,28 +257,39 @@ const DERPL_CRATES: &[(&str, &str)] = &[
     ("win64_dir_scan", "personality/win64/derpl/win64_dir_scan"),
 ];
 
+const DERPL_ALLOC_CRATES: &[(&str, &str)] = &[
+    ("derp_ecosystem", "ui/desktop/derpl/derp_ecosystem"),
+    ("win64_security", "personality/win64/derpl/win64_security"),
+    ("win64_winhttp", "personality/win64/derpl/win64_winhttp"),
+    ("win64_gdi", "personality/win64/derpl/win64_gdi"),
+    ("win64_crypto", "personality/win64/derpl/win64_crypto"),
+    ("win64_dwrite", "personality/win64/derpl/win64_dwrite"),
+    ("win64_crt_locale", "personality/win64/derpl/win64_crt_locale"),
+    ("linux_tmpfs", "personality/linux/derpl/linux_tmpfs"),
+];
+
 fn derpl_libs(root: &std::path::Path, target: &str) {
     let derp = find_derp_compiler();
     println!("cargo:rerun-if-changed={}", derp.display());
-    let (derp_target, no_sse) = match target {
-        "x86_64-unknown-none" => ("x86_64-unknown-none-elf", true),
-        "aarch64-unknown-none" => ("aarch64-unknown-none-elf", false),
+    let derp_target = match target {
+        "x86_64-unknown-none" => "x86_64-unknown-none-elf",
+        "aarch64-unknown-none" => "aarch64-unknown-none-elf",
         _ => panic!("unsupported target for DerpL freestanding build: {target}"),
     };
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for &(_, rel_dir) in DERPL_CRATES {
-        watch_derpl_tree(&root.join(rel_dir));
-    }
     watch_derpl_tree(&root.join("kernel/memory/derpl/chunked_slab"));
+    watch_derpl_tree(&root.join("ui/desktop/derpl/rune"));
+    watch_derpl_tree(&root.join("ui/desktop/derpl/rune_deps"));
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
     std::thread::scope(|s| {
-        for &(name, rel_dir) in DERPL_CRATES {
-            let derp = &derp;
-            let out_dir = &out_dir;
-            s.spawn(move || build_derpl_crate(derp, root, out_dir, derp_target, no_sse, name, rel_dir));
+        for (crates, no_alloc) in [(DERPL_CRATES, true), (DERPL_ALLOC_CRATES, false)] {
+            for &(name, rel_dir) in crates {
+                watch_derpl_tree(&root.join(rel_dir));
+                let derp = &derp;
+                let out_dir = &out_dir;
+                s.spawn(move || build_derpl_crate(derp, root, out_dir, derp_target, no_alloc, name, rel_dir));
+                println!("cargo:rustc-link-lib=static={name}");
+            }
         }
     });
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    for &(name, _) in DERPL_CRATES {
-        println!("cargo:rustc-link-lib=static={name}");
-    }
 }

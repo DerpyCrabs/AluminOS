@@ -1,0 +1,9 @@
+import c_abi.{ ltmpfs_total_bytes };
+import std.core.sync.{ OrderedMutex };
+
+static PEER: OrderedMutex[usize, 1] = OrderedMutex::[usize, 1].new(0usize);
+
+// DL4005
+fn reenter() -> u64 can(Alloc, LockLevel <= 1) {
+    return PEER.with::[u64](|inout addr| { return ltmpfs_total_bytes(); });
+}

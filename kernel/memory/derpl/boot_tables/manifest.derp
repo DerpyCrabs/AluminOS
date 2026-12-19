@@ -1,0 +1,185 @@
+import types.{ BtSpan, BtRegion, BtImage, BtMapping, BtManifestRegion, BtReply, MAP_CAPACITY,
+    NORMAL, BOOT_FB, RO, RW, RX, IMAGE, FIRMWARE, FIRMWARE_SHARED, RESERVED, OK, SYMBOLS, GEOMETRY, OVERLAP,
+    SHARED, COVERAGE, CAPACITY, IMAGE_RANGE, CACHE_ALIAS, EXEC_ALIAS, WRITE_ALIAS,
+    span, checked_end, valid, overlaps, physical_range, fail, success };
+
+pub fn geometry(m: BtMapping) -> bool
+ensures(!result || (m.kind <= BOOT_FB && m.permissions <= RX && (m.permissions != RX || m.kind == NORMAL) && m.pages > 0u64)) {
+    return m.kind <= BOOT_FB && m.permissions <= RX && (m.permissions != RX || m.kind == NORMAL) &&
+    span(m.virtual_start, m.pages).end != 0u64 && span(m.physical_start, m.pages).end != 0u64;
+}
+
+pub fn hhdm_ram_mapping(range: BtSpan, hhdm: u64) -> BtMapping
+ensures(result.pages == 0u64 || (result.kind == NORMAL && result.permissions == RW &&
+    result.physical_start == range.start && result.virtual_start >= hhdm && result.virtual_start - hhdm == range.start)) {
+    if !valid(range) || hhdm > u64.MAX - range.start { return BtMapping { ..default }; }
+    let m = BtMapping { virtual_start: hhdm + range.start, physical_start: range.start,
+        pages: (range.end - range.start) / 4096u64, kind: NORMAL, permissions: RW };
+    if !geometry(m) { return BtMapping { ..default }; }
+    return m;
+}
+
+pub fn alias_status(a: BtMapping, b: BtMapping) -> u32
+ensures(result == OK || result == OVERLAP || result == CACHE_ALIAS || result == EXEC_ALIAS || result == WRITE_ALIAS) {
+    if overlaps(span(a.virtual_start, a.pages), span(b.virtual_start, b.pages)) { return OVERLAP; }
+    if !overlaps(span(a.physical_start, a.pages), span(b.physical_start, b.pages)) { return OK; }
+    if a.kind != b.kind { return CACHE_ALIAS; }
+    if (a.permissions == RW) != (b.permissions == RW) {
+        if a.permissions == RX || b.permissions == RX { return EXEC_ALIAS; }
+        return WRITE_ALIAS;
+    }
+    return OK;
+}
+
+pub fn validate_manifest(entries: Slice[BtManifestRegion]) -> u32
+ensures(result != OK || entries.len() <= MAP_CAPACITY) {
+    if entries.len() > MAP_CAPACITY { return CAPACITY; }
+    for i in 0usize..entries.len() {
+        let m = entries[i].mapping;
+        if !geometry(m) { return GEOMETRY; }
+        for j in 0usize..i {
+            let code = alias_status(entries[j].mapping, m);
+            if code != OK { return code; }
+        }
+    }
+    return OK;
+}
+
+fn insert(dst: MutSlice[BtManifestRegion], count: usize, m: BtMapping, excluded: bool) -> BtReply
+ensures(result.status != OK || (count < MAP_CAPACITY && result.value == count + 1usize && result.value <= dst.len())) {
+    if !geometry(m) { return fail(GEOMETRY); }
+    if count >= dst.len() || count >= MAP_CAPACITY { return fail(CAPACITY); }
+    for i in 0usize..count {
+        let code = alias_status(dst[i].mapping, m);
+        if code != OK { return fail(code); }
+    }
+    dst[count] = BtManifestRegion { mapping: m, excluded: excluded };
+    return success(count + 1usize);
+}
+
+fn bounds(r: BtRegion) -> BtSpan
+ensures(result.start == r.start && (result.end == 0u64 || (result.end > r.start && result.end - r.start == r.length))) {
+    return BtSpan { start: r.start, end: checked_end(r.start, r.length) };
+}
+
+fn classify(inputs: Slice[BtRegion], image: BtSpan, shared: BtSpan) -> u32
+ensures(result != OK || (image.start < image.end && inputs.len() <= 256usize && (shared.end == 0u64 || shared.start < shared.end))) {
+    if inputs.len() > 256usize { return CAPACITY; }
+    let split = shared.start != 0u64 || shared.end != 0u64;
+    if split && !valid(shared) { return SHARED; }
+    if !valid(image) { return IMAGE_RANGE; }
+    var matched = false;
+    var count = 0usize;
+    var covered = 0u64;
+    for i in 0usize..inputs.len() {
+        let r = inputs[i];
+        let s = bounds(r);
+        if !valid(s) || r.kind > RESERVED { return GEOMETRY; }
+        for j in 0usize..i {
+            if overlaps(s, bounds(inputs[j])) { return OVERLAP; }
+        }
+        if count >= 256usize { return CAPACITY; }
+        count += 1usize;
+        if split && overlaps(s, shared) {
+            if matched || r.kind != FIRMWARE || s.start > shared.start || s.end < shared.end { return SHARED; }
+            matched = true;
+            if s.start < shared.start { count += 1usize; }
+            if s.end > shared.end { count += 1usize; }
+        }
+        if overlaps(s, image) {
+            if r.kind != IMAGE { return IMAGE_RANGE; }
+            let lo = if s.start < image.start { image.start } else { s.start };
+            let hi = if s.end > image.end { image.end } else { s.end };
+            if s.start < lo { count += 1usize; }
+            if s.end > hi { count += 1usize; }
+            if hi <= lo || covered > u64.MAX - (hi - lo) { return COVERAGE; }
+            covered += hi - lo;
+        }
+        if count > 256usize { return CAPACITY; }
+    }
+    if split && !matched { return SHARED; }
+    if covered != image.end - image.start { return COVERAGE; }
+    return OK;
+}
+
+fn access(i: usize) -> u32
+ensures((result == RX) == (i == 1usize) && (result == RO) == (i == 2usize)) {
+    if i == 1usize { return RX; }
+    if i == 2usize { return RO; }
+    return RW;
+}
+
+fn alias(dst: MutSlice[BtManifestRegion], count: usize, s: BtSpan, hhdm: u64, writable: bool, excluded: bool) -> BtReply
+ensures(result.status != OK || (result.value > count && result.value <= dst.len())) {
+    var m = hhdm_ram_mapping(s, hhdm);
+    if !writable { m.permissions = RO; }
+    return insert(dst, count, m, excluded);
+}
+
+fn intersection(a: BtSpan, b: BtSpan) -> BtSpan
+ensures(result.start >= a.start && result.start >= b.start && result.end <= a.end && result.end <= b.end) {
+    return BtSpan { start: if a.start > b.start { a.start } else { b.start }, end: if a.end < b.end { a.end } else { b.end } };
+}
+
+// Each classified image intersection has at most four direct-map aliases.
+fn aliases(dst: MutSlice[BtManifestRegion], count: usize, parts: [BtSpan; 4], hhdm: u64, r: BtRegion, shared: BtSpan) -> BtReply
+ensures(result.status != OK || result.value <= dst.len()) {
+    if count > dst.len() { return fail(CAPACITY); }
+    let s = bounds(r);
+    var n = count;
+    if r.kind == RESERVED { return success(n); }
+    if r.kind == IMAGE {
+        var j = 0usize;
+        while j < 4usize
+        invariant(j <= 4usize && n <= dst.len())
+        decreases(4usize - j) {
+            let part = intersection(s, parts[j]);
+            if part.start < part.end {
+                let added = alias(dst, n, part, hhdm, access(j) == RW, true);
+                if added.status != OK { return added; }
+                n = added.value;
+            }
+            j += 1usize;
+        }
+        return success(n);
+    }
+    if r.kind == FIRMWARE && shared.end != 0u64 && overlaps(s, shared) {
+        if s.start < shared.start {
+            let left = alias(dst, n, BtSpan { start: s.start, end: shared.start }, hhdm, false, true);
+            if left.status != OK { return left; }
+            n = left.value;
+        }
+        let middle = alias(dst, n, shared, hhdm, true, true);
+        if middle.status != OK || shared.end >= s.end { return middle; }
+        return alias(dst, middle.value, BtSpan { start: shared.end, end: s.end }, hhdm, false, true);
+    }
+    return alias(dst, count, s, hhdm, r.kind != FIRMWARE, r.kind == FIRMWARE || r.kind == FIRMWARE_SHARED);
+}
+
+// An empty shared span selects ordinary preparation. Only a successful prefix is usable.
+pub fn prepare(image: BtImage, sections: Slice[u64], hhdm: u64, inputs: Slice[BtRegion], shared: BtSpan, dst: MutSlice[BtManifestRegion]) -> BtReply
+ensures(result.status != OK || result.value <= dst.len()) {
+    if sections.len() != 5usize || sections[0] != image.virtual_start || sections[4] != image.virtual_end { return fail(SYMBOLS); }
+    if image.virtual_start % 4096u64 != 0u64 || hhdm % 4096u64 != 0u64 { return fail(GEOMETRY); }
+    let whole = physical_range(image, BtSpan { start: image.virtual_start, end: image.virtual_end });
+    let code = classify(inputs, whole, shared);
+    if code != OK { return fail(code); }
+    var parts = [BtSpan { ..default }; 4];
+    for i in 0usize..4usize {
+        let p = physical_range(image, BtSpan { start: sections[i], end: sections[i + 1usize] });
+        if !valid(p) { return fail(IMAGE_RANGE); }
+        parts[i] = p;
+        let m = BtMapping { virtual_start: sections[i], physical_start: p.start, pages: (p.end - p.start) / 4096u64,
+            permissions: access(i), kind: NORMAL };
+        let added = insert(dst, i, m, true);
+        if added.status != OK { return added; }
+    }
+    var n = 4usize;
+    for i in 0usize..inputs.len() {
+        let added = aliases(dst, n, parts, hhdm, inputs[i], shared);
+        if added.status != OK { return added; }
+        n = added.value;
+    }
+    if n > dst.len() { return fail(CAPACITY); }
+    return success(n);
+}

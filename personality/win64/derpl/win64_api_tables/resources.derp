@@ -1,0 +1,110 @@
+import wire.{ WatResult, ok, pair, err, need, read, put, word, clear, copy };
+import std.core.text.{ ascii_to_lower };
+
+// All offsets refer to a mapped image. Only the shim translates them to guest addresses.
+@export("C")
+pub fn wat_resource_root(image: Slice[u8]) -> WatResult {
+    if image.len() < 64 || read(image, 0, 2) != 0x5a4d { return err(193); }
+    let pe = read(image, 60, 4) as usize;
+    if pe == 0 || pe > 0x100000 || pe + 26 > image.len() || read(image, pe, 4) != 0x4550 { return err(193); }
+    let opt = pe + 24;
+    let magic = read(image, opt, 2);
+    if magic != 0x10b && magic != 0x20b { return err(193); }
+    let dd = opt + (if magic == 0x20b { 112usize } else { 96usize });
+    if dd + 24 > image.len() || read(image, dd - 4, 4) <= 2 { return err(1812); }
+    let rva = read(image, dd + 16, 4); let n = read(image, dd + 20, 4);
+    if rva == 0 || n < 16 || rva + n > image.len() as u64 { return err(1812); }
+    return pair(rva, n);
+}
+fn numeric(name: Slice[u8], id: u32) -> u64 {
+    if name.len() == 0 { return id as u64; }
+    if name.len() < 4 || name.len() % 2 != 0 || read(name, 0, 2) != 35 { return u64.MAX; }
+    var n = 0u64;
+    for j in 1usize..name.len() / 2 {
+        let c = read(name, 2 * j, 2);
+        if c < 48 || c > 57 { return u64.MAX; }
+        n = n * 10 + c - 48;
+        if n > 65535 { return u64.MAX; }
+    }
+    return n;
+}
+fn named(s: Slice[u8], p: usize, name: Slice[u8]) -> bool {
+    if p + 2 > s.len() { return false; }
+    let bytes = 2 * (read(s, p, 2) as usize);
+    if p + 2 + bytes > s.len() || bytes != name.len() { return false; }
+    for j in 0usize..bytes / 2 {
+        let a = read(s, p + 2 + 2 * j, 2); let b = read(name, 2 * j, 2);
+        if a != b && (a >= 128 || b >= 128 || ascii_to_lower(a as u8) != ascii_to_lower(b as u8)) { return false; }
+    }
+    return true;
+}
+fn child(s: Slice[u8], dir: usize, id: u32, name: Slice[u8], leaf: bool) -> usize {
+    if dir > s.len() || s.len() - dir < 16 { return s.len(); }
+    let count = (read(s, dir + 12, 2) + read(s, dir + 14, 2)) as usize;
+    if dir + 16 + count * 8 > s.len() { return s.len(); }
+    let key = numeric(name, id);
+    for j in 0usize..count {
+        let p = dir + 16 + 8 * j; let label = read(s, p, 4); let next = read(s, p + 4, 4);
+        if (next >= 0x80000000) == leaf { continue; }
+        let offset = (next & 0x7fffffff) as usize;
+        if offset + 16 > s.len() { continue; }
+        if leaf || label == key || (key == u64.MAX && label >= 0x80000000 && named(s, (label & 0x7fffffff) as usize, name)) { return offset; }
+    }
+    return s.len();
+}
+// A nonempty counted UTF-16LE key takes precedence over its integer ID.
+@export("C")
+pub fn wat_resource(s: Slice[u8], ty: u32, ty_name: Slice[u8], id: u32, name: Slice[u8]) -> WatResult {
+    let a = child(s, 0, ty, ty_name, false);
+    if a == s.len() { return err(1813); }
+    let b = child(s, a, id, name, false);
+    if b == s.len() { return err(1814); }
+    let p = child(s, b, 0, "", true);
+    if p == s.len() { return err(1815); }
+    return pair(p as u64, read(s, p, 8));
+}
+@export("C")
+pub fn wat_string_resource(s: Slice[u8], id: u32) -> WatResult {
+    var p = 0usize;
+    for i in 0u32..(id & 15) + 1 {
+        if s.len() - p < 2 { return err(1814); }
+        let n = read(s, p, 2) as usize; p += 2;
+        if n * 2 > s.len() - p { return err(1814); }
+        if i == (id & 15) { return pair(p as u64, n as u64); }
+        p += n * 2;
+    }
+    return err(1814);
+}
+@export("C")
+pub fn wat_version_block(src: Slice[u8], out: MutSlice[u8]) -> WatResult {
+    if src.len() > 0x7ffffffd { return err(87); }
+    let n = src.len() * 2 + 4;
+    if out.len() < n { return need(n, 122); }
+    clear(out, n); copy(out, 0, src); copy(out, src.len(), "AWin"); return ok(n as u64);
+}
+
+// The guest head lock spans the read, this transition and publication of both links.
+@export("C")
+pub fn wat_slist(head: MutSlice[u64], op: u32, link: u64) -> WatResult {
+    if head.len() < 2 || op > 3 || (op == 1 && (link == 0 || link % 16 != 0)) { return err(87); }
+    if op == 0 { head[0] = 0; head[1] = 0; return ok(0); }
+    let prev = head[1] & ~15u64;
+    if op != 1 && prev == 0 { return ok(0); }
+    let seq = (((head[0] >> 16) + 1) & 0xffffffffffff) << 16;
+    let depth = head[0] & 65535;
+    if op == 3 { head[0] = seq; head[1] = 1; }
+    else {
+        head[0] = seq | ((depth + (if op == 1 { 1u64 } else { 65535u64 })) & 65535);
+        head[1] = link | 1;
+    }
+    return ok(prev);
+}
+@export("C")
+pub fn wat_mitigation(policy: u32, denied: bool, out: MutSlice[u8]) -> u32 {
+    if policy == 5 && (out.len() == 8 || out.len() == 16) { clear(out, out.len()); return 0; }
+    if (policy == 13 || policy == 15) && out.len() == 4 {
+        word(out, 0, if denied && policy == 13 { 1u32 } else { 0u32 }); return 0;
+    }
+    if policy == 5 || policy == 13 || policy == 15 { return 87; }
+    return 50;
+}

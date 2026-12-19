@@ -15,15 +15,13 @@ sys.path.insert(0, str(ROOT/'toolchains/cxx/current'))
 from freeze import sha, freeze
 
 
-def package(manifest, digest, output, git=False):
+def package(manifest, digest, output):
     if sha(manifest) != digest:
         raise ValueError('runtime donor manifest digest mismatch')
     donor = json.loads(manifest.read_text())
     if donor.get('schema') != 1 or donor.get('kind') != 'aluminos-current-js-x86_64':
         raise ValueError('expected current runtime donor')
-    names = ('libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o')
-    if git: names = ('libz.a', *names)
-    else: names = ('libsqlite3.a', *names)
+    names = ('libsqlite3.a', 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o')
     selected = []
     for name in names:
         records = [r for r in donor['inputs'] if r['name'] == name]
@@ -51,33 +49,25 @@ def package(manifest, digest, output, git=False):
         '-std=c11', '-Wall', '-Wextra', '-Werror', '-D_GNU_SOURCE=1', '-nostdinc',
         '-isystem', sysroot/'usr/include', '-isystem', Path(resource)/'include',
         '-I', ROOT/'personality/libc/include', '-fsyntax-only', ROOT/'personality/libc/runtime/abi/target.c'])
-    source = ROOT/('toolchains/git/entry.c' if git else 'toolchains/ext4/filesystem_program.c')
+    source = ROOT/'toolchains/ext4/filesystem_program.c'
     obj = work/'filesystem_program.o'
     run('compile', [llvm/'clang', '--target=x86_64-unknown-aluminos', '--sysroot='+str(sysroot),
         '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-ffreestanding', '-fno-stack-protector',
         '-fno-pic', '-fno-pie', '-funwind-tables', '-ftls-model=local-exec', '-D__aluminos__=1',
         '-D_GNU_SOURCE=1', '-nostdinc', '-isystem', sysroot/'usr/include', '-isystem', Path(resource)/'include',
         '-mno-red-zone', '-mcmodel=kernel', '-march=x86-64', '-MD', '-MF', work/'headers.d',
-        '-Daluminos_git_ext4_entry_v1=aluminos_native_entry_v1' if git else '-Daluminos_sqlite_ext4_entry_v1=aluminos_native_entry_v1',
+        '-Daluminos_sqlite_ext4_entry_v1=aluminos_native_entry_v1',
         '-c', source, '-o', obj])
     archive = work/'libAluminOSFilesystemProgram.a'
     run('archive', [llvm/'llvm-ar', 'rcsD', archive, obj])
     inputs = [dict(name=archive.name, source=str(archive), sha256=sha(archive))]
-    if git:
-        # Build from the pinned archive through the same runner, then copy its
-        # product into this immutable closure before linking the kernel.
-        run('git-build', [sys.executable, ROOT/'toolchains/git/build.py'])
-        git_archive = ROOT/'target/git-port/git-2.56.0/libAluminOSGit.a'
-        destination = work/git_archive.name
-        shutil.copyfile(git_archive, destination)
-        inputs.append(dict(name=destination.name, source=str(destination), sha256=sha(destination)))
     for record in selected:
         destination = work/record['name']
         shutil.copyfile(record['source'], destination)
         if sha(destination) != record['sha256']:
             raise ValueError('runtime changed during copy')
         inputs.append(dict(record, source=str(destination)))
-    receipt = dict(schema=1, kind='aluminos-native-x86_64', entry='ext4-git' if git else 'ext4', inputs=inputs,
+    receipt = dict(schema=1, kind='aluminos-native-x86_64', entry='ext4', inputs=inputs,
         donor=dict(manifest=str(manifest), sha256=digest), source_sha256=sha(source),
         tools={str(llvm/name):sha(llvm/name) for name in ('clang', 'llvm-ar')})
     packaged = work/'manifest.json'
@@ -86,4 +76,4 @@ def package(manifest, digest, output, git=False):
 
 
 if __name__ == '__main__':
-    package(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), git=sys.argv[4:]==["--git"])
+    package(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))

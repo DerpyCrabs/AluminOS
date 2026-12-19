@@ -1,0 +1,408 @@
+// Canonical operations retain the existing x86_64 ABI numbers.
+// ELF e_machine determines the number space, independent of the host.
+@export("C")
+pub fn lrc_normalize(machine: u32, nr: u64) -> i64 {
+    if machine != 62 && machine != 183 { return -38; }
+    if nr >= 424 && nr <= 472 { return nr as i64; }
+    if machine == 62 { return if nr <= 336 { nr as i64 } else { -38 }; }
+    return match nr {
+        0 => 206i64, // io_setup
+        1 => 207i64, // io_destroy
+        2 => 209i64, // io_submit
+        3 => 210i64, // io_cancel
+        4 => 208i64, // io_getevents
+        5 => 188i64, // setxattr
+        6 => 189i64, // lsetxattr
+        7 => 190i64, // fsetxattr
+        8 => 191i64, // getxattr
+        9 => 192i64, // lgetxattr
+        10 => 193i64, // fgetxattr
+        11 => 194i64, // listxattr
+        12 => 195i64, // llistxattr
+        13 => 196i64, // flistxattr
+        14 => 197i64, // removexattr
+        15 => 198i64, // lremovexattr
+        16 => 199i64, // fremovexattr
+        17 => 79i64, // getcwd
+        18 => 212i64, // lookup_dcookie
+        19 => 290i64, // eventfd2
+        20 => 291i64, // epoll_create1
+        21 => 233i64, // epoll_ctl
+        22 => 281i64, // epoll_pwait
+        23 => 32i64, // dup
+        24 => 292i64, // dup3
+        25 => 72i64, // fcntl
+        26 => 294i64, // inotify_init1
+        27 => 254i64, // inotify_add_watch
+        28 => 255i64, // inotify_rm_watch
+        29 => 16i64, // ioctl
+        30 => 251i64, // ioprio_set
+        31 => 252i64, // ioprio_get
+        32 => 73i64, // flock
+        33 => 259i64, // mknodat
+        34 => 258i64, // mkdirat
+        35 => 263i64, // unlinkat
+        36 => 266i64, // symlinkat
+        37 => 265i64, // linkat
+        38 => 264i64, // renameat
+        39 => 166i64, // umount2
+        40 => 165i64, // mount
+        41 => 155i64, // pivot_root
+        42 => 180i64, // nfsservctl
+        43 => 137i64, // statfs
+        44 => 138i64, // fstatfs
+        45 => 76i64, // truncate
+        46 => 77i64, // ftruncate
+        47 => 285i64, // fallocate
+        48 => 269i64, // faccessat
+        49 => 80i64, // chdir
+        50 => 81i64, // fchdir
+        51 => 161i64, // chroot
+        52 => 91i64, // fchmod
+        53 => 268i64, // fchmodat
+        54 => 260i64, // fchownat
+        55 => 93i64, // fchown
+        56 => 257i64, // openat
+        57 => 3i64, // close
+        58 => 153i64, // vhangup
+        59 => 293i64, // pipe2
+        60 => 179i64, // quotactl
+        61 => 217i64, // getdents64
+        62 => 8i64, // lseek
+        63 => 0i64, // read
+        64 => 1i64, // write
+        65 => 19i64, // readv
+        66 => 20i64, // writev
+        67 => 17i64, // pread64
+        68 => 18i64, // pwrite64
+        69 => 295i64, // preadv
+        70 => 296i64, // pwritev
+        71 => 40i64, // sendfile
+        72 => 270i64, // pselect6
+        73 => 271i64, // ppoll
+        74 => 289i64, // signalfd4
+        75 => 278i64, // vmsplice
+        76 => 275i64, // splice
+        77 => 276i64, // tee
+        78 => 267i64, // readlinkat
+        79 => 262i64, // newfstatat
+        80 => 5i64, // fstat
+        81 => 162i64, // sync
+        82 => 74i64, // fsync
+        83 => 75i64, // fdatasync
+        84 => 277i64, // sync_file_range
+        85 => 283i64, // timerfd_create
+        86 => 286i64, // timerfd_settime
+        87 => 287i64, // timerfd_gettime
+        88 => 280i64, // utimensat
+        89 => 163i64, // acct
+        90 => 125i64, // capget
+        91 => 126i64, // capset
+        92 => 135i64, // personality
+        93 => 60i64, // exit
+        94 => 231i64, // exit_group
+        95 => 247i64, // waitid
+        96 => 218i64, // set_tid_address
+        97 => 272i64, // unshare
+        98 => 202i64, // futex
+        99 => 273i64, // set_robust_list
+        100 => 274i64, // get_robust_list
+        101 => 35i64, // nanosleep
+        102 => 36i64, // getitimer
+        103 => 38i64, // setitimer
+        104 => 246i64, // kexec_load
+        105 => 175i64, // init_module
+        106 => 176i64, // delete_module
+        107 => 222i64, // timer_create
+        108 => 224i64, // timer_gettime
+        109 => 225i64, // timer_getoverrun
+        110 => 223i64, // timer_settime
+        111 => 226i64, // timer_delete
+        112 => 227i64, // clock_settime
+        113 => 228i64, // clock_gettime
+        114 => 229i64, // clock_getres
+        115 => 230i64, // clock_nanosleep
+        116 => 103i64, // syslog
+        117 => 101i64, // ptrace
+        118 => 142i64, // sched_setparam
+        119 => 144i64, // sched_setscheduler
+        120 => 145i64, // sched_getscheduler
+        121 => 143i64, // sched_getparam
+        122 => 203i64, // sched_setaffinity
+        123 => 204i64, // sched_getaffinity
+        124 => 24i64, // sched_yield
+        125 => 146i64, // sched_get_priority_max
+        126 => 147i64, // sched_get_priority_min
+        127 => 148i64, // sched_rr_get_interval
+        128 => 219i64, // restart_syscall
+        129 => 62i64, // kill
+        130 => 200i64, // tkill
+        131 => 234i64, // tgkill
+        132 => 131i64, // sigaltstack
+        133 => 130i64, // rt_sigsuspend
+        134 => 13i64, // rt_sigaction
+        135 => 14i64, // rt_sigprocmask
+        136 => 127i64, // rt_sigpending
+        137 => 128i64, // rt_sigtimedwait
+        138 => 129i64, // rt_sigqueueinfo
+        139 => 15i64, // rt_sigreturn
+        140 => 141i64, // setpriority
+        141 => 140i64, // getpriority
+        142 => 169i64, // reboot
+        143 => 114i64, // setregid
+        144 => 106i64, // setgid
+        145 => 113i64, // setreuid
+        146 => 105i64, // setuid
+        147 => 117i64, // setresuid
+        148 => 118i64, // getresuid
+        149 => 119i64, // setresgid
+        150 => 120i64, // getresgid
+        151 => 122i64, // setfsuid
+        152 => 123i64, // setfsgid
+        153 => 100i64, // times
+        154 => 109i64, // setpgid
+        155 => 121i64, // getpgid
+        156 => 124i64, // getsid
+        157 => 112i64, // setsid
+        158 => 115i64, // getgroups
+        159 => 116i64, // setgroups
+        160 => 63i64, // uname
+        161 => 170i64, // sethostname
+        162 => 171i64, // setdomainname
+        163 => 97i64, // getrlimit
+        164 => 160i64, // setrlimit
+        165 => 98i64, // getrusage
+        166 => 95i64, // umask
+        167 => 157i64, // prctl
+        168 => 309i64, // getcpu
+        169 => 96i64, // gettimeofday
+        170 => 164i64, // settimeofday
+        171 => 159i64, // adjtimex
+        172 => 39i64, // getpid
+        173 => 110i64, // getppid
+        174 => 102i64, // getuid
+        175 => 107i64, // geteuid
+        176 => 104i64, // getgid
+        177 => 108i64, // getegid
+        178 => 186i64, // gettid
+        179 => 99i64, // sysinfo
+        180 => 240i64, // mq_open
+        181 => 241i64, // mq_unlink
+        182 => 242i64, // mq_timedsend
+        183 => 243i64, // mq_timedreceive
+        184 => 244i64, // mq_notify
+        185 => 245i64, // mq_getsetattr
+        186 => 68i64, // msgget
+        187 => 71i64, // msgctl
+        188 => 70i64, // msgrcv
+        189 => 69i64, // msgsnd
+        190 => 64i64, // semget
+        191 => 66i64, // semctl
+        192 => 220i64, // semtimedop
+        193 => 65i64, // semop
+        194 => 29i64, // shmget
+        195 => 31i64, // shmctl
+        196 => 30i64, // shmat
+        197 => 67i64, // shmdt
+        198 => 41i64, // socket
+        199 => 53i64, // socketpair
+        200 => 49i64, // bind
+        201 => 50i64, // listen
+        202 => 43i64, // accept
+        203 => 42i64, // connect
+        204 => 51i64, // getsockname
+        205 => 52i64, // getpeername
+        206 => 44i64, // sendto
+        207 => 45i64, // recvfrom
+        208 => 54i64, // setsockopt
+        209 => 55i64, // getsockopt
+        210 => 48i64, // shutdown
+        211 => 46i64, // sendmsg
+        212 => 47i64, // recvmsg
+        213 => 187i64, // readahead
+        214 => 12i64, // brk
+        215 => 11i64, // munmap
+        216 => 25i64, // mremap
+        217 => 248i64, // add_key
+        218 => 249i64, // request_key
+        219 => 250i64, // keyctl
+        220 => 56i64, // clone
+        221 => 59i64, // execve
+        222 => 9i64, // mmap
+        223 => 221i64, // fadvise64
+        224 => 167i64, // swapon
+        225 => 168i64, // swapoff
+        226 => 10i64, // mprotect
+        227 => 26i64, // msync
+        228 => 149i64, // mlock
+        229 => 150i64, // munlock
+        230 => 151i64, // mlockall
+        231 => 152i64, // munlockall
+        232 => 27i64, // mincore
+        233 => 28i64, // madvise
+        234 => 216i64, // remap_file_pages
+        235 => 237i64, // mbind
+        236 => 239i64, // get_mempolicy
+        237 => 238i64, // set_mempolicy
+        238 => 256i64, // migrate_pages
+        239 => 279i64, // move_pages
+        240 => 297i64, // rt_tgsigqueueinfo
+        241 => 298i64, // perf_event_open
+        242 => 288i64, // accept4
+        243 => 299i64, // recvmmsg
+        260 => 61i64, // wait4
+        261 => 302i64, // prlimit64
+        262 => 300i64, // fanotify_init
+        263 => 301i64, // fanotify_mark
+        264 => 303i64, // name_to_handle_at
+        265 => 304i64, // open_by_handle_at
+        266 => 305i64, // clock_adjtime
+        267 => 306i64, // syncfs
+        268 => 308i64, // setns
+        269 => 307i64, // sendmmsg
+        270 => 310i64, // process_vm_readv
+        271 => 311i64, // process_vm_writev
+        272 => 312i64, // kcmp
+        273 => 313i64, // finit_module
+        274 => 314i64, // sched_setattr
+        275 => 315i64, // sched_getattr
+        276 => 316i64, // renameat2
+        277 => 317i64, // seccomp
+        278 => 318i64, // getrandom
+        279 => 319i64, // memfd_create
+        280 => 321i64, // bpf
+        281 => 322i64, // execveat
+        282 => 323i64, // userfaultfd
+        283 => 324i64, // membarrier
+        284 => 325i64, // mlock2
+        285 => 326i64, // copy_file_range
+        286 => 327i64, // preadv2
+        287 => 328i64, // pwritev2
+        288 => 329i64, // pkey_mprotect
+        289 => 330i64, // pkey_alloc
+        290 => 331i64, // pkey_free
+        291 => 332i64, // statx
+        292 => 333i64, // io_pgetevents
+        293 => 334i64, // rseq
+        294 => 320i64, // kexec_file_load
+        _ => -38i64,
+    };
+}
+
+// Routes group operations that share argument decoding and host services.
+pub const IO: u32 = 1;
+pub const FILE: u32 = 2;
+pub const MEMORY: u32 = 3;
+pub const PROCESS: u32 = 4;
+pub const SECURITY: u32 = 5;
+pub const NETWORK: u32 = 6;
+pub const EVENTS: u32 = 7;
+pub const CLOCK: u32 = 8;
+pub const IPC: u32 = 9;
+pub const DESCRIPTOR: u32 = 10;
+@repr(C)
+pub struct LrcSyscallOp { pub nr: i64, pub route: u32, pub profile: i32, pub audit_arch: u32 }
+
+fn route(n: i64) -> u32 {
+    return match n {
+        0 | 1 | 17 | 18 | 19 | 20 | 40 | 295 | 296 | 326 | 327 | 328 => IO,
+        2 | 4 | 5 | 6 | 21 | 76 | 79 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 137 | 138 | 161 | 162 | 165 | 166 | 187 | 217 | 221 | 257 | 258 | 260 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269 | 280 | 306 | 316 | 332 | 437 | 439 => FILE,
+        9 | 10 | 11 | 12 | 25 | 26 | 27 | 28 | 149 | 150 => MEMORY,
+        13 | 14 | 24 | 39 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 98 | 99 | 109 | 110 | 111 | 112 | 121 | 124 | 131 | 158 | 186 | 200 | 202 | 203 | 204 | 218 | 231 | 234 | 247 | 273 | 274 | 309 | 318 | 322 | 334 | 435 => PROCESS,
+        95 | 97 | 102 | 104 | 105 | 106 | 107 | 108 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 120 | 157 | 160 | 302 | 317 | 444 | 445 | 446 => SECURITY,
+        41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 288 => NETWORK,
+        7 | 23 | 213 | 232 | 233 | 253 | 254 | 255 | 270 | 271 | 281 | 282 | 283 | 284 | 286 | 287 | 289 | 290 | 291 | 294 | 424 | 434 | 438 | 441 => EVENTS,
+        35 | 96 | 201 | 228 | 229 | 230 => CLOCK,
+        29 | 30 | 31 | 64 | 65 | 66 | 67 | 68 | 69 | 70 | 71 | 220 | 240 | 241 | 242 | 243 | 244 | 245 => IPC,
+        3 | 8 | 16 | 22 | 32 | 33 | 72 | 73 | 74 | 75 | 77 | 285 | 292 | 293 | 319 | 436 => DESCRIPTOR,
+        _ => 0u32,
+    };
+}
+@export("C")
+pub fn lrc_dispatch(machine: u32, nr: u64) -> LrcSyscallOp {
+    let n = lrc_normalize(machine, nr);
+    let p = match n {
+        28 => 0i32, 9 => 2i32, 11 => 3i32, 10 => 4i32, 2 | 257 => 15i32,
+        4 | 6 | 262 | 332 => 16i32, 0 | 17 | 19 => 17i32, 1 | 18 | 20 => 18i32,
+        202 => 19i32, 56 | 57 | 58 | 59 | 435 => 20i32, _ => -1i32,
+    };
+    return LrcSyscallOp { nr: n, route: route(n), profile: p, audit_arch: if machine == 62 || machine == 183 { 0xc0000000 | machine } else { 0 } };
+}
+@export("C")
+pub fn lrc_user_range(addr: u64, size: u64) -> bool {
+    return addr >= 4096 && addr < 0x800000000000 && size <= 0x800000000000 - addr;
+}
+@export("C")
+pub fn lrc_result(value: i64, errno: i32) -> i64 {
+    if errno == 0 { return value; }
+    if errno < -4095 || errno > 4095 { return -5; }
+    return if errno < 0 { errno as i64 } else { -(errno as i64) };
+}
+@export("C")
+pub fn lrc_iov_count(n: u64, bytes: u64) -> i64 {
+    if n > 1024 { return -22; }
+    if bytes < n * 16 { return -14; }
+    return n as i64;
+}
+@export("C")
+pub fn lrc_partial(total: i64, rc: i64) -> i64 {
+    if total < 0 || (rc > 0 && total > i64.MAX - rc) { return -75; }
+    if rc < 0 { return if total == 0 { rc } else { total }; }
+    return total + rc;
+}
+
+// Convert the legacy path forms to the corresponding *at argument order.
+// Keep the original nr and registers until the seccomp decision is complete.
+@export("C")
+pub fn lrc_at_args(nr: u64, args: Slice[u64], out: MutSlice[u64]) -> i64 {
+    if args.len() < 6 || out.len() < 6 { return -14; }
+    let cwd = (-100i64) as u64;
+    let op = match nr {
+        2 | 85 => 257i64, 4 | 6 => 262i64, 21 => 439i64, 82 | 264 => 316i64, 83 => 258i64, 84 | 87 => 263i64,
+        86 => 265i64, 88 => 266i64, 89 => 267i64, 90 => 268i64, 92 | 94 => 260i64, 269 => 439i64,
+        257 | 258 | 260 | 262 | 263 | 265 | 266 | 267 | 268 | 316 | 332 | 437 | 439 => nr as i64,
+        _ => return -38,
+    };
+    if nr >= 257 {
+        for i in 0usize..6usize { out[i] = args[i]; }
+        if nr == 264 { out[4] = 0; }
+        if nr == 269 { out[3] = 0; }
+    } else {
+        for i in 0usize..6usize { out[i] = 0; }
+        out[0] = cwd; out[1] = args[0]; out[2] = args[1];
+        if nr == 2 || nr == 89 { out[3] = args[2]; }
+        else if nr == 85 { out[2] = 577; out[3] = args[1]; }
+        else if nr == 6 { out[3] = 256; }
+        else if nr == 82 || nr == 86 { out[2] = cwd; out[3] = args[1]; }
+        else if nr == 84 || nr == 87 { out[2] = if nr == 84 { 512u64 } else { 0u64 }; }
+        else if nr == 88 { out[0] = args[0]; out[1] = cwd; }
+        else if nr == 92 || nr == 94 { out[3] = args[2]; if nr == 94 { out[4] = 256; } }
+    }
+    return op;
+}
+@export("C")
+pub fn lrc_copy_args(nr: u64, args: Slice[u64], out: MutSlice[u64]) -> i64 {
+    if args.len() < 6 || out.len() < 5 { return -14; }
+    if nr == 40 {
+        out[0] = args[1]; out[1] = args[2]; out[2] = args[0]; out[3] = 0; out[4] = min(args[3], 4194304u64);
+    } else if nr == 326 {
+        if args[5] != 0 { return -22; }
+        for i in 0usize..4usize { out[i] = args[i]; }
+        out[4] = min(args[4], 4194304u64);
+    } else { return -38; }
+    return 0;
+}
+@export("C")
+pub fn lrc_fallocate_end(offset: i64, size: i64, current: u64) -> i64 {
+    if offset < 0 || size <= 0 { return -22; }
+    if offset > i64.MAX - size { return -27; }
+    let end = offset + size;
+    return if end as u64 <= current { 0 } else { end };
+}
+@export("C")
+pub fn lrc_note_unimplemented(log: MutSlice[u64], nr: u64) -> bool {
+    if log.len() < 33 || log[0] >= 32 { return false; }
+    let n = log[0] as usize;
+    for i in 0usize..n { if log[i + 1] == nr { return false; } }
+    log[n + 1] = nr; log[0] += 1; return true;
+}

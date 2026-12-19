@@ -1,0 +1,550 @@
+import scene.{ Rect, Size, Edges };
+import style.{ ResolvedStyle, Length, Align, Display, Track, Template };
+import std.alloc.vec.{ Vec };
+import std.core.math.{ round_f64 };
+import std.core.storage.{ MemErr };
+
+pub fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+pub fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn limit(x: f32, s: ResolvedStyle, horizontal: bool) -> f32 {
+    if horizontal { return max(s.min_width, min(s.max_width, x)); }
+    return max(s.min_height, min(s.max_height, x));
+}
+
+fn resolve(l: Length, base: f32, natural: f32) -> f32 {
+    return match l { Length.Px(v) => v, Length.Percent(p) => base * p, Length.Auto => natural };
+}
+
+fn axis(sz: Size, x: bool) -> f32 { return if x { sz.width } else { sz.height }; }
+fn before(e: Edges, x: bool) -> f32 { return if x { e.left } else { e.top }; }
+fn after(e: Edges, x: bool) -> f32 { return if x { e.right } else { e.bottom }; }
+fn sum(e: Edges, x: bool) -> f32 { return before(e, x) + after(e, x); }
+fn dimension(s: ResolvedStyle, x: bool) -> Length { return if x { s.width } else { s.height }; }
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { return Rect { x: x, y: y, width: w, height: h }; }
+fn snap(x: f32, k: f32) -> f32 { return (round_f64((x * k) as f64) as f32) / k; }
+pub fn snapped(r: Rect, k: f32) -> Rect {
+    if k <= 0.0 { return r; }
+    let x = snap(r.x, k);
+    let y = snap(r.y, k);
+    return rect(x, y, snap(r.x + r.width, k) - x, snap(r.y + r.height, k) - y);
+}
+
+fn inner(r: Rect, p: Edges) -> Rect { return rect(r.x + p.left, r.y + p.top, max(0.0, r.width - sum(p, true)), max(0.0, r.height - sum(p, false))); }
+pub struct LayoutNode {
+    pub style: ResolvedStyle, pub bounds: Rect, pub natural: Size, pub extent: Size, flow_height: f32 = 0.0, leaf_w: f32 = 0.0,
+    parent: usize, pub first: usize = 0usize, last: usize = 0usize, next: usize = 0usize,
+    pub col: usize = 0usize, pub row: usize = 0usize, pub baseline: f32 = 0.0,
+}
+
+struct Definition { parent: usize, columns: bool, track: Track }
+pub linear struct LayoutTree { pub nodes: Vec[LayoutNode], tracks: Vec[Definition] }
+impl LayoutTree {
+    pub fn new() -> LayoutTree { return LayoutTree { nodes: Vec::[LayoutNode].new(), tracks: Vec::[Definition].new() }; }
+    pub fn dispose(own self) can(Alloc) { let LayoutTree { nodes, tracks } = move self;
+        (move nodes).dispose();
+        (move tracks).dispose(); }
+    pub fn add(inout self, parent: usize, s: ResolvedStyle) -> Result[usize, MemErr] can(Alloc) {
+        let i = self.nodes.len();
+        ensure((i == 0usize && parent == 0usize) || parent < i, MemErr.Limit);
+        let zero = Size { width: 0.0, height: 0.0 };
+        try self.nodes.push(LayoutNode { parent: parent, style: s, bounds: rect(0.0, 0.0, 0.0, 0.0), natural: zero, extent: zero, ..default });
+        if i > 0usize {
+            var p = self.nodes.as_slice()[parent];
+            if p.first == 0usize { p.first = i; } else { var n = self.nodes.as_slice()[p.last];
+                n.next = i;
+                let _ = self.nodes.set(p.last, n); }
+            p.last = i;
+            let _ = self.nodes.set(parent, p);
+        }
+        return Ok(i);
+    }
+    pub fn template(inout self, parent: usize, columns: bool, t: Template) -> Result[(), MemErr] can(Alloc) {
+        let n = match t { Template.Single(_) => 1usize, Template.Repeat(k, _) => k };
+        let track = match t { Template.Single(v) => v, Template.Repeat(_, v) => v };
+        ensure(parent < self.nodes.len() && n <= 65536usize, MemErr.Limit);
+        try self.tracks.reserve(n);
+        for i in 0usize..n { try self.tracks.push(Definition { parent: parent, columns: columns, track: track }); }
+        return Ok(());
+    }
+    pub fn layout(inout self, viewport: Size, measure: inout scoped fn(usize, f32, f32) -> Size can(Alloc, Ffi)) -> Result[(), MemErr] can(Alloc, Ffi) {
+        let count = self.nodes.len();
+        if count == 0usize { return Ok(()); }
+        // Measure bottom up, then place parents before descendants. The second pass
+        // feeds final inline constraints back to wrapping leaves and auto heights.
+        for pass in 0usize..2usize {
+            var i = count;
+            while i > 0usize {
+                i -= 1usize;
+                var n = self.nodes.as_slice()[i];
+                let s = n.style;
+                let row = s.row && s.display != Display.Block;
+                var main: f32 = 0.0;
+                var cross: f32 = 0.0;
+                var seen = false;
+                var j = n.first;
+                while j != 0usize {
+                    let c = self.nodes.as_slice()[j];
+                    if !c.style.absolute {
+                        if seen { main += s.gap; } seen = true;
+                        main += axis(c.natural, row) + sum(c.style.margin, row);
+                        cross = max(cross, axis(c.natural, !row) + sum(c.style.margin, !row));
+                    }
+                    j = c.next;
+                }
+                var w = if row { main } else { cross };
+                var h = if row { cross } else { main };
+                if n.first == 0usize {
+                    let room: f32 = if pass == 0usize { -1.0 } else { max(0.0, n.bounds.width - sum(s.padding, true)) };
+                    let size = measure(i, room, -1.0);
+                    w = size.width;
+                    h = size.height;
+                    if pass == 0usize { n.leaf_w = w; }
+                } else if pass > 0usize && (s.wrap || s.display == Display.Grid) {
+                    h = n.flow_height;
+                }
+                var pw = viewport.width;
+                var ph = viewport.height;
+                if pass > 0usize && i != 0usize {
+                    let parent = self.nodes.as_slice()[n.parent];
+                    let area = inner(parent.bounds, parent.style.padding);
+                    pw = area.width;
+                    ph = area.height;
+                }
+                w = resolve(s.width, pw, w + sum(s.padding, true));
+                h = resolve(s.height, ph, h + sum(s.padding, false));
+                if s.aspect_ratio > 0.0 {
+                    if s.height == Length.Auto { h = w / s.aspect_ratio; } else if s.width == Length.Auto { w = h * s.aspect_ratio; }
+                }
+                n.natural = Size { width: limit(w, s, true), height: limit(h, s, false) };
+                if i == 0usize { n.bounds = rect(0.0, 0.0, limit(resolve(s.width, viewport.width, viewport.width), s, true), limit(resolve(s.height, viewport.height, viewport.height), s, false)); }
+                let _ = self.nodes.set(i, n);
+            }
+            for p in 0usize..count {
+                var parent = self.nodes.as_slice()[p];
+                if parent.first == 0usize { continue; }
+                let box = inner(parent.bounds, parent.style.padding);
+                if parent.style.display == Display.Grid {
+                    try grid(inout self.nodes, self.tracks.as_slice(), p, parent, box, measure);
+                } else { try flex(inout self.nodes, parent, box, measure); }
+                var j = parent.first;
+                // Out-of-flow children can extend scroll bounds but must
+                // never increase the automatic height of a grid or wrap.
+                parent.flow_height = 0.0;
+                var w: f32 = 0.0;
+                var h: f32 = 0.0;
+                while j != 0usize {
+                    var c = self.nodes.as_slice()[j];
+                    let s = c.style;
+                    if s.absolute {
+                        c.bounds = rect(box.x + s.left + s.margin.left, box.y + s.top + s.margin.top,
+                            limit(resolve(s.width, box.width, c.natural.width), s, true), limit(resolve(s.height, box.height, c.natural.height), s, false));
+                        let _ = self.nodes.set(j, c);
+                    }
+                    w = max(w, c.bounds.x + c.bounds.width + s.margin.right - box.x);
+                    let bottom = c.bounds.y + c.bounds.height + s.margin.bottom - box.y;
+                    h = max(h, bottom);
+                    if !s.absolute { parent.flow_height = max(parent.flow_height, bottom); }
+                    j = c.next;
+                }
+                parent.extent = Size { width: w, height: h };
+                let _ = self.nodes.set(p, parent);
+            }
+            if pass == 0usize {
+                var need_pass1 = false;
+                for k in 0usize..count {
+                    let n = self.nodes.as_slice()[k];
+                    let s = n.style;
+                    if s.wrap || s.display == Display.Grid { need_pass1 = true; break; }
+                    if k != 0usize {
+                        let pct = match s.width { Length.Percent(_) => true, _ => match s.height { Length.Percent(_) => true, _ => false } };
+                        if pct { need_pass1 = true; break; }
+                    }
+                    if n.first == 0usize && n.leaf_w > 0.0 {
+                        let room = max(0.0, n.bounds.width - sum(s.padding, true));
+                        if room < n.leaf_w { need_pass1 = true; break; }
+                    }
+                }
+                if !need_pass1 { break; }
+            }
+        }
+        return Ok(());
+    }
+}
+
+struct Item { index: usize, base: f32, size: f32, cross: f32, frozen: bool = false }
+struct Line { start: usize, end: usize, cross: f32 = 0.0, baseline: f32 = 0.0 }
+fn spacing(a: Align, free: f32, count: usize) -> f32 {
+    if count == 0usize || free <= 0.0 { return 0.0; }
+    let n = count as f32;
+    if a == Align.Between && count > 1usize { return free / (n - 1.0); }
+    if a == Align.Around { return free / n; }
+    if a == Align.Evenly { return free / (n + 1.0); }
+    return 0.0;
+}
+
+fn offset(a: Align, free: f32, count: usize) -> f32 {
+    if a == Align.Center || (a == Align.Around && free < 0.0) { return free * 0.5; }
+    if a == Align.End { return free; }
+    if a == Align.Evenly { return spacing(a, free, count); }
+    if a == Align.Around { return spacing(a, free, count) * 0.5; }
+    return 0.0;
+}
+
+fn distribute(nodes: Slice[LayoutNode], inout items: Vec[Item], line: Line, room: f32, row: bool, gap: f32) {
+    var free = room - gap * ((line.end - line.start - 1usize) as f32);
+    var hypothetical: f32 = 0.0;
+    for i in line.start..line.end {
+        let it = items.as_slice()[i];
+        let s = nodes[it.index].style;
+        free -= sum(s.margin, row);
+        hypothetical += it.size;
+    }
+    let growing = free > hypothetical;
+    for i in line.start..line.end {
+        var it = items.as_slice()[i];
+        let s = nodes[it.index].style;
+        it.frozen = (s.grow == 0.0 && s.basis == Length.Px(0.0) && !s.clip) || if growing { s.grow == 0.0 || it.base > it.size } else { s.shrink == 0.0 || it.base < it.size };
+        let _ = items.set(i, it);
+    }
+    var initial: f32 = 0.0;
+    for pass in 0usize..(line.end - line.start) {
+        var left = free;
+        var weight: f32 = 0.0;
+        var factors: f32 = 0.0;
+        for i in line.start..line.end {
+            let it = items.as_slice()[i];
+            let s = nodes[it.index].style;
+            if it.frozen { left -= it.size; } else {
+                left -= it.base;
+                factors += if growing { s.grow } else { s.shrink };
+                weight += if growing { s.grow } else { s.shrink * it.base };
+            }
+        }
+        if pass == 0usize { initial = left; }
+        if weight <= 0.0 { break; }
+        if factors < 1.0 { left = if growing { min(left, initial * factors) } else { max(left, initial * factors) }; }
+        var violation: f32 = 0.0;
+        for i in line.start..line.end {
+            var it = items.as_slice()[i];
+            if it.frozen { continue; }
+            let s = nodes[it.index].style;
+            let factor = if growing { s.grow } else { s.shrink * it.base };
+            let ideal = it.base + left * factor / weight;
+            it.size = limit(ideal, s, row);
+            violation += it.size - ideal;
+            let _ = items.set(i, it);
+        }
+        if violation == 0.0 { break; }
+        for i in line.start..line.end {
+            var it = items.as_slice()[i];
+            if it.frozen { continue; }
+            let s = nodes[it.index].style;
+            let factor = if growing { s.grow } else { s.shrink * it.base };
+            let ideal = it.base + left * factor / weight;
+            it.frozen = if violation > 0.0 { it.size > ideal } else { it.size < ideal };
+            let _ = items.set(i, it);
+        }
+    }
+}
+
+fn flex(inout nodes: Vec[LayoutNode], parent: LayoutNode, box: Rect, measure: inout scoped fn(usize, f32, f32) -> Size can(Alloc, Ffi)) -> Result[(), MemErr] can(Alloc, Ffi) {
+    let p = parent.style;
+    let block = p.display == Display.Block;
+    let row = p.row && !block;
+    let room = if row { box.width } else { box.height };
+    let across = if row { box.height } else { box.width };
+    var items = Vec::[Item].new();
+    defer (move items).dispose();
+    var lines = Vec::[Line].new();
+    defer (move lines).dispose();
+    var j = parent.first;
+    var used: f32 = 0.0;
+    var start = 0usize;
+    while j != 0usize {
+        let c = nodes.as_slice()[j];
+        let s = c.style;
+        let id = j;
+        j = c.next;
+        if s.absolute { continue; }
+        var base = resolve(dimension(s, row), room, axis(c.natural, row));
+        if !block { base = resolve(s.basis, room, base); }
+        base = max(sum(s.padding, row), base);
+        // The zero-growth shorthand still has an intrinsic automatic minimum.
+        // Scrollers and flexible spacers can collapse to their padding.
+        let natural = resolve(dimension(s, row), room, axis(c.natural, row));
+        let automatic = s.grow == 0.0 && s.basis == Length.Px(0.0) && !s.clip;
+        let size = limit(if automatic { max(base, natural) } else { base }, s, row);
+        let outer = size + sum(s.margin, row);
+        if p.wrap && items.len() > start && used + p.gap + outer > room {
+            try lines.push(Line { start: start, end: items.len(), ..default });
+            start = items.len();
+            used = 0.0;
+        }
+        if items.len() > start { used += p.gap; } used += outer;
+        let cross = resolve(dimension(s, !row), across, axis(c.natural, !row));
+        try items.push(Item { index: id, base: base, size: size, cross: cross, ..default });
+    }
+    if items.is_empty() { return Ok(()); }
+    try lines.push(Line { start: start, end: items.len(), ..default });
+    var total = p.gap * ((lines.len() - 1usize) as f32);
+    for l in 0usize..lines.len() {
+        var line = lines.as_slice()[l];
+        if !block { distribute(nodes.as_slice(), inout items, line, room, row, p.gap); }
+        for i in line.start..line.end {
+            var it = items.as_slice()[i];
+            let c = nodes.as_slice()[it.index];
+            let s = c.style;
+            if dimension(s, !row) == Length.Auto {
+                if s.aspect_ratio > 0.0 { it.cross = if row { it.size / s.aspect_ratio } else { it.size * s.aspect_ratio }; }
+                else if row && c.first == 0usize {
+                    let measured = measure(it.index, max(0.0, it.size - sum(s.padding, true)), -1.0);
+                    it.cross = measured.height + sum(s.padding, false);
+                }
+            }
+            it.cross = limit(it.cross, s, !row);
+            let _ = items.set(i, it);
+            line.cross = max(line.cross, it.cross + sum(s.margin, !row));
+            if (s.align_self ?? p.align_items) == Align.Baseline { line.baseline = max(line.baseline, c.baseline + before(s.margin, !row)); }
+        }
+        if !p.wrap { line.cross = across; }
+        total += line.cross;
+        let _ = lines.set(l, line);
+    }
+    let rest = across - total;
+    var y = offset(p.align_content, rest, lines.len());
+    for line in lines.as_slice() {
+        var breadth = line.cross;
+        if p.align_content == Align.Stretch && rest > 0.0 { breadth += rest / (lines.len() as f32); }
+        let count = line.end - line.start;
+        var free = room - p.gap * ((count - 1usize) as f32);
+        for i in line.start..line.end { let it = items.as_slice()[i];
+            free -= it.size + sum(nodes.as_slice()[it.index].style.margin, row); }
+        var auto_count = 0usize;
+        for i in line.start..line.end {
+            let s = nodes.as_slice()[items.as_slice()[i].index].style;
+            if s.auto_start { auto_count += 1usize; }
+            if s.auto_end { auto_count += 1usize; }
+        }
+        var share: f32 = 0.0;
+        if auto_count > 0usize && free > 0.0 { share = free / (auto_count as f32);
+            free = 0.0; }
+        var x = offset(p.justify, free, count);
+        for i in line.start..line.end {
+            let it = items.as_slice()[i];
+            var c = nodes.as_slice()[it.index];
+            let s = c.style;
+            let a = s.align_self ?? p.align_items;
+            let available = breadth - sum(s.margin, !row);
+            let stretch = a == Align.Stretch && dimension(s, !row) == Length.Auto && s.aspect_ratio == 0.0;
+            let cross = if stretch { limit(available, s, !row) } else { it.cross };
+            if s.auto_start { x += share; }
+            let mx = x + if p.reverse { after(s.margin, row) } else { before(s.margin, row) };
+            let u = if p.reverse { room - mx - it.size } else { mx };
+            var v = y + before(s.margin, !row) + offset(a, available - cross, 1usize);
+            if a == Align.Baseline { v = y + line.baseline - c.baseline; }
+            if p.wrap_reverse { v = across - v - cross; }
+            c.bounds = if row { rect(box.x + u, box.y + v, it.size, cross) } else { rect(box.x + v, box.y + u, cross, it.size) };
+            let _ = nodes.set(it.index, c);
+            x += it.size + sum(s.margin, row) + p.gap + spacing(p.justify, free, count);
+            if s.auto_end { x += share; }
+        }
+        y += breadth + p.gap + spacing(p.align_content, rest, lines.len());
+    }
+    return Ok(());
+}
+
+struct Cell { index: usize, x: usize, y: usize, w: usize, h: usize }
+struct Band { size: f32, cap: f32, fr: f32 = 0.0, auto: bool = false, start: f32 = 0.0, frozen: bool = false }
+fn band(t: Track) -> Band {
+    return match t {
+        Track.Px(v) => Band { size: v, cap: v, ..default },
+        Track.Auto => Band { size: 0.0, cap: 3.4e38, auto: true, ..default },
+        Track.Fr(f) => Band { size: 0.0, cap: 3.4e38, fr: f, ..default },
+        Track.MinMax(a, b) => Band { size: a, cap: max(a, b), ..default },
+        Track.FitContent(b) => Band { size: 0.0, cap: b, ..default },
+    };
+}
+
+fn index(line: i32, n: usize) -> usize {
+    if line > 0i32 { return (line - 1i32) as usize; }
+    let pos = (n as i64) + 1i64 + (line as i64);
+    if line == 0i32 || pos < 0i64 { return 0usize; }
+    return pos as usize;
+}
+
+fn occupied(cells: Slice[Cell], x: usize, y: usize, w: usize, h: usize) -> bool {
+    for c in cells { if c.x < x + w && x < c.x + c.w && c.y < y + h && y < c.y + c.h { return true; } }
+    return false;
+}
+
+fn span(bands: Slice[Band], first: usize, n: usize) -> f32 {
+    let last = bands[first + n - 1usize];
+    return last.start + last.size - bands[first].start;
+}
+
+fn size_tracks(inout bands: Vec[Band], cells: Slice[Cell], nodes: Slice[LayoutNode], columns: bool, room: f32, gap: f32, align: Align) {
+    let n = bands.len();
+    if n == 0usize { return; }
+    var largest = 0usize;
+    for c in cells { let count = if columns { c.w } else { c.h };
+        if count > largest { largest = count; } }
+    for k in 1usize..(largest + 1usize) {
+        for cell in cells {
+            let count = if columns { cell.w } else { cell.h };
+            if count != k { continue; }
+            let first = if columns { cell.x } else { cell.y };
+            let c = nodes[cell.index];
+            var needed = axis(c.natural, columns) + sum(c.style.margin, columns) - gap * ((k - 1usize) as f32);
+            for j in first..(first + k) { needed -= bands.as_slice()[j].size; }
+            while needed > 0.0001 {
+                var eligible = 0usize;
+                for j in first..(first + k) { let b = bands.as_slice()[j];
+                    if b.size < b.cap { eligible += 1usize; } }
+                if eligible == 0usize { break; }
+                let share = needed / (eligible as f32);
+                let prev = needed;
+                for j in first..(first + k) {
+                    var b = bands.as_slice()[j];
+                    let next = min(b.cap, b.size + share);
+                    needed -= next - b.size;
+                    b.size = next;
+                    let _ = bands.set(j, b);
+                }
+                if needed >= prev { break; }
+            }
+        }
+    }
+    var free = room - gap * ((n - 1usize) as f32);
+    var autos = 0usize;
+    for b in bands.as_slice() { if b.fr <= 0.0 { free -= b.size; }
+        if b.auto { autos += 1usize; } }
+    for pass in 0usize..n {
+        var units: f32 = 0.0;
+        for b in bands.as_slice() { if !b.frozen { units += b.fr; } }
+        if units <= 0.0 { break; }
+        let unit = free / max(1.0, units);
+        var froze = false;
+        for j in 0usize..n {
+            var b = bands.as_slice()[j];
+            if b.frozen || b.fr <= 0.0 { continue; }
+            if b.size > b.fr * unit { b.frozen = true;
+                free -= b.size;
+                froze = true;
+                let _ = bands.set(j, b); }
+        }
+        if !froze {
+            for j in 0usize..n {
+                var b = bands.as_slice()[j];
+                if b.frozen || b.fr <= 0.0 { continue; }
+                b.size = b.fr * unit;
+                free -= b.size;
+                let _ = bands.set(j, b);
+            }
+            break;
+        }
+    }
+    var pos = offset(align, free, n);
+    for j in 0usize..n {
+        var b = bands.as_slice()[j];
+        if b.auto && align == Align.Stretch && free > 0.0 { b.size += free / (autos as f32); }
+        b.start = pos;
+        pos += b.size + gap + spacing(align, free, n);
+        let _ = bands.set(j, b);
+    }
+}
+
+fn grid(inout nodes: Vec[LayoutNode], defs: Slice[Definition], id: usize, parent: LayoutNode, box: Rect, measure: inout scoped fn(usize, f32, f32) -> Size can(Alloc, Ffi)) -> Result[(), MemErr] can(Alloc, Ffi) {
+    var cols = Vec::[Band].new();
+    defer (move cols).dispose();
+    var rows = Vec::[Band].new();
+    defer (move rows).dispose();
+    var cells = Vec::[Cell].new();
+    defer (move cells).dispose();
+    for d in defs { if d.parent == id { if d.columns { try cols.push(band(d.track)); } else { try rows.push(band(d.track)); } } }
+    let p = parent.style;
+    let vertical = p.column_flow;
+    let nx = cols.len();
+    let ny = rows.len();
+    var cx = 0usize;
+    var cy = 0usize;
+    // Place definite items first. The cursor advances along the minor axis
+    // until the next span would cross the explicit or implicit grid edge.
+    var widest = 0usize;
+    var child = parent.first;
+    while child != 0usize {
+        let c = nodes.as_slice()[child];
+        child = c.next;
+        let length = if vertical { c.style.row_span } else { c.style.column_span };
+        if !c.style.absolute && length > widest { widest = length; }
+    }
+    ensure(widest <= 65536usize, MemErr.Limit);
+    if vertical { while rows.len() < widest { try rows.push(band(p.implicit_row)); } }
+    else { while cols.len() < widest { try cols.push(band(p.implicit_column)); } }
+    for phase in 0usize..3usize {
+        var j = parent.first;
+        while j != 0usize {
+            var c = nodes.as_slice()[j];
+            let i = j;
+            j = c.next;
+            let s = c.style;
+            if s.absolute { continue; }
+            let fixed_x = s.column != 0i32;
+            let fixed_y = s.line != 0i32;
+            let stage = if fixed_x && fixed_y { 0usize } else if fixed_x || fixed_y { 1usize } else { 2usize };
+            if stage != phase { continue; }
+            let w = s.column_span;
+            let h = s.row_span;
+            ensure(w > 0usize && h > 0usize && w <= 65536usize && h <= 65536usize, MemErr.Limit);
+            var x = index(s.column, nx);
+            var y = index(s.line, ny);
+            if phase == 2usize && !p.dense { x = cx;
+                y = cy; }
+            if phase != 0usize {
+                while true {
+                    if !fixed_x && !fixed_y {
+                        if !vertical && x > 0usize && x + w > cols.len() { x = 0usize;
+                            y += 1usize; }
+                        if vertical && y > 0usize && y + h > rows.len() { y = 0usize;
+                            x += 1usize; }
+                    }
+                    if !occupied(cells.as_slice(), x, y, w, h) { break; }
+                    if fixed_x || (vertical && !fixed_y) { y += 1usize; } else { x += 1usize; }
+                }
+            }
+            ensure(x + w <= 65536usize && y + h <= 65536usize, MemErr.Limit);
+            while cols.len() < x + w { try cols.push(band(p.implicit_column)); }
+            while rows.len() < y + h { try rows.push(band(p.implicit_row)); }
+            if phase == 2usize { cx = x;
+                cy = y;
+                if vertical { cy += h; } else { cx += w; } }
+            c.col = x;
+            c.row = y;
+            let _ = nodes.set(i, c);
+            try cells.push(Cell { index: i, x: x, y: y, w: w, h: h });
+        }
+    }
+    size_tracks(inout cols, cells.as_slice(), nodes.as_slice(), true, box.width, p.gap, p.justify);
+    for cell in cells.as_slice() {
+        var c = nodes.as_slice()[cell.index];
+        let s = c.style;
+        let width = span(cols.as_slice(), cell.x, cell.w) - sum(s.margin, true);
+        c.bounds.width = limit(resolve(s.width, width, width), s, true);
+        c.bounds.x = box.x + cols.as_slice()[cell.x].start + s.margin.left;
+        if c.first == 0usize && s.height == Length.Auto {
+            let m = measure(cell.index, max(0.0, c.bounds.width - sum(s.padding, true)), -1.0);
+            c.natural.height = limit(m.height + sum(s.padding, false), s, false);
+        }
+        let _ = nodes.set(cell.index, c);
+    }
+    size_tracks(inout rows, cells.as_slice(), nodes.as_slice(), false, box.height, p.gap, p.align_content);
+    for cell in cells.as_slice() {
+        var c = nodes.as_slice()[cell.index];
+        let s = c.style;
+        let h = span(rows.as_slice(), cell.y, cell.h) - sum(s.margin, false);
+        let a = s.align_self ?? p.align_items;
+        c.bounds.height = limit(resolve(s.height, h, if a == Align.Stretch { h } else { c.natural.height }), s, false);
+        c.bounds.y = box.y + rows.as_slice()[cell.y].start + s.margin.top + offset(a, h - c.bounds.height, 1usize);
+        let _ = nodes.set(cell.index, c);
+    }
+    return Ok(());
+}

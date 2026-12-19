@@ -1,0 +1,289 @@
+// In-memory SVG icon renderer. All parser and raster state belongs to
+// this invocation, including the temporary layers for object opacity.
+import std.alloc.vec.{ Vec };
+import std.core.math.{ min_f64, clamp_f64 };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_find, slice_starts_with, slice_trim };
+import numbers.{ Reader, space };
+import geometry.{ Point, Vertex, Kind, vertex, rectangle, points, path };
+import affine.{ Affine, transform };
+import scan.{ Pen, Join, Cap, paint, merge };
+
+const NONE: u32 = 0x1000000u32;
+const CURRENT: u32 = 0x1000001u32;
+
+struct Style {
+    fill: u32, stroke: u32, color: u32, fill_alpha: f64, stroke_alpha: f64, pen: Pen,
+}
+struct Span { start: usize, end: usize }
+struct Frame { name: Span, map: Affine, style: Style, alpha: f64, hidden: bool }
+struct Element {
+    x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, data: Span, stretch: bool,
+}
+
+fn color(s: Slice[u8], fallback: u32) -> u32 {
+    if slice_eq_ascii_ci(s, "none") || slice_eq_ascii_ci(s, "transparent") { return NONE; }
+    if slice_eq_ascii_ci(s, "currentColor") { return CURRENT; }
+    if slice_eq_ascii_ci(s, "white") { return 0xffffffu32; }
+    if slice_eq_ascii_ci(s, "black") { return 0u32; }
+    if slice_eq_ascii_ci(s, "red") { return 0xff0000u32; }
+    if slice_eq_ascii_ci(s, "green") { return 0x008000u32; }
+    if slice_eq_ascii_ci(s, "blue") { return 0x0000ffu32; }
+    if (s.len() != 4usize && s.len() != 7usize) || s[0] != '#' { return fallback; }
+    var rgb = 0u32;
+    for i in 1usize..s.len() {
+        let c = s[i];
+        var v = 0u32;
+        if c >= '0' && c <= '9' { v = (c - '0') as u32; }
+        else if c >= 'A' && c <= 'F' { v = 10u32 + ((c - 'A') as u32); }
+        else if c >= 'a' && c <= 'f' { v = 10u32 + ((c - 'a') as u32); }
+        else { return fallback; }
+        rgb = if s.len() == 4usize { rgb * 256u32 + 17u32 * v } else { rgb * 16u32 + v };
+    }
+    return rgb;
+}
+
+fn scalar(s: Slice[u8], fallback: f64) -> f64 {
+    var reader = Reader.new();
+    let v = reader.number(s);
+    return if reader.ok { v } else { fallback };
+}
+
+fn alpha(s: Slice[u8]) -> f64 {
+    let v = scalar(s, 1.0);
+    return clamp_f64(if s.len() > 0usize && s[s.len() - 1usize] == '%' { v / 100.0 } else { v }, 0.0, 1.0);
+}
+
+fn attribute(inout frame: Frame, inout e: Element, key: Slice[u8], value: Slice[u8], span: Span) {
+    if slice_eq(key, "fill") { frame.style.fill = color(value, frame.style.fill); }
+    else if slice_eq(key, "stroke") { frame.style.stroke = color(value, frame.style.stroke); }
+    else if slice_eq(key, "color") {
+        let rgb = color(value, frame.style.color);
+        if rgb < NONE { frame.style.color = rgb; }
+    }
+    else if slice_eq(key, "opacity") { frame.alpha = alpha(value); }
+    else if slice_eq(key, "fill-opacity") { frame.style.fill_alpha = alpha(value); }
+    else if slice_eq(key, "stroke-opacity") { frame.style.stroke_alpha = alpha(value); }
+    else if slice_eq(key, "stroke-width") { frame.style.pen.radius = scalar(value, 1.0) * 0.5; }
+    else if slice_eq(key, "stroke-linecap") {
+        if slice_eq(value, "round") { frame.style.pen.cap = Cap.Round; }
+        else if slice_eq(value, "square") { frame.style.pen.cap = Cap.Square; }
+        else if slice_eq(value, "butt") { frame.style.pen.cap = Cap.Butt; }
+    }
+    else if slice_eq(key, "stroke-linejoin") {
+        if slice_eq(value, "round") { frame.style.pen.join = Join.Round; }
+        else if slice_eq(value, "bevel") { frame.style.pen.join = Join.Bevel; }
+        else if slice_eq(value, "miter") { frame.style.pen.join = Join.Miter; }
+    }
+    else if slice_eq(key, "d") || slice_eq(key, "points") || slice_eq(key, "viewBox") { e.data = span; }
+    else if slice_eq(key, "preserveAspectRatio") { e.stretch = slice_eq(value, "none"); }
+    else if slice_eq(key, "x") || slice_eq(key, "cx") || slice_eq(key, "x1") { e.x = scalar(value, 0.0); }
+    else if slice_eq(key, "y") || slice_eq(key, "cy") || slice_eq(key, "y1") { e.y = scalar(value, 0.0); }
+    else if slice_eq(key, "width") || slice_eq(key, "x2") { e.w = scalar(value, 0.0); }
+    else if slice_eq(key, "height") || slice_eq(key, "y2") { e.h = scalar(value, 0.0); }
+    else if slice_eq(key, "rx") { e.rx = scalar(value, 0.0); }
+    else if slice_eq(key, "ry") { e.ry = scalar(value, 0.0); }
+    else if slice_eq(key, "r") { e.rx = scalar(value, 0.0); e.ry = e.rx; }
+}
+
+fn skip(s: Slice[u8], inout i: usize) {
+    while i < s.len() && space(s[i]) { i += 1usize; }
+}
+
+fn attributes(s: Slice[u8], inout i: usize, inout frame: Frame, inout e: Element) -> bool {
+    skip(s, inout i);
+    while i < s.len() && s[i] != '>' && s[i] != '/' {
+        let start = i;
+        while i < s.len() && !space(s[i]) && s[i] != '=' && s[i] != '>' { i += 1usize; }
+        let key = s[start..i];
+        skip(s, inout i);
+        if key.len() == 0usize || i == s.len() || s[i] != '=' { return false; }
+        i += 1usize;
+        skip(s, inout i);
+        if i == s.len() || (s[i] != '"' && s[i] != 39u8) { return false; }
+        let quote = s[i];
+        i += 1usize;
+        let begin = i;
+        while i < s.len() && s[i] != quote { i += 1usize; }
+        if i == s.len() { return false; }
+        let value = slice_trim(s[begin..i]);
+        if slice_eq(key, "transform") {
+            frame.map = transform(frame.map, value) ?? return false;
+        } else {
+            attribute(inout frame, inout e, key, value, Span { start: begin, end: i });
+        }
+        i += 1usize;
+        skip(s, inout i);
+    }
+    return i < s.len();
+}
+
+fn mapping(e: Element, data: Slice[u8], viewport: Affine) -> Option[Affine] {
+    var x = 0.0;
+    var y = 0.0;
+    var w = e.w;
+    var h = e.h;
+    if data.len() > 0usize {
+        var reader = Reader.new();
+        x = reader.number(data);
+        y = reader.number(data);
+        w = reader.number(data);
+        h = reader.number(data);
+        reader.skip(data);
+        if !reader.ok || reader.pos != data.len() { return None; }
+    }
+    if w < 1.0e-12 || h < 1.0e-12 { return None; }
+    var sx = viewport.a / w;
+    var sy = viewport.d / h;
+    if !e.stretch { sx = min_f64(sx, sy); sy = sx; }
+    return Some(Affine { x: viewport.x + (viewport.a - w * sx) * 0.5 - x * sx,
+            y: viewport.y + (viewport.d - h * sy) * 0.5 - y * sy, a: sx, d: sy, ..default });
+}
+
+fn shape(inout v: Vec[Vertex], name: Slice[u8], e: Element, data: Slice[u8], scale: f64) -> bool can(Alloc) {
+    let p = Point.new(e.x, e.y);
+    if slice_eq(name, "path") {
+        let valid = try path(inout v, data, scale) else |err| return false;
+        return valid;
+    }
+    if slice_eq(name, "polygon") || slice_eq(name, "polyline") {
+        let valid = try points(inout v, data, slice_eq(name, "polygon")) else |err| return false;
+        return valid;
+    }
+    if slice_eq(name, "rect") {
+        let rx = if e.rx < 0.0 { e.ry } else { e.rx };
+        let ry = if e.ry < 0.0 { e.rx } else { e.ry };
+        try rectangle(inout v, p, e.w, e.h, rx, ry, scale) else |err| return false;
+    } else if slice_eq(name, "circle") || slice_eq(name, "ellipse") {
+        let corner = Point.new(e.x - e.rx, e.y - e.ry);
+        try rectangle(inout v, corner, 2.0 * e.rx, 2.0 * e.ry, e.rx, e.ry, scale) else |err| return false;
+    } else if slice_eq(name, "line") {
+        try vertex(inout v, p, Kind.Start) else |err| return false;
+        try vertex(inout v, Point.new(e.w, e.h), Kind.Line) else |err| return false;
+    }
+    return true;
+}
+
+fn draw(pixels: MutSlice[u8], width: usize, map: Affine, v: Slice[Vertex], style: Style) -> bool can(Alloc) {
+    if style.fill != NONE {
+        let rgb = if style.fill == CURRENT { style.color } else { style.fill };
+        let fill = Pen { radius: 0.0, cap: Cap.Butt, join: Join.Miter };
+        try paint(pixels, width, map, v, fill, rgb, style.fill_alpha) else |err| return false;
+    }
+    if style.stroke != NONE && style.pen.radius > 0.0 {
+        let rgb = if style.stroke == CURRENT { style.color } else { style.stroke };
+        try paint(pixels, width, map, v, style.pen, rgb, style.stroke_alpha) else |err| return false;
+    }
+    return true;
+}
+
+fn finish(inout pixels: Vec[u8], size: usize, frame: Frame) {
+    if frame.alpha < 1.0 && !frame.hidden {
+        merge(pixels.as_mut_slice(), size, frame.alpha);
+        let len = pixels.len() - size;
+        pixels.truncate(len);
+    }
+}
+
+fn render(s: Slice[u8], width: usize, viewport: Affine, inout pixels: Vec[u8]) -> bool can(Alloc) {
+    let size = pixels.len();
+    let defaults = Style { fill: 0u32, stroke: NONE, color: 0xb4b4bdu32, fill_alpha: 1.0, stroke_alpha: 1.0,
+        pen: Pen { radius: 0.5, cap: Cap.Butt, join: Join.Miter } };
+    var stack = Vec::[Frame].new();
+    defer (move stack).dispose();
+    var v = Vec::[Vertex].new();
+    defer (move v).dispose();
+    var root = false;
+    var i = 0usize;
+    while i < s.len() {
+        skip(s, inout i);
+        if i == s.len() { break; }
+        if s[i] != '<' {
+            if stack.is_empty() { return false; }
+            while i < s.len() && s[i] != '<' { i += 1usize; }
+            continue;
+        }
+        if slice_starts_with(s[i..], "<!--") {
+            let n = slice_find(s[i + 4usize..], "-->") ?? return false;
+            i += n + 7usize;
+            continue;
+        }
+        i += 1usize;
+        if i == s.len() { return false; }
+        if s[i] == '?' || s[i] == '!' {
+            while i < s.len() && s[i] != '>' { i += 1usize; }
+            if i == s.len() { return false; }
+            i += 1usize;
+            continue;
+        }
+        let closing = s[i] == '/';
+        if closing { i += 1usize; }
+        let start = i;
+        while i < s.len() && !space(s[i]) && s[i] != '>' && s[i] != '/' { i += 1usize; }
+        if i == start { return false; }
+        let name = s[start..i];
+        if closing {
+            skip(s, inout i);
+            if i == s.len() || s[i] != '>' { return false; }
+            i += 1usize;
+            let frame = stack.pop() ?? return false;
+            if !slice_eq(name, s[frame.name.start..frame.name.end]) { return false; }
+            finish(inout pixels, size, frame);
+            continue;
+        }
+        let outer = stack.is_empty();
+        var frame = Frame { name: Span { start: start, end: i }, map: Affine { ..default }, style: defaults, alpha: 1.0, hidden: false };
+        var e = Element { x: 0.0, y: 0.0, w: 0.0, h: 0.0, rx: -1.0, ry: -1.0, data: Span { start: 0usize, end: 0usize }, stretch: false };
+        if outer {
+            if root || !slice_eq(name, "svg") { return false; }
+            root = true;
+            e.w = width as f64;
+            e.h = (size / 4usize / width) as f64;
+        } else {
+            let parent = stack.as_slice()[stack.len() - 1usize];
+            frame.map = parent.map;
+            frame.style = parent.style;
+            frame.hidden = parent.hidden || slice_eq(name, "defs") || slice_eq(name, "clipPath");
+        }
+        if !attributes(s, inout i, inout frame, inout e) { return false; }
+        let empty = s[i] == '/';
+        if empty { i += 1usize; }
+        if i == s.len() || s[i] != '>' { return false; }
+        i += 1usize;
+        let data = s[e.data.start..e.data.end];
+        if outer {
+            let base = mapping(e, data, viewport) ?? return false;
+            frame.map = base.compose(frame.map);
+        }
+        if !frame.hidden && frame.alpha < 1.0 {
+            try pixels.reserve(size) else |err| return false;
+            for k in 0usize..size { try pixels.push(0u8) else |err| return false; }
+        }
+        if !outer && !frame.hidden && !slice_eq(name, "g") {
+            v.clear();
+            if !shape(inout v, name, e, data, frame.map.scale()) { return false; }
+            let offset = pixels.len() - size;
+            if !draw(pixels.as_mut_slice()[offset..], width, frame.map, v.as_slice(), frame.style) { return false; }
+        }
+        if empty { finish(inout pixels, size, frame); }
+        else { try stack.push(frame) else |err| return false; }
+    }
+    return root && stack.is_empty();
+}
+
+/// Render into a tightly packed premultiplied BGRA surface. The mutable
+/// slice lives for the duration of visit, whose result is returned unchanged.
+pub fn with_rendered_bgra[cap E](
+    bytes: Slice[u8], width: i32, height: i32, vx: f64, vy: f64, vw: f64, vh: f64,
+    visit: inout scoped fn(MutSlice[u8], usize) -> bool can(E),
+) -> bool can(Alloc, E) {
+    if bytes.len() == 0usize || width <= 0i32 || height <= 0i32 || width > i32.MAX / 4i32 { return false; }
+    if !(vw > 0.0 && vh > 0.0 && vw <= 1.0e12 && vh <= 1.0e12 &&
+        vx >= -1.0e12 && vx <= 1.0e12 && vy >= -1.0e12 && vy <= 1.0e12) { return false; }
+    let stride = (width as usize) * 4usize;
+    let size = checked_mul(stride, height as usize) ?? return false;
+    var pixels = try Vec::[u8].filled(size, 0u8) else |err| return false;
+    defer (move pixels).dispose();
+    let viewport = Affine { x: vx, y: vy, a: vw, d: vh, ..default };
+    if !render(bytes, width as usize, viewport, inout pixels) { return false; }
+    return visit(pixels.as_mut_slice(), stride);
+}

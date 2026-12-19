@@ -1,0 +1,10 @@
+import analysis.{ Analysis };
+import state.{ Handle, Life, CustomFile, Feature };
+import bitmap.{ Target, Params };
+import style.{ Text };
+import std.alloc.vec.{ Vec };
+import layout.{ Cache };
+// DL2001
+fn forge() -> Handle {
+    return Handle { id: 7, life: Life { ..default }, text: Text.new(), cache: Cache.new(), target: Target.new(), params: Params { ..default }, features: Vec::[Feature].new(), file: CustomFile { ..default }, analysis: Analysis.new() };
+}

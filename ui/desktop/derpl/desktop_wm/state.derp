@@ -1,0 +1,450 @@
+import geometry.{ Point, Rect, monitor, nearest, point, rect, zero };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ MemErr, replace };
+
+@repr(C)
+pub struct Control { pub action: u64, pub bounds: Rect }
+
+@repr(C)
+pub struct Surface {
+    pub token: u64 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub stride: usize = 0,
+    pub gpu: bool = false,
+    pub opaque: bool = false,
+    pub bgra: bool = false,
+}
+
+@repr(C)
+pub struct Layer { pub key: u64, pub bounds: Rect, pub image: Surface }
+pub struct Window {
+    pub bounds: Rect,
+    pub restore: Rect,
+    pub editor: Rect,
+    pub request: Rect,
+    pub shown: bool = true,
+    pub space: u8 = 1,
+    pub group: usize = 0,
+    pub tab: usize = 0,
+    pub resize: bool = false,
+    pub client: bool = false,
+    pub alpha: u8 = 255,
+    pub moving: bool = false,
+    pub held: u64 = 0,
+    pub chrome: bool = false,
+    pub current: bool = false,
+    pub view: u64 = 0,
+    pub generation: u64 = 0,
+    pub managed: u8 = 0,
+    pub wanted: u64 = 0,
+    pub serial: u64 = 0,
+    pub image: Surface,
+    pub strip: Surface,
+    pub title: Surface,
+    pub configure: u64 = 0,
+    pub publication: u64 = 0,
+    pub browser: bool = false,
+    pub layout: u64 = 0,
+}
+
+impl Window {
+    pub fn full(self) -> bool { return self.restore.width != 0; }
+    pub fn framed(self) -> bool { return !self.full() && !self.client; }
+    pub fn styled(self) -> bool { return self.client || self.chrome; }
+    pub fn hit(self, p: Point) -> bool {
+        if self.styled() && !self.full() { return self.bounds.rounded(p); }
+        return self.bounds.has(p);
+    }
+    pub fn opaque(self) -> bool { return self.held == 0 && !self.moving && (self.alpha == 255 || (self.full() && self.image.opaque)); }
+    pub fn body(self, title: u32) -> Rect {
+        let b = self.bounds;
+        if !self.framed() { return b; }
+        return rect(b.x, saturating_add(b.y, title as i32), b.width, saturating_sub(b.height, title));
+    }
+    pub fn editor_rect(self) -> Rect {
+        if !self.framed() || self.editor.empty() { return zero(); }
+        return rect(saturating_add(self.bounds.x, 48), saturating_add(self.bounds.y, 6), self.editor.width, self.editor.height);
+    }
+}
+
+pub linear struct WindowSlot {
+    id: u64, pub w: Window, pub controls: Vec[Control], pub panes: Vec[Layer], pub children: Vec[Layer],
+    pub frozen: Vec[Layer],
+    pub split: usize,
+}
+
+impl WindowSlot {
+    pub fn new(id: u64, b: Rect, g: usize, space: u8, alpha: u8) -> WindowSlot {
+        let blank = Surface { ..default };
+        let w = Window { bounds: b, restore: zero(), editor: zero(), request: zero(), group: g, space: space, alpha: alpha, image: blank, strip: blank, title: blank, ..default };
+        return WindowSlot { id: id, w: w, controls: Vec::[Control].new(), panes: Vec::[Layer].new(), children: Vec::[Layer].new(), frozen: Vec::[Layer].new(), split: 0 };
+    }
+    pub fn key(self) -> u64 { return self.id; }
+    pub fn release_frame(inout self) { self.w.held = 0;
+        self.frozen.clear();
+        self.split = 0;
+    }
+    pub fn retire(inout self) {
+        if self.w.managed != 0 { self.w.managed = 1; }
+        self.w.current = false;
+        self.controls.clear();
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let WindowSlot { id: _, w: _, controls, panes, children, frozen, split: _ } = move self;
+        (move controls).dispose();
+        (move panes).dispose();
+        (move children).dispose();
+        (move frozen).dispose();
+    }
+    fn copy(self) -> Result[WindowSlot, MemErr] can(Alloc) {
+        let controls = try self.controls.clone();
+        errdefer (move controls).dispose();
+        let panes = try self.panes.clone();
+        errdefer (move panes).dispose();
+        let frozen = try self.frozen.clone();
+        errdefer (move frozen).dispose();
+        let children = try self.children.clone();
+        return Ok(WindowSlot { id: self.id, w: self.w, controls: move controls, panes: move panes, children: move children, frozen: move frozen, split: self.split });
+    }
+}
+
+pub struct Group {
+    pub id: u64,
+    pub active: u64,
+    pub count: usize = 1,
+    pub third: u32 = 3,
+    pub hidden: bool = false,
+    pub desktop: bool = false,
+    pub restore: Rect,
+}
+
+pub struct Space { pub active: u8 = 1, pub count: u8 = 2 }
+
+@repr(C)
+pub struct Place { pub output: usize = 0, pub slot: u8 = 0 }
+impl Place { pub fn same(self, b: Place) -> bool { return self.output == b.output && self.slot == b.slot; } }
+pub struct Opening { pub place: Place, pub mode: u32 }
+pub linear struct Label { pub place: Place, pub wallpaper: bool, pub text: Vec[u8] }
+impl Label {
+    pub fn dispose(own self) can(Alloc) {
+        let Label { place: _, wallpaper: _, text } = move self;
+        (move text).dispose();
+    }
+}
+
+@repr(C)
+pub struct App {
+    pub id: u64,
+    pub role: u32,
+    pub window: u64,
+    pub view: u64,
+    pub color: u32,
+    pub preferred: Rect,
+    pub reflow: Rect,
+    pub pending: bool = false,
+    pub closing: u64 = 0,
+}
+
+@repr(C)
+pub struct Route { pub to: Place, pub group: u64 = 0, pub zone: u32 = 0 }
+pub linear struct Rule { pub source: Place, pub app: Vec[u8], pub directory: Vec[u8], pub media: Vec[u8], pub route: Route }
+impl Rule {
+    pub fn dispose(own self) can(Alloc) {
+        let Rule { source: _, app, directory, media, route: _ } = move self;
+        (move app).dispose();
+        (move directory).dispose();
+        (move media).dispose();
+    }
+}
+
+@repr(C)
+pub struct Popup {
+    pub view: u64 = 0,
+    pub kind: u32 = 0,
+    pub parent: u64 = 0,
+    pub anchor: Rect,
+    pub bounds: Rect,
+    pub requested: u32 = 0,
+    pub shown: u64 = 0,
+    pub configure: u64 = 0,
+    pub ready: bool = false,
+    pub visible: bool = false,
+    pub passive: bool = false,
+    pub pointer: bool = true,
+    pub blackout: bool = false,
+    pub image: Surface,
+}
+
+pub struct Gesture {
+    pub id: u64 = 0,
+    pub resize: bool = false,
+    pub start: Point,
+    pub original: Rect,
+    pub previous: u64 = 0,
+    pub hover: Place,
+    pub deadline: u64 = 0,
+    pub visited: bool = false,
+}
+
+pub fn idle() -> Gesture { return Gesture { start: point(0, 0), original: zero(), hover: Place { ..default }, ..default }; }
+pub linear struct Grab { value: Gesture }
+impl Grab {
+    pub fn get(self) -> Gesture { return self.value; }
+    pub fn install(inout self, g: Gesture) {
+        let old = replace(inout self, Grab { value: g });
+        (move old).end();
+    }
+    fn end(own self) {
+        let Grab { value: _ } = move self;
+    }
+}
+
+@repr(C)
+pub struct Candidate { pub app: u64, pub window: u64 }
+pub linear struct SwitchTransaction { pub order: Vec[Candidate], pub position: usize, pub origin: u64, pub preview: u64 }
+impl SwitchTransaction {
+    pub fn empty() -> SwitchTransaction { return SwitchTransaction { order: Vec::[Candidate].new(), position: usize.MAX, origin: 0, preview: 0 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let SwitchTransaction { order, position: _, origin: _, preview: _ } = move self;
+        (move order).dispose();
+    }
+}
+
+pub struct Keys {
+    pub physical: u32 = 0,
+    pub muted: u32 = 0,
+    pub captured: bool = false,
+    pub cycling: bool = false,
+    pub cancelled: bool = false,
+    pub reset: bool = false,
+    pub external: bool = false,
+    pub tab: u8 = 0,
+    pub escape: u8 = 0,
+}
+
+pub struct Policy {
+    pub screen: Rect,
+    pub scale: u32 = 100,
+    pub focus: u64 = 0,
+    pub primary: bool = false,
+    pub axes: Point,
+    pub plane: bool = false,
+    pub launcher: Point,
+    pub clipboard: Point,
+    pub presented: bool = false,
+    pub shell: Surface,
+    pub dirty: bool = false,
+    pub last_window: u64 = 0,
+    pub last_group: u64 = 0,
+    pub next_app: u64 = 1,
+    pub next_view: u64,
+    pub next_close: u64 = 1,
+    pub adopting: bool = true,
+    pub transient: Surface,
+    pub offset: Point,
+}
+
+// Stable identities are distinct from dense slot indices. Only removal moves
+// a slot, and repairs the stack index before another operation can observe it.
+pub linear struct Desktop {
+    pub p: Policy,
+    pub grab: Grab,
+    pub windows: LinearVec[WindowSlot],
+    pub order: Vec[usize],
+    pub groups: Vec[Group],
+    pub outputs: Vec[Rect],
+    pub spaces: Vec[Space],
+    pub openings: Vec[Opening],
+    pub labels: LinearVec[Label],
+    pub apps: Vec[App],
+    pub popups: Vec[Popup],
+    pub damage: Vec[Rect],
+    pub measured: Vec[Rect],
+    pub active: Vec[Rect],
+    pub controls: Vec[Control],
+    pub transient: Vec[Rect],
+}
+
+impl Desktop {
+    pub fn new(screen: Rect, first: u64) -> Result[Desktop, MemErr] can(Alloc) {
+        var outputs = Vec::[Rect].new();
+        errdefer (move outputs).dispose();
+        try outputs.push(screen);
+        // Keep one spare entry for the 129th rectangle that collapses the list.
+        var damage = try Vec::[Rect].with_capacity(129);
+        let _ = damage.push(screen);
+        let none = point(-1, -1);
+        let empty = Surface { ..default };
+        let p = Policy { screen: screen, axes: none, launcher: none, clipboard: none, next_view: first, shell: empty, transient: empty, offset: none, ..default };
+        return Ok(Desktop { p: p, grab: Grab { value: idle() }, windows: LinearVec::[WindowSlot].new(), order: Vec::[usize].new(),
+                groups: Vec::[Group].new(), outputs: move outputs, spaces: Vec::[Space].new(), openings: Vec::[Opening].new(), labels: LinearVec::[Label].new(),
+                apps: Vec::[App].new(), popups: Vec::[Popup].new(), damage: move damage, measured: Vec::[Rect].new(), active: Vec::[Rect].new(),
+                controls: Vec::[Control].new(), transient: Vec::[Rect].new()
+            });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Desktop { p: _, grab, windows, order, groups, outputs, spaces, openings, labels, apps, popups, damage, measured, active, controls, transient } = move self;
+        (move grab).end();
+        (move windows).dispose();
+        (move order).dispose();
+        (move groups).dispose();
+        (move outputs).dispose();
+        (move spaces).dispose();
+        (move openings).dispose();
+        (move labels).dispose();
+        (move apps).dispose();
+        (move popups).dispose();
+        (move damage).dispose();
+        (move measured).dispose();
+        (move active).dispose();
+        (move controls).dispose();
+        (move transient).dispose();
+    }
+    pub fn copy(self) -> Result[Desktop, MemErr] can(Alloc) {
+        var d = try Desktop.new(self.p.screen, self.p.next_view);
+        errdefer (move d).dispose();
+        d.p = self.p;
+        d.grab.install(self.grab.get());
+        d.outputs.clear();
+        d.damage.clear();
+        try d.outputs.extend_from_slice(self.outputs.as_slice());
+        try d.damage.extend_from_slice(self.damage.as_slice());
+        try d.order.extend_from_slice(self.order.as_slice());
+        try d.groups.extend_from_slice(self.groups.as_slice());
+        try d.spaces.extend_from_slice(self.spaces.as_slice());
+        try d.openings.extend_from_slice(self.openings.as_slice());
+        try d.apps.extend_from_slice(self.apps.as_slice());
+        try d.popups.extend_from_slice(self.popups.as_slice());
+        try d.measured.extend_from_slice(self.measured.as_slice());
+        try d.active.extend_from_slice(self.active.as_slice());
+        try d.controls.extend_from_slice(self.controls.as_slice());
+        try d.transient.extend_from_slice(self.transient.as_slice());
+        for i in 0usize..self.windows.len() {
+            let slot = try self.windows.at[i].copy();
+            try d.windows.push_or_dispose(move slot);
+        }
+        for i in 0usize..self.labels.len() {
+            let text = try self.labels.at[i].text.clone();
+            try d.labels.push_or_dispose(Label { place: self.labels.at[i].place, wallpaper: self.labels.at[i].wallpaper, text: move text });
+        }
+        return Ok(move d);
+    }
+    pub fn commit(inout self, own next: Desktop) can(Alloc) {
+        let old = replace(inout self, move next);
+        (move old).dispose();
+    }
+    pub fn title(self) -> u32 { return (32 * self.p.scale + 50) / 100; }
+    pub fn output(self, b: Rect) -> usize { return monitor(self.outputs, b); }
+    pub fn space(self, o: usize) -> Space { return self.spaces.get_or(o, Space { ..default }); }
+    pub fn valid(self, a: Place) -> bool { return a.output < self.outputs.len() && a.slot > 0 && a.slot <= self.space(a.output).count; }
+    pub fn mode(self, a: Place) -> u32 {
+        for i in 0usize..self.openings.len() { if self.openings.at[i].place.same(a) { return self.openings.at[i].mode; } }
+        return 0;
+    }
+    pub fn pointer(self) -> Point {
+        let p = self.p.axes;
+        if p.x < 0 || p.y < 0 { return point(-1, -1); }
+        return nearest(self.outputs, p).point;
+    }
+    pub fn index(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.windows.len() { if self.windows.at[i].id == id { return Some(i); } }
+        return None;
+    }
+    pub fn visible(self, i: usize) -> bool {
+        let w = self.windows.at[i].w;
+        let g = self.groups.at[w.group];
+        return !g.hidden && g.active == self.windows.at[i].id && w.space == self.space(self.output(w.bounds)).active;
+    }
+    pub fn top(self, output: usize) -> u64 {
+        var j = self.order.len();
+        while j > 0 {
+            j -= 1;
+            let i = self.order.at[j];
+            if self.visible(i) && (output == usize.MAX || self.output(self.windows.at[i].w.bounds) == output) { return self.windows.at[i].id; }
+        }
+        return 0;
+    }
+    pub fn raise(inout self, i: usize) {
+        var found = false;
+        for j in 0usize..self.order.len() {
+            if self.order.at[j] == i { found = true; }
+            if found && j + 1 < self.order.len() { self.order.at[j] = self.order.at[j + 1]; }
+        }
+        self.order.at[self.order.len() - 1] = i;
+        self.p.focus = self.windows.at[i].id;
+    }
+    pub fn invalidate(inout self, b: Rect) can(Alloc) {
+        let r = b.clip(self.p.screen);
+        if r.empty() { return; }
+        for i in 0usize..self.damage.len() { if self.damage.at[i].covers(r) { return; } }
+        var n = 0usize;
+        for i in 0usize..self.damage.len() {
+            let q = self.damage.at[i];
+            if !r.covers(q) {
+                self.damage.at[n] = q;
+                n += 1;
+            }
+        }
+        self.damage.truncate(n);
+        if n >= 128 {
+            self.damage.clear();
+            let _ = self.damage.push(self.p.screen); } else {
+            let _ = self.damage.push(r);
+        }
+    }
+    pub fn group_damage(inout self, b: Rect) can(Alloc) {
+        for i in 0usize..self.windows.len() {
+            if self.windows.at[i].w.styled() {
+                self.invalidate(b.shadow());
+                return;
+            }
+        }
+        self.invalidate(b);
+    }
+    pub fn release(inout self) can(Alloc) {
+        let g = self.grab.get();
+        self.grab.install(idle());
+        if g.id != 0 && !g.resize {
+            let i = self.index(g.id) ?? return;
+            if self.windows.at[i].w.styled() {
+                self.windows.at[i].w.moving = false;
+                let r = self.windows.at[i].w.bounds;
+                self.invalidate(r.shadow());
+            }
+        }
+    }
+    pub fn edit(inout self, i: usize, b: Rect) {
+        let old = self.windows.at[i].w.bounds;
+        let o = self.output(b);
+        let shown = self.visible(i);
+        self.windows.at[i].w.shown = shown;
+        if self.output(old) != o { self.windows.at[i].w.space = self.space(o).active; }
+        if !old.size(b) {
+            let w = self.windows.at[i].w;
+            if w.managed == 2 && w.request.size(b) {
+                self.windows.at[i].w.current = false;
+                self.windows.at[i].controls.clear();
+            }
+            else { self.windows.at[i].retire(); }
+        }
+        self.windows.at[i].w.bounds = b;
+    }
+}
+
+pub linear struct DesktopOwner {
+    id: u64, pub desk: Desktop, pub rules: LinearVec[Rule], pub keys: Keys, pub cycle: SwitchTransaction,
+}
+
+impl DesktopOwner {
+    pub fn new(id: u64, own d: Desktop) -> DesktopOwner {
+        return DesktopOwner { id: id, desk: move d, rules: LinearVec::[Rule].new(), keys: Keys { ..default }, cycle: SwitchTransaction.empty() };
+    }
+    pub fn key(self) -> u64 { return self.id; }
+    pub fn dispose(own self) can(Alloc) {
+        let DesktopOwner { id: _, desk, rules, keys: _, cycle } = move self;
+        (move desk).dispose();
+        (move rules).dispose();
+        (move cycle).dispose();
+    }
+}

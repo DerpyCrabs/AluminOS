@@ -1,10 +1,11 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 extern crate alloc;
 
 pub mod boot;
 pub mod ept;
 pub mod guest_memory;
+mod hv_ffi;
 pub mod io_dispatch;
 pub mod linux_boot;
 pub mod private_space;

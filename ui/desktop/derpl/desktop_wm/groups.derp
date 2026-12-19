@@ -1,0 +1,358 @@
+import geometry.{ Rect, band, rect, zero };
+import popup.{ dismiss, sync };
+import state.{ Desktop, Group, Layer, Place, WindowSlot };
+import windows.{ focus, workspace };
+
+pub fn tab(d: Desktop, g: usize, n: usize) -> u64 {
+    for i in 0usize..d.windows.len() {
+        let w = d.windows.at[i].w;
+        if w.group == g && w.tab == n { return d.windows.at[i].key(); }
+    }
+    return 0;
+}
+
+pub fn group_index(d: Desktop, id: u64) -> Option[usize] {
+    for j in 0usize..d.groups.len() { if d.groups.at[j].id == id { return Some(j); } }
+    return None;
+}
+
+struct Placement { bounds: Rect, third: u32 = 3, target: u64 = 0 }
+fn placement(d: Desktop, a: Place, b: Rect) -> Option[Placement] {
+    let mode = d.mode(a);
+    if mode == 0 { return Some(Placement { bounds: b, ..default }); }
+    let area = d.outputs.at[a.output].area(d.title());
+    if area.empty() { return None; }
+    if mode == 1 { return Some(Placement { bounds: area, ..default }); }
+    var occupied = [0u64; 3];
+    for j in 0usize..d.order.len() {
+        let i = d.order.at[j];
+        let w = d.windows.at[i].w;
+        let g = d.groups.at[w.group];
+        if w.space == a.slot && g.third < 3 && g.active == d.windows.at[i].key() && d.output(w.bounds) == a.output {
+            occupied[g.third as usize] = g.active;
+        }
+    }
+    var n = 0usize;
+    while n < 2 && occupied[n] != 0 { n += 1; }
+    let r = band(area, n as u32, 8) ?? return None;
+    if r.height < d.title() { return None; }
+    return Some(Placement { bounds: r, third: n as u32, target: occupied[n] });
+}
+
+// A held subtree retains immutable image identities even if the source tab
+// closes. Reserve every affected vector before publishing the group edit.
+fn prepare_hold(inout d: Desktop, i: usize, prev: usize) -> bool can(Alloc) {
+    let w = d.windows.at[prev].w;
+    if d.windows.at[i].w.full() || (!w.chrome && w.held == 0) || (i == prev && w.held != 0) { return true; }
+    let n = if w.held == 0 { 3 + d.windows.at[prev].panes.len() + d.windows.at[prev].children.len() } else { d.windows.at[prev].frozen.len() };
+    try d.windows.at[i].frozen.reserve(n) else |e| return false;
+    return true;
+}
+
+fn hold(inout d: Desktop, i: usize, prev: usize) can(Alloc) {
+    let w = d.windows.at[prev].w;
+    if d.windows.at[i].w.full() || (!w.chrome && w.held == 0) || (i == prev && w.held != 0) { return; }
+    d.windows.at[i].frozen.clear();
+    if w.held != 0 {
+        d.windows.at[i].w.held = w.held;
+        let split = d.windows.at[prev].split;
+        d.windows.at[i].split = split;
+        let n_frozen = d.windows.at[prev].frozen.len();
+        for j in 0usize..n_frozen {
+            let item = d.windows.at[prev].frozen.at[j];
+            let _ = d.windows.at[i].frozen.push(item);
+        }
+        return;
+    }
+    let source = d.windows.at[prev].key();
+    d.windows.at[i].w.held = source;
+    let b = rect(0, 0, w.bounds.width, w.bounds.height);
+    let body = w.body(d.title());
+    let _ = d.windows.at[i].frozen.push(Layer { key: w.view, bounds: b, image: w.strip });
+    let _ = d.windows.at[i].frozen.push(Layer { key: w.configure, bounds: rect(0, body.y - w.bounds.y, body.width, body.height), image: w.image });
+    let _ = d.windows.at[i].frozen.push(Layer { key: 0, bounds: w.editor, image: w.title });
+    let n_panes = d.windows.at[prev].panes.len();
+    for j in 0usize..n_panes {
+        let item = d.windows.at[prev].panes.at[j];
+        let _ = d.windows.at[i].frozen.push(item);
+    }
+    let split = d.windows.at[i].frozen.len();
+    d.windows.at[i].split = split;
+    let n_children = d.windows.at[prev].children.len();
+    for j in 0usize..n_children {
+        let item = d.windows.at[prev].children.at[j];
+        let _ = d.windows.at[i].frozen.push(item);
+    }
+}
+
+fn retire_group(inout d: Desktop, g: usize) {
+    for i in 0usize..d.windows.len() { if d.windows.at[i].w.group == g { d.windows.at[i].retire(); } }
+}
+
+fn erase_group(inout d: Desktop, g: usize) {
+    let _ = d.groups.swap_remove(g);
+    let last = d.groups.len();
+    if last != g {
+        for i in 0usize..d.windows.len() { if d.windows.at[i].w.group == last { d.windows.at[i].w.group = g; } }
+    }
+}
+
+fn join(inout d: Desktop, i: usize, target: usize) {
+    let from = d.windows.at[i].w.group;
+    let to = d.windows.at[target].w.group;
+    let n = d.groups.at[to].count;
+    let source = d.groups.at[from];
+    for j in 0usize..d.windows.len() {
+        if d.windows.at[j].w.group == from {
+            d.windows.at[j].w.group = to;
+            d.windows.at[j].w.tab += n;
+        }
+    }
+    d.groups.at[to].count += source.count;
+    d.groups.at[to].active = source.active;
+    erase_group(inout d, from);
+}
+
+fn publish(inout d: Desktop, i: usize, b: Rect) can(Alloc) {
+    let space = d.space(d.output(b)).active;
+    d.windows.at[i].w.space = space;
+    // A monitor layout change can leave a retained clip different from
+    // current workspace visibility. Reconcile all roots at selection time.
+    for j in 0usize..d.order.len() {
+        let k = d.order.at[j];
+        if i == k { continue; }
+        let shown = d.visible(k);
+        if d.windows.at[k].w.shown != shown {
+            let r = d.windows.at[k].w.bounds;
+            d.group_damage(r);
+            d.windows.at[k].w.shown = shown;
+            if !shown { d.windows.at[k].release_frame(); }
+        }
+    }
+    d.p.dirty = false;
+    d.edit(i, b);
+    d.windows.at[i].w.shown = true;
+    d.group_damage(b);
+    d.raise(i);
+    d.release();
+    let _ = dismiss(inout d, 0);
+}
+
+pub fn merge(inout d: Desktop, source: u64, target: u64) -> bool can(Alloc) {
+    let i = d.index(source) ?? return false;
+    let j = d.index(target) ?? return false;
+    let a = d.windows.at[i].w;
+    let b = d.windows.at[j].w;
+    if a.group == b.group || !d.visible(i) || !d.visible(j) { return false; }
+    if !prepare_hold(inout d, i, j) { return false; }
+    d.group_damage(a.bounds);
+    hold(inout d, i, j);
+    join(inout d, i, j);
+    let g = d.windows.at[i].w.group;
+    retire_group(inout d, g);
+    publish(inout d, i, b.bounds);
+    return true;
+}
+
+pub fn select(inout d: Desktop, id: u64) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let g = d.windows.at[i].w.group;
+    let old = d.groups.at[g];
+    if old.active == id && !old.hidden { return focus(inout d, id); }
+    let j = d.index(old.active) ?? return false;
+    let prev = d.windows.at[j].w;
+    if prev.space != d.space(d.output(prev.bounds)).active { return false; }
+    if !prepare_hold(inout d, i, j) { return false; }
+    hold(inout d, i, j);
+    if old.active != id { retire_group(inout d, g); }
+    d.groups.at[g].active = id;
+    d.groups.at[g].hidden = false;
+    d.groups.at[g].desktop = false;
+    publish(inout d, i, prev.bounds);
+    return true;
+}
+
+fn successor(d: Desktop, i: usize) -> u64 {
+    let w = d.windows.at[i].w;
+    if w.tab + 1 < d.groups.at[w.group].count { return tab(d, w.group, w.tab + 1); }
+    if w.tab > 0 { return tab(d, w.group, w.tab - 1); }
+    return 0;
+}
+
+fn unlink(inout d: Desktop, i: usize, next: u64) {
+    let w = d.windows.at[i].w;
+    for j in 0usize..d.windows.len() {
+        if d.windows.at[j].w.group == w.group && d.windows.at[j].w.tab > w.tab { d.windows.at[j].w.tab -= 1; }
+    }
+    if d.groups.at[w.group].active == d.windows.at[i].key() { d.groups.at[w.group].active = next; }
+    d.groups.at[w.group].count -= 1;
+    retire_group(inout d, w.group);
+}
+
+pub fn detach(inout d: Desktop, id: u64) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let g = d.groups.at[d.windows.at[i].w.group];
+    let j = d.index(g.active) ?? return false;
+    if g.count < 2 || !d.visible(j) || d.p.last_group == u64.MAX { return false; }
+    let old = d.windows.at[j].w.bounds;
+    var proposed = old;
+    proposed.x = saturating_add(old.x, 24);
+    proposed.y = saturating_add(old.y, 24);
+    let b = d.outputs.at[d.output(old)].fit(proposed, 32);
+    if b.empty() { return false; }
+    let next = successor(d, i);
+    let k = d.index(next) ?? return false;
+    let index = d.groups.len();
+    let group = Group { id: d.p.last_group + 1, active: id, restore: zero(), ..default };
+    if !prepare_hold(inout d, i, j) || (i == j && !prepare_hold(inout d, k, i)) { return false; }
+    try d.groups.push(group) else |e| return false;
+    d.p.last_group += 1;
+    hold(inout d, i, j);
+    if i == j {
+        hold(inout d, k, i);
+        d.group_damage(old);
+        let slot = d.space(d.output(old)).active;
+        d.windows.at[k].w.bounds = old;
+        d.windows.at[k].w.space = slot;
+    }
+    unlink(inout d, i, next);
+    d.windows.at[i].w.group = index;
+    d.windows.at[i].w.tab = 0;
+    publish(inout d, i, b);
+    return true;
+}
+
+pub fn add(inout d: Desktop, r: Rect, alpha: u8) -> u64 can(Alloc) {
+    if !d.p.screen.has(r.origin()) || r.width == 0 || r.height < d.title() || r.width > 2147483647 || r.height > 2147483647 ||
+    d.p.last_group == u64.MAX || d.p.last_window == u64.MAX { return 0; }
+    let o = d.output(r);
+    let a = Place { output: o, slot: d.space(o).active };
+    let plan = placement(d, a, r) ?? return 0;
+    try d.groups.reserve(1) else |e| return 0;
+    try d.order.reserve(1) else |e| return 0;
+    let i = d.windows.len();
+    let id = d.p.last_window + 1;
+    let b = plan.bounds;
+    let slot = WindowSlot.new(id, b, d.groups.len(), d.space(d.output(b)).active, alpha);
+    try d.windows.push_or_dispose(move slot) else |e| return 0;
+    d.p.last_group += 1;
+    d.p.last_window = id;
+    let _ = d.groups.push(Group { id: d.p.last_group, active: id, third: plan.third, restore: zero(), ..default });
+    let _ = d.order.push(i);
+    d.invalidate(b);
+    if plan.target != 0 && !merge(inout d, id, plan.target) {
+        let _ = d.order.pop();
+        let _ = d.groups.pop();
+        if let Some(item) = d.windows.swap_remove(i) { (move item).dispose(); }
+        return 0;
+    }
+    return id;
+}
+
+pub fn remove(inout d: Desktop, id: u64) -> bool can(Alloc) {
+    let i = d.index(id) ?? return false;
+    let w = d.windows.at[i].w;
+    let g = d.groups.at[w.group];
+    if g.count > 1 {
+        let next = successor(d, i);
+        if g.active == id {
+            if d.visible(i) { if !select(inout d, next) { return false; } }
+            else {
+                let j = d.index(next) ?? return false;
+                d.edit(j, w.bounds);
+                d.windows.at[j].w.space = w.space;
+            }
+        }
+        unlink(inout d, i, next);
+    } else { erase_group(inout d, w.group);
+    }
+    if let Some(slot) = d.windows.swap_remove(i) { (move slot).dispose(); }
+    var pos = 0usize;
+    for j in 0usize..d.order.len() {
+        let index = d.order.at[j];
+        if index == i { pos = j; } else if index == d.windows.len() { d.order.at[j] = i; }
+    }
+    let _ = d.order.remove(pos);
+    sync(inout d);
+    d.invalidate(if w.styled() { w.bounds.shadow() } else { w.bounds });
+    if d.p.focus == id { d.p.focus = d.top(usize.MAX); }
+    if d.grab.get().id == id { d.release(); }
+    return true;
+}
+
+fn translate(r: Rect, from: Rect, to: Rect) -> Rect {
+    if from.same(to) { return r; }
+    var b = r;
+    b.x = saturating_add(saturating_sub(b.x, from.x), to.x);
+    b.y = saturating_add(saturating_sub(b.y, from.y), to.y);
+    return to.fit(b, 32);
+}
+
+// Compound edits run on a private candidate until every tab has a valid destination.
+pub fn transfer(inout d: Desktop, id: u64, a: Place) -> bool can(Alloc) {
+    if !d.valid(a) { return false; }
+    let index = group_index(d, id) ?? return false;
+    let g = d.groups.at[index];
+    let i = d.index(g.active) ?? return false;
+    let active = d.windows.at[i].w;
+    let old = active.bounds;
+    let from = d.outputs.at[d.output(old)];
+    let to = d.outputs.at[a.output];
+    if from.same(to) && active.space == a.slot { return true; }
+    let translated = translate(old, from, to);
+    if translated.empty() { return false; }
+    let plan = placement(d, a, translated) ?? return false;
+    let visible = d.space(a.output).active == a.slot;
+    d.group_damage(old);
+    d.group_damage(plan.bounds);
+    if !g.restore.empty() {
+        let r = translate(g.restore, from, to);
+        if r.empty() { return false; }
+        d.groups.at[index].restore = r;
+    }
+    d.groups.at[index].third = plan.third;
+    if plan.target != 0 {
+        let j = d.index(plan.target) ?? return false;
+        if d.windows.at[j].w.group == index { return false; }
+        if !prepare_hold(inout d, i, j) { return false; }
+        let b = d.windows.at[j].w.bounds;
+        d.group_damage(b);
+        hold(inout d, i, j);
+        join(inout d, i, j);
+    }
+    let dest = d.windows.at[i].w.group;
+    d.groups.at[dest].hidden = false;
+    d.groups.at[dest].desktop = false;
+    for j in 0usize..d.windows.len() {
+        let w = d.windows.at[j].w;
+        if w.group != dest { continue; }
+        var restore = w.restore;
+        if w.full() && (w.space != a.slot || d.output(w.bounds) != a.output) {
+            restore = if d.mode(a) != 0 { plan.bounds } else { translate(restore, from, to) };
+            if restore.empty() { return false; }
+        }
+        d.edit(j, if w.full() { to } else { plan.bounds });
+        if !visible || i != j { d.windows.at[j].release_frame(); }
+        if plan.target != 0 { d.windows.at[j].retire(); }
+        d.windows.at[j].w.space = a.slot;
+        d.windows.at[j].w.restore = restore;
+        d.windows.at[j].w.shown = visible && i == j;
+    }
+    if visible { if !focus(inout d, g.active) { return false; } }
+    else {
+        if d.p.focus == g.active {
+            d.p.focus = d.top(usize.MAX); }
+        let _ = dismiss(inout d, 0);
+    }
+    d.release();
+    return true;
+}
+
+pub fn move_focused(inout d: Desktop, a: Place) -> bool can(Alloc) {
+    let i = d.index(d.p.focus) ?? return false;
+    let w = d.windows.at[i].w;
+    if !d.visible(i) || d.output(w.bounds) != a.output { return false; }
+    if d.space(a.output).active == a.slot { return true; }
+    let id = d.groups.at[w.group].id;
+    return workspace(inout d, a) && transfer(inout d, id, a);
+}

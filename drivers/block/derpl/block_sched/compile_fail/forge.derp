@@ -1,0 +1,6 @@
+import scheduler.{ Dispatch, RequestSlot };
+
+// DL2001
+fn forge(own request: RequestSlot) -> Dispatch {
+    return Dispatch { request: move request, ticket: 1u64, effective: 0usize };
+}

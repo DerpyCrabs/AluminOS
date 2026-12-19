@@ -17,6 +17,29 @@ pub enum Direction {
     Bidirectional,
 }
 
+fn mapping_owner(segment: u16, requester_id: u16) -> u64 {
+    // Reserve zero without losing the root requester's identity.
+    1 + ((u64::from(segment) << 16) | u64::from(requester_id))
+}
+
+fn gpu_managed(class: u32, vendor: u32) -> bool {
+    class == 3 && matches!(vendor, 0x8086 | 0x10de)
+}
+
+#[cfg(test)]
+#[test]
+fn dma_leases_distinguish_controllers_from_native_graphics() {
+    assert!(gpu_managed(3, 0x8086));
+    assert!(gpu_managed(3, 0x10de));
+    assert!(!gpu_managed(3, 0x1af4)); // Virtio GPU rings.
+    assert!(!gpu_managed(4, 0x10de)); // Discrete card's audio function.
+    assert!(!gpu_managed(0x0c, 0x8086)); // xHCI.
+    assert_ne!(mapping_owner(0, 0), 0);
+    assert_ne!(mapping_owner(0, u16::MAX), mapping_owner(1, 0));
+    assert_ne!(mapping_owner(0, 0), mapping_owner(0, 1));
+    assert_eq!(mapping_owner(u16::MAX, u16::MAX), 1 << 32);
+}
+
 /// Numeric bounds for cleaning complete, exclusively owned normal-RAM pages.
 /// The range never rounds outward into an allocation owned by another client.
 pub(crate) fn clean_range(base:usize,bytes:usize,line:usize)->Result<core::ops::Range<usize>,Error>{
@@ -85,6 +108,65 @@ pub(crate) mod native {
     };
     use aluminos_memory::DmaAddr;
     use core::mem::ManuallyDrop;
+    use crate::derpl_bridge;
+
+    // Serialize admission with the retirement/reacquisition pair on republish.
+    // Otherwise an unrelated mapping can take the last slot between those
+    // calls, even though CpuBuffer::publish is infallible.
+    static ADMISSION: spin::Mutex<()> = spin::Mutex::new(());
+
+    struct Mapping {
+        owner: u64,
+        tag: u64,
+        completed: bool,
+    }
+
+    impl Mapping {
+        fn acquire(owner: u64, pages: &Pages<'_>, direction: Direction) -> Result<Self, Error> {
+            crate::arch::runtime::with_local_interrupts_masked(|| {
+                let _guard = ADMISSION.lock();
+                let tag = Self::reserve(owner, pages, direction);
+                if tag == 0 { return Err(Error::Bounds); }
+                Ok(Self { owner, tag, completed: false })
+            })
+        }
+
+        fn reserve(owner: u64, pages: &Pages<'_>, direction: Direction) -> u64 {
+            let range = pages.range();
+            let base = range.start().get();
+            let dir = match direction {
+                Direction::ToDevice => 1,
+                Direction::Bidirectional => 3,
+            };
+            // The entire page is exclusive, including every possible admitted
+            // cache line. Native maintenance still validates the actual stride.
+            derpl_bridge::dma_lease_acquire(owner, base, range.end().get() - base,
+                aluminos_memory::PAGE_SIZE, dir)
+        }
+
+        fn handoff(&mut self, pages: &Pages<'_>, direction: Direction) {
+            if self.completed {
+                crate::arch::runtime::with_local_interrupts_masked(|| {
+                    let _guard = ADMISSION.lock();
+                    assert!(derpl_bridge::dma_lease_retire(self.owner, self.tag));
+                    self.tag = Self::reserve(self.owner, pages, direction);
+                    assert_ne!(self.tag, 0);
+                });
+                self.completed = false;
+            }
+            // Coherent publication or explicit cleaning has already completed.
+            assert!(derpl_bridge::dma_lease_clean(self.owner, self.tag));
+            assert!(derpl_bridge::dma_lease_handoff(self.owner, self.tag));
+        }
+    }
+
+    // Only CPU-owned mappings drop normally. DeviceBuffer quarantines the
+    // lease along with its pages unless the driver proves full quiescence.
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            assert!(derpl_bridge::dma_lease_retire(self.owner, self.tag));
+        }
+    }
 
     /// Non-Clone immutable capability. Device claim, firmware and board proof
     /// stay borrowed; no numeric PendingDomain supplied by a caller is trusted.
@@ -94,6 +176,7 @@ pub(crate) mod native {
         platform: Option<Platform<'d>>,
         namespace: NamespaceDma<'d>,
         pending: PendingDomain,
+        gpu_managed: bool,
     }
     impl<'d, 'h> Domain<'d, 'h> {
         pub fn admit(device: &'d Device<'h>, platform: Platform<'d>) -> Result<Self, Error> {
@@ -154,10 +237,18 @@ pub(crate) mod native {
             )
             .map_err(|_| Error::Firmware)?;
             platform.validate(&pending)?;
+            // Native graphics VM owners retain arbitrary numbers of BOs and
+            // sparse page tables under their GPU ledgers. Virtio GPU queues
+            // and the discrete card's audio function are ordinary controllers.
+            use aluminos_acpi::host::Width;
+            let class = device.config_read(8, Width::U32).map_err(|_| Error::Device)? >> 24;
+            let vendor = device.config_read(0, Width::U16).map_err(|_| Error::Device)?;
+            let gpu_managed = gpu_managed(class, vendor);
             Ok(Self {
                 device,
                 direct_msi: matches!(pending.topology, dma::Topology::NoRemappingTableReported),
                 platform: Some(platform),
+                gpu_managed,
                 namespace,
                 pending,
             })
@@ -191,7 +282,7 @@ pub(crate) mod native {
             if !crate::board::dma::intel_endpoint(a.bus,a.device(),a.function(),id) { return Err(Error::Device); }
             let (_, _, _, status) = host.remapper_capabilities(unit).map_err(|_|Error::Device)?;
             if status & (1 << 31) != 0 { return Err(Error::Platform); }
-            Ok(Self { device, direct_msi: crate::vtd::compatible_msi(status), platform: None, namespace: device.root().namespace_dma(),
+            Ok(Self { device, gpu_managed: true, direct_msi: crate::vtd::compatible_msi(status), platform: None, namespace: device.root().namespace_dma(),
                 pending: PendingDomain { segment: a.segment, requester_id: (u16::from(a.bus)<<8) | u16::from(a.device()<<3 | a.function()),
                     topology: dma::Topology::IntelTranslationDisabled, translation: dma::Translation::LocalDmaAbsent,
                     coherence: dma::Coherence::FirmwareCoherent, address_bits: Some(unit.host_address_bits),
@@ -231,6 +322,9 @@ pub(crate) mod native {
             if pages.range().end().get() > 1u64.checked_shl(unit.host_address_bits.into()).ok_or(Error::Aperture)? {
                 return Err(Error::Aperture);
             }
+            let requester_id = (u16::from(a.bus) << 8) | u16::from(a.device() << 3 | a.function());
+            let mut lease = Mapping::acquire(mapping_owner(a.segment, requester_id), &pages,
+                Direction::Bidirectional)?;
             // With translation disabled, this root-attached PCI requester uses
             // the host physical address. No other owner may enable the unit
             // later while this permanent identity buffer remains published.
@@ -243,9 +337,9 @@ pub(crate) mod native {
                 (pages, dma::Topology::IntelSecondLevel)
             };
             let domain = alloc::boxed::Box::leak(alloc::boxed::Box::new(Domain {
-                device, direct_msi: crate::vtd::compatible_msi(status), platform: None, namespace,
+                device, gpu_managed: false, direct_msi: crate::vtd::compatible_msi(status), platform: None, namespace,
                 pending: PendingDomain {
-                    segment: a.segment, requester_id: (u16::from(a.bus)<<8) | u16::from(a.device()<<3 | a.function()),
+                    segment: a.segment, requester_id,
                     topology, translation: dma::Translation::LocalDmaAbsent,
                     coherence: dma::Coherence::FirmwareCoherent, address_bits: Some(unit.host_address_bits),
                     obligations: dma::PendingObligations::REQUIRED,
@@ -255,7 +349,12 @@ pub(crate) mod native {
             let address = unsafe { DmaAddr::from_admitted_mapping(pages.range().start().get()) };
             let length = pages.as_bytes().len();
             let base = pages.as_bytes_mut().as_mut_ptr();
-            let buffer = DeviceBuffer { pages, domain, address, length, base, direction: Direction::Bidirectional };
+            crate::arch::dma::publish();
+            lease.handoff(&pages, Direction::Bidirectional);
+            let buffer = DeviceBuffer {
+                pages, domain, address, length, base, direction: Direction::Bidirectional,
+                lease: ManuallyDrop::new(Some(lease)), nonsnooping: false,
+            };
             Ok((domain, buffer))
         }
         /// Exact affine Device identity, never equality of numeric PCI addresses.
@@ -364,7 +463,14 @@ pub(crate) mod native {
             // FrameOwner's verified Active (PAT/MTRR on x86, shareable on ARM).
             // Full translation, mask and aperture have just been checked.
             let address = unsafe { DmaAddr::from_admitted_mapping(bus) };
+            let lease = if self.gpu_managed {
+                None
+            } else {
+                let owner = mapping_owner(self.pending.segment, self.pending.requester_id);
+                Some(Mapping::acquire(owner, &pages, direction)?)
+            };
             Ok(CpuBuffer {
+                lease,
                 pages,
                 domain: self,
                 address,
@@ -387,6 +493,8 @@ pub(crate) mod native {
     /// CPU references can exist only while this state is borrowed. Publication
     /// consumes it, so Rust cannot keep a slice alive across device ownership.
     pub struct CpuBuffer<'b, 'd, 'h, 'p> {
+        // Retire before Pages::drop can return the frames to the allocator.
+        lease: Option<Mapping>,
         pages: Pages<'p>,
         domain: &'b Domain<'d, 'h>,
         address: DmaAddr,
@@ -408,13 +516,21 @@ pub(crate) mod native {
         /// Completion/reuse still needs the separate device retirement contract.
         pub fn publish_nonsnooping(mut self) -> Result<DeviceBuffer<'b,'d,'h,'p>,Error> {
             crate::arch::dma::clean_owned_pages(self.pages.as_bytes_mut())?;
-            Ok(self.publish())
+            Ok(self.publish_inner(true))
         }
-        pub fn publish(mut self) -> DeviceBuffer<'b, 'd, 'h, 'p> {
+        pub fn publish(self) -> DeviceBuffer<'b, 'd, 'h, 'p> {
+            self.publish_inner(false)
+        }
+        fn publish_inner(mut self, nonsnooping: bool) -> DeviceBuffer<'b, 'd, 'h, 'p> {
             let base = self.pages.as_bytes_mut().as_mut_ptr();
             let length = self.pages.as_bytes().len();
             crate::arch::dma::publish();
+            if let Some(lease) = &mut self.lease {
+                lease.handoff(&self.pages, self.direction);
+            }
             DeviceBuffer {
+                lease: ManuallyDrop::new(self.lease),
+                nonsnooping,
                 pages: ManuallyDrop::new(self.pages),
                 domain: self.domain,
                 address: self.address,
@@ -429,6 +545,10 @@ pub(crate) mod native {
     /// prevents acquiring it anew. Host claims and ACPI table storage are already
     /// permanent. A domain drop cannot reconfigure this immutable board path.
     pub struct DeviceBuffer<'b, 'd, 'h, 'p> {
+        // One publication covers all ring fields and subranges. Observing
+        // a descriptor or completing a payload does not return the ring.
+        lease: ManuallyDrop<Option<Mapping>>,
+        nonsnooping: bool,
         pages: ManuallyDrop<Pages<'p>>,
         domain: &'b Domain<'d, 'h>,
         address: DmaAddr,
@@ -652,9 +772,25 @@ pub(crate) mod native {
         /// sufficient for the ring allocation itself. No DMA may be resubmitted
         /// using copied addresses while the returned CPU state exists.
         pub unsafe fn reclaim_quiesced(mut self) -> CpuBuffer<'b, 'd, 'h, 'p> {
+            // This proof covers one allocation. Other queues on the same
+            // requester may still be live, so never drain the entire owner.
+            if let Some(lease) = self.lease.as_ref() {
+                assert!(derpl_bridge::dma_lease_complete(lease.owner, lease.tag));
+            }
             crate::arch::dma::acquire();
+            if let Some(lease) = self.lease.as_mut() {
+                if self.direction == Direction::Bidirectional {
+                    if self.nonsnooping {
+                        crate::arch::dma::invalidate_owned_pages(self.pages.as_bytes_mut())
+                            .expect("invalidate quiesced DMA pages");
+                    }
+                    assert!(derpl_bridge::dma_lease_invalidate(lease.owner, lease.tag));
+                }
+                lease.completed = true;
+            }
             let pages = unsafe { ManuallyDrop::take(&mut self.pages) };
             CpuBuffer {
+                lease: ManuallyDrop::into_inner(self.lease),
                 pages,
                 domain: self.domain,
                 address: self.address,

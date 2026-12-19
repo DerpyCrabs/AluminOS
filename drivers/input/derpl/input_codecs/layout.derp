@@ -1,0 +1,239 @@
+// Each layout describes a single input ID. Offsets include its optional ID byte.
+// No field or offset from an unrelated ID contributes to this layout.
+@repr(C)
+pub struct IcField {
+    pub physical_high: i64 = 0, pub physical_low: i32 = 0, pub low: i32 = 0, pub high: i32 = 0,
+    pub unit: u32 = 0, pub exponent: i8 = 0, pub width: u8 = 0, pub offset: u16 = 0,
+    pub page: u16 = 0, pub usage: u16 = 0, pub finger: u8 = 0, pub flags: u8 = 0,
+}
+
+@repr(C)
+pub struct IcLayout {
+    pub fields: [IcField; 32], pub bits: u16 = 0, pub count: u8 = 0,
+    pub id: u8 = 0, pub fingers: u8 = 0, pub caps: u8 = 0,
+}
+
+struct Global {
+    field: IcField, id: u8 = 0, count: u16 = 0,
+}
+
+struct Local {
+    list: [u32; 32], n: usize = 0, first: u32 = 0, last: u32 = 0,
+    start: bool = false, end: bool = false,
+}
+
+pub linear struct Parser {
+    g: Global, stack: [Global; 4], depth: usize, local: Local,
+    level: u16, pad: u16, finger: u16, axes: u8, complete: [u8; 5],
+}
+
+pub fn empty(id: u8) -> IcLayout
+ensures(result.count == 0 && result.id == id) {
+    return IcLayout { fields: [IcField { ..default }; 32], id: id, bits: if id == 0 { 0u16 } else { 8u16 }, ..default };
+}
+
+pub fn signed(raw: u32, width: u8) -> i32
+ensures(width != 0 || result == 0) {
+    if width == 0 || width > 32 { return 0; }
+    let shift = 32u8 - width;
+    return ((raw << shift) as i32) >> shift;
+}
+
+pub fn bits(data: Slice[u8], offset: u16, width: u8) -> u32
+ensures((width > 0 && width <= 32) || result == 0) {
+    if width > 32 || width == 0 { return 0; }
+    var raw = 0u32;
+    for i in 0u8..width {
+        let bit = (offset as usize) + (i as usize);
+        if bit / 8 >= data.len() { return 0; }
+        raw |= (((data[bit / 8] >> (bit % 8)) & 1) as u32) << i;
+    }
+    return raw;
+}
+
+fn global(inout p: Parser, tag: u8, value: u32, width: u8) -> bool
+ensures(!result || tag != 0x84 || (value >= 1 && value <= 255 && width == 8)) {
+    let v = signed(value, width);
+    match tag {
+        0x04 => {
+            if value > 65535 { return false; }
+            p.g.field.page = value as u16;
+        },
+        0x14 => { p.g.field.low = v; },
+        0x24 => {
+            if p.g.field.low >= 0 && value > 2147483647 { return false; }
+            p.g.field.high = if p.g.field.low < 0 { v } else { value as i32 };
+        },
+        0x34 => { p.g.field.physical_low = v; },
+        0x44 => { p.g.field.physical_high = if p.g.field.physical_low < 0 { v as i64 } else { value as i64 }; },
+        0x54 => { p.g.field.exponent = signed(value, 4) as i8; },
+        0x64 => { p.g.field.unit = value; },
+        0x74 => {
+            if value > 32 { return false; }
+            p.g.field.width = value as u8;
+        },
+        0x84 => {
+            if width != 8 || value == 0 || value > 255 { return false; }
+            p.g.id = value as u8;
+        },
+        0x94 => {
+            if value > 65535 { return false; }
+            p.g.count = value as u16;
+        },
+        0xa4 => {
+            if p.depth >= 4 { return false; }
+            p.stack[p.depth] = p.g;
+            p.depth += 1;
+        },
+        0xb4 => {
+            if p.depth == 0 || p.depth > 4 { return false; }
+            p.depth -= 1;
+            p.g = p.stack[p.depth];
+        },
+        _ => {},
+    }
+    return true;
+}
+
+fn local(inout l: Local, tag: u8, value: u32, page: u16, width: u8) -> bool
+ensures(!result || tag != 8 || l.n <= 32) {
+    let u = if width == 32 { value } else { ((page as u32) << 16) | value };
+    if tag == 8 {
+        if l.n >= 32 { return false; }
+        l.list[l.n] = u;
+        l.n += 1;
+    } else if tag == 0x18 { l.first = u; l.start = true; }
+    else if tag == 0x28 { l.last = u; l.end = true; }
+    return true;
+}
+
+fn collection(inout p: Parser, inout l: IcLayout, begin: bool, value: u32) -> bool
+ensures(!result || !begin || p.level > 0) {
+    if !begin {
+        if p.level == 0 { return false; }
+        if p.level == p.finger { p.finger = 0; }
+        if p.level == p.pad { p.pad = 0; }
+        p.level -= 1;
+        return true;
+    }
+    if p.level == 65535 { return false; }
+    p.level += 1;
+    if p.local.n == 1 {
+        let u = p.local.list[0];
+        if u == 0x0d0005 && value == 1 { p.pad = p.level; }
+        if u == 0x0d0022 && p.pad != 0 && p.g.id == l.id {
+            if l.fingers >= 5 || p.finger != 0 { return false; }
+            l.fingers += 1;
+            p.finger = p.level;
+        }
+    }
+    return true;
+}
+
+fn append(inout p: Parser, inout l: IcLayout, f: IcField) -> bool
+ensures(!result || l.count <= 32) {
+    if l.count >= 32 || f.high < f.low { return false; }
+    let axis = f.page == 1 && (f.usage == 48 || f.usage == 49);
+    if f.finger != 0 {
+        if f.finger > 5 { return false; }
+        let j = (f.finger as usize) - 1;
+        if axis { p.complete[j] |= if f.usage == 48 { 1u8 } else { 2u8 }; }
+        if f.page == 13 && f.usage == 0x42 { p.complete[j] |= 4; }
+        if f.page == 13 && f.usage == 0x51 { p.complete[j] |= 8; }
+        l.caps |= 4;
+    } else if axis {
+        if (f.flags & 4) == 0 && f.low == f.high { return false; }
+        p.axes |= if f.usage == 48 { 1u8 } else { 2u8 };
+        l.caps |= if (f.flags & 4) == 0 { 2u8 } else { 4u8 };
+    } else if f.page == 7 { l.caps |= 1; }
+    l.fields[l.count as usize] = f;
+    l.count += 1;
+    return true;
+}
+
+fn input(inout p: Parser, inout l: IcLayout, flags: u8) -> bool
+ensures(!result || l.bits <= 8192) {
+    let width = p.g.field.width as u32;
+    let count = p.g.count as u32;
+    let start = l.bits as u32;
+    let end = start + width * count;
+    if width == 0 || count == 0 || end > 8192 { return false; }
+    if (flags & 1) != 0 { l.bits = end as u16; return true; }
+    if count > 32 { return false; }
+    for i in 0u32..count {
+        var f = p.g.field;
+        f.offset = (start + i * width) as u16;
+        f.flags = flags;
+        if p.finger != 0 { f.finger = l.fingers; }
+        if (flags & 2) == 0 {
+            if f.page != 7 { return false; }
+        } else {
+            var u = 0u32;
+            if (i as usize) < p.local.n {
+                u = p.local.list[i as usize];
+            } else {
+                if !p.local.start || !p.local.end || (p.local.first >> 16) != (p.local.last >> 16) { return false; }
+                if p.local.first > p.local.last || i > p.local.last - p.local.first { return false; }
+                u = p.local.first + i;
+            }
+            f.page = (u >> 16) as u16;
+            f.usage = u as u16;
+        }
+        if !append(inout p, inout l, f) { return false; }
+    }
+    l.bits = end as u16;
+    return true;
+}
+
+fn parse(inout p: Parser, data: Slice[u8], inout l: IcLayout) -> bool
+ensures(!result || (l.caps != 0 && p.depth == 0 && p.level == 0)) {
+    let limit = data.len();
+    var at = 0usize;
+    while at < data.len()
+    invariant(at <= data.len())
+    decreases(limit - at) {
+        let prefix = data[at];
+        if prefix == 0xfe { return false; }
+        at += 1;
+        var size = (prefix & 3) as usize;
+        if size == 3 { size = 4; }
+        if size > data.len() - at { return false; }
+        var value = 0u32;
+        for i in 0usize..size { value |= (data[at + i] as u32) << (i * 8); }
+        at += size;
+        let width = (size * 8) as u8;
+        let tag = prefix & 0xfc;
+        let kind = prefix & 12;
+        if kind == 4 {
+            if !global(inout p, tag, value, width) { return false; }
+        } else if kind == 8 {
+            if !local(inout p.local, tag, value, p.g.field.page, width) { return false; }
+        } else if kind == 0 {
+            if tag == 0x80 && p.g.id == l.id {
+                if !input(inout p, inout l, value as u8) { return false; }
+            } else if tag == 0xa0 || tag == 0xc0 {
+                if !collection(inout p, inout l, tag == 0xa0, value) { return false; }
+            }
+            p.local = Local { list: [0u32; 32], ..default };
+        }
+    }
+    if p.depth != 0 || p.level != 0 || l.caps == 0 || (p.axes != 0 && p.axes != 3) { return false; }
+    for i in 0usize..5usize {
+        if i < l.fingers as usize && p.complete[i] != 15 { return false; }
+    }
+    return true;
+}
+
+pub fn layout(data: Slice[u8], id: u8, inout l: IcLayout) -> bool
+ensures(result || l.count == 0) {
+    let g = Global { field: IcField { ..default }, ..default };
+    var p = Parser {
+        g: g, stack: [g; 4], depth: 0, local: Local { list: [0u32; 32], ..default },
+        level: 0, pad: 0, finger: 0, axes: 0, complete: [0u8; 5],
+    };
+    l = empty(id);
+    let valid = parse(inout p, data, inout l);
+    let Parser { g: _, stack: _, depth: _, local: _, level: _, pad: _, finger: _, axes: _, complete: _ } = move p;
+    if !valid { l = empty(id); }
+    return valid;
+}

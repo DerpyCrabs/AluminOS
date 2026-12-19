@@ -1,0 +1,166 @@
+import std.alloc.vec.{ Vec };
+pub const NONE: u32 = 0u32;
+pub const TOGGLE_MENU: u32 = 1u32;
+pub const CLOSE_MENU: u32 = 2u32;
+pub const OPEN_APP: u32 = 3u32;
+pub const FOCUS_WINDOW: u32 = 4u32;
+pub const MINIMIZE_WINDOW: u32 = 5u32;
+pub const MAXIMIZE_WINDOW: u32 = 6u32;
+pub const CLOSE_WINDOW: u32 = 7u32;
+pub const SWITCH_WORKSPACE: u32 = 8u32;
+pub const SHOW_DESKTOP: u32 = 9u32;
+pub const GROUP_TAB: u32 = 10u32;
+pub const SET_MIXER: u32 = 11u32;
+pub const SET_POWER_PROFILE: u32 = 12u32;
+pub const WIFI_SCAN: u32 = 13u32;
+pub const WIFI_CONNECT: u32 = 14u32;
+pub const CLIPBOARD_RESTORE: u32 = 15u32;
+pub const SELECT_IM: u32 = 16u32;
+pub const REBOOT: u32 = 17u32;
+pub const SHUTDOWN: u32 = 18u32;
+pub const SET_OPENING: u32 = 19u32;
+pub const MENU_LAUNCHER: u32 = 1u32;
+pub const MENU_AUDIO: u32 = 2u32;
+pub const MENU_SYSTEM: u32 = 3u32;
+pub const MENU_NETWORK: u32 = 4u32;
+pub const MENU_CLOCK: u32 = 5u32;
+pub const MENU_CLIPBOARD: u32 = 6u32;
+pub const MENU_KEYBOARD: u32 = 7u32;
+pub const MENU_TASK: u32 = 8u32;
+pub const MENU_AUDIO_OSD: u32 = 9u32;
+pub const MENU_TOAST: u32 = 10u32;
+
+@repr(C)
+pub struct EcoOutputInfo {
+    pub x: i32 = 0, pub y: i32 = 0, pub width: u32 = 0, pub height: u32 = 0,
+    pub output: u32 = 0, pub workspace_slot: u32 = 1, pub workspace_count: u32 = 4,
+}
+// active is the group member ID. header_w and header_h are the configured
+// decoration dimensions, including the transparent client area.
+@repr(C)
+pub struct EcoWindowInfo {
+    pub id: u64 = 0, pub view: u64 = 0, pub group: u64 = 0, pub tab_index: u32 = 0, pub output: u32 = 0,
+    pub focused: u32 = 0, pub active: u64 = 0, pub closing: u32 = 0, pub application: u32 = 1,
+    pub header_w: u32 = 0, pub header_h: u32 = 0, pub title: [u8; 96] = [0u8; 96], pub title_len: u32 = 0, pub maximized: u32 = 0, pub can_maximize: u32 = 1,
+}
+@repr(C)
+pub struct EcoStatus {
+    pub hour: u32 = 0, pub minute: u32 = 0, pub network_online: u32 = 0, pub wifi_connected: u32 = 0, pub wifi_signal: u32 = 0,
+    pub volume: u32 = 0, pub muted: u32 = 0, pub audio_avail: u32 = 0, pub battery_pct: u32 = 101, pub charging: u32 = 0,
+    pub power_profile: u32 = 1, pub unread_notices: u32 = 0, pub input_method: u32 = 0, pub ui_scale_pct: u32 = 100,
+    pub show_desktop: u32 = 0, pub workspace_slot: u32 = 1, pub workspace_count: u32 = 4, pub opening_mode: u32 = 0,
+}
+@repr(C)
+pub struct EcoRegion { pub x: i32, pub y: i32, pub width: u32, pub height: u32, pub target: u64 }
+// Single-value actions use arg0. TOGGLE_MENU carries kind, task ID, x, y.
+// SWITCH_WORKSPACE carries output and slot. GROUP_TAB carries group, member,
+// detach. SET_MIXER carries mute and percent. WIFI_CONNECT carries scan
+// generation and row index. Native services own execution and the next snapshot.
+@repr(C)
+pub struct EcoAction {
+    pub kind: u32 = 0, pub arg0: u64 = 0, pub arg1: u64 = 0, pub arg2: u32 = 0, pub arg3: u32 = 0,
+}
+@repr(C)
+pub struct EcoPixels { pub ptr: *u8, pub width: u32, pub height: u32, pub stride: u32 }
+@repr(C)
+pub struct EcoRegions { pub ptr: *EcoRegion, pub count: usize }
+
+pub fn act(kind: u32, a: u64) -> EcoAction { return EcoAction { kind: kind, arg0: a, ..default }; }
+pub struct Entry { pub id: u64 = 0, pub bytes: [u8; 96] = [0u8; 96], pub len: usize = 0 }
+pub struct Details {
+    pub local_secs: i64 = 0, pub cpu: u32 = 101, pub memory: u32 = 101, pub has_date: bool = false,
+}
+import std.alloc.str.{ StrBuf };
+import std.core.registration.{ Target };
+import rune.{ UiError, Event };
+import rune.scene.{ Rect };
+import ui.motion.{ Interaction };
+import shell.window_icon.{ SvgCache, TaskIcon };
+import std.alloc.vec.{ LinearVec };
+
+pub const PREV_MONTH: u32 = 20;
+pub const NEXT_MONTH: u32 = 21;
+pub const SCROLL_TABS: u32 = 22;
+pub const NO_REGION: u64 = u64.MAX;
+pub fn menu(kind: u32) -> EcoAction { return act(TOGGLE_MENU, kind as u64); }
+pub fn workspace(output: u32, slot: u32) -> EcoAction {
+    return EcoAction { kind: SWITCH_WORKSPACE, arg0: output as u64, arg1: slot as u64, ..default };
+}
+pub fn group_tab(w: EcoWindowInfo, detach: bool) -> EcoAction {
+    return EcoAction { kind: GROUP_TAB, arg0: w.group, arg1: w.id, arg2: if detach { 1u32 } else { 0u32 }, ..default };
+}
+pub fn scale(pct: u32) -> f32 { return if pct < 50 || pct > 400 { 1.0 } else { pct as f32 / 100.0 }; }
+pub fn px(n: f32, s: f32) -> u32 { return (n * s + 0.5) as u32; }
+pub fn count(out: EcoOutputInfo) -> u32 { return if out.workspace_count == 0 { 4u32 } else if out.workspace_count > 255 { 255u32 } else { out.workspace_count }; }
+pub struct Binding {
+    pub target: Target, pub action: EcoAction, pub region: u64 = NO_REGION, pub slider: bool = false, pub row: usize = usize.MAX,
+    pub clip: Option[Target] = None,
+}
+pub struct Hit {
+    pub view: u64, pub owner: u64, pub box: EcoRegion, pub binding: Binding, pub logical: Rect, pub scale: f32,
+}
+pub struct Input {
+    pub view: u64 = 0, pub x: i32 = 0, pub y: i32 = 0, pub button: u32 = 0, pub pressed: Option[Hit] = None, pub hover: Option[Hit] = None,
+    pub menu: u32 = 0, pub popup: u64 = 0, pub task: u64 = 0, pub selected: usize = 0, pub keyboard: bool = false, pub month: i32 = 0,
+}
+pub struct Tab { pub item: EcoWindowInfo, pub left: i32, pub right: i32, pub button: Target, pub close: Target }
+pub struct Rail { pub scroll: i32 = 0, pub limit: i32 = 0, pub owner: u64 = 0, pub active: u64 = 0 }
+pub linear struct Model {
+    pub status: EcoStatus, pub details: Details, pub input: Input, pub query: StrBuf,
+    pub windows: Vec[EcoWindowInfo], pub wifi: Vec[Entry], pub clips: Vec[Entry], pub out: EcoOutputInfo,
+    pub view: u64 = 0, pub owner: u64 = 0, pub width: f32 = 0.0, pub height: f32 = 0.0, pub scale: f32 = 1.0,
+    pub bindings: Vec[Binding], pub interaction: Interaction, pub hot: Option[Target] = None,
+    pub symbols: SvgCache, pub icons: LinearVec[TaskIcon], pub tabs: Vec[Tab], pub rail: Rail,
+    pub task_scroll: Option[Target] = None, pub task_width: f32 = 164.0, pub tasks: usize = 0,
+    pub scroll: Option[Target] = None, pub content: Option[Target] = None,
+}
+impl Model {
+    pub fn new() -> Model {
+        return Model { status: EcoStatus { ..default }, details: Details { ..default }, input: Input { ..default }, query: StrBuf.new(),
+            windows: Vec::[EcoWindowInfo].new(), wifi: Vec::[Entry].new(), clips: Vec::[Entry].new(), out: EcoOutputInfo { ..default },
+            bindings: Vec::[Binding].new(), interaction: Interaction.new(), symbols: SvgCache.new(), icons: LinearVec::[TaskIcon].new(),
+            tabs: Vec::[Tab].new(), rail: Rail { ..default }, ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Model { status: _, details: _, input: _, query, windows, wifi, clips, out: _, view: _, owner: _, width: _, height: _, scale: _, bindings, interaction: _, hot: _, symbols, icons, tabs, rail: _, task_scroll: _, task_width: _, tasks: _, scroll: _, content: _ } = move self;
+        (move query).dispose(); (move windows).dispose(); (move wifi).dispose(); (move clips).dispose();
+        (move bindings).dispose(); (move symbols).dispose(); (move icons).dispose(); (move tabs).dispose();
+    }
+    pub fn register(inout self, b: Binding) -> Result[Target, UiError] can(Alloc) {
+        try self.bindings.push(b) else |e| return Err(UiError.Native);
+        if self.hot_slot() == b.target.slot() {
+            let _ = self.interaction.update(Event.Hover(b.target.id(), 0.0, 0.0), 0);
+            if let Some(h) = self.input.pressed {
+                if h.binding.target.slot() == b.target.slot() { let _ = self.interaction.update(Event.PointerDown(b.target.id(), 0, 0.0, 0.0), 0); }
+            }
+            let _ = self.interaction.advance(0, true);
+        }
+        return Ok(b.target);
+    }
+    pub fn hot_slot(self) -> usize { return match self.hot { Some(t) => t.slot(), None => usize.MAX }; }
+    pub fn target(self) -> Result[Target, UiError] {
+        return Ok(Target.fresh(self.bindings.len()) ?? return Err(UiError.Native));
+    }
+    pub fn control(inout self, a: EcoAction, region: u64, clip: Option[Target]) -> Result[Target, UiError] can(Alloc) {
+        return self.register(Binding { target: try self.target(), action: a, region: region, clip: clip, ..default });
+    }
+    pub fn bind(inout self, a: EcoAction) -> Result[Target, UiError] can(Alloc) {
+        return self.control(a, NO_REGION, None);
+    }
+    pub fn row(inout self, a: EcoAction, index: usize) -> Result[Target, UiError] can(Alloc) {
+        return self.register(Binding { target: try self.target(), action: a, row: index, clip: self.scroll, ..default });
+    }
+    pub fn epoch(self) -> i64 {
+        return if self.details.has_date { self.details.local_secs } else { (self.status.hour % 24u32) as i64 * 3600i64 + (self.status.minute % 60u32) as i64 * 60i64 };
+    }
+    pub fn window(self, id: u64) -> Option[EcoWindowInfo] {
+        for w in self.windows.as_slice() { if w.id == id && w.closing == 0 { return Some(w); } }
+        return None;
+    }
+    pub fn members(self, w: EcoWindowInfo) -> usize {
+        if w.group == 0 { return 1usize; }
+        var n = 0usize;
+        for other in self.windows.as_slice() { if other.group == w.group && other.closing == 0 { n += 1usize; } }
+        return n;
+    }
+}

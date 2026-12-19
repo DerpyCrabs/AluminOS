@@ -1,0 +1,4 @@
+import family.{ Process };
+
+// DL3101
+fn abandon(own process: Process) {}

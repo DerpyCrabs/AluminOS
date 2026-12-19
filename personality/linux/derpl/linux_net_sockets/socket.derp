@@ -1,0 +1,137 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import wire.{ Address, UNIX, INET, STREAM, DGRAM, FLAGS, NOTCONN, INVALID, AGAIN, local, ipv4, get32, put32 };
+import queue.{ Queue, Received, Ledger, result };
+import dns.{ Query };
+import tcp.{ Tcp, LIMIT };
+
+@repr(C)
+pub struct Cred { pub pid: u32 = 0, pub uid: u32 = 0xffffffff, pub gid: u32 = 0xffffffff }
+pub struct Options {
+    pub snd: usize = LIMIT, pub rcv: usize = LIMIT, reuse: u32 = 0, keep: u32 = 0, delay: u32 = 0,
+    broadcast: u32 = 0, passcred: u32 = 0, share: u32 = 0, priority: u32 = 0, low: u32 = 1,
+}
+pub linear struct Listener { pub active: bool, pub backlog: usize, pub queue: Vec[u64] }
+impl Listener {
+    fn new() -> Listener { return Listener { active: false, backlog: 0, queue: Vec::[u64].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Listener { active: _, backlog: _, queue } = move self;
+        (move queue).dispose();
+    }
+}
+
+pub linear struct Socket {
+    pub id: u64, pub family: u32, pub kind: u32, pub flags: u32, pub owner: Cred, pub remote: Cred,
+    pub addr: Address, pub dest: Address, pub peer: u64, pub pending: bool, pub paired: bool,
+    pub listener: Listener, pub opts: Options, pub error: u32,
+    pub rd: bool, pub wr: bool, pub eof: bool, pub broken: bool, pub gone: bool,
+    pub rx: Queue, pub tcp: Tcp, pub queries: LinearVec[Query],
+}
+impl Socket {
+    pub fn new(id: u64, family: u32, ty: u32, who: Cred, serial: u64, ip: u32) -> Socket {
+        let kind = ty & 15;
+        var addr = local(family);
+        var dest = local(family);
+        var opts = Options { ..default };
+        if family == UNIX { opts.snd = 212992; opts.rcv = 212992; }
+        else {
+            let tail = serial & 0x3fff;
+            if kind == STREAM {
+                addr.service = (49152 + tail) as u16;
+                if family == INET { addr = ipv4(ip, addr.service); }
+            } else {
+                addr.service = ((50000 + tail) & 0xffff) as u16;
+                if family == INET { addr = ipv4(0x7f000001, addr.service); dest = ipv4(0x7f000035, 53); }
+                else { addr.bytes[15] = 1; dest.bytes[15] = 1; dest.service = 53; }
+            }
+        }
+        return Socket { id: id, family: family, kind: kind, flags: ty & FLAGS, owner: who, remote: Cred { ..default },
+            addr: addr, dest: dest, peer: 0, pending: false, paired: false, listener: Listener.new(), opts: opts, error: 0,
+            rd: false, wr: false, eof: false, broken: false, gone: false, rx: Queue.new(), tcp: Tcp.new(), queries: LinearVec::[Query].new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Socket { id: _, family: _, kind: _, flags: _, owner: _, remote: _, addr: _, dest: _, peer: _, pending: _, paired: _,
+            listener, opts: _, error: _, rd: _, wr: _, eof: _, broken: _, gone: _, rx, tcp, queries } = move self;
+        (move listener).dispose();
+        (move rx).dispose();
+        (move tcp).dispose();
+        (move queries).dispose();
+    }
+    pub fn attach(inout self, peer: u64, addr: Address, who: Cred) {
+        self.peer = peer;
+        self.dest = addr;
+        self.remote = who;
+        self.gone = false;
+        self.broken = false;
+        self.eof = false;
+    }
+    pub fn get(inout self, level: u32, key: u32, dst: MutSlice[u8]) -> i64 {
+        var b = [0u8; 12];
+        var n = 4usize;
+        var v = 0u32;
+        if level == 1 {
+            if key == 2 { v = self.opts.reuse; }
+            if key == 3 { v = self.kind; }
+            if key == 4 { v = self.error; self.error = 0; }
+            if key == 6 { v = self.opts.broadcast; }
+            if key == 7 { v = self.opts.snd as u32; }
+            if key == 8 { v = self.opts.rcv as u32; }
+            if key == 9 { v = self.opts.keep; }
+            if key == 12 { v = self.opts.priority; }
+            if key == 15 { v = self.opts.share; }
+            if key == 16 { v = self.opts.passcred; }
+            if key == 17 {
+                n = 12;
+                v = self.remote.pid;
+                put32(b.as_mut_slice(), 4, self.remote.uid);
+                put32(b.as_mut_slice(), 8, self.remote.gid);
+            }
+            if key == 18 { v = self.opts.low; }
+            if key == 30 && self.listener.active { v = 1; }
+            if key == 38 && self.family != UNIX { v = if self.kind == STREAM { 6u32 } else { 17u32 }; }
+            if key == 39 { v = self.family; }
+        }
+        if level == 6 && key == 1 { v = self.opts.delay; }
+        put32(b.as_mut_slice(), 0, v);
+        let copied = min(n, dst.len());
+        for i in 0usize..copied { dst[i] = b[i]; }
+        return copied as i64;
+    }
+    pub fn set(inout self, level: u32, key: u32, src: Slice[u8]) -> i64 {
+        if level != 1 && level != 6 { return 0; }
+        if src.len() < 4 { return INVALID; }
+        let v = get32(src, 0);
+        let on = min(v, 1u32);
+        if level == 6 {
+            if key == 1 { self.opts.delay = on; }
+            return 0;
+        }
+        if key == 2 { self.opts.reuse = on; }
+        if key == 6 { self.opts.broadcast = on; }
+        let size = min((v as usize) * 2, 2147483647usize);
+        if key == 7 { self.opts.snd = max(4608usize, size); }
+        if key == 8 { self.opts.rcv = max(2304usize, size); }
+        if key == 9 { self.opts.keep = on; }
+        if key == 12 { self.opts.priority = v; }
+        if key == 15 { self.opts.share = on; }
+        if key == 16 { self.opts.passcred = on; }
+        if key == 18 { self.opts.low = max(v, 1u32); }
+        return 0;
+    }
+    pub fn receive(inout self, flags: u32, dst: MutSlice[u8], name: MutSlice[u8], control: MutSlice[u8], fds: Slice[u64],
+        ids: MutSlice[u64], inout book: Ledger) -> Received can(Alloc) {
+        if self.kind == STREAM && dst.len() == 0 { return result(0); }
+        if !self.rx.empty() {
+            for i in 0usize..fds.len() { if fds[i] > 0x7fffffff { return result(INVALID); } }
+            return self.rx.read(self.kind != STREAM, flags, dst, name, control, fds, ids, inout book);
+        }
+        if (self.rd && self.kind != DGRAM) || self.eof || self.tcp.eof { return result(0); }
+        if self.kind != DGRAM {
+            if self.family == UNIX && self.peer == 0 { return result(NOTCONN); }
+            if self.family != UNIX {
+                let state = self.tcp.status();
+                if state != 0 { return result(state); }
+            }
+        }
+        return result(AGAIN);
+    }
+}

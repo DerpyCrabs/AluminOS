@@ -1,0 +1,138 @@
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.text.{ is_valid_utf8, ascii_to_lower };
+import names.{ assign, equal, copy_name };
+import compat.{ descriptor };
+
+pub fn validate_name(name: Slice[u8], desktop: bool, station: u64, inout hash: u64) -> u32 {
+    if name.len() == 0 || !is_valid_utf8(name) { return 123; }
+    if (desktop && station == 16 && equal(name, "Default", true)) || (!desktop && equal(name, "WinSta0", true)) { return 5; }
+    var units = 0usize;
+    var value = 0xcbf29ce484222325u64;
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if b == 92 || b == 0 { return 123; }
+        if b & 192 != 128 { units += 1; }
+        if b >= 240 { units += 1; }
+        if units >= 256 { return 123; }
+        value = (value ^ (ascii_to_lower(b) as u64)) *% 0x100000001b3u64;
+    }
+    hash = value;
+    return 0;
+}
+
+fn hex(value: u64, dst: MutSlice[u8]) -> usize {
+    let digits: Slice[u8] = "0123456789abcdef";
+    var tail = value;
+    var n = 1usize;
+    while tail > 15 {
+        tail = tail >> 4;
+        n += 1;
+    }
+    tail = value;
+    for i in 0usize..n {
+        dst[n - i - 1] = digits[(tail & 15) as usize];
+        tail = tail >> 4;
+    }
+    return n;
+}
+
+pub fn service_name(pid: u32, handle: u64, out: MutSlice[u8]) -> usize {
+    var name = [0u8; 33];
+    let prefix: Slice[u8] = "Service-";
+    for i in 0usize..8usize { name[i] = prefix[i]; }
+    var n = 8usize + hex(pid as u64, name.as_mut_slice()[8..]);
+    name[n] = 45;
+    n += 1;
+    n += hex(handle, name.as_mut_slice()[n..]);
+    return copy_name(name[..n], out);
+}
+linear struct Entry { id: u64, name: Vec[u8], acl: Vec[u8] }
+
+impl Entry {
+    pub fn update(inout self, acl: Slice[u8]) -> bool can(Alloc) { return assign(inout self.acl, acl); }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Entry { id: _, name, acl } = move self;
+        (move name).dispose();
+        (move acl).dispose();
+    }
+}
+
+// Entries follow the object ID shared by all open handles, including inherited handles.
+pub linear struct Objects { items: LinearVec[Entry] }
+
+impl Objects {
+    pub fn new() -> Objects { return Objects { items: LinearVec::[Entry].new() }; }
+
+    pub fn dispose(own self) can(Alloc) {
+        let Objects { items } = move self;
+        (move items).dispose();
+    }
+
+    fn index(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.items.len() {
+            if self.items.at[i].id == id { return Some(i); }
+        }
+        return None;
+    }
+
+    pub fn create(inout self, id: u64, name: Slice[u8], acl: Slice[u8]) -> u32 can(Alloc) {
+        if id == 0 { return 6; }
+        if self.index(id) != None { return 183; }
+        var item = Entry { id: id, name: Vec::[u8].new(), acl: Vec::[u8].new() };
+        if !assign(inout item.name, name) || !assign(inout item.acl, acl) {
+            (move item).dispose();
+            return 8;
+        }
+        try self.items.push_or_dispose(move item) else |e| return 8;
+        return 0;
+    }
+
+    pub fn forget(inout self, id: u64) -> bool can(Alloc) {
+        let i = self.index(id) ?? return false;
+        if let Some(item) = self.items.swap_remove(i) {
+            (move item).dispose();
+            return true;
+        }
+        return false;
+    }
+
+    pub fn name(self, id: u64, out: MutSlice[u8]) -> usize {
+        let i = self.index(id) ?? return 0;
+        return copy_name(self.items.at[i].name.as_slice(), out);
+    }
+
+    pub fn read(self, id: u64, granted: u32, fields: u32, out: MutSlice[u8], inout needed: usize) -> u32 {
+        if granted & 0x20000 == 0 { return 5; }
+        let i = self.index(id) ?? return 6;
+        if fields == 0 { return 87; }
+        if fields & ~0x17u32 != 0 { return 50; }
+        let count = self.items.at[i].acl.len();
+        needed = 44;
+        if fields & 4 != 0 { needed += count; }
+        if out.len() < needed { return 122; }
+        var base = 0usize;
+        let rc = descriptor(16, (fields & 3) | 16, out, inout base);
+        if rc != 0 { return rc; }
+        if fields & 4 != 0 {
+            out[2] = 4;
+            out[16] = 44;
+            for j in 0usize..count { out[44 + j] = self.items.at[i].acl.as_slice()[j]; }
+        }
+        return 0;
+    }
+    // ACL validation and merging precede this commit.
+    pub fn write(inout self, id: u64, granted: u32, owner: Slice[u8], acl: Slice[u8], set_acl: bool) -> u32 can(Alloc) {
+        if owner.len() != 0 {
+            if granted & 0x80000 == 0 { return 5; }
+            let sid = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 233u8, 3u8, 0u8, 0u8];
+            if !equal(owner, sid[..], false) { return 1307; }
+        }
+        if set_acl && granted & 0x40000 == 0 { return 5; }
+        let i = self.index(id) ?? return 6;
+        if set_acl {
+            if !self.items.at[i].update(acl) { return 8; }
+        }
+        return 0;
+    }
+}

@@ -1,0 +1,4 @@
+import state.{ Graph };
+
+// DL3101
+fn abandon(own graph: Graph) {}

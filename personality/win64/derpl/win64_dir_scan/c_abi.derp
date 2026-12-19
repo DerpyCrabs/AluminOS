@@ -1,3 +1,4 @@
+import std.kernel.alloc.{ LinearSlabPool };
 import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
 import model.{
     MAX_SCANS, HANDLE_BASE, KIND_FIND, KIND_NT_DIR, WdsOpenResult, WdsCursor, WdsCloseResult,
@@ -28,38 +29,53 @@ pub linear struct ScanLease {
     first_scan: bool,
 }
 
-enum ScanSlot {
-    Free,
-    Live(ScanLease),
-}
-
+// Public slots are allocated lowest-first, whereas the slab recycles in LIFO
+// order. Each group maps its 16 public slots to local slab indices (16 = free).
+// Initialize one small slab at a time: Derp 0.26 cannot statically run new()'s
+// loop, and constructing all 256 entries at once would exceed the stack budget.
 struct ScanTable {
-    slots: [ScanSlot; MAX_SCANS],
+    groups: [Option[LinearSlabPool[ScanLease, 16]]; 16],
+    available: u32,
+    free: [u32; 16],
+    local: [usize; MAX_SCANS],
     gens: [u64; MAX_SCANS],
     active_count: u32,
 }
 
 static SCAN_TABLE: StaticIrqLinearOrderedMutex[ScanTable, 1] =
 StaticIrqLinearOrderedMutex::[ScanTable, 1].new(ScanTable {
-        slots: [ScanSlot.Free; MAX_SCANS],
-        gens: [1u64; MAX_SCANS],
+        groups: [None; 16],
+        available: 0xffffu32,
+        free: [0xffffu32; 16],
+        local: [16usize; 256],
+        gens: [1u64; 256],
         active_count: 0u32,
     });
 
-struct DirLookup {
-    found: usize = MAX_SCANS,
-    free: usize = MAX_SCANS,
+@max_stack(4096)
+fn find_free_slot(t: ScanTable) -> usize
+ensures(result <= MAX_SCANS) {
+    let group = trailing_zeros(t.available) as usize;
+    if group >= 16usize { return MAX_SCANS; }
+    let bit = trailing_zeros(t.free[group]) as usize;
+    if bit >= 16usize { return MAX_SCANS; }
+    return group * 16usize + bit;
 }
 
 @max_stack(4096)
-fn find_free_slot(t: ScanTable) -> usize
+fn lookup_nt_dir_owner(t: ScanTable, owner_handle: u64) -> usize
+requires(owner_handle != 0u64)
 ensures(result <= MAX_SCANS) {
     var idx = 0usize;
     while idx < MAX_SCANS
     invariant(idx <= MAX_SCANS)
     decreases(MAX_SCANS - idx) {
-        if let ScanSlot.Free = t.slots[idx] {
-            return idx;
+        if let Some(pool) = t.groups[idx / 16usize] {
+            if let Some(true) = pool.with::[bool](t.local[idx], |lease| {
+                    return lease.kind == KIND_NT_DIR && lease.owner_key == owner_handle;
+                }) {
+                return idx;
+            }
         }
         idx += 1usize;
     }
@@ -67,100 +83,68 @@ ensures(result <= MAX_SCANS) {
 }
 
 @max_stack(4096)
-fn lookup_nt_dir_owner(t: ScanTable, owner_handle: u64) -> DirLookup
-requires(owner_handle != 0u64)
-ensures(result.found <= MAX_SCANS && result.free <= MAX_SCANS) {
-    var first_free = MAX_SCANS;
-    var idx = 0usize;
-    while idx < MAX_SCANS
-    invariant(idx <= MAX_SCANS && first_free <= MAX_SCANS)
-    decreases(MAX_SCANS - idx) {
-        if let ScanSlot.Live(lease) = t.slots[idx] {
-            if lease.kind == KIND_NT_DIR && lease.owner_key == owner_handle {
-                return DirLookup { found: idx, free: first_free };
-            }
-        } else if first_free == MAX_SCANS {
-            first_free = idx;
-        }
-        idx += 1usize;
-    }
-    return DirLookup { found: MAX_SCANS, free: first_free };
+fn retire_lease(own lease: ScanLease) {
+    let ScanLease {
+        kind: _, owner_key: _, gen: _, handle: _, index: _, total: _, has_pattern: _, first_scan: _,
+    } = move lease;
 }
 
 @max_stack(4096)
 fn retire_slot(inout t: ScanTable, idx: usize) -> bool
 requires(idx < MAX_SCANS) {
-    var was_live = false;
-    let entry = inout t.slots[idx];
-    match move entry {
-        ScanSlot.Free => {
-            entry = ScanSlot.Free;
-        },
-        ScanSlot.Live(lease) => {
-            let ScanLease {
-                kind: _,
-                owner_key: _,
-                gen: _,
-                handle: _,
-                index: _,
-                total: _,
-                has_pattern: _,
-                first_scan: _,
-            } = move lease;
-            was_live = true;
-            entry = ScanSlot.Free;
-        },
+    let group = idx / 16usize;
+    if let Some(pool) = inout t.groups[group] {
+        if let Some(lease) = pool.free(t.local[idx]) {
+            retire_lease(move lease);
+            t.local[idx] = 16usize;
+            t.free[group] |= 1u32 << ((idx % 16usize) as u32);
+            t.available |= 1u32 << (group as u32);
+            t.gens[idx] = next_gen(sanitize_gen(t.gens[idx]));
+            t.active_count = active_count_dec(t.active_count);
+            return true;
+        }
     }
-    if was_live {
-        t.gens[idx] = next_gen(sanitize_gen(t.gens[idx]));
-        t.active_count = active_count_dec(t.active_count);
-    }
-    return was_live;
+    return false;
 }
 
 @max_stack(4096)
-fn open_find_inner(
+fn open_scan(
     inout t: ScanTable,
+    kind: u32,
+    owner_key: u64,
     total_entries: u32,
     start_index: u32,
     has_pattern: bool,
 ) -> WdsOpenResult {
-    if !can_open_find(total_entries, start_index) {
-        return empty_open_result();
-    }
     let idx = find_free_slot(t);
-    if idx >= MAX_SCANS {
-        return empty_open_result();
+    if idx >= MAX_SCANS { return empty_open_result(); }
+    let group = idx / 16usize;
+    if let None = t.groups[group] {
+        let slot = inout t.groups[group];
+        match move slot {
+            None => { slot = Some(LinearSlabPool::[ScanLease, 16].new()); },
+            Some(pool) => { slot = Some(move pool); },
+        }
     }
     let gen = sanitize_gen(t.gens[idx]);
-    t.gens[idx] = gen;
     let handle = encode_handle(idx, gen);
-    let entry = inout t.slots[idx];
-    match move entry {
-        ScanSlot.Free => {
-            entry = ScanSlot.Live(ScanLease {
-                    kind: KIND_FIND,
-                    owner_key: 0u64,
-                    gen: gen,
-                    handle: handle,
-                    index: start_index,
-                    total: total_entries,
-                    has_pattern: has_pattern,
-                    first_scan: true,
-                });
-        },
-        ScanSlot.Live(lease) => {
-            entry = ScanSlot.Live(move lease);
-            return empty_open_result();
-        },
+    if let Some(pool) = inout t.groups[group] {
+        match pool.alloc(ScanLease {
+                kind: kind, owner_key: owner_key, gen: gen, handle: handle,
+                index: start_index, total: total_entries, has_pattern: has_pattern, first_scan: true,
+            }) {
+            Ok(local) => {
+                t.local[idx] = local;
+                t.free[group] &= ~(1u32 << ((idx % 16usize) as u32));
+                if t.free[group] == 0u32 { t.available &= ~(1u32 << (group as u32)); }
+                t.gens[idx] = gen;
+                t.active_count = active_count_inc(t.active_count);
+                return WdsOpenResult { ok: true, handle: handle, slot: idx as u32, reused: false };
+            },
+            Err(lease) => retire_lease(move lease),
+        }
     }
-    t.active_count = active_count_inc(t.active_count);
-    return WdsOpenResult {
-        ok: true,
-        handle: handle,
-        slot: idx as u32,
-        reused: false,
-    };
+    return empty_open_result();
 }
 
 @max_stack(4096)
@@ -174,7 +158,7 @@ pub fn wds_open_find(
         return empty_open_result();
     }
     return SCAN_TABLE.with::[WdsOpenResult](|inout t| {
-            return open_find_inner(inout t, total_entries, start_index, has_pattern);
+            return open_scan(inout t, KIND_FIND, 0u64, total_entries, start_index, has_pattern);
         });
 }
 
@@ -189,68 +173,24 @@ fn open_or_restart_dir_inner(
     if owner_handle == 0u64 {
         return empty_open_result();
     }
-    let lookup = lookup_nt_dir_owner(t, owner_handle);
-    if lookup.found < MAX_SCANS {
-        let idx = lookup.found;
-        var existing_handle = 0u64;
-        let entry = inout t.slots[idx];
-        match move entry {
-            ScanSlot.Free => {
-                entry = ScanSlot.Free;
-                return empty_open_result();
-            },
-            ScanSlot.Live(lease) => {
-                var next = move lease;
-                existing_handle = next.handle;
+    let idx = lookup_nt_dir_owner(t, owner_handle);
+    if idx >= MAX_SCANS {
+        return open_scan(inout t, KIND_NT_DIR, owner_handle, total_entries, 0u32, has_pattern);
+    }
+    if let Some(pool) = inout t.groups[idx / 16usize] {
+        if let Some(handle) = pool.with_mut::[u64](t.local[idx], |inout lease| {
                 if restart {
-                    next.index = 0u32;
-                    next.total = total_entries;
-                    next.has_pattern = has_pattern;
-                    next.first_scan = true;
+                    lease.index = 0u32;
+                    lease.total = total_entries;
+                    lease.has_pattern = has_pattern;
+                    lease.first_scan = true;
                 }
-                entry = ScanSlot.Live(move next);
-            },
+                return lease.handle;
+            }) {
+            return WdsOpenResult { ok: true, handle: handle, slot: idx as u32, reused: true };
         }
-        return WdsOpenResult {
-            ok: true,
-            handle: existing_handle,
-            slot: idx as u32,
-            reused: true,
-        };
     }
-    if lookup.free >= MAX_SCANS {
-        return empty_open_result();
-    }
-    let idx = lookup.free;
-    let gen = sanitize_gen(t.gens[idx]);
-    t.gens[idx] = gen;
-    let handle = encode_handle(idx, gen);
-    let entry = inout t.slots[idx];
-    match move entry {
-        ScanSlot.Free => {
-            entry = ScanSlot.Live(ScanLease {
-                    kind: KIND_NT_DIR,
-                    owner_key: owner_handle,
-                    gen: gen,
-                    handle: handle,
-                    index: 0u32,
-                    total: total_entries,
-                    has_pattern: has_pattern,
-                    first_scan: true,
-                });
-        },
-        ScanSlot.Live(lease) => {
-            entry = ScanSlot.Live(move lease);
-            return empty_open_result();
-        },
-    }
-    t.active_count = active_count_inc(t.active_count);
-    return WdsOpenResult {
-        ok: true,
-        handle: handle,
-        slot: idx as u32,
-        reused: false,
-    };
+    return empty_open_result();
 }
 
 @max_stack(4096)
@@ -282,17 +222,15 @@ fn peek_inner(t: ScanTable, handle: u64) -> WdsCursor {
     }
     let idx = decode_slot(handle);
     let gen = decode_gen(handle);
-    if let ScanSlot.Live(lease) = t.slots[idx] {
-        if lease.gen == gen && lease.handle == handle {
-            return WdsCursor {
-                valid: true,
-                slot: idx as u32,
-                index: lease.index,
-                total: lease.total,
-                has_pattern: lease.has_pattern,
-                first_scan: lease.first_scan,
-                kind: lease.kind,
-            };
+    if let Some(pool) = t.groups[idx / 16usize] {
+        if let Some(cursor) = pool.with::[WdsCursor](t.local[idx], |lease| {
+                if lease.gen != gen || lease.handle != handle { return empty_cursor(); }
+                return WdsCursor {
+                    valid: true, slot: idx as u32, index: lease.index, total: lease.total,
+                    has_pattern: lease.has_pattern, first_scan: lease.first_scan, kind: lease.kind,
+                };
+            }) {
+            return cursor;
         }
     }
     return empty_cursor();
@@ -314,24 +252,19 @@ fn advance_inner(inout t: ScanTable, handle: u64, next_index: u32) -> bool {
     }
     let idx = decode_slot(handle);
     let gen = decode_gen(handle);
-    var updated = false;
-    let entry = inout t.slots[idx];
-    match move entry {
-        ScanSlot.Free => {
-            entry = ScanSlot.Free;
-            return false;
-        },
-        ScanSlot.Live(lease) => {
-            var next = move lease;
-            if next.gen == gen && next.handle == handle && can_advance(next.index, next.total, next_index) {
-                next.index = next_index;
-                next.first_scan = false;
-                updated = true;
-            }
-            entry = ScanSlot.Live(move next);
-        },
+    if let Some(pool) = inout t.groups[idx / 16usize] {
+        if let Some(updated) = pool.with_mut::[bool](t.local[idx], |inout lease| {
+                if lease.gen != gen || lease.handle != handle || !can_advance(lease.index, lease.total, next_index) {
+                    return false;
+                }
+                lease.index = next_index;
+                lease.first_scan = false;
+                return true;
+            }) {
+            return updated;
+        }
     }
-    return updated;
+    return false;
 }
 
 @max_stack(4096)
@@ -350,13 +283,7 @@ fn close_inner(inout t: ScanTable, handle: u64) -> WdsCloseResult {
     }
     let idx = decode_slot(handle);
     let gen = decode_gen(handle);
-    var matched = false;
-    if let ScanSlot.Live(lease) = t.slots[idx] {
-        if lease.gen == gen && lease.handle == handle {
-            matched = true;
-        }
-    }
-    if !matched {
+    if t.gens[idx] != gen {
         return empty_close_result();
     }
     let retired = retire_slot(inout t, idx);
@@ -383,11 +310,10 @@ fn close_owner_inner(inout t: ScanTable, owner_handle: u64) -> WdsCloseResult {
     if owner_handle == 0u64 {
         return empty_close_result();
     }
-    let lookup = lookup_nt_dir_owner(t, owner_handle);
-    if lookup.found >= MAX_SCANS {
+    let idx = lookup_nt_dir_owner(t, owner_handle);
+    if idx >= MAX_SCANS {
         return empty_close_result();
     }
-    let idx = lookup.found;
     let retired = retire_slot(inout t, idx);
     if !retired {
         return empty_close_result();

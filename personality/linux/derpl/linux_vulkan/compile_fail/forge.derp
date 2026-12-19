@@ -1,0 +1,4 @@
+import state.{ Graph };
+
+// DL2001
+fn forge(inout graph: Graph) { graph.serial = 9; }

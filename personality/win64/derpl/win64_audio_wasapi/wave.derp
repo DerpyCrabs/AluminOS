@@ -1,0 +1,196 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import formats.{ Reply, value, error, Format };
+import samples.{ frame, wave_gain };
+
+pub const OPEN: u32 = 0x3bb;
+pub const CLOSE: u32 = 0x3bc;
+pub const DONE: u32 = 0x3bd;
+pub const BUSY: u32 = 33;
+pub const BAD_HANDLE: u32 = 5;
+pub const INVALID: u32 = 11;
+pub const NOMEM: u32 = 7;
+
+@repr(C)
+pub struct Notice {
+    pub handle: u64 = 0, pub key: u64 = 0, pub callback: u64 = 0, pub instance: u64 = 0,
+    pub token: u64 = 0, pub pid: u32 = 0, pub mode: u32 = 0, pub message: u32 = 0, pub status: u32 = 0,
+}
+@repr(C)
+pub struct Header {
+    pub key: u64, pub data: u64, pub owner: u64, pub size: u32, pub bytes: u32, pub flags: u32,
+}
+pub fn merge(flags: u32, state: u32) -> u32 { return (flags & 0xffffffec) | state; }
+
+pub linear struct WaveHeader {
+    key: u64, limit: u32, state: u32, ticket: u64, payload: Vec[u8], offset: usize,
+}
+impl WaveHeader {
+    pub fn dispose(own self) can(Alloc) {
+        let WaveHeader { key: _, limit: _, state: _, ticket: _, payload, offset: _ } = move self;
+        (move payload).dispose();
+    }
+}
+const IDLE: u32 = 0;
+const QUEUED: u32 = 1;
+const FLAGS: u32 = 2;
+const CALLBACK: u32 = 3;
+const FINISHED: u32 = 4;
+pub linear struct Queue {
+    entries: LinearVec[WaveHeader], order: Vec[usize], serial: u64,
+    pub writing: u64, pub volume: u32, pub target: Notice, pub delivery: Notice, owner: u64,
+}
+impl Queue {
+    pub fn new(target: Notice) -> Queue {
+        return Queue { entries: LinearVec::[WaveHeader].new(), order: Vec::[usize].new(), serial: 0,
+            writing: 0, volume: u32.MAX, target: target, delivery: Notice { ..default }, owner: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Queue { entries, order, serial: _, writing: _, volume: _, target: _, delivery: _, owner: _ } = move self;
+        (move entries).dispose(); (move order).dispose();
+    }
+    pub fn active(self) -> bool { return !self.order.is_empty(); }
+    pub fn busy(self) -> bool {
+        if self.active() || self.delivery.message != 0 { return true; }
+        for i in 0usize..self.entries.len() {
+            let state = self.entries.at[i].state;
+            if state == FLAGS || state == CALLBACK { return true; }
+        }
+        return false;
+    }
+    fn find(self, key: u64) -> Option[usize] {
+        for i in 0usize..self.entries.len() { if self.entries.at[i].key == key { return Some(i); } }
+        return None;
+    }
+    fn validate(self, h: Header) -> u32 {
+        if h.size < 48 || h.key == 0 { return INVALID; }
+        if self.delivery.key == h.key && (self.owner == 0 || self.owner != h.owner) { return BUSY; }
+        if let Some(i) = self.find(h.key) {
+            let state = self.entries.at[i].state;
+            if state != IDLE && state != FINISHED { return BUSY; }
+        }
+        return 0;
+    }
+    pub fn prepare(inout self, h: Header, enable: bool) -> Reply can(Alloc) {
+        let rc = self.validate(h);
+        if rc != 0 { return error(rc); }
+        if enable && h.data == 0 { return error(INVALID); }
+        if let Some(i) = self.find(h.key) {
+            if !enable {
+                let done = self.entries.at[i].state == FINISHED;
+                let last = self.entries.len() - 1;
+                if let Some(old) = self.entries.swap_remove(i) { (move old).dispose(); }
+                for j in 0usize..self.order.len() {
+                    if self.order.at[j] == last { self.order.at[j] = i; }
+                }
+                return value(merge(h.flags, if done { 1u32 } else { 0u32 }) as u64);
+            }
+            self.entries.at[i].limit = h.bytes;
+            self.entries.at[i].state = IDLE;
+        } else {
+            if !enable { return error(34); }
+            try self.entries.push_or_dispose(WaveHeader { key: h.key, limit: h.bytes, state: IDLE, ticket: 0, payload: Vec::[u8].new(), offset: 0 }) else |e| return error(NOMEM);
+        }
+        return value(merge(h.flags, 2) as u64);
+    }
+    pub fn write(inout self, h: Header, pcm: Slice[u8], f: Format) -> Reply can(Alloc) {
+        let rc = self.validate(h);
+        if rc != 0 { return error(rc); }
+        let i = self.find(h.key) ?? return error(34);
+        if h.data == 0 || h.bytes > 4194304 || h.bytes > self.entries.at[i].limit || h.bytes % f.stride != 0 || pcm.len() != h.bytes as usize { return error(INVALID); }
+        if self.serial == u64.MAX { return error(NOMEM); }
+        try self.order.reserve(1) else |e| return error(NOMEM);
+        let entry = inout self.entries.at[i];
+        entry.payload.clear();
+        try entry.payload.extend_from_slice(pcm) else |e| return error(NOMEM);
+        try self.order.push(i) else |e| return error(NOMEM);
+        self.serial += 1;
+        entry.ticket = self.serial; entry.offset = 0; entry.state = QUEUED;
+        return Reply { value: merge(h.flags, 18) as u64, extra: self.serial, ..default };
+    }
+    pub fn decode(self, f: Format, skip: usize, demand: usize, inout dst: Vec[[i16; 2]]) -> bool can(Alloc) {
+        let gain = [wave_gain(self.volume), wave_gain(self.volume >> 16)];
+        let stride = f.stride as usize;
+        var left = skip;
+        for j in 0usize..self.order.len() {
+            let i = self.order.at[j];
+            let at = self.entries.at[i].offset;
+            let n = (self.entries.at[i].payload.len() - at) / stride;
+            if left >= n { left -= n; continue; }
+            let count = min(n - left, demand - dst.len());
+            for k in 0usize..count {
+                try dst.push(frame(f, self.entries.at[i].payload.as_slice(), at + (k + left) * stride, gain)) else |e| return false;
+            }
+            if dst.len() == demand { break; }
+            left = 0;
+        }
+        return true;
+    }
+    pub fn retire(inout self, frames: u64, stride: usize) -> u64 can(Alloc) {
+        var left = frames;
+        while !self.order.is_empty() {
+            let i = self.order.at[0];
+            let entry = inout self.entries.at[i];
+            let n = (entry.payload.len() - entry.offset) / stride;
+            let used = min(left, n as u64);
+            left -= used;
+            entry.offset += used as usize * stride;
+            if entry.offset < entry.payload.len() { break; }
+            entry.state = FLAGS;
+            let bytes = inout entry.payload;
+            let old = move bytes;
+            bytes = Vec::[u8].new();
+            (move old).dispose();
+            let _ = self.order.remove(0);
+        }
+        return frames - left;
+    }
+    fn first(self, state: u32) -> Option[usize] {
+        var best: Option[usize] = None;
+        for i in 0usize..self.entries.len() {
+            if self.entries.at[i].state != state { continue; }
+            if let Some(k) = best { if self.entries.at[k].ticket < self.entries.at[i].ticket { continue; } }
+            best = Some(i);
+        }
+        return best;
+    }
+    // Keep a single flag writer pinned across the guest memory operation.
+    pub fn claim(inout self) -> Notice {
+        if self.writing != 0 { return Notice { ..default }; }
+        let n = self.flags();
+        self.writing = n.token;
+        return n;
+    }
+    pub fn flags(self) -> Notice {
+        let i = self.first(FLAGS) ?? return Notice { ..default };
+        var n = self.target;
+        n.key = self.entries.at[i].key; n.token = self.entries.at[i].ticket; n.message = DONE;
+        return n;
+    }
+    pub fn acknowledge(inout self, token: u64, success: bool) -> u32 {
+        let i = self.first(FLAGS) ?? return INVALID;
+        if self.writing != token || self.entries.at[i].ticket != token { return INVALID; }
+        self.writing = 0;
+        self.entries.at[i].state = if success && self.target.callback != 0 { CALLBACK } else { FINISHED };
+        return 0;
+    }
+    pub fn begin(inout self, message: u32, owner: u64) -> Notice {
+        var n = self.target;
+        if self.delivery.message != 0 { return Notice { status: BUSY, ..default }; }
+        if message == DONE {
+            if n.mode == 0x30000 && owner == 0 { return Notice { ..default }; }
+            let i = self.first(CALLBACK) ?? return Notice { ..default };
+            n.key = self.entries.at[i].key;
+            n.token = self.entries.at[i].ticket;
+            self.entries.at[i].state = FINISHED;
+        }
+        n.message = message;
+        if n.mode == 0x30000 && owner == 0 { n.callback = 0; }
+        if n.callback != 0 { self.delivery = n; self.owner = owner; }
+        return n;
+    }
+    pub fn finish(inout self, n: Notice) -> u32 {
+        if self.delivery.message == 0 || self.delivery != n { return INVALID; }
+        self.delivery = Notice { ..default }; self.owner = 0;
+        return 0;
+    }
+}

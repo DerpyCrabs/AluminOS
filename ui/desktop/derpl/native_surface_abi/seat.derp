@@ -1,0 +1,259 @@
+import state.{ State, NsaInput, NsaWindow };
+import std.alloc.vec.{ Vec };
+
+pub fn active(w: NsaWindow, workspace: u64) -> bool {
+    return w.mapped && !w.closed && !w.hidden && !w.minimized && w.workspace == workspace;
+}
+
+fn queue(inout s: State, e: NsaInput) can(Alloc) {
+    let _ = s.events.push(e);
+    s.shell.epoch = s.shell.epoch +% 1;
+}
+
+pub fn purge(inout q: Vec[NsaInput], id: u64, all: bool) {
+    var j = q.len();
+    while j > 0 {
+        j -= 1;
+        let e = q.at[j];
+        if e.window == id && (all || (e.kind != 7 && !(e.flags == 0 && (e.kind == 1 || e.kind == 3)))) {
+            let _ = q.remove(j);
+        }
+    }
+}
+
+// Reserve before a focus transition so every delivered down can receive an up.
+pub fn prepare(inout s: State) -> bool can(Alloc) {
+    try s.events.reserve(s.held.len() + 2) else |e| return false;
+    return true;
+}
+
+pub fn transition(inout s: State, id: u64) can(Alloc) {
+    let old = s.shell.focus;
+    if old == id { return; }
+    s.shell.relative = false;
+    s.shell.capture = 0;
+    s.shell.moving = false;
+    if let Some(i) = s.index(old) {
+        s.windows.at[i].w.buttons = 0;
+        s.windows.at[i].w.deferred = false;
+        s.windows.at[i].w.input_ns = 0;
+        purge(inout s.events, old, false);
+        var j = 0usize;
+        while j < s.held.len() {
+            var up = s.held.at[j];
+            if up.window != old { j += 1; continue; }
+            let _ = s.held.remove(j);
+            up.flags = 0;
+            var owed = true;
+            for e in s.events.as_slice() {
+                if e.window == old && e.kind == up.kind && e.code == up.code { owed = false; }
+            }
+            if owed { queue(inout s, up); }
+        }
+        queue(inout s, NsaInput { window: old, kind: 5, ..default });
+    }
+    s.shell.focus = id;
+    if let Some(i) = s.index(id) {
+        queue(inout s, NsaInput { window: id, kind: 5, flags: 1, ..default });
+        if s.windows.at[i].w.deferred {
+            s.shell.relative = true;
+            s.shell.capture = id;
+            s.windows.at[i].w.deferred = false;
+        }
+    }
+}
+
+pub fn reconcile(inout s: State) can(Alloc) {
+    var id = 0u64;
+    var top = 0u64;
+    for i in 0usize..s.windows.len() {
+        let w = s.windows.at[i].w;
+        if active(w, s.shell.workspace) && w.parent == 0 && w.raised >= top {
+            id = w.id;
+            top = w.raised;
+        }
+    }
+    transition(inout s, id);
+}
+
+pub fn focus(inout s: State, key: u64, id: u64) -> bool can(Alloc) {
+    if !s.admit(key) || !prepare(inout s) { return false; }
+    if id != 0 {
+        let i = s.live(key, id) ?? return false;
+        let w = s.windows.at[i].w;
+        if !active(w, s.shell.workspace) || w.parent != 0 { return false; }
+        let z = s.mint();
+        if z == 0 { return false; }
+        s.windows.at[i].w.raised = z;
+    }
+    transition(inout s, id);
+    return true;
+}
+
+pub fn workspace(inout s: State, key: u64, space: u64) -> bool can(Alloc) {
+    if !s.admit(key) || (space & 255) == 0 || !prepare(inout s) { return false; }
+    s.shell.workspace = space;
+    reconcile(inout s);
+    return true;
+}
+
+pub fn relative(inout s: State, key: u64, id: u64, on: bool) -> bool {
+    let i = s.live(key, id) ?? return false;
+    let w = s.windows.at[i].w;
+    s.windows.at[i].w.deferred = on && !w.hidden && !w.mapped;
+    if s.shell.focus != id { return true; }
+    s.shell.relative = on && !s.shell.moving;
+    if s.shell.relative {
+        s.shell.capture = id;
+    } else if w.buttons == 0 && !s.shell.moving {
+        s.shell.capture = 0;
+    }
+    var j = s.events.len();
+    while j > 0 {
+        j -= 1;
+        if s.events.at[j].window == id && s.events.at[j].kind == 2 {
+            let _ = s.events.remove(j);
+        }
+    }
+    return true;
+}
+
+pub fn begin_move(inout s: State, key: u64, id: u64) -> bool can(Alloc) {
+    if id == 0 || !focus(inout s, key, id) { return false; }
+    s.shell.capture = id;
+    s.shell.relative = false;
+    s.shell.moving = true;
+    return true;
+}
+
+pub fn end_move(inout s: State, key: u64, id: u64) -> bool {
+    if !s.admit(key) || !s.shell.moving || s.shell.capture != id { return false; }
+    s.shell.moving = false;
+    s.shell.capture = 0;
+    return true;
+}
+
+pub fn pointer_target(s: State, x: i32, y: i32) -> u64 {
+    if s.shell.capture != 0 { return s.shell.capture; }
+    var top = 0u64;
+    var id = 0u64;
+    for i in 0usize..s.windows.len() {
+        let w = s.windows.at[i].w;
+        if w.parent == 0 && active(w, s.shell.workspace) && w.raised >= top && w.bounds.contains(x, y) {
+            top = w.raised;
+            id = w.id;
+        }
+    }
+    return id;
+}
+
+pub fn input(inout s: State, key: u64, e: NsaInput) -> bool can(Alloc) {
+    let i = s.live(key, e.window) ?? return false;
+    let w = s.windows.at[i].w;
+    if e.kind == 6 {
+        s.windows.at[i].w.close_requested = true;
+        s.shell.epoch = s.shell.epoch +% 1;
+        return true;
+    }
+    if e.kind == 0 || e.kind > 7 || (e.kind == 1 && e.window != s.shell.focus) {
+        return false;
+    }
+    if e.kind == 7 && (e.width == 0 || e.height == 0) { return false; }
+    if e.kind == 2 {
+        if (e.flags == 1) != (s.shell.relative && s.shell.capture == e.window) {
+            return false;
+        }
+        if !s.events.is_empty() {
+            let n = s.events.len() - 1;
+            let tail = inout s.events.at[n];
+            if tail.window == e.window && tail.kind == 2 && tail.flags == e.flags {
+                if e.flags == 1 {
+                    tail.x = saturating_add(tail.x, e.x);
+                    tail.y = saturating_add(tail.y, e.y);
+                } else {
+                    tail = e;
+                }
+                s.shell.epoch = s.shell.epoch +% 1;
+                return true;
+            }
+        }
+    }
+    try s.events.reserve(1) else |err| return false;
+    if e.kind == 3 {
+        if e.code < 1 || e.code > 5 { return false; }
+        let bit = 1u32 << e.code;
+        if e.flags != 0 {
+            s.windows.at[i].w.buttons = w.buttons | bit;
+            if s.shell.focus == w.id { s.shell.capture = w.id; }
+        } else {
+            s.windows.at[i].w.buttons = w.buttons & ~bit;
+            if (w.buttons & ~bit) == 0 && !s.shell.relative && s.shell.capture == w.id {
+                s.shell.capture = 0;
+                s.shell.moving = false;
+            }
+        }
+    }
+    queue(inout s, e);
+    return true;
+}
+
+pub fn poll(inout s: State, key: u64) -> NsaInput can(Alloc) {
+    if !s.owns(key) { return NsaInput { ..default }; }
+    for i in 0usize..s.windows.len() {
+        let w = s.windows.at[i].w;
+        if w.close_requested && !w.closed {
+            s.windows.at[i].w.close_requested = false;
+            return NsaInput { window: w.id, kind: 6, ..default };
+        }
+    }
+    while !s.events.is_empty() {
+        var e = s.events.at[0];
+        let up = e.flags == 0 && (e.kind == 1 || e.kind == 3 || e.kind == 5);
+        let button = e.kind == 1 || e.kind == 3;
+        if button && !up { try s.held.reserve(1) else |err| return NsaInput { ..default }; }
+        let _ = s.events.remove(0);
+        let i = s.index(e.window) ?? continue;
+        let w = s.windows.at[i].w;
+        if w.closed { continue; }
+        if !up && e.kind != 7 && (s.runtime.stopping || !active(w, s.shell.workspace) ||
+            ((e.kind == 1 || e.kind == 5) && w.id != s.shell.focus) ||
+            (e.kind == 2 && ((e.flags == 1) != (s.shell.relative && s.shell.capture == w.id)))) { continue; }
+        if button {
+            var j = s.held.len();
+            while j > 0 {
+                j -= 1;
+                let h = s.held.at[j];
+                if h.window == w.id && h.kind == e.kind && h.code == e.code {
+                    let _ = s.held.remove(j);
+                }
+            }
+            if !up { let _ = s.held.push(e); }
+        }
+        if e.kind == 7 {
+            let item = inout s.windows.at[i].w;
+            item.windowed.width = e.width;
+            item.windowed.height = e.height;
+            if !item.fullscreen { item.bounds = item.windowed; }
+            e.x = item.bounds.x;
+            e.y = item.bounds.y;
+            e.width = item.bounds.width;
+            e.height = item.bounds.height;
+        }
+        if e.kind <= 4 && w.input_ns == 0 && w.mapped { s.windows.at[i].w.input_ns = e.time; }
+        return e;
+    }
+    return NsaInput { ..default };
+}
+
+pub fn drained(inout s: State, epoch: u64) -> bool {
+    s.shell.drained = epoch;
+    return epoch == s.shell.epoch;
+}
+
+pub fn cursor(inout s: State, key: u64, x: i32, y: i32, visible: bool) -> u64 {
+    if !s.admit(key) { return 0; }
+    var packed = (1u64 << 63) | ((y as u16 as u64) << 16) | (x as u16 as u64);
+    if visible { packed |= 1u64 << 62; }
+    s.runtime.cursor = packed;
+    return packed;
+}

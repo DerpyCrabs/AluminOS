@@ -1,0 +1,464 @@
+import std.core.sync.{ LinearOrderedMutex };
+import tables.{ State };
+import resources.{ Description, EVENT, TIMER, EPOLL, MEM, DIR, VIRTUAL, DMABUF, SYNC_FILE, REGULAR, EXTERNAL, INPUT, ERROR, EVENTS };
+import wire.{ pack_fs, TMPFS_DEV, TMPFS_MAGIC, EOPNOTSUPP, EBADF, EINVAL, EFAULT, EPERM, NONE, NONBLOCK, CLOEXEC, LfdStat, pack, dirent, copy };
+import io.{ pair, read, write };
+import readiness.{ timers, timer, control, wait, poll, select_sets };
+import virtual.{ filesystem, read_dir, open, overlay, stat_path, LfdContext };
+
+static FILES: LinearOrderedMutex[State, 1] = LinearOrderedMutex::[State, 1].new(State.new());
+
+fn process(pid: i32, body: inout scoped fn(inout State, usize) -> i64 can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return FILES.with::[i64](|inout s| {
+            let t = s.table(pid);
+            if t == NONE { return EBADF; }
+            return body(inout s, t);
+        });
+}
+fn file(pid: i32, fd: i32, body: inout scoped fn(inout Description) -> i64 can(Alloc)) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let f = s.lookup(t, fd);
+            if f == NONE { return EBADF; }
+            return body(inout s.files.at[f]);
+        });
+}
+
+@export("C")
+pub fn lfd_create(pid: i32, limit: i32, stdio: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return FILES.with::[i64](|inout s| {
+            let rc = s.create(pid, limit, NONE, false);
+            if rc < 0 || !stdio { return rc; }
+            let t = s.table(pid);
+            for k in INPUT..(ERROR + 1) {
+                var d = Description.new(k, if k == INPUT { 0u32 } else { 1u32 });
+                d.ready = if k == INPUT { 17u32 } else { 4u32 };
+                let fd = s.install(t, move d, false);
+                if fd < 0 { let _ = s.retire(t, pid, false); return fd; }
+            }
+            return 0;
+        });
+}
+@export("C")
+pub fn lfd_fork(pid: i32, child: i32, share: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.fork(t, pid, child, share); });
+}
+@export("C")
+pub fn lfd_exit(pid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.retire(t, pid, false); });
+}
+@export("C")
+pub fn lfd_exec(pid: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.retire(t, pid, true); });
+}
+@export("C")
+pub fn lfd_close(pid: i32, fd: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.close(t, fd); });
+}
+@export("C")
+pub fn lfd_close_range(pid: i32, first: u32, last: u32, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    if first > last || (flags & ~4u32) != 0 { return EINVAL; }
+    return process(pid, |inout s, t| { s.sweep(t, first, last, flags == 4, false); return 0; });
+}
+@export("C")
+pub fn lfd_dup(pid: i32, fd: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.duplicate(t, fd, 0, false, false); });
+}
+@export("C")
+pub fn lfd_dup2(pid: i32, fd: i32, dst: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.duplicate(t, fd, dst, true, false); });
+}
+@export("C")
+pub fn lfd_dup3(pid: i32, fd: i32, dst: i32, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    if fd == dst || (flags & ~CLOEXEC) != 0 { return EINVAL; }
+    return process(pid, |inout s, t| { return s.duplicate(t, fd, dst, true, flags != 0); });
+}
+@export("C")
+pub fn lfd_fcntl(pid: i32, fd: i32, cmd: u32, arg: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.fcntl(t, fd, cmd, arg); });
+}
+@export("C")
+pub fn lfd_pipe2(pid: i32, flags: u32, capacity: usize, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return pair(inout s, t, flags, capacity, false, out); });
+}
+@export("C")
+pub fn lfd_socketpair(pid: i32, flags: u32, capacity: usize, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return pair(inout s, t, flags, capacity, true, out); });
+}
+@export("C")
+pub fn lfd_eventfd(pid: i32, initial: u32, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    if (flags & ~(CLOEXEC | NONBLOCK | 1)) != 0 { return EINVAL; }
+    return process(pid, |inout s, t| {
+            var d = Description.new(EVENT, 2 | (flags & NONBLOCK)); d.value = initial as u64;
+            d.semaphore = (flags & 1) != 0; d.ready = if initial == 0 { 4u32 } else { 5u32 };
+            return s.install(t, move d, (flags & CLOEXEC) != 0);
+        });
+}
+@export("C")
+pub fn lfd_timerfd_create(pid: i32, clock: i32, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    if (clock != 0 && clock != 1 && clock != 7) || (flags & ~(CLOEXEC | NONBLOCK)) != 0 { return EINVAL; }
+    return process(pid, |inout s, t| {
+            var d = Description.new(TIMER, 2 | (flags & NONBLOCK)); d.clock = clock;
+            return s.install(t, move d, (flags & CLOEXEC) != 0);
+        });
+}
+@export("C")
+pub fn lfd_timerfd_time(pid: i32, fd: i32, set: bool, flags: u32, value: u64, interval: u64, now: u64, wall: u64, old: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let f = s.lookup(t, fd); if f == NONE { return EBADF; }
+            return timer(inout s, f, set, flags, value, interval, now, wall, old);
+        });
+}
+@export("C")
+pub fn lfd_memfd_create(pid: i32, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    if (flags & ~3u32) != 0 { return EINVAL; }
+    return process(pid, |inout s, t| {
+            var d = Description.new(MEM, 2); d.ready = 5;
+            if (flags & 2) == 0 { d.mem.seals = 1; }
+            return s.install(t, move d, (flags & 1) != 0);
+        });
+}
+@export("C")
+pub fn lfd_retain_right(pid: i32, fd: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.retain_right(t, fd); });
+}
+@export("C")
+pub fn lfd_install_right(pid: i32, id: u64, clo: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.install_right(t, id, clo); });
+}
+@export("C")
+pub fn lfd_release_right(id: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return FILES.with::[i64](|inout s| { return s.release_right(id); });
+}
+
+@export("C")
+pub fn lfd_receive_gpu(pid: i32, number: i32, source: i32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.receive_gpu(t, number, source); });
+}
+@export("C")
+pub fn lfd_dmabuf_create(pid: i32, flags: u32, handle: u64, size: u64, meta: Slice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    if handle == 0 || size > i64.MAX as u64 || meta.len() > 8 { return EINVAL; }
+    return process(pid, |inout s, t| {
+            var d = Description.new(DMABUF, flags & ~CLOEXEC);
+            d.value = handle; d.meta.size = size as i64; d.ready = 5;
+            for i in 0usize..meta.len() { d.dma_meta[i] = meta[i]; }
+            return s.install(t, move d, (flags & CLOEXEC) != 0);
+        });
+}
+@export("C")
+pub fn lfd_sync_create(pid: i32, flags: u32, handle: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    if handle == 0 { return EINVAL; }
+    return process(pid, |inout s, t| {
+            var d = Description.new(SYNC_FILE, flags & ~CLOEXEC);
+            d.value = handle;
+            return s.install(t, move d, (flags & CLOEXEC) != 0);
+        });
+}
+
+fn describe_gpu(d: Description, kind: u32, out: MutSlice[u64]) -> i64 {
+    if d.kind != kind { return EINVAL; }
+    out[0] = d.value;
+    if kind == DMABUF {
+        out[1] = d.meta.size as u64; out[2] = d.identity as u64;
+        for i in 0usize..min(8usize, out.len() - 3) { out[i + 3] = d.dma_meta[i]; }
+    } else {
+        out[1] = d.identity as u64; out[2] = d.ready as u64;
+    }
+    return 0;
+}
+fn gpu_info(pid: i32, fd: i32, kind: u32, out: MutSlice[u64]) -> i64 can(LockLevel <= 1) {
+    if out.len() < 3 { return EINVAL; }
+    return FILES.with::[i64](|inout s| {
+            let t = s.table(pid);
+            if t == NONE { return EBADF; }
+            let f = s.lookup(t, fd);
+            if f == NONE { return EBADF; }
+            return describe_gpu(s.files.at[f], kind, out);
+        });
+}
+@export("C")
+pub fn lfd_dmabuf_info(pid: i32, fd: i32, out: MutSlice[u64]) -> i64 can(LockLevel <= 1) {
+    return gpu_info(pid, fd, DMABUF, out);
+}
+@export("C")
+pub fn lfd_sync_info(pid: i32, fd: i32, out: MutSlice[u64]) -> i64 can(LockLevel <= 1) {
+    return gpu_info(pid, fd, SYNC_FILE, out);
+}
+@export("C")
+pub fn lfd_sync_signal(handle: u64, signaled: bool) -> bool can(LockLevel <= 1) {
+    return FILES.with::[bool](|inout s| {
+            var found = false;
+            let n = s.files.len();
+            for f in 0usize..n {
+                if s.files.at[f].kind == SYNC_FILE && s.files.at[f].value == handle {
+                    s.publish(f, if signaled { 1u32 } else { 0u32 });
+                    found = true;
+                }
+            }
+            return found;
+        });
+}
+@export("C")
+pub fn lfd_dmabuf_reclaim() -> u64 can(LockLevel <= 1) {
+    return FILES.with::[u64](|inout s| { return s.reclaim(DMABUF); });
+}
+@export("C")
+pub fn lfd_sync_reclaim() -> u64 can(LockLevel <= 1) {
+    return FILES.with::[u64](|inout s| { return s.reclaim(SYNC_FILE); });
+}
+
+@export("C")
+pub fn lfd_ftruncate(pid: i32, fd: i32, len: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return file(pid, fd, |inout d| {
+            if d.kind != MEM { return EINVAL; }
+            return d.mem.resize(len as usize);
+        });
+}
+@export("C")
+pub fn lfd_lseek(pid: i32, fd: i32, delta: i64, whence: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return file(pid, fd, |inout d| { return d.seek(delta, whence); });
+}
+@export("C")
+pub fn lfd_read(pid: i32, fd: i32, offset: i64, now: u64, entropy: Slice[u8], out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let f = s.lookup(t, fd); if f == NONE { return EBADF; }
+            return read(inout s, f, offset, now, entropy, out);
+        });
+}
+@export("C")
+pub fn lfd_write(pid: i32, fd: i32, offset: i64, src: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let f = s.lookup(t, fd); if f == NONE { return EBADF; }
+            return write(inout s, t, pid, f, offset, src);
+        });
+}
+@export("C")
+pub fn lfd_console(pid: i32, stderr: bool, flush: bool, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let c = s.tables.at[t].client(pid);
+            if stderr { return s.tables.at[t].clients.at[c].stderr.drain(flush, out); }
+            return s.tables.at[t].clients.at[c].stdout.drain(flush, out);
+        });
+}
+
+@export("C")
+pub fn lfd_epoll_create1(pid: i32, flags: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    if (flags & ~CLOEXEC) != 0 { return EINVAL; }
+    return process(pid, |inout s, t| { return s.install(t, Description.new(EPOLL, 2), flags != 0); });
+}
+@export("C")
+pub fn lfd_epoll_ctl(pid: i32, ep: i32, op: u32, fd: i32, mask: u32, data: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let rc = control(inout s, t, ep, op, fd, mask, data);
+            if rc == 0 { s.changed(); }
+            return rc;
+        });
+}
+@export("C")
+pub fn lfd_epoll_wait(pid: i32, ep: i32, now: u64, arm64: bool, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let f = s.lookup(t, ep); if f == NONE { return EBADF; }
+            return wait(inout s, f, now, arm64, out);
+        });
+}
+@export("C")
+pub fn lfd_poll(pid: i32, now: u64, entries: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return poll(inout s, t, now, entries); });
+}
+@export("C")
+pub fn lfd_ppoll(pid: i32, now: u64, entries: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return lfd_poll(pid, now, entries);
+}
+@export("C")
+pub fn lfd_select(pid: i32, n: i32, now: u64, r: MutSlice[u64], w: MutSlice[u64], x: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return select_sets(inout s, t, n, now, r, w, x); });
+}
+// Snapshot the epoch before probing readiness. Sleep only while it is unchanged.
+@export("C")
+pub fn lfd_epoch() -> u64 can(LockLevel <= 1) {
+    return FILES.with::[u64](|inout s| { return s.epoch; });
+}
+@export("C")
+pub fn lfd_deadline(now: u64) -> u64 can(LockLevel <= 1) {
+    return FILES.with::[u64](|inout s| { return timers(inout s, now); });
+}
+
+@export("C")
+pub fn lfd_open_virtual(pid: i32, path: Slice[u8], flags: u32, ctx: LfdContext, exe: Slice[u8], args: Slice[u8], maps: Slice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return open(inout s, t, pid, path, flags, ctx, exe, args, maps); });
+}
+@export("C")
+pub fn lfd_overlay(path: Slice[u8], missing: bool, create: bool, out: MutSlice[u8]) -> i64 {
+    return overlay(path, missing, create, out);
+}
+@export("C")
+pub fn lfd_bind(pid: i32, flags: u32, meta: LfdStat, external: bool, ready: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let dir = (meta.mode & 0xf000) == 0x4000;
+            if !dir && (flags & 0x10000) != 0 { return -20; }
+            if dir && (flags & 3) != 0 { return -21; }
+            let k = if external { EXTERNAL } else if dir { DIR } else { REGULAR };
+            var d = Description.new(k, flags & ~CLOEXEC);
+            if !external && meta.dev == TMPFS_DEV { d.fs = TMPFS_MAGIC; }
+            d.meta = meta; d.ready = if external { ready & (EVENTS | 2) } else { 5u32 };
+            return s.install(t, move d, (flags & CLOEXEC) != 0);
+        });
+}
+@export("C")
+pub fn lfd_ready(pid: i32, fd: i32, bits: u32) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let f = s.lookup(t, fd); if f == NONE { return EBADF; }
+            if s.files.at[f].kind != EXTERNAL { return EINVAL; }
+            s.publish(f, bits & (EVENTS | 2)); return 0;
+        });
+}
+@export("C")
+pub fn lfd_add_entry(pid: i32, fd: i32, ino: u64, ty: u8, name: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return file(pid, fd, |inout d| { return d.add_entry(max(1u64, ino), ty, name); });
+}
+@export("C")
+pub fn lfd_getdents64(pid: i32, fd: i32, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    if out.len() < 24 { return EINVAL; }
+    return process(pid, |inout s, t| { return read_dir(inout s, t, fd, out); });
+}
+@export("C")
+pub fn lfd_dirent64(ino: u64, next: i64, ty: u8, name: Slice[u8], out: MutSlice[u8]) -> i64 {
+    return dirent(out, 0, ino, next as u64, ty, name);
+}
+@export("C")
+pub fn lfd_fstat(pid: i32, fd: i32, layout: u32, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return file(pid, fd, |inout d| { return pack(d.stat(fd), layout, out); });
+}
+@export("C")
+pub fn lfd_stat(st: LfdStat, arm64: bool, out: MutSlice[u8]) -> i64 {
+    return pack(st, if arm64 { 1u32 } else { 0u32 }, out);
+}
+@export("C")
+pub fn lfd_statx(st: LfdStat, out: MutSlice[u8]) -> i64 { return pack(st, 2, out); }
+@export("C")
+pub fn lfd_access(st: LfdStat, mode: u32) -> i64 {
+    if mode > 7 { return EINVAL; }
+    let perm = if st.uid == 1000 { st.mode >> 6 } else if st.gid == 1000 { st.mode >> 3 } else { st.mode };
+    return if (mode & perm) == mode { 0i64 } else { -13i64 };
+}
+
+// A shared mapping pins the backing across descriptor close and reuse.
+@export("C")
+pub fn lfd_memfd_map(pid: i32, fd: i32, writable: bool) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.map(t, pid, fd, writable); });
+}
+@export("C")
+pub fn lfd_memfd_unmap(pid: i32, id: i64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let i = s.mapping(pid, id);
+            if i == NONE { return EBADF; }
+            s.unmap(i); return 0;
+        });
+}
+@export("C")
+pub fn lfd_memfd_fill(pid: i32, id: i64, offset: usize, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let i = s.mapping(pid, id);
+            if i == NONE { return EBADF; }
+            let f = s.maps.at[i].file;
+            return s.files.at[f].mem.fill(offset, out);
+        });
+}
+@export("C")
+pub fn lfd_memfd_flush(pid: i32, id: i64, offset: usize, src: Slice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| {
+            let i = s.mapping(pid, id);
+            if i == NONE { return EBADF; }
+            let m = s.maps.at[i];
+            if !m.writable { return EPERM; }
+            let len = s.files.at[m.file].mem.data.len();
+            let n = min(len - min(offset, len), src.len());
+            if n > 0 { copy(s.files.at[m.file].mem.data.as_mut_slice(), offset, src[..n]); }
+            return n as i64;
+        });
+}
+
+@export("C")
+pub fn lfd_stat_virtual(pid: i32, path: Slice[u8], ctx: LfdContext, exe: Slice[u8], args: Slice[u8], maps: Slice[u64], layout: u32, out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return stat_path(s, t, pid, path, ctx, exe, args, maps, layout, out); });
+}
+
+// The mode carries the file type and either stored permissions or effective rwx bits.
+@export("C")
+pub fn lfd_native_stat(meta: LfdStat, stored: bool) -> LfdStat {
+    var st = meta;
+    st.dev = max(1u64, st.dev); st.ino = max(1u64, st.ino); st.links = max(1u64, st.links);
+    st.blksize = 4096; st.rdev = 0;
+    if !stored || st.uid == 0 { st.uid = 1000; }
+    if !stored || st.gid == 0 { st.gid = 1000; }
+    let kind = st.mode & 0xf000;
+    if !stored {
+        var perm = st.mode & 7;
+        if kind == 0x4000 { perm |= 1; }
+        st.mode = kind | (perm * 73);
+        let len = max(0i64, st.size);
+        st.blocks = len / 512;
+        if len % 512 != 0 { st.blocks += 1; }
+    } else { st.mode = kind | (st.mode & 0xfff); }
+    return st;
+}
+
+fn describe(d: Description, clo: bool, out: MutSlice[u64]) {
+    // Keep the original directory and virtual file values in this ABI.
+    let kind = if d.kind == DIR { 11u32 } else if d.kind == VIRTUAL { 12u32 } else { d.kind };
+    out[0] = d.identity as u64; out[1] = kind as u64; out[2] = d.flags as u64;
+    out[3] = d.pos as u64; out[4] = d.refs as u64; out[5] = if clo { 1u64 } else { 0u64 };
+}
+
+// Identity, kind, status, position, reference count and descriptor flags.
+@export("C")
+pub fn lfd_info(pid: i32, fd: i32, out: MutSlice[u64]) -> i64 can(Alloc, LockLevel <= 1) {
+    if out.len() < 6 { return EFAULT; }
+    return process(pid, |inout s, t| {
+            let i = s.tables.at[t].find(fd);
+            if i == NONE { return EBADF; }
+            let slot = s.tables.at[t].slots.at[i];
+            describe(s.files.at[slot.file], slot.clo, out);
+            return 0;
+        });
+}
+
+// A completed native operation may outlive its original descriptor number.
+@export("C")
+pub fn lfd_complete(identity: u64, next: u64, meta: LfdStat) -> i64 can(LockLevel <= 1) {
+    if next > i64.MAX as u64 { return EINVAL; }
+    return FILES.with::[i64](|inout s| {
+            let count = s.files.len();
+            for f in 0usize..count {
+                if s.files.at[f].kind == REGULAR && s.files.at[f].identity as u64 == identity {
+                    s.files.at[f].pos = next as usize; s.files.at[f].meta = meta; return 0;
+                }
+            }
+            return EBADF;
+        });
+}
+
+@export("C")
+pub fn lfd_statfs(pid: i32, fd: i32, path: Slice[u8], out: MutSlice[u8]) -> i64 can(Alloc, LockLevel <= 1) {
+    if fd < 0 { return pack_fs(filesystem(path), out); }
+    return file(pid, fd, |inout d| { return pack_fs(d.fs, out); });
+}
+
+@export("C")
+pub fn lfd_flock(pid: i32, fd: i32, op: u32, key: u64) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.flock(t, fd, op, key); });
+}
+
+@export("C")
+pub fn lfd_fallocate(pid: i32, fd: i32, mode: u32, offset: i64, len: i64) -> i64 can(Alloc, LockLevel <= 1) {
+    return file(pid, fd, |inout d| {
+            if (d.flags & 3) == 0 { return EBADF; }
+            if d.kind != MEM { return EOPNOTSUPP; }
+            return d.mem.allocate(mode, offset, len);
+        });
+}
+
+// Return the total even for a short buffer so callers can size and retry.
+@export("C")
+pub fn lfd_list_fds(pid: i32, out: MutSlice[i32]) -> i64 can(Alloc, LockLevel <= 1) {
+    return process(pid, |inout s, t| { return s.tables.at[t].list_fds(out); });
+}

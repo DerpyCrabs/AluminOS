@@ -1,7 +1,6 @@
 //! Synchronous nonblocking QMP pump. QEMU starts stopped so no guest event can
 //! precede capability negotiation; the same loop owns events and the deadline.
 use crate::{
-    browser::{self, Action as BrowserAction},
     display::{self, DisplayEvidence},
     input::{self, InputEvidence},
     text::{self, TextEvidence},
@@ -68,7 +67,6 @@ struct Protocol {
     pending: Option<String>,
     shot_done: bool,
     input_ack: Option<String>,
-    google_capture_failed: bool,
     pin_before_start: bool,
     observe_before_start: bool,
     cpu_reply: Option<Value>,
@@ -76,13 +74,6 @@ struct Protocol {
 impl Protocol {
     fn message(&mut self, value: Value) -> io::Result<Option<Value>> {
         if value.get("error").is_some() {
-            if self.pending.as_deref().is_some_and(|id|id.starts_with("browser-google-shot-") && value["id"].as_str()==Some(id)) {
-                // No framebuffer may exist early in firmware startup. Preserve
-                // the raw error and retry the diagnostic capture later.
-                self.pending = None;
-                self.google_capture_failed = true;
-                return Ok(None);
-            }
             return Err(io::Error::other(format!("QMP error: {value}")));
         }
         if let Some(event) = value.get("event").and_then(Value::as_str) {
@@ -118,7 +109,7 @@ impl Protocol {
             let id = self.pending.take().unwrap();
             if id == "display-quit" {
                 self.evidence.quit_acknowledged = true;
-            } else if id.starts_with("input-") || id.starts_with("text-") || id.starts_with("browser-") {
+            } else if id.starts_with("input-") || id.starts_with("text-") {
                 self.input_ack = Some(id);
             } else {
                 self.shot_done = true;
@@ -219,7 +210,7 @@ pub fn run_qmp(
     timeout: Duration,
     log_path: &Path,
 ) -> io::Result<(Completion, Lifecycle)> {
-    run_inner(cmd, timeout, log_path, None, None, None, false, false, None, false)
+    run_inner(cmd, timeout, log_path, None, None, None, false)
         .map(|(completion, lifecycle, _, _, _)| (completion, lifecycle))
 }
 
@@ -236,9 +227,6 @@ pub fn run_display_qmp(
         log_path,
         Some((serial, screenshot)),
         None,
-        None,
-        false,
-        false,
         None,
         false,
     )
@@ -269,9 +257,6 @@ pub fn run_input_qmp(
         Some(baseline),
         None,
         false,
-        false,
-        None,
-        false,
     )
     .map(|(completion, lifecycle, display, input, _)| (completion, lifecycle, display, input))
 }
@@ -282,7 +267,7 @@ pub fn run_worker_network_qmp(cmd: &mut Command, timeout: Duration, log_path: &P
     -> io::Result<(Completion, Lifecycle, DisplayEvidence, InputEvidence)> {
     if baseline == screenshot { return Err(io::Error::other("distinct input captures required")); }
     run_inner(cmd, timeout, log_path, Some((serial, screenshot)), Some(baseline),
-        None, false, false, None, true)
+        None, true)
         .map(|(c,l,d,i,_)| (c,l,d,i))
 }
 
@@ -314,58 +299,8 @@ pub fn run_text_qmp(
         Some(baseline),
         Some(preedit),
         false,
-        false,
-        None,
-        false,
     )
     .map(|(completion, lifecycle, display, _, text)| (completion, lifecycle, display, text))
-}
-
-/// Actual native browser scenario, using the same sole QMP reader and teardown.
-pub fn run_browser_qmp(arch:Arch, cmd:&mut Command, timeout:Duration,
-    log_path:&Path, serial:&Path, baseline:&Path, preedit:&Path, screenshot:&Path)
-    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    if baseline==preedit || baseline==screenshot || preedit==screenshot {
-        return Err(io::Error::other("browser requires distinct capture paths"));
-    }
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),Some(baseline),Some(preedit),true,arch==Arch::Aarch64, None, false)
-        .map(|(c,l,d,_,t)|(c,l,d,t))
-}
-/// External Google navigation diagnostic: periodic real scanout, never acceptance.
-pub fn run_browser_google_qmp(cmd:&mut Command, timeout:Duration,
-    log_path:&Path, serial:&Path, screenshot:&Path)
-    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false, Some(Diagnostic::Google), false)
-        .map(|(c,l,d,_,t)|(c,l,d,t))
-}
-/// Speedometer uses the same owned diagnostic capture/teardown, with strict
-/// native result retention before the final scanout and QMP quit. Never acceptance.
-pub fn run_browser_speedometer_qmp(cmd:&mut Command, timeout:Duration,
-    log_path:&Path, serial:&Path, screenshot:&Path)
-    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::Speedometer), false)
-        .map(|(c,l,d,_,t)|(c,l,d,t))
-}
-pub fn run_browser_audio_qmp(cmd:&mut Command,timeout:Duration,log_path:&Path,serial:&Path,screenshot:&Path)
-    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::Audio),false)
-        .map(|(c,l,d,_,t)|(c,l,d,t))
-}
-/// Physical control/capture lane for the explicit combined profile. Startup and
-/// snapshots alone grant no media acceptance; the case owns its separate oracle.
-pub fn run_browser_desktop_media_qmp(cmd:&mut Command,timeout:Duration,log_path:&Path,serial:&Path,screenshot:&Path)
-    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::DesktopMedia),false)
-        .map(|(c,l,d,_,t)|(c,l,d,t))
-}
-fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
-    let log=fs::File::create(log_path.with_file_name(format!("browser-{phase}-check.txt")))?;
-    let source=format!("ns={{'__name__':'ppm_parser'}}\nexec({},ns)\nparse=ns['parse']\npixel=ns['pixel']\n{}",
-        serde_json::to_string(include_str!("../../scripts/test-display.py"))?,
-        include_str!("../../scripts/test-browser.py"));
-    let completion=crate::run_bounded(Command::new("python3").args(["-c",&source])
-        .arg(path).arg(phase).stdout(log.try_clone()?).stderr(log),timeout)?;
-    Ok(!completion.timed_out && completion.status.success())
 }
 
 fn check_text(path: &Path, phase: &str, log_path: &Path, timeout: Duration) -> io::Result<bool> {
@@ -406,8 +341,6 @@ fn check_input(path: &Path, phase: &str, log_path: &Path, timeout: Duration) -> 
     Ok(!completion.timed_out && completion.status.success())
 }
 
-#[derive(Clone,Copy,PartialEq,Eq)]
-enum Diagnostic {Google,Speedometer,Audio,DesktopMedia}
 fn run_inner(
     cmd: &mut Command,
     timeout: Duration,
@@ -415,9 +348,6 @@ fn run_inner(
     display_paths: Option<(&Path, &Path)>,
     baseline: Option<&Path>,
     preedit: Option<&Path>,
-    browser_mode: bool,
-    startup_only: bool,
-    google_diagnostic: Option<Diagnostic>,
     worker_network: bool,
 ) -> io::Result<(
     Completion,
@@ -427,20 +357,6 @@ fn run_inner(
     TextEvidence,
 )> {
     crate::require_smp_command(cmd)?;
-    let desktop_media_diagnostic=google_diagnostic==Some(Diagnostic::DesktopMedia);
-    let speedometer_diagnostic = google_diagnostic == Some(Diagnostic::Speedometer);
-    let audio_diagnostic = google_diagnostic == Some(Diagnostic::Audio);
-    let audio_lifecycle=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
-    let audio_teardown=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_TEARDOWN").as_deref()==Ok("1");
-    let audio_controls=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_CONTROL_TEST").as_deref()==Ok("1");
-    if u8::from(audio_teardown)+u8::from(audio_lifecycle)+u8::from(audio_controls)>1 {return Err(io::Error::other("choose one audio interaction plan"));}
-    let mut audio_phase=0u8;
-    let mut audio_action_due=None::<Instant>;
-    let mut audio_page_ready = false;
-    let mut audio_final_capture=None::<u64>;
-    let mut audio_final_checked=false;
-    let google_diagnostic = google_diagnostic.is_some();
-    let mut speedometer_result_captured = false;
     // Keep Unix socket paths below sockaddr_un's limit, regardless of checkout path.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -461,7 +377,6 @@ fn run_inner(
     cmd.args(["-S", "-qmp"])
         .arg(format!("unix:{},server=off", socket.display()));
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
-        if !google_diagnostic { return Err(io::Error::other("input latency trace requires diagnostic browser")); }
         cmd.args(["-trace", "enable=virtio_gpu_cmd_res_flush", "-trace", "enable=qmp_enter_input_send_event",
             "-msg", "timestamp=on", "-D"])
             .arg(log_path.with_file_name("input-latency.trace"));
@@ -475,24 +390,6 @@ fn run_inner(
         &log_path.with_file_name("serial.log"), &log_path.with_file_name("serial-events.jsonl"))?;
     let mut child = cmd.spawn()?;
     let started = Instant::now();
-    let control = log_path.with_file_name(if desktop_media_diagnostic {"desktop-media-input.jsonl"}else{"google-input.jsonl"});
-    if google_diagnostic {fs::write(&control, "")?;}
-    let mut latency_capture_sent = 0u64;
-    let mut latency_capture_begin = None;
-    let trace_lines = || -> io::Result<usize> {
-        Ok(fs::read(log_path.with_file_name("input-latency.trace"))?.iter().filter(|b| **b == b'\n').count())
-    };
-    let page_load = std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1");
-    let page_clock_origin = if page_load { Some(crate::host_clock::monotonic_ns()?) } else { None };
-    let page_elapsed = || -> io::Result<u64> {
-        crate::host_clock::monotonic_ns()?.checked_sub(page_clock_origin.ok_or_else(||io::Error::other("missing page clock"))?)
-            .ok_or_else(||io::Error::other("page monotonic clock regressed"))
-    };
-    if page_load && !google_diagnostic { return Err(io::Error::other("page-load capture requires diagnostic browser")); }
-    let capture_interval = if page_load { Duration::from_millis(10) } else if audio_diagnostic {Duration::from_millis(100)} else if desktop_media_diagnostic {Duration::from_secs(1)} else { Duration::from_secs(5) };
-    let mut page_capture_begin = None;
-    let mut page_navigation_action = None;
-    let mut control_sent = 0usize;
     let mut stream = None;
     let mut protocol = Protocol {
         display: display_paths.is_some(),
@@ -502,10 +399,6 @@ fn run_inner(
     };
     let mut input_evidence = InputEvidence::default();
     let mut text_evidence = TextEvidence::default();
-    let https_directory = log_path.with_file_name("https");
-    let require_websocket = https_directory.join("websocket-required").is_file();
-    let websocket_ready = || !require_websocket || https_directory.join("websocket-complete").is_file();
-    let mut browser_sequence=browser::Sequence::default();
     let mut input_sent = 0u8;
     let mut worker_released = false;
     let mut worker_request_seen = false;
@@ -515,13 +408,10 @@ fn run_inner(
         Some(nonce)
     } else { None };
     let mut shots = 0u64;
-    let mut next_shot = Instant::now() + if audio_lifecycle || audio_teardown || audio_controls {Duration::from_secs(5)} else if google_diagnostic {capture_interval} else {Duration::ZERO};
-    let mut google_stopping = false;
-    let mut google_acknowledged = false;
+    let mut next_shot = Instant::now();
     let result = (|| {
         loop {
             serial_events.pump()?;
-            let mut page_capture_end = None;
             if stream.is_none() {
                 match listener.accept() {
                     Ok((connection, _)) => {
@@ -534,10 +424,6 @@ fn run_inner(
             }
             if let Some(connection) = &mut stream {
                 protocol.pump(connection, &mut log)?;
-                if page_load && protocol.input_ack.as_deref().is_some_and(|id| id.starts_with("browser-google-shot-")) {
-                    // Timestamp receipt before copying pixels or reading serial.
-                    page_capture_end = Some(page_elapsed()?);
-                }
                 if matches!(protocol.stage,5|6) && observe_cpu {
                     let reply=protocol.cpu_reply.as_ref().ok_or_else(||io::Error::other("missing owned CPU observation"))?;
                     fs::write(log_path.with_file_name("cpu-observation.json"),serde_json::to_vec_pretty(&json!({
@@ -603,260 +489,7 @@ fn run_inner(
                     && protocol.pending.is_none()
                     && !protocol.evidence.quit_requested
                 {
-                    if google_diagnostic {
-                        // Capture independently of the fixture-specific ready parser.
-                        // No HTTP response or screenshot can grant acceptance here.
-                        let serial = fs::read_to_string(serial_path)?;
-                        let fatal = browser::google_fatal(&serial);
-                        if speedometer_diagnostic && !speedometer_result_captured {
-                            if let Some(result) = browser::capture_speedometer20_result(&serial).map_err(io::Error::other)? {
-                                fs::write(log_path.with_file_name("speedometer-result.json"), result.as_bytes())?;
-                                speedometer_result_captured = true;
-                            }
-                        }
-                        let audio_ends=serial.matches("AUDIO-CONSUMER end frames=").count();
-                        let audio_begins=serial.matches("AUDIO-CONSUMER begin worker=").count();
-                        let audio_target_reached=audio_ends>=if audio_lifecycle {3}else if audio_teardown || audio_controls {2}else{1};
-                        let stop_requested = fatal || speedometer_result_captured || log_path.with_file_name("https").join("ext4-profile-result.json").exists() || (desktop_media_diagnostic && log_path.with_file_name("desktop-media-stop").exists()) || (audio_diagnostic && ((audio_target_reached && audio_final_checked) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
-                            || (input_latency && log_path.with_file_name("input-latency-stop").exists());
-                        let capture_requested = if input_latency {
-                            match fs::read_to_string(log_path.with_file_name("input-latency-capture-request")) {
-                                Ok(value) => value.trim().parse::<u64>().map_err(io::Error::other)?,
-                                Err(e) if e.kind()==io::ErrorKind::NotFound => 0,
-                                Err(e) => return Err(e),
-                            }
-                        } else {0};
-                        if let Some(id) = protocol.input_ack.take() {
-                            if id.starts_with("browser-google-input-") {
-                                // Actual input ACK is retained in qmp.jsonl; never acceptance.
-                            } else {
-                                let index = id.strip_prefix("browser-google-shot-")
-                                    .and_then(|n| n.parse::<u64>().ok())
-                                    .ok_or_else(||io::Error::other("unexpected Google capture ACK"))?;
-                                let path = log_path.with_file_name(format!("browser-google-{index:03}.ppm"));
-                                if input_latency {
-                                    let end = trace_lines()?;
-                                    let (request,begin)=latency_capture_begin.take().ok_or_else(||io::Error::other("missing latency capture start"))?;
-                                    let record=json!({"request":request,"capture_trace_begin":begin,"capture_trace_end":end,"capture":path.file_name().unwrap().to_string_lossy()});
-                                    let mut captures=fs::OpenOptions::new().create(true).append(true).open(log_path.with_file_name("input-latency-captures.jsonl"))?;
-                                    writeln!(captures,"{record}")?;
-                                }
-                                fs::copy(&path,screenshot)?;
-                                let profile_directory=log_path.with_file_name("https");
-                                if profile_directory.join("ext4-profile-result.json").exists(){
-                                    let output=Command::new("python3").args(["-c",include_str!("../ext4_profile.py")])
-                                        .arg(log_path.parent().ok_or_else(||io::Error::other("profile log directory"))?)
-                                        .arg(fs::read_to_string(profile_directory.join("https-nonce"))?.trim())
-                                        .arg(fs::read_to_string(profile_directory.join("ext4-profile-phase"))?.trim()).output()?;
-                                    fs::write(log_path.with_file_name("ext4-profile-pixels.log"),[output.stdout,output.stderr].concat())?;
-                                    if !output.status.success(){return Err(io::Error::other("profile result/pixels rejected"))}
-                                    protocol.evidence.screenshot_checked=true;
-                                }
-                                if audio_diagnostic {
-                                    let pixels=fs::read(&path)?;
-                                    let header=b"P6\n1024 768\n255\n";
-                                    let offset=header.len()+(400*1024+40)*3;
-                                    audio_page_ready=pixels.starts_with(header) && pixels.get(offset..offset+3)==Some(&[24,35,45][..]);
-                                    if audio_final_capture==Some(index) {
-                                        audio_final_checked=browser::audio_ended_raster(&pixels);
-                                        if audio_final_checked {
-                                            fs::write(log_path.with_file_name("audio-ended-capture.txt"),format!("browser-google-{index:03}.ppm\n"))?;
-                                        } else {google_stopping=false;}
-                                    }
-                                }
-                                if page_load {
-                                    let stamp = |prefix: &str| serial.lines().rev().find_map(|line| {
-                                        line.strip_prefix(prefix)?.split_whitespace().next()?.parse::<u64>().ok()
-                                    });
-                                    let entry = stamp("AluminOS: browser-native page-load-navigation ns=");
-                                    let paint = stamp("AluminOS: browser-native page-load-paint ns=");
-                                    let record = json!({"index":index,"capture_elapsed_ns":page_capture_end.ok_or_else(||io::Error::other("missing capture receipt timestamp"))?,
-                                        "observer":"qmp-readable-v1",
-                                        "clock":"CLOCK_MONOTONIC", "clock_origin_ns":page_clock_origin,
-                                        "capture_begin_elapsed_ns":page_capture_begin.take().ok_or_else(||io::Error::other("missing page capture start"))?,
-                                        "navigation_action_elapsed_ns":page_navigation_action,
-                                        "navigation_ns":entry,"paint_ns":paint,"file":path});
-                                    let mut samples = fs::OpenOptions::new().create(true).append(true).open(log_path.with_file_name("page-load-samples.jsonl"))?;
-                                    writeln!(samples,"{record}")?;
-                                }
-                                google_acknowledged = true;
-                                next_shot = Instant::now() + capture_interval;
-                            }
-                        }
-                        if audio_diagnostic && audio_page_ready && google_acknowledged && !stop_requested {
-                            let ready=match audio_phase {
-                                0=>true,
-                                1 if audio_controls && audio_begins>=1 => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(180));Instant::now()>=*due
-                                },
-                                2 if audio_controls && serial.contains("AUDIO-CONTROL discard-resolved") => true,
-                                3 if audio_controls && serial.contains("AUDIO-CONTROL discard-resolved") => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(100));Instant::now()>=*due
-                                },
-                                4 if audio_controls && serial.contains("AUDIO-CONTROL released") => true,
-                                5 if audio_controls && serial.contains("AUDIO-CONSUMER close worker=") => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
-                                },
-                                1 if audio_teardown && audio_begins>=1 => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(250));Instant::now()>=*due
-                                },
-                                2 if audio_teardown && serial.contains("AUDIO-CONSUMER close worker=") => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
-                                },
-                                1 if audio_lifecycle && audio_ends>=1 => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
-                                },
-                                2 if audio_lifecycle && audio_begins>=2 => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(250));Instant::now()>=*due
-                                },
-                                3 if audio_lifecycle && audio_ends>=2 => {
-                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
-                                },
-                                _=>false,
-                            };
-                            if ready {
-                                let x=if (audio_teardown && audio_phase==1) || (audio_controls && audio_phase==4) {25600}
-                                    else if (audio_lifecycle && audio_phase==2) || (audio_controls && audio_phase==2) {16000}else{6400};
-                                let events=if audio_controls && matches!(audio_phase,1|3) {
-                                    let key=if audio_phase==1 {"d"}else{"f"};
-                                    json!([
-                                        {"type":"key","data":{"down":true,"key":{"type":"qcode","data":key}}},
-                                        {"type":"key","data":{"down":false,"key":{"type":"qcode","data":key}}}
-                                    ])
-                                } else {json!([
-                                    {"type":"abs","data":{"axis":"x","value":x}},
-                                    {"type":"abs","data":{"axis":"y","value":8106}},
-                                    {"type":"btn","data":{"down":true,"button":"left"}},
-                                    {"type":"btn","data":{"down":false,"button":"left"}}
-                                ])};
-                                let id=format!("browser-google-input-audio-action-{}",audio_phase);
-                                audio_phase+=1;audio_action_due=None;
-                                protocol.evidence.screenshot_checked=true;
-                                protocol.pending=Some(id.clone());
-                                Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","id":id,"arguments":{"events":events}}))?;
-                                continue;
-                            }
-                        }
-                        let failed = std::mem::take(&mut protocol.google_capture_failed);
-                        if failed {
-                            next_shot = Instant::now() + capture_interval;
-                            if audio_diagnostic && !fatal && !serial.contains("Audio output is not available for this platform") {audio_final_checked=false;google_stopping=false;}
-                        }
-                        if google_stopping && (google_acknowledged || failed) {
-                            protocol.evidence.quit_requested = true;
-                            protocol.pending = Some("display-quit".into());
-                            Protocol::send(connection,&mut log,&json!({"execute":"quit","id":"display-quit"}))?;
-                        } else if stop_requested || (!input_latency && Instant::now() >= next_shot) || capture_requested > latency_capture_sent {
-                            let path = log_path.with_file_name(format!("browser-google-{shots:03}.ppm"));
-                            let id = format!("browser-google-shot-{shots}");
-                            if audio_diagnostic && audio_target_reached {audio_final_capture=Some(shots);}
-                            shots += 1;
-                            google_stopping = stop_requested;
-                            google_acknowledged = false;
-                            protocol.pending = Some(id.clone());
-                            if page_load { page_capture_begin = Some(page_elapsed()?); }
-                            if input_latency {
-                                latency_capture_sent = capture_requested;
-                                latency_capture_begin = Some((capture_requested,trace_lines()?));
-                            }
-                            Protocol::send(connection,&mut log,&json!({"execute":"screendump","arguments":{"filename":path},"id":id}))?;
-                        } else if !fatal {
-                            // Host experiment control: newline-committed QMP input event arrays.
-                            // Only physical input is admitted; commands cannot access guest state.
-                            let controls = fs::read_to_string(&control)?;
-                            if let Some(line) = controls.split_inclusive('\n').filter(|s|s.ends_with('\n')).nth(control_sent) {
-                                let events: Value = serde_json::from_str(line).map_err(io::Error::other)?;
-                                if !events.as_array().is_some_and(|a| !a.is_empty() && a.len() <= 64) {
-                                    return Err(io::Error::other("expected bounded QMP input event array"));
-                                }
-                                let id = format!("browser-google-input-{control_sent}");
-                                control_sent += 1;
-                                protocol.pending = Some(id.clone());
-                                if page_load && events.as_array().unwrap().iter().any(|event|
-                                    event["type"] == "key" && event["data"]["down"] == true
-                                    && event["data"]["key"]["data"] == "ret") {
-                                    if page_navigation_action.is_some() { return Err(io::Error::other("multiple measured navigation actions")); }
-                                    page_navigation_action = Some(page_elapsed()?);
-                                }
-                                Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","arguments":{"events":events},"id":id}))?;
-                            }
-                        }
-
-                    } else if browser_mode && startup_only {
-                        let serial = fs::read_to_string(serial_path)?;
-                        let ready = browser::ready(&serial).map_err(io::Error::other)?;
-                        if let Some(id) = protocol.input_ack.take() {
-                            if id != "browser-startup" { return Err(io::Error::other("unexpected startup capture ACK")); }
-                            let checked = check_browser(screenshot, "baseline", log_path, timeout.saturating_sub(started.elapsed()))?;
-                            protocol.evidence.screenshot_checked = checked;
-                            text_evidence.input.baseline_checked = checked;
-                            next_shot = Instant::now() + Duration::from_millis(250);
-                        }
-                        if ready && websocket_ready() && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
-                            && started.elapsed() < timeout && Instant::now() >= next_shot {
-                            let command = if protocol.evidence.screenshot_checked {
-                                protocol.evidence.quit_requested = true;
-                                protocol.pending = Some("display-quit".into());
-                                json!({"execute":"quit", "id":"display-quit"})
-                            } else {
-                                match fs::remove_file(screenshot) { Ok(()) => (), Err(e) if e.kind()==io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
-                                protocol.pending = Some("browser-startup".into());
-                                json!({"execute":"screendump", "arguments":{"filename":screenshot}, "id":"browser-startup"})
-                            };
-                            Protocol::send(connection, &mut log, &command)?;
-                        }
-                    } else if browser_mode {
-                        let baseline=baseline.expect("browser baseline");
-                        let preedit=preedit.expect("browser preedit");
-                        let serial=fs::read_to_string(serial_path)?;
-                        let ready=browser::ready(&serial).map_err(io::Error::other)?;
-                        if let Some(id)=protocol.input_ack.take() {
-                            let checked=match id.as_str() {
-                                "browser-baseline"=>check_browser(baseline,"baseline",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-pinyin"=>check_browser(&log_path.with_file_name("browser-pinyin.ppm"),"pinyin",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-preedit"=>check_browser(preedit,"preedit",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-source-focus"=>check_browser(&log_path.with_file_name("browser-source-focus.ppm"),"source-focus",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-focus"=>check_browser(&log_path.with_file_name("browser-focus.ppm"),"focus",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-resized"=>check_browser(&log_path.with_file_name("browser-resized.ppm"),"resized",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-edited"=>check_browser(&log_path.with_file_name("browser-edited.ppm"),"edited",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-chrome"=>check_browser(&log_path.with_file_name("browser-chrome.ppm"),"chrome",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                "browser-final"=>check_browser(screenshot,"final",log_path,timeout.saturating_sub(started.elapsed()))?,
-                                _=>false,
-                            };
-                            browser_sequence.acknowledge(&id,checked).map_err(io::Error::other)?;
-                            text_evidence=browser_sequence.evidence;
-                            protocol.evidence.screenshot_checked=text_evidence.input.final_checked;
-                            // Ordered ACKs remain mandatory; semantic capture barriers govern
-                            // delivery progress. Do not idle 250 ms after every physical edge.
-                            next_shot=Instant::now()+Duration::from_millis(if id.starts_with("browser-action-"){50}else{250});
-                        }
-                        if ready && websocket_ready() && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
-                            && browser::advance(&serial,browser_sequence.evidence.input.commands_acknowledged)
-                            && (!browser_sequence.evidence.input.final_checked || browser::navigated(&serial))
-                            && started.elapsed()<timeout && Instant::now()>=next_shot {
-                            let action=browser_sequence.next().map_err(io::Error::other)?;
-                            let command=match action {
-                                BrowserAction::Input(index)=>browser::command(index).expect("bounded browser action"),
-                                BrowserAction::Capture(phase)=>{
-                                    let focus=log_path.with_file_name("browser-focus.ppm");
-                                    let source_focus=log_path.with_file_name("browser-source-focus.ppm");
-                                    let resized=log_path.with_file_name("browser-resized.ppm");
-                                    let pinyin=log_path.with_file_name("browser-pinyin.ppm");
-                                    let edited=log_path.with_file_name("browser-edited.ppm");
-                                    let chrome=log_path.with_file_name("browser-chrome.ppm");
-                                    let path=match phase {"edited"=>edited.as_path(),"chrome"=>chrome.as_path(),"baseline"=>baseline,"preedit"=>preedit,"focus"=>focus.as_path(),"source-focus"=>source_focus.as_path(),"resized"=>resized.as_path(),"pinyin"=>pinyin.as_path(),_=>screenshot};
-                                    match fs::remove_file(path) {Ok(())=>(),Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(e)=>return Err(e)}
-                                    json!({"execute":"screendump","arguments":{"filename":path},"id":action.id()})
-                                },
-                                BrowserAction::Quit=>{
-                                    protocol.evidence.quit_requested=true;
-                                    json!({"execute":"quit","id":action.id()})
-                                },
-                            };
-                            protocol.pending=Some(action.id());
-                            Protocol::send(connection,&mut log,&command)?;
-                        }
-                    } else if let Some(preedit) = preedit {
+                    if let Some(preedit) = preedit {
                         let baseline = baseline.expect("text baseline");
                         let pinyin = log_path.with_file_name("text-pinyin.ppm");
                         let serial = fs::read_to_string(serial_path)?;
@@ -1338,7 +971,6 @@ mod tests {
         assert!(!p.lifecycle.rejected_event && !p.evidence.screenshot_checked);
         let serial="AluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n";
         assert!(display::classify_display(Some(0),serial,false,&p.lifecycle,&p.evidence).is_err());
-        assert!(browser::classify_speedometer_diagnostic("").unwrap_err().starts_with("unverified:"));
         drop(log);
         assert_eq!(fs::read(&path).unwrap(),tail.as_bytes(),"fixture tail bytes unchanged by replay");
         fs::remove_file(path).unwrap();

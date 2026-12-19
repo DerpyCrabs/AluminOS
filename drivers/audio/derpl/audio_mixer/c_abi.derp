@@ -1,0 +1,163 @@
+import bus.{ INVALID, configure, bus_stats, open_channel, AmBusStats, begin, stop, clock, AmClock, set_channel_level,
+    AmPcm, AmFrame, AmWriteResult, AmStageResult, write_frames, stage_period, commit_period, finish, output_frame };
+import volume.{ AmVolume, setting, reset, set_level, set_muted, adjust };
+
+@export("C")
+@max_stack(4096)
+pub fn am_volume() -> AmVolume { return setting(); }
+
+@export("C")
+@max_stack(4096)
+pub fn am_volume_reset() { reset(); }
+
+@export("C")
+@max_stack(4096)
+pub fn am_volume_set_level(level: u8) -> bool { return set_level(level); }
+
+@export("C")
+@max_stack(4096)
+pub fn am_volume_set_muted(muted: bool) -> bool { return set_muted(muted); }
+
+// 0 raises, 1 lowers, 2 toggles mute.
+@export("C")
+@max_stack(4096)
+pub fn am_volume_adjust(action: u8) -> bool { return adjust(action); }
+
+@export("C")
+@max_stack(4096)
+pub fn am_volume_percent() -> u8 { return setting().percent; }
+
+@export("C")
+@max_stack(4096)
+pub fn am_volume_generation() -> u32 { return setting().generation; }
+
+@export("C")
+@max_stack(4096)
+pub fn am_worker_home(mask: u64) -> i32
+ensures(result >= -1i32 && result < 64i32)
+ensures((result == -1i32) == (mask == 0u64)) {
+    if mask == 0u64 { return -1i32; }
+    for i in 0u32..64u32 {
+        if (mask >> (63u32 - i)) != 0u64 { return 63i32 - (i as i32); }
+    }
+    return 0i32;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_configure(bus: usize, channels: usize, capacity: usize, frames: usize) -> u32 can(LockLevel <= 2) {
+    return configure(bus, channels, capacity, frames);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_bus_stats(bus: usize) -> AmBusStats can(LockLevel <= 2) {
+    return bus_stats(bus);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_open_channel(bus: usize, owner: u64) -> u64 can(LockLevel <= 2) {
+    return open_channel(bus, owner);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_begin(bus: usize, owner: u64, token: u64) -> u32 can(LockLevel <= 2) {
+    return begin(bus, owner, token);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_clock(bus: usize, owner: u64, token: u64) -> AmClock can(LockLevel <= 2) {
+    return clock(bus, owner, token);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_set_channel_level(bus: usize, owner: u64, token: u64, gain: u8, muted: bool) -> u32 can(LockLevel <= 2) {
+    if gain > 100u8 { return INVALID; }
+    return set_channel_level(bus, owner, token, Some(gain), Some(muted));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_set_channel_gain(bus: usize, owner: u64, token: u64, gain: u8) -> u32 can(LockLevel <= 2) {
+    if gain > 100u8 { return INVALID; }
+    return set_channel_level(bus, owner, token, Some(gain), None);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_set_channel_mute(bus: usize, owner: u64, token: u64, muted: bool) -> u32 can(LockLevel <= 2) {
+    return set_channel_level(bus, owner, token, None, Some(muted));
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_playing(bus: usize) -> bool can(LockLevel <= 2) {
+    return bus_stats(bus).playing;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_writable_frames(bus: usize, owner: u64, token: u64) -> usize can(LockLevel <= 2) {
+    return clock(bus, owner, token).writable_frames;
+}
+
+// The caller retains the suffix after the accepted prefix.
+@export("C")
+@max_stack(4096)
+pub fn am_write_frames(bus: usize, owner: u64, token: u64, inout pcm: AmPcm, count: usize) -> AmWriteResult can(LockLevel <= 2) {
+    return write_frames(bus, owner, token, pcm, count, false);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_write_period(bus: usize, owner: u64, token: u64, inout pcm: AmPcm, count: usize) -> u32 can(LockLevel <= 2) {
+    return write_frames(bus, owner, token, pcm, count, true).status;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_end(bus: usize, owner: u64, token: u64) -> u32 can(LockLevel <= 2) {
+    return stop(bus, owner, token, false);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_close_channel(bus: usize, owner: u64, token: u64) -> u32 can(LockLevel <= 2) {
+    return stop(bus, owner, token, true);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_output_frame(left: i32, right: i32, master: u8) -> AmFrame {
+    return output_frame(left, right, master);
+}
+
+// Serialize device submission per bus. Retry Busy with the same stage.
+@export("C")
+@max_stack(4096)
+pub fn am_stage_period(bus: usize, master: u8, inout pcm: AmPcm) -> AmStageResult can(LockLevel <= 2) {
+    return stage_period(bus, master, inout pcm);
+}
+
+// Commit after DMA acceptance. Complete on the hardware clock.
+@export("C")
+@max_stack(4096)
+pub fn am_commit_period(bus: usize, receipt: u64) -> u32 can(LockLevel <= 2) {
+    return commit_period(bus, receipt);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_complete_period(bus: usize, receipt: u64) -> u32 can(LockLevel <= 2) {
+    return finish(bus, receipt, true);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn am_discard_period(bus: usize, receipt: u64) -> u32 can(LockLevel <= 2) {
+    return finish(bus, receipt, false);
+}

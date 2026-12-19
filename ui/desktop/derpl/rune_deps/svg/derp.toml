@@ -1,0 +1,5 @@
+[package]
+name = "svg"
+version = "0.1.0"
+entry = "svg.derp"
+test = "svg_tests.derp"

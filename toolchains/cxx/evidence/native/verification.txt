@@ -1,1 +1,0 @@
-Spark 2: shell and Python syntax checks passed; ABI probe lives under toolchains/cxx/probe.

@@ -13,27 +13,15 @@ from target import architecture
 
 
 def prepare(here, sdk, run):
-    entries = {}
-    for name in ('browser-artifacts.lock', 'web-cpu-artifacts.lock', 'current/dependencies.lock'):
-        for line in (here / name).read_text().splitlines():
-            if line and not line.startswith('#'):
-                digest, archive, url = line.split()
-                key = archive.split('-')[0].split('.')[0]
-                key = {'fast_float': 'fastfloat'}.get(key, key)
-                entries[key] = (digest, archive, url)
-    for line in (here / 'artifacts.lock').read_text().splitlines():
+    entries = []
+    for line in (here/'current/sdk.lock').read_text().splitlines():
+        digest, name, url = line.split()
+        entries.append((name.split('-')[0].split('.')[0], digest, name, url))
+    for line in (here/'artifacts.lock').read_text().splitlines():
         fields = line.split()
         if len(fields) == 4 and fields[2].startswith('meson-'):
-            entries['meson'] = (fields[0], fields[2], fields[3])
-    required = ('meson', 'icu', 'simdjson', 'libtommath', 'openssl', 'zlib', 'libxml2',
-                'sqlite', 'gn', 'freetype', 'fontconfig', 'expat', 'harfbuzz', 'brotli',
-                'woff2', 'jpeg', 'png', 'webp', 'avif', 'dav1d', 'highway', 'jxl',
-                'ffmpeg', 'libpsl', 'sdl', 'gperf', 'skcms')
-    for key in required:
-        if key in ('gn','skcms'):
-            prepare_git(here, sdk, key, run)
-            continue
-        digest, name, url = entries[key]
+            entries.append(('meson', fields[0], fields[2], fields[3]))
+    for key, digest, name, url in entries:
         archive = sdk / 'downloads' / name
         if not archive.exists():
             partial = archive.with_suffix('.partial')
@@ -60,24 +48,15 @@ def prepare(here, sdk, run):
                 with tarfile.open(archive) as tar:
                     tar.extractall(tmp, filter='data')
             children = list(tmp.iterdir())
-            root = tmp if key in ('gn', 'meson', 'skcms') else children[0]
+            root = tmp if key == 'meson' else children[0]
             shutil.copytree(root, dest, dirs_exist_ok=True)
         stamp.write_text(digest + '\n')
 
 
     prepare_host_tools(here, sdk, run)
     prepare_vulkan_headers(here, sdk, run)
-    # libjxl ships this pinned subproject as a gitlink rather than archive data.
-    skcms = sdk/'native-source/jxl/third_party/skcms'
-    if skcms.exists() and not skcms.is_symlink() and not any(skcms.iterdir()):
-        skcms.rmdir()
-    if not skcms.exists():
-        skcms.symlink_to(sdk/'native-source/skcms', target_is_directory=True)
     patches = here.parents[1]/'personality/libc/patches'
-    for name, patch_name in [('icu','icu-aluminos.patch'), ('zlib','zlib-aluminos.patch'),
-                             ('libtommath','libtommath-aluminos.patch'), ('openssl','openssl-aluminos.patch'),
-                             ('sdl','sdl-aluminos.patch'), ('ffmpeg','ffmpeg-aluminos.patch'),
-                             ('png','libpng-1.6.50-apng.patch')]:
+    for name, patch_name in [('zlib','zlib-aluminos.patch'), ('png','libpng-1.6.50-apng.patch')]:
         argv = ['patch','--batch','--force','--fuzz=0','-p1','-i',str(patches/patch_name)]
         source = sdk/'native-source'/name
         if subprocess.run(argv+['--reverse','--dry-run'],cwd=source,capture_output=True).returncode:
@@ -110,22 +89,6 @@ def prepare_vulkan_headers(here, sdk, run):
     stamp.write_text(pin['revision']+'\n')
 
 
-def prepare_git(here, sdk, name, run):
-    # Gitiles tar packaging is not byte-stable; pin its Git object instead.
-    rows = [line.split() for line in (here/'current/host-sources.lock').read_text().splitlines()]
-    revision, _, _, url = next(row for row in rows if len(row)==4 and row[1:3]==['git',name])
-    destination = sdk/'native-source'/name
-    destination.mkdir(parents=True, exist_ok=True)
-    if not (destination/'.git').is_dir():
-        if any(destination.iterdir()):
-            raise ValueError('Untracked dependency tree: '+str(destination))
-        run('git','-C',destination,'init','-q')
-    current = subprocess.run(['git','-C',str(destination),'rev-parse','HEAD'],capture_output=True,text=True)
-    if current.returncode or current.stdout.strip()!=revision:
-        run('git','-C',destination,'fetch','--depth=1',url,revision)
-        run('git','-C',destination,'checkout','--detach',revision)
-
-
 def prepare_host_tools(here, sdk, run):
     destination=sdk/'host/python'
     locks = (here/'current/host-sources.lock').read_text() + '\n' + (here/'artifacts.lock').read_text()
@@ -156,10 +119,4 @@ def prepare_host_tools(here, sdk, run):
 
 def build(here, sdk, run):
     prepare(here, sdk, run)
-    os.environ['ALUMINOS_FFMPEG_VULKAN_HEADERS'] = str(sdk/f'sysroots/{architecture()}/usr/include')
-    for stage, arch in [('gperf-host', 'host'), ('gn-host', 'host'), ('icu-host', 'host'), ('icu', architecture()),
-                        ('simple-deps', architecture()), ('openssl', architecture()),
-                        ('web-deps', architecture()), ('font-deps', architecture()),
-                        ('image-deps', architecture()), ('libpsl', architecture()),
-                        ('sdl', architecture()), ('ffmpeg', architecture())]:
-        run('bash', here / 'dependencies.sh', stage, arch)
+    run('bash', here / 'dependencies.sh', architecture())

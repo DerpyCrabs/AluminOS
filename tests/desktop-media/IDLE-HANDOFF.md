@@ -58,7 +58,7 @@ Relevant inspected sources:
 - [owner wait cap](../../kernel/src/browser_owner.rs),
   [libc sleep](../../personality/libc/runtime/src/browser.rs),
   [native compare_park](../../kernel/src/personality_backend.rs),
-  [unchanged PCM worker](../../personality/browser-audio/PlaybackStream.cpp).
+  [PCM worker](../../toolchains/cxx/current/services/NativePlaybackStream.cpp).
 
 The audio worker's existing1ms sleep reaches `compare_park` and this same
 scheduler as a finite native-thread deadline. The owner retains its10ms

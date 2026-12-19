@@ -1,0 +1,295 @@
+import std.core.storage.{ replace };
+import common.{ WrcResult, ok, pair, fail, bytes, copy_out, compare };
+import std.alloc.vec.{ LinearVec, Vec };
+
+// Tags 1..12 follow the process object namespace. Tag 13 identifies a timer
+// event alias. The scheduler and access checks stay with the wait engine.
+@repr(C)
+pub struct WrcHandle {
+    pub pid: u32 = 0, pub handle: u64 = 0, pub owner: u32 = 0, pub kind: u32 = 0,
+    pub key: u64 = 0, pub access: u32 = 0, pub flags: u32 = 0,
+    pub signaled: bool = false, pub code: u32 = 259
+}
+
+pub linear struct Routes { aliases: Vec[WrcHandle] }
+impl Routes {
+    pub fn new() -> Routes { return Routes { aliases: Vec::[WrcHandle].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Routes { aliases } = move self;
+        (move aliases).dispose();
+    }
+    fn index(self, pid: u32, h: u64) -> Option[usize] {
+        for i in 0usize..self.aliases.len() {
+            let a = self.aliases.as_slice()[i];
+            if a.pid == pid && a.handle == h { return Some(i); }
+        }
+        return None;
+    }
+    pub fn has_owner(self, pid: u32) -> bool {
+        for i in 0usize..self.aliases.len() {
+            if self.aliases.as_slice()[i].owner == pid { return true; }
+        }
+        return false;
+    }
+    pub fn handle_info(self, pid: u32, h: u64) -> WrcHandle {
+        let i = self.index(pid, h) ?? return WrcHandle { ..default };
+        return self.aliases.as_slice()[i];
+    }
+    pub fn handle_bind(inout self, pid: u32, h: u64, owner: u32, kind: u32, key: u64, access: u32, flags: u32) -> WrcResult can(Alloc) {
+        if pid == 0 || h == 0 || h >= u64.MAX - 1 || kind == 0 || flags & ~3u32 != 0 { return fail(87); }
+        if self.index(pid, h) != None { return fail(183); }
+        var a = WrcHandle { pid: pid, handle: h, owner: owner, kind: kind, key: key, access: access, flags: flags, ..default };
+        if kind == 4 || kind == 5 {
+            for i in 0usize..self.aliases.len() {
+                let prior = self.aliases.as_slice()[i];
+                if prior.owner == owner && prior.kind == kind && prior.key == key { a.signaled = prior.signaled; a.code = prior.code; break; }
+            }
+        }
+        try self.aliases.push(a) else |e| return fail(8);
+        return ok(h);
+    }
+    pub fn handle_duplicate(inout self, pid: u32, h: u64, dst: u32, alias: u64, access: u32, inherit: bool, close: bool) -> WrcResult can(Alloc) {
+        let src = self.handle_info(pid, h);
+        if src.kind == 0 { return fail(6); }
+        if (access & ~src.access) != 0 || (close && src.flags & 2 != 0) { return fail(5); }
+        let r = self.handle_bind(dst, alias, src.owner, src.kind, src.key, access, if inherit { 1u32 } else { 0u32 });
+        if close && r.error == 0 { let _ = self.handle_close(pid, h, false); }
+        return r;
+    }
+    pub fn handle_flags(inout self, pid: u32, h: u64, mask: u32, flags: u32) -> bool {
+        let i = self.index(pid, h) ?? return false;
+        if mask & ~3u32 != 0 { return false; }
+        let a = inout self.aliases.as_mut_slice()[i];
+        a.flags = (a.flags & ~mask) | (flags & mask);
+        return true;
+    }
+    pub fn handle_signal(inout self, owner: u32, kind: u32, key: u64, code: u32) -> u64 {
+        if kind != 4 && kind != 5 { return 0; }
+        var n = 0u64;
+        for i in 0usize..self.aliases.len() {
+            let a = inout self.aliases.as_mut_slice()[i];
+            if a.owner == owner && a.kind == kind && a.key == key && !a.signaled { a.signaled = true; a.code = code; n += 1; }
+        }
+        return n;
+    }
+    pub fn handle_wait(self, pid: u32, h: u64) -> WrcResult {
+        let a = self.handle_info(pid, h);
+        if a.kind != 4 && a.kind != 5 { return fail(6); }
+        if a.access & 0x100000 == 0 { return fail(5); }
+        return pair(if a.signaled { 0u64 } else { 258u64 }, a.code as u64);
+    }
+    pub fn timer_target(self, owner: u32, event: u64) -> WrcHandle {
+        for i in 0usize..self.aliases.len() {
+            let a = self.aliases.as_slice()[i];
+            if a.owner == owner && a.kind == 13 && a.key == event && a.access & 2 != 0 { return a; }
+        }
+        return WrcHandle { ..default };
+    }
+    // flags=1 means the host can release the final external lease.
+    pub fn handle_close(inout self, pid: u32, h: u64, force: bool) -> WrcResult {
+        let i = self.index(pid, h) ?? return fail(6);
+        if !force && self.aliases.as_slice()[i].flags & 2 != 0 { return fail(5); }
+        let a = self.aliases.swap_remove(i) ?? return fail(6);
+        for j in 0usize..self.aliases.len() {
+            let b = self.aliases.as_slice()[j];
+            if b.owner == a.owner && b.kind == a.kind && b.key == a.key { return pair(a.key, a.kind as u64); }
+        }
+        return WrcResult { value: a.key, extra: a.kind as u64, flags: 1, ..default };
+    }
+    pub fn handles(self, pid: u32, out: MutSlice[u64]) -> u64 {
+        var count = 0usize;
+        for i in 0usize..self.aliases.len() {
+            let item = self.aliases.as_slice()[i];
+            if item.pid == pid {
+                if count < out.len() { out[count] = item.handle; }
+                count += 1;
+            }
+        }
+        return count as u64;
+    }
+    pub fn handle_first(self, pid: u32) -> WrcHandle {
+        for i in 0usize..self.aliases.len() {
+            let a = self.aliases.as_slice()[i];
+            if a.pid == pid { return a; }
+        }
+        return WrcHandle { ..default };
+    }
+}
+
+@repr(C)
+pub struct WrcLaunch {
+    pub pid: u32 = 0, pub parent: u32 = 0, pub tid: u64 = 0, pub peb: u64 = 0,
+    pub image: u64 = 0, pub source: u64 = 0, pub code: u32 = 259, pub exited: bool = false,
+    pub stdin: u64 = 4096, pub stdout: u64 = 4097, pub stderr: u64 = 4098
+}
+
+@repr(C)
+pub struct WrcConsole {
+    pub width: u32 = 0, pub height: u32 = 0, pub cursor: u32 = 0, pub attr: u32 = 7,
+    pub input_mode: u32 = 0, pub output_mode: u32 = 0, pub input_cp: u32 = 65001,
+    pub output_cp: u32 = 65001, pub pending: u32 = 0
+}
+
+struct Input { a: u64, b: u64, c: u64 }
+linear struct Text { kind: u32, va: u64, data: Vec[u8] }
+impl Text {
+    pub fn dispose(own self) can(Alloc) {
+        let Text { kind: _, va: _, data } = move self;
+        (move data).dispose();
+    }
+}
+
+pub linear struct Process {
+    state: WrcLaunch, strings: LinearVec[Text], screen: WrcConsole, cells: Vec[u32],
+    input: Vec[Input], head: usize
+}
+
+impl Process {
+    pub fn new(pid: u32, parent: u32) -> Process {
+        return Process { state: WrcLaunch { pid: pid, parent: parent, ..default }, strings: LinearVec::[Text].new(),
+            screen: WrcConsole { ..default }, cells: Vec::[u32].new(), input: Vec::[Input].new(), head: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Process { state: _, strings, screen: _, cells, input, head: _ } = move self;
+        (move strings).dispose(); (move cells).dispose(); (move input).dispose();
+    }
+    pub fn launch_bind(inout self, tid: u64, peb: u64, image: u64, source: u64) -> bool {
+        if self.state.tid != 0 || self.state.exited || tid == 0 || peb == 0 || image == 0 { return false; }
+        self.state.tid = tid; self.state.peb = peb; self.state.image = image; self.state.source = source;
+        return true;
+    }
+    pub fn launch_info(self) -> WrcLaunch { return self.state; }
+    pub fn launch_exit(inout self, code: u32) -> bool {
+        if self.state.exited { return false; }
+        self.state.code = code; self.state.exited = true;
+        return true;
+    }
+    pub fn std_handle(inout self, which: i32, set: bool, value: u64) -> WrcResult {
+        if which == -10 { if set { self.state.stdin = value; } return ok(self.state.stdin); }
+        if which == -11 { if set { self.state.stdout = value; } return ok(self.state.stdout); }
+        if which == -12 { if set { self.state.stderr = value; } return ok(self.state.stderr); }
+        return fail(87);
+    }
+    // 1/2 command lines A/W, 3/4 STARTUPINFO A/W, 5/6 executable and directory.
+    // Kind 7 interns immutable C strings by value after a filesystem lookup.
+    fn text_index(self, kind: u32, data: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.strings.len() {
+            if self.strings.at[i].kind != kind { continue; }
+            if kind != 7 || compare(self.strings.at[i].data.as_slice(), data, false) == 0 { return Some(i); }
+        }
+        return None;
+    }
+    pub fn launch_store(inout self, kind: u32, va: u64, data: Slice[u8]) -> WrcResult can(Alloc) {
+        let n = data.len();
+        if kind < 1 || kind > 7 || n == 0 { return fail(87); }
+        if (kind == 1 || kind == 7) && data[n - 1] != 0 { return fail(87); }
+        if kind == 2 && (n % 2 != 0 || data[n - 1] != 0 || data[n - 2] != 0) { return fail(87); }
+        if (kind == 3 || kind == 4) && (n != 104 || data[0] != 104 || data[1] != 0 || data[2] != 0 || data[3] != 0) { return fail(87); }
+        if let Some(i) = self.text_index(kind, data) {
+            if kind == 7 { return pair(self.strings.at[i].va, 0); }
+            return fail(183);
+        }
+        let v = bytes(data) ?? return fail(8);
+        try self.strings.push_or_dispose(Text { kind: kind, va: va, data: move v }) else |e| return fail(8);
+        return pair(va, 1);
+    }
+    pub fn env_address(self, value: Slice[u8]) -> u64 {
+        let i = self.text_index(7, value) ?? return 0;
+        return self.strings.at[i].va;
+    }
+    pub fn launch_address(self, kind: u32) -> u64 {
+        let i = self.text_index(kind, "") ?? return 0;
+        return self.strings.at[i].va;
+    }
+    pub fn launch_read(self, kind: u32, out: MutSlice[u8]) -> WrcResult {
+        if kind == 7 { return fail(87); }
+        let i = self.text_index(kind, "") ?? return fail(1168);
+        var r = copy_out(self.strings.at[i].data.as_slice(), out);
+        if r.error == 0 { r.extra = self.strings.at[i].va; }
+        return r;
+    }
+    pub fn console_info(self) -> WrcConsole { return self.screen; }
+    pub fn console_resize(inout self, width: u32, height: u32) -> WrcResult can(Alloc) {
+        if width == 0 || height == 0 || (width as u64) * (height as u64) > 16777216 { return fail(87); }
+        let n = (width as usize) * (height as usize);
+        var next = try Vec::[u32].filled(n, (self.screen.attr << 16) | 32) else |e| return fail(8);
+        let old = self.screen;
+        for y in 0u32..height {
+            if y >= old.height { break; }
+            for x in 0u32..width {
+                if x >= old.width { break; }
+                next.as_mut_slice()[(y * width + x) as usize] = self.cells.as_slice()[(y * old.width + x) as usize];
+            }
+        }
+        let prior = replace(inout self.cells, move next);
+        (move prior).dispose();
+        self.screen.width = width; self.screen.height = height;
+        self.screen.cursor = 0;
+        if old.width != 0 && old.cursor % old.width < width && old.cursor / old.width < height {
+            self.screen.cursor = (old.cursor / old.width) * width + old.cursor % old.width;
+        }
+        return ok(n as u64);
+    }
+    pub fn console_mode(inout self, h: u64, set: bool, mode: u32, cp: u32) -> WrcResult {
+        if h == 4096 {
+            if set { self.screen.input_mode = mode; if cp != 0 { self.screen.input_cp = cp; } }
+            return pair(self.screen.input_mode as u64, self.screen.input_cp as u64);
+        }
+        if h != 4097 && h != 4098 { return fail(6); }
+        if set { self.screen.output_mode = mode; if cp != 0 { self.screen.output_cp = cp; } }
+        return pair(self.screen.output_mode as u64, self.screen.output_cp as u64);
+    }
+    pub fn console_cursor(inout self, x: u32, y: u32, attr: u32) -> bool {
+        if x >= self.screen.width || y >= self.screen.height || attr > 65535 { return false; }
+        self.screen.cursor = y * self.screen.width + x; self.screen.attr = attr;
+        return true;
+    }
+    fn scroll(inout self) {
+        let n = self.cells.len();
+        let stride = self.screen.width as usize;
+        for i in stride..n { let c = self.cells.as_slice()[i]; self.cells.as_mut_slice()[i - stride] = c; }
+        for i in (n - stride)..n { self.cells.as_mut_slice()[i] = (self.screen.attr << 16) | 32; }
+        self.screen.cursor -= self.screen.width;
+    }
+    pub fn console_write(inout self, utf16: Slice[u8]) -> WrcResult {
+        if self.screen.width == 0 || utf16.len() % 2 != 0 { return fail(87); }
+        let width = self.screen.width;
+        for i in 0usize..(utf16.len() / 2) {
+            let c = (utf16[i * 2] as u32) | ((utf16[i * 2 + 1] as u32) << 8);
+            let col = self.screen.cursor % width;
+            if self.screen.output_mode & 1 != 0 && c == 13 { self.screen.cursor -= col; }
+            else if self.screen.output_mode & 1 != 0 && c == 10 { self.screen.cursor += width; }
+            else if self.screen.output_mode & 1 != 0 && c == 8 { self.screen.cursor = saturating_sub(self.screen.cursor, 1u32); }
+            else {
+                self.cells.as_mut_slice()[self.screen.cursor as usize] = (self.screen.attr << 16) | c;
+                if col + 1 < width || self.screen.output_mode & 2 != 0 { self.screen.cursor += 1; }
+            }
+            if (self.screen.cursor as usize) >= self.cells.len() { self.scroll(); }
+        }
+        return ok((utf16.len() / 2) as u64);
+    }
+    pub fn console_read(self, start: usize, out: MutSlice[u64]) -> WrcResult {
+        if start > self.cells.len() || out.len() > self.cells.len() - start { return fail(87); }
+        for i in 0usize..out.len() { out[i] = self.cells.as_slice()[start + i] as u64; }
+        return ok(out.len() as u64);
+    }
+    pub fn console_post(inout self, event: Slice[u64]) -> WrcResult can(Alloc) {
+        if event.len() != 3 || event[2] > 0xffffffff { return fail(87); }
+        if self.screen.pending == 65536 { return fail(8); }
+        if self.head != 0 && self.head >= self.input.len() / 2 {
+            let n = self.input.len() - self.head;
+            for j in 0usize..n { let e = self.input.as_slice()[self.head + j]; self.input.as_mut_slice()[j] = e; }
+            self.input.truncate(n); self.head = 0;
+        }
+        try self.input.push(Input { a: event[0], b: event[1], c: event[2] }) else |e| return fail(8);
+        self.screen.pending += 1;
+        return ok(self.screen.pending as u64);
+    }
+    pub fn console_take(inout self, peek: bool, out: MutSlice[u64]) -> WrcResult {
+        if out.len() < 3 { return fail(122); }
+        let e = self.input.get(self.head) ?? return ok(0);
+        out[0] = e.a; out[1] = e.b; out[2] = e.c;
+        if !peek { self.head += 1; self.screen.pending -= 1; }
+        return ok(1);
+    }
+}

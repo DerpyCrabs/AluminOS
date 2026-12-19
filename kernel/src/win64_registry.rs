@@ -1,40 +1,21 @@
-//! Win64 registry. DerpL owns the namespace, leases, watches and persistence epoch.
-//! The personality registry is the ALRG payload store. Its private cursors never
-//! cross the adapter gate or serve as guest handles.
+//! Registry handles and guest buffers for the Win64 entry points.
 #![forbid(unsafe_code)]
-#![allow(non_snake_case)]
-#![allow(dead_code)]
+#![allow(non_snake_case, dead_code)]
 
 use crate::arch::win64::win64_fn;
-use crate::derpl_bridge::{self as core_reg, WregKeyInfo};
 use crate::win64_extended::{ansi, copy, get, kernel, put, read_bytes, wide};
 use crate::win64_runtime::cp2077 as rt;
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
+use aluminos_win64::derpl_ffi::registry_store::{safe as ffi, *};
 use aluminos_win64::registry::{
-    DeserializeError, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_MORE_DATA, ERROR_SUCCESS, EncodedValue, REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY,
-    RRF_ZEROONFAILURE, RegValue, Registry as Payloads, RootHive, check_buffer_size,
-    encode_ansi_raw,
+    DeserializeError, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_SUCCESS, RRF_ZEROONFAILURE, RegValue, RootHive,
 };
 use spin::Mutex;
 
 const MAX_REG_DATA_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CHILDREN: usize = 1024 - 8;
 const QUERY: u32 = 1;
-const SET: u32 = 2;
-const CREATE: u32 = 4;
-const ENUM: u32 = 8;
-const NOTIFY: u32 = 16;
-const DELETE: u32 = 0x10000;
-const TREE_ACCESS: u32 = DELETE | ENUM | QUERY | SET;
-const KEY_READ: u32 = 0x20019;
-const KEY_WRITE: u32 = 0x20006;
-const KEY_ALL: u32 = 0xf003f;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-const WOW64_VIEWS: u32 = 0x300;
-const LAST_SET: u32 = 4;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_KEY_DELETED: u32 = 1018;
 
 fn status(code: u32) -> Result<(), u32> {
     if code == ERROR_SUCCESS {
@@ -44,275 +25,44 @@ fn status(code: u32) -> Result<(), u32> {
     }
 }
 
-fn access_mask(raw: u32, parent: u32) -> Result<u32, u32> {
-    // Both WOW64 views share the same ALRG image.
-    if raw & WOW64_VIEWS == WOW64_VIEWS {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let mut mask = raw & !(0xf000_0000 | MAXIMUM_ALLOWED | WOW64_VIEWS);
-    if raw & 0xa000_0000 != 0 {
-        mask |= KEY_READ;
-    }
-    if raw & 0x4000_0000 != 0 {
-        mask |= KEY_WRITE;
-    }
-    if raw & 0x1000_0000 != 0 {
-        mask |= KEY_ALL;
-    }
-    if raw & MAXIMUM_ALLOWED != 0 {
-        mask |= parent;
-    }
-    Ok(mask)
-}
-
 pub(crate) fn is_registry_handle(h: u64) -> bool {
-    (0x574b_0000_0001..=0x574b_ffff_ffff).contains(&h)
+    wrg_is_registry_handle(h)
 }
 
-fn components(path: &str) -> impl Iterator<Item = &str> {
-    path.split('\\').filter(|s| !s.is_empty())
-}
-
-#[derive(Clone)]
-struct Location {
-    root: u64,
-    path: String,
-    token: u64,
-}
-
-impl Location {
-    fn child(&self, name: &str, token: u64) -> Self {
-        let mut path = self.path.clone();
-        if !path.is_empty() {
-            path.push('\\');
-        }
-        path.push_str(name);
-        Self {
-            root: self.root,
-            path,
-            token,
-        }
-    }
-
-    fn contains(&self, other: &Self) -> bool {
-        self.root == other.root
-            && (self.path.is_empty()
-                || self.path == other.path
-                || other
-                    .path
-                    .strip_prefix(&self.path)
-                    .is_some_and(|s| s.starts_with('\\')))
-    }
-
-    fn cursor<T>(
-        &self,
-        image: &mut Payloads,
-        use_key: impl FnOnce(&mut Payloads, u64) -> Result<T, u32>,
-    ) -> Result<T, u32> {
-        if self.path.is_empty() {
-            return use_key(image, self.root);
-        }
-        let cursor = image.open_key(self.root, Some(&self.path))?;
-        let result = use_key(image, cursor);
-        image.close_key(cursor)?;
-        result
-    }
+fn bytes(name: Option<&str>) -> &[u8] {
+    name.unwrap_or_default().as_bytes()
 }
 
 pub(super) struct Registry {
-    image: Payloads,
-    // Indexed by immutable identity, never by a dynamic HKEY. Pending nodes
-    // have no payload. Only the core retains references to their tombstones.
-    locations: BTreeMap<u64, Location>,
+    store: u64,
     pid: u32,
-    ready: Result<(), u32>,
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        // Only idle sessions and unpublished restore candidates are dropped.
+        let destroyed = wrg_destroy(self.store);
+        debug_assert!(destroyed || self.store == 0);
+    }
 }
 
 impl Registry {
-    fn new(image: Payloads, pid: u32) -> Self {
-        Self {
-            image,
-            locations: BTreeMap::new(),
-            pid,
-            ready: Ok(()),
+    fn key(&self, hkey: u64) -> WrgKey {
+        WrgKey {
+            store: self.store,
+            pid: self.pid,
+            hkey,
         }
     }
 
-    // Intern only live components. Each new name is published by a structural
-    // change, so the next epoch is unique. Misses consume no storage or IDs.
-    fn token(&self, name: &str) -> Result<u64, u32> {
-        for loc in self.locations.values() {
-            if loc.token != 0
-                && loc
-                    .path
-                    .rsplit('\\')
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
-            {
-                return Ok(loc.token);
-            }
-        }
-        core_reg::wreg_epoch()
-            .checked_add(1)
-            .ok_or(ERROR_NOT_ENOUGH_MEMORY)
-    }
-
-    // Validate the entire ALRG tree before replacing the running session.
-    fn install(&mut self, persisted: bool) -> Result<(), DeserializeError> {
-        use DeserializeError::InvalidRoot;
-        if self.pid == 0 {
-            return Err(InvalidRoot);
-        }
-        let mut paths = Vec::new();
-        for hive in RootHive::ALL {
-            let root = hive.to_hkey();
-            let info = core_reg::wreg_resolve(self.pid, root, 0);
-            if info.error != 0 {
-                return Err(InvalidRoot);
-            }
-            let loc = Location {
-                root,
-                path: String::new(),
-                token: 0,
-            };
-            self.locations.insert(info.node_id, loc.clone());
-            paths.push(loc);
-        }
-        let mut index = 0;
-        while index < paths.len() {
-            let loc = paths[index].clone();
-            index += 1;
-            loc.cursor(&mut self.image, |image, h| {
-                let count = image.query_info_key(h)?.subkey_count;
-                if paths.len() + count as usize > MAX_CHILDREN + RootHive::ALL.len() {
-                    return Err(ERROR_NOT_ENOUGH_MEMORY);
-                }
-                for n in 0..count {
-                    let name = image.enum_key(h, n)?.name;
-                    if name.is_empty() || name.contains('\\') {
-                        return Err(ERROR_INVALID_PARAMETER);
-                    }
-                    paths.push(loc.child(&name, 0));
-                }
-                Ok(())
-            })
-            .map_err(|_| InvalidRoot)?;
-        }
-        if !core_reg::wreg_clear_session() {
-            return Err(InvalidRoot);
-        }
-        for loc in paths.into_iter().skip(RootHive::ALL.len()) {
-            let key = self
-                .walk(
-                    loc.root,
-                    Some(&loc.path),
-                    Some(KEY_ALL),
-                    Some(Create::Import),
-                )
-                .map_err(|_| InvalidRoot)?;
-            self.close_key(key.hkey).map_err(|_| InvalidRoot)?;
-        }
-        if persisted && !core_reg::wreg_mark_persisted(core_reg::wreg_epoch()) {
-            return Err(InvalidRoot);
-        }
-        Ok(())
-    }
-
-    fn resolve(&self, h: u64, need: u32) -> Result<WregKeyInfo, u32> {
-        self.ready?;
-        if !is_registry_handle(h) && RootHive::from_hkey(h).is_none() {
-            return Err(ERROR_INVALID_HANDLE);
-        }
-        let key = core_reg::wreg_resolve(self.pid, h, need);
-        status(key.error)?;
-        if key.pending {
-            return Err(ERROR_KEY_DELETED);
-        }
-        Ok(key)
-    }
-
-    fn location(&self, id: u64) -> Result<&Location, u32> {
-        self.locations.get(&id).ok_or(ERROR_INVALID_HANDLE)
-    }
-
-    fn walk(
-        &mut self,
-        h: u64,
-        path: Option<&str>,
-        desired: Option<u32>,
-        create: Option<Create<'_>>,
-    ) -> Result<WregKeyInfo, u32> {
-        let mut parts = components(path.unwrap_or("")).peekable();
-        let traversal = if create.is_some() { CREATE } else { ENUM };
-        let mut parent = self.resolve(h, if parts.peek().is_some() { traversal } else { 0 })?;
-        let access = match desired {
-            Some(raw) => access_mask(raw, parent.access)?,
-            None => parent.access,
-        };
-        // Name zero duplicates the lease, including a reopen of the same key.
-        if parts.peek().is_none() {
-            let key = core_reg::wreg_open_key(self.pid, h, 0, access, false);
-            status(key.error)?;
-            return Ok(key);
-        }
-        while let Some(name) = parts.next() {
-            let last = parts.peek().is_none();
-            let grant = if last { access } else { access | traversal };
-            let next = self.edge(parent, name, grant, create, last);
-            if parent.hkey != h && is_registry_handle(parent.hkey) {
-                core_reg::wreg_close_key(self.pid, parent.hkey);
-            }
-            parent = next?;
-        }
-        Ok(parent)
-    }
-
-    fn edge(
-        &mut self,
-        parent: WregKeyInfo,
-        name: &str,
-        grant: u32,
-        create: Option<Create<'_>>,
-        last: bool,
-    ) -> Result<WregKeyInfo, u32> {
-        let token = self.token(name)?;
-        let loc = self.location(parent.node_id)?.child(name, token);
-        let key = core_reg::wreg_open_key(self.pid, parent.hkey, token, grant, create.is_some());
-        status(key.error)?;
-        if key.created {
-            if let Some(Create::Guest(class, now)) = create {
-                // Parent and component have been checked. The private payload
-                // store has no capacity limit or outstanding guest aliases.
-                let class = if last { class } else { None };
-                let (cursor, _) = self
-                    .image
-                    .create_key(loc.root, Some(&loc.path), class, now)?;
-                self.image.close_key(cursor)?;
-            }
-            self.locations.insert(key.node_id, loc);
-        }
-        Ok(key)
-    }
-
-    fn at_key<T>(
-        &mut self,
-        h: u64,
-        sub: Option<&str>,
-        need: u32,
-        f: impl FnOnce(&mut Self, u64) -> Result<T, u32>,
-    ) -> Result<T, u32> {
-        if components(sub.unwrap_or("")).next().is_none() {
-            self.resolve(h, need)?;
-            return f(self, h);
-        }
-        let temp = self.walk(h, sub, Some(need), None)?;
-        let result = f(self, temp.hkey);
-        self.close_key(temp.hkey)?;
-        result
+    fn resolve(&self, h: u64, need: u32) -> Result<WrgOpen, u32> {
+        let result = wrg_resolve(self.key(h), need);
+        status(result.error)?;
+        Ok(result)
     }
 
     pub(super) fn open_key(&mut self, h: u64, path: Option<&str>) -> Result<u64, u32> {
-        self.walk(h, path, None, None).map(|key| key.hkey)
+        self.open_key_access(h, path, MAXIMUM_ALLOWED)
     }
 
     pub(super) fn open_key_access(
@@ -321,7 +71,9 @@ impl Registry {
         path: Option<&str>,
         access: u32,
     ) -> Result<u64, u32> {
-        self.walk(h, path, Some(access), None).map(|key| key.hkey)
+        let opened = ffi::wrg_open_key(self.key(h), bytes(path), access);
+        status(opened.error)?;
+        Ok(opened.hkey)
     }
 
     pub(super) fn create_key(
@@ -342,40 +94,24 @@ impl Registry {
         now: u64,
         access: u32,
     ) -> Result<(u64, u32), u32> {
-        let key = self.walk(h, path, Some(access), Some(Create::Guest(class, now)))?;
-        Ok((
-            key.hkey,
-            if key.created {
-                REG_CREATED_NEW_KEY
-            } else {
-                REG_OPENED_EXISTING_KEY
-            },
-        ))
+        let opened = ffi::wrg_create_key(self.key(h), bytes(path), bytes(class), access, now);
+        status(opened.error)?;
+        Ok((opened.hkey, opened.disposition))
     }
 
     fn close_key(&self, h: u64) -> Result<(), u32> {
-        if !is_registry_handle(h) && RootHive::from_hkey(h).is_none() {
-            return Err(ERROR_INVALID_HANDLE);
-        }
-        status(core_reg::wreg_close_key(self.pid, h))
-    }
-
-    fn payload<T>(
-        &mut self,
-        h: u64,
-        need: u32,
-        f: impl FnOnce(&mut Payloads, u64) -> Result<T, u32>,
-    ) -> Result<T, u32> {
-        let key = self.resolve(h, need)?;
-        let loc = self
-            .locations
-            .get(&key.node_id)
-            .ok_or(ERROR_INVALID_HANDLE)?;
-        loc.cursor(&mut self.image, f)
+        status(wrg_close_key(self.key(h)))
     }
 
     pub(super) fn query_value(&mut self, h: u64, name: Option<&str>) -> Result<RegValue, u32> {
-        self.payload(h, QUERY, |p, k| p.query_value(k, name))
+        let read =
+            |out: Option<&mut [u8]>| ffi::wrg_query_value(self.key(h), bytes(name), true, out);
+        let size = read(None);
+        status(size.error)?;
+        let mut data = vec![0; size.size];
+        let value = read(Some(&mut data));
+        status(value.error)?;
+        Ok(RegValue::decode_utf16(value.kind, &data))
     }
 
     pub(super) fn set_value(
@@ -385,138 +121,44 @@ impl Registry {
         value: RegValue,
         now: u64,
     ) -> Result<(), u32> {
-        let pid = self.pid;
-        self.payload(h, SET, |p, k| {
-            status(core_reg::wreg_mutate(pid, h, LAST_SET))?;
-            p.set_value(k, name, value, now)
-        })
-    }
-
-    fn delete_value(&mut self, h: u64, name: Option<&str>, now: u64) -> Result<(), u32> {
-        let pid = self.pid;
-        self.payload(h, SET, |p, k| {
-            p.query_value(k, name)?;
-            status(core_reg::wreg_mutate(pid, h, LAST_SET))?;
-            p.delete_value(k, name, now)
-        })
+        status(ffi::wrg_set_value(
+            self.key(h),
+            bytes(name),
+            value.kind(),
+            &value.encode_utf16(),
+            true,
+            now,
+        ))
     }
 
     pub(super) fn delete_open_key(&mut self, h: u64, now: u64) -> Result<(), u32> {
-        self.remove(h, false, now)
+        status(wrg_delete_open_key(self.key(h), now))
     }
 
-    fn remove(&mut self, h: u64, recursive: bool, now: u64) -> Result<(), u32> {
-        let key = self.resolve(h, if recursive { TREE_ACCESS } else { DELETE })?;
-        let target = self.location(key.node_id)?.clone();
-        status(core_reg::wreg_delete_key(self.pid, h, recursive))?;
-        // Parents always precede their descendants in creation-epoch order.
-        // DerpL has already checked the leaf constraint or detached the tree.
-        for loc in self
-            .locations
-            .values()
-            .rev()
-            .filter(|loc| target.contains(loc))
-        {
-            self.image.delete_key(loc.root, &loc.path, now)?;
-        }
-        self.locations.retain(|_, loc| !target.contains(loc));
-        Ok(())
+    fn delete_tree(&self, h: u64, path: Option<&str>, now: u64) -> Result<(), u32> {
+        status(ffi::wrg_delete_tree(
+            self.key(h),
+            path.map(str::as_bytes),
+            now,
+        ))
     }
 
-    fn delete_tree(&mut self, h: u64, path: Option<&str>, now: u64) -> Result<(), u32> {
-        if let Some(subkey) = path {
-            if components(subkey).next().is_none() {
-                return Err(ERROR_INVALID_PARAMETER);
-            }
-            return self.at_key(h, path, TREE_ACCESS, |reg, k| reg.remove(k, true, now));
-        }
-        // A null subkey clears the contents but retains this key and its aliases.
-        self.resolve(h, TREE_ACCESS)?;
-        let info = self.payload(h, QUERY, |p, k| p.query_info_key(k))?;
-        for _ in 0..info.subkey_count {
-            let child = self.payload(h, ENUM, |p, k| p.enum_key(k, 0))?;
-            self.at_key(h, Some(&child.name), TREE_ACCESS, |reg, k| {
-                reg.remove(k, true, now)
-            })?;
-        }
-        if info.value_count != 0 {
-            let pid = self.pid;
-            self.payload(h, SET, |p, k| {
-                status(core_reg::wreg_mutate(pid, h, LAST_SET))?;
-                for _ in 0..info.value_count {
-                    let name = p.enum_value(k, 0)?.name;
-                    p.delete_value(k, Some(&name), now)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
+    fn snapshot(&self) -> Result<(Vec<u8>, u64), u32> {
+        let size = ffi::wrg_snapshot(self.store, None);
+        status(size.error)?;
+        let mut bytes = vec![0; size.size];
+        let snapshot = ffi::wrg_snapshot(self.store, Some(&mut bytes));
+        status(snapshot.error)?;
+        Ok((bytes, snapshot.epoch))
     }
 
-    fn rename(&mut self, h: u64, name: &str, now: u64) -> Result<(), u32> {
-        if name.is_empty() || name.contains('\\') {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        let key = self.resolve(h, DELETE)?;
-        let old = self.location(key.node_id)?.clone();
-        if old.path.is_empty() {
-            return Err(ERROR_ACCESS_DENIED);
-        }
-        let token = self.token(name)?;
-        if token == old.token {
-            return status(core_reg::wreg_rename_key(self.pid, h, token));
-        }
-        let prefix = old.path.rsplit_once('\\').map_or("", |(parent, _)| parent);
-        let new = Location {
-            root: old.root,
-            path: String::from(prefix),
-            token: 0,
-        }
-        .child(name, token);
-        // The ALRG store has no rename primitive. Prepare the replacement
-        // before publication, preserving child spelling and class.
-        let mut staged = self.image.clone();
-        let mut moved = Vec::new();
-        for (&id, loc) in self.locations.iter().filter(|(_, loc)| old.contains(loc)) {
-            let mut dst = new.clone();
-            dst.path.push_str(&loc.path[old.path.len()..]);
-            if id != key.node_id {
-                dst.token = loc.token;
-            }
-            loc.cursor(&mut self.image, |p, src| {
-                let info = p.query_info_key(src)?;
-                let (out, disp) = staged.create_key(
-                    dst.root,
-                    Some(&dst.path),
-                    Some(&info.class_name),
-                    info.last_write,
-                )?;
-                if disp != REG_CREATED_NEW_KEY {
-                    return Err(183);
-                }
-                for n in 0..info.value_count {
-                    let entry = p.enum_value(src, n)?;
-                    staged.set_value(out, Some(&entry.name), entry.value, info.last_write)?;
-                }
-                staged.close_key(out)
-            })?;
-            moved.push((id, dst));
-        }
-        for (id, _) in moved.iter().rev() {
-            let src = self.location(*id)?;
-            staged.delete_key(src.root, &src.path, now)?;
-        }
-        status(core_reg::wreg_rename_key(self.pid, h, token))?;
-        self.locations.extend(moved);
-        self.image = staged;
-        Ok(())
+    fn drain_signals(&self) -> Vec<u64> {
+        core::iter::from_fn(|| {
+            let pin = wrg_pop_signal_event(self.store);
+            (pin != 0).then_some(pin)
+        })
+        .collect()
     }
-}
-
-#[derive(Clone, Copy)]
-enum Create<'a> {
-    Import,
-    Guest(Option<&'a str>, u64),
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -524,9 +166,9 @@ static WRITER: Mutex<()> = Mutex::new(());
 const SNAPSHOT: &str = "/native/win64/registry.bin";
 const TEMP: &str = "/native/win64/registry.bin.tmp";
 
-fn seed_dns(reg: &mut Payloads) {
+fn dns_server() -> String {
     let [a, b, c, d] = crate::browser_http::active_dns_server();
-    reg.ensure_dns_defaults(&alloc::format!("{a}.{b}.{c}.{d}"));
+    alloc::format!("{a}.{b}.{c}.{d}")
 }
 
 fn session_pid() -> u32 {
@@ -535,17 +177,6 @@ fn session_pid() -> u32 {
         pid
     } else {
         crate::win64_multiprocess::primary_pid()
-    }
-}
-
-fn drain_signals() -> Vec<u64> {
-    let mut pins = Vec::new();
-    loop {
-        let pin = core_reg::wreg_pop_signal_event();
-        if pin == 0 {
-            return pins;
-        }
-        pins.push(pin);
     }
 }
 
@@ -562,16 +193,17 @@ fn deliver(pins: Vec<u64>) {
 
 pub(super) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut guard = REGISTRY.lock();
-    let reg = guard.get_or_insert_with(|| {
-        let mut image = Payloads::with_default_windows10();
-        seed_dns(&mut image);
-        let mut reg = Registry::new(image, session_pid());
-        reg.ready = reg.install(false).map_err(|_| ERROR_NOT_ENOUGH_MEMORY);
-        reg
+    let pid = rt::pid();
+    let reg = guard.get_or_insert_with(|| Registry {
+        store: ffi::wrg_new(1, false, dns_server().as_bytes()),
+        pid,
     });
-    reg.pid = rt::pid();
+    reg.pid = pid;
     let result = f(reg);
-    let pins = drain_signals();
+    let pins = reg.drain_signals();
+    if reg.store == 0 {
+        *guard = None;
+    }
     drop(guard);
     deliver(pins);
     result
@@ -579,8 +211,9 @@ pub(super) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 
 pub(crate) fn retire_process(pid: u32) {
     let guard = REGISTRY.lock();
-    core_reg::wreg_retire_process(pid);
-    let pins = drain_signals();
+    let Some(reg) = guard.as_ref() else { return };
+    wrg_retire_process(reg.store, pid);
+    let pins = reg.drain_signals();
     drop(guard);
     deliver(pins);
 }
@@ -588,7 +221,7 @@ pub(crate) fn retire_process(pid: u32) {
 pub(crate) fn reset_process() {
     retire_process(session_pid());
     let mut guard = REGISTRY.lock();
-    if core_reg::wreg_clear_session() {
+    if guard.as_ref().is_some_and(|r| wrg_clear_session(r.store)) {
         *guard = None;
     }
 }
@@ -601,42 +234,38 @@ pub(crate) fn duplicate(
     options: u32,
 ) -> Result<u64, u32> {
     with_registry(|reg| {
-        if reg.pid != src || !is_registry_handle(h) {
-            return Err(ERROR_INVALID_HANDLE);
-        }
-        let result = if dst != Some(src) {
-            Err(ERROR_ACCESS_DENIED)
-        } else {
-            reg.walk(h, None, (options & 2 == 0).then_some(access), None)
-                .map(|key| key.hkey)
-        };
-        if options & 1 != 0 {
-            let _ = reg.close_key(h);
-        }
-        result
+        let opened = wrg_duplicate(reg.key(h), src, dst.unwrap_or_default(), access, options);
+        status(opened.error)?;
+        Ok(opened.hkey)
     })
 }
 
-/// Exporting bytes does not acknowledge persistence.
 pub(crate) fn serialize_snapshot() -> Vec<u8> {
-    with_registry(|reg| {
-        if reg.ready.is_ok() {
-            reg.image.serialize()
-        } else {
-            Vec::new()
-        }
-    })
+    with_registry(|reg| reg.snapshot().map(|(bytes, _)| bytes).unwrap_or_default())
 }
 
 pub(crate) fn restore_snapshot(bytes: &[u8]) -> Result<(), DeserializeError> {
-    let mut image = Payloads::deserialize(bytes)?;
-    seed_dns(&mut image);
-    let persisted = image.serialize() == bytes;
-    let mut reg = Registry::new(image, session_pid());
     let _writer = WRITER.try_lock().ok_or(DeserializeError::InvalidRoot)?;
     let mut guard = REGISTRY.lock();
-    reg.install(persisted)?;
-    *guard = Some(reg);
+    let pid = session_pid();
+    if pid == 0 {
+        return Err(DeserializeError::InvalidRoot);
+    }
+    let restore = |reg: &Registry| match ffi::wrg_restore(reg.store, bytes, dns_server().as_bytes())
+    {
+        ERROR_SUCCESS => Ok(()),
+        1009 => Err(DeserializeError::from_rejected_snapshot(bytes)),
+        _ => Err(DeserializeError::InvalidRoot),
+    };
+    if let Some(reg) = guard.as_ref() {
+        return restore(reg);
+    }
+    let fresh = Registry {
+        store: ffi::wrg_new(0, false, b""),
+        pid,
+    };
+    restore(&fresh)?;
+    *guard = Some(fresh);
     Ok(())
 }
 
@@ -648,21 +277,20 @@ pub(crate) fn flush_snapshot() -> Result<(), u32> {
 }
 
 fn persist_snapshot(publish: impl FnOnce(&[u8]) -> bool) -> Result<(), u32> {
-    // Never spin on a sleeping filesystem writer. A concurrent caller can retry.
     let _writer = WRITER.try_lock().ok_or(170u32)?;
     let snapshot = with_registry(|reg| {
-        reg.ready?;
-        Ok::<_, u32>(
-            core_reg::wreg_dirty().then(|| (reg.image.serialize(), core_reg::wreg_epoch())),
-        )
-    })?;
-    if let Some((bytes, epoch)) = snapshot {
-        if !publish(&bytes) {
-            return Err(1016); // ERROR_REGISTRY_IO_FAILED
+        if reg.store == 0 {
+            return Err(8);
         }
-        let _guard = REGISTRY.lock();
-        // A concurrent mutation remains dirty for the next flush.
-        core_reg::wreg_mark_persisted(epoch);
+        wrg_dirty(reg.store)
+            .then(|| reg.snapshot().map(|(data, epoch)| (reg.store, data, epoch)))
+            .transpose()
+    })?;
+    if let Some((store, bytes, epoch)) = snapshot {
+        if !publish(&bytes) {
+            return Err(1016);
+        }
+        wrg_mark_persisted(store, epoch);
     }
     Ok(())
 }
@@ -682,73 +310,14 @@ fn zero_guest_buffer(dst: u64, len: usize) {
     }
 }
 
-fn write_value_data(
-    encoded: &EncodedValue,
-    type_ptr: u64,
-    data_ptr: u64,
-    len_ptr: u64,
-    zero_on_fail: bool,
-) -> u32 {
-    if data_ptr != 0 && len_ptr == 0 {
-        return ERROR_INVALID_PARAMETER;
+fn guest_string(ptr: u64, is_wide: bool) -> Option<String> {
+    if ptr == 0 {
+        None
+    } else if is_wide {
+        wide(ptr)
+    } else {
+        ansi(ptr)
     }
-    if type_ptr != 0 {
-        put(type_ptr, encoded.kind);
-    }
-    if data_ptr == 0 {
-        if len_ptr != 0 {
-            put(len_ptr, encoded.bytes.len() as u32);
-        }
-        return ERROR_SUCCESS;
-    }
-    let cap = get::<u32>(len_ptr).unwrap_or(0) as usize;
-    put(len_ptr, encoded.bytes.len() as u32);
-    match check_buffer_size(encoded.bytes.len(), Some(cap)) {
-        Ok(_) => {
-            if !encoded.bytes.is_empty() {
-                copy(data_ptr, &encoded.bytes);
-            }
-            ERROR_SUCCESS
-        }
-        Err((code, _)) => {
-            if zero_on_fail {
-                zero_guest_buffer(data_ptr, cap);
-            }
-            code
-        }
-    }
-}
-
-fn write_wide_name(text: &str, dst: u64, len_ptr: u64) -> Result<(), u32> {
-    let Some(cap) = get::<u32>(len_ptr) else {
-        return Err(ERROR_INVALID_PARAMETER);
-    };
-    let units: Vec<u16> = text.encode_utf16().collect();
-    if (cap as usize) < units.len() + 1 {
-        return Err(ERROR_MORE_DATA);
-    }
-    if !units.is_empty() {
-        copy(dst, &units);
-    }
-    put(dst.wrapping_add((units.len() * 2) as u64), 0u16);
-    put(len_ptr, units.len() as u32);
-    Ok(())
-}
-
-fn write_ansi_name(text: &str, dst: u64, len_ptr: u64) -> Result<(), u32> {
-    let Some(cap) = get::<u32>(len_ptr) else {
-        return Err(ERROR_INVALID_PARAMETER);
-    };
-    let raw = encode_ansi_raw(text);
-    if (cap as usize) < raw.len() + 1 {
-        return Err(ERROR_MORE_DATA);
-    }
-    if !raw.is_empty() {
-        copy(dst, &raw);
-    }
-    put(dst.wrapping_add(raw.len() as u64), 0u8);
-    put(len_ptr, raw.len() as u32);
-    Ok(())
 }
 
 fn open_key_impl(access: u32, hkey: u64, subkey_ptr: u64, result_ptr: u64, is_wide: bool) -> u32 {
@@ -756,25 +325,10 @@ fn open_key_impl(access: u32, hkey: u64, subkey_ptr: u64, result_ptr: u64, is_wi
         return ERROR_INVALID_PARAMETER;
     }
     kernel(|_| {
-        let subkey = if subkey_ptr != 0 {
-            if is_wide {
-                wide(subkey_ptr)
-            } else {
-                ansi(subkey_ptr)
-            }
-        } else {
-            None
-        };
-        match with_registry(|reg| reg.open_key_access(hkey, subkey.as_deref(), access)) {
-            Ok(handle) => {
-                put(result_ptr, handle);
-                ERROR_SUCCESS
-            }
-            Err(code) => {
-                put(result_ptr, 0u64);
-                code
-            }
-        }
+        let path = guest_string(subkey_ptr, is_wide);
+        let opened = with_registry(|r| r.open_key_access(hkey, path.as_deref(), access));
+        put(result_ptr, opened.unwrap_or_default());
+        opened.err().unwrap_or(ERROR_SUCCESS)
     })
 }
 
@@ -791,80 +345,25 @@ fn create_key_impl(
         return ERROR_INVALID_PARAMETER;
     }
     kernel(|_| {
-        let subkey = if subkey_ptr != 0 {
-            if is_wide {
-                wide(subkey_ptr)
-            } else {
-                ansi(subkey_ptr)
-            }
-        } else {
-            None
-        };
-        let class_name = if class_ptr != 0 {
-            if is_wide {
-                wide(class_ptr)
-            } else {
-                ansi(class_ptr)
-            }
-        } else {
-            None
-        };
+        let path = guest_string(subkey_ptr, is_wide);
+        let class = guest_string(class_ptr, is_wide);
         let now = rt::clock();
-        match with_registry(|reg| {
-            reg.create_key_access(hkey, subkey.as_deref(), class_name.as_deref(), now, access)
-        }) {
-            Ok((handle, disp)) => {
-                put(result_ptr, handle);
-                if disp_ptr != 0 {
-                    put(disp_ptr, disp);
-                }
-                ERROR_SUCCESS
-            }
-            Err(code) => {
-                put(result_ptr, 0u64);
-                code
-            }
+        let opened = with_registry(|r| {
+            r.create_key_access(hkey, path.as_deref(), class.as_deref(), now, access)
+        });
+        put(result_ptr, opened.unwrap_or_default().0);
+        if let Ok((_, disposition)) = opened {
+            put(disp_ptr, disposition);
         }
+        opened.err().unwrap_or(ERROR_SUCCESS)
     })
 }
 
-fn query_value_impl(
-    hkey: u64,
-    name_ptr: u64,
-    type_ptr: u64,
-    data_ptr: u64,
-    len_ptr: u64,
-    is_wide: bool,
-) -> u32 {
-    if data_ptr != 0 && len_ptr == 0 {
-        return ERROR_INVALID_PARAMETER;
-    }
-    kernel(|_| {
-        let name = if name_ptr != 0 {
-            if is_wide {
-                wide(name_ptr)
-            } else {
-                ansi(name_ptr)
-            }
-        } else {
-            None
-        };
-        match with_registry(|reg| {
-            reg.payload(hkey, QUERY, |p, k| {
-                p.query_value_encoded(k, name.as_deref(), is_wide)
-            })
-        }) {
-            Ok(encoded) => write_value_data(&encoded, type_ptr, data_ptr, len_ptr, false),
-            Err(code) => code,
-        }
-    })
-}
-
-fn get_value_impl(
+fn read_value_impl(
     hkey: u64,
     subkey_ptr: u64,
-    value_ptr: u64,
-    flags: u32,
+    name_ptr: u64,
+    flags: Option<u32>,
     type_ptr: u64,
     data_ptr: u64,
     len_ptr: u64,
@@ -873,46 +372,45 @@ fn get_value_impl(
     if data_ptr != 0 && len_ptr == 0 {
         return ERROR_INVALID_PARAMETER;
     }
-    let zero_on_fail = (flags & RRF_ZEROONFAILURE) != 0;
-    let orig_cap = if data_ptr != 0 {
-        get::<u32>(len_ptr).unwrap_or(0) as usize
-    } else {
-        0
-    };
     kernel(|_| {
-        let subkey = if subkey_ptr != 0 {
-            if is_wide {
-                wide(subkey_ptr)
-            } else {
-                ansi(subkey_ptr)
-            }
+        let path = guest_string(subkey_ptr, is_wide);
+        let name = guest_string(name_ptr, is_wide);
+        let cap = if data_ptr == 0 {
+            0
         } else {
-            None
+            get::<u32>(len_ptr).unwrap_or_default() as usize
         };
-        let value = if value_ptr != 0 {
-            if is_wide {
-                wide(value_ptr)
-            } else {
-                ansi(value_ptr)
-            }
-        } else {
-            None
-        };
-        match with_registry(|reg| {
-            reg.at_key(hkey, subkey.as_deref(), QUERY, |reg, h| {
-                reg.payload(h, QUERY, |p, k| {
-                    p.get_value_encoded(k, None, value.as_deref(), flags, is_wide)
-                })
-            })
-        }) {
-            Ok(encoded) => write_value_data(&encoded, type_ptr, data_ptr, len_ptr, zero_on_fail),
-            Err(code) => {
-                if zero_on_fail && data_ptr != 0 {
-                    zero_guest_buffer(data_ptr, orig_cap);
+        let mut data = Vec::new();
+        let result = with_registry(|r| {
+            let key = r.key(hkey);
+            let name = bytes(name.as_deref());
+            let read = |out: Option<&mut [u8]>| match flags {
+                Some(flags) => {
+                    ffi::wrg_get_value(key, bytes(path.as_deref()), name, flags, is_wide, out)
                 }
-                code
+                None => ffi::wrg_query_value(key, name, is_wide, out),
+            };
+            let size = read(None);
+            if size.error != 0 || data_ptr == 0 {
+                return size;
             }
+            if cap >= size.size {
+                data.resize(size.size, 0);
+            }
+            read(Some(&mut data))
+        });
+        if matches!(result.error, ERROR_SUCCESS | ERROR_MORE_DATA) {
+            put(type_ptr, result.kind);
+            put(len_ptr, result.size as u32);
         }
+        if result.error == ERROR_SUCCESS {
+            if !data.is_empty() {
+                copy(data_ptr, &data);
+            }
+        } else if flags.unwrap_or_default() & RRF_ZEROONFAILURE != 0 {
+            zero_guest_buffer(data_ptr, cap);
+        }
+        result.error
     })
 }
 
@@ -929,76 +427,65 @@ fn set_value_impl(
         return ERROR_INVALID_PARAMETER;
     }
     kernel(|_| {
-        let name = if name_ptr != 0 {
-            if is_wide {
-                wide(name_ptr)
-            } else {
-                ansi(name_ptr)
-            }
-        } else {
-            None
-        };
-        let mut raw = vec![0u8; len];
-        if len > 0 && !read_bytes(data_ptr, &mut raw) {
+        let name = guest_string(name_ptr, is_wide);
+        let mut raw = vec![0; len];
+        if !read_bytes(data_ptr, &mut raw) {
             return ERROR_INVALID_PARAMETER;
         }
-        let value = if is_wide {
-            RegValue::decode_utf16(kind, &raw)
-        } else {
-            RegValue::decode_ansi(kind, &raw)
-        };
         let now = rt::clock();
-        match with_registry(|reg| reg.set_value(hkey, name.as_deref(), value, now)) {
-            Ok(()) => ERROR_SUCCESS,
-            Err(code) => code,
-        }
+        with_registry(|r| {
+            ffi::wrg_set_value(
+                r.key(hkey),
+                bytes(name.as_deref()),
+                kind,
+                &raw,
+                is_wide,
+                now,
+            )
+        })
     })
 }
 
 fn delete_value_impl(hkey: u64, name_ptr: u64, is_wide: bool) -> u32 {
     kernel(|_| {
-        let name = if name_ptr != 0 {
-            if is_wide {
-                wide(name_ptr)
-            } else {
-                ansi(name_ptr)
-            }
-        } else {
-            None
-        };
+        let name = guest_string(name_ptr, is_wide);
         let now = rt::clock();
-        match with_registry(|reg| reg.delete_value(hkey, name.as_deref(), now)) {
-            Ok(()) => ERROR_SUCCESS,
-            Err(code) => code,
-        }
+        with_registry(|r| ffi::wrg_delete_value(r.key(hkey), bytes(name.as_deref()), now))
     })
 }
 
-fn delete_key_impl(hkey: u64, subkey_ptr: u64, is_wide: bool) -> u32 {
-    if subkey_ptr == 0 {
-        return ERROR_INVALID_PARAMETER;
-    }
+fn delete_key_impl(hkey: u64, subkey_ptr: u64, is_wide: bool, view: u32, reserved: u32) -> u32 {
     kernel(|_| {
-        let Some(subkey) = (if is_wide {
-            wide(subkey_ptr)
-        } else {
-            ansi(subkey_ptr)
-        }) else {
+        let Some(subkey) = guest_string(subkey_ptr, is_wide) else {
             return ERROR_INVALID_PARAMETER;
         };
         let now = rt::clock();
-        match with_registry(|reg| {
-            if components(&subkey).next().is_none() {
-                return Err(ERROR_INVALID_PARAMETER);
-            }
-            reg.at_key(hkey, Some(&subkey), DELETE, |reg, h| {
-                reg.delete_open_key(h, now)
-            })
-        }) {
-            Ok(()) => ERROR_SUCCESS,
-            Err(code) => code,
-        }
+        with_registry(|r| ffi::wrg_delete_key(r.key(hkey), subkey.as_bytes(), view, reserved, now))
     })
+}
+
+// Guest capacities count characters for names and bytes for data. Bound each
+// allocation by the measured output, including the terminator for names.
+fn output(ptr: u64, len_ptr: u64, units: usize, wide: bool) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let cap = get::<u32>(len_ptr).unwrap_or_default() as usize;
+    Some(if cap < units {
+        Vec::new()
+    } else {
+        vec![0; units * if wide { 2 } else { 1 }]
+    })
+}
+
+fn write_name(ptr: u64, len_ptr: u64, data: Option<&[u8]>, units: usize) {
+    if let Some(data) = data {
+        if data.is_empty() {
+            return;
+        }
+        copy(ptr, data);
+    }
+    put(len_ptr, units as u32);
 }
 
 fn enum_key_impl(
@@ -1015,40 +502,31 @@ fn enum_key_impl(
         return ERROR_INVALID_PARAMETER;
     }
     kernel(|_| {
-        let entry = match with_registry(|reg| reg.payload(hkey, ENUM, |p, h| p.enum_key(h, index)))
-        {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let name_res = if is_wide {
-            write_wide_name(&entry.name, name_ptr, name_len_ptr)
-        } else {
-            write_ansi_name(&entry.name, name_ptr, name_len_ptr)
-        };
-        if let Err(code) = name_res {
-            return code;
-        }
-        if class_ptr != 0 {
-            let cls_res = if is_wide {
-                write_wide_name(&entry.class_name, class_ptr, class_len_ptr)
-            } else {
-                write_ansi_name(&entry.class_name, class_ptr, class_len_ptr)
-            };
-            if let Err(code) = cls_res {
-                return code;
+        let (info, name, class) = with_registry(|r| {
+            let key = r.key(hkey);
+            let size = ffi::wrg_enum_key(key, index, is_wide, Some(&mut []), None);
+            if size.error != ERROR_MORE_DATA {
+                return (size, None, None);
             }
-        } else if class_len_ptr != 0 {
-            let cls_len = if is_wide {
-                entry.class_name.encode_utf16().count() as u32
-            } else {
-                encode_ansi_raw(&entry.class_name).len() as u32
-            };
-            put(class_len_ptr, cls_len);
+            let mut name = output(name_ptr, name_len_ptr, size.name_len + 1, is_wide);
+            let mut class = output(class_ptr, class_len_ptr, size.class_len + 1, is_wide);
+            let info = ffi::wrg_enum_key(
+                key,
+                index,
+                is_wide,
+                name.as_deref_mut(),
+                class.as_deref_mut(),
+            );
+            (info, name, class)
+        });
+        if matches!(info.error, ERROR_SUCCESS | ERROR_MORE_DATA) {
+            write_name(name_ptr, name_len_ptr, name.as_deref(), info.name_len);
         }
-        if last_write_ptr != 0 {
-            put(last_write_ptr, entry.last_write);
+        if info.error == ERROR_SUCCESS {
+            write_name(class_ptr, class_len_ptr, class.as_deref(), info.class_len);
+            put(last_write_ptr, info.last_write);
         }
-        ERROR_SUCCESS
+        info.error
     })
 }
 
@@ -1066,34 +544,34 @@ fn enum_value_impl(
         return ERROR_INVALID_PARAMETER;
     }
     kernel(|_| {
-        let entry =
-            match with_registry(|reg| reg.payload(hkey, QUERY, |p, h| p.enum_value(h, index))) {
-                Ok(e) => e,
-                Err(code) => return code,
-            };
-        let encoded = EncodedValue {
-            kind: entry.value.kind(),
-            bytes: if is_wide {
-                entry.value.encode_utf16()
-            } else {
-                entry.value.encode_ansi()
-            },
-        };
-        if type_ptr != 0 {
-            put(type_ptr, encoded.kind);
-        }
-        let name_res = if is_wide {
-            write_wide_name(&entry.name, name_ptr, name_len_ptr)
-        } else {
-            write_ansi_name(&entry.name, name_ptr, name_len_ptr)
-        };
-        if let Err(code) = name_res {
-            if data_len_ptr != 0 {
-                put(data_len_ptr, encoded.bytes.len() as u32);
+        let (value, name, data) = with_registry(|r| {
+            let key = r.key(hkey);
+            let size = ffi::wrg_enum_value(key, index, is_wide, Some(&mut []), None);
+            if size.error != ERROR_MORE_DATA {
+                return (size, None, None);
             }
-            return code;
+            let mut name = output(name_ptr, name_len_ptr, size.name_len + 1, is_wide);
+            let mut data = output(data_ptr, data_len_ptr, size.size, false);
+            let value = ffi::wrg_enum_value(
+                key,
+                index,
+                is_wide,
+                name.as_deref_mut(),
+                data.as_deref_mut(),
+            );
+            (value, name, data)
+        });
+        if matches!(value.error, ERROR_SUCCESS | ERROR_MORE_DATA) {
+            put(type_ptr, value.kind);
+            put(data_len_ptr, value.size as u32);
+            write_name(name_ptr, name_len_ptr, name.as_deref(), value.name_len);
         }
-        write_value_data(&encoded, 0, data_ptr, data_len_ptr, false)
+        if value.error == ERROR_SUCCESS
+            && let Some(data) = data
+        {
+            copy(data_ptr, &data);
+        }
+        value.error
     })
 }
 
@@ -1115,79 +593,28 @@ fn query_info_key_impl(
         return ERROR_INVALID_PARAMETER;
     }
     kernel(|_| {
-        let info = match with_registry(|reg| reg.payload(hkey, QUERY, |p, h| p.query_info_key(h))) {
-            Ok(i) => i,
-            Err(code) => return code,
-        };
-        if class_ptr != 0 {
-            let cls_res = if is_wide {
-                write_wide_name(&info.class_name, class_ptr, class_len_ptr)
-            } else {
-                write_ansi_name(&info.class_name, class_ptr, class_len_ptr)
-            };
-            if let Err(code) = cls_res {
-                return code;
+        let (info, class) = with_registry(|r| {
+            let key = r.key(hkey);
+            let size = ffi::wrg_query_info_key(key, is_wide, None);
+            if size.error != 0 || class_ptr == 0 {
+                return (size, None);
             }
-        } else if class_len_ptr != 0 {
-            let cls_len = if is_wide {
-                info.class_name.encode_utf16().count() as u32
-            } else {
-                encode_ansi_raw(&info.class_name).len() as u32
-            };
-            put(class_len_ptr, cls_len);
+            let mut class = output(class_ptr, class_len_ptr, size.class_len + 1, is_wide);
+            let info = ffi::wrg_query_info_key(key, is_wide, class.as_deref_mut());
+            (info, class)
+        });
+        if info.error != 0 {
+            return info.error;
         }
-        if subkeys_ptr != 0 {
-            put(subkeys_ptr, info.subkey_count);
-        }
-        if max_subkey_ptr != 0 {
-            put(
-                max_subkey_ptr,
-                if is_wide {
-                    info.max_subkey_len_utf16
-                } else {
-                    info.max_subkey_len_ansi
-                },
-            );
-        }
-        if max_class_ptr != 0 {
-            put(
-                max_class_ptr,
-                if is_wide {
-                    info.max_class_len_utf16
-                } else {
-                    info.max_class_len_ansi
-                },
-            );
-        }
-        if values_ptr != 0 {
-            put(values_ptr, info.value_count);
-        }
-        if max_value_name_ptr != 0 {
-            put(
-                max_value_name_ptr,
-                if is_wide {
-                    info.max_value_name_len_utf16
-                } else {
-                    info.max_value_name_len_ansi
-                },
-            );
-        }
-        if max_value_len_ptr != 0 {
-            put(
-                max_value_len_ptr,
-                if is_wide {
-                    info.max_value_len_utf16
-                } else {
-                    info.max_value_len_ansi
-                },
-            );
-        }
-        if sec_desc_ptr != 0 {
-            put(sec_desc_ptr, 0u32);
-        }
-        if last_write_ptr != 0 {
-            put(last_write_ptr, info.last_write);
-        }
+        write_name(class_ptr, class_len_ptr, class.as_deref(), info.class_len);
+        put(subkeys_ptr, info.subkeys as u32);
+        put(max_subkey_ptr, info.max_subkey as u32);
+        put(max_class_ptr, info.max_class as u32);
+        put(values_ptr, info.values as u32);
+        put(max_value_name_ptr, info.max_value_name as u32);
+        put(max_value_len_ptr, info.max_value_len as u32);
+        put(sec_desc_ptr, info.security_size);
+        put(last_write_ptr, info.last_write);
         ERROR_SUCCESS
     })
 }
@@ -1197,7 +624,7 @@ fn delete_tree_impl(h: u64, sub: u64, is_wide: bool) -> u32 {
         let path = if sub == 0 {
             None
         } else {
-            let Some(name) = (if is_wide { wide(sub) } else { ansi(sub) }) else {
+            let Some(name) = guest_string(sub, is_wide) else {
                 return ERROR_INVALID_PARAMETER;
             };
             Some(name)
@@ -1219,8 +646,7 @@ fn watch(h: u64, subtree: bool, filter: u32, event: u64) -> Result<(), u32> {
     }
     let mut adopted = false;
     let result = with_registry(|reg| {
-        reg.resolve(h, NOTIFY)?;
-        status(core_reg::wreg_watch(reg.pid, h, subtree, filter, pin))?;
+        status(wrg_watch(reg.key(h), subtree, filter, pin))?;
         // The core now owns this duplicate until pop, even if a non-event
         // synchronization object fails the runtime's type check below.
         adopted = true;
@@ -1320,7 +746,7 @@ pub(crate) fn RegCreateKeyTransactedW(
     _hKey: u64, _subKey: u64, _reserved: u32, _class: u64, _options: u32,
     _access: u32, _security: u64, _out: u64, _disp: u64, _txn: u64, _ext: u64,
 ) -> u32 {
-    50 // ERROR_NOT_SUPPORTED
+    wrg_create_transacted()
 }
 
 pub(crate) fn RegQueryValueExA(
@@ -1331,7 +757,7 @@ pub(crate) fn RegQueryValueExA(
     lpData: u64,
     lpcbData: u64,
 ) -> u32 {
-    query_value_impl(hKey, lpValueName, lpType, lpData, lpcbData, false)
+    read_value_impl(hKey, 0, lpValueName, None, lpType, lpData, lpcbData, false)
 }
 
 pub(crate) fn RegQueryValueExW(
@@ -1342,7 +768,7 @@ pub(crate) fn RegQueryValueExW(
     lpData: u64,
     lpcbData: u64,
 ) -> u32 {
-    query_value_impl(hKey, lpValueName, lpType, lpData, lpcbData, true)
+    read_value_impl(hKey, 0, lpValueName, None, lpType, lpData, lpcbData, true)
 }
 
 pub(crate) fn RegGetValueA(
@@ -1354,7 +780,7 @@ pub(crate) fn RegGetValueA(
     pvData: u64,
     pcbData: u64,
 ) -> u32 {
-    get_value_impl(hKey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData, false)
+    read_value_impl(hKey, lpSubKey, lpValue, Some(dwFlags), pdwType, pvData, pcbData, false)
 }
 
 pub(crate) fn RegGetValueW(
@@ -1366,7 +792,7 @@ pub(crate) fn RegGetValueW(
     pvData: u64,
     pcbData: u64,
 ) -> u32 {
-    get_value_impl(hKey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData, true)
+    read_value_impl(hKey, lpSubKey, lpValue, Some(dwFlags), pdwType, pvData, pcbData, true)
 }
 
 pub(crate) fn RegSetValueExA(
@@ -1400,21 +826,19 @@ pub(crate) fn RegDeleteValueW(hKey: u64, lpValueName: u64) -> u32 {
 }
 
 pub(crate) fn RegDeleteKeyA(hKey: u64, lpSubKey: u64) -> u32 {
-    delete_key_impl(hKey, lpSubKey, false)
+    delete_key_impl(hKey, lpSubKey, false, 0, 0)
 }
 
 pub(crate) fn RegDeleteKeyW(hKey: u64, lpSubKey: u64) -> u32 {
-    delete_key_impl(hKey, lpSubKey, true)
+    delete_key_impl(hKey, lpSubKey, true, 0, 0)
 }
 
 pub(crate) fn RegDeleteKeyExA(hKey: u64, lpSubKey: u64, samDesired: u32, reserved: u32) -> u32 {
-    if reserved != 0 || !matches!(samDesired, 0 | 0x100 | 0x200) { return ERROR_INVALID_PARAMETER; }
-    delete_key_impl(hKey, lpSubKey, false)
+    delete_key_impl(hKey, lpSubKey, false, samDesired, reserved)
 }
 
 pub(crate) fn RegDeleteKeyExW(hKey: u64, lpSubKey: u64, samDesired: u32, reserved: u32) -> u32 {
-    if reserved != 0 || !matches!(samDesired, 0 | 0x100 | 0x200) { return ERROR_INVALID_PARAMETER; }
-    delete_key_impl(hKey, lpSubKey, true)
+    delete_key_impl(hKey, lpSubKey, true, samDesired, reserved)
 }
 
 pub(crate) fn RegDeleteTreeA(hKey: u64, lpSubKey: u64) -> u32 {
@@ -1437,9 +861,7 @@ pub(crate) fn RegRenameKey(hKey: u64, lpSubKey: u64, lpNewName: u64)->u32 {
             Some(path)
         };
         let now = rt::clock();
-        with_registry(|r| r.at_key(hKey, sub.as_deref(), DELETE, |r, k| r.rename(k, &name, now)))
-            .err()
-            .unwrap_or(ERROR_SUCCESS)
+        with_registry(|r| ffi::wrg_rename_key(r.key(hKey), bytes(sub.as_deref()), name.as_bytes(), now))
     })
 }
 
@@ -1613,7 +1035,14 @@ pub(crate) fn RegFlushKey(hKey: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aluminos_win64::registry::{ERROR_FILE_NOT_FOUND, HKEY_CURRENT_USER as HKCU};
+    use aluminos_win64::registry::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, HKEY_CURRENT_USER as HKCU, REG_CREATED_NEW_KEY,
+    };
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const KEY_ALL: u32 = 0xf003f;
+    const LAST_SET: u32 = 4;
+    const ERROR_KEY_DELETED: u32 = 1018;
 
     // The FFI core has a single process-wide session.
     static TEST: Mutex<()> = Mutex::new(());
@@ -1622,7 +1051,7 @@ mod tests {
         let _lock = TEST.lock();
         test();
         retire_process(rt::pid());
-        assert!(core_reg::wreg_mark_persisted(core_reg::wreg_epoch()));
+        with_registry(|r| assert!(wrg_mark_persisted(r.store, wrg_epoch(r.store))));
         reset_process();
         assert!(REGISTRY.lock().is_none());
     }
@@ -1703,11 +1132,11 @@ mod tests {
                 fresh
             });
             let bytes = serialize_snapshot();
-            assert!(core_reg::wreg_dirty());
+            assert!(with_registry(|r| wrg_dirty(r.store)));
             persist_snapshot(|data| data == bytes).unwrap();
             reset_process();
             restore_snapshot(&bytes).unwrap();
-            assert!(!core_reg::wreg_dirty());
+            assert!(!with_registry(|r| wrg_dirty(r.store)));
             with_registry(|r| {
                 let key = r.open_key(HKCU, Some(r"test\a")).unwrap();
                 assert_ne!(old, key);
@@ -1744,7 +1173,7 @@ mod tests {
             with_registry(|r| {
                 assert_eq!(r.query_value(dup, None), Err(ERROR_ACCESS_DENIED));
                 assert_eq!(r.delete_open_key(h, 4), Err(ERROR_ACCESS_DENIED));
-                r.rename(h, "Moved", 5).unwrap();
+                assert_eq!(ffi::wrg_rename_key(r.key(h), b"", b"Moved", 5), 0);
                 assert_eq!(r.open_key(HKCU, Some("Tree")), Err(ERROR_FILE_NOT_FOUND));
                 assert_eq!(r.query_value(child, None), Ok(RegValue::Dword(12)));
                 r.set_value(dup, None, RegValue::Dword(77), 6).unwrap();
@@ -1758,7 +1187,7 @@ mod tests {
                 r.delete_tree(live, None, 11).unwrap();
                 assert_eq!(r.open_key(live, Some("Child")), Err(ERROR_FILE_NOT_FOUND));
                 assert_eq!(r.query_value(live, None), Err(ERROR_FILE_NOT_FOUND));
-                assert_eq!(r.image.open_handle_count(), 0);
+                assert_eq!(wrg_retire_process(r.store, r.pid), 6);
             });
         })
     }
@@ -1770,17 +1199,17 @@ mod tests {
                 || with_registry(|r| r.set_value(HKCU, None, RegValue::Dword(1), 1)).unwrap();
             mutate();
             assert_eq!(persist_snapshot(|_| false), Err(1016));
-            assert!(core_reg::wreg_dirty());
+            assert!(with_registry(|r| wrg_dirty(r.store)));
             reset_process();
-            assert!(core_reg::wreg_dirty());
+            assert!(with_registry(|r| wrg_dirty(r.store)));
             persist_snapshot(|_| {
                 mutate();
                 true
             })
             .unwrap();
-            assert!(core_reg::wreg_dirty());
+            assert!(with_registry(|r| wrg_dirty(r.store)));
             persist_snapshot(|_| true).unwrap();
-            assert!(!core_reg::wreg_dirty());
+            assert!(!with_registry(|r| wrg_dirty(r.store)));
         })
     }
 
@@ -1813,37 +1242,167 @@ mod tests {
         })
     }
 
+    fn ptr<T>(v: &mut T) -> u64 {
+        core::ptr::from_mut(v) as u64
+    }
+
     #[test]
-    fn limits_fail_without_leaking_transient_handles() {
+    fn guest_value_sizes_and_short_buffers() {
         session(|| {
+            let (h, _) = with_registry(|r| r.create_key(HKCU, Some("Data"), None, 1)).unwrap();
+            let text = [0xe9u8, 0];
+            assert_eq!(RegSetValueExA(h, 0, 0, 1, text.as_ptr() as u64, 2), 0);
+            let mut size = 0u32;
+            let mut kind = 0u32;
+            assert_eq!(
+                RegQueryValueExW(h, 0, 0, ptr(&mut kind), 0, ptr(&mut size)),
+                0
+            );
+            assert_eq!((kind, size), (1, 4));
+            let mut data = [0xffu8; 5];
+            let mut name = [1u16; 2];
+            let mut units = 1u32;
+            assert_eq!(
+                RegEnumValueW(
+                    h,
+                    0,
+                    ptr(&mut name),
+                    ptr(&mut units),
+                    0,
+                    0,
+                    ptr(&mut data),
+                    ptr(&mut size)
+                ),
+                0
+            );
+            assert_eq!(
+                (units, name, size, data),
+                (0, [0, 1], 4, [0xe9, 0, 0, 0, 0xff])
+            );
+            size = 2;
+            data.fill(0xff);
+            assert_eq!(
+                RegGetValueW(
+                    h,
+                    0,
+                    0,
+                    RRF_ZEROONFAILURE,
+                    0,
+                    ptr(&mut data),
+                    ptr(&mut size)
+                ),
+                ERROR_MORE_DATA
+            );
+            assert_eq!((size, data), (4, [0, 0, 0xff, 0xff, 0xff]));
+            assert_eq!(RegDeleteValueW(h, 0), 0);
+            assert_eq!(
+                RegGetValueA(
+                    h,
+                    0,
+                    0,
+                    RRF_ZEROONFAILURE,
+                    0,
+                    ptr(&mut data),
+                    ptr(&mut size)
+                ),
+                ERROR_FILE_NOT_FOUND
+            );
+            assert_eq!(data, [0, 0, 0, 0, 0xff]);
+            assert_eq!(RegCloseKey(h), 0);
+        })
+    }
+
+    #[test]
+    fn guest_name_and_class_lengths_exclude_terminators() {
+        session(|| {
+            let parent = with_registry(|r| {
+                let (h, _) = r.create_key(HKCU, Some("Enum"), None, 1).unwrap();
+                let (c, _) = r.create_key(h, Some("A🚀"), Some("Class"), 123).unwrap();
+                r.close_key(c).unwrap();
+                h
+            });
+            let mut name = [0u16; 4];
+            let mut class = [0u16; 6];
+            let mut units = 4u32;
+            let mut cls = 6u32;
+            let mut time = 0u64;
+            assert_eq!(
+                RegEnumKeyExW(
+                    parent,
+                    0,
+                    ptr(&mut name),
+                    ptr(&mut units),
+                    0,
+                    ptr(&mut class),
+                    ptr(&mut cls),
+                    ptr(&mut time)
+                ),
+                0
+            );
+            assert_eq!((units, cls, time), (3, 5, 123));
+            assert_eq!(name, [65, 0xd83d, 0xde80, 0]);
+            assert_eq!(class, [67, 108, 97, 115, 115, 0]);
+            let mut ansi = [0xffu8; 3];
+            units = 2;
+            assert_eq!(
+                RegEnumKeyExA(parent, 0, ptr(&mut ansi), ptr(&mut units), 0, 0, 0, 0),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(ansi, [0xff; 3]);
+            units = 3;
+            assert_eq!(
+                RegEnumKeyExA(parent, 0, ptr(&mut ansi), ptr(&mut units), 0, 0, 0, 0),
+                0
+            );
+            assert_eq!((units, ansi), (2, *b"A?\0"));
+            let mut count = 0u32;
+            assert_eq!(
+                RegQueryInfoKeyW(
+                    parent,
+                    0,
+                    0,
+                    0,
+                    ptr(&mut count),
+                    ptr(&mut units),
+                    ptr(&mut cls),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!((count, units, cls), (1, 3, 5));
+            assert_eq!(
+                RegDeleteTreeA(parent, b"\0".as_ptr() as u64),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(RegDeleteTreeA(parent, 0), 0);
+            assert_eq!(RegCloseKey(parent), 0);
+        })
+    }
+
+    #[test]
+    fn deep_keys_and_dynamic_handles_survive_snapshot() {
+        session(|| {
+            let path = "a\\".repeat(1100);
+            let image = with_registry(|r| {
+                let (h, _) = r.create_key(HKCU, Some(&path), None, 1).unwrap();
+                r.set_value(h, None, RegValue::Dword(17), 2).unwrap();
+                for _ in 0..513 {
+                    r.open_key(HKCU, None).unwrap();
+                }
+                assert_eq!(wrg_retire_process(r.store, r.pid), 514);
+                r.snapshot().unwrap().0
+            });
+            persist_snapshot(|bytes| bytes == image).unwrap();
+            reset_process();
+            restore_snapshot(&image).unwrap();
             with_registry(|r| {
-                let deep = "a\\".repeat(129);
-                assert_eq!(
-                    r.create_key(HKCU, Some(&deep), None, 1),
-                    Err(ERROR_NOT_ENOUGH_MEMORY)
-                );
-                let mut handles = Vec::new();
-                for _ in 0..512 {
-                    handles.push(r.open_key(HKCU, None).unwrap());
-                }
-                assert_eq!(r.open_key(HKCU, None), Err(ERROR_NOT_ENOUGH_MEMORY));
-                for handle in handles {
-                    r.close_key(handle).unwrap();
-                }
-                while r.locations.len() < MAX_CHILDREN + RootHive::ALL.len() {
-                    let path = alloc::format!("node{}", r.locations.len());
-                    let (h, _) = r.create_key(HKCU, Some(&path), None, 1).unwrap();
-                    r.close_key(h).unwrap();
-                }
-                assert_eq!(
-                    r.create_key(HKCU, Some("Overflow"), None, 1),
-                    Err(ERROR_NOT_ENOUGH_MEMORY)
-                );
-                assert_eq!(
-                    r.open_key(HKCU, Some("Overflow")),
-                    Err(ERROR_FILE_NOT_FOUND)
-                );
-                assert!(Payloads::deserialize(&r.image.serialize()).is_ok());
+                let h = r.open_key(HKCU, Some(&path)).unwrap();
+                assert_eq!(r.query_value(h, None), Ok(RegValue::Dword(17)));
+                r.close_key(h).unwrap();
             });
         })
     }

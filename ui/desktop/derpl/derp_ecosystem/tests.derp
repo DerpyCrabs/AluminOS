@@ -1,0 +1,404 @@
+import c_abi.{ eco_shell_init, eco_shell_set_app_icon, eco_shell_set_font, eco_shell_set_wallpaper, eco_shell_popup_size, eco_shell_shutdown, eco_shell_set_viewport, eco_shell_push_output, eco_shell_set_status, eco_shell_set_details, eco_shell_begin_windows, eco_shell_push_window, eco_shell_end_windows, eco_shell_set_wifi_entry, eco_shell_set_clipboard_entry, eco_shell_open_menu, eco_shell_close_menu, eco_shell_active_menu, eco_shell_render_panel, eco_shell_render_decoration, eco_shell_render_popup, eco_shell_panel_pixels, eco_shell_decor_pixels, eco_shell_popup_pixels, eco_shell_panel_regions, eco_shell_decor_regions, eco_shell_pointer, eco_shell_key, eco_shell_focus };
+import model.{ EcoPixels, EcoRegion, EcoRegions, EcoAction, EcoOutputInfo, EcoWindowInfo, EcoStatus };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq };
+import shell.launcher_search.{ fold };
+import shell.launcher.{ Choice, search };
+import shell.panel_model.{ battery_icon, network_icon };
+import shell.lucide.{ Glyph };
+import shell.network.{ prompt };
+import model.{ Model, Entry, Input, act, workspace };
+import events.{ key };
+import shell.time_applet.{ TimeModel };
+import std.alloc.str.{ StrBuf };
+
+@extern("C") fn fopen(path: *u8, mode: *u8) -> *mut u8;
+@extern("C") fn fread(dst: *mut u8, size: usize, count: usize, file: *mut u8) -> usize;
+@extern("C") fn fclose(file: *mut u8) -> i32;
+fn load(path: *u8) -> Vec[u8] can(Alloc, Ffi, Panic) {
+    let file = fopen(path, c_literal("rb"));
+    assert(!ptr_is_null(file));
+    defer { let _ = fclose(file); }
+    var bytes = match Vec::[u8].filled(1048576usize, 0u8) { Ok(v) => move v, Err(_) => panic("allocation") };
+    let n = fread(bytes.as_mut_ptr(), 1, bytes.len(), file);
+    assert(n != 0 && n < bytes.len());
+    bytes.truncate(n);
+    return move bytes;
+}
+fn find(r: EcoRegions, target: u64, n: usize) -> EcoRegion can(Panic) {
+    let items = trust(RawPtr) { slice_from_raw(r.ptr, r.count) };
+    var i = 0usize;
+    for b in items {
+        if b.target != target { continue; }
+        if i == n { assert(b.width > 0 && b.height > 0); return b; }
+        i += 1usize;
+    }
+    panic("missing region");
+}
+fn pixels(p: EcoPixels, w: u32, h: u32, opaque: bool) can(Panic) {
+    assert(!ptr_is_null(p.ptr));
+    assert_eq(p.width, w);
+    assert_eq(p.height, h);
+    assert_eq(p.stride, w * 4u32);
+    let bytes = trust(RawPtr) { slice_from_raw(p.ptr, (p.stride * h) as usize) };
+    var visible = false;
+    var translucent = false;
+    var i = 0usize;
+    while i < bytes.len() {
+        let a = bytes[i + 3];
+        assert(bytes[i] <= a && bytes[i + 1] <= a && bytes[i + 2] <= a);
+        if opaque { assert_eq(a, 255u8); }
+        if bytes[i] > 0 { visible = true; }
+        if a > 0 && a < 255 { translucent = true; }
+        i += 4;
+    }
+    assert(visible);
+    assert(opaque || translucent);
+}
+fn click(view: u64, x: i32, y: i32, button: u32) -> EcoAction {
+    let _ = eco_shell_pointer(view, 0, x, y, button);
+    return eco_shell_pointer(view, 1, x, y, button);
+}
+fn hit(view: u64, b: EcoRegion) -> EcoAction {
+    return click(view, b.x + b.width as i32 / 2, b.y + b.height as i32 / 2, 1);
+}
+fn windows(grouped: bool, focused: bool, full: bool) can(Alloc, Panic) {
+    eco_shell_begin_windows();
+    let w = EcoWindowInfo { id: 11, group: 9, focused: if focused { 1u32 } else { 0u32 }, active: 11, header_w: 800, header_h: if full { 320u32 } else { 32u32 }, ..default };
+    if grouped { assert(eco_shell_push_window(EcoWindowInfo { id: 12, group: 9, active: 11, tab_index: 1, application: 4, header_w: 800, header_h: 32, ..default })); }
+    assert(eco_shell_push_window(w));
+    assert(eco_shell_end_windows());
+}
+fn sample(p: EcoPixels, x: u32, y: u32) -> u32 {
+    let b = trust(RawPtr) { slice_from_raw(p.ptr, (p.stride * p.height) as usize) };
+    let i = (p.stride * y + x * 4u32) as usize;
+    return (b[i + 2usize] as u32 << 24u32) | (b[i + 1usize] as u32 << 16u32) | (b[i] as u32 << 8u32) | b[i + 3usize] as u32;
+}
+fn icon_hash(p: EcoPixels) -> u32 {
+    var hash = 0u32;
+    for y in 8u32..24u32 {
+        for x in 8u32..24u32 { hash = hash *% 31u32 +% sample(p, x, y); }
+    }
+    return hash;
+}
+fn application_icons(status: EcoStatus) can(Alloc, Ffi, Block, Panic) {
+    eco_shell_set_viewport(1280, 720);
+    windows(false, true, false);
+    assert(eco_shell_render_decoration(51, 11));
+    let generic = icon_hash(eco_shell_decor_pixels());
+    let empty = null_ptr::[u8]();
+    assert(!eco_shell_set_app_icon(1, empty, 1));
+    assert(!eco_shell_set_app_icon(1, c_literal("x"), 0));
+    assert(!eco_shell_set_app_icon(1, c_literal("x"), 1048577));
+    assert(!eco_shell_set_app_icon(1, c_literal("bad"), 3));
+    let doc = "<?xml version='1.0'?><svg viewBox='0 0 8 8'><rect width='8' height='8' fill='#d94277'/></svg>";
+    var source = try StrBuf.from_slice(doc) else |err| panic("allocation");
+    assert(eco_shell_set_app_icon(1, source.as_ptr(), source.len()));
+    (move source).dispose();
+    assert(eco_shell_render_panel());
+    assert_eq(sample(eco_shell_panel_pixels(), 162, 704), 0xd94277ffu32);
+    assert(eco_shell_render_decoration(51, 11));
+    assert_eq(sample(eco_shell_decor_pixels(), 16, 16), 0xd94277ffu32);
+    windows(true, true, false);
+    assert(eco_shell_render_decoration(51, 11));
+    assert_eq(sample(eco_shell_decor_pixels(), 16, 16), 0xd94277ffu32);
+    assert_eq(sample(open(1), 25, 90), 0xd94277ffu32);
+    eco_shell_close_menu();
+
+    let png = "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\xc8\x56\xfc\xf0\x1f\x00\x04\xf3\x02\x7c\x05\x9c\x26\xc7\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    assert(eco_shell_set_app_icon(1, trust(RawPtr) { raw_ptr(png[0]) }, png.len()));
+    assert(eco_shell_render_panel());
+    assert_eq(sample(eco_shell_panel_pixels(), 162, 704), 0x6b21f0ffu32);
+    assert(eco_shell_set_app_icon(1, empty, 0));
+    windows(false, true, false);
+    assert(eco_shell_render_decoration(51, 11));
+    assert_eq(icon_hash(eco_shell_decor_pixels()), generic);
+    for id in [4u32, 901u32] {
+        eco_shell_begin_windows();
+        assert(eco_shell_push_window(EcoWindowInfo { id: 11, application: id, header_w: 800, header_h: 64, ..default }));
+        assert(eco_shell_end_windows());
+        assert(eco_shell_render_decoration(51, 11));
+        assert_eq(icon_hash(eco_shell_decor_pixels()), generic);
+    }
+    assert(eco_shell_set_app_icon(901, trust(RawPtr) { raw_ptr(png[0]) }, png.len()));
+    assert(eco_shell_render_decoration(51, 11));
+    assert_eq(sample(eco_shell_decor_pixels(), 16, 16), 0x6b21f0ffu32);
+    var scaled = status;
+    scaled.ui_scale_pct = 200;
+    eco_shell_set_status(scaled);
+    assert(eco_shell_render_decoration(51, 11));
+    assert_eq(sample(eco_shell_decor_pixels(), 45, 45), 0x6b21f0ffu32);
+    eco_shell_set_status(status);
+    assert(eco_shell_set_app_icon(901, empty, 0));
+    windows(false, true, false);
+
+    for id in 100u32..228u32 { assert(eco_shell_set_app_icon(id, c_literal("<svg/>"), 6)); }
+    assert(!eco_shell_set_app_icon(1, c_literal("<svg/>"), 6));
+    assert(eco_shell_set_app_icon(153, empty, 0));
+    let icon = load(c_literal("../../../../resources/icons/derpbird.svg"));
+    defer (move icon).dispose();
+    assert(eco_shell_set_app_icon(1, icon.as_ptr(), icon.len()));
+    assert(eco_shell_render_decoration(51, 11));
+    assert_eq(sample(eco_shell_decor_pixels(), 17, 16), 0xf6dc80ffu32);
+}
+fn desktop(status: EcoStatus) can(Alloc, Ffi, Block, Panic) {
+    eco_shell_set_viewport(1280, 720);
+    windows(false, true, false);
+    assert(eco_shell_render_panel());
+    assert_eq(sample(eco_shell_panel_pixels(), 0, 0), 0x1c1c1fffu32);
+    let forest = load(c_literal("../../../../resources/wallpapers/forest.webp"));
+    defer (move forest).dispose();
+    assert(eco_shell_set_wallpaper(forest.as_ptr(), forest.len()));
+    assert(eco_shell_render_panel());
+    let p = eco_shell_panel_pixels();
+    pixels(p, 1280, 720, true);
+    let color = sample(p, 640, 360);
+    assert(color != 0x1c1c1fffu32 && color != sample(p, 300, 120));
+    assert_eq(sample(p, 640, 688), 0x151517ffu32);
+    let r = eco_shell_panel_regions();
+    let bar = find(r, 0, 0);
+    assert(bar.y == 688 && bar.width == 1280 && bar.height == 32);
+    for id in 1u64..4u64 {
+        let b = find(r, id, 0);
+        let a = hit(2, b);
+        assert(a.kind == 1 && a.arg0 == id && a.arg2 == b.x as u32 && a.arg3 == b.y as u32);
+    }
+    assert(hit(2, find(r, 65538, 0)) == workspace(0, 2));
+    assert(click(2, 200, 704, 1) == act(5, 11));
+    let context = click(2, 200, 704, 2);
+    assert(context.kind == 1 && context.arg0 == 8 && context.arg1 == 11);
+    assert(click(2, 1276, 704, 1) == act(9, 0));
+    assert(click(2, 1070, 704, 1).arg0 == 4);
+    assert(click(2, 1044, 704, 1).arg0 == 7);
+    assert(click(2, 1236, 704, 1).arg0 == 5);
+    windows(false, false, false);
+    assert(eco_shell_render_panel());
+    assert_eq(sample(eco_shell_panel_pixels(), 640, 360), color);
+    assert(click(2, 200, 704, 1) == act(4, 11));
+    let folds = load(c_literal("../../../../resources/wallpapers/folds.webp"));
+    defer (move folds).dispose();
+    assert(eco_shell_set_wallpaper(folds.as_ptr(), folds.len()));
+    assert(!eco_shell_set_wallpaper(folds.as_ptr(), 3));
+    var scaled = status;
+    scaled.ui_scale_pct = 150;
+    eco_shell_set_status(scaled);
+    eco_shell_set_viewport(1700, 600);
+    assert(eco_shell_push_output(EcoOutputInfo { width: 800, height: 500, ..default }));
+    assert(eco_shell_push_output(EcoOutputInfo { x: 800, y: 20, width: 900, height: 580, output: 2, ..default }));
+    assert(eco_shell_render_panel());
+    let r2 = eco_shell_panel_regions();
+    assert_eq(find(r2, 0, 1).y, 552i32);
+    assert_eq(find(r2, 1, 1).width, 39u32);
+    assert(hit(2, find(r2, 66050, 0)) == workspace(2, 2));
+    let start = hit(2, find(r2, 1, 1));
+    assert(start.arg0 == 1 && start.arg2 > 800);
+    assert(eco_shell_open_menu(1, 60, 0));
+    assert(eco_shell_render_panel());
+    for i in 0usize..3usize { let _ = press(40); }
+    assert(press(13) == workspace(2, 2));
+    eco_shell_close_menu();
+    let multi = eco_shell_panel_pixels();
+    assert_eq(sample(multi, 850, 10), 0x1c1c1fffu32);
+    assert_eq(sample(multi, 1300, 552), 0x151517ffu32);
+    assert(sample(multi, 1250, 310) != color && sample(multi, 1250, 310) != sample(multi, 50, 45));
+    eco_shell_set_status(status);
+    eco_shell_set_viewport(1280, 720);
+    assert(eco_shell_render_panel());
+}
+fn captions() can(Alloc, Ffi, Block, Panic) {
+    windows(false, true, true);
+    assert(eco_shell_render_decoration(51, 11));
+    let single = eco_shell_decor_pixels();
+    assert(single.height == 320 && sample(single, 400, 34) == 0);
+    assert_eq(sample(single, 400, 30), 0x1c1c1fffu32);
+    assert_eq(sample(single, 400, 31), 0x333336ffu32);
+    let r = eco_shell_decor_regions();
+    assert_eq(find(r, 100, 0).height, 32u32);
+    assert(hit(51, find(r, 102, 0)) == act(5, 11));
+    assert(hit(51, find(r, 102, 1)) == act(6, 11));
+    assert(hit(51, find(r, 103, 0)) == act(7, 11));
+    windows(true, true, false);
+    assert(eco_shell_render_decoration(51, 11));
+    let group = eco_shell_decor_regions();
+    let first = find(group, 105, 0);
+    let second = find(group, 106, 0);
+    assert(first.x < second.x && first.width >= 118 && first.width <= 210);
+    let tab = hit(51, second);
+    assert(tab.kind == 10 && tab.arg0 == 9 && tab.arg1 == 12 && tab.arg2 == 0);
+    assert(click(51, second.x + 20, 14, 4).arg2 == 1);
+    assert(click(51, second.x + second.width as i32 - 15, 16, 1) == act(7, 12));
+    assert(eco_shell_render_decoration(52, 12));
+    assert(hit(51, first).arg1 == 11);
+}
+fn open(kind: u32) -> EcoPixels can(Alloc, Ffi, Block, Panic) {
+    assert(eco_shell_open_menu(kind, 60, 11));
+    assert_eq(eco_shell_active_menu(), kind);
+    let size = eco_shell_popup_size(kind, 100);
+    let w = (size >> 32u64) as u32;
+    let h = (size & 4294967295u64) as u32;
+    assert(w > 0 && h > 0 && eco_shell_render_popup(w, h));
+    let p = eco_shell_popup_pixels();
+    pixels(p, w, h, false);
+    return p;
+}
+fn press(code: u32) -> EcoAction can(Alloc, Ffi) { return eco_shell_key(60, code, true, 0, 0); }
+fn menus() can(Alloc, Ffi, Block, Panic) {
+    let launcher = open(1);
+    assert(launcher.width == 368 && launcher.height == 526);
+    assert(click(60, 90, 90, 1) == act(3, 1));
+    let _ = press(40);
+    assert(press(13) == act(3, 4));
+    let _ = press(38);
+    assert(press(13) == act(3, 1));
+    for scalar in [99u32, 109u32, 114u32] { let _ = eco_shell_key(60, 0, true, 0, scalar); }
+    assert(eco_shell_render_popup(368, 526));
+    assert(press(13) == act(3, 4));
+    assert(press(27).kind == 2);
+    assert(eco_shell_focus(60, false).kind == 2);
+    let _ = open(2);
+    let mute = click(60, 30, 35, 1);
+    assert(mute.kind == 11 && mute.arg0 == 1 && mute.arg1 == 64);
+    let slide = eco_shell_pointer(60, 0, 180, 45, 1);
+    assert(slide.kind == 11 && slide.arg1 == 50);
+    assert_eq(eco_shell_pointer(60, 2, 340, 45, 1).arg1, 100u64);
+    assert_eq(eco_shell_pointer(60, 1, 0, 45, 1).arg1, 0u64);
+    let power = open(3);
+    assert(click(60, 260, 226, 1) == act(12, 2));
+    assert(click(60, 90, 384, 1) == act(19, 2));
+    assert(click(60, 70, power.height as i32 - 24, 1) == act(17, 0));
+    assert(click(60, 220, power.height as i32 - 24, 1) == act(18, 0));
+    assert(eco_shell_set_wifi_entry(0, 42, c_literal("Forest"), 6));
+    assert(eco_shell_set_wifi_entry(1, 42, c_literal("Studio"), 6));
+    let _ = open(4);
+    assert_eq(click(60, 100, 64, 1).kind, 13u32);
+    let wifi = click(60, 100, 128, 1);
+    assert(wifi.kind == 14 && wifi.arg0 == 42 && wifi.arg1 == 1);
+    assert(eco_shell_set_wifi_entry(0, 42, c_literal("Password: ***  Enter to join"), 28));
+    let _ = open(4);
+    assert_eq(press(13).kind, 0u32);
+    let calendar = open(5);
+    assert(calendar.width == 264 && calendar.height >= 250);
+    assert_eq(click(60, 238, 24, 1).kind, 0u32);
+    assert(eco_shell_render_popup(calendar.width, calendar.height));
+    assert(eco_shell_set_clipboard_entry(0, 83, c_literal("First"), 5));
+    assert(eco_shell_set_clipboard_entry(1, 99, c_literal("Second"), 6));
+    let _ = open(6);
+    assert(click(60, 40, 22, 1) == act(15, 83));
+    let _ = press(40);
+    assert(press(13) == act(15, 99));
+    let _ = open(7);
+    assert(click(60, 40, 58, 1) == act(16, 1));
+    let _ = open(8);
+    assert(click(60, 45, 20, 1) == act(7, 11));
+    assert(click(60, 45, 60, 1) == act(5, 11));
+    assert(click(60, 45, 90, 1) == act(6, 11));
+    let detach = click(60, 45, 120, 1);
+    assert(detach.kind == 10 && detach.arg0 == 9 && detach.arg1 == 11 && detach.arg2 == 1);
+    let osd = open(9);
+    assert(osd.width == 240 && osd.height == 96 && sample(osd, 60, 58) == 0x68b9ffffu32);
+    let toast = open(10);
+    assert(toast.width == 438 && sample(toast, 300, 40) == 0x252529ffu32);
+    assert_eq(click(60, 392, 40, 1).kind, 2u32);
+    eco_shell_close_menu();
+    assert_eq(eco_shell_active_menu(), 0u32);
+}
+// Immutable Rune slots are shared by all surfaces. Exercise the complete
+// lifecycle in one owner session and keep the backing buffers alive.
+@test
+fn shell_abi() can(Alloc, Ffi, Block, Panic) {
+    let regular = load(c_literal("../../../../resources/fonts/Inter-Regular.ttf"));
+    let medium = load(c_literal("../../../../resources/fonts/Inter-Medium.ttf"));
+    let semi = load(c_literal("../../../../resources/fonts/Inter-SemiBold.ttf"));
+    let bold = load(c_literal("../../../../resources/fonts/Inter-Bold.ttf"));
+    let fallback = load(c_literal("../../../../resources/fonts/DejaVuSans.ttf"));
+    defer (move regular).dispose();
+    defer (move medium).dispose();
+    defer (move semi).dispose();
+    defer (move bold).dispose();
+    defer (move fallback).dispose();
+    assert(!eco_shell_init(null_ptr::[u8](), 0));
+    assert(!eco_shell_init(c_literal("bad"), 3));
+    assert(eco_shell_init(regular.as_ptr(), regular.len()));
+    assert(!eco_shell_set_font(1, c_literal("bad"), 3));
+    defer eco_shell_shutdown();
+    assert(eco_shell_set_font(1, medium.as_ptr(), medium.len()));
+    assert(eco_shell_set_font(2, semi.as_ptr(), semi.len()));
+    assert(eco_shell_set_font(3, bold.as_ptr(), bold.len()));
+    assert(eco_shell_set_font(4, fallback.as_ptr(), fallback.len()));
+    assert(!eco_shell_set_font(16, fallback.as_ptr(), fallback.len()));
+    let status = EcoStatus { network_online: 1, wifi_connected: 1, volume: 64, audio_avail: 1, battery_pct: 78, unread_notices: 2, ..default };
+    eco_shell_set_status(status);
+    eco_shell_set_details(1797518640, 34, 57);
+    application_icons(status);
+    desktop(status);
+    captions();
+    menus();
+}
+
+@test
+fn launcher_folds_and_orders() can(Alloc, Ffi, Panic) {
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    assert(fold("  CáMÈRA  ", inout text));
+    assert(slice_eq(text.as_slice(), "camera"));
+    var m = Model.new();
+    defer (move m).dispose();
+    var hits = Vec::[Choice].new();
+    defer (move hits).dispose();
+    m.query.append("cAm");
+    assert(search(m, inout hits) == Ok(()));
+    assert(hits.len() == 1 && hits.as_slice()[0].action == act(3, 4));
+    m.query.clear();
+    m.query.append("workspace 3");
+    m.out.output = 6;
+    hits.clear();
+    assert(search(m, inout hits) == Ok(()));
+    assert(hits.as_slice()[0].action == workspace(6, 3));
+}
+
+@test
+fn text_input_and_scalar_deletion() can(Alloc, Ffi, Panic) {
+    var m = Model.new();
+    defer (move m).dispose();
+    m.input = Input { popup: 77, menu: 1, ..default };
+    let _ = key(inout m, 77, 0, true, 0, 233);
+    let _ = key(inout m, 77, 0, true, 0, 26481);
+    let _ = key(inout m, 77, 0, true, 0, 128038);
+    assert(slice_eq(m.query.as_slice(), "é東🐦"));
+    let _ = key(inout m, 77, 8, true, 0, 0);
+    let _ = key(inout m, 77, 0, true, 0, 55296);
+    let _ = key(inout m, 77, 0, true, 1, 65);
+    let _ = key(inout m, 77, 0, false, 0, 66);
+    let _ = key(inout m, 78, 0, true, 0, 67);
+    assert(slice_eq(m.query.as_slice(), "é東"));
+    let _ = key(inout m, 77, 8, true, 0, 0);
+    assert(slice_eq(m.query.as_slice(), "é"));
+}
+@test
+fn calendar_civil_seconds() can(Panic) {
+    let epoch = TimeModel.civil(0, 0);
+    assert(epoch.year == 1970 && epoch.index == 0 && epoch.today == 1 && epoch.first == 3);
+    let leap = TimeModel.civil(1709164800, 0);
+    assert(leap.year == 2024 && leap.index == 1 && leap.today == 29 && leap.count == 29);
+    let century = TimeModel.civil(4102444800, 1);
+    assert(century.year == 2100 && century.index == 1 && century.today == 0 && century.count == 28);
+    let previous = TimeModel.civil(0, -1);
+    assert(previous.year == 1969 && previous.index == 11 && previous.count == 31);
+}
+@test
+fn host_icons() can(Panic) {
+    assert(network_icon(EcoStatus { ..default }) == Glyph.Offline);
+    assert(network_icon(EcoStatus { network_online: 1, ..default }) == Glyph.Ethernet);
+    assert(network_icon(EcoStatus { wifi_connected: 1, ..default }) == Glyph.Wifi);
+    assert(battery_icon(EcoStatus { battery_pct: 15, ..default }) == Glyph.BatteryLow);
+    assert(battery_icon(EcoStatus { battery_pct: 16, charging: 1, ..default }) == Glyph.BatteryCharging);
+}
+@test
+fn network_prompt_is_masked() can(Panic) {
+    var item = Entry { ..default };
+    for text in ["Password:   Enter to join", "Password: ****  Enter to join", "Password: wifi  Enter to join", "Password:  Enter to join"] {
+        item.len = text.len();
+        for i in 0usize..text.len() { item.bytes[i] = text[i]; }
+        assert_eq(prompt(item), text.len() == 25 || text.len() == 29 && text[10] == 42);
+    }
+}

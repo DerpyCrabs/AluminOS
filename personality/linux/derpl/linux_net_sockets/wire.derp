@@ -1,0 +1,138 @@
+pub const UNIX: u32 = 1;
+pub const INET: u32 = 2;
+pub const INET6: u32 = 10;
+pub const STREAM: u32 = 1;
+pub const DGRAM: u32 = 2;
+pub const SEQPACKET: u32 = 5;
+pub const FLAGS: u32 = 0x80800;
+pub const PEEK: u32 = 2;
+pub const CTRUNC: u32 = 8;
+pub const TRUNC: u32 = 32;
+pub const CMSG_CLOEXEC: u32 = 0x40000000;
+pub const AGAIN: i64 = -11;
+pub const NOMEM: i64 = -12;
+pub const BADFD: i64 = -9;
+pub const INVALID: i64 = -22;
+pub const NOTCONN: i64 = -107;
+pub const REFUSED: i64 = -111;
+
+pub fn get32(src: Slice[u8], i: usize) -> u32 {
+    var v = 0u32;
+    for k in 0usize..4usize { v |= (src[i + k] as u32) << ((k * 8) as u32); }
+    return v;
+}
+pub fn put32(dst: MutSlice[u8], i: usize, v: u32) {
+    for k in 0usize..4usize { dst[i + k] = (v >> ((k * 8) as u32)) as u8; }
+}
+fn big(src: Slice[u8], i: usize, n: usize) -> u32 {
+    var v = 0u32;
+    for k in 0usize..n { v = (v << 8) | (src[i + k] as u32); }
+    return v;
+}
+
+// Length counts sun_path bytes including the pathname terminator. Abstract
+// keys retain embedded and trailing zero bytes. IPv6 scope uses host order.
+@repr(C)
+pub struct Address {
+    pub family: u32 = 0, pub service: u16 = 0, pub length: u16 = 0,
+    pub flow: u32 = 0, pub scope: u32 = 0, pub bytes: [u8; 109] = [0u8; 109],
+}
+pub fn local(family: u32) -> Address { return Address { family: family, ..default }; }
+pub fn ipv4(ip: u32, service: u16) -> Address {
+    var a = Address { family: INET, service: service, ..default };
+    for i in 0usize..4usize { a.bytes[i] = (ip >> ((24 - 8 * i) as u32)) as u8; }
+    return a;
+}
+pub fn decode(src: Slice[u8]) -> Result[Address, i64] {
+    if src.len() < 2 { return Err(INVALID); }
+    let family = (src[0] as u32) | ((src[1] as u32) << 8);
+    var a = local(family);
+    if family == UNIX {
+        if src.len() > 110 { return Err(INVALID); }
+        if src.len() == 2 { return Ok(a); }
+        var n = 0usize;
+        while n < src.len() - 2 {
+            if src[2] != 0 && src[2 + n] == 0 { break; }
+            a.bytes[n] = src[2 + n];
+            n += 1;
+        }
+        if src[2] != 0 { n += 1; }
+        a.length = n as u16;
+        return Ok(a);
+    }
+    if family != INET && family != INET6 { return Err(-97); }
+    if family == INET {
+        if src.len() < 16 { return Err(INVALID); }
+        return Ok(ipv4(big(src, 4, 4), big(src, 2, 2) as u16));
+    }
+    if src.len() < 28 { return Err(INVALID); }
+    a.service = big(src, 2, 2) as u16;
+    a.flow = big(src, 4, 4);
+    a.scope = get32(src, 24);
+    for i in 0usize..16usize { a.bytes[i] = src[8 + i]; }
+    return Ok(a);
+}
+pub fn encode(a: Address, dst: MutSlice[u8]) -> i64 {
+    var b = [0u8; 111];
+    b[0] = a.family as u8;
+    var n = 0usize;
+    if a.family == UNIX {
+        if a.length > 109 || (a.length == 109 && (a.bytes[0] == 0 || a.bytes[108] != 0)) { return INVALID; }
+        n = 2 + a.length as usize;
+        for i in 2usize..n { b[i] = a.bytes[i - 2]; }
+    } else {
+        b[2] = (a.service >> 8) as u8;
+        b[3] = a.service as u8;
+        if a.family == INET {
+            n = 16;
+            for i in 0usize..4usize { b[4 + i] = a.bytes[i]; }
+        } else if a.family == INET6 {
+            n = 28;
+            for i in 0usize..16usize { b[8 + i] = a.bytes[i]; }
+            for i in 0usize..4usize {
+                b[4 + i] = (a.flow >> ((24 - 8 * i) as u32)) as u8;
+                b[24 + i] = (a.scope >> ((8 * i) as u32)) as u8;
+            }
+        } else { return -97; }
+    }
+    for i in 0usize..min(n, dst.len()) { dst[i] = b[i]; }
+    return n as i64;
+}
+pub fn same(a: Address, b: Address) -> bool {
+    if a.length != b.length || a.length == 0 { return false; }
+    for i in 0usize..(a.length as usize) { if a.bytes[i] != b.bytes[i] { return false; } }
+    return true;
+}
+
+// LP64 cmsghdr. The final header may end before its trailing alignment gap.
+// With an empty destination the caller can size the FD lookup in one pass.
+pub fn parse(control: Slice[u8], fds: MutSlice[u64]) -> i64 {
+    var at = 0usize;
+    var count = 0usize;
+    if control.len() > 0 && control.len() < 16 { return INVALID; }
+    while at < control.len() && control.len() - at >= 16 {
+        let n = (get32(control, at) as usize) | ((get32(control, at + 4) as usize) << 32);
+        if n < 16 || n > control.len() - at || (n - 16) % 4 != 0 { return INVALID; }
+        if get32(control, at + 8) != 1 || get32(control, at + 12) != 1 { return INVALID; }
+        for j in 0usize..((n - 16) / 4) {
+            let fd = get32(control, at + 16 + j * 4);
+            if fd > 0x7fffffffu32 { return BADFD; }
+            if count < fds.len() { fds[count] = fd as u64; }
+            count += 1;
+        }
+        at += (n + 7) & ~7usize;
+    }
+    return count as i64;
+}
+pub fn frame(control: MutSlice[u8], fds: Slice[u64], count: usize) -> usize {
+    if count == 0 { return 0; }
+    let n = 16usize + 4 * count;
+    let used = min(control.len(), (n + 7) & ~7usize);
+    put32(control, 0, n as u32);
+    put32(control, 4, (n >> 32) as u32);
+    put32(control, 8, 1);
+    put32(control, 12, 1);
+    for i in 0usize..count { put32(control, 16 + 4 * i, fds[i] as u32); }
+    for i in n..used { control[i] = 0; }
+    return used;
+}

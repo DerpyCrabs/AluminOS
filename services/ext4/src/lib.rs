@@ -34,6 +34,7 @@ impl ProgressState {
 pub(crate) fn prepare_device_progress<D:BlockDevice>(device:&mut D)->Result<ProgressState,Error>{
     ProgressState::from_read_wait(device.prepare_wait().map_err(Error::Io))
 }
+mod e4m_ffi;
 pub mod service_progress;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Superblock { pub blocks: u64, pub block_bytes: u32 }

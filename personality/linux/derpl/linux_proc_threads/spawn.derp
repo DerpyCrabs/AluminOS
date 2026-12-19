@@ -1,0 +1,108 @@
+import std.alloc.vec.{ Vec };
+import slots.{ Context };
+import errno.{ EINVAL, EFAULT, ENOSYS, ENOMEM };
+pub const VM: u64 = 0x100;
+pub const FILES: u64 = 0x400;
+pub const THREAD: u64 = 0x10000;
+pub const SETTLS: u64 = 0x80000;
+pub const PARENT_SETTID: u64 = 0x100000;
+pub const CHILD_CLEARTID: u64 = 0x200000;
+pub const CHILD_SETTID: u64 = 0x1000000;
+
+pub struct Job {
+    pub caller: i32 = 0, pub tid: i32 = 0, pub flags: u64 = 0, pub sp: u64 = 0,
+    pub parent_tid: u64 = 0, pub child_tid: u64 = 0, pub tls: u64 = 0, pub base: u64 = 0,
+    pub clone3: bool = false,
+}
+impl Job {
+    pub fn thread(self) -> bool { return (self.flags & THREAD) != 0; }
+    pub fn serial(self) -> bool { return !self.thread() && (self.sp == 0 || (self.flags & VM) == 0); }
+    pub fn decode(caller: i32, arm: bool, nr: u64, args: Slice[u64], size: usize) -> Result[Job, i64] {
+        var job = Job { caller: caller, ..default };
+        if nr == 435 {
+            if size < 64 { return Err(EINVAL); }
+            if args.len() < 11 { return Err(EFAULT); }
+            job.clone3 = true;
+            job.flags = args[0]; job.child_tid = args[2]; job.parent_tid = args[3]; job.tls = args[7];
+            if args[5] != 0 && args[6] != 0 {
+                job.base = args[5]; job.sp = saturating_add(args[5], args[6]);
+            }
+        } else if nr == 56 {
+            if args.len() < 5 { return Err(EFAULT); }
+            job.flags = args[0]; job.sp = args[1]; job.parent_tid = args[2];
+            job.child_tid = if arm { args[4] } else { args[3] };
+            job.tls = if arm { args[3] } else { args[4] };
+        } else if nr != 57 && nr != 58 { return Err(ENOSYS); }
+        if job.thread() && ((job.flags & VM) == 0 || job.sp == 0) { return Err(ENOSYS); }
+        return Ok(job);
+    }
+    pub fn context(self, parent: Context, region_lo: u64, region_hi: u64) -> Context {
+        var ctx = Context { fs: parent.fs, lo: parent.lo, hi: parent.hi, ..default };
+        if self.thread() {
+            if (self.flags & SETTLS) != 0 { ctx.fs = self.tls; }
+            if (self.flags & CHILD_CLEARTID) != 0 { ctx.clear_tid = self.child_tid; }
+        }
+        if self.sp != 0 {
+            let probe = saturating_sub(self.sp, 16u64);
+            if self.thread() && self.clone3 {
+                ctx.lo = self.base; ctx.hi = self.sp;
+            } else if probe >= region_lo && probe < region_hi && region_hi - region_lo <= 33554432 {
+                ctx.lo = region_lo; ctx.hi = region_hi;
+            } else {
+                ctx.lo = saturating_sub(self.sp, if self.thread() { 2097152u64 } else { 65536u64 });
+                ctx.hi = saturating_add(self.sp, 4096u64);
+            }
+        }
+        return ctx;
+    }
+    // Return the worker, spawn gate, stack, TID pins, descriptor sharing and snapshot ranges.
+    pub fn plan(self, parent: Context, rsp: u64, worker: u64, fresh: bool, out: MutSlice[u64]) {
+        out[0] = worker; out[1] = if fresh { 1 } else { 0 };
+        out[2] = if self.sp == 0 { rsp } else { self.sp };
+        out[3] = if (self.flags & PARENT_SETTID) != 0 { self.parent_tid } else { 0 };
+        out[4] = if (self.flags & CHILD_SETTID) != 0 { self.child_tid } else { 0 };
+        out[5] = if (self.flags & FILES) != 0 { 1 } else { 0 };
+        out[6] = if self.serial() { 1 } else { 0 };
+        out[7] = 0; out[8] = 0; out[9] = 0;
+        if self.sp == 0 {
+            let lo = max(parent.lo, saturating_sub(rsp, 256u64));
+            let hi = min(parent.hi, saturating_add(rsp, 4096u64));
+            if lo >= 4096 && hi <= 0x800000000000 && hi > lo { out[7] = lo; out[8] = hi - lo; }
+        }
+        if (self.flags & VM) == 0 && parent.fs != 0 { out[9] = saturating_add(parent.fs, 720u64); }
+        out[10] = parent.original;
+        out[11] = self.flags;
+    }
+}
+
+// A sibling may reap the child before the suspended caller restores its shared bytes.
+// The snapshot therefore belongs to the suspended call until resume.
+pub linear struct Snapshot {
+    pub child: i32, bytes: Vec[u8], environ: Vec[u64],
+}
+impl Snapshot {
+    pub fn save(child: i32, bytes: Slice[u8], pairs: Slice[u64]) -> Result[Snapshot, i64] can(Alloc) {
+        if pairs.len() % 2 != 0 { return Err(EINVAL); }
+        var snap = Snapshot { child: child, bytes: Vec::[u8].new(), environ: Vec::[u64].new() };
+        try snap.bytes.extend_from_slice(bytes) else |e| { (move snap).dispose(); return Err(ENOMEM); };
+        try snap.environ.extend_from_slice(pairs) else |e| { (move snap).dispose(); return Err(ENOMEM); };
+        return Ok(move snap);
+    }
+    pub fn environment(self, out: MutSlice[u64]) -> i64 {
+        if out.len() < self.environ.len() { return EFAULT; }
+        for i in 0usize..self.environ.len() { out[i] = self.environ.as_slice()[i]; }
+        return self.environ.len() as i64;
+    }
+    pub fn restore(self, bytes: MutSlice[u8], pairs: MutSlice[u64]) -> i64 {
+        if bytes.len() < self.bytes.len() { return EFAULT; }
+        let n = self.environment(pairs);
+        if n < 0 { return n; }
+        for i in 0usize..self.bytes.len() { bytes[i] = self.bytes.as_slice()[i]; }
+        return self.bytes.len() as i64;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Snapshot { child: _, bytes, environ } = move self;
+        (move bytes).dispose();
+        (move environ).dispose();
+    }
+}

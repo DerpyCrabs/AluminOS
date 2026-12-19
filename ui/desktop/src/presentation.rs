@@ -10,37 +10,43 @@ pub struct Submission<T> {
 }
 
 pub struct Slot<T> {
-    open: bool,
-    last_sequence: u64,
+    state: crate::dwm_ffi::Slot,
     ready: Option<Submission<T>>,
 }
-
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self { open: true, last_sequence: 0, ready: None }
+        Self {
+            state: Default::default(),
+            ready: None,
+        }
     }
 }
-
 impl<T> Slot<T> {
-    /// Sequence belongs to this producer lifetime, and advances at recording.
-    /// Finishing old raster after newer work cannot move the window backwards.
-    /// Rejected submissions remain caller-owned, as do displaced ready frames.
-    pub fn submit(&mut self, submission: Submission<T>) -> Result<Option<Submission<T>>, Submission<T>> {
-        if !self.open || submission.sequence <= self.last_sequence {
+    pub fn submit(
+        &mut self,
+        submission: Submission<T>,
+    ) -> Result<Option<Submission<T>>, Submission<T>> {
+        let next =
+            crate::dwm_ffi::dwm_handoff(self.state, 0, submission.sequence, submission.sequence);
+        if !next.accepted {
             return Err(submission);
         }
-        self.last_sequence = submission.sequence;
+        self.state = next.slot;
         Ok(self.ready.replace(submission))
     }
-
-    pub fn take(&mut self) -> Option<Submission<T>> {
-        self.ready.take()
+    fn release(&mut self, op: u32) -> Option<Submission<T>> {
+        let next = crate::dwm_ffi::dwm_handoff(self.state, op, 0, 0);
+        self.state = next.slot;
+        if next.returned {
+            self.ready.take()
+        } else {
+            None
+        }
     }
-
-    /// Closing is permanent. Reopening a window creates a new slot; an old
-    /// producer retaining this one can never publish into its replacement.
+    pub fn take(&mut self) -> Option<Submission<T>> {
+        self.release(1)
+    }
     pub fn close(&mut self) -> Option<Submission<T>> {
-        self.open = false;
-        self.ready.take()
+        self.release(2)
     }
 }

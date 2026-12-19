@@ -1,0 +1,4 @@
+import pool.{ Vm };
+
+// DL3101
+fn abandon(own vm: Vm) {}

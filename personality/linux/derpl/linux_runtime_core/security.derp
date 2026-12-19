@@ -1,0 +1,187 @@
+import wire.{ get };
+
+// One region per process. Fork copies the region, exec retains limits and NNP.
+// 0..6 real/effective/saved uid and gid, 6 umask, 7 NNP, 8 dumpable,
+// 9 death signal, 10..12 comm, 12..44 soft/hard pairs, 44 OOM score adjustment.
+pub const CRED_WORDS: usize = 45;
+@export("C")
+pub fn lrc_credentials(state: MutSlice[u64], uid: u32, gid: u32) -> i64 {
+    if state.len() < CRED_WORDS { return -12; }
+    for i in 0usize..3usize { state[i] = uid as u64; state[3 + i] = gid as u64; }
+    state[6] = 18; state[7] = 0; state[8] = 1; state[9] = 0; state[10] = 0x78756e696c; state[11] = 0;
+    for i in 12usize..44usize { state[i] = u64.MAX; }
+    state[18] = 8388608; state[26] = 256; state[27] = 256; state[44] = 0;
+    return 0;
+}
+fn allowed(state: Slice[u64], p: usize, id: u64) -> bool {
+    return id == 0xffffffff || id == state[p] || id == state[p + 1] || id == state[p + 2];
+}
+@export("C")
+pub fn lrc_ids(state: MutSlice[u64], nr: u64, a: u32, b: u32, c: u32, out: MutSlice[u64]) -> i64 {
+    if state.len() < CRED_WORDS { return -22; }
+    if nr == 95 { let old = state[6]; state[6] = (a & 511) as u64; return old as i64; }
+    if nr == 115 { return 0; }
+    let p = match nr { 102 | 105 | 107 | 113 | 117 | 118 => 0usize, 104 | 106 | 108 | 114 | 119 | 120 => 3usize, _ => return -38 };
+    if nr == 102 || nr == 104 { return state[p] as i64; }
+    if nr == 107 || nr == 108 { return state[p + 1] as i64; }
+    if nr == 118 || nr == 120 {
+        if out.len() < 3 { return -14; }
+        for i in 0usize..3usize { out[i] = state[p + i]; }
+        return 0;
+    }
+    let privileged = state[1] == 0;
+    var real = a as u64;
+    var effective = b as u64;
+    var saved = c as u64;
+    if nr == 105 || nr == 106 {
+        if a == u32.MAX { return -22; }
+        effective = real;
+        if !privileged { real = 0xffffffff; saved = 0xffffffff; } else { saved = real; }
+    } else if nr == 113 || nr == 114 {
+        if !privileged && real != 0xffffffff && real != state[p] && real != state[p + 1] { return -1; }
+        saved = if real != 0xffffffff || (effective != 0xffffffff && effective != state[p]) {
+            if effective == 0xffffffff { state[p + 1] } else { effective }
+        } else { 0xffffffffu64 };
+    }
+    if !privileged && (!allowed(state, p, real) || !allowed(state, p, effective) || !allowed(state, p, saved)) { return -1; }
+    if real != 0xffffffff { state[p] = real; }
+    if effective != 0xffffffff && effective != state[p + 1] { state[p + 1] = effective; state[8] = 0; state[9] = 0; }
+    if saved != 0xffffffff { state[p + 2] = saved; }
+    return 0;
+}
+@export("C")
+pub fn lrc_prlimit(state: MutSlice[u64], resource: u32, input: Slice[u64], old: MutSlice[u64]) -> i64 {
+    if state.len() < CRED_WORDS || resource >= 16 { return -22; }
+    if input.len() == 1 || old.len() == 1 { return -14; }
+    let p = 12 + (resource as usize) * 2;
+    if input.len() > 0 {
+        if input[0] > input[1] { return -22; }
+        if (state[1] != 0 && input[1] > state[p + 1]) || (resource == 7 && input[1] > 1048576) { return -1; }
+    }
+    if old.len() > 0 { old[0] = state[p]; old[1] = state[p + 1]; }
+    if input.len() > 0 { state[p] = input[0]; state[p + 1] = input[1]; }
+    return 0;
+}
+@export("C")
+pub fn lrc_prctl(state: MutSlice[u64], option: u32, arg: u64, data: MutSlice[u8]) -> i64 {
+    if state.len() < CRED_WORDS { return -22; }
+    if option == 1 && arg <= 64 { state[9] = arg; return 0; }
+    if option == 2 {
+        if data.len() < 4 { return -14; }
+        for i in 0usize..4usize { data[i] = (state[9] >> (8 * i)) as u8; }
+        return 0;
+    }
+    if option == 3 { return state[8] as i64; }
+    if option == 4 && arg <= 1 { state[8] = arg; return 0; }
+    if option == 15 {
+        if data.len() == 0 { return -14; }
+        state[10] = 0; state[11] = 0;
+        for i in 0usize..min(data.len(), 15usize) {
+            if data[i] == 0 { break; }
+            state[10 + i / 8] |= (data[i] as u64) << ((i % 8) * 8);
+        }
+        return 0;
+    }
+    if option == 16 {
+        if data.len() < 16 { return -14; }
+        for i in 0usize..16usize { data[i] = (state[10 + i / 8] >> ((i % 8) * 8)) as u8; }
+        return 0;
+    }
+    if option == 38 && arg == 1 { state[7] = 1; return 0; }
+    if option == 39 && arg == 0 { return state[7] as i64; }
+    return -22;
+}
+@export("C")
+pub fn lrc_oom_score_adj(state: MutSlice[u64], value: i32) -> i64 {
+    if state.len() < CRED_WORDS || value < -1000 || value > 1000 { return -22; }
+    if state[1] != 0 && (value as i64) < (state[44] as i64) { return -13; }
+    state[44] = value as u64; return 0;
+}
+
+// Mutable rulesets use the thread engine's [mask, used, dev, ino, rights, ...].
+// A restricted domain stores used words in slot zero then immutable layers.
+@export("C")
+pub fn lrc_ruleset(attr: Slice[u8], flags: u32, rules: MutSlice[u64]) -> i64 {
+    if flags == 1 && attr.len() == 0 { return 1; }
+    if flags != 0 || attr.len() < 8 { return -22; }
+    if attr.len() > 4096 { return -7; }
+    for i in 8usize..attr.len() { if attr[i] != 0 { return -7; } }
+    let mask = get(attr, 0, 8);
+    if mask == 0 { return -42; }
+    if mask > 8191 { return -22; }
+    if rules.len() < 2 { return -12; }
+    rules[0] = mask; rules[1] = 2; return 0;
+}
+fn layer(data: Slice[u64]) -> Result[usize, i64] {
+    if data.len() < 2 || data[0] == 0 || data[0] > 8191 || data[1] < 2 || data[1] > data.len() as u64 || (data[1] - 2) % 3 != 0 { return Err(-22); }
+    let n = data[1] as usize;
+    var i = 2usize;
+    while i < n {
+        if data[i + 2] == 0 || (data[i + 2] & ~data[0]) != 0 { return Err(-22); }
+        i += 3;
+    }
+    return Ok(n);
+}
+@export("C")
+pub fn lrc_add_rule(rules: MutSlice[u64], kind: u32, flags: u32, dev: u64, ino: u64, directory: bool, rights: u64) -> i64 {
+    if kind != 1 || flags != 0 { return -22; }
+    let n = try layer(rules) else |e| return e;
+    if rights == 0 { return -42; }
+    if (rights & ~rules[0]) != 0 || (!directory && rights > 7) { return -22; }
+    if rules.len() - n < 3 { return -12; }
+    rules[n] = dev; rules[n + 1] = ino; rules[n + 2] = rights; rules[1] = (n + 3) as u64;
+    return 0;
+}
+@export("C")
+pub fn lrc_restrict_self(domain: MutSlice[u64], rules: Slice[u64], flags: u32, nnp: bool) -> i64 {
+    if flags != 0 { return -22; }
+    if !nnp { return -1; }
+    if domain.len() == 0 { return -12; }
+    let n = try layer(rules) else |e| return e;
+    let used = max(domain[0] as usize, 1usize);
+    if used > domain.len() { return -22; }
+    var i = 1usize;
+    var depth = 0usize;
+    while i < used { i += try layer(domain[i..used]) else |e| return e; depth += 1; }
+    if depth >= 16 { return -7; }
+    if domain.len() - used < n { return -12; }
+    for j in 0usize..n { domain[used + j] = rules[j]; }
+    domain[0] = (used + n) as u64; return 0;
+}
+@export("C")
+pub fn lrc_fs_access(domain: Slice[u64], rights: u64, chain: Slice[u64]) -> i64 {
+    if domain.len() == 0 || domain[0] == 0 { return 0; }
+    if domain[0] > domain.len() as u64 || domain[0] < 3 || chain.len() % 2 != 0 || rights > 8191 { return -22; }
+    let used = domain[0] as usize;
+    var i = 1usize;
+    while i < used {
+        let n = try layer(domain[i..used]) else |e| return e;
+        var need = rights & domain[i];
+        let end = i + n;
+        i += 2;
+        while i < end {
+            var j = 0usize;
+            while j < chain.len() {
+                if chain[j] == domain[i] && chain[j + 1] == domain[i + 1] { need &= ~domain[i + 2]; break; }
+                j += 2;
+            }
+            i += 3;
+        }
+        if need != 0 { return -13; }
+    }
+    return if rights == 0 { 1 } else { 0 };
+}
+@export("C")
+pub fn lrc_open_rights(flags: u32, directory: bool, missing: bool) -> i64 {
+    if (flags & 0x200000) != 0 { return 0; }
+    if directory { return 8; }
+    let rights = match flags & 3 { 0 => 4i64, 1 => 2i64, _ => 6i64 };
+    if !missing { return rights; }
+    return if (flags & 64) != 0 { rights | 256 } else { -2 };
+}
+@export("C")
+pub fn lrc_move_rights(mode: u32, rename: bool, same_parent: bool) -> i64 {
+    if !same_parent { return -18; }
+    let make = match mode & 0xf000 { 0x4000 => 128i64, 0xa000 => 4096i64, 0x8000 => 256i64, _ => return -13 };
+    return if !rename { make } else if make == 128 { 144 } else { make | 32 };
+}

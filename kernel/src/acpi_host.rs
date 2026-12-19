@@ -915,6 +915,7 @@ pub(crate) mod native {
         leases: Pool<Lease, OBJECTS>,
         pci: Pool<NonZeroUsize, OBJECTS>,
         devices: Pool<FunctionClaim, 32>,
+        pci_owners: [Option<u32>; 32],
         ports: Pool<Port, OBJECTS>,
         semaphores: Pool<SemaphoreState, OBJECTS>,
         locks: Pool<Option<usize>, OBJECTS>,
@@ -1150,6 +1151,7 @@ pub(crate) mod native {
                     leases: Pool::new(),
                     pci: Pool::new(),
                     devices: Pool::new(),
+                    pci_owners: [None; 32],
                     ports: Pool::new(),
                     semaphores: Pool::new(),
                     locks: Pool::new(),
@@ -2051,8 +2053,11 @@ pub(crate) mod native {
     }
     // No additional page-table owner or raw mapping API: every access uses the
     // original Host admission, mapping cache, retained leases and ISA barriers.
-    struct NativeConfig(usize);
+    struct NativeConfig(usize, Option<u32>);
     impl crate::pci_device::Configuration for NativeConfig {
+        fn owner(&self) -> Option<u32> {
+            self.1
+        }
         fn read8(&mut self, offset: usize) -> Result<u8> {
             crate::pci_device::bounds(4096, offset, 1)?;
             // SAFETY: NativeConfig is issued only for the retained exclusive
@@ -2120,12 +2125,27 @@ pub(crate) mod native {
                 && !self.pci.iter().any(|(_, handle)| handle == id))
                 .map(|(_, lease)| conflict(lease.physical, false))
         }
+        fn pci_exclusions(&self, except: Option<NonZeroUsize>) -> alloc::vec::Vec<crate::derpl_bridge::pci_bus::PciSpan> {
+            let mut spans = alloc::vec::Vec::new();
+            let push = |out: &mut alloc::vec::Vec<_>, span: Span, device: bool| {
+                out.push(crate::derpl_bridge::pci_bus::PciSpan { start: span.start, end: span.end, device });
+            };
+            if let Some(span) = self.its_claim { push(&mut spans, span, true); }
+            for &(span, _, _) in &self.remappers { push(&mut spans, span, true); }
+            for (id, lease) in self.leases.iter() {
+                if Some(id) != except && !self.pci.iter().any(|(_, handle)| *handle == id) {
+                    push(&mut spans, lease.physical, false);
+                }
+            }
+            spans
+        }
         fn device_config(&self, id: NonZeroUsize) -> Result<NativeConfig> {
             let d = self.devices.get(id)?;
             if !d.healthy || d.runtime_transferred {
                 return Err(HostError::Denied);
             }
-            Ok(NativeConfig(self.leases.get(d.lease)?.pointer))
+            let owner = self.pci_owners.get(id.get() - 1).copied().flatten();
+            Ok(NativeConfig(self.leases.get(d.lease)?.pointer, owner))
         }
     }
     /// Immutable snapshot of authentic retained mappings. It cannot be built from
@@ -2167,22 +2187,6 @@ pub(crate) mod native {
                 // All later paths retain backing, including a poisoned publish.
                 self.home.publish(home, cpus)
             })
-        }
-        pub(crate) fn probe_revoked(&self) -> bool {
-            if crate::arch::runtime::current_cpu_index() != Some(0) { return false; }
-            let token = FunctionToken(self.id);
-            let h = self.host;
-            let Some(index) = self.bars.iter().position(Option::is_some) else { return false; };
-            if h.device_config_read(&token, 0, Width::U16) != Err(HostError::Denied)
-                || h.device_enable_memory(&token) != Err(HostError::Denied)
-                || h.device_enable_bus_master(&token) != Err(HostError::Denied)
-                || h.device_dma_preflight(&token) != Err(HostError::Denied)
-                || h.device_bar_length(&token, index as u8) != Err(HostError::Denied)
-                || h.device_access(&token, index as u8, 0, MemoryWidth::U8, None) != Err(HostError::Denied)
-                || self.transfer(0) != Err(HostError::Denied) { return false; }
-            h.device_release_bar(&token, index as u8);
-            h.with(|s| s.devices.get(self.id).is_ok_and(|d|
-                d.runtime_transferred && d.borrowed_bars == self.borrowed))
         }
         pub(crate) fn access(&self, bar: u8, offset: u64, w: MemoryWidth,
             value: Option<u64>) -> Result<u64> {
@@ -2363,7 +2367,7 @@ pub(crate) mod native {
                         let id = s.devices.get(sibling.0)?.retained_parent(Span::new(gpu_physical,4096)?)?;
                         let retained = s.devices.get(id)?;
                         if !retained.healthy || retained.config != span { return Err(HostError::Denied); }
-                        let mut c = NativeConfig(s.leases.get(retained.lease)?.pointer);
+                        let mut c = NativeConfig(s.leases.get(retained.lease)?.pointer, s.pci_owners.get(id.get() - 1).copied().flatten());
                         if c.read(0,false)? != (u32::from(parent.vendor_id) | u32::from(parent.device_id)<<16)
                             || c.read(0x18,false)? & 0x00ff_ffff != bridge.bus_register()
                             || c.read(0x0c,false)? >> 16 & 0x7f != 1 { return Err(HostError::Denied); }
@@ -2379,16 +2383,21 @@ pub(crate) mod native {
                         *stage = ClaimStage::ConfigMap;
                         let lease = s.map(&self.active, physical, 4096)?;
                         *stage = ClaimStage::Identity;
-                        let mut c = NativeConfig(s.leases.get(lease)?.pointer);
+                        let mut c = NativeConfig(s.leases.get(lease)?.pointer, None);
                         if c.read(0, false)? != (u32::from(parent.vendor_id) | (u32::from(parent.device_id) << 16))
                             || c.read(4, true)? != u32::from(parent.command)
                             || c.read(0x18, false)? & 0x00ff_ffff != bridge.bus_register()
                             || c.read(0x0c, false)? >> 16 & 0x7f != 1 { return Err(HostError::Denied); }
+                        let excluded = s.pci_exclusions(Some(lease));
+                        let parent_owner = crate::pci_device::claim_config(parent.address, physical, &excluded, stage)?;
+                        c.1 = Some(parent_owner);
                         // Retain configuration ownership so AML and future native
                         // claimants cannot reroute this endpoint after validation.
-                        parent_id = Some(s.devices.insert(FunctionClaim { parent: None, config: span, lease, bars: [None;6],
+                        let pid = s.devices.insert(FunctionClaim { parent: None, config: span, lease, bars: [None;6],
                             quarantine_windows:[None;aluminos_acpi::pci::CRS_WINDOWS], healthy:true, runtime_transferred:false,
-                            memory_enabled:false, borrowed_bars:0 })?);
+                            memory_enabled:false, borrowed_bars:0 })?;
+                        if let Some(slot) = s.pci_owners.get_mut(pid.get() - 1) { *slot = Some(parent_owner); }
+                        parent_id = Some(pid);
                         Some(c)
                     }
                 } else { None };
@@ -2410,7 +2419,7 @@ pub(crate) mod native {
                 }
                 *stage = ClaimStage::ConfigMap;
                 let lease = s.map(&self.active, physical, 4096)?;
-                let mut c = NativeConfig(s.leases.get(lease)?.pointer);
+                let mut c = NativeConfig(s.leases.get(lease)?.pointer, None);
                 *stage = ClaimStage::Identity;
                 let identity = (|| {
                     if c.read(0, false)? != (f.vendor_id as u32 | (f.device_id as u32) << 16)
@@ -2499,6 +2508,9 @@ pub(crate) mod native {
                         w.length,
                     )?);
                 }
+                let excluded = s.pci_exclusions(Some(lease));
+                let owner = crate::pci_device::claim_config(f.address, physical, &excluded, stage)?;
+                c.1 = Some(owner);
                 let id = s.devices.insert(FunctionClaim {
                     parent: parent_id,
                     config: span,
@@ -2510,6 +2522,7 @@ pub(crate) mod native {
                     memory_enabled: false,
                     borrowed_bars: 0,
                 })?;
+                if let Some(slot) = s.pci_owners.get_mut(id.get() - 1) { *slot = Some(owner); }
                 // This genuine token owns an unsized, unhealthy function. No
                 // public Device or BAR handle exists until the entire transaction
                 // succeeds; Host admission prevents AML/interleaved config access.
@@ -2563,7 +2576,7 @@ pub(crate) mod native {
                             && w.translate(bus,4096)==Ok(physical.start)).ok_or(HostError::Denied)?;
                         let allowed=Span::new(window.bus_start.checked_add(window.translation).ok_or(HostError::Invalid)?,window.length)?;
                         let reset_lease=s.map_with_window(&self.active,physical.start,4096,Some(allowed))?;
-                        let mut mmio=NativeConfig(s.leases.get(reset_lease)?.pointer);
+                        let mut mmio=NativeConfig(s.leases.get(reset_lease)?.pointer, None);
                         let command=c.read(4,true)?;
                         c.write(4,true,command|2)?;
                         if c.read(4,true)?!=command|2 {return Err(HostError::Mapping);}
@@ -2607,7 +2620,7 @@ pub(crate) mod native {
                             && w.translate(reset_bar.bus,4096)==Ok(physical.start)).ok_or(HostError::Denied)?;
                         let allowed=Span::new(window.bus_start.checked_add(window.translation).ok_or(HostError::Invalid)?,window.length)?;
                         let reset_lease=s.map_with_window(&self.active,physical.start,4096,Some(allowed))?;
-                        let mut mmio=NativeConfig(s.leases.get(reset_lease)?.pointer);
+                        let mut mmio=NativeConfig(s.leases.get(reset_lease)?.pointer, None);
                         crate::pci_device::reset_hda(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
                         reset_proved=true;
                         crate::pci_device::clear_bus_master(&mut c)?;
@@ -2689,6 +2702,8 @@ pub(crate) mod native {
                             return Err(HostError::Denied);
                         }
                         // Reserve before mapping; subsequent BARs/claims cannot overlap.
+                        let bar_excluded = s.pci_exclusions(None);
+                        crate::pci_device::reserve_bar(owner, i, physical.start, physical.bytes(), f.bars[i] & 8 != 0, &bar_excluded)?;
                         s.devices.get_mut(id)?.bars[i] = Some(DeviceBar {
                             physical,
                             lease: None,

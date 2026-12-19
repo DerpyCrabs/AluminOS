@@ -1,0 +1,5 @@
+import cache.{ DirtyBatch };
+// DL3102
+fn duplicate(own batch: DirtyBatch) -> (DirtyBatch, DirtyBatch) {
+    return (move batch, move batch);
+}

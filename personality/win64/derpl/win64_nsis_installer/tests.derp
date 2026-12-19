@@ -1,0 +1,329 @@
+import fixtures.installers.{ app, steam };
+import c_abi.{ wns_close, wns_install, wns_nsis, wns_package, wns_zip, wns_crc32, wns_classify, wns_read, wns_entry, wns_manifest, wns_expand };
+import storage.{ Span, ZIP, HEADER, PATH, CRC, HASH, INVALID, VDF, FILE, FETCH, OPTIONAL, LAUNCH, SECTION, MARKER, DIR, OUTDIR, LINK, REGISTRY, UNINSTALL, FAIL, NO_EXE, MAGIC };
+import strings.{ filename, decode, Variables };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ slice_eq };
+import storage.{ Stream, OOM, LIMIT, DEFLATE, BZIP, PROPS, SHORT, LZ, ZLIB };
+import deflate.{ inflate, zlib };
+import lzma.{ lzma };
+import bzip.{ bzip };
+
+fn status(r: Result[(), u32]) -> u32 { return match r { Ok(_) => 0u32, Err(e) => e }; }
+@test
+fn raw_stream() can(Alloc, Panic) {
+    let data = [75u8, 76u8, 74u8, 78u8, 68u8, 69u8, 0u8];
+    var out = Stream.new(18);
+    defer (move out).dispose();
+    assert_eq(status(inflate(data[..], inout out)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "abcabcabcabcabcabc"));
+    out.bytes.clear();
+    out.limit = 17;
+    assert_eq(status(inflate(data[..], inout out)), LIMIT);
+}
+@test
+fn wrapped_stream() can(Alloc, Panic) {
+    let data = [120u8, 156u8, 75u8, 76u8, 74u8, 78u8, 68u8, 69u8, 0u8, 65u8, 124u8, 6u8, 229u8];
+    var out = Stream.new(18);
+    defer (move out).dispose();
+    assert_eq(status(zlib(data[..], inout out)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "abcabcabcabcabcabc"));
+    out.bytes.clear();
+    out.limit = 17;
+    assert_eq(status(zlib(data[..], inout out)), LIMIT);
+}
+@test
+fn lz_stream() can(Alloc, Panic) {
+    let data = [93u8, 0u8, 0u8, 128u8, 0u8, 0u8, 48u8, 152u8, 136u8, 170u8, 2u8, 166u8, 67u8, 235u8, 255u8, 255u8, 181u8, 128u8, 0u8, 0u8];
+    var out = Stream.new(18);
+    defer (move out).dispose();
+    assert_eq(status(lzma(data[..], inout out)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "abcabcabcabcabcabc"));
+    out.bytes.clear();
+    out.limit = 17;
+    assert_eq(status(lzma(data[..], inout out)), LIMIT);
+}
+@test
+fn bz_stream() can(Alloc, Panic) {
+    let data = [66u8, 90u8, 104u8, 57u8, 49u8, 65u8, 89u8, 38u8, 83u8, 89u8, 101u8, 93u8, 122u8, 25u8, 0u8, 0u8, 2u8, 129u8, 0u8, 56u8, 0u8, 32u8, 0u8, 48u8, 204u8, 8u8, 154u8, 67u8, 134u8, 30u8, 46u8, 228u8, 138u8, 112u8, 161u8, 32u8, 202u8, 186u8, 244u8, 50u8];
+    var out = Stream.new(18);
+    defer (move out).dispose();
+    assert_eq(status(bzip(data[..], inout out)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "abcabcabcabcabcabc"));
+    out.bytes.clear();
+    out.limit = 17;
+    assert_eq(status(bzip(data[..], inout out)), LIMIT);
+}
+@test
+fn ns_bz_stream() can(Alloc, Panic) {
+    let data = [49u8, 0u8, 0u8, 5u8, 2u8, 0u8, 112u8, 0u8, 64u8, 0u8, 97u8, 152u8, 17u8, 52u8, 135u8, 12u8, 60u8, 92u8];
+    var out = Stream.new(18);
+    defer (move out).dispose();
+    assert_eq(status(bzip(data[..], inout out)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "abcabcabcabcabcabc"));
+    out.bytes.clear();
+    out.limit = 17;
+    assert_eq(status(bzip(data[..], inout out)), LIMIT);
+}
+@test
+fn invalid_streams() can(Alloc, Panic) {
+    var out = Stream.new(10);
+    defer (move out).dispose();
+    assert_eq(status(inflate("G", inout out)), DEFLATE);
+    assert_eq(status(zlib("xxxxx", inout out)), ZLIB);
+    assert_eq(status(bzip("BZh9", inout out)), BZIP);
+    assert_eq(status(lzma("bad", inout out)), SHORT);
+    assert_eq(status(lzma("aaaaaaaaaa", inout out)), LZ);
+    let invalid = [225u8; 5];
+    assert_eq(status(lzma(invalid[..], inout out)), PROPS);
+}
+
+fn check(id: u64, s: Span, want: Slice[u8]) can(Panic, Alloc, LockLevel <= 1) {
+    var buf = try Vec::[u8].filled(s.size, 0) else |e| panic("allocation");
+    defer (move buf).dispose();
+    assert_eq(s.size, want.len());
+    assert_eq(wns_read(id, s.begin, buf.as_mut_slice()), 0u32);
+    assert(slice_eq(buf.as_slice(), want));
+}
+fn write(dst: MutSlice[u8], i: usize, n: usize) {
+    for j in 0usize..4usize { dst[i + j] = ((n >> (j * 8)) & 255) as u8; }
+}
+fn insert(dst: MutSlice[u8], i: usize, s: Slice[u8]) {
+    for j in 0usize..s.len() { dst[i + j] = s[j]; }
+}
+fn sample(name: Slice[u8]) -> [u8; 324] {
+    var b = [0u8; 324];
+    let d = b.as_mut_slice();
+    insert(d, 0, "MZ");
+    d[60] = 64;
+    insert(d, 64, "PE");
+    write(d, 68, 0x14c);
+    d[84] = 2;
+    write(d, 88, 0x10b);
+    write(d, 100, 0xdeadbeef);
+    insert(d, 104, "NullsoftInst");
+    write(d, 116, 132);
+    write(d, 120, 228);
+    write(d, 124, 132);
+    d[148] = 68;
+    d[152] = 1;
+    d[156] = 96;
+    d[196] = 20;
+    d[204] = 1;
+    insert(d, 225, name);
+    d[260] = 60;
+    insert(d, 264, "test");
+    return b;
+}
+@test
+fn image_and_blocks() can(Alloc, Panic, LockLevel <= 1) {
+    var b = sample("docs\\a.txt");
+    let image = wns_classify(b[..]);
+    assert_eq(image.kind, 2u32);
+    assert_eq(image.offset, 96usize);
+    let r = wns_nsis(b[..], 132, 0);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.count, 1usize);
+    let item = wns_entry(r.handle, 0);
+    check(r.handle, item.name, "docs/a.txt");
+    assert_eq(item.data.size, 60usize);
+    assert_eq(wns_close(r.handle), 0u32);
+    assert_eq(wns_close(r.handle), INVALID);
+    assert_eq(wns_entry(r.handle, 0).kind, 0u32);
+    assert_eq(wns_nsis(b[..], 131, 0).error, LIMIT);
+    assert_eq(wns_nsis(b[..119], 512, 0).error, SHORT);
+    assert_eq(wns_nsis(b[..287], 512, 0).error, SHORT);
+    let plan = wns_install("demo.exe", b[..], 0);
+    assert_eq(wns_entry(plan.handle, 0).kind, FILE);
+    assert_eq(wns_entry(plan.handle, 1).kind, FAIL);
+    assert_eq(wns_entry(plan.handle, 1).flags, NO_EXE);
+    assert_eq(wns_close(plan.handle), 0u32);
+    b[152] = 200;
+    assert_eq(wns_nsis(b[..], 1024, 0).error, HEADER);
+    b[100] = 0;
+    assert_eq(wns_nsis(b[..], 1024, 0).error, MAGIC);
+    assert_eq(wns_classify(b[..]).kind, 3u32);
+}
+@test
+fn parent_paths() can(Alloc, Panic, LockLevel <= 1) {
+    let bad = sample("a/../evil");
+    let r = wns_nsis(bad[..], 512, 0);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.count, 0usize);
+    assert_eq(wns_close(r.handle), 0u32);
+    assert_eq(wns_nsis(bad[..], 512, 1).error, PATH);
+    var name = Vec::[u8].new();
+    defer (move name).dispose();
+    assert(!(try filename("x$PLUGINSDIR/a", 1, inout name) else |e| panic("name")));
+    assert(try filename("x$INSTDIR/bin/app", 1, inout name) else |e| panic("name"));
+    assert(slice_eq(name.as_slice(), "bin/app"));
+}
+@test
+fn variables() can(Alloc, Panic, LockLevel <= 1) {
+    let r = wns_expand("$INSTDIR\\a $TEMP $EXEDIR $APPDATA $PROGRAMFILES $OUTDIR $$", "root", "exe");
+    assert_eq(r.error, 0u32);
+    check(r.handle, wns_entry(r.handle, 0).data, "root/a Temp exe AppData Program Files root $");
+    assert_eq(wns_close(r.handle), 0u32);
+    var vars = Variables.new();
+    defer (move vars).dispose();
+    assert_eq(status(vars.set(21, "Game")), 0u32);
+    let s = [0u8, 0u8, 3u8, 0u8, 149u8, 128u8, 92u8, 0u8, 61u8, 216u8, 0u8, 222u8, 0u8, 0u8];
+    var name = Vec::[u8].new();
+    defer (move name).dispose();
+    assert_eq(status(decode(s[..], 1, vars, inout name)), 0u32);
+    assert(slice_eq(name.as_slice(), "Game/😀"));
+}
+@test
+fn allocation_failure_keeps_stream() can(Alloc, Panic) {
+    var out = Stream.new(usize.MAX);
+    defer (move out).dispose();
+    assert_eq(status(out.emit(97)), 0u32);
+    assert_eq(status(out.copy(1, usize.MAX - 1)), OOM);
+    assert_eq(status(out.copy(1, 2)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "aaa"));
+}
+@test
+fn manifest_selection() can(Alloc, Panic, LockLevel <= 1) {
+    let v = "win64 { version 99 steam_win64 { file client.zip size 42 sha2 ab } x_steamchina {file x size 0 sha2 cd} } kvsign2 { win64 sig }";
+    let r = wns_manifest(v, 0);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.count, 2usize);
+    check(r.handle, wns_entry(r.handle, 0).data, "99");
+    let pkg = wns_entry(r.handle, 1);
+    check(r.handle, pkg.name, "steam_win64");
+    check(r.handle, pkg.data, "client.zip");
+    check(r.handle, pkg.extra, "ab");
+    assert_eq(pkg.value, 42u64);
+    let plan = wns_manifest(v, 1);
+    assert_eq(plan.count, 4usize);
+    assert_eq(wns_close(r.handle), 0u32);
+    assert_eq(wns_entry(plan.handle, 0).kind, OPTIONAL);
+    let fetch = wns_entry(plan.handle, 1);
+    assert_eq(fetch.kind, FETCH);
+    check(plan.handle, fetch.data, "/client.zip");
+    assert_eq(fetch.offset, 120000usize);
+    assert_eq(wns_entry(plan.handle, 2).kind, MARKER);
+    assert_eq(wns_entry(plan.handle, 3).kind, LAUNCH);
+    assert_eq(wns_close(plan.handle), 0u32);
+    assert_eq(wns_manifest("win64 {", 0).error, VDF);
+    assert_eq(wns_manifest("a { pkg {size 18446744073709551616} }", 0).error, VDF);
+    assert_eq(wns_manifest("win64 { pkg {file ../x size 1 sha2 abc} }", 1).error, PATH);
+}
+fn tiny_zip() -> [u8; 120] { return [80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 0, 0, 33, 90, 86, 204, 42, 157, 8, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 97, 98, 99, 46, 116, 120, 116, 243, 72, 205, 201, 201, 87, 4, 0, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 0, 0, 33, 90, 86, 204, 42, 157, 8, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 97, 98, 99, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 53, 0, 0, 0, 45, 0, 0, 0, 0, 0]; }
+@test
+fn zip_crc_and_sha() can(Alloc, Panic, LockLevel <= 1) {
+    var z = tiny_zip();
+    assert_eq(wns_crc32("123456789"), 0xcbf43926u32);
+    let r = wns_package(z[..], "15771a798a251cf22a951671348e6d7783c701e6d56941503de1ad0f32142ebc");
+    assert_eq(r.error, 0u32);
+    let file = wns_entry(r.handle, 0);
+    check(r.handle, file.name, "/native/win64/Steam/abc.txt");
+    check(r.handle, file.data, "Hello!");
+    assert_eq(wns_close(r.handle), 0u32);
+    assert_eq(wns_package(z[..], "bad").error, HASH);
+    assert_eq(wns_zip(z[..], 5).error, LIMIT);
+    assert_eq(wns_zip(z[..z.len() - 1], 50).error, ZIP);
+    z[61] ^= 1;
+    assert_eq(wns_zip(z[..], 50).error, CRC);
+    insert(z.as_mut_slice(), 91, "../");
+    assert_eq(wns_zip(z[..], 50).error, PATH);
+}
+
+@test
+fn script_plan() can(Alloc, Panic, LockLevel <= 1) {
+    let src = app();
+    let r = wns_install("some/A. b-7.exe", src[..], 1);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.count, 11usize);
+    let id = r.handle;
+    assert_eq(wns_entry(id, 0).kind, SECTION);
+    assert_eq(wns_entry(id, 0).flags, 17u32);
+    assert_eq(wns_entry(id, 1).flags, 0u32);
+    assert_eq(wns_entry(id, 2).kind, OUTDIR);
+    let file = wns_entry(id, 3);
+    check(id, file.name, "/native/win64/Apps/Ab-7/bin/Game.EXE");
+    assert_eq(file.kind, FILE);
+    assert_eq(wns_entry(id, 4).kind, DIR);
+    check(id, wns_entry(id, 4).name, "/native/win64/Apps/Ab-7/AppData/game");
+    let reg = wns_entry(id, 5);
+    assert_eq(reg.kind, REGISTRY);
+    assert_eq(reg.value, 0x80000001u64);
+    check(id, reg.extra, "Game");
+    assert_eq(wns_entry(id, 6).kind, LINK);
+    check(id, wns_entry(id, 6).data, "/bin/Game.EXE");
+    assert_eq(wns_entry(id, 7).kind, UNINSTALL);
+    check(id, wns_entry(id, 7).data, "stub");
+    check(id, wns_entry(id, 8).name, "/native/win64/Apps/Ab-7/ame/Extra");
+    check(id, wns_entry(id, 9).extra, "ABC");
+    assert_eq(wns_entry(id, 10).kind, LAUNCH);
+    check(id, wns_entry(id, 10).name, "/native/win64/Apps/Ab-7/bin/Game.EXE");
+    assert_eq(wns_close(id), 0u32);
+}
+@test
+fn all_files_plan() can(Alloc, Panic, LockLevel <= 1) {
+    let src = app();
+    let r = wns_install("/.exe", src[..], 0);
+    assert_eq(r.count, 3usize);
+    check(r.handle, wns_entry(r.handle, 0).name, "/native/win64/Apps/app/Game.EXE");
+    check(r.handle, wns_entry(r.handle, 1).name, "/native/win64/Apps/app/skip.txt");
+    assert_eq(wns_entry(r.handle, 2).kind, LAUNCH);
+    assert_eq(wns_close(r.handle), 0u32);
+}
+@test
+fn steam_plan() can(Alloc, Panic, LockLevel <= 1) {
+    let src = steam();
+    let r = wns_install("setup.exe", src[..], 0);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.steam, 1u32);
+    assert_eq(r.count, 2usize);
+    let txt = wns_entry(r.handle, 0);
+    assert_eq(txt.kind, OPTIONAL);
+    check(r.handle, txt.name, "/native/win64/Steam/steambootstrapper_en.txt");
+    check(r.handle, txt.data, "en");
+    let request = wns_entry(r.handle, 1);
+    assert_eq(request.kind, FETCH);
+    check(r.handle, request.name, "client-update.fastly.steamstatic.com");
+    check(r.handle, request.data, "/steam_client_win64");
+    assert_eq(request.offset, 30000usize);
+    assert_eq(wns_close(r.handle), 0u32);
+}
+@test
+fn read_bounds_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    var dst = [0u8; 2];
+    let a = wns_expand("abc", "", "");
+    assert_eq(wns_read(a.handle, 1, dst.as_mut_slice()), 0u32);
+    assert(slice_eq(dst[..], "bc"));
+    assert_eq(wns_read(a.handle, usize.MAX, dst.as_mut_slice()), INVALID);
+    assert_eq(wns_read(a.handle, 2, dst.as_mut_slice()), INVALID);
+    assert_eq(wns_close(a.handle), 0u32);
+    let b = wns_expand("new", "", "");
+    assert(a.handle != b.handle);
+    assert_eq(wns_read(a.handle, 0, dst.as_mut_slice()), INVALID);
+    assert_eq(wns_close(b.handle), 0u32);
+}
+@test
+fn mixed_deflate_blocks() can(Alloc, Panic) {
+    let valid = [0u8, 1u8, 0u8, 254u8, 255u8, 65u8, 1u8, 1u8, 0u8, 254u8, 255u8, 66u8];
+    var out = Stream.new(2);
+    defer (move out).dispose();
+    assert_eq(status(inflate(valid[..], inout out)), 0u32);
+    assert(slice_eq(out.bytes.as_slice(), "AB"));
+    out.bytes.clear();
+    assert_eq(status(inflate(valid[..11], inout out)), DEFLATE);
+    out.bytes.clear();
+    let bad = [1u8, 0u8, 0u8, 255u8, 254u8];
+    assert_eq(status(inflate(bad[..], inout out)), DEFLATE);
+}
+@test
+fn long_string_and_bad_distance() can(Alloc, Panic, LockLevel <= 1) {
+    var out = Stream.new(4097);
+    defer (move out).dispose();
+    assert_eq(status(out.copy(0, 1)), INVALID);
+    assert_eq(status(out.copy(1, 1)), INVALID);
+    assert_eq(status(out.emit(120)), 0u32);
+    assert_eq(status(out.copy(1, 4096)), 0u32);
+    let r = wns_expand("$INSTDIR", out.bytes.as_slice(), "");
+    assert_eq(r.error, 0u32);
+    check(r.handle, wns_entry(r.handle, 0).data, out.bytes.as_slice());
+    assert_eq(wns_close(r.handle), 0u32);
+}

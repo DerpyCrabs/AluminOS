@@ -1,0 +1,197 @@
+import std.alloc.str.{ StrBuf };
+import std.core.crypto.{ Sha1State, base64_encode_into };
+import std.core.text.{ slice_eq, slice_find, slice_starts_with, is_valid_utf8 };
+import common.{ Field, Reply, ok, fail, send, ci, has, alpha, digit, hex, visible, token, field_value, valid_layout, before, line_end, trim, reserved };
+import request.{ valid_authority, authority_service, service };
+
+pub const BAD_HANDSHAKE: u32 = 1u32;
+pub const BAD_FRAME: u32 = 2u32;
+pub const BAD_TEXT: u32 = 3u32;
+pub const TOO_LARGE: u32 = 4u32;
+pub const CLOSED: u32 = 5u32;
+pub const EXTENSION: u32 = 6u32;
+pub const IO_ERROR: u32 = 7u32;
+pub const TLS_ERROR: u32 = 8u32;
+pub const ENTROPY: u32 = 9u32;
+pub const DENIED: u32 = 10u32;
+pub const TIMEOUT: u32 = 11u32;
+pub const MAX_HEAD: usize = 65536usize;
+pub fn accept_key(key: Slice[u8]) -> [u8; 28] {
+    var hash = Sha1State.new();
+    hash.update(key);
+    hash.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = hash.finalize();
+    var out = [0u8; 28];
+    let _ = base64_encode_into(digest.bytes[..], out.as_mut_slice());
+    return out;
+}
+pub fn key_bytes(input: Slice[u8], accept: bool, dst: MutSlice[u8]) -> Reply {
+    if accept {
+        let v = accept_key(input);
+        return send(dst, v[..]);
+    }
+    if input.len() != 16 { return fail(BAD_HANDSHAKE); }
+    var out = [0u8; 24];
+    let _ = base64_encode_into(input, out.as_mut_slice());
+    return send(dst, out[..]);
+}
+pub fn valid_key(s: Slice[u8]) -> bool {
+    if s.len() != 24 || !slice_eq(s[22..], "==") || !has("AQgw", s[21]) { return false; }
+    for i in 0usize..21 { if !alpha(s[i]) && !digit(s[i]) && !has("+/", s[i]) { return false; } }
+    return true;
+}
+fn resource(s: Slice[u8]) -> bool {
+    if !slice_starts_with(s, "/") { return false; }
+    var i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        i += 1;
+        if b == '%' {
+            if s.len() - i < 2 || !hex(s[i]) || !hex(s[i + 1]) { return false; }
+            i += 2;
+        } else if !alpha(b) && !digit(b) && !has("-._~!$&'()*+,;=:@/?", b) { return false; }
+    }
+    return true;
+}
+pub fn url_matches(url: Slice[u8], host: Slice[u8], name: Slice[u8], a: Slice[u8], path: Slice[u8], svc: usize, secure: bool) -> bool {
+    let split = slice_find(url, "://") ?? url.len();
+    if split == url.len() || !ci(url[..split], if secure { "wss" } else { "ws" }) { return false; }
+    let rest = url[split + 3..];
+    let authority = before(before(before(rest, '/'), '?'), '#');
+    let suffix = rest[authority.len()..];
+    let standard = if secure { 443usize } else { 80usize };
+    if !ci(name, host) || !ci(name, before(a, ':')) || !ci(name, before(authority, ':')) || svc == 0 || !resource(path) || !valid_authority(a) { return false; }
+    let split_name = before(authority, ':').len();
+    let url_service = if authority.len() > split_name + 1 && authority[split_name + 1] == '+' {
+        service(authority[split_name + 2..])
+    } else { authority_service(authority, standard) };
+    if authority_service(a, standard) != svc || url_service != svc { return false; }
+    if suffix.len() == 0 || suffix[0] == '?' { return slice_eq(path[1..], suffix); }
+    return slice_eq(path, suffix);
+}
+fn contains(list: Slice[u8], item: Slice[u8]) -> bool {
+    var i = 0usize;
+    while i < list.len() {
+        let part = before(list[i..], ',');
+        if slice_eq(part, item) { return true; }
+        i += part.len() + 2;
+    }
+    return false;
+}
+// Protocol names are individually sized, including empty names, so commas
+// embedded in one supplied name cannot be mistaken for list separators.
+pub fn protocols(lengths: Slice[usize], data: Slice[u8], inout list: StrBuf) -> Result[(), u32] can(Alloc) {
+    var at = 0usize;
+    for i in 0usize..lengths.len() {
+        let n = lengths[i];
+        ensure(n <= data.len() - at, BAD_HANDSHAKE);
+        let sep = if i == 0 { 0usize } else { 2usize };
+        ensure(n <= MAX_HEAD - list.len() && sep <= MAX_HEAD - list.len() - n, TOO_LARGE);
+        let name = data[at..at + n];
+        ensure(token(name) && !contains(list.as_slice(), name), BAD_HANDSHAKE);
+        if i != 0 { list.append(", "); }
+        list.append(name);
+        ensure(!list.failed(), TOO_LARGE);
+        at += n;
+    }
+    ensure(at == data.len(), BAD_HANDSHAKE);
+    return Ok(());
+}
+fn write(inout out: StrBuf, s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    ensure(s.len() <= MAX_HEAD - out.len(), TOO_LARGE);
+    try out.push_slice(s) else |e| return Err(TOO_LARGE);
+    return Ok(());
+}
+pub fn upgrade(path: Slice[u8], a: Slice[u8], origin: Slice[u8], with_origin: bool, key: Slice[u8], lengths: Slice[usize], names: Slice[u8], fields: Slice[Field], data: Slice[u8], inout out: StrBuf) -> Result[(), u32] can(Alloc) {
+    var list = StrBuf.new();
+    defer (move list).dispose();
+    try protocols(lengths, names, inout list);
+    return write_upgrade(path, a, origin, with_origin, key, list.as_slice(), fields, data, inout out);
+}
+pub fn write_upgrade(path: Slice[u8], a: Slice[u8], origin: Slice[u8], with_origin: bool, key: Slice[u8], list: Slice[u8], fields: Slice[Field], data: Slice[u8], inout out: StrBuf) -> Result[(), u32] can(Alloc) {
+    ensure(resource(path) && valid_authority(a) && valid_key(key) && valid_layout(fields, data), BAD_HANDSHAKE);
+    if with_origin {
+        ensure(origin.len() != 0, BAD_HANDSHAKE);
+        for i in 0usize..origin.len() { ensure(visible(origin[i]), BAD_HANDSHAKE); }
+    }
+    try write(inout out, "GET ");
+    try write(inout out, path);
+    try write(inout out, " HTTP/1.1\r\nHost: ");
+    try write(inout out, a);
+    try write(inout out, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
+    try write(inout out, key);
+    try write(inout out, "\r\n");
+    if with_origin {
+        try write(inout out, "Origin: ");
+        try write(inout out, origin);
+        try write(inout out, "\r\n");
+    }
+    if list.len() != 0 {
+        try write(inout out, "Sec-WebSocket-Protocol: ");
+        try write(inout out, list);
+        try write(inout out, "\r\n");
+    }
+    var at = 0usize;
+    for i in 0usize..fields.len() {
+        let end = at + fields[i].name;
+        let name = data[at..end];
+        at = end + fields[i].value;
+        let v = data[end..at];
+        ensure(token(name) && field_value(v) && !reserved(name) && !ci(name, "origin") && !(name.len() >= 14 && ci(name[..14], "sec-websocket-")), BAD_HANDSHAKE);
+        try write(inout out, name);
+        try write(inout out, ": ");
+        try write(inout out, v);
+        try write(inout out, "\r\n");
+    }
+    return write(inout out, "\r\n");
+}
+// Standalone response parsing tests membership without applying the
+// request builder's uniqueness and size rules to unselected names.
+fn offered(v: Slice[u8], list: Slice[u8], lengths: Slice[usize], packed: bool) -> bool {
+    if !packed { return contains(list, v); }
+    var at = 0usize;
+    var found = false;
+    for i in 0usize..lengths.len() {
+        let n = lengths[i];
+        if n > list.len() - at { return false; }
+        if slice_eq(list[at..at + n], v) { found = true; }
+        at += n;
+    }
+    return found && at == list.len();
+}
+pub fn validate(head: Slice[u8], expected: Slice[u8], list: Slice[u8], lengths: Slice[usize], packed: bool, inout protocol: StrBuf) -> Result[(), u32] can(Alloc) {
+    ensure(is_valid_utf8(head), BAD_HANDSHAKE);
+    let status = head[..line_end(head)];
+    ensure(slice_starts_with(status, "HTTP/1.1 101 ") && field_value(status[13..]), BAD_HANDSHAKE);
+    var up = false;
+    var conn = false;
+    var accept = false;
+    var at = status.len() + 2;
+    while at < head.len() {
+        let line = head[at..at + line_end(head[at..])];
+        at += line.len() + 2;
+        let name = before(line, ':');
+        ensure(name.len() < line.len() && token(name) && field_value(line[name.len() + 1..]), BAD_HANDSHAKE);
+        let v = trim(line[name.len() + 1..]);
+        if ci(name, "connection") || ci(name, "upgrade") {
+            var j = 0usize;
+            while j <= v.len() {
+                let part = before(v[j..], ',');
+                let k = trim(part);
+                ensure(token(k), BAD_HANDSHAKE);
+                if ci(name, "connection") { conn = conn || ci(k, "upgrade"); }
+                else { up = up || ci(k, "websocket"); }
+                j += part.len() + 1;
+            }
+        } else if ci(name, "sec-websocket-accept") {
+            ensure(!accept && expected.len() != 0 && slice_eq(v, expected), BAD_HANDSHAKE);
+            accept = true;
+        } else if ci(name, "sec-websocket-protocol") {
+            ensure(protocol.is_empty() && token(v) && offered(v, list, lengths, packed), BAD_HANDSHAKE);
+            protocol.append(v);
+            ensure(!protocol.failed(), TOO_LARGE);
+        } else if ci(name, "sec-websocket-extensions") { return Err(EXTENSION); }
+    }
+    ensure(up && conn && accept, BAD_HANDSHAKE);
+    return Ok(());
+}

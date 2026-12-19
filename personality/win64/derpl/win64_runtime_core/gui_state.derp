@@ -1,0 +1,261 @@
+import common.{ WrcResult, ok, pair, fail, bytes, copy_out, compare };
+import std.alloc.vec.{ LinearVec, Vec };
+
+linear struct Atom { id: u32, refs: u32, name: Vec[u8] }
+impl Atom {
+    pub fn dispose(own self) can(Alloc) {
+        let Atom { id: _, refs: _, name } = move self;
+        (move name).dispose();
+    }
+}
+
+pub linear struct Atoms { entries: LinearVec[Atom], next: u32 }
+impl Atoms {
+    pub fn new() -> Atoms { return Atoms { entries: LinearVec::[Atom].new(), next: 0xc000 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Atoms { entries, next: _ } = move self;
+        (move entries).dispose();
+    }
+    fn index(self, id: u32) -> Option[usize] {
+        for i in 0usize..self.entries.len() { if self.entries.at[i].id == id { return Some(i); } }
+        return None;
+    }
+    pub fn atom_lookup(inout self, name: Slice[u8], add: bool) -> u32 can(Alloc) {
+        if name.len() == 0 || name.len() > 255 { return 0; }
+        for i in 0usize..self.entries.len() {
+            if compare(self.entries.at[i].name.as_slice(), name, true) != 0 { continue; }
+            if add {
+                if self.entries.at[i].refs == u32.MAX { return 0; }
+                { let item = inout self.entries.at[i]; item.refs += 1; }
+            }
+            return self.entries.at[i].id;
+        }
+        if !add || self.entries.len() == 16384 { return 0; }
+        while self.index(self.next) != None { self.next = 0xc000 | ((self.next + 1) & 16383); }
+        let data = bytes(name) ?? return 0;
+        let id = self.next;
+        try self.entries.push_or_dispose(Atom { id: id, refs: 1, name: move data }) else |e| return 0;
+        self.next = 0xc000 | ((id + 1) & 16383);
+        return id;
+    }
+    pub fn atom_name(self, id: u32, out: MutSlice[u8]) -> WrcResult {
+        let i = self.index(id) ?? return fail(6);
+        return copy_out(self.entries.at[i].name.as_slice(), out);
+    }
+    pub fn atom_delete(inout self, id: u32) -> bool can(Alloc) {
+        let i = self.index(id) ?? return false;
+        { let item = inout self.entries.at[i]; item.refs -= 1; }
+        if self.entries.at[i].refs == 0 {
+            if let Some(a) = self.entries.swap_remove(i) { (move a).dispose(); }
+        }
+        return true;
+    }
+}
+
+// HWND geometry, messages, timers, class and input state live in wwd.
+// Keep only host leases and callback continuations across guest execution.
+@repr(C)
+pub struct WrcWindow {
+    pub hwnd: u64 = 0, pub native: u64 = 0, pub tid: u64 = 0, pub generation: u64 = 0,
+    pub proc: u64 = 0, pub dialog: u64 = 0, pub ended: bool = false, pub result: u64 = 0
+}
+
+@repr(C)
+pub struct WrcCaret {
+    pub hwnd: u64 = 0, pub tid: u64 = 0, pub x: i32 = 0, pub y: i32 = 0,
+    pub width: u32 = 0, pub height: u32 = 0, pub bitmap: u64 = 0, pub visibility: i32 = -1
+}
+
+struct Hook { id: u64, tid: u64, kind: i32, callback: u64, low: u32, high: u32 }
+struct Dc { hwnd: u64, dc: u64, tid: u64 }
+@repr(C)
+pub struct WrcPump {
+    pub tid: u64 = 0, pub polls: u64 = 0, pub waits: u64 = 0, pub sent: u64 = 0,
+    pub dispatched: u64 = 0, pub last: u32 = 0, pub target: u64 = 0, pub callback: u64 = 0
+}
+
+// Graphics destruction is ordered by kind, from swap chains down to instances.
+@repr(C)
+pub struct WrcGraphics {
+    pub kind: u32 = 0, pub id: u64 = 0, pub parent: u64 = 0, pub native: u64 = 0, pub refs: u32 = 0
+}
+
+pub linear struct Gui {
+    windows: Vec[WrcWindow], hooks: Vec[Hook], carets: Vec[WrcCaret], dcs: Vec[Dc],
+    pumps: Vec[WrcPump], graphics: Vec[WrcGraphics], serial: u64, generation: u64
+}
+impl Gui {
+    pub fn new() -> Gui {
+        return Gui { windows: Vec::[WrcWindow].new(), hooks: Vec::[Hook].new(), carets: Vec::[WrcCaret].new(),
+            dcs: Vec::[Dc].new(), pumps: Vec::[WrcPump].new(), graphics: Vec::[WrcGraphics].new(), serial: 0, generation: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Gui { windows, hooks, carets, dcs, pumps, graphics, serial: _, generation: _ } = move self;
+        (move windows).dispose(); (move hooks).dispose(); (move carets).dispose();
+        (move dcs).dispose(); (move pumps).dispose(); (move graphics).dispose();
+    }
+    fn window(self, hwnd: u64) -> Option[usize] {
+        for i in 0usize..self.windows.len() { if self.windows.as_slice()[i].hwnd == hwnd { return Some(i); } }
+        return None;
+    }
+    pub fn window_bind(inout self, hwnd: u64, tid: u64, native: u64, proc: u64, dialog: u64) -> WrcResult can(Alloc) {
+        if hwnd == 0 || tid == 0 || self.window(hwnd) != None || self.serial == u64.MAX { return fail(87); }
+        let w = WrcWindow { hwnd: hwnd, tid: tid, native: native, proc: proc, dialog: dialog, generation: self.serial + 1, ..default };
+        try self.windows.push(w) else |e| return fail(8);
+        self.serial += 1;
+        return ok(self.serial);
+    }
+    pub fn window_info(self, hwnd: u64) -> WrcWindow {
+        let i = self.window(hwnd) ?? return WrcWindow { ..default };
+        return self.windows.as_slice()[i];
+    }
+    pub fn window_proc(inout self, hwnd: u64, proc: u64) -> WrcResult {
+        let i = self.window(hwnd) ?? return fail(1400);
+        if self.serial == u64.MAX { return fail(8); }
+        let w = inout self.windows.as_mut_slice()[i];
+        let old = w.proc;
+        self.serial += 1; w.generation = self.serial; w.proc = proc;
+        return pair(old, w.generation);
+    }
+    pub fn window_resume(self, hwnd: u64, generation: u64) -> bool {
+        let w = self.window_info(hwnd);
+        return generation != 0 && generation == w.generation && !w.ended;
+    }
+    pub fn dialog_end(inout self, hwnd: u64, result: u64) -> bool {
+        let i = self.window(hwnd) ?? return false;
+        let w = inout self.windows.as_mut_slice()[i];
+        if w.dialog == 0 || w.ended { return false; }
+        w.ended = true; w.result = result;
+        return true;
+    }
+    pub fn window_release(inout self, hwnd: u64) -> WrcWindow {
+        let i = self.window(hwnd) ?? return WrcWindow { ..default };
+        self.carets.retain(|c| { return c.hwnd != hwnd; });
+        self.dcs.retain(|d| { return d.hwnd != hwnd; });
+        return self.windows.swap_remove(i) ?? WrcWindow { ..default };
+    }
+    pub fn dc_bind(inout self, hwnd: u64, tid: u64, dc: u64) -> bool can(Alloc) {
+        if dc == 0 || (hwnd != 0 && self.window(hwnd) == None) { return false; }
+        for i in 0usize..self.dcs.len() { if self.dcs.as_slice()[i].dc == dc { return false; } }
+        try self.dcs.push(Dc { hwnd: hwnd, tid: tid, dc: dc }) else |e| return false;
+        return true;
+    }
+    pub fn dc_release(inout self, hwnd: u64, tid: u64, dc: u64) -> bool {
+        for i in 0usize..self.dcs.len() {
+            let d = self.dcs.as_slice()[i];
+            if d.hwnd == hwnd && d.dc == dc && d.tid == tid { let _ = self.dcs.swap_remove(i); return true; }
+        }
+        return false;
+    }
+    fn caret(self, tid: u64) -> Option[usize] {
+        for i in 0usize..self.carets.len() { if self.carets.as_slice()[i].tid == tid { return Some(i); } }
+        return None;
+    }
+    pub fn caret_create(inout self, tid: u64, hwnd: u64, bitmap: u64, width: u32, height: u32) -> bool can(Alloc) {
+        if tid == 0 || self.window_info(hwnd).tid != tid { return false; }
+        let c = WrcCaret { tid: tid, hwnd: hwnd, bitmap: bitmap, width: width, height: height, ..default };
+        if let Some(i) = self.caret(tid) { self.carets.as_mut_slice()[i] = c; }
+        else { try self.carets.push(c) else |e| return false; }
+        return true;
+    }
+    pub fn caret_update(inout self, tid: u64, hwnd: u64, move_to: bool, x: i32, y: i32, delta: i32) -> WrcCaret {
+        let i = self.caret(tid) ?? return WrcCaret { ..default };
+        let c = inout self.carets.as_mut_slice()[i];
+        if hwnd != 0 && hwnd != c.hwnd { return WrcCaret { ..default }; }
+        if move_to { c.x = x; c.y = y; }
+        c.visibility = saturating_add(c.visibility, delta);
+        return c;
+    }
+    pub fn caret_destroy(inout self, tid: u64) -> bool {
+        let i = self.caret(tid) ?? return false;
+        let _ = self.carets.swap_remove(i);
+        return true;
+    }
+    pub fn hook_add(inout self, tid: u64, kind: i32, callback: u64, low: u32, high: u32) -> u64 can(Alloc) {
+        if callback == 0 || low > high || self.serial == u64.MAX { return 0; }
+        try self.hooks.push(Hook { id: self.serial + 1, tid: tid, kind: kind, callback: callback, low: low, high: high }) else |e| return 0;
+        self.serial += 1;
+        return self.serial;
+    }
+    // A monotonic cursor remains valid if a callback removes itself.
+    pub fn hook_next(self, tid: u64, kind: i32, event: u32, before: u64) -> WrcResult {
+        var i = self.hooks.len();
+        while i != 0 {
+            i -= 1;
+            let h = self.hooks.as_slice()[i];
+            if (before == 0 || h.id < before) && h.kind == kind && (h.tid == 0 || h.tid == tid) && event >= h.low && event <= h.high { return pair(h.callback, h.id); }
+        }
+        return ok(0);
+    }
+    pub fn hook_remove(inout self, id: u64) -> bool {
+        for i in 0usize..self.hooks.len() {
+            if self.hooks.as_slice()[i].id == id { let _ = self.hooks.remove(i); return true; }
+        }
+        return false;
+    }
+    pub fn gui_retire(inout self, tid: u64) -> bool {
+        if tid == 0 { return false; }
+        self.hooks.retain(|h| { return h.tid != tid; });
+        self.dcs.retain(|d| { return d.tid != tid; });
+        self.carets.retain(|c| { return c.tid != tid; });
+        self.pumps.retain(|p| { return p.tid != tid; });
+        return true;
+    }
+    pub fn pump_record(inout self, generation: u64, tid: u64, action: u32, hwnd: u64, code: u32, callback: u64) -> WrcPump can(Alloc) {
+        if self.generation != generation { self.pumps.clear(); self.generation = generation; }
+        var index = self.pumps.len();
+        for j in 0usize..self.pumps.len() { if self.pumps.as_slice()[j].tid == tid { index = j; break; } }
+        if index == self.pumps.len() {
+            if index >= 32 { return WrcPump { ..default }; }
+            try self.pumps.push(WrcPump { tid: tid, ..default }) else |e| return WrcPump { ..default };
+        }
+        let p = inout self.pumps.as_mut_slice()[index];
+        if action == 1 { p.polls = p.polls +% 1; }
+        if action == 2 { p.waits = p.waits +% 1; }
+        if action == 3 { p.sent = p.sent +% 1; }
+        if action == 4 { p.dispatched = p.dispatched +% 1; }
+        if action == 3 || action == 4 { p.target = hwnd; p.last = code; p.callback = callback; }
+        return p;
+    }
+    fn graphics_index(self, kind: u32, id: u64) -> Option[usize] {
+        var i = self.graphics.len();
+        while i != 0 {
+            i -= 1;
+            let g = self.graphics.as_slice()[i];
+            if g.kind == kind && (id == 0 || g.id == id) { return Some(i); }
+        }
+        return None;
+    }
+    pub fn graphics_info(self, kind: u32, id: u64) -> WrcGraphics {
+        let i = self.graphics_index(kind, id) ?? return WrcGraphics { ..default };
+        return self.graphics.as_slice()[i];
+    }
+    pub fn graphics_add(inout self, kind: u32, id: u64, parent: u64, native: u64) -> bool can(Alloc) {
+        if kind == 0 || kind > 4 || id == 0 { return false; }
+        let owner = if kind == 4 { 3u32 } else { 1u32 };
+        if kind != 1 && (parent == 0 || self.graphics_index(owner, parent) == None) { return false; }
+        if let Some(i) = self.graphics_index(kind, id) {
+            let g = inout self.graphics.as_mut_slice()[i];
+            if g.refs == u32.MAX || g.parent != parent || g.native != native { return false; }
+            g.refs += 1;
+            return true;
+        }
+        try self.graphics.push(WrcGraphics { kind: kind, id: id, parent: parent, native: native, refs: 1 }) else |e| return false;
+        return true;
+    }
+    pub fn graphics_surface(self, native: u64) -> bool {
+        for i in 0usize..self.graphics.len() {
+            let g = self.graphics.as_slice()[i];
+            if g.kind == 2 && native != 0 && g.native == native { return true; }
+        }
+        return false;
+    }
+    pub fn graphics_drop(inout self, kind: u32, id: u64, drain: bool) -> WrcGraphics {
+        let i = self.graphics_index(kind, id) ?? return WrcGraphics { ..default };
+        if drain {{ let item = inout self.graphics.as_mut_slice()[i]; item.refs = 1; } }
+        { let item = inout self.graphics.as_mut_slice()[i]; item.refs -= 1; }
+        let g = self.graphics.as_slice()[i];
+        if g.refs == 0 { let _ = self.graphics.remove(i); }
+        return g;
+    }
+}

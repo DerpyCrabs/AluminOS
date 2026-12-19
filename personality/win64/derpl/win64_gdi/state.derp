@@ -1,0 +1,364 @@
+import std.alloc.vec.{ LinearVec };
+import region.{ Rect, Region, Point, point, hi, RGN_COPY };
+import pixels.{ Draw, INVALID };
+import dib.{ Surface };
+import font.{ FontInfo, font, put32, put64, clear, bitmap_info };
+
+pub const STOCK: u64 = 0x49000000;
+pub const DEFAULT_BITMAP: u64 = 0x49000020;
+pub const DESKTOP: u64 = 0x7fff00000001;
+pub const PEN: u32 = 1;
+pub const BRUSH: u32 = 2;
+pub const FONT: u32 = 6;
+pub const BITMAP: u32 = 7;
+pub const REGION: u32 = 8;
+pub fn stock(i: i32) -> u64 {
+    if i < 0 || i == 9 || i > 19 { return 0; }
+    return STOCK + (i as u64);
+}
+pub fn window_id(hwnd: u64) -> u64 { return if hwnd == DESKTOP { 0u64 } else { hwnd }; }
+fn system_color(h: u64) -> u32 {
+    if h == 1 { return 0xc8c8c8; }
+    if h == 2 || h == 9 { return 0; }
+    if h == 6 { return 0xffffff; }
+    if h == 7 { return 0x646464; }
+    return 0xf0f0f0;
+}
+@repr(C)
+pub struct DeleteObjectOutcome { pub status: u32 = 0, pub bits_ptr: u64 = 0 }
+
+pub struct Props {
+    pub bitmap: u64 = 0, pub brush: u64 = 0x49000000, pub pen: u64 = 0x49000007, pub face: u64 = 0x4900000d,
+    pub bg: u32 = 0xffffff, pub text: u32 = 0, pub align: u32 = 0, pub mode: i32 = 2, pub dc_brush: u32 = 0xffffff, pub dc_pen: u32 = 0,
+    pub map: i32 = 1, pub rop2: i32 = 13, pub stretch: i32 = 3, pub clipped: bool = false,
+    pub pos: Point, pub view: Point, pub window: Point,
+}
+impl Props {
+    pub fn origin(self) -> Point { return point(saturating_sub(self.view.x, self.window.x), saturating_sub(self.view.y, self.window.y)); }
+    pub fn current(self, kind: u32) -> u64 {
+        if kind == PEN { return self.pen; }
+        if kind == BRUSH { return self.brush; }
+        if kind == FONT { return self.face; }
+        if kind == BITMAP { return self.bitmap; }
+        return 0;
+    }
+}
+linear struct Saved { props: Props, clip: Region }
+impl Saved {
+    pub fn dispose(own self) can(Alloc) { let Saved { props: _, clip } = move self; (move clip).dispose(); }
+}
+pub linear struct DcEntry {
+    id: u64, pub hwnd: u64, pub memory: bool, pub paint: bool, pub props: Props, pub clip: Region, saved: LinearVec[Saved],
+}
+impl DcEntry {
+    pub fn dispose(own self) can(Alloc) {
+        let DcEntry { id: _, hwnd: _, memory: _, paint: _, props: _, clip, saved } = move self;
+        (move clip).dispose();
+        (move saved).dispose();
+    }
+    pub fn save(inout self) -> i32 can(Alloc) {
+        if self.saved.len() >= (i32.MAX as usize) { return 0; }
+        let clip = try self.clip.copy() else |e| return 0;
+        try self.saved.push_or_dispose(Saved { props: self.props, clip: move clip }) else |e| return 0;
+        return self.saved.len() as i32;
+    }
+    pub fn restore(inout self, level: i32) -> bool can(Alloc) {
+        let n = self.saved.len() as i64;
+        let index = if level < 0 { n + (level as i64) } else { (level as i64) - 1 };
+        if index < 0 || index >= n { return false; }
+        while self.saved.len() > (index as usize) {
+            if let Some(item) = self.saved.pop() {
+                let Saved { props, clip } = move item;
+                self.props = props;
+                self.clip.assign(move clip);
+            }
+        }
+        return true;
+    }
+    fn selected(self, h: u64, kind: u32) -> bool {
+        if self.props.current(kind) == h { return true; }
+        for i in 0usize..self.saved.len() { if self.saved.at[i].props.current(kind) == h { return true; } }
+        return false;
+    }
+    pub fn set_clip(inout self, r: Region, mode: i32, area: Rect, reset: bool) -> i32 can(Alloc) {
+        if reset && mode != RGN_COPY { return 0; }
+        var bounds = Region.new();
+        defer (move bounds).dispose();
+        if !bounds.set_rect(area) { return 0; }
+        let next = if mode == RGN_COPY { r.copy() } else if self.props.clipped { self.clip.combine(r, mode) } else { bounds.combine(r, mode) };
+        let value = try move next else |e| return 0;
+        let visible = try bounds.combine(value, 1) else |e| { (move value).dispose(); return 0; };
+        defer (move visible).dispose();
+        self.clip.assign(move value);
+        self.props.clipped = !reset;
+        return if reset { bounds.complexity() } else { visible.complexity() };
+    }
+}
+pub linear struct GdiObject {
+    id: u64, pub kind: u32, pub style: u32, pub color: u32, pub width: i32, pub hatch: u64, pub face: FontInfo, pub region: Region,
+}
+impl GdiObject {
+    pub fn new(kind: u32) -> GdiObject {
+        return GdiObject { id: 0, kind: kind, style: 0, color: 0, width: 1, hatch: 0, face: font(-13, "Arial"), region: Region.new() };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let GdiObject { id: _, kind: _, style: _, color: _, width: _, hatch: _, face: _, region } = move self;
+        (move region).dispose();
+    }
+}
+pub linear struct WindowSurface {
+    id: u64, pub bitmap: bool, pub surface: Surface, pub generation: u64, pub drawn: bool,
+}
+impl WindowSurface {
+    pub fn dispose(own self) can(Alloc) {
+        let WindowSurface { id: _, bitmap: _, surface, generation: _, drawn: _ } = move self;
+        (move surface).dispose();
+    }
+    pub fn touch(inout self) {
+        if !self.bitmap { self.generation = self.generation +% 1; self.drawn = true; }
+    }
+}
+pub linear struct GdiState {
+    pub dcs: LinearVec[DcEntry], pub objects: LinearVec[GdiObject], pub surfaces: LinearVec[WindowSurface],
+    next: [u64; 6], extra: u64,
+}
+impl GdiState {
+    pub fn new() -> GdiState {
+        return GdiState { dcs: LinearVec::[DcEntry].new(), objects: LinearVec::[GdiObject].new(), surfaces: LinearVec::[WindowSurface].new(),
+            next: [0x49100001u64, 0x49200001u64, 0x49300001u64, 0x49400001u64, 0x49500001u64, 0x49600001u64], extra: 0x100000000 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let GdiState { dcs, objects, surfaces, next: _, extra: _ } = move self;
+        (move dcs).dispose();
+        (move objects).dispose();
+        (move surfaces).dispose();
+    }
+    fn issue(inout self, group: usize) -> u64 {
+        let id = self.next[group];
+        if (id & 0xfffff) == 0 {
+            let h = self.extra;
+            if h == u64.MAX { return 0; }
+            self.extra += 1;
+            return h;
+        }
+        self.next[group] += 1;
+        return id;
+    }
+    pub fn init(inout self) -> bool can(Alloc) {
+        for i in 0i32..20i32 {
+            let h = stock(i);
+            if h == 0 { continue; }
+            var o = GdiObject.new(BRUSH);
+            o.id = h;
+            if i == 0 || i == 18 || i == 6 { o.color = 0xffffff; }
+            if i >= 1 && i <= 3 { o.color = (4 - (i as u32)) * 0x404040; }
+            if i == 5 { o.style = 1; }
+            if (i >= 6 && i <= 8) || i == 19 { o.kind = PEN; if i == 8 { o.style = 5; o.width = 0; } }
+            if i >= 10 && i <= 17 {
+                o.kind = if i == 15 { 5u32 } else { FONT };
+                if i == 10 || i == 11 || i == 16 { o.face = font(-13, "Courier New"); }
+            }
+            try self.objects.push_or_dispose(move o) else |e| return false;
+        }
+        var s = Surface.empty();
+        if !s.resize(1, 1) { (move s).dispose(); return false; }
+        return self.store(DEFAULT_BITMAP, true, move s);
+    }
+    pub fn dc(self, h: u64) -> Option[usize] {
+        for i in 0usize..self.dcs.len() { if self.dcs.at[i].id == h { return Some(i); } }
+        return None;
+    }
+    pub fn object(self, h: u64) -> Option[usize] {
+        for i in 0usize..self.objects.len() { if self.objects.at[i].id == h { return Some(i); } }
+        return None;
+    }
+    pub fn rgn(self, h: u64) -> Option[usize] {
+        let i = self.object(h) ?? return None;
+        if self.objects.at[i].kind != REGION { return None; }
+        return Some(i);
+    }
+    pub fn find(self, id: u64, bitmap: bool) -> Option[usize] {
+        for i in 0usize..self.surfaces.len() { if self.surfaces.at[i].id == id && self.surfaces.at[i].bitmap == bitmap { return Some(i); } }
+        return None;
+    }
+    pub fn target(self, i: usize) -> Option[usize] {
+        if self.dcs.at[i].memory { return self.find(self.dcs.at[i].props.bitmap, true); }
+        return self.find(self.dcs.at[i].hwnd, false);
+    }
+    pub fn kind(self, h: u64) -> u32 {
+        if let Some(i) = self.dc(h) { return if self.dcs.at[i].memory { 10u32 } else { 3u32 }; }
+        if let Some(i) = self.object(h) { return self.objects.at[i].kind; }
+        if let Some(_) = self.find(h, true) { return BITMAP; }
+        return 0;
+    }
+    fn store(inout self, h: u64, bitmap: bool, own s: Surface) -> bool can(Alloc) {
+        let entry = WindowSurface { id: h, bitmap: bitmap, surface: move s, generation: 0, drawn: false };
+        try self.surfaces.push_or_dispose(move entry) else |e| return false;
+        return true;
+    }
+    pub fn add_bitmap(inout self, own s: Surface) -> u64 can(Alloc) {
+        let id = self.issue(1);
+        if id == 0 { (move s).dispose(); return 0; }
+        if !self.store(id, true, move s) { return 0; }
+        return id;
+    }
+    pub fn add(inout self, own obj: GdiObject) -> u64 can(Alloc) {
+        var o = move obj;
+        let group = if o.kind == BRUSH { 2usize } else if o.kind == PEN { 3usize } else if o.kind == FONT { 4usize } else { 5usize };
+        let id = self.issue(group);
+        if id == 0 { (move o).dispose(); return 0; }
+        o.id = id;
+        try self.objects.push_or_dispose(move o) else |e| return 0;
+        return id;
+    }
+    pub fn add_region(inout self, own r: Region) -> u64 can(Alloc) {
+        var o = GdiObject.new(REGION);
+        o.region.assign(move r);
+        return self.add(move o);
+    }
+    pub fn add_font(inout self, f: FontInfo) -> u64 can(Alloc) {
+        if f.px == 0 { return 0; }
+        var o = GdiObject.new(FONT);
+        o.face = f;
+        return self.add(move o);
+    }
+    pub fn ensure_window_surface(inout self, h: u64, width: i32, height: i32) -> bool can(Alloc) {
+        let w = hi(1, width);
+        let rows = hi(1, height);
+        if let Some(i) = self.find(h, false) { return self.surfaces.at[i].surface.resize(w, rows); }
+        var s = Surface.empty();
+        if !s.resize(w, rows) { (move s).dispose(); return false; }
+        return self.store(h, false, move s);
+    }
+    pub fn acquire(inout self, hwnd: u64, w: i32, h: i32, memory: bool, paint: bool) -> u64 can(Alloc) {
+        let key = window_id(hwnd);
+        if !memory && !self.ensure_window_surface(key, w, h) { return 0; }
+        let id = self.issue(0);
+        if id == 0 { return 0; }
+        let zero = point(0, 0);
+        let p = Props { bitmap: if memory { DEFAULT_BITMAP } else { 0u64 }, pos: zero, window: zero, view: zero, ..default };
+        try self.dcs.push_or_dispose(DcEntry { id: id, hwnd: key, memory: memory, paint: paint, props: p, clip: Region.new(), saved: LinearVec::[Saved].new() }) else |e| return 0;
+        return id;
+    }
+    pub fn window_from_dc(self, h: u64) -> u64 {
+        let i = self.dc(h) ?? return 0;
+        if self.dcs.at[i].memory { return 0; }
+        let hwnd = self.dcs.at[i].hwnd;
+        return if hwnd == 0 { DESKTOP } else { hwnd };
+    }
+    pub fn delete_dc(inout self, h: u64) -> bool can(Alloc) {
+        let i = self.dc(h) ?? return false;
+        if let Some(d) = self.dcs.swap_remove(i) { (move d).dispose(); return true; }
+        return false;
+    }
+    pub fn release(inout self, hwnd: u64, h: u64, paint: bool) -> bool can(Alloc) {
+        var key = window_id(hwnd);
+        if !paint {
+            let i = self.dc(h) ?? return false;
+            if self.dcs.at[i].memory || (key != 0 && key != self.dcs.at[i].hwnd) { return false; }
+            key = self.dcs.at[i].hwnd;
+        }
+        let _ = self.delete_dc(h);
+        if let Some(k) = self.find(key, false) { self.surfaces.at[k].generation = self.surfaces.at[k].generation +% 1; }
+        return true;
+    }
+    pub fn forget_window(inout self, h: u64) can(Alloc) {
+        if let Some(k) = self.find(h, false) { if let Some(s) = self.surfaces.swap_remove(k) { (move s).dispose(); } }
+        var i = self.dcs.len();
+        while i > 0 {
+            i -= 1;
+            if !self.dcs.at[i].memory && self.dcs.at[i].hwnd == h {
+                if let Some(d) = self.dcs.swap_remove(i) { (move d).dispose(); }
+            }
+        }
+    }
+    pub fn select_clip(inout self, h: u64, obj: u64, mode: i32) -> i32 can(Alloc) {
+        let i = self.dc(h) ?? return 0;
+        let k = self.target(i) ?? return 0;
+        let area = self.surfaces.at[k].surface.bounds();
+        if obj == 0 {
+            let r = Region.new();
+            defer (move r).dispose();
+            return self.dcs.at[i].set_clip(r, mode, area, true);
+        }
+        let j = self.rgn(obj) ?? return 0;
+        return self.dcs.at[i].set_clip(self.objects.at[j].region, mode, area, false);
+    }
+    pub fn select(inout self, h: u64, obj: u64) -> u64 can(Alloc) {
+        let i = self.dc(h) ?? return 0;
+        let kind = self.kind(obj);
+        if kind == REGION { return self.select_clip(h, obj, 5) as u64; }
+        let old = self.dcs.at[i].props.current(kind);
+        if old == 0 { return 0; }
+        if kind == BITMAP { self.dcs.at[i].props.bitmap = obj; }
+        if kind == PEN { self.dcs.at[i].props.pen = obj; }
+        if kind == BRUSH { self.dcs.at[i].props.brush = obj; }
+        if kind == FONT { self.dcs.at[i].props.face = obj; }
+        return old;
+    }
+    // Status 0 unknown, 1 stock, 2 released, 3 selected.
+    pub fn delete_object(inout self, h: u64) -> DeleteObjectOutcome can(Alloc) {
+        let kind = self.kind(h);
+        if kind == 0 || kind == 3 || kind == 10 { return DeleteObjectOutcome { ..default }; }
+        if h <= DEFAULT_BITMAP { return DeleteObjectOutcome { status: 1, ..default }; }
+        for i in 0usize..self.dcs.len() {
+            if self.dcs.at[i].selected(h, kind) { return DeleteObjectOutcome { status: 3, ..default }; }
+        }
+        if let Some(k) = self.find(h, true) {
+            if let Some(s) = self.surfaces.swap_remove(k) {
+                let ptr = s.surface.meta.bits_ptr;
+                (move s).dispose();
+                return DeleteObjectOutcome { status: 2, bits_ptr: ptr };
+            }
+        }
+        if let Some(k) = self.object(h) {
+            if let Some(o) = self.objects.swap_remove(k) { (move o).dispose(); return DeleteObjectOutcome { status: 2, ..default }; }
+        }
+        return DeleteObjectOutcome { ..default };
+    }
+    pub fn get_object(self, h: u64, wide: bool, out: MutSlice[u8]) -> usize {
+        if let Some(k) = self.find(h, true) { return bitmap_info(self.surfaces.at[k].surface.meta, out); }
+        let i = self.object(h) ?? return 0;
+        let kind = self.objects.at[i].kind;
+        if kind == FONT { return self.objects.at[i].face.write(out, wide); }
+        if kind != BRUSH && kind != PEN { return 0; }
+        if out.len() == 0 { return 16; }
+        if out.len() < 16 { return 0; }
+        clear(out, 16);
+        put32(out, 0, self.objects.at[i].style);
+        if kind == BRUSH { put32(out, 4, self.objects.at[i].color); put64(out, 8, self.objects.at[i].hatch); }
+        else { put32(out, 4, self.objects.at[i].width as u32); put32(out, 12, self.objects.at[i].color); }
+        return 16;
+    }
+    pub fn brush(self, i: usize, h: u64) -> u32 {
+        if h >= 1 && h <= 31 { return system_color(h); }
+        if h == stock(18) { return self.dcs.at[i].props.dc_brush & 0xffffff; }
+        let j = self.object(h) ?? return INVALID;
+        if self.objects.at[j].kind != BRUSH || self.objects.at[j].style == 1 { return INVALID; }
+        return self.objects.at[j].color;
+    }
+    pub fn draw(self, i: usize) -> Draw {
+        let p = self.dcs.at[i].props;
+        var draw = Draw { origin: p.origin(), pat: self.brush(i, p.brush), clipped: p.clipped, rop2: p.rop2, ..default };
+        if let Some(j) = self.object(p.pen) {
+            draw.ink = if p.pen == stock(19) { p.dc_pen & 0xffffff } else { self.objects.at[j].color };
+            draw.width = hi(self.objects.at[j].width, 1);
+            if (self.objects.at[j].style & 15) == 5 { draw.width = 0; }
+        }
+        return draw;
+    }
+    pub fn caps(self, h: u64, index: i32, pw: i32, ph: i32, dpi: i32) -> i32 {
+        var w = if pw > 0 { pw } else { 1280i32 };
+        var rows = if ph > 0 { ph } else { 720i32 };
+        if let Some(i) = self.dc(h) {
+            if self.dcs.at[i].memory {
+                if let Some(k) = self.target(i) { w = self.surfaces.at[k].surface.w; rows = self.surfaces.at[k].surface.h; }
+            }
+        }
+        return match index {
+            0 => 0x4000, 2 => 1, 4 => hi(1, ((w as i64) * 254 / 960) as i32), 6 => hi(1, ((rows as i64) * 254 / 960) as i32),
+            8 => w, 10 => rows, 12 => 32, 14 => 1, 24 => -1, 38 => 0x7e99, 40 => 36, 42 => 36, 44 => 51, 88 => dpi, 90 => dpi,
+            108 => 24, 116 => 60, 117 => rows, 118 => w, _ => 0
+        };
+    }
+}

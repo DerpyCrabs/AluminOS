@@ -1,0 +1,402 @@
+import c_abi.{ vc_new, vc_new_kernel, vc_destroy, vc_reset, vc_counter, vc_count, vc_bump, vc_shard, vc_seq, vc_stats, vc_dput, vc_dget, vc_iput, vc_iget, vc_update, vc_invalidate, vc_invalidate_mount, vc_dir_put, vc_dir_get, vc_dir_edit, vc_snapshot_new, vc_snapshot_len, vc_snapshot_page, vc_snapshot_drop, vc_resolve, vc_prepare, vc_mutate, vc_live, vc_pending_change, vc_pending_meta, vc_pending_handle, vc_pending_lookup, vc_pending_children, vc_pending_list, vc_pending_oldest, vc_begin, vc_finish, vc_cached_prefix, vc_fast_get, vc_fast_put, vc_xa_new, vc_xa_shape, vc_xa_put, vc_xa_get, vc_xa_remove, vc_xa_range, vc_xa_evict, vc_xa_destroy };
+import types.{ Metadata, Timestamp, blank, Bytes, empty, positive, Dentry, Entry, DIRECTORY, REGULAR, SYMLINK, POSITIVE, NEGATIVE, MISS, DENIED, NOT_DIRECTORY, VIRTUAL };
+import owner.{ Config, NS, IC, TREE, WB, BYTES, NODES };
+import fast.{ Path, FastStat };
+import namespace.{ Mutation, CREATE, REMOVE, RENAME, CHMOD };
+import pending.{ Request, COMMIT, ABORT, DISCARD, STEP, WAIT, GONE, ALREADY, EXISTS, ACCESS, INVALID, BUSY, NOT_EMPTY, BACKEND, FULL };
+import xarray.{ Pair, evict_by, for_each_mut };
+
+fn bytes(s: Slice[u8]) -> Bytes {
+    if s.len() == 0 { return empty(); }
+    return Bytes { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+fn meta(i: u32, mode: u16) -> Metadata {
+    var m = blank();
+    m.inode = i; m.generation = 3; m.uid = 10; m.gid = 12; m.mode = mode; m.links = 2;
+    m.accessed = Timestamp { seconds: -17, nanoseconds: 99 };
+    return m;
+}
+fn path(s: Slice[u8]) -> Path { return Path { mount: 1, path: bytes(s), uid: 10, gid: 12, ..default }; }
+fn cache() -> *mut u8 can(Alloc, Panic) {
+    let c = vc_new(Config { ..default });
+    assert(c as usize != 0);
+    return c;
+}
+fn populate(c: *mut u8) can(Alloc, Panic, LockLevel <= 1) {
+    assert(vc_iput(c, 1, meta(2, 0x41ed), 0, 1, 1));
+    assert(vc_iput(c, 1, meta(10, 0x41ed), 0, 1, 1));
+    assert(vc_iput(c, 1, meta(30, 0x81a4), 1, 1, 1));
+    assert(vc_dput(c, 1, 2, bytes("a"), positive(10, DIRECTORY), 1));
+    assert(vc_dput(c, 1, 10, bytes("f"), positive(30, REGULAR), 1));
+    assert(vc_dput(c, 1, 10, bytes("x"), Dentry { status: NEGATIVE, ..default }, 1));
+}
+@test
+fn dentry_authority_and_generation() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    let name = bytes("long-component-over-twenty-three");
+    var v = Dentry { status: NEGATIVE, followed: true, uid: 1, gid: 2, ns: 1, ..default };
+    assert(vc_dput(c, 1, 2, name, v, 1));
+    assert(vc_dget(c, 1, 2, name, true, 1, 2, false).followed);
+    assert(vc_dget(c, 1, 2, name, true, 2, 2, false).status == MISS);
+    assert(vc_dget(c, 1, 2, name, false, 1, 2, false).status == MISS);
+    assert(vc_dget(c, 1, 2, name, true, 1, 2, true).status == MISS);
+    assert(vc_bump(c, 1) == 1);
+    assert(vc_dget(c, 1, 2, name, true, 1, 2, false).status == MISS);
+    assert(!vc_dput(c, 1, 2, name, v, 1));
+    assert(vc_dput(c, 1, 2, name, positive(4, SYMLINK), 2));
+    v.ns = 2;
+    assert(!vc_dput(c, 1, 2, name, v, 2));
+    assert(vc_dget(c, 1, 2, name, false, 0, 0, true).inode == 4);
+    assert(!vc_dput(c, 1, 2, bytes(".."), v, 2));
+}
+@test
+fn paths_permissions_and_symlinks() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c); populate(c);
+    assert(vc_resolve(c, path("/a/f"), false, false).hit.meta.inode == 30);
+    assert(vc_resolve(c, path("/a/x"), false, false).status == NEGATIVE);
+    assert(vc_resolve(c, path("/a/f/t"), false, false).status == NOT_DIRECTORY);
+    assert(vc_resolve(c, path("/a/f/.."), false, false).status == MISS);
+    assert(vc_resolve(c, path("/a//f"), false, false).status == MISS);
+    assert(vc_resolve(c, path("/a/no"), false, true).parent == 10);
+    var q = path("./a/./f"); q.absolute = false;
+    assert(vc_resolve(c, q, false, false).status == POSITIVE);
+    assert(vc_iput(c, 1, meta(31, 0xa1ff), 0, 1, 1));
+    assert(vc_dput(c, 1, 10, bytes("s"), positive(31, SYMLINK), 1));
+    var soft = path("/a/s");
+    assert(vc_resolve(c, soft, false, false).status == MISS);
+    soft.follow = false;
+    assert(vc_resolve(c, soft, false, false).hit.meta.inode == 31);
+    assert(vc_iput(c, 1, meta(10, 0x4180), 0, 1, 1));
+    var denied = path("/a/x"); denied.uid = 0;
+    assert(vc_resolve(c, denied, false, false).status == DENIED);
+}
+@test
+fn inode_writeback_and_traversal() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c); populate(c);
+    assert(vc_update(c, 1, 10, 1, 0, 0));
+    assert(vc_update(c, 1, 10, 1, 0, 0));
+    assert(vc_resolve(c, path("/a"), false, false).status == MISS);
+    assert(vc_resolve(c, path("/a"), true, false).hit.meta_gen == 2);
+    assert(vc_update(c, 1, 30, 3, 200, 7));
+    let h = vc_resolve(c, path("/a/f"), false, false).hit;
+    assert(h.meta.size == 200 && h.meta.links == 2 && h.file_gen == 7 && h.meta.accessed.seconds == -17);
+    assert(vc_counter(c, WB) == 2);
+    assert(vc_bump(c, 6) == 1);
+    assert(!vc_iget(c, 1, 30, 0).found);
+    assert(!vc_iput(c, 1, meta(30, 0x81a4), 1, 1, 1));
+    assert(!vc_update(c, 1, 30, 3, 33, 8));
+    assert(vc_count(c, 1) == 2);
+}
+@test
+fn snapshot_lifetime_budget_and_cursor() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache();
+    let a = Entry { inode: 30, kind: REGULAR, name: bytes("x") };
+    let b = Entry { inode: 31, kind: REGULAR, name: bytes("another-long-entry-in-the-listing") };
+    let entries = [a, b];
+    let s = vc_snapshot_new(trust(RawPtr) { raw_ptr(entries[0]) }, 2);
+    assert(vc_dir_put(c, 1, 2, s, 1) == 144 + (b.name.len as isize));
+    assert(vc_dir_put(c, 1, 2, s, 1) == 0);
+    let old = vc_dir_get(c, 1, 2, 0);
+    assert(old as usize == s as usize);
+    vc_snapshot_drop(s);
+    assert(vc_dir_edit(c, 1, 2, a, true) == -40);
+    let new = vc_dir_get(c, 1, 2, 0);
+    assert(vc_snapshot_len(new) == 1 && old as usize != new as usize);
+    vc_snapshot_drop(new);
+    vc_destroy(c);
+    var e = Entry { name: empty(), ..default };
+    let ptr = trust(RawPtr) { raw_mut(inout e) };
+    assert(vc_snapshot_page(old, 1, ptr, 1) == 1);
+    assert(e.inode == 31 && e.name.compare(b.name) == 0);
+    assert(vc_snapshot_page(old, 2, ptr, 1) == 0);
+    vc_snapshot_drop(old);
+}
+@test
+fn rename_remove_and_mkdir() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c); populate(c);
+    var r = Mutation { op: RENAME, mount: 1, parent: 10, name: bytes("f"), dst_parent: 10, dst_name: bytes("x"), ..default };
+    let p = vc_prepare(c, 1, 10, r.name, 10, r.dst_name, true);
+    vc_mutate(c, r, p);
+    assert(vc_counter(c, IC) == 1 && vc_counter(c, NS) == 2);
+    assert(!vc_iget(c, 1, 30, 0).found && vc_count(c, 0) == 1);
+    r.op = REMOVE;
+    vc_mutate(c, r, p);
+    assert(vc_counter(c, IC) == 2);
+    r.op = CREATE; r.kind = DIRECTORY; r.inode = 20;
+    vc_mutate(c, r, p);
+    assert(vc_counter(c, NS) == 4);
+}
+@test
+fn cpu_proofs_and_prefix_invalidation() can(Alloc, Panic, LockLevel <= 1) {
+    let c = vc_new_kernel(0); defer vc_destroy(c); populate(c);
+    let q = path("/a/f");
+    assert(!vc_resolve(c, q, false, false).proof.valid);
+    assert(vc_cached_prefix(c, path("/a")));
+    let h = vc_resolve(c, q, false, false);
+    assert(h.proof.valid);
+    let s = FastStat { status: POSITIVE, meta: h.hit.meta, proof: h.proof, wb: 1, fc_shard: 0, fc_seq: 8 };
+    assert(!vc_fast_put(c, q, s, 9));
+    assert(vc_fast_put(c, q, s, 8));
+    var fc = 8u64;
+    let ptr = trust(RawPtr) { raw_ptr(fc) };
+    assert(vc_fast_get(c, q, ptr, 1).status == POSITIVE);
+    fc = 10;
+    assert(vc_fast_get(c, q, ptr, 1).status == MISS);
+    let neg = path("/a/x");
+    let n = vc_resolve(c, neg, false, false);
+    assert(n.proof.valid && n.status == NEGATIVE);
+    assert(vc_fast_put(c, neg, FastStat { status: n.status, meta: blank(), proof: n.proof, ..default }, 0));
+    assert(vc_fast_get(c, neg, null_ptr::[u64](), 0).status == NEGATIVE);
+    assert(vc_invalidate(c, 0, 1, 10, bytes("x")) == 1);
+    assert(vc_fast_get(c, neg, null_ptr::[u64](), 0).status == MISS);
+    assert(vc_bump(c, 4) == 1 && !vc_cached_prefix(c, path("/a")));
+    assert(vc_stats(c, 0) == 3 && vc_stats(c, 1) == 1);
+}
+fn req(parent: Metadata, name: Slice[u8], k: u32) -> Request {
+    return Request { mount: 1, parent: parent.inode, meta: parent, name: bytes(name), kind: k, perm: 0x1ff, uid: 10, gid: 15, now: 20, ts: Timestamp { seconds: 9, nanoseconds: 1 }, ..default };
+}
+@test
+fn pending_dac_and_last_close() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    let root = meta(2, 0x47ff);
+    var r = req(root, "name", REGULAR);
+    r.open = true;
+    let a = vc_pending_change(c, r, false);
+    assert(a.error == 0 && a.meta.gid == root.gid && a.meta.inode > VIRTUAL);
+    assert(vc_pending_change(c, r, false).error == EXISTS);
+    r.uid = 12;
+    assert(vc_pending_change(c, r, true).error == ACCESS);
+    r.uid = 10;
+    assert(!vc_pending_change(c, r, true).discard);
+    assert(vc_pending_meta(c, 1, a.meta.inode).meta.links == 0);
+    assert(!vc_pending_oldest(c, 1, false).found);
+    assert(vc_pending_handle(c, 1, a.meta.inode, 2));
+    assert(vc_counter(c, NODES) == 0);
+    r.open = false;
+    let b = vc_pending_change(c, r, false);
+    r.open = true;
+    assert(!vc_pending_change(c, r, true).discard);
+    assert(vc_pending_handle(c, 1, b.meta.inode, 3));
+    assert(vc_pending_change(c, req(root, "a/b", REGULAR), false).error == INVALID);
+    assert(vc_pending_change(c, req(meta(3, 0x416d), "b", REGULAR), false).error == ACCESS);
+}
+@test
+fn pending_topology_busy_and_redirects() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    let r = req(meta(2, 0x41ff), "long-directory-exceeding-inline-size", DIRECTORY);
+    let a = vc_pending_change(c, r, false).meta;
+    let b = vc_pending_change(c, req(a, "b", DIRECTORY), false).meta;
+    let f = vc_pending_change(c, req(b, "f", REGULAR), false).meta;
+    assert(vc_pending_meta(c, 1, a.inode).meta.links == 3);
+    assert(vc_pending_change(c, r, true).error == NOT_EMPTY);
+    assert(vc_begin(c, 1, 0, true, 19, 1, false).status == GONE);
+    let s = vc_begin(c, 1, f.inode, false, 0, 0, false);
+    assert(s.status == STEP && s.vino == a.inode && s.parent == 2 && s.bytes().compare(r.name) == 0);
+    assert(vc_pending_change(c, r, true).error == BUSY);
+    assert(vc_begin(c, 1, f.inode, false, 0, 0, false).status == WAIT);
+    let _ = vc_finish(c, 1, a.inode, ABORT, blank(), 0);
+    assert(vc_begin(c, 1, 0, true, 21, 1, false).vino == a.inode);
+    let _ = vc_finish(c, 1, a.inode, COMMIT, meta(70, 0x41ff), 0);
+    assert(vc_live(c, 1, a.inode) == 70 && vc_live(c, 2, a.inode) == a.inode);
+    assert(vc_begin(c, 1, a.inode, false, 0, 0, false).status == ALREADY);
+    assert(vc_pending_lookup(c, 1, a.inode, bytes("b")).inode == b.inode);
+    assert(vc_begin(c, 1, f.inode, false, 0, 0, false).parent == 70);
+    let _ = vc_finish(c, 1, b.inode, DISCARD, blank(), 0);
+    assert(vc_counter(c, NODES) == 0);
+}
+@test
+fn kernel_absence_proof_merge_and_commit() can(Alloc, Panic, LockLevel <= 1) {
+    let c = vc_new_kernel(33554432); defer vc_destroy(c);
+    let root = meta(2, 0x41ff);
+    assert(vc_iput(c, 1, root, 0, 1, 1));
+    var r = req(root, "a", DIRECTORY);
+    assert(vc_pending_change(c, r, false).error == BACKEND);
+    let snap = vc_snapshot_new(null_ptr::[Entry](), 0);
+    assert(vc_dir_put(c, 1, 2, snap, 1) == 64);
+    vc_snapshot_drop(snap);
+    let a = vc_pending_change(c, r, false);
+    assert(a.error == 0);
+    assert(vc_resolve(c, path("/a/nothing"), false, false).status == NEGATIVE);
+    let merged = vc_dir_get(c, 1, 2, 0);
+    assert(vc_snapshot_len(merged) == 1);
+    vc_snapshot_drop(merged);
+    assert(vc_begin(c, 1, 0, true, 0, 999, true).status == STEP);
+    let _ = vc_finish(c, 1, a.meta.inode, COMMIT, meta(42, 0x41ff), 9);
+    assert(vc_resolve(c, path("/a"), false, false).hit.meta.inode == 42);
+    r.exclusive = true;
+    assert(vc_pending_change(c, r, false).error == EXISTS);
+    let list = vc_dir_get(c, 1, 42, 0);
+    assert(list as usize != 0 && vc_snapshot_len(list) == 0);
+    vc_snapshot_drop(list);
+    assert(vc_counter(c, TREE) == 2);
+}
+@test
+fn instance_reset_and_mount_isolation() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); let d = cache(); defer vc_destroy(c); defer vc_destroy(d);
+    populate(c);
+    assert(vc_count(d, 0) == 0);
+    assert(vc_iput(c, 2, meta(2, 0x41ff), 0, 1, 1));
+    vc_invalidate_mount(c, 1);
+    assert(vc_count(c, 0) == 0 && vc_count(c, 1) == 1);
+    assert(vc_iget(c, 2, 2, 0).found);
+    vc_reset(c);
+    assert(vc_counter(c, NS) == 1 && vc_count(c, 1) == 0);
+    populate(c);
+}
+@test
+fn sparse_radix_boundaries_and_pruning() can(Alloc, Panic) {
+    let id = vc_xa_new(); defer vc_xa_destroy(id);
+    let keys = [0u64, 1u64, 63u64, 64u64, 4095u64, 4096u64, 1u64 << 60, u64.MAX - 1, u64.MAX];
+    for i in 0usize..9usize {
+        let v = vc_xa_put(id, keys[i], i as u64);
+        assert(!v.found && !v.failed);
+    }
+    assert(vc_xa_get(id, 0).found && vc_xa_shape(id).height == 11);
+    assert(vc_xa_put(id, 64, 100).value == 3);
+    var out = [Pair { ..default }; 9];
+    let p = trust(RawPtr) { raw_mut(inout out[0]) };
+    assert(vc_xa_range(id, 63, u64.MAX, p, 9, false) == 7);
+    assert(out[0].index == 63 && out[6].index == u64.MAX && out[1].value == 100);
+    assert(vc_xa_range(id, 4096, 63, p, 9, true) == 0);
+    assert(vc_xa_range(id, 4096, u64.MAX, p, 2, true) == 2);
+    assert(vc_xa_remove(id, u64.MAX).value == 8);
+    assert(vc_xa_remove(id, u64.MAX - 1).value == 7);
+    assert(vc_xa_shape(id).height == 2 && vc_xa_shape(id).length == 5);
+    assert(vc_xa_evict(id, p) && out[0].index == 0);
+    assert(vc_xa_range(id, 0, u64.MAX, null_mut::[Pair](), 0, true) == 4);
+    assert(vc_xa_shape(id).height == 0);
+}
+@test
+fn directory_budget_and_large_edits() can(Alloc, Panic, LockLevel <= 1) {
+    let c = vc_new(Config { dir_bytes: 192, ..default }); defer vc_destroy(c);
+    let s = vc_snapshot_new(null_ptr::[Entry](), 0);
+    for i in 1u32..80u32 {
+        assert(vc_dir_put(c, 1, i, s, 1) == 64);
+        assert(vc_counter(c, BYTES) <= 192);
+    }
+    vc_snapshot_drop(s);
+    assert(vc_count(c, 2) == 3);
+    let d = cache(); defer vc_destroy(d);
+    let entry = Entry { inode: 10, kind: REGULAR, name: bytes("a") };
+    let entries = [entry; 512];
+    let big = vc_snapshot_new(trust(RawPtr) { raw_ptr(entries[0]) }, 512);
+    assert(vc_dir_put(d, 1, 2, big, 1) > 0);
+    assert(vc_dir_edit(d, 1, 2, entry, false) < 0);
+    assert(vc_count(d, 2) == 0 && vc_snapshot_len(big) == 512);
+    vc_snapshot_drop(big);
+}
+@test
+fn pressure_capacity_and_order() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    let root = meta(2, 0x41ff);
+    var name = [65u8; 4];
+    for i in 0usize..4096usize {
+        name[1] = 65 + ((i >> 8) as u8);
+        name[2] = 65 + (((i >> 4) & 15) as u8);
+        name[3] = 65 + ((i & 15) as u8);
+        assert(vc_pending_change(c, req(root, name[..], REGULAR), false).error == 0);
+        if i == 3070 { assert(vc_begin(c, 1, 0, true, 20, 1, false).status == GONE); }
+        if i == 3071 { assert(vc_begin(c, 1, 0, true, 20, 1, false).vino == VIRTUAL + 1); }
+    }
+    assert(vc_pending_change(c, req(root, "extra", REGULAR), false).error == FULL);
+    assert(vc_pending_children(c, 1, 2) == 4096);
+    let s = vc_pending_list(c, 1, 2);
+    assert(vc_snapshot_len(s) == 4096);
+    vc_snapshot_drop(s);
+}
+@test
+fn discard_deep_subtree_preserves_siblings() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    let root = meta(2, 0x41ff);
+    let top = vc_pending_change(c, req(root, "top", DIRECTORY), false).meta;
+    var parent = top;
+    for depth in 0usize..1024usize {
+        let n = vc_pending_change(c, req(parent, "a-component-long-enough-for-heap", DIRECTORY), false);
+        assert(n.error == 0);
+        parent = n.meta;
+    }
+    let sibling = vc_pending_change(c, req(root, "keep", REGULAR), false).meta;
+    assert(vc_begin(c, 1, parent.inode, false, 0, 0, false).vino == top.inode);
+    assert(vc_finish(c, 1, top.inode, DISCARD, blank(), 0).status == STEP);
+    assert(vc_counter(c, NODES) == 1 && vc_pending_children(c, 1, 2) == 1);
+    assert(vc_pending_lookup(c, 1, 2, bytes("keep")).inode == sibling.inode);
+}
+@test
+fn lru_overwrite_and_zero_capacity() can(Alloc, Panic, LockLevel <= 1) {
+    let c = vc_new(Config { dentries: 2, inodes: 0, ..default }); defer vc_destroy(c);
+    assert(!vc_iput(c, 1, meta(2, 0x41ff), 0, 1, 1));
+    let name = bytes("key");
+    var keys = [0u32; 3];
+    var n = 0usize;
+    for i in 1u32..4096u32 {
+        if vc_shard(1, i, name) == 0 {
+            keys[n] = i;
+            n += 1;
+            if n == 3 { break; }
+        }
+    }
+    assert(n == 3);
+    for j in 0usize..2usize { assert(vc_dput(c, 1, keys[j], name, positive(10, REGULAR), 1)); }
+    assert(vc_dget(c, 1, keys[0], name, false, 0, 0, false).inode == 10);
+    assert(vc_dput(c, 1, keys[2], name, positive(11, REGULAR), 1));
+    assert(vc_dget(c, 1, keys[1], name, false, 0, 0, false).status == MISS);
+    assert(vc_dget(c, 1, keys[0], name, false, 0, 0, false).inode == 10);
+}
+@test
+fn ranked_radix_and_mutable_visit() can(Alloc, Panic) {
+    let c = vc_xa_new(); defer vc_xa_destroy(c);
+    assert(!vc_xa_put(c, 7, 9).failed);
+    assert(!vc_xa_put(c, 0, 9).failed);
+    assert(!vc_xa_put(c, u64.MAX, 1).failed);
+    for_each_mut(c as usize, |index, inout value| { value += 1; });
+    var pair = Pair { ..default };
+    let out = trust(RawPtr) { raw_mut(inout pair) };
+    assert(evict_by(c as usize, out, |v| { return u64.MAX - v; }));
+    assert(pair.index == 0 && pair.value == 10);
+    assert(vc_xa_get(c, u64.MAX).value == 2);
+}
+@test
+fn stat_sequence_on_stale_directory_and_file() can(Alloc, Panic, LockLevel <= 1) {
+    let c = vc_new_kernel(0); defer vc_destroy(c); populate(c);
+    let dir = 64 + vc_shard(1, 10, empty());
+    let file = 64 + vc_shard(1, 30, empty());
+    let a = vc_seq(c, dir);
+    let b = vc_seq(c, file);
+    assert(vc_update(c, 1, 10, 1, 0, 0) && vc_seq(c, dir) == a);
+    assert(vc_update(c, 1, 30, 1, 0, 0) && vc_seq(c, file) == b + 1);
+    assert(!vc_update(c, 1, 30, 1, 0, 0) && vc_seq(c, file) == b + 1);
+}
+@test
+fn redirect_window_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    let r = req(meta(2, 0x41ff), "f", REGULAR);
+    for i in 0u32..4097u32 {
+        let v = vc_pending_change(c, r, false).meta.inode;
+        assert(vc_begin(c, 1, v, false, 0, 0, false).status == STEP);
+        assert(vc_finish(c, 1, v, COMMIT, meta(i + 10, 0x81ff), 0).status == STEP);
+    }
+    assert(vc_live(c, 1, VIRTUAL + 1) == VIRTUAL + 1);
+    assert(vc_live(c, 1, VIRTUAL + 2) == 11);
+    assert(vc_live(c, 1, VIRTUAL + 4097) == 4106);
+    assert(vc_counter(c, NODES) == 0);
+}
+@test
+fn ancestor_resume_and_followed_prefix() can(Alloc, Panic, LockLevel <= 1) {
+    let c = vc_new_kernel(0); defer vc_destroy(c); populate(c);
+    assert(vc_iput(c, 1, meta(11, 0x41ff), 0, 1, 1));
+    assert(vc_dput(c, 1, 10, bytes("b"), positive(11, DIRECTORY), 1));
+    assert(vc_dput(c, 1, 11, bytes("g"), positive(30, REGULAR), 1));
+    assert(vc_resolve(c, path("/a/f"), false, false).status == POSITIVE);
+    assert(vc_invalidate(c, 1, 1, 2, empty()) == 1);
+    let q = path("/a/b/g");
+    assert(vc_resolve(c, q, false, false).hit.meta.inode == 30);
+    assert(vc_resolve(c, q, false, true).parent == 11);
+    assert(vc_resolve(c, q, false, false).proof.valid);
+    let _ = vc_bump(c, 4);
+    assert(vc_resolve(c, q, false, false).status == MISS);
+    assert(vc_iput(c, 1, meta(2, 0x41ff), 0, 1, 1));
+    let symlink = Dentry { status: POSITIVE, inode: 10, kind: DIRECTORY, followed: true, ns: 1, uid: 10, gid: 12 };
+    assert(vc_dput(c, 1, 2, bytes("link"), symlink, 1));
+    assert(vc_resolve(c, path("/link/b/g"), false, false).status == POSITIVE);
+    assert(!vc_cached_prefix(c, path("/link/b")));
+}

@@ -1,0 +1,6 @@
+import blocks.{ Block };
+
+// DL3102
+fn duplicate(own token: Block) -> (Block, Block) {
+    return (move token, move token);
+}

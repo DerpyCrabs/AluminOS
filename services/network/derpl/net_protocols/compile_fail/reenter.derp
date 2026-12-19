@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ np_cancel };
+
+static HELD: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(1u64);
+
+// DL4005
+fn reenter() -> bool can(LockLevel <= 2) {
+    return HELD.with::[bool](|inout id| np_cancel(id));
+}

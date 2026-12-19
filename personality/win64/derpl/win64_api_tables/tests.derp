@@ -1,0 +1,491 @@
+import wire.{ WatResult, read, put, word, wide };
+import std.core.text.{ slice_eq };
+import state.{ wat_retire };
+import com.{ wat_property_key, wat_ole_date, wat_vtable_pack, wat_guid_parse, wat_guid_v4, wat_guid_string, wat_guid_id, wat_apartment, wat_com_create, wat_malloc, wat_com_ref, wat_com_query, wat_vtable, wat_com_call, wat_task_memory, wat_task_size, wat_bstr, wat_bstr_length, wat_hstring, wat_variant, wat_variant_clear, wat_propvariant_copy, wat_ui4 };
+import shell.{ wat_known_folder, wat_path_offset, wat_path, wat_match_spec, wat_url_kind, wat_url_escape, wat_shell_execute, wat_assoc, wat_file_info, wat_file_operation, wat_dialog, wat_open_filename, wat_clipboard, wat_argv, wat_register_format };
+import extended.{ wat_common_controls, wat_timer_caps, wat_period, wat_power_status, wat_execution_state, wat_power_request, wat_notification, wat_recipient, wat_display_device, wat_display_mode, wat_display_config, wat_monitor, wat_system_parameter, wat_pad_update, wat_xinput, wat_direct_enum, wat_direct_input, wat_wintab_packet, wat_hid_guid, wat_setup, wat_device_detail, wat_device_property };
+import sysapi.{ wat_sid, wat_format_args, wat_wsprintf, wat_logical_processors, wat_verify_version, wat_condition_mask, wat_version, WatMachine, wat_nt_system, WatTask, wat_nt_process, wat_nt_thread, WatRegion, wat_nt_virtual_memory, wat_nt_object, wat_nt_section, wat_unicode_header, wat_key_value, WatFile, wat_nt_directory, wat_firmware, wat_processor_feature, wat_adapters, wat_open_manager, wat_open_service, wat_service, wat_acl, wat_descriptor_part, wat_set_descriptor, wat_map_generic, wat_credential, wat_credential_read, wat_credential_erase, wat_registry_status, wat_cert_time };
+import routes.{ wat_route, wat_resolve, wat_unavailable };
+import resources.{ wat_resource_root, wat_resource, wat_string_resource, wat_version_block, wat_slist, wat_mitigation };
+import locale.{ wat_locale_id, wat_locale_info, wat_compare, wat_locale_map };
+
+fn val(r: WatResult) -> u64 can(Panic) { assert_eq(r.error, 0u32); return r.value; }
+fn short(r: WatResult, n: u64) can(Panic) {
+    assert_eq(r.error, 0xc0000004u32); assert_eq(r.value, n);
+}
+@test
+fn guid_registry_and_apartments() can(Panic) {
+    var b = [0u8; 16]; var d = [0u8; 80]; var a = [0u64; 17];
+    assert_eq(wat_guid_parse("{4590F811-1D3A-11D0-891F-00AA004B2E24}", b.as_mut_slice()), 0u32);
+    assert_eq(read(b[..], 0, 4), 0x4590f811u64);
+    assert_eq(wat_guid_id(b[..]), 101u32);
+    assert_eq(val(wat_guid_string(b[..], false, false, d.as_mut_slice())), 37u64);
+    assert(slice_eq(d[..36], "4590f811-1d3a-11d0-891f-00aa004b2e24"));
+    assert_eq(val(wat_guid_string(b[..], true, true, d.as_mut_slice())), 39u64);
+    assert_eq(d[76], 0u8);
+    assert_eq(wat_guid_parse("4590f811-1d3a-11d0-891f-00aa004b2e2x", b.as_mut_slice()), 0x800401f3u32);
+    assert_eq(wat_guid_id(b[..]), 101u32);
+    assert_eq(wat_guid_v4(b.as_mut_slice()), 0u32); assert_eq(b[7] >> 4, 4u8); assert_eq(b[8] >> 6, 2u8);
+    assert_eq(wat_apartment(a.as_mut_slice(), 8, 0, 0).error, 0x800401f0u32);
+    assert_eq(val(wat_apartment(a.as_mut_slice(), 8, 1, 2)), 0u64);
+    assert_eq(wat_apartment(a.as_mut_slice(), 8, 1, 2).error, 1u32);
+    assert_eq(wat_apartment(a.as_mut_slice(), 8, 1, 0).error, 0x80010106u32);
+    assert_eq(val(wat_apartment(a.as_mut_slice(), 9, 1, 0)), 1u64);
+    assert_eq(wat_apartment(a.as_mut_slice(), 8, 2, 0).aux, 1u64);
+    assert_eq(wat_apartment(a.as_mut_slice(), 8, 2, 0).aux, 0u64);
+    assert_eq(wat_apartment(a.as_mut_slice(), 8, 0, 0).error, 0x800401f0u32);
+}
+@test
+fn factory_wmi_and_identity() can(Panic) {
+    var a = [0u64; 41];
+    let f = val(wat_com_create(a.as_mut_slice(), 101, 2, true, 0));
+    let obj = val(wat_com_call(a.as_mut_slice(), f, 3, 4));
+    assert_eq(val(wat_com_query(a.as_mut_slice(), obj, 1)), obj);
+    assert_eq(wat_com_query(a.as_mut_slice(), obj, 3).error, 0x80004002u32);
+    assert_eq(val(wat_com_ref(a.as_mut_slice(), obj, false)), 1u64);
+    let svc = val(wat_com_call(a.as_mut_slice(), obj, 3, 0));
+    assert_eq(wat_vtable(5, 20), 13u32); assert_eq(wat_vtable(5, 19), 0u32);
+    let iter = val(wat_com_call(a.as_mut_slice(), svc, 20, 0));
+    assert_eq(wat_com_call(a.as_mut_slice(), iter, 4, 0).error, 1u32);
+    assert_eq(val(wat_com_call(a.as_mut_slice(), iter, 3, 0)), 0u64);
+    assert_eq(val(wat_com_call(a.as_mut_slice(), obj, 2, 0)), 0u64);
+    let alloc = val(wat_malloc(a.as_mut_slice(), 1));
+    assert_eq(val(wat_malloc(a.as_mut_slice(), 1)), alloc);
+    assert_eq(val(wat_com_ref(a.as_mut_slice(), alloc, false)), 2u64);
+    assert_eq(val(wat_com_ref(a.as_mut_slice(), alloc, false)), 1u64);
+    assert_eq(val(wat_com_ref(a.as_mut_slice(), alloc, false)), 1u64);
+    assert_eq(wat_com_ref(a.as_mut_slice(), obj, true).error, 0x80010108u32);
+    assert_eq(wat_com_create(a.as_mut_slice(), 105, 13, false, 1).error, 0x80040110u32);
+    assert_eq(wat_com_create(a.as_mut_slice(), 0, 1, false, 0).error, 0x80040154u32);
+}
+@test
+fn arena_exhaustion_and_rollback() can(Panic) {
+    var a = [0u64; 10]; a[9] = 123;
+    let h = val(wat_com_create(a.as_mut_slice(), 102, 7, false, 0));
+    assert_eq(wat_com_create(a.as_mut_slice(), 101, 1, false, 0).error, 0x8007000eu32);
+    assert_eq(wat_period(a.as_mut_slice(), 1, true).error, 97u32);
+    assert_eq(val(wat_com_ref(a.as_mut_slice(), h, false)), 0u64);
+    assert_eq(a[9], 123u64);
+    assert_eq(val(wat_task_memory(a.as_mut_slice(), 0, 4096, 0)), 4096u64);
+    assert_eq(wat_task_memory(a.as_mut_slice(), 4096, 0, 80).error, 0x8007000eu32);
+    assert_eq(wat_task_size(a.as_mut_slice(), 4096), 1u64);
+    assert_eq(val(wat_task_memory(a.as_mut_slice(), 4096, 8192, 80)), 8192u64);
+    assert_eq(wat_task_size(a.as_mut_slice(), 4096), u64.MAX);
+    let last = val(wat_retire(a.as_mut_slice()));
+    assert(val(wat_malloc(a.as_mut_slice(), 1)) > last);
+    a[0] = u64.MAX;
+    assert_eq(wat_open_manager(a.as_mut_slice()).error, 8u32);
+    assert_eq(wat_open_manager(a.as_mut_slice()[..0]).error, 8u32);
+}
+@test
+fn automation_strings_and_variants() can(Panic) {
+    var b = [0xccu8; 40]; var d = [0u8; 24];
+    assert_eq(wat_bstr("a\0", "b", b.as_mut_slice()[..8]).value, 9u64);
+    assert_eq(b[0], 204u8);
+    assert_eq(val(wat_bstr("a\0", "b", b.as_mut_slice())), 9u64);
+    assert_eq(wat_bstr_length(b[..9]).aux, 3u64);
+    assert_eq(wat_bstr_length(b[..8]).error, 0x80070057u32);
+    assert_eq(read(b[..], 7, 2), 0u64);
+    assert_eq(val(wat_hstring("x\0", 100, false, b.as_mut_slice())), 28u64);
+    assert_eq(read(b[..], 16, 8), 124u64);
+    assert_eq(val(wat_variant(8, 100, 0, b.as_mut_slice())), 24u64);
+    assert_eq(wat_propvariant_copy(b[..], d.as_mut_slice()), 0u32);
+    assert_eq(wat_variant_clear(d.as_mut_slice()).aux, 100u64);
+    assert_eq(read(d[..], 8, 8), 0u64);
+    assert_eq(val(wat_ui4(" +4294967295 ")), 4294967295u64);
+    assert_eq(wat_ui4("4294967296").error, 0x8002000au32);
+    assert_eq(wat_ui4("x").error, 0x80020005u32);
+}
+fn check_folder(g: Slice[u8], csidl: u32, expected: Slice[u8]) can(Panic) {
+    var id = [0u8; 16]; var b = [0u8; 200];
+    assert_eq(wat_guid_parse(g, id.as_mut_slice()), 0u32);
+    assert_eq(val(wat_known_folder(id[..], 0, false, b.as_mut_slice())), (expected.len() + 1) as u64);
+    assert(slice_eq(b[..expected.len()], expected));
+    if csidl < 256 {
+        assert_eq(val(wat_known_folder("", csidl | 0x8000, true, b.as_mut_slice())), (expected.len() + 1) as u64);
+        for i in 0usize..expected.len() { assert_eq(read(b[..], i * 2, 2), expected[i] as u64); }
+    }
+    id[15] ^= 1;
+    assert_eq(wat_known_folder(id[..], 0, true, b.as_mut_slice()).error, 0x80070057u32);
+}
+@test
+fn profile_paths() can(Panic) {
+    check_folder("3eb685db-65f9-4cf6-a03a-e3ef65729f3d", 26, "C:\\home\\browser\\win64\\AppData\\Roaming");
+    check_folder("f1b32785-6fba-4fcf-9d55-7b8e7f157091", 28, "C:\\home\\browser\\win64\\AppData\\Local");
+    check_folder("fdd39ad0-238f-46af-adb4-6c85480369c7", 5, "C:\\home\\browser\\win64\\Documents");
+    check_folder("b4bfcc3a-db2c-424c-b029-7fe99a87c641", 0, "C:\\home\\browser\\win64\\Desktop");
+    check_folder("905e63b6-c1bf-494e-b29c-65b732d3d21a", 38, "C:\\Program Files");
+    check_folder("1ac14e77-02e7-4e5d-b744-2eb1ae5198b7", 37, "C:\\Windows\\System32");
+    check_folder("5e6c858f-0e22-4760-9afe-ea3317b67173", 40, "C:\\home\\browser\\win64");
+    check_folder("4c5c32ff-bb9d-43b0-b5b4-2d72e54eaaa4", 256, "C:\\home\\browser\\win64\\Saved Games");
+}
+@test
+fn shell_names_urls_and_files() can(Panic) {
+    var b = [0u8; 700];
+    assert_eq(val(wat_path_offset("\\\\server\\share\\x", 0, "")), 15u64);
+    assert_eq(val(wat_path_offset("C:\\foo.exe", 2, "")), 6u64);
+    assert_eq(val(wat_path_offset("C:\\foo.exe", 3, "")), 3u64);
+    assert_eq(val(wat_path_offset("\\Device\\HarddiskVolume1\\x", 4, "")), 23u64);
+    assert_eq(val(wat_path("C:/a/../b/./x", "", 2, b.as_mut_slice())), 7u64);
+    assert(slice_eq(b[..6], "C:\\b\\x"));
+    assert(wat_match_spec("Abc.EXE", " *.TXT; a?c.* "));
+    assert(!wat_match_spec("x.txt", "x.t"));
+    assert_eq(wat_url_kind("HTTPS://abc"), 2u32);
+    assert_eq(val(wat_shell_execute("open", "a.exe", false)), 1u64);
+    assert_eq(val(wat_shell_execute("OPEN", "http://x", false)), 11u64);
+    assert_eq(wat_shell_execute("unknown", "x", false).error, 31u32);
+    assert_eq(val(wat_url_escape("a b%", false, b.as_mut_slice())), 9u64);
+    assert(slice_eq(b[..8], "a%20b%25"));
+    assert_eq(val(wat_url_escape("a%20b%25", true, b.as_mut_slice())), 5u64);
+    assert_eq(wat_url_escape("x%a", true, b.as_mut_slice()).error, 87u32);
+    assert(slice_eq(b[..4], "a b%"));
+    assert_eq(val(wat_assoc(14, ".txt", b.as_mut_slice())), 11u64);
+    assert_eq(val(wat_file_info("dir\\x.txt", 32, 0xe00, b.as_mut_slice())), 696u64);
+    assert_eq(read(b[..], 12, 4), 32u64); assert_eq(b[16], 120u8); assert_eq(b[536], 84u8);
+    assert_eq(wat_file_operation(4, 0, 2, 1).error, 114u32);
+    assert_eq(val(wat_file_operation(3, 0, 2, 0)), 3u64);
+}
+@test
+fn dialogs_clipboard_argv() can(Panic) {
+    var a = [0u64; 33]; var b = [0u8; 80]; var cmd = [0u8; 18];
+    let h = val(wat_dialog(a.as_mut_slice(), 0, 0, 1));
+    assert_eq(val(wat_dialog(a.as_mut_slice(), h, 1, 9)), 0u64);
+    assert_eq(val(wat_dialog(a.as_mut_slice(), h, 2, 0)), 9u64);
+    assert_eq(wat_dialog(a.as_mut_slice(), h, 4, 0).error, 0x800704c7u32);
+    assert_eq(val(wat_dialog(a.as_mut_slice(), h, 2, 0)), 9u64);
+    assert_eq(val(wat_dialog(a.as_mut_slice(), h, 3, 42)), 42u64);
+    assert_eq(val(wat_dialog(a.as_mut_slice(), h, 5, 0)), 42u64);
+    assert_eq(wat_open_filename("d\\a.txt", true, b.as_mut_slice()).aux, 4u64);
+    assert_eq(wat_clipboard(a.as_mut_slice(), 3, 13, 99).error, 1418u32);
+    assert_eq(val(wat_clipboard(a.as_mut_slice(), 0, 0, 0)), 1u64);
+    assert_eq(val(wat_clipboard(a.as_mut_slice(), 3, 13, 99)), 99u64);
+    assert_eq(val(wat_clipboard(a.as_mut_slice(), 4, 13, 0)), 99u64);
+    assert_eq(val(wat_register_format(cmd.as_mut_slice(), "Foo")), 0xc000u64);
+    assert_eq(val(wat_register_format(cmd.as_mut_slice(), "FOO")), 0xc000u64);
+    wide(cmd.as_mut_slice(), 0, "a \"b c\"");
+    let r = wat_argv(cmd[..14], 0x1000, b.as_mut_slice());
+    assert_eq(val(r), 36u64); assert_eq(r.aux, 2u64);
+    assert_eq(read(b[..], 0, 8), 0x1018u64); assert_eq(read(b[..], 8, 8), 0x101cu64);
+    assert_eq(read(b[..], 16, 8), 0u64); assert_eq(b[30], 32u8);
+}
+
+@test
+fn display_layouts() can(Panic) {
+    var b = [0xccu8; 842]; var p = [0x55u8; 72];
+    assert_eq(val(wat_display_device(0, false, true, b.as_mut_slice())), 840u64);
+    assert_eq(read(b[..], 324, 4), 5u64); assert_eq(b[840], 204u8);
+    assert_eq(wat_display_device(1, false, true, b.as_mut_slice()).error, 259u32);
+    assert_eq(val(wat_display_mode(1920, 1080, 60, false, b.as_mut_slice())), 156u64);
+    assert_eq(read(b[..], 108, 4), 1920u64); assert_eq(read(b[..], 120, 4), 60u64);
+    assert_eq(val(wat_display_mode(800, 600, 75, true, b.as_mut_slice())), 220u64);
+    assert_eq(read(b[..], 172, 4), 800u64);
+    assert_eq(wat_display_config(4, 800, 600, 60, p.as_mut_slice(), b.as_mut_slice()[..127]).error, 122u32);
+    assert_eq(p[0], 85u8);
+    assert_eq(wat_display_config(4, 800, 600, 60, p.as_mut_slice(), b.as_mut_slice()).aux, 2u64);
+    assert_eq(read(p[..], 32, 4), 1u64); assert_eq(read(p[..], 68, 4), 1u64);
+    assert_eq(read(b[..], 80, 8), 28800000u64); assert_eq(read(b[..], 108, 4), 600u64);
+    assert_eq(wat_monitor(9, 800, 600, -20, 1, -1, 3, 0), 0u64);
+    assert_eq(wat_monitor(9, 800, 600, -20, 1, -1, 3, 2), 9u64);
+    assert_eq(val(wat_system_parameter(48, 100, 200, b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 12, 4), 200u64);
+}
+@test
+fn timers_and_power() can(Panic) {
+    var a = [0u64; 49]; var b = [0u8; 12];
+    assert_eq(wat_timer_caps(b.as_mut_slice()), 0u32); assert_eq(read(b[..], 4, 4), 1000000u64);
+    assert_eq(val(wat_period(a.as_mut_slice(), 10, true)), 10u64);
+    assert_eq(val(wat_period(a.as_mut_slice(), 1, true)), 1u64);
+    assert_eq(wat_period(a.as_mut_slice(), 1, true).aux, 2u64);
+    assert_eq(val(wat_period(a.as_mut_slice(), 1, false)), 1u64);
+    assert_eq(val(wat_period(a.as_mut_slice(), 1, false)), 10u64);
+    assert_eq(wat_period(a.as_mut_slice(), 1, false).error, 97u32);
+    assert_eq(val(wat_power_status(b.as_mut_slice())), 12u64);
+    assert_eq(read(b[..], 0, 4), 0xff8001u64); assert_eq(read(b[..], 4, 8), u64.MAX);
+    assert_eq(val(wat_execution_state(a.as_mut_slice(), 8, 0x80000003)), 0x80000000u64);
+    assert_eq(val(wat_execution_state(a.as_mut_slice(), 8, 1)), 0x80000003u64);
+    assert_eq(val(wat_execution_state(a.as_mut_slice(), 8, 0x80000000)), 0x80000003u64);
+    let req = val(wat_power_request(a.as_mut_slice(), 0, 0, 0));
+    assert_eq(val(wat_power_request(a.as_mut_slice(), req, 1, 1)), 1u64);
+    assert_eq(val(wat_power_request(a.as_mut_slice(), req, 2, 1)), 0u64);
+    let notify = val(wat_notification(a.as_mut_slice(), 2, 80, 40));
+    assert_eq(wat_recipient(a.as_mut_slice(), notify, false).aux, 40u64);
+    assert_eq(val(wat_recipient(a.as_mut_slice(), notify, true)), 80u64);
+    assert_eq(wat_recipient(a.as_mut_slice(), notify, false).error, 6u32);
+}
+@test
+fn gamepad_and_device_snapshots() can(Panic) {
+    var a = [0u64; 49]; var b = [0u8; 1100]; var sample = [0u8; 16]; sample[0] = 9;
+    assert_eq(wat_xinput(a.as_mut_slice(), 0, 0, 0, b.as_mut_slice()).error, 1167u32);
+    assert_eq(val(wat_pad_update(a.as_mut_slice(), 0, sample[..12])), 1u64);
+    assert_eq(val(wat_pad_update(a.as_mut_slice(), 0, sample[..12])), 1u64);
+    sample[11] = 10;
+    assert_eq(val(wat_pad_update(a.as_mut_slice(), 0, sample[..12])), 2u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 0, 0, 0, b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 0, 4), 2u64); assert_eq(b[4], 9u8); assert_eq(b[15], 10u8);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 0, 1, 0, b.as_mut_slice())), 20u64);
+    assert_eq(val(wat_pad_update(a.as_mut_slice(), 0, "")), 0u64);
+    assert_eq(wat_direct_enum(3, 1, true, b.as_mut_slice()).aux, 2u64);
+    assert_eq(read(b[..], 4, 4), 0x6f1d2b61u64);
+    let h = val(wat_direct_input(a.as_mut_slice(), 0, 0, 1, "", b.as_mut_slice()));
+    assert_eq(wat_direct_input(a.as_mut_slice(), h, 3, 0, sample[..], b.as_mut_slice()[..16]).error, 0x8007000cu32);
+    assert_eq(val(wat_direct_input(a.as_mut_slice(), h, 1, 0, "", b.as_mut_slice())), 0u64);
+    assert_eq(val(wat_direct_input(a.as_mut_slice(), h, 3, 0, sample[..], b.as_mut_slice()[..16])), 16u64);
+    assert(slice_eq(sample[..], b[..16]));
+    assert_eq(val(wat_wintab_packet(1, 2, 3, 4, 5, 6, b.as_mut_slice())), 24u64);
+    assert_eq(read(b[..], 20, 4), 6u64);
+}
+@test
+fn device_set_lifetime() can(Panic) {
+    var a = [0u64; 9]; var b = [0u8; 128];
+    let h = val(wat_setup(a.as_mut_slice(), 0, 0, 3, b.as_mut_slice()));
+    assert_eq(wat_setup(a.as_mut_slice(), h, 1, 1, b.as_mut_slice()).aux, 2u64);
+    assert_eq(read(b[..], 20, 4), 2u64);
+    assert_eq(wat_setup(a.as_mut_slice(), h, 2, 2, b.as_mut_slice()).error, 259u32);
+    assert_eq(wat_setup(a.as_mut_slice(), h, 2, 0, b.as_mut_slice()).aux, 1u64);
+    assert_eq(read(b[..], 4, 4), 0x4d1e55b2u64);
+    let size = wat_device_detail(a.as_mut_slice(), h, 1, true, b.as_mut_slice()[..0]).value;
+    assert_eq(val(wat_device_detail(a.as_mut_slice(), h, 1, true, b.as_mut_slice())), size);
+    assert_eq(val(wat_device_property(3, 1, 5, b.as_mut_slice())), 2u64);
+    assert_eq(val(wat_device_property(3, 1, 3, b.as_mut_slice())), 12u64);
+    assert_eq(val(wat_setup(a.as_mut_slice(), h, 3, 0, b.as_mut_slice())), 1u64);
+    assert_eq(wat_device_detail(a.as_mut_slice(), h, 1, true, b.as_mut_slice()).error, 6u32);
+}
+@test
+fn nt_partial_buffers_are_atomic() can(Panic) {
+    let m = WatMachine { cpus: 8, total: 4294967296, now: 12345, uptime_ns: 1000, ..default };
+    let t = WatTask { pid: 13, parent: 4, tid: 7, peb: 4096, teb: 8192, start: 0xaaaa, affinity: 255, base_priority: 8, ..default };
+    let r = WatRegion { base: 4096, allocation: 4096, size: 8192, initial: 2, state: 4096, protection: 4, kind: 0x20000, ..default };
+    var b = [0xccu8; 65];
+    for n in 0usize..64usize {
+        short(wat_nt_system(m, 0, b.as_mut_slice()[..n]), 64);
+        if n < 56 { short(wat_nt_object(0, true, 1, 2, 3, b.as_mut_slice()[..n]), 56); }
+        if n < 48 {
+            short(wat_nt_process(t, 0, b.as_mut_slice()[..n]), 48);
+            short(wat_nt_thread(t, 0, b.as_mut_slice()[..n]), 48);
+            short(wat_nt_virtual_memory(r, 0, b.as_mut_slice()[..n]), 48);
+        }
+        if n < 8 { short(wat_nt_thread(t, 9, b.as_mut_slice()[..n]), 8); }
+    }
+    for i in 0usize..65usize { assert_eq(b[i], 204u8); }
+    assert_eq(val(wat_nt_system(m, 0, b.as_mut_slice())), 64u64);
+    assert_eq(read(b[..], 12, 4), 1048576u64); assert_eq(read(b[..], 48, 8), 255u64); assert_eq(b[56], 8u8); assert_eq(b[64], 204u8);
+    assert_eq(val(wat_nt_system(m, 3, b.as_mut_slice())), 48u64); assert_eq(read(b[..], 0, 8), 12335u64);
+    assert_eq(val(wat_nt_process(t, 0, b.as_mut_slice())), 48u64);
+    assert_eq(read(b[..], 8, 8), 4096u64); assert_eq(read(b[..], 32, 8), 13u64); assert_eq(read(b[..], 40, 8), 4u64);
+    assert_eq(val(wat_nt_thread(t, 0, b.as_mut_slice())), 48u64);
+    assert_eq(read(b[..], 8, 8), 8192u64); assert_eq(read(b[..], 24, 8), 7u64);
+    assert_eq(val(wat_nt_thread(t, 9, b.as_mut_slice())), 8u64); assert_eq(read(b[..], 0, 8), 0xaaaau64);
+    assert_eq(val(wat_nt_virtual_memory(r, 0, b.as_mut_slice())), 48u64);
+    assert_eq(read(b[..], 24, 8), 8192u64); assert_eq(read(b[..], 40, 4), 0x20000u64);
+    assert_eq(val(wat_nt_object(0, true, 1, 2, 3, b.as_mut_slice())), 56u64);
+    assert_eq(read(b[..], 8, 8), 0x300000003u64); assert_eq(read(b[..], 48, 8), 0u64);
+    assert_eq(wat_nt_object(0, false, 1, 2, 3, b.as_mut_slice()).error, 0xc0000008u32);
+    assert_eq(wat_nt_system(m, 999, b.as_mut_slice()).error, 0xc0000003u32);
+    assert_eq(wat_nt_section(0, 100, b.as_mut_slice()[..23]).error, 0xc0000023u32);
+    assert_eq(val(wat_nt_section(0, 100, b.as_mut_slice())), 24u64); assert_eq(read(b[..], 16, 8), 100u64);
+}
+@test
+fn directory_and_key_records() can(Panic) {
+    var b = [0u8; 224]; let f = WatFile { size: 7, inode: 10, ..default };
+    let r = wat_nt_directory(37, f, "x", 0, 0, b.as_mut_slice());
+    assert_eq(val(r), 106u64); assert_eq(read(b[..], 96, 8), 10u64); assert_eq(read(b[..], 48, 8), 4096u64);
+    short(wat_nt_directory(37, f, "yy", 106, 0, b.as_mut_slice()[..219]), 220);
+    assert_eq(read(b[..], 0, 4), 0u64);
+    assert_eq(wat_nt_directory(37, f, "yy", 106, 0, b.as_mut_slice()).aux, 112u64);
+    assert_eq(read(b[..], 0, 4), 112u64); assert_eq(b[216], 121u8);
+    assert_eq(wat_key_value(1, "abc", b.as_mut_slice()[..13]).error, 0x80000005u32);
+    assert_eq(read(b[..], 8, 4), 3u64); assert_eq(b[12], 97u8);
+    assert_eq(val(wat_unicode_header(0x1234, 99999, true, b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 2, 2), 65534u64);
+}
+@test
+fn firmware_and_processor_groups() can(Panic) {
+    var b = [0u8; 512];
+    assert_eq(val(wat_logical_processors(65, 4, true, "", b.as_mut_slice())), 128u64);
+    assert_eq(read(b[..], 8, 2), 2u64); assert_eq(read(b[..], 72, 8), u64.MAX); assert_eq(read(b[..], 120, 8), 1u64);
+    assert_eq(val(wat_logical_processors(2, 65535, false, "", b.as_mut_slice())), 352u64);
+    assert_eq(wat_logical_processors(u32.MAX, 0, true, "", b.as_mut_slice()).error, 87u32);
+    let bits = [64u64, 1u64];
+    assert(wat_processor_feature(6, bits[..])); assert(wat_processor_feature(64, bits[..])); assert(!wat_processor_feature(128, bits[..]));
+    assert_eq(val(wat_firmware(0x52534d42, 0, 0x030500, "abc", b.as_mut_slice())), 11u64);
+    assert_eq(b[1], 3u8); assert_eq(b[2], 5u8); assert_eq(read(b[..], 4, 4), 3u64);
+    assert_eq(val(wat_firmware(0x41435049, 0x50434146, 4, "abc", b.as_mut_slice())), 39u64);
+    var sum = 0u32; for i in 0usize..39usize { sum += b[i] as u32; }
+    assert_eq(sum % 256, 0u32); assert(slice_eq(b[..4], "FACP"));
+    assert_eq(wat_adapters(23, 0, 0, 0, 12).error, 232u32); assert_eq(wat_adapters(2, 0, 0, 0, 12).value, 12u64);
+}
+@test
+fn version_conditions_and_locale() can(Panic) {
+    var b = [0u8; 284]; var d = [0u8; 32];
+    assert_eq(val(wat_version(true, 284, b.as_mut_slice())), 284u64);
+    assert_eq(b[282], 1u8);
+    let mask = wat_condition_mask(0, 3, 3);
+    assert_eq(val(wat_verify_version(b[..], true, 3, mask)), 1u64);
+    word(b.as_mut_slice(), 8, 1);
+    assert_eq(wat_verify_version(b[..], true, 3, mask).error, 1150u32);
+    word(b.as_mut_slice(), 4, 9);
+    assert_eq(val(wat_verify_version(b[..], true, 3, mask)), 1u64);
+    assert_eq(wat_verify_version(b[..], true, 3, 0).error, 87u32);
+    assert_eq(val(wat_locale_id("EN-us")), 0x409u64);
+    assert_eq(val(wat_locale_info(0x20001004, b.as_mut_slice())), 2u64);
+    assert_eq(read(b[..], 0, 4), 1252u64);
+    assert_eq(val(wat_locale_info(0x2a, b.as_mut_slice())), 7u64);
+    assert_eq(val(wat_compare("a\0", "A\0", 1)), 2u64);
+    assert_eq(val(wat_locale_map("A\0", 0x401, true, d.as_mut_slice())), 4u64);
+    assert_eq(d[2], 98u8); assert_eq(d[3], 0u8);
+}
+@test
+fn scm_status_is_shared() can(Panic) {
+    var a = [0u64; 33]; var b = [0u8; 36];
+    let m = val(wat_open_manager(a.as_mut_slice()));
+    assert_eq(wat_open_service(a.as_mut_slice(), m, "Missing").error, 1060u32);
+    let h = val(wat_open_service(a.as_mut_slice(), m, "steam client service"));
+    let h2 = val(wat_open_service(a.as_mut_slice(), m, "Steam Client Service"));
+    assert_eq(val(wat_service(a.as_mut_slice(), h, 1, b.as_mut_slice())), 1u64);
+    assert_eq(wat_service(a.as_mut_slice(), h2, 1, b.as_mut_slice()).error, 1056u32);
+    assert_eq(val(wat_service(a.as_mut_slice(), h2, 0, b.as_mut_slice())), 28u64);
+    assert_eq(read(b[..], 4, 4), 4u64); assert_eq(read(b[..], 8, 4), 1u64);
+    assert_eq(val(wat_service(a.as_mut_slice(), h, 2, b.as_mut_slice())), 28u64);
+    assert_eq(read(b[..], 4, 4), 1u64);
+    assert_eq(val(wat_service(a.as_mut_slice(), h, 4, b.as_mut_slice())), 1u64);
+    assert_eq(wat_service(a.as_mut_slice(), h, 0, b.as_mut_slice()).error, 6u32);
+}
+@test
+fn security_records_and_bounds() can(Panic) {
+    var b = [0u8; 120]; var d = [0u8; 120];
+    b[0] = 1;
+    assert_eq(wat_set_descriptor(b.as_mut_slice(), 3, 0x1234, 3), 0u32);
+    let part = wat_descriptor_part(b[..], 0, 3); assert_eq(val(part), 0x1234u64); assert_eq(part.aux, 3u64);
+    b[3] = 128; b[16] = 4;
+    assert_eq(wat_descriptor_part(b[..], 0, 3).error, 1338u32);
+    b[0] = 2; b[2] = 12; b[3] = 0; b[4] = 1; b[10] = 4;
+    assert_eq(val(wat_acl(b[..], 0)), 8u64); b[10] = 7; assert_eq(wat_acl(b[..], 0).error, 1336u32);
+    d[0] = 4; assert_eq(wat_map_generic(0x80000001, d[..]), 5u32);
+    let n = val(wat_credential(1, 2, 3, "x", "y", "abc", 0, b.as_mut_slice()));
+    assert_eq(n, 91u64); assert_eq(val(wat_credential_read(b[..91], 1000, d.as_mut_slice())), 91u64);
+    assert_eq(read(d[..], 40, 8), 1088u64); assert_eq(read(d[..], 72, 8), 1084u64);
+    wat_credential_erase(b.as_mut_slice()); assert_eq(b[90], 0u8);
+    assert_eq(wat_cert_time(0, b[..]), 0i32); assert_eq(wat_registry_status(5), 0xc0000022u32);
+}
+@test
+fn resources_and_guest_lists() can(Panic) {
+    var b = [0u8; 512]; var h = [0u64; 2];
+    put(b.as_mut_slice(), 0, 2, 0x5a4d); word(b.as_mut_slice(), 60, 64);
+    word(b.as_mut_slice(), 64, 0x4550); put(b.as_mut_slice(), 88, 2, 0x20b);
+    word(b.as_mut_slice(), 196, 3); word(b.as_mut_slice(), 216, 256); word(b.as_mut_slice(), 220, 128);
+    assert_eq(val(wat_resource_root(b[..])), 256u64);
+    for j in 0usize..3usize { b[256 + 24 * j + 14] = 1; }
+    word(b.as_mut_slice(), 272, 6); word(b.as_mut_slice(), 276, 0x80000018);
+    word(b.as_mut_slice(), 296, 1); word(b.as_mut_slice(), 300, 0x80000030); word(b.as_mut_slice(), 324, 72);
+    assert_eq(val(wat_resource(b[256..384], 6, "", 0, "#\01\0")), 72u64);
+    assert_eq(wat_resource(b[256..330], 6, "", 1, "").error, 1815u32);
+    assert_eq(wat_string_resource("\0\0\x01\0x\0", 1).aux, 1u64);
+    assert_eq(val(wat_version_block("abc", b.as_mut_slice())), 10u64);
+    assert(slice_eq(b[3..7], "AWin"));
+    assert_eq(val(wat_slist(h.as_mut_slice(), 1, 16)), 0u64);
+    assert_eq(val(wat_slist(h.as_mut_slice(), 1, 32)), 16u64);
+    assert_eq(val(wat_slist(h.as_mut_slice(), 2, 16)), 32u64);
+    assert_eq(val(wat_slist(h.as_mut_slice(), 3, 0)), 16u64);
+    assert_eq(h[0] & 65535, 0u64); assert_eq(wat_mitigation(13, true, b.as_mut_slice()[..4]), 0u32);
+}
+@test
+fn resolver_coverage() can(Panic) {
+    var hits = 0usize;
+    for id in 0u32..1489u32 {
+        let r = wat_route(false, id); assert_eq(r.error, 0u32);
+        if r.value != 0 { hits += 1; assert(r.aux > 0 && r.aux <= (if r.value == 1 { 640u64 } else { 342u64 })); }
+    }
+    assert_eq(hits, 991usize);
+    for id in 0u32..216u32 { assert_eq(wat_route(true, id).value, 3u64); }
+    assert_eq(wat_route(false, 919).aux, 369u64); assert_eq(wat_route(false, 995).aux, 210u64);
+    assert_eq(wat_route(true, 58).aux, 59u64); assert_eq(wat_route(false, 1489).error, 127u32);
+    let bank = [42u64]; assert_eq(wat_resolve(false, 0, bank[..], bank[..], bank[..]), 42u64);
+    assert_eq(wat_resolve(false, 995, bank[..], bank[..], bank[..]), 0u64);
+    assert_eq(wat_unavailable(9).error, 10045u32);
+}
+
+@test
+fn automation_time_and_dispatch() can(Panic) {
+    var a = [0u64; 9]; var b = [0xccu8; 216]; var table = [0u64; 14];
+    assert_eq(wat_apartment(a.as_mut_slice(), 5, 1, 3).error, 0x80070057u32);
+    assert_eq(wat_guid_parse("0c733a30-2a1c-11ce-ade5-00aa0044773d", b.as_mut_slice()), 0u32);
+    assert_eq(wat_guid_id(b[..16]), 15u32);
+    assert_eq(wat_vtable_pack(5, table[..], b.as_mut_slice()).error, 0x80070057u32);
+    assert_eq(b[20], 0xccu8);
+    for i in 0usize..14usize { table[i] = 100 + i as u64; }
+    assert_eq(wat_vtable_pack(5, table[..], b.as_mut_slice()[..207]).value, 208u64);
+    assert_eq(val(wat_vtable_pack(5, table[..], b.as_mut_slice())), 208u64);
+    assert_eq(read(b[..], 0, 8), 101u64);
+    assert_eq(read(b[..], 152, 8), 100u64);
+    assert_eq(read(b[..], 160, 8), 113u64);
+    assert_eq(b[208], 0xccu8);
+    assert_eq(val(wat_ole_date(0)), 109205u64 * 864000000000);
+    assert_eq(val(wat_ole_date(0xbff4000000000000)), 109204u64 * 864000000000 + 216000000000);
+    assert_eq(val(wat_ole_date(0x4004000000000000)), 109207u64 * 864000000000 + 432000000000);
+    assert_eq(val(wat_ole_date(0x3e39c511dc3a41df)), 109205u64 * 864000000000 + 10000);
+    assert_eq(val(wat_ole_date(0xc0faa95000000000)), 0u64);
+    assert_eq(wat_ole_date(0xc0faa96000000000).error, 87u32);
+    assert_eq(wat_ole_date(0x4146924100000000).error, 87u32);
+    assert_eq(wat_ole_date(u64.MAX).error, 87u32);
+}
+@test
+fn bounded_ansi_formatting() can(Panic) {
+    var b = [0xccu8; 1030];
+    let args: [u64; 6] = [0x80000000u64, 10, 0, 0x1234, 0, 65];
+    let fmt = "%d %04X %% %s %p %s%c";
+    assert_eq(wat_format_args(fmt), 20u64);
+    let s = "-2147483648 000A % ab 0000000000001234 cdA";
+    let n = val(wat_wsprintf(fmt, args[..], "ab\0cd\0", b.as_mut_slice()));
+    assert_eq(n, s.len() as u64); assert(slice_eq(b[..n as usize], s));
+    assert_eq(b[n as usize], 0u8);
+    let r = wat_wsprintf("%9999999999999999999999u", args[..], "", b.as_mut_slice()[..2]);
+    assert_eq(r.error, 122u32); assert_eq(r.value, 75u64);
+    let long = [65u8; 1050];
+    assert_eq(val(wat_wsprintf("%s", args[..], long[..], b.as_mut_slice())), 1024u64);
+    assert_eq(b[1024], 0u8); assert_eq(b[1025], 0xccu8);
+}
+@test
+fn descriptor_reset_and_absolute_paths() can(Panic) {
+    var b = [0u8; 48]; b[0] = 1;
+    assert_eq(wat_set_descriptor(b.as_mut_slice(), 3, 0x1200, 3), 0u32);
+    assert_eq(wat_set_descriptor(b.as_mut_slice(), 3, 0x1200, 2), 0u32);
+    assert_eq(read(b[..], 32, 8), 0u64); assert_eq(b[2], 0u8);
+    assert_eq(val(wat_path("", "C:/../a", 2, b.as_mut_slice())), 5u64);
+    assert(slice_eq(b[..4], "C:\\a"));
+    assert_eq(val(wat_hid_guid(b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 0, 4), 0x4d1e55b2u64);
+}
+
+@test
+fn property_keys_and_sids() can(Panic) {
+    var key = [0u8; 20]; var b = [0xccu8; 104];
+    word(key.as_mut_slice(), 16, 0xffffffff);
+    assert_eq(wat_property_key(key[..], b.as_mut_slice()[..99]).error, 0x8007007au32);
+    assert_eq(b[0], 0xccu8);
+    assert_eq(val(wat_property_key(key[..], b.as_mut_slice())), 50u64);
+    assert_eq(read(b[..], 74, 8), 0x3200340020007du64);
+    assert_eq(read(b[..], 96, 4), 53u64);
+    let subs: [u64; 2] = [32, 544];
+    assert_eq(wat_sid("", subs[..], b.as_mut_slice()).error, 87u32);
+    assert_eq(val(wat_sid("\0\0\0\0\0\x05", subs[..], b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 0, 8), 0x0500000000000201u64);
+    assert_eq(read(b[..], 8, 8), 0x22000000020u64);
+}
+@test
+fn process_controls_and_gamepad_enable() can(Panic) {
+    var a = [0u64; 33]; var b = [0u8; 24];
+    word(b.as_mut_slice(), 0, 8); word(b.as_mut_slice(), 4, 17);
+    assert_eq(val(wat_common_controls(a.as_mut_slice(), b[..])), 17u64);
+    word(b.as_mut_slice(), 4, 3);
+    let registration = wat_common_controls(a.as_mut_slice(), b[..]);
+    assert_eq(registration.value, 19u64); assert_eq(registration.aux, 2u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 0, 4, 0, b.as_mut_slice())), 0u64);
+    assert_eq(val(wat_pad_update(a.as_mut_slice(), 1, b[..12])), 1u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 1, 3, 0x1234, b.as_mut_slice())), 0u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 1, 0, 0, b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 4, 8), 0u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 0, 4, 1, b.as_mut_slice())), 0u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 1, 6, 0, b.as_mut_slice())), 0x1234u64);
+    assert_eq(val(wat_xinput(a.as_mut_slice(), 1, 0, 0, b.as_mut_slice())), 16u64);
+    assert_eq(read(b[..], 4, 8), 0x300000008u64);
+}

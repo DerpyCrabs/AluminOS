@@ -1,0 +1,9 @@
+import eco_clock.{ OutputTiming };
+
+// DL2012: a timing observer cannot advance an output's generation through a read-only slice.
+@max_stack(4096)
+fn skip_barrier(outputs: Slice[OutputTiming]) {
+    if outputs.len() > 0usize {
+        outputs[0usize].timing_generation = u64.MAX;
+    }
+}

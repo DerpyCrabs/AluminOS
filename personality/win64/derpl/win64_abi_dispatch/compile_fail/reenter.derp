@@ -1,0 +1,8 @@
+import wsi.{ Plan };
+
+// DL3002
+fn reenter(inout plan: Plan, dst: MutSlice[usize]) {
+    let busy = inout plan;
+    plan.append(dst, 0);
+    busy.append(dst, 1);
+}

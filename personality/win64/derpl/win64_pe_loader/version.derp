@@ -1,0 +1,171 @@
+import bytes.{ BOUNDS, INVALID, MISSING, w, put, fits, append, byte };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ ascii_to_lower };
+
+fn scalar(s: Slice[u8], inout i: usize) -> usize {
+    let b = s[i];
+    i += 1;
+    if b < 128 { return b as usize; }
+    let n = if b < 224 { 1usize } else if b < 240 { 2usize } else { 3usize };
+    var v = (b as usize) & (63usize >> n);
+    for j in 0usize..n {
+        v = (v << 6) | (s[i] as usize & 63);
+        i += 1;
+    }
+    return v;
+}
+
+fn unit(inout b: Vec[u8], v: usize) -> Result[(), u32] can(Alloc) {
+    try byte(inout b, v as u8);
+    try byte(inout b, (v >> 8) as u8);
+    return Ok(());
+}
+
+fn wide(inout b: Vec[u8], s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    var p = 0usize;
+    while p < s.len() {
+        let v = scalar(s, inout p);
+        if v < 65536 {
+            try unit(inout b, v);
+        } else {
+            try unit(inout b, 0xd800 + ((v - 65536) >> 10));
+            try unit(inout b, 0xdc00 + (v & 1023));
+        }
+    }
+    return unit(inout b, 0);
+}
+
+fn align(inout b: Vec[u8]) -> Result[(), u32] can(Alloc) {
+    while b.len() % 4 != 0 {
+        try byte(inout b, 0);
+    }
+    return Ok(());
+}
+
+fn node(inout b: Vec[u8], name: Slice[u8], text: bool, val: Slice[u8]) -> Result[usize, u32] can(Alloc) {
+    try align(inout b);
+    let start = b.len();
+    try unit(inout b, 0);
+    try unit(inout b, 0);
+    try unit(inout b, if text { 1usize } else { 0usize });
+    try wide(inout b, name);
+    try align(inout b);
+    let pos = b.len();
+    if text && val.len() != 0 {
+        try wide(inout b, val);
+    } else {
+        try append(inout b, val);
+    }
+    let size = (b.len() - pos) / (if text { 2usize } else { 1usize });
+    put(b.as_mut_slice(), start + 2, 2, size as u64);
+    return Ok(start);
+}
+
+fn end_node(inout b: Vec[u8], at: usize) {
+    let size = b.len() - at;
+    put(b.as_mut_slice(), at, 2, size as u64);
+}
+
+fn field(inout b: Vec[u8], name: Slice[u8], s: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    let p = try node(inout b, name, true, s);
+    end_node(inout b, p);
+    return Ok(());
+}
+
+pub fn build(inout b: Vec[u8], name: Slice[u8]) -> Result[(), u32] can(Alloc) {
+    ensure(name.len() <= 65535, BOUNDS);
+    var fixed = [0u8; 52];
+    let t = fixed.as_mut_slice();
+    put(t, 0, 4, 0xfeef04bd);
+    put(t, 4, 4, 65536);
+    for i in 1usize..3usize {
+        put(t, 8 * i, 4, 10u64 << 16);
+        put(t, 8 * i + 4, 4, 19045u64 << 16);
+    }
+    put(t, 24, 4, 63);
+    put(t, 32, 4, 0x40004);
+    put(t, 36, 4, 2);
+    let root = try node(inout b, "VS_VERSION_INFO", false, fixed[..]);
+    let strings = try node(inout b, "StringFileInfo", true, "");
+    let table = try node(inout b, "040904b0", true, "");
+    try field(inout b, "ProductName", "AluminOS Win64");
+    try field(inout b, "FileDescription", name);
+    try field(inout b, "OriginalFilename", name);
+    try field(inout b, "FileVersion", "10.0.19045.0");
+    try field(inout b, "ProductVersion", "10.0.19045.0");
+    end_node(inout b, table);
+    end_node(inout b, strings);
+    let vars = try node(inout b, "VarFileInfo", true, "");
+    let translation = [9u8, 4u8, 176u8, 4u8];
+    let lang = try node(inout b, "Translation", false, translation[..]);
+    end_node(inout b, lang);
+    end_node(inout b, vars);
+    end_node(inout b, root);
+    ensure(b.len() <= 65535, BOUNDS);
+    return Ok(());
+}
+
+@repr(C)
+pub struct WpeValue { pub start: usize, pub size: usize, pub text: bool, pub end: usize }
+
+fn parse_node(b: Slice[u8], at: usize, key: Slice[u8], fold: bool, inout same: bool) -> Result[WpeValue, u32] {
+    ensure(fits(at, 6, b.len()), BOUNDS);
+    let end = at + w(b, at);
+    ensure(end <= b.len(), BOUNDS);
+    let text = w(b, at + 4) == 1;
+    let size = w(b, at + 2) * (if text { 2usize } else { 1usize });
+    var p = at + 6;
+    var i = 0usize;
+    same = true;
+    loop {
+        ensure(fits(p, 2, end), BOUNDS);
+        var v = w(b, p);
+        p += 2;
+        if v == 0 { break; }
+        if v >= 0xd800 && v <= 0xdfff {
+            ensure(v < 0xdc00 && fits(p, 2, end), INVALID);
+            let lo = w(b, p);
+            ensure(lo >= 0xdc00 && lo <= 0xdfff, INVALID);
+            p += 2;
+            v = 65536 + ((v - 0xd800) << 10) + lo - 0xdc00;
+        }
+        if i >= key.len() {
+            same = false;
+            continue;
+        }
+        let expected = scalar(key, inout i);
+        if v != expected && !(fold && v < 128 && expected < 128 && ascii_to_lower(v as u8) == ascii_to_lower(expected as u8)) { same = false; }
+    }
+    same = same && i == key.len();
+    let start = (p + 3) & (~3usize);
+    ensure(fits(start, size, end), BOUNDS);
+    return Ok(WpeValue { start: start, size: size, text: text, end: end });
+}
+
+pub fn query(b: Slice[u8], path: Slice[u8]) -> Result[WpeValue, u32] {
+    var same = false;
+    var v = try parse_node(b, 0, "VS_VERSION_INFO", false, inout same);
+    ensure(same && !v.text, INVALID);
+    var i = 0usize;
+    while i < path.len() {
+        if path[i] == 92 {
+            i += 1;
+            continue;
+        }
+        let first = i;
+        while i < path.len() && path[i] != 92 { i += 1; }
+        var p = (v.start + v.size + 3) & (~3usize);
+        same = false;
+        while p < v.end {
+            let child = try parse_node(b[..v.end], p, path[first..i], true, inout same);
+            if same {
+                v = child;
+                break;
+            }
+            p = (child.end + 3) & (~3usize);
+        }
+        ensure(same, MISSING);
+    }
+    ensure(v.size != 0, MISSING);
+    return Ok(v);
+}

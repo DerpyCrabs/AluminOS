@@ -1,0 +1,272 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq, slice_find_byte, slice_starts_with, parse_i64, parse_u64 };
+import resources.{ Description, OUTPUT, DIR, VIRTUAL, NULLDEV, ZERO, RANDOM, MEM, EXTERNAL };
+import tables.{ State };
+import wire.{ RENDER_DEV, EXT4_MAGIC, TMPFS_DEV, TMPFS_MAGIC, PROC_MAGIC, LfdStat, ENOENT, ENOMEM, EINVAL, EOPNOTSUPP, CLOEXEC, copy, pack, NONE, EBADF };
+const SHM_DIR: u32 = 31;
+const RUNTIME_DIR: u32 = 32;
+const FD_DIR: u32 = 33;
+const DRI_DIR: u32 = 34;
+const RENDER: u32 = 35;
+const VULKAN: u32 = 36;
+pub struct PathTag { pub kind: u32, pub value: i64 }
+fn tag(k: u32) -> PathTag { return PathTag { kind: k, value: 0 }; }
+
+// Zero means ordinary. Other tags follow VirtualPath declaration order starting at one.
+pub fn classify(s: Slice[u8]) -> PathTag {
+    if slice_eq(s, "/dev/dri") { return tag(DRI_DIR); }
+    if slice_eq(s, "/dev/dri/renderD128") { return tag(RENDER); }
+    if slice_eq(s, "/dev/aluminos-vulkan") { return tag(VULKAN); }
+    if slice_eq(s, "/dev/shm") { return tag(SHM_DIR); }
+    if slice_eq(s, "/run/user/0") { return tag(RUNTIME_DIR); }
+    if slice_eq(s, "/proc/self/fd") || slice_eq(s, "/dev/fd") { return tag(FD_DIR); }
+    if slice_eq(s, "/dev/null") { return tag(1); }
+    if slice_eq(s, "/dev/zero") { return tag(2); }
+    if slice_eq(s, "/dev/urandom") || slice_eq(s, "/dev/random") { return tag(3); }
+    if slice_eq(s, "/dev/tty") || slice_eq(s, "/dev/console") { return tag(4); }
+    if slice_eq(s, "/proc/self/exe") { return tag(5); }
+    if slice_eq(s, "/proc/self/maps") { return tag(6); }
+    if slice_eq(s, "/proc/self/stat") { return tag(7); }
+    if slice_eq(s, "/proc/self/status") { return tag(8); }
+    if slice_eq(s, "/proc/self/cmdline") { return tag(9); }
+    if slice_eq(s, "/proc/self/limits") { return tag(10); }
+    if slice_eq(s, "/proc/cpuinfo") { return tag(12); }
+    if slice_eq(s, "/proc/meminfo") { return tag(13); }
+    if slice_eq(s, "/proc/stat") { return tag(14); }
+    if slice_eq(s, "/proc/uptime") { return tag(15); }
+    if slice_eq(s, "/proc/sys/vm/overcommit_memory") { return tag(16); }
+    if slice_eq(s, "/proc/sys/vm/max_map_count") { return tag(17); }
+    if slice_eq(s, "/sys/devices/system/cpu") { return tag(18); }
+    if slice_eq(s, "/sys/devices/system/cpu/online") { return tag(19); }
+    if slice_eq(s, "/sys/devices/system/cpu/possible") { return tag(20); }
+    if slice_eq(s, "/sys/devices/system/cpu/present") { return tag(21); }
+    if slice_eq(s, "/etc/resolv.conf") { return tag(28); }
+    if slice_eq(s, "/etc/nsswitch.conf") { return tag(29); }
+    if slice_eq(s, "/etc/hosts") { return tag(30); }
+    if slice_starts_with(s, "/proc/self/fd/") || slice_starts_with(s, "/dev/fd/") {
+        let start = if s[1] == 'p' { 14usize } else { 8usize };
+        if let Some(fd) = parse_i64(s[start..]) {
+            if fd >= -2147483648i64 && fd <= 2147483647 { return PathTag { kind: 11, value: fd }; }
+        }
+    }
+    let prefix = "/sys/devices/system/cpu/cpu";
+    if slice_starts_with(s, prefix) {
+        let tail = s[prefix.len()..];
+        let end = match slice_find_byte(tail, '/') { Some(i) => i, None => tail.len() };
+        let cpu = match parse_u64(tail[..end]) { Some(v) => v, None => return tag(0) };
+        if cpu > 0xffffffff { return tag(0); }
+        let rest = tail[end..];
+        let kind = if rest.len() == 0 { 22u32 }
+        else if slice_eq(rest, "/topology") { 23u32 }
+        else if slice_eq(rest, "/topology/core_id") { 24u32 }
+        else if slice_eq(rest, "/topology/physical_package_id") { 25u32 }
+        else if slice_eq(rest, "/topology/thread_siblings_list") { 26u32 }
+        else if slice_eq(rest, "/topology/core_siblings_list") { 27u32 }
+        else { return tag(0); };
+        return PathTag { kind: kind, value: cpu as i64 };
+    }
+    return tag(0);
+}
+fn under(s: Slice[u8], prefix: Slice[u8]) -> bool {
+    return slice_starts_with(s, prefix) && (s.len() == prefix.len() || s[prefix.len()] == '/');
+}
+fn runtime_path(s: Slice[u8]) -> bool { return under(s, "/dev/shm") || under(s, "/run/user/0"); }
+pub fn filesystem(s: Slice[u8]) -> u64 {
+    if under(s, "/proc") { return PROC_MAGIC; }
+    if runtime_path(s) || under(s, "/tmp") || under(s, "/native/linux/tmp") { return TMPFS_MAGIC; }
+    return EXT4_MAGIC;
+}
+pub fn overlay(s: Slice[u8], missing: bool, create: bool, out: MutSlice[u8]) -> i64 {
+    var from = 0usize;
+    if missing {
+        if create || !(under(s, "/lib64") || under(s, "/lib") || under(s, "/usr/lib64") || under(s, "/usr/lib") ||
+            under(s, "/etc") || under(s, "/bin") || under(s, "/usr/bin") || under(s, "/usr/share")) { return ENOENT; }
+    } else if under(s, "/var/tmp") || under(s, "/usr/tmp") { from = 4; }
+    else if !under(s, "/tmp") && !runtime_path(s) { return ENOENT; }
+    let base = if runtime_path(s) { "/native/linux/tmp" } else { "/native/linux" };
+    let len = base.len() + s.len() - from;
+    if len > out.len() { return -34; }
+    copy(out, 0, base); copy(out, base.len(), s[from..]); return len as i64;
+}
+
+@repr(C)
+pub struct LfdContext { pub ppid: i32 = 0, pub threads: u32 = 1, pub cpus: u32 = 1, pub uptime_ns: u64 = 0 }
+
+fn addr(inout buf: StrBuf, n: u64) can(Alloc) {
+    var shift = 60u64;
+    let digits = "0123456789abcdef";
+    while shift > 44 && (n >> shift) == 0 { shift -= 4; }
+    while true {
+        buf.write_byte(digits[((n >> shift) & 15) as usize]);
+        if shift == 0 { break; }
+        shift -= 4;
+    }
+}
+
+// Maps are triples of start, end and read-only flag. Arguments are NUL separated.
+fn generate(inout b: StrBuf, path: PathTag, pid: i32, ctx: LfdContext, exe: Slice[u8], args: Slice[u8], maps: Slice[u64]) -> i64 can(Alloc) {
+    let k = path.kind;
+    let cpus = max(ctx.cpus, 1u32);
+    if k == 5 { b.append(exe); }
+    else if k == 6 {
+        if maps.len() % 3 != 0 { return EINVAL; }
+        for i in 0usize..(maps.len() / 3) {
+            addr(inout b, maps[i * 3]); b.write_byte('-'); addr(inout b, maps[i * 3 + 1]);
+            if maps[i * 3 + 2] == 0 { b.append(" rw-p"); } else { b.append(" r--p"); }
+            b.append(" 00000000 00:00 0\n");
+        }
+    } else if k == 7 {
+        b.write_i64(pid as i64); b.append(" (linux) R "); b.write_i64(ctx.ppid as i64);
+        b.write_byte(' '); b.write_i64(pid as i64); b.write_byte(' '); b.write_i64(pid as i64);
+        b.append(" 0 -1 0 0 0 0 0 0 0 0 0 20 0 "); b.write_u64(ctx.threads as u64); b.append(" 0 1 0 0\n");
+    } else if k == 8 {
+        b.append("Name:\tlinux\nState:\tR (running)\nTgid:\t"); b.write_i64(pid as i64);
+        b.append("\nPid:\t"); b.write_i64(pid as i64); b.append("\nPPid:\t"); b.write_i64(ctx.ppid as i64);
+        b.append("\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nThreads:\t");
+        b.write_u64(ctx.threads as u64); b.write_byte(10);
+    } else if k == 9 {
+        b.append(args); if args.len() > 0 && args[args.len() - 1] != 0 { b.write_byte(0); }
+    } else if k == 10 {
+        b.append("Limit                     Soft Limit           Hard Limit           Units\nMax open files            65536                65536                files\nMax stack size            8388608              unlimited            bytes\n");
+    } else if k == 12 {
+        for c in 0u32..cpus {
+            b.append("processor\t: "); b.write_u64(c as u64);
+            b.append("\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) Ultra 7 255H\ncpu MHz\t\t: 3800.000\ncache size\t: 24576 KB\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid aperfmperf pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 smep bmi2 erms rdseed adx clflushopt sha_ni\n\n");
+            if b.failed() { return ENOMEM; }
+        }
+    } else if k == 13 {
+        b.append("MemTotal:       32768000 kB\nMemFree:        24576000 kB\nMemAvailable:   24576000 kB\nBuffers:          512000 kB\nCached:          4096000 kB\n");
+    } else if k == 14 {
+        b.append("cpu  100 0 100 10000 0 0 0 0 0 0\n");
+        for c in 0u32..cpus {
+            b.append("cpu"); b.write_u64(c as u64); b.append(" 10 0 10 1000 0 0 0 0 0 0\n");
+            if b.failed() { return ENOMEM; }
+        }
+    } else if k == 15 {
+        let secs = ctx.uptime_ns / 1000000000;
+        b.write_u64(secs); b.append(".00 "); b.write_u64(secs); b.append(".00\n");
+    } else if k == 16 || k == 25 { b.append("0\n"); }
+    else if k == 17 { b.append("1048576\n"); }
+    else if (k >= 19 && k <= 21) || k == 27 {
+        b.write_byte('0');
+        if cpus > 1 { b.write_byte('-'); b.write_u64((cpus - 1) as u64); }
+        b.write_byte(10);
+    } else if k == 24 || k == 26 { b.write_i64(path.value); b.write_byte(10); }
+    else if k == 28 { b.append("nameserver 127.0.0.53\noptions attempts:2 timeout:3\n"); }
+    else if k == 29 { b.append("hosts: files dns\n"); }
+    else if k == 30 { b.append("127.0.0.1 localhost\n::1 localhost\n"); }
+    if b.failed() { return ENOMEM; }
+    return 0;
+}
+
+fn device_stat(k: u32) -> LfdStat {
+    if k == RENDER { return LfdStat { ino: 54, rdev: RENDER_DEV, ..default }; }
+    return LfdStat { ino: 55, ..default };
+}
+fn dir_stat(k: u32) -> LfdStat {
+    if k == DRI_DIR { return LfdStat { ino: 53, mode: 0x41ed, links: 2, ..default }; }
+    if k == SHM_DIR { return LfdStat { dev: TMPFS_DEV, ino: 50, mode: 0x43ff, links: 2, ..default }; }
+    if k == RUNTIME_DIR { return LfdStat { dev: TMPFS_DEV, ino: 51, mode: 0x41c0, links: 2, ..default }; }
+    if k == FD_DIR { return LfdStat { ino: 52, mode: 0x4140, links: 2, ..default }; }
+    return LfdStat { ino: 45, mode: 0x416d, links: 2, ..default };
+}
+fn directory(inout d: Description, path: PathTag, cpus: u32) -> i64 can(Alloc) {
+    d.meta = dir_stat(path.kind);
+    let c = path.value as u64;
+    if path.kind == SHM_DIR || path.kind == RUNTIME_DIR || path.kind == FD_DIR || path.kind == DRI_DIR {
+        let ino = d.meta.ino;
+        if d.add_entry(ino, 4, ".") < 0 || d.add_entry(1, 4, "..") < 0 { return ENOMEM; }
+        if path.kind == DRI_DIR && d.add_entry(device_stat(RENDER).ino, 2, "renderD128") < 0 { return ENOMEM; }
+    } else if path.kind == 18 {
+        if d.add_entry(45, 4, ".") < 0 || d.add_entry(44, 4, "..") < 0 ||
+        d.add_entry(46, 8, "online") < 0 || d.add_entry(47, 8, "possible") < 0 ||
+        d.add_entry(48, 8, "present") < 0 { return ENOMEM; }
+        var name = StrBuf.new(); defer (move name).dispose();
+        for i in 0u32..cpus {
+            name.clear(); name.append("cpu"); name.write_u64(i as u64);
+            if name.failed() || d.add_entry(100 + (i as u64), 4, name.as_slice()) < 0 { return ENOMEM; }
+        }
+    } else if path.kind == 22 {
+        if d.add_entry(100 + c, 4, ".") < 0 || d.add_entry(45, 4, "..") < 0 ||
+        d.add_entry(200 + c, 4, "topology") < 0 { return ENOMEM; }
+    } else {
+        if d.add_entry(200 + c, 4, ".") < 0 || d.add_entry(100 + c, 4, "..") < 0 ||
+        d.add_entry(300 + c, 8, "core_id") < 0 || d.add_entry(400 + c, 8, "physical_package_id") < 0 ||
+        d.add_entry(500 + c, 8, "thread_siblings_list") < 0 || d.add_entry(600 + c, 8, "core_siblings_list") < 0 { return ENOMEM; }
+    }
+    return 0;
+}
+
+fn validate(p: PathTag, cpus: u32) -> bool {
+    return p.kind != 0 && (p.kind < 22 || p.kind > 27 || p.value < cpus as i64);
+}
+fn is_dir(k: u32) -> bool { return k == 18 || k == 22 || k == 23 || k == SHM_DIR || k == RUNTIME_DIR || k == FD_DIR || k == DRI_DIR; }
+
+pub fn stat_path(s: State, t: usize, pid: i32, path: Slice[u8], ctx: LfdContext, exe: Slice[u8], args: Slice[u8], maps: Slice[u64], layout: u32, out: MutSlice[u8]) -> i64 can(Alloc) {
+    let p = classify(path);
+    if !validate(p, max(1u32, ctx.cpus)) { return ENOENT; }
+    if p.kind == 11 {
+        let fd = p.value as i32;
+        let f = s.lookup(t, fd);
+        if f == NONE { return EBADF; }
+        return pack(s.files.at[f].stat(fd), layout, out);
+    }
+    if p.kind == RENDER || p.kind == VULKAN { return pack(device_stat(p.kind), layout, out); }
+    if p.kind <= 4 { return pack(LfdStat { ino: 30, ..default }, layout, out); }
+    if is_dir(p.kind) { return pack(dir_stat(p.kind), layout, out); }
+    var data = StrBuf.new(); defer (move data).dispose();
+    let rc = generate(inout data, p, pid, ctx, exe, args, maps);
+    if rc < 0 { return rc; }
+    return pack(LfdStat { dev: 4, ino: 40, mode: 0x8124, size: data.len() as i64, ..default }, layout, out);
+}
+
+pub fn open(inout s: State, t: usize, pid: i32, path: Slice[u8], flags: u32, ctx: LfdContext, exe: Slice[u8], args: Slice[u8], maps: Slice[u64]) -> i64 can(Alloc) {
+    let clo = (flags & CLOEXEC) != 0;
+    if (flags & 0x410000) == 0x410000 {
+        if (flags & 3) == 0 { return EINVAL; }
+        // Only O_EXCL forbids a later linkat. A memory file cannot be
+        // linked into the directory, so reject linkable opens immediately.
+        if (flags & 0x80) == 0 { return EOPNOTSUPP; }
+        var tmp = Description.new(MEM, 2); tmp.mem.seals = 1; tmp.ready = 5;
+        return s.install(t, move tmp, clo);
+    }
+    let p = classify(path);
+    let k = p.kind;
+    let cpus = max(1u32, ctx.cpus);
+    if !validate(p, cpus) { return ENOENT; }
+    if k == 11 { return s.duplicate(t, p.value as i32, 0, false, clo); }
+    let dir = is_dir(k);
+    if !dir && (flags & 0x10000) != 0 { return -20; }
+    if dir && (flags & 3) != 0 { return -21; }
+    if k == RENDER || k == VULKAN {
+        var device = Description.new(EXTERNAL, flags & ~CLOEXEC);
+        device.meta = device_stat(k);
+        return s.install(t, move device, clo);
+    }
+    let kind = if dir { DIR } else { match k { 1 => NULLDEV, 2 => ZERO, 3 => RANDOM, 4 => OUTPUT, _ => VIRTUAL } };
+    var d = Description.new(kind, flags & ~CLOEXEC);
+    d.fs = if k == FD_DIR { PROC_MAGIC } else { filesystem(path) };
+    d.ready = if kind == OUTPUT { 4u32 } else { 5u32 };
+    let rc = if dir { directory(inout d, p, cpus) } else { generate(inout d.bytes, p, pid, ctx, exe, args, maps) };
+    if rc < 0 { (move d).dispose(); return rc; }
+    return s.install(t, move d, clo);
+}
+
+// Snapshot the calling table at the first read and again after rewind.
+pub fn read_dir(inout s: State, t: usize, fd: i32, out: MutSlice[u8]) -> i64 can(Alloc) {
+    let f = s.lookup(t, fd);
+    if f == NONE { return EBADF; }
+    let d = inout s.files.at[f];
+    if d.kind == DIR && d.fs == PROC_MAGIC && d.pos == 0 {
+        d.entries.clear(); d.bytes.clear();
+        let rc = directory(inout d, tag(FD_DIR), 0);
+        if rc < 0 { return rc; }
+        var name = StrBuf.new(); defer (move name).dispose();
+        for i in 0usize..s.tables.at[t].slots.len() {
+            let number = s.tables.at[t].slots.at[i].fd;
+            name.clear(); name.write_i64(number as i64);
+            if name.failed() || d.add_entry(100 + (number as u64), 10, name.as_slice()) < 0 { return ENOMEM; }
+        }
+    }
+    return d.dents(out);
+}

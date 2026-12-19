@@ -1,0 +1,5 @@
+import ownership.{ AuxLease, LinkLease };
+// DL2001
+fn forge(own lease: AuxLease) -> LinkLease {
+    return LinkLease { channel: move lease };
+}

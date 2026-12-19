@@ -1,0 +1,5 @@
+[package]
+name = "linux_elf_vm"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"

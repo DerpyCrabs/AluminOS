@@ -1,0 +1,6 @@
+import buffer.{ Writer };
+// DL3102
+fn duplicate(own w: Writer, consume: fn(own Writer)) {
+    consume(move w);
+    consume(move w);
+}

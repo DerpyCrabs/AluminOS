@@ -1,0 +1,467 @@
+// Freestanding targets use general-purpose registers only. All fractional
+// coordinates, distances, motion parameters and percentages use signed millionths.
+pub const SCALE: i64 = 1_000_000i64;
+pub const CORNER_RADIUS: i64 = 11_000_000i64;
+pub const SHADOW_MARGIN: i32 = 96i32;
+pub const STRIP_HEIGHT: i32 = 32i32;
+pub const STRIP_CLOSE_BTN_W: i32 = 24i32;
+
+pub const CORNERS_ROUNDED: u8 = 0u8;
+pub const CORNERS_TOP_ROUNDED: u8 = 1u8;
+pub const CORNERS_SQUARE: u8 = 2u8;
+
+pub const STRIP_HIT_NONE: u8 = 0u8;
+pub const STRIP_HIT_TAB: u8 = 1u8;
+pub const STRIP_HIT_CLOSE: u8 = 2u8;
+pub const STRIP_HIT_DRAG: u8 = 3u8;
+
+// =========================================================================
+// Fixed-point geometry
+// =========================================================================
+
+pub fn scaled(pixels: i32) -> i64 {
+    return (pixels as i64) * SCALE;
+}
+
+fn magnitude(x: i64) -> i64 {
+    return if x < 0i64 { saturating_sub(0i64, x) } else { x };
+}
+
+// Split both operands before multiplication so even large whole-pixel
+// displacements retain their fractional part without a 128-bit product.
+fn product(a: i64, b: i64) -> i64 {
+    let whole = saturating_mul(a / SCALE, b);
+    let rem = a % SCALE;
+    let fraction = (rem * (b / SCALE)) + (rem * (b % SCALE)) / SCALE;
+    return saturating_add(whole, fraction);
+}
+
+// Round up so an exterior point never rounds down onto the hit boundary.
+pub fn ceil_sqrt(n: u64) -> u64 {
+    var lo = 0u64;
+    var hi = 4_294_967_296u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64;
+        if mid * mid < n {
+            lo = mid + 1u64;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+pub fn hypot(dx: i64, dy: i64) -> i64 {
+    var x = magnitude(dx);
+    var y = magnitude(dy);
+    var factor = 1i64;
+    // Two squares of 3 billion fit in u64. Normal window corners need no reduction.
+    while max(x, y) > 3_000_000_000i64 {
+        x = x / 2i64;
+        y = y / 2i64;
+        factor = factor * 2i64;
+    }
+    let sum = ((x * x) as u64) + ((y * y) as u64);
+    return saturating_mul(ceil_sqrt(sum) as i64, factor);
+}
+
+// =========================================================================
+// Core 2D Geometry Types
+// =========================================================================
+
+@repr(C)
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+@repr(C)
+pub struct PointF {
+    pub x: i64,
+    pub y: i64,
+}
+
+@repr(C)
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub fn point_new(x: i32, y: i32) -> Point {
+    return Point { x: x, y: y };
+}
+
+pub fn pointf_new(x: i64, y: i64) -> PointF {
+    return PointF { x: x, y: y };
+}
+
+pub fn rect_new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    return Rect { x: x, y: y, w: w, h: h };
+}
+
+pub fn rect_eq(a: Rect, b: Rect) -> bool {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+impl Rect {
+    pub fn right(self) -> i32 {
+        return saturating_add(self.x, self.w);
+    }
+
+    pub fn bottom(self) -> i32 {
+        return saturating_add(self.y, self.h);
+    }
+
+    pub fn contains_point(self, p: Point) -> bool {
+        return p.x >= self.x && p.x < self.right() && p.y >= self.y && p.y < self.bottom();
+    }
+
+    pub fn contains_fixed(self, p: PointF) -> bool {
+        let fx: i64 = scaled(self.x);
+        let fy: i64 = scaled(self.y);
+        let fw: i64 = scaled(self.w);
+        let fh: i64 = scaled(self.h);
+        return p.x >= fx && p.x < fx + fw && p.y >= fy && p.y < fy + fh;
+    }
+
+    pub fn contains_rect(self, inner: Rect) -> bool {
+        return inner.x >= self.x
+        && inner.y >= self.y
+        && inner.right() <= self.right()
+        && inner.bottom() <= self.bottom();
+    }
+
+    pub fn inset_top(self, inset: i32) -> Rect {
+        let clamped_inset: i32 = max(inset, 0i32);
+        let new_h: i32 = max(saturating_sub(self.h, clamped_inset), 1i32);
+        return Rect {
+            x: self.x,
+            y: saturating_add(self.y, clamped_inset),
+            w: self.w,
+            h: new_h,
+        };
+    }
+
+    pub fn clamp_to(self, bounds: Rect) -> Rect {
+        let w: i32 = clamp(self.w, 1i32, max(bounds.w, 1i32));
+        let h: i32 = clamp(self.h, 1i32, max(bounds.h, 1i32));
+        let max_x: i32 = saturating_sub(bounds.right(), w);
+        let max_y: i32 = saturating_sub(bounds.bottom(), h);
+        let x: i32 = clamp(self.x, bounds.x, max(max_x, bounds.x));
+        let y: i32 = clamp(self.y, bounds.y, max(max_y, bounds.y));
+        return Rect { x: x, y: y, w: w, h: h };
+    }
+}
+
+// =========================================================================
+// Rounded-Rectangle SDF & Window Shape
+// =========================================================================
+
+pub enum Corners {
+    Rounded,
+    TopRounded,
+    Square,
+}
+
+impl Corners {
+    pub fn radii(self, radius: i64) -> (i64, i64) {
+        match self {
+            Corners.Rounded => return (radius, radius),
+            Corners.TopRounded => return (radius, 0i64),
+            Corners.Square => return (0i64, 0i64),
+        }
+    }
+
+    pub fn to_code(self) -> u8 {
+        match self {
+            Corners.Rounded => return CORNERS_ROUNDED,
+            Corners.TopRounded => return CORNERS_TOP_ROUNDED,
+            Corners.Square => return CORNERS_SQUARE,
+        }
+    }
+}
+
+pub fn corners_from_code(code: u8) -> Corners {
+    match code {
+        0u8 => return Corners.Rounded,
+        1u8 => return Corners.TopRounded,
+        _ => return Corners.Square,
+    }
+}
+
+pub fn corners_for_window(maximized: bool, rounded_screen: bool) -> Corners {
+    if !maximized {
+        return Corners.Rounded;
+    }
+    if rounded_screen {
+        return Corners.TopRounded;
+    }
+    return Corners.Square;
+}
+
+@repr(C)
+pub struct Shape {
+    pub bounds: Rect,
+    pub corners_code: u8,
+    pub focused: bool,
+}
+
+pub fn shape_new(bounds: Rect, corners: Corners, focused: bool) -> Shape {
+    return Shape {
+        bounds: bounds,
+        corners_code: corners.to_code(),
+        focused: focused,
+    };
+}
+
+// Signed distance to a rounded rectangle with independent top/bottom radii.
+pub fn distance(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    top_radius: i64,
+    bottom_radius: i64,
+) -> i64 {
+    let half_w: i64 = width / 2i64;
+    let half_h: i64 = height / 2i64;
+    let raw_r: i64 = if y < half_h { top_radius } else { bottom_radius };
+    let r: i64 = max(0i64, min(min(raw_r, half_w), half_h));
+    let dx: i64 = saturating_sub(magnitude(saturating_sub(x, half_w)), half_w - r);
+    let dy: i64 = saturating_sub(magnitude(saturating_sub(y, half_h)), half_h - r);
+    if dx > 0i64 && dy > 0i64 {
+        return hypot(dx, dy) - r;
+    }
+    return max(dx, dy) - r;
+}
+
+impl Shape {
+    pub fn corners(self) -> Corners {
+        return corners_from_code(self.corners_code);
+    }
+
+    pub fn hit_test(self, point: PointF) -> bool {
+        if !self.bounds.contains_fixed(point) {
+            return false;
+        }
+        let radii_pair: (i64, i64) = self.corners().radii(CORNER_RADIUS);
+        let top_radius: i64 = radii_pair.0;
+        let bottom_radius: i64 = radii_pair.1;
+        if top_radius == 0i64 && bottom_radius == 0i64 {
+            return true;
+        }
+        let local_x: i64 = point.x - scaled(self.bounds.x);
+        let local_y: i64 = point.y - scaled(self.bounds.y);
+        return distance(
+            local_x,
+            local_y,
+            scaled(self.bounds.w),
+            scaled(self.bounds.h),
+            top_radius,
+            bottom_radius,
+        ) <= 0i64;
+    }
+}
+
+// =========================================================================
+// CSS Cubic-Bezier Easing & Spring Motion
+// =========================================================================
+
+pub const TIMING_EASE: u8 = 0u8;
+pub const TIMING_EASE_IN: u8 = 1u8;
+pub const TIMING_EASE_OUT: u8 = 2u8;
+
+pub enum MotionTiming {
+    Ease,
+    EaseIn,
+    EaseOut,
+}
+
+pub fn motion_timing_from_code(code: u8) -> MotionTiming {
+    match code {
+        0u8 => return MotionTiming.Ease,
+        1u8 => return MotionTiming.EaseIn,
+        _ => return MotionTiming.EaseOut,
+    }
+}
+
+fn cubic_bezier(t: i64, a: i64, b: i64) -> i64 {
+    let u: i64 = SCALE - t;
+    let control = (u * a + t * b) / SCALE;
+    return (3i64 * u * t * control + t * t * t) / (SCALE * SCALE);
+}
+
+impl MotionTiming {
+    pub fn at(self, time: i64) -> i64 {
+        if time <= 0i64 {
+            return 0i64;
+        }
+        if time >= SCALE {
+            return SCALE;
+        }
+        var x1: i64 = 250_000i64;
+        var y1: i64 = 100_000i64;
+        var x2: i64 = 250_000i64;
+        var y2: i64 = SCALE;
+        match self {
+            MotionTiming.Ease => {
+                x1 = 250_000i64;
+                y1 = 100_000i64;
+                x2 = 250_000i64;
+                y2 = SCALE;
+            },
+            MotionTiming.EaseIn => {
+                x1 = 420_000i64;
+                y1 = 0i64;
+                x2 = SCALE;
+                y2 = SCALE;
+            },
+            MotionTiming.EaseOut => {
+                x1 = 0i64;
+                y1 = 0i64;
+                x2 = 580_000i64;
+                y2 = SCALE;
+            },
+        }
+        var lo: i64 = 0i64;
+        var hi: i64 = SCALE;
+        var i: i32 = 0i32;
+        while i < 16i32 {
+            let t: i64 = (lo + hi) / 2i64;
+            if cubic_bezier(t, x1, x2) < time {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            i = i + 1i32;
+        }
+        return cubic_bezier((lo + hi) / 2i64, y1, y2);
+    }
+}
+
+@repr(C)
+pub struct SpringState {
+    pub position: i64,
+    pub velocity: i64,
+}
+
+// Semi-implicit Euler step for damped harmonic spring motion.
+pub fn spring_step(
+    state: SpringState,
+    target: i64,
+    stiffness: i64,
+    damping: i64,
+    dt_sec: i64,
+) -> SpringState {
+    if dt_sec <= 0i64 {
+        return state;
+    }
+    let dt: i64 = min(dt_sec, 50_000i64);
+    let displacement = saturating_sub(target, state.position);
+    let accel = saturating_sub(product(stiffness, displacement), product(damping, state.velocity));
+    let next_vel: i64 = saturating_add(state.velocity, product(accel, dt));
+    let next_pos: i64 = saturating_add(state.position, product(next_vel, dt));
+    return SpringState {
+        position: next_pos,
+        velocity: next_vel,
+    };
+}
+
+// =========================================================================
+// Group Tab Strip Geometry & Hit-Testing
+// =========================================================================
+
+@repr(C)
+pub struct StripLayout {
+    pub bounds: Rect,
+    pub tab_count: u32,
+    pub active_tab: u32,
+    pub revision: u64,
+    pub focused: bool,
+    pub has_close_buttons: bool,
+}
+
+@repr(C)
+pub struct StripHit {
+    pub kind: u8,
+    pub tab_index: i32,
+}
+
+pub fn strip_rect_for_group(group_bounds: Rect, visible: bool) -> Rect {
+    if !visible {
+        return rect_new(group_bounds.x, group_bounds.y, 0i32, 0i32);
+    }
+    let h: i32 = if group_bounds.h < STRIP_HEIGHT { max(group_bounds.h, 0i32) } else { STRIP_HEIGHT };
+    return Rect {
+        x: group_bounds.x,
+        y: group_bounds.y,
+        w: max(group_bounds.w, 0i32),
+        h: h,
+    };
+}
+
+pub fn strip_tab_rect(layout: StripLayout, index: u32) -> Option[Rect] {
+    if layout.tab_count == 0u32 || index >= layout.tab_count || layout.bounds.w <= 0i32 || layout.bounds.h <= 0i32 {
+        return None;
+    }
+    let count64: i64 = layout.tab_count as i64;
+    let idx64: i64 = index as i64;
+    let w64: i64 = layout.bounds.w as i64;
+    let x0: i32 = ((w64 * idx64) / count64) as i32;
+    let x1: i32 = ((w64 * (idx64 + 1i64)) / count64) as i32;
+    return Some(Rect {
+            x: saturating_add(layout.bounds.x, x0),
+            y: layout.bounds.y,
+            w: max(saturating_sub(x1, x0), 1i32),
+            h: layout.bounds.h,
+        });
+}
+
+pub fn strip_hit_test(layout: StripLayout, point: PointF) -> StripHit {
+    if !layout.bounds.contains_fixed(point) {
+        return StripHit { kind: STRIP_HIT_NONE, tab_index: -1i32 };
+    }
+    if layout.tab_count == 0u32 || layout.tab_count > 0x7fff_ffffu32 {
+        return StripHit { kind: STRIP_HIT_DRAG, tab_index: -1i32 };
+    }
+    let local_x: i64 = (point.x - scaled(layout.bounds.x)) / SCALE;
+    let count64: i64 = layout.tab_count as i64;
+    let w64: i64 = max(layout.bounds.w, 1i32) as i64;
+    var idx: i32 = ((local_x * count64) / w64) as i32;
+    idx = clamp(idx, 0i32, saturating_sub(layout.tab_count as i32, 1i32));
+
+    if layout.has_close_buttons {
+        if let Some(tab_r) = strip_tab_rect(layout, idx as u32) {
+            let close_w: i32 = if tab_r.w > saturating_add(STRIP_CLOSE_BTN_W, STRIP_CLOSE_BTN_W) {
+                STRIP_CLOSE_BTN_W
+            } else {
+                tab_r.w / 3i32
+            };
+            if close_w > 0i32 && point.x >= scaled(saturating_sub(tab_r.right(), close_w)) {
+                return StripHit { kind: STRIP_HIT_CLOSE, tab_index: idx };
+            }
+        }
+    }
+    return StripHit { kind: STRIP_HIT_TAB, tab_index: idx };
+}
+
+// Mirrors group_strip.rs displayed_strip + select_member validation.
+pub fn strip_validate_select(
+    layout: StripLayout,
+    has_paint: bool,
+    paint_revision: u64,
+    is_keyboard: bool,
+) -> bool {
+    if is_keyboard {
+        return !has_paint && layout.focused;
+    }
+    let rev: u64 = if has_paint { paint_revision } else { layout.revision };
+    return rev == layout.revision;
+}
+
+// Mirrors group_strip.rs:84: keep seat focus on header when grouped, no modal, and not Enter.
+pub fn strip_stay_on_header(tab_count: u32, has_modal: bool, enter_key: bool) -> bool {
+    return tab_count > 1u32 && !has_modal && !enter_key;
+}

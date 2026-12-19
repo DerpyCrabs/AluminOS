@@ -1,0 +1,4 @@
+import controller.{ ControllerOwner };
+
+// DL3101
+fn abandon(own owner: ControllerOwner) {}

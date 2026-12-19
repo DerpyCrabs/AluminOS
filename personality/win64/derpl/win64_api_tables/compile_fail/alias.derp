@@ -1,0 +1,5 @@
+import extended.{ wat_display_config };
+// DL3002
+fn alias(inout b: [u8; 128]) {
+    let _ = wat_display_config(1, 1, 1, 60, b.as_mut_slice(), b.as_mut_slice());
+}

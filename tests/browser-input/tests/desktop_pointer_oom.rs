@@ -1,7 +1,8 @@
 //! Compose actual Seat routing with a real allocation-rejected Desktop press.
 extern crate alloc;
+use aluminos_browser_input_tests::derpl_bridge;
 #[allow(dead_code)]
-#[path="../../../kernel/src/browser_input.rs"]
+#[path="../../../kernel/src/desktop_input.rs"]
 mod routing;
 #[path="../../../ui/desktop/tests/support/fault_allocator.rs"]
 mod allocator;

@@ -1,0 +1,79 @@
+import wire.{ r, w, put, blank, zero, dma, BOUNDS, ADDRESS, SEQUENCE };
+
+// Exact C67D records by size: instance RAM, push context, channel, pushbuffer.
+// 32 selects the core channel and 0..31 select C67E windows.
+@export("C")
+pub fn nvctrl_descriptor(ring: u32, value: u64, out: MutSlice[u8]) -> u32
+ensures(result != 0 || (value != 0 && ring <= 32 && (out.len() == 24 || out.len() == 32 || out.len() == 40 || out.len() == 56))) {
+    if ring > 32 || value == 0 { return BOUNDS; }
+    if out.len() == 24 {
+        if (value & 65535) != 0 || !dma(value, 65536) { return ADDRESS; }
+        put(out, 0, value); put(out, 8, 65536); w(out, 16, 1); w(out, 20, 1);
+    } else if out.len() == 56 {
+        if !dma(value, 4096) { return ADDRESS; }
+        zero(out); w(out, 0, 1); put(out, 8, value); put(out, 16, 4095); w(out, 24, 1);
+        if ring == 32 { w(out, 28, 0xc67d); } else { w(out, 28, 0xc67e); w(out, 32, ring); }
+        out[36] = 1; w(out, 40, 3);
+    } else {
+        if value > 0xffffffff { return BOUNDS; }
+        if out.len() == 32 { zero(out); w(out, 4, 0x20000000); w(out, 8, value as u32); put(out, 24, 4095); }
+        else if out.len() == 40 { zero(out); if ring < 32 { w(out, 0, ring); } w(out, 4, value as u32); }
+        else { return BOUNDS; }
+    }
+    return 0;
+}
+
+@repr(C)
+pub struct Binding { pub client: u32, pub handle: u32, pub channel: u32, pub address: u64, pub bytes: u64, pub video: bool, pub tiled: bool }
+@repr(C)
+pub struct Insertion { pub error: u32 = 0, pub object: usize = 0, pub hash: usize = 0 }
+fn hash(b: Binding) -> usize
+requires(b.channel < 128)
+ensures(result < 1024) {
+    return ((b.handle & 1023) ^ ((b.handle >> 10) & 1023) ^ ((b.handle >> 20) & 1023) ^ (((b.client & 255) << 2) | (b.handle >> 30)) ^
+        (((b.channel & 15) << 6) | ((b.client >> 8) & 63)) ^ (b.channel >> 4)) as usize;
+}
+fn locate(table: Slice[u8], b: Binding) -> Insertion
+requires(table.len() == 65536)
+ensures(result.error != 0 || (result.object >= 8192 && result.object <= 65504 && (result.object & 31) == 0 && result.hash <= 8184 && (result.hash & 7) == 0)) {
+    if b.handle == 0 || b.channel >= 128 || (b.bytes & 4095) != 0 || !dma(b.address, b.bytes) { return Insertion { error: ADDRESS, ..default }; }
+    for i in 0usize..1024usize {
+        let data = r(table, i * 8 + 4);
+        if r(table, i * 8) == b.handle && (data & 0x3fff) == (b.client & 0x3fff) && (data >> 25) == b.channel { return Insertion { error: SEQUENCE, ..default }; }
+    }
+    let h = hash(b);
+    for j in 0usize..1024usize {
+        let at = ((h + j) & 1023) * 8;
+        if r(table, at) == 0 {
+            for k in 256usize..2048usize {
+                let offset = k * 32;
+                if blank(table[offset..offset + 32]) { return Insertion { object: offset, hash: at, ..default }; }
+            }
+            return Insertion { error: BOUNDS, ..default };
+        }
+    }
+    return Insertion { error: BOUNDS, ..default };
+}
+
+// Operates on a CPU shadow. Write 32 object bytes before publishing the 8 hash bytes.
+@export("C")
+pub fn nvctrl_bind(table: MutSlice[u8], bindings: Slice[Binding], initialize: bool) -> Insertion
+ensures(result.error != 0 || (table.len() == 65536 && bindings.len() <= 1024 &&
+    (bindings.len() == 0 || (result.object >= 8192 && result.object <= 65504 && result.hash <= 8184)))) {
+    if table.len() != 65536 || bindings.len() > 1024 { return Insertion { error: BOUNDS, ..default }; }
+    if initialize { zero(table); }
+    if bindings.len() == 0 { return Insertion { ..default }; }
+    for i in 0usize..bindings.len() {
+        let b = bindings[i];
+        let p = locate(table, b);
+        if p.error != 0 { return p; }
+        if !dma(b.address, b.bytes) { return Insertion { error: ADDRESS, ..default }; }
+        let end = b.address + b.bytes - 1;
+        let flags = if b.video { 5u32 } else { 7u32 };
+        w(table, p.object, if b.tiled { flags | 0x100000 } else { flags });
+        w(table, p.object + 4, (b.address >> 8) as u32); w(table, p.object + 12, (end >> 8) as u32);
+        w(table, p.hash, b.handle); w(table, p.hash + 4, (b.client & 0x3fff) | (((p.object >> 5) as u32) << 14) | (b.channel << 25));
+        if i + 1 == bindings.len() { return p; }
+    }
+    return Insertion { error: BOUNDS, ..default };
+}

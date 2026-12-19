@@ -1,0 +1,266 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import common.{ Reply, result, ok, fail, yes };
+
+// Rejection codes match the worker enum in declaration order from one.
+pub const CLOSED: u32 = 1u32;
+pub const CAPACITY: u32 = 2u32;
+pub const EXHAUSTED: u32 = 3u32;
+pub const UNKNOWN: u32 = 4u32;
+pub const FINISHED: u32 = 5u32;
+pub const NOT_RUNNING: u32 = 6u32;
+pub const FULL: u32 = 7u32;
+pub const OVERSIZED: u32 = 8u32;
+pub const DESTINATION: u32 = 1u32;
+pub const HEADERS: u32 = 2u32;
+pub const BODY: u32 = 3u32;
+pub const COMPLETE: u32 = 4u32;
+pub const CANCELLED: u32 = 5u32;
+pub const SHUTDOWN: u32 = 6u32;
+pub const WORKER_FAILED: u32 = 7u32;
+pub const HTTP_ERROR: u32 = 8u32;
+const WAITING: u32 = 1u32;
+const RUNNING: u32 = 2u32;
+const TERMINAL: u32 = 3u32;
+
+// token identifies the caller's owned work or data allocation. Rejection
+// leaves it with the sender. Capacity includes unused allocation space.
+@repr(C)
+pub struct Record { pub key: usize, pub token: usize, pub bytes: usize, pub kind: u32 }
+pub fn record(key: usize, token: usize, bytes: usize, kind: u32) -> Record {
+    return Record { key: key, token: token, bytes: bytes, kind: kind };
+}
+pub linear struct Request {
+    key: usize, phase: u32, live: bool, delivered: bool, streamed: bool,
+    paused: bool, dirty: bool, bodies: usize, decision: u32,
+}
+impl Request {
+    fn new(key: usize, mode: u32) -> Request {
+        return Request { key: key, phase: WAITING, live: false, delivered: false, streamed: mode != 0,
+            paused: mode != 0, dirty: false, bodies: 0, decision: 0 };
+    }
+    pub fn dispose(own self) {
+        let Request { key: _, phase: _, live: _, delivered: _, streamed: _, paused: _, dirty: _, bodies: _, decision: _ } = move self;
+    }
+    fn retire(inout self) {
+        if self.delivered && !self.live { self.key = 0; }
+    }
+    fn blocked(self) -> bool { return self.paused || self.bodies != 0; }
+}
+struct Lease { item: Record, serial: usize }
+pub linear struct Supervisor {
+    entries: LinearVec[Request], input: Vec[Record], output: Vec[Record], held: Vec[Lease],
+    closed: bool, bounded: bool, slots: usize, count: usize, bytes: usize, budget: usize, leases: usize,
+}
+impl Supervisor {
+    pub fn new(requests: usize, slots: usize, budget: usize, bounded: bool) -> Result[Supervisor, u32] can(Alloc) {
+        ensure(requests > 0 && slots > 0 && budget > 0 && requests <= usize.MAX - slots, CAPACITY);
+        let entries = try LinearVec::[Request].with_capacity(requests) else |e| return Err(CAPACITY);
+        errdefer (move entries).dispose();
+        let input = try Vec::[Record].with_capacity(requests) else |e| return Err(CAPACITY);
+        errdefer (move input).dispose();
+        let output = try Vec::[Record].with_capacity(requests + slots) else |e| return Err(CAPACITY);
+        errdefer (move output).dispose();
+        let vacant = Lease { item: record(0, 0, 0, 0), serial: 0 };
+        let held = try Vec::[Lease].filled(requests + slots, vacant) else |e| return Err(CAPACITY);
+        return Ok(Supervisor { entries: move entries, input: move input, output: move output, held: move held,
+                closed: false, bounded: bounded, slots: slots, count: 0, bytes: 0, budget: budget, leases: 0 });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Supervisor { entries, input, output, held, closed: _, bounded: _, slots: _, count: _, bytes: _, budget: _, leases: _ } = move self;
+        (move entries).dispose();
+        (move input).dispose();
+        (move output).dispose();
+        (move held).dispose();
+    }
+    fn index(self, key: usize) -> usize {
+        if key != 0 {
+            for i in 0usize..self.entries.len() { if self.entries.at[i].key == key { return i; } }
+        }
+        return self.entries.len();
+    }
+    pub fn live(self, key: usize) -> bool {
+        let i = self.index(key);
+        return i < self.entries.len() && self.entries.at[i].live;
+    }
+    pub fn info(self) -> Reply {
+        var active = 0usize;
+        for i in 0usize..self.entries.len() { if self.entries.at[i].key != 0 { active += 1; } }
+        var flags = 0u32;
+        if self.closed { flags |= 1; }
+        if !self.output.is_empty() { flags |= 2; }
+        if active == 0 && self.output.is_empty() && self.input.is_empty() && self.leases == 0 { flags |= 4; }
+        return result(active, self.input.len(), flags);
+    }
+    // mode 0 regular, 1 streamed, 2 streamed with a destination decision.
+    pub fn submit(inout self, inout serial: usize, mode: u32, token: usize, bytes: usize) -> Reply can(Alloc) {
+        if self.closed { return fail(CLOSED); }
+        if self.bounded && bytes > 16777216 { return fail(OVERSIZED); }
+        var i = 0usize;
+        while i < self.entries.len() && self.entries.at[i].key != 0 { i += 1; }
+        if i == self.entries.len() && self.bounded && i == self.held.len() - self.slots { return fail(CAPACITY); }
+        try self.input.reserve(1) else |e| return fail(CAPACITY);
+        if i == self.entries.len() {
+            if i >= usize.MAX - self.slots { return fail(CAPACITY); }
+            try self.output.reserve(i + 1 + self.slots - self.output.len()) else |e| return fail(CAPACITY);
+            try self.entries.reserve(1) else |e| return fail(CAPACITY);
+        }
+        if serial == usize.MAX { return fail(EXHAUSTED); }
+        let entry = Request.new(serial, mode);
+        if i == self.entries.len() {
+            try self.entries.push_or_dispose(move entry) else |e| return fail(CAPACITY);
+        } else {
+            match self.entries.replace(i, move entry) {
+                Ok(old) => (move old).dispose(),
+                Err(unused) => { (move unused).dispose(); return fail(CAPACITY); },
+            }
+        }
+        let key = serial;
+        serial += 1;
+        let _ = self.input.push(record(key, token, bytes, mode));
+        return ok(key);
+    }
+    pub fn take(inout self, peek: bool) -> Reply {
+        if self.input.is_empty() { return ok(0); }
+        let work = self.input.as_slice()[0];
+        let i = self.index(work.key);
+        var mode = work.kind;
+        if self.entries.at[i].blocked() { mode |= 4; }
+        if !peek {
+            let _ = self.input.remove(0);
+            self.entries.at[i].phase = RUNNING;
+            self.entries.at[i].live = true;
+            self.entries.at[i].dirty = false;
+        }
+        return result(work.key, work.token, mode);
+    }
+    pub fn pause(inout self, key: usize, paused: bool) -> Reply {
+        let i = self.index(key);
+        if i == self.entries.len() || !self.entries.at[i].streamed || self.entries.at[i].phase == TERMINAL { return ok(0); }
+        self.entries.at[i].paused = paused;
+        self.entries.at[i].dirty = true;
+        return ok(1);
+    }
+    pub fn allow(inout self, key: usize) -> Reply {
+        let i = self.index(key);
+        if i == self.entries.len() || self.entries.at[i].phase != RUNNING || self.entries.at[i].decision != 1 { return ok(0); }
+        self.entries.at[i].decision = 2;
+        return ok(1);
+    }
+    // 0 observes pending cancellation, 1 takes approval, 2 takes credit.
+    pub fn control(inout self, mode: u32) -> Reply {
+        for i in 0usize..self.entries.len() {
+            if !self.entries.at[i].live { continue; }
+            let key = self.entries.at[i].key;
+            if self.entries.at[i].phase == TERMINAL {
+                if mode == 0 { return ok(key); }
+                continue;
+            }
+            if mode == 1 && self.entries.at[i].decision == 2 {
+                self.entries.at[i].decision = 0;
+                return ok(key);
+            }
+            if mode == 2 && self.entries.at[i].dirty {
+                self.entries.at[i].dirty = false;
+                return result(key, yes(self.entries.at[i].blocked()).value, 0);
+            }
+        }
+        return ok(0);
+    }
+    pub fn publish(inout self, item: Record) -> Reply can(Alloc) {
+        let i = self.index(item.key);
+        if i == self.entries.len() { return fail(UNKNOWN); }
+        if self.entries.at[i].phase == TERMINAL { return fail(FINISHED); }
+        if self.entries.at[i].phase != RUNNING { return fail(NOT_RUNNING); }
+        if item.kind < DESTINATION || item.kind > BODY { return fail(UNKNOWN); }
+        if self.bounded && item.bytes > self.budget { return fail(OVERSIZED); }
+        if self.count == self.slots || item.bytes > usize.MAX - self.bytes || self.count != 0 && item.bytes != 0 && self.bytes + item.bytes > self.budget { return fail(FULL); }
+        try self.output.push(item) else |e| return fail(CAPACITY);
+        if item.kind == DESTINATION { self.entries.at[i].decision = 1; }
+        if item.kind == BODY && self.entries.at[i].streamed {
+            self.entries.at[i].bodies += 1;
+            self.entries.at[i].dirty = true;
+        }
+        self.count += 1;
+        self.bytes += item.bytes;
+        return ok(1);
+    }
+    fn terminal(inout self, i: usize, kind: u32, token: usize, ack: bool) -> Reply can(Alloc) {
+        let key = self.entries.at[i].key;
+        if ack { self.entries.at[i].live = false; }
+        if self.entries.at[i].phase == TERMINAL {
+            self.entries.at[i].retire();
+            return ok(0);
+        }
+        var discarded = 0usize;
+        if self.entries.at[i].phase == WAITING {
+            for j in 0usize..self.input.len() {
+                if self.input.as_slice()[j].key == key {
+                    discarded = self.input.as_slice()[j].token;
+                    let _ = self.input.remove(j);
+                    break;
+                }
+            }
+        }
+        self.entries.at[i].phase = TERMINAL;
+        let _ = self.output.push(record(key, token, 0, kind));
+        return result(1, discarded, kind);
+    }
+    pub fn finish(inout self, key: usize, kind: u32, token: usize, ack: bool) -> Reply can(Alloc) {
+        let i = self.index(key);
+        if i == self.entries.len() || kind < COMPLETE || kind > HTTP_ERROR { return ok(0); }
+        return self.terminal(i, kind, token, ack);
+    }
+    // Mode 2 retires a lost manager, preserving waiting and surviving keys.
+    pub fn close(inout self, mode: u32, survivors: Slice[usize]) -> Reply can(Alloc) {
+        if mode != 2 { self.closed = true; }
+        var n = 0usize;
+        for i in 0usize..self.entries.len() {
+            let key = self.entries.at[i].key;
+            if key == 0 { continue; }
+            if mode == 2 {
+                if !self.entries.at[i].live { continue; }
+                var keep = false;
+                for j in 0usize..survivors.len() { if survivors[j] == key { keep = true; break; } }
+                if keep { continue; }
+            }
+            let r = self.terminal(i, if mode == 0 { SHUTDOWN } else { WORKER_FAILED }, 0, mode != 0);
+            n += r.value;
+        }
+        return ok(n);
+    }
+    pub fn deliver(inout self, inout serial: usize, dst: MutSlice[Record]) -> Reply {
+        if self.output.is_empty() { return ok(0); }
+        if dst.len() == 0 { return fail(CAPACITY); }
+        for i in 0usize..self.held.len() {
+            if self.held.as_slice()[i].serial != 0 { continue; }
+            if serial == usize.MAX { return fail(EXHAUSTED); }
+            let item = self.output.as_slice()[0];
+            let _ = self.output.remove(0);
+            self.held.as_mut_slice()[i] = Lease { item: item, serial: serial };
+            self.leases += 1;
+            dst[0] = item;
+            serial += 1;
+            return result(serial - 1, i, item.kind);
+        }
+        return ok(0);
+    }
+    pub fn acknowledge(inout self, slot: usize, serial: usize) -> Reply {
+        if slot >= self.held.len() || serial == 0 || self.held.as_slice()[slot].serial != serial { return ok(0); }
+        let item = self.held.as_slice()[slot].item;
+        let _ = self.held.set(slot, Lease { item: record(0, 0, 0, 0), serial: 0 });
+        self.leases -= 1;
+        let i = self.index(item.key);
+        if item.kind < COMPLETE {
+            self.count -= 1;
+            self.bytes -= item.bytes;
+            if item.kind == BODY && i < self.entries.len() && self.entries.at[i].streamed {
+                self.entries.at[i].bodies -= 1;
+                self.entries.at[i].dirty = true;
+            }
+        } else {
+            self.entries.at[i].delivered = true;
+            self.entries.at[i].retire();
+        }
+        return ok(1);
+    }
+}

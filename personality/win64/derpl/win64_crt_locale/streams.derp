@@ -1,0 +1,171 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.text.{ slice_find_byte };
+import buffer.{ Reply, ok, fail, store, length };
+
+pub linear struct File {
+    pub id: u64, pub path: Vec[u8], pub data: Vec[u8], pos: usize,
+    writable: bool, pub dirty: bool, eof: bool, unget: Option[u8],
+}
+impl File {
+    pub fn dispose(own self) can(Alloc) {
+        let File { id: _, path, data, pos: _, writable: _, dirty: _, eof: _, unget: _ } = move self;
+        (move path).dispose(); (move data).dispose();
+    }
+    fn read(inout self, dst: MutSlice[u8], line: bool) -> usize {
+        var i = 0usize;
+        if dst.len() != 0 {
+            if let Some(b) = self.unget {
+                self.unget = None; dst[0] = b; i = 1;
+                if line && b == 10 { return 1; }
+            }
+        }
+        while i < dst.len() && self.pos < self.data.len() {
+            let b = self.data.as_slice()[self.pos];
+            dst[i] = b; self.pos += 1; i += 1;
+            if line && b == 10 { return i; }
+        }
+        if (i == 0 || (line && i < dst.len())) && self.pos >= self.data.len() { self.eof = true; }
+        return i;
+    }
+    fn write(inout self, s: Slice[u8]) -> Reply can(Alloc) {
+        if !self.writable { return ok(0); }
+        let end = checked_add(self.pos, s.len()) ?? return fail(12);
+        if end > self.data.len() {
+            let n = end - self.data.len();
+            try self.data.reserve(n) else |e| return fail(12);
+            for j in 0usize..n { try self.data.push(0) else |e| return fail(12); }
+        }
+        for i in 0usize..s.len() { self.data.as_mut_slice()[self.pos + i] = s[i]; }
+        self.pos = end; self.dirty = true; return ok(s.len());
+    }
+    fn seek(inout self, offset: i64, origin: u32) -> Reply {
+        var base = 0i64;
+        if origin == 1 { base = self.pos as i64; }
+        else if origin == 2 { base = self.data.len() as i64; }
+        else if origin != 0 { return ok(usize.MAX); }
+        let next = saturating_add(base, offset);
+        if next < 0 { return ok(usize.MAX); }
+        self.pos = next as usize; self.eof = false; self.unget = None;
+        return ok(0);
+    }
+    fn io(inout self, op: u32, arg: i64, origin: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if op == 0 { return ok(self.read(dst, false)); }
+        if op == 1 { return self.write(src); }
+        if op == 2 || op == 15 {
+            let r = self.seek(arg, origin);
+            if op == 15 && r.value == 0 { return ok(self.pos); }
+            return r;
+        }
+        if op == 3 { return ok(self.pos); }
+        if op == 4 { return ok(if self.pos >= self.data.len() { 1usize } else { 0usize }); }
+        if op == 5 || op == 9 {
+            if arg < 0 { return ok(usize.MAX); }
+            if op == 9 && arg == 65535 { return ok(65535); }
+            self.unget = Some((arg & 255) as u8); self.eof = false;
+            return ok(if op == 9 { (arg & 65535) as usize } else { (arg & 255) as usize });
+        }
+        if op == 6 {
+            if dst.len() <= 1 { return ok(0); }
+            let n = self.read(dst[..dst.len() - 1], true);
+            if n != 0 { dst[n] = 0; }
+            return ok(n);
+        }
+        if op == 7 {
+            if dst.len() < 56 { return ok(usize.MAX); }
+            for i in 0usize..56usize { dst[i] = 0; }
+            store(dst, 6, 0x81a4, 2); store(dst, 24, self.data.len() as u64, 8);
+            return ok(0);
+        }
+        if op == 8 || op == 10 {
+            var b = [0u8; 1];
+            if self.read(b.as_mut_slice(), false) != 0 { return ok(b[0] as usize); }
+            return ok(if op == 8 { usize.MAX } else { 65535usize });
+        }
+        if op == 11 || op == 12 {
+            let b = [(arg & 255) as u8];
+            let r = self.write(b[..]);
+            if op == 12 { return ok((arg & 65535) as usize); }
+            return ok(if r.value == 1 { b[0] as usize } else { usize.MAX });
+        }
+        if op == 13 { return self.write(src[..length(src, false)]); }
+        if op == 16 || op == 17 {
+            if arg <= 0 { return ok(0); }
+            let mut_count = if op == 16 { self.read(dst, false) } else { self.write(src).value as usize };
+            return ok(mut_count / (arg as usize));
+        }
+        return fail(22);
+    }
+}
+pub linear struct Streams { pub files: LinearVec[File], next: u64 }
+impl Streams {
+    pub fn new() -> Streams { return Streams { files: LinearVec::[File].new(), next: 512 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Streams { files, next: _ } = move self; (move files).dispose();
+    }
+    pub fn find(self, id: u64) -> Option[usize] {
+        var lo = 0usize; var hi = self.files.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.files.at[mid].id < id { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < self.files.len() && self.files.at[lo].id == id { return Some(lo); }
+        return None;
+    }
+    pub fn open(inout self, path: Slice[u8], mode: Slice[u8], flags: u32, exists: bool, src: Slice[u8]) -> Reply can(Alloc) {
+        let fd = mode.len() == 0;
+        var trunc = slice_find_byte(mode, 119) != None;
+        var append = slice_find_byte(mode, 97) != None;
+        var write = trunc || append || slice_find_byte(mode, 43) != None;
+        if fd {
+            write = (flags & 3) != 0; trunc = write && (flags & 512) != 0;
+            append = write && !trunc && (flags & 8) != 0;
+        }
+        if !exists && (!write || (fd && !trunc && (flags & 256) == 0)) { return fail(2); }
+        if self.next == u64.MAX { return fail(24); }
+        let id = self.next;
+        var f = File { id: id, path: Vec::[u8].new(), data: Vec::[u8].new(), pos: 0,
+            writable: write, dirty: trunc, eof: false, unget: None };
+        try f.path.extend_from_slice(path) else |e| { (move f).dispose(); return fail(12); }
+        if !trunc && exists {
+            try f.data.extend_from_slice(src) else |e| { (move f).dispose(); return fail(12); }
+        }
+        if append { f.pos = f.data.len(); }
+        try self.files.push_or_dispose(move f) else |e| return fail(12);
+        self.next += 1; return ok(id as usize);
+    }
+    pub fn io(inout self, id: u64, op: u32, arg: i64, origin: u32, src: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+        if op == 18 { return ok(256 + min(id as usize, 2usize)); }
+        if op == 19 { return ok(if id >= 256 && id <= 258 { (id - 256) as usize } else { id as usize }); }
+        if op == 20 { return ok(if id > 0x7fffffff { 0usize } else { id as usize }); }
+        if op == 21 { return ok(id as usize); }
+        if op == 22 { return ok(0); }
+        if id == 257 || id == 258 || (op == 14 && (id == 1 || id == 2)) {
+            var r = ok(src.len()); r.extra = 1;
+            if op == 11 { r.value = (arg & 255) as u64; }
+            else if op == 12 { r.value = (arg & 65535) as u64; }
+            else if op == 13 { r.value = length(src, false) as u64; }
+            else if op == 17 { r.value = if arg > 0 { (src.len() as u64) / (arg as u64) } else { 0u64 }; }
+            else if op != 1 && op != 14 { r.extra = 0; }
+            if r.extra != 0 { return r; }
+        }
+        if let Some(i) = self.find(id) {
+            return self.files.at[i].io(if op == 14 { 1u32 } else { op }, arg, origin, src, dst);
+        }
+        if op == 4 { return ok(if id < 512 { 0usize } else { 1usize }); }
+        if op == 9 || op == 12 { return ok((arg & 65535) as usize); }
+        if op == 10 { return ok(65535); }
+        if op == 0 || op == 1 || op == 6 || (op >= 13 && op <= 17 && op != 15) { return ok(0); }
+        return ok(usize.MAX);
+    }
+    // Snapshot while locked, then write to the filesystem after releasing the lock.
+    pub fn flush(inout self, id: u64, remove: bool, inout path: Vec[u8], inout data: Vec[u8]) -> u32 can(Alloc) {
+        let i = self.find(id) ?? return 0;
+        if self.files.at[i].dirty && self.files.at[i].path.len() != 0 {
+            try path.extend_from_slice(self.files.at[i].path.as_slice()) else |e| return 12;
+            try data.extend_from_slice(self.files.at[i].data.as_slice()) else |e| return 12;
+            self.files.at[i].dirty = false;
+        }
+        if remove { if let Some(f) = self.files.remove(i) { (move f).dispose(); } }
+        return 0;
+    }
+}

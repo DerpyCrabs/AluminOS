@@ -1,0 +1,4 @@
+import virtio.{ Device };
+
+// DL3102
+fn duplicate(own d: Device) -> (Device, Device) { return (move d, move d); }

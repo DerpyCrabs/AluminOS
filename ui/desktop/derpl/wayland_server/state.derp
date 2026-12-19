@@ -1,0 +1,193 @@
+import std.core.storage.{ replace };
+import std.alloc.map.{ U64Map };
+import std.alloc.vec.{ LinearVec, Vec };
+import wire.{ Kind, Queue };
+
+pub struct Screen { pub width: u32, pub height: u32, pub scale: u32, pub keymap: u64, pub size: u32, pub globals: u32 = 511,
+    pub device: u64 = 0, pub table: u64 = 0, pub table_size: u32 = 0, pub formats: u32 = 0, }
+pub struct Rect { pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub kind: u32 = 0, pub subtract: bool = false }
+pub struct Position {
+    pub anchor: u32 = 0, pub gravity: u32 = 0, pub adjust: u32 = 0, pub area: Rect,
+    pub width: i32 = 0, pub height: i32 = 0, pub dx: i32 = 0, pub dy: i32 = 0, pub reactive: bool = false, pub pw: i32 = 0, pub ph: i32 = 0, pub serial: u32 = 0,
+}
+
+pub struct Image {
+    pub planes: u32 = 0, pub modifier: u64 = 0, pub flags: u32 = 0,
+    pub token: u64 = 0, pub pool: u64 = 0, pub fd: u64 = 0, pub offset: u32 = 0, pub width: u32 = 0, pub height: u32 = 0, pub stride: u32 = 0, pub format: u32 = 0,
+}
+
+pub struct Crop {
+    pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub dw: i32 = 0, pub dh: i32 = 0,
+}
+
+pub struct View {
+    pub crop: Crop,
+    pub role: Kind, pub parent: u64 = 0, pub x: i32 = 0, pub y: i32 = 0, pub above: bool = true, pub sibling: u64 = 0,
+    pub scale: u32 = 1, pub transform: u32 = 0, pub dx: i32 = 0, pub dy: i32 = 0, pub geometry: Rect,
+    pub decoration: u32 = 0, pub minw: u32 = 0, pub minh: u32 = 0, pub maxw: u32 = 0, pub maxh: u32 = 0, pub flags: u32 = 0,
+    pub infinite: bool = true, pub mapped: bool = false, pub ack: u32 = 0,
+}
+
+pub struct Meta {
+    pub id: u32, pub key: u64, pub kind: Kind, pub version: u32, pub link: u64 = 0, pub base: u64 = 0,
+    pub image: Image, pub extent: u64 = 0, pub busy: usize = 0,
+    pub view: View, pub pos: Position, pub crop_key: u64 = 0,
+    pub xdg: u64 = 0, pub role: u64 = 0, pub deco: u64 = 0, pub initial: bool = false, pub sync: bool = true, pub attached: bool = false,
+    pub current: Image, pub serial: u32 = 0, pub used: bool = false, pub dismissed: bool = false,
+}
+
+pub struct Configuration { pub serial: u32, pub flags: u32, pub decoration: u32, pub x: i32, pub y: i32 }
+pub linear struct Object {
+    pub m: Meta, pub frames: Vec[u32], pub title: Vec[u8], pub app: Vec[u8], pub rects: Vec[Rect], pub serials: Vec[Configuration],
+}
+
+impl Object {
+    pub fn new(m: Meta) -> Object { return Object { m: m, frames: Vec::[u32].new(), title: Vec::[u8].new(), app: Vec::[u8].new(), rects: Vec::[Rect].new(), serials: Vec::[Configuration].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Object { m: _, frames, title, app, rects, serials } = move self;
+        (move frames).dispose();
+        (move title).dispose();
+        (move app).dispose();
+        (move rects).dispose();
+        (move serials).dispose();
+    }
+}
+
+pub linear struct BufferLease { image: Image }
+impl BufferLease {
+    pub fn read(self) -> Image { return self.image; }
+    pub fn retire(own self) -> Image { let BufferLease { image } = move self; return image; }
+}
+
+pub linear struct Commit {
+    pub number: u64, pub surface: u64, pub id: u32, pub view: View, pub lease: BufferLease, pub rects: Vec[Rect], pub frames: Vec[u32], pub title: Vec[u8], pub app: Vec[u8],
+    pub drawn: bool = false, pub wait: u64, pub action: u32, pub arg: u32, pub group: u64,
+}
+
+impl Commit {
+    pub fn dispose(own self) can(Alloc) {
+        let Commit { number: _, surface: _, id: _, view: _, lease, rects, frames, title, app, drawn: _, wait: _, action: _, arg: _, group: _ } = move self;
+        let _ = (move lease).retire();
+        (move rects).dispose();
+        (move frames).dispose();
+        (move title).dispose();
+        (move app).dispose();
+    }
+}
+
+pub struct Right { pub fd: u64, pub extent: u64, pub owner: u64 = 0, pub plane: u32 = 0, pub offset: u32 = 0, pub stride: u32 = 0 }
+pub linear struct Client {
+    handle: u64, ids: U64Map, pub objects: LinearVec[Object], pub input: Vec[u8], pub output: Queue, pub rights: Vec[Right],
+    pub commits: LinearVec[Commit], pub screen: Screen, pub dead: bool, pub pointer: u32, pub keyboard: u32, pub enter: u32,
+    pub key_press: u32, pub press: u32, pub last_input: u32, pub sequence: u32, pub next: u64, pub server_id: u32,
+}
+
+impl Client {
+    pub fn new(h: u64, screen: Screen) -> Client {
+        return Client { handle: h, ids: U64Map.new(), screen: screen, objects: LinearVec::[Object].new(), input: Vec::[u8].new(), output: Queue.new(), rights: Vec::[Right].new(), commits: LinearVec::[Commit].new(), dead: false, pointer: 0, keyboard: 0, enter: 0, key_press: 0, press: 0, last_input: 0, sequence: 0, next: 0, server_id: 0xff000000 };
+    }
+    pub fn id(self) -> u64 { return self.handle; }
+    pub fn dispose(own self) can(Alloc) {
+        let Client { handle: _, ids, objects, input, output, rights, commits, screen: _, dead: _, pointer: _, keyboard: _, enter: _, key_press: _, press: _, last_input: _, sequence: _, next: _, server_id: _ } = move self;
+        (move ids).dispose();
+        (move objects).dispose();
+        (move input).dispose();
+        (move output).dispose();
+        (move rights).dispose();
+        (move commits).dispose();
+    }
+    pub fn serial(inout self) -> u32 { if self.sequence == u32.MAX { self.sequence = 0; } self.sequence += 1; return self.sequence; }
+    pub fn fail(inout self, id: u32, code: u32, s: Slice[u8]) -> bool can(Alloc) {
+        if !self.dead { self.dead = true; self.output.begin(1, 0); self.output.uint(id); self.output.uint(code); self.output.string(s); self.output.end(); }
+        return false;
+    }
+    pub fn bad(inout self) -> bool can(Alloc) { return self.fail(1, 0, "invalid object"); }
+    pub fn oom(inout self) -> bool can(Alloc) { return self.fail(1, 2, "allocation failed"); }
+    pub fn find(self, id: u32) -> Option[usize] {
+        let slot = self.ids.get(id as u64) ?? return None;
+        return Some(slot as usize);
+    }
+    pub fn index(self, key: u64) -> Option[usize] {
+        if key != 0 { for i in 0usize..self.objects.len() { if self.objects.at[i].m.key == key { return Some(i); } } } return None;
+    }
+    pub fn lookup(self, id: u32, k: Kind) -> Option[usize] {
+        let i = self.find(id) ?? return None;
+        if self.objects.at[i].m.kind != k { return None; } return Some(i);
+    }
+    pub fn has(self, id: u32, k: Kind) -> bool { if let Some(i) = self.lookup(id, k) { return true; } return false; }
+    pub fn add(inout self, id: u32, k: Kind, v: u32, link: u64) -> Option[usize] can(Alloc) {
+        if id >= 0xff000000 { let _ = self.bad(); return None; }
+        return self.insert_object(id, k, v, link);
+    }
+    pub fn allocate_id(inout self, k: Kind, v: u32, link: u64) -> Option[usize] can(Alloc) {
+        var id = self.server_id;
+        while true {
+            if let Some(j) = self.find(id) { if id == u32.MAX { let _ = self.oom(); return None; } id += 1; } else { break; }
+        }
+        return self.insert_object(id, k, v, link);
+    }
+    fn insert_object(inout self, id: u32, k: Kind, v: u32, link: u64) -> Option[usize] can(Alloc) {
+        if id == 0 || v == 0 { let _ = self.bad(); return None; }
+        if let Some(i) = self.find(id) { let _ = self.bad(); return None; }
+        if self.next >= u64.MAX - 1 { let _ = self.oom(); return None; }
+        self.next += 1;
+        let m = Meta { id: id, key: self.next, kind: k, version: v, link: link, image: Image { ..default }, current: Image { ..default }, view: View { crop: Crop { ..default }, role: Kind.Surface, geometry: Rect { ..default }, ..default }, pos: Position { area: Rect { ..default }, ..default }, ..default };
+        try self.objects.push_or_dispose(Object.new(m)) else |e| { let _ = self.oom(); return None; }
+        let slot = self.objects.len() - 1;
+        let _ = try self.ids.insert(id as u64, slot as u64) else |e| { let _ = self.oom(); return None; };
+        return Some(slot);
+    }
+    pub fn erase(inout self, i: usize) can(Alloc) {
+        let old = self.objects.at[i].m.id;
+        let last = self.objects.len() - 1;
+        let moved = self.objects.at[last].m.id;
+        if last != i && moved != 0 {
+            let _ = try self.ids.insert(moved as u64, i as u64) else |e| { let _ = self.oom(); return; };
+        }
+        let _ = self.ids.remove(old as u64);
+        if let Some(obj) = self.objects.swap_remove(i) { (move obj).dispose(); }
+    }
+    pub fn remove(inout self, i: usize) -> bool can(Alloc) {
+        let m = self.objects.at[i].m;
+        if m.id < 0xff000000 { self.output.one(1, 1, m.id); }
+        if m.kind == Kind.Buffer && m.busy != 0 { let _ = self.ids.remove(m.id as u64); self.objects.at[i].m.id = 0; } else { self.erase(i); }
+        return !self.dead;
+    }
+    pub fn pending_fd(self) -> Option[usize] {
+        for i in 0usize..self.rights.len() { if self.rights.as_slice()[i].owner == 0 { return Some(i); } } return None;
+    }
+    pub fn unused(self, key: u64) -> bool {
+        if key == 0 { return false; }
+        for i in 0usize..self.objects.len() {
+            let m = self.objects.at[i].m;
+            if m.key == key || (m.kind == Kind.Buffer && m.image.pool == key) { return false; }
+            if m.attached && m.image.token == key { return false; }
+        }
+        for i in 0usize..self.commits.len() {
+            if self.commits.at[i].lease.read().token == key { return false; }
+        }
+        return true;
+    }
+    pub fn enqueue(inout self, i: usize, action: u32, arg: u32, wait: u64) -> bool can(Alloc) {
+        let m = self.objects.at[i].m;
+        var image = Image { ..default };
+        if action == 0 && m.attached { image = m.image; }
+        if self.next >= u64.MAX - 1 { return self.oom(); }
+        self.next += 1;
+        let ticket = self.next;
+        let copied = try self.objects.at[i].rects.clone() else |e| return self.oom();
+        let title = try self.objects.at[i].title.clone() else |e| { (move copied).dispose(); return self.oom(); };
+        let app = try self.objects.at[i].app.clone() else |e| { (move copied).dispose(); (move title).dispose(); return self.oom(); };
+        var frames = Vec::[u32].new();
+        if action == 0 {
+            let pending = replace(inout self.objects.at[i].frames, move frames);
+            frames = move pending;
+        }
+        let t = Commit { drawn: false, frames: move frames, number: ticket, surface: m.key, id: m.id, view: m.view, lease: BufferLease { image: image }, rects: move copied, title: move title, app: move app, action: action, arg: arg, wait: wait, group: ticket };
+        try self.commits.push_or_dispose(move t) else |e| return self.oom();
+        if action == 0 {
+            if let Some(b) = self.index(image.token) { self.objects.at[b].m.busy += 1; }
+        }
+        return true;
+    }
+}

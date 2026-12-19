@@ -1,0 +1,6 @@
+import wifi.{ Pairwise };
+
+// DL2001
+fn forge() -> Pairwise {
+    return Pairwise { bytes: [0u8; 48] };
+}

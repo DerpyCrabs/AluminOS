@@ -5,9 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use xtask::{
-    Arch, ImageCase,
     block::{self, TestDisk},
-    launch, qemu_args_for_case,
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
 fn directory() -> PathBuf {
@@ -71,66 +69,6 @@ fn readonly_and_symlink_inputs_never_authorize_existing_disk() {
     fs::create_dir(&blocked).unwrap();
     std::os::unix::fs::symlink(disk.path(), blocked.join("block-test.raw")).unwrap();
     assert!(TestDisk::create(&blocked, false).is_err());
-}
-#[test]
-fn arm_block_launch_is_explicit_and_closed() {
-    for case in [
-        ImageCase::Block,
-        ImageCase::BlockReadOnly,
-        ImageCase::BlockShortUsed,
-        ImageCase::BlockBadId,
-        ImageCase::BlockTimeout,
-    ] {
-        let args = qemu_args_for_case(
-            Arch::Aarch64,
-            std::path::Path::new("/own/fat"),
-            std::path::Path::new("/own/code"),
-            std::path::Path::new("/own/vars"),
-            case,
-        );
-        launch::validate_base_for_case(Arch::Aarch64, case, &args).unwrap();
-        assert!(launch::validate_base_for_case(Arch::X86_64, case, &args).is_err());
-        assert!(!ImageCase::ALL.contains(&case));
-        for (before, after) in [
-            ("512M", "8192M"),
-            ("4", "1"),
-            (block::DEVICE, "virtio-blk-pci,drive=native_block"),
-        ] {
-            let mut wrong = args.clone();
-            let i = wrong.iter().position(|a| a == before).unwrap();
-            wrong[i] = after.into();
-            assert!(launch::validate_base_for_case(Arch::Aarch64, case, &wrong).is_err());
-        }
-        let mut missing = args.clone();
-        let i = missing.iter().position(|a| a == block::DEVICE).unwrap();
-        missing.drain(i - 1..=i);
-        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &missing).is_err());
-        let mut writable_boot = args.clone();
-        let boot = writable_boot
-            .iter()
-            .position(|a| a.contains("file=fat:ro:"))
-            .unwrap();
-        writable_boot[boot] = writable_boot[boot].replace("readonly=on", "readonly=off");
-        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &writable_boot).is_err());
-        let mut wrong_mode = args.clone();
-        let disk = wrong_mode
-            .iter()
-            .position(|a| a.starts_with("if=none,id=native_block,"))
-            .unwrap();
-        wrong_mode[disk] = if case.block_read_only() {
-            wrong_mode[disk].replace("readonly=on", "readonly=off")
-        } else {
-            wrong_mode[disk].replace("readonly=off", "readonly=on")
-        };
-        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &wrong_mode).is_err());
-        let mut unsafe_drive = args.clone();
-        let i = unsafe_drive
-            .iter()
-            .position(|a| a.starts_with("if=none,id=native_block,"))
-            .unwrap();
-        unsafe_drive[i] = unsafe_drive[i].replace("block-test.raw", "user-disk.raw");
-        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &unsafe_drive).is_err());
-    }
 }
 #[test]
 fn firmware_handoff_source_hashes_are_mandatory() {
@@ -238,16 +176,6 @@ fn ext4_fixture_is_owned_readonly_and_detects_changed_bytes() {
 }
 #[test]
 fn ext4_profile_and_evidence_are_distinct_from_raw_block() {
-    let case=ImageCase::Ext4Read;
-    assert!(case.is_block() && case.block_read_only());
-    for arch in [Arch::Aarch64,Arch::X86_64] {
-        let fat=PathBuf::from("/tmp/ext4-test/fat");
-        let args=qemu_args_for_case(arch,&fat,&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);
-        launch::validate_base_for_case(arch,case,&args).unwrap();
-        let contract=std::str::from_utf8(launch::contract_for_case(arch,case)).unwrap();
-        assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
-        assert!(!contract.contains("fresh-owned-raw-65536-bytes"));
-    }
     let good="AluminOS: EXT4 read path=/lost+found/nested bytes=69632 chunks=17 holes=8 content=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
     block::classify_ext4(good).unwrap();
     for bad in [good.replace("69632","69631"),good.replace("holes=8","holes=7"),good.replace("AluminOS: EXT4 PASS\n",""),format!("{good}AluminOS: BLOCK FAIL corrupt\n"),format!("{good}{good}")] {
@@ -276,16 +204,6 @@ fn ext4_replay_requires_exact_write_and_keeps_recovery_marker() {
 }
 #[test]
 fn ext4_replay_profile_and_completion_evidence_are_explicit() {
-    let case=ImageCase::Ext4Replay;
-    assert!(case.is_block() && !case.block_read_only());
-    for arch in [Arch::Aarch64,Arch::X86_64] {
-        let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);
-        launch::validate_base_for_case(arch,case,&args).unwrap();
-        assert!(launch::validate_base_for_case(arch,ImageCase::Ext4Read,&args).is_err());
-        let contract=std::str::from_utf8(launch::contract_for_case(arch,case)).unwrap();
-        assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
-        assert!(contract.contains("block-mode=read-write"));
-    }
     let good="AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved\nAluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified\nAluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified\nAluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified\nAluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean\nAluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
     block::classify_ext4_replay(good).unwrap();
     for bad in [good.replace("completed","submitted"),good.replace("blocks=2","blocks=1"),good.replace("preserved","cleared"),good.replace("AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified\n",""),good.replace("allocation=journaled","allocation=submitted"),good.replace("AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean\n",""),good.replace("aliases=coherent","aliases=stale"),good.replace("orphans=2","orphans=1"),good.replace("AluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean\n",""),format!("{good}{good}")] {
@@ -322,8 +240,6 @@ fn namespace_oracle_accepts_linux_result_and_rejects_wrong_payload(){
 }
 #[test]
 fn namespace_profile_requires_all_native_operations(){
-    let case=ImageCase::Ext4Namespace;assert!(case.is_block()&&!case.block_read_only());
-    for arch in [Arch::Aarch64,Arch::X86_64]{let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);launch::validate_base_for_case(arch,case,&args).unwrap();}
     let good="AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2\nAluminOS: EXT4 parallel reads=4 payloads=verified close-barrier=verified\nAluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=barriers mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP CPU id=1 online=true timer=true sgi=true\nAluminOS: SMP CPU id=2 online=true timer=true sgi=true\nAluminOS: SMP CPU id=3 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=4\nAluminOS: TEST PASS\n";
     block::classify_ext4_namespace(good).unwrap();
     let original=good.lines().find(|line|line.starts_with("AluminOS: EXT4 namespace ")).unwrap();

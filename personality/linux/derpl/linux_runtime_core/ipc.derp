@@ -1,0 +1,202 @@
+import wire.{ get, put, copy, clear };
+
+// IPC namespace slots are [generation, kind, key, mode, size, refs, removed, uid/gid].
+// Kinds 1, 2, 3 and 4 identify semaphores, SysV queues, shared memory and
+// POSIX queues. A POSIX key is a unique interned name handle.
+fn slot(table: Slice[u64], id: u64) -> Result[usize, i64] {
+    let index = id & 65535;
+    if index == 0 || index > (table.len() / 8) as u64 { return Err(-22); }
+    let p = ((index as usize) - 1) * 8;
+    if table[p + 1] == 0 || table[p] != (id >> 16) { return Err(-43); }
+    return Ok(p);
+}
+fn permission(table: Slice[u64], p: usize, uid: u32, gid: u32, need: u64) -> bool {
+    if uid == 0 { return true; }
+    let ids = table[p + 7];
+    let shift = if uid == ids as u32 { 6u32 } else if gid == (ids >> 32) as u32 { 3u32 } else { 0u32 };
+    return ((table[p + 3] >> shift) & need) == need;
+}
+@export("C")
+pub fn lrc_ipc_get(table: MutSlice[u64], kind: u32, key: u64, size: u64, flags: u32, mode: u32, uid: u32, gid: u32) -> i64 {
+    if kind < 1 || kind > 4 || table.len() % 8 != 0 || table.len() / 8 > 65535 || (kind == 4 && key == 0) { return -22; }
+    let need = if kind == 4 {
+        match flags & 3 { 0 => 4u64, 1 => 2u64, 2 => 6u64, _ => return -22 }
+    } else { ((flags | (flags >> 3) | (flags >> 6)) & 7) as u64 };
+    let create = (flags & (if kind == 4 { 64u32 } else { 512u32 })) != 0;
+    let exclusive = (flags & (if kind == 4 { 128u32 } else { 1024u32 })) != 0;
+    var free_slot = table.len();
+    for i in 0usize..(table.len() / 8) {
+        let p = 8 * i;
+        if table[p + 1] == 0 && free_slot == table.len() { free_slot = p; }
+        if key == 0 || table[p + 1] != kind as u64 || table[p + 2] != key || table[p + 6] != 0 { continue; }
+        if create && exclusive { return -17; }
+        if (kind == 1 || kind == 3) && size > table[p + 4] { return -22; }
+        if !permission(table, p, uid, gid, need) { return -13; }
+        if kind == 4 {
+            if table[p + 5] >= 0x7fffffff { return -24; }
+            table[p + 5] += 1;
+        }
+        return ((table[p] << 16) | ((i + 1) as u64)) as i64;
+    }
+    if key != 0 && !create { return -2; }
+    if (kind == 1 || kind == 3) && size == 0 { return -22; }
+    if free_slot == table.len() { return -28; }
+    let p = free_slot;
+    table[p] = (table[p] % 32767) + 1; table[p + 1] = kind as u64; table[p + 2] = key;
+    table[p + 3] = ((if kind == 4 { mode } else { flags }) & 511) as u64; table[p + 4] = size; table[p + 5] = if kind == 4 { 1u64 } else { 0u64 };
+    table[p + 6] = 0; table[p + 7] = (uid as u64) | ((gid as u64) << 32);
+    return ((table[p] << 16) | ((p / 8 + 1) as u64)) as i64;
+}
+// op 0 queries, 1 attaches, 2 detaches/closes, 3 removes a name, 4 attaches read-only.
+// A positive return from detach or remove means storage can be reclaimed.
+@export("C")
+pub fn lrc_ipc_control(table: MutSlice[u64], id: u64, op: u32, uid: u32, gid: u32, info: MutSlice[u64]) -> i64 {
+    let p = try slot(table, id) else |e| return e;
+    if op == 0 {
+        if !permission(table, p, uid, gid, 4) { return -13; }
+        if info.len() < 7 { return -14; }
+        for i in 0usize..7usize { info[i] = table[p + 1 + i]; }
+        return 0;
+    }
+    if (op == 1 || op == 4) && table[p + 1] == 3 {
+        if !permission(table, p, uid, gid, if op == 1 { 6u64 } else { 4u64 }) { return -13; }
+        if table[p + 6] != 0 { return -43; }
+        if table[p + 5] >= 0x7fffffff { return -24; }
+        table[p + 5] += 1; return 0;
+    }
+    if op == 2 {
+        if table[p + 5] == 0 { return -22; }
+        table[p + 5] -= 1;
+    } else if op == 3 {
+        if uid != 0 && uid != table[p + 7] as u32 { return -1; }
+        if table[p + 6] != 0 { return -43; }
+        table[p + 6] = 1;
+    } else { return -22; }
+    if table[p + 6] != 0 && table[p + 5] == 0 { table[p + 1] = 0; return 1; }
+    return 0;
+}
+// Linux sembuf triples are six bytes. A blocked or invalid batch changes nothing.
+@export("C")
+pub fn lrc_semop(values: MutSlice[u64], ops: Slice[u8], scratch: MutSlice[u64]) -> i64 {
+    if ops.len() == 0 || ops.len() % 6 != 0 { return -22; }
+    if ops.len() / 6 > 500 { return -7; }
+    if scratch.len() < values.len() { return -12; }
+    for i in 0usize..values.len() { scratch[i] = values[i]; }
+    for i in 0usize..(ops.len() / 6) {
+        let p = i * 6;
+        let index = get(ops, p, 2) as usize;
+        if index >= values.len() { return -27; }
+        if (get(ops, p + 4, 2) & ~2048u64) != 0 { return -22; }
+        let delta = (get(ops, p + 2, 2) as i16) as i64;
+        if scratch[index] > 32767 { return -34; }
+        let next = (scratch[index] as i64) + delta;
+        if next < 0 || (delta == 0 && next != 0) { return -11; }
+        if next > 32767 { return -34; }
+        scratch[index] = next as u64;
+    }
+    for i in 0usize..values.len() { values[i] = scratch[i]; }
+    return 0;
+}
+
+// A queue starts with [used bytes, message count, max messages, max payload].
+// Records contain a type/priority and byte count followed by unpadded data.
+@export("C")
+pub fn lrc_queue_init(q: MutSlice[u8], max_messages: u64, max_payload: u64) -> i64 {
+    if max_messages == 0 || max_payload == 0 { return -22; }
+    if q.len() < 48 || max_payload > (q.len() - 48) as u64 { return -12; }
+    put(q, 0, 32, 8); put(q, 8, 0, 8); put(q, 16, max_messages, 8); put(q, 24, max_payload, 8); return 0;
+}
+fn queue_end(q: Slice[u8]) -> Result[usize, i64] {
+    if q.len() < 32 { return Err(-22); }
+    let end = get(q, 0, 8) as usize;
+    if end < 32 || end > q.len() || get(q, 8, 8) > get(q, 16, 8) { return Err(-22); }
+    var i = 32usize;
+    var count = 0u64;
+    while i < end {
+        if end - i < 16 { return Err(-22); }
+        let n = get(q, i + 8, 8) as usize;
+        if n > end - i - 16 || n as u64 > get(q, 24, 8) { return Err(-22); }
+        i += 16 + n; count += 1;
+    }
+    if count != get(q, 8, 8) { return Err(-22); }
+    return Ok(end);
+}
+@export("C")
+pub fn lrc_msgsnd(q: MutSlice[u8], posix: bool, tag: u64, data: Slice[u8]) -> i64 {
+    let end = try queue_end(q) else |e| return e;
+    if (posix && tag >= 32768) || (!posix && (tag == 0 || tag > i64.MAX as u64)) { return -22; }
+    if data.len() as u64 > get(q, 24, 8) { return if posix { -90 } else { -22 }; }
+    let count = get(q, 8, 8);
+    if count == get(q, 16, 8) || q.len() - end < 16 || q.len() - end - 16 < data.len() { return -11; }
+    put(q, end, tag, 8); put(q, end + 8, data.len() as u64, 8); copy(q, end + 16, data);
+    put(q, 0, (end + 16 + data.len()) as u64, 8); put(q, 8, count + 1, 8); return 0;
+}
+@export("C")
+pub fn lrc_msgrcv(q: MutSlice[u8], posix: bool, selector: i64, flags: u32, tag: MutSlice[u64], out: MutSlice[u8]) -> i64 {
+    let end = try queue_end(q) else |e| return e;
+    if tag.len() == 0 { return -14; }
+    if posix && out.len() as u64 < get(q, 24, 8) { return -90; }
+    var i = 32usize;
+    var best = end;
+    var chosen = 0u64;
+    while i < end {
+        let t = get(q, i, 8);
+        if posix {
+            if best == end || t > chosen { best = i; chosen = t; }
+        } else if selector < 0 {
+            if t <= (0u64 -% (selector as u64)) && (best == end || t < chosen) { best = i; chosen = t; }
+        } else if selector == 0 || ((selector as u64 == t) != ((flags & 8192) != 0)) {
+            best = i; chosen = t; break;
+        }
+        i += 16 + (get(q, i + 8, 8) as usize);
+    }
+    if best == end { return if posix { -11 } else { -42 }; }
+    let n = get(q, best + 8, 8) as usize;
+    if out.len() < n && (flags & 4096) == 0 { return -7; }
+    let len = min(n, out.len());
+    copy(out, 0, q[best + 16..best + 16 + len]); tag[0] = chosen;
+    for j in (best + 16 + n)..end { q[j - 16 - n] = q[j]; }
+    let count = get(q, 8, 8);
+    put(q, 0, (end - 16 - n) as u64, 8); put(q, 8, count - 1, 8); return len as i64;
+}
+@export("C")
+pub fn lrc_mq_attr(q: Slice[u8], nonblock: bool, out: MutSlice[u8]) -> i64 {
+    let _ = try queue_end(q) else |e| return e;
+    if !clear(out, 64) { return -14; }
+    if nonblock { put(out, 0, 2048, 8); }
+    put(out, 8, get(q, 16, 8), 8); put(out, 16, get(q, 24, 8), 8); put(out, 24, get(q, 8, 8), 8);
+    return 0;
+}
+
+// A descriptor owns its O_NONBLOCK bit. Queue limits cannot change here.
+@export("C")
+pub fn lrc_mq_setattr(q: Slice[u8], flags: MutSlice[u64], new_flags: u64, old: MutSlice[u8]) -> i64 {
+    if flags.len() == 0 || (new_flags & ~2048u64) != 0 { return -22; }
+    if old.len() != 0 {
+        let rc = lrc_mq_attr(q, (flags[0] & 2048) != 0, old);
+        if rc < 0 { return rc; }
+    }
+    flags[0] = (flags[0] & ~2048u64) | new_flags;
+    return 0;
+}
+// Registration is per queue. The caller consumes a one-shot notification
+// only after enqueue changes the count from zero to one with no waiting reader.
+@export("C")
+pub fn lrc_mq_notify(reg: MutSlice[u64], pid: u32, sig: u32, value: u64, cancel: bool) -> i64 {
+    if reg.len() < 3 { return -12; }
+    if pid == 0 || sig > 64 { return -22; }
+    if cancel {
+        if reg[0] == pid as u64 { reg[0] = 0; }
+        return 0;
+    }
+    if reg[0] != 0 { return -16; }
+    reg[0] = pid as u64; reg[1] = sig as u64; reg[2] = value; return 0;
+}
+@export("C")
+pub fn lrc_mq_wake(reg: MutSlice[u64], previous_count: u64, waiting_reader: bool, delivery: MutSlice[u64]) -> i64 {
+    if reg.len() < 3 { return -22; }
+    if reg[0] == 0 || previous_count != 0 || waiting_reader { return 0; }
+    if delivery.len() < 3 { return -14; }
+    for i in 0usize..3usize { delivery[i] = reg[i]; }
+    reg[0] = 0; return 1;
+}

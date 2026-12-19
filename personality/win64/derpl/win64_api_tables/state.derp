@@ -1,0 +1,64 @@
+import wire.{ WatResult, ok, err };
+
+// One zeroed arena per process. Word zero is the last issued identity.
+// Slot order is stable. A recycled slot always gets a new identity.
+pub const WIDTH: usize = 8;
+pub const OBJECT: u64 = 1;
+pub const APT: u64 = 2;
+pub const TIMER: u64 = 3;
+pub const POWER: u64 = 4;
+pub const NOTICE: u64 = 5;
+pub const DEVSET: u64 = 6;
+pub const PAD: u64 = 7;
+pub const MANAGER: u64 = 8;
+pub const SERVICE: u64 = 9;
+pub const DIALOG: u64 = 10;
+pub const INPUT: u64 = 11;
+pub const TASK: u64 = 12;
+pub const CLIP: u64 = 13;
+pub const REQUEST: u64 = 14;
+pub const CONTROLS: u64 = 16;
+pub const DISABLED: u64 = 17;
+
+pub linear struct Ticket { pos: usize, id: u64 }
+impl Ticket {
+    pub fn cancel(own self) { let Ticket { pos: _, id: _ } = move self; }
+    pub fn publish(own self, arena: MutSlice[u64], tag: u64, key: u64) -> usize {
+        let Ticket { pos, id } = move self;
+        if pos >= arena.len() || arena.len() - pos < WIDTH || arena[0] != id - 1 || arena[pos] != 0 { return 0; }
+        arena[0] = id;
+        for i in 0usize..WIDTH { arena[pos + i] = 0; }
+        arena[pos] = id; arena[pos + 1] = tag; arena[pos + 2] = key;
+        return pos;
+    }
+}
+pub fn reserve(a: MutSlice[u64]) -> Option[Ticket] {
+    if a.len() == 0 || a[0] == u64.MAX { return None; }
+    var i = 1usize;
+    while i + WIDTH <= a.len() {
+        if a[i] == 0 { return Some(Ticket { pos: i, id: a[0] + 1 }); }
+        i += WIDTH;
+    }
+    return None;
+}
+pub fn create(a: MutSlice[u64], tag: u64, key: u64) -> usize {
+    let Some(t) = reserve(a) else { return 0; };
+    return (move t).publish(a, tag, key);
+}
+pub fn lookup(a: MutSlice[u64], tag: u64, key: u64, handle: bool) -> usize {
+    var i = 1usize;
+    while i + WIDTH <= a.len() {
+        if a[i] != 0 && a[i + 1] == tag && (if handle { a[i] } else { a[i + 2] }) == key { return i; }
+        i += WIDTH;
+    }
+    return 0;
+}
+pub fn drop_slot(a: MutSlice[u64], i: usize) {
+    for j in 0usize..WIDTH { a[i + j] = 0; }
+}
+@export("C")
+pub fn wat_retire(a: MutSlice[u64]) -> WatResult {
+    if a.len() == 0 { return err(87); }
+    for i in 1usize..a.len() { a[i] = 0; }
+    return ok(a[0]);
+}

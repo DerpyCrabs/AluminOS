@@ -1,0 +1,79 @@
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.text.{ is_valid_utf8, slice_eq_ascii_ci };
+import wire.{ Address, INVALID, NOMEM };
+import queue.{ Ledger, Queue };
+
+pub linear struct Query { pub id: u64, raw: Vec[u8] }
+impl Query {
+    pub fn dispose(own self) can(Alloc) {
+        let Query { id: _, raw } = move self;
+        (move raw).dispose();
+    }
+    pub fn hostname(self, dst: MutSlice[u8]) -> i64 {
+        let b = self.raw.as_slice();
+        var i = 12usize;
+        while b[i] != 0 {
+            let n = b[i] as usize;
+            if i != 12 && i - 13 < dst.len() { dst[i - 13] = '.'; }
+            for j in 0usize..n {
+                if i - 12 + j < dst.len() { dst[i - 12 + j] = b[i + 1 + j]; }
+            }
+            i += 1 + n;
+        }
+        return (i - 13) as i64;
+    }
+    pub fn finish(self, ips: Slice[u8], peer: Address, inout rx: Queue, inout book: Ledger) -> i64 can(Alloc) {
+        if ips.len() % 4 != 0 { return INVALID; }
+        return answer(self.raw.as_slice(), ips, ips.len() == 0, peer, inout rx, inout book);
+    }
+}
+fn end(b: Slice[u8]) -> usize {
+    if b.len() < 12 || (b[4] == 0 && b[5] == 0) { return 0; }
+    var i = 12usize;
+    while i < b.len() {
+        let n = b[i] as usize;
+        i += 1;
+        if n == 0 { return if i > 13 && b.len() - i >= 4 { i + 4 } else { 0usize }; }
+        if n >= 64 || n > b.len() - i || !is_valid_utf8(b[i..i + n]) { return 0; }
+        i += n;
+    }
+    return 0;
+}
+fn answer(query: Slice[u8], ips: Slice[u8], nx: bool, peer: Address, inout rx: Queue, inout book: Ledger) -> i64 can(Alloc) {
+    let count = min(ips.len() / 4, 8usize);
+    var pkt = Vec::[u8].new();
+    defer (move pkt).dispose();
+    try pkt.reserve(query.len() + 16 * count) else |e| return NOMEM;
+    let _ = pkt.extend_from_slice(query);
+    pkt.at[2] = 0x81;
+    pkt.at[3] = if nx { 0x83u8 } else { 0x80u8 };
+    for i in 6usize..12usize { pkt.at[i] = 0; }
+    pkt.at[7] = count as u8;
+    let rr = [0xc0u8, 12u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 60u8, 0u8, 4u8];
+    for i in 0usize..count {
+        let _ = pkt.extend_from_slice(rr[..]);
+        let _ = pkt.extend_from_slice(ips[i * 4..i * 4 + 4]);
+    }
+    let empty = [0u64; 0];
+    let n = rx.push(pkt.as_slice(), peer, empty[..], true, inout book);
+    return min(n, 0i64);
+}
+pub fn send(data: Slice[u8], peer: Address, inout next: u64, inout pending: LinearVec[Query], inout rx: Queue, inout book: Ledger) -> i64 can(Alloc) {
+    let n = end(data);
+    if n == 0 { return data.len() as i64; }
+    let a = data[n - 4] == 0 && data[n - 3] == 1;
+    let local = n == 27 && data[12] == 9 && slice_eq_ascii_ci(data[13..22], "localhost");
+    if local || !a {
+        let ip = [127u8, 0u8, 0u8, 1u8];
+        let size = if a { 4usize } else { 0usize };
+        let status = answer(data[..n], ip[..size], false, peer, inout rx, inout book);
+        if status < 0 { return status; }
+    } else {
+        if next > i64.MAX as u64 { return -75; }
+        var raw = Vec::[u8].new();
+        try raw.extend_from_slice(data[..n]) else |e| { (move raw).dispose(); return NOMEM; };
+        try pending.push_or_dispose(Query { id: next, raw: move raw }) else |e| return NOMEM;
+        next += 1;
+    }
+    return data.len() as i64;
+}

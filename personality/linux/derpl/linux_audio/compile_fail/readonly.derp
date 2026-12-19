@@ -1,0 +1,4 @@
+import mixer.{ laud_mix_frames };
+
+// DL2002
+fn readonly(out: Slice[i16]) -> u32 { return laud_mix_frames(out, 1); }

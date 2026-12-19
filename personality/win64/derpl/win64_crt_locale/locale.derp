@@ -1,0 +1,229 @@
+import buffer.{ Writer, Reply, ok, fail, digit, unit, length, space, store };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci };
+import codec.{ transcode, page };
+import parse.{ parse };
+
+fn text(kind: u32) -> Option[Slice[u8]] {
+    if kind == 1 { return Some("0409"); }
+    if kind == 2 { return Some("English (United States)"); }
+    if kind == 3 { return Some("ENU"); }
+    if kind == 4 { return Some("English"); }
+    if kind == 0xe { return Some("."); }
+    if kind == 0xf { return Some(","); }
+    if kind == 0x14 { return Some("$"); }
+    if kind == 0x1d { return Some("/"); }
+    if kind == 0x1e { return Some(":"); }
+    if kind == 0x1f { return Some("M/d/yyyy"); }
+    if kind == 0x20 { return Some("dddd, MMMM d, yyyy"); }
+    if kind == 0x28 { return Some("AM"); }
+    if kind == 0x29 { return Some("PM"); }
+    if kind == 0x5c { return Some("en-US"); }
+    if kind == 0x59 { return Some("0"); }
+    if kind == 0xb { return Some("437"); }
+    if kind == 0x1004 { return Some("1252"); }
+    if kind == 9 { return Some("0409"); }
+    if kind == 0x10 || kind == 0x18 { return Some("3;0"); }
+    if kind == 0x11 || kind == 0x19 { return Some("2"); }
+    if kind == 0x12 || kind == 0x1010 { return Some("1"); }
+    if kind == 0x15 { return Some("USD"); }
+    if kind == 0x16 { return Some("."); }
+    if kind == 0x17 { return Some(","); }
+    if kind == 0x1b || kind == 0x1c || kind == 0x23 || kind == 0x55 || kind == 0x57 || kind == 0x100d { return Some("0"); }
+    if kind == 0x50 { return Some(""); }
+    if kind == 0x51 { return Some("-"); }
+    if kind == 0x58 { return Some("3"); }
+    if kind == 0x1003 { return Some("h:mm:ss tt"); }
+    if kind == 0x100c { return Some("6"); }
+    if kind == 0x2a { return Some("Monday"); }
+    if kind == 0x2b { return Some("Tuesday"); }
+    if kind == 0x2c { return Some("Wednesday"); }
+    if kind == 0x2d { return Some("Thursday"); }
+    if kind == 0x2e { return Some("Friday"); }
+    if kind == 0x2f { return Some("Saturday"); }
+    if kind == 0x30 { return Some("Sunday"); }
+    if kind == 0x31 { return Some("Mon"); }
+    if kind == 0x32 { return Some("Tue"); }
+    if kind == 0x33 { return Some("Wed"); }
+    if kind == 0x34 { return Some("Thu"); }
+    if kind == 0x35 { return Some("Fri"); }
+    if kind == 0x36 { return Some("Sat"); }
+    if kind == 0x37 { return Some("Sun"); }
+    if kind == 0x38 { return Some("January"); }
+    if kind == 0x39 { return Some("February"); }
+    if kind == 0x3a { return Some("March"); }
+    if kind == 0x3b { return Some("April"); }
+    if kind == 0x3c { return Some("May"); }
+    if kind == 0x3d { return Some("June"); }
+    if kind == 0x3e { return Some("July"); }
+    if kind == 0x3f { return Some("August"); }
+    if kind == 0x40 { return Some("September"); }
+    if kind == 0x41 { return Some("October"); }
+    if kind == 0x42 { return Some("November"); }
+    if kind == 0x43 { return Some("December"); }
+    if kind == 0x44 { return Some("Jan"); }
+    if kind == 0x45 { return Some("Feb"); }
+    if kind == 0x46 { return Some("Mar"); }
+    if kind == 0x47 { return Some("Apr"); }
+    if kind == 0x48 { return Some("May"); }
+    if kind == 0x49 { return Some("Jun"); }
+    if kind == 0x4a { return Some("Jul"); }
+    if kind == 0x4b { return Some("Aug"); }
+    if kind == 0x4c { return Some("Sep"); }
+    if kind == 0x4d { return Some("Oct"); }
+    if kind == 0x4e { return Some("Nov"); }
+    if kind == 0x4f { return Some("Dec"); }
+    if kind == 0x5a { return Some("US"); }
+    return None;
+}
+fn write(s: Slice[u8], wide: bool, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    var w = Writer.new(); transcode(inout w, s, false, wide); w.scalar(0, wide);
+    return (move w).finish(dst, wide);
+}
+fn info(kind: u32, wide: bool, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let code = kind & 65535; let numeric = (kind & 0x20000000) != 0;
+    if !wide && numeric {
+        if dst.len() == 0 { return ok(4); }
+        if dst.len() < 4 { return fail(122); }
+    }
+    let s = text(code) ?? return fail(1004);
+    if !numeric { return write(s, wide, dst); }
+    let n = parse(1, if code == 1 || code == 9 { 16u32 } else { 10u32 }, s);
+    if s.len() == 0 || (n.extra as usize) != s.len() { return fail(1004); }
+    if dst.len() != 0 {
+        if dst.len() < 4 { return fail(122); }
+        store(dst, 0, n.value, 4);
+    }
+    return ok(if wide { 2usize } else { 4usize });
+}
+fn number(s: Slice[u8], currency: bool, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let n = length(s, true); let c = unit(s, 0, true);
+    let begin = if c == 43 || c == 45 { 1usize } else { 0usize };
+    var end = n;
+    for i in begin..n {
+        let v = unit(s, i, true);
+        if v == 46 && end == n { end = i; }
+        else if digit(v) >= 10 { return fail(87); }
+    }
+    let fraction = min(n, end + 1);
+    if begin == end && fraction == n { return fail(87); }
+    var w = Writer.new();
+    if begin == 1 { w.word(c); }
+    if currency { w.word(36); }
+    if end == begin { w.word(48); }
+    for i in begin..end {
+        if i != begin && (end - i) % 3 == 0 { w.word(44); }
+        w.word(unit(s, i, true));
+    }
+    w.word(46);
+    for i in fraction..n { w.word(unit(s, i, true)); }
+    if n - fraction < 2 { for j in (n - fraction)..2usize { w.word(48); } }
+    w.word(0);
+    return (move w).finish(dst, true);
+}
+fn geo(id: u32, kind: u32, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    if kind == 1 {
+        var w = Writer.new();
+        if id > 0x7fffffff { w.add(45); w.number(4294967296u64 - (id as u64), 10, false, 0); }
+        else { w.number(id as u64, 10, false, 0); }
+        let result = if w.failed { fail(8) } else { write(w.data.as_slice(), true, dst) };
+        (move w).dispose(); return result;
+    }
+    if kind == 5 { return write("USA", true, dst); }
+    if kind == 6 { return write("en-US", true, dst); }
+    if kind == 8 { return write("United States", true, dst); }
+    if kind == 9 { return write("United States of America", true, dst); }
+    return write("US", true, dst);
+}
+fn mask(b: u8, kind: u32) -> u64 {
+    let up = b >= 65 && b <= 90; let low = b >= 97 && b <= 122;
+    let num = digit(b as u32) < 10; let ws = space(b as u32);
+    if kind == 2 {
+        if up || low { return 1; } if num { return 2; } if ws { return 7; } return 0;
+    }
+    if kind != 1 { return 0; }
+    var v = 0u64;
+    if up { v += 257; } if low { v += 258; } if num { v += 4; } if ws { v += 8; }
+    if b > 32 && b < 127 && !up && !low && !num { v += 16; }
+    if b < 32 || b == 127 { v += 32; }
+    if b == 32 || b == 9 { v += 64; }
+    if digit(b as u32) < 16 { v += 128; }
+    return v;
+}
+fn types(s: Slice[u8], kind: u32, dst: MutSlice[u8]) -> Reply {
+    if kind != 1 && kind != 2 && kind != 4 { return fail(87); }
+    if dst.len() / 2 < s.len() { return fail(122); }
+    for i in 0usize..s.len() { store(dst, 2 * i, mask(s[i], kind), 2); }
+    return ok(1);
+}
+fn display(dev: u32, index: u32, dst: MutSlice[u8]) -> Reply {
+    if index != 0 || dst.len() < 424 { return ok(0); }
+    if dst[3] == 0 && dst[2] == 0 && unit(dst[..], 0, true) < 424 { return ok(0); }
+    let name = if dev == 0 { "\\\\.\\DISPLAY1" } else { "\\\\.\\DISPLAY1\\Monitor0" };
+    let desc = if dev == 0 { "Intel(R) Arc(TM) Graphics" } else { "Generic PnP Monitor" };
+    for i in 4usize..424usize { dst[i] = 0; }
+    for i in 0usize..name.len() { dst[4 + i] = name[i]; }
+    for i in 0usize..desc.len() { dst[36 + i] = desc[i]; }
+    dst[164] = 5; return ok(1);
+}
+// User object names arrive as UTF-8 after handle resolution. Extra gives bytes needed.
+fn object(index: u32, flags: u32, s: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    let station = (flags & 1) != 0; let wide = (flags & 2) != 0;
+    var w = Writer.new();
+    if index == 1 {
+        w.fill(0, 8); w.add(if station { 1u8 } else { 0u8 }); w.fill(0, 3);
+    } else if index == 2 || index == 3 {
+        let name = if index == 2 { s } else if station { "WindowStation" } else { "Desktop" };
+        transcode(inout w, name, false, wide); w.scalar(0, wide);
+    } else { (move w).dispose(); return fail(87); }
+    let n = w.data.len();
+    var r = if dst.len() < n { fail(122) } else { w.publish(dst, false) };
+    if w.failed { r = fail(8); }
+    if r.error == 0 { r.value = 1; }
+    r.extra = n as u32; (move w).dispose(); return r;
+}
+pub fn locale(op: u32, kind: u32, arg: u32, s: Slice[u8], dst: MutSlice[u8]) -> Reply can(Alloc) {
+    if op <= 1 { return info(kind, op == 1, dst); }
+    if op == 2 { return types(s, kind, dst); }
+    if op == 3 || op == 4 { return number(s, op == 4, dst); }
+    if op == 5 { return geo(arg, kind, dst); }
+    if op == 6 { return ok(244); }
+    if op == 7 {
+        if kind != 0x409 && kind != 0x400 && kind != 0x800 { return fail(87); }
+        return write("en-US", true, dst);
+    }
+    if op == 8 || op == 9 {
+        if arg == 0 && !slice_eq_ascii_ci(s, "en-US") && !slice_eq_ascii_ci(s, "en") { return fail(87); }
+        if op == 8 { return ok(0x409); }
+        return write("en-US", true, dst);
+    }
+    if op == 10 { return display(arg, kind, dst); }
+    if op == 11 { return object(kind, arg, s, dst); }
+    if op == 12 { if dst.len() >= 4 { store(dst, 0, 2, 4); } return ok(1); }
+    if op == 13 {
+        if dst.len() != 0 {
+            if dst.len() < 20 { return fail(122); }
+            for i in 0usize..20usize { dst[i] = 0; }
+            dst[0] = if arg != 0 || kind == 65001 { 4u8 } else { 1u8 }; dst[4] = 63;
+        }
+        return ok(1);
+    }
+    if op == 14 { return ok(page(kind) as usize); }
+    if op == 15 { return ok(65001); }
+    if op == 16 { return ok(437); }
+    if op == 17 { return ok(0x409); }
+    if op == 18 { return write("C", false, dst); }
+    if op == 19 { return write("Unknown error", false, dst); }
+    // WinLconv has ten byte pointers, eight signed bytes and eight wide pointers.
+    // The host supplies the guest address of an adjacent string pool.
+    if op == 20 {
+        if s.len() < 8 || dst.len() < 158 { return fail(122); }
+        var base = 0u64;
+        for i in 0usize..8usize { base = base | ((s[i] as u64) << (8 * i)); }
+        if base > u64.MAX - 158 { return fail(87); }
+        for i in 0usize..10usize { store(dst, 8 * i, base + (if i == 0 { 152u64 } else { 153u64 }), 8); }
+        for i in 80usize..88usize { dst[i] = 127; }
+        for i in 0usize..8usize { store(dst, 88 + i * 8, base + (if i == 0 { 154u64 } else { 156u64 }), 8); }
+        store(dst, 152, 46, 2); store(dst, 154, 46, 4); return ok(158);
+    }
+    return fail(87);
+}

@@ -1,0 +1,3 @@
+import state.{ RetirementFence };
+// DL2001
+fn forge() -> RetirementFence { return RetirementFence { key: 1 }; }

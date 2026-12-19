@@ -48,8 +48,10 @@ KERNEL_SOURCE_ROOTS = (
     'personality',
     'ui',
     'toolchains/mesa',
-    'toolchains/cxx/current',
-    'toolchains/sdl',
+    'toolchains/cxx',
+    'toolchains/ext4/filesystem_program.c',
+    'toolchains/ext4/sqlite',
+    'resources',
     'apps',
     'board',
     'Cargo.toml',
@@ -122,20 +124,12 @@ def build():
     cache=system_path()/'stages'
     cxx=ROOT/'toolchains/cxx'
     sdk=ROOT/'target/current-sdk'
-    sdk_sources=[cxx/name for name in (
-        'artifacts.lock','native-artifacts.lock','native.sh','native-prepare.py',
-        'runtime.sh','runtime-prepare.py','current/bootstrap_sdk.py',
-        'current/sdk_dependencies.py','current/host-sources.lock',
-        'current/dependencies.lock','current/target.py')]
-    # Recipes outside current/ also contain SDK patches and compiler drivers.
-    sdk_sources += [p for p in cxx.iterdir()
-                    if p.name not in ('current','__pycache__') and p not in sdk_sources]
-    sdk_sources += [ROOT/'personality/libc/include', ROOT/'personality/libc/sysdeps',
-                    ROOT/'personality/libc/patches']
+    sdk_sources=[cxx, ROOT/'personality/libc/include', ROOT/'personality/libc/sysdeps',
+                 ROOT/'personality/libc/patches', ROOT/'toolchains/mesa/sources.json', ROOT/'toolchains/ext4/sqlite']
     sdk_command=['python3','toolchains/cxx/current/bootstrap_sdk.py']
     def sdk_artifacts(_):
         # The stream stage owns libc.a. Updating it must not invalidate the
-        # independent LLVM/ICU/dependency bootstrap on the next build.
+        # independent LLVM/dependency bootstrap on the next build.
         public=[p for p in (sdk/'sysroots').rglob('*') if p.is_file() and p.name!='libc.a']
         return [sdk/'bootstrap-runtime.complete',sdk/'host',sdk/'host-browser',sdk/'link-driver',*public]
     stage(cache/'sdk.json', sdk_sources,
@@ -144,32 +138,19 @@ def build():
     sys.path.insert(0,str(cxx/'current'))
     from mlibc_bulk_read import ensure_sdk
     ensure_sdk(sdk)
-    application_command=['python3','toolchains/cxx/current/rebuild-engine.py','--desktop']
-    def applications():
-        output=run(application_command)
-        return next(line for line in reversed(output.splitlines()) if '/manifest.json@' in line)
-    selector=stage(cache/'applications.json',
-        [cxx,ROOT/'toolchains/sdl',ROOT/'toolchains/git',ROOT/'toolchains/ext4/filesystem_program.c',ROOT/'toolchains/vkquake',ROOT/'apps/camera',ROOT/'personality/sdl/camera-v1.h',
-         *sorted((ROOT/'personality/sdl').glob('SDL_aluminos*')),ROOT/'personality/sdl/window-v1.h',
-         ROOT/'personality/libc/patches/sdl-aluminos.patch',
-         ROOT/'personality/libc/bridge',ROOT/'personality/libc/runtime/bridge',
-         ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
-         ROOT/'personality/libc/browser/include',
-         ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
-        applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
-        dependency=dict(command=application_command, arch=config['arch'],
-            sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest(),
-            streams=hashlib.sha256((sdk/'build/mlibc-stream.json').read_bytes()).hexdigest()),
-        # Freezing admits the built closure for the kernel; it does not produce
-        # C++ archives. Its own stage tracks these consumer-only recipes.
-        ignored_sources=[cxx/'current/freeze.py',cxx/'current/test_freeze.py'])
-    environment=dict(os.environ)
-    # Private component interfaces; users select the machine, not its parts.
-    environment.update(ALUMINOS_CURRENT_ENGINE=selector)
+    command=['python3','toolchains/cxx/current/desktop_runtime.py']
+    stage(cache/'desktop-runtime.json',
+          [cxx, ROOT/'apps/camera', ROOT/'toolchains/ext4/filesystem_program.c',
+           ROOT/'personality/libc/runtime/bridge', ROOT/'personality/libc/sysdeps'],
+          lambda: run(command) and 'ready',
+          lambda _: [sdk/'build'/(config['arch']+'-desktop')/name
+                     for name in ('libc.a','allocator-bridge.o','libdesktop.a')],
+          dependency=dict(arch=config['arch'],sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest(),
+                          streams=hashlib.sha256((sdk/'build/mlibc-stream.json').read_bytes()).hexdigest()))
     source_digest = kernel_source_digest(ROOT, system_path()/'source-digests.json')
-    output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine',MACHINE],environment)
+    output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine',MACHINE])
     fat=Path(next(line.removeprefix('FAT directory: ') for line in reversed(output.splitlines()) if line.startswith('FAT directory: ')))
-    receipt=dict(fat=str(fat),files=digest_tree(fat),engine=selector,hardware=config,source_digest=source_digest)
+    receipt=dict(fat=str(fat),files=digest_tree(fat),hardware=config,source_digest=source_digest)
     write_json(system_path()/'build.json',receipt)
     publish_build(fat,receipt)
 
@@ -225,7 +206,7 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
         raise ValueError('unknown runtime diagnostic for application')
     if diagnostic in NVIDIA_DIAGNOSTICS and (gpu or config["graphics"]) != "nvidia":
         raise ValueError(f"{diagnostic} requires the NVIDIA passthrough device")
-    if diagnostic in ("display", "gpu", "audio", "browser-audio", "audio-controls", "desktop-media", "speedometer", "deadline-trace") and (gpu or config["graphics"]) != "virtio":
+    if diagnostic in ("display", "gpu", "audio") and (gpu or config["graphics"]) != "virtio":
         raise ValueError(f"{diagnostic} requires the virtual device configuration")
     if diagnostic == 'ext4-namespace' and 'ALUMINOS_NAMESPACE_STEP' not in os.environ:
         import tempfile
@@ -271,7 +252,7 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
     if usb_ethernet and (config["graphics"] != "nvidia" or application != "browser"):
         raise ValueError("physical USB Ethernet requires the passthrough browser runner")
     import intel_gpu_fixture
-    if intel_gpu_fixture.enabled() and (config['arch']!='x86_64' or application not in ('browser','vkquake','intel-offscreen')):
+    if intel_gpu_fixture.enabled() and (config['arch']!='x86_64' or application not in ('browser','intel-offscreen')):
         raise ValueError('Intel physical qualification requires an x86_64 runner')
     if application=='intel-offscreen' and not intel_gpu_fixture.enabled():
         raise ValueError('Intel offscreen requires an admitted Intel GPU')
@@ -339,32 +320,15 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
         command.insert(5, 'ALUMINOS_VFIO_LPSS_I2C=1')
     if os.environ.get('ALUMINOS_QEMU_PINNING'): command += ['--pinning', os.environ['ALUMINOS_QEMU_PINNING']]
     if os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1': command.append('--ext4-read-diagnostic')
-    if application == 'vkquake':
-        command += ['--game-assets', str(ROOT/'target/vkquake-port/id1'),
-                    '--game-vsync', os.environ.get('ALUMINOS_VKQUAKE_VSYNC', '1'),
-                    '--game-gpu-timing', os.environ.get('ALUMINOS_VKQUAKE_GPU_TIMING', '0')]
-        if os.environ.get('ALUMINOS_VKQUAKE_OBSERVE', '0') == '1': command.append('--game-observe')
-    elif application=='intel-offscreen':
+    if application=='intel-offscreen':
         command.append('--intel-offscreen')
         if os.environ.get('ALUMINOS_VFIO_CYCLES'):command += ['--cycles',os.environ['ALUMINOS_VFIO_CYCLES']]
     else:
         command.append('--browser')
-        for suffix, option in [('PROFILE','--browser-profile'), ('VIDEO','--browser-video'),
-                              ('SCROLL','--browser-scroll'), ('ANIMATION','--browser-animation'),
-                              ('WINDOWS','--browser-windows')]:
-            value = os.environ.get('ALUMINOS_VFIO_BROWSER_'+suffix, '0')
-            if value not in ('0', '1'): raise ValueError('invalid browser '+suffix.lower())
-            if value == '1': command.append(option)
         observation = os.environ.get('ALUMINOS_VFIO_BROWSER_OBSERVE', '0')
-        if observation not in ('0', '1', 'audio', 'interactive'): raise ValueError('invalid browser observation')
-        if observation != '0':
-            command.append('--browser-observe')
-            if observation != '1': command.append(observation)
-        for variable, option in [('ALUMINOS_VFIO_OBSERVATION_VIDEO','--observation-video'),
-                                 ('ALUMINOS_VFIO_CYCLES','--cycles'),
-                                 ('ALUMINOS_VFIO_VIDEO_STABILITY','--video-stability'),
-                                 ('ALUMINOS_VFIO_DRAG_SECONDS','--drag-seconds')]:
-            if os.environ.get(variable): command += [option, os.environ[variable]]
+        if observation not in ('0', '1', 'interactive'): raise ValueError('invalid desktop observation')
+        if observation != '0': command.append('--browser-observe')
+        if os.environ.get('ALUMINOS_VFIO_CYCLES'):command += ['--cycles',os.environ['ALUMINOS_VFIO_CYCLES']]
     subprocess.run(command, cwd=ROOT, check=True)
 
 
@@ -373,7 +337,7 @@ if __name__=='__main__':
     parser.add_argument('action', choices=('build', 'publish', 'run', 'check-fresh'))
     parser.add_argument('directory', nargs='?', type=Path)
     parser.add_argument('--machine', required=True)
-    parser.add_argument('--application', default='browser', choices=('browser', 'vkquake','intel-offscreen','boot-console','boot-network','boot-reboot','boot-recovery','boot-watchdog'))
+    parser.add_argument('--application', default='browser', choices=('browser', 'intel-offscreen','boot-console','boot-network','boot-reboot','boot-recovery','boot-watchdog'))
     parser.add_argument('--gpu', choices=('virtio','nvidia','intel'))
     usb = parser.add_mutually_exclusive_group()
     parser.add_argument('--journal-peer')

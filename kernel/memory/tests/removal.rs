@@ -1,4 +1,7 @@
 //! Real x86 encoder and production permanent store. No privileged instructions.
+mod derpl_bridge {
+    include!(concat!(env!("OUT_DIR"), "/boot_tables_bridge.rs"));
+}
 #[path = "../../src/boot_memory.rs"]
 mod boot_memory;
 #[path = "../../src/boot_store.rs"]

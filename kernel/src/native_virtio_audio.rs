@@ -3,18 +3,18 @@
 use alloc::boxed::Box;
 use core::{cell::RefCell, sync::atomic::{AtomicPtr, Ordering}};
 use aluminos_acpi::host::Host;
-use aluminos_audio::{Playback, QueuedPlayback, mixer::{playback_bus, PeriodReceipt, PlaybackBus}};
+use aluminos_audio::{Error, Playback, QueuedPlayback};
+use crate::derpl_bridge::audio_mixer::{self, BUSY, DEVICE, INVALID, OK};
 use crate::{acpi_host::BootstrapHost, native_hda::Clock, virtio_device::Backend};
 
-const OK:u32=0; const BUSY:u32=1; const DEVICE:u32=2; const INVALID:u32=3;
+const BUS: usize = 2;
 const FRAMES: usize = 480;
 const CHANNELS: usize = 8;
 pub(crate) type Device = (Driver, alloc::sync::Arc<crate::acpi_host::RuntimeDevice>);
 pub(crate) type Driver = aluminos_virtio::sound::Driver<Backend>;
 struct Output {
     driver: Driver,
-    streams: PlaybackBus<'static, CHANNELS, 2048, FRAMES>,
-    pending: Option<PeriodReceipt<CHANNELS>>,
+    pending: Option<u64>,
     submitted: u64,
     completed: u64,
     nonzero: u64,
@@ -24,9 +24,10 @@ struct Output {
 struct NativeAudio { host: &'static BootstrapHost, output: RefCell<Output> }
 static AUDIO: AtomicPtr<NativeAudio> = AtomicPtr::new(core::ptr::null_mut());
 pub(crate) fn install(host: &'static BootstrapHost, (driver, runtime): Device) {
+    assert_eq!(audio_mixer::configure(BUS, CHANNELS, 2048, FRAMES), OK);
     runtime.transfer(crate::audio_session::worker_home().expect("audio worker home")).expect("audio MMIO handoff");
     let audio = Box::leak(Box::new(NativeAudio { host, output: RefCell::new(Output {
-        driver, streams: playback_bus(), pending: None, submitted: 0, completed: 0,
+        driver, pending: None, submitted: 0, completed: 0,
         nonzero: 0, running: false, failed: false,
     }) }));
     assert!(AUDIO.compare_exchange(core::ptr::null_mut(), audio, Ordering::Release, Ordering::Relaxed).is_ok());
@@ -43,36 +44,41 @@ fn access<R>(f: impl FnOnce(&mut Output, u64, &BootstrapHost) -> R) -> Option<R>
     })
 }
 impl Output {
-    fn service(&mut self) -> Result<(), aluminos_audio::Error> {
-        if self.failed { return Err(aluminos_audio::Error::Device); }
+    fn service(&mut self) -> Result<(), Error> {
+        if self.failed { return Err(Error::Device); }
         if !self.running { return Ok(()); }
-        if self.pending.is_some() {
+        if let Some(receipt) = self.pending {
             let Some(done) = self.driver.poll_period()? else { return Ok(()) };
-            if usize::from(done.frames) != FRAMES { return Err(aluminos_audio::Error::Device); }
+            if usize::from(done.frames) != FRAMES { return Err(Error::Device); }
+            if audio_mixer::complete_period(BUS, receipt) != OK { return Err(Error::Device); }
+            self.pending = None;
             self.completed += u64::from(done.frames);
-            self.streams.complete(self.pending.take().unwrap());
         }
-        match self.streams.pump(crate::audio_session::OUTPUT_VOLUME.percent(), &mut self.driver) {
-            Ok(Some(receipt)) => {
+        match crate::audio_session::pump::<FRAMES, _>(BUS, Error::Busy, Error::Device, |pcm| {
+            self.driver.try_write_period(pcm)
+        }) {
+            Ok(Some(stage)) => {
                 self.submitted += FRAMES as u64;
-                self.nonzero += receipt.nonzero_samples() as u64;
-                self.pending = Some(receipt);
+                self.nonzero += stage.nonzero_samples as u64;
+                self.pending = Some(stage.receipt);
             }
-            Ok(None) | Err(aluminos_audio::Error::Busy) => {}
+            Ok(None) | Err(Error::Busy) => {}
             Err(error) => return Err(error),
         }
         Ok(())
     }
 
     fn stop_if_idle(&mut self, thread: u64) -> u32 {
-        if self.streams.playing() || !self.running { return if self.failed { DEVICE } else { OK }; }
+        if audio_mixer::playing(BUS) || !self.running { return if self.failed { DEVICE } else { OK }; }
         if self.pending.is_some() {
             crate::browser_guest::latency_record(format_args!("AUDIO-CONSUMER discard worker={thread} pending=1 frames={}", self.submitted));
         }
         match self.driver.discard(100_000_000) {
             Ok(done) => {
                 if let Some(done) = done { self.completed += u64::from(done.frames); }
-                self.pending = None;
+                if let Some(receipt) = self.pending.take() {
+                    if audio_mixer::discard_period(BUS, receipt) != OK { self.failed = true; }
+                }
                 self.running = false;
                 crate::browser_guest::latency_record(format_args!("AUDIO-CONSUMER end frames={} completed={} nonzero={}", self.submitted, self.completed, self.nonzero));
             }
@@ -95,29 +101,29 @@ pub extern "C" fn aluminos_virtio_audio_v1_home() -> i32 {
 pub extern "C" fn aluminos_virtio_audio_v1_open() -> u64 {
     access(|out, thread, _| {
         if out.failed { return 0; }
-        if out.streams.idle() {
+        if audio_mixer::bus_stats(BUS).idle {
             out.submitted = 0;
             out.completed = 0;
             out.nonzero = 0;
         }
-        out.streams.open(thread).unwrap_or(0)
+        audio_mixer::open_channel(BUS, thread)
     }).unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_virtio_audio_v1_set_level(token: u64, gain: u8, muted: bool) -> u32 {
     if gain > 100 { return INVALID; }
-    access(|out, thread, _| out.streams.set_level(thread, token, gain, muted).map_or(DEVICE, |_| OK)).unwrap_or(DEVICE)
+    access(|_, thread, _| audio_mixer::set_channel_level(BUS, thread, token, gain, muted)).unwrap_or(DEVICE)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_virtio_audio_v1_begin(token: u64) -> u32 {
     access(|out, thread, _| {
-        if out.failed || out.streams.clock(thread, token).is_err() { return DEVICE; }
+        if out.failed || audio_mixer::clock(BUS, thread, token).status != OK { return DEVICE; }
         if !out.running {
             if out.driver.begin().is_err() { out.failed = true; return DEVICE; }
             out.running = true;
             crate::browser_guest::latency_record(format_args!("AUDIO-CONSUMER begin worker={thread} rate=48000 channels=2"));
         }
-        out.streams.begin(thread, token).map_or(DEVICE, |_| OK)
+        audio_mixer::begin(BUS, thread, token)
     }).unwrap_or(DEVICE)
 }
 /// # Safety
@@ -126,58 +132,45 @@ pub extern "C" fn aluminos_virtio_audio_v1_begin(token: u64) -> u32 {
 pub unsafe extern "C" fn aluminos_virtio_audio_v1_submit(token: u64, samples: *const i16, count: usize) -> u32 {
     if samples.is_null() || !samples.is_aligned() || count != FRAMES * 2 { return INVALID; }
     access(|out, thread, _| {
-        if out.failed || !out.streams.clock(thread, token).is_ok_and(|clock| clock.0) { return DEVICE; }
+        if out.failed || !audio_mixer::clock(BUS, thread, token).playing { return DEVICE; }
         // SAFETY: fixed-size native callback period authenticated above.
         let period = unsafe { &*samples.cast::<[[i16; 2]; FRAMES]>() };
-        match out.streams.write(thread, token, period) {
-            Ok(()) => OK, Err(aluminos_audio::Error::Busy) => BUSY, Err(_) => DEVICE,
-        }
+        audio_mixer::write_period(BUS, thread, token, period)
     }).unwrap_or(DEVICE)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_virtio_audio_v1_clock(token: u64) -> Clock {
     access(|out, thread, host| {
-        out.streams.clock(thread, token).ok()?;
+        if audio_mixer::clock(BUS, thread, token).status != OK { return None; }
         if out.service().is_err() { out.failed = true; return None; }
-        let (playing, played_frames, next_frame, writable) = out.streams.clock(thread, token).ok()?;
-        Some(Clock { observed_ns:host.now_ns(), played_frames, next_frame, period_frames:FRAMES as u32,
-            buffer_frames:5 * FRAMES as u32, writable:u32::from(writable), status:if playing { OK } else { BUSY } })
+        let clock = audio_mixer::clock(BUS, thread, token);
+        if clock.status != OK { return None; }
+        Some(Clock {
+            observed_ns: host.now_ns(), played_frames: clock.completed, next_frame: clock.submitted,
+            period_frames: FRAMES as u32, buffer_frames: 5 * FRAMES as u32,
+            writable: u32::from(clock.writable), status: if clock.playing { OK } else { BUSY },
+        })
     }).flatten().unwrap_or(Clock { status:DEVICE, ..Default::default() })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_virtio_audio_v1_end(token:u64) -> u32 {
     access(|out, thread, _| {
-        if out.streams.end(thread, token).is_err() { return DEVICE; }
+        if audio_mixer::end(BUS, thread, token) != OK { return DEVICE; }
         out.stop_if_idle(thread)
     }).unwrap_or(DEVICE)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_virtio_audio_v1_close(token:u64) -> u32 {
     access(|out, thread, _| {
-        let Ok((_, _, frames, _)) = out.streams.clock(thread,token) else { return DEVICE };
-        if out.streams.close(thread, token).is_err() { return DEVICE; }
+        let clock = audio_mixer::clock(BUS, thread, token);
+        if clock.status != OK { return DEVICE; }
+        if audio_mixer::close_channel(BUS, thread, token) != OK { return DEVICE; }
         let result = out.stop_if_idle(thread);
-        assert!(out.streams.clock(thread, token).is_err() && out.streams.next_token() > token);
-        if frames > 0 {
+        assert!(audio_mixer::clock(BUS, thread, token).status != OK && audio_mixer::bus_stats(BUS).next_token > token);
+        if clock.submitted > 0 {
             crate::browser_guest::latency_record(format_args!("AUDIO-CONSUMER close worker={thread} frames={} completed={}", out.submitted, out.completed));
         }
         crate::browser_guest::latency_record(format_args!("AUDIO-CONSUMER retired stale=denied tokens=nonreused"));
         result
     }).unwrap_or(DEVICE)
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn aluminos_audio_controls_requested()->u32 {
-    u32::from(crate::browser_diagnostics::BrowserProfile::AudioControls.selected())
-}
-
-/// Diagnostic-only public PlaybackStream control, dispatched by the engine task
-/// after releasing every State/native-service borrow and interrupt mask.
-pub(crate) fn diagnostic_control(action:u32)->Result<(),u32> {
-    if !crate::browser_guest::audio_thread_identity().is_some_and(|(_,engine)|engine) {return Err(2);}
-    unsafe extern "C" {fn aluminos_audio_diagnostic_control(action:u32)->u32;}
-    // SAFETY: authenticated engine task; diagnostic object has an owned RefPtr
-    // and accepts only scalar operations. It enqueues the public async control;
-    // no device wait, foreign closure, service borrow or mask spans this call.
-    let status=unsafe {aluminos_audio_diagnostic_control(action)};
-    if status==0 {Ok(())} else {Err(status)}
 }

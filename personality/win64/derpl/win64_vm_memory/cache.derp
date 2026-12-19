@@ -1,0 +1,364 @@
+import metadata.{ Directory, FileStat };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.core.storage.{ replace };
+import abi.{ Host, Reply, ok, fail, pair, INVALID, BUSY, OOM, OVERLAY, READ_FILE };
+
+const LIMIT: u64 = 50331648;
+const TARGET: u64 = 33554432;
+const MAX_FILE: u64 = 8388608;
+const RUN: u64 = 1048576;
+
+linear struct Extent { start: u64, data: Vec[u8] }
+impl Extent {
+    pub fn dispose(own self) can(Alloc) {
+        let Extent { start: _, data } = move self;
+        (move data).dispose();
+    }
+    fn end(self) -> u64 { return self.start + (self.data.len() as u64); }
+}
+linear struct Dirty {
+    runs: LinearVec[Extent], bytes: u64, eof: u64, cut: u64, active: bool, truncated: bool,
+}
+impl Dirty {
+    fn new() -> Dirty {
+        return Dirty { runs: LinearVec::[Extent].new(), bytes: 0, eof: 0, cut: u64.MAX, active: false, truncated: false };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Dirty { runs, bytes: _, eof: _, cut: _, active: _, truncated: _ } = move self;
+        (move runs).dispose();
+    }
+    fn trim(inout self, n: u64) can(Alloc) {
+        self.active = true; self.eof = n; self.cut = min(self.cut, n); self.truncated = true;
+        var i = self.runs.len();
+        while i > 0 {
+            i -= 1;
+            let a = self.runs.at[i].start;
+            let b = self.runs.at[i].end();
+            if a >= n {
+                self.bytes -= b - a;
+                if let Some(r) = self.runs.swap_remove(i) { (move r).dispose(); }
+            } else if b > n {
+                self.bytes -= b - n;
+                self.runs.at[i].data.truncate((n - a) as usize);
+            }
+        }
+    }
+    fn read(self, off: u64, dst: MutSlice[u8], apply: bool) -> u64 {
+        var count = 0u64;
+        for i in 0usize..self.runs.len() {
+            let start = self.runs.at[i].start;
+            let a = max(off, start);
+            let b = min(off + (dst.len() as u64), self.runs.at[i].end());
+            if b <= a { continue; }
+            count += b - a;
+            if apply {
+                for j in a..b { dst[(j - off) as usize] = self.runs.at[i].data.as_slice()[(j - start) as usize]; }
+            }
+        }
+        return count;
+    }
+    fn stage(inout self, off: u64, src: Slice[u8], base: u64) -> bool can(Alloc) {
+        if src.len() == 0 { return true; }
+        if (src.len() as u64) > u64.MAX - off { return false; }
+        let end = off + (src.len() as u64);
+        var lo = off; var hi = end;
+        for i in 0usize..self.runs.len() {
+            let a = self.runs.at[i].start;
+            let b = self.runs.at[i].end();
+            if a <= off && b >= end {
+                for j in 0usize..src.len() { self.runs.at[i].data.as_mut_slice()[(off - a) as usize + j] = src[j]; }
+                return true;
+            }
+            if a < end && b > off { lo = min(lo, a); hi = max(hi, b); }
+        }
+        try self.runs.reserve(1) else |e| return false;
+        var data = try Vec::[u8].filled((hi - lo) as usize, 0) else |e| return false;
+        let _ = self.read(lo, data.as_mut_slice(), true);
+        for j in 0usize..src.len() { data.as_mut_slice()[(off - lo) as usize + j] = src[j]; }
+        var i = self.runs.len();
+        while i > 0 {
+            i -= 1;
+            if self.runs.at[i].start < hi && self.runs.at[i].end() > lo {
+                if let Some(r) = self.runs.swap_remove(i) {
+                    self.bytes -= r.data.len() as u64; (move r).dispose();
+                }
+            }
+        }
+        let _ = self.runs.push_or_dispose(Extent { start: lo, data: move data });
+        self.bytes += hi - lo;
+        if !self.active { self.eof = base; }
+        self.eof = max(self.eof, end); self.active = true;
+        return true;
+    }
+    fn replay(inout self, newer: Dirty) -> bool can(Alloc) {
+        if !newer.active { return true; }
+        if newer.truncated { self.trim(newer.cut); }
+        for i in 0usize..newer.runs.len() {
+            if !self.stage(newer.runs.at[i].start, newer.runs.at[i].data.as_slice(), newer.eof) { return false; }
+        }
+        self.eof = max(self.eof, newer.eof); self.active = true; return true;
+    }
+    fn next(self, off: u64, dst: MutSlice[u8]) -> Reply {
+        var start = u64.MAX;
+        for i in 0usize..self.runs.len() {
+            if self.runs.at[i].end() > off { start = min(start, max(off, self.runs.at[i].start)); }
+        }
+        if start == u64.MAX { return ok(0); }
+        let limit = min(min(RUN, dst.len() as u64), u64.MAX - start);
+        if limit == 0 { return fail(INVALID); }
+        var end = start;
+        while end - start < limit {
+            let old = end;
+            for i in 0usize..self.runs.len() {
+                if self.runs.at[i].start <= end && self.runs.at[i].end() > end { end = min(start + limit, self.runs.at[i].end()); }
+            }
+            if end == old { break; }
+        }
+        let count = self.read(start, dst[..(end - start) as usize], true);
+        return pair(count, start);
+    }
+}
+pub linear struct CacheEntry {
+    key: u64, dirty: Dirty, frozen: Dirty, ticket: u64, clean: Vec[u8], valid: bool, tick: u64, hit: u64,
+}
+impl CacheEntry {
+    fn new(key: u64) -> CacheEntry {
+        return CacheEntry { key: key, dirty: Dirty.new(), frozen: Dirty.new(), ticket: 0, clean: Vec::[u8].new(), valid: false, tick: 0, hit: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let CacheEntry { key: _, dirty, frozen, ticket: _, clean, valid: _, tick: _, hit: _ } = move self;
+        (move clean).dispose(); (move dirty).dispose(); (move frozen).dispose();
+    }
+    fn clear(inout self) can(Alloc) {
+        let old = replace(inout self.clean, Vec::[u8].new());
+        (move old).dispose(); self.valid = false;
+    }
+    fn finish(inout self, success: bool, fresh: bool) -> bool can(Alloc) {
+        if !success {
+            if self.dirty.active {
+                var combined = Dirty.new();
+                if !combined.replay(self.frozen) || !combined.replay(self.dirty) { (move combined).dispose(); return false; }
+                let previous = replace(inout self.dirty, move combined); (move previous).dispose();
+            } else {
+                let detached = replace(inout self.frozen, Dirty.new());
+                let empty = replace(inout self.dirty, move detached); (move empty).dispose();
+            }
+        } else {
+            let n = self.frozen.eof;
+            var updated = false;
+            if fresh && !self.dirty.active && n <= MAX_FILE {
+                if let Ok(buf) = Vec::[u8].filled(n as usize, 0) {
+                    var bytes = move buf;
+                    let prefix = min(n, min(self.clean.len() as u64, self.frozen.cut));
+                    for j in 0usize..prefix as usize { bytes.as_mut_slice()[j] = self.clean.as_slice()[j]; }
+                    let covered = self.frozen.read(0, bytes.as_mut_slice(), true);
+                    if covered == n || self.valid {
+                        let old = replace(inout self.clean, move bytes); (move old).dispose();
+                        self.valid = true; updated = true;
+                    } else { (move bytes).dispose(); }
+                }
+            }
+            if !updated { self.clear(); }
+        }
+        let plan = replace(inout self.frozen, Dirty.new()); (move plan).dispose();
+        self.ticket = 0; return true;
+    }
+}
+@repr(C)
+pub struct CacheMeta {
+    pub dirty: u64 = 0, pub eof: u64 = 0, pub cut: u64 = 0, pub ticket: u64 = 0, pub clean: u64 = 0,
+    pub active: bool = false, pub truncated: bool = false, pub valid: bool = false,
+}
+pub linear struct Cache {
+    pub directory: Directory,
+    entries: LinearVec[CacheEntry], tick: u64, pub generation: u64, pub meta: u64,
+}
+impl Cache {
+    pub fn new() -> Cache { return Cache { directory: Directory.new(), entries: LinearVec::[CacheEntry].new(), tick: 0, generation: 1, meta: 1 }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Cache { directory, entries, tick: _, generation: _, meta: _ } = move self; (move entries).dispose(); (move directory).dispose();
+    }
+    fn find(self, key: u64) -> Option[usize] {
+        for i in 0usize..self.entries.len() { if self.entries.at[i].key == key { return Some(i); } }
+        return None;
+    }
+    fn get(inout self, key: u64) -> Option[usize] can(Alloc) {
+        if key == 0 { return None; }
+        if let Some(i) = self.find(key) { return Some(i); }
+        let i = self.entries.len();
+        try self.entries.push_or_dispose(CacheEntry.new(key)) else |e| return None;
+        return Some(i);
+    }
+    pub fn info(self, key: u64, plan: bool) -> CacheMeta {
+        let i = self.find(key) ?? return CacheMeta { ..default };
+        let t = self.entries.at[i].ticket;
+        if plan {
+            return CacheMeta { dirty: self.entries.at[i].frozen.bytes, eof: self.entries.at[i].frozen.eof, cut: self.entries.at[i].frozen.cut, truncated: self.entries.at[i].frozen.truncated, active: t != 0, ticket: t, ..default };
+        }
+        return CacheMeta { dirty: self.entries.at[i].dirty.bytes, eof: self.entries.at[i].dirty.eof, cut: self.entries.at[i].dirty.cut, truncated: self.entries.at[i].dirty.truncated, active: self.entries.at[i].dirty.active, ticket: t, clean: self.entries.at[i].clean.len() as u64, valid: self.entries.at[i].valid };
+    }
+    pub fn stats(self) -> Reply {
+        var dirty = 0u64; var clean = 0u64;
+        for i in 0usize..self.entries.len() { dirty += self.entries.at[i].dirty.bytes; clean += self.entries.at[i].clean.len() as u64; }
+        return pair(dirty, clean);
+    }
+    pub fn invalidate(inout self, key: u64, tree: bool) can(Alloc) {
+        self.directory.invalidate(key, tree);
+        self.bump();
+        for i in 0usize..self.entries.len() {
+            if tree || self.entries.at[i].key == key { self.entries.at[i].clear(); }
+        }
+    }
+    pub fn pending(self) -> bool {
+        for i in 0usize..self.entries.len() {
+            if self.entries.at[i].dirty.active || self.entries.at[i].ticket != 0 { return true; }
+        }
+        return false;
+    }
+    fn oldest(self, clean: bool) -> Option[usize] {
+        var best = usize.MAX; var tick = u64.MAX;
+        for i in 0usize..self.entries.len() {
+            if clean {
+                if self.entries.at[i].valid && self.entries.at[i].hit < tick { best = i; tick = self.entries.at[i].hit; }
+            } else if self.entries.at[i].dirty.active && self.entries.at[i].ticket == 0 && self.entries.at[i].tick < tick {
+                best = i; tick = self.entries.at[i].tick;
+            }
+        }
+        if best == usize.MAX { return None; }
+        return Some(best);
+    }
+    fn evict(inout self) can(Alloc) {
+        if self.stats().extra <= LIMIT { return; }
+        while self.stats().extra > TARGET {
+            let i = self.oldest(true) ?? break;
+            self.entries.at[i].clear();
+        }
+    }
+    fn touch(inout self, i: usize) {
+        self.tick = self.tick +% 1; self.entries.at[i].tick = self.tick;
+    }
+    fn bump(inout self) { self.generation = self.generation +% 1; self.meta = self.meta +% 1; }
+    pub fn write(inout self, key: u64, off: u64, src: Slice[u8], base: u64) -> Reply can(Alloc) {
+        if key == 0 || (src.len() as u64) > u64.MAX - off { return fail(INVALID); }
+        if src.len() == 0 { return ok(1); }
+        let i = self.get(key) ?? return fail(OOM);
+        if !self.entries.at[i].dirty.stage(off, src, base) { return fail(OOM); }
+        self.touch(i); self.bump(); self.directory.invalidate(key, false);
+        return pair(1, if self.stats().value >= LIMIT { 1u64 } else { 0u64 });
+    }
+    pub fn truncate(inout self, key: u64, n: u64) -> Reply can(Alloc) {
+        let i = self.get(key) ?? return fail(OOM);
+        self.entries.at[i].dirty.trim(n);
+        self.entries.at[i].clear();
+        self.touch(i); self.bump(); self.directory.invalidate(key, false); return ok(1);
+    }
+    pub fn put(inout self, key: u64, src: Slice[u8], gen: u64) -> Reply can(Alloc) {
+        if gen != self.generation || (src.len() as u64) > MAX_FILE { return fail(INVALID); }
+        let i = self.get(key) ?? return fail(OOM);
+        if self.entries.at[i].dirty.active || self.entries.at[i].ticket != 0 { return fail(BUSY); }
+        var data = Vec::[u8].new();
+        try data.extend_from_slice(src) else |e| { (move data).dispose(); return fail(OOM); }
+        let old = replace(inout self.entries.at[i].clean, move data); (move old).dispose();
+        self.entries.at[i].valid = true; self.tick = self.tick +% 1; self.entries.at[i].hit = self.tick;
+        self.evict(); return ok(1);
+    }
+    // Read modes select exact dirty bytes, overlay, clean bytes or a merged snapshot.
+    pub fn read(inout self, key: u64, off: u64, dst: MutSlice[u8], mode: u32) -> Reply {
+        if (dst.len() as u64) > u64.MAX - off || mode > 3 { return fail(INVALID); }
+        let i = self.find(key) ?? return fail(2);
+        let m = self.info(key, false);
+        if mode < 2 {
+            if mode == 0 && self.entries.at[i].dirty.read(off, dst, false) != (dst.len() as u64) { return fail(2); }
+            if mode == 0 { self.touch(i); }
+            return ok(self.entries.at[i].dirty.read(off, dst, true));
+        }
+        if !m.valid || m.ticket != 0 || (mode == 2 && m.active) { return fail(2); }
+        self.tick = self.tick +% 1; self.entries.at[i].hit = self.tick;
+        let eof = if m.active { m.eof } else { m.clean };
+        if off >= eof { return ok(0); }
+        let n = min(dst.len() as u64, eof - off);
+        for j in 0u64..n {
+            dst[j as usize] = if off + j < min(m.clean, m.cut) { self.entries.at[i].clean.as_slice()[(off + j) as usize] } else { 0u8 };
+        }
+        let _ = self.entries.at[i].dirty.read(off, dst[..n as usize], true);
+        return ok(n);
+    }
+    pub fn begin(inout self, key: u64, pressure: bool) -> Reply can(Alloc) {
+        if pressure && self.stats().value <= TARGET { return ok(0); }
+        let i = if key == 0 { self.oldest(false) ?? return ok(0) } else { self.find(key) ?? return ok(0) };
+        if self.entries.at[i].ticket != 0 { return fail(BUSY); }
+        if !self.entries.at[i].dirty.active { return ok(0); }
+        let plan = replace(inout self.entries.at[i].dirty, Dirty.new());
+        let empty = replace(inout self.entries.at[i].frozen, move plan); (move empty).dispose();
+        self.generation = self.generation +% 1;
+        self.entries.at[i].ticket = self.generation;
+        return pair(self.generation, self.entries.at[i].key);
+    }
+    pub fn next(self, key: u64, ticket: u64, off: u64, dst: MutSlice[u8]) -> Reply {
+        let i = self.find(key) ?? return fail(2);
+        if ticket == 0 || self.entries.at[i].ticket != ticket { return fail(INVALID); }
+        return self.entries.at[i].frozen.next(off, dst);
+    }
+    pub fn finish(inout self, key: u64, ticket: u64, success: bool) -> Reply can(Alloc) {
+        let i = self.find(key) ?? return fail(2);
+        if ticket == 0 || self.entries.at[i].ticket != ticket { return fail(INVALID); }
+        if !self.entries.at[i].finish(success, ticket == self.generation) { return fail(OOM); }
+        self.touch(i); self.bump(); self.directory.invalidate(key, false); self.evict(); return ok(1);
+    }
+    pub fn rename(inout self, src: u64, dst: u64) -> Reply can(Alloc) {
+        if src == 0 { return fail(INVALID); }
+        if self.info(src, false).ticket != 0 || self.info(dst, false).ticket != 0 { return fail(BUSY); }
+        if src == dst { return ok(1); }
+        if let Some(j) = self.find(dst) { if let Some(v) = self.entries.swap_remove(j) { (move v).dispose(); } }
+        if let Some(i) = self.find(src) {
+            if dst == 0 { if let Some(v) = self.entries.swap_remove(i) { (move v).dispose(); } }
+            else { self.entries.at[i].key = dst; self.entries.at[i].clear(); self.touch(i); }
+        }
+        self.directory.invalidate(src, false); self.directory.invalidate(dst, false); self.bump(); return ok(1);
+    }
+    pub fn lookup(inout self, key: u64, effective: bool, inout out: FileStat) -> Reply {
+        let r = self.directory.lookup(key, inout out);
+        if r.value != 0 && effective && out.kind == 1 {
+            let m = self.info(out.key, false);
+            if m.active { out.size = m.eof; }
+        }
+        return r;
+    }
+    // Destination frames start zeroed. Truncation masks stale disk tails.
+    pub fn load(self, h: Host, key: u64, base: u64, off: u64, dest: u64, n: u64) -> bool {
+        let m = self.info(key, false);
+        if m.ticket != 0 { return false; }
+        let eof = if m.active { m.eof } else { base };
+        if off >= eof { return true; }
+        let size = min(n, eof - off);
+        let limit = if m.truncated { min(m.cut, base) } else { base };
+        var covered = 0u64;
+        if m.active && off < limit {
+            let i = self.find(key) ?? return false;
+            for j in 0usize..self.entries.at[i].dirty.runs.len() {
+                let a = max(off, self.entries.at[i].dirty.runs.at[j].start);
+                let b = min(min(limit, off + size), self.entries.at[i].dirty.runs.at[j].end());
+                if a < b { covered += b - a; }
+            }
+        }
+        if off < limit && covered < min(limit - off, size) {
+            let count = min(limit - off, size);
+            if m.valid && m.clean >= off + count {
+                let i = self.find(key) ?? return false;
+                let ptr = self.entries.at[i].clean.as_ptr() as usize;
+                if h.call(OVERLAY, dest, (ptr as u64) + off, count, 0, 0) == 0 { return false; }
+            } else if h.call(READ_FILE, key, off, dest, count, 0) == 0 { return false; }
+        }
+        if !m.active { return true; }
+        let i = self.find(key) ?? return false;
+        for j in 0usize..self.entries.at[i].dirty.runs.len() {
+            let start = self.entries.at[i].dirty.runs.at[j].start;
+            let a = max(start, off); let b = min(off + size, self.entries.at[i].dirty.runs.at[j].end());
+            if a < b {
+                let ptr = self.entries.at[i].dirty.runs.at[j].data.as_ptr() as usize;
+                if h.call(OVERLAY, dest + (a - off), (ptr as u64) + (a - start), b - a, 0, 0) == 0 { return false; }
+            }
+        }
+        return true;
+    }
+}

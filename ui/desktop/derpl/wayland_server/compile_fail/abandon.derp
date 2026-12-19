@@ -1,0 +1,3 @@
+import state.{ Client };
+// DL3101
+fn abandon(own c: Client) {}

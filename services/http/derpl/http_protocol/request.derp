@@ -1,0 +1,240 @@
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq, slice_find, slice_rfind_byte, slice_starts_with, slice_ends_with, trim_unicode };
+import std.core.net.{ IpAddr };
+import common.{ Reply, Field, result, ok, fail, yes, copied, ci, has, digit, alpha, hex, token, visible, field_value, before, number, valid_layout, reserved, INVALID, LIMIT, UNHANDLED };
+
+fn numeric(s: Slice[u8]) -> bool {
+    if s.len() > 2 && ci(s[..2], "0x") {
+        for i in 2usize..s.len() { if !hex(s[i]) { return false; } }
+    } else {
+        for i in 0usize..s.len() { if !digit(s[i]) { return false; } }
+    }
+    return true;
+}
+pub fn dns(s: Slice[u8], strict: bool) -> bool {
+    var at = 0usize;
+    var all_numbers = true;
+    while at <= s.len() {
+        let label = before(s[at..], '.');
+        let n = label.len();
+        if n == 0 || n > 63 || label[0] == '-' || label[n - 1] == '-' { return false; }
+        for i in 0usize..n {
+            if !alpha(label[i]) && !digit(label[i]) && label[i] != '-' { return false; }
+        }
+        all_numbers = all_numbers && numeric(label);
+        at += n + 1;
+    }
+    return !strict || !all_numbers;
+}
+pub fn service(s: Slice[u8]) -> usize {
+    let n = try number(s, 10) else |e| return 0;
+    return if n <= 65535 { n } else { 0usize };
+}
+pub fn host_length(a: Slice[u8]) -> usize {
+    if a.len() > 0 && a[0] == '[' {
+        let ip = before(a[1..], ']');
+        if ip.len() + 1 == a.len() { return 0; }
+        if let Some(addr) = IpAddr.parse(ip) {
+            if addr.is_v6() { return ip.len() + 2; }
+        }
+        return 0;
+    }
+    return before(a, ':').len();
+}
+pub fn authority_service(a: Slice[u8], default_service: usize) -> usize {
+    let n = host_length(a);
+    if n == 0 { return 0; }
+    if n == a.len() { return default_service; }
+    if a[n] != ':' { return 0; }
+    return service(a[n + 1..]);
+}
+pub fn valid_authority(a: Slice[u8]) -> bool {
+    if authority_service(a, 1) == 0 { return false; }
+    if a[0] == '[' { return true; }
+    let h = before(a, ':');
+    if h.len() > 254 { return false; }
+    if h[h.len() - 1] == '.' { return dns(h[..h.len() - 1], false); }
+    return dns(h, false);
+}
+// Canonical HTTPS origin, host length in detail and service in kind.
+pub fn origin(raw: Slice[u8], bare: bool, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    var a = raw;
+    if !bare {
+        let n = slice_find(raw, "://") ?? raw.len();
+        if n == raw.len() { return fail(INVALID); }
+        if !ci(raw[..n], "https") { return fail(UNHANDLED); }
+        a = raw[n + 3..];
+        if slice_ends_with(a, "/") { a = a[..a.len() - 1]; }
+    }
+    let host = before(a, ':');
+    if host.len() > 253 || !dns(host, true) { return fail(INVALID); }
+    let svc = authority_service(a, 443);
+    if svc == 0 { return fail(INVALID); }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    out.append("https://");
+    let _ = out.push_ascii_lower(host);
+    if svc != 443 { out.write_byte(':'); out.write_u64(svc as u64); }
+    var r = copied(dst, out);
+    r.detail = host.len();
+    r.kind = svc as u32;
+    return r;
+}
+pub fn route(host: Slice[u8], a: Slice[u8]) -> bool {
+    return host.len() != 0 && ci(before(a, ':'), host) && authority_service(a, 1) != 0;
+}
+pub fn shareable(k: Slice[u8]) -> bool {
+    return ci(k, "accept") || ci(k, "user-agent") || ci(k, "range") || ci(k, "if-range");
+}
+// Flags select session compression (1), persistent connection (2), and
+// cross-origin filtering (4). The default always closes the connection.
+pub fn request(method: Slice[u8], path: Slice[u8], authority: Slice[u8], items: Slice[Field], data: Slice[u8], body: Slice[u8], flags: u32, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    let r = serialize(method, path, authority, items, data, body, flags, inout out);
+    if r.error != 0 { return r; }
+    return copied(dst, out);
+}
+pub fn serialize(method: Slice[u8], path: Slice[u8], authority: Slice[u8], items: Slice[Field], data: Slice[u8], body: Slice[u8], flags: u32, inout out: StrBuf) -> Reply can(Alloc) {
+    if !token(method) || !slice_starts_with(path, "/") || authority.len() == 0 || !valid_layout(items, data) { return fail(INVALID); }
+    for i in 0usize..path.len() { if !visible(path[i]) || path[i] == '#' { return fail(INVALID); } }
+    for i in 0usize..authority.len() {
+        let b = authority[i];
+        if !alpha(b) && !digit(b) && !has(".-:[]", b) { return fail(INVALID); }
+    }
+    var gzip = (flags & 1) != 0;
+    var pos = 0usize;
+    for i in 0usize..items.len() {
+        let end = pos + items[i].name;
+        let k = data[pos..end];
+        pos = end + items[i].value;
+        if !token(k) || !field_value(data[end..pos]) { return fail(INVALID); }
+        if reserved(k) || ci(k, "trailer") || ci(k, "te") || ci(k, "accept-encoding") { return fail(UNHANDLED); }
+        if ci(k, "range") { gzip = false; }
+    }
+    out.append(method);
+    out.write_byte(' ');
+    out.append(path);
+    out.append(" HTTP/1.1\r\nHost: ");
+    out.append(authority);
+    out.append("\r\nConnection: ");
+    out.append(if (flags & 2) != 0 { "keep-alive" } else { "close" });
+    out.append("\r\nAccept-Encoding: ");
+    out.append(if gzip { "gzip" } else { "identity" });
+    out.append("\r\nContent-Length: ");
+    out.write_u64(body.len() as u64);
+    out.append("\r\n");
+    pos = 0;
+    for i in 0usize..items.len() {
+        let end = pos + items[i].name;
+        let k = data[pos..end];
+        pos = end + items[i].value;
+        if (flags & 4) != 0 && !shareable(k) { continue; }
+        out.append(k);
+        out.append(": ");
+        out.append(data[end..pos]);
+        out.append("\r\n");
+    }
+    out.append("\r\n");
+    out.append(body);
+    if out.failed() { return fail(LIMIT); }
+    return ok(out.len());
+}
+
+fn split_at_resource(s: Slice[u8]) -> usize { return before(before(s, '/'), '?').len(); }
+fn normalized(inout out: StrBuf, resource: Slice[u8]) can(Alloc) {
+    let path = before(resource, '?');
+    let base = out.len();
+    var start = 1usize;
+    while start <= path.len() {
+        let part = before(path[start..], '/');
+        start += part.len() + 1;
+        if slice_eq(part, ".") { continue; }
+        if slice_eq(part, "..") {
+            let at = slice_rfind_byte(out.as_slice()[base..], '/') ?? 0usize;
+            out.truncate(base + at);
+        } else {
+            out.write_byte('/');
+            out.append(part);
+        }
+    }
+    if out.len() == base || slice_ends_with(path, "/.") || slice_ends_with(path, "/..") { out.write_byte('/'); }
+    out.append(resource[path.len()..]);
+}
+// Policy 0 returns the original response, 1 rejects downgrades, 2 permits them.
+// Output is absolute. kind bits indicate follow, rewrite to GET with no body,
+// filter credentials, and TLS. detail gives the offset of the new path.
+pub fn redirect(base: Slice[u8], method: Slice[u8], status: u16, raw: Slice[u8], hops: usize, policy: u32, dst: MutSlice[u8]) -> Reply can(Alloc) {
+    if policy == 0 || status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return ok(0); }
+    let loc = before(trim_unicode(raw), '#');
+    if loc.len() == 0 { return ok(0); }
+    if hops >= 10 { return fail(LIMIT); }
+    for i in 0usize..loc.len() { if loc[i] == 0 || loc[i] == 13 || loc[i] == 10 || loc[i] == '\\' { return fail(INVALID); } }
+    let split = slice_find(base, "://") ?? base.len();
+    if split == base.len() { return fail(INVALID); }
+    let secure = ci(base[..split], "https");
+    if !secure && !ci(base[..split], "http") { return fail(UNHANDLED); }
+    let rest = before(base[split + 3..], '#');
+    let origin_name = rest[..split_at_resource(rest)];
+    if !valid_authority(origin_name) { return fail(INVALID); }
+    var tls = secure;
+    var name = origin_name;
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    if slice_starts_with(loc, "//") || has(loc[..split_at_resource(loc)], ':') {
+        var offset = 2usize;
+        if !slice_starts_with(loc, "//") {
+            let n = slice_find(loc, "://") ?? loc.len();
+            if n == loc.len() { return fail(INVALID); }
+            tls = ci(loc[..n], "https");
+            if !tls && !ci(loc[..n], "http") { return fail(UNHANDLED); }
+            if secure && !tls && policy != 2 { return fail(INVALID); }
+            offset = n + 3;
+        }
+        let target = loc[offset..];
+        name = target[..split_at_resource(target)];
+        if !valid_authority(name) { return fail(INVALID); }
+        path.append(target[name.len()..]);
+    } else {
+        let old = before(rest[origin_name.len()..], '?');
+        if loc[0] != '/' {
+            if old.len() == 0 { path.write_byte('/'); }
+            else if loc[0] == '?' { path.append(old); }
+            else { path.append(old[..(slice_rfind_byte(old, '/') ?? 0usize) + 1]); }
+        }
+        path.append(loc);
+    }
+    if path.failed() { return fail(LIMIT); }
+    let default_service = if tls { 443usize } else { 80usize };
+    let svc = authority_service(name, default_service);
+    let host = name[..host_length(name)];
+    let changed = tls != secure || svc != authority_service(origin_name, default_service) || !ci(host, origin_name[..host_length(origin_name)]);
+    let rewrite = status == 303 && !slice_eq(method, "HEAD") || (status == 301 || status == 302) && slice_eq(method, "POST");
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    out.append(if tls { "https://" } else { "http://" });
+    out.append(host);
+    if svc != default_service { out.write_byte(':'); out.write_u64(svc as u64); }
+    let prefix = out.len();
+    var clean = StrBuf.new();
+    defer (move clean).dispose();
+    normalized(inout clean, path.as_slice());
+    if clean.failed() { return fail(LIMIT); }
+    let digits: Slice[u8] = "0123456789ABCDEF";
+    for i in 0usize..clean.len() {
+        let b = clean.as_slice()[i];
+        if visible(b) { out.write_byte(b); }
+        else {
+            out.write_byte('%');
+            out.write_byte(digits[(b >> 4u32) as usize]);
+            out.write_byte(digits[(b & 15) as usize]);
+        }
+    }
+    var r = copied(dst, out);
+    r.detail = prefix;
+    r.kind = 1;
+    if rewrite { r.kind |= 2; }
+    if changed { r.kind |= 4; }
+    if tls { r.kind |= 8; }
+    return r;
+}

@@ -1,0 +1,80 @@
+import std.core.math.{ PI, cos_f64, sin_f64, abs_f64, max_f64 };
+import std.core.text.{ slice_eq, slice_trim };
+import geometry.{ Point };
+import numbers.{ Reader };
+
+pub struct Affine {
+    pub a: f64 = 1.0, pub b: f64 = 0.0, pub c: f64 = 0.0, pub d: f64 = 1.0,
+    pub x: f64 = 0.0, pub y: f64 = 0.0,
+}
+
+impl Affine {
+    pub fn apply(self, p: Point) -> Point {
+        return Point.new(self.a * p.x + self.c * p.y + self.x, self.b * p.x + self.d * p.y + self.y);
+    }
+
+    pub fn compose(self, local: Affine) -> Affine {
+        let origin = self.apply(Point.new(local.x, local.y));
+        return Affine { a: self.a * local.a + self.c * local.b, b: self.b * local.a + self.d * local.b,
+            c: self.a * local.c + self.c * local.d, d: self.b * local.c + self.d * local.d,
+            x: origin.x, y: origin.y };
+    }
+
+    // Largest singular value bounds curve subdivision error in pixels.
+    pub fn scale(self) -> f64 {
+        return (Point.new(self.a + self.d, self.b - self.c).length() +
+            Point.new(self.a - self.d, self.b + self.c).length()) * 0.5;
+    }
+}
+
+fn operation(name: Slice[u8], v: Slice[f64]) -> Option[Affine] {
+    let n = v.len();
+    if slice_eq(name, "translate") && (n == 1 || n == 2) {
+        return Some(Affine { x: v[0], y: if n == 1 { 0.0 } else { v[1] }, ..default });
+    }
+    if slice_eq(name, "scale") && (n == 1 || n == 2) {
+        return Some(Affine { a: v[0], d: if n == 1 { v[0] } else { v[1] }, ..default });
+    }
+    if slice_eq(name, "rotate") && (n == 1 || n == 3) {
+        let angle = v[0] * (PI / 180.0);
+        let c = cos_f64(angle);
+        let s = sin_f64(angle);
+        let x = if n == 3 { v[1] } else { 0.0 };
+        let y = if n == 3 { v[2] } else { 0.0 };
+        return Some(Affine { a: c, b: s, c: -s, d: c, x: x - c * x + s * y, y: y - s * x - c * y });
+    }
+    if slice_eq(name, "matrix") && n == 6 {
+        return Some(Affine { a: v[0], b: v[1], c: v[2], d: v[3], x: v[4], y: v[5] });
+    }
+    return None;
+}
+
+pub fn transform(parent: Affine, s: Slice[u8]) -> Option[Affine] {
+    var m = parent;
+    var reader = Reader.new();
+    reader.skip(s);
+    while reader.pos < s.len() {
+        let start = reader.pos;
+        while reader.pos < s.len() && s[reader.pos] != '(' { reader.pos += 1usize; }
+        if reader.pos == s.len() { return None; }
+        let name = slice_trim(s[start..reader.pos]);
+        reader.pos += 1usize;
+        var values = [0.0; 6];
+        var n = 0usize;
+        reader.skip(s);
+        while reader.pos < s.len() && s[reader.pos] != ')' {
+            if n == values.len() { return None; }
+            values[n] = reader.number(s);
+            if !reader.ok { return None; }
+            n += 1usize;
+            reader.skip(s);
+        }
+        if reader.pos == s.len() { return None; }
+        m = m.compose(operation(name, values[..n]) ?? return None);
+        if !(max_f64(abs_f64(m.a), abs_f64(m.b)) <= 1.0e24 && max_f64(abs_f64(m.c), abs_f64(m.d)) <= 1.0e24 &&
+            abs_f64(m.x) <= 1.0e36 && abs_f64(m.y) <= 1.0e36) { return None; }
+        reader.pos += 1usize;
+        reader.skip(s);
+    }
+    return Some(m);
+}

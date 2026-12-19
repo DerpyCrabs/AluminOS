@@ -10,6 +10,8 @@ mod gmbus;
 #[path = "../../../kernel/src/intel/intel_display_power.rs"]
 mod intel_display_power;
 use intel_display_power as power;
+#[path = "../../../kernel/src/intel/intel_backlight.rs"]
+mod intel_backlight;
 #[path = "../../../kernel/src/intel/intel_dmc.rs"]
 mod intel_dmc;
 #[path = "../../../kernel/src/intel/intel_c10_bus.rs"]

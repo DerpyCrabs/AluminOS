@@ -5,17 +5,16 @@
 use aluminos_win64::{pe::PeImage, security::Token};
 
 use crate::{
-    win64_runtime::ImageReservation,
-    arch::{
-        vmx::{self, UserCpu, UserExit},
-    },
+    arch::vmx::{self, UserCpu, UserExit},
     frame_owner::Pages,
+    win64_runtime::ImageReservation,
 };
 use alloc::{vec, vec::Vec};
 use aluminos_acpi::host::Host;
 use aluminos_hypervisor::private_space::{Access, PrivateSpace, Roots};
 use aluminos_win64::{
     abi::Win32Api,
+    derpl_ffi::process_sync::*,
     isolated::{Gates, Images},
     loader::LoadedImagePlan,
     pe::SectionAccess,
@@ -25,7 +24,6 @@ use core::mem::{offset_of, size_of};
 
 const PAGE: usize = 4096;
 const ACCESS_VIOLATION: u32 = 0xc0000005;
-const ILLEGAL_INSTRUCTION: u32 = 0xc000001d;
 const NOT_SUPPORTED: u32 = 50;
 const NO_MEMORY: u32 = 8;
 const BAD_IMAGE: u32 = 193;
@@ -49,8 +47,9 @@ pub(crate) struct Child {
     base: u64,
     peb: usize,
     teb: usize,
-    ansi: usize,
-    wide: usize,
+    cmd_len: usize,
+    cmd_units: usize,
+    tls_bytes: usize,
     stack: usize,
     token: Token,
 }
@@ -91,7 +90,7 @@ impl Child {
             if !dep.is_dll {
                 return Err(BAD_IMAGE);
             }
-            pending.extend(dep.imports_dlls);
+            pending.extend(dep.imports_dlls.iter().cloned());
             files.push((key, bytes));
         }
         let parsed = files
@@ -271,11 +270,89 @@ impl Child {
             base,
             peb,
             teb,
-            ansi,
-            wide,
+            cmd_len: cmd.len(),
+            cmd_units: cmd.encode_utf16().count(),
+            tls_bytes: images.tls_bytes,
             stack,
             token,
         })
+    }
+
+    // The loader has already relocated all dependencies into one private
+    // window. Describe its final page permissions and gate addresses using
+    // the assigned PID, which is only available when the worker starts.
+    fn bind_window(&self, pid: u32, pin: u64, low: bool) -> Result<(), u32> {
+        fn check(r: WpsResult) -> Result<u64, u32> {
+            if r.error == 0 {
+                Ok(r.value)
+            } else {
+                Err(r.error)
+            }
+        }
+        check(wps_image_begin(
+            pid,
+            self.base,
+            self.token.restricted,
+            self.token.kind,
+            pin,
+            low,
+            self.control.range().end().get(),
+        ))?;
+        let image = self.peb - PAGE;
+        check(wps_image_add(
+            pid,
+            &[],
+            false,
+            image as u64,
+            self.tls_bytes as u64,
+            0,
+            0,
+        ))?;
+        let mut start = 0;
+        for pages in self.access[..image / PAGE].chunk_by(|a, b| a == b) {
+            let size = pages.len() * PAGE;
+            let mode = match pages[0] {
+                Access::Absent => 0,
+                Access::Read => 1,
+                Access::Data => 3,
+                Access::Code => 5,
+            };
+            if mode != 0 {
+                check(wps_image_protect(pid, 0, start as u64, size as u64, mode))?;
+            }
+            start += size;
+        }
+        let mut rip = self.base + image as u64;
+        while let Some(api) = self.gates.decode(rip) {
+            macro_rules! gate_name {
+                ($($name:ident),*)=>{match api{$(Win32Api::$name=>stringify!($name),)* _=>return Err(NOT_SUPPORTED)}};
+            }
+            let name = gate_name!(
+                ExitProcess,
+                ExitThread,
+                GetLastError,
+                SetLastError,
+                GetCurrentThreadId,
+                GetCurrentProcessId,
+                GetCurrentThread,
+                GetCurrentProcess,
+                GetCommandLineA,
+                GetCommandLineW,
+                GetTickCount,
+                GetTickCount64,
+                QueryPerformanceCounter,
+                QueryPerformanceFrequency
+            );
+            if check(wps_image_bind(pid, 0, b"kernel32.dll", name.as_bytes(), 0))? != rip {
+                return Err(BAD_IMAGE);
+            }
+            rip += 4;
+        }
+        let layout = wps_image_layout(pid, self.cmd_len as u64, self.cmd_units as u64);
+        if check(layout)? != self.bytes() || layout.extra != self.peb() {
+            return Err(BAD_IMAGE);
+        }
+        Ok(())
     }
 
     fn write_word(&mut self, address: u64, value: u64) -> bool {
@@ -333,6 +410,12 @@ impl Child {
         let Ok(caps) = vmx::probe_vmx_capabilities() else {
             return NOT_SUPPORTED;
         };
+        let Ok(pid) = u32::try_from(pid) else {
+            return BAD_IMAGE;
+        };
+        if let Err(e) = self.bind_window(pid, caps.pin_controls, caps.requires_low_4g) {
+            return e;
+        }
         let base = self.control.range().start().get();
         let control = self.control.as_bytes_mut();
         for off in [0, PAGE] {
@@ -387,43 +470,29 @@ impl Child {
                 );
                 continue;
             }
-            let Some(api) = self.gates.decode(cpu.rip) else {
-                return ILLEGAL_INSTRUCTION;
-            };
-            use Win32Api::*;
             let arg = cpu.regs.rcx;
-            cpu.regs.rax = match api {
-                ExitProcess | ExitThread => return arg as u32,
-                GetCurrentProcessId => pid,
-                GetCurrentThreadId => tid,
-                GetCurrentProcess => u64::MAX,
-                GetCurrentThread => u64::MAX - 1,
-                GetCommandLineA => self.base + self.ansi as u64,
-                GetCommandLineW => self.base + self.wide as u64,
-                GetLastError => {
-                    u32::from_le_bytes(self.memory.as_bytes()[last..last + 4].try_into().unwrap())
-                        .into()
-                }
-                SetLastError => {
-                    self.memory.as_bytes_mut()[last..last + 4]
-                        .copy_from_slice(&(arg as u32).to_le_bytes());
-                    0
-                }
-                GetTickCount => (Host::now_ns(self.window.host) / 1_000_000) as u32 as u64,
-                GetTickCount64 => Host::now_ns(self.window.host) / 1_000_000,
-                QueryPerformanceCounter | QueryPerformanceFrequency => {
-                    let value = if api == QueryPerformanceCounter {
-                        Host::now_ns(self.window.host)
-                    } else {
-                        1_000_000_000
-                    };
-                    if !self.write_word(arg, value) {
-                        return ACCESS_VIOLATION;
-                    }
-                    1
-                }
-                _ => return NOT_SUPPORTED,
-            };
+            let error =
+                u32::from_le_bytes(self.memory.as_bytes()[last..last + 4].try_into().unwrap());
+            let r = wps_image_invoke(
+                pid,
+                cpu.rip,
+                tid,
+                arg,
+                Host::now_ns(self.window.host),
+                error,
+                true,
+            );
+            if r.error != 0 {
+                return r.error;
+            }
+            match r.flags {
+                1 => return r.value as u32,
+                2 => self.memory.as_bytes_mut()[last..last + 4]
+                    .copy_from_slice(&(r.extra as u32).to_le_bytes()),
+                3 if !self.write_word(arg, r.extra) => return ACCESS_VIOLATION,
+                _ => {}
+            }
+            cpu.regs.rax = r.value;
             cpu.rip += 2;
         }
         1

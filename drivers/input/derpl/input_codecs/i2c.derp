@@ -1,0 +1,189 @@
+import events.{ IcEvent, buttons, event, motion, RELATIVE, BUTTON, PRECISE };
+
+pub const SENSEL_ADDRESS: u8 = 0x2c;
+pub const SENSEL_REGISTER: u16 = 1;
+pub const SENSEL_VENDOR: u16 = 0x2c2f;
+pub const SENSEL_PRODUCT: u16 = 0x35;
+
+@repr(C)
+pub struct IcDescriptor {
+    pub length: u16 = 0, pub bcd: u16 = 0, pub layout_length: u16 = 0, pub layout_reg: u16 = 0,
+    pub input_reg: u16 = 0, pub max_input: u16 = 0, pub output_reg: u16 = 0, pub max_output: u16 = 0,
+    pub command_reg: u16 = 0, pub data_reg: u16 = 0, pub vendor: u16 = 0, pub product: u16 = 0, pub version: u16 = 0,
+}
+
+fn word(data: Slice[u8], i: usize) -> u16
+requires(i <= data.len() && data.len() - i >= 2)
+ensures(result == (data[i] as u16 | ((data[i + 1] as u16) << 8))) {
+    return data[i] as u16 | ((data[i + 1] as u16) << 8);
+}
+
+pub fn descriptor(data: Slice[u8]) -> IcDescriptor
+ensures(result.length == 0 || (data.len() >= 30 && result.length == 30 && result.bcd == 256 && result.max_input >= 3 && result.max_input <= 1024)) {
+    if data.len() < 30 || word(data, 0) != 30 || word(data, 2) != 256 { return IcDescriptor { ..default }; }
+    let size = word(data, 10);
+    if size < 3 || size > 1024 { return IcDescriptor { ..default }; }
+    return IcDescriptor {
+        length: 30, bcd: 256, layout_length: word(data, 4), layout_reg: word(data, 6), input_reg: word(data, 8),
+        max_input: size, output_reg: word(data, 12), max_output: word(data, 14), command_reg: word(data, 16),
+        data_reg: word(data, 18), vendor: word(data, 20), product: word(data, 22), version: word(data, 24),
+    };
+}
+
+// Opcodes 1 reset, 2 get feature, 3 set feature, 8 power on.
+pub fn command(d: IcDescriptor, op: u8, id: u8, value: u8, out: MutSlice[u8]) -> usize
+ensures(result <= out.len() && (result == 0 || result == 4 || result == 6 || result == 10))
+ensures(result <= 4 || (id >= 1 && id <= 14)) {
+    if out.len() < 4 { return 0; }
+    if op == 2 || op == 3 {
+        if id < 1 || id > 14 || out.len() < 6 || (op == 3 && out.len() < 10) { return 0; }
+    } else if op != 1 && op != 8 { return 0; }
+    out[0] = d.command_reg as u8;
+    out[1] = (d.command_reg >> 8) as u8;
+    out[2] = 0;
+    out[3] = op;
+    if op == 1 || op == 8 { return 4; }
+    out[2] = 0x30u8 | id;
+    out[4] = d.data_reg as u8;
+    out[5] = (d.data_reg >> 8) as u8;
+    if op == 2 { return 6; }
+    out[6] = 4;
+    out[7] = 0;
+    out[8] = id;
+    out[9] = value;
+    return 10;
+}
+
+@repr(C)
+pub struct IcPoint {
+    pub active: bool = false, pub id: u8 = 0, pub x: u16 = 0, pub y: u16 = 0,
+}
+
+@repr(C)
+pub struct IcTouch {
+    pub points: [IcPoint; 5], pub count: u8 = 0, pub held: u8 = 0, pub click: u8 = 0,
+    pub rx: i8 = 0, pub ry: i8 = 0, pub sx: i8 = 0, pub sy: i8 = 0,
+}
+
+fn pointer(inout t: IcTouch, data: Slice[u8], out: MutSlice[IcEvent]) -> usize
+requires(data.len() >= 4)
+ensures(t.held <= 31)
+ensures(result <= out.len()) {
+    var n = 0usize;
+    let down = data[1] & 31;
+    buttons(out, inout n, t.held, down);
+    t.held = down;
+    motion(out, inout n, RELATIVE, 0, (data[2] as i8) as i32);
+    motion(out, inout n, RELATIVE, 1, (data[3] as i8) as i32);
+    return n;
+}
+
+// Store button + 1 at the down edge so changes in finger count cannot
+// cause a different button to be released.
+fn click(inout t: IcTouch, down: bool, count: u8, out: MutSlice[IcEvent]) -> usize
+ensures(result <= 1 && result <= out.len()) {
+    if down == (t.click != 0) { return 0; }
+    let button = if down { if count >= 2 { 2u8 } else { 1u8 } } else { t.click };
+    t.click = if down { button } else { 0u8 };
+    if out.len() == 0 { return 0; }
+    out[0] = event(BUTTON, (button as u16) - 1, down as i32);
+    return 1;
+}
+
+fn scale(sum: i64, inout carry: i8, divisor: i64) -> i32
+requires(divisor == 1 || divisor == 2)
+requires(sum >= -327675 && sum <= 327675)
+ensures(carry >= -1 && carry <= 1 && result >= -327803 && result <= 327803) {
+    let v = sum + (carry as i64);
+    carry = (v % divisor) as i8;
+    return (v / divisor) as i32;
+}
+
+fn previous(t: IcTouch, c: IcPoint) -> IcPoint
+ensures(!result.active || (result.id == c.id && c.active)) {
+    for j in 0usize..5usize {
+        let p = t.points[j];
+        if c.active && p.active && p.id == c.id { return p; }
+    }
+    return IcPoint { ..default };
+}
+
+fn contacts(inout t: IcTouch, points: [IcPoint; 5], slots: u8, down: bool, out: MutSlice[IcEvent]) -> usize
+ensures(t.count == slots)
+ensures(result <= out.len()) {
+    var n = click(inout t, down, slots, out);
+    if slots == t.count && (slots == 1 || slots == 2) {
+        var dx = 0i64;
+        var dy = 0i64;
+        var matches = 0i64;
+        var i = 0usize;
+        while i < 5
+        invariant(i <= 5 && matches >= 0 && matches <= i as i64)
+        invariant(dx >= -65535i64 * (i as i64) && dx <= 65535i64 * (i as i64))
+        invariant(dy >= -65535i64 * (i as i64) && dy <= 65535i64 * (i as i64))
+        decreases(5usize - i) {
+            let c = points[i];
+            let p = previous(t, c);
+            if p.active {
+                dx += (c.x as i64) - (p.x as i64);
+                dy += (c.y as i64) - (p.y as i64);
+                matches += 1;
+            }
+            i += 1;
+        }
+        if matches > 0 && matches <= 2 {
+            if slots == 1 {
+                motion(out, inout n, RELATIVE, 0, scale(dx, inout t.rx, 2));
+                motion(out, inout n, RELATIVE, 1, scale(dy, inout t.ry, 2));
+            } else {
+                motion(out, inout n, PRECISE, 1, -scale(dy, inout t.sy, matches));
+                motion(out, inout n, PRECISE, 0, -scale(dx, inout t.sx, matches));
+            }
+        }
+    } else {
+        t.rx = 0;
+        t.ry = 0;
+        t.sx = 0;
+        t.sy = 0;
+    }
+    t.points = points;
+    t.count = slots;
+    return n;
+}
+
+fn pad(inout t: IcTouch, data: Slice[u8], out: MutSlice[IcEvent]) -> usize
+requires(data.len() >= 30)
+ensures(t.count <= 5)
+ensures(result <= out.len()) {
+    var points = [IcPoint { ..default }; 5];
+    var count = 0u8;
+    var i = 0usize;
+    while i < 5 && i < data[28] as usize
+    invariant(i <= 5 && count as usize <= i)
+    decreases(5usize - i) {
+        let pos = 1usize + i * 5;
+        let f = data[pos];
+        if (f & 3) == 3 {
+            points[i] = IcPoint { active: true, id: f >> 2, x: word(data, pos + 1), y: word(data, pos + 3) };
+            count += 1;
+        }
+        i += 1;
+    }
+    return contacts(inout t, points, count, (data[29] & 1) != 0, out);
+}
+
+fn payload(inout t: IcTouch, data: Slice[u8], out: MutSlice[IcEvent]) -> usize
+ensures(result <= out.len()) {
+    if data.len() >= 4 && data[0] == 2 { return pointer(inout t, data, out); }
+    if data.len() >= 30 && data[0] == 3 { return pad(inout t, data, out); }
+    return 0;
+}
+
+pub fn touch(inout t: IcTouch, data: Slice[u8], framed: bool, out: MutSlice[IcEvent]) -> usize
+ensures(result <= out.len()) {
+    if !framed { return payload(inout t, data, out); }
+    if data.len() < 3 { return 0; }
+    let n = word(data, 0) as usize;
+    if n < 3 || n > data.len() { return 0; }
+    return payload(inout t, data[2..n], out);
+}

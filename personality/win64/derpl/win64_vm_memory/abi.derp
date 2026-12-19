@@ -1,0 +1,110 @@
+pub const PAGE: u64 = 4096;
+pub const GRAN: u64 = 65536;
+pub const HUGE: u64 = 2097152;
+pub const TOP: u64 = 0x7fffffff0000;
+pub const COMMIT: u32 = 4096;
+pub const RESERVE: u32 = 8192;
+pub const PRIVATE: u32 = 0x20000;
+pub const IMAGE: u32 = 0x1000000;
+pub const MAPPED: u32 = 0x40000;
+pub const GUARD: u32 = 256;
+pub const RW: u32 = 4;
+pub const RX: u32 = 32;
+pub const RWX: u32 = 64;
+pub const OOM: u32 = 8;
+pub const INVALID: u32 = 87;
+pub const ADDRESS: u32 = 487;
+pub const BUSY: u32 = 170;
+
+@repr(C)
+pub struct Reply {
+    pub value: u64 = 0, pub extra: u64 = 0, pub error: u32 = 0,
+}
+pub fn ok(v: u64) -> Reply { return Reply { value: v, ..default }; }
+pub fn fail(e: u32) -> Reply { return Reply { error: e, ..default }; }
+pub fn pair(v: u64, x: u64) -> Reply { return Reply { value: v, extra: x, ..default }; }
+
+@repr(C)
+pub struct MemoryInfo {
+    pub base: u64 = 0, pub allocation: u64 = 0, pub initial: u32 = 0, pub partition: u32 = 0,
+    pub size: u64 = 0, pub state: u32 = 0, pub protection: u32 = 0, pub kind: u32 = 0, pub padding: u32 = 0,
+}
+
+// The host context selects the address space. Each effect is atomic.
+// A failed request returns zero. Retiring a valid owner cannot fail.
+@repr(C)
+pub struct Host {
+    pub ctx: u64,
+    pub invoke: fn(u64, u32, u64, u64, u64, u64, u64) -> u64,
+}
+pub const RESERVE_VA: u32 = 1; // exact or zero, length, alignment, top down
+pub const RELEASE_VA: u32 = 2; // base, capacity
+pub const MAP_ZERO: u32 = 3; // address, length, access, huge
+pub const DECOMMIT: u32 = 4; // address, length
+pub const PROTECT: u32 = 5; // address, length, access, shootdown
+pub const ZERO: u32 = 6; // address, length
+pub const COPY: u32 = 7; // destination, source, length
+pub const FRAMES: u32 = 8; // zeroed extent, length, alignment
+pub const DROP_FRAMES: u32 = 9; // physical base, length
+pub const SHARE: u32 = 10; // VA, physical address, length, protection, huge
+pub const SNAPSHOT: u32 = 11; // physical destination, physical source, length
+pub const READ_FILE: u32 = 12; // file key, offset, physical destination, length
+pub const OVERLAY: u32 = 13; // physical destination, kernel buffer, length
+pub const READ_VIEW: u32 = 14; // kernel buffer, VA, length
+pub const STORE_PAIR: u32 = 15; // VA, first word, second word
+pub const LOAD_WORD: u32 = 16; // VA, returns the 64-bit word
+pub const ALLOC_SMALL: u32 = 17; // length including header, alignment, zero
+pub const FREE_SMALL: u32 = 18; // raw address, length
+pub const UNPINNED: u32 = 19; // address, length
+
+impl Host {
+    pub fn call(self, op: u32, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        let f = self.invoke;
+        return f(self.ctx, op, a, b, c, d, e);
+    }
+    pub fn done(self, op: u32, a: u64, b: u64) -> bool {
+        return self.call(op, a, b, 0, 0, 0) != 0;
+    }
+    pub fn release(self, a: u64, n: u64) { let _ = self.done(RELEASE_VA, a, n); }
+    pub fn map(self, a: u64, n: u64, access: u32, huge: bool) -> bool {
+        var pos = 0u64;
+        while pos < n {
+            var step = min(HUGE, n - pos);
+            if huge && step == HUGE && (a + pos) % HUGE == 0 && self.call(MAP_ZERO, a + pos, step, access as u64, 1, 0) != 0 {
+                pos += step;
+                continue;
+            }
+            while self.call(MAP_ZERO, a + pos, step, access as u64, 0, 0) == 0 {
+                if step == PAGE {
+                    if pos > 0 { let _ = self.done(DECOMMIT, a, pos); }
+                    return false;
+                }
+                step = (step / (PAGE * 2)) * PAGE;
+            }
+            pos += step;
+        }
+        return true;
+    }
+}
+pub fn down(a: u64, unit: u64) -> u64 { return a - a % unit; }
+pub fn up(a: u64, unit: u64) -> u64 {
+    if a > u64.MAX - (unit - 1) { return 0; }
+    return down(a + (unit - 1), unit);
+}
+pub fn bucket(n: u64) -> u64 {
+    if n > 524288 { return up(n, HUGE); }
+    var cap = GRAN;
+    while cap < n { cap *= 2; }
+    return cap;
+}
+pub fn physical(p: u32) -> u32 {
+    if (p & GUARD) != 0 { return 1; }
+    return p & 255;
+}
+pub fn normalize(p: u32) -> u32 {
+    let a = p & 255;
+    if a == 16 { return RX | (p & GUARD); }
+    if a == 1 || a == 2 || a == RW || a == RX || a == RWX { return p & 511; }
+    return 0;
+}
+pub fn fits(cap: u64, n: u64) -> bool { return cap >= n && cap - n <= max(n / 2, HUGE); }

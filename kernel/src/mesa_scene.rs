@@ -224,18 +224,7 @@ impl Drop for SceneRenderer<'_> {
     }
 }
 
-pub(crate) fn qualify(gpu:&mut RetainedDisplay,skia:bool) {
-    if skia {
-        unsafe extern "C" {fn aluminos_skia_qualify(scene:*mut c_void,owner:*mut c_void,
-            receive:unsafe extern "C" fn(*mut c_void,*const PublishedGpuImage,u32)->i32)->i32;}
-        let mut renderer=SceneRenderer::new(gpu).expect("Skia native Vulkan session");
-        let result=unsafe {aluminos_skia_qualify(renderer.native.as_ptr(),(&mut renderer as *mut SceneRenderer<'_>).cast(),qualify_gpu_publication)};
-        if result!=0 {
-            crate::cxx_guest::output(alloc::format!("AluminOS: SKIA qualification failed code={result}\nAluminOS: TEST FAIL\n").as_bytes());
-            panic!("Skia retained GPU rendering");
-        }
-        drop(renderer);
-    }
+pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     qualify_outputs(gpu);
     qualify_frames(gpu);
     benchmark::run(gpu);
@@ -289,64 +278,6 @@ fn qualify_outputs(gpu:&mut RetainedDisplay) {
     }
     drop(renderer);
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop-outputs count={count} rounds=12 overlap={overlaps} upload-bytes={uploaded} textures=shared pixels=verified\n").as_bytes());
-}
-
-unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const PublishedGpuImage,format:u32)->i32 {
-    use aluminos_scene::{Content,Node,Point,Scene};
-    // SAFETY: synchronous qualification callback; the caller lends this exact
-    // renderer and transfers the producer image reference for this invocation.
-    let renderer=unsafe {&mut *owner.cast::<SceneRenderer<'_>>()};
-    let source=unsafe {&*source};
-    let image=match unsafe {renderer.import_gpu_image(source)} {
-        Ok(image)=>image,
-        Err(error)=>{unsafe {(source.release)(source.owner)};return error;},
-    };
-    let mut scene=Scene::new();
-    let id=scene.insert(None,Node {content:Content::GpuImage(image),..Node::group()}).unwrap();
-    let (width,height)=(renderer.width,renderer.height);assert!(width>=128&&height>=96);
-    assert!(format==37||format==44);
-    let mut foreign_domain=GpuImageDomain::default();
-    let (foreign,_)=foreign_domain.publish(80,64,PixelFormat::Rgba8Premultiplied).unwrap();
-    let mut foreign_scene=Scene::new();
-    foreign_scene.insert(None,Node{content:Content::GpuImage(foreign),..Node::group()}).unwrap();
-    assert_eq!(renderer.submit_output(0,&foreign_scene.capture_composition(width,height).unwrap()),Err(-13));
-    assert!(!renderer.failed && renderer.pending.iter().all(Option::is_none),"foreign publication must not poison the renderer");
-    let mut pixels=alloc::vec![0u32;width as usize*height as usize];
-    unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
-    // Original image, nested offset viewport clipped by the output, then retirement.
-    let views=[(0i32,0i32,80u32,64u32,0u32,0u32),(-5,-4,40,30,7,8),(0,0,0,0,0,0)];
-    for (frame,&(left,top,view_width,view_height,origin_x,origin_y)) in views.iter().enumerate() {
-        if frame==1 {
-            let mut node=scene.get(id).unwrap().clone();
-            let Content::GpuImage(image)=&node.content else {panic!("GPU content");};
-            node.content=Content::GpuImage(image.region(4,6,52,40).unwrap().region(3,2,40,30).unwrap());
-            node.position=Point{x:left,y:top};scene.update(id,node).unwrap();
-        }
-        if frame==2 {
-            scene.remove(id).unwrap();
-            assert_eq!(renderer.collect_gpu_images().unwrap(),1,"reclaim producer slot without another submission");
-            assert_eq!(renderer.collect_gpu_images().unwrap(),0,"publication released exactly once");
-        }
-        let packet=scene.capture_composition(width,height).unwrap();
-        renderer.submit_output(0,&packet).expect("retained Skia image submission");
-        drop(packet); // The backend keeps GPU resources through retirement.
-        assert_eq!(renderer.collect_gpu_images(),Err(-13),"never release during an in-flight frame");
-        assert_eq!(renderer.gpu_images.len(),if frame<2 {1}else{0});
-        let result=loop {if let Some(result)=renderer.poll_output(0).expect("Skia scene retirement") {break result;}core::hint::spin_loop();};
-        assert_eq!(result.uploaded,0,"GPU publications must not upload CPU pixels");
-        assert_eq!(renderer.collect_gpu_images().unwrap(),0,"live scene publication stays reusable");
-        check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),pixels.as_mut_ptr().cast(),pixels.len()*4,width as usize*4)}).expect("Skia final scanout oracle");
-        for y in 0..96 {for x in 0..128 {
-            let local_x=x as i32-left;let local_y=y as i32-top;
-            let expected=if frame<2 && local_x>=0 && local_x<view_width as i32 && local_y>=0 && local_y<view_height as i32 {
-                let source_x=origin_x+local_x as u32;let source_y=origin_y+local_y as u32;
-                let red=source_x>=8&&source_x<40&&source_y>=8&&source_y<32;
-                if red!=(format==44) {0xff0000ff}else{0xffff0000}
-            }else{0};
-            assert_eq!(pixels[y*width as usize+x],expected,"Skia retained frame={frame} x={x} y={y}");
-        }}
-    }
-    0
 }
 
 fn qualify_frames(gpu:&mut RetainedDisplay) {

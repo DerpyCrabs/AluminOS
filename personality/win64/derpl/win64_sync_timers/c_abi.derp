@@ -1,3 +1,4 @@
+import std.kernel.alloc.{ LinearSlabPool };
 import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
 import model.{
     MAX_WAITABLE_TIMERS, MAX_POOL_WORK, MAX_POOL_TIMERS, MAX_POOL_WAITS, DUE_BATCH_CAP,
@@ -19,7 +20,6 @@ pub const WST_MAX_POOL_WAITS: usize = MAX_POOL_WAITS;
 pub const WST_POOL_HANDLE_BASE: u64 = POOL_HANDLE_BASE;
 
 pub linear struct WaitableTimerLease {
-    handle: u64,
     manual_reset: bool,
     armed: bool,
     deadline_ns: u64,
@@ -30,7 +30,6 @@ pub linear struct WaitableTimerLease {
 }
 
 pub linear struct PoolWorkLease {
-    id: u64,
     pfn: u64,
     ctx: u64,
     pending: u32,
@@ -39,7 +38,6 @@ pub linear struct PoolWorkLease {
 }
 
 pub linear struct PoolTimerLease {
-    id: u64,
     pfn: u64,
     ctx: u64,
     armed: bool,
@@ -52,7 +50,6 @@ pub linear struct PoolTimerLease {
 }
 
 pub linear struct PoolWaitLease {
-    id: u64,
     pfn: u64,
     ctx: u64,
     handle: u64,
@@ -64,54 +61,145 @@ pub linear struct PoolWaitLease {
     generation: u64,
 }
 
-enum WtmSlot { Empty, Live(WaitableTimerLease) }
-enum WorkSlot { Empty, Live(PoolWorkLease) }
-enum PoolTimerSlot { Empty, Live(PoolTimerLease) }
-enum PoolWaitSlot { Empty, Live(PoolWaitLease) }
-
-struct WtmTable {
-    slots: [WtmSlot; MAX_WAITABLE_TIMERS],
+@max_stack(4096)
+fn slot_index(group: usize, bit: usize) -> usize
+requires(group < 16usize && bit < 16usize)
+ensures(result < 256usize)
+ensures(result / 16usize == group)
+ensures(result % 16usize == bit) {
+    return group * 16usize + bit;
 }
 
-struct WorkTable {
-    slots: [WorkSlot; MAX_POOL_WORK],
+@max_stack(4096)
+fn slot_mask(bit: usize) -> u32
+requires(bit < 16usize)
+ensures(result != 0u32 && result <= 0x8000u32)
+ensures((result & (result - 1u32)) == 0u32)
+ensures(result == (1u32 << (bit as u32))) {
+    return 1u32 << (bit as u32);
 }
 
-struct PoolTimerTable {
-    slots: [PoolTimerSlot; MAX_POOL_TIMERS],
+// Derp 0.26 cannot evaluate the LinearSlabPool constructor loop statically.
+// Lazily construct 16-entry slabs to bound the stack cost of first use.
+// Keep keys in poll order so that recycling a slab entry cannot reorder a
+// waitable timer batch. A zero key and local index 16 denote a vacant slot.
+struct TimerTable[linear T] {
+    groups: [Option[LinearSlabPool[T, 16]]; 16],
+    available: u32,
+    free_bits: [u32; 16],
+    local: [usize; 256],
+    keys: [u64; 256],
 }
 
-struct PoolWaitTable {
-    slots: [PoolWaitSlot; MAX_POOL_WAITS],
+@max_stack(4096)
+impl[linear T] TimerTable[T] {
+    fn new() -> TimerTable[T] {
+        return TimerTable::[T] {
+            groups: [None; 16],
+            available: 0xffffu32,
+            free_bits: [0xffffu32; 16],
+            local: [16usize; 256],
+            keys: [0u64; 256],
+        };
+    }
+
+    fn find(self, key: u64) -> usize
+    ensures(result <= 256usize)
+    ensures(key != 0u64 || result == 256usize) {
+        if key == 0u64 { return 256usize; }
+        var i = 0usize;
+        while i < 256usize
+        invariant(i <= 256usize)
+        decreases(256usize - i) {
+            if self.keys[i] == key { return i; }
+            i += 1usize;
+        }
+        return 256usize;
+    }
+
+    fn alloc(inout self, key: u64, own value: T) -> Option[T] {
+        let group = trailing_zeros(self.available) as usize;
+        if group >= 16usize || key == 0u64 { return Some(move value); }
+        let bit = trailing_zeros(self.free_bits[group]) as usize;
+        if bit >= 16usize { return Some(move value); }
+        let idx = slot_index(group, bit);
+        if let None = self.groups[group] {
+            let slot = inout self.groups[group];
+            match move slot {
+                None => { slot = Some(LinearSlabPool::[T, 16].new()); },
+                Some(pool) => { slot = Some(move pool); },
+            }
+        }
+        if let Some(pool) = inout self.groups[group] {
+            match pool.alloc(move value) {
+                Ok(local) => {
+                    self.keys[idx] = key;
+                    self.local[idx] = local;
+                    self.free_bits[group] &= ~slot_mask(bit);
+                    if self.free_bits[group] == 0u32 { self.available &= ~slot_mask(group); }
+                    return None;
+                },
+                Err(lease) => return Some(move lease),
+            }
+        }
+        return Some(move value);
+    }
+
+    fn free(inout self, idx: usize) -> Option[T]
+    requires(idx <= 256usize) {
+        if idx >= 256usize { return None; }
+        let group = idx / 16usize;
+        if let Some(pool) = inout self.groups[group] {
+            if let Some(lease) = pool.free(self.local[idx]) {
+                self.keys[idx] = 0u64;
+                self.local[idx] = 16usize;
+                self.free_bits[group] |= slot_mask(idx % 16usize);
+                self.available |= slot_mask(group);
+                return Some(move lease);
+            }
+        }
+        return None;
+    }
+
+    fn with[R](self, idx: usize, read: inout scoped fn(T) -> R) -> Option[R]
+    requires(idx <= 256usize) {
+        if idx < 256usize {
+            if let Some(pool) = self.groups[idx / 16usize] {
+                return pool.with::[R](self.local[idx], read);
+            }
+        }
+        return None;
+    }
+
+    fn with_mut[R](inout self, idx: usize, edit: inout scoped fn(inout T) -> R) -> Option[R]
+    requires(idx <= 256usize) {
+        if idx < 256usize {
+            if let Some(pool) = inout self.groups[idx / 16usize] {
+                return pool.with_mut::[R](self.local[idx], edit);
+            }
+        }
+        return None;
+    }
 }
 
 static WTM_ARMED_COUNT: AtomicU32 = AtomicU32.new(0u32);
 static NEXT_POOL_HANDLE: AtomicU64 = AtomicU64.new(POOL_HANDLE_BASE);
 
-static WTM_TABLE: StaticIrqLinearOrderedMutex[WtmTable, 1] =
-StaticIrqLinearOrderedMutex::[WtmTable, 1].new(WtmTable {
-        slots: [WtmSlot.Empty; MAX_WAITABLE_TIMERS],
-    });
+static WTM_TABLE: StaticIrqLinearOrderedMutex[TimerTable[WaitableTimerLease], 1] =
+StaticIrqLinearOrderedMutex::[TimerTable[WaitableTimerLease], 1].new(TimerTable::[WaitableTimerLease].new());
 
-static WORK_TABLE: StaticIrqLinearOrderedMutex[WorkTable, 2] =
-StaticIrqLinearOrderedMutex::[WorkTable, 2].new(WorkTable {
-        slots: [WorkSlot.Empty; MAX_POOL_WORK],
-    });
+static WORK_TABLE: StaticIrqLinearOrderedMutex[TimerTable[PoolWorkLease], 2] =
+StaticIrqLinearOrderedMutex::[TimerTable[PoolWorkLease], 2].new(TimerTable::[PoolWorkLease].new());
 
-static POOL_TIMER_TABLE: StaticIrqLinearOrderedMutex[PoolTimerTable, 3] =
-StaticIrqLinearOrderedMutex::[PoolTimerTable, 3].new(PoolTimerTable {
-        slots: [PoolTimerSlot.Empty; MAX_POOL_TIMERS],
-    });
+static POOL_TIMER_TABLE: StaticIrqLinearOrderedMutex[TimerTable[PoolTimerLease], 3] =
+StaticIrqLinearOrderedMutex::[TimerTable[PoolTimerLease], 3].new(TimerTable::[PoolTimerLease].new());
 
-static POOL_WAIT_TABLE: StaticIrqLinearOrderedMutex[PoolWaitTable, 4] =
-StaticIrqLinearOrderedMutex::[PoolWaitTable, 4].new(PoolWaitTable {
-        slots: [PoolWaitSlot.Empty; MAX_POOL_WAITS],
-    });
+static POOL_WAIT_TABLE: StaticIrqLinearOrderedMutex[TimerTable[PoolWaitLease], 4] =
+StaticIrqLinearOrderedMutex::[TimerTable[PoolWaitLease], 4].new(TimerTable::[PoolWaitLease].new());
 
 @max_stack(4096)
 fn retire_waitable_timer(own lease: WaitableTimerLease) {
     let WaitableTimerLease {
-        handle: _,
         manual_reset: _,
         armed: _,
         deadline_ns: _,
@@ -125,7 +213,6 @@ fn retire_waitable_timer(own lease: WaitableTimerLease) {
 @max_stack(4096)
 fn retire_pool_work(own lease: PoolWorkLease) {
     let PoolWorkLease {
-        id: _,
         pfn: _,
         ctx: _,
         pending: _,
@@ -137,7 +224,6 @@ fn retire_pool_work(own lease: PoolWorkLease) {
 @max_stack(4096)
 fn retire_pool_timer(own lease: PoolTimerLease) {
     let PoolTimerLease {
-        id: _,
         pfn: _,
         ctx: _,
         armed: _,
@@ -153,7 +239,6 @@ fn retire_pool_timer(own lease: PoolTimerLease) {
 @max_stack(4096)
 fn retire_pool_wait(own lease: PoolWaitLease) {
     let PoolWaitLease {
-        id: _,
         pfn: _,
         ctx: _,
         handle: _,
@@ -177,16 +262,14 @@ ensures(result == 0u64 || result >= POOL_HANDLE_BASE) {
 }
 
 @max_stack(4096)
-fn sync_wtm_armed_count(t: WtmTable) {
+fn sync_wtm_armed_count(t: TimerTable[WaitableTimerLease]) {
     var armed = 0u32;
     var i = 0usize;
     while i < MAX_WAITABLE_TIMERS
     invariant(i <= MAX_WAITABLE_TIMERS && armed <= i as u32)
     decreases(MAX_WAITABLE_TIMERS - i) {
-        if let WtmSlot.Live(entry) = t.slots[i] {
-            if entry.armed {
-                armed += 1u32;
-            }
+        if let Some(true) = t.with::[bool](i, |entry| { return entry.armed; }) {
+            armed += 1u32;
         }
         i += 1usize;
     }
@@ -224,62 +307,37 @@ pub fn wtm_armed_count() -> u32 {
 }
 
 @max_stack(4096)
+fn new_waitable_timer(manual_reset: bool) -> WaitableTimerLease
+ensures(result.manual_reset == manual_reset)
+ensures(!result.armed && result.generation == 0u64)
+ensures(result.deadline_ns == 0u64 && result.period_ns == 0u64)
+ensures(result.completion == 0u64 && result.arg == 0u64) {
+    return WaitableTimerLease {
+        manual_reset: manual_reset, armed: false,
+        deadline_ns: 0u64, period_ns: 0u64, completion: 0u64, arg: 0u64, generation: 0u64,
+    };
+}
+
+@max_stack(4096)
 @export("C")
 pub fn wtm_register(handle: u64, manual_reset: bool) -> bool can(LockLevel <= 1) {
     if handle == 0u64 {
         return false;
     }
     return WTM_TABLE.with::[bool](|inout t| {
-            var existing = MAX_WAITABLE_TIMERS;
-            var free = MAX_WAITABLE_TIMERS;
-            var i = 0usize;
-            while i < MAX_WAITABLE_TIMERS
-            invariant(i <= MAX_WAITABLE_TIMERS)
-            invariant(existing <= MAX_WAITABLE_TIMERS && free <= MAX_WAITABLE_TIMERS)
-            decreases(MAX_WAITABLE_TIMERS - i) {
-                if let WtmSlot.Live(entry) = t.slots[i] {
-                    if entry.handle == handle {
-                        existing = i;
-                        break;
-                    }
-                } else if free == MAX_WAITABLE_TIMERS {
-                    free = i;
-                }
-                i += 1usize;
+            let existing = t.find(handle);
+            // Re-registration resets the existing timer in its original poll position.
+            if let Some(_) = t.with_mut::[()](existing, |inout timer| {
+                let old = move timer;
+                timer = new_waitable_timer(manual_reset);
+                retire_waitable_timer(move old);
+            }) {
+                sync_wtm_armed_count(t);
+                return true;
             }
-            let target = if existing < MAX_WAITABLE_TIMERS { existing } else { free };
-            if target >= MAX_WAITABLE_TIMERS {
+            if let Some(rejected) = t.alloc(handle, new_waitable_timer(manual_reset)) {
+                retire_waitable_timer(move rejected);
                 return false;
-            }
-            {
-                let slot = inout t.slots[target];
-                match move slot {
-                    WtmSlot.Empty => {
-                        slot = WtmSlot.Live(WaitableTimerLease {
-                            handle: handle,
-                            manual_reset: manual_reset,
-                            armed: false,
-                            deadline_ns: 0u64,
-                            period_ns: 0u64,
-                            completion: 0u64,
-                            arg: 0u64,
-                            generation: 0u64,
-                        });
-                    },
-                    WtmSlot.Live(old) => {
-                        retire_waitable_timer(move old);
-                        slot = WtmSlot.Live(WaitableTimerLease {
-                            handle: handle,
-                            manual_reset: manual_reset,
-                            armed: false,
-                            deadline_ns: 0u64,
-                            period_ns: 0u64,
-                            completion: 0u64,
-                            arg: 0u64,
-                            generation: 0u64,
-                        });
-                    },
-                }
             }
             sync_wtm_armed_count(t);
             return true;
@@ -293,30 +351,13 @@ pub fn wtm_forget(handle: u64) -> bool can(LockLevel <= 1) {
         return false;
     }
     return WTM_TABLE.with::[bool](|inout t| {
-            var found = false;
-            var i = 0usize;
-            while i < MAX_WAITABLE_TIMERS
-            invariant(i <= MAX_WAITABLE_TIMERS)
-            decreases(MAX_WAITABLE_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WtmSlot.Empty => { slot = WtmSlot.Empty; },
-                    WtmSlot.Live(entry) => {
-                        if entry.handle == handle {
-                            retire_waitable_timer(move entry);
-                            slot = WtmSlot.Empty;
-                            found = true;
-                            break;
-                        }
-                        slot = WtmSlot.Live(move entry);
-                    },
-                }
-                i += 1usize;
-            }
-            if found {
+            let idx = t.find(handle);
+            if let Some(lease) = t.free(idx) {
+                retire_waitable_timer(move lease);
                 sync_wtm_armed_count(t);
+                return true;
             }
-            return found;
+            return false;
         });
 }
 
@@ -340,53 +381,31 @@ pub fn wtm_arm(
     let deadline_ns = compute_deadline_ns(now_ns, now_filetime, raw_due);
     let period_ns = period_ms_i32_to_ns(period_ms);
     return WTM_TABLE.with::[WtmArmResult](|inout t| {
-            var res = WtmArmResult { error: ERROR_INVALID_HANDLE, ..default };
-            var matched = false;
-            var i = 0usize;
-            while i < MAX_WAITABLE_TIMERS
-            invariant(i <= MAX_WAITABLE_TIMERS)
-            decreases(MAX_WAITABLE_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WtmSlot.Empty => { slot = WtmSlot.Empty; },
-                    WtmSlot.Live(e) => {
-                        if e.handle == handle {
-                            var timer = move e;
-                            timer.generation = wrapping_inc_u64(timer.generation);
-                            let gen = timer.generation;
-                            let manual = timer.manual_reset;
-                            timer.deadline_ns = deadline_ns;
-                            timer.period_ns = period_ns;
-                            timer.completion = completion;
-                            timer.arg = arg;
-                            timer.armed = true;
-                            let due_now = deadline_ns <= now_ns;
-                            if due_now {
-                                if period_ns > 0u64 {
-                                    timer.deadline_ns = advance_periodic(deadline_ns, now_ns, period_ns);
-                                } else {
-                                    timer.armed = false;
-                                }
-                            }
-                            slot = WtmSlot.Live(move timer);
-                            res = WtmArmResult {
-                                error: ERROR_SUCCESS,
-                                due_now: due_now,
-                                manual_reset: manual,
-                                generation: gen,
-                            };
-                            matched = true;
-                            break;
-                        }
-                        slot = WtmSlot.Live(move e);
-                    },
+            let idx = t.find(handle);
+            if let Some(result) = t.with_mut::[WtmArmResult](idx, |inout timer| {
+                timer.generation = wrapping_inc_u64(timer.generation);
+                timer.deadline_ns = deadline_ns;
+                timer.period_ns = period_ns;
+                timer.completion = completion;
+                timer.arg = arg;
+                timer.armed = true;
+                let due_now = deadline_ns <= now_ns;
+                if due_now {
+                    if period_ns > 0u64 {
+                        timer.deadline_ns = advance_periodic(deadline_ns, now_ns, period_ns);
+                    } else {
+                        timer.armed = false;
+                    }
                 }
-                i += 1usize;
-            }
-            if matched {
+                return WtmArmResult {
+                    error: ERROR_SUCCESS, due_now: due_now,
+                    manual_reset: timer.manual_reset, generation: timer.generation,
+                };
+            }) {
                 sync_wtm_armed_count(t);
+                return result;
             }
-            return res;
+            return WtmArmResult { error: ERROR_INVALID_HANDLE, ..default };
         });
 }
 
@@ -397,38 +416,28 @@ pub fn wtm_cancel(handle: u64) -> u32 can(LockLevel <= 1) {
         return ERROR_INVALID_HANDLE;
     }
     return WTM_TABLE.with::[u32](|inout t| {
-            var matched = false;
-            var i = 0usize;
-            while i < MAX_WAITABLE_TIMERS
-            invariant(i <= MAX_WAITABLE_TIMERS)
-            decreases(MAX_WAITABLE_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WtmSlot.Empty => { slot = WtmSlot.Empty; },
-                    WtmSlot.Live(e) => {
-                        if e.handle == handle {
-                            var timer = move e;
-                            timer.armed = false;
-                            timer.deadline_ns = 0u64;
-                            timer.period_ns = 0u64;
-                            timer.completion = 0u64;
-                            timer.arg = 0u64;
-                            timer.generation = wrapping_inc_u64(timer.generation);
-                            slot = WtmSlot.Live(move timer);
-                            matched = true;
-                            break;
-                        }
-                        slot = WtmSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(handle);
+            if let Some(_) = t.with_mut::[()](idx, |inout timer| {
+                timer.armed = false;
+                timer.deadline_ns = 0u64;
+                timer.period_ns = 0u64;
+                timer.completion = 0u64;
+                timer.arg = 0u64;
+                timer.generation = wrapping_inc_u64(timer.generation);
+            }) {
+                sync_wtm_armed_count(t);
+                return ERROR_SUCCESS;
             }
-            if !matched {
-                return ERROR_INVALID_HANDLE;
-            }
-            sync_wtm_armed_count(t);
-            return ERROR_SUCCESS;
+            return ERROR_INVALID_HANDLE;
         });
+}
+
+struct PollResult {
+    fired: bool,
+    completion: u64,
+    arg: u64,
+    armed: bool,
+    deadline_ns: u64,
 }
 
 @max_stack(4096)
@@ -449,37 +458,34 @@ pub fn wtm_poll_due(now_ns: u64, inout out: WtmDueBatch) can(LockLevel <= 1) {
             while i < MAX_WAITABLE_TIMERS
             invariant(i <= MAX_WAITABLE_TIMERS && count <= DUE_BATCH_CAP && armed_total <= i as u32)
             decreases(MAX_WAITABLE_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WtmSlot.Empty => { slot = WtmSlot.Empty; },
-                    WtmSlot.Live(e) => {
-                        var timer = move e;
-                        if timer.armed {
-                            if timer.deadline_ns <= now_ns && count < DUE_BATCH_CAP {
-                                out.handles[count] = timer.handle;
-                                out.completions[count] = timer.completion;
-                                out.args[count] = timer.arg;
-                                count += 1usize;
-                                if timer.period_ns > 0u64 {
-                                    timer.deadline_ns = advance_periodic(timer.deadline_ns, now_ns, timer.period_ns);
-                                    if !has_next || timer.deadline_ns < next_deadline {
-                                        next_deadline = timer.deadline_ns;
-                                        has_next = true;
-                                    }
-                                    armed_total += 1u32;
-                                } else {
-                                    timer.armed = false;
-                                }
-                            } else {
-                                if !has_next || timer.deadline_ns < next_deadline {
-                                    next_deadline = timer.deadline_ns;
-                                    has_next = true;
-                                }
-                                armed_total += 1u32;
-                            }
+                let room = count < DUE_BATCH_CAP;
+                if let Some(result) = t.with_mut::[PollResult](i, |inout timer| {
+                    let fired = timer.armed && timer.deadline_ns <= now_ns && room;
+                    if fired {
+                        if timer.period_ns > 0u64 {
+                            timer.deadline_ns = advance_periodic(timer.deadline_ns, now_ns, timer.period_ns);
+                        } else {
+                            timer.armed = false;
                         }
-                        slot = WtmSlot.Live(move timer);
-                    },
+                    }
+                    return PollResult {
+                        fired: fired, completion: timer.completion, arg: timer.arg,
+                        armed: timer.armed, deadline_ns: timer.deadline_ns,
+                    };
+                }) {
+                    if result.fired && count < DUE_BATCH_CAP {
+                        out.handles[count] = t.keys[i];
+                        out.completions[count] = result.completion;
+                        out.args[count] = result.arg;
+                        count += 1usize;
+                    }
+                    if result.armed {
+                        if !has_next || result.deadline_ns < next_deadline {
+                            next_deadline = result.deadline_ns;
+                            has_next = true;
+                        }
+                        armed_total += 1u32;
+                    }
                 }
                 i += 1usize;
             }
@@ -502,33 +508,20 @@ pub fn wtp_work_create(pfn: u64, ctx: u64) -> u64 can(LockLevel <= 2) {
         return 0u64;
     }
     return WORK_TABLE.with::[u64](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => {
-                        let id = alloc_pool_handle();
-                        if id == 0u64 {
-                            slot = WorkSlot.Empty;
-                            return 0u64;
-                        }
-                        slot = WorkSlot.Live(PoolWorkLease {
-                            id: id,
-                            pfn: pfn,
-                            ctx: ctx,
-                            pending: 0u32,
-                            active: 0u32,
-                            closing: false,
-                        });
-                        return id;
-                    },
-                    WorkSlot.Live(e) => { slot = WorkSlot.Live(move e); },
-                }
-                i += 1usize;
+            if t.available == 0u32 { return 0u64; }
+            let id = alloc_pool_handle();
+            if id == 0u64 { return 0u64; }
+            if let Some(rejected) = t.alloc(id, PoolWorkLease {
+                pfn: pfn,
+                ctx: ctx,
+                pending: 0u32,
+                active: 0u32,
+                closing: false,
+            }) {
+                retire_pool_work(move rejected);
+                return 0u64;
             }
-            return 0u64;
+            return id;
         });
 }
 
@@ -539,28 +532,15 @@ pub fn wtp_work_submit(id: u64) -> bool can(LockLevel <= 2) {
         return false;
     }
     return WORK_TABLE.with::[bool](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => { slot = WorkSlot.Empty; },
-                    WorkSlot.Live(e) => {
-                        if e.id == id {
-                            var work = move e;
-                            if work.closing {
-                                slot = WorkSlot.Live(move work);
-                                return false;
-                            }
-                            work.pending = sat_inc_u32(work.pending);
-                            slot = WorkSlot.Live(move work);
-                            return true;
-                        }
-                        slot = WorkSlot.Live(move e);
-                    },
+            let idx = t.find(id);
+            if let Some(result) = t.with_mut::[bool](idx, |inout work| {
+                if work.closing {
+                    return false;
                 }
-                i += 1usize;
+                work.pending = sat_inc_u32(work.pending);
+                return true;
+            }) {
+                return result;
             }
             return false;
         });
@@ -573,31 +553,18 @@ pub fn wtp_work_claim(id: u64) -> WtpJob can(LockLevel <= 2) {
         return WtpJob { ..default };
     }
     return WORK_TABLE.with::[WtpJob](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => { slot = WorkSlot.Empty; },
-                    WorkSlot.Live(e) => {
-                        if e.id == id {
-                            var work = move e;
-                            if work.pending == 0u32 {
-                                slot = WorkSlot.Live(move work);
-                                return WtpJob { ..default };
-                            }
-                            work.pending -= 1u32;
-                            work.active = sat_inc_u32(work.active);
-                            let pfn = work.pfn;
-                            let ctx = work.ctx;
-                            slot = WorkSlot.Live(move work);
-                            return WtpJob { found: true, pfn: pfn, ctx: ctx };
-                        }
-                        slot = WorkSlot.Live(move e);
-                    },
+            let idx = t.find(id);
+            if let Some(result) = t.with_mut::[WtpJob](idx, |inout work| {
+                if work.pending == 0u32 {
+                    return WtpJob { ..default };
                 }
-                i += 1usize;
+                work.pending -= 1u32;
+                work.active = sat_inc_u32(work.active);
+                let pfn = work.pfn;
+                let ctx = work.ctx;
+                return WtpJob { found: true, pfn: pfn, ctx: ctx };
+            }) {
+                return result;
             }
             return WtpJob { ..default };
         });
@@ -610,29 +577,12 @@ pub fn wtp_work_finish(id: u64) can(LockLevel <= 2) {
         return;
     }
     let _ = WORK_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => { slot = WorkSlot.Empty; },
-                    WorkSlot.Live(e) => {
-                        if e.id == id {
-                            var work = move e;
-                            work.active = sat_dec_u32(work.active);
-                            if work.closing && work.active == 0u32 && work.pending == 0u32 {
-                                retire_pool_work(move work);
-                                slot = WorkSlot.Empty;
-                            } else {
-                                slot = WorkSlot.Live(move work);
-                            }
-                            return 0u32;
-                        }
-                        slot = WorkSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout work| {
+                work.active = sat_dec_u32(work.active);
+                return work.closing && work.active == 0u32 && work.pending == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_work(move lease); }
             }
             return 0u32;
         });
@@ -645,29 +595,12 @@ pub fn wtp_work_cancel_pending(id: u64) can(LockLevel <= 2) {
         return;
     }
     let _ = WORK_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => { slot = WorkSlot.Empty; },
-                    WorkSlot.Live(e) => {
-                        if e.id == id {
-                            var work = move e;
-                            work.pending = 0u32;
-                            if work.closing && work.active == 0u32 {
-                                retire_pool_work(move work);
-                                slot = WorkSlot.Empty;
-                            } else {
-                                slot = WorkSlot.Live(move work);
-                            }
-                            return 0u32;
-                        }
-                        slot = WorkSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout work| {
+                work.pending = 0u32;
+                return work.closing && work.active == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_work(move lease); }
             }
             return 0u32;
         });
@@ -680,16 +613,11 @@ pub fn wtp_work_is_busy(id: u64) -> bool can(LockLevel <= 2) {
         return false;
     }
     return WORK_TABLE.with::[bool](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                if let WorkSlot.Live(e) = t.slots[i] {
-                    if e.id == id {
-                        return e.pending > 0u32 || e.active > 0u32;
-                    }
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(result) = t.with::[bool](idx, |e| {
+                return e.pending > 0u32 || e.active > 0u32;
+            }) {
+                return result;
             }
             return false;
         });
@@ -702,29 +630,12 @@ pub fn wtp_work_close(id: u64) can(LockLevel <= 2) {
         return;
     }
     let _ = WORK_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WORK
-            invariant(i <= MAX_POOL_WORK)
-            decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => { slot = WorkSlot.Empty; },
-                    WorkSlot.Live(e) => {
-                        if e.id == id {
-                            if e.active == 0u32 && e.pending == 0u32 {
-                                retire_pool_work(move e);
-                                slot = WorkSlot.Empty;
-                            } else {
-                                var work = move e;
-                                work.closing = true;
-                                slot = WorkSlot.Live(move work);
-                            }
-                            return 0u32;
-                        }
-                        slot = WorkSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout work| {
+                work.closing = true;
+                return work.active == 0u32 && work.pending == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_work(move lease); }
             }
             return 0u32;
         });
@@ -741,37 +652,24 @@ pub fn wtp_timer_create(pfn: u64, ctx: u64) -> u64 can(LockLevel <= 3) {
         return 0u64;
     }
     return POOL_TIMER_TABLE.with::[u64](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => {
-                        let id = alloc_pool_handle();
-                        if id == 0u64 {
-                            slot = PoolTimerSlot.Empty;
-                            return 0u64;
-                        }
-                        slot = PoolTimerSlot.Live(PoolTimerLease {
-                            id: id,
-                            pfn: pfn,
-                            ctx: ctx,
-                            armed: false,
-                            deadline_ns: 0u64,
-                            period_ns: 0u64,
-                            window_ms: 0u32,
-                            active: 0u32,
-                            closing: false,
-                            generation: 0u64,
-                        });
-                        return id;
-                    },
-                    PoolTimerSlot.Live(e) => { slot = PoolTimerSlot.Live(move e); },
-                }
-                i += 1usize;
+            if t.available == 0u32 { return 0u64; }
+            let id = alloc_pool_handle();
+            if id == 0u64 { return 0u64; }
+            if let Some(rejected) = t.alloc(id, PoolTimerLease {
+                pfn: pfn,
+                ctx: ctx,
+                armed: false,
+                deadline_ns: 0u64,
+                period_ns: 0u64,
+                window_ms: 0u32,
+                active: 0u32,
+                closing: false,
+                generation: 0u64,
+            }) {
+                retire_pool_timer(move rejected);
+                return 0u64;
             }
-            return 0u64;
+            return id;
         });
 }
 
@@ -792,52 +690,37 @@ pub fn wtp_timer_set(
     let deadline_ns = if has_due { compute_deadline_ns(now_ns, now_filetime, raw_due) } else { 0u64 };
     let period_ns = period_ms_u32_to_ns(period_ms);
     return POOL_TIMER_TABLE.with::[WtpJob](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => { slot = PoolTimerSlot.Empty; },
-                    PoolTimerSlot.Live(e) => {
-                        if e.id == id {
-                            var timer = move e;
-                            if timer.closing {
-                                slot = PoolTimerSlot.Live(move timer);
-                                return WtpJob { ..default };
-                            }
-                            timer.generation = wrapping_inc_u64(timer.generation);
-                            if !has_due {
-                                timer.armed = false;
-                                timer.deadline_ns = 0u64;
-                                timer.period_ns = 0u64;
-                                timer.window_ms = 0u32;
-                                slot = PoolTimerSlot.Live(move timer);
-                                return WtpJob { ..default };
-                            }
-                            timer.deadline_ns = deadline_ns;
-                            timer.period_ns = period_ns;
-                            timer.window_ms = window_ms;
-                            timer.armed = true;
-                            if deadline_ns <= now_ns {
-                                if period_ns > 0u64 {
-                                    timer.deadline_ns = advance_periodic(deadline_ns, now_ns, period_ns);
-                                } else {
-                                    timer.armed = false;
-                                }
-                                timer.active = sat_inc_u32(timer.active);
-                                let pfn = timer.pfn;
-                                let ctx = timer.ctx;
-                                slot = PoolTimerSlot.Live(move timer);
-                                return WtpJob { found: true, pfn: pfn, ctx: ctx };
-                            }
-                            slot = PoolTimerSlot.Live(move timer);
-                            return WtpJob { ..default };
-                        }
-                        slot = PoolTimerSlot.Live(move e);
-                    },
+            let idx = t.find(id);
+            if let Some(result) = t.with_mut::[WtpJob](idx, |inout timer| {
+                if timer.closing {
+                    return WtpJob { ..default };
                 }
-                i += 1usize;
+                timer.generation = wrapping_inc_u64(timer.generation);
+                if !has_due {
+                    timer.armed = false;
+                    timer.deadline_ns = 0u64;
+                    timer.period_ns = 0u64;
+                    timer.window_ms = 0u32;
+                    return WtpJob { ..default };
+                }
+                timer.deadline_ns = deadline_ns;
+                timer.period_ns = period_ns;
+                timer.window_ms = window_ms;
+                timer.armed = true;
+                if deadline_ns <= now_ns {
+                    if period_ns > 0u64 {
+                        timer.deadline_ns = advance_periodic(deadline_ns, now_ns, period_ns);
+                    } else {
+                        timer.armed = false;
+                    }
+                    timer.active = sat_inc_u32(timer.active);
+                    let pfn = timer.pfn;
+                    let ctx = timer.ctx;
+                    return WtpJob { found: true, pfn: pfn, ctx: ctx };
+                }
+                return WtpJob { ..default };
+            }) {
+                return result;
             }
             return WtpJob { ..default };
         });
@@ -850,16 +733,11 @@ pub fn wtp_timer_is_set(id: u64) -> bool can(LockLevel <= 3) {
         return false;
     }
     return POOL_TIMER_TABLE.with::[bool](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                if let PoolTimerSlot.Live(e) = t.slots[i] {
-                    if e.id == id {
-                        return e.armed && !e.closing;
-                    }
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(result) = t.with::[bool](idx, |e| {
+                return e.armed && !e.closing;
+            }) {
+                return result;
             }
             return false;
         });
@@ -872,35 +750,22 @@ pub fn wtp_timer_try_fire(id: u64, now_ns: u64) -> WtpJob can(LockLevel <= 3) {
         return WtpJob { ..default };
     }
     return POOL_TIMER_TABLE.with::[WtpJob](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => { slot = PoolTimerSlot.Empty; },
-                    PoolTimerSlot.Live(e) => {
-                        if e.id == id {
-                            var timer = move e;
-                            if timer.closing || !timer.armed || timer.deadline_ns > now_ns {
-                                slot = PoolTimerSlot.Live(move timer);
-                                return WtpJob { ..default };
-                            }
-                            if timer.period_ns > 0u64 {
-                                timer.deadline_ns = advance_periodic(timer.deadline_ns, now_ns, timer.period_ns);
-                            } else {
-                                timer.armed = false;
-                            }
-                            timer.active = sat_inc_u32(timer.active);
-                            let pfn = timer.pfn;
-                            let ctx = timer.ctx;
-                            slot = PoolTimerSlot.Live(move timer);
-                            return WtpJob { found: true, pfn: pfn, ctx: ctx };
-                        }
-                        slot = PoolTimerSlot.Live(move e);
-                    },
+            let idx = t.find(id);
+            if let Some(result) = t.with_mut::[WtpJob](idx, |inout timer| {
+                if timer.closing || !timer.armed || timer.deadline_ns > now_ns {
+                    return WtpJob { ..default };
                 }
-                i += 1usize;
+                if timer.period_ns > 0u64 {
+                    timer.deadline_ns = advance_periodic(timer.deadline_ns, now_ns, timer.period_ns);
+                } else {
+                    timer.armed = false;
+                }
+                timer.active = sat_inc_u32(timer.active);
+                let pfn = timer.pfn;
+                let ctx = timer.ctx;
+                return WtpJob { found: true, pfn: pfn, ctx: ctx };
+            }) {
+                return result;
             }
             return WtpJob { ..default };
         });
@@ -913,29 +778,12 @@ pub fn wtp_timer_finish(id: u64) can(LockLevel <= 3) {
         return;
     }
     let _ = POOL_TIMER_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => { slot = PoolTimerSlot.Empty; },
-                    PoolTimerSlot.Live(e) => {
-                        if e.id == id {
-                            var timer = move e;
-                            timer.active = sat_dec_u32(timer.active);
-                            if timer.closing && timer.active == 0u32 {
-                                retire_pool_timer(move timer);
-                                slot = PoolTimerSlot.Empty;
-                            } else {
-                                slot = PoolTimerSlot.Live(move timer);
-                            }
-                            return 0u32;
-                        }
-                        slot = PoolTimerSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout timer| {
+                timer.active = sat_dec_u32(timer.active);
+                return timer.closing && timer.active == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_timer(move lease); }
             }
             return 0u32;
         });
@@ -948,28 +796,13 @@ pub fn wtp_timer_cancel(id: u64) can(LockLevel <= 3) {
         return;
     }
     let _ = POOL_TIMER_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => { slot = PoolTimerSlot.Empty; },
-                    PoolTimerSlot.Live(e) => {
-                        if e.id == id {
-                            var timer = move e;
-                            timer.armed = false;
-                            timer.period_ns = 0u64;
-                            timer.deadline_ns = 0u64;
-                            timer.generation = wrapping_inc_u64(timer.generation);
-                            slot = PoolTimerSlot.Live(move timer);
-                            return 0u32;
-                        }
-                        slot = PoolTimerSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
-            }
+            let idx = t.find(id);
+            let _ = t.with_mut::[()](idx, |inout timer| {
+                timer.armed = false;
+                timer.period_ns = 0u64;
+                timer.deadline_ns = 0u64;
+                timer.generation = wrapping_inc_u64(timer.generation);
+            });
             return 0u32;
         });
 }
@@ -989,22 +822,17 @@ pub fn wtp_timer_state(
         return false;
     }
     return POOL_TIMER_TABLE.with::[bool](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                if let PoolTimerSlot.Live(e) = t.slots[i] {
-                    if e.id == id {
-                        if e.closing && e.active == 0u32 {
-                            return false;
-                        }
-                        has_deadline = e.armed && !e.closing;
-                        deadline_ns = if has_deadline { e.deadline_ns } else { 0u64 };
-                        active = e.active;
-                        return true;
-                    }
+            let idx = t.find(id);
+            if let Some(result) = t.with::[bool](idx, |e| {
+                if e.closing && e.active == 0u32 {
+                    return false;
                 }
-                i += 1usize;
+                has_deadline = e.armed && !e.closing;
+                deadline_ns = if has_deadline { e.deadline_ns } else { 0u64 };
+                active = e.active;
+                return true;
+            }) {
+                return result;
             }
             return false;
         });
@@ -1017,32 +845,15 @@ pub fn wtp_timer_close(id: u64) can(LockLevel <= 3) {
         return;
     }
     let _ = POOL_TIMER_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_TIMERS
-            invariant(i <= MAX_POOL_TIMERS)
-            decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => { slot = PoolTimerSlot.Empty; },
-                    PoolTimerSlot.Live(e) => {
-                        if e.id == id {
-                            var timer = move e;
-                            timer.armed = false;
-                            timer.period_ns = 0u64;
-                            timer.generation = wrapping_inc_u64(timer.generation);
-                            if timer.active == 0u32 {
-                                retire_pool_timer(move timer);
-                                slot = PoolTimerSlot.Empty;
-                            } else {
-                                timer.closing = true;
-                                slot = PoolTimerSlot.Live(move timer);
-                            }
-                            return 0u32;
-                        }
-                        slot = PoolTimerSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout timer| {
+                timer.armed = false;
+                timer.period_ns = 0u64;
+                timer.generation = wrapping_inc_u64(timer.generation);
+                timer.closing = true;
+                return timer.active == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_timer(move lease); }
             }
             return 0u32;
         });
@@ -1059,37 +870,24 @@ pub fn wtp_wait_create(pfn: u64, ctx: u64) -> u64 can(LockLevel <= 4) {
         return 0u64;
     }
     return POOL_WAIT_TABLE.with::[u64](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => {
-                        let id = alloc_pool_handle();
-                        if id == 0u64 {
-                            slot = PoolWaitSlot.Empty;
-                            return 0u64;
-                        }
-                        slot = PoolWaitSlot.Live(PoolWaitLease {
-                            id: id,
-                            pfn: pfn,
-                            ctx: ctx,
-                            handle: 0u64,
-                            armed: false,
-                            has_deadline: false,
-                            deadline_ns: 0u64,
-                            active: 0u32,
-                            closing: false,
-                            generation: 0u64,
-                        });
-                        return id;
-                    },
-                    PoolWaitSlot.Live(e) => { slot = PoolWaitSlot.Live(move e); },
-                }
-                i += 1usize;
+            if t.available == 0u32 { return 0u64; }
+            let id = alloc_pool_handle();
+            if id == 0u64 { return 0u64; }
+            if let Some(rejected) = t.alloc(id, PoolWaitLease {
+                pfn: pfn,
+                ctx: ctx,
+                handle: 0u64,
+                armed: false,
+                has_deadline: false,
+                deadline_ns: 0u64,
+                active: 0u32,
+                closing: false,
+                generation: 0u64,
+            }) {
+                retire_pool_wait(move rejected);
+                return 0u64;
             }
-            return 0u64;
+            return id;
         });
 }
 
@@ -1112,41 +910,27 @@ pub fn wtp_wait_set(
         0u64
     };
     return POOL_WAIT_TABLE.with::[bool](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => { slot = PoolWaitSlot.Empty; },
-                    PoolWaitSlot.Live(e) => {
-                        if e.id == id {
-                            var wait = move e;
-                            if handle == 0u64 {
-                                wait.armed = false;
-                                wait.handle = 0u64;
-                                wait.has_deadline = false;
-                                wait.deadline_ns = 0u64;
-                                wait.generation = wrapping_inc_u64(wait.generation);
-                                slot = PoolWaitSlot.Live(move wait);
-                                return false;
-                            }
-                            if wait.closing {
-                                slot = PoolWaitSlot.Live(move wait);
-                                return false;
-                            }
-                            wait.handle = handle;
-                            wait.has_deadline = has_due;
-                            wait.deadline_ns = deadline_ns;
-                            wait.armed = true;
-                            wait.generation = wrapping_inc_u64(wait.generation);
-                            slot = PoolWaitSlot.Live(move wait);
-                            return true;
-                        }
-                        slot = PoolWaitSlot.Live(move e);
-                    },
+            let idx = t.find(id);
+            if let Some(result) = t.with_mut::[bool](idx, |inout wait| {
+                if handle == 0u64 {
+                    wait.armed = false;
+                    wait.handle = 0u64;
+                    wait.has_deadline = false;
+                    wait.deadline_ns = 0u64;
+                    wait.generation = wrapping_inc_u64(wait.generation);
+                    return false;
                 }
-                i += 1usize;
+                if wait.closing {
+                    return false;
+                }
+                wait.handle = handle;
+                wait.has_deadline = has_due;
+                wait.deadline_ns = deadline_ns;
+                wait.armed = true;
+                wait.generation = wrapping_inc_u64(wait.generation);
+                return true;
+            }) {
+                return result;
             }
             return false;
         });
@@ -1159,25 +943,20 @@ pub fn wtp_wait_probe(id: u64) -> WtpWaitProbe can(LockLevel <= 4) {
         return WtpWaitProbe { ..default };
     }
     return POOL_WAIT_TABLE.with::[WtpWaitProbe](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                if let PoolWaitSlot.Live(e) = t.slots[i] {
-                    if e.id == id {
-                        if e.closing || !e.armed || e.handle == 0u64 {
-                            return WtpWaitProbe { ..default };
-                        }
-                        return WtpWaitProbe {
-                            armed: true,
-                            handle: e.handle,
-                            has_deadline: e.has_deadline,
-                            deadline_ns: e.deadline_ns,
-                            generation: e.generation,
-                        };
-                    }
+            let idx = t.find(id);
+            if let Some(result) = t.with::[WtpWaitProbe](idx, |e| {
+                if e.closing || !e.armed || e.handle == 0u64 {
+                    return WtpWaitProbe { ..default };
                 }
-                i += 1usize;
+                return WtpWaitProbe {
+                    armed: true,
+                    handle: e.handle,
+                    has_deadline: e.has_deadline,
+                    deadline_ns: e.deadline_ns,
+                    generation: e.generation,
+                };
+            }) {
+                return result;
             }
             return WtpWaitProbe { ..default };
         });
@@ -1190,31 +969,18 @@ pub fn wtp_wait_claim(id: u64, expected_gen: u64) -> WtpJob can(LockLevel <= 4) 
         return WtpJob { ..default };
     }
     return POOL_WAIT_TABLE.with::[WtpJob](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => { slot = PoolWaitSlot.Empty; },
-                    PoolWaitSlot.Live(e) => {
-                        if e.id == id {
-                            var wait = move e;
-                            if wait.closing || !wait.armed || wait.generation != expected_gen {
-                                slot = PoolWaitSlot.Live(move wait);
-                                return WtpJob { ..default };
-                            }
-                            wait.armed = false;
-                            wait.active = sat_inc_u32(wait.active);
-                            let pfn = wait.pfn;
-                            let ctx = wait.ctx;
-                            slot = PoolWaitSlot.Live(move wait);
-                            return WtpJob { found: true, pfn: pfn, ctx: ctx };
-                        }
-                        slot = PoolWaitSlot.Live(move e);
-                    },
+            let idx = t.find(id);
+            if let Some(result) = t.with_mut::[WtpJob](idx, |inout wait| {
+                if wait.closing || !wait.armed || wait.generation != expected_gen {
+                    return WtpJob { ..default };
                 }
-                i += 1usize;
+                wait.armed = false;
+                wait.active = sat_inc_u32(wait.active);
+                let pfn = wait.pfn;
+                let ctx = wait.ctx;
+                return WtpJob { found: true, pfn: pfn, ctx: ctx };
+            }) {
+                return result;
             }
             return WtpJob { ..default };
         });
@@ -1227,29 +993,12 @@ pub fn wtp_wait_finish(id: u64) can(LockLevel <= 4) {
         return;
     }
     let _ = POOL_WAIT_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => { slot = PoolWaitSlot.Empty; },
-                    PoolWaitSlot.Live(e) => {
-                        if e.id == id {
-                            var wait = move e;
-                            wait.active = sat_dec_u32(wait.active);
-                            if wait.closing && wait.active == 0u32 {
-                                retire_pool_wait(move wait);
-                                slot = PoolWaitSlot.Empty;
-                            } else {
-                                slot = PoolWaitSlot.Live(move wait);
-                            }
-                            return 0u32;
-                        }
-                        slot = PoolWaitSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout wait| {
+                wait.active = sat_dec_u32(wait.active);
+                return wait.closing && wait.active == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_wait(move lease); }
             }
             return 0u32;
         });
@@ -1262,29 +1011,14 @@ pub fn wtp_wait_cancel(id: u64) can(LockLevel <= 4) {
         return;
     }
     let _ = POOL_WAIT_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => { slot = PoolWaitSlot.Empty; },
-                    PoolWaitSlot.Live(e) => {
-                        if e.id == id {
-                            var wait = move e;
-                            wait.armed = false;
-                            wait.handle = 0u64;
-                            wait.has_deadline = false;
-                            wait.deadline_ns = 0u64;
-                            wait.generation = wrapping_inc_u64(wait.generation);
-                            slot = PoolWaitSlot.Live(move wait);
-                            return 0u32;
-                        }
-                        slot = PoolWaitSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
-            }
+            let idx = t.find(id);
+            let _ = t.with_mut::[()](idx, |inout wait| {
+                wait.armed = false;
+                wait.handle = 0u64;
+                wait.has_deadline = false;
+                wait.deadline_ns = 0u64;
+                wait.generation = wrapping_inc_u64(wait.generation);
+            });
             return 0u32;
         });
 }
@@ -1296,16 +1030,11 @@ pub fn wtp_wait_is_busy(id: u64) -> bool can(LockLevel <= 4) {
         return false;
     }
     return POOL_WAIT_TABLE.with::[bool](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                if let PoolWaitSlot.Live(e) = t.slots[i] {
-                    if e.id == id {
-                        return e.armed || e.active > 0u32;
-                    }
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(result) = t.with::[bool](idx, |e| {
+                return e.armed || e.active > 0u32;
+            }) {
+                return result;
             }
             return false;
         });
@@ -1318,34 +1047,17 @@ pub fn wtp_wait_close(id: u64) can(LockLevel <= 4) {
         return;
     }
     let _ = POOL_WAIT_TABLE.with::[u32](|inout t| {
-            var i = 0usize;
-            while i < MAX_POOL_WAITS
-            invariant(i <= MAX_POOL_WAITS)
-            decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => { slot = PoolWaitSlot.Empty; },
-                    PoolWaitSlot.Live(e) => {
-                        if e.id == id {
-                            var wait = move e;
-                            wait.armed = false;
-                            wait.handle = 0u64;
-                            wait.has_deadline = false;
-                            wait.deadline_ns = 0u64;
-                            wait.generation = wrapping_inc_u64(wait.generation);
-                            if wait.active == 0u32 {
-                                retire_pool_wait(move wait);
-                                slot = PoolWaitSlot.Empty;
-                            } else {
-                                wait.closing = true;
-                                slot = PoolWaitSlot.Live(move wait);
-                            }
-                            return 0u32;
-                        }
-                        slot = PoolWaitSlot.Live(move e);
-                    },
-                }
-                i += 1usize;
+            let idx = t.find(id);
+            if let Some(true) = t.with_mut::[bool](idx, |inout wait| {
+                wait.armed = false;
+                wait.handle = 0u64;
+                wait.has_deadline = false;
+                wait.deadline_ns = 0u64;
+                wait.generation = wrapping_inc_u64(wait.generation);
+                wait.closing = true;
+                return wait.active == 0u32;
+            }) {
+                if let Some(lease) = t.free(idx) { retire_pool_wait(move lease); }
             }
             return 0u32;
         });
@@ -1363,14 +1075,7 @@ pub fn wtm_reset_all() can(LockLevel <= 4) {
             while i < MAX_WAITABLE_TIMERS
             invariant(i <= MAX_WAITABLE_TIMERS)
             decreases(MAX_WAITABLE_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WtmSlot.Empty => { slot = WtmSlot.Empty; },
-                    WtmSlot.Live(e) => {
-                        retire_waitable_timer(move e);
-                        slot = WtmSlot.Empty;
-                    },
-                }
+                if let Some(lease) = t.free(i) { retire_waitable_timer(move lease); }
                 i += 1usize;
             }
             WTM_ARMED_COUNT.store(0u32, Ordering.Release);
@@ -1381,14 +1086,7 @@ pub fn wtm_reset_all() can(LockLevel <= 4) {
             while i < MAX_POOL_WORK
             invariant(i <= MAX_POOL_WORK)
             decreases(MAX_POOL_WORK - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    WorkSlot.Empty => { slot = WorkSlot.Empty; },
-                    WorkSlot.Live(e) => {
-                        retire_pool_work(move e);
-                        slot = WorkSlot.Empty;
-                    },
-                }
+                if let Some(lease) = t.free(i) { retire_pool_work(move lease); }
                 i += 1usize;
             }
             return 0u32;
@@ -1398,14 +1096,7 @@ pub fn wtm_reset_all() can(LockLevel <= 4) {
             while i < MAX_POOL_TIMERS
             invariant(i <= MAX_POOL_TIMERS)
             decreases(MAX_POOL_TIMERS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolTimerSlot.Empty => { slot = PoolTimerSlot.Empty; },
-                    PoolTimerSlot.Live(e) => {
-                        retire_pool_timer(move e);
-                        slot = PoolTimerSlot.Empty;
-                    },
-                }
+                if let Some(lease) = t.free(i) { retire_pool_timer(move lease); }
                 i += 1usize;
             }
             return 0u32;
@@ -1415,14 +1106,7 @@ pub fn wtm_reset_all() can(LockLevel <= 4) {
             while i < MAX_POOL_WAITS
             invariant(i <= MAX_POOL_WAITS)
             decreases(MAX_POOL_WAITS - i) {
-                let slot = inout t.slots[i];
-                match move slot {
-                    PoolWaitSlot.Empty => { slot = PoolWaitSlot.Empty; },
-                    PoolWaitSlot.Live(e) => {
-                        retire_pool_wait(move e);
-                        slot = PoolWaitSlot.Empty;
-                    },
-                }
+                if let Some(lease) = t.free(i) { retire_pool_wait(move lease); }
                 i += 1usize;
             }
             return 0u32;

@@ -1,0 +1,55 @@
+import std.alloc.mem.{ alloc_typed, free_typed, copy_bytes };
+
+@export("C")
+pub const OK: u32 = 0;
+@export("C")
+pub const STATE: u32 = 1;
+@export("C")
+pub const RESOURCES: u32 = 2;
+@export("C")
+pub const BUSY: u32 = 3;
+@export("C")
+pub const CORRUPT: u32 = 4;
+@export("C")
+pub const BOUNDS: u32 = 5;
+@export("C")
+pub const READ_ONLY: u32 = 6;
+@export("C")
+pub const UNAVAILABLE: u32 = 7;
+@export("C")
+pub const READY: u32 = 0;
+@export("C")
+pub const PENDING: u32 = 1;
+@export("C")
+pub const COOPERATIVE: u32 = 2;
+pub const UNIT: u64 = 1048576;
+pub fn add(a: u64, b: u64) -> u64 { return a + min(u64.MAX - a, b); }
+pub fn mul(a: u64, b: u64) -> u64 {
+    if b != 0 && a > u64.MAX / b { return u64.MAX; }
+    return a * b;
+}
+pub fn ceil(n: u64, unit: u64) -> u64 { return mul(n / unit + (if n % unit != 0 { 1u64 } else { 0u64 }), unit); }
+
+@repr(C)
+pub struct Bytes { pub ptr: *u8, pub len: usize = 0 }
+pub fn empty() -> Bytes { return Bytes { ptr: null_ptr::[u8](), len: 0 }; }
+impl Bytes {
+    pub fn valid(self) -> bool { return self.len == 0 || (self.ptr as usize != 0 && self.len <= isize.MAX as usize && self.len <= usize.MAX - self.ptr as usize); }
+    pub fn slice(self) -> Slice[u8] { return trust(RawPtr) { slice_from_raw(self.ptr, self.len) }; }
+    pub fn equal(self, b: Bytes) -> bool {
+        if self.len != b.len { return false; }
+        for i in 0usize..self.len { if self.slice()[i] != b.slice()[i] { return false; } }
+        return true;
+    }
+    pub fn part(self, i: usize, n: usize) -> Bytes { return Bytes { ptr: trust(RawPtr) { ptr_add(self.ptr, i) }, len: n }; }
+    pub fn copy(self) -> Bytes can(Alloc) {
+        if !self.valid() { return empty(); }
+        let p = alloc_typed::[u8](max(1usize, self.len));
+        if p as usize == 0 { return empty(); }
+        if self.len != 0 { trust(RawPtr) { copy_bytes(p, self.ptr, self.len); } }
+        return Bytes { ptr: p as *u8, len: self.len };
+    }
+    pub fn release(self) can(Alloc) {
+        if self.ptr as usize != 0 { free_typed::[u8](trust(RawPtr) { self.ptr as usize as *mut u8 }); }
+    }
+}

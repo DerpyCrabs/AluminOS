@@ -1,0 +1,3 @@
+import owner.{ CacheOwner };
+// DL2001
+fn forge() -> CacheOwner { return CacheOwner { address: 1 }; }

@@ -1,0 +1,285 @@
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.text.{ is_valid_utf8, slice_eq, slice_ends_with, slice_starts_with, slice_find_byte };
+import common.{ Reply, result, ok, fail, send, ci, token, token_byte, visible, field_value, trim, skip, ws, hex, number, before, line_end, INVALID, UNHANDLED, LIMIT, INCOMPLETE, FAILED, MISSING };
+
+const HEADER: u32 = 0u32;
+const FIXED: u32 = 1u32;
+const SIZE: u32 = 2u32;
+const DATA: u32 = 3u32;
+const CR: u32 = 4u32;
+const LF: u32 = 5u32;
+const TRAILER: u32 = 6u32;
+const DONE: u32 = 7u32;
+
+fn word_end(s: Slice[u8], pos: usize) -> usize {
+    var i = pos;
+    while i < s.len() && token_byte(s[i]) { i += 1; }
+    return i;
+}
+fn chunk_size(line: Slice[u8]) -> Result[usize, u32] {
+    var i = 0usize;
+    while i < line.len() && hex(line[i]) { i += 1; }
+    let n = try number(line[..i], 16);
+    while i < line.len() {
+        i = skip(line, i);
+        ensure(i < line.len() && line[i] == ';', INVALID);
+        i = skip(line, i + 1);
+        let end = word_end(line, i);
+        ensure(end > i, INVALID);
+        i = end;
+        let next = skip(line, i);
+        if next == line.len() || line[next] != '=' { continue; }
+        i = skip(line, next + 1);
+        ensure(i < line.len(), INVALID);
+        if line[i] != '"' {
+            let last = word_end(line, i);
+            ensure(last > i, INVALID);
+            i = last;
+        } else {
+            i += 1;
+            while i < line.len() && line[i] != '"' {
+                if line[i] == '\\' { i += 1; }
+                ensure(i < line.len() && (visible(line[i]) || ws(line[i])), INVALID);
+                i += 1;
+            }
+            ensure(i < line.len(), INVALID);
+            i += 1;
+        }
+    }
+    return Ok(n);
+}
+fn trailer(line: Slice[u8]) -> Result[(), u32] {
+    let name = before(line, ':');
+    ensure(name.len() < line.len() && token(name) && field_value(line[name.len() + 1..]), INVALID);
+    ensure(ci(name, "x-trace") || ci(name, "x-checksum") || ci(name, "server-timing"), UNHANDLED);
+    return Ok(());
+}
+struct Span { start: usize, end: usize }
+struct Header { name: Span, value: Span }
+struct Event { kind: u32, range: Span }
+struct Framing { status: usize, phase: u32, remaining: usize, gzip: bool, persistent: bool }
+
+fn parse(head: Slice[u8], inout fields: Vec[Header], limit: usize, flags: u32) -> Result[Framing, u32] can(Alloc) {
+    ensure(is_valid_utf8(head), INVALID);
+    let status = head[..line_end(head)];
+    let modern = slice_starts_with(status, "HTTP/1.1 ");
+    ensure(status.len() >= 13 && (modern || slice_starts_with(status, "HTTP/1.0 ")) && status[12] == ' ' && field_value(status[13..]), INVALID);
+    let code = try number(status[9..12], 10);
+    ensure(code >= 100 && code <= 599 && code != 101, UNHANDLED);
+    var chunked = false;
+    var coded = false;
+    var gzip = false;
+    var fixed = false;
+    var length = 0usize;
+    var keep = modern;
+    var close = false;
+    var at = status.len() + 2;
+    while at < head.len() {
+        let line = head[at..at + line_end(head[at..])];
+        let name = before(line, ':');
+        ensure(name.len() < line.len() && token(name), INVALID);
+        let raw = line[name.len() + 1..];
+        ensure(field_value(raw), INVALID);
+        let v = trim(raw);
+        if ci(name, "transfer-encoding") {
+            ensure(!chunked, INVALID);
+            ensure(ci(v, "chunked"), UNHANDLED);
+            chunked = true;
+        } else if ci(name, "content-encoding") {
+            gzip = (flags & 2) != 0 && code != 206 && (ci(v, "gzip") || ci(v, "x-gzip"));
+            ensure(!coded && (ci(v, "identity") || gzip), UNHANDLED);
+            coded = true;
+        } else if ci(name, "content-length") {
+            ensure(!fixed, INVALID);
+            fixed = true;
+            length = try number(v, 10);
+        } else if ci(name, "connection") {
+            var j = 0usize;
+            while j <= v.len() {
+                let part = before(v[j..], ',');
+                let k = trim(part);
+                keep = keep || ci(k, "keep-alive");
+                close = close || ci(k, "close") || ci(k, "upgrade") || !token(k);
+                j += part.len() + 1;
+            }
+        }
+        let start = at + name.len() + 1 + skip(raw, 0);
+        let item = Header { name: Span { start: at, end: at + name.len() }, value: Span { start: start, end: start + v.len() } };
+        try fields.push(item) else |e| return Err(LIMIT);
+        at += line.len() + 2;
+    }
+    if code < 200 { ensure(!fixed && !chunked && !coded, INVALID); }
+    ensure(!fixed || !chunked, INVALID);
+    if code == 204 { ensure(!chunked && length == 0, INVALID); }
+    if code < 200 || code == 204 || code == 304 || (flags & 1) != 0 {
+        length = 0;
+        gzip = false;
+        chunked = false;
+    } else { ensure(fixed || chunked, UNHANDLED); }
+    ensure(length <= limit, LIMIT);
+    let phase = if chunked { SIZE } else if length == 0 { DONE } else { FIXED };
+    return Ok(Framing { status: code, phase: phase, remaining: length, gzip: gzip, persistent: keep && !close && (flags & 4) != 0 });
+}
+
+// Feed is atomic with respect to its event batch. Only the next successful
+// feed invalidates returned indexes. A failed batch poisons the stream.
+pub linear struct Stream {
+    head: StrBuf, line: StrBuf, body: StrBuf, fields: Vec[Header], events: Vec[Event],
+    framing: Framing, failed: bool, limit: usize, decoded: usize, flags: u32,
+    credit: usize, drained: bool, cursor: usize, offset: usize,
+}
+impl Stream {
+    pub fn new(limit: usize, flags: u32) -> Stream {
+        return Stream { head: StrBuf.new(), line: StrBuf.new(), body: StrBuf.new(), fields: Vec::[Header].new(), events: Vec::[Event].new(),
+            framing: Framing { status: 0, phase: HEADER, remaining: 0, gzip: false, persistent: false },
+            failed: false, limit: limit, decoded: 0, flags: flags, credit: limit, drained: true, cursor: 0, offset: 0 };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Stream { head, line, body, fields, events, framing: _, failed: _, limit: _, decoded: _, flags: _, credit: _, drained: _, cursor: _, offset: _ } = move self;
+        (move head).dispose();
+        (move line).dispose();
+        (move body).dispose();
+        (move fields).dispose();
+        (move events).dispose();
+    }
+    fn emit(inout self, kind: u32, start: usize, end: usize) -> Result[(), u32] can(Alloc) {
+        try self.events.push(Event { kind: kind, range: Span { start: start, end: end } }) else |e| return Err(LIMIT);
+        return Ok(());
+    }
+    fn consume(inout self, input: Slice[u8]) -> Result[(), u32] can(Alloc) {
+        var i = 0usize;
+        while i < input.len() {
+            let phase = self.framing.phase;
+            ensure(phase != DONE, INVALID);
+            let b = input[i];
+            if phase == FIXED || phase == DATA {
+                var n = input.len() - i;
+                if self.framing.remaining < n { n = self.framing.remaining; }
+                let start = self.body.len();
+                self.body.append(input[i..i + n]);
+                ensure(!self.body.failed(), LIMIT);
+                try self.emit(2, start, start + n);
+                self.framing.remaining -= n;
+                if self.framing.remaining == 0 { self.framing.phase = if phase == FIXED { DONE } else { CR }; }
+                i += n;
+            } else {
+                i += 1;
+                if phase == HEADER {
+                    self.head.write_byte(b);
+                    ensure(!self.head.failed(), LIMIT);
+                    if !slice_ends_with(self.head.as_slice(), "\r\n\r\n") { continue; }
+                    self.framing = try parse(self.head.as_slice()[..self.head.len() - 4], inout self.fields, self.limit, self.flags);
+                    if self.framing.status < 200 {
+                        self.fields.clear();
+                        self.head.clear();
+                        self.framing.phase = HEADER;
+                        continue;
+                    }
+                    try self.emit(1, 0, self.fields.len());
+                } else if phase == CR || phase == LF {
+                    ensure(b == (if phase == CR { 13u8 } else { 10u8 }), INVALID);
+                    self.framing.phase = if phase == CR { LF } else { SIZE };
+                } else {
+                    ensure((b == 10) == slice_ends_with(self.line.as_slice(), "\r"), INVALID);
+                    if b != 10 {
+                        self.line.write_byte(b);
+                        ensure(!self.line.failed(), LIMIT);
+                        continue;
+                    }
+                    self.line.truncate(self.line.len() - 1);
+                    if phase == SIZE {
+                        let size = try chunk_size(self.line.as_slice());
+                        ensure(size <= self.limit - self.decoded, LIMIT);
+                        self.decoded += size;
+                        self.framing.remaining = size;
+                        self.framing.phase = if size == 0 { TRAILER } else { DATA };
+                    } else if self.line.is_empty() { self.framing.phase = DONE; }
+                    else { try trailer(self.line.as_slice()); }
+                    self.line.clear();
+                }
+            }
+            if self.framing.phase == DONE { try self.emit(3, 0, 0); }
+        }
+        return Ok(());
+    }
+    pub fn complete(self) -> bool { return !self.failed && self.framing.phase == DONE; }
+    pub fn eof(inout self) -> Reply {
+        if self.complete() { return ok(0); }
+        self.failed = true;
+        return fail(INCOMPLETE);
+    }
+    // TLS status 1 indicates peer EOF, 2 a terminal failure after the
+    // authenticated prefix. A complete prefix wins, but precludes reuse.
+    pub fn feed(inout self, input: Slice[u8], tls: u32) -> Reply can(Alloc) {
+        if self.failed { return fail(FAILED); }
+        if !self.drained { return fail(MISSING); }
+        self.events.clear();
+        self.body.clear();
+        self.cursor = 0;
+        self.offset = 0;
+        try self.consume(input) else |e| {
+            self.failed = true;
+            return fail(e);
+        };
+        if tls != 0 {
+            self.framing.persistent = false;
+            if !self.complete() {
+                self.failed = true;
+                return fail(if tls == 1 { INCOMPLETE } else { 8u32 });
+            }
+        }
+        self.drained = !self.framing.gzip || self.events.is_empty();
+        return self.info(tls == 2);
+    }
+    // kind bits are framed, reusable, gzip, TLS diagnostic and drain needed.
+    pub fn info(self, diagnostic: bool) -> Reply {
+        if self.failed { return fail(FAILED); }
+        var bits = 0u32;
+        if self.complete() {
+            bits = 1;
+            if self.framing.persistent && self.drained { bits |= 2; }
+        }
+        if self.framing.gzip { bits |= 4; }
+        if diagnostic { bits |= 8; }
+        if !self.drained { bits |= 16; }
+        return result(self.events.len(), self.fields.len(), bits);
+    }
+    pub fn field(self, i: usize, value: bool, dst: MutSlice[u8]) -> Reply {
+        if self.failed || i >= self.fields.len() { return fail(MISSING); }
+        let item = self.fields.as_slice()[i];
+        let span = if value { item.value } else { item.name };
+        return send(dst, self.head.as_slice()[span.start..span.end]);
+    }
+    // Headers return count/status. Body returns size and copies on sufficient
+    // credit. Complete has no payload. Event indexes are zero based.
+    pub fn event(self, i: usize, dst: MutSlice[u8]) -> Reply {
+        if self.failed || i >= self.events.len() { return fail(MISSING); }
+        let ev = self.events.as_slice()[i];
+        if ev.kind == 1 { return result(ev.range.end, self.framing.status, 1); }
+        var r = send(dst, self.body.as_slice()[ev.range.start..ev.range.end]);
+        r.kind = ev.kind;
+        return r;
+    }
+    // The gzip reader owns member state. Pass its exact consumption and
+    // output size after each read, including zero-input output drains.
+    pub fn drain(inout self, used: usize, written: usize, capacity: usize, finished: bool) -> Reply {
+        if self.failed || self.drained { return fail(MISSING); }
+        let ev = self.events.as_slice()[self.cursor];
+        if ev.kind == 2 {
+            let left = ev.range.end - ev.range.start - self.offset;
+            if used > left || written > capacity || capacity == 0 { return fail(INVALID); }
+            if written > self.credit { self.failed = true; return fail(LIMIT); }
+            self.credit -= written;
+            self.offset += used;
+            if used == left && written < capacity { self.offset = 0; self.cursor += 1; }
+            else if used == 0 && written == 0 { self.failed = true; return fail(INVALID); }
+        } else {
+            if used != 0 || written != 0 { return fail(INVALID); }
+            if ev.kind == 3 && !finished { self.failed = true; return fail(INCOMPLETE); }
+            self.cursor += 1;
+        }
+        self.drained = self.cursor == self.events.len();
+        return result(self.cursor, self.offset, if self.drained { 0u32 } else { 1u32 });
+    }
+}

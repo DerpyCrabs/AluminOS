@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ idpa_inspect };
+import ownership.{ State };
+
+static HELD: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005
+fn reenter(key: u64) -> State can(LockLevel <= 2) {
+    return HELD.with::[State](|inout n| idpa_inspect(key));
+}

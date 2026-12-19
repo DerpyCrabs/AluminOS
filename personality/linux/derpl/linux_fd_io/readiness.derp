@@ -1,0 +1,154 @@
+import std.core.storage.{ replace };
+import tables.{ State };
+import resources.{ TIMER, EPOLL, READER, EXTERNAL, DMABUF, SYNC_FILE, Watch, EVENTS, EDGE, ONCE };
+import wire.{ EBADF, EFAULT, EINVAL, ENOMEM, ENOENT, EEXIST, EPERM, EOVERFLOW, NONE, put, get };
+
+pub fn timers(inout s: State, now: u64) -> u64 {
+    var wake = 0u64;
+    let n = s.files.len();
+    for i in 0usize..n {
+        if s.files.at[i].kind != TIMER { continue; }
+        let deadline = s.files.at[i].value;
+        if deadline == 0 { continue; }
+        if deadline <= now { s.publish(i, 1); }
+        else if wake == 0 || deadline < wake { wake = deadline; }
+    }
+    return wake;
+}
+
+// Times are in nanoseconds. A zero value disarms even in absolute mode.
+pub fn timer(inout s: State, f: usize, set: bool, flags: u32, value: u64, interval: u64, now: u64, wall: u64, old: MutSlice[u64]) -> i64 {
+    if s.files.at[f].kind != TIMER || flags > 1 { return EINVAL; }
+    if old.len() < 2 && (!set || old.len() != 0) { return EFAULT; }
+    var deadline = value;
+    if set && value != 0 {
+        if flags == 0 {
+            if value > u64.MAX - now { return EOVERFLOW; }
+            deadline = now + value;
+        } else if s.files.at[f].clock == 0 {
+            if value < wall { deadline = max(1u64, now - min(now, wall - value)); }
+            else {
+                if value - wall > u64.MAX - now { return EOVERFLOW; }
+                deadline = max(1u64, now + (value - wall));
+            }
+        }
+    }
+    if old.len() >= 2 {
+        let next = s.files.at[f].next_after(now);
+        old[0] = s.files.at[f].interval; old[1] = next - min(next, now);
+    }
+    if set {
+        s.files.at[f].value = deadline; s.files.at[f].interval = interval;
+        s.publish(f, 0);
+        if deadline != 0 && deadline <= now { s.publish(f, 1); }
+        s.changed();
+    }
+    return 0;
+}
+
+pub fn control(inout s: State, t: usize, ep: i32, op: u32, fd: i32, mask: u32, data: u64) -> i64 can(Alloc) {
+    if op < 1 || op > 3 { return EINVAL; }
+    let id = s.lookup(t, ep);
+    if id == NONE { return EBADF; }
+    if s.files.at[id].kind != EPOLL { return EINVAL; }
+    let target = s.lookup(t, fd);
+    if target == NONE { return EBADF; }
+    let k = s.files.at[target].kind;
+    if target == id { return EINVAL; }
+    if k == EPOLL { return -95; }
+    if (k < READER || k > TIMER) && k != EXTERNAL && k != DMABUF && k != SYNC_FILE { return EPERM; }
+    if op != 2 && (mask & ~(EVENTS | EDGE | ONCE)) != 0 { return EINVAL; }
+    let ready = s.bits(target);
+    let list = inout s.files.at[id].watches;
+    let n = list.len();
+    for i in 0usize..n {
+        if list.at[i].file != target || list.at[i].fd != fd { continue; }
+        if op == 1 { return EEXIST; }
+        if op == 2 {
+            if let Some(w) = list.remove(i) { (move w).dispose(); }
+        } else {
+            let old = replace(inout list.at[i], Watch.new(target, fd, mask, data, ready));
+            (move old).dispose();
+        }
+        return 0;
+    }
+    if op != 1 { return ENOENT; }
+    try list.push_or_dispose(Watch.new(target, fd, mask, data, ready)) else |e| return ENOMEM;
+    return 0;
+}
+
+pub fn wait(inout s: State, f: usize, now: u64, arm64: bool, out: MutSlice[u8]) -> i64 {
+    let stride = if arm64 { 16usize } else { 12usize };
+    let limit = out.len() / stride;
+    if s.files.at[f].kind != EPOLL || limit == 0 { return EINVAL; }
+    let _ = timers(inout s, now);
+    let ep = inout s.files.at[f];
+    var cursor = ep.pos;
+    var count = 0usize;
+    let n = ep.watches.len();
+    for j in 0usize..n {
+        if cursor >= n { cursor = 0; }
+        let i = cursor; cursor += 1;
+        if !ep.watches.at[i].active() { continue; }
+        ep.watches.at[i].deliver(out, count * stride, stride);
+        count += 1; ep.pos = cursor;
+        if count == limit { break; }
+    }
+    return count as i64;
+}
+
+pub fn poll(inout s: State, t: usize, now: u64, entries: MutSlice[u8]) -> i64 {
+    if entries.len() % 8 != 0 || entries.len() / 8 > s.tables.at[t].limit as usize { return EINVAL; }
+    let _ = timers(inout s, now);
+    var n = 0i64;
+    for i in 0usize..entries.len() / 8 {
+        let p = i * 8;
+        let fd = get(entries, p, 4) as i32;
+        var bits = 0u32;
+        if fd >= 0 {
+            let f = s.lookup(t, fd);
+            if f == NONE { bits = 32; }
+            else {
+                bits = s.bits(f);
+                if (bits & 1) != 0 { bits |= 64; }
+                if (bits & 4) != 0 { bits |= 256; }
+                bits &= (get(entries, p + 4, 2) as u32) | 24;
+            }
+        }
+        put(entries, p + 6, bits as u64, 2);
+        if bits != 0 { n += 1; }
+    }
+    return n;
+}
+
+fn member(set: MutSlice[u64], i: usize, bit: u64) -> bool {
+    return set.len() > i && (set[i] & bit) != 0;
+}
+fn filter(set: MutSlice[u64], i: usize, bit: u64, ready: u32) -> i64 {
+    if !member(set, i, bit) { return 0; }
+    if ready != 0 { return 1; }
+    set[i] &= ~bit; return 0;
+}
+pub fn select_sets(inout s: State, t: usize, n: i32, now: u64, r: MutSlice[u64], w: MutSlice[u64], x: MutSlice[u64]) -> i64 {
+    if n < 0 { return EINVAL; }
+    let words = ((n as usize) + 63) / 64;
+    if (r.len() != 0 && r.len() < words) || (w.len() != 0 && w.len() < words) || (x.len() != 0 && x.len() < words) { return EFAULT; }
+    let _ = timers(inout s, now);
+    var count = 0i64;
+    // Validate all descriptors before touching any caller set.
+    for pass in 0usize..2usize {
+        for fd in 0i32..n {
+            let i = (fd as usize) / 64;
+            let bit = 1u64 << ((fd as u64) & 63);
+            if !member(r, i, bit) && !member(w, i, bit) && !member(x, i, bit) { continue; }
+            let f = s.lookup(t, fd);
+            if f == NONE { return EBADF; }
+            if pass == 0 { continue; }
+            let bits = s.bits(f);
+            count += filter(r, i, bit, bits & 0x59);
+            count += filter(w, i, bit, bits & 0x10c);
+            count += filter(x, i, bit, bits & 2);
+        }
+    }
+    return count;
+}

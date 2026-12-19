@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ dw_unregister };
+
+static SAME_RANK: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(0u64);
+
+// DL4005: a level-2 critical section may only take lower locks.
+@max_stack(4096)
+fn reenter() -> bool can(LockLevel <= 2) {
+    return SAME_RANK.with::[bool](|inout id| { return dw_unregister(id); });
+}

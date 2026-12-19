@@ -1,0 +1,710 @@
+import c_abi.{ WsecChange, wsec_merge_acl, wsec_check_dacl, WsecBytes, WsecOutput, WsecObject, WsecParts, WsecMapping, WsecResult,
+    wsec_session, wsec_reset, wsec_shutdown, wsec_open_process_token, wsec_open_thread_token,
+    wsec_set_thread_token, wsec_duplicate_token, wsec_duplicate, wsec_close, wsec_retire,
+    wsec_valid, wsec_restrict, wsec_install_primary, wsec_primary, wsec_query_information,
+    wsec_set_information, wsec_check_membership, wsec_access_descriptor, wsec_get_security,
+    wsec_set_security, wsec_object_id, wsec_parse_descriptor, wsec_access_check };
+import tokens.{ Tokens, Token, session, ALL, MAXIMUM_ALLOWED, FIRST };
+import objects.{ ObjectSecurity, file_key };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq };
+import sid.{ parse, numeric, valid, well_known, word, SESSION_SID, Sid, logon_sid, integrity };
+import sddl.{ parse_descriptor };
+import acl.{ ace, merge_acl, entries, insert_aces, inherit_dacl, Change, validate_fields };
+
+fn id(s: Slice[u8]) -> Sid can(Panic) { return try parse(s) else |e| panic("sid"); }
+fn sd(s: Slice[u8]) -> StrBuf can(Alloc, Panic) {
+    let v = try parse_descriptor(s) else |e| panic("sddl");
+    return move v;
+}
+@test
+fn pipe_descriptor() can(Alloc, Panic) {
+    let d = sd("O:SYG:BUD:P(A;;GRGW;;;WD)S:(ML;;NW;;;LW)");
+    defer (move d).dispose();
+    let b = d.as_slice();
+    assert_eq(word(b, 0), 0x90140001u32);
+    let system = id("SY");
+    assert(slice_eq(b[20..32], system.bytes()));
+    let s = word(b, 12) as usize;
+    let a = word(b, 16) as usize;
+    assert_eq(s, 48usize);
+    assert_eq(a, 76usize);
+    let low = id("LW");
+    let world = id("WD");
+    var expected = StrBuf.new();
+    defer (move expected).dispose();
+    assert(ace(inout expected, 17, 0, 1, low.bytes()) == Ok(()));
+    assert(slice_eq(b[s + 8..a], expected.as_slice()));
+    expected.clear();
+    assert(ace(inout expected, 0, 0, 0xc0000000, world.bytes()) == Ok(()));
+    assert(slice_eq(b[a + 8..], expected.as_slice()));
+}
+
+fn roundtrip(s: Slice[u8]) can(Alloc, Panic) {
+    let v = id(s);
+    let text = try numeric(v.bytes()) else |e| panic("numeric");
+    defer (move text).dispose();
+    assert(text.eq_slice(s));
+}
+fn known(k: u32, name: Slice[u8]) can(Panic) {
+    let a = try well_known(k) else |e| panic("kind");
+    let b = id(name);
+    assert(slice_eq(a.bytes(), b.bytes()));
+}
+fn invalid(s: Slice[u8]) can(Panic) {
+    if let Err(e) = parse(s) { assert_eq(e, 1337u32); } else { panic("accepted SID"); }
+}
+@test
+fn sid_roundtrips() can(Alloc, Panic) {
+    let wd: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let world = id("WD");
+    assert(slice_eq(world.bytes(), wd[..]));
+    known(26, "S-1-5-32-544");
+    roundtrip("S-1-5-21-18432-1001");
+    roundtrip("S-1-1-0");
+    roundtrip("S-1-0x0a123456789a-4294967295");
+    roundtrip("S-1-0xffffffffffff-0-1-2-3-4-5-6-7-8-9-10-11-12-13-14");
+    roundtrip("S-1-4294967295-4294967295");
+}
+@test
+fn sid_rejections() can(Alloc, Panic) {
+    invalid("WD-1");
+    invalid("S-2-1-0");
+    invalid("S-1-5-");
+    invalid("S-1-5-4294967296");
+    invalid("S-1-281474976710656-1");
+    invalid("S-1-1-0-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15");
+    invalid("S-1-0x0000000000000-1");
+    invalid("S-1-5");
+    invalid("S-1-+5-2");
+    invalid("S-1-5-+2");
+    let short: [u8; 8] = [1, 1, 0, 0, 0, 0, 0, 1];
+    assert(!valid(short[..]));
+    match numeric(short[..]) { Ok(s) => { (move s).dispose(); panic("short"); }, Err(e) => assert_eq(e, 1337u32) }
+}
+@test
+fn sid_types_and_aliases() can(Panic) {
+    known(1, "WD"); known(17, "AU"); known(22, "SY"); known(26, "BA"); known(27, "BU");
+    known(65, "S-1-16-0"); known(66, "LW"); known(67, "ME"); known(68, "HI"); known(69, "SI");
+    known(79, "MP"); known(84, "AC"); known(18, "RC"); known(13, "AN"); known(84, "S-1-15-2-1");
+    known(3, "CO"); known(4, "CG"); known(71, "OW"); known(11, "IU"); known(23, "LS"); known(24, "NS");
+    known(94, "S-1-15-3-10"); known(37, "S-1-5-32-556"); known(64, "S-1-5-32-569");
+    for i in 0u32..96u32 {
+        let exists = (i <= 37 && i != 21) || (i >= 63 && i <= 71) || (i >= 79 && i <= 94 && i != 82);
+        match well_known(i) {
+            Ok(v) => { assert(exists && valid(v.bytes())); if i == 7 || i == 83 { assert_eq(v.bytes().len(), 8usize); } },
+            Err(e) => { assert(!exists); assert_eq(e, 87u32); },
+        }
+    }
+}
+fn bad_sd(text: Slice[u8], code: u32) can(Alloc, Panic) {
+    match parse_descriptor(text) {
+        Ok(v) => { (move v).dispose(); panic("descriptor"); },
+        Err(e) => assert_eq(e, code),
+    }
+}
+@test
+fn descriptor_rejects_bad_sections() can(Alloc, Panic) {
+    bad_sd("S:(ML;;NW;;;WD)", 87);
+    bad_sd("S:(ML;;GA;;;LW)", 1338);
+    bad_sd("D:(A;;GA;;;WD)D:", 1338);
+    bad_sd("S:(ML;;NW;;;LW", 1338);
+    bad_sd("D:(A;;GA;;;WD)junk", 1338);
+    bad_sd("D:(A;;GA;;;XX)", 1337);
+    bad_sd("D:(A;0x100;GA;;;WD)", 1338);
+    bad_sd("D:(A;0x20;GA;;;WD)", 87);
+    bad_sd("D:(A;;GA;obj;;WD)", 1338);
+    bad_sd("D:(A;;GA;;;WD;)", 1338);
+    bad_sd("S:(ML;;0x8;;;HI)", 87);
+    bad_sd("O:", 1337);
+    bad_sd("", 1338);
+    bad_sd("D:(A;;0x100000000;;;WD)", 1338);
+}
+@test
+fn rights_and_empty_lists() can(Alloc, Panic) {
+    let d = sd("  S:PD:P(D;OICINPIOID;FRFWFX;;;BU) (A;;0x00000000000000001;;;WD)  ");
+    defer (move d).dispose();
+    let b = d.as_slice();
+    assert_eq(b[3], 0xb0u8);
+    assert_eq(word(b, 16), 28u32);
+    assert_eq(b[37], 31u8);
+    assert_eq(word(b, 40), 0x1201bfu32);
+    assert_eq(word(b, 64), 1u32);
+}
+@test
+fn malformed_additions_are_atomic() can(Alloc, Panic) {
+    let t = try session(1) else |e| panic("session");
+    defer (move t).dispose();
+    var acl = try t.dacl.clone() else |e| panic("clone");
+    defer (move acl).dispose();
+    let bad = [0u8; 4];
+    assert(insert_aces(acl.as_mut_slice(), 2, 0, bad[..]) == Err(1336u32));
+    assert(insert_aces(acl.as_mut_slice(), 1, 0, "") == Err(1306u32));
+    assert(insert_aces(acl.as_mut_slice(), 2, 0, "") == Err(87u32));
+    var extra = StrBuf.new();
+    defer (move extra).dispose();
+    assert(ace(inout extra, 0, 0, 2, SESSION_SID[..]) == Ok(()));
+    assert(insert_aces(acl.as_mut_slice(), 2, 0, extra.as_slice()) == Err(1344u32));
+    assert(acl.eq_slice(t.dacl.as_slice()));
+    assert(ace(inout extra, 2, 0, 1, "") == Err(1337u32));
+    assert(ace(inout extra, 2, 0, 1, SESSION_SID[..]) == Err(87u32));
+    assert(ace(inout extra, 17, 0, 1, SESSION_SID[..]) == Err(87u32));
+    assert(ace(inout extra, 0, 32, 1, SESSION_SID[..]) == Err(87u32));
+}
+fn change(mode: u32, mask: u32, flags: u32, name: Slice[u8]) -> Change can(Panic) {
+    return Change { mode: mode, mask: mask, flags: flags, principal: id(name) };
+}
+fn merge(prior: Option[Slice[u8]], changes: Slice[Change]) -> StrBuf can(Alloc, Panic) {
+    let b = try merge_acl(prior, changes) else |e| panic("merge");
+    return move b;
+}
+fn impersonation() -> Token can(Alloc, Panic) {
+    var t = try session(1) else |e| panic("session");
+    t.kind = 2;
+    return move t;
+}
+fn permits(t: Token, a: Slice[u8], mask: u32) -> bool can(Panic) {
+    match t.access_check(a, "", mask, [0u32; 4]) {
+        Ok(v) => { assert_eq(v, mask); return true; },
+        Err(e) => { assert_eq(e, 5u32); return false; },
+    }
+}
+@test
+fn explicit_acl_merge() can(Alloc, Panic) {
+    let t = impersonation();
+    defer (move t).dispose();
+    let changes = [change(1, 1, 0, "S-1-5-1001"), change(1, 2, 0, "S-1-5-1001"), change(3, 2, 0, "WD")];
+    let a = merge(None, changes[..]);
+    defer (move a).dispose();
+    assert_eq(a.as_slice()[4], 2u8);
+    assert_eq(a.as_slice()[8], 1u8);
+    assert(permits(t, a.as_slice(), 1));
+    assert(!permits(t, a.as_slice(), 2));
+    let revoke = [change(4, 0, 0, "WD")];
+    let b = merge(Some(a.as_slice()), revoke[..]);
+    defer (move b).dispose();
+    assert(permits(t, b.as_slice(), 3));
+    let set = [change(2, 4, 0, "S-1-5-1001")];
+    let c = merge(Some(b.as_slice()), set[..]);
+    defer (move c).dispose();
+    assert(!permits(t, c.as_slice(), 3));
+    assert(permits(t, c.as_slice(), 4));
+}
+@test
+fn no_propagate_and_inherit_only() can(Alloc, Panic) {
+    let changes = [change(1, 1, 1, "AC"), change(1, 2, 7, "AC")];
+    let parent = merge(None, changes[..]);
+    defer (move parent).dispose();
+    let dir = try inherit_dacl(parent.as_slice(), true) else |e| panic("dir");
+    defer (move dir).dispose();
+    assert_eq(dir.as_slice()[9], 16u8);
+    assert_eq(dir.as_slice()[33], 25u8);
+    let file = try inherit_dacl(dir.as_slice(), false) else |e| panic("file");
+    defer (move file).dispose();
+    let expected = sd("D:(A;ID;0x1;;;AC)");
+    defer (move expected).dispose();
+    assert(file.eq_slice(expected.as_slice()[20..]));
+    let changes2 = [change(4, 0, 0, "AC")];
+    let inherited = merge(Some(file.as_slice()), changes2[..]);
+    defer (move inherited).dispose();
+    assert(inherited.eq_slice(file.as_slice()));
+}
+@test
+fn restricted_dual_pass_and_deny_only() can(Alloc, Panic) {
+    let original = impersonation();
+    defer (move original).dispose();
+    let world = [id("WD")];
+    let other = [id("RC")];
+    let t = try original.restrict(1, world[..], other[..]) else |e| panic("restrict");
+    defer (move t).dispose();
+    var a = [0u8; 88];
+    a[0] = 2; a[2] = 88;
+    let grants = sd("D:(A;;0x1;;;WD)(A;;0x1;;;RC)");
+    defer (move grants).dispose();
+    assert(insert_aces(a.as_mut_slice(), 2, u32.MAX, grants.as_slice()[28..]) == Ok(()));
+    assert(permits(original, a[..], 1));
+    assert(!permits(t, a[..], 1));
+    let owner = sd("D:(A;;0x1;;;S-1-5-1001)");
+    defer (move owner).dispose();
+    assert(insert_aces(a.as_mut_slice(), 2, u32.MAX, owner.as_slice()[28..]) == Ok(()));
+    assert(permits(t, a[..], 1));
+    let deny = sd("D:(D;;0x1;;;WD)");
+    defer (move deny).dispose();
+    assert(insert_aces(a.as_mut_slice(), 2, 0, deny.as_slice()[28..]) == Ok(()));
+    assert(!permits(t, a[..], 1));
+    match t.restrict(0, world[..0], world[..]) { Ok(v) => { (move v).dispose(); panic("empty intersection"); }, Err(e) => assert_eq(e, 5u32) }
+}
+
+fn table(luid: u64) -> Tokens can(Alloc, Panic) {
+    let v = try Tokens.new(luid) else |e| panic("table");
+    return move v;
+}
+fn unwrap(r: Result[u64, u32]) -> u64 can(Panic) { return try r else |e| panic("handle"); }
+fn level(t: Tokens, pid: u32, h: u64) -> Result[u32, u32] {
+    return t.snapshot::[u32](pid, h, |v| { return Ok(v.integrity); });
+}
+fn limited(t: Tokens, pid: u32, h: u64) -> bool can(Panic) {
+    return try t.snapshot::[bool](pid, h, |v| { return Ok(v.restricted); }) else |e| panic("query");
+}
+fn restrict_empty(inout t: Tokens, pid: u32, h: u64) -> u64 can(Alloc, Panic) {
+    let empty = Vec::[Sid].new();
+    defer (move empty).dispose();
+    return unwrap(t.restrict(pid, h, 1, empty.as_slice(), empty.as_slice()));
+}
+@test
+fn foreign_primary_read_only() can(Alloc, Panic) {
+    var t = table(41);
+    defer (move t).dispose();
+    let original = unwrap(t.open_process_token(1, 1, ALL));
+    let restricted = restrict_empty(inout t, 1, original);
+    assert(t.install_primary(1, restricted, 2) == Ok(()));
+    assert(t.open_process_token(1, 2, 2) == Err(5u32));
+    let h = unwrap(t.open_process_token(1, 2, 8));
+    assert(limited(t, 1, h));
+    assert(level(t, 2, h) == Err(6u32));
+    assert(t.duplicate(1, h, Some(1u32), 128, false, false) == Err(5u32));
+    assert(t.duplicate_token(1, h, 8, 2, 1) == Err(5u32));
+    t.retire(2);
+    assert(limited(t, 1, h));
+}
+@test
+fn primary_rights_and_identity() can(Alloc, Panic) {
+    var t = table(7);
+    defer (move t).dispose();
+    let h = unwrap(t.open_process_token(12, 12, 2));
+    let query = unwrap(t.duplicate_token(12, h, 8, 2, 1));
+    assert(t.primary(12, query) == Err(5u32));
+    assert(t.duplicate_token(12, query, 0, 2, 1) == Err(5u32));
+    let same = unwrap(t.duplicate_token(12, h, 0, 2, 1));
+    assert(level(t, 12, same) == Err(5u32));
+    assert(t.duplicate(12, h, Some(12u32), 8, false, false) == Err(5u32));
+    let alias = unwrap(t.duplicate(12, h, Some(99u32), 0, true, false));
+    assert(t.duplicate_token(99, alias, 8, 2, 1) == Err(5u32));
+    let local = unwrap(t.duplicate_token(99, alias, 0, 2, 1));
+    assert(t.duplicate_token(99, local, 8, 2, 1) == Err(5u32));
+    let primary = unwrap(t.duplicate_token(12, h, MAXIMUM_ALLOWED, 2, 1));
+    assert(t.primary(12, primary) == Ok(false));
+    let imp = unwrap(t.duplicate_token(12, primary, 0, 2, 2));
+    assert(t.primary(12, imp) == Err(1349u32));
+    let restricted = restrict_empty(inout t, 12, primary);
+    assert(t.primary(12, restricted) == Ok(true));
+    let low = integrity(4096);
+    assert(t.set_information(12, primary, 25, 16, low.bytes()) == Ok(()));
+    assert(t.primary(12, primary) == Err(50u32));
+}
+@test
+fn installed_aliases_reject_adjustment() can(Alloc, Panic) {
+    var t = table(7);
+    defer (move t).dispose();
+    let h = unwrap(t.open_process_token(12, 12, ALL));
+    let alias = unwrap(t.duplicate(12, h, Some(12u32), 0, true, false));
+    let low = integrity(4096);
+    assert(t.set_information(12, alias, 25, 16, low.bytes()) == Err(50u32));
+    let copy = unwrap(t.duplicate_token(12, h, 0, 2, 1));
+    assert(t.set_information(12, copy, 25, 16, low.bytes()) == Ok(()));
+    assert(level(t, 12, h) == Ok(8192u32));
+}
+@test
+fn alias_updates_and_retirement() can(Alloc, Panic) {
+    var t = table(1);
+    defer (move t).dispose();
+    let v = try session(1) else |e| panic("session");
+    let h = unwrap(t.insert(1, ALL, move v));
+    let alias = unwrap(t.duplicate(1, h, Some(2u32), 8, false, false));
+    let restricted = restrict_empty(inout t, 1, h);
+    assert(t.object_id(1, h) == t.object_id(2, alias));
+    assert(t.object_id(1, h) != t.object_id(1, restricted));
+    let low = integrity(4096);
+    assert(t.set_information(2, alias, 25, 16, low.bytes()) == Err(5u32));
+    assert(level(t, 1, alias) == Err(6u32));
+    assert(t.duplicate(2, alias, Some(1u32), ALL, false, false) == Err(5u32));
+    assert(t.set_information(1, h, 25, 16, low.bytes()) == Ok(()));
+    assert(level(t, 2, alias) == Ok(4096u32));
+    assert(level(t, 1, restricted) == Ok(8192u32));
+    let medium = integrity(8192);
+    assert(t.set_information(1, h, 25, 16, medium.bytes()) == Err(5u32));
+    t.retire(1);
+    assert(level(t, 2, alias) == Ok(4096u32));
+    assert(t.close(2, alias));
+    assert_eq(t.count(), 0usize);
+}
+@test
+fn duplicate_closes_source_on_error() can(Alloc, Panic) {
+    var t = table(1);
+    defer (move t).dispose();
+    let a = unwrap(t.open_process_token(1, 1, 8));
+    assert(t.duplicate(1, a, None, 0, true, true) == Err(6u32));
+    assert(!t.close(1, a));
+    let b = unwrap(t.open_process_token(1, 1, 8));
+    assert(t.duplicate(1, b, Some(2u32), ALL, false, true) == Err(5u32));
+    assert(!t.close(1, b));
+    let c = unwrap(t.open_process_token(1, 1, 8));
+    let alias = unwrap(t.duplicate(1, c, Some(2u32), ALL, true, true));
+    assert(!t.close(1, c));
+    assert(level(t, 2, alias) == Ok(8192u32));
+    assert(t.close(2, alias));
+    assert_eq(t.count(), 0usize);
+}
+@test
+fn logon_group_unique_and_stable() can(Alloc, Panic) {
+    let t = try session(0x200000003) else |e| panic("session");
+    defer (move t).dispose();
+    let group = [logon_sid(0x200000003)];
+    let expected = id("S-1-5-5-2-3");
+    assert(slice_eq(group[0].bytes(), expected.bytes()));
+    assert(t.member(expected.bytes()));
+    let restricted = try t.restrict(1, group[..], group[..0]) else |e| panic("restrict");
+    defer (move restricted).dispose();
+    assert(!restricted.member(expected.bytes()));
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    assert(restricted.query_information(28, 0x10000, inout out) == Ok(()));
+    assert(slice_eq(out.as_slice()[24..], expected.bytes()));
+    assert_eq(word(out.as_slice(), 16), 0xc0000010u32);
+    let other = try session(4) else |e| panic("other");
+    defer (move other).dispose();
+    assert(!other.member(expected.bytes()));
+}
+@test
+fn kernel_and_file_label_updates_are_atomic() can(Alloc, Panic) {
+    let low = sd("S:(ML;;NW;;;LW)");
+    defer (move low).dispose();
+    let medium = sd("S:(ML;;NW;;;ME)");
+    defer (move medium).dispose();
+    let d = sd("D:(A;;GR;;;WD)");
+    defer (move d).dispose();
+    let expected = sd("O:SYG:BUS:(ML;;NW;;;LW)D:P(A;;GR;;;WD)");
+    defer (move expected).dispose();
+    let owner = id("SY");
+    let group = id("BU");
+    let types: [u32; 2] = [1, 6];
+    for i in 0usize..2usize {
+        let ty = types[i];
+        var obj = ObjectSecurity.new();
+        defer (move obj).dispose();
+        let initial = try obj.descriptor(ty, 16, "") else |e| panic("initial");
+        defer (move initial).dispose();
+        assert(initial.eq_slice(medium.as_slice()));
+        let acl = d.as_slice()[20..];
+        assert(obj.update(ty, 0x80000007, Some(owner.bytes()), Some(group.bytes()), None, Some(acl)) == Ok(()));
+        assert(obj.update(ty, 16, None, None, Some(low.as_slice()[20..]), None) == Ok(()));
+        let label = try obj.descriptor(ty, 16, "") else |e| panic("label");
+        defer (move label).dispose();
+        assert(label.eq_slice(low.as_slice()));
+        let full = try obj.descriptor(ty, 23, "") else |e| panic("full");
+        defer (move full).dispose();
+        assert(full.eq_slice(expected.as_slice()));
+        assert(obj.update(ty, 20, None, None, Some(acl), Some(acl)) == Err(1336u32));
+        let after = try obj.descriptor(ty, 23, "") else |e| panic("after");
+        defer (move after).dispose();
+        assert(after.eq_slice(expected.as_slice()));
+        assert(obj.update(ty, 0x20000004, None, None, None, Some(acl)) == Ok(()));
+        let unprotected = try obj.descriptor(ty, 4, "") else |e| panic("clear");
+        defer (move unprotected).dispose();
+        assert_eq(unprotected.as_slice()[3], 0x80u8);
+        assert(validate_fields(ty, 0xa0000004, true) == Err(87u32));
+    }
+}
+
+fn bytes(s: Slice[u8]) -> WsecBytes {
+    if s.len() == 0 { return WsecBytes { ptr: null_ptr::[u8](), len: 0 }; }
+    return WsecBytes { ptr: trust(RawPtr) { raw_ptr(s[0]) }, len: s.len() };
+}
+fn output(s: MutSlice[u8]) -> WsecOutput {
+    if s.len() == 0 { return WsecOutput { ptr: null_mut::[u8](), len: 0 }; }
+    return WsecOutput { ptr: trust(RawPtr) { raw_mut(inout s[0]) }, len: s.len() };
+}
+fn value(r: WsecResult) -> u64 can(Panic) { assert_eq(r.error, 0u32); return r.value; }
+fn start() -> u64 can(Alloc, Panic, LockLevel <= 1) {
+    wsec_reset();
+    assert_eq(value(wsec_session(0x200000003)), 0x200000003u64);
+    assert_eq(value(wsec_session(100)), 0x200000003u64);
+    let h = value(wsec_open_process_token(1, 1, ALL));
+    assert_eq(h, FIRST);
+    return h;
+}
+@test
+fn token_information_layouts() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    var b = [0u8; 160];
+    let out = output(b.as_mut_slice());
+    let base = 0x123456780000u64;
+    let classes: [u32; 20] = [1, 2, 3, 4, 5, 6, 8, 11, 12, 18, 20, 21, 23, 24, 25, 26, 28, 29, 31, 40];
+    let sizes: [u64; 20] = [28, 132, 4, 20, 20, 36, 4, 8, 4, 4, 4, 4, 4, 4, 28, 4, 44, 4, 8, 4];
+    for i in 0usize..classes.len() {
+        let c = classes[i];
+        let r = wsec_query_information(1, h, c, 0, out);
+        assert_eq(r.error, 122u32);
+        assert_eq(r.value, sizes[i]);
+        assert_eq(value(wsec_query_information(1, h, c, base, out)), sizes[i]);
+        if c == 1 || c == 4 || c == 5 {
+            let at = if c == 1 { 16usize } else { 8usize };
+            assert_eq(word(b[..], 0), 0x56780000u32 + at as u32);
+            assert_eq(word(b[..], 4), 0x1234u32);
+            assert(slice_eq(b[at..at + 12], SESSION_SID[..]));
+        } else if c == 2 || c == 28 {
+            let at = if c == 2 { 72usize } else { 24usize };
+            assert_eq(word(b[..], 8), 0x56780000u32 + at as u32);
+            assert_eq(word(b[..], 16), 0xc0000007u32);
+            let logon = id("S-1-5-5-2-3");
+            assert(slice_eq(b[at..at + 20], logon.bytes()));
+            if c == 2 {
+                let wd = id("WD"); let iu = id("IU"); let bu = id("BU");
+                assert(slice_eq(b[92..104], wd.bytes()));
+                assert(slice_eq(b[104..116], iu.bytes()));
+                assert(slice_eq(b[116..132], bu.bytes()));
+            }
+        } else if c == 6 { assert_eq(word(b[..], 0), 0x56780008u32); assert(slice_eq(b[24..36], SESSION_SID[..])); }
+        else if c == 25 { assert_eq(word(b[..], 8), 96u32); assert_eq(word(b[..], 24), 8192u32); }
+        else if c == 8 || c == 12 || c == 18 { assert_eq(word(b[..], 0), 1u32); }
+        else { assert_eq(word(b[..], 0), 0u32); }
+    }
+    assert_eq(wsec_query_information(1, h, 9, base, out).error, 1349u32);
+    assert_eq(wsec_query_information(1, h, 99, base, out).error, 50u32);
+    assert_eq(wsec_query_information(1, h, 1, u64.MAX, out).error, 87u32);
+    assert_eq(wsec_query_information(1, h, 1, base, output(b.as_mut_slice()[..27])).error, 122u32);
+    assert_eq(value(wsec_query_information(1, u64.MAX - 3, 1, base, out)), 28u64);
+    assert_eq(value(wsec_query_information(1, u64.MAX - 5, 1, base, out)), 28u64);
+    let imp = value(wsec_duplicate_token(1, h, 0, 0, 1, 2));
+    assert_eq(value(wsec_query_information(1, imp, 9, base, out)), 4u64);
+    assert_eq(word(b[..], 0), 1u32);
+    assert_eq(wsec_duplicate_token(1, imp, 0, 0, 2, 2).error, 1346u32);
+    assert_eq(wsec_duplicate_token(1, imp, 0, 0, 1, 1).error, 1346u32);
+    let acl = sd("D:(D;;GW;;;WD)");
+    defer (move acl).dispose();
+    let data = bytes(acl.as_slice()[20..]);
+    assert_eq(wsec_set_information(1, imp, 6, 7, data), 122u32);
+    assert_eq(wsec_set_information(1, imp, 6, 8, data), 0u32);
+    assert_eq(wsec_set_information(1, imp, 25, 15, data), 122u32);
+    assert_eq(wsec_set_information(1, imp, 25, 16, data), 1337u32);
+    assert_eq(wsec_set_information(1, imp, 1, 20, data), 50u32);
+    assert_eq(value(wsec_query_information(1, imp, 6, base, out)), 36u64);
+    assert(slice_eq(b[8..36], acl.as_slice()[20..]));
+}
+@test
+fn thread_alias_lifetime() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    assert_eq(wsec_open_thread_token(1, 7, 8).error, 1008u32);
+    assert_eq(wsec_set_thread_token(1, 7, h), 1349u32);
+    let imp = value(wsec_duplicate_token(1, h, 12, 0, 2, 2));
+    assert_eq(wsec_set_thread_token(1, 7, imp), 0u32);
+    assert(wsec_close(1, imp));
+    assert_eq(wsec_open_thread_token(2, 7, 8).error, 1008u32);
+    assert_eq(wsec_open_thread_token(1, 7, ALL).error, 5u32);
+    let alias = value(wsec_open_thread_token(1, 7, 8));
+    assert_eq(value(wsec_object_id(1, alias)), imp);
+    assert_eq(wsec_set_thread_token(1, 7, 0), 0u32);
+    assert_eq(wsec_open_thread_token(1, 7, 8).error, 1008u32);
+    assert(wsec_valid(1, alias));
+    assert_eq(wsec_duplicate(1, alias, 1, false, 0, 1).error, 6u32);
+    assert(!wsec_valid(1, alias));
+    wsec_retire(1);
+    assert(!wsec_valid(1, h));
+}
+@test
+fn maximum_and_integrity_policy() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    let imp = value(wsec_duplicate_token(1, h, 0, 0, 2, 2));
+    let mapping = WsecMapping { read: 1, write: 2, execute: 4, all: 15 };
+    let d = sd("D:(D;;0x8;;;WD)(A;;GA;;;WD)(D;;GR;;;WD)S:(ML;;NW;;;HI)");
+    defer (move d).dispose();
+    var privs = [255u8; 8];
+    let out = output(privs.as_mut_slice());
+    let desc = bytes(d.as_slice());
+    assert_eq(wsec_access_descriptor(1, h, desc, 1, mapping, out).error, 1346u32);
+    assert_eq(wsec_access_descriptor(1, imp, desc, 0x80000000, mapping, out).error, 1360u32);
+    assert_eq(wsec_access_descriptor(1, imp, desc, 2, mapping, out).error, 5u32);
+    assert_eq(value(wsec_access_descriptor(1, imp, desc, MAXIMUM_ALLOWED, mapping, out)), 5u64);
+    assert_eq(value(wsec_access_descriptor(1, imp, desc, 5, mapping, out)), 5u64);
+    assert_eq(wsec_access_descriptor(1, imp, desc, MAXIMUM_ALLOWED | 2u32, mapping, out).error, 5u32);
+    assert_eq(word(privs[..], 0), 0u32);
+    assert_eq(wsec_access_descriptor(1, imp, desc, 1, mapping, output(privs.as_mut_slice()[..7])).error, 122u32);
+    let other = sd("S:(ML;;NRNX;;;HI)D:(A;;GA;;;WD)");
+    defer (move other).dispose();
+    assert_eq(value(wsec_access_descriptor(1, imp, bytes(other.as_slice()), MAXIMUM_ALLOWED, mapping, out)), 10u64);
+    let equal = sd("S:(ML;;NWNRNX;;;ME)D:(A;;GA;;;WD)");
+    defer (move equal).dispose();
+    assert_eq(value(wsec_access_descriptor(1, imp, bytes(equal.as_slice()), MAXIMUM_ALLOWED, mapping, out)), 15u64);
+    let low = integrity(4096);
+    assert_eq(wsec_set_information(1, imp, 25, 16, bytes(low.bytes())), 0u32);
+    assert_eq(value(wsec_access_descriptor(1, imp, bytes(equal.as_slice()), MAXIMUM_ALLOWED, mapping, out)), 8u64);
+    assert_eq(wsec_access_check(1, imp, bytes(""), bytes(""), 1, mapping).error, 50u32);
+}
+@test
+fn file_paths_and_inherited_defaults() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    let path = try file_key("..\\Cache\\.\\a/file", "C:\\Home\\User") else |e| panic("path");
+    defer (move path).dispose();
+    assert(path.eq_slice("home/cache/a/file"));
+    let absolute = try file_key("\\\\?\\D:\\Home\\Cache/a/file", "C:\\missing") else |e| panic("path");
+    defer (move absolute).dispose();
+    assert(path.eq_slice(absolute.as_slice()));
+    let dir = WsecObject { kind: 1, id: 0, directory: 1, name: bytes("home/cache") };
+    let file = WsecObject { kind: 1, id: 0, directory: 0, name: bytes(path.as_slice()) };
+    let acl = sd("D:(A;OI;GR;;;AC)");
+    defer (move acl).dispose();
+    let parts = WsecParts { owner: bytes(""), group: bytes(""), sacl: bytes(""), dacl: bytes(acl.as_slice()[20..]) };
+    assert_eq(wsec_set_security(1, dir, 1, 4, parts), 0u32);
+    let expected = sd("D:(A;ID;GR;;;AC)");
+    defer (move expected).dispose();
+    var data = [0u8; 128];
+    let len = value(wsec_get_security(file, 1, 4, output(data.as_mut_slice())));
+    assert(expected.eq_slice(data[..len as usize]));
+    let empty = null_ptr::[WsecBytes]();
+    let restricted = value(wsec_restrict(1, h, 1, empty, 0, 0, 0, empty, 0));
+    assert_eq(value(wsec_primary(1, restricted)), 1u64);
+    assert_eq(wsec_install_primary(1, restricted, 2), 0u32);
+    assert_eq(wsec_set_security(2, dir, 1, 4, parts), 5u32);
+    wsec_reset();
+    assert_eq(value(wsec_session(2)), 2u64);
+    assert(!wsec_valid(1, h));
+    assert_eq(value(wsec_get_security(file, 1, 4, output(data.as_mut_slice()))), 48u64);
+    assert(slice_eq(data[36..48], SESSION_SID[..]));
+}
+
+@test
+fn restriction_lists_and_deny_attributes() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    let imp = value(wsec_duplicate_token(1, h, 0, 0, 2, 2));
+    let wd = id("WD"); let rc = id("RC");
+    let deny = [bytes(wd.bytes()), bytes(wd.bytes()), bytes(SESSION_SID[..]), bytes(rc.bytes())];
+    let ids = trust(RawPtr) { raw_ptr(deny[0]) };
+    let empty = null_ptr::[WsecBytes]();
+    assert_eq(wsec_restrict(1, imp, 2, empty, 0, 0, 0, empty, 0).error, 50u32);
+    assert_eq(wsec_restrict(1, imp, 0, empty, 0, 1, 0, empty, 0).error, 87u32);
+    assert_eq(wsec_restrict(1, imp, 0, empty, 1, 0, 0, empty, 0).error, 87u32);
+    let limited = value(wsec_restrict(1, imp, 0, ids, 4, 1, 1, ids, 4));
+    assert_eq(value(wsec_check_membership(1, 0, deny[0])), 1u64);
+    assert_eq(wsec_check_membership(1, h, deny[0]).error, 1309u32);
+    assert_eq(value(wsec_check_membership(1, limited, deny[0])), 0u64);
+    var b = [0u8; 160];
+    let out = output(b.as_mut_slice());
+    assert_eq(value(wsec_query_information(1, limited, 1, 0x10000, out)), 28u64);
+    assert_eq(word(b[..], 8), 16u32);
+    assert_eq(value(wsec_query_information(1, limited, 2, 0x10000, out)), 132u64);
+    assert_eq(word(b[..], 32), 16u32);
+    assert_eq(value(wsec_query_information(1, limited, 11, 0x10000, out)), 120u64);
+    assert_eq(word(b[..], 0), 4u32);
+    assert_eq(word(b[..], 16), 0u32);
+    let both: [u32; 2] = [21, 40];
+    for i in 0usize..2usize {
+        assert_eq(value(wsec_query_information(1, limited, both[i], 0x10000, out)), 4u64);
+        assert_eq(word(b[..], 0), 1u32);
+    }
+    let intersection = value(wsec_restrict(1, limited, 0, empty, 0, 0, 0, ids, 1));
+    assert_eq(value(wsec_query_information(1, intersection, 11, 0x10000, out)), 64u64);
+    assert_eq(word(b[..], 0), 2u32);
+}
+@test
+fn large_lists_and_handle_namespace() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    let wd = id("WD");
+    let ids = try Vec::[WsecBytes].filled(4097, bytes(wd.bytes())) else |e| panic("list");
+    defer (move ids).dispose();
+    let limited = value(wsec_restrict(1, h, 1, null_ptr::[WsecBytes](), 0, 0, 0, ids.as_ptr(), ids.len()));
+    let empty = WsecOutput { ptr: null_mut::[u8](), len: 0 };
+    let info = wsec_query_information(1, limited, 11, 0, empty);
+    assert_eq(info.error, 122u32);
+    assert_eq(info.value, 8u64 + 4097u64 * 28);
+    var alias = 0u64;
+    for i in 0usize..4097usize {
+        alias = value(wsec_duplicate(1, h, 2, true, 8, 0));
+    }
+    assert(wsec_valid(2, alias));
+    assert(!wsec_valid(1, alias));
+    wsec_retire(2);
+    assert(!wsec_valid(2, alias));
+    assert(wsec_valid(1, h));
+}
+@test
+fn acl_wire_size_and_malformed_records() can(Alloc, Panic) {
+    var text = StrBuf.new();
+    defer (move text).dispose();
+    text.append("D:");
+    for i in 0usize..3276usize { text.append("(A;;GA;;;WD)"); }
+    let full = sd(text.as_slice());
+    defer (move full).dispose();
+    let info = try entries(full.as_slice()[20..]) else |e| panic("full");
+    assert_eq(info.used, 65528usize);
+    assert_eq(info.count, 3276usize);
+    text.append("(D;;GA;;;WD)");
+    bad_sd(text.as_slice(), 1344);
+    var a: [u8; 12] = [2, 0, 12, 0, 1, 0, 0, 0, 0, 0, 4, 0];
+    let t = impersonation();
+    defer (move t).dispose();
+    assert(t.allowed(a[..], [0u32; 4]) == Err(1336u32));
+    a[8] = 17;
+    assert(t.allowed(a[..], [0u32; 4]) == Err(50u32));
+    a[10] = 5;
+    assert(t.allowed(a[..], [0u32; 4]) == Err(1336u32));
+    a[10] = 4;
+    a[4] = 2;
+    assert(t.allowed(a[..], [0u32; 4]) == Err(1336u32));
+    a[4] = 0;
+    a[0] = 4;
+    assert(insert_aces(a.as_mut_slice(), 3, 0, "") == Err(1306u32));
+    assert(t.allowed(a[..], [0u32; 4]) == Ok(0u32));
+}
+@test
+fn object_key_namespaces_and_field_masks() can(Alloc, Panic, LockLevel <= 1) {
+    let _ = start();
+    defer wsec_shutdown();
+    let system = id("SY");
+    let nil = bytes("");
+    let owner = WsecParts { owner: bytes(system.bytes()), group: nil, sacl: nil, dacl: nil };
+    var buf = [0u8; 64];
+    for kind in 3u32..8u32 {
+        let key = WsecObject { kind: kind, id: 77, directory: 0, name: nil };
+        assert_eq(value(wsec_get_security(key, 6, 1, output(buf.as_mut_slice()))), 32u64);
+        assert(slice_eq(buf[20..32], SESSION_SID[..]));
+        assert_eq(wsec_set_security(1, key, 6, 1, owner), 0u32);
+        assert_eq(value(wsec_get_security(key, 6, 1, output(buf.as_mut_slice()))), 32u64);
+        assert(slice_eq(buf[20..32], system.bytes()));
+        assert_eq(wsec_set_security(1, key, 6, 3, owner), 87u32);
+    }
+    assert(validate_fields(5, 1, false) == Err(50u32));
+    assert(validate_fields(1, 8, true) == Err(50u32));
+    assert(validate_fields(6, 0, true) == Err(87u32));
+    assert(validate_fields(6, 0x80000004, false) == Err(87u32));
+    assert(validate_fields(6, 0x20000001, true) == Err(87u32));
+    assert_eq(wsec_parse_descriptor(bytes("D:"), 2, output(buf.as_mut_slice())).error, 1305u32);
+}
+@test
+fn full_width_hex_rights() can(Alloc, Panic) {
+    let descriptor = sd("O:SYG:BUD:P(A;0x18;0xab894868;;;RC)(D;;0xFFFFFFFF;;;WD)");
+    defer (move descriptor).dispose();
+    assert_eq(word(descriptor.as_slice(), 60), 0xab894868u32);
+    assert_eq(word(descriptor.as_slice(), 80), u32.MAX);
+}
+@test
+fn trustee_validation_and_discretionary_checks() can(Alloc, Panic, LockLevel <= 1) {
+    let h = start();
+    defer wsec_shutdown();
+    let imp = value(wsec_duplicate_token(1, h, 0, 0, 2, 2));
+    let wd = id("WD");
+    var change = WsecChange { mask: 1, mode: 1, flags: 0, multiple: 0, operation: 0, form: 0, principal: bytes(wd.bytes()) };
+    var b = [0u8; 28];
+    let out = output(b.as_mut_slice());
+    let acl = bytes(b[..]);
+    let map = WsecMapping { read: 1, write: 2, execute: 4, all: 7 };
+    assert_eq(value(wsec_merge_acl(bytes(""), trust(RawPtr) { raw_ptr(change) }, 1, out)), 28u64);
+    assert_eq(value(wsec_check_dacl(1, imp, acl, 1, map)), 1u64);
+    assert_eq(value(wsec_check_dacl(1, imp, acl, 2, map)), 0u64);
+    assert_eq(wsec_check_dacl(1, imp, acl, MAXIMUM_ALLOWED, map).error, 50u32);
+    assert_eq(value(wsec_access_check(1, imp, acl, bytes(""), MAXIMUM_ALLOWED, map)), 1u64);
+    change.multiple = 1;
+    assert_eq(wsec_merge_acl(bytes(""), trust(RawPtr) { raw_ptr(change) }, 1, out).error, 50u32);
+    change.multiple = 0;
+    change.operation = 1;
+    assert_eq(wsec_merge_acl(bytes(""), trust(RawPtr) { raw_ptr(change) }, 1, out).error, 50u32);
+    change.operation = 0;
+    change.form = 1;
+    assert_eq(wsec_merge_acl(bytes(""), trust(RawPtr) { raw_ptr(change) }, 1, out).error, 50u32);
+}
